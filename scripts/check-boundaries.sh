@@ -1,46 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-check_forbidden_dep() {
+check_forbidden_all_target_deps() {
   local crate="$1"
-  local forbidden_dep="$2"
-
-  if cargo tree -p "$crate" | rg -q "\b${forbidden_dep} v"; then
-    echo "Boundary check failed: ${crate} must not depend on ${forbidden_dep}" >&2
-    exit 1
-  fi
-}
-
-check_forbidden_target_dep() {
-  local crate="$1"
-  local target="$2"
-  local forbidden_dep="$3"
-
-  if cargo tree -p "$crate" --target "$target" | rg -q "\b${forbidden_dep} v"; then
-    echo "Boundary check failed: ${crate} must not depend on ${forbidden_dep} for ${target}" >&2
-    exit 1
-  fi
-}
-
-check_forbidden_all_target_dep() {
-  local crate="$1"
-  local forbidden_dep="$2"
-
-  if cargo tree -p "$crate" --target all --edges normal,build,dev | rg -q "\b${forbidden_dep} v"; then
-    echo "Boundary check failed: ${crate} must not depend on ${forbidden_dep} in any dependency section" >&2
-    exit 1
-  fi
-}
-
-check_required_target_dep() {
-  local crate="$1"
-  local target="$2"
-  local required_dep="$3"
-
-  if ! cargo tree -p "$crate" --target "$target" | rg -q "\b${required_dep} v"; then
-    echo "Boundary check failed: ${crate} must depend on ${required_dep} for ${target}" >&2
-    exit 1
-  fi
+  shift
+  local dependencies forbidden_dep
+  dependencies="$(cargo tree --locked -p "$crate" --target all --edges normal,build,dev --prefix none)"
+  for forbidden_dep in "$@"; do
+    if rg -q "^${forbidden_dep} v" <<< "$dependencies"; then
+      echo "Boundary check failed: ${crate} must not depend on ${forbidden_dep} in any dependency section" >&2
+      exit 1
+    fi
+  done
 }
 
 require_path() {
@@ -147,15 +118,11 @@ while IFS= read -r manifest; do
 done < <(find crates -mindepth 2 -maxdepth 2 -name Cargo.toml | sort)
 
 # The @termysh/pty addon ships only termy_core's PTY layer.
-for forbidden_dep in gpui keyring ureq fontdb termy; do
-  check_forbidden_all_target_dep termy_pty "$forbidden_dep"
-done
+check_forbidden_all_target_deps termy_pty 'gpui(-kit|-pre)?' keyring ureq fontdb termy
 
 # libtermy_engine is the engine alone: no PTY transport, config, keyring,
 # fonts, network, plugins or multiplexer.
-for forbidden_dep in gpui keyring ureq fontdb flume polling dirs uuid termy; do
-  check_forbidden_all_target_dep termy_engine_ffi "$forbidden_dep"
-done
+check_forbidden_all_target_deps termy_engine_ffi 'gpui(-kit|-pre)?' keyring ureq fontdb flume polling dirs uuid termy
 
 require_pattern './scripts/build-dmg-signed\.sh' \
   ".github/workflows/release.yml" \
@@ -295,7 +262,6 @@ require_pattern 'grep -Ev.*x86_64.*aarch64' \
 require_pattern 'file-manager' \
   "scripts/install-linux.sh" \
   "Linux install helper must install file-manager Open new Termy tab here entries"
-# Only core, desktop and CLI are Cargo packages; helpers are ordinary modules.
 # Check the entire workspace, including optional, platform and test dependencies.
 # Capture first: with pipefail, an early rg -q match can SIGPIPE cargo and hide
 # a forbidden dependency by making the pipeline fail.
@@ -304,10 +270,8 @@ if rg -q '^alacritty(_[[:alnum:]_]+)? v' <<< "$workspace_dependencies"; then
   echo "Boundary check failed: the workspace must not depend on Alacritty" >&2
   exit 1
 fi
-check_forbidden_all_target_dep "termy_core" "gpui(-kit|-pre)?"
-check_forbidden_all_target_dep "termy_core" "termy"
-check_forbidden_all_target_dep "termy_cli" "gpui(-kit|-pre)?"
-check_forbidden_all_target_dep "termy_cli" "termy"
+check_forbidden_all_target_deps termy_core 'gpui(-kit|-pre)?' termy
+check_forbidden_all_target_deps termy_cli 'gpui(-kit|-pre)?' termy
 forbid_pattern 'termy_core::|crate::(multiplexer|ffi|runtime|config_core|plugin_runtime)|alacritty_terminal' \
   "crates/core/src/terminal_engine" \
   "the custom terminal engine must remain independent of host modules and external engines"

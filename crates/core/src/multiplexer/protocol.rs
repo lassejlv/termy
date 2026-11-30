@@ -1,7 +1,7 @@
 use crate::{remote::*, *};
 use anyhow::{Context, ensure};
-use bincode::Options;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_wincode::{Deserializer, Serializer};
 use std::io::{Read, Write};
 use std::sync::Arc;
 
@@ -492,11 +492,18 @@ pub(crate) fn coalesce_event(queue: &mut Vec<TerminalEvent>, event: &TerminalEve
     }
 }
 
-fn codec() -> impl Options {
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_limit(MAX_MESSAGE_BYTES)
-        .reject_trailing_bytes()
+type WireConfig = wincode::config::Configuration<true, { MAX_MESSAGE_BYTES as usize }>;
+
+struct RemainingBodyBytes(usize);
+
+impl wincode::io::Writer for RemainingBodyBytes {
+    fn write(&mut self, bytes: &[u8]) -> wincode::io::WriteResult<()> {
+        self.0 = self
+            .0
+            .checked_sub(bytes.len())
+            .ok_or_else(|| std::io::Error::other("multiplexer message too large"))?;
+        Ok(())
+    }
 }
 
 /// `message` framed for the wire: its length, then its body. Fails, without
@@ -506,24 +513,22 @@ pub(crate) fn encode_message(message: &impl Serialize) -> anyhow::Result<Vec<u8>
 }
 
 fn encode_message_limited(message: &impl Serialize, limit: u64) -> anyhow::Result<Vec<u8>> {
-    let encoding_error = |error: bincode::Error| match *error {
-        bincode::ErrorKind::SizeLimit => anyhow::anyhow!("multiplexer message too large"),
-        error => anyhow::Error::new(error).context("encode multiplexer message"),
-    };
     // Size the body first, so a large image is copied into a buffer of the
     // right size once instead of growing it step by step.
-    let size = codec()
-        .with_limit(limit.min(MAX_MESSAGE_BYTES))
-        .serialized_size(message)
-        .map_err(encoding_error)?;
-    let mut frame = Vec::with_capacity(4 + size as usize);
-    frame.extend_from_slice(&(size as u32).to_le_bytes());
-    codec()
-        .with_no_limit()
-        .serialize_into(&mut frame, message)
-        .map_err(encoding_error)?;
+    let limit = limit.min(MAX_MESSAGE_BYTES) as usize;
+    let mut remaining = RemainingBodyBytes(limit);
+    message
+        .serialize(Serializer::<_, WireConfig>::new(&mut remaining))
+        .context("size multiplexer message")?;
+    let size = limit - remaining.0;
+    let mut frame = vec![0; 4 + size];
+    frame[..4].copy_from_slice(&(size as u32).to_le_bytes());
+    let mut body = &mut frame[4..];
+    message
+        .serialize(Serializer::<_, WireConfig>::new(&mut body))
+        .context("encode multiplexer message")?;
     ensure!(
-        frame.len() as u64 == 4 + size,
+        body.is_empty(),
         "multiplexer message changed while it was encoded"
     );
     Ok(frame)
@@ -556,7 +561,7 @@ fn write_response_limited(
     response: &Response,
     limit: u64,
 ) -> anyhow::Result<()> {
-    // Bincode performs sizing and writing passes. Keep the PNG exports of a
+    // The encoder performs sizing and writing passes. Keep the PNG exports of a
     // `RemoteReply::Graphics` snapshot alive across both, so each image is
     // encoded once; the graphics stream sends raw image generations instead.
     let _exports = match response {
@@ -592,15 +597,42 @@ pub(crate) fn read_message_limited<T: DeserializeOwned>(
     );
     let mut bytes = vec![0; size];
     reader.read_exact(&mut bytes)?;
-    codec()
-        .deserialize(&bytes)
-        .context("decode multiplexer message")
+    let mut remaining = bytes.as_slice();
+    let message = T::deserialize(Deserializer::<_, WireConfig>::new(&mut remaining))
+        .context("decode multiplexer message")?;
+    ensure!(
+        remaining.is_empty(),
+        "trailing bytes in multiplexer message"
+    );
+    Ok(message)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::terminal_engine::{Engine, Options, Size};
+    use serde_wincode::SerdeCompat;
+
+    #[test]
+    fn frame_limit_applies_to_the_body_and_trailing_bytes_are_rejected() {
+        let frame = encode_message_limited(&0x1234u16, 2).unwrap();
+        assert_eq!(frame, [2, 0, 0, 0, 0x34, 0x12]);
+        assert_eq!(
+            read_message_limited::<u16>(&mut frame.as_slice(), 2).unwrap(),
+            0x1234
+        );
+        assert!(encode_message_limited(&0x1234u16, 1).is_err());
+        assert!(read_message_limited::<u16>(&mut frame.as_slice(), 1).is_err());
+        let padded = [3, 0, 0, 0, 0x34, 0x12, 0];
+        assert!(read_message::<u16>(&mut padded.as_slice()).is_err());
+    }
+
+    #[test]
+    fn frames_larger_than_the_default_codec_allocation_limit_round_trip() {
+        let text = "x".repeat(4 * 1024 * 1024 + 1);
+        let frame = encode_message(&text).unwrap();
+        assert_eq!(read_message::<String>(&mut frame.as_slice()).unwrap(), text);
+    }
 
     fn shared_image_reply() -> (RemoteReply, Arc<GraphicsImage>) {
         let mut engine = Engine::new(Size { cols: 10, rows: 4 }, Options::default());
@@ -632,10 +664,11 @@ mod tests {
     #[test]
     fn direct_legacy_serialization_shares_exports_within_each_pass() {
         let (reply, image) = shared_image_reply();
-        let wire = bincode::serialize(&reply).unwrap();
+        let wire = <SerdeCompat<_> as wincode::Serialize>::serialize(&reply).unwrap();
         // Two passes encode twice, not once for each of the ten placements.
         assert_eq!(image.png_encoding_count(), 2);
-        let decoded: RemoteReply = bincode::deserialize(&wire).unwrap();
+        let decoded =
+            <SerdeCompat<RemoteReply> as wincode::Deserialize>::deserialize(&wire).unwrap();
         assert!(matches!(decoded, RemoteReply::Graphics(7, placements) if placements.len() == 10));
     }
 

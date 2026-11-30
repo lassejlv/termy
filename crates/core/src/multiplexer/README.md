@@ -88,7 +88,8 @@ worker captures a frame at once and sends only that one, and both ends start
 their image caches afresh. Input does not mark the pane dirty, and a capture
 identical to the published frame is not sent.
 
-Cells are still encoded with fixint bincode. Varint encoding would roughly
+Cells use the bincode 1 fixed-width format. Wincode's Serde adapter reads and
+writes the same bytes, so older clients and hosts can still connect. Varint encoding would roughly
 halve a cell, but deltas already cut a busy pane's frames by well over an
 order of magnitude, and a second codec on the subscription stream would need
 its own framing rules next to the frozen handshake frames and its own golden

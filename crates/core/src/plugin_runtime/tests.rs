@@ -1022,7 +1022,7 @@ fn plugin_file_digests_are_cached_for_settled_files() {
             .filter(|key| key.0 == path)
             .count()
     };
-    let digest = |contents: &str, modified: Option<std::time::SystemTime>| {
+    let digest = |contents: &str, modified: Option<SystemTime>, now| {
         fs::write(&path, contents).expect("write plugin file");
         if let Some(modified) = modified {
             fs::File::options()
@@ -1031,36 +1031,40 @@ fn plugin_file_digests_are_cached_for_settled_files() {
                 .and_then(|file| file.set_modified(modified))
                 .expect("set modification time");
         }
-        let entries = plugin_tree_entries(temp.path()).expect("plugin tree");
-        assert_eq!(entries.len(), 1);
-        plugin_file_digest(&entries[0]).expect("digest")
+        digest_of_listed_file(temp.path(), now)
     };
 
     // Just written: its time may not have settled, so it isn't cached.
-    let fresh = digest("export const value = 1;", None);
+    let now = SystemTime::now();
+    let fresh = digest("export const value = 1;", None, now);
     assert_eq!(
         fresh,
         <[u8; 32]>::from(Sha256::digest(b"export const value = 1;"))
     );
     assert_eq!(cached(), 0);
 
-    let settled = std::time::SystemTime::now() - Duration::from_secs(3600);
-    assert_eq!(digest("export const value = 1;", Some(settled)), fresh);
+    let settled = now - Duration::from_secs(3600);
+    assert_eq!(digest("export const value = 1;", Some(settled), now), fresh);
+    #[cfg(unix)]
+    assert_eq!(cached(), 0);
+    let later = now + Duration::from_secs(3600);
+    assert_eq!(digest_of_listed_file(temp.path(), later), fresh);
     assert_eq!(cached(), 1);
-    assert_eq!(digest_of_listed_file(temp.path()), fresh);
+    assert_eq!(digest_of_listed_file(temp.path(), later), fresh);
 
     // Same path, length and restored modification time: the status-change
     // time still tells the edit apart.
     #[cfg(unix)]
     assert_eq!(
-        digest("export const value = 2;", Some(settled)),
+        digest("export const value = 2;", Some(settled), now),
         <[u8; 32]>::from(Sha256::digest(b"export const value = 2;"))
     );
 }
 
-fn digest_of_listed_file(root: &Path) -> [u8; 32] {
+fn digest_of_listed_file(root: &Path, now: SystemTime) -> [u8; 32] {
     let entries = plugin_tree_entries(root).expect("plugin tree");
-    plugin_file_digest(&entries[0]).expect("digest")
+    assert_eq!(entries.len(), 1);
+    plugin_file_digest(&entries[0], now).expect("digest")
 }
 
 #[test]
