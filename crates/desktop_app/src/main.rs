@@ -395,13 +395,18 @@ pub(crate) fn open_terminal_window_with_placement(
         .flatten();
     #[cfg(target_os = "windows")]
     let apply_windows_startup_resize = restored_geometry.is_none();
-    let (window_bounds, display_id) = match (tab_host, restored_geometry) {
-        (Some((_, bounds, _)), _) => (bounds, None),
-        (None, Some(geometry)) => (geometry.bounds, geometry.display_id),
-        (None, None) => (
+    let frame = tab_host
+        .map(|(_, bounds, _)| (bounds, None))
+        .or_else(|| restored_geometry.map(|geometry| (geometry.bounds, geometry.display_id)));
+    let (window_bounds, display_id) = if let Some((bounds, display_id)) = frame {
+        #[cfg(target_os = "macos")]
+        let bounds = native_sdk::macos_open_bounds(bounds, !native_tabs);
+        (bounds, display_id)
+    } else {
+        (
             WindowBounds::Windowed(Bounds::centered(None, startup_window_size, cx)),
             None,
-        ),
+        )
     };
 
     // Native tabs need AppKit's own titlebar: the tab bar sits beneath it and
@@ -529,7 +534,7 @@ pub(crate) fn open_terminal_window_with_placement(
                     if tab_host.is_none() {
                         macos_native_tabs::join_tabbing_group_after_open(window);
                     }
-                    macos_native_tabs::prepare_titlebar_tabs(window);
+                    macos_native_tabs::prepare_titlebar_tabs(window, frame.is_some());
                 }
                 if let Err(error) =
                     macos_titlebar_drag::disable_automatic_content_view_window_drag(window)

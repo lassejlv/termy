@@ -27,6 +27,9 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Verify macOS window frame restoration
+        run: cargo test --locked -p termy --test macos_window_restore
+
   # Windows-only code (updater, ConPTY, registry) is invisible to the macOS
   # run above.
   clippy-windows:
