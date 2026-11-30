@@ -341,9 +341,9 @@ impl Parser {
         let mut offset = 0;
         while offset < bytes.len() {
             if self.state == State::Ground && self.utf8_remaining == 0 {
-                let start = offset;
-                offset += printable_ascii_len(&bytes[offset..]);
-                if offset != start {
+                if (0x20..=0x7e).contains(&bytes[offset]) {
+                    let start = offset;
+                    offset += printable_ascii_len(&bytes[offset..]);
                     handler.print_ascii(&bytes[start..offset]);
                     if PAUSABLE && handler.pause_requested() {
                         break;

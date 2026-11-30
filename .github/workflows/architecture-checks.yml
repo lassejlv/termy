@@ -326,8 +326,13 @@ jobs:
             libzstd-dev \
             libasound2-dev \
             libvulkan1 \
-            tmux \
-            just
+            tmux
+
+      - name: Install just on Linux
+        if: matrix.os == 'linux'
+        uses: taiki-e/install-action@645d1ab48b3cb8591684a8b730b2ccf4cb3f9568 # v2.87.33
+        with:
+          tool: just@1.21.0
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
