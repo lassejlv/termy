@@ -11,6 +11,7 @@
 //! AppKit's private titlebar views with constraints. When those views are
 //! missing the tab bar simply stays below the title.
 
+use cocoa::appkit::NSWindow as _;
 use cocoa::base::{BOOL, NO, YES, id, nil};
 use cocoa::foundation::NSAutoreleasePool as _;
 use cocoa::foundation::NSString;
@@ -705,7 +706,7 @@ pub(crate) fn set_window_chrome(
 
 /// Give a new native tab window a compact toolbar: it makes the titlebar
 /// row tall enough to hold the tab bar on macOS 26 and later.
-pub(crate) fn prepare_titlebar_tabs(window: &Window) {
+pub(crate) fn prepare_titlebar_tabs(window: &Window, preserve_frame: bool) {
     if !titlebar_tabs_supported() {
         return;
     }
@@ -715,6 +716,7 @@ pub(crate) fn prepare_titlebar_tabs(window: &Window) {
     on_main_queue(move || {
         // SAFETY: The window is retained and messaged on the main thread.
         unsafe {
+            let frame = preserve_frame.then(|| window.id().frame());
             let identifier = NSString::alloc(nil).init_str("TermyTabs").autorelease();
             let toolbar: id = msg_send![class!(NSToolbar), alloc];
             let toolbar: id = msg_send![toolbar, initWithIdentifier: identifier];
@@ -723,6 +725,9 @@ pub(crate) fn prepare_titlebar_tabs(window: &Window) {
             let _: () =
                 msg_send![window.id(), setToolbarStyle: NS_WINDOW_TOOLBAR_STYLE_UNIFIED_COMPACT];
             refresh_tab_bar(window.id());
+            if let Some(frame) = frame {
+                window.id().setFrame_display_(frame, YES);
+            }
         }
     });
 }

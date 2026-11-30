@@ -27,6 +27,39 @@ use std::sync::atomic::{AtomicI32, Ordering};
 #[cfg(target_os = "linux")]
 use std::process::Command;
 
+/// GPUI opens an NSWindow with a content size but positions its outer frame.
+/// Headless windows on worker threads have no AppKit decorations.
+#[cfg(target_os = "macos")]
+pub fn macos_open_bounds(
+    mut frame: gpui_kit::WindowBounds,
+    full_size_content: bool,
+) -> gpui_kit::WindowBounds {
+    use gpui_kit::{WindowBounds, px, size};
+    use objc2_app_kit::{NSWindow, NSWindowStyleMask as Style};
+    use objc2_foundation::{NSRect, NSSize};
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return frame;
+    };
+    let mut style = Style::Titled | Style::Closable | Style::Miniaturizable | Style::Resizable;
+    if full_size_content {
+        style |= Style::FullSizeContentView;
+    }
+    let (WindowBounds::Windowed(bounds)
+    | WindowBounds::Maximized(bounds)
+    | WindowBounds::Fullscreen(bounds)) = &mut frame;
+    let rect = NSRect::new(
+        NSPoint::default(),
+        NSSize::new(bounds.size.width.to_f64(), bounds.size.height.to_f64()),
+    );
+    let content = NSWindow::contentRectForFrameRect_styleMask(rect, style, mtm);
+    bounds.size = size(
+        px(content.size.width as f32),
+        px(content.size.height as f32),
+    );
+    frame
+}
+
 #[cfg(target_os = "windows")]
 use windows::Win32::Foundation::{HWND, POINT};
 #[cfg(target_os = "windows")]

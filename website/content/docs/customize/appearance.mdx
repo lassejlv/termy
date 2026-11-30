@@ -28,7 +28,9 @@ description: Theme, font, window, and padding.
 | `window_width` | `1280` | Startup window width in pixels. |
 | `window_height` | `820` | Startup window height in pixels. |
 
-Termy remembers the size, position, and maximized or fullscreen state of the last window you moved, resized, or closed, and reopens there on the next launch. `window_width` and `window_height` apply until a window size has been saved. To start from them again, delete `window-state.json` next to your config file.
+Termy remembers the size, position, and maximized or fullscreen state of the last window you moved, resized, or closed, and reopens there on the next launch. This works whether or not Native Layout Autosave is enabled; that setting updates the tabs and panes in a named layout.
+
+`window_width` and `window_height` apply until a window size has been saved. To start from them again, delete `window-state.json` next to your config file.
 
 ## Padding
 
