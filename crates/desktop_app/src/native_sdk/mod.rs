@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::process::Command;
 
 /// GPUI opens an NSWindow with a content size but positions its outer frame.
+/// Headless windows on worker threads have no AppKit decorations.
 #[cfg(target_os = "macos")]
 pub fn macos_open_bounds(
     mut frame: gpui_kit::WindowBounds,
@@ -37,6 +38,9 @@ pub fn macos_open_bounds(
     use objc2_app_kit::{NSWindow, NSWindowStyleMask as Style};
     use objc2_foundation::{NSRect, NSSize};
 
+    let Some(mtm) = MainThreadMarker::new() else {
+        return frame;
+    };
     let mut style = Style::Titled | Style::Closable | Style::Miniaturizable | Style::Resizable;
     if full_size_content {
         style |= Style::FullSizeContentView;
@@ -48,7 +52,6 @@ pub fn macos_open_bounds(
         NSPoint::default(),
         NSSize::new(bounds.size.width.to_f64(), bounds.size.height.to_f64()),
     );
-    let mtm = MainThreadMarker::new().expect("macOS windows open on the main thread");
     let content = NSWindow::contentRectForFrameRect_styleMask(rect, style, mtm);
     bounds.size = size(
         px(content.size.width as f32),

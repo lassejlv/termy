@@ -9,6 +9,12 @@ fn main() {
     let mtm = MainThreadMarker::new().unwrap();
     let _app = NSApplication::sharedApplication(mtm);
     let frame = Bounds::new(point(px(80.), px(50.)), size(px(960.), px(640.)));
+    std::thread::spawn(move || {
+        let headless = WindowBounds::Windowed(frame);
+        assert_eq!(macos_open_bounds(headless, false), headless);
+    })
+    .join()
+    .unwrap();
     for full_size_content in [false, true] {
         let mut style = Style::Titled | Style::Closable | Style::Miniaturizable | Style::Resizable;
         if full_size_content {
