@@ -9,9 +9,15 @@
  *
  * CONVENTIONS
  *   - Functions return TermyEngineStatus; outputs go through pointers.
+ *   - Each out_* pointer must point to separate, aligned, writable storage
+ *     of the declared type, or be NULL where allowed. The storage need not
+ *     be initialized and must not overlap inputs or other outputs. Use its
+ *     contents only on TERMY_ENGINE_OK unless documented otherwise.
  *   - (ptr, len) inputs may be (NULL, 0).
  *   - TermyEngineBytes outputs are owned by the caller and released with
  *     termy_engine_bytes_free(). An empty result has ptr == NULL.
+ *     Release any owned handle, bytes, or event before reusing its output
+ *     slot; functions do not release the previous value.
  *   - A handle is not internally synchronized: serialize all calls on one
  *     handle. Distinct handles are independent.
  *   - Rust panics are caught and reported as TERMY_ENGINE_PANICKED.
@@ -51,7 +57,8 @@ typedef struct {
 } TermyEngineBytes;
 
 uint32_t termy_engine_abi_version(void);
-/* Releases the buffer and resets it to empty; NULL and empty are no-ops. */
+/* Pass NULL, a buffer returned by the library, or a zero-initialized
+ * buffer. Releases any owned bytes and resets the buffer to empty. */
 void termy_engine_bytes_free(TermyEngineBytes *bytes);
 
 /* ------------------------------------------------------------------------
@@ -96,7 +103,8 @@ typedef struct {
 /* 80x24, 10000 rows and 16 MiB of scrollback, replies returned, no pixel
  * reports, default payload limits. */
 TermyEngineOptions termy_engine_options_default(void);
-/* options may be NULL for the defaults. */
+/* options may be NULL for the defaults. A non-NULL out_engine is set to
+ * NULL on error. */
 TermyEngineStatus termy_engine_new(
     const TermyEngineOptions *options,
     TermyEngine **out_engine);
@@ -123,7 +131,7 @@ TermyEngineStatus termy_engine_take_replies(
 /* A pending synchronized update must commit within its deadline even if
  * the program never ends it. The library has no timer: hosts poll the
  * deadline and call termy_engine_tick() once it passes (force commits now).
- * out_replies may be NULL. */
+ * For tick, out_committed and out_replies may each be NULL. */
 TermyEngineStatus termy_engine_synchronized_deadline(
     TermyEngine *engine,
     bool *out_pending,
@@ -202,7 +210,8 @@ uint32_t termy_engine_snapshot_min_version(void);
 TermyEngineStatus termy_engine_snapshot_encode(
     TermyEngine *engine,
     TermyEngineBytes *out_snapshot);
-/* Encode in an older format; out_snapshot is empty on error. */
+/* Encode in an older format. With a live handle and non-NULL out_snapshot,
+ * out_snapshot is empty on error. */
 TermyEngineStatus termy_engine_snapshot_encode_version(
     TermyEngine *engine,
     uint32_t version,
@@ -213,7 +222,8 @@ TermyEngineStatus termy_engine_snapshot_peek_version(
     uint32_t *out_version);
 /* Create a new handle from a snapshot. Host-side settings (reply mode and
  * the colors from termy_engine_set_default_colors) are not part of a
- * snapshot; the OSC color query answers are. */
+ * snapshot; the OSC color query answers are. A non-NULL out_engine is set
+ * to NULL on error. */
 TermyEngineStatus termy_engine_snapshot_decode(
     const uint8_t *snapshot_ptr,
     size_t snapshot_len,
@@ -321,6 +331,7 @@ TermyEngineStatus termy_engine_scrollbar(TermyEngine *engine, TermyEngineScrollb
 #define TERMY_ENGINE_SCROLL_TOP 1
 #define TERMY_ENGINE_SCROLL_BOTTOM 2
 #define TERMY_ENGINE_SCROLL_OFFSET 3 /* value = scrollbar offset to show */
+/* out_changed may be NULL. */
 TermyEngineStatus termy_engine_scroll_viewport(
     TermyEngine *engine,
     uint32_t kind,
@@ -372,12 +383,15 @@ typedef struct {
   TermyEngineBytes data;
 } TermyEngineEvent;
 
-/* Pop the next event. The queue is bounded (1024); replicas that don't
- * need events may simply never read them. Release with event_free. */
+/* Pop the next event. On success with no event, out_found is false and
+ * out_event is empty. The queue is bounded (1024); replicas that don't
+ * need events may simply never read them. */
 TermyEngineStatus termy_engine_next_event(
     TermyEngine *engine,
     bool *out_found,
     TermyEngineEvent *out_event);
+/* Pass NULL, a successfully returned event, or a zero-initialized event.
+ * Releases and clears both owned buffers. */
 void termy_engine_event_free(TermyEngineEvent *event);
 
 /* ------------------------------------------------------------------------

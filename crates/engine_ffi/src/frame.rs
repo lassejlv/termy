@@ -431,11 +431,14 @@ pub unsafe extern "C" fn termy_engine_frame(
         let Some(engine) = (unsafe { handle(engine) }) else {
             return TermyEngineStatus::Null;
         };
-        // SAFETY: null or a writable frame struct.
-        let Some(out) = (unsafe { out_frame.as_mut() }) else {
+        if out_frame.is_null() {
             return TermyEngineStatus::Null;
+        }
+        // SAFETY: the caller provides writable storage; initialize it before borrowing.
+        let out = unsafe {
+            out_frame.write(TermyEngineFrame::default());
+            &mut *out_frame
         };
-        *out = TermyEngineFrame::default();
         build_frame(engine, force_full, out);
         TermyEngineStatus::Ok
     })
@@ -453,11 +456,14 @@ pub unsafe extern "C" fn termy_engine_read_lines(
         let Some(handle) = (unsafe { handle(engine) }) else {
             return TermyEngineStatus::Null;
         };
-        // SAFETY: null or a writable frame struct.
-        let Some(out) = (unsafe { out_frame.as_mut() }) else {
+        if out_frame.is_null() {
             return TermyEngineStatus::Null;
+        }
+        // SAFETY: the caller provides writable storage; initialize it before borrowing.
+        let out = unsafe {
+            out_frame.write(TermyEngineFrame::default());
+            &mut *out_frame
         };
-        *out = TermyEngineFrame::default();
         let engine = &handle.engine;
         let buffers = &mut handle.frame;
         // Reads don't consume damage, but the next frame must be full.

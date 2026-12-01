@@ -501,10 +501,9 @@ pub unsafe extern "C" fn termy_engine_read_text(
     out_text: *mut TermyEngineBytes,
 ) -> TermyEngineStatus {
     guard(|| {
-        // SAFETY: null or a writable buffer struct.
-        let Some(out) = (unsafe { out_text.as_mut() }) else {
+        if out_text.is_null() {
             return TermyEngineStatus::Null;
-        };
+        }
         if format > FORMAT_HTML || options & !(TEXT_UNWRAP | TEXT_TRIM) != 0 {
             return TermyEngineStatus::InvalidArgument;
         }
@@ -538,7 +537,8 @@ pub unsafe extern "C" fn termy_engine_read_text(
             }
         });
         let text = read_text(&engine.engine, Some(&colors), range, format, options);
-        *out = TermyEngineBytes::from_vec(text.into_bytes());
+        // SAFETY: the caller provides writable output storage.
+        unsafe { out_text.write(TermyEngineBytes::from_vec(text.into_bytes())) };
         TermyEngineStatus::Ok
     })
 }
@@ -555,13 +555,13 @@ pub unsafe extern "C" fn termy_engine_select_word(
         let Some(engine) = (unsafe { handle(engine) }) else {
             return TermyEngineStatus::Null;
         };
-        // SAFETY: null or a writable struct.
-        let Some(out) = (unsafe { out_range.as_mut() }) else {
+        if out_range.is_null() {
             return TermyEngineStatus::Null;
-        };
+        }
         match select_word(&engine.engine, line, col as usize) {
             Some(range) => {
-                *out = range;
+                // SAFETY: the caller provides writable output storage.
+                unsafe { out_range.write(range) };
                 TermyEngineStatus::Ok
             }
             None => TermyEngineStatus::InvalidArgument,
@@ -580,13 +580,13 @@ pub unsafe extern "C" fn termy_engine_select_line(
         let Some(engine) = (unsafe { handle(engine) }) else {
             return TermyEngineStatus::Null;
         };
-        // SAFETY: null or a writable struct.
-        let Some(out) = (unsafe { out_range.as_mut() }) else {
+        if out_range.is_null() {
             return TermyEngineStatus::Null;
-        };
+        }
         match select_line(&engine.engine, line) {
             Some(range) => {
-                *out = range;
+                // SAFETY: the caller provides writable output storage.
+                unsafe { out_range.write(range) };
                 TermyEngineStatus::Ok
             }
             None => TermyEngineStatus::InvalidArgument,

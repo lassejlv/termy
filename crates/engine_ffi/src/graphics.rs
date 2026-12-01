@@ -148,14 +148,15 @@ pub unsafe extern "C" fn termy_engine_image_placements(
                 buffers.placements.push(placed);
             }
         }
+        let placements = if buffers.placements.is_empty() {
+            ptr::null()
+        } else {
+            buffers.placements.as_ptr()
+        };
         // SAFETY: both checked non-null; the host passes writable slots.
         unsafe {
-            *out_placements = if buffers.placements.is_empty() {
-                ptr::null()
-            } else {
-                buffers.placements.as_ptr()
-            };
-            *out_len = buffers.placements.len();
+            out_placements.write(placements);
+            out_len.write(buffers.placements.len());
         }
         TermyEngineStatus::Ok
     })
@@ -188,8 +189,8 @@ pub unsafe extern "C" fn termy_engine_image_data(
         };
         // SAFETY: both checked non-null; the host passes writable slots.
         unsafe {
-            *out_format = format;
-            *out_bytes = TermyEngineBytes::from_vec(bytes);
+            out_format.write(format);
+            out_bytes.write(TermyEngineBytes::from_vec(bytes));
         }
         TermyEngineStatus::Ok
     })
