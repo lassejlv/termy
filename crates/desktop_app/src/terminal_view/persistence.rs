@@ -66,6 +66,9 @@ type RestoredWorkspaceTabs = (
     usize,
 );
 
+#[cfg(test)]
+pub(super) type RestoredPaneOpener = fn(TerminalSize, Option<&[u8]>) -> Result<Terminal, String>;
+
 #[derive(Clone)]
 struct PersistedNativeWorkspaceWriteRequest {
     store: Option<Arc<WorkspaceStore>>,
@@ -85,6 +88,12 @@ struct PersistedNativeWorkspaceWriteRequest {
 pub(super) struct StartupNativeSession {
     pub(super) store: Arc<WorkspaceStore>,
     pub(super) session: Option<StoredSession>,
+}
+
+pub(super) enum LocalSessionAutosave {
+    Allowed,
+    Unreadable,
+    FailedWorkspaces(HashSet<u64>),
 }
 
 impl TerminalView {
@@ -182,9 +191,22 @@ impl TerminalView {
 
     fn should_sync_persisted_native_workspace(&self) -> bool {
         self.runtime_kind() == RuntimeKind::Native
+            && !self.protect_saved_local_session()
             && (self.multiplexer.is_some()
                 || self.should_persist_last_native_session()
                 || (self.native_layout_autosave && self.current_named_layout.is_some()))
+    }
+
+    fn protect_saved_local_session(&self) -> bool {
+        match &self.local_session_autosave {
+            LocalSessionAutosave::Allowed => false,
+            LocalSessionAutosave::Unreadable => true,
+            LocalSessionAutosave::FailedWorkspaces(ids) => self
+                .session
+                .workspaces
+                .iter()
+                .any(|entry| entry.pending_restore.is_some() && ids.contains(&entry.id)),
+        }
     }
 
     fn should_persist_last_native_session(&self) -> bool {
@@ -246,7 +268,10 @@ impl TerminalView {
     fn open_workspace_store() -> Result<Arc<WorkspaceStore>, String> {
         let store = Arc::new(WorkspaceStore::open(&Self::workspace_store_path()?)?);
         if store.is_fresh()? {
-            Self::import_legacy_native_workspace_state(&store);
+            Self::import_legacy_native_workspace_state(
+                &store,
+                &Self::persisted_native_workspace_path()?,
+            )?;
         }
         Ok(store)
     }
@@ -262,38 +287,29 @@ impl TerminalView {
         Ok(Some(StartupNativeSession { store, session }))
     }
 
-    fn import_legacy_native_workspace_state(store: &WorkspaceStore) {
-        let state = Self::persisted_native_workspace_path()
-            .and_then(|path| Self::load_persisted_native_workspace_state_from_path(&path));
-        match state {
-            Ok(state) => {
-                if let Some(last_session) = state.last_session {
-                    let session = StoredSession {
-                        workspaces: vec![Self::stored_workspace_from_persisted(
-                            "Workspace 1".to_string(),
-                            last_session,
-                        )],
-                        active_workspace: 0,
-                        zoom_steps: 0,
-                    };
-                    if let Err(error) = store.save_session(&session) {
-                        log::warn!("Failed to import legacy session: {error}");
-                    }
-                }
-                for layout in state.layouts {
-                    let snapshot = Self::persisted_workspace_to_value(layout.workspace).to_string();
-                    if let Err(error) = store.upsert_named_layout(&layout.name, &snapshot) {
-                        log::warn!("Failed to import legacy layout '{}': {error}", layout.name);
-                    }
-                }
-            }
-            Err(error) => {
-                log::warn!("Skipping legacy workspace state import: {error}");
+    fn import_legacy_native_workspace_state(
+        store: &WorkspaceStore,
+        path: &std::path::Path,
+    ) -> Result<(), String> {
+        let state = Self::load_persisted_native_workspace_state_from_path(path)?;
+        if let Some(last_session) = state.last_session {
+            let session = StoredSession {
+                workspaces: vec![Self::stored_workspace_from_persisted(
+                    "Workspace 1".to_string(),
+                    last_session,
+                )],
+                active_workspace: 0,
+                zoom_steps: 0,
+            };
+            store.save_session(&session)?;
+        }
+        for layout in state.layouts {
+            let snapshot = Self::persisted_workspace_to_value(layout.workspace).to_string();
+            if let Err(error) = store.upsert_named_layout(&layout.name, &snapshot) {
+                log::warn!("Failed to import legacy layout '{}': {error}", layout.name);
             }
         }
-        if let Err(error) = store.mark_initialized() {
-            log::warn!("Failed to mark workspace store as initialized: {error}");
-        }
+        store.mark_initialized()
     }
 
     fn stored_workspace_from_persisted(
@@ -415,6 +431,11 @@ impl TerminalView {
             }
             if let Some(mut pending) = Self::pending_stored_workspace(entry) {
                 pending.name = stored_name;
+                if self.multiplexer.is_none() && !self.native_buffer_persistence {
+                    for pane in pending.tabs.iter_mut().flat_map(|tab| &mut tab.panes) {
+                        pane.buffer = None;
+                    }
+                }
                 workspaces.push(pending);
                 continue;
             }
@@ -763,33 +784,47 @@ impl TerminalView {
             let restored = pane
                 .buffer
                 .as_deref()
-                .filter(|_| pane.session_id.is_none() && self.native_buffer_persistence);
-            match restored {
-                Some(buffer) => Terminal::new_native_restoring(
-                    size,
-                    working_dir,
-                    Some(&self.native_terminal_wakeup_router),
-                    Some(&self.tab_shell_integration),
-                    Some(&self.terminal_runtime),
-                    self.multiplexer_client(),
-                    buffer.as_bytes(),
-                ),
-                None => Terminal::new_native(
-                    size,
-                    working_dir,
-                    Some(&self.native_terminal_wakeup_router),
-                    Some(&self.tab_shell_integration),
-                    Some(&self.terminal_runtime),
-                    None,
-                    self.multiplexer_client(),
-                ),
-            }
-            .map_err(|error| format!("Failed to restore saved pane: {error}"))?
+                .filter(|_| pane.session_id.is_none() && self.native_buffer_persistence)
+                .map(str::as_bytes);
+            self.open_restored_native_pane(size, working_dir, restored)?
         };
         let mut restored =
             TerminalPane::new_native(pane_id, pane.left, pane.top, width, height, terminal);
         restored.pane_zoom_steps = pane.zoom_steps;
         Ok(restored)
+    }
+
+    fn open_restored_native_pane(
+        &self,
+        size: TerminalSize,
+        working_dir: Option<&str>,
+        buffer: Option<&[u8]>,
+    ) -> Result<Terminal, String> {
+        #[cfg(test)]
+        if let Some(open) = self.restored_pane_opener {
+            return open(size, buffer);
+        }
+        match buffer {
+            Some(buffer) => Terminal::new_native_restoring(
+                size,
+                working_dir,
+                Some(&self.native_terminal_wakeup_router),
+                Some(&self.tab_shell_integration),
+                Some(&self.terminal_runtime),
+                self.multiplexer_client(),
+                buffer,
+            ),
+            None => Terminal::new_native(
+                size,
+                working_dir,
+                Some(&self.native_terminal_wakeup_router),
+                Some(&self.tab_shell_integration),
+                Some(&self.terminal_runtime),
+                None,
+                self.multiplexer_client(),
+            ),
+        }
+        .map_err(|error| format!("Failed to restore saved pane: {error}"))
     }
 
     fn create_restored_tab(
@@ -1004,9 +1039,10 @@ impl TerminalView {
         let (tabs, layout_trees, zoom, active_tab) = match self.build_restored_tabs(workspace) {
             Ok(restored) => restored,
             Err(error) => {
-                if let Some(entry) = self.session.workspaces.get_mut(index) {
-                    entry.pending_restore = Some(stored);
-                }
+                let entry = &mut self.session.workspaces[index];
+                entry.pending_restore = Some(stored);
+                let id = entry.id;
+                self.record_local_workspace_restore_failure(id);
                 return Err(error);
             }
         };
@@ -1020,6 +1056,23 @@ impl TerminalView {
         entry.tabs = tabs;
         entry.active_tab = active_tab;
         Ok(true)
+    }
+
+    fn record_local_workspace_restore_failure(&mut self, id: u64) {
+        if self.multiplexer.is_some() {
+            return;
+        }
+        match &mut self.local_session_autosave {
+            LocalSessionAutosave::Allowed => {
+                self.local_session_autosave =
+                    LocalSessionAutosave::FailedWorkspaces(HashSet::from([id]));
+            }
+            LocalSessionAutosave::FailedWorkspaces(ids) => {
+                ids.insert(id);
+            }
+            LocalSessionAutosave::Unreadable => {}
+        }
+        self.native_persist_revision.fetch_add(1, Ordering::AcqRel);
     }
 
     fn pending_workspace_entry_from_stored(
@@ -1076,6 +1129,49 @@ impl TerminalView {
         Ok(())
     }
 
+    pub(super) fn restore_startup_native_session(
+        &mut self,
+        startup: Result<Option<StartupNativeSession>, String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let loaded = match startup {
+            Ok(Some(startup)) => startup,
+            Ok(None) => return false,
+            Err(error) => {
+                log::error!("Failed to preload native tab workspace: {error}");
+                if self.multiplexer.is_none() {
+                    self.local_session_autosave = LocalSessionAutosave::Unreadable;
+                    crate::ui::toast::error(
+                        "Could not read saved native tabs. Autosave is paused.",
+                    );
+                } else {
+                    crate::ui::toast::error("Failed to load saved native tabs");
+                }
+                return false;
+            }
+        };
+        let _ = self.workspace_store.set(Some(loaded.store));
+        let Some(session) = loaded.session else {
+            return false;
+        };
+        let restored = match self.restore_stored_session(session, cx) {
+            Ok(()) => {
+                self.record_multiplexer_import();
+                true
+            }
+            Err(error) => {
+                log::error!("Failed to restore native tab workspace: {error}");
+                false
+            }
+        };
+        if self.protect_saved_local_session() {
+            crate::ui::toast::error("Could not restore all saved native tabs. Autosave is paused.");
+        } else if !restored {
+            crate::ui::toast::error("Failed to restore saved native tabs");
+        }
+        restored
+    }
+
     /// Rebuild the full workspace set from a stored session: the active
     /// workspace becomes the visible strip, the rest are stashed.
     pub(super) fn restore_stored_session(
@@ -1099,54 +1195,54 @@ impl TerminalView {
         }
 
         if entries.is_empty() {
+            if self.multiplexer.is_none() {
+                self.local_session_autosave = LocalSessionAutosave::Unreadable;
+            }
             return Err("session state does not contain any restorable workspaces".to_string());
         }
 
-        let mut candidate_indices = std::iter::once(stored_active)
+        let candidate_indices = std::iter::once(stored_active)
             .chain((0..entries.len()).filter(|index| *index != stored_active));
-        let mut restored_active_id = None;
+        let mut restored_active = None;
         let mut restored_layout_trees = HashMap::new();
         let mut restored_zoom = HashMap::new();
-        for index in candidate_indices.by_ref() {
-            let stored_workspace = entries[index]
+        for index in candidate_indices {
+            let entry = &mut entries[index];
+            let stored_workspace = entry
                 .pending_restore
                 .take()
                 .expect("restore candidate must retain its stored workspace");
-            let workspace_name = entries[index].name.clone();
             let (_, _, workspace) = Self::persisted_workspace_from_stored(stored_workspace.clone());
             match self.build_restored_tabs(workspace) {
                 Ok((tabs, layout_trees, zoom, active_tab)) => {
-                    entries[index].tabs = tabs;
-                    entries[index].active_tab = active_tab;
+                    entry.tabs = tabs;
+                    entry.active_tab = active_tab;
                     restored_layout_trees = layout_trees;
                     restored_zoom = zoom;
-                    restored_active_id = Some(entries[index].id);
+                    restored_active = Some(index);
                     break;
                 }
                 Err(error) => {
-                    if self.multiplexer.is_some() {
-                        entries[index].pending_restore = Some(stored_workspace);
-                    }
+                    entry.pending_restore = Some(stored_workspace);
+                    self.record_local_workspace_restore_failure(entry.id);
                     log::warn!(
-                        "Skipping workspace '{workspace_name}' during session restore: {error}"
+                        "Deferring workspace '{}' during session restore: {error}",
+                        entry.name
                     );
                 }
             }
         }
-        let restored_active_id = restored_active_id.ok_or_else(|| {
-            "session state does not contain any restorable workspaces".to_string()
-        })?;
-        entries.retain(|entry| entry.id == restored_active_id || entry.pending_restore.is_some());
-        let active_entry = entries
-            .iter()
-            .position(|entry| entry.id == restored_active_id)
-            .expect("restored active workspace must be retained");
-        self.session.next_workspace_id = entries
-            .iter()
-            .map(|entry| entry.id)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
+        let active_entry = match restored_active {
+            Some(index) => index,
+            None if self.multiplexer.is_some() => {
+                return Err("session state does not contain any restorable workspaces".to_string());
+            }
+            None => {
+                entries.push(workspaces::WorkspaceEntry::new(entries.len() as u64 + 1));
+                entries.len() - 1
+            }
+        };
+        self.session.next_workspace_id = entries.len() as u64 + 1;
         self.session.workspaces = entries;
         self.session.active_workspace = active_entry;
         let (tabs, active_tab) = {
@@ -1158,7 +1254,11 @@ impl TerminalView {
         self.session.native_pane_layout_trees = restored_layout_trees;
         self.session.native_pane_zoom_snapshots = restored_zoom;
         self.finish_workspace_restore(cx);
-        Ok(())
+        if restored_active.is_some() {
+            Ok(())
+        } else {
+            Err("session state does not contain any restorable workspaces".to_string())
+        }
     }
 
     fn finish_workspace_restore(&mut self, cx: &mut Context<Self>) {
@@ -1383,6 +1483,7 @@ impl TerminalView {
         let workspace = Self::parse_persisted_native_workspace_value(&value)?;
         self.restore_workspace(workspace, cx)?;
         self.current_named_layout = Some(canonical_name);
+        self.local_session_autosave = LocalSessionAutosave::Allowed;
         self.sync_persisted_native_workspace();
         Ok(())
     }
@@ -1437,9 +1538,292 @@ impl TerminalView {
 
 #[cfg(test)]
 mod tests {
-    use super::{PersistedNativeLayoutNode, Terminal, TerminalSize, TerminalView};
+    use super::{
+        AppConfig, PersistedNativeLayoutNode, RestoredPaneOpener, StartupNativeSession, Terminal,
+        TerminalSize, TerminalView, WORKSPACE_STORE_FILE,
+    };
     use crate::terminal_view::PaneResizeAxis;
-    use crate::workspace_store::{StoredPane, StoredTab, StoredWorkspace};
+    use crate::workspace_store::{
+        StoredPane, StoredSession, StoredTab, StoredWorkspace, WorkspaceStore,
+    };
+    use gpui_kit::{App, AppContext, TestAppContext, WindowHandle, WindowOptions};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn saved_workspace(name: &str, width: u16) -> StoredWorkspace {
+        StoredWorkspace {
+            name: name.to_string(),
+            pinned: false,
+            active_tab: 0,
+            tabs: vec![StoredTab {
+                zoomed: false,
+                presentation: None,
+                pinned: false,
+                manual_title: Some(name.to_string()),
+                active_pane: 0,
+                layout_tree_json: None,
+                panes: vec![StoredPane {
+                    session_id: None,
+                    left: 0,
+                    top: 0,
+                    width,
+                    height: 24,
+                    buffer: Some("saved output".to_string()),
+                    zoom_steps: 0,
+                }],
+            }],
+        }
+    }
+
+    fn restore_window(
+        cx: &mut App,
+        store: Arc<WorkspaceStore>,
+        open: RestoredPaneOpener,
+    ) -> WindowHandle<TerminalView> {
+        cx.open_window(WindowOptions::default(), |window, cx| {
+            cx.new(|cx| {
+                let config = AppConfig {
+                    tmux_enabled: false,
+                    multiplexer_enabled: false,
+                    sidebar_enabled: false,
+                    native_tab_persistence: false,
+                    native_buffer_persistence: true,
+                    auto_update: false,
+                    ..AppConfig::default()
+                };
+                let mut view = TerminalView::new_for_window(window, cx, config, true);
+                view.native_tab_persistence = true;
+                view.restored_pane_opener = Some(open);
+                assert!(view.workspace_store.set(Some(store)).is_ok());
+                view
+            })
+        })
+        .unwrap()
+    }
+
+    fn open_test_pane(size: TerminalSize, buffer: Option<&[u8]>) -> Terminal {
+        let terminal = Terminal::new_test_display(size);
+        if let Some(buffer) = buffer {
+            terminal.hydrate_output(buffer);
+        }
+        terminal
+    }
+
+    fn restore_store() -> (tempfile::TempDir, Arc<WorkspaceStore>) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(WorkspaceStore::open(&dir.path().join(WORKSPACE_STORE_FILE)).unwrap());
+        (dir, store)
+    }
+
+    #[test]
+    fn unreadable_legacy_session_leaves_import_pending() {
+        let (dir, store) = restore_store();
+        assert!(TerminalView::import_legacy_native_workspace_state(&store, dir.path()).is_err());
+        assert!(store.is_fresh().unwrap());
+
+        let missing = dir.path().join("native-tabs.json");
+        TerminalView::import_legacy_native_workspace_state(&store, &missing).unwrap();
+        assert!(!store.is_fresh().unwrap());
+        assert_eq!(store.load_session().unwrap(), None);
+    }
+
+    fn preload(store: &Arc<WorkspaceStore>) -> Result<Option<StartupNativeSession>, String> {
+        Ok(Some(StartupNativeSession {
+            store: store.clone(),
+            session: store.load_session()?,
+        }))
+    }
+
+    #[gpui_kit::test]
+    fn partial_local_restore_preserves_the_saved_session(cx: &mut TestAppContext) {
+        let (_dir, store) = restore_store();
+        let saved = StoredSession {
+            workspaces: vec![saved_workspace("Build", 80), saved_workspace("Docs", 60)],
+            active_workspace: 0,
+            zoom_steps: 0,
+        };
+        store.save_session(&saved).unwrap();
+
+        let window = cx.update(|cx| {
+            let window = restore_window(cx, store.clone(), |size, buffer| {
+                if size.cols == 80 {
+                    return Err("test pane could not start".into());
+                }
+                Ok(open_test_pane(size, buffer))
+            });
+            window
+                .update(cx, |view, _, cx| {
+                    assert!(view.restore_startup_native_session(preload(&store), cx));
+                    assert_eq!(view.session.tabs[0].manual_title.as_deref(), Some("Docs"));
+                    assert_eq!(
+                        view.session.workspaces[0].pending_restore.as_ref(),
+                        Some(&saved.workspaces[0])
+                    );
+                    view.schedule_persist_native_workspace(cx);
+                })
+                .unwrap();
+            window
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        assert_eq!(store.load_session().unwrap().as_ref(), Some(&saved));
+
+        cx.update(|cx| {
+            window
+                .update(cx, |view, _, cx| {
+                    view.sync_persisted_native_workspace();
+                    assert_eq!(store.load_session().unwrap().as_ref(), Some(&saved));
+
+                    view.restored_pane_opener =
+                        Some(|size, buffer| Ok(open_test_pane(size, buffer)));
+                    view.switch_workspace(0, cx);
+                    assert_eq!(view.session.tabs[0].manual_title.as_deref(), Some("Build"));
+                    view.session.tabs[0].manual_title = Some("Build recovered".into());
+                    view.sync_persisted_native_workspace();
+                    let updated = store.load_session().unwrap().unwrap();
+                    assert_eq!(
+                        updated.workspaces[0].tabs[0].manual_title.as_deref(),
+                        Some("Build recovered")
+                    );
+                    assert!(
+                        updated.workspaces[0].tabs[0].panes[0]
+                            .buffer
+                            .as_deref()
+                            .unwrap()
+                            .contains("saved output")
+                    );
+                    assert_eq!(updated.workspaces.len(), 2);
+                })
+                .unwrap();
+        });
+    }
+
+    #[gpui_kit::test]
+    fn failed_local_restore_keeps_saved_workspaces_behind_the_fallback(cx: &mut TestAppContext) {
+        let (_dir, store) = restore_store();
+        let mut workspace = saved_workspace("Build", 40);
+        let mut second_pane = workspace.tabs[0].panes[0].clone();
+        second_pane.left = 40;
+        second_pane.width = 41;
+        workspace.tabs[0].panes.push(second_pane);
+        let saved = StoredSession {
+            workspaces: vec![workspace],
+            active_workspace: 0,
+            zoom_steps: 0,
+        };
+        store.save_session(&saved).unwrap();
+
+        cx.update(|cx| {
+            restore_window(cx, store.clone(), |size, buffer| {
+                if size.cols == 41 {
+                    return Err("test split could not start".into());
+                }
+                Ok(open_test_pane(size, buffer))
+            })
+            .update(cx, |view, _, cx| {
+                assert!(!view.restore_startup_native_session(preload(&store), cx));
+                assert!(view.session.tabs.is_empty());
+                assert_eq!(view.session.active_workspace, 1);
+                assert_eq!(
+                    view.session.workspaces[0].pending_restore.as_ref(),
+                    Some(&saved.workspaces[0])
+                );
+                view.sync_persisted_native_workspace();
+                assert_eq!(store.load_session().unwrap().as_ref(), Some(&saved));
+            })
+            .unwrap();
+        });
+    }
+
+    #[gpui_kit::test]
+    fn unreadable_local_session_is_replaced_only_after_an_explicit_load_succeeds(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, store) = restore_store();
+        let saved = StoredSession {
+            workspaces: vec![saved_workspace("Build", 80)],
+            active_workspace: 0,
+            zoom_steps: 0,
+        };
+        store.save_session(&saved).unwrap();
+        let (_, _, replacement) =
+            TerminalView::persisted_workspace_from_stored(saved_workspace("Replacement", 70));
+        store
+            .upsert_named_layout(
+                "Replacement",
+                &TerminalView::persisted_workspace_to_value(replacement).to_string(),
+            )
+            .unwrap();
+
+        cx.update(|cx| {
+            restore_window(cx, store.clone(), |_, _| {
+                Err("test pane could not start".into())
+            })
+            .update(cx, |view, _, cx| {
+                assert!(!view.restore_startup_native_session(Err("test read failed".into()), cx));
+                assert!(view.load_named_layout("Replacement", cx).is_err());
+                view.sync_persisted_native_workspace();
+                assert_eq!(store.load_session().unwrap().as_ref(), Some(&saved));
+
+                view.restored_pane_opener = Some(|size, buffer| Ok(open_test_pane(size, buffer)));
+                view.load_named_layout("Replacement", cx).unwrap();
+                let updated = store.load_session().unwrap().unwrap();
+                assert_eq!(
+                    updated.workspaces[0].tabs[0].manual_title.as_deref(),
+                    Some("Replacement")
+                );
+            })
+            .unwrap();
+        });
+    }
+
+    #[gpui_kit::test]
+    fn absent_local_session_allows_autosave(cx: &mut TestAppContext) {
+        let (_dir, store) = restore_store();
+        cx.update(|cx| {
+            restore_window(cx, store.clone(), |size, buffer| {
+                Ok(open_test_pane(size, buffer))
+            })
+            .update(cx, |view, _, cx| {
+                assert_eq!(store.load_session().unwrap(), None);
+                assert!(!view.restore_startup_native_session(preload(&store), cx));
+                view.sync_persisted_native_workspace();
+                assert_eq!(store.load_session().unwrap().unwrap().workspaces.len(), 1);
+            })
+            .unwrap();
+        });
+    }
+
+    #[gpui_kit::test]
+    fn successful_local_restore_saves_without_opening_cold_workspaces(cx: &mut TestAppContext) {
+        let (_dir, store) = restore_store();
+        let saved = StoredSession {
+            workspaces: vec![saved_workspace("Build", 80), saved_workspace("Docs", 60)],
+            active_workspace: 0,
+            zoom_steps: 0,
+        };
+        store.save_session(&saved).unwrap();
+
+        cx.update(|cx| {
+            restore_window(cx, store.clone(), |size, buffer| {
+                assert_eq!(size.cols, 80, "inactive panes must stay cold");
+                Ok(open_test_pane(size, buffer))
+            })
+            .update(cx, |view, _, cx| {
+                assert!(view.restore_startup_native_session(preload(&store), cx));
+                view.session.tabs[0].manual_title = Some("Updated".into());
+                view.sync_persisted_native_workspace();
+            })
+            .unwrap();
+        });
+        let updated = store.load_session().unwrap().unwrap();
+        assert_eq!(
+            updated.workspaces[0].tabs[0].manual_title.as_deref(),
+            Some("Updated")
+        );
+        assert_eq!(updated.workspaces[1], saved.workspaces[1]);
+    }
 
     #[test]
     fn persisted_buffer_is_extracted_again_only_after_the_terminal_changes() {

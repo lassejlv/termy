@@ -235,13 +235,12 @@ impl WorkspaceStore {
     }
 
     pub(crate) fn load_session(&self) -> Result<Option<StoredSession>, String> {
-        self.runtime.block_on(async {
+        let loaded = self.runtime.block_on(async {
             let workspace_rows = sqlx::query(
                 "SELECT id, name, pinned, active_tab FROM workspaces ORDER BY position",
             )
             .fetch_all(&self.pool)
-            .await
-            .map_err(|error| store_error("Failed to read workspaces", error))?;
+            .await?;
             if workspace_rows.is_empty() {
                 return Ok(None);
             }
@@ -251,88 +250,82 @@ impl WorkspaceStore {
                  FROM tabs ORDER BY workspace_id, position",
             )
             .fetch_all(&self.pool)
-            .await
-            .map_err(|error| store_error("Failed to read tabs", error))?;
+            .await?;
             let pane_rows = sqlx::query(
                 "SELECT tab_id, pane_left, pane_top, pane_width, pane_height, buffer \
                  FROM panes ORDER BY tab_id, position",
             )
             .fetch_all(&self.pool)
-            .await
-            .map_err(|error| store_error("Failed to read panes", error))?;
+            .await?;
 
             let mut panes_by_tab: HashMap<i64, Vec<StoredPane>> = HashMap::new();
             for row in pane_rows {
-                let tab_id: i64 = row.get("tab_id");
+                let tab_id: i64 = row.try_get("tab_id")?;
                 panes_by_tab.entry(tab_id).or_default().push(StoredPane {
                     session_id: None,
-                    left: clamp_cell(row.get::<i64, _>("pane_left")),
-                    top: clamp_cell(row.get::<i64, _>("pane_top")),
-                    width: clamp_cell(row.get::<i64, _>("pane_width")).max(1),
-                    height: clamp_cell(row.get::<i64, _>("pane_height")).max(1),
-                    buffer: row.get("buffer"),
+                    left: clamp_cell(row.try_get("pane_left")?),
+                    top: clamp_cell(row.try_get("pane_top")?),
+                    width: clamp_cell(row.try_get("pane_width")?).max(1),
+                    height: clamp_cell(row.try_get("pane_height")?).max(1),
+                    buffer: row.try_get("buffer")?,
                     zoom_steps: 0,
                 });
             }
 
             let mut tabs_by_workspace: HashMap<i64, Vec<StoredTab>> = HashMap::new();
             for row in tab_rows {
-                let tab_id: i64 = row.get("id");
-                let workspace_id: i64 = row.get("workspace_id");
-                let panes = panes_by_tab.remove(&tab_id).unwrap_or_default();
-                if panes.is_empty() {
-                    continue;
-                }
+                let tab_id: i64 = row.try_get("id")?;
+                let workspace_id: i64 = row.try_get("workspace_id")?;
+                let panes = panes_by_tab
+                    .remove(&tab_id)
+                    .ok_or_else(|| anyhow::anyhow!("Saved tab {tab_id} is missing panes"))?;
                 tabs_by_workspace
                     .entry(workspace_id)
                     .or_default()
                     .push(StoredTab {
-                        zoomed: row.get("zoomed"),
+                        zoomed: row.try_get("zoomed")?,
                         presentation: None,
-                        pinned: row.get("pinned"),
-                        manual_title: row.get("manual_title"),
-                        active_pane: row.get::<i64, _>("active_pane").max(0) as usize,
-                        layout_tree_json: row.get("layout_tree"),
+                        pinned: row.try_get("pinned")?,
+                        manual_title: row.try_get("manual_title")?,
+                        active_pane: row.try_get::<i64, _>("active_pane")?.max(0) as usize,
+                        layout_tree_json: row.try_get("layout_tree")?,
                         panes,
                     });
             }
 
             let mut workspaces = Vec::with_capacity(workspace_rows.len());
             for row in workspace_rows {
-                let workspace_id: i64 = row.get("id");
+                let workspace_id: i64 = row.try_get("id")?;
                 let tabs = tabs_by_workspace.remove(&workspace_id).unwrap_or_default();
                 let active_tab = if tabs.is_empty() {
                     0
                 } else {
-                    (row.get::<i64, _>("active_tab").max(0) as usize)
+                    (row.try_get::<i64, _>("active_tab")?.max(0) as usize)
                         .min(tabs.len().saturating_sub(1))
                 };
                 workspaces.push(StoredWorkspace {
-                    name: row.get("name"),
-                    pinned: row.get("pinned"),
+                    name: row.try_get("name")?,
+                    pinned: row.try_get("pinned")?,
                     active_tab,
                     tabs,
                 });
             }
-            if workspaces.is_empty() {
-                return Ok(None);
-            }
+            let active_workspace = sqlx::query_scalar::<_, String>(
+                "SELECT value FROM meta WHERE key = 'active_workspace'",
+            )
+            .fetch_optional(&self.pool)
+            .await?
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(workspaces.len() - 1);
 
-            let active_workspace =
-                sqlx::query("SELECT value FROM meta WHERE key = 'active_workspace'")
-                    .fetch_optional(&self.pool)
-                    .await
-                    .map_err(|error| store_error("Failed to read active workspace", error))?
-                    .and_then(|row| row.get::<String, _>("value").parse::<usize>().ok())
-                    .unwrap_or(0)
-                    .min(workspaces.len() - 1);
-
-            Ok(Some(StoredSession {
+            Ok::<_, anyhow::Error>(Some(StoredSession {
                 workspaces,
                 active_workspace,
                 zoom_steps: 0,
             }))
-        })
+        });
+        loaded.map_err(|error| format!("Failed to read saved session: {error:#}"))
     }
 
     /// `true` once the built-in multiplexer imported the saved session and
@@ -610,6 +603,31 @@ mod tests {
         assert!(!store.is_fresh().expect("fresh check"));
         let loaded = store.load_session().expect("load").expect("session");
         assert_eq!(loaded, session);
+    }
+
+    #[test]
+    fn session_read_failure_is_not_an_empty_store() {
+        let (dir, store) = test_store();
+        assert_eq!(store.load_session().unwrap(), None);
+
+        let session = sample_session();
+        store.save_session(&session).unwrap();
+        store.runtime.block_on(store.pool.close());
+        assert!(store.load_session().is_err());
+
+        let reopened = WorkspaceStore::open(&dir.path().join(WORKSPACE_STORE_FILE)).unwrap();
+        assert_eq!(reopened.load_session().unwrap(), Some(session));
+    }
+
+    #[test]
+    fn loading_requires_all_saved_tabs_to_have_panes() {
+        let (_dir, store) = test_store();
+        let mut session = sample_session();
+        session.workspaces[0].tabs[1].panes.clear();
+        store.save_session(&session).unwrap();
+
+        let error = store.load_session().unwrap_err();
+        assert!(error.contains("missing panes"), "{error}");
     }
 
     #[test]
