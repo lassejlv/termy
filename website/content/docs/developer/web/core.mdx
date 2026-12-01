@@ -21,6 +21,9 @@ term.cursor()              // { row: 1, col: 2, visible: true, shape: 'block', b
 
 In Node or Bun, `init()` reads `termy.wasm` from disk. In a worker you can
 pass bytes or a compiled module to `initSync`.
+Concurrent `init()` calls share one attempt, and a failed attempt can be retried.
+`initSync()` throws while an async load is pending; use `await init()` to join it.
+Once initialized, later calls reuse the same instance.
 
 ## Rendering loop
 

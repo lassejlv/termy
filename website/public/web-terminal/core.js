@@ -913,8 +913,7 @@ async function __wbg_init(module_or_path) {
 }
 //#endregion
 //#region src/init.ts
-let ready;
-let initialized = false;
+let initialization = { status: "idle" };
 /**
 * Load the Termy WebAssembly module. Safe to call repeatedly; later calls
 * share the first load. Without `source`, `termy.wasm` is resolved next to
@@ -922,27 +921,49 @@ let initialized = false;
 * understand.
 */
 function init(source) {
-	ready ??= load(source).then(() => {
-		initialized = true;
+	if (initialization.status === "loading-sync") return Promise.reject(/* @__PURE__ */ new Error("@termysh/core: synchronous Wasm initialization is in progress"));
+	if (initialization.status !== "idle") return initialization.ready;
+	const ready = Promise.resolve().then(() => load(source)).then(() => {
+		initialization = {
+			status: "initialized",
+			ready
+		};
 	}, (error) => {
-		ready = void 0;
+		initialization = { status: "idle" };
 		throw error;
 	});
+	initialization = {
+		status: "loading-async",
+		ready
+	};
 	return ready;
 }
-/** Synchronous init from bytes or a compiled module, e.g. in a worker. */
+/**
+* Synchronous init from bytes or a compiled module, e.g. in a worker.
+* Throws if initialization is already in progress. Once ready, this is a no-op.
+*/
 function initSync(source) {
-	if (initialized) return;
-	initSync$1({ module: source });
-	initialized = true;
-	ready = Promise.resolve();
+	if (initialization.status === "initialized") return;
+	if (initialization.status === "loading-async") throw new Error("@termysh/core: async Wasm initialization is in progress; await init() instead");
+	if (initialization.status === "loading-sync") throw new Error("@termysh/core: synchronous Wasm initialization is in progress");
+	initialization = { status: "loading-sync" };
+	try {
+		initSync$1({ module: source });
+		initialization = {
+			status: "initialized",
+			ready: Promise.resolve()
+		};
+	} catch (error) {
+		initialization = { status: "idle" };
+		throw error;
+	}
 }
 function isInitialized() {
-	return initialized;
+	return initialization.status === "initialized";
 }
 /** Throws a helpful error when the module is used before `init()`. */
 function assertInitialized() {
-	if (!initialized) throw new Error("@termysh/core: call `await init()` before creating a terminal");
+	if (!isInitialized()) throw new Error("@termysh/core: call `await init()` before creating a terminal");
 }
 async function load(source) {
 	const resolved = source ?? new URL("./termy.wasm", import.meta.url);
