@@ -258,20 +258,27 @@ impl TermyEngine {
     }
 
     /// Hand queued replies to `out`, or drop them for replicas.
-    fn collect_replies(&mut self, out: Option<&mut TermyEngineBytes>) {
-        if self.reply_mode == TERMY_ENGINE_REPLIES_DISCARD {
+    ///
+    /// # Safety
+    /// `out` is null or points to aligned, writable storage that does not
+    /// already own a buffer or alias the engine. It need not be initialized.
+    unsafe fn collect_replies(&mut self, out: *mut TermyEngineBytes) {
+        let discard = self.reply_mode == TERMY_ENGINE_REPLIES_DISCARD;
+        if discard {
             self.engine.discard_replies();
-            if let Some(out) = out {
-                *out = TermyEngineBytes::EMPTY;
-            }
+        }
+        if out.is_null() {
+            // Return-mode replies stay queued in order.
             return;
         }
-        let Some(out) = out else {
-            // Kept, in order, for the next caller that asks.
-            return;
+        let bytes = if discard {
+            TermyEngineBytes::EMPTY
+        } else {
+            self.engine.drain_replies(&mut self.replies);
+            TermyEngineBytes::from_vec(std::mem::take(&mut self.replies))
         };
-        self.engine.drain_replies(&mut self.replies);
-        *out = TermyEngineBytes::from_vec(std::mem::take(&mut self.replies));
+        // SAFETY: the non-null output is writable by the caller's contract.
+        unsafe { out.write(bytes) };
     }
 }
 
@@ -347,7 +354,7 @@ pub unsafe extern "C" fn termy_engine_new(
             return TermyEngineStatus::Null;
         }
         // SAFETY: the caller passes a writable out pointer.
-        unsafe { *out_engine = ptr::null_mut() };
+        unsafe { out_engine.write(ptr::null_mut()) };
         // SAFETY: null or a valid options struct.
         let options = unsafe { options.as_ref() }
             .copied()
@@ -366,7 +373,7 @@ pub unsafe extern "C" fn termy_engine_new(
         );
         let handle = Box::new(TermyEngine::new(engine, options.reply_mode));
         // SAFETY: checked non-null above.
-        unsafe { *out_engine = Box::into_raw(handle) };
+        unsafe { out_engine.write(Box::into_raw(handle)) };
         TermyEngineStatus::Ok
     })
 }
@@ -382,9 +389,12 @@ pub unsafe extern "C" fn termy_engine_free(engine: *mut TermyEngine) {
     }));
 }
 
+/// # Safety
+/// `bytes` must be null or point to an initialized, exclusively writable
+/// buffer returned by this library (not yet freed) or an empty buffer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn termy_engine_bytes_free(bytes: *mut TermyEngineBytes) {
-    // SAFETY: null or a buffer this library returned.
+    // SAFETY: the caller passes null or an initialized, writable buffer.
     let Some(bytes) = (unsafe { bytes.as_mut() }) else {
         return;
     };
@@ -438,7 +448,7 @@ pub unsafe extern "C" fn termy_engine_feed(
         };
         engine.engine.feed(bytes);
         // SAFETY: null or a writable buffer struct.
-        engine.collect_replies(unsafe { out_replies.as_mut() });
+        unsafe { engine.collect_replies(out_replies) };
         TermyEngineStatus::Ok
     })
 }
@@ -453,11 +463,11 @@ pub unsafe extern "C" fn termy_engine_take_replies(
         let Some(engine) = (unsafe { handle(engine) }) else {
             return TermyEngineStatus::Null;
         };
-        // SAFETY: null or a writable buffer struct.
-        let Some(out) = (unsafe { out_replies.as_mut() }) else {
+        if out_replies.is_null() {
             return TermyEngineStatus::Null;
-        };
-        engine.collect_replies(Some(out));
+        }
+        // SAFETY: the caller provides writable output storage.
+        unsafe { engine.collect_replies(out_replies) };
         TermyEngineStatus::Ok
     })
 }
@@ -483,8 +493,8 @@ pub unsafe extern "C" fn termy_engine_synchronized_deadline(
         });
         // SAFETY: checked non-null above.
         unsafe {
-            *out_pending = deadline.is_some();
-            *out_remaining_ms = remaining;
+            out_pending.write(deadline.is_some());
+            out_remaining_ms.write(remaining);
         }
         TermyEngineStatus::Ok
     })
@@ -507,12 +517,12 @@ pub unsafe extern "C" fn termy_engine_tick(
             .synchronized_update_deadline()
             .is_some_and(|deadline| force || deadline <= std::time::Instant::now());
         let committed = due && engine.engine.stop_synchronized_update();
-        // SAFETY: null or a writable flag.
-        if let Some(out) = unsafe { out_committed.as_mut() } {
-            *out = committed;
+        if !out_committed.is_null() {
+            // SAFETY: the caller provides writable output storage.
+            unsafe { out_committed.write(committed) };
         }
         // SAFETY: null or a writable buffer struct.
-        engine.collect_replies(unsafe { out_replies.as_mut() });
+        unsafe { engine.collect_replies(out_replies) };
         TermyEngineStatus::Ok
     })
 }
@@ -654,11 +664,12 @@ pub unsafe extern "C" fn termy_engine_snapshot_encode(
         let Some(engine) = (unsafe { handle(engine) }) else {
             return TermyEngineStatus::Null;
         };
-        // SAFETY: null or a writable buffer struct.
-        let Some(out) = (unsafe { out_snapshot.as_mut() }) else {
+        if out_snapshot.is_null() {
             return TermyEngineStatus::Null;
-        };
-        *out = TermyEngineBytes::from_vec(engine.engine.encode_snapshot());
+        }
+        let snapshot = TermyEngineBytes::from_vec(engine.engine.encode_snapshot());
+        // SAFETY: the caller provides writable output storage.
+        unsafe { out_snapshot.write(snapshot) };
         TermyEngineStatus::Ok
     })
 }
@@ -674,14 +685,15 @@ pub unsafe extern "C" fn termy_engine_snapshot_encode_version(
         let Some(engine) = (unsafe { handle(engine) }) else {
             return TermyEngineStatus::Null;
         };
-        // SAFETY: null or a writable buffer struct.
-        let Some(out) = (unsafe { out_snapshot.as_mut() }) else {
+        if out_snapshot.is_null() {
             return TermyEngineStatus::Null;
-        };
-        *out = TermyEngineBytes::from_vec(Vec::new());
+        }
+        // SAFETY: the caller provides writable output storage.
+        unsafe { out_snapshot.write(TermyEngineBytes::EMPTY) };
         match engine.engine.encode_snapshot_version(version) {
             Ok(bytes) => {
-                *out = TermyEngineBytes::from_vec(bytes);
+                // SAFETY: the same writable slot holds the empty value above.
+                unsafe { out_snapshot.write(TermyEngineBytes::from_vec(bytes)) };
                 TermyEngineStatus::Ok
             }
             Err(error) => error.into(),
@@ -706,7 +718,7 @@ pub unsafe extern "C" fn termy_engine_snapshot_peek_version(
         match snapshot_version(bytes) {
             Ok(version) => {
                 // SAFETY: checked non-null above.
-                unsafe { *out_version = version };
+                unsafe { out_version.write(version) };
                 TermyEngineStatus::Ok
             }
             Err(error) => error.into(),
@@ -726,7 +738,7 @@ pub unsafe extern "C" fn termy_engine_snapshot_decode(
             return TermyEngineStatus::Null;
         }
         // SAFETY: checked non-null above.
-        unsafe { *out_engine = ptr::null_mut() };
+        unsafe { out_engine.write(ptr::null_mut()) };
         // SAFETY: valid for `snapshot_len` bytes per the header contract.
         let Some(bytes) = (unsafe { input(snapshot_ptr, snapshot_len) }) else {
             return TermyEngineStatus::Null;
@@ -738,7 +750,7 @@ pub unsafe extern "C" fn termy_engine_snapshot_decode(
             Ok(engine) => {
                 let handle = Box::new(TermyEngine::new(engine, reply_mode));
                 // SAFETY: checked non-null above.
-                unsafe { *out_engine = Box::into_raw(handle) };
+                unsafe { out_engine.write(Box::into_raw(handle)) };
                 TermyEngineStatus::Ok
             }
             Err(error) => error.into(),
@@ -769,7 +781,7 @@ pub unsafe extern "C" fn termy_engine_mode(
             Some(false) => 2,
         };
         // SAFETY: checked non-null above.
-        unsafe { *out_report = report };
+        unsafe { out_report.write(report) };
         TermyEngineStatus::Ok
     })
 }
@@ -792,16 +804,15 @@ pub unsafe extern "C" fn termy_engine_get_state(
         let Some(engine) = (unsafe { handle(engine) }) else {
             return TermyEngineStatus::Null;
         };
-        // SAFETY: null or a writable state struct.
-        let Some(out) = (unsafe { out_state.as_mut() }) else {
+        if out_state.is_null() {
             return TermyEngineStatus::Null;
-        };
+        }
         let terminal = &engine.engine;
         let size = terminal.size();
         let cursor = terminal.cursor();
         let modes = terminal.modes();
         let clamp = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
-        *out = TermyEngineState {
+        let state = TermyEngineState {
             cols: size.cols as u16,
             rows: size.rows as u16,
             cursor_col: cursor.col as u16,
@@ -839,6 +850,8 @@ pub unsafe extern "C" fn termy_engine_get_state(
             palette_revision: terminal.palette_revision(),
             scrolled_into_history: terminal.scrolled_into_history(),
         };
+        // SAFETY: the caller provides writable output storage.
+        unsafe { out_state.write(state) };
         TermyEngineStatus::Ok
     })
 }
@@ -853,11 +866,12 @@ pub unsafe extern "C" fn termy_engine_title(
         let Some(engine) = (unsafe { handle(engine) }) else {
             return TermyEngineStatus::Null;
         };
-        // SAFETY: null or a writable buffer struct.
-        let Some(out) = (unsafe { out_title.as_mut() }) else {
+        if out_title.is_null() {
             return TermyEngineStatus::Null;
-        };
-        *out = TermyEngineBytes::from_vec(engine.engine.title().as_bytes().to_vec());
+        }
+        let title = TermyEngineBytes::from_vec(engine.engine.title().as_bytes().to_vec());
+        // SAFETY: the caller provides writable output storage.
+        unsafe { out_title.write(title) };
         TermyEngineStatus::Ok
     })
 }
@@ -873,17 +887,16 @@ pub unsafe extern "C" fn termy_engine_working_directory(
         let Some(engine) = (unsafe { handle(engine) }) else {
             return TermyEngineStatus::Null;
         };
-        // SAFETY: null or a writable buffer struct.
-        let Some(out) = (unsafe { out_path.as_mut() }) else {
-            return TermyEngineStatus::Null;
-        };
-        if out_found.is_null() {
+        if out_found.is_null() || out_path.is_null() {
             return TermyEngineStatus::Null;
         }
         let path = engine.engine.working_directory();
-        // SAFETY: checked non-null above.
-        unsafe { *out_found = path.is_some() };
-        *out = TermyEngineBytes::from_vec(path.unwrap_or_default().as_bytes().to_vec());
+        let bytes = TermyEngineBytes::from_vec(path.unwrap_or_default().as_bytes().to_vec());
+        // SAFETY: both outputs are writable and checked non-null above.
+        unsafe {
+            out_found.write(path.is_some());
+            out_path.write(bytes);
+        }
         TermyEngineStatus::Ok
     })
 }
@@ -898,17 +911,18 @@ pub unsafe extern "C" fn termy_engine_scrollbar(
         let Some(engine) = (unsafe { handle(engine) }) else {
             return TermyEngineStatus::Null;
         };
-        // SAFETY: null or a writable struct.
-        let Some(out) = (unsafe { out_scrollbar.as_mut() }) else {
+        if out_scrollbar.is_null() {
             return TermyEngineStatus::Null;
-        };
+        }
         let history = engine.engine.history_size() as u64;
         let rows = engine.engine.size().rows as u64;
-        *out = TermyEngineScrollbar {
+        let scrollbar = TermyEngineScrollbar {
             total: history + rows,
             offset: history - engine.engine.display_offset() as u64,
             len: rows,
         };
+        // SAFETY: the caller provides writable output storage.
+        unsafe { out_scrollbar.write(scrollbar) };
         TermyEngineStatus::Ok
     })
 }
@@ -955,9 +969,9 @@ pub unsafe extern "C" fn termy_engine_scroll_viewport(
             TERMY_ENGINE_SCROLL_OFFSET if value >= 0 => scroll_to_offset(terminal, value as u64),
             _ => return TermyEngineStatus::InvalidArgument,
         };
-        // SAFETY: null or a writable flag.
-        if let Some(out) = unsafe { out_changed.as_mut() } {
-            *out = changed;
+        if !out_changed.is_null() {
+            // SAFETY: the caller provides writable output storage.
+            unsafe { out_changed.write(changed) };
         }
         TermyEngineStatus::Ok
     })
@@ -1017,10 +1031,9 @@ pub unsafe extern "C" fn termy_engine_effective_colors(
         let Some(engine) = (unsafe { handle(engine) }) else {
             return TermyEngineStatus::Null;
         };
-        // SAFETY: null or a writable struct.
-        let Some(out) = (unsafe { out_colors.as_mut() }) else {
+        if out_colors.is_null() {
             return TermyEngineStatus::Null;
-        };
+        }
         let terminal = &engine.engine;
         let host = &engine.colors;
         let resolve = |color: termy_core::terminal_engine::Color| {
@@ -1050,7 +1063,7 @@ pub unsafe extern "C" fn termy_engine_effective_colors(
         if reverse_video {
             std::mem::swap(&mut foreground, &mut background);
         }
-        *out = TermyEngineColors {
+        let colors = TermyEngineColors {
             foreground,
             background,
             cursor: cursor.unwrap_or(foreground),
@@ -1058,6 +1071,8 @@ pub unsafe extern "C" fn termy_engine_effective_colors(
             reverse_video,
             palette,
         };
+        // SAFETY: the caller provides writable output storage.
+        unsafe { out_colors.write(colors) };
         TermyEngineStatus::Ok
     })
 }
@@ -1073,25 +1088,28 @@ pub unsafe extern "C" fn termy_engine_next_event(
         let Some(engine) = (unsafe { handle(engine) }) else {
             return TermyEngineStatus::Null;
         };
-        // SAFETY: null or writable outputs.
-        let (Some(found), Some(out)) =
-            (unsafe { out_found.as_mut() }, unsafe { out_event.as_mut() })
-        else {
+        if out_found.is_null() || out_event.is_null() {
             return TermyEngineStatus::Null;
-        };
-        *found = false;
-        *out = TermyEngineEvent {
+        }
+        let empty = TermyEngineEvent {
             kind: 0,
             value: 0,
             payload: TermyEngineBytes::EMPTY,
             data: TermyEngineBytes::EMPTY,
+        };
+        // SAFETY: both outputs are writable and checked non-null above.
+        let out = unsafe {
+            out_found.write(false);
+            out_event.write(empty);
+            &mut *out_event
         };
         let text = |text: String| TermyEngineBytes::from_vec(text.into_bytes());
         // Program status is coalesced apart from the bounded event queue.
         if let Some(records) = engine.engine.take_program_status() {
             out.kind = TERMY_ENGINE_EVENT_PROGRAM_STATUS;
             out.payload = text(serde_json::to_string(&records).unwrap_or_else(|_| "[]".into()));
-            *found = true;
+            // SAFETY: the flag is a separate writable output.
+            unsafe { out_found.write(true) };
             return TermyEngineStatus::Ok;
         }
         while let Some(event) = engine.engine.pop_event() {
@@ -1130,20 +1148,24 @@ pub unsafe extern "C" fn termy_engine_next_event(
                 // Kitty OSC 5522 needs a permission-aware host; not exposed.
                 Event::KittyClipboard(_) | Event::KittyClipboardControl(_) => continue,
             }
-            *found = true;
+            // SAFETY: the flag is a separate writable output.
+            unsafe { out_found.write(true) };
             break;
         }
         TermyEngineStatus::Ok
     })
 }
 
+/// # Safety
+/// `event` must be null or point to an initialized, exclusively writable
+/// event with buffers that satisfy [`termy_engine_bytes_free`]'s contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn termy_engine_event_free(event: *mut TermyEngineEvent) {
-    // SAFETY: null or an event this library filled.
+    // SAFETY: the caller passes null or an initialized, writable event.
     let Some(event) = (unsafe { event.as_mut() }) else {
         return;
     };
-    // SAFETY: both buffers came from this library.
+    // SAFETY: both buffers are empty or owned by the event.
     unsafe {
         termy_engine_bytes_free(&raw mut event.payload);
         termy_engine_bytes_free(&raw mut event.data);

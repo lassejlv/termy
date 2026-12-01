@@ -289,9 +289,11 @@ pub unsafe extern "C" fn termy_engine_encode_key(
         let Some(engine) = (unsafe { handle(engine) }) else {
             return TermyEngineStatus::Null;
         };
-        // SAFETY: null or valid structs.
-        let (Some(event), Some(out)) = (unsafe { event.as_ref() }, unsafe { out_bytes.as_mut() })
-        else {
+        if out_bytes.is_null() {
+            return TermyEngineStatus::Null;
+        }
+        // SAFETY: null or an initialized input event.
+        let Some(event) = (unsafe { event.as_ref() }) else {
             return TermyEngineStatus::Null;
         };
         // SAFETY: the event's slices are valid for their lengths.
@@ -306,13 +308,15 @@ pub unsafe extern "C" fn termy_engine_encode_key(
         if event.action > KEY_RELEASE || option_as_alt > OPTION_AS_ALT_BOTH {
             return TermyEngineStatus::InvalidArgument;
         }
-        *out = TermyEngineBytes::from_vec(encode_key(
+        let bytes = TermyEngineBytes::from_vec(encode_key(
             &engine.engine,
             event,
             &key.to_ascii_lowercase(),
             text,
             option_as_alt,
         ));
+        // SAFETY: the caller provides writable output storage.
+        unsafe { out_bytes.write(bytes) };
         TermyEngineStatus::Ok
     })
 }
@@ -328,15 +332,19 @@ pub unsafe extern "C" fn termy_engine_encode_mouse(
         let Some(engine) = (unsafe { handle(engine) }) else {
             return TermyEngineStatus::Null;
         };
-        // SAFETY: null or valid structs.
-        let (Some(event), Some(out)) = (unsafe { event.as_ref() }, unsafe { out_bytes.as_mut() })
-        else {
+        if out_bytes.is_null() {
+            return TermyEngineStatus::Null;
+        }
+        // SAFETY: null or an initialized input event.
+        let Some(event) = (unsafe { event.as_ref() }) else {
             return TermyEngineStatus::Null;
         };
         if event.action > MOUSE_MOTION || event.button > MOUSE_BUTTON_11 {
             return TermyEngineStatus::InvalidArgument;
         }
-        *out = TermyEngineBytes::from_vec(encode_mouse(&engine.engine, event));
+        let bytes = TermyEngineBytes::from_vec(encode_mouse(&engine.engine, event));
+        // SAFETY: the caller provides writable output storage.
+        unsafe { out_bytes.write(bytes) };
         TermyEngineStatus::Ok
     })
 }
@@ -353,14 +361,15 @@ pub unsafe extern "C" fn termy_engine_encode_paste(
         let Some(text) = (unsafe { input(text_ptr, text_len) }) else {
             return TermyEngineStatus::Null;
         };
-        // SAFETY: null or a writable buffer struct.
-        let Some(out) = (unsafe { out_bytes.as_mut() }) else {
+        if out_bytes.is_null() {
             return TermyEngineStatus::Null;
-        };
-        *out = TermyEngineBytes::from_vec(termy_core::encode_paste(
+        }
+        let bytes = TermyEngineBytes::from_vec(termy_core::encode_paste(
             &String::from_utf8_lossy(text),
             bracketed,
         ));
+        // SAFETY: the caller provides writable output storage.
+        unsafe { out_bytes.write(bytes) };
         TermyEngineStatus::Ok
     })
 }
@@ -371,12 +380,12 @@ pub unsafe extern "C" fn termy_engine_encode_focus(
     out_bytes: *mut TermyEngineBytes,
 ) -> TermyEngineStatus {
     guard(|| {
-        // SAFETY: null or a writable buffer struct.
-        let Some(out) = (unsafe { out_bytes.as_mut() }) else {
+        if out_bytes.is_null() {
             return TermyEngineStatus::Null;
-        };
+        }
         let bytes: &[u8] = if gained { b"\x1b[I" } else { b"\x1b[O" };
-        *out = TermyEngineBytes::from_vec(bytes.to_vec());
+        // SAFETY: the caller provides writable output storage.
+        unsafe { out_bytes.write(TermyEngineBytes::from_vec(bytes.to_vec())) };
         TermyEngineStatus::Ok
     })
 }
