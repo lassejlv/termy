@@ -1482,11 +1482,14 @@ pub struct TerminalView {
     native_layout_autosave: bool,
     native_buffer_persistence: bool,
     current_named_layout: Option<String>,
+    local_session_autosave: persistence::LocalSessionAutosave,
     native_persist_revision: Arc<AtomicU64>,
     native_persist_write_gate: Arc<Mutex<()>>,
     /// Lazily opened SQLite-backed session store; `None` once opening failed
     /// (logged), so persistence degrades to a no-op instead of retry spam.
     workspace_store: std::cell::OnceCell<Option<Arc<crate::workspace_store::WorkspaceStore>>>,
+    #[cfg(test)]
+    restored_pane_opener: Option<persistence::RestoredPaneOpener>,
     tmux_show_active_pane_border: bool,
     tmux_exclusive: bool,
     config_path: Option<PathBuf>,
@@ -3352,19 +3355,14 @@ impl TerminalView {
             && owns_persisted_session
             && configured_runtime_kind == RuntimeKind::Native
         {
-            match Self::load_startup_native_session(&config) {
-                Ok(session) if multiplexer.is_some() => {
-                    session.map(Self::startup_session_for_multiplexer_import)
-                }
-                Ok(session) => session,
-                Err(error) => {
-                    log::error!("Failed to preload native tab workspace: {error}");
-                    crate::ui::toast::error("Failed to load saved native tabs");
-                    None
-                }
+            let startup = Self::load_startup_native_session(&config);
+            if multiplexer.is_some() {
+                startup.map(|startup| startup.map(Self::startup_session_for_multiplexer_import))
+            } else {
+                startup
             }
         } else {
-            None
+            Ok(None)
         };
         let (runtime, initial_snapshot) = Self::runtime_startup_from_app_config(
             &config,
@@ -3449,9 +3447,12 @@ impl TerminalView {
             native_layout_autosave: config.native_layout_autosave,
             native_buffer_persistence: config.native_buffer_persistence,
             current_named_layout: None,
+            local_session_autosave: persistence::LocalSessionAutosave::Allowed,
             native_persist_revision: Arc::new(AtomicU64::new(0)),
             native_persist_write_gate: Arc::new(Mutex::new(())),
             workspace_store: std::cell::OnceCell::new(),
+            #[cfg(test)]
+            restored_pane_opener: None,
             tmux_show_active_pane_border: config.tmux_show_active_pane_border,
             tmux_exclusive: config.tmux_exclusive,
             config_path,
@@ -3607,26 +3608,7 @@ impl TerminalView {
                 }
             }
         } else if resolved_runtime_kind == RuntimeKind::Native {
-            match startup_native_session {
-                Some(startup) => {
-                    let _ = view.workspace_store.set(Some(startup.store));
-                    match startup.session {
-                        Some(session) => match view.restore_stored_session(session, cx) {
-                            Ok(()) => {
-                                view.record_multiplexer_import();
-                                true
-                            }
-                            Err(error) => {
-                                log::error!("Failed to restore native tab workspace: {error}");
-                                crate::ui::toast::error("Failed to restore saved native tabs");
-                                false
-                            }
-                        },
-                        None => false,
-                    }
-                }
-                None => false,
-            }
+            view.restore_startup_native_session(startup_native_session, cx)
         } else {
             false
         };
