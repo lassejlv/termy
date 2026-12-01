@@ -1,7 +1,13 @@
 use super::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use std::ops::Range;
-use termy_core::search_engine::SearchLineMapping;
+use std::sync::atomic::{AtomicBool, Ordering};
+use termy_core::search_engine::{SearchEngine, SearchLineMapping, SearchResults};
+use termy_core::{SearchReadError, TerminalSearcher};
+
+const SEARCH_CHUNK_CELL_LIMIT: i32 = 8192;
+const SEARCH_CHUNK_LINE_LIMIT: i32 = 64;
+const SEARCH_HISTORY_ATTEMPTS: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SearchKeyAction {
@@ -26,7 +32,7 @@ fn search_counter_label(
     total: usize,
     query_is_empty: bool,
     invalid_pattern: bool,
-    scan_incomplete: bool,
+    history: SearchHistoryStatus,
 ) -> Option<String> {
     if query_is_empty {
         return None;
@@ -34,18 +40,14 @@ fn search_counter_label(
     if invalid_pattern {
         return Some("Invalid pattern".to_string());
     }
-    if total == 0 {
-        return Some(if scan_incomplete {
-            "Searching…".to_string()
-        } else {
-            "No matches".to_string()
-        });
-    }
-    if scan_incomplete {
-        Some(format!("{current} of {total}+"))
-    } else {
-        Some(format!("{current} of {total}"))
-    }
+    Some(match (history, total) {
+        (SearchHistoryStatus::Pending, 0) => "Searching…".into(),
+        (SearchHistoryStatus::Pending, _) => format!("{current} of {total}+"),
+        (SearchHistoryStatus::Unavailable, 0) => "Viewport only".into(),
+        (SearchHistoryStatus::Unavailable, _) => format!("{current} of {total} visible"),
+        (SearchHistoryStatus::Complete, 0) => "No matches".into(),
+        (SearchHistoryStatus::Complete, _) => format!("{current} of {total}"),
+    })
 }
 
 fn visible_search_line_range(display_offset: usize, rows: u16) -> (i32, i32) {
@@ -78,9 +80,45 @@ pub(super) enum SearchEditCommand {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SearchScanKind {
-    Viewport,
-    Full,
+enum SearchHistoryStatus {
+    Complete,
+    Pending,
+    Unavailable,
+}
+
+pub(super) struct SearchWork {
+    request: Option<SearchRequest>,
+    permits: (flume::Sender<()>, flume::Receiver<()>),
+}
+
+impl Default for SearchWork {
+    fn default() -> Self {
+        let permits = flume::bounded(1);
+        let _ = permits.0.try_send(());
+        Self {
+            request: None,
+            permits,
+        }
+    }
+}
+
+struct SearchPermit(flume::Sender<()>);
+
+impl Drop for SearchPermit {
+    fn drop(&mut self) {
+        let _ = self.0.try_send(());
+    }
+}
+
+struct SearchRequest {
+    cancelled: Arc<AtomicBool>,
+    _task: gpui_kit::Task<()>,
+}
+
+impl Drop for SearchRequest {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
 }
 
 fn search_line_span(first: i32, last: i32) -> i32 {
@@ -148,8 +186,7 @@ impl TerminalView {
             CommandAction::ToggleSearchCaseSensitive => {
                 self.search_state.toggle_case_sensitive();
                 if self.search_open {
-                    self.perform_search();
-                    self.scroll_to_current_match(cx);
+                    self.perform_search(cx, false);
                 }
                 self.notify_search_ui(cx);
                 true
@@ -157,8 +194,7 @@ impl TerminalView {
             CommandAction::ToggleSearchRegex => {
                 self.search_state.toggle_regex_mode();
                 if self.search_open {
-                    self.perform_search();
-                    self.scroll_to_current_match(cx);
+                    self.perform_search(cx, false);
                 }
                 self.notify_search_ui(cx);
                 true
@@ -178,8 +214,7 @@ impl TerminalView {
             if let Some(prefill) = prefill {
                 self.search_input.set_text(prefill);
                 self.search_input.select_all();
-                self.perform_search();
-                self.scroll_to_current_match(cx);
+                self.perform_search(cx, false);
                 self.reset_cursor_blink_phase();
                 self.notify_search_ui(cx);
             } else {
@@ -207,14 +242,8 @@ impl TerminalView {
         self.search_state.open();
         if let Some(prefill) = prefill {
             self.search_input.set_text(prefill);
-            self.perform_search();
-            self.scroll_to_current_match(cx);
-        } else if !self.search_input.text().is_empty() {
-            self.perform_search();
-            self.scroll_to_current_match(cx);
-        } else {
-            self.clear_terminal_scrollbar_marker_cache();
         }
+        self.perform_search(cx, false);
         self.search_input.select_all();
         self.reset_cursor_blink_phase();
         self.notify_search_ui(cx);
@@ -229,7 +258,7 @@ impl TerminalView {
         self.search_state.hide();
         self.search_scan_incomplete = false;
         self.search_options_open = false;
-        self.search_debounce_token = self.search_debounce_token.wrapping_add(1);
+        self.search_work.request = None;
         self.clear_terminal_scrollbar_marker_cache();
         self.notify_search_ui(cx);
     }
@@ -238,8 +267,7 @@ impl TerminalView {
         if !self.search_open {
             return;
         }
-        self.perform_search();
-        self.scroll_to_current_match(cx);
+        self.perform_search(cx, false);
         self.notify_search_ui(cx);
     }
 
@@ -314,68 +342,148 @@ impl TerminalView {
         }
     }
 
-    pub(super) fn perform_search(&mut self) {
+    fn perform_search(&mut self, cx: &mut Context<Self>, preserve_cursor: bool) {
+        self.search_work.request = None;
         self.search_scan_incomplete = false;
-        self.apply_search_scan(SearchScanKind::Full, false);
-    }
-
-    fn perform_viewport_search(&mut self) {
-        self.apply_search_scan(SearchScanKind::Viewport, true);
-    }
-
-    fn apply_search_scan(&mut self, kind: SearchScanKind, preserve_cursor: bool) {
         self.search_state.set_query(self.search_input.text());
-
-        if !self.search_state.has_valid_pattern() {
-            self.search_state.clear_results_preserving_query();
-            self.search_scan_incomplete = false;
-            self.clear_terminal_scrollbar_marker_cache();
-            return;
-        }
-
-        let Some(terminal) = self.active_terminal() else {
-            self.search_state.clear_results_preserving_query();
-            self.search_scan_incomplete = false;
-            self.clear_terminal_scrollbar_marker_cache();
-            return;
-        };
-
-        let previous = preserve_cursor.then(|| {
-            self.search_state
-                .results()
-                .current()
-                .map(|search_match| (search_match.line, search_match.start_col))
-        });
-        let size = terminal.size();
-        let (display_offset, _) = terminal.scroll_state();
-        let (viewport_first, viewport_last) = visible_search_line_range(display_offset, size.rows);
-        let full_bounds = terminal
-            .line_bounds()
-            .unwrap_or((viewport_first, viewport_last));
-        let (first, last) = match kind {
-            SearchScanKind::Viewport => (viewport_first, viewport_last),
-            SearchScanKind::Full => full_bounds,
-        };
-
-        let line_texts = collect_search_line_texts(terminal, first, last);
-        let start_line = line_texts.first_line;
-        let end_line = line_texts.last_line();
-        self.search_state
-            .search_mapped(start_line, end_line, |line_idx| {
-                line_texts.mapped_line(line_idx)
-            });
-        self.search_scan_incomplete = matches!(kind, SearchScanKind::Viewport)
-            && search_line_span(full_bounds.0, full_bounds.1) > search_line_span(first, last);
-
-        if let Some(Some((line, start_col))) = previous {
-            if !self.search_state.restore_current_match(line, start_col) {
-                self.search_state.jump_to_nearest(viewport_first);
-            }
+        let viewport = if self.search_state.has_valid_pattern() {
+            self.active_terminal().and_then(|terminal| {
+                let mut text = SearchLineSnapshot::default();
+                let (metadata, searcher) = terminal.with_core_terminal(|terminal| {
+                    let metadata = terminal.visit_viewport_cells_locked(|_, line, col, cell| {
+                        text.push_cell(line, col, TerminalCellRef(cell));
+                    });
+                    (metadata, terminal.searcher())
+                })?;
+                let (first, last) =
+                    visible_search_line_range(metadata.display_offset, metadata.rows);
+                let has_history = terminal.line_bounds().is_some_and(|(top, bottom)| {
+                    search_line_span(top, bottom) > search_line_span(first, last)
+                });
+                Some((text, first, last, has_history.then_some(searcher)))
+            })
         } else {
-            self.search_state.jump_to_first();
-        }
-        if self.search_state.results().is_empty() && !self.search_scan_incomplete {
+            None
+        };
+        let Some((viewport, first, last, searcher)) = viewport else {
+            self.search_state.clear_results_preserving_query();
             self.clear_terminal_scrollbar_marker_cache();
+            return;
+        };
+        let previous = self.search_state.results().current().cloned();
+        self.search_state
+            .search_mapped(first, last, |line| viewport.mapped_line(line));
+        if preserve_cursor
+            && let Some(previous) = previous
+            && !self
+                .search_state
+                .restore_current_match(previous.line, previous.start_col)
+        {
+            self.search_state.jump_to_nearest(first);
+        }
+        if self.search_state.results().is_empty() {
+            self.clear_terminal_scrollbar_marker_cache();
+        }
+        let (Some(searcher), Some(pane_id)) = (searcher, self.active_pane_id().map(str::to_owned))
+        else {
+            return;
+        };
+        self.search_scan_incomplete = true;
+        let engine = self.search_state.engine().clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let (permit_sender, permits) = self.search_work.permits.clone();
+        let task = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            for attempt in 1..=SEARCH_HISTORY_ATTEMPTS {
+                cx.background_executor()
+                    .timer(Duration::from_millis(SEARCH_DEBOUNCE_MS))
+                    .await;
+                if permits.recv_async().await.is_err() {
+                    return;
+                }
+                let permit = SearchPermit(permit_sender.clone());
+                let worker = searcher.clone();
+                let engine = engine.clone();
+                let cancelled = Arc::clone(&worker_cancelled);
+                let outcome = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let _permit = permit;
+                        scan_history(&worker, &engine, || cancelled.load(Ordering::Relaxed))
+                    })
+                    .await;
+                let Some(outcome) = outcome else {
+                    return;
+                };
+                let retry = cx.update(|cx| {
+                    this.update(cx, |view, cx| {
+                        if worker_cancelled.load(Ordering::Relaxed) || !view.search_open {
+                            return false;
+                        }
+                        let active = view.active_terminal().and_then(|terminal| {
+                            terminal.with_core_terminal(NativeTerminal::searcher)
+                        });
+                        if view.active_pane_id() != Some(pane_id.as_str())
+                            || !active.is_some_and(|active| searcher.same_terminal(&active))
+                        {
+                            view.refresh_search_if_open(cx);
+                            return false;
+                        }
+                        match outcome {
+                            Ok((generation, results))
+                                if searcher.search_metadata().generation == generation =>
+                            {
+                                view.install_history_matches(results, cx);
+                            }
+                            Err(SearchReadError::Unavailable) => {}
+                            _ if attempt < SEARCH_HISTORY_ATTEMPTS => return true,
+                            _ => {}
+                        }
+                        view.search_work.request = None;
+                        view.notify_search_ui(cx);
+                        false
+                    })
+                });
+                if !matches!(retry, Ok(true)) {
+                    return;
+                }
+            }
+        });
+        self.search_work.request = Some(SearchRequest {
+            cancelled,
+            _task: task,
+        });
+    }
+
+    fn install_history_matches(&mut self, mut results: SearchResults, cx: &mut Context<Self>) {
+        if let Some(previous) = self.search_state.results().current() {
+            let key = (previous.line, previous.start_col);
+            let index = results
+                .matches()
+                .partition_point(|found| (found.line, found.start_col) > key);
+            if results
+                .matches()
+                .get(index)
+                .is_some_and(|found| (found.line, found.start_col) == key)
+            {
+                results.jump_to(index);
+            }
+        }
+        self.search_state.replace_results(results);
+        self.search_scan_incomplete = false;
+        if self.search_state.results().is_empty() {
+            self.clear_terminal_scrollbar_marker_cache();
+        }
+        self.scroll_to_current_match(cx);
+    }
+
+    fn search_history_status(&self) -> SearchHistoryStatus {
+        if !self.search_scan_incomplete {
+            SearchHistoryStatus::Complete
+        } else if self.search_work.request.is_some() {
+            SearchHistoryStatus::Pending
+        } else {
+            SearchHistoryStatus::Unavailable
         }
     }
 
@@ -420,61 +528,8 @@ impl TerminalView {
     }
 
     pub(super) fn handle_search_input_changed(&mut self, cx: &mut Context<Self>) {
-        self.search_state.set_query(self.search_input.text());
-        if !self.search_state.has_valid_pattern() {
-            self.search_debounce_token = self.search_debounce_token.wrapping_add(1);
-            self.search_scan_incomplete = false;
-            self.search_state.clear_results_preserving_query();
-            self.clear_terminal_scrollbar_marker_cache();
-            self.notify_search_inline_input(cx);
-            return;
-        }
-
-        let scan_full_now = {
-            let Some(terminal) = self.active_terminal() else {
-                self.search_scan_incomplete = false;
-                self.search_state.clear_results_preserving_query();
-                self.clear_terminal_scrollbar_marker_cache();
-                self.notify_search_inline_input(cx);
-                return;
-            };
-            let size = terminal.size();
-            let (display_offset, _) = terminal.scroll_state();
-            let (viewport_first, viewport_last) =
-                visible_search_line_range(display_offset, size.rows);
-            let full_bounds = terminal
-                .line_bounds()
-                .unwrap_or((viewport_first, viewport_last));
-            search_line_span(full_bounds.0, full_bounds.1) <= SEARCH_SYNC_LINE_LIMIT
-        };
-        if scan_full_now {
-            self.perform_search();
-            self.scroll_to_current_match(cx);
-            self.notify_search_inline_input(cx);
-            return;
-        }
-
-        self.perform_viewport_search();
-        self.scroll_to_current_match(cx);
+        self.perform_search(cx, true);
         self.notify_search_inline_input(cx);
-
-        self.search_debounce_token = self.search_debounce_token.wrapping_add(1);
-        let token = self.search_debounce_token;
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            cx.background_executor()
-                .timer(Duration::from_millis(SEARCH_DEBOUNCE_MS))
-                .await;
-            let _ = cx.update(|cx| {
-                this.update(cx, |view, cx| {
-                    if view.search_debounce_token == token {
-                        view.apply_search_scan(SearchScanKind::Full, true);
-                        view.scroll_to_current_match(cx);
-                        view.notify_search_inline_input(cx);
-                    }
-                })
-            });
-        })
-        .detach();
     }
 
     /// Whether AppKit draws the search bar (native tab windows on macOS).
@@ -588,7 +643,7 @@ impl TerminalView {
                     total,
                     self.search_input.text().is_empty(),
                     invalid_pattern,
-                    self.search_scan_incomplete,
+                    self.search_history_status(),
                 ),
                 invalid_pattern,
                 case_sensitive: self.search_state.is_case_sensitive(),
@@ -671,7 +726,7 @@ impl TerminalView {
             total,
             query_empty,
             has_error,
-            self.search_scan_incomplete,
+            self.search_history_status(),
         );
         let radius = SEARCH_OVERLAY_GEOMETRY.control_radius;
 
@@ -1035,154 +1090,298 @@ impl TerminalView {
     }
 }
 
+#[derive(Default)]
 struct SearchLineSnapshot {
     first_line: i32,
     text: String,
-    ranges: Vec<Range<usize>>,
-    mappings: Vec<SearchLineMapping>,
+    lines: Vec<Option<(Range<usize>, SearchLineMapping)>>,
+    previous_cell_start: usize,
 }
 
 impl SearchLineSnapshot {
-    const MISSING_LINE: usize = usize::MAX;
-
-    fn new(first_line: i32, line_count: usize) -> Self {
-        Self {
-            first_line,
-            text: String::new(),
-            ranges: Vec::with_capacity(line_count),
-            mappings: vec![SearchLineMapping::default(); line_count],
+    fn push_cell(&mut self, line: i32, col: usize, cell: TerminalCellRef<'_>) {
+        if self.lines.is_empty() {
+            self.first_line = line;
         }
-    }
-
-    fn line(&self, line_idx: i32) -> Option<&str> {
-        let offset = usize::try_from(line_idx.checked_sub(self.first_line)?).ok()?;
-        let range = self.ranges.get(offset)?;
-        if range.start == Self::MISSING_LINE {
-            return None;
+        let index = (line - self.first_line) as usize;
+        if index >= self.lines.len() {
+            self.lines.resize_with(index + 1, || None);
         }
-        self.text.get(range.clone())
+        let (range, mapping) = self.lines[index].get_or_insert_with(|| {
+            let start = self.text.len();
+            (start..start, SearchLineMapping::default())
+        });
+        if cell.is_trailing_wide_spacer() {
+            if col > 0
+                && let Some(start) = self.previous_cell_start.checked_sub(range.start)
+            {
+                mapping.record_cell(&self.text[range.start..], start, col - 1, 2);
+            }
+            return;
+        }
+        self.previous_cell_start = self.text.len();
+        let character = cell.character();
+        if cell.is_hidden() || cell.is_wide_spacer() || character == '\0' || character.is_control()
+        {
+            self.text.push(' ');
+        } else {
+            self.text.push(character);
+            cell.append_combining_to(&mut self.text);
+        }
+        mapping.record_cell(
+            &self.text[range.start..],
+            self.previous_cell_start - range.start,
+            col,
+            1,
+        );
+        range.end = self.text.len();
     }
 
-    fn last_line(&self) -> i32 {
-        i32::try_from(self.ranges.len().saturating_sub(1))
-            .ok()
-            .and_then(|offset| self.first_line.checked_add(offset))
-            .unwrap_or(self.first_line)
+    fn mapped_line(&self, line: i32) -> Option<(&str, &SearchLineMapping)> {
+        let index = usize::try_from(line.checked_sub(self.first_line)?).ok()?;
+        let (range, mapping) = self.lines.get(index)?.as_ref()?;
+        Some((&self.text[range.clone()], mapping))
     }
 
-    fn mapped_line(&self, line_idx: i32) -> Option<(&str, &SearchLineMapping)> {
-        let offset = usize::try_from(line_idx.checked_sub(self.first_line)?).ok()?;
-        Some((self.line(line_idx)?, self.mappings.get(offset)?))
+    #[cfg(test)]
+    fn line(&self, line: i32) -> Option<&str> {
+        self.mapped_line(line).map(|(text, _)| text)
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.ranges.len()
+        self.lines.len()
     }
 
     #[cfg(test)]
     fn lines(&self) -> impl Iterator<Item = &str> {
-        self.ranges
-            .iter()
-            .filter(|range| range.start != Self::MISSING_LINE)
-            .filter_map(|range| self.text.get(range.clone()))
+        self.lines.iter().filter_map(|line| {
+            let (range, _) = line.as_ref()?;
+            self.text.get(range.clone())
+        })
     }
 }
 
-fn collect_search_line_texts(
-    terminal: &Terminal,
-    start_line: i32,
-    end_line: i32,
-) -> SearchLineSnapshot {
-    let mut line_texts = None;
-    let mut previous_cell_start = 0;
-    let captured_range =
-        terminal.for_each_line_cell_range(start_line, end_line, |range, line_idx, col, cell| {
-            let snapshot = line_texts.get_or_insert_with(|| {
-                let first = start_line.max(range.first_line);
-                let last = end_line.min(range.last_line);
-                let line_count = inclusive_line_count(first, last);
-                let mut snapshot = SearchLineSnapshot::new(first, line_count);
-                snapshot.ranges.resize(
-                    line_count,
-                    SearchLineSnapshot::MISSING_LINE..SearchLineSnapshot::MISSING_LINE,
-                );
-                snapshot
-                    .text
-                    .reserve(line_count.saturating_mul(range.columns));
-                snapshot
-            });
-            let Some(index) = line_idx
-                .checked_sub(snapshot.first_line)
-                .and_then(|offset| usize::try_from(offset).ok())
-            else {
-                return;
-            };
-            let Some(cell_range) = snapshot.ranges.get_mut(index) else {
-                return;
-            };
-            if cell_range.start == SearchLineSnapshot::MISSING_LINE {
-                *cell_range = snapshot.text.len()..snapshot.text.len();
-            }
-            let character = cell.character();
-            if cell.is_trailing_wide_spacer() {
-                if col > 0 {
-                    snapshot.mappings[index].record_cell(
-                        &snapshot.text[cell_range.start..],
-                        previous_cell_start - cell_range.start,
-                        col - 1,
-                        2,
-                    );
-                }
-                return;
-            }
-            previous_cell_start = snapshot.text.len();
-            if cell.is_hidden()
-                || cell.is_wide_spacer()
-                || character == '\0'
-                || character.is_control()
-            {
-                snapshot.text.push(' ');
-            } else {
-                snapshot.text.push(character);
-                cell.append_combining_to(&mut snapshot.text);
-            }
-            snapshot.mappings[index].record_cell(
-                &snapshot.text[cell_range.start..],
-                previous_cell_start - cell_range.start,
-                col,
-                1,
-            );
-            cell_range.end = snapshot.text.len();
-        });
-
-    line_texts.unwrap_or_else(|| {
-        let Some(range) = captured_range else {
-            return SearchLineSnapshot::new(start_line, 0);
-        };
-        let first = start_line.max(range.first_line);
-        let last = end_line.min(range.last_line);
-        let line_count = inclusive_line_count(first, last);
-        let mut snapshot = SearchLineSnapshot::new(first, line_count);
-        snapshot.ranges.resize(
-            line_count,
-            SearchLineSnapshot::MISSING_LINE..SearchLineSnapshot::MISSING_LINE,
-        );
-        snapshot
-    })
+fn scan_history(
+    terminal: &TerminalSearcher,
+    engine: &SearchEngine,
+    cancelled: impl Fn() -> bool,
+) -> Option<Result<(u64, SearchResults), SearchReadError>> {
+    let metadata = terminal.search_metadata();
+    let chunk_lines = (SEARCH_CHUNK_CELL_LIMIT / i32::from(metadata.cols.max(1)))
+        .clamp(1, SEARCH_CHUNK_LINE_LIMIT);
+    let mut first = -(metadata.history_size as i32);
+    let last = i32::from(metadata.rows) - 1;
+    let mut matches = Vec::new();
+    while first <= last {
+        if cancelled() {
+            return None;
+        }
+        let end = (first + chunk_lines - 1).min(last);
+        let mut text = SearchLineSnapshot::default();
+        if let Err(error) = terminal.visit_search_lines(metadata, first, end, |line, col, cell| {
+            text.push_cell(line, col, TerminalCellRef(cell));
+        }) {
+            return Some(Err(error));
+        }
+        engine.append_mapped_matches(first..=end, |line| text.mapped_line(line), &mut matches);
+        first = end + 1;
+    }
+    if cancelled() {
+        return None;
+    }
+    matches.reverse();
+    Some(Ok((
+        metadata.generation,
+        SearchResults::from_matches(matches),
+    )))
 }
 
-fn inclusive_line_count(first: i32, last: i32) -> usize {
-    if first > last {
-        return 0;
-    }
-    usize::try_from(i64::from(last) - i64::from(first) + 1).unwrap_or(usize::MAX)
+#[cfg(test)]
+fn collect_search_line_texts(terminal: &Terminal, first: i32, last: i32) -> SearchLineSnapshot {
+    let mut text = SearchLineSnapshot::default();
+    terminal.for_each_line_cell_range(first, last, |_, line, col, cell| {
+        text.push_cell(line, col, cell);
+    });
+    text
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::{AppContext, TestAppContext, WindowHandle, WindowOptions};
     use termy_core::TerminalSize;
+
+    fn search_test_window(cx: &TestAppContext, buffers: &[&[u8]]) -> WindowHandle<TerminalView> {
+        cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                cx.new(|cx| {
+                    let config = AppConfig {
+                        tmux_enabled: false,
+                        multiplexer_enabled: false,
+                        native_tab_persistence: false,
+                        sidebar_enabled: false,
+                        ..AppConfig::default()
+                    };
+                    let mut view = TerminalView::new_for_window(window, cx, config, true);
+                    for (index, output) in buffers.iter().enumerate() {
+                        let size = TerminalSize::default();
+                        let terminal = Terminal::new_test_display(size);
+                        terminal.with_core_terminal(|core| core.set_scrollback_history(4096));
+                        terminal.hydrate_output(output);
+                        if let Some(tab) = view.session.tabs.first_mut() {
+                            tab.panes.push(TerminalPane::new_native(
+                                format!("search-pane-{index}"),
+                                size.cols * index as u16,
+                                0,
+                                size.cols,
+                                size.rows,
+                                terminal,
+                            ));
+                        } else {
+                            let id = view.allocate_tab_id();
+                            view.session.tabs.push(TerminalView::create_native_tab(
+                                id, terminal, size.cols, size.rows, None,
+                            ));
+                        }
+                    }
+                    view
+                })
+            })
+            .unwrap()
+        })
+    }
+
+    fn finish_debounced_search(cx: &TestAppContext) {
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(Duration::from_millis(SEARCH_DEBOUNCE_MS));
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn full_search_opens_with_viewport_matches_then_adds_large_history(cx: &mut TestAppContext) {
+        let mut output = String::from("界sample sample\r\n");
+        output.push_str(&"ordinary output\r\n".repeat(2048));
+        output.push_str("sample");
+        let window = search_test_window(cx, &[output.as_bytes()]);
+        cx.update(|cx| {
+            window
+                .update(cx, |view, _, cx| {
+                    view.search_input.set_text("sample".into());
+                    view.open_search(cx);
+                    assert_eq!(view.search_state.results().count(), 1);
+                })
+                .unwrap();
+        });
+
+        finish_debounced_search(cx);
+        cx.update(|cx| {
+            window
+                .update(cx, |view, _, _| {
+                    let matches = view.search_state.results().matches();
+                    let columns: Vec<_> =
+                        matches.iter().map(|m| (m.start_col, m.end_col)).collect();
+                    assert_eq!(columns, [(0, 6), (9, 15), (2, 8)]);
+                    assert_eq!(matches[1].line, matches[2].line);
+                    assert!(matches[1].line < matches[0].line);
+                })
+                .unwrap();
+        });
+    }
+
+    #[gpui_kit::test]
+    fn full_search_keeps_only_the_latest_query_and_options(cx: &mut TestAppContext) {
+        let output = format!("old\r\ncase\r\n    CASE\r\n{}CASE", "line\r\n".repeat(256));
+        let window = search_test_window(cx, &[output.as_bytes()]);
+        cx.update(|cx| {
+            window
+                .update(cx, |view, _, cx| {
+                    view.search_input.set_text("old".into());
+                    view.open_search(cx);
+                    view.search_input.set_text("CASE".into());
+                    view.handle_search_input_changed(cx);
+                    view.execute_search_command_action(
+                        CommandAction::ToggleSearchCaseSensitive,
+                        cx,
+                    );
+                    assert_eq!(view.search_state.results().count(), 1);
+                })
+                .unwrap();
+        });
+        finish_debounced_search(cx);
+        cx.update(|cx| {
+            window
+                .update(cx, |view, _, _| {
+                    let columns: Vec<_> = view
+                        .search_state
+                        .results()
+                        .matches()
+                        .iter()
+                        .map(|m| m.start_col)
+                        .collect();
+                    assert_eq!(columns, [0, 4]);
+                })
+                .unwrap();
+        });
+    }
+
+    #[gpui_kit::test]
+    fn full_search_replaces_pending_matches_when_focus_switches_panes(cx: &mut TestAppContext) {
+        let spacer = "line\r\n".repeat(256);
+        let left = format!("old-target\r\n{spacer}left target");
+        let right = format!("  target\r\n{spacer}right target");
+        let window = search_test_window(cx, &[left.as_bytes(), right.as_bytes()]);
+        cx.update(|cx| {
+            window
+                .update(cx, |view, _, cx| {
+                    view.search_input.set_text("target".into());
+                    view.open_search(cx);
+                    assert!(view.focus_pane_target("search-pane-1", cx));
+                    let current = view.search_state.results().current().unwrap();
+                    assert_eq!(current.start_col, 6);
+                })
+                .unwrap();
+        });
+        finish_debounced_search(cx);
+        cx.update(|cx| {
+            window
+                .update(cx, |view, _, _| {
+                    let columns: Vec<_> = view
+                        .search_state
+                        .results()
+                        .matches()
+                        .iter()
+                        .map(|m| m.start_col)
+                        .collect();
+                    assert_eq!(columns, [6, 2]);
+                })
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn history_scan_stops_at_a_chunk_boundary_after_cancellation_or_output() {
+        let terminal = Terminal::new_test_display(TerminalSize::default());
+        terminal.hydrate_output("sample line\r\n".repeat(256).as_bytes());
+        let reader = terminal
+            .with_core_terminal(NativeTerminal::searcher)
+            .unwrap();
+        let mut engine = SearchEngine::new(Default::default());
+        engine.set_pattern("sample").unwrap();
+
+        let started = Cell::new(false);
+        assert!(scan_history(&reader, &engine, || started.replace(true)).is_none());
+
+        started.set(false);
+        let outcome = scan_history(&reader, &engine, || {
+            if started.replace(true) {
+                terminal.hydrate_output(b"next sample\r\n");
+            }
+            false
+        });
+        assert!(matches!(outcome, Some(Err(SearchReadError::Stale))));
+    }
 
     #[test]
     fn search_prefill_ignores_empty_selection() {
@@ -1211,13 +1410,16 @@ mod tests {
 
     #[test]
     fn search_counter_label_hides_empty_query_without_results() {
-        assert_eq!(search_counter_label(0, 0, true, false, false), None);
+        assert_eq!(
+            search_counter_label(0, 0, true, false, SearchHistoryStatus::Complete),
+            None
+        );
     }
 
     #[test]
     fn search_counter_label_reports_zero_results_for_non_empty_query() {
         assert_eq!(
-            search_counter_label(0, 0, false, false, false),
+            search_counter_label(0, 0, false, false, SearchHistoryStatus::Complete),
             Some("No matches".to_string())
         );
     }
@@ -1225,7 +1427,7 @@ mod tests {
     #[test]
     fn search_counter_label_reports_current_result_position() {
         assert_eq!(
-            search_counter_label(3, 12, false, false, false),
+            search_counter_label(3, 12, false, false, SearchHistoryStatus::Complete),
             Some("3 of 12".to_string())
         );
     }
@@ -1233,16 +1435,20 @@ mod tests {
     #[test]
     fn search_counter_label_marks_incomplete_scans() {
         assert_eq!(
-            search_counter_label(1, 4, false, false, true),
+            search_counter_label(1, 4, false, false, SearchHistoryStatus::Pending),
             Some("1 of 4+".to_string())
         );
         assert_eq!(
-            search_counter_label(0, 0, false, false, true),
+            search_counter_label(0, 0, false, false, SearchHistoryStatus::Pending),
             Some("Searching…".to_string())
         );
         assert_eq!(
-            search_counter_label(0, 0, false, true, false),
+            search_counter_label(0, 0, false, true, SearchHistoryStatus::Complete),
             Some("Invalid pattern".to_string())
+        );
+        assert_eq!(
+            search_counter_label(0, 0, false, false, SearchHistoryStatus::Unavailable),
+            Some("Viewport only".to_string())
         );
     }
 

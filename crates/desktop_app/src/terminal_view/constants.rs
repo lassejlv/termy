@@ -68,7 +68,6 @@ pub(super) const SEARCH_BAR_WIDTH: f32 = 460.0;
 pub(super) const SEARCH_BAR_HEIGHT: f32 = 46.0;
 pub(super) const SEARCH_BAR_INSET: f32 = 14.0;
 pub(super) const SEARCH_DEBOUNCE_MS: u64 = 70;
-pub(super) const SEARCH_SYNC_LINE_LIMIT: i32 = 512;
 pub(super) const TMUX_RESIZE_ERROR_TOAST_DEBOUNCE_MS: u64 = 2000;
 pub(super) const DEBUG_OVERLAY_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
 #[cfg(target_os = "windows")]
