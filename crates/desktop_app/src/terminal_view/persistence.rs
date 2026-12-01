@@ -1601,12 +1601,12 @@ mod tests {
         .unwrap()
     }
 
-    fn open_test_pane(size: TerminalSize, buffer: Option<&[u8]>) -> Result<Terminal, String> {
+    fn open_test_pane(size: TerminalSize, buffer: Option<&[u8]>) -> Terminal {
         let terminal = Terminal::new_test_display(size);
         if let Some(buffer) = buffer {
             terminal.hydrate_output(buffer);
         }
-        Ok(terminal)
+        terminal
     }
 
     fn restore_store() -> (tempfile::TempDir, Arc<WorkspaceStore>) {
@@ -1649,7 +1649,7 @@ mod tests {
                 if size.cols == 80 {
                     return Err("test pane could not start".into());
                 }
-                open_test_pane(size, buffer)
+                Ok(open_test_pane(size, buffer))
             });
             window
                 .update(cx, |view, _, cx| {
@@ -1675,7 +1675,8 @@ mod tests {
                     view.sync_persisted_native_workspace();
                     assert_eq!(store.load_session().unwrap().as_ref(), Some(&saved));
 
-                    view.restored_pane_opener = Some(open_test_pane);
+                    view.restored_pane_opener =
+                        Some(|size, buffer| Ok(open_test_pane(size, buffer)));
                     view.switch_workspace(0, cx);
                     assert_eq!(view.session.tabs[0].manual_title.as_deref(), Some("Build"));
                     view.session.tabs[0].manual_title = Some("Build recovered".into());
@@ -1718,7 +1719,7 @@ mod tests {
                 if size.cols == 41 {
                     return Err("test split could not start".into());
                 }
-                open_test_pane(size, buffer)
+                Ok(open_test_pane(size, buffer))
             })
             .update(cx, |view, _, cx| {
                 assert!(!view.restore_startup_native_session(preload(&store), cx));
@@ -1765,7 +1766,7 @@ mod tests {
                 view.sync_persisted_native_workspace();
                 assert_eq!(store.load_session().unwrap().as_ref(), Some(&saved));
 
-                view.restored_pane_opener = Some(open_test_pane);
+                view.restored_pane_opener = Some(|size, buffer| Ok(open_test_pane(size, buffer)));
                 view.load_named_layout("Replacement", cx).unwrap();
                 let updated = store.load_session().unwrap().unwrap();
                 assert_eq!(
@@ -1781,14 +1782,16 @@ mod tests {
     fn absent_local_session_allows_autosave(cx: &mut TestAppContext) {
         let (_dir, store) = restore_store();
         cx.update(|cx| {
-            restore_window(cx, store.clone(), open_test_pane)
-                .update(cx, |view, _, cx| {
-                    assert_eq!(store.load_session().unwrap(), None);
-                    assert!(!view.restore_startup_native_session(preload(&store), cx));
-                    view.sync_persisted_native_workspace();
-                    assert_eq!(store.load_session().unwrap().unwrap().workspaces.len(), 1);
-                })
-                .unwrap();
+            restore_window(cx, store.clone(), |size, buffer| {
+                Ok(open_test_pane(size, buffer))
+            })
+            .update(cx, |view, _, cx| {
+                assert_eq!(store.load_session().unwrap(), None);
+                assert!(!view.restore_startup_native_session(preload(&store), cx));
+                view.sync_persisted_native_workspace();
+                assert_eq!(store.load_session().unwrap().unwrap().workspaces.len(), 1);
+            })
+            .unwrap();
         });
     }
 
@@ -1805,7 +1808,7 @@ mod tests {
         cx.update(|cx| {
             restore_window(cx, store.clone(), |size, buffer| {
                 assert_eq!(size.cols, 80, "inactive panes must stay cold");
-                open_test_pane(size, buffer)
+                Ok(open_test_pane(size, buffer))
             })
             .update(cx, |view, _, cx| {
                 assert!(view.restore_startup_native_session(preload(&store), cx));
