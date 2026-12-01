@@ -1,3 +1,7 @@
+use serde_wincode::{
+    SerdeCompat,
+    wincode::{Deserialize as _, Serialize as _},
+};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -20,9 +24,9 @@ impl RemoteTransport for Host {
     fn request(&self, command: RemoteCommand) -> anyhow::Result<RemoteReply> {
         let reply = remote::execute(&mut self.0.lock().unwrap(), command);
         // Exercise the same image serialization boundary as the session host.
-        let bytes = bincode::serialize(&reply)?;
+        let bytes = SerdeCompat::<RemoteReply>::serialize(&reply)?;
         self.1.fetch_add(bytes.len(), Ordering::Relaxed);
-        Ok(bincode::deserialize(&bytes)?)
+        Ok(SerdeCompat::<RemoteReply>::deserialize(&bytes)?)
     }
 
     fn send(&self, command: RemoteCommand) {

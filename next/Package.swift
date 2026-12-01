@@ -17,7 +17,7 @@ let package = Package(
         .package(path: "../remote"),
         // Automatic updates. Keep in step with scripts/fetch-sparkle.sh, whose
         // sign_update signs the releases this version installs.
-        .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.0"),
+        .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.1"),
     ],
     targets: [
         // Layout tree, fuzzy matching and naming: no AppKit, no libtermy.
@@ -59,5 +59,6 @@ let package = Package(
             name: "TermyNextCoreTests",
             dependencies: ["TermyNextCore"]
         ),
+        .testTarget(name: "CLuaTests", dependencies: ["CLua"]),
     ]
 )

@@ -18,18 +18,15 @@ test('release requests are fresh, unauthenticated, and desktop-only', async () =
   const originalFetch = globalThis.fetch;
   const requests: { url: string; headers: Record<string, string> }[] = [];
   let version = 'v1.0.0';
-  globalThis.fetch = Object.assign(
-    async (input: string | URL | Request, init?: RequestInit) => {
-      const url = String(input);
-      requests.push({ url, headers: init?.headers as Record<string, string> });
-      if (url.endsWith('/releases/tags/v9.9.9')) {
-        return new Response('not found', { status: 404 });
-      }
-      if (url.includes('/releases/tags/')) return Response.json(release(version));
-      return Response.json([release(version), release('sdk-v0.1.0')]);
-    },
-    { preconnect: originalFetch.preconnect },
-  );
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    requests.push({ url, headers: init?.headers as Record<string, string> });
+    if (url.endsWith('/releases/tags/v9.9.9')) {
+      return new Response('not found', { status: 404 });
+    }
+    if (url.includes('/releases/tags/')) return Response.json(release(version));
+    return Response.json([release(version), release('sdk-v0.1.0')]);
+  };
   try {
     assert.deepEqual(
       (await fetchGitHubReleases()).map((r) => r.tagName),

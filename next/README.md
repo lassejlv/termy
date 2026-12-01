@@ -305,7 +305,7 @@ on every frame. Reduce Motion in System Settings turns all of it off.
 | `Sources/TermyNext/Glass.swift` | `GlassView` (Liquid Glass with fallback), `GlassPanel`, and `Motion` timing and transitions. |
 | `Sources/TermyNext/Commands.swift` | Every command with its title and shortcut; menus and the palette are built from it. |
 | `Sources/TermyNext/Plugins` | Lua plugins: the runtime and `termy.*`/`rex.*` API (`PluginHost`), Rex's control API over sessions, tabs and panes (`PluginAPI`), the socket and `rex` command (`PluginServer`, `PluginCLIRunner`). |
-| `Sources/CLua` | Lua 5.4.7, vendored unmodified. |
+| `Sources/CLua` | Lua 5.4.9 and the Swift bridge. The [vendor notice](Sources/CLua/LICENSE) records the source, checksum, and upstream fixes. |
 
 ## Releasing
 

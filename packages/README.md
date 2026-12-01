@@ -206,11 +206,10 @@ Requires Rust with `wasm32-unknown-unknown`, `wasm-bindgen-cli` 0.2.128
 cd packages
 bun install
 bun run build        # wasm + every package (the pty addon builds separately)
+bun run build:pty-native   # @termysh/pty addon for this machine
 bun run typecheck
 bun run test
 cargo test -p termy_wasm
-bun run build:pty-native   # @termysh/pty addon for this machine
-bunx vitest run pty
 python3 -m http.server -d . 4719   # then open http://localhost:4719/demo/
 ```
 

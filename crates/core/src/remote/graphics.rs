@@ -174,6 +174,10 @@ impl GraphicsDecoder {
 mod tests {
     use super::*;
     use crate::{Terminal, TerminalSize};
+    use serde_wincode::{
+        SerdeCompat,
+        wincode::{Deserialize as _, Serialize as _},
+    };
 
     /// One subscription: an encoder, the wire and a decoder, counting the
     /// image bytes sent.
@@ -198,14 +202,15 @@ mod tests {
             let (_, placements) = terminal.kitty_graphics_snapshot();
             let (uploads, update) = self.encoder.encode(&placements);
             for upload in uploads {
-                let wire = bincode::serialize(&upload).unwrap();
+                let wire = SerdeCompat::<ImageUpload>::serialize(&upload).unwrap();
                 self.sent += wire.len();
-                self.decoder.insert(bincode::deserialize(&wire).unwrap());
+                self.decoder
+                    .insert(SerdeCompat::<ImageUpload>::deserialize(&wire).unwrap());
             }
-            let wire = bincode::serialize(&update).unwrap();
+            let wire = SerdeCompat::<GraphicsUpdate>::serialize(&update).unwrap();
             let decoded = self
                 .decoder
-                .decode(bincode::deserialize(&wire).unwrap())
+                .decode(SerdeCompat::<GraphicsUpdate>::deserialize(&wire).unwrap())
                 .unwrap();
             assert_eq!(decoded.len(), placements.len());
             for (decoded, placement) in decoded.iter().zip(&placements) {

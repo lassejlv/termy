@@ -4,6 +4,7 @@ use super::*;
 
 #[test]
 fn authentication_and_pre_authentication_message_limit() {
+    use serde_wincode::{SerdeCompat, wincode::Serialize as _};
     use std::os::unix::fs::PermissionsExt;
     let host = Host::new();
     let endpoint = host.root.join("endpoint.json");
@@ -17,7 +18,7 @@ fn authentication_and_pre_authentication_message_limit() {
     enum Greeting {
         Hello { version: u32, token: String },
     }
-    let bad_greeting = bincode::serialize(&Greeting::Hello {
+    let bad_greeting = SerdeCompat::<Greeting>::serialize(&Greeting::Hello {
         version: value["version"].as_u64().unwrap() as u32,
         token: "wrong token".into(),
     })

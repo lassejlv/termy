@@ -350,6 +350,10 @@ impl DamageTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_wincode::{
+        SerdeCompat,
+        wincode::{Deserialize as _, Serialize as _},
+    };
 
     fn terminal(cols: u16, rows: u16) -> Terminal {
         Terminal::new_display(
@@ -366,10 +370,6 @@ mod tests {
         Arc::new(RemoteState::capture(terminal))
     }
 
-    fn encoded_len(update: &FrameUpdate) -> usize {
-        bincode::serialize(update).unwrap().len()
-    }
-
     /// Sends `state` through `encoder` and the wire, and applies it on
     /// `shown` like a client.
     fn roundtrip(
@@ -378,9 +378,9 @@ mod tests {
         state: &Arc<RemoteState>,
     ) -> (RemoteState, FrameChange, usize) {
         let update = encoder.encode(state);
-        let bytes = encoded_len(&update);
-        let update: FrameUpdate =
-            bincode::deserialize(&bincode::serialize(&update).unwrap()).unwrap();
+        let wire = SerdeCompat::<FrameUpdate>::serialize(&update).unwrap();
+        let bytes = wire.len();
+        let update = SerdeCompat::<FrameUpdate>::deserialize(&wire).unwrap();
         let (applied, change) = update.apply(shown).unwrap();
         assert!(
             applied.same_frame(state),

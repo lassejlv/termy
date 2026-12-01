@@ -74,13 +74,12 @@ fn store_error(context: &str, error: sqlx::Error) -> String {
 }
 
 async fn table_has_column(pool: &SqlitePool, table: &str, column: &str) -> Result<bool, String> {
-    let columns = sqlx::query(&format!("PRAGMA table_info({table})"))
-        .fetch_all(pool)
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)")
+        .bind(table)
+        .bind(column)
+        .fetch_one(pool)
         .await
-        .map_err(|error| store_error("Failed to inspect workspace store schema", error))?;
-    Ok(columns
-        .iter()
-        .any(|row| row.get::<String, _>("name") == column))
+        .map_err(|error| store_error("Failed to inspect workspace store schema", error))
 }
 
 async fn ensure_workspace_columns(pool: &SqlitePool) -> Result<(), String> {
@@ -641,10 +640,12 @@ mod tests {
                 .filename(&path)
                 .create_if_missing(true);
             let pool = SqlitePool::connect_with(options).await.expect("connect");
-            sqlx::raw_sql(&SCHEMA.replace(",\n    zoomed INTEGER NOT NULL DEFAULT 0", ""))
-                .execute(&pool)
-                .await
-                .expect("old schema");
+            sqlx::raw_sql(sqlx::AssertSqlSafe(
+                SCHEMA.replace(",\n    zoomed INTEGER NOT NULL DEFAULT 0", ""),
+            ))
+            .execute(&pool)
+            .await
+            .expect("old schema");
             assert!(!table_has_column(&pool, "tabs", "zoomed").await.unwrap());
             pool.close().await;
         });

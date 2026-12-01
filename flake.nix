@@ -29,8 +29,6 @@
           alsa-lib
           fontconfig
           freetype
-          libgit2
-          openssl
           sqlite
           vulkan-loader
           wayland

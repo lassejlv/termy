@@ -1,3 +1,5 @@
+use skrifa::prelude::{FontRef, LocationRef, MetadataProvider, Size};
+use skrifa::raw::TableProvider;
 use std::sync::OnceLock;
 
 use crate::config_core::{AppConfig, DEFAULT_LINE_HEIGHT, MAX_LINE_HEIGHT, MIN_LINE_HEIGHT};
@@ -112,16 +114,19 @@ fn query_font(database: &fontdb::Database, font_family: &str) -> Option<fontdb::
 }
 
 fn measure_cell_width_from_font_data(data: &[u8], face_index: u32, font_size: f32) -> Option<f32> {
-    let face = ttf_parser::Face::parse(data, face_index).ok()?;
-    let units_per_em = f32::from(face.units_per_em());
+    let face = FontRef::from_index(data, face_index).ok()?;
+    let units_per_em = f32::from(face.head().ok()?.units_per_em());
     if units_per_em <= 0.0 {
         return None;
     }
 
+    let charmap = face.charmap();
     let glyph_id = METRIC_GLYPHS
         .into_iter()
-        .find_map(|glyph| face.glyph_index(glyph))?;
-    let advance = f32::from(face.glyph_hor_advance(glyph_id)?);
+        .find_map(|glyph| charmap.map(glyph))?;
+    let advance = face
+        .glyph_metrics(Size::unscaled(), LocationRef::default())
+        .advance_width(glyph_id)?;
     let cell_width = advance * font_size / units_per_em;
     (cell_width.is_finite() && cell_width > 0.0).then_some(cell_width)
 }

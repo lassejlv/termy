@@ -66,7 +66,7 @@ const REVIEWED_LICENSE_EXCEPTIONS: &[LicenseException] = &[
     },
     LicenseException {
         name: "clipboard-win",
-        version: "5.4.1",
+        version: "5.4.3",
         license: "BSL-1.0",
         source_contains: "crates.io-index",
         reason: "permissive Boost license; Windows backend for clipboard-rs",

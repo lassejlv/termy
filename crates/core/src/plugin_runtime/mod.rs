@@ -18,7 +18,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 mod context;
@@ -3643,6 +3643,7 @@ fn plugin_limit_error(id: &str) -> String {
 /// enabled-plugin limit, taken in ID order) is left out and reported in
 /// `errors`, and the others still load.
 fn discover_plugins(plugins_dir: &Path) -> Result<DiscoveredPlugins, String> {
+    let now = SystemTime::now();
     let PluginDirectoryScan { roots, mut errors } = scan_plugin_directory(plugins_dir)?;
     let mut candidates = Vec::new();
     for (id, root) in roots {
@@ -3674,7 +3675,7 @@ fn discover_plugins(plugins_dir: &Path) -> Result<DiscoveredPlugins, String> {
         let mut source_hasher = Sha256::new();
         source_hasher.update(BUNDLE_CACHE_FORMAT);
         for entry in entries {
-            let digest = match plugin_file_digest(&entry) {
+            let digest = match plugin_file_digest(&entry, now) {
                 Ok(digest) => digest,
                 Err(error) => {
                     errors.push(error);
@@ -3842,23 +3843,33 @@ fn read_plugin_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
 /// Path, modification time, length and, on Unix, inode and status-change
 /// time, which tools that restore modification times (`cp -p`, `rsync -t`)
 /// can't preserve.
-type PluginFileDigestKey = (PathBuf, std::time::SystemTime, u64, [i64; 3]);
+type PluginFileDigestKey = (PathBuf, SystemTime, u64, [i64; 3]);
 
-fn plugin_file_change_stamp(metadata: &fs::Metadata) -> [i64; 3] {
+fn settled_plugin_file_key(
+    entry: &PluginTreeEntry,
+    now: SystemTime,
+) -> Option<PluginFileDigestKey> {
+    const RACY_MODIFICATION: Duration = Duration::from_secs(2);
+    let cutoff = now.checked_sub(RACY_MODIFICATION)?;
+    let metadata = &entry.metadata;
+    let modified = metadata.modified().ok()?;
+    if modified > cutoff {
+        return None;
+    }
     #[cfg(unix)]
-    {
+    let change_stamp = {
         use std::os::unix::fs::MetadataExt;
-        [
-            metadata.ino() as i64,
-            metadata.ctime(),
-            metadata.ctime_nsec(),
-        ]
-    }
+        let cutoff = cutoff.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+        let cutoff_secs = i64::try_from(cutoff.as_secs()).ok()?;
+        let changed = (metadata.ctime(), metadata.ctime_nsec());
+        if changed > (cutoff_secs, i64::from(cutoff.subsec_nanos())) {
+            return None;
+        }
+        [metadata.ino() as i64, changed.0, changed.1]
+    };
     #[cfg(not(unix))]
-    {
-        let _ = metadata;
-        [0; 3]
-    }
+    let change_stamp = [0; 3];
+    Some((entry.path.clone(), modified, metadata.len(), change_stamp))
 }
 
 fn plugin_file_digests() -> &'static Mutex<HashMap<PluginFileDigestKey, [u8; 32]>> {
@@ -3869,26 +3880,10 @@ fn plugin_file_digests() -> &'static Mutex<HashMap<PluginFileDigestKey, [u8; 32]
 
 /// SHA-256 of a plugin file, cached by [`PluginFileDigestKey`] so refreshing
 /// the catalog (on every palette open) doesn't rehash unchanged sources.
-fn plugin_file_digest(entry: &PluginTreeEntry) -> Result<[u8; 32], String> {
+fn plugin_file_digest(entry: &PluginTreeEntry, now: SystemTime) -> Result<[u8; 32], String> {
     // Entries cached per file, across every plugin directory in use.
     const MAX_CACHED_DIGESTS: usize = MAX_INSTALLED_PLUGINS * 256;
-    // A file changed again within the timestamp granularity could keep its
-    // modification time and length, so recently modified files aren't cached.
-    const RACY_MODIFICATION: Duration = Duration::from_secs(2);
-
-    let key = entry.metadata.modified().ok().and_then(|modified| {
-        let settled = modified
-            .elapsed()
-            .is_ok_and(|elapsed| elapsed >= RACY_MODIFICATION);
-        settled.then(|| {
-            (
-                entry.path.clone(),
-                modified,
-                entry.metadata.len(),
-                plugin_file_change_stamp(&entry.metadata),
-            )
-        })
-    });
+    let key = settled_plugin_file_key(entry, now);
     let digests = plugin_file_digests();
     if let Some(key) = &key
         && let Some(digest) = digests
