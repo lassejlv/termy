@@ -159,7 +159,7 @@ if [[ "$FORMAT" == "appimage" ]]; then
 fi
 
 log "Building $APP_NAME v$VERSION for $ARCH ($TARGET)"
-(cd "$REPO_ROOT" && cargo build --release --target "$TARGET" -p termy -p termy_cli)
+(cd "$REPO_ROOT" && cargo build --locked --release --target "$TARGET" -p termy -p termy_cli)
 
 CLI_BINARY_PATH="$TARGET_RELEASE_DIR/termy-cli"
 [[ -f "$BINARY_PATH" ]] || die "Binary not found at $BINARY_PATH"

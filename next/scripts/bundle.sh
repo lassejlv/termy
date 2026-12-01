@@ -34,13 +34,13 @@ sdk_dir="$(cd "$next_dir/../sdk/swift" && pwd)"
 
 if [[ "$universal" -eq 1 ]]; then
   "$sdk_dir/scripts/build-libtermy.sh" "$profile" --universal
-  universal_args=(-c "$profile" --package-path "$next_dir" --arch arm64 --arch x86_64)
+  universal_args=(-c "$profile" --package-path "$next_dir" --force-resolved-versions --arch arm64 --arch x86_64)
   swift build "${universal_args[@]}"
   # Where multi-architecture products land differs between SwiftPM versions.
   executable="$(swift build "${universal_args[@]}" --show-bin-path)/TermyNext"
 else
   "$sdk_dir/scripts/build-libtermy.sh" "$profile"
-  swift build -c "$profile" --package-path "$next_dir"
+  swift build -c "$profile" --package-path "$next_dir" --force-resolved-versions
   executable="$next_dir/.build/$profile/TermyNext"
 fi
 

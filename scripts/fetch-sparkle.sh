@@ -14,7 +14,11 @@ DEST="$REPO_ROOT/target/sparkle/$SPARKLE_VERSION"
 
 die() { echo "Error: $*" >&2; exit 1; }
 
-if [[ -d "$DEST/Sparkle.framework" && -x "$DEST/bin/sign_update" ]]; then
+if [[ $# -eq 1 && "$1" == "--fresh" ]]; then
+  DEST="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/sparkle-tools.XXXXXX")"
+elif [[ $# -ne 0 ]]; then
+  die "Usage: $0 [--fresh]"
+elif [[ -d "$DEST/Sparkle.framework" && -x "$DEST/bin/sign_update" ]]; then
   echo "$DEST"
   exit 0
 fi
@@ -32,5 +36,6 @@ rm -rf "$DEST"
 mkdir -p "$DEST"
 tar -xf "$archive" -C "$DEST"
 [[ -d "$DEST/Sparkle.framework" ]] || die "Sparkle.framework missing from the archive"
+[[ -x "$DEST/bin/sign_update" ]] || die "sign_update missing from the archive"
 
 echo "$DEST"

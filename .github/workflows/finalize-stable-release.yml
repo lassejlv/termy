@@ -5,8 +5,7 @@ on:
     types: [released]
 
 permissions:
-  contents: write
-  actions: write
+  contents: read
 
 concurrency:
   group: finalize-stable-release-${{ github.event.release.id }}
@@ -19,6 +18,9 @@ jobs:
     if: ${{ github.event.release.prerelease == false && github.event.release.draft == false && !startsWith(github.event.release.tag_name, 'next-') }}
     runs-on: ubuntu-latest
     timeout-minutes: 70
+    permissions:
+      contents: write
+      actions: write
     steps:
       - name: Wait for required release assets
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7

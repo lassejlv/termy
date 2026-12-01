@@ -23,7 +23,7 @@ target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
 lib_dir="$package_dir/lib"
 
 build() {
-  cargo build ${cargo_flags[@]+"${cargo_flags[@]}"} -p termy_core --lib --bin termy-session-host \
+  cargo build --locked ${cargo_flags[@]+"${cargo_flags[@]}"} -p termy_core --lib --bin termy-session-host \
     --manifest-path "$repo_root/Cargo.toml" "$@"
 }
 

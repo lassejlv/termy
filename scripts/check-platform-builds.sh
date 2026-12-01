@@ -62,7 +62,8 @@ run_native() {
     Linux)
       run_desktop_checks
       log "Checking Linux packaging script syntax"
-      bash -n scripts/build-linux.sh scripts/install-linux.sh
+      bash -n scripts/build-linux.sh
+      bash -n scripts/install-linux.sh
       ;;
     Darwin)
       run_desktop_checks

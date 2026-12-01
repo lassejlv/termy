@@ -21,7 +21,6 @@ on:
 
 permissions:
   contents: read
-  id-token: write # npm provenance
 
 concurrency:
   group: npm-publish
@@ -31,16 +30,33 @@ jobs:
   pty-native:
     uses: ./.github/workflows/pty-native.yml
 
-  publish:
+  build:
     needs: pty-native
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     defaults:
       run:
         working-directory: packages
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Validate package version
+        id: version
+        env:
+          VERSION: ${{ inputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [[ "$DRY_RUN" != true && "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::Publishing npm packages requires main."
+            exit 1
+          fi
+          bash ../scripts/validate-release-version.sh "$VERSION"
+          printf 'version=%s\n' "$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
@@ -68,7 +84,6 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -85,8 +100,10 @@ jobs:
         run: cargo test -p termy_wasm
 
       - name: Set version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          node scripts/set-version.mjs "${{ inputs.version }}"
+          node scripts/set-version.mjs "$VERSION"
           node pty/scripts/prepare-publish.mjs pty/binaries
           # The tests below load the addon for this runner.
           cp pty/binaries/termy-pty.linux-x64-gnu.node pty/
@@ -101,17 +118,56 @@ jobs:
           bun run typecheck
           bun run test
 
-      - name: Publish
+      - name: Pack tested packages
+        run: |
+          mkdir "$RUNNER_TEMP/npm-packs"
+          test -f core/dist/termy.wasm
+          for pkg in core web xterm pty/npm/* pty; do
+            npm pack "./$pkg" --ignore-scripts --pack-destination "$RUNNER_TEMP/npm-packs"
+          done
+
+      - name: Upload package tarballs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: npm-packs
+          path: ${{ runner.temp }}/npm-packs/*.tgz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main' && !inputs.dry_run
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: npm-publish
+    permissions:
+      contents: read
+      id-token: write # npm provenance
+    steps:
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+
+      - name: Download tested package tarballs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-packs
+          path: ${{ runner.temp }}/npm-packs
+          digest-mismatch: error
+
+      - name: Publish tarballs without running package scripts
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           DIST_TAG: ${{ inputs.dist_tag }}
-          DRY_RUN: ${{ inputs.dry_run }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
-          flags=(--access public --provenance --tag "$DIST_TAG")
-          if [[ "$DRY_RUN" == "true" ]]; then flags+=(--dry-run); fi
-          # Dependency order: core, then web, then xterm; PTY platform
-          # binaries before @termysh/pty, which lists them as optional.
-          for pkg in core web xterm pty/npm/*; do
-            (cd "$pkg" && npm publish "${flags[@]}")
+          case "$DIST_TAG" in latest|next|beta) ;; *) exit 1 ;; esac
+          cd "$RUNNER_TEMP/npm-packs"
+          archives=( "termysh-core-$VERSION.tgz" "termysh-web-$VERSION.tgz" "termysh-xterm-$VERSION.tgz"
+                     termysh-pty-*-"$VERSION.tgz" "termysh-pty-$VERSION.tgz" )
+          for archive in "${archives[@]}"; do test -f "$archive"; done
+          for archive in "${archives[@]}"; do
+            npm publish "./$archive" --ignore-scripts --access public --provenance --tag "$DIST_TAG"
           done
-          (cd pty && npm publish "${flags[@]}")
