@@ -3,15 +3,17 @@
 use std::collections::VecDeque;
 
 use super::super::command::is_control_completion_token;
-use super::super::types::TmuxControlError;
 #[cfg(test)]
 use super::super::types::TmuxControlErrorKind;
+use super::super::types::{TmuxControlError, TmuxNotification, TmuxPaneCapture};
+use super::coalescer::signal_event_wakeup;
 use flume::{Receiver, Sender, TryRecvError, TrySendError};
 
 pub const REQUEST_QUEUE_BOUND: usize = 1024;
 pub const PENDING_QUEUE_BOUND: usize = 1;
 pub const NOTIFICATION_QUEUE_BOUND: usize = 2048;
 pub const FATAL_EXIT_QUEUE_BOUND: usize = 1;
+const PANE_RECOVERY_BLOCKS: usize = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlCommandResult {
@@ -23,6 +25,7 @@ pub struct ControlRequest {
     pub command: String,
     pub completion_token: String,
     pub response_tx: Option<Sender<std::result::Result<ControlCommandResult, TmuxControlError>>>,
+    pub recovery_pane: Option<String>,
 }
 
 #[derive(Debug)]
@@ -31,6 +34,8 @@ pub struct PendingCommand {
     pub completion_token: String,
     pub response_tx: Option<Sender<std::result::Result<ControlCommandResult, TmuxControlError>>>,
     pub completion_tx: Sender<()>,
+    pub recovery_pane: Option<String>,
+    pub response_wakeup_tx: Option<Sender<()>>,
 }
 
 #[derive(Debug)]
@@ -40,6 +45,7 @@ pub struct TrackedPendingCommand {
     /// Output of the `%error` blocks seen so far. `Some` fails the request
     /// once its completion token arrives.
     pub error_output: Option<String>,
+    recovery_blocks: Vec<String>,
 }
 
 impl TrackedPendingCommand {
@@ -48,6 +54,7 @@ impl TrackedPendingCommand {
             pending,
             output: String::new(),
             error_output: None,
+            recovery_blocks: Vec::new(),
         }
     }
 
@@ -55,6 +62,11 @@ impl TrackedPendingCommand {
         let response = match self.error_output {
             Some(error_output) => {
                 map_command_completion_response(&self.pending.command, true, error_output)
+            }
+            None if self.pending.recovery_pane.is_some()
+                && self.recovery_blocks.len() != PANE_RECOVERY_BLOCKS =>
+            {
+                Err(TmuxControlError::protocol("incomplete tmux pane recovery"))
             }
             None => map_command_completion_response(&self.pending.command, false, self.output),
         };
@@ -102,17 +114,23 @@ impl ControlCommandTracker {
         &mut self,
         is_error: bool,
         output: String,
-    ) -> std::result::Result<(), TmuxControlError> {
+    ) -> std::result::Result<Option<TmuxNotification>, TmuxControlError> {
         let Some(tracked) = self.open_block.take() else {
             return Err(TmuxControlError::protocol(
                 "received command completion without a pending request",
             ));
         };
         if !tracked {
-            return Ok(());
+            return Ok(None);
         }
 
+        let capture_block = self.outstanding.front().is_some_and(|command| {
+            command.pending.recovery_pane.is_some()
+                && command.error_output.is_none()
+                && (2..=4).contains(&command.recovery_blocks.len())
+        });
         if !is_error
+            && !capture_block
             && let Some(index) = self
                 .outstanding
                 .iter()
@@ -132,23 +150,39 @@ impl ControlCommandTracker {
             if let Some(done) = self.outstanding.pop_front() {
                 done.complete();
             }
-            return Ok(());
+            return Ok(None);
         }
 
         let Some(front) = self.outstanding.front_mut() else {
-            return Ok(());
+            return Ok(None);
         };
         if is_error {
             append_command_output_chunk(
                 front.error_output.get_or_insert_with(String::new),
                 output.as_str(),
             );
-        } else if !is_control_completion_token(output.as_str()) {
-            // A token that matches no outstanding request belongs to one that
-            // is no longer tracked; it is never output of this request.
-            append_command_output_chunk(&mut front.output, output.as_str());
+        } else if capture_block || !is_control_completion_token(output.as_str()) {
+            if let Some(pane_id) = &front.pending.recovery_pane {
+                front.recovery_blocks.push(output);
+                if let [_, viewport, contents, saved_screen, pending_output, _] =
+                    front.recovery_blocks.as_mut_slice()
+                    && front.error_output.is_none()
+                {
+                    return Ok(Some(TmuxNotification::PaneRecovered {
+                        pane_id: pane_id.clone(),
+                        capture: Box::new(TmuxPaneCapture {
+                            viewport: std::mem::take(viewport),
+                            contents: std::mem::take(contents),
+                            saved_screen: std::mem::take(saved_screen),
+                            pending_output: std::mem::take(pending_output),
+                        }),
+                    }));
+                }
+            } else {
+                append_command_output_chunk(&mut front.output, output.as_str());
+            }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Fails every tracked and queued request with `error`.
@@ -201,6 +235,7 @@ pub fn complete_pending_command(
     if let Some(response_tx) = pending.response_tx {
         let _ = response_tx.try_send(response);
     }
+    signal_event_wakeup(pending.response_wakeup_tx.as_ref());
     let _ = pending.completion_tx.try_send(());
 }
 
@@ -240,6 +275,7 @@ mod tests {
                 command: "first".to_string(),
                 completion_token: "tok-first".to_string(),
                 response_tx: None,
+                recovery_pane: None,
             })
             .expect("seed queue");
 
@@ -249,6 +285,7 @@ mod tests {
                 command: "second".to_string(),
                 completion_token: "tok-second".to_string(),
                 response_tx: None,
+                recovery_pane: None,
             },
         )
         .expect_err("full queue should fail");
@@ -271,6 +308,8 @@ mod tests {
                 completion_token: "__done".to_string(),
                 response_tx: Some(response_tx),
                 completion_tx,
+                recovery_pane: None,
+                response_wakeup_tx: None,
             })
             .expect("queue pending request");
         let claimed = claim_pending_for_command_begin(&pending_rx).expect("claim should succeed");

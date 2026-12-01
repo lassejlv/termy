@@ -8,7 +8,9 @@ use super::super::types::{TmuxControlError, TmuxNotification};
 
 use super::{
     channel::{ControlCommandTracker, ControlRequest, PendingCommand, complete_pending_command},
-    coalescer::{NotificationCoalescer, flush_notification_coalescer, signal_fatal_exit},
+    coalescer::{
+        NotificationCoalescer, flush_notification_coalescer, signal_event_wakeup, signal_fatal_exit,
+    },
     parser::{ControlStateEvent, ControlStateMachine},
 };
 
@@ -69,6 +71,7 @@ fn spawn_control_threads_with_timeout<W, R>(
         });
     }
 
+    let writer_wakeup_tx = event_wakeup_tx.clone();
     std::thread::spawn(move || {
         let mut stdin = child_stdin;
         while let Ok(request) = request_rx.recv() {
@@ -76,7 +79,9 @@ fn spawn_control_threads_with_timeout<W, R>(
                 command,
                 completion_token,
                 response_tx,
+                recovery_pane,
             } = request;
+            let response_wakeup_tx = recovery_pane.as_ref().and(writer_wakeup_tx.as_ref());
 
             // A request must be exactly its command line plus its token line:
             // an embedded line break would add lines (an empty one detaches
@@ -87,6 +92,7 @@ fn spawn_control_threads_with_timeout<W, R>(
                         "refusing tmux control command: {error}"
                     ))));
                 }
+                signal_event_wakeup(response_wakeup_tx);
                 continue;
             }
 
@@ -98,6 +104,8 @@ fn spawn_control_threads_with_timeout<W, R>(
                 completion_token,
                 response_tx,
                 completion_tx,
+                recovery_pane,
+                response_wakeup_tx: response_wakeup_tx.cloned(),
             };
 
             // The slot is free unless an earlier request timed out before tmux
@@ -135,6 +143,7 @@ fn spawn_control_threads_with_timeout<W, R>(
                         "failed to write command to tmux control stdin",
                     )));
                 }
+                signal_event_wakeup(response_wakeup_tx);
                 break;
             }
 
@@ -150,6 +159,7 @@ fn spawn_control_threads_with_timeout<W, R>(
                             "timed out after {completion_timeout:?} waiting for tmux to complete command '{command}'"
                         ))));
                     }
+                    signal_event_wakeup(response_wakeup_tx);
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
             }
@@ -224,7 +234,11 @@ fn spawn_control_threads_with_timeout<W, R>(
                 }
                 ControlStateEvent::CommandBegin => commands.on_block_begin(&pending_rx),
                 ControlStateEvent::CommandComplete { is_error, output } => {
-                    commands.on_block_complete(is_error, output)
+                    commands.on_block_complete(is_error, output).map(|cutover| {
+                        if let Some(cutover) = cutover {
+                            notifications.push(cutover);
+                        }
+                    })
                 }
                 ControlStateEvent::Exit(reason) => {
                     let error = TmuxControlError::channel(
@@ -257,7 +271,9 @@ fn spawn_control_threads_with_timeout<W, R>(
 mod tests {
     use super::super::channel::{ControlCommandResult, ControlRequest};
     use super::spawn_control_threads_with_timeout;
-    use crate::tmux_control_core::types::{TmuxControlError, TmuxControlErrorKind};
+    use crate::tmux_control_core::types::{
+        TmuxControlError, TmuxControlErrorKind, TmuxNotification, TmuxPaneCapture,
+    };
     use std::io::{BufRead, BufReader, ErrorKind, Write};
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
@@ -271,6 +287,7 @@ mod tests {
         request_tx: flume::Sender<ControlRequest>,
         commands: BufReader<UnixStream>,
         output: UnixStream,
+        notifications: flume::Receiver<TmuxNotification>,
     }
 
     impl FakeTmux {
@@ -286,7 +303,7 @@ mod tests {
                 .expect("read timeout");
             let (request_tx, request_rx) = flume::bounded(16);
             let (pending_tx, pending_rx) = flume::bounded(1);
-            let (notifications_tx, _notifications_rx) = flume::bounded(64);
+            let (notifications_tx, notifications) = flume::bounded(64);
             let (fatal_exit_tx, _fatal_exit_rx) = flume::bounded(1);
             spawn_control_threads_with_timeout(
                 None,
@@ -304,6 +321,7 @@ mod tests {
                 request_tx,
                 commands: BufReader::new(fake_stdin),
                 output: fake_stdout,
+                notifications,
             }
         }
 
@@ -314,8 +332,25 @@ mod tests {
                     command: command.to_string(),
                     completion_token: token.to_string(),
                     response_tx: Some(response_tx),
+                    recovery_pane: None,
                 })
                 .expect("enqueue");
+            response_rx
+        }
+
+        fn recover_pane(&mut self, pane_id: &str, token: &str) -> flume::Receiver<Response> {
+            let command = crate::tmux_control_core::command::pane_recovery_command(pane_id, 5)
+                .expect("recovery command");
+            let (response_tx, response_rx) = flume::bounded(1);
+            self.request_tx
+                .send(ControlRequest {
+                    command: command.clone(),
+                    completion_token: token.to_string(),
+                    response_tx: Some(response_tx),
+                    recovery_pane: Some(pane_id.to_string()),
+                })
+                .expect("queue recovery");
+            self.expect_written(&command, token);
             response_rx
         }
 
@@ -374,6 +409,63 @@ mod tests {
 
     fn recv_output(response_rx: &flume::Receiver<Response>) -> String {
         recv(response_rx).expect("command succeeds").output
+    }
+
+    #[test]
+    fn pane_recovery_arrives_between_old_and_new_output() {
+        let mut tmux = FakeTmux::spawn();
+        let response_rx = tmux.recover_pane("%1", "__termy_cmd_done_1");
+        tmux.emit(concat!(
+            "%output %1 before\n",
+            "%begin 1 1 1\n%pause %1\n%end 1 1 1\n",
+            "%begin 1 2 1\n12 3 4 1 0\n%end 1 2 1\n",
+            "%begin 1 3 1\n\nbase\n\n%end 1 3 1\n",
+            "%begin 1 4 1\n\n%end 1 4 1\n",
+            "%begin 1 5 1\n\n%end 1 5 1\n",
+            "%begin 1 6 1\n%continue %1\n%end 1 6 1\n",
+            "%output %1 after\n",
+            "%begin 1 7 1\n__termy_cmd_done_1\n%end 1 7 1\n",
+        ));
+        recv(&response_rx).expect("recovery succeeded");
+        assert_eq!(
+            tmux.notifications.try_iter().collect::<Vec<_>>(),
+            [
+                TmuxNotification::Output {
+                    pane_id: "%1".into(),
+                    bytes: b"before".to_vec()
+                },
+                TmuxNotification::PaneRecovered {
+                    pane_id: "%1".into(),
+                    capture: Box::new(TmuxPaneCapture {
+                        viewport: "12 3 4 1 0".into(),
+                        contents: "\nbase\n".into(),
+                        saved_screen: String::new(),
+                        pending_output: String::new(),
+                    }),
+                },
+                TmuxNotification::Output {
+                    pane_id: "%1".into(),
+                    bytes: b"after".to_vec()
+                },
+            ],
+        );
+    }
+
+    #[test]
+    fn a_failed_pane_capture_does_not_publish_a_replacement() {
+        let mut tmux = FakeTmux::spawn();
+        let response_rx = tmux.recover_pane("%1", "__termy_cmd_done_1");
+        tmux.emit(concat!(
+            "%begin 1 1 1\n%pause %1\n%end 1 1 1\n",
+            "%begin 1 2 1\n12 3 4 1 0\n%end 1 2 1\n",
+            "%begin 1 3 1\npane closed\n%error 1 3 1\n",
+            "%begin 1 4 1\n__termy_cmd_done_1\n%end 1 4 1\n",
+        ));
+        assert_eq!(
+            recv(&response_rx).expect_err("capture failed").message,
+            "pane closed"
+        );
+        assert!(tmux.notifications.is_empty());
     }
 
     #[test]

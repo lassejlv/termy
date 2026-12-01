@@ -1,5 +1,43 @@
 use super::*;
 use crate::terminal_ui::{TmuxClient, TmuxPaneState, TmuxSnapshot};
+use termy_core::tmux_control_core::payload::{sanitize_tmux_payload, unescape_tmux_payload};
+use termy_core::tmux_control_core::types::TmuxPaneCapture;
+
+fn terminal_from_tmux_recovery(
+    mut size: TerminalSize,
+    options: TerminalOptions,
+    capture: &TmuxPaneCapture,
+) -> anyhow::Result<Terminal> {
+    let fields: Vec<_> = capture.viewport.split_ascii_whitespace().collect();
+    let [cols, rows, x, y, alternate] = fields.as_slice() else {
+        anyhow::bail!("invalid viewport metadata");
+    };
+    size.cols = cols.parse::<u16>()?.max(1);
+    size.rows = rows.parse::<u16>()?.max(1);
+    let col = x.parse::<u16>()?.saturating_add(1).min(size.cols);
+    let row = y.parse::<u16>()?.saturating_add(1).min(size.rows);
+    let alternate = match *alternate {
+        "0" => false,
+        "1" => true,
+        _ => anyhow::bail!("invalid alternate screen state"),
+    };
+
+    let terminal = Terminal::new_tmux(size, options);
+    let feed_capture = |contents: &str| {
+        terminal.feed_output(&sanitize_tmux_payload(unescape_tmux_payload(
+            contents.as_bytes(),
+        )));
+    };
+    if alternate {
+        feed_capture(&capture.saved_screen);
+        terminal.feed_output(b"\x1b[0m\x1b[H");
+        terminal.feed_output(b"\x1b[?1049h");
+    }
+    feed_capture(&capture.contents);
+    terminal.feed_output(format!("\x1b[0m\x1b[{row};{col}H").as_bytes());
+    terminal.feed_output(&unescape_tmux_payload(capture.pending_output.as_bytes()));
+    Ok(terminal)
+}
 
 fn window_order_index(window_order: &[&str], target_window_id: Option<&str>) -> Option<usize> {
     target_window_id.and_then(|target| {
@@ -76,7 +114,52 @@ impl TmuxRuntime {
     }
 }
 
+impl TerminalPane {
+    fn restore_tmux_terminal(
+        &mut self,
+        options: TerminalOptions,
+        capture: &TmuxPaneCapture,
+    ) -> anyhow::Result<()> {
+        let terminal = terminal_from_tmux_recovery(self.terminal().size(), options, capture)
+            .inspect_err(|_| self.degraded = true)?;
+        self.last_alternate_screen
+            .set(terminal.alternate_screen_mode());
+        self.terminal = terminal;
+        self.degraded = false;
+        *self.render_cache.get_mut() = TerminalPaneRenderCache::default();
+        Ok(())
+    }
+}
+
 impl TerminalView {
+    pub(super) fn replace_recovered_tmux_terminal(
+        &mut self,
+        pane_id: &str,
+        capture: &TmuxPaneCapture,
+    ) -> anyhow::Result<bool> {
+        let Some((index, pane)) =
+            self.session
+                .tabs
+                .iter_mut()
+                .enumerate()
+                .find_map(|(index, tab)| {
+                    tab.panes
+                        .iter_mut()
+                        .find(|pane| pane.id == pane_id)
+                        .map(|pane| (index, pane))
+                })
+        else {
+            return Ok(false);
+        };
+        let visible = index == self.session.active_tab;
+        let mut options = self.terminal_runtime.term_options();
+        if !visible && let Some(history) = self.inactive_tab_scrollback {
+            options = options.with_scrollback_history(history);
+        }
+        pane.restore_tmux_terminal(options, capture)?;
+        Ok(visible)
+    }
+
     pub(in crate::terminal_view) fn tmux_pane_working_dir(
         snapshot: &TmuxSnapshot,
         pane_id: &str,
@@ -262,7 +345,8 @@ impl TerminalView {
         for window in &snapshot.windows {
             let mut panes = Vec::new();
             for pane_state in &window.panes {
-                let pane = if let Some(existing) = reuse_tmux_pane(&mut existing_panes, pane_state)
+                let mut pane = if let Some(existing) =
+                    reuse_tmux_pane(&mut existing_panes, pane_state)
                 {
                     existing
                 } else {
@@ -281,6 +365,10 @@ impl TerminalView {
                     }
                     TerminalPane::from_tmux_state(pane_state, terminal, degraded)
                 };
+                pane.degraded |= self
+                    .runtime
+                    .as_tmux()
+                    .is_some_and(|runtime| runtime.output_recovery.is_dirty(&pane.id));
 
                 let next_size = Self::terminal_size_for_pane_state(pane_state, cell_size);
                 let terminal = pane.terminal();
@@ -481,6 +569,64 @@ impl TerminalView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn viewport_row(terminal: &Terminal, target: i32, width: usize) -> String {
+        terminal
+            .with_core_terminal(|terminal| {
+                let mut text = String::new();
+                terminal.visit_viewport_cells(|_, row, col, cell| {
+                    if row == target && col < width {
+                        text.push_str(cell.text.as_str());
+                    }
+                });
+                text
+            })
+            .expect("tmux pane terminal")
+    }
+
+    #[test]
+    fn unchanged_pane_replaces_stale_screen_and_resumes_at_captured_cursor() {
+        let mut pane = tmux_pane(&pane_state(12, 3));
+        pane.terminal().feed_output(b"stale");
+        pane.degraded = true;
+        pane.restore_tmux_terminal(
+            TerminalOptions::default(),
+            &TmuxPaneCapture {
+                viewport: "12 3 4 1 0".into(),
+                contents: "\nbase\n".into(),
+                saved_screen: String::new(),
+                pending_output: String::new(),
+            },
+        )
+        .expect("valid pane capture");
+        assert_eq!(pane.id, "%1");
+        assert_eq!((pane.width, pane.height), (12, 3));
+        assert!(!pane.degraded);
+        let terminal = pane.terminal();
+        assert_eq!(terminal.cursor_position(), (4, 1));
+        terminal.feed_output(b"+");
+
+        assert!(viewport_row(terminal, 0, 12).trim().is_empty());
+        assert_eq!(viewport_row(terminal, 1, 5), "base+");
+    }
+
+    #[test]
+    fn recovering_alternate_screen_preserves_saved_primary_screen() {
+        let terminal = terminal_from_tmux_recovery(
+            TerminalSize::default(),
+            TerminalOptions::default(),
+            &TmuxPaneCapture {
+                viewport: "12 3 8 0 1".into(),
+                contents: "separate\n\n".into(),
+                saved_screen: "primary\n\n".into(),
+                pending_output: String::new(),
+            },
+        )
+        .expect("valid alternate screen capture");
+        assert_eq!(viewport_row(&terminal, 0, 8), "separate");
+        terminal.feed_output(b"\x1b[?1049l");
+        assert_eq!(viewport_row(&terminal, 0, 7), "primary");
+    }
 
     fn pane_state(width: u16, height: u16) -> TmuxPaneState {
         TmuxPaneState {

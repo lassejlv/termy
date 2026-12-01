@@ -19,6 +19,7 @@ pub enum ControlStateEvent {
 struct ControlCommandBlock {
     command_tag: String,
     output: String,
+    has_line: bool,
 }
 
 #[derive(Debug, Default)]
@@ -62,10 +63,11 @@ impl ControlStateMachine {
             // (verified against tmux 3.4). One such line must not end the whole
             // control session, so decode it lossily; the command still gets an
             // answer and later commands keep working.
-            if !block.output.is_empty() {
+            if block.has_line {
                 block.output.push('\n');
             }
             block.output.push_str(&String::from_utf8_lossy(line));
+            block.has_line = true;
             return Ok(ControlStateEvent::None);
         }
 
@@ -74,6 +76,7 @@ impl ControlStateMachine {
             self.current_block = Some(ControlCommandBlock {
                 command_tag,
                 output: String::new(),
+                has_line: false,
             });
             return Ok(ControlStateEvent::CommandBegin);
         }
@@ -198,6 +201,8 @@ mod tests {
         let (completion_tx, completion_rx) = flume::bounded(1);
         pending_tx
             .send(PendingCommand {
+                recovery_pane: None,
+                response_wakeup_tx: None,
                 command: command.to_string(),
                 completion_token: token.to_string(),
                 response_tx: Some(response_tx),

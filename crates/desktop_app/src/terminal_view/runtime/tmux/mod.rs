@@ -8,6 +8,8 @@ mod events;
 mod snapshot;
 mod transition;
 
+pub(in crate::terminal_view::runtime) use events::TmuxOutputRecovery;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TmuxSnapshotRefreshMode {
     None,

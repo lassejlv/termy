@@ -46,7 +46,7 @@ impl NotificationCoalescer {
 
         self.has_warning_queued = true;
         self.queued.push_back(TmuxNotification::Warning(format!(
-            "tmux output backlog exceeded {} bytes; dropped {} stale byte(s) and forced refresh",
+            "tmux output backlog exceeded {} bytes; discarded {} stale byte(s)",
             self.max_output_bytes, dropped_bytes
         )));
     }
@@ -58,9 +58,15 @@ impl NotificationCoalescer {
             .position(|notification| matches!(notification, TmuxNotification::Output { .. }))?;
         let removed = self.queued.remove(output_index)?;
         match removed {
-            TmuxNotification::Output { bytes, .. } => {
+            TmuxNotification::Output { pane_id, bytes } => {
                 let dropped = bytes.len();
                 self.queued_output_bytes = self.queued_output_bytes.saturating_sub(dropped);
+                self.queued.insert(
+                    output_index,
+                    TmuxNotification::OutputLost {
+                        pane_id: Some(pane_id),
+                    },
+                );
                 Some(dropped)
             }
             _ => None,
@@ -68,19 +74,18 @@ impl NotificationCoalescer {
     }
 
     fn handle_output_backpressure(&mut self, dropped_bytes: usize) {
-        self.queue_refresh_if_missing();
         self.queue_backpressure_warning_if_missing(dropped_bytes);
     }
 
     fn collapse_for_notification_backpressure(&mut self) {
         // The app-side notification channel overflowed, which means the UI
-        // consumer is behind. Drop stale pending notifications and force one
-        // refresh so the next successful delivery can resynchronize state.
+        // consumer is behind. We no longer know which pane streams are intact.
         self.queued.clear();
         self.has_refresh_queued = false;
         self.has_warning_queued = false;
         self.queued_output_bytes = 0;
-        self.queue_refresh_if_missing();
+        self.queued
+            .push_back(TmuxNotification::OutputLost { pane_id: None });
     }
 
     pub fn push(&mut self, notification: TmuxNotification) {
@@ -96,8 +101,9 @@ impl NotificationCoalescer {
                 let Some(mut queued_output_bytes) =
                     self.queued_output_bytes.checked_add(bytes.len())
                 else {
-                    // The pending byte count overflowed arithmetic bounds. Drop the
-                    // newest burst, request a refresh, and keep the runtime alive.
+                    self.queued.push_back(TmuxNotification::OutputLost {
+                        pane_id: Some(pane_id),
+                    });
                     self.handle_output_backpressure(bytes.len());
                     return;
                 };
@@ -116,14 +122,18 @@ impl NotificationCoalescer {
                     let Some(next_queued_output_bytes) =
                         self.queued_output_bytes.checked_add(bytes.len())
                     else {
+                        self.queued.push_back(TmuxNotification::OutputLost {
+                            pane_id: Some(pane_id),
+                        });
                         self.handle_output_backpressure(bytes.len());
                         return;
                     };
                     queued_output_bytes = next_queued_output_bytes;
 
                     if queued_output_bytes > self.max_output_bytes {
-                        // Single bursts can be larger than the byte cap. Drop the burst
-                        // and force a refresh instead of exiting tmux runtime.
+                        self.queued.push_back(TmuxNotification::OutputLost {
+                            pane_id: Some(pane_id),
+                        });
                         self.handle_output_backpressure(bytes.len());
                         return;
                     }
@@ -144,6 +154,10 @@ impl NotificationCoalescer {
                     .push_back(TmuxNotification::Output { pane_id, bytes });
                 self.queued_output_bytes = queued_output_bytes;
             }
+            cutover @ (TmuxNotification::OutputLost { .. }
+            | TmuxNotification::PaneRecovered { .. }) => {
+                self.queued.push_back(cutover);
+            }
             TmuxNotification::Warning(message) => {
                 if !self.has_warning_queued {
                     self.has_warning_queued = true;
@@ -158,7 +172,7 @@ impl NotificationCoalescer {
                 // They are best-effort: `collapse_for_notification_backpressure`
                 // clears the whole backlog (including pending subscription
                 // updates) and forces one refresh when the UI channel overflows.
-                // Consumers must therefore treat `NeedsRefresh` as the signal to
+                // Consumers must therefore treat a session-wide `OutputLost` as the signal to
                 // reconcile subscription-derived state from a fresh snapshot.
                 self.queued.push_back(subscription);
             }
@@ -186,8 +200,7 @@ impl NotificationCoalescer {
             TmuxNotification::Warning(_) => {
                 self.has_warning_queued = false;
             }
-            TmuxNotification::SubscriptionChanged { .. } => {}
-            TmuxNotification::Exit(_) => {}
+            _ => {}
         }
         Some(notification)
     }
@@ -251,9 +264,10 @@ pub fn flush_notification_coalescer(
             }
             Err(TrySendNotificationError::Full(notification)) => {
                 let recovery_notification = match notification {
-                    // Exit is terminal. Preserve it even when the UI queue is
-                    // saturated so shutdown cannot be downgraded into refresh.
-                    TmuxNotification::Exit(reason) => TmuxNotification::Exit(reason),
+                    // Keep stream cutovers and shutdown in order even when the
+                    // consumer has to free a slot for them.
+                    cutover @ (TmuxNotification::Exit(_)
+                    | TmuxNotification::PaneRecovered { .. }) => cutover,
                     notification => {
                         coalescer.collapse_for_notification_backpressure();
                         coalescer.pop_next().unwrap_or(notification)
@@ -285,6 +299,7 @@ pub fn signal_fatal_exit(fatal_exit_tx: &Sender<Option<String>>, reason: Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tmux_control_core::types::TmuxPaneCapture;
 
     #[test]
     fn notification_coalescer_collapses_redundant_refresh_events() {
@@ -333,6 +348,25 @@ mod tests {
     }
 
     #[test]
+    fn dropped_pane_output_has_a_distinct_marker_before_later_output() {
+        let mut coalescer = NotificationCoalescer::with_output_byte_limit(4);
+        for (pane_id, text) in [("%1", b"old!"), ("%2", b"new!")] {
+            coalescer.push(TmuxNotification::Output {
+                pane_id: pane_id.to_string(),
+                bytes: text.to_vec(),
+            });
+        }
+        let notifications = coalescer.drain();
+        assert!(
+            matches!(
+                notifications.first(),
+                Some(TmuxNotification::OutputLost { pane_id: Some(id) }) if id == "%1"
+            ),
+            "a pane stream gap must not be mistaken for a metadata refresh"
+        );
+    }
+
+    #[test]
     fn notification_coalescer_drops_stale_output_and_emits_warning_on_backpressure() {
         let mut c = NotificationCoalescer::with_output_byte_limit(4);
         c.push(TmuxNotification::Output {
@@ -349,8 +383,8 @@ mod tests {
         assert!(
             drained
                 .iter()
-                .any(|notification| matches!(notification, TmuxNotification::NeedsRefresh)),
-            "backpressure should force a refresh"
+                .any(|notification| matches!(notification, TmuxNotification::OutputLost { pane_id: Some(id) } if id == "%1")),
+            "backpressure should identify the affected stream"
         );
         assert!(
             drained
@@ -369,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn notification_coalescer_oversized_single_burst_emits_one_warning_and_one_refresh() {
+    fn notification_coalescer_oversized_single_burst_emits_one_warning_and_one_gap() {
         let mut c = NotificationCoalescer::with_output_byte_limit(4);
         c.push(TmuxNotification::Output {
             pane_id: "%1".to_string(),
@@ -377,9 +411,9 @@ mod tests {
         });
 
         let drained = c.drain();
-        let refresh_count = drained
+        let gap_count = drained
             .iter()
-            .filter(|notification| matches!(notification, TmuxNotification::NeedsRefresh))
+            .filter(|notification| matches!(notification, TmuxNotification::OutputLost { pane_id: Some(id) } if id == "%1"))
             .count();
         let warning_count = drained
             .iter()
@@ -390,7 +424,7 @@ mod tests {
             .filter(|notification| matches!(notification, TmuxNotification::Output { .. }))
             .count();
 
-        assert_eq!(refresh_count, 1);
+        assert_eq!(gap_count, 1);
         assert_eq!(warning_count, 1);
         assert_eq!(output_count, 0);
     }
@@ -426,7 +460,7 @@ mod tests {
     }
 
     #[test]
-    fn notification_flush_queue_overflow_collapses_to_refresh_instead_of_failing() {
+    fn notification_flush_queue_overflow_reports_a_session_wide_gap() {
         let mut c = NotificationCoalescer::default();
         c.push(TmuxNotification::Output {
             pane_id: "%1".to_string(),
@@ -445,12 +479,12 @@ mod tests {
         event_wakeup_rx.recv().expect("recovery wakeup");
         assert!(matches!(
             notifications_rx.recv(),
-            Ok(TmuxNotification::NeedsRefresh)
+            Ok(TmuxNotification::OutputLost { pane_id: None })
         ));
         let mut c = flush_thread.join().expect("flush thread should complete");
         assert!(
             c.drain().is_empty(),
-            "recovery path should collapse to one refresh"
+            "recovery path should collapse to one session-wide gap"
         );
     }
 
@@ -478,5 +512,32 @@ mod tests {
             c.drain().is_empty(),
             "exit recovery should not leave stale backlog"
         );
+    }
+
+    #[test]
+    fn notification_flush_preserves_the_capture_cutover_when_the_queue_is_full() {
+        let cutover = TmuxNotification::PaneRecovered {
+            pane_id: "%1".into(),
+            capture: Box::new(TmuxPaneCapture {
+                viewport: "12 3 4 1 0".into(),
+                contents: "base".into(),
+                saved_screen: String::new(),
+                pending_output: String::new(),
+            }),
+        };
+        let mut coalescer = NotificationCoalescer::default();
+        coalescer.push(cutover.clone());
+        let (notifications_tx, notifications_rx) = flume::bounded(0);
+        let (wakeup_tx, wakeup_rx) = flume::bounded(1);
+        let writer = std::thread::spawn(move || {
+            flush_notification_coalescer(&mut coalescer, &notifications_tx, Some(&wakeup_tx))
+        });
+        let timeout = std::time::Duration::from_secs(2);
+        wakeup_rx.recv_timeout(timeout).expect("consumer wakeup");
+        assert_eq!(notifications_rx.recv_timeout(timeout), Ok(cutover));
+        writer
+            .join()
+            .expect("writer finishes")
+            .expect("flush succeeds");
     }
 }

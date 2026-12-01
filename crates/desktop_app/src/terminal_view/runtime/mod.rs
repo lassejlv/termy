@@ -106,6 +106,7 @@ pub(super) struct TmuxRuntime {
     /// were sized with. Event-driven refreshes that fetch the same state
     /// again leave the tabs alone.
     pub(super) applied_snapshot: Option<(TmuxSnapshot, Option<Size<Pixels>>)>,
+    output_recovery: tmux::TmuxOutputRecovery,
 }
 
 impl TmuxRuntime {
@@ -136,6 +137,7 @@ impl TmuxRuntime {
             title_refresh_deadline: None,
             title_refresh_wakeup_scheduled: false,
             applied_snapshot: None,
+            output_recovery: Default::default(),
         }
     }
 }
