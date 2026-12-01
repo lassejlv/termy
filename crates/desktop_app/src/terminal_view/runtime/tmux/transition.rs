@@ -468,6 +468,7 @@ impl TerminalView {
                 let runtime = self.tmux_runtime_mut();
                 runtime.config = next_config;
                 runtime.client = next_client;
+                runtime.output_recovery = Default::default();
                 runtime.preferred_cwd = initial_working_dir;
                 runtime.resize_scheduler.clear();
                 runtime.resize_wakeup_scheduled = false;

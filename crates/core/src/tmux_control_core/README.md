@@ -8,6 +8,8 @@ This module owns tmux control-mode contracts that must be shared by `termy::term
 
 Pane/layout integration and GPUI state live in consumers such as `termy::terminal_ui::tmux`.
 
+Output loss is separate from layout refresh. A dropped output chunk identifies the affected pane; notification-queue overflow can instead mark the whole session. The desktop client suspends updates for those panes and asks tmux to pause delivery, capture the pane, and resume in one command list. The reader delivers the replacement through the same FIFO as live output, before any resumed bytes. Recovery restores the screen and up to 2,000 lines of retained history, not the complete state of every terminal extension. The C ABI continues to report the existing refresh notification for output loss.
+
 ## Validation
 
 ```sh

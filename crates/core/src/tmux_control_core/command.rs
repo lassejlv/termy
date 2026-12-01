@@ -29,6 +29,44 @@ pub fn tmux_control_command_line(args: &[&str]) -> Result<String, String> {
     Ok(tmux_command_line(args))
 }
 
+/// Pause delivery, read the pane's screen and parser state, then resume in
+/// the same synchronous command list.
+pub fn pane_recovery_command(pane_id: &str, history: usize) -> Result<String, String> {
+    const MAX_RECOVERY_HISTORY: usize = 2_000;
+
+    validate_pane_flow_id(pane_id)?;
+    let start = format!("-{}", history.min(MAX_RECOVERY_HISTORY));
+    let viewport = tmux_control_command_line(&[
+        "display-message",
+        "-p",
+        "-t",
+        pane_id,
+        "#{pane_width} #{pane_height} #{cursor_x} #{cursor_y} #{alternate_on}",
+    ])?;
+    Ok(format!(
+        "refresh-client -A '{pane_id}:pause' ; {viewport} ; \
+         capture-pane -p -e -C -S {start} -t {pane_id} ; \
+         capture-pane -p -a -q -e -C -t {pane_id} ; \
+         capture-pane -p -P -C -t {pane_id} ; \
+         refresh-client -A '{pane_id}:continue'"
+    ))
+}
+
+pub fn resume_pane_output_command(pane_id: &str) -> Result<String, String> {
+    validate_pane_flow_id(pane_id)?;
+    Ok(format!("refresh-client -A '{pane_id}:continue'"))
+}
+
+fn validate_pane_flow_id(pane_id: &str) -> Result<(), String> {
+    if pane_id
+        .strip_prefix('%')
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return Ok(());
+    }
+    Err("invalid tmux pane ID for flow control".to_string())
+}
+
 pub fn validate_tmux_control_arg(value: &str) -> Result<(), String> {
     if let Some(byte) = value
         .bytes()

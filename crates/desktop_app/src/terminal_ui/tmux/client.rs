@@ -10,8 +10,8 @@ use std::io::{Read, Write};
 use termy_core::tmux_control_core::command::split_control_completion_token;
 use termy_core::tmux_control_core::command::{
     SEND_INPUT_BULK_HEX_BYTES, SEND_INPUT_CHUNKED_HEX_BYTES, SendInputMode, choose_send_input_mode,
-    next_control_completion_token, send_keys_hex_command, tmux_command_line,
-    tmux_control_command_line,
+    next_control_completion_token, pane_recovery_command, resume_pane_output_command,
+    send_keys_hex_command, tmux_command_line, tmux_control_command_line,
 };
 use termy_core::tmux_control_core::control::{
     ControlCommandResult, ControlRequest, NotificationCoalescer, try_enqueue_control_request,
@@ -348,19 +348,44 @@ impl TmuxClient {
     }
 
     pub fn poll_notifications(&self) -> Vec<TmuxNotification> {
+        if let Ok(reason) = self.fatal_exit_rx.try_recv() {
+            return vec![TmuxNotification::Exit(reason)];
+        }
         let mut coalescer = NotificationCoalescer::with_output_byte_limit(usize::MAX);
         for notification in self.notifications_rx.try_iter() {
-            // Draining already-bounded channel contents cannot grow unbounded;
-            // this second-stage coalescing keeps refresh/output bursts from
-            // triggering redraw storms in the UI event loop.
             coalescer.push(notification);
         }
 
-        if let Some(exit_reason) = self.fatal_exit_rx.try_iter().last() {
+        if let Ok(exit_reason) = self.fatal_exit_rx.try_recv() {
             return vec![TmuxNotification::Exit(exit_reason)];
         }
 
         coalescer.drain()
+    }
+
+    /// Enqueue a recovery without waiting. The response reports command status;
+    /// the capture itself arrives in order through `poll_notifications`.
+    pub fn request_pane_recovery(
+        &self,
+        pane_id: &str,
+        history: usize,
+    ) -> Result<Receiver<ControlResponse>> {
+        let command =
+            pane_recovery_command(pane_id, history).map_err(TmuxControlError::protocol)?;
+        let (response_tx, response_rx) = flume::bounded(1);
+        self.enqueue_control_request(ControlRequest {
+            command,
+            completion_token: next_control_completion_token(),
+            response_tx: Some(response_tx),
+            recovery_pane: Some(pane_id.to_owned()),
+        })?;
+        Ok(response_rx)
+    }
+
+    /// Continue delivery if recovery failed after pausing this pane.
+    pub fn resume_pane_output(&self, pane_id: &str) -> Result<()> {
+        let command = resume_pane_output_command(pane_id).map_err(TmuxControlError::protocol)?;
+        self.send_control_command_async(&command)
     }
 
     pub fn refresh_snapshot(&self) -> Result<TmuxSnapshot> {
@@ -798,6 +823,7 @@ impl TmuxClient {
             command: command.to_string(),
             completion_token: next_control_completion_token(),
             response_tx: None,
+            recovery_pane: None,
         })
     }
 
@@ -807,6 +833,7 @@ impl TmuxClient {
             command: command.to_string(),
             completion_token: next_control_completion_token(),
             response_tx: Some(response_tx),
+            recovery_pane: None,
         })?;
         Ok(response_rx)
     }
@@ -1227,7 +1254,7 @@ mod tests {
     }
 
     #[test]
-    fn backpressure_single_oversized_burst_forces_refresh_warning_without_exit() {
+    fn backpressure_single_oversized_burst_reports_pane_gap_without_exit() {
         let mut coalescer = NotificationCoalescer::with_output_byte_limit(8);
         coalescer.push(TmuxNotification::Output {
             pane_id: "%9".to_string(),
@@ -1235,11 +1262,9 @@ mod tests {
         });
 
         let drained = coalescer.drain();
-        assert!(
-            drained
-                .iter()
-                .any(|n| matches!(n, TmuxNotification::NeedsRefresh))
-        );
+        assert!(drained.iter().any(
+            |n| matches!(n, TmuxNotification::OutputLost { pane_id: Some(id) } if id == "%9")
+        ));
         assert!(
             drained
                 .iter()

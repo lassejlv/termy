@@ -2820,11 +2820,13 @@ fn ffi_tmux_notification(
             pane_id: ffi_bytes_from_string(pane_id),
             data: ffi_bytes_from_vec(bytes),
         },
-        TmuxNotification::NeedsRefresh => TermyFfiTmuxNotification {
-            kind: 1,
-            pane_id: ffi_bytes_from_vec(Vec::new()),
-            data: ffi_bytes_from_vec(Vec::new()),
-        },
+        TmuxNotification::NeedsRefresh | TmuxNotification::OutputLost { .. } => {
+            TermyFfiTmuxNotification {
+                kind: 1,
+                pane_id: ffi_bytes_from_vec(Vec::new()),
+                data: ffi_bytes_from_vec(Vec::new()),
+            }
+        }
         TmuxNotification::Warning(message) => TermyFfiTmuxNotification {
             kind: 2,
             pane_id: ffi_bytes_from_vec(Vec::new()),
@@ -2835,10 +2837,9 @@ fn ffi_tmux_notification(
             pane_id: ffi_bytes_from_vec(Vec::new()),
             data: ffi_bytes_from_string(reason.unwrap_or_default()),
         },
-        TmuxNotification::SubscriptionChanged { .. } => {
-            // The Swift/FFI client does not consume format subscriptions yet.
-            // Keep this surface unchanged until it grows fields for the full
-            // subscription payload.
+        TmuxNotification::SubscriptionChanged { .. } | TmuxNotification::PaneRecovered { .. } => {
+            // Neither subscription payloads nor desktop recovery snapshots
+            // are part of the Swift/FFI notification ABI.
             return None;
         }
     })

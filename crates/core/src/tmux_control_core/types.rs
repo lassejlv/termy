@@ -116,6 +116,15 @@ pub enum TmuxNotification {
         pane_id: String,
         bytes: Vec<u8>,
     },
+    /// Pane bytes were discarded. A missing ID means any pane may be affected.
+    OutputLost {
+        pane_id: Option<String>,
+    },
+    /// The control reader observed the capture and resume before subsequent pane output.
+    PaneRecovered {
+        pane_id: String,
+        capture: Box<TmuxPaneCapture>,
+    },
     NeedsRefresh,
     /// A `%subscription-changed` notification: a format registered via
     /// `TmuxClient::subscribe` changed value. `pane` is `-` for
@@ -129,6 +138,14 @@ pub enum TmuxNotification {
     },
     Warning(String),
     Exit(Option<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TmuxPaneCapture {
+    pub viewport: String,
+    pub contents: String,
+    pub saved_screen: String,
+    pub pending_output: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

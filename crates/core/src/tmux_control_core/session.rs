@@ -100,6 +100,7 @@ impl ControlSession {
     pub fn send_command(&self, command: &str) -> Result<String, TmuxControlError> {
         let (response_tx, response_rx) = flume::bounded(1);
         let request = ControlRequest {
+            recovery_pane: None,
             command: command.to_string(),
             completion_token: next_control_completion_token(),
             response_tx: Some(response_tx),
