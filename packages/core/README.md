@@ -39,6 +39,10 @@ resolved with `new URL('./termy.wasm', import.meta.url)`; pass a URL, a
 `Response`, bytes or a compiled `WebAssembly.Module` to load it from elsewhere.
 In a worker, `initSync(bytes)` loads it synchronously.
 
+Concurrent `init()` calls share the first attempt. If it fails, you can try again.
+`initSync()` throws while an async load is in progress; use `await init()` to
+join that load. After either initializer succeeds, later calls keep that instance.
+
 ## Driving a program
 
 Write what the program prints, and send three things back to it: encoded
