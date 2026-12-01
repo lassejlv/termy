@@ -20,6 +20,19 @@ command line.
 
 Termy stores only an identity-file path, not a copy of your private key.
 
+A remembered private-key passphrase only unlocks the selected local key.
+A remembered login password is only used for standard OpenSSH password
+authentication. For keyboard-interactive challenges, including one-time codes,
+clear the saved credential and answer in the terminal. An SSH agent can still
+provide the selected key.
+
+Remembered credentials don't follow changes to the saved hostname, port,
+username, or identity-file path. If a credential was saved before Termy started
+matching it to those settings, re-enter it in Settings to remember it again.
+Use interactive entry when OpenSSH rewrites a saved hostname or can't show the
+full identity path. Tabs that use a remembered credential run directly in Termy
+and aren't persisted by the built-in multiplexer.
+
 ## Host verification
 
 OpenSSH still manages host fingerprints and `known_hosts`. Termy does not
