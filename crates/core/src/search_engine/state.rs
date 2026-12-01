@@ -79,6 +79,15 @@ impl SearchState {
         &self.results
     }
 
+    pub fn engine(&self) -> &SearchEngine {
+        &self.engine
+    }
+
+    pub fn replace_results(&mut self, results: SearchResults) {
+        self.results = results;
+        self.results_revision = self.results_revision.wrapping_add(1);
+    }
+
     pub fn results_revision(&self) -> u64 {
         self.results_revision
     }
@@ -126,8 +135,7 @@ impl SearchState {
     where
         F: Fn(i32) -> Option<&'a str>,
     {
-        self.results = self.engine.search(start_line, end_line, line_provider);
-        self.results_revision = self.results_revision.wrapping_add(1);
+        self.replace_results(self.engine.search(start_line, end_line, line_provider));
     }
 
     pub fn next_match(&mut self) {
@@ -138,10 +146,10 @@ impl SearchState {
     where
         F: Fn(i32) -> Option<(&'a str, &'a SearchLineMapping)>,
     {
-        self.results = self
-            .engine
-            .search_mapped(start_line, end_line, line_provider);
-        self.results_revision = self.results_revision.wrapping_add(1);
+        self.replace_results(
+            self.engine
+                .search_mapped(start_line, end_line, line_provider),
+        );
     }
 
     pub fn previous_match(&mut self) {

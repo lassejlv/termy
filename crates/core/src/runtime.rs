@@ -802,7 +802,9 @@ pub struct Terminal {
 
 mod custom_backend;
 mod engine_backend;
+mod search_reader;
 pub(crate) use custom_backend::{legacy_frame_update, legacy_frame_update_with_scrolls};
+pub use search_reader::SearchReadError;
 
 impl Terminal {
     /// Attach a renderer to a terminal owned by the built-in session host.

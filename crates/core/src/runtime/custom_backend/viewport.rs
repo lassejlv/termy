@@ -118,18 +118,55 @@ impl CustomBackend {
         &self,
         requested_first: i32,
         requested_last: i32,
+        visitor: impl FnMut((i32, i32, usize), i32, usize, &TerminalRenderCell),
+    ) -> (i32, i32, usize) {
+        self.shared
+            .state()
+            .visit_line_cells(requested_first, requested_last, visitor)
+    }
+}
+
+impl LocalSearcher {
+    pub(in crate::runtime) fn search_metadata(&self) -> TerminalViewportMetadata {
+        self.0.state().metadata()
+    }
+
+    pub(in crate::runtime) fn same_terminal(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(in crate::runtime) fn visit_search_lines(
+        &self,
+        generation: u64,
+        first: i32,
+        last: i32,
+        mut visitor: impl FnMut(i32, usize, &TerminalRenderCell),
+    ) -> Result<(), crate::runtime::SearchReadError> {
+        let state = self.0.state();
+        if state.generation != generation {
+            return Err(crate::runtime::SearchReadError::Stale);
+        }
+        state.visit_line_cells(first, last, |_, line, col, cell| visitor(line, col, cell));
+        Ok(())
+    }
+}
+
+impl State {
+    fn visit_line_cells(
+        &self,
+        requested_first: i32,
+        requested_last: i32,
         mut visitor: impl FnMut((i32, i32, usize), i32, usize, &TerminalRenderCell),
     ) -> (i32, i32, usize) {
-        let state = self.shared.state();
         let range = (
-            -(state.engine.history_size() as i32),
-            i32::from(state.size.rows) - 1,
-            usize::from(state.size.cols),
+            -(self.engine.history_size() as i32),
+            i32::from(self.size.rows) - 1,
+            usize::from(self.size.cols),
         );
         let mut scratch = Vec::new();
         for line in requested_first.max(range.0)..=requested_last.min(range.1) {
-            let wrapped = state.engine.line_wrapped(line);
-            state.engine.with_line(line, &mut scratch, |cells| {
+            let wrapped = self.engine.line_wrapped(line);
+            self.engine.with_line(line, &mut scratch, |cells| {
                 for col in 0..cells.len() {
                     visitor(
                         range,
@@ -142,9 +179,7 @@ impl CustomBackend {
         }
         range
     }
-}
 
-impl State {
     fn visit_ranges(&self, spans: &[TerminalDirtySpan], visitor: &mut DamageCellVisitor<'_>) {
         let offset = self.engine.display_offset();
         let mut scratch = Vec::new();

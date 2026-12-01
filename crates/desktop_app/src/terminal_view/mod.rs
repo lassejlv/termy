@@ -1602,7 +1602,7 @@ pub struct TerminalView {
     search_open: bool,
     search_input: InlineInputState,
     search_state: SearchState,
-    search_debounce_token: u64,
+    search_work: search::SearchWork,
     search_scan_incomplete: bool,
     search_options_open: bool,
     /// AppKit find bar shown instead of Termy's in native tab windows.
@@ -3561,7 +3561,7 @@ impl TerminalView {
             search_open: false,
             search_input: InlineInputState::new(String::new()),
             search_state: SearchState::new(),
-            search_debounce_token: 0,
+            search_work: search::SearchWork::default(),
             search_scan_incomplete: false,
             search_options_open: false,
             #[cfg(target_os = "macos")]

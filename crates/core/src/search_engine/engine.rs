@@ -27,6 +27,7 @@ impl Default for SearchConfig {
     }
 }
 
+#[derive(Clone)]
 pub struct SearchEngine {
     config: SearchConfig,
     compiled_regex: Option<Regex>,
@@ -176,17 +177,44 @@ impl SearchEngine {
         })
     }
 
+    /// Append one mapped range in ascending line and column order. A caller
+    /// scanning several ranges can reverse the combined matches just once.
+    pub fn append_mapped_matches<'a>(
+        &self,
+        lines: std::ops::RangeInclusive<i32>,
+        line_provider: impl Fn(i32) -> Option<(&'a str, &'a SearchLineMapping)>,
+        matches: &mut Vec<SearchMatch>,
+    ) {
+        self.append_matches(
+            lines,
+            |line| line_provider(line).map(|(text, mapping)| (text, Some(mapping))),
+            matches,
+        );
+    }
+
     fn search_using<'a, F>(&self, start_line: i32, end_line: i32, line_provider: F) -> SearchResults
     where
         F: Fn(i32) -> Option<(&'a str, Option<&'a SearchLineMapping>)>,
     {
-        if !self.has_pattern() {
-            return SearchResults::new();
-        }
-
         let mut matches = Vec::new();
+        self.append_matches(start_line..=end_line, line_provider, &mut matches);
 
-        for line_idx in start_line..=end_line {
+        // Reverse so index 0 = bottom (newest) match, matching terminal convention
+        // where the most recent output is at the bottom.
+        matches.reverse();
+        SearchResults::from_matches(matches)
+    }
+
+    fn append_matches<'a>(
+        &self,
+        lines: std::ops::RangeInclusive<i32>,
+        line_provider: impl Fn(i32) -> Option<(&'a str, Option<&'a SearchLineMapping>)>,
+        matches: &mut Vec<SearchMatch>,
+    ) {
+        if !self.has_pattern() {
+            return;
+        }
+        for line_idx in lines {
             if let Some((text, mapping)) = line_provider(line_idx) {
                 if self.config.mode == SearchMode::Literal
                     && literal_line_can_skip(text, &self.pattern)
@@ -201,11 +229,6 @@ impl SearchEngine {
                 matches.extend(line_matches);
             }
         }
-
-        // Reverse so index 0 = bottom (newest) match, matching terminal convention
-        // where the most recent output is at the bottom.
-        matches.reverse();
-        SearchResults::from_matches(matches)
     }
 }
 
