@@ -45,7 +45,7 @@ pub(crate) fn run_askpass_if_requested(cli_args: &[String]) -> Option<i32> {
         return Some(1);
     }
 
-    let response = match request.prompt_kind {
+    let response = match request.prompt_kind() {
         AskpassPromptKind::Authentication => {
             match resolve_askpass_secret(&request, SystemKeyringBackend) {
                 Ok(secret) => secret,

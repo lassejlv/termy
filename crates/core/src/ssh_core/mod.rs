@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -15,6 +16,8 @@ pub const ASKPASS_SECRET_KIND_ENV: &str = "TERMY_SSH_ASKPASS_SECRET_KIND";
 pub const ASKPASS_PARENT_PID_ENV: &str = "TERMY_SSH_ASKPASS_PARENT_PID";
 pub const HOSTS_FILE_NAME: &str = "ssh_hosts.json";
 
+const ASKPASS_AUTH_PROMPT_ENV: &str = "TERMY_SSH_ASKPASS_AUTH_PROMPT";
+const ASKPASS_CREDENTIAL_SCOPE_ENV: &str = "TERMY_SSH_ASKPASS_CREDENTIAL_SCOPE";
 const HOSTS_FILE_VERSION: u32 = 1;
 const MAX_DISPLAY_NAME_BYTES: usize = 100;
 const MAX_HOSTNAME_BYTES: usize = 255;
@@ -73,6 +76,24 @@ impl SshHost {
             validate_identity_file(identity_file)?;
         }
         Ok(())
+    }
+
+    fn credential_scope(&self) -> String {
+        let mut digest = Sha256::new();
+        digest.update(self.port.to_be_bytes());
+        for field in [
+            &*self.hostname,
+            &*self.username,
+            self.authentication.secret_kind().as_key(),
+            match &self.authentication {
+                SshAuthentication::Key { identity_file } => identity_file,
+                SshAuthentication::Password => "",
+            },
+        ] {
+            digest.update([0]);
+            digest.update(field.as_bytes());
+        }
+        format!("{:x}", digest.finalize())
     }
 }
 
@@ -202,10 +223,30 @@ impl<B: KeyringBackend> SshSecretStore<B> {
         Ok(self.read(host_id, kind)?.is_some())
     }
 
-    pub fn write(&self, host_id: &str, kind: SshSecretKind, secret: &str) -> Result<(), String> {
+    fn read_for_scope(
+        &self,
+        host_id: &str,
+        kind: SshSecretKind,
+        scope: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(self.read(host_id, kind)?.and_then(|entry| {
+            let (stored_scope, secret) = entry.split_once('\n')?;
+            (stored_scope == scope && validate_secret(secret).is_ok()).then(|| secret.to_owned())
+        }))
+    }
+
+    fn write_for_host(&self, host: &SshHost, secret: &str) -> Result<(), String> {
         validate_secret(secret)?;
+        self.write_entry(
+            &host.id,
+            host.authentication.secret_kind(),
+            &format!("{}\n{secret}", host.credential_scope()),
+        )
+    }
+
+    fn write_entry(&self, host_id: &str, kind: SshSecretKind, entry: &str) -> Result<(), String> {
         let account = secret_account(host_id, kind)?;
-        self.backend.set_password(KEYRING_SERVICE, &account, secret)
+        self.backend.set_password(KEYRING_SERVICE, &account, entry)
     }
 
     pub fn clear(&self, host_id: &str, kind: SshSecretKind) -> Result<(), String> {
@@ -250,6 +291,18 @@ impl<B: KeyringBackend> SshHostManager<B> {
         self.secrets.has(host_id, kind)
     }
 
+    pub fn has_remembered_credential(&self, host: &SshHost) -> Result<bool, String> {
+        host.validate()?;
+        Ok(self
+            .secrets
+            .read_for_scope(
+                &host.id,
+                host.authentication.secret_kind(),
+                &host.credential_scope(),
+            )?
+            .is_some())
+    }
+
     pub fn create(
         &mut self,
         input: SshHostInput,
@@ -263,9 +316,7 @@ impl<B: KeyringBackend> SshHostManager<B> {
         let snapshot = uses_keyring
             .then(|| self.secret_snapshot(&host.id))
             .transpose()?;
-        if uses_keyring
-            && let Err(error) =
-                self.apply_secret_transition(&host.id, None, &host.authentication, secret_update)
+        if uses_keyring && let Err(error) = self.apply_secret_transition(None, &host, secret_update)
         {
             return Err(snapshot.as_ref().map_or(error.clone(), |snapshot| {
                 self.rollback_error(&host.id, snapshot, error)
@@ -307,12 +358,8 @@ impl<B: KeyringBackend> SshHostManager<B> {
             .then(|| self.secret_snapshot(host_id))
             .transpose()?;
         if uses_keyring
-            && let Err(error) = self.apply_secret_transition(
-                host_id,
-                Some(&previous.authentication),
-                &host.authentication,
-                secret_update,
-            )
+            && let Err(error) =
+                self.apply_secret_transition(Some(&previous.authentication), &host, secret_update)
         {
             return Err(snapshot.as_ref().map_or(error.clone(), |snapshot| {
                 self.rollback_error(host_id, snapshot, error)
@@ -369,20 +416,19 @@ impl<B: KeyringBackend> SshHostManager<B> {
 
     fn apply_secret_transition(
         &self,
-        host_id: &str,
         previous: Option<&SshAuthentication>,
-        next: &SshAuthentication,
+        next: &SshHost,
         update: SecretUpdate,
     ) -> Result<(), String> {
-        let next_kind = next.secret_kind();
+        let next_kind = next.authentication.secret_kind();
         let kind_changed = previous.is_some_and(|auth| auth.secret_kind() != next_kind);
         if kind_changed {
-            self.clear_all_secrets(host_id)?;
+            self.clear_all_secrets(&next.id)?;
         }
         match update {
             SecretUpdate::Keep => Ok(()),
-            SecretUpdate::Set(secret) => self.secrets.write(host_id, next_kind, &secret),
-            SecretUpdate::Clear => self.secrets.clear(host_id, next_kind),
+            SecretUpdate::Set(secret) => self.secrets.write_for_host(next, &secret),
+            SecretUpdate::Clear => self.secrets.clear(&next.id, next_kind),
         }
     }
 
@@ -401,11 +447,11 @@ impl<B: KeyringBackend> SshHostManager<B> {
         self.clear_all_secrets(host_id)?;
         if let Some(password) = snapshot.password.as_deref() {
             self.secrets
-                .write(host_id, SshSecretKind::Password, password)?;
+                .write_entry(host_id, SshSecretKind::Password, password)?;
         }
         if let Some(passphrase) = snapshot.key_passphrase.as_deref() {
             self.secrets
-                .write(host_id, SshSecretKind::KeyPassphrase, passphrase)?;
+                .write_entry(host_id, SshSecretKind::KeyPassphrase, passphrase)?;
         }
         Ok(())
     }
@@ -496,9 +542,26 @@ fn validate_host_collection(hosts: &[SshHost]) -> Result<(), String> {
 pub struct SshProcessLaunch {
     pub program: String,
     pub args: Vec<String>,
+    pub askpass_environment: Option<HashMap<String, String>>,
 }
 
 pub fn openssh_launch(host: &SshHost) -> Result<SshProcessLaunch, String> {
+    openssh_launch_with_environment(host, None)
+}
+
+pub fn remembered_openssh_launch(
+    host: &SshHost,
+    executable: &Path,
+    parent_pid: u32,
+) -> Result<SshProcessLaunch, String> {
+    let environment = askpass_environment(executable, parent_pid, host)?;
+    openssh_launch_with_environment(host, Some(environment))
+}
+
+fn openssh_launch_with_environment(
+    host: &SshHost,
+    askpass_environment: Option<HashMap<String, String>>,
+) -> Result<SshProcessLaunch, String> {
     host.validate()?;
     let mut args = vec![
         "-p".to_string(),
@@ -514,15 +577,34 @@ pub fn openssh_launch(host: &SshHost) -> Result<SshProcessLaunch, String> {
                 "-o".to_string(),
                 "IdentitiesOnly=yes".to_string(),
             ]);
+            if askpass_environment.is_some() {
+                args.extend([
+                    "-o".to_string(),
+                    "PreferredAuthentications=publickey".to_string(),
+                    "-o".to_string(),
+                    "PasswordAuthentication=no".to_string(),
+                ]);
+            }
         }
         SshAuthentication::Password => {
             args.extend([
                 "-o".to_string(),
-                "PreferredAuthentications=password,keyboard-interactive".to_string(),
+                if askpass_environment.is_some() {
+                    "PreferredAuthentications=password"
+                } else {
+                    "PreferredAuthentications=password,keyboard-interactive"
+                }
+                .to_string(),
                 "-o".to_string(),
                 "PubkeyAuthentication=no".to_string(),
             ]);
         }
+    }
+    if askpass_environment.is_some() {
+        args.extend([
+            "-o".to_string(),
+            "KbdInteractiveAuthentication=no".to_string(),
+        ]);
     }
     args.push("--".to_string());
     args.push(host.hostname.clone());
@@ -533,10 +615,11 @@ pub fn openssh_launch(host: &SshHost) -> Result<SshProcessLaunch, String> {
             "ssh".to_string()
         },
         args,
+        askpass_environment,
     })
 }
 
-pub fn askpass_environment(
+fn askpass_environment(
     executable: &Path,
     parent_pid: u32,
     host: &SshHost,
@@ -549,6 +632,32 @@ pub fn askpass_environment(
         .to_str()
         .filter(|path| !path.is_empty())
         .ok_or_else(|| "The Termy executable path is not valid UTF-8".to_string())?;
+    let auth_prompt = match &host.authentication {
+        SshAuthentication::Key { identity_file } => {
+            let path = if let Some(relative) = identity_file.strip_prefix("~/") {
+                dirs::home_dir().map(|home| home.join(relative))
+            } else {
+                Some(PathBuf::from(identity_file))
+            };
+            let path = path
+                .as_deref()
+                .filter(|path| path.is_absolute())
+                .and_then(Path::to_str)
+                .filter(|path| path.len() <= 100 && !path.contains('%') && !path.contains("${"))
+                .ok_or_else(|| {
+                    "A remembered passphrase requires an absolute or ~/ identity path that OpenSSH can show in full"
+                        .to_string()
+                })?;
+            format!("Enter passphrase for key '{path}':")
+        }
+        SshAuthentication::Password => {
+            format!(
+                "{}@{}'s password:",
+                host.username,
+                host.hostname.to_ascii_lowercase()
+            )
+        }
+    };
     Ok(HashMap::from([
         ("SSH_ASKPASS".to_string(), executable.to_string()),
         ("SSH_ASKPASS_REQUIRE".to_string(), "force".to_string()),
@@ -559,6 +668,11 @@ pub fn askpass_environment(
             host.authentication.secret_kind().as_key().to_string(),
         ),
         (ASKPASS_PARENT_PID_ENV.to_string(), parent_pid.to_string()),
+        (ASKPASS_AUTH_PROMPT_ENV.to_string(), auth_prompt),
+        (
+            ASKPASS_CREDENTIAL_SCOPE_ENV.to_string(),
+            host.credential_scope(),
+        ),
     ]))
 }
 
@@ -570,10 +684,17 @@ pub enum AskpassPromptKind {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AskpassRequest {
-    pub host_id: String,
-    pub secret_kind: SshSecretKind,
+    host_id: String,
+    secret_kind: SshSecretKind,
+    credential_scope: String,
     pub expected_parent_pid: u32,
-    pub prompt_kind: AskpassPromptKind,
+    prompt_kind: AskpassPromptKind,
+}
+
+impl AskpassRequest {
+    pub fn prompt_kind(&self) -> AskpassPromptKind {
+        self.prompt_kind
+    }
 }
 
 pub fn parse_askpass_request(
@@ -583,8 +704,6 @@ pub fn parse_askpass_request(
     if get_env(ASKPASS_MODE_ENV).as_deref() != Some("1") {
         return Ok(None);
     }
-    let prompt_kind = classify_askpass_prompt(prompt)
-        .ok_or_else(|| "Termy refused an unsupported SSH prompt".to_string())?;
     let host_id = get_env(ASKPASS_HOST_ID_ENV)
         .ok_or_else(|| "The SSH credential request is missing its host ID".to_string())?;
     validate_host_id(&host_id)?;
@@ -592,13 +711,28 @@ pub fn parse_askpass_request(
         .as_deref()
         .and_then(SshSecretKind::from_key)
         .ok_or_else(|| "The SSH credential request has an invalid credential type".to_string())?;
+    let prompt = prompt.trim_end();
+    let prompt_kind = if is_host_key_confirmation_prompt(prompt) {
+        AskpassPromptKind::HostKeyConfirmation
+    } else if get_env("SSH_ASKPASS_PROMPT").is_none()
+        && get_env(ASKPASS_AUTH_PROMPT_ENV).as_deref() == Some(prompt)
+        && authentication_prompt_kind(prompt) == Some(secret_kind)
+    {
+        AskpassPromptKind::Authentication
+    } else {
+        return Err("Termy refused an unsupported SSH prompt".to_string());
+    };
     let expected_parent_pid = get_env(ASKPASS_PARENT_PID_ENV)
         .and_then(|value| value.parse::<u32>().ok())
         .filter(|pid| *pid > 0)
         .ok_or_else(|| "The SSH credential request has an invalid parent process".to_string())?;
+    let credential_scope = get_env(ASKPASS_CREDENTIAL_SCOPE_ENV)
+        .filter(|scope| scope.len() == 64 && scope.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(|| "The SSH credential request has an invalid credential scope".to_string())?;
     Ok(Some(AskpassRequest {
         host_id,
         secret_kind,
+        credential_scope,
         expected_parent_pid,
         prompt_kind,
     }))
@@ -608,30 +742,51 @@ pub fn resolve_askpass_secret<B: KeyringBackend>(
     request: &AskpassRequest,
     backend: B,
 ) -> Result<String, String> {
+    if request.prompt_kind() != AskpassPromptKind::Authentication {
+        return Err("Termy refused to read an SSH credential for this prompt".to_string());
+    }
     SshSecretStore::new(backend)
-        .read(&request.host_id, request.secret_kind)?
+        .read_for_scope(
+            &request.host_id,
+            request.secret_kind,
+            &request.credential_scope,
+        )?
         .ok_or_else(|| "No saved SSH credential was found in the system keychain".to_string())
 }
 
 pub fn is_authentication_prompt(prompt: &str) -> bool {
-    let prompt = prompt.to_ascii_lowercase();
-    prompt.contains("password") || prompt.contains("passphrase")
+    authentication_prompt_kind(prompt.trim_end()).is_some()
 }
 
 pub fn is_host_key_confirmation_prompt(prompt: &str) -> bool {
-    let prompt = prompt.to_ascii_lowercase();
-    prompt.contains("are you sure you want to continue connecting")
-        || prompt.contains("please type 'yes', 'no' or the fingerprint")
+    matches!(
+        prompt.trim_end().lines().next_back(),
+        Some(
+            "Are you sure you want to continue connecting (yes/no/[fingerprint])?"
+                | "Are you sure you want to continue connecting (yes/no)?"
+                | "Please type 'yes', 'no' or the fingerprint:"
+                | "Please type 'yes' or 'no':"
+        )
+    )
 }
 
-fn classify_askpass_prompt(prompt: &str) -> Option<AskpassPromptKind> {
-    if is_host_key_confirmation_prompt(prompt) {
-        Some(AskpassPromptKind::HostKeyConfirmation)
-    } else if is_authentication_prompt(prompt) {
-        Some(AskpassPromptKind::Authentication)
-    } else {
-        None
+fn authentication_prompt_kind(prompt: &str) -> Option<SshSecretKind> {
+    if let Some(path) = prompt
+        .strip_prefix("Enter passphrase for key '")
+        .and_then(|prompt| prompt.strip_suffix("':"))
+        && !path.is_empty()
+    {
+        return Some(SshSecretKind::KeyPassphrase);
     }
+    let (username, hostname) = prompt.strip_suffix("'s password:")?.rsplit_once('@')?;
+    if username == username.trim()
+        && hostname == hostname.trim()
+        && validate_username(username).is_ok()
+        && validate_hostname(hostname).is_ok()
+    {
+        return Some(SshSecretKind::Password);
+    }
+    None
 }
 
 fn validate_host_id(host_id: &str) -> Result<(), String> {
@@ -857,6 +1012,15 @@ mod tests {
         }
     }
 
+    fn fixture_key_path(name: &str) -> String {
+        let root = if cfg!(windows) {
+            "C:/fixtures"
+        } else {
+            "/fixtures"
+        };
+        format!("{root}/{name}")
+    }
+
     #[test]
     fn validates_hosts_and_rejects_shell_shaped_hostname_input() {
         key_input("~/.ssh/id_ed25519")
@@ -904,7 +1068,8 @@ mod tests {
             .create(password_input(), SecretUpdate::Set("hunter2".to_string()))
             .expect("create host");
         let password_account = secret_account(&created.id, SshSecretKind::Password).unwrap();
-        assert_eq!(keyring.value(&password_account).as_deref(), Some("hunter2"));
+        assert!(manager.has_remembered_credential(&created).unwrap());
+        assert!(keyring.value(&password_account).is_some());
         assert!(
             !fs::read_to_string(&hosts_path)
                 .expect("saved host file")
@@ -925,10 +1090,8 @@ mod tests {
             SshAuthenticationType::Key
         );
         assert_eq!(keyring.value(&password_account), None);
-        assert_eq!(
-            keyring.value(&passphrase_account).as_deref(),
-            Some("key phrase")
-        );
+        assert!(manager.has_remembered_credential(&updated).unwrap());
+        assert!(keyring.value(&passphrase_account).is_some());
 
         manager.delete(&created.id).expect("delete host");
         assert!(manager.hosts().is_empty());
@@ -1125,5 +1288,207 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(request.prompt_kind, AskpassPromptKind::HostKeyConfirmation);
+        assert_eq!(
+            resolve_askpass_secret(&request, UnavailableKeyring).unwrap_err(),
+            "Termy refused to read an SSH credential for this prompt"
+        );
+    }
+
+    #[test]
+    fn remembered_password_stays_bound_to_its_configured_hostname_port_and_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let keyring = MockKeyring::default();
+        let mut manager =
+            SshHostManager::open(dir.path().join(HOSTS_FILE_NAME), keyring.clone()).unwrap();
+        let created = manager
+            .create(
+                password_input(),
+                SecretUpdate::Set("dummy password".to_string()),
+            )
+            .unwrap();
+        let resolve = |host: &SshHost| {
+            let environment = askpass_environment(Path::new("/fixture/termy"), 42, host).unwrap();
+            let request = parse_askpass_request(
+                |key| environment.get(key).cloned(),
+                &format!("{}@{}'s password: ", host.username, host.hostname),
+            )
+            .unwrap()
+            .unwrap();
+            resolve_askpass_secret(&request, keyring.clone())
+        };
+        let renamed = SshHostInput {
+            display_name: "Renamed".to_string(),
+            ..password_input()
+        };
+        let host = manager
+            .update(&created.id, renamed, SecretUpdate::Keep)
+            .unwrap();
+        assert_eq!(resolve(&host).unwrap(), "dummy password");
+
+        for input in [
+            SshHostInput {
+                hostname: "alternate.example.invalid".to_string(),
+                ..password_input()
+            },
+            SshHostInput {
+                port: 2222,
+                ..password_input()
+            },
+            SshHostInput {
+                username: "demo".to_string(),
+                ..password_input()
+            },
+        ] {
+            let host = manager
+                .update(&created.id, input, SecretUpdate::Keep)
+                .unwrap();
+            assert!(resolve(&host).is_err());
+        }
+        let host = manager
+            .update(
+                &created.id,
+                SshHostInput {
+                    username: "demo".to_string(),
+                    ..password_input()
+                },
+                SecretUpdate::Set("replacement".to_string()),
+            )
+            .unwrap();
+        assert_eq!(resolve(&host).unwrap(), "replacement");
+        assert!(resolve(&created).is_err());
+    }
+
+    #[test]
+    fn remembered_key_passphrase_does_not_follow_a_changed_identity_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let keyring = MockKeyring::default();
+        let mut manager =
+            SshHostManager::open(dir.path().join(HOSTS_FILE_NAME), keyring.clone()).unwrap();
+        let path = fixture_key_path("key");
+        let host = manager
+            .create(
+                key_input(&path),
+                SecretUpdate::Set("dummy passphrase".to_string()),
+            )
+            .unwrap();
+        let environment = askpass_environment(Path::new("/fixture/termy"), 42, &host).unwrap();
+        let request = parse_askpass_request(
+            |key| environment.get(key).cloned(),
+            &format!("Enter passphrase for key '{path}': "),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            resolve_askpass_secret(&request, keyring).unwrap(),
+            "dummy passphrase"
+        );
+        let changed = manager
+            .update(
+                &host.id,
+                key_input(&fixture_key_path("other")),
+                SecretUpdate::Keep,
+            )
+            .unwrap();
+        assert!(!manager.has_remembered_credential(&changed).unwrap());
+    }
+
+    #[test]
+    fn legacy_credentials_are_not_used_automatically_and_can_still_be_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let keyring = MockKeyring::default();
+        let mut manager =
+            SshHostManager::open(dir.path().join(HOSTS_FILE_NAME), keyring.clone()).unwrap();
+        let host = manager
+            .create(password_input(), SecretUpdate::Keep)
+            .unwrap();
+        let account = secret_account(&host.id, SshSecretKind::Password).unwrap();
+        keyring
+            .set_password(KEYRING_SERVICE, &account, "dummy value")
+            .unwrap();
+        assert!(!manager.has_remembered_credential(&host).unwrap());
+        assert!(
+            manager
+                .has_secret(&host.id, SshSecretKind::Password)
+                .unwrap()
+        );
+        manager
+            .update(&host.id, password_input(), SecretUpdate::Clear)
+            .unwrap();
+        assert!(keyring.value(&account).is_none());
+    }
+
+    #[test]
+    fn askpass_accepts_only_the_remembered_keys_local_unlock_prompt() {
+        let key_path = fixture_key_path("key with spaces");
+        let host = key_input(&key_path).into_host(Uuid::new_v4().to_string());
+        let environment = askpass_environment(Path::new("/fixture/termy"), 42, &host).unwrap();
+        let request =
+            |prompt: &str| parse_askpass_request(|key| environment.get(key).cloned(), prompt);
+        assert!(request(&format!("Enter passphrase for key '{key_path}': ")).is_ok());
+        assert!(request("Enter passphrase for key '/fixtures/other': ").is_err());
+        assert!(request("demo@example.invalid's password: ").is_err());
+        assert!(request("Enter passphrase: ").is_err());
+        let hinted = parse_askpass_request(
+            |key| {
+                if key == "SSH_ASKPASS_PROMPT" {
+                    return Some("confirm".to_string());
+                }
+                environment.get(key).cloned()
+            },
+            &format!("Enter passphrase for key '{key_path}': "),
+        );
+        assert!(hinted.is_err());
+    }
+
+    #[test]
+    fn askpass_accepts_only_regular_login_password_prompts_for_remembered_passwords() {
+        let host = password_input().into_host(Uuid::new_v4().to_string());
+        let environment = askpass_environment(Path::new("/fixture/termy"), 42, &host).unwrap();
+        let request = |prompt| parse_askpass_request(|key| environment.get(key).cloned(), prompt);
+        assert!(request("deploy@prod.example.com's password: ").is_ok());
+        assert!(request("deploy@alternate.example.invalid's password: ").is_err());
+        assert!(request("Enter passphrase for key '/fixtures/key': ").is_err());
+        assert!(request("Enter new password: ").is_err());
+        assert!(request("Password: ").is_err());
+    }
+
+    #[test]
+    fn openssh_only_enables_termys_helper_with_a_restricted_authentication_method() {
+        for (input, preferred, disabled) in [
+            (
+                key_input(&fixture_key_path("key with spaces")),
+                "PreferredAuthentications=publickey",
+                "PasswordAuthentication=no",
+            ),
+            (
+                password_input(),
+                "PreferredAuthentications=password",
+                "PubkeyAuthentication=no",
+            ),
+        ] {
+            let host = input.into_host(Uuid::new_v4().to_string());
+            let launch = remembered_openssh_launch(&host, Path::new("/fixture/termy"), 42).unwrap();
+            let options = launch
+                .args
+                .windows(2)
+                .filter(|pair| pair[0] == "-o")
+                .map(|pair| pair[1].as_str())
+                .collect::<Vec<_>>();
+            assert!(options.contains(&preferred));
+            assert!(options.contains(&disabled));
+            assert!(options.contains(&"KbdInteractiveAuthentication=no"));
+            assert!(!options.iter().any(|option| {
+                option.starts_with("StrictHostKeyChecking") || option.starts_with("IdentityAgent")
+            }));
+            assert!(launch.askpass_environment.is_some());
+            assert!(openssh_launch(&host).unwrap().askpass_environment.is_none());
+        }
+    }
+
+    #[test]
+    fn remembered_key_requires_an_unambiguous_path_but_interactive_ssh_still_works() {
+        let host = key_input("relative-key").into_host(Uuid::new_v4().to_string());
+        assert!(remembered_openssh_launch(&host, Path::new("/fixture/termy"), 42).is_err());
+        assert!(openssh_launch(&host).is_ok());
     }
 }

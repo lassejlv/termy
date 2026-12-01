@@ -531,20 +531,9 @@ impl TerminalView {
             crate::ui::toast::error("That saved SSH host no longer exists");
             return false;
         };
-        let process = match termy_core::ssh_core::openssh_launch(&host) {
-            Ok(process) => process,
-            Err(error) => {
-                crate::ui::toast::error(format!(
-                    "Invalid SSH host “{}”: {error}",
-                    host.display_name
-                ));
-                return false;
-            }
-        };
-
         let mut runtime_config = self.terminal_runtime.clone();
         let saved_secret_available = match crate::ssh::manager(self.config_path.as_deref())
-            .and_then(|manager| manager.has_secret(&host.id, host.authentication.secret_kind()))
+            .and_then(|manager| manager.has_remembered_credential(&host))
         {
             Ok(available) => available,
             Err(error) => {
@@ -555,26 +544,47 @@ impl TerminalView {
                 false
             }
         };
-        if saved_secret_available {
-            let askpass = std::env::current_exe()
+        let remembered_launch = if saved_secret_available {
+            let launch = std::env::current_exe()
                 .map_err(|error| format!("Unable to locate the Termy executable: {error}"))
                 .and_then(|executable| {
-                    termy_core::ssh_core::askpass_environment(
+                    termy_core::ssh_core::remembered_openssh_launch(
+                        &host,
                         &executable,
                         std::process::id(),
-                        &host,
                     )
                 });
-            match askpass {
-                Ok(environment) => runtime_config.environment.extend(environment),
+            match launch {
+                Ok(launch) => Some(launch),
                 Err(error) => {
                     crate::ui::toast::warning(format!(
                         "Could not prepare the saved credential for “{}”; SSH will prompt in the terminal: {error}",
                         host.display_name
                     ));
+                    None
                 }
             }
-        }
+        } else {
+            None
+        };
+        let process = match remembered_launch
+            .map_or_else(|| termy_core::ssh_core::openssh_launch(&host), Ok)
+        {
+            Ok(process) => process,
+            Err(error) => {
+                crate::ui::toast::error(format!(
+                    "Invalid SSH host “{}”: {error}",
+                    host.display_name
+                ));
+                return false;
+            }
+        };
+        let multiplexer = if let Some(environment) = process.askpass_environment {
+            runtime_config.environment.extend(environment);
+            None
+        } else {
+            self.multiplexer_client()
+        };
 
         let size = self
             .active_terminal()
@@ -590,7 +600,7 @@ impl TerminalView {
             Some(&self.tab_shell_integration),
             Some(&runtime_config),
             Some(&launch),
-            self.multiplexer_client(),
+            multiplexer,
         ) {
             Ok(terminal) => terminal,
             Err(error) => {
