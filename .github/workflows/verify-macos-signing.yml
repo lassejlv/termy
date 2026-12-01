@@ -8,24 +8,30 @@ permissions:
 
 jobs:
   verify:
+    if: github.ref == 'refs/heads/main'
     runs-on: macos-26
     timeout-minutes: 10
-    env:
-      APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
-      TERMY_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
-      TERMY_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+    environment: macos-signing
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
       - name: Import Developer ID and notarization credentials
         env:
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
           APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          TERMY_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          TERMY_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
         run: ./scripts/setup-macos-signing.sh
 
       - name: Verify Developer ID and notary access
+        env:
+          TERMY_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          TERMY_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
         run: |
           security find-identity -v -p codesigning | grep -F "$TERMY_SIGN_IDENTITY"
           xcrun notarytool history \

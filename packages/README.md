@@ -217,9 +217,16 @@ python3 -m http.server -d . 4719   # then open http://localhost:4719/demo/
 
 Publishing is manual and independent of desktop releases: run
 **Publish npm packages** (`.github/workflows/npm-publish.yml`) from the Actions
-tab with a version and dist-tag. It sets every package version, builds
-with `wasm-opt`, runs the tests and publishes with provenance using the
-`NPM_TOKEN` secret. Use `dry_run` to check the tarballs first.
+tab from `main` with a version and dist-tag. It sets every package version,
+builds with `wasm-opt`, runs the tests, and packs the tarballs without
+publish credentials. Use `dry_run` to check the tarballs without starting a
+publish job.
+
+Configure the `npm-publish` GitHub environment for `main` with a required
+release maintainer review. Move `NPM_TOKEN` into that environment and remove
+the repository-wide copy at cutover. Only the publish job gets the token and
+OIDC permission for npm provenance. It uploads the tested tarballs without
+running package lifecycle scripts.
 
 `@termysh/pty` ships a native addon. The publish workflow first runs
 `.github/workflows/pty-native.yml`, which builds `crates/pty` for all eight

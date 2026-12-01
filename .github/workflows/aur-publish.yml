@@ -8,17 +8,34 @@ on:
         required: true
         type: string
 
+permissions:
+  contents: read
+
 jobs:
   publish-aur:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    environment: aur-publish
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Validate release version
+        id: version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          bash scripts/validate-release-version.sh "$VERSION"
+          printf 'version=%s\n' "$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Download release assets and compute checksums
         id: sums
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          v="${{ inputs.version }}"
+          v="$VERSION"
           curl -fsSL -o termy.tar.gz \
             "https://github.com/lassejlv/termy/releases/download/v${v}/Termy-v${v}-linux-x86_64.tar.gz"
           curl -fsSL -o termy_icon.png \
@@ -31,15 +48,21 @@ jobs:
           echo "icon=$(b2sum termy_icon.png | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       - name: Render PKGBUILD
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TARBALL_B2SUM: ${{ steps.sums.outputs.tarball }}
+          DESKTOP_B2SUM: ${{ steps.sums.outputs.desktop }}
+          LICENSE_B2SUM: ${{ steps.sums.outputs.license }}
+          ICON_B2SUM: ${{ steps.sums.outputs.icon }}
         run: |
           set -euo pipefail
-          v="${{ inputs.version }}"
+          v="$VERSION"
           sed -e "s/@VERSION@/${v}/" \
               -e "s/@PKGVER@/${v//-/}/" \
-              -e "s/@TARBALL_B2SUM@/${{ steps.sums.outputs.tarball }}/" \
-              -e "s/@DESKTOP_B2SUM@/${{ steps.sums.outputs.desktop }}/" \
-              -e "s/@LICENSE_B2SUM@/${{ steps.sums.outputs.license }}/" \
-              -e "s/@ICON_B2SUM@/${{ steps.sums.outputs.icon }}/" \
+              -e "s/@TARBALL_B2SUM@/$TARBALL_B2SUM/" \
+              -e "s/@DESKTOP_B2SUM@/$DESKTOP_B2SUM/" \
+              -e "s/@LICENSE_B2SUM@/$LICENSE_B2SUM/" \
+              -e "s/@ICON_B2SUM@/$ICON_B2SUM/" \
               scripts/aur/PKGBUILD.template > scripts/aur/PKGBUILD
           cat scripts/aur/PKGBUILD
 
@@ -53,7 +76,7 @@ jobs:
           commit_username: ${{ secrets.AUR_USERNAME }}
           commit_email: ${{ secrets.AUR_EMAIL }}
           ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
-          commit_message: "Update to v${{ inputs.version }}"
+          commit_message: "Update to v${{ steps.version.outputs.version }}"
           test: true
           # The test build leaves makepkg outputs (downloaded sources, built
           # *.pkg.tar.zst) in the repo clone; with `assets` set the action runs

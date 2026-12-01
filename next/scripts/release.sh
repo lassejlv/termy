@@ -5,6 +5,7 @@
 #   TermyNext-<version>-macos-universal.zip   the stapled app, zipped
 #
 # Usage: scripts/release.sh --version X.Y.Z [--build N] [--native] [--no-notarize]
+#                          [--prepare-app | --prebuilt-app PATH]
 #
 # The app updates itself with Sparkle from TERMY_NEXT_UPDATE_FEED (default:
 # the appcast on the next-appcast release, which release-next.yml refreshes).
@@ -24,17 +25,40 @@ version=""
 build_number="1"
 universal=1
 notarize=1
+prepare_app=0
+prebuilt_app=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --version) version="$2"; shift ;;
-    --build) build_number="$2"; shift ;;
+    --version) [[ $# -ge 2 ]] || die "--version needs a value"; version="$2"; shift ;;
+    --build) [[ $# -ge 2 ]] || die "--build needs a value"; build_number="$2"; shift ;;
     --native) universal=0 ;;
     --no-notarize) notarize=0 ;;
+    --prepare-app) prepare_app=1 ;;
+    --prebuilt-app) [[ $# -ge 2 && -n "$2" ]] || die "--prebuilt-app needs a path"; prebuilt_app="$2"; shift ;;
     *) die "unknown argument: $1" ;;
   esac
   shift
 done
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || die "pass --version X.Y.Z (got '${version}')"
+
+next_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+bash "$next_dir/../scripts/validate-release-version.sh" "$version"
+[[ "$build_number" =~ ^[1-9][0-9]*$ ]] || die "--build must be a positive integer"
+
+arch_name=$([[ "$universal" -eq 1 ]] && echo universal || uname -m)
+build_app() {
+  log "Building Termy Next $version ($arch_name)"
+  local update_feed="${TERMY_NEXT_UPDATE_FEED:-https://github.com/lassejlv/termy/releases/download/next-appcast/appcast-universal.xml}"
+  local -a bundle_args=(release --version "$version" --build "$build_number" --update-feed "$update_feed")
+  [[ "$universal" -eq 1 ]] && bundle_args+=(--universal)
+  "$next_dir/scripts/bundle.sh" "${bundle_args[@]}"
+}
+
+if [[ "$prepare_app" -eq 1 ]]; then
+  [[ -z "$prebuilt_app" ]] || die "Choose either --prepare-app or --prebuilt-app"
+  [[ -z "${TERMY_SIGN_IDENTITY:-}${TERMY_NOTARY_KEY:-}${TERMY_NOTARY_KEY_ID:-}${TERMY_NOTARY_ISSUER:-}" ]] || die "--prepare-app must run without signing credentials"
+  build_app
+  exit 0
+fi
 
 identity="${TERMY_SIGN_IDENTITY:-}"
 [[ -n "$identity" ]] || die "set TERMY_SIGN_IDENTITY to a Developer ID Application identity (or - for ad hoc)"
@@ -47,19 +71,17 @@ if [[ "$notarize" -eq 1 ]]; then
   done
 fi
 
-next_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 dist="$next_dir/dist"
-app="$next_dir/build/Termy Next.app"
-arch_name=$([[ "$universal" -eq 1 ]] && echo universal || uname -m)
+app="${prebuilt_app:-$next_dir/build/Termy Next.app}"
 base="TermyNext-$version-macos-$arch_name"
 dmg="$dist/$base.dmg"
 zip="$dist/$base.zip"
 
-log "Building Termy Next $version ($arch_name)"
-update_feed="${TERMY_NEXT_UPDATE_FEED:-https://github.com/lassejlv/termy/releases/download/next-appcast/appcast-universal.xml}"
-bundle_args=(release --version "$version" --build "$build_number" --update-feed "$update_feed")
-[[ "$universal" -eq 1 ]] && bundle_args+=(--universal)
-"$next_dir/scripts/bundle.sh" "${bundle_args[@]}"
+if [[ -z "$prebuilt_app" ]]; then
+  build_app
+else
+  [[ -x "$app/Contents/MacOS/TermyNext" && -x "$app/Contents/Helpers/termy-session-host" ]] || die "Missing Termy Next executables in $app"
+fi
 
 log "Signing with $( [[ "$identity" == "-" ]] && echo "an ad hoc signature" || echo "$identity" )"
 xattr -cr "$app"

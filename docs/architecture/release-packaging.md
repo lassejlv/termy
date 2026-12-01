@@ -55,6 +55,12 @@ Use `scripts/build-dmg-signed.sh` when a Developer ID signing identity is requir
 
 The release workflow requires the Developer ID certificate and App Store Connect team API key described in [macOS release signing](macos-release-signing.md). Both macOS architectures must be signed and notarized before the release workflow attaches artifacts. Stable release finalization waits for those signed DMGs.
 
+AUR publishing is dispatched from `main`. Configure the protected
+`aur-publish` GitHub environment for that branch with a release maintainer
+review, and move `AUR_USERNAME`, `AUR_EMAIL`, and `AUR_SSH_PRIVATE_KEY`
+there before enabling the new workflow. Remove the repository-wide copies at
+cutover so other refs cannot request the credentials.
+
 ## Boundary Rules
 
 - Keep packaging scripts in `scripts/`.
@@ -68,7 +74,10 @@ The release workflow requires the Developer ID certificate and App Store Connect
 Run these checks after packaging or release workflow changes:
 
 ```sh
-bash -n scripts/build-dmg.sh scripts/build-dmg-signed.sh scripts/setup-macos-signing.sh scripts/build-linux.sh
+for script in scripts/{build-dmg,build-dmg-signed,setup-macos-signing,build-linux,install-linux}.sh; do
+  bash -n "$script" || exit
+done
+bash scripts/test-release-version.sh
 pwsh -NoProfile -Command '$null = [System.Management.Automation.Language.Parser]::ParseFile("scripts/build-setup.ps1", [ref]$null, [ref]$null)' # when PowerShell is available
 just check-boundaries
 ```

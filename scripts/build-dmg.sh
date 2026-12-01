@@ -21,6 +21,8 @@ Build options:
   --arch ARCH             Architecture: arm64 or x86_64 (default: host)
   --target TARGET         Target triple (aarch64-apple-darwin or x86_64-apple-darwin)
   --no-layout             Skip Finder icon-layout customization
+  --prepare-app           Build and assemble the app without signing or making a DMG
+  --prebuilt-app PATH     Package an already assembled Termy.app without running Cargo
 
 Signing options (optional — omit for an unsigned DMG):
   --sign-identity NAME    Developer ID Application identity (enables signing)
@@ -236,10 +238,47 @@ sign_sparkle() {
   codesign "${args[@]}" "$framework"
 }
 
+prepare_app() {
+  require_cmd cargo
+  require_cmd ditto
+  cargo bundle --version >/dev/null 2>&1 || die "cargo-bundle not found. Install with: cargo install cargo-bundle --version 0.9.0 --locked"
+
+  if [[ ! -f "$REPO_ROOT/assets/termy.icns" || "$REPO_ROOT/assets/termy_icon@1024px.png" -nt "$REPO_ROOT/assets/termy.icns" ]]; then
+    log "Generating app icon"
+    "$SCRIPT_DIR/generate-icon.sh"
+  fi
+
+  log "Building $APP_NAME v$VERSION for $ARCH ($TARGET)"
+  (
+    cd "$REPO_ROOT"
+    cargo build --locked --release --target "$TARGET" -p termy -p termy_cli
+    CARGO_BUNDLE_SKIP_BUILD=1 cargo bundle --release --format osx --target "$TARGET" --package termy
+  )
+  [[ -d "$APP_PATH" ]] || die "Could not find built app bundle at $APP_PATH"
+  [[ -f "$CLI_BINARY_PATH" ]] || die "CLI binary not found at $CLI_BINARY_PATH"
+
+  log "Installing termy-cli into app bundle"
+  cp "$CLI_BINARY_PATH" "$APP_PATH/Contents/MacOS/termy-cli"
+  chmod +x "$APP_PATH/Contents/MacOS/termy-cli"
+
+  ensure_termy_url_scheme "$APP_PATH"
+  ensure_folder_document_type "$APP_PATH"
+  ensure_local_network_usage_description "$APP_PATH"
+  ensure_bluetooth_usage_description "$APP_PATH"
+  ensure_microphone_usage_description "$APP_PATH"
+  install_finder_open_tab_service "$APP_PATH"
+  ensure_app_icon "$APP_PATH"
+
+  log "Embedding Sparkle updater (feed: $SPARKLE_FEED_URL)"
+  embed_sparkle "$APP_PATH"
+}
+
 VERSION=""
 ARCH=""
 TARGET=""
 SKIP_LAYOUT=0
+PREPARE_APP=0
+PREBUILT_APP=""
 
 SIGN_IDENTITY="${TERMY_SIGN_IDENTITY:-}"
 DEFAULT_ENTITLEMENTS="$REPO_ROOT/scripts/macos/termy.entitlements"
@@ -267,6 +306,8 @@ while [[ $# -gt 0 ]]; do
     --no-notarize) NOTARIZE=0; shift ;;
     --no-sign-dmg) SIGN_DMG=0; shift ;;
     --no-layout) SKIP_LAYOUT=1; shift ;;
+    --prepare-app) PREPARE_APP=1; shift ;;
+    --prebuilt-app) [[ $# -ge 2 && -n "$2" ]] || die "--prebuilt-app requires a path"; PREBUILT_APP="$2"; shift 2 ;;
     --help|-h) usage; exit 0 ;;
     *) die "Unknown option: $1 (use --help)" ;;
   esac
@@ -275,6 +316,12 @@ done
 if [[ -z "$VERSION" ]]; then
   VERSION="$(read_version_from_cargo_toml)"
   [[ -n "$VERSION" ]] || die "Could not read version from crates/desktop_app/Cargo.toml"
+fi
+bash "$SCRIPT_DIR/validate-release-version.sh" "${VERSION#v}"
+
+if [[ "$PREPARE_APP" -eq 1 ]]; then
+  [[ -z "$PREBUILT_APP" ]] || die "Choose either --prepare-app or --prebuilt-app"
+  [[ -z "$SIGN_IDENTITY$NOTARY_PROFILE$NOTARY_KEY$NOTARY_KEY_ID$NOTARY_ISSUER" ]] || die "--prepare-app must run without signing credentials"
 fi
 
 if [[ -z "$ARCH" && -z "$TARGET" ]]; then
@@ -341,15 +388,19 @@ VOLUME_NAME="${APP_NAME}-${VERSION}"
 
 TARGET_RELEASE_DIR="$REPO_ROOT/target/$TARGET/release"
 CLI_BINARY_PATH="$TARGET_RELEASE_DIR/termy-cli"
+APP_PATH="${PREBUILT_APP:-$TARGET_RELEASE_DIR/bundle/osx/$APP_NAME.app}"
 DIST_DIR="$REPO_ROOT/dist"
 DMG_ROOT="$REPO_ROOT/target/dmg-root-$ARCH"
 RW_DMG="$DIST_DIR/${DMG_NAME}-rw.dmg"
 OUTPUT_DMG="$DIST_DIR/${DMG_NAME}.dmg"
 
-require_cmd cargo
+if [[ "$PREPARE_APP" -eq 1 ]]; then
+  prepare_app
+  exit 0
+fi
+
 require_cmd hdiutil
 require_cmd ditto
-cargo bundle --version >/dev/null 2>&1 || die "cargo-bundle not found. Install with: cargo install cargo-bundle"
 
 if [[ "$SIGN" -eq 1 ]]; then
   require_cmd codesign
@@ -366,49 +417,11 @@ if [[ "$NOTARIZE" -eq 1 ]]; then
   xcrun notarytool --help >/dev/null 2>&1 || die "xcrun notarytool is required for notarization"
 fi
 
-if [[ ! -f "$REPO_ROOT/assets/termy.icns" || "$REPO_ROOT/assets/termy_icon@1024px.png" -nt "$REPO_ROOT/assets/termy.icns" ]]; then
-  log "Generating app icon"
-  "$SCRIPT_DIR/generate-icon.sh"
+if [[ -z "$PREBUILT_APP" ]]; then
+  prepare_app
+else
+  [[ -x "$APP_PATH/Contents/MacOS/termy" && -x "$APP_PATH/Contents/MacOS/termy-cli" ]] || die "Missing Termy executables in $APP_PATH"
 fi
-
-log "Building $APP_NAME v$VERSION for $ARCH ($TARGET)"
-(cd "$REPO_ROOT" && cargo build --release --target "$TARGET" -p termy -p termy_cli)
-(cd "$REPO_ROOT" && cargo bundle --release --format osx --target "$TARGET" --package termy)
-
-APP_PATH="$TARGET_RELEASE_DIR/bundle/osx/$APP_NAME.app"
-if [[ ! -d "$APP_PATH" ]]; then
-  APP_PATH="$(find "$REPO_ROOT/target" -maxdepth 5 -type d -name "$APP_NAME.app" -path "*/bundle/osx/*" | head -n1 || true)"
-fi
-[[ -n "$APP_PATH" && -d "$APP_PATH" ]] || die "Could not find built app bundle"
-[[ -f "$CLI_BINARY_PATH" ]] || die "CLI binary not found at $CLI_BINARY_PATH"
-
-log "Installing termy-cli into app bundle"
-cp "$CLI_BINARY_PATH" "$APP_PATH/Contents/MacOS/termy-cli"
-chmod +x "$APP_PATH/Contents/MacOS/termy-cli"
-
-log "Registering termy:// URL scheme in app bundle"
-ensure_termy_url_scheme "$APP_PATH"
-
-log "Registering folder Open With support in app bundle"
-ensure_folder_document_type "$APP_PATH"
-
-log "Declaring local network usage in app bundle"
-ensure_local_network_usage_description "$APP_PATH"
-
-log "Declaring Bluetooth usage in app bundle"
-ensure_bluetooth_usage_description "$APP_PATH"
-
-log "Declaring microphone usage in app bundle"
-ensure_microphone_usage_description "$APP_PATH"
-
-log "Installing Finder Open new Termy tab here service"
-install_finder_open_tab_service "$APP_PATH"
-
-log "Embedding app icon in bundle"
-ensure_app_icon "$APP_PATH"
-
-log "Embedding Sparkle updater (feed: $SPARKLE_FEED_URL)"
-embed_sparkle "$APP_PATH"
 
 if [[ "$SIGN" -eq 1 ]]; then
   log "Signing app bundle with: $SIGN_IDENTITY"
