@@ -251,6 +251,12 @@ jobs:
                   output.write("\n")
           PY
 
+      - name: Record warmed same-host A/A and A/B samples
+        if: ${{ !cancelled() && matrix.os == 'macos-latest' && steps.build.outcome == 'success' }}
+        timeout-minutes: 7
+        shell: bash
+        run: python3 "$GITHUB_WORKSPACE/candidate/scripts/benchmark-facade-control.py" "$REPORT_DIR"
+
       - name: Upload facade comparison
         if: ${{ always() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

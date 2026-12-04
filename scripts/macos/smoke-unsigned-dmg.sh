@@ -34,32 +34,67 @@ lipo "$bin/termy-cli" -verify_arch "$arch"
 export HOME="$scratch/home"
 export XDG_CONFIG_HOME="$scratch/config"
 export TERMY_INSTANCE_HOME="$scratch/instance"
+export TERMY_CRASH_LOG_PATH="$scratch/termy-crash.log"
 mkdir -p "$HOME" "$XDG_CONFIG_HOME/termy" "$TERMY_INSTANCE_HOME"
 printf 'auto_update = false\n' > "$XDG_CONFIG_HOME/termy/config.txt"
 
-cat > "$scratch/check-window.swift" <<'SWIFT'
-import CoreGraphics
-import Foundation
+cli_status=0
+python3 scripts/installer/smoke-packaged-pty.py "$bin/termy-cli" "$version" || cli_status=$?
+printf 'Packaged CLI/PTY exit status: %s\n' "$cli_status"
 
-let pid = Int(CommandLine.arguments[1])!
+cat > "$scratch/check-window.swift" <<'SWIFT'
+import AppKit
+import CoreGraphics
+import Darwin
+import Foundation
+import Metal
+
+let pid = pid_t(CommandLine.arguments[1])!
+let console = CGSessionCopyCurrentDictionary() != nil
+print("Metal default device: \(MTLCreateSystemDefaultDevice()?.name ?? "NONE"); Metal device count: \(MTLCopyAllDevices().count)")
+print("CG session available: \(console); main display active: \(CGDisplayIsActive(CGMainDisplayID()) != 0)")
 for _ in 0..<60 {
     let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
         as? [[String: Any]] ?? []
-    if windows.contains(where: { ($0[kCGWindowOwnerPID as String] as? Int) == pid
+    if let window = windows.first(where: { ($0[kCGWindowOwnerPID as String] as? Int) == Int(pid)
         && ($0[kCGWindowLayer as String] as? Int) == 0 }) {
+        print("Observed on-screen layer-zero window \(window[kCGWindowNumber as String] ?? "unknown")")
         exit(0)
     }
+    if kill(pid, 0) != 0 && errno == ESRCH { break }
     Thread.sleep(forTimeInterval: 0.5)
+}
+let app = NSRunningApplication(processIdentifier: pid)
+print("LaunchServices sees app: \(app != nil); finished launching: \(app?.isFinishedLaunching == true)")
+let windows = CGWindowListCopyWindowInfo(.excludeDesktopElements, kCGNullWindowID)
+    as? [[String: Any]] ?? []
+let owned = windows.filter { ($0[kCGWindowOwnerPID as String] as? Int) == Int(pid) }
+print("WindowServer windows: \(windows.count); owned by Termy: \(owned.count)")
+for window in owned {
+    print("Termy window: layer=\(window[kCGWindowLayer as String] ?? "unknown"), onScreen=\(window[kCGWindowIsOnscreen as String] ?? "unknown"), bounds=\(window[kCGWindowBounds as String] ?? "unknown")")
 }
 exit(1)
 SWIFT
 
-"$bin/termy" > "$scratch/termy.log" 2>&1 &
+printf 'Runner uid=%s console uid=%s\n' "$(id -u)" "$(stat -f '%u' /dev/console)"
+pgrep -x WindowServer || true
+RUST_LOG=termy=info,gpui_pre_apple=info,gpui_pre_macos=info "$bin/termy" > "$scratch/termy.log" 2>&1 &
 pid=$!
 if ! swift "$scratch/check-window.swift" "$pid"; then
+  if kill -0 "$pid" 2>/dev/null; then
+    ps -p "$pid" -o pid=,stat=,etime= || true
+  else
+    app_status=0
+    wait "$pid" || app_status=$?
+    printf 'Termy exited before a window was observed (status %s)\n' "$app_status"
+  fi
   cat "$scratch/termy.log" >&2
+  if [[ -f "$TERMY_CRASH_LOG_PATH" ]]; then tail -60 "$TERMY_CRASH_LOG_PATH" >&2; fi
+  /usr/bin/log show --last 2m --style compact --predicate \
+    'process == "termy" OR (process == "ReportCrash" AND eventMessage CONTAINS[c] "termy")' 2>/dev/null |
+    tail -60 || true
   echo "Termy from the unsigned DMG did not open a window" >&2
   exit 1
 fi
 echo "Termy from the unsigned DMG opened a window on native $arch macOS"
-python3 scripts/installer/smoke-packaged-pty.py "$bin/termy-cli" "$version"
+exit "$cli_status"
