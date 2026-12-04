@@ -12,9 +12,11 @@ static STAGES: Mutex<Vec<(&'static str, u128)>> = Mutex::new(Vec::new());
 
 pub(crate) fn mark_process_start() {
     let _ = PROCESS_STARTED_AT.set(Instant::now());
+    record_stage("process_started");
 }
 
 pub(crate) fn record_stage(name: &'static str) {
+    trace(format_args!("{name}"));
     if env::var_os(PROBE_PATH_ENV).is_none() {
         return;
     }
@@ -22,6 +24,18 @@ pub(crate) fn record_stage(name: &'static str) {
         && let Ok(mut stages) = STAGES.lock()
     {
         stages.push((name, started_at.elapsed().as_micros()));
+    }
+}
+
+pub(crate) fn trace(args: std::fmt::Arguments<'_>) {
+    if let Some(path) = env::var_os("TERMY_STARTUP_TRACE_FILE")
+        && let Ok(mut file) = fs::OpenOptions::new().append(true).create(true).open(path)
+    {
+        use std::io::Write;
+        let micros = PROCESS_STARTED_AT
+            .get()
+            .map_or(0, |start| start.elapsed().as_micros());
+        let _ = file.write_all(format!("termy +{micros}us {args}\n").as_bytes());
     }
 }
 
@@ -37,6 +51,9 @@ pub(crate) fn record_after_next_frame(window: &mut Window) {
         let viewport = window.viewport_size();
         let width = f32::from(viewport.width).round().max(0.0) as u32;
         let height = f32::from(viewport.height).round().max(0.0) as u32;
+        trace(format_args!(
+            "next_frame_callback viewport={width}x{height}"
+        ));
         if width == 0 || height == 0 {
             return;
         }

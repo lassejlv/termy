@@ -2831,6 +2831,14 @@ impl TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        static FIRST_RENDER: std::sync::Once = std::sync::Once::new();
+        FIRST_RENDER.call_once(|| {
+            crate::launch_probe::trace(format_args!(
+                "first_terminal_render viewport={:?} tabs={}",
+                window.viewport_size(),
+                self.session.tabs.len()
+            ));
+        });
         let frame_now = Instant::now();
         self.schedule_native_window_tab_split(cx);
         if !self.launch_probe_scheduled
@@ -2842,6 +2850,7 @@ impl Render for TerminalView {
                 .is_some()
         {
             self.launch_probe_scheduled = true;
+            crate::launch_probe::record_stage("terminal_pane_ready");
             crate::launch_probe::record_after_next_frame(window);
         }
         self.record_debug_overlay_frame();

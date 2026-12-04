@@ -363,7 +363,9 @@ pub(crate) fn open_terminal_window_with_placement(
     empty: bool,
     placement: TerminalWindowPlacement,
 ) -> Result<WindowHandle<TerminalView>, String> {
+    launch_probe::record_stage("session_init_begin");
     multiplexer::initialize(&startup_config, cx);
+    launch_probe::record_stage("session_init_done");
     let native_tabs = native_window_tabs_enabled(&startup_config);
     #[cfg(target_os = "macos")]
     if native_tabs {
@@ -479,6 +481,11 @@ pub(crate) fn open_terminal_window_with_placement(
             ..Default::default()
         },
         move |window, cx| {
+            launch_probe::trace(format_args!(
+                "root_builder_begin viewport={:?} bounds={:?}",
+                window.viewport_size(),
+                window.bounds()
+            ));
             #[cfg(target_os = "linux")]
             {
                 window.set_window_title("Termy");
@@ -526,6 +533,7 @@ pub(crate) fn open_terminal_window_with_placement(
                     }
                 }
             });
+            launch_probe::record_stage("root_view_ready");
             let view_handle = view.downgrade();
 
             #[cfg(target_os = "macos")]
@@ -590,10 +598,12 @@ pub(crate) fn open_terminal_window_with_placement(
                     })
                     .unwrap_or(true)
             });
+            launch_probe::record_stage("root_builder_done");
             view
         },
     )
     .map_err(|error| format!("Failed to open main window: {error}"))?;
+    launch_probe::record_stage("gpui_open_returned");
 
     if let Some((host, _, after)) = tab_host {
         native_window_tabs::attach(cx, handle.into(), host, after);
@@ -820,6 +830,7 @@ fn main() {
         Err(error) => log::warn!("Termy instance handoff unavailable: {error}"),
     }
 
+    launch_probe::record_stage("instance_setup_done");
     let application = gpui_kit::application().with_assets(crate::asset_source::EmbeddedAssets);
     launch_probe::record_stage("platform_created");
 
@@ -836,6 +847,7 @@ fn main() {
     });
 
     application.run(move |cx: &mut App| {
+        launch_probe::record_stage("gpui_launch_callback");
         gpui_kit::init(cx);
         launch_probe::record_stage("application_running");
         #[cfg(target_os = "linux")]
@@ -903,10 +915,12 @@ fn main() {
         })
         .detach();
 
+        launch_probe::record_stage("main_window_open_begin");
         if let Err(error) = open_main_window(cx, startup_config) {
             log::error!("{error}");
             StartupBlocker::MainWindowOpen(error).present_alert_and_exit();
         }
+        launch_probe::record_stage("main_window_open_done");
 
         if !leftover_deeplinks.is_empty()
             && let Err(error) = deeplink_tx.send(leftover_deeplinks)
@@ -940,6 +954,7 @@ fn main() {
                 log::warn!("File manager integration was not registered: {error}");
             }
         }
+        launch_probe::record_stage("gpui_launch_callback_done");
     });
 }
 
