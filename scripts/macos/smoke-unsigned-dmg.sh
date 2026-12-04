@@ -29,17 +29,15 @@ hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg"
 mounted=1
 ditto "$mount/Termy.app" "$scratch/Termy.app"
 bin="$scratch/Termy.app/Contents/MacOS"
-lipo -verify_arch "$arch" "$bin/termy"
-lipo -verify_arch "$arch" "$bin/termy-cli"
+lipo "$bin/termy" -verify_arch "$arch"
+lipo "$bin/termy-cli" -verify_arch "$arch"
 export HOME="$scratch/home"
 export XDG_CONFIG_HOME="$scratch/config"
 export TERMY_INSTANCE_HOME="$scratch/instance"
 mkdir -p "$HOME" "$XDG_CONFIG_HOME/termy" "$TERMY_INSTANCE_HOME"
 printf 'auto_update = false\n' > "$XDG_CONFIG_HOME/termy/config.txt"
 
-"$bin/termy" > "$scratch/termy.log" 2>&1 &
-pid=$!
-if ! swift - "$pid" <<'SWIFT'
+cat > "$scratch/check-window.swift" <<'SWIFT'
 import CoreGraphics
 import Foundation
 
@@ -55,7 +53,10 @@ for _ in 0..<60 {
 }
 exit(1)
 SWIFT
-then
+
+"$bin/termy" > "$scratch/termy.log" 2>&1 &
+pid=$!
+if ! swift "$scratch/check-window.swift" "$pid"; then
   cat "$scratch/termy.log" >&2
   echo "Termy from the unsigned DMG did not open a window" >&2
   exit 1
