@@ -212,3 +212,5 @@ fn main() {
 
 #[cfg(windows)]
 mod build_winui;
+#[cfg(windows)]
+mod build_winui_artifacts;

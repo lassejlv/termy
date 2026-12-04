@@ -169,9 +169,11 @@ if (-not (Test-Path $cliExePath)) {
 # runtime the desktop crate's build script stages beside it.
 $releaseDir = Split-Path -Parent $exePath
 foreach ($winuiFile in @("Microsoft.UI.Xaml.dll", "resources.pri", "termy.manifest")) {
-    if (-not (Test-Path (Join-Path $releaseDir $winuiFile))) {
-        throw "Expected $winuiFile beside termy.exe; rebuild termy for target '$Target'"
+    $payload = Get-Item -LiteralPath (Join-Path $releaseDir $winuiFile) -ErrorAction SilentlyContinue
+    if (-not $payload -or $payload.PSIsContainer -or $payload.Length -eq 0) {
+        throw "Expected a non-empty $winuiFile beside termy.exe; rebuild termy for target '$Target'"
     }
+    Write-Host "Found $($payload.FullName) ($($payload.Length) bytes)"
 }
 & (Join-Path $PSScriptRoot "windows\embed-manifest.ps1") -ExePath $exePath
 

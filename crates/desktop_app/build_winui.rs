@@ -15,6 +15,8 @@ use std::process::Command;
 
 use sha2::{Digest, Sha256};
 
+use crate::build_winui_artifacts::artifact_dir;
+
 const SOURCE: &str = "native/windows/WinUiTabStrip.cpp";
 const MANIFEST_TEMPLATE: &str = "native/windows/termy.manifest";
 
@@ -49,7 +51,9 @@ pub fn build() {
         Ok("x86") => "x86",
         other => panic!("WinUI tab strip: unsupported target architecture {other:?}"),
     };
-    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR is set"));
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR is set"));
+    let exe_dir = artifact_dir(&out_dir)
+        .unwrap_or_else(|| panic!("no Cargo build directory in OUT_DIR: {}", out_dir.display()));
 
     let mux_dir = extract_package(&MUX, &out_dir);
     let webview2_dir = extract_package(&WEBVIEW2, &out_dir);
@@ -88,7 +92,6 @@ pub fn build() {
         .compile("termy_winui");
     println!("cargo::rustc-link-lib=windowsapp");
 
-    let exe_dir = exe_dir(&out_dir);
     for file in ["Microsoft.UI.Xaml.dll", "resources.pri"] {
         copy_if_changed(&appx_dir.join(file), &exe_dir.join(file));
     }
@@ -96,15 +99,6 @@ pub fn build() {
         &appx_dir.join("AppxManifest.xml"),
         &exe_dir.join("termy.manifest"),
     );
-}
-
-/// `target/[<triple>/]<profile>`, where cargo puts termy.exe.
-fn exe_dir(out_dir: &Path) -> PathBuf {
-    out_dir
-        .ancestors()
-        .nth(3)
-        .expect("OUT_DIR is target/<profile>/build/<crate>/out")
-        .to_path_buf()
 }
 
 fn extract_package(package: &Package, out_dir: &Path) -> PathBuf {
