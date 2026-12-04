@@ -193,6 +193,8 @@ jobs:
         run: cargo install cargo-bundle --version 0.9.0 --locked
 
       - name: Build, mount and smoke the unsigned DMG
+        env:
+          INTEL_CONTROL_BASE: ${{ matrix.arch == 'x86_64' && github.event.pull_request.number == 486 && github.event.pull_request.base.sha || '' }}
         run: bash scripts/macos/smoke-unsigned-dmg.sh "$DMG_ARCH" "$DMG_TARGET"
 
   boundaries:

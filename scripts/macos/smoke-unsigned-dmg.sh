@@ -31,6 +31,13 @@ ditto "$mount/Termy.app" "$scratch/Termy.app"
 bin="$scratch/Termy.app/Contents/MacOS"
 lipo "$bin/termy" -verify_arch "$arch"
 lipo "$bin/termy-cli" -verify_arch "$arch"
+if [[ "$arch" == x86_64 ]]; then
+  hdiutil detach "$mount"
+  mounted=0
+  bash scripts/macos/smoke-intel-launch.sh "$scratch" "$version" "$target"
+  exit
+fi
+
 export HOME="$scratch/home"
 export XDG_CONFIG_HOME="$scratch/config"
 export TERMY_INSTANCE_HOME="$scratch/instance"
