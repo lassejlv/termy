@@ -17,6 +17,7 @@ cleanup() {
   if [[ -n "$pid" ]]; then
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
+    "$bin/termy-cli" mux shutdown --force >/dev/null 2>&1 || true
   fi
   if [[ "$mounted" == 1 ]]; then hdiutil detach "$mount"; fi
 }

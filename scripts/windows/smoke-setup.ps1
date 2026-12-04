@@ -39,10 +39,11 @@ function Invoke-Installer($File, $Arguments) {
     }
 }
 
-function Stop-InstalledApp {
-    Get-Process termy -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -eq $exe } |
-        Stop-Process -Force
+function Stop-InstalledProcesses {
+    $paths = @($exe, $cli, (Join-Path $install "OpenConsole.exe"))
+    Get-Process termy, termy-cli, OpenConsole -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -in $paths } |
+        Stop-Process -Force -ErrorAction SilentlyContinue
 }
 
 function Assert-NativeExecutable($File) {
@@ -75,7 +76,7 @@ try {
             throw "Installed $file is empty"
         }
     }
-    Stop-InstalledApp
+    Stop-InstalledProcesses
     $app = Start-Process -FilePath $exe -PassThru
     for ($i = 0; $i -lt 60; $i++) {
         Start-Sleep -Milliseconds 500
@@ -92,7 +93,7 @@ try {
     if (Test-Path -LiteralPath $installLog) { Get-Content -LiteralPath $installLog -Tail 40 }
     throw
 } finally {
-    Stop-InstalledApp
+    Stop-InstalledProcesses
     $uninstaller = Join-Path $install "unins000.exe"
     if (Test-Path -LiteralPath $uninstaller) {
         Invoke-Installer $uninstaller $flags
