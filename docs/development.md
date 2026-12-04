@@ -136,8 +136,10 @@ hosted in a XAML Island over the titlebar. The desktop crate's build script
 downloads the pinned `Microsoft.UI.Xaml` and `Microsoft.Web.WebView2` NuGet
 packages (SHA-256 checked; set `TERMY_WINUI_PACKAGES` to a directory holding
 both `.nupkg` files to build offline), generates C++/WinRT headers with the
-Windows SDK's `cppwinrt.exe`, and copies `Microsoft.UI.Xaml.dll`,
-`resources.pri` and `termy.manifest` beside `termy.exe`.
+Windows SDK's `cppwinrt.exe`, and stages `Microsoft.UI.Xaml.dll`,
+`resources.pri` and `termy.manifest` in the profile directory beside
+`termy.exe`. Custom Cargo target directories and profiles work with Cargo's
+default shared build/target directory; a separate `build.build-dir` is not supported.
 
 XAML Islands need entries in the exe's manifest that GPUI's embedded manifest
 lacks, and a second manifest does not link. `just build`, `just run` and
