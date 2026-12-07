@@ -16,6 +16,15 @@ Release packaging is rooted in `scripts/`. GitHub release workflows should call 
 
 The app version used by packaging scripts comes from `crates/desktop_app/Cargo.toml` unless an explicit version is passed.
 
+Architecture Checks builds unsigned Windows Setup executables for x64 and ARM64
+from the real desktop and CLI binaries. The installer checks for all three WinUI
+files beside `termy.exe` and embeds the generated manifest before compiling Setup.
+On PRs it also stages the pinned release ConPTY and installs, launches, exercises
+the packaged CLI/PTY, and uninstalls on native hosts. The cross-built ARM64 Setup
+is handed to the native runner as a one-day Actions artifact. PR checks also
+build and mount unsigned DMGs and smoke the app and CLI/PTY on native Intel and
+Apple silicon macOS. None of these checks signs or publishes a release.
+
 Pre-release tags such as `v1.0.0-rc.1` are supported. Artifact file names keep the tag as is, while the Linux deb and RPM package versions become `1.0.0~rc.1` and the AUR `pkgver` becomes `1.0.0rc.1`, so package managers order the pre-release before `1.0.0`. Publish pre-releases with GitHub's pre-release flag so stable finalization (latest release and AUR) skips them. The in-app version still comes from `crates/desktop_app/Cargo.toml`.
 
 ## Update installation

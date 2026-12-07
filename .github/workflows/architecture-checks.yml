@@ -51,35 +51,151 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-  # Compiles termy.iss for both architectures against placeholder binaries,
-  # so installer script errors surface in PRs instead of at release time.
   windows-installer:
-    name: Windows installer script
+    name: Windows Setup (${{ matrix.arch }})
     runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
     env:
       INNOSETUP_VERSION: 6.7.1
+      SETUP_ARCH: ${{ matrix.arch }}
+      SETUP_TARGET: ${{ matrix.target }}
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+          save-if: ${{ github.event_name == 'push' }}
+
+      - name: Put clang on PATH
+        if: matrix.arch == 'arm64'
+        shell: pwsh
+        run: |
+          if (Get-Command clang -ErrorAction SilentlyContinue) { exit 0 }
+          $llvm = Join-Path $env:ProgramFiles "LLVM\bin"
+          if (-not (Test-Path (Join-Path $llvm "clang.exe"))) {
+            throw "clang.exe not found; install LLVM for the aarch64-pc-windows-msvc build"
+          }
+          $llvm | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Install Inno Setup
         run: choco install innosetup --version="$env:INNOSETUP_VERSION" --no-progress -y
 
-      - name: Compile termy.iss
+      - name: Build desktop and CLI binaries
         shell: pwsh
-        run: |
-          $release = "target\iscc-smoke\release"
-          New-Item -ItemType Directory -Force -Path $release | Out-Null
-          foreach ($name in @("termy.exe", "termy-cli.exe", "Microsoft.UI.Xaml.dll", "resources.pri")) {
-            Set-Content -Path (Join-Path $release $name) -Value "placeholder"
-          }
-          $iscc = Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"
-          $output = Join-Path $env:RUNNER_TEMP "iscc-smoke"
-          foreach ($arch in @("x64", "arm64")) {
-            & $iscc /Q "/O$output" "/DMyAppVersion=0.0.0-smoke" "/DMyOutputVersion=v0.0.0-smoke" "/DMyArch=$arch" "/DMyTarget=iscc-smoke" scripts\installer\termy.iss
-            if ($LASTEXITCODE -ne 0) { throw "ISCC failed for $arch with exit code $LASTEXITCODE" }
-          }
-          Get-ChildItem $output
+        run: cargo build --locked --release --target $env:SETUP_TARGET -p termy -p termy_cli
+
+      - name: Stage verified release ConPTY for the installer smoke test
+        if: github.event_name == 'pull_request'
+        shell: pwsh
+        run: .\scripts\windows\stage-release-conpty.ps1 -Arch $env:SETUP_ARCH -ReleaseDir "target/$env:SETUP_TARGET/release"
+
+      - name: Build unsigned Setup with the staged WinUI files
+        shell: pwsh
+        run: .\scripts\build-setup.ps1 -Arch $env:SETUP_ARCH -Target $env:SETUP_TARGET -NoBuild
+
+      - name: Install, launch, test PTY and uninstall
+        if: github.event_name == 'pull_request' && matrix.arch == 'x64'
+        shell: pwsh
+        run: .\scripts\windows\smoke-setup.ps1 -Arch x64 -ArtifactDir target/dist
+
+      - name: Hand ARM64 Setup to the native smoke job
+        if: github.event_name == 'pull_request' && matrix.arch == 'arm64'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: arm64-setup-preflight
+          path: |
+            target/dist/Termy-*-windows-arm64-Setup.exe
+            target/dist/conpty-arm64.json
+          if-no-files-found: error
+          retention-days: 1
+
+  windows-installer-arm64-smoke:
+    name: Windows Setup install and launch (native ARM64)
+    if: github.event_name == 'pull_request'
+    needs: windows-installer
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Download the same-run unsigned ARM64 Setup
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: arm64-setup-preflight
+          path: target/setup-preflight
+
+      - name: Install, launch, test PTY and uninstall
+        shell: powershell
+        run: .\scripts\windows\smoke-setup.ps1 -Arch arm64 -ArtifactDir target/setup-preflight
+
+  macos-dmg-smoke:
+    name: Unsigned macOS DMG (${{ matrix.arch }})
+    if: github.event_name == 'pull_request'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+            runner: macos-26
+          - arch: x86_64
+            target: x86_64-apple-darwin
+            runner: macos-26-intel
+    env:
+      DMG_ARCH: ${{ matrix.arch }}
+      DMG_TARGET: ${{ matrix.target }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+          save-if: false
+
+      - name: Install the pinned app bundler
+        run: cargo install cargo-bundle --version 0.9.0 --locked
+
+      - name: Build, mount and smoke the unsigned DMG
+        env:
+          INTEL_CONTROL_BASE: ${{ matrix.arch == 'x86_64' && github.event.pull_request.number == 486 && github.event.pull_request.base.sha || '' }}
+        run: bash scripts/macos/smoke-unsigned-dmg.sh "$DMG_ARCH" "$DMG_TARGET"
 
   boundaries:
     runs-on: ubuntu-latest
