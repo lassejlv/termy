@@ -75,7 +75,15 @@ fn wakes_are_coalesced_until_consumed() {
         assert!(Instant::now() < deadline, "child did not exit");
         thread::yield_now();
     }
-    let count = wakes.try_iter().count();
+    // The exit status is published just before the final wake is sent.
+    let mut count = wakes.try_iter().count();
+    if count < 2 {
+        count += usize::from(wakes.recv_timeout(TIMEOUT).is_ok());
+    }
+    count += wakes
+        .recv_timeout(Duration::from_millis(50))
+        .into_iter()
+        .count();
     assert_eq!(count, 2, "expected one output wake and one exit wake");
     assert!(session.with_terminal(|t| t.text()).contains("line 2999"));
 }

@@ -249,7 +249,7 @@ impl Session {
 }
 ```
 
-One IO thread per session sleeps in `poll` on the non-blocking pty master, a wake-up socket pair and (Linux) the child's pidfd: no timers, no busy loops, measured ~0 CPU while idle. Each readable event reads up to 64 KiB and feeds it under the terminal lock; `take_output()` replies join the input queue and are flushed with `POLLOUT`. `wake` fires on the IO thread when output lands and no earlier wake is unconsumed; `with_terminal` consumes it. Child exit (pidfd, or EOF where there is none) drains the remaining output, reaps, and fires a final wake. Dropping the session stops the thread (wake-up socket) and the `Pty` drop hangs up the child.
+One IO thread per session sleeps in `poll` on the non-blocking pty master, a wake-up socket pair and (Linux) the child's pidfd: no timers, no busy loops, measured ~0 CPU while idle. Each readable event reads up to 64 KiB and feeds it under the terminal lock; `take_output()` replies join the input queue and are flushed with `POLLOUT`. `wake` fires on the IO thread when output lands and no earlier wake is unconsumed; `with_terminal` consumes it. Child exit (pidfd, or EOF where there is none) drains the remaining output (until EOF, at most 100 ms: Linux delivers pty output asynchronously, and background jobs may keep the pty open), reaps, and fires a final wake. Dropping the session stops the thread (wake-up socket) and the `Pty` drop hangs up the child.
 
 Measured on capy-box: the kernel pty, not the session, bounds throughput (a bare blocking `read` loop: `seq 1 5000000` 4.6 s, 200 MB of `yes` 3.7 s; through `Session` with the real `Terminal`: 5.3 s and 4.3 s, of which `Terminal::feed` is 0.45 s and 0.49 s).
 

@@ -5,12 +5,17 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::process::ExitStatus;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use super::{Shared, lock, write_some};
 use crate::pty::{Pty, sys};
 
 /// Bytes read and fed per terminal lock.
 const CHUNK: usize = 64 * 1024;
+/// How long output may keep arriving after the child exits. Linux hands pty output to the
+/// master asynchronously, so the child's last write can land after its exit is observed;
+/// background jobs that keep the pty open must not hold the session open forever.
+const EXIT_LINGER: Duration = Duration::from_millis(100);
 
 pub(super) fn run(shared: &Shared, pty: &Pty, wakee: &UnixStream, wake: &dyn Fn()) {
     let mut buf = vec![0u8; CHUNK];
@@ -26,7 +31,7 @@ pub(super) fn run(shared: &Shared, pty: &Pty, wakee: &UnixStream, wake: &dyn Fn(
             poll_fd(Some(wakee.as_raw_fd()), sys::POLLIN),
             poll_fd(exit_fd, sys::POLLIN),
         ];
-        if poll(&mut fds).is_err() {
+        if poll(&mut fds, None).is_err() {
             break;
         }
 
@@ -52,14 +57,37 @@ pub(super) fn run(shared: &Shared, pty: &Pty, wakee: &UnixStream, wake: &dyn Fn(
             break;
         }
     }
-    finish(shared, pty, &mut buf, wake);
+    if master_open {
+        drain_after_exit(shared, pty, &mut buf, wake);
+    }
+    finish(shared, pty, wake);
 }
 
-/// The child is gone (or the pty broke): feed its last output, reap it, wake one last time.
-fn finish(shared: &Shared, pty: &Pty, buf: &mut [u8], wake: &dyn Fn()) {
-    while let Ok(n @ 1..) = pty.read(buf) {
-        feed(shared, pty, &buf[..n], wake);
+/// Feeds output still in flight when the child exited, until EOF or [`EXIT_LINGER`].
+fn drain_after_exit(shared: &Shared, pty: &Pty, buf: &mut [u8], wake: &dyn Fn()) {
+    let deadline = Instant::now() + EXIT_LINGER;
+    loop {
+        match pty.read(buf) {
+            Ok(0) => return,
+            Ok(n) => feed(shared, pty, &buf[..n], wake),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let mut fds = [
+                    poll_fd(Some(pty.raw_fd()), sys::POLLIN),
+                    poll_fd(None, 0),
+                    poll_fd(None, 0),
+                ];
+                if left.is_zero() || poll(&mut fds, Some(left)).is_err() || fds[0].revents == 0 {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
     }
+}
+
+/// The child is gone (or the pty broke): reap it and wake one last time.
+fn finish(shared: &Shared, pty: &Pty, wake: &dyn Fn()) {
     let status = pty.wait().unwrap_or_else(|_| {
         use std::os::unix::process::ExitStatusExt;
         ExitStatus::from_raw(0)
@@ -104,11 +132,12 @@ fn poll_fd(fd: Option<RawFd>, events: i16) -> sys::PollFd {
     }
 }
 
-/// Blocks until one of `fds` is ready. Negative fds are ignored by `poll`.
-fn poll(fds: &mut [sys::PollFd; 3]) -> io::Result<()> {
+/// Waits until one of `fds` is ready or `timeout` passes. Negative fds are ignored.
+fn poll(fds: &mut [sys::PollFd; 3], timeout: Option<Duration>) -> io::Result<()> {
+    let timeout = timeout.map_or(-1, |t| t.as_millis().clamp(1, i32::MAX as u128) as i32);
     loop {
         // SAFETY: `fds` is a valid array of three pollfd structs.
-        if unsafe { sys::poll(fds.as_mut_ptr(), fds.len() as sys::NFds, -1) } >= 0 {
+        if unsafe { sys::poll(fds.as_mut_ptr(), fds.len() as sys::NFds, timeout) } >= 0 {
             return Ok(());
         }
         let err = io::Error::last_os_error();
