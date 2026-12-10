@@ -12,7 +12,7 @@ fn empty_file_gives_defaults() {
     assert!(warnings.is_empty());
     assert_eq!(config.font.size, 14.0);
     assert_eq!(config.scrollback.lines, 10_000);
-    assert_eq!(config.theme.background, Rgb::hex(0x1a1b26));
+    assert_eq!(config.theme.background, hex(0x1a1b26));
 }
 
 #[test]
@@ -70,7 +70,7 @@ palette = [
     assert_eq!(
         config.cursor,
         CursorConfig {
-            style: CursorStyle::Bar,
+            shape: CursorShape::Bar,
             blink: false
         }
     );
@@ -92,9 +92,9 @@ palette = [
             b: 255
         }
     );
-    assert_eq!(config.theme.background, Rgb::hex(0));
-    assert_eq!(config.theme.cursor, Rgb::hex(0xff0000));
-    assert_eq!(config.theme.selection, Rgb::hex(0x123456));
+    assert_eq!(config.theme.background, hex(0));
+    assert_eq!(config.theme.cursor, hex(0xff0000));
+    assert_eq!(config.theme.selection, hex(0x123456));
     for (i, color) in config.theme.palette.iter().enumerate() {
         assert_eq!(
             *color,
@@ -120,12 +120,12 @@ fn padding_accepts_a_table_section_and_dotted_keys() {
 #[test]
 fn cursor_styles() {
     for (name, style) in [
-        ("block", CursorStyle::Block),
-        ("bar", CursorStyle::Bar),
-        ("underline", CursorStyle::Underline),
+        ("block", CursorShape::Block),
+        ("bar", CursorShape::Bar),
+        ("underline", CursorShape::Underline),
     ] {
         assert_eq!(
-            load(&format!("cursor.style = \"{name}\"")).0.cursor.style,
+            load(&format!("cursor.style = \"{name}\"")).0.cursor.shape,
             style
         );
     }
@@ -250,9 +250,9 @@ fn bad_entries_keep_the_rest() {
     assert_eq!(warnings.len(), 3, "{warnings:?}");
     assert_eq!(config.font.size, 14.0);
     assert_eq!(config.font.family, "Mono");
-    assert_eq!(config.theme.palette[0], Rgb::hex(0xffffff));
+    assert_eq!(config.theme.palette[0], hex(0xffffff));
     assert_eq!(config.theme.palette[1], Theme::default().palette[1]);
-    assert_eq!(config.theme.palette[2], Rgb::hex(0xffffff));
+    assert_eq!(config.theme.palette[2], hex(0xffffff));
     assert_eq!(config.shell.env, [("A".to_owned(), "1".to_owned())]);
 }
 
@@ -301,20 +301,38 @@ fn from_path_reads_files_and_reports_io_errors() {
 }
 
 #[test]
-fn rgb_parses_and_displays() {
+fn parses_colors() {
     assert_eq!(
-        Rgb::parse("#c0caf5"),
+        parse_color("#c0caf5"),
         Some(Rgb {
             r: 0xc0,
             g: 0xca,
             b: 0xf5
         })
     );
-    assert_eq!(Rgb::parse("#C0CAF5"), Some(Rgb::hex(0xc0caf5)));
-    assert_eq!(Rgb::parse("c0caf5"), None);
-    assert_eq!(Rgb::parse("#c0caf"), None);
-    assert_eq!(Rgb::parse("#+0caf5"), None);
-    assert_eq!(Rgb::hex(0x0a0b0c).to_string(), "#0a0b0c");
+    assert_eq!(parse_color("#C0CAF5"), Some(hex(0xc0caf5)));
+    assert_eq!(parse_color("c0caf5"), None);
+    assert_eq!(parse_color("#c0caf"), None);
+    assert_eq!(parse_color("#+0caf5"), None);
+}
+
+#[test]
+fn terminal_options_carry_theme_cursor_and_scrollback() {
+    let (config, _) = load(
+        "scrollback.lines = 77\ncursor.style = \"underline\"\ncursor.blink = false\ntheme.palette = [\"#000001\", \"#000002\", \"#000003\", \"#000004\", \"#000005\", \"#000006\", \"#000007\", \"#000008\", \"#000009\", \"#00000a\", \"#00000b\", \"#00000c\", \"#00000d\", \"#00000e\", \"#00000f\", \"#000010\"]",
+    );
+    let opts = config.terminal_options(120, 40);
+    assert_eq!((opts.cols, opts.rows, opts.scrollback_lines), (120, 40, 77));
+    assert_eq!(
+        (opts.cursor_shape, opts.cursor_blink),
+        (CursorShape::Underline, false)
+    );
+    assert_eq!(opts.palette.foreground, config.theme.foreground);
+    assert_eq!(opts.palette.background, config.theme.background);
+    assert_eq!(opts.palette.cursor, Some(config.theme.cursor));
+    assert_eq!(opts.palette.colors[0], hex(1));
+    assert_eq!(opts.palette.colors[15], hex(0x10));
+    assert_eq!(opts.palette.colors[16..], Palette::default().colors[16..]);
 }
 
 #[test]

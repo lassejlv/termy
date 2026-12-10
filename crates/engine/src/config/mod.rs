@@ -8,6 +8,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use toml::{Item, Table, Value};
+
+use crate::{CursorShape, Palette, Rgb, TerminalOptions};
 pub use toml::{ParseError, Pos};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -45,15 +47,8 @@ pub struct Padding {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CursorConfig {
-    pub style: CursorStyle,
+    pub shape: CursorShape,
     pub blink: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CursorStyle {
-    Block,
-    Bar,
-    Underline,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,35 +77,16 @@ pub struct Theme {
     pub palette: [Rgb; 16],
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Rgb {
-    pub r: u8,
-    pub g: u8,
-    pub b: u8,
+const fn hex(rgb: u32) -> Rgb {
+    Rgb::new((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
 }
 
-impl Rgb {
-    pub const fn hex(rgb: u32) -> Rgb {
-        Rgb {
-            r: (rgb >> 16) as u8,
-            g: (rgb >> 8) as u8,
-            b: rgb as u8,
-        }
-    }
-
-    /// Parses `#rrggbb`.
-    pub fn parse(s: &str) -> Option<Rgb> {
-        let hex = s
-            .strip_prefix('#')
-            .filter(|h| h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit()))?;
-        u32::from_str_radix(hex, 16).ok().map(Rgb::hex)
-    }
-}
-
-impl fmt::Display for Rgb {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
-    }
+/// Parses `#rrggbb`.
+fn parse_color(s: &str) -> Option<Rgb> {
+    let digits = s
+        .strip_prefix('#')
+        .filter(|h| h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    u32::from_str_radix(digits, 16).ok().map(hex)
 }
 
 impl Default for Config {
@@ -126,7 +102,7 @@ impl Default for Config {
                 opacity: 1.0,
             },
             cursor: CursorConfig {
-                style: CursorStyle::Block,
+                shape: CursorShape::Block,
                 blink: true,
             },
             scrollback: ScrollbackConfig { lines: 10_000 },
@@ -140,16 +116,16 @@ impl Default for Config {
 impl Default for Theme {
     fn default() -> Self {
         Theme {
-            foreground: Rgb::hex(0xc0caf5),
-            background: Rgb::hex(0x1a1b26),
-            cursor: Rgb::hex(0xc0caf5),
-            selection: Rgb::hex(0x33467c),
+            foreground: hex(0xc0caf5),
+            background: hex(0x1a1b26),
+            cursor: hex(0xc0caf5),
+            selection: hex(0x33467c),
             palette: [
                 0x15161e, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff,
                 0xa9b1d6, //
                 0x414868, 0xff899d, 0x9fe044, 0xfaba4a, 0x8db0ff, 0xc7a9ff, 0xa4daff, 0xc0caf5,
             ]
-            .map(Rgb::hex),
+            .map(hex),
         }
     }
 }
@@ -195,6 +171,26 @@ impl std::error::Error for ConfigError {
 }
 
 impl Config {
+    /// Terminal settings (scrollback, cursor, colors) for a `cols` x `rows` grid.
+    pub fn terminal_options(&self, cols: u16, rows: u16) -> TerminalOptions {
+        let theme = &self.theme;
+        let mut palette = Palette {
+            foreground: theme.foreground,
+            background: theme.background,
+            cursor: Some(theme.cursor),
+            ..Palette::default()
+        };
+        palette.colors[..16].copy_from_slice(&theme.palette);
+        TerminalOptions {
+            cols,
+            rows,
+            scrollback_lines: self.scrollback.lines,
+            cursor_shape: self.cursor.shape,
+            cursor_blink: self.cursor.blink,
+            palette,
+        }
+    }
+
     /// Loads [`Config::default_path`]. A missing file gives the defaults; an unreadable or
     /// invalid one gives the defaults plus a warning.
     pub fn load() -> (Config, Vec<ConfigWarning>) {
@@ -353,12 +349,12 @@ impl Reader {
         match field {
             "style" => {
                 let style = string(path, v).and_then(|s| match s {
-                    "block" => Ok(CursorStyle::Block),
-                    "bar" => Ok(CursorStyle::Bar),
-                    "underline" => Ok(CursorStyle::Underline),
+                    "block" => Ok(CursorShape::Block),
+                    "bar" => Ok(CursorShape::Bar),
+                    "underline" => Ok(CursorShape::Underline),
                     _ => Err(invalid(path, v, "\"block\", \"bar\" or \"underline\"")),
                 });
-                set(&mut cursor.style, style, &mut self.warnings);
+                set(&mut cursor.shape, style, &mut self.warnings);
             }
             "blink" => set(&mut cursor.blink, boolean(path, v), &mut self.warnings),
             _ => return false,
@@ -535,7 +531,7 @@ fn array<'v>(path: &str, item: &'v Item) -> Result<&'v [Item], ConfigWarning> {
 fn color(path: &str, item: &Item) -> Result<Rgb, ConfigWarning> {
     string(path, item)
         .ok()
-        .and_then(Rgb::parse)
+        .and_then(parse_color)
         .ok_or_else(|| invalid(path, item, "a \"#rrggbb\" color"))
 }
 
