@@ -114,13 +114,22 @@ Coverage target: everything `vttest` main menus 1–2, 5–8 exercise; xterm SGR
 #[derive(Clone, Copy, Default)]
 pub struct InputModes { pub app_cursor: bool, pub app_keypad: bool, pub bracketed_paste: bool, pub focus_events: bool,
     pub mouse: MouseMode, pub mouse_encoding: MouseEncoding, pub kitty_flags: u8, pub alt_screen: bool }
+pub enum MouseMode { None, X10, Normal, ButtonEvent, AnyEvent }   // 9 / 1000 / 1002 / 1003
+pub enum MouseEncoding { X10, Sgr, Urxvt }                           // default / 1006 / 1015
+pub struct KittyFlags;  // DISAMBIGUATE, REPORT_EVENT_TYPES, REPORT_ALTERNATE_KEYS, REPORT_ALL_KEYS, REPORT_ASSOCIATED_TEXT (u8 consts)
+pub struct Mods(u8);    // SHIFT=1 ALT=2 CTRL=4 SUPER=8 CAPS_LOCK=64 NUM_LOCK=128 (kitty bit values)
+pub struct KeyEvent<'a> { pub key: Key, pub mods: Mods, pub action: KeyAction, pub text: &'a str,
+    pub shifted_key: Option<char>, pub base_layout_key: Option<char> }
+pub struct MouseEvent { pub action: MouseAction, pub button: Option<MouseButton>, pub col: u16, pub row: u16, pub mods: Mods }
 pub fn encode_key(ev: &KeyEvent, modes: &InputModes, out: &mut Vec<u8>);
-pub fn encode_mouse(ev: &MouseEvent, modes: &InputModes, out: &mut Vec<u8>) -> bool;
+pub fn encode_mouse(ev: &MouseEvent, modes: &InputModes, out: &mut Vec<u8>) -> bool;   // false = not reported, caller may use it
 pub fn encode_paste(text: &str, modes: &InputModes, out: &mut Vec<u8>);
 pub fn encode_focus(focused: bool, modes: &InputModes, out: &mut Vec<u8>);
 ```
 
-`KeyEvent` uses a platform-neutral `Key` enum (Char, Enter, Tab, Backspace, Escape, arrows, Home/End/PageUp/PageDown, Insert/Delete, F1–F24, keypad keys), `Mods` bitflags (shift, alt, ctrl, super), press/repeat/release, and the text the key produced.
+`Key` is platform-neutral: `Char(c)` (the key's unshifted character on the active layout), Enter, Tab, Backspace, Escape, arrows, Home/End/PageUp/PageDown, Insert/Delete, `F(1..=35)`, `Keypad(Keypad)`, lock keys, PrintScreen, Pause, Menu, `Modifier(ModifierKey)`. `text` is what the key typed with the current layout and modifiers; macOS Option-as-Alt is the app's call (clear ALT and pass the composed text, or keep ALT).
+
+Legacy encoding follows the kitty spec's legacy section and xterm-256color terminfo (F13–F24 = shifted F1–F12); combinations with no legacy form (ctrl+shift+letter, super+key) use `CSI code ; mods u`. With any kitty flag set, unmodified Enter/Tab/Backspace and plain text keep their legacy bytes unless REPORT_ALL_KEYS is set, cursor keys always use the CSI form, and lock modifiers are reported only with REPORT_ALL_KEYS. Paste converts `\n`/`\r\n` to `\r` and removes bracket markers from bracketed pastes.
 
 ### pty
 
