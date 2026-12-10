@@ -94,6 +94,8 @@ Termy is supported by companies and people who care about fast, native developer
   </a>
 </p>
 
+<p align="center">Analytics by <a href="https://kobbe.io">Kobbe</a>.</p>
+
 ## Roadmap and contributing
 
 - [Engineering quality roadmap](./docs/engineering/roadmap.md)
