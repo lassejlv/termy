@@ -39,6 +39,7 @@ function RootComponent() {
     <html suppressHydrationWarning>
       <head>
         <HeadContent />
+        <script src="https://app.kobbe.io/tracker.js" data-token="ad1a0a84.blfbK8WkKb4KRhUaQI-88XBpfjTYF7DB" defer />
       </head>
       <body className="flex min-h-screen flex-col">
         <Databuddy clientId='e1f706f1-7956-482d-9b32-3748354abd8a' trackOutgoingLinks={true} />
