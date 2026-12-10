@@ -1,0 +1,220 @@
+//! Row access. A row stores how many leading cells are initialized; the
+//! cells past that length are blank whatever the slab holds, so clearing or
+//! recycling a row is O(1).
+
+use crate::cell::{Cell, CellFlags};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RowMeta {
+    /// Initialized cells; the rest of the row is blank.
+    pub len: u16,
+    /// The line continues on the next row (soft wrap).
+    pub wrapped: bool,
+}
+
+/// Read-only view of one row.
+#[derive(Clone, Copy, Debug)]
+pub struct RowView<'a> {
+    cells: &'a [Cell],
+    cols: u16,
+    wrapped: bool,
+}
+
+impl<'a> RowView<'a> {
+    pub(crate) fn new(cells: &'a [Cell], meta: RowMeta) -> Self {
+        RowView {
+            cells: &cells[..meta.len as usize],
+            cols: cells.len() as u16,
+            wrapped: meta.wrapped,
+        }
+    }
+
+    /// The initialized cells. Columns from `cells().len()` up to `cols()` are [`Cell::BLANK`].
+    pub fn cells(&self) -> &'a [Cell] {
+        self.cells
+    }
+
+    pub fn cell(&self, x: u16) -> Cell {
+        self.cells.get(x as usize).copied().unwrap_or(Cell::BLANK)
+    }
+
+    pub fn cols(&self) -> u16 {
+        self.cols
+    }
+
+    /// The line continues on the next row (it was soft-wrapped).
+    pub fn wrapped(&self) -> bool {
+        self.wrapped
+    }
+
+    pub(crate) fn is_blank(&self) -> bool {
+        self.cells.iter().all(|c| *c == Cell::BLANK)
+    }
+}
+
+/// Mutable access to one row.
+pub(crate) struct RowMut<'a> {
+    cells: &'a mut [Cell],
+    meta: &'a mut RowMeta,
+}
+
+impl<'a> RowMut<'a> {
+    pub fn new(cells: &'a mut [Cell], meta: &'a mut RowMeta) -> Self {
+        RowMut { cells, meta }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.meta.len as usize
+    }
+
+    pub fn set_wrapped(&mut self, wrapped: bool) {
+        self.meta.wrapped = wrapped;
+    }
+
+    /// Cells `..end`, materializing blanks past the initialized length.
+    #[inline]
+    pub fn cells_mut(&mut self, end: usize) -> &mut [Cell] {
+        let len = self.len();
+        if end > len {
+            self.cells[len..end].fill(Cell::BLANK);
+            self.meta.len = end as u16;
+        }
+        &mut self.cells[..end]
+    }
+
+    /// Blanks the whole row and clears its wrap flag.
+    pub fn clear(&mut self, blank: Cell) {
+        self.meta.wrapped = false;
+        if blank == Cell::BLANK {
+            self.meta.len = 0;
+        } else {
+            self.cells.fill(blank);
+            self.meta.len = self.cells.len() as u16;
+        }
+    }
+
+    /// Fills `start..end` with `blank`.
+    pub fn erase(&mut self, start: usize, end: usize, blank: Cell) {
+        if start >= end {
+            return;
+        }
+        self.split_wide(start);
+        self.split_wide(end);
+        if blank == Cell::BLANK && end >= self.len() {
+            self.meta.len = self.meta.len.min(start as u16);
+        } else {
+            self.cells_mut(end)[start..end].fill(blank);
+        }
+    }
+
+    /// Fills the cells of `start..end` that are not protected (DECSEL/DECSED).
+    pub fn erase_unprotected(&mut self, start: usize, end: usize, blank: Cell) {
+        let end = end.min(self.len());
+        for x in start..end {
+            if !self.cells[x].flags.contains(CellFlags::PROTECTED) {
+                self.split_wide(x);
+                self.split_wide(x + 1);
+                self.cells[x] = blank;
+            }
+        }
+    }
+
+    /// Makes column `x` a character boundary: when it holds the second half of a
+    /// wide character, both halves are cleared (keeping their style).
+    #[inline]
+    pub fn split_wide(&mut self, x: usize) {
+        if x > 0 && x < self.len() && self.cells[x].flags.contains(CellFlags::WIDE_SPACER) {
+            self.cells[x - 1] = Cell::new(0, self.cells[x - 1].style, CellFlags::EMPTY);
+            self.cells[x] = Cell::new(0, self.cells[x].style, CellFlags::EMPTY);
+        }
+    }
+
+    /// ICH: shifts `x..end` right by `n`, dropping cells pushed past `end`, and fills the gap with `blank`.
+    pub fn insert_blanks(&mut self, x: usize, n: usize, end: usize, blank: Cell) {
+        let n = n.min(end - x);
+        self.split_wide(x);
+        self.split_wide(end - n);
+        let cells = self.cells_mut(end);
+        cells.copy_within(x..end - n, x + n);
+        cells[x..x + n].fill(blank);
+    }
+
+    /// DCH: removes `n` cells at `x`, shifting `x + n..end` left and filling the tail with `blank`.
+    pub fn delete_cells(&mut self, x: usize, n: usize, end: usize, blank: Cell) {
+        let n = n.min(end - x);
+        self.split_wide(x);
+        self.split_wide(x + n);
+        let cells = self.cells_mut(end);
+        cells.copy_within(x + n..end, x);
+        cells[end - n..end].fill(blank);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::style::StyleId;
+
+    fn ch(c: char) -> Cell {
+        Cell::new(c as u32, StyleId::DEFAULT, CellFlags::EMPTY)
+    }
+
+    fn text(cells: &[Cell], meta: RowMeta) -> String {
+        let view = RowView::new(cells, meta);
+        (0..view.cols())
+            .map(|x| view.cell(x).char().unwrap_or('.'))
+            .collect()
+    }
+
+    #[test]
+    fn erase_to_end_truncates_without_writing() {
+        let mut cells = [ch('x'); 6];
+        let mut meta = RowMeta {
+            len: 6,
+            wrapped: false,
+        };
+        let mut row = RowMut::new(&mut cells, &mut meta);
+        row.erase(2, 6, Cell::BLANK);
+        assert_eq!(row.len(), 2);
+        assert_eq!(cells[3], ch('x'));
+        assert_eq!(text(&cells, meta), "xx....");
+    }
+
+    #[test]
+    fn materializes_blanks_before_writing() {
+        let mut cells = [ch('x'); 6];
+        let mut meta = RowMeta::default();
+        let mut row = RowMut::new(&mut cells, &mut meta);
+        row.cells_mut(4)[3] = ch('a');
+        assert_eq!(text(&cells, meta), "...a..");
+    }
+
+    #[test]
+    fn insert_and_delete() {
+        let mut cells = [Cell::BLANK; 6];
+        let mut meta = RowMeta::default();
+        let mut row = RowMut::new(&mut cells, &mut meta);
+        for (i, c) in "abcdef".chars().enumerate() {
+            row.cells_mut(i + 1)[i] = ch(c);
+        }
+        row.insert_blanks(1, 2, 5, Cell::BLANK);
+        row.delete_cells(0, 1, 6, Cell::BLANK);
+        assert_eq!(text(&cells, meta), "..bcf.");
+    }
+
+    #[test]
+    fn splitting_a_wide_char_clears_both_halves() {
+        let mut cells = [ch('a'); 4];
+        cells[1] = Cell::new('中' as u32, StyleId(3), CellFlags::WIDE);
+        cells[2] = Cell::new(0, StyleId(3), CellFlags::WIDE_SPACER);
+        let mut meta = RowMeta {
+            len: 4,
+            wrapped: false,
+        };
+        let mut row = RowMut::new(&mut cells, &mut meta);
+        row.erase(2, 3, Cell::BLANK);
+        assert_eq!(cells[1], Cell::new(0, StyleId(3), CellFlags::EMPTY));
+        assert_eq!(text(&cells, meta), "a..a");
+    }
+}

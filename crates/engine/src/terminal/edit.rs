@@ -1,0 +1,256 @@
+//! Scrolling, erasing, and inserting or deleting characters and lines.
+
+use super::{Margins, Terminal};
+use crate::cell::Cell;
+use crate::cell::CellFlags;
+use crate::style::StyleId;
+
+impl Terminal {
+    fn full_width(&self) -> bool {
+        self.margins.left == 0 && self.margins.right == self.cols() - 1
+    }
+
+    /// Scrolls the scroll region up by `n`. With `linefeed`, lines leaving a
+    /// full-width region at the top of the screen go to scrollback.
+    pub(super) fn scroll_up(&mut self, n: u16, linefeed: bool) {
+        self.scroll_region_up(self.margins.top, n, linefeed);
+    }
+
+    pub(super) fn scroll_down(&mut self, n: u16) {
+        self.scroll_region_down(self.margins.top, n);
+    }
+
+    /// Scrolls rows `top..=bottom margin` within the left/right margins up by `n`.
+    fn scroll_region_up(&mut self, top: u16, n: u16, linefeed: bool) {
+        let blank = self.blank();
+        let Margins {
+            bottom,
+            left,
+            right,
+            ..
+        } = self.margins;
+        if self.full_width() {
+            let pushed = self.grid.scroll_up(top, bottom, n, blank, linefeed);
+            if pushed > 0 && self.display_offset > 0 {
+                self.display_offset = (self.display_offset + pushed).min(self.grid.history_len());
+            }
+        } else {
+            let n = n.min(bottom - top + 1);
+            let (l, r) = (left as usize, right as usize + 1);
+            for y in top..=bottom {
+                let mut row = self.grid.row_mut(y);
+                row.split_wide(l);
+                row.split_wide(r);
+            }
+            for y in top..=bottom - n {
+                self.grid.copy_cells(y + n, y, l, r);
+            }
+            for y in bottom + 1 - n..=bottom {
+                self.grid.row_mut(y).erase(l, r, blank);
+            }
+        }
+        self.mark_scrolled(top, bottom);
+    }
+
+    /// Scrolls rows `top..=bottom margin` within the left/right margins down by `n`.
+    fn scroll_region_down(&mut self, top: u16, n: u16) {
+        let blank = self.blank();
+        let Margins {
+            bottom,
+            left,
+            right,
+            ..
+        } = self.margins;
+        if self.full_width() {
+            self.grid.scroll_down(top, bottom, n, blank);
+        } else {
+            let n = n.min(bottom - top + 1);
+            let (l, r) = (left as usize, right as usize + 1);
+            for y in top..=bottom {
+                let mut row = self.grid.row_mut(y);
+                row.split_wide(l);
+                row.split_wide(r);
+            }
+            for y in (top + n..=bottom).rev() {
+                self.grid.copy_cells(y - n, y, l, r);
+            }
+            for y in top..top + n {
+                self.grid.row_mut(y).erase(l, r, blank);
+            }
+        }
+        self.mark_scrolled(top, bottom);
+    }
+
+    fn mark_scrolled(&mut self, top: u16, bottom: u16) {
+        if top == 0 && bottom == self.rows() - 1 {
+            self.damage.mark_all();
+        } else {
+            self.mark_rows(top, bottom);
+        }
+    }
+
+    fn in_margins(&self) -> bool {
+        let (x, y, m) = (self.cursor.x, self.cursor.y, self.margins);
+        y >= m.top && y <= m.bottom && x >= m.left && x <= m.right
+    }
+
+    /// IL.
+    pub(super) fn insert_lines(&mut self, n: u16) {
+        if self.in_margins() {
+            self.scroll_region_down(self.cursor.y, n);
+            self.cursor.x = self.margins.left;
+        }
+        self.cursor.pending_wrap = false;
+    }
+
+    /// DL.
+    pub(super) fn delete_lines(&mut self, n: u16) {
+        if self.in_margins() {
+            self.scroll_region_up(self.cursor.y, n, false);
+            self.cursor.x = self.margins.left;
+        }
+        self.cursor.pending_wrap = false;
+    }
+
+    /// ICH.
+    pub(super) fn insert_chars(&mut self, n: u16) {
+        let x = self.cursor.x;
+        if x >= self.margins.left && x <= self.margins.right {
+            let blank = self.blank();
+            let end = self.margins.right as usize + 1;
+            self.grid
+                .row_mut(self.cursor.y)
+                .insert_blanks(x as usize, n as usize, end, blank);
+            self.mark_row(self.cursor.y);
+        }
+        self.cursor.pending_wrap = false;
+    }
+
+    /// DCH.
+    pub(super) fn delete_chars(&mut self, n: u16) {
+        let x = self.cursor.x;
+        if x >= self.margins.left && x <= self.margins.right {
+            let blank = self.blank();
+            let end = self.margins.right as usize + 1;
+            self.grid
+                .row_mut(self.cursor.y)
+                .delete_cells(x as usize, n as usize, end, blank);
+            self.mark_row(self.cursor.y);
+        }
+        self.cursor.pending_wrap = false;
+    }
+
+    /// ECH.
+    pub(super) fn erase_chars(&mut self, n: u16) {
+        let blank = self.blank();
+        let x = self.cursor.x as usize;
+        let end = (x + n as usize).min(self.cols() as usize);
+        self.grid.row_mut(self.cursor.y).erase(x, end, blank);
+        self.mark_row(self.cursor.y);
+        self.cursor.pending_wrap = false;
+    }
+
+    fn erase_cells(&mut self, y: u16, start: usize, end: usize, blank: Cell, selective: bool) {
+        let mut row = self.grid.row_mut(y);
+        if selective {
+            row.erase_unprotected(start, end, blank);
+        } else {
+            row.erase(start, end, blank);
+        }
+        if end == self.cols() as usize {
+            self.grid.row_mut(y).set_wrapped(false);
+        }
+        self.mark_row(y);
+    }
+
+    /// EL (`selective`: DECSEL).
+    pub(super) fn erase_line(&mut self, mode: u16, selective: bool) {
+        let blank = self.blank();
+        let (x, y, cols) = (self.cursor.x as usize, self.cursor.y, self.cols() as usize);
+        match mode {
+            0 => self.erase_cells(y, x, cols, blank, selective),
+            1 => self.erase_cells(y, 0, x + 1, blank, selective),
+            2 => self.erase_cells(y, 0, cols, blank, selective),
+            _ => {}
+        }
+        self.cursor.pending_wrap = false;
+    }
+
+    /// ED (`selective`: DECSED).
+    pub(super) fn erase_display(&mut self, mode: u16, selective: bool) {
+        let blank = self.blank();
+        let (x, y, cols) = (self.cursor.x as usize, self.cursor.y, self.cols() as usize);
+        match mode {
+            0 => {
+                self.erase_cells(y, x, cols, blank, selective);
+                for row in y + 1..self.rows() {
+                    self.erase_cells(row, 0, cols, blank, selective);
+                }
+            }
+            1 => {
+                for row in 0..y {
+                    self.erase_cells(row, 0, cols, blank, selective);
+                }
+                self.erase_cells(y, 0, x + 1, blank, selective);
+            }
+            2 => {
+                for row in 0..self.rows() {
+                    self.erase_cells(row, 0, cols, blank, selective);
+                }
+            }
+            3 => {
+                let primary = if self.alt_active {
+                    &mut self.inactive
+                } else {
+                    &mut self.grid
+                };
+                primary.clear_history();
+                if !self.alt_active && self.display_offset > 0 {
+                    self.display_offset = 0;
+                    self.damage.mark_all();
+                }
+            }
+            _ => {}
+        }
+        self.cursor.pending_wrap = false;
+    }
+
+    /// DECALN: fills the screen with `E`, resets margins and homes the cursor.
+    pub(super) fn screen_alignment(&mut self) {
+        let cols = self.cols() as usize;
+        let e = Cell::new('E' as u32, StyleId::DEFAULT, CellFlags::EMPTY);
+        for y in 0..self.rows() {
+            let mut row = self.grid.row_mut(y);
+            row.cells_mut(cols).fill(e);
+            row.set_wrapped(false);
+        }
+        self.margins = Margins::full(self.cols(), self.rows());
+        self.cursor.x = 0;
+        self.cursor.y = 0;
+        self.cursor.pending_wrap = false;
+        self.damage.mark_all();
+    }
+
+    /// Switches to the alternate screen, optionally clearing it.
+    pub(super) fn enter_alt_screen(&mut self, clear: bool) {
+        if !self.alt_active {
+            std::mem::swap(&mut self.grid, &mut self.inactive);
+            self.alt_active = true;
+            self.display_offset = 0;
+        }
+        if clear {
+            for y in 0..self.rows() {
+                self.grid.row_mut(y).clear(Cell::BLANK);
+            }
+        }
+        self.damage.mark_all();
+    }
+
+    pub(super) fn exit_alt_screen(&mut self) {
+        if self.alt_active {
+            std::mem::swap(&mut self.grid, &mut self.inactive);
+            self.alt_active = false;
+            self.damage.mark_all();
+        }
+    }
+}

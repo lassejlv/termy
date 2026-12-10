@@ -1,0 +1,195 @@
+//! ANSI and DEC private modes (SM/RM, DECSET/DECRST, DECRQM).
+
+use super::{Margins, Terminal};
+
+/// Mouse tracking protocol (DECSET 9/1000/1002/1003), stored as its mode number.
+pub(super) type MouseTracking = u16;
+/// Mouse report encoding (DECSET 1006/1015), 0 for the X10 default.
+pub(super) type MouseFormat = u16;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Modes {
+    /// IRM (4).
+    pub insert: bool,
+    /// LNM (20): LF also returns the carriage.
+    pub newline: bool,
+    /// DECCKM (1).
+    pub app_cursor: bool,
+    /// DECSCNM (5).
+    pub reverse_video: bool,
+    /// DECOM (6).
+    pub origin: bool,
+    /// DECAWM (7).
+    pub autowrap: bool,
+    /// DECTCEM (25).
+    pub cursor_visible: bool,
+    /// DECKPAM / DECNKM (66).
+    pub app_keypad: bool,
+    /// DECLRMM (69).
+    pub left_right_margins: bool,
+    pub mouse_tracking: MouseTracking,
+    pub mouse_format: MouseFormat,
+    /// 1004.
+    pub focus_events: bool,
+    /// 2004.
+    pub bracketed_paste: bool,
+    /// 2026.
+    pub sync_output: bool,
+    /// DECANM reset: VT52 compatibility mode.
+    pub vt52: bool,
+    /// VT52 `ESC Y`: waiting for the row (`None` inside) or the column.
+    pub vt52_address: Option<Option<u16>>,
+}
+
+impl Default for Modes {
+    fn default() -> Self {
+        Modes {
+            insert: false,
+            newline: false,
+            app_cursor: false,
+            reverse_video: false,
+            origin: false,
+            autowrap: true,
+            cursor_visible: true,
+            app_keypad: false,
+            left_right_margins: false,
+            mouse_tracking: 0,
+            mouse_format: 0,
+            focus_events: false,
+            bracketed_paste: false,
+            sync_output: false,
+            vt52: false,
+            vt52_address: None,
+        }
+    }
+}
+
+impl Modes {
+    /// The modes DECSTR resets.
+    pub fn soft_reset(&mut self) {
+        let d = Modes::default();
+        self.insert = d.insert;
+        self.origin = d.origin;
+        self.autowrap = d.autowrap;
+        self.cursor_visible = d.cursor_visible;
+        self.app_cursor = d.app_cursor;
+        self.app_keypad = d.app_keypad;
+        self.left_right_margins = d.left_right_margins;
+    }
+}
+
+/// DECRQM answers.
+const NOT_RECOGNIZED: u8 = 0;
+const SET: u8 = 1;
+const RESET: u8 = 2;
+const PERMANENTLY_SET: u8 = 3;
+
+fn state(on: bool) -> u8 {
+    if on { SET } else { RESET }
+}
+
+impl Terminal {
+    pub(super) fn set_ansi_mode(&mut self, mode: u16, on: bool) {
+        match mode {
+            4 => self.modes.insert = on,
+            20 => self.modes.newline = on,
+            _ => {}
+        }
+    }
+
+    pub(super) fn set_dec_mode(&mut self, mode: u16, on: bool) {
+        match mode {
+            1 => self.modes.app_cursor = on,
+            2 => self.modes.vt52 = !on,
+            5 => {
+                if self.modes.reverse_video != on {
+                    self.modes.reverse_video = on;
+                    self.damage.mark_all();
+                }
+            }
+            6 => {
+                self.modes.origin = on;
+                self.goto(0, 0);
+            }
+            7 => self.modes.autowrap = on,
+            12 => self.cursor_blink = on,
+            25 => self.modes.cursor_visible = on,
+            9 | 1000 | 1002 | 1003 => self.modes.mouse_tracking = if on { mode } else { 0 },
+            1006 | 1015 => self.modes.mouse_format = if on { mode } else { 0 },
+            1004 => self.modes.focus_events = on,
+            47 | 1047 => {
+                if on {
+                    self.enter_alt_screen(false);
+                } else {
+                    if mode == 1047 && self.alt_active {
+                        self.enter_alt_screen(true);
+                    }
+                    self.exit_alt_screen();
+                }
+            }
+            66 => self.modes.app_keypad = on,
+            69 => {
+                self.modes.left_right_margins = on;
+                if !on {
+                    let full = Margins::full(self.cols(), self.rows());
+                    self.margins.left = full.left;
+                    self.margins.right = full.right;
+                }
+            }
+            1048 => {
+                if on {
+                    self.save_cursor();
+                } else {
+                    self.restore_cursor();
+                }
+            }
+            1049 => {
+                if on {
+                    if !self.alt_active {
+                        self.save_cursor();
+                    }
+                    self.enter_alt_screen(true);
+                } else if self.alt_active {
+                    self.exit_alt_screen();
+                    self.restore_cursor();
+                }
+            }
+            2004 => self.modes.bracketed_paste = on,
+            2026 => self.modes.sync_output = on,
+            _ => {}
+        }
+    }
+
+    pub(super) fn report_ansi_mode(&mut self, mode: u16) {
+        let value = match mode {
+            4 => state(self.modes.insert),
+            20 => state(self.modes.newline),
+            _ => NOT_RECOGNIZED,
+        };
+        self.reply(format_args!("\x1b[{mode};{value}$y"));
+    }
+
+    pub(super) fn report_dec_mode(&mut self, mode: u16) {
+        let m = &self.modes;
+        let value = match mode {
+            1 => state(m.app_cursor),
+            2 => state(!m.vt52),
+            5 => state(m.reverse_video),
+            6 => state(m.origin),
+            7 => state(m.autowrap),
+            12 => state(self.cursor_blink),
+            25 => state(m.cursor_visible),
+            9 | 1000 | 1002 | 1003 => state(m.mouse_tracking == mode),
+            1006 | 1015 => state(m.mouse_format == mode),
+            1004 => state(m.focus_events),
+            47 | 1047 | 1049 => state(self.alt_active),
+            66 => state(m.app_keypad),
+            69 => state(m.left_right_margins),
+            2004 => state(m.bracketed_paste),
+            2026 => state(m.sync_output),
+            2027 => PERMANENTLY_SET,
+            _ => NOT_RECOGNIZED,
+        };
+        self.reply(format_args!("\x1b[?{mode};{value}$y"));
+    }
+}

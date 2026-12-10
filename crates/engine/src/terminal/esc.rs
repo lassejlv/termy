@@ -1,0 +1,98 @@
+//! Escape sequences, including VT52 mode.
+
+use super::charset::Charset;
+use super::{Terminal, TerminalOptions};
+
+impl Terminal {
+    pub(super) fn esc(&mut self, intermediates: &[u8], byte: u8) {
+        if self.modes.vt52 {
+            if intermediates.is_empty() {
+                self.vt52_esc(byte);
+            }
+            return;
+        }
+        match (intermediates, byte) {
+            ([], b'7') => self.save_cursor(),
+            ([], b'8') => self.restore_cursor(),
+            ([], b'D') => self.index(),
+            ([], b'E') => {
+                self.index();
+                self.carriage_return();
+            }
+            ([], b'H') => self.tabs.set(self.cursor.x, true),
+            ([], b'M') => self.reverse_index(),
+            ([], b'Z') => self.reply(format_args!("\x1b[?62;22c")),
+            ([], b'c') => self.full_reset(),
+            ([], b'=') => self.modes.app_keypad = true,
+            ([], b'>') => self.modes.app_keypad = false,
+            ([], b'N') => self.charsets.single_shift = Some(2),
+            ([], b'O') => self.charsets.single_shift = Some(3),
+            ([], b'n') => self.charsets.gl = 2,
+            ([], b'o') => self.charsets.gl = 3,
+            ([b'#'], b'8') => self.screen_alignment(),
+            ([g @ (b'(' | b')' | b'*' | b'+')], set) => {
+                self.charsets.g[(g - b'(') as usize] = Charset::from_final(set);
+            }
+            _ => {}
+        }
+    }
+
+    fn vt52_esc(&mut self, byte: u8) {
+        match byte {
+            b'A' => self.cursor_up(1),
+            b'B' => self.cursor_down(1),
+            b'C' => self.cursor_forward(1),
+            b'D' => self.cursor_back(1),
+            b'F' => self.charsets.g[0] = Charset::DecSpecial,
+            b'G' => self.charsets.g[0] = Charset::Ascii,
+            b'H' => self.goto(0, 0),
+            b'I' => self.reverse_index(),
+            b'J' => self.erase_display(0, false),
+            b'K' => self.erase_line(0, false),
+            b'Y' => self.modes.vt52_address = Some(None),
+            b'Z' => self.reply(format_args!("\x1b/Z")),
+            b'=' => self.modes.app_keypad = true,
+            b'>' => self.modes.app_keypad = false,
+            b'<' => self.modes.vt52 = false,
+            _ => {}
+        }
+    }
+
+    /// Consumes the row and column characters of VT52 `ESC Y`.
+    pub(super) fn vt52_address(&mut self, c: char) {
+        let value = (c as u32).saturating_sub(0x20).min(u16::MAX as u32) as u16;
+        match self.modes.vt52_address {
+            Some(None) => self.modes.vt52_address = Some(Some(value)),
+            Some(Some(row)) => {
+                self.modes.vt52_address = None;
+                self.cursor.y = row.min(self.rows() - 1);
+                self.cursor.x = value.min(self.cols() - 1);
+                self.cursor.pending_wrap = false;
+            }
+            None => {}
+        }
+    }
+
+    /// RIS: back to the initial state, keeping size, options and pending output.
+    pub(super) fn full_reset(&mut self) {
+        let opts = TerminalOptions {
+            cols: self.cols(),
+            rows: self.rows(),
+            scrollback_lines: if self.alt_active {
+                self.inactive.max_history()
+            } else {
+                self.grid.max_history()
+            },
+            cursor_shape: self.default_cursor_shape,
+            cursor_blink: self.default_cursor_blink,
+            palette: self.default_palette.clone(),
+        };
+        let output = std::mem::take(&mut self.output);
+        let events = std::mem::take(&mut self.events);
+        let title = std::mem::take(&mut self.title);
+        *self = Terminal::new(opts);
+        self.output = output;
+        self.events = events;
+        self.title = title;
+    }
+}

@@ -1,0 +1,85 @@
+//! G0-G3 character set designation and invocation (ASCII, DEC special graphics, UK).
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Charset {
+    #[default]
+    Ascii,
+    DecSpecial,
+    Uk,
+}
+
+impl Charset {
+    /// Charset for the final byte of a designation (`ESC ( 0`).
+    pub fn from_final(byte: u8) -> Charset {
+        match byte {
+            b'0' => Charset::DecSpecial,
+            b'A' => Charset::Uk,
+            _ => Charset::Ascii,
+        }
+    }
+
+    fn map(self, c: char) -> char {
+        match self {
+            Charset::Ascii => c,
+            Charset::Uk => {
+                if c == '#' {
+                    '£'
+                } else {
+                    c
+                }
+            }
+            Charset::DecSpecial => match c {
+                '_'..='~' => DEC_SPECIAL[c as usize - '_' as usize],
+                _ => c,
+            },
+        }
+    }
+}
+
+/// DEC special graphics for 0x5f..=0x7e.
+const DEC_SPECIAL: [char; 32] = [
+    '\u{a0}', '◆', '▒', '␉', '␌', '␍', '␊', '°', '±', '␤', '␋', '┘', '┐', '┌', '└', '┼', '⎺', '⎻',
+    '─', '⎼', '⎽', '├', '┤', '┴', '┬', '│', '≤', '≥', 'π', '≠', '£', '·',
+];
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Charsets {
+    pub g: [Charset; 4],
+    /// Charset invoked into GL (0-3).
+    pub gl: u8,
+    /// SS2/SS3: charset for the next character only.
+    pub single_shift: Option<u8>,
+}
+
+impl Charsets {
+    /// Printed characters need mapping.
+    #[inline]
+    pub fn active(&self) -> bool {
+        self.g[self.gl as usize] != Charset::Ascii || self.single_shift.is_some()
+    }
+
+    pub fn map(&mut self, c: char) -> char {
+        let set = self.single_shift.take().unwrap_or(self.gl);
+        self.g[set as usize].map(c)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dec_special_and_single_shift() {
+        let mut cs = Charsets::default();
+        cs.g[0] = Charset::DecSpecial;
+        assert_eq!(cs.map('q'), '─');
+        assert_eq!(cs.map('A'), 'A');
+        cs.g[0] = Charset::Ascii;
+        cs.g[2] = Charset::Uk;
+        cs.single_shift = Some(2);
+        assert!(cs.active());
+        assert_eq!(cs.map('#'), '£');
+        assert_eq!(cs.map('#'), '#');
+        assert!(!cs.active());
+    }
+}

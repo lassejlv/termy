@@ -1,0 +1,227 @@
+//! Interning tables for side data referenced from cells by id (styles,
+//! grapheme clusters, hyperlinks). Unused ids are reclaimed by mark and sweep:
+//! the terminal marks every id still referenced and calls [`Interner::sweep`],
+//! so writing cells never touches reference counts.
+
+use std::borrow::Borrow;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
+
+/// FxHash (multiply-rotate): fast on the short keys interned here.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FxHasher(u64);
+
+impl FxHasher {
+    const SEED: u64 = 0xf135_7aea_2e62_a9c5;
+
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.0 = self.0.wrapping_add(word).wrapping_mul(Self::SEED);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rest) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.add(u64::from_le_bytes(*chunk));
+        }
+        if !rest.is_empty() {
+            let mut word = [0u8; 8];
+            word[..rest.len()].copy_from_slice(rest);
+            self.add(u64::from_le_bytes(word));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0.rotate_left(26)
+    }
+}
+
+/// One bit per id.
+pub(crate) struct Marks(Vec<u64>);
+
+impl Marks {
+    pub fn new(ids: usize) -> Self {
+        Marks(vec![0; ids.div_ceil(64)])
+    }
+
+    #[inline]
+    pub fn set(&mut self, id: usize) {
+        if let Some(word) = self.0.get_mut(id / 64) {
+            *word |= 1 << (id % 64);
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, id: usize) -> bool {
+        self.0
+            .get(id / 64)
+            .is_some_and(|w| w & (1 << (id % 64)) != 0)
+    }
+}
+
+/// Maps keys to dense ids and back.
+pub(crate) struct Interner<K> {
+    items: Vec<K>,
+    map: HashMap<K, u32, BuildHasherDefault<FxHasher>>,
+    free: Vec<u32>,
+    /// Ids below this are permanent (e.g. the default style).
+    reserved: usize,
+    capacity: usize,
+    /// Live id count at which the owner should collect before inserting.
+    collect_at: usize,
+}
+
+impl<K: Hash + Eq + Clone + Default> Interner<K> {
+    pub fn new(reserved: &[K], capacity: usize) -> Self {
+        let mut interner = Interner {
+            items: Vec::new(),
+            map: HashMap::default(),
+            free: Vec::new(),
+            reserved: reserved.len(),
+            capacity,
+            collect_at: 1024.min(capacity),
+        };
+        for key in reserved {
+            interner.insert(key.clone());
+        }
+        interner
+    }
+
+    #[inline]
+    pub fn get(&self, id: u32) -> &K {
+        &self.items[id as usize]
+    }
+
+    #[inline]
+    pub fn lookup<Q>(&self, key: &Q) -> Option<u32>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.map.get(key).copied()
+    }
+
+    /// Size of the id space, for sizing [`Marks`].
+    pub fn id_bound(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn live(&self) -> usize {
+        self.items.len() - self.free.len()
+    }
+
+    /// True when the owner should mark and sweep before the next insert.
+    pub fn wants_collect(&self) -> bool {
+        self.live() >= self.collect_at
+    }
+
+    /// Inserts a key that `lookup` did not find. `None` when every id is in use.
+    pub fn insert(&mut self, key: K) -> Option<u32> {
+        let id = match self.free.pop() {
+            Some(id) => {
+                self.items[id as usize] = key.clone();
+                id
+            }
+            None if self.items.len() < self.capacity => {
+                self.items.push(key.clone());
+                (self.items.len() - 1) as u32
+            }
+            None => return None,
+        };
+        self.map.insert(key, id);
+        Some(id)
+    }
+
+    /// Frees every non-reserved id not set in `marks`. The next collection is
+    /// due once the live count doubles, and not before `min_collect`.
+    pub fn sweep(&mut self, marks: &Marks, min_collect: usize) {
+        let end = (self.reserved..self.items.len())
+            .rev()
+            .find(|&id| marks.get(id))
+            .map_or(self.reserved, |id| id + 1);
+        for id in end..self.items.len() {
+            self.forget(id);
+        }
+        self.items.truncate(end);
+        self.free.clear();
+        for id in (self.reserved..end).rev() {
+            if !marks.get(id) {
+                self.forget(id);
+                self.free.push(id as u32);
+            }
+        }
+        self.collect_at = (2 * self.live()).max(min_collect).min(self.capacity);
+    }
+
+    fn forget(&mut self, id: usize) {
+        let key = std::mem::take(&mut self.items[id]);
+        if self.map.get(&key) == Some(&(id as u32)) {
+            self.map.remove(&key);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interns_and_reuses_swept_ids() {
+        let mut t: Interner<String> = Interner::new(&[String::new()], 8);
+        let a = t.insert("a".into()).unwrap();
+        let b = t.insert("b".into()).unwrap();
+        let c = t.insert("c".into()).unwrap();
+        assert_eq!((a, b, c), (1, 2, 3));
+        assert_eq!(t.lookup("b"), Some(2));
+
+        let mut marks = Marks::new(t.id_bound());
+        marks.set(2);
+        t.sweep(&marks, 0);
+        assert_eq!(t.lookup("a"), None);
+        assert_eq!(t.lookup("c"), None);
+        assert_eq!(t.lookup("b"), Some(2));
+        assert_eq!(t.live(), 2);
+        assert_eq!(t.id_bound(), 3);
+        assert_eq!(t.insert("d".into()), Some(1));
+        assert_eq!(t.insert("e".into()), Some(3));
+        assert_eq!(t.get(3), "e");
+    }
+
+    #[test]
+    fn full_table_refuses_inserts() {
+        let mut t: Interner<u32> = Interner::new(&[0], 3);
+        assert!(t.insert(1).is_some());
+        assert!(t.insert(2).is_some());
+        assert!(t.insert(3).is_none());
+        assert!(t.wants_collect());
+    }
+}

@@ -1,0 +1,248 @@
+//! Resizing. Rows move between the screen and scrollback when the height
+//! changes; with reflow, soft-wrapped lines are rewrapped to the new width.
+
+use super::{Grid, RowView};
+use crate::cell::{Cell, CellFlags};
+
+impl Grid {
+    /// Resizes to `cols` x `rows`, keeping the cursor (`(x, y)` on screen) on its content.
+    ///
+    /// Shrinking the height first drops blank rows below the cursor, then moves
+    /// rows from the top into scrollback; growing pulls rows back from scrollback,
+    /// then adds blank rows. With `reflow`, soft-wrapped lines are rewrapped to the
+    /// new width; otherwise rows are cut or padded.
+    pub fn resize(&mut self, cols: u16, rows: u16, cursor: &mut (u16, u16), reflow: bool) {
+        if cols != self.cols {
+            *self = if reflow {
+                self.rewrapped(cols, cursor)
+            } else {
+                self.cut(cols, cursor)
+            };
+        }
+        self.set_rows(rows, cursor);
+    }
+
+    fn set_rows(&mut self, rows: u16, cursor: &mut (u16, u16)) {
+        if rows < self.rows {
+            let mut excess = self.rows - rows;
+            while excess > 0 && self.rows - 1 > cursor.1 && self.row(self.rows - 1).is_blank() {
+                self.pop_bottom();
+                excess -= 1;
+            }
+            let from_top = excess.min(cursor.1);
+            self.rows -= from_top;
+            cursor.1 -= from_top;
+            for _ in from_top..excess {
+                self.pop_bottom();
+            }
+            while self.history_len() > self.max_history {
+                let slot = self.lines.pop_front().expect("history is not empty");
+                self.free.push(slot);
+            }
+        } else {
+            let extra = rows - self.rows;
+            let pulled = extra.min(self.history_len() as u16);
+            self.rows += pulled;
+            cursor.1 += pulled;
+            for _ in pulled..extra {
+                let slot = self.alloc_slot();
+                self.lines.push_back(slot);
+                self.rows += 1;
+            }
+        }
+    }
+
+    fn pop_bottom(&mut self) {
+        let slot = self.lines.pop_back().expect("screen is not empty");
+        self.free.push(slot);
+        self.rows -= 1;
+    }
+
+    /// Copy with every row cut or padded to `cols`.
+    fn cut(&self, cols: u16, cursor: &mut (u16, u16)) -> Grid {
+        let mut out = Grid::empty(cols, self.rows, self.max_history);
+        for index in 0..self.lines.len() {
+            let row = self.line(index);
+            let n = row.cells().len().min(cols as usize);
+            let slot = out.alloc_slot();
+            let mut dst = out.slot_mut(slot);
+            let cells = dst.cells_mut(n);
+            cells.copy_from_slice(&row.cells()[..n]);
+            if let Some(last) = cells.last_mut()
+                && last.flags.contains(CellFlags::WIDE)
+                && n == cols as usize
+            {
+                *last = Cell::new(0, last.style, CellFlags::EMPTY);
+            }
+            dst.set_wrapped(row.wrapped());
+            out.lines.push_back(slot);
+        }
+        cursor.0 = cursor.0.min(cols - 1);
+        out
+    }
+
+    /// Copy with soft-wrapped lines rewrapped to `cols`, keeping the current height.
+    fn rewrapped(&self, cols: u16, cursor: &mut (u16, u16)) -> Grid {
+        let history = self.history_len();
+        let cursor_line = history + cursor.1 as usize;
+        let mut end = self.lines.len();
+        while end > cursor_line + 1 && self.line(end - 1).is_blank() {
+            end -= 1;
+        }
+
+        let mut out = Rewrap::new(cols);
+        let mut new_cursor = None;
+        let mut old_top = 0;
+        for index in 0..end {
+            let row = self.line(index);
+            if index == history {
+                old_top = out.next_line();
+            }
+            let wrapped = row.wrapped() && index + 1 < end;
+            let mut count = if wrapped {
+                self.cols as usize
+            } else {
+                content_len(row)
+            };
+            let at_cursor = index == cursor_line;
+            if at_cursor {
+                count = count.max(cursor.0 as usize + 1);
+            }
+            for x in 0..count {
+                let cell = row.cell(x as u16);
+                let pos = if cell.flags.contains(CellFlags::WRAP_SPACER) {
+                    out.next_pos()
+                } else {
+                    out.push(cell)
+                };
+                if at_cursor && x == cursor.0 as usize {
+                    new_cursor = Some(pos);
+                }
+            }
+            if !wrapped {
+                out.end_line();
+            }
+        }
+
+        let (cursor_line, cursor_col) = new_cursor.expect("cursor line was rewrapped");
+        let rows = self.rows as usize;
+        let mut grid = out.grid;
+        let top = old_top
+            .max(grid.lines.len().saturating_sub(rows))
+            .min(cursor_line);
+        while grid.lines.len() < top + rows {
+            let slot = grid.alloc_slot();
+            grid.lines.push_back(slot);
+        }
+        let first = top.saturating_sub(self.max_history);
+        let mut kept = Grid::empty(cols, self.rows, self.max_history);
+        for index in first..top + rows {
+            kept.push_line(grid.line(index));
+        }
+        *cursor = (
+            cursor_col.min(cols as usize - 1) as u16,
+            (cursor_line - top) as u16,
+        );
+        kept
+    }
+}
+
+/// Length of `row` without trailing blank cells.
+fn content_len(row: RowView<'_>) -> usize {
+    let cells = row.cells();
+    cells
+        .iter()
+        .rposition(|c| *c != Cell::BLANK)
+        .map_or(0, |i| i + 1)
+}
+
+/// Writes cells into new rows of a given width, wrapping as it goes.
+struct Rewrap {
+    grid: Grid,
+    col: usize,
+    /// A line is open and accepts more cells.
+    open: bool,
+}
+
+impl Rewrap {
+    fn new(cols: u16) -> Self {
+        Rewrap {
+            grid: Grid::empty(cols, 0, usize::MAX),
+            col: 0,
+            open: false,
+        }
+    }
+
+    fn cols(&self) -> usize {
+        self.grid.cols as usize
+    }
+
+    fn new_line(&mut self) {
+        let slot = self.grid.alloc_slot();
+        self.grid.lines.push_back(slot);
+        self.col = 0;
+        self.open = true;
+    }
+
+    fn current(&mut self) -> super::RowMut<'_> {
+        let slot = *self.grid.lines.back().expect("a line is open");
+        self.grid.slot_mut(slot)
+    }
+
+    /// Index of the line the next cell lands on.
+    fn next_line(&self) -> usize {
+        if self.open && self.col < self.cols() {
+            self.grid.lines.len() - 1
+        } else {
+            self.grid.lines.len()
+        }
+    }
+
+    /// Position the next narrow cell lands on.
+    fn next_pos(&self) -> (usize, usize) {
+        if self.open && self.col < self.cols() {
+            (self.grid.lines.len() - 1, self.col)
+        } else {
+            (self.grid.lines.len(), 0)
+        }
+    }
+
+    fn push(&mut self, cell: Cell) -> (usize, usize) {
+        let mut cell = cell;
+        if self.cols() < 2
+            && cell
+                .flags
+                .intersects(CellFlags::WIDE.union(CellFlags::WIDE_SPACER))
+        {
+            cell = Cell::new(0, cell.style, CellFlags::EMPTY);
+        }
+        let width = if cell.flags.contains(CellFlags::WIDE) {
+            2
+        } else {
+            1
+        };
+        if !self.open {
+            self.new_line();
+        } else if self.col + width > self.cols() {
+            let (col, cols) = (self.col, self.cols());
+            let mut row = self.current();
+            if col < cols {
+                row.cells_mut(col + 1)[col] =
+                    Cell::new(0, crate::style::StyleId::DEFAULT, CellFlags::WRAP_SPACER);
+            }
+            row.set_wrapped(true);
+            self.new_line();
+        }
+        let col = self.col;
+        self.current().cells_mut(col + 1)[col] = cell;
+        self.col += 1;
+        (self.grid.lines.len() - 1, col)
+    }
+
+    fn end_line(&mut self) {
+        if !self.open {
+            self.new_line();
+        }
+        self.open = false;
+    }
+}

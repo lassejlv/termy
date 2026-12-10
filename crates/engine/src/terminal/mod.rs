@@ -1,0 +1,485 @@
+//! The terminal: applies parsed control functions to the screen model and
+//! exposes what a renderer and the I/O layer need.
+
+mod base64;
+mod charset;
+mod control;
+mod csi;
+mod cursor;
+mod damage;
+mod dcs;
+mod edit;
+mod esc;
+mod event;
+mod gc;
+mod kitty;
+mod modes;
+mod osc;
+mod palette;
+mod print;
+mod sgr;
+mod tabs;
+
+pub use cursor::{CursorShape, CursorState};
+pub use damage::Damage;
+pub use event::Event;
+pub use osc::{Hyperlink, encode_clipboard_reply};
+pub use palette::{Palette, Rgb};
+
+use crate::cell::{Cell, CellFlags};
+use crate::grid::{Grid, RowView};
+use crate::intern::Interner;
+use crate::parser::{Params, Parser, Perform};
+use crate::style::{Style, StyleId};
+use charset::Charsets;
+use cursor::{Cursor, SavedCursor};
+use dcs::Dcs;
+use kitty::KittyFlags;
+use modes::Modes;
+use print::Cluster;
+use tabs::TabStops;
+
+/// Most style ids a terminal hands out; ids are 16 bits in a cell.
+const MAX_STYLES: usize = 1 << 16;
+/// Upper bound on live grapheme clusters and hyperlinks.
+const MAX_SIDE_ENTRIES: usize = 1 << 24;
+/// Deepest title stack (XTWINOPS 22/23).
+const MAX_TITLE_STACK: usize = 16;
+
+/// Construction parameters for a [`Terminal`].
+#[derive(Clone, Debug)]
+pub struct TerminalOptions {
+    pub cols: u16,
+    pub rows: u16,
+    /// Lines of scrollback kept for the primary screen.
+    pub scrollback_lines: usize,
+    /// Cursor shape for DECSCUSR 0 and after reset.
+    pub cursor_shape: CursorShape,
+    pub cursor_blink: bool,
+    /// Colors after reset and for OSC 104/110/111/112.
+    pub palette: Palette,
+}
+
+impl Default for TerminalOptions {
+    fn default() -> Self {
+        TerminalOptions {
+            cols: 80,
+            rows: 24,
+            scrollback_lines: 10_000,
+            cursor_shape: CursorShape::Block,
+            cursor_blink: false,
+            palette: Palette::default(),
+        }
+    }
+}
+
+/// Key of an interned style: the visual style plus the hyperlink id (0 = none).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+struct StyleKey {
+    style: Style,
+    link: u32,
+}
+
+/// Scroll margins, inclusive.
+#[derive(Clone, Copy, Debug)]
+struct Margins {
+    top: u16,
+    bottom: u16,
+    left: u16,
+    right: u16,
+}
+
+impl Margins {
+    fn full(cols: u16, rows: u16) -> Self {
+        Margins {
+            top: 0,
+            bottom: rows - 1,
+            left: 0,
+            right: cols - 1,
+        }
+    }
+}
+
+/// A VT/xterm-compatible terminal screen model.
+pub struct Terminal {
+    parser: Parser,
+    /// The active screen.
+    grid: Grid,
+    /// The other screen: alternate while the primary is active, and vice versa.
+    inactive: Grid,
+    alt_active: bool,
+    cursor: Cursor,
+    /// DECSC state per screen, indexed by `alt_active`.
+    saved: [SavedCursor; 2],
+    modes: Modes,
+    margins: Margins,
+    tabs: TabStops,
+    charsets: Charsets,
+    styles: Interner<StyleKey>,
+    graphemes: Interner<String>,
+    links: Interner<Hyperlink>,
+    palette: Palette,
+    default_palette: Palette,
+    cursor_shape: CursorShape,
+    cursor_blink: bool,
+    default_cursor_shape: CursorShape,
+    default_cursor_blink: bool,
+    title: String,
+    title_stack: Vec<String>,
+    /// Kitty keyboard flags per screen, indexed by `alt_active`.
+    kitty: [KittyFlags; 2],
+    output: Vec<u8>,
+    events: Vec<Event>,
+    damage: Damage,
+    display_offset: usize,
+    cluster: Cluster,
+    /// Last printed character, for REP.
+    last_char: Option<char>,
+    dcs: Dcs,
+    /// Scratch buffer for building grapheme clusters.
+    scratch: String,
+}
+
+impl Terminal {
+    pub fn new(opts: TerminalOptions) -> Self {
+        let cols = opts.cols.max(1);
+        let rows = opts.rows.max(1);
+        Terminal {
+            parser: Parser::new(),
+            grid: Grid::new(cols, rows, opts.scrollback_lines),
+            inactive: Grid::new(cols, rows, 0),
+            alt_active: false,
+            cursor: Cursor::default(),
+            saved: [SavedCursor::default(); 2],
+            modes: Modes::default(),
+            margins: Margins::full(cols, rows),
+            tabs: TabStops::new(cols),
+            charsets: Charsets::default(),
+            styles: Interner::new(&[StyleKey::default()], MAX_STYLES),
+            graphemes: Interner::new(&[], MAX_SIDE_ENTRIES),
+            links: Interner::new(&[Hyperlink::default()], MAX_SIDE_ENTRIES),
+            default_palette: opts.palette.clone(),
+            palette: opts.palette,
+            cursor_shape: opts.cursor_shape,
+            cursor_blink: opts.cursor_blink,
+            default_cursor_shape: opts.cursor_shape,
+            default_cursor_blink: opts.cursor_blink,
+            title: String::new(),
+            title_stack: Vec::new(),
+            kitty: [KittyFlags::default(); 2],
+            output: Vec::new(),
+            events: Vec::new(),
+            damage: Damage::new(rows),
+            display_offset: 0,
+            cluster: Cluster::default(),
+            last_char: None,
+            dcs: Dcs::default(),
+            scratch: String::new(),
+        }
+    }
+
+    /// Parses `bytes` and applies them to the screen.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        let mut parser = std::mem::take(&mut self.parser);
+        parser.advance(&mut Handler(self), bytes);
+        self.parser = parser;
+    }
+
+    /// Resizes the screen. The primary screen reflows soft-wrapped lines.
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        let (cols, rows) = (cols.max(1), rows.max(1));
+        if cols == self.cols() && rows == self.rows() {
+            return;
+        }
+        let mut pos = (self.cursor.x, self.cursor.y);
+        let (primary, alt) = if self.alt_active {
+            (&mut self.inactive, &mut self.grid)
+        } else {
+            (&mut self.grid, &mut self.inactive)
+        };
+        let mut other = (0, 0);
+        let (primary_cursor, alt_cursor) = if self.alt_active {
+            (&mut other, &mut pos)
+        } else {
+            (&mut pos, &mut other)
+        };
+        primary.resize(cols, rows, primary_cursor, true);
+        alt.resize(cols, rows, alt_cursor, false);
+        self.cursor.x = pos.0;
+        self.cursor.y = pos.1;
+        self.cursor.pending_wrap = false;
+        for saved in &mut self.saved {
+            saved.clamp(cols, rows);
+        }
+        self.margins = Margins::full(cols, rows);
+        self.tabs.resize(cols);
+        self.damage.resize(rows);
+        self.display_offset = self.display_offset.min(self.grid.history_len());
+        self.cluster = Cluster::default();
+    }
+
+    pub fn cols(&self) -> u16 {
+        self.grid.cols()
+    }
+
+    pub fn rows(&self) -> u16 {
+        self.grid.rows()
+    }
+
+    /// Cursor position on the screen (add `display_offset` for its viewport row) and appearance.
+    pub fn cursor(&self) -> CursorState {
+        CursorState {
+            x: self.cursor.x,
+            y: self.cursor.y,
+            visible: self.modes.cursor_visible,
+            shape: self.cursor_shape,
+            blinking: self.cursor_blink,
+        }
+    }
+
+    /// Bytes to write back to the PTY (replies to DA, DSR, OSC queries, ...).
+    pub fn take_output(&mut self) -> Option<Vec<u8>> {
+        if self.output.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut self.output))
+        }
+    }
+
+    /// Events since the last call, oldest first.
+    pub fn drain_events(&mut self) -> impl Iterator<Item = Event> + '_ {
+        self.events.drain(..)
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// Row `y` of the viewport, which is scrolled `display_offset` lines into history.
+    pub fn viewport_row(&self, y: u16) -> RowView<'_> {
+        self.grid
+            .line(self.grid.history_len() - self.display_offset + y as usize)
+    }
+
+    pub fn style(&self, id: StyleId) -> &Style {
+        &self.styles.get(id.0 as u32).style
+    }
+
+    /// The cluster of a cell with [`CellFlags::GRAPHEME`]; `None` for other cells.
+    pub fn grapheme(&self, cell: &Cell) -> Option<&str> {
+        cell.flags
+            .contains(CellFlags::GRAPHEME)
+            .then(|| self.graphemes.get(cell.content).as_str())
+    }
+
+    /// The OSC 8 hyperlink of a cell with [`CellFlags::HYPERLINK`].
+    pub fn hyperlink(&self, cell: &Cell) -> Option<&Hyperlink> {
+        let link = self.styles.get(cell.style.0 as u32).link;
+        (link != 0).then(|| self.links.get(link))
+    }
+
+    pub fn palette(&self) -> &Palette {
+        &self.palette
+    }
+
+    /// Viewport rows changed since the last [`Terminal::clear_damage`].
+    pub fn damage(&self) -> &Damage {
+        &self.damage
+    }
+
+    pub fn clear_damage(&mut self) {
+        self.damage.clear();
+    }
+
+    /// Scrolls the viewport through history; positive `delta` moves up (back in time).
+    pub fn scroll_display(&mut self, delta: isize) {
+        let max = self.grid.history_len() as isize;
+        let offset = (self.display_offset as isize)
+            .saturating_add(delta)
+            .clamp(0, max) as usize;
+        if offset != self.display_offset {
+            self.display_offset = offset;
+            self.damage.mark_all();
+        }
+    }
+
+    /// Lines the viewport is scrolled back into history.
+    pub fn display_offset(&self) -> usize {
+        self.display_offset
+    }
+
+    /// Lines of scrollback on the active screen.
+    pub fn history_len(&self) -> usize {
+        self.grid.history_len()
+    }
+
+    pub fn is_alt_screen(&self) -> bool {
+        self.alt_active
+    }
+
+    /// DECSCNM: the whole screen is drawn with foreground and background swapped.
+    pub fn reverse_video(&self) -> bool {
+        self.modes.reverse_video
+    }
+
+    /// Mode 2026: the application is mid-update; renderers should hold the previous frame.
+    pub fn synchronized_output(&self) -> bool {
+        self.modes.sync_output
+    }
+
+    /// The viewport as text: rows joined by newlines, trailing blanks trimmed.
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        for y in 0..self.rows() {
+            let row = self.viewport_row(y);
+            let start = out.len();
+            for cell in row.cells() {
+                if cell
+                    .flags
+                    .intersects(CellFlags::WIDE_SPACER.union(CellFlags::WRAP_SPACER))
+                {
+                    continue;
+                }
+                match self.grapheme(cell) {
+                    Some(cluster) => out.push_str(cluster),
+                    None => out.push(cell.char().unwrap_or(' ')),
+                }
+            }
+            out.truncate(start + out[start..].trim_end_matches(' ').len());
+            out.push('\n');
+        }
+        out.truncate(out.trim_end_matches('\n').len());
+        out
+    }
+
+    /// Marks screen row `y` changed in viewport coordinates.
+    #[inline]
+    fn mark_row(&mut self, y: u16) {
+        let v = y as usize + self.display_offset;
+        if v < self.rows() as usize {
+            self.damage.mark(v as u16);
+        }
+    }
+
+    fn mark_rows(&mut self, top: u16, bottom: u16) {
+        for y in top..=bottom {
+            self.mark_row(y);
+        }
+    }
+
+    /// Style id of the current pen, interned on first use after a change.
+    #[inline]
+    fn pen_style(&mut self) -> StyleId {
+        match self.cursor.pen.id {
+            Some(id) => id,
+            None => {
+                let key = StyleKey {
+                    style: self.cursor.pen.style,
+                    link: self.cursor.pen.link,
+                };
+                let id = self.intern_style(key);
+                self.cursor.pen.id = Some(id);
+                id
+            }
+        }
+    }
+
+    fn intern_style(&mut self, key: StyleKey) -> StyleId {
+        if key == StyleKey::default() {
+            return StyleId::DEFAULT;
+        }
+        if let Some(id) = self.styles.lookup(&key) {
+            return StyleId(id as u16);
+        }
+        if self.styles.wants_collect() {
+            self.collect_garbage();
+        }
+        // With every id live, the cell falls back to the default style.
+        self.styles
+            .insert(key)
+            .map_or(StyleId::DEFAULT, |id| StyleId(id as u16))
+    }
+
+    /// Blank cell for erasing: the pen's background only (xterm BCE).
+    fn blank(&mut self) -> Cell {
+        let bg = self.cursor.pen.style.bg;
+        if bg == crate::style::Color::Default {
+            return Cell::BLANK;
+        }
+        let style = self.intern_style(StyleKey {
+            style: Style {
+                bg,
+                ..Style::default()
+            },
+            link: 0,
+        });
+        Cell::new(0, style, CellFlags::EMPTY)
+    }
+
+    fn reply(&mut self, args: std::fmt::Arguments<'_>) {
+        use std::io::Write;
+        let _ = self.output.write_fmt(args);
+    }
+}
+
+impl std::fmt::Debug for Terminal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Terminal")
+            .field("cols", &self.cols())
+            .field("rows", &self.rows())
+            .field("cursor", &self.cursor())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Adapts the terminal to the parser without making `Perform` part of its public API.
+struct Handler<'a>(&'a mut Terminal);
+
+impl Perform for Handler<'_> {
+    #[inline]
+    fn print(&mut self, c: char) {
+        self.0.print(c);
+    }
+
+    #[inline]
+    fn print_ascii(&mut self, bytes: &[u8]) {
+        self.0.print_ascii(bytes);
+    }
+
+    fn execute(&mut self, byte: u8) {
+        self.0.cluster = Cluster::default();
+        self.0.execute(byte);
+    }
+
+    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: u8) {
+        self.0.cluster = Cluster::default();
+        if !ignore {
+            self.0.csi(params, intermediates, action);
+        }
+    }
+
+    fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
+        self.0.cluster = Cluster::default();
+        if !ignore {
+            self.0.esc(intermediates, byte);
+        }
+    }
+
+    fn osc_dispatch(&mut self, data: &[u8], bell_terminated: bool) {
+        self.0.cluster = Cluster::default();
+        self.0.osc(data, bell_terminated);
+    }
+
+    fn hook(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: u8) {
+        self.0.cluster = Cluster::default();
+        self.0.dcs.hook(params, intermediates, ignore, action);
+    }
+
+    fn put(&mut self, byte: u8) {
+        self.0.dcs.put(byte);
+    }
+
+    fn unhook(&mut self) {
+        self.0.dcs_unhook();
+    }
+}
