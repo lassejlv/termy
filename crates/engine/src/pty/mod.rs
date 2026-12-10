@@ -6,7 +6,7 @@
 //! failures are reported back); the post-fork hook only makes raw async-signal-safe calls.
 
 mod shell;
-mod sys;
+pub(crate) mod sys;
 
 use std::ffi::{CStr, c_char, c_int};
 use std::fs::File;

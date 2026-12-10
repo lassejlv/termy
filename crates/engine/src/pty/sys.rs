@@ -17,6 +17,18 @@ pub struct Winsize {
     pub ws_ypixel: u16,
 }
 
+#[repr(C)]
+pub struct PollFd {
+    pub fd: c_int,
+    pub events: i16,
+    pub revents: i16,
+}
+
+pub const POLLIN: i16 = 0x1;
+pub const POLLOUT: i16 = 0x4;
+pub const POLLERR: i16 = 0x8;
+pub const POLLHUP: i16 = 0x10;
+
 pub const O_RDWR: c_int = 2;
 pub const F_GETFL: c_int = 3;
 pub const F_SETFL: c_int = 4;
@@ -40,6 +52,7 @@ mod os {
     pub const O_CLOEXEC: c_int = 0o2000000;
     pub const TIOCSWINSZ: c_ulong = 0x5414;
     pub const TIOCSCTTY: c_ulong = 0x540E;
+    pub type NFds = c_ulong;
     pub const SYS_PIDFD_OPEN: std::ffi::c_long = 434;
 
     #[repr(C)]
@@ -64,6 +77,7 @@ mod os {
     pub const TIOCSWINSZ: c_ulong = 0x8008_7467;
     pub const TIOCSCTTY: c_ulong = 0x2000_7461;
     pub const TIOCPTYGNAME: c_ulong = 0x4080_7453;
+    pub type NFds = std::ffi::c_uint;
 
     #[repr(C)]
     pub struct Passwd {
@@ -91,6 +105,7 @@ unsafe extern "C" {
     pub fn open(path: *const c_char, flags: c_int, ...) -> c_int;
     pub fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     pub fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+    pub fn poll(fds: *mut PollFd, nfds: NFds, timeout: c_int) -> c_int;
     pub fn setsid() -> c_int;
     pub fn signal(sig: c_int, handler: usize) -> usize;
     pub fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;

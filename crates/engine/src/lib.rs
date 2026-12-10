@@ -8,6 +8,8 @@ mod intern;
 pub mod parser;
 #[cfg(unix)] // Windows (ConPTY) goes behind cfg(windows) later.
 pub mod pty;
+#[cfg(unix)]
+pub mod session;
 mod style;
 mod terminal;
 pub mod width;
@@ -23,6 +25,8 @@ pub use input::{
 pub use parser::{Params, Parser, Perform};
 #[cfg(unix)]
 pub use pty::{Pty, PtyOptions};
+#[cfg(unix)]
+pub use session::{Session, SessionOptions};
 pub use style::{Attrs, Color, Style, StyleId, Underline};
 pub use terminal::{
     CursorShape, CursorState, Damage, Event, Hyperlink, Palette, Rgb, Terminal, TerminalOptions,

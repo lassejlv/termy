@@ -215,14 +215,15 @@ palette = ["#15161e", "#f7768e", ...]   # 16 entries
 ```rust
 pub struct Config { pub font: FontConfig, pub window: WindowConfig, pub cursor: CursorConfig, pub scrollback: ScrollbackConfig, pub shell: ShellConfig, pub theme: Theme }
 // FontConfig { family: String, size: f32, line_height: f32 }   WindowConfig { padding: Padding { x: u16, y: u16 }, opacity: f32 }
-// CursorConfig { style: CursorStyle (Block | Bar | Underline), blink: bool }   ScrollbackConfig { lines: usize }  (≤ MAX_SCROLLBACK = 100 000)
+// CursorConfig { shape: CursorShape, blink: bool } (TOML key `cursor.style`)   ScrollbackConfig { lines: usize }  (≤ MAX_SCROLLBACK = 100 000)
 // ShellConfig { program: Option<String>, args: Vec<String>, env: Vec<(String, String)> }
-// Theme { foreground, background, cursor, selection: Rgb, palette: [Rgb; 16] }   Rgb { r, g, b }; default theme Tokyo Night
+// Theme { foreground, background, cursor, selection: Rgb, palette: [Rgb; 16] }   (terminal's Rgb; default theme Tokyo Night)
 impl Config {
     pub fn load() -> (Config, Vec<ConfigWarning>);          // default path; unreadable/invalid file = defaults + warning
     pub fn from_path(path: &Path) -> Result<(Config, Vec<ConfigWarning>), ConfigError>;
     pub fn from_toml_str(src: &str) -> Result<(Config, Vec<ConfigWarning>), ConfigError>;
     pub fn default_path() -> Option<PathBuf>;
+    pub fn terminal_options(&self, cols: u16, rows: u16) -> TerminalOptions;   // scrollback, cursor, theme -> Palette
 }
 pub struct ConfigWarning { pub pos: Option<Pos>, pub message: String }   // Display: "line:col: message"
 pub enum ConfigError { Io(io::Error), Parse(ParseError) }                 // ParseError { pos: Pos, message }
@@ -232,7 +233,25 @@ pub enum ConfigError { Io(io::Error), Parse(ParseError) }                 // Par
 
 ### session
 
-`Session::spawn(config_or_opts, wake: impl Fn() + Send + 'static)` starts the child and one IO thread. The IO thread blocks in `read`, feeds the `Terminal` under a `Mutex` in large chunks (up to 64 KiB per lock), writes replies back, and calls `wake` at most once per frame's worth of output (coalesced). `Session::with_terminal(|t| ..)`, `write`, `resize`, `is_alive`. No busy loops.
+```rust
+pub struct SessionOptions { pub pty: PtyOptions, pub terminal: TerminalOptions }
+impl SessionOptions { pub fn from_config(config: &Config, cols: u16, rows: u16) -> Self; }
+pub struct Session { .. }
+impl Session {
+    pub fn spawn(opts: SessionOptions, wake: impl Fn() + Send + 'static) -> io::Result<Session>;
+    pub fn from_config(config: &Config, cols: u16, rows: u16, wake: impl Fn() + Send + 'static) -> io::Result<Session>;
+    pub fn with_terminal<R>(&self, f: impl FnOnce(&mut Terminal) -> R) -> R;   // locks; re-arms the wake
+    pub fn write(&self, bytes: &[u8]);                                         // never blocks; queues what the pty won't take
+    pub fn resize(&self, cols: u16, rows: u16, px_w: u16, px_h: u16) -> io::Result<()>;  // terminal, then pty (SIGWINCH)
+    pub fn is_alive(&self) -> bool;
+    pub fn exit_status(&self) -> Option<ExitStatus>;
+    pub fn pid(&self) -> u32;
+}
+```
+
+One IO thread per session sleeps in `poll` on the non-blocking pty master, a wake-up socket pair and (Linux) the child's pidfd: no timers, no busy loops, measured ~0 CPU while idle. Each readable event reads up to 64 KiB and feeds it under the terminal lock; `take_output()` replies join the input queue and are flushed with `POLLOUT`. `wake` fires on the IO thread when output lands and no earlier wake is unconsumed; `with_terminal` consumes it. Child exit (pidfd, or EOF where there is none) drains the remaining output, reaps, and fires a final wake. Dropping the session stops the thread (wake-up socket) and the `Pty` drop hangs up the child.
+
+Measured on capy-box: the kernel pty, not the session, bounds throughput (a bare blocking `read` loop: `seq 1 5000000` 4.6 s, 200 MB of `yes` 3.7 s; through `Session` with the real `Terminal`: 5.3 s and 4.3 s, of which `Terminal::feed` is 0.45 s and 0.49 s).
 
 ## `termy-ffi`
 
