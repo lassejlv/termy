@@ -28,6 +28,7 @@ pub use palette::{Palette, Rgb};
 
 use crate::cell::{Cell, CellFlags};
 use crate::grid::{Grid, RowView};
+use crate::input::{InputModes, MouseEncoding, MouseMode};
 use crate::intern::Interner;
 use crate::parser::{Params, Parser, Perform};
 use crate::style::{Style, StyleId};
@@ -234,6 +235,31 @@ impl Terminal {
             visible: self.modes.cursor_visible,
             shape: self.cursor_shape,
             blinking: self.cursor_blink,
+        }
+    }
+
+    /// Modes that decide how keys, mouse, paste and focus are encoded.
+    pub fn input_modes(&self) -> InputModes {
+        let m = &self.modes;
+        InputModes {
+            app_cursor: m.app_cursor,
+            app_keypad: m.app_keypad,
+            bracketed_paste: m.bracketed_paste,
+            focus_events: m.focus_events,
+            mouse: match m.mouse_tracking {
+                9 => MouseMode::X10,
+                1000 => MouseMode::Normal,
+                1002 => MouseMode::ButtonEvent,
+                1003 => MouseMode::AnyEvent,
+                _ => MouseMode::None,
+            },
+            mouse_encoding: match m.mouse_format {
+                1006 => MouseEncoding::Sgr,
+                1015 => MouseEncoding::Urxvt,
+                _ => MouseEncoding::X10,
+            },
+            kitty_flags: self.kitty[self.alt_active as usize].current(),
+            alt_screen: self.alt_active,
         }
     }
 
