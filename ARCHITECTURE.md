@@ -126,17 +126,25 @@ pub fn encode_focus(focused: bool, modes: &InputModes, out: &mut Vec<u8>);
 
 ```rust
 pub struct PtyOptions { pub program: Option<String>, pub args: Vec<String>, pub env: Vec<(String, String)>, pub cwd: Option<PathBuf>, pub cols: u16, pub rows: u16 }
-pub struct Pty { .. }   // owns master fd + child pid; Drop closes fd and reaps/kills child
+pub struct Pty { .. }   // owns master fd + child pid; Drop sends SIGHUP, closes the master and reaps (helper thread if still running)
 impl Pty {
-    pub fn spawn(opts: &PtyOptions) -> io::Result<Pty>;   // default program = $SHELL or passwd shell, login shell; TERM=xterm-256color, COLORTERM=truecolor
-    pub fn read(&self, buf: &mut [u8]) -> io::Result<usize>;
+    pub fn spawn(opts: &PtyOptions) -> io::Result<Pty>;   // default program = $SHELL, else passwd shell, else /bin/sh, as a login shell (argv[0] = "-zsh")
+    pub fn read(&self, buf: &mut [u8]) -> io::Result<usize>;   // retries EINTR; EIO (Linux, child side closed) = Ok(0)
     pub fn write(&self, bytes: &[u8]) -> io::Result<usize>;
+    pub fn write_all(&self, bytes: &[u8]) -> io::Result<()>;
     pub fn resize(&self, cols: u16, rows: u16, px_w: u16, px_h: u16) -> io::Result<()>;
-    pub fn try_wait(&self) -> io::Result<Option<i32>>;
-    pub fn kill(&self) -> io::Result<()>;
-    pub fn raw_fd(&self) -> i32;
+    pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()>;
+    pub fn try_wait(&self) -> io::Result<Option<ExitStatus>>;  // std::process::ExitStatus: code() / signal()
+    pub fn wait(&self) -> io::Result<ExitStatus>;
+    pub fn kill(&self) -> io::Result<()>;                   // SIGKILL
+    pub fn pid(&self) -> u32;
+    pub fn raw_fd(&self) -> RawFd;
+    pub fn exit_fd(&self) -> Option<BorrowedFd<'_>>;        // Linux pidfd, pollable; None on macOS (exit shows up as EOF)
 }
+pub fn default_shell() -> PathBuf;
 ```
+
+The child gets `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERMY=1` (then `PtyOptions::env`), `LINES`/`COLUMNS` removed, cwd = `cwd` or `$HOME`. The pty pair comes from `posix_openpt`/`grantpt`/`unlockpt`/`ptsname_r` (`TIOCPTYGNAME` on macOS), declared in `pty/sys.rs`. Fork/exec goes through `std::process::Command` with a `pre_exec` hook doing only `setsid`, `ioctl(TIOCSCTTY)` and `signal(SIG_DFL)`: std builds argv/envp before forking and reports exec failures as `spawn` errors, which a hand-rolled fork would have to duplicate.
 
 ### config
 
