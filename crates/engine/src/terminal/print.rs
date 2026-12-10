@@ -1,8 +1,9 @@
 //! Printing: placing characters on the grid, autowrap and grapheme clustering.
 //!
 //! Clustering follows UAX #29 for extending characters, ZWJ emoji sequences
-//! and regional indicator pairs (Prepend and Hangul syllable rules aside; medial
-//! and final jamo are zero width and join anyway). A cluster occupies the width
+//! and regional indicator pairs, without the Prepend and Hangul syllable rules;
+//! instead any other zero-width character joins the cluster before it, as in
+//! xterm, which also composes conjoining jamo. A cluster occupies the width
 //! of its first character, except that VS16 and emoji modifiers widen it and VS15
 //! narrows it, as in Ghostty and kitty.
 
@@ -148,12 +149,12 @@ impl Terminal {
             c
         };
         let props = width::props(c as u32);
-        if self.cluster.joins(props.class()) {
+        if self.cluster.joins(props.class()) || (props.width() == 0 && self.cluster.active) {
             self.extend_cluster(c, props);
             return;
         }
         match props.width() {
-            0 => self.cluster = Cluster::default(),
+            0 => {}
             w => {
                 self.put_char(c, w as u16, props.class());
                 self.last_char = Some(c);

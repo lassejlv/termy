@@ -1,0 +1,224 @@
+mod common;
+
+use common::*;
+use termy_engine::{CursorShape, Event, Rgb};
+
+fn ask(t: &mut termy_engine::Terminal, query: &str) -> String {
+    t.feed(query.as_bytes());
+    reply(t)
+}
+
+#[test]
+fn device_attributes() {
+    let mut t = term(10, 3);
+    assert_eq!(ask(&mut t, "\x1b[c"), "\x1b[?62;22c");
+    assert_eq!(ask(&mut t, "\x1b[0c"), "\x1b[?62;22c");
+    assert_eq!(ask(&mut t, "\x1b[>c"), "\x1b[>1;10;0c");
+    assert_eq!(ask(&mut t, "\x1b[=c"), "\x1bP!|00000000\x1b\\");
+    assert_eq!(ask(&mut t, "\x1bZ"), "\x1b[?62;22c");
+    assert!(ask(&mut t, "\x1b[>q").starts_with("\x1bP>|termy("));
+    assert_eq!(t.take_output(), None);
+}
+
+#[test]
+fn status_and_position_reports() {
+    let mut t = term(10, 5);
+    assert_eq!(ask(&mut t, "\x1b[5n"), "\x1b[0n");
+    assert_eq!(ask(&mut t, "\x1b[3;7H\x1b[6n"), "\x1b[3;7R");
+    assert_eq!(ask(&mut t, "\x1b[?6n"), "\x1b[?3;7;1R");
+    assert_eq!(ask(&mut t, "\x1b[18t"), "\x1b[8;5;10t");
+    assert_eq!(ask(&mut t, "\x1b[x"), "\x1b[2;1;1;128;128;1;0x");
+}
+
+#[test]
+fn mode_reports() {
+    let mut t = term(10, 3);
+    assert_eq!(ask(&mut t, "\x1b[?7$p"), "\x1b[?7;1$y");
+    assert_eq!(ask(&mut t, "\x1b[?7l\x1b[?7$p"), "\x1b[?7;2$y");
+    assert_eq!(ask(&mut t, "\x1b[?2004h\x1b[?2004$p"), "\x1b[?2004;1$y");
+    assert_eq!(ask(&mut t, "\x1b[?2026$p"), "\x1b[?2026;2$y");
+    assert_eq!(ask(&mut t, "\x1b[?2027$p"), "\x1b[?2027;3$y");
+    assert_eq!(
+        ask(&mut t, "\x1b[?1000h\x1b[?1000$p\x1b[?1003$p"),
+        "\x1b[?1000;1$y\x1b[?1003;2$y"
+    );
+    assert_eq!(ask(&mut t, "\x1b[?9999$p"), "\x1b[?9999;0$y");
+    assert_eq!(
+        ask(&mut t, "\x1b[4h\x1b[4$p\x1b[20$p"),
+        "\x1b[4;1$y\x1b[20;2$y"
+    );
+}
+
+#[test]
+fn synchronized_output_mode() {
+    let mut t = term(10, 3);
+    t.feed(b"\x1b[?2026h");
+    assert!(t.synchronized_output());
+    t.feed(b"\x1b[?2026l");
+    assert!(!t.synchronized_output());
+}
+
+#[test]
+fn decrqss() {
+    let mut t = term(10, 5);
+    assert_eq!(
+        ask(&mut t, "\x1b[1;4:3;38:2::1:2:3;41m\x1bP$qm\x1b\\"),
+        "\x1bP1$r0;1;4:3;38:2::1:2:3;41m\x1b\\"
+    );
+    assert_eq!(ask(&mut t, "\x1b[2;4r\x1bP$qr\x1b\\"), "\x1bP1$r2;4r\x1b\\");
+    assert_eq!(ask(&mut t, "\x1b[5 q\x1bP$q q\x1b\\"), "\x1bP1$r5 q\x1b\\");
+    assert_eq!(ask(&mut t, "\x1bP$qz\x1b\\"), "\x1bP0$r\x1b\\");
+    assert_eq!(ask(&mut t, "\x1bP+q544e\x1b\\"), "\x1bP0+r\x1b\\");
+}
+
+#[test]
+fn cursor_style() {
+    let mut t = term(10, 3);
+    t.feed(b"\x1b[3 q");
+    assert_eq!(
+        (t.cursor().shape, t.cursor().blinking),
+        (CursorShape::Underline, true)
+    );
+    t.feed(b"\x1b[6 q");
+    assert_eq!(
+        (t.cursor().shape, t.cursor().blinking),
+        (CursorShape::Bar, false)
+    );
+    t.feed(b"\x1b[0 q");
+    assert_eq!(
+        (t.cursor().shape, t.cursor().blinking),
+        (CursorShape::Block, false)
+    );
+    t.feed(b"\x1b[?25l");
+    assert!(!t.cursor().visible);
+}
+
+#[test]
+fn kitty_keyboard_flags() {
+    let mut t = term(10, 3);
+    assert_eq!(ask(&mut t, "\x1b[?u"), "\x1b[?0u");
+    assert_eq!(ask(&mut t, "\x1b[>1u\x1b[>3u\x1b[?u"), "\x1b[?3u");
+    assert_eq!(ask(&mut t, "\x1b[=8;2u\x1b[?u"), "\x1b[?11u");
+    assert_eq!(ask(&mut t, "\x1b[<u\x1b[?u"), "\x1b[?1u");
+    assert_eq!(t.input_modes().kitty_flags, 1);
+}
+
+#[test]
+fn titles_and_title_stack() {
+    let mut t = term(10, 3);
+    t.feed(b"\x1b]0;one\x07\x1b]2;two\x1b\\\x1b]2;two\x07");
+    assert_eq!(t.title(), "two");
+    let events: Vec<_> = t.drain_events().collect();
+    assert_eq!(
+        events,
+        [Event::Title("one".into()), Event::Title("two".into())]
+    );
+    t.feed(b"\x1b[22t\x1b]2;three\x07\x1b[23t");
+    assert_eq!(t.title(), "two");
+    t.feed("\x1b]2;a;b \u{2713}\x07".as_bytes());
+    assert_eq!(t.title(), "a;b \u{2713}");
+}
+
+#[test]
+fn working_directory() {
+    let mut t = term(10, 3);
+    t.feed(b"\x1b]7;file://host/home/me/my%20dir\x07");
+    assert_eq!(
+        t.drain_events().collect::<Vec<_>>(),
+        [Event::Cwd("/home/me/my dir".into())]
+    );
+}
+
+#[test]
+fn clipboard() {
+    let mut t = term(10, 3);
+    t.feed(b"\x1b]52;c;aGVsbG8=\x07\x1b]52;;?\x07\x1b]52;p;!!\x07");
+    assert_eq!(
+        t.drain_events().collect::<Vec<_>>(),
+        [
+            Event::ClipboardStore {
+                selection: b'c',
+                data: b"hello".to_vec()
+            },
+            Event::ClipboardLoad { selection: b'c' }
+        ]
+    );
+    let mut out = Vec::new();
+    termy_engine::encode_clipboard_reply(b'c', b"hi", &mut out);
+    assert_eq!(out, b"\x1b]52;c;aGk=\x1b\\");
+}
+
+#[test]
+fn palette_set_query_reset() {
+    let mut t = term(10, 3);
+    t.feed(b"\x1b]4;1;rgb:12/34/56;2;#abcdef\x07");
+    assert_eq!(t.palette().colors[1], Rgb::new(0x12, 0x34, 0x56));
+    assert_eq!(t.palette().colors[2], Rgb::new(0xab, 0xcd, 0xef));
+    assert_eq!(
+        ask(&mut t, "\x1b]4;1;?\x07"),
+        "\x1b]4;1;rgb:1212/3434/5656\x07"
+    );
+    assert_eq!(
+        ask(&mut t, "\x1b]4;1;?\x1b\\"),
+        "\x1b]4;1;rgb:1212/3434/5656\x1b\\"
+    );
+    t.feed(b"\x1b]104;1\x07");
+    assert_eq!(
+        t.palette().colors[1],
+        termy_engine::Palette::default().colors[1]
+    );
+    assert_eq!(t.palette().colors[2], Rgb::new(0xab, 0xcd, 0xef));
+    t.feed(b"\x1b]104\x07");
+    assert_eq!(t.palette(), &termy_engine::Palette::default());
+}
+
+#[test]
+fn dynamic_colors() {
+    let mut t = term(10, 3);
+    t.feed(b"\x1b]10;#102030\x07\x1b]11;rgb:ff/ff/ff\x07\x1b]12;#00ff00\x07");
+    let p = t.palette();
+    assert_eq!(
+        (p.foreground, p.background, p.cursor),
+        (
+            Rgb::new(16, 32, 48),
+            Rgb::new(255, 255, 255),
+            Some(Rgb::new(0, 255, 0))
+        )
+    );
+    assert_eq!(
+        ask(&mut t, "\x1b]11;?\x07"),
+        "\x1b]11;rgb:ffff/ffff/ffff\x07"
+    );
+    assert_eq!(
+        ask(&mut t, "\x1b]10;?;?\x07"),
+        "\x1b]10;rgb:1010/2020/3030\x07\x1b]11;rgb:ffff/ffff/ffff\x07"
+    );
+    t.feed(b"\x1b]110\x07\x1b]111\x07\x1b]112\x07");
+    assert_eq!(t.palette(), &termy_engine::Palette::default());
+}
+
+#[test]
+fn hyperlink_ids() {
+    let t = run(
+        10,
+        1,
+        "\x1b]8;id=a;http://x\x07ab\x1b]8;;\x07\x1b]8;id=a;http://x\x07c",
+    );
+    let (a, c) = (cell(&t, 0, 0), cell(&t, 2, 0));
+    assert_eq!(a.style(), c.style());
+    assert_eq!(t.hyperlink(&a).unwrap().id(), Some("a"));
+}
+
+#[test]
+fn vt52_mode() {
+    let mut t = term(10, 5);
+    t.feed(b"\x1b[?2l\x1bY%%X\x1bA\x1bDY\x1bHZ\x1bZ");
+    assert_eq!(t.text(), "Z\n\n\n     Y\n     X");
+    assert_eq!(reply(&mut t), "\x1b/Z");
+    t.feed(b"\x1bJ\x1b<\x1b[1;1H\x1b[K");
+    assert_eq!(
+        t.text(),
+        "",
+        "ESC J erased below the cursor; ESC < returned to ANSI mode"
+    );
+}

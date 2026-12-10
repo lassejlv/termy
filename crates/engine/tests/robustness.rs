@@ -1,0 +1,256 @@
+//! Arbitrary input never panics and keeps the screen model consistent.
+
+mod common;
+
+#[path = "common/streams.rs"]
+mod streams;
+
+use common::*;
+use streams::Rng;
+use termy_engine::{CellFlags, Terminal};
+
+fn check_invariants(t: &Terminal) {
+    let c = t.cursor();
+    assert!(
+        c.x < t.cols() && c.y < t.rows(),
+        "cursor {c:?} outside {}x{}",
+        t.cols(),
+        t.rows()
+    );
+    assert!(t.display_offset() <= t.history_len());
+    for y in 0..t.rows() {
+        let row = t.viewport_row(y);
+        assert_eq!(row.cols(), t.cols());
+        let cells = row.cells();
+        assert!(cells.len() <= t.cols() as usize);
+        for (x, cell) in cells.iter().enumerate() {
+            let flags = cell.flags();
+            if flags.contains(CellFlags::WIDE) {
+                let next = row.cell(x as u16 + 1);
+                assert!(
+                    next.flags().contains(CellFlags::WIDE_SPACER),
+                    "wide cell without spacer at {x},{y}"
+                );
+            }
+            if flags.contains(CellFlags::WIDE_SPACER) {
+                assert!(
+                    x > 0 && cells[x - 1].flags().contains(CellFlags::WIDE),
+                    "orphan spacer at {x},{y}"
+                );
+            }
+            if flags.contains(CellFlags::GRAPHEME) {
+                assert!(t.grapheme(cell).is_some_and(|g| !g.is_empty()));
+            }
+            let _ = t.style(cell.style());
+            let _ = t.hyperlink(cell);
+        }
+    }
+    let _ = t.text();
+}
+
+/// Bytes drawn mostly from control-sequence building blocks.
+fn noise(rng: &mut Rng, len: usize) -> Vec<u8> {
+    const PIECES: &[&[u8]] = &[
+        b"\x1b[",
+        b"\x1b]",
+        b"\x1bP",
+        b"\x1b",
+        b"\x1b(0",
+        b"\x1b#8",
+        b"\x1b7",
+        b"\x1b8",
+        b"\x1bM",
+        b"\x1bD",
+        b"\x1bc",
+        b";",
+        b":",
+        b"?",
+        b">",
+        b"$",
+        b" ",
+        b"\"",
+        b"!",
+        b"0",
+        b"1",
+        b"2",
+        b"4",
+        b"7",
+        b"9",
+        b"38",
+        b"48",
+        b"69",
+        b"1049",
+        b"2004",
+        b"m",
+        b"H",
+        b"J",
+        b"K",
+        b"L",
+        b"M",
+        b"P",
+        b"@",
+        b"X",
+        b"r",
+        b"s",
+        b"h",
+        b"l",
+        b"q",
+        b"u",
+        b"t",
+        b"b",
+        b"\x07",
+        b"\x08",
+        b"\t",
+        b"\r",
+        b"\n",
+        b"\x0e",
+        b"\x0f",
+        b"\x18",
+        b"\x1b\\",
+        "中".as_bytes(),
+        "e\u{301}".as_bytes(),
+        "👨‍👩‍👧".as_bytes(),
+        "❤\u{fe0f}".as_bytes(),
+        "\u{1f1e9}".as_bytes(),
+        b"\xff",
+        b"\xe4\xb8",
+        b"abc",
+        b"xyz ",
+        b"8;;http://x",
+        b"52;c;aGk=",
+        b"4;1;?",
+        b"\x1b[?2l",
+        b"\x1bY",
+        b"\x1b<",
+    ];
+    let mut out = Vec::with_capacity(len + 16);
+    while out.len() < len {
+        if rng.below(8) == 0 {
+            out.push(rng.next() as u8);
+        } else {
+            out.extend_from_slice(PIECES[rng.below(PIECES.len() as u64) as usize]);
+        }
+    }
+    out
+}
+
+/// Rounds of random input; raise with `TERMY_FUZZ_ROUNDS` for longer local runs.
+fn rounds() -> u64 {
+    std::env::var("TERMY_FUZZ_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300)
+}
+
+#[test]
+fn random_input_keeps_invariants() {
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d ^ rounds());
+    for _ in 0..rounds() {
+        let cols = 1 + rng.below(30) as u16;
+        let rows = 1 + rng.below(12) as u16;
+        let mut t = term(cols, rows);
+        for _ in 0..8 {
+            let len = rng.below(600) as usize;
+            let input = noise(&mut rng, len);
+            t.feed(&input);
+            check_invariants(&t);
+            match rng.below(6) {
+                0 => t.resize(1 + rng.below(30) as u16, 1 + rng.below(12) as u16),
+                1 => t.scroll_display(rng.below(20) as isize - 10),
+                _ => {}
+            }
+            check_invariants(&t);
+            let _ = t.take_output();
+            let _ = t.drain_events().count();
+        }
+    }
+}
+
+#[test]
+fn uniform_random_bytes_never_panic() {
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut t = term(40, 10);
+    for _ in 0..200 {
+        let input: Vec<u8> = (0..rng.below(4096)).map(|_| rng.next() as u8).collect();
+        t.feed(&input);
+        check_invariants(&t);
+    }
+}
+
+#[test]
+fn realistic_streams_replay_cleanly() {
+    let streams = [
+        streams::ascii(200_000, 1),
+        streams::sgr_heavy(200_000, 2),
+        streams::unicode(200_000, 3),
+        streams::cursor_heavy(200_000, 4, 80, 24),
+    ];
+    for stream in &streams {
+        let mut t = term(80, 24);
+        for chunk in stream.chunks(4093) {
+            t.feed(chunk);
+        }
+        check_invariants(&t);
+        for (cols, rows) in [(33, 10), (120, 40), (7, 3), (80, 24)] {
+            t.resize(cols, rows);
+            check_invariants(&t);
+        }
+        t.scroll_display(50);
+        check_invariants(&t);
+    }
+}
+
+#[test]
+fn reflow_round_trip_preserves_text() {
+    let stream = streams::unicode(20_000, 7);
+    let mut t = Terminal::new(termy_engine::TerminalOptions {
+        cols: 50,
+        rows: 10,
+        scrollback_lines: 10_000,
+        ..Default::default()
+    });
+    t.feed(&stream);
+    let before = full_text(&mut t);
+    for cols in [13, 7, 31, 80, 50] {
+        t.resize(cols, 10);
+        check_invariants(&t);
+    }
+    assert_eq!(full_text(&mut t), before);
+    assert!(t.history_len() > 0);
+}
+
+/// All history plus the screen with soft wraps joined.
+fn full_text(t: &mut Terminal) -> String {
+    let n = t.history_len();
+    t.scroll_display(n as isize);
+    let mut out = String::new();
+    let mut y = 0;
+    loop {
+        let row = t.viewport_row(y);
+        for cell in row.cells() {
+            if cell
+                .flags()
+                .intersects(CellFlags::WIDE_SPACER.union(CellFlags::WRAP_SPACER))
+            {
+                continue;
+            }
+            match t.grapheme(cell) {
+                Some(g) => out.push_str(g),
+                None => out.push(cell.char().unwrap_or(' ')),
+            }
+        }
+        if !row.wrapped() {
+            let trimmed = out.trim_end_matches(' ').len();
+            out.truncate(trimmed);
+            out.push('\n');
+        }
+        if y + 1 < t.rows() {
+            y += 1;
+        } else if t.display_offset() > 0 {
+            t.scroll_display(-1);
+        } else {
+            break;
+        }
+    }
+    out.trim_end_matches('\n').to_owned()
+}
