@@ -167,7 +167,13 @@ export function SiteFooter() {
           </a>
         </nav>
       </div>
-      <p className="pt-5 text-[13px] leading-[18px] text-muted">MIT licensed. Built in Rust.</p>
+      <p className="pt-5 text-[13px] leading-[18px] text-muted">
+        MIT licensed. Built in Rust. Analytics by{' '}
+        <a href="https://kobbe.io" target="_blank" rel="noopener" className="transition-colors hover:text-text">
+          Kobbe
+        </a>
+        .
+      </p>
     </footer>
   );
 }
