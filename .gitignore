@@ -1,0 +1,4 @@
+/target
+/out
+*.png
+!/assets/**/*.png

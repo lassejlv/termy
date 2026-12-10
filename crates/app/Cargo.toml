@@ -1,0 +1,13 @@
+[package]
+name = "termy"
+description = "Termy desktop app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+termy-engine.workspace = true
+
+[lints]
+workspace = true

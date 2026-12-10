@@ -1,0 +1,194 @@
+# Architecture
+
+Termy is a headless terminal engine with two front ends: a C ABI (`termy-ffi`) and a Rune desktop app (`termy`). The engine knows nothing about windows, fonts or GPUs; it turns bytes from a PTY into a screen model and turns input events into bytes for the PTY.
+
+```
+ keys/mouse ──► input::encode ──► Pty ──► child process (shell)
+                                   │
+                         bytes     ▼
+                  Parser ──► Terminal (Perform impl) ──► Screen + Scrollback
+                                   │                          │
+                       replies (DA/DSR) back to Pty           ▼
+                                   │                 renderer reads rows + damage
+                                 events (title, bell, clipboard, cwd)
+```
+
+## Goals
+
+- Throughput: plain ASCII output parses and lands on the grid at ≥ 1 GB/s; mixed real-world output (SGR-heavy, UTF-8) ≥ 300 MB/s. Benchmarks in `crates/engine/benches`.
+- Memory: a cell is **8 bytes**. A 200×50 screen with 10 000 lines of scrollback stays under ~20 MB. Scrollback limit is configurable.
+- CPU: no work without input. Damage tracking per row so renderers redraw only what changed.
+- Zero external dependencies in `termy-engine` and `termy-ffi`.
+
+## `termy-engine` modules
+
+Everything public is re-exported from `lib.rs`. Unix (Linux, macOS) first; Windows (ConPTY) later behind `cfg(windows)`.
+
+| Module | Owns | Owner |
+| --- | --- | --- |
+| `parser` | VT500-series state machine (Paul Williams' DEC parser), UTF-8 decoding, `Perform` trait, `Params` | core |
+| `cell`, `style` | `Cell` (8 bytes), `Style`, `Color`, `StyleId`, style interning table | core |
+| `grid` | `Screen` rows storage, scrollback ring, scroll regions, resize (reflow) | core |
+| `terminal` | `Terminal`: implements `Perform`; cursor, modes, SGR, tabs, charsets, alt screen, OSC, DSR/DA replies, events, damage | core |
+| `width` | Unicode East Asian width / zero-width tables generated into const arrays; `char_width(u32) -> u8` | core |
+| `pty` | `Pty`: spawn a child on a pseudo-terminal, read/write/resize/wait/kill; raw syscalls declared in `pty/sys.rs` (no libc crate) | io |
+| `input` | Key, mouse, paste and focus encoding (legacy xterm + kitty keyboard protocol) given `InputModes` | io |
+| `config` | `Config` + a small TOML-subset parser in `config/toml.rs` | io |
+| `session` | `Session`: Pty + Terminal + one IO thread, wake callback, thread-safe access | io |
+
+### parser
+
+```rust
+pub trait Perform {
+    fn print(&mut self, c: char);
+    fn print_ascii(&mut self, bytes: &[u8]) { for &b in bytes { self.print(b as char) } } // fast path, printable 0x20..=0x7e run
+    fn execute(&mut self, byte: u8);                                   // C0/C1 controls
+    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: u8);
+    fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8);
+    fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool);
+    fn hook(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: u8) {}
+    fn put(&mut self, byte: u8) {}
+    fn unhook(&mut self) {}
+}
+pub struct Parser { .. }               // fixed-size param storage, bounded OSC buffer reused across sequences
+impl Parser {
+    pub fn new() -> Self;
+    pub fn advance<P: Perform>(&mut self, performer: &mut P, bytes: &[u8]);
+}
+```
+
+The ground state scans for the next byte that is not printable ASCII and hands the whole run to `print_ascii` (word-at-a-time or SIMD-friendly scan). Sequences split across `advance` calls must behave identically to unsplit input. Params support colon sub-parameters (SGR 38:2::r:g:b, 4:3 curly underline).
+
+### cell, style
+
+```rust
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct Cell { content: u32, style: StyleId, flags: u16 }   // 8 bytes, asserted at compile time
+// content: Unicode scalar, or 0 for empty, or a grapheme-cluster id when flags has GRAPHEME
+// flags: WIDE, WIDE_SPACER, GRAPHEME, WRAPPED (on last cell of a soft-wrapped row), HYPERLINK, PROTECTED
+pub struct StyleId(pub u16);            // 0 = default style
+pub struct Style { pub fg: Color, pub bg: Color, pub underline_color: Color, pub attrs: Attrs } // Attrs: bold, faint, italic, underline kind, blink, inverse, invisible, strike, overline
+pub enum Color { Default, Indexed(u8), Rgb(u8, u8, u8) }
+```
+
+Styles are interned in a per-terminal table (hash → id, reference counts or periodic compaction) so cells stay 8 bytes. Grapheme clusters (combining marks, ZWJ emoji) and hyperlinks live in side tables keyed by id.
+
+### grid
+
+Rows are fixed-width slices into contiguous storage. Scrollback is a ring buffer of rows; scrolling the full screen is O(1) row-pointer rotation, never a cell copy. Rows track whether they are soft-wrapped so resize can reflow. Scrollback has a line limit from config.
+
+### terminal
+
+```rust
+pub struct Terminal { .. }
+pub struct TerminalOptions { pub cols: u16, pub rows: u16, pub scrollback_lines: usize }
+impl Terminal {
+    pub fn new(opts: TerminalOptions) -> Self;
+    pub fn feed(&mut self, bytes: &[u8]);                // parse + apply
+    pub fn resize(&mut self, cols: u16, rows: u16);      // reflows primary screen
+    pub fn cols(&self) -> u16; pub fn rows(&self) -> u16;
+    pub fn cursor(&self) -> CursorState;                  // x, y, visible, shape (block/underline/bar), blinking
+    pub fn input_modes(&self) -> InputModes;              // for input::encode_*
+    pub fn take_output(&mut self) -> Option<Vec<u8>>;     // replies to write back to the pty (DA, DSR, OSC queries)
+    pub fn drain_events(&mut self) -> impl Iterator<Item = Event> + '_; // Title(String), Bell, Clipboard(..), Cwd(String), ...
+    pub fn title(&self) -> &str;
+    // Rendering
+    pub fn viewport_row(&self, y: u16) -> RowView<'_>;   // honours display scroll offset
+    pub fn style(&self, id: StyleId) -> &Style;
+    pub fn grapheme(&self, cell: &Cell) -> &str;         // for GRAPHEME cells
+    pub fn palette(&self) -> &Palette;                     // 256 colors + fg/bg/cursor, OSC 4/10/11/12 mutable
+    pub fn damage(&self) -> &Damage;                       // dirty rows bitset + "all dirty"
+    pub fn clear_damage(&mut self);
+    pub fn scroll_display(&mut self, delta: isize);       // scrollback viewing, positive = up into history
+    pub fn display_offset(&self) -> usize;
+    pub fn history_len(&self) -> usize;
+    pub fn text(&self) -> String;                          // visible screen as text, for tests
+}
+```
+
+Coverage target: everything `vttest` main menus 1–2, 5–8 exercise; xterm SGR incl. 256/truecolor and colon forms; DECSTBM/DECSLRM; insert/delete line/char; erase variants; tab stops; DECSC/DECRC; alt screen 47/1047/1049; origin mode; autowrap with pending-wrap; charsets (DEC special graphics); bracketed paste 2004; mouse modes 1000/1002/1003/1006; focus 1004; synchronized output 2026; cursor style DECSCUSR; OSC 0/2 title, 4/10/11/12/104 colors, 7 cwd, 8 hyperlinks, 52 clipboard; DA1/DA2/DSR/DECRQM replies; kitty keyboard protocol flags (CSI > u, < u, = u, ? u).
+
+### input
+
+```rust
+#[derive(Clone, Copy, Default)]
+pub struct InputModes { pub app_cursor: bool, pub app_keypad: bool, pub bracketed_paste: bool, pub focus_events: bool,
+    pub mouse: MouseMode, pub mouse_encoding: MouseEncoding, pub kitty_flags: u8, pub alt_screen: bool }
+pub fn encode_key(ev: &KeyEvent, modes: &InputModes, out: &mut Vec<u8>);
+pub fn encode_mouse(ev: &MouseEvent, modes: &InputModes, out: &mut Vec<u8>) -> bool;
+pub fn encode_paste(text: &str, modes: &InputModes, out: &mut Vec<u8>);
+pub fn encode_focus(focused: bool, modes: &InputModes, out: &mut Vec<u8>);
+```
+
+`KeyEvent` uses a platform-neutral `Key` enum (Char, Enter, Tab, Backspace, Escape, arrows, Home/End/PageUp/PageDown, Insert/Delete, F1–F24, keypad keys), `Mods` bitflags (shift, alt, ctrl, super), press/repeat/release, and the text the key produced.
+
+### pty
+
+```rust
+pub struct PtyOptions { pub program: Option<String>, pub args: Vec<String>, pub env: Vec<(String, String)>, pub cwd: Option<PathBuf>, pub cols: u16, pub rows: u16 }
+pub struct Pty { .. }   // owns master fd + child pid; Drop closes fd and reaps/kills child
+impl Pty {
+    pub fn spawn(opts: &PtyOptions) -> io::Result<Pty>;   // default program = $SHELL or passwd shell, login shell; TERM=xterm-256color, COLORTERM=truecolor
+    pub fn read(&self, buf: &mut [u8]) -> io::Result<usize>;
+    pub fn write(&self, bytes: &[u8]) -> io::Result<usize>;
+    pub fn resize(&self, cols: u16, rows: u16, px_w: u16, px_h: u16) -> io::Result<()>;
+    pub fn try_wait(&self) -> io::Result<Option<i32>>;
+    pub fn kill(&self) -> io::Result<()>;
+    pub fn raw_fd(&self) -> i32;
+}
+```
+
+### config
+
+TOML file at `$XDG_CONFIG_HOME/termy/config.toml` (fallback `~/.config/termy/config.toml`; macOS also `~/Library/Application Support/termy/config.toml`). Missing file → defaults. Unknown keys → warnings, not errors. Parse errors report line and column.
+
+```toml
+[font]
+family = "JetBrains Mono"
+size = 14.0
+line_height = 1.2
+
+[window]
+padding = { x = 12, y = 10 }
+opacity = 1.0
+
+[cursor]
+style = "block"   # block | bar | underline
+blink = true
+
+[scrollback]
+lines = 10000
+
+[shell]
+program = "/bin/zsh"
+args = ["-l"]
+
+[theme]
+foreground = "#c0caf5"
+background = "#1a1b26"
+cursor = "#c0caf5"
+selection = "#33467c"
+palette = ["#15161e", "#f7768e", ...]   # 16 entries
+```
+
+```rust
+pub struct Config { pub font: FontConfig, pub window: WindowConfig, pub cursor: CursorConfig, pub scrollback: ScrollbackConfig, pub shell: ShellConfig, pub theme: Theme }
+impl Config {
+    pub fn load() -> (Config, Vec<ConfigWarning>);          // default path
+    pub fn from_path(path: &Path) -> Result<(Config, Vec<ConfigWarning>), ConfigError>;
+    pub fn from_toml_str(src: &str) -> Result<(Config, Vec<ConfigWarning>), ConfigError>;
+    pub fn default_path() -> Option<PathBuf>;
+}
+```
+
+### session
+
+`Session::spawn(config_or_opts, wake: impl Fn() + Send + 'static)` starts the child and one IO thread. The IO thread blocks in `read`, feeds the `Terminal` under a `Mutex` in large chunks (up to 64 KiB per lock), writes replies back, and calls `wake` at most once per frame's worth of output (coalesced). `Session::with_terminal(|t| ..)`, `write`, `resize`, `is_alive`. No busy loops.
+
+## `termy-ffi`
+
+C ABI over the engine, hand-written header `crates/ffi/include/termy.h`. Opaque pointers, explicit create/free, no Rust types across the boundary, all functions `termy_*`. Covers terminal (feed, resize, rows/cells iteration, styles, cursor, damage, events), session, input encoding and config. A C test (`crates/ffi/tests/c`) compiles against the header and links the staticlib.
+
+## `termy` app
+
+Rune desktop app. One window, one terminal surface: glyph grid rendering with a glyph atlas, cursor, selection and copy, paste, scrollback scrolling, resize, config (font, size, padding, theme) loaded at startup. Redraw only on wake or input. Core `rune` with hand-built UI (no rune-kit): the app is a terminal surface, not a forms UI.

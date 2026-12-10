@@ -1,0 +1,17 @@
+[package]
+name = "termy-ffi"
+description = "C ABI over termy-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "termy"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+termy-engine.workspace = true
+
+[lints]
+workspace = true
