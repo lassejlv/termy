@@ -1,0 +1,40 @@
+# Termy configuration.
+#
+# Location: $XDG_CONFIG_HOME/termy/config.toml, falling back to ~/.config/termy/config.toml
+# (macOS also reads ~/Library/Application Support/termy/config.toml when only that exists).
+# Every key is optional; the values below are the defaults. Unknown keys and invalid values
+# are reported as warnings and fall back to the default; syntax errors report line:column.
+
+[font]
+family = "JetBrains Mono"   # any installed font family
+size = 14.0                 # points, 1 to 200
+line_height = 1.2           # multiple of the font's line height, 0.5 to 3
+
+[window]
+padding = { x = 12, y = 10 }   # pixels between the window edge and the grid, 0 to 1000
+opacity = 1.0                  # 0 (transparent) to 1 (opaque)
+
+[cursor]
+style = "block"   # "block", "bar" or "underline"
+blink = true
+
+[scrollback]
+lines = 10000   # lines of history, 0 to 100000
+
+[shell]
+# program = "/bin/zsh"   # default: $SHELL, else your passwd shell, else /bin/sh, as a login shell
+args = []                # extra arguments for the program
+env = {}                 # extra environment, e.g. { EDITOR = "nvim" }; TERM, COLORTERM and TERMY are always set
+
+# Colors are "#rrggbb". The default theme is Tokyo Night.
+[theme]
+foreground = "#c0caf5"
+background = "#1a1b26"
+cursor = "#c0caf5"
+selection = "#33467c"
+palette = [
+  # black      red        green      yellow     blue       magenta    cyan       white
+  "#15161e", "#f7768e", "#9ece6a", "#e0af68", "#7aa2f7", "#bb9af7", "#7dcfff", "#a9b1d6",
+  # bright variants
+  "#414868", "#ff899d", "#9fe044", "#faba4a", "#8db0ff", "#c7a9ff", "#a4daff", "#c0caf5",
+]

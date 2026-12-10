@@ -190,13 +190,21 @@ palette = ["#15161e", "#f7768e", ...]   # 16 entries
 
 ```rust
 pub struct Config { pub font: FontConfig, pub window: WindowConfig, pub cursor: CursorConfig, pub scrollback: ScrollbackConfig, pub shell: ShellConfig, pub theme: Theme }
+// FontConfig { family: String, size: f32, line_height: f32 }   WindowConfig { padding: Padding { x: u16, y: u16 }, opacity: f32 }
+// CursorConfig { style: CursorStyle (Block | Bar | Underline), blink: bool }   ScrollbackConfig { lines: usize }  (≤ MAX_SCROLLBACK = 100 000)
+// ShellConfig { program: Option<String>, args: Vec<String>, env: Vec<(String, String)> }
+// Theme { foreground, background, cursor, selection: Rgb, palette: [Rgb; 16] }   Rgb { r, g, b }; default theme Tokyo Night
 impl Config {
-    pub fn load() -> (Config, Vec<ConfigWarning>);          // default path
+    pub fn load() -> (Config, Vec<ConfigWarning>);          // default path; unreadable/invalid file = defaults + warning
     pub fn from_path(path: &Path) -> Result<(Config, Vec<ConfigWarning>), ConfigError>;
     pub fn from_toml_str(src: &str) -> Result<(Config, Vec<ConfigWarning>), ConfigError>;
     pub fn default_path() -> Option<PathBuf>;
 }
+pub struct ConfigWarning { pub pos: Option<Pos>, pub message: String }   // Display: "line:col: message"
+pub enum ConfigError { Io(io::Error), Parse(ParseError) }                 // ParseError { pos: Pos, message }
 ```
+
+`config.example.toml` at the repository root documents every key with its default; a test keeps it in sync with `Config::default()`. The TOML subset (`config/toml.rs`) supports comments, bare/quoted/dotted keys, `[tables]`, basic and literal strings with escapes, integers (dec/hex/oct/bin, `_` separators), floats (incl. `inf`/`nan`), booleans, multi-line arrays and inline tables; multi-line strings, dates and `[[arrays of tables]]` are rejected with an error.
 
 ### session
 
