@@ -295,3 +295,40 @@ fn spawn_clamps_the_size_and_the_pty_follows_the_grid() {
     let text = wait_for_exit(&session, &wakes);
     assert!(text.contains(&format!("3 {max}")), "{text}");
 }
+
+#[test]
+fn clipboard_read_answered_through_with_terminal_reaches_the_child() {
+    let script = "stty raw -echo; printf '\\033]52;c;?\\007'; r=$(dd bs=1 count=12 2>/dev/null); stty sane; printf '%s' \"$r\" | od -An -c";
+    let opts = SessionOptions {
+        pty: PtyOptions {
+            program: Some("/bin/sh".into()),
+            args: vec!["-c".into(), script.into()],
+            ..PtyOptions::default()
+        },
+        terminal: TerminalOptions {
+            clipboard: crate::ClipboardPolicy {
+                read: crate::ClipboardRead::Ask,
+                write: true,
+            },
+            ..TerminalOptions::default()
+        },
+    };
+    let (tx, wakes) = mpsc::channel();
+    let session = Session::spawn(opts, move || {
+        let _ = tx.send(());
+    })
+    .unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    while session
+        .with_terminal(|t| t.pending_clipboard_read())
+        .is_none()
+    {
+        assert!(
+            wakes.recv_timeout(deadline - Instant::now()).is_ok(),
+            "no read request"
+        );
+    }
+    assert!(session.with_terminal(|t| t.answer_clipboard_read(Some(b"hi"))));
+    let text = wait_for_exit(&session, &wakes);
+    assert!(text.contains("a   G   k   ="), "{text}");
+}

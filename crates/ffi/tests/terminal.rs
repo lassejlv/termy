@@ -589,3 +589,83 @@ fn sizes_past_4096_are_refused() {
         termy_terminal_free(t);
     }
 }
+
+#[test]
+fn clipboard_policy_and_read_requests() {
+    let t = new(10, 3);
+    unsafe {
+        let mut policy = TermyClipboardPolicy {
+            read: 99,
+            write: false,
+        };
+        assert_eq!(termy_terminal_clipboard_policy(t, &mut policy), TERMY_OK);
+        assert_eq!(
+            (policy.read, policy.write),
+            (TERMY_CLIPBOARD_READ_ALLOW, true)
+        );
+        let bad = TermyClipboardPolicy {
+            read: 7,
+            write: true,
+        };
+        assert_eq!(
+            termy_terminal_set_clipboard_policy(t, &bad),
+            TERMY_ERR_INVALID
+        );
+        let ask = TermyClipboardPolicy {
+            read: TERMY_CLIPBOARD_READ_ASK,
+            write: false,
+        };
+        assert_eq!(termy_terminal_set_clipboard_policy(t, &ask), TERMY_OK);
+        let mut selection = 0;
+        assert!(!termy_terminal_pending_clipboard_read(t, &mut selection));
+        assert_eq!(
+            termy_terminal_answer_clipboard_read(t, false, null(), 0),
+            TERMY_ERR_NOT_FOUND
+        );
+
+        feed(t, b"\x1b]52;c;aGk=\x07\x1b]52;p;?\x07");
+        let mut ev = TermyEvent {
+            kind: 0,
+            selection: 0,
+            cols: 0,
+            rows: 0,
+            data: null(),
+            len: 0,
+        };
+        assert!(termy_terminal_next_event(t, &mut ev));
+        assert_eq!(
+            (ev.kind, ev.selection),
+            (TERMY_EVENT_CLIPBOARD_READ_REQUEST, b'p')
+        );
+        assert!(
+            !termy_terminal_next_event(t, &mut ev),
+            "the write was denied"
+        );
+        assert!(termy_terminal_pending_clipboard_read(t, &mut selection));
+        assert_eq!(selection, b'p');
+        assert!(termy_terminal_pending_clipboard_read(t, null_mut()));
+        let data = b"hi";
+        assert_eq!(
+            termy_terminal_answer_clipboard_read(t, true, data.as_ptr(), data.len()),
+            TERMY_OK
+        );
+        assert!(!termy_terminal_pending_clipboard_read(t, &mut selection));
+        let mut buf = [0u8; 64];
+        let mut len = 0;
+        assert_eq!(
+            termy_terminal_read_output(t, buf.as_mut_ptr(), buf.len(), &mut len),
+            TERMY_OK
+        );
+        assert_eq!(&buf[..len], b"\x1b]52;p;aGk=\x1b\\");
+        termy_terminal_free(t);
+
+        let mut config = null_mut();
+        assert_eq!(termy_config_new_default(&mut config), TERMY_OK);
+        assert_eq!(termy_config_clipboard(config, &mut policy), TERMY_OK);
+        assert_eq!(
+            (policy.read, policy.write),
+            (TERMY_CLIPBOARD_READ_ASK, true)
+        );
+        termy_config_free(config);
+    }
+}

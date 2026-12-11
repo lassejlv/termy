@@ -166,7 +166,17 @@ impl Terminal {
     pub fn text(&self) -> String;                          // visible screen as text, for tests
 }
 pub fn encode_clipboard_reply(selection: u8, data: &[u8], out: &mut Vec<u8>); // answer to Event::ClipboardLoad
+// OSC 52 policy (TerminalOptions::clipboard; Config [clipboard] read = "ask" by default):
+pub struct ClipboardPolicy { pub read: ClipboardRead /* Allow | Ask | Deny */, pub write: bool }
+impl Terminal {
+    pub fn set_clipboard_policy(&mut self, policy: ClipboardPolicy);  // leaving Ask refuses a waiting read
+    pub fn clipboard_policy(&self) -> ClipboardPolicy;
+    pub fn pending_clipboard_read(&self) -> Option<u8>;              // selection of the read waiting under Ask
+    pub fn answer_clipboard_read(&mut self, data: Option<&[u8]>) -> bool; // Some: reply via take_output; None: refuse
+}
 ```
+
+OSC 52 (`terminal/clipboard.rs`): writes become `Event::ClipboardStore` unless `write` is false. A read becomes, by policy: `Event::ClipboardLoad` (Allow: the embedder answers at once with `encode_clipboard_reply`); a pending request plus `Event::ClipboardReadRequest` (Ask: the newest request waits until `answer_clipboard_read`); or nothing (Deny). Raw `Terminal`s default to Allow, which keeps the decision with the embedder; `Config::terminal_options` passes the config's policy (Ask, write allowed). `Session::with_terminal` writes any reply the closure caused (such as an answer) to the child.
 
 Shell integration: OSC 133 A/B/C/D set flag bits on the cursor row (the exit status of D lives in the row's metadata too: 6 bytes per row with the line size); marks move with their rows through scrolling and reflow, and a plain erase of whole rows (ED) drops them. `last_command` reads the newest OUTPUT mark: output runs to the DONE row (included when D came mid-line), or through the cursor row while the command runs. OSC 9 (except ConEmu's numbered OSC 9 commands) and OSC 777;notify become `Event::Notification`, title and body capped at 4 KiB.
 
@@ -389,7 +399,7 @@ C ABI over the engine in the spirit of libghostty: a native front end (Swift/App
 | Module | Owns |
 | --- | --- |
 | `abi` | `termy_result_t` codes, per-thread `termy_last_error_message`, the panic guard, null/slice/UTF-8 checks, caller-buffer copy |
-| `terminal` | `termy_terminal_t`: new/free, feed, resize, cursor, title, replies (`read_output`), events (`next_event`), modes, text, scrollback |
+| `terminal` | `termy_terminal_t`: new/free, feed, resize, cursor, title, replies (`read_output`), events (`next_event`), modes, text, scrollback, OSC 52 policy (`clipboard_policy`, `set_clipboard_policy`, `pending_clipboard_read`, `answer_clipboard_read`; `termy_config_clipboard`) |
 | `render` | packed rows, styles, graphemes, hyperlinks, style runs, damage |
 | `selection` | `termy_selection_*` on the terminal handle: start/update/clear, mode, range, `contains`, text, word separators; `termy_terminal_viewport_line` |
 | `palette` | `termy_rgb_t`, `termy_palette_t` get/set |

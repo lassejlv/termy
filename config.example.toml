@@ -36,6 +36,11 @@ integration = "auto"     # "auto": bash, zsh and fish send prompt/command marks 
 integration_cwd = true   # the shell reports its directory (OSC 7): new windows open there
 integration_title = true # the window title shows the directory, and the running command (zsh)
 
+# What programs may do with the clipboard through OSC 52 (as tmux, vim and ssh sessions use it).
+[clipboard]
+read = "ask"     # "ask": the window asks before a program reads it; "allow"; "deny"
+write = "allow"  # "allow" or "deny"
+
 # `name` picks a built-in theme: "tokyo-night" (the default), "catppuccin-mocha",
 # "catppuccin-latte", "gruvbox-dark", "nord", "solarized-light" or "one-dark". To follow the
 # system's light or dark appearance, give both: name = { light = "catppuccin-latte", dark = "tokyo-night" }.

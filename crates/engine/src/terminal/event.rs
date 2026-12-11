@@ -14,8 +14,12 @@ pub enum Event {
     Bell,
     /// OSC 52 write: put `data` on clipboard `selection` (`b'c'` clipboard, `b'p'` primary, ...).
     ClipboardStore { selection: u8, data: Vec<u8> },
-    /// OSC 52 read request. Answer with `osc52_reply` written to the PTY, or ignore it.
+    /// OSC 52 read under `ClipboardRead::Allow`: write `encode_clipboard_reply` with the
+    /// clipboard's contents to the PTY.
     ClipboardLoad { selection: u8 },
+    /// OSC 52 read under `ClipboardRead::Ask`: ask the user, then call
+    /// `Terminal::answer_clipboard_read` (`Terminal::pending_clipboard_read` has the request).
+    ClipboardReadRequest { selection: u8 },
     /// OSC 7: the shell's working directory.
     Cwd(String),
     /// OSC 9 (body only) or OSC 777 notify: a desktop notification.
@@ -38,6 +42,7 @@ impl Event {
             Event::ResizeRequest { .. } => Some(3),
             Event::ClipboardStore { selection, .. } => Some(256 + *selection as usize),
             Event::ClipboardLoad { selection } => Some(512 + *selection as usize),
+            Event::ClipboardReadRequest { .. } => Some(4),
             Event::Notification { .. } => None,
         }
     }
@@ -47,7 +52,10 @@ impl Event {
             Event::Title(s) | Event::Cwd(s) => s.len(),
             Event::ClipboardStore { data, .. } => data.len(),
             Event::Notification { title, body } => title.len() + body.len(),
-            Event::Bell | Event::ClipboardLoad { .. } | Event::ResizeRequest { .. } => 0,
+            Event::Bell
+            | Event::ClipboardLoad { .. }
+            | Event::ClipboardReadRequest { .. }
+            | Event::ResizeRequest { .. } => 0,
         }
     }
 }

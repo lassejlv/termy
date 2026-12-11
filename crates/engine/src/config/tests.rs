@@ -563,3 +563,30 @@ fn shell_integration_settings() {
     assert!(warnings[0].contains("`shell.integration` must be \"auto\" or \"none\""));
     assert!(config.shell.integration);
 }
+
+#[test]
+fn clipboard_policy() {
+    use crate::{ClipboardPolicy, ClipboardRead};
+    let (config, _) = load("");
+    let ask = ClipboardPolicy {
+        read: ClipboardRead::Ask,
+        write: true,
+    };
+    assert_eq!(config.clipboard, ask);
+    assert_eq!(config.terminal_options(80, 24).clipboard, ask);
+    let (config, warnings) = load("[clipboard]\nread = \"deny\"\nwrite = \"deny\"\n");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(
+        config.clipboard,
+        ClipboardPolicy {
+            read: ClipboardRead::Deny,
+            write: false
+        }
+    );
+    let (config, _) = load("clipboard.read = \"allow\"");
+    assert_eq!(config.clipboard.read, ClipboardRead::Allow);
+    let (config, warnings) =
+        load("clipboard.read = \"yes\"\nclipboard.write = true\nclipboard.x = 1\n");
+    assert_eq!(warnings.len(), 3, "{warnings:?}");
+    assert_eq!(config.clipboard, ask);
+}

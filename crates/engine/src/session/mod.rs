@@ -124,10 +124,19 @@ impl Session {
         Session::spawn(SessionOptions::from_config(config, cols, rows), wake)
     }
 
-    /// Runs `f` with the terminal locked and re-arms the wake callback.
+    /// Runs `f` with the terminal locked and re-arms the wake callback. Replies `f` caused
+    /// (such as [`Terminal::answer_clipboard_read`]) are sent to the child afterwards.
     pub fn with_terminal<R>(&self, f: impl FnOnce(&mut Terminal) -> R) -> R {
         self.shared.woken.store(false, Ordering::Release);
-        f(&mut lock(&self.shared.terminal))
+        let (result, reply) = {
+            let mut terminal = lock(&self.shared.terminal);
+            let result = f(&mut terminal);
+            (result, terminal.take_output())
+        };
+        if let Some(reply) = reply {
+            self.write(&reply);
+        }
+        result
     }
 
     /// Sends `bytes` to the child. Never blocks on the pty: whatever it does not accept now is

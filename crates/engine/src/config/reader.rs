@@ -42,6 +42,7 @@ impl Reader {
                 "scrollback" => Reader::scrollback,
                 "selection" => Reader::selection,
                 "shell" => Reader::shell,
+                "clipboard" => Reader::clipboard,
                 "theme" => {
                     if let Some(table) = self.table(key, item) {
                         self.theme_table(table);
@@ -187,6 +188,31 @@ impl Reader {
             separators,
             &mut self.warnings,
         );
+        true
+    }
+
+    fn clipboard(&mut self, field: &str, path: &str, v: &Item) -> bool {
+        let clipboard = &mut self.config.clipboard;
+        match field {
+            "read" => {
+                let read = string(path, v).and_then(|s| match s {
+                    "ask" => Ok(crate::ClipboardRead::Ask),
+                    "allow" => Ok(crate::ClipboardRead::Allow),
+                    "deny" => Ok(crate::ClipboardRead::Deny),
+                    _ => Err(invalid(path, v, "\"ask\", \"allow\" or \"deny\"")),
+                });
+                set(&mut clipboard.read, read, &mut self.warnings);
+            }
+            "write" => {
+                let write = string(path, v).and_then(|s| match s {
+                    "allow" => Ok(true),
+                    "deny" => Ok(false),
+                    _ => Err(invalid(path, v, "\"allow\" or \"deny\"")),
+                });
+                set(&mut clipboard.write, write, &mut self.warnings);
+            }
+            _ => return false,
+        }
         true
     }
 

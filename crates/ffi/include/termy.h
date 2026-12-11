@@ -136,6 +136,20 @@ typedef struct termy_shell_config_t {
   size_t env_len;
 } termy_shell_config_t;
 
+/* OSC 52 clipboard policy. ALLOW: reads become TERMY_EVENT_CLIPBOARD_LOAD. ASK: the newest
+ * read waits (TERMY_EVENT_CLIPBOARD_READ_REQUEST) until answered. DENY: reads are ignored.
+ * write false drops TERMY_EVENT_CLIPBOARD_STORE. A terminal from termy_terminal_new allows
+ * both; one from a config follows its [clipboard] table. */
+typedef uint32_t termy_clipboard_read_t;
+#define TERMY_CLIPBOARD_READ_ALLOW 0
+#define TERMY_CLIPBOARD_READ_ASK 1
+#define TERMY_CLIPBOARD_READ_DENY 2
+
+typedef struct termy_clipboard_policy_t {
+  termy_clipboard_read_t read;
+  bool write;
+} termy_clipboard_policy_t;
+
 typedef struct termy_theme_t {
   termy_rgb_t foreground;
   termy_rgb_t background;
@@ -179,6 +193,10 @@ termy_result_t termy_config_window(const termy_config_t *config, termy_window_co
 termy_result_t termy_config_cursor(const termy_config_t *config, termy_cursor_config_t *out);
 size_t termy_config_scrollback_lines(const termy_config_t *config);
 termy_result_t termy_config_shell(const termy_config_t *config, termy_shell_config_t *out);
+/* [clipboard]: read defaults to TERMY_CLIPBOARD_READ_ASK, write to true. A terminal made with
+ * termy_terminal_new_with_config (and a session) starts with it. */
+termy_result_t termy_config_clipboard(const termy_config_t *config,
+                                      termy_clipboard_policy_t *out);
 /* TERMY_ERR_NOT_FOUND when index >= args_len. */
 termy_result_t termy_config_shell_arg(const termy_config_t *config, size_t index,
                                       const char **ptr, size_t *len);
@@ -246,11 +264,13 @@ typedef uint32_t termy_event_kind_t;
 #define TERMY_EVENT_TITLE 1           /* data: new title (UTF-8) */
 #define TERMY_EVENT_BELL 2            /* BEL */
 #define TERMY_EVENT_CLIPBOARD_STORE 3 /* OSC 52 write: put data on clipboard selection */
-#define TERMY_EVENT_CLIPBOARD_LOAD 4  /* OSC 52 read: answer with termy_encode_clipboard_reply */
+#define TERMY_EVENT_CLIPBOARD_LOAD 4  /* OSC 52 read (policy ALLOW): answer with termy_encode_clipboard_reply */
 #define TERMY_EVENT_CWD 5             /* OSC 7: data is the working directory path (UTF-8) */
 #define TERMY_EVENT_NOTIFICATION 6    /* OSC 9 / OSC 777 notify: data is the title, a NUL byte, then the body (UTF-8) */
 #define TERMY_EVENT_RESIZE_REQUEST 7  /* DECCOLM, DECSCPP or XTWINOPS 8 (allowed by DEC mode 40) resized the
                                          screen to cols x rows: resize the window and PTY to match */
+#define TERMY_EVENT_CLIPBOARD_READ_REQUEST 8 /* OSC 52 read (policy ASK): ask the user, then
+                                                termy_terminal_answer_clipboard_read */
 
 typedef struct termy_event_t {
   termy_event_kind_t kind;
@@ -267,6 +287,19 @@ typedef struct termy_event_t {
  * wait: past that, an event a later one of its kind supersedes (title, bell, cwd, resize
  * request, clipboard request per selection) is dropped first, else the oldest. */
 bool termy_terminal_next_event(termy_terminal_t *terminal, termy_event_t *out);
+
+termy_result_t termy_terminal_clipboard_policy(const termy_terminal_t *terminal,
+                                               termy_clipboard_policy_t *out);
+/* Leaving ASK refuses a waiting read. TERMY_ERR_INVALID for an unknown read value. */
+termy_result_t termy_terminal_set_clipboard_policy(termy_terminal_t *terminal,
+                                                   const termy_clipboard_policy_t *policy);
+/* Whether a read waits for the user; *selection (may be NULL) gets its selection. */
+bool termy_terminal_pending_clipboard_read(const termy_terminal_t *terminal, uint8_t *selection);
+/* Answers the waiting read: allow sends data (the clipboard's contents, len bytes) to the
+ * program, otherwise it is refused. TERMY_ERR_NOT_FOUND when no read waits. In a session the
+ * answer is written to the program when termy_session_with_terminal returns. */
+termy_result_t termy_terminal_answer_clipboard_read(termy_terminal_t *terminal, bool allow,
+                                                    const uint8_t *data, size_t len);
 
 bool termy_terminal_is_alt_screen(const termy_terminal_t *terminal);
 /* DECSCNM: draw the whole screen with foreground and background swapped. */

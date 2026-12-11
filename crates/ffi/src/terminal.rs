@@ -4,7 +4,9 @@ use std::collections::VecDeque;
 use std::ffi::c_char;
 use std::ptr::NonNull;
 
-use termy_engine::{Config, CursorShape, Event, Terminal, TerminalOptions};
+use termy_engine::{
+    ClipboardPolicy, ClipboardRead, Config, CursorShape, Event, Terminal, TerminalOptions,
+};
 
 use crate::abi::{
     Error, TERMY_ERR_INVALID, TermyResult, as_mut, as_ref, call, copy_out, query, slice, write,
@@ -25,6 +27,33 @@ pub const TERMY_EVENT_CLIPBOARD_LOAD: TermyEventKind = 4;
 pub const TERMY_EVENT_CWD: TermyEventKind = 5;
 pub const TERMY_EVENT_NOTIFICATION: TermyEventKind = 6;
 pub const TERMY_EVENT_RESIZE_REQUEST: TermyEventKind = 7;
+pub const TERMY_EVENT_CLIPBOARD_READ_REQUEST: TermyEventKind = 8;
+
+pub type TermyClipboardRead = u32;
+pub const TERMY_CLIPBOARD_READ_ALLOW: TermyClipboardRead = 0;
+pub const TERMY_CLIPBOARD_READ_ASK: TermyClipboardRead = 1;
+pub const TERMY_CLIPBOARD_READ_DENY: TermyClipboardRead = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct TermyClipboardPolicy {
+    pub read: TermyClipboardRead,
+    pub write: bool,
+}
+
+impl From<ClipboardPolicy> for TermyClipboardPolicy {
+    fn from(policy: ClipboardPolicy) -> Self {
+        let read = match policy.read {
+            ClipboardRead::Allow => TERMY_CLIPBOARD_READ_ALLOW,
+            ClipboardRead::Ask => TERMY_CLIPBOARD_READ_ASK,
+            ClipboardRead::Deny => TERMY_CLIPBOARD_READ_DENY,
+        };
+        TermyClipboardPolicy {
+            read,
+            write: policy.write,
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -324,6 +353,9 @@ pub unsafe extern "C" fn termy_terminal_next_event(
                 (TERMY_EVENT_CLIPBOARD_STORE, *selection, &data[..])
             }
             Event::ClipboardLoad { selection } => (TERMY_EVENT_CLIPBOARD_LOAD, *selection, &[][..]),
+            Event::ClipboardReadRequest { selection } => {
+                (TERMY_EVENT_CLIPBOARD_READ_REQUEST, *selection, &[][..])
+            }
             Event::Cwd(s) => (TERMY_EVENT_CWD, 0, s.as_bytes()),
             Event::Notification { body, .. } => (TERMY_EVENT_NOTIFICATION, 0, body.as_bytes()),
             Event::ResizeRequest { cols, rows } => {
@@ -356,6 +388,80 @@ pub unsafe extern "C" fn termy_terminal_input_modes(
     call(|| {
         let modes = unsafe { terminal(t) }?.input_modes();
         unsafe { write(out, TermyInputModes::from_engine(&modes)) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_clipboard_policy(
+    t: *const TermyTerminal,
+    out: *mut TermyClipboardPolicy,
+) -> TermyResult {
+    call(|| {
+        let policy = unsafe { terminal(t) }?.clipboard_policy();
+        unsafe { write(out, policy.into()) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_set_clipboard_policy(
+    t: *mut TermyTerminal,
+    policy: *const TermyClipboardPolicy,
+) -> TermyResult {
+    call(|| {
+        let t = unsafe { as_mut(t) }?;
+        let policy = unsafe { as_ref(policy) }?;
+        let read = match policy.read {
+            TERMY_CLIPBOARD_READ_ALLOW => ClipboardRead::Allow,
+            TERMY_CLIPBOARD_READ_ASK => ClipboardRead::Ask,
+            TERMY_CLIPBOARD_READ_DENY => ClipboardRead::Deny,
+            _ => {
+                return Err(Error::msg(
+                    TERMY_ERR_INVALID,
+                    "unknown clipboard read policy",
+                ));
+            }
+        };
+        t.get_mut()?.set_clipboard_policy(ClipboardPolicy {
+            read,
+            write: policy.write,
+        });
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_pending_clipboard_read(
+    t: *const TermyTerminal,
+    selection: *mut u8,
+) -> bool {
+    query(false, || {
+        let pending = unsafe { terminal(t) }.ok()?.pending_clipboard_read()?;
+        if !selection.is_null() {
+            unsafe { write(selection, pending) }.ok()?;
+        }
+        Some(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_answer_clipboard_read(
+    t: *mut TermyTerminal,
+    allow: bool,
+    data: *const u8,
+    len: usize,
+) -> TermyResult {
+    call(|| {
+        let t = unsafe { as_mut(t) }?;
+        let data = if allow {
+            Some(unsafe { slice(data, len) }?)
+        } else {
+            None
+        };
+        if t.get_mut()?.answer_clipboard_read(data) {
+            Ok(())
+        } else {
+            Err(Error::NOT_FOUND)
+        }
     })
 }
 

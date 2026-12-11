@@ -246,6 +246,17 @@ pub unsafe extern "C" fn termy_config_scrollback_lines(c: *const TermyConfig) ->
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_config_clipboard(
+    c: *const TermyConfig,
+    out: *mut crate::terminal::TermyClipboardPolicy,
+) -> TermyResult {
+    call(|| {
+        let policy = unsafe { config(c) }?.clipboard;
+        unsafe { write(out, policy.into()) }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn termy_config_shell(
     c: *const TermyConfig,
     out: *mut TermyShellConfig,

@@ -26,6 +26,8 @@ pub struct Config {
     pub scrollback: ScrollbackConfig,
     pub selection: SelectionConfig,
     pub shell: ShellConfig,
+    /// `[clipboard]`: OSC 52 `read = "ask" | "allow" | "deny"`, `write = "allow" | "deny"`.
+    pub clipboard: crate::ClipboardPolicy,
     /// The theme, or the dark one when `[theme] name` gives a light and a dark theme.
     pub theme: Theme,
     /// The theme for a light system appearance, when `[theme] name` gives one.
@@ -165,6 +167,10 @@ impl Default for Config {
                 word_separators: crate::DEFAULT_WORD_SEPARATORS.to_owned(),
             },
             shell: ShellConfig::default(),
+            clipboard: crate::ClipboardPolicy {
+                read: crate::ClipboardRead::Ask,
+                write: true,
+            },
             theme: Theme::default(),
             light_theme: None,
             keybindings: Keybindings::default(),
@@ -245,6 +251,7 @@ impl Config {
             cursor_blink: self.cursor.blink,
             palette,
             word_separators: self.selection.word_separators.clone(),
+            clipboard: self.clipboard,
             ..TerminalOptions::default()
         }
     }

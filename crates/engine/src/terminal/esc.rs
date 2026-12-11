@@ -104,6 +104,7 @@ impl Terminal {
             palette: self.default_palette.clone(),
             word_separators: self.word_separators().to_owned(),
             link_budget: self.links.budget(),
+            clipboard: self.clipboard,
         };
         let output = std::mem::take(&mut self.output);
         let events = std::mem::take(&mut self.events);

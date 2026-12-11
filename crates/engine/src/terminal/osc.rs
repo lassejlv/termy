@@ -48,7 +48,7 @@ pub(super) fn text_prefix(bytes: &[u8], max: usize) -> String {
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
-fn split_once(data: &[u8], sep: u8) -> (&[u8], &[u8]) {
+pub(super) fn split_once(data: &[u8], sep: u8) -> (&[u8], &[u8]) {
     match data.iter().position(|&b| b == sep) {
         Some(i) => (&data[..i], &data[i + 1..]),
         None => (data, &[]),
@@ -214,17 +214,6 @@ impl Terminal {
         if link != self.cursor.pen.link {
             self.cursor.pen.link = link;
             self.cursor.pen.id = PenCell::NONE;
-        }
-    }
-
-    /// OSC 52 ; selection ; base64 | ?
-    fn osc_clipboard(&mut self, rest: &[u8]) {
-        let (selection, data) = split_once(rest, b';');
-        let selection = selection.first().copied().unwrap_or(b'c');
-        if data == b"?" {
-            self.events.push(Event::ClipboardLoad { selection });
-        } else if let Some(data) = base64::decode(data) {
-            self.events.push(Event::ClipboardStore { selection, data });
         }
     }
 }

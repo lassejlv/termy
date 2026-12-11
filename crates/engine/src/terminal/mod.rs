@@ -3,6 +3,7 @@
 
 mod base64;
 mod charset;
+mod clipboard;
 mod cluster;
 mod control;
 mod csi;
@@ -28,6 +29,7 @@ mod styles;
 mod tabs;
 mod window;
 
+pub use clipboard::{ClipboardPolicy, ClipboardRead};
 pub use cursor::{CursorShape, CursorState};
 pub use damage::{Damage, Scroll};
 pub use event::Event;
@@ -79,6 +81,8 @@ pub struct TerminalOptions {
     /// Most bytes live OSC 8 hyperlinks may hold (URI, id and 384 bytes each);
     /// links only the oldest scrollback uses lose their link to stay under it.
     pub link_budget: usize,
+    /// What programs may do with the clipboard through OSC 52.
+    pub clipboard: ClipboardPolicy,
 }
 
 impl Default for TerminalOptions {
@@ -92,6 +96,7 @@ impl Default for TerminalOptions {
             palette: Palette::default(),
             word_separators: crate::DEFAULT_WORD_SEPARATORS.to_owned(),
             link_budget: links::DEFAULT_LINK_BUDGET,
+            clipboard: ClipboardPolicy::default(),
         }
     }
 }
@@ -194,6 +199,9 @@ pub struct Terminal {
     /// Text of the grapheme cluster being joined.
     cluster_text: ClusterText,
     pub(crate) selection: SelectionState,
+    clipboard: ClipboardPolicy,
+    /// The selection of an OSC 52 read waiting for the user (`ClipboardRead::Ask`).
+    clipboard_pending: Option<u8>,
 }
 
 impl Terminal {
@@ -241,6 +249,8 @@ impl Terminal {
             dcs: Dcs::default(),
             cluster_text: ClusterText::default(),
             selection: SelectionState::new(opts.word_separators),
+            clipboard: opts.clipboard,
+            clipboard_pending: None,
         }
     }
 
