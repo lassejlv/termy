@@ -178,6 +178,7 @@ mod tests {
             blink_off: false,
             search: None,
             cell_alpha: 1.0,
+            fade: None,
         };
         let mut b = Builder::default();
         b.visual.read(&mut t, 0);
