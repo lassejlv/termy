@@ -225,6 +225,7 @@ pub struct TermyInputModes {
     pub app_escape: bool,
     pub modify_other_keys: u8,
     pub format_other_keys: bool,
+    pub paste_events: bool,
 }
 
 const MOUSE_MODES: [MouseMode; 5] = [
@@ -265,6 +266,7 @@ impl TermyInputModes {
             app_escape: m.app_escape,
             modify_other_keys: m.modify_other_keys,
             format_other_keys: m.format_other_keys,
+            paste_events: m.paste_events,
         }
     }
 
@@ -288,6 +290,7 @@ impl TermyInputModes {
             app_escape: self.app_escape,
             modify_other_keys: self.modify_other_keys.min(2),
             format_other_keys: self.format_other_keys,
+            paste_events: self.paste_events,
         })
     }
 }

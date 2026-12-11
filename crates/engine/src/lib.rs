@@ -23,9 +23,9 @@ pub use config::{Config, ConfigError, ConfigWarning};
 pub use grid::{LineSize, RowView, ShellMarks};
 pub use image::{DEFAULT_IMAGE_MEMORY, ImageId, ImagePlacement, ImageView};
 pub use input::{
-    InputModes, Key, KeyAction, KeyEvent, Keypad, KittyFlags, ModifierKey, Mods, MouseAction,
-    MouseButton, MouseEncoding, MouseEvent, MouseMode, MouseTracker, encode_focus, encode_key,
-    encode_mouse, encode_paste, encode_scroll,
+    ClipboardLocation, InputModes, Key, KeyAction, KeyEvent, Keypad, KittyFlags, ModifierKey, Mods,
+    MouseAction, MouseButton, MouseEncoding, MouseEvent, MouseMode, MouseTracker, encode_focus,
+    encode_key, encode_mouse, encode_paste, encode_paste_event, encode_scroll,
 };
 pub use parser::{Params, Parser, Perform};
 pub use pty::{Pty, PtyOptions, process_name};
@@ -34,9 +34,10 @@ pub use selection::{DEFAULT_WORD_SEPARATORS, Selection, SelectionMode};
 pub use session::{Session, SessionOptions};
 pub use style::{Attrs, Color, Style, StyleId, Underline};
 pub use terminal::{
-    Attention, BlockedKind, ClipboardPolicy, ClipboardRead, ColorScheme, Command, CursorShape,
-    CursorState, Damage, DesktopNotification, Event, FontRequest, FullScreen, Hyperlink, Maximize,
-    Occasion, Palette, PointerShape, ProgramStatus, Progress, ProgressState, Rgb, Scroll,
-    SecurityPolicy, StatusRecord, StatusState, Terminal, TerminalOptions, Urgency, WindowOp,
-    WindowState, encode_clipboard_reply,
+    Attention, BlockedKind, ClipboardCredential, ClipboardError, ClipboardMimeRead,
+    ClipboardPolicy, ClipboardRead, ClipboardWrite, ColorScheme, Command, CursorShape, CursorState,
+    Damage, DesktopNotification, Event, FontRequest, FullScreen, Hyperlink, Maximize, Occasion,
+    Palette, PointerShape, ProgramStatus, Progress, ProgressState, Rgb, Scroll, SecurityPolicy,
+    StatusRecord, StatusState, Terminal, TerminalOptions, Urgency, WindowOp, WindowState,
+    encode_clipboard_reply,
 };

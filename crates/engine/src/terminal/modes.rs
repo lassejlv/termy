@@ -39,6 +39,8 @@ pub(super) struct Modes {
     pub sync_output: bool,
     /// 46 (XTLOGGING): output is being logged, as far as the embedder was told.
     pub logging: bool,
+    /// 5522: pastes are announced as OSC 5522 type listings.
+    pub paste_events: bool,
     /// 1007: the wheel sends cursor keys on the alternate screen.
     pub alternate_scroll: bool,
     /// XTSHIFTESCAPE: the application wants Shift+mouse reported.
@@ -97,6 +99,7 @@ impl Default for Modes {
             sixel_display: false,
             sixel_right: false,
             logging: false,
+            paste_events: false,
             vt52: false,
             vt52_address: None,
         }
@@ -216,6 +219,7 @@ impl Terminal {
             2026 => self.modes.sync_output = on,
             80 => self.modes.sixel_display = on,
             8452 => self.modes.sixel_right = on,
+            5522 => self.modes.paste_events = on,
             _ => {}
         }
     }
@@ -268,6 +272,7 @@ impl Terminal {
             8452 => state(m.sixel_right),
             // Every sixel image starts from the default palette.
             1070 => PERMANENTLY_SET,
+            5522 => state(m.paste_events),
             _ => NOT_RECOGNIZED,
         };
         self.reply(format_args!("\x1b[?{mode};{value}$y"));

@@ -44,6 +44,8 @@ pub const TERMY_EVENT_FONT_CHANGE: TermyEventKind = 20;
 pub const TERMY_EVENT_LOG_FILE: TermyEventKind = 21;
 pub const TERMY_EVENT_LOGGING: TermyEventKind = 22;
 pub const TERMY_EVENT_APP_ID: TermyEventKind = 23;
+pub const TERMY_EVENT_CLIPBOARD_WRITE: TermyEventKind = 24;
+pub const TERMY_EVENT_CLIPBOARD_MIME_READ: TermyEventKind = 25;
 
 pub type TermyClipboardRead = u32;
 pub const TERMY_CLIPBOARD_READ_ALLOW: TermyClipboardRead = 0;
@@ -103,6 +105,8 @@ pub struct TermyTerminal {
     pub(crate) event: Option<Event>,
     /// The lists of a desktop notification event, joined for C.
     pub(crate) joined: Option<crate::notify::Joined>,
+    /// OSC 5522 data C borrows.
+    pub(crate) clipboard: crate::kitty_clipboard::Held,
     /// Replies taken from the engine and not yet read.
     output: Vec<u8>,
 }
@@ -131,6 +135,7 @@ impl TermyTerminal {
             events: VecDeque::new(),
             event: None,
             joined: None,
+            clipboard: Default::default(),
             output: Vec::new(),
         }
     }
@@ -475,6 +480,8 @@ pub unsafe extern "C" fn termy_terminal_next_event(
                 if *on { &b"start"[..] } else { b"stop" },
             ),
             Event::AppId(id) => (TERMY_EVENT_APP_ID, 0, id.as_bytes()),
+            Event::ClipboardWrite => (TERMY_EVENT_CLIPBOARD_WRITE, 0, &[][..]),
+            Event::ClipboardMimeRead => (TERMY_EVENT_CLIPBOARD_MIME_READ, 0, &[][..]),
         };
         let event = TermyEvent {
             kind: ev.0,

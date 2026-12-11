@@ -124,6 +124,7 @@ impl Terminal {
             176 => self.osc_app_id(rest),
             777 => self.osc_rxvt(rest),
             1337 => self.osc_iterm(rest, st),
+            5522 => self.osc_kitty_clipboard(rest),
             7501 => self.osc_program_status(rest, st),
             21337 => self.osc_session_status(rest),
             30001 => self.push_colors(&Params::default()),

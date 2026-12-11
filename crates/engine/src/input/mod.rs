@@ -48,6 +48,9 @@ pub struct InputModes {
     /// xterm's formatOtherKeys (`CSI > 4 ; 1 f`): modified keys as `CSI code ; mods u`
     /// instead of `CSI 27 ; mods ; code ~`.
     pub format_other_keys: bool,
+    /// Mode 5522: a paste is announced with the clipboard's types (`Terminal::paste_event`,
+    /// [`encode_paste_event`]) instead of sent as text.
+    pub paste_events: bool,
 }
 
 impl Default for InputModes {
@@ -69,6 +72,7 @@ impl Default for InputModes {
             app_escape: false,
             modify_other_keys: 0,
             format_other_keys: false,
+            paste_events: false,
         }
     }
 }
@@ -207,6 +211,44 @@ pub fn encode_paste(text: &str, modes: &InputModes, out: &mut Vec<u8>) {
     }
     if modes.bracketed_paste {
         out.extend_from_slice(PASTE_END);
+    }
+}
+
+/// Which clipboard a paste or an OSC 5522 request is about.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ClipboardLocation {
+    #[default]
+    Clipboard,
+    /// The X11 / Wayland primary selection.
+    Primary,
+}
+
+/// Appends a paste event (mode 5522): the OSC 5522 listing of `types` on `location`, with
+/// `password` for reading them without a prompt, as kitty and the paste-events spec give it.
+pub fn encode_paste_event(
+    location: ClipboardLocation,
+    types: &[&str],
+    password: &str,
+    out: &mut Vec<u8>,
+) {
+    let mut pw = b":pw=".to_vec();
+    crate::terminal::base64::encode(password.as_bytes(), &mut pw);
+    let loc: &[u8] = match location {
+        ClipboardLocation::Clipboard => b"",
+        ClipboardLocation::Primary => b":loc=primary",
+    };
+    for packet in [&b"OK"[..], b"DATA:mime=Lg==", b"DONE"] {
+        out.extend_from_slice(b"\x1b]5522;type=read:status=");
+        out.extend_from_slice(packet);
+        if packet == b"OK" {
+            out.extend_from_slice(loc);
+        }
+        out.extend_from_slice(&pw);
+        if packet != b"OK" && packet != b"DONE" {
+            out.push(b';');
+            crate::terminal::base64::encode(types.join(" ").as_bytes(), out);
+        }
+        out.extend_from_slice(b"\x1b\\");
     }
 }
 

@@ -327,6 +327,10 @@ typedef uint32_t termy_event_kind_t;
                                       log what the program writes to the log file */
 #define TERMY_EVENT_APP_ID 23      /* OSC 176: data is the app id (Wayland app_id, X11 WM_CLASS),
                                       len 0 for your default */
+#define TERMY_EVENT_CLIPBOARD_WRITE 24     /* OSC 5522 write finished:
+                                              termy_terminal_take_clipboard_write */
+#define TERMY_EVENT_CLIPBOARD_MIME_READ 25 /* OSC 5522 read waits:
+                                              termy_terminal_pending_clipboard_mime_read */
 
 typedef struct termy_event_t {
   termy_event_kind_t kind;
@@ -523,6 +527,78 @@ termy_result_t termy_terminal_notification_closed(termy_terminal_t *terminal, co
 termy_result_t termy_terminal_answer_notifications_alive(termy_terminal_t *terminal,
                                                          const char *query_id, size_t query_id_len,
                                                          const char *alive, size_t alive_len);
+
+/* ------------------------------------------------------------------------------------------
+ * kitty's clipboard protocol, OSC 5522 (https://sw.kovidgoyal.net/kitty/clipboard/)
+ *
+ * Any MIME type, both ways, under the same policy as OSC 52. Writes need write allowed (else
+ * the program hears EPERM). Reading the list of types needs no permission; reading data
+ * follows read: ALLOW answers, ASK asks the user first (unless the request carries a paste
+ * event's password), DENY refuses. Answers go to the program through read_output (or the
+ * session) however large: they are your data.
+ * ---------------------------------------------------------------------------------------- */
+
+typedef uint32_t termy_clipboard_location_t;
+#define TERMY_CLIPBOARD_LOCATION_CLIPBOARD 0
+#define TERMY_CLIPBOARD_LOCATION_PRIMARY 1 /* X11 / Wayland primary selection */
+
+typedef uint32_t termy_clipboard_error_t;
+#define TERMY_CLIPBOARD_DENIED 1      /* EPERM: the user or the system refused */
+#define TERMY_CLIPBOARD_UNAVAILABLE 2 /* ENOSYS: no such clipboard (primary on macOS) */
+#define TERMY_CLIPBOARD_BUSY 3        /* EBUSY */
+#define TERMY_CLIPBOARD_IO 4          /* EIO */
+
+typedef struct termy_clipboard_item_t {
+  termy_str_t mime;
+  const uint8_t *data;
+  size_t len;
+} termy_clipboard_item_t;
+
+typedef struct termy_clipboard_write_t {
+  termy_clipboard_location_t location;
+  size_t item_count;  /* termy_terminal_clipboard_write_item */
+  size_t alias_count; /* termy_terminal_clipboard_write_alias */
+  termy_str_t password; /* with name: you may let the user allow this program for good */
+  termy_str_t name;
+} termy_clipboard_write_t;
+
+/* After TERMY_EVENT_CLIPBOARD_WRITE: takes the finished write; its items and aliases stay
+ * valid until the next take. Put every item (and alias) on the clipboard together.
+ * TERMY_ERR_NOT_FOUND when there is none. */
+termy_result_t termy_terminal_take_clipboard_write(termy_terminal_t *terminal,
+                                                   termy_clipboard_write_t *out);
+termy_result_t termy_terminal_clipboard_write_item(termy_terminal_t *terminal, size_t index,
+                                                   termy_clipboard_item_t *out);
+/* Alias index: the written type target also goes by aliases (space-separated). */
+termy_result_t termy_terminal_clipboard_write_alias(termy_terminal_t *terminal, size_t index,
+                                                    termy_str_t *target, termy_str_t *aliases);
+
+typedef struct termy_clipboard_mime_read_t {
+  termy_clipboard_location_t location;
+  bool list_types; /* wants the list of types: termy_terminal_answer_clipboard_types */
+  bool ask;        /* ask the user first (policy ASK, no paste event password) */
+  termy_str_t mimes; /* the types wanted, space-separated (not for list_types) */
+  termy_str_t password;
+  termy_str_t name;
+} termy_clipboard_mime_read_t;
+
+/* The read waiting for an answer; valid until it is answered. TERMY_ERR_NOT_FOUND: none. */
+termy_result_t termy_terminal_pending_clipboard_mime_read(termy_terminal_t *terminal,
+                                                          termy_clipboard_mime_read_t *out);
+/* Answers a list_types read with the types on the clipboard. False when none waits. */
+bool termy_terminal_answer_clipboard_types(termy_terminal_t *terminal, const termy_str_t *types,
+                                           size_t count);
+/* Answers a data read with the wanted types the clipboard has (none: the program hears
+ * ENOSYS), sent in 4096-byte chunks. False when none waits. */
+bool termy_terminal_answer_clipboard_data(termy_terminal_t *terminal,
+                                          const termy_clipboard_item_t *items, size_t count);
+bool termy_terminal_refuse_clipboard_mime_read(termy_terminal_t *terminal,
+                                               termy_clipboard_error_t error);
+/* The user pasted from location while the program has mode 5522 on (termy_input_modes_t
+ * paste_events): the program gets the types on the clipboard and a single-use password good
+ * for 30 seconds instead of the text. False when the mode is off: paste the text as usual. */
+bool termy_terminal_paste_event(termy_terminal_t *terminal, termy_clipboard_location_t location,
+                                const termy_str_t *types, size_t count);
 
 /* ------------------------------------------------------------------------------------------
  * Pointer shape (OSC 22)
@@ -1054,6 +1130,8 @@ typedef struct termy_input_modes_t {
   bool app_escape;           /* mode 7727: a lone Escape sends ESC O [ */
   uint8_t modify_other_keys; /* xterm modifyOtherKeys 0-2 (unused under kitty flags) */
   bool format_other_keys;    /* modified keys as CSI code ; mods u */
+  bool paste_events;         /* mode 5522: on paste call termy_terminal_paste_event, not
+                                termy_encode_paste */
 } termy_input_modes_t;
 
 termy_result_t termy_terminal_input_modes(const termy_terminal_t *terminal,

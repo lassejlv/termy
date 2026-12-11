@@ -64,6 +64,10 @@ pub enum Event {
     /// OSC 176 (foot): the application id to use (Wayland `app_id`, X11 `WM_CLASS`); empty
     /// for the default.
     AppId(String),
+    /// OSC 5522: a write finished; put `Terminal::take_clipboard_write` on the clipboard.
+    ClipboardWrite,
+    /// OSC 5522: a read waits (`Terminal::pending_clipboard_mime_read`); answer it.
+    ClipboardMimeRead,
 }
 
 impl Event {
@@ -91,6 +95,8 @@ impl Event {
             Event::LogFile(_) => Some(12),
             Event::Logging(_) => Some(13),
             Event::FontChange(_) => None,
+            Event::ClipboardWrite => Some(14),
+            Event::ClipboardMimeRead => Some(15),
             Event::ClipboardStore { selection, .. } => Some(256 + *selection as usize),
             Event::ClipboardLoad { selection } => Some(512 + *selection as usize),
             Event::ClipboardReadRequest { .. } => Some(4),
@@ -119,7 +125,9 @@ impl Event {
             | Event::WindowOp(_)
             | Event::Attention(_)
             | Event::Logging(_)
-            | Event::FontChange(_) => 0,
+            | Event::FontChange(_)
+            | Event::ClipboardWrite
+            | Event::ClipboardMimeRead => 0,
         }
     }
 }

@@ -212,3 +212,78 @@ fn desktop_notifications() {
         termy_terminal_free(t);
     }
 }
+
+#[test]
+fn kitty_clipboard_protocol() {
+    let t = termy_terminal_new(20, 3, 0);
+    let st = |s: &'static str| TermyStr {
+        ptr: s.as_ptr().cast(),
+        len: s.len(),
+    };
+    unsafe {
+        // text/plain = dGV4dC9wbGFpbg==, hi = aGk=
+        feed(t, b"\x1b]5522;type=write\x1b\\\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;aGk=\x1b\\\x1b]5522;type=wdata\x1b\\");
+        let mut ev = std::mem::zeroed::<TermyEvent>();
+        assert!(termy_terminal_next_event(t, &mut ev));
+        assert_eq!(ev.kind, TERMY_EVENT_CLIPBOARD_WRITE);
+        let mut w = std::mem::zeroed::<TermyClipboardWrite>();
+        assert_eq!(termy_terminal_take_clipboard_write(t, &mut w), TERMY_OK);
+        assert_eq!(
+            (w.location, w.item_count, w.alias_count),
+            (TERMY_CLIPBOARD_LOCATION_CLIPBOARD, 1, 0)
+        );
+        let mut item = std::mem::zeroed::<TermyClipboardItem>();
+        assert_eq!(
+            termy_terminal_clipboard_write_item(t, 0, &mut item),
+            TERMY_OK
+        );
+        assert_eq!(s(item.mime).as_deref(), Some("text/plain"));
+        assert_eq!(std::slice::from_raw_parts(item.data, item.len), b"hi");
+        assert_eq!(
+            termy_terminal_clipboard_write_item(t, 1, &mut item),
+            TERMY_ERR_NOT_FOUND
+        );
+
+        feed(t, b"\x1b]5522;type=read;dGV4dC9wbGFpbg==\x1b\\");
+        let mut read = std::mem::zeroed::<TermyClipboardMimeRead>();
+        assert_eq!(
+            termy_terminal_pending_clipboard_mime_read(t, &mut read),
+            TERMY_OK
+        );
+        assert!(!read.list_types && !read.ask);
+        assert_eq!(s(read.mimes).as_deref(), Some("text/plain"));
+        let data = TermyClipboardItem {
+            mime: st("text/plain"),
+            data: b"yo".as_ptr(),
+            len: 2,
+        };
+        assert!(termy_terminal_answer_clipboard_data(t, &data, 1));
+        assert!(!termy_terminal_refuse_clipboard_mime_read(
+            t,
+            TERMY_CLIPBOARD_DENIED
+        ));
+
+        feed(t, b"\x1b[?5522h");
+        let types = [st("text/plain")];
+        assert!(termy_terminal_paste_event(
+            t,
+            TERMY_CLIPBOARD_LOCATION_PRIMARY,
+            types.as_ptr(),
+            1
+        ));
+        let (mut buf, mut len) = ([0u8; 512], 0);
+        assert_eq!(
+            termy_terminal_read_output(t, buf.as_mut_ptr(), buf.len(), &mut len),
+            TERMY_OK
+        );
+        let out = std::str::from_utf8(&buf[..len]).unwrap();
+        assert!(out.starts_with(
+            "\x1b]5522;type=write:status=DONE\x1b\\\x1b]5522;type=read:status=OK\x1b\\"
+        ));
+        assert!(
+            out.contains("status=DATA:mime=dGV4dC9wbGFpbg==;eW8=")
+                && out.contains(":loc=primary:pw=")
+        );
+        termy_terminal_free(t);
+    }
+}

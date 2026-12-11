@@ -26,7 +26,7 @@ pub struct TermyStr {
 }
 
 impl TermyStr {
-    fn of(s: Option<&str>) -> TermyStr {
+    pub(crate) fn of(s: Option<&str>) -> TermyStr {
         s.map_or(
             TermyStr {
                 ptr: std::ptr::null(),

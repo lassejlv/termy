@@ -1,6 +1,7 @@
 //! The terminal: applies parsed control functions to the screen model and
 //! exposes what a renderer and the I/O layer need.
 
+pub(crate) mod base64;
 mod charset;
 mod clipboard;
 mod cluster;
@@ -21,6 +22,7 @@ mod highlight;
 mod host;
 mod iterm;
 mod kitty;
+mod kitty_clipboard;
 mod line_size;
 mod lines;
 mod links;
@@ -48,6 +50,7 @@ pub use damage::{Damage, Scroll};
 pub use event::Event;
 pub use host::FontRequest;
 pub use iterm::Attention;
+pub use kitty_clipboard::{ClipboardCredential, ClipboardError, ClipboardMimeRead, ClipboardWrite};
 pub use notify::{DesktopNotification, Occasion, Urgency};
 pub use osc::{Hyperlink, encode_clipboard_reply};
 pub use palette::{Palette, Rgb};
@@ -216,6 +219,7 @@ pub struct Terminal {
     icon: String,
     window: WindowState,
     badge: String,
+    kitty_clipboard: kitty_clipboard::KittyClipboard,
     highlight: Option<highlight::Highlight>,
     /// The window's font, for OSC 50 queries.
     font: Option<(String, f32)>,
@@ -296,6 +300,7 @@ impl Terminal {
             icon: String::new(),
             window: WindowState::default(),
             badge: String::new(),
+            kitty_clipboard: Default::default(),
             highlight: None,
             font: None,
             user_vars: Default::default(),
@@ -439,6 +444,7 @@ impl Terminal {
                 _ => MouseEncoding::X10,
             },
             kitty_flags: self.kitty[self.alt_active as usize].current(),
+            paste_events: m.paste_events,
             alt_screen: self.alt_active,
             newline: m.newline,
             alternate_scroll: m.alternate_scroll,
@@ -635,6 +641,12 @@ impl Terminal {
         if self.output.len() < MAX_OUTPUT {
             self.output.extend_from_slice(bytes);
         }
+    }
+
+    /// Output the embedder asked for with data it supplied (clipboard answers, paste events):
+    /// not bounded like replies to the program, which could otherwise flood the queue.
+    fn reply_host_bytes(&mut self, bytes: &[u8]) {
+        self.output.extend_from_slice(bytes);
     }
 }
 

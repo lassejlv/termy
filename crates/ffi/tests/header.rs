@@ -134,6 +134,8 @@ fn constants_match() {
         TERMY_EVENT_LOG_FILE,
         TERMY_EVENT_LOGGING,
         TERMY_EVENT_APP_ID,
+        TERMY_EVENT_CLIPBOARD_WRITE,
+        TERMY_EVENT_CLIPBOARD_MIME_READ,
         TERMY_WINDOW_DEICONIFY,
         TERMY_WINDOW_ICONIFY,
         TERMY_WINDOW_MOVE,
@@ -155,6 +157,12 @@ fn constants_match() {
         TERMY_OCCASION_ALWAYS,
         TERMY_OCCASION_UNFOCUSED,
         TERMY_OCCASION_INVISIBLE,
+        TERMY_CLIPBOARD_LOCATION_CLIPBOARD,
+        TERMY_CLIPBOARD_LOCATION_PRIMARY,
+        TERMY_CLIPBOARD_DENIED,
+        TERMY_CLIPBOARD_UNAVAILABLE,
+        TERMY_CLIPBOARD_BUSY,
+        TERMY_CLIPBOARD_IO,
         TERMY_PROGRESS_NONE,
         TERMY_PROGRESS_NORMAL,
         TERMY_PROGRESS_ERROR,
@@ -394,7 +402,7 @@ fn layouts_match() {
         "termy_input_modes_t" => TermyInputModes {
             app_cursor, app_keypad, bracketed_paste, focus_events, alt_screen, newline, mouse,
             mouse_encoding, kitty_flags, alternate_scroll, mouse_shift, cell_width, cell_height,
-            alt_no_escape, app_escape, modify_other_keys, format_other_keys,
+            alt_no_escape, app_escape, modify_other_keys, format_other_keys, paste_events,
         },
         "termy_key_event_t" => TermyKeyEvent {
             key, codepoint, shifted_codepoint, base_layout_codepoint, mods, action, text, text_len,
@@ -408,6 +416,15 @@ fn layouts_match() {
         },
         "termy_exit_status_t" => TermyExitStatus { exited, code, signal },
         "termy_str_t" => TermyStr { ptr, len },
+        "termy_clipboard_location_t" => TermyClipboardLocation {},
+        "termy_clipboard_error_t" => TermyClipboardError {},
+        "termy_clipboard_item_t" => TermyClipboardItem { mime, data, len },
+        "termy_clipboard_write_t" => TermyClipboardWrite {
+            location, item_count, alias_count, password, name,
+        },
+        "termy_clipboard_mime_read_t" => TermyClipboardMimeRead {
+            location, list_types, ask, mimes, password, name,
+        },
         "termy_desktop_notification_t" => TermyDesktopNotification {
             id, title, body, app_name, types, icon_names, icon_id, buttons, sound, urgency, occasion,
             expires_ms, focus, report, report_close,
