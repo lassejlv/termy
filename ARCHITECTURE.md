@@ -34,7 +34,7 @@ Everything public is re-exported from `lib.rs`. Linux, macOS and Windows (ConPTY
 | `pty` | `Pty`: spawn a child on a pseudo-terminal, read/write/resize/wait/kill; posix_openpt on Unix, ConPTY on Windows; raw bindings declared in `pty/unix_sys.rs` / `pty/windows_sys.rs` (no libc / windows-sys crates) | io |
 | `input` | Key, mouse, paste and focus encoding (legacy xterm + kitty keyboard protocol) given `InputModes` | io |
 | `config` | `Config` + a small TOML-subset parser in `config/toml.rs` | io |
-| `session` | `Session`: Pty + Terminal + poll-free IO threads (one on Unix, reader + control on Windows), wake callback, thread-safe access | io |
+| `session` | `Session`: Pty + Terminal + event-driven IO threads (no timers) (one on Unix, reader + control on Windows), wake callback, thread-safe access | io |
 
 ### parser
 
