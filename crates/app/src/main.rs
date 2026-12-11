@@ -21,6 +21,7 @@ mod search;
 mod selection;
 #[cfg(test)]
 mod tests;
+mod trace;
 mod view;
 
 fn main() {

@@ -57,6 +57,9 @@ fn send(s: &mut Term, ev: &RuneKeyEvent, action: KeyAction, tx: &mut Tx) -> bool
     };
     if key.action != KeyAction::Release && !matches!(key.key, Key::Modifier(_)) {
         s.touch(tx);
+        if let Some(trace) = &s.trace {
+            trace.borrow_mut().key();
+        }
     }
     s.send_with(|modes, out| encode_key(&key, modes, out));
     true

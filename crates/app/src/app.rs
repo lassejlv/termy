@@ -43,6 +43,8 @@ pub struct Term {
     pub notice: Option<Notice>,
     /// The search bar, while it is open.
     pub search: Option<Search>,
+    /// Frame and latency measurements (`TERMY_TRACE`).
+    pub trace: Option<crate::trace::Shared>,
     /// The terminal surface's size in points, which the grid fills.
     pub surface: (f32, f32),
     /// Reloads the config when its file changes; none headless.
@@ -96,12 +98,16 @@ pub enum View {
 pub fn app(config: Config, cwd: Option<PathBuf>, notice: Option<String>) -> App<Term> {
     let metrics = Metrics::measure(&config);
     let transparent = config.window.opacity < 1.0;
+    let trace = crate::trace::new();
+    let traced = trace.clone();
     let app = hooks(App::new(spec(&metrics)).init(move || {
         let mut term = Term::new(config, metrics);
         term.cwd = cwd;
         term.notice = notice.map(|text| Notice { text, since: 0.0 });
+        term.trace = traced;
         term
     }));
+    let app = crate::trace::hooks(app, trace.as_ref());
     let handle = app.handle();
     app.transparent(transparent)
         .on_ready(move |window: &WindowHandle| {
@@ -150,6 +156,7 @@ impl Term {
             dark: true,
             notice: None,
             search: None,
+            trace: None,
             surface: (0.0, 0.0),
             watch: None,
             screen: Screen::default(),
@@ -478,6 +485,9 @@ fn setup(s: &mut Term, waker: Waker) {
 
 fn poll(s: &mut Term, now: f64, tx: &mut Tx) -> bool {
     tx.instant();
+    if let Some(trace) = &s.trace {
+        trace.borrow_mut().poll();
+    }
     if s.backend.exited() {
         tx.close_window();
         return false;
@@ -487,6 +497,9 @@ fn poll(s: &mut Term, now: f64, tx: &mut Tx) -> bool {
         return changed;
     }
     changed |= s.refresh(View::Keep, false);
+    if changed && let Some(trace) = &s.trace {
+        trace.borrow_mut().changed();
+    }
     s.text_blink(now, tx) | s.blink(now, tx) || changed
 }
 
