@@ -16,15 +16,40 @@ cargo run -p termy --release    # a window running your shell
 
 ## The app
 
-`termy` opens one window running `shell.program` from the config, else your login shell. Settings are read once at startup from `$XDG_CONFIG_HOME/termy/config.toml` (else `~/.config/termy/config.toml`); [config.example.toml](config.example.toml) lists every key, and problems are printed to stderr. The window closes when the shell exits.
+`termy` opens a window running `shell.program` from the config, else your login shell; the window closes when its shell exits, and the app when the last window closes. Settings come from `$XDG_CONFIG_HOME/termy/config.toml` (else `~/.config/termy/config.toml`); [config.example.toml](config.example.toml) lists every key with its default.
+
+**Live config.** The file is watched (inotify on Linux, kqueue on macOS) and every window applies a change at once: font, size and line height, padding, theme, cursor and keybindings. A file that no longer parses keeps the config in use; problems show as a one-line notice along the bottom of the window for a few seconds (and on stderr at startup). Scrollback and shell apply to new windows; an opacity change applies at once only in a window that started translucent.
+
+**Themes.** `[theme] name` picks a built-in theme: `tokyo-night` (the default), `catppuccin-mocha`, `catppuccin-latte`, `gruvbox-dark`, `nord`, `solarized-light`, `one-dark`. `name = { light = "catppuccin-latte", dark = "tokyo-night" }` follows the system's light or dark appearance. The other `[theme]` keys (`foreground`, `background`, `cursor`, `selection`, `palette`) override the theme's colors.
+
+**Keybindings.** `[keybindings]` maps chords to actions, e.g. `"ctrl+shift+t" = "new_window"`, and `"ctrl+=" = "none"` gives a chord back to the application. The defaults:
 
 | Action | macOS | Linux |
 | --- | --- | --- |
-| Copy the selection | ⌘C | Ctrl+Shift+C |
-| Paste | ⌘V | Ctrl+Shift+V, Shift+Insert, middle click (primary selection) |
-| Scroll history | wheel | wheel, Shift+PageUp / Shift+PageDown |
-| Select | drag (past the top or bottom edge to scroll); double-click a word, triple-click a line; Shift+drag when an app uses the mouse | same |
-| Open a link (OSC 8) | ⌘+click | Ctrl+click |
+| `copy` the selection | ⌘C | Ctrl+Shift+C |
+| `paste` | ⌘V | Ctrl+Shift+V, Shift+Insert (and middle click: the primary selection) |
+| `new_window` in the shell's directory (OSC 7) | ⌘N | Ctrl+Shift+N |
+| `font_size_up` / `font_size_down` / `font_size_reset` (the grid reflows; the window keeps its size) | ⌘= / ⌘- / ⌘0 | Ctrl+= / Ctrl+- / Ctrl+0 |
+| `search` the scrollback | ⌘F | Ctrl+Shift+F |
+| `scroll_page_up` / `scroll_page_down` | Shift+PageUp / PageDown | same |
+| `scroll_to_top` / `scroll_to_bottom` | ⌘Home / ⌘End | Ctrl+Shift+Home / End |
+| `scroll_to_prompt_prev` / `scroll_to_prompt_next` (OSC 133) | ⌘↑ / ⌘↓ | Ctrl+Shift+Z / X |
+| `select_last_output` of the newest command (OSC 133) | ⌘⇧A | Ctrl+Shift+G |
+| `clear_scrollback` | ⌘K | Ctrl+Shift+K |
+
+Scrolling and prompt actions act on the main screen; full-screen programs get those keys. The search bar takes the keyboard while open: type or paste to search (case-insensitive unless the text has a capital), Enter or ↑ for the next older match, Shift+Enter or ↓ for the next newer one, Esc to close. Matches on screen are highlighted and the bar shows which match is current out of how many.
+
+**Mouse.** Drag selects (past the top or bottom edge to scroll); double-click a word, triple-click a line; Shift+drag when an application uses the mouse. Ctrl+click (⌘+click) opens an OSC 8 link. The wheel scrolls history, or reaches the application.
+
+**Shell integration.** Prompt jumps and output selection need a shell that marks its prompts with OSC 133 (fish and many prompt frameworks do), and new windows start in the directory the shell last reported with OSC 7. For bash:
+
+```sh
+PS1='\[\e]133;A\a\]'"$PS1"'\[\e]133;B\a\]'
+PS0='\e]133;C\a'
+PROMPT_COMMAND='s=$?; printf "\e]133;D;%s\a\e]7;file://%s%s\e\\" "$s" "$HOSTNAME" "$PWD"'
+```
+
+OSC 9 and OSC 777 notifications show along the bottom of the window and ask for attention when it isn't focused.
 
 Building on Linux needs `libxkbcommon-dev` and `libwayland-dev`; drawing needs a Vulkan driver (`mesa-vulkan-drivers` for a software one).
 
