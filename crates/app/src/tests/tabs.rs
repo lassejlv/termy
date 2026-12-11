@@ -12,28 +12,30 @@ use crate::tabs::{Closing, Confirm};
 use std::rc::Rc;
 use termy_engine::config::{PaneFocusEffect, TabCloseVisibility};
 
-fn ctrl_shift() -> Mods {
-    Mods {
-        shift: true,
-        ..ctrl()
-    }
-}
-
 fn ctrl_alt() -> Mods {
     Mods {
         alt: true,
-        ..ctrl()
+        ..open_mods()
     }
 }
 
 fn ctrl_shift_alt() -> Mods {
+    if cfg!(target_os = "macos") {
+        return Mods {
+            shift: true,
+            ..open_mods()
+        };
+    }
     Mods {
         alt: true,
-        ..ctrl_shift()
+        ..shortcut()
     }
 }
 
 fn alt() -> Mods {
+    if cfg!(target_os = "macos") {
+        return open_mods();
+    }
     Mods {
         alt: true,
         ..Mods::default()
@@ -77,16 +79,21 @@ fn panes(rt: &mut Runtime<Term>) -> Vec<(PaneId, [f32; 4], (u16, u16))> {
 fn a_new_tab_runs_its_own_terminal_below_a_tab_bar() {
     let mut rt = runtime("first tab");
     assert_eq!(
-        rt.state.area_top, 0.0,
+        rt.state.area_top,
+        titlebar(),
         "no bar with one tab under a native frame"
     );
     let rows = rt.state.pane().size.1;
-    press(&mut rt, Key::Command('t'), ctrl_shift());
+    press(&mut rt, Key::Command('t'), shortcut());
     rt.frame(FRAME);
     assert_eq!((rt.state.tabs.len(), rt.state.active), (2, 1));
     assert_eq!(rt.state.area_top, BAND);
     assert!(
-        rt.state.pane().size.1 < rows,
+        if titlebar() == 0.0 {
+            rt.state.pane().size.1 < rows
+        } else {
+            rt.state.pane().size.1 == rows
+        },
         "the panes give the bar its room"
     );
     assert!(!with_terminal(&mut rt, |t| t.text()).contains("first tab"));
@@ -106,15 +113,33 @@ fn a_new_tab_runs_its_own_terminal_below_a_tab_bar() {
 fn tabs_cycle_and_move() {
     let mut rt = runtime("");
     for _ in 0..2 {
-        press(&mut rt, Key::Command('t'), ctrl_shift());
+        press(&mut rt, Key::Command('t'), shortcut());
     }
     let order: Vec<PaneId> = rt.state.tabs.iter().map(|t| t.focus).collect();
     assert_eq!(rt.state.active, 2);
     press(&mut rt, Key::Tab, ctrl());
     assert_eq!(rt.state.active, 0, "the next tab wraps around");
-    press(&mut rt, Key::Tab, ctrl_shift());
+    press(
+        &mut rt,
+        Key::Tab,
+        Mods {
+            shift: true,
+            ..ctrl()
+        },
+    );
     assert_eq!(rt.state.active, 2);
-    press(&mut rt, Key::PageUp, ctrl_shift());
+    press(
+        &mut rt,
+        if cfg!(target_os = "macos") {
+            Key::Left
+        } else {
+            Key::PageUp
+        },
+        Mods {
+            shift: true,
+            ..open_mods()
+        },
+    );
     let moved: Vec<PaneId> = rt.state.tabs.iter().map(|t| t.focus).collect();
     assert_eq!(moved, [order[0], order[2], order[1]]);
     assert_eq!(rt.state.active, 1);
@@ -125,13 +150,17 @@ fn tabs_cycle_and_move() {
 #[test]
 fn closing_tabs_keeps_the_window_until_the_last() {
     let mut rt = runtime("");
-    press(&mut rt, Key::Command('t'), ctrl_shift());
-    press(&mut rt, Key::Command('w'), ctrl_shift());
+    press(&mut rt, Key::Command('t'), shortcut());
+    press(&mut rt, Key::Command('w'), shortcut());
     assert_eq!(rt.state.tabs.len(), 1);
     assert!(rt.take_shell_request().is_none());
     rt.frame(FRAME);
-    assert_eq!(rt.state.area_top, 0.0, "the bar goes with the second tab");
-    press(&mut rt, Key::Command('w'), ctrl_shift());
+    assert_eq!(
+        rt.state.area_top,
+        titlebar(),
+        "the bar goes with the second tab"
+    );
+    press(&mut rt, Key::Command('w'), shortcut());
     assert_eq!(rt.take_shell_request(), Some(Shell::Close));
 }
 
@@ -140,7 +169,7 @@ fn splitting_shares_the_pane_and_fits_each_terminal_to_its_half() {
     let mut rt = runtime("");
     let (cols, rows) = rt.state.pane().size;
     let area = rt.state.area;
-    press(&mut rt, Key::Command('o'), ctrl_shift());
+    press(&mut rt, Key::Command('d'), shortcut());
     let p = panes(&mut rt);
     assert_eq!(p.len(), 2);
     assert_eq!(
@@ -159,7 +188,7 @@ fn splitting_shares_the_pane_and_fits_each_terminal_to_its_half() {
         area[2],
         "the halves and the divider fill it"
     );
-    press(&mut rt, Key::Command('e'), ctrl_shift());
+    press(&mut rt, Key::Command('d'), ctrl_shift_alt());
     let p = panes(&mut rt);
     assert_eq!(p.len(), 3);
     assert!(p[2].2.1 < rows / 2 + 1, "split down halves the rows");
@@ -168,7 +197,7 @@ fn splitting_shares_the_pane_and_fits_each_terminal_to_its_half() {
 #[test]
 fn keys_and_clicks_reach_the_focused_pane() {
     let mut rt = runtime("");
-    press(&mut rt, Key::Command('o'), ctrl_shift());
+    press(&mut rt, Key::Command('d'), shortcut());
     let [left, right] = ids(&rt)[..] else {
         panic!("two panes")
     };
@@ -195,23 +224,31 @@ fn keys_and_clicks_reach_the_focused_pane() {
 #[test]
 fn resizing_moves_the_divider_and_equalizing_evens_it_out() {
     let mut rt = runtime("");
-    press(&mut rt, Key::Command('o'), ctrl_shift());
+    press(&mut rt, Key::Command('d'), shortcut());
     let before = panes(&mut rt);
-    press(&mut rt, Key::Left, ctrl_shift_alt());
+    let resize = if cfg!(target_os = "macos") {
+        Mods {
+            ctrl: true,
+            ..open_mods()
+        }
+    } else {
+        ctrl_shift_alt()
+    };
+    press(&mut rt, Key::Left, resize);
     let after = panes(&mut rt);
     assert!(after[0].1[2] < before[0].1[2] && after[1].1[2] > before[1].1[2]);
     assert!(
         after[1].2.0 > before[1].2.0,
         "the right terminal gained columns"
     );
-    press(&mut rt, Key::Command('='), ctrl_shift_alt());
+    press(&mut rt, Key::Command('='), resize);
     assert_eq!(panes(&mut rt), before);
 }
 
 #[test]
 fn dragging_a_divider_moves_it() {
     let mut rt = runtime("");
-    press(&mut rt, Key::Command('o'), ctrl_shift());
+    press(&mut rt, Key::Command('d'), shortcut());
     let before = panes(&mut rt);
     let x = before[1].1[0] - 0.5;
     let y = rt.state.area_top + 100.0;
@@ -229,13 +266,27 @@ fn dragging_a_divider_moves_it() {
 #[test]
 fn zoom_shows_the_focused_pane_alone_and_back() {
     let mut rt = runtime("");
-    press(&mut rt, Key::Command('o'), ctrl_shift());
+    press(&mut rt, Key::Command('d'), shortcut());
     let split = panes(&mut rt);
-    press(&mut rt, Key::Enter, ctrl_shift());
+    press(
+        &mut rt,
+        Key::Enter,
+        Mods {
+            shift: true,
+            ..open_mods()
+        },
+    );
     let zoomed = panes(&mut rt);
     assert_eq!(zoomed.len(), 1);
     assert_eq!(zoomed[0].1, rt.state.area);
-    press(&mut rt, Key::Enter, ctrl_shift());
+    press(
+        &mut rt,
+        Key::Enter,
+        Mods {
+            shift: true,
+            ..open_mods()
+        },
+    );
     assert_eq!(panes(&mut rt), split);
 }
 
@@ -243,11 +294,11 @@ fn zoom_shows_the_focused_pane_alone_and_back() {
 fn closing_a_pane_gives_its_place_to_its_sibling() {
     let mut rt = runtime("");
     let whole = panes(&mut rt);
-    press(&mut rt, Key::Command('o'), ctrl_shift());
+    press(&mut rt, Key::Command('d'), shortcut());
     let [left, _] = ids(&rt)[..] else {
         panic!("two panes")
     };
-    press(&mut rt, Key::Command('w'), ctrl_shift());
+    press(&mut rt, Key::Command('w'), shortcut());
     assert_eq!(ids(&rt), [left]);
     assert_eq!(rt.state.tab().focus, left);
     assert_eq!(panes(&mut rt), whole);
@@ -268,14 +319,14 @@ fn a_titlebar_band_keeps_the_panes_clear_of_the_window_controls() {
         "the panes start below the titlebar"
     );
     let rows = rt.state.pane().size.1;
-    press(&mut rt, Key::Command('='), ctrl());
+    press(&mut rt, Key::Command('='), open_mods());
     assert_eq!(
         rt.state.area_top, BAND,
         "the band keeps its height at any font size"
     );
     assert!(rt.state.pane().size.1 < rows);
     assert!(rt.find("tab-0").is_none(), "one tab: the window's title");
-    press(&mut rt, Key::Command('t'), ctrl_shift());
+    press(&mut rt, Key::Command('t'), shortcut());
     assert!(rt.find("tab-1").is_some(), "the second tab brings the tabs");
     assert_eq!(rt.state.area_top, BAND);
 }
@@ -283,6 +334,7 @@ fn a_titlebar_band_keeps_the_panes_clear_of_the_window_controls() {
 #[test]
 fn a_revealed_full_screen_menu_bar_pushes_the_panes_down() {
     let mut rt = runtime("");
+    rt.set_full_screen(true);
     rt.set_full_screen_top_inset(24.0);
     rt.frame(FRAME);
     rt.frame(FRAME);
@@ -294,7 +346,7 @@ fn closing_a_running_program_asks_first() {
     let mut rt = runtime("");
     run_cat(&mut rt);
     assert_eq!(rt.state.pane().running().as_deref(), Some("cat"));
-    press(&mut rt, Key::Command('w'), ctrl_shift());
+    press(&mut rt, Key::Command('w'), shortcut());
     assert!(rt.state.confirm.is_some(), "a close to confirm");
     let dialog = rt.state.extras.asking.as_ref().expect("a native dialog");
     assert_eq!(dialog.message, "Close this pane?");
@@ -305,7 +357,7 @@ fn closing_a_running_program_asks_first() {
     answer(&mut rt, Some(0));
     assert!(rt.state.confirm.is_none());
     assert!(rt.take_shell_request().is_none(), "cancelled");
-    press(&mut rt, Key::Command('w'), ctrl_shift());
+    press(&mut rt, Key::Command('w'), shortcut());
     answer(&mut rt, Some(1));
     assert_eq!(rt.take_shell_request(), Some(Shell::Close));
 }
@@ -449,23 +501,24 @@ fn explicit_titles_name_the_tab_and_close_buttons_follow_the_config() {
     let label = crate::title::tab(rt.state.tab(), &rt.state.config.tabs);
     assert_eq!(label, "Build");
     assert!(rt.find("close").is_none(), "a lone tab has no close button");
-    press(&mut rt, Key::Command('t'), ctrl_shift());
+    press(&mut rt, Key::Command('t'), shortcut());
     assert!(rt.find("close").is_some(), "always shown");
 }
 
 #[test]
 fn holding_the_tab_switch_modifier_numbers_the_tabs() {
     let mut rt = runtime("");
-    press(&mut rt, Key::Command('t'), ctrl_shift());
+    press(&mut rt, Key::Command('t'), shortcut());
     let held = |pressed| KeyEvent {
         key: Key::Modifier {
-            modifier: Modifier::AltLeft,
+            modifier: if cfg!(target_os = "macos") {
+                Modifier::SuperLeft
+            } else {
+                Modifier::AltLeft
+            },
             pressed,
         },
-        mods: Mods {
-            alt: pressed,
-            ..Mods::default()
-        },
+        mods: if pressed { alt() } else { Mods::default() },
     };
     rt.key(held(true));
     rt.frame(FRAME);
@@ -478,8 +531,8 @@ fn holding_the_tab_switch_modifier_numbers_the_tabs() {
 
 /// Three tabs and the ids of their panes, in tab order.
 fn three_tabs(rt: &mut Runtime<Term>) -> Vec<PaneId> {
-    press(rt, Key::Command('t'), ctrl_shift());
-    press(rt, Key::Command('t'), ctrl_shift());
+    press(rt, Key::Command('t'), shortcut());
+    press(rt, Key::Command('t'), shortcut());
     tab_order(rt)
 }
 
@@ -552,13 +605,13 @@ fn a_tab_dragged_past_the_end_clamps_and_escape_cancels() {
 #[test]
 fn the_font_size_chords_zoom_the_focused_pane_only() {
     let mut rt = runtime("");
-    press(&mut rt, Key::Command('o'), ctrl_shift());
+    press(&mut rt, Key::Command('d'), shortcut());
     let [left, right] = [0, 1].map(|i| rt.state.tab().panes[i].id);
     let cols = |rt: &Runtime<Term>, id| rt.state.tab().pane(id).unwrap().size.0;
     let (l0, r0) = (cols(&rt, left), cols(&rt, right));
     assert_eq!(rt.state.tab().focus, right);
-    press(&mut rt, Key::Command('='), ctrl());
-    press(&mut rt, Key::Command('='), ctrl());
+    press(&mut rt, Key::Command('='), open_mods());
+    press(&mut rt, Key::Command('='), open_mods());
     assert!(cols(&rt, right) < r0, "the focused pane's grid shrinks");
     assert_eq!(cols(&rt, left), l0, "the other pane keeps its cells");
     let pane = |rt: &Runtime<Term>, id| rt.state.tab().pane(id).unwrap().metrics.cell_w;
@@ -581,7 +634,7 @@ fn the_font_size_chords_zoom_the_focused_pane_only() {
         configured + 2.0,
         "the zoom is kept over the new size"
     );
-    press(&mut rt, Key::Command('t'), ctrl_shift());
+    press(&mut rt, Key::Command('t'), shortcut());
     assert_eq!(
         rt.state.font_size(),
         configured,
@@ -595,7 +648,7 @@ fn moving_the_keyboard_rebuilds_only_the_panes_whose_look_changes() {
         |rt: &Runtime<Term>, id| rt.state.tab().pane(id).unwrap().screen.rows()[0].clone();
     for effect in [PaneFocusEffect::SoftSpotlight, PaneFocusEffect::Off] {
         let mut rt = runtime_with("", move |s| s.config.window.pane_focus_effect = effect);
-        press(&mut rt, Key::Command('o'), ctrl_shift());
+        press(&mut rt, Key::Command('d'), shortcut());
         let [left, right] = [0, 1].map(|i| rt.state.tab().panes[i].id);
         let before = [left, right].map(|id| first_row(&rt, id));
         press(&mut rt, Key::Left, ctrl_alt());
@@ -613,18 +666,23 @@ fn moving_the_keyboard_rebuilds_only_the_panes_whose_look_changes() {
 #[test]
 fn pane_focus_actions_walk_the_layout_order() {
     let mut rt = runtime("");
-    press(&mut rt, Key::Command('d'), ctrl_shift());
+    press(&mut rt, Key::Command('d'), shortcut());
     press(&mut rt, Key::Command('d'), ctrl_shift_alt());
     let order = ids(&rt);
     assert_eq!(order.len(), 3, "split right, then down");
     assert_eq!(rt.state.tab().focus, order[2]);
-    press(&mut rt, Key::Command(']'), ctrl_shift());
+    press(&mut rt, Key::Command(']'), shortcut());
     assert_eq!(rt.state.tab().focus, order[0], "the next pane wraps round");
-    press(&mut rt, Key::Command('['), ctrl_shift());
+    press(&mut rt, Key::Command('['), shortcut());
     assert_eq!(rt.state.tab().focus, order[2]);
-    press(&mut rt, Key::Command('2'), ctrl_shift());
+    let by_number = if cfg!(target_os = "macos") {
+        ctrl_alt()
+    } else {
+        shortcut()
+    };
+    press(&mut rt, Key::Command('2'), by_number);
     assert_eq!(rt.state.tab().focus, order[1]);
-    press(&mut rt, Key::Command('9'), ctrl_shift());
+    press(&mut rt, Key::Command('9'), by_number);
     assert_eq!(rt.state.tab().focus, order[2], "9 is the last pane");
 }
 
@@ -635,7 +693,7 @@ fn tab_title(rt: &Runtime<Term>) -> String {
 #[test]
 fn a_tab_is_renamed_in_place_and_escape_or_an_empty_name_undo_it() {
     let mut rt = runtime("");
-    press(&mut rt, Key::Command('t'), ctrl_shift());
+    press(&mut rt, Key::Command('t'), shortcut());
     let automatic = tab_title(&rt);
     press(&mut rt, Key::Command('i'), ctrl_shift_alt());
     assert!(
@@ -655,7 +713,7 @@ fn a_tab_is_renamed_in_place_and_escape_or_an_empty_name_undo_it() {
     assert_eq!(tab_title(&rt), "Deploy", "escape drops the edit");
 
     press(&mut rt, Key::Command('i'), ctrl_shift_alt());
-    press(&mut rt, Key::Command('a'), ctrl_shift());
+    press(&mut rt, Key::Command('a'), shortcut());
     press(&mut rt, Key::Backspace, Mods::default());
     press(&mut rt, Key::Enter, Mods::default());
     assert_eq!(rt.state.tab().name, None);
@@ -698,7 +756,7 @@ fn the_tab_bar_toggles_over_the_config_until_it_changes() {
     assert!(rt.find("tab-0").is_none(), "one tab: no tab bar");
     press(&mut rt, Key::Command('t'), ctrl_shift_alt());
     assert!(rt.find("tab-0").is_some());
-    press(&mut rt, Key::Command('t'), ctrl_shift());
+    press(&mut rt, Key::Command('t'), shortcut());
     press(&mut rt, Key::Command('t'), ctrl_shift_alt());
     assert!(rt.find("tab-0").is_none(), "hidden with two tabs too");
     let mut config = rt.state.config.clone();
@@ -719,7 +777,7 @@ fn a_tab_put_away_keeps_only_inactive_tab_lines_of_history() {
             .expect("a terminal")
     };
     assert!(history(&mut rt) > 50);
-    press(&mut rt, Key::Command('t'), ctrl_shift());
+    press(&mut rt, Key::Command('t'), shortcut());
     assert_eq!(history(&mut rt), 5, "the oldest lines go");
     press(&mut rt, Key::Command('1'), alt());
     feed(&mut rt, &lines);

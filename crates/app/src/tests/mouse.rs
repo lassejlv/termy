@@ -25,9 +25,9 @@ fn sgr_pixel_reports_give_device_pixels_from_the_text_area() {
     let expected = format!(
         "\x1b[<35;{};{}M\x1b[<35;{};{}M",
         px(x, m.pad[0]),
-        px(y, m.pad[1]),
+        px(y, m.pad[1] + rt.state.area_top),
         px(x + 1.0, m.pad[0]),
-        px(y, m.pad[1])
+        px(y, m.pad[1] + rt.state.area_top)
     );
     assert_eq!(String::from_utf8(sent(&mut rt)).unwrap(), expected);
 }

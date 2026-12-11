@@ -124,10 +124,7 @@ fn copy_and_paste_chords_work_on_a_non_latin_layout() {
     let clipboard = rune::clipboard::memory();
     rt.use_clipboard(&clipboard);
     drag(&mut rt, (0, 0), (5, 0));
-    let ctrl_shift = Mods {
-        shift: true,
-        ..ctrl()
-    };
+    let ctrl_shift = shortcut();
     press_physical(
         &mut rt,
         PhysicalKeyCode::KeyC,
@@ -153,10 +150,7 @@ fn copy_and_paste_chords_work_on_a_non_latin_layout() {
 #[test]
 fn releases_of_keys_the_window_kept_are_not_reported() {
     let mut rt = runtime("\x1b[>3u");
-    let ctrl_shift = Mods {
-        shift: true,
-        ..ctrl()
-    };
+    let ctrl_shift = shortcut();
     let copy = |rt: &mut Runtime<Term>, pressed| {
         physical_key(
             rt,
@@ -190,10 +184,7 @@ fn releases_of_keys_the_window_kept_are_not_reported() {
         b"a\x1b[97;1:3u",
         "an unbound key reports both"
     );
-    let find = Mods {
-        shift: true,
-        ..ctrl()
-    };
+    let find = shortcut();
     physical_key(
         &mut rt,
         PhysicalKeyCode::KeyF,
@@ -323,14 +314,7 @@ fn the_paste_shortcut_and_middle_click_paste() {
     let clipboard = rune::clipboard::memory();
     rt.use_clipboard(&clipboard);
     clipboard.set_text("make\n");
-    press(
-        &mut rt,
-        Key::Command('v'),
-        Mods {
-            shift: true,
-            ..ctrl()
-        },
-    );
+    press(&mut rt, Key::Command('v'), shortcut());
     rt.frame(FRAME);
     assert_eq!(sent(&mut rt), b"make\r");
     clipboard.set_primary_text("from primary");
@@ -441,10 +425,7 @@ fn lone_modifiers_reach_kittys_report_all_keys() {
 fn clear_screen_keeps_the_prompt_line_at_the_top() {
     let lines: String = (0..100).map(|i| format!("line {i}\r\n")).collect();
     let mut rt = runtime(&format!("{lines}$ make"));
-    let ctrl_shift = Mods {
-        shift: true,
-        ..ctrl()
-    };
+    let ctrl_shift = shortcut();
     press(&mut rt, Key::Command('k'), ctrl_shift);
     assert_eq!(with_terminal(&mut rt, |t| t.history_len()), 0);
     let top = with_terminal(&mut rt, |t| t.text());

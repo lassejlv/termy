@@ -6,10 +6,7 @@ use termy_engine::{PointerShape, ProgressState, StatusState};
 use super::*;
 
 fn two_tabs(rt: &mut Runtime<Term>) {
-    let mods = Mods {
-        shift: true,
-        ..ctrl()
-    };
+    let mods = shortcut();
     press(rt, Key::Command('t'), mods);
     press(rt, Key::Tab, ctrl());
 }

@@ -8,7 +8,7 @@ use super::*;
 fn ctrl_shift() -> Mods {
     Mods {
         shift: true,
-        ..ctrl()
+        ..open_mods()
     }
 }
 
@@ -21,7 +21,7 @@ fn font_size_chords_change_the_grid_and_keep_the_window() {
     let mut rt = runtime("$ ");
     let (cols, rows) = rt.state.pane().size;
     let window = rt.state.area;
-    press(&mut rt, Key::Command('='), ctrl());
+    press(&mut rt, Key::Command('='), open_mods());
     assert_eq!(rt.state.font_size(), 15.0);
     let (wider, taller) = rt.state.pane().size;
     assert!(wider < cols && taller <= rows, "{:?}", rt.state.pane().size);
@@ -33,11 +33,11 @@ fn font_size_chords_change_the_grid_and_keep_the_window() {
     press(&mut rt, Key::Command('+'), ctrl_shift());
     assert_eq!(rt.state.font_size(), 16.0);
     for _ in 0..3 {
-        press(&mut rt, Key::Command('-'), ctrl());
+        press(&mut rt, Key::Command('-'), open_mods());
     }
     assert_eq!(rt.state.font_size(), 13.0);
     assert!(rt.state.pane().size.0 > cols);
-    press(&mut rt, Key::Command('0'), ctrl());
+    press(&mut rt, Key::Command('0'), open_mods());
     assert_eq!(rt.state.font_size(), 14.0);
     assert_eq!(rt.state.pane().size, (cols, rows));
     assert_eq!(rt.state.area, window, "the window keeps its size");
@@ -79,10 +79,7 @@ fn an_unbound_chord_reaches_the_shell_and_a_rebound_one_runs_its_action() {
 #[test]
 fn history_chords_scroll_the_main_screen_and_pass_through_on_the_alternate_one() {
     let mut rt = runtime(&"line\r\n".repeat(100));
-    let top = Mods {
-        shift: true,
-        ..ctrl()
-    };
+    let top = shortcut();
     press(&mut rt, Key::Home, top);
     let history = with_terminal(&mut rt, |t| t.history_len());
     assert_eq!(with_terminal(&mut rt, |t| t.display_offset()), history);
@@ -244,14 +241,19 @@ fn top_row(rt: &mut Runtime<Term>) -> String {
 #[test]
 fn prompt_chords_jump_between_marked_prompts() {
     let mut rt = runtime(&marked_commands());
-    let prev = ctrl_shift();
-    press(&mut rt, Key::Command('z'), prev);
+    let prev = shortcut();
+    let (up, down) = if cfg!(target_os = "macos") {
+        (Key::Up, Key::Down)
+    } else {
+        (Key::Command('z'), Key::Command('x'))
+    };
+    press(&mut rt, up.clone(), prev);
     assert_eq!(top_row(&mut rt), "$ cmd3");
-    press(&mut rt, Key::Command('z'), prev);
+    press(&mut rt, up, prev);
     assert_eq!(top_row(&mut rt), "$ cmd2");
-    press(&mut rt, Key::Command('x'), prev);
+    press(&mut rt, down.clone(), prev);
     assert_eq!(top_row(&mut rt), "$ cmd3");
-    press(&mut rt, Key::Command('x'), prev);
+    press(&mut rt, down, prev);
     assert_eq!(
         with_terminal(&mut rt, |t| t.display_offset()),
         0,
@@ -263,7 +265,11 @@ fn prompt_chords_jump_between_marked_prompts() {
 #[test]
 fn the_last_commands_output_is_selected() {
     let mut rt = runtime(&marked_commands());
-    press(&mut rt, Key::Command('g'), ctrl_shift());
+    press(
+        &mut rt,
+        Key::Command(if cfg!(target_os = "macos") { 'a' } else { 'g' }),
+        ctrl_shift(),
+    );
     let text = rt.state.selected_text();
     let lines: Vec<_> = text.lines().collect();
     assert_eq!(lines.first(), Some(&"out3 0"));
@@ -354,7 +360,7 @@ fn a_program_resize_moves_the_window_when_it_fits_and_is_undone_when_not() {
     );
     // The host resizes the window as asked (a headless Runtime only records the request).
     let size = rt.state.metrics.window_size(50, 12);
-    rt.set_viewport(size, 2.0);
+    rt.set_viewport((size.0, size.1 + rt.state.area_top), 2.0);
     rt.frame(FRAME);
     rt.frame(FRAME);
     assert_eq!(

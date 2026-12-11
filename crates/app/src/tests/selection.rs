@@ -109,14 +109,7 @@ fn drag_selects_and_the_copy_shortcut_copies() {
     rt.use_clipboard(&clipboard);
     drag(&mut rt, (6, 0), (5, 1));
     assert_eq!(rt.state.selected_text(), "line\nsecond");
-    press(
-        &mut rt,
-        Key::Command('c'),
-        Mods {
-            shift: true,
-            ..ctrl()
-        },
-    );
+    press(&mut rt, Key::Command('c'), shortcut());
     rt.frame(FRAME);
     assert_eq!(
         clipboard.text().as_deref().map(String::as_str),
@@ -264,10 +257,7 @@ fn select_all_takes_the_scrollback_and_the_screen_and_copies() {
     let mut rt = runtime(&format!("{lines}$ "));
     let board = rune::clipboard::memory();
     rt.use_clipboard(&board);
-    let ctrl_shift = Mods {
-        shift: true,
-        ..ctrl()
-    };
+    let ctrl_shift = shortcut();
     press(&mut rt, Key::Command('a'), ctrl_shift);
     let text = rt.state.selected_text();
     assert!(text.starts_with("line 0\n"), "{text:?}");

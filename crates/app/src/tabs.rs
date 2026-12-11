@@ -14,6 +14,8 @@ use crate::pane::Pane;
 const RESIZE_CELLS: f32 = 4.0;
 
 pub struct Tab {
+    /// The founding pane's unique ID, retained even after that pane exits.
+    id: PaneId,
     pub panes: Vec<Pane>,
     pub root: Node,
     pub focus: PaneId,
@@ -35,6 +37,7 @@ pub struct Tab {
 impl Tab {
     pub fn new(pane: Pane) -> Tab {
         Tab {
+            id: pane.id,
             focus: pane.id,
             root: Node::Pane(pane.id),
             panes: vec![pane],
@@ -94,7 +97,7 @@ pub struct TabDrag {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Closing {
     Pane(PaneId),
-    Tab(usize),
+    Tab(PaneId),
     Window,
 }
 
@@ -385,7 +388,10 @@ impl Term {
     pub fn close_tab(&mut self, index: usize, tx: &mut Tx) {
         match self.tabs[index].panes.iter().find_map(|p| self.ask_for(p)) {
             Some(program) => {
-                self.confirm = Some(Confirm::Close(Closing::Tab(index), Some(program)));
+                self.confirm = Some(Confirm::Close(
+                    Closing::Tab(self.tabs[index].id),
+                    Some(program),
+                ));
             }
             None => self.remove_tab(index, tx),
         }
@@ -424,8 +430,11 @@ impl Term {
                     self.remove_pane(tab, id, tx);
                 }
             }
-            Closing::Tab(index) if index < self.tabs.len() => self.remove_tab(index, tx),
-            Closing::Tab(_) => {}
+            Closing::Tab(id) => {
+                if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
+                    self.remove_tab(index, tx);
+                }
+            }
             Closing::Window => {
                 self.closed = true;
                 tx.close_window();
@@ -458,6 +467,10 @@ impl Term {
 
     /// Closes tab `index` and the shells in it; the window goes with the last tab.
     pub fn remove_tab(&mut self, index: usize, tx: &mut Tx) {
+        if matches!(self.confirm, Some(Confirm::Close(Closing::Tab(id), _)) if id == self.tabs[index].id)
+        {
+            self.confirm = None;
+        }
         if self.tabs.len() <= 1 {
             self.closed = true;
             tx.close_window();

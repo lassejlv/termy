@@ -312,10 +312,10 @@ pub fn on_leave(s: &mut Term, inside: bool, tx: &mut Tx) {
 /// Opens a link with the platform's opener, for the schemes in `OPENABLE`.
 fn open(link: &Hyperlink, tx: &mut Tx) {
     let uri = link.uri();
-    if !OPENABLE
-        .iter()
-        .any(|scheme| uri.len() > scheme.len() && uri[..scheme.len()].eq_ignore_ascii_case(scheme))
-    {
+    if !OPENABLE.iter().any(|scheme| {
+        uri.len() > scheme.len()
+            && uri.as_bytes()[..scheme.len()].eq_ignore_ascii_case(scheme.as_bytes())
+    }) {
         eprintln!("termy: not opening {uri:?}: unsupported link scheme");
         return;
     }

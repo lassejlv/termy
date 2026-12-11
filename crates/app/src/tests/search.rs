@@ -4,14 +4,7 @@
 use super::*;
 
 fn open_search(rt: &mut Runtime<Term>) {
-    press(
-        rt,
-        Key::Command('f'),
-        Mods {
-            shift: true,
-            ..ctrl()
-        },
-    );
+    press(rt, Key::Command('f'), shortcut());
 }
 
 fn search_state(rt: &Runtime<Term>) -> (String, (usize, usize), Option<u16>) {
@@ -121,10 +114,7 @@ fn editing_chords_stay_with_the_find_field() {
         press(&mut rt, text(c), Mods::default());
     }
     assert_eq!(search_state(&rt).0, "there");
-    let ctrl_shift = Mods {
-        shift: true,
-        ..ctrl()
-    };
+    let ctrl_shift = shortcut();
     press(&mut rt, Key::Command('a'), ctrl_shift);
     assert!(rt.state.selection().is_none(), "select_all is the field's");
     let field = &rt.state.pane().search.as_ref().unwrap().field;
@@ -162,13 +152,21 @@ fn search_chords_act_only_while_the_panel_is_open() {
         press(&mut rt, text(c), Mods::default());
     }
     assert_eq!(search_state(&rt).1, (1, 20));
-    press(&mut rt, Key::Function(3), Mods::default());
-    assert_eq!(search_state(&rt).1, (2, 20), "F3: the next older match");
-    let shift = Mods {
-        shift: true,
-        ..Mods::default()
+    let (key, mods) = if cfg!(target_os = "macos") {
+        (Key::Command('g'), open_mods())
+    } else {
+        (Key::Function(3), Mods::default())
     };
-    press(&mut rt, Key::Function(3), shift);
+    press(&mut rt, key.clone(), mods);
+    assert_eq!(search_state(&rt).1, (2, 20), "the next older match");
+    press(
+        &mut rt,
+        key,
+        Mods {
+            shift: true,
+            ..mods
+        },
+    );
     assert_eq!(search_state(&rt).1, (1, 20));
     press(&mut rt, Key::Escape, Mods::default());
     assert!(rt.state.pane().search.is_none());
@@ -181,9 +179,8 @@ fn the_regex_toggle_searches_by_pattern_and_says_when_it_isnt_one() {
     let mut rt = runtime(&log);
     open_search(&mut rt);
     let regex = Mods {
-        shift: true,
         alt: true,
-        ..ctrl()
+        ..shortcut()
     };
     press(&mut rt, Key::Command('r'), regex);
     assert!(rt.state.pane().search.as_ref().unwrap().regex);

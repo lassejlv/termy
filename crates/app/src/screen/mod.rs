@@ -171,14 +171,14 @@ impl Screen {
             }
             let line = top + u64::from(y);
             let selected = look.selection.and_then(|s| s.columns(line, cols));
-            let (content, blinks) = fingerprint(t, y, look);
+            let (content, effects, blinks) = fingerprint(t, y, look);
             // A reordered row's look also depends on the rest of its paragraph.
-            let content = match self.builder.visual.read(t, y) {
-                Some(order) => mix(content, order),
-                None => content,
+            let rendering = match self.builder.visual.read(t, y) {
+                Some(order) => mix(effects, order),
+                None => effects,
             };
             let mut key = mix(
-                content,
+                mix(content, rendering),
                 selected.map_or(u64::MAX, |(a, b)| u64::from(a) << 16 | u64::from(b)),
             );
             self.hits.clear();

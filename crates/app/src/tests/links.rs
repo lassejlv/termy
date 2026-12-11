@@ -130,7 +130,7 @@ fn a_path_shows_once_found_and_opens_in_the_editor_at_its_line() {
     let cwd = dir.to_string_lossy().into_owned();
     let marker = dir.join("opened");
     let template = format!(
-        "printf '%s %s:%s' {{path}} {{line}} {{col}} > '{}'",
+        r#"/bin/sh -c 'printf "%s %s:%s" "$1" "$2" "$3" > "$4"' editor "{{path}}" {{line}} {{col}} "{}""#,
         marker.display()
     );
     let mut rt = runtime_with_handle(

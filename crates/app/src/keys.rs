@@ -329,14 +329,21 @@ pub fn binding(
         _ => None,
     };
     let shifted = mods.contains(ChordMods::SHIFT).then_some(typed).flatten();
-    keybindings
-        .iter()
-        .find(|&&(chord, action)| {
-            let hit = (chord.mods == mods && (chord.key == key || us == Some(chord.key)))
-                || (shifted == Some(chord.key) && chord.mods == mods.without(ChordMods::SHIFT));
-            hit && !(alt_screen && history(action))
-        })
-        .map(|&(_, action)| action)
+    // A shifted glyph is a fallback, never a reason to shadow an exact
+    // binding later in the list (e.g. Cmd+Shift+D versus Cmd+D).
+    let mut fallback = None;
+    for &(chord, action) in keybindings.iter() {
+        if alt_screen && history(action) {
+            continue;
+        }
+        if chord.mods == mods && (chord.key == key || us == Some(chord.key)) {
+            return Some(action);
+        }
+        if shifted == Some(chord.key) && chord.mods == mods.without(ChordMods::SHIFT) {
+            fallback = Some(action);
+        }
+    }
+    fallback
 }
 
 /// Actions that move through the main screen's history.

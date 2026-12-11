@@ -15,7 +15,7 @@ use crate::layout::PaneId;
 /// A pane's images as last read from its terminal.
 #[derive(Default)]
 pub struct Images {
-    generation: u64,
+    generation: (u64, u64, bool, u16, u16),
     placements: Vec<ImagePlacement>,
     /// Pixels by image, with the version they hold.
     textures: HashMap<ImageId, (u32, Pixels, [u32; 2])>,
@@ -31,21 +31,27 @@ pub enum Layer {
 impl Images {
     /// Re-reads placements and pixels when the terminal's images changed; whether they did.
     pub fn sync(&mut self, t: &Terminal) -> bool {
-        let generation = t.images_generation();
+        let generation = (
+            t.images_generation(),
+            t.viewport_line(0),
+            t.is_alt_screen(),
+            t.cols(),
+            t.rows(),
+        );
         if generation == self.generation {
             return false;
         }
         self.generation = generation;
         t.image_placements(&mut self.placements);
-        let placements = &self.placements;
-        self.textures
-            .retain(|id, _| placements.iter().any(|p| p.image == *id));
-        for p in placements {
-            let Some(view) = t.image(p.image) else {
+        let visible: std::collections::HashSet<_> =
+            self.placements.iter().map(|p| p.image).collect();
+        self.textures.retain(|id, _| visible.contains(id));
+        for id in visible {
+            let Some(view) = t.image(id) else {
                 continue;
             };
             let size = [view.width, view.height];
-            match self.textures.get_mut(&p.image) {
+            match self.textures.get_mut(&id) {
                 Some((version, _, _)) if *version == view.version => {}
                 Some((version, pixels, held)) => {
                     pixels.set(view.width, view.height, view.rgba.to_vec());
@@ -53,7 +59,7 @@ impl Images {
                 }
                 None => {
                     let pixels = Pixels::from_rgba(view.width, view.height, view.rgba.to_vec());
-                    self.textures.insert(p.image, (view.version, pixels, size));
+                    self.textures.insert(id, (view.version, pixels, size));
                 }
             }
         }

@@ -20,7 +20,7 @@ fn runtime_with(output: &str, prepare: impl FnOnce(&mut Term) + 'static) -> Runt
     let config = Config::default();
     let metrics = Metrics::measure(&config, 2.0);
     let spec = app::spec(&metrics);
-    let size = spec.size;
+    let size = (spec.size.0, spec.size.1 + titlebar());
     let output = output.to_owned();
     let app = App::new(spec).init(move || {
         let mut term = Term::new(config, &metrics);
@@ -74,6 +74,22 @@ fn ctrl() -> Mods {
     }
 }
 
+fn titlebar() -> f32 {
+    if crate::chrome::mac() {
+        crate::chrome::BAND
+    } else {
+        0.0
+    }
+}
+
+/// Cmd on macOS, Ctrl+Shift on the other platforms.
+fn shortcut() -> Mods {
+    Mods {
+        shift: !cfg!(target_os = "macos"),
+        ..open_mods()
+    }
+}
+
 /// The default `[links] open_modifier`: ⌘ on macOS, Ctrl elsewhere.
 fn open_mods() -> Mods {
     if cfg!(target_os = "macos") {
@@ -92,7 +108,7 @@ fn cell(rt: &Runtime<Term>, col: u16, row: u16) -> (f32, f32) {
     let m = &rt.state.metrics;
     (
         m.pad[0] + (f32::from(col) + 0.5) * m.cell_w,
-        m.pad[1] + (f32::from(row) + 0.5) * m.cell_h,
+        rt.state.area_top + m.pad[1] + (f32::from(row) + 0.5) * m.cell_h,
     )
 }
 
@@ -132,6 +148,7 @@ fn resizing_the_window_resizes_the_grid() {
     let m = rt.state.metrics;
     assert_eq!(rt.state.pane().size, (80, 24));
     let (w, h) = m.window_size(100, 30);
+    let h = h + rt.state.area_top;
     rt.set_viewport((w, h), 2.0);
     rt.frame(FRAME);
     rt.frame(FRAME);

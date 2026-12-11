@@ -19,8 +19,8 @@ use crate::editor::tab_editor;
 pub struct Hover {
     /// Underlined, and opened by a click with the modifier.
     pub link: Option<Link>,
-    /// The span of a path whose existence a thread is checking.
-    probing: Option<(Point, Point)>,
+    /// Full detection, including directory-dependent candidates, shown or being probed.
+    detected: Option<Detected>,
     /// The open modifier is held with the pointer over the pane.
     pub held: bool,
 }
@@ -69,14 +69,6 @@ pub fn held(open: OpenModifier, mods: &RuneMods, change: Option<(rune::Modifier,
     }
 }
 
-impl Hover {
-    pub fn contains(&self, p: Point) -> bool {
-        self.link
-            .as_ref()
-            .is_some_and(|l| l.start <= p && p <= l.end)
-    }
-}
-
 impl Term {
     /// Detects the link at viewport cell `cell` while `held`, else drops it. Returns whether
     /// the underlined link (then the rows are refreshed) or the held state changed.
@@ -93,16 +85,14 @@ impl Term {
                     t.detect_at(Point { line, col }, options)
                 })?
             });
-        let span = found.as_ref().map(|d| (d.start, d.end));
         let hover = &mut self.pane_mut().links;
         let held = held && cell.is_some();
         let toggled = hover.held != held;
         hover.held = held;
-        let shown = hover.link.as_ref().map(|l| (l.start, l.end));
-        if span.is_some() && (shown == span || hover.probing == span) {
+        if found == hover.detected {
             return toggled;
         }
-        hover.probing = None;
+        hover.detected = found.clone();
         let mut changed = hover.link.take().is_some();
         match found {
             Some(d) if d.kind == Kind::Url => {
@@ -114,8 +104,7 @@ impl Term {
                 changed = true;
             }
             Some(d) => {
-                hover.probing = span;
-                self.probe(d);
+                self.probe(d, cell.expect("detected at a cell"), options);
             }
             None => {}
         }
@@ -127,12 +116,11 @@ impl Term {
 
     /// Looks for path `d` on disk on a thread; the first candidate there becomes the hovered
     /// link, unless the pointer moved on meanwhile.
-    fn probe(&mut self, d: Detected) {
+    fn probe(&mut self, d: Detected, (col, row): (u16, u16), options: DetectOptions) {
         let Some(handle) = self.handle.clone() else {
             return;
         };
         let id = self.pane().id;
-        let span = (d.start, d.end);
         let home = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).ok();
         let spawned = std::thread::Builder::new()
             .name("termy-link-probe".into())
@@ -157,12 +145,26 @@ impl Term {
                 handle.update(move |s: &mut Term, tx: &mut Tx| {
                     s.on_pane(id, |s| {
                         let pane = s.pane_mut();
-                        let hover = &mut pane.links;
-                        if pane.id != id || hover.probing != Some(span) {
+                        if pane.id != id || pane.links.detected.as_ref() != Some(&d) {
                             return;
                         }
-                        hover.probing = None;
-                        hover.link = Some(link);
+                        let current = pane
+                            .backend
+                            .with_terminal(|t| {
+                                t.detect_at(
+                                    Point {
+                                        line: t.viewport_line(row),
+                                        col,
+                                    },
+                                    options,
+                                )
+                            })
+                            .flatten();
+                        if current != Some(d) {
+                            pane.links.detected = None;
+                            return;
+                        }
+                        pane.links.link = Some(link);
                         tx.instant();
                         s.refresh(View::Keep, true);
                     });
@@ -175,12 +177,29 @@ impl Term {
 
     /// Opens the underlined link if it covers viewport cell `cell`. Returns whether it did.
     pub fn open_link_at(&mut self, (col, row): (u16, u16), tx: &mut Tx) -> bool {
-        let hit = self.pane_mut().backend.with_terminal(|t| Point {
-            line: t.viewport_line(row),
-            col,
-        });
+        let options = DetectOptions {
+            urls: self.config.links.detect_urls,
+            paths: self.config.links.detect_paths,
+        };
+        let current = self
+            .pane_mut()
+            .backend
+            .with_terminal(|t| {
+                t.detect_at(
+                    Point {
+                        line: t.viewport_line(row),
+                        col,
+                    },
+                    options,
+                )
+            })
+            .flatten();
         let hover = &self.pane().links;
-        let Some(link) = hit.filter(|&p| hover.contains(p)).and(hover.link.clone()) else {
+        let Some(link) = hover
+            .link
+            .clone()
+            .filter(|_| current.is_some() && current == hover.detected)
+        else {
             return false;
         };
         let var = |name| std::env::var(name).ok();
@@ -270,16 +289,16 @@ pub fn launch(
     }
     let template = config.editor.trim();
     if !template.is_empty() {
-        let fill = |s: &str, path: &str| {
-            s.replace("{path}", path)
+        let Some(mut args) = editor_args(template) else {
+            return system(path);
+        };
+        for arg in &mut args {
+            *arg = arg
                 .replace("{line}", &line.unwrap_or(1).to_string())
                 .replace("{col}", &column.unwrap_or(1).to_string())
-        };
-        return Launch::Run(if os == "windows" {
-            template.split_whitespace().map(|a| fill(a, path)).collect()
-        } else {
-            vec!["/bin/sh".into(), "-c".into(), fill(template, &quote(path))]
-        });
+                .replace("{path}", path);
+        }
+        return Launch::Run(args);
     }
     if os == "windows"
         || ![&visual, &editor]
@@ -296,9 +315,40 @@ pub fn launch(
     Launch::Tab(command)
 }
 
-/// `s` as one word for `/bin/sh`.
-fn quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
+/// Split trusted configuration before inserting any filename. Quotes group words;
+/// backslashes in Windows paths are literal. Never run the result through a shell.
+fn editor_args(template: &str) -> Option<Vec<String>> {
+    let mut args = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut started = false;
+    for c in template.chars() {
+        if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() && matches!(c, '\'' | '"') {
+            quote = Some(c);
+            started = true;
+        } else if quote.is_none() && c.is_whitespace() {
+            if started {
+                args.push(std::mem::take(&mut word));
+                started = false;
+            }
+        } else {
+            word.push(c);
+            started = true;
+        }
+    }
+    if started {
+        args.push(word);
+    }
+    if quote.is_some()
+        || args
+            .first()
+            .is_none_or(|a| a.is_empty() || a.contains("{path}"))
+    {
+        return None;
+    }
+    Some(args)
 }
 
 #[cfg(test)]
@@ -375,8 +425,14 @@ mod tests {
         config.editor = "code -g {path}:{line}:{col}".into();
         assert_eq!(
             launch(&path(false, Some(3)), &config, "linux", vim()),
-            run(&["/bin/sh", "-c", r"code -g '/w/it'\''s.rs':3:1"])
+            run(&["code", "-g", "/w/it's.rs:3:1"])
         );
+        config.editor = r#""My Editor" --goto "{path}:{line}""#.into();
+        assert_eq!(
+            launch(&path(false, Some(3)), &config, "linux", vim()),
+            run(&["My Editor", "--goto", "/w/it's.rs:3"])
+        );
+        config.editor = "code -g {path}:{line}:{col}".into();
         assert_eq!(
             launch(&path(false, None), &config, "windows", none()),
             run(&["code", "-g", "/w/it's.rs:1:1"])

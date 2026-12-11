@@ -82,6 +82,7 @@ pub struct Term {
     pub area: Rect,
     /// Where the panes' area starts down the window: below the band.
     pub area_top: f32,
+    local_only: bool,
     /// Device pixels a point at the last layout.
     pub scale: f32,
     /// The window is closing: nothing more to do.
@@ -236,6 +237,7 @@ impl Term {
             tab_offset: rune::Live::new([0.0, 0.0]),
             area: [0.0; 4],
             area_top: 0.0,
+            local_only: false,
             scale: metrics.scale,
             closed: false,
             target: None,
@@ -282,6 +284,11 @@ impl Term {
 
     /// Shows `bytes` in the current pane's terminal with no shell (a scene, or a message).
     pub fn show(&mut self, bytes: &[u8]) {
+        self.local_only = true;
+        self.show_local(bytes);
+    }
+
+    fn show_local(&mut self, bytes: &[u8]) {
         let size = self.pane().size;
         self.pane_mut().backend = Backend::local(&self.config, size.0, size.1, bytes);
         self.apply_theme();
@@ -291,15 +298,10 @@ impl Term {
     /// Starts pane `id`'s shell; in a window without shells (headless, a scene, a test), an
     /// empty terminal the app feeds.
     pub fn start(&mut self, id: PaneId) {
-        let shells = !rune::is_headless()
-            && !self
-                .tabs
-                .iter()
-                .flat_map(|t| &t.panes)
-                .any(|p| matches!(p.backend, Backend::Local(_)));
+        let shells = !rune::is_headless() && !self.local_only;
         self.on_pane(id, |s| match s.waker.clone() {
             Some(waker) if shells => s.spawn(waker),
-            _ => s.show(b""),
+            _ => s.show_local(b""),
         });
     }
 
@@ -331,7 +333,7 @@ impl Term {
             Err(err) => {
                 eprintln!("termy: could not start the shell: {err}");
                 let msg = format!("\x1b[31mtermy: could not start the shell: {err}\x1b[0m\r\n");
-                self.show(msg.as_bytes());
+                self.show_local(msg.as_bytes());
             }
         }
     }

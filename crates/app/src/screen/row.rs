@@ -124,6 +124,7 @@ pub(super) struct Builder {
     /// Pinned text by its width in cells less one, then by the font size that fits its ink in
     /// those cells (a symbol from a fallback font can be wider than the cells it covers).
     sizes: Vec<HashMap<Box<str>, f32>>,
+    size_bytes: usize,
     /// The display order of the row being built.
     pub(super) visual: Visual,
 }
@@ -133,6 +134,7 @@ impl Builder {
     pub(super) fn forget_measures(&mut self) {
         self.fits.clear();
         self.sizes.clear();
+        self.size_bytes = 0;
     }
 
     /// Reads viewport row `y` into the buffers.
@@ -358,13 +360,16 @@ impl Builder {
     fn fit_pins(&mut self, m: &Metrics) {
         for p in &mut self.pins {
             let cells = usize::from(p.width.max(1));
+            const CACHE_LIMIT: usize = 512 * 1024;
+            let cost = p.text.len() + 64;
+            if self.size_bytes + cost > CACHE_LIMIT {
+                self.sizes.clear();
+                self.size_bytes = 0;
+            }
             if self.sizes.len() < cells {
                 self.sizes.resize_with(cells, HashMap::new);
             }
             let sizes = &mut self.sizes[cells - 1];
-            if sizes.len() > 4096 {
-                sizes.clear();
-            }
             let text = &self.pin_text[p.text.clone()];
             p.size = match sizes.get(text) {
                 Some(&size) => size,
@@ -380,7 +385,10 @@ impl Builder {
                     } else {
                         m.style.size
                     };
-                    sizes.insert(Box::from(text), size);
+                    if cost <= CACHE_LIMIT {
+                        self.size_bytes += cost;
+                        sizes.insert(Box::from(text), size);
+                    }
                     size
                 }
             };
@@ -609,11 +617,12 @@ fn decoration(shape: Shape, d: &Deco, m: &Metrics) -> Shape {
 /// colours and attributes of its style, grapheme clusters, the hovered link's cells, whether
 /// the row wraps and, when it has blinking text, the blink's phase. Cheap next to building the
 /// row, so moved rows are found without building. Also says whether the row blinks.
-pub(super) fn fingerprint(t: &Terminal, y: u16, look: &Look<'_>) -> (u64, bool) {
+pub(super) fn fingerprint(t: &Terminal, y: u16, look: &Look<'_>) -> (u64, u64, bool) {
     let row = t.viewport_row(y);
     let cells = row.cells();
     let cols = t.cols();
     let mut h = Hasher::new();
+    let mut effects = Hasher::new();
     h.add(u64::from(row.wrapped()) << 32 | u64::from(cols) | (row.line_size() as u64) << 40);
     let (mut style, mut blink, mut blinks) = (None, false, false);
     for x in 0..cols {
@@ -643,13 +652,13 @@ pub(super) fn fingerprint(t: &Terminal, y: u16, look: &Look<'_>) -> (u64, bool) 
                 .hover
                 .is_some_and(|link| t.hyperlink(&cell) == Some(link))
         {
-            h.add(u64::from(x) | 1 << 40);
+            effects.add(u64::from(x) | 1 << 40);
         }
     }
     if blinks {
-        h.add(u64::from(look.blink_off) | 1 << 41);
+        effects.add(u64::from(look.blink_off) | 1 << 41);
     }
-    (h.finish(), blinks)
+    (h.finish(), effects.finish(), blinks)
 }
 
 /// Whether cell `x` (holding `c`) is drawn as shapes. Braille is, in a run of three cells or
@@ -664,8 +673,17 @@ fn drawn(c: char, cells: &[Cell], x: u16) -> bool {
     }
     let x = usize::from(x);
     let braille = |cell: &Cell| cell.char().is_some_and(is_braille);
-    let before = cells[..x].iter().rev().take_while(|c| braille(c)).count();
-    let after = cells[x + 1..].iter().take_while(|c| braille(c)).count();
+    let before = cells[..x]
+        .iter()
+        .rev()
+        .take(2)
+        .take_while(|c| braille(c))
+        .count();
+    let after = cells[x + 1..]
+        .iter()
+        .take(2)
+        .take_while(|c| braille(c))
+        .count();
     before + 1 + after >= 3
 }
 
