@@ -289,12 +289,12 @@ TOML file at `$XDG_CONFIG_HOME/termy/config.toml` (fallback `~/.config/termy/con
 
 ```toml
 [font]
-family = "JetBrains Mono"
+family = "Menlo"          # default: Menlo on macOS, Consolas on Windows, monospace elsewhere
 size = 14.0
-line_height = 1.2
+line_height = 1.4
 
 [window]
-padding = { x = 12, y = 10 }
+padding = { x = 12, y = 8 }
 opacity = 1.0
 
 [cursor]
