@@ -91,6 +91,7 @@ impl Term {
         if new.window.tab_bar != old.window.tab_bar {
             self.tab_bar_shown = None;
         }
+        let history = new.scrollback != old.scrollback;
         let theme = new.theme != old.theme || new.light_theme != old.light_theme;
         let backdrop = theme
             || new.window.translucent != old.window.translucent
@@ -119,6 +120,9 @@ impl Term {
         }
         if backdrop {
             self.apply_backdrop();
+        }
+        if history {
+            self.fit_history();
         }
         if cells {
             self.remeasure(scale);

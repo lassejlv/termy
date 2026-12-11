@@ -661,3 +661,24 @@ fn the_tab_bar_toggles_over_the_config_until_it_changes() {
     rt.frame(FRAME);
     assert!(rt.find("tab-0").is_some(), "a new tab_bar setting wins");
 }
+
+#[test]
+fn a_tab_put_away_keeps_only_inactive_tab_lines_of_history() {
+    let lines: String = (0..100).map(|i| format!("line {i}\r\n")).collect();
+    let mut rt = runtime_with(&lines, |s| s.config.scrollback.inactive_tab_lines = Some(5));
+    let history = |rt: &mut Runtime<Term>| {
+        rt.state.tabs[0].panes[0]
+            .backend
+            .with_terminal(|t| t.history_len())
+            .expect("a terminal")
+    };
+    assert!(history(&mut rt) > 50);
+    press(&mut rt, Key::Command('t'), ctrl_shift());
+    assert_eq!(history(&mut rt), 5, "the oldest lines go");
+    press(&mut rt, Key::Command('1'), alt());
+    feed(&mut rt, &lines);
+    assert!(
+        history(&mut rt) > 50,
+        "shown again, it keeps the whole scrollback"
+    );
+}

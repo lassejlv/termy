@@ -558,6 +558,20 @@ impl Terminal {
         self.erase_display(3, false);
     }
 
+    /// Keeps at most `lines` of scrollback from now on (a tab put away, a config change),
+    /// dropping the oldest beyond it and their memory.
+    pub fn set_scrollback_lines(&mut self, lines: usize) {
+        let primary = if self.alt_active {
+            &mut self.inactive
+        } else {
+            &mut self.grid
+        };
+        if primary.set_max_history(lines) && !self.alt_active {
+            self.display_offset = self.display_offset.min(self.grid.history_len());
+            self.damage.mark_all();
+        }
+    }
+
     /// Replaces the configured cursor (a config change). DECSCUSR 0 and RIS return to it, and
     /// a cursor the application hasn't restyled takes it at once.
     pub fn set_default_cursor(&mut self, shape: CursorShape, blink: bool) {

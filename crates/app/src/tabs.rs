@@ -157,9 +157,27 @@ impl Term {
         self.active = index;
         self.tabs[index].grown = true;
         self.tabs[index].attention = false;
+        self.fit_history();
         self.report_focus(true);
         self.lay_out();
         self.refresh_visible(true);
+    }
+
+    /// Gives the tabs not shown the smaller scrollback `[scrollback] inactive_tab_lines` asks
+    /// for (their oldest lines go, and their memory) and the current tab the whole one.
+    pub fn fit_history(&mut self) {
+        let lines = self.config.scrollback.lines;
+        let away = self
+            .config
+            .scrollback
+            .inactive_tab_lines
+            .map_or(lines, |n| n.min(lines));
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            let keep = if i == self.active { lines } else { away };
+            for pane in &mut tab.panes {
+                pane.backend.with_terminal(|t| t.set_scrollback_lines(keep));
+            }
+        }
     }
 
     /// Shows the tab `by` places on, wrapping around.
@@ -449,6 +467,7 @@ impl Term {
         if self.active > index || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
         }
+        self.fit_history();
         self.report_focus(true);
         self.lay_out();
         self.refresh_visible(true);

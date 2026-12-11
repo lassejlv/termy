@@ -295,6 +295,23 @@ impl Grid {
         *self = fresh;
     }
 
+    /// Keeps at most `max` lines of scrollback from now on, dropping the oldest beyond it and
+    /// releasing their memory. Returns whether lines went.
+    pub fn set_max_history(&mut self, max: usize) -> bool {
+        self.max_history = max;
+        let drop = self.history_len().saturating_sub(max);
+        if drop == 0 {
+            return false;
+        }
+        let mut fresh = Grid::empty(self.cols, self.rows, max);
+        for i in drop..self.lines.len() {
+            fresh.push_line(self.line(i));
+        }
+        fresh.first_line = self.first_line + drop as u64;
+        *self = fresh;
+        true
+    }
+
     /// Appends a copy of `row` (same width) as the newest line.
     fn push_line(&mut self, row: RowView<'_>) {
         let slot = self.alloc_slot();

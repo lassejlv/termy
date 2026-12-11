@@ -1,5 +1,6 @@
 //! Clearing everything but the cursor's line (Cmd+K): the line moves to the top with the
-//! cursor, a marked prompt stays whole, the alternate screen keeps its screen.
+//! cursor, a marked prompt stays whole, the alternate screen keeps its screen. And a smaller
+//! scrollback (a tab put away) keeps the newest lines.
 
 mod common;
 
@@ -52,4 +53,23 @@ fn the_alternate_screen_keeps_its_screen() {
     assert_eq!(pos(&t), (11, 2));
     t.feed(b"\x1b[?1049l");
     assert_eq!(t.history_len(), 0, "the main screen's history went");
+}
+
+#[test]
+fn a_smaller_scrollback_keeps_the_newest_lines_and_grows_again() {
+    let lines: String = (0..100).map(|i| format!("line {i}\r\n")).collect();
+    let mut t = run(20, 6, &lines);
+    assert_eq!(t.history_len(), 95);
+    t.scroll_display(3);
+    t.set_scrollback_lines(10);
+    assert_eq!(t.history_len(), 10);
+    t.scroll_display(100);
+    assert_eq!(t.display_offset(), 10);
+    assert_eq!(text(&t, 0), "line 85", "the oldest lines go");
+    t.scroll_display(-100);
+    t.feed(b"more\r\n".repeat(5).as_slice());
+    assert_eq!(t.history_len(), 10, "and stay gone");
+    t.set_scrollback_lines(1000);
+    t.feed(b"more\r\n".repeat(20).as_slice());
+    assert_eq!(t.history_len(), 30);
 }
