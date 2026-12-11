@@ -67,7 +67,9 @@ fn send(s: &mut Term, ev: &RuneKeyEvent, action: KeyAction, tx: &mut Tx) -> bool
 
 /// The action `keybindings` bind this key to. `base` is the character the key types with no
 /// modifiers, so Ctrl+Shift+C is `ctrl+shift+c`; a chord without Shift also matches the
-/// character Shift types (`ctrl+plus` is Ctrl+Shift+= on a US layout). Scrolling through
+/// character Shift types (`ctrl+plus` is Ctrl+Shift+= on a US layout). A key that types a
+/// non-ASCII character also matches as the US key at its place, which Rune hands as
+/// `Key::Command` (Ctrl+Shift+С on a Russian layout is `ctrl+shift+c`). Scrolling through
 /// history and between prompts acts on the main screen only: a full-screen application gets
 /// those keys.
 pub fn binding(
@@ -118,11 +120,15 @@ pub fn binding(
         RuneKey::Function(n) => (ChordKey::F(*n), None),
         _ => return None,
     };
+    let us = match &ev.key {
+        RuneKey::Command(c) if base.is_some_and(|b| !b.is_ascii()) => Some(ChordKey::Char(*c)),
+        _ => None,
+    };
     let shifted = mods.contains(ChordMods::SHIFT).then_some(typed).flatten();
     keybindings
         .iter()
         .find(|&&(chord, action)| {
-            let hit = (chord.mods == mods && chord.key == key)
+            let hit = (chord.mods == mods && (chord.key == key || us == Some(chord.key)))
                 || (shifted == Some(chord.key) && chord.mods == mods.without(ChordMods::SHIFT));
             hit && !(alt_screen && history(action))
         })

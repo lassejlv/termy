@@ -106,3 +106,35 @@ fn the_input_method_stays_on_while_the_cursor_is_hidden_or_scrolled_away() {
     );
     assert!(rt.find("ime").is_some());
 }
+
+#[test]
+fn copy_and_paste_chords_work_on_a_non_latin_layout() {
+    let mut rt = runtime("привет мир");
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    drag(&mut rt, (0, 0), (5, 0));
+    let ctrl_shift = Mods {
+        shift: true,
+        ..ctrl()
+    };
+    press_physical(
+        &mut rt,
+        PhysicalKeyCode::KeyC,
+        Key::Command('c'),
+        ctrl_shift,
+        'с',
+    );
+    assert_eq!(
+        clipboard.text().as_deref().map(String::as_str),
+        Some("привет")
+    );
+    press_physical(
+        &mut rt,
+        PhysicalKeyCode::KeyV,
+        Key::Command('v'),
+        ctrl_shift,
+        'м',
+    );
+    rt.frame(FRAME);
+    assert_eq!(sent(&mut rt), "привет".as_bytes());
+}
