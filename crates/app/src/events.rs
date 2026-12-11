@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use rune::Tx;
-use termy_engine::{Direction, Event, Terminal};
+use termy_engine::{Attention, Direction, Event, Terminal};
 
 use crate::app::{Term, View};
 use crate::layout::PaneId;
@@ -18,9 +18,10 @@ impl Term {
     /// Hands every pane's terminal events to the window: titles (the tab's label, and the
     /// window's for the current tab), clipboard writes and reads (OSC 52), the working
     /// directory (OSC 7), what programs report (progress, status, pointer shapes), and
-    /// requests for attention (the bell, OSC 9/777/99 notifications), which mark their tab
-    /// (notify.rs) or, for a bell in the pane being looked at, tint the window. Returns whether
-    /// anything drawn changed.
+    /// requests for attention (the bell at the volume DECSWBV left it, OSC 9/777/99
+    /// notifications, OSC 1337 RequestAttention), which mark their tab (notify.rs) or, for a
+    /// bell in the pane being looked at, tint the window; and how a pane looks (OSC 50 fonts,
+    /// OSC 1337 badges, OSC 6 tab colours). Returns whether anything drawn changed.
     pub(crate) fn events(&mut self, now: f64, tx: &mut Tx) -> bool {
         let (mut bells, mut notified, mut resize, mut titled) =
             (Vec::new(), Vec::new(), None, false);
@@ -30,17 +31,27 @@ impl Term {
         let mut reads = Vec::new();
         let (mut progress, mut statuses) = (Vec::new(), Vec::new());
         let mut notes = Vec::new();
-        let mut shaped = false;
+        let (mut fonts, mut attention) = (Vec::new(), Vec::new());
+        let (mut shaped, mut restyled) = (false, false);
         for (t, tab) in self.tabs.iter_mut().enumerate() {
             for pane in &mut tab.panes {
                 let (mut cwd, mut title, mut request) = (None, None, None);
                 let mut marks = None;
                 let mut shape_set = None;
+                let mut tint = None;
                 let id = pane.id;
                 pane.backend.with_terminal(|t| {
+                    let rings = t.bell_volume() > 1;
                     for event in t.drain_events() {
                         match event {
-                            Event::Bell => bells.push(id),
+                            Event::Bell if rings => bells.push(id),
+                            Event::Badge(text) => {
+                                pane.badge = text;
+                                restyled = true;
+                            }
+                            Event::TabColor(color) => tint = Some(color),
+                            Event::FontChange(request) => fonts.push((id, request)),
+                            Event::Attention(asked) => attention.push((id, asked)),
                             Event::Cwd(path) => cwd = Some(PathBuf::from(path)),
                             Event::Title(text) => title = Some(text),
                             Event::ClipboardStore {
@@ -69,20 +80,28 @@ impl Term {
                             _ => {}
                         }
                     }
-                    if cwd.is_some() || title.is_some() {
-                        let line = t
-                            .command_line()
-                            .map(|c| c.split_whitespace().collect::<Vec<_>>().join(" "));
-                        marks = Some((command_running(t), line));
+                    if cwd.is_some()
+                        || title.is_some()
+                        || t.command_line() != pane.command_line.as_deref()
+                        || t.at_prompt() != pane.at_prompt
+                    {
+                        let line = t.command_line().map(str::to_owned);
+                        marks = Some((command_running(t), line, t.at_prompt()));
                     }
                 });
-                if let Some((running, line)) = marks {
+                if let Some((running, line, at_prompt)) = marks {
+                    titled |= running != pane.command_running || line != pane.command_line;
                     pane.command_running = running;
                     pane.command_line = line;
+                    pane.at_prompt = at_prompt;
                 }
                 if let Some(shape) = shape_set {
                     pane.pointer_shape = shape;
                     shaped = true;
+                }
+                if let Some(color) = tint {
+                    pane.tab_color = color;
+                    restyled = true;
                 }
                 if let Some(path) = cwd {
                     if t == active && pane.id == current {
@@ -131,6 +150,20 @@ impl Term {
         if let Some((cols, rows)) = resize {
             self.program_resize(cols, rows, &rune::displays(), tx);
         }
+        restyled |= !fonts.is_empty();
+        for (id, request) in fonts {
+            self.program_font(id, request, tx.scale());
+        }
+        for &(id, asked) in &attention {
+            match asked {
+                Attention::Stop => {
+                    if let Some(window) = &self.window {
+                        window.flash(false);
+                    }
+                }
+                Attention::Once | Attention::Continuous => self.program_notified(id),
+            }
+        }
         let shown = |s: &Term, id: PaneId| s.focused && s.tab().visible().any(|p| p.id == id);
         let (here, elsewhere): (Vec<PaneId>, Vec<PaneId>) =
             bells.into_iter().partition(|&id| shown(self, id));
@@ -143,7 +176,9 @@ impl Term {
             || !progress.is_empty()
             || !statuses.is_empty()
             || noted
-            || shaped;
+            || shaped
+            || restyled
+            || !attention.is_empty();
         for pane in notified.into_iter().chain(elsewhere) {
             self.program_notified(pane);
         }

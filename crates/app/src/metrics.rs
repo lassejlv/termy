@@ -42,6 +42,10 @@ impl Metrics {
 
     /// [`Metrics::measure`] with the font at `size` points instead of the configured size.
     pub fn measure_at(config: &Config, size: f32, scale: f32) -> Metrics {
+        Self::measure_family(config, &config.font.family, size, scale)
+    }
+
+    pub fn measure_family(config: &Config, family: &str, size: f32, scale: f32) -> Metrics {
         let scale = if scale.is_finite() && scale > 0.0 {
             scale
         } else {
@@ -51,7 +55,7 @@ impl Metrics {
         let font = &config.font;
         let base = TextStyle {
             features: NO_LIGATURES,
-            ..TextStyle::new(size, 400.0).family(Family::Named(family_list(&font.family, false)))
+            ..TextStyle::new(size, 400.0).family(Family::Named(family_list(family, false)))
         };
         // One advance of a monospace font, snapped: the narrow cells of a row are one shaped
         // line, tracked by the difference so each glyph starts on its cell.
@@ -82,7 +86,7 @@ impl Metrics {
             ui: TextStyle::new(size, 400.0)
                 .family(Family::Named(ui_family_list(&font.ui_family, &font.family))),
             icons: TextStyle {
-                family: Family::Named(family_list(&font.family, font.builtin_symbols)),
+                family: Family::Named(family_list(family, font.builtin_symbols)),
                 tracking: 0.0,
                 ..style
             },
@@ -157,7 +161,7 @@ pub const SYMBOLS_FAMILY: &str = "Symbols Nerd Font Mono";
 
 /// The configured family, then the platform's monospace font, then with `symbols` the bundled
 /// symbol font, as a CSS list. Interned: Rune's `Family::Named` holds a `&'static str` and
-/// the family is fixed for the process.
+/// the name may come from OSC 50, so the number of interned lists is bounded.
 fn family_list(family: &str, symbols: bool) -> &'static str {
     let clean = clean(family);
     let mut list = if clean.is_empty() {
@@ -197,6 +201,9 @@ fn intern(list: String) -> &'static str {
     let mut lists = LISTS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(found) = lists.iter().find(|l| **l == list) {
         return found;
+    }
+    if lists.len() >= 512 {
+        return "ui-monospace";
     }
     let leaked: &'static str = Box::leak(list.into_boxed_str());
     lists.push(leaked);

@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use rune::{Taskbar, TaskbarProgress, Tx};
-use termy_engine::{Progress, ProgressState, StatusState};
+use termy_engine::{Progress, ProgressState, Rgb, StatusState};
 
 use crate::app::Term;
 use crate::layout::PaneId;
@@ -25,6 +25,8 @@ pub struct Work {
     pub progress: Option<(Progress, f64)>,
     /// OSC 7501: the most urgent state among the pane's records.
     pub status: Option<StatusState>,
+    pub indicator: Option<Rgb>,
+    pub title_color: Option<Rgb>,
     /// Records blocked on the person.
     pub blocked: u32,
     /// When the window last told the person about this pane.
@@ -85,21 +87,25 @@ impl Term {
         };
         let read = pane.backend.with_terminal(|t| {
             let records = t.program_status().records();
-            let summary = records
-                .iter()
-                .map(|r| r.state())
-                .max_by_key(|&s| urgency(s));
+            let record = records.iter().max_by_key(|r| urgency(r.state()));
             let blocked = records
                 .iter()
                 .filter(|r| r.state() == StatusState::Blocked)
                 .count();
-            (summary, blocked as u32)
+            (
+                record.map(|r| r.state()),
+                blocked as u32,
+                record.and_then(|r| r.indicator()),
+                record.and_then(|r| r.title_color()),
+            )
         });
-        let Some((summary, blocked)) = read else {
+        let Some((summary, blocked, indicator, title_color)) = read else {
             return;
         };
         let was = pane.work.status;
         pane.work.status = summary;
+        pane.work.indicator = indicator;
+        pane.work.title_color = title_color;
         pane.work.blocked = blocked;
         let urgent = matches!(summary, Some(StatusState::Blocked | StatusState::Error));
         let quiet = pane.work.notified.is_some_and(|at| now - at < NOTIFY_EVERY);

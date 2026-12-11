@@ -12,6 +12,35 @@ fn shift() -> Mods {
 }
 
 #[test]
+fn locator_buttons_replace_selection_and_legacy_reports() {
+    let mut rt = runtime("\x1b[?1000h\x1b[1'z\x1b[1;3'{");
+    click(&mut rt, (4, 2), 1);
+    assert_eq!(sent(&mut rt), b"\x1b[2;4;3;5;1&w\x1b[3;0;3;5;1&w");
+    assert!(rt.state.selection().is_none());
+}
+
+#[test]
+fn a_program_can_highlight_the_drag_and_get_the_end_coordinates() {
+    let mut rt = runtime("text\x1b[?1001h");
+    let (x, y) = cell(&rt, 4, 2);
+    rt.pointer_down(x, y);
+    rt.frame(FRAME);
+    sent(&mut rt);
+    feed(&mut rt, "\x1b[1;5;3;1;11T");
+    let (x, y) = cell(&rt, 6, 3);
+    rt.pointer_move(x, y);
+    rt.frame(FRAME);
+    assert_eq!(
+        with_terminal(&mut rt, |t| t.mouse_highlight_range()),
+        Some(((4, 2), (6, 3)))
+    );
+    rt.pointer_up(x, y);
+    rt.frame(FRAME);
+    assert_eq!(sent(&mut rt), b"\x1b[T%#'$'$");
+    assert_eq!(with_terminal(&mut rt, |t| t.mouse_highlight_range()), None);
+}
+
+#[test]
 fn sgr_pixel_reports_give_device_pixels_from_the_text_area() {
     let mut rt = runtime("\x1b[?1003h\x1b[?1016h");
     let (x, y) = cell(&rt, 4, 2);

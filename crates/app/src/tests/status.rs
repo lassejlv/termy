@@ -12,6 +12,55 @@ fn two_tabs(rt: &mut Runtime<Term>) {
 }
 
 #[test]
+fn programs_style_their_own_pane_and_tab() {
+    use termy_engine::Rgb;
+    let mut rt = runtime("");
+    two_tabs(&mut rt);
+    feed(
+        &mut rt,
+        "\x1b]1337;SetBadgeFormat=YnVpbGQ=\x07\x1b]6;1;bg;red;brightness;255\x07",
+    );
+    assert_eq!(rt.state.pane().badge, "build");
+    assert!(rt.find("pane-badge").is_some());
+    assert_eq!(rt.state.pane().tab_color.unwrap().r, 255);
+    feed(
+        &mut rt,
+        "\x1b]21337;indicator=#ff8000;status=Busy;status-color=rgb:00/80/ff\x07",
+    );
+    let work = &rt.state.pane().work;
+    assert_eq!(work.indicator, Some(Rgb::new(255, 128, 0)));
+    assert_eq!(work.title_color, Some(Rgb::new(0, 128, 255)));
+    assert!(rt.find("mark").is_some());
+    press(&mut rt, Key::Tab, ctrl());
+    assert!(rt.find("pane-badge").is_none());
+    assert!(rt.state.pane().tab_color.is_none());
+    press(&mut rt, Key::Tab, ctrl());
+    feed(
+        &mut rt,
+        "\x1b]1337;SetBadgeFormat=\x07\x1b]6;1;bg;*;default\x07",
+    );
+    assert!(rt.find("pane-badge").is_none());
+    assert!(rt.state.pane().tab_color.is_none());
+}
+
+#[test]
+fn font_queries_track_the_program_font_and_zoom() {
+    let mut rt = runtime("");
+    let mut config = rt.state.config.clone();
+    config.security.allow_font_change = true;
+    rt.update(move |s, tx| s.apply_config(config, tx.scale()));
+    let initial = rt.state.pane().metrics;
+    feed(&mut rt, "\x1b]50;Iosevka:size=21\x07");
+    assert_eq!(rt.state.pane().family.as_deref(), Some("Iosevka"));
+    assert_eq!(rt.state.pane().metrics.style.size, 21.0);
+    feed(&mut rt, "\x1b]50;#+\x07");
+    feed(&mut rt, "\x1b]50;?\x07");
+    assert_eq!(sent(&mut rt), b"\x1b]50;Iosevka:size=22\x07");
+    feed(&mut rt, "\x1b]50;#0\x07");
+    assert_eq!(rt.state.pane().metrics, initial);
+}
+
+#[test]
 fn progress_shows_on_the_tab_until_it_lapses() {
     let mut rt = runtime("");
     two_tabs(&mut rt);

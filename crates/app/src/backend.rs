@@ -23,6 +23,7 @@ pub struct Local {
 impl Backend {
     pub fn local(config: &Config, cols: u16, rows: u16, bytes: &[u8]) -> Backend {
         let mut terminal = Terminal::new(config.terminal_options(cols, rows));
+        terminal.set_font(&config.font.family, config.font.size);
         terminal.feed(bytes);
         Backend::Local(Box::new(Local {
             terminal,

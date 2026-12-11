@@ -23,6 +23,8 @@ const OPENABLE: [&str; 5] = ["http://", "https://", "mailto:", "ftp://", "file:/
 
 #[derive(Default)]
 pub struct Pointer {
+    pub hidden: bool,
+    report: Vec<u8>,
     /// The button whose press the application was sent.
     reported: Option<MouseButton>,
     /// Drops motion reports that stay in the cell (or pixel) last reported.
@@ -117,9 +119,6 @@ impl Term {
         (x, y): (f32, f32),
         mods: Mods,
     ) -> bool {
-        if self.pane().modes.mouse == MouseMode::None {
-            return false;
-        }
         let (col, row) = self.cell_at(x, y);
         let pad = self.pane().metrics.pad;
         let px = |v: f32, pad: f32| ((v - pad) * self.scale).floor() as i32;
@@ -131,11 +130,27 @@ impl Term {
             mods,
             pixel: Some((px(x, pad[0]), px(y, pad[1]))),
         };
-        let mut tracker = self.pane().pointer.tracker;
-        let mut sent = false;
-        self.send_with(|modes, out| sent = tracker.encode(&ev, modes, out));
-        self.pane_mut().pointer.tracker = tracker;
-        sent
+        let pane = self.pane_mut();
+        let out = &mut pane.pointer.report;
+        out.clear();
+        let mut changed = false;
+        let sent = pane.backend.with_terminal(|t| {
+            if t.locator_event(&ev) {
+                return true;
+            }
+            if t.mouse_highlight(&ev) {
+                changed = true;
+                return true;
+            }
+            pane.pointer.tracker.encode(&ev, &t.input_modes(), out)
+        });
+        if !out.is_empty() {
+            pane.backend.write(out);
+        }
+        if changed {
+            self.refresh(View::Keep, false);
+        }
+        sent == Some(true)
     }
 
     /// Shift selects instead of reporting, unless the application asked for Shift+mouse
@@ -178,6 +193,7 @@ pub fn on_drag(s: &mut Term, d: &mut Drag, tx: &mut Tx) {
     match d.phase {
         Phase::Down => {
             s.touch(tx);
+            s.pane_mut().pointer.hidden = false;
             let id = s.pane().id;
             s.set_focus(id);
             s.pane_mut().pointer.reported = None;
@@ -218,7 +234,6 @@ pub fn on_drag(s: &mut Term, d: &mut Drag, tx: &mut Tx) {
         Phase::Move => {
             if let Some(b) = s.pane().pointer.reported {
                 s.report(MouseAction::Motion, Some(b), at, m);
-                tx.live_only();
                 return;
             }
             if button != MouseButton::Left || s.selection().is_none() {
@@ -236,12 +251,12 @@ pub fn on_drag(s: &mut Term, d: &mut Drag, tx: &mut Tx) {
         Phase::Up => {
             if let Some(b) = s.pane_mut().pointer.reported.take() {
                 s.report(MouseAction::Release, Some(b), at, m);
-                tx.live_only();
                 return;
             }
             let plain = !(held.shift || held.alt || held.ctrl || held.logo);
             if button == MouseButton::Left
                 && plain
+                && !d.cancelled()
                 && d.clicks <= 1
                 && s.cell_at(d.start_x, d.start_y) == cell
                 && s.click_prompt(cell)
@@ -268,11 +283,13 @@ pub fn on_move(s: &mut Term, p: PointerEvent, tx: &mut Tx) {
         tx.live_only();
         return;
     }
-    if s.pane().modes.mouse == MouseMode::AnyEvent {
-        s.report(MouseAction::Motion, None, (p.x, p.y), mods(tx.mods()));
+    let revealed = std::mem::take(&mut s.pane_mut().pointer.hidden);
+    if revealed {
+        tx.instant();
     }
+    s.report(MouseAction::Motion, None, (p.x, p.y), mods(tx.mods()));
     let cell = s.cell_at(p.x, p.y);
-    if s.pane().pointer.hovered == Some(cell) {
+    if !revealed && s.pane().pointer.hovered == Some(cell) {
         tx.live_only();
         return;
     }
@@ -281,7 +298,7 @@ pub fn on_move(s: &mut Term, p: PointerEvent, tx: &mut Tx) {
     let relinked = s.detect_hover(Some(cell), held);
     let link = s.link_at(cell);
     if link == s.pane().hover {
-        if relinked {
+        if relinked || revealed {
             tx.instant();
         } else {
             tx.live_only();
@@ -299,6 +316,14 @@ pub fn on_leave(s: &mut Term, inside: bool, tx: &mut Tx) {
         tx.instant();
     }
     let pane = s.pane_mut();
+    if !inside
+        && pane.pointer.hidden
+        && pane.backend.with_terminal(|t| t.pointer_mode())
+            != Some(termy_engine::PointerMode::Hidden)
+    {
+        pane.pointer.hidden = false;
+        tx.instant();
+    }
     if inside || (pane.hover.is_none() && pane.pointer.hovered.is_none()) {
         tx.live_only();
         return;

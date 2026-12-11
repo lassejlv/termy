@@ -170,7 +170,9 @@ fn pane_view(s: &Term, p: &Pane, focused: bool, many: bool, alpha: f32) -> El {
                 0.0
             },
         ))
-        .cursor(if p.hover.is_some() || p.links.link.is_some() {
+        .cursor(if p.pointer.hidden {
+            Cursor::Hidden
+        } else if p.hover.is_some() || p.links.link.is_some() {
             Cursor::Pointer
         } else {
             p.pointer_shape.map_or(Cursor::Text, cursor)
@@ -241,6 +243,23 @@ fn pane_view(s: &Term, p: &Pane, focused: bool, many: bool, alpha: f32) -> El {
                     .ime_option_as_alt_mode(option_as_alt(s.config.keyboard.option_as_alt)),
             );
         }
+    }
+    if !p.badge.is_empty() {
+        let style = TextStyle {
+            size: 22.0,
+            line_height: 27.0,
+            weight: 600.0,
+            ..s.metrics.ui
+        };
+        pane = pane.child(
+            text(&p.badge)
+                .key("pane-badge")
+                .font(style)
+                .color(color(s.theme().foreground).alpha(0.22))
+                .pin(None, Some(m.pad[1]), Some(m.pad[0]), None)
+                .max_w((w * 0.5).max(0.0))
+                .truncate(),
+        );
     }
     if let Some(bar) = crate::scrollbar::scrollbar(s, p) {
         pane = pane.child(bar);

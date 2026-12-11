@@ -48,8 +48,15 @@ pub fn set(pane: &mut Pane, title: String, tabs: &TabsConfig) {
 fn shell(pane: &Pane, tabs: &TabsConfig) -> Option<String> {
     match pane.command_running {
         Some(running) if tabs.tab_title_shell_integration => Some(if running {
-            let command = pane.command_line.as_deref().unwrap_or(&pane.title);
-            resolve(&tabs.tab_title_command_format, "", command)
+            let command = pane
+                .command_line
+                .as_deref()
+                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "));
+            resolve(
+                &tabs.tab_title_command_format,
+                "",
+                command.as_deref().unwrap_or(&pane.title),
+            )
         } else {
             let cwd = pane.cwd.as_deref().map(short).unwrap_or_default();
             resolve(&tabs.tab_title_prompt_format, &cwd, "")

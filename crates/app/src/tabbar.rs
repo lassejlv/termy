@@ -61,7 +61,16 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
     for (i, tab) in s.tabs.iter().enumerate() {
         let active = i == s.active;
         let hovered = s.tab_hover == Some(i);
-        let fill = if active {
+        let focused = tab.focused();
+        let fill = if let Some(tint) = focused.tab_color {
+            color(tint).alpha(if active {
+                0.26
+            } else if hovered {
+                0.18
+            } else {
+                0.11
+            })
+        } else if active {
             fg.alpha(0.10 * contrast)
         } else if hovered {
             fg.alpha(0.05 * contrast)
@@ -86,15 +95,17 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
             TabWidthMode::ActiveGrowSticky if !active && !tab.grown => (0.0, TAB_COMPACT),
             TabWidthMode::ActiveGrow | TabWidthMode::ActiveGrowSticky => (0.0, TAB_MAX),
         };
-        let mark = tab_status(tab)
-            .filter(|&state| state != StatusState::Done || !active)
-            .and_then(|state| match state {
-                StatusState::Blocked => Some(theme.palette[3]),
-                StatusState::Error => Some(theme.palette[1]),
-                StatusState::Done => Some(theme.palette[2]),
-                _ => None,
-            })
-            .or_else(|| tab.attention.then_some(theme.palette[4]));
+        let mark = focused.work.indicator.or_else(|| {
+            tab_status(tab)
+                .filter(|&state| state != StatusState::Done || !active)
+                .and_then(|state| match state {
+                    StatusState::Blocked => Some(theme.palette[3]),
+                    StatusState::Error => Some(theme.palette[1]),
+                    StatusState::Done => Some(theme.palette[2]),
+                    _ => None,
+                })
+                .or_else(|| tab.attention.then_some(theme.palette[4]))
+        });
         let number = match i {
             _ if !s.tab_hints => None,
             0..8 => Some(i + 1),
@@ -125,7 +136,11 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
             Some(field) => crate::rename::field(field, i, style, fg),
             None => text(crate::title::tab(tab, &s.config.tabs))
                 .font(style)
-                .color(if active { fg } else { quiet })
+                .color(focused.work.title_color.map(color).unwrap_or(if active {
+                    fg
+                } else {
+                    quiet
+                }))
                 .truncate()
                 .min_w(0.0),
         });

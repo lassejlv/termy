@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use termy_engine::config::Theme;
-use termy_engine::{Hyperlink, InputModes, PointerShape};
+use termy_engine::{Hyperlink, InputModes, PointerShape, Rgb};
 
 use crate::app::View;
 use crate::backend::Backend;
@@ -48,7 +48,8 @@ pub struct Pane {
     pub explicit: Option<String>,
     /// Under OSC 133 marks: whether a command runs (else the shell is at its prompt).
     pub command_running: Option<bool>,
-    /// The command line the shell sent with OSC 133;C (kitty's `cmdline`), on one line.
+    pub at_prompt: bool,
+    /// The command line the shell sent with OSC 133;C (kitty's `cmdline`).
     pub command_line: Option<String>,
     /// What the program reports about its work (OSC 9;4, OSC 7501).
     pub work: Work,
@@ -61,6 +62,12 @@ pub struct Pane {
     pub pointer: Pointer,
     /// Inline images, as last read from the terminal.
     pub images: Images,
+    /// The font family a program chose for the pane (OSC 50); `zoom` holds its size.
+    pub family: Option<String>,
+    /// The badge a program set (OSC 1337 SetBadgeFormat), shown large in the top right corner.
+    pub badge: String,
+    /// The colour a program gave its tab (iTerm2's OSC 6).
+    pub tab_color: Option<Rgb>,
 }
 
 impl Pane {
@@ -81,6 +88,7 @@ impl Pane {
             title: String::new(),
             explicit: None,
             command_running: None,
+            at_prompt: false,
             command_line: None,
             work: Work::default(),
             pointer_shape: None,
@@ -89,6 +97,9 @@ impl Pane {
             pointer: Pointer::default(),
             images: Images::default(),
             cell_px: (0, 0),
+            family: None,
+            badge: String::new(),
+            tab_color: None,
         }
     }
 

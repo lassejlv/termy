@@ -4,10 +4,10 @@
 
 use rune::Tx;
 use termy_engine::config::Action;
-use termy_engine::{Direction, Point, SelectionMode};
+use termy_engine::{Config, Direction, FontRequest, Point, SelectionMode};
 
 use crate::app::{Term, View};
-use crate::layout::Axis;
+use crate::layout::{Axis, PaneId};
 use crate::metrics::Metrics;
 use crate::screen::Screen;
 
@@ -174,32 +174,65 @@ impl Term {
         if size == self.font_size() {
             return;
         }
-        let metrics = Metrics::measure_at(&self.config, size, tx.scale());
-        let zoom = size - self.config.font.size;
-        let pane = self.pane_mut();
+        let id = self.pane().id;
+        let family = self.pane().family.clone();
+        self.set_pane_font(id, family, size - self.config.font.size, tx.scale());
+    }
+
+    /// A program in pane `id` asked for another font (OSC 50, allowed by `[security]
+    /// allow_font_change`): its pane alone draws in it, as a zoom does, and `#0` goes back to
+    /// the configured font.
+    pub fn program_font(&mut self, id: PaneId, request: FontRequest, scale: f32) {
+        let configured = self.config.font.size;
+        let Some(pane) = self.any_pane(id) else {
+            return;
+        };
+        let (family, zoom) = match request {
+            FontRequest::Set { family, size } => {
+                (Some(family), size.map_or(pane.zoom, |s| s - configured))
+            }
+            FontRequest::Step(n) => (pane.family.clone(), pane.zoom + n as f32),
+            FontRequest::Reset => (None, 0.0),
+        };
+        self.set_pane_font(id, family, zoom, scale);
+    }
+
+    /// Draws pane `id` in `family` (the configured one when none) at `zoom` points over the
+    /// configured size, refitting its grid.
+    fn set_pane_font(&mut self, id: PaneId, family: Option<String>, zoom: f32, scale: f32) {
+        let configured = self.config.font.size;
+        let zoom = (configured + zoom).clamp(*FONT_SIZES.start(), *FONT_SIZES.end()) - configured;
+        let metrics = pane_metrics(&self.config, self.metrics, family.as_deref(), zoom, scale);
+        let named = family.as_deref().unwrap_or(&self.config.font.family);
+        let Some(pane) = self.tabs.iter_mut().find_map(|t| t.pane_mut(id)) else {
+            return;
+        };
+        pane.backend
+            .with_terminal(|t| t.set_font(named, metrics.style.size));
+        pane.family = family;
         pane.zoom = zoom;
         pane.metrics = metrics;
         pane.screen = Screen::default();
-        self.lay_out();
-        self.refresh_visible(true);
+        if self.tab().visible().any(|pane| pane.id == id) {
+            self.lay_out();
+            self.on_pane(id, |s| s.refresh(View::Keep, true));
+        }
     }
 
     /// Measures the cells again (a new font, size or padding, or another scale) and fits every
-    /// grid on screen to them: the window's cells, and each zoomed pane's at its own size.
+    /// grid on screen to them: the window's cells, and each pane's own at its size and font.
     /// Panes in other tabs fit theirs when their tab shows.
     pub fn remeasure(&mut self, scale: f32) {
         self.metrics = Metrics::measure(&self.config, scale);
         self.scale = scale;
         let (config, metrics) = (&self.config, self.metrics);
         for pane in self.tabs.iter_mut().flat_map(|t| &mut t.panes) {
-            pane.metrics = if pane.zoom == 0.0 {
-                metrics
-            } else {
-                let size =
-                    (config.font.size + pane.zoom).clamp(*FONT_SIZES.start(), *FONT_SIZES.end());
-                Metrics::measure_at(config, size, scale)
-            };
+            pane.metrics = pane_metrics(config, metrics, pane.family.as_deref(), pane.zoom, scale);
             pane.screen = Screen::default();
+            let family = pane.family.as_deref().unwrap_or(&config.font.family);
+            let size = pane.metrics.style.size;
+            pane.zoom = size - config.font.size;
+            pane.backend.with_terminal(|t| t.set_font(family, size));
         }
         self.lay_out();
         self.refresh_visible(true);
@@ -212,5 +245,22 @@ impl Term {
             self.pane().cwd.clone(),
             Vec::new(),
         );
+    }
+}
+
+/// The cells of a pane drawn in `family` (the configured one when none) at `zoom` points over
+/// the configured size: the window's own `window` cells when both are the configured ones.
+fn pane_metrics(
+    config: &Config,
+    window: Metrics,
+    family: Option<&str>,
+    zoom: f32,
+    scale: f32,
+) -> Metrics {
+    let size = (config.font.size + zoom).clamp(*FONT_SIZES.start(), *FONT_SIZES.end());
+    match family {
+        None if zoom == 0.0 => window,
+        None => Metrics::measure_at(config, size, scale),
+        Some(family) => Metrics::measure_family(config, family, size, scale),
     }
 }

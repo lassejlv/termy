@@ -170,7 +170,18 @@ impl Screen {
                 continue;
             }
             let line = top + u64::from(y);
-            let selected = look.selection.and_then(|s| s.columns(line, cols));
+            let selected = look
+                .selection
+                .and_then(|s| s.columns(line, cols))
+                .or_else(|| {
+                    let ((x0, y0), (x1, y1)) = t.mouse_highlight_range()?;
+                    let row = usize::from(y).checked_sub(t.display_offset())?;
+                    let row = u16::try_from(row).ok()?;
+                    (y0..=y1).contains(&row).then_some((
+                        if row == y0 { x0 } else { 0 },
+                        if row == y1 { x1 + 1 } else { cols },
+                    ))
+                });
             let (content, effects, blinks) = fingerprint(t, y, look);
             // A reordered row's look also depends on the rest of its paragraph.
             let rendering = match self.builder.visual.read(t, y) {

@@ -319,7 +319,13 @@ impl Term {
         match Session::spawn(opts, move || waker()) {
             Ok(session) => {
                 let scheme = self.color_scheme();
-                session.with_terminal(|t| t.set_color_scheme(scheme));
+                let font = &self.config.font;
+                let family = pane.family.as_deref().unwrap_or(&font.family);
+                let size = font.size + pane.zoom;
+                session.with_terminal(|t| {
+                    t.set_color_scheme(scheme);
+                    t.set_font(family, size);
+                });
                 let scale = self.scale;
                 let pane = self.pane_mut();
                 pane.backend = Backend::Live(session);
@@ -392,6 +398,19 @@ impl Term {
         let pane = self.pane_mut();
         let modes = pane.backend.with_terminal(|t| {
             t.encode_key(key, &mut out);
+            if !out.is_empty()
+                && key.action != termy_engine::KeyAction::Release
+                && !matches!(key.key, termy_engine::Key::Modifier(_))
+            {
+                use termy_engine::PointerMode;
+                pane.pointer.hidden = match t.pointer_mode() {
+                    PointerMode::Never => false,
+                    PointerMode::UnlessTracking => {
+                        t.input_modes().mouse == termy_engine::MouseMode::None
+                    }
+                    PointerMode::Always | PointerMode::Hidden => true,
+                };
+            }
             t.input_modes()
         });
         match modes {
@@ -424,6 +443,9 @@ impl Term {
 
     /// `[window] tab_bar`, or what `toggle_tab_bar_visibility` set over it.
     pub fn tab_bar(&self) -> TabBar {
+        if self.tab().rename.is_some() {
+            return TabBar::Always;
+        }
         match self.tab_bar_shown {
             Some(true) => TabBar::Always,
             Some(false) => TabBar::Never,
