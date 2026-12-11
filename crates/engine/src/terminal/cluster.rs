@@ -1,22 +1,25 @@
 //! Grapheme clusters: when a code point joins the cluster before it, what that
 //! does to its width, and storing finished clusters in the grapheme table.
 //!
-//! Clustering follows UAX #29 for extending characters, ZWJ emoji sequences
-//! and regional indicator pairs, without the Prepend and Hangul syllable rules;
-//! instead any other zero-width character joins the cluster before it, as in
-//! xterm, which also composes conjoining jamo. A cluster occupies the width
-//! of its first character, except that VS16 and emoji modifiers widen it and VS15
-//! narrows it, as in Ghostty and kitty.
+//! Clusters are extended grapheme clusters (UAX #29, `width::Segmenter`),
+//! placed as in kitty's text-sizing algorithm: a zero-width code point that
+//! starts a cluster of its own joins the cluster before it anyway (or is
+//! dropped when there is none), since it has no cell. A cluster occupies the
+//! width of its first character, except that VS16, emoji modifiers and the
+//! Thai and Lao SARA AM widen it and VS15 narrows it.
 
 use super::Terminal;
 use crate::cell::{Cell, CellFlags};
 use crate::intern::Interner;
-use crate::width::{self, ClusterClass, Props};
+use crate::width::{self, Props, Segmenter};
 
 /// Longest cluster kept, in UTF-8 bytes; further combining marks are dropped.
 pub(super) const MAX_CLUSTER_BYTES: usize = 64;
 const VS15: char = '\u{fe0e}';
 const VS16: char = '\u{fe0f}';
+const EMOJI_MODIFIERS: std::ops::RangeInclusive<char> = '\u{1f3fb}'..='\u{1f3ff}';
+const THAI_SARA_AM: char = '\u{e33}';
+const LAO_SARA_AM: char = '\u{eb3}';
 
 /// Where the last printed cluster sits and the break state after it: 16
 /// bytes, written in full after every printed run.
@@ -28,21 +31,19 @@ pub(super) struct Cluster {
     pub base: char,
     /// Last code point of the cluster.
     pub prev: char,
-    state: u8,
+    /// The break state (`Segmenter::bits`) in the low half, the bits below
+    /// in the high half, so one store ends a cluster and one test tells
+    /// ASCII printing it can skip the cluster.
+    state: u32,
 }
 
 /// `Cluster::state` bits.
-const ACTIVE: u8 = 1;
+const ACTIVE: u32 = 1 << 16;
 /// Occupies two cells.
-const WIDE: u8 = 1 << 1;
+const WIDE: u32 = 1 << 17;
 /// Code points were joined; the cluster text is in `Terminal::cluster_text`.
-const EXTENDED: u8 = 1 << 2;
-/// The cluster is a single regional indicator waiting for its pair.
-const RI_OPEN: u8 = 1 << 3;
-/// Progress through `ExtPict Extend* ZWJ` (UAX #29 rule GB11): a pictograph...
-const PICTOGRAPH: u8 = 1 << 4;
-/// ...followed by ZWJ.
-const JOINER: u8 = 1 << 5;
+const EXTENDED: u32 = 1 << 18;
+const SEGMENTER: u32 = 0xffff;
 
 /// What appending a code point does to a cluster's width.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,15 +60,13 @@ impl Cluster {
     #[inline]
     pub fn start(x: u16, y: u16, c: char, props: Props) -> Self {
         let wide = if props.width() == 2 { WIDE } else { 0 };
-        let mut cluster = Cluster {
+        Cluster {
             x,
             y,
             base: c,
             prev: c,
-            state: ACTIVE | wide,
-        };
-        cluster.advance(c, props.class());
-        cluster
+            state: ACTIVE | wide | Segmenter::start(c, props).bits() as u32,
+        }
     }
 
     /// This cluster placed at `x`, `y`, its text already stored in its cell.
@@ -80,7 +79,7 @@ impl Cluster {
         }
     }
 
-    /// A cluster starting with printable ASCII `c`, which only GB9 rules extend.
+    /// A cluster starting with printable ASCII `c`.
     #[inline]
     pub fn ascii(x: u16, y: u16, c: char) -> Self {
         Cluster {
@@ -88,7 +87,7 @@ impl Cluster {
             y,
             base: c,
             prev: c,
-            state: ACTIVE,
+            state: ACTIVE | Segmenter::ASCII.bits() as u32,
         }
     }
 
@@ -107,7 +106,17 @@ impl Cluster {
         self.state & EXTENDED != 0
     }
 
-    fn set(&mut self, bit: u8, on: bool) {
+    fn segmenter(&self) -> Segmenter {
+        Segmenter::from_bits(self.state as u16)
+    }
+
+    fn advance(&mut self, c: char, props: Props) {
+        let mut seg = self.segmenter();
+        seg.advance(c, props);
+        self.state = self.state & !SEGMENTER | seg.bits() as u32;
+    }
+
+    fn set(&mut self, bit: u32, on: bool) {
         self.state = if on {
             self.state | bit
         } else {
@@ -125,38 +134,47 @@ impl Cluster {
         self.state = 0;
     }
 
-    /// `c` continues this cluster.
+    /// `c` continues this cluster: no boundary falls before it, or it has
+    /// no width of its own.
     #[inline]
     pub fn joins(&self, c: char, props: Props) -> bool {
-        if !self.active() {
-            return false;
-        }
-        match props.class() {
-            ClusterClass::Extend
-            | ClusterClass::Zwj
-            | ClusterClass::SpacingMark
-            | ClusterClass::EmojiModifier => true,
-            ClusterClass::Pictographic => self.after_joiner(),
-            ClusterClass::RegionalIndicator => self.state & RI_OPEN != 0,
-            ClusterClass::Other => props.width() == 0 && !c.is_control(),
-        }
+        self.active()
+            && (!self.segmenter().boundary(c, props) || props.width() == 0 && !c.is_control())
     }
 
-    /// Only a pending ZWJ lets a code point without the join bits continue the cluster.
+    /// A code point without join bits may continue the cluster.
     #[inline]
-    pub fn after_joiner(&self) -> bool {
-        self.state & JOINER != 0
+    pub fn sticky(&self) -> bool {
+        self.segmenter().sticky()
+    }
+
+    /// The cluster ends in a Prepend, which even ASCII continues.
+    #[inline]
+    pub fn after_prepend(&self) -> bool {
+        self.state & Segmenter::AFTER_PREPEND as u32 != 0
+    }
+
+    /// Its text is not stored yet, or it ends in a Prepend: ASCII printed
+    /// next must look at it first.
+    #[inline]
+    pub fn unsettled(&self) -> bool {
+        self.state & (EXTENDED | Segmenter::AFTER_PREPEND as u32) != 0
     }
 
     /// Width change from appending `c` (which `joins` accepted).
-    pub fn effect(&self, c: char, props: Props) -> Effect {
+    pub fn effect(&self, c: char) -> Effect {
         match c {
-            VS15 | VS16 if !width::props(self.prev as u32).emoji_vs_base() => Effect::Ignore,
-            VS16 => Effect::Wide,
+            VS15 | VS16 if !width::emoji_vs_base(self.prev) => Effect::Ignore,
+            VS16 | THAI_SARA_AM | LAO_SARA_AM => Effect::Wide,
             VS15 => Effect::Narrow,
-            _ if props.class() == ClusterClass::EmojiModifier => Effect::Wide,
+            _ if EMOJI_MODIFIERS.contains(&c) => Effect::Wide,
             _ => Effect::Keep,
         }
+    }
+
+    /// Passes over `c`, which `effect` said to drop, keeping the break state.
+    pub fn skip(&mut self, c: char, props: Props) {
+        self.advance(c, props);
     }
 
     /// Appends `c` to the cluster text and advances the break state.
@@ -168,20 +186,8 @@ impl Cluster {
             self.state |= EXTENDED;
         }
         text.push(c);
-        self.advance(c, props.class());
-    }
-
-    fn advance(&mut self, c: char, class: ClusterClass) {
         self.prev = c;
-        let ri_open = class == ClusterClass::RegionalIndicator && self.state & RI_OPEN == 0;
-        let emoji = match class {
-            ClusterClass::Pictographic => PICTOGRAPH,
-            ClusterClass::Extend | ClusterClass::EmojiModifier => self.state & PICTOGRAPH,
-            ClusterClass::Zwj if self.state & PICTOGRAPH != 0 => JOINER,
-            _ => 0,
-        };
-        self.state =
-            (self.state & (ACTIVE | WIDE | EXTENDED)) | emoji | if ri_open { RI_OPEN } else { 0 };
+        self.advance(c, props);
     }
 }
 
@@ -287,8 +293,9 @@ impl Terminal {
     /// Appends `c` (which `Cluster::joins` accepted) to the cluster printed last.
     /// The cell gets the cluster's grapheme id when the cluster ends or the feed does.
     pub(super) fn extend_cluster(&mut self, c: char, props: Props) {
-        let effect = self.cluster.effect(c, props);
+        let effect = self.cluster.effect(c);
         if effect == Effect::Ignore {
+            self.cluster.skip(c, props);
             return;
         }
         self.cluster.append(c, props, &mut self.cluster_text);

@@ -10,12 +10,14 @@ emoji/emoji-variation-sequences.txt (all flattened into one directory).
 
 Each code point gets one property byte:
   bits 0-1  width: 0, 1 or 2 terminal cells
-  bits 2-4  cluster class: 0 other, 1 extend, 2 zwj, 3 regional indicator,
-            4 spacing mark, 5 extended pictographic, 6 emoji modifier
-  bit  5    emoji variation base (VS15/VS16 change its presentation)
-  bit  6    joins the previous cluster on its own merit: zero width, or class
-            extend, zwj, spacing mark or emoji modifier
-  bit  7    regional indicator (duplicates the class, for a one-test fast path)
+  bits 2-5  grapheme cluster break class (UAX #29), see CLASSES
+  bit  6    may join the cluster before it on its own: zero width, or class
+            extend, linker, zwj or spacing mark
+  bit  7    needs a closer look when printed: a regional indicator, or a
+            prepend or Hangul L, after which any character may join
+The bytes are stored in a three-level trie with deduplicated blocks. Code points
+with emoji variation sequences (VS15/VS16 change their presentation) are listed
+separately, sorted.
 The bytes are stored in a three-level trie with deduplicated blocks.
 """
 import os
@@ -83,29 +85,50 @@ def main():
     width[0x00AD] = 1  # soft hyphen: visible, like every wcwidth implementation
     width[0x115F] = 2  # Hangul choseong filler starts a wide syllable block
 
-    cls = [0] * N
-    gcb = {"Extend": 1, "ZWJ": 2, "Regional_Indicator": 3, "SpacingMark": 4}
+    # Each class's position in the list is its number; keep in step with
+    # ClusterClass in src/width/mod.rs.
+    classes = ["Other", "Control", "Extend", "SpacingMark", "V", "T", "LV", "LVT",
+               "Regional_Indicator", "Pictographic", "Consonant", "ExtendNoConjunct",
+               "ZWJ", "Linker", "Prepend", "L"]
+    number = {name: i for i, name in enumerate(classes)}
+    gcb = ["Other"] * N
     for a, b, (prop,) in records(path("GraphemeBreakProperty.txt")):
-        if prop in gcb:
+        for cp in range(a, b + 1):
+            gcb[cp] = "Control" if prop in ("CR", "LF") else prop
+    incb = [None] * N
+    for a, b, fields in records(path("DerivedCoreProperties.txt")):
+        if fields[0] == "InCB":
             for cp in range(a, b + 1):
-                cls[cp] = gcb[prop]
+                incb[cp] = fields[1]
     for a, b, fields in records(path("emoji-data.txt")):
         if fields[0] == "Extended_Pictographic":
             for cp in range(a, b + 1):
-                cls[cp] = 5
-        elif fields[0] == "Emoji_Modifier":
-            for cp in range(a, b + 1):
-                cls[cp] = 6
+                assert gcb[cp] == "Other" and incb[cp] is None, hex(cp)
+                gcb[cp] = "Pictographic"
+    for cp in range(N):
+        if incb[cp] == "Consonant":
+            assert gcb[cp] == "Other", hex(cp)
+            gcb[cp] = "Consonant"
+        elif incb[cp] == "Linker":
+            assert gcb[cp] == "Extend", hex(cp)
+            gcb[cp] = "Linker"
+        elif gcb[cp] == "Extend" and incb[cp] != "Extend":
+            gcb[cp] = "ExtendNoConjunct"
+        elif gcb[cp] == "ZWJ":
+            assert incb[cp] == "Extend", hex(cp)
+    cls = [number[g] for g in gcb]
 
-    vs_base = [0] * N
-    for line in open(path("emoji-variation-sequences.txt"), encoding="utf-8"):
-        line = line.split("#", 1)[0].strip()
-        if line:
-            vs_base[int(line.split(";")[0].split()[0], 16)] = 1
+    vs_bases = sorted(
+        {int(line.split("#", 1)[0].split(";")[0].split()[0], 16)
+         for line in open(path("emoji-variation-sequences.txt"), encoding="utf-8")
+         if line.split("#", 1)[0].strip()}
+    )
 
-    joins = lambda cp: width[cp] == 0 or cls[cp] in (1, 2, 4, 6)
+    joining = {number[c] for c in ("Extend", "ExtendNoConjunct", "Linker", "ZWJ", "SpacingMark")}
+    closer = {number[c] for c in ("Regional_Indicator", "Prepend", "L")}
     props = bytes(
-        width[cp] | cls[cp] << 2 | vs_base[cp] << 5 | joins(cp) << 6 | (cls[cp] == 3) << 7 for cp in range(N)
+        width[cp] | cls[cp] << 2 | (width[cp] == 0 or cls[cp] in joining) << 6 | (cls[cp] in closer) << 7
+        for cp in range(N)
     )
 
     best = None
@@ -153,6 +176,8 @@ def main():
     print(emit("STAGE2", ty(w2), stage2))
     print()
     print(emit("STAGE3", "u8", list(stage3)))
+    print()
+    print(emit("EMOJI_VS_BASES", "u32", vs_bases))
 
 
 main()

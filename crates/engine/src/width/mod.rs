@@ -7,33 +7,55 @@
 //! controls and Hangul medial/final jamo are 0 (except U+00AD, which is 1);
 //! everything else, including ambiguous width, is 1.
 
+mod grapheme;
 mod tables;
 
-use tables::{SHIFT1, SHIFT2, STAGE1, STAGE2, STAGE3};
+pub(crate) use grapheme::Segmenter;
+use tables::{EMOJI_VS_BASES, SHIFT1, SHIFT2, STAGE1, STAGE2, STAGE3};
 
 /// Display width of a code point in cells: 0, 1 or 2.
 pub fn char_width(cp: u32) -> u8 {
     props(cp).width()
 }
 
-/// Grapheme cluster break class, reduced to what clustering in the terminal uses.
+/// Grapheme_Cluster_Break class (UAX #29), with the Indic conjunct and
+/// pictograph properties the rules also use folded in. The numbers are the
+/// generator's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClusterClass {
     Other,
+    /// Control, CR and LF.
+    Control,
+    /// Extend with Indic_Conjunct_Break=Extend.
     Extend,
-    Zwj,
-    RegionalIndicator,
     SpacingMark,
+    V,
+    T,
+    Lv,
+    Lvt,
+    RegionalIndicator,
+    /// Extended_Pictographic.
     Pictographic,
-    EmojiModifier,
+    /// Indic_Conjunct_Break=Consonant.
+    Consonant,
+    /// Extend outside conjuncts (U+200C ZERO WIDTH NON-JOINER).
+    ExtendNoConjunct,
+    Zwj,
+    /// Indic_Conjunct_Break=Linker (viramas; Extend otherwise).
+    Linker,
+    Prepend,
+    L,
 }
 
 /// Packed properties of one code point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Props(u8);
 
+const JOINS: u8 = 1 << 6;
+const CLOSER: u8 = 1 << 7;
+
 impl Props {
-    /// Width and class of printable ASCII (the emoji-variation bit of `#*0-9` aside).
+    /// Width and class of printable ASCII.
     pub const ASCII: Props = Props(1);
 
     #[inline]
@@ -43,40 +65,63 @@ impl Props {
 
     #[inline]
     pub fn class(self) -> ClusterClass {
-        match (self.0 >> 2) & 0b111 {
-            1 => ClusterClass::Extend,
-            2 => ClusterClass::Zwj,
-            3 => ClusterClass::RegionalIndicator,
-            4 => ClusterClass::SpacingMark,
-            5 => ClusterClass::Pictographic,
-            6 => ClusterClass::EmojiModifier,
-            _ => ClusterClass::Other,
+        match (self.0 >> 2) & 0b1111 {
+            0 => ClusterClass::Other,
+            1 => ClusterClass::Control,
+            2 => ClusterClass::Extend,
+            3 => ClusterClass::SpacingMark,
+            4 => ClusterClass::V,
+            5 => ClusterClass::T,
+            6 => ClusterClass::Lv,
+            7 => ClusterClass::Lvt,
+            8 => ClusterClass::RegionalIndicator,
+            9 => ClusterClass::Pictographic,
+            10 => ClusterClass::Consonant,
+            11 => ClusterClass::ExtendNoConjunct,
+            12 => ClusterClass::Zwj,
+            13 => ClusterClass::Linker,
+            14 => ClusterClass::Prepend,
+            _ => ClusterClass::L,
         }
     }
 
-    /// Has emoji variation sequences: VS16 makes it wide, VS15 narrow.
-    #[inline]
-    pub fn emoji_vs_base(self) -> bool {
-        self.0 & 0b10_0000 != 0
-    }
-
-    /// Joins whatever cluster precedes it: zero width, or an extending class.
+    /// Joins the cluster before it on its own merit (unless a control
+    /// precedes): zero width, or an extending class.
     #[inline]
     pub fn joins(self) -> bool {
-        self.0 & 0b100_0000 != 0
+        self.0 & JOINS != 0
     }
 
-    /// A regional indicator, which joins only a cluster of one regional indicator.
     #[inline]
     pub fn regional(self) -> bool {
-        self.0 & 0b1000_0000 != 0
+        self.class() == ClusterClass::RegionalIndicator
     }
 
-    /// Joins a cluster or is a regional indicator: a printer's run must look closer.
+    /// Prepend or Hangul L: anything printed after it may join it.
+    #[inline]
+    pub fn leads(self) -> bool {
+        self.0 & 0b11_1000 == 0b11_1000
+    }
+
+    /// Lets the next code point join even without join bits: ZWJ (in an
+    /// emoji sequence), a linker (in a conjunct), Prepend or Hangul L. The
+    /// four classes numbered 12 to 15.
+    #[inline]
+    pub fn arms(self) -> bool {
+        self.0 & 0b11_0000 == 0b11_0000
+    }
+
+    /// Joins a cluster, is a regional indicator, or leads one: a printer's
+    /// run must look closer.
     #[inline]
     pub fn needs_cluster_check(self) -> bool {
-        self.0 & 0b1100_0000 != 0
+        self.0 & (JOINS | CLOSER) != 0
     }
+}
+
+/// Has emoji variation sequences: VS16 makes it wide, VS15 narrow.
+pub(crate) fn emoji_vs_base(c: char) -> bool {
+    EMOJI_VS_BASES.binary_search(&(c as u32)).is_ok()
 }
 
 #[inline]
@@ -158,36 +203,60 @@ mod tests {
 
     #[test]
     fn cluster_classes() {
-        assert_eq!(props(0x301).class(), ClusterClass::Extend);
-        assert_eq!(props(0xfe0f).class(), ClusterClass::Extend);
-        assert_eq!(props(0x200d).class(), ClusterClass::Zwj);
-        assert_eq!(props(0x1f1e9).class(), ClusterClass::RegionalIndicator);
-        assert_eq!(props(0x93f).class(), ClusterClass::SpacingMark);
-        assert_eq!(props(0x1f600).class(), ClusterClass::Pictographic);
-        assert_eq!(props(0xa9).class(), ClusterClass::Pictographic);
-        assert_eq!(props(0x1f3fd).class(), ClusterClass::EmojiModifier);
-        assert_eq!(props('a' as u32).class(), ClusterClass::Other);
-        assert!(props(0x2764).emoji_vs_base());
-        assert!(props('#' as u32).emoji_vs_base());
-        assert!(!props('a' as u32).emoji_vs_base());
-        for cp in [0x301, 0x200d, 0x93f, 0x1f3fd, 0x1161, 0x200b] {
+        let cases = [
+            (0x301, ClusterClass::Extend),
+            (0xfe0f, ClusterClass::Extend),
+            (0x1f3fd, ClusterClass::Extend),
+            (0x200c, ClusterClass::ExtendNoConjunct),
+            (0x200d, ClusterClass::Zwj),
+            (0x94d, ClusterClass::Linker),
+            (0x915, ClusterClass::Consonant),
+            (0x93f, ClusterClass::SpacingMark),
+            (0x1f1e9, ClusterClass::RegionalIndicator),
+            (0x1f600, ClusterClass::Pictographic),
+            (0xa9, ClusterClass::Pictographic),
+            (0x600, ClusterClass::Prepend),
+            (0x1100, ClusterClass::L),
+            (0x1161, ClusterClass::V),
+            (0x11a8, ClusterClass::T),
+            (0xac00, ClusterClass::Lv),
+            (0xac01, ClusterClass::Lvt),
+            (0xad, ClusterClass::Control),
+            (0x200b, ClusterClass::Control),
+            ('a' as u32, ClusterClass::Other),
+        ];
+        for (cp, class) in cases {
+            assert_eq!(props(cp).class(), class, "U+{cp:04X}");
+        }
+        assert!(emoji_vs_base('\u{2764}') && emoji_vs_base('#'));
+        assert!(!emoji_vs_base('a') && !emoji_vs_base('\u{1f600}'));
+        for cp in [0x301, 0x200d, 0x93f, 0x94d, 0x1f3fd, 0x1161, 0x200b] {
             assert!(props(cp).joins(), "U+{cp:04X}");
         }
-        for cp in ['a' as u32, 0x4e2d, 0x1f600, 0x1f1e9] {
+        for cp in ['a' as u32, 0x4e2d, 0x1f600, 0x1f1e9, 0x915, 0x1100, 0xd4e] {
             assert!(!props(cp).joins(), "U+{cp:04X}");
         }
-        assert!(props(0x1f1e9).needs_cluster_check() && !props(0x1f1e9).joins());
+        for cp in [0x600, 0xd4e, 0x1100, 0x115f] {
+            assert!(
+                props(cp).leads() && props(cp).needs_cluster_check(),
+                "U+{cp:04X}"
+            );
+        }
+        for cp in ['a' as u32, 0x1f1e9, 0x200d, 0xac00] {
+            assert!(!props(cp).leads(), "U+{cp:04X}");
+        }
+        assert!(props(0x1f1e9).needs_cluster_check() && props(0x1f1e9).regional());
+        for cp in [0x200d, 0x94d, 0x600, 0x1100] {
+            assert!(props(cp).arms(), "U+{cp:04X}");
+        }
+        for cp in ['a' as u32, 0x301, 0x200c, 0x1f1e9, 0x915] {
+            assert!(!props(cp).arms(), "U+{cp:04X}");
+        }
         for cp in 0..0x11_0000 {
             assert_eq!(props(cp), trie(cp), "U+{cp:04X}");
         }
         for cp in 0x20..0x7f {
-            let p = props(cp);
-            assert_eq!(
-                (p.width(), p.class(), p.joins()),
-                (1, ClusterClass::Other, false),
-                "{cp:#x}"
-            );
-            assert_eq!(Props::ASCII.0, p.0 & !0b10_0000);
+            assert_eq!(props(cp), Props::ASCII, "{cp:#x}");
         }
     }
 }

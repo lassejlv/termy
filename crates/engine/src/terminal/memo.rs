@@ -3,15 +3,16 @@
 //! or building its text.
 //!
 //! The key is the cluster's *extent*: its base character, then every following
-//! character that has join bits, is a regional indicator, or follows a ZWJ.
-//! A character outside the extent cannot join (`Cluster::joins` accepts only
-//! those), so the join rules end the cluster inside it, and the result is a
-//! function of the extent's bytes alone. Grapheme ids are cleared with the memo
+//! character that needs a cluster check (`Props::needs_cluster_check`) or is
+//! *armed*: follows a ZWJ, Prepend or Hangul L, or a linker and then only
+//! characters with join bits. A character outside the extent cannot join (only
+//! a ZWJ, a linker, Prepend or L let one without join bits in), so the join
+//! rules end the cluster inside it, and the result is a function of the
+//! extent's bytes alone. Grapheme ids are cleared with the memo
 //! when ids are collected.
 
 use super::cluster::Cluster;
 use super::print::next_char;
-use crate::width::ClusterClass;
 
 /// Longest extent memoized, in bytes.
 const KEY_BYTES: usize = 32;
@@ -46,17 +47,11 @@ impl Default for ClusterMemo {
 
 impl ClusterMemo {
     /// The cluster whose base character starts at `start`, if memoized. The
-    /// caller has already decoded the extent up to `from`; `after_zwj` when its
-    /// last character there is a ZWJ.
+    /// caller has already decoded the extent up to `from`; `armed` when the
+    /// character there is armed.
     #[inline]
-    pub fn get(
-        &mut self,
-        bytes: &[u8],
-        start: usize,
-        from: usize,
-        after_zwj: bool,
-    ) -> Option<Placed> {
-        let key = key(bytes, start, from, after_zwj)?;
+    pub fn get(&mut self, bytes: &[u8], start: usize, from: usize, armed: bool) -> Option<Placed> {
+        let key = key(bytes, start, from, armed)?;
         let set = &mut self.sets[slot(&key)];
         if set[0].0 == key {
             return Some(set[0].1);
@@ -73,8 +68,7 @@ impl ClusterMemo {
         let Some((_, len, props)) = next_char(&bytes[start..]) else {
             return;
         };
-        let after_zwj = props.class() == ClusterClass::Zwj;
-        if let Some(key) = key(bytes, start, start + len, after_zwj) {
+        if let Some(key) = key(bytes, start, start + len, props.arms()) {
             let set = &mut self.sets[slot(&key)];
             set[1] = set[0];
             set[0] = (key, placed);
@@ -88,13 +82,13 @@ fn slot(key: &Key) -> usize {
 }
 
 /// The extent starting at `start` as a key: its bytes, zero padded. It is
-/// known up to `from` (`after_zwj` when the character before `from` is a
-/// ZWJ). `None` when it is longer than `KEY_BYTES` or runs to the end of
+/// known up to `from` (`armed` when the character there is armed). `None`
+/// when it is longer than `KEY_BYTES` or runs to the end of
 /// `bytes` (later input could still join it). Inlined so the key stays in
 /// registers: returned through memory as words and compared as 16-byte
 /// vectors, it stalled on store-to-load forwarding.
 #[inline(always)]
-fn key(bytes: &[u8], start: usize, from: usize, mut after_zwj: bool) -> Option<Key> {
+fn key(bytes: &[u8], start: usize, from: usize, mut armed: bool) -> Option<Key> {
     let mut end = from;
     loop {
         if end - start > KEY_BYTES {
@@ -107,10 +101,10 @@ fn key(bytes: &[u8], start: usize, from: usize, mut after_zwj: bool) -> Option<K
             }
             return None;
         };
-        if !(props.needs_cluster_check() || after_zwj) {
+        if !(props.needs_cluster_check() || armed) {
             break;
         }
-        after_zwj = props.class() == ClusterClass::Zwj;
+        armed = props.arms() || armed && props.joins();
         end += len;
     }
     let n = end - start;

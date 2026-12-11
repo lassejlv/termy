@@ -9,7 +9,7 @@ use crate::cell::{Cell, CellFlags, fill_ascii};
 use crate::intern::Interner;
 use crate::parser::decode_utf8;
 use crate::style::StyleId;
-use crate::width::{self, ClusterClass, Props};
+use crate::width::{self, Props};
 
 /// Outcome of offering a code point to the cluster before it in a batched run.
 enum Join {
@@ -80,10 +80,11 @@ fn write_run(
             break Run::End;
         }
         next = next_char(&bytes[pos..]);
-        // A regional indicator joins only another one.
+        // A regional indicator joins only another one; anything else with
+        // cluster bits may join or lead a cluster.
         if let Some((cp, len, next_props)) = next
             && next_props.needs_cluster_check()
-            && (next_props.joins() || props.regional())
+            && (!next_props.regional() || props.regional())
         {
             break Run::Check(cp, len, next_props);
         }
@@ -116,7 +117,7 @@ fn place(cells: &mut [Cell], x: &mut usize, last: Last, pen: Cell, placed: Place
 
 /// `Joining::cluster` is built and describes the last written character.
 const OPEN: u8 = 1;
-/// A ZWJ waits for a pictograph, which has no join bits of its own.
+/// The cluster is sticky: a character without join bits may still join it.
 const WATCH: u8 = 2;
 
 /// The last character a batched run wrote: its column and where it starts in
@@ -170,8 +171,9 @@ impl Joining<'_> {
         }
         let cluster = &mut self.cluster;
         if !cluster.joins(c, props) {
+            // Without a cell of its own, or leading a cluster: left to `print`.
             return (
-                if props.joins() {
+                if props.joins() || props.leads() {
                     Join::Stop
                 } else {
                     Join::Place
@@ -180,8 +182,8 @@ impl Joining<'_> {
             );
         }
         let mut join = Join::Consumed;
-        match cluster.effect(c, props) {
-            Effect::Ignore => {}
+        match cluster.effect(c) {
+            Effect::Ignore => cluster.skip(c, props),
             Effect::Wide if !cluster.wide() => {
                 if !room {
                     return (Join::Stop, OPEN);
@@ -193,14 +195,7 @@ impl Joining<'_> {
             Effect::Narrow if cluster.wide() => return (Join::Stop, OPEN),
             _ => cluster.append(c, props, text),
         }
-        (
-            join,
-            if cluster.after_joiner() {
-                OPEN | WATCH
-            } else {
-                OPEN
-            },
-        )
+        (join, if cluster.sticky() { OPEN | WATCH } else { OPEN })
     }
 
     /// Stores the finished, extended cluster into its cell when its text is
@@ -252,9 +247,11 @@ impl Terminal {
             }
             return;
         }
-        if self.cluster.extended() {
-            self.flush_cluster();
-        }
+        let bytes = if self.cluster.unsettled() {
+            self.settle_cluster(bytes)
+        } else {
+            bytes
+        };
         let pen = self.pen_cell();
         let Some(&last) = bytes.last() else {
             return;
@@ -305,6 +302,24 @@ impl Terminal {
         }
     }
 
+    /// Before an ASCII run: a cluster ending in Prepend takes its first
+    /// character, and an extended cluster is stored (it stays open).
+    #[cold]
+    #[inline(never)]
+    fn settle_cluster<'a>(&mut self, bytes: &'a [u8]) -> &'a [u8] {
+        let mut bytes = bytes;
+        if self.cluster.after_prepend()
+            && let Some((&b, rest)) = bytes.split_first()
+        {
+            self.print(b as char);
+            bytes = rest;
+        }
+        if self.cluster.extended() {
+            self.flush_cluster();
+        }
+        bytes
+    }
+
     /// Prints the valid UTF-8 text at the start of `bytes` (see `Perform::print_utf8`).
     pub(super) fn print_utf8(&mut self, bytes: &[u8]) -> usize {
         let fast =
@@ -331,12 +346,12 @@ impl Terminal {
     /// already decoded. Returns the bytes consumed.
     fn print_segment(&mut self, bytes: &[u8], first: u32) -> usize {
         let props = char_props(first);
-        let joins = (props.needs_cluster_check() || self.cluster.after_joiner())
+        let joins = (props.needs_cluster_check() || self.cluster.sticky())
             && self.cluster.joins(
                 char::from_u32(first).unwrap_or(char::REPLACEMENT_CHARACTER),
                 props,
             );
-        if joins || props.width() == 0 {
+        if joins || props.width() == 0 || props.leads() {
             return 0;
         }
         self.finish_cluster();
@@ -375,9 +390,8 @@ impl Terminal {
             let (cp, len, props) = if state == 0 {
                 match write_run(cells, bytes, &mut x, &mut used, &mut last, pen) {
                     Run::Check(cp, len, props) => {
-                        let after_zwj = props.class() == ClusterClass::Zwj;
                         if let Some(placed) =
-                            cluster_memo.get(bytes, last.pos, used + len, after_zwj)
+                            cluster_memo.get(bytes, last.pos, used + len, props.arms())
                             && place(cells, &mut x, last, pen, placed)
                         {
                             // The character after it never joins it (that is where
