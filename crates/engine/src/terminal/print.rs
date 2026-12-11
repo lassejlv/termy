@@ -188,10 +188,13 @@ impl Terminal {
         if self.cursor.pending_wrap {
             self.wrap();
         }
-        let style = self.pen_style();
-        let flags = self.cursor.pen.flags();
         let right = self.right_edge() as usize;
         let (x0, y) = (self.cursor.x as usize, self.cursor.y);
+        if x0 + props.width() as usize > right + 1 {
+            return 0;
+        }
+        let style = self.pen_style();
+        let flags = self.cursor.pen.flags();
         let mut row = self.grid.row_mut(y);
         row.split_wide(x0);
         let mut count = 0;

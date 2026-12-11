@@ -254,3 +254,68 @@ fn full_text(t: &mut Terminal) -> String {
     }
     out.trim_end_matches('\n').to_owned()
 }
+
+#[test]
+fn bulk_and_bytewise_feeding_agree() {
+    // Whole feeds take the batched UTF-8 and ASCII paths; byte-at-a-time feeds
+    // decode one character at a time. Both must build the same screen.
+    const PIECES: &[&str] = &[
+        "a",
+        "bc ",
+        "中",
+        "文字",
+        "e\u{301}",
+        "\u{301}",
+        "\u{200d}",
+        "\u{1f468}",
+        "\u{1f469}",
+        "\u{fe0f}",
+        "\u{fe0e}",
+        "\u{2764}",
+        "\u{1f1e9}",
+        "\u{1f1f0}",
+        "\u{1f3fd}",
+        "\u{261d}",
+        "\u{1100}\u{1161}",
+        "ｆ",
+        "\u{200b}",
+        "\u{85}",
+        "\r\n",
+        "\x1b[3G",
+        "\x1b[1;31m",
+        "\x1b[m",
+        "\x1b[4h",
+        "\x1b[4l",
+        "\x1b(0",
+        "\x1b(B",
+        "\x1b[?7l",
+        "\x1b[?7h",
+        "\t",
+        "\x08",
+    ];
+    let mut rng = Rng(0x51_7cc1_b727_220a);
+    for _ in 0..rounds() {
+        let cols = 2 + rng.below(12) as u16;
+        let rows = 1 + rng.below(4) as u16;
+        let input: String = (0..rng.below(60))
+            .map(|_| PIECES[rng.below(PIECES.len() as u64) as usize])
+            .collect();
+        let mut whole = term(cols, rows);
+        whole.feed(input.as_bytes());
+        let mut bytewise = term(cols, rows);
+        for b in input.bytes() {
+            bytewise.feed(&[b]);
+        }
+        assert_eq!(grid(&whole), grid(&bytewise), "{input:?} at {cols}x{rows}");
+        assert_eq!(pos(&whole), pos(&bytewise), "{input:?} at {cols}x{rows}");
+        for y in 0..rows {
+            for x in 0..cols {
+                assert_eq!(
+                    cell(&whole, x, y).flags(),
+                    cell(&bytewise, x, y).flags(),
+                    "{input:?} cell {x},{y}"
+                );
+            }
+        }
+    }
+}
