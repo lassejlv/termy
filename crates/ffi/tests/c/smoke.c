@@ -6,6 +6,7 @@
 #include <stdatomic.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -24,6 +25,30 @@
 
 static int bytes_eq(const void *p, size_t len, const char *want) {
   return len == strlen(want) && (len == 0 || memcmp(p, want, len) == 0);
+}
+
+static int test_snapshot(void) {
+  CHECK(termy_snapshot_version() == TERMY_SNAPSHOT_VERSION);
+  termy_terminal_t *t = termy_terminal_new(20, 3, 100);
+  CHECK(t != NULL);
+  FEED(t, "\x1b[31mA\xe4\xb8");
+  size_t len = 0;
+  CHECK(termy_terminal_snapshot(t, NULL, 0, &len) == TERMY_ERR_BUFFER_TOO_SMALL);
+  uint8_t *bytes = malloc(len);
+  CHECK(bytes && termy_terminal_snapshot(t, bytes, len, &len) == TERMY_OK);
+  termy_terminal_free(t);
+  t = termy_terminal_new(5, 1, 0);
+  CHECK(termy_terminal_restore(t, bytes, len - 1) == TERMY_ERR_INVALID);
+  CHECK(termy_terminal_cols(t) == 5);
+  CHECK(termy_terminal_restore(t, bytes, len) == TERMY_OK);
+  free(bytes);
+  FEED(t, "\xad");
+  termy_row_t row;
+  CHECK(termy_terminal_row(t, 0, &row) == TERMY_OK);
+  CHECK(row.cols == 20 && row.len == 3 && row.cells[1].content == 0x4e2d);
+  CHECK(TERMY_CELL_STYLE(row.cells[1]) == TERMY_CELL_STYLE(row.cells[0]));
+  termy_terminal_free(t);
+  return 0;
 }
 
 static int test_terminal(void) {
@@ -502,6 +527,7 @@ static int test_search(void) {
 }
 
 int main(void) {
+  if (test_snapshot()) return 1;
 #ifdef SIGPIPE
   /* Exercise session cleanup as a C host with the default signal disposition. */
   CHECK(signal(SIGPIPE, SIG_DFL) != SIG_ERR);

@@ -71,6 +71,10 @@ typedef uint32_t termy_result_t;
 /* The ABI version the library was built with (TERMY_ABI_VERSION). */
 uint32_t termy_abi_version(void);
 
+/* Binary snapshot version, independent of the C ABI. Only this wire version is supported. */
+#define TERMY_SNAPSHOT_VERSION 1
+uint32_t termy_snapshot_version(void);
+
 /* The library version, e.g. "0.1.0". NUL-terminated, static. */
 const char *termy_version(void);
 
@@ -240,6 +244,20 @@ termy_terminal_t *termy_terminal_new_with_config(const termy_config_t *config, u
 /* Frees a terminal from termy_terminal_new*. Ignores NULL and the borrowed terminal of a
  * session callback (sessions own theirs). */
 void termy_terminal_free(termy_terminal_t *terminal);
+
+/* Save both grids, history, images and the input stream position. Drain replies and events
+ * first: they are not saved. The bytes may contain sensitive terminal data. No I/O is done.
+ * Caller owns buf. For sizing, pass NULL, 0: returns TERMY_ERR_BUFFER_TOO_SMALL and sets *len.
+ * Retry without mutating the terminal (within one callback for a session). No partial writes.
+ * See docs/SNAPSHOTS.md for format, limits, policy and excluded host state. */
+termy_result_t termy_terminal_snapshot(const termy_terminal_t *terminal, uint8_t *buf,
+                                      size_t cap, size_t *len);
+
+/* Replace a standalone terminal (not a session view). Input borrowed only during this call.
+ * Restoring keeps the host's permissions and image/link budgets. On success all old borrows
+ * and queues expire; discard cached images/styles and redraw all rows. Malformed, over-limit
+ * or incompatible data returns TERMY_ERR_INVALID without changing the terminal. */
+termy_result_t termy_terminal_restore(termy_terminal_t *terminal, const uint8_t *bytes, size_t len);
 
 /* Parses and applies len bytes of program output. Escape sequences may be split across
  * calls. Never fails on any byte content. */

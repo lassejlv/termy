@@ -278,6 +278,10 @@ iTerm2's inline images (OSC 1337 `File=`, and `MultipartFile=` / `FilePart=` / `
 
 Sixel follows xterm: color registers in RGB and DEC HLS (VT340 palette, register 3 by default), raster attributes, P2 = 1 transparency (else register 0 fills), DECSDM (80) draws at the top-left without moving the cursor, 8452 leaves the cursor right of the image, otherwise it ends on the image's last row at its first column, scrolling as needed. Colors are fixed when a pixel is drawn (foot, WezTerm), not when the register changes later (VT340). DA1 reports 4 (sixel) and 22; XTSMGRAPHICS answers 1024 registers and the screen's (or the 10 000 px) geometry.
 
+### snapshots
+
+`Terminal::snapshot()` returns a versioned binary checkpoint. `Terminal::from_snapshot(bytes)` creates a terminal with default host permissions; `restore(bytes)` replaces an existing terminal only after decoding and validating the entire checkpoint under that host's permissions and budgets. `snapshot.rs` owns the bounded wire codec, `terminal/snapshot.rs` the field order and cross-references. The parser, grid, graphics and ReGIS have local codecs so their private representations stay private. No recording, copying, or extra state on the feed path. See [docs/SNAPSHOTS.md](docs/SNAPSHOTS.md) for limits, exclusions and the continuation contract.
+
 ### search
 
 ```rust
@@ -544,6 +548,8 @@ Scripts in `crates/engine/shell-integration/` are embedded with `include_str!` a
 ## `termy-ffi`
 
 C ABI over the engine: a native front end (Swift/AppKit, C, Zig, ...) embeds the engine without Rust. Library name `termy` (cdylib + staticlib + rlib), zero dependencies besides `termy-engine`. The header `crates/ffi/include/termy.h` is hand-written and is the contract: it documents ownership, lifetimes and threading for every function.
+
+`termy_snapshot_version`, `termy_terminal_snapshot` and `termy_terminal_restore` expose the [same wire format](docs/SNAPSHOTS.md) to headless hosts. Buffers belong to the caller. Restore refuses borrowed session views.
 
 | Module | Owns |
 | --- | --- |

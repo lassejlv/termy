@@ -103,6 +103,7 @@ fn constants_match() {
         TERMY_ERR_PARSE,
         TERMY_ERR_BUSY,
         TERMY_ERR_PANIC,
+        TERMY_SNAPSHOT_VERSION,
         TERMY_CURSOR_BLOCK,
         TERMY_CURSOR_UNDERLINE,
         TERMY_CURSOR_BAR,

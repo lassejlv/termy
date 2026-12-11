@@ -123,6 +123,23 @@ enum Backing {
 }
 
 impl TermyTerminal {
+    pub(crate) fn restore(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let Backing::Owned(t) = &mut self.backing else {
+            return Err(Error::msg(
+                TERMY_ERR_INVALID,
+                "cannot restore a session terminal",
+            ));
+        };
+        t.restore(bytes)
+            .map_err(|e| Error::msg(TERMY_ERR_INVALID, e.to_string()))?;
+        self.events.clear();
+        self.event = None;
+        self.joined = None;
+        self.clipboard = Default::default();
+        self.output.clear();
+        Ok(())
+    }
+
     pub(crate) fn owned(terminal: Terminal) -> TermyTerminal {
         TermyTerminal::new(Backing::Owned(Box::new(terminal)))
     }
