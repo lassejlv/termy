@@ -90,10 +90,17 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Session {
     /// Starts the child and the IO thread. `wake` runs on the IO thread whenever the terminal
     /// changed and the previous wake has been consumed, and once more when the child exits.
-    pub fn spawn(opts: SessionOptions, wake: impl Fn() + Send + 'static) -> io::Result<Session> {
+    /// The pty gets the terminal's size, clamped to `Terminal::MAX_SIZE`; `opts.pty.cols` and
+    /// `rows` are overridden so the two always agree.
+    pub fn spawn(
+        mut opts: SessionOptions,
+        wake: impl Fn() + Send + 'static,
+    ) -> io::Result<Session> {
+        let terminal = Terminal::new(opts.terminal);
+        (opts.pty.cols, opts.pty.rows) = (terminal.cols(), terminal.rows());
         let pty = Arc::new(Pty::spawn(&opts.pty)?);
         let shared = Arc::new(Shared {
-            terminal: Mutex::new(Terminal::new(opts.terminal)),
+            terminal: Mutex::new(terminal),
             pending: Mutex::new(Vec::new()),
             woken: AtomicBool::new(false),
             exit: OnceLock::new(),

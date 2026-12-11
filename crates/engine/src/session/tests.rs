@@ -268,3 +268,30 @@ fn child_that_closes_its_tty_without_kernel_exit_fd() {
         )
     });
 }
+
+#[test]
+fn spawn_clamps_the_size_and_the_pty_follows_the_grid() {
+    let opts = SessionOptions {
+        pty: PtyOptions {
+            program: Some("/bin/sh".into()),
+            args: vec!["-c".into(), "stty size".into()],
+            cols: 80,
+            rows: 24,
+            ..PtyOptions::default()
+        },
+        terminal: TerminalOptions {
+            cols: 10_000,
+            rows: 3,
+            ..TerminalOptions::default()
+        },
+    };
+    let (tx, wakes) = mpsc::channel();
+    let session = Session::spawn(opts, move || {
+        let _ = tx.send(());
+    })
+    .unwrap();
+    let max = Terminal::MAX_SIZE;
+    assert_eq!(session.with_terminal(|t| (t.cols(), t.rows())), (max, 3));
+    let text = wait_for_exit(&session, &wakes);
+    assert!(text.contains(&format!("3 {max}")), "{text}");
+}
