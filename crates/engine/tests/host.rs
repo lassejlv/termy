@@ -14,6 +14,41 @@ fn with_policy(policy: SecurityPolicy) -> Terminal {
     })
 }
 
+#[test]
+fn ris_clears_host_state_and_stops_logging() {
+    let mut t = with_policy(SecurityPolicy {
+        allow_log_file: true,
+        ..Default::default()
+    });
+    t.feed(b"\x1b[?46h\x1b]6;1;bg;red;brightness;20\x07\x1b]3008;start=id\x07\x1b]1337;SetBadgeFormat=QQ==\x07");
+    t.drain_events().for_each(drop);
+    t.feed(b"\x1bc");
+    let events: Vec<_> = t.drain_events().collect();
+    assert!(events.contains(&Event::TabColor(None)));
+    assert!(events.contains(&Event::Contexts));
+    assert!(events.contains(&Event::Badge(String::new())));
+    assert!(events.contains(&Event::Logging(false)));
+}
+
+#[test]
+fn revoking_logging_stops_the_host_and_clears_mode_46() {
+    let enabled = SecurityPolicy {
+        allow_log_file: true,
+        ..Default::default()
+    };
+    let mut t = with_policy(enabled);
+    t.feed(b"\x1b[?46h");
+    assert_eq!(t.drain_events().collect::<Vec<_>>(), [Event::Logging(true)]);
+    t.set_security_policy(SecurityPolicy::default());
+    assert_eq!(
+        t.drain_events().collect::<Vec<_>>(),
+        [Event::Logging(false)]
+    );
+    t.set_security_policy(enabled);
+    t.feed(b"\x1b[?46$p");
+    assert_eq!(reply(&mut t), "\x1b[?46;2$y");
+}
+
 fn fonts(t: &mut Terminal, specs: &[&str]) -> Vec<FontRequest> {
     for spec in specs {
         t.feed(format!("\x1b]50;{spec}\x07").as_bytes());

@@ -117,11 +117,21 @@ impl Terminal {
             utf8: self.utf8,
         };
         let output = std::mem::take(&mut self.output);
-        let events = std::mem::take(&mut self.events);
         let title = std::mem::take(&mut self.title);
         let cwd = self.cwd.take();
         let had_status = !self.status.is_empty();
         let had_progress = self.progress != Progress::default();
+        if self.tab_color.is_some() {
+            self.events.push(Event::TabColor(None));
+        }
+        if !self.contexts.is_empty() {
+            self.events.push(Event::Contexts);
+        }
+        if !self.badge.is_empty() {
+            self.events.push(Event::Badge(String::new()));
+        }
+        self.set_logging(false);
+        let events = std::mem::take(&mut self.events);
         let pointer = self.pointer_shape();
         let (cell_pixels, color_scheme) = (self.cell_pixels, self.color_scheme);
         let (icon, window, font) = (
@@ -131,7 +141,9 @@ impl Terminal {
         );
         // User-defined keys live in the terminal's setup, as on a VT220.
         let udk = std::mem::take(&mut self.udk);
+        let regis_reports = self.regis_reports;
         *self = Terminal::new(opts);
+        self.regis_reports = regis_reports;
         (self.icon, self.window, self.font, self.udk) = (icon, window, font, udk);
         self.output = output;
         self.events = events;

@@ -105,6 +105,24 @@ fn bad_definitions_and_limits() {
 }
 
 #[test]
+fn authorizing_a_key_mid_sequence_cannot_activate_a_denied_definition() {
+    let mut t = term(20, 4);
+    let enabled = SecurityPolicy {
+        allow_udk: true,
+        ..Default::default()
+    };
+    t.feed(b"\x1bP0;1|17/41");
+    t.set_security_policy(enabled);
+    t.feed(b"\x1b\\");
+    assert_eq!(t.user_defined_key(Key::F(6), Mods::SHIFT), None);
+    t.feed(b"\x1bP0;1|17/42");
+    t.set_security_policy(SecurityPolicy::default());
+    t.set_security_policy(enabled);
+    t.feed(b"\x1b\\");
+    assert_eq!(t.user_defined_key(Key::F(6), Mods::SHIFT), None);
+}
+
+#[test]
 fn not_without_the_policy() {
     let mut t = term(20, 4);
     t.feed(b"\x1bP0;1|17/41\x1b\\");

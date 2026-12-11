@@ -78,6 +78,7 @@ impl Loading {
         let string = self.string.take();
         let slot = SELECTORS.iter().position(|&(s, _)| s == self.selector);
         if let (Some(slot), Some(string), false, None) = (slot, string, self.invalid, self.nibble) {
+            self.defined.retain(|&(key, _)| key != slot);
             self.defined.push((slot, string));
         }
         (self.selector, self.invalid, self.nibble) = (0, false, None);
@@ -86,11 +87,15 @@ impl Loading {
 
 impl Terminal {
     pub(super) fn udk_start(&mut self, params: &Params) {
-        self.udk.loading = Some(Loading {
+        self.udk.loading = (self.security.allow_udk && !self.udk.locked).then(|| Loading {
             clear_all: params.get(0).unwrap_or(0) == 0,
             lock: params.get(1).unwrap_or(0) == 0,
             ..Loading::default()
         });
+    }
+
+    pub(super) fn cancel_udk_load(&mut self) {
+        self.udk.loading = None;
     }
 
     pub(super) fn udk_put(&mut self, bytes: &[u8]) {
@@ -159,5 +164,21 @@ impl Terminal {
         if clear {
             self.udk.keys = Default::default();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loading_never_keeps_more_than_one_definition_per_selector() {
+        let mut loading = Loading::default();
+        for _ in 0..1000 {
+            for &b in b"17/41;18/42;17/43;" {
+                loading.byte(b);
+            }
+        }
+        assert_eq!(loading.defined, [(1, vec![b'B']), (0, vec![b'C'])]);
     }
 }

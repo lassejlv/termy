@@ -35,6 +35,12 @@ impl super::Terminal {
 
     /// Changes the policy (a config change); it applies to sequences from now on.
     pub fn set_security_policy(&mut self, policy: SecurityPolicy) {
+        if !policy.allow_udk {
+            self.cancel_udk_load();
+        }
+        if !policy.allow_log_file {
+            self.set_logging(false);
+        }
         self.security = policy;
     }
 }
