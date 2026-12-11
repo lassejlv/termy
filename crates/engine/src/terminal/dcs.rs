@@ -51,6 +51,8 @@ enum Request {
     Xtgettcap,
     /// `DCS P1 ; P2 ; P3 q` sixel data `ST`
     Sixel,
+    /// `DCS Pc ; Pl | key/hex ; ... ST` (DECUDK)
+    Udk,
 }
 
 #[derive(Debug, Default)]
@@ -88,20 +90,27 @@ impl Terminal {
         ignore: bool,
         action: u8,
     ) {
-        if !ignore && intermediates.is_empty() && action == b'q' {
-            self.dcs.request = Request::Sixel;
-            self.sixel_start(params.get(1).unwrap_or(0));
-        } else {
-            self.dcs.hook(params, intermediates, ignore, action);
+        match (ignore, intermediates, action) {
+            (false, [], b'q') => {
+                self.dcs.request = Request::Sixel;
+                self.sixel_start(params.get(1).unwrap_or(0));
+            }
+            (false, [], b'|') => {
+                self.dcs.request = Request::Udk;
+                self.udk_start(params);
+            }
+            _ => self.dcs.hook(params, intermediates, ignore, action),
         }
     }
 
     pub(super) fn dcs_put(&mut self, bytes: &[u8]) {
-        if self.dcs.request == Request::Sixel {
-            self.graphics.sixel_data(bytes);
-        } else {
-            for &b in bytes {
-                self.dcs.put(b);
+        match self.dcs.request {
+            Request::Sixel => self.graphics.sixel_data(bytes),
+            Request::Udk => self.udk_put(bytes),
+            _ => {
+                for &b in bytes {
+                    self.dcs.put(b);
+                }
             }
         }
     }
@@ -111,6 +120,7 @@ impl Terminal {
             Request::Decrqss => self.decrqss(),
             Request::Xtgettcap => self.xtgettcap(),
             Request::Sixel => self.sixel_finish(),
+            Request::Udk => self.udk_finish(),
             Request::None => {}
         }
     }

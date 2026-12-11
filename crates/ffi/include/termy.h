@@ -1321,6 +1321,14 @@ typedef struct termy_key_event_t {
  * are not Unicode scalar values, or non-UTF-8 text. */
 termy_result_t termy_encode_key(const termy_key_event_t *event, const termy_input_modes_t *modes,
                                 uint8_t *buf, size_t cap, size_t *len);
+/* termy_encode_key with the terminal's own modes, sending the string a program defined for
+ * Shift+F6 .. Shift+F20 (DECUDK) instead when there is one and [security] allow_udk is on. */
+termy_result_t termy_terminal_encode_key(const termy_terminal_t *terminal,
+                                         const termy_key_event_t *event, uint8_t *buf, size_t cap,
+                                         size_t *len);
+/* Lets programs define keys again after one locked them (DECUDK Pl 0), as VT220 Set-Up did;
+ * clear also forgets the definitions. */
+termy_result_t termy_terminal_unlock_user_defined_keys(termy_terminal_t *terminal, bool clear);
 
 typedef uint32_t termy_mouse_action_t;
 #define TERMY_MOUSE_PRESS 0

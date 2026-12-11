@@ -42,6 +42,7 @@ mod shell;
 mod status;
 mod styles;
 mod tabs;
+mod udk;
 mod window;
 
 pub use bidi::VisualRow;
@@ -223,6 +224,7 @@ pub struct Terminal {
     icon: String,
     window: WindowState,
     badge: String,
+    udk: udk::Udk,
     kitty_clipboard: kitty_clipboard::KittyClipboard,
     highlight: Option<highlight::Highlight>,
     /// The window's font, for OSC 50 queries.
@@ -306,6 +308,7 @@ impl Terminal {
             icon: String::new(),
             window: WindowState::default(),
             badge: String::new(),
+            udk: Default::default(),
             kitty_clipboard: Default::default(),
             highlight: None,
             font: None,

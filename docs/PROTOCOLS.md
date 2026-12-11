@@ -89,7 +89,8 @@ reason. Spec links point at the document the behavior follows.
 | DECRQSS `DCS $ q Pt ST` | VT510 RM | partial | SGR, DECSTBM, DECSLRM, DECSCUSR, DECSCA today; planned: DECSCL `"p`, DECSLPP `t`, DECSCPP `$\|`, DECSNLS `*\|`, DECSACE `*x`. |
 | XTGETTCAP `DCS + q Pt ST` | xterm ctlseqs | yes | Non-hex names are not echoed. |
 | Sixel `DCS P1 ; P2 ; P3 q ... ST` | [xterm ctlseqs](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html) | yes | RGB and HLS registers, raster attributes, P2 transparency, xterm's cursor placement; decoded to RGBA in the image store (ARCHITECTURE.md, image). |
-| DECUDK, ReGIS | | planned | |
+| DECUDK user-defined keys `DCS Pc ; Pl \| key/hex ; ... ST`, DSR `CSI ? 25 n` | VT220, xterm ctlseqs | yes, behind config | A definition is typed into the shell when the user presses the key, so a file shown with `cat` could plant a command: `[security] allow_udk = false` by default (definitions ignored, keys unchanged). Allowed: Shift+F6 .. Shift+F20 send the strings (`Terminal::encode_key`, `user_defined_key`); Pc 0 clears all first, 1 only the keys defined; Pl 0 locks until `unlock_user_defined_keys`; 1 KiB per key, 4 KiB in all; bad hex or selectors skip one key; kept across RIS like VT220 Set-Up memory. `CSI ? 25 n` answers 20 (unlocked) or 21 (locked). |
+| ReGIS | VT330/VT340, xterm | planned | |
 
 ## APC, SOS, PM
 

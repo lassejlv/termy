@@ -123,8 +123,10 @@ impl Terminal {
             self.window,
             self.font.take(),
         );
+        // User-defined keys live in the terminal's setup, as on a VT220.
+        let udk = std::mem::take(&mut self.udk);
         *self = Terminal::new(opts);
-        (self.icon, self.window, self.font) = (icon, window, font);
+        (self.icon, self.window, self.font, self.udk) = (icon, window, font, udk);
         self.output = output;
         self.events = events;
         self.title = title;

@@ -412,23 +412,56 @@ pub unsafe extern "C" fn termy_encode_key(
     len: *mut usize,
 ) -> TermyResult {
     call(|| {
-        let ev = unsafe { as_ref(event) }?;
+        let event = unsafe { key_event(event) }?;
         let modes = unsafe { as_ref(modes) }?.to_engine()?;
-        let action = match ev.action {
-            TERMY_KEY_PRESS => KeyAction::Press,
-            TERMY_KEY_REPEAT => KeyAction::Repeat,
-            TERMY_KEY_RELEASE => KeyAction::Release,
-            _ => return Err(Error::INVALID),
-        };
-        let event = KeyEvent {
-            key: key(ev)?,
-            mods: mods(ev.mods)?,
-            action,
-            text: unsafe { utf8(ev.text, ev.text_len) }?,
-            shifted_key: optional_char(ev.shifted_codepoint)?,
-            base_layout_key: optional_char(ev.base_layout_codepoint)?,
-        };
         unsafe { encode_into(buf, cap, len, |out| encode_key(&event, &modes, out)) }
+    })
+}
+
+/// The engine's view of a C key event; its text borrows the caller's.
+unsafe fn key_event<'a>(event: *const TermyKeyEvent) -> Result<KeyEvent<'a>, Error> {
+    let ev = unsafe { as_ref(event) }?;
+    let action = match ev.action {
+        TERMY_KEY_PRESS => KeyAction::Press,
+        TERMY_KEY_REPEAT => KeyAction::Repeat,
+        TERMY_KEY_RELEASE => KeyAction::Release,
+        _ => return Err(Error::INVALID),
+    };
+    Ok(KeyEvent {
+        key: key(ev)?,
+        mods: mods(ev.mods)?,
+        action,
+        text: unsafe { utf8(ev.text, ev.text_len) }?,
+        shifted_key: optional_char(ev.shifted_codepoint)?,
+        base_layout_key: optional_char(ev.base_layout_codepoint)?,
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_encode_key(
+    t: *const TermyTerminal,
+    event: *const TermyKeyEvent,
+    buf: *mut u8,
+    cap: usize,
+    len: *mut usize,
+) -> TermyResult {
+    call(|| {
+        let event = unsafe { key_event(event) }?;
+        let terminal = unsafe { terminal(t) }?;
+        unsafe { encode_into(buf, cap, len, |out| terminal.encode_key(&event, out)) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_unlock_user_defined_keys(
+    t: *mut TermyTerminal,
+    clear: bool,
+) -> TermyResult {
+    call(|| {
+        unsafe { as_mut(t) }?
+            .get_mut()?
+            .unlock_user_defined_keys(clear);
+        Ok(())
     })
 }
 

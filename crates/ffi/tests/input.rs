@@ -465,3 +465,36 @@ fn mouse_highlight_tracking() {
         termy_terminal_free(t);
     }
 }
+
+#[test]
+fn user_defined_keys() {
+    let src = "[security]\nallow_udk = true\n";
+    unsafe {
+        let mut config = std::ptr::null_mut();
+        assert_eq!(
+            termy_config_parse(src.as_ptr().cast(), src.len(), &mut config),
+            TERMY_OK
+        );
+        let t = termy_terminal_new_with_config(config, 20, 4);
+        termy_config_free(config);
+        let def = b"\x1bP|17/6869\x1b\\";
+        assert_eq!(termy_terminal_feed(t, def.as_ptr(), def.len()), TERMY_OK);
+        let mut ev = std::mem::zeroed::<TermyKeyEvent>();
+        ev.key = TERMY_KEY_F1 + 5;
+        ev.mods = TERMY_MOD_SHIFT;
+        ev.action = TERMY_KEY_PRESS;
+        let (mut buf, mut len) = ([0u8; 16], 0);
+        assert_eq!(
+            termy_terminal_encode_key(t, &ev, buf.as_mut_ptr(), 16, &mut len),
+            TERMY_OK
+        );
+        assert_eq!(&buf[..len], b"hi");
+        assert_eq!(termy_terminal_unlock_user_defined_keys(t, true), TERMY_OK);
+        assert_eq!(
+            termy_terminal_encode_key(t, &ev, buf.as_mut_ptr(), 16, &mut len),
+            TERMY_OK
+        );
+        assert_eq!(&buf[..len], b"\x1b[17;2~");
+        termy_terminal_free(t);
+    }
+}

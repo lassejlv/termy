@@ -163,7 +163,7 @@ impl Terminal {
                 self.reply(format_args!("\x1b[?{row};{col};1R"));
             }
             15 => self.reply(format_args!("\x1b[?13n")),
-            25 => self.reply(format_args!("\x1b[?20n")),
+            25 => self.report_udk_status(),
             26 => self.reply(format_args!("\x1b[?27;1;0;0n")),
             _ => {}
         }
