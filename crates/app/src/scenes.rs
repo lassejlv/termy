@@ -16,6 +16,7 @@ pub const SCENES: &[Scene] = &[
     ("unicode", |s| s.show(unicode().as_bytes())),
     ("sgr", |s| s.show(sgr().as_bytes())),
     ("colors", |s| s.show(colors().as_bytes())),
+    ("links", |s| s.show(links().as_bytes())),
     ("selection", selection),
     ("scrollback", scrollback),
     ("typing", |s| {
@@ -264,6 +265,40 @@ pub fn colors() -> String {
         let _ = write!(out, "\x1b[38;2;{};{};255m█", 255 - t, t);
     }
     out.push_str("\x1b[0m\r\n");
+    out.push_str(PROMPT);
+    out
+}
+
+/// Output with OSC 8 hyperlinks: a compiler's file links and a URL.
+pub fn links() -> String {
+    let link = |uri: &str, text: &str| format!("\x1b]8;;{uri}\x1b\\{text}\x1b]8;;\x1b\\");
+    let mut out = String::from(PROMPT);
+    out.push_str("cargo build\r\n");
+    out.push_str("\x1b[1;33mwarning\x1b[0m\x1b[1m: unused variable: `cols`\x1b[0m\r\n");
+    out.push_str(&format!(
+        "  \x1b[1;34m-->\x1b[0m {}\r\n",
+        link(
+            "file:///home/lasse/src/termy/crates/app/src/view.rs",
+            "crates/app/src/view.rs:14:10"
+        )
+    ));
+    out.push_str("   \x1b[1;34m|\x1b[0m\r\n");
+    out.push_str("\x1b[1;34m14\x1b[0m \x1b[1;34m|\x1b[0m     let (cols, rows) = (s.size.0, s.screen.rows().len() as u16);\r\n");
+    out.push_str("   \x1b[1;34m|\x1b[0m          \x1b[1;33m^^^^\x1b[0m\r\n\r\n");
+    out.push_str(&format!(
+        "Docs: {}\r\n",
+        link(
+            "https://github.com/anomalyco/rune",
+            "github.com/anomalyco/rune"
+        )
+    ));
+    out.push_str(&format!(
+        "Report: {}\r\n",
+        link(
+            "https://github.com/lassejlv/termy/pull/489",
+            "lassejlv/termy#489"
+        )
+    ));
     out.push_str(PROMPT);
     out
 }

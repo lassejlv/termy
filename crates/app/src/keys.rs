@@ -1,18 +1,26 @@
 //! Keys from Rune to the terminal: window shortcuts first, then every other key encoded for the
 //! application (legacy xterm or kitty, as the terminal's modes say).
 
-use rune::{Key as RuneKey, KeyEvent as RuneKeyEvent, KeyPlatform, PhysicalKeyCode, Tx};
-use termy_engine::{Key, KeyAction, KeyEvent, Keypad, KittyFlags, Mods, encode_key};
+use rune::{Key as RuneKey, KeyEvent as RuneKeyEvent, KeyPlatform, Modifier, PhysicalKeyCode, Tx};
+use termy_engine::{Key, KeyAction, KeyEvent, Keypad, KittyFlags, ModifierKey, Mods, encode_key};
 
 use crate::app::{Shortcut, Term};
 
-/// Every key the window gets, before Rune's focus navigation (so Tab reaches the shell).
+/// Every key the window gets, before Rune's focus navigation (so Tab reaches the shell); and,
+/// as the window's `on_key`, lone modifier keys, which Rune hands only there.
 pub fn on_key(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
     tx.instant();
     if let Some(shortcut) = shortcut(ev, tx.key_platform(), s.modes.alt_screen) {
         s.touch(tx);
         s.run(shortcut, tx);
         return true;
+    }
+    // Lone modifier presses and releases reach the application only with kitty's "report all
+    // keys"; otherwise they stay with the window (an Alt tap, a held modifier for a click).
+    if matches!(ev.key, RuneKey::Modifier { .. })
+        && s.modes.kitty_flags & KittyFlags::REPORT_ALL_KEYS == 0
+    {
+        return false;
     }
     let action = if tx.key_repeat() {
         KeyAction::Repeat
@@ -42,7 +50,7 @@ fn send(s: &mut Term, ev: &RuneKeyEvent, action: KeyAction, tx: &mut Tx) -> bool
     let Some(key) = engine_key(ev, &input, action) else {
         return false;
     };
-    if action != KeyAction::Release {
+    if key.action != KeyAction::Release && !matches!(key.key, Key::Modifier(_)) {
         s.touch(tx);
     }
     s.send_with(|modes, out| encode_key(&key, modes, out));
@@ -91,7 +99,7 @@ pub struct Input {
 pub fn engine_key<'a>(
     ev: &'a RuneKeyEvent,
     input: &Input,
-    action: KeyAction,
+    mut action: KeyAction,
 ) -> Option<KeyEvent<'a>> {
     let m = &ev.mods;
     let mut mods = Mods::NONE;
@@ -147,6 +155,12 @@ pub fn engine_key<'a>(
         RuneKey::PrintScreen => (Key::PrintScreen, ""),
         RuneKey::Pause => (Key::Pause, ""),
         RuneKey::ContextMenu => (Key::Menu, ""),
+        RuneKey::Modifier { modifier, pressed } => {
+            if !pressed {
+                action = KeyAction::Release;
+            }
+            (Key::Modifier(modifier_key(*modifier)?), "")
+        }
         _ => return None,
     };
     let shifted_key = (m.shift).then(|| single(text)).flatten();
@@ -158,6 +172,20 @@ pub fn engine_key<'a>(
         text,
         shifted_key,
         base_layout_key,
+    })
+}
+
+fn modifier_key(modifier: Modifier) -> Option<ModifierKey> {
+    Some(match modifier {
+        Modifier::ShiftLeft => ModifierKey::LeftShift,
+        Modifier::ShiftRight => ModifierKey::RightShift,
+        Modifier::ControlLeft => ModifierKey::LeftControl,
+        Modifier::ControlRight => ModifierKey::RightControl,
+        Modifier::AltLeft => ModifierKey::LeftAlt,
+        Modifier::AltRight => ModifierKey::RightAlt,
+        Modifier::SuperLeft => ModifierKey::LeftSuper,
+        Modifier::SuperRight => ModifierKey::RightSuper,
+        _ => return None,
     })
 }
 

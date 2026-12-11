@@ -1,10 +1,11 @@
 //! The app's state and how it meets Rune: startup, the poll that brings the screen up to date
 //! with the terminal on each wake, window focus, the input method, paste and copy.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
-use rune::{App, AppSpec, Ime, Tx, Waker};
-use termy_engine::{Config, Event, InputModes, Session, encode_focus, encode_paste};
+use rune::{App, AppSpec, Ime, Tx, Waker, WindowHandle};
+use termy_engine::{Config, Event, Hyperlink, InputModes, Session, encode_focus, encode_paste};
 
 use crate::backend::Backend;
 use crate::metrics::Metrics;
@@ -20,6 +21,8 @@ const BLINK: f64 = 0.6;
 const BLINK_STOP: f64 = 15.0;
 /// Longest a frame waits for an application to end a synchronized update (mode 2026).
 const SYNC_HOLD: f64 = 0.15;
+/// How long the visual bell tints the window.
+const BELL: f64 = 0.12;
 
 pub struct Term {
     pub config: Config,
@@ -39,12 +42,19 @@ pub struct Term {
     /// What the input method is composing, drawn at the cursor.
     pub preedit: Option<String>,
     pub pointer: Pointer,
+    /// The OSC 8 link under the pointer, underlined and opened by Ctrl/⌘+click.
+    pub hover: Option<Hyperlink>,
+    /// The shell's working directory (OSC 7), for windows opened from this one.
+    pub cwd: Option<PathBuf>,
+    /// When the visual bell started, while it shows.
+    pub bell: Option<f64>,
     /// When the frame started waiting for a synchronized update to end.
     hold_since: Option<f64>,
     /// History length, view offset and alternate screen at the last refresh, to keep the
     /// selection on its text while output moves lines.
     last_view: (usize, usize, bool),
-    waker: Option<Waker>,
+    /// The native window, for the bell's attention request; none headless.
+    window: Option<WindowHandle>,
     /// Scratch for encoded input.
     out: Vec<u8>,
 }
@@ -70,14 +80,21 @@ pub enum Shortcut {
 pub fn app(config: Config) -> App<Term> {
     let metrics = Metrics::measure(&config);
     let transparent = config.window.opacity < 1.0;
-    hooks(App::new(spec(&metrics)).init(move || Term::new(config, metrics)))
-        .transparent(transparent)
+    let app = hooks(App::new(spec(&metrics)).init(move || Term::new(config, metrics)));
+    let handle = app.handle();
+    app.transparent(transparent)
+        .on_ready(move |window: &WindowHandle| {
+            let window = window.clone();
+            handle.update(move |s: &mut Term, _| s.window = Some(window));
+        })
 }
 
-/// The window-wide hooks: keys before focus navigation, focus, the input method.
+/// The window-wide hooks: keys before focus navigation (lone modifiers too, for the kitty
+/// protocol), focus, the input method.
 pub fn hooks(app: App<Term>) -> App<Term> {
     app.on_key_capture(keys::on_key)
         .on_key_up_capture(keys::on_key_up)
+        .modifier_keys()
         .on_focus(on_focus)
         .on_ime(on_ime)
 }
@@ -88,6 +105,7 @@ pub fn spec(metrics: &Metrics) -> AppSpec<Term> {
         scenes: scenes::SCENES,
         setup: Some(setup),
         poll: Some(poll),
+        on_key: Some(keys::on_key),
         ..AppSpec::new(
             "Termy",
             metrics.window_size(80, 24),
@@ -112,9 +130,12 @@ impl Term {
             modes: InputModes::default(),
             preedit: None,
             pointer: Pointer::default(),
+            hover: None,
+            cwd: None,
+            bell: None,
             hold_since: None,
             last_view: (0, 0, false),
-            waker: None,
+            window: None,
             out: Vec::new(),
         }
     }
@@ -155,6 +176,7 @@ impl Term {
             config,
             modes,
             last_view,
+            hover,
             ..
         } = self;
         let selection_bg = config.theme.selection;
@@ -184,6 +206,7 @@ impl Term {
                 metrics,
                 selection: selection.as_ref(),
                 selection_bg,
+                hover: hover.as_ref(),
             };
             let synced = screen.sync(t, &look, full);
             t.clear_damage();
@@ -316,12 +339,16 @@ impl Term {
         changed
     }
 
-    /// Hands the terminal's events to the window: its title and clipboard writes (OSC 52).
-    /// Clipboard reads are refused.
-    fn events(&mut self, tx: &mut Tx) {
+    /// Hands the terminal's events to the window: its title, clipboard writes (OSC 52), the
+    /// bell and the working directory (OSC 7). Clipboard reads are refused. Returns whether
+    /// anything drawn changed.
+    fn events(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let (mut bell, mut cwd) = (false, None);
         self.backend.with_terminal(|t| {
             for event in t.drain_events() {
                 match event {
+                    Event::Bell => bell = true,
+                    Event::Cwd(path) => cwd = Some(PathBuf::from(path)),
                     Event::Title(title) => tx.set_title(if title.is_empty() {
                         "Termy".to_owned()
                     } else {
@@ -335,6 +362,37 @@ impl Term {
                 }
             }
         });
+        if let Some(path) = cwd {
+            tx.set_represented_file(Some(path.clone()));
+            self.cwd = Some(path);
+        }
+        if !bell {
+            return false;
+        }
+        if !self.focused {
+            if let Some(window) = &self.window {
+                window.flash(true);
+            }
+            return false;
+        }
+        // A focused window tints for a moment: one wake to end it, at most one bell per tint.
+        if self.bell.is_some() {
+            return false;
+        }
+        self.bell = Some(now);
+        tx.wake_after(Duration::from_secs_f64(BELL));
+        true
+    }
+
+    /// Ends the visual bell once its time is up.
+    fn bell_done(&mut self, now: f64) -> bool {
+        match self.bell {
+            Some(since) if now - since >= BELL => {
+                self.bell = None;
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -346,7 +404,6 @@ fn setup(s: &mut Term, waker: Waker) {
         s.show(b"");
         return;
     }
-    s.waker = Some(waker.clone());
     s.spawn(waker);
 }
 
@@ -356,11 +413,11 @@ fn poll(s: &mut Term, now: f64, tx: &mut Tx) -> bool {
         tx.close_window();
         return false;
     }
-    s.events(tx);
+    let mut changed = s.events(now, tx) | s.bell_done(now);
     if s.holding(now, tx) {
-        return false;
+        return changed;
     }
-    let changed = s.refresh(View::Keep, false);
+    changed |= s.refresh(View::Keep, false);
     s.blink(now, tx) || changed
 }
 
@@ -395,6 +452,9 @@ fn on_focus(s: &mut Term, focused: bool, tx: &mut Tx) {
     tx.instant();
     s.focused = focused;
     s.touch(tx);
+    if focused && let Some(window) = &s.window {
+        window.flash(false);
+    }
     s.send_with(|modes, out| encode_focus(focused, modes, out));
 }
 

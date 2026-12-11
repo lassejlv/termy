@@ -1,10 +1,14 @@
 //! The pointer over the terminal: selection with the mouse (click-drag, double-click words,
-//! triple-click lines), middle-click paste of the primary selection, mouse reports when the
-//! application asks for them (Shift forces selection), and the wheel.
+//! triple-click lines, scrolling history while dragged past an edge), middle-click paste of the
+//! primary selection, OSC 8 links (underlined under the pointer, opened by Ctrl/⌘+click), mouse
+//! reports when the application asks for them (Shift forces selection), and the wheel.
+
+use std::time::Duration;
 
 use rune::{Drag, Mods as RuneMods, Phase, PointerButton, PointerEvent, Tx, WheelEvent};
 use termy_engine::{
-    Key, KeyEvent, Mods, MouseAction, MouseButton, MouseEvent, MouseMode, encode_key, encode_mouse,
+    CellFlags, Hyperlink, Key, KeyEvent, Mods, MouseAction, MouseButton, MouseEvent, MouseMode,
+    encode_key, encode_mouse,
 };
 
 use crate::app::{Term, View, on_paste};
@@ -12,6 +16,11 @@ use crate::selection::Unit;
 
 /// Lines one notch of a mouse wheel scrolls.
 const NOTCH_LINES: f32 = 3.0;
+/// How often a selection dragged past the top or bottom scrolls, and its most lines a step.
+const AUTOSCROLL_EVERY: Duration = Duration::from_millis(50);
+const AUTOSCROLL_MAX: f32 = 8.0;
+/// Link schemes a Ctrl/⌘+click hands to the platform's opener.
+const OPENABLE: [&str; 5] = ["http://", "https://", "mailto:", "ftp://", "file://"];
 
 #[derive(Default)]
 pub struct Pointer {
@@ -21,6 +30,8 @@ pub struct Pointer {
     last: Option<(u16, u16)>,
     /// Wheel travel short of a whole line, in lines.
     wheel: f32,
+    /// The cell under the pointer while no button is held.
+    hovered: Option<(u16, u16)>,
 }
 
 fn mods(m: RuneMods) -> Mods {
@@ -41,6 +52,43 @@ fn mods(m: RuneMods) -> Mods {
 impl Term {
     fn cell_at(&self, x: f32, y: f32) -> (u16, u16) {
         self.metrics.cell_at(x, y, self.size.0, self.size.1)
+    }
+
+    /// The OSC 8 link of viewport cell `(col, row)`.
+    fn link_at(&mut self, (col, row): (u16, u16)) -> Option<Hyperlink> {
+        self.backend
+            .with_terminal(|t| {
+                let cell = t.viewport_row(row).cell(col);
+                cell.flags()
+                    .contains(CellFlags::HYPERLINK)
+                    .then(|| t.hyperlink(&cell).cloned())?
+            })
+            .flatten()
+    }
+
+    /// Lines to scroll a selection dragged to `y`: positive above the grid (back in history),
+    /// negative below it, more the further out; 0 inside or when there is nowhere to go.
+    fn autoscroll(&mut self, y: f32) -> isize {
+        let m = &self.metrics;
+        let (top, bottom) = (m.pad[1], m.pad[1] + f32::from(self.size.1) * m.cell_h);
+        let lines = if y < top {
+            1.0 + ((top - y) / m.cell_h).floor()
+        } else if y > bottom {
+            -(1.0 + ((y - bottom) / m.cell_h).floor())
+        } else {
+            return 0;
+        };
+        let room = self
+            .backend
+            .with_terminal(|t| (t.display_offset(), t.history_len()));
+        match room {
+            Some((offset, history))
+                if (lines > 0.0 && offset < history) || (lines < 0.0 && offset > 0) =>
+            {
+                lines.clamp(-AUTOSCROLL_MAX, AUTOSCROLL_MAX) as isize
+            }
+            _ => 0,
+        }
     }
 
     /// Sends a mouse report if the application asked for this kind; false otherwise.
@@ -82,6 +130,13 @@ pub fn on_drag(s: &mut Term, d: &mut Drag, tx: &mut Tx) {
         Phase::Down => {
             s.touch(tx);
             s.pointer.reported = None;
+            if button == MouseButton::Left
+                && held.cmd
+                && let Some(link) = s.link_at(cell)
+            {
+                open(&link, tx);
+                return;
+            }
             if !held.shift && s.report(MouseAction::Press, Some(button), cell, m) {
                 s.pointer.reported = Some(button);
                 s.pointer.last = Some(cell);
@@ -110,9 +165,15 @@ pub fn on_drag(s: &mut Term, d: &mut Drag, tx: &mut Tx) {
                 tx.live_only();
                 return;
             }
-            if button == MouseButton::Left
-                && let Some(at) = s.point(cell.0, cell.1)
-            {
+            if button != MouseButton::Left || s.selection.is_none() {
+                return;
+            }
+            let lines = s.autoscroll(d.y);
+            if lines != 0 {
+                s.refresh(View::By(lines), false);
+                tx.drag_repeat_after(AUTOSCROLL_EVERY);
+            }
+            if let Some(at) = s.point(cell.0, cell.1) {
                 s.select_extend(at);
             }
         }
@@ -130,16 +191,52 @@ pub fn on_drag(s: &mut Term, d: &mut Drag, tx: &mut Tx) {
     }
 }
 
-/// Pointer motion with no button held, reported in any-event mode (1003).
-pub fn on_hover(s: &mut Term, p: PointerEvent, tx: &mut Tx) {
-    tx.live_only();
-    if p.pressing {
+/// Pointer motion with no button held: the link under it, and reports in any-event mode
+/// (1003). Only a change of hovered link redraws anything.
+pub fn on_move(s: &mut Term, p: PointerEvent, tx: &mut Tx) {
+    let cell = s.cell_at(p.x, p.y);
+    if p.pressing || s.pointer.hovered == Some(cell) {
+        tx.live_only();
         return;
     }
-    let cell = s.cell_at(p.x, p.y);
-    if s.pointer.last != Some(cell) {
-        s.pointer.last = Some(cell);
+    s.pointer.hovered = Some(cell);
+    if s.modes.mouse == MouseMode::AnyEvent {
         s.report(MouseAction::Motion, None, cell, mods(tx.mods()));
+    }
+    let link = s.link_at(cell);
+    if link == s.hover {
+        tx.live_only();
+        return;
+    }
+    tx.instant();
+    s.hover = link;
+    s.refresh(View::Keep, true);
+}
+
+/// The pointer left the terminal: nothing is hovered.
+pub fn on_leave(s: &mut Term, inside: bool, tx: &mut Tx) {
+    if inside || (s.hover.is_none() && s.pointer.hovered.is_none()) {
+        tx.live_only();
+        return;
+    }
+    tx.instant();
+    s.pointer.hovered = None;
+    s.hover = None;
+    s.refresh(View::Keep, true);
+}
+
+/// Opens a link with the platform's opener, for the schemes in `OPENABLE`.
+fn open(link: &Hyperlink, tx: &mut Tx) {
+    let uri = link.uri();
+    if !OPENABLE
+        .iter()
+        .any(|scheme| uri.len() > scheme.len() && uri[..scheme.len()].eq_ignore_ascii_case(scheme))
+    {
+        eprintln!("termy: not opening {uri:?}: unsupported link scheme");
+        return;
+    }
+    if let Err(err) = tx.open_url(uri) {
+        eprintln!("termy: could not open {uri:?}: {err}");
     }
 }
 

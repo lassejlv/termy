@@ -1,8 +1,11 @@
 //! The window: the grid on the terminal's background, the cursor over it, and what an input
 //! method is composing.
 
-use rune::{Cursor, Cx, El, ImePurpose, PointerButton, Span, TextStyle, el, grid, rich, text};
-use termy_engine::{CursorShape, MouseMode};
+use rune::{
+    Cursor, Cx, El, ImePurpose, OptionAsAlt, PointerButton, Span, TextStyle, el, grid, rich, text,
+};
+use termy_engine::CursorShape;
+use termy_engine::config::OptionAsAlt as OptionKeys;
 
 use crate::app::{Term, on_layout, on_paste};
 use crate::colors::color;
@@ -18,15 +21,18 @@ pub fn view(s: &Term, _: &mut Cx<Term>) -> El {
         .w_full()
         .h_full()
         .fill(bg.alpha(s.config.window.opacity.clamp(0.0, 1.0)))
-        .cursor(Cursor::Text)
+        .cursor(if s.hover.is_some() {
+            Cursor::Pointer
+        } else {
+            Cursor::Text
+        })
         .on_layout_tx(on_layout)
         .pointer_buttons([PointerButton::Middle, PointerButton::Secondary])
         .on_drag(mouse::on_drag)
         .on_wheel(mouse::on_wheel)
+        .on_pointer_move_local(mouse::on_move)
+        .on_hover_change(mouse::on_leave)
         .on_paste(on_paste);
-    if s.modes.mouse == MouseMode::AnyEvent {
-        root = root.on_pointer_move_local(mouse::on_hover);
-    }
     let mut screen = grid(cols, m.cell_w, m.cell_h, s.screen.rows().to_vec())
         .key("grid")
         .label("Terminal")
@@ -50,11 +56,31 @@ pub fn view(s: &Term, _: &mut Cx<Term>) -> El {
                     .absolute(x, y)
                     .size(m.cell_w, m.cell_h)
                     .ime_cursor()
-                    .ime_purpose(ImePurpose::Terminal),
+                    .ime_purpose(ImePurpose::Terminal)
+                    .ime_option_as_alt_mode(option_as_alt(s.config.keyboard.option_as_alt)),
             );
         }
     }
+    if s.bell.is_some() {
+        let tint = color(s.config.theme.foreground).alpha(0.08);
+        root = root.child(
+            el().key("bell")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(tint),
+        );
+    }
     root
+}
+
+fn option_as_alt(keys: OptionKeys) -> OptionAsAlt {
+    match keys {
+        OptionKeys::None => OptionAsAlt::None,
+        OptionKeys::Left => OptionAsAlt::Left,
+        OptionKeys::Right => OptionAsAlt::Right,
+        OptionKeys::Both => OptionAsAlt::Both,
+    }
 }
 
 fn cell_origin(s: &Term, c: &Caret) -> [f32; 2] {

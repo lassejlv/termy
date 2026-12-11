@@ -9,7 +9,9 @@ use std::rc::Rc;
 
 use rune::shape::Shape;
 use rune::{Color, GridRow, Span, TextStyle};
-use termy_engine::{Attrs, Cell, CellFlags, Color as Ink, CursorShape, Rgb, Terminal, Underline};
+use termy_engine::{
+    Attrs, Cell, CellFlags, Color as Ink, CursorShape, Hyperlink, Rgb, Terminal, Underline,
+};
 
 use crate::metrics::Metrics;
 use crate::selection::{self, Selection};
@@ -20,6 +22,8 @@ pub struct Look<'a> {
     pub metrics: &'a Metrics,
     pub selection: Option<&'a Selection>,
     pub selection_bg: Rgb,
+    /// The link under the pointer: its cells are underlined.
+    pub hover: Option<&'a Hyperlink>,
 }
 
 #[derive(Default)]
@@ -67,6 +71,9 @@ pub struct Screen {
     rows: Vec<Row>,
     /// The rows of the previous sync, kept to reuse by content.
     prev: Vec<Row>,
+    /// Rows that recently left the screen, newest first, at most a screenful: a screen shown
+    /// again (leaving a full-screen program, paging back) reuses them instead of shaping.
+    recent: Vec<Row>,
     grid: Vec<Rc<GridRow>>,
     cols: u16,
     /// Absolute line of viewport row 0 at the last sync.
@@ -110,7 +117,7 @@ impl Screen {
             }
             let line = top + yi;
             let selected = look.selection.and_then(|s| s.columns(line, cols));
-            let content = self.builder.scan(t, y, look, window_bg, selected);
+            let content = fingerprint(t, y, look);
             let key = mix(
                 content,
                 selected.map_or(u64::MAX, |(a, b)| u64::from(a) << 16 | u64::from(b)),
@@ -124,10 +131,15 @@ impl Screen {
             {
                 out.selection_hit = true;
             }
-            let row = match find(&self.prev, key, yi, &mut guess) {
+            let reused = find(&self.prev, key, yi, &mut guess).or_else(|| {
+                let i = self.recent.iter().position(|r| r.key == key)?;
+                Some(self.recent.remove(i))
+            });
+            let row = match reused {
                 Some(row) => row,
                 None => {
                     out.built += 1;
+                    self.builder.scan(t, y, look, window_bg, selected);
                     let grid = Rc::new(
                         self.builder
                             .grid_row(look.metrics, t.viewport_row(y).wrapped()),
@@ -148,6 +160,7 @@ impl Screen {
         if out.changed {
             self.grid.clear();
             self.grid.extend(self.rows.iter().map(|r| r.grid.clone()));
+            self.keep_recent(cols != self.cols);
         }
         self.cols = cols;
         self.top = top;
@@ -159,6 +172,24 @@ impl Screen {
             out.changed = true;
         }
         out
+    }
+}
+
+impl Screen {
+    /// Moves the previous rows that left the screen into `recent`, newest first, keeping at
+    /// most a screenful; all of them go when the width changed (no row of the old width fits).
+    fn keep_recent(&mut self, resized: bool) {
+        if resized {
+            self.recent.clear();
+        }
+        let cap = self.rows.len();
+        for row in self.prev.drain(..).rev() {
+            let shown = self.rows.iter().any(|r| r.key == row.key);
+            if !resized && !shown && !self.recent.iter().any(|r| r.key == row.key) {
+                self.recent.insert(0, row);
+            }
+        }
+        self.recent.truncate(cap);
     }
 }
 
@@ -226,6 +257,23 @@ struct Pen {
 }
 
 impl Pen {
+    /// The look of cells with style `id`.
+    fn of(t: &Terminal, id: termy_engine::StyleId) -> Pen {
+        let pal = t.palette();
+        let s = t.style(id);
+        let (fg, bg) = colors::resolve(s, pal, t.reverse_video());
+        let underline = match s.underline_color {
+            Ink::Default => fg,
+            c => colors::ink(pal, c, fg),
+        };
+        Pen {
+            fg,
+            bg,
+            underline,
+            attrs: s.attrs,
+        }
+    }
+
     fn ink(&self) -> Color {
         let c = colors::color(self.fg);
         if self.attrs.contains(Attrs::FAINT) {
@@ -284,6 +332,46 @@ struct Pin {
     color: Color,
 }
 
+/// Hash of what viewport row `y` shows apart from the selection: every cell, the resolved
+/// colours and attributes of its style, grapheme clusters, the hovered link's cells and whether
+/// the row wraps. Cheap next to building the row, so moved rows are found without building.
+fn fingerprint(t: &Terminal, y: u16, look: &Look<'_>) -> u64 {
+    let row = t.viewport_row(y);
+    let cells = row.cells();
+    let cols = t.cols();
+    let mut h = Hasher::new();
+    h.add(u64::from(row.wrapped()) << 32 | u64::from(cols));
+    let mut style = None;
+    for x in 0..cols {
+        let cell = cells.get(usize::from(x)).copied().unwrap_or(Cell::BLANK);
+        let flags = cell.flags();
+        h.add(
+            u64::from(cell.content()) | u64::from(flags.0) << 32 | u64::from(cell.style().0) << 48,
+        );
+        if style != Some(cell.style()) {
+            style = Some(cell.style());
+            let [a, b] = Pen::of(t, cell.style()).words();
+            h.add(a);
+            h.add(b);
+        }
+        if flags.contains(CellFlags::GRAPHEME)
+            && let Some(cluster) = t.grapheme(&cell)
+        {
+            for b in cluster.bytes() {
+                h.add(u64::from(b));
+            }
+        }
+        if flags.contains(CellFlags::HYPERLINK)
+            && look
+                .hover
+                .is_some_and(|link| t.hyperlink(&cell) == Some(link))
+        {
+            h.add(u64::from(x) | 1 << 40);
+        }
+    }
+    h.finish()
+}
+
 /// Reusable buffers for one row, and what the font can draw in the shared line.
 #[derive(Default)]
 struct Builder {
@@ -301,7 +389,7 @@ struct Builder {
 }
 
 impl Builder {
-    /// Reads viewport row `y` into the buffers and returns the hash of what it shows.
+    /// Reads viewport row `y` into the buffers.
     fn scan(
         &mut self,
         t: &Terminal,
@@ -309,7 +397,7 @@ impl Builder {
         look: &Look<'_>,
         window_bg: Rgb,
         selected: Option<(u16, u16)>,
-    ) -> u64 {
+    ) {
         self.text.clear();
         self.spans.clear();
         self.run = None;
@@ -322,43 +410,15 @@ impl Builder {
         let row = t.viewport_row(y);
         let cells = row.cells();
         let cols = t.cols();
-        let pal = t.palette();
-        let reverse = t.reverse_video();
-        let mut h = Hasher::new();
-        h.add(u64::from(row.wrapped()) << 32 | u64::from(cols));
         let mut style = None;
-        let mut pen = Pen {
-            fg: pal.foreground,
-            bg: pal.background,
-            underline: pal.foreground,
-            attrs: Attrs::default(),
-        };
+        let mut pen = Pen::of(t, termy_engine::StyleId::DEFAULT);
         let mut x = 0;
         while x < cols {
             let cell = cells.get(usize::from(x)).copied().unwrap_or(Cell::BLANK);
             let flags = cell.flags();
-            h.add(
-                u64::from(cell.content())
-                    | u64::from(flags.0) << 32
-                    | u64::from(cell.style().0) << 48,
-            );
             if style != Some(cell.style()) {
                 style = Some(cell.style());
-                let s = t.style(cell.style());
-                let (fg, bg) = colors::resolve(s, pal, reverse);
-                let underline = match s.underline_color {
-                    Ink::Default => fg,
-                    c => colors::ink(pal, c, fg),
-                };
-                pen = Pen {
-                    fg,
-                    bg,
-                    underline,
-                    attrs: s.attrs,
-                };
-                let [a, b] = pen.words();
-                h.add(a);
-                h.add(b);
+                pen = Pen::of(t, cell.style());
             }
             if flags.contains(CellFlags::WIDE_SPACER) {
                 x += 1;
@@ -378,16 +438,17 @@ impl Builder {
                     _ => self.fills.push((x, x + width, bg)),
                 }
             }
-            self.decorate(x, width, &pen);
+            let hovered = flags.contains(CellFlags::HYPERLINK)
+                && look
+                    .hover
+                    .is_some_and(|link| t.hyperlink(&cell) == Some(link));
+            self.decorate(x, width, &pen, hovered);
             // A grapheme cluster's id can be 0, which `is_empty` reads as no content.
             let visible = (!cell.is_empty() || flags.contains(CellFlags::GRAPHEME))
                 && !pen.attrs.contains(Attrs::INVISIBLE);
             match t.grapheme(&cell) {
                 Some(cluster) => {
                     if visible {
-                        for b in cluster.bytes() {
-                            h.add(u64::from(b));
-                        }
                         self.pin(x, width, cluster, &pen);
                     }
                     self.spaces(width);
@@ -422,7 +483,6 @@ impl Builder {
                 self.decos.push(d);
             }
         }
-        h.finish()
     }
 
     fn spaces(&mut self, n: u16) {
@@ -480,9 +540,13 @@ impl Builder {
         self.spans.push(span);
     }
 
-    /// Underline, strikethrough and overline runs over columns `x..x + width`.
-    fn decorate(&mut self, x: u16, width: u16, pen: &Pen) {
-        let under = pen.attrs.underline();
+    /// Underline (also under a hovered link), strikethrough and overline runs over columns
+    /// `x..x + width`.
+    fn decorate(&mut self, x: u16, width: u16, pen: &Pen, hovered_link: bool) {
+        let under = match pen.attrs.underline() {
+            Underline::None if hovered_link => Underline::Single,
+            under => under,
+        };
         let faint = pen.attrs.contains(Attrs::FAINT);
         let paint = |c: Rgb| {
             if faint {

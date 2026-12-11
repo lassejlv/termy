@@ -23,7 +23,8 @@ cargo run -p termy --release    # a window running your shell
 | Copy the selection | ⌘C | Ctrl+Shift+C |
 | Paste | ⌘V | Ctrl+Shift+V, Shift+Insert, middle click (primary selection) |
 | Scroll history | wheel | wheel, Shift+PageUp / Shift+PageDown |
-| Select | drag; double-click a word, triple-click a line; Shift+drag when an app uses the mouse | same |
+| Select | drag (past the top or bottom edge to scroll); double-click a word, triple-click a line; Shift+drag when an app uses the mouse | same |
+| Open a link (OSC 8) | ⌘+click | Ctrl+click |
 
 Building on Linux needs `libxkbcommon-dev` and `libwayland-dev`; drawing needs a Vulkan driver (`mesa-vulkan-drivers` for a software one).
 
