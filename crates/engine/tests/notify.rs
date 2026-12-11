@@ -19,6 +19,28 @@ fn notifications(t: &mut Terminal) -> Vec<DesktopNotification> {
 }
 
 #[test]
+fn replay_kitten_notify_0_41_1() {
+    let capture = b"\x1b]99;i=build:d=0:f=a2l0dGVuLW5vdGlmeQ==:u=2:w=5000;\x1b\\\
+        \x1b]99;i=build:d=0:e=1;QnVpbGQgZmluaXNoZWQ=\x1b\\\
+        \x1b]99;i=build:d=0:e=1:p=body;RXhpdCBzdGF0dXMgMQ==\x1b\\\
+        \x1b]99;i=build;\x1b\\";
+    for chunk in [1, 13, capture.len()] {
+        let mut t = term(20, 3);
+        for bytes in capture.chunks(chunk) {
+            t.feed(bytes);
+        }
+        let records = notifications(&mut t);
+        assert_eq!(records.len(), 1);
+        let n = &records[0];
+        assert_eq!(n.id.as_deref(), Some("build"));
+        assert_eq!(n.app_name.as_deref(), Some("kitten-notify"));
+        assert_eq!(n.title, "Build finished");
+        assert_eq!(n.body, "Exit status 1");
+        assert_eq!((n.urgency, n.expires_ms), (Urgency::Critical, Some(5000)));
+    }
+}
+
+#[test]
 fn simple_and_chunked_notifications() {
     let mut t = term(20, 3);
     osc99(&mut t, "", "Hello world");
