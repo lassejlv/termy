@@ -138,6 +138,11 @@ impl Pty {
         self.pid
     }
 
+    /// Windows consoles have no foreground process group: always None.
+    pub fn foreground_pid(&self) -> Option<u32> {
+        None
+    }
+
     /// The process handle, signalled when the child exits; for `WaitForMultipleObjects`.
     pub(crate) fn process_handle(&self) -> RawHandle {
         self.process.as_raw_handle()

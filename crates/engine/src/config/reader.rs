@@ -3,8 +3,8 @@
 
 use super::toml::{Item, Table, Value};
 use super::{
-    ACTIONS, Action, Chord, Config, ConfigWarning, MAX_SCROLLBACK, OptionAsAlt, Pos, THEMES, Theme,
-    parse_color,
+    ACTIONS, Action, Chord, Config, ConfigWarning, MAX_SCROLLBACK, OptionAsAlt, Pos, THEMES,
+    TabBar, Theme, parse_color,
 };
 use crate::{CursorShape, Rgb};
 
@@ -120,6 +120,20 @@ impl Reader {
             }
             "opacity" => set(
                 &mut self.config.window.opacity,
+                float(path, v, 0.0, 1.0),
+                &mut self.warnings,
+            ),
+            "tab_bar" => {
+                let bar = string(path, v).and_then(|s| match s {
+                    "auto" => Ok(TabBar::Auto),
+                    "always" => Ok(TabBar::Always),
+                    "never" => Ok(TabBar::Never),
+                    _ => Err(invalid(path, v, "\"auto\", \"always\" or \"never\"")),
+                });
+                set(&mut self.config.window.tab_bar, bar, &mut self.warnings)
+            }
+            "inactive_pane_dim" => set(
+                &mut self.config.window.inactive_pane_dim,
                 float(path, v, 0.0, 1.0),
                 &mut self.warnings,
             ),

@@ -14,6 +14,8 @@ builtin_symbols = true      # Nerd Font icons from the bundled Symbols Nerd Font
 [window]
 padding = { x = 12, y = 10 }   # pixels between the window edge and the grid, 0 to 1000
 opacity = 1.0                  # 0 (transparent) to 1 (opaque)
+tab_bar = "auto"               # "auto" (with two tabs or more), "always" or "never"
+inactive_pane_dim = 0.15       # how much the background veils panes without focus, 0 to 1
 
 [cursor]
 style = "block"   # "block", "bar" or "underline"
@@ -64,10 +66,16 @@ palette = [
 # left, right, f1 to f24, plus, minus, equal. "none" unbinds a default so the application gets it.
 # Actions: copy, paste, new_window, font_size_up, font_size_down, font_size_reset, search,
 # scroll_page_up, scroll_page_down, scroll_to_top, scroll_to_bottom, scroll_to_prompt_prev,
-# scroll_to_prompt_next, select_last_output, clear_scrollback. Page, top/bottom and prompt
-# scrolling act on the main screen; full-screen applications get those keys.
-# The defaults on Linux (macOS uses cmd: cmd+c, cmd+v, cmd+n, cmd+= / cmd+- / cmd+0, cmd+f,
-# cmd+home / cmd+end, cmd+up / cmd+down between prompts, cmd+shift+a, cmd+k):
+# scroll_to_prompt_next, select_last_output, clear_scrollback, new_tab, close_tab, next_tab,
+# prev_tab, move_tab_left, move_tab_right, select_tab_1 to select_tab_9 (9 is the last tab),
+# split_right, split_down, focus_pane_left/right/up/down, resize_pane_left/right/up/down,
+# equalize_panes, close_pane (its tab with the last pane), zoom_pane. Page, top/bottom and
+# prompt scrolling act on the main screen; full-screen applications get those keys.
+# The defaults on Linux. macOS uses cmd: cmd+c, cmd+v, cmd+n, cmd+= / cmd+- / cmd+0, cmd+f,
+# cmd+home / cmd+end, cmd+up / cmd+down between prompts, cmd+shift+a, cmd+k; tabs cmd+t,
+# cmd+alt+w, cmd+shift+] / cmd+shift+[ and ctrl+tab / ctrl+shift+tab, cmd+shift+left/right to
+# move, cmd+1 to cmd+9; panes cmd+d / cmd+shift+d to split, cmd+alt+arrows to focus,
+# cmd+ctrl+arrows to resize, cmd+ctrl+= to equalize, cmd+w to close, cmd+shift+enter to zoom:
 [keybindings]
 # "ctrl+shift+c" = "copy"
 # "ctrl+shift+v" = "paste"
@@ -86,3 +94,33 @@ palette = [
 # "ctrl+shift+x" = "scroll_to_prompt_next"
 # "ctrl+shift+g" = "select_last_output"
 # "ctrl+shift+k" = "clear_scrollback"
+# "ctrl+shift+t" = "new_tab"
+# "ctrl+shift+alt+w" = "close_tab"
+# "ctrl+tab" = "next_tab"
+# "ctrl+shift+tab" = "prev_tab"
+# "ctrl+page_down" = "next_tab"
+# "ctrl+page_up" = "prev_tab"
+# "ctrl+shift+page_up" = "move_tab_left"
+# "ctrl+shift+page_down" = "move_tab_right"
+# "alt+1" = "select_tab_1"
+# "alt+2" = "select_tab_2"
+# "alt+3" = "select_tab_3"
+# "alt+4" = "select_tab_4"
+# "alt+5" = "select_tab_5"
+# "alt+6" = "select_tab_6"
+# "alt+7" = "select_tab_7"
+# "alt+8" = "select_tab_8"
+# "alt+9" = "select_tab_9"
+# "ctrl+shift+o" = "split_right"
+# "ctrl+shift+e" = "split_down"
+# "ctrl+alt+left" = "focus_pane_left"
+# "ctrl+alt+right" = "focus_pane_right"
+# "ctrl+alt+up" = "focus_pane_up"
+# "ctrl+alt+down" = "focus_pane_down"
+# "ctrl+shift+alt+left" = "resize_pane_left"
+# "ctrl+shift+alt+right" = "resize_pane_right"
+# "ctrl+shift+alt+up" = "resize_pane_up"
+# "ctrl+shift+alt+down" = "resize_pane_down"
+# "ctrl+shift+alt+=" = "equalize_panes"
+# "ctrl+shift+w" = "close_pane"
+# "ctrl+shift+enter" = "zoom_pane"

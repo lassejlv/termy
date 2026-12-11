@@ -28,6 +28,8 @@ builtin_symbols = false
 [window]
 padding = { x = 4, y = 0 }
 opacity = 0.9
+tab_bar = "always"
+inactive_pane_dim = 0.3
 
 [cursor]
 style = "bar"
@@ -72,7 +74,9 @@ palette = [
         config.window,
         WindowConfig {
             padding: Padding { x: 4, y: 0 },
-            opacity: 0.9
+            opacity: 0.9,
+            tab_bar: TabBar::Always,
+            inactive_pane_dim: 0.3
         }
     );
     assert_eq!(

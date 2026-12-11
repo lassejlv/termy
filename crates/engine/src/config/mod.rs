@@ -12,7 +12,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::{CursorShape, Palette, Rgb, TerminalOptions};
-pub use keybindings::{ACTIONS, Action, Chord, ChordKey, ChordMods, Keybindings};
+pub use keybindings::{ACTIONS, Action, Chord, ChordKey, ChordMods, Keybindings, Side};
 pub use themes::THEMES;
 pub use toml::{ParseError, Pos};
 pub use watch::{Watch, watch};
@@ -52,6 +52,18 @@ pub struct WindowConfig {
     pub padding: Padding,
     /// 0 (transparent) – 1 (opaque).
     pub opacity: f32,
+    pub tab_bar: TabBar,
+    /// How much the window background veils panes without focus: 0 (not at all) – 1 (hidden).
+    pub inactive_pane_dim: f32,
+}
+
+/// When the window shows its tab bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabBar {
+    /// With two tabs or more.
+    Auto,
+    Always,
+    Never,
 }
 
 /// Space between the window edge and the cell grid, in logical pixels.
@@ -156,6 +168,8 @@ impl Default for Config {
             window: WindowConfig {
                 padding: Padding { x: 12, y: 10 },
                 opacity: 1.0,
+                tab_bar: TabBar::Auto,
+                inactive_pane_dim: 0.15,
             },
             cursor: CursorConfig {
                 shape: CursorShape::Block,

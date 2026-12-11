@@ -132,6 +132,7 @@ unsafe extern "C" {
     pub fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     pub fn poll(fds: *mut PollFd, nfds: NFds, timeout: c_int) -> c_int;
     pub fn setsid() -> c_int;
+    pub fn tcgetpgrp(fd: c_int) -> c_int;
     pub fn signal(sig: c_int, handler: usize) -> usize;
     pub fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
     pub fn kill(pid: c_int, sig: c_int) -> c_int;

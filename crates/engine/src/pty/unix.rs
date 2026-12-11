@@ -132,6 +132,14 @@ impl Pty {
         self.pid as u32
     }
 
+    /// The process group in the foreground of the terminal (`tcgetpgrp`): the shell's own
+    /// while it waits at a prompt, a job's while one runs. None when it can't be read.
+    pub fn foreground_pid(&self) -> Option<u32> {
+        // SAFETY: tcgetpgrp only reads the terminal's foreground process group.
+        let pgrp = unsafe { sys::tcgetpgrp(self.master.as_raw_fd()) };
+        u32::try_from(pgrp).ok().filter(|&p| p > 0)
+    }
+
     pub fn raw_fd(&self) -> RawFd {
         self.master.as_raw_fd()
     }

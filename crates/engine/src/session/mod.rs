@@ -181,6 +181,12 @@ impl Session {
     pub fn pid(&self) -> u32 {
         self.pty.pid()
     }
+
+    /// The process group in the foreground of the terminal: `pid()` while the shell waits at
+    /// a prompt, another while a program it started runs. None where the platform can't say.
+    pub fn foreground_pid(&self) -> Option<u32> {
+        self.pty.foreground_pid()
+    }
 }
 
 impl Drop for Session {
