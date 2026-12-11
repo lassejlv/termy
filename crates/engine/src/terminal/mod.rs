@@ -24,7 +24,7 @@ mod sgr;
 mod tabs;
 
 pub use cursor::{CursorShape, CursorState};
-pub use damage::Damage;
+pub use damage::{Damage, Scroll};
 pub use event::Event;
 pub use osc::{Hyperlink, encode_clipboard_reply};
 pub use palette::{Palette, Rgb};

@@ -1,7 +1,7 @@
 mod common;
 
 use common::*;
-use termy_engine::{Cell, Rgb, Style};
+use termy_engine::{Cell, Rgb, Scroll, Style};
 
 #[test]
 fn cursor_positioning_and_clamping() {
@@ -309,10 +309,19 @@ fn damage_tracks_changed_rows() {
     assert_eq!(t.damage().rows().collect::<Vec<_>>(), [2]);
     t.clear_damage();
     t.feed(b"\x1b[4;1H\n");
-    assert!(
-        t.damage().is_all(),
-        "a full-screen scroll redraws everything"
+    // A full-screen scroll moves every row: all differ, and a renderer that
+    // applies the scroll hint draws only the exposed bottom row.
+    assert!(!t.damage().is_all());
+    assert_eq!(t.damage().rows().collect::<Vec<_>>(), [0, 1, 2, 3]);
+    assert_eq!(
+        t.damage().scroll(),
+        Some(Scroll {
+            top: 0,
+            bottom: 3,
+            delta: 1
+        })
     );
+    assert_eq!(t.damage().redraw_rows().collect::<Vec<_>>(), [3]);
 }
 
 #[test]

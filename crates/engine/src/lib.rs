@@ -27,6 +27,6 @@ pub use search::{Case, Direction, Match, Point, Query};
 pub use session::{Session, SessionOptions};
 pub use style::{Attrs, Color, Style, StyleId, Underline};
 pub use terminal::{
-    CursorShape, CursorState, Damage, Event, Hyperlink, Palette, Rgb, Terminal, TerminalOptions,
-    encode_clipboard_reply,
+    CursorShape, CursorState, Damage, Event, Hyperlink, Palette, Rgb, Scroll, Terminal,
+    TerminalOptions, encode_clipboard_reply,
 };

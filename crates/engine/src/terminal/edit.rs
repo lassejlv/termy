@@ -49,7 +49,7 @@ impl Terminal {
                 self.grid.row_mut(y).erase(l, r, blank);
             }
         }
-        self.mark_scrolled(top, bottom);
+        self.mark_scrolled(top, bottom, n as i32);
     }
 
     /// Scrolls rows `top..=bottom margin` within the left/right margins down by `n`.
@@ -78,11 +78,23 @@ impl Terminal {
                 self.grid.row_mut(y).erase(l, r, blank);
             }
         }
-        self.mark_scrolled(top, bottom);
+        self.mark_scrolled(top, bottom, -(n as i32));
     }
 
-    fn mark_scrolled(&mut self, top: u16, bottom: u16) {
-        if top == 0 && bottom == self.rows() - 1 {
+    /// Damage for rows `top..=bottom` moved up by `delta` (down when negative):
+    /// nothing more once everything is to be redrawn.
+    #[inline(always)]
+    fn mark_scrolled(&mut self, top: u16, bottom: u16, delta: i32) {
+        if !self.damage.is_all() {
+            self.mark_moved(top, bottom, delta);
+        }
+    }
+
+    /// A scroll hint when the moved rows are whole viewport rows.
+    fn mark_moved(&mut self, top: u16, bottom: u16, delta: i32) {
+        if self.display_offset == 0 && self.full_width() {
+            self.damage.scroll_rows(top, bottom, delta);
+        } else if top == 0 && bottom == self.rows() - 1 {
             self.damage.mark_all();
         } else {
             self.mark_rows(top, bottom);

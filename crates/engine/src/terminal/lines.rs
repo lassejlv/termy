@@ -20,8 +20,10 @@ impl Terminal {
             .saturating_add(delta)
             .clamp(0, max) as usize;
         if offset != self.display_offset {
+            // Scrolling back moves what is shown down.
+            let moved = offset as i32 - self.display_offset as i32;
             self.display_offset = offset;
-            self.damage.mark_all();
+            self.damage.scroll_rows(0, self.rows() - 1, -moved);
         }
     }
 

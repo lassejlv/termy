@@ -120,7 +120,7 @@ impl Terminal {
     pub fn grapheme(&self, cell: &Cell) -> Option<&str>;  // Some for GRAPHEME cells
     pub fn hyperlink(&self, cell: &Cell) -> Option<&Hyperlink>; // uri(), id()
     pub fn palette(&self) -> &Palette;                     // 256 colors + fg/bg/cursor, OSC 4/10/11/12 mutable
-    pub fn damage(&self) -> &Damage;                       // is_all(), is_dirty(y), rows(): dirty viewport rows
+    pub fn damage(&self) -> &Damage;                       // is_all(), is_dirty(y), rows(): rows that differ; scroll(), redraw_rows(): see below
     pub fn clear_damage(&mut self);
     pub fn scroll_display(&mut self, delta: isize);       // scrollback viewing, positive = up into history
     pub fn display_offset(&self) -> usize;
@@ -137,7 +137,7 @@ impl Terminal {
 pub fn encode_clipboard_reply(selection: u8, data: &[u8], out: &mut Vec<u8>); // answer to Event::ClipboardLoad
 ```
 
-Damage marks viewport rows touched by output; the renderer also redraws the rows its previous cursor and the current cursor are on.
+Damage marks viewport rows touched by output; the renderer also redraws the rows its previous cursor and the current cursor are on. `rows()` lists every viewport row that differs from the last frame, moved rows included, so redrawing those is always correct. Scrolls also leave a hint: `scroll() -> Option<Scroll { top, bottom, delta }>` says viewport rows `top..=bottom` moved up by `delta` (down when negative) since the last `clear_damage`, and `redraw_rows()` lists the rows to draw after moving those pixels (changed rows plus the rows the move exposed). Consecutive scrolls of one region accumulate into one hint; scrolls of different regions, or moves that expose the whole region, drop the hint (the moved rows are then in `redraw_rows`, and a whole-viewport one sets `is_all`). Output scrolls give hints while the viewport is at the bottom (display offset 0) and the scroll region spans the full width; scrolling the viewport through history gives one too.
 
 Coverage target: everything `vttest` main menus 1–2, 5–8 exercise; xterm SGR incl. 256/truecolor and colon forms; DECSTBM/DECSLRM; insert/delete line/char; erase variants; tab stops; DECSC/DECRC; alt screen 47/1047/1049; origin mode; autowrap with pending-wrap; charsets (DEC special graphics); bracketed paste 2004; mouse modes 1000/1002/1003/1006; focus 1004; synchronized output 2026; cursor style DECSCUSR; OSC 0/2 title, 4/10/11/12/104 colors, 7 cwd, 8 hyperlinks, 52 clipboard; DA1/DA2/DSR/DECRQM replies; kitty keyboard protocol flags (CSI > u, < u, = u, ? u).
 
