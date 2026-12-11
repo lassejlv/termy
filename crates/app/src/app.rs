@@ -427,7 +427,7 @@ impl Term {
     /// in a window without focus, an attention request: Rune has no desktop notifications at
     /// the pin). Clipboard reads are refused. Returns whether anything drawn changed.
     fn events(&mut self, now: f64, tx: &mut Tx) -> bool {
-        let (mut bell, mut cwd, mut notification) = (false, None, None);
+        let (mut bell, mut cwd, mut notification, mut resize) = (false, None, None, None);
         self.backend.with_terminal(|t| {
             for event in t.drain_events() {
                 match event {
@@ -442,6 +442,7 @@ impl Term {
                         selection: b'c',
                         data,
                     } => tx.copy(String::from_utf8_lossy(&data).into_owned()),
+                    Event::ResizeRequest { cols, rows } => resize = Some((cols, rows)),
                     Event::Notification { title, body } => {
                         notification = Some(match (title.is_empty(), body.is_empty()) {
                             (true, _) => body,
@@ -457,7 +458,10 @@ impl Term {
             tx.set_represented_file(Some(path.clone()));
             self.cwd = Some(path);
         }
-        let noticed = notification.is_some();
+        if let Some((cols, rows)) = resize {
+            self.program_resize(cols, rows, &rune::displays(), tx);
+        }
+        let noticed = notification.is_some() || resize.is_some();
         if let Some(text) = notification {
             self.notice = Some(Notice {
                 text,
@@ -486,6 +490,31 @@ impl Term {
         self.bell = Some(now);
         tx.wake_after(Duration::from_secs_f64(BELL));
         true
+    }
+
+    /// A program resized the screen to `cols` x `rows` (DECCOLM, DECSCPP or XTWINOPS 8, which
+    /// the engine allows only under DEC mode 40). The window follows when a window that size fits
+    /// on one of `displays` at the current font size, and the next layout resizes the pty to
+    /// match; otherwise (or with no display known) the screen goes back to the window's grid.
+    pub fn program_resize(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        displays: &[rune::Display],
+        tx: &mut Tx,
+    ) {
+        let (w, h) = self.metrics.window_size(cols, rows);
+        let fits = displays.iter().any(|d| {
+            let scale = d.scale.max(1.0) as f32;
+            w <= d.size.0 as f32 / scale && h <= d.size.1 as f32 / scale
+        });
+        if fits {
+            tx.resize_window_instant((w, h));
+        } else {
+            let (cols, rows) = self.size;
+            self.backend.with_terminal(|t| t.resize(cols, rows));
+        }
+        self.refresh(View::Keep, true);
     }
 
     /// Ends the visual bell once its time is up.

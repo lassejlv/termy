@@ -5,14 +5,15 @@ use rune::{
     Cursor, Cx, El, ImePurpose, OptionAsAlt, PointerButton, Span, TextStyle, Tx, col, el, grid,
     rich, row, spacer, text,
 };
-use termy_engine::CursorShape;
 use termy_engine::config::OptionAsAlt as OptionKeys;
+use termy_engine::{CursorShape, LineSize};
 
 use crate::app::{Term, on_layout, on_paste};
+use crate::caret::Caret;
 use crate::colors::color;
 use crate::mouse;
 use crate::reload::Notice;
-use crate::screen::Caret;
+use crate::screen::Double;
 use crate::search::{COUNT_CAP, Search};
 
 pub fn view(s: &Term, cx: &mut Cx<Term>) -> El {
@@ -45,6 +46,9 @@ pub fn view(s: &Term, cx: &mut Cx<Term>) -> El {
         screen = screen.grid_caret(c.col, c.row);
     }
     root = root.child(screen);
+    for d in s.screen.doubles() {
+        root = root.child(double_row(s, cols, d));
+    }
     if let Some(c) = &s.screen.caret {
         if s.blink_on || !s.focused {
             root = root.child(caret(s, c));
@@ -109,8 +113,9 @@ fn option_as_alt(keys: OptionKeys) -> OptionAsAlt {
 
 fn cell_origin(s: &Term, c: &Caret) -> [f32; 2] {
     let m = &s.metrics;
+    let k = if c.double { 2.0 } else { 1.0 };
     [
-        m.pad[0] + f32::from(c.col) * m.cell_w,
+        m.pad[0] + f32::from(c.col) * m.cell_w * k,
         m.pad[1] + f32::from(c.row) * m.cell_h,
     ]
 }
@@ -120,7 +125,7 @@ fn cell_origin(s: &Term, c: &Caret) -> [f32; 2] {
 fn caret(s: &Term, c: &Caret) -> El {
     let m = &s.metrics;
     let [x, y] = cell_origin(s, c);
-    let w = m.cell_w * if c.wide { 2.0 } else { 1.0 };
+    let w = m.cell_w * if c.wide { 2.0 } else { 1.0 } * if c.double { 2.0 } else { 1.0 };
     let ink = color(c.color);
     let thin = (m.cell_w / 8.0).round().max(1.0);
     let caret = el().key("caret").absolute(x, y);
@@ -237,4 +242,27 @@ fn search_bar(s: &Term, search: &Search) -> El {
                 .child(field.grow(1.0).min_w(0.0))
                 .child(text(count).font(m.style).color(fg.alpha(0.8))),
         )
+}
+
+/// A double-width or double-height row over the blank row the grid leaves for it: the row's
+/// grid scaled 2x across (and for DECDHL 2x down, showing its top or bottom half), clipped to
+/// the row.
+fn double_row(s: &Term, cols: u16, d: &Double) -> El {
+    let m = &s.metrics;
+    let w = f32::from(cols) * m.cell_w;
+    let (sy, dy) = match d.size {
+        LineSize::DoubleHeightTop => (2.0, 0.0),
+        LineSize::DoubleHeightBottom => (2.0, -m.cell_h),
+        _ => (1.0, 0.0),
+    };
+    let row = grid(cols, m.cell_w, m.cell_h, vec![d.grid.clone()])
+        .absolute(0.0, dy)
+        .size(w, m.cell_h)
+        .origin(0.0, 0.0)
+        .scale_xy(2.0, sy);
+    el().key(format!("double-{}", d.row))
+        .absolute(m.pad[0], m.pad[1] + f32::from(d.row) * m.cell_h)
+        .size(w, m.cell_h)
+        .clip_rounded(0.0)
+        .child(row)
 }

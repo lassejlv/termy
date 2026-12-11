@@ -10,9 +10,10 @@ use std::rc::Rc;
 use rune::shape::Shape;
 use rune::{Color, GridRow, Span, TextStyle};
 use termy_engine::{
-    Attrs, Cell, CellFlags, Color as Ink, CursorShape, Hyperlink, Rgb, Terminal, Underline,
+    Attrs, Cell, CellFlags, Color as Ink, Hyperlink, LineSize, Rgb, Terminal, Underline,
 };
 
+use crate::caret::{Caret, caret};
 use crate::metrics::Metrics;
 use crate::search::Found;
 use crate::selection::{self, Selection};
@@ -41,27 +42,6 @@ pub struct Synced {
     pub built: usize,
 }
 
-/// The cursor as drawn: its cell, shape and colours, and the glyph under it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Caret {
-    pub col: u16,
-    pub row: u16,
-    pub wide: bool,
-    pub shape: CursorShape,
-    pub blinking: bool,
-    pub color: Rgb,
-    /// The glyph's colour on a filled block: the cell's background.
-    pub text_color: Rgb,
-    pub glyph: Option<Glyph>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Glyph {
-    pub text: String,
-    pub bold: bool,
-    pub italic: bool,
-}
-
 #[derive(Clone)]
 struct Row {
     /// Hash of what the row shows apart from the selection.
@@ -70,7 +50,17 @@ struct Row {
     key: u64,
     /// The row shows blinking text.
     blinks: bool,
+    /// Double-width or double-height rows draw scaled, over the grid.
+    size: LineSize,
     grid: Rc<GridRow>,
+}
+
+/// A double-width or double-height row (DECDWL, DECDHL): its cells drawn twice as wide (and
+/// for DECDHL twice as tall, the top or bottom half) over a blank row of the grid.
+pub struct Double {
+    pub row: u16,
+    pub size: LineSize,
+    pub grid: Rc<GridRow>,
 }
 
 #[derive(Default)]
@@ -82,6 +72,9 @@ pub struct Screen {
     /// again (leaving a full-screen program, paging back) reuses them instead of shaping.
     recent: Vec<Row>,
     grid: Vec<Rc<GridRow>>,
+    doubles: Vec<Double>,
+    /// What the grid shows in place of a double row.
+    blank: Option<Rc<GridRow>>,
     cols: u16,
     /// Absolute line of viewport row 0 at the last sync.
     top: usize,
@@ -97,6 +90,11 @@ impl Screen {
     /// The rows to hand to `rune::grid`.
     pub fn rows(&self) -> &[Rc<GridRow>] {
         &self.grid
+    }
+
+    /// Double-width and double-height rows on screen.
+    pub fn doubles(&self) -> &[Double] {
+        &self.doubles
     }
 
     /// Whether a row on screen shows blinking text.
@@ -165,14 +163,13 @@ impl Screen {
                     out.built += 1;
                     self.builder
                         .scan(t, y, look, window_bg, selected, &self.hits);
-                    let grid = Rc::new(
-                        self.builder
-                            .grid_row(look.metrics, t.viewport_row(y).wrapped()),
-                    );
+                    let view = t.viewport_row(y);
+                    let grid = Rc::new(self.builder.grid_row(look.metrics, view.wrapped()));
                     Row {
                         content,
                         key,
                         blinks,
+                        size: view.line_size(),
                         grid,
                     }
                 }
@@ -189,7 +186,23 @@ impl Screen {
         out.changed |= self.rows.len() != self.prev.len() || window_bg != self.window_bg;
         if out.changed {
             self.grid.clear();
-            self.grid.extend(self.rows.iter().map(|r| r.grid.clone()));
+            self.doubles.clear();
+            let style = look.metrics.style;
+            for (y, r) in self.rows.iter().enumerate() {
+                if r.size == LineSize::Single {
+                    self.grid.push(r.grid.clone());
+                    continue;
+                }
+                let blank = self
+                    .blank
+                    .get_or_insert_with(|| Rc::new(GridRow::new("", Vec::new(), style)));
+                self.grid.push(blank.clone());
+                self.doubles.push(Double {
+                    row: y as u16,
+                    size: r.size,
+                    grid: r.grid.clone(),
+                });
+            }
             self.keep_recent(cols != self.cols);
         }
         self.cols = cols;
@@ -235,46 +248,6 @@ fn find(prev: &[Row], key: u64, y: usize, guess: &mut isize) -> Option<Row> {
     let i = prev.iter().position(|r| r.key == key)?;
     *guess = i as isize - y as isize;
     Some(prev[i].clone())
-}
-
-/// The cursor as the renderer draws it; `None` while hidden or scrolled out of view.
-fn caret(t: &Terminal) -> Option<Caret> {
-    let c = t.cursor();
-    let row = c.y.checked_add(u16::try_from(t.display_offset()).ok()?)?;
-    if !c.visible || row >= t.rows() {
-        return None;
-    }
-    let view = t.viewport_row(row);
-    let mut col = c.x.min(t.cols() - 1);
-    let mut cell = view.cell(col);
-    if cell.flags().contains(CellFlags::WIDE_SPACER) && col > 0 {
-        col -= 1;
-        cell = view.cell(col);
-    }
-    let pal = t.palette();
-    let style = t.style(cell.style());
-    let (fg, bg) = colors::resolve(style, pal, t.reverse_video());
-    let attrs = style.attrs;
-    let text = match t.grapheme(&cell) {
-        Some(cluster) => Some(cluster.to_owned()),
-        None => cell.char().filter(|c| !c.is_whitespace()).map(String::from),
-    };
-    Some(Caret {
-        col,
-        row,
-        wide: cell.flags().contains(CellFlags::WIDE),
-        shape: c.shape,
-        blinking: c.blinking,
-        color: pal.cursor.unwrap_or(fg),
-        text_color: bg,
-        glyph: text
-            .filter(|_| !attrs.contains(Attrs::INVISIBLE))
-            .map(|text| Glyph {
-                text,
-                bold: attrs.contains(Attrs::BOLD),
-                italic: attrs.contains(Attrs::ITALIC),
-            }),
-    })
 }
 
 /// A cell's look, resolved once per style change along a row.
@@ -371,7 +344,7 @@ fn fingerprint(t: &Terminal, y: u16, look: &Look<'_>) -> (u64, bool) {
     let cells = row.cells();
     let cols = t.cols();
     let mut h = Hasher::new();
-    h.add(u64::from(row.wrapped()) << 32 | u64::from(cols));
+    h.add(u64::from(row.wrapped()) << 32 | u64::from(cols) | (row.line_size() as u64) << 40);
     let (mut style, mut blink, mut blinks) = (None, false, false);
     for x in 0..cols {
         let cell = cells.get(usize::from(x)).copied().unwrap_or(Cell::BLANK);

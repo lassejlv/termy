@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use rune::{Drag, Mods as RuneMods, Phase, PointerButton, PointerEvent, Tx, WheelEvent};
 use termy_engine::{
-    CellFlags, Hyperlink, Key, KeyEvent, Mods, MouseAction, MouseButton, MouseEvent, MouseMode,
-    encode_key, encode_mouse,
+    CellFlags, Hyperlink, Key, KeyEvent, LineSize, Mods, MouseAction, MouseButton, MouseEvent,
+    MouseMode, encode_key, encode_mouse,
 };
 
 use crate::app::{Term, View, on_paste};
@@ -50,8 +50,14 @@ fn mods(m: RuneMods) -> Mods {
 }
 
 impl Term {
-    fn cell_at(&self, x: f32, y: f32) -> (u16, u16) {
-        self.metrics.cell_at(x, y, self.size.0, self.size.1)
+    /// The cell under a point; on a double-width or double-height row, the cell drawn there
+    /// (every cell of such a row is two columns wide).
+    fn cell_at(&mut self, x: f32, y: f32) -> (u16, u16) {
+        let (col, row) = self.metrics.cell_at(x, y, self.size.0, self.size.1);
+        let double = self.backend.with_terminal(|t| {
+            row < t.rows() && t.viewport_row(row).line_size() != LineSize::Single
+        });
+        (if double == Some(true) { col / 2 } else { col }, row)
     }
 
     /// The OSC 8 link of viewport cell `(col, row)`.

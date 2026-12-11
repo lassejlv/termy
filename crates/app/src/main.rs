@@ -10,6 +10,7 @@ mod actions;
 mod app;
 mod backend;
 mod boxdraw;
+mod caret;
 mod colors;
 mod keys;
 mod metrics;

@@ -343,7 +343,8 @@ Rune desktop app: windows of one terminal surface each. Core `rune` with hand-bu
 | `search` | the search bar: query, current match and count, visible matches for highlighting |
 | `trace` | `TERMY_TRACE`: frame CPU, update gaps and key-to-frame latency of a live window |
 | `backend` | `Backend`: `Pending`, `Live(Session)`, or `Local` (a `Terminal` with no child: scenes, tests, the spawn-error message) |
-| `screen` | `Screen`: terminal rows → `rune::GridRow`s, damage, content hashing and row reuse, the caret |
+| `screen` | `Screen`: terminal rows → `rune::GridRow`s, damage, content hashing and row reuse, double-width/height rows |
+| `caret` | the cursor as drawn: cell, shape, colors, the glyph under a block |
 | `boxdraw` | box drawing (U+2500–257F) and block elements (U+2580–259F) as vector shapes |
 | `colors` | palette, SGR 7 and DECSCNM resolution; sRGB bytes → Rune's linear colour |
 | `metrics` | cell size and decoration geometry from the configured font |
@@ -374,6 +375,10 @@ Rune desktop app: windows of one terminal surface each. Core `rune` with hand-bu
 **Search.** The bar is an overlay; while it is open, keys and pastes edit its text. Each sync finds the matches on screen with `Terminal::search` from the line above the screen (at most 4096), and a row's match columns (and whether one is current) are part of its cache key, so moving between matches rebuilds only the rows whose highlights change. The count walks all matches with repeated searches, capped at 9999. A current match off screen or under the bar is scrolled to the middle (`View::Line`, applied inside `refresh` after the selection bookkeeping).
 
 **Shell integration and notifications.** Prompt jumps use `Terminal::prompt_line` and select-last-output uses `Terminal::last_command` (OSC 133 marks). OSC 9 / 777 notifications become a notice and, when the window isn't focused, an attention request: `rune` re-exports no desktop notification API at the pin. The terminal gets the cell size in device pixels on every regrid, for XTWINOPS 14/16.
+
+**Double-width and double-height rows** (DECDWL, DECDHL; `RowView::line_size`) use only their first `cols / 2` cells. The grid shows a blank row in their place, and an overlay draws the row's own `GridRow` in a grid scaled 2x across (`El::scale_xy`, an affine layer) or 2x both ways for DECDHL, uniform and crisp. That layer is clipped to the row and shifted up one row for the bottom half. The line size is part of the row's fingerprint. Pointer columns on such a row are halved, and the cursor draws at twice the column and width.
+
+**Program resizes** (DECCOLM, DECSCPP, XTWINOPS 8; the engine allows them only under DEC mode 40 and has already resized the screen) follow this policy: the window is resized to fit the requested grid at the current font size if that window fits on one of the displays Rune reports (`rune::displays`). The next layout then resizes the pty. Otherwise, or when no display is known (headless), `Terminal::resize` undoes the change and the window's grid stays. The window is never resized past a display, and a request never changes the font.
 
 **Blinking text.** SGR 5/6 text hides every other 0.8 s while some is on screen and the window is focused. The phase is part of a blinking row's fingerprint, so only those rows rebuild, and the poll asks for one wake per phase only while blinking text is visible.
 

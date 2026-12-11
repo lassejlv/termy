@@ -293,3 +293,63 @@ fn xtwinops_reports_the_cell_size_in_pixels() {
     );
     assert_eq!(String::from_utf8_lossy(&reply), expected);
 }
+
+#[test]
+fn double_width_and_height_rows_draw_scaled_over_a_blank_grid_row() {
+    let mut rt = runtime("\x1b#6wide\r\n\x1b#3TALL\r\n\x1b#4TALL\r\nplain");
+    for key in ["double-0", "double-1", "double-2"] {
+        assert!(rt.find(key).is_some(), "{key}");
+    }
+    assert!(rt.find("double-3").is_none());
+    assert_eq!(rt.state.screen.doubles().len(), 3);
+    // Cells of a double row are two columns wide: dragging over screen columns 0-7 selects
+    // the four cells under them.
+    drag(&mut rt, (0, 0), (7, 0));
+    assert_eq!(rt.state.selected_text(), "wide");
+    feed(&mut rt, "\x1b[H\x1b#5");
+    assert!(rt.find("double-0").is_none(), "back to a single row");
+}
+
+#[test]
+fn a_program_resize_moves_the_window_when_it_fits_and_is_undone_when_not() {
+    let mut rt = runtime("$ ");
+    let window = rt.state.size;
+    // Headless, no display is known: the request is undone.
+    feed(&mut rt, "\x1b[?40h\x1b[8;12;50t");
+    rt.frame(FRAME);
+    assert_eq!(rt.state.size, window);
+    assert_eq!(
+        with_terminal(&mut rt, |t| (t.cols(), t.rows())),
+        window,
+        "undone"
+    );
+    // A display it fits on: the window follows, and the grid with it.
+    let display = rune::Display {
+        id: None,
+        name: None,
+        position: (0, 0),
+        size: (3840, 2160),
+        scale: 2.0,
+        primary: true,
+    };
+    with_terminal(&mut rt, |t| t.resize(50, 12));
+    let one = [display.clone()];
+    rt.update(move |s, tx| s.program_resize(50, 12, &one, tx));
+    rt.frame(FRAME);
+    assert_eq!(
+        with_terminal(&mut rt, |t| (t.cols(), t.rows())),
+        (50, 12),
+        "kept while the window is asked to resize"
+    );
+    // The host resizes the window as asked (a headless Runtime only records the request).
+    let size = rt.state.metrics.window_size(50, 12);
+    rt.set_viewport(size, 2.0);
+    rt.frame(FRAME);
+    rt.frame(FRAME);
+    assert_eq!(rt.state.size, (50, 12), "the grid fills the resized window");
+    // Too big for it: undone.
+    with_terminal(&mut rt, |t| t.resize(1000, 1000));
+    rt.update(move |s, tx| s.program_resize(1000, 1000, &[display], tx));
+    rt.frame(FRAME);
+    assert_eq!(with_terminal(&mut rt, |t| (t.cols(), t.rows())), (50, 12));
+}

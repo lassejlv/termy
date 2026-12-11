@@ -17,6 +17,7 @@ pub const SCENES: &[Scene] = &[
     ("sgr", |s| s.show(sgr().as_bytes())),
     ("colors", |s| s.show(colors().as_bytes())),
     ("links", |s| s.show(links().as_bytes())),
+    ("line-sizes", |s| s.show(LINE_SIZES.as_bytes())),
     ("selection", selection),
     ("scrollback", scrollback),
     ("typing", |s| {
@@ -26,6 +27,14 @@ pub const SCENES: &[Scene] = &[
         }
     }),
 ];
+
+/// DECDHL, DECDWL and DECSWL rows, as vttest's banner pages draw them.
+const LINE_SIZES: &str = "\x1b#3\x1b[1;33mDouble height\x1b[0m and width\r\n\
+    \x1b#4\x1b[1;33mDouble height\x1b[0m and width\r\n\
+    \x1b#6Double width \x1b[7m reverse \x1b[0m \x1b[4munderlined\x1b[0m\r\n\
+    \x1b#5Single width, as every row is by default\r\n\
+    \x1b#6\x1b[32m\u{2554}\u{2550}\u{2550}\u{2557} \x1b[0m box \u{2502} \u{2588}\u{2591}\r\n\
+    \x1b[1;32mlasse@termy\x1b[0m:\x1b[1;34m~\x1b[0m$ ";
 
 pub const PROMPT: &str = "\x1b[1;32mlasse@termy\x1b[0m:\x1b[1;34m~/src/termy\x1b[0m$ ";
 
