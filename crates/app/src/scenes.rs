@@ -45,6 +45,7 @@ pub const SCENES: &[Scene] = &[
     ("selection", selection),
     ("scrollback", scrollback),
     ("splits", splits),
+    ("braille", |s| s.show(BRAILLE.as_bytes())),
     ("search", |s| {
         s.show(ls().as_bytes());
         s.toggle_search();
@@ -68,6 +69,15 @@ const LINE_SIZES: &str = "\x1b#3\x1b[1;33mDouble height\x1b[0m and width\r\n\
     \x1b#6Double width \x1b[7m reverse \x1b[0m \x1b[4munderlined\x1b[0m\r\n\
     \x1b#5Single width, as every row is by default\r\n\
     \x1b#6\x1b[32m\u{2554}\u{2550}\u{2550}\u{2557} \x1b[0m box \u{2502} \u{2588}\u{2591}\r\n\
+    \x1b[1;32mlasse@termy\x1b[0m:\x1b[1;34m~\x1b[0m$ ";
+
+/// Diagonals meeting corner to corner, braille spinners (the font's dots) and braille graphs
+/// (drawn, joining across cells), as TUIs and plotting tools write them.
+const BRAILLE: &str = "\x1b[36m╱╲╱╲╱╲╱╲\x1b[0m  ╳╳╳╳  ╱╱╱  ╲╲╲\r\n\
+    \x1b[36m╲╱╲╱╲╱╲╱\x1b[0m  ╳╳╳╳  ╱╱╱  ╲╲╲\r\n\r\n\
+    \x1b[33m⠋\x1b[0m Building   \x1b[33m⠙⠹\x1b[0m Linking\r\n\r\n\
+    \x1b[32m⢀⣀⣀⡠⠤⠒⠊⠉⠉⠑⠒⠤⢄⣀⣀⡀⢀⣀⣀⡠⠤⠒⠊⠉⠉⠑⠒⠤⢄⣀⣀⡀\x1b[0m  cpu\r\n\
+    \x1b[35m⣿⣿⣷⣶⣦⣤⣄⣀⣀⣠⣤⣴⣶⣾⣿⣿⣿⣿⣷⣶⣦⣤⣄⣀⣀⣠⣤⣴⣶⣾⣿⣿\x1b[0m  mem\r\n\r\n\
     \x1b[1;32mlasse@termy\x1b[0m:\x1b[1;34m~\x1b[0m$ ";
 
 pub const PROMPT: &str = "\x1b[1;32mlasse@termy\x1b[0m:\x1b[1;34m~/src/termy\x1b[0m$ ";

@@ -214,7 +214,7 @@ impl Builder {
                     Some(c)
                         if width == 1
                             && (c.is_ascii()
-                                || (!boxdraw::covers(c)
+                                || (!drawn(c, cells, x)
                                     && !shapes_across(c)
                                     && !is_pua(c)
                                     && self.fits(c, look.metrics))) =>
@@ -223,7 +223,7 @@ impl Builder {
                         self.text.push(c);
                         self.extend_run(start, &pen);
                     }
-                    Some(c) if width == 1 && boxdraw::covers(c) => {
+                    Some(c) if width == 1 && drawn(c, cells, x) => {
                         self.boxes.push((x, c, pen.ink()));
                         self.spaces(1);
                     }
@@ -442,6 +442,7 @@ impl Builder {
                 size: p.size,
                 weight: if p.bold { 700.0 } else { base.weight },
                 italic: p.italic,
+                tracking: 0.0,
                 ..base
             };
             row = row.cell(
@@ -599,6 +600,27 @@ pub(super) fn fingerprint(t: &Terminal, y: u16, look: &Look<'_>) -> (u64, bool) 
     (h.finish(), blinks)
 }
 
+/// Whether cell `x` (holding `c`) is drawn as shapes. Braille is, in a run of three cells or
+/// more (graphs, plots), so it joins across cells; a spinner of one or two cells keeps the
+/// font's dots.
+fn drawn(c: char, cells: &[Cell], x: u16) -> bool {
+    if !boxdraw::covers(c) {
+        return false;
+    }
+    if !is_braille(c) {
+        return true;
+    }
+    let x = usize::from(x);
+    let braille = |cell: &Cell| cell.char().is_some_and(is_braille);
+    let before = cells[..x].iter().rev().take_while(|c| braille(c)).count();
+    let after = cells[x + 1..].iter().take_while(|c| braille(c)).count();
+    before + 1 + after >= 3
+}
+
+fn is_braille(c: char) -> bool {
+    ('\u{2800}'..='\u{28FF}').contains(&c)
+}
+
 /// 64-bit hash of a row's words (wyhash's folded multiply).
 struct Hasher(u64);
 
@@ -749,6 +771,15 @@ mod tests {
             pins(&b),
             [(0, 2, "\u{f07b}"), (6, 1, "\u{f00c}"), (10, 2, "\u{f02a2}")]
         );
+    }
+
+    #[test]
+    fn braille_is_drawn_in_runs_of_three_and_a_spinner_keeps_the_font() {
+        let b = scan("⠋ ok ⣀⣤ ⣀⣤⣶⣿ ╱╲╳");
+        let cols: Vec<u16> = b.boxes.iter().map(|&(col, _, _)| col).collect();
+        assert_eq!(cols, [8, 9, 10, 11, 13, 14, 15]);
+        let font = b.text.contains('⠋') || pins(&b).iter().any(|p| p.2 == "⠋");
+        assert!(font, "the spinner keeps the font's glyph");
     }
 
     #[test]

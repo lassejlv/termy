@@ -1,9 +1,9 @@
 //! The cell grid's geometry, measured from the configured font: a cell is one advance of the
-//! font wide and `font.size` × `font.line_height` tall (Termy's previous meaning). The height
-//! and the padding are snapped to whole device pixels, so every row starts on a pixel and
-//! rows, fills, the cursor and drawn lines meet without seams. The width stays the font's exact
-//! advance: a row's narrow glyphs are one line at the font's own pitch, and tracking it to a
-//! snapped width would take every row off Rune's ASCII fast path.
+//! font wide and `font.size` × `font.line_height` tall (Termy's previous meaning), both snapped
+//! to whole device pixels as kitty, Ghostty and Alacritty do, the padding too, so every row and
+//! column starts on a pixel: glyphs keep an even pitch across a row (the row's line is tracked by
+//! what the snapping added, which Rune's ASCII fast path lays out too) and fills, the cursor and
+//! drawn lines meet without seams.
 
 use std::sync::Mutex;
 
@@ -53,18 +53,20 @@ impl Metrics {
             features: NO_LIGATURES,
             ..TextStyle::new(size, 400.0).family(Family::Named(family_list(&font.family, false)))
         };
-        // One advance of a monospace font: the narrow cells of a row are one shaped line, so the
-        // cell must be exactly as wide as the font advances.
+        // One advance of a monospace font, snapped: the narrow cells of a row are one shaped
+        // line, tracked by the difference so each glyph starts on its cell.
         const PROBE: &str = "0000000000000000";
-        let cell_w = rune::text::advance(PROBE, base) / PROBE.len() as f32;
-        let cell_w = if cell_w.is_finite() && cell_w > 0.0 {
-            cell_w
+        let advance = rune::text::advance(PROBE, base) / PROBE.len() as f32;
+        let advance = if advance.is_finite() && advance > 0.0 {
+            advance
         } else {
             size * 0.6
         };
+        let cell_w = snap(advance);
         let cell_h = snap(size * font.line_height);
         let style = TextStyle {
             line_height: cell_h,
+            tracking: cell_w - advance,
             ..base
         };
         let stroke = (size / 14.0).round().max(1.0);
@@ -81,6 +83,7 @@ impl Metrics {
                 .family(Family::Named(ui_family_list(&font.ui_family, &font.family))),
             icons: TextStyle {
                 family: Family::Named(family_list(&font.family, font.builtin_symbols)),
+                tracking: 0.0,
                 ..style
             },
             cell_w,
@@ -205,7 +208,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rows_are_font_size_times_line_height_on_whole_device_pixels() {
+    fn cells_are_font_size_times_line_height_on_whole_device_pixels() {
         let mut config = Config::default();
         config.font.size = 14.0;
         config.font.line_height = 1.4;
@@ -213,6 +216,7 @@ mod tests {
         for scale in [1.0, 1.5, 2.0] {
             let m = Metrics::measure(&config, scale);
             let px = |points: f32| points * scale;
+            assert_eq!(px(m.cell_w).fract(), 0.0, "cell width at {scale}x");
             assert_eq!(px(m.cell_h).fract(), 0.0, "cell height at {scale}x");
             assert_eq!(px(m.pad[1]).fract(), 0.0, "padding at {scale}x");
             assert!(
@@ -220,7 +224,14 @@ mod tests {
                 "{} at {scale}x",
                 m.cell_h
             );
-            assert_eq!(m.style.tracking, 0.0, "rows keep the ASCII fast path");
+            assert!(
+                m.style.tracking.abs() <= 0.5 / scale,
+                "the line tracks to the cells"
+            );
+            assert_eq!(
+                m.icons.tracking, 0.0,
+                "pinned icons sit in their cells untracked"
+            );
         }
     }
 }

@@ -85,7 +85,7 @@ fn shift_reaches_an_application_that_asked_for_it() {
 }
 
 #[test]
-fn copy_on_select_copies_and_says_so() {
+fn copy_on_select_copies_without_a_toast() {
     let mut rt = runtime_with("hello world\r\n", |s| {
         s.config.selection.copy_on_select = true;
     });
@@ -93,9 +93,7 @@ fn copy_on_select_copies_and_says_so() {
     rt.use_clipboard(&board);
     drag(&mut rt, (0, 0), (4, 0));
     assert_eq!(board.text().as_deref().map(String::as_str), Some("hello"));
-    let notice = rt.state.notice.as_ref().expect("a notice");
-    assert_eq!(notice.text, "Copied");
-    assert!(!notice.alert);
+    assert!(rt.state.notice.is_none(), "copying never shows a toast");
 }
 
 #[test]

@@ -1,4 +1,6 @@
-//! Box drawing (U+2500..U+257F), block elements (U+2580..U+259F), braille (U+2800..U+28FF),
+//! Box drawing (U+2500..U+257F, the diagonals ╱ ╲ ╳ corner to corner), block elements
+//! (U+2580..U+259F), braille (U+2800..U+28FF, in runs of three cells or more: see
+//! `screen::row`),
 //! sextants and eighth blocks (Symbols for Legacy Computing) and the powerline separators
 //! (U+E0B0..U+E0BF) drawn as vector shapes that fill the whole cell, so lines, graphs and
 //! status bars join across rows and columns whatever the line height. Font glyphs for these
@@ -17,7 +19,7 @@ use rune::shape::Shape;
 pub fn covers(c: char) -> bool {
     arms(c).is_some()
         || block(c).is_some()
-        || matches!(c, '╭' | '╮' | '╯' | '╰')
+        || matches!(c, '╭' | '╮' | '╯' | '╰' | '╱' | '╲' | '╳')
         || cells(c).is_some()
         || powerline(c).is_some()
         || pictograph(c).is_some()
@@ -89,6 +91,16 @@ pub fn draw(mut shape: Shape, c: char, x: f32, w: f32, h: f32, stroke: f32, colo
                 [x + start, across - (t / 2.0).floor(), dash, t]
             };
             shape = shape.rect(rect, color);
+        }
+        return shape;
+    }
+    if matches!(c, '╱' | '╲' | '╳') {
+        // Corner to corner, so diagonals in neighbouring cells meet at their corners.
+        if c != '╲' {
+            shape = shape.stroke(vec![[x, h], [x + w, 0.0]], stroke, color);
+        }
+        if c != '╱' {
+            shape = shape.stroke(vec![[x, 0.0], [x + w, h]], stroke, color);
         }
         return shape;
     }
@@ -608,6 +620,24 @@ mod tests {
             .map(|r| r[0] + r[2])
             .fold(f32::MIN, f32::max);
         assert_eq!(right, 2.0 * w);
+    }
+
+    #[test]
+    fn diagonals_run_corner_to_corner() {
+        let strokes = |c| {
+            draw(Shape::new(), c, 8.4, 8.4, 19.5, 1.0, Color::WHITE)
+                .ops
+                .into_iter()
+                .filter_map(|op| match op {
+                    Op::Stroke { points, .. } => Some(points),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(covers('╱') && covers('╲') && covers('╳'));
+        assert_eq!(strokes('╱'), [vec![[8.4, 19.5], [16.8, 0.0]]]);
+        assert_eq!(strokes('╲'), [vec![[8.4, 0.0], [16.8, 19.5]]]);
+        assert_eq!(strokes('╳').len(), 2);
     }
 
     #[test]

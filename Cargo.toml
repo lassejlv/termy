@@ -26,14 +26,15 @@ large_types_passed_by_value = "warn"
 # Rune vendors patched crates and applies them through its root [patch.crates-io]; a dependency's
 # [patch] doesn't reach this workspace, so the table is repeated here at the rev crates/app pins.
 # That rev is lassejlv/rune, a fork of anomalyco/rune at d49e7d6 plus the grid fast path (fixed-pitch
-# ASCII rows laid out by table), to be upstreamed; Rune's patch table at d49e7d6 is unchanged.
+# ASCII rows laid out by table, tracked rows too), to be upstreamed; Rune's patch table at d49e7d6
+# is unchanged.
 # Regenerate with build-rune-apps' `scripts/check_rune_patches.py --print-table <rev>`.
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/lassejlv/rune", rev = "ed8d64a4392cca731344653084c5dbec63126975" }
-naga = { git = "https://github.com/lassejlv/rune", rev = "ed8d64a4392cca731344653084c5dbec63126975" }
-winit = { git = "https://github.com/lassejlv/rune", rev = "ed8d64a4392cca731344653084c5dbec63126975" }
-sctk-adwaita = { git = "https://github.com/lassejlv/rune", rev = "ed8d64a4392cca731344653084c5dbec63126975" }
-parley_engine = { git = "https://github.com/lassejlv/rune", rev = "ed8d64a4392cca731344653084c5dbec63126975" }
+wgpu-hal = { git = "https://github.com/lassejlv/rune", rev = "bf99c25b2b156a0aa2a962c93df4c55b87aa6714" }
+naga = { git = "https://github.com/lassejlv/rune", rev = "bf99c25b2b156a0aa2a962c93df4c55b87aa6714" }
+winit = { git = "https://github.com/lassejlv/rune", rev = "bf99c25b2b156a0aa2a962c93df4c55b87aa6714" }
+sctk-adwaita = { git = "https://github.com/lassejlv/rune", rev = "bf99c25b2b156a0aa2a962c93df4c55b87aa6714" }
+parley_engine = { git = "https://github.com/lassejlv/rune", rev = "bf99c25b2b156a0aa2a962c93df4c55b87aa6714" }
 
 [profile.dev]
 debug = "line-tables-only"

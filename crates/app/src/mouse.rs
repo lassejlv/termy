@@ -15,7 +15,6 @@ use termy_engine::{
 
 use crate::app::{Term, View, on_paste};
 use crate::links;
-use crate::reload::Notice;
 /// How often a selection dragged past the top or bottom scrolls, and its most lines a step.
 const AUTOSCROLL_EVERY: Duration = Duration::from_millis(50);
 const AUTOSCROLL_MAX: f32 = 8.0;
@@ -224,13 +223,6 @@ pub fn on_drag(s: &mut Term, d: &mut Drag, tx: &mut Tx) {
                 let text = s.selected_text();
                 if s.config.selection.copy_on_select {
                     tx.copy(text.clone());
-                    if s.config.selection.copy_on_select_toast {
-                        s.notice = Some(Notice {
-                            text: "Copied".to_owned(),
-                            since: tx.clock(),
-                            alert: false,
-                        });
-                    }
                 }
                 tx.offer_primary_selection(move |_: &Term| text.clone());
             }

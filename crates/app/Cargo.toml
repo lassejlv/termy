@@ -9,10 +9,10 @@ publish.workspace = true
 [dependencies]
 termy-engine.workspace = true
 # Rune is pre-release: one commit for the crate and the workspace's [patch.crates-io] table. It is
-# lassejlv/rune, a fork of anomalyco/rune `dev` at d49e7d6 (2026-12-11) plus the grid fast path, to
-# be upstreamed. Defaults minus spellcheck, PDF preview, web video, macOS media and the web-only
+# lassejlv/rune, a fork of anomalyco/rune `dev` at d49e7d6 (2026-12-11) plus the grid fast path
+# (tracked rows included), to be upstreamed. Defaults minus spellcheck, PDF preview, web video, macOS media and the web-only
 # JSPI runner, none of which a terminal uses.
-rune = { git = "https://github.com/lassejlv/rune", rev = "ed8d64a4392cca731344653084c5dbec63126975", default-features = false, features = [
+rune = { git = "https://github.com/lassejlv/rune", rev = "bf99c25b2b156a0aa2a962c93df4c55b87aa6714", default-features = false, features = [
     "accessibility",
     "dbus",
     "embedded-fonts",
