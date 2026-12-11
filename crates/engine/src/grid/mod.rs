@@ -123,7 +123,12 @@ impl Grid {
     }
 
     fn reset_slot(&mut self, slot: u32, blank: Cell) {
-        self.slot_mut(slot).clear(blank);
+        if blank == Cell::BLANK {
+            // A row's cells past its length are blank: only its metadata changes.
+            self.meta[slot as usize] = RowMeta::default();
+        } else {
+            self.slot_mut(slot).clear(blank);
+        }
     }
 
     /// Scrolls screen rows `top..=bottom` up by `n`, filling the bottom with `blank`
