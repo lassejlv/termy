@@ -75,3 +75,7 @@ cargo test -p termy --release -- --ignored frame_timings --nocapture   # 200x50 
 ```
 
 Release builds take these flags with `--features tooling`.
+
+## Verifying on a Mac
+
+`scripts/verify-macos.sh` checks the toolchain, builds the release app (with tooling) and `libtermy`, runs `cargo test --workspace`, and runs the platform tests (pty and kqueue exit detection, config watching, shell integration with the Mac's zsh and bash 3.2). It then renders every scene in light and dark, opens a real window whose shell a script types into, and asks CoreText which font each tricky glyph (⏺ ⎿, CJK, emoji, Nerd Font icons) falls back to. Everything lands in one `termy-macos-report-<date>.tar.gz` to send back. It needs no sudo, installs nothing and writes only under a new temporary directory; `--quick` skips the full test run and `--no-window` skips the window. The same script runs on Linux as a dry run.
