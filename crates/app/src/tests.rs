@@ -380,6 +380,22 @@ fn synchronized_output_holds_the_frame_until_it_ends() {
 }
 
 #[test]
+fn the_cursor_follows_the_terminal() {
+    let mut rt = runtime("$ ");
+    assert!(rt.find("caret").is_some());
+    feed(&mut rt, "\x1b[6 q");
+    assert_eq!(
+        rt.state.screen.caret.as_ref().map(|c| c.shape),
+        Some(termy_engine::CursorShape::Bar)
+    );
+    feed(&mut rt, "\x1b[?25l");
+    assert!(rt.state.screen.caret.is_none());
+    assert!(rt.find("caret").is_none(), "a hidden cursor isn't drawn");
+    feed(&mut rt, "\x1b[?25h");
+    assert!(rt.find("caret").is_some());
+}
+
+#[test]
 fn the_grid_reaches_assistive_technology_as_a_terminal() {
     let rt = runtime("hello from termy");
     let tree = rt.accessibility_json().to_string();
