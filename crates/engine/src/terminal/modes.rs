@@ -361,14 +361,17 @@ impl Terminal {
 
     /// XTQMODKEYS `CSI ? Pp m`: answers `CSI > Pp ; Pv m`.
     pub(super) fn report_modify_keys(&mut self, resource: u16) {
-        let value = match resource {
-            // modifyKeyboard, modifyKeypadKeys, modifyModifierKeys, modifySpecialKeys.
-            0 | 3 | 6 | 7 => 0,
-            // modifyCursorKeys, modifyFunctionKeys: CSI 1 ; m X and CSI n ; m ~.
-            1 | 2 => 2,
-            4 => self.modes.modify_other_keys,
-            _ => return,
-        };
-        self.reply(format_args!("\x1b[>{resource};{value}m"));
+        if let Some(value) = self.modify_keys(resource) {
+            self.reply(format_args!("\x1b[>{resource};{value}m"));
+        }
+    }
+
+    pub(super) fn modify_keys(&self, resource: u16) -> Option<u8> {
+        match resource {
+            0 | 3 | 6 | 7 => Some(0),
+            1 | 2 => Some(2),
+            4 => Some(self.modes.modify_other_keys),
+            _ => None,
+        }
     }
 }

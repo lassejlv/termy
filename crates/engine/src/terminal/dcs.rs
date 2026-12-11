@@ -224,11 +224,45 @@ impl Terminal {
             // The main display, no status line (DECSASD / DECSSDT).
             b"$}" => Some("0$}".to_owned()),
             b"$~" => Some("0$~".to_owned()),
+            b"1,|" => {
+                let (fg, bg) = self.assigned_colors;
+                Some(format!("{fg},{bg},|"))
+            }
+            [b'>', rest @ ..] => self.xterm_setting(rest),
             _ => None,
         };
         match value {
             Some(v) => self.reply(format_args!("\x1bP1$r{v}\x1b\\")),
             None => self.reply(format_args!("\x1bP0$r\x1b\\")),
+        }
+    }
+
+    fn xterm_setting(&self, request: &[u8]) -> Option<String> {
+        let (&action, digits) = request.split_last()?;
+        let resource = || super::osc::number(digits);
+        match action {
+            b'f' => {
+                let pp = resource()?;
+                Some(match self.format_keys(pp)? {
+                    0 => format!(">{pp}f"),
+                    v => format!(">{pp};{v}f"),
+                })
+            }
+            b'm' => {
+                let pp = resource()?;
+                Some(format!(">{pp};{}m", self.modify_keys(pp)?))
+            }
+            b't' => {
+                let set = u8::from(self.modes.title_set_hex);
+                let query = u8::from(self.modes.title_query_hex);
+                if digits.is_empty() {
+                    Some(format!(">{set};{query};1;1t"))
+                } else {
+                    let value = [set, query, 1, 1].get(usize::from(resource()?)).copied()?;
+                    Some(format!(">{value}t"))
+                }
+            }
+            _ => None,
         }
     }
 }

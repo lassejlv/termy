@@ -122,6 +122,19 @@ fn decrqss_covers_every_setting() {
 }
 
 #[test]
+fn decrqss_reports_assigned_colors_keys_and_title_modes() {
+    let mut t = term(20, 5);
+    t.feed(b"\x1b[1;2;4,|\x1b[1;16;0,|\x1bP$q1,|\x1b\\");
+    assert_eq!(reply(&mut t), "\x1bP1$r2,4,|\x1b\\");
+    t.feed(b"\x1bP$q>4f\x1b\\\x1b[>4;1f\x1bP$q>4f\x1b\\");
+    assert_eq!(reply(&mut t), "\x1bP1$r>4f\x1b\\\x1bP1$r>4;1f\x1b\\");
+    t.feed(b"\x1b[>4;2m\x1bP$q>4m\x1b\\\x1bP$q>5m\x1b\\");
+    assert_eq!(reply(&mut t), "\x1bP1$r>4;2m\x1b\\\x1bP0$r\x1b\\");
+    t.feed(b"\x1b[>0t\x1bP$q>t\x1b\\\x1bP$q>1t\x1b\\");
+    assert_eq!(reply(&mut t), "\x1bP1$r>1;0;1;1t\x1b\\\x1bP1$r>0t\x1b\\");
+}
+
+#[test]
 fn bell_volume_and_pointer_mode() {
     let mut t = term(10, 2);
     assert_eq!(

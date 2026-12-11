@@ -131,7 +131,8 @@ impl Terminal {
         if item != Some(1) {
             return;
         }
-        if let (Some(fg), Some(bg)) = (fg.filter(|&f| f < 256), bg.filter(|&b| b < 256)) {
+        if let (Some(fg @ 0..=15), Some(bg @ 0..=15)) = (fg, bg) {
+            self.assigned_colors = (fg as u8, bg as u8);
             self.palette.foreground = self.palette.colors[fg as usize];
             self.palette.background = self.palette.colors[bg as usize];
             self.damage.mark_all();
@@ -159,12 +160,17 @@ impl Terminal {
 
     /// XTQFMTKEYS `CSI > Pp g`: `CSI > Pp ; Pv f`; only formatOtherKeys (4) is settable.
     pub(super) fn report_format_keys(&mut self, pp: u16) {
-        let value = match pp {
-            4 => self.modes.format_other_keys as u8,
-            0..=3 | 6 | 7 => 0,
-            _ => return,
-        };
-        self.reply(format_args!("\x1b[>{pp};{value}f"));
+        if let Some(value) = self.format_keys(pp) {
+            self.reply(format_args!("\x1b[>{pp};{value}f"));
+        }
+    }
+
+    pub(super) fn format_keys(&self, resource: u16) -> Option<u8> {
+        match resource {
+            4 => Some(self.modes.format_other_keys as u8),
+            0..=3 | 6 | 7 => Some(0),
+            _ => None,
+        }
     }
 
     /// XTTITLEPOS `CSI # S`: `CSI Pn ; Pm # S`, the title stack's depth and its capacity.

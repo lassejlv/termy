@@ -61,7 +61,7 @@ reason. Spec links point at the document the behavior follows.
 | XTTITLEPOS `CSI # S` | xterm ctlseqs | yes | `CSI depth ; 16 # S`. |
 | XTSMPOINTER `CSI > Ps p` | xterm ctlseqs | yes | `Terminal::pointer_mode`, `termy_terminal_pointer_hide`: whether the embedder hides the mouse pointer while the user types (0 never, 1 unless the program tracks the mouse (default), 2 always, 3 also after the pointer leaves). |
 | DECSWBV / DECSMBV `CSI Ps SP t` / `CSI Ps SP u` | VT520 RM, xterm ctlseqs | yes | `Terminal::bell_volume`, `termy_terminal_bell_volume`: 0-1 off, 2-4 low, 5-8 high (8 by default) for the embedder's bell. No margin bell rings; its volume is kept for DECRQSS. |
-| DECAC `CSI 1 ; Pf ; Pb , \|` | VT525, xterm ctlseqs | yes | Normal text takes palette entries Pf / Pb as its default colors. Item 2 (the window frame) is the embedder's and ignored. |
+| DECAC `CSI 1 ; Pf ; Pb , \|` | VT525, xterm ctlseqs | yes | Normal text takes palette entries Pf / Pb (0–15) as its default colors. Item 2 (the window frame) is the embedder's and ignored. |
 | DECATC `CSI Ps ; Pf ; Pb , }`, DECSTGLT `CSI Ps ) {` | VT525 | no | They pick a VT525 color lookup table and color attribute combinations on it; termy always uses ANSI SGR color and draws every attribute itself, in true color. |
 | XTMARGINS `CSI > Pm e`, report `CSI ? e` | xterm ctlseqs | no | Answered as no options (`CSI > 0 e`). The options change where CR goes from outside the left/right margins, and checking them on every CR measured +1.13M to +6.2M instructions (+0.24% to +1.3%) on the ASCII feed benchmark, for an xterm-only control no known program sends. |
 | DECSASD / DECSSDT `CSI Ps $ }` / `CSI Ps $ ~` | VT510 RM | no | No status line: DECRQSS answers main display and none, a host-writable status line can't be selected, and text meant for it lands on the main display. |
@@ -108,7 +108,7 @@ reason. Spec links point at the document the behavior follows.
 
 | Sequence | Spec | Status | Notes |
 | --- | --- | --- | --- |
-| DECRQSS `DCS $ q Pt ST` | VT510 RM | yes | SGR, DECSTBM, DECSLRM, DECSCUSR, DECSCA, DECSCL `"p`, DECSLPP `t`, DECSCPP `$\|`, DECSNLS `*\|`, DECSACE `*x`, DECSWBV ` t`, DECSMBV ` u`, DECSASD `$}`, DECSSDT `$~`. |
+| DECRQSS `DCS $ q Pt ST` | VT510 RM, xterm ctlseqs | yes | SGR, DECSTBM, DECSLRM, DECSCUSR, DECSCA, DECSCL `"p`, DECSLPP `t`, DECSCPP `$\|`, DECSNLS `*\|`, DECSACE `*x`, DECSWBV ` t`, DECSMBV ` u`, DECSASD `$}`, DECSSDT `$~`, DECAC `1,\|`, XTQFMTKEYS `>Pp f`, XTQMODKEYS `>Pp m`, XTSMTITLE `>t` or `>Ps t`. Unknown settings return `DCS 0 $ r ST`. |
 | XTGETTCAP `DCS + q Pt ST` | xterm ctlseqs | yes | Non-hex names are not echoed. |
 | XTGETXRES `DCS + Q Pt ST` | xterm ctlseqs | yes | There are no X resources: each name is answered as unknown (`DCS 0 + R name ST`), non-hex names not echoed. |
 | XTSETTCAP `DCS + p Pt ST` | xterm ctlseqs | no | It loads key definitions from a named terminfo entry; termy reads no terminfo database. XTQALLOWED reports SetTcap as disallowed. |

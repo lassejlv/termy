@@ -243,6 +243,7 @@ pub struct Terminal {
     pointer_mode: PointerMode,
     bell_volume: u8,
     margin_bell_volume: u8,
+    assigned_colors: (u8, u8),
     /// XTSAVE: DEC private mode values, one per mode.
     saved_modes: Vec<(u16, bool)>,
     sgr_stack: Vec<sgr_stack::Saved>,
@@ -348,6 +349,7 @@ impl Terminal {
             pointer_mode: PointerMode::default(),
             bell_volume: 8,
             margin_bell_volume: 8,
+            assigned_colors: (7, 0),
             saved_modes: Vec::new(),
             sgr_stack: Vec::new(),
             regis: None,
