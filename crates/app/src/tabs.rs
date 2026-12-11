@@ -27,6 +27,9 @@ pub struct Tab {
     /// A program in it asked for attention (a notification, the bell) while it wasn't being
     /// viewed: its tab is marked until it is.
     pub attention: bool,
+    /// The name it was given (`rename_tab`), and the field while it is being given one.
+    pub name: Option<String>,
+    pub rename: Option<rune::TextEdit>,
 }
 
 impl Tab {
@@ -39,6 +42,8 @@ impl Tab {
             dividers: Vec::new(),
             grown: false,
             attention: false,
+            name: None,
+            rename: None,
         }
     }
 
@@ -146,6 +151,7 @@ impl Term {
         if index == self.active {
             return;
         }
+        self.end_rename(true);
         self.report_focus(false);
         self.tabs[self.active].grown = true;
         self.active = index;
@@ -160,6 +166,27 @@ impl Term {
     pub fn step_tab(&mut self, by: isize) {
         let n = self.tabs.len() as isize;
         self.select_tab((self.active as isize + by).rem_euclid(n) as usize);
+    }
+
+    /// Focuses the pane at `place` (from 1) in the current tab's layout order; 9 and past the
+    /// last pane, the last.
+    pub fn focus_pane_at(&mut self, place: u8) {
+        let order = self.tab().order();
+        let at = usize::from(place.max(1)) - 1;
+        if let Some(&id) = order.get(at).filter(|_| place < 9).or(order.last()) {
+            self.set_focus(id);
+        }
+    }
+
+    /// Focuses the pane `by` places on from the focused one in layout order, wrapping round.
+    pub fn step_pane(&mut self, by: isize) {
+        let order = self.tab().order();
+        let at = order
+            .iter()
+            .position(|&p| p == self.tab().focus)
+            .unwrap_or(0);
+        let next = (at as isize + by).rem_euclid(order.len() as isize) as usize;
+        self.set_focus(order[next]);
     }
 
     /// Moves the current tab `by` places along the bar.
@@ -196,6 +223,9 @@ impl Term {
             rune::Phase::Down => {
                 tx.instant();
                 self.select_tab(index);
+                if d.clicks == 2 {
+                    self.begin_rename(index);
+                }
                 self.update_title(tx);
                 self.tab_drag = Some(TabDrag {
                     index,

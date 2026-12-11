@@ -88,6 +88,9 @@ impl Term {
     pub fn apply_config(&mut self, config: Config, scale: f32) {
         let old = std::mem::replace(&mut self.config, config);
         let new = &self.config;
+        if new.window.tab_bar != old.window.tab_bar {
+            self.tab_bar_shown = None;
+        }
         let theme = new.theme != old.theme || new.light_theme != old.light_theme;
         let backdrop = theme
             || new.window.translucent != old.window.translucent

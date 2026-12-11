@@ -8,7 +8,7 @@ use std::time::Duration;
 use rune::{
     App, AppHandle, AppSpec, Chrome, CloseResponse, Ime, Titlebar, Tx, Waker, WindowHandle,
 };
-use termy_engine::config::{Theme, Watch};
+use termy_engine::config::{TabBar, Theme, Watch};
 use termy_engine::{
     Config, Direction, Event, InputModes, Point, Selection, SelectionMode, Session, SessionOptions,
     Terminal, encode_focus, encode_paste,
@@ -73,6 +73,8 @@ pub struct Term {
     pub tab_hover: Option<usize>,
     /// The tabs show their numbers: the tab switch modifier is held.
     pub tab_hints: bool,
+    /// The tab bar shown or hidden by `toggle_tab_bar_visibility`, over `[window] tab_bar`.
+    pub tab_bar_shown: Option<bool>,
     /// The tab being dragged along the tab row, and how far it is off its place.
     pub tab_drag: Option<crate::tabs::TabDrag>,
     pub tab_offset: rune::Live<[f32; 2]>,
@@ -91,7 +93,7 @@ pub struct Term {
     /// Wakes the window when a shell writes; new panes' sessions take a copy.
     waker: Option<Waker>,
     /// The window title last set.
-    title: String,
+    pub title: String,
     /// The native window, for the bell's attention request; none headless.
     pub(crate) window: Option<WindowHandle>,
     /// Scratch for encoded input.
@@ -220,6 +222,7 @@ impl Term {
 
             tab_hover: None,
             tab_hints: false,
+            tab_bar_shown: None,
             tab_drag: None,
             tab_offset: rune::Live::new([0.0, 0.0]),
             area: [0.0; 4],
@@ -384,6 +387,15 @@ impl Term {
         match &self.config.light_theme {
             Some(light) if !self.dark => light,
             _ => &self.config.theme,
+        }
+    }
+
+    /// `[window] tab_bar`, or what `toggle_tab_bar_visibility` set over it.
+    pub fn tab_bar(&self) -> TabBar {
+        match self.tab_bar_shown {
+            Some(true) => TabBar::Always,
+            Some(false) => TabBar::Never,
+            None => self.config.window.tab_bar,
         }
     }
 
@@ -626,7 +638,7 @@ impl Term {
 
     /// Titles the window after the current tab.
     pub fn update_title(&mut self, tx: &mut Tx) {
-        let mut label = crate::title::label(self.tab().focused(), &self.config.tabs);
+        let mut label = crate::title::tab(self.tab(), &self.config.tabs);
         if self.config.window.show_termy_in_titlebar {
             label.push_str(" — Termy");
         }
@@ -775,6 +787,12 @@ pub fn on_area(s: &mut Term, [_, top, w, h]: [f32; 4], tx: &mut Tx) {
 
 pub fn on_paste(s: &mut Term, text: &str, tx: &mut Tx) {
     tx.instant();
+    if tx.focused() == Some(crate::rename::FIELD)
+        && let Some(field) = s.tab_mut().rename.as_mut()
+    {
+        field.paste(&text.replace(['\r', '\n'], " "));
+        return;
+    }
     if s.pane().search.is_some() {
         s.search_type(text);
         return;

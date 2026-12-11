@@ -178,23 +178,6 @@ impl Term {
         self.sync_search();
     }
 
-    /// Selects all of the field's text (\`select_all\` while the field has the keyboard).
-    pub fn search_select_all(&mut self) {
-        if let Some(search) = self.pane_mut().search.as_mut() {
-            search.field.anchor = 0;
-            search.field.focus = search.field.text.len();
-        }
-    }
-
-    /// The text selected in the field, for \`copy\` while the field has the keyboard.
-    pub fn search_selected(&self) -> String {
-        let Some(field) = self.pane().search.as_ref().map(|s| &s.field) else {
-            return String::new();
-        };
-        let (a, b) = (field.anchor.min(field.focus), field.anchor.max(field.focus));
-        field.text.get(a..b).unwrap_or_default().to_owned()
-    }
-
     /// Searches again when the field's text changed (an edit the field made itself). Returns
     /// whether it did.
     pub fn sync_search(&mut self) -> bool {

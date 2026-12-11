@@ -160,17 +160,20 @@ sidebar_width = 200                        # its width, 120 to 420
 # but the cursor's line or prompt, moved to the top; Linux and Windows bind ctrl+shift+k as
 # ctrl+k is the shell's kill-line), new_tab, close_tab, next_tab,
 # prev_tab, move_tab_left, move_tab_right, select_tab_1 to select_tab_9 (9 is the last tab),
-# split_right, split_down, focus_pane_left/right/up/down, resize_pane_left/right/up/down,
+# split_right, split_down, focus_pane_left/right/up/down, focus_pane_next, focus_pane_previous,
+# focus_pane_1 to focus_pane_9 (in layout order, 9 is the last pane), resize_pane_left/right/up/down,
 # equalize_panes, close_pane (its tab with the last pane), zoom_pane, open_config (this file in
-# the system's text editor). Page, top/bottom and prompt scrolling act on the main screen;
+# the system's text editor), rename_tab (an empty name gives back the automatic title; a double
+# click on a tab does it too), toggle_tab_bar_visibility (whatever [window] tab_bar says). Page, top/bottom and prompt scrolling act on the main screen;
 # full-screen applications get those keys.
 # The defaults on Linux. macOS uses cmd: cmd+c, cmd+v, cmd+n, cmd+= / cmd+- / cmd+0, cmd+f,
 # cmd+home / cmd+end, cmd+up / cmd+down between prompts, cmd+shift+a, cmd+a, cmd+g / cmd+shift+g /
 # cmd+alt+c / cmd+alt+r in the find panel, cmd+k, cmd+alt+k; tabs cmd+t,
 # cmd+alt+w, cmd+shift+] / cmd+shift+[ and ctrl+tab / ctrl+shift+tab, cmd+shift+left/right to
-# move, cmd+1 to cmd+9; panes cmd+d / cmd+shift+d to split, cmd+alt+arrows to focus,
-# cmd+ctrl+arrows to resize, cmd+ctrl+= to equalize, cmd+w to close, cmd+shift+enter to zoom;
-# cmd+, opens this file:
+# move, cmd+1 to cmd+9, cmd+shift+i to rename, cmd+shift+t to show or hide the tab bar; panes
+# cmd+d / cmd+shift+d to split, cmd+alt+arrows, cmd+] / cmd+[ and cmd+alt+1 to cmd+alt+9 to
+# focus, cmd+ctrl+arrows to resize, cmd+ctrl+= to equalize, cmd+w to close, cmd+shift+enter to
+# zoom; cmd+, opens this file:
 [keybindings]
 # "ctrl+shift+c" = "copy"
 # "ctrl+shift+v" = "paste"
@@ -213,12 +216,25 @@ sidebar_width = 200                        # its width, 120 to 420
 # "alt+7" = "select_tab_7"
 # "alt+8" = "select_tab_8"
 # "alt+9" = "select_tab_9"
+# "ctrl+shift+d" = "split_right"
 # "ctrl+shift+o" = "split_right"
 # "ctrl+shift+e" = "split_down"
+# "ctrl+shift+alt+d" = "split_down"
 # "ctrl+alt+left" = "focus_pane_left"
 # "ctrl+alt+right" = "focus_pane_right"
 # "ctrl+alt+up" = "focus_pane_up"
 # "ctrl+alt+down" = "focus_pane_down"
+# "ctrl+shift+]" = "focus_pane_next"
+# "ctrl+shift+[" = "focus_pane_previous"
+# "ctrl+shift+1" = "focus_pane_1"
+# "ctrl+shift+2" = "focus_pane_2"
+# "ctrl+shift+3" = "focus_pane_3"
+# "ctrl+shift+4" = "focus_pane_4"
+# "ctrl+shift+5" = "focus_pane_5"
+# "ctrl+shift+6" = "focus_pane_6"
+# "ctrl+shift+7" = "focus_pane_7"
+# "ctrl+shift+8" = "focus_pane_8"
+# "ctrl+shift+9" = "focus_pane_9"
 # "ctrl+shift+alt+left" = "resize_pane_left"
 # "ctrl+shift+alt+right" = "resize_pane_right"
 # "ctrl+shift+alt+up" = "resize_pane_up"
@@ -227,3 +243,5 @@ sidebar_width = 200                        # its width, 120 to 420
 # "ctrl+shift+w" = "close_pane"
 # "ctrl+shift+enter" = "zoom_pane"
 # "ctrl+," = "open_config"
+# "ctrl+shift+alt+i" = "rename_tab"
+# "ctrl+shift+alt+t" = "toggle_tab_bar_visibility"

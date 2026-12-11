@@ -89,8 +89,12 @@ From source: `cargo build --profile dist -p termy` gives the same binary as the 
 | `next_tab` / `prev_tab` | ⌘⇧] / ⌘⇧[, Ctrl+Tab / Ctrl+Shift+Tab | Ctrl+Tab / Ctrl+Shift+Tab, Ctrl+PageDown / PageUp |
 | `move_tab_left` / `move_tab_right` | ⌘⇧← / ⌘⇧→ | Ctrl+Shift+PageUp / PageDown |
 | `select_tab_1` … `select_tab_9` (9 is the last tab) | ⌘1 … ⌘9 | Alt+1 … Alt+9 |
-| `split_right` / `split_down` | ⌘D / ⌘⇧D | Ctrl+Shift+O / Ctrl+Shift+E |
+| `rename_tab` in its place in the tab row (also a double click on the tab; Enter or a click away keeps the name, Esc drops the edit, an empty name gives back the automatic title) | ⌘⇧I | Ctrl+Shift+Alt+I |
+| `toggle_tab_bar_visibility`, over `[window] tab_bar` until that setting changes | ⌘⇧T | Ctrl+Shift+Alt+T |
+| `split_right` / `split_down` | ⌘D / ⌘⇧D | Ctrl+Shift+D or Ctrl+Shift+O / Ctrl+Shift+E or Ctrl+Shift+Alt+D |
 | `focus_pane_left` / `right` / `up` / `down` | ⌘⌥ arrows | Ctrl+Alt+arrows |
+| `focus_pane_next` / `focus_pane_previous` in layout order, wrapping round | ⌘] / ⌘[ | Ctrl+Shift+] / Ctrl+Shift+[ |
+| `focus_pane_1` … `focus_pane_9` in layout order (9 is the last pane) | ⌘⌥1 … ⌘⌥9 | Ctrl+Shift+1 … Ctrl+Shift+9 |
 | `resize_pane_left` / `right` / `up` / `down` (four cells) | ⌘⌃ arrows | Ctrl+Shift+Alt+arrows |
 | `equalize_panes` | ⌘⌃= | Ctrl+Shift+Alt+= |
 | `zoom_pane` (the focused pane alone, and back) | ⌘⇧Enter | Ctrl+Shift+Enter |

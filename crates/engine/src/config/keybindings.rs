@@ -45,6 +45,11 @@ pub enum Action {
     SplitDown,
     /// Focus the pane next to the focused one on this side.
     FocusPane(Side),
+    /// Focus the pane at this place in the tab, 1–9 in layout order (9 is the last pane).
+    FocusPaneAt(u8),
+    /// Focus the next pane in layout order, or the previous one, wrapping round.
+    FocusPaneNext,
+    FocusPanePrevious,
     /// Move the edge of the focused pane's split towards this side.
     ResizePane(Side),
     EqualizePanes,
@@ -54,6 +59,11 @@ pub enum Action {
     ZoomPane,
     /// Open the config file in the system's text editor.
     OpenConfig,
+    /// Edit the current tab's name in its place in the tab row; an empty name gives the tab
+    /// its automatic title back.
+    RenameTab,
+    /// Show the tab bar or hide it, whatever `[window] tab_bar` says, until toggled again.
+    ToggleTabBar,
 }
 
 /// A direction from a pane.
@@ -113,6 +123,17 @@ pub const ACTIONS: &[(&str, Action)] = &[
     ("focus_pane_right", Action::FocusPane(Side::Right)),
     ("focus_pane_up", Action::FocusPane(Side::Up)),
     ("focus_pane_down", Action::FocusPane(Side::Down)),
+    ("focus_pane_1", Action::FocusPaneAt(1)),
+    ("focus_pane_2", Action::FocusPaneAt(2)),
+    ("focus_pane_3", Action::FocusPaneAt(3)),
+    ("focus_pane_4", Action::FocusPaneAt(4)),
+    ("focus_pane_5", Action::FocusPaneAt(5)),
+    ("focus_pane_6", Action::FocusPaneAt(6)),
+    ("focus_pane_7", Action::FocusPaneAt(7)),
+    ("focus_pane_8", Action::FocusPaneAt(8)),
+    ("focus_pane_9", Action::FocusPaneAt(9)),
+    ("focus_pane_next", Action::FocusPaneNext),
+    ("focus_pane_previous", Action::FocusPanePrevious),
     ("resize_pane_left", Action::ResizePane(Side::Left)),
     ("resize_pane_right", Action::ResizePane(Side::Right)),
     ("resize_pane_up", Action::ResizePane(Side::Up)),
@@ -121,6 +142,8 @@ pub const ACTIONS: &[(&str, Action)] = &[
     ("close_pane", Action::ClosePane),
     ("zoom_pane", Action::ZoomPane),
     ("open_config", Action::OpenConfig),
+    ("rename_tab", Action::RenameTab),
+    ("toggle_tab_bar_visibility", Action::ToggleTabBar),
 ];
 
 impl Action {
@@ -356,6 +379,17 @@ const DEFAULTS: &[(&str, Action)] = &[
     ("cmd+alt+right", Action::FocusPane(Side::Right)),
     ("cmd+alt+up", Action::FocusPane(Side::Up)),
     ("cmd+alt+down", Action::FocusPane(Side::Down)),
+    ("cmd+]", Action::FocusPaneNext),
+    ("cmd+[", Action::FocusPanePrevious),
+    ("cmd+alt+1", Action::FocusPaneAt(1)),
+    ("cmd+alt+2", Action::FocusPaneAt(2)),
+    ("cmd+alt+3", Action::FocusPaneAt(3)),
+    ("cmd+alt+4", Action::FocusPaneAt(4)),
+    ("cmd+alt+5", Action::FocusPaneAt(5)),
+    ("cmd+alt+6", Action::FocusPaneAt(6)),
+    ("cmd+alt+7", Action::FocusPaneAt(7)),
+    ("cmd+alt+8", Action::FocusPaneAt(8)),
+    ("cmd+alt+9", Action::FocusPaneAt(9)),
     ("cmd+ctrl+left", Action::ResizePane(Side::Left)),
     ("cmd+ctrl+right", Action::ResizePane(Side::Right)),
     ("cmd+ctrl+up", Action::ResizePane(Side::Up)),
@@ -364,6 +398,8 @@ const DEFAULTS: &[(&str, Action)] = &[
     ("cmd+w", Action::ClosePane),
     ("cmd+shift+enter", Action::ZoomPane),
     ("cmd+,", Action::OpenConfig),
+    ("cmd+shift+i", Action::RenameTab),
+    ("cmd+shift+t", Action::ToggleTabBar),
 ];
 
 #[cfg(not(target_os = "macos"))]
@@ -409,12 +445,25 @@ const DEFAULTS: &[(&str, Action)] = &[
     ("alt+7", Action::SelectTab(7)),
     ("alt+8", Action::SelectTab(8)),
     ("alt+9", Action::SelectTab(9)),
+    ("ctrl+shift+d", Action::SplitRight),
     ("ctrl+shift+o", Action::SplitRight),
     ("ctrl+shift+e", Action::SplitDown),
+    ("ctrl+shift+alt+d", Action::SplitDown),
     ("ctrl+alt+left", Action::FocusPane(Side::Left)),
     ("ctrl+alt+right", Action::FocusPane(Side::Right)),
     ("ctrl+alt+up", Action::FocusPane(Side::Up)),
     ("ctrl+alt+down", Action::FocusPane(Side::Down)),
+    ("ctrl+shift+]", Action::FocusPaneNext),
+    ("ctrl+shift+[", Action::FocusPanePrevious),
+    ("ctrl+shift+1", Action::FocusPaneAt(1)),
+    ("ctrl+shift+2", Action::FocusPaneAt(2)),
+    ("ctrl+shift+3", Action::FocusPaneAt(3)),
+    ("ctrl+shift+4", Action::FocusPaneAt(4)),
+    ("ctrl+shift+5", Action::FocusPaneAt(5)),
+    ("ctrl+shift+6", Action::FocusPaneAt(6)),
+    ("ctrl+shift+7", Action::FocusPaneAt(7)),
+    ("ctrl+shift+8", Action::FocusPaneAt(8)),
+    ("ctrl+shift+9", Action::FocusPaneAt(9)),
     ("ctrl+shift+alt+left", Action::ResizePane(Side::Left)),
     ("ctrl+shift+alt+right", Action::ResizePane(Side::Right)),
     ("ctrl+shift+alt+up", Action::ResizePane(Side::Up)),
@@ -423,6 +472,8 @@ const DEFAULTS: &[(&str, Action)] = &[
     ("ctrl+shift+w", Action::ClosePane),
     ("ctrl+shift+enter", Action::ZoomPane),
     ("ctrl+,", Action::OpenConfig),
+    ("ctrl+shift+alt+i", Action::RenameTab),
+    ("ctrl+shift+alt+t", Action::ToggleTabBar),
 ];
 
 impl Default for Keybindings {

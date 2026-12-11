@@ -51,7 +51,7 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
         .grow(1.0)
         .min_w(0.0);
     if !band.tabs {
-        let title = text(crate::title::label(s.tab().focused(), &s.config.tabs))
+        let title = text(crate::title::tab(s.tab(), &s.config.tabs))
             .font(style)
             .color(quiet)
             .truncate();
@@ -121,13 +121,14 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
                     .fill(color(mark)),
             );
         }
-        title = title.child(
-            text(crate::title::label(tab.focused(), &s.config.tabs))
+        title = title.child(match &tab.rename {
+            Some(field) => crate::rename::field(field, i, style, fg),
+            None => text(crate::title::tab(tab, &s.config.tabs))
                 .font(style)
                 .color(if active { fg } else { quiet })
                 .truncate()
                 .min_w(0.0),
-        );
+        });
         let mut label = row()
             .key(format!("tab-{i}"))
             .h(CONTROL)

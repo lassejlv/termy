@@ -26,6 +26,7 @@ mod mouse;
 mod notify;
 mod pane;
 mod reload;
+mod rename;
 mod scenes;
 mod screen;
 mod scrollbar;

@@ -9,17 +9,23 @@ use std::path::Path;
 use termy_engine::config::{TabTitleSource, TabsConfig};
 
 use crate::pane::Pane;
+use crate::tabs::Tab;
 
 /// Most characters a tab title keeps.
 const MAX_CHARS: usize = 120;
 
-/// What pane `pane`'s tab is called.
-pub fn label(pane: &Pane, tabs: &TabsConfig) -> String {
+/// What tab `tab` is called: the name it was given (`rename_tab`), else its focused pane's
+/// title, in the order `[tabs]` puts them.
+pub fn tab(tab: &Tab, tabs: &TabsConfig) -> String {
+    titled(tab.name.as_deref(), tab.focused(), tabs)
+}
+
+fn titled(name: Option<&str>, pane: &Pane, tabs: &TabsConfig) -> String {
     tabs.title_sources()
         .into_iter()
         .find_map(|source| {
             let title = match source {
-                TabTitleSource::Manual => None,
+                TabTitleSource::Manual => name.map(str::to_owned),
                 TabTitleSource::Explicit => pane.explicit.clone(),
                 TabTitleSource::Shell => shell(pane, tabs),
                 TabTitleSource::Fallback => Some(fallback(tabs).to_owned()),
@@ -78,6 +84,10 @@ mod tests {
     use termy_engine::config::TabTitleMode;
 
     use super::*;
+
+    fn label(pane: &Pane, tabs: &TabsConfig) -> String {
+        titled(None, pane, tabs)
+    }
 
     fn pane(title: &str, running: Option<bool>) -> Pane {
         let config = termy_engine::Config::default();

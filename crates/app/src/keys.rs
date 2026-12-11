@@ -28,17 +28,26 @@ pub fn on_key(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     let alt_screen = s.pane().modes.alt_screen;
-    let field = s.pane().search.is_some() && tx.focused() == Some(crate::searchbar::FIELD);
-    let searching = s.pane().search.is_some();
+    let renaming = tx.focused() == Some(crate::rename::FIELD) && s.tab().rename.is_some();
+    let searching = s.pane().search.is_some() && !renaming;
+    let field = renaming || searching && tx.focused() == Some(crate::searchbar::FIELD);
     let bound = binding(&s.config.keybindings, ev, tx.key_base(), alt_screen)
         .filter(|a| searching || !a.needs_search());
     if let Some(action) = bound {
         if field && !window_level(action) && !action.needs_search() {
-            return field_action(s, ev, action, tx);
+            return field_action(s, ev, action, renaming, tx);
         }
         s.taken.add(tx.physical_key(), &ev.key);
         s.touch(tx);
         s.run(action, tx);
+        return true;
+    }
+    if renaming {
+        if !s.rename_key(ev, tx) {
+            return false;
+        }
+        tx.instant();
+        s.taken.add(tx.physical_key(), &ev.key);
         return true;
     }
     if s.pane().search.is_some() {
@@ -88,16 +97,35 @@ fn window_level(action: Action) -> bool {
     )
 }
 
-/// A chord for the terminal while the find field has the keyboard: select all, copy and paste
-/// act on the field (their platform chords too: \`ctrl+shift+a\` selects the field's text), and
-/// the field gets every other one to handle as text fields do, or not at all.
-fn field_action(s: &mut Term, ev: &RuneKeyEvent, action: Action, tx: &mut Tx) -> bool {
+/// A chord for the terminal while a text field (the tab's name with `renaming`, else the find
+/// panel's) has the keyboard: select all, copy and paste act on the field (their platform chords
+/// too: `ctrl+shift+a` selects the field's text), and the field gets every other one to handle
+/// as text fields do, or not at all.
+fn field_action(
+    s: &mut Term,
+    ev: &RuneKeyEvent,
+    action: Action,
+    renaming: bool,
+    tx: &mut Tx,
+) -> bool {
+    let field = if renaming {
+        s.tab_mut().rename.as_mut()
+    } else {
+        s.pane_mut().search.as_mut().map(|s| &mut s.field)
+    };
+    let Some(field) = field else {
+        return false;
+    };
     match action {
-        Action::SelectAll => s.search_select_all(),
+        Action::SelectAll => {
+            field.anchor = 0;
+            field.focus = field.text.len();
+        }
         Action::Copy => {
-            let text = s.search_selected();
+            let (a, b) = (field.anchor.min(field.focus), field.anchor.max(field.focus));
+            let text = field.text.get(a..b).unwrap_or_default();
             if !text.is_empty() {
-                tx.copy(text);
+                tx.copy(text.to_owned());
             }
         }
         Action::Paste => tx.request_paste(),
@@ -109,7 +137,7 @@ fn field_action(s: &mut Term, ev: &RuneKeyEvent, action: Action, tx: &mut Tx) ->
 }
 
 /// Whether the tabs show their numbers (`[tabs] tab_switch_modifier_hints`): while exactly the
-/// modifiers of the `select_tab_1` chord are held, after a press or release of \`modifier\`.
+/// modifiers of the `select_tab_1` chord are held, after a press or release of `modifier`.
 fn tab_hints(s: &Term, mods: &rune::Mods, modifier: Modifier, pressed: bool) -> bool {
     if !s.config.tabs.tab_switch_modifier_hints {
         return false;

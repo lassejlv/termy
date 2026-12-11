@@ -392,7 +392,7 @@ fn explicit_titles_name_the_tab_and_close_buttons_follow_the_config() {
         s.config.tabs.tab_close_visibility = TabCloseVisibility::Always;
     });
     feed(&mut rt, "\x1b]2;termy:tab:Build\x07");
-    let label = crate::title::label(rt.state.tab().focused(), &rt.state.config.tabs);
+    let label = crate::title::tab(rt.state.tab(), &rt.state.config.tabs);
     assert_eq!(label, "Build");
     assert!(rt.find("close").is_none(), "a lone tab has no close button");
     press(&mut rt, Key::Command('t'), ctrl_shift());
@@ -554,4 +554,102 @@ fn moving_the_keyboard_rebuilds_only_the_panes_whose_look_changes() {
             _ => assert!(rebuilt, "both panes step forward or back"),
         }
     }
+}
+
+#[test]
+fn pane_focus_actions_walk_the_layout_order() {
+    let mut rt = runtime("");
+    press(&mut rt, Key::Command('d'), ctrl_shift());
+    press(&mut rt, Key::Command('d'), ctrl_shift_alt());
+    let order = ids(&rt);
+    assert_eq!(order.len(), 3, "split right, then down");
+    assert_eq!(rt.state.tab().focus, order[2]);
+    press(&mut rt, Key::Command(']'), ctrl_shift());
+    assert_eq!(rt.state.tab().focus, order[0], "the next pane wraps round");
+    press(&mut rt, Key::Command('['), ctrl_shift());
+    assert_eq!(rt.state.tab().focus, order[2]);
+    press(&mut rt, Key::Command('2'), ctrl_shift());
+    assert_eq!(rt.state.tab().focus, order[1]);
+    press(&mut rt, Key::Command('9'), ctrl_shift());
+    assert_eq!(rt.state.tab().focus, order[2], "9 is the last pane");
+}
+
+fn tab_title(rt: &Runtime<Term>) -> String {
+    crate::title::tab(rt.state.tab(), &rt.state.config.tabs)
+}
+
+#[test]
+fn a_tab_is_renamed_in_place_and_escape_or_an_empty_name_undo_it() {
+    let mut rt = runtime("");
+    press(&mut rt, Key::Command('t'), ctrl_shift());
+    let automatic = tab_title(&rt);
+    press(&mut rt, Key::Command('i'), ctrl_shift_alt());
+    assert!(
+        rt.find(crate::rename::FIELD).is_some(),
+        "the title turns into a field"
+    );
+    press(&mut rt, text("Deploy"), Mods::default());
+    assert!(sent(&mut rt).is_empty(), "typing goes to the field");
+    press(&mut rt, Key::Enter, Mods::default());
+    assert!(rt.find(crate::rename::FIELD).is_none());
+    assert_eq!(tab_title(&rt), "Deploy");
+    assert!(rt.state.title.starts_with("Deploy"), "the window title too");
+
+    press(&mut rt, Key::Command('i'), ctrl_shift_alt());
+    press(&mut rt, text("x"), Mods::default());
+    press(&mut rt, Key::Escape, Mods::default());
+    assert_eq!(tab_title(&rt), "Deploy", "escape drops the edit");
+
+    press(&mut rt, Key::Command('i'), ctrl_shift_alt());
+    press(&mut rt, Key::Command('a'), ctrl_shift());
+    press(&mut rt, Key::Backspace, Mods::default());
+    press(&mut rt, Key::Enter, Mods::default());
+    assert_eq!(rt.state.tab().name, None);
+    assert_eq!(
+        tab_title(&rt),
+        automatic,
+        "an empty name gives the title back"
+    );
+}
+
+#[test]
+fn a_double_click_on_a_tab_renames_it_and_a_click_away_keeps_the_name() {
+    let mut rt = runtime("");
+    three_tabs(&mut rt);
+    let (x, y) = rt.find("tab-1").expect("tab 1");
+    for _ in 0..2 {
+        rt.pointer_down(x, y);
+        rt.frame(0.02);
+        rt.pointer_up(x, y);
+        rt.frame(0.02);
+    }
+    assert_eq!(rt.state.active, 1);
+    assert!(
+        rt.state.tabs[1].rename.is_some(),
+        "the double click starts a name"
+    );
+    press(&mut rt, text("Logs"), Mods::default());
+    let pane = rt.state.tab().focused().rect;
+    rt.pointer_down(pane[0] + 40.0, pane[1] + 40.0);
+    rt.frame(FRAME);
+    rt.pointer_up(pane[0] + 40.0, pane[1] + 40.0);
+    rt.frame(FRAME);
+    assert!(rt.state.tabs[1].rename.is_none());
+    assert_eq!(rt.state.tabs[1].name.as_deref(), Some("Logs"));
+}
+
+#[test]
+fn the_tab_bar_toggles_over_the_config_until_it_changes() {
+    let mut rt = runtime("");
+    assert!(rt.find("tab-0").is_none(), "one tab: no tab bar");
+    press(&mut rt, Key::Command('t'), ctrl_shift_alt());
+    assert!(rt.find("tab-0").is_some());
+    press(&mut rt, Key::Command('t'), ctrl_shift());
+    press(&mut rt, Key::Command('t'), ctrl_shift_alt());
+    assert!(rt.find("tab-0").is_none(), "hidden with two tabs too");
+    let mut config = rt.state.config.clone();
+    config.window.tab_bar = termy_engine::config::TabBar::Always;
+    rt.update(move |s, tx| s.apply_config(config, tx.scale()));
+    rt.frame(FRAME);
+    assert!(rt.find("tab-0").is_some(), "a new tab_bar setting wins");
 }

@@ -59,17 +59,22 @@ impl Band {
     }
 }
 
+/// Whether the band shows the tabs with `tabs` open under `mode`.
+pub fn shows_tabs(mode: TabBar, tabs: usize) -> bool {
+    match mode {
+        TabBar::Always => true,
+        TabBar::Never => false,
+        TabBar::Auto => tabs > 1,
+    }
+}
+
 /// The band for `tabs` open tabs under `mode` in `frame`. `"auto"` shows the tabs with two or
 /// more, `"always"` with one too, `"never"` not at all. Where the window draws its own
 /// titlebar the band is always there for the window's controls: without tabs it carries the
 /// window's title. In full screen, and under a server-drawn frame, it is a tab bar alone.
 pub fn band(mode: TabBar, tabs: usize, frame: Frame) -> Band {
     let titlebar = frame.own_titlebar && !frame.full_screen;
-    let shows_tabs = match mode {
-        TabBar::Always => true,
-        TabBar::Never => false,
-        TabBar::Auto => tabs > 1,
-    };
+    let shows_tabs = shows_tabs(mode, tabs);
     Band {
         top: frame.top,
         height: if titlebar || shows_tabs { BAND } else { 0.0 },

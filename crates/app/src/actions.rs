@@ -68,11 +68,19 @@ impl Term {
             Action::SplitRight => self.split(Axis::Row),
             Action::SplitDown => self.split(Axis::Column),
             Action::FocusPane(side) => self.focus_side(side),
+            Action::FocusPaneAt(place) => self.focus_pane_at(place),
+            Action::FocusPaneNext => self.step_pane(1),
+            Action::FocusPanePrevious => self.step_pane(-1),
             Action::ResizePane(side) => self.resize_pane(side),
             Action::EqualizePanes => self.equalize(),
             Action::ClosePane => self.close_pane(self.tab().focus, tx),
             Action::ZoomPane => self.toggle_zoom(),
             Action::OpenConfig => self.open_config(tx),
+            Action::RenameTab => self.begin_rename(self.active),
+            Action::ToggleTabBar => {
+                let shown = crate::chrome::shows_tabs(self.tab_bar(), self.tabs.len());
+                self.tab_bar_shown = Some(!shown);
+            }
         }
         if !self.closed {
             self.update_title(tx);

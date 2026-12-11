@@ -40,7 +40,7 @@ pub fn quiet(s: &Term) -> f32 {
 }
 
 pub fn view(s: &Term, cx: &mut Cx<Term>) -> El {
-    let band = chrome::band(s.config.window.tab_bar, s.tabs.len(), frame(cx));
+    let band = chrome::band(s.tab_bar(), s.tabs.len(), frame(cx));
     let bg = color(s.tab().focused().screen.window_bg);
     let blur = backdrop::blur(&s.config.window, cx);
     let alpha = backdrop::alpha(blur, s.config.window.opacity);

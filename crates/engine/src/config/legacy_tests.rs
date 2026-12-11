@@ -217,6 +217,29 @@ fn old_triggers_become_chords() {
 }
 
 #[test]
+fn old_pane_tab_and_find_actions_keep_their_binds() {
+    for action in [
+        "focus_pane_next",
+        "focus_pane_previous",
+        "focus_pane_3",
+        "rename_tab",
+        "toggle_tab_bar_visibility",
+        "select_all",
+        "search_next",
+        "toggle_search_regex",
+        "close_search",
+    ] {
+        let toml = migrate(&format!("keybind = ctrl-shift-y={action}\n"), "config.txt");
+        assert!(
+            toml.contains(&format!("\"ctrl+shift+y\" = \"{action}\"")),
+            "{action}:\n{toml}"
+        );
+        let (_, warnings) = Config::from_toml_str(&toml).expect("parses");
+        assert!(warnings.is_empty(), "{action}: {warnings:?}");
+    }
+}
+
+#[test]
 fn migrate_file_writes_once_and_keeps_the_old_file() {
     let dir = std::env::temp_dir().join(format!("termy-migrate-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
