@@ -77,18 +77,22 @@ fn the_cursor_stays_in_the_left_half() {
 }
 
 #[test]
-fn changing_width_blanks_the_right_half() {
+fn a_double_row_hides_its_right_half_until_it_is_single_again() {
     let mut t = run(10, 2, "abcdefghij\x1b#6");
     assert_eq!(t.text(), "abcde");
+    assert_eq!(t.viewport_row(0).cells().len(), 5);
     assert_eq!(
         pos(&t),
         (4, 0),
         "the pending wrap at the last column is gone"
     );
-    t.feed(b"\x1b#3");
-    assert_eq!(t.text(), "abcde", "double to double keeps the text");
+    t.feed(b"\x1b#3\x1b[1;2HX");
+    assert_eq!(t.text(), "aXcde", "double to double keeps the text");
     t.feed(b"\x1b#5\x1b[1;7Hz");
-    assert_eq!(t.text(), "abcde z");
+    assert_eq!(t.text(), "aXcdefzhij");
+    // A wide character across the middle goes.
+    let t = run(10, 1, "abcd\u{4e2d}xyz\x1b#6\x1b#5");
+    assert_eq!(t.text(), "abcd  xyz");
 }
 
 #[test]

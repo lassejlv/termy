@@ -1,24 +1,25 @@
 //! Double-width and double-height lines (DECDWL, DECDHL, DECSWL): a row
 //! attribute renderers scale by. On a double row, printing and the cursor
-//! use only its first `cols / 2` columns.
+//! use only its first `cols / 2` columns; the cells past them are hidden
+//! (`RowView`), not lost, and show again when the row is single (unlike a
+//! VT100; vttest's bug L).
 
 use super::Terminal;
-use crate::cell::Cell;
 use crate::grid::LineSize;
 
 impl Terminal {
-    /// ESC # 3/4/5/6 on the cursor row. A change between single and double
-    /// width blanks the right half, which goes off screen, as on a VT100.
+    /// ESC # 3/4/5/6 on the cursor row. A wide character across the middle
+    /// of a row made double is cleared.
     pub(super) fn set_line_size(&mut self, size: LineSize) {
         let y = self.cursor.y;
         let old = self.grid.row(y).line_size();
         if old == size {
             return;
         }
-        let (cols, half) = (self.cols() as usize, self.half_width() as usize);
+        let half = self.half_width() as usize;
         let mut row = self.grid.row_mut(y);
-        if old.is_double() != size.is_double() {
-            row.erase(half, cols, Cell::BLANK);
+        if !old.is_double() {
+            row.split_wide(half);
         }
         row.set_line_size(size);
         self.mark_row(y);

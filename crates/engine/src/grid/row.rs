@@ -79,7 +79,8 @@ impl ShellMarks {
     }
 }
 
-/// Read-only view of one row.
+/// Read-only view of one row. A double row shows its first `cols / 2` cells;
+/// the ones past them stay stored and come back when it is single again.
 #[derive(Clone, Copy, Debug)]
 pub struct RowView<'a> {
     cells: &'a [Cell],
@@ -89,9 +90,18 @@ pub struct RowView<'a> {
 
 impl<'a> RowView<'a> {
     pub(crate) fn new(cells: &'a [Cell], meta: RowMeta) -> Self {
+        let cols = cells.len() as u16;
+        let mut len = meta.len;
+        if meta.size.is_double() {
+            len = len.min((cols / 2).max(1));
+            // A wide character across the middle (after a resize) is hidden whole.
+            if len < meta.len && cells[len as usize - 1].flags().contains(CellFlags::WIDE) {
+                len -= 1;
+            }
+        }
         RowView {
-            cells: &cells[..meta.len as usize],
-            cols: cells.len() as u16,
+            cells: &cells[..len as usize],
+            cols,
             meta,
         }
     }
