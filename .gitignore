@@ -1,5 +1,6 @@
 /target
 /out
 *.png
+!/packaging/icons/hicolor/*/apps/termy.png
 !/assets/**/*.png
 /crates/engine/tests/data/ucd/
