@@ -154,7 +154,7 @@ impl Terminal {
     pub fn title(&self) -> &str;
     pub fn is_alt_screen(&self) -> bool;
     pub fn reverse_video(&self) -> bool;                  // DECSCNM: draw the whole screen inverted
-    pub fn synchronized_output(&self) -> bool;            // mode 2026: hold the previous frame
+    pub fn synchronized_output(&self) -> bool;            // mode 2026: an update is held in the engine; the screen shows the frame before it
     // Rendering
     pub fn viewport_row(&self, y: u16) -> RowView<'_>;   // honours display scroll offset; panics for y >= rows
     pub fn try_viewport_row(&self, y: u16) -> Option<RowView<'_>>; // None for y >= rows
@@ -200,6 +200,44 @@ OSC 52 (`terminal/clipboard.rs`): writes become `Event::ClipboardStore` unless `
 
 Shell integration: OSC 133 A/B/C/D set flag bits on the cursor row (the exit status of D lives in the row's metadata too: 6 bytes per row with the line size); marks move with their rows through scrolling and reflow, and a plain erase of whole rows (ED) drops them. `last_command` reads the newest OUTPUT mark: output runs to the DONE row (included when D came mid-line), or through the cursor row while the command runs. OSC 9 (except ConEmu's numbered OSC 9 commands) and OSC 777;notify become `Event::Notification`, title and body capped at 4 KiB.
 
+Protocols beyond the grid (docs/PROTOCOLS.md has every sequence's status). Each lives in a `terminal/` module of its own and reaches the embedder as an `Event` or a query, never as something the engine does to the window, the clipboard or the file system; every buffer and table is bounded. Where a sequence can be abused (title reports typed back into the shell, user-defined keys, font changes, log files) `SecurityPolicy` (`[security]`, `set_security_policy`) decides, with the safe default.
+
+```rust
+impl Terminal {
+    pub fn program_status(&self) -> &ProgramStatus;        // OSC 7501 records (status.rs); OSC 21337 maps onto the root record (session_status.rs)
+    pub fn program_exited(&mut self);
+    pub fn progress(&self) -> Progress;                    // OSC 9;4 (progress.rs)
+    pub fn pointer_shape(&self) -> Option<PointerShape>;   // OSC 22 (pointer.rs)
+    pub fn notification_activated(&mut self, id: &str, button: Option<u16>); // OSC 99 (notify.rs)
+    pub fn notification_closed(&mut self, id: &str, untracked: bool);
+    pub fn answer_notifications_alive(&mut self, query_id: &str, alive: &[&str]);
+    pub fn set_window_state(&mut self, state: WindowState); // XTWINOPS reports; ops arrive as Event::WindowOp (window.rs)
+    pub fn icon_name(&self) -> &str;
+    pub fn color_scheme(&self) -> ColorScheme; pub fn set_color_scheme(&mut self, scheme: ColorScheme); // CSI ? 996 n, mode 2031
+    pub fn security_policy(&self) -> SecurityPolicy; pub fn set_security_policy(&mut self, policy: SecurityPolicy);
+    pub fn badge(&self) -> &str; pub fn user_var(&self, name: &str) -> Option<&str>; // OSC 1337 subset (iterm.rs)
+    pub fn tab_color(&self) -> Option<Rgb>;                // iTerm2 OSC 6
+    pub fn set_font(&mut self, family: &str, size: f32);   // what OSC 50 queries report (host.rs: OSC 50, 46, 176)
+    pub fn contexts(&self) -> &[Context];                  // OSC 3008 (context.rs)
+    pub fn at_prompt(&self) -> bool; pub fn command_line(&self) -> Option<&str>; // OSC 133 (prompt.rs)
+    pub fn take_clipboard_write(&mut self) -> Option<ClipboardWrite>; // OSC 5522 (kitty_clipboard.rs)
+    pub fn pending_clipboard_mime_read(&self) -> Option<&ClipboardMimeRead>;
+    pub fn answer_clipboard_types(&mut self, types: &[&str]) -> bool;
+    pub fn answer_clipboard_data(&mut self, items: &[(&str, &[u8])]) -> bool;
+    pub fn refuse_clipboard_mime_read(&mut self, error: ClipboardError) -> bool;
+    pub fn paste_event(&mut self, location: ClipboardLocation, types: &[&str]) -> bool; // mode 5522
+    pub fn mouse_highlight(&mut self, ev: &MouseEvent) -> bool; // mode 1001 (highlight.rs)
+    pub fn mouse_highlight_range(&self) -> Option<((u16, u16), (u16, u16))>;
+    pub fn locator_event(&mut self, ev: &MouseEvent) -> bool;   // DEC locator (locator.rs)
+    pub fn encode_key(&self, ev: &KeyEvent<'_>, out: &mut Vec<u8>); // input::encode_key plus DECUDK (udk.rs)
+    pub fn sync_deadline(&self) -> Option<Instant>;        // mode 2026 held in the engine (sync.rs)
+    pub fn commit_sync_if_due(&mut self, now: Instant) -> bool; pub fn flush_sync(&mut self) -> bool;
+    pub fn pointer_mode(&self) -> PointerMode; pub fn bell_volume(&self) -> u8; // XTSMPOINTER, DECSWBV (vt.rs)
+}
+```
+
+The rest is state and replies with no API: `colors.rs` (OSC 4/5/6/10-19/21/104-119, the color stack), `rect.rs` (DECCRA/DECFRA/DECERA/DECSERA/DECCARA/DECRARA, DECRQCRA, DECIC/DECDC/DECBI/DECFI), `presentation.rs` (DECRQPSR/DECRSPS, DECST8C, XTSAVE/XTRESTORE), `sgr_stack.rs` (XTPUSHSGR/XTPOPSGR/XTREPORTSGR), `vt.rs` (title modes, DECAC, DECSNLS, DECRQDE, DECRQUPSS, XTQFMTKEYS, OSC 60-62), `text_size.rs` (OSC 66 widths), `regis.rs` with `crate::regis` (ReGIS: lexer, raster, style, text, font; drawn on an 800 x 480 index bitmap placed through the image store). The parser's 8-bit path recognizes C1 controls while UTF-8 is off (`[terminal] utf8 = false`, `Terminal::set_utf8`), xterm's rule; the UTF-8 path is untouched.
+
 Damage marks viewport rows touched by output; the renderer also redraws the rows its previous cursor and the current cursor are on. `rows()` lists every viewport row that differs from the last frame, moved rows included, so redrawing those is always correct. Scrolls also leave a hint: `scroll() -> Option<Scroll { top, bottom, delta }>` says viewport rows `top..=bottom` moved up by `delta` (down when negative) since the last `clear_damage`, and `redraw_rows()` lists the rows to draw after moving those pixels (changed rows plus the rows the move exposed). Consecutive scrolls of one region accumulate into one hint; scrolls of different regions, or moves that expose the whole region, drop the hint (the moved rows are then in `redraw_rows`, and a whole-viewport one sets `is_all`). Output scrolls give hints while the viewport is at the bottom (display offset 0) and the scroll region spans the full width; scrolling the viewport through history gives one too.
 
 Coverage target: everything `vttest` main menus 1–2, 5–8 exercise; xterm SGR incl. 256/truecolor and colon forms; DECSTBM/DECSLRM; insert/delete line/char; erase variants; tab stops; DECSC/DECRC; alt screen 47/1047/1049; origin mode; autowrap with pending-wrap; charsets (DEC special graphics); bracketed paste 2004; mouse modes 1000/1002/1003/1006; focus 1004; synchronized output 2026; cursor style DECSCUSR; OSC 0/2 title, 4/10/11/12/104 colors, 7 cwd, 8 hyperlinks, 9 and 777 notifications, 52 clipboard, 133 shell marks; DA1/DA2/DSR/DECRQM replies; kitty keyboard protocol flags (CSI > u, < u, = u, ? u).
@@ -211,7 +249,7 @@ TUI fidelity: 18 programs (Claude Code, Codex, opencode, an Ink and a Textual ap
 - A wrap pending in the last column ends on EL, EL1, ICH, DCH, ECH, ED, IND, LF and RI (the next character prints in the last column of the new row); it survives DECSC/DECRC, TAB and SU/SD. A resize that moves the waiting cursor, live or saved, off the last column puts it on the next cell.
 - Erasing or overwriting either half of a wide character blanks all of it.
 - 47 and 1047 switch screens like 1049, without its cursor save. IL, DL, ED, EL, ECH, ICH, DCH, SU and SD fill with the current background.
-- Tab stops keep their custom stops across a resize; columns a resize adds get the default stop every 8. Synchronized output (2026) never holds bytes back, it only tells the renderer to hold the frame.
+- Tab stops keep their custom stops across a resize; columns a resize adds get the default stop every 8. Synchronized output (2026) is held in the engine: the program's bytes wait unparsed (2 MiB, 150 ms) and apply at once, so a renderer sees the frame before or after an update, never half of it.
 - Reflow counts spaces the program wrote as text (glow pads its lines), never splits a wide character, and pulls lines back from scrollback when the screen grows (ghostty, alacritty; kitty and libvterm leave blank rows). The alternate screen is cut, never rewrapped (xterm, ghostty, alacritty; kitty and libvterm rewrap it). ED 2 doesn't push the screen into scrollback (xterm, ghostty; alacritty does).
 
 ### image
@@ -512,8 +550,13 @@ C ABI over the engine in the spirit of libghostty: a native front end (Swift/App
 | `bidi` | `termy_terminal_visual_row` (visual→logical columns, per-cell RTL and mirrored flags), `termy_bidi_mirror` |
 | `detect` | `termy_detect_at` (a cell's link, its target and path candidates as NUL-terminated strings in one buffer), `termy_detect_viewport` (spans only), `termy_terminal_cwd` |
 | `search` | `termy_query_t` (`termy_search_query_new`: text or regex, sensitive/insensitive/smart, parse errors with a byte position), `termy_search_next` (forward/backward from a point), `termy_search_all` into a caller buffer, `termy_terminal_lines` |
-| `palette` | `termy_rgb_t`, `termy_palette_t` get/set |
-| `input` | `termy_encode_key/mouse/paste/focus/clipboard_reply` |
+| `palette` | `termy_rgb_t`, `termy_palette_t` get/set, `termy_terminal_color` (OSC 5/17/19/21 colors), `termy_terminal_special_color_modes` (OSC 6/106), `termy_terminal_tab_color` (iTerm2 OSC 6) |
+| `input` | `termy_encode_key/mouse/paste/focus/clipboard_reply`, `termy_terminal_encode_key` (DECUDK), `termy_terminal_mouse_highlight(_range)` (1001), `termy_terminal_locator_event` (DEC locator) |
+| `status` | OSC 7501 records (`termy_terminal_status_count/record`, `program_exited`), OSC 9;4 `progress`, OSC 22 `pointer_shape`, XTSMPOINTER `pointer_hide`, DECSWBV `bell_volume` |
+| `notify` | OSC 99: `termy_terminal_event_notification` (`termy_desktop_notification_t`), `notification_activated` / `notification_closed`, `answer_notifications_alive` |
+| `shell` | OSC 133 line marks, prompt jumps, `last_command`; OSC 1337 `badge`, `user_var`; OSC 3008 `termy_terminal_context(_count)` |
+| `window` | XTWINOPS `termy_terminal_event_window_op`, `set_window_state`, `icon_name`, `[security]` policy get/set, OSC 50 `event_font` / `set_font`, `set_utf8`, mode 2026 `sync_deadline_ms` / `commit_sync_if_due` |
+| `kitty_clipboard` | OSC 5522 writes, MIME reads and their answers, mode 5522 `termy_terminal_paste_event` |
 | `config` | `termy_config_t`: default/load/load_file/parse, warnings, accessors |
 | `session` | `termy_session_t` (Unix): new with wake callback, `with_terminal`, write, resize, liveness, exit status |
 
