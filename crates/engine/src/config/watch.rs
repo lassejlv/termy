@@ -91,7 +91,7 @@ fn run(
 #[cfg(target_os = "linux")]
 mod sys {
     use super::Wake;
-    use std::ffi::{CString, OsStr, c_char, c_int, c_ulong};
+    use std::ffi::{CString, OsStr, c_char, c_int};
     use std::fs::File;
     use std::io::{self, PipeReader, Read};
     use std::os::fd::{AsRawFd, FromRawFd};
@@ -99,14 +99,8 @@ mod sys {
     use std::path::Path;
     use std::time::Duration;
 
-    #[repr(C)]
-    struct PollFd {
-        fd: c_int,
-        events: i16,
-        revents: i16,
-    }
+    use crate::pty::unix_sys::{POLLIN, PollFd, poll};
 
-    const POLLIN: i16 = 0x1;
     const IN_CLOEXEC: c_int = 0o2000000;
     const IN_MODIFY: u32 = 0x2;
     const IN_ATTRIB: u32 = 0x4;
@@ -123,7 +117,6 @@ mod sys {
     unsafe extern "C" {
         fn inotify_init1(flags: c_int) -> c_int;
         fn inotify_add_watch(fd: c_int, path: *const c_char, mask: u32) -> c_int;
-        fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
     }
 
     pub struct Watcher {
@@ -225,7 +218,7 @@ mod sys {
 #[cfg(target_os = "macos")]
 mod sys {
     use super::Wake;
-    use std::ffi::{CString, OsStr, c_char, c_int, c_void};
+    use std::ffi::{CString, OsStr, c_int, c_void};
     use std::fs::File;
     use std::io::{self, PipeReader, Read};
     use std::os::fd::{AsRawFd, FromRawFd};
@@ -233,16 +226,7 @@ mod sys {
     use std::path::Path;
     use std::time::Duration;
 
-    /// `struct kevent` (sys/event.h).
-    #[repr(C)]
-    struct Kevent {
-        ident: usize,
-        filter: i16,
-        flags: u16,
-        fflags: u32,
-        data: isize,
-        udata: *mut c_void,
-    }
+    use crate::pty::unix_sys::{Kevent, O_CLOEXEC, kevent, kqueue, open};
 
     #[repr(C)]
     struct Timespec {
@@ -260,20 +244,6 @@ mod sys {
     const NOTE_ATTRIB: u32 = 0x8;
     const NOTE_RENAME: u32 = 0x20;
     const O_EVTONLY: c_int = 0x8000;
-    const O_CLOEXEC: c_int = 0x1000000;
-
-    unsafe extern "C" {
-        fn kqueue() -> c_int;
-        fn kevent(
-            kq: c_int,
-            changelist: *const Kevent,
-            nchanges: c_int,
-            eventlist: *mut Kevent,
-            nevents: c_int,
-            timeout: *const c_void,
-        ) -> c_int;
-        fn open(path: *const c_char, flags: c_int, ...) -> c_int;
-    }
 
     pub struct Watcher {
         kq: File,

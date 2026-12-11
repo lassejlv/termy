@@ -1,13 +1,8 @@
-//! Raw libc declarations for the pty module. The C library is already linked by std;
-//! only the symbols and constants we use are declared, per OS.
+//! Raw libc declarations for the pty, session and config watch modules. The C library is
+//! already linked by std; only the symbols and constants we use are declared, per OS.
 
 use std::ffi::{c_char, c_int, c_ulong};
 use std::io;
-
-#[cfg(not(unix))]
-compile_error!(
-    "termy-engine's pty supports Linux and macOS; Windows (ConPTY) is not implemented yet"
-);
 
 #[repr(C)]
 pub struct Winsize {
