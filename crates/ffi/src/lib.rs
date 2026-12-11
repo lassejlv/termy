@@ -7,6 +7,7 @@ mod config;
 mod input;
 mod palette;
 mod render;
+mod selection;
 mod session;
 mod terminal;
 
@@ -17,6 +18,7 @@ pub use config::*;
 pub use input::*;
 pub use palette::*;
 pub use render::*;
+pub use selection::*;
 pub use session::*;
 pub use terminal::*;
 

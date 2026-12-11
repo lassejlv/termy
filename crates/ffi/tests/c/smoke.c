@@ -224,9 +224,55 @@ static int test_session(void) {
   return 0;
 }
 
+static int test_selection(void) {
+  termy_terminal_t *t = termy_terminal_new(10, 3, 100);
+  CHECK(t != NULL);
+  FEED(t, "say hello wonderful\r\n\xe6\xbc\xa2\xe5\xad\x97 x,y");
+  /* Row 0 "say hello " wraps onto row 1 "wonderful"; row 2 holds two wide characters. */
+  uint64_t top = termy_terminal_viewport_line(t, 0);
+  CHECK(termy_selection_mode(t) == TERMY_SELECTION_NONE);
+  CHECK(termy_selection_start(t, top, 4, TERMY_SELECTION_WORD) == TERMY_OK);
+  CHECK(termy_selection_mode(t) == TERMY_SELECTION_WORD);
+  uint8_t text[64];
+  size_t len;
+  CHECK(termy_selection_text(t, text, sizeof text, &len) == TERMY_OK);
+  CHECK(bytes_eq(text, len, "hello"));
+  CHECK(termy_selection_start(t, top + 1, 2, TERMY_SELECTION_LINE) == TERMY_OK);
+  CHECK(termy_selection_text(t, text, sizeof text, &len) == TERMY_OK);
+  CHECK(bytes_eq(text, len, "say hello wonderful"));
+  CHECK(termy_selection_text(t, text, 3, &len) == TERMY_ERR_BUFFER_TOO_SMALL && len == 19);
+
+  CHECK(termy_selection_start(t, top + 1, 6, TERMY_SELECTION_SIMPLE) == TERMY_OK);
+  termy_point_t a, b;
+  CHECK(termy_selection_range(t, &a, &b) == TERMY_ERR_NOT_FOUND);
+  CHECK(termy_selection_update(t, top + 2, 1) == TERMY_OK);
+  CHECK(termy_selection_range(t, &a, &b) == TERMY_OK);
+  CHECK(a.line == top + 1 && a.col == 6 && b.line == top + 2 && b.col == 1);
+  CHECK(termy_selection_contains(t, top + 2, 0) && !termy_selection_contains(t, top + 2, 2));
+  CHECK(termy_selection_text(t, text, sizeof text, &len) == TERMY_OK);
+  CHECK(bytes_eq(text, len, "ful\n\xe6\xbc\xa2"));
+
+  CHECK(termy_selection_set_word_separators(t, ",", 1) == TERMY_OK);
+  CHECK(termy_selection_start(t, top + 2, 5, TERMY_SELECTION_WORD) == TERMY_OK);
+  CHECK(termy_selection_text(t, text, sizeof text, &len) == TERMY_OK);
+  CHECK(bytes_eq(text, len, "x"));
+  CHECK(termy_selection_start(t, top, 0, TERMY_SELECTION_BLOCK) == TERMY_OK);
+  CHECK(termy_selection_update(t, top + 1, 2) == TERMY_OK);
+  CHECK(termy_selection_text(t, text, sizeof text, &len) == TERMY_OK);
+  CHECK(bytes_eq(text, len, "say\nwon"));
+  CHECK(termy_selection_start(t, top, 0, 99) == TERMY_ERR_INVALID);
+
+  CHECK(termy_selection_clear(t) == TERMY_OK);
+  CHECK(termy_selection_mode(t) == TERMY_SELECTION_NONE);
+  CHECK(termy_selection_text(t, text, sizeof text, &len) == TERMY_OK && len == 0);
+  termy_terminal_free(t);
+  return 0;
+}
+
 int main(void) {
   if (termy_abi_version() != TERMY_ABI_VERSION) return 1;
-  if (test_terminal() || test_input() || test_config() || test_session()) return 1;
+  if (test_terminal() || test_input() || test_config() || test_session() || test_selection())
+    return 1;
   printf("smoke: ok\n");
   return 0;
 }

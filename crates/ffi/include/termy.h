@@ -200,7 +200,7 @@ termy_result_t termy_config_theme(const termy_config_t *config, termy_theme_t *o
  * history kept (0 for none). */
 termy_terminal_t *termy_terminal_new(uint16_t cols, uint16_t rows, size_t scrollback);
 
-/* A new terminal with the config's scrollback, cursor and theme (config may be NULL for the
+/* A new terminal with the config's scrollback, cursor, theme and word separators (config may be NULL for the
  * defaults; it is not retained). NULL when cols or rows is 0. */
 termy_terminal_t *termy_terminal_new_with_config(const termy_config_t *config, uint16_t cols,
                                                  uint16_t rows);
@@ -436,6 +436,63 @@ termy_result_t termy_terminal_palette(const termy_terminal_t *terminal, termy_pa
  * it. Marks everything damaged. */
 termy_result_t termy_terminal_set_palette(termy_terminal_t *terminal,
                                           const termy_palette_t *palette);
+
+/* ------------------------------------------------------------------------------------------
+ * Selection
+ *
+ * One selection per terminal, kept in absolute line numbers: line numbers count every line
+ * the screen has had, so a selection stays on its text while the view scrolls and while a
+ * full scrollback drops its oldest lines. Map a viewport row to its line with
+ * termy_terminal_viewport_line. The terminal ends the selection when its first line leaves
+ * the scrollback, when the screen switches (alternate screen), on RIS, and when a resize
+ * changes the width (reflow renumbers lines); a height change keeps it. Clearing it when
+ * output overwrites it is the caller's choice. Typical use: termy_selection_start on press
+ * (SIMPLE for a click, WORD for a double click, LINE for a triple click, BLOCK for Alt+drag),
+ * termy_selection_update on drag, termy_selection_contains per cell to draw it, and
+ * termy_selection_text to copy.
+ * ---------------------------------------------------------------------------------------- */
+
+typedef uint32_t termy_selection_mode_t;
+#define TERMY_SELECTION_NONE 0   /* termy_selection_mode: nothing is selected */
+#define TERMY_SELECTION_SIMPLE 1 /* cell to cell; a wide character is taken whole */
+#define TERMY_SELECTION_WORD 2   /* whole words at both ends, across soft wraps */
+#define TERMY_SELECTION_LINE 3   /* whole logical lines (soft-wrapped rows together) */
+#define TERMY_SELECTION_BLOCK 4  /* a rectangle: the same columns on every line */
+
+typedef struct termy_point_t {
+  uint64_t line; /* absolute line number */
+  uint16_t col;
+} termy_point_t;
+
+/* The absolute line number of viewport row y; 0 on NULL or a row out of range. */
+uint64_t termy_terminal_viewport_line(const termy_terminal_t *terminal, uint16_t y);
+
+/* Starts a selection at line, col (the column is clamped to the screen), replacing any.
+ * WORD and LINE cover the word or line at once; SIMPLE and BLOCK cover nothing until
+ * updated past the start. TERMY_ERR_INVALID for TERMY_SELECTION_NONE or an unknown mode. */
+termy_result_t termy_selection_start(termy_terminal_t *terminal, uint64_t line, uint16_t col,
+                                     termy_selection_mode_t mode);
+/* Extends the selection from its start to line, col. Does nothing without a selection. */
+termy_result_t termy_selection_update(termy_terminal_t *terminal, uint64_t line, uint16_t col);
+termy_result_t termy_selection_clear(termy_terminal_t *terminal);
+/* The selection's mode; TERMY_SELECTION_NONE when there is none. */
+termy_selection_mode_t termy_selection_mode(const termy_terminal_t *terminal);
+/* First and last selected cells, inclusive (a block's top-left and bottom-right corners).
+ * TERMY_ERR_NOT_FOUND while nothing is selected or the selection covers no cell yet. */
+termy_result_t termy_selection_range(const termy_terminal_t *terminal, termy_point_t *start,
+                                     termy_point_t *end);
+/* Whether the cell at line, col is selected. Constant time. */
+bool termy_selection_contains(const termy_terminal_t *terminal, uint64_t line, uint16_t col);
+/* The selected text as UTF-8: wide characters and grapheme clusters whole, soft-wrapped rows
+ * joined, other lines ending in '\n' without their trailing blanks, a block's columns per
+ * line. *len gets the full length; TERMY_ERR_BUFFER_TOO_SMALL when it exceeds cap. Empty
+ * without a selection. Allocates. */
+termy_result_t termy_selection_text(const termy_terminal_t *terminal, uint8_t *buf, size_t cap,
+                                    size_t *len);
+/* The characters besides whitespace that end a word for WORD selection (UTF-8, len bytes);
+ * the default is the config's [selection] word_separators. Kept across RIS. */
+termy_result_t termy_selection_set_word_separators(termy_terminal_t *terminal,
+                                                   const char *separators, size_t len);
 
 /* ------------------------------------------------------------------------------------------
  * Input encoding
