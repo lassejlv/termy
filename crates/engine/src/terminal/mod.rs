@@ -35,7 +35,7 @@ use crate::parser::{Params, Parser, Perform};
 use crate::style::{Color, Style, StyleId};
 use charset::Charsets;
 use cluster::{Cluster, ClusterCache};
-use cursor::{Cursor, SavedCursor};
+use cursor::{Cursor, PenId, SavedCursor};
 use dcs::Dcs;
 use kitty::KittyFlags;
 use modes::Modes;
@@ -442,7 +442,7 @@ impl Terminal {
     /// Style id of the current pen, interned on first use after a change.
     #[inline]
     fn pen_style(&mut self) -> StyleId {
-        match self.cursor.pen.id {
+        match self.cursor.pen.id.get() {
             Some(id) => id,
             None => {
                 let key = StyleKey {
@@ -450,7 +450,7 @@ impl Terminal {
                     link: self.cursor.pen.link,
                 };
                 let id = self.intern_style(key);
-                self.cursor.pen.id = Some(id);
+                self.cursor.pen.id = PenId::new(id);
                 id
             }
         }

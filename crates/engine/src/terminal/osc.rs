@@ -1,5 +1,6 @@
 //! Operating system commands: title, colors, working directory, hyperlinks, clipboard.
 
+use super::cursor::PenId;
 use super::palette::{Rgb, parse_color};
 use super::{Terminal, base64};
 use crate::terminal::event::Event;
@@ -213,7 +214,7 @@ impl Terminal {
         };
         if link != self.cursor.pen.link {
             self.cursor.pen.link = link;
-            self.cursor.pen.id = None;
+            self.cursor.pen.id = PenId::NONE;
         }
     }
 

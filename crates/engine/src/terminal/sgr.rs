@@ -3,6 +3,7 @@
 use std::fmt::Write;
 
 use super::Terminal;
+use super::cursor::PenId;
 use crate::parser::{Params, ParamsIter};
 use crate::style::{Attrs, Color, Style, StyleId, Underline};
 
@@ -23,13 +24,17 @@ impl Default for SgrCache {
 }
 
 impl SgrCache {
-    /// Cache key, when the pen has an id and the parameters fit; bit 127 marks it valid.
-    fn key(before: Option<StyleId>, params: &Params) -> Option<u128> {
-        Some(params.packed()? | (before?.0 as u128) << 105 | 1 << 127)
+    /// Cache key, when the parameters fit; bit 127 marks it valid.
+    fn key(before: StyleId, params: &Params) -> Option<u128> {
+        Some(params.packed()? | (before.0 as u128) << 105 | 1 << 127)
     }
 
+    /// Folds the low bits of every parameter and of the style id (all at known
+    /// offsets) without a multiply: each SGR waits on the previous one's id.
+    #[inline]
     fn slot(key: u128) -> usize {
-        ((key as u64 ^ (key >> 64) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize
+        let (lo, hi) = (key as u64, (key >> 64) as u64);
+        ((lo ^ lo >> 9 ^ lo >> 25 ^ lo >> 41 ^ hi >> 41) & 63) as usize
     }
 
     fn get(&self, key: u128) -> Option<(Style, StyleId)> {
@@ -44,16 +49,23 @@ impl SgrCache {
 
 impl Terminal {
     pub(super) fn sgr(&mut self, params: &Params) {
-        let key = SgrCache::key(self.cursor.pen.id, params);
-        if let Some((style, id)) = key.and_then(|key| self.sgr_cache.get(key)) {
-            self.cursor.pen.style = style;
-            self.cursor.pen.id = Some(id);
+        // A plain reset needs neither the cache nor the previous style.
+        if self.cursor.pen.link == 0 && params.get(0).unwrap_or(0) == 0 && params.len() <= 1 {
+            self.cursor.pen.style = Style::default();
+            self.cursor.pen.id = PenId::new(StyleId::DEFAULT);
             return;
         }
-        let before = self.cursor.pen.style;
+        let before = self.pen_style();
+        let key = SgrCache::key(before, params);
+        if let Some((style, id)) = key.and_then(|key| self.sgr_cache.get(key)) {
+            self.cursor.pen.style = style;
+            self.cursor.pen.id = PenId::new(id);
+            return;
+        }
+        let style = self.cursor.pen.style;
         apply(&mut self.cursor.pen.style, params);
-        if self.cursor.pen.style != before {
-            self.cursor.pen.id = None;
+        if self.cursor.pen.style != style {
+            self.cursor.pen.id = PenId::NONE;
         }
         if let Some(key) = key {
             let id = self.pen_style();

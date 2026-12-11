@@ -77,7 +77,11 @@ pub(crate) fn fill_ascii(dst: &mut [Cell], src: &[u8], style: StyleId, flags: Ce
     let attrs = Cell::new(0, style, flags).0;
     // SAFETY: SSE2 is part of the x86_64 baseline.
     #[cfg(target_arch = "x86_64")]
-    let done = unsafe { sse2::fill_ascii(dst, src, attrs) };
+    let done = if src.len() >= 16 {
+        unsafe { sse2::fill_ascii(dst, src, attrs) }
+    } else {
+        0
+    };
     #[cfg(not(target_arch = "x86_64"))]
     let done = 0;
     for (cell, &b) in dst[done..].iter_mut().zip(&src[done..]) {

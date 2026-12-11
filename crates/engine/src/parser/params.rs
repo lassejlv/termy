@@ -27,9 +27,14 @@ impl Params {
     }
 
     /// First value of group `index`, if present.
+    #[inline]
     pub fn get(&self, index: usize) -> Option<u16> {
         if self.subparams == 0 {
-            return self.values[..self.len as usize].get(index).copied();
+            return if index < self.len as usize {
+                Some(self.values[index % MAX_PARAMS])
+            } else {
+                None
+            };
         }
         self.iter().nth(index).map(|group| group[0])
     }

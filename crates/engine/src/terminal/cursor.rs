@@ -25,6 +25,31 @@ pub struct CursorState {
     pub blinking: bool,
 }
 
+/// A pen's interned style id, or none. One word, so storing it and loading it
+/// back right after (every SGR does) forwards in a single step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PenId(u32);
+
+impl PenId {
+    pub const NONE: PenId = PenId(u32::MAX);
+
+    #[inline]
+    pub fn new(id: StyleId) -> Self {
+        PenId(id.0 as u32)
+    }
+
+    #[inline]
+    pub fn get(self) -> Option<StyleId> {
+        (self != Self::NONE).then_some(StyleId(self.0 as u16))
+    }
+}
+
+impl Default for PenId {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
 /// Attributes applied to printed characters.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Pen {
@@ -33,8 +58,8 @@ pub(super) struct Pen {
     pub link: u32,
     /// DECSCA.
     pub protected: bool,
-    /// Interned id of `style` + `link`; `None` after a change.
-    pub id: Option<StyleId>,
+    /// Interned id of `style` + `link`; none after a change.
+    pub id: PenId,
 }
 
 impl Pen {

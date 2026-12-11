@@ -1,6 +1,7 @@
 //! C0 controls and the cursor motions shared by several control functions.
 
 use super::Terminal;
+use super::cursor::PenId;
 use super::event::Event;
 
 impl Terminal {
@@ -152,7 +153,7 @@ impl Terminal {
     /// DECSC.
     pub(super) fn save_cursor(&mut self) {
         let mut pen = self.cursor.pen;
-        pen.id = None;
+        pen.id = PenId::NONE;
         self.saved[self.alt_active as usize] = super::cursor::SavedCursor {
             x: self.cursor.x,
             y: self.cursor.y,

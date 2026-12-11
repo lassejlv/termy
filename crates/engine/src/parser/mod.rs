@@ -237,10 +237,7 @@ impl Parser {
         let start = i;
         while let Some(&b) = bytes.get(i) {
             match b {
-                b'0'..=b'9' => {
-                    param = (param * 10 + (b - b'0') as u32).min(u16::MAX as u32);
-                    self.param_open = true;
-                }
+                b'0'..=b'9' => param = (param * 10 + (b - b'0') as u32).min(u16::MAX as u32),
                 b';' => {
                     self.param = param as u16;
                     self.finish_param(false);
@@ -252,6 +249,8 @@ impl Parser {
         }
         self.param = param as u16;
         if i > start {
+            // Digits or separators were seen: a parameter is open.
+            self.param_open = true;
             self.state = State::CsiParam;
         }
         match bytes.get(i) {
@@ -432,7 +431,7 @@ impl Parser {
     }
 
     fn intermediates(&self) -> &[u8] {
-        &self.intermediates[..self.intermediate_len as usize]
+        &self.intermediates[..(self.intermediate_len as usize).min(MAX_INTERMEDIATES)]
     }
 
     fn param_byte(&mut self, b: u8) {
