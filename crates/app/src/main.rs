@@ -16,6 +16,7 @@ mod chrome;
 mod clipboard;
 mod colors;
 mod editor;
+mod images;
 mod keys;
 mod layout;
 mod links;

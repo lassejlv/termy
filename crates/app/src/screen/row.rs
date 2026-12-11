@@ -14,6 +14,9 @@ use super::Look;
 use crate::metrics::Metrics;
 use crate::{boxdraw, colors};
 
+/// Kitty's Unicode placeholder for images (shown by the image layer).
+const PLACEHOLDER: char = '\u{10EEEE}';
+
 /// A cell's look, resolved once per style change along a row.
 #[derive(Clone, Copy)]
 struct Pen {
@@ -200,7 +203,12 @@ impl Builder {
                     .is_some_and(|link| t.hyperlink(&cell) == Some(link))
                 || link.is_some_and(|(a, b)| a <= x && x <= b);
             self.decorate(x, width, &pen, hovered);
+            // Kitty's Unicode placeholders (U+10EEEE) show their image, never a glyph.
+            let placeholder = cell.char() == Some(PLACEHOLDER)
+                || t.grapheme(&cell)
+                    .is_some_and(|g| g.starts_with(PLACEHOLDER));
             let visible = !cell.is_empty()
+                && !placeholder
                 && !pen.attrs.contains(Attrs::INVISIBLE)
                 && !(look.blink_off && pen.attrs.contains(Attrs::BLINK));
             match t.grapheme(&cell) {

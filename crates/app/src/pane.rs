@@ -8,6 +8,7 @@ use termy_engine::{Hyperlink, InputModes, PointerShape};
 
 use crate::app::View;
 use crate::backend::Backend;
+use crate::images::Images;
 use crate::layout::{PaneId, Rect};
 use crate::metrics::Metrics;
 use crate::mouse::Pointer;
@@ -55,6 +56,8 @@ pub struct Pane {
     pub pointer: Pointer,
     /// When the frame started waiting for a synchronized update to end.
     pub hold_since: Option<f64>,
+    /// Inline images, as last read from the terminal.
+    pub images: Images,
 }
 
 impl Pane {
@@ -81,6 +84,7 @@ impl Pane {
             search: None,
             pointer: Pointer::default(),
             hold_since: None,
+            images: Images::default(),
         }
     }
 
@@ -103,6 +107,7 @@ impl Pane {
             links,
             search,
             scroll,
+            images,
             ..
         } = self;
         let synced = backend.with_terminal(|t| {
@@ -147,7 +152,7 @@ impl Pane {
                 synced.changed = true;
             }
             t.clear_damage();
-            synced.changed
+            images.sync(t) | synced.changed
         });
         synced.unwrap_or(false)
     }

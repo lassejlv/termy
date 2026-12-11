@@ -15,6 +15,7 @@ use crate::backdrop::{self, Blur};
 use crate::caret::Caret;
 use crate::chrome::{self, Frame};
 use crate::colors::color;
+use crate::images::Layer;
 use crate::layout::{Axis, DIVIDER, Divider, clamp_ratio};
 use crate::metrics::Metrics;
 use crate::mouse;
@@ -201,7 +202,14 @@ fn pane_view(s: &Term, p: &Pane, focused: bool, many: bool, alpha: f32) -> El {
     if focused && let Some(c) = &p.screen.caret {
         screen = screen.grid_caret(c.col, c.row);
     }
-    pane = pane.child(screen);
+    let images = |layer| {
+        p.images
+            .elements(layer, m.pad, [m.cell_w, m.cell_h], s.scale)
+    };
+    pane = pane
+        .children(images(Layer::Under))
+        .child(screen)
+        .children(images(Layer::Over));
     for d in p.screen.doubles() {
         pane = pane.child(double_row(m, cols, d));
     }

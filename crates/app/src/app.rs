@@ -737,6 +737,7 @@ fn poll(s: &mut Term, now: f64, tx: &mut Tx) -> bool {
         | s.notice_done(now, tx)
         | s.progress_done(now, tx)
         | s.sync_search();
+    s.animate_images(now, tx);
     let ids: Vec<PaneId> = s.tab().visible().map(|p| p.id).collect();
     for id in ids {
         changed |= s.on_pane(id, |s| !s.holding(now, tx) && s.refresh(View::Keep, false));
