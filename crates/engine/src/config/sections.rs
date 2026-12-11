@@ -249,15 +249,6 @@ impl WindowsShell {
     }
 }
 
-config_enum! {
-    /// `TERM_PROGRAM`: `ghostty` turns on features programs reserve for Ghostty (Claude Code's
-    /// progress bar); `termy` names Termy (neofetch and the like).
-    TermProgram {
-        Termy = ["termy"],
-        Ghostty = ["ghostty"],
-    } default Ghostty
-}
-
 /// `[mouse]`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MouseConfig {

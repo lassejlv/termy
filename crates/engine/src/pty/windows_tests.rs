@@ -60,6 +60,26 @@ fn sets_terminal_environment() {
 }
 
 #[test]
+fn shell_identity_comes_from_the_running_build() {
+    let opts = PtyOptions {
+        program: Some("cmd.exe".into()),
+        args: vec![
+            "/c".into(),
+            "echo %TERM_PROGRAM% %TERM_PROGRAM_VERSION% %TERM% done>CON".into(),
+        ],
+        env: vec![
+            ("term_program".into(), "previous-terminal".into()),
+            ("Term_Program_Version".into(), "9.9.9".into()),
+        ],
+        ..PtyOptions::default()
+    };
+    let pty = Pty::spawn(&opts).unwrap();
+    let out = read_until(&pty, "done");
+    let expected = format!("Termy {} xterm-256color", env!("CARGO_PKG_VERSION"));
+    assert!(out.contains(&expected), "{out:?}");
+}
+
+#[test]
 fn input_reaches_the_child_and_kill_terminates() {
     let pty = cmd("set /p line=<CON& call echo got-%line%>CON& pause<CON");
     pty.write_all(b"typed\r").unwrap();

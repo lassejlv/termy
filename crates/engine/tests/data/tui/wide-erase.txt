@@ -1,6 +1,6 @@
 # Erasing or overwriting either half of a wide character blanks the whole character: EL, EL1, ECH,
-# ICH and DCH starting on its right half, and printing over its left or right half. xterm (DamagedCells),
-# ghostty and kitty agree; alacritty and libvterm leave half a glyph behind.
+# ICH and DCH starting on its right half, and printing over its left or right half.
+# xterm (DamagedCells) and kitty agree; alacritty and libvterm leave half a glyph behind.
 size 16 6
 out \e[2J\e[H中文字abc\r\n中文字abc\r\n中文字abc\r\n中文字abc\r\n中文字abc\r\n中文字abc
 out \e[1;4H\e[K

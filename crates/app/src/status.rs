@@ -1,6 +1,6 @@
 //! What programs say about their work. OSC 9;4 progress draws a bar along its tab and sets the
 //! window's taskbar progress (`[window] progress_indicator`); a report lapses after 15 s
-//! without another, as in Ghostty. OSC 7501 program status marks the tab (blocked, error,
+//! without another. OSC 7501 program status marks the tab (blocked, error,
 //! done) and counts the programs that need the person on the taskbar or Dock badge; nothing
 //! shows in the window. In the background a program that newly needs the person, or failed,
 //! makes the window ask for attention, at most every 10 s per pane.

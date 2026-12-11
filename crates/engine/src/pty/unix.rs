@@ -194,7 +194,8 @@ fn command(opts: &PtyOptions) -> Command {
         .env("TERM", "xterm-256color")
         .env("COLORTERM", "truecolor")
         .env("TERMY", "1")
-        .envs(opts.env.iter().map(|(k, v)| (k, v)));
+        .envs(opts.env.iter().map(|(k, v)| (k, v)))
+        .envs(super::IDENTITY);
     match &opts.cwd {
         Some(cwd) => {
             cmd.current_dir(cwd);

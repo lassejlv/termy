@@ -250,7 +250,7 @@ impl Terminal {
     }
 
     /// Clears the scrollback and the screen but for the line the cursor is on, which moves to
-    /// the top row with the cursor: the clear of iTerm2's and Ghostty's Cmd+K. At a prompt
+    /// the top row with the cursor. At a prompt
     /// (OSC 133) the whole prompt stays, from the row it starts on; elsewhere the cursor's
     /// line, wrapped rows included. On the alternate screen only the scrollback goes, so a
     /// full-screen program keeps its screen.

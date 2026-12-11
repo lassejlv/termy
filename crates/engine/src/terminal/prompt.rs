@@ -1,5 +1,5 @@
 //! Semantic prompts beyond the row marks: OSC 133 as Per Bothner's proposal describes it, with
-//! kitty's and Ghostty's extensions. Fresh lines, secondary prompts, clearing the prompt the
+//! extensions for shell integration. Fresh lines, secondary prompts, clearing the prompt the
 //! shell redraws after a resize, click-to-move in the command line, and the command line sent
 //! with OSC 133;C.
 
@@ -28,7 +28,7 @@ enum Click {
     Lines,
 }
 
-/// What of its prompt the shell redraws after a resize (kitty's `redraw`, Ghostty's `last`).
+/// What of its prompt the shell redraws after a resize (`redraw=0`, `1` or `last`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Redraw {
     #[default]

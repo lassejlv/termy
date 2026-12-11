@@ -720,7 +720,7 @@ fn modify_other_keys_levels_and_format() {
     let (one, two, two_u) = (level(1, false), level(2, false), level(2, true));
     let k = |c, mods| KeyEvent::new(Key::Char(c), mods);
     let cases: &[(KeyEvent<'_>, &InputModes, &str)] = &[
-        // Level 2: every modified key, as xterm and Ghostty send them.
+        // Level 2: every modified key, as in xterm.
         (k('a', C), &two, "\x1b[27;5;97~"),
         (k('a', S), &two, "\x1b[27;2;65~"),
         (k('a', A), &two, "\x1b[27;3;97~"),

@@ -67,7 +67,6 @@ scroll_multiplier = 3
 windows_shell = "auto"
 term = "xterm-256color"
 colorterm = "truecolor"
-term_program = "ghostty"
 integration = "auto"
 
 [clipboard]

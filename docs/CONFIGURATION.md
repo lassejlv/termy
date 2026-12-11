@@ -91,6 +91,9 @@ or `"alt"`. `detect_paths` and `detect_urls` control plain-text detection.
   variables. `[shell] integration = "none"` disables the automatic
   [shell integration](USAGE.md#shell-integration); `integration_cwd` and
   `integration_title` control only those features.
+- `TERM_PROGRAM` is `Termy` and `TERM_PROGRAM_VERSION` is the running build’s
+  version. The old `term_program` setting is ignored. `[shell] term` selects
+  the terminal capabilities separately and defaults to `"xterm-256color"`.
 - `[scrollback] lines` limits history. `inactive_tab_lines` controls how much
   history to keep in tabs you aren’t viewing.
 - `[selection] copy_on_select = true` copies as you select. `[mouse] scroll_multiplier`
@@ -120,7 +123,7 @@ that couldn’t be converted.
 | `background_opacity_cells`, `scrollbar_visibility`, `scrollbar_style` | `[window] opacity_cells` (cells' own backgrounds take `opacity` too), `scrollbar_visibility` (`on_scroll`: an overlay scrollbar while the view scrolls and under the pointer at the pane's right edge, fading after; `always`: whenever there is history; never over a full-screen program), `scrollbar_style` (`neutral`, `muted_theme`, `theme`); drag the thumb, or press the track to jump there | works |
 | `scrollback_history`, `inactive_tab_scrollback` | `[scrollback] lines`, `inactive_tab_lines` | works (a tab put away keeps its newest `inactive_tab_lines`; both apply live) |
 | `copy_on_select`, `copy_on_select_toast`, `mouse_scroll_multiplier` | `[selection]`, `[mouse] scroll_multiplier` | works; copying never shows a toast, so `copy_on_select_toast` is read and ignored |
-| `shell`, `windows_shell`, `working_dir`, `working_dir_fallback`, `term`, `colorterm`, `term_program`, `shell_integration_enabled` | `[shell] program`, `windows_shell`, `working_dir`, `working_dir_fallback`, `term`, `colorterm`, `term_program`, `integration` | works |
+| `shell`, `windows_shell`, `working_dir`, `working_dir_fallback`, `term`, `colorterm`, `shell_integration_enabled` | `[shell] program`, `windows_shell`, `working_dir`, `working_dir_fallback`, `term`, `colorterm`, `integration` | works |
 | `macos_option_as_alt` | `[keyboard] option_as_alt` | works |
 | `clipboard_read` | `[clipboard] read` | works |
 | `warn_on_quit`, `warn_on_quit_with_running_process` | `[general]` (the second also governs closing a tab or pane) | works |

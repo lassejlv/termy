@@ -374,6 +374,9 @@ fn environment_block(extra: &[(String, String)]) -> Vec<u16> {
     for (name, value) in extra {
         set(name.into(), value.into());
     }
+    for (name, value) in super::IDENTITY {
+        set(name.into(), value.into());
+    }
     let mut block = Vec::new();
     for (name, value) in vars.values() {
         block.extend(name.encode_wide());

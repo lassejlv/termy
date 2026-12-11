@@ -80,6 +80,39 @@ fn sets_terminal_environment_and_cwd() {
 }
 
 #[test]
+fn shell_identity_comes_from_the_running_build() {
+    let pty = sh(
+        r#"printf "%s|%s|%s" "$TERM_PROGRAM" "$TERM_PROGRAM_VERSION" "$TERM""#,
+        80,
+        24,
+    );
+    assert_eq!(
+        read_to_end(&pty),
+        format!("Termy|{}|xterm-256color", env!("CARGO_PKG_VERSION"))
+    );
+    assert!(pty.wait().unwrap().success());
+    let (config, warnings) = crate::Config::from_toml_str(
+        r#"[shell]
+program = "/bin/sh"
+args = ["-c", 'printf "%s|%s|%s" "$TERM_PROGRAM" "$TERM_PROGRAM_VERSION" "$TERM"']
+integration = "none"
+term_program = "previous-terminal"
+term = "xterm-termy"
+env = { TERM_PROGRAM = "another-terminal", TERM_PROGRAM_VERSION = "9.9.9" }
+"#,
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let opts = crate::SessionOptions::from_config(&config, 80, 24);
+    let pty = Pty::spawn(&opts.pty).unwrap();
+    assert_eq!(
+        read_to_end(&pty),
+        format!("Termy|{}|xterm-termy", env!("CARGO_PKG_VERSION"))
+    );
+    assert!(pty.wait().unwrap().success());
+}
+
+#[test]
 fn child_has_a_controlling_terminal() {
     let pty = sh("tty; ps -o tty= -p $$", 80, 24);
     let out = read_to_end(&pty);

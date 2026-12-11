@@ -24,13 +24,19 @@ pub(crate) use unix_exit::without_kernel_exit_fd;
 #[cfg(windows)]
 pub use windows::{Pty, default_shell, process_name};
 
+const IDENTITY: [(&str, &str); 2] = [
+    ("TERM_PROGRAM", "Termy"),
+    ("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION")),
+];
+
 /// What to run and how big the terminal is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PtyOptions {
     /// Program to run; `None` runs [`default_shell`] (as a login shell on Unix).
     pub program: Option<String>,
     pub args: Vec<String>,
-    /// Extra environment, applied after `TERM`, `COLORTERM` and `TERMY`.
+    /// Extra environment, applied after `TERM`, `COLORTERM` and `TERMY` but before
+    /// `TERM_PROGRAM` and `TERM_PROGRAM_VERSION`, which always identify this build.
     pub env: Vec<(String, String)>,
     /// Working directory; `None` uses `$HOME` (`%USERPROFILE%` on Windows) when it exists.
     pub cwd: Option<PathBuf>,

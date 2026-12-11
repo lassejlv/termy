@@ -1,4 +1,4 @@
-//! ConEmu's OSC 9 sub-commands (<https://ghostty.org/docs/vt/osc/conemu>): progress
+//! ConEmu's OSC 9 sub-commands (<https://conemu.github.io/en/AnsiEscapeCodes.html>): progress
 //! (9;4) and the working directory (9;9). The rest are ignored, never shown as
 //! notifications.
 
@@ -22,7 +22,7 @@ pub enum ProgressState {
 }
 
 /// OSC 9;4 progress. The protocol has no lifetime: a program killed mid-way leaves its
-/// progress behind, so embedders should let it lapse (Ghostty: about 15 s without an
+/// progress behind, so embedders should let it lapse (about 15 s without an
 /// update).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Progress {

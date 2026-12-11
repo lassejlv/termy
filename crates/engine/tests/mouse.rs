@@ -1,5 +1,5 @@
 //! Mouse reporting end to end: the modes a program sets, then the bytes its events encode
-//! to, checked against xterm's ctlseqs ("Mouse Tracking") and Ghostty's encoder.
+//! to, checked against xterm's ctlseqs ("Mouse Tracking").
 
 mod common;
 

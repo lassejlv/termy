@@ -48,10 +48,6 @@ impl SessionOptions {
                 "COLORTERM".to_owned(),
                 shell.colorterm.clone().unwrap_or_default(),
             ),
-            (
-                "TERM_PROGRAM".to_owned(),
-                shell.term_program.name().to_owned(),
-            ),
         ];
         env.extend(shell.env.iter().cloned());
         let windows_shell = cfg!(windows)

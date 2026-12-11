@@ -39,7 +39,7 @@ impl Terminal {
     }
 
     /// IND / LF: down one row, scrolling at the bottom margin. Like every vertical motion it ends a
-    /// pending wrap (xterm, ghostty, kitty).
+    /// pending wrap (xterm, kitty).
     pub(super) fn index(&mut self) {
         self.cursor.pending_wrap = false;
         let y = self.cursor.y;

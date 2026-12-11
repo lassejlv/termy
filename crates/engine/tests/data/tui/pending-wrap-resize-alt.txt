@@ -1,5 +1,5 @@
 # Regression: the cursor 1049 saved while it waited to wrap comes back on the next cell after a resize
-# widened the screen (ghostty, kitty, alacritty).
+# widened the screen (kitty, alacritty).
 size 10 4
 out \e[2;1Habcdefghij\e[?1049h\e[1;1Halt
 resize 20 4

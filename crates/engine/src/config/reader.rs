@@ -6,8 +6,7 @@ use super::{
     ACTIONS, Action, Chord, Config, ConfigWarning, FileOpener, MAX_IMAGE_MEMORY_MIB,
     MAX_SCROLLBACK, NOT_SUPPORTED, OpenModifier, OptionAsAlt, PaneFocusEffect, Pos, ScrollbarStyle,
     ScrollbarVisibility, TabBar, TabBarPosition, TabCloseVisibility, TabStyle, TabTitleMode,
-    TabTitleSource, TabWidthMode, TermProgram, Theme, WindowsShell, WorkingDirFallback,
-    parse_color,
+    TabTitleSource, TabWidthMode, Theme, WindowsShell, WorkingDirFallback, parse_color,
 };
 use crate::{CursorShape, Rgb};
 
@@ -559,11 +558,11 @@ impl Reader {
                 let value = non_empty_string(path, v).map(|s| (s != "none").then_some(s));
                 set(&mut self.config.shell.colorterm, value, &mut self.warnings);
             }
-            "term_program" => set(
-                &mut self.config.shell.term_program,
-                choice(path, v, TermProgram::NAMES),
-                &mut self.warnings,
-            ),
+            "term_program" => {
+                if let Err(warning) = string(path, v) {
+                    self.warnings.push(warning);
+                }
+            }
             _ => return false,
         }
         true

@@ -56,7 +56,6 @@ program = "/bin/zsh"
 working_dir = "~/code"
 working_dir_fallback = "cwd"
 windows_shell = "powershell_7"
-term_program = "termy"
 colorterm = "none"
 integration = "none"
 

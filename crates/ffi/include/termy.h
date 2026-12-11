@@ -658,9 +658,9 @@ uint8_t termy_terminal_bell_volume(const termy_terminal_t *terminal);
 /* ------------------------------------------------------------------------------------------
  * Progress (OSC 9;4)
  *
- * ConEmu's progress report, as Ghostty documents it (https://ghostty.org/docs/vt/osc/conemu).
+ * ConEmu's progress report, https://conemu.github.io/en/AnsiEscapeCodes.html.
  * It has no lifetime: a program killed mid-way leaves its progress behind, so let it lapse
- * after a while without updates (Ghostty uses about 15 s).
+ * after a while without updates (about 15 s).
  * ---------------------------------------------------------------------------------------- */
 
 typedef uint32_t termy_progress_state_t;

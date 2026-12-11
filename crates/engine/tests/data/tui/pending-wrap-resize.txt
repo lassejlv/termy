@@ -1,7 +1,6 @@
 # Regression: a resize that moves a cursor waiting to wrap off the last column puts it on the next
 # cell, and the same for the DECSC-saved cursor, so the next character lands after the text instead of
-# overwriting its last character (kitty, ghostty, alacritty and libvterm for the live cursor; ghostty
-# for the saved one, which kitty and libvterm don't keep waiting).
+# overwriting its last character. Both live and saved cursors must retain the pending wrap.
 size 10 6
 out 0123456789\e7\e[3;1Habcdefghij
 resize 20 6

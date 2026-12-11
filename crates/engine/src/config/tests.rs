@@ -14,7 +14,7 @@ fn empty_file_gives_defaults() {
     assert_eq!(config.scrollback.lines, 10_000);
     assert_eq!(config.theme.background, hex(0x0b1020));
     assert_eq!((config.font.line_height, config.window.padding.y), (1.4, 8));
-    assert_eq!(config.shell.term_program, TermProgram::Ghostty);
+    assert_eq!(config.shell.term, "xterm-256color");
 }
 
 #[test]
@@ -738,7 +738,7 @@ editor = "code -g {path}:{line}:{col}"
 working_dir = "~/src"
 working_dir_fallback = "process"
 windows_shell = "pwsh"
-term = "xterm-ghostty"
+term = "xterm-termy"
 colorterm = "24bit"
 term_program = "termy"
 
@@ -797,9 +797,8 @@ sidebar_width = 300
     assert_eq!(s.windows_shell.program(), Some("pwsh.exe"));
     assert_eq!(
         (s.term.as_str(), s.colorterm.as_deref()),
-        ("xterm-ghostty", Some("24bit"))
+        ("xterm-termy", Some("24bit"))
     );
-    assert_eq!(s.term_program, TermProgram::Termy);
     let t = &c.tabs;
     assert_eq!(
         t.tab_title_priority,

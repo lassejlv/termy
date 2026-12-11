@@ -270,13 +270,6 @@ const SIMPLE: &[(&str, &str, &str, Kind, bool)] = &[
     ("term", "shell", "term", Kind::String, true),
     ("colorterm", "shell", "colorterm", Kind::String, true),
     (
-        "term_program",
-        "shell",
-        "term_program",
-        Kind::Enum(&[]),
-        true,
-    ),
-    (
         "clipboard_read",
         "clipboard",
         "read",
@@ -570,6 +563,7 @@ pub fn migrate(old: &str, source: &str) -> String {
             continue;
         }
         match key.as_str() {
+            "term_program" => continue,
             "theme" => theme.0 = Some(value),
             "theme_mode" => {
                 theme.1 = matches!(

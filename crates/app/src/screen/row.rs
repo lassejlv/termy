@@ -256,8 +256,7 @@ impl Builder {
                         self.spaces(1);
                     }
                     Some(c) => {
-                        // A Nerd Font icon followed by a blank cell draws over both, as in kitty
-                        // and Ghostty: one cell fits it at little more than half an em.
+                        // A Nerd Font icon can use a blank cell beside it to fit a full em.
                         let next = cells.get(usize::from(x) + 1).copied();
                         let span = if width == 1
                             && is_pua(c)

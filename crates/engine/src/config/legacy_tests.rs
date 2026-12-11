@@ -1,7 +1,7 @@
 use super::*;
 use crate::config::{
     Config, OptionAsAlt, PaneFocusEffect, TabBar, TabBarPosition, TabTitleSource, TabWidthMode,
-    TermProgram, Theme, WindowsShell, WorkingDirFallback,
+    Theme, WindowsShell, WorkingDirFallback,
 };
 use crate::{ClipboardRead, CursorShape};
 
@@ -24,7 +24,7 @@ fn the_old_default_config_migrates_to_the_golden_file() {
     assert_eq!((config.font.size, config.font.line_height), (14.0, 1.4));
     assert_eq!((config.window.padding.x, config.window.padding.y), (12, 8));
     assert_eq!(config.scrollback.lines, 1000);
-    assert_eq!(config.shell.term_program, TermProgram::Ghostty);
+    assert!(!toml.contains("term_program"));
     assert_eq!(config.window.tab_bar, TabBar::Auto);
     assert_eq!(config.clipboard.read, ClipboardRead::Ask);
 }
@@ -68,7 +68,7 @@ fn a_customised_config_migrates_to_the_golden_file() {
     assert_eq!(c.shell.working_dir.as_deref(), Some("~/code"));
     assert_eq!(c.shell.working_dir_fallback, WorkingDirFallback::Process);
     assert_eq!(c.shell.windows_shell, WindowsShell::PowerShellCore);
-    assert_eq!(c.shell.term_program, TermProgram::Termy);
+    assert!(!toml.contains("term_program"));
     assert_eq!(c.shell.colorterm, None);
     assert!(!c.shell.integration);
     assert_eq!(c.scrollback.lines, 5000);
@@ -132,7 +132,7 @@ fn every_old_key_maps_somewhere() {
         ("show_termy_in_titlebar", "false"),
         ("windows_shell", "cmd"),
         ("shell", "/bin/fish"),
-        ("term", "xterm-ghostty"),
+        ("term", "xterm-termy"),
         ("colorterm", "24bit"),
         ("term_program", "termy"),
         ("macos_option_as_alt", "false"),

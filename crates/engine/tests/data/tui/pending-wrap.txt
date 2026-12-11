@@ -1,4 +1,4 @@
-# After printing in the last column the cursor waits there to wrap. As in xterm and ghostty: EL and EL1
+# After printing in the last column the cursor waits there to wrap. As in xterm: EL and EL1
 # cancel the wrap (kitty, alacritty and libvterm keep it), DECRC restores it with the cursor (kitty and
 # libvterm drop it), BS moves left from the last column (kitty: from one past it), a wide character
 # that doesn't fit wraps whole, TAB keeps it, DECAWM off overwrites the last column, and IND, LF and RI

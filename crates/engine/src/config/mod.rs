@@ -20,7 +20,7 @@ pub use pretty::prettify;
 pub use sections::{
     FileOpener, GeneralConfig, LinksConfig, MouseConfig, NOT_SUPPORTED, OpenModifier,
     PaneFocusEffect, ScrollbarStyle, ScrollbarVisibility, TabBarPosition, TabCloseVisibility,
-    TabStyle, TabTitleMode, TabTitleSource, TabWidthMode, TabsConfig, TermProgram, WindowsShell,
+    TabStyle, TabTitleMode, TabTitleSource, TabWidthMode, TabsConfig, WindowsShell,
     WorkingDirFallback,
 };
 pub use themes::{THEMES, theme_names};
@@ -194,7 +194,6 @@ pub struct ShellConfig {
     pub term: String,
     /// `COLORTERM` for programs; `None` leaves it empty.
     pub colorterm: Option<String>,
-    pub term_program: TermProgram,
 }
 
 impl Default for ShellConfig {
@@ -210,7 +209,6 @@ impl Default for ShellConfig {
             windows_shell: WindowsShell::default(),
             term: "xterm-256color".into(),
             colorterm: Some("truecolor".into()),
-            term_program: TermProgram::default(),
         }
     }
 }

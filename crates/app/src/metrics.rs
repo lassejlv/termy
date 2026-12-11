@@ -1,6 +1,6 @@
 //! The cell grid's geometry, measured from the configured font: a cell is one advance of the
 //! font wide and `font.size` × `font.line_height` tall (Termy's previous meaning), both snapped
-//! to whole device pixels as kitty, Ghostty and Alacritty do, the padding too, so every row and
+//! to whole device pixels, the padding too, so every row and
 //! column starts on a pixel: glyphs keep an even pitch across a row (the row's line is tracked by
 //! what the snapping added, which Rune's ASCII fast path lays out too) and fills, the cursor and
 //! drawn lines meet without seams.

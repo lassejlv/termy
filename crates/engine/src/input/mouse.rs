@@ -1,5 +1,5 @@
-//! Mouse reporting as xterm documents it (ctlseqs, "Mouse Tracking") and Ghostty encodes
-//! it: X10 (9), normal (1000), button-event (1002) and any-event (1003) tracking in the
+//! Mouse reporting as xterm documents it (ctlseqs, "Mouse Tracking"):
+//! X10 (9), normal (1000), button-event (1002) and any-event (1003) tracking in the
 //! default, UTF-8 (1005), SGR (1006), URXVT (1015) and SGR-pixel (1016) encodings, wheels
 //! (buttons 4-7) and extra buttons 8-11, plus the wheel's alternate scroll (1007).
 

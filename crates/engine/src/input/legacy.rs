@@ -149,8 +149,8 @@ fn encode_char(ev: &KeyEvent<'_>, c: char, mods: Mods, out: &mut Vec<u8>) {
 }
 
 /// xterm's modifyOtherKeys: a modified key as `CSI 27 ; mods ; code ~`, or `CSI code ;
-/// mods u` under formatOtherKeys. Level 2 covers every modified character key (as xterm and
-/// Ghostty decide: letters and other 0x40-0x7e characters even with only Shift, anything
+/// mods u` under formatOtherKeys. Level 2 covers every modified character key (letters and
+/// other 0x40-0x7e characters even with only Shift, anything
 /// with another modifier, and Shift+Space) and modified Enter, Tab, Backspace and Escape;
 /// level 1 only the combinations with no legacy form. Returns whether it wrote anything.
 fn modify_other_key(ev: &KeyEvent<'_>, mods: Mods, modes: &InputModes, out: &mut Vec<u8>) -> bool {
