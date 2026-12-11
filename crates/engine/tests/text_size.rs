@@ -32,6 +32,20 @@ fn width_puts_text_in_that_many_cells() {
 }
 
 #[test]
+fn width_accounts_for_joining_and_widening() {
+    for text in ["👨‍👩‍👧x", "❤️x", "🇩🇰x", "1️⃣x"] {
+        let mut t = term(10, 2);
+        osc66(&mut t, "w=3", text);
+        assert_eq!(pos(&t), (3, 0), "{text:?}");
+        assert_eq!(cell(&t, 2, 0).char(), Some('x'), "{text:?}");
+    }
+    let mut t = term(10, 2);
+    osc66(&mut t, "w=3", "ab❤️");
+    assert_eq!(pos(&t), (3, 0));
+    assert_eq!(cell(&t, 2, 0).char(), Some(' '));
+}
+
+#[test]
 fn scale_is_drawn_at_the_normal_size() {
     let mut t = term(12, 3);
     osc66(&mut t, "s=2", "ab");

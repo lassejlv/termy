@@ -5,6 +5,7 @@
 //! `c`, `r`) take their cells, left blank.
 
 use super::Terminal;
+use super::cluster::{Cluster, Effect};
 use crate::width;
 
 /// Longest text one escape may carry.
@@ -28,7 +29,12 @@ fn metadata(meta: &[u8]) -> Option<Metadata> {
             b"w" => (&mut w, 7),
             b"n" => (&mut n, 15),
             b"d" => (&mut d, 15),
-            b"v" | b"h" => (&mut 0, 2),
+            b"v" | b"h" => {
+                if value > 2 {
+                    return None;
+                }
+                continue;
+            }
             b"x" => (&mut x, 48),
             b"y" => (&mut y, 6),
             b"c" => (&mut c, 49),
@@ -78,13 +84,8 @@ impl Terminal {
             (0, None) => text.chars().for_each(|c| self.print(c)),
             (w @ (1 | 2), None) => self.print_in_one_cell(text, w),
             (w, None) => {
-                let mut used = 0;
-                for c in text.chars() {
-                    let cw = width::props(c as u32).width();
-                    if used + cw > w {
-                        break;
-                    }
-                    used += cw;
+                let (prefix, used) = fitting_prefix(text, w);
+                for c in prefix.chars() {
                     self.print(c);
                 }
                 self.finish_cluster();
@@ -116,4 +117,27 @@ impl Terminal {
             self.print(' ');
         }
     }
+}
+
+fn fitting_prefix(text: &str, limit: u8) -> (&str, u8) {
+    let mut cluster = Cluster::default();
+    let (mut start, mut used, mut width) = (0, 0, 0);
+    for (offset, c) in text.char_indices() {
+        let props = width::props(c as u32);
+        if cluster.joins(c, props) {
+            if cluster.effect(c) == Effect::Wide {
+                width = 2;
+            }
+            cluster.skip(c, props);
+        } else if props.width() != 0 {
+            used += width;
+            start = offset;
+            width = props.width();
+            cluster = Cluster::start(0, 0, c, props);
+        }
+        if used + width > limit {
+            return (&text[..start], used);
+        }
+    }
+    (text, used + width)
 }
