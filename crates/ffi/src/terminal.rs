@@ -273,8 +273,8 @@ pub unsafe extern "C" fn termy_terminal_read_output(
 ) -> TermyResult {
     call(|| {
         let t = unsafe { as_mut(t) }?;
-        if let Some(more) = t.get_mut().take_output() {
-            t.output.extend_from_slice(&more);
+        if t.output.is_empty() {
+            t.output = t.get_mut().take_output().unwrap_or_default();
         }
         let n = t.output.len().min(cap);
         unsafe { copy_out(&t.output[..n], buf, n, len) }?;

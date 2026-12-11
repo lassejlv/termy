@@ -116,7 +116,7 @@ impl Terminal {
     pub fn cols(&self) -> u16; pub fn rows(&self) -> u16;
     pub fn cursor(&self) -> CursorState;                  // x, y (screen row; viewport row = y + display_offset), visible, shape (block/underline/bar), blinking
     pub fn input_modes(&self) -> InputModes;              // for input::encode_*
-    pub fn take_output(&mut self) -> Option<Vec<u8>>;     // replies to write back to the pty (DA, DSR, OSC queries)
+    pub fn take_output(&mut self) -> Option<Vec<u8>>;     // replies to write back to the pty (DA, DSR, OSC queries); held up to 1 MiB
     pub fn drain_events(&mut self) -> impl Iterator<Item = Event> + '_; // Title(String), Bell, ClipboardStore{selection, data}, ClipboardLoad{selection}, Cwd(String), Notification{title, body}, ResizeRequest{cols, rows}; at most 64 (8 MiB) wait, superseded ones dropped first
     pub fn title(&self) -> &str;
     pub fn is_alt_screen(&self) -> bool;
@@ -295,7 +295,7 @@ impl Session {
 }
 ```
 
-No timers and no busy loops on any platform; an idle session measures ~0 CPU. `wake` fires on an IO thread when output lands and no earlier wake is unconsumed; `with_terminal` consumes it. Output is fed in chunks of up to 64 KiB per terminal lock; `take_output()` replies join the input queue. Exit is published only after all output has been fed, followed by a final wake. Layout: `session/mod.rs` (API, shared state, `feed`/`finish`), `io_unix.rs`, `io_windows.rs`.
+No timers and no busy loops on any platform; an idle session measures ~0 CPU. `wake` fires on an IO thread when output lands and no earlier wake is unconsumed; `with_terminal` consumes it. Output is fed in chunks of up to 64 KiB per terminal lock; `take_output()` replies join the input queue unless 16 MiB is already queued for the child (a program flooding queries without reading its input). Exit is published only after all output has been fed, followed by a final wake. Layout: `session/mod.rs` (API, shared state, `feed`/`finish`), `io_unix.rs`, `io_windows.rs`.
 
 - **Unix:** one IO thread sleeps in `poll` on the non-blocking master, a wake-up socket pair and the child-exit fd (pidfd / kqueue). Input the master does not take immediately is flushed on `POLLOUT`. After child exit it reads to EOF once the master reports `POLLHUP` (all slave fds closed: the kernel delivers pending output first). It waits at most 100 ms while another process, such as a background job, still holds the pty. Then it reaps and fires the final wake. Drop stops the thread through the socket; the `Pty` drop hangs up the child.
 - **Windows:** ConPTY pipes are synchronous and not pollable.

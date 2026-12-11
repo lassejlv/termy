@@ -423,6 +423,35 @@ fn cursor_title_events_and_replies() {
 }
 
 #[test]
+fn replies_read_in_small_pieces_stay_bounded() {
+    let t = new(10, 3);
+    let mut buf = [0u8; 4];
+    let (mut len, mut total) = (0, 0);
+    for _ in 0..50 {
+        feed(t, &b"\x1b[6n".repeat(20_000));
+        assert_eq!(
+            unsafe { termy_terminal_read_output(t, buf.as_mut_ptr(), buf.len(), &mut len) },
+            TERMY_OK
+        );
+        total += len;
+    }
+    loop {
+        assert_eq!(
+            unsafe { termy_terminal_read_output(t, buf.as_mut_ptr(), buf.len(), &mut len) },
+            TERMY_OK
+        );
+        if len == 0 {
+            break;
+        }
+        total += len;
+    }
+    // Each feed's 120 000 reply bytes wait in the engine (capped at 1 MiB) while the
+    // reader drains its own copy, instead of piling up beside it.
+    assert!(total < 3 << 20, "{total} reply bytes");
+    unsafe { termy_terminal_free(t) };
+}
+
+#[test]
 fn modes_damage_and_scrollback() {
     let t = new(5, 2);
     let mut m = TermyInputModes::default();

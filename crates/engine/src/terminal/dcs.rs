@@ -96,7 +96,7 @@ impl Terminal {
             let cap = name
                 .as_deref()
                 .and_then(|n| CAPABILITIES.iter().find(|(cap, _)| cap.as_bytes() == n));
-            let reply = match cap {
+            let mut reply = match cap {
                 Some((_, Some(value))) => {
                     let mut out = b"\x1bP1+r".to_vec();
                     out.extend_from_slice(hex_name);
@@ -107,8 +107,8 @@ impl Terminal {
                 Some((_, None)) => [b"\x1bP1+r", hex_name].concat(),
                 None => [b"\x1bP0+r", hex_name].concat(),
             };
-            self.output.extend_from_slice(&reply);
-            self.output.extend_from_slice(b"\x1b\\");
+            reply.extend_from_slice(b"\x1b\\");
+            self.reply_bytes(&reply);
         }
         self.dcs.data = data;
     }

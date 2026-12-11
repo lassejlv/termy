@@ -78,6 +78,11 @@ struct Shared {
     shutdown: AtomicBool,
 }
 
+/// Replies to the child's queries are dropped while this much input is already queued
+/// for it, so a program that floods queries without reading its input cannot grow the
+/// queue without bound.
+const MAX_PENDING_REPLIES: usize = 16 << 20;
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -169,7 +174,10 @@ fn feed(shared: &Shared, bytes: &[u8], wake: &dyn Fn()) -> bool {
         terminal.take_output()
     };
     if let Some(reply) = &reply {
-        lock(&shared.pending).extend_from_slice(reply);
+        let mut pending = lock(&shared.pending);
+        if pending.len() < MAX_PENDING_REPLIES {
+            pending.extend_from_slice(reply);
+        }
     }
     if !shared.woken.swap(true, Ordering::AcqRel) {
         wake();

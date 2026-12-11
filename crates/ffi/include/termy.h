@@ -236,7 +236,8 @@ const char *termy_terminal_title(const termy_terminal_t *terminal, size_t *len);
 
 /* Moves up to cap bytes of pending replies (to DA, DSR, OSC queries, ...) into buf and sets
  * *len to the number moved; call until *len is 0. Write them to the program's input.
- * Session terminals never have pending replies: the session sends them itself. */
+ * Replies past 1 MiB that are not read are dropped. Session terminals never have pending
+ * replies: the session sends them itself. */
 termy_result_t termy_terminal_read_output(termy_terminal_t *terminal, uint8_t *buf, size_t cap,
                                           size_t *len);
 

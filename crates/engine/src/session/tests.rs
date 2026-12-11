@@ -209,3 +209,23 @@ fn idle_io_thread_uses_no_cpu() {
         "IO thread used {used:?} of CPU while idle"
     );
 }
+
+#[test]
+fn replies_to_a_child_that_never_reads_are_bounded() {
+    let shared = Shared {
+        terminal: Mutex::new(Terminal::new(TerminalOptions::default())),
+        pending: Mutex::new(Vec::new()),
+        woken: AtomicBool::new(false),
+        exit: OnceLock::new(),
+        shutdown: AtomicBool::new(false),
+    };
+    let queries = b"\x1b[6n".repeat(16 * 1024);
+    for _ in 0..300 {
+        feed(&shared, &queries, &|| {});
+    }
+    let pending = lock(&shared.pending).len();
+    assert!(
+        (MAX_PENDING_REPLIES..MAX_PENDING_REPLIES + 200 * 1024).contains(&pending),
+        "{pending} bytes queued"
+    );
+}

@@ -319,6 +319,17 @@ fn clear_history_drops_the_scrollback_and_keeps_the_screen() {
 }
 
 #[test]
+fn replies_nobody_takes_stay_bounded() {
+    let mut t = term(80, 24);
+    t.feed(&b"\x1b[6n".repeat(400_000));
+    t.feed(&b"\x1bP+q544e\x1b\\".repeat(100_000));
+    let output = t.take_output().unwrap();
+    assert!((1 << 20..(1 << 20) + 64).contains(&output.len()));
+    assert!(output.starts_with(b"\x1b[1;1R"));
+    assert_eq!(ask(&mut t, "\x1b[6n"), "\x1b[1;1R");
+}
+
+#[test]
 fn events_nobody_drains_stay_bounded() {
     let mut t = term(80, 24);
     let mut bulk = Vec::new();

@@ -57,6 +57,8 @@ const MAX_STYLES: usize = 1 << 18;
 const MAX_SIDE_ENTRIES: usize = 1 << 24;
 /// Deepest title stack (XTWINOPS 22/23).
 const MAX_TITLE_STACK: usize = 16;
+/// Most reply bytes held for `take_output`; later replies are dropped.
+const MAX_OUTPUT: usize = 1 << 20;
 
 /// Construction parameters for a [`Terminal`].
 #[derive(Clone, Debug)]
@@ -320,7 +322,8 @@ impl Terminal {
         }
     }
 
-    /// Bytes to write back to the PTY (replies to DA, DSR, OSC queries, ...).
+    /// Bytes to write back to the PTY (replies to DA, DSR, OSC queries, ...). Replies
+    /// past 1 MiB that nobody has taken are dropped.
     pub fn take_output(&mut self) -> Option<Vec<u8>> {
         if self.output.is_empty() {
             None
@@ -493,7 +496,15 @@ impl Terminal {
 
     fn reply(&mut self, args: std::fmt::Arguments<'_>) {
         use std::io::Write;
-        let _ = self.output.write_fmt(args);
+        if self.output.len() < MAX_OUTPUT {
+            let _ = self.output.write_fmt(args);
+        }
+    }
+
+    fn reply_bytes(&mut self, bytes: &[u8]) {
+        if self.output.len() < MAX_OUTPUT {
+            self.output.extend_from_slice(bytes);
+        }
     }
 }
 
