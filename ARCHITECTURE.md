@@ -200,6 +200,9 @@ opacity = 1.0
 style = "block"   # block | bar | underline
 blink = true
 
+[keyboard]
+option_as_alt = "none"   # macOS: none | left | right | both
+
 [scrollback]
 lines = 10000
 
@@ -216,9 +219,9 @@ palette = ["#15161e", "#f7768e", ...]   # 16 entries
 ```
 
 ```rust
-pub struct Config { pub font: FontConfig, pub window: WindowConfig, pub cursor: CursorConfig, pub scrollback: ScrollbackConfig, pub shell: ShellConfig, pub theme: Theme }
+pub struct Config { pub font: FontConfig, pub window: WindowConfig, pub cursor: CursorConfig, pub keyboard: KeyboardConfig, pub scrollback: ScrollbackConfig, pub shell: ShellConfig, pub theme: Theme }
 // FontConfig { family: String, size: f32, line_height: f32 }   WindowConfig { padding: Padding { x: u16, y: u16 }, opacity: f32 }
-// CursorConfig { shape: CursorShape, blink: bool } (TOML key `cursor.style`)   ScrollbackConfig { lines: usize }  (≤ MAX_SCROLLBACK = 100 000)
+// CursorConfig { shape: CursorShape, blink: bool } (TOML key `cursor.style`)   KeyboardConfig { option_as_alt: OptionAsAlt }  (None | Left | Right | Both)   ScrollbackConfig { lines: usize }  (≤ MAX_SCROLLBACK = 100 000)
 // ShellConfig { program: Option<String>, args: Vec<String>, env: Vec<(String, String)> }
 // Theme { foreground, background, cursor, selection: Rgb, palette: [Rgb; 16] }   (terminal's Rgb; default theme Tokyo Night)
 impl Config {

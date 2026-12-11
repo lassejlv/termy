@@ -17,6 +17,7 @@ pub struct Config {
     pub font: FontConfig,
     pub window: WindowConfig,
     pub cursor: CursorConfig,
+    pub keyboard: KeyboardConfig,
     pub scrollback: ScrollbackConfig,
     pub shell: ShellConfig,
     pub theme: Theme,
@@ -49,6 +50,22 @@ pub struct Padding {
 pub struct CursorConfig {
     pub shape: CursorShape,
     pub blink: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyboardConfig {
+    pub option_as_alt: OptionAsAlt,
+}
+
+/// macOS: which Option keys act as Alt (Meta) instead of typing the characters the layout
+/// gives them. Other platforms ignore it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OptionAsAlt {
+    #[default]
+    None,
+    Left,
+    Right,
+    Both,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +122,7 @@ impl Default for Config {
                 shape: CursorShape::Block,
                 blink: true,
             },
+            keyboard: KeyboardConfig::default(),
             scrollback: ScrollbackConfig { lines: 10_000 },
             shell: ShellConfig::default(),
             theme: Theme::default(),
@@ -268,6 +286,7 @@ impl Reader {
                 "font" => Reader::font,
                 "window" => Reader::window,
                 "cursor" => Reader::cursor,
+                "keyboard" => Reader::keyboard,
                 "scrollback" => Reader::scrollback,
                 "shell" => Reader::shell,
                 "theme" => Reader::theme,
@@ -359,6 +378,29 @@ impl Reader {
             "blink" => set(&mut cursor.blink, boolean(path, v), &mut self.warnings),
             _ => return false,
         }
+        true
+    }
+
+    fn keyboard(&mut self, field: &str, path: &str, v: &Item) -> bool {
+        if field != "option_as_alt" {
+            return false;
+        }
+        let mode = string(path, v).and_then(|s| match s {
+            "none" => Ok(OptionAsAlt::None),
+            "left" => Ok(OptionAsAlt::Left),
+            "right" => Ok(OptionAsAlt::Right),
+            "both" => Ok(OptionAsAlt::Both),
+            _ => Err(invalid(
+                path,
+                v,
+                "\"none\", \"left\", \"right\" or \"both\"",
+            )),
+        });
+        set(
+            &mut self.config.keyboard.option_as_alt,
+            mode,
+            &mut self.warnings,
+        );
         true
     }
 

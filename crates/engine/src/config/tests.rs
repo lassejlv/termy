@@ -32,6 +32,9 @@ opacity = 0.9
 style = "bar"
 blink = false
 
+[keyboard]
+option_as_alt = "left"
+
 [scrollback]
 lines = 5000
 
@@ -74,6 +77,7 @@ palette = [
             blink: false
         }
     );
+    assert_eq!(config.keyboard.option_as_alt, OptionAsAlt::Left);
     assert_eq!(config.scrollback.lines, 5000);
     assert_eq!(config.shell.program.as_deref(), Some("/bin/zsh"));
     assert_eq!(config.shell.args, ["-l", "-i"]);
@@ -181,6 +185,10 @@ fn bad_values_warn_and_keep_defaults() {
         (
             "cursor.blink = \"yes\"",
             "`cursor.blink` must be true or false, got \"yes\"",
+        ),
+        (
+            "keyboard.option_as_alt = \"meta\"",
+            "`keyboard.option_as_alt` must be \"none\", \"left\", \"right\" or \"both\", got \"meta\"",
         ),
         (
             "scrollback.lines = 1_000_000",

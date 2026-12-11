@@ -18,6 +18,9 @@ opacity = 1.0                  # 0 (transparent) to 1 (opaque)
 style = "block"   # "block", "bar" or "underline"
 blink = true
 
+[keyboard]
+option_as_alt = "none"   # macOS: Option keys that act as Alt: "none", "left", "right" or "both"
+
 [scrollback]
 lines = 10000   # lines of history, 0 to 100000
 
