@@ -37,7 +37,7 @@ impl Size {
             Size::Auto => None,
             Size::Cells(n) => Some(n.saturating_mul(cell)),
             Size::Pixels(n) => Some(n),
-            Size::Percent(p) => Some(session * p / 100),
+            Size::Percent(p) => Some((u64::from(session) * u64::from(p) / 100) as u32),
         }
         .map(|v| v.clamp(1, MAX_SIDE * 4))
     }
@@ -179,11 +179,17 @@ impl Graphics {
         let image = decode(data, s.index, self.store.limit())?;
         let animated = image.frames.len() > 1;
         let px = size(args, (image.width, image.height), s.cell, session);
+        // Aspect-ratio expansion can exceed the requested side limit by the
+        // entire height of a one-pixel-wide source.
+        let footprint = (px.0.div_ceil(s.cell.width), px.1.div_ceil(s.cell.height));
+        if footprint.0 > MAX_SIDE || footprint.1 > MAX_SIDE {
+            return None;
+        }
         let at = (s.cursor_line, s.cursor_x);
         // Text overwrites an image cell by cell, as in iTerm2 (not animations' other frames).
         let id: ImageId = self.place_image(at, image, ((0, 0), Some(px)), !animated, s.cell);
         self.store.get(id)?;
-        Some((px.0.div_ceil(s.cell.width), px.1.div_ceil(s.cell.height)))
+        Some(footprint)
     }
 
     /// `MultipartFile=`: a transfer starts (replacing an unfinished one).

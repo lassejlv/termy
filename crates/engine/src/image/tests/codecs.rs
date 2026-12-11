@@ -107,5 +107,20 @@ fn hostile_sizes_are_refused() {
     assert!(jpeg::decode(&case.data, 16, 1 << 20).is_err());
     assert!(jpeg::decode(&case.data, 100, 100).is_err());
     assert!(jpeg::decode(&case.data[..case.data.len() / 2], 100, 1 << 20).is_ok());
+    let marker = case
+        .data
+        .windows(2)
+        .position(|w| w == [0xff, 0xc0])
+        .unwrap();
+    let mut duplicate = case.data.clone();
+    let length = u16::from_be_bytes([case.data[marker + 2], case.data[marker + 3]]) as usize;
+    duplicate.splice(
+        marker..marker,
+        case.data[marker..marker + 2 + length].iter().copied(),
+    );
+    assert_eq!(
+        jpeg::decode(&duplicate, 100, 1 << 20).unwrap_err().0,
+        "duplicate frame"
+    );
     assert!(jpeg::decode(b"\xff\xd8\xff\xd9", 100, 1 << 20).is_err());
 }

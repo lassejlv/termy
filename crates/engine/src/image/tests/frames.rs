@@ -39,6 +39,22 @@ fn t(k: &mut Kitty, over: &str, payload: &[u8], frame: u32) {
 }
 
 #[test]
+fn frame_clipping_metadata_and_placement_limits() {
+    let mut k = Kitty::with_limit(cost(4, 3) + 4 * 3 * 4);
+    assert_eq!(k.li("a=t", None).unwrap().code, "OK");
+    let before = k.image(1).frames[0].rgba.clone();
+    t(&mut k, "r=1,x=1000", &[b'2'; 36], 1);
+    assert_eq!(k.image(1).frames[0].rgba, before);
+    assert_eq!(
+        k.li("", None).unwrap().code,
+        "ENOSPC",
+        "metadata counts too"
+    );
+    assert_eq!(k.reply("a=p,i=1,r=1000000000", &[]).unwrap().code, "EINVAL");
+    assert!(k.g.placements[0].is_empty());
+}
+
+#[test]
 fn frame_loading() {
     let mut k = Kitty::new();
     assert_eq!(k.li("", None).unwrap().code, "ENOENT");

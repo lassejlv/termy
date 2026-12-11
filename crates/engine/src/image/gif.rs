@@ -52,8 +52,13 @@ impl<'a> Reader<'a> {
                 return Ok(());
             }
             let block = self.bytes(n)?;
-            if out.len() < limit {
-                out.extend_from_slice(block);
+            let take = n.min(limit.saturating_sub(out.len()));
+            if take > 0 {
+                if out.len() + take > out.capacity() {
+                    let capacity = (out.capacity() * 2).max(out.len() + take).min(limit);
+                    out.reserve_exact(capacity - out.len());
+                }
+                out.extend_from_slice(&block[..take]);
             }
         }
     }
@@ -218,7 +223,7 @@ pub fn decode(data: &[u8], max_side: u32, max_bytes: usize) -> Result<Gif, GifEr
                     return Err(GifError("bad frame rectangle"));
                 }
                 let pixels = w as usize * h as usize;
-                let frame_cost = size + size_of::<super::store::Frame>();
+                let frame_cost = size.saturating_add(size_of::<super::store::Frame>());
                 // Include the working canvas, disposal backup and index buffer.
                 let scratch = size
                     .saturating_mul(1 + usize::from(control.disposal == 3))
@@ -234,6 +239,9 @@ pub fn decode(data: &[u8], max_side: u32, max_bytes: usize) -> Result<Gif, GifEr
                 let min_size = r.u8()?;
                 lzw_data.clear();
                 let available = max_bytes - scratch - (frames.len() + 1) * frame_cost;
+                if lzw_data.capacity() > available {
+                    lzw_data = Vec::new();
+                }
                 r.sub_blocks(&mut lzw_data, available.saturating_add(1))?;
                 if lzw_data.len() > available {
                     break;
@@ -265,6 +273,7 @@ pub fn decode(data: &[u8], max_side: u32, max_bytes: usize) -> Result<Gif, GifEr
                         canvas[at..at + 4].copy_from_slice(&[red, green, blue, 255]);
                     }
                 }
+                frames.reserve_exact(1);
                 frames.push((canvas.clone(), control.delay_ms));
                 match (control.disposal, saved) {
                     (2, _) => {
