@@ -163,15 +163,8 @@ impl Pane {
             return None;
         };
         let foreground = session.foreground_pid()?;
-        (foreground != session.pid()).then(|| program_name(foreground))
+        (foreground != session.pid()).then(|| {
+            termy_engine::process_name(foreground).unwrap_or_else(|| "A program".to_owned())
+        })
     }
-}
-
-/// A process's name where the system says (`/proc` on Linux), else a generic one.
-fn program_name(pid: u32) -> String {
-    std::fs::read_to_string(format!("/proc/{pid}/comm"))
-        .ok()
-        .map(|name| name.trim().to_owned())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "A program".to_owned())
 }

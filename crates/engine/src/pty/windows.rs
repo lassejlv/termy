@@ -399,3 +399,9 @@ fn ascii_upper(c: u16) -> u16 {
 fn wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain([0]).collect()
 }
+
+/// The name of process `pid`. The terminal's foreground process isn't known on Windows
+/// (`Pty::foreground_pid`), so nothing asks for one.
+pub fn process_name(_pid: u32) -> Option<String> {
+    None
+}

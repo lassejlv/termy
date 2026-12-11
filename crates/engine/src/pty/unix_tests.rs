@@ -206,3 +206,18 @@ fn helper_exit_fd_reports_status_and_kill() {
         assert_eq!(pty.wait().unwrap().signal(), Some(9));
     });
 }
+
+#[test]
+fn process_names_come_from_the_system() {
+    // Command::spawn returns once the child has exec'd, so it is already `sleep`.
+    let opts = PtyOptions {
+        program: Some("sleep".into()),
+        args: vec!["5".into()],
+        cols: 80,
+        rows: 24,
+        ..PtyOptions::default()
+    };
+    let pty = Pty::spawn(&opts).expect("spawn");
+    assert_eq!(process_name(pty.pid()).as_deref(), Some("sleep"));
+    assert_eq!(process_name(u32::MAX), None);
+}

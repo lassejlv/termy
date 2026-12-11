@@ -24,7 +24,7 @@ pub use input::{
     encode_mouse, encode_paste, encode_scroll,
 };
 pub use parser::{Params, Parser, Perform};
-pub use pty::{Pty, PtyOptions};
+pub use pty::{Pty, PtyOptions, process_name};
 pub use search::{Case, Direction, Match, Point, Query};
 pub use selection::{DEFAULT_WORD_SEPARATORS, Selection, SelectionMode};
 pub use session::{Session, SessionOptions};

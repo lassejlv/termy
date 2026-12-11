@@ -266,3 +266,29 @@ fn set_winsize(fd: RawFd, cols: u16, rows: u16, px_w: u16, px_h: u16) -> io::Res
     // SAFETY: TIOCSWINSZ reads one `Winsize` through the pointer.
     sys::cvt(unsafe { sys::ioctl(fd, sys::TIOCSWINSZ, &ws as *const sys::Winsize) }).map(drop)
 }
+
+/// The name of process `pid`, as the system reports it: `/proc/<pid>/comm` on Linux,
+/// `proc_name` on macOS. None when it can't be read (or elsewhere).
+pub fn process_name(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    #[cfg(target_os = "macos")]
+    let name = {
+        let mut buf = [0u8; 256];
+        // SAFETY: proc_name writes at most `size` bytes into the buffer.
+        let n = unsafe {
+            sys::proc_name(
+                c_int::try_from(pid).ok()?,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+            )
+        };
+        String::from_utf8_lossy(&buf[..usize::try_from(n).ok()?]).into_owned()
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let name = {
+        let _ = pid;
+        String::new()
+    };
+    Some(name.trim().to_owned()).filter(|name| !name.is_empty())
+}

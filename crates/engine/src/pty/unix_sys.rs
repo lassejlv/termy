@@ -133,6 +133,8 @@ unsafe extern "C" {
     pub fn poll(fds: *mut PollFd, nfds: NFds, timeout: c_int) -> c_int;
     pub fn setsid() -> c_int;
     pub fn tcgetpgrp(fd: c_int) -> c_int;
+    #[cfg(target_os = "macos")]
+    pub fn proc_name(pid: c_int, buffer: *mut std::ffi::c_void, size: u32) -> c_int;
     pub fn signal(sig: c_int, handler: usize) -> usize;
     pub fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
     pub fn kill(pid: c_int, sig: c_int) -> c_int;

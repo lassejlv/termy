@@ -18,11 +18,11 @@ pub(crate) mod windows_sys;
 use std::path::PathBuf;
 
 #[cfg(unix)]
-pub use unix::{Pty, default_shell};
+pub use unix::{Pty, default_shell, process_name};
 #[cfg(all(unix, test))]
 pub(crate) use unix_exit::without_kernel_exit_fd;
 #[cfg(windows)]
-pub use windows::{Pty, default_shell};
+pub use windows::{Pty, default_shell, process_name};
 
 /// What to run and how big the terminal is.
 #[derive(Clone, Debug, PartialEq, Eq)]
