@@ -6,6 +6,7 @@
 //! cargo run -p termy -- --snap out/ls.png --scene ls --scale 2   # a PNG of one, no window
 //! ```
 
+mod a11y;
 mod actions;
 mod app;
 mod app_actions;

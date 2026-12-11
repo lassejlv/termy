@@ -269,6 +269,7 @@ pub fn on_drag(s: &mut Term, d: &mut Drag, tx: &mut Tx) {
             if button == MouseButton::Left && s.selection().is_some_and(|sel| sel.range().is_some())
             {
                 let text = s.selected_text();
+                crate::a11y::selected(tx, &text);
                 if s.config.selection.copy_on_select {
                     tx.copy(text.clone());
                 }

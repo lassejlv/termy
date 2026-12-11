@@ -60,6 +60,8 @@ pub struct Term {
     pub preedit: Option<String>,
     /// Keys whose press the window kept for itself, so their releases aren't reported.
     pub taken: keys::Taken,
+    /// What a connected screen reader is told.
+    pub speech: crate::a11y::Speech,
     /// When the visual bell started, while it shows.
     pub bell: Option<f64>,
     /// A close waiting for the user to confirm it.
@@ -224,6 +226,7 @@ impl Term {
             last_input: 0.0,
             preedit: None,
             taken: keys::Taken::default(),
+            speech: crate::a11y::Speech::default(),
             bell: None,
             confirm: None,
 
@@ -392,6 +395,7 @@ impl Term {
     /// brings the view back to the bottom as in other terminals. Reports (focus, mouse) leave
     /// a scrolled-back view where it is.
     pub fn type_with(&mut self, f: impl FnOnce(&InputModes, &mut Vec<u8>)) {
+        crate::a11y::typed(self);
         if self.send_with(f) {
             self.refresh(View::Bottom, false);
         }
@@ -614,6 +618,7 @@ fn poll(s: &mut Term, now: f64, tx: &mut Tx) -> bool {
         });
     }
     changed |= s.poll_extras(now, !changed, tx);
+    changed |= crate::a11y::poll(s, now, tx);
     if changed && let Some(trace) = &s.trace {
         trace.borrow_mut().changed();
     }

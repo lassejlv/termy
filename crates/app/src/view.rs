@@ -111,6 +111,7 @@ pub fn view(s: &Term, cx: &mut Cx<Term>) -> El {
         let tint = color(s.theme().foreground).alpha(0.08);
         root = root.child(
             el().key("bell")
+                .a11y_hidden()
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
@@ -120,7 +121,7 @@ pub fn view(s: &Term, cx: &mut Cx<Term>) -> El {
     for layer in crate::overlay::view(s, band.bottom(), blur) {
         root = root.child(layer);
     }
-    root
+    root.child(crate::a11y::watch(cx.a11y_active()))
 }
 
 /// The window's frame as Rune reports it. `TERMY_CHROME=mac` lays the window out as macOS
@@ -203,9 +204,22 @@ fn pane_view(s: &Term, p: &Pane, focused: bool, many: bool, alpha: f32) -> El {
         .key("grid")
         .instant_changes()
         .transition(rune::Transition::none())
-        .label("Terminal")
         .absolute(m.pad[0], m.pad[1])
         .size(f32::from(cols) * m.cell_w, f32::from(rows) * m.cell_h);
+    if s.speech.active {
+        screen = screen.label(crate::a11y::pane_name(s, p));
+        if let Some(cwd) = &p.cwd {
+            screen = screen.description(cwd.display().to_string());
+        }
+        if focused && s.focused && p.search.is_none() {
+            screen = screen.a11y_focused();
+        }
+        if focused {
+            pane = pane.child(crate::a11y::scrollback(&s.speech.history));
+        }
+    } else {
+        screen = screen.label_static("Terminal");
+    }
     if focused && let Some(c) = &p.screen.caret {
         screen = screen.grid_caret(c.col, c.row);
     }
@@ -218,12 +232,12 @@ fn pane_view(s: &Term, p: &Pane, focused: bool, many: bool, alpha: f32) -> El {
         .child(screen)
         .children(images(Layer::Over));
     for d in p.screen.doubles() {
-        pane = pane.child(double_row(m, cols, d));
+        pane = pane.child(double_row(m, cols, d).a11y_hidden());
     }
     if let Some(c) = &p.screen.caret
         && (!focused || s.blink_on || !s.focused)
     {
-        pane = pane.child(caret(m, c, focused && s.focused));
+        pane = pane.child(caret(m, c, focused && s.focused).a11y_hidden());
     }
     if focused {
         let [cx, cy] = match &p.screen.caret {
@@ -243,6 +257,7 @@ fn pane_view(s: &Term, p: &Pane, focused: bool, many: bool, alpha: f32) -> El {
             pane = pane.child(
                 el().key("ime")
                     .transition(rune::Transition::none())
+                    .a11y_hidden()
                     .absolute(cx, cy)
                     .size(m.cell_w, m.cell_h)
                     .ime_cursor()
@@ -286,6 +301,7 @@ fn divider(s: &Term, d: &Divider) -> El {
     };
     el().key(format!("divider-{split}"))
         .transition_motion(rune::Spring::new(0.15, 0.0), rune::Spring::new(0.10, 0.0))
+        .a11y_hidden()
         .absolute(gx, gy)
         .size(gw, gh)
         .cursor(cursor)
@@ -382,7 +398,12 @@ fn notice_box(s: &Term, notice: &Notice) -> El {
         line_height: 18.0,
         ..m.ui
     };
-    let mut line = row().key("notice").gap(8.0).center_y().min_w(0.0);
+    let mut line = row()
+        .key("notice")
+        .role("status")
+        .gap(8.0)
+        .center_y()
+        .min_w(0.0);
     if notice.alert {
         line = line.child(
             el().size(6.0, 6.0)

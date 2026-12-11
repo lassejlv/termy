@@ -56,6 +56,7 @@ impl Term {
 pub fn field(edit: &TextEdit, index: usize, style: TextStyle, ink: Color) -> El {
     text_input(edit, style)
         .key(FIELD)
+        .label_static("Tab name")
         .single_line()
         .caret(ink, ink.alpha(0.25))
         .on_edit_opt(move |s: &mut Term| s.tabs.get_mut(index)?.rename.as_mut())

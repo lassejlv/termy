@@ -20,6 +20,11 @@ pub fn tab(tab: &Tab, tabs: &TabsConfig) -> String {
     titled(tab.name.as_deref(), tab.focused(), tabs)
 }
 
+/// What pane `pane` is called among its tab's panes: its title, as for a tab without a name.
+pub fn pane(pane: &Pane, tabs: &TabsConfig) -> String {
+    titled(None, pane, tabs)
+}
+
 fn titled(name: Option<&str>, pane: &Pane, tabs: &TabsConfig) -> String {
     tabs.title_sources()
         .into_iter()

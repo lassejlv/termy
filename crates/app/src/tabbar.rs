@@ -46,6 +46,8 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
     let mac = chrome::mac();
     let mut tabs = row()
         .key("tabs")
+        .role("tablist")
+        .label_static("Tabs")
         .h(CONTROL)
         .gap(TAB_GAP)
         .grow(1.0)
@@ -137,9 +139,10 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
                     .fill(color(mark)),
             );
         }
+        let name = crate::title::tab(tab, &s.config.tabs);
         title = title.child(match &tab.rename {
             Some(field) => crate::rename::field(field, i, style, fg),
-            None => text(crate::title::tab(tab, &s.config.tabs))
+            None => text(name.clone())
                 .font(style)
                 .color(focused.work.title_color.map(color).unwrap_or(if active {
                     fg
@@ -151,6 +154,10 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
         });
         let mut label = row()
             .key(format!("session-{}", tab.id))
+            .role("tab")
+            .label(name)
+            .a11y_selected(active)
+            .position_in_set(i + 1, s.tabs.len())
             .h(CONTROL)
             .px(CLOSE + 8.0)
             .center()
@@ -183,8 +190,7 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
             label = label.child(bar);
         }
         if close {
-            let button = el()
-                .key("close")
+            let button = crate::a11y::icon_button(el().key("close"), "Close tab")
                 .size(CLOSE, CLOSE)
                 .radius(4.0)
                 .center()
@@ -203,7 +209,7 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
         tabs = tabs.child(crate::motion::tab(label));
     }
     tabs = tabs.child(
-        el().key("new-tab")
+        crate::a11y::icon_button(el().key("new-tab"), "New tab")
             .size(CONTROL, CONTROL)
             .radius(6.0)
             .center()

@@ -317,6 +317,7 @@ fn the_working_directory_follows_osc_7() {
     );
 }
 
+mod a11y;
 mod bidi;
 mod clipboard;
 mod extras;

@@ -63,6 +63,7 @@ pub fn find_panel(s: &Term, p: &Pane, top: f32, search: &Search, blur: Blur) -> 
     };
     let field = text_input(&search.field, style)
         .key(FIELD)
+        .label_static("Find")
         .single_line()
         .placeholder("Find", muted)
         .caret(fg, fg.alpha(0.25))
@@ -73,8 +74,28 @@ pub fn find_panel(s: &Term, p: &Pane, top: f32, search: &Search, blur: Blur) -> 
         })
         .grow(1.0)
         .min_w(0.0);
+    // The field and the count in a row of their own: the count coming and going between the
+    // field and the buttons made screen readers lose the button after it.
+    let mut query = row()
+        .key("find-field")
+        .gap(2.0)
+        .center_y()
+        .grow(1.0)
+        .min_w(0.0)
+        .child(field);
+    if let Some((count, ink)) = count {
+        query = query.child(
+            text(count)
+                .font(style)
+                .color(ink)
+                .px(4.0)
+                .live_region(rune::LiveRegion::Polite),
+        );
+    }
     let mut panel = row()
         .key("search")
+        .role("search")
+        .label_static("Find")
         .w(WIDTH.min(p.rect[2] - 2.0 * INSET).max(0.0))
         .h(CONTROL + 2.0 * PAD)
         .padding(PAD)
@@ -84,55 +105,68 @@ pub fn find_panel(s: &Term, p: &Pane, top: f32, search: &Search, blur: Blur) -> 
         .shadow(6.0, 20.0, rune::Color::BLACK.alpha(0.28))
         .child(
             el().size(CONTROL - 4.0, CONTROL)
+                .a11y_hidden()
                 .center()
                 .child(icon(&FIND, 14.0).color(muted)),
         )
-        .child(field);
-    if let Some((count, ink)) = count {
-        panel = panel.child(text(count).font(style).color(ink).px(4.0));
-    }
+        .child(query);
     let on = search.case_sensitive;
     let regex = search.regex;
     panel = panel
         .child(
             button(
                 "find-regex",
+                "Regular expression",
                 &REGEX,
                 if regex { fg } else { muted },
                 regex,
                 fg,
             )
+            .checked(regex)
             .on_press(|s: &mut Term, tx: &mut Tx| {
                 tx.instant();
                 s.toggle_search_regex();
             }),
         )
         .child(
-            button("find-case", &CASE, if on { fg } else { muted }, on, fg).on_press(
+            button(
+                "find-case",
+                "Match case",
+                &CASE,
+                if on { fg } else { muted },
+                on,
+                fg,
+            )
+            .checked(on)
+            .on_press(|s: &mut Term, tx: &mut Tx| {
+                tx.instant();
+                s.toggle_search_case();
+            }),
+        )
+        .child(
+            button("find-prev", "Previous match", &UP, muted, false, fg).on_press(
                 |s: &mut Term, tx: &mut Tx| {
                     tx.instant();
-                    s.toggle_search_case();
+                    s.search_step(Direction::Backward);
                 },
             ),
         )
         .child(
-            button("find-prev", &UP, muted, false, fg).on_press(|s: &mut Term, tx: &mut Tx| {
-                tx.instant();
-                s.search_step(Direction::Backward);
-            }),
+            button("find-next", "Next match", &DOWN, muted, false, fg).on_press(
+                |s: &mut Term, tx: &mut Tx| {
+                    tx.instant();
+                    s.search_step(Direction::Forward);
+                },
+            ),
         )
-        .child(button("find-next", &DOWN, muted, false, fg).on_press(
-            |s: &mut Term, tx: &mut Tx| {
-                tx.instant();
-                s.search_step(Direction::Forward);
-            },
-        ))
-        .child(button("find-close", &CLOSE, muted, false, fg).on_press(
-            |s: &mut Term, tx: &mut Tx| {
-                crate::motion::reflow(tx);
-                s.toggle_search();
-            },
-        ));
+        .child(
+            button("find-close", "Close", &CLOSE, muted, false, fg).on_press(
+                |s: &mut Term, tx: &mut Tx| {
+                    crate::motion::reflow(tx);
+                    s.toggle_search();
+                },
+            ),
+        );
     let bg = color(theme.background);
     panel = if cfg!(target_os = "macos") && blur == Blur::Tinted {
         panel
@@ -151,15 +185,18 @@ pub fn find_panel(s: &Term, p: &Pane, top: f32, search: &Search, blur: Blur) -> 
         .child(panel)
 }
 
-/// A square icon button one control high: `ink` for its icon, a quiet fill while `on`.
+/// A square icon button one control high, `name` to a screen reader: `ink` for its icon, a
+/// quiet fill while `on`.
 fn button(
     key: &'static str,
+    name: &'static str,
     glyph: &'static Icon,
     ink: rune::Color,
     on: bool,
     fg: rune::Color,
 ) -> El {
     el().key(key)
+        .label_static(name)
         .size(CONTROL, CONTROL)
         .radius(10.0)
         .center()
