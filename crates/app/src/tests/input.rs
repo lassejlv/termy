@@ -8,10 +8,21 @@ use super::*;
 /// A key press as a native window delivers it: the physical key, the logical key and the
 /// character the key types with no modifiers on the active layout.
 fn press_physical(rt: &mut Runtime<Term>, code: PhysicalKeyCode, key: Key, mods: Mods, base: char) {
+    physical_key(rt, code, key, mods, base, true);
+}
+
+fn physical_key(
+    rt: &mut Runtime<Term>,
+    code: PhysicalKeyCode,
+    key: Key,
+    mods: Mods,
+    base: char,
+    pressed: bool,
+) {
     let physical = PhysicalInput::Key {
         key: code,
         mods,
-        pressed: true,
+        pressed,
         repeat: false,
         text: None,
         consumed_mods: Default::default(),
@@ -137,4 +148,70 @@ fn copy_and_paste_chords_work_on_a_non_latin_layout() {
     );
     rt.frame(FRAME);
     assert_eq!(sent(&mut rt), "привет".as_bytes());
+}
+
+#[test]
+fn releases_of_keys_the_window_kept_are_not_reported() {
+    let mut rt = runtime("\x1b[>3u");
+    let ctrl_shift = Mods {
+        shift: true,
+        ..ctrl()
+    };
+    let copy = |rt: &mut Runtime<Term>, pressed| {
+        physical_key(
+            rt,
+            PhysicalKeyCode::KeyC,
+            Key::Command('c'),
+            ctrl_shift,
+            'c',
+            pressed,
+        );
+    };
+    copy(&mut rt, true);
+    copy(&mut rt, false);
+    assert!(
+        sent(&mut rt).is_empty(),
+        "the copy chord's release stays with the window"
+    );
+    let a = |rt: &mut Runtime<Term>, pressed| {
+        physical_key(
+            rt,
+            PhysicalKeyCode::KeyA,
+            text("a"),
+            Mods::default(),
+            'a',
+            pressed,
+        );
+    };
+    a(&mut rt, true);
+    a(&mut rt, false);
+    assert_eq!(
+        sent(&mut rt),
+        b"a\x1b[97;1:3u",
+        "an unbound key reports both"
+    );
+    let find = Mods {
+        shift: true,
+        ..ctrl()
+    };
+    physical_key(
+        &mut rt,
+        PhysicalKeyCode::KeyF,
+        Key::Command('f'),
+        find,
+        'f',
+        true,
+    );
+    a(&mut rt, true);
+    physical_key(
+        &mut rt,
+        PhysicalKeyCode::KeyF,
+        Key::Command('f'),
+        find,
+        'f',
+        false,
+    );
+    a(&mut rt, false);
+    assert!(sent(&mut rt).is_empty(), "keys typed into the search bar");
+    assert_eq!(rt.state.search.as_ref().map(|s| s.text.as_str()), Some("a"));
 }

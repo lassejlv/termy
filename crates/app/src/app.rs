@@ -64,6 +64,8 @@ pub struct Term {
     /// What the input method is composing, drawn at the cursor.
     pub preedit: Option<String>,
     pub pointer: Pointer,
+    /// Keys whose press the window kept for itself, so their releases aren't reported.
+    pub taken: keys::Taken,
     /// The OSC 8 link under the pointer, underlined and opened by Ctrl/⌘+click.
     pub hover: Option<Hyperlink>,
     /// The shell's working directory (OSC 7), for windows opened from this one.
@@ -170,6 +172,7 @@ impl Term {
             modes: InputModes::default(),
             preedit: None,
             pointer: Pointer::default(),
+            taken: keys::Taken::default(),
             hover: None,
             cwd: None,
             bell: None,
@@ -585,6 +588,9 @@ pub fn on_paste(s: &mut Term, text: &str, tx: &mut Tx) {
 fn on_focus(s: &mut Term, focused: bool, tx: &mut Tx) {
     tx.instant();
     s.focused = focused;
+    if !focused {
+        s.taken.clear();
+    }
     s.touch(tx);
     if focused && let Some(window) = &s.window {
         window.flash(false);

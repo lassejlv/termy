@@ -12,11 +12,13 @@ use crate::app::Term;
 pub fn on_key(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
     tx.instant();
     if let Some(action) = binding(&s.config.keybindings, ev, tx.key_base(), s.modes.alt_screen) {
+        s.taken.add(tx.physical_key(), &ev.key);
         s.touch(tx);
         s.run(action, tx);
         return true;
     }
     if s.search.is_some() {
+        s.taken.add(tx.physical_key(), &ev.key);
         s.search_key(ev, tx);
         return true;
     }
@@ -35,13 +37,56 @@ pub fn on_key(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
     send(s, ev, action, tx)
 }
 
-/// Key releases, which only the kitty protocol's event types report.
+/// Key releases, which only the kitty protocol's event types report, and only for keys whose
+/// press the application got.
 pub fn on_key_up(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
+    if s.taken.release(tx.physical_key(), &ev.key) {
+        return true;
+    }
     if s.modes.kitty_flags & KittyFlags::REPORT_EVENT_TYPES == 0 {
         return false;
     }
     tx.instant();
     send(s, ev, KeyAction::Release, tx)
+}
+
+/// Keys held down whose press a keybinding or the search bar took: their releases stay with
+/// the window too.
+#[derive(Default)]
+pub struct Taken(Vec<(Option<PhysicalKeyCode>, RuneKey)>);
+
+impl Taken {
+    fn add(&mut self, physical: Option<PhysicalKeyCode>, key: &RuneKey) {
+        if !self.0.iter().any(|taken| same(taken, physical, key)) {
+            self.0.push((physical, key.clone()));
+        }
+    }
+
+    /// Whether this release ends a taken press, which it forgets.
+    fn release(&mut self, physical: Option<PhysicalKeyCode>, key: &RuneKey) -> bool {
+        let Some(i) = self.0.iter().position(|taken| same(taken, physical, key)) else {
+            return false;
+        };
+        self.0.swap_remove(i);
+        true
+    }
+
+    /// The window lost the keyboard: no release will come.
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// The same key: by where it sits when both events say, else by what it is.
+fn same(
+    (taken, taken_key): &(Option<PhysicalKeyCode>, RuneKey),
+    physical: Option<PhysicalKeyCode>,
+    key: &RuneKey,
+) -> bool {
+    match (taken, physical) {
+        (Some(a), Some(b)) => *a == b,
+        _ => taken_key == key,
+    }
 }
 
 fn send(s: &mut Term, ev: &RuneKeyEvent, action: KeyAction, tx: &mut Tx) -> bool {
