@@ -80,3 +80,29 @@ fn records_and_their_event() {
         termy_terminal_free(t);
     }
 }
+
+#[test]
+fn progress_and_its_event() {
+    let t = termy_terminal_new(20, 3, 100);
+    unsafe {
+        feed(t, b"\x1b]9;4;1;42\x1b\\");
+        let mut ev = std::mem::zeroed::<TermyEvent>();
+        assert!(termy_terminal_next_event(t, &mut ev));
+        assert_eq!(ev.kind, TERMY_EVENT_PROGRESS);
+        let (mut state, mut value) = (0, 0);
+        assert_eq!(termy_terminal_progress(t, &mut state, &mut value), TERMY_OK);
+        assert_eq!((state, value), (TERMY_PROGRESS_NORMAL, 42));
+        feed(t, b"\x1b]9;4;3\x07");
+        assert_eq!(termy_terminal_progress(t, &mut state, &mut value), TERMY_OK);
+        assert_eq!((state, value), (TERMY_PROGRESS_INDETERMINATE, 42));
+        assert_eq!(
+            termy_terminal_progress(null(), &mut state, &mut value),
+            TERMY_ERR_NULL
+        );
+        assert_eq!(
+            termy_terminal_progress(t, std::ptr::null_mut(), &mut value),
+            TERMY_ERR_NULL
+        );
+        termy_terminal_free(t);
+    }
+}

@@ -1,7 +1,7 @@
 mod common;
 
 use common::*;
-use termy_engine::{Command, Direction, Event, ShellMarks, Terminal};
+use termy_engine::{Command, Direction, Event, Progress, ProgressState, ShellMarks, Terminal};
 
 const A: &str = "\x1b]133;A\x07";
 const B: &str = "\x1b]133;B\x07";
@@ -142,6 +142,11 @@ fn notifications() {
                 title: String::new(),
                 body: "Build done".into()
             },
+            // ConEmu's OSC 9;4 is progress, never a notification.
+            Event::Progress(Progress {
+                state: ProgressState::Normal,
+                value: 50
+            }),
             Event::Notification {
                 title: "Title".into(),
                 body: "Body;more".into()

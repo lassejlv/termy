@@ -31,6 +31,8 @@ pub enum Event {
     /// OSC 7501 changed the program status records: read them with
     /// `Terminal::program_status`.
     ProgramStatus,
+    /// OSC 9;4 changed the progress (also `Terminal::progress`).
+    Progress(super::Progress),
 }
 
 impl Event {
@@ -44,6 +46,7 @@ impl Event {
             Event::Cwd(_) => Some(2),
             Event::ResizeRequest { .. } => Some(3),
             Event::ProgramStatus => Some(4),
+            Event::Progress(_) => Some(5),
             Event::ClipboardStore { selection, .. } => Some(256 + *selection as usize),
             Event::ClipboardLoad { selection } => Some(512 + *selection as usize),
             Event::ClipboardReadRequest { .. } => Some(4),
@@ -60,7 +63,8 @@ impl Event {
             | Event::ClipboardLoad { .. }
             | Event::ClipboardReadRequest { .. }
             | Event::ResizeRequest { .. }
-            | Event::ProgramStatus => 0,
+            | Event::ProgramStatus
+            | Event::Progress(_) => 0,
         }
     }
 }

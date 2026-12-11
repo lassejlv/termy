@@ -54,13 +54,11 @@ impl Terminal {
         self.mark_row(y);
     }
 
-    /// OSC 9 ; body (iTerm2); ConEmu's numbered OSC 9 commands are ignored.
+    /// OSC 9 ; body (iTerm2), unless it is one of ConEmu's numbered commands.
     pub(super) fn osc_notify(&mut self, rest: &[u8]) {
-        let head = rest.split(|&b| b == b';').next().unwrap_or_default();
-        if !head.is_empty() && head.iter().all(u8::is_ascii_digit) {
-            return;
+        if !self.osc_conemu(rest) {
+            self.notify(b"", rest);
         }
-        self.notify(b"", rest);
     }
 
     /// OSC 777 ; notify ; title ; body (urxvt).

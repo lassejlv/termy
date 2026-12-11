@@ -23,6 +23,7 @@ mod modes;
 mod osc;
 mod palette;
 mod print;
+mod progress;
 mod sgr;
 mod shell;
 mod status;
@@ -36,6 +37,7 @@ pub use damage::{Damage, Scroll};
 pub use event::Event;
 pub use osc::{Hyperlink, encode_clipboard_reply};
 pub use palette::{Palette, Rgb};
+pub use progress::{Progress, ProgressState};
 pub use shell::Command;
 pub use status::{BlockedKind, ProgramStatus, StatusRecord, StatusState};
 
@@ -193,6 +195,8 @@ pub struct Terminal {
     events: Events,
     /// OSC 7501 records.
     status: ProgramStatus,
+    /// OSC 9;4.
+    progress: Progress,
     damage: Damage,
     display_offset: usize,
     /// A row was made double width or height; until then printing and cursor
@@ -247,6 +251,7 @@ impl Terminal {
             output: Vec::new(),
             events: Events::default(),
             status: ProgramStatus::default(),
+            progress: Progress::default(),
             damage: Damage::new(rows),
             display_offset: 0,
             double_rows: false,

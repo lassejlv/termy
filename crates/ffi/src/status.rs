@@ -1,8 +1,9 @@
-//! What programs report about themselves: OSC 7501 program status records.
+//! What programs report about themselves: OSC 7501 program status records and OSC 9;4
+//! progress.
 
 use std::ffi::c_char;
 
-use termy_engine::{BlockedKind, StatusState};
+use termy_engine::{BlockedKind, ProgressState, StatusState};
 
 use crate::abi::{Error, TermyResult, as_mut, call, query, write};
 use crate::terminal::{TermyTerminal, terminal};
@@ -13,6 +14,13 @@ pub const TERMY_STATUS_WORKING: TermyStatusState = 1;
 pub const TERMY_STATUS_DONE: TermyStatusState = 2;
 pub const TERMY_STATUS_BLOCKED: TermyStatusState = 3;
 pub const TERMY_STATUS_ERROR: TermyStatusState = 4;
+
+pub type TermyProgressState = u32;
+pub const TERMY_PROGRESS_NONE: TermyProgressState = 0;
+pub const TERMY_PROGRESS_NORMAL: TermyProgressState = 1;
+pub const TERMY_PROGRESS_ERROR: TermyProgressState = 2;
+pub const TERMY_PROGRESS_INDETERMINATE: TermyProgressState = 3;
+pub const TERMY_PROGRESS_PAUSED: TermyProgressState = 4;
 
 pub type TermyBlockedKind = u32;
 pub const TERMY_BLOCKED_NONE: TermyBlockedKind = 0;
@@ -99,5 +107,25 @@ pub unsafe extern "C" fn termy_terminal_program_exited(t: *mut TermyTerminal) ->
     call(|| {
         unsafe { as_mut(t) }?.get_mut()?.program_exited();
         Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_progress(
+    t: *const TermyTerminal,
+    state: *mut TermyProgressState,
+    value: *mut u8,
+) -> TermyResult {
+    call(|| {
+        let progress = unsafe { terminal(t) }?.progress();
+        let s = match progress.state {
+            ProgressState::None => TERMY_PROGRESS_NONE,
+            ProgressState::Normal => TERMY_PROGRESS_NORMAL,
+            ProgressState::Error => TERMY_PROGRESS_ERROR,
+            ProgressState::Indeterminate => TERMY_PROGRESS_INDETERMINATE,
+            ProgressState::Paused => TERMY_PROGRESS_PAUSED,
+        };
+        unsafe { write(state, s) }?;
+        unsafe { write(value, progress.value) }
     })
 }

@@ -272,6 +272,7 @@ typedef uint32_t termy_event_kind_t;
 #define TERMY_EVENT_CLIPBOARD_READ_REQUEST 8 /* OSC 52 read (policy ASK): ask the user, then
                                                 termy_terminal_answer_clipboard_read */
 #define TERMY_EVENT_PROGRAM_STATUS 9  /* OSC 7501 changed the program status records */
+#define TERMY_EVENT_PROGRESS 10       /* OSC 9;4 changed the progress (termy_terminal_progress) */
 
 typedef struct termy_event_t {
   termy_event_kind_t kind;
@@ -321,6 +322,25 @@ termy_result_t termy_terminal_scroll_display(termy_terminal_t *terminal, int32_t
 size_t termy_terminal_display_offset(const termy_terminal_t *terminal);
 /* Lines of history above the screen. */
 size_t termy_terminal_history_len(const termy_terminal_t *terminal);
+
+/* ------------------------------------------------------------------------------------------
+ * Progress (OSC 9;4)
+ *
+ * ConEmu's progress report, as Ghostty documents it (https://ghostty.org/docs/vt/osc/conemu).
+ * It has no lifetime: a program killed mid-way leaves its progress behind, so let it lapse
+ * after a while without updates (Ghostty uses about 15 s).
+ * ---------------------------------------------------------------------------------------- */
+
+typedef uint32_t termy_progress_state_t;
+#define TERMY_PROGRESS_NONE 0          /* nothing to show */
+#define TERMY_PROGRESS_NORMAL 1        /* running at value percent */
+#define TERMY_PROGRESS_ERROR 2         /* failed at value percent */
+#define TERMY_PROGRESS_INDETERMINATE 3 /* running, no percentage */
+#define TERMY_PROGRESS_PAUSED 4        /* paused (or warning) at value percent */
+
+/* The last progress report; value is 0-100. */
+termy_result_t termy_terminal_progress(const termy_terminal_t *terminal,
+                                       termy_progress_state_t *state, uint8_t *value);
 
 /* ------------------------------------------------------------------------------------------
  * Program status (OSC 7501)

@@ -98,8 +98,8 @@ reason. Spec links point at the document the behavior follows.
 | OSC 7 working directory | [ghostty](https://ghostty.org/docs/vt/osc/7) | yes | `file://` and `kitty-shell-cwd://`. |
 | OSC 8 hyperlinks | [egmontkob](https://gist.github.com/egmontkob/eb114294efbcd5adb1944c9f3cb5feda) | yes | |
 | OSC 9 notification | [ghostty](https://ghostty.org/docs/vt/osc/9) | yes | |
-| OSC 9;4 progress | [ghostty ConEmu](https://ghostty.org/docs/vt/osc/conemu) | planned | State + `Event::Progress`; the staleness timeout is the embedder's. |
-| OSC 9;9 cwd, other OSC 9;N | ConEmu, kitty | planned | 9;9 reports the directory; 9;1-12 others are ignored, never shown. |
+| OSC 9;4 progress | [ghostty ConEmu](https://ghostty.org/docs/vt/osc/conemu) | yes | States 0-4 with Ghostty's value rules, values clamped to 100, RIS clears. `Terminal::progress`, `Event::Progress`, `termy_terminal_progress`. The staleness timeout (Ghostty: ~15 s) is the embedder's: the engine has no timers. |
+| OSC 9;9 cwd, other OSC 9;N | ConEmu, kitty | yes | 9;9 reports the directory (quotes optional); the other ConEmu commands 9;1-12 are ignored, never shown as notifications. |
 | OSC 10-19 dynamic colors, queries | [ghostty](https://ghostty.org/docs/vt/osc/1x) | partial | 10-12 today; planned 13-19 (pointer, Tektronix, highlight). |
 | OSC 21 kitty color protocol | [kitty](https://sw.kovidgoyal.net/kitty/color-stack/) | planned | Query, set, reset, dynamic; unknown keys reported. |
 | OSC 22 pointer shape | [kitty](https://sw.kovidgoyal.net/kitty/pointer-shapes/), [ghostty](https://ghostty.org/docs/vt/osc/22) | planned | CSS names plus X11 aliases, push/pop stacks per screen, queries. |
