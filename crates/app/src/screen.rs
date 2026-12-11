@@ -14,6 +14,7 @@ use termy_engine::{
 };
 
 use crate::metrics::Metrics;
+use crate::search::Found;
 use crate::selection::{self, Selection};
 use crate::{boxdraw, colors};
 
@@ -26,6 +27,8 @@ pub struct Look<'a> {
     pub hover: Option<&'a Hyperlink>,
     /// Blinking text (SGR 5 and 6) is in its hidden phase.
     pub blink_off: bool,
+    /// Search matches to highlight.
+    pub search: Option<Found<'a>>,
 }
 
 #[derive(Default)]
@@ -86,6 +89,8 @@ pub struct Screen {
     pub reverse: bool,
     pub caret: Option<Caret>,
     builder: Builder,
+    /// Scratch: the search matches on the row being synced.
+    hits: Vec<(u16, u16, bool)>,
 }
 
 impl Screen {
@@ -127,10 +132,20 @@ impl Screen {
             let line = top + yi;
             let selected = look.selection.and_then(|s| s.columns(line, cols));
             let (content, blinks) = fingerprint(t, y, look);
-            let key = mix(
+            let mut key = mix(
                 content,
                 selected.map_or(u64::MAX, |(a, b)| u64::from(a) << 16 | u64::from(b)),
             );
+            self.hits.clear();
+            if let Some(found) = &look.search {
+                found.hits(t.viewport_line(y), cols, &mut self.hits);
+            }
+            for &(a, b, current) in &self.hits {
+                key = mix(
+                    key,
+                    u64::from(a) << 32 | u64::from(b) << 1 | u64::from(current),
+                );
+            }
             let before = line.checked_sub(self.top).and_then(|i| self.prev.get(i));
             if before.is_some_and(|b| b.content != content)
                 && look
@@ -148,7 +163,8 @@ impl Screen {
                 Some(row) => row,
                 None => {
                     out.built += 1;
-                    self.builder.scan(t, y, look, window_bg, selected);
+                    self.builder
+                        .scan(t, y, look, window_bg, selected, &self.hits);
                     let grid = Rc::new(
                         self.builder
                             .grid_row(look.metrics, t.viewport_row(y).wrapped()),
@@ -418,6 +434,7 @@ impl Builder {
         look: &Look<'_>,
         window_bg: Rgb,
         selected: Option<(u16, u16)>,
+        hits: &[(u16, u16, bool)],
     ) {
         self.text.clear();
         self.spans.clear();
@@ -452,7 +469,20 @@ impl Builder {
             }
             .min(cols - x);
             let sel = selected.is_some_and(|(a, b)| x < b && x + width > a);
-            let bg = if sel { look.selection_bg } else { pen.bg };
+            let hit = hits.iter().find(|&&(a, b, _)| x <= b && x + width > a);
+            let pen = match (hit, &look.search) {
+                (Some(&(_, _, current)), Some(f)) => Pen {
+                    fg: f.fg,
+                    bg: if current { f.current_bg } else { f.bg },
+                    ..pen
+                },
+                _ => pen,
+            };
+            let bg = if sel && hit.is_none() {
+                look.selection_bg
+            } else {
+                pen.bg
+            };
             if bg != window_bg {
                 match self.fills.last_mut() {
                     Some(last) if last.1 == x && last.2 == bg => last.1 = x + width,

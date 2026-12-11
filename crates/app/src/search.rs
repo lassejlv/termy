@@ -1,0 +1,200 @@
+//! Search through the scrollback: a bar in the top right corner that takes the keyboard while
+//! it is open, every match on screen highlighted, and the current match scrolled into view.
+//! Enter goes to the next older match, Shift+Enter (or Down) to the next newer one, both
+//! wrapping around; Escape closes the bar.
+
+use rune::{Key, KeyEvent, Tx};
+use termy_engine::{Case, Direction, Match, Point, Query, Rgb, Terminal};
+
+use crate::app::{Term, View};
+
+/// Most matches counted; more show as "9999+".
+pub const COUNT_CAP: usize = 9999;
+/// Most matches highlighted on one screen.
+const VISIBLE_CAP: usize = 4096;
+
+#[derive(Default)]
+pub struct Search {
+    pub text: String,
+    query: Option<Query>,
+    pub current: Option<Match>,
+    /// The current match's place counting from the newest, and how many there are (at most
+    /// [`COUNT_CAP`]).
+    pub count: (usize, usize),
+    /// The matches on screen, oldest first.
+    pub visible: Vec<Match>,
+}
+
+/// What a sync needs to highlight matches.
+#[derive(Clone, Copy)]
+pub struct Found<'a> {
+    pub matches: &'a [Match],
+    pub current: Option<Match>,
+    pub bg: Rgb,
+    pub current_bg: Rgb,
+    pub fg: Rgb,
+}
+
+impl Found<'_> {
+    /// The columns matches cover on absolute `line` (first and last, inclusive), and whether
+    /// each is the current match.
+    pub fn hits(&self, line: u64, cols: u16, out: &mut Vec<(u16, u16, bool)>) {
+        out.clear();
+        let last = cols.saturating_sub(1);
+        for m in self
+            .matches
+            .iter()
+            .filter(|m| (m.start.line..=m.end.line).contains(&line))
+        {
+            let a = if m.start.line == line { m.start.col } else { 0 };
+            let b = if m.end.line == line {
+                m.end.col.min(last)
+            } else {
+                last
+            };
+            out.push((a, b, Some(*m) == self.current));
+        }
+    }
+}
+
+impl Search {
+    fn set_text(&mut self, text: String, t: &Terminal) {
+        self.query = Query::new(&text, Case::Smart);
+        self.text = text;
+        self.current = self
+            .query
+            .as_ref()
+            .and_then(|q| t.search(q, None, Direction::Backward));
+        self.recount(t);
+    }
+
+    /// Moves to the next match in `direction`, wrapping around at the end of the scrollback.
+    fn step(&mut self, direction: Direction, t: &Terminal) {
+        let Some(q) = &self.query else { return };
+        let from = self.current.map(|m| m.start);
+        self.current = t
+            .search(q, from, direction)
+            .or_else(|| t.search(q, None, direction));
+        self.recount(t);
+    }
+
+    fn recount(&mut self, t: &Terminal) {
+        let (Some(q), Some(current)) = (&self.query, self.current) else {
+            self.count = (0, 0);
+            return;
+        };
+        let (mut total, mut newer, mut from) = (0, 0, None::<Point>);
+        while total < COUNT_CAP {
+            let Some(m) = t.search(q, from, Direction::Forward) else {
+                break;
+            };
+            total += 1;
+            newer += usize::from(m.start > current.start);
+            from = Some(m.start);
+        }
+        self.count = (newer + 1, total);
+    }
+
+    /// Finds the matches on screen.
+    pub fn find_visible(&mut self, t: &Terminal) {
+        self.visible.clear();
+        let Some(q) = &self.query else { return };
+        let top = t.viewport_line(0);
+        let bottom = top + u64::from(t.rows());
+        // From the line above, for a match that wraps onto the screen.
+        let mut from = top.checked_sub(1).map(|line| Point { line, col: 0 });
+        while self.visible.len() < VISIBLE_CAP {
+            let found = match from {
+                Some(p) => t.search(q, Some(p), Direction::Forward),
+                None => t.search(q, None, Direction::Forward),
+            };
+            let Some(m) = found.filter(|m| m.start.line < bottom) else {
+                break;
+            };
+            if m.end.line >= top {
+                self.visible.push(m);
+            }
+            from = Some(m.start);
+        }
+    }
+}
+
+impl Term {
+    /// Opens the search bar, or closes it when open.
+    pub fn toggle_search(&mut self) {
+        if self.search.take().is_none() {
+            self.search = Some(Search::default());
+        }
+        self.refresh(View::Keep, true);
+    }
+
+    /// A key while the search bar is open: it edits the text and moves between matches.
+    /// Every key stays with the bar.
+    pub fn search_key(&mut self, ev: &KeyEvent, tx: &mut Tx) {
+        let m = &ev.mods;
+        let plain = !m.ctrl && !m.alt && !m.logo;
+        match &ev.key {
+            Key::Escape => {
+                self.search = None;
+                self.refresh(View::Keep, true);
+            }
+            Key::Enter | Key::Up if !m.shift => self.search_step(Direction::Backward),
+            Key::Enter | Key::Down => self.search_step(Direction::Forward),
+            Key::Backspace => {
+                let mut text = self
+                    .search
+                    .as_ref()
+                    .map(|s| s.text.clone())
+                    .unwrap_or_default();
+                text.pop();
+                self.search_text(text);
+            }
+            Key::Text(t) if plain => self.search_type(t),
+            _ => {}
+        }
+        tx.instant();
+    }
+
+    /// Adds typed or pasted text (its first line) to the search.
+    pub fn search_type(&mut self, typed: &str) {
+        let mut text = self
+            .search
+            .as_ref()
+            .map(|s| s.text.clone())
+            .unwrap_or_default();
+        text.push_str(typed.lines().next().unwrap_or(""));
+        self.search_text(text);
+    }
+
+    fn search_text(&mut self, text: String) {
+        let Some(mut search) = self.search.take() else {
+            return;
+        };
+        self.backend.with_terminal(|t| search.set_text(text, t));
+        self.search = Some(search);
+        self.show_current();
+    }
+
+    fn search_step(&mut self, direction: Direction) {
+        let Some(mut search) = self.search.take() else {
+            return;
+        };
+        self.backend.with_terminal(|t| search.step(direction, t));
+        self.search = Some(search);
+        self.show_current();
+    }
+
+    /// Scrolls the current match to the middle of the screen when it is off screen or under
+    /// the bar (the top two rows), and redraws the highlights.
+    fn show_current(&mut self) {
+        if let Some(m) = self.search.as_ref().and_then(|s| s.current) {
+            self.backend.with_terminal(|t| {
+                if t.line_viewport_row(m.start.line).is_none_or(|row| row < 2) {
+                    let top = m.start.line.saturating_sub(u64::from(t.rows() / 2));
+                    t.scroll_display(t.viewport_line(0) as isize - top as isize);
+                }
+            });
+        }
+        self.refresh(View::Keep, true);
+    }
+}

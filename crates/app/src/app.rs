@@ -15,6 +15,7 @@ use crate::metrics::Metrics;
 use crate::mouse::Pointer;
 use crate::reload::Notice;
 use crate::screen::{Look, Screen};
+use crate::search::{Found, Search};
 use crate::selection::{self, Point, Selection, Unit};
 use crate::{keys, scenes, view};
 
@@ -40,6 +41,8 @@ pub struct Term {
     pub dark: bool,
     /// A config reload's problem, shown until it is fixed or times out.
     pub notice: Option<Notice>,
+    /// The search bar, while it is open.
+    pub search: Option<Search>,
     /// The terminal surface's size in points, which the grid fills.
     pub surface: (f32, f32),
     /// Reloads the config when its file changes; none headless.
@@ -146,6 +149,7 @@ impl Term {
             metrics,
             dark: true,
             notice: None,
+            search: None,
             surface: (0.0, 0.0),
             watch: None,
             screen: Screen::default(),
@@ -211,11 +215,12 @@ impl Term {
             hover,
             dark,
             text_blink_off,
+            search,
             ..
         } = self;
-        let selection_bg = match &config.light_theme {
-            Some(light) if !*dark => light.selection,
-            _ => config.theme.selection,
+        let theme = match &config.light_theme {
+            Some(light) if !*dark => light,
+            _ => &config.theme,
         };
         let synced = backend.with_terminal(|t| {
             let now = (t.history_len(), t.display_offset(), t.is_alt_screen());
@@ -240,12 +245,22 @@ impl Term {
             }
             *last_view = (t.history_len(), t.display_offset(), t.is_alt_screen());
             *modes = t.input_modes();
+            if let Some(search) = search.as_mut() {
+                search.find_visible(t);
+            }
             let look = Look {
                 metrics,
                 selection: selection.as_ref(),
-                selection_bg,
+                selection_bg: theme.selection,
                 hover: hover.as_ref(),
                 blink_off: *text_blink_off,
+                search: search.as_ref().map(|s| Found {
+                    matches: &s.visible,
+                    current: s.current,
+                    bg: theme.palette[3],
+                    current_bg: theme.palette[1],
+                    fg: theme.background,
+                }),
             };
             let synced = screen.sync(t, &look, full);
             t.clear_damage();
@@ -507,6 +522,10 @@ impl Term {
 
 pub fn on_paste(s: &mut Term, text: &str, tx: &mut Tx) {
     tx.instant();
+    if s.search.is_some() {
+        s.search_type(text);
+        return;
+    }
     s.touch(tx);
     s.send_with(|modes, out| encode_paste(text, modes, out));
 }
@@ -524,6 +543,10 @@ fn on_focus(s: &mut Term, focused: bool, tx: &mut Tx) {
 fn on_ime(s: &mut Term, ime: &Ime, tx: &mut Tx) -> bool {
     tx.instant();
     match ime {
+        Ime::Commit(text) if s.search.is_some() => {
+            s.search_type(text);
+            true
+        }
         Ime::Commit(text) => {
             s.preedit = None;
             s.touch(tx);

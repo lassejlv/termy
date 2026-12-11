@@ -1,5 +1,5 @@
 //! What bound chords do (`[keybindings]`): copy and paste, a new window, the font size,
-//! scrolling through history, clearing the scrollback.
+//! search, scrolling through history, clearing the scrollback.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -35,10 +35,8 @@ impl Term {
                 self.selection = None;
                 self.refresh(View::Keep, true);
             }
-            Action::Search
-            | Action::ScrollToPromptPrev
-            | Action::ScrollToPromptNext
-            | Action::SelectLastOutput => {}
+            Action::Search => self.toggle_search(),
+            Action::ScrollToPromptPrev | Action::ScrollToPromptNext | Action::SelectLastOutput => {}
         }
     }
 

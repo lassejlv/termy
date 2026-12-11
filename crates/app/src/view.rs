@@ -3,7 +3,7 @@
 
 use rune::{
     Cursor, Cx, El, ImePurpose, OptionAsAlt, PointerButton, Span, TextStyle, Tx, col, el, grid,
-    rich, spacer, text,
+    rich, row, spacer, text,
 };
 use termy_engine::CursorShape;
 use termy_engine::config::OptionAsAlt as OptionKeys;
@@ -12,6 +12,7 @@ use crate::app::{Term, on_layout, on_paste};
 use crate::colors::color;
 use crate::mouse;
 use crate::screen::Caret;
+use crate::search::{COUNT_CAP, Search};
 
 pub fn view(s: &Term, cx: &mut Cx<Term>) -> El {
     let m = &s.metrics;
@@ -76,6 +77,9 @@ pub fn view(s: &Term, cx: &mut Cx<Term>) -> El {
                 s.set_dark(dark);
             }),
         );
+    }
+    if let Some(search) = &s.search {
+        root = root.child(search_bar(s, search));
     }
     if let Some(notice) = &s.notice {
         root = root.child(notice_box(s, &notice.text));
@@ -184,5 +188,51 @@ fn notice_box(s: &Term, message: &str) -> El {
                         .color(color(theme.foreground))
                         .truncate(),
                 ),
+        )
+}
+
+/// The search bar, in the top right corner over the grid: the text being searched for with a
+/// caret, and which match is current out of how many.
+fn search_bar(s: &Term, search: &Search) -> El {
+    let m = &s.metrics;
+    let theme = s.theme();
+    let fg = color(theme.foreground);
+    let count = match search.count {
+        _ if search.text.is_empty() => String::new(),
+        (_, 0) => "no matches".to_owned(),
+        (at, total) => {
+            let more = if total >= COUNT_CAP { "+" } else { "" };
+            format!("{at}/{total}{more}")
+        }
+    };
+    let field = row()
+        .center_y()
+        .child(
+            text(search.text.as_str())
+                .font(m.style)
+                .color(fg)
+                .truncate(),
+        )
+        .child(el().key("search-caret").size(2.0, m.cell_h).fill(fg));
+    row()
+        .key("search-layer")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .px(m.pad[0])
+        .pt(m.pad[1])
+        .child(spacer())
+        .child(
+            row()
+                .key("search")
+                .w(m.cell_w * 36.0)
+                .center_y()
+                .gap(m.cell_w)
+                .fill(color(theme.selection))
+                .border(1.0, color(theme.palette[4]))
+                .radius(4.0)
+                .padding(6.0)
+                .child(text("Find").font(m.style).color(fg.alpha(0.6)))
+                .child(field.grow(1.0).min_w(0.0))
+                .child(text(count).font(m.style).color(fg.alpha(0.8))),
         )
 }

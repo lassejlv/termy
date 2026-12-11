@@ -16,6 +16,10 @@ pub fn on_key(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
         s.run(action, tx);
         return true;
     }
+    if s.search.is_some() {
+        s.search_key(ev, tx);
+        return true;
+    }
     // Lone modifier presses and releases reach the application only with kitty's "report all
     // keys"; otherwise they stay with the window (an Alt tap, a held modifier for a click).
     if matches!(ev.key, RuneKey::Modifier { .. })
