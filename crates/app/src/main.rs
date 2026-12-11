@@ -20,6 +20,7 @@ mod debug;
 mod dialog;
 mod drop;
 mod editor;
+mod events;
 mod extras;
 mod focus;
 mod images;
