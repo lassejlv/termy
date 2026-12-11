@@ -32,6 +32,7 @@ Everything public is re-exported from `lib.rs`. Linux, macOS and Windows (ConPTY
 | `terminal` | `Terminal`: implements `Perform`; cursor, modes, SGR, tabs, charsets, alt screen, OSC, DSR/DA replies, events, damage | core |
 | `width` | Unicode East Asian width / zero-width and grapheme break tables generated into const arrays; `char_width(u32) -> u8`; UAX #29 cluster boundaries | core |
 | `search` | Literal search over scrollback + screen: `Query` (case-sensitive, insensitive, smart), `Match` / `Point` in absolute line numbers | core |
+| `selection` | The terminal's selection in absolute lines: simple, word, line and block modes, word separators, text extraction, `contains` / `columns` for renderers | TERB-34 |
 | `pty` | `Pty`: spawn a child on a pseudo-terminal, read/write/resize/wait/kill; posix_openpt on Unix, ConPTY on Windows; raw bindings declared in `pty/unix_sys.rs` / `pty/windows_sys.rs` (no libc / windows-sys crates) | io |
 | `input` | Key, mouse, paste and focus encoding (legacy xterm + kitty keyboard protocol) given `InputModes` | io |
 | `config` | `Config` + a small TOML-subset parser in `config/toml.rs` | io |
@@ -107,7 +108,8 @@ impl RowView<'_> {
 ```rust
 pub struct Terminal { .. }
 pub struct TerminalOptions { pub cols: u16, pub rows: u16, pub scrollback_lines: usize,
-    pub cursor_shape: CursorShape, pub cursor_blink: bool, pub palette: Palette } // Default: 80x24, 10 000 lines
+    pub cursor_shape: CursorShape, pub cursor_blink: bool, pub palette: Palette,
+    pub word_separators: String }                       // Default: 80x24, 10 000 lines, DEFAULT_WORD_SEPARATORS
 impl Terminal {
     pub fn new(opts: TerminalOptions) -> Self;
     pub fn feed(&mut self, bytes: &[u8]);                // parse + apply
@@ -168,6 +170,29 @@ impl Query { pub fn new(text: &str, case: Case) -> Option<Query>; } // None for 
 ```
 
 Lines are searched as text: a cell contributes its character or grapheme cluster, a blank cell inside a row's written part a space, wide and wrap spacers nothing, and soft-wrapped rows continue their line, so a match can span rows. Matches start and end on cell boundaries (a cluster is matched whole). Case-insensitive search folds each code point to its lowercase form when that is a single code point. `search` scans row by row from its starting position, by the row a match starts on, and stops at the first match, so stepping from match to match costs the rows passed even inside one logical line that fills the scrollback; regular expressions are out of scope. Printable-ASCII text is matched straight from the cells: 16 cells at a time are tested for the first character (SSE2 on x86_64) and rows are prefetched ahead, about 1 GB/s of text over 100 000 lines of scrollback on capy-box (`cargo bench -p termy-engine`), close to the memory bandwidth of reading 8-byte cells.
+
+### selection
+
+```rust
+pub enum SelectionMode { Simple, Word, Line, Block }
+pub const DEFAULT_WORD_SEPARATORS: &str = "\"'`()[]{}<>|;,│";   // besides whitespace
+impl Selection {                                           // Copy
+    pub fn mode(&self) -> SelectionMode;
+    pub fn range(&self) -> Option<(Point, Point)>;          // first and last cell (a block's corners); None while it covers nothing
+    pub fn contains(&self, p: Point) -> bool;               // O(1)
+    pub fn columns(&self, line: u64, cols: u16) -> Option<(u16, u16)>; // selected columns of a line, start..end
+}
+impl Terminal {
+    pub fn select(&mut self, at: Point, mode: SelectionMode);
+    pub fn select_to(&mut self, to: Point);
+    pub fn selection(&self) -> Option<&Selection>;
+    pub fn clear_selection(&mut self);
+    pub fn selection_text(&self) -> String;
+    pub fn set_word_separators(&mut self, separators: &str); pub fn word_separators(&self) -> &str;
+}
+```
+
+One selection per terminal, in absolute line numbers, so it stays on its text while the view scrolls and while a full scrollback drops lines. `Simple` runs from cell to cell and takes a wide character whole; `Word` grows both ends to whole words, following a word across soft wraps (a word is a run of cells that are neither blank nor one of the word separators; a separator or blank selects itself); `Line` grows to whole logical lines; `Block` is the rectangle between the start and the end. The text takes clusters and wide characters whole, joins soft-wrapped rows (keeping the blanks at the wrap, dropping wrap spacers), ends every other line with `\n` without its trailing blanks, and gives a block's columns per line. The terminal ends a selection when its first line leaves the scrollback, when the screen switches (alternate screen) or resets (RIS, which keeps the separators), and when a resize changes the width, because reflow renumbers lines; a height change keeps it. Clearing it when output overwrites selected text is the renderer's call (the app does it with its row fingerprints). Nothing on the feed path touches it.
 
 ### input
 
@@ -247,6 +272,9 @@ option_as_alt = "none"   # macOS: none | left | right | both
 [scrollback]
 lines = 10000
 
+[selection]
+word_separators = "\"'`()[]{}<>|;,│"   # besides whitespace
+
 [shell]
 program = "/bin/zsh"
 args = ["-l"]
@@ -260,9 +288,9 @@ palette = ["#15161e", "#f7768e", ...]   # 16 entries
 ```
 
 ```rust
-pub struct Config { pub font: FontConfig, pub window: WindowConfig, pub cursor: CursorConfig, pub keyboard: KeyboardConfig, pub scrollback: ScrollbackConfig, pub shell: ShellConfig, pub theme: Theme }
+pub struct Config { pub font: FontConfig, pub window: WindowConfig, pub cursor: CursorConfig, pub keyboard: KeyboardConfig, pub scrollback: ScrollbackConfig, pub selection: SelectionConfig, pub shell: ShellConfig, pub theme: Theme }
 // FontConfig { family: String, size: f32, line_height: f32 }   WindowConfig { padding: Padding { x: u16, y: u16 }, opacity: f32 }
-// CursorConfig { shape: CursorShape, blink: bool } (TOML key `cursor.style`)   KeyboardConfig { option_as_alt: OptionAsAlt }  (None | Left | Right | Both)   ScrollbackConfig { lines: usize }  (≤ MAX_SCROLLBACK = 100 000)
+// CursorConfig { shape: CursorShape, blink: bool } (TOML key `cursor.style`)   KeyboardConfig { option_as_alt: OptionAsAlt }  (None | Left | Right | Both)   ScrollbackConfig { lines: usize }  (≤ MAX_SCROLLBACK = 100 000)   SelectionConfig { word_separators: String }
 // ShellConfig { program: Option<String>, args: Vec<String>, env: Vec<(String, String)> }
 // Theme { foreground, background, cursor, selection: Rgb, palette: [Rgb; 16] }   (terminal's Rgb; default theme Tokyo Night)
 impl Config {

@@ -38,6 +38,9 @@ option_as_alt = "left"
 [scrollback]
 lines = 5000
 
+[selection]
+word_separators = ":=,"
+
 [shell]
 program = "/bin/zsh"
 args = ["-l", "-i"]
@@ -79,6 +82,7 @@ palette = [
     );
     assert_eq!(config.keyboard.option_as_alt, OptionAsAlt::Left);
     assert_eq!(config.scrollback.lines, 5000);
+    assert_eq!(config.selection.word_separators, ":=,");
     assert_eq!(config.shell.program.as_deref(), Some("/bin/zsh"));
     assert_eq!(config.shell.args, ["-l", "-i"]);
     assert_eq!(

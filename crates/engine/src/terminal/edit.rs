@@ -258,6 +258,7 @@ impl Terminal {
             std::mem::swap(&mut self.grid, &mut self.inactive);
             self.alt_active = true;
             self.display_offset = 0;
+            self.selection.clear();
         }
         if clear {
             for y in 0..self.rows() {
@@ -272,6 +273,7 @@ impl Terminal {
         if self.alt_active {
             std::mem::swap(&mut self.grid, &mut self.inactive);
             self.alt_active = false;
+            self.selection.clear();
             self.damage.mark_all();
             self.fit_cursor();
         }

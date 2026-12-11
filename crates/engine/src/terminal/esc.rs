@@ -102,6 +102,7 @@ impl Terminal {
             cursor_shape: self.default_cursor_shape,
             cursor_blink: self.default_cursor_blink,
             palette: self.default_palette.clone(),
+            word_separators: self.word_separators().to_owned(),
         };
         let output = std::mem::take(&mut self.output);
         let events = std::mem::take(&mut self.events);

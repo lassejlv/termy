@@ -24,6 +24,9 @@ option_as_alt = "none"   # macOS: Option keys that act as Alt: "none", "left", "
 [scrollback]
 lines = 10000   # lines of history, 0 to 100000
 
+[selection]
+word_separators = "\"'`()[]{}<>|;,│"   # besides whitespace, characters that end a double-clicked word
+
 [shell]
 # program = "/bin/zsh"   # default: $SHELL, else your passwd shell, else /bin/sh, as a login shell
 args = []                # extra arguments for the program

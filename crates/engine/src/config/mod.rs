@@ -25,6 +25,7 @@ pub struct Config {
     pub cursor: CursorConfig,
     pub keyboard: KeyboardConfig,
     pub scrollback: ScrollbackConfig,
+    pub selection: SelectionConfig,
     pub shell: ShellConfig,
     /// The theme, or the dark one when `[theme] name` gives a light and a dark theme.
     pub theme: Theme,
@@ -86,6 +87,13 @@ pub struct ScrollbackConfig {
 
 pub const MAX_SCROLLBACK: usize = 100_000;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectionConfig {
+    /// Characters besides whitespace that end a word for double-click selection
+    /// ([`crate::Terminal::set_word_separators`]).
+    pub word_separators: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShellConfig {
     /// `None` runs the user's login shell.
@@ -134,6 +142,9 @@ impl Default for Config {
             },
             keyboard: KeyboardConfig::default(),
             scrollback: ScrollbackConfig { lines: 10_000 },
+            selection: SelectionConfig {
+                word_separators: crate::DEFAULT_WORD_SEPARATORS.to_owned(),
+            },
             shell: ShellConfig::default(),
             theme: Theme::default(),
             light_theme: None,
@@ -214,6 +225,7 @@ impl Config {
             cursor_shape: self.cursor.shape,
             cursor_blink: self.cursor.blink,
             palette,
+            word_separators: self.selection.word_separators.clone(),
         }
     }
 
@@ -296,6 +308,7 @@ impl Reader {
                 "cursor" => Reader::cursor,
                 "keyboard" => Reader::keyboard,
                 "scrollback" => Reader::scrollback,
+                "selection" => Reader::selection,
                 "shell" => Reader::shell,
                 "theme" => {
                     if let Some(table) = self.table(key, item) {
@@ -424,6 +437,19 @@ impl Reader {
         }
         let lines = int(path, v, 0, MAX_SCROLLBACK as i64).map(|n| n as usize);
         set(&mut self.config.scrollback.lines, lines, &mut self.warnings);
+        true
+    }
+
+    fn selection(&mut self, field: &str, path: &str, v: &Item) -> bool {
+        if field != "word_separators" {
+            return false;
+        }
+        let separators = string(path, v).map(str::to_owned);
+        set(
+            &mut self.config.selection.word_separators,
+            separators,
+            &mut self.warnings,
+        );
         true
     }
 

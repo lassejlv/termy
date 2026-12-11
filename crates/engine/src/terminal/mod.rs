@@ -39,6 +39,7 @@ use crate::grid::Grid;
 use crate::input::{InputModes, MouseEncoding, MouseMode};
 use crate::intern::{Fx, Interner};
 use crate::parser::{Params, Parser, Perform};
+use crate::selection::SelectionState;
 use crate::style::{Color, Style, StyleId};
 use charset::Charsets;
 use cluster::{Cluster, ClusterCache, ClusterText};
@@ -72,6 +73,8 @@ pub struct TerminalOptions {
     pub cursor_blink: bool,
     /// Colors after reset and for OSC 104/110/111/112.
     pub palette: Palette,
+    /// Characters besides whitespace that end a word for word selection.
+    pub word_separators: String,
 }
 
 impl Default for TerminalOptions {
@@ -83,6 +86,7 @@ impl Default for TerminalOptions {
             cursor_shape: CursorShape::Block,
             cursor_blink: false,
             palette: Palette::default(),
+            word_separators: crate::DEFAULT_WORD_SEPARATORS.to_owned(),
         }
     }
 }
@@ -184,6 +188,7 @@ pub struct Terminal {
     dcs: Dcs,
     /// Text of the grapheme cluster being joined.
     cluster_text: ClusterText,
+    pub(crate) selection: SelectionState,
 }
 
 impl Terminal {
@@ -226,6 +231,7 @@ impl Terminal {
             cluster: Cluster::default(),
             dcs: Dcs::default(),
             cluster_text: ClusterText::default(),
+            selection: SelectionState::new(opts.word_separators),
         }
     }
 
@@ -242,6 +248,9 @@ impl Terminal {
         let (cols, rows) = (cols.max(1), rows.max(1));
         if cols == self.cols() && rows == self.rows() {
             return;
+        }
+        if cols != self.cols() {
+            self.selection.clear();
         }
         // The primary screen reflows around its cursor; while the alternate
         // screen is up, that is the position DECSC/1049 saved for it.
