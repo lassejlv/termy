@@ -3,6 +3,7 @@
 //! comma) and inline tables. Multi-line strings, dates and arrays of tables are rejected
 //! with an error. Every key and value keeps its line and column for diagnostics.
 
+use std::cell::Cell;
 use std::fmt;
 
 /// 1-based line and column (in characters) of a key or value.
@@ -93,6 +94,8 @@ type Result<T> = std::result::Result<T, ParseError>;
 /// Deepest nesting of tables and arrays, each part of a dotted key counting as
 /// a level, so that no file can overflow the stack while parsing or dropping it.
 const MAX_DEPTH: usize = 64;
+/// Most keys in one table: keys are looked up by a linear scan.
+const MAX_KEYS: usize = 1024;
 
 pub fn parse(src: &str) -> Result<Table> {
     let mut p = Parser {
@@ -100,6 +103,7 @@ pub fn parse(src: &str) -> Result<Table> {
         i: 0,
         line: 1,
         line_start: 0,
+        counted: Cell::new((0, 1)),
         depth: 0,
     };
     let mut root = Table::default();
@@ -152,7 +156,7 @@ fn insert(mut table: &mut Table, keys: Vec<(String, Pos)>, item: Item) -> Result
                     message: format!("duplicate key `{key}`"),
                 });
             }
-            table.entries.push((key, pos, item));
+            push(table, key, pos, item)?;
             return Ok(());
         }
         table = descend(table, key, pos)?;
@@ -166,14 +170,8 @@ fn descend(table: &mut Table, key: String, pos: Pos) -> Result<&mut Table> {
     let idx = match table.entries.iter().position(|(k, _, _)| *k == key) {
         Some(idx) => idx,
         None => {
-            table.entries.push((
-                key,
-                pos,
-                Item {
-                    value: Value::Table(Table::default()),
-                    pos,
-                },
-            ));
+            let value = Value::Table(Table::default());
+            push(table, key, pos, Item { value, pos })?;
             table.entries.len() - 1
         }
     };
@@ -187,18 +185,38 @@ fn descend(table: &mut Table, key: String, pos: Pos) -> Result<&mut Table> {
     }
 }
 
+fn push(table: &mut Table, key: String, pos: Pos, item: Item) -> Result<()> {
+    if table.entries.len() == MAX_KEYS {
+        return Err(ParseError {
+            pos,
+            message: format!("more than {MAX_KEYS} keys in one table"),
+        });
+    }
+    table.entries.push((key, pos, item));
+    Ok(())
+}
+
 struct Parser<'a> {
     src: &'a str,
     i: usize,
     line: u32,
     line_start: usize,
+    /// The last position whose column was counted, and that column.
+    counted: Cell<(usize, u32)>,
     /// Arrays and inline tables open around the current position.
     depth: usize,
 }
 
 impl Parser<'_> {
+    /// Line and column of the current position. Columns are counted on from the
+    /// last position asked for on the same line, so long lines cost linear time.
     fn pos(&self) -> Pos {
-        let col = self.src[self.line_start..self.i].chars().count() as u32 + 1;
+        let (mut at, mut col) = self.counted.get();
+        if !(self.line_start..=self.i).contains(&at) {
+            (at, col) = (self.line_start, 1);
+        }
+        col += self.src[at..self.i].chars().count() as u32;
+        self.counted.set((self.i, col));
         Pos {
             line: self.line,
             col,

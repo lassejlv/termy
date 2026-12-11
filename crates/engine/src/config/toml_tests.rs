@@ -230,3 +230,33 @@ fn deep_nesting_is_an_error_not_a_stack_overflow() {
     let keys = |n: usize| parse(&format!("{} = 1", vec!["k"; n].join("."))).is_ok();
     assert!(keys(MAX_DEPTH) && !keys(MAX_DEPTH + 1));
 }
+
+#[test]
+fn long_lines_and_big_tables_parse_in_linear_time() {
+    let time = |n: usize| {
+        let line = format!("a = [{}] # é", vec!["\"é\""; n].join(","));
+        let start = std::time::Instant::now();
+        let table = parse(&line).unwrap();
+        let Value::Array(items) = get(&table, "a") else {
+            panic!("not an array")
+        };
+        assert_eq!(items[n - 1].pos.col as usize, 6 + 4 * (n - 1));
+        start.elapsed()
+    };
+    let (short, long) = (time(10_000), time(80_000));
+    // Recounting the line for every position made this about 64 times slower.
+    assert!(
+        long < short * 24,
+        "{short:?} for 10 000, {long:?} for 80 000"
+    );
+
+    let keys = |n: usize| (0..n).map(|i| format!("k{i} = 1\n")).collect::<String>();
+    assert!(parse(&keys(MAX_KEYS)).is_ok());
+    let e = err(&keys(MAX_KEYS + 1));
+    assert_eq!(
+        (e.pos.line, e.message.as_str()),
+        (1025, "more than 1024 keys in one table")
+    );
+    let dotted: String = (0..=MAX_KEYS).map(|i| format!("t.k{i} = 1\n")).collect();
+    assert!(err(&dotted).message.starts_with("more than"));
+}
