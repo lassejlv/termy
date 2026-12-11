@@ -573,7 +573,7 @@ impl Terminal {
     pub(super) fn repeat_last(&mut self, n: u16) {
         let c = self.cluster.base;
         if c != '\0' {
-            let n = n.min(self.cols() * self.rows());
+            let n = n.min(self.cols().saturating_mul(self.rows()));
             for _ in 0..n {
                 self.print(c);
             }

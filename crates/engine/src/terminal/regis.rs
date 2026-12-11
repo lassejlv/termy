@@ -8,9 +8,19 @@ use crate::parser::Params;
 use crate::regis::{REGIS_HEIGHT, REGIS_WIDTH, Regis};
 
 impl Terminal {
+    /// Enables legacy CR-terminated reports for a trusted graphics consumer.
+    /// Leave disabled for shells: CR can submit the current input line.
+    pub fn set_regis_reports(&mut self, enabled: bool) {
+        self.regis_reports = enabled;
+        if let Some(regis) = &mut self.regis {
+            regis.reports = enabled;
+        }
+    }
+
     pub(super) fn regis_start(&mut self, params: &Params) {
         let regis = self.regis.get_or_insert_with(|| Box::new(Regis::new()));
         regis.start(matches!(params.get(0), Some(1 | 3)));
+        regis.reports = self.regis_reports;
     }
 
     pub(super) fn regis_put(&mut self, bytes: &[u8]) {

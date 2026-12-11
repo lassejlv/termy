@@ -62,7 +62,10 @@ impl Regis {
                             let ly = (row as i32 * sy + dy) as f64;
                             let rx = (lx * cos + ly * sin).round() as i32;
                             let ry = (-lx * sin + ly * cos).round() as i32;
-                            let (px, py) = self.pixel((self.pos.0 + rx, self.pos.1 + ry));
+                            let (px, py) = self.pixel((
+                                self.pos.0.saturating_add(rx),
+                                self.pos.1.saturating_add(ry),
+                            ));
                             let style = if on {
                                 solid
                             } else {
@@ -72,11 +75,18 @@ impl Regis {
                                 }
                             };
                             self.canvas.plot(px, py, &style);
+                            if self.canvas.budget == 0 {
+                                self.dirty = true;
+                                return;
+                            }
                         }
                     }
                 }
             }
-            self.pos = (self.pos.0 + advance.0, self.pos.1 + advance.1);
+            self.pos = (
+                self.pos.0.saturating_add(advance.0),
+                self.pos.1.saturating_add(advance.1),
+            );
         }
         self.dirty = true;
     }

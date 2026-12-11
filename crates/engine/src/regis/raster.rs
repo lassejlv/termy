@@ -63,7 +63,16 @@ impl Canvas {
         }
     }
 
+    pub fn charge(&mut self, units: u64) -> bool {
+        let ok = self.budget >= units;
+        self.budget = self.budget.saturating_sub(units);
+        ok
+    }
+
     pub fn erase(&mut self) {
+        if !self.charge((WIDTH * HEIGHT) as u64) {
+            return;
+        }
         self.pixels.fill(UNSET);
     }
 
@@ -76,10 +85,9 @@ impl Canvas {
     pub fn plot(&mut self, x: i32, y: i32, w: &Write) {
         let bit = (self.step / w.multiplier.max(1) as u32) % 8;
         self.step = self.step.wrapping_add(1);
-        if x < 0 || y < 0 || x as usize >= WIDTH || y as usize >= HEIGHT || self.budget == 0 {
+        if !self.charge(1) || x < 0 || y < 0 || x as usize >= WIDTH || y as usize >= HEIGHT {
             return;
         }
-        self.budget -= 1;
         let on = (w.pattern >> (7 - bit) & 1 == 1) != w.negate;
         let p = &mut self.pixels[y as usize * WIDTH + x as usize];
         match (w.mode, on) {
@@ -106,7 +114,7 @@ impl Canvas {
         let limit = (WIDTH + HEIGHT) as i64 * 4;
         for _ in 0..=((dx - dy) as i64).min(limit) {
             self.plot(x, y, w);
-            if x == x1 && y == y1 {
+            if self.budget == 0 || (x == x1 && y == y1) {
                 break;
             }
             let e2 = 2 * err;
@@ -135,6 +143,9 @@ impl Canvas {
             .min(HEIGHT as i32 - 1);
         let mut xs = Vec::new();
         for y in top..=bottom {
+            if !self.charge(points.len() as u64) {
+                return;
+            }
             xs.clear();
             for (i, &(x0, y0)) in points.iter().enumerate() {
                 let (x1, y1) = points[(i + 1) % points.len()];
@@ -156,6 +167,9 @@ impl Canvas {
 
     /// Moves the bitmap by (dx, dy); what comes in is unset.
     pub fn scroll(&mut self, dx: i32, dy: i32) {
+        if !self.charge((WIDTH * HEIGHT) as u64) {
+            return;
+        }
         let old = std::mem::replace(&mut self.pixels, vec![UNSET; WIDTH * HEIGHT]);
         for y in 0..HEIGHT as i32 {
             let sy = y - dy;

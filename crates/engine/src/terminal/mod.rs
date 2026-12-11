@@ -243,6 +243,7 @@ pub struct Terminal {
     sgr_stack: Vec<sgr_stack::Saved>,
     /// ReGIS: its interpreter and bitmap once a program used it, and the bitmap's image.
     regis: Option<Box<crate::regis::Regis>>,
+    regis_reports: bool,
     regis_image: Option<crate::image::ImageId>,
     sync: sync::SyncUpdate,
     /// UTF-8 input (`TerminalOptions::utf8`).
@@ -293,6 +294,7 @@ pub struct Terminal {
     cwd: Option<String>,
     /// BiDi modes and the display layout of right-to-left rows.
     bidi: bidi::BidiState,
+    content_generation: u64,
 }
 
 impl Terminal {
@@ -342,6 +344,7 @@ impl Terminal {
             saved_modes: Vec::new(),
             sgr_stack: Vec::new(),
             regis: None,
+            regis_reports: false,
             regis_image: None,
             sync: Default::default(),
             utf8: opts.utf8,
@@ -376,7 +379,18 @@ impl Terminal {
             clipboard_pending: None,
             cwd: None,
             bidi: bidi::BidiState::new(opts.bidi),
+            content_generation: 0,
         }
+    }
+
+    /// Changes whenever screen or history content may have changed.
+    pub fn content_generation(&self) -> u64 {
+        self.content_generation
+    }
+
+    fn invalidate_content(&mut self) {
+        self.content_generation = self.content_generation.wrapping_add(1);
+        self.bidi.invalidate();
     }
 
     /// Parses `bytes` and applies them to the screen.
@@ -391,6 +405,7 @@ impl Terminal {
                 rest = &rest[taken..];
                 continue;
             }
+            self.invalidate_content();
             let mut parser = std::mem::take(&mut self.parser);
             let taken = parser.advance(&mut Handler(self), rest);
             self.parser = parser;
@@ -401,6 +416,7 @@ impl Terminal {
 
     /// Resizes the screen. The primary screen reflows soft-wrapped lines.
     pub fn resize(&mut self, cols: u16, rows: u16) {
+        self.invalidate_content();
         let (cols, rows) = (cols.clamp(1, Self::MAX_SIZE), rows.clamp(1, Self::MAX_SIZE));
         if cols == self.cols() && rows == self.rows() {
             return;
@@ -575,6 +591,7 @@ impl Terminal {
 
     /// Drops the scrollback, as ED 3 does.
     pub fn clear_history(&mut self) {
+        self.invalidate_content();
         self.erase_display(3, false);
     }
 
@@ -707,16 +724,28 @@ impl Terminal {
     }
 
     fn reply(&mut self, args: std::fmt::Arguments<'_>) {
-        use std::io::Write;
+        struct Reply<'a>(&'a mut Vec<u8>);
+        impl std::fmt::Write for Reply<'_> {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                if s.len() > MAX_OUTPUT.saturating_sub(self.0.len()) {
+                    return Err(std::fmt::Error);
+                }
+                self.0.extend_from_slice(s.as_bytes());
+                Ok(())
+            }
+        }
         if self.output.len() < MAX_OUTPUT {
             let start = self.output.len();
-            let _ = self.output.write_fmt(args);
-            self.eight_bit_controls(start);
+            if std::fmt::write(&mut Reply(&mut self.output), args).is_err() {
+                self.output.truncate(start);
+            } else {
+                self.eight_bit_controls(start);
+            }
         }
     }
 
     fn reply_bytes(&mut self, bytes: &[u8]) {
-        if self.output.len() < MAX_OUTPUT {
+        if bytes.len() <= MAX_OUTPUT.saturating_sub(self.output.len()) {
             let start = self.output.len();
             self.output.extend_from_slice(bytes);
             self.eight_bit_controls(start);

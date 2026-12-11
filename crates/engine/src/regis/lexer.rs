@@ -243,6 +243,13 @@ fn coord(raw: &[u8]) -> Coord {
 
 /// The items of an option group's text.
 pub(super) fn items(raw: &[u8]) -> Vec<Item> {
+    nested_items(raw, 0)
+}
+
+fn nested_items(raw: &[u8], depth: usize) -> Vec<Item> {
+    if depth >= 16 {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut i = 0;
     while i < raw.len() && out.len() < 1024 {
@@ -250,7 +257,7 @@ pub(super) fn items(raw: &[u8]) -> Vec<Item> {
         match b {
             b'(' => {
                 let end = matching(raw, i, b'(', b')');
-                out.push(Item::Group(items(&raw[i + 1..end])));
+                out.push(Item::Group(nested_items(&raw[i + 1..end], depth + 1)));
                 i = end + 1;
             }
             b'[' => {

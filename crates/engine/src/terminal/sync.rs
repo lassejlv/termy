@@ -172,6 +172,7 @@ impl Terminal {
             return;
         }
         let bytes = std::mem::take(&mut self.sync.bytes);
+        self.invalidate_content();
         self.sync.replaying = true;
         let mut parser = std::mem::take(&mut self.parser);
         parser.advance(&mut Handler(self), &bytes);

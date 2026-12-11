@@ -116,7 +116,11 @@ pub(super) fn parse_color(spec: &[u8]) -> Option<Rgb> {
         return parts.next().is_none().then_some(rgb);
     }
     let hex = spec.strip_prefix('#')?;
-    if hex.is_empty() || hex.len() % 3 != 0 || hex.len() > 12 {
+    if hex.is_empty()
+        || hex.len() % 3 != 0
+        || hex.len() > 12
+        || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return None;
     }
     let n = hex.len() / 3;

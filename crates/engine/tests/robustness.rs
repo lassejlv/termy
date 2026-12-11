@@ -2,6 +2,32 @@
 
 mod common;
 
+#[test]
+fn full_margin_scroll_unicode_colors_and_large_screen_repeat() {
+    let mut t = common::term(256, 256);
+    t.feed(b"a\x1b[3b");
+    assert_eq!(t.cursor().x, 4);
+    t.feed("\x1b]4;1;#éa\x07\x1b]1337;SetColors=fg=éa\x07".as_bytes());
+    t.feed(b"\x1b[?69h\x1b[2;4s\x1b[256S");
+    assert_eq!(common::cell(&t, 0, 0).char(), Some('a'));
+    assert!(common::cell(&t, 1, 0).is_empty());
+}
+
+#[test]
+fn growing_pulls_from_history_above_u16_max() {
+    let mut t = termy_engine::Terminal::new(termy_engine::TerminalOptions {
+        cols: 10,
+        rows: 5,
+        scrollback_lines: 65536,
+        ..Default::default()
+    });
+    t.feed(&b"a\r\n".repeat(65540));
+    assert_eq!(t.history_len(), 65536);
+    t.resize(10, 10);
+    assert_eq!(t.history_len(), 65531);
+    assert_eq!(t.cursor().y, 9);
+}
+
 #[path = "common/streams.rs"]
 mod streams;
 

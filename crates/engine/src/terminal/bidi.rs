@@ -100,6 +100,9 @@ pub(super) struct BidiState {
     stamping: bool,
     bidi: Bidi,
     cache: Vec<Entry>,
+    cached_bytes: usize,
+    /// Wrapped paragraphs read since the last possible grid mutation.
+    scans: Vec<(usize, usize, Scan)>,
     clock: u64,
     /// Scratch: the paragraph's characters and where each sits.
     chars: Vec<char>,
@@ -120,6 +123,7 @@ struct Unit {
 }
 
 struct Entry {
+    bytes: usize,
     first_line: u64,
     key: u64,
     used: u64,
@@ -127,6 +131,10 @@ struct Entry {
 }
 
 impl BidiState {
+    pub(super) fn invalidate(&mut self) {
+        self.scans.clear();
+    }
+
     pub fn new(enabled: bool) -> Self {
         BidiState {
             enabled,
@@ -144,6 +152,7 @@ impl BidiState {
 }
 
 /// Paragraph facts found in one pass over its cells.
+#[derive(Clone, Copy)]
 struct Scan {
     key: u64,
     /// The first strong character is right-to-left (None: there is none).
@@ -200,7 +209,14 @@ impl Terminal {
             return None;
         }
         let index = self.grid.history_len() - self.display_offset + usize::from(y);
-        let (first, last) = self.paragraph(index);
+        let cached = self
+            .bidi
+            .scans
+            .iter()
+            .rev()
+            .find(|&&(a, b, _)| a <= index && index <= b)
+            .copied();
+        let (first, last) = cached.map_or_else(|| self.paragraph(index), |(a, b, _)| (a, b));
         let modes = self.grid.line(first).bidi();
         let explicit = modes & EXPLICIT != 0;
         let model_rtl = modes & RTL != 0;
@@ -212,7 +228,18 @@ impl Terminal {
             }
             return Some(self.mirrored_row(index, boxes));
         }
-        let scan = self.scan(first, last);
+        let scan = if let Some((_, _, scan)) = cached {
+            scan
+        } else {
+            let scan = self.scan(first, last);
+            if first != last {
+                if self.bidi.scans.len() >= 128 {
+                    self.bidi.scans.clear();
+                }
+                self.bidi.scans.push((first, last, scan));
+            }
+            scan
+        };
         let rtl = match scan.first_rtl {
             Some(rtl) if modes & AUTODETECT != 0 => rtl,
             _ => model_rtl,
@@ -233,23 +260,33 @@ impl Terminal {
             Some(at) => at,
             None => {
                 let rows = self.layout(first, last, rtl, boxes);
+                let bytes = rows.capacity() * size_of::<VisualRow>()
+                    + rows
+                        .iter()
+                        .map(|r| {
+                            2 * (r.to_logical.capacity() + r.to_visual.capacity())
+                                + r.flags.capacity()
+                        })
+                        .sum::<usize>();
                 let entry = Entry {
+                    bytes,
                     first_line,
                     key,
                     used: clock,
                     rows,
                 };
                 let cap = usize::from(self.rows()) * 2 + 8;
-                if self.bidi.cache.len() < cap {
-                    self.bidi.cache.push(entry);
-                    self.bidi.cache.len() - 1
-                } else {
+                while !self.bidi.cache.is_empty()
+                    && (self.bidi.cache.len() >= cap || self.bidi.cached_bytes + bytes > 12 << 20)
+                {
                     let oldest = (0..self.bidi.cache.len())
                         .min_by_key(|&i| self.bidi.cache[i].used)
                         .unwrap_or(0);
-                    self.bidi.cache[oldest] = entry;
-                    oldest
+                    self.bidi.cached_bytes -= self.bidi.cache.swap_remove(oldest).bytes;
                 }
+                self.bidi.cached_bytes += bytes;
+                self.bidi.cache.push(entry);
+                self.bidi.cache.len() - 1
             }
         };
         let entry = &mut self.bidi.cache[at];

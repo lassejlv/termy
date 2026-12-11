@@ -306,7 +306,9 @@ impl Terminal {
     /// color dynamic and a bare `key` resets it. Queries and unknown keys are answered in one
     /// reply, unknown keys by their base64 name so nothing is echoed raw.
     pub(super) fn osc_kitty_colors(&mut self, rest: &[u8], st: &str) {
-        let mut answer = Vec::new();
+        let mut answer = b"\x1b]21".to_vec();
+        let limit = super::MAX_OUTPUT.saturating_sub(self.output.len() + st.len());
+        let mut overflow = false;
         let mut changed = false;
         for field in fields(rest).filter(|f| !f.is_empty()) {
             let (key, value) = match field.iter().position(|&b| b == b'=') {
@@ -314,21 +316,31 @@ impl Terminal {
                 None => (field, None),
             };
             let Some(slot) = Slot::kitty(key) else {
-                answer.extend_from_slice(b";unknown=");
-                let mut encoded = Vec::new();
-                base64::encode(key, &mut encoded);
-                while encoded.last() == Some(&b'=') {
-                    encoded.pop();
+                if overflow || answer.len() + 9 + (key.len() * 4).div_ceil(3) > limit {
+                    overflow = true;
+                    continue;
                 }
-                answer.extend_from_slice(&encoded);
+                answer.extend_from_slice(b";unknown=");
+                base64::encode(key, &mut answer);
+                while answer.last() == Some(&b'=') {
+                    answer.pop();
+                }
                 continue;
             };
             match (slot, value) {
                 (slot, Some(b"?")) => {
+                    let color = slot.and_then(|s| s.get(&self.palette));
+                    if overflow
+                        || answer.len() + key.len() + 2 + if color.is_some() { 12 } else { 0 }
+                            > limit
+                    {
+                        overflow = true;
+                        continue;
+                    }
                     answer.push(b';');
                     answer.extend_from_slice(key);
                     answer.push(b'=');
-                    if let Some(c) = slot.and_then(|s| s.get(&self.palette)) {
+                    if let Some(c) = color {
                         let hex = format!("rgb:{:02x}/{:02x}/{:02x}", c.r, c.g, c.b);
                         answer.extend_from_slice(hex.as_bytes());
                     }
@@ -353,11 +365,9 @@ impl Terminal {
         if changed {
             self.colors_changed();
         }
-        if !answer.is_empty() {
-            let mut reply = b"\x1b]21".to_vec();
-            reply.extend_from_slice(&answer);
-            reply.extend_from_slice(st.as_bytes());
-            self.reply_bytes(&reply);
+        if !overflow && answer.len() > 4 {
+            answer.extend_from_slice(st.as_bytes());
+            self.reply_bytes(&answer);
         }
     }
 
@@ -405,6 +415,9 @@ impl Terminal {
 
 /// iTerm2's `rgb` (each digit doubled) or `rrggbb`.
 fn iterm_hex(hex: &[u8]) -> Option<Rgb> {
+    if !hex.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
     let digits = std::str::from_utf8(hex).ok()?;
     let n = match digits.len() {
         3 | 6 => digits.len() / 3,

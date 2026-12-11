@@ -51,7 +51,7 @@ impl Terminal {
                 row.split_wide(l);
                 row.split_wide(r);
             }
-            for y in top..=bottom - n {
+            for y in top..bottom + 1 - n {
                 self.grid.copy_cells(y + n, y, l, r);
             }
             for y in bottom + 1 - n..=bottom {
@@ -255,6 +255,7 @@ impl Terminal {
     /// line, wrapped rows included. On the alternate screen only the scrollback goes, so a
     /// full-screen program keeps its screen.
     pub fn clear_keeping_cursor_line(&mut self) {
+        self.invalidate_content();
         if !self.alt_active {
             let y = self.cursor.y;
             let start = (0..=y)

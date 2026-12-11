@@ -66,6 +66,7 @@ struct Figure {
 }
 
 pub(crate) struct Regis {
+    pub reports: bool,
     lexer: Lexer,
     tokens: Vec<Token>,
     command: u8,
@@ -107,6 +108,7 @@ impl Regis {
             tokens: Vec::new(),
             command: 0,
             canvas: Canvas::new(),
+            reports: false,
             colors: VT340_COLORS,
             pos: (0, 0),
             write: Write::default(),
@@ -208,6 +210,9 @@ impl Regis {
     }
 
     fn token(&mut self, token: Token, reply: &mut Vec<u8>) {
+        if self.canvas.budget == 0 {
+            return;
+        }
         match token {
             Token::Command(c) => {
                 self.end_command();
@@ -264,9 +269,9 @@ impl Regis {
     fn pixel(&self, (x, y): (i32, i32)) -> (i32, i32) {
         let (x1, y1, x2, y2) = self.address;
         let map = |v: i32, a: i32, b: i32, size: usize| {
-            let span = (b - a) as i64;
+            let span = b as i64 - a as i64;
             let span = if span == 0 { 1 } else { span + span.signum() };
-            ((v - a) as i64 * size as i64 / span).clamp(-(1 << 20), 1 << 20) as i32
+            ((v as i64 - a as i64) * size as i64 / span).clamp(-(1 << 20), 1 << 20) as i32
         };
         (map(x, x1, x2, WIDTH), map(y, y1, y2, HEIGHT))
     }
@@ -355,7 +360,10 @@ impl Regis {
         ];
         let (dx, dy) = DIRS[d as usize];
         let m = self.multiplier;
-        let to = (self.pos.0 + dx * m, self.pos.1 + dy * m);
+        let to = (
+            self.pos.0.saturating_add(dx * m),
+            self.pos.1.saturating_add(dy * m),
+        );
         match self.command {
             b'P' => self.move_to(to),
             b'V' => self.vector_to(to),
@@ -375,14 +383,16 @@ impl Regis {
         } else {
             (self.pos, to)
         };
-        let radius =
-            (((edge.0 - center.0) as f64).powi(2) + ((edge.1 - center.1) as f64).powi(2)).sqrt();
-        let start = ((center.1 - edge.1) as f64)
-            .atan2((edge.0 - center.0) as f64)
-            .to_degrees();
+        let dx = edge.0 as f64 - center.0 as f64;
+        let dy = center.1 as f64 - edge.1 as f64;
+        let radius = dx.hypot(dy);
+        let start = dy.atan2(dx).to_degrees();
         let sweep = self.arc.unwrap_or(360).clamp(-360, 360);
         let steps = ((radius * std::f64::consts::TAU * sweep.abs() as f64 / 360.0) / 2.0)
             .clamp(8.0, 4096.0) as i32;
+        if !self.canvas.charge(steps as u64) {
+            return;
+        }
         let points: Vec<(i32, i32)> = (0..=steps)
             .map(|i| {
                 let a = (start + sweep as f64 * i as f64 / steps as f64).to_radians();
@@ -573,7 +583,13 @@ impl Regis {
     }
 
     fn report(&mut self, items: &[Item], reply: &mut Vec<u8>) {
+        if !self.reports {
+            return;
+        }
         for item in items {
+            if reply.len() > (1 << 20) - 32 {
+                break;
+            }
             match item {
                 Item::Letter(b'P') => {
                     reply
@@ -582,6 +598,12 @@ impl Regis {
                 Item::Letter(b'E') => reply.extend_from_slice(b"\"0,0\"\r"),
                 Item::Letter(b'L') => {
                     let name = &self.alphabet_names[self.load_alphabet - 1];
+                    if !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'_' | b'-'))
+                    {
+                        continue;
+                    }
                     reply.extend_from_slice(
                         format!("A{}\"{name}\"\r", self.load_alphabet).as_bytes(),
                     );

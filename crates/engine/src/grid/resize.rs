@@ -55,7 +55,7 @@ impl Grid {
             }
         } else {
             let extra = rows - self.rows;
-            let pulled = extra.min(self.history_len() as u16);
+            let pulled = self.history_len().min(extra as usize) as u16;
             self.warm((pulled as usize).saturating_sub(self.screen_start()));
             self.rows += pulled;
             cursor.1 += pulled;
@@ -107,7 +107,7 @@ impl Grid {
             end -= 1;
         }
 
-        let mut out = Rewrap::new(cols);
+        let mut out = Rewrap::new(cols, self.rows, self.max_history);
         let mut new_cursor = None;
         let mut old_top = 0;
         // Anchors by old line index, and where they land in the rewrapped lines.
@@ -147,6 +147,7 @@ impl Grid {
                 };
                 if at_cursor && x == cursor.0 as usize {
                     new_cursor = Some(pos);
+                    out.stop = pos.0 + self.rows as usize;
                 }
                 for &a in &order[line_anchors.clone()] {
                     if anchors[a].1 as usize == x {
@@ -168,19 +169,18 @@ impl Grid {
 
         let (cursor_line, cursor_col) = new_cursor.expect("cursor line was rewrapped");
         let rows = self.rows as usize;
-        let mut grid = out.grid;
-        let top = old_top
-            .max(grid.lines.len().saturating_sub(rows))
-            .min(cursor_line);
-        while grid.lines.len() < top + rows {
-            let slot = grid.alloc_slot();
-            grid.lines.push_back(slot);
-        }
+        let top = old_top.max(out.total.saturating_sub(rows)).min(cursor_line);
         let first = top.saturating_sub(self.max_history);
-        let mut kept = Grid::empty(cols, self.rows, self.max_history);
-        for index in first..top + rows {
-            kept.push_line(grid.line(index));
+        while out.total < top + rows {
+            out.new_line();
         }
+        let mut kept = out.grid;
+        // After the cursor's last possible screen row, only a scratch row remains.
+        if out.total > out.stop {
+            let slot = kept.lines.pop_back().expect("scratch row");
+            kept.free.push(slot);
+        }
+        debug_assert_eq!(kept.lines.len(), top + rows - first);
         let old_cursor_line = (history + cursor.1 as usize) as i64;
         for (anchor, landed) in anchors.iter_mut().zip(landed) {
             let old = anchor.0 - first_line;
@@ -219,6 +219,10 @@ fn content_len(row: RowView<'_>) -> usize {
 /// Writes cells into new rows of a given width, wrapping as it goes.
 struct Rewrap {
     grid: Grid,
+    /// Logical output count, including discarded rows. Anchors use these indices.
+    total: usize,
+    /// Exclusive upper bound once the cursor has landed.
+    stop: usize,
     col: usize,
     /// A line is open and accepts more cells.
     open: bool,
@@ -227,9 +231,11 @@ struct Rewrap {
 }
 
 impl Rewrap {
-    fn new(cols: u16) -> Self {
+    fn new(cols: u16, rows: u16, history: usize) -> Self {
         Rewrap {
-            grid: Grid::empty(cols, 0, usize::MAX),
+            grid: Grid::empty(cols, rows, history),
+            total: 0,
+            stop: usize::MAX,
             col: 0,
             open: false,
             attrs: None,
@@ -241,6 +247,22 @@ impl Rewrap {
     }
 
     fn new_line(&mut self) {
+        // Recycle old history as we go. Never evict the cursor for lines
+        // below it: keep counting those but reuse a single scratch slot.
+        if self.total > self.stop {
+            let slot = self.grid.lines.pop_back().expect("scratch row");
+            self.grid.free.push(slot);
+        } else if self.total < self.stop
+            && self.grid.lines.len()
+                == self
+                    .grid
+                    .max_history
+                    .saturating_add(self.grid.rows as usize)
+        {
+            let slot = self.grid.lines.pop_front().expect("full grid");
+            self.grid.free.push(slot);
+        }
+        self.total += 1;
         let slot = self.grid.alloc_slot();
         self.grid.lines.push_back(slot);
         self.col = 0;
@@ -271,18 +293,18 @@ impl Rewrap {
     /// Index of the line the next cell lands on.
     fn next_line(&self) -> usize {
         if self.open && self.col < self.cols() {
-            self.grid.lines.len() - 1
+            self.total - 1
         } else {
-            self.grid.lines.len()
+            self.total
         }
     }
 
     /// Position the next narrow cell lands on.
     fn next_pos(&self) -> (usize, usize) {
         if self.open && self.col < self.cols() {
-            (self.grid.lines.len() - 1, self.col)
+            (self.total - 1, self.col)
         } else {
-            (self.grid.lines.len(), 0)
+            (self.total, 0)
         }
     }
 
@@ -315,7 +337,7 @@ impl Rewrap {
         let col = self.col;
         self.current().cells_mut(col + 1)[col] = cell;
         self.col += 1;
-        (self.grid.lines.len() - 1, col)
+        (self.total - 1, col)
     }
 
     fn end_line(&mut self) {

@@ -8,7 +8,24 @@ use termy_engine::{ImagePlacement, Terminal};
 fn screen() -> Terminal {
     let mut t = term(80, 24);
     t.set_cell_pixel_size(10, 20);
+    t.set_regis_reports(true);
     t
+}
+
+#[test]
+fn reports_require_opt_in_and_never_echo_punctuation() {
+    let mut t = term(80, 24);
+    regis(&mut t, "R(PEL)");
+    assert!(t.take_output().is_none());
+    t.set_regis_reports(true);
+    regis(&mut t, "L(A1\"bad;name\")R(L)");
+    assert!(t.take_output().is_none());
+    regis(
+        &mut t,
+        &format!("W({}{})", "(".repeat(3000), ")".repeat(3000)),
+    );
+    regis(&mut t, "R(P)");
+    assert_eq!(reply(&mut t), "[0,0]\r");
 }
 
 /// A ReGIS string that goes on from the last one's state (Pm 0).

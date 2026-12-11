@@ -15,6 +15,21 @@ fn row(t: &Terminal, y: u16) -> String {
 }
 
 #[test]
+fn a_query_pauses_before_following_text_even_in_one_read() {
+    let bytes = format!("{BEGIN}a\x1b[6nb");
+    for split in 0..=bytes.len() {
+        let mut t = term(20, 3);
+        t.feed(&bytes.as_bytes()[..split]);
+        t.feed(&bytes.as_bytes()[split..]);
+        assert_eq!(row(&t, 0), "a", "split {split}");
+        assert_eq!(reply(&mut t), "\x1b[1;2R");
+        t.program_exited();
+        assert_eq!(row(&t, 0), "ab");
+        assert!(!t.synchronized_output());
+    }
+}
+
+#[test]
 fn an_update_shows_at_once() {
     let mut t = term(20, 3);
     t.feed(format!("a{BEGIN}b\x1b[1;5Hc").as_bytes());
