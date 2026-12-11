@@ -13,7 +13,9 @@ builtin_symbols = true      # Nerd Font icons from the bundled Symbols Nerd Font
 
 [window]
 padding = { x = 12, y = 10 }   # pixels between the window edge and the grid, 0 to 1000
-opacity = 1.0                  # 0 (transparent) to 1 (opaque)
+opacity = 1.0                  # the background's alpha, 0 (transparent) to 1 (opaque)
+translucent = true             # blur the desktop behind the window (macOS, Windows 11, Wayland) under
+                               # 30% of the background (50% on Wayland), or opacity when below 1
 tab_bar = "auto"               # "auto" (with two tabs or more), "always" or "never"
 inactive_pane_dim = 0.15       # how much the background veils panes without focus, 0 to 1
 

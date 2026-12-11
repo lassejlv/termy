@@ -88,7 +88,7 @@ pub struct Term {
     /// The window title last set.
     title: String,
     /// The native window, for the bell's attention request; none headless.
-    window: Option<WindowHandle>,
+    pub(crate) window: Option<WindowHandle>,
     /// Scratch for encoded input.
     out: Vec<u8>,
 }
@@ -117,7 +117,10 @@ static SYMBOLS: &[&[u8]] = &[include_bytes!("../assets/SymbolsNerdFontMono-Regul
 /// problem with the config file) for a while.
 pub fn app(config: Config, cwd: Option<PathBuf>, notice: Option<String>) -> App<Term> {
     let metrics = Metrics::measure(&config);
-    let transparent = config.window.opacity < 1.0;
+    let os = std::env::consts::OS;
+    let transparent = crate::backdrop::transparent(&config.window, os);
+    let window_backdrop = crate::backdrop::requested(&config.window, os);
+    let scheme = crate::backdrop::scheme(&config);
     let symbols: &'static [&'static [u8]] = if config.font.builtin_symbols {
         SYMBOLS
     } else {
@@ -143,6 +146,8 @@ pub fn app(config: Config, cwd: Option<PathBuf>, notice: Option<String>) -> App<
     let app = crate::trace::hooks(app, trace.as_ref());
     let handle = app.handle();
     app.transparent(transparent)
+        .window_backdrop(window_backdrop)
+        .color_scheme(scheme)
         .on_close_request(on_close_request)
         .on_ready(move |window: &WindowHandle| {
             let window = window.clone();

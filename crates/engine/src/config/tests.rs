@@ -28,6 +28,7 @@ builtin_symbols = false
 [window]
 padding = { x = 4, y = 0 }
 opacity = 0.9
+translucent = false
 tab_bar = "always"
 inactive_pane_dim = 0.3
 
@@ -75,6 +76,7 @@ palette = [
         WindowConfig {
             padding: Padding { x: 4, y: 0 },
             opacity: 0.9,
+            translucent: false,
             tab_bar: TabBar::Always,
             inactive_pane_dim: 0.3
         }

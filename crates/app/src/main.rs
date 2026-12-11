@@ -8,6 +8,7 @@
 
 mod actions;
 mod app;
+mod backdrop;
 mod backend;
 mod boxdraw;
 mod caret;

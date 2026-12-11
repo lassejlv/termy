@@ -123,6 +123,11 @@ impl Reader {
                 float(path, v, 0.0, 1.0),
                 &mut self.warnings,
             ),
+            "translucent" => set(
+                &mut self.config.window.translucent,
+                boolean(path, v),
+                &mut self.warnings,
+            ),
             "tab_bar" => {
                 let bar = string(path, v).and_then(|s| match s {
                     "auto" => Ok(TabBar::Auto),

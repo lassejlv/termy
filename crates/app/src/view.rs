@@ -4,13 +4,14 @@
 //! search bar, a notice, a close to confirm, the bell's tint.
 
 use rune::{
-    Cursor, Cx, Drag, El, ImePurpose, OptionAsAlt, Phase, PointerButton, Span, TextStyle, Tx, col,
-    el, grid, rich, row, spacer, text,
+    Cursor, Cx, Drag, El, ImePurpose, OptionAsAlt, Phase, PointerButton, Span, SystemMaterial,
+    TextStyle, Tx, col, el, grid, rich, row, spacer, text,
 };
 use termy_engine::config::OptionAsAlt as OptionKeys;
 use termy_engine::{CursorShape, LineSize};
 
 use crate::app::{Term, on_area, on_paste};
+use crate::backdrop::{self, Blur};
 use crate::caret::Caret;
 use crate::chrome::{self, Band, Frame};
 use crate::colors::color;
@@ -32,12 +33,17 @@ const GRAB: f32 = 7.0;
 pub fn view(s: &Term, cx: &mut Cx<Term>) -> El {
     let band = chrome::band(s.config.window.tab_bar, s.tabs.len(), frame(cx));
     let bg = color(s.tab().focused().screen.window_bg);
+    let blur = backdrop::blur(&s.config.window, cx);
+    let alpha = backdrop::alpha(blur, s.config.window.opacity);
     let mut root = col()
         .key("window")
         .w_full()
         .h_full()
-        .fill(bg.alpha(s.config.window.opacity.clamp(0.0, 1.0)))
+        .fill(bg.alpha(alpha))
         .on_paste(on_paste);
+    if cfg!(target_os = "macos") && blur == Blur::Tinted {
+        root = root.system_material(SystemMaterial::Popover);
+    }
     root = root.child(if band.height > 0.0 {
         tab_row(s, &band)
     } else {
@@ -52,7 +58,7 @@ pub fn view(s: &Term, cx: &mut Cx<Term>) -> El {
     let tab = s.tab();
     let many = tab.visible().count() > 1;
     for pane in tab.visible() {
-        panes = panes.child(pane_view(s, pane, pane.id == tab.focus, many));
+        panes = panes.child(pane_view(s, pane, pane.id == tab.focus, many, alpha));
     }
     if !tab.zoomed() {
         for d in &tab.dividers {
@@ -131,7 +137,7 @@ fn option_as_alt(keys: OptionKeys) -> OptionAsAlt {
 /// A pane at its place in the window: its grid on the terminal's background, double rows over
 /// it, the cursor and what an input method composes when it has the keyboard, and a veil of
 /// the background when it hasn't (with other panes on screen).
-fn pane_view(s: &Term, p: &Pane, focused: bool, many: bool) -> El {
+fn pane_view(s: &Term, p: &Pane, focused: bool, many: bool, alpha: f32) -> El {
     let m = &s.metrics;
     let id = p.id;
     let [x, y, w, h] = p.rect;
@@ -145,7 +151,13 @@ fn pane_view(s: &Term, p: &Pane, focused: bool, many: bool) -> El {
     };
     let mut pane = pane
         .clip_rounded(0.0)
-        .fill(color(p.screen.window_bg).alpha(if many { 1.0 } else { 0.0 }))
+        .fill(color(p.screen.window_bg).alpha(
+            if many && p.screen.window_bg != s.tab().focused().screen.window_bg {
+                alpha
+            } else {
+                0.0
+            },
+        ))
         .cursor(if p.hover.is_some() {
             Cursor::Pointer
         } else {
