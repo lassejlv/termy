@@ -177,7 +177,14 @@ crate::snapshot::tags!(crate::input::ClipboardLocation { Clipboard, Primary });
 macro_rules! fields {
     ($($field:ident),+ $(,)?) => {
         fn save_fields(&self, w: &mut Writer) {
-            $(w.put(&self.$field);)+
+            let Self {
+                $($field,)+
+                selection: _, cluster_text: _, styles: _, graphemes: _, links: _, graphics: _,
+                regis_reports: _, security: _, clipboard: _, clipboard_pending: _,
+                output: _, events: _, damage: _, content_generation: _,
+                sgr_cache: _, cluster_cache: _, cluster_memo: _,
+            } = self;
+            $(w.put($field);)+
         }
 
         fn read_fields(&mut self, r: &mut Reader<'_>) -> Result<()> {
