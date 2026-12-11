@@ -59,8 +59,6 @@ pub struct Pane {
     /// The search bar, while it is open.
     pub search: Option<Search>,
     pub pointer: Pointer,
-    /// When the frame started waiting for a synchronized update to end.
-    pub hold_since: Option<f64>,
     /// Inline images, as last read from the terminal.
     pub images: Images,
 }
@@ -89,7 +87,6 @@ impl Pane {
             scroll: (0, 0),
             search: None,
             pointer: Pointer::default(),
-            hold_since: None,
             images: Images::default(),
             cell_px: (0, 0),
         }

@@ -435,3 +435,25 @@ fn clear_screen_keeps_the_prompt_line_at_the_top() {
         "ctrl+shift+k stays with the window"
     );
 }
+
+#[test]
+fn keys_a_program_defined_with_decudk_send_its_strings_when_allowed() {
+    let shift = Mods {
+        shift: true,
+        ..Mods::default()
+    };
+    let define = "\x1bP0;1|17/6C730D\x1b\\";
+    let mut rt = runtime(define);
+    sent(&mut rt);
+    press(&mut rt, Key::Function(6), shift);
+    assert_eq!(sent(&mut rt), b"\x1b[17;2~", "not allowed by default");
+    rt.state.config.security.allow_udk = true;
+    let policy = rt.state.config.security;
+    rt.state
+        .pane_mut()
+        .backend
+        .with_terminal(|t| t.set_security_policy(policy));
+    feed(&mut rt, define);
+    press(&mut rt, Key::Function(6), shift);
+    assert_eq!(sent(&mut rt), b"ls\r");
+}

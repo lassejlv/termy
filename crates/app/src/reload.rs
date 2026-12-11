@@ -102,6 +102,8 @@ impl Term {
         let separators =
             (new.selection != old.selection).then(|| new.selection.word_separators.clone());
         let clipboard = (new.clipboard != old.clipboard).then_some(new.clipboard);
+        let security = (new.security != old.security).then_some(new.security);
+        let utf8 = (new.terminal.utf8 != old.terminal.utf8).then_some(new.terminal.utf8);
         for pane in self.tabs.iter_mut().flat_map(|t| &mut t.panes) {
             pane.backend.with_terminal(|t| {
                 if let Some(c) = cursor {
@@ -112,6 +114,12 @@ impl Term {
                 }
                 if let Some(policy) = clipboard {
                     t.set_clipboard_policy(policy);
+                }
+                if let Some(policy) = security {
+                    t.set_security_policy(policy);
+                }
+                if let Some(utf8) = utf8 {
+                    t.set_utf8(utf8);
                 }
             });
         }

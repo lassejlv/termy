@@ -175,9 +175,10 @@ fn synchronized_output_holds_the_frame_until_it_ends() {
     );
     feed(&mut rt, "\x1b[?2026hdef");
     let held = rt.state.pane().screen.caret.clone();
-    for _ in 0..12 {
-        rt.frame(FRAME);
-    }
+    rt.frame(FRAME);
+    assert_eq!(rt.state.pane().screen.caret, held, "still held");
+    std::thread::sleep(std::time::Duration::from_millis(160));
+    rt.frame(FRAME);
     assert_ne!(
         rt.state.pane().screen.caret,
         held,

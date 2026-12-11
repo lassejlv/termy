@@ -3,7 +3,7 @@
 
 use rune::{Key as RuneKey, KeyEvent as RuneKeyEvent, KeyPlatform, Modifier, PhysicalKeyCode, Tx};
 use termy_engine::config::{Action, ChordKey, ChordMods, Keybindings};
-use termy_engine::{Key, KeyAction, KeyEvent, Keypad, KittyFlags, ModifierKey, Mods, encode_key};
+use termy_engine::{Key, KeyAction, KeyEvent, Keypad, KittyFlags, ModifierKey, Mods};
 
 use crate::app::Term;
 
@@ -265,7 +265,7 @@ fn send(s: &mut Term, ev: &RuneKeyEvent, action: KeyAction, tx: &mut Tx) -> bool
             trace.borrow_mut().key();
         }
     }
-    s.type_with(|modes, out| encode_key(&key, modes, out));
+    s.type_key(&key);
     true
 }
 

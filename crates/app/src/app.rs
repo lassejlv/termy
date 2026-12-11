@@ -30,8 +30,6 @@ const TEXT_BLINK: f64 = 0.8;
 /// A cursor stops blinking (and the window stops drawing) this long after the last input, as
 /// GTK's cursor blink timeout does.
 const BLINK_STOP: f64 = 15.0;
-/// Longest a frame waits for an application to end a synchronized update (mode 2026).
-const SYNC_HOLD: f64 = 0.15;
 /// How long the visual bell tints the window.
 const BELL: f64 = 0.12;
 
@@ -388,6 +386,30 @@ impl Term {
         }
     }
 
+    /// Writes `key` to the input pane's shell as its terminal encodes it (its modes, and the
+    /// strings a program defined for it with DECUDK), bringing the view back to the bottom.
+    pub fn type_key(&mut self, key: &termy_engine::KeyEvent<'_>) {
+        let mut out = std::mem::take(&mut self.out);
+        out.clear();
+        let pane = self.pane_mut();
+        let modes = pane.backend.with_terminal(|t| {
+            t.encode_key(key, &mut out);
+            t.input_modes()
+        });
+        match modes {
+            Some(modes) => pane.modes = modes,
+            None => termy_engine::encode_key(key, &pane.modes, &mut out),
+        }
+        let sent = !out.is_empty();
+        if sent {
+            pane.backend.write(&out);
+        }
+        self.out = out;
+        if sent {
+            self.refresh(View::Bottom, false);
+        }
+    }
+
     /// Restarts the cursor's blink, shown.
     pub fn touch(&mut self, tx: &Tx) {
         self.last_input = tx.clock();
@@ -451,29 +473,6 @@ impl Term {
     pub fn select_extend(&mut self, to: Point) {
         self.pane_mut().backend.with_terminal(|t| t.select_to(to));
         self.refresh(View::Keep, false);
-    }
-
-    /// Mode 2026: whether this frame keeps the input pane's previous rows while its application
-    /// is mid-update, for at most `SYNC_HOLD`.
-    fn holding(&mut self, now: f64, tx: &mut Tx) -> bool {
-        let pane = self.pane_mut();
-        let pending = pane
-            .backend
-            .with_terminal(|t| t.synchronized_output())
-            .unwrap_or(false);
-        if !pending {
-            pane.hold_since = None;
-            return false;
-        }
-        let since = *pane.hold_since.get_or_insert(now);
-        let left = SYNC_HOLD - (now - since);
-        if left > 0.0 {
-            tx.wake_after(Duration::from_secs_f64(left));
-            return true;
-        }
-        // The engine holds the update itself; a local terminal has no IO thread to show it.
-        pane.backend.with_terminal(|t| t.flush_sync());
-        false
     }
 
     /// Steps the cursor's blink, asking for a wake at the next phase. Blinks only while focused,
@@ -786,7 +785,12 @@ fn poll(s: &mut Term, now: f64, tx: &mut Tx) -> bool {
     s.animate_images(now, tx);
     let ids: Vec<PaneId> = s.tab().visible().map(|p| p.id).collect();
     for id in ids {
-        changed |= s.on_pane(id, |s| !s.holding(now, tx) && s.refresh(View::Keep, false));
+        changed |= s.on_pane(id, |s| {
+            if let Some(due) = s.pane_mut().backend.commit_due_sync() {
+                tx.wake_after(due);
+            }
+            s.refresh(View::Keep, false)
+        });
     }
     changed |= s.poll_extras(now, !changed, tx);
     if changed && let Some(trace) = &s.trace {

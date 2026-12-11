@@ -1,6 +1,8 @@
 //! Where the terminal's bytes come from: a shell on a pty, or a terminal fed by the app itself
 //! (headless scenes, tests, and the message shown when the shell can't start).
 
+use std::time::{Duration, Instant};
+
 use termy_engine::{Config, Session, Terminal};
 
 pub enum Backend {
@@ -41,6 +43,18 @@ impl Backend {
                 Some(result)
             }
         }
+    }
+
+    /// Shows a local terminal's held synchronized update (mode 2026) once its deadline passed,
+    /// as a session's IO thread does for a live one. Returns how long until the next one is due.
+    pub fn commit_due_sync(&mut self) -> Option<Duration> {
+        let Backend::Local(local) = self else {
+            return None;
+        };
+        let now = Instant::now();
+        local.terminal.commit_sync_if_due(now);
+        let deadline = local.terminal.sync_deadline()?;
+        Some(deadline.saturating_duration_since(now))
     }
 
     pub fn write(&mut self, bytes: &[u8]) {
