@@ -96,6 +96,11 @@ impl Selection {
                 continue;
             };
             let (c0, c1) = self.columns(line, cols).unwrap_or((0, 0));
+            let c0 = if c0 > 0 && row.cell(c0).flags().contains(CellFlags::WIDE_SPACER) {
+                c0 - 1
+            } else {
+                c0
+            };
             let start = out.len();
             for x in c0..c1 {
                 push_cell(&mut out, t, &row, x);

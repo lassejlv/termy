@@ -47,3 +47,10 @@ fn a_selection_keeps_its_text_while_a_full_scrollback_drops_lines() {
         "a selection whose line left the scrollback ends"
     );
 }
+
+#[test]
+fn a_selection_starting_on_half_a_wide_character_copies_all_of_it() {
+    let mut rt = runtime("ab漢字cd");
+    drag(&mut rt, (3, 0), (6, 0));
+    assert_eq!(rt.state.selected_text(), "漢字c");
+}
