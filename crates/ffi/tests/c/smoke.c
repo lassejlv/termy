@@ -1,4 +1,5 @@
-/* End-to-end check of the C ABI from C: terminal, rendering, input, config, session.
+/* End-to-end check of the C ABI from C: terminal, rendering, input, config, session,
+ * selection, protocols.
  * Built and run by tests/c_abi.rs; prints "smoke: ok" on success. */
 #define _POSIX_C_SOURCE 200809L
 
@@ -284,9 +285,66 @@ static int test_selection(void) {
   return 0;
 }
 
+static int test_protocols(void) {
+  termy_terminal_t *t = termy_terminal_new(20, 3, 100);
+  CHECK(t != NULL);
+  termy_event_t ev;
+  FEED(t, "\x1b]7501;state=working:app=make:progress=7:msg=YnVpbGRpbmc=\x1b\\");
+  CHECK(termy_terminal_next_event(t, &ev) && ev.kind == TERMY_EVENT_PROGRAM_STATUS);
+  CHECK(termy_terminal_status_count(t) == 1);
+  termy_status_record_t rec;
+  CHECK(termy_terminal_status_record(t, 0, &rec) == TERMY_OK);
+  CHECK(rec.state == TERMY_STATUS_WORKING && rec.progress == 7 && rec.id_len == 0);
+  CHECK(bytes_eq(rec.app, rec.app_len, "make") && bytes_eq(rec.msg, rec.msg_len, "building"));
+  CHECK(termy_terminal_status_record(t, 1, &rec) == TERMY_ERR_NOT_FOUND);
+  CHECK(termy_terminal_program_exited(t) == TERMY_OK && termy_terminal_status_count(t) == 0);
+
+  FEED(t, "\x1b]9;4;1;42\x1b\\\x1b]22;pointer\x1b\\");
+  termy_progress_state_t progress;
+  uint8_t value;
+  CHECK(termy_terminal_progress(t, &progress, &value) == TERMY_OK);
+  CHECK(progress == TERMY_PROGRESS_NORMAL && value == 42);
+  const char *shape;
+  size_t shape_len;
+  CHECK(termy_terminal_pointer_shape(t, &shape, &shape_len) == TERMY_OK);
+  CHECK(bytes_eq(shape, shape_len, "pointer"));
+
+  termy_rgb_t rgb;
+  CHECK(termy_terminal_color(t, TERMY_COLOR_SELECTION_BACKGROUND, &rgb) == TERMY_ERR_NOT_FOUND);
+  FEED(t, "\x1b]17;rgb:10/20/30\x1b\\");
+  CHECK(termy_terminal_color(t, TERMY_COLOR_SELECTION_BACKGROUND, &rgb) == TERMY_OK);
+  CHECK(rgb.r == 0x10 && rgb.g == 0x20 && rgb.b == 0x30);
+  CHECK(termy_terminal_color(t, 99, &rgb) == TERMY_ERR_INVALID);
+
+  CHECK(termy_terminal_set_color_scheme(t, TERMY_COLOR_SCHEME_LIGHT) == TERMY_OK);
+  CHECK(termy_terminal_color_scheme(t) == TERMY_COLOR_SCHEME_LIGHT);
+  uint8_t reply[128];
+  size_t reply_len;
+  FEED(t, "\x1b[?996n");
+  CHECK(termy_terminal_read_output(t, reply, sizeof reply, &reply_len) == TERMY_OK);
+  CHECK(bytes_eq(reply, reply_len, "\x1b[?997;2n"));
+
+  while (termy_terminal_next_event(t, &ev)) {
+  }
+  FEED(t, "\x1b]99;i=job:u=2:a=report;Done\x1b\\");
+  CHECK(termy_terminal_next_event(t, &ev) && ev.kind == TERMY_EVENT_DESKTOP_NOTIFICATION);
+  CHECK(bytes_eq(ev.data, ev.len, "Done"));
+  termy_desktop_notification_t n;
+  CHECK(termy_terminal_event_notification(t, &n) == TERMY_OK);
+  CHECK(bytes_eq(n.id.ptr, n.id.len, "job") && bytes_eq(n.title.ptr, n.title.len, "Done"));
+  CHECK(n.urgency == TERMY_URGENCY_CRITICAL && n.occasion == TERMY_OCCASION_ALWAYS);
+  CHECK(n.report && n.expires_ms == -1 && n.sound.ptr == NULL);
+  CHECK(termy_terminal_notification_activated(t, "job", 3, -1) == TERMY_OK);
+  CHECK(termy_terminal_read_output(t, reply, sizeof reply, &reply_len) == TERMY_OK);
+  CHECK(bytes_eq(reply, reply_len, "\x1b]99;i=job;\x1b\\"));
+  termy_terminal_free(t);
+  return 0;
+}
+
 int main(void) {
   if (termy_abi_version() != TERMY_ABI_VERSION) return 1;
-  if (test_terminal() || test_input() || test_config() || test_session() || test_selection())
+  if (test_terminal() || test_input() || test_config() || test_session() || test_selection() ||
+      test_protocols())
     return 1;
   printf("smoke: ok\n");
   return 0;
