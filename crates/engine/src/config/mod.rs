@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use crate::{CursorShape, Palette, Rgb, TerminalOptions};
 pub use keybindings::{ACTIONS, Action, Chord, ChordKey, ChordMods, Keybindings, Side};
-pub use themes::THEMES;
+pub use themes::{THEMES, theme_names};
 pub use toml::{ParseError, Pos};
 pub use watch::{Watch, watch};
 

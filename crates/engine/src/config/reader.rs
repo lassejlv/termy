@@ -3,8 +3,8 @@
 
 use super::toml::{Item, Table, Value};
 use super::{
-    ACTIONS, Action, Chord, Config, ConfigWarning, MAX_SCROLLBACK, OptionAsAlt, Pos, THEMES,
-    TabBar, Theme, parse_color,
+    ACTIONS, Action, Chord, Config, ConfigWarning, MAX_SCROLLBACK, OptionAsAlt, Pos, TabBar, Theme,
+    parse_color,
 };
 use crate::{CursorShape, Rgb};
 
@@ -296,8 +296,7 @@ impl Reader {
         let named = |path: &str, item: &Item| {
             string(path, item).and_then(|name| {
                 Theme::named(name).ok_or_else(|| {
-                    let names: Vec<_> = THEMES.iter().map(|(n, _)| format!("\"{n}\"")).collect();
-                    invalid(path, item, &format!("one of {}", names.join(", ")))
+                    invalid(path, item, "a built-in theme (see config.example.toml)")
                 })
             })
         };
@@ -322,6 +321,12 @@ impl Reader {
             self.config.light_theme = light;
             return;
         }
+        if string("theme.name", v).is_ok_and(|n| super::themes::normalize(n) == "shell-decide") {
+            let (light, dark) = super::themes::shell_decide();
+            self.config.theme = dark;
+            self.config.light_theme = Some(light);
+            return;
+        }
         set(
             &mut self.config.theme,
             named("theme.name", v),
@@ -334,10 +339,19 @@ impl Reader {
         let config = &mut self.config;
         let themes = std::iter::once(&mut config.theme).chain(config.light_theme.as_mut());
         let slot: fn(&mut Theme) -> &mut Rgb = match field {
-            "foreground" => |t| &mut t.foreground,
-            "background" => |t| &mut t.background,
+            "foreground" | "fg" => |t| &mut t.foreground,
+            "background" | "bg" => |t| &mut t.background,
             "cursor" => |t| &mut t.cursor,
             "selection" => |t| &mut t.selection,
+            name if ansi_index(name).is_some() => {
+                let i = ansi_index(name).expect("checked");
+                let color = color(path, v);
+                match color {
+                    Ok(color) => themes.for_each(|t| t.palette[i] = color),
+                    Err(w) => self.warnings.push(w),
+                }
+                return true;
+            }
             "palette" => {
                 let items = match array(path, v) {
                     Ok(items) if items.len() == 16 => items,
@@ -493,4 +507,26 @@ fn color(path: &str, item: &Item) -> Result<Rgb, ConfigWarning> {
         .ok()
         .and_then(parse_color)
         .ok_or_else(|| invalid(path, item, "a \"#rrggbb\" color"))
+}
+
+/// The palette slot a color key names: `black` .. `bright_white`, `color0` .. `color15`, and
+/// `brightblack`-style spellings (Termy's old `[colors]` keys).
+pub(super) fn ansi_index(key: &str) -> Option<usize> {
+    const NAMES: [&str; 8] = [
+        "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
+    ];
+    if let Some(n) = key.strip_prefix("color") {
+        return n
+            .parse()
+            .ok()
+            .filter(|&i: &usize| i < 16 && i.to_string() == n);
+    }
+    let (bright, base) = match key
+        .strip_prefix("bright_")
+        .or_else(|| key.strip_prefix("bright"))
+    {
+        Some(base) => (8, base),
+        None => (0, key),
+    };
+    NAMES.iter().position(|n| *n == base).map(|i| i + bright)
 }

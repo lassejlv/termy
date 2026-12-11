@@ -1,9 +1,19 @@
-//! The built-in color themes `[theme] name` selects. Colors come from each theme's own
-//! terminal ports.
+//! The built-in color themes `[theme] name` selects.
+//!
+//! Termy's themes from before the rewrite come first and keep their exact colors, so existing
+//! configs look as before: `termy`, `termy-light` and its earlier built-ins (`themes/termy.tsv`),
+//! then 818 themes from iTerm2-Color-Schemes (`themes/collection.tsv`, MIT, see
+//! `themes/collection-LICENSE`). One theme per line: id, display name, background, foreground,
+//! cursor and the 16 ANSI colors as hex. [`THEMES`] adds the themes the rewrite chose; an id the
+//! old set already has keeps the old colors. Names match in any spelling `normalize` accepts.
 
 use super::{Theme, hex};
+use crate::Rgb;
 
-/// The built-in themes by name; the first is the default.
+const TERMY: &str = include_str!("themes/termy.tsv");
+const COLLECTION: &str = include_str!("themes/collection.tsv");
+
+/// The themes added in the rewrite, by name. Ids the TSV themes also have use those colors.
 pub const THEMES: &[(&str, Theme)] = &[
     (
         "tokyo-night",
@@ -106,10 +116,108 @@ pub const THEMES: &[(&str, Theme)] = &[
 ];
 
 impl Theme {
-    /// The built-in theme called `name`.
+    /// The built-in theme called `name` (`Tokyo_Night`, `tokyo night` and `tokyo-night` are
+    /// the same; `shell-decide` is not a theme but a light/dark pair, see [`shell_decide`]).
     pub fn named(name: &str) -> Option<Theme> {
-        THEMES.iter().find(|(n, _)| *n == name).map(|(_, t)| *t)
+        let id = normalize(name);
+        let id = if id == "termylight" {
+            "termy-light".to_owned()
+        } else {
+            id
+        };
+        TERMY
+            .lines()
+            .chain(COLLECTION.lines())
+            .find(|line| line.split('\t').next() == Some(id.as_str()))
+            .and_then(parse_row)
+            .or_else(|| THEMES.iter().find(|(n, _)| *n == id).map(|(_, t)| *t))
     }
+}
+
+/// Every built-in theme id with its display name: Termy's own and earlier ones, the rewrite's
+/// additions, then the collection.
+pub fn theme_names() -> impl Iterator<Item = (&'static str, &'static str)> {
+    fn rows(tsv: &'static str) -> impl Iterator<Item = (&'static str, &'static str)> {
+        tsv.lines().filter_map(|line| {
+            let mut fields = line.split('\t');
+            Some((fields.next()?, fields.next()?))
+        })
+    }
+    let added = THEMES
+        .iter()
+        .filter(|(id, _)| {
+            !rows(TERMY)
+                .chain(rows(COLLECTION))
+                .any(|(old, _)| old == *id)
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|(id, _)| (*id, *id));
+    rows(TERMY).chain(added).chain(rows(COLLECTION))
+}
+
+/// The old `shell-decide` theme: Termy Light under a light system appearance, Termy otherwise.
+pub fn shell_decide() -> (Theme, Theme) {
+    let named = |name| Theme::named(name).expect("built in");
+    (named("termy-light"), named("termy"))
+}
+
+/// Lowercases and turns runs of `-`, `_` and spaces into one `-`; `+` becomes `-plus`; other
+/// characters are dropped (as Termy always matched theme names).
+pub fn normalize(name: &str) -> String {
+    let mut out = String::new();
+    let mut dash = false;
+    for c in name.trim().chars().map(|c| c.to_ascii_lowercase()) {
+        match c {
+            'a'..='z' | '0'..='9' => {
+                out.push(c);
+                dash = false;
+            }
+            '-' | '_' | ' ' if !out.is_empty() && !dash => {
+                out.push('-');
+                dash = true;
+            }
+            '+' => {
+                if !out.is_empty() && !dash {
+                    out.push('-');
+                }
+                out.push_str("plus");
+                dash = false;
+            }
+            _ => {}
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+/// A TSV row as a theme. Its selection color is the foreground at 30% over the background.
+fn parse_row(line: &str) -> Option<Theme> {
+    let mut colors = line
+        .split('\t')
+        .skip(2)
+        .map(|h| u32::from_str_radix(h, 16).ok().map(hex));
+    let mut next = || colors.next().flatten();
+    let (background, foreground, cursor) = (next()?, next()?, next()?);
+    let mut palette = [Rgb::default(); 16];
+    for slot in &mut palette {
+        *slot = next()?;
+    }
+    let mix = |a: u8, b: u8| ((u16::from(a) * 7 + u16::from(b) * 3 + 5) / 10) as u8;
+    let selection = Rgb::new(
+        mix(background.r, foreground.r),
+        mix(background.g, foreground.g),
+        mix(background.b, foreground.b),
+    );
+    Some(Theme {
+        foreground,
+        background,
+        cursor,
+        selection,
+        palette,
+    })
 }
 
 const fn theme(

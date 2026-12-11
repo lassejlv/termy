@@ -369,10 +369,10 @@ fn example_config_matches_defaults() {
 
 #[test]
 fn theme_names_select_built_in_themes_and_overrides_apply_on_top() {
-    for (name, theme) in THEMES {
+    for (name, _) in THEMES {
         let (config, warnings) = load(&format!("[theme]\nname = \"{name}\""));
         assert!(warnings.is_empty(), "{name}: {warnings:?}");
-        assert_eq!(config.theme, *theme);
+        assert_eq!(Some(config.theme), Theme::named(name));
         assert_eq!(config.light_theme, None);
     }
     // The name applies first, wherever it is written.
@@ -409,11 +409,11 @@ fn a_light_and_dark_theme_pair_takes_the_same_overrides() {
 
 #[test]
 fn unknown_theme_names_warn_and_keep_the_default() {
-    let (config, warnings) = load("[theme]\nname = \"dracula\"\n");
+    let (config, warnings) = load("[theme]\nname = \"no-such-theme\"\n");
     assert_eq!(config.theme, Theme::default());
     assert_eq!(warnings.len(), 1);
     assert!(
-        warnings[0].starts_with("2:8: `theme.name` must be one of \"tokyo-night\""),
+        warnings[0].starts_with("2:8: `theme.name` must be a built-in theme"),
         "{}",
         warnings[0]
     );
@@ -593,4 +593,79 @@ fn clipboard_policy() {
         load("clipboard.read = \"yes\"\nclipboard.write = true\nclipboard.x = 1\n");
     assert_eq!(warnings.len(), 3, "{warnings:?}");
     assert_eq!(config.clipboard, ask);
+}
+
+#[test]
+fn old_theme_names_keep_their_old_colors() {
+    let termy = Theme::named("termy").unwrap();
+    assert_eq!(
+        (termy.background, termy.foreground),
+        (hex(0x0b1020), hex(0xe7ebf5))
+    );
+    assert_eq!(termy.palette[1], hex(0xf1b8c5));
+    assert_eq!(Theme::named("Termy Light"), Theme::named("termylight"));
+    assert_eq!(
+        Theme::named("termy-light").unwrap().background,
+        hex(0xfafaf9)
+    );
+    // Ids both sets have keep the old colors: the old Tokyo Night's bright red.
+    assert_eq!(
+        Theme::named("tokyo-night").unwrap().palette[9],
+        hex(0xf7768e)
+    );
+    assert_eq!(Theme::named("one_dark").unwrap().background, hex(0x1e2227));
+    // The collection, in any spelling.
+    let dracula = Theme::named("Dracula").unwrap();
+    assert_eq!(dracula.background, hex(0x282a36));
+    assert!(Theme::named("Dracula+").is_some());
+    assert_eq!(
+        Theme::named("12-bit_Rainbow"),
+        Theme::named("12-bit rainbow")
+    );
+    // Ids only the rewrite added keep its colors.
+    let solarized_light = THEMES
+        .iter()
+        .find(|(n, _)| *n == "solarized-light")
+        .unwrap()
+        .1;
+    assert_eq!(Theme::named("solarized-light"), Some(solarized_light));
+    let names: Vec<_> = super::theme_names().collect();
+    assert_eq!(
+        &names[..2],
+        [("termy", "Termy"), ("termy-light", "Termy Light")]
+    );
+    assert!(names.len() > 820, "{}", names.len());
+    assert_eq!(
+        names.iter().filter(|(id, _)| *id == "tokyo-night").count(),
+        1
+    );
+    for (id, _) in &names {
+        assert!(Theme::named(id).is_some(), "{id}");
+    }
+}
+
+#[test]
+fn shell_decide_follows_the_system_with_termys_themes() {
+    let (config, warnings) = load("[theme]\nname = \"shell-decide\"\n");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(Some(config.theme), Theme::named("termy"));
+    assert_eq!(config.light_theme, Theme::named("termy-light"));
+}
+
+#[test]
+fn old_color_keys_override_palette_slots() {
+    let (config, warnings) = load(
+        "[theme]\nname = \"termy\"\nfg = \"#010101\"\nbg = \"#020202\"\nred = \"#030303\"\nbright_white = \"#040404\"\nbrightblue = \"#050505\"\ncolor8 = \"#060606\"\n",
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let t = config.theme;
+    assert_eq!((t.foreground, t.background), (hex(0x010101), hex(0x020202)));
+    assert_eq!(t.palette[1], hex(0x030303));
+    assert_eq!(t.palette[15], hex(0x040404));
+    assert_eq!(t.palette[12], hex(0x050505));
+    assert_eq!(t.palette[8], hex(0x060606));
+    let (_, warnings) = load(
+        "[theme]\ncolor16 = \"#000000\"\ncolor01 = \"#000000\"\npurple = \"#000000\"\nred = \"red\"\n",
+    );
+    assert_eq!(warnings.len(), 4, "{warnings:?}");
 }
