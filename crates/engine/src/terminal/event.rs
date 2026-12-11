@@ -6,7 +6,7 @@ const MAX_EVENTS: usize = 64;
 /// between drains; the oldest events are dropped first.
 const MAX_EVENT_BYTES: usize = 8 << 20;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// OSC 0/2, or a title popped with XTWINOPS 23.
     Title(String),
@@ -53,6 +53,17 @@ pub enum Event {
     Attention(super::Attention),
     /// OSC 1337 SetBadgeFormat: the badge changed (`Terminal::badge`; empty: none).
     Badge(String),
+    /// OSC 50 (with `SecurityPolicy::allow_font_change`): change the window's font.
+    FontChange(super::FontRequest),
+    /// OSC 46 (with `SecurityPolicy::allow_log_file`): log to `path` from now on (`None`:
+    /// the default file).
+    LogFile(Option<String>),
+    /// DEC mode 46 (with `SecurityPolicy::allow_log_file`): start or stop logging everything
+    /// the program writes to the log file.
+    Logging(bool),
+    /// OSC 176 (foot): the application id to use (Wayland `app_id`, X11 `WM_CLASS`); empty
+    /// for the default.
+    AppId(String),
 }
 
 impl Event {
@@ -76,6 +87,10 @@ impl Event {
             Event::RemoteHost(_) => Some(8),
             Event::Attention(_) => Some(9),
             Event::Badge(_) => Some(10),
+            Event::AppId(_) => Some(11),
+            Event::LogFile(_) => Some(12),
+            Event::Logging(_) => Some(13),
+            Event::FontChange(_) => None,
             Event::ClipboardStore { selection, .. } => Some(256 + *selection as usize),
             Event::ClipboardLoad { selection } => Some(512 + *selection as usize),
             Event::ClipboardReadRequest { .. } => Some(4),
@@ -91,7 +106,9 @@ impl Event {
             Event::DesktopNotification(n) => n.title.len() + n.body.len(),
             Event::CloseNotification { id } | Event::NotificationsAliveQuery { id } => id.len(),
             Event::UserVar { name } => name.len(),
-            Event::RemoteHost(s) | Event::Badge(s) => s.len(),
+            Event::RemoteHost(s) | Event::Badge(s) | Event::AppId(s) => s.len(),
+            Event::LogFile(path) => path.as_ref().map_or(0, String::len),
+            Event::FontChange(super::FontRequest::Set { family, .. }) => family.len(),
             Event::Bell
             | Event::ClipboardLoad { .. }
             | Event::ClipboardReadRequest { .. }
@@ -100,7 +117,9 @@ impl Event {
             | Event::Progress(_)
             | Event::PointerShape(_)
             | Event::WindowOp(_)
-            | Event::Attention(_) => 0,
+            | Event::Attention(_)
+            | Event::Logging(_)
+            | Event::FontChange(_) => 0,
         }
     }
 }

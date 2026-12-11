@@ -117,9 +117,13 @@ impl Terminal {
         let had_progress = self.progress != Progress::default();
         let pointer = self.pointer_shape();
         let (cell_pixels, color_scheme) = (self.cell_pixels, self.color_scheme);
-        let (icon, window) = (std::mem::take(&mut self.icon), self.window);
+        let (icon, window, font) = (
+            std::mem::take(&mut self.icon),
+            self.window,
+            self.font.take(),
+        );
         *self = Terminal::new(opts);
-        (self.icon, self.window) = (icon, window);
+        (self.icon, self.window, self.font) = (icon, window, font);
         self.output = output;
         self.events = events;
         self.title = title;

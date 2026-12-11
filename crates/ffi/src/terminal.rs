@@ -5,8 +5,8 @@ use std::ffi::c_char;
 use std::ptr::NonNull;
 
 use termy_engine::{
-    Attention, ClipboardPolicy, ClipboardRead, ColorScheme, Config, CursorShape, Event, Terminal,
-    TerminalOptions,
+    Attention, ClipboardPolicy, ClipboardRead, ColorScheme, Config, CursorShape, Event,
+    FontRequest, Terminal, TerminalOptions,
 };
 
 use crate::abi::{
@@ -40,6 +40,10 @@ pub const TERMY_EVENT_USER_VAR: TermyEventKind = 16;
 pub const TERMY_EVENT_REMOTE_HOST: TermyEventKind = 17;
 pub const TERMY_EVENT_ATTENTION: TermyEventKind = 18;
 pub const TERMY_EVENT_BADGE: TermyEventKind = 19;
+pub const TERMY_EVENT_FONT_CHANGE: TermyEventKind = 20;
+pub const TERMY_EVENT_LOG_FILE: TermyEventKind = 21;
+pub const TERMY_EVENT_LOGGING: TermyEventKind = 22;
+pub const TERMY_EVENT_APP_ID: TermyEventKind = 23;
 
 pub type TermyClipboardRead = u32;
 pub const TERMY_CLIPBOARD_READ_ALLOW: TermyClipboardRead = 0;
@@ -452,6 +456,25 @@ pub unsafe extern "C" fn termy_terminal_next_event(
                 },
             ),
             Event::Badge(badge) => (TERMY_EVENT_BADGE, 0, badge.as_bytes()),
+            Event::FontChange(request) => (
+                TERMY_EVENT_FONT_CHANGE,
+                0,
+                match request {
+                    FontRequest::Set { family, .. } => family.as_bytes(),
+                    _ => &[][..],
+                },
+            ),
+            Event::LogFile(path) => (
+                TERMY_EVENT_LOG_FILE,
+                0,
+                path.as_deref().map_or(&[][..], str::as_bytes),
+            ),
+            Event::Logging(on) => (
+                TERMY_EVENT_LOGGING,
+                0,
+                if *on { &b"start"[..] } else { b"stop" },
+            ),
+            Event::AppId(id) => (TERMY_EVENT_APP_ID, 0, id.as_bytes()),
         };
         let event = TermyEvent {
             kind: ev.0,

@@ -76,3 +76,54 @@ fn window_ops_state_and_title_reports() {
         termy_terminal_free(t);
     }
 }
+
+#[test]
+fn font_log_file_and_app_id() {
+    let t = termy_terminal_new(20, 5, 0);
+    unsafe {
+        feed(t, b"\x1b]50;xft:Iosevka:size=13\x07\x1b]50;#+2\x07\x1b]46;/tmp/x.log\x07\x1b[?46h\x1b]176;dev.termy.work\x07");
+        let mut ev = std::mem::zeroed::<TermyEvent>();
+        let mut font = std::mem::zeroed::<TermyFontRequest>();
+        assert!(termy_terminal_next_event(t, &mut ev));
+        assert_eq!(ev.kind, TERMY_EVENT_FONT_CHANGE);
+        assert_eq!(std::slice::from_raw_parts(ev.data, ev.len), b"Iosevka");
+        assert_eq!(termy_terminal_event_font(t, &mut font), TERMY_OK);
+        assert_eq!((font.kind, font.size), (TERMY_FONT_SET, 13.0));
+        assert!(termy_terminal_next_event(t, &mut ev));
+        assert_eq!(termy_terminal_event_font(t, &mut font), TERMY_OK);
+        assert_eq!((font.kind, font.steps), (TERMY_FONT_STEP, 2));
+        assert!(termy_terminal_next_event(t, &mut ev));
+        assert_eq!(ev.kind, TERMY_EVENT_APP_ID, "log files need the policy");
+        assert_eq!(
+            std::slice::from_raw_parts(ev.data, ev.len),
+            b"dev.termy.work"
+        );
+
+        let policy = TermySecurityPolicy {
+            allow_title_report: false,
+            allow_udk: false,
+            allow_font_change: true,
+            allow_log_file: true,
+        };
+        assert_eq!(termy_terminal_set_security_policy(t, &policy), TERMY_OK);
+        feed(t, b"\x1b]46;/tmp/x.log\x07\x1b[?46h");
+        assert!(termy_terminal_next_event(t, &mut ev));
+        assert_eq!(
+            (ev.kind, std::slice::from_raw_parts(ev.data, ev.len)),
+            (TERMY_EVENT_LOG_FILE, &b"/tmp/x.log"[..])
+        );
+        assert!(termy_terminal_next_event(t, &mut ev));
+        assert_eq!(
+            (ev.kind, std::slice::from_raw_parts(ev.data, ev.len)),
+            (TERMY_EVENT_LOGGING, &b"start"[..])
+        );
+
+        assert_eq!(
+            termy_terminal_set_font(t, c"JetBrains Mono".as_ptr(), 14, 12.5),
+            TERMY_OK
+        );
+        feed(t, b"\x1b]50;?\x1b\\");
+        assert_eq!(output(t), b"\x1b]50;JetBrains Mono:size=12.5\x1b\\");
+        termy_terminal_free(t);
+    }
+}

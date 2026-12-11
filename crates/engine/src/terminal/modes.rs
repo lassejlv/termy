@@ -37,6 +37,8 @@ pub(super) struct Modes {
     pub bracketed_paste: bool,
     /// 2026.
     pub sync_output: bool,
+    /// 46 (XTLOGGING): output is being logged, as far as the embedder was told.
+    pub logging: bool,
     /// 1007: the wheel sends cursor keys on the alternate screen.
     pub alternate_scroll: bool,
     /// XTSHIFTESCAPE: the application wants Shift+mouse reported.
@@ -94,6 +96,7 @@ impl Default for Modes {
             sync_output: false,
             sixel_display: false,
             sixel_right: false,
+            logging: false,
             vt52: false,
             vt52_address: None,
         }
@@ -153,6 +156,7 @@ impl Terminal {
             12 => self.cursor_blink = on,
             25 => self.modes.cursor_visible = on,
             40 => self.modes.allow_resize = on,
+            46 => self.set_logging(on),
             9 | 1000 | 1002 | 1003 => self.modes.mouse_tracking = if on { mode } else { 0 },
             1005 | 1006 | 1015 | 1016 => self.modes.mouse_format = if on { mode } else { 0 },
             1004 => self.modes.focus_events = on,
@@ -236,6 +240,8 @@ impl Terminal {
             12 => state(self.cursor_blink),
             25 => state(m.cursor_visible),
             40 => state(m.allow_resize),
+            46 if self.security.allow_log_file => state(m.logging),
+            46 => PERMANENTLY_RESET,
             9 | 1000 | 1002 | 1003 => state(m.mouse_tracking == mode),
             1005 | 1006 | 1015 | 1016 => state(m.mouse_format == mode),
             1004 => state(m.focus_events),

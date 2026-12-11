@@ -17,6 +17,7 @@ mod event;
 mod gc;
 mod graphics;
 mod handler;
+mod host;
 mod iterm;
 mod kitty;
 mod line_size;
@@ -44,6 +45,7 @@ pub use clipboard::{ClipboardPolicy, ClipboardRead};
 pub use cursor::{CursorShape, CursorState};
 pub use damage::{Damage, Scroll};
 pub use event::Event;
+pub use host::FontRequest;
 pub use iterm::Attention;
 pub use notify::{DesktopNotification, Occasion, Urgency};
 pub use osc::{Hyperlink, encode_clipboard_reply};
@@ -213,6 +215,8 @@ pub struct Terminal {
     icon: String,
     window: WindowState,
     badge: String,
+    /// The window's font, for OSC 50 queries.
+    font: Option<(String, f32)>,
     user_vars: iterm::UserVars,
     session_status: session_status::SessionStatus,
     security: SecurityPolicy,
@@ -290,6 +294,7 @@ impl Terminal {
             icon: String::new(),
             window: WindowState::default(),
             badge: String::new(),
+            font: None,
             user_vars: Default::default(),
             session_status: Default::default(),
             security: opts.security,

@@ -319,6 +319,14 @@ typedef uint32_t termy_event_kind_t;
 #define TERMY_EVENT_ATTENTION 18   /* OSC 1337 RequestAttention: data is "once" (one Dock bounce),
                                       "continuous" (until the user comes back) or "stop" */
 #define TERMY_EVENT_BADGE 19       /* OSC 1337 SetBadgeFormat: data is the badge, len 0 for none */
+#define TERMY_EVENT_FONT_CHANGE 20 /* OSC 50 (allow_font_change): data is the family for
+                                      TERMY_FONT_SET; termy_terminal_event_font */
+#define TERMY_EVENT_LOG_FILE 21    /* OSC 46 (allow_log_file): data is the log file path, len 0
+                                      for your default */
+#define TERMY_EVENT_LOGGING 22     /* DEC mode 46 (allow_log_file): data is "start" or "stop":
+                                      log what the program writes to the log file */
+#define TERMY_EVENT_APP_ID 23      /* OSC 176: data is the app id (Wayland app_id, X11 WM_CLASS),
+                                      len 0 for your default */
 
 typedef struct termy_event_t {
   termy_event_kind_t kind;
@@ -415,6 +423,25 @@ termy_result_t termy_terminal_set_security_policy(termy_terminal_t *terminal,
                                                   const termy_security_policy_t *policy);
 termy_result_t termy_config_security(const termy_config_t *config,
                                      termy_security_policy_t *out);
+
+/* OSC 50 font requests (with allow_font_change). */
+typedef uint32_t termy_font_request_kind_t;
+#define TERMY_FONT_SET 1   /* use the family in the event's data, at size points if size > 0 */
+#define TERMY_FONT_STEP 2  /* steps sizes larger (negative: smaller) */
+#define TERMY_FONT_RESET 3 /* back to the configured font */
+
+typedef struct termy_font_request_t {
+  termy_font_request_kind_t kind;
+  float size;    /* TERMY_FONT_SET: points, 0 to keep the size */
+  int32_t steps; /* TERMY_FONT_STEP */
+} termy_font_request_t;
+
+/* The request of the current TERMY_EVENT_FONT_CHANGE; TERMY_ERR_NOT_FOUND for another kind. */
+termy_result_t termy_terminal_event_font(const termy_terminal_t *terminal,
+                                         termy_font_request_t *out);
+/* The window's font, which OSC 50 queries answer with ("family:size=N"); none until set. */
+termy_result_t termy_terminal_set_font(termy_terminal_t *terminal, const char *family,
+                                       size_t family_len, float size);
 
 bool termy_terminal_is_alt_screen(const termy_terminal_t *terminal);
 /* DECSCNM: draw the whole screen with foreground and background swapped. */

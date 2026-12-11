@@ -3,9 +3,11 @@
 
 use std::ffi::c_char;
 
-use termy_engine::{Event, FullScreen, Maximize, SecurityPolicy, WindowOp, WindowState};
+use termy_engine::{
+    Event, FontRequest, FullScreen, Maximize, SecurityPolicy, WindowOp, WindowState,
+};
 
-use crate::abi::{Error, TermyResult, as_mut, as_ref, call, query, write};
+use crate::abi::{Error, TermyResult, as_mut, as_ref, call, query, utf8, write};
 use crate::config::{TermyConfig, config};
 use crate::terminal::{TermyTerminal, terminal};
 
@@ -169,5 +171,62 @@ pub unsafe extern "C" fn termy_config_security(
     call(|| {
         let policy = unsafe { config(c) }?.security;
         unsafe { write(out, policy.into()) }
+    })
+}
+
+pub type TermyFontRequestKind = u32;
+pub const TERMY_FONT_SET: TermyFontRequestKind = 1;
+pub const TERMY_FONT_STEP: TermyFontRequestKind = 2;
+pub const TERMY_FONT_RESET: TermyFontRequestKind = 3;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct TermyFontRequest {
+    pub kind: TermyFontRequestKind,
+    pub size: f32,
+    pub steps: i32,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_event_font(
+    t: *const TermyTerminal,
+    out: *mut TermyFontRequest,
+) -> TermyResult {
+    call(|| {
+        let Some(Event::FontChange(request)) = &unsafe { as_ref(t) }?.event else {
+            return Err(Error::NOT_FOUND);
+        };
+        let out_request = match request {
+            FontRequest::Set { size, .. } => TermyFontRequest {
+                kind: TERMY_FONT_SET,
+                size: size.unwrap_or(0.0),
+                steps: 0,
+            },
+            FontRequest::Step(steps) => TermyFontRequest {
+                kind: TERMY_FONT_STEP,
+                size: 0.0,
+                steps: *steps,
+            },
+            FontRequest::Reset => TermyFontRequest {
+                kind: TERMY_FONT_RESET,
+                size: 0.0,
+                steps: 0,
+            },
+        };
+        unsafe { write(out, out_request) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_set_font(
+    t: *mut TermyTerminal,
+    family: *const c_char,
+    family_len: usize,
+    size: f32,
+) -> TermyResult {
+    call(|| {
+        let family = unsafe { utf8(family, family_len) }?;
+        unsafe { as_mut(t) }?.get_mut()?.set_font(family, size);
+        Ok(())
     })
 }
