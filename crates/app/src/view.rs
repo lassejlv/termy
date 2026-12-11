@@ -242,6 +242,7 @@ fn pane_view(s: &Term, p: &Pane, focused: bool, many: bool, alpha: f32) -> El {
         if s.focused {
             pane = pane.child(
                 el().key("ime")
+                    .transition(rune::Transition::none())
                     .absolute(cx, cy)
                     .size(m.cell_w, m.cell_h)
                     .ime_cursor()
@@ -284,6 +285,7 @@ fn divider(s: &Term, d: &Divider) -> El {
         Axis::Column => (x, y - (GRAB - DIVIDER) / 2.0, w, GRAB, Cursor::ResizeRow),
     };
     el().key(format!("divider-{split}"))
+        .transition_motion(rune::Spring::new(0.15, 0.0), rune::Spring::new(0.10, 0.0))
         .absolute(gx, gy)
         .size(gw, gh)
         .cursor(cursor)
@@ -321,7 +323,11 @@ fn caret(m: &Metrics, c: &Caret, keyboard: bool) -> El {
     let w = m.cell_w * if c.wide { 2.0 } else { 1.0 } * if c.double { 2.0 } else { 1.0 };
     let ink = color(c.color);
     let thin = (m.cell_w / 8.0).round().max(1.0);
-    let caret = el().key("caret").absolute(x, y);
+    let caret = el()
+        .key("caret")
+        .absolute(x, y)
+        .instant_changes()
+        .transition(rune::Transition::none());
     match (c.shape, keyboard) {
         (CursorShape::Block, true) => {
             let mut block = caret.size(w, m.cell_h).fill(ink);

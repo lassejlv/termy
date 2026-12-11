@@ -4,5 +4,5 @@
   {"t": 1.4, "type": "key", "name": "Tab", "ctrl": true},
   {"t": 2.0, "type": "key", "name": "w", "ctrl": true, "shift": true},
   {"t": 2.6, "type": "key", "name": "w", "ctrl": true, "shift": true},
-  {"t": 3.2, "type": "mark", "name": "end"}
+  {"t": 3.6, "type": "mark", "name": "end"}
 ]}
