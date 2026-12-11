@@ -390,7 +390,7 @@ Sizes (release, x86_64 Linux): `libtermy.so` 913 KB (717 KB stripped, 62 exporte
 
 ## `termy` app
 
-Rune desktop app: windows of one terminal surface each. Core `rune` with hand-built UI (no rune-kit): the app is a terminal surface, not a forms UI. Its only dependencies are `termy-engine` and `rune`, pinned to one commit of `lassejlv/rune`: a fork of Rune `dev` at d49e7d6 plus the grid fast path below, to be upstreamed (`crates/app/Cargo.toml`; Rune's `[patch.crates-io]` table is repeated at the workspace root, as Rune requires, at the same fork commit) with spellcheck, PDF preview, web video, macOS media and the web JSPI runner turned off.
+Rune desktop app: windows of one terminal surface each. Core `rune` with hand-built UI (no rune-kit): the app is a terminal surface, not a forms UI. Its only dependencies are `termy-engine` and `rune`, pinned to one commit of `lassejlv/rune`: a fork of Rune `dev` at d49e7d6 plus the grid fast path below, to be upstreamed (`crates/app/Cargo.toml`; Rune's `[patch.crates-io]` table is repeated at the workspace root, as Rune requires, at the same fork commit) with spellcheck, PDF preview, web video, macOS media and the web JSPI runner turned off. One asset ships in the binary: Symbols Nerd Font Mono 3.5.1 (`crates/app/assets/`, MIT with the icon sets' own licences, 2.6 MB), registered as the window's font in place of Rune's Inter and named only by icon cells after the configured family, because icon TUIs (lazygit, starship, nvim trees) otherwise draw tofu on any system without a Nerd Font, as kitty, Ghostty and WezTerm avoid the same way; `font.builtin_symbols = false` leaves it out.
 
 | Module | Owns |
 | --- | --- |
