@@ -1,21 +1,29 @@
 //! A running terminal: a [`Pty`] child, the [`Terminal`] it draws into, and one IO thread
 //! that moves bytes between them.
 //!
-//! The IO thread sleeps in `poll` on the pty master, a wake-up socket and (on Linux) the
-//! child's pidfd, so an idle session costs no CPU. Output is fed to the terminal in chunks of
+//! IO never polls on a timer, so an idle session costs no CPU. On Unix one IO thread sleeps
+//! in `poll` on the pty master, a wake-up socket and the child-exit fd (pidfd / kqueue). On
+//! Windows a reader thread blocks in `ReadFile` on the console output, and a control thread
+//! waits on an input event and the process handle. Output is fed to the terminal in chunks of
 //! up to 64 KiB per lock. The `wake` callback fires once when new output lands and is re-armed
 //! when the consumer next calls [`Session::with_terminal`], so a renderer gets at most one
 //! pending wake however fast the child writes. Input is written without blocking the caller:
 //! what the pty does not take immediately is queued and flushed by the IO thread.
 
-mod io_thread;
+#[cfg(unix)]
+mod io_unix;
+#[cfg(windows)]
+mod io_windows;
 
-use std::io::{self, Write};
-use std::os::unix::net::UnixStream;
+use std::io;
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::thread::{self, JoinHandle};
+
+#[cfg(unix)]
+use io_unix::Io;
+#[cfg(windows)]
+use io_windows::Io;
 
 use crate::config::Config;
 use crate::pty::{Pty, PtyOptions};
@@ -47,8 +55,7 @@ impl SessionOptions {
 pub struct Session {
     shared: Arc<Shared>,
     pty: Arc<Pty>,
-    waker: UnixStream,
-    io: Option<JoinHandle<()>>,
+    io: Io,
 }
 
 impl std::fmt::Debug for Session {
@@ -80,10 +87,6 @@ impl Session {
     /// changed and the previous wake has been consumed, and once more when the child exits.
     pub fn spawn(opts: SessionOptions, wake: impl Fn() + Send + 'static) -> io::Result<Session> {
         let pty = Arc::new(Pty::spawn(&opts.pty)?);
-        pty.set_nonblocking(true)?;
-        let (waker, wakee) = UnixStream::pair()?;
-        waker.set_nonblocking(true)?;
-        wakee.set_nonblocking(true)?;
         let shared = Arc::new(Shared {
             terminal: Mutex::new(Terminal::new(opts.terminal)),
             pending: Mutex::new(Vec::new()),
@@ -91,18 +94,8 @@ impl Session {
             exit: OnceLock::new(),
             shutdown: AtomicBool::new(false),
         });
-        let io = {
-            let (shared, pty) = (Arc::clone(&shared), Arc::clone(&pty));
-            thread::Builder::new()
-                .name("termy-io".into())
-                .spawn(move || io_thread::run(&shared, &pty, &wakee, &wake))?
-        };
-        Ok(Session {
-            shared,
-            pty,
-            waker,
-            io: Some(io),
-        })
+        let io = Io::start(&shared, &pty, Box::new(wake))?;
+        Ok(Session { shared, pty, io })
     }
 
     /// Spawns the configured shell at `cols` x `rows`.
@@ -129,18 +122,18 @@ impl Session {
         }
         let mut pending = lock(&self.shared.pending);
         let written = if pending.is_empty() {
-            write_some(&self.pty, bytes)
+            self.io.write_now(&self.pty, bytes)
         } else {
             0
         };
         if written < bytes.len() {
             pending.extend_from_slice(&bytes[written..]);
             drop(pending);
-            self.poke();
+            self.io.poke();
         }
     }
 
-    /// Resizes the terminal grid, then tells the child (`SIGWINCH`).
+    /// Resizes the terminal grid, then the pty (`SIGWINCH` on Unix).
     pub fn resize(&self, cols: u16, rows: u16, px_w: u16, px_h: u16) -> io::Result<()> {
         lock(&self.shared.terminal).resize(cols, rows);
         self.pty.resize(cols, rows, px_w, px_h)
@@ -158,34 +151,43 @@ impl Session {
     pub fn pid(&self) -> u32 {
         self.pty.pid()
     }
-
-    fn poke(&self) {
-        // A full socket already holds an unconsumed poke, so errors are harmless.
-        let _ = (&self.waker).write(&[0]);
-    }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::Release);
-        self.poke();
-        if let Some(io) = self.io.take() {
-            let _ = io.join();
-        }
+        self.io.stop(&self.pty);
     }
 }
 
-/// Writes as much of `bytes` as the non-blocking master takes right now.
-fn write_some(pty: &Pty, mut bytes: &[u8]) -> usize {
-    let total = bytes.len();
-    while !bytes.is_empty() {
-        match pty.write(bytes) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => bytes = &bytes[n..],
-        }
+/// Feeds child output to the terminal and fires the wake if it is armed. Returns whether the
+/// terminal queued a reply in `pending` that the IO side must now send.
+fn feed(shared: &Shared, bytes: &[u8], wake: &dyn Fn()) -> bool {
+    let reply = {
+        let mut terminal = lock(&shared.terminal);
+        terminal.feed(bytes);
+        terminal.take_output()
+    };
+    if let Some(reply) = &reply {
+        lock(&shared.pending).extend_from_slice(reply);
     }
-    total - bytes.len()
+    if !shared.woken.swap(true, Ordering::AcqRel) {
+        wake();
+    }
+    reply.is_some()
 }
 
-#[cfg(test)]
+/// Publishes the exit (after all output has been fed) and wakes one last time.
+fn finish(shared: &Shared, status: ExitStatus, wake: &dyn Fn()) {
+    let _ = shared.exit.set(status);
+    lock(&shared.pending).clear();
+    shared.woken.store(true, Ordering::Release);
+    wake();
+}
+
+type Wake = Box<dyn Fn() + Send>;
+
+#[cfg(all(test, unix))]
 mod tests;
+#[cfg(all(test, windows))]
+mod windows_tests;

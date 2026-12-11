@@ -1,5 +1,6 @@
 use super::*;
 use std::sync::mpsc::{self, Receiver};
+use std::thread;
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -197,7 +198,7 @@ fn idle_io_thread_uses_no_cpu() {
     let (session, wakes) = sh("echo ready; sleep 30", 80, 24);
     wait_for(&session, &wakes, "ready");
     let mut clock = 0;
-    let thread = session.io.as_ref().unwrap().as_pthread_t() as usize;
+    let thread = session.io.thread().as_pthread_t() as usize;
     // SAFETY: the IO thread is alive and joinable; `clock` is a valid out-pointer.
     assert_eq!(unsafe { pthread_getcpuclockid(thread, &mut clock) }, 0);
     let before = cpu_time(clock);

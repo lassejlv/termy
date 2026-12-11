@@ -668,7 +668,7 @@ uint32_t termy_session_pid(const termy_session_t *session);
 typedef struct termy_exit_status_t {
   bool exited;    /* false while the program runs; then code and signal are 0 */
   int32_t code;   /* exit code, -1 when killed by a signal */
-  int32_t signal; /* terminating signal, 0 when it exited normally */
+  int32_t signal; /* terminating signal, 0 when it exited normally (always 0 on Windows) */
 } termy_exit_status_t;
 
 termy_result_t termy_session_exit_status(const termy_session_t *session,

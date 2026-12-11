@@ -1,14 +1,17 @@
-//! The session's IO thread: poll, read, feed, reply, wake.
+//! The Unix IO thread: poll, read, feed, reply, wake.
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use super::{Shared, lock, write_some};
-use crate::pty::{Pty, sys};
+use super::{Shared, Wake, feed as feed_terminal, finish, lock};
+use crate::pty::{Pty, unix_sys as sys};
 
 /// Bytes read and fed per terminal lock.
 const CHUNK: usize = 64 * 1024;
@@ -16,7 +19,54 @@ const CHUNK: usize = 64 * 1024;
 /// background job) still holds the pty open; such jobs must not keep the session alive.
 const EXIT_LINGER: Duration = Duration::from_millis(100);
 
-pub(super) fn run(shared: &Shared, pty: &Pty, wakee: &UnixStream, wake: &dyn Fn()) {
+/// The session's IO thread and the socket that wakes it.
+pub(super) struct Io {
+    waker: UnixStream,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Io {
+    pub(super) fn start(shared: &Arc<Shared>, pty: &Arc<Pty>, wake: Wake) -> io::Result<Io> {
+        pty.set_nonblocking(true)?;
+        let (waker, wakee) = UnixStream::pair()?;
+        waker.set_nonblocking(true)?;
+        wakee.set_nonblocking(true)?;
+        let (shared, pty) = (Arc::clone(shared), Arc::clone(pty));
+        let thread = thread::Builder::new()
+            .name("termy-io".into())
+            .spawn(move || run(&shared, &pty, &wakee, &*wake))?;
+        Ok(Io {
+            waker,
+            thread: Some(thread),
+        })
+    }
+
+    /// Writes what the non-blocking master takes right now.
+    pub(super) fn write_now(&self, pty: &Pty, bytes: &[u8]) -> usize {
+        write_some(pty, bytes)
+    }
+
+    /// Makes the IO thread re-check pending input and the shutdown flag.
+    pub(super) fn poke(&self) {
+        // A full socket already holds an unconsumed poke, so errors are harmless.
+        let _ = (&self.waker).write(&[0]);
+    }
+
+    /// Stops the IO thread; `shutdown` is already set.
+    pub(super) fn stop(&mut self, _pty: &Pty) {
+        self.poke();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn thread(&self) -> &JoinHandle<()> {
+        self.thread.as_ref().expect("running")
+    }
+}
+
+fn run(shared: &Shared, pty: &Pty, wakee: &UnixStream, wake: &dyn Fn()) {
     let mut buf = vec![0u8; CHUNK];
     let exit_fd = pty.exit_fd().map(|fd| fd.as_raw_fd());
     let mut master_open = true;
@@ -59,7 +109,9 @@ pub(super) fn run(shared: &Shared, pty: &Pty, wakee: &UnixStream, wake: &dyn Fn(
     if master_open {
         drain_after_exit(shared, pty, &mut buf, wake);
     }
-    finish(shared, pty, wake);
+    // The child is gone (or the pty broke): reap it and wake one last time.
+    let status = pty.wait().unwrap_or_else(|_| ExitStatus::from_raw(0));
+    finish(shared, status, wake);
 }
 
 /// Feeds output still in flight when the child exited. Linux moves pty output to the master
@@ -98,31 +150,22 @@ fn drain_after_exit(shared: &Shared, pty: &Pty, buf: &mut [u8], wake: &dyn Fn())
     }
 }
 
-/// The child is gone (or the pty broke): reap it and wake one last time.
-fn finish(shared: &Shared, pty: &Pty, wake: &dyn Fn()) {
-    let status = pty.wait().unwrap_or_else(|_| {
-        use std::os::unix::process::ExitStatusExt;
-        ExitStatus::from_raw(0)
-    });
-    let _ = shared.exit.set(status);
-    lock(&shared.pending).clear();
-    shared.woken.store(true, Ordering::Release);
-    wake();
-}
-
 fn feed(shared: &Shared, pty: &Pty, bytes: &[u8], wake: &dyn Fn()) {
-    let reply = {
-        let mut terminal = lock(&shared.terminal);
-        terminal.feed(bytes);
-        terminal.take_output()
-    };
-    if let Some(reply) = reply {
-        lock(&shared.pending).extend_from_slice(&reply);
+    if feed_terminal(shared, bytes, wake) {
         flush(shared, pty);
     }
-    if !shared.woken.swap(true, Ordering::AcqRel) {
-        wake();
+}
+
+/// Writes as much of `bytes` as the non-blocking master takes right now.
+fn write_some(pty: &Pty, mut bytes: &[u8]) -> usize {
+    let total = bytes.len();
+    while !bytes.is_empty() {
+        match pty.write(bytes) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => bytes = &bytes[n..],
+        }
     }
+    total - bytes.len()
 }
 
 fn flush(shared: &Shared, pty: &Pty) {

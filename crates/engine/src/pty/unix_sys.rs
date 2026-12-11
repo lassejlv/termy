@@ -79,6 +79,36 @@ mod os {
     pub const TIOCPTYGNAME: c_ulong = 0x4080_7453;
     pub type NFds = std::ffi::c_uint;
 
+    /// `struct kevent` (sys/event.h).
+    #[repr(C)]
+    pub struct Kevent {
+        pub ident: usize,
+        pub filter: i16,
+        pub flags: u16,
+        pub fflags: u32,
+        pub data: isize,
+        pub udata: *mut std::ffi::c_void,
+    }
+
+    /// `#define EVFILT_PROC (-5)` (sys/event.h)
+    pub const EVFILT_PROC: i16 = -5;
+    /// `#define EV_ADD 0x0001` (sys/event.h)
+    pub const EV_ADD: u16 = 0x0001;
+    /// `#define NOTE_EXIT 0x80000000` (sys/event.h)
+    pub const NOTE_EXIT: u32 = 0x8000_0000;
+
+    unsafe extern "C" {
+        pub fn kqueue() -> c_int;
+        pub fn kevent(
+            kq: c_int,
+            changelist: *const Kevent,
+            nchanges: c_int,
+            eventlist: *mut Kevent,
+            nevents: c_int,
+            timeout: *const std::ffi::c_void,
+        ) -> c_int;
+    }
+
     #[repr(C)]
     pub struct Passwd {
         pub pw_name: *mut c_char,

@@ -7,7 +7,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr;
 
-use super::sys;
+use super::unix_sys as sys;
 
 /// `$SHELL`, else the shell in the user's passwd entry, else `/bin/sh`.
 pub fn default_shell() -> PathBuf {

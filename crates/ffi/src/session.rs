@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void};
+#[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -267,8 +268,18 @@ pub unsafe extern "C" fn termy_session_exit_status(
             .map_or_else(TermyExitStatus::default, |st| TermyExitStatus {
                 exited: true,
                 code: st.code().unwrap_or(-1),
-                signal: st.signal().unwrap_or(0),
+                signal: exit_signal(st),
             });
         unsafe { write(out, status) }
     })
+}
+
+#[cfg(unix)]
+fn exit_signal(status: std::process::ExitStatus) -> i32 {
+    status.signal().unwrap_or(0)
+}
+
+#[cfg(not(unix))]
+fn exit_signal(_: std::process::ExitStatus) -> i32 {
+    0
 }

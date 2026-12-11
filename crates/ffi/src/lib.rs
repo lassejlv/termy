@@ -7,7 +7,6 @@ mod config;
 mod input;
 mod palette;
 mod render;
-#[cfg(unix)]
 mod session;
 mod terminal;
 
@@ -18,7 +17,6 @@ pub use config::*;
 pub use input::*;
 pub use palette::*;
 pub use render::*;
-#[cfg(unix)]
 pub use session::*;
 pub use terminal::*;
 

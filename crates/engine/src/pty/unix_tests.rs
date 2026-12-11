@@ -1,4 +1,8 @@
+use super::unix_sys as sys;
 use super::*;
+use std::ffi::c_int;
+use std::os::unix::process::ExitStatusExt;
+use std::thread;
 
 fn sh(script: &str, cols: u16, rows: u16) -> Pty {
     let opts = PtyOptions {

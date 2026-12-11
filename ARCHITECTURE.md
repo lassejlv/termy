@@ -22,7 +22,7 @@ Termy is a headless terminal engine with two front ends: a C ABI (`termy-ffi`) a
 
 ## `termy-engine` modules
 
-Everything public is re-exported from `lib.rs`. Unix (Linux, macOS) first; Windows (ConPTY) later behind `cfg(windows)`.
+Everything public is re-exported from `lib.rs`. Linux, macOS and Windows (ConPTY, Windows 10 1809+) are supported; only `pty` and `session` contain platform code.
 
 | Module | Owns | Owner |
 | --- | --- | --- |
@@ -31,7 +31,7 @@ Everything public is re-exported from `lib.rs`. Unix (Linux, macOS) first; Windo
 | `grid` | `Screen` rows storage, scrollback ring, scroll regions, resize (reflow) | core |
 | `terminal` | `Terminal`: implements `Perform`; cursor, modes, SGR, tabs, charsets, alt screen, OSC, DSR/DA replies, events, damage | core |
 | `width` | Unicode East Asian width / zero-width tables generated into const arrays; `char_width(u32) -> u8` | core |
-| `pty` | `Pty`: spawn a child on a pseudo-terminal, read/write/resize/wait/kill; raw syscalls declared in `pty/sys.rs` (no libc crate) | io |
+| `pty` | `Pty`: spawn a child on a pseudo-terminal, read/write/resize/wait/kill; posix_openpt on Unix, ConPTY on Windows; raw bindings declared in `pty/unix_sys.rs` / `pty/windows_sys.rs` (no libc / windows-sys crates) | io |
 | `input` | Key, mouse, paste and focus encoding (legacy xterm + kitty keyboard protocol) given `InputModes` | io |
 | `config` | `Config` + a small TOML-subset parser in `config/toml.rs` | io |
 | `session` | `Session`: Pty + Terminal + one IO thread, wake callback, thread-safe access | io |
@@ -162,25 +162,32 @@ Legacy encoding follows the kitty spec's legacy section and xterm-256color termi
 
 ```rust
 pub struct PtyOptions { pub program: Option<String>, pub args: Vec<String>, pub env: Vec<(String, String)>, pub cwd: Option<PathBuf>, pub cols: u16, pub rows: u16 }
-pub struct Pty { .. }   // owns master fd + child pid; Drop sends SIGHUP, closes the master and reaps (helper thread if still running)
-impl Pty {
-    pub fn spawn(opts: &PtyOptions) -> io::Result<Pty>;   // default program = $SHELL, else passwd shell, else /bin/sh, as a login shell (argv[0] = "-zsh")
-    pub fn read(&self, buf: &mut [u8]) -> io::Result<usize>;   // retries EINTR; EIO (Linux, child side closed) = Ok(0)
+pub struct Pty { .. }
+impl Pty {                                                  // all platforms
+    pub fn spawn(opts: &PtyOptions) -> io::Result<Pty>;
+    pub fn read(&self, buf: &mut [u8]) -> io::Result<usize>;   // Ok(0) = child side closed
     pub fn write(&self, bytes: &[u8]) -> io::Result<usize>;
     pub fn write_all(&self, bytes: &[u8]) -> io::Result<()>;
     pub fn resize(&self, cols: u16, rows: u16, px_w: u16, px_h: u16) -> io::Result<()>;
-    pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()>;
-    pub fn try_wait(&self) -> io::Result<Option<ExitStatus>>;  // std::process::ExitStatus: code() / signal()
+    pub fn try_wait(&self) -> io::Result<Option<ExitStatus>>;  // std::process::ExitStatus
     pub fn wait(&self) -> io::Result<ExitStatus>;
-    pub fn kill(&self) -> io::Result<()>;                   // SIGKILL
+    pub fn kill(&self) -> io::Result<()>;                   // SIGKILL / TerminateProcess(1)
     pub fn pid(&self) -> u32;
-    pub fn raw_fd(&self) -> RawFd;
-    pub fn exit_fd(&self) -> Option<BorrowedFd<'_>>;        // Linux pidfd, pollable; None on macOS (exit shows up as EOF)
 }
-pub fn default_shell() -> PathBuf;
+impl Pty {                                                  // Unix only
+    pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()>;
+    pub fn raw_fd(&self) -> RawFd;
+    pub fn exit_fd(&self) -> Option<BorrowedFd<'_>>;        // pollable child-exit fd: Linux pidfd, macOS kqueue (EVFILT_PROC/NOTE_EXIT)
+}
+pub fn default_shell() -> PathBuf;                          // $SHELL / passwd / /bin/sh; Windows: %COMSPEC% / cmd.exe
 ```
 
-The child gets `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERMY=1` (then `PtyOptions::env`), `LINES`/`COLUMNS` removed, cwd = `cwd` or `$HOME`. The pty pair comes from `posix_openpt`/`grantpt`/`unlockpt`/`ptsname_r` (`TIOCPTYGNAME` on macOS), declared in `pty/sys.rs`. Fork/exec goes through `std::process::Command` with a `pre_exec` hook doing only `setsid`, `ioctl(TIOCSCTTY)` and `signal(SIG_DFL)`: std builds argv/envp before forking and reports exec failures as `spawn` errors, which a hand-rolled fork would have to duplicate.
+Layout: `pty/mod.rs` (options, re-exports), `unix.rs` + `unix_sys.rs` + `unix_shell.rs`, `windows.rs` + `windows_sys.rs`. The sys files declare by hand only the symbols, constants and structs used, each cited against its header (`sys/event.h`; Windows SDK `wincon.h`, `winbase.h`, `processthreadsapi.h`, `synchapi.h`).
+
+The child gets `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERMY=1`, then `PtyOptions::env`; cwd is `cwd`, else `$HOME` / `%USERPROFILE%`.
+
+- **Unix:** `posix_openpt`/`grantpt`/`unlockpt`/`ptsname_r` (`TIOCPTYGNAME` on macOS); `LINES`/`COLUMNS` removed; the default shell runs as a login shell (`argv[0] = "-zsh"`). Fork/exec goes through `std::process::Command` with a `pre_exec` hook doing only `setsid`, `ioctl(TIOCSCTTY)` and `signal(SIG_DFL)` (std builds argv/envp before forking and reports exec failures). EINTR is retried; EIO (Linux) reads as EOF. Drop sends SIGHUP, closes the master and reaps (helper thread if the child is still running).
+- **Windows:** two anonymous pipes, `CreatePseudoConsole`, then `CreateProcessW` with `EXTENDED_STARTUPINFO_PRESENT`, a `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE` attribute list, `STARTF_USESTDHANDLES` with null handles (so the child gets the console's, not ours), and a sorted UTF-16 environment block. The command line is quoted by MSVC rules. Exit status comes from `WaitForSingleObject` + `GetExitCodeProcess`. Drop closes the output pipe, then `ClosePseudoConsole` (which can block until output is read, and terminates attached processes).
 
 ### config
 
@@ -255,7 +262,14 @@ impl Session {
 }
 ```
 
-One IO thread per session sleeps in `poll` on the non-blocking pty master, a wake-up socket pair and (Linux) the child's pidfd: no timers, no busy loops, measured ~0 CPU while idle. Each readable event reads up to 64 KiB and feeds it under the terminal lock; `take_output()` replies join the input queue and are flushed with `POLLOUT`. `wake` fires on the IO thread when output lands and no earlier wake is unconsumed; `with_terminal` consumes it. Child exit (pidfd, or EOF where there is none) drains the remaining output (until EOF, at most 100 ms: Linux delivers pty output asynchronously, and background jobs may keep the pty open), reaps, and fires a final wake. Dropping the session stops the thread (wake-up socket) and the `Pty` drop hangs up the child.
+No timers and no busy loops on any platform; an idle session measures ~0 CPU. `wake` fires on an IO thread when output lands and no earlier wake is unconsumed; `with_terminal` consumes it. Output is fed in chunks of up to 64 KiB per terminal lock; `take_output()` replies join the input queue. Exit is published only after all output has been fed, followed by a final wake. Layout: `session/mod.rs` (API, shared state, `feed`/`finish`), `io_unix.rs`, `io_windows.rs`.
+
+- **Unix:** one IO thread sleeps in `poll` on the non-blocking master, a wake-up socket pair and the child-exit fd (pidfd / kqueue). Input the master does not take immediately is flushed on `POLLOUT`. After child exit it reads to EOF once the master reports `POLLHUP` (all slave fds closed: the kernel delivers pending output first). It waits at most 100 ms while another process, such as a background job, still holds the pty. Then it reaps and fires the final wake. Drop stops the thread through the socket; the `Pty` drop hangs up the child.
+- **Windows:** ConPTY pipes are synchronous and not pollable.
+  - A reader thread blocks in `ReadFile` and feeds output.
+  - A control thread blocks in `WaitForMultipleObjects` on an auto-reset input event and the process handle. On the event it writes the queued input; on process exit it calls `ClosePseudoConsole`, which flushes the console host so the reader drains the last output, sees EOF, and publishes the exit.
+  - `write()` always queues and signals the event, because pipe writes can block.
+  - Drop sets shutdown, signals the event, and closes the console.
 
 Measured on capy-box: the kernel pty, not the session, bounds throughput (a bare blocking `read` loop: `seq 1 5000000` 4.6 s, 200 MB of `yes` 3.7 s; through `Session` with the real `Terminal`: 5.3 s and 4.3 s, of which `Terminal::feed` is 0.45 s and 0.49 s).
 
