@@ -443,9 +443,7 @@ impl Builder {
                     .hover
                     .is_some_and(|link| t.hyperlink(&cell) == Some(link));
             self.decorate(x, width, &pen, hovered);
-            // A grapheme cluster's id can be 0, which `is_empty` reads as no content.
-            let visible = (!cell.is_empty() || flags.contains(CellFlags::GRAPHEME))
-                && !pen.attrs.contains(Attrs::INVISIBLE);
+            let visible = !cell.is_empty() && !pen.attrs.contains(Attrs::INVISIBLE);
             match t.grapheme(&cell) {
                 Some(cluster) => {
                     if visible {
