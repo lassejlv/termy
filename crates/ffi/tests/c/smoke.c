@@ -285,6 +285,26 @@ static int test_selection(void) {
   return 0;
 }
 
+static int test_bidi(void) {
+  termy_terminal_t *t = termy_terminal_new(6, 2, 100);
+  CHECK(t != NULL);
+  FEED(t, "\x1b[2 kab \xd7\x90");
+  uint16_t logical[6];
+  uint8_t flags[6];
+  bool rtl = false;
+  CHECK(termy_terminal_visual_row(t, 0, logical, flags, 6, &rtl) == TERMY_OK && rtl);
+  /* Right to left: erased 5 and 4 on the left, then alef (3), the space, "ab" (0 1). */
+  CHECK(logical[0] == 5 && logical[1] == 4 && logical[2] == 3 && logical[3] == 2);
+  CHECK(logical[4] == 0 && logical[5] == 1);
+  CHECK((flags[3] & TERMY_VISUAL_RTL) && !(flags[0] & TERMY_VISUAL_RTL));
+  CHECK(termy_terminal_visual_row(t, 1, logical, flags, 6, &rtl) == TERMY_OK);
+  FEED(t, "\x1b[ k");
+  CHECK(termy_terminal_visual_row(t, 1, logical, flags, 6, &rtl) == TERMY_ERR_NOT_FOUND);
+  CHECK(termy_bidi_mirror('[') == ']');
+  termy_terminal_free(t);
+  return 0;
+}
+
 static int test_detect(void) {
   termy_terminal_t *t = termy_terminal_new(40, 3, 100);
   CHECK(t != NULL);
@@ -484,7 +504,7 @@ static int test_search(void) {
 int main(void) {
   if (termy_abi_version() != TERMY_ABI_VERSION) return 1;
   if (test_terminal() || test_input() || test_config() || test_session() || test_selection() ||
-      test_search() || test_detect() || test_protocols() || test_images())
+      test_search() || test_detect() || test_bidi() || test_protocols() || test_images())
     return 1;
   printf("smoke: ok\n");
   return 0;

@@ -111,6 +111,7 @@ impl Terminal {
             ([b'$'], b'p') => self.report_ansi_mode(raw),
             ([b'?', b'$'], b'p') => self.report_dec_mode(raw),
             ([b' '], b'q') => self.set_cursor_style(raw),
+            ([b' '], b'k') => self.set_character_path(raw),
             ([b'"'], b'q') => {
                 self.cursor.pen.protected = raw == 1;
                 self.cursor.pen.id = PenCell::NONE;

@@ -44,6 +44,7 @@ impl Reader {
                 "keyboard" => Reader::keyboard,
                 "scrollback" => Reader::scrollback,
                 "images" => Reader::images,
+                "terminal" => Reader::terminal,
                 "selection" => Reader::selection,
                 "shell" => Reader::shell,
                 "clipboard" => Reader::clipboard,
@@ -273,6 +274,19 @@ impl Reader {
             }
             _ => return false,
         }
+        true
+    }
+
+    fn terminal(&mut self, field: &str, path: &str, v: &Item) -> bool {
+        if field != "bidi" {
+            return false;
+        }
+        let bidi = string(path, v).and_then(|s| match s {
+            "implicit" => Ok(true),
+            "off" => Ok(false),
+            _ => Err(invalid(path, v, "\"implicit\" or \"off\"")),
+        });
+        set(&mut self.config.terminal.bidi, bidi, &mut self.warnings);
         true
     }
 

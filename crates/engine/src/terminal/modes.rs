@@ -135,6 +135,11 @@ impl Terminal {
     pub(super) fn set_ansi_mode(&mut self, mode: u16, on: bool) {
         match mode {
             4 => self.modes.insert = on,
+            // BDSM: implicit (set) or explicit (reset) BiDi.
+            8 => {
+                self.bidi.explicit = !on;
+                self.damage.mark_all();
+            }
             20 => self.modes.newline = on,
             _ => {}
         }
@@ -220,6 +225,14 @@ impl Terminal {
             80 => self.modes.sixel_display = on,
             8452 => self.modes.sixel_right = on,
             5522 => self.modes.paste_events = on,
+            2500 => {
+                self.bidi.mirror_boxes = on;
+                self.damage.mark_all();
+            }
+            2501 => {
+                self.bidi.autodetect = on;
+                self.damage.mark_all();
+            }
             _ => {}
         }
     }
@@ -229,6 +242,7 @@ impl Terminal {
             // KAM: the keyboard is never locked; SRM: no local echo.
             2 => PERMANENTLY_RESET,
             4 => state(self.modes.insert),
+            8 => state(!self.bidi.explicit),
             12 => PERMANENTLY_SET,
             20 => state(self.modes.newline),
             _ => NOT_RECOGNIZED,
@@ -273,6 +287,8 @@ impl Terminal {
             // Every sixel image starts from the default palette.
             1070 => PERMANENTLY_SET,
             5522 => state(m.paste_events),
+            2500 => state(self.bidi.mirror_boxes),
+            2501 => state(self.bidi.autodetect),
             _ => NOT_RECOGNIZED,
         };
         self.reply(format_args!("\x1b[?{mode};{value}$y"));

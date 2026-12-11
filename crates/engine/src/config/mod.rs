@@ -34,6 +34,7 @@ pub struct Config {
     pub keyboard: KeyboardConfig,
     pub scrollback: ScrollbackConfig,
     pub images: ImagesConfig,
+    pub terminal: TerminalConfig,
     pub selection: SelectionConfig,
     pub shell: ShellConfig,
     /// `[clipboard]`: OSC 52 `read = "ask" | "allow" | "deny"`, `write = "allow" | "deny"`.
@@ -144,6 +145,13 @@ pub struct ImagesConfig {
     /// Most bytes a terminal's inline images may hold
     /// ([`crate::TerminalOptions::image_memory_limit`]); the file gives MiB, 0 turns images off.
     pub memory_limit: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalConfig {
+    /// `bidi = "implicit"`: right-to-left text is laid out for display
+    /// ([`crate::Terminal::visual_row`]); `"off"` shows every row as stored.
+    pub bidi: bool,
 }
 
 /// Largest `[images] memory_limit`, in MiB.
@@ -277,6 +285,7 @@ impl Default for Config {
             images: ImagesConfig {
                 memory_limit: crate::DEFAULT_IMAGE_MEMORY,
             },
+            terminal: TerminalConfig { bidi: true },
             selection: SelectionConfig {
                 word_separators: crate::DEFAULT_WORD_SEPARATORS.to_owned(),
                 copy_on_select: false,
@@ -375,6 +384,7 @@ impl Config {
             clipboard: self.clipboard,
             security: self.security,
             image_memory_limit: self.images.memory_limit,
+            bidi: self.terminal.bidi,
             ..TerminalOptions::default()
         }
     }

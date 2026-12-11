@@ -3,6 +3,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 mod abi;
+mod bidi;
 mod config;
 mod detect;
 mod image;
@@ -22,6 +23,7 @@ mod window;
 use std::ffi::c_char;
 
 pub use abi::*;
+pub use bidi::*;
 pub use config::*;
 pub use detect::*;
 pub use image::*;

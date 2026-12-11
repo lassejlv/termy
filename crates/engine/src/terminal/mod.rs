@@ -1,6 +1,7 @@
 //! The terminal: applies parsed control functions to the screen model and
 //! exposes what a renderer and the I/O layer need.
 
+mod bidi;
 mod charset;
 mod clipboard;
 mod cluster;
@@ -43,6 +44,7 @@ mod styles;
 mod tabs;
 mod window;
 
+pub use bidi::VisualRow;
 pub use clipboard::{ClipboardPolicy, ClipboardRead};
 pub use cursor::{CursorShape, CursorState};
 pub use damage::{Damage, Scroll};
@@ -113,6 +115,8 @@ pub struct TerminalOptions {
     /// Most bytes inline images may hold (pixels of every frame, plus a little per image);
     /// past it images nothing shows go first, then the least recently used.
     pub image_memory_limit: usize,
+    /// Lay out right-to-left text for display (implicit BiDi mode), see [`Terminal::visual_row`].
+    pub bidi: bool,
 }
 
 impl Default for TerminalOptions {
@@ -129,6 +133,7 @@ impl Default for TerminalOptions {
             clipboard: ClipboardPolicy::default(),
             security: SecurityPolicy::default(),
             image_memory_limit: crate::image::DEFAULT_IMAGE_MEMORY,
+            bidi: true,
         }
     }
 }
@@ -260,6 +265,8 @@ pub struct Terminal {
     clipboard_pending: Option<u8>,
     /// The directory the shell last reported (OSC 7).
     cwd: Option<String>,
+    /// BiDi modes and the display layout of right-to-left rows.
+    bidi: bidi::BidiState,
 }
 
 impl Terminal {
@@ -327,6 +334,7 @@ impl Terminal {
             clipboard: opts.clipboard,
             clipboard_pending: None,
             cwd: None,
+            bidi: bidi::BidiState::new(opts.bidi),
         }
     }
 

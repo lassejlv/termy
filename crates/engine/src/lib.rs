@@ -1,6 +1,7 @@
 //! Headless terminal engine. See ARCHITECTURE.md at the repository root.
 
 mod base64;
+pub mod bidi;
 mod cell;
 pub mod config;
 pub mod detect;
@@ -38,6 +39,6 @@ pub use terminal::{
     ClipboardPolicy, ClipboardRead, ClipboardWrite, ColorScheme, Command, CursorShape, CursorState,
     Damage, DesktopNotification, Event, FontRequest, FullScreen, Hyperlink, Maximize, Occasion,
     Palette, PointerShape, ProgramStatus, Progress, ProgressState, Rgb, Scroll, SecurityPolicy,
-    StatusRecord, StatusState, Terminal, TerminalOptions, Urgency, WindowOp, WindowState,
-    encode_clipboard_reply,
+    StatusRecord, StatusState, Terminal, TerminalOptions, Urgency, VisualRow, WindowOp,
+    WindowState, encode_clipboard_reply,
 };

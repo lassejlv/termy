@@ -242,6 +242,49 @@ fn detect() {
     }
 }
 
+/// `Terminal::visual_row` over a 120x40 screen: left-to-right text (the scan only), and
+/// Hebrew and Arabic mixed with English laid out fresh and from the cache.
+fn bidi() {
+    const PASSES: u32 = 2_000;
+    let ascii = "cargo build --release && ./target/release/termy --config ~/.config/termy.toml\r\n";
+    let mixed = "commit 3f2a: \u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e2}\u{5d5}\u{5dc}\u{5dd} (hello) \u{645}\u{631}\u{62d}\u{628}\u{627} \u{628}\u{627}\u{644}\u{639}\u{627}\u{644}\u{645} 2026-12-11 v1.2\r\n";
+    let screen = |line: &str| {
+        let mut t = Terminal::new(options(120, 40));
+        t.feed(line.repeat(40).as_bytes());
+        t
+    };
+    let pass = |t: &mut Terminal| {
+        let mut n = 0;
+        for y in 0..40 {
+            n += usize::from(t.visual_row(y).is_some());
+        }
+        n
+    };
+    for (name, line) in [("left-to-right text", ascii), ("mixed RTL, cached", mixed)] {
+        let mut t = screen(line);
+        let mut reordered = 0;
+        let time = best(|| {
+            let start = Instant::now();
+            for _ in 0..PASSES {
+                reordered = pass(&mut t);
+            }
+            start.elapsed() / PASSES
+        });
+        println!("  {name:<28} 40 rows ({reordered} reordered) {time:>9.1?}");
+    }
+    let time = best(|| {
+        let mut total = Duration::ZERO;
+        for _ in 0..50 {
+            let mut t = screen(mixed);
+            let start = Instant::now();
+            std::hint::black_box(pass(&mut t));
+            total += start.elapsed();
+        }
+        total / 50
+    });
+    println!("  {:<28} 40 rows {time:>9.1?}", "mixed RTL, laid out fresh");
+}
+
 fn main() {
     let workloads = [
         ("ascii", streams::ascii(SIZE, 1)),
@@ -261,4 +304,6 @@ fn main() {
     search();
     println!("Link detection, best of {RUNS}:");
     detect();
+    println!("BiDi layout (Terminal::visual_row), best of {RUNS}:");
+    bidi();
 }

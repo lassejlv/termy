@@ -1043,6 +1043,32 @@ termy_result_t termy_selection_set_word_separators(termy_terminal_t *terminal,
                                                    const char *separators, size_t len);
 
 /* ------------------------------------------------------------------------------------------
+ * Right-to-left text
+ *
+ * The terminal stores text in logical order and lays it out for display a paragraph (soft-
+ * wrapped rows joined) at a time, following "BiDi in Terminal Emulators": implicit mode by
+ * default (Unicode bidi algorithm, UAX #9), explicit mode after BDSM reset (CSI 8 l), the
+ * paragraph direction from SCP (CSI 0/1/2 SP k) or, under DECSET 2501, the first strong
+ * character. The alternate screen is never reordered; [terminal] bidi = "off" turns it off.
+ * Draw cell logical[x] at visual column x; the cursor, selection and mouse stay logical.
+ * Shape right-to-left runs (Arabic joining) in visual order across their cells.
+ * ---------------------------------------------------------------------------------------- */
+
+#define TERMY_VISUAL_RTL 0x01      /* the cell reads right to left: an I-beam goes on its right */
+#define TERMY_VISUAL_MIRRORED 0x02 /* draw termy_bidi_mirror(c), or c's glyph flipped if 0 */
+
+/* Viewport row y as displayed: logical[x] gets the logical column drawn at visual column x (a
+ * wide character's cell at its left column, its spacer at the right), flags[col] the
+ * TERMY_VISUAL_* bits of logical column col, *rtl_paragraph whether the row aligns right.
+ * Both arrays need termy_terminal_cols entries (cap). TERMY_ERR_NOT_FOUND when the row
+ * shows in logical order (nothing right to left in its paragraph: the common case, one scan of
+ * the row); TERMY_ERR_BUFFER_TOO_SMALL when cap is below cols. Layouts are cached by content. */
+termy_result_t termy_terminal_visual_row(termy_terminal_t *terminal, uint16_t y, uint16_t *logical,
+                                         uint8_t *flags, size_t cap, bool *rtl_paragraph);
+/* The character whose glyph mirrors cp (Bidi_Mirroring_Glyph), 0 when Unicode names none. */
+uint32_t termy_bidi_mirror(uint32_t cp);
+
+/* ------------------------------------------------------------------------------------------
  * Link detection
  *
  * URLs and file paths in plain text, found on demand (under the pointer, or across the

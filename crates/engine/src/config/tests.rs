@@ -737,6 +737,9 @@ copy_on_select_toast = false
 [mouse]
 scroll_multiplier = 0.5
 
+[terminal]
+bidi = "off"
+
 [links]
 detect_urls = false
 detect_paths = false
@@ -788,6 +791,7 @@ sidebar_width = 300
     assert_eq!(c.scrollback.inactive_tab_lines, Some(99));
     assert!(c.selection.copy_on_select && !c.selection.copy_on_select_toast);
     assert_eq!(c.mouse.scroll_multiplier, 0.5);
+    assert!(!c.terminal.bidi && !c.terminal_options(80, 24).bidi);
     assert_eq!(
         c.links,
         LinksConfig {
@@ -880,6 +884,10 @@ fn carried_over_keys_warn_on_bad_values_and_unsupported_features() {
             "`links.file_opener` must be \"default\" or \"editor\", got \"vim\"",
         ),
         ("links.editor = 1", "`links.editor` must be a string, got 1"),
+        (
+            "terminal.bidi = \"rtl\"",
+            "`terminal.bidi` must be \"implicit\" or \"off\", got \"rtl\"",
+        ),
         (
             "window.width = 10",
             "`window.width` must be a number from 100 to 20000",

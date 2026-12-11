@@ -108,6 +108,7 @@ impl Terminal {
             clipboard: self.clipboard,
             security: self.security,
             image_memory_limit: self.graphics.limit(),
+            bidi: self.bidi.enabled,
         };
         let output = std::mem::take(&mut self.output);
         let events = std::mem::take(&mut self.events);

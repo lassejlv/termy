@@ -2,3 +2,4 @@
 /out
 *.png
 !/assets/**/*.png
+/crates/engine/tests/data/ucd/
