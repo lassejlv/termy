@@ -1,0 +1,119 @@
+# Terminal protocols
+
+What termy's engine understands, sequence by sequence, measured against Ghostty's VT reference
+(<https://ghostty.org/docs/vt/reference> and its control, ESC, CSI and OSC pages), Ghostty's
+external protocols page (<https://ghostty.org/docs/vt/external>), and what xterm, kitty,
+WezTerm, foot and iTerm2 document that real programs send. The engine parses and keeps state;
+anything shown outside the grid (notifications, progress, pointer shapes, clipboard) reaches the
+embedder as an `Event` or a query on `Terminal`, and the same through `termy.h`.
+
+Status: **yes** supported, **partial** (see notes), **planned** (being built), **no** with the
+reason. Spec links point at the document the behavior follows.
+
+## C0 controls and ESC
+
+| Sequence | Spec | Status | Notes |
+| --- | --- | --- | --- |
+| BEL, BS, HT, LF/VT/FF, CR, SO/SI | [ghostty control](https://ghostty.org/docs/vt/control/bel) | yes | LNM makes LF a CR LF. |
+| CAN, SUB | [vt100.net](https://vt100.net/emu/dec_ansi_parser) | yes | Abort a sequence. |
+| 8-bit C1 controls | xterm ctlseqs | no | UTF-8 environment: bytes >= 0x80 are text. |
+| DECSC / DECRC `ESC 7` / `ESC 8` | [ghostty](https://ghostty.org/docs/vt/esc/decsc) | yes | Per screen. |
+| IND, NEL, HTS, RI `ESC D/E/H/M` | [ghostty](https://ghostty.org/docs/vt/esc/ind) | yes | |
+| RIS `ESC c` | [ghostty](https://ghostty.org/docs/vt/esc/ris) | yes | Also clears program status records, pointer shapes, color stacks. |
+| DECKPAM / DECKPNM `ESC =` / `ESC >` | [ghostty](https://ghostty.org/docs/vt/esc/deckpam) | yes | |
+| DECALN, DECDHL, DECSWL, DECDWL `ESC # 8/3/4/5/6` | [ghostty](https://ghostty.org/docs/vt/esc/decaln) | yes | |
+| SCS `ESC ( ) * + - . / F` | xterm ctlseqs | yes | ASCII, DEC special graphics, UK. |
+| SS2, SS3, LS2, LS3 `ESC N/O/n/o` | xterm ctlseqs | yes | |
+| DECID `ESC Z` | xterm ctlseqs | yes | Answers like DA1. |
+| VT52 mode | vttest | yes | |
+| S7C1T / S8C1T `ESC SP F/G` | xterm ctlseqs | no | Replies are always 7-bit. |
+
+## CSI
+
+| Sequence | Spec | Status | Notes |
+| --- | --- | --- | --- |
+| CUU CUD CUF CUB CNL CPL CHA CUP HVP HPA HPR VPA VPR | [ghostty CSI](https://ghostty.org/docs/vt/csi/cuu) | yes | |
+| CHT, CBT, TBC | [ghostty](https://ghostty.org/docs/vt/csi/cht) | yes | |
+| ED, EL, DECSED, DECSEL, ECH, ICH, DCH, IL, DL | [ghostty](https://ghostty.org/docs/vt/csi/ed) | yes | ED 3 clears scrollback. |
+| SU, SD, REP | [ghostty](https://ghostty.org/docs/vt/csi/su) | yes | |
+| DECSTBM, DECSLRM (with DECLRMM 69) | [ghostty](https://ghostty.org/docs/vt/csi/decstbm) | yes | |
+| SGR incl. 38/48/58 colon forms, 4:x underline styles, 53/55 overline | xterm, kitty [underlines](https://sw.kovidgoyal.net/kitty/underlines/) | yes | |
+| SCOSC / SCORC `CSI s` / `CSI u` | xterm ctlseqs | yes | `CSI s` is DECSLRM while DECLRMM is set. |
+| DA1, DA2, DA3, DSR 5/6, DECXCPR, DSR 15/25/26 | xterm ctlseqs | yes | |
+| DECSCUSR `CSI Ps SP q` | [ghostty](https://ghostty.org/docs/vt/csi/decscusr) | yes | |
+| DECSCA, DECSTR, DECREQTPARM, XTVERSION | xterm ctlseqs | yes | |
+| SM/RM, DECSET/DECRST, DECRQM | xterm ctlseqs | yes | DECRQM answers every mode below. |
+| XTSHIFTESCAPE `CSI > Ps s` | [ghostty](https://ghostty.org/docs/vt/csi/xtshiftescape) | planned | Exposed in `InputModes`; the embedder decides whether Shift selects. |
+| XTMODKEYS `CSI > Pp ; Pv m`, XTQMODKEYS `CSI ? Pp m`, reset `CSI > Pp n` | xterm ctlseqs | planned | modifyOtherKeys (Pp 4) levels 0-2 drive the key encoder; other resources are accepted and reported. |
+| XTFMTKEYS `CSI > 4 ; Pv f` | xterm ctlseqs | planned | formatOtherKeys: 0 sends `CSI 27 ; m ; k ~`, 1 sends `CSI k ; m u`. |
+| XTPUSHSGR / XTPOPSGR / XTREPORTSGR `CSI # {`, `CSI # }`, `CSI # p/q`, `CSI # \|` | xterm ctlseqs | planned | Stack of 10. |
+| XTPUSHCOLORS / XTPOPCOLORS / XTREPORTCOLORS `CSI # P/Q/R` | xterm ctlseqs, [kitty](https://sw.kovidgoyal.net/kitty/color-stack/) | planned | Stack of 10; kitty's OSC 30001/30101 are the same stack. |
+| Rectangles: DECCRA `$ v`, DECFRA `$ x`, DECERA `$ z`, DECSERA `$ {`, DECCARA `$ r`, DECRARA `$ t`, DECSACE `* x` | VT510 RM, xterm ctlseqs | planned | One page: DECCRA's page numbers are ignored. |
+| DECRQCRA `CSI ... * y` (checksum) | VT510 RM | planned | Used by esctest/vttest-style suites. |
+| DECRQPSR `CSI 1 $ w` (DECCIR), `CSI 2 $ w` (DECTABSR) | VT510 RM | planned | |
+| DECSCPP `$ \|`, DECCOLM, DECSLPP / XTWINOPS 8 | xterm ctlseqs | yes | Only while mode 40 allows program resizes. |
+| XTWINOPS `CSI Ps t` 14/16/18/19 size reports, 22/23 title stack | xterm ctlseqs | yes | |
+| XTWINOPS 1 2 3 4 5 6 7 9 10 (iconify, move, raise, maximize, fullscreen ...) | xterm ctlseqs | planned | Reported to the embedder as `Event::WindowOp`, never executed by the engine. |
+| XTWINOPS 11, 13 (state, position) | xterm ctlseqs | planned | 11 answers "not iconified"; 13 answers the position the embedder set, else 0;0. |
+| XTWINOPS 20 / 21 (report icon label / title) | xterm ctlseqs | no | Security: echoing the title back lets output type into the shell; xterm disables it too. |
+| XTSMGRAPHICS, sixel, kitty graphics | xterm, kitty | (TERB-29) | Images module, owned by the graphics work. |
+| Kitty keyboard `CSI > u`, `CSI < u`, `CSI = u`, `CSI ? u` | [kitty](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) | yes | Per screen, stack of 8. |
+| In-band size report `CSI 48 ; rows ; cols ; h ; w t` (mode 2048) | [in-band resize](https://gist.github.com/rockorager/e695fb2924d36b2bcf1fff4a3704bd83) | planned | Sent on enable and after every resize. |
+| Color scheme `CSI ? 996 n` → `CSI ? 997 ; 1/2 n` (mode 2031) | [contour](https://contour-terminal.org/vt-extensions/color-palette-update-notifications/) | planned | The embedder tells the engine the scheme; the engine reports. |
+
+## Modes (DECSET / DECRST / DECRQM)
+
+| Mode | Spec | Status | Notes |
+| --- | --- | --- | --- |
+| 1 DECCKM, 3 DECCOLM, 5 DECSCNM, 6 DECOM, 7 DECAWM, 12, 25 DECTCEM, 40, 66 DECNKM, 69 DECLRMM | xterm ctlseqs | yes | |
+| 47, 1047, 1048, 1049 alternate screen | xterm ctlseqs | yes | |
+| 9, 1000, 1002, 1003 mouse tracking; 1006 SGR, 1015 urxvt | xterm ctlseqs | yes | |
+| 1005 UTF-8 mouse | xterm ctlseqs | planned | Encoder support only. |
+| 1016 SGR-pixel mouse | xterm ctlseqs | planned | The embedder passes pixel positions. |
+| 1004 focus, 2004 bracketed paste, 2026 synchronized output | xterm, [2026](https://gist.github.com/christianparpart/d8a62cc1ab659194337d73e399004036) | yes | |
+| 1007 alternate scroll | xterm ctlseqs | planned | In `InputModes`: wheel → arrow keys on the alternate screen. |
+| 1036 metaSendsEscape, 1039 altSendsEscape | xterm ctlseqs | planned | In `InputModes`; default set (Alt prefixes ESC). |
+| 2027 grapheme clustering | [contour](https://github.com/contour-terminal/terminal-unicode-core) | yes | Permanently set. |
+| 2031 color scheme updates | contour | planned | |
+| 2048 in-band resize | rockorager | planned | |
+| 7727 application escape key | mintty | planned | In `InputModes`; Escape sends `CSI 27 ; 1 ; 27 ~`. |
+| 1070, 8452, 80 (sixel modes) | xterm | (TERB-29) | |
+
+## DCS
+
+| Sequence | Spec | Status | Notes |
+| --- | --- | --- | --- |
+| DECRQSS `DCS $ q Pt ST` | VT510 RM | partial | SGR, DECSTBM, DECSLRM, DECSCUSR, DECSCA today; planned: DECSCL `"p`, DECSLPP `t`, DECSCPP `$\|`, DECSNLS `*\|`, DECSACE `*x`. |
+| XTGETTCAP `DCS + q Pt ST` | xterm ctlseqs | yes | Non-hex names are not echoed. |
+| Sixel, DECUDK, ReGIS | | no / (TERB-29) | Sixel belongs to the graphics work; DECUDK and ReGIS are out of scope. |
+
+## OSC
+
+| Sequence | Spec | Status | Notes |
+| --- | --- | --- | --- |
+| OSC 0 / 2 title | [ghostty](https://ghostty.org/docs/vt/osc/0) | yes | OSC 0 also sets the icon name, which termy doesn't show. |
+| OSC 1 icon name | [ghostty](https://ghostty.org/docs/vt/osc/1) | planned | Accepted and ignored: no icon titles. |
+| OSC 4 palette, `?` queries | [ghostty](https://ghostty.org/docs/vt/osc/4) | yes | Planned: indices 256-260 are the special colors. |
+| OSC 5 special colors | [ghostty](https://ghostty.org/docs/vt/osc/5) | planned | bold, underline, blink, reverse, italic. |
+| OSC 7 working directory | [ghostty](https://ghostty.org/docs/vt/osc/7) | yes | `file://` and `kitty-shell-cwd://`. |
+| OSC 8 hyperlinks | [egmontkob](https://gist.github.com/egmontkob/eb114294efbcd5adb1944c9f3cb5feda) | yes | |
+| OSC 9 notification | [ghostty](https://ghostty.org/docs/vt/osc/9) | yes | |
+| OSC 9;4 progress | [ghostty ConEmu](https://ghostty.org/docs/vt/osc/conemu) | planned | State + `Event::Progress`; the staleness timeout is the embedder's. |
+| OSC 9;9 cwd, other OSC 9;N | ConEmu, kitty | planned | 9;9 reports the directory; 9;1-12 others are ignored, never shown. |
+| OSC 10-19 dynamic colors, queries | [ghostty](https://ghostty.org/docs/vt/osc/1x) | partial | 10-12 today; planned 13-19 (pointer, Tektronix, highlight). |
+| OSC 21 kitty color protocol | [kitty](https://sw.kovidgoyal.net/kitty/color-stack/) | planned | Query, set, reset, dynamic; unknown keys reported. |
+| OSC 22 pointer shape | [kitty](https://sw.kovidgoyal.net/kitty/pointer-shapes/), [ghostty](https://ghostty.org/docs/vt/osc/22) | planned | CSS names plus X11 aliases, push/pop stacks per screen, queries. |
+| OSC 52 clipboard | [ghostty](https://ghostty.org/docs/vt/osc/52) | yes | Reads arrive as events; answering is the embedder's choice. |
+| OSC 66 text sizing | [kitty](https://sw.kovidgoyal.net/kitty/text-sizing-protocol/) | planned | |
+| OSC 99 desktop notifications | [kitty](https://sw.kovidgoyal.net/kitty/desktop-notifications/) | planned | Chunks, ids, urgency, actions, buttons, close, queries. |
+| OSC 104, 105, 110-119 resets | [ghostty](https://ghostty.org/docs/vt/osc/104) | partial | 104, 110-112 today; planned 105, 113-119. |
+| OSC 133 shell integration | [FinalTerm](https://gitlab.freedesktop.org/Per_Bothner/specifications/blob/master/proposals/semantic-prompts.md), [kitty](https://sw.kovidgoyal.net/kitty/shell-integration/) | partial | A/B/C/D today; planned: `aid=`, `cl=`, `click_events=`, `k=`, `redraw=` options. |
+| OSC 777 notify | urxvt | yes | |
+| OSC 1337 iTerm2 | [iTerm2](https://iterm2.com/documentation-escape-codes.html) | planned | SetUserVar, CurrentDir, SetMark, ReportCellSize, ClearScrollback. File (images): no until the image store exists. |
+| OSC 3008 context signalling | [UAPI](https://uapi-group.org/specifications/specs/osc_context/) | planned | Parsed and ignored. |
+| OSC 5522 kitty clipboard | [kitty](https://sw.kovidgoyal.net/kitty/clipboard/) | planned | Writes and reads as events; the embedder answers. |
+| OSC 7501 program status | [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) | planned | Full spec: records, ids, lifetime, limits, feature detection. |
+| OSC 30001 / 30101 kitty color push/pop | [kitty](https://sw.kovidgoyal.net/kitty/color-stack/) | planned | Same stack as XTPUSHCOLORS. |
+| OSC 50 font, OSC 46 log file, OSC 6 / 106 | xterm | no | Fonts and log files are the embedder's; OSC 6 color modes are xterm-only. |
+| OSC 176 app id (foot) | foot | no | No window-class change from programs. |
+| OSC 21337 iTerm2 session status, OSC 9999 | iTerm2, Orca | no | Superseded by OSC 7501. |
