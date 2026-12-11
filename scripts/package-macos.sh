@@ -87,14 +87,13 @@ contents="$app/Contents"
 mkdir -p "$contents/MacOS" "$contents/Resources"
 
 log "Assembling Termy.app"
-slices=""
+slices=()
 for t in $targets; do
   slice="$target_dir/$t/$profile/termy"
   [ -x "$slice" ] || die "no binary at $slice"
-  slices="$slices $slice"
+  slices+=("$slice")
 done
-# shellcheck disable=SC2086 # one argument per slice
-lipo -create $slices -output "$contents/MacOS/termy"
+lipo -create "${slices[@]}" -output "$contents/MacOS/termy"
 lipo -verify_arch arm64 x86_64 "$contents/MacOS/termy" || die "the universal binary lacks a slice"
 sed -e "s/@VERSION@/$version/g" -e "s/@BUILD@/$version/g" \
   "$root/packaging/macos/Info.plist" > "$contents/Info.plist"
