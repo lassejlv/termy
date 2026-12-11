@@ -10,7 +10,7 @@ publish.workspace = true
 termy-engine.workspace = true
 # Rune is pre-release: one commit for the crate and the workspace's [patch.crates-io] table. It is
 # lassejlv/rune, a fork of anomalyco/rune `dev` at d49e7d6 (2026-12-11) plus the grid fast path
-# (tracked rows included), taskbar progress values with the Dock's bar and message dialogs as
+# (tracked rows included), opt-in grid layers, Dock progress values and message dialogs as
 # window sheets, to be upstreamed. Of Rune's default features termy keeps accessibility,
 # dbus (the light/dark portal), metal-backend (macOS), svg (the Lunicons in the tab and find bars)
 # and x11. Off, because a terminal window has no use for them: spellcheck, PDF preview, web video,
@@ -18,7 +18,7 @@ termy-engine.workspace = true
 # chrome use the configured fonts and the window registers Symbols Nerd Font itself); png (no
 # raster images, and native builds link the codecs anyway); wayland-csd-frame/-title (termy draws
 # its own titlebar, so Adwaita's client-side frame would never show).
-rune = { git = "https://github.com/lassejlv/rune", rev = "ce272abc0ca594344b9704bbcefd15f2267adadc", default-features = false, features = [
+rune = { git = "https://github.com/lassejlv/rune", rev = "002a7cb513ac3359583d2cf665a0bee4eaa33abd", default-features = false, features = [
     "accessibility",
     "dbus",
     "metal-backend",
@@ -27,7 +27,7 @@ rune = { git = "https://github.com/lassejlv/rune", rev = "ce272abc0ca594344b9704
 ] }
 # Rune's system notifications (Notification Center, toasts, the freedesktop server), at the same
 # commit: Rune itself re-exports none.
-rune-notify = { git = "https://github.com/lassejlv/rune", rev = "ce272abc0ca594344b9704bbcefd15f2267adadc" }
+rune-notify = { git = "https://github.com/lassejlv/rune", rev = "002a7cb513ac3359583d2cf665a0bee4eaa33abd" }
 
 [features]
 # Headless agent tooling (--snap, --tree, --script) in release builds; debug builds always have it.

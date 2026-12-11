@@ -114,6 +114,7 @@ pub(super) struct Builder {
     spans: Vec<Span>,
     run: Option<Run>,
     fills: Vec<(u16, u16, Rgb)>,
+    highlights: Vec<(u16, u16, Rgb)>,
     pins: Vec<Pin>,
     pin_text: String,
     decos: Vec<Deco>,
@@ -151,6 +152,7 @@ impl Builder {
         self.spans.clear();
         self.run = None;
         self.fills.clear();
+        self.highlights.clear();
         self.pins.clear();
         self.pin_text.clear();
         self.decos.clear();
@@ -210,10 +212,15 @@ impl Builder {
                 ),
                 None => (pen, bg),
             };
-            if bg != window_bg {
-                match self.fills.last_mut() {
+            if bg != window_bg || sel {
+                let runs = if sel || hit.is_some() {
+                    &mut self.highlights
+                } else {
+                    &mut self.fills
+                };
+                match runs.last_mut() {
                     Some(last) if last.1 == vx && last.2 == bg => last.1 = vx + width,
-                    _ => self.fills.push((vx, vx + width, bg)),
+                    _ => runs.push((vx, vx + width, bg)),
                 }
             }
             let hovered = flags.contains(CellFlags::HYPERLINK)
@@ -494,6 +501,12 @@ impl Builder {
             .wraps(wrapped);
         for &(start, end, bg) in &self.fills {
             row = row.fill(start, end, colors::color(bg).alpha(cell_alpha));
+        }
+        if !self.highlights.is_empty() {
+            row = row.foreground_fills();
+            for &(start, end, bg) in &self.highlights {
+                row = row.fill(start, end, colors::color(bg).alpha(cell_alpha));
+            }
         }
         for p in &self.pins {
             let base = if p.icon { m.icons } else { m.style };

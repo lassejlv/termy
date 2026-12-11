@@ -5,7 +5,7 @@
 
 use rune::{
     Cursor, Cx, Drag, El, ImePurpose, OptionAsAlt, Phase, PointerButton, Span, SystemMaterial,
-    TextStyle, Tx, col, el, grid, rich, row, spacer, text,
+    TextStyle, Tx, col, el, grid, grid_layers, rich, row, spacer, text,
 };
 use termy_engine::config::OptionAsAlt as OptionKeys;
 use termy_engine::{CursorShape, LineSize, PointerShape};
@@ -200,12 +200,47 @@ fn pane_view(s: &Term, p: &Pane, focused: bool, many: bool, alpha: f32) -> El {
         .on_hover_change(move |s: &mut Term, inside, tx: &mut Tx| {
             s.on_pane(id, |s| mouse::on_leave(s, inside, tx));
         });
-    let mut screen = grid(cols, m.cell_w, m.cell_h, p.screen.rows().to_vec())
-        .key("grid")
-        .instant_changes()
-        .transition(rune::Transition::none())
-        .absolute(m.pad[0], m.pad[1])
-        .size(f32::from(cols) * m.cell_w, f32::from(rows) * m.cell_h);
+    let at_grid = |e: El| {
+        e.instant_changes()
+            .transition(rune::Transition::none())
+            .absolute(m.pad[0], m.pad[1])
+            .size(f32::from(cols) * m.cell_w, f32::from(rows) * m.cell_h)
+    };
+    let images = |layer| {
+        let tiles = p.images.elements(layer, [m.cell_w, m.cell_h], s.scale);
+        (!tiles.is_empty()).then(|| {
+            at_grid(el().key(format!("images-{layer:?}")))
+                .a11y_hidden()
+                .clip_rounded(0.0)
+                .children(tiles)
+        })
+    };
+    pane = pane.children(images(Layer::BelowBackground));
+    let split = p.images.needs_grid_layers();
+    let layers = |lines| {
+        if split {
+            let (fills, ink) = grid_layers(cols, m.cell_w, m.cell_h, lines);
+            (Some(fills), ink)
+        } else {
+            (None, grid(cols, m.cell_w, m.cell_h, lines))
+        }
+    };
+    let (fills, screen) = layers(p.screen.rows().to_vec());
+    if let Some(fills) = fills {
+        pane = pane.child(at_grid(fills.key("grid-fills")).a11y_hidden());
+    }
+    let mut double_ink = Vec::new();
+    for d in p.screen.doubles() {
+        let (fills, ink) = layers(vec![d.grid.clone()]);
+        if let Some(fills) = fills {
+            pane = pane.child(double_row(m, cols, d, fills, "double-fills").a11y_hidden());
+        }
+        double_ink.push(double_row(m, cols, d, ink, "double").a11y_hidden());
+    }
+    if split {
+        pane = pane.children(images(Layer::Under));
+    }
+    let mut screen = at_grid(screen.key("grid"));
     if s.speech.active {
         screen = screen.label(crate::a11y::pane_name(s, p));
         if let Some(cwd) = &p.cwd {
@@ -228,19 +263,12 @@ fn pane_view(s: &Term, p: &Pane, focused: bool, many: bool, alpha: f32) -> El {
     if focused && let Some(c) = &p.screen.caret {
         screen = screen.grid_caret(c.col, c.row);
     }
-    let images = |layer| {
-        p.images
-            .elements(layer, m.pad, [m.cell_w, m.cell_h], s.scale)
-    };
     pane = pane
-        .children(images(Layer::Under))
         .child(screen)
+        .children(double_ink)
         .children(images(Layer::Over));
     if s.speech.active && focused {
         pane = pane.children(s.speech.selection(m.line_style()));
-    }
-    for d in p.screen.doubles() {
-        pane = pane.child(double_row(m, cols, d).a11y_hidden());
     }
     if let Some(c) = &p.screen.caret
         && (!focused || s.blink_on || !s.focused)
@@ -450,19 +478,19 @@ fn notice_box(s: &Term, notice: &Notice) -> El {
 /// A double-width or double-height row over the blank row the grid leaves for it: the row's
 /// grid scaled 2x across (and for DECDHL 2x down, showing its top or bottom half), clipped to
 /// the row.
-fn double_row(m: &Metrics, cols: u16, d: &Double) -> El {
+fn double_row(m: &Metrics, cols: u16, d: &Double, row: El, key: &str) -> El {
     let w = f32::from(cols) * m.cell_w;
     let (sy, dy) = match d.size {
         LineSize::DoubleHeightTop => (2.0, 0.0),
         LineSize::DoubleHeightBottom => (2.0, -m.cell_h),
         _ => (1.0, 0.0),
     };
-    let row = grid(cols, m.cell_w, m.cell_h, vec![d.grid.clone()])
+    let row = row
         .absolute(0.0, dy)
         .size(w, m.cell_h)
         .origin(0.0, 0.0)
         .scale_xy(2.0, sy);
-    el().key(format!("double-{}", d.row))
+    el().key(format!("{key}-{}", d.row))
         .absolute(m.pad[0], m.pad[1] + f32::from(d.row) * m.cell_h)
         .size(w, m.cell_h)
         .clip_rounded(0.0)

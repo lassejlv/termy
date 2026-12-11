@@ -72,6 +72,26 @@ fn forced_widths_place_following_text_at_the_exact_cell_boundary() {
 }
 
 #[test]
+fn selection_runs_stay_with_the_ink_even_on_a_colored_row() {
+    let mut t = Terminal::new(TerminalOptions {
+        cols: 8,
+        rows: 1,
+        ..Default::default()
+    });
+    t.feed(b"\x1b[48;2;200;0;0mABCDEFGH");
+    let metrics = Metrics::measure(&Config::default(), 1.0);
+    let mut builder = Builder::default();
+    let bg = Rgb::new(0, 0, 0);
+    let red = Rgb::new(200, 0, 0);
+    builder.scan(&t, 0, &look(&metrics), bg, Some((2, 6)), &[]);
+    assert_eq!(builder.fills, [(0, 2, red), (6, 8, red)]);
+    assert_eq!(builder.highlights, [(2, 6, bg)]);
+    builder.scan(&t, 0, &look(&metrics), bg, None, &[]);
+    assert_eq!(builder.fills, [(0, 8, red)]);
+    assert!(builder.highlights.is_empty());
+}
+
+#[test]
 fn a_brahmic_word_shapes_as_one_run_over_its_cells() {
     let b = scan("हिन्दी x न्ह \x1b[1mน้ำ");
     assert_eq!(pins(&b), [(0, 5, "हिन्दी"), (8, 2, "न्ह"), (11, 2, "น้ำ")]);

@@ -235,6 +235,44 @@ fn the_grid_reaches_assistive_technology_as_a_terminal() {
 }
 
 #[test]
+fn only_an_image_between_fills_and_text_splits_the_accessible_grid() {
+    let mut rt = runtime("\x1b[41mLayered text\x1b[m");
+    let initial = rt.state.pane().screen.rows().to_vec();
+    let at = rt.find("grid").unwrap();
+    assert!(rt.find("grid-fills").is_none());
+    let original = rt.accessibility_json().to_string();
+    for (z, layer, split) in [
+        (-1_073_741_825, "BelowBackground", false),
+        (-1_073_741_824, "Under", true),
+        (-1_073_741_823, "Under", true),
+        (-1, "Under", true),
+        (0, "Over", false),
+        (1, "Over", false),
+    ] {
+        let command = format!(
+            "\x1b[s\x1b[H\x1b_Ga=T,f=24,s=1,v=1,i=7,c=12,r=1,C=1,z={z},q=2;/wAA\x1b\\\x1b[u"
+        );
+        feed(&mut rt, &command);
+        assert_eq!(rt.find("grid-fills"), split.then_some(at), "z={z}");
+        assert_eq!(rt.find(&format!("images-{layer}")), Some(at), "z={z}");
+        assert_eq!(rt.find("grid"), Some(at));
+        let tree = rt.accessibility_json().to_string();
+        assert_eq!(tree.matches(r#""role":"terminal""#).count(), 1);
+        assert_eq!(
+            tree.matches("Layered text").count(),
+            original.matches("Layered text").count()
+        );
+        assert!(tree.contains(r#""selection":[1,12,1,12]"#), "{tree}");
+    }
+    feed(&mut rt, "\x1b_Ga=d,d=A,q=2\x1b\\");
+    assert!(rt.find("grid-fills").is_none());
+    assert!(rt.find("images-Over").is_none());
+    for (before, after) in initial.iter().zip(rt.state.pane().screen.rows()) {
+        assert!(std::rc::Rc::ptr_eq(before, after));
+    }
+}
+
+#[test]
 fn unchanged_rows_are_not_rebuilt() {
     let lines: String = (0..30)
         .map(|i| format!("\x1b[3{}mline {i}\x1b[0m\r\n", i % 8))

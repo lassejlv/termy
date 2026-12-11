@@ -1,7 +1,7 @@
 //! Inline images (kitty graphics, sixel, iTerm2): one Rune `Pixels` per engine image, uploaded
 //! again only when the image's version changes (an animation frame, text painted over a
 //! sixel), and each placement the engine reports drawn as an element of the pane, cropped to
-//! its source rectangle. Images below z 0 draw under the grid, the rest over it.
+//! its source rectangle. Kitty has three layers: below cell backgrounds, under text and above it.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -26,13 +26,35 @@ pub struct Images {
 }
 
 /// Where a placement draws relative to the text.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layer {
+    BelowBackground,
     Under,
     Over,
 }
 
+impl Layer {
+    fn at(z: i32) -> Self {
+        if z < i32::MIN / 2 {
+            Self::BelowBackground
+        } else if z < 0 {
+            Self::Under
+        } else {
+            Self::Over
+        }
+    }
+}
+
 impl Images {
+    pub fn needs_grid_layers(&self) -> bool {
+        let first = self
+            .placements
+            .partition_point(|p| Layer::at(p.z) == Layer::BelowBackground);
+        self.placements
+            .get(first)
+            .is_some_and(|p| Layer::at(p.z) == Layer::Under)
+    }
+
     /// Re-reads the placements when the terminal's images changed, its viewport moved (output
     /// or the view scrolled it), its screen switched or resized, or `screen_changed` (Unicode
     /// placeholders are text), keeping the pixels of the images they show. Returns whether
@@ -80,16 +102,13 @@ impl Images {
         true
     }
 
-    /// The placements of `layer`, in draw order, as elements of a pane whose grid starts at
-    /// `origin` (points) with cells of `cell` points, at `scale` device pixels a point (the
-    /// engine's pixels).
-    pub fn elements(&self, layer: Layer, origin: [f32; 2], cell: [f32; 2], scale: f32) -> Vec<El> {
-        let wanted = |p: &&ImagePlacement| (p.z < 0) == (layer == Layer::Under);
+    /// Placements relative to the clipped grid, in points at `scale` device pixels per point.
+    pub fn elements(&self, layer: Layer, cell: [f32; 2], scale: f32) -> Vec<El> {
         let scale = scale.max(f32::EPSILON);
         self.placements
             .iter()
-            .filter(wanted)
             .enumerate()
+            .filter(|(_, p)| Layer::at(p.z) == layer)
             .filter_map(|(i, p)| {
                 let (_, pixels, [iw, ih]) = self.textures.get(&p.image)?;
                 let [dx, dy, dw, dh] = p.dest;
@@ -105,8 +124,8 @@ impl Images {
                 if x1 <= x0 || y1 <= y0 {
                     return None;
                 }
-                let left = origin[0] + p.x as f32 * cell[0] + (dx + (x0 - sx) * kx) / scale;
-                let top = origin[1] + p.y as f32 * cell[1] + (dy + (y0 - sy) * ky) / scale;
+                let left = p.x as f32 * cell[0] + (dx + (x0 - sx) * kx) / scale;
+                let top = p.y as f32 * cell[1] + (dy + (y0 - sy) * ky) / scale;
                 let image = [
                     -x0 * kx / scale,
                     -y0 * ky / scale,
@@ -115,6 +134,8 @@ impl Images {
                 ];
                 Some(
                     el().key(format!("image-{}-{i}", p.image.get()))
+                        .instant_changes()
+                        .transition(rune::Transition::none())
                         .absolute(left, top)
                         .size((x1 - x0) * kx / scale, (y1 - y0) * ky / scale)
                         .pixels_wrap(pixels, image, PixelsWrap::Extend),
@@ -221,14 +242,37 @@ mod tests {
     }
 
     #[test]
+    fn only_intermediate_kitty_placements_need_a_split_grid() {
+        let mut images = Images::default();
+        assert!(!images.needs_grid_layers());
+        let edge = -(1 << 30);
+        for (z, layer) in [
+            (i32::MIN, Layer::BelowBackground),
+            (edge - 1, Layer::BelowBackground),
+            (edge, Layer::Under),
+            (edge + 1, Layer::Under),
+            (-1, Layer::Under),
+            (0, Layer::Over),
+            (1, Layer::Over),
+        ] {
+            let mut t = terminal();
+            t.feed(format!("\x1b_Ga=T,f=24,s=1,v=1,i=1,z={z},q=2;/wAA\x1b\\").as_bytes());
+            images.sync(&t, true);
+            assert_eq!(images.placements[0].z, z);
+            assert_eq!(Layer::at(z), layer);
+            assert_eq!(images.needs_grid_layers(), layer == Layer::Under);
+        }
+    }
+
+    #[test]
     fn layers_split_on_z_and_crop_to_the_image() {
         let mut t = terminal();
         let mut images = Images::default();
         t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=1,z=-1,q=2;/wAAAP8A\x1b\\");
         t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=2,q=2;/wAAAP8A\x1b\\");
         images.sync(&t, true);
-        let under = images.elements(Layer::Under, [4.0, 4.0], [5.0, 10.0], 2.0);
-        let over = images.elements(Layer::Over, [4.0, 4.0], [5.0, 10.0], 2.0);
+        let under = images.elements(Layer::Under, [5.0, 10.0], 2.0);
+        let over = images.elements(Layer::Over, [5.0, 10.0], 2.0);
         assert_eq!((under.len(), over.len()), (1, 1));
     }
 }
