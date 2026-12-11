@@ -404,7 +404,7 @@ impl Builder {
 
     /// The row the buffers hold, as Rune draws it.
     pub(super) fn grid_row(&self, m: &Metrics, wrapped: bool) -> GridRow {
-        let mut row = GridRow::new(self.text.as_str(), self.spans.clone(), m.style)
+        let mut row = GridRow::new(self.text.as_str(), self.spans.clone(), m.line_style())
             .byte_order(true)
             .wraps(wrapped);
         for &(start, end, bg) in &self.fills {

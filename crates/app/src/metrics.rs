@@ -79,6 +79,17 @@ impl Metrics {
         }
     }
 
+    /// The style of a row's shared line of narrow glyphs: the cell style without glyph
+    /// composition. `ccmp` acts on combining marks, which never reach the line (a cell with
+    /// marks is pinned as a cluster), and JetBrains Mono's contextual `ccmp` rules keep Rune
+    /// from laying ASCII rows out by table.
+    pub fn line_style(&self) -> TextStyle {
+        TextStyle {
+            features: LINE_FEATURES,
+            ..self.style
+        }
+    }
+
     /// Columns and rows that fit a `w` x `h` point surface inside the padding.
     pub fn grid_size(&self, w: f32, h: f32) -> (u16, u16) {
         let fit = |len: f32, pad: f32, cell: f32| {
@@ -118,6 +129,7 @@ impl Metrics {
 /// fonts such as JetBrains Mono and Fira Code turn `->` and `!=` into arrows and signs with
 /// them).
 const NO_LIGATURES: &str = "\"liga\" 0, \"clig\" 0, \"calt\" 0, \"dlig\" 0";
+const LINE_FEATURES: &str = "\"liga\" 0, \"clig\" 0, \"calt\" 0, \"dlig\" 0, \"ccmp\" 0";
 
 /// The configured family, then the platform's monospace font, as a CSS list. Interned: Rune's
 /// `Family::Named` holds a `&'static str` and the family is fixed for the process.
