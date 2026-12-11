@@ -304,7 +304,7 @@ impl Grid {
             return false;
         }
         let mut fresh = Grid::empty(self.cols, self.rows, max);
-        for i in drop..self.lines.len() {
+        for i in drop..self.total_lines() {
             fresh.push_line(self.line(i));
         }
         fresh.first_line = self.first_line + drop as u64;

@@ -73,3 +73,18 @@ fn a_smaller_scrollback_keeps_the_newest_lines_and_grows_again() {
     t.feed(b"more\r\n".repeat(20).as_slice());
     assert_eq!(t.history_len(), 30);
 }
+
+#[test]
+fn a_smaller_scrollback_keeps_packed_lines_too() {
+    let lines: String = (0..800).map(|i| format!("line {i}\r\n")).collect();
+    let mut t = run(20, 6, "");
+    t.set_scrollback_lines(2000);
+    t.feed(lines.as_bytes());
+    t.compact(usize::MAX);
+    t.set_scrollback_lines(600);
+    assert_eq!(t.history_len(), 600);
+    t.scroll_display(600);
+    assert_eq!(text(&t, 0), "line 195");
+    t.scroll_display(-300);
+    assert_eq!(text(&t, 0), "line 495");
+}
