@@ -261,11 +261,11 @@ impl Terminal {
     fn paragraph(&self, index: usize) -> (usize, usize) {
         let total = self.grid.total_lines();
         let mut first = index;
-        while first > 0 && index - first <= MAX_ROWS && self.grid.line(first - 1).wrapped() {
+        while first > 0 && index - first <= MAX_ROWS && self.grid.meta(first - 1).wrapped() {
             first -= 1;
         }
         let mut last = index;
-        while last + 1 < total && last - first <= MAX_ROWS && self.grid.line(last).wrapped() {
+        while last + 1 < total && last - first <= MAX_ROWS && self.grid.meta(last).wrapped() {
             last += 1;
         }
         (first, last)

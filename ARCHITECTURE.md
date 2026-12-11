@@ -16,7 +16,7 @@ Termy is a headless terminal engine with two front ends: a C ABI (`termy-ffi`) a
 ## Goals
 
 - Throughput: plain ASCII output parses and lands on the grid at ≥ 1 GB/s; mixed real-world output (SGR-heavy, UTF-8) ≥ 300 MB/s. Benchmarks in `crates/engine/benches`.
-- Memory: a cell is **8 bytes**. A 200×50 screen with 10 000 lines of scrollback stays under ~20 MB. Scrollback limit is configurable.
+- Memory: a cell is **8 bytes**. A 200×50 screen with 10 000 lines of scrollback stays under ~20 MB while output streams, and old scrollback is packed to a byte or two a character once it goes quiet (see grid). Scrollback limit is configurable.
 - CPU: no work without input. Damage tracking per row so renderers redraw only what changed.
 - Zero external dependencies in `termy-engine` and `termy-ffi`.
 
@@ -111,6 +111,16 @@ Style ids have 18 bits: 262 144 styles live at once, 4096 of them kept for the f
 
 Every line (scrollback first, then the screen) is a slot in one cell slab; a ring of slot indices orders them. Scrolling the full screen is an O(1) slot-index move, a region scroll rotates the region's slot indices, never a cell copy. Each slot stores how many leading cells are initialized, so recycling or clearing a row is O(1) and cells past that length read as blank. Rows carry a soft-wrap flag; resize reflows soft-wrapped lines on the primary screen and cuts/pads on the alternate screen. Scrollback has a line limit from config. Lines have absolute numbers (the oldest line's number grows as scrollback evicts it), so positions survive new output; a width change renumbers from the same first number.
 
+**Compact scrollback** (`grid/cold.rs`). `Terminal::compact(max_lines)` packs history older than the newest 512 lines into cold rows in front of the slab's lines, one allocation each: the row's metadata, its styles as runs (end column u16, style id u32) and each written cell's character and flags as a code of 1 byte (ASCII, Latin-1), 2 bytes (the rest of the BMP) or 4 bytes (wide characters, emoji, clusters, links: the content below 2^21, the flags above it); a row with a cell that fits no code (a cluster id ≥ 2^21) keeps its raw cells, and a blank row allocates nothing. Packing never runs on the feed path: a `Session` runs it on its IO thread once output has been quiet for two 1 ms waits in a row, 1024 lines per terminal lock, and again right before it publishes the child's exit; a host feeding a `Terminal` itself calls it the same way (`termy_terminal_compact`). Reading a cold line (`line_row`, the viewport scrolled back, search, selection, links) decodes its written cells once into a cache; once 4096 rows were decoded, the next compaction drops every cache, and `Session::with_terminal`/`resize` wake the IO thread for that. Passes over every line read without the cache: reflow and cut decode into one scratch row, the garbage collectors walk the codes, and the link and style rewrites repack only the rows they change. Shell marks, wrap flags and exit statuses come from the metadata, so prompt jumps never decode. A taller screen takes rows back from history whole; a full history drops its oldest line, cold or not; a width change rebuilds every line in the slab, which the next quiet compaction packs again. Lines read identically packed or not (`grid/tests.rs`: a differential fuzz packing one of two terminals fed the same stream at random points, comparing every line, search, prompt, reflow, eviction and link collection). Heap with a full scrollback, before → after packing (`tests/scrollback_memory.rs`, a counting allocator with glibc chunk sizes; 80 columns unless noted):
+
+| Output | 10k lines | 100k lines | 100k lines, 200 columns |
+| --- | --- | --- | --- |
+| plain text | 6.25 → 1.72 MiB (3.6x) | 62.9 → 13.2 MiB (4.8x) | 154.5 → 15.6 MiB (9.9x) |
+| colored `ls`/`git log` | 6.25 → 1.96 MiB (3.2x) | 62.9 → 15.7 MiB (4.0x) | 154.5 → 16.3 MiB (9.5x) |
+| CJK, emoji, clusters | 6.25 → 2.66 MiB (2.4x) | 62.9 → 23.0 MiB (2.7x) | 154.5 → 24.0 MiB (6.5x) |
+
+A cold line costs 48 bytes of header plus its packed bytes (138 B/line for 100k lines of plain text). Packing 10 000 lines of 200 columns takes 14.5 ms; `search_all` over 100 000 packed lines takes 18.5 ms against 7.9 ms unpacked, its first pass decoding every row.
+
 ```rust
 pub struct RowView<'a> { .. }
 impl RowView<'_> {
@@ -157,6 +167,7 @@ impl Terminal {
     pub fn scroll_display(&mut self, delta: isize);       // scrollback viewing, positive = up into history
     pub fn display_offset(&self) -> usize;
     pub fn history_len(&self) -> usize;
+    pub fn compact(&mut self, max_lines: usize) -> bool;   // packs old scrollback off the feed path; true while work is left
     // Lines and search (active screen)
     pub fn lines(&self) -> Range<u64>;                      // absolute line numbers, oldest scrollback line .. bottom row
     pub fn viewport_line(&self, y: u16) -> u64;
@@ -450,12 +461,12 @@ impl Session {
 }
 ```
 
-No timers and no busy loops on any platform; an idle session measures ~0 CPU. `wake` fires on an IO thread when output lands and no earlier wake is unconsumed; `with_terminal` consumes it. Output is fed in chunks of up to 64 KiB per terminal lock; `take_output()` replies join the input queue unless 16 MiB is already queued for the child (a program flooding queries without reading its input). Exit is published only after all output has been fed, followed by a final wake. Layout: `session/mod.rs` (API, shared state, `feed`/`finish`), `io_unix.rs`, `io_windows.rs`.
+No timers and no busy loops on any platform; an idle session measures ~0 CPU. Besides a held synchronized update's deadline, the one timed wait is compaction's: while old scrollback waits to be packed, the IO thread sleeps 1 ms at a time and packs 1024 lines (`Terminal::compact`) after two such waits pass without output, then sleeps without a timeout again once nothing is left. `wake` fires on an IO thread when output lands and no earlier wake is unconsumed; `with_terminal` consumes it. Output is fed in chunks of up to 64 KiB per terminal lock; `take_output()` replies join the input queue unless 16 MiB is already queued for the child (a program flooding queries without reading its input). Exit is published only after all output has been fed, followed by a final wake. Layout: `session/mod.rs` (API, shared state, `feed`/`finish`), `io_unix.rs`, `io_windows.rs`.
 
 - **Unix:** one IO thread sleeps in `poll` on the non-blocking master, a wake-up socket pair and the child-exit fd. Master EOF is not exit: a child that closes its tty keeps the session alive until it exits. Input the master does not take immediately is flushed on `POLLOUT`. After child exit it reads to EOF once the master reports `POLLHUP` (all slave fds closed: the kernel delivers pending output first). It waits at most 100 ms while another process, such as a background job, still holds the pty. Then it reaps and fires the final wake. Drop stops the thread through the socket and returns at once; the `Pty` drop hangs up the child and leaves the rest to the reaper.
 - **Windows:** ConPTY pipes are synchronous and not pollable.
   - A reader thread blocks in `ReadFile` and feeds output.
-  - A control thread blocks in `WaitForMultipleObjects` on an auto-reset input event and the process handle. On the event it writes the queued input; on process exit it calls `ClosePseudoConsole`, which flushes the console host so the reader drains the last output, sees EOF, and publishes the exit.
+  - A control thread blocks in `WaitForMultipleObjects` on an auto-reset input event and the process handle, with the 1 ms timeout only while scrollback waits to be packed (output the reader fed in between counts as not quiet). On the event it writes the queued input; on process exit it calls `ClosePseudoConsole`, which flushes the console host so the reader drains the last output, sees EOF, and publishes the exit.
   - `write()` always queues and signals the event, because pipe writes can block.
   - Drop sets shutdown, signals the event, and closes the console.
 
@@ -490,7 +501,7 @@ C ABI over the engine in the spirit of libghostty: a native front end (Swift/App
 | Module | Owns |
 | --- | --- |
 | `abi` | `termy_result_t` codes, per-thread `termy_last_error_message`, the panic guard, null/slice/UTF-8 checks, caller-buffer copy |
-| `terminal` | `termy_terminal_t`: new/free, feed, resize, cursor, title, replies (`read_output`), events (`next_event`), modes, text, scrollback, OSC 52 policy (`clipboard_policy`, `set_clipboard_policy`, `pending_clipboard_read`, `answer_clipboard_read`; `termy_config_clipboard`) |
+| `terminal` | `termy_terminal_t`: new/free, feed, resize, cursor, title, replies (`read_output`), events (`next_event`), modes, text, scrollback (`compact` packs it), OSC 52 policy (`clipboard_policy`, `set_clipboard_policy`, `pending_clipboard_read`, `answer_clipboard_read`; `termy_config_clipboard`) |
 | `render` | packed rows, styles, graphemes, hyperlinks, style runs, damage |
 | `image` | `termy_placement_t`, `termy_image_t`: `termy_image_placements`, `termy_image_get` (borrowed RGBA), `termy_image_count`, `termy_image_generation`, `termy_image_animate` |
 | `selection` | `termy_selection_*` on the terminal handle: start/update/clear, mode, range, `contains`, text, word separators; `termy_terminal_viewport_line` |

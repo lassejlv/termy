@@ -4,9 +4,16 @@
 //! lives in a slot of one cell slab; a ring of slot indices orders them.
 //! Scrolling the whole screen moves one slot index, a region scroll rotates
 //! the slot indices of the region, and no cell is copied either way.
+//!
+//! Compaction (off the feed path: [`Grid::compact`]) packs the oldest history
+//! into cold rows of a byte or two a character (`cold.rs`), in front of the
+//! slab's lines; reading one decodes it into a cache the next compaction drops.
 
+mod cold;
 mod resize;
 mod row;
+#[cfg(test)]
+mod tests;
 
 pub use row::RowView;
 pub use row::{LineSize, ShellMarks};
@@ -14,20 +21,32 @@ pub(crate) use row::{RowMeta, RowMut};
 
 use std::collections::VecDeque;
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::cell::Cell;
+use cold::Cold;
+
+/// History lines nearest the screen stay in the slab: reading, scrolling and
+/// search over recent output never decode. Unit tests keep few, to pack often.
+const HOT_HISTORY: usize = if cfg!(test) { 6 } else { 512 };
+/// Cold rows decoded since the last compaction, past which it drops them all.
+const DECODED_KEEP: usize = if cfg!(test) { 16 } else { 4096 };
 
 pub(crate) struct Grid {
     cols: u16,
     rows: u16,
     max_history: usize,
-    /// Slot of every line: history first, then `rows` screen rows.
+    /// The oldest history lines, packed.
+    cold: VecDeque<Cold>,
+    /// Cold rows decoded since the last compaction.
+    decoded: AtomicUsize,
+    /// Slot of every other line: hot history first, then `rows` screen rows.
     lines: VecDeque<u32>,
     /// `cols` cells per slot.
     cells: Vec<Cell>,
     meta: Vec<RowMeta>,
     free: Vec<u32>,
-    /// Absolute number of `lines[0]`: how many lines have left the front of
+    /// Absolute number of the oldest line (cold or not): how many lines have left the front of
     /// scrollback, so line numbers stay stable while history is evicted.
     first_line: u64,
 }
@@ -47,6 +66,8 @@ impl Grid {
             cols,
             rows,
             max_history,
+            cold: VecDeque::new(),
+            decoded: AtomicUsize::new(0),
             lines: VecDeque::with_capacity(rows as usize),
             cells: Vec::with_capacity(cols as usize * rows as usize),
             meta: Vec::with_capacity(rows as usize),
@@ -67,6 +88,12 @@ impl Grid {
 
     #[inline]
     pub fn history_len(&self) -> usize {
+        self.cold.len() + self.lines.len() - self.rows as usize
+    }
+
+    /// Index in `lines` of screen row 0.
+    #[inline]
+    fn screen_start(&self) -> usize {
         self.lines.len() - self.rows as usize
     }
 
@@ -75,7 +102,7 @@ impl Grid {
     }
 
     pub fn total_lines(&self) -> usize {
-        self.lines.len()
+        self.cold.len() + self.lines.len()
     }
 
     /// Absolute number of the oldest line (see `Grid::first_line`).
@@ -85,20 +112,51 @@ impl Grid {
 
     /// Line `index` counting from the oldest scrollback line.
     pub fn line(&self, index: usize) -> RowView<'_> {
+        match self.cold.get(index) {
+            Some(cold) => RowView::new(cold.cells(&self.decoded), self.cols, cold.meta),
+            None => self.hot_line(index - self.cold.len()),
+        }
+    }
+
+    /// Line `index` of the slab's lines.
+    fn hot_line(&self, index: usize) -> RowView<'_> {
         let slot = self.lines[index] as usize;
         let cols = self.cols as usize;
-        RowView::new(&self.cells[slot * cols..(slot + 1) * cols], self.meta[slot])
+        RowView::new(
+            &self.cells[slot * cols..(slot + 1) * cols],
+            self.cols,
+            self.meta[slot],
+        )
+    }
+
+    /// Line `index` of [`Grid::line`], decoding a cold line into `scratch` instead of its
+    /// cache: for passes over every line.
+    pub fn line_in<'a>(&'a self, index: usize, scratch: &'a mut Vec<Cell>) -> RowView<'a> {
+        let Some(cold) = self.cold.get(index) else {
+            return self.line(index);
+        };
+        scratch.clear();
+        cold.for_each_cell(|c| scratch.push(c));
+        RowView::new(scratch, self.cols, cold.meta)
+    }
+
+    /// The length, wrap flag and shell marks of line `index`, without its cells.
+    pub fn meta(&self, index: usize) -> RowMeta {
+        match self.cold.get(index) {
+            Some(cold) => cold.meta,
+            None => self.meta[self.lines[index - self.cold.len()] as usize],
+        }
     }
 
     /// Screen row `y`.
     #[inline]
     pub fn row(&self, y: u16) -> RowView<'_> {
-        self.line(self.history_len() + y as usize)
+        self.hot_line(self.screen_start() + y as usize)
     }
 
     #[inline]
     pub fn row_mut(&mut self, y: u16) -> RowMut<'_> {
-        let slot = self.lines[self.history_len() + y as usize];
+        let slot = self.lines[self.screen_start() + y as usize];
         self.slot_mut(slot)
     }
 
@@ -157,24 +215,34 @@ impl Grid {
         let n = n.min(bottom - top + 1) as usize;
         if to_history && top == 0 && self.max_history > 0 {
             for _ in 0..n {
-                let slot = if self.history_len() >= self.max_history {
+                let slot = if self.history_len() < self.max_history {
+                    self.alloc_slot()
+                } else if self.cold.is_empty() {
                     self.first_line += 1;
                     self.lines.pop_front().expect("history is not empty")
                 } else {
-                    self.alloc_slot()
+                    self.evict_cold()
                 };
                 self.reset_slot(slot, blank);
-                self.insert_line(self.history_len() + bottom as usize + 1, slot);
+                self.insert_line(self.screen_start() + bottom as usize + 1, slot);
             }
             return n;
         }
         for _ in 0..n {
-            let h = self.history_len();
+            let h = self.screen_start();
             let slot = self.lines.remove(h + top as usize).expect("row in range");
             self.reset_slot(slot, blank);
             self.insert_line(h + bottom as usize, slot);
         }
         0
+    }
+
+    /// Drops the oldest line, a packed one, for a new line's slot.
+    #[cold]
+    fn evict_cold(&mut self) -> u32 {
+        self.cold.pop_front();
+        self.first_line += 1;
+        self.alloc_slot()
     }
 
     #[inline]
@@ -190,7 +258,7 @@ impl Grid {
     pub fn scroll_down(&mut self, top: u16, bottom: u16, n: u16, blank: Cell) {
         let n = n.min(bottom - top + 1);
         for _ in 0..n {
-            let h = self.history_len();
+            let h = self.screen_start();
             let slot = self
                 .lines
                 .remove(h + bottom as usize)
@@ -202,7 +270,7 @@ impl Grid {
 
     /// Copies `x..end` of screen row `src` onto screen row `dst`.
     pub fn copy_cells(&mut self, src: u16, dst: u16, x: usize, end: usize) {
-        let h = self.history_len();
+        let h = self.screen_start();
         let (s, d) = (
             self.lines[h + src as usize] as usize,
             self.lines[h + dst as usize] as usize,
@@ -240,13 +308,18 @@ impl Grid {
 
     /// Every initialized cell of every line, for garbage collection of side tables.
     pub fn for_each_cell(&self, f: impl FnMut(&Cell)) {
-        self.for_each_cell_in(0..self.lines.len(), f);
+        self.for_each_cell_in(0..self.total_lines(), f);
     }
 
     /// Every initialized cell of lines `lines` (indices, oldest first).
     pub fn for_each_cell_in(&self, lines: Range<usize>, mut f: impl FnMut(&Cell)) {
+        let cold = self.cold.len();
+        for line in self.cold.range(lines.start.min(cold)..lines.end.min(cold)) {
+            line.for_each_cell(|c| f(&c));
+        }
         let cols = self.cols as usize;
-        for &slot in self.lines.range(lines) {
+        let hot = lines.start.max(cold) - cold..lines.end.max(cold) - cold;
+        for &slot in self.lines.range(hot) {
             let slot = slot as usize;
             let len = self.meta[slot].len as usize;
             self.cells[slot * cols..slot * cols + len]
@@ -257,13 +330,101 @@ impl Grid {
 
     /// Changes every initialized cell of lines `lines` in place.
     pub fn map_cells_in(&mut self, lines: Range<usize>, mut f: impl FnMut(&mut Cell)) {
+        let cold = self.cold.len();
+        for line in self
+            .cold
+            .range_mut(lines.start.min(cold)..lines.end.min(cold))
+        {
+            line.map(&mut f);
+        }
         let cols = self.cols as usize;
-        for &slot in self.lines.range(lines) {
+        let hot = lines.start.max(cold) - cold..lines.end.max(cold) - cold;
+        for &slot in self.lines.range(hot) {
             let slot = slot as usize;
             let len = self.meta[slot].len as usize;
             self.cells[slot * cols..slot * cols + len]
                 .iter_mut()
                 .for_each(&mut f);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn cold_lines(&self) -> usize {
+        self.cold.len()
+    }
+
+    /// Whether [`Grid::compact`] has work: history to pack, decoded rows to drop or slab
+    /// memory to return.
+    pub fn needs_compaction(&self) -> bool {
+        self.screen_start() > HOT_HISTORY
+            || self.decoded.load(Ordering::Relaxed) > DECODED_KEEP
+            || self.slab_mostly_free()
+    }
+
+    fn slab_mostly_free(&self) -> bool {
+        self.free.len() > 256 && self.free.len() * 2 > self.meta.len()
+    }
+
+    /// Packs up to `budget` history lines older than the newest `HOT_HISTORY`, drops the
+    /// decoded rows once there are many, and returns the slab's memory once most of it is
+    /// free. Returns whether work remains.
+    pub fn compact(&mut self, budget: usize) -> bool {
+        if *self.decoded.get_mut() > DECODED_KEEP {
+            for line in &mut self.cold {
+                line.forget();
+            }
+            *self.decoded.get_mut() = 0;
+        }
+        let cols = self.cols as usize;
+        let n = self.screen_start().saturating_sub(HOT_HISTORY).min(budget);
+        if self.cold.capacity() - self.cold.len() < n {
+            // Grow by an eighth at a time: the row headers are most of a packed history.
+            let room = self.max_history - self.cold.len();
+            self.cold
+                .reserve_exact(n.max(self.cold.len() / 8).min(room));
+        }
+        for _ in 0..n {
+            let slot = self.lines.pop_front().expect("hot history") as usize;
+            let meta = self.meta[slot];
+            let cells = &self.cells[slot * cols..slot * cols + meta.len as usize];
+            self.cold.push_back(Cold::pack(cells, meta));
+            self.free.push(slot as u32);
+        }
+        if self.slab_mostly_free() {
+            self.repack_slab();
+        }
+        self.needs_compaction()
+    }
+
+    /// Moves the slab's lines into a dense slab of just their size.
+    fn repack_slab(&mut self) {
+        let cols = self.cols as usize;
+        let mut cells = Vec::with_capacity(self.lines.len() * cols);
+        let mut meta = Vec::with_capacity(self.lines.len());
+        for slot in self.lines.iter_mut() {
+            let old = *slot as usize;
+            cells.extend_from_slice(&self.cells[old * cols..(old + 1) * cols]);
+            meta.push(self.meta[old]);
+            *slot = (meta.len() - 1) as u32;
+        }
+        self.cells = cells;
+        self.meta = meta;
+        self.free = Vec::new();
+    }
+
+    /// Brings the newest `n` cold lines back into the slab (a taller screen takes them in).
+    fn warm(&mut self, n: usize) {
+        let cols = self.cols as usize;
+        for _ in 0..n.min(self.cold.len()) {
+            let line = self.cold.pop_back().expect("a cold line");
+            let slot = self.alloc_slot();
+            let mut x = slot as usize * cols;
+            line.for_each_cell(|c| {
+                self.cells[x] = c;
+                x += 1;
+            });
+            self.meta[slot as usize] = line.meta;
+            self.lines.push_front(slot);
         }
     }
 }

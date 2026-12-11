@@ -1,9 +1,10 @@
 //! A running terminal: a [`Pty`] child, the [`Terminal`] it draws into, and one IO thread
 //! that moves bytes between them.
 //!
-//! IO never polls on a timer, so an idle session costs no CPU; the one timeout is a held
-//! synchronized update's (mode 2026), at most a second after the program began it. On Unix one IO thread sleeps
-//! in `poll` on the pty master, a wake-up socket and the child-exit fd (pidfd / kqueue). On
+//! IO never polls on a timer, so an idle session costs no CPU. The IO thread sleeps with a
+//! timeout only for a held synchronized update (mode 2026), at most a second after the
+//! program began it, and while old scrollback waits to be packed ([`Terminal::compact`],
+//! once output goes quiet). On Unix one IO thread sleeps in `poll` on the pty master, a wake-up socket and the child-exit fd (pidfd / kqueue). On
 //! Windows a reader thread blocks in `ReadFile` on the console output, and a control thread
 //! waits on an input event and the process handle. Output is fed to the terminal in chunks of
 //! up to 64 KiB per lock. The `wake` callback fires once when new output lands and is re-armed
@@ -18,8 +19,9 @@ mod io_windows;
 
 use std::io;
 use std::process::ExitStatus;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
 
 #[cfg(unix)]
 use io_unix::Io;
@@ -115,6 +117,7 @@ struct Shared {
     woken: AtomicBool,
     exit: OnceLock<ExitStatus>,
     shutdown: AtomicBool,
+    compaction: Compaction,
 }
 
 /// Replies to the child's queries are dropped while this much input is already queued
@@ -144,6 +147,7 @@ impl Session {
             woken: AtomicBool::new(false),
             exit: OnceLock::new(),
             shutdown: AtomicBool::new(false),
+            compaction: Compaction::default(),
         });
         let io = Io::start(&shared, &pty, Box::new(wake))?;
         Ok(Session { shared, pty, io })
@@ -163,11 +167,18 @@ impl Session {
     /// (such as [`Terminal::answer_clipboard_read`]) are sent to the child afterwards.
     pub fn with_terminal<R>(&self, f: impl FnOnce(&mut Terminal) -> R) -> R {
         self.shared.woken.store(false, Ordering::Release);
-        let (result, reply) = {
+        let (result, reply, poke) = {
             let mut terminal = lock(&self.shared.terminal);
             let result = f(&mut terminal);
-            (result, terminal.take_output())
+            (
+                result,
+                terminal.take_output(),
+                self.compaction_due(&mut terminal),
+            )
         };
+        if poke {
+            self.io.poke();
+        }
         if let Some(reply) = reply {
             self.write(&reply);
         }
@@ -196,17 +207,37 @@ impl Session {
     /// Resizes the terminal grid, then the pty (`SIGWINCH` on Unix) to the grid's size,
     /// which is clamped to `Terminal::MAX_SIZE`.
     pub fn resize(&self, cols: u16, rows: u16, px_w: u16, px_h: u16) -> io::Result<()> {
-        let (cols, rows, reply) = {
+        let (cols, rows, reply, poke) = {
             let mut terminal = lock(&self.shared.terminal);
             terminal.resize(cols, rows);
-            (terminal.cols(), terminal.rows(), terminal.take_output())
+            let poke = self.compaction_due(&mut terminal);
+            (
+                terminal.cols(),
+                terminal.rows(),
+                terminal.take_output(),
+                poke,
+            )
         };
+        if poke {
+            self.io.poke();
+        }
         self.pty.resize(cols, rows, px_w, px_h)?;
         // An in-band size report (mode 2048) follows the resize the pty now has.
         if let Some(reply) = reply {
             self.write(&reply);
         }
         Ok(())
+    }
+
+    /// After the caller read or resized the terminal, which may leave unpacked lines to pack:
+    /// whether the IO thread must wake up to pack them. Once it has stopped (the child
+    /// exited, its scrollback already packed), they are packed here.
+    fn compaction_due(&self, terminal: &mut Terminal) -> bool {
+        if self.shared.exit.get().is_some() {
+            terminal.compact(usize::MAX);
+            return false;
+        }
+        self.shared.compaction.arm(terminal)
     }
 
     /// `false` once the child has exited and its output has been fed to the terminal.
@@ -237,12 +268,12 @@ impl Drop for Session {
 }
 
 /// Feeds child output to the terminal and fires the wake if it is armed. Returns whether the
-/// terminal queued a reply in `pending` that the IO side must now send.
+/// IO side has new work: a reply the terminal queued in `pending`, or packing to wait for.
 fn feed(shared: &Shared, bytes: &[u8], wake: &dyn Fn()) -> bool {
-    let reply = {
+    let (reply, pack) = {
         let mut terminal = lock(&shared.terminal);
         terminal.feed(bytes);
-        terminal.take_output()
+        (terminal.take_output(), shared.compaction.fed(&terminal))
     };
     if let Some(reply) = &reply {
         let mut pending = lock(&shared.pending);
@@ -253,7 +284,7 @@ fn feed(shared: &Shared, bytes: &[u8], wake: &dyn Fn()) -> bool {
     if !shared.woken.swap(true, Ordering::AcqRel) {
         wake();
     }
-    reply.is_some()
+    reply.is_some() || pack
 }
 
 /// Shows a held synchronized update (mode 2026) whose deadline passed, queues the replies it
@@ -284,8 +315,19 @@ fn sync_timeout(shared: &Shared) -> Option<std::time::Duration> {
     Some(deadline.saturating_duration_since(std::time::Instant::now()))
 }
 
-/// Publishes the exit (after all output has been fed) and wakes one last time.
+/// How long the IO thread may sleep without output: until a held update's deadline, or one
+/// quiet wait while scrollback waits to be packed; without a timeout otherwise.
+fn io_timeout(shared: &Shared) -> Option<std::time::Duration> {
+    match (sync_timeout(shared), shared.compaction.timeout()) {
+        (Some(sync), Some(quiet)) => Some(sync.min(quiet)),
+        (sync, quiet) => sync.or(quiet),
+    }
+}
+
+/// Packs what is left of the scrollback, publishes the exit (after all output has been fed)
+/// and wakes one last time.
 fn finish(shared: &Shared, status: ExitStatus, wake: &dyn Fn()) {
+    while lock(&shared.terminal).compact(Compaction::BATCH) {}
     lock(&shared.terminal).program_exited();
     let _ = shared.exit.set(status);
     lock(&shared.pending).clear();
@@ -294,6 +336,61 @@ fn finish(shared: &Shared, status: ExitStatus, wake: &dyn Fn()) {
 }
 
 type Wake = Box<dyn Fn() + Send>;
+
+/// When old scrollback is packed: on the IO thread, once two [`Compaction::QUIET`] waits in a
+/// row passed without output, [`Compaction::BATCH`] lines per terminal lock. Changed only
+/// under the terminal lock.
+#[derive(Default)]
+struct Compaction(AtomicU8);
+
+impl Compaction {
+    const QUIET: Duration = Duration::from_millis(1);
+    const BATCH: usize = 1024;
+    /// No work (the default).
+    const NONE: u8 = 0;
+    /// Work waits; output (or the caller) touched the terminal since the last quiet wait.
+    const BUSY: u8 = 1;
+    /// Work waits; the last wait passed without output.
+    const STILL: u8 = 2;
+
+    /// Notes output fed to `terminal`; true when no work waited before, so an IO thread
+    /// sleeping without a timeout must wake up to start waiting for quiet.
+    fn fed(&self, terminal: &Terminal) -> bool {
+        terminal.needs_compaction() && self.0.swap(Self::BUSY, Ordering::Relaxed) == Self::NONE
+    }
+
+    /// Notes work the caller left in `terminal`; true when the IO thread must wake up to
+    /// start waiting for quiet.
+    fn arm(&self, terminal: &Terminal) -> bool {
+        terminal.needs_compaction()
+            && self
+                .0
+                .compare_exchange(Self::NONE, Self::BUSY, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+    }
+
+    /// How long the IO thread may sleep without output: forever unless work waits.
+    fn timeout(&self) -> Option<Duration> {
+        (self.0.load(Ordering::Relaxed) != Self::NONE).then_some(Self::QUIET)
+    }
+}
+
+/// A [`Compaction::QUIET`] wait passed without output: packs a batch if the one before did too.
+fn quiet(shared: &Shared) {
+    let mut terminal = lock(&shared.terminal);
+    let state = &shared.compaction.0;
+    if state.load(Ordering::Relaxed) == Compaction::BUSY {
+        state.store(Compaction::STILL, Ordering::Relaxed);
+    } else {
+        let more = terminal.compact(Compaction::BATCH);
+        let next = if more {
+            Compaction::STILL
+        } else {
+            Compaction::NONE
+        };
+        state.store(next, Ordering::Relaxed);
+    }
+}
 
 #[cfg(all(test, unix))]
 mod tests;

@@ -1,7 +1,8 @@
 //! The Windows IO threads. ConPTY pipes are synchronous and cannot be polled, so a reader
 //! thread blocks in `ReadFile` on the console output, and a control thread blocks in
-//! `WaitForMultipleObjects` on an input event and the process handle. Neither wakes without
-//! work.
+//! `WaitForMultipleObjects` on an input event and the process handle, with a timeout only
+//! while a synchronized update is held or scrollback waits to be packed. Neither wakes
+//! without work.
 
 use std::io;
 use std::mem;
@@ -13,7 +14,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use super::{Shared, Wake, commit_sync, feed, finish, lock, sync_timeout};
+use super::{Shared, Wake, commit_sync, feed, finish, io_timeout, lock, quiet, sync_timeout};
 use crate::pty::{Pty, windows_sys as sys};
 
 /// Bytes read and fed per terminal lock.
@@ -120,7 +121,7 @@ fn control_loop(shared: &Shared, pty: &Pty, event: &OwnedHandle, wake: &dyn Fn()
     let handles = [event.as_raw_handle(), pty.process_handle()];
     let mut batch = Vec::new();
     loop {
-        let timeout = sync_timeout(shared).map_or(sys::INFINITE, |t| {
+        let timeout = io_timeout(shared).map_or(sys::INFINITE, |t| {
             t.as_millis().clamp(1, sys::INFINITE as u128 - 1) as sys::Dword
         });
         // SAFETY: both handles stay open for the lifetime of this thread.
@@ -131,6 +132,9 @@ fn control_loop(shared: &Shared, pty: &Pty, event: &OwnedHandle, wake: &dyn Fn()
             break;
         }
         commit_sync(shared, wake);
+        if woke == sys::WAIT_TIMEOUT {
+            quiet(shared);
+        }
         mem::swap(&mut *lock(&shared.pending), &mut batch);
         if !batch.is_empty() && pty.write_all(&batch).is_err() {
             break;

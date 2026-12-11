@@ -643,3 +643,11 @@ pub unsafe extern "C" fn termy_terminal_display_offset(t: *const TermyTerminal) 
 pub unsafe extern "C" fn termy_terminal_history_len(t: *const TermyTerminal) -> usize {
     query(0, || Some(unsafe { terminal(t) }.ok()?.history_len()))
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_compact(t: *mut TermyTerminal, max_lines: usize) -> bool {
+    query(false, || {
+        let t = unsafe { as_mut(t) }.ok()?;
+        Some(t.get_mut().ok()?.compact(max_lines))
+    })
+}

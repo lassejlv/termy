@@ -482,6 +482,12 @@ termy_result_t termy_terminal_scroll_display(termy_terminal_t *terminal, int32_t
 size_t termy_terminal_display_offset(const termy_terminal_t *terminal);
 /* Lines of history above the screen. */
 size_t termy_terminal_history_len(const termy_terminal_t *terminal);
+/* Packs up to max_lines lines of old scrollback into a compact form (a byte or two a
+ * character instead of 8 bytes a cell) and drops the rows unpacked for reading since the last
+ * call; reading packed lines stays the same. A host that feeds the terminal itself calls this
+ * off its feed path, once output is quiet, until it returns false (no work left); a
+ * termy_session_t does it on its IO thread. */
+bool termy_terminal_compact(termy_terminal_t *terminal, size_t max_lines);
 
 /* ------------------------------------------------------------------------------------------
  * Desktop notifications (OSC 99)

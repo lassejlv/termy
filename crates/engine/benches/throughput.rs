@@ -134,6 +134,15 @@ fn memory() {
         empty as f64 / 1e3,
         std::mem::size_of::<termy_engine::Cell>(),
     );
+    let start = Instant::now();
+    while t.compact(1024) {}
+    let packing = start.elapsed();
+    let packed = LIVE.load(Ordering::Relaxed) - before;
+    println!(
+        "  scrollback packed in {packing:.1?}: {:.2} MB heap ({:.2} bytes/cell)",
+        packed as f64 / 1e6,
+        packed as f64 / cells as f64,
+    );
 }
 
 /// Search over 100 000 lines of ASCII scrollback: a needle that never occurs
@@ -171,6 +180,20 @@ fn search() {
         });
         report(&format!("{name} ({count})"), bytes, time);
     }
+    while t.compact(usize::MAX) {}
+    println!("the same lines packed, unpacked by each search:");
+    for (name, needle) in [("absent", "zebra!"), ("common word", "cursor")] {
+        let query = Query::new(needle, Case::Sensitive).unwrap();
+        let mut count = 0;
+        let time = best(|| {
+            t.compact(0);
+            let start = Instant::now();
+            count = t.search_all(&query).len();
+            start.elapsed()
+        });
+        report(&format!("{name} ({count})"), bytes, time);
+    }
+    t.compact(0);
     println!("regex, the same lines:");
     for (name, pattern, case) in [
         ("literal, absent", "zebra!", Case::Sensitive),

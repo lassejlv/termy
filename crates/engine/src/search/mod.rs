@@ -246,7 +246,7 @@ impl<'a> Haystack<'a> {
             let mut first = 0;
             while first < total {
                 let mut last = first;
-                while last + 1 < total && self.grid.line(last).wrapped() {
+                while last + 1 < total && self.grid.meta(last).wrapped() {
                     last += 1;
                 }
                 let line = (first, last);
@@ -268,7 +268,7 @@ impl<'a> Haystack<'a> {
         let mut first = 0;
         while first < total {
             let mut last = first;
-            while last + 1 < total && self.grid.line(last).wrapped() {
+            while last + 1 < total && self.grid.meta(last).wrapped() {
                 last += 1;
             }
             self.matches_in(first..last + 1, query, &mut found);

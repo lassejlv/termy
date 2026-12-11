@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use super::{Shared, Wake, commit_sync, feed as feed_terminal, finish, lock, sync_timeout};
+use super::{Shared, Wake, commit_sync, feed as feed_terminal, finish, io_timeout, lock, quiet};
 use crate::pty::{Pty, unix_sys as sys};
 
 /// Bytes read and fed per terminal lock.
@@ -80,11 +80,15 @@ fn run(shared: &Shared, pty: &Pty, wakee: &UnixStream, wake: &dyn Fn()) {
             poll_fd(Some(wakee.as_raw_fd()), sys::POLLIN),
             poll_fd(Some(exit_fd), sys::POLLIN),
         ];
-        if poll(&mut fds, sync_timeout(shared)).is_err() {
+        if poll(&mut fds, io_timeout(shared)).is_err() {
             return;
         }
         if commit_sync(shared, wake) {
             flush(shared, pty);
+        }
+        if fds.iter().all(|fd| fd.revents == 0) {
+            quiet(shared);
+            continue;
         }
 
         if fds[1].revents != 0 {

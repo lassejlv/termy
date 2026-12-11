@@ -218,6 +218,7 @@ fn replies_to_a_child_that_never_reads_are_bounded() {
         woken: AtomicBool::new(false),
         exit: OnceLock::new(),
         shutdown: AtomicBool::new(false),
+        compaction: Default::default(),
     };
     let queries = b"\x1b[6n".repeat(16 * 1024);
     for _ in 0..300 {
@@ -377,4 +378,35 @@ fn a_held_update_shows_after_its_timeout_without_more_output() {
         "shown by the timeout, not the exit"
     );
     assert!(session.with_terminal(|t| !t.synchronized_output()));
+}
+
+#[test]
+fn quiet_output_gets_its_scrollback_packed_then_the_io_thread_sleeps() {
+    let (session, wakes) = sh("seq 1 500; printf 'done\\n'; exec sleep 30", 20, 5);
+    wait_for(&session, &wakes, "done");
+    let deadline = Instant::now() + TIMEOUT;
+    while session.with_terminal(|t| t.needs_compaction()) {
+        assert!(Instant::now() < deadline, "the scrollback was never packed");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(session.shared.compaction.timeout(), None);
+    session.with_terminal(|t| {
+        assert!(t.cold_lines() > 400, "{}", t.cold_lines());
+        let text = |line| -> String {
+            let row = t.line_row(line).unwrap();
+            row.cells().iter().filter_map(|c| c.char()).collect()
+        };
+        assert_eq!(text(t.lines().start), "1");
+        assert_eq!(text(t.lines().start + 249), "250");
+    });
+}
+
+#[test]
+fn an_exited_child_leaves_its_scrollback_packed() {
+    let (session, wakes) = sh("seq 1 500", 20, 5);
+    wait_for_exit(&session, &wakes);
+    session.with_terminal(|t| {
+        assert!(!t.needs_compaction());
+        assert!(t.cold_lines() > 400, "{}", t.cold_lines());
+    });
 }

@@ -137,6 +137,7 @@ fn null_handles_are_errors_not_crashes() {
         assert_eq!(termy_terminal_scroll_display(null_mut(), 1), TERMY_ERR_NULL);
         assert_eq!(termy_terminal_display_offset(null()), 0);
         assert_eq!(termy_terminal_history_len(null()), 0);
+        assert!(!termy_terminal_compact(null_mut(), 1));
         assert_eq!(termy_terminal_row(null(), 0, null_mut()), TERMY_ERR_NULL);
         assert_eq!(termy_terminal_style(null(), 0, null_mut()), TERMY_ERR_NULL);
         assert!(!termy_terminal_damage_all(null()));
@@ -498,6 +499,21 @@ fn modes_damage_and_scrollback() {
         assert_eq!(termy_terminal_scroll_display(t, -100), TERMY_OK);
         assert_eq!(termy_terminal_display_offset(t), 0);
         assert_eq!(text(t), "2\n3");
+        termy_terminal_free(t);
+    }
+}
+
+#[test]
+fn compacted_scrollback_reads_the_same() {
+    let t = termy_terminal_new(12, 3, 5000);
+    let lines: String = (0..2000).map(|i| format!("line {i}\r\n")).collect();
+    feed(t, lines.as_bytes());
+    unsafe {
+        assert!(termy_terminal_compact(t, 100));
+        while termy_terminal_compact(t, 100) {}
+        assert_eq!(termy_terminal_scroll_display(t, 2000), TERMY_OK);
+        assert_eq!(text(t), "line 0\nline 1\nline 2");
+        assert!(!termy_terminal_compact(t, 100));
         termy_terminal_free(t);
     }
 }

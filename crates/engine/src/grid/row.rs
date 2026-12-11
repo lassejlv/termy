@@ -20,6 +20,18 @@ impl RowMeta {
     pub fn has_attrs(self) -> bool {
         self.flags & MARK_BITS != 0 || self.size != LineSize::Single
     }
+
+    pub fn wrapped(self) -> bool {
+        self.flags & WRAPPED != 0
+    }
+
+    pub fn marks(self) -> ShellMarks {
+        ShellMarks(self.flags & ShellMarks::ALL)
+    }
+
+    pub fn exit_status(self) -> Option<u8> {
+        (self.flags & HAS_EXIT != 0).then_some(self.exit)
+    }
 }
 
 /// How a row is drawn: VT100 double-width and double-height lines (DECDWL,
@@ -96,8 +108,8 @@ pub struct RowView<'a> {
 }
 
 impl<'a> RowView<'a> {
-    pub(crate) fn new(cells: &'a [Cell], meta: RowMeta) -> Self {
-        let cols = cells.len() as u16;
+    /// A row of `cols` columns; `cells` holds at least its `meta.len` written ones.
+    pub(crate) fn new(cells: &'a [Cell], cols: u16, meta: RowMeta) -> Self {
         let mut len = meta.len;
         if meta.size.is_double() {
             len = len.min((cols / 2).max(1));
@@ -128,18 +140,18 @@ impl<'a> RowView<'a> {
 
     /// The line continues on the next row (it was soft-wrapped).
     pub fn wrapped(&self) -> bool {
-        self.meta.flags & WRAPPED != 0
+        self.meta.wrapped()
     }
 
     /// Shell integration marks on this row.
     pub fn marks(&self) -> ShellMarks {
-        ShellMarks(self.meta.flags & ShellMarks::ALL)
+        self.meta.marks()
     }
 
     /// The exit status of the command that finished on this row (OSC 133;D
     /// with a status; 255 stands for 255 and above, and for negative ones).
     pub fn exit_status(&self) -> Option<u8> {
-        (self.meta.flags & HAS_EXIT != 0).then_some(self.meta.exit)
+        self.meta.exit_status()
     }
 
     /// DECDWL/DECDHL: double rows use only their first `cols / 2` cells.
@@ -345,7 +357,7 @@ mod tests {
     }
 
     fn text(cells: &[Cell], meta: RowMeta) -> String {
-        let view = RowView::new(cells, meta);
+        let view = RowView::new(cells, cells.len() as u16, meta);
         (0..view.cols())
             .map(|x| view.cell(x).char().unwrap_or('.'))
             .collect()

@@ -104,7 +104,7 @@ impl Terminal {
         let (first, total) = (self.grid.first_line(), self.grid.total_lines());
         let index = |line: u64| line.saturating_sub(first).min(total as u64) as usize;
         let prompt = |&i: &usize| {
-            let marks = self.grid.line(i).marks();
+            let marks = self.grid.meta(i).marks();
             marks.contains(ShellMarks::PROMPT) || marks.contains(ShellMarks::BOOKMARK)
         };
         let found = match direction {
@@ -123,7 +123,7 @@ impl Terminal {
     /// The most recent command that started output (OSC 133;C) on the active screen.
     pub fn last_command(&self) -> Option<Command> {
         let (first, total) = (self.grid.first_line(), self.grid.total_lines());
-        let marks = |i: usize| self.grid.line(i).marks();
+        let marks = |i: usize| self.grid.meta(i).marks();
         let output = (0..total)
             .rev()
             .find(|&i| marks(i).contains(ShellMarks::OUTPUT))?;
@@ -133,9 +133,9 @@ impl Terminal {
         let done = (output..total).find(|&i| marks(i).contains(ShellMarks::DONE));
         let (end, exit) = match done {
             Some(d) if marks(d).contains(ShellMarks::DONE_AT_START) => {
-                (d, self.grid.line(d).exit_status())
+                (d, self.grid.meta(d).exit_status())
             }
-            Some(d) => (d + 1, self.grid.line(d).exit_status()),
+            Some(d) => (d + 1, self.grid.meta(d).exit_status()),
             None => (self.grid.history_len() + self.cursor.y as usize + 1, None),
         };
         Some(Command {

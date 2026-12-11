@@ -47,13 +47,16 @@ impl Grid {
                 self.pop_bottom();
             }
             while self.history_len() > self.max_history {
-                let slot = self.lines.pop_front().expect("history is not empty");
-                self.free.push(slot);
+                if self.cold.pop_front().is_none() {
+                    let slot = self.lines.pop_front().expect("history is not empty");
+                    self.free.push(slot);
+                }
                 self.first_line += 1;
             }
         } else {
             let extra = rows - self.rows;
             let pulled = extra.min(self.history_len() as u16);
+            self.warm((pulled as usize).saturating_sub(self.screen_start()));
             self.rows += pulled;
             cursor.1 += pulled;
             for _ in pulled..extra {
@@ -73,8 +76,9 @@ impl Grid {
     /// Copy with every row cut or padded to `cols`.
     fn cut(&self, cols: u16, cursor: &mut (u16, u16)) -> Grid {
         let mut out = Grid::empty(cols, self.rows, self.max_history);
-        for index in 0..self.lines.len() {
-            let row = self.line(index);
+        let mut scratch = Vec::new();
+        for index in 0..self.total_lines() {
+            let row = self.line_in(index, &mut scratch);
             let n = row.cells().len().min(cols as usize);
             let slot = out.alloc_slot();
             let mut dst = out.slot_mut(slot);
@@ -98,7 +102,7 @@ impl Grid {
     fn rewrapped(&self, cols: u16, cursor: &mut (u16, u16), anchors: &mut [(i64, u16)]) -> Grid {
         let history = self.history_len();
         let cursor_line = history + cursor.1 as usize;
-        let mut end = self.lines.len();
+        let mut end = self.total_lines();
         while end > cursor_line + 1 && self.line(end - 1).is_blank() {
             end -= 1;
         }
@@ -112,8 +116,9 @@ impl Grid {
         order.sort_by_key(|&i| anchors[i].0);
         let mut landed: Vec<Option<(i64, usize)>> = vec![None; anchors.len()];
         let mut next_anchor = order.partition_point(|&i| anchors[i].0 < first_line);
+        let mut scratch = Vec::new();
         for index in 0..end {
-            let row = self.line(index);
+            let row = self.line_in(index, &mut scratch);
             if index == history {
                 old_top = out.next_line();
             }

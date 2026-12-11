@@ -104,6 +104,25 @@ impl Terminal {
         self.haystack().find_all(query)
     }
 
+    /// Packs up to `max_lines` lines of old scrollback into their compact form (a byte or two
+    /// a character), and drops the cells unpacked for reading since the last call. Run it off
+    /// the feed path, while output is quiet, until it returns `false` (no work left). A
+    /// [`crate::Session`] does this on its IO thread.
+    pub fn compact(&mut self, max_lines: usize) -> bool {
+        let active = self.grid.compact(max_lines);
+        self.inactive.compact(max_lines) || active
+    }
+
+    /// [`Terminal::compact`] has work.
+    pub(crate) fn needs_compaction(&self) -> bool {
+        self.grid.needs_compaction() || self.inactive.needs_compaction()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cold_lines(&self) -> usize {
+        self.grid.cold_lines() + self.inactive.cold_lines()
+    }
+
     pub(crate) fn haystack(&self) -> Haystack<'_> {
         Haystack {
             grid: &self.grid,
