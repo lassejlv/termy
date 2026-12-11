@@ -106,7 +106,7 @@ fn send(s: &mut Term, ev: &RuneKeyEvent, action: KeyAction, tx: &mut Tx) -> bool
             trace.borrow_mut().key();
         }
     }
-    s.send_with(|modes, out| encode_key(&key, modes, out));
+    s.type_with(|modes, out| encode_key(&key, modes, out));
     true
 }
 

@@ -215,3 +215,31 @@ fn releases_of_keys_the_window_kept_are_not_reported() {
     assert!(sent(&mut rt).is_empty(), "keys typed into the search bar");
     assert_eq!(rt.state.search.as_ref().map(|s| s.text.as_str()), Some("a"));
 }
+
+#[test]
+fn focus_and_mouse_reports_leave_a_scrolled_back_view_where_it_is() {
+    let lines: String = (0..100).map(|i| format!("line {i}\r\n")).collect();
+    let mut rt = runtime(&format!("{lines}\x1b[?1004h\x1b[?1000h\x1b[?1006h"));
+    let (x, y) = cell(&rt, 2, 1);
+    let shift = Mods {
+        shift: true,
+        ..Mods::default()
+    };
+    let dy = rt.state.metrics.cell_h * 5.0;
+    rt.wheel_event(WheelEvent::new(0.0, dy).mods(shift).at(x, y));
+    rt.frame(FRAME);
+    let offset = |rt: &mut Runtime<Term>| with_terminal(rt, |t| t.display_offset());
+    assert_eq!(offset(&mut rt), 5);
+    rt.window_focus(false);
+    rt.frame(FRAME);
+    rt.window_focus(true);
+    rt.frame(FRAME);
+    rt.pointer_down(x, y);
+    rt.frame(FRAME);
+    rt.pointer_up(x, y);
+    rt.frame(FRAME);
+    assert_eq!(sent(&mut rt), b"\x1b[O\x1b[I\x1b[<0;3;2M\x1b[<0;3;2m");
+    assert_eq!(offset(&mut rt), 5, "reports don't move the view");
+    press(&mut rt, text("x"), Mods::default());
+    assert_eq!(offset(&mut rt), 0, "typing does");
+}

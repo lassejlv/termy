@@ -272,26 +272,30 @@ impl Term {
         synced.unwrap_or(false)
     }
 
-    /// Writes input to the shell and brings the view back to the bottom, as typing does.
-    pub fn send(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-        self.backend.write(bytes);
-        self.refresh(View::Bottom, false);
-    }
-
     /// Encodes with `f`, under the terminal's current input modes, into the scratch buffer and
-    /// sends the result.
-    pub fn send_with(&mut self, f: impl FnOnce(&InputModes, &mut Vec<u8>)) {
+    /// writes the result to the shell. Returns whether there was anything to write.
+    pub fn send_with(&mut self, f: impl FnOnce(&InputModes, &mut Vec<u8>)) -> bool {
         if let Some(modes) = self.backend.with_terminal(|t| t.input_modes()) {
             self.modes = modes;
         }
         let mut out = std::mem::take(&mut self.out);
         out.clear();
         f(&self.modes, &mut out);
-        self.send(&out);
+        let sent = !out.is_empty();
+        if sent {
+            self.backend.write(&out);
+        }
         self.out = out;
+        sent
+    }
+
+    /// [`Term::send_with`] for typed input (a key, a paste, an input method's text), which
+    /// brings the view back to the bottom as in other terminals. Reports (focus, mouse) leave
+    /// a scrolled-back view where it is.
+    pub fn type_with(&mut self, f: impl FnOnce(&InputModes, &mut Vec<u8>)) {
+        if self.send_with(f) {
+            self.refresh(View::Bottom, false);
+        }
     }
 
     /// Restarts the cursor's blink, shown.
@@ -582,7 +586,7 @@ pub fn on_paste(s: &mut Term, text: &str, tx: &mut Tx) {
         return;
     }
     s.touch(tx);
-    s.send_with(|modes, out| encode_paste(text, modes, out));
+    s.type_with(|modes, out| encode_paste(text, modes, out));
 }
 
 fn on_focus(s: &mut Term, focused: bool, tx: &mut Tx) {
@@ -608,7 +612,7 @@ fn on_ime(s: &mut Term, ime: &Ime, tx: &mut Tx) -> bool {
         Ime::Commit(text) => {
             s.preedit = None;
             s.touch(tx);
-            s.send(text.as_bytes());
+            s.type_with(|_, out| out.extend_from_slice(text.as_bytes()));
             true
         }
         Ime::Preedit(text, ..) => {
