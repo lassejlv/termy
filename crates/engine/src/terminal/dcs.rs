@@ -1,4 +1,4 @@
-//! Device control strings: DECRQSS and XTGETTCAP replies.
+//! Device control strings: DECRQSS and XTGETTCAP replies, and sixel images.
 
 use super::{CursorShape, Terminal, sgr};
 use crate::parser::Params;
@@ -49,6 +49,8 @@ enum Request {
     Decrqss,
     /// `DCS + q Pt ST`
     Xtgettcap,
+    /// `DCS P1 ; P2 ; P3 q` sixel data `ST`
+    Sixel,
 }
 
 #[derive(Debug, Default)]
@@ -79,10 +81,36 @@ impl Dcs {
 }
 
 impl Terminal {
+    pub(super) fn dcs_hook(
+        &mut self,
+        params: &Params,
+        intermediates: &[u8],
+        ignore: bool,
+        action: u8,
+    ) {
+        if !ignore && intermediates.is_empty() && action == b'q' {
+            self.dcs.request = Request::Sixel;
+            self.sixel_start(params.get(1).unwrap_or(0));
+        } else {
+            self.dcs.hook(params, intermediates, ignore, action);
+        }
+    }
+
+    pub(super) fn dcs_put(&mut self, bytes: &[u8]) {
+        if self.dcs.request == Request::Sixel {
+            self.graphics.sixel_data(bytes);
+        } else {
+            for &b in bytes {
+                self.dcs.put(b);
+            }
+        }
+    }
+
     pub(super) fn dcs_unhook(&mut self) {
         match std::mem::take(&mut self.dcs.request) {
             Request::Decrqss => self.decrqss(),
             Request::Xtgettcap => self.xtgettcap(),
+            Request::Sixel => self.sixel_finish(),
             Request::None => {}
         }
     }

@@ -63,7 +63,7 @@ impl Terminal {
             b'X' => self.erase_chars(n),
             b'Z' => self.tab_back(n),
             b'b' => self.repeat_last(n),
-            b'c' if raw == 0 => self.reply(format_args!("\x1b[?62;22c")),
+            b'c' if raw == 0 => self.reply(format_args!("\x1b[?62;4;22c")),
             b'd' => self.goto_row(n - 1),
             b'g' => match raw {
                 0 => self.tabs.set(self.cursor.x, false),
@@ -105,6 +105,7 @@ impl Terminal {
                 }
             }
             ([b'?'], b'n') => self.dec_device_status(raw),
+            ([b'?'], b'S') => self.graphics_attributes(params),
             ([b'!'], b'p') => self.soft_reset(),
             ([b'$'], b'p') => self.report_ansi_mode(raw),
             ([b'?', b'$'], b'p') => self.report_dec_mode(raw),

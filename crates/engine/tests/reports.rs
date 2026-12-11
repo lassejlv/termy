@@ -11,11 +11,11 @@ fn ask(t: &mut termy_engine::Terminal, query: &str) -> String {
 #[test]
 fn device_attributes() {
     let mut t = term(10, 3);
-    assert_eq!(ask(&mut t, "\x1b[c"), "\x1b[?62;22c");
-    assert_eq!(ask(&mut t, "\x1b[0c"), "\x1b[?62;22c");
+    assert_eq!(ask(&mut t, "\x1b[c"), "\x1b[?62;4;22c");
+    assert_eq!(ask(&mut t, "\x1b[0c"), "\x1b[?62;4;22c");
     assert_eq!(ask(&mut t, "\x1b[>c"), "\x1b[>1;10;0c");
     assert_eq!(ask(&mut t, "\x1b[=c"), "\x1bP!|00000000\x1b\\");
-    assert_eq!(ask(&mut t, "\x1bZ"), "\x1b[?62;22c");
+    assert_eq!(ask(&mut t, "\x1bZ"), "\x1b[?62;4;22c");
     assert!(ask(&mut t, "\x1b[>q").starts_with("\x1bP>|termy("));
     assert_eq!(t.take_output(), None);
 }

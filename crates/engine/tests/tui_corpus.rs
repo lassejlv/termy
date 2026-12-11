@@ -1,8 +1,8 @@
 //! Real and minimized TUI output streams replayed into the engine, each checked against its committed
 //! text, attribute, cursor and mode snapshot. Streams live in `tests/data/tui/<name>.txt`: `#` comment
-//! lines, then `size C R`, `out <bytes>` (escapes \e \r \n \t \\ \xNN) and `resize C R` lines, then
-//! `--- snapshot` and the expected snapshot. Set `TERMY_BLESS=1` to rewrite the snapshots from the
-//! current engine.
+//! lines, then `size C R`, `cell W H` (pixels), `out <bytes>` (escapes \e \r \n \t \\ \xNN) and
+//! `resize C R` lines, then `--- snapshot` and the expected snapshot. Set `TERMY_BLESS=1` to rewrite
+//! the snapshots from the current engine.
 
 use std::fmt::Write;
 use std::path::PathBuf;
@@ -66,6 +66,12 @@ fn replay(stream: &str) -> Terminal {
                 .as_mut()
                 .expect("out before size")
                 .feed(&unescape(args)),
+            "cell" => {
+                let (w, h) = size(args);
+                term.as_mut()
+                    .expect("cell before size")
+                    .set_cell_pixel_size(w, h);
+            }
             "resize" => {
                 let (cols, rows) = size(args);
                 term.as_mut()
@@ -217,7 +223,37 @@ fn snapshot(t: &Terminal) -> String {
     for y in 0..t.rows() {
         row(t, &format!("{y:03}"), t.viewport_row(y), &mut out);
     }
+    images(t, &mut out);
     out
+}
+
+/// When the stream left images: each visible placement in draw order, with an FNV-1a hash of
+/// the pixels it shows.
+fn images(t: &Terminal, out: &mut String) {
+    if t.image_count() == 0 {
+        return;
+    }
+    let mut placements = Vec::new();
+    t.image_placements(&mut placements);
+    let _ = writeln!(
+        out,
+        "images {} placements {}",
+        t.image_count(),
+        placements.len()
+    );
+    for p in &placements {
+        let img = t.image(p.image).expect("placed image");
+        let hash = img.rgba.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+            (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
+        });
+        let [dl, dt, dw, dh] = p.dest;
+        let [sx, sy, sw, sh] = p.src;
+        let _ = writeln!(
+            out,
+            "  {}/{} at {},{} {}x{} z={} dest={dl},{dt},{dw},{dh} src={sx},{sy},{sw},{sh} image={}x{} {hash:016x}",
+            p.id, p.placement, p.x, p.y, p.cols, p.rows, p.z, img.width, img.height
+        );
+    }
 }
 
 fn check(name: &str) {
@@ -263,6 +299,16 @@ corpus! {
     bce => "bce",
     claude_code => "claude-code",
     declrmm => "declrmm",
+    image_chafa_kitty => "image-chafa-kitty",
+    image_chafa_sixel => "image-chafa-sixel",
+    image_icat_anim => "image-icat-anim",
+    image_icat_place => "image-icat-place",
+    image_icat_png => "image-icat-png",
+    image_icat_unicode => "image-icat-unicode",
+    image_icat_zlib => "image-icat-zlib",
+    image_img2sixel => "image-img2sixel",
+    image_timg_kitty => "image-timg-kitty",
+    image_timg_sixel => "image-timg-sixel",
     ink => "ink",
     kitty_keyboard_alt => "kitty-keyboard-alt",
     kitty_keyboard_main => "kitty-keyboard-main",

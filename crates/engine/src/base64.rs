@@ -1,9 +1,9 @@
-//! Base64 (RFC 4648, standard alphabet) for OSC 52.
+//! Base64 (RFC 4648, standard alphabet) for OSC 52 and kitty graphics payloads.
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Decodes padded or unpadded base64; `None` on any invalid byte.
-pub(super) fn decode(input: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn decode(input: &[u8]) -> Option<Vec<u8>> {
     let input = input
         .strip_suffix(b"==")
         .or_else(|| input.strip_suffix(b"="))
@@ -31,7 +31,7 @@ pub(super) fn decode(input: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Appends the padded base64 encoding of `data` to `out`.
-pub(super) fn encode(data: &[u8], out: &mut Vec<u8>) {
+pub(crate) fn encode(data: &[u8], out: &mut Vec<u8>) {
     for chunk in data.chunks(3) {
         let b = [
             chunk[0],

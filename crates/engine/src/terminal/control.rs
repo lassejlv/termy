@@ -5,6 +5,7 @@ use super::cursor::PenCell;
 use super::event::Event;
 
 impl Terminal {
+    #[inline]
     pub(super) fn execute(&mut self, byte: u8) {
         match byte {
             0x07 => self.events.push(Event::Bell),

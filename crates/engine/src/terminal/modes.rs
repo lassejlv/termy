@@ -55,6 +55,10 @@ pub(super) struct Modes {
     pub color_scheme_updates: bool,
     /// 2048: report size changes in band.
     pub in_band_resize: bool,
+    /// DECSDM (80): sixel images go to the top-left corner and leave the cursor alone.
+    pub sixel_display: bool,
+    /// 8452: the cursor ends right of a sixel image instead of below its first column.
+    pub sixel_right: bool,
     /// DECANM reset: VT52 compatibility mode.
     pub vt52: bool,
     /// VT52 `ESC Y`: waiting for the row (`None` inside) or the column.
@@ -88,6 +92,8 @@ impl Default for Modes {
             focus_events: false,
             bracketed_paste: false,
             sync_output: false,
+            sixel_display: false,
+            sixel_right: false,
             vt52: false,
             vt52_address: None,
         }
@@ -200,6 +206,8 @@ impl Terminal {
             }
             2004 => self.modes.bracketed_paste = on,
             2026 => self.modes.sync_output = on,
+            80 => self.modes.sixel_display = on,
+            8452 => self.modes.sixel_right = on,
             _ => {}
         }
     }
@@ -245,6 +253,10 @@ impl Terminal {
             2004 => state(m.bracketed_paste),
             2026 => state(m.sync_output),
             2027 => PERMANENTLY_SET,
+            80 => state(m.sixel_display),
+            8452 => state(m.sixel_right),
+            // Every sixel image starts from the default palette.
+            1070 => PERMANENTLY_SET,
             _ => NOT_RECOGNIZED,
         };
         self.reply(format_args!("\x1b[?{mode};{value}$y"));

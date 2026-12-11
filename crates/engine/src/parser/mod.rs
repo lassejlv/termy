@@ -14,6 +14,8 @@
 //!   inside escape and control sequence headers.
 //! - `:` separates sub-parameters instead of sending the sequence to ignore.
 //! - OSC strings also end at BEL, as in xterm.
+//! - APC strings are dispatched (the kitty graphics protocol), not ignored;
+//!   SOS and PM strings still are.
 
 mod params;
 mod scan;
@@ -26,7 +28,7 @@ pub use utf8::decode as decode_utf8;
 
 /// Maximum number of intermediate bytes (including a private marker) kept per sequence.
 pub const MAX_INTERMEDIATES: usize = 2;
-/// Longest OSC payload accepted; longer strings are dropped without dispatch.
+/// Longest OSC or APC payload accepted; longer strings are dropped without dispatch.
 pub const MAX_OSC_LEN: usize = 1 << 22;
 /// OSC buffers above this capacity are released after dispatch.
 const OSC_KEEP_CAPACITY: usize = 1 << 16;
@@ -74,7 +76,17 @@ pub trait Perform {
 
     fn put(&mut self, _byte: u8) {}
 
+    /// A run of device control string data (sixel images are megabytes of it).
+    fn put_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.put(b);
+        }
+    }
+
     fn unhook(&mut self) {}
+
+    /// An application program command: the raw payload between `ESC _` and `ESC \`.
+    fn apc_dispatch(&mut self, _data: &[u8]) {}
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -93,7 +105,8 @@ enum State {
     DcsPassthrough,
     DcsIgnore,
     OscString,
-    SosPmApcString,
+    ApcString,
+    SosPmString,
 }
 
 /// Incremental UTF-8 decoder state.
@@ -138,7 +151,8 @@ impl Parser {
             i = match self.state {
                 State::Ground => self.ground(performer, bytes, i),
                 State::CsiEntry | State::CsiParam => self.csi_params(performer, bytes, i),
-                State::OscString => self.osc_string(performer, bytes, i),
+                State::OscString | State::ApcString => self.osc_string(performer, bytes, i),
+                State::DcsPassthrough => self.dcs_string(performer, bytes, i),
                 _ => {
                     self.step(performer, bytes[i]);
                     i + 1
@@ -335,6 +349,23 @@ impl Parser {
         i + n
     }
 
+    /// Device control string data up to the next byte that ends or cancels it, in one call.
+    fn dcs_string<P: Perform>(&mut self, p: &mut P, bytes: &[u8], i: usize) -> usize {
+        let rest = &bytes[i..];
+        let n = rest
+            .iter()
+            .position(|&b| matches!(b, 0x18 | 0x1a | 0x1b | 0x7f))
+            .unwrap_or(rest.len());
+        if n > 0 {
+            p.put_bytes(&rest[..n]);
+        }
+        if n < rest.len() {
+            self.step(p, rest[n]);
+            return i + n + 1;
+        }
+        i + n
+    }
+
     /// One transition for every state except ground.
     fn step<P: Perform>(&mut self, p: &mut P, b: u8) {
         match b {
@@ -350,6 +381,7 @@ impl Parser {
                 match self.state {
                     State::DcsPassthrough => p.unhook(),
                     State::OscString => self.dispatch_osc(p, false),
+                    State::ApcString => self.dispatch_apc(p),
                     _ => {}
                 }
                 self.enter_escape();
@@ -373,7 +405,12 @@ impl Parser {
                     self.osc_overflow = false;
                     self.state = State::OscString;
                 }
-                b'X' | b'^' | b'_' => self.state = State::SosPmApcString,
+                b'X' | b'^' => self.state = State::SosPmString,
+                b'_' => {
+                    self.osc.clear();
+                    self.osc_overflow = false;
+                    self.state = State::ApcString;
+                }
                 0x30..=0x7e => {
                     p.esc_dispatch(self.intermediates(), self.ignoring, b);
                     self.state = State::Ground;
@@ -454,7 +491,7 @@ impl Parser {
                     self.state = State::Ground;
                 }
             }
-            State::DcsIgnore | State::SosPmApcString => {}
+            State::ApcString | State::DcsIgnore | State::SosPmString => {}
         }
     }
 
@@ -528,6 +565,15 @@ impl Parser {
         self.close_params();
         p.hook(&self.params, self.intermediates(), self.ignoring, action);
         self.state = State::DcsPassthrough;
+    }
+
+    fn dispatch_apc<P: Perform>(&mut self, p: &mut P) {
+        if !self.osc_overflow {
+            p.apc_dispatch(&self.osc);
+        }
+        if self.osc.capacity() > OSC_KEEP_CAPACITY {
+            self.osc = Vec::new();
+        }
     }
 
     fn dispatch_osc<P: Perform>(&mut self, p: &mut P, bell_terminated: bool) {

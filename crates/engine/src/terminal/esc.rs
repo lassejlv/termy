@@ -22,7 +22,7 @@ impl Terminal {
             }
             ([], b'H') => self.tabs.set(self.cursor.x, true),
             ([], b'M') => self.reverse_index(),
-            ([], b'Z') => self.reply(format_args!("\x1b[?62;22c")),
+            ([], b'Z') => self.reply(format_args!("\x1b[?62;4;22c")),
             ([], b'c') => self.full_reset(),
             ([], b'=') => self.modes.app_keypad = true,
             ([], b'>') => self.modes.app_keypad = false,
@@ -107,6 +107,7 @@ impl Terminal {
             link_budget: self.links.budget(),
             clipboard: self.clipboard,
             security: self.security,
+            image_memory_limit: self.graphics.limit(),
         };
         let output = std::mem::take(&mut self.output);
         let events = std::mem::take(&mut self.events);

@@ -1,0 +1,31 @@
+# kitten icat --place=12x4@20x6 --z-index=-1: CUP to the cell, then a placement that keeps the cursor
+# (C=1) and draws under text (z=-1).
+# Placements, replies and cursor match kitty 0.41.1's own graphics manager on this stream.
+size 40 12
+cell 10 20
+out \r\e[7;24H\e_Ga=T,q=2,f=100,C=1,s=48,v=32,X=1,z=-1;iVBORw0KGgoAAAANSUhEUgAAADAAAAAgCAYAAABU1PscAAABS
+out klEQVR4nGNkYGj4z8rAwDCIcSM+eRYGDoYhDUY9MNBgwDyQ9aCeWKUYCh8qNDbC2EMzBpDcTJEHtpxvwCmXb4hbjmJAqQf2HW8gq
+out GYi1HOVloTVkgyQ3MzEwAEVIBIfJsLxyKD9eAN2sygBSOaQ5IET+0lzPAw07W8YeA+c3U6e42GgdnvDwHng0voGCm2EgIr1DVT3A
+out P2LUWrYh2QGI0MG/sbcnekNVLARFUzKbBjijTkq2jnqAbLAqAcQYNQDZAEq2kmwItNc2EA92xgYGHoXNpDU9iKEh2ZFhgSIakrob
+out WygimUdGxuoGvokNeaMd1Lmiead1Hc8SR5g4GBgsDhInifqDtLG8WTlAduTDQyHzYn3SOXJBgZWGuYzsjKx00VIY2ynfgNONflQN
+out bR0PAMDhaWQz008rUo6lW5Dc1gFCYx6YKDBkPcAAFkQQ/96jANIAAAAAElFTkSuQmCC\e\\
+--- snapshot
+cursor 23,6 visible block
+modes alt=0 sync=0 app-cursor=0 app-keypad=0 paste=0 focus=0 mouse=none/x10 kitty=0
+title ""
+history 0
+screen 40x12
+000 |
+001 |
+002 |
+003 |
+004 |
+005 |
+006 |
+007 |
+008 |
+009 |
+010 |
+011 |
+images 1 placements 1
+  0/0 at 23,6 5x2 z=-1 dest=1,0,48,32 src=0,0,48,32 image=48x32 695af670fce38ad8

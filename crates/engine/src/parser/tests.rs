@@ -65,6 +65,10 @@ impl Perform for Log {
         ));
     }
 
+    fn apc_dispatch(&mut self, data: &[u8]) {
+        self.push(format!("apc {:?}", String::from_utf8_lossy(data)));
+    }
+
     fn hook(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: u8) {
         let ignore = if ignore { " ignore" } else { "" };
         self.push(format!(
@@ -248,8 +252,12 @@ fn dcs_strings() {
 }
 
 #[test]
-fn sos_pm_apc_are_ignored() {
-    check(b"\x1b_Gf=24;AAAA\x1b\\x", &["esc \"\" \\", "print \"x\""]);
+fn sos_pm_are_ignored_and_apc_dispatches() {
+    check(
+        b"\x1b_Gf=24;AAAA\x1b\\x",
+        &["apc \"Gf=24;AAAA\"", "esc \"\" \\", "print \"x\""],
+    );
+    check(b"\x1b_G\x07a\x18y", &["exec 0x18", "print \"y\""]);
     check(b"\x1b^pm\x07\x1b\\", &["esc \"\" \\"]);
     check(b"\x1bXsos\x18y", &["exec 0x18", "print \"y\""]);
 }

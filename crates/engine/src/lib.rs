@@ -1,9 +1,11 @@
 //! Headless terminal engine. See ARCHITECTURE.md at the repository root.
 
+mod base64;
 mod cell;
 pub mod config;
 pub mod detect;
 mod grid;
+mod image;
 pub mod input;
 mod intern;
 pub mod parser;
@@ -19,6 +21,7 @@ pub mod width;
 pub use cell::{Cell, CellFlags};
 pub use config::{Config, ConfigError, ConfigWarning};
 pub use grid::{LineSize, RowView, ShellMarks};
+pub use image::{DEFAULT_IMAGE_MEMORY, ImageId, ImagePlacement, ImageView};
 pub use input::{
     InputModes, Key, KeyAction, KeyEvent, Keypad, KittyFlags, ModifierKey, Mods, MouseAction,
     MouseButton, MouseEncoding, MouseEvent, MouseMode, MouseTracker, encode_focus, encode_key,

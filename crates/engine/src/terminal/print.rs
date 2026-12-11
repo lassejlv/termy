@@ -275,6 +275,7 @@ impl Terminal {
             fill_ascii(row.cells_for_write(x, end), bytes, pen);
             self.cursor.x = end as u16;
             self.mark_row(y);
+            self.images_covered(y, x, end);
             self.cluster = Cluster::ascii((end - 1) as u16, y, last as char);
             return;
         }
@@ -304,6 +305,7 @@ impl Terminal {
                 self.cursor.x = (x + n) as u16;
             }
             self.mark_row(y);
+            self.images_covered(y, x, x + n);
             if rest.is_empty() {
                 self.cluster = Cluster::ascii((x + n - 1) as u16, y, last as char);
                 return;
@@ -456,6 +458,7 @@ impl Terminal {
         let end = x0 + written;
         row.clear_orphan_spacer(end);
         self.mark_row(y);
+        self.images_covered(y, x0, end);
         if end > right {
             self.cursor.x = right as u16;
             self.cursor.pending_wrap = self.modes.autowrap;
@@ -556,6 +559,7 @@ impl Terminal {
             cells[x + 1] = Cell::new(0, style, flags.union(CellFlags::WIDE_SPACER));
         }
         self.mark_row(y);
+        self.images_covered(y, x, x + w);
         self.cluster = Cluster::start(x as u16, y, c, props);
         if x + w > right as usize {
             self.cursor.x = right;

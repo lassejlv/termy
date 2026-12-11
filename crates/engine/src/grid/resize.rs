@@ -5,18 +5,26 @@ use super::{Grid, RowMeta, RowView};
 use crate::cell::{Cell, CellFlags};
 
 impl Grid {
-    /// Resizes to `cols` x `rows`, keeping the cursor (`(x, y)` on screen) on its content.
+    /// Resizes to `cols` x `rows`, keeping the cursor (`(x, y)` on screen) and `anchors`
+    /// (absolute line, column) on their content.
     ///
     /// Shrinking the height first drops blank rows below the cursor, then moves
     /// rows from the top into scrollback; growing pulls rows back from scrollback,
     /// then adds blank rows. With `reflow`, soft-wrapped lines are rewrapped to the
     /// new width; otherwise rows are cut or padded. A width change renumbers
     /// lines from the same first line number.
-    pub fn resize(&mut self, cols: u16, rows: u16, cursor: &mut (u16, u16), reflow: bool) {
+    pub fn resize(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        cursor: &mut (u16, u16),
+        reflow: bool,
+        anchors: &mut [(i64, u16)],
+    ) {
         if cols != self.cols {
             let first_line = self.first_line;
             *self = if reflow {
-                self.rewrapped(cols, cursor)
+                self.rewrapped(cols, cursor, anchors)
             } else {
                 self.cut(cols, cursor)
             };
@@ -87,7 +95,7 @@ impl Grid {
     }
 
     /// Copy with soft-wrapped lines rewrapped to `cols`, keeping the current height.
-    fn rewrapped(&self, cols: u16, cursor: &mut (u16, u16)) -> Grid {
+    fn rewrapped(&self, cols: u16, cursor: &mut (u16, u16), anchors: &mut [(i64, u16)]) -> Grid {
         let history = self.history_len();
         let cursor_line = history + cursor.1 as usize;
         let mut end = self.lines.len();
@@ -98,6 +106,12 @@ impl Grid {
         let mut out = Rewrap::new(cols);
         let mut new_cursor = None;
         let mut old_top = 0;
+        // Anchors by old line index, and where they land in the rewrapped lines.
+        let first_line = self.first_line as i64;
+        let mut order: Vec<usize> = (0..anchors.len()).collect();
+        order.sort_by_key(|&i| anchors[i].0);
+        let mut landed: Vec<Option<(i64, usize)>> = vec![None; anchors.len()];
+        let mut next_anchor = order.partition_point(|&i| anchors[i].0 < first_line);
         for index in 0..end {
             let row = self.line(index);
             if index == history {
@@ -114,6 +128,11 @@ impl Grid {
             if at_cursor {
                 count = count.max(cursor.0 as usize + 1);
             }
+            let line_anchors = next_anchor
+                ..next_anchor
+                    + order[next_anchor..]
+                        .partition_point(|&i| anchors[i].0 - first_line <= index as i64);
+            next_anchor = line_anchors.end;
             for x in 0..count {
                 let cell = row.cell(x as u16);
                 let pos = if cell.flags().contains(CellFlags::WRAP_SPACER) {
@@ -123,6 +142,18 @@ impl Grid {
                 };
                 if at_cursor && x == cursor.0 as usize {
                     new_cursor = Some(pos);
+                }
+                for &a in &order[line_anchors.clone()] {
+                    if anchors[a].1 as usize == x {
+                        landed[a] = Some((pos.0 as i64, pos.1));
+                    }
+                }
+            }
+            for &a in &order[line_anchors] {
+                let x = anchors[a].1 as usize;
+                if x >= count {
+                    let (line, col) = out.next_pos();
+                    landed[a] = Some((line as i64, (col + x - count).min(cols as usize - 1)));
                 }
             }
             if !wrapped {
@@ -144,6 +175,24 @@ impl Grid {
         let mut kept = Grid::empty(cols, self.rows, self.max_history);
         for index in first..top + rows {
             kept.push_line(grid.line(index));
+        }
+        let old_cursor_line = (history + cursor.1 as usize) as i64;
+        for (anchor, landed) in anchors.iter_mut().zip(landed) {
+            let old = anchor.0 - first_line;
+            let (index, col) = match landed {
+                Some(at) => at,
+                // Above the oldest line: they keep their distance from it.
+                None if old < 0 => (old, anchor.1 as usize),
+                // Blank lines below the cursor: they keep their distance from it.
+                None => (
+                    cursor_line as i64 + old - old_cursor_line,
+                    anchor.1 as usize,
+                ),
+            };
+            *anchor = (
+                first_line + index - first as i64,
+                col.min(cols as usize - 1) as u16,
+            );
         }
         *cursor = (
             cursor_col.min(cols as usize - 1) as u16,

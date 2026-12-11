@@ -1,0 +1,31 @@
+# kitten icat 0.41.1 of a 48x32 RGBA PNG: transmitted as PNG (f=100) with q=2 and no id, so the image
+# is anonymous, centered with CUF and placed with a 1 pixel cell offset (X=1).
+# Placements, replies and cursor match kitty 0.41.1's own graphics manager on this stream.
+size 40 12
+cell 10 20
+out \r\e[17C\e_Ga=T,q=2,f=100,s=48,v=32,X=1;iVBORw0KGgoAAAANSUhEUgAAADAAAAAgCAYAAABU1PscAAABSklEQVR4nGNk
+out YGj4z8rAwDCIcSM+eRYGDoYhDUY9MNBgwDyQ9aCeWKUYCh8qNDbC2EMzBpDcTJEHtpxvwCmXb4hbjmJAqQf2HW8gqGYi1HOVloTV
+out kgyQ3MzEwAEVIBIfJsLxyKD9eAN2sygBSOaQ5IET+0lzPAw07W8YeA+c3U6e42GgdnvDwHng0voGCm2EgIr1DVT3AP2LUWrYh2QG
+out I0MG/sbcnekNVLARFUzKbBjijTkq2jnqAbLAqAcQYNQDZAEq2kmwItNc2EA92xgYGHoXNpDU9iKEh2ZFhgSIakrobWygimUdGxuo
+out GvokNeaMd1Lmiead1Hc8SR5g4GBgsDhInifqDtLG8WTlAduTDQyHzYn3SOXJBgZWGuYzsjKx00VIY2ynfgNONflQNbR0PAMDhaWQ
+out z008rUo6lW5Dc1gFCYx6YKDBkPcAAFkQQ/96jANIAAAAAElFTkSuQmCC\e\\\n
+--- snapshot
+cursor 22,2 visible block
+modes alt=0 sync=0 app-cursor=0 app-keypad=0 paste=0 focus=0 mouse=none/x10 kitty=0
+title ""
+history 0
+screen 40x12
+000 |
+001 |
+002 |
+003 |
+004 |
+005 |
+006 |
+007 |
+008 |
+009 |
+010 |
+011 |
+images 1 placements 1
+  0/0 at 17,0 5x2 z=0 dest=1,0,48,32 src=0,0,48,32 image=48x32 695af670fce38ad8

@@ -116,6 +116,7 @@ mod sse2 {
     use super::Cell;
 
     /// Widens 16 bytes at a time into cells; returns how many were written.
+    #[inline]
     #[target_feature(enable = "sse2")]
     pub(super) fn fill_ascii(dst: &mut [Cell], src: &[u8], attrs: u64) -> usize {
         let zero = _mm_setzero_si128();

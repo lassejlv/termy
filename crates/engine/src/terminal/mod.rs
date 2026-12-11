@@ -1,7 +1,6 @@
 //! The terminal: applies parsed control functions to the screen model and
 //! exposes what a renderer and the I/O layer need.
 
-mod base64;
 mod charset;
 mod clipboard;
 mod cluster;
@@ -16,6 +15,8 @@ mod edit;
 mod esc;
 mod event;
 mod gc;
+mod graphics;
+mod handler;
 mod iterm;
 mod kitty;
 mod line_size;
@@ -54,11 +55,12 @@ pub use shell::Command;
 pub use status::{BlockedKind, ProgramStatus, StatusRecord, StatusState};
 pub use window::{ColorScheme, FullScreen, Maximize, WindowOp, WindowState};
 
+use crate::base64;
 use crate::cell::{Cell, CellFlags};
 use crate::grid::Grid;
 use crate::input::{InputModes, MouseEncoding, MouseMode};
 use crate::intern::{Fx, Interner};
-use crate::parser::{Params, Parser, Perform};
+use crate::parser::Parser;
 use crate::selection::SelectionState;
 use crate::style::{Color, Style, StyleId};
 use charset::Charsets;
@@ -66,6 +68,7 @@ use cluster::{Cluster, ClusterCache, ClusterText};
 use cursor::{Cursor, PenCell, SavedCursor, resume_wrap};
 use dcs::Dcs;
 use event::Events;
+use handler::Handler;
 use kitty::KittyFlags;
 use memo::ClusterMemo;
 use modes::Modes;
@@ -102,6 +105,9 @@ pub struct TerminalOptions {
     pub clipboard: ClipboardPolicy,
     /// Which risky escape sequences programs may use.
     pub security: SecurityPolicy,
+    /// Most bytes inline images may hold (pixels of every frame, plus a little per image);
+    /// past it images nothing shows go first, then the least recently used.
+    pub image_memory_limit: usize,
 }
 
 impl Default for TerminalOptions {
@@ -117,6 +123,7 @@ impl Default for TerminalOptions {
             link_budget: links::DEFAULT_LINK_BUDGET,
             clipboard: ClipboardPolicy::default(),
             security: SecurityPolicy::default(),
+            image_memory_limit: crate::image::DEFAULT_IMAGE_MEMORY,
         }
     }
 }
@@ -235,6 +242,7 @@ pub struct Terminal {
     double_rows: bool,
     cluster: Cluster,
     dcs: Dcs,
+    graphics: crate::image::Graphics,
     /// Text of the grapheme cluster being joined.
     cluster_text: ClusterText,
     pub(crate) selection: SelectionState,
@@ -301,6 +309,7 @@ impl Terminal {
             double_rows: false,
             cluster: Cluster::default(),
             dcs: Dcs::default(),
+            graphics: crate::image::Graphics::new(opts.image_memory_limit),
             cluster_text: ClusterText::default(),
             selection: SelectionState::new(opts.word_separators),
             clipboard: opts.clipboard,
@@ -335,12 +344,20 @@ impl Terminal {
         if at_prompt {
             self.clear_prompt_for_redraw(cols, &mut active);
         }
+        let mut anchors = [self.graphics.anchors(0), self.graphics.anchors(1)];
         if self.alt_active {
-            self.inactive.resize(cols, rows, &mut saved, true);
-            self.grid.resize(cols, rows, &mut active, false);
+            self.inactive
+                .resize(cols, rows, &mut saved, true, &mut anchors[0]);
+            self.grid
+                .resize(cols, rows, &mut active, false, &mut anchors[1]);
         } else {
-            self.grid.resize(cols, rows, &mut active, true);
-            self.inactive.resize(cols, rows, &mut alt_saved, false);
+            self.grid
+                .resize(cols, rows, &mut active, true, &mut anchors[0]);
+            self.inactive
+                .resize(cols, rows, &mut alt_saved, false, &mut anchors[1]);
+        }
+        for (screen, anchors) in anchors.iter().enumerate() {
+            self.graphics.set_anchors(screen, anchors);
         }
         (self.cursor.x, self.cursor.pending_wrap) =
             resume_wrap(active.0, self.cursor.pending_wrap, cols);
@@ -366,6 +383,7 @@ impl Terminal {
     pub fn set_cell_pixel_size(&mut self, width: u16, height: u16) {
         if self.cell_pixels != (width, height) {
             self.cell_pixels = (width, height);
+            self.graphics.rescale(self.cell_size());
             self.size_changed();
         }
     }
@@ -618,62 +636,5 @@ impl std::fmt::Debug for Terminal {
             .field("rows", &self.rows())
             .field("cursor", &self.cursor())
             .finish_non_exhaustive()
-    }
-}
-
-/// Adapts the terminal to the parser without making `Perform` part of its public API.
-struct Handler<'a>(&'a mut Terminal);
-
-impl Perform for Handler<'_> {
-    #[inline]
-    fn print(&mut self, c: char) {
-        self.0.print(c);
-    }
-
-    #[inline]
-    fn print_ascii(&mut self, bytes: &[u8]) {
-        self.0.print_ascii(bytes);
-    }
-
-    #[inline]
-    fn print_utf8(&mut self, bytes: &[u8]) -> usize {
-        self.0.print_utf8(bytes)
-    }
-
-    fn execute(&mut self, byte: u8) {
-        self.0.finish_cluster();
-        self.0.execute(byte);
-    }
-
-    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: u8) {
-        self.0.finish_cluster();
-        if !ignore {
-            self.0.csi(params, intermediates, action);
-        }
-    }
-
-    fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
-        self.0.finish_cluster();
-        if !ignore {
-            self.0.esc(intermediates, byte);
-        }
-    }
-
-    fn osc_dispatch(&mut self, data: &[u8], bell_terminated: bool) {
-        self.0.finish_cluster();
-        self.0.osc(data, bell_terminated);
-    }
-
-    fn hook(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: u8) {
-        self.0.finish_cluster();
-        self.0.dcs.hook(params, intermediates, ignore, action);
-    }
-
-    fn put(&mut self, byte: u8) {
-        self.0.dcs.put(byte);
-    }
-
-    fn unhook(&mut self) {
-        self.0.dcs_unhook();
     }
 }

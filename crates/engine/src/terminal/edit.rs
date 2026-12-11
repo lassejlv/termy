@@ -13,16 +13,22 @@ impl Terminal {
 
     /// Scrolls the scroll region up by `n`. With `linefeed`, lines leaving a
     /// full-width region at the top of the screen go to scrollback.
+    /// Images in the region scroll with it (IL and DL leave them, as in kitty).
     pub(super) fn scroll_up(&mut self, n: u16, linefeed: bool) {
-        self.scroll_region_up(self.margins.top, n, linefeed);
+        let (top, bottom) = (self.margins.top, self.margins.bottom);
+        let to_history = self.scroll_region_up(top, n, linefeed);
+        self.images_scrolled(top, bottom, -(n.min(bottom - top + 1) as i64), to_history);
     }
 
     pub(super) fn scroll_down(&mut self, n: u16) {
-        self.scroll_region_down(self.margins.top, n);
+        let (top, bottom) = (self.margins.top, self.margins.bottom);
+        self.scroll_region_down(top, n);
+        self.images_scrolled(top, bottom, n.min(bottom - top + 1) as i64, false);
     }
 
-    /// Scrolls rows `top..=bottom margin` within the left/right margins up by `n`.
-    fn scroll_region_up(&mut self, top: u16, n: u16, linefeed: bool) {
+    /// Scrolls rows `top..=bottom margin` within the left/right margins up by `n`; true when
+    /// the lines leaving went to scrollback.
+    fn scroll_region_up(&mut self, top: u16, n: u16, linefeed: bool) -> bool {
         let blank = self.blank();
         let Margins {
             bottom,
@@ -30,11 +36,13 @@ impl Terminal {
             right,
             ..
         } = self.margins;
+        let mut to_history = false;
         if self.full_width() {
             let pushed = self.grid.scroll_up(top, bottom, n, blank, linefeed);
             if pushed > 0 && self.display_offset > 0 {
                 self.display_offset = (self.display_offset + pushed).min(self.grid.history_len());
             }
+            to_history = pushed > 0;
         } else {
             let n = n.min(bottom - top + 1);
             let (l, r) = (left as usize, right as usize + 1);
@@ -51,6 +59,7 @@ impl Terminal {
             }
         }
         self.mark_scrolled(top, bottom, n as i32);
+        to_history
     }
 
     /// Scrolls rows `top..=bottom margin` within the left/right margins down by `n`.
@@ -161,6 +170,7 @@ impl Terminal {
         let x = self.cursor.x as usize;
         let end = (x + n as usize).min(self.line_end(self.cursor.y) as usize + 1);
         self.grid.row_mut(self.cursor.y).erase(x, end, blank);
+        self.images_covered(self.cursor.y, x, end);
         self.mark_row(self.cursor.y);
         self.cursor.pending_wrap = false;
     }
@@ -177,6 +187,7 @@ impl Terminal {
             row.set_wrapped(false);
         }
         self.mark_row(y);
+        self.images_covered(y, start, end);
     }
 
     /// Erases whole rows; a plain erase also drops their shell marks.
@@ -216,8 +227,12 @@ impl Terminal {
                 self.erase_rows(0..y, blank, selective);
                 self.erase_cells(y, 0, x + 1, blank, selective);
             }
-            2 => self.erase_rows(0..self.rows(), blank, selective),
+            2 => {
+                self.images_erased(false);
+                self.erase_rows(0..self.rows(), blank, selective);
+            }
             3 => {
+                self.images_erased(true);
                 let primary = if self.alt_active {
                     &mut self.inactive
                 } else {
@@ -291,6 +306,7 @@ impl Terminal {
             for y in 0..self.rows() {
                 self.grid.row_mut(y).clear(Cell::BLANK);
             }
+            self.graphics.clear_screen(1);
         }
         self.damage.mark_all();
         self.fit_cursor();
