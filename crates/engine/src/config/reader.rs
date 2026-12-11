@@ -287,7 +287,11 @@ impl Reader {
                 });
                 set(&mut self.config.terminal.bidi, bidi, &mut self.warnings);
             }
-            "utf8" => set(&mut self.config.terminal.utf8, boolean(path, v), &mut self.warnings),
+            "utf8" => set(
+                &mut self.config.terminal.utf8,
+                boolean(path, v),
+                &mut self.warnings,
+            ),
             _ => return false,
         }
         true
