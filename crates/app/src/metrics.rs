@@ -31,7 +31,10 @@ impl Metrics {
     /// [`Metrics::measure`] with the font at `size` points instead of the configured size.
     pub fn measure_at(config: &Config, size: f32) -> Metrics {
         let font = &config.font;
-        let base = TextStyle::new(size, 400.0).family(Family::Named(family_list(&font.family)));
+        let base = TextStyle {
+            features: NO_LIGATURES,
+            ..TextStyle::new(size, 400.0).family(Family::Named(family_list(&font.family)))
+        };
         // One advance of a monospace font: the narrow cells of a row are one shaped line, so the
         // cell must be exactly as wide as the font advances.
         const PROBE: &str = "0000000000000000";
@@ -110,6 +113,11 @@ impl Metrics {
         )
     }
 }
+
+/// A terminal draws one glyph per cell: no ligatures or contextual alternates (programming
+/// fonts such as JetBrains Mono and Fira Code turn `->` and `!=` into arrows and signs with
+/// them).
+const NO_LIGATURES: &str = "\"liga\" 0, \"clig\" 0, \"calt\" 0, \"dlig\" 0";
 
 /// The configured family, then the platform's monospace font, as a CSS list. Interned: Rune's
 /// `Family::Named` holds a `&'static str` and the family is fixed for the process.
