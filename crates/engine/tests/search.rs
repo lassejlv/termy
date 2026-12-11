@@ -151,6 +151,12 @@ fn viewport_mapping_and_scrolling_to_a_line() {
     assert_eq!(t.line_viewport_row(0), Some(0));
     t.scroll_to_line(4);
     assert_eq!(t.display_offset(), 0);
+    // Lines far past either end scroll to that end without overflowing.
+    t.scroll_to_line(0);
+    t.scroll_to_line((1 << 63) + 4);
+    assert_eq!(t.display_offset(), 0);
+    t.scroll_to_line(u64::MAX);
+    assert_eq!(t.display_offset(), 0);
 }
 
 /// Every match, stepping with `search` from the previous one.

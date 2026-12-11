@@ -62,9 +62,9 @@ impl Terminal {
         let top = self.viewport_line(0);
         let rows = self.rows() as u64;
         let delta = if line < top {
-            (top - line) as isize
+            isize::try_from(top - line).unwrap_or(isize::MAX)
         } else if line >= top + rows {
-            -((line - (top + rows - 1)) as isize)
+            isize::try_from(line - (top + rows - 1)).map_or(isize::MIN, |d| -d)
         } else {
             0
         };
