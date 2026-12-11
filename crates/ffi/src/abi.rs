@@ -96,10 +96,10 @@ pub(crate) unsafe fn as_mut<'a, T>(p: *mut T) -> Result<&'a mut T, Error> {
     unsafe { p.as_mut() }.ok_or(Error::NULL)
 }
 
-/// `len` elements at `p`; `p` may be null when `len` is 0.
-pub(crate) unsafe fn slice<'a, T>(p: *const T, len: usize) -> Result<&'a [T], Error> {
+/// Whether `len` elements at `p` can be a slice: `p` may be null only when `len` is 0.
+fn check_slice<T>(p: *const T, len: usize) -> Result<bool, Error> {
     if len == 0 {
-        return Ok(&[]);
+        return Ok(false);
     }
     if p.is_null() {
         return Err(Error::NULL);
@@ -107,8 +107,27 @@ pub(crate) unsafe fn slice<'a, T>(p: *const T, len: usize) -> Result<&'a [T], Er
     if len > isize::MAX as usize / size_of::<T>().max(1) {
         return Err(Error::INVALID);
     }
+    Ok(true)
+}
+
+/// `len` elements at `p`; `p` may be null when `len` is 0.
+pub(crate) unsafe fn slice<'a, T>(p: *const T, len: usize) -> Result<&'a [T], Error> {
+    if !check_slice(p, len)? {
+        return Ok(&[]);
+    }
     // SAFETY: the caller guarantees `len` readable elements at `p`.
     Ok(unsafe { std::slice::from_raw_parts(p, len) })
+}
+
+/// `len` writable elements at `p`, borrowed for the call; `p` may be null when `len` is 0.
+pub(crate) unsafe fn slice_mut<'a, T>(p: *mut T, len: usize) -> Result<&'a mut [T], Error> {
+    if !check_slice(p, len)? {
+        return Ok(&mut []);
+    }
+    // SAFETY: the caller guarantees `len` writable elements at `p`, used by nothing else
+    // during the call. The slice comes from `p` itself: one made through a shared slice
+    // could not be written.
+    Ok(unsafe { std::slice::from_raw_parts_mut(p, len) })
 }
 
 pub(crate) unsafe fn utf8<'a>(p: *const c_char, len: usize) -> Result<&'a str, Error> {

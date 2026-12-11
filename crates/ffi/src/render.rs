@@ -7,7 +7,7 @@ use termy_engine::{
     Attrs, Cell, CellFlags, Color, LineSize, Palette, StyleId, Terminal, Underline,
 };
 
-use crate::abi::{Error, TermyResult, as_mut, call, query, slice, write, write_str};
+use crate::abi::{Error, TermyResult, as_mut, call, query, slice_mut, write, write_str};
 use crate::palette::TermyRgb;
 use crate::terminal::{TermyTerminal, terminal};
 
@@ -318,12 +318,6 @@ pub unsafe extern "C" fn termy_terminal_row_runs(
         }
         if fits { Ok(()) } else { Err(Error::TOO_SMALL) }
     })
-}
-
-unsafe fn slice_mut<'a, T>(p: *mut T, len: usize) -> Result<&'a mut [T], Error> {
-    let s = unsafe { slice(p.cast_const(), len) }?;
-    // SAFETY: the caller hands us `len` writable elements at `p`, borrowed for this call.
-    Ok(unsafe { std::slice::from_raw_parts_mut(s.as_ptr().cast_mut(), s.len()) })
 }
 
 #[unsafe(no_mangle)]
