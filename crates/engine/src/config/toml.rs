@@ -90,12 +90,17 @@ impl std::error::Error for ParseError {}
 
 type Result<T> = std::result::Result<T, ParseError>;
 
+/// Deepest nesting of tables and arrays, each part of a dotted key counting as
+/// a level, so that no file can overflow the stack while parsing or dropping it.
+const MAX_DEPTH: usize = 64;
+
 pub fn parse(src: &str) -> Result<Table> {
     let mut p = Parser {
         src,
         i: 0,
         line: 1,
         line_start: 0,
+        depth: 0,
     };
     let mut root = Table::default();
     let mut current: Vec<String> = Vec::new();
@@ -187,6 +192,8 @@ struct Parser<'a> {
     i: usize,
     line: u32,
     line_start: usize,
+    /// Arrays and inline tables open around the current position.
+    depth: usize,
 }
 
 impl Parser<'_> {
@@ -356,6 +363,9 @@ impl Parser<'_> {
                 }
             };
             keys.push((key, pos));
+            if self.depth + keys.len() > MAX_DEPTH {
+                return self.error("nested too deeply");
+            }
             self.skip_ws();
             if !self.eat('.') {
                 return Ok(keys);
@@ -369,8 +379,9 @@ impl Parser<'_> {
         let value = match self.peek() {
             Some('"') => Value::String(self.basic_string()?),
             Some('\'') => Value::String(self.literal_string()?),
-            Some('[') => Value::Array(self.array()?),
-            Some('{') => Value::Table(self.inline_table()?),
+            Some('[' | '{') if self.depth == MAX_DEPTH => return self.error("nested too deeply"),
+            Some('[') => self.nested(|p| p.array().map(Value::Array))?,
+            Some('{') => self.nested(|p| p.inline_table().map(Value::Table))?,
             Some('t') if self.rest().starts_with("true") => {
                 self.i += 4;
                 Value::Boolean(true)
@@ -386,6 +397,14 @@ impl Parser<'_> {
             None => return self.error("expected a value, found end of file"),
         };
         Ok(Item { value, pos })
+    }
+
+    /// Parses an array or inline table one level deeper.
+    fn nested(&mut self, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
+        self.depth += 1;
+        let value = f(self);
+        self.depth -= 1;
+        value
     }
 
     fn basic_string(&mut self) -> Result<String> {

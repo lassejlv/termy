@@ -206,3 +206,27 @@ fn reports_errors_with_line_and_column() {
         assert_eq!((e.pos.line, e.pos.col), (line, col), "{src:?}: {e}");
     }
 }
+
+#[test]
+fn deep_nesting_is_an_error_not_a_stack_overflow() {
+    let deep = 1_000_000;
+    let dotted = vec!["a"; deep].join(".");
+    for src in [
+        format!("a = {}", "[".repeat(deep)),
+        format!("a = {}", "{ b = ".repeat(deep)),
+        format!("a = [{}", "{ b = [".repeat(deep)),
+        format!("{dotted} = 1"),
+        format!("[{dotted}]\nx = 1"),
+        format!("a = {{ {dotted} = 1 }}"),
+    ] {
+        let e = err(&src);
+        assert_eq!(e.message, "nested too deeply", "{}", &src[..20]);
+    }
+    let ok = |levels: usize| {
+        let src = format!("a = {}1{}", "[".repeat(levels), "]".repeat(levels));
+        parse(&src).is_ok()
+    };
+    assert!(ok(MAX_DEPTH) && !ok(MAX_DEPTH + 1));
+    let keys = |n: usize| parse(&format!("{} = 1", vec!["k"; n].join("."))).is_ok();
+    assert!(keys(MAX_DEPTH) && !keys(MAX_DEPTH + 1));
+}
