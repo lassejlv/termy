@@ -44,17 +44,59 @@ pub fn draw(mut shape: Shape, c: char, x: f32, w: f32, h: f32, stroke: f32, colo
         return shape;
     };
     let heavy = (stroke * 2.0).max(stroke + 1.0);
-    let width = |k: u8| match k {
-        0 => 0.0,
-        2 => heavy,
-        _ => stroke,
+    let width = |k: u8| if k == 2 { heavy } else { stroke };
+    // The lines an arm of kind `k` draws across an axis centred on `c`: (start, thickness).
+    let lines = |k: u8, c: f32| -> [(f32, f32); 2] {
+        match k {
+            0 => [(f32::NAN, 0.0); 2],
+            3 => [
+                (lo(c, stroke) - stroke, stroke),
+                (lo(c, stroke) + stroke, stroke),
+            ],
+            _ => [(lo(c, width(k)), width(k)); 2],
+        }
     };
-    // Each arm runs from the cell's edge across the perpendicular line (or its own width when
-    // there is none), so corners and crossings close.
-    let (th, tv) = (width(left).max(width(right)), width(up).max(width(down)));
-    let across = |center: f32, cross: f32, own: f32| {
-        let t = if cross > 0.0 { cross } else { own };
-        (lo(center, t), lo(center, t) + t)
+    // Where a line of an arm, `off` from the axis, meets the arms across it: the near line of
+    // the crossing arm on its own side, else the far line of the one on the other side, else
+    // the centre. `first` arms (left, up) end there; the others start there.
+    let reach = |first: bool, off: f32, same: u8, other: u8, c: f32, t: f32| -> f32 {
+        let (low, high) = (
+            |k| lines(k, c)[0].0,
+            |k: u8| lines(k, c)[1].0 + lines(k, c)[1].1,
+        );
+        let near_first = |k: u8| lines(k, c)[0].0 + lines(k, c)[0].1;
+        let near_second = |k: u8| lines(k, c)[1].0;
+        match (off == 0.0, same, other) {
+            (true, 0, 0) | (false, 0, 0) => {
+                if first {
+                    lo(c, t) + t
+                } else {
+                    lo(c, t)
+                }
+            }
+            (true, a, b) => {
+                let ks = [a, b].into_iter().filter(|&k| k != 0);
+                if first {
+                    ks.map(high).fold(f32::MIN, f32::max)
+                } else {
+                    ks.map(low).fold(f32::MAX, f32::min)
+                }
+            }
+            (false, 0, k) => {
+                if first {
+                    high(k)
+                } else {
+                    low(k)
+                }
+            }
+            (false, k, _) => {
+                if first {
+                    near_first(k)
+                } else {
+                    near_second(k)
+                }
+            }
+        }
     };
     for (k, horizontal, first) in [
         (left, true, true),
@@ -62,19 +104,32 @@ pub fn draw(mut shape: Shape, c: char, x: f32, w: f32, h: f32, stroke: f32, colo
         (up, false, true),
         (down, false, false),
     ] {
-        let t = width(k);
-        if t == 0.0 {
+        if k == 0 {
             continue;
         }
+        let t = width(k);
         let offsets: &[f32] = if k == 3 { &[-stroke, stroke] } else { &[0.0] };
         for &off in offsets {
+            // The crossing arms on this line's side and across from it.
+            let (a, b) = if horizontal {
+                (up, down)
+            } else {
+                (left, right)
+            };
+            let (same, other) = if off < 0.0 {
+                (a, b)
+            } else if off > 0.0 {
+                (b, a)
+            } else {
+                (a, b)
+            };
             if horizontal {
-                let (a, b) = across(cx, tv, t);
-                let (s, e) = if first { (x, b) } else { (a, x + w) };
+                let at = reach(first, off, same, other, cx, t);
+                let (s, e) = if first { (x, at) } else { (at, x + w) };
                 shape = shape.rect([s, lo(cy, t) + off, e - s, t], color);
             } else {
-                let (a, b) = across(cy, th, t);
-                let (s, e) = if first { (0.0, b) } else { (a, h) };
+                let at = reach(first, off, same, other, cy, t);
+                let (s, e) = if first { (0.0, at) } else { (at, h) };
                 shape = shape.rect([lo(cx, t) + off, s, t, e - s], color);
             }
         }

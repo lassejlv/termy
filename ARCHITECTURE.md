@@ -262,4 +262,30 @@ C ABI over the engine, hand-written header `crates/ffi/include/termy.h`. Opaque 
 
 ## `termy` app
 
-Rune desktop app. One window, one terminal surface: glyph grid rendering with a glyph atlas, cursor, selection and copy, paste, scrollback scrolling, resize, config (font, size, padding, theme) loaded at startup. Redraw only on wake or input. Core `rune` with hand-built UI (no rune-kit): the app is a terminal surface, not a forms UI.
+Rune desktop app: one window, one terminal surface. Core `rune` with hand-built UI (no rune-kit): the app is a terminal surface, not a forms UI. Its only dependencies are `termy-engine` and `rune`, pinned to one `dev` commit (`crates/app/Cargo.toml`; Rune's `[patch.crates-io]` table is repeated at the workspace root, as Rune requires) with spellcheck, PDF preview, web video, macOS media and the web JSPI runner turned off.
+
+| Module | Owns |
+| --- | --- |
+| `app` | `Term` state, `AppSpec`/`App` wiring, `poll` (wake → screen), mode 2026 hold, cursor blink, resize, focus, IME, paste, copy |
+| `backend` | `Backend`: `Pending`, `Live(Session)`, or `Local` (a `Terminal` with no child: scenes, tests, the spawn-error message) |
+| `screen` | `Screen`: terminal rows → `rune::GridRow`s, damage, content hashing and row reuse, the caret |
+| `boxdraw` | box drawing (U+2500–257F) and block elements (U+2580–259F) as vector shapes |
+| `colors` | palette, SGR 7 and DECSCNM resolution; sRGB bytes → Rune's linear colour |
+| `metrics` | cell size and decoration geometry from the configured font |
+| `keys` | Rune key events → `input::encode_key`; window shortcuts |
+| `mouse` | selection gestures, mouse reports, middle-click paste, wheel |
+| `selection` | selection in absolute lines; words, lines, text extraction |
+| `view` | the element tree: background, grid, cursor, preedit, IME anchor |
+| `scenes` | canned byte streams for headless renders |
+
+**Rendering.** The screen is one `rune::grid` element, Rune's terminal primitive: per row one shaped line (narrow cells with colour, weight and italic spans), cells pinned to their columns (wide CJK and emoji, grapheme clusters, and glyphs whose advance isn't one cell, found once per character with `rune::text::advance`), background and selection fills, and a vector layer (underline styles, strikethrough, overline, box drawing, blocks). Cell width is the font's exact advance, because the line's glyphs must land on the columns; cell height is the font's natural line height × `font.line_height`, rounded to whole points. The family list is `"<font.family>", ui-monospace`, so a missing font falls back to the platform's monospace font, never a proportional one.
+
+**Damage and reuse.** `poll` locks the terminal once per wake. It drains events (title, OSC 52 writes; clipboard reads are refused) and reads only damaged rows. Each row's resolved content (cells, resolved colours and attributes, wrap flag; selected columns separately) is hashed, and the previous frame's `Rc<GridRow>` with that hash is reused at any row, so a scroll reuses every moved row and Rune keeps its shaping and drawn instances. Then it clears the damage. Nothing allocates per cell: row scratch buffers are reused, and only a row that really changed allocates its `GridRow`.
+
+**Idle.** The session's wake calls Rune's `Waker`; there is no timer. A blinking cursor (window focused, terminal asks for blink) arms `Tx::wake_after` for the next phase and stops blinking 15 s after the last input (GTK's blink timeout), so an idle window draws nothing. Synchronized output (2026) holds the frame until the mode resets or 150 ms pass.
+
+**Input.** `App::on_key_capture` takes every key before Rune's focus navigation, so Tab reaches the shell; `on_key_up_capture` sends releases only when kitty's event-type flag is on. Window shortcuts: copy ⌘C / Ctrl+Shift+C, paste ⌘V / Ctrl+Shift+V / Shift+Insert (bracketed by `encode_paste`), Shift+PageUp/PageDown through history. IME commits are typed, the preedit is drawn at the cursor, and an `ime_cursor` anchor (purpose `Terminal`) places the candidate window. Pointer: drag selects (double-click words, triple-click lines across wrapped rows), a finished selection is offered as the X11/Wayland primary selection, and middle-click pastes it. When the application enables mouse reporting, presses, drags, releases (and motion in 1003) are reported instead, and Shift forces selection. The wheel reports to such applications, sends arrow keys on the alternate screen, and otherwise scrolls history; typing scrolls back to the bottom.
+
+**Selection** lives in absolute lines (0 = oldest scrollback line), so it stays on its text while the view scrolls. It follows lines dropped from a full scrollback while the view is anchored, and clears when output changes a selected line, the screen switches, or the window resizes.
+
+**Lifetime.** The shell (`shell.program`, else the login shell) starts in `AppSpec::setup` at the initial 80×24 grid; the first layout resizes it to the window. When it exits the window closes, as most terminals do by default. If it can't start, the window shows the error. Headless runs never start a shell.

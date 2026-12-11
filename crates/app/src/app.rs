@@ -207,8 +207,12 @@ impl Term {
         self.refresh(View::Bottom, false);
     }
 
-    /// Encodes with `f` into the scratch buffer and sends the result.
+    /// Encodes with `f`, under the terminal's current input modes, into the scratch buffer and
+    /// sends the result.
     pub fn send_with(&mut self, f: impl FnOnce(&InputModes, &mut Vec<u8>)) {
+        if let Some(modes) = self.backend.with_terminal(|t| t.input_modes()) {
+            self.modes = modes;
+        }
         let mut out = std::mem::take(&mut self.out);
         out.clear();
         f(&self.modes, &mut out);
