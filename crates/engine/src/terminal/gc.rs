@@ -3,6 +3,7 @@
 //! never on the print path otherwise.
 
 use super::Terminal;
+use super::print::ClusterCache;
 use crate::cell::CellFlags;
 use crate::intern::Marks;
 
@@ -39,6 +40,7 @@ impl Terminal {
         let min = (cells / 64).max(1024);
         self.styles.sweep(&styles, min);
         self.graphemes.sweep(&graphemes, min);
+        self.cluster_cache = ClusterCache::default();
         self.links.sweep(&links, min);
     }
 }

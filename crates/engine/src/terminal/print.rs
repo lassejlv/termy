@@ -34,6 +34,45 @@ pub(super) struct Cluster {
     emoji: EmojiState,
 }
 
+/// Grapheme ids of recently interned clusters of at most 8 UTF-8 bytes (accented
+/// letters, most emoji sequences), keyed by their zero-padded bytes, so repeated
+/// clusters skip hashing the string. Cleared when ids are collected.
+#[derive(Clone, Debug)]
+pub(super) struct ClusterCache {
+    slots: [(u64, u32); 64],
+}
+
+impl Default for ClusterCache {
+    fn default() -> Self {
+        ClusterCache {
+            slots: [(0, 0); 64],
+        }
+    }
+}
+
+impl ClusterCache {
+    /// Clusters never contain NUL, so zero padding keeps keys distinct.
+    fn key(cluster: &str) -> Option<u64> {
+        let bytes = cluster.as_bytes();
+        let mut word = [0u8; 8];
+        word.get_mut(..bytes.len())?.copy_from_slice(bytes);
+        Some(u64::from_le_bytes(word))
+    }
+
+    fn slot(key: u64) -> usize {
+        (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize
+    }
+
+    fn get(&self, key: u64) -> Option<u32> {
+        let (k, id) = self.slots[Self::slot(key)];
+        (k == key).then_some(id)
+    }
+
+    fn put(&mut self, key: u64, id: u32) {
+        self.slots[Self::slot(key)] = (key, id);
+    }
+}
+
 /// Progress through `ExtPict Extend* ZWJ` (UAX #29 rule GB11).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum EmojiState {
@@ -204,7 +243,12 @@ impl Terminal {
             let mut x = 0;
             let mut ri_open = false;
             for &c in chars {
-                let props = width::props(c as u32);
+                // Printable ASCII is one cell wide and starts a cluster: skip the table.
+                let props = if c < '\u{7f}' {
+                    Props::ASCII
+                } else {
+                    width::props(c as u32)
+                };
                 let w = props.width() as usize;
                 let ri = props.is_regional_indicator();
                 if props.joins() || x + w > limit || (ri && ri_open) {
@@ -403,15 +447,26 @@ impl Terminal {
         self.cluster.active = false;
     }
 
+    /// Grapheme id of the cluster in `scratch`.
     fn intern_grapheme(&mut self) -> u32 {
-        if let Some(id) = self.graphemes.lookup(self.scratch.as_str()) {
+        let small = ClusterCache::key(&self.scratch);
+        if let Some(id) = small.and_then(|key| self.cluster_cache.get(key)) {
             return id;
         }
-        if self.graphemes.wants_collect() {
-            self.collect_garbage();
+        let id = match self.graphemes.lookup(self.scratch.as_str()) {
+            Some(id) => id,
+            None => {
+                if self.graphemes.wants_collect() {
+                    self.collect_garbage();
+                }
+                let s = self.scratch.clone();
+                self.graphemes.insert(s).unwrap_or(0)
+            }
+        };
+        if let Some(key) = small {
+            self.cluster_cache.put(key, id);
         }
-        let s = self.scratch.clone();
-        self.graphemes.insert(s).unwrap_or(0)
+        id
     }
 
     /// Makes the narrow cluster at `x` on the cursor row two cells wide, if it fits.

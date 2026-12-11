@@ -32,6 +32,9 @@ pub(crate) enum ClusterClass {
 pub(crate) struct Props(u8);
 
 impl Props {
+    /// Width and class of printable ASCII (the emoji-variation bit of `#*0-9` aside).
+    pub const ASCII: Props = Props(1);
+
     #[inline]
     pub fn width(self) -> u8 {
         self.0 & 0b11
@@ -138,5 +141,14 @@ mod tests {
             assert!(!props(cp).joins(), "U+{cp:04X}");
         }
         assert!(props(0x1f1e9).is_regional_indicator());
+        for cp in 0x20..0x7f {
+            let p = props(cp);
+            assert_eq!(
+                (p.width(), p.class(), p.joins()),
+                (1, ClusterClass::Other, false),
+                "{cp:#x}"
+            );
+            assert_eq!(Props::ASCII.0, p.0 & !0b10_0000);
+        }
     }
 }

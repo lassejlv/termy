@@ -37,7 +37,7 @@ use cursor::{Cursor, SavedCursor};
 use dcs::Dcs;
 use kitty::KittyFlags;
 use modes::Modes;
-use print::Cluster;
+use print::{Cluster, ClusterCache};
 use tabs::TabStops;
 
 /// Most style ids a terminal hands out; ids are 16 bits in a cell.
@@ -144,6 +144,7 @@ pub struct Terminal {
     charsets: Charsets,
     styles: Interner<StyleKey>,
     graphemes: Interner<String>,
+    cluster_cache: ClusterCache,
     links: Interner<Hyperlink>,
     palette: Palette,
     default_palette: Palette,
@@ -184,6 +185,7 @@ impl Terminal {
             charsets: Charsets::default(),
             styles: Interner::new(&[StyleKey::default()], MAX_STYLES),
             graphemes: Interner::new(&[], MAX_SIDE_ENTRIES),
+            cluster_cache: ClusterCache::default(),
             links: Interner::new(&[Hyperlink::default()], MAX_SIDE_ENTRIES),
             default_palette: opts.palette.clone(),
             palette: opts.palette,
