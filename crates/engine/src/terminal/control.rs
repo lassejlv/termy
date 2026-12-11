@@ -34,6 +34,7 @@ impl Terminal {
         } else {
             0
         };
+        self.fit_cursor();
     }
 
     /// IND / LF: down one row, scrolling at the bottom margin.
@@ -45,6 +46,7 @@ impl Terminal {
             }
         } else if y + 1 < self.rows() {
             self.cursor.y += 1;
+            self.fit_cursor();
         }
     }
 
@@ -57,6 +59,7 @@ impl Terminal {
             }
         } else if y > 0 {
             self.cursor.y -= 1;
+            self.fit_cursor();
         }
     }
 
@@ -87,6 +90,7 @@ impl Terminal {
         };
         self.cursor.y = self.cursor.y.saturating_sub(n).max(top);
         self.cursor.pending_wrap = false;
+        self.fit_cursor();
     }
 
     pub(super) fn cursor_down(&mut self, n: u16) {
@@ -97,6 +101,7 @@ impl Terminal {
         };
         self.cursor.y = self.cursor.y.saturating_add(n).min(bottom);
         self.cursor.pending_wrap = false;
+        self.fit_cursor();
     }
 
     pub(super) fn cursor_forward(&mut self, n: u16) {
@@ -130,6 +135,7 @@ impl Terminal {
         self.cursor.y = top.saturating_add(row).min(bottom);
         self.cursor.x = left.saturating_add(col).min(right);
         self.cursor.pending_wrap = false;
+        self.fit_cursor();
     }
 
     pub(super) fn goto_row(&mut self, row: u16) {
@@ -173,5 +179,6 @@ impl Terminal {
         self.cursor.pen = saved.pen;
         self.modes.origin = saved.origin;
         self.charsets = saved.charsets;
+        self.fit_cursor();
     }
 }

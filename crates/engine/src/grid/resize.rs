@@ -79,7 +79,7 @@ impl Grid {
                 *last = Cell::new(0, last.style(), CellFlags::EMPTY);
             }
             dst.set_wrapped(row.wrapped());
-            dst.copy_marks(row.meta());
+            dst.copy_attrs(row.meta());
             out.lines.push_back(slot);
         }
         cursor.0 = cursor.0.min(cols - 1);
@@ -103,7 +103,7 @@ impl Grid {
             if index == history {
                 old_top = out.next_line();
             }
-            out.carry_marks(row.meta());
+            out.carry_attrs(row.meta());
             let wrapped = row.wrapped() && index + 1 < end;
             let mut count = if wrapped {
                 self.cols as usize
@@ -168,8 +168,8 @@ struct Rewrap {
     col: usize,
     /// A line is open and accepts more cells.
     open: bool,
-    /// Shell marks of an old row for the line its first cell starts.
-    marks: Option<RowMeta>,
+    /// Shell marks and line size of an old row for the line its first cell starts.
+    attrs: Option<RowMeta>,
 }
 
 impl Rewrap {
@@ -178,7 +178,7 @@ impl Rewrap {
             grid: Grid::empty(cols, 0, usize::MAX),
             col: 0,
             open: false,
-            marks: None,
+            attrs: None,
         }
     }
 
@@ -191,20 +191,21 @@ impl Rewrap {
         self.grid.lines.push_back(slot);
         self.col = 0;
         self.open = true;
-        if let Some(meta) = self.marks.take() {
-            self.current().copy_marks(meta);
+        if let Some(meta) = self.attrs.take() {
+            self.current().copy_attrs(meta);
         }
     }
 
-    /// Puts the shell marks of an old row on the line where its first cell lands.
-    fn carry_marks(&mut self, meta: RowMeta) {
-        if !meta.has_marks() {
+    /// Puts the shell marks and line size of an old row on the line where its
+    /// first cell lands.
+    fn carry_attrs(&mut self, meta: RowMeta) {
+        if !meta.has_attrs() {
             return;
         }
         if self.open && self.col < self.cols() {
-            self.current().copy_marks(meta);
+            self.current().copy_attrs(meta);
         } else {
-            self.marks = Some(meta);
+            self.attrs = Some(meta);
         }
     }
 

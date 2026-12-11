@@ -15,7 +15,7 @@ pub mod width;
 
 pub use cell::{Cell, CellFlags};
 pub use config::{Config, ConfigError, ConfigWarning};
-pub use grid::{RowView, ShellMarks};
+pub use grid::{LineSize, RowView, ShellMarks};
 pub use input::{
     InputModes, Key, KeyAction, KeyEvent, Keypad, KittyFlags, ModifierKey, Mods, MouseAction,
     MouseButton, MouseEncoding, MouseEvent, MouseMode, encode_focus, encode_key, encode_mouse,

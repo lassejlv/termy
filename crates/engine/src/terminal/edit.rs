@@ -3,6 +3,7 @@
 use super::{Margins, Terminal};
 use crate::cell::Cell;
 use crate::cell::CellFlags;
+use crate::grid::LineSize;
 use crate::style::StyleId;
 
 impl Terminal {
@@ -111,6 +112,7 @@ impl Terminal {
         if self.in_margins() {
             self.scroll_region_down(self.cursor.y, n);
             self.cursor.x = self.margins.left;
+            self.fit_cursor();
         }
         self.cursor.pending_wrap = false;
     }
@@ -120,6 +122,7 @@ impl Terminal {
         if self.in_margins() {
             self.scroll_region_up(self.cursor.y, n, false);
             self.cursor.x = self.margins.left;
+            self.fit_cursor();
         }
         self.cursor.pending_wrap = false;
     }
@@ -129,7 +132,7 @@ impl Terminal {
         let x = self.cursor.x;
         if x >= self.margins.left && x <= self.margins.right {
             let blank = self.blank();
-            let end = self.margins.right as usize + 1;
+            let end = self.margins.right.min(self.line_end(self.cursor.y)) as usize + 1;
             self.grid
                 .row_mut(self.cursor.y)
                 .insert_blanks(x as usize, n as usize, end, blank);
@@ -143,7 +146,7 @@ impl Terminal {
         let x = self.cursor.x;
         if x >= self.margins.left && x <= self.margins.right {
             let blank = self.blank();
-            let end = self.margins.right as usize + 1;
+            let end = self.margins.right.min(self.line_end(self.cursor.y)) as usize + 1;
             self.grid
                 .row_mut(self.cursor.y)
                 .delete_cells(x as usize, n as usize, end, blank);
@@ -156,7 +159,7 @@ impl Terminal {
     pub(super) fn erase_chars(&mut self, n: u16) {
         let blank = self.blank();
         let x = self.cursor.x as usize;
-        let end = (x + n as usize).min(self.cols() as usize);
+        let end = (x + n as usize).min(self.line_end(self.cursor.y) as usize + 1);
         self.grid.row_mut(self.cursor.y).erase(x, end, blank);
         self.mark_row(self.cursor.y);
         self.cursor.pending_wrap = false;
@@ -182,7 +185,7 @@ impl Terminal {
         for y in rows {
             self.erase_cells(y, 0, cols, blank, selective);
             if !selective {
-                self.grid.row_mut(y).clear_marks();
+                self.grid.row_mut(y).clear_attrs();
             }
         }
     }
@@ -231,7 +234,8 @@ impl Terminal {
         self.cursor.pending_wrap = false;
     }
 
-    /// DECALN: fills the screen with `E`, resets margins and homes the cursor.
+    /// DECALN: fills the screen with single-width rows of `E`, resets margins and
+    /// homes the cursor.
     pub(super) fn screen_alignment(&mut self) {
         let cols = self.cols() as usize;
         let e = Cell::new('E' as u32, StyleId::DEFAULT, CellFlags::EMPTY);
@@ -239,6 +243,7 @@ impl Terminal {
             let mut row = self.grid.row_mut(y);
             row.cells_mut(cols).fill(e);
             row.set_wrapped(false);
+            row.set_line_size(LineSize::Single);
         }
         self.margins = Margins::full(self.cols(), self.rows());
         self.cursor.x = 0;
@@ -260,6 +265,7 @@ impl Terminal {
             }
         }
         self.damage.mark_all();
+        self.fit_cursor();
     }
 
     pub(super) fn exit_alt_screen(&mut self) {
@@ -267,6 +273,7 @@ impl Terminal {
             std::mem::swap(&mut self.grid, &mut self.inactive);
             self.alt_active = false;
             self.damage.mark_all();
+            self.fit_cursor();
         }
     }
 }

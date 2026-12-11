@@ -27,6 +27,8 @@ pub(super) struct Modes {
     pub app_keypad: bool,
     /// DECLRMM (69).
     pub left_right_margins: bool,
+    /// Programs may resize the screen (40, xterm's "allow 80/132 columns").
+    pub allow_resize: bool,
     pub mouse_tracking: MouseTracking,
     pub mouse_format: MouseFormat,
     /// 1004.
@@ -53,6 +55,7 @@ impl Default for Modes {
             cursor_visible: true,
             app_keypad: false,
             left_right_margins: false,
+            allow_resize: false,
             mouse_tracking: 0,
             mouse_format: 0,
             focus_events: false,
@@ -102,13 +105,7 @@ impl Terminal {
         match mode {
             1 => self.modes.app_cursor = on,
             2 => self.modes.vt52 = !on,
-            // DECCOLM: the width belongs to the window, but the screen is cleared,
-            // margins reset and the cursor homed as on a VT100.
-            3 => {
-                self.margins = Margins::full(self.cols(), self.rows());
-                self.erase_display(2, false);
-                self.goto(0, 0);
-            }
+            3 => self.set_column_mode(on),
             5 => {
                 if self.modes.reverse_video != on {
                     self.modes.reverse_video = on;
@@ -122,6 +119,7 @@ impl Terminal {
             7 => self.modes.autowrap = on,
             12 => self.cursor_blink = on,
             25 => self.modes.cursor_visible = on,
+            40 => self.modes.allow_resize = on,
             9 | 1000 | 1002 | 1003 => self.modes.mouse_tracking = if on { mode } else { 0 },
             1006 | 1015 => self.modes.mouse_format = if on { mode } else { 0 },
             1004 => self.modes.focus_events = on,
@@ -185,12 +183,13 @@ impl Terminal {
         let value = match mode {
             1 => state(m.app_cursor),
             2 => state(!m.vt52),
-            3 => PERMANENTLY_RESET,
+            3 => state(self.cols() == 132),
             5 => state(m.reverse_video),
             6 => state(m.origin),
             7 => state(m.autowrap),
             12 => state(self.cursor_blink),
             25 => state(m.cursor_visible),
+            40 => state(m.allow_resize),
             9 | 1000 | 1002 | 1003 => state(m.mouse_tracking == mode),
             1006 | 1015 => state(m.mouse_format == mode),
             1004 => state(m.focus_events),

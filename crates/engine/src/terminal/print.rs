@@ -233,10 +233,15 @@ impl Terminal {
     /// Right edge for printing at the cursor: the right margin when inside it.
     #[inline]
     pub(super) fn right_edge(&self) -> u16 {
-        if self.cursor.x <= self.margins.right {
+        let edge = if self.cursor.x <= self.margins.right {
             self.margins.right
         } else {
             self.cols() - 1
+        };
+        if self.double_rows {
+            edge.min(self.line_end(self.cursor.y))
+        } else {
+            edge
         }
     }
 
@@ -514,6 +519,7 @@ impl Terminal {
         }
         self.index();
         self.cursor.x = self.margins.left;
+        self.fit_cursor();
     }
 
     fn put_char(&mut self, c: char, props: Props) {

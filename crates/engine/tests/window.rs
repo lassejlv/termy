@@ -1,0 +1,114 @@
+//! Programs resizing the screen: DECCOLM, DECSCPP and XTWINOPS 8, allowed by
+//! DEC private mode 40.
+
+mod common;
+
+use common::*;
+use termy_engine::{Event, Terminal};
+
+fn events(t: &mut Terminal) -> Vec<Event> {
+    t.drain_events().collect()
+}
+
+fn size(t: &Terminal) -> (u16, u16) {
+    (t.cols(), t.rows())
+}
+
+#[test]
+fn deccolm_clears_and_homes_without_resizing_by_default() {
+    let mut t = run(80, 5, "abc\x1b[3;4r\x1b[4;5H\x1b[?3h");
+    assert_eq!(size(&t), (80, 5));
+    assert_eq!(t.text(), "");
+    assert_eq!(pos(&t), (0, 0));
+    assert!(events(&mut t).is_empty());
+    // Margins are reset: a linefeed at row 4 scrolls the whole screen.
+    t.feed(b"\x1b[5;1Hx\n");
+    assert_eq!(t.text(), "\n\n\nx");
+    t.feed(b"\x1b[?3$p");
+    assert_eq!(reply(&mut t), "\x1b[?3;2$y");
+}
+
+#[test]
+fn deccolm_resizes_when_mode_40_allows() {
+    let mut t = run(80, 5, "\x1b[?40$p\x1b[?40h\x1b[?40$p");
+    assert_eq!(reply(&mut t), "\x1b[?40;2$y\x1b[?40;1$y");
+    t.feed(b"abc\x1b[?3h\x1b[1;130Hx");
+    assert_eq!(size(&t), (132, 5));
+    assert_eq!(
+        events(&mut t),
+        [Event::ResizeRequest { cols: 132, rows: 5 }]
+    );
+    // The output after the request lands at the new width, on a cleared screen.
+    assert_eq!(t.text(), format!("{}x", " ".repeat(129)));
+    t.feed(b"\x1b[?3$p");
+    assert_eq!(reply(&mut t), "\x1b[?3;1$y");
+    t.feed(b"\x1b[?3l");
+    assert_eq!(size(&t), (80, 5));
+    assert_eq!(events(&mut t), [Event::ResizeRequest { cols: 80, rows: 5 }]);
+    assert_eq!(t.text(), "");
+    // Already 80 columns: cleared again, but nothing to resize.
+    t.feed(b"y\x1b[?3l");
+    assert!(events(&mut t).is_empty());
+    assert_eq!(t.text(), "");
+}
+
+#[test]
+fn decscpp_selects_80_or_132_columns() {
+    let mut t = run(100, 4, "\x1b[132$|");
+    assert_eq!(size(&t), (100, 4), "not without mode 40");
+    t.feed(b"ab\x1b[?40h\x1b[132$|");
+    assert_eq!(size(&t), (132, 4));
+    assert_eq!(t.text(), "ab", "DECSCPP does not clear");
+    t.feed(b"\x1b[100$|");
+    assert_eq!(size(&t), (132, 4), "only 80 and 132");
+    t.feed(b"\x1b[$|");
+    assert_eq!(size(&t), (80, 4));
+    assert_eq!(
+        events(&mut t),
+        [
+            Event::ResizeRequest { cols: 132, rows: 4 },
+            Event::ResizeRequest { cols: 80, rows: 4 }
+        ]
+    );
+}
+
+#[test]
+fn xtwinops_8_resizes_the_text_area() {
+    let mut t = run(80, 24, "\x1b[8;30;100t");
+    assert_eq!(size(&t), (80, 24), "not without mode 40");
+    t.feed(b"\x1b[?40h\x1b[8;30;100t");
+    assert_eq!(size(&t), (100, 30));
+    // Omitted or zero dimensions keep their size; huge ones are capped.
+    t.feed(b"\x1b[8;;120t");
+    assert_eq!(size(&t), (120, 30));
+    t.feed(b"\x1b[8;0;0t\x1b[8t");
+    assert_eq!(size(&t), (120, 30));
+    t.feed(b"\x1b[8;65535;65535t");
+    assert_eq!(size(&t), (1000, 1000));
+    assert_eq!(
+        events(&mut t),
+        [
+            Event::ResizeRequest {
+                cols: 100,
+                rows: 30
+            },
+            Event::ResizeRequest {
+                cols: 120,
+                rows: 30
+            },
+            Event::ResizeRequest {
+                cols: 1000,
+                rows: 1000
+            }
+        ]
+    );
+    t.feed(b"\x1b[18t");
+    assert_eq!(reply(&mut t), "\x1b[8;1000;1000t");
+}
+
+#[test]
+fn reset_forgets_mode_40() {
+    let mut t = run(80, 4, "\x1b[?40h\x1bc\x1b[?3h");
+    assert_eq!(size(&t), (80, 4));
+    assert!(events(&mut t).is_empty());
+}

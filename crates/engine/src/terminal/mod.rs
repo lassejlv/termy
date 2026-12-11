@@ -14,6 +14,7 @@ mod esc;
 mod event;
 mod gc;
 mod kitty;
+mod line_size;
 mod lines;
 mod memo;
 mod modes;
@@ -23,6 +24,7 @@ mod print;
 mod sgr;
 mod shell;
 mod tabs;
+mod window;
 
 pub use cursor::{CursorShape, CursorState};
 pub use damage::{Damage, Scroll};
@@ -171,6 +173,9 @@ pub struct Terminal {
     events: Vec<Event>,
     damage: Damage,
     display_offset: usize,
+    /// A row was made double width or height; until then printing and cursor
+    /// movement skip looking at line sizes.
+    double_rows: bool,
     cluster: Cluster,
     dcs: Dcs,
     /// Text of the grapheme cluster being joined.
@@ -212,6 +217,7 @@ impl Terminal {
             events: Vec::new(),
             damage: Damage::new(rows),
             display_offset: 0,
+            double_rows: false,
             cluster: Cluster::default(),
             dcs: Dcs::default(),
             cluster_text: ClusterText::default(),
@@ -258,6 +264,7 @@ impl Terminal {
         self.damage.resize(rows);
         self.display_offset = self.display_offset.min(self.grid.history_len());
         self.cluster = Cluster::default();
+        self.fit_cursor();
     }
 
     /// The size of one cell in pixels, for XTWINOPS 14 and 16 replies.

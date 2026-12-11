@@ -24,6 +24,7 @@ fn row(t: *const TermyTerminal, y: u16) -> Vec<TermyCell> {
         len: 0,
         cols: 0,
         wrapped: false,
+        line_size: TERMY_LINE_SINGLE,
     };
     assert_eq!(unsafe { termy_terminal_row(t, y, &mut r) }, TERMY_OK);
     assert!(r.len <= r.cols);
@@ -250,6 +251,7 @@ fn rows_expose_packed_cells_and_resolved_styles() {
         len: 0,
         cols: 0,
         wrapped: false,
+        line_size: TERMY_LINE_SINGLE,
     };
     assert_eq!(
         unsafe { termy_terminal_row(t, 3, &mut r) },
@@ -267,6 +269,7 @@ fn wrapped_rows_and_hyperlinks() {
         len: 0,
         cols: 0,
         wrapped: false,
+        line_size: TERMY_LINE_SINGLE,
     };
     unsafe {
         assert_eq!(termy_terminal_row(t, 0, &mut r), TERMY_OK);
@@ -373,6 +376,8 @@ fn cursor_title_events_and_replies() {
         let mut ev = TermyEvent {
             kind: 0,
             selection: 0,
+            cols: 0,
+            rows: 0,
             data: null(),
             len: 0,
         };
@@ -503,6 +508,38 @@ fn palette_round_trips_and_resets_to_the_set_palette() {
         feed(t, b"\x1b[31mx");
         let r = row(t, 0);
         assert_eq!(style(t, r[0].style).fg.rgb, TermyRgb { r: 1, g: 1, b: 1 });
+        termy_terminal_free(t);
+    }
+}
+
+#[test]
+fn resize_requests_and_line_sizes() {
+    let t = new(80, 3);
+    feed(t, b"\x1b[?40h\x1b[?3h\x1b#6ab");
+    let mut ev = TermyEvent {
+        kind: 0,
+        selection: 0,
+        cols: 0,
+        rows: 0,
+        data: null(),
+        len: 0,
+    };
+    let mut r = TermyRow {
+        cells: null(),
+        len: 0,
+        cols: 0,
+        wrapped: false,
+        line_size: TERMY_LINE_SINGLE,
+    };
+    unsafe {
+        assert!(termy_terminal_next_event(t, &mut ev));
+        assert_eq!(
+            (ev.kind, ev.cols, ev.rows, ev.len),
+            (TERMY_EVENT_RESIZE_REQUEST, 132, 3, 0)
+        );
+        assert!(!termy_terminal_next_event(t, &mut ev));
+        assert_eq!(termy_terminal_row(t, 0, &mut r), TERMY_OK);
+        assert_eq!((r.cols, r.line_size), (132, TERMY_LINE_DOUBLE_WIDTH));
         termy_terminal_free(t);
     }
 }

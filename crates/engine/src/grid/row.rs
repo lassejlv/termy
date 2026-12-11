@@ -12,11 +12,32 @@ pub(crate) struct RowMeta {
     pub flags: u8,
     /// Exit status recorded with [`ShellMarks::DONE`] (with `HAS_EXIT`).
     pub exit: u8,
+    pub size: LineSize,
 }
 
 impl RowMeta {
-    pub fn has_marks(self) -> bool {
-        self.flags & MARK_BITS != 0
+    /// Has shell marks or a line size, which [`RowMut::copy_attrs`] copies.
+    pub fn has_attrs(self) -> bool {
+        self.flags & MARK_BITS != 0 || self.size != LineSize::Single
+    }
+}
+
+/// How a row is drawn: VT100 double-width and double-height lines (DECDWL,
+/// DECDHL). A double row holds `cols / 2` columns, which renderers draw two
+/// cells wide (and, for double height, two rows tall: this row shows the top
+/// or the bottom half).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LineSize {
+    #[default]
+    Single,
+    DoubleWidth,
+    DoubleHeightTop,
+    DoubleHeightBottom,
+}
+
+impl LineSize {
+    pub fn is_double(self) -> bool {
+        self != LineSize::Single
     }
 }
 
@@ -24,7 +45,7 @@ impl RowMeta {
 const WRAPPED: u8 = 1;
 /// `RowMeta::exit` holds an exit status.
 const HAS_EXIT: u8 = 1 << 6;
-/// The bits [`RowMut::copy_marks`] copies.
+/// The bits [`RowMut::copy_attrs`] copies.
 const MARK_BITS: u8 = ShellMarks::ALL | HAS_EXIT;
 
 /// Shell integration marks on a row (OSC 133), set where the cursor was.
@@ -104,6 +125,11 @@ impl<'a> RowView<'a> {
         (self.meta.flags & HAS_EXIT != 0).then_some(self.meta.exit)
     }
 
+    /// DECDWL/DECDHL: double rows use only their first `cols / 2` cells.
+    pub fn line_size(&self) -> LineSize {
+        self.meta.size
+    }
+
     pub(crate) fn meta(&self) -> RowMeta {
         self.meta
     }
@@ -145,14 +171,21 @@ impl<'a> RowMut<'a> {
         }
     }
 
-    /// Copies the shell integration marks and exit status of `meta`.
-    pub fn copy_marks(&mut self, meta: RowMeta) {
+    /// Copies the shell integration marks, exit status and line size of `meta`.
+    pub fn copy_attrs(&mut self, meta: RowMeta) {
         self.meta.flags = self.meta.flags & !MARK_BITS | meta.flags & MARK_BITS;
         self.meta.exit = meta.exit;
+        self.meta.size = meta.size;
     }
 
-    pub fn clear_marks(&mut self) {
+    /// Clears the shell marks and makes the row single width.
+    pub fn clear_attrs(&mut self) {
         self.meta.flags &= !MARK_BITS;
+        self.meta.size = LineSize::Single;
+    }
+
+    pub fn set_line_size(&mut self, size: LineSize) {
+        self.meta.size = size;
     }
 
     /// Cells `..end`, materializing blanks past the initialized length.
@@ -206,9 +239,10 @@ impl<'a> RowMut<'a> {
         }
     }
 
-    /// Blanks the whole row and clears its wrap flag and marks.
+    /// Blanks the whole row and clears its wrap flag, marks and line size.
     pub fn clear(&mut self, blank: Cell) {
         self.meta.flags = 0;
+        self.meta.size = LineSize::Single;
         if blank == Cell::BLANK {
             self.meta.len = 0;
         } else {

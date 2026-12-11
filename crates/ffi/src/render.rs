@@ -3,7 +3,9 @@
 
 use std::ffi::c_char;
 
-use termy_engine::{Attrs, Cell, CellFlags, Color, Palette, StyleId, Terminal, Underline};
+use termy_engine::{
+    Attrs, Cell, CellFlags, Color, LineSize, Palette, StyleId, Terminal, Underline,
+};
 
 use crate::abi::{Error, TermyResult, as_mut, call, query, slice, write, write_str};
 use crate::palette::TermyRgb;
@@ -15,6 +17,12 @@ pub const TERMY_CELL_WRAP_SPACER: u16 = CellFlags::WRAP_SPACER.0;
 pub const TERMY_CELL_GRAPHEME: u16 = CellFlags::GRAPHEME.0;
 pub const TERMY_CELL_HYPERLINK: u16 = CellFlags::HYPERLINK.0;
 pub const TERMY_CELL_PROTECTED: u16 = CellFlags::PROTECTED.0;
+
+pub type TermyLineSize = u8;
+pub const TERMY_LINE_SINGLE: TermyLineSize = 0;
+pub const TERMY_LINE_DOUBLE_WIDTH: TermyLineSize = 1;
+pub const TERMY_LINE_DOUBLE_HEIGHT_TOP: TermyLineSize = 2;
+pub const TERMY_LINE_DOUBLE_HEIGHT_BOTTOM: TermyLineSize = 3;
 
 pub const TERMY_ATTR_BOLD: u16 = Attrs::BOLD.bits();
 pub const TERMY_ATTR_FAINT: u16 = Attrs::FAINT.bits();
@@ -66,6 +74,7 @@ pub struct TermyRow {
     pub len: u16,
     pub cols: u16,
     pub wrapped: bool,
+    pub line_size: TermyLineSize,
 }
 
 #[repr(C)]
@@ -120,6 +129,12 @@ pub unsafe extern "C" fn termy_terminal_row(
             len: cells.len() as u16,
             cols: row.cols(),
             wrapped: row.wrapped(),
+            line_size: match row.line_size() {
+                LineSize::Single => TERMY_LINE_SINGLE,
+                LineSize::DoubleWidth => TERMY_LINE_DOUBLE_WIDTH,
+                LineSize::DoubleHeightTop => TERMY_LINE_DOUBLE_HEIGHT_TOP,
+                LineSize::DoubleHeightBottom => TERMY_LINE_DOUBLE_HEIGHT_BOTTOM,
+            },
         };
         unsafe { write(out, out_row) }
     })

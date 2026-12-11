@@ -2,6 +2,7 @@
 
 use super::charset::Charset;
 use super::{Terminal, TerminalOptions};
+use crate::grid::LineSize;
 
 impl Terminal {
     pub(super) fn esc(&mut self, intermediates: &[u8], byte: u8) {
@@ -29,6 +30,10 @@ impl Terminal {
             ([], b'O') => self.charsets.single_shift(3),
             ([], b'n') => self.charsets.invoke(2),
             ([], b'o') => self.charsets.invoke(3),
+            ([b'#'], b'3') => self.set_line_size(LineSize::DoubleHeightTop),
+            ([b'#'], b'4') => self.set_line_size(LineSize::DoubleHeightBottom),
+            ([b'#'], b'5') => self.set_line_size(LineSize::Single),
+            ([b'#'], b'6') => self.set_line_size(LineSize::DoubleWidth),
             ([b'#'], b'8') => self.screen_alignment(),
             ([g @ (b'(' | b')' | b'*' | b'+')], set) => {
                 self.charsets
@@ -78,6 +83,7 @@ impl Terminal {
                     self.cursor.x = value;
                 }
                 self.cursor.pending_wrap = false;
+                self.fit_cursor();
             }
             None => {}
         }

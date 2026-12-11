@@ -24,6 +24,7 @@ pub const TERMY_EVENT_CLIPBOARD_STORE: TermyEventKind = 3;
 pub const TERMY_EVENT_CLIPBOARD_LOAD: TermyEventKind = 4;
 pub const TERMY_EVENT_CWD: TermyEventKind = 5;
 pub const TERMY_EVENT_NOTIFICATION: TermyEventKind = 6;
+pub const TERMY_EVENT_RESIZE_REQUEST: TermyEventKind = 7;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -40,6 +41,8 @@ pub struct TermyCursor {
 pub struct TermyEvent {
     pub kind: TermyEventKind,
     pub selection: u8,
+    pub cols: u16,
+    pub rows: u16,
     pub data: *const u8,
     pub len: usize,
 }
@@ -301,6 +304,7 @@ pub unsafe extern "C" fn termy_terminal_next_event(
             },
             event => event,
         });
+        let mut size = (0, 0);
         let ev = match t.event.as_ref()? {
             Event::Title(s) => (TERMY_EVENT_TITLE, 0, s.as_bytes()),
             Event::Bell => (TERMY_EVENT_BELL, 0, &[][..]),
@@ -310,10 +314,16 @@ pub unsafe extern "C" fn termy_terminal_next_event(
             Event::ClipboardLoad { selection } => (TERMY_EVENT_CLIPBOARD_LOAD, *selection, &[][..]),
             Event::Cwd(s) => (TERMY_EVENT_CWD, 0, s.as_bytes()),
             Event::Notification { body, .. } => (TERMY_EVENT_NOTIFICATION, 0, body.as_bytes()),
+            Event::ResizeRequest { cols, rows } => {
+                size = (*cols, *rows);
+                (TERMY_EVENT_RESIZE_REQUEST, 0, &[][..])
+            }
         };
         let event = TermyEvent {
             kind: ev.0,
             selection: ev.1,
+            cols: size.0,
+            rows: size.1,
             data: if ev.2.is_empty() {
                 std::ptr::null()
             } else {

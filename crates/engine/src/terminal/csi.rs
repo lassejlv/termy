@@ -52,8 +52,14 @@ impl Terminal {
             b'L' => self.insert_lines(n),
             b'M' => self.delete_lines(n),
             b'P' => self.delete_chars(n),
-            b'S' => self.scroll_up(n, false),
-            b'T' if params.len() <= 1 => self.scroll_down(n),
+            b'S' => {
+                self.scroll_up(n, false);
+                self.fit_cursor();
+            }
+            b'T' if params.len() <= 1 => {
+                self.scroll_down(n);
+                self.fit_cursor();
+            }
             b'X' => self.erase_chars(n),
             b'Z' => self.tab_back(n),
             b'b' => self.repeat_last(n),
@@ -117,6 +123,7 @@ impl Terminal {
                 let flags = self.kitty[self.alt_active as usize].current();
                 self.reply(format_args!("\x1b[?{flags}u"));
             }
+            ([b'$'], b'|') => self.set_columns_per_page(raw),
             ([b'>'], b'u') => self.kitty[self.alt_active as usize].push(raw as u8),
             ([b'<'], b'u') => self.kitty[self.alt_active as usize].pop(n),
             ([b'='], b'u') => {
@@ -175,35 +182,6 @@ impl Terminal {
             self.margins.left = left - 1;
             self.margins.right = right - 1;
             self.goto(0, 0);
-        }
-    }
-
-    /// XTWINOPS: title stack and size report.
-    fn window_op(&mut self, params: &Params) {
-        let (rows, cols) = (self.rows(), self.cols());
-        let (cell_w, cell_h) = self.cell_pixels;
-        // Pixel sizes are answered once the host has told us the cell size.
-        let pixels = cell_w > 0 && cell_h > 0;
-        match params.get(0).unwrap_or(0) {
-            14 if pixels => {
-                let (h, w) = (rows as u32 * cell_h as u32, cols as u32 * cell_w as u32);
-                self.reply(format_args!("\x1b[4;{h};{w}t"));
-            }
-            16 if pixels => self.reply(format_args!("\x1b[6;{cell_h};{cell_w}t")),
-            18 => self.reply(format_args!("\x1b[8;{rows};{cols}t")),
-            19 => self.reply(format_args!("\x1b[9;{rows};{cols}t")),
-            22 => {
-                if self.title_stack.len() == super::MAX_TITLE_STACK {
-                    self.title_stack.remove(0);
-                }
-                self.title_stack.push(self.title.clone());
-            }
-            23 => {
-                if let Some(title) = self.title_stack.pop() {
-                    self.set_title(title);
-                }
-            }
-            _ => {}
         }
     }
 

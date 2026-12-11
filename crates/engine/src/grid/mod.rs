@@ -9,7 +9,7 @@ mod resize;
 mod row;
 
 pub use row::RowView;
-pub use row::ShellMarks;
+pub use row::{LineSize, ShellMarks};
 pub(crate) use row::{RowMeta, RowMut};
 
 use std::collections::VecDeque;
@@ -132,6 +132,7 @@ impl Grid {
         (self.meta.len() - 1) as u32
     }
 
+    #[inline]
     fn reset_slot(&mut self, slot: u32, blank: Cell) {
         if blank == Cell::BLANK {
             // A row's cells past its length are blank: only its metadata changes.
@@ -232,7 +233,7 @@ impl Grid {
         dst.cells_mut(row.cells().len())
             .copy_from_slice(row.cells());
         dst.set_wrapped(row.wrapped());
-        dst.copy_marks(row.meta());
+        dst.copy_attrs(row.meta());
         self.lines.push_back(slot);
     }
 

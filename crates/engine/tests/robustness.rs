@@ -18,6 +18,12 @@ fn check_invariants(t: &Terminal) {
         t.rows()
     );
     assert!(t.display_offset() <= t.history_len());
+    if t.display_offset() == 0 && t.viewport_row(c.y).line_size().is_double() {
+        assert!(
+            c.x < (t.cols() / 2).max(1),
+            "cursor {c:?} past a double row's half"
+        );
+    }
     for y in 0..t.rows() {
         let row = t.viewport_row(y);
         assert_eq!(row.cols(), t.cols());
@@ -57,6 +63,14 @@ fn noise(rng: &mut Rng, len: usize) -> Vec<u8> {
         b"\x1b",
         b"\x1b(0",
         b"\x1b#8",
+        b"\x1b#6",
+        b"\x1b#3",
+        b"\x1b#5",
+        b"\x1b[?40h",
+        b"\x1b[?3h",
+        b"\x1b[?3l",
+        b"\x1b[8;5;7t",
+        b"\x1b[132$|",
         b"\x1b7",
         b"\x1b8",
         b"\x1bM",
@@ -301,6 +315,9 @@ fn bulk_and_bytewise_feeding_agree() {
         "\x1b(B",
         "\x1b[?7l",
         "\x1b[?7h",
+        "\x1b#6",
+        "\x1b#5",
+        "\x1b[2M",
         "\t",
         "\x08",
     ];

@@ -14,4 +14,8 @@ pub enum Event {
     Cwd(String),
     /// OSC 9 (body only) or OSC 777 notify: a desktop notification.
     Notification { title: String, body: String },
+    /// DECCOLM, DECSCPP or XTWINOPS 8 resized the screen to `cols` x `rows`
+    /// (only while DEC private mode 40 allows it). Resize the window and the
+    /// PTY to match, or call `Terminal::resize` with the window's size to undo it.
+    ResizeRequest { cols: u16, rows: u16 },
 }

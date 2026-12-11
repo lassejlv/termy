@@ -247,10 +247,14 @@ typedef uint32_t termy_event_kind_t;
 #define TERMY_EVENT_CLIPBOARD_LOAD 4  /* OSC 52 read: answer with termy_encode_clipboard_reply */
 #define TERMY_EVENT_CWD 5             /* OSC 7: data is the working directory path (UTF-8) */
 #define TERMY_EVENT_NOTIFICATION 6    /* OSC 9 / OSC 777 notify: data is the title, a NUL byte, then the body (UTF-8) */
+#define TERMY_EVENT_RESIZE_REQUEST 7  /* DECCOLM, DECSCPP or XTWINOPS 8 (allowed by DEC mode 40) resized the
+                                         screen to cols x rows: resize the window and PTY to match */
 
 typedef struct termy_event_t {
   termy_event_kind_t kind;
   uint8_t selection;   /* clipboard events: 'c' clipboard, 'p' primary, 's' selection, ... */
+  uint16_t cols;       /* TERMY_EVENT_RESIZE_REQUEST: the new size; 0 otherwise */
+  uint16_t rows;
   const uint8_t *data; /* NULL when len is 0 */
   size_t len;
 } termy_event_t;
@@ -308,14 +312,23 @@ TERMY_STATIC_ASSERT(sizeof(termy_cell_t) == 8, "termy_cell_t must be 8 bytes");
 #define TERMY_CELL_HYPERLINK 0x0010   /* termy_terminal_hyperlink finds an OSC 8 link */
 #define TERMY_CELL_PROTECTED 0x0020   /* DECSCA protected */
 
+typedef uint8_t termy_line_size_t;
+#define TERMY_LINE_SINGLE 0
+#define TERMY_LINE_DOUBLE_WIDTH 1         /* DECDWL */
+#define TERMY_LINE_DOUBLE_HEIGHT_TOP 2    /* DECDHL, top half */
+#define TERMY_LINE_DOUBLE_HEIGHT_BOTTOM 3 /* DECDHL, bottom half */
+
 /* cells[0 .. len) are the row's initialized cells; columns len .. cols are blank (all-zero
  * cells: empty, default style). wrapped: the line continues on the next row (soft wrap).
+ * line_size: a double row uses its first cols / 2 cells, each drawn two cells wide (and for
+ * double height, two rows tall, showing the top or bottom half).
  * cells is borrowed (see Conventions); it may be dangling when len is 0. */
 typedef struct termy_row_t {
   const termy_cell_t *cells;
   uint16_t len;
   uint16_t cols;
   bool wrapped;
+  termy_line_size_t line_size;
 } termy_row_t;
 
 /* Viewport row y. TERMY_ERR_INVALID when y >= rows. */
