@@ -138,3 +138,42 @@ fn protected_and_hyperlink_flags() {
     );
     assert!(t.hyperlink(&cell(&t, 2, 0)).is_none());
 }
+
+#[test]
+fn repeated_sgr_sequences_give_the_same_styles() {
+    // The second pass is served from the SGR result cache; it must match the first.
+    let pool = [
+        "0",
+        "1",
+        "22",
+        "31",
+        "1;32",
+        "38;5;208",
+        "48;2;1;2;3",
+        "4:3;58:2::9:8:7",
+        "7",
+        "39;49",
+        "",
+        "3;9",
+        "27",
+        "90",
+    ];
+    let mut seq = String::new();
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    for _ in 0..60 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        seq.push_str(&format!(
+            "\x1b[{}mx",
+            pool[(state % pool.len() as u64) as usize]
+        ));
+    }
+    let mut t = term(60, 3);
+    t.feed(seq.as_bytes());
+    t.feed(b"\r\n\x1b[0m");
+    t.feed(seq.as_bytes());
+    for x in 0..60 {
+        assert_eq!(style(&t, x, 0), style(&t, x, 1), "column {x}");
+    }
+}

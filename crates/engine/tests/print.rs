@@ -97,6 +97,8 @@ fn combining_marks_join_the_previous_cell() {
     assert_eq!(t.text(), "e\u{301}x");
     assert!(cell(&t, 0, 0).flags().contains(CellFlags::GRAPHEME));
     assert_eq!(t.grapheme(&cell(&t, 0, 0)), Some("e\u{301}"));
+    assert_eq!(cell(&t, 0, 0).content(), 0, "the first cluster gets id 0");
+    assert!(!cell(&t, 0, 0).is_empty());
     assert_eq!(pos(&t), (2, 0));
 }
 

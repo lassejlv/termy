@@ -4,14 +4,60 @@ use std::fmt::Write;
 
 use super::Terminal;
 use crate::parser::{Params, ParamsIter};
-use crate::style::{Attrs, Color, Style, Underline};
+use crate::style::{Attrs, Color, Style, StyleId, Underline};
+
+/// Results of recent SGR sequences: (style id before, parameters) -> (style, id)
+/// after. Colored output repeats a handful of sequences, and a hit skips both
+/// applying the parameters and interning the style. Cleared when ids are collected.
+#[derive(Clone, Debug)]
+pub(super) struct SgrCache {
+    slots: [(u128, Style, StyleId); 64],
+}
+
+impl Default for SgrCache {
+    fn default() -> Self {
+        SgrCache {
+            slots: [(0, Style::default(), StyleId::DEFAULT); 64],
+        }
+    }
+}
+
+impl SgrCache {
+    /// Cache key, when the pen has an id and the parameters fit; bit 127 marks it valid.
+    fn key(before: Option<StyleId>, params: &Params) -> Option<u128> {
+        Some(params.packed()? | (before?.0 as u128) << 105 | 1 << 127)
+    }
+
+    fn slot(key: u128) -> usize {
+        ((key as u64 ^ (key >> 64) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize
+    }
+
+    fn get(&self, key: u128) -> Option<(Style, StyleId)> {
+        let (k, style, id) = self.slots[Self::slot(key)];
+        (k == key).then_some((style, id))
+    }
+
+    fn put(&mut self, key: u128, style: Style, id: StyleId) {
+        self.slots[Self::slot(key)] = (key, style, id);
+    }
+}
 
 impl Terminal {
     pub(super) fn sgr(&mut self, params: &Params) {
+        let key = SgrCache::key(self.cursor.pen.id, params);
+        if let Some((style, id)) = key.and_then(|key| self.sgr_cache.get(key)) {
+            self.cursor.pen.style = style;
+            self.cursor.pen.id = Some(id);
+            return;
+        }
         let before = self.cursor.pen.style;
         apply(&mut self.cursor.pen.style, params);
         if self.cursor.pen.style != before {
             self.cursor.pen.id = None;
+        }
+        if let Some(key) = key {
+            let id = self.pen_style();
+            self.sgr_cache.put(key, self.cursor.pen.style, id);
         }
     }
 }

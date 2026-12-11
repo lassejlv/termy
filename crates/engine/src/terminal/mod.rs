@@ -38,6 +38,7 @@ use dcs::Dcs;
 use kitty::KittyFlags;
 use modes::Modes;
 use print::{Cluster, ClusterCache};
+use sgr::SgrCache;
 use tabs::TabStops;
 
 /// Most style ids a terminal hands out; ids are 16 bits in a cell.
@@ -143,6 +144,7 @@ pub struct Terminal {
     tabs: TabStops,
     charsets: Charsets,
     styles: Interner<StyleKey>,
+    sgr_cache: SgrCache,
     graphemes: Interner<String>,
     cluster_cache: ClusterCache,
     links: Interner<Hyperlink>,
@@ -184,6 +186,7 @@ impl Terminal {
             tabs: TabStops::new(cols),
             charsets: Charsets::default(),
             styles: Interner::new(&[StyleKey::default()], MAX_STYLES),
+            sgr_cache: SgrCache::default(),
             graphemes: Interner::new(&[], MAX_SIDE_ENTRIES),
             cluster_cache: ClusterCache::default(),
             links: Interner::new(&[Hyperlink::default()], MAX_SIDE_ENTRIES),

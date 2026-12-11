@@ -48,8 +48,9 @@ impl Cell {
         CellFlags((self.0 >> 48) as u16)
     }
 
+    /// No character and no cluster (a cluster id can be 0).
     pub fn is_empty(&self) -> bool {
-        self.content() == 0
+        self.content() == 0 && !self.flags().contains(CellFlags::GRAPHEME)
     }
 
     #[inline]
@@ -157,6 +158,14 @@ impl CellFlags {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grapheme_cell_with_cluster_id_zero_is_not_empty() {
+        assert!(Cell::BLANK.is_empty());
+        assert!(Cell::new(0, StyleId(3), CellFlags::WIDE_SPACER).is_empty());
+        assert!(!Cell::new(0, StyleId::DEFAULT, CellFlags::GRAPHEME).is_empty());
+        assert!(!Cell::new('a' as u32, StyleId::DEFAULT, CellFlags::EMPTY).is_empty());
+    }
 
     #[test]
     fn fill_ascii_matches_cell_new() {
