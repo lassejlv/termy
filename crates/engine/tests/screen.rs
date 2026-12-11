@@ -1,6 +1,7 @@
 mod common;
 
 use common::*;
+use termy_engine::{Cell, Rgb, Style};
 
 #[test]
 fn cursor_positioning_and_clamping() {
@@ -324,4 +325,33 @@ fn primary_screen_reflows_around_saved_cursor_while_alt_is_up() {
     assert_eq!(t.text(), "0123456789\nabcdef\n$");
     assert!(t.viewport_row(0).wrapped());
     assert_eq!(pos(&t), (2, 2));
+}
+
+#[test]
+fn cells_with_unknown_ids_resolve_without_panicking() {
+    let t = run(4, 1, "\x1b]8;;https://x.dev\x1b\\a");
+    let linked = cell(&t, 0, 0);
+    assert_eq!(t.hyperlink(&linked).map(|l| l.uri()), Some("https://x.dev"));
+    // A cell copied out earlier can outlive its ids; embedders (the C ABI) pass such cells back.
+    // SAFETY: `Cell` is a transparent u64: content | style << 32 | flags << 48.
+    let forged: Cell = unsafe { std::mem::transmute(0xffff_u64 << 32 | 0xff_ffff | 0x38 << 48) };
+    assert_eq!(t.grapheme(&forged), None);
+    assert_eq!(t.hyperlink(&forged), None);
+    assert_eq!(*t.style(forged.style()), Style::default());
+}
+
+#[test]
+fn set_palette_is_what_resets_return_to() {
+    let mut t = term(4, 1);
+    let mut palette = t.palette().clone();
+    palette.colors[1] = Rgb::new(1, 2, 3);
+    palette.foreground = Rgb::new(4, 5, 6);
+    t.clear_damage();
+    t.set_palette(palette.clone());
+    assert!(t.damage().is_all());
+    assert_eq!(*t.palette(), palette);
+    t.feed(b"\x1b]4;1;#ffffff\x07\x1b]10;#ffffff\x07");
+    assert_ne!(*t.palette(), palette);
+    t.feed(b"\x1b]104\x07\x1b]110\x07");
+    assert_eq!(*t.palette(), palette);
 }

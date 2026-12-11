@@ -121,6 +121,12 @@ impl<K: Hash + Eq + Clone + Default> Interner<K> {
         &self.items[id as usize]
     }
 
+    /// Like [`Interner::get`], but `None` for an id past the table, as a stale id can be.
+    #[inline]
+    pub fn try_get(&self, id: u32) -> Option<&K> {
+        self.items.get(id as usize)
+    }
+
     #[inline]
     pub fn lookup<Q>(&self, key: &Q) -> Option<u32>
     where

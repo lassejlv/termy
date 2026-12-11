@@ -318,25 +318,36 @@ impl Terminal {
             .line(self.grid.history_len() - self.display_offset + y as usize)
     }
 
+    /// The style of `id`; ids this terminal never handed out read as the default style.
     pub fn style(&self, id: StyleId) -> &Style {
-        &self.styles.get(id.0 as u32).style
+        let key = self.styles.try_get(id.0 as u32);
+        &key.unwrap_or(self.styles.get(0)).style
     }
 
-    /// The cluster of a cell with [`CellFlags::GRAPHEME`]; `None` for other cells.
+    /// The cluster of a cell with [`CellFlags::GRAPHEME`]; `None` for other cells and for
+    /// cluster ids that are no longer in the table (a cell copied before later output).
     pub fn grapheme(&self, cell: &Cell) -> Option<&str> {
-        cell.flags()
-            .contains(CellFlags::GRAPHEME)
-            .then(|| self.graphemes.get(cell.content()).as_str())
+        if !cell.flags().contains(CellFlags::GRAPHEME) {
+            return None;
+        }
+        self.graphemes.try_get(cell.content()).map(String::as_str)
     }
 
     /// The OSC 8 hyperlink of a cell with [`CellFlags::HYPERLINK`].
     pub fn hyperlink(&self, cell: &Cell) -> Option<&Hyperlink> {
-        let link = self.styles.get(cell.style().0 as u32).link;
-        (link != 0).then(|| self.links.get(link))
+        let link = self.styles.try_get(cell.style().0 as u32)?.link;
+        (link != 0).then(|| self.links.try_get(link)).flatten()
     }
 
     pub fn palette(&self) -> &Palette {
         &self.palette
+    }
+
+    /// Replaces the colors (a theme change). OSC 104/110/111/112 and RIS reset to them.
+    pub fn set_palette(&mut self, palette: Palette) {
+        self.default_palette = palette.clone();
+        self.palette = palette;
+        self.damage.mark_all();
     }
 
     /// Viewport rows changed since the last [`Terminal::clear_damage`].
