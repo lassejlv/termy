@@ -83,6 +83,7 @@ const NOT_RECOGNIZED: u8 = 0;
 const SET: u8 = 1;
 const RESET: u8 = 2;
 const PERMANENTLY_SET: u8 = 3;
+const PERMANENTLY_RESET: u8 = 4;
 
 fn state(on: bool) -> u8 {
     if on { SET } else { RESET }
@@ -101,6 +102,13 @@ impl Terminal {
         match mode {
             1 => self.modes.app_cursor = on,
             2 => self.modes.vt52 = !on,
+            // DECCOLM: the width belongs to the window, but the screen is cleared,
+            // margins reset and the cursor homed as on a VT100.
+            3 => {
+                self.margins = Margins::full(self.cols(), self.rows());
+                self.erase_display(2, false);
+                self.goto(0, 0);
+            }
             5 => {
                 if self.modes.reverse_video != on {
                     self.modes.reverse_video = on;
@@ -174,6 +182,7 @@ impl Terminal {
         let value = match mode {
             1 => state(m.app_cursor),
             2 => state(!m.vt52),
+            3 => PERMANENTLY_RESET,
             5 => state(m.reverse_video),
             6 => state(m.origin),
             7 => state(m.autowrap),

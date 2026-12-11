@@ -212,10 +212,18 @@ fn hyperlink_ids() {
 #[test]
 fn vt52_mode() {
     let mut t = term(10, 5);
-    t.feed(b"\x1b[?2l\x1bY%%X\x1bA\x1bDY\x1bHZ\x1bZ");
+    t.feed(b"\x1b[?2l\x1bY$%X\x1bA\x1bDY\x1bHZ\x1bZ");
     assert_eq!(t.text(), "Z\n\n\n     Y\n     X");
     assert_eq!(reply(&mut t), "\x1b/Z");
-    t.feed(b"\x1bJ\x1b<\x1b[1;1H\x1b[K");
+    t.feed(b"\x1bYz\x22");
+    assert_eq!(pos(&t), (2, 0), "an out-of-range row leaves the row alone");
+    t.feed(b"\x1bY\x21z");
+    assert_eq!(
+        pos(&t),
+        (2, 1),
+        "an out-of-range column leaves the column alone"
+    );
+    t.feed(b"\x1bH\x1bC\x1bJ\x1b<\x1b[1;1H\x1b[K");
     assert_eq!(
         t.text(),
         "",

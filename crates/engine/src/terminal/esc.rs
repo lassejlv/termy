@@ -33,6 +33,9 @@ impl Terminal {
             ([g @ (b'(' | b')' | b'*' | b'+')], set) => {
                 self.charsets.g[(g - b'(') as usize] = Charset::from_final(set);
             }
+            ([g @ (b'-' | b'.' | b'/')], set) => {
+                self.charsets.g[(g - b',') as usize] = Charset::from_final_96(set);
+            }
             _ => {}
         }
     }
@@ -64,9 +67,14 @@ impl Terminal {
         match self.modes.vt52_address {
             Some(None) => self.modes.vt52_address = Some(Some(value)),
             Some(Some(row)) => {
+                // Out-of-range coordinates leave that coordinate unchanged, as on a VT100.
                 self.modes.vt52_address = None;
-                self.cursor.y = row.min(self.rows() - 1);
-                self.cursor.x = value.min(self.cols() - 1);
+                if row < self.rows() {
+                    self.cursor.y = row;
+                }
+                if value < self.cols() {
+                    self.cursor.x = value;
+                }
                 self.cursor.pending_wrap = false;
             }
             None => {}

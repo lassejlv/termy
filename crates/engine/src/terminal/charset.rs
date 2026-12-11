@@ -1,4 +1,5 @@
-//! G0-G3 character set designation and invocation (ASCII, DEC special graphics, UK).
+//! G0-G3 character set designation and invocation (ASCII, DEC special
+//! graphics, UK, ISO Latin-1 supplemental).
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Charset {
@@ -6,6 +7,8 @@ pub(super) enum Charset {
     Ascii,
     DecSpecial,
     Uk,
+    /// 96-character ISO Latin-1 supplemental set: GL 0x20-0x7f shows U+00A0-U+00FF.
+    Latin1,
 }
 
 impl Charset {
@@ -18,8 +21,21 @@ impl Charset {
         }
     }
 
+    /// Charset for the final byte of a 96-character designation (`ESC - A`).
+    pub fn from_final_96(byte: u8) -> Charset {
+        if byte == b'A' {
+            Charset::Latin1
+        } else {
+            Charset::Ascii
+        }
+    }
+
     fn map(self, c: char) -> char {
         match self {
+            Charset::Latin1 => match c {
+                ' '..='\u{7f}' => char::from_u32(c as u32 + 0x80).unwrap_or(c),
+                _ => c,
+            },
             Charset::Ascii => c,
             Charset::Uk => {
                 if c == '#' {
@@ -81,5 +97,9 @@ mod tests {
         assert_eq!(cs.map('#'), '£');
         assert_eq!(cs.map('#'), '#');
         assert!(!cs.active());
+        cs.g[1] = Charset::from_final_96(b'A');
+        cs.gl = 1;
+        assert_eq!(cs.map('#'), '£');
+        assert_eq!(cs.map(' '), '\u{a0}');
     }
 }
