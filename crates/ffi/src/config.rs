@@ -201,7 +201,7 @@ pub unsafe extern "C" fn termy_config_warning(
     })
 }
 
-unsafe fn config<'a>(c: *const TermyConfig) -> Result<&'a Config, Error> {
+pub(crate) unsafe fn config<'a>(c: *const TermyConfig) -> Result<&'a Config, Error> {
     Ok(&unsafe { as_ref(c) }?.config)
 }
 

@@ -45,6 +45,7 @@ impl Reader {
                 "selection" => Reader::selection,
                 "shell" => Reader::shell,
                 "clipboard" => Reader::clipboard,
+                "security" => Reader::security,
                 "theme" => {
                     if let Some(table) = self.table(key, item) {
                         self.theme_table(table);
@@ -431,6 +432,19 @@ impl Reader {
             }
             _ => return false,
         }
+        true
+    }
+
+    fn security(&mut self, field: &str, path: &str, v: &Item) -> bool {
+        let security = &mut self.config.security;
+        let target = match field {
+            "allow_title_report" => &mut security.allow_title_report,
+            "allow_udk" => &mut security.allow_udk,
+            "allow_font_change" => &mut security.allow_font_change,
+            "allow_log_file" => &mut security.allow_log_file,
+            _ => return false,
+        };
+        set(target, boolean(path, v), &mut self.warnings);
         true
     }
 

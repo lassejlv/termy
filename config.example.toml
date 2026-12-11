@@ -92,6 +92,13 @@ term_program = "ghostty" # TERM_PROGRAM: "ghostty" (programs turn on Ghostty-onl
 read = "ask"     # "ask": the window asks before a program reads it; "allow"; "deny"
 write = "allow"  # "allow" or "deny"
 
+# Escape sequences that can hurt you when a program (or a file you `cat`) sends them.
+[security]
+allow_title_report = false  # XTWINOPS 20/21 report the real title: it is typed back into the shell (an injection vector); off, the report is empty
+allow_udk = false           # DECUDK may redefine what the shifted function keys send
+allow_font_change = true    # OSC 50 may change the font
+allow_log_file = false      # OSC 46 / mode 46 may log output to any file the program names
+
 # `name` picks a built-in theme, in any spelling ("Tokyo Night", "tokyo_night"): Termy's own
 # "termy" and "termy-light", the 818 themes of iTerm2-Color-Schemes ("dracula", "nord",
 # "gruvbox-dark", "catppuccin-mocha", "solarized-dark", ...), and "tokyo-night", "one-dark",

@@ -379,6 +379,21 @@ static int test_protocols(void) {
   termy_command_t cmd;
   CHECK(termy_terminal_last_command(t, &cmd) == TERMY_OK);
   CHECK(cmd.prompt == (int64_t)line && !cmd.finished && cmd.exit_status == -1);
+
+  termy_security_policy_t policy;
+  CHECK(termy_terminal_security_policy(t, &policy) == TERMY_OK && !policy.allow_title_report);
+  FEED(t, "\x1b[21t\x1b[5t");
+  CHECK(termy_terminal_read_output(t, reply, sizeof reply, &reply_len) == TERMY_OK);
+  CHECK(bytes_eq(reply, reply_len, "\x1b]l\x1b\\"));
+  while (termy_terminal_next_event(t, &ev) && ev.kind != TERMY_EVENT_WINDOW_OP) {
+  }
+  termy_window_op_t op;
+  CHECK(termy_terminal_event_window_op(t, &op) == TERMY_OK && op.kind == TERMY_WINDOW_RAISE);
+  termy_window_state_t window = {.iconified = true};
+  CHECK(termy_terminal_set_window_state(t, &window) == TERMY_OK);
+  FEED(t, "\x1b[11t");
+  CHECK(termy_terminal_read_output(t, reply, sizeof reply, &reply_len) == TERMY_OK);
+  CHECK(bytes_eq(reply, reply_len, "\x1b[2t"));
   termy_terminal_free(t);
   return 0;
 }

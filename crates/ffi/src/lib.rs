@@ -14,6 +14,7 @@ mod session;
 mod shell;
 mod status;
 mod terminal;
+mod window;
 
 use std::ffi::c_char;
 
@@ -29,6 +30,7 @@ pub use session::*;
 pub use shell::*;
 pub use status::*;
 pub use terminal::*;
+pub use window::*;
 
 /// Bumped on every incompatible change to `termy.h`.
 pub const TERMY_ABI_VERSION: u32 = 2;

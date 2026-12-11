@@ -312,6 +312,8 @@ typedef uint32_t termy_event_kind_t;
 #define TERMY_EVENT_CLOSE_NOTIFICATION 13   /* OSC 99 p=close: data is the notification id */
 #define TERMY_EVENT_NOTIFICATIONS_ALIVE 14  /* OSC 99 p=alive: data is the query id; answer with
                                                termy_terminal_answer_notifications_alive */
+#define TERMY_EVENT_WINDOW_OP 15            /* XTWINOPS / OSC 1337 StealFocus asked for a window
+                                               operation: termy_terminal_event_window_op */
 
 typedef struct termy_event_t {
   termy_event_kind_t kind;
@@ -341,6 +343,73 @@ bool termy_terminal_pending_clipboard_read(const termy_terminal_t *terminal, uin
  * answer is written to the program when termy_session_with_terminal returns. */
 termy_result_t termy_terminal_answer_clipboard_read(termy_terminal_t *terminal, bool allow,
                                                     const uint8_t *data, size_t len);
+
+/* ------------------------------------------------------------------------------------------
+ * The window as programs see it (XTWINOPS) and the security policy
+ *
+ * Programs ask for window operations (iconify, move, raise, maximize, full screen) with
+ * XTWINOPS; the engine never performs them. Do one only if your user allows programs to.
+ * Resizes in cells or pixels follow DEC mode 40 (TERMY_EVENT_RESIZE_REQUEST).
+ * ---------------------------------------------------------------------------------------- */
+
+typedef uint32_t termy_window_op_kind_t;
+#define TERMY_WINDOW_DEICONIFY 1
+#define TERMY_WINDOW_ICONIFY 2
+#define TERMY_WINDOW_MOVE 3 /* the window's top-left corner to screen pixel x, y */
+#define TERMY_WINDOW_RAISE 5 /* to the front, focused (also OSC 1337 StealFocus) */
+#define TERMY_WINDOW_LOWER 6
+#define TERMY_WINDOW_RESTORE 7 /* back from maximized */
+#define TERMY_WINDOW_MAXIMIZE 8
+#define TERMY_WINDOW_MAXIMIZE_VERTICALLY 9
+#define TERMY_WINDOW_MAXIMIZE_HORIZONTALLY 10
+#define TERMY_WINDOW_FULL_SCREEN_EXIT 11
+#define TERMY_WINDOW_FULL_SCREEN_ENTER 12
+#define TERMY_WINDOW_FULL_SCREEN_TOGGLE 13
+
+typedef struct termy_window_op_t {
+  termy_window_op_kind_t kind;
+  int32_t x; /* TERMY_WINDOW_MOVE only */
+  int32_t y;
+} termy_window_op_t;
+
+/* The operation of the current TERMY_EVENT_WINDOW_OP; TERMY_ERR_NOT_FOUND for another kind. */
+termy_result_t termy_terminal_event_window_op(const termy_terminal_t *terminal,
+                                              termy_window_op_t *out);
+
+/* What you know about the window, for the reports XTWINOPS 11 (iconified), 13 (position),
+ * 15 and 19 (screen size) and for XTWINOPS 4 with a 0 (the screen's size). Unknown parts are
+ * not answered: has_position false, screen size 0. */
+typedef struct termy_window_state_t {
+  bool iconified;
+  bool has_position;
+  int32_t x; /* the window's top-left corner on the screen, in pixels */
+  int32_t y;
+  uint32_t screen_width; /* pixels; 0 when unknown */
+  uint32_t screen_height;
+} termy_window_state_t;
+
+termy_result_t termy_terminal_set_window_state(termy_terminal_t *terminal,
+                                               const termy_window_state_t *state);
+/* The icon label (OSC 0 and 1): UTF-8, *len bytes, not NUL-terminated; NULL on NULL. */
+const char *termy_terminal_icon_name(const termy_terminal_t *terminal, size_t *len);
+
+/* Escape sequences that can hurt the user. termy_terminal_new uses the safe defaults below;
+ * a terminal from a config follows its [security] table. */
+typedef struct termy_security_policy_t {
+  bool allow_title_report; /* XTWINOPS 20/21 report the real title, a known injection vector
+                              (it is typed back into the shell); false: empty reports */
+  bool allow_udk;          /* DECUDK may redefine the shifted function keys; false */
+  bool allow_font_change;  /* OSC 50 may change the font; true */
+  bool allow_log_file;     /* OSC 46 / mode 46 may log output to a file the program names;
+                              false */
+} termy_security_policy_t;
+
+termy_result_t termy_terminal_security_policy(const termy_terminal_t *terminal,
+                                              termy_security_policy_t *out);
+termy_result_t termy_terminal_set_security_policy(termy_terminal_t *terminal,
+                                                  const termy_security_policy_t *policy);
+termy_result_t termy_config_security(const termy_config_t *config,
+                                     termy_security_policy_t *out);
 
 bool termy_terminal_is_alt_screen(const termy_terminal_t *terminal);
 /* DECSCNM: draw the whole screen with foreground and background swapped. */

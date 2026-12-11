@@ -29,6 +29,7 @@ mod pointer;
 mod print;
 mod progress;
 mod prompt;
+mod security;
 mod sgr;
 mod shell;
 mod status;
@@ -45,9 +46,10 @@ pub use osc::{Hyperlink, encode_clipboard_reply};
 pub use palette::{Palette, Rgb};
 pub use pointer::PointerShape;
 pub use progress::{Progress, ProgressState};
+pub use security::SecurityPolicy;
 pub use shell::Command;
 pub use status::{BlockedKind, ProgramStatus, StatusRecord, StatusState};
-pub use window::ColorScheme;
+pub use window::{ColorScheme, FullScreen, Maximize, WindowOp, WindowState};
 
 use crate::cell::{Cell, CellFlags};
 use crate::grid::Grid;
@@ -95,6 +97,8 @@ pub struct TerminalOptions {
     pub link_budget: usize,
     /// What programs may do with the clipboard through OSC 52.
     pub clipboard: ClipboardPolicy,
+    /// Which risky escape sequences programs may use.
+    pub security: SecurityPolicy,
 }
 
 impl Default for TerminalOptions {
@@ -109,6 +113,7 @@ impl Default for TerminalOptions {
             word_separators: crate::DEFAULT_WORD_SEPARATORS.to_owned(),
             link_budget: links::DEFAULT_LINK_BUDGET,
             clipboard: ClipboardPolicy::default(),
+            security: SecurityPolicy::default(),
         }
     }
 }
@@ -194,7 +199,10 @@ pub struct Terminal {
     default_cursor_shape: CursorShape,
     default_cursor_blink: bool,
     title: String,
-    title_stack: Vec<String>,
+    title_stack: Vec<window::SavedTitles>,
+    icon: String,
+    window: WindowState,
+    security: SecurityPolicy,
     /// Size of a cell in pixels (width, height); 0 until the host sets it.
     cell_pixels: (u16, u16),
     /// Kitty keyboard flags per screen, indexed by `alt_active`.
@@ -265,6 +273,9 @@ impl Terminal {
             default_cursor_blink: opts.cursor_blink,
             title: String::new(),
             title_stack: Vec::new(),
+            icon: String::new(),
+            window: WindowState::default(),
+            security: opts.security,
             cell_pixels: (0, 0),
             kitty: [KittyFlags::default(); 2],
             output: Vec::new(),

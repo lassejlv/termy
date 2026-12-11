@@ -106,6 +106,7 @@ impl Terminal {
             word_separators: self.word_separators().to_owned(),
             link_budget: self.links.budget(),
             clipboard: self.clipboard,
+            security: self.security,
         };
         let output = std::mem::take(&mut self.output);
         let events = std::mem::take(&mut self.events);
@@ -115,7 +116,9 @@ impl Terminal {
         let had_progress = self.progress != Progress::default();
         let pointer = self.pointer_shape();
         let (cell_pixels, color_scheme) = (self.cell_pixels, self.color_scheme);
+        let (icon, window) = (std::mem::take(&mut self.icon), self.window);
         *self = Terminal::new(opts);
+        (self.icon, self.window) = (icon, window);
         self.output = output;
         self.events = events;
         self.title = title;

@@ -602,6 +602,33 @@ fn clipboard_policy() {
 }
 
 #[test]
+fn security_policy() {
+    use crate::SecurityPolicy;
+    let (config, _) = load("");
+    let safe = SecurityPolicy {
+        allow_title_report: false,
+        allow_udk: false,
+        allow_font_change: true,
+        allow_log_file: false,
+    };
+    assert_eq!(config.security, safe);
+    let (config, warnings) = load(
+        "[security]\nallow_title_report = true\nallow_udk = true\nallow_font_change = false\nallow_log_file = true\n",
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let open = SecurityPolicy {
+        allow_title_report: true,
+        allow_udk: true,
+        allow_font_change: false,
+        allow_log_file: true,
+    };
+    assert_eq!(config.terminal_options(80, 24).security, open);
+    let (config, warnings) = load("security.allow_udk = \"yes\"\nsecurity.x = 1\n");
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert_eq!(config.security, safe);
+}
+
+#[test]
 fn old_theme_names_keep_their_old_colors() {
     let termy = Theme::named("termy").unwrap();
     assert_eq!(

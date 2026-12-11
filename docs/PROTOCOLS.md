@@ -51,11 +51,11 @@ reason. Spec links point at the document the behavior follows.
 | Rectangles: DECCRA `$ v`, DECFRA `$ x`, DECERA `$ z`, DECSERA `$ {`, DECCARA `$ r`, DECRARA `$ t`, DECSACE `* x` | VT510 RM, xterm ctlseqs | planned | One page: DECCRA's page numbers are ignored. |
 | DECRQCRA `CSI ... * y` (checksum) | VT510 RM | planned | Used by esctest/vttest-style suites. |
 | DECRQPSR `CSI 1 $ w` (DECCIR), `CSI 2 $ w` (DECTABSR) | VT510 RM | planned | |
-| DECSCPP `$ \|`, DECCOLM, DECSLPP / XTWINOPS 8 | xterm ctlseqs | yes | Only while mode 40 allows program resizes. |
-| XTWINOPS `CSI Ps t` 14/16/18/19 size reports, 22/23 title stack | xterm ctlseqs | yes | |
-| XTWINOPS 1 2 3 4 5 6 7 9 10 (iconify, move, raise, maximize, fullscreen ...) | xterm ctlseqs | planned | Reported to the embedder as `Event::WindowOp`, never executed by the engine. |
-| XTWINOPS 11, 13 (state, position) | xterm ctlseqs | planned | 11 answers "not iconified"; 13 answers the position the embedder set, else 0;0. |
-| XTWINOPS 20 / 21 (report icon label / title) | xterm ctlseqs | no | Security: echoing the title back lets output type into the shell; xterm disables it too. |
+| DECSCPP `$ \|`, DECCOLM, DECSLPP / XTWINOPS 8, 4 and 24+ | xterm ctlseqs | yes | Only while mode 40 allows program resizes. XTWINOPS 4 (pixels) needs the cell size; a 0 means the screen's size (`Terminal::set_window_state`); an empty parameter reads as 0 (the parser doesn't tell them apart). |
+| XTWINOPS `CSI Ps t` 14/16/18/19 size reports, 22/23 title stack | xterm ctlseqs | yes | 22/23 with 0 (both), 1 (icon label) or 2 (title). 19 answers the screen in cells once the embedder told the screen size. |
+| XTWINOPS 1 2 3 5 6 9 10 (iconify, move, raise, lower, maximize, full screen), 7 refresh | xterm ctlseqs | yes | `Event::WindowOp` (`TERMY_EVENT_WINDOW_OP`), never executed by the engine: the embedder does what its user allows. 7 redraws everything. |
+| XTWINOPS 11, 13, 15 (state, position, screen size) | xterm ctlseqs | yes | From `Terminal::set_window_state`: 11 answers iconified or not; 13 and 15 are answered only once the embedder gave the position or screen size. |
+| XTWINOPS 20 / 21 (report icon label / title) | xterm ctlseqs | yes, behind config | A known injection vector: a title set by a program, or by a file shown with `cat`, would be typed back into the shell. `[security] allow_title_report = false` by default: the reports are then empty (`OSC L ST`, `OSC l ST`), as xterm's default. Allowed, control characters are still removed. |
 | XTSMGRAPHICS, sixel, kitty graphics | xterm, kitty | (TERB-29) | Images module, owned by the graphics work. |
 | Kitty keyboard `CSI > u`, `CSI < u`, `CSI = u`, `CSI ? u` | [kitty](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) | yes | Per screen, stack of 8. |
 | In-band size report `CSI 48 ; rows ; cols ; h ; w t` (mode 2048) | [in-band resize](https://gist.github.com/rockorager/e695fb2924d36b2bcf1fff4a3704bd83) | yes | On every enable (also when already on), after every resize and cell size change; pixels are the text area from the cell size (0 until set). A `Session` sends it after resizing the pty. |
@@ -94,8 +94,8 @@ reason. Spec links point at the document the behavior follows.
 
 | Sequence | Spec | Status | Notes |
 | --- | --- | --- | --- |
-| OSC 0 / 2 title | [ghostty](https://ghostty.org/docs/vt/osc/0) | yes | OSC 0 also sets the icon name, which termy doesn't show. |
-| OSC 1 icon name | [ghostty](https://ghostty.org/docs/vt/osc/1) | planned | Accepted and ignored: no icon titles. |
+| OSC 0 / 2 title | [ghostty](https://ghostty.org/docs/vt/osc/0) | yes | OSC 0 also sets the icon label. |
+| OSC 1 icon name | [ghostty](https://ghostty.org/docs/vt/osc/1) | yes | Kept as `Terminal::icon_name` for the title stack and XTWINOPS 20; not drawn. |
 | OSC 4 palette, `?` queries | [ghostty](https://ghostty.org/docs/vt/osc/4) | yes | Indices 256-260 are the special colors. Specs: `rgb:` (1-4 hex digits), `#` forms, kitty's `rgbi:`; an `@alpha` suffix is ignored. X11 color names are not accepted. |
 | OSC 5 special colors | [ghostty](https://ghostty.org/docs/vt/osc/5) | yes | Bold, underline, blink, reverse, italic: kept in `Palette::special` (`termy_terminal_color`); renderers may use them. |
 | OSC 7 working directory | [ghostty](https://ghostty.org/docs/vt/osc/7) | yes | `file://` and `kitty-shell-cwd://`. |

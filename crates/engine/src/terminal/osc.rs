@@ -93,7 +93,12 @@ impl Terminal {
         };
         let st = if bell_terminated { "\x07" } else { "\x1b\\" };
         match command {
-            0 | 2 => self.set_title(text_prefix(rest, MAX_TITLE)),
+            0 => {
+                self.icon = text_prefix(rest, MAX_TITLE);
+                self.set_title(text_prefix(rest, MAX_TITLE));
+            }
+            1 => self.icon = text_prefix(rest, MAX_TITLE),
+            2 => self.set_title(text_prefix(rest, MAX_TITLE)),
             4 => self.osc_palette(rest, st),
             5 => self.osc_special_colors(rest, st),
             7 => self.osc_cwd(rest),

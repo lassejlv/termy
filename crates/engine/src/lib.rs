@@ -32,7 +32,8 @@ pub use session::{Session, SessionOptions};
 pub use style::{Attrs, Color, Style, StyleId, Underline};
 pub use terminal::{
     BlockedKind, ClipboardPolicy, ClipboardRead, ColorScheme, Command, CursorShape, CursorState,
-    Damage, DesktopNotification, Event, Hyperlink, Occasion, Palette, PointerShape, ProgramStatus,
-    Progress, ProgressState, Rgb, Scroll, StatusRecord, StatusState, Terminal, TerminalOptions,
-    Urgency, encode_clipboard_reply,
+    Damage, DesktopNotification, Event, FullScreen, Hyperlink, Maximize, Occasion, Palette,
+    PointerShape, ProgramStatus, Progress, ProgressState, Rgb, Scroll, SecurityPolicy,
+    StatusRecord, StatusState, Terminal, TerminalOptions, Urgency, WindowOp, WindowState,
+    encode_clipboard_reply,
 };

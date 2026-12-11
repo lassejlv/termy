@@ -42,6 +42,9 @@ pub enum Event {
     CloseNotification { id: String },
     /// OSC 99 `p=alive`: answer with `Terminal::answer_notifications_alive(id, ...)`.
     NotificationsAliveQuery { id: String },
+    /// XTWINOPS or OSC 1337 StealFocus asked for a window operation. Never performed by the
+    /// engine: do it only if your user allows programs to.
+    WindowOp(super::WindowOp),
 }
 
 impl Event {
@@ -54,12 +57,13 @@ impl Event {
             Event::Bell => Some(1),
             Event::Cwd(_) => Some(2),
             Event::ResizeRequest { .. } => Some(3),
-            Event::ProgramStatus => Some(4),
+            Event::ProgramStatus => Some(7),
             Event::Progress(_) => Some(5),
             Event::PointerShape(_) => Some(6),
             Event::DesktopNotification(_)
             | Event::CloseNotification { .. }
-            | Event::NotificationsAliveQuery { .. } => None,
+            | Event::NotificationsAliveQuery { .. }
+            | Event::WindowOp(_) => None,
             Event::ClipboardStore { selection, .. } => Some(256 + *selection as usize),
             Event::ClipboardLoad { selection } => Some(512 + *selection as usize),
             Event::ClipboardReadRequest { .. } => Some(4),
@@ -80,7 +84,8 @@ impl Event {
             | Event::ResizeRequest { .. }
             | Event::ProgramStatus
             | Event::Progress(_)
-            | Event::PointerShape(_) => 0,
+            | Event::PointerShape(_)
+            | Event::WindowOp(_) => 0,
         }
     }
 }

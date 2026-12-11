@@ -35,6 +35,7 @@ pub const TERMY_EVENT_POINTER_SHAPE: TermyEventKind = 11;
 pub const TERMY_EVENT_DESKTOP_NOTIFICATION: TermyEventKind = 12;
 pub const TERMY_EVENT_CLOSE_NOTIFICATION: TermyEventKind = 13;
 pub const TERMY_EVENT_NOTIFICATIONS_ALIVE: TermyEventKind = 14;
+pub const TERMY_EVENT_WINDOW_OP: TermyEventKind = 15;
 
 pub type TermyClipboardRead = u32;
 pub const TERMY_CLIPBOARD_READ_ALLOW: TermyClipboardRead = 0;
@@ -434,6 +435,7 @@ pub unsafe extern "C" fn termy_terminal_next_event(
             Event::NotificationsAliveQuery { id } => {
                 (TERMY_EVENT_NOTIFICATIONS_ALIVE, 0, id.as_bytes())
             }
+            Event::WindowOp(_) => (TERMY_EVENT_WINDOW_OP, 0, &[][..]),
         };
         let event = TermyEvent {
             kind: ev.0,

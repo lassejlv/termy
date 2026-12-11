@@ -37,6 +37,8 @@ pub struct Config {
     pub shell: ShellConfig,
     /// `[clipboard]`: OSC 52 `read = "ask" | "allow" | "deny"`, `write = "allow" | "deny"`.
     pub clipboard: crate::ClipboardPolicy,
+    /// `[security]`: which risky escape sequences programs may use.
+    pub security: crate::SecurityPolicy,
     /// The theme, or the dark one when `[theme] name` gives a light and a dark theme.
     pub theme: Theme,
     /// The theme for a light system appearance, when `[theme] name` gives one.
@@ -270,6 +272,7 @@ impl Default for Config {
                 read: crate::ClipboardRead::Ask,
                 write: true,
             },
+            security: crate::SecurityPolicy::default(),
             theme: Theme::default(),
             light_theme: None,
             keybindings: Keybindings::default(),
@@ -355,6 +358,7 @@ impl Config {
             palette,
             word_separators: self.selection.word_separators.clone(),
             clipboard: self.clipboard,
+            security: self.security,
             ..TerminalOptions::default()
         }
     }
