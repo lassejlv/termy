@@ -12,7 +12,7 @@ use crate::style::{Attrs, Color, Style, StyleId, Underline};
 /// applying the parameters and interning the style. Cleared when ids are collected.
 #[derive(Clone, Debug)]
 pub(super) struct SgrCache {
-    slots: [(u128, Style, StyleId); 64],
+    slots: [(u64, Style, StyleId); 64],
 }
 
 impl Default for SgrCache {
@@ -24,25 +24,26 @@ impl Default for SgrCache {
 }
 
 impl SgrCache {
-    /// Cache key, when the parameters fit; bit 127 marks it valid.
-    fn key(before: StyleId, params: &Params) -> Option<u128> {
-        Some(params.packed()? | (before.0 as u128) << 105 | 1 << 127)
+    /// Cache key, when the parameters fit; never 0, which empty slots hold.
+    fn key(before: StyleId, params: &Params) -> Option<u64> {
+        Some(params.packed()? | (before.0 as u64) << 48)
     }
 
-    /// Folds the low bits of every parameter and of the style id (all at known
-    /// offsets) without a multiply: each SGR waits on the previous one's id.
+    /// Folds the bytes of the key (each parameter and the style id) without a
+    /// multiply: each SGR waits on the previous one's id.
     #[inline]
-    fn slot(key: u128) -> usize {
-        let (lo, hi) = (key as u64, (key >> 64) as u64);
-        ((lo ^ lo >> 9 ^ lo >> 25 ^ lo >> 41 ^ hi >> 41) & 63) as usize
+    fn slot(key: u64) -> usize {
+        let fold = key ^ key >> 32;
+        let fold = fold ^ fold >> 16;
+        ((fold ^ fold >> 8) & 63) as usize
     }
 
-    fn get(&self, key: u128) -> Option<(Style, StyleId)> {
+    fn get(&self, key: u64) -> Option<(Style, StyleId)> {
         let (k, style, id) = self.slots[Self::slot(key)];
         (k == key).then_some((style, id))
     }
 
-    fn put(&mut self, key: u128, style: Style, id: StyleId) {
+    fn put(&mut self, key: u64, style: Style, id: StyleId) {
         self.slots[Self::slot(key)] = (key, style, id);
     }
 }

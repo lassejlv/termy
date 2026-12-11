@@ -5,6 +5,7 @@ use super::{Margins, Terminal};
 use crate::parser::Params;
 
 /// Parameter `i`, with 0 or missing read as `default`.
+#[inline]
 fn arg(params: &Params, i: usize, default: u16) -> u16 {
     match params.get(i) {
         None | Some(0) => default,

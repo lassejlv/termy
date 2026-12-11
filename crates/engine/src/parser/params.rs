@@ -50,17 +50,20 @@ impl Params {
         }
     }
 
-    /// The parameters as one integer when there are at most 6 values (bits 0-104).
-    pub(crate) fn packed(&self) -> Option<u128> {
+    /// The parameters as one nonzero integer (bits 0-47) when there are at most
+    /// 5 values, all below 256.
+    pub(crate) fn packed(&self) -> Option<u64> {
         let n = self.len as usize;
-        if n > 6 {
+        if n > 5 {
             return None;
         }
-        let mut key = n as u128 | ((self.subparams & 0x3f) as u128) << 3;
+        let mut key = (n + 1) as u64 | ((self.subparams & 0x1f) as u64) << 3;
+        let mut all = 0;
         for (i, &v) in self.values[..n].iter().enumerate() {
-            key |= (v as u128) << (9 + 16 * i);
+            all |= v;
+            key |= (v as u64) << (8 + 8 * i);
         }
-        Some(key)
+        (all < 256).then_some(key)
     }
 
     pub(crate) fn clear(&mut self) {
