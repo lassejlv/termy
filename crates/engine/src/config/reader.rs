@@ -3,8 +3,10 @@
 
 use super::toml::{Item, Table, Value};
 use super::{
-    ACTIONS, Action, Chord, Config, ConfigWarning, MAX_SCROLLBACK, OptionAsAlt, Pos, TabBar, Theme,
-    parse_color,
+    ACTIONS, Action, Chord, Config, ConfigWarning, MAX_SCROLLBACK, NOT_SUPPORTED, OptionAsAlt, Pos,
+    ScrollbarStyle, ScrollbarVisibility, TabBar, TabBarPosition, TabCloseVisibility, TabStyle,
+    TabTitleMode, TabTitleSource, TabWidthMode, TermProgram, Theme, WindowsShell,
+    WorkingDirFallback, parse_color,
 };
 use crate::{CursorShape, Rgb};
 
@@ -50,6 +52,13 @@ impl Reader {
                     continue;
                 }
                 "keybindings" => Reader::keybindings,
+                "general" => Reader::general,
+                "tabs" => Reader::tabs,
+                "mouse" => Reader::mouse,
+                "tasks" => {
+                    self.warn(*key_pos, "`[tasks]` is not supported yet; ignored".into());
+                    continue;
+                }
                 _ => {
                     self.warn(*key_pos, format!("unknown section `{key}`"));
                     continue;
@@ -87,6 +96,11 @@ impl Reader {
             "builtin_symbols" => set(
                 &mut font.builtin_symbols,
                 boolean(path, v),
+                &mut self.warnings,
+            ),
+            "ui_family" => set(
+                &mut font.ui_family,
+                non_empty_string(path, v),
                 &mut self.warnings,
             ),
             _ => return false,
@@ -142,6 +156,40 @@ impl Reader {
                 float(path, v, 0.0, 1.0),
                 &mut self.warnings,
             ),
+            "width" | "height" => {
+                let window = &mut self.config.window;
+                let target = if field == "width" {
+                    &mut window.width
+                } else {
+                    &mut window.height
+                };
+                set(target, float(path, v, 100.0, 20_000.0), &mut self.warnings);
+            }
+            "opacity_cells"
+            | "blur"
+            | "chrome_contrast"
+            | "show_termy_in_titlebar"
+            | "progress_indicator" => {
+                let window = &mut self.config.window;
+                let target = match field {
+                    "opacity_cells" => &mut window.opacity_cells,
+                    "blur" => &mut window.blur,
+                    "chrome_contrast" => &mut window.chrome_contrast,
+                    "show_termy_in_titlebar" => &mut window.show_termy_in_titlebar,
+                    _ => &mut window.progress_indicator,
+                };
+                set(target, boolean(path, v), &mut self.warnings);
+            }
+            "scrollbar_visibility" => set(
+                &mut self.config.window.scrollbar_visibility,
+                choice(path, v, ScrollbarVisibility::NAMES),
+                &mut self.warnings,
+            ),
+            "scrollbar_style" => set(
+                &mut self.config.window.scrollbar_style,
+                choice(path, v, ScrollbarStyle::NAMES),
+                &mut self.warnings,
+            ),
             _ => return false,
         }
         true
@@ -189,22 +237,150 @@ impl Reader {
     }
 
     fn scrollback(&mut self, field: &str, path: &str, v: &Item) -> bool {
-        if field != "lines" {
-            return false;
+        let lines = |path, v| int(path, v, 0, MAX_SCROLLBACK as i64).map(|n| n as usize);
+        let scrollback = &mut self.config.scrollback;
+        match field {
+            "lines" => set(&mut scrollback.lines, lines(path, v), &mut self.warnings),
+            "inactive_tab_lines" => {
+                let value = match &v.value {
+                    Value::String(s) if s == "none" => Ok(None),
+                    _ => lines(path, v).map(Some),
+                };
+                set(
+                    &mut scrollback.inactive_tab_lines,
+                    value,
+                    &mut self.warnings,
+                );
+            }
+            _ => return false,
         }
-        let lines = int(path, v, 0, MAX_SCROLLBACK as i64).map(|n| n as usize);
-        set(&mut self.config.scrollback.lines, lines, &mut self.warnings);
         true
     }
 
     fn selection(&mut self, field: &str, path: &str, v: &Item) -> bool {
-        if field != "word_separators" {
+        let selection = &mut self.config.selection;
+        match field {
+            "word_separators" => {
+                let separators = string(path, v).map(str::to_owned);
+                set(
+                    &mut selection.word_separators,
+                    separators,
+                    &mut self.warnings,
+                );
+            }
+            "copy_on_select" => set(
+                &mut selection.copy_on_select,
+                boolean(path, v),
+                &mut self.warnings,
+            ),
+            "copy_on_select_toast" => set(
+                &mut selection.copy_on_select_toast,
+                boolean(path, v),
+                &mut self.warnings,
+            ),
+            _ => return false,
+        }
+        true
+    }
+
+    fn general(&mut self, field: &str, path: &str, v: &Item) -> bool {
+        if NOT_SUPPORTED.contains(&("general", field)) {
+            self.warn(v.pos, format!("`{path}` is not supported yet; ignored"));
+            return true;
+        }
+        let general = &mut self.config.general;
+        let target = match field {
+            "warn_on_quit" => &mut general.warn_on_quit,
+            "warn_on_quit_with_running_process" => &mut general.warn_on_quit_with_running_process,
+            "show_debug_overlay" => &mut general.show_debug_overlay,
+            "simple_mode" => {
+                // There is no settings window or command palette: simple mode is how Termy is.
+                if !matches!(v.value, Value::Boolean(true)) {
+                    let message = format!(
+                        "`{path}`: Termy always opens the config file and has no command palette; only `true` is supported"
+                    );
+                    self.warn(v.pos, message);
+                }
+                return true;
+            }
+            _ => return false,
+        };
+        set(target, boolean(path, v), &mut self.warnings);
+        true
+    }
+
+    fn tabs(&mut self, field: &str, path: &str, v: &Item) -> bool {
+        let tabs = &mut self.config.tabs;
+        let w = &mut self.warnings;
+        match field {
+            "tab_title_priority" => {
+                let sources = array(path, v).and_then(|items| {
+                    let mut sources = Vec::new();
+                    for item in items {
+                        let source = choice(path, item, TabTitleSource::NAMES)?;
+                        if !sources.contains(&source) {
+                            sources.push(source);
+                        }
+                    }
+                    Ok(sources)
+                });
+                set(&mut tabs.tab_title_priority, sources, w);
+            }
+            "tab_title_mode" => set(
+                &mut tabs.tab_title_mode,
+                choice(path, v, TabTitleMode::NAMES),
+                w,
+            ),
+            "tab_title_fallback"
+            | "tab_title_explicit_prefix"
+            | "tab_title_prompt_format"
+            | "tab_title_command_format" => {
+                let target = match field {
+                    "tab_title_fallback" => &mut tabs.tab_title_fallback,
+                    "tab_title_explicit_prefix" => &mut tabs.tab_title_explicit_prefix,
+                    "tab_title_prompt_format" => &mut tabs.tab_title_prompt_format,
+                    _ => &mut tabs.tab_title_command_format,
+                };
+                set(target, non_empty_string(path, v), w);
+            }
+            "tab_title_shell_integration" | "tab_switch_modifier_hints" | "sidebar_enabled" => {
+                let target = match field {
+                    "tab_title_shell_integration" => &mut tabs.tab_title_shell_integration,
+                    "tab_switch_modifier_hints" => &mut tabs.tab_switch_modifier_hints,
+                    _ => &mut tabs.sidebar_enabled,
+                };
+                set(target, boolean(path, v), w);
+            }
+            "tab_close_visibility" => set(
+                &mut tabs.tab_close_visibility,
+                choice(path, v, TabCloseVisibility::NAMES),
+                w,
+            ),
+            "tab_width_mode" => set(
+                &mut tabs.tab_width_mode,
+                choice(path, v, TabWidthMode::NAMES),
+                w,
+            ),
+            "tab_bar_position" => set(
+                &mut tabs.tab_bar_position,
+                choice(path, v, TabBarPosition::NAMES),
+                w,
+            ),
+            "tab_style" => set(&mut tabs.tab_style, choice(path, v, TabStyle::NAMES), w),
+            "sidebar_width" => set(&mut tabs.sidebar_width, float(path, v, 120.0, 420.0), w),
+            _ => return false,
+        }
+        true
+    }
+
+    fn mouse(&mut self, field: &str, path: &str, v: &Item) -> bool {
+        if field != "scroll_multiplier" {
             return false;
         }
-        let separators = string(path, v).map(str::to_owned);
+        let multiplier = float(path, v, 0.1, 1000.0);
         set(
-            &mut self.config.selection.word_separators,
-            separators,
+            &mut self.config.mouse.scroll_multiplier,
+            multiplier,
             &mut self.warnings,
         );
         true
@@ -279,6 +455,34 @@ impl Reader {
                 let features = &mut self.config.shell.integration_features;
                 set(&mut features.title, boolean(path, v), &mut self.warnings);
             }
+            "working_dir" => {
+                let dir = non_empty_string(path, v).map(Some);
+                set(&mut self.config.shell.working_dir, dir, &mut self.warnings);
+            }
+            "working_dir_fallback" => set(
+                &mut self.config.shell.working_dir_fallback,
+                choice(path, v, WorkingDirFallback::NAMES),
+                &mut self.warnings,
+            ),
+            "windows_shell" => set(
+                &mut self.config.shell.windows_shell,
+                choice(path, v, WindowsShell::NAMES),
+                &mut self.warnings,
+            ),
+            "term" => set(
+                &mut self.config.shell.term,
+                non_empty_string(path, v),
+                &mut self.warnings,
+            ),
+            "colorterm" => {
+                let value = non_empty_string(path, v).map(|s| (s != "none").then_some(s));
+                set(&mut self.config.shell.colorterm, value, &mut self.warnings);
+            }
+            "term_program" => set(
+                &mut self.config.shell.term_program,
+                choice(path, v, TermProgram::NAMES),
+                &mut self.warnings,
+            ),
             _ => return false,
         }
         true
@@ -396,6 +600,14 @@ impl Reader {
 
     /// `"chord" = "action"`, or `"none"` to unbind the chord.
     fn keybindings(&mut self, field: &str, path: &str, v: &Item) -> bool {
+        if field == "clear" {
+            match boolean(path, v) {
+                Ok(true) => self.config.keybindings.clear(),
+                Ok(false) => {}
+                Err(w) => self.warnings.push(w),
+            }
+            return true;
+        }
         let Some(chord) = Chord::parse(field) else {
             let message = format!(
                 "`{path}`: not a key chord; write modifiers (ctrl, shift, alt, super) and a key joined by `+`, e.g. \"ctrl+shift+c\""
@@ -534,4 +746,29 @@ pub(super) fn ansi_index(key: &str) -> Option<usize> {
         None => (0, key),
     };
     NAMES.iter().position(|n| *n == base).map(|i| i + bright)
+}
+
+/// One of `names` (any spelling, case-insensitive); the warning lists each value's first spelling.
+fn choice<T: Copy + PartialEq>(
+    path: &str,
+    item: &Item,
+    names: &[(&str, T)],
+) -> Result<T, ConfigWarning> {
+    let found = string(path, item)
+        .ok()
+        .and_then(|s| names.iter().find(|(n, _)| n.eq_ignore_ascii_case(s.trim())));
+    if let Some(&(_, value)) = found {
+        return Ok(value);
+    }
+    let mut canonical: Vec<String> = Vec::new();
+    for (i, (name, value)) in names.iter().enumerate() {
+        if names[..i].iter().all(|(_, v)| v != value) {
+            canonical.push(format!("\"{name}\""));
+        }
+    }
+    let expected = match canonical.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        _ => canonical.join(""),
+    };
+    Err(invalid(path, item, &expected))
 }

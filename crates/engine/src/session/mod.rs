@@ -38,11 +38,34 @@ pub struct SessionOptions {
 impl SessionOptions {
     /// Shell, scrollback, cursor and colors from `config`, at `cols` x `rows` cells.
     pub fn from_config(config: &Config, cols: u16, rows: u16) -> SessionOptions {
+        let shell = &config.shell;
+        let mut env = vec![
+            ("TERM".to_owned(), shell.term.clone()),
+            (
+                "COLORTERM".to_owned(),
+                shell.colorterm.clone().unwrap_or_default(),
+            ),
+            (
+                "TERM_PROGRAM".to_owned(),
+                shell.term_program.name().to_owned(),
+            ),
+        ];
+        env.extend(shell.env.iter().cloned());
+        let windows_shell = cfg!(windows)
+            .then(|| shell.windows_shell.program())
+            .flatten();
+        let cwd = match &shell.working_dir {
+            Some(dir) => Some(expand_home(dir)),
+            None => match shell.working_dir_fallback {
+                crate::config::WorkingDirFallback::Home => None,
+                crate::config::WorkingDirFallback::Process => std::env::current_dir().ok(),
+            },
+        };
         let mut pty = PtyOptions {
-            program: config.shell.program.clone(),
-            args: config.shell.args.clone(),
-            env: config.shell.env.clone(),
-            cwd: None,
+            program: shell.program.clone().or(windows_shell.map(str::to_owned)),
+            args: shell.args.clone(),
+            env,
+            cwd,
             cols,
             rows,
         };
@@ -53,6 +76,17 @@ impl SessionOptions {
             pty,
             terminal: config.terminal_options(cols, rows),
         }
+    }
+}
+
+/// `~` or `~/...` under `$HOME` (`%USERPROFILE%` on Windows).
+fn expand_home(dir: &str) -> std::path::PathBuf {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    match (dir.strip_prefix('~'), home) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            std::path::PathBuf::from(home).join(rest.trim_start_matches(['/', '\\']))
+        }
+        _ => dir.into(),
     }
 }
 

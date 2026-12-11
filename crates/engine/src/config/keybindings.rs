@@ -245,6 +245,11 @@ pub struct Keybindings {
 }
 
 impl Keybindings {
+    /// Removes every binding so far, defaults included (`clear = true`).
+    pub fn clear(&mut self) {
+        self.bindings.clear();
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &(Chord, Action)> {
         self.bindings.iter()
     }

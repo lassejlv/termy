@@ -4,12 +4,29 @@
 # (macOS also reads ~/Library/Application Support/termy/config.toml when only that exists).
 # Every key is optional; the values below are the defaults. Unknown keys and invalid values
 # are reported as warnings and fall back to the default; syntax errors report line:column.
+# Cmd+, (Ctrl+, elsewhere) opens this file; changes apply as soon as it is saved.
+#
+# Coming from Termy's previous config.txt: on first start Termy writes this file from it (the
+# old file stays untouched), carrying every setting over. Keys for features Termy doesn't have
+# yet are kept as `# not supported yet:` comments; setting one warns.
+
+[general]
+warn_on_quit = false                        # ask before every quit
+warn_on_quit_with_running_process = true    # ask before quitting while a tab runs a program
+show_debug_overlay = false                  # FPS, CPU and memory in a corner of the window
+simple_mode = true                          # always: there is no settings window or command palette
+# Not supported yet (they parse, and warn): auto_update, multiplexer_enabled, tmux_enabled,
+# tmux_persistence, tmux_exclusive, tmux_binary, tmux_command_prefix,
+# tmux_show_active_pane_border, native_tab_persistence, native_layout_autosave,
+# native_buffer_persistence, onboarding_complete, command_palette_show_keybinds,
+# inspector_height, app_icon; also [tasks.<name>] tables.
 
 [font]
 family = "JetBrains Mono"   # any installed font family
 size = 14.0                 # points, 1 to 200
 line_height = 1.2           # multiple of the font's line height, 0.5 to 3
 builtin_symbols = true      # Nerd Font icons from the bundled Symbols Nerd Font Mono when no installed font has them
+# ui_family = ".SystemUIFont"  # tab bar and other chrome; default: the system UI font on macOS, `family` elsewhere
 
 [window]
 padding = { x = 12, y = 10 }   # pixels between the window edge and the grid, 0 to 1000
@@ -18,6 +35,15 @@ translucent = true             # blur the desktop behind the window (macOS, Wind
                                # 30% of the background (50% on Wayland), or opacity when below 1
 tab_bar = "auto"               # "auto" (with two tabs or more), "always" or "never"
 inactive_pane_dim = 0.15       # how much the background veils panes without focus, 0 to 1
+width = 1280                   # first window size in pixels, before a size was remembered
+height = 820
+opacity_cells = false          # opacity also applies to cells with their own background color
+blur = false                   # blur what shows through a translucent window (vibrancy on macOS)
+chrome_contrast = false        # more contrast on the tab bar and other chrome
+show_termy_in_titlebar = true
+progress_indicator = true      # progress bars (OSC 9;4) in the tab and the Dock
+scrollbar_visibility = "on_scroll"   # "off", "always" or "on_scroll"
+scrollbar_style = "neutral"          # "neutral", "muted_theme" or "theme"
 
 [cursor]
 style = "block"   # "block", "bar" or "underline"
@@ -27,10 +53,16 @@ blink = true
 option_as_alt = "none"   # macOS: Option keys that act as Alt: "none", "left", "right" or "both"
 
 [scrollback]
-lines = 10000   # lines of history, 0 to 100000
+lines = 10000             # lines of history, 0 to 100000
+inactive_tab_lines = 250  # history kept for a tab that isn't shown; "none" keeps `lines`
 
 [selection]
 word_separators = "\"'`()[]{}<>|;,│"   # besides whitespace, characters that end a double-clicked word
+copy_on_select = false        # copy a selection as soon as it is made
+copy_on_select_toast = true   # with a notice when that happens
+
+[mouse]
+scroll_multiplier = 3   # lines per wheel notch, 0.1 to 1000
 
 [shell]
 # program = "/bin/zsh"   # default: $SHELL, else your passwd shell, else /bin/sh, as a login shell
@@ -39,16 +71,26 @@ env = {}                 # extra environment, e.g. { EDITOR = "nvim" }; TERM, CO
 integration = "auto"     # "auto": bash, zsh and fish send prompt/command marks (OSC 133), no dotfile edits; "none"
 integration_cwd = true   # the shell reports its directory (OSC 7): new windows open there
 integration_title = true # the window title shows the directory, and the running command (zsh)
+# working_dir = "~/src"  # where new sessions start; default: the directory a window was opened from, else:
+working_dir_fallback = "home"   # "home", or "process" (Termy's own working directory)
+windows_shell = "auto"   # Windows, without `program`: "auto" (%COMSPEC%), "cmd", "powershell", "pwsh" or "git_bash"
+term = "xterm-256color"  # TERM for programs
+colorterm = "truecolor"  # COLORTERM for programs; "none" leaves it empty
+term_program = "ghostty" # TERM_PROGRAM: "ghostty" (programs turn on Ghostty-only features, such as Claude Code's progress bar) or "termy"
 
 # What programs may do with the clipboard through OSC 52 (as tmux, vim and ssh sessions use it).
 [clipboard]
 read = "ask"     # "ask": the window asks before a program reads it; "allow"; "deny"
 write = "allow"  # "allow" or "deny"
 
-# `name` picks a built-in theme: "tokyo-night" (the default), "catppuccin-mocha",
-# "catppuccin-latte", "gruvbox-dark", "nord", "solarized-light" or "one-dark". To follow the
-# system's light or dark appearance, give both: name = { light = "catppuccin-latte", dark = "tokyo-night" }.
-# The other keys override the theme's colors ("#rrggbb"); the values below are Tokyo Night's.
+# `name` picks a built-in theme, in any spelling ("Tokyo Night", "tokyo_night"): Termy's own
+# "termy" and "termy-light", the 818 themes of iTerm2-Color-Schemes ("dracula", "nord",
+# "gruvbox-dark", "catppuccin-mocha", "solarized-dark", ...), and "tokyo-night", "one-dark",
+# "monokai", "palenight", "solarized-light". To follow the system's light or dark appearance,
+# give both: name = { light = "termy-light", dark = "termy" } ("shell-decide" is that pair).
+# The other keys override the theme's colors ("#rrggbb"): foreground (fg), background (bg),
+# cursor, selection, palette, or single colors black, red, green, yellow, blue, magenta, cyan,
+# white, bright_black .. bright_white (also color0 .. color15). The values below are the default's.
 [theme]
 name = "tokyo-night"
 foreground = "#c0caf5"
@@ -62,10 +104,27 @@ palette = [
   "#414868", "#ff899d", "#9fe044", "#faba4a", "#8db0ff", "#c7a9ff", "#a4daff", "#c0caf5",
 ]
 
+[tabs]
+tab_title_mode = "smart"                   # "smart", "shell", "explicit" or "static": which title sources apply
+# tab_title_priority = ["manual", "explicit", "shell", "fallback"]  # explicit order of sources, overrides the mode
+tab_title_fallback = "Terminal"            # title when no source has one
+tab_title_explicit_prefix = "termy:tab:"   # OSC 0/2 titles starting with this set the tab title explicitly
+tab_title_shell_integration = true         # shell integration may title tabs
+tab_title_prompt_format = "{cwd}"          # title at the prompt
+tab_title_command_format = "{command}"     # title while a command runs
+tab_close_visibility = "hover"             # "hover", "active_hover" or "always"
+tab_width_mode = "uniform"                 # "uniform", "stable", "active_grow" or "active_grow_sticky"
+tab_bar_position = "top"                   # "top" or "right" (a sidebar)
+tab_style = "native"                       # "native" (macOS window tabs) or "custom"
+tab_switch_modifier_hints = true           # number badges on the first nine tabs while the modifier is held
+sidebar_enabled = false                    # the workspace sidebar
+sidebar_width = 200                        # its width, 120 to 420
+
 # Chords the window handles instead of sending them to the terminal: "modifiers+key" = "action".
 # Modifiers are ctrl, shift, alt (option) and super (cmd); the key is one character or a name:
 # enter, tab, escape, space, backspace, delete, insert, home, end, page_up, page_down, up, down,
-# left, right, f1 to f24, plus, minus, equal. "none" unbinds a default so the application gets it.
+# left, right, f1 to f24, plus, minus, equal. "none" unbinds a default so the application gets it;
+# clear = true (first) removes every default.
 # Actions: copy, paste, new_window, font_size_up, font_size_down, font_size_reset, search,
 # scroll_page_up, scroll_page_down, scroll_to_top, scroll_to_bottom, scroll_to_prompt_prev,
 # scroll_to_prompt_next, select_last_output, clear_scrollback, new_tab, close_tab, next_tab,

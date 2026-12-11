@@ -24,7 +24,27 @@ cargo run -p termy --release    # a window running your shell
 
 **Icons and symbols.** Box drawing, blocks, braille, sextants, powerline separators and the marks agent TUIs use (Claude Code's ⏺ ⎿ ⏵⏵ ⏸) are drawn by termy, so they line up and take the program's colours with any font. Nerd Font icons (the Private Use Area) come from the configured font when it has them, else from Symbols Nerd Font Mono 3.5.1, which termy bundles ([license](crates/app/assets/SymbolsNerdFontMono-LICENSE.txt)). The bundled font adds 2.6 MB to the binary and is registered at startup in place of Rune's built-in Inter, which the window doesn't use; `[font] builtin_symbols = false` turns it off (read at startup). An icon followed by a blank cell draws over both, as kitty and Ghostty do.
 
-**Themes.** `[theme] name` picks a built-in theme: `tokyo-night` (the default), `catppuccin-mocha`, `catppuccin-latte`, `gruvbox-dark`, `nord`, `solarized-light`, `one-dark`. `name = { light = "catppuccin-latte", dark = "tokyo-night" }` follows the system's light or dark appearance. The other `[theme]` keys (`foreground`, `background`, `cursor`, `selection`, `palette`) override the theme's colors.
+**Coming from Termy's previous version.** On first start, when `config.toml` doesn't exist but the old `config.txt` does (same folder; `%APPDATA%\termy` on Windows), Termy writes `config.toml` from it and leaves `config.txt` untouched. Every old key has a place; the file's header lists anything that couldn't be carried over (unknown keys, keybind actions and key sequences without an equivalent, tasks). Old theme names (`termy`, `termy-light`, the iTerm2 collection, `shell-decide`) keep their exact colors.
+
+| Old keys | New place | Status |
+| --- | --- | --- |
+| `theme`, `theme_mode`, `theme_light`, `theme_dark`, `[colors]` | `[theme] name` (a light/dark pair for `theme_mode = system`), color keys | works |
+| `font_family`, `font_size`, `line_height`, `ui_font_family` | `[font] family`, `size`, `line_height`, `ui_family` | works; `ui_family`: app wiring pending |
+| `cursor_style`, `cursor_blink` | `[cursor] style`, `blink` | works |
+| `padding_x`, `padding_y`, `background_opacity`, `auto_hide_tabbar`, `pane_focus_effect`, `pane_focus_strength` | `[window] padding`, `opacity`, `tab_bar`, `inactive_pane_dim` | works |
+| `window_width`, `window_height`, `background_opacity_cells`, `background_blur`, `chrome_contrast`, `show_termy_in_titlebar`, `progress_indicator_enabled`, `scrollbar_visibility`, `scrollbar_style` | `[window] width`, `height`, `opacity_cells`, `blur`, `chrome_contrast`, `show_termy_in_titlebar`, `progress_indicator`, `scrollbar_*` | read; app wiring pending |
+| `scrollback_history`, `inactive_tab_scrollback` | `[scrollback] lines`, `inactive_tab_lines` | `lines` works; `inactive_tab_lines` app wiring pending |
+| `copy_on_select`, `copy_on_select_toast`, `mouse_scroll_multiplier` | `[selection]`, `[mouse] scroll_multiplier` | read; app wiring pending |
+| `shell`, `windows_shell`, `working_dir`, `working_dir_fallback`, `term`, `colorterm`, `term_program`, `shell_integration_enabled` | `[shell] program`, `windows_shell`, `working_dir`, `working_dir_fallback`, `term`, `colorterm`, `term_program`, `integration` | works |
+| `macos_option_as_alt` | `[keyboard] option_as_alt` | works |
+| `clipboard_read` | `[clipboard] read` | works (the "ask" prompt: app wiring pending) |
+| `warn_on_quit`, `warn_on_quit_with_running_process`, `show_debug_overlay` | `[general]` | read; app wiring pending |
+| `tab_title_*` (7), `tab_close_visibility`, `tab_width_mode`, `tab_bar_position`, `tab_style`, `tab_switch_modifier_hints`, `sidebar_enabled`, `sidebar_width` | `[tabs]`, same names | read; app wiring pending |
+| `keybind = trigger=action`, `keybind = clear` | `[keybindings] "chord" = "action"`, `clear = true` | works for actions that exist (others listed in the header) |
+| `simple_mode` | none | always on: no settings window or command palette; Cmd/Ctrl+, opens the file |
+| `auto_update`, `multiplexer_enabled`, `tmux_*` (6), `native_*_persistence`/`autosave` (3), `onboarding_complete`, `command_palette_show_keybinds`, `inspector_height`, `app_icon`, `task.*` | `[general]` (kept as comments), `[tasks]` | not supported yet: parse and warn |
+
+**Themes.** `[theme] name` picks a built-in theme, in any spelling: Termy's `termy` and `termy-light`, the 818 themes of [iTerm2-Color-Schemes](https://github.com/mbadolato/iTerm2-Color-Schemes) (`dracula`, `nord`, `gruvbox-dark`, ...) and `tokyo-night`, `one-dark`, `monokai`, `palenight`, `solarized-light`, `catppuccin-latte`. `name = { light = "catppuccin-latte", dark = "tokyo-night" }` follows the system's light or dark appearance. The other `[theme]` keys (`foreground`, `background`, `cursor`, `selection`, `palette`) override the theme's colors.
 
 **Keybindings.** `[keybindings]` maps chords to actions, e.g. `"ctrl+shift+t" = "new_window"`, and `"ctrl+=" = "none"` gives a chord back to the application. The defaults:
 

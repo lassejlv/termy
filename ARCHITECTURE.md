@@ -327,7 +327,8 @@ pub struct Config { pub font: FontConfig, pub window: WindowConfig, pub cursor: 
 // FontConfig { family: String, size: f32, line_height: f32 }   WindowConfig { padding: Padding { x: u16, y: u16 }, opacity: f32 }
 // CursorConfig { shape: CursorShape, blink: bool } (TOML key `cursor.style`)   KeyboardConfig { option_as_alt: OptionAsAlt }  (None | Left | Right | Both)   ScrollbackConfig { lines: usize }  (≤ MAX_SCROLLBACK = 100 000)   SelectionConfig { word_separators: String }
 // ShellConfig { program: Option<String>, args: Vec<String>, env: Vec<(String, String)> }
-// Theme { foreground, background, cursor, selection: Rgb, palette: [Rgb; 16] }   (terminal's Rgb; default theme Tokyo Night)
+// Theme { foreground, background, cursor, selection: Rgb, palette: [Rgb; 16] }   (terminal's Rgb)
+// plus general: GeneralConfig, tabs: TabsConfig, mouse: MouseConfig, clipboard: ClipboardPolicy, keybindings, light_theme
 impl Config {
     pub fn load() -> (Config, Vec<ConfigWarning>);          // default path; unreadable/invalid file = defaults + warning
     pub fn from_path(path: &Path) -> Result<(Config, Vec<ConfigWarning>), ConfigError>;
@@ -339,7 +340,11 @@ pub struct ConfigWarning { pub pos: Option<Pos>, pub message: String }   // Disp
 pub enum ConfigError { Io(io::Error), Parse(ParseError) }                 // ParseError { pos: Pos, message }
 ```
 
-`config.example.toml` at the repository root documents every key with its default; a test keeps it in sync with `Config::default()`. The TOML subset (`config/toml.rs`) supports comments, bare/quoted/dotted keys, `[tables]`, basic and literal strings with escapes, integers (dec/hex/oct/bin, `_` separators), floats (incl. `inf`/`nan`), booleans, multi-line arrays and inline tables; multi-line strings, dates and `[[arrays of tables]]` are rejected with an error. Nesting (arrays, inline tables, dotted-key parts) is capped at 64 levels and a table at 1024 keys, so any input parses in linear time without overflowing the stack.
+`config.example.toml` at the repository root documents every key with its default; a test keeps it in sync with `Config::default()`. Sections: `[general]`, `[font]`, `[window]`, `[cursor]`, `[keyboard]`, `[scrollback]`, `[selection]`, `[mouse]`, `[shell]`, `[clipboard]`, `[tabs]`, `[theme]`, `[keybindings]`. `config/sections.rs` holds the app-side ones (`GeneralConfig`, `TabsConfig`, `MouseConfig`) and their enums (each with every old spelling in `NAMES`), and `NOT_SUPPORTED`: keys of Termy's previous config whose features don't exist yet, which parse and warn.
+
+Themes (`config/themes.rs`): Termy's old built-ins as data, `themes/termy.tsv` (termy, termy-light, tokyo-night, solarized-dark, one-dark, monokai, palenight) and `themes/collection.tsv` (818 iTerm2-Color-Schemes themes, MIT), one line each; then the rewrite's own (`THEMES`) for ids the old set lacks. `Theme::named` matches any spelling the old `normalize_theme_id` did; an id in both sets keeps the old colors. 148 KiB of binary.
+
+Migration (`config/legacy.rs`): `Config::load` finds no `config.toml` but the old `config.txt` (same folder; `%APPDATA%\termy` on Windows) and writes `config.toml` from it, leaving `config.txt` alone. Every old key maps (`SIMPLE` plus special cases: theme pair, padding, pane focus to `inactive_pane_dim`, `auto_hide_tabbar`, `macos_option_as_alt`, `[colors]`); keybinds become chords (`secondary` = Cmd on macOS, Ctrl elsewhere; old action names mapped, later binds of a chord win, `clear` kept); unsupported keys are written as `# not supported yet:` comments; anything else (unknown keys, actions without an equivalent, key sequences, tasks) is listed in the header. Golden tests migrate the old `default_config.txt` and a heavily customised sample. The TOML subset (`config/toml.rs`) supports comments, bare/quoted/dotted keys, `[tables]`, basic and literal strings with escapes, integers (dec/hex/oct/bin, `_` separators), floats (incl. `inf`/`nan`), booleans, multi-line arrays and inline tables; multi-line strings, dates and `[[arrays of tables]]` are rejected with an error. Nesting (arrays, inline tables, dotted-key parts) is capped at 64 levels and a table at 1024 keys, so any input parses in linear time without overflowing the stack.
 
 ### session
 

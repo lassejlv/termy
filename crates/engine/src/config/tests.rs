@@ -68,7 +68,8 @@ palette = [
             family: "Iosevka Term".into(),
             size: 13.5,
             line_height: 1.0,
-            builtin_symbols: false
+            builtin_symbols: false,
+            ..Config::default().font
         }
     );
     assert_eq!(
@@ -78,7 +79,8 @@ palette = [
             opacity: 0.9,
             translucent: false,
             tab_bar: TabBar::Always,
-            inactive_pane_dim: 0.3
+            inactive_pane_dim: 0.3,
+            ..Config::default().window
         }
     );
     assert_eq!(
@@ -670,4 +672,207 @@ fn old_color_keys_override_palette_slots() {
         "[theme]\ncolor16 = \"#000000\"\ncolor01 = \"#000000\"\npurple = \"#000000\"\nred = \"red\"\n",
     );
     assert_eq!(warnings.len(), 4, "{warnings:?}");
+}
+
+#[test]
+fn every_carried_over_key_reads() {
+    let (c, warnings) = load(
+        r#"
+[general]
+warn_on_quit = true
+warn_on_quit_with_running_process = false
+show_debug_overlay = true
+simple_mode = true
+
+[font]
+ui_family = "Inter"
+
+[window]
+width = 1000
+height = 600.5
+opacity_cells = true
+blur = true
+chrome_contrast = true
+show_termy_in_titlebar = false
+progress_indicator = false
+scrollbar_visibility = "always"
+scrollbar_style = "muted_theme"
+
+[scrollback]
+inactive_tab_lines = 99
+
+[selection]
+copy_on_select = true
+copy_on_select_toast = false
+
+[mouse]
+scroll_multiplier = 0.5
+
+[shell]
+working_dir = "~/src"
+working_dir_fallback = "process"
+windows_shell = "pwsh"
+term = "xterm-ghostty"
+colorterm = "24bit"
+term_program = "termy"
+
+[tabs]
+tab_title_priority = ["explicit", "fallback", "explicit"]
+tab_title_mode = "static"
+tab_title_fallback = "T"
+tab_title_explicit_prefix = "x:"
+tab_title_shell_integration = false
+tab_title_prompt_format = "{cwd} $"
+tab_title_command_format = "> {command}"
+tab_close_visibility = "active_hover"
+tab_width_mode = "active_grow_sticky"
+tab_bar_position = "right"
+tab_style = "custom"
+tab_switch_modifier_hints = false
+sidebar_enabled = true
+sidebar_width = 300
+"#,
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(
+        c.general,
+        GeneralConfig {
+            warn_on_quit: true,
+            warn_on_quit_with_running_process: false,
+            show_debug_overlay: true
+        }
+    );
+    assert_eq!(c.font.ui_family, "Inter");
+    let w = &c.window;
+    assert_eq!((w.width, w.height), (1000.0, 600.5));
+    assert!(w.opacity_cells && w.blur && w.chrome_contrast);
+    assert!(!w.show_termy_in_titlebar && !w.progress_indicator);
+    assert_eq!(w.scrollbar_visibility, ScrollbarVisibility::Always);
+    assert_eq!(w.scrollbar_style, ScrollbarStyle::MutedTheme);
+    assert_eq!(c.scrollback.inactive_tab_lines, Some(99));
+    assert!(c.selection.copy_on_select && !c.selection.copy_on_select_toast);
+    assert_eq!(c.mouse.scroll_multiplier, 0.5);
+    let s = &c.shell;
+    assert_eq!(s.working_dir.as_deref(), Some("~/src"));
+    assert_eq!(s.working_dir_fallback, WorkingDirFallback::Process);
+    assert_eq!(s.windows_shell, WindowsShell::PowerShellCore);
+    assert_eq!(s.windows_shell.program(), Some("pwsh.exe"));
+    assert_eq!(
+        (s.term.as_str(), s.colorterm.as_deref()),
+        ("xterm-ghostty", Some("24bit"))
+    );
+    assert_eq!(s.term_program, TermProgram::Termy);
+    let t = &c.tabs;
+    assert_eq!(
+        t.tab_title_priority,
+        [TabTitleSource::Explicit, TabTitleSource::Fallback]
+    );
+    assert_eq!(
+        t.title_sources(),
+        [TabTitleSource::Explicit, TabTitleSource::Fallback]
+    );
+    assert_eq!(t.tab_title_mode, TabTitleMode::Static);
+    assert_eq!(
+        (
+            t.tab_title_fallback.as_str(),
+            t.tab_title_explicit_prefix.as_str()
+        ),
+        ("T", "x:")
+    );
+    assert!(!t.tab_title_shell_integration && !t.tab_switch_modifier_hints && t.sidebar_enabled);
+    assert_eq!(t.tab_title_prompt_format, "{cwd} $");
+    assert_eq!(t.tab_title_command_format, "> {command}");
+    assert_eq!(t.tab_close_visibility, TabCloseVisibility::ActiveHover);
+    assert_eq!(t.tab_width_mode, TabWidthMode::ActiveGrowSticky);
+    assert_eq!(t.tab_bar_position, TabBarPosition::Right);
+    assert_eq!(t.tab_style, TabStyle::Custom);
+    assert_eq!(t.sidebar_width, 300.0);
+
+    let (c, _) = load("scrollback.inactive_tab_lines = \"none\"\nshell.colorterm = \"none\"\n");
+    assert_eq!(c.scrollback.inactive_tab_lines, None);
+    assert_eq!(c.shell.colorterm, None);
+    let (c, _) = load("tabs.tab_title_mode = \"shell\"");
+    assert_eq!(
+        c.tabs.title_sources(),
+        [
+            TabTitleSource::Manual,
+            TabTitleSource::Shell,
+            TabTitleSource::Fallback
+        ]
+    );
+}
+
+#[test]
+fn carried_over_keys_warn_on_bad_values_and_unsupported_features() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "window.scrollbar_style = \"loud\"",
+            "`window.scrollbar_style` must be \"neutral\", \"muted_theme\" or \"theme\", got \"loud\"",
+        ),
+        (
+            "tabs.tab_style = 3",
+            "`tabs.tab_style` must be \"native\" or \"custom\", got 3",
+        ),
+        (
+            "tabs.tab_title_priority = [\"nope\"]",
+            "`tabs.tab_title_priority` must be \"manual\", \"explicit\", \"shell\" or \"fallback\"",
+        ),
+        (
+            "tabs.sidebar_width = 50",
+            "`tabs.sidebar_width` must be a number from 120 to 420",
+        ),
+        (
+            "mouse.scroll_multiplier = 0",
+            "`mouse.scroll_multiplier` must be a number from 0.1 to 1000",
+        ),
+        (
+            "window.width = 10",
+            "`window.width` must be a number from 100 to 20000",
+        ),
+        (
+            "shell.term = \"\"",
+            "`shell.term` must be a non-empty string",
+        ),
+        (
+            "shell.windows_shell = \"zsh\"",
+            "`shell.windows_shell` must be \"auto\", \"cmd\", \"powershell\", \"pwsh\" or \"git_bash\"",
+        ),
+        (
+            "general.tmux_enabled = true",
+            "`general.tmux_enabled` is not supported yet; ignored",
+        ),
+        (
+            "general.auto_update = false",
+            "`general.auto_update` is not supported yet; ignored",
+        ),
+        ("general.simple_mode = false", "only `true` is supported"),
+        (
+            "[tasks.build]\ncommand = \"make\"",
+            "`[tasks]` is not supported yet; ignored",
+        ),
+        ("general.whatever = 1", "unknown key `general.whatever`"),
+    ];
+    for (src, want) in cases {
+        let (config, warnings) = load(src);
+        assert_eq!(warnings.len(), 1, "{src}: {warnings:?}");
+        assert!(
+            warnings[0].contains(want),
+            "{src}: {:?} lacks {want:?}",
+            warnings[0]
+        );
+        assert_eq!(config.tabs, TabsConfig::default(), "{src}");
+    }
+    for (section, key) in NOT_SUPPORTED {
+        let (_, warnings) = load(&format!("{section}.{key} = 1"));
+        assert_eq!(warnings.len(), 1, "{section}.{key}");
+    }
+}
+
+#[test]
+fn keybindings_clear_removes_the_defaults() {
+    let (c, warnings) = load("[keybindings]\nclear = true\n\"ctrl+shift+x\" = \"copy\"\n");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let x = Chord::parse("ctrl+shift+x").unwrap();
+    let bound: Vec<_> = c.keybindings.iter().copied().collect();
+    assert_eq!(bound, [(x, Action::Copy)]);
 }

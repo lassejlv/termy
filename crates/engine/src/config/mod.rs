@@ -2,7 +2,9 @@
 //! warnings and keep their defaults; only syntax errors fail a parse.
 
 mod keybindings;
+mod legacy;
 mod reader;
+mod sections;
 mod themes;
 mod toml;
 mod watch;
@@ -13,12 +15,18 @@ use std::path::{Path, PathBuf};
 
 use crate::{CursorShape, Palette, Rgb, TerminalOptions};
 pub use keybindings::{ACTIONS, Action, Chord, ChordKey, ChordMods, Keybindings, Side};
+pub use sections::{
+    GeneralConfig, MouseConfig, NOT_SUPPORTED, ScrollbarStyle, ScrollbarVisibility, TabBarPosition,
+    TabCloseVisibility, TabStyle, TabTitleMode, TabTitleSource, TabWidthMode, TabsConfig,
+    TermProgram, WindowsShell, WorkingDirFallback,
+};
 pub use themes::{THEMES, theme_names};
 pub use toml::{ParseError, Pos};
 pub use watch::{Watch, watch};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
+    pub general: GeneralConfig,
     pub font: FontConfig,
     pub window: WindowConfig,
     pub cursor: CursorConfig,
@@ -33,6 +41,8 @@ pub struct Config {
     /// The theme for a light system appearance, when `[theme] name` gives one.
     pub light_theme: Option<Theme>,
     pub keybindings: Keybindings,
+    pub tabs: TabsConfig,
+    pub mouse: MouseConfig,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -45,6 +55,8 @@ pub struct FontConfig {
     /// Draw Nerd Font icons (Private Use Area) with the app's bundled symbol font when no
     /// installed font has them.
     pub builtin_symbols: bool,
+    /// The font of the tab bar and other window chrome (not the terminal cells).
+    pub ui_family: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -57,6 +69,20 @@ pub struct WindowConfig {
     pub tab_bar: TabBar,
     /// How much the window background veils panes without focus: 0 (not at all) – 1 (hidden).
     pub inactive_pane_dim: f32,
+    /// The first window's size in logical pixels, before a size was remembered.
+    pub width: f32,
+    pub height: f32,
+    /// `opacity` applies to cells with their own background color too.
+    pub opacity_cells: bool,
+    /// Blur what shows through a translucent window (vibrancy on macOS).
+    pub blur: bool,
+    /// More contrast on the window chrome (tab bar, notices).
+    pub chrome_contrast: bool,
+    pub show_termy_in_titlebar: bool,
+    /// Progress bars (OSC 9;4) in the tab and the Dock.
+    pub progress_indicator: bool,
+    pub scrollbar_visibility: ScrollbarVisibility,
+    pub scrollbar_style: ScrollbarStyle,
 }
 
 /// When the window shows its tab bar.
@@ -101,6 +127,8 @@ pub enum OptionAsAlt {
 pub struct ScrollbackConfig {
     /// Lines kept above the screen, at most [`MAX_SCROLLBACK`].
     pub lines: usize,
+    /// The smaller history of a tab that is not shown; `None` keeps `lines`.
+    pub inactive_tab_lines: Option<usize>,
 }
 
 pub const MAX_SCROLLBACK: usize = 100_000;
@@ -110,6 +138,10 @@ pub struct SelectionConfig {
     /// Characters besides whitespace that end a word for double-click selection
     /// ([`crate::Terminal::set_word_separators`]).
     pub word_separators: String,
+    /// Copy a selection to the clipboard as soon as it is made.
+    pub copy_on_select: bool,
+    /// Show a notice when that happens.
+    pub copy_on_select_toast: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,6 +154,16 @@ pub struct ShellConfig {
     pub integration: bool,
     /// `integration_cwd`, `integration_title`.
     pub integration_features: crate::shell_integration::Features,
+    /// The directory new sessions start in (`~` expands); `None`: `working_dir_fallback`.
+    pub working_dir: Option<String>,
+    pub working_dir_fallback: WorkingDirFallback,
+    /// Windows: the shell to run when `program` is unset.
+    pub windows_shell: WindowsShell,
+    /// `TERM` for programs.
+    pub term: String,
+    /// `COLORTERM` for programs; `None` leaves it empty.
+    pub colorterm: Option<String>,
+    pub term_program: TermProgram,
 }
 
 impl Default for ShellConfig {
@@ -132,6 +174,12 @@ impl Default for ShellConfig {
             env: Vec::new(),
             integration: true,
             integration_features: crate::shell_integration::Features::default(),
+            working_dir: None,
+            working_dir_fallback: WorkingDirFallback::default(),
+            windows_shell: WindowsShell::default(),
+            term: "xterm-256color".into(),
+            colorterm: Some("truecolor".into()),
+            term_program: TermProgram::default(),
         }
     }
 }
@@ -161,11 +209,17 @@ fn parse_color(s: &str) -> Option<Rgb> {
 impl Default for Config {
     fn default() -> Self {
         Config {
+            general: GeneralConfig::default(),
             font: FontConfig {
                 family: "JetBrains Mono".into(),
                 size: 14.0,
                 line_height: 1.2,
                 builtin_symbols: true,
+                ui_family: if cfg!(target_os = "macos") {
+                    ".SystemUIFont".into()
+                } else {
+                    "JetBrains Mono".into()
+                },
             },
             window: WindowConfig {
                 padding: Padding { x: 12, y: 10 },
@@ -173,15 +227,29 @@ impl Default for Config {
                 translucent: true,
                 tab_bar: TabBar::Auto,
                 inactive_pane_dim: 0.15,
+                width: 1280.0,
+                height: 820.0,
+                opacity_cells: false,
+                blur: false,
+                chrome_contrast: false,
+                show_termy_in_titlebar: true,
+                progress_indicator: true,
+                scrollbar_visibility: ScrollbarVisibility::default(),
+                scrollbar_style: ScrollbarStyle::default(),
             },
             cursor: CursorConfig {
                 shape: CursorShape::Block,
                 blink: true,
             },
             keyboard: KeyboardConfig::default(),
-            scrollback: ScrollbackConfig { lines: 10_000 },
+            scrollback: ScrollbackConfig {
+                lines: 10_000,
+                inactive_tab_lines: Some(250),
+            },
             selection: SelectionConfig {
                 word_separators: crate::DEFAULT_WORD_SEPARATORS.to_owned(),
+                copy_on_select: false,
+                copy_on_select_toast: true,
             },
             shell: ShellConfig::default(),
             clipboard: crate::ClipboardPolicy {
@@ -191,6 +259,8 @@ impl Default for Config {
             theme: Theme::default(),
             light_theme: None,
             keybindings: Keybindings::default(),
+            tabs: TabsConfig::default(),
+            mouse: MouseConfig::default(),
         }
     }
 }
@@ -274,12 +344,34 @@ impl Config {
     }
 
     /// Loads [`Config::default_path`]. A missing file gives the defaults; an unreadable or
-    /// invalid one gives the defaults plus a warning.
+    /// invalid one gives the defaults plus a warning. When the file is missing but Termy's
+    /// previous `config.txt` exists, it is first migrated into a new `config.toml` (the old
+    /// file stays as it was), with a notice among the warnings.
     pub fn load() -> (Config, Vec<ConfigWarning>) {
         let Some(path) = Config::default_path() else {
             return (Config::default(), Vec::new());
         };
-        match Config::from_path(&path) {
+        let mut notices = Vec::new();
+        if let Some(old) = legacy::legacy_path() {
+            match legacy::migrate_file(&old, &path) {
+                Ok(true) => notices.push(ConfigWarning {
+                    pos: None,
+                    message: format!("migrated {} to {}", old.display(), path.display()),
+                }),
+                Ok(false) => {}
+                Err(e) => notices.push(ConfigWarning {
+                    pos: None,
+                    message: format!("could not migrate {}: {e}", old.display()),
+                }),
+            }
+        }
+        let (config, warnings) = Config::load_from(&path);
+        notices.extend(warnings);
+        (config, notices)
+    }
+
+    fn load_from(path: &Path) -> (Config, Vec<ConfigWarning>) {
+        match Config::from_path(path) {
             Ok(loaded) => loaded,
             Err(ConfigError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
                 (Config::default(), Vec::new())
