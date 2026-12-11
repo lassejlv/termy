@@ -254,6 +254,7 @@ impl Terminal {
 
     /// Switches to the alternate screen, optionally clearing it.
     pub(super) fn enter_alt_screen(&mut self, clear: bool) {
+        let pointer = self.pointer_shape();
         if !self.alt_active {
             std::mem::swap(&mut self.grid, &mut self.inactive);
             self.alt_active = true;
@@ -267,9 +268,11 @@ impl Terminal {
         }
         self.damage.mark_all();
         self.fit_cursor();
+        self.pointer_shape_changed(pointer);
     }
 
     pub(super) fn exit_alt_screen(&mut self) {
+        let pointer = self.pointer_shape();
         if self.alt_active {
             std::mem::swap(&mut self.grid, &mut self.inactive);
             self.alt_active = false;
@@ -277,5 +280,6 @@ impl Terminal {
             self.damage.mark_all();
             self.fit_cursor();
         }
+        self.pointer_shape_changed(pointer);
     }
 }

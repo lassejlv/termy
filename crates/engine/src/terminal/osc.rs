@@ -105,6 +105,7 @@ impl Terminal {
                     self.osc_dynamic_color(command + i as u16, spec, st);
                 }
             }
+            22 => self.osc_pointer_shape(rest, st),
             52 => self.osc_clipboard(rest),
             133 => self.osc_shell_mark(rest),
             777 => self.osc_rxvt(rest),

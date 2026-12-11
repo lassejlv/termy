@@ -106,3 +106,31 @@ fn progress_and_its_event() {
         termy_terminal_free(t);
     }
 }
+
+#[test]
+fn pointer_shape_and_its_event() {
+    let t = termy_terminal_new(20, 3, 100);
+    unsafe {
+        let (mut name, mut len) = (null(), 9);
+        assert_eq!(
+            termy_terminal_pointer_shape(t, &mut name, &mut len),
+            TERMY_OK
+        );
+        assert_eq!((name.is_null(), len), (true, 0));
+        feed(t, b"\x1b]22;>wait\x1b\\");
+        let mut ev = std::mem::zeroed::<TermyEvent>();
+        assert!(termy_terminal_next_event(t, &mut ev));
+        assert_eq!(ev.kind, TERMY_EVENT_POINTER_SHAPE);
+        assert_eq!(std::slice::from_raw_parts(ev.data, ev.len), b"wait");
+        assert_eq!(
+            termy_terminal_pointer_shape(t, &mut name, &mut len),
+            TERMY_OK
+        );
+        assert_eq!(text(name, len).as_deref(), Some("wait"));
+        assert_eq!(
+            termy_terminal_pointer_shape(null(), &mut name, &mut len),
+            TERMY_ERR_NULL
+        );
+        termy_terminal_free(t);
+    }
+}

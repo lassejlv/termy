@@ -111,6 +111,7 @@ impl Terminal {
         let title = std::mem::take(&mut self.title);
         let had_status = !self.status.is_empty();
         let had_progress = self.progress != Progress::default();
+        let pointer = self.pointer_shape();
         *self = Terminal::new(opts);
         self.output = output;
         self.events = events;
@@ -121,5 +122,6 @@ impl Terminal {
         if had_progress {
             self.events.push(Event::Progress(Progress::default()));
         }
+        self.pointer_shape_changed(pointer);
     }
 }

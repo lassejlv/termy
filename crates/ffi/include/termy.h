@@ -273,6 +273,7 @@ typedef uint32_t termy_event_kind_t;
                                                 termy_terminal_answer_clipboard_read */
 #define TERMY_EVENT_PROGRAM_STATUS 9  /* OSC 7501 changed the program status records */
 #define TERMY_EVENT_PROGRESS 10       /* OSC 9;4 changed the progress (termy_terminal_progress) */
+#define TERMY_EVENT_POINTER_SHAPE 11  /* OSC 22: data is the CSS cursor name, len 0 for your default */
 
 typedef struct termy_event_t {
   termy_event_kind_t kind;
@@ -322,6 +323,19 @@ termy_result_t termy_terminal_scroll_display(termy_terminal_t *terminal, int32_t
 size_t termy_terminal_display_offset(const termy_terminal_t *terminal);
 /* Lines of history above the screen. */
 size_t termy_terminal_history_len(const termy_terminal_t *terminal);
+
+/* ------------------------------------------------------------------------------------------
+ * Pointer shape (OSC 22)
+ *
+ * kitty's pointer shape protocol (https://sw.kovidgoyal.net/kitty/pointer-shapes/): a CSS
+ * cursor name ("pointer", "text", "wait", "ew-resize", ...), kept per screen. You may still
+ * pick your own shape while selecting or over a hyperlink.
+ * ---------------------------------------------------------------------------------------- */
+
+/* The shape the program set on the active screen: *name points at a static CSS name
+ * (*len bytes, not NUL-terminated), or NULL and 0 when it set none. */
+termy_result_t termy_terminal_pointer_shape(const termy_terminal_t *terminal, const char **name,
+                                            size_t *len);
 
 /* ------------------------------------------------------------------------------------------
  * Progress (OSC 9;4)

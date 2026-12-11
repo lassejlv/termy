@@ -33,6 +33,9 @@ pub enum Event {
     ProgramStatus,
     /// OSC 9;4 changed the progress (also `Terminal::progress`).
     Progress(super::Progress),
+    /// OSC 22 changed the pointer shape for the active screen (`None`: the embedder's
+    /// choice); also on a screen switch that changes it.
+    PointerShape(Option<super::PointerShape>),
 }
 
 impl Event {
@@ -47,6 +50,7 @@ impl Event {
             Event::ResizeRequest { .. } => Some(3),
             Event::ProgramStatus => Some(4),
             Event::Progress(_) => Some(5),
+            Event::PointerShape(_) => Some(6),
             Event::ClipboardStore { selection, .. } => Some(256 + *selection as usize),
             Event::ClipboardLoad { selection } => Some(512 + *selection as usize),
             Event::ClipboardReadRequest { .. } => Some(4),
@@ -64,7 +68,8 @@ impl Event {
             | Event::ClipboardReadRequest { .. }
             | Event::ResizeRequest { .. }
             | Event::ProgramStatus
-            | Event::Progress(_) => 0,
+            | Event::Progress(_)
+            | Event::PointerShape(_) => 0,
         }
     }
 }

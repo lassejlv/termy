@@ -1,11 +1,11 @@
-//! What programs report about themselves: OSC 7501 program status records and OSC 9;4
-//! progress.
+//! What programs report about themselves: OSC 7501 program status records, OSC 9;4
+//! progress and the OSC 22 pointer shape.
 
 use std::ffi::c_char;
 
 use termy_engine::{BlockedKind, ProgressState, StatusState};
 
-use crate::abi::{Error, TermyResult, as_mut, call, query, write};
+use crate::abi::{Error, TermyResult, as_mut, call, query, write, write_str};
 use crate::terminal::{TermyTerminal, terminal};
 
 pub type TermyStatusState = u32;
@@ -127,5 +127,17 @@ pub unsafe extern "C" fn termy_terminal_progress(
         };
         unsafe { write(state, s) }?;
         unsafe { write(value, progress.value) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_pointer_shape(
+    t: *const TermyTerminal,
+    name: *mut *const c_char,
+    len: *mut usize,
+) -> TermyResult {
+    call(|| {
+        let shape = unsafe { terminal(t) }?.pointer_shape();
+        unsafe { write_str(shape.map(|s| s.name()), name, len) }
     })
 }

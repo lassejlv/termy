@@ -102,7 +102,7 @@ reason. Spec links point at the document the behavior follows.
 | OSC 9;9 cwd, other OSC 9;N | ConEmu, kitty | yes | 9;9 reports the directory (quotes optional); the other ConEmu commands 9;1-12 are ignored, never shown as notifications. |
 | OSC 10-19 dynamic colors, queries | [ghostty](https://ghostty.org/docs/vt/osc/1x) | partial | 10-12 today; planned 13-19 (pointer, Tektronix, highlight). |
 | OSC 21 kitty color protocol | [kitty](https://sw.kovidgoyal.net/kitty/color-stack/) | planned | Query, set, reset, dynamic; unknown keys reported. |
-| OSC 22 pointer shape | [kitty](https://sw.kovidgoyal.net/kitty/pointer-shapes/), [ghostty](https://ghostty.org/docs/vt/osc/22) | planned | CSS names plus X11 aliases, push/pop stacks per screen, queries. |
+| OSC 22 pointer shape | [kitty](https://sw.kovidgoyal.net/kitty/pointer-shapes/), [ghostty](https://ghostty.org/docs/vt/osc/22) | yes | The 30 CSS names plus common X11 cursorfont aliases; set (`=`), push (`>`), pop (`<`), query (`?` with `__current__`, `__default__`, `__grabbed__`); a 16-deep stack per screen; RIS empties both. `Terminal::pointer_shape`, `Event::PointerShape`, `termy_terminal_pointer_shape`. |
 | OSC 52 clipboard | [ghostty](https://ghostty.org/docs/vt/osc/52) | yes | Reads arrive as events; answering is the embedder's choice. |
 | OSC 66 text sizing | [kitty](https://sw.kovidgoyal.net/kitty/text-sizing-protocol/) | planned | |
 | OSC 99 desktop notifications | [kitty](https://sw.kovidgoyal.net/kitty/desktop-notifications/) | planned | Chunks, ids, urgency, actions, buttons, close, queries. |

@@ -30,6 +30,7 @@ pub const TERMY_EVENT_RESIZE_REQUEST: TermyEventKind = 7;
 pub const TERMY_EVENT_CLIPBOARD_READ_REQUEST: TermyEventKind = 8;
 pub const TERMY_EVENT_PROGRAM_STATUS: TermyEventKind = 9;
 pub const TERMY_EVENT_PROGRESS: TermyEventKind = 10;
+pub const TERMY_EVENT_POINTER_SHAPE: TermyEventKind = 11;
 
 pub type TermyClipboardRead = u32;
 pub const TERMY_CLIPBOARD_READ_ALLOW: TermyClipboardRead = 0;
@@ -366,6 +367,11 @@ pub unsafe extern "C" fn termy_terminal_next_event(
             }
             Event::ProgramStatus => (TERMY_EVENT_PROGRAM_STATUS, 0, &[][..]),
             Event::Progress(_) => (TERMY_EVENT_PROGRESS, 0, &[][..]),
+            Event::PointerShape(shape) => (
+                TERMY_EVENT_POINTER_SHAPE,
+                0,
+                shape.map_or(&[][..], |s| s.name().as_bytes()),
+            ),
         };
         let event = TermyEvent {
             kind: ev.0,
