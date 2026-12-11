@@ -7,7 +7,10 @@
 mod animation;
 mod command;
 mod file;
+mod gif;
 mod inflate;
+mod iterm;
+mod jpeg;
 mod kitty;
 mod load;
 pub(crate) mod placeholder;
@@ -22,6 +25,7 @@ mod tests;
 pub(crate) use render::Viewport;
 pub use render::{ImagePlacement, ImageView};
 
+pub(crate) use iterm::FileArgs;
 pub(crate) use placement::CellSize;
 
 use command::Command;
@@ -113,6 +117,8 @@ pub(crate) struct Graphics {
     /// or failed to load: kitty keeps such an image without data until the next transmission
     /// starts, and it answers to its id and shadows older images with its number.
     unloaded: [Option<(u32, u32, u64)>; 2],
+    /// An iTerm2 multipart transfer in progress.
+    iterm: Option<iterm::Upload>,
 }
 
 impl Graphics {
@@ -127,6 +133,7 @@ impl Graphics {
             sixels: [0; 2],
             virtuals: [0; 2],
             unloaded: [None; 2],
+            iterm: None,
         }
     }
 
@@ -396,17 +403,30 @@ impl Graphics {
     pub fn place_pixels(
         &mut self,
         screen: usize,
-        (line, col): (i64, u16),
+        at: (i64, u16),
         (width, height): (u32, u32),
         rgba: Vec<u8>,
-        (cols, rows): (u32, u32),
+        cells: (u32, u32),
         paint_over: bool,
         cell: CellSize,
     ) -> ImageId {
+        let image = store::Image::from_frame(screen, 0, 0, width, height, rgba);
+        self.place_image(at, image, (cells, None), paint_over, cell)
+    }
+
+    /// Stores `image` and places it like [`Graphics::place_pixels`], or at exactly `size`
+    /// pixels when one is given.
+    fn place_image(
+        &mut self,
+        (line, col): (i64, u16),
+        image: store::Image,
+        ((cols, rows), size): ((u32, u32), Option<(u32, u32)>),
+        paint_over: bool,
+        cell: CellSize,
+    ) -> ImageId {
+        let (screen, width, height) = (image.screen, image.width, image.height);
         self.drop_unreachable(screen);
-        let id = self
-            .store
-            .insert(store::Image::from_frame(screen, 0, 0, width, height, rgba));
+        let id = self.store.insert(image);
         let serial = self.next_serial();
         let mut p = Placement {
             image: id,
@@ -431,6 +451,7 @@ impl Graphics {
             parent: None,
             parent_offset: (0, 0),
             sixel: paint_over,
+            size,
         };
         p.fit(cell);
         self.add_placement(screen, p);

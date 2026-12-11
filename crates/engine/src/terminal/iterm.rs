@@ -1,4 +1,4 @@
-//! iTerm2's OSC 1337 commands, except inline images (`File=`, the image store's): marks,
+//! iTerm2's OSC 1337 commands, except inline images (`File=`, in graphics.rs): marks,
 //! scrollback clearing, the directory and host, user variables, cell size reports, cursor
 //! shape, attention requests, badges, clipboard copies, rich notifications and colors.
 //! Commands that move or raise the window become [`Event::WindowOp`]; those that would let a
@@ -105,6 +105,9 @@ impl Terminal {
             }
             b"Notification" => self.iterm_notification(value),
             b"SetColors" => self.iterm_set_colors(value),
+            b"File" | b"MultipartFile" | b"FilePart" | b"FileEnd" => {
+                self.iterm_file(command, value)
+            }
             _ => {}
         }
     }

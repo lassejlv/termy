@@ -159,6 +159,11 @@ fn noise(rng: &mut Rng, len: usize) -> Vec<u8> {
         "\u{10EEEE}\u{305}\u{30D}".as_bytes(),
         b"\x1b[38;5;2m",
         b"\x1b[?80h",
+        b"\x1b]1337;File=inline=1;width=3:",
+        b"\x1b]1337;MultipartFile=inline=1",
+        b"\x1b]1337;FilePart=R0lGODlh",
+        b"\x1b]1337;FileEnd",
+        b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+P+/HgAFhAJ/wlseKgAAAABJRU5ErkJggg==",
     ];
     let mut out = Vec::with_capacity(len + 16);
     while out.len() < len {

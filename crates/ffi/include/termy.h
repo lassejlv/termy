@@ -331,6 +331,9 @@ typedef uint32_t termy_event_kind_t;
                                               termy_terminal_take_clipboard_write */
 #define TERMY_EVENT_CLIPBOARD_MIME_READ 25 /* OSC 5522 read waits:
                                               termy_terminal_pending_clipboard_mime_read */
+#define TERMY_EVENT_FILE_DOWNLOAD 26 /* OSC 1337 File= without inline=1: data is the file name
+                                       * (UTF-8, may be empty), a NUL byte, then the file. Never
+                                       * save it without asking the user. */
 
 typedef struct termy_event_t {
   termy_event_kind_t kind;

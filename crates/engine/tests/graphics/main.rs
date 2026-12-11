@@ -4,6 +4,7 @@
 
 #[path = "../common/mod.rs"]
 mod common;
+mod iterm;
 mod kitty;
 mod placeholders;
 mod screen;

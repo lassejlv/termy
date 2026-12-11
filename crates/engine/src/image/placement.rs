@@ -46,6 +46,8 @@ pub(super) struct Placement {
     pub parent_offset: (i32, i32),
     /// A sixel image: text and erasures paint over it, as in xterm.
     pub sixel: bool,
+    /// An exact size in pixels to draw at (iTerm2), instead of kitty's sizing from cells.
+    pub size: Option<(u32, u32)>,
 }
 
 impl Placement {
@@ -55,6 +57,11 @@ impl Placement {
     pub fn fit(&mut self, cell: CellSize) {
         self.cell_x = self.cell_x.min(cell.width - 1);
         self.cell_y = self.cell_y.min(cell.height - 1);
+        if let Some((w, h)) = self.size {
+            self.cols = (w + self.cell_x).div_ceil(cell.width);
+            self.rows = (h + self.cell_y).div_ceil(cell.height);
+            return;
+        }
         let (sw, sh) = (self.src.w as f64, self.src.h as f64);
         // An empty source makes kitty's ratio infinite or NaN, which it turns into 0 cells.
         let cells = |v: f64| if v.is_finite() { v.ceil() as u32 } else { 0 };
@@ -88,6 +95,7 @@ impl Placement {
         let (sw, sh) = (self.src.w as f64, self.src.h as f64);
         let (cw, ch) = (cell.width as f64, cell.height as f64);
         let (w, h) = match (self.req_cols, self.req_rows) {
+            _ if let Some((w, h)) = self.size => (w as f64, h as f64),
             (0, 0) => (sw, sh),
             (c, 0) => {
                 let w = c as f64 * cw - left;

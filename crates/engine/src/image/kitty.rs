@@ -432,6 +432,7 @@ impl Graphics {
             parent,
             parent_offset: (cmd.parent_x, cmd.parent_y),
             sixel: false,
+            size: None,
         };
         p.fit(s.cell);
         let footprint = (p.cols, p.rows);

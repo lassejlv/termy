@@ -46,6 +46,7 @@ pub const TERMY_EVENT_LOGGING: TermyEventKind = 22;
 pub const TERMY_EVENT_APP_ID: TermyEventKind = 23;
 pub const TERMY_EVENT_CLIPBOARD_WRITE: TermyEventKind = 24;
 pub const TERMY_EVENT_CLIPBOARD_MIME_READ: TermyEventKind = 25;
+pub const TERMY_EVENT_FILE_DOWNLOAD: TermyEventKind = 26;
 
 pub type TermyClipboardRead = u32;
 pub const TERMY_CLIPBOARD_READ_ALLOW: TermyClipboardRead = 0;
@@ -411,6 +412,11 @@ pub unsafe extern "C" fn termy_terminal_next_event(
                 title: String::new(),
                 body: format!("{title}\0{body}"),
             },
+            // Likewise the file name, a NUL byte, then the file.
+            Event::FileDownload { name, data } => Event::FileDownload {
+                name: String::new(),
+                data: [name.as_bytes(), &[0], &data].concat(),
+            },
             event => event,
         });
         t.joined = match &t.event {
@@ -482,6 +488,7 @@ pub unsafe extern "C" fn termy_terminal_next_event(
             Event::AppId(id) => (TERMY_EVENT_APP_ID, 0, id.as_bytes()),
             Event::ClipboardWrite => (TERMY_EVENT_CLIPBOARD_WRITE, 0, &[][..]),
             Event::ClipboardMimeRead => (TERMY_EVENT_CLIPBOARD_MIME_READ, 0, &[][..]),
+            Event::FileDownload { data, .. } => (TERMY_EVENT_FILE_DOWNLOAD, 0, &data[..]),
         };
         let event = TermyEvent {
             kind: ev.0,

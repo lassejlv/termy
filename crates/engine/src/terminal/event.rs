@@ -68,6 +68,9 @@ pub enum Event {
     ClipboardWrite,
     /// OSC 5522: a read waits (`Terminal::pending_clipboard_mime_read`); answer it.
     ClipboardMimeRead,
+    /// OSC 1337 `File=` without `inline=1`: the program offers the user a file named `name`
+    /// (may be empty), at most 8 MiB like every event's payload. Never save it without asking.
+    FileDownload { name: String, data: Vec<u8> },
 }
 
 impl Event {
@@ -87,7 +90,8 @@ impl Event {
             | Event::CloseNotification { .. }
             | Event::NotificationsAliveQuery { .. }
             | Event::WindowOp(_)
-            | Event::UserVar { .. } => None,
+            | Event::UserVar { .. }
+            | Event::FileDownload { .. } => None,
             Event::RemoteHost(_) => Some(8),
             Event::Attention(_) => Some(9),
             Event::Badge(_) => Some(10),
@@ -115,6 +119,7 @@ impl Event {
             Event::RemoteHost(s) | Event::Badge(s) | Event::AppId(s) => s.len(),
             Event::LogFile(path) => path.as_ref().map_or(0, String::len),
             Event::FontChange(super::FontRequest::Set { family, .. }) => family.len(),
+            Event::FileDownload { name, data } => name.len() + data.len(),
             Event::Bell
             | Event::ClipboardLoad { .. }
             | Event::ClipboardReadRequest { .. }

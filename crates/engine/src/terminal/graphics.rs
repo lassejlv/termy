@@ -2,9 +2,11 @@
 //! (replies, cursor movement and scrolling after an image, damage), the hooks that keep
 //! placements with their text, and the render API.
 
+use super::Event;
 use super::Terminal;
 use crate::image::{
-    CellSize, Effect, ImageId, ImagePlacement, ImageView, ScreenInfo, Viewport, placeholder,
+    CellSize, Effect, FileArgs, ImageId, ImagePlacement, ImageView, ScreenInfo, Viewport,
+    placeholder,
 };
 use crate::parser::Params;
 use crate::style::Color;
@@ -60,6 +62,48 @@ impl Terminal {
             let info = self.screen_info();
             let effect = self.graphics.kitty(data, &info);
             self.apply_image_effect(effect);
+        }
+    }
+
+    /// OSC 1337 `File=`, `MultipartFile=`, `FilePart=` and `FileEnd`: iTerm2's inline images
+    /// and file downloads.
+    pub(super) fn iterm_file(&mut self, command: &[u8], value: &[u8]) {
+        match command {
+            b"File" => {
+                let colon = value.iter().position(|&b| b == b':').unwrap_or(value.len());
+                let args = FileArgs::parse(&value[..colon]);
+                if let Some(data) = crate::base64::decode(value.get(colon + 1..).unwrap_or(&[])) {
+                    self.iterm_show(&args, data);
+                }
+            }
+            b"MultipartFile" => self.graphics.iterm_begin(FileArgs::parse(value)),
+            b"FilePart" => self.graphics.iterm_part(value),
+            _ => {
+                if let Some(upload) = self.graphics.iterm_end() {
+                    self.iterm_show(&upload.args, upload.data);
+                }
+            }
+        }
+    }
+
+    /// An inline image at the cursor, which then ends right of its last row (iTerm2), or a
+    /// download for the embedder.
+    fn iterm_show(&mut self, args: &FileArgs, data: Vec<u8>) {
+        if !args.inline {
+            let name = args.name.clone();
+            self.events.push(Event::FileDownload { name, data });
+            return;
+        }
+        let info = self.screen_info();
+        let session = (self.cols(), self.rows());
+        let Some((cols, rows)) = self.graphics.iterm_image(args, &data, &info, session) else {
+            return;
+        };
+        self.damage.mark_all();
+        if args.move_cursor {
+            let x = info.cursor_x as u64 + cols as u64;
+            let y = self.cursor.y as u64 + rows as u64 - 1;
+            self.cursor_after_image(x, y);
         }
     }
 

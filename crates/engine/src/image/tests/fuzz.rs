@@ -1,7 +1,7 @@
 //! Hostile input for the decoders: mutated and truncated zlib, PNG and sixel data never panic,
 //! and what decodes stays within its limits. `TERMY_FUZZ_ROUNDS` raises the rounds.
 
-use super::super::{inflate, png, sixel};
+use super::super::{gif, inflate, jpeg, png, sixel};
 
 struct Rng(u64);
 
@@ -132,6 +132,48 @@ fn random_sixel_bodies() {
             assert!(img.width <= side && img.height <= side);
             assert_eq!(img.rgba.len(), img.width as usize * img.height as usize * 4);
             assert!(img.rgba.len() <= bytes);
+        }
+    }
+}
+
+/// The JPEG and GIF files of the codec fixtures.
+fn codec_files() -> Vec<Vec<u8>> {
+    let blob: &[u8] = include_bytes!("../../../tests/data/images/codec-fixtures.bin");
+    let u32_at = |at: usize| u32::from_le_bytes(blob[at..at + 4].try_into().unwrap()) as usize;
+    let (mut at, mut out) = (0, Vec::new());
+    while at < blob.len() {
+        at += 1 + blob[at] as usize;
+        let len = u32_at(at);
+        out.push(blob[at + 12..at + 12 + len].to_vec());
+        at += 12 + len;
+        let frames = u32_at(at);
+        at += 4;
+        for _ in 0..frames {
+            at += 8 + u32_at(at + 4);
+        }
+    }
+    out
+}
+
+#[test]
+fn mutated_jpegs_and_gifs() {
+    let mut rng = Rng(0x7a3c_51d2_9e04_b813);
+    let files = codec_files();
+    assert!(files.len() >= 20);
+    for _ in 0..rounds() * 10 {
+        let pick = rng.below(files.len());
+        let data = mutate(&mut rng, &files[pick]);
+        let (side, bytes) = (1 + rng.below(128) as u32, rng.below(1 << 16));
+        if let Ok(img) = jpeg::decode(&data, side, bytes) {
+            assert!(img.width.max(img.height) <= side);
+            assert_eq!(img.rgba.len(), img.width as usize * img.height as usize * 4);
+            assert!(img.rgba.len() <= bytes);
+        }
+        if let Ok(img) = gif::decode(&data, side, bytes) {
+            assert!(img.width <= side && img.height <= side);
+            let frame = img.width as usize * img.height as usize * 4;
+            assert!(img.frames.iter().all(|(f, _)| f.len() == frame));
+            assert!(img.frames.len() * frame <= bytes);
         }
     }
 }

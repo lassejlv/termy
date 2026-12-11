@@ -100,3 +100,24 @@ fn b64(data: &[u8]) -> String {
     }
     out
 }
+
+#[test]
+fn downloads_arrive_as_events() {
+    let t = termy_terminal_new(10, 4, 100);
+    // name=a.txt (base64 YS50eHQ=), contents "hi" (aGk=), not inline.
+    feed(t, b"\x1b]1337;File=name=YS50eHQ=;size=2:aGk=\x07");
+    let mut ev = TermyEvent {
+        kind: 0,
+        selection: 0,
+        cols: 0,
+        rows: 0,
+        data: null(),
+        len: 0,
+    };
+    assert!(unsafe { termy_terminal_next_event(t, &mut ev) });
+    assert_eq!(ev.kind, TERMY_EVENT_FILE_DOWNLOAD);
+    let data = unsafe { std::slice::from_raw_parts(ev.data, ev.len) };
+    assert_eq!(data, b"a.txt\0hi");
+    assert_eq!(unsafe { termy_image_count(t) }, 0);
+    unsafe { termy_terminal_free(t) };
+}

@@ -2,6 +2,7 @@
 //! and animation frames, run on the graphics layer the way kitty runs them on its manager.
 //! Kitty keeps 24-bit images as RGB; here every image is RGBA, so byte counts are converted.
 
+mod codecs;
 mod frames;
 mod fuzz;
 mod load;
