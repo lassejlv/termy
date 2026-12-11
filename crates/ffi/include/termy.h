@@ -467,12 +467,14 @@ typedef struct termy_point_t {
 /* The absolute line number of viewport row y; 0 on NULL or a row out of range. */
 uint64_t termy_terminal_viewport_line(const termy_terminal_t *terminal, uint16_t y);
 
-/* Starts a selection at line, col (the column is clamped to the screen), replacing any.
- * WORD and LINE cover the word or line at once; SIMPLE and BLOCK cover nothing until
- * updated past the start. TERMY_ERR_INVALID for TERMY_SELECTION_NONE or an unknown mode. */
+/* Starts a selection at line, col (both clamped to the existing lines and columns),
+ * replacing any. WORD and LINE cover the word or line at once; SIMPLE and BLOCK cover nothing
+ * until updated past the start. TERMY_ERR_INVALID for TERMY_SELECTION_NONE or an unknown
+ * mode. */
 termy_result_t termy_selection_start(termy_terminal_t *terminal, uint64_t line, uint16_t col,
                                      termy_selection_mode_t mode);
-/* Extends the selection from its start to line, col. Does nothing without a selection. */
+/* Extends the selection from its start to line, col (clamped like the start). Does nothing
+ * without a selection. */
 termy_result_t termy_selection_update(termy_terminal_t *terminal, uint64_t line, uint16_t col);
 termy_result_t termy_selection_clear(termy_terminal_t *terminal);
 /* The selection's mode; TERMY_SELECTION_NONE when there is none. */

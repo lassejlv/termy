@@ -257,3 +257,17 @@ fn selecting_anywhere_never_panics() {
         }
     }
 }
+
+#[test]
+fn points_past_the_lines_select_up_to_the_first_or_last_line() {
+    let mut t = run(10, 3, "one\r\ntwo\r\nthree");
+    assert_eq!(
+        select(&mut t, at(1, 0), at(u64::MAX, 9), SelectionMode::Simple),
+        "two\nthree"
+    );
+    assert_eq!(t.selection().unwrap().range(), Some((at(1, 0), at(2, 9))));
+    assert_eq!(
+        select(&mut t, at(u64::MAX, 0), at(0, 0), SelectionMode::Block),
+        "o\nt\nt"
+    );
+}

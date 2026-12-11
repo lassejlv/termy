@@ -124,8 +124,9 @@ impl Terminal {
             .filter(|s| s.first_line() >= first)
     }
 
-    /// Starts a selection at `at` (an absolute line, see [`Terminal::lines`]): a word or line
-    /// mode one covers its word or line at once.
+    /// Starts a selection at `at` (an absolute line, see [`Terminal::lines`]; points past
+    /// the lines or columns are clamped to them): a word or line mode one covers its word or
+    /// line at once.
     pub fn select(&mut self, at: Point, mode: SelectionMode) {
         let at = self.clamp(at);
         let span = match mode {
@@ -236,10 +237,12 @@ impl Terminal {
         }
     }
 
-    /// `p` with its column inside the screen.
+    /// `p` moved onto the nearest existing line and column, so a selection never spans
+    /// lines that don't exist (walking those made `selection_text` run for ever).
     fn clamp(&self, p: Point) -> Point {
+        let lines = self.lines();
         Point {
-            line: p.line,
+            line: p.line.clamp(lines.start, lines.end - 1),
             col: p.col.min(self.cols() - 1),
         }
     }
