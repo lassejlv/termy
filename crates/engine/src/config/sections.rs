@@ -1,5 +1,5 @@
 //! The config sections the app (rather than the engine) acts on, carried over from Termy's
-//! previous config: `[general]`, `[tabs]`, `[mouse]` and the window, font, selection, scrollback
+//! previous config: `[general]`, `[tabs]`, `[mouse]` (and the new `[links]`) and the window, font, selection, scrollback
 //! and shell keys that came with it. Every enum lists its config spellings in `NAMES`, old
 //! aliases included; the first spelling of each value is the one written back.
 
@@ -277,3 +277,54 @@ pub const NOT_SUPPORTED: &[(&str, &str)] = &[
     ("general", "inspector_height"),
     ("general", "app_icon"),
 ];
+
+/// `[links]`: URLs and file paths found in plain text, underlined while the open modifier is
+/// held and opened by clicking them with it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinksConfig {
+    pub detect_urls: bool,
+    /// Only paths that exist are underlined.
+    pub detect_paths: bool,
+    /// Also opens OSC 8 hyperlinks.
+    pub open_modifier: OpenModifier,
+    pub file_opener: FileOpener,
+    /// The editor command for `file_opener = "editor"`, `{path}`, `{line}` and `{col}`
+    /// replaced (`code -g {path}:{line}:{col}`); empty: `$VISUAL` or `$EDITOR` in a new tab.
+    pub editor: String,
+}
+
+impl Default for LinksConfig {
+    fn default() -> Self {
+        LinksConfig {
+            detect_urls: true,
+            detect_paths: true,
+            open_modifier: DEFAULT_OPEN_MODIFIER,
+            file_opener: FileOpener::Default,
+            editor: String::new(),
+        }
+    }
+}
+
+config_enum! {
+    /// The modifier that underlines links and opens them on click.
+    OpenModifier {
+        /// ⌘ on macOS, the Super (Windows) key elsewhere.
+        Cmd = ["cmd", "command", "super"],
+        Ctrl = ["ctrl", "control"],
+        Alt = ["alt", "option"],
+    } default Ctrl
+}
+
+pub const DEFAULT_OPEN_MODIFIER: OpenModifier = if cfg!(target_os = "macos") {
+    OpenModifier::Cmd
+} else {
+    OpenModifier::Ctrl
+};
+
+config_enum! {
+    /// What opens a file path: the system's app for it, or `[links] editor` at the line.
+    FileOpener {
+        Default = ["default", "system"],
+        Editor = ["editor"],
+    } default Default
+}

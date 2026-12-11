@@ -3,10 +3,10 @@
 
 use super::toml::{Item, Table, Value};
 use super::{
-    ACTIONS, Action, Chord, Config, ConfigWarning, MAX_SCROLLBACK, NOT_SUPPORTED, OptionAsAlt, Pos,
-    ScrollbarStyle, ScrollbarVisibility, TabBar, TabBarPosition, TabCloseVisibility, TabStyle,
-    TabTitleMode, TabTitleSource, TabWidthMode, TermProgram, Theme, WindowsShell,
-    WorkingDirFallback, parse_color,
+    ACTIONS, Action, Chord, Config, ConfigWarning, FileOpener, MAX_SCROLLBACK, NOT_SUPPORTED,
+    OpenModifier, OptionAsAlt, Pos, ScrollbarStyle, ScrollbarVisibility, TabBar, TabBarPosition,
+    TabCloseVisibility, TabStyle, TabTitleMode, TabTitleSource, TabWidthMode, TermProgram, Theme,
+    WindowsShell, WorkingDirFallback, parse_color,
 };
 use crate::{CursorShape, Rgb};
 
@@ -55,6 +55,7 @@ impl Reader {
                 "general" => Reader::general,
                 "tabs" => Reader::tabs,
                 "mouse" => Reader::mouse,
+                "links" => Reader::links,
                 "tasks" => {
                     self.warn(*key_pos, "`[tasks]` is not supported yet; ignored".into());
                     continue;
@@ -383,6 +384,28 @@ impl Reader {
             multiplier,
             &mut self.warnings,
         );
+        true
+    }
+
+    fn links(&mut self, field: &str, path: &str, v: &Item) -> bool {
+        let links = &mut self.config.links;
+        let w = &mut self.warnings;
+        match field {
+            "detect_urls" => set(&mut links.detect_urls, boolean(path, v), w),
+            "detect_paths" => set(&mut links.detect_paths, boolean(path, v), w),
+            "open_modifier" => set(
+                &mut links.open_modifier,
+                choice(path, v, OpenModifier::NAMES),
+                w,
+            ),
+            "file_opener" => set(
+                &mut links.file_opener,
+                choice(path, v, FileOpener::NAMES),
+                w,
+            ),
+            "editor" => set(&mut links.editor, string(path, v).map(str::to_owned), w),
+            _ => return false,
+        }
         true
     }
 

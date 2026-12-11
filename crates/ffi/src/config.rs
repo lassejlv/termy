@@ -3,12 +3,15 @@
 use std::ffi::c_char;
 use std::path::Path;
 
+use termy_engine::config::{FileOpener, OpenModifier};
 use termy_engine::{Config, ConfigError, ConfigWarning};
 
 use crate::abi::{
     Error, TERMY_ERR_IO, TERMY_ERR_PARSE, TermyResult, as_ref, c_str, call, copy_out, query, utf8,
     write, write_str,
 };
+use crate::detect::{TERMY_DETECT_PATHS, TERMY_DETECT_URLS};
+use crate::input::{TERMY_MOD_ALT, TERMY_MOD_CTRL, TERMY_MOD_SUPER, TermyMods};
 use crate::palette::TermyRgb;
 use crate::terminal::TermyCursorShape;
 
@@ -49,6 +52,16 @@ pub struct TermyWindowConfig {
 pub struct TermyCursorConfig {
     pub shape: TermyCursorShape,
     pub blink: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct TermyLinksConfig {
+    pub detect: u32,
+    pub open_modifier: TermyMods,
+    pub use_editor: bool,
+    pub editor: *const c_char,
+    pub editor_len: usize,
 }
 
 #[repr(C)]
@@ -235,6 +248,36 @@ pub unsafe extern "C" fn termy_config_cursor(
         let value = TermyCursorConfig {
             shape: crate::terminal::shape(cursor.shape),
             blink: cursor.blink,
+        };
+        unsafe { write(out, value) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_config_links(
+    c: *const TermyConfig,
+    out: *mut TermyLinksConfig,
+) -> TermyResult {
+    call(|| {
+        let links = &unsafe { config(c) }?.links;
+        let value = TermyLinksConfig {
+            detect: if links.detect_urls {
+                TERMY_DETECT_URLS
+            } else {
+                0
+            } | if links.detect_paths {
+                TERMY_DETECT_PATHS
+            } else {
+                0
+            },
+            open_modifier: match links.open_modifier {
+                OpenModifier::Cmd => TERMY_MOD_SUPER,
+                OpenModifier::Ctrl => TERMY_MOD_CTRL,
+                OpenModifier::Alt => TERMY_MOD_ALT,
+            },
+            use_editor: links.file_opener == FileOpener::Editor,
+            editor: links.editor.as_ptr().cast(),
+            editor_len: links.editor.len(),
         };
         unsafe { write(out, value) }
     })

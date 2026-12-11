@@ -61,6 +61,16 @@ fn defaults() {
         assert_eq!(termy_config_shell(c, &mut sh), TERMY_OK);
         assert!(sh.program.is_null());
         assert_eq!((sh.program_len, sh.args_len, sh.env_len), (0, 0, 0));
+        let mut links = std::mem::zeroed::<TermyLinksConfig>();
+        assert_eq!(termy_config_links(c, &mut links), TERMY_OK);
+        assert_eq!(links.detect, TERMY_DETECT_URLS | TERMY_DETECT_PATHS);
+        let modifier = if cfg!(target_os = "macos") {
+            TERMY_MOD_SUPER
+        } else {
+            TERMY_MOD_CTRL
+        };
+        assert_eq!(links.open_modifier, modifier);
+        assert!(!links.use_editor && links.editor_len == 0);
         let mut theme = std::mem::zeroed::<TermyTheme>();
         assert_eq!(termy_config_theme(c, &mut theme), TERMY_OK);
         assert_eq!(
@@ -88,7 +98,8 @@ fn defaults() {
 #[test]
 fn parse_values_and_warnings() {
     let src = "[font]\nsize = 16\nbogus = 1\n[cursor]\nstyle = \"bar\"\n\
-               [shell]\nprogram = \"/bin/zsh\"\nargs = [\"-l\", \"-i\"]\nenv = { EDITOR = \"nvim\" }\n";
+               [shell]\nprogram = \"/bin/zsh\"\nargs = [\"-l\", \"-i\"]\nenv = { EDITOR = \"nvim\" }\n\
+               [links]\ndetect_urls = false\nopen_modifier = \"alt\"\nfile_opener = \"editor\"\neditor = \"hx {path}\"\n";
     let c = parse(src).unwrap();
     unsafe {
         assert_eq!(termy_config_warning_count(c), 1);
@@ -109,6 +120,14 @@ fn parse_values_and_warnings() {
         };
         assert_eq!(termy_config_cursor(c, &mut cur), TERMY_OK);
         assert_eq!(cur.shape, TERMY_CURSOR_BAR);
+
+        let mut links = std::mem::zeroed::<TermyLinksConfig>();
+        assert_eq!(termy_config_links(c, &mut links), TERMY_OK);
+        assert_eq!(
+            (links.detect, links.open_modifier, links.use_editor),
+            (TERMY_DETECT_PATHS, TERMY_MOD_ALT, true)
+        );
+        assert_eq!(str_of(links.editor, links.editor_len), "hx {path}");
 
         let mut sh = std::mem::zeroed::<TermyShellConfig>();
         assert_eq!(termy_config_shell(c, &mut sh), TERMY_OK);

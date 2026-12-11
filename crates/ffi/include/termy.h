@@ -127,6 +127,19 @@ typedef struct termy_cursor_config_t {
   bool blink;
 } termy_cursor_config_t;
 
+/* [links]. detect: the TERMY_DETECT_* bits to pass termy_detect_at / termy_detect_viewport.
+ * open_modifier: the TERMY_MOD_* bit (SUPER, CTRL or ALT) that, held, underlines links and,
+ * with a click, opens them (OSC 8 hyperlinks too). use_editor: open files with editor (a
+ * command with {path}, {line} and {col} replaced; empty: $VISUAL or $EDITOR in a terminal)
+ * at the detected line instead of the system's app for them. */
+typedef struct termy_links_config_t {
+  uint32_t detect;
+  uint32_t open_modifier;
+  bool use_editor;
+  const char *editor;
+  size_t editor_len;
+} termy_links_config_t;
+
 /* program is NULL (and program_len 0) when the user's login shell should run. Read the
  * arguments and environment with termy_config_shell_arg / termy_config_shell_env. */
 typedef struct termy_shell_config_t {
@@ -192,6 +205,7 @@ termy_result_t termy_config_font(const termy_config_t *config, termy_font_config
 termy_result_t termy_config_window(const termy_config_t *config, termy_window_config_t *out);
 termy_result_t termy_config_cursor(const termy_config_t *config, termy_cursor_config_t *out);
 size_t termy_config_scrollback_lines(const termy_config_t *config);
+termy_result_t termy_config_links(const termy_config_t *config, termy_links_config_t *out);
 termy_result_t termy_config_shell(const termy_config_t *config, termy_shell_config_t *out);
 /* [clipboard]: read defaults to TERMY_CLIPBOARD_READ_ASK, write to true. A terminal made with
  * termy_terminal_new_with_config (and a session) starts with it. */

@@ -353,6 +353,7 @@ fn layouts_match() {
         "termy_font_config_t" => TermyFontConfig { family, family_len, size, line_height },
         "termy_window_config_t" => TermyWindowConfig { padding_x, padding_y, opacity },
         "termy_cursor_config_t" => TermyCursorConfig { shape, blink },
+        "termy_links_config_t" => TermyLinksConfig { detect, open_modifier, use_editor, editor, editor_len },
         "termy_shell_config_t" => TermyShellConfig { program, program_len, args_len, env_len },
         "termy_theme_t" => TermyTheme { foreground, background, cursor, selection, palette },
         "termy_cursor_t" => TermyCursor { x, y, shape, visible, blinking },

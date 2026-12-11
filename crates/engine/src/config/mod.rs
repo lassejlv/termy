@@ -16,9 +16,10 @@ use std::path::{Path, PathBuf};
 use crate::{CursorShape, Palette, Rgb, TerminalOptions};
 pub use keybindings::{ACTIONS, Action, Chord, ChordKey, ChordMods, Keybindings, Side};
 pub use sections::{
-    GeneralConfig, MouseConfig, NOT_SUPPORTED, ScrollbarStyle, ScrollbarVisibility, TabBarPosition,
-    TabCloseVisibility, TabStyle, TabTitleMode, TabTitleSource, TabWidthMode, TabsConfig,
-    TermProgram, WindowsShell, WorkingDirFallback,
+    FileOpener, GeneralConfig, LinksConfig, MouseConfig, NOT_SUPPORTED, OpenModifier,
+    ScrollbarStyle, ScrollbarVisibility, TabBarPosition, TabCloseVisibility, TabStyle,
+    TabTitleMode, TabTitleSource, TabWidthMode, TabsConfig, TermProgram, WindowsShell,
+    WorkingDirFallback,
 };
 pub use themes::{THEMES, theme_names};
 pub use toml::{ParseError, Pos};
@@ -43,6 +44,7 @@ pub struct Config {
     pub keybindings: Keybindings,
     pub tabs: TabsConfig,
     pub mouse: MouseConfig,
+    pub links: LinksConfig,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -273,6 +275,7 @@ impl Default for Config {
             keybindings: Keybindings::default(),
             tabs: TabsConfig::default(),
             mouse: MouseConfig::default(),
+            links: LinksConfig::default(),
         }
     }
 }

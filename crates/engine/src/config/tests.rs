@@ -710,6 +710,13 @@ copy_on_select_toast = false
 [mouse]
 scroll_multiplier = 0.5
 
+[links]
+detect_urls = false
+detect_paths = false
+open_modifier = "Alt"
+file_opener = "editor"
+editor = "code -g {path}:{line}:{col}"
+
 [shell]
 working_dir = "~/src"
 working_dir_fallback = "process"
@@ -754,6 +761,16 @@ sidebar_width = 300
     assert_eq!(c.scrollback.inactive_tab_lines, Some(99));
     assert!(c.selection.copy_on_select && !c.selection.copy_on_select_toast);
     assert_eq!(c.mouse.scroll_multiplier, 0.5);
+    assert_eq!(
+        c.links,
+        LinksConfig {
+            detect_urls: false,
+            detect_paths: false,
+            open_modifier: OpenModifier::Alt,
+            file_opener: FileOpener::Editor,
+            editor: "code -g {path}:{line}:{col}".into(),
+        }
+    );
     let s = &c.shell;
     assert_eq!(s.working_dir.as_deref(), Some("~/src"));
     assert_eq!(s.working_dir_fallback, WorkingDirFallback::Process);
@@ -827,6 +844,15 @@ fn carried_over_keys_warn_on_bad_values_and_unsupported_features() {
             "mouse.scroll_multiplier = 0",
             "`mouse.scroll_multiplier` must be a number from 0.1 to 1000",
         ),
+        (
+            "links.open_modifier = \"hyper\"",
+            "`links.open_modifier` must be \"cmd\", \"ctrl\" or \"alt\", got \"hyper\"",
+        ),
+        (
+            "links.file_opener = \"vim\"",
+            "`links.file_opener` must be \"default\" or \"editor\", got \"vim\"",
+        ),
+        ("links.editor = 1", "`links.editor` must be a string, got 1"),
         (
             "window.width = 10",
             "`window.width` must be a number from 100 to 20000",
