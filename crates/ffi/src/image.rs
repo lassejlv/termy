@@ -6,6 +6,17 @@ use termy_engine::{ImageId, ImagePlacement, ImageView};
 use crate::abi::{Error, TermyResult, as_mut, call, query, slice_mut, write};
 use crate::terminal::{TermyTerminal, terminal};
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_set_regis_reports(
+    t: *mut TermyTerminal,
+    enabled: bool,
+) -> TermyResult {
+    call(|| {
+        unsafe { as_mut(t) }?.get_mut()?.set_regis_reports(enabled);
+        Ok(())
+    })
+}
+
 /// `termy_placement_t`: one placement to draw, in viewport cells and pixels.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

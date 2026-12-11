@@ -144,6 +144,19 @@ fn eight_bit_controls() {
 }
 
 #[test]
+fn host_can_commit_a_synchronized_update_early() {
+    let t = termy_terminal_new(20, 3, 0);
+    unsafe {
+        feed(t, b"\x1b[?2026hheld");
+        assert!(termy_terminal_flush_sync(t));
+        assert!(!termy_terminal_synchronized_output(t));
+        assert!(!termy_terminal_flush_sync(t));
+        assert!(!termy_terminal_flush_sync(std::ptr::null_mut()));
+        termy_terminal_free(t);
+    }
+}
+
+#[test]
 fn synchronized_updates() {
     let t = termy_terminal_new(20, 5, 0);
     unsafe {

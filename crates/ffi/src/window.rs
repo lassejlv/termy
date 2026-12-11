@@ -249,6 +249,13 @@ pub unsafe extern "C" fn termy_terminal_sync_deadline_ms(t: *const TermyTerminal
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_flush_sync(t: *mut TermyTerminal) -> bool {
+    query(false, || {
+        Some(unsafe { as_mut(t) }.ok()?.get_mut().ok()?.flush_sync())
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn termy_terminal_commit_sync_if_due(t: *mut TermyTerminal) -> bool {
     query(false, || {
         let t = unsafe { as_mut(t) }.ok()?.get_mut().ok()?;

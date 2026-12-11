@@ -545,7 +545,7 @@ C ABI over the engine in the spirit of libghostty: a native front end (Swift/App
 | `abi` | `termy_result_t` codes, per-thread `termy_last_error_message`, the panic guard, null/slice/UTF-8 checks, caller-buffer copy |
 | `terminal` | `termy_terminal_t`: new/free, feed, resize, cursor, title, replies (`read_output`), events (`next_event`), modes, text, scrollback (`compact` packs it), OSC 52 policy (`clipboard_policy`, `set_clipboard_policy`, `pending_clipboard_read`, `answer_clipboard_read`; `termy_config_clipboard`) |
 | `render` | packed rows, styles, graphemes, hyperlinks, style runs, damage |
-| `image` | `termy_placement_t`, `termy_image_t`: `termy_image_placements`, `termy_image_get` (borrowed RGBA), `termy_image_count`, `termy_image_generation`, `termy_image_animate` |
+| `image` | `termy_placement_t`, `termy_image_t`: `termy_image_placements`, `termy_image_get` (borrowed RGBA), `termy_image_count`, `termy_image_generation`, `termy_image_animate`; `termy_terminal_set_regis_reports` opts trusted graphics consumers into CR-terminated reports (off by default) |
 | `selection` | `termy_selection_*` on the terminal handle: start/update/clear, mode, range, `contains`, text, word separators; `termy_terminal_viewport_line` |
 | `bidi` | `termy_terminal_visual_row` (visual→logical columns, per-cell RTL and mirrored flags), `termy_bidi_mirror` |
 | `detect` | `termy_detect_at` (a cell's link, its target and path candidates as NUL-terminated strings in one buffer), `termy_detect_viewport` (spans only), `termy_terminal_cwd` |
@@ -555,7 +555,7 @@ C ABI over the engine in the spirit of libghostty: a native front end (Swift/App
 | `status` | OSC 7501 records (`termy_terminal_status_count/record`, `program_exited`), OSC 9;4 `progress`, OSC 22 `pointer_shape`, XTSMPOINTER `pointer_hide`, DECSWBV `bell_volume` |
 | `notify` | OSC 99: `termy_terminal_event_notification` (`termy_desktop_notification_t`), `notification_activated` / `notification_closed`, `answer_notifications_alive` |
 | `shell` | OSC 133 line marks, prompt jumps, `last_command`; OSC 1337 `badge`, `user_var`; OSC 3008 `termy_terminal_context(_count)` |
-| `window` | XTWINOPS `termy_terminal_event_window_op`, `set_window_state`, `icon_name`, `[security]` policy get/set, OSC 50 `event_font` / `set_font`, `set_utf8`, mode 2026 `sync_deadline_ms` / `commit_sync_if_due` |
+| `window` | XTWINOPS `termy_terminal_event_window_op`, `set_window_state`, `icon_name`, `[security]` policy get/set, OSC 50 `event_font` / `set_font`, `set_utf8`, mode 2026 `sync_deadline_ms` / `commit_sync_if_due` / `flush_sync` |
 | `kitty_clipboard` | OSC 5522 writes, MIME reads and their answers, mode 5522 `termy_terminal_paste_event` |
 | `config` | `termy_config_t`: default/load/load_file/parse, warnings, accessors |
 | `session` | `termy_session_t` (Unix): new with wake callback, `with_terminal`, write, resize, liveness, exit status |

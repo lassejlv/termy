@@ -12,6 +12,29 @@ fn feed(t: *mut TermyTerminal, s: &[u8]) {
 }
 
 #[test]
+fn regis_reports_require_a_trusted_host() {
+    let t = termy_terminal_new(20, 3, 0);
+    let mut buf = [0; 32];
+    let mut len = 0;
+    unsafe {
+        for (enabled, expected) in [(false, b"".as_slice()), (true, b"[0,0]\r"), (false, b"")] {
+            assert_eq!(termy_terminal_set_regis_reports(t, enabled), TERMY_OK);
+            feed(t, b"\x1bc\x1bP0pR(P)\x1b\\");
+            assert_eq!(
+                termy_terminal_read_output(t, buf.as_mut_ptr(), buf.len(), &mut len),
+                TERMY_OK
+            );
+            assert_eq!(&buf[..len], expected);
+        }
+        assert_eq!(
+            termy_terminal_set_regis_reports(null_mut(), true),
+            TERMY_ERR_NULL
+        );
+        termy_terminal_free(t);
+    }
+}
+
+#[test]
 fn placements_and_pixels() {
     let t = termy_terminal_new(10, 4, 100);
     assert_eq!(

@@ -472,6 +472,8 @@ bool termy_terminal_synchronized_output(const termy_terminal_t *terminal);
 int64_t termy_terminal_sync_deadline_ms(const termy_terminal_t *terminal);
 /* Shows a held update whose deadline passed; true when it did (redraw). */
 bool termy_terminal_commit_sync_if_due(termy_terminal_t *terminal);
+/* Commit immediately, e.g. for a screenshot. False on NULL or if nothing was held. */
+bool termy_terminal_flush_sync(termy_terminal_t *terminal);
 
 /* The viewport as UTF-8 text: rows joined by '\n', trailing blanks trimmed. For tests and
  * accessibility; allocates. */
@@ -1072,6 +1074,10 @@ uint64_t termy_image_generation(const termy_terminal_t *terminal);
  * schedule nothing; animation costs no CPU while no animated image is on screen. Changed
  * frames mark damage and bump the generation. */
 bool termy_image_animate(termy_terminal_t *terminal, uint64_t now_ms, uint64_t *wake_after_ms);
+
+/* Off by default. Only enable for a trusted ReGIS graphics consumer, never for a shell:
+ * CR-terminated reports can submit shell input. Drawing is independent of this setting. */
+termy_result_t termy_terminal_set_regis_reports(termy_terminal_t *terminal, bool enabled);
 
 /* ------------------------------------------------------------------------------------------
  * Selection
