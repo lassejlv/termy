@@ -206,19 +206,10 @@ impl Terminal {
         let link = if uri.is_empty() || uri.len() > MAX_URI || id.len() > MAX_LINK_ID {
             0
         } else {
-            let key = Hyperlink {
+            self.intern_link(Hyperlink {
                 id: String::from_utf8_lossy(id).into_owned(),
                 uri: String::from_utf8_lossy(uri).into_owned(),
-            };
-            match self.links.lookup(&key) {
-                Some(link) => link,
-                None => {
-                    if self.links.wants_collect() {
-                        self.collect_garbage();
-                    }
-                    self.links.insert(key).unwrap_or(0)
-                }
-            }
+            })
         };
         if link != self.cursor.pen.link {
             self.cursor.pen.link = link;

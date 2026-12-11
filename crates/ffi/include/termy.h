@@ -196,12 +196,12 @@ termy_result_t termy_config_theme(const termy_config_t *config, termy_theme_t *o
  * termy_terminal_display_offset() lines back into history.
  * ---------------------------------------------------------------------------------------- */
 
-/* A new terminal with xterm colors, or NULL when cols or rows is 0. scrollback: lines of
- * history kept (0 for none). */
+/* A new terminal with xterm colors, or NULL when cols or rows is 0 or above 4096.
+ * scrollback: lines of history kept (0 for none). */
 termy_terminal_t *termy_terminal_new(uint16_t cols, uint16_t rows, size_t scrollback);
 
 /* A new terminal with the config's scrollback, cursor, theme and word separators (config may be NULL for the
- * defaults; it is not retained). NULL when cols or rows is 0. */
+ * defaults; it is not retained). NULL when cols or rows is 0 or above 4096. */
 termy_terminal_t *termy_terminal_new_with_config(const termy_config_t *config, uint16_t cols,
                                                  uint16_t rows);
 
@@ -213,7 +213,8 @@ void termy_terminal_free(termy_terminal_t *terminal);
  * calls. Never fails on any byte content. */
 termy_result_t termy_terminal_feed(termy_terminal_t *terminal, const uint8_t *bytes, size_t len);
 
-/* Resizes; the primary screen reflows soft-wrapped lines. TERMY_ERR_INVALID for a 0 size.
+/* Resizes; the primary screen reflows soft-wrapped lines. TERMY_ERR_INVALID for cols or
+ * rows of 0 or above 4096.
  * Marks everything damaged. */
 termy_result_t termy_terminal_resize(termy_terminal_t *terminal, uint16_t cols, uint16_t rows);
 
@@ -704,7 +705,7 @@ typedef void (*termy_terminal_fn)(termy_terminal_t *terminal, void *userdata);
 
 /* All pointers are borrowed for the duration of termy_session_new only. */
 typedef struct termy_session_options_t {
-  uint16_t cols; /* initial size, both at least 1 */
+  uint16_t cols; /* initial size, both 1 to 4096 */
   uint16_t rows;
   const char *program;      /* NULL: the config's shell (default: login shell) */
   const char *const *args;  /* arguments after the program name; used only with program */
@@ -736,7 +737,8 @@ termy_result_t termy_session_with_terminal(const termy_session_t *session, termy
 termy_result_t termy_session_write(const termy_session_t *session, const uint8_t *bytes,
                                    size_t len);
 
-/* Resizes the terminal (reflow) and the pty (SIGWINCH). Pixel sizes may be 0. */
+/* Resizes the terminal (reflow) and the pty (SIGWINCH). Pixel sizes may be 0.
+ * TERMY_ERR_INVALID for cols or rows of 0 or above 4096. */
 termy_result_t termy_session_resize(const termy_session_t *session, uint16_t cols, uint16_t rows,
                                     uint16_t px_width, uint16_t px_height);
 

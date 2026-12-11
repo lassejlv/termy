@@ -4,7 +4,7 @@
 use std::ffi::c_char;
 
 use termy_engine::{
-    Attrs, Cell, CellFlags, Color, LineSize, Palette, StyleId, Terminal, Underline,
+    Attrs, Cell, CellFlags, Color, LineSize, Palette, RowView, StyleId, Terminal, Underline,
 };
 
 use crate::abi::{Error, TermyResult, as_mut, call, query, slice_mut, write, write_str};
@@ -107,13 +107,6 @@ pub struct TermyRun {
     pub text_len: u32,
 }
 
-fn row_in_range(t: &Terminal, y: u16) -> Result<(), Error> {
-    if y >= t.rows() {
-        return Err(Error::INVALID);
-    }
-    Ok(())
-}
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn termy_terminal_row(
     t: *const TermyTerminal,
@@ -122,8 +115,7 @@ pub unsafe extern "C" fn termy_terminal_row(
 ) -> TermyResult {
     call(|| {
         let t = unsafe { terminal(t) }?;
-        row_in_range(t, y)?;
-        let row = t.viewport_row(y);
+        let row = t.try_viewport_row(y).ok_or(Error::INVALID)?;
         let cells = row.cells();
         let out_row = TermyRow {
             cells: cells.as_ptr().cast(),
@@ -260,10 +252,10 @@ impl Runs<'_> {
     }
 }
 
-fn row_runs(t: &Terminal, y: u16, out: &mut Runs<'_>) {
+fn row_runs(t: &Terminal, row: RowView<'_>, out: &mut Runs<'_>) {
     let mut current = None;
     let mut buf = [0u8; 4];
-    for (x, cell) in t.viewport_row(y).cells().iter().enumerate() {
+    for (x, cell) in row.cells().iter().enumerate() {
         let flags = cell.flags();
         if flags.contains(CellFlags::WIDE_SPACER) && current.is_some() {
             out.extend(1);
@@ -298,7 +290,7 @@ pub unsafe extern "C" fn termy_terminal_row_runs(
 ) -> TermyResult {
     call(|| {
         let t = unsafe { terminal(t) }?;
-        row_in_range(t, y)?;
+        let row = t.try_viewport_row(y).ok_or(Error::INVALID)?;
         if runs_len.is_null() || text_len.is_null() {
             return Err(Error::NULL);
         }
@@ -310,7 +302,7 @@ pub unsafe extern "C" fn termy_terminal_row_runs(
             n_runs: 0,
             n_text: 0,
         };
-        row_runs(t, y, &mut out);
+        row_runs(t, row, &mut out);
         let fits = out.n_runs <= out.runs.len() && out.n_text <= out.text.len();
         unsafe {
             write(runs_len, out.n_runs)?;

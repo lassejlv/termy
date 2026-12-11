@@ -79,6 +79,10 @@ pub enum Color { Default, Indexed(u8), Rgb(u8, u8, u8) }
 
 Styles are interned per terminal as (style, hyperlink id) so cells stay 8 bytes; a cell's hyperlink is found through its style id. Grapheme clusters and hyperlinks live in side tables keyed by id; those two hash with std's randomly keyed SipHash, since their keys are program output that could otherwise be crafted to collide, and the style table with FxHash. All three tables are reclaimed by mark and sweep (scan of live cells when a table doubles, at least cells/64 inserts apart, refused inserts included, so a table full of live ids is not rescanned for every new key), so writing cells never touches reference counts.
 
+Hyperlinks are held to a byte budget (`TerminalOptions::link_budget`, default 16 MiB, counting URI, id and 384 bytes per link; each link's text is stored once, shared by the table's id and key sides). A new link that would pass it starts a collection; if the live links still leave no room, the links only the oldest scrollback uses are taken off their cells, oldest first, until at most three quarters of the budget is in use (the cells keep text and style), and the next collection frees them. A link that still does not fit (the screen alone holds the budget) is dropped, and the next 1024 such links without trying again. 300 000 distinct 8 KiB URIs (2.4 GB of output) through 80x24 with 10 000 lines of scrollback keep the heap growth at most 15.8 MiB with every link on screen intact (`tests/links.rs`, the full run `--ignored` in release, 6 s).
+
+`Terminal::new` and `resize` clamp columns and rows to `Terminal::MAX_SIZE` (4096) each; the C API refuses larger sizes with `TERMY_ERR_INVALID` (NULL from `termy_terminal_new*`).
+
 Style ids have 18 bits: 262 144 styles live at once, 4096 of them kept for the fallback below. When a collection leaves more than three quarters live, the oldest half of the primary screen's scrollback is compacted: its RGB colors become the nearest colors of the standard 256-color cube and gray ramp, so the truecolor styles only it used collapse into a few ids, while the screen and newer scrollback keep exact colors. If ids still run out (a screen with more distinct styles than ids and no scrollback to compact), a new style takes its palette reduction from the kept ids, and once those are used, the default style. 2 million distinct truecolor styles through a 200x50 terminal with 10 000 lines of scrollback feed in 0.8 s with every screen cell exact; 200 000 stay exact everywhere (`tests/styles.rs`).
 
 ### width
@@ -109,8 +113,9 @@ impl RowView<'_> {
 pub struct Terminal { .. }
 pub struct TerminalOptions { pub cols: u16, pub rows: u16, pub scrollback_lines: usize,
     pub cursor_shape: CursorShape, pub cursor_blink: bool, pub palette: Palette,
-    pub word_separators: String }                       // Default: 80x24, 10 000 lines, DEFAULT_WORD_SEPARATORS
+    pub word_separators: String, pub link_budget: usize } // Default: 80x24, 10 000 lines, DEFAULT_WORD_SEPARATORS, 16 MiB of links
 impl Terminal {
+    pub const MAX_SIZE: u16 = 4096;                      // new and resize clamp cols and rows to it
     pub fn new(opts: TerminalOptions) -> Self;
     pub fn feed(&mut self, bytes: &[u8]);                // parse + apply
     pub fn resize(&mut self, cols: u16, rows: u16);      // reflows primary screen
@@ -125,7 +130,8 @@ impl Terminal {
     pub fn reverse_video(&self) -> bool;                  // DECSCNM: draw the whole screen inverted
     pub fn synchronized_output(&self) -> bool;            // mode 2026: hold the previous frame
     // Rendering
-    pub fn viewport_row(&self, y: u16) -> RowView<'_>;   // honours display scroll offset
+    pub fn viewport_row(&self, y: u16) -> RowView<'_>;   // honours display scroll offset; panics for y >= rows
+    pub fn try_viewport_row(&self, y: u16) -> Option<RowView<'_>>; // None for y >= rows
     pub fn style(&self, id: StyleId) -> &Style;
     pub fn grapheme(&self, cell: &Cell) -> Option<&str>;  // Some for GRAPHEME cells
     pub fn hyperlink(&self, cell: &Cell) -> Option<&Hyperlink>; // uri(), id()

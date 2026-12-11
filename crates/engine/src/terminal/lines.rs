@@ -7,10 +7,18 @@ use crate::search::{Direction, Haystack, Match, Point, Query};
 use std::ops::Range;
 
 impl Terminal {
-    /// Row `y` of the viewport, which is scrolled `display_offset` lines into history.
+    /// Row `y` of the viewport, which is scrolled `display_offset` lines into
+    /// history. Panics when `y >= rows()`; see [`Terminal::try_viewport_row`].
     pub fn viewport_row(&self, y: u16) -> RowView<'_> {
-        self.grid
-            .line(self.grid.history_len() - self.display_offset + y as usize)
+        self.try_viewport_row(y).expect("viewport row out of range")
+    }
+
+    /// Row `y` of the viewport, or `None` when `y >= rows()`.
+    pub fn try_viewport_row(&self, y: u16) -> Option<RowView<'_>> {
+        (y < self.rows()).then(|| {
+            self.grid
+                .line(self.grid.history_len() - self.display_offset + y as usize)
+        })
     }
 
     /// Scrolls the viewport through history; positive `delta` moves up (back in time).

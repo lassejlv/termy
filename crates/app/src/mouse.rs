@@ -55,7 +55,8 @@ impl Term {
     fn cell_at(&mut self, x: f32, y: f32) -> (u16, u16) {
         let (col, row) = self.metrics.cell_at(x, y, self.size.0, self.size.1);
         let double = self.backend.with_terminal(|t| {
-            row < t.rows() && t.viewport_row(row).line_size() != LineSize::Single
+            t.try_viewport_row(row)
+                .is_some_and(|r| r.line_size() != LineSize::Single)
         });
         (if double == Some(true) { col / 2 } else { col }, row)
     }
@@ -64,7 +65,7 @@ impl Term {
     fn link_at(&mut self, (col, row): (u16, u16)) -> Option<Hyperlink> {
         self.backend
             .with_terminal(|t| {
-                let cell = t.viewport_row(row).cell(col);
+                let cell = t.try_viewport_row(row)?.cell(col);
                 cell.flags()
                     .contains(CellFlags::HYPERLINK)
                     .then(|| t.hyperlink(&cell).cloned())?

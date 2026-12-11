@@ -575,3 +575,17 @@ fn resize_requests_and_line_sizes() {
         termy_terminal_free(t);
     }
 }
+
+#[test]
+fn sizes_past_4096_are_refused() {
+    assert!(termy_terminal_new(4097, 2, 0).is_null());
+    assert!(termy_terminal_new(2, 4097, 0).is_null());
+    let t = new(4096, 2);
+    unsafe {
+        assert_eq!(termy_terminal_resize(t, 4097, 2), TERMY_ERR_INVALID);
+        assert_eq!(termy_terminal_resize(t, 0, 2), TERMY_ERR_INVALID);
+        assert_eq!(termy_terminal_resize(t, 3, 4096), TERMY_OK);
+        assert_eq!((termy_terminal_cols(t), termy_terminal_rows(t)), (3, 4096));
+        termy_terminal_free(t);
+    }
+}

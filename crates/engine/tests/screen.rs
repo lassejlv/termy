@@ -364,3 +364,15 @@ fn set_palette_is_what_resets_return_to() {
     t.feed(b"\x1b]104\x07\x1b]110\x07");
     assert_eq!(*t.palette(), palette);
 }
+
+#[test]
+fn viewport_rows_past_the_screen_are_none() {
+    let mut t = run(4, 2, "ab\r\ncd\r\nef");
+    t.scroll_display(1);
+    assert_eq!(
+        t.try_viewport_row(1).map(|r| r.cell(0).char()),
+        Some(Some('c'))
+    );
+    assert!(t.try_viewport_row(2).is_none());
+    assert!(std::panic::catch_unwind(|| t.viewport_row(2)).is_err());
+}

@@ -225,6 +225,7 @@ impl Config {
             cursor_blink: self.cursor.blink,
             palette,
             word_separators: self.selection.word_separators.clone(),
+            ..TerminalOptions::default()
         }
     }
 

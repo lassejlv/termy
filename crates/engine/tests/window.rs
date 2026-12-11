@@ -112,3 +112,18 @@ fn reset_forgets_mode_40() {
     assert_eq!(size(&t), (80, 4));
     assert!(events(&mut t).is_empty());
 }
+
+#[test]
+fn embedder_sizes_are_clamped_to_4096() {
+    let mut t = Terminal::new(termy_engine::TerminalOptions {
+        cols: u16::MAX,
+        rows: 2,
+        scrollback_lines: 0,
+        ..Default::default()
+    });
+    assert_eq!(size(&t), (Terminal::MAX_SIZE, 2));
+    t.resize(5000, 3);
+    assert_eq!(size(&t), (4096, 3));
+    t.resize(4, u16::MAX);
+    assert_eq!(size(&t), (4, 4096));
+}

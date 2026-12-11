@@ -15,7 +15,7 @@ use crate::abi::{
     query, slice, write,
 };
 use crate::config::TermyConfig;
-use crate::terminal::TermyTerminal;
+use crate::terminal::{TermyTerminal, check_size};
 
 pub type TermyWakeFn = Option<unsafe extern "C" fn(userdata: *mut c_void)>;
 pub type TermyTerminalFn =
@@ -98,12 +98,7 @@ unsafe fn session_options(
     let Some(o) = opts else {
         return Ok(SessionOptions::from_config(config, 80, 24));
     };
-    if o.cols == 0 || o.rows == 0 {
-        return Err(Error::msg(
-            TERMY_ERR_INVALID,
-            "cols and rows must be at least 1",
-        ));
-    }
+    check_size(o.cols, o.rows)?;
     let mut so = SessionOptions::from_config(config, o.cols, o.rows);
     if !o.program.is_null() {
         so.pty.program = Some(unsafe { c_str(o.program) }?.to_owned());
@@ -226,12 +221,7 @@ pub unsafe extern "C" fn termy_session_resize(
 ) -> TermyResult {
     call(|| {
         let session = unsafe { as_ref(s) }?;
-        if cols == 0 || rows == 0 {
-            return Err(Error::msg(
-                TERMY_ERR_INVALID,
-                "cols and rows must be at least 1",
-            ));
-        }
+        check_size(cols, rows)?;
         if holds(s) {
             return Err(Error::msg(
                 TERMY_ERR_BUSY,

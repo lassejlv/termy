@@ -16,6 +16,7 @@ mod gc;
 mod kitty;
 mod line_size;
 mod lines;
+mod links;
 mod memo;
 mod modes;
 mod osc;
@@ -75,6 +76,9 @@ pub struct TerminalOptions {
     pub palette: Palette,
     /// Characters besides whitespace that end a word for word selection.
     pub word_separators: String,
+    /// Most bytes live OSC 8 hyperlinks may hold (URI, id and 384 bytes each);
+    /// links only the oldest scrollback uses lose their link to stay under it.
+    pub link_budget: usize,
 }
 
 impl Default for TerminalOptions {
@@ -87,6 +91,7 @@ impl Default for TerminalOptions {
             cursor_blink: false,
             palette: Palette::default(),
             word_separators: crate::DEFAULT_WORD_SEPARATORS.to_owned(),
+            link_budget: links::DEFAULT_LINK_BUDGET,
         }
     }
 }
@@ -164,7 +169,7 @@ pub struct Terminal {
     graphemes: Interner<String>,
     cluster_cache: ClusterCache,
     cluster_memo: ClusterMemo,
-    links: Interner<Hyperlink>,
+    links: links::Links,
     palette: Palette,
     default_palette: Palette,
     cursor_shape: CursorShape,
@@ -192,9 +197,13 @@ pub struct Terminal {
 }
 
 impl Terminal {
+    /// Most columns, and most rows, a terminal has; `new` and `resize` clamp
+    /// to it (a 4096x4096 screen is 128 MiB of cells).
+    pub const MAX_SIZE: u16 = 4096;
+
     pub fn new(opts: TerminalOptions) -> Self {
-        let cols = opts.cols.max(1);
-        let rows = opts.rows.max(1);
+        let cols = opts.cols.clamp(1, Self::MAX_SIZE);
+        let rows = opts.rows.clamp(1, Self::MAX_SIZE);
         Terminal {
             parser: Parser::new(),
             grid: Grid::new(cols, rows, opts.scrollback_lines),
@@ -212,7 +221,7 @@ impl Terminal {
             graphemes: Interner::new(&[], MAX_SIDE_ENTRIES),
             cluster_cache: ClusterCache::default(),
             cluster_memo: ClusterMemo::default(),
-            links: Interner::new(&[Hyperlink::default()], MAX_SIDE_ENTRIES),
+            links: links::Links::new(opts.link_budget),
             default_palette: opts.palette.clone(),
             palette: opts.palette,
             cursor_shape: opts.cursor_shape,
@@ -245,7 +254,7 @@ impl Terminal {
 
     /// Resizes the screen. The primary screen reflows soft-wrapped lines.
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        let (cols, rows) = (cols.max(1), rows.max(1));
+        let (cols, rows) = (cols.clamp(1, Self::MAX_SIZE), rows.clamp(1, Self::MAX_SIZE));
         if cols == self.cols() && rows == self.rows() {
             return;
         }
@@ -371,7 +380,7 @@ impl Terminal {
     /// The OSC 8 hyperlink of a cell with [`CellFlags::HYPERLINK`].
     pub fn hyperlink(&self, cell: &Cell) -> Option<&Hyperlink> {
         let link = self.styles.try_get(cell.style().0)?.link;
-        (link != 0).then(|| self.links.try_get(link)).flatten()
+        (link != 0).then(|| self.links.get(link)).flatten()
     }
 
     pub fn palette(&self) -> &Palette {
