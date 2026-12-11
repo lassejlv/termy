@@ -94,6 +94,8 @@ struct Pin {
     col: u16,
     width: u16,
     text: Range<usize>,
+    /// A Nerd Font icon: drawn in `Metrics::icons`.
+    icon: bool,
     bold: bool,
     italic: bool,
     color: Color,
@@ -121,6 +123,12 @@ pub(super) struct Builder {
 }
 
 impl Builder {
+    /// Drops what was measured with the fonts in use until now.
+    pub(super) fn forget_measures(&mut self) {
+        self.fits.clear();
+        self.sizes.clear();
+    }
+
     /// Reads viewport row `y` into the buffers.
     pub(super) fn scan(
         &mut self,
@@ -195,7 +203,7 @@ impl Builder {
             match t.grapheme(&cell) {
                 Some(cluster) => {
                     if visible {
-                        self.pin(x, width, cluster, &pen);
+                        self.pin(x, width, cluster, &pen, false);
                     }
                     self.spaces(width);
                 }
@@ -205,6 +213,7 @@ impl Builder {
                             && (c.is_ascii()
                                 || (!boxdraw::covers(c)
                                     && !shapes_across(c)
+                                    && !is_pua(c)
                                     && self.fits(c, look.metrics))) =>
                     {
                         let start = self.text.len();
@@ -216,8 +225,20 @@ impl Builder {
                         self.spaces(1);
                     }
                     Some(c) => {
+                        // A Nerd Font icon followed by a blank cell draws over both, as in kitty
+                        // and Ghostty: one cell fits it at little more than half an em.
+                        let next = cells.get(usize::from(x) + 1).copied();
+                        let span = if width == 1
+                            && is_pua(c)
+                            && x + 1 < cols
+                            && blank(next.unwrap_or(Cell::BLANK))
+                        {
+                            2
+                        } else {
+                            width
+                        };
                         let mut buf = [0; 4];
-                        self.pin(x, width, c.encode_utf8(&mut buf), &pen);
+                        self.pin(x, span, c.encode_utf8(&mut buf), &pen, is_pua(c));
                         self.spaces(width);
                     }
                     None => self.spaces(width),
@@ -240,7 +261,7 @@ impl Builder {
         }
     }
 
-    fn pin(&mut self, col: u16, width: u16, text: &str, pen: &Pen) {
+    fn pin(&mut self, col: u16, width: u16, text: &str, pen: &Pen, icon: bool) {
         let (bold, italic, color) = (
             pen.attrs.contains(Attrs::BOLD),
             pen.attrs.contains(Attrs::ITALIC),
@@ -268,6 +289,7 @@ impl Builder {
             col,
             width,
             text: start..self.pin_text.len(),
+            icon,
             bold,
             italic,
             color,
@@ -293,8 +315,9 @@ impl Builder {
                 Some(&size) => size,
                 None => {
                     let span = f32::from(p.width) * m.cell_w;
-                    let right = rune::text::ink(text, m.style).map_or_else(
-                        || rune::text::advance(text, m.style),
+                    let style = if p.icon { m.icons } else { m.style };
+                    let right = rune::text::ink(text, style).map_or_else(
+                        || rune::text::advance(text, style),
                         |ink| ink.bounds[0] + ink.bounds[2],
                     );
                     let size = if right > span + 0.5 {
@@ -411,11 +434,12 @@ impl Builder {
             row = row.fill(start, end, colors::color(bg));
         }
         for p in &self.pins {
+            let base = if p.icon { m.icons } else { m.style };
             let style = TextStyle {
                 size: p.size,
-                weight: if p.bold { 700.0 } else { m.style.weight },
+                weight: if p.bold { 700.0 } else { base.weight },
                 italic: p.italic,
-                ..m.style
+                ..base
             };
             row = row.cell(
                 p.col,
@@ -445,6 +469,19 @@ impl Builder {
         }
         row
     }
+}
+
+/// Whether `c` is a Private Use Area character: Nerd Font icons and other icon fonts.
+fn is_pua(c: char) -> bool {
+    matches!(c, '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{FFFFD}' | '\u{100000}'..='\u{10FFFD}')
+}
+
+/// Whether `cell` shows nothing: empty or a space, on its own.
+fn blank(cell: Cell) -> bool {
+    cell.char().is_none_or(|c| c == ' ')
+        && !cell
+            .flags()
+            .intersects(CellFlags::GRAPHEME.union(CellFlags::WIDE))
 }
 
 /// Whether `c` belongs to a script whose words shape across their cells: the Brahmic scripts of
@@ -647,6 +684,7 @@ mod tests {
             "❤\u{fe0f}",
             "⏺",
             "⎿",
+            "\u{f07b}",
             "─",
             "▛",
             "✻",
@@ -696,6 +734,15 @@ mod tests {
                 let _ = b.grid_row(&metrics, false);
             }
         }
+    }
+
+    #[test]
+    fn an_icon_followed_by_a_blank_cell_draws_over_both() {
+        let b = scan("\u{f07b} src \u{f00c}ok \u{f02a2}");
+        assert_eq!(
+            pins(&b),
+            [(0, 2, "\u{f07b}"), (6, 1, "\u{f00c}"), (10, 2, "\u{f02a2}")]
+        );
     }
 
     #[test]

@@ -235,7 +235,8 @@ pub fn unicode() -> String {
 }
 
 /// The marks agent TUIs draw (Claude Code's logo, tool calls, spinner and footer), powerline
-/// caps, and words of scripts that shape across their cells.
+/// caps, Nerd Font icons with and without a blank cell after them, and words of scripts that
+/// shape across their cells.
 pub fn tui() -> String {
     let mut out = String::from(PROMPT);
     out.push_str("claude\r\n");
@@ -273,6 +274,9 @@ pub fn tui() -> String {
         format!("  \x1b[38;2;72;150;140m⏸ plan mode on{off}  ⏴ ⏶ ⏷ ⏹"),
         format!(
             "\x1b[34m\u{e0b6}\x1b[30;44m termy {off}\x1b[34;42m\u{e0b0}\x1b[30m main {off}\x1b[32m\u{e0b4}{off}"
+        ),
+        format!(
+            "\x1b[34m\u{f07b}{off} ~/src/termy \x1b[35m\u{e0a0} main{off} \x1b[38;2;222;165;132m\u{e7a8}{off} 1.92 \u{f09b} github \u{f00c}ok \u{f00d}no \u{f071}warn"
         ),
         "हिन्दी नमस्ते  ภาษาไทย น้ำ กำลัง  বাংলা  ភាសាខ្មែរ".to_owned(),
     ] {

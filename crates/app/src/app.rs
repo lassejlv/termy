@@ -93,14 +93,30 @@ pub enum View {
     Bottom,
 }
 
+/// Symbols Nerd Font Mono 3.5.1 (MIT; its icon sets keep their own licenses, see
+/// `assets/SymbolsNerdFontMono-LICENSE.txt`), family `metrics::SYMBOLS_FAMILY`: Nerd Font
+/// icons when the configured font lacks them. Only icons (`Metrics::icons`) name it, after the
+/// cell's own families, so a configured Nerd Font draws its own icons. It takes the place of
+/// Rune's built-in Inter, which nothing in the window uses.
+static SYMBOLS: &[&[u8]] = &[include_bytes!("../assets/SymbolsNerdFontMono-Regular.ttf")];
+
 /// A window running a shell in `cwd` (the home directory when none), showing `notice` (a
 /// problem with the config file) for a while.
 pub fn app(config: Config, cwd: Option<PathBuf>, notice: Option<String>) -> App<Term> {
     let metrics = Metrics::measure(&config);
     let transparent = config.window.opacity < 1.0;
+    let symbols: &'static [&'static [u8]] = if config.font.builtin_symbols {
+        SYMBOLS
+    } else {
+        &[]
+    };
     let trace = crate::trace::new();
     let traced = trace.clone();
-    let app = hooks(App::new(spec(&metrics)).init(move || {
+    let spec = AppSpec {
+        fonts: symbols,
+        ..spec(&metrics)
+    };
+    let app = hooks(App::new(spec).init(move || {
         let mut term = Term::new(config, metrics);
         term.cwd = cwd;
         term.notice = notice.map(|text| Notice {

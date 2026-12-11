@@ -83,6 +83,8 @@ pub struct Screen {
     /// The cell an input method composes at: the cursor's, drawn or not.
     pub input: (u16, u16),
     builder: Builder,
+    /// Rune's font epoch the rows were measured and built in.
+    font_epoch: u64,
     /// Scratch: the search matches on the row being synced.
     hits: Vec<(u16, u16, bool)>,
 }
@@ -111,7 +113,17 @@ impl Screen {
         let pal = t.palette();
         let reverse = t.reverse_video();
         let window_bg = colors::window_bg(pal, reverse);
-        let all = full
+        // Fonts registered since (the window's, after a scene built its rows) change what
+        // draws a glyph and how big: measure again and build every row again.
+        let epoch = rune::text::font_epoch();
+        let fonts_changed = epoch != self.font_epoch;
+        if fonts_changed {
+            self.font_epoch = epoch;
+            self.builder.forget_measures();
+            self.recent.clear();
+        }
+        let all = fonts_changed
+            || full
             || t.damage().is_all()
             || cols != self.cols
             || usize::from(rows) != self.rows.len()
@@ -121,6 +133,9 @@ impl Screen {
         let top = t.viewport_line(0);
         std::mem::swap(&mut self.rows, &mut self.prev);
         self.rows.clear();
+        if fonts_changed {
+            self.prev.clear();
+        }
         let mut out = Synced::default();
         let mut guess = 0isize;
         for y in 0..rows {

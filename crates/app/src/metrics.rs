@@ -11,6 +11,9 @@ use termy_engine::Config;
 pub struct Metrics {
     /// The text style of every cell: family, size and a line height of one cell.
     pub style: TextStyle,
+    /// The style of Nerd Font icons (the Private Use Area): the cell style with the bundled
+    /// symbol font after the cell's own families, when `font.builtin_symbols` is on.
+    pub icons: TextStyle,
     pub cell_w: f32,
     pub cell_h: f32,
     /// Space between the window's edges and the grid, in points.
@@ -33,7 +36,7 @@ impl Metrics {
         let font = &config.font;
         let base = TextStyle {
             features: NO_LIGATURES,
-            ..TextStyle::new(size, 400.0).family(Family::Named(family_list(&font.family)))
+            ..TextStyle::new(size, 400.0).family(Family::Named(family_list(&font.family, false)))
         };
         // One advance of a monospace font: the narrow cells of a row are one shaped line, so the
         // cell must be exactly as wide as the font advances.
@@ -62,6 +65,10 @@ impl Metrics {
         });
         Metrics {
             style,
+            icons: TextStyle {
+                family: Family::Named(family_list(&font.family, font.builtin_symbols)),
+                ..style
+            },
             cell_w: if cell_w.is_finite() && cell_w > 0.0 {
                 cell_w
             } else {
@@ -131,19 +138,26 @@ impl Metrics {
 const NO_LIGATURES: &str = "\"liga\" 0, \"clig\" 0, \"calt\" 0, \"dlig\" 0";
 const LINE_FEATURES: &str = "\"liga\" 0, \"clig\" 0, \"calt\" 0, \"dlig\" 0, \"ccmp\" 0";
 
-/// The configured family, then the platform's monospace font, as a CSS list. Interned: Rune's
-/// `Family::Named` holds a `&'static str` and the family is fixed for the process.
-fn family_list(family: &str) -> &'static str {
+/// The family of the symbol font the app bundles (`app::SYMBOLS`).
+pub const SYMBOLS_FAMILY: &str = "Symbols Nerd Font Mono";
+
+/// The configured family, then the platform's monospace font, then with `symbols` the bundled
+/// symbol font, as a CSS list. Interned: Rune's `Family::Named` holds a `&'static str` and
+/// the family is fixed for the process.
+fn family_list(family: &str, symbols: bool) -> &'static str {
     static LISTS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
     let clean: String = family
         .chars()
         .filter(|c| !matches!(c, '"' | ',' | '\\'))
         .collect();
-    let list = if clean.trim().is_empty() {
+    let mut list = if clean.trim().is_empty() {
         "ui-monospace".to_owned()
     } else {
         format!("\"{}\", ui-monospace", clean.trim())
     };
+    if symbols {
+        list.push_str(&format!(", \"{SYMBOLS_FAMILY}\""));
+    }
     let mut lists = LISTS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(found) = lists.iter().find(|l| **l == list) {
         return found;
