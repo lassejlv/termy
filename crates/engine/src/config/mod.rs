@@ -1,7 +1,10 @@
 //! User configuration, loaded from a TOML file. Unknown keys and invalid values produce
 //! warnings and keep their defaults; only syntax errors fail a parse.
 
+mod keybindings;
+mod themes;
 mod toml;
+mod watch;
 
 use std::fmt;
 use std::io;
@@ -10,7 +13,10 @@ use std::path::{Path, PathBuf};
 use toml::{Item, Table, Value};
 
 use crate::{CursorShape, Palette, Rgb, TerminalOptions};
+pub use keybindings::{ACTIONS, Action, Chord, ChordKey, ChordMods, Keybindings};
+pub use themes::THEMES;
 pub use toml::{ParseError, Pos};
+pub use watch::{Watch, watch};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
@@ -20,7 +26,11 @@ pub struct Config {
     pub keyboard: KeyboardConfig,
     pub scrollback: ScrollbackConfig,
     pub shell: ShellConfig,
+    /// The theme, or the dark one when `[theme] name` gives a light and a dark theme.
     pub theme: Theme,
+    /// The theme for a light system appearance, when `[theme] name` gives one.
+    pub light_theme: Option<Theme>,
+    pub keybindings: Keybindings,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -126,25 +136,16 @@ impl Default for Config {
             scrollback: ScrollbackConfig { lines: 10_000 },
             shell: ShellConfig::default(),
             theme: Theme::default(),
+            light_theme: None,
+            keybindings: Keybindings::default(),
         }
     }
 }
 
-/// Tokyo Night.
+/// Tokyo Night, the first of [`THEMES`].
 impl Default for Theme {
     fn default() -> Self {
-        Theme {
-            foreground: hex(0xc0caf5),
-            background: hex(0x1a1b26),
-            cursor: hex(0xc0caf5),
-            selection: hex(0x33467c),
-            palette: [
-                0x15161e, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff,
-                0xa9b1d6, //
-                0x414868, 0xff899d, 0x9fe044, 0xfaba4a, 0x8db0ff, 0xc7a9ff, 0xa4daff, 0xc0caf5,
-            ]
-            .map(hex),
-        }
+        THEMES[0].1
     }
 }
 
@@ -289,7 +290,13 @@ impl Reader {
                 "keyboard" => Reader::keyboard,
                 "scrollback" => Reader::scrollback,
                 "shell" => Reader::shell,
-                "theme" => Reader::theme,
+                "theme" => {
+                    if let Some(table) = self.table(key, item) {
+                        self.theme_table(table);
+                    }
+                    continue;
+                }
+                "keybindings" => Reader::keybindings,
                 _ => {
                     self.warn(*key_pos, format!("unknown section `{key}`"));
                     continue;
@@ -446,13 +453,65 @@ impl Reader {
         true
     }
 
+    /// `[theme]`: `name` first, whatever its place, then the colors it overrides.
+    fn theme_table(&mut self, table: &Table) {
+        if let Some(name) = table.get("name") {
+            self.theme_name(name);
+        }
+        for (field, field_pos, value) in &table.entries {
+            if field != "name" && !self.theme(field, &format!("theme.{field}"), value) {
+                self.warn(*field_pos, format!("unknown key `theme.{field}`"));
+            }
+        }
+    }
+
+    /// `name = "nord"`, or `name = { light = "...", dark = "..." }` to follow the system.
+    fn theme_name(&mut self, v: &Item) {
+        let named = |path: &str, item: &Item| {
+            string(path, item).and_then(|name| {
+                Theme::named(name).ok_or_else(|| {
+                    let names: Vec<_> = THEMES.iter().map(|(n, _)| format!("\"{n}\"")).collect();
+                    invalid(path, item, &format!("one of {}", names.join(", ")))
+                })
+            })
+        };
+        if let Value::Table(pair) = &v.value {
+            let (mut light, mut dark) = (None, None);
+            for (key, pos, item) in &pair.entries {
+                let path = format!("theme.name.{key}");
+                let slot = match key.as_str() {
+                    "light" => &mut light,
+                    "dark" => &mut dark,
+                    _ => {
+                        self.warn(*pos, format!("unknown key `{path}`"));
+                        continue;
+                    }
+                };
+                match named(&path, item) {
+                    Ok(theme) => *slot = Some(theme),
+                    Err(w) => self.warnings.push(w),
+                }
+            }
+            self.config.theme = dark.unwrap_or_default();
+            self.config.light_theme = light;
+            return;
+        }
+        set(
+            &mut self.config.theme,
+            named("theme.name", v),
+            &mut self.warnings,
+        );
+    }
+
+    /// One color override, applied to the light and the dark theme alike.
     fn theme(&mut self, field: &str, path: &str, v: &Item) -> bool {
-        let theme = &mut self.config.theme;
-        let target = match field {
-            "foreground" => &mut theme.foreground,
-            "background" => &mut theme.background,
-            "cursor" => &mut theme.cursor,
-            "selection" => &mut theme.selection,
+        let config = &mut self.config;
+        let themes = std::iter::once(&mut config.theme).chain(config.light_theme.as_mut());
+        let slot: fn(&mut Theme) -> &mut Rgb = match field {
+            "foreground" => |t| &mut t.foreground,
+            "background" => |t| &mut t.background,
+            "cursor" => |t| &mut t.cursor,
+            "selection" => |t| &mut t.selection,
             "palette" => {
                 let items = match array(path, v) {
                     Ok(items) if items.len() == 16 => items,
@@ -469,14 +528,47 @@ impl Reader {
                         return true;
                     }
                 };
-                for (slot, item) in theme.palette.iter_mut().zip(items) {
-                    set(slot, color(path, item), &mut self.warnings);
+                let colors: Vec<_> = items.iter().map(|item| color(path, item)).collect();
+                for theme in themes {
+                    for (slot, c) in theme.palette.iter_mut().zip(&colors) {
+                        if let Ok(c) = c {
+                            *slot = *c;
+                        }
+                    }
                 }
+                self.warnings
+                    .extend(colors.into_iter().filter_map(Result::err));
                 return true;
             }
             _ => return false,
         };
-        set(target, color(path, v), &mut self.warnings);
+        match color(path, v) {
+            Ok(c) => themes.for_each(|t| *slot(t) = c),
+            Err(w) => self.warnings.push(w),
+        }
+        true
+    }
+
+    /// `"chord" = "action"`, or `"none"` to unbind the chord.
+    fn keybindings(&mut self, field: &str, path: &str, v: &Item) -> bool {
+        let Some(chord) = Chord::parse(field) else {
+            let message = format!(
+                "`{path}`: not a key chord; write modifiers (ctrl, shift, alt, super) and a key joined by `+`, e.g. \"ctrl+shift+c\""
+            );
+            self.warn(v.pos, message);
+            return true;
+        };
+        let action = string(path, v).and_then(|name| match name {
+            "none" => Ok(None),
+            _ => Action::from_name(name).map(Some).ok_or_else(|| {
+                let names: Vec<_> = ACTIONS.iter().map(|(n, _)| format!("\"{n}\"")).collect();
+                invalid(path, v, &format!("\"none\" or one of {}", names.join(", ")))
+            }),
+        });
+        match action {
+            Ok(action) => self.config.keybindings.bind(chord, action),
+            Err(w) => self.warnings.push(w),
+        }
         true
     }
 

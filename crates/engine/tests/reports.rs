@@ -230,3 +230,25 @@ fn vt52_mode() {
         "ESC J erased below the cursor; ESC < returned to ANSI mode"
     );
 }
+
+#[test]
+fn a_new_default_cursor_applies_unless_the_application_set_one() {
+    let mut t = term(10, 3);
+    t.set_default_cursor(CursorShape::Bar, true);
+    assert_eq!(
+        (t.cursor().shape, t.cursor().blinking),
+        (CursorShape::Bar, true)
+    );
+    t.feed(b"\x1b[4 q");
+    t.set_default_cursor(CursorShape::Block, false);
+    assert_eq!(
+        (t.cursor().shape, t.cursor().blinking),
+        (CursorShape::Underline, false),
+        "the application's DECSCUSR stays"
+    );
+    t.feed(b"\x1b[0 q");
+    assert_eq!(
+        (t.cursor().shape, t.cursor().blinking),
+        (CursorShape::Block, false)
+    );
+}

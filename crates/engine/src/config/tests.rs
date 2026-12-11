@@ -356,3 +356,174 @@ fn example_config_matches_defaults() {
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(config, Config::default());
 }
+
+#[test]
+fn theme_names_select_built_in_themes_and_overrides_apply_on_top() {
+    for (name, theme) in THEMES {
+        let (config, warnings) = load(&format!("[theme]\nname = \"{name}\""));
+        assert!(warnings.is_empty(), "{name}: {warnings:?}");
+        assert_eq!(config.theme, *theme);
+        assert_eq!(config.light_theme, None);
+    }
+    // The name applies first, wherever it is written.
+    let (config, warnings) = load("[theme]\nbackground = \"#000000\"\nname = \"nord\"\n");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let nord = Theme::named("nord").unwrap();
+    assert_eq!(config.theme.background, hex(0));
+    assert_eq!(config.theme.foreground, nord.foreground);
+    assert_eq!(config.theme.palette, nord.palette);
+}
+
+#[test]
+fn a_light_and_dark_theme_pair_takes_the_same_overrides() {
+    let (config, warnings) = load(
+        "[theme]\nname = { light = \"catppuccin-latte\", dark = \"catppuccin-mocha\" }\ncursor = \"#ff0000\"\n",
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let light = config.light_theme.expect("a light theme");
+    assert_eq!(
+        light.background,
+        Theme::named("catppuccin-latte").unwrap().background
+    );
+    assert_eq!(
+        config.theme.background,
+        Theme::named("catppuccin-mocha").unwrap().background
+    );
+    assert_eq!(light.cursor, hex(0xff0000));
+    assert_eq!(config.theme.cursor, hex(0xff0000));
+    // A pair without a dark theme uses the default for dark.
+    let (config, _) = load("[theme]\nname = { light = \"solarized-light\" }\n");
+    assert_eq!(config.theme, Theme::default());
+    assert_eq!(config.light_theme, Theme::named("solarized-light"));
+}
+
+#[test]
+fn unknown_theme_names_warn_and_keep_the_default() {
+    let (config, warnings) = load("[theme]\nname = \"dracula\"\n");
+    assert_eq!(config.theme, Theme::default());
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0].starts_with("2:8: `theme.name` must be one of \"tokyo-night\""),
+        "{}",
+        warnings[0]
+    );
+    let (_, warnings) = load("[theme]\nname = { light = \"nord\", dusk = \"nord\" }\n");
+    assert_eq!(warnings, ["2:26: unknown key `theme.name.dusk`"]);
+}
+
+#[test]
+fn chords_parse_modifiers_and_keys() {
+    let chord = |mods, key| Some(Chord { mods, key });
+    let cs = ChordMods::CTRL | ChordMods::SHIFT;
+    assert_eq!(Chord::parse("ctrl+shift+c"), chord(cs, ChordKey::Char('c')));
+    assert_eq!(Chord::parse("Ctrl+Shift+C"), chord(cs, ChordKey::Char('c')));
+    assert_eq!(
+        Chord::parse("cmd+="),
+        chord(ChordMods::SUPER, ChordKey::Char('='))
+    );
+    assert_eq!(
+        Chord::parse("ctrl++"),
+        chord(ChordMods::CTRL, ChordKey::Char('+'))
+    );
+    assert_eq!(
+        Chord::parse("ctrl+plus"),
+        chord(ChordMods::CTRL, ChordKey::Char('+'))
+    );
+    assert_eq!(
+        Chord::parse("ctrl+-"),
+        chord(ChordMods::CTRL, ChordKey::Char('-'))
+    );
+    assert_eq!(
+        Chord::parse("option+page_up"),
+        chord(ChordMods::ALT, ChordKey::PageUp)
+    );
+    assert_eq!(
+        Chord::parse("super+f12"),
+        chord(ChordMods::SUPER, ChordKey::F(12))
+    );
+    assert_eq!(Chord::parse("f1"), chord(ChordMods::NONE, ChordKey::F(1)));
+    for bad in ["", "ctrl+", "hyper+c", "ctrl+f25", "ctrl+pageup", "ctrl+ab"] {
+        assert_eq!(Chord::parse(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn keybindings_replace_and_unbind_defaults() {
+    let defaults = Keybindings::default();
+    assert!(defaults.iter().count() >= 15, "every default chord parses");
+    for &(name, action) in ACTIONS {
+        assert_eq!(Action::from_name(name), Some(action));
+        assert_eq!(action.name(), name);
+        assert!(
+            defaults.chords(action).next().is_some(),
+            "{name} has a default chord"
+        );
+    }
+    let (config, warnings) = load(
+        "[keybindings]\n\"ctrl+shift+c\" = \"none\"\n\"alt+c\" = \"copy\"\n\"ctrl+shift+v\" = \"search\"\n",
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let k = &config.keybindings;
+    let ctrl_shift = |c| Chord {
+        mods: ChordMods::CTRL | ChordMods::SHIFT,
+        key: ChordKey::Char(c),
+    };
+    let alt_c = Chord::parse("alt+c").unwrap();
+    assert!(!k.iter().any(|(c, _)| *c == ctrl_shift('c')));
+    assert!(k.iter().any(|&(c, a)| c == alt_c && a == Action::Copy));
+    assert!(
+        k.iter()
+            .any(|&(c, a)| c == ctrl_shift('v') && a == Action::Search)
+    );
+    assert!(
+        !k.iter()
+            .any(|&(c, a)| c == ctrl_shift('v') && a == Action::Paste)
+    );
+}
+
+#[test]
+fn bad_keybindings_warn() {
+    let (config, warnings) =
+        load("[keybindings]\n\"hyper+x\" = \"copy\"\n\"ctrl+x\" = \"launch\"\n\"ctrl+y\" = 3\n");
+    assert_eq!(config.keybindings, Keybindings::default());
+    assert_eq!(warnings.len(), 3);
+    assert!(
+        warnings[0].starts_with("2:13: `keybindings.hyper+x`: not a key chord"),
+        "{}",
+        warnings[0]
+    );
+    assert!(
+        warnings[1].starts_with("3:12: `keybindings.ctrl+x` must be \"none\" or one of \"copy\""),
+        "{}",
+        warnings[1]
+    );
+    assert!(
+        warnings[2].starts_with("4:12: `keybindings.ctrl+y` must be a string"),
+        "{}",
+        warnings[2]
+    );
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn example_keybindings_list_the_defaults() {
+    let example = include_str!("../../../../config.example.toml");
+    let section = &example[example
+        .find("[keybindings]")
+        .expect("a [keybindings] section")..];
+    let mut listed: Vec<(Chord, Action)> = section
+        .lines()
+        .filter_map(|line| {
+            let (chord, action) = line.strip_prefix("# \"")?.split_once("\" = \"")?;
+            Some((
+                Chord::parse(chord)?,
+                Action::from_name(action.strip_suffix('"')?)?,
+            ))
+        })
+        .collect();
+    let mut defaults: Vec<_> = Keybindings::default().iter().copied().collect();
+    let key = |(c, a): &(Chord, Action)| format!("{c:?}{a:?}");
+    listed.sort_by_key(key);
+    defaults.sort_by_key(key);
+    assert_eq!(listed, defaults);
+}

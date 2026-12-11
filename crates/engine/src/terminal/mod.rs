@@ -355,6 +355,16 @@ impl Terminal {
         self.damage.mark_all();
     }
 
+    /// Replaces the configured cursor (a config change). DECSCUSR 0 and RIS return to it, and
+    /// a cursor the application hasn't restyled takes it at once.
+    pub fn set_default_cursor(&mut self, shape: CursorShape, blink: bool) {
+        let current = (self.cursor_shape, self.cursor_blink);
+        if current == (self.default_cursor_shape, self.default_cursor_blink) {
+            (self.cursor_shape, self.cursor_blink) = (shape, blink);
+        }
+        (self.default_cursor_shape, self.default_cursor_blink) = (shape, blink);
+    }
+
     /// Viewport rows changed since the last [`Terminal::clear_damage`].
     pub fn damage(&self) -> &Damage {
         &self.damage

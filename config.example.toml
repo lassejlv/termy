@@ -29,8 +29,12 @@ lines = 10000   # lines of history, 0 to 100000
 args = []                # extra arguments for the program
 env = {}                 # extra environment, e.g. { EDITOR = "nvim" }; TERM, COLORTERM and TERMY are always set
 
-# Colors are "#rrggbb". The default theme is Tokyo Night.
+# `name` picks a built-in theme: "tokyo-night" (the default), "catppuccin-mocha",
+# "catppuccin-latte", "gruvbox-dark", "nord", "solarized-light" or "one-dark". To follow the
+# system's light or dark appearance, give both: name = { light = "catppuccin-latte", dark = "tokyo-night" }.
+# The other keys override the theme's colors ("#rrggbb"); the values below are Tokyo Night's.
 [theme]
+name = "tokyo-night"
 foreground = "#c0caf5"
 background = "#1a1b26"
 cursor = "#c0caf5"
@@ -41,3 +45,32 @@ palette = [
   # bright variants
   "#414868", "#ff899d", "#9fe044", "#faba4a", "#8db0ff", "#c7a9ff", "#a4daff", "#c0caf5",
 ]
+
+# Chords the window handles instead of sending them to the terminal: "modifiers+key" = "action".
+# Modifiers are ctrl, shift, alt (option) and super (cmd); the key is one character or a name:
+# enter, tab, escape, space, backspace, delete, insert, home, end, page_up, page_down, up, down,
+# left, right, f1 to f24, plus, minus, equal. "none" unbinds a default so the application gets it.
+# Actions: copy, paste, new_window, font_size_up, font_size_down, font_size_reset, search,
+# scroll_page_up, scroll_page_down, scroll_to_top, scroll_to_bottom, scroll_to_prompt_prev,
+# scroll_to_prompt_next, select_last_output, clear_scrollback. Page, top/bottom and prompt
+# scrolling act on the main screen; full-screen applications get those keys.
+# The defaults on Linux (macOS uses cmd: cmd+c, cmd+v, cmd+n, cmd+= / cmd+- / cmd+0, cmd+f,
+# cmd+home / cmd+end, cmd+up / cmd+down between prompts, cmd+shift+a, cmd+k):
+[keybindings]
+# "ctrl+shift+c" = "copy"
+# "ctrl+shift+v" = "paste"
+# "shift+insert" = "paste"
+# "ctrl+shift+n" = "new_window"
+# "ctrl+=" = "font_size_up"
+# "ctrl+plus" = "font_size_up"
+# "ctrl+-" = "font_size_down"
+# "ctrl+0" = "font_size_reset"
+# "ctrl+shift+f" = "search"
+# "shift+page_up" = "scroll_page_up"
+# "shift+page_down" = "scroll_page_down"
+# "ctrl+shift+home" = "scroll_to_top"
+# "ctrl+shift+end" = "scroll_to_bottom"
+# "ctrl+shift+z" = "scroll_to_prompt_prev"
+# "ctrl+shift+x" = "scroll_to_prompt_next"
+# "ctrl+shift+g" = "select_last_output"
+# "ctrl+shift+k" = "clear_scrollback"
