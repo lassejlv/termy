@@ -1,5 +1,6 @@
 //! Mouse protocol details: pixel positions (1016), motion deduplication, the sideways wheel,
-//! alternate scroll (1007), Shift under XTSHIFTESCAPE, copy on select and the wheel's lines.
+//! alternate scroll (1007), Shift under XTSHIFTESCAPE, copy on select, the wheel's lines and
+//! clicks a shell prompt takes (OSC 133 click_events).
 
 use super::*;
 
@@ -126,5 +127,30 @@ fn the_scrollbar_shows_while_scrolled_back_and_drags_the_view() {
         with_terminal(&mut rt, |t| t.display_offset()),
         history,
         "the top"
+    );
+}
+
+#[test]
+fn a_plain_click_at_a_prompt_that_takes_clicks_moves_the_shells_cursor() {
+    let mut rt = runtime("\x1b]133;A;click_events=1\x07$ echo hi");
+    sent(&mut rt);
+    click(&mut rt, (3, 0), 1);
+    assert_eq!(
+        sent(&mut rt),
+        b"\x1b[<0;4;1M",
+        "an SGR press where the click was"
+    );
+    assert!(rt.state.selection().is_none(), "the click selects nothing");
+    click(&mut rt, (3, 0), 2);
+    assert!(
+        !String::from_utf8_lossy(&sent(&mut rt)).contains("\x1b[<0;4;1M\x1b[<0;4;1M"),
+        "a double click selects a word instead"
+    );
+    let mut rt = runtime("\x1b]133;A\x07$ echo hi");
+    sent(&mut rt);
+    click(&mut rt, (3, 0), 1);
+    assert!(
+        sent(&mut rt).is_empty(),
+        "a prompt that didn't ask for clicks gets none"
     );
 }

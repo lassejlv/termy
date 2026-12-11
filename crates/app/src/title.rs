@@ -48,7 +48,8 @@ pub fn set(pane: &mut Pane, title: String, tabs: &TabsConfig) {
 fn shell(pane: &Pane, tabs: &TabsConfig) -> Option<String> {
     match pane.command_running {
         Some(running) if tabs.tab_title_shell_integration => Some(if running {
-            resolve(&tabs.tab_title_command_format, "", &pane.title)
+            let command = pane.command_line.as_deref().unwrap_or(&pane.title);
+            resolve(&tabs.tab_title_command_format, "", command)
         } else {
             let cwd = pane.cwd.as_deref().map(short).unwrap_or_default();
             resolve(&tabs.tab_title_prompt_format, &cwd, "")
@@ -116,6 +117,13 @@ mod tests {
         };
         assert_eq!(label(&pane("", Some(false)), &tabs), "in /srv/www");
         assert_eq!(label(&pane("make", Some(true)), &tabs), "make!");
+        let mut p = pane("zsh", Some(true));
+        p.command_line = Some("cargo test --all".into());
+        assert_eq!(
+            label(&p, &tabs),
+            "cargo test --all!",
+            "the command line the shell sent"
+        );
     }
 
     #[test]

@@ -335,10 +335,16 @@ fn the_splits_scene_shows_both_panes() {
 /// Runs `cat` as its own job in the focused pane and returns once it is the foreground
 /// process: the line written comes back twice, the tty's echo and then cat's copy.
 fn run_cat(rt: &mut Runtime<Term>) {
+    run_job(rt, "set -m; cat", |text| text.matches("go").count() >= 2);
+}
+
+/// Runs `script` under `/bin/sh` in the focused pane, writes `go` and a newline to it, and
+/// returns once the screen's text passes `ready`.
+fn run_job(rt: &mut Runtime<Term>, script: &str, ready: impl Fn(&str) -> bool) {
     let config = Config::default();
     let pty = PtyOptions {
         program: Some("/bin/sh".to_owned()),
-        args: vec!["-c".to_owned(), "set -m; cat".to_owned()],
+        args: vec!["-c".to_owned(), script.to_owned()],
         env: Vec::new(),
         cwd: None,
         cols: 80,
@@ -355,15 +361,55 @@ fn run_cat(rt: &mut Runtime<Term>) {
     .expect("spawn sh");
     session.write(b"go\n");
     rt.state.pane_mut().backend = Backend::Live(session);
-    let echoed = |rt: &mut Runtime<Term>| {
+    let shown = |rt: &mut Runtime<Term>| {
         let text = rt.state.pane_mut().backend.with_terminal(|t| t.text());
-        text.is_some_and(|text| text.matches("go").count() >= 2)
+        text.is_some_and(|text| ready(&text))
     };
-    while !echoed(rt) {
+    while !shown(rt) {
         wakes
             .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("cat answers");
+            .expect("the job answers");
     }
+}
+
+/// What a close asks about in the focused pane once `until` holds of it, polling for ten
+/// seconds at most.
+fn running_once(rt: &mut Runtime<Term>, until: impl Fn(&Option<String>) -> bool) -> Option<String> {
+    let started = std::time::Instant::now();
+    loop {
+        let running = rt.state.pane().running();
+        if until(&running) || started.elapsed().as_secs() >= 10 {
+            return running;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_shell_at_its_marked_prompt_closes_without_asking_however_deep() {
+    let mut rt = runtime("");
+    let marks = r"$(printf '\033]133;D\033\\\033]133;A\033\\')";
+    let script = format!(r#"set -m; PS1="{marks}inner$ " sh -i"#);
+    run_job(&mut rt, &script, |text| text.contains("inner$"));
+    assert_eq!(
+        running_once(&mut rt, Option::is_some).as_deref(),
+        Some("sh"),
+        "a nested shell that hasn't marked a command yet: asked about"
+    );
+    let command = r"printf '\033]133;C\033\\'";
+    let write =
+        |rt: &mut Runtime<Term>, line: String| rt.state.pane_mut().backend.write(line.as_bytes());
+    write(&mut rt, format!("{command}; true\n"));
+    assert_eq!(
+        running_once(&mut rt, Option::is_none),
+        None,
+        "back at its marked prompt: no running program"
+    );
+    write(&mut rt, format!("{command}; cat\n"));
+    assert_eq!(
+        running_once(&mut rt, Option::is_some).as_deref(),
+        Some("cat")
+    );
 }
 
 #[test]

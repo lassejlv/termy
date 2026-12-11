@@ -566,11 +566,15 @@ impl Term {
                         }
                     }
                     if cwd.is_some() || title.is_some() {
-                        marks = Some(command_running(t));
+                        let line = t
+                            .command_line()
+                            .map(|c| c.split_whitespace().collect::<Vec<_>>().join(" "));
+                        marks = Some((command_running(t), line));
                     }
                 });
-                if let Some(running) = marks {
+                if let Some((running, line)) = marks {
                     pane.command_running = running;
+                    pane.command_line = line;
                 }
                 if let Some(shape) = shape_set {
                     pane.pointer_shape = shape;

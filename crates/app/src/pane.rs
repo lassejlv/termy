@@ -48,6 +48,8 @@ pub struct Pane {
     pub explicit: Option<String>,
     /// Under OSC 133 marks: whether a command runs (else the shell is at its prompt).
     pub command_running: Option<bool>,
+    /// The command line the shell sent with OSC 133;C (kitty's `cmdline`), on one line.
+    pub command_line: Option<String>,
     /// What the program reports about its work (OSC 9;4, OSC 7501).
     pub work: Work,
     /// The pointer shape the program asked for (OSC 22).
@@ -81,6 +83,7 @@ impl Pane {
             title: String::new(),
             explicit: None,
             command_running: None,
+            command_line: None,
             work: Work::default(),
             pointer_shape: None,
             scroll: (0, 0),
@@ -197,11 +200,15 @@ impl Pane {
     }
 
     /// The program in the foreground of the terminal when it isn't the shell, by name: what a
-    /// close asks about.
+    /// close asks about. Nothing while the cursor is at the prompt of a shell that marks its
+    /// commands (OSC 133 C and D), however deep it runs (ssh, a nested shell).
     pub fn running(&self) -> Option<String> {
         let Backend::Live(session) = &self.backend else {
             return None;
         };
+        if session.with_terminal(|t| t.at_prompt() && t.last_command().is_some()) {
+            return None;
+        }
         let foreground = session.foreground_pid()?;
         (foreground != session.pid()).then(|| {
             termy_engine::process_name(foreground).unwrap_or_else(|| "A program".to_owned())

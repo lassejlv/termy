@@ -143,6 +143,22 @@ impl Term {
     fn shift_selects(&self, shift: bool) -> bool {
         shift && !self.pane().modes.mouse_shift
     }
+
+    /// A plain click on `cell` at a shell prompt that takes clicks (OSC 133;A `click_events`):
+    /// the shell moves its cursor there, and the click selects nothing. Returns whether it did.
+    fn click_prompt(&mut self, cell: (u16, u16)) -> bool {
+        let Some(at) = self.point(cell.0, cell.1) else {
+            return false;
+        };
+        let moved = self.pane_mut().backend.with_terminal(|t| {
+            let moved = t.click_prompt(at.line, at.col);
+            if moved {
+                t.clear_selection();
+            }
+            moved
+        });
+        moved == Some(true)
+    }
 }
 
 pub fn on_drag(s: &mut Term, d: &mut Drag, tx: &mut Tx) {
@@ -221,6 +237,16 @@ pub fn on_drag(s: &mut Term, d: &mut Drag, tx: &mut Tx) {
             if let Some(b) = s.pane_mut().pointer.reported.take() {
                 s.report(MouseAction::Release, Some(b), at, m);
                 tx.live_only();
+                return;
+            }
+            let plain = !(held.shift || held.alt || held.ctrl || held.logo);
+            if button == MouseButton::Left
+                && plain
+                && d.clicks <= 1
+                && s.cell_at(d.start_x, d.start_y) == cell
+                && s.click_prompt(cell)
+            {
+                s.refresh(View::Keep, true);
                 return;
             }
             if button == MouseButton::Left && s.selection().is_some_and(|sel| sel.range().is_some())
