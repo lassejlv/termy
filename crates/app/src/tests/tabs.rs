@@ -1,0 +1,319 @@
+//! Tabs and split panes through the window: opening, switching, moving and closing tabs;
+//! splitting, focusing, resizing, zooming and closing panes; asking before closing a running
+//! program; and where the band and the panes go.
+
+use rune::ChromeInsets;
+use termy_engine::Terminal;
+
+use super::*;
+use crate::chrome::BAND;
+use crate::layout::PaneId;
+
+fn ctrl_shift() -> Mods {
+    Mods {
+        shift: true,
+        ..ctrl()
+    }
+}
+
+fn ctrl_alt() -> Mods {
+    Mods {
+        alt: true,
+        ..ctrl()
+    }
+}
+
+fn ctrl_shift_alt() -> Mods {
+    Mods {
+        alt: true,
+        ..ctrl_shift()
+    }
+}
+
+fn alt() -> Mods {
+    Mods {
+        alt: true,
+        ..Mods::default()
+    }
+}
+
+/// Runs `f` on pane `id`'s terminal in the current tab.
+fn on<R>(rt: &mut Runtime<Term>, id: PaneId, f: impl FnOnce(&mut Terminal) -> R) -> R {
+    rt.state
+        .tab_mut()
+        .pane_mut(id)
+        .expect("the pane")
+        .backend
+        .with_terminal(f)
+        .expect("a terminal")
+}
+
+/// What the app wrote to pane `id`'s terminal since the last call.
+fn sent_to(rt: &mut Runtime<Term>, id: PaneId) -> Vec<u8> {
+    match &mut rt.state.tab_mut().pane_mut(id).expect("the pane").backend {
+        Backend::Local(local) => std::mem::take(&mut local.sent),
+        _ => panic!("tests run on local terminals"),
+    }
+}
+
+fn ids(rt: &Runtime<Term>) -> Vec<PaneId> {
+    rt.state.tab().panes.iter().map(|p| p.id).collect()
+}
+
+/// Each pane on screen: its id, its rectangle and its terminal's size.
+fn panes(rt: &mut Runtime<Term>) -> Vec<(PaneId, [f32; 4], (u16, u16))> {
+    let visible: Vec<(PaneId, [f32; 4])> =
+        rt.state.tab().visible().map(|p| (p.id, p.rect)).collect();
+    visible
+        .into_iter()
+        .map(|(id, rect)| (id, rect, on(rt, id, |t| (t.cols(), t.rows()))))
+        .collect()
+}
+
+#[test]
+fn a_new_tab_runs_its_own_terminal_below_a_tab_bar() {
+    let mut rt = runtime("first tab");
+    assert_eq!(
+        rt.state.area_top, 0.0,
+        "no bar with one tab under a native frame"
+    );
+    let rows = rt.state.pane().size.1;
+    press(&mut rt, Key::Command('t'), ctrl_shift());
+    rt.frame(FRAME);
+    assert_eq!((rt.state.tabs.len(), rt.state.active), (2, 1));
+    assert_eq!(rt.state.area_top, BAND);
+    assert!(
+        rt.state.pane().size.1 < rows,
+        "the panes give the bar its room"
+    );
+    assert!(!with_terminal(&mut rt, |t| t.text()).contains("first tab"));
+    press(&mut rt, text("x"), Mods::default());
+    let second = rt.state.tab().focus;
+    assert_eq!(sent_to(&mut rt, second), b"x");
+    press(&mut rt, text("1"), alt());
+    assert_eq!(rt.state.active, 0);
+    assert!(with_terminal(&mut rt, |t| t.text()).contains("first tab"));
+    assert!(
+        sent(&mut rt).is_empty(),
+        "the other tab's typing stayed there"
+    );
+}
+
+#[test]
+fn tabs_cycle_and_move() {
+    let mut rt = runtime("");
+    for _ in 0..2 {
+        press(&mut rt, Key::Command('t'), ctrl_shift());
+    }
+    let order: Vec<PaneId> = rt.state.tabs.iter().map(|t| t.focus).collect();
+    assert_eq!(rt.state.active, 2);
+    press(&mut rt, Key::Tab, ctrl());
+    assert_eq!(rt.state.active, 0, "the next tab wraps around");
+    press(&mut rt, Key::Tab, ctrl_shift());
+    assert_eq!(rt.state.active, 2);
+    press(&mut rt, Key::PageUp, ctrl_shift());
+    let moved: Vec<PaneId> = rt.state.tabs.iter().map(|t| t.focus).collect();
+    assert_eq!(moved, [order[0], order[2], order[1]]);
+    assert_eq!(rt.state.active, 1);
+    press(&mut rt, text("9"), alt());
+    assert_eq!(rt.state.active, 2, "select_tab_9 is the last tab");
+}
+
+#[test]
+fn closing_tabs_keeps_the_window_until_the_last() {
+    let mut rt = runtime("");
+    press(&mut rt, Key::Command('t'), ctrl_shift());
+    press(&mut rt, Key::Command('w'), ctrl_shift());
+    assert_eq!(rt.state.tabs.len(), 1);
+    assert!(rt.take_shell_request().is_none());
+    rt.frame(FRAME);
+    assert_eq!(rt.state.area_top, 0.0, "the bar goes with the second tab");
+    press(&mut rt, Key::Command('w'), ctrl_shift());
+    assert_eq!(rt.take_shell_request(), Some(Shell::Close));
+}
+
+#[test]
+fn splitting_shares_the_pane_and_fits_each_terminal_to_its_half() {
+    let mut rt = runtime("");
+    let (cols, rows) = rt.state.pane().size;
+    let area = rt.state.area;
+    press(&mut rt, Key::Command('o'), ctrl_shift());
+    let p = panes(&mut rt);
+    assert_eq!(p.len(), 2);
+    assert_eq!(
+        rt.state.tab().focus,
+        p[1].0,
+        "the new pane has the keyboard"
+    );
+    let m = rt.state.metrics;
+    for (id, rect, size) in &p {
+        assert_eq!(*size, m.grid_size(rect[2], rect[3]), "pane {id}");
+        assert_eq!(size.1, rows);
+        assert!(size.0 < cols / 2 + 1);
+    }
+    assert_eq!(
+        p[0].1[2] + p[1].1[2] + 1.0,
+        area[2],
+        "the halves and the divider fill it"
+    );
+    press(&mut rt, Key::Command('e'), ctrl_shift());
+    let p = panes(&mut rt);
+    assert_eq!(p.len(), 3);
+    assert!(p[2].2.1 < rows / 2 + 1, "split down halves the rows");
+}
+
+#[test]
+fn keys_and_clicks_reach_the_focused_pane() {
+    let mut rt = runtime("");
+    press(&mut rt, Key::Command('o'), ctrl_shift());
+    let [left, right] = ids(&rt)[..] else {
+        panic!("two panes")
+    };
+    press(&mut rt, text("r"), Mods::default());
+    press(&mut rt, Key::Left, ctrl_alt());
+    assert_eq!(rt.state.tab().focus, left);
+    press(&mut rt, text("l"), Mods::default());
+    assert_eq!(sent_to(&mut rt, right), b"r");
+    assert_eq!(sent_to(&mut rt, left), b"l");
+    let r = rt.state.tab().pane(right).unwrap().rect;
+    rt.pointer_down(r[0] + 40.0, r[1] + 40.0);
+    rt.frame(FRAME);
+    rt.pointer_up(r[0] + 40.0, r[1] + 40.0);
+    rt.frame(FRAME);
+    assert_eq!(
+        rt.state.tab().focus,
+        right,
+        "a click focuses the pane under it"
+    );
+    press(&mut rt, Key::Right, ctrl_alt());
+    assert_eq!(rt.state.tab().focus, right, "nothing further right");
+}
+
+#[test]
+fn resizing_moves_the_divider_and_equalizing_evens_it_out() {
+    let mut rt = runtime("");
+    press(&mut rt, Key::Command('o'), ctrl_shift());
+    let before = panes(&mut rt);
+    press(&mut rt, Key::Left, ctrl_shift_alt());
+    let after = panes(&mut rt);
+    assert!(after[0].1[2] < before[0].1[2] && after[1].1[2] > before[1].1[2]);
+    assert!(
+        after[1].2.0 > before[1].2.0,
+        "the right terminal gained columns"
+    );
+    press(&mut rt, Key::Command('='), ctrl_shift_alt());
+    assert_eq!(panes(&mut rt), before);
+}
+
+#[test]
+fn dragging_a_divider_moves_it() {
+    let mut rt = runtime("");
+    press(&mut rt, Key::Command('o'), ctrl_shift());
+    let before = panes(&mut rt);
+    let x = before[1].1[0] - 0.5;
+    let y = rt.state.area_top + 100.0;
+    rt.pointer_down(x, y);
+    rt.frame(FRAME);
+    rt.pointer_move(x + 60.0, y);
+    rt.frame(FRAME);
+    rt.pointer_up(x + 120.0, y);
+    rt.frame(FRAME);
+    let after = panes(&mut rt);
+    assert_eq!(after[0].1[2], before[0].1[2] + 120.0, "{after:?}");
+    assert!(after[0].2.0 > before[0].2.0);
+}
+
+#[test]
+fn zoom_shows_the_focused_pane_alone_and_back() {
+    let mut rt = runtime("");
+    press(&mut rt, Key::Command('o'), ctrl_shift());
+    let split = panes(&mut rt);
+    press(&mut rt, Key::Enter, ctrl_shift());
+    let zoomed = panes(&mut rt);
+    assert_eq!(zoomed.len(), 1);
+    assert_eq!(zoomed[0].1, rt.state.area);
+    press(&mut rt, Key::Enter, ctrl_shift());
+    assert_eq!(panes(&mut rt), split);
+}
+
+#[test]
+fn closing_a_pane_gives_its_place_to_its_sibling() {
+    let mut rt = runtime("");
+    let whole = panes(&mut rt);
+    press(&mut rt, Key::Command('o'), ctrl_shift());
+    let [left, _] = ids(&rt)[..] else {
+        panic!("two panes")
+    };
+    press(&mut rt, Key::Command('w'), ctrl_shift());
+    assert_eq!(ids(&rt), [left]);
+    assert_eq!(rt.state.tab().focus, left);
+    assert_eq!(panes(&mut rt), whole);
+    assert!(rt.take_shell_request().is_none());
+}
+
+#[test]
+fn a_titlebar_band_shows_one_tab_clear_of_the_window_controls() {
+    let mut rt = runtime("");
+    let mut insets = ChromeInsets::default();
+    insets.trailing = 138.0;
+    insets.height = BAND;
+    rt.set_chrome_insets(insets);
+    rt.frame(FRAME);
+    rt.frame(FRAME);
+    assert_eq!(
+        rt.state.area_top, BAND,
+        "the panes start below the titlebar"
+    );
+    let rows = rt.state.pane().size.1;
+    press(&mut rt, Key::Command('='), ctrl());
+    assert_eq!(
+        rt.state.area_top, BAND,
+        "the band keeps its height at any font size"
+    );
+    assert!(rt.state.pane().size.1 < rows);
+}
+
+#[test]
+fn a_revealed_full_screen_menu_bar_pushes_the_panes_down() {
+    let mut rt = runtime("");
+    rt.set_full_screen_top_inset(24.0);
+    rt.frame(FRAME);
+    rt.frame(FRAME);
+    assert_eq!(rt.state.area_top, 24.0);
+}
+
+#[test]
+fn closing_a_running_program_asks_first() {
+    let mut rt = runtime("");
+    let config = Config::default();
+    let pty = PtyOptions {
+        program: Some("/bin/sh".to_owned()),
+        args: vec!["-c".to_owned(), "set -m; sleep 5".to_owned()],
+        env: Vec::new(),
+        cwd: None,
+        cols: 80,
+        rows: 24,
+    };
+    let opts = SessionOptions {
+        pty,
+        terminal: config.terminal_options(80, 24),
+    };
+    rt.state.pane_mut().backend = Backend::Live(Session::spawn(opts, || {}).expect("spawn sh"));
+    let mut running = None;
+    for _ in 0..100 {
+        running = rt.state.pane().running();
+        if running.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(running.as_deref(), Some("sleep"));
+    press(&mut rt, Key::Command('w'), ctrl_shift());
+    assert!(rt.state.confirm.is_some(), "a close to confirm");
+    press(&mut rt, Key::Escape, Mods::default());
+    assert!(rt.state.confirm.is_none());
+    assert!(rt.take_shell_request().is_none(), "cancelled");
+    press(&mut rt, Key::Command('w'), ctrl_shift());
+    press(&mut rt, Key::Enter, Mods::default());
+    assert_eq!(rt.take_shell_request(), Some(Shell::Close));
+}

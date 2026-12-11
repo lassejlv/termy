@@ -1,0 +1,361 @@
+//! Tabs and the panes in them: opening, switching, moving and closing tabs; splitting,
+//! focusing, resizing, evening out, zooming and closing panes; asking before closing a pane
+//! a program other than the shell runs in; and laying the current tab's panes out.
+
+use rune::Tx;
+use termy_engine::config::Side;
+use termy_engine::encode_focus;
+
+use crate::app::{Term, View};
+use crate::layout::{Axis, Divider, Node, PaneId, Rect, neighbor};
+use crate::pane::Pane;
+
+/// How far a resize binding moves a divider, in cells.
+const RESIZE_CELLS: f32 = 4.0;
+
+pub struct Tab {
+    pub panes: Vec<Pane>,
+    pub root: Node,
+    pub focus: PaneId,
+    /// The focused pane fills the tab; the others wait off screen.
+    pub zoomed: bool,
+    /// The dividers between the panes on screen, at the last layout.
+    pub dividers: Vec<Divider>,
+}
+
+impl Tab {
+    pub fn new(pane: Pane) -> Tab {
+        Tab {
+            focus: pane.id,
+            root: Node::Pane(pane.id),
+            panes: vec![pane],
+            zoomed: false,
+            dividers: Vec::new(),
+        }
+    }
+
+    pub fn pane(&self, id: PaneId) -> Option<&Pane> {
+        self.panes.iter().find(|p| p.id == id)
+    }
+
+    pub fn pane_mut(&mut self, id: PaneId) -> Option<&mut Pane> {
+        self.panes.iter_mut().find(|p| p.id == id)
+    }
+
+    pub fn focused(&self) -> &Pane {
+        self.pane(self.focus).unwrap_or(&self.panes[0])
+    }
+
+    /// Whether the tab shows the focused pane alone.
+    pub fn zoomed(&self) -> bool {
+        self.zoomed && self.panes.len() > 1
+    }
+
+    /// The panes on screen: the focused one alone while zoomed.
+    pub fn visible(&self) -> impl Iterator<Item = &Pane> {
+        let (zoomed, focus) = (self.zoomed(), self.focus);
+        self.panes.iter().filter(move |p| !zoomed || p.id == focus)
+    }
+
+    /// The panes in layout order.
+    fn order(&self) -> Vec<PaneId> {
+        let mut out = Vec::new();
+        self.root.panes(&mut out);
+        out
+    }
+}
+
+/// What a close waits for the user to confirm.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Closing {
+    Pane(PaneId),
+    Tab(usize),
+    Window,
+}
+
+/// A close the user is asked about: a program other than the shell runs in what it closes.
+pub struct Confirm {
+    pub closing: Closing,
+    pub program: String,
+}
+
+impl Term {
+    pub fn tab(&self) -> &Tab {
+        &self.tabs[self.active]
+    }
+
+    pub fn tab_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active]
+    }
+
+    fn next_pane_id(&mut self) -> PaneId {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    /// Opens a tab after the current one, its shell in the current pane's working directory.
+    pub fn new_tab(&mut self) {
+        let cwd = self.tab().focused().cwd.clone();
+        let id = self.next_pane_id();
+        let at = self.active + 1;
+        self.tabs.insert(at, Tab::new(Pane::new(id, cwd)));
+        self.select_tab(at);
+        self.start(id);
+    }
+
+    /// Shows tab `index` (the last one past the end).
+    pub fn select_tab(&mut self, index: usize) {
+        let index = index.min(self.tabs.len() - 1);
+        if index == self.active {
+            return;
+        }
+        self.report_focus(false);
+        self.active = index;
+        self.report_focus(true);
+        self.lay_out();
+        self.refresh_visible(true);
+    }
+
+    /// Shows the tab `by` places on, wrapping around.
+    pub fn step_tab(&mut self, by: isize) {
+        let n = self.tabs.len() as isize;
+        self.select_tab((self.active as isize + by).rem_euclid(n) as usize);
+    }
+
+    /// Moves the current tab `by` places along the bar.
+    pub fn move_tab(&mut self, by: isize) {
+        let to = (self.active as isize + by).clamp(0, self.tabs.len() as isize - 1) as usize;
+        let tab = self.tabs.remove(self.active);
+        self.tabs.insert(to, tab);
+        self.active = to;
+    }
+
+    /// Splits the focused pane along `axis`, the new pane (focused, its shell in the focused
+    /// pane's working directory) after it.
+    pub fn split(&mut self, axis: Axis) {
+        let cwd = self.tab().focused().cwd.clone();
+        let at = self.tab().focus;
+        let id = self.next_pane_id();
+        let tab = self.tab_mut();
+        tab.zoomed = false;
+        tab.root.split(at, id, axis);
+        tab.panes.push(Pane::new(id, cwd));
+        self.set_focus(id);
+        self.lay_out();
+        self.start(id);
+        self.refresh_visible(true);
+    }
+
+    /// Moves the keyboard to pane `id` of the current tab.
+    pub fn set_focus(&mut self, id: PaneId) {
+        if self.tab().focus == id || self.tab().pane(id).is_none() {
+            return;
+        }
+        self.report_focus(false);
+        self.tab_mut().focus = id;
+        self.report_focus(true);
+        if self.tab().zoomed() {
+            self.lay_out();
+            self.refresh_visible(true);
+        }
+    }
+
+    /// Focuses the pane next to the focused one on `side`.
+    pub fn focus_side(&mut self, side: Side) {
+        let tab = self.tab();
+        let panes: Vec<(PaneId, Rect)> = tab.visible().map(|p| (p.id, p.rect)).collect();
+        if let Some(id) = neighbor(&panes, tab.focus, side) {
+            self.set_focus(id);
+        }
+    }
+
+    /// Moves the focused pane's nearest divider on `side`'s axis towards `side`.
+    pub fn resize_pane(&mut self, side: Side) {
+        let cell = match side {
+            Side::Left | Side::Right => self.metrics.cell_w,
+            Side::Up | Side::Down => self.metrics.cell_h,
+        };
+        let (area, focus) = (self.area, self.tab().focus);
+        if self
+            .tab_mut()
+            .root
+            .resize(focus, side, RESIZE_CELLS * cell, area)
+        {
+            self.lay_out();
+            self.refresh_visible(true);
+        }
+    }
+
+    /// Moves divider `split` so its first side is `ratio` of the split.
+    pub fn set_ratio(&mut self, split: usize, ratio: f32) {
+        let Some(r) = self.tab_mut().root.ratio_mut(split) else {
+            return;
+        };
+        if *r == ratio {
+            return;
+        }
+        *r = ratio;
+        self.lay_out();
+        self.refresh_visible(true);
+    }
+
+    /// Gives the panes along each run of same-way splits an equal share.
+    pub fn equalize(&mut self) {
+        self.tab_mut().root.equalize();
+        self.lay_out();
+        self.refresh_visible(true);
+    }
+
+    /// Shows the focused pane alone, or all the tab's panes again.
+    pub fn toggle_zoom(&mut self) {
+        let tab = self.tab_mut();
+        if tab.panes.len() < 2 {
+            return;
+        }
+        tab.zoomed = !tab.zoomed;
+        self.lay_out();
+        self.refresh_visible(true);
+    }
+
+    /// Closes pane `id` of the current tab, first asking when a program other than the shell
+    /// runs in it.
+    pub fn close_pane(&mut self, id: PaneId, tx: &mut Tx) {
+        match self.tab().pane(id).and_then(Pane::running) {
+            Some(program) => {
+                self.confirm = Some(Confirm {
+                    closing: Closing::Pane(id),
+                    program,
+                })
+            }
+            None => self.remove_pane(self.active, id, tx),
+        }
+    }
+
+    /// Closes tab `index`, first asking when a program other than the shell runs in a pane.
+    pub fn close_tab(&mut self, index: usize, tx: &mut Tx) {
+        match self.tabs[index].panes.iter().find_map(Pane::running) {
+            Some(program) => {
+                self.confirm = Some(Confirm {
+                    closing: Closing::Tab(index),
+                    program,
+                })
+            }
+            None => self.remove_tab(index, tx),
+        }
+    }
+
+    /// Whether closing the window should ask first: what runs in it, if anything other than
+    /// shells.
+    pub fn running(&self) -> Option<String> {
+        self.tabs
+            .iter()
+            .flat_map(|t| &t.panes)
+            .find_map(Pane::running)
+    }
+
+    /// Answers the close confirmation: `yes` closes what it asked about.
+    pub fn answer(&mut self, yes: bool, tx: &mut Tx) {
+        let Some(confirm) = self.confirm.take() else {
+            return;
+        };
+        if !yes {
+            return;
+        }
+        match confirm.closing {
+            Closing::Pane(id) => {
+                if let Some(tab) = self.tabs.iter().position(|t| t.pane(id).is_some()) {
+                    self.remove_pane(tab, id, tx);
+                }
+            }
+            Closing::Tab(index) if index < self.tabs.len() => self.remove_tab(index, tx),
+            Closing::Tab(_) => {}
+            Closing::Window => {
+                self.closed = true;
+                tx.close_window();
+            }
+        }
+    }
+
+    /// Takes pane `id` out of tab `tab`, ending its shell. The tab goes with its last pane,
+    /// and the window with its last tab.
+    pub fn remove_pane(&mut self, tab: usize, id: PaneId, tx: &mut Tx) {
+        let t = &mut self.tabs[tab];
+        if t.panes.len() <= 1 {
+            self.remove_tab(tab, tx);
+            return;
+        }
+        let order = t.order();
+        let at = order.iter().position(|&p| p == id).unwrap_or(0);
+        t.root.remove(id);
+        t.panes.retain(|p| p.id != id);
+        if t.focus == id {
+            let rest: Vec<PaneId> = order.into_iter().filter(|&p| p != id).collect();
+            t.focus = rest[at.saturating_sub(1).min(rest.len() - 1)];
+        }
+        if tab == self.active {
+            self.report_focus(true);
+            self.lay_out();
+            self.refresh_visible(true);
+        }
+    }
+
+    /// Closes tab `index` and the shells in it; the window goes with the last tab.
+    pub fn remove_tab(&mut self, index: usize, tx: &mut Tx) {
+        if self.tabs.len() <= 1 {
+            self.closed = true;
+            tx.close_window();
+            return;
+        }
+        self.tabs.remove(index);
+        if self.active > index || self.active >= self.tabs.len() {
+            self.active = self.active.saturating_sub(1);
+        }
+        self.report_focus(true);
+        self.lay_out();
+        self.refresh_visible(true);
+    }
+
+    /// Tells the current tab's focused pane it gained or lost the keyboard (when the window has
+    /// it and the application asked, DEC mode 1004).
+    pub fn report_focus(&mut self, gained: bool) {
+        if self.focused {
+            let id = self.tab().focus;
+            self.on_pane(id, |s| {
+                s.send_with(|modes, out| encode_focus(gained, modes, out));
+            });
+        }
+    }
+
+    /// Lays the current tab's panes out in the panes' area and fits each grid to its pane.
+    /// Returns whether a grid changed size.
+    pub fn lay_out(&mut self) -> bool {
+        let (area, scale, metrics) = (self.area, self.scale, self.metrics);
+        let tab = &mut self.tabs[self.active];
+        let (mut rects, mut dividers) = (Vec::new(), Vec::new());
+        if tab.zoomed() {
+            rects.push((tab.focus, area));
+        } else {
+            tab.root.lay_out(area, &mut rects, &mut dividers);
+        }
+        tab.dividers = dividers;
+        let mut changed = false;
+        for (id, rect) in rects {
+            if let Some(pane) = tab.pane_mut(id) {
+                pane.rect = rect;
+                changed |= pane.regrid(&metrics, scale);
+            }
+        }
+        changed
+    }
+
+    /// Brings every pane on screen up to date; with `full`, rebuilds every row.
+    pub fn refresh_visible(&mut self, full: bool) -> bool {
+        let ids: Vec<PaneId> = self.tab().visible().map(|p| p.id).collect();
+        let mut changed = false;
+        for id in ids {
+            changed |= self.on_pane(id, |s| s.refresh(View::Keep, full));
+        }
+        changed
+    }
+}

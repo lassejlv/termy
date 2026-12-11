@@ -95,7 +95,7 @@ fn shift_and_a_trackpad_scroll_history_under_mouse_reporting() {
 fn the_input_method_stays_on_while_the_cursor_is_hidden_or_scrolled_away() {
     let lines: String = (0..100).map(|i| format!("line {i}\r\n")).collect();
     let mut rt = runtime(&format!("{lines}$ \x1b[?25l"));
-    assert!(rt.state.screen.caret.is_none());
+    assert!(rt.state.pane().screen.caret.is_none());
     assert!(
         rt.find("ime").is_some(),
         "an application that hides the cursor still gets composed text"
@@ -112,7 +112,7 @@ fn the_input_method_stays_on_while_the_cursor_is_hidden_or_scrolled_away() {
     rt.wheel_event(WheelEvent::new(0.0, dy).at(x, y));
     rt.frame(FRAME);
     assert!(
-        rt.state.screen.caret.is_none(),
+        rt.state.pane().screen.caret.is_none(),
         "the cursor is below the view"
     );
     assert!(rt.find("ime").is_some());
@@ -213,7 +213,10 @@ fn releases_of_keys_the_window_kept_are_not_reported() {
     );
     a(&mut rt, false);
     assert!(sent(&mut rt).is_empty(), "keys typed into the search bar");
-    assert_eq!(rt.state.search.as_ref().map(|s| s.text.as_str()), Some("a"));
+    assert_eq!(
+        rt.state.pane().search.as_ref().map(|s| s.text.as_str()),
+        Some("a")
+    );
 }
 
 #[test]

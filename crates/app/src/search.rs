@@ -122,8 +122,9 @@ impl Search {
 impl Term {
     /// Opens the search bar, or closes it when open.
     pub fn toggle_search(&mut self) {
-        if self.search.take().is_none() {
-            self.search = Some(Search::default());
+        let pane = self.pane_mut();
+        if pane.search.take().is_none() {
+            pane.search = Some(Search::default());
         }
         self.refresh(View::Keep, true);
     }
@@ -135,13 +136,14 @@ impl Term {
         let plain = !m.ctrl && !m.alt && !m.logo;
         match &ev.key {
             Key::Escape => {
-                self.search = None;
+                self.pane_mut().search = None;
                 self.refresh(View::Keep, true);
             }
             Key::Enter | Key::Up if !m.shift => self.search_step(Direction::Backward),
             Key::Enter | Key::Down => self.search_step(Direction::Forward),
             Key::Backspace => {
                 let mut text = self
+                    .pane()
                     .search
                     .as_ref()
                     .map(|s| s.text.clone())
@@ -158,6 +160,7 @@ impl Term {
     /// Adds typed or pasted text (its first line) to the search.
     pub fn search_type(&mut self, typed: &str) {
         let mut text = self
+            .pane()
             .search
             .as_ref()
             .map(|s| s.text.clone())
@@ -167,20 +170,22 @@ impl Term {
     }
 
     fn search_text(&mut self, text: String) {
-        let Some(mut search) = self.search.take() else {
+        let pane = self.pane_mut();
+        let Some(mut search) = pane.search.take() else {
             return;
         };
-        self.backend.with_terminal(|t| search.set_text(text, t));
-        self.search = Some(search);
+        pane.backend.with_terminal(|t| search.set_text(text, t));
+        pane.search = Some(search);
         self.show_current();
     }
 
     fn search_step(&mut self, direction: Direction) {
-        let Some(mut search) = self.search.take() else {
+        let pane = self.pane_mut();
+        let Some(mut search) = pane.search.take() else {
             return;
         };
-        self.backend.with_terminal(|t| search.step(direction, t));
-        self.search = Some(search);
+        pane.backend.with_terminal(|t| search.step(direction, t));
+        pane.search = Some(search);
         self.show_current();
     }
 
@@ -188,13 +193,14 @@ impl Term {
     /// the bar (the top two rows), and redraws the highlights.
     fn show_current(&mut self) {
         let line = self
+            .pane()
             .search
             .as_ref()
             .and_then(|s| s.current)
             .map(|m| m.start.line);
         let view = line
             .and_then(|line| {
-                self.backend.with_terminal(|t| {
+                self.pane_mut().backend.with_terminal(|t| {
                     let hidden = t.line_viewport_row(line).is_none_or(|row| row < 2);
                     hidden.then(|| View::Line(line.saturating_sub(u64::from(t.rows() / 2))))
                 })

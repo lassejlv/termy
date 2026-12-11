@@ -10,7 +10,7 @@ use rune::{AppHandle, Tx};
 use termy_engine::config::{self, Watch};
 use termy_engine::{Config, ConfigError};
 
-use crate::app::{Term, View};
+use crate::app::Term;
 use crate::screen::Screen;
 
 /// How long a notice stays on screen.
@@ -94,14 +94,17 @@ impl Term {
         if new.font.size != old.font.size {
             self.font_size = new.font.size;
         }
-        if let Some(c) = cursor {
-            self.backend
-                .with_terminal(|t| t.set_default_cursor(c.shape, c.blink));
-        }
-        if new.selection != old.selection {
-            let separators = &new.selection.word_separators;
-            self.backend
-                .with_terminal(|t| t.set_word_separators(separators));
+        let separators =
+            (new.selection != old.selection).then(|| new.selection.word_separators.clone());
+        for pane in self.tabs.iter_mut().flat_map(|t| &mut t.panes) {
+            pane.backend.with_terminal(|t| {
+                if let Some(c) = cursor {
+                    t.set_default_cursor(c.shape, c.blink);
+                }
+                if let Some(separators) = &separators {
+                    t.set_word_separators(separators);
+                }
+            });
         }
         if theme {
             self.apply_theme();
@@ -109,15 +112,19 @@ impl Term {
         if cells {
             self.remeasure(scale);
         } else {
-            self.refresh(View::Keep, true);
+            self.lay_out();
+            self.refresh_visible(true);
         }
     }
 
-    /// Gives the terminal the theme's colors.
+    /// Gives every terminal the theme's colors.
     pub fn apply_theme(&mut self) {
         let palette = self.theme().terminal_palette();
-        self.backend.with_terminal(|t| t.set_palette(palette));
-        self.screen = Screen::default();
+        for pane in self.tabs.iter_mut().flat_map(|t| &mut t.panes) {
+            pane.backend
+                .with_terminal(|t| t.set_palette(palette.clone()));
+            pane.screen = Screen::default();
+        }
     }
 
     /// The system appearance changed (or was first seen): the theme follows it when the config
@@ -129,7 +136,7 @@ impl Term {
         self.dark = dark;
         if self.config.light_theme.is_some() {
             self.apply_theme();
-            self.refresh(View::Keep, true);
+            self.refresh_visible(true);
         }
     }
 

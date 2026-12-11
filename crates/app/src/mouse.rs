@@ -53,8 +53,9 @@ impl Term {
     /// The cell under a point; on a double-width or double-height row, the cell drawn there
     /// (every cell of such a row is two columns wide).
     fn cell_at(&mut self, x: f32, y: f32) -> (u16, u16) {
-        let (col, row) = self.metrics.cell_at(x, y, self.size.0, self.size.1);
-        let double = self.backend.with_terminal(|t| {
+        let (cols, rows) = self.pane().size;
+        let (col, row) = self.metrics.cell_at(x, y, cols, rows);
+        let double = self.pane_mut().backend.with_terminal(|t| {
             t.try_viewport_row(row)
                 .is_some_and(|r| r.line_size() != LineSize::Single)
         });
@@ -63,7 +64,8 @@ impl Term {
 
     /// The OSC 8 link of viewport cell `(col, row)`.
     fn link_at(&mut self, (col, row): (u16, u16)) -> Option<Hyperlink> {
-        self.backend
+        self.pane_mut()
+            .backend
             .with_terminal(|t| {
                 let cell = t.try_viewport_row(row)?.cell(col);
                 cell.flags()
@@ -76,8 +78,11 @@ impl Term {
     /// Lines to scroll a selection dragged to `y`: positive above the grid (back in history),
     /// negative below it, more the further out; 0 inside or when there is nowhere to go.
     fn autoscroll(&mut self, y: f32) -> isize {
-        let m = &self.metrics;
-        let (top, bottom) = (m.pad[1], m.pad[1] + f32::from(self.size.1) * m.cell_h);
+        let m = self.metrics;
+        let (top, bottom) = (
+            m.pad[1],
+            m.pad[1] + f32::from(self.pane().size.1) * m.cell_h,
+        );
         let lines = if y < top {
             1.0 + ((top - y) / m.cell_h).floor()
         } else if y > bottom {
@@ -86,6 +91,7 @@ impl Term {
             return 0;
         };
         let room = self
+            .pane_mut()
             .backend
             .with_terminal(|t| (t.display_offset(), t.history_len()));
         match room {
@@ -106,7 +112,7 @@ impl Term {
         (col, row): (u16, u16),
         mods: Mods,
     ) -> bool {
-        if self.modes.mouse == MouseMode::None {
+        if self.pane().modes.mouse == MouseMode::None {
             return false;
         }
         let ev = MouseEvent {
@@ -136,7 +142,9 @@ pub fn on_drag(s: &mut Term, d: &mut Drag, tx: &mut Tx) {
     match d.phase {
         Phase::Down => {
             s.touch(tx);
-            s.pointer.reported = None;
+            let id = s.pane().id;
+            s.set_focus(id);
+            s.pane_mut().pointer.reported = None;
             if button == MouseButton::Left
                 && held.cmd
                 && let Some(link) = s.link_at(cell)
@@ -145,8 +153,9 @@ pub fn on_drag(s: &mut Term, d: &mut Drag, tx: &mut Tx) {
                 return;
             }
             if !held.shift && s.report(MouseAction::Press, Some(button), cell, m) {
-                s.pointer.reported = Some(button);
-                s.pointer.last = Some(cell);
+                let pointer = &mut s.pane_mut().pointer;
+                pointer.reported = Some(button);
+                pointer.last = Some(cell);
                 return;
             }
             match button {
@@ -170,9 +179,9 @@ pub fn on_drag(s: &mut Term, d: &mut Drag, tx: &mut Tx) {
             }
         }
         Phase::Move => {
-            if let Some(b) = s.pointer.reported {
-                if s.pointer.last != Some(cell) {
-                    s.pointer.last = Some(cell);
+            if let Some(b) = s.pane().pointer.reported {
+                if s.pane().pointer.last != Some(cell) {
+                    s.pane_mut().pointer.last = Some(cell);
                     s.report(MouseAction::Motion, Some(b), cell, m);
                 }
                 tx.live_only();
@@ -191,7 +200,7 @@ pub fn on_drag(s: &mut Term, d: &mut Drag, tx: &mut Tx) {
             }
         }
         Phase::Up => {
-            if let Some(b) = s.pointer.reported.take() {
+            if let Some(b) = s.pane_mut().pointer.reported.take() {
                 s.report(MouseAction::Release, Some(b), cell, m);
                 tx.live_only();
                 return;
@@ -209,33 +218,34 @@ pub fn on_drag(s: &mut Term, d: &mut Drag, tx: &mut Tx) {
 /// (1003). Only a change of hovered link redraws anything.
 pub fn on_move(s: &mut Term, p: PointerEvent, tx: &mut Tx) {
     let cell = s.cell_at(p.x, p.y);
-    if p.pressing || s.pointer.hovered == Some(cell) {
+    if p.pressing || s.pane().pointer.hovered == Some(cell) {
         tx.live_only();
         return;
     }
-    s.pointer.hovered = Some(cell);
-    if s.modes.mouse == MouseMode::AnyEvent {
+    s.pane_mut().pointer.hovered = Some(cell);
+    if s.pane().modes.mouse == MouseMode::AnyEvent {
         s.report(MouseAction::Motion, None, cell, mods(tx.mods()));
     }
     let link = s.link_at(cell);
-    if link == s.hover {
+    if link == s.pane().hover {
         tx.live_only();
         return;
     }
     tx.instant();
-    s.hover = link;
+    s.pane_mut().hover = link;
     s.refresh(View::Keep, true);
 }
 
 /// The pointer left the terminal: nothing is hovered.
 pub fn on_leave(s: &mut Term, inside: bool, tx: &mut Tx) {
-    if inside || (s.hover.is_none() && s.pointer.hovered.is_none()) {
+    let pane = s.pane_mut();
+    if inside || (pane.hover.is_none() && pane.pointer.hovered.is_none()) {
         tx.live_only();
         return;
     }
     tx.instant();
-    s.pointer.hovered = None;
-    s.hover = None;
+    pane.pointer.hovered = None;
+    pane.hover = None;
     s.refresh(View::Keep, true);
 }
 
@@ -259,15 +269,17 @@ fn open(link: &Hyperlink, tx: &mut Tx) {
 /// trackpad moves one line, or one report, per cell of travel.
 pub fn on_wheel(s: &mut Term, ev: WheelEvent, tx: &mut Tx) -> bool {
     tx.instant();
-    let reporting = s.modes.mouse != MouseMode::None && !ev.mods.shift;
+    let modes = s.pane().modes;
+    let reporting = modes.mouse != MouseMode::None && !ev.mods.shift;
     let lines = match ev.ticks {
         Some(ticks) if reporting => ticks,
         Some(ticks) => ticks * NOTCH_LINES,
         None => ev.unrouted_dy.unwrap_or(ev.dy) / s.metrics.cell_h,
     };
-    s.pointer.wheel += lines;
-    let n = s.pointer.wheel.trunc();
-    s.pointer.wheel -= n;
+    let pointer = &mut s.pane_mut().pointer;
+    pointer.wheel += lines;
+    let n = pointer.wheel.trunc();
+    pointer.wheel -= n;
     let n = n as isize;
     if n == 0 {
         tx.live_only();
@@ -284,7 +296,7 @@ pub fn on_wheel(s: &mut Term, ev: WheelEvent, tx: &mut Tx) -> bool {
         for _ in 0..n.unsigned_abs() {
             s.report(MouseAction::Press, Some(button), cell, m);
         }
-    } else if s.modes.alt_screen {
+    } else if modes.alt_screen {
         let key = KeyEvent::new(if n > 0 { Key::Up } else { Key::Down }, Mods::NONE);
         s.send_with(|modes, out| {
             for _ in 0..n.unsigned_abs() {

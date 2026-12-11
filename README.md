@@ -38,8 +38,21 @@ cargo run -p termy --release    # a window running your shell
 | `scroll_to_prompt_prev` / `scroll_to_prompt_next` (OSC 133) | ⌘↑ / ⌘↓ | Ctrl+Shift+Z / X |
 | `select_last_output` of the newest command (OSC 133) | ⌘⇧A | Ctrl+Shift+G |
 | `clear_scrollback` | ⌘K | Ctrl+Shift+K |
+| `new_tab` in the shell's directory | ⌘T | Ctrl+Shift+T |
+| `close_pane` (its tab with the last pane, the window with the last tab) | ⌘W | Ctrl+Shift+W |
+| `close_tab` | ⌘⌥W | Ctrl+Shift+Alt+W |
+| `next_tab` / `prev_tab` | ⌘⇧] / ⌘⇧[, Ctrl+Tab / Ctrl+Shift+Tab | Ctrl+Tab / Ctrl+Shift+Tab, Ctrl+PageDown / PageUp |
+| `move_tab_left` / `move_tab_right` | ⌘⇧← / ⌘⇧→ | Ctrl+Shift+PageUp / PageDown |
+| `select_tab_1` … `select_tab_9` (9 is the last tab) | ⌘1 … ⌘9 | Alt+1 … Alt+9 |
+| `split_right` / `split_down` | ⌘D / ⌘⇧D | Ctrl+Shift+O / Ctrl+Shift+E |
+| `focus_pane_left` / `right` / `up` / `down` | ⌘⌥ arrows | Ctrl+Alt+arrows |
+| `resize_pane_left` / `right` / `up` / `down` (four cells) | ⌘⌃ arrows | Ctrl+Shift+Alt+arrows |
+| `equalize_panes` | ⌘⌃= | Ctrl+Shift+Alt+= |
+| `zoom_pane` (the focused pane alone, and back) | ⌘⇧Enter | Ctrl+Shift+Enter |
 
 Scrolling and prompt actions act on the main screen; full-screen programs get those keys. The search bar takes the keyboard while open: type or paste to search (case-insensitive unless the text has a capital), Enter or ↑ for the next older match, Shift+Enter or ↓ for the next newer one, Esc to close. Matches on screen are highlighted and the bar shows which match is current out of how many.
+
+**Tabs and panes.** Each tab and each pane runs its own shell, new ones in the directory the focused shell last reported (OSC 7). On macOS the tab row is the titlebar: it sits beside the traffic lights, shows the tab even when there is one, and its empty space moves the window (a double click zooms it as System Settings says); the panes start below it, so nothing of the terminal is drawn under the window's buttons, in full screen too. Windows, and Linux where the compositor draws no frame, get the same row with the window's buttons at its end; under a frame the system draws, the row sits below the system titlebar and `[window] tab_bar = "auto"` hides it with one tab (`"always"`, `"never"`). Tabs show the title the program set, else the directory's name. Panes split right or down, share their tab by a ratio that a drag on the divider or the resize keys move, and the panes without the keyboard are veiled by `[window] inactive_pane_dim` (0 to 1, 0.15 by default). A click focuses a pane. Closing a pane, a tab or the window first asks when a program other than the shell is running there (the pty's foreground process group); the shell exiting closes its pane without asking. Panes in other tabs keep running but aren't drawn until their tab shows.
 
 **Mouse.** Drag selects (past the top or bottom edge to scroll); double-click a word, triple-click a line; Shift+drag when an application uses the mouse. Ctrl+click (⌘+click) opens an OSC 8 link. The wheel scrolls history, or reaches the application.
 

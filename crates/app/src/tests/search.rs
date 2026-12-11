@@ -14,7 +14,7 @@ fn open_search(rt: &mut Runtime<Term>) {
 }
 
 fn search_state(rt: &Runtime<Term>) -> (String, (usize, usize), Option<u16>) {
-    let s = rt.state.search.as_ref().expect("the bar is open");
+    let s = rt.state.pane().search.as_ref().expect("the bar is open");
     let col = s.current.map(|m| m.start.col);
     (s.text.clone(), s.count, col)
 }
@@ -35,6 +35,7 @@ fn typing_searches_history_and_enter_walks_older_matches() {
     assert_eq!(search_state(&rt).1, (1, 11));
     let newest = rt
         .state
+        .pane()
         .search
         .as_ref()
         .unwrap()
@@ -46,6 +47,7 @@ fn typing_searches_history_and_enter_walks_older_matches() {
     assert_eq!(search_state(&rt).1, (2, 11));
     let older = rt
         .state
+        .pane()
         .search
         .as_ref()
         .unwrap()
@@ -73,7 +75,7 @@ fn typing_searches_history_and_enter_walks_older_matches() {
         },
     );
     assert_eq!(search_state(&rt).1, (11, 11));
-    let current = rt.state.search.as_ref().unwrap().current.unwrap();
+    let current = rt.state.pane().search.as_ref().unwrap().current.unwrap();
     let row = with_terminal(&mut rt, |t| t.line_viewport_row(current.start.line));
     assert!(
         row.is_some_and(|r| r >= 2),
@@ -82,7 +84,7 @@ fn typing_searches_history_and_enter_walks_older_matches() {
     press(&mut rt, Key::Backspace, Mods::default());
     assert_eq!(search_state(&rt).0, "step 1");
     press(&mut rt, Key::Escape, Mods::default());
-    assert!(rt.state.search.is_none());
+    assert!(rt.state.pane().search.is_none());
     press(&mut rt, text("x"), Mods::default());
     assert_eq!(sent(&mut rt), b"x", "keys reach the shell again");
 }
@@ -107,7 +109,7 @@ fn matches_on_screen_are_highlighted_and_the_bar_shows_the_count() {
     assert_eq!(search_state(&rt).1, (0, 0));
     open_search(&mut rt);
     assert!(
-        rt.state.search.is_none(),
+        rt.state.pane().search.is_none(),
         "the search chord closes an open bar"
     );
 }

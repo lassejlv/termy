@@ -19,15 +19,15 @@ fn background(rt: &mut Runtime<Term>) -> Rgb {
 #[test]
 fn font_size_chords_change_the_grid_and_keep_the_window() {
     let mut rt = runtime("$ ");
-    let (cols, rows) = rt.state.size;
-    let window = rt.state.surface;
+    let (cols, rows) = rt.state.pane().size;
+    let window = rt.state.area;
     press(&mut rt, Key::Command('='), ctrl());
     assert_eq!(rt.state.font_size, 15.0);
-    let (wider, taller) = rt.state.size;
-    assert!(wider < cols && taller <= rows, "{:?}", rt.state.size);
+    let (wider, taller) = rt.state.pane().size;
+    assert!(wider < cols && taller <= rows, "{:?}", rt.state.pane().size);
     assert_eq!(
         with_terminal(&mut rt, |t| (t.cols(), t.rows())),
-        rt.state.size
+        rt.state.pane().size
     );
     // Ctrl+Shift+= types `+`, which `ctrl+plus` binds.
     press(&mut rt, Key::Command('+'), ctrl_shift());
@@ -36,11 +36,11 @@ fn font_size_chords_change_the_grid_and_keep_the_window() {
         press(&mut rt, Key::Command('-'), ctrl());
     }
     assert_eq!(rt.state.font_size, 13.0);
-    assert!(rt.state.size.0 > cols);
+    assert!(rt.state.pane().size.0 > cols);
     press(&mut rt, Key::Command('0'), ctrl());
     assert_eq!(rt.state.font_size, 14.0);
-    assert_eq!(rt.state.size, (cols, rows));
-    assert_eq!(rt.state.surface, window, "the window keeps its size");
+    assert_eq!(rt.state.pane().size, (cols, rows));
+    assert_eq!(rt.state.area, window, "the window keeps its size");
     assert!(
         sent(&mut rt).is_empty(),
         "bound chords don't reach the shell"
@@ -107,13 +107,13 @@ fn a_new_config_applies_its_theme_font_cursor_and_padding_live() {
     )
     .unwrap();
     assert!(warnings.is_empty());
-    let (cols, _) = rt.state.size;
+    let (cols, _) = rt.state.pane().size;
     rt.update(move |s, tx| s.apply_config(config, tx.scale()));
     rt.frame(FRAME);
     assert_eq!(background(&mut rt), nord.background);
-    assert_eq!(rt.state.screen.window_bg, nord.background);
+    assert_eq!(rt.state.pane().screen.window_bg, nord.background);
     assert_eq!(rt.state.font_size, 20.0);
-    assert!(rt.state.size.0 < cols);
+    assert!(rt.state.pane().size.0 < cols);
     assert_eq!(rt.state.metrics.pad, [30.0, 30.0]);
     assert_eq!(
         with_terminal(&mut rt, |t| t.cursor().shape),
@@ -301,7 +301,7 @@ fn double_width_and_height_rows_draw_scaled_over_a_blank_grid_row() {
         assert!(rt.find(key).is_some(), "{key}");
     }
     assert!(rt.find("double-3").is_none());
-    assert_eq!(rt.state.screen.doubles().len(), 3);
+    assert_eq!(rt.state.pane().screen.doubles().len(), 3);
     // Cells of a double row are two columns wide: dragging over screen columns 0-7 selects
     // the four cells under them.
     drag(&mut rt, (0, 0), (7, 0));
@@ -313,11 +313,11 @@ fn double_width_and_height_rows_draw_scaled_over_a_blank_grid_row() {
 #[test]
 fn a_program_resize_moves_the_window_when_it_fits_and_is_undone_when_not() {
     let mut rt = runtime("$ ");
-    let window = rt.state.size;
+    let window = rt.state.pane().size;
     // Headless, no display is known: the request is undone.
     feed(&mut rt, "\x1b[?40h\x1b[8;12;50t");
     rt.frame(FRAME);
-    assert_eq!(rt.state.size, window);
+    assert_eq!(rt.state.pane().size, window);
     assert_eq!(
         with_terminal(&mut rt, |t| (t.cols(), t.rows())),
         window,
@@ -346,7 +346,11 @@ fn a_program_resize_moves_the_window_when_it_fits_and_is_undone_when_not() {
     rt.set_viewport(size, 2.0);
     rt.frame(FRAME);
     rt.frame(FRAME);
-    assert_eq!(rt.state.size, (50, 12), "the grid fills the resized window");
+    assert_eq!(
+        rt.state.pane().size,
+        (50, 12),
+        "the grid fills the resized window"
+    );
     // Too big for it: undone.
     with_terminal(&mut rt, |t| t.resize(1000, 1000));
     rt.update(move |s, tx| s.program_resize(1000, 1000, &[display], tx));

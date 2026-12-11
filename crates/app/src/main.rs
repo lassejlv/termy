@@ -11,14 +11,18 @@ mod app;
 mod backend;
 mod boxdraw;
 mod caret;
+mod chrome;
 mod colors;
 mod keys;
+mod layout;
 mod metrics;
 mod mouse;
+mod pane;
 mod reload;
 mod scenes;
 mod screen;
 mod search;
+mod tabs;
 #[cfg(test)]
 mod tests;
 mod trace;

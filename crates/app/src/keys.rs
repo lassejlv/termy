@@ -11,13 +11,23 @@ use crate::app::Term;
 /// as the window's `on_key`, lone modifier keys, which Rune hands only there.
 pub fn on_key(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
     tx.instant();
-    if let Some(action) = binding(&s.config.keybindings, ev, tx.key_base(), s.modes.alt_screen) {
+    if s.confirm.is_some() {
+        s.taken.add(tx.physical_key(), &ev.key);
+        match ev.key {
+            RuneKey::Enter => s.answer(true, tx),
+            RuneKey::Escape => s.answer(false, tx),
+            _ => {}
+        }
+        return true;
+    }
+    let alt_screen = s.pane().modes.alt_screen;
+    if let Some(action) = binding(&s.config.keybindings, ev, tx.key_base(), alt_screen) {
         s.taken.add(tx.physical_key(), &ev.key);
         s.touch(tx);
         s.run(action, tx);
         return true;
     }
-    if s.search.is_some() {
+    if s.pane().search.is_some() {
         s.taken.add(tx.physical_key(), &ev.key);
         s.search_key(ev, tx);
         return true;
@@ -25,7 +35,7 @@ pub fn on_key(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
     // Lone modifier presses and releases reach the application only with kitty's "report all
     // keys"; otherwise they stay with the window (an Alt tap, a held modifier for a click).
     if matches!(ev.key, RuneKey::Modifier { .. })
-        && s.modes.kitty_flags & KittyFlags::REPORT_ALL_KEYS == 0
+        && s.pane().modes.kitty_flags & KittyFlags::REPORT_ALL_KEYS == 0
     {
         return false;
     }
@@ -43,7 +53,7 @@ pub fn on_key_up(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
     if s.taken.release(tx.physical_key(), &ev.key) {
         return true;
     }
-    if s.modes.kitty_flags & KittyFlags::REPORT_EVENT_TYPES == 0 {
+    if s.pane().modes.kitty_flags & KittyFlags::REPORT_EVENT_TYPES == 0 {
         return false;
     }
     tx.instant();

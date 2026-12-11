@@ -1,22 +1,24 @@
-//! The app's state and how it meets Rune: startup, the poll that brings the screen up to date
-//! with the terminal on each wake, window focus, the input method, paste and copy.
+//! The app's state and how it meets Rune: a window of tabs, each a tree of panes with a
+//! terminal in each; startup, the poll that brings the panes on screen up to date with their
+//! terminals on each wake, window focus, the input method, paste and copy.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
-use rune::{App, AppSpec, Ime, Tx, Waker, WindowHandle};
+use rune::{App, AppSpec, Chrome, CloseResponse, Ime, Titlebar, Tx, Waker, WindowHandle};
 use termy_engine::config::{Theme, Watch};
 use termy_engine::{
-    Config, Event, Hyperlink, InputModes, Point, Selection, SelectionMode, Session, SessionOptions,
+    Config, Event, InputModes, Point, Selection, SelectionMode, Session, SessionOptions,
     encode_focus, encode_paste,
 };
 
 use crate::backend::Backend;
+use crate::chrome::{BAND, LIGHTS};
+use crate::layout::{PaneId, Rect};
 use crate::metrics::Metrics;
-use crate::mouse::Pointer;
+use crate::pane::Pane;
 use crate::reload::Notice;
-use crate::screen::{Look, Screen};
-use crate::search::{Found, Search};
+use crate::tabs::{Closing, Confirm, Tab};
 use crate::{keys, scenes, view};
 
 /// Half a blink cycle.
@@ -33,7 +35,6 @@ const BELL: f64 = 0.12;
 
 pub struct Term {
     pub config: Config,
-    pub backend: Backend,
     pub metrics: Metrics,
     /// The font size in use: the configured one, changed by the font size actions.
     pub font_size: f32,
@@ -41,17 +42,14 @@ pub struct Term {
     pub dark: bool,
     /// A config reload's problem, shown until it is fixed or times out.
     pub notice: Option<Notice>,
-    /// The search bar, while it is open.
-    pub search: Option<Search>,
     /// Frame and latency measurements (`TERMY_TRACE`).
     pub trace: Option<crate::trace::Shared>,
-    /// The terminal surface's size in points, which the grid fills.
-    pub surface: (f32, f32),
     /// Reloads the config when its file changes; none headless.
     pub watch: Option<Watch>,
-    pub screen: Screen,
-    /// Columns and rows of the grid.
-    pub size: (u16, u16),
+    pub tabs: Vec<Tab>,
+    /// The tab on screen.
+    pub active: usize,
+    /// The window has the keyboard.
     pub focused: bool,
     /// The blinking cursor's phase: shown or not.
     pub blink_on: bool,
@@ -59,21 +57,32 @@ pub struct Term {
     pub text_blink_off: bool,
     /// Clock time of the last key, click or focus change: blinking restarts from it.
     pub last_input: f64,
-    /// The terminal's input modes at the last refresh.
-    pub modes: InputModes,
-    /// What the input method is composing, drawn at the cursor.
+    /// What the input method is composing, drawn at the focused pane's cursor.
     pub preedit: Option<String>,
-    pub pointer: Pointer,
     /// Keys whose press the window kept for itself, so their releases aren't reported.
     pub taken: keys::Taken,
-    /// The OSC 8 link under the pointer, underlined and opened by Ctrl/⌘+click.
-    pub hover: Option<Hyperlink>,
-    /// The shell's working directory (OSC 7), for windows opened from this one.
-    pub cwd: Option<PathBuf>,
     /// When the visual bell started, while it shows.
     pub bell: Option<f64>,
-    /// When the frame started waiting for a synchronized update to end.
-    hold_since: Option<f64>,
+    /// A close waiting for the user to confirm it.
+    pub confirm: Option<Confirm>,
+    /// The tab under the pointer in the tab bar.
+    pub tab_hover: Option<usize>,
+    /// The panes' area at the last layout, from its own top left, in points.
+    pub area: Rect,
+    /// Where the panes' area starts down the window: below the band.
+    pub area_top: f32,
+    /// Device pixels a point at the last layout.
+    pub scale: f32,
+    /// The window is closing: nothing more to do.
+    pub closed: bool,
+    /// The pane input goes to for the event being handled, when not the focused one (the
+    /// pane under the pointer).
+    target: Option<PaneId>,
+    pub(crate) next_id: PaneId,
+    /// Wakes the window when a shell writes; new panes' sessions take a copy.
+    waker: Option<Waker>,
+    /// The window title last set.
+    title: String,
     /// The native window, for the bell's attention request; none headless.
     window: Option<WindowHandle>,
     /// Scratch for encoded input.
@@ -118,7 +127,7 @@ pub fn app(config: Config, cwd: Option<PathBuf>, notice: Option<String>) -> App<
     };
     let app = hooks(App::new(spec).init(move || {
         let mut term = Term::new(config, metrics);
-        term.cwd = cwd;
+        term.tab_mut().panes[0].cwd = cwd;
         term.notice = notice.map(|text| Notice {
             text,
             since: 0.0,
@@ -130,6 +139,7 @@ pub fn app(config: Config, cwd: Option<PathBuf>, notice: Option<String>) -> App<
     let app = crate::trace::hooks(app, trace.as_ref());
     let handle = app.handle();
     app.transparent(transparent)
+        .on_close_request(on_close_request)
         .on_ready(move |window: &WindowHandle| {
             let window = window.clone();
             let watcher = handle.clone();
@@ -141,13 +151,20 @@ pub fn app(config: Config, cwd: Option<PathBuf>, notice: Option<String>) -> App<
 }
 
 /// The window-wide hooks: keys before focus navigation (lone modifiers too, for the kitty
-/// protocol), focus, the input method.
+/// protocol), focus, the input method; and the titlebar the tab row lives in, with the
+/// traffic lights in its band on macOS.
 pub fn hooks(app: App<Term>) -> App<Term> {
     app.on_key_capture(keys::on_key)
         .on_key_up_capture(keys::on_key_up)
         .modifier_keys()
         .on_focus(on_focus)
         .on_ime(on_ime)
+        .chrome(Chrome {
+            full_size_content: true,
+            traffic_lights: Some(LIGHTS),
+            drag_regions: true,
+        })
+        .titlebar(Titlebar::new(BAND).traffic_lights(LIGHTS.0, LIGHTS.1))
 }
 
 pub fn spec(metrics: &Metrics) -> AppSpec<Term> {
@@ -171,28 +188,30 @@ impl Term {
         Term {
             font_size: config.font.size,
             config,
-            backend: Backend::Pending,
             metrics,
             dark: true,
             notice: None,
-            search: None,
             trace: None,
-            surface: (0.0, 0.0),
             watch: None,
-            screen: Screen::default(),
-            size: (80, 24),
+            tabs: vec![Tab::new(Pane::new(1, None))],
+            active: 0,
             focused: true,
             blink_on: true,
             text_blink_off: false,
             last_input: 0.0,
-            modes: InputModes::default(),
             preedit: None,
-            pointer: Pointer::default(),
             taken: keys::Taken::default(),
-            hover: None,
-            cwd: None,
             bell: None,
-            hold_since: None,
+            confirm: None,
+            tab_hover: None,
+            area: [0.0; 4],
+            area_top: 0.0,
+            scale: 1.0,
+            closed: false,
+            target: None,
+            next_id: 2,
+            waker: None,
+            title: String::new(),
             window: None,
             out: Vec::new(),
         }
@@ -204,20 +223,63 @@ impl Term {
         Term::new(config, metrics)
     }
 
-    /// Shows `bytes` in a terminal with no shell (a scene, or a message).
+    /// The pane input goes to: the one an event is for, else the current tab's focused pane.
+    fn current(&self) -> PaneId {
+        self.target.unwrap_or(self.tab().focus)
+    }
+
+    pub fn pane(&self) -> &Pane {
+        let id = self.current();
+        let tab = self.tab();
+        tab.pane(id).unwrap_or_else(|| tab.focused())
+    }
+
+    pub fn pane_mut(&mut self) -> &mut Pane {
+        let id = self.current();
+        let tab = &mut self.tabs[self.active];
+        let at = tab.panes.iter().position(|p| p.id == id).unwrap_or(0);
+        &mut tab.panes[at]
+    }
+
+    /// Runs `f` with pane `id` taking the input.
+    pub fn on_pane<R>(&mut self, id: PaneId, f: impl FnOnce(&mut Term) -> R) -> R {
+        let before = self.target.replace(id);
+        let out = f(self);
+        self.target = before;
+        out
+    }
+
+    /// Shows `bytes` in the current pane's terminal with no shell (a scene, or a message).
     pub fn show(&mut self, bytes: &[u8]) {
-        self.backend = Backend::local(&self.config, self.size.0, self.size.1, bytes);
+        let size = self.pane().size;
+        self.pane_mut().backend = Backend::local(&self.config, size.0, size.1, bytes);
         self.apply_theme();
         self.refresh(View::Keep, true);
     }
 
+    /// Starts pane `id`'s shell; in a window without shells (headless, a scene, a test), an
+    /// empty terminal the app feeds.
+    pub fn start(&mut self, id: PaneId) {
+        let shells = !rune::is_headless()
+            && !self
+                .tabs
+                .iter()
+                .flat_map(|t| &t.panes)
+                .any(|p| matches!(p.backend, Backend::Local(_)));
+        self.on_pane(id, |s| match s.waker.clone() {
+            Some(waker) if shells => s.spawn(waker),
+            _ => s.show(b""),
+        });
+    }
+
     fn spawn(&mut self, waker: Waker) {
-        let (cols, rows) = self.size;
+        let pane = self.pane();
+        let (cols, rows) = pane.size;
         let mut opts = SessionOptions::from_config(&self.config, cols, rows);
-        opts.pty.cwd = self.cwd.clone();
+        opts.pty.cwd = pane.cwd.clone();
         opts.terminal.palette = self.theme().terminal_palette();
         match Session::spawn(opts, move || waker()) {
-            Ok(session) => self.backend = Backend::Live(session),
+            Ok(session) => self.pane_mut().backend = Backend::Live(session),
             Err(err) => {
                 eprintln!("termy: could not start the shell: {err}");
                 let msg = format!("\x1b[31mtermy: could not start the shell: {err}\x1b[0m\r\n");
@@ -226,80 +288,34 @@ impl Term {
         }
     }
 
-    /// Brings the screen up to date with the terminal, moving the view first. Returns whether
-    /// anything drawn changed.
+    /// Brings the input pane's screen up to date with its terminal, moving the view first.
+    /// Returns whether anything drawn changed.
     pub fn refresh(&mut self, view: View, full: bool) -> bool {
-        let Term {
-            backend,
-            screen,
-            metrics,
-            config,
-            modes,
-            hover,
-            dark,
-            text_blink_off,
-            search,
-            ..
-        } = self;
-        let theme = match &config.light_theme {
-            Some(light) if !*dark => light,
-            _ => &config.theme,
+        let id = self.current();
+        let theme = match &self.config.light_theme {
+            Some(light) if !self.dark => light,
+            _ => &self.config.theme,
         };
-        let synced = backend.with_terminal(|t| {
-            let delta = match view {
-                View::Keep => 0,
-                View::Top => (t.history_len() - t.display_offset()) as isize,
-                View::Line(line) => t.viewport_line(0) as isize - line as isize,
-                View::By(n) => n,
-                View::Bottom => -(t.display_offset() as isize),
-            };
-            if delta != 0 {
-                t.scroll_display(delta);
-            }
-            *modes = t.input_modes();
-            if let Some(search) = search.as_mut() {
-                search.find_visible(t);
-            }
-            let selection = t.selection().copied();
-            let mut look = Look {
-                metrics,
-                selection: selection.as_ref(),
-                selection_bg: theme.selection,
-                hover: hover.as_ref(),
-                blink_off: *text_blink_off,
-                search: search.as_ref().map(|s| Found {
-                    matches: &s.visible,
-                    current: s.current,
-                    bg: theme.palette[3],
-                    current_bg: theme.palette[1],
-                    fg: theme.background,
-                }),
-            };
-            let mut synced = screen.sync(t, &look, full);
-            if synced.selection_hit {
-                t.clear_selection();
-                look.selection = None;
-                synced = screen.sync(t, &look, true);
-                synced.changed = true;
-            }
-            t.clear_damage();
-            synced.changed
-        });
-        synced.unwrap_or(false)
+        let tab = &mut self.tabs[self.active];
+        let Some(pane) = tab.panes.iter_mut().find(|p| p.id == id) else {
+            return false;
+        };
+        pane.refresh(&self.metrics, theme, self.text_blink_off, view, full)
     }
 
     /// Encodes with `f`, under the terminal's current input modes, into the scratch buffer and
-    /// writes the result to the shell. Returns whether there was anything to write.
+    /// writes the result to the input pane's shell. Returns whether there was anything to write.
     pub fn send_with(&mut self, f: impl FnOnce(&InputModes, &mut Vec<u8>)) -> bool {
-        if let Some(modes) = self.backend.with_terminal(|t| t.input_modes()) {
-            self.modes = modes;
-        }
         let mut out = std::mem::take(&mut self.out);
         out.clear();
-        f(&self.modes, &mut out);
+        let pane = self.pane_mut();
+        if let Some(modes) = pane.backend.with_terminal(|t| t.input_modes()) {
+            pane.modes = modes;
+        }
+        f(&pane.modes, &mut out);
         let sent = !out.is_empty();
         if sent {
-            self.backend.write(&out);
+            pane.backend.write(&out);
         }
         self.out = out;
         sent
@@ -336,48 +352,53 @@ impl Term {
     }
 
     pub fn selected_text(&mut self) -> String {
-        self.backend
+        self.pane_mut()
+            .backend
             .with_terminal(|t| t.selection_text())
             .unwrap_or_default()
     }
 
-    /// The terminal's selection.
+    /// The input pane's selection.
     pub fn selection(&mut self) -> Option<Selection> {
-        self.backend
+        self.pane_mut()
+            .backend
             .with_terminal(|t| t.selection().copied())
             .flatten()
     }
 
     /// The absolute point of viewport cell `(col, row)`.
     pub fn point(&mut self, col: u16, row: u16) -> Option<Point> {
-        self.backend.with_terminal(|t| Point {
+        self.pane_mut().backend.with_terminal(|t| Point {
             line: t.viewport_line(row),
             col,
         })
     }
 
     pub fn select_start(&mut self, at: Point, mode: SelectionMode) {
-        self.backend.with_terminal(|t| t.select(at, mode));
+        self.pane_mut()
+            .backend
+            .with_terminal(|t| t.select(at, mode));
         self.refresh(View::Keep, false);
     }
 
     pub fn select_extend(&mut self, to: Point) {
-        self.backend.with_terminal(|t| t.select_to(to));
+        self.pane_mut().backend.with_terminal(|t| t.select_to(to));
         self.refresh(View::Keep, false);
     }
 
-    /// Mode 2026: whether this frame keeps the previous one while the application is mid-update,
-    /// for at most `SYNC_HOLD`.
+    /// Mode 2026: whether this frame keeps the input pane's previous rows while its application
+    /// is mid-update, for at most `SYNC_HOLD`.
     fn holding(&mut self, now: f64, tx: &mut Tx) -> bool {
-        let pending = self
+        let pane = self.pane_mut();
+        let pending = pane
             .backend
             .with_terminal(|t| t.synchronized_output())
             .unwrap_or(false);
         if !pending {
-            self.hold_since = None;
+            pane.hold_since = None;
             return false;
         }
-        let since = *self.hold_since.get_or_insert(now);
+        let since = *pane.hold_since.get_or_insert(now);
         let left = SYNC_HOLD - (now - since);
         if left > 0.0 {
             tx.wake_after(Duration::from_secs_f64(left));
@@ -389,7 +410,8 @@ impl Term {
     /// Steps the cursor's blink, asking for a wake at the next phase. Blinks only while focused,
     /// for a cursor that asks to, and until `BLINK_STOP` after the last input.
     fn blink(&mut self, now: f64, tx: &mut Tx) -> bool {
-        let wants = self.focused && self.screen.caret.as_ref().is_some_and(|c| c.blinking);
+        let caret = self.tab().focused().screen.caret.as_ref();
+        let wants = self.focused && caret.is_some_and(|c| c.blinking);
         let idle = (now - self.last_input).max(0.0);
         let on = if wants && idle < BLINK_STOP {
             let phase = (idle / BLINK).floor();
@@ -406,7 +428,8 @@ impl Term {
     /// Steps blinking text (SGR 5) on the clock, asking for a wake at the next phase. It blinks
     /// only while some is on screen and the window is focused; otherwise it shows.
     fn text_blink(&mut self, now: f64, tx: &mut Tx) -> bool {
-        let off = if self.focused && self.screen.blinking_text() {
+        let blinking = self.tab().visible().any(|p| p.screen.blinking_text());
+        let off = if self.focused && blinking {
             let phase = (now / TEXT_BLINK).floor();
             tx.wake_after(Duration::from_secs_f64((phase + 1.0) * TEXT_BLINK - now));
             !(phase as u64).is_multiple_of(2)
@@ -417,50 +440,74 @@ impl Term {
             return false;
         }
         self.text_blink_off = off;
-        self.refresh(View::Keep, true);
+        self.refresh_visible(true);
         true
     }
 
-    /// Hands the terminal's events to the window: its title, clipboard writes (OSC 52), the
-    /// bell, the working directory (OSC 7) and notifications (OSC 9/777, shown as a notice and,
-    /// in a window without focus, an attention request: Rune has no desktop notifications at
-    /// the pin). Clipboard reads are refused. Returns whether anything drawn changed.
+    /// Hands every pane's terminal events to the window: titles (the tab's label, and the
+    /// window's for the current tab), clipboard writes (OSC 52), the bell, the working
+    /// directory (OSC 7) and notifications (OSC 9/777, shown as a notice and, in a window
+    /// without focus, an attention request: Rune has no desktop notifications at the pin).
+    /// Clipboard reads are refused. Returns whether anything drawn changed.
     fn events(&mut self, now: f64, tx: &mut Tx) -> bool {
-        let (mut bell, mut cwd, mut notification, mut resize) = (false, None, None, None);
-        self.backend.with_terminal(|t| {
-            for event in t.drain_events() {
-                match event {
-                    Event::Bell => bell = true,
-                    Event::Cwd(path) => cwd = Some(PathBuf::from(path)),
-                    Event::Title(title) => tx.set_title(if title.is_empty() {
-                        "Termy".to_owned()
-                    } else {
-                        title
-                    }),
-                    Event::ClipboardStore {
-                        selection: b'c',
-                        data,
-                    } => tx.copy(String::from_utf8_lossy(&data).into_owned()),
-                    Event::ResizeRequest { cols, rows } => resize = Some((cols, rows)),
-                    Event::Notification { title, body } => {
-                        notification = Some(match (title.is_empty(), body.is_empty()) {
-                            (true, _) => body,
-                            (false, true) => title,
-                            (false, false) => format!("{title}: {body}"),
-                        });
+        let (mut bell, mut notification, mut resize, mut titled) = (false, None, None, false);
+        let (active, current) = (self.active, self.tab().focus);
+        let alone = self.tabs.len() == 1 && self.tabs[0].panes.len() == 1;
+        for (t, tab) in self.tabs.iter_mut().enumerate() {
+            for pane in &mut tab.panes {
+                let (mut cwd, mut title, mut request) = (None, None, None);
+                pane.backend.with_terminal(|t| {
+                    for event in t.drain_events() {
+                        match event {
+                            Event::Bell => bell = true,
+                            Event::Cwd(path) => cwd = Some(PathBuf::from(path)),
+                            Event::Title(text) => title = Some(text),
+                            Event::ClipboardStore {
+                                selection: b'c',
+                                data,
+                            } => tx.copy(String::from_utf8_lossy(&data).into_owned()),
+                            Event::ResizeRequest { cols, rows } => request = Some((cols, rows)),
+                            Event::Notification { title, body } => {
+                                notification = Some(match (title.is_empty(), body.is_empty()) {
+                                    (true, _) => body,
+                                    (false, true) => title,
+                                    (false, false) => format!("{title}: {body}"),
+                                });
+                            }
+                            _ => {}
+                        }
                     }
-                    _ => {}
+                });
+                if let Some(path) = cwd {
+                    if t == active && pane.id == current {
+                        tx.set_represented_file(Some(path.clone()));
+                    }
+                    pane.cwd = Some(path);
+                    titled = true;
+                }
+                if let Some(text) = title {
+                    pane.title = text;
+                    titled = true;
+                }
+                // Only a window showing one pane follows a program's resize; elsewhere the
+                // screen goes back to the pane's grid.
+                if let Some(size) = request {
+                    if alone {
+                        resize = Some(size);
+                    } else {
+                        let (cols, rows) = pane.size;
+                        pane.backend.with_terminal(|t| t.resize(cols, rows));
+                    }
                 }
             }
-        });
-        if let Some(path) = cwd {
-            tx.set_represented_file(Some(path.clone()));
-            self.cwd = Some(path);
+        }
+        if titled {
+            self.update_title(tx);
         }
         if let Some((cols, rows)) = resize {
             self.program_resize(cols, rows, &rune::displays(), tx);
         }
-        let noticed = notification.is_some() || resize.is_some();
+        let noticed = titled || notification.is_some() || resize.is_some();
         if let Some(text) = notification {
             self.notice = Some(Notice {
                 text,
@@ -491,10 +538,19 @@ impl Term {
         true
     }
 
+    /// Titles the window after the current tab.
+    pub fn update_title(&mut self, tx: &mut Tx) {
+        let label = self.tab().focused().label();
+        if label != self.title {
+            tx.set_title(label.clone());
+            self.title = label;
+        }
+    }
+
     /// A program resized the screen to `cols` x `rows` (DECCOLM, DECSCPP or XTWINOPS 8, which
     /// the engine allows only under DEC mode 40). The window follows when a window that size fits
     /// on one of `displays` at the current font size, and the next layout resizes the pty to
-    /// match; otherwise (or with no display known) the screen goes back to the window's grid.
+    /// match; otherwise (or with no display known) the screen goes back to the pane's grid.
     pub fn program_resize(
         &mut self,
         cols: u16,
@@ -503,6 +559,7 @@ impl Term {
         tx: &mut Tx,
     ) {
         let (w, h) = self.metrics.window_size(cols, rows);
+        let h = h + self.area_top;
         let fits = displays.iter().any(|d| {
             let scale = d.scale.max(1.0) as f32;
             w <= d.size.0 as f32 / scale && h <= d.size.1 as f32 / scale
@@ -510,8 +567,10 @@ impl Term {
         if fits {
             tx.resize_window_instant((w, h));
         } else {
-            let (cols, rows) = self.size;
-            self.backend.with_terminal(|t| t.resize(cols, rows));
+            let (cols, rows) = self.pane().size;
+            self.pane_mut()
+                .backend
+                .with_terminal(|t| t.resize(cols, rows));
         }
         self.refresh(View::Keep, true);
     }
@@ -526,17 +585,40 @@ impl Term {
             _ => false,
         }
     }
+
+    /// Closes panes whose shell has exited (and their tab with the last, the window with the
+    /// last tab). Returns whether any closed.
+    fn reap(&mut self, tx: &mut Tx) -> bool {
+        let exited: Vec<(usize, PaneId)> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .flat_map(|(t, tab)| {
+                tab.panes
+                    .iter()
+                    .filter(|p| p.backend.exited())
+                    .map(move |p| (t, p.id))
+            })
+            .collect();
+        for &(_, id) in exited.iter().rev() {
+            if self.closed {
+                break;
+            }
+            if let Some(t) = self.tabs.iter().position(|tab| tab.pane(id).is_some()) {
+                self.remove_pane(t, id, tx);
+            }
+        }
+        !exited.is_empty()
+    }
 }
 
 fn setup(s: &mut Term, waker: Waker) {
-    if !matches!(s.backend, Backend::Pending) {
+    s.waker = Some(waker);
+    let id = s.tab().focus;
+    if !matches!(s.pane().backend, Backend::Pending) {
         return;
     }
-    if rune::is_headless() {
-        s.show(b"");
-        return;
-    }
-    s.spawn(waker);
+    s.start(id);
 }
 
 fn poll(s: &mut Term, now: f64, tx: &mut Tx) -> bool {
@@ -544,60 +626,43 @@ fn poll(s: &mut Term, now: f64, tx: &mut Tx) -> bool {
     if let Some(trace) = &s.trace {
         trace.borrow_mut().poll();
     }
-    if s.backend.exited() {
+    let reaped = s.reap(tx);
+    if s.closed {
         if let Some(trace) = &s.trace {
             trace.borrow_mut().write();
         }
-        tx.close_window();
         return false;
     }
-    let mut changed = s.events(now, tx) | s.bell_done(now) | s.notice_done(now, tx);
-    if s.holding(now, tx) {
-        return changed;
+    let mut changed = reaped | s.events(now, tx) | s.bell_done(now) | s.notice_done(now, tx);
+    let ids: Vec<PaneId> = s.tab().visible().map(|p| p.id).collect();
+    for id in ids {
+        changed |= s.on_pane(id, |s| !s.holding(now, tx) && s.refresh(View::Keep, false));
     }
-    changed |= s.refresh(View::Keep, false);
     if changed && let Some(trace) = &s.trace {
         trace.borrow_mut().changed();
     }
     s.text_blink(now, tx) | s.blink(now, tx) || changed
 }
 
-/// The terminal surface was laid out: fit the grid to it.
-pub fn on_layout(s: &mut Term, [_, _, w, h]: [f32; 4], tx: &mut Tx) {
+/// The panes' area was laid out: fit every pane on screen to it.
+pub fn on_area(s: &mut Term, [_, top, w, h]: [f32; 4], tx: &mut Tx) {
     tx.instant();
-    s.surface = (w, h);
-    if !s.regrid(tx.scale()) {
-        tx.live_only();
+    s.scale = tx.scale();
+    let moved = [0.0, 0.0, w, h] != s.area || top != s.area_top;
+    s.area = [0.0, 0.0, w, h];
+    s.area_top = top;
+    let regridded = s.lay_out();
+    if regridded {
+        s.refresh_visible(true);
     }
-}
-
-impl Term {
-    /// Fits the grid to the surface with the current metrics, resizing (and reflowing) the
-    /// terminal when its size changes. Returns whether it did.
-    pub fn regrid(&mut self, scale: f32) -> bool {
-        let size = self.metrics.grid_size(self.surface.0, self.surface.1);
-        let cell = |len: f32| (len * scale).round().clamp(1.0, f32::from(u16::MAX)) as u16;
-        let cell_px = (cell(self.metrics.cell_w), cell(self.metrics.cell_h));
-        self.backend
-            .with_terminal(|t| t.set_cell_pixel_size(cell_px.0, cell_px.1));
-        if size == self.size {
-            return false;
-        }
-        self.size = size;
-        let px = |cells: u16, cell: f32| {
-            (f32::from(cells) * cell * scale).min(f32::from(u16::MAX)) as u16
-        };
-        let (cell_w, cell_h) = (self.metrics.cell_w, self.metrics.cell_h);
-        self.backend
-            .resize(size.0, size.1, (px(size.0, cell_w), px(size.1, cell_h)));
-        self.refresh(View::Keep, true);
-        true
+    if !moved && !regridded {
+        tx.live_only();
     }
 }
 
 pub fn on_paste(s: &mut Term, text: &str, tx: &mut Tx) {
     tx.instant();
-    if s.search.is_some() {
+    if s.pane().search.is_some() {
         s.search_type(text);
         return;
     }
@@ -618,10 +683,29 @@ fn on_focus(s: &mut Term, focused: bool, tx: &mut Tx) {
     s.send_with(|modes, out| encode_focus(focused, modes, out));
 }
 
+/// The window's close button or the system asked to close: first ask when a program other
+/// than a shell runs in a pane.
+fn on_close_request(s: &mut Term, tx: &mut Tx) -> CloseResponse {
+    tx.instant();
+    if s.closed {
+        return CloseResponse::Close;
+    }
+    match s.running() {
+        Some(program) => {
+            s.confirm = Some(Confirm {
+                closing: Closing::Window,
+                program,
+            });
+            CloseResponse::Defer
+        }
+        None => CloseResponse::Close,
+    }
+}
+
 fn on_ime(s: &mut Term, ime: &Ime, tx: &mut Tx) -> bool {
     tx.instant();
     match ime {
-        Ime::Commit(text) if s.search.is_some() => {
+        Ime::Commit(text) if s.pane().search.is_some() => {
             s.search_type(text);
             true
         }

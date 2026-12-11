@@ -1,0 +1,177 @@
+//! One terminal in a tab: its shell (or a terminal the app feeds), the rows Rune draws of it,
+//! where it sits, and what input to it needs (modes, the hovered link, the pointer, a search).
+
+use std::path::PathBuf;
+
+use termy_engine::config::Theme;
+use termy_engine::{Hyperlink, InputModes};
+
+use crate::app::View;
+use crate::backend::Backend;
+use crate::layout::{PaneId, Rect};
+use crate::metrics::Metrics;
+use crate::mouse::Pointer;
+use crate::screen::{Look, Screen};
+use crate::search::{Found, Search};
+
+pub struct Pane {
+    pub id: PaneId,
+    pub backend: Backend,
+    pub screen: Screen,
+    /// Columns and rows of the grid.
+    pub size: (u16, u16),
+    /// Where the pane sits in the window, in points, at the last layout.
+    pub rect: Rect,
+    /// The terminal's input modes at the last refresh.
+    pub modes: InputModes,
+    /// The OSC 8 link under the pointer, underlined and opened by Ctrl/⌘+click.
+    pub hover: Option<Hyperlink>,
+    /// The shell's working directory (OSC 7): new tabs and panes start there.
+    pub cwd: Option<PathBuf>,
+    /// The title the terminal set (OSC 0/2).
+    pub title: String,
+    /// The search bar, while it is open.
+    pub search: Option<Search>,
+    pub pointer: Pointer,
+    /// When the frame started waiting for a synchronized update to end.
+    pub hold_since: Option<f64>,
+}
+
+impl Pane {
+    pub fn new(id: PaneId, cwd: Option<PathBuf>) -> Pane {
+        Pane {
+            id,
+            backend: Backend::Pending,
+            screen: Screen::default(),
+            size: (80, 24),
+            rect: [0.0; 4],
+            modes: InputModes::default(),
+            hover: None,
+            cwd,
+            title: String::new(),
+            search: None,
+            pointer: Pointer::default(),
+            hold_since: None,
+        }
+    }
+
+    /// Brings the screen up to date with the terminal, moving the view first. Returns whether
+    /// anything drawn changed.
+    pub fn refresh(
+        &mut self,
+        metrics: &Metrics,
+        theme: &Theme,
+        blink_off: bool,
+        view: View,
+        full: bool,
+    ) -> bool {
+        let Pane {
+            backend,
+            screen,
+            modes,
+            hover,
+            search,
+            ..
+        } = self;
+        let synced = backend.with_terminal(|t| {
+            let delta = match view {
+                View::Keep => 0,
+                View::Top => (t.history_len() - t.display_offset()) as isize,
+                View::Line(line) => t.viewport_line(0) as isize - line as isize,
+                View::By(n) => n,
+                View::Bottom => -(t.display_offset() as isize),
+            };
+            if delta != 0 {
+                t.scroll_display(delta);
+            }
+            *modes = t.input_modes();
+            if let Some(search) = search.as_mut() {
+                search.find_visible(t);
+            }
+            let selection = t.selection().copied();
+            let mut look = Look {
+                metrics,
+                selection: selection.as_ref(),
+                selection_bg: theme.selection,
+                hover: hover.as_ref(),
+                blink_off,
+                search: search.as_ref().map(|s| Found {
+                    matches: &s.visible,
+                    current: s.current,
+                    bg: theme.palette[3],
+                    current_bg: theme.palette[1],
+                    fg: theme.background,
+                }),
+            };
+            let mut synced = screen.sync(t, &look, full);
+            if synced.selection_hit {
+                t.clear_selection();
+                look.selection = None;
+                synced = screen.sync(t, &look, true);
+                synced.changed = true;
+            }
+            t.clear_damage();
+            synced.changed
+        });
+        synced.unwrap_or(false)
+    }
+
+    /// Fits the grid to the pane's rectangle at `scale` device pixels a point, resizing (and
+    /// reflowing) the terminal when its size changes. Returns whether it did.
+    pub fn regrid(&mut self, metrics: &Metrics, scale: f32) -> bool {
+        let size = metrics.grid_size(self.rect[2], self.rect[3]);
+        let cell = |len: f32| (len * scale).round().clamp(1.0, f32::from(u16::MAX)) as u16;
+        let cell_px = (cell(metrics.cell_w), cell(metrics.cell_h));
+        self.backend
+            .with_terminal(|t| t.set_cell_pixel_size(cell_px.0, cell_px.1));
+        if size == self.size {
+            return false;
+        }
+        self.size = size;
+        let px = |cells: u16, cell: f32| {
+            (f32::from(cells) * cell * scale).min(f32::from(u16::MAX)) as u16
+        };
+        self.backend.resize(
+            size.0,
+            size.1,
+            (px(size.0, metrics.cell_w), px(size.1, metrics.cell_h)),
+        );
+        true
+    }
+
+    /// The program in the foreground of the terminal when it isn't the shell, by name: what a
+    /// close asks about.
+    pub fn running(&self) -> Option<String> {
+        let Backend::Live(session) = &self.backend else {
+            return None;
+        };
+        let foreground = session.foreground_pid()?;
+        (foreground != session.pid()).then(|| program_name(foreground))
+    }
+
+    /// What the pane's tab is called: the terminal's title, else the last part of its working
+    /// directory.
+    pub fn label(&self) -> String {
+        if !self.title.trim().is_empty() {
+            return self.title.trim().to_owned();
+        }
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        match &self.cwd {
+            Some(dir) if Some(dir) == home.as_ref() => "~".to_owned(),
+            Some(dir) => dir.file_name().map_or_else(
+                || dir.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            ),
+            None => "Shell".to_owned(),
+        }
+    }
+}
+
+/// A process's name where the system says (`/proc` on Linux), else a generic one.
+fn program_name(pid: u32) -> String {
+    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "A program".to_owned())
+}

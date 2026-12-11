@@ -1,6 +1,6 @@
 //! What bound chords do (`[keybindings]`): copy and paste, a new window, the font size,
 //! search, scrolling through history and between prompts, selecting the last command's
-//! output, clearing the scrollback.
+//! output, clearing the scrollback, and tabs and panes.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -9,6 +9,7 @@ use termy_engine::config::Action;
 use termy_engine::{Direction, Point, SelectionMode};
 
 use crate::app::{self, Term, View};
+use crate::layout::Axis;
 use crate::metrics::Metrics;
 use crate::screen::Screen;
 
@@ -33,26 +34,44 @@ impl Term {
                 self.refresh(View::Bottom, false);
             }
             Action::ClearScrollback => {
-                self.backend.with_terminal(|t| t.clear_history());
+                self.pane_mut().backend.with_terminal(|t| t.clear_history());
                 self.refresh(View::Keep, true);
             }
             Action::Search => self.toggle_search(),
             Action::ScrollToPromptPrev => self.jump_prompt(Direction::Backward),
             Action::ScrollToPromptNext => self.jump_prompt(Direction::Forward),
             Action::SelectLastOutput => self.select_last_output(),
+            Action::NewTab => self.new_tab(),
+            Action::CloseTab => self.close_tab(self.active, tx),
+            Action::NextTab => self.step_tab(1),
+            Action::PrevTab => self.step_tab(-1),
+            Action::MoveTabLeft => self.move_tab(-1),
+            Action::MoveTabRight => self.move_tab(1),
+            Action::SelectTab(n) if n >= 9 => self.select_tab(self.tabs.len() - 1),
+            Action::SelectTab(n) => self.select_tab(usize::from(n.max(1)) - 1),
+            Action::SplitRight => self.split(Axis::Row),
+            Action::SplitDown => self.split(Axis::Column),
+            Action::FocusPane(side) => self.focus_side(side),
+            Action::ResizePane(side) => self.resize_pane(side),
+            Action::EqualizePanes => self.equalize(),
+            Action::ClosePane => self.close_pane(self.tab().focus, tx),
+            Action::ZoomPane => self.toggle_zoom(),
+        }
+        if !self.closed {
+            self.update_title(tx);
         }
     }
 
     /// Scrolls the view by `pages` screens; positive goes back in history.
     fn page(&mut self, pages: isize) {
-        let page = self.size.1.saturating_sub(1).max(1) as isize;
+        let page = self.pane().size.1.saturating_sub(1).max(1) as isize;
         self.refresh(View::By(pages * page), false);
     }
 
     /// Puts the previous or next prompt (OSC 133) at the top of the screen; past the newest
     /// one, the view goes back to the bottom.
     fn jump_prompt(&mut self, direction: Direction) {
-        let view = self.backend.with_terminal(|t| {
+        let view = self.pane_mut().backend.with_terminal(|t| {
             match t.prompt_line(Some(t.viewport_line(0)), direction) {
                 Some(line) => View::Line(line),
                 None if direction == Direction::Forward => View::Bottom,
@@ -65,7 +84,7 @@ impl Term {
     /// Selects the output of the newest command the shell marked (OSC 133), whole lines, and
     /// brings its first line into view.
     fn select_last_output(&mut self) {
-        let found = self.backend.with_terminal(|t| {
+        let found = self.pane_mut().backend.with_terminal(|t| {
             let output = t.last_command()?.output;
             if output.is_empty() {
                 return None;
@@ -94,13 +113,16 @@ impl Term {
         self.remeasure(tx.scale());
     }
 
-    /// Measures the cells again (a new font or padding) and fits the grid to them.
+    /// Measures the cells again (a new font or padding) and fits every grid on screen to them;
+    /// panes in other tabs fit theirs when their tab shows.
     pub fn remeasure(&mut self, scale: f32) {
         self.metrics = Metrics::measure_at(&self.config, self.font_size);
-        self.screen = Screen::default();
-        if !self.regrid(scale) {
-            self.refresh(View::Keep, true);
+        self.scale = scale;
+        for pane in self.tabs.iter_mut().flat_map(|t| &mut t.panes) {
+            pane.screen = Screen::default();
         }
+        self.lay_out();
+        self.refresh_visible(true);
     }
 
     /// Opens another window, its shell in this one's working directory (OSC 7).
@@ -109,7 +131,7 @@ impl Term {
         let key = format!("termy-{}", NEXT.fetch_add(1, Ordering::Relaxed));
         open_window(WindowSpec::from_app(
             key,
-            app::app(self.config.clone(), self.cwd.clone(), None),
+            app::app(self.config.clone(), self.pane().cwd.clone(), None),
         ));
     }
 }

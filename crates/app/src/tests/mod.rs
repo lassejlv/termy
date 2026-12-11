@@ -37,14 +37,14 @@ fn runtime_with(output: &str, prepare: impl FnOnce(&mut Term) + 'static) -> Runt
 
 /// What the app wrote to the terminal since the last call.
 fn sent(rt: &mut Runtime<Term>) -> Vec<u8> {
-    match &mut rt.state.backend {
+    match &mut rt.state.pane_mut().backend {
         Backend::Local(local) => std::mem::take(&mut local.sent),
         _ => panic!("tests run on a local terminal"),
     }
 }
 
 fn feed(rt: &mut Runtime<Term>, bytes: &str) {
-    if let Backend::Local(local) = &mut rt.state.backend {
+    if let Backend::Local(local) = &mut rt.state.pane_mut().backend {
         local.terminal.feed(bytes.as_bytes());
     }
     rt.frame(FRAME);
@@ -99,42 +99,51 @@ fn click(rt: &mut Runtime<Term>, at: (u16, u16), times: u32) {
 }
 
 fn with_terminal<R>(rt: &mut Runtime<Term>, f: impl FnOnce(&mut termy_engine::Terminal) -> R) -> R {
-    rt.state.backend.with_terminal(f).expect("a terminal")
+    rt.state
+        .pane_mut()
+        .backend
+        .with_terminal(f)
+        .expect("a terminal")
 }
 
 #[test]
 fn resizing_the_window_resizes_the_grid() {
     let mut rt = runtime("hello");
     let m = rt.state.metrics;
-    assert_eq!(rt.state.size, (80, 24));
+    assert_eq!(rt.state.pane().size, (80, 24));
     let (w, h) = m.window_size(100, 30);
     rt.set_viewport((w, h), 2.0);
     rt.frame(FRAME);
     rt.frame(FRAME);
-    assert_eq!(rt.state.size, (100, 30));
+    assert_eq!(rt.state.pane().size, (100, 30));
     assert_eq!(with_terminal(&mut rt, |t| (t.cols(), t.rows())), (100, 30));
-    assert_eq!(rt.state.screen.rows().len(), 30);
+    assert_eq!(rt.state.pane().screen.rows().len(), 30);
     rt.set_viewport((w - m.cell_w * 10.5, h - m.cell_h * 3.5), 2.0);
     rt.frame(FRAME);
     rt.frame(FRAME);
-    assert_eq!(rt.state.size, (89, 26));
+    assert_eq!(rt.state.pane().size, (89, 26));
 }
 
 #[test]
 fn synchronized_output_holds_the_frame_until_it_ends() {
     let mut rt = runtime("$ ");
-    let before = rt.state.screen.caret.clone();
+    let before = rt.state.pane().screen.caret.clone();
     feed(&mut rt, "\x1b[?2026habc");
-    assert_eq!(rt.state.screen.caret, before, "held mid-update");
+    assert_eq!(rt.state.pane().screen.caret, before, "held mid-update");
     feed(&mut rt, "\x1b[?2026l");
-    assert_ne!(rt.state.screen.caret, before, "drawn when the update ends");
+    assert_ne!(
+        rt.state.pane().screen.caret,
+        before,
+        "drawn when the update ends"
+    );
     feed(&mut rt, "\x1b[?2026hdef");
-    let held = rt.state.screen.caret.clone();
+    let held = rt.state.pane().screen.caret.clone();
     for _ in 0..12 {
         rt.frame(FRAME);
     }
     assert_ne!(
-        rt.state.screen.caret, held,
+        rt.state.pane().screen.caret,
+        held,
         "drawn anyway after the hold limit"
     );
 }
@@ -145,10 +154,10 @@ fn leaving_a_full_screen_program_reuses_the_rows_it_covered() {
         .map(|i| format!("\x1b[3{}mline {i}\x1b[0m\r\n", i % 8))
         .collect();
     let mut rt = runtime(&lines);
-    let before: Vec<_> = rt.state.screen.rows().to_vec();
+    let before: Vec<_> = rt.state.pane().screen.rows().to_vec();
     feed(&mut rt, "\x1b[?1049h\x1b[2J\x1b[Hvim");
     feed(&mut rt, "\x1b[?1049l");
-    let after = rt.state.screen.rows();
+    let after = rt.state.pane().screen.rows();
     let reused = before
         .iter()
         .zip(after)
@@ -166,11 +175,11 @@ fn the_cursor_follows_the_terminal() {
     assert!(rt.find("caret").is_some());
     feed(&mut rt, "\x1b[6 q");
     assert_eq!(
-        rt.state.screen.caret.as_ref().map(|c| c.shape),
+        rt.state.pane().screen.caret.as_ref().map(|c| c.shape),
         Some(termy_engine::CursorShape::Bar)
     );
     feed(&mut rt, "\x1b[?25l");
-    assert!(rt.state.screen.caret.is_none());
+    assert!(rt.state.pane().screen.caret.is_none());
     assert!(rt.find("caret").is_none(), "a hidden cursor isn't drawn");
     feed(&mut rt, "\x1b[?25h");
     assert!(rt.find("caret").is_some());
@@ -193,9 +202,9 @@ fn unchanged_rows_are_not_rebuilt() {
         .map(|i| format!("\x1b[3{}mline {i}\x1b[0m\r\n", i % 8))
         .collect();
     let mut rt = runtime(&lines);
-    let before: Vec<_> = rt.state.screen.rows().to_vec();
+    let before: Vec<_> = rt.state.pane().screen.rows().to_vec();
     feed(&mut rt, "x");
-    let after = rt.state.screen.rows();
+    let after = rt.state.pane().screen.rows();
     let same = before
         .iter()
         .zip(after)
@@ -203,7 +212,7 @@ fn unchanged_rows_are_not_rebuilt() {
         .count();
     assert_eq!(same, 23, "only the cursor's row changed");
     feed(&mut rt, "\r\n\r\n");
-    let moved = rt.state.screen.rows();
+    let moved = rt.state.pane().screen.rows();
     let reused = moved
         .iter()
         .filter(|r| before.iter().any(|b| std::rc::Rc::ptr_eq(b, r)))
@@ -234,7 +243,7 @@ fn the_shell_exiting_closes_the_window() {
             pty,
             terminal: config.terminal_options(80, 24),
         };
-        term.backend = Backend::Live(Session::spawn(opts, || {}).expect("spawn sh"));
+        term.pane_mut().backend = Backend::Live(Session::spawn(opts, || {}).expect("spawn sh"));
         term
     });
     let mut rt = app::hooks(app).headless_runtime(size, Env::new(true, 2.0));
@@ -265,7 +274,7 @@ fn the_working_directory_follows_osc_7() {
     let mut rt = runtime("\x1b]7;file://capy-box/home/lasse/my%20src\x07");
     rt.frame(FRAME);
     assert_eq!(
-        rt.state.cwd.as_deref(),
+        rt.state.pane().cwd.as_deref(),
         Some(std::path::Path::new("/home/lasse/my src"))
     );
 }
@@ -274,4 +283,5 @@ mod input;
 mod live;
 mod search;
 mod selection;
+mod tabs;
 mod timings;

@@ -17,7 +17,7 @@ fn frame_timings() {
     rt.set_viewport((w, h), 2.0);
     rt.frame(FRAME);
     rt.frame(FRAME);
-    assert_eq!(rt.state.size, (200, 50));
+    assert_eq!(rt.state.pane().size, (200, 50));
     let screen = |dense: bool, seed: usize, rows: std::ops::Range<usize>| -> String {
         let mut out = String::new();
         for y in rows {
@@ -128,7 +128,7 @@ fn frame_timings() {
 }
 
 fn feed_only(rt: &mut Runtime<Term>, bytes: &str) {
-    if let Backend::Local(local) = &mut rt.state.backend {
+    if let Backend::Local(local) = &mut rt.state.pane_mut().backend {
         local.terminal.feed(bytes.as_bytes());
     }
 }

@@ -184,16 +184,16 @@ fn links_underline_under_the_pointer_and_open_with_ctrl_click() {
     let mut rt = runtime(
         "\x1b]8;;https://example.com/docs\x1b\\the docs\x1b]8;;\x1b\\ and \x1b]8;;javascript:alert(1)\x1b\\bad\x1b]8;;\x1b\\",
     );
-    let before = rt.state.screen.rows()[0].clone();
+    let before = rt.state.pane().screen.rows()[0].clone();
     let (x, y) = cell(&rt, 2, 0);
     rt.pointer_move(x, y);
     rt.frame(FRAME);
     assert_eq!(
-        rt.state.hover.as_ref().map(|l| l.uri()),
+        rt.state.pane().hover.as_ref().map(|l| l.uri()),
         Some("https://example.com/docs")
     );
     assert!(
-        !std::rc::Rc::ptr_eq(&before, &rt.state.screen.rows()[0]),
+        !std::rc::Rc::ptr_eq(&before, &rt.state.pane().screen.rows()[0]),
         "the link's row is redrawn underlined"
     );
     rt.physical_input(PhysicalInput::Modifiers(ctrl()));
@@ -221,7 +221,7 @@ fn links_underline_under_the_pointer_and_open_with_ctrl_click() {
     let (x, y) = cell(&rt, 30, 5);
     rt.pointer_move(x, y);
     rt.frame(FRAME);
-    assert!(rt.state.hover.is_none());
+    assert!(rt.state.pane().hover.is_none());
 }
 
 #[test]
