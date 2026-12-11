@@ -32,6 +32,9 @@ word_separators = "\"'`()[]{}<>|;,│"   # besides whitespace, characters that e
 # program = "/bin/zsh"   # default: $SHELL, else your passwd shell, else /bin/sh, as a login shell
 args = []                # extra arguments for the program
 env = {}                 # extra environment, e.g. { EDITOR = "nvim" }; TERM, COLORTERM and TERMY are always set
+integration = "auto"     # "auto": bash, zsh and fish send prompt/command marks (OSC 133), no dotfile edits; "none"
+integration_cwd = true   # the shell reports its directory (OSC 7): new windows open there
+integration_title = true # the window title shows the directory, and the running command (zsh)
 
 # `name` picks a built-in theme: "tokyo-night" (the default), "catppuccin-mocha",
 # "catppuccin-latte", "gruvbox-dark", "nord", "solarized-light" or "one-dark". To follow the

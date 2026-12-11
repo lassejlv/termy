@@ -96,12 +96,28 @@ pub struct SelectionConfig {
     pub word_separators: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShellConfig {
     /// `None` runs the user's login shell.
     pub program: Option<String>,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// `integration = "auto"`: load [`crate::shell_integration`] into bash, zsh and fish.
+    pub integration: bool,
+    /// `integration_cwd`, `integration_title`.
+    pub integration_features: crate::shell_integration::Features,
+}
+
+impl Default for ShellConfig {
+    fn default() -> Self {
+        ShellConfig {
+            program: None,
+            args: Vec::new(),
+            env: Vec::new(),
+            integration: true,
+            integration_features: crate::shell_integration::Features::default(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

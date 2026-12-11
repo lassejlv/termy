@@ -533,3 +533,33 @@ fn example_keybindings_list_the_defaults() {
     defaults.sort_by_key(key);
     assert_eq!(listed, defaults);
 }
+
+#[test]
+fn shell_integration_settings() {
+    let (config, warnings) = load("");
+    assert!(warnings.is_empty());
+    assert!(config.shell.integration);
+    assert_eq!(
+        config.shell.integration_features,
+        crate::shell_integration::Features {
+            cwd: true,
+            title: true
+        }
+    );
+    let (config, warnings) = load(
+        "[shell]\nintegration = \"none\"\nintegration_cwd = false\nintegration_title = false\n",
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(!config.shell.integration);
+    assert_eq!(
+        config.shell.integration_features,
+        crate::shell_integration::Features {
+            cwd: false,
+            title: false
+        }
+    );
+    let (config, warnings) = load("shell.integration = \"yes\"\nshell.integration_cwd = 1\n");
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].contains("`shell.integration` must be \"auto\" or \"none\""));
+    assert!(config.shell.integration);
+}

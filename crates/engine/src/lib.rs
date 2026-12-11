@@ -10,6 +10,7 @@ pub mod pty;
 mod search;
 mod selection;
 pub mod session;
+pub mod shell_integration;
 mod style;
 mod terminal;
 pub mod width;

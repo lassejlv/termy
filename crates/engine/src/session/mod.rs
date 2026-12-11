@@ -38,15 +38,19 @@ pub struct SessionOptions {
 impl SessionOptions {
     /// Shell, scrollback, cursor and colors from `config`, at `cols` x `rows` cells.
     pub fn from_config(config: &Config, cols: u16, rows: u16) -> SessionOptions {
+        let mut pty = PtyOptions {
+            program: config.shell.program.clone(),
+            args: config.shell.args.clone(),
+            env: config.shell.env.clone(),
+            cwd: None,
+            cols,
+            rows,
+        };
+        if config.shell.integration {
+            crate::shell_integration::apply(&mut pty, config.shell.integration_features);
+        }
         SessionOptions {
-            pty: PtyOptions {
-                program: config.shell.program.clone(),
-                args: config.shell.args.clone(),
-                env: config.shell.env.clone(),
-                cwd: None,
-                cols,
-                rows,
-            },
+            pty,
             terminal: config.terminal_options(cols, rows),
         }
     }

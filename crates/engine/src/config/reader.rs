@@ -218,6 +218,22 @@ impl Reader {
                 }
                 self.config.shell.env = env;
             }
+            "integration" => {
+                let mode = string(path, v).and_then(|s| match s {
+                    "auto" => Ok(true),
+                    "none" => Ok(false),
+                    _ => Err(invalid(path, v, "\"auto\" or \"none\"")),
+                });
+                set(&mut self.config.shell.integration, mode, &mut self.warnings);
+            }
+            "integration_cwd" => {
+                let features = &mut self.config.shell.integration_features;
+                set(&mut features.cwd, boolean(path, v), &mut self.warnings);
+            }
+            "integration_title" => {
+                let features = &mut self.config.shell.integration_features;
+                set(&mut features.title, boolean(path, v), &mut self.warnings);
+            }
             _ => return false,
         }
         true

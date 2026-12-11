@@ -37,6 +37,7 @@ Everything public is re-exported from `lib.rs`. Linux, macOS and Windows (ConPTY
 | `input` | Key, mouse, paste and focus encoding (legacy xterm + kitty keyboard protocol) given `InputModes` | io |
 | `config` | `Config` + a small TOML-subset parser in `config/toml.rs`, read into `Config` by `config/reader.rs` | io |
 | `session` | `Session`: Pty + Terminal + event-driven IO threads (no timers) (one on Unix, reader + control on Windows), wake callback, thread-safe access | io |
+| `shell_integration` | bash/zsh/fish scripts (OSC 133, OSC 7, titles) injected at spawn without touching dotfiles | io |
 
 ### parser
 
@@ -358,6 +359,28 @@ No timers and no busy loops on any platform; an idle session measures ~0 CPU. `w
   - Drop sets shutdown, signals the event, and closes the console.
 
 Measured on capy-box: the kernel pty, not the session, bounds throughput (a bare blocking `read` loop: `seq 1 5000000` 4.6 s, 200 MB of `yes` 3.7 s; through `Session` with the real `Terminal`: 5.3 s and 4.3 s, of which `Terminal::feed` is 0.45 s and 0.49 s).
+
+### shell_integration
+
+```rust
+pub struct Features { pub cwd: bool, pub title: bool }          // OSC 133 marks are always on
+pub enum Shell { Bash, Zsh, Fish }
+pub fn apply(opts: &mut PtyOptions, features: Features) -> Option<Shell>;  // called by SessionOptions::from_config
+```
+
+Scripts in `crates/engine/shell-integration/` are embedded with `include_str!` and written once per process to `$XDG_CACHE_HOME/termy/shell-integration-<content hash>/` (else `~/.cache`, `~/Library/Caches` on macOS), each file through a temporary name. `apply` rewrites the pty options, never a dotfile:
+
+- **zsh:** `ZDOTDIR` points at our `zsh/` directory (the user's value, from `[shell] env` or the environment, travels in `TERMY_ZDOTDIR`). Its `.zshenv` restores `ZDOTDIR`, sources the user's `.zshenv`, and loads the hooks into interactive shells; zsh then reads the user's `.zprofile`/`.zshrc`/`.zlogin` itself. The hooks:
+  - `precmd` sends `D;status` (only after a command ran), OSC 7, the title and `A`, and appends `B` to `PS1`.
+  - `preexec` sends `C` and the command as the title, and moves the precmd hook last, so themes that rebuild `PS1` in their own precmd keep `B`.
+  - Until then (the first prompt), a `zle-line-init` hook sends `B` when `PS1` lacks it.
+- **bash:** `bash --posix` with `ENV` naming `bash/termy.bash` and `TERMY_BASH_INJECT=login|1` (the default shell and `-l`/`--login` are login shells; other arguments disable the integration).
+  - The script turns posix mode off and sources what bash would have: for a login shell, `/etc/profile` and the first of `~/.bash_profile`, `~/.bash_login`, `~/.profile`; otherwise `/etc/bash.bashrc` and `~/.bashrc`.
+  - It then wraps `PROMPT_COMMAND` (a string or, in 5.1+, an array): first a function that saves `$?` and returns it, so the user's commands still see it; last the hook. The hook sends `D`, OSC 7 and the title, and wraps `PS1` in `A`/`B` again whenever the user's code rebuilt it.
+  - `C` comes from `PS0` on 4.4+, whose `${a[ran=1]}` subscript sets a flag without printing. On older bash (3.2 on macOS) it comes from a DEBUG trap, unless the user has one.
+- **fish:** our directory goes first in `XDG_DATA_DIRS` (the user's value in `TERMY_XDG_DATA_DIRS`). `fish/vendor_conf.d/termy-shell-integration.fish` restores it and, on the first prompt, wraps `fish_prompt` to send `B`. fish 4 sends `A`/`C`/`D` and OSC 7 itself; on fish 3 the script adds them.
+
+`TERMY_SHELL_FEATURES` (`cwd,title`) tells the scripts which optional parts to run. Tests drive every installed shell (bash, zsh, fish, starship, plus `/bin/bash`, which is 3.2 on macOS) through a pty and a `Session`. They check the raw marks, exit statuses, URL-encoded OSC 7, the engine's `last_command()`/`Event::Cwd`, and that the user's startup files and prompt hooks still run and see `$?`.
 
 ## `termy-ffi`
 
