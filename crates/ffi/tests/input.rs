@@ -174,6 +174,9 @@ fn mouse() {
         mods: 0,
         col: 4,
         row: 1,
+        has_pixel: false,
+        pixel_x: 0,
+        pixel_y: 0,
     };
     assert_eq!(encode_mouse(&press, &off).unwrap(), b"");
     assert_eq!(encode_mouse(&press, &sgr).unwrap(), b"\x1b[<0;5;2M");
@@ -196,7 +199,7 @@ fn mouse() {
     for bad in [
         TermyMouseEvent { action: 3, ..press },
         TermyMouseEvent {
-            button: 10,
+            button: 12,
             ..press
         },
         TermyMouseEvent {
@@ -207,7 +210,7 @@ fn mouse() {
         assert_eq!(encode_mouse(&bad, &sgr), Err(TERMY_ERR_INVALID));
     }
     let bad_modes = TermyInputModes {
-        mouse_encoding: 3,
+        mouse_encoding: 5,
         ..sgr
     };
     assert_eq!(encode_mouse(&press, &bad_modes), Err(TERMY_ERR_INVALID));
@@ -215,6 +218,117 @@ fn mouse() {
     unsafe {
         assert_eq!(
             termy_encode_mouse(null(), &sgr, null_mut(), 0, &mut len),
+            TERMY_ERR_NULL
+        );
+    }
+}
+
+#[test]
+fn mouse_extensions() {
+    let any = TermyInputModes {
+        mouse: TERMY_MOUSE_MODE_ANY_EVENT,
+        mouse_encoding: TERMY_MOUSE_ENCODING_SGR_PIXELS,
+        ..TermyInputModes::default()
+    };
+    let motion = TermyMouseEvent {
+        action: TERMY_MOUSE_MOTION,
+        button: TERMY_MOUSE_BUTTON_NONE,
+        mods: 0,
+        col: 2,
+        row: 1,
+        has_pixel: true,
+        pixel_x: 21,
+        pixel_y: -3,
+    };
+    assert_eq!(encode_mouse(&motion, &any).unwrap(), b"\x1b[<35;21;-3M");
+    let no_pixel = TermyMouseEvent {
+        has_pixel: false,
+        ..motion
+    };
+    let sized = TermyInputModes {
+        cell_width: 10,
+        cell_height: 20,
+        ..any
+    };
+    assert_eq!(encode_mouse(&no_pixel, &sized).unwrap(), b"\x1b[<35;20;20M");
+    let utf8 = TermyInputModes {
+        mouse_encoding: TERMY_MOUSE_ENCODING_UTF8,
+        ..any
+    };
+    let button10 = TermyMouseEvent {
+        action: TERMY_MOUSE_PRESS,
+        button: TERMY_MOUSE_BUTTON_10,
+        col: 150,
+        ..motion
+    };
+    assert_eq!(
+        encode_mouse(&button10, &utf8).unwrap(),
+        "\x1b[M\u{a2}\u{b7}\"".as_bytes()
+    );
+
+    let mut tracker = TermyMouseTracker::default();
+    let (mut buf, mut len) = ([0u8; 32], 0);
+    let mut tracked = |ev: &TermyMouseEvent, modes: &TermyInputModes| unsafe {
+        assert_eq!(
+            termy_encode_mouse_tracked(&mut tracker, ev, modes, buf.as_mut_ptr(), 32, &mut len),
+            TERMY_OK
+        );
+        buf[..len].to_vec()
+    };
+    let sgr = TermyInputModes {
+        mouse_encoding: TERMY_MOUSE_ENCODING_SGR,
+        ..any
+    };
+    assert_eq!(tracked(&motion, &sgr), b"\x1b[<35;3;2M");
+    assert_eq!(
+        tracked(
+            &TermyMouseEvent {
+                pixel_x: 25,
+                ..motion
+            },
+            &sgr
+        ),
+        b""
+    );
+    assert_eq!(
+        tracked(
+            &TermyMouseEvent {
+                pixel_x: 25,
+                ..motion
+            },
+            &any
+        ),
+        b"\x1b[<35;25;-3M"
+    );
+    assert_eq!(
+        tracked(
+            &TermyMouseEvent {
+                pixel_x: 25,
+                ..motion
+            },
+            &any
+        ),
+        b""
+    );
+
+    let alt = TermyInputModes {
+        alt_screen: true,
+        alternate_scroll: true,
+        ..TermyInputModes::default()
+    };
+    unsafe {
+        assert_eq!(
+            termy_encode_scroll(-2, &alt, buf.as_mut_ptr(), 32, &mut len),
+            TERMY_OK
+        );
+        assert_eq!(&buf[..len], b"\x1b[B\x1b[B");
+        assert_eq!(
+            termy_encode_scroll(1, &any, buf.as_mut_ptr(), 32, &mut len),
+            TERMY_OK
+        );
+        assert_eq!(len, 0);
+        assert_eq!(
+            termy_encode_mouse_tracked(null_mut(), &motion, &any, buf.as_mut_ptr(), 32, &mut len),
             TERMY_ERR_NULL
         );
     }

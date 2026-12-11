@@ -8,10 +8,10 @@ mod mouse;
 use std::ops::{BitOr, BitOrAssign};
 
 pub use key::{Key, KeyAction, KeyEvent, Keypad, ModifierKey, encode_key};
-pub use mouse::{MouseAction, MouseButton, MouseEvent, encode_mouse};
+pub use mouse::{MouseAction, MouseButton, MouseEvent, MouseTracker, encode_mouse, encode_scroll};
 
 /// Terminal modes that change how input is encoded. Produced by `Terminal::input_modes`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InputModes {
     /// DECCKM (`CSI ? 1 h`): cursor keys send SS3 instead of CSI.
     pub app_cursor: bool,
@@ -28,9 +28,38 @@ pub struct InputModes {
     pub alt_screen: bool,
     /// LNM (`CSI 20 h`): Enter sends CR LF instead of CR (legacy encoding only).
     pub newline: bool,
+    /// Mode 1007, on by default: on the alternate screen the wheel sends cursor keys when
+    /// the application reads no mouse reports ([`encode_scroll`]).
+    pub alternate_scroll: bool,
+    /// XTSHIFTESCAPE (`CSI > 1 s`): the application wants Shift+mouse reported rather than
+    /// used by the terminal (for selection). The embedder may still keep Shift.
+    pub mouse_shift: bool,
+    /// The cell size in pixels the embedder set (`Terminal::set_cell_pixel_size`), for
+    /// SGR-pixel reports without a pixel position; 0 until set.
+    pub cell_size: (u16, u16),
 }
 
-/// Which mouse events the application asked for.
+impl Default for InputModes {
+    fn default() -> Self {
+        InputModes {
+            app_cursor: false,
+            app_keypad: false,
+            bracketed_paste: false,
+            focus_events: false,
+            mouse: MouseMode::None,
+            mouse_encoding: MouseEncoding::X10,
+            kitty_flags: 0,
+            alt_screen: false,
+            newline: false,
+            alternate_scroll: true,
+            mouse_shift: false,
+            cell_size: (0, 0),
+        }
+    }
+}
+
+/// Which mouse events the application asked for. Highlight tracking (1001) is not
+/// supported: it needs the application to answer every press, and nothing uses it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MouseMode {
     #[default]
@@ -51,10 +80,14 @@ pub enum MouseEncoding {
     /// `CSI M Cb Cx Cy` with single bytes (coordinates up to 223).
     #[default]
     X10,
+    /// Mode 1005: like X10, each value one UTF-8 character (coordinates up to 2015).
+    Utf8,
     /// Mode 1006: `CSI < b ; x ; y M/m`.
     Sgr,
     /// Mode 1015: `CSI b ; x ; y M`.
     Urxvt,
+    /// Mode 1016: SGR with pixel positions (`MouseEvent::pixel`).
+    SgrPixels,
 }
 
 /// Kitty keyboard protocol progressive enhancement flags, as stored in [`InputModes::kitty_flags`].

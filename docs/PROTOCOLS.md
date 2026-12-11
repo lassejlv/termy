@@ -43,7 +43,7 @@ reason. Spec links point at the document the behavior follows.
 | DECSCUSR `CSI Ps SP q` | [ghostty](https://ghostty.org/docs/vt/csi/decscusr) | yes | |
 | DECSCA, DECSTR, DECREQTPARM, XTVERSION | xterm ctlseqs | yes | |
 | SM/RM, DECSET/DECRST, DECRQM | xterm ctlseqs | yes | DECRQM answers every mode below. |
-| XTSHIFTESCAPE `CSI > Ps s` | [ghostty](https://ghostty.org/docs/vt/csi/xtshiftescape) | planned | Exposed in `InputModes`; the embedder decides whether Shift selects. |
+| XTSHIFTESCAPE `CSI > Ps s` | [ghostty](https://ghostty.org/docs/vt/csi/xtshiftescape) | yes | `InputModes::mouse_shift`; the embedder decides whether Shift still selects. |
 | XTMODKEYS `CSI > Pp ; Pv m`, XTQMODKEYS `CSI ? Pp m`, reset `CSI > Pp n` | xterm ctlseqs | planned | modifyOtherKeys (Pp 4) levels 0-2 drive the key encoder; other resources are accepted and reported. |
 | XTFMTKEYS `CSI > 4 ; Pv f` | xterm ctlseqs | planned | formatOtherKeys: 0 sends `CSI 27 ; m ; k ~`, 1 sends `CSI k ; m u`. |
 | XTPUSHSGR / XTPOPSGR / XTREPORTSGR `CSI # {`, `CSI # }`, `CSI # p/q`, `CSI # \|` | xterm ctlseqs | planned | Stack of 10. |
@@ -67,11 +67,14 @@ reason. Spec links point at the document the behavior follows.
 | --- | --- | --- | --- |
 | 1 DECCKM, 3 DECCOLM, 5 DECSCNM, 6 DECOM, 7 DECAWM, 12, 25 DECTCEM, 40, 66 DECNKM, 69 DECLRMM | xterm ctlseqs | yes | |
 | 47, 1047, 1048, 1049 alternate screen | xterm ctlseqs | yes | |
-| 9, 1000, 1002, 1003 mouse tracking; 1006 SGR, 1015 urxvt | xterm ctlseqs | yes | |
-| 1005 UTF-8 mouse | xterm ctlseqs | planned | Encoder support only. |
-| 1016 SGR-pixel mouse | xterm ctlseqs | planned | The embedder passes pixel positions. |
+| 9 X10, 1000 normal, 1002 button-event, 1003 any-event tracking | xterm ctlseqs "Mouse Tracking" | yes | X10 reports presses of buttons 1-3 only, without modifiers; normal adds releases; button-event adds motion with a button held; any-event all motion. Matches Ghostty's encoder. |
+| 1001 highlight tracking | xterm ctlseqs | no | Needs the program to answer every press (xterm hangs otherwise); no modern program uses it. DECRQM answers 0. |
+| Mouse encodings: X10 default, 1005 UTF-8, 1006 SGR, 1015 URXVT, 1016 SGR-pixels | xterm ctlseqs "Extended coordinates" | yes | X10 up to column/row 223, UTF-8 up to 2015, SGR/URXVT unbounded; only SGR and SGR-pixels name the released button (others send 3). SGR-pixels reports text-area pixels (padding excluded, may be negative) from `MouseEvent::pixel`, else the cell corner from the cell size. Setting any encoding mode replaces the others; resetting one returns to X10, as in xterm and Ghostty. |
+| Wheel (buttons 4/5 = 64/65), horizontal wheel (6/7 = 66/67), extra buttons 8-11 (128-131) | xterm ctlseqs "Wheel mice", "Other buttons" | yes | Wheels report presses only. |
+| Modifiers in reports | xterm ctlseqs | yes | Shift 4, Meta/Alt 8, Ctrl 16 in every encoding (not in X10 mode); motion adds 32. |
+| Motion dedupe | xterm, Ghostty | yes | `MouseTracker` / `termy_encode_mouse_tracked` skip motion within the same cell (the same pixel in SGR-pixels mode). |
 | 1004 focus, 2004 bracketed paste, 2026 synchronized output | xterm, [2026](https://gist.github.com/christianparpart/d8a62cc1ab659194337d73e399004036) | yes | |
-| 1007 alternate scroll | xterm ctlseqs | planned | In `InputModes`: wheel → arrow keys on the alternate screen. |
+| 1007 alternate scroll | xterm ctlseqs | yes | On by default (Ghostty, VTE); `encode_scroll` / `termy_encode_scroll` turn wheel lines into cursor keys (DECCKM-aware) on the alternate screen when the program reads no mouse reports. |
 | 1036 metaSendsEscape, 1039 altSendsEscape | xterm ctlseqs | planned | In `InputModes`; default set (Alt prefixes ESC). |
 | 2027 grapheme clustering | [contour](https://github.com/contour-terminal/terminal-unicode-core) | yes | Permanently set. |
 | 2031 color scheme updates | contour | planned | |

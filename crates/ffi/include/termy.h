@@ -55,7 +55,7 @@ extern "C" {
  * ---------------------------------------------------------------------------------------- */
 
 /* Bumped on every incompatible change to this header. Compare with termy_abi_version(). */
-#define TERMY_ABI_VERSION 1
+#define TERMY_ABI_VERSION 2
 
 typedef uint32_t termy_result_t;
 #define TERMY_OK 0
@@ -631,8 +631,10 @@ termy_result_t termy_selection_set_word_separators(termy_terminal_t *terminal,
 #define TERMY_MOUSE_MODE_ANY_EVENT 4    /* mode 1003: + all motion */
 
 #define TERMY_MOUSE_ENCODING_X10 0
-#define TERMY_MOUSE_ENCODING_SGR 1   /* mode 1006 */
-#define TERMY_MOUSE_ENCODING_URXVT 2 /* mode 1015 */
+#define TERMY_MOUSE_ENCODING_SGR 1        /* mode 1006 */
+#define TERMY_MOUSE_ENCODING_URXVT 2      /* mode 1015 */
+#define TERMY_MOUSE_ENCODING_UTF8 3       /* mode 1005 */
+#define TERMY_MOUSE_ENCODING_SGR_PIXELS 4 /* mode 1016: pass pixel positions */
 
 #define TERMY_KITTY_DISAMBIGUATE 0x01
 #define TERMY_KITTY_REPORT_EVENT_TYPES 0x02
@@ -650,6 +652,11 @@ typedef struct termy_input_modes_t {
   uint8_t mouse;           /* TERMY_MOUSE_MODE_*; 0 means handle the mouse yourself */
   uint8_t mouse_encoding;  /* TERMY_MOUSE_ENCODING_* */
   uint8_t kitty_flags;     /* TERMY_KITTY_* bits; 0 means legacy xterm key encoding */
+  bool alternate_scroll;   /* mode 1007 (on by default): see termy_encode_scroll */
+  bool mouse_shift;        /* XTSHIFTESCAPE: the program wants Shift+mouse reported, not
+                              used for selection (you may still keep Shift) */
+  uint16_t cell_width;     /* termy_terminal_set_cell_pixel_size, 0 until set */
+  uint16_t cell_height;
 } termy_input_modes_t;
 
 termy_result_t termy_terminal_input_modes(const termy_terminal_t *terminal,
@@ -754,7 +761,7 @@ termy_result_t termy_encode_key(const termy_key_event_t *event, const termy_inpu
 typedef uint32_t termy_mouse_action_t;
 #define TERMY_MOUSE_PRESS 0
 #define TERMY_MOUSE_RELEASE 1
-#define TERMY_MOUSE_MOTION 2 /* report only when the cell under the pointer changes */
+#define TERMY_MOUSE_MOTION 2 /* termy_encode_mouse_tracked skips motion that stays put */
 
 typedef uint32_t termy_mouse_button_t;
 #define TERMY_MOUSE_BUTTON_NONE 0 /* motion with no button held */
@@ -765,8 +772,10 @@ typedef uint32_t termy_mouse_button_t;
 #define TERMY_MOUSE_BUTTON_WHEEL_DOWN 5
 #define TERMY_MOUSE_BUTTON_WHEEL_LEFT 6
 #define TERMY_MOUSE_BUTTON_WHEEL_RIGHT 7
-#define TERMY_MOUSE_BUTTON_BACK 8
-#define TERMY_MOUSE_BUTTON_FORWARD 9
+#define TERMY_MOUSE_BUTTON_BACK 8    /* button 8 */
+#define TERMY_MOUSE_BUTTON_FORWARD 9 /* button 9 */
+#define TERMY_MOUSE_BUTTON_10 10
+#define TERMY_MOUSE_BUTTON_11 11
 
 typedef struct termy_mouse_event_t {
   termy_mouse_action_t action;
@@ -774,13 +783,39 @@ typedef struct termy_mouse_event_t {
   termy_mods_t mods;
   uint16_t col; /* 0-based cell coordinates */
   uint16_t row;
+  bool has_pixel; /* pixel_x/pixel_y are set (needed for TERMY_MOUSE_ENCODING_SGR_PIXELS;
+                     without them the cell's corner from the cell size is reported) */
+  int32_t pixel_x;  /* device pixels from the text area's top-left corner, padding
+                       excluded; negative or past the end outside it */
+  int32_t pixel_y;
 } termy_mouse_event_t;
 
-/* Bytes for a mouse event. *len is 0 when the program did not ask for this event: handle it
- * yourself (selection, scrollback). */
+/* Bytes for a mouse event, following xterm's encodings. *len is 0 when the program did not
+ * ask for this event: handle it yourself (selection, scrollback). Wheels are buttons 4-7
+ * (press only); 8-11 are the extra buttons. */
 termy_result_t termy_encode_mouse(const termy_mouse_event_t *event,
                                   const termy_input_modes_t *modes, uint8_t *buf, size_t cap,
                                   size_t *len);
+
+/* Your storage for termy_encode_mouse_tracked; zero it once per terminal. */
+typedef struct termy_mouse_tracker_t {
+  bool valid;
+  int32_t x; /* the last reported cell, or pixel under SGR-pixel reporting */
+  int32_t y;
+} termy_mouse_tracker_t;
+
+/* termy_encode_mouse that skips motion staying in the same cell (the same pixel under
+ * SGR-pixel reporting), so you can pass every pointer move. */
+termy_result_t termy_encode_mouse_tracked(termy_mouse_tracker_t *tracker,
+                                          const termy_mouse_event_t *event,
+                                          const termy_input_modes_t *modes, uint8_t *buf,
+                                          size_t cap, size_t *len);
+
+/* The wheel when the program reads no mouse reports: under alternate scroll (mode 1007) on
+ * the alternate screen, lines up (positive) or down become cursor keys. *len is 0 when you
+ * should scroll the scrollback instead. */
+termy_result_t termy_encode_scroll(int32_t lines, const termy_input_modes_t *modes,
+                                   uint8_t *buf, size_t cap, size_t *len);
 
 /* Bytes for pasted UTF-8 text: newlines become CR, and with bracketed paste the text is
  * wrapped and stripped of bracket markers. TERMY_ERR_INVALID for non-UTF-8 text. */

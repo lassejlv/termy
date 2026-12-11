@@ -4,7 +4,7 @@ use super::{Margins, Terminal};
 
 /// Mouse tracking protocol (DECSET 9/1000/1002/1003), stored as its mode number.
 pub(super) type MouseTracking = u16;
-/// Mouse report encoding (DECSET 1006/1015), 0 for the X10 default.
+/// Mouse report encoding (DECSET 1005/1006/1015/1016), 0 for the X10 default.
 pub(super) type MouseFormat = u16;
 
 #[derive(Clone, Copy, Debug)]
@@ -37,6 +37,10 @@ pub(super) struct Modes {
     pub bracketed_paste: bool,
     /// 2026.
     pub sync_output: bool,
+    /// 1007: the wheel sends cursor keys on the alternate screen.
+    pub alternate_scroll: bool,
+    /// XTSHIFTESCAPE: the application wants Shift+mouse reported.
+    pub mouse_shift: bool,
     /// DECANM reset: VT52 compatibility mode.
     pub vt52: bool,
     /// VT52 `ESC Y`: waiting for the row (`None` inside) or the column.
@@ -58,6 +62,8 @@ impl Default for Modes {
             allow_resize: false,
             mouse_tracking: 0,
             mouse_format: 0,
+            alternate_scroll: true,
+            mouse_shift: false,
             focus_events: false,
             bracketed_paste: false,
             sync_output: false,
@@ -121,8 +127,9 @@ impl Terminal {
             25 => self.modes.cursor_visible = on,
             40 => self.modes.allow_resize = on,
             9 | 1000 | 1002 | 1003 => self.modes.mouse_tracking = if on { mode } else { 0 },
-            1006 | 1015 => self.modes.mouse_format = if on { mode } else { 0 },
+            1005 | 1006 | 1015 | 1016 => self.modes.mouse_format = if on { mode } else { 0 },
             1004 => self.modes.focus_events = on,
+            1007 => self.modes.alternate_scroll = on,
             47 | 1047 => {
                 if on {
                     self.enter_alt_screen(false);
@@ -191,8 +198,9 @@ impl Terminal {
             25 => state(m.cursor_visible),
             40 => state(m.allow_resize),
             9 | 1000 | 1002 | 1003 => state(m.mouse_tracking == mode),
-            1006 | 1015 => state(m.mouse_format == mode),
+            1005 | 1006 | 1015 | 1016 => state(m.mouse_format == mode),
             1004 => state(m.focus_events),
+            1007 => state(m.alternate_scroll),
             47 | 1047 | 1049 => state(self.alt_active),
             // Saving the cursor is an action, not a latched mode.
             1048 => RESET,

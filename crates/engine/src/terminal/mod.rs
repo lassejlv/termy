@@ -355,13 +355,18 @@ impl Terminal {
                 _ => MouseMode::None,
             },
             mouse_encoding: match m.mouse_format {
+                1005 => MouseEncoding::Utf8,
                 1006 => MouseEncoding::Sgr,
                 1015 => MouseEncoding::Urxvt,
+                1016 => MouseEncoding::SgrPixels,
                 _ => MouseEncoding::X10,
             },
             kitty_flags: self.kitty[self.alt_active as usize].current(),
             alt_screen: self.alt_active,
             newline: m.newline,
+            alternate_scroll: m.alternate_scroll,
+            mouse_shift: m.mouse_shift,
+            cell_size: self.cell_pixels,
         }
     }
 

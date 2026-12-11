@@ -25,7 +25,7 @@ pub use status::*;
 pub use terminal::*;
 
 /// Bumped on every incompatible change to `termy.h`.
-pub const TERMY_ABI_VERSION: u32 = 1;
+pub const TERMY_ABI_VERSION: u32 = 2;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn termy_abi_version() -> u32 {

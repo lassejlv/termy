@@ -124,6 +124,7 @@ impl Terminal {
                 self.reply(format_args!("\x1b[?{flags}u"));
             }
             ([b'$'], b'|') => self.set_columns_per_page(raw),
+            ([b'>'], b's') => self.modes.mouse_shift = raw == 1,
             ([b'>'], b'u') => self.kitty[self.alt_active as usize].push(raw as u8),
             ([b'<'], b'u') => self.kitty[self.alt_active as usize].pop(n),
             ([b'='], b'u') => {

@@ -518,6 +518,7 @@ fn mouse(
         col,
         row,
         mods,
+        pixel: None,
     };
     encode_mouse(&ev, modes, &mut out).then_some(out)
 }

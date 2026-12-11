@@ -174,6 +174,8 @@ fn constants_match() {
         TERMY_MOUSE_ENCODING_X10,
         TERMY_MOUSE_ENCODING_SGR,
         TERMY_MOUSE_ENCODING_URXVT,
+        TERMY_MOUSE_ENCODING_UTF8,
+        TERMY_MOUSE_ENCODING_SGR_PIXELS,
         TERMY_KITTY_DISAMBIGUATE,
         TERMY_KITTY_REPORT_EVENT_TYPES,
         TERMY_KITTY_REPORT_ALTERNATE_KEYS,
@@ -261,6 +263,8 @@ fn constants_match() {
         TERMY_MOUSE_BUTTON_WHEEL_RIGHT,
         TERMY_MOUSE_BUTTON_BACK,
         TERMY_MOUSE_BUTTON_FORWARD,
+        TERMY_MOUSE_BUTTON_10,
+        TERMY_MOUSE_BUTTON_11,
     ];
     let mut header = Vec::new();
     for line in code().lines() {
@@ -328,12 +332,15 @@ fn layouts_match() {
         "termy_point_t" => TermyPoint { line, col },
         "termy_input_modes_t" => TermyInputModes {
             app_cursor, app_keypad, bracketed_paste, focus_events, alt_screen, newline, mouse,
-            mouse_encoding, kitty_flags,
+            mouse_encoding, kitty_flags, alternate_scroll, mouse_shift, cell_width, cell_height,
         },
         "termy_key_event_t" => TermyKeyEvent {
             key, codepoint, shifted_codepoint, base_layout_codepoint, mods, action, text, text_len,
         },
-        "termy_mouse_event_t" => TermyMouseEvent { action, button, mods, col, row },
+        "termy_mouse_event_t" => TermyMouseEvent {
+            action, button, mods, col, row, has_pixel, pixel_x, pixel_y,
+        },
+        "termy_mouse_tracker_t" => TermyMouseTracker { valid, x, y },
         "termy_session_options_t" => TermySessionOptions {
             cols, rows, program, args, args_len, env, env_len, cwd,
         },

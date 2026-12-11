@@ -121,6 +121,7 @@ impl Term {
             col,
             row,
             mods,
+            pixel: None,
         };
         let mut sent = false;
         self.send_with(|modes, out| sent = encode_mouse(&ev, modes, out));

@@ -20,8 +20,8 @@ pub use config::{Config, ConfigError, ConfigWarning};
 pub use grid::{LineSize, RowView, ShellMarks};
 pub use input::{
     InputModes, Key, KeyAction, KeyEvent, Keypad, KittyFlags, ModifierKey, Mods, MouseAction,
-    MouseButton, MouseEncoding, MouseEvent, MouseMode, encode_focus, encode_key, encode_mouse,
-    encode_paste,
+    MouseButton, MouseEncoding, MouseEvent, MouseMode, MouseTracker, encode_focus, encode_key,
+    encode_mouse, encode_paste, encode_scroll,
 };
 pub use parser::{Params, Parser, Perform};
 pub use pty::{Pty, PtyOptions};

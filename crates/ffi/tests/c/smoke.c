@@ -131,12 +131,26 @@ static int test_input(void) {
   key.key = 9999;
   CHECK(termy_encode_key(&key, &modes, buf, sizeof buf, &len) == TERMY_ERR_INVALID);
 
-  termy_mouse_event_t mouse = {TERMY_MOUSE_PRESS, TERMY_MOUSE_BUTTON_LEFT, 0, 4, 1};
+  termy_mouse_event_t mouse = {TERMY_MOUSE_PRESS, TERMY_MOUSE_BUTTON_LEFT, 0, 4, 1, false, 0, 0};
   CHECK(termy_encode_mouse(&mouse, &modes, buf, sizeof buf, &len) == TERMY_OK && len == 0);
   modes.mouse = TERMY_MOUSE_MODE_NORMAL;
   modes.mouse_encoding = TERMY_MOUSE_ENCODING_SGR;
   CHECK(termy_encode_mouse(&mouse, &modes, buf, sizeof buf, &len) == TERMY_OK);
   CHECK(bytes_eq(buf, len, "\x1b[<0;5;2M"));
+  modes.mouse = TERMY_MOUSE_MODE_ANY_EVENT;
+  modes.mouse_encoding = TERMY_MOUSE_ENCODING_SGR_PIXELS;
+  termy_mouse_tracker_t tracker = {false, 0, 0};
+  termy_mouse_event_t motion = {TERMY_MOUSE_MOTION, TERMY_MOUSE_BUTTON_NONE, 0, 4, 1, true, 37, 18};
+  CHECK(termy_encode_mouse_tracked(&tracker, &motion, &modes, buf, sizeof buf, &len) == TERMY_OK);
+  CHECK(bytes_eq(buf, len, "\x1b[<35;37;18M"));
+  CHECK(termy_encode_mouse_tracked(&tracker, &motion, &modes, buf, sizeof buf, &len) == TERMY_OK &&
+        len == 0);
+  modes.mouse = TERMY_MOUSE_MODE_NONE;
+  modes.alt_screen = true;
+  modes.alternate_scroll = true;
+  CHECK(termy_encode_scroll(1, &modes, buf, sizeof buf, &len) == TERMY_OK);
+  CHECK(bytes_eq(buf, len, "\x1bOA"));
+  modes.alt_screen = false;
 
   modes.bracketed_paste = true;
   CHECK(termy_encode_paste("a\nb", 3, &modes, buf, sizeof buf, &len) == TERMY_OK);

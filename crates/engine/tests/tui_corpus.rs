@@ -190,6 +190,8 @@ fn snapshot(t: &Terminal) -> String {
         MouseEncoding::X10 => "x10",
         MouseEncoding::Sgr => "sgr",
         MouseEncoding::Urxvt => "urxvt",
+        MouseEncoding::Utf8 => "utf8",
+        MouseEncoding::SgrPixels => "sgr-pixels",
     };
     let flag = |on: bool| u8::from(on);
     let _ = writeln!(

@@ -5,11 +5,11 @@ use std::ffi::c_char;
 
 use termy_engine::{
     InputModes, Key, KeyAction, KeyEvent, Keypad, KittyFlags, ModifierKey, Mods, MouseAction,
-    MouseButton, MouseEncoding, MouseEvent, MouseMode, encode_clipboard_reply, encode_focus,
-    encode_key, encode_mouse, encode_paste,
+    MouseButton, MouseEncoding, MouseEvent, MouseMode, MouseTracker, encode_clipboard_reply,
+    encode_focus, encode_key, encode_mouse, encode_paste, encode_scroll,
 };
 
-use crate::abi::{Error, TermyResult, as_ref, call, copy_out, slice, utf8};
+use crate::abi::{Error, TermyResult, as_mut, as_ref, call, copy_out, slice, utf8};
 
 pub type TermyKey = u32;
 pub const TERMY_KEY_CHAR: TermyKey = 1;
@@ -169,8 +169,10 @@ pub const TERMY_MOUSE_BUTTON_WHEEL_LEFT: TermyMouseButton = 6;
 pub const TERMY_MOUSE_BUTTON_WHEEL_RIGHT: TermyMouseButton = 7;
 pub const TERMY_MOUSE_BUTTON_BACK: TermyMouseButton = 8;
 pub const TERMY_MOUSE_BUTTON_FORWARD: TermyMouseButton = 9;
+pub const TERMY_MOUSE_BUTTON_10: TermyMouseButton = 10;
+pub const TERMY_MOUSE_BUTTON_11: TermyMouseButton = 11;
 
-const BUTTONS: [MouseButton; 9] = [
+const BUTTONS: [MouseButton; 11] = [
     MouseButton::Left,
     MouseButton::Middle,
     MouseButton::Right,
@@ -180,6 +182,8 @@ const BUTTONS: [MouseButton; 9] = [
     MouseButton::WheelRight,
     MouseButton::Back,
     MouseButton::Forward,
+    MouseButton::Button10,
+    MouseButton::Button11,
 ];
 
 pub const TERMY_MOUSE_MODE_NONE: u8 = 0;
@@ -191,6 +195,8 @@ pub const TERMY_MOUSE_MODE_ANY_EVENT: u8 = 4;
 pub const TERMY_MOUSE_ENCODING_X10: u8 = 0;
 pub const TERMY_MOUSE_ENCODING_SGR: u8 = 1;
 pub const TERMY_MOUSE_ENCODING_URXVT: u8 = 2;
+pub const TERMY_MOUSE_ENCODING_UTF8: u8 = 3;
+pub const TERMY_MOUSE_ENCODING_SGR_PIXELS: u8 = 4;
 
 pub const TERMY_KITTY_DISAMBIGUATE: u8 = KittyFlags::DISAMBIGUATE;
 pub const TERMY_KITTY_REPORT_EVENT_TYPES: u8 = KittyFlags::REPORT_EVENT_TYPES;
@@ -210,6 +216,10 @@ pub struct TermyInputModes {
     pub mouse: u8,
     pub mouse_encoding: u8,
     pub kitty_flags: u8,
+    pub alternate_scroll: bool,
+    pub mouse_shift: bool,
+    pub cell_width: u16,
+    pub cell_height: u16,
 }
 
 const MOUSE_MODES: [MouseMode; 5] = [
@@ -219,8 +229,13 @@ const MOUSE_MODES: [MouseMode; 5] = [
     MouseMode::ButtonEvent,
     MouseMode::AnyEvent,
 ];
-const MOUSE_ENCODINGS: [MouseEncoding; 3] =
-    [MouseEncoding::X10, MouseEncoding::Sgr, MouseEncoding::Urxvt];
+const MOUSE_ENCODINGS: [MouseEncoding; 5] = [
+    MouseEncoding::X10,
+    MouseEncoding::Sgr,
+    MouseEncoding::Urxvt,
+    MouseEncoding::Utf8,
+    MouseEncoding::SgrPixels,
+];
 
 impl TermyInputModes {
     pub(crate) fn from_engine(m: &InputModes) -> Self {
@@ -237,6 +252,10 @@ impl TermyInputModes {
             mouse: index(&MOUSE_MODES, m.mouse),
             mouse_encoding: index(&MOUSE_ENCODINGS, m.mouse_encoding),
             kitty_flags: m.kitty_flags,
+            alternate_scroll: m.alternate_scroll,
+            mouse_shift: m.mouse_shift,
+            cell_width: m.cell_size.0,
+            cell_height: m.cell_size.1,
         }
     }
 
@@ -253,6 +272,9 @@ impl TermyInputModes {
             kitty_flags: self.kitty_flags & KittyFlags::ALL,
             alt_screen: self.alt_screen,
             newline: self.newline,
+            alternate_scroll: self.alternate_scroll,
+            mouse_shift: self.mouse_shift,
+            cell_size: (self.cell_width, self.cell_height),
         })
     }
 }
@@ -278,6 +300,41 @@ pub struct TermyMouseEvent {
     pub mods: TermyMods,
     pub col: u16,
     pub row: u16,
+    pub has_pixel: bool,
+    pub pixel_x: i32,
+    pub pixel_y: i32,
+}
+
+impl TermyMouseEvent {
+    fn to_engine(self) -> Result<MouseEvent, Error> {
+        let action = match self.action {
+            TERMY_MOUSE_PRESS => MouseAction::Press,
+            TERMY_MOUSE_RELEASE => MouseAction::Release,
+            TERMY_MOUSE_MOTION => MouseAction::Motion,
+            _ => return Err(Error::INVALID),
+        };
+        let button = match self.button {
+            TERMY_MOUSE_BUTTON_NONE => None,
+            b => Some(*BUTTONS.get(b as usize - 1).ok_or(Error::INVALID)?),
+        };
+        Ok(MouseEvent {
+            action,
+            button,
+            col: self.col,
+            row: self.row,
+            mods: mods(self.mods)?,
+            pixel: self.has_pixel.then_some((self.pixel_x, self.pixel_y)),
+        })
+    }
+}
+
+/// `termy_mouse_tracker_t`: the last position reported, kept by the caller.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TermyMouseTracker {
+    pub valid: bool,
+    pub x: i32,
+    pub y: i32,
 }
 
 fn mods(bits: TermyMods) -> Result<Mods, Error> {
@@ -368,28 +425,57 @@ pub unsafe extern "C" fn termy_encode_mouse(
     len: *mut usize,
 ) -> TermyResult {
     call(|| {
-        let ev = unsafe { as_ref(event) }?;
+        let event = unsafe { as_ref(event) }?.to_engine()?;
         let modes = unsafe { as_ref(modes) }?.to_engine()?;
-        let action = match ev.action {
-            TERMY_MOUSE_PRESS => MouseAction::Press,
-            TERMY_MOUSE_RELEASE => MouseAction::Release,
-            TERMY_MOUSE_MOTION => MouseAction::Motion,
-            _ => return Err(Error::INVALID),
-        };
-        let button = match ev.button {
-            TERMY_MOUSE_BUTTON_NONE => None,
-            b => Some(*BUTTONS.get(b as usize - 1).ok_or(Error::INVALID)?),
-        };
-        let event = MouseEvent {
-            action,
-            button,
-            col: ev.col,
-            row: ev.row,
-            mods: mods(ev.mods)?,
-        };
         unsafe {
             encode_into(buf, cap, len, |out| {
                 encode_mouse(&event, &modes, out);
+            })
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_encode_mouse_tracked(
+    tracker: *mut TermyMouseTracker,
+    event: *const TermyMouseEvent,
+    modes: *const TermyInputModes,
+    buf: *mut u8,
+    cap: usize,
+    len: *mut usize,
+) -> TermyResult {
+    call(|| {
+        let state = unsafe { as_mut(tracker) }?;
+        let event = unsafe { as_ref(event) }?.to_engine()?;
+        let modes = unsafe { as_ref(modes) }?.to_engine()?;
+        let mut tracker = MouseTracker {
+            last: state.valid.then_some((state.x, state.y)),
+        };
+        unsafe {
+            encode_into(buf, cap, len, |out| {
+                tracker.encode(&event, &modes, out);
+            })
+        }?;
+        if let Some((x, y)) = tracker.last {
+            *state = TermyMouseTracker { valid: true, x, y };
+        }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_encode_scroll(
+    lines: i32,
+    modes: *const TermyInputModes,
+    buf: *mut u8,
+    cap: usize,
+    len: *mut usize,
+) -> TermyResult {
+    call(|| {
+        let modes = unsafe { as_ref(modes) }?.to_engine()?;
+        unsafe {
+            encode_into(buf, cap, len, |out| {
+                encode_scroll(lines, &modes, out);
             })
         }
     })
