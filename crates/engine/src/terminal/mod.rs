@@ -219,25 +219,26 @@ impl Terminal {
         if cols == self.cols() && rows == self.rows() {
             return;
         }
-        let mut pos = (self.cursor.x, self.cursor.y);
-        let (primary, alt) = if self.alt_active {
-            (&mut self.inactive, &mut self.grid)
+        // The primary screen reflows around its cursor; while the alternate
+        // screen is up, that is the position DECSC/1049 saved for it.
+        let mut active = (self.cursor.x, self.cursor.y);
+        let mut saved = (self.saved[0].x, self.saved[0].y);
+        let mut alt_saved = (self.saved[1].x, self.saved[1].y);
+        if self.alt_active {
+            self.inactive.resize(cols, rows, &mut saved, true);
+            self.grid.resize(cols, rows, &mut active, false);
         } else {
-            (&mut self.grid, &mut self.inactive)
-        };
-        let mut other = (0, 0);
-        let (primary_cursor, alt_cursor) = if self.alt_active {
-            (&mut other, &mut pos)
-        } else {
-            (&mut pos, &mut other)
-        };
-        primary.resize(cols, rows, primary_cursor, true);
-        alt.resize(cols, rows, alt_cursor, false);
-        self.cursor.x = pos.0;
-        self.cursor.y = pos.1;
+            self.grid.resize(cols, rows, &mut active, true);
+            self.inactive.resize(cols, rows, &mut alt_saved, false);
+        }
+        self.cursor.x = active.0;
+        self.cursor.y = active.1;
         self.cursor.pending_wrap = false;
         for saved in &mut self.saved {
             saved.clamp(cols, rows);
+        }
+        if self.alt_active {
+            (self.saved[0].x, self.saved[0].y) = saved;
         }
         self.margins = Margins::full(cols, rows);
         self.tabs.resize(cols);

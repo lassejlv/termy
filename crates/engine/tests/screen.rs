@@ -313,3 +313,15 @@ fn damage_tracks_changed_rows() {
         "a full-screen scroll redraws everything"
     );
 }
+
+#[test]
+fn primary_screen_reflows_around_saved_cursor_while_alt_is_up() {
+    let mut t = term(10, 4);
+    t.feed(b"0123456789abcdef\r\n$ \x1b[?1049h\x1b[2Jvim");
+    t.resize(5, 4);
+    t.resize(10, 4);
+    t.feed(b"\x1b[?1049l");
+    assert_eq!(t.text(), "0123456789\nabcdef\n$");
+    assert!(t.viewport_row(0).wrapped());
+    assert_eq!(pos(&t), (2, 2));
+}
