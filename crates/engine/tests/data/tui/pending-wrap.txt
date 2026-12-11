@@ -1,0 +1,39 @@
+# After printing in the last column the cursor waits there to wrap. As in xterm and ghostty: EL and EL1
+# cancel the wrap (kitty, alacritty and libvterm keep it), DECRC restores it with the cursor (kitty and
+# libvterm drop it), BS moves left from the last column (kitty: from one past it), a wide character
+# that doesn't fit wraps whole, TAB keeps it, DECAWM off overwrites the last column, and IND, LF and RI
+# end it, so the next character lands in the last column of the new row (regression: termy and
+# alacritty kept the wrap and printed one more row down; kitty and libvterm agree).
+size 10 16
+out \e[2J\e[H0123456789\e[KA
+out \e[2;1H0123456789\e[1KB
+out \e[3;1H0123456789\e7\e[9;9H\e8C
+out \e[5;1H0123456789\x08D
+out \e[6;1H012345678中
+out \e[8;1H0123456789\tE
+out \e[10;1H0123456789\e[?7lFG\e[?7h
+out \e[11;1H0123456789\eDH
+out \e[13;1H0123456789\nI
+out \e[16;1H0123456789\eMJ
+--- snapshot
+cursor 9,14 visible block
+modes alt=0 sync=0 app-cursor=0 app-keypad=0 paste=0 focus=0 mouse=none/x10 kitty=0
+title ""
+history 0
+screen 10x16
+000 |012345678A
+001 |         B
+002~|0123456789
+003 |C
+004 |01234567D9
+005~|012345678
+006 |中
+007~|0123456789
+008 |E
+009 |012345678G
+010 |0123456789
+011 |         H
+012 |0123456789
+013 |         I
+014 |         J
+015 |0123456789

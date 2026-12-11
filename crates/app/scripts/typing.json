@@ -1,0 +1,7 @@
+{"events": [
+  {"t": 0.2, "type": "type", "text": "echo hello, termy"},
+  {"t": 0.9, "type": "key", "name": "Enter"},
+  {"t": 1.1, "type": "type", "text": "git status"},
+  {"t": 1.6, "type": "double-click", "x": 290, "y": 19},
+  {"t": 2.0, "type": "mark", "name": "end"}
+]}

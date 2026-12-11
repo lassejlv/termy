@@ -1,0 +1,214 @@
+//! What a renderer reads: the placements visible in the viewport in draw order, and the pixels
+//! of the images they show.
+
+use super::placeholder::{self, Run};
+use super::placement::{CellSize, Placement};
+use super::{Graphics, ImageId};
+
+/// A placement to draw, in viewport cells and pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImagePlacement {
+    pub image: ImageId,
+    /// The program's image id and placement id; 0 when it gave none (sixel images, anonymous
+    /// kitty images).
+    pub id: u32,
+    pub placement: u32,
+    /// Viewport cell of the top-left corner; negative or past the edge when partly visible.
+    pub x: i32,
+    pub y: i32,
+    /// Cells covered.
+    pub cols: u32,
+    pub rows: u32,
+    /// Where the image is drawn, in pixels from the top-left corner of cell (`x`, `y`):
+    /// left, top, width, height.
+    pub dest: [f32; 4],
+    /// The part of the image drawn, in image pixels: x, y, width, height, scaled to `dest`. It
+    /// can reach past the image's edges (placeholder slices do, as in kitty); what lies outside
+    /// is transparent, so sample with a transparent border rather than clamping to the edge.
+    pub src: [f32; 4],
+    /// Stacking order: below 0 draws under text, below -1 073 741 824 also under cells with a
+    /// non-default background. Equal z draws lower image ids first.
+    pub z: i32,
+}
+
+/// The pixels an image shows now.
+#[derive(Clone, Copy, Debug)]
+pub struct ImageView<'a> {
+    pub id: ImageId,
+    pub width: u32,
+    pub height: u32,
+    /// `width * height` RGBA pixels, row-major, straight (not premultiplied) alpha.
+    pub rgba: &'a [u8],
+    /// Changes whenever `rgba` changes (an animation frame, pixels painted over).
+    pub version: u32,
+}
+
+/// The viewport as rendering sees it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Viewport {
+    pub screen: usize,
+    /// Absolute line of viewport row 0.
+    pub top: i64,
+    pub rows: u16,
+    pub cell: CellSize,
+}
+
+impl Graphics {
+    pub fn image(&self, id: ImageId) -> Option<ImageView<'_>> {
+        let image = self.store.get(id)?;
+        Some(ImageView {
+            id,
+            width: image.width,
+            height: image.height,
+            rgba: image.pixels(),
+            version: image.version,
+        })
+    }
+
+    /// Whether `screen` has virtual placements, so the viewport must be scanned for placeholders.
+    pub fn wants_placeholders(&self, screen: usize) -> bool {
+        self.virtuals[screen] != 0
+    }
+
+    /// The virtual placement a placeholder run shows.
+    fn virtual_for(&self, screen: usize, run: &Run) -> Option<&Placement> {
+        let image = self.store.by_client(screen, run.image_id)?;
+        self.placements[screen]
+            .iter()
+            .filter(|p| {
+                p.is_virtual
+                    && p.image == image
+                    && (run.placement == 0 || p.client_id == run.placement)
+            })
+            .min_by_key(|p| p.serial)
+    }
+
+    /// Absolute (line, col) of a placement, following its parents; `runs` (absolute line, run)
+    /// place virtual ones.
+    fn position(&self, screen: usize, p: &Placement, runs: &[(i64, Run)]) -> Option<(i64, i64)> {
+        let (mut line, mut col) = (0i64, 0i64);
+        let mut current = p;
+        for _ in 0..=8 {
+            if current.is_virtual {
+                let at = runs
+                    .iter()
+                    .filter(|(_, r)| {
+                        self.virtual_for(screen, r)
+                            .is_some_and(|v| v.serial == current.serial)
+                    })
+                    .fold(None, |acc: Option<(i64, i64)>, (l, r)| {
+                        let (l, c) = (*l, r.x as i64);
+                        Some(acc.map_or((l, c), |(al, ac)| (al.min(l), ac.min(c))))
+                    })?;
+                return Some((at.0 + line, at.1 + col));
+            }
+            match current.parent {
+                None => return Some((current.line + line, current.col as i64 + col)),
+                Some((image, serial)) => {
+                    line += current.parent_offset.1 as i64;
+                    col += current.parent_offset.0 as i64;
+                    current = self.placements[screen]
+                        .iter()
+                        .find(|q| q.image == image && q.serial == serial)?;
+                }
+            }
+        }
+        None
+    }
+
+    /// The placements visible in the viewport, in draw order, into `out`. `runs` are the
+    /// placeholder runs on the viewport's rows (viewport row, run).
+    pub fn visible(&self, view: &Viewport, runs: &[(u16, Run)], out: &mut Vec<ImagePlacement>) {
+        out.clear();
+        let screen = view.screen;
+        let cell = view.cell;
+        let runs: Vec<(i64, Run)> = runs
+            .iter()
+            .map(|&(y, r)| (view.top + y as i64, r))
+            .collect();
+        let mut order: Vec<(i32, u64, u64, ImagePlacement)> = Vec::new();
+        let rank = |id: ImageId| self.store.get(id).map_or(0, |i| i.order);
+        // Like kitty, what decides is the drawn rectangle, not the cells the placement claims.
+        let ch = cell.height as f64;
+        let visible = |line: i64, dest: [f32; 4]| {
+            let top = (line - view.top) as f64 * ch + dest[1] as f64;
+            top < view.rows as f64 * ch && top + dest[3] as f64 > 0.0
+        };
+        for p in self.placements[screen].iter().filter(|p| !p.is_virtual) {
+            let Some((line, col)) = self.position(screen, p, &runs) else {
+                continue;
+            };
+            let dest = p.dest(cell);
+            if !visible(line, dest) {
+                continue;
+            }
+            let id = self.store.get(p.image).map_or(0, |i| i.client_id);
+            let placed = ImagePlacement {
+                image: p.image,
+                id,
+                placement: p.client_id,
+                x: col.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                y: (line - view.top) as i32,
+                cols: p.cols,
+                rows: p.rows,
+                dest,
+                src: [
+                    p.src.x as f32,
+                    p.src.y as f32,
+                    p.src.w as f32,
+                    p.src.h as f32,
+                ],
+                z: p.z,
+            };
+            order.push((p.z, rank(p.image), p.serial, placed));
+        }
+        for &(line, run) in &runs {
+            let Some(virt) = self.virtual_for(screen, &run) else {
+                continue;
+            };
+            let Some(image) = self.store.get(virt.image) else {
+                continue;
+            };
+            let size = (image.width, image.height);
+            let Some(s) = placeholder::slice(
+                size,
+                (virt.req_cols, virt.req_rows),
+                (cell.width, cell.height),
+                (run.img_col, run.img_row),
+                (run.len, 1),
+            ) else {
+                continue;
+            };
+            let placed = ImagePlacement {
+                image: virt.image,
+                id: image.client_id,
+                placement: virt.client_id,
+                x: (run.x + s.col_offset) as i32,
+                y: (line + s.row_offset as i64 - view.top) as i32,
+                cols: s.cols,
+                rows: s.rows,
+                dest: [
+                    s.cell_x as f32,
+                    s.cell_y as f32,
+                    (s.cols * cell.width - s.cell_x) as f32,
+                    (s.rows * cell.height - s.cell_y) as f32,
+                ],
+                src: s.src,
+                z: -1,
+            };
+            order.push((-1, rank(virt.image), u64::MAX, placed));
+        }
+        order.sort_by_key(|&(z, image, serial, _)| (z, image, serial));
+        out.extend(order.into_iter().map(|(.., p)| p));
+    }
+
+    /// Images on `screen` with a placement in the viewport, for animation.
+    pub fn shown(&self, view: &Viewport, runs: &[(u16, Run)]) -> Vec<ImageId> {
+        let mut out = Vec::new();
+        self.visible(view, runs, &mut out);
+        let mut ids: Vec<ImageId> = out.into_iter().map(|p| p.image).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+}

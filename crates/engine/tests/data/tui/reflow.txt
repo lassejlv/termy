@@ -1,0 +1,24 @@
+# Main-screen reflow: soft-wrapped lines rewrap on narrowing and rejoin on widening, a wide character
+# never splits across rows (the row ends one cell short instead), and spaces the program wrote count as
+# text (glow pads its lines), so a padded line keeps its blank continuation rows. kitty agrees cell for
+# cell; alacritty drops written trailing spaces and doesn't rewrap wide characters.
+size 20 8
+out \e[2J\e[Habcdefghijklmnopqrstuvwxy\r\n中文中文中文中文中文中文\r\npadded                \r\nend
+resize 12 8
+resize 30 8
+resize 11 8
+--- snapshot
+cursor 3,7 visible block
+modes alt=0 sync=0 app-cursor=0 app-keypad=0 paste=0 focus=0 mouse=none/x10 kitty=0
+title ""
+history 1
+h01~|abcdefghijk
+screen 11x8
+000~|lmnopqrstuv
+001 |wxy
+002~|中文中文中
+003~|文中文中文
+004 |中文
+005~|padded
+006 |
+007 |end

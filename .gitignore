@@ -1,11 +1,6 @@
 /target
-.codex/
-.DS_Store
-.env
-./docs/examples/plugins/hello-rust/target
-.claude/settings.local.json
-.claude/scheduled_tasks.lock
-.build
-
-# DMG build output
-/dist
+/out
+*.png
+!/packaging/icons/hicolor/*/apps/termy.png
+!/assets/**/*.png
+/crates/engine/tests/data/ucd/

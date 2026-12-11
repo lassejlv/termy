@@ -1,82 +1,63 @@
 [workspace]
-members = [
-  "crates/core",
-  "crates/desktop_app",
-  "crates/cli",
-  "crates/wasm",
-  "crates/pty",
-  "crates/engine_ffi",
-]
-resolver = "2"
+members = ["crates/engine", "crates/ffi", "crates/app"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
 
 [workspace.dependencies]
-anyhow = "1.0"
-dirs = "6.0"
-dunce = "1"
-flume = "0.11"
-# Keep Termy's own controls and assets; Kit supplies GPUI and the native platforms.
-gpui-kit = { version = "=0.7.0", default-features = false }
-keyring = "4.1.1"
-log = "0.4"
-rand_core = { version = "0.6", features = ["getrandom"] }
-semver = "1.0"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-sha2 = "0.10"
-tempfile = "3"
-unicode-width = "0.2"
-ureq = { version = "2", features = ["json"] }
-url = "2.5"
-uuid = { version = "1", features = ["v4", "serde"] }
+termy-engine = { path = "crates/engine" }
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = [
-  'cfg(macos_sdk_26)',
-  'cfg(feature, values("cargo-clippy"))',
-] }
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "allow"
 
 [workspace.lints.clippy]
-# ── Correctness & performance ────────────────────────────────────
-redundant_clone = "warn"
-inefficient_to_string = "warn"
-large_types_passed_by_value = "warn"
-unnecessary_wraps = "warn"
-unnested_or_patterns = "warn"
-manual_let_else = "warn"
-semicolon_if_nothing_returned = "warn"
-
-# ── Code quality ─────────────────────────────────────────────────
-cloned_instead_of_copied = "warn"
-flat_map_option = "warn"
-implicit_clone = "warn"
-inconsistent_struct_constructor = "warn"
-macro_use_imports = "warn"
-map_unwrap_or = "warn"
-needless_continue = "warn"
-trivially_copy_pass_by_ref = "warn"
-uninlined_format_args = "warn"
-explicit_iter_loop = "warn"
-ref_as_ptr = "warn"
-single_match_else = "warn"
-
-# ── Safety nets ──────────────────────────────────────────────────
 dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
+redundant_clone = "warn"
+inefficient_to_string = "warn"
+large_types_passed_by_value = "warn"
+
+# Rune vendors patched crates and applies them through its root [patch.crates-io]; a dependency's
+# [patch] doesn't reach this workspace, so the table is repeated here at the rev crates/app pins.
+# That rev is lassejlv/rune, a fork of anomalyco/rune at d49e7d6 plus the grid fast path (fixed-pitch
+# ASCII rows laid out by table, tracked rows too), to be upstreamed; Rune's patch table at d49e7d6
+# is unchanged. Rune's sctk-adwaita patch is left out: termy builds without Wayland client-side
+# decorations (crates/app/Cargo.toml), so that crate isn't in the graph.
+# Regenerate with build-rune-apps' `scripts/check_rune_patches.py --print-table <rev>`.
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/lassejlv/rune", rev = "ce272abc0ca594344b9704bbcefd15f2267adadc" }
+naga = { git = "https://github.com/lassejlv/rune", rev = "ce272abc0ca594344b9704bbcefd15f2267adadc" }
+winit = { git = "https://github.com/lassejlv/rune", rev = "ce272abc0ca594344b9704bbcefd15f2267adadc" }
+parley_engine = { git = "https://github.com/lassejlv/rune", rev = "ce272abc0ca594344b9704bbcefd15f2267adadc" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 2
 
 [profile.release]
-strip = "symbols"
-
-# Release-equivalent build with symbols retained for Instruments/xctrace.
-[profile.profiling]
-inherits = "release"
-debug = 1
-strip = "none"
-
-# Size-optimized wasm build for the @termysh/* npm packages.
-[profile.wasm]
-inherits = "release"
-opt-level = "s"
-lto = true
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
+incremental = true
 panic = "abort"
+
+# What packages ship (scripts/package-*.sh): whole-program optimization and no symbols. Slower to
+# build than `release`, which stays quick for day-to-day work.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+incremental = false
+strip = true
+
+[profile.bench]
+inherits = "release"
+debug = "line-tables-only"

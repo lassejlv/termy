@@ -1,0 +1,53 @@
+# kitten icat --engine=builtin of an RGB PNG: decoded by icat and sent as zlib-compressed RGB (f=24,o=z).
+# Placements, replies and cursor match kitty 0.41.1's own graphics manager on this stream.
+size 40 12
+cell 10 20
+out \r\e[17C\e_Ga=T,q=2,f=24,o=z,s=48,v=32,X=1;eJyk1qFr83y/x/GfCYSYREQkJgRiYgqlphUTnRmFmZrBmNnERGdGYSZm8
+out KamFRWtKYWamEKpaUVFakqgJqYQahpRkZoQiImMu4+4zIFzHp5r9+D9B7zU9/sRAkmgCFSBLjAFlsARuIKaoCFoCu4E94IHwaOgK
+out 3gSvAheBe+CD8Gn4EvgCb4FA8FQMBZMBTPBQuALloK1YCPYCfaCg+AoiAQnwVlwEVwFN0EmKARCRpJRZFQZXcaUsWQcGVemJtOQa
+out crcydzLPMg8ynRlnmReZF5l3mU+ZD5lvmQ8mW+ZgcxQZiwzlZnJLGR8maXMWmYjs5PZyxxkjjKRzEnmLHORucrcZDKZQkZoSBqKh
+out qqha5galoaj4WrUNBoaTY07jXuNB41Hja7Gk8aLxqvGu8aHxqfGl4an8a0x0BhqjDWmGjONhYavsdRYa2w0dhp7jYPGUSPSOGmcN
+out S4aV42bRqZRaAgDyUAxUA10A9PAMnAMXIOaQcOgaXBncG/wYPBo0DV4MngxeDV4N/gw+DT4MvAMvg0GBkODscHUYGawMPANlgZrg
+out 43BzmBvcDA4GkQGJ4OzwcXganAzyAwKA2Ej2Sg2qo1uY9pYNo6Na1Ozadg0be5s7m0ebB5tujZPNi82rzbvNh82nzZfNp7Nt83AZ
+out mgztpnaCPHP33ezyWwKG+EiuSguqovuYrpYLo6L61Jzabg0Xe5c7l0eXB5dui5PLi8ury7vLh8uny5fLp7Lt8vAZegydpm6P/S4Z
+out C6Fi6gj1VHqqHX0OmYdq45Tx61Tq9Oo06xzV+e+zkOdf/4R/7fPOl91vDrfdQZ1hnXGdab1H3rqZHWKOqKF1EJpobbQW5gtrBZOC
+out 7dFrUWjRbPFXev/l/zvvBbfLQYthi3GLaatH3paZC2KFqKN1EZpo7bR25htrDZOG7dNrU2jTbP93zF/+m4zaDNsM24zbf/Q0yZrU
+out 7QRHaQOSge1g97B7GB1cDq4HWodGp2/xfxp0GHYYdxh2vmhp0PWoeggukhdlC5qF72L2cXq4nRxu9S6P8P8adhl3GXa/aGnS9al6
+out CKekZ5RnlGf0Z8xn7GecZ5xn/8N5k/jZ6bPP/Q8kz1TPCPekN5Q3lDf0N8w37DecN5w337heWP69kPPG9kbxRuih9RD6aH20HuYP
+out aweTu/fY/407THrsejh91j2WPfY9Nj12Pc49Dj2iHqcepx7XHpce9x6ZD2KHqKP1Efpo/bR+5h9rD5O/9eePrM+iz5+n2WfdZ9Nn
+out 12ffZ9Dn2OfqM+pz7nPpc+1z61P1qfoIzwkD8VD9dA9TA/Lw/F+7fGYeSw8fI+lx9pj47Hz2HscPI4ekcfJ4+xx8bh63Dwyj8JDg
+out AQKqKCDCRY4/NoDM1iAD0tYwwZ2sIcDHCGCE5zhAle4QQYFiBHSCGWEOkIfYY6wRjijX3tGzEYsRvgjliPWIzYjdiP2Iw4jjiOiE
+out acR5xGXEdcRtxHZiGKEmCBNUCaoE/QJ5gRrgjP5tWfCbMJigj9hOWE9YTNhN2E/4TDhOCGacJpwnnCZcJ1wm5BNKCaIOdIcZY46R
+out 59jzrHmOPNfe+bM5izm+HOWc9ZzNnN2c/ZzDnOOc6I5pznnOZc51zm3OdmcYo7wkXwUH9VH9zF9LB/Hx/V/cX98pj4zn4WP77P0W
+out ftsfHY+e5+Dz9En8jn5nH0uPlefm0/mU/iIFdIKZYW6Ql9hrrBWOCvc1S88K6YrZisWK/wVyxXrFZsVuxX7FYcVxxXRitOK84rLi
+out uuK24psRbFCbJG2KFvULfoWc4u1xdnibqlt/9X/2jLeMt0y27LY4m9Zbllv2WzZbdlvOWw5bom2nLact1y2XLfctmRbii0iQApQA
+out tQAPcAMsAKcADegFtAIfvjfA4YB44BpwCxgEeAHLAPWAZuAXcA+4BBwDIgCTgHngEvANeAWkAUUASJEClFC1BA9xAyxQpwQN6QW0
+out ghphn+9f0IGIcOQccg0ZBayCPFDliHrkE3ILmQfcgg5hkQhp5BzyCXkGnILyUKKEBEhRSgRaoQeYUZYEU6EG1GLaEQ0I+6iv9iHE
+out d8Rg4hhxDhiGjGLWET4EcuIdcQmYhexjzhEHCOiiFPEOeIScY24RWQRRYSIkWKUGDVGjzFjrBgnxo2pxTRimjF3MfcxD/F/2M8xX
+out zFezHfMIGYYM46ZxsxiFjF+zDJmHbOJ2cXsYw4xx5go5hRzjrnEXGNuMVlMESMSpAQlQU3QE8wEK8FJcBNqCY2EZsJdwn3CQ8JjQ
+out jfhKeEl4TXhPeEj4TPhK8FL+E4YJAwTxgnThFnCIsFPWCasEzYJu4R9wiHhmBAlnBLOCZeEa8ItIUsoEkSKlKKkqCl6iplipTgpb
+out kotpZHSTLlLuU95SHlM6aY8pbykvKa8p3ykfKZ8pXgp3ymDlGHKOGWaMktZpPgpy5R1yiZll7JPOaQcU6KUU8o55ZJyTbmlZClFi
+out siRcpQcNUfPMXOsHCfHzanlNHKaOXc59zkPOY853ZynnJec15z3nI+cz5yvHC/nO2eQM8wZ50xzZjmLHD9nmbPO2eTscvY5h5xjT
+out pRzyjnnXHKuObecLKfIESVSiVKiluglZolV4pS4JbWSRkmz5K7kvuSh5LGkW/JU8lLyWvJe8lHyWfJV4pV8lwxKhiXjkmnJrGRR4
+out pcsS9Ylm5Jdyb7kUHIsiUpOJeeSS8m15FaSlRQlokKqUCrUCr3CrLAqnAq3olbRqGhW3FXcVzxUPFZ0K54qXipeK94rPio+K74qv
+out IrvikHFsGJcMa2YVSwq/IplxbpiU7Gr2FccKo4VUcWp4lxxqbhW3CqyiqLifwIAAP//1aZIxg\e\\\n
+--- snapshot
+cursor 22,2 visible block
+modes alt=0 sync=0 app-cursor=0 app-keypad=0 paste=0 focus=0 mouse=none/x10 kitty=0
+title ""
+history 0
+screen 40x12
+000 |
+001 |
+002 |
+003 |
+004 |
+005 |
+006 |
+007 |
+008 |
+009 |
+010 |
+011 |
+images 1 placements 1
+  0/0 at 17,0 5x2 z=0 dest=1,0,48,32 src=0,0,48,32 image=48x32 6e4e66bfeebe6aed

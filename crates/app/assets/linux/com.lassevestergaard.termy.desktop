@@ -1,0 +1,20 @@
+[Desktop Entry]
+Type=Application
+Name=Termy
+GenericName=Terminal
+Comment=A fast, minimal terminal emulator
+Exec=termy %F
+Icon=termy
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=shell;prompt;command;commandline;cmd;terminal;
+MimeType=inode/directory;x-scheme-handler/termy;
+StartupNotify=true
+StartupWMClass=com.lassevestergaard.termy
+X-TerminalArgExec=-e
+X-TerminalArgDir=--working-directory
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New window
+Exec=termy

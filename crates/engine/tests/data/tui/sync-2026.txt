@@ -1,0 +1,14 @@
+# Synchronized output (?2026) is held in the engine until the update ends, as alacritty and Termy's
+# previous engine do (kitty and libvterm take every byte at once and leave holding to the renderer):
+# an update that hasn't ended shows nothing of itself until its 150 ms timeout.
+size 20 3
+out \e[?2026hframe 1\e[2;1Hpartial
+--- snapshot
+cursor 0,0 visible block
+modes alt=0 sync=1 app-cursor=0 app-keypad=0 paste=0 focus=0 mouse=none/x10 kitty=0
+title ""
+history 0
+screen 20x3
+000 |
+001 |
+002 |

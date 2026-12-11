@@ -1,0 +1,11 @@
+# Leaving the alternate screen brings back the main screen's kitty keyboard flags (kitty, alacritty).
+size 10 2
+out \e[>5u\e[?1049h\e[>1u\e[>3u\e[?1049l
+--- snapshot
+cursor 0,0 visible block
+modes alt=0 sync=0 app-cursor=0 app-keypad=0 paste=0 focus=0 mouse=none/x10 kitty=5
+title ""
+history 0
+screen 10x2
+000 |
+001 |

@@ -1,0 +1,16 @@
+# Regression: the cursor 1049 saved while it waited to wrap comes back on the next cell after a resize
+# widened the screen (ghostty, kitty, alacritty).
+size 10 4
+out \e[2;1Habcdefghij\e[?1049h\e[1;1Halt
+resize 20 4
+out \e[?1049lY
+--- snapshot
+cursor 11,1 visible block
+modes alt=0 sync=0 app-cursor=0 app-keypad=0 paste=0 focus=0 mouse=none/x10 kitty=0
+title ""
+history 0
+screen 20x4
+000 |
+001 |abcdefghijY
+002 |
+003 |

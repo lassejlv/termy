@@ -1,0 +1,89 @@
+//! OSC 52 reads: asking first by default, answering at once under "allow", and nothing under
+//! "deny".
+
+use termy_engine::{ClipboardPolicy, ClipboardRead};
+
+use super::*;
+use crate::tabs::Confirm;
+
+const READ: &str = "\x1b]52;c;?\x07";
+/// "secret" in base64, as the reply carries it.
+const SECRET: &str = "c2VjcmV0";
+
+/// A window whose terminal reads the clipboard under `read`, with "secret" copied.
+fn window(read: ClipboardRead) -> (Runtime<Term>, rune::clipboard::MemoryClipboard) {
+    let mut rt = runtime_with("", move |s| {
+        let policy = ClipboardPolicy {
+            read,
+            ..s.config.clipboard
+        };
+        s.config.clipboard = policy;
+        s.pane_mut()
+            .backend
+            .with_terminal(|t| t.set_clipboard_policy(policy));
+    });
+    let board = rune::clipboard::memory();
+    rt.use_clipboard(&board);
+    rt.update(|_, tx| tx.copy("secret"));
+    rt.frame(FRAME);
+    (rt, board)
+}
+
+fn asking(rt: &Runtime<Term>) -> bool {
+    matches!(rt.state.confirm, Some(Confirm::ClipboardRead(..)))
+}
+
+#[test]
+fn a_read_waits_for_the_user_to_allow_it() {
+    let (mut rt, _board) = window(ClipboardRead::Ask);
+    feed(&mut rt, READ);
+    assert!(asking(&rt), "the prompt is up");
+    assert!(
+        sent(&mut rt).is_empty(),
+        "nothing is sent before the answer"
+    );
+    assert_eq!(rt.state.where_pane(rt.state.tab().focus), "this window");
+    let dialog = rt.state.extras.asking.as_ref().expect("a native dialog");
+    assert_eq!(dialog.message, "Allow reading the clipboard?");
+    assert_eq!(
+        dialog.detail,
+        "A program in this window wants to read what you copied."
+    );
+    assert_eq!(dialog.buttons, ["Deny", "Allow"]);
+    answer(&mut rt, Some(1));
+    assert!(rt.state.confirm.is_none());
+    let reply = String::from_utf8(sent(&mut rt)).unwrap();
+    assert!(reply.starts_with("\x1b]52;c;"), "{reply:?}");
+    assert!(reply.contains(SECRET), "{reply:?}");
+}
+
+#[test]
+fn a_refused_read_sends_nothing() {
+    let (mut rt, _board) = window(ClipboardRead::Ask);
+    feed(&mut rt, READ);
+    assert!(asking(&rt));
+    answer(&mut rt, None);
+    assert!(rt.state.confirm.is_none());
+    assert!(sent(&mut rt).is_empty());
+    let pending = rt
+        .state
+        .pane_mut()
+        .backend
+        .with_terminal(|t| t.pending_clipboard_read());
+    assert_eq!(pending, Some(None), "the request is answered");
+}
+
+#[test]
+fn allow_answers_without_asking_and_deny_ignores() {
+    let (mut rt, _board) = window(ClipboardRead::Allow);
+    feed(&mut rt, READ);
+    rt.frame(FRAME);
+    assert!(rt.state.confirm.is_none());
+    assert!(String::from_utf8(sent(&mut rt)).unwrap().contains(SECRET));
+
+    let (mut rt, _board) = window(ClipboardRead::Deny);
+    feed(&mut rt, READ);
+    rt.frame(FRAME);
+    assert!(rt.state.confirm.is_none());
+    assert!(sent(&mut rt).is_empty());
+}

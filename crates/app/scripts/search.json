@@ -1,0 +1,6 @@
+{"events": [
+  {"t": 0.2, "type": "key", "name": "f", "ctrl": true, "shift": true},
+  {"t": 0.4, "type": "type", "text": "crate-27"},
+  {"t": 0.8, "type": "key", "name": "Enter"},
+  {"t": 1.0, "type": "mark", "name": "end"}
+]}

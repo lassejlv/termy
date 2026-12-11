@@ -1,0 +1,461 @@
+//! The window: the band with the tab row across the top (the titlebar on macOS), the current
+//! tab's panes below it (each a grid on the terminal's background with its cursor, the panes
+//! without the keyboard veiled), the dividers between them, and what lies over them: the
+//! search bar, a notice, a close to confirm, the bell's tint.
+
+use rune::{
+    Cursor, Cx, Drag, El, ImePurpose, OptionAsAlt, Phase, PointerButton, Span, SystemMaterial,
+    TextStyle, Tx, col, el, grid, rich, row, spacer, text,
+};
+use termy_engine::config::OptionAsAlt as OptionKeys;
+use termy_engine::{CursorShape, LineSize, PointerShape};
+
+use crate::app::{Term, on_area, on_paste};
+use crate::backdrop::{self, Blur};
+use crate::caret::Caret;
+use crate::chrome::{self, Frame};
+use crate::colors::color;
+use crate::images::Layer;
+use crate::layout::{Axis, DIVIDER, Divider, clamp_ratio};
+use crate::metrics::Metrics;
+use crate::mouse;
+use crate::pane::Pane;
+use crate::reload::Notice;
+use crate::screen::Double;
+use crate::tabbar::tab_row;
+
+/// Height of a tab, the new-tab button and the confirm buttons, in points.
+pub const CONTROL: f32 = 26.0;
+/// Width of a divider's grab area.
+const GRAB: f32 = 7.0;
+
+/// The alpha of secondary text in the window's chrome; higher with `chrome_contrast`.
+pub fn quiet(s: &Term) -> f32 {
+    if s.config.window.chrome_contrast {
+        0.85
+    } else {
+        0.62
+    }
+}
+
+pub fn view(s: &Term, cx: &mut Cx<Term>) -> El {
+    let band = chrome::band(s.tab_bar(), s.tabs.len(), frame(cx));
+    let bg = color(s.tab().focused().screen.window_bg);
+    let blur = backdrop::blur(&s.config.window, cx);
+    let alpha = backdrop::alpha(blur, s.config.window.opacity);
+    let mut root = col()
+        .key("window")
+        .w_full()
+        .h_full()
+        .fill(bg.alpha(alpha))
+        .on_paste(on_paste);
+    if cfg!(target_os = "macos") && blur == Blur::Tinted {
+        root = root.system_material(SystemMaterial::Popover);
+    }
+    root = root.child(if band.height > 0.0 {
+        tab_row(s, &band)
+    } else {
+        el().key("band").w_full().h(band.bottom())
+    });
+    let mut panes = el()
+        .key("panes")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .on_layout_tx(on_area);
+    let tab = s.tab();
+    let laid_out = s.area[2] > 0.0 && s.area[3] > 0.0;
+    let many = laid_out && tab.visible().count() > 1;
+    for pane in tab.visible().filter(|p| laid_out || p.id == tab.focus) {
+        panes = panes.child(pane_view(s, pane, pane.id == tab.focus, many, alpha));
+    }
+    if !tab.zoomed() {
+        for d in &tab.dividers {
+            panes = panes.child(divider(s, d));
+        }
+    }
+    root = root.child(panes);
+    if s.config.light_theme.is_some() {
+        // Remounted when the system appearance changes, so the theme follows it.
+        let dark = cx.system_dark();
+        root = root.child(
+            el().key(if dark {
+                "appearance-dark"
+            } else {
+                "appearance-light"
+            })
+            .on_mount(move |s: &mut Term, tx: &mut Tx| {
+                tx.instant();
+                s.set_dark(dark);
+            }),
+        );
+    }
+    let focused = tab.focused();
+    if let Some(search) = &focused.search {
+        root = root.child(crate::searchbar::find_panel(
+            s,
+            focused,
+            band.bottom(),
+            search,
+            blur,
+        ));
+    }
+    if let Some(notice) = &s.notice {
+        root = root.child(notice_box(s, notice));
+    }
+    if s.bell.is_some() {
+        let tint = color(s.theme().foreground).alpha(0.08);
+        root = root.child(
+            el().key("bell")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(tint),
+        );
+    }
+    for layer in crate::overlay::view(s, band.bottom(), blur) {
+        root = root.child(layer);
+    }
+    root
+}
+
+/// The window's frame as Rune reports it. `TERMY_CHROME=mac` lays the window out as macOS
+/// would, for headless renders with `--chrome`.
+fn frame(cx: &Cx<Term>) -> Frame {
+    let mac = chrome::mac();
+    let insets = cx.chrome_insets();
+    Frame {
+        own_titlebar: mac || insets.height > 0.0,
+        leading: if mac {
+            cx.titlebar_inset().max(insets.leading)
+        } else {
+            insets.leading
+        },
+        trailing: insets.trailing,
+        top: insets.top,
+        full_screen: cx.is_full_screen(),
+    }
+}
+
+fn option_as_alt(keys: OptionKeys) -> OptionAsAlt {
+    match keys {
+        OptionKeys::None => OptionAsAlt::None,
+        OptionKeys::Left => OptionAsAlt::Left,
+        OptionKeys::Right => OptionAsAlt::Right,
+        OptionKeys::Both => OptionAsAlt::Both,
+    }
+}
+
+/// A pane at its place in the window: its grid on the terminal's background, double rows over
+/// it, the cursor and what an input method composes when it has the keyboard, and a veil of
+/// the background when it hasn't (with other panes on screen).
+fn pane_view(s: &Term, p: &Pane, focused: bool, many: bool, alpha: f32) -> El {
+    let m = &p.metrics;
+    let id = p.id;
+    let [x, y, w, h] = p.rect;
+    let (cols, rows) = (p.size.0, p.screen.rows().len() as u16);
+    let mut pane = el().key(format!("pane-{id}"));
+    // Before the first layout the focused pane fills the area, so the first frame shows it.
+    pane = if w > 0.0 && h > 0.0 {
+        pane.absolute(x, y).size(w, h)
+    } else {
+        pane.absolute(0.0, 0.0).w_full().h_full()
+    };
+    let mut pane = pane
+        .clip_rounded(0.0)
+        .fill(color(p.screen.window_bg).alpha(
+            if many && p.screen.window_bg != s.tab().focused().screen.window_bg {
+                alpha
+            } else {
+                0.0
+            },
+        ))
+        .cursor(if p.pointer.hidden {
+            Cursor::Hidden
+        } else if p.hover.is_some() || p.links.link.is_some() {
+            Cursor::Pointer
+        } else {
+            p.pointer_shape.map_or(Cursor::Text, cursor)
+        })
+        .pointer_buttons([
+            PointerButton::Middle,
+            PointerButton::Secondary,
+            PointerButton::Back,
+            PointerButton::Forward,
+        ])
+        .on_drag(move |s: &mut Term, d: &mut Drag, tx: &mut Tx| {
+            s.on_pane(id, |s| mouse::on_drag(s, d, tx));
+        })
+        .on_wheel(move |s: &mut Term, ev, tx: &mut Tx| {
+            s.on_pane(id, |s| mouse::on_wheel(s, ev, tx))
+        })
+        .on_pointer_move_local(move |s: &mut Term, ev, tx: &mut Tx| {
+            s.on_pane(id, |s| mouse::on_move(s, ev, tx));
+        })
+        .on_hover_change(move |s: &mut Term, inside, tx: &mut Tx| {
+            s.on_pane(id, |s| mouse::on_leave(s, inside, tx));
+        });
+    let mut screen = grid(cols, m.cell_w, m.cell_h, p.screen.rows().to_vec())
+        .key("grid")
+        .label("Terminal")
+        .absolute(m.pad[0], m.pad[1])
+        .size(f32::from(cols) * m.cell_w, f32::from(rows) * m.cell_h);
+    if focused && let Some(c) = &p.screen.caret {
+        screen = screen.grid_caret(c.col, c.row);
+    }
+    let images = |layer| {
+        p.images
+            .elements(layer, m.pad, [m.cell_w, m.cell_h], s.scale)
+    };
+    pane = pane
+        .children(images(Layer::Under))
+        .child(screen)
+        .children(images(Layer::Over));
+    for d in p.screen.doubles() {
+        pane = pane.child(double_row(m, cols, d));
+    }
+    if let Some(c) = &p.screen.caret
+        && (!focused || s.blink_on || !s.focused)
+    {
+        pane = pane.child(caret(m, c, focused && s.focused));
+    }
+    if focused {
+        let [cx, cy] = match &p.screen.caret {
+            Some(c) => cell_origin(m, c),
+            None => {
+                let (col, row) = p.screen.input;
+                [
+                    m.pad[0] + f32::from(col) * m.cell_w,
+                    m.pad[1] + f32::from(row) * m.cell_h,
+                ]
+            }
+        };
+        if let Some(preedit) = &s.preedit {
+            pane = pane.child(composing(s, p, [cx, cy], preedit));
+        }
+        if s.focused {
+            pane = pane.child(
+                el().key("ime")
+                    .absolute(cx, cy)
+                    .size(m.cell_w, m.cell_h)
+                    .ime_cursor()
+                    .ime_purpose(ImePurpose::Terminal)
+                    .ime_option_as_alt_mode(option_as_alt(s.config.keyboard.option_as_alt)),
+            );
+        }
+    }
+    if !p.badge.is_empty() {
+        let style = TextStyle {
+            size: 22.0,
+            line_height: 27.0,
+            weight: 600.0,
+            ..s.metrics.ui
+        };
+        pane = pane.child(
+            text(&p.badge)
+                .key("pane-badge")
+                .font(style)
+                .color(color(s.theme().foreground).alpha(0.22))
+                .pin(None, Some(m.pad[1]), Some(m.pad[0]), None)
+                .max_w((w * 0.5).max(0.0))
+                .truncate(),
+        );
+    }
+    if let Some(bar) = crate::scrollbar::scrollbar(s, p) {
+        pane = pane.child(bar);
+    }
+    pane
+}
+
+/// A divider between two panes: a hairline in the theme's text colour, and a wider band
+/// around it that moves it when dragged.
+fn divider(s: &Term, d: &Divider) -> El {
+    let line = color(s.theme().foreground).alpha(0.14);
+    let [x, y, w, h] = d.rect;
+    let (split, axis, span) = (d.split, d.axis, d.span);
+    let (gx, gy, gw, gh, cursor) = match axis {
+        Axis::Row => (x - (GRAB - DIVIDER) / 2.0, y, GRAB, h, Cursor::ResizeColumn),
+        Axis::Column => (x, y - (GRAB - DIVIDER) / 2.0, w, GRAB, Cursor::ResizeRow),
+    };
+    el().key(format!("divider-{split}"))
+        .absolute(gx, gy)
+        .size(gw, gh)
+        .cursor(cursor)
+        .on_drag(move |s: &mut Term, drag: &mut Drag, tx: &mut Tx| {
+            tx.instant();
+            let travel = match axis {
+                Axis::Row => drag.dx,
+                Axis::Column => drag.dy,
+            };
+            match drag.phase {
+                Phase::Down => {
+                    drag.data = s.tab_mut().root.ratio_mut(split).map_or(0.5, |r| *r);
+                }
+                Phase::Move | Phase::Up => {
+                    let ratio = drag.data + travel / (span.1 - DIVIDER).max(1.0);
+                    s.set_ratio(split, clamp_ratio(ratio, span.1));
+                }
+            }
+        })
+        .child(el().absolute(x - gx, y - gy).size(w, h).fill(line))
+}
+
+fn cell_origin(m: &Metrics, c: &Caret) -> [f32; 2] {
+    let k = if c.double { 2.0 } else { 1.0 };
+    [
+        m.pad[0] + f32::from(c.col) * m.cell_w * k,
+        m.pad[1] + f32::from(c.row) * m.cell_h,
+    ]
+}
+
+/// The cursor: a filled block with the glyph under it in the cell's background colour, a hollow
+/// block where the keyboard isn't, or a bar or underline.
+fn caret(m: &Metrics, c: &Caret, keyboard: bool) -> El {
+    let [x, y] = cell_origin(m, c);
+    let w = m.cell_w * if c.wide { 2.0 } else { 1.0 } * if c.double { 2.0 } else { 1.0 };
+    let ink = color(c.color);
+    let thin = (m.cell_w / 8.0).round().max(1.0);
+    let caret = el().key("caret").absolute(x, y);
+    match (c.shape, keyboard) {
+        (CursorShape::Block, true) => {
+            let mut block = caret.size(w, m.cell_h).fill(ink);
+            if let Some(g) = &c.glyph {
+                let style = TextStyle {
+                    weight: if g.bold { 700.0 } else { m.style.weight },
+                    italic: g.italic,
+                    ..m.style
+                };
+                block = block.child(text(g.text.as_str()).font(style).color(color(c.text_color)));
+            }
+            block
+        }
+        (CursorShape::Block, false) => caret.size(w, m.cell_h).border(thin, ink),
+        (CursorShape::Bar, _) if c.rtl => caret
+            .absolute(x + w - thin, y)
+            .size(thin, m.cell_h)
+            .fill(ink),
+        (CursorShape::Bar, _) => caret.size(thin, m.cell_h).fill(ink),
+        (CursorShape::Underline, _) => caret
+            .absolute(x, y + m.cell_h - 2.0 * thin)
+            .size(w, 2.0 * thin)
+            .fill(ink),
+    }
+}
+
+/// Input-method composition at the cursor, underlined, over the cells it covers.
+fn composing(s: &Term, p: &Pane, [x, y]: [f32; 2], preedit: &str) -> El {
+    let fg = color(s.theme().foreground);
+    el().key("preedit")
+        .absolute(x, y)
+        .h(p.metrics.cell_h)
+        .fill(color(p.screen.window_bg))
+        .child(
+            rich(
+                preedit,
+                vec![Span::new(0, preedit.len()).color(fg).underline(fg)],
+            )
+            .font(p.metrics.style),
+        )
+}
+
+/// A notice at the bottom of the window over the panes, for a problem with the config file
+/// (with a red dot) or what a setting asked to hear ("Copied"): one line on the theme's raised
+/// surface with a soft shadow and no border, cut to the window's width. Programs' notifications
+/// never show here; they mark their tab.
+fn notice_box(s: &Term, notice: &Notice) -> El {
+    let m = &s.metrics;
+    let theme = s.theme();
+    let style = TextStyle {
+        size: 13.0,
+        line_height: 18.0,
+        ..m.ui
+    };
+    let mut line = row().key("notice").gap(8.0).center_y().min_w(0.0);
+    if notice.alert {
+        line = line.child(
+            el().size(6.0, 6.0)
+                .radius(3.0)
+                .fill(color(theme.palette[1])),
+        );
+    }
+    line = line.child(
+        text(notice.text.as_str())
+            .font(style)
+            .color(color(theme.foreground))
+            .truncate()
+            .min_w(0.0),
+    );
+    col()
+        .key("notice-layer")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .px(m.pad[0])
+        .pb(m.pad[1] + 4.0)
+        .items_center()
+        .child(spacer())
+        .child(
+            line.px(12.0)
+                .py(8.0)
+                .radius(12.0)
+                .fill(color(crate::colors::mix(
+                    theme.background,
+                    theme.foreground,
+                    0.06,
+                )))
+                .shadow(6.0, 20.0, rune::Color::BLACK.alpha(0.28)),
+        )
+}
+
+/// A double-width or double-height row over the blank row the grid leaves for it: the row's
+/// grid scaled 2x across (and for DECDHL 2x down, showing its top or bottom half), clipped to
+/// the row.
+fn double_row(m: &Metrics, cols: u16, d: &Double) -> El {
+    let w = f32::from(cols) * m.cell_w;
+    let (sy, dy) = match d.size {
+        LineSize::DoubleHeightTop => (2.0, 0.0),
+        LineSize::DoubleHeightBottom => (2.0, -m.cell_h),
+        _ => (1.0, 0.0),
+    };
+    let row = grid(cols, m.cell_w, m.cell_h, vec![d.grid.clone()])
+        .absolute(0.0, dy)
+        .size(w, m.cell_h)
+        .origin(0.0, 0.0)
+        .scale_xy(2.0, sy);
+    el().key(format!("double-{}", d.row))
+        .absolute(m.pad[0], m.pad[1] + f32::from(d.row) * m.cell_h)
+        .size(w, m.cell_h)
+        .clip_rounded(0.0)
+        .child(row)
+}
+
+/// The cursor for a pointer shape a program asked for (OSC 22).
+fn cursor(shape: PointerShape) -> Cursor {
+    use PointerShape as P;
+    match shape {
+        P::Alias => Cursor::Alias,
+        P::Cell => Cursor::Cell,
+        P::Copy => Cursor::Copy,
+        P::Crosshair => Cursor::Crosshair,
+        P::Default => Cursor::Default,
+        P::EResize => Cursor::ResizeE,
+        P::WResize => Cursor::ResizeW,
+        P::NResize => Cursor::ResizeN,
+        P::SResize => Cursor::ResizeS,
+        P::EwResize => Cursor::ResizeEw,
+        P::NsResize => Cursor::ResizeNs,
+        P::NeResize | P::SwResize | P::NeswResize => Cursor::ResizeNesw,
+        P::NwResize | P::SeResize | P::NwseResize => Cursor::ResizeNwse,
+        P::Grab => Cursor::Grab,
+        P::Grabbing => Cursor::Grabbing,
+        P::Help => Cursor::Help,
+        P::Move => Cursor::Move,
+        P::NoDrop | P::NotAllowed => Cursor::NotAllowed,
+        P::Pointer => Cursor::Pointer,
+        P::Progress => Cursor::Progress,
+        P::Text | P::VerticalText => Cursor::Text,
+        P::Wait => Cursor::Wait,
+        P::ZoomIn => Cursor::ZoomIn,
+        P::ZoomOut => Cursor::ZoomOut,
+    }
+}

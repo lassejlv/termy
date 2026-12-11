@@ -1,0 +1,17 @@
+# Termy's terminfo entry. Opt-in: Termy sets TERM=xterm-256color unless the config says
+# `[shell] term = "termy"`, because hosts reached over ssh rarely have this entry and programs
+# there would fall back to a dumb terminal. Compile with `tic -x -o ~/.terminfo termy.terminfo`
+# (the packages install it system-wide). Capabilities beyond xterm-256color are the ones Termy
+# implements: truecolor, styled and colored underlines, cursor shapes, synchronized output,
+# bracketed paste, focus reports, OSC 52 and the window title.
+xterm-termy|termy|Termy terminal emulator,
+	am, bce, ccc, hs, km, mc5i, mir, msgr, npc, xenl, AX, Su, Tc, XT,
+	colors#0x100, cols#80, it#8, lines#24, pairs#0x7fff,
+	BD=\E[?2004l, BE=\E[?2004h, PE=\E[201~, PS=\E[200~,
+	Ms=\E]52;%p1%s;%p2%s\007, Se=\E[2 q, Ss=\E[%p1%d q,
+	Setulc=\E[58:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%d%;m,
+	Smulx=\E[4:%p1%dm, Sync=\E[?2026%?%p1%{1}%-%tl%eh%;,
+	fd=\E[?1004l, fe=\E[?1004h, kxIN=\E[I, kxOUT=\E[O,
+	dsl=\E]2;\007, fsl=^G, tsl=\E]2;,
+	setrgbb=\E[48:2:%p1%d:%p2%d:%p3%dm, setrgbf=\E[38:2:%p1%d:%p2%d:%p3%dm,
+	use=xterm-256color,
