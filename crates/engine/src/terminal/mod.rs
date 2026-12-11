@@ -21,6 +21,7 @@ mod lines;
 mod links;
 mod memo;
 mod modes;
+mod notify;
 mod osc;
 mod palette;
 mod pointer;
@@ -37,6 +38,7 @@ pub use clipboard::{ClipboardPolicy, ClipboardRead};
 pub use cursor::{CursorShape, CursorState};
 pub use damage::{Damage, Scroll};
 pub use event::Event;
+pub use notify::{DesktopNotification, Occasion, Urgency};
 pub use osc::{Hyperlink, encode_clipboard_reply};
 pub use palette::{Palette, Rgb};
 pub use pointer::PointerShape;
@@ -201,6 +203,8 @@ pub struct Terminal {
     status: ProgramStatus,
     /// OSC 9;4.
     progress: Progress,
+    /// OSC 99 notifications being assembled from chunks.
+    notifications: notify::Pending,
     /// XTPUSHCOLORS / XTPOPCOLORS.
     color_stack: colors::ColorStack,
     /// The scheme the embedder set; `None` derives it from the background.
@@ -265,6 +269,7 @@ impl Terminal {
             pointer_shapes: Default::default(),
             color_scheme: None,
             color_stack: Default::default(),
+            notifications: Default::default(),
             damage: Damage::new(rows),
             display_offset: 0,
             double_rows: false,

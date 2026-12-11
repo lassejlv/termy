@@ -32,6 +32,9 @@ pub const TERMY_EVENT_CLIPBOARD_READ_REQUEST: TermyEventKind = 8;
 pub const TERMY_EVENT_PROGRAM_STATUS: TermyEventKind = 9;
 pub const TERMY_EVENT_PROGRESS: TermyEventKind = 10;
 pub const TERMY_EVENT_POINTER_SHAPE: TermyEventKind = 11;
+pub const TERMY_EVENT_DESKTOP_NOTIFICATION: TermyEventKind = 12;
+pub const TERMY_EVENT_CLOSE_NOTIFICATION: TermyEventKind = 13;
+pub const TERMY_EVENT_NOTIFICATIONS_ALIVE: TermyEventKind = 14;
 
 pub type TermyClipboardRead = u32;
 pub const TERMY_CLIPBOARD_READ_ALLOW: TermyClipboardRead = 0;
@@ -88,7 +91,9 @@ pub struct TermyTerminal {
     /// Events drained from the engine, not yet handed out.
     events: VecDeque<Event>,
     /// The event last handed out; `termy_event_t` borrows its payload.
-    event: Option<Event>,
+    pub(crate) event: Option<Event>,
+    /// The lists of a desktop notification event, joined for C.
+    pub(crate) joined: Option<crate::notify::Joined>,
     /// Replies taken from the engine and not yet read.
     output: Vec<u8>,
 }
@@ -116,6 +121,7 @@ impl TermyTerminal {
             backing,
             events: VecDeque::new(),
             event: None,
+            joined: None,
             output: Vec::new(),
         }
     }
@@ -393,6 +399,10 @@ pub unsafe extern "C" fn termy_terminal_next_event(
             },
             event => event,
         });
+        t.joined = match &t.event {
+            Some(Event::DesktopNotification(n)) => Some(crate::notify::Joined::of(n)),
+            _ => None,
+        };
         let mut size = (0, 0);
         let ev = match t.event.as_ref()? {
             Event::Title(s) => (TERMY_EVENT_TITLE, 0, s.as_bytes()),
@@ -417,6 +427,13 @@ pub unsafe extern "C" fn termy_terminal_next_event(
                 0,
                 shape.map_or(&[][..], |s| s.name().as_bytes()),
             ),
+            Event::DesktopNotification(n) => {
+                (TERMY_EVENT_DESKTOP_NOTIFICATION, 0, n.title.as_bytes())
+            }
+            Event::CloseNotification { id } => (TERMY_EVENT_CLOSE_NOTIFICATION, 0, id.as_bytes()),
+            Event::NotificationsAliveQuery { id } => {
+                (TERMY_EVENT_NOTIFICATIONS_ALIVE, 0, id.as_bytes())
+            }
         };
         let event = TermyEvent {
             kind: ev.0,

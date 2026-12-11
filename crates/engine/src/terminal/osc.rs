@@ -103,6 +103,7 @@ impl Terminal {
             21 => self.osc_kitty_colors(rest, st),
             22 => self.osc_pointer_shape(rest, st),
             52 => self.osc_clipboard(rest),
+            99 => self.osc_kitty_notification(rest, st),
             104 => self.osc_reset_palette(rest),
             105 => self.osc_reset_special(rest),
             110..=119 => self.osc_reset_dynamic(command),

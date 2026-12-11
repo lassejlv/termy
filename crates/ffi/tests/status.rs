@@ -134,3 +134,81 @@ fn pointer_shape_and_its_event() {
         termy_terminal_free(t);
     }
 }
+
+fn s(v: TermyStr) -> Option<String> {
+    text(v.ptr, v.len)
+}
+
+#[test]
+fn desktop_notifications() {
+    let t = termy_terminal_new(20, 3, 100);
+    unsafe {
+        feed(t, b"\x1b]99;i=n:d=0:u=2:t=ZW1haWw=:t=aW0=;Mail\x1b\\");
+        feed(t, b"\x1b]99;i=n:p=buttons;Open\xe2\x80\xa8Later\x1b\\");
+        let mut ev = std::mem::zeroed::<TermyEvent>();
+        let mut n = std::mem::zeroed::<TermyDesktopNotification>();
+        assert_eq!(
+            termy_terminal_event_notification(t, &mut n),
+            TERMY_ERR_NOT_FOUND
+        );
+        assert!(termy_terminal_next_event(t, &mut ev));
+        assert_eq!(ev.kind, TERMY_EVENT_DESKTOP_NOTIFICATION);
+        assert_eq!(std::slice::from_raw_parts(ev.data, ev.len), b"Mail");
+        assert_eq!(termy_terminal_event_notification(t, &mut n), TERMY_OK);
+        assert_eq!(s(n.id).as_deref(), Some("n"));
+        assert_eq!(s(n.types).as_deref(), Some("email\nim"));
+        assert_eq!(s(n.buttons).as_deref(), Some("Open\nLater"));
+        assert_eq!((s(n.app_name), s(n.body).as_deref()), (None, Some("")));
+        assert_eq!(
+            (n.urgency, n.occasion, n.expires_ms),
+            (TERMY_URGENCY_CRITICAL, TERMY_OCCASION_ALWAYS, -1)
+        );
+        assert!(n.focus && !n.report);
+
+        feed(t, b"\x1b]99;i=n:p=close;\x1b\\\x1b]99;i=q:p=alive;\x1b\\");
+        assert!(termy_terminal_next_event(t, &mut ev));
+        assert_eq!(
+            (ev.kind, std::slice::from_raw_parts(ev.data, ev.len)),
+            (TERMY_EVENT_CLOSE_NOTIFICATION, &b"n"[..])
+        );
+        assert_eq!(
+            termy_terminal_event_notification(t, &mut n),
+            TERMY_ERR_NOT_FOUND
+        );
+        assert!(termy_terminal_next_event(t, &mut ev));
+        assert_eq!(ev.kind, TERMY_EVENT_NOTIFICATIONS_ALIVE);
+        let alive = "n,m";
+        assert_eq!(
+            termy_terminal_answer_notifications_alive(
+                t,
+                c"q".as_ptr(),
+                1,
+                alive.as_ptr().cast(),
+                alive.len()
+            ),
+            TERMY_OK
+        );
+        assert_eq!(
+            termy_terminal_notification_activated(t, c"n".as_ptr(), 1, 2),
+            TERMY_OK
+        );
+        assert_eq!(
+            termy_terminal_notification_closed(t, c"n".as_ptr(), 1, false),
+            TERMY_OK
+        );
+        let (mut buf, mut len) = ([0u8; 128], 0);
+        assert_eq!(
+            termy_terminal_read_output(t, buf.as_mut_ptr(), buf.len(), &mut len),
+            TERMY_OK
+        );
+        assert_eq!(
+            std::str::from_utf8(&buf[..len]).unwrap(),
+            "\x1b]99;i=q:p=alive;n,m\x1b\\\x1b]99;i=n;2\x1b\\\x1b]99;i=n:p=close;\x1b\\"
+        );
+        assert_eq!(
+            termy_terminal_notification_activated(std::ptr::null_mut(), c"n".as_ptr(), 1, -1),
+            TERMY_ERR_NULL
+        );
+        termy_terminal_free(t);
+    }
+}

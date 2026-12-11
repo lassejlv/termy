@@ -36,6 +36,12 @@ pub enum Event {
     /// OSC 22 changed the pointer shape for the active screen (`None`: the embedder's
     /// choice); also on a screen switch that changes it.
     PointerShape(Option<super::PointerShape>),
+    /// OSC 99: a kitty desktop notification, complete (all its chunks arrived).
+    DesktopNotification(Box<super::DesktopNotification>),
+    /// OSC 99 `p=close`: close notification `id` if it is still showing.
+    CloseNotification { id: String },
+    /// OSC 99 `p=alive`: answer with `Terminal::answer_notifications_alive(id, ...)`.
+    NotificationsAliveQuery { id: String },
 }
 
 impl Event {
@@ -51,6 +57,9 @@ impl Event {
             Event::ProgramStatus => Some(4),
             Event::Progress(_) => Some(5),
             Event::PointerShape(_) => Some(6),
+            Event::DesktopNotification(_)
+            | Event::CloseNotification { .. }
+            | Event::NotificationsAliveQuery { .. } => None,
             Event::ClipboardStore { selection, .. } => Some(256 + *selection as usize),
             Event::ClipboardLoad { selection } => Some(512 + *selection as usize),
             Event::ClipboardReadRequest { .. } => Some(4),
@@ -63,6 +72,8 @@ impl Event {
             Event::Title(s) | Event::Cwd(s) => s.len(),
             Event::ClipboardStore { data, .. } => data.len(),
             Event::Notification { title, body } => title.len() + body.len(),
+            Event::DesktopNotification(n) => n.title.len() + n.body.len(),
+            Event::CloseNotification { id } | Event::NotificationsAliveQuery { id } => id.len(),
             Event::Bell
             | Event::ClipboardLoad { .. }
             | Event::ClipboardReadRequest { .. }

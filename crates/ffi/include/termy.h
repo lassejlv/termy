@@ -293,6 +293,11 @@ typedef uint32_t termy_event_kind_t;
 #define TERMY_EVENT_PROGRAM_STATUS 9  /* OSC 7501 changed the program status records */
 #define TERMY_EVENT_PROGRESS 10       /* OSC 9;4 changed the progress (termy_terminal_progress) */
 #define TERMY_EVENT_POINTER_SHAPE 11  /* OSC 22: data is the CSS cursor name, len 0 for your default */
+#define TERMY_EVENT_DESKTOP_NOTIFICATION 12 /* OSC 99: data is the title; details from
+                                               termy_terminal_event_notification */
+#define TERMY_EVENT_CLOSE_NOTIFICATION 13   /* OSC 99 p=close: data is the notification id */
+#define TERMY_EVENT_NOTIFICATIONS_ALIVE 14  /* OSC 99 p=alive: data is the query id; answer with
+                                               termy_terminal_answer_notifications_alive */
 
 typedef struct termy_event_t {
   termy_event_kind_t kind;
@@ -342,6 +347,67 @@ termy_result_t termy_terminal_scroll_display(termy_terminal_t *terminal, int32_t
 size_t termy_terminal_display_offset(const termy_terminal_t *terminal);
 /* Lines of history above the screen. */
 size_t termy_terminal_history_len(const termy_terminal_t *terminal);
+
+/* ------------------------------------------------------------------------------------------
+ * Desktop notifications (OSC 99)
+ *
+ * kitty's protocol (https://sw.kovidgoyal.net/kitty/desktop-notifications/). The engine
+ * assembles chunks and checks the text; showing the notification, honoring occasion,
+ * urgency, expiry, sound and buttons, and rate limiting are yours. All text is the
+ * program's: show it as plain text and say which terminal it came from.
+ * ---------------------------------------------------------------------------------------- */
+
+typedef uint32_t termy_urgency_t;
+#define TERMY_URGENCY_LOW 0
+#define TERMY_URGENCY_NORMAL 1
+#define TERMY_URGENCY_CRITICAL 2
+
+typedef uint32_t termy_occasion_t;
+#define TERMY_OCCASION_ALWAYS 0
+#define TERMY_OCCASION_UNFOCUSED 1 /* only while the window lacks keyboard focus */
+#define TERMY_OCCASION_INVISIBLE 2 /* only while the window is not visible */
+
+/* UTF-8 text, not NUL-terminated; ptr is NULL (len 0) when absent. */
+typedef struct termy_str_t {
+  const char *ptr;
+  size_t len;
+} termy_str_t;
+
+/* Borrowed until the next termy_terminal_next_event call. */
+typedef struct termy_desktop_notification_t {
+  termy_str_t id;         /* replaces an earlier notification with the same id; absent: none */
+  termy_str_t title;      /* never empty */
+  termy_str_t body;
+  termy_str_t app_name;   /* for filtering and finding an icon */
+  termy_str_t types;      /* notification types, one per line */
+  termy_str_t icon_names; /* icon names to try in order, one per line */
+  termy_str_t icon_id;    /* icon cache key; icon data itself is not received */
+  termy_str_t buttons;    /* button labels, one per line */
+  termy_str_t sound;      /* absent: "system"; "silent": none */
+  termy_urgency_t urgency;
+  termy_occasion_t occasion;
+  int64_t expires_ms;     /* -1: the system's policy, 0: never */
+  bool focus;             /* focus the terminal when activated */
+  bool report;            /* call termy_terminal_notification_activated when activated */
+  bool report_close;      /* call termy_terminal_notification_closed when closed */
+} termy_desktop_notification_t;
+
+/* The details of the current TERMY_EVENT_DESKTOP_NOTIFICATION; TERMY_ERR_NOT_FOUND when the
+ * last event polled is another kind. */
+termy_result_t termy_terminal_event_notification(const termy_terminal_t *terminal,
+                                                 termy_desktop_notification_t *out);
+/* The user activated notification id: as a whole (button -1) or button 1, 2, ... Queues the
+ * report for the program (read_output, or sent by a session). */
+termy_result_t termy_terminal_notification_activated(termy_terminal_t *terminal, const char *id,
+                                                     size_t id_len, int32_t button);
+/* Notification id was closed; untracked when the platform can't tell (macOS). */
+termy_result_t termy_terminal_notification_closed(termy_terminal_t *terminal, const char *id,
+                                                  size_t id_len, bool untracked);
+/* Answers TERMY_EVENT_NOTIFICATIONS_ALIVE: alive is a comma-separated list of the ids still
+ * showing. Ids are reduced to [A-Za-z0-9_+.-] before they are sent. */
+termy_result_t termy_terminal_answer_notifications_alive(termy_terminal_t *terminal,
+                                                         const char *query_id, size_t query_id_len,
+                                                         const char *alive, size_t alive_len);
 
 /* ------------------------------------------------------------------------------------------
  * Pointer shape (OSC 22)

@@ -5,6 +5,7 @@
 mod abi;
 mod config;
 mod input;
+mod notify;
 mod palette;
 mod render;
 mod selection;
@@ -17,6 +18,7 @@ use std::ffi::c_char;
 pub use abi::*;
 pub use config::*;
 pub use input::*;
+pub use notify::*;
 pub use palette::*;
 pub use render::*;
 pub use selection::*;
