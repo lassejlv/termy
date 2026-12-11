@@ -126,7 +126,9 @@ impl Terminal {
         let (cols, rows) = (self.cols(), self.rows());
         self.cursor.x = col.clamp(1, cols) - 1;
         self.cursor.y = row.clamp(1, rows) - 1;
-        self.cursor.pending_wrap = sflag & 8 != 0 && self.cursor.x == cols - 1;
+        self.fit_cursor();
+        let end = self.line_end(self.cursor.y);
+        self.cursor.pending_wrap = sflag & 8 != 0 && self.cursor.x == end;
     }
 
     /// DECST8C `CSI ? 5 W`: tab stops every eight columns.

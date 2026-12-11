@@ -122,7 +122,8 @@ impl Terminal {
             0
         };
         if self.modes.autowrap && (self.modes.reverse_wrap || self.modes.reverse_wrap_extended) {
-            return self.reverse_wrap_back(n.max(1), left);
+            self.reverse_wrap_back(n.max(1), left);
+            return self.fit_cursor();
         }
         self.cursor.x = self.cursor.x.saturating_sub(n).max(left);
         self.cursor.pending_wrap = false;

@@ -226,3 +226,14 @@ fn title_stack_position() {
     t.feed(b"\x1b[#S\x1b[22t\x1b[22t\x1b[#S");
     assert_eq!(reply(&mut t), "\x1b[0;16#S\x1b[2;16#S");
 }
+
+#[test]
+fn cursor_moves_stay_inside_double_width_rows() {
+    let mut t = term(10, 3);
+    t.feed(b"\x1b#6\x1b[2;1H\x1b[?1045h\x08");
+    assert_eq!(pos(&t), (4, 0), "reverse wrap onto a double row");
+    t.feed(b"\x1b[1;5H\x1b9");
+    assert_eq!(pos(&t), (4, 0), "DECFI at the end of a double row");
+    t.feed(b"\x1bP1$t1;9;1;@;@;@;0;0;@;BBBB\x1b\\");
+    assert_eq!(pos(&t), (4, 0), "DECRSPS onto a double row");
+}

@@ -285,7 +285,7 @@ impl Terminal {
         self.cursor.pending_wrap = false;
         if self.cursor.x == self.margins.right {
             self.shift_columns(self.margins.left, 1, false);
-        } else if self.cursor.x + 1 < self.cols() {
+        } else if self.cursor.x < self.line_end(self.cursor.y) {
             self.cursor.x += 1;
         }
     }
