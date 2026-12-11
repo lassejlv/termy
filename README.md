@@ -49,7 +49,7 @@ PS0='\e]133;C\a'
 PROMPT_COMMAND='s=$?; printf "\e]133;D;%s\a\e]7;file://%s%s\e\\" "$s" "$HOSTNAME" "$PWD"'
 ```
 
-OSC 9 and OSC 777 notifications show along the bottom of the window and ask for attention when it isn't focused.
+OSC 9 and OSC 777 notifications show along the bottom of the window and ask for attention when it isn't focused. A program may resize the window (DECCOLM 80/132, XTWINOPS 8) only after turning on DEC mode 40, and only when the new window fits on the display; otherwise the request is undone.
 
 Building on Linux needs `libxkbcommon-dev` and `libwayland-dev`; drawing needs a Vulkan driver (`mesa-vulkan-drivers` for a software one).
 
