@@ -41,6 +41,9 @@ mod view;
 use termy_engine::ConfigWarning;
 
 fn main() {
+    trace::started();
+    // The Wayland app_id and X11 WM_CLASS, named like assets/linux/<id>.desktop.
+    rune::set_app_id("com.lassevestergaard.termy");
     rune::prewarm_gpu();
     let (config, warnings) = termy_engine::Config::load();
     let path = termy_engine::Config::default_path();

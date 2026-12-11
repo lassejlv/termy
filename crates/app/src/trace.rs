@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 use rune::App;
@@ -36,6 +36,25 @@ pub struct Trace {
     /// The key whose answer the frame being drawn shows.
     echo: Option<Instant>,
     latency: Vec<Duration>,
+}
+
+/// When `main` began, for `TERMY_STARTUP`.
+static START: OnceLock<Instant> = OnceLock::new();
+
+/// Marks the start of `main`.
+pub fn started() {
+    START.get_or_init(Instant::now);
+}
+
+/// With `TERMY_STARTUP` set, reports the first frame on stderr: how long after `main` began it
+/// was presented. Startup benchmarks (`scripts/startup-bench.sh`) wait for this line.
+pub fn first_frame() {
+    if std::env::var_os("TERMY_STARTUP").is_some()
+        && let Some(start) = START.get()
+    {
+        let ms = start.elapsed().as_secs_f64() * 1e3;
+        eprintln!("termy: first frame {ms:.1} ms after main");
+    }
 }
 
 /// A trace for a new window, when `TERMY_TRACE` asks for one.

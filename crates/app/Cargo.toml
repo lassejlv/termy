@@ -10,17 +10,18 @@ publish.workspace = true
 termy-engine.workspace = true
 # Rune is pre-release: one commit for the crate and the workspace's [patch.crates-io] table. It is
 # lassejlv/rune, a fork of anomalyco/rune `dev` at d49e7d6 (2026-12-11) plus the grid fast path
-# (tracked rows included), to be upstreamed. Defaults minus spellcheck, PDF preview, web video, macOS media and the web-only
-# JSPI runner, none of which a terminal uses.
+# (tracked rows included), to be upstreamed. Of Rune's default features termy keeps accessibility,
+# dbus (the light/dark portal), metal-backend (macOS), svg (the Lunicons in the tab and find bars)
+# and x11. Off, because a terminal window has no use for them: spellcheck, PDF preview, web video,
+# macOS media, the web-only JSPI runner; embedded-fonts (Inter, which nothing draws: the grid and
+# chrome use the configured fonts and the window registers Symbols Nerd Font itself); png (no
+# raster images, and native builds link the codecs anyway); wayland-csd-frame/-title (termy draws
+# its own titlebar, so Adwaita's client-side frame would never show).
 rune = { git = "https://github.com/lassejlv/rune", rev = "bf99c25b2b156a0aa2a962c93df4c55b87aa6714", default-features = false, features = [
     "accessibility",
     "dbus",
-    "embedded-fonts",
     "metal-backend",
-    "png",
     "svg",
-    "wayland-csd-frame",
-    "wayland-csd-title",
     "x11",
 ] }
 

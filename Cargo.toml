@@ -27,13 +27,13 @@ large_types_passed_by_value = "warn"
 # [patch] doesn't reach this workspace, so the table is repeated here at the rev crates/app pins.
 # That rev is lassejlv/rune, a fork of anomalyco/rune at d49e7d6 plus the grid fast path (fixed-pitch
 # ASCII rows laid out by table, tracked rows too), to be upstreamed; Rune's patch table at d49e7d6
-# is unchanged.
+# is unchanged. Rune's sctk-adwaita patch is left out: termy builds without Wayland client-side
+# decorations (crates/app/Cargo.toml), so that crate isn't in the graph.
 # Regenerate with build-rune-apps' `scripts/check_rune_patches.py --print-table <rev>`.
 [patch.crates-io]
 wgpu-hal = { git = "https://github.com/lassejlv/rune", rev = "bf99c25b2b156a0aa2a962c93df4c55b87aa6714" }
 naga = { git = "https://github.com/lassejlv/rune", rev = "bf99c25b2b156a0aa2a962c93df4c55b87aa6714" }
 winit = { git = "https://github.com/lassejlv/rune", rev = "bf99c25b2b156a0aa2a962c93df4c55b87aa6714" }
-sctk-adwaita = { git = "https://github.com/lassejlv/rune", rev = "bf99c25b2b156a0aa2a962c93df4c55b87aa6714" }
 parley_engine = { git = "https://github.com/lassejlv/rune", rev = "bf99c25b2b156a0aa2a962c93df4c55b87aa6714" }
 
 [profile.dev]
@@ -48,6 +48,15 @@ lto = "thin"
 codegen-units = 16
 incremental = true
 panic = "abort"
+
+# What packages ship (scripts/package-*.sh): whole-program optimization and no symbols. Slower to
+# build than `release`, which stays quick for day-to-day work.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+incremental = false
+strip = true
 
 [profile.bench]
 inherits = "release"

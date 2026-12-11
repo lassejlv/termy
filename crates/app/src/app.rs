@@ -151,6 +151,7 @@ pub fn app(config: Config, cwd: Option<PathBuf>, notice: Option<Notice>) -> App<
         .color_scheme(scheme)
         .on_close_request(on_close_request)
         .on_ready(move |window: &WindowHandle| {
+            crate::trace::first_frame();
             let window = window.clone();
             let watcher = handle.clone();
             handle.update(move |s: &mut Term, _| {
