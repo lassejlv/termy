@@ -478,7 +478,7 @@ Sizes (release, x86_64 Linux): `libtermy.so` 913 KB (717 KB stripped, 62 exporte
 
 ## `termy` app
 
-Rune desktop app: windows of one terminal surface each. Core `rune` with hand-built UI (no rune-kit): the app is a terminal surface, not a forms UI. Its only dependencies are `termy-engine` and `rune`, pinned to one commit of `lassejlv/rune`: a fork of Rune `dev` at d49e7d6 plus the grid fast path below, to be upstreamed (`crates/app/Cargo.toml`; Rune's `[patch.crates-io]` table is repeated at the workspace root, as Rune requires, at the same fork commit) with spellcheck, PDF preview, web video, macOS media and the web JSPI runner turned off. One asset ships in the binary: Symbols Nerd Font Mono 3.5.1 (`crates/app/assets/`, MIT with the icon sets' own licences, 2.6 MB), registered as the window's font in place of Rune's Inter and named only by icon cells after the configured family, because icon TUIs (lazygit, starship, nvim trees) otherwise draw tofu on any system without a Nerd Font, as kitty, Ghostty and WezTerm avoid the same way; `font.builtin_symbols = false` leaves it out.
+Rune desktop app: windows of one terminal surface each. Core `rune` with hand-built UI (no rune-kit): the app is a terminal surface, not a forms UI. Its only dependencies are `termy-engine` and `rune`, pinned to one commit of `lassejlv/rune`: a fork of Rune `dev` at d49e7d6 plus the grid fast path below, to be upstreamed (`crates/app/Cargo.toml`; Rune's `[patch.crates-io]` table is repeated at the workspace root, as Rune requires, at the same fork commit) with only `accessibility`, `dbus`, `metal-backend`, `svg` (the tab and find bar icons) and `x11` of its features: spellcheck, PDF preview, web video, macOS media, the web JSPI runner, embedded Inter, PNG images and Wayland client-side decorations are off (the window draws its own titlebar and neither grid nor chrome uses Inter), and every scene renders pixel-identically without them. `rune::set_app_id("com.lassevestergaard.termy")`, first in `main`, makes the Wayland `app_id` and X11 `WM_CLASS` the bundle id, which names the desktop entry (`crates/app/assets/linux/com.lassevestergaard.termy.desktop`). One asset ships in the binary: Symbols Nerd Font Mono 3.5.1 (`crates/app/assets/`, MIT with the icon sets' own licences, 2.6 MB), registered as the window's font in place of Rune's Inter and named only by icon cells after the configured family, because icon TUIs (lazygit, starship, nvim trees) otherwise draw tofu on any system without a Nerd Font, as kitty, Ghostty and WezTerm avoid the same way; `font.builtin_symbols = false` leaves it out.
 
 | Module | Owns |
 | --- | --- |
@@ -499,7 +499,7 @@ Rune desktop app: windows of one terminal surface each. Core `rune` with hand-bu
 | `clipboard` | OSC 52 reads: answering at once under `read = "allow"`, the question under `"ask"`, the answer to the pane that asked |
 | `editor` | `open_config`: writing the example config when the file is missing, handing it to the system's text editor, or an editor in a new tab |
 | `search` | the search bar: query, current match and count, visible matches for highlighting |
-| `trace` | `TERMY_TRACE`: frame CPU, update gaps and key-to-frame latency of a live window |
+| `trace` | `TERMY_TRACE`: frame CPU, update gaps and key-to-frame latency of a live window; `TERMY_STARTUP`: the first frame's time after `main`, on stderr |
 | `backend` | `Backend`: `Pending`, `Live(Session)`, or `Local` (a `Terminal` with no child: scenes, tests, the spawn-error message) |
 | `screen` | `Screen`: terminal rows → `rune::GridRow`s, damage, content hashing and row reuse, double-width/height rows; `screen/row.rs` builds one row (spans, fills, pinned cells, decorations, box drawing) |
 | `caret` | the cursor as drawn: cell, shape, colors, the glyph under a block |
@@ -545,3 +545,21 @@ Rune desktop app: windows of one terminal surface each. Core `rune` with hand-bu
 **Live measurements.** `TERMY_TRACE=FILE` appends, when the shell exits, the window's frame count, frame CPU (poll to the end of the draw) p50/p95/max, the longest wait between frames showing new output, and key-to-frame latency. Under Xvfb with lavapipe on capy-box (release, 1300×860 window, bash): `cat` of a 100 MB log takes 1.37–1.64 s against 1.26–1.51 s for a bare pty read loop (the pty is the limit, about 70–80 MB/s); a 500 MB flood keeps frame CPU at p50 1.75 ms, p95 9.9 ms, max 26 ms, and the search bar opens and searches mid-flood; key-to-frame latency at a bash prompt is p50 6.0 ms, p95 6.8 ms, max 7.1 ms (43 keys); idle afterwards: 1–3 CPU ticks (10–30 ms) in 20 s and 200–220 MB RSS, most of it lavapipe's software Vulkan.
 
 **Lifetime.** The shell (`shell.program`, else the login shell) starts in `AppSpec::setup` at the initial 80×24 grid; the first layout resizes it to the window. When it exits the window closes, as most terminals do by default. If it can't start, the window shows the error. Headless runs never start a shell.
+
+## Packaging
+
+One script per platform builds every release artifact from a checkout; [docs/RELEASING.md](docs/RELEASING.md) has the exact commands. Packages use the `dist` profile (`Cargo.toml`: `release` plus fat LTO, one codegen unit, `strip = true`); `release` keeps thin LTO and 16 codegen units because it builds in half the time.
+
+| Script | Artifacts | Tested |
+| --- | --- | --- |
+| `scripts/package-linux.sh` | `termy-V-linux-ARCH.tar.gz` (prefix tree + `install.sh`), `termy_V_ARCH.deb` (`dpkg-deb`), `Termy-V-ARCH.AppImage` (`appimagetool`) | on capy-box: each installed in a scratch prefix and launched under Xvfb |
+| `scripts/package-macos.sh` | universal `Termy.app` (`lipo`), hardened runtime + `packaging/macos/termy.entitlements`, notarized and stapled DMG and ZIP; `--no-sign` is an ad-hoc dry run | no (no Mac here) |
+| `scripts/package-windows.ps1` | zip; setup.exe from `packaging/windows/termy.iss` when Inno Setup is installed | no |
+
+`packaging/` holds what the packages add to the binary: hicolor icons cut from the old Termy icon, `termy.icns` and `termy.ico`, `Info.plist` (bundle id `com.lassevestergaard.termy`, macOS 13+, the `termy` URL scheme, folder and executable document types), and `terminfo/termy.terminfo`. The desktop entry lives with the app (`crates/app/assets/linux/`).
+
+The Linux binary links only libc (glibc 2.35+), libm and libgcc_s; Vulkan or EGL, X11 or Wayland, xkbcommon and fontconfig are opened with `dlopen`. `package-linux.sh` fails when a new `DT_NEEDED` appears, so the .deb's `Depends` (libc6, libgcc-s1, libfontconfig1, libxkbcommon0, a Vulkan loader or EGL, Wayland or X11) can't drift.
+
+**Terminfo.** `termy` (alias `xterm-termy`) is xterm-256color plus what Termy implements beyond it: `Tc`/`setrgbf`/`setrgbb`, `Smulx` and `Setulc` (styled, colored underlines), `Ss`/`Se`, `Sync` (2026), `BE`/`BD`/`PS`/`PE`, `fe`/`fd`, `Ms` (OSC 52) and the title. It ships with every package but stays opt-in (`[shell] term = "termy"`): `TERM` defaults to `xterm-256color` as the old Termy's did, because hosts reached over ssh rarely have the entry and their programs would fall back to a dumb terminal.
+
+**Startup.** `TERMY_STARTUP=1` prints when the first frame was presented; `scripts/startup-bench.sh` launches a window N times (under Xvfb when there is no display) and reports the launch-to-first-frame median. On capy-box (Xvfb, lavapipe) it is 57 ms, about 50 ms of it after `main`. 22 ms of those are the first text measurement (`Metrics::measure`: fontconfig and the font files), which sizes the window and so runs before it opens; the config parse is 0.1–2 ms, and themes are read on demand (`Theme::named` parses only the matching line of the 818-theme table). A headless `--snap` (release with `tooling`) takes about 550 ms end to end, mostly lavapipe and the PNG.
