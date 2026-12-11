@@ -14,8 +14,9 @@
 warn_on_quit = false                        # ask before every quit
 warn_on_quit_with_running_process = true    # ask before quitting while a tab runs a program
 show_debug_overlay = false                  # FPS, CPU and memory in a corner of the window
+auto_update = true                          # look for a newer release on GitHub once a day
 simple_mode = true                          # always: there is no settings window or command palette
-# Not supported yet (they parse, and warn): auto_update, multiplexer_enabled, tmux_enabled,
+# Not supported yet (they parse, and warn): multiplexer_enabled, tmux_enabled,
 # tmux_persistence, tmux_exclusive, tmux_binary, tmux_command_prefix,
 # tmux_show_active_pane_border, native_tab_persistence, native_layout_autosave,
 # native_buffer_persistence, onboarding_complete, command_palette_show_keybinds,

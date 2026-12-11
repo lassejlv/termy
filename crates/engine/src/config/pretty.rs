@@ -393,7 +393,7 @@ fn print(lines: &[Line]) -> String {
     out
 }
 
-fn comment_of<'l>(line: &'l Line) -> Option<&'l str> {
+fn comment_of(line: &Line) -> Option<&str> {
     match line {
         Line::Header(_, c) | Line::Pair(_, _, c) => c.as_deref(),
         _ => None,

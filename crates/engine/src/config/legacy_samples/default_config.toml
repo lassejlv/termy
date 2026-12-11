@@ -7,7 +7,7 @@
 
 [general]
 # not supported yet: app_icon = "default"
-# not supported yet: auto_update = true
+auto_update = true
 # not supported yet: multiplexer_enabled = false
 # not supported yet: tmux_enabled = false
 # not supported yet: tmux_persistence = true

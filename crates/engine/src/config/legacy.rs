@@ -56,7 +56,7 @@ enum Kind {
 /// Old keys that map one to one: old key, section, new key, kind, supported.
 const SIMPLE: &[(&str, &str, &str, Kind, bool)] = &[
     ("app_icon", "general", "app_icon", Kind::String, false),
-    ("auto_update", "general", "auto_update", Kind::Bool, false),
+    ("auto_update", "general", "auto_update", Kind::Bool, true),
     (
         "multiplexer_enabled",
         "general",

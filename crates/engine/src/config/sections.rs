@@ -38,6 +38,8 @@ pub struct GeneralConfig {
     pub warn_on_quit_with_running_process: bool,
     /// FPS, CPU and memory in a corner of the window.
     pub show_debug_overlay: bool,
+    /// Look for a newer release on GitHub once a day.
+    pub auto_update: bool,
 }
 
 impl Default for GeneralConfig {
@@ -46,6 +48,7 @@ impl Default for GeneralConfig {
             warn_on_quit: false,
             warn_on_quit_with_running_process: true,
             show_debug_overlay: false,
+            auto_update: true,
         }
     }
 }
@@ -273,7 +276,6 @@ impl Default for MouseConfig {
 /// Keys from Termy's previous config that parse but do nothing yet, by section. Setting one
 /// warns once.
 pub const NOT_SUPPORTED: &[(&str, &str)] = &[
-    ("general", "auto_update"),
     ("general", "multiplexer_enabled"),
     ("general", "tmux_enabled"),
     ("general", "tmux_persistence"),

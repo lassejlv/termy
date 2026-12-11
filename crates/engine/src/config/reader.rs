@@ -338,6 +338,7 @@ impl Reader {
             "warn_on_quit" => &mut general.warn_on_quit,
             "warn_on_quit_with_running_process" => &mut general.warn_on_quit_with_running_process,
             "show_debug_overlay" => &mut general.show_debug_overlay,
+            "auto_update" => &mut general.auto_update,
             "simple_mode" => {
                 // There is no settings window or command palette: simple mode is how Termy is.
                 if !matches!(v.value, Value::Boolean(true)) {

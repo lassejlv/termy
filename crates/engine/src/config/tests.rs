@@ -728,6 +728,7 @@ fn every_carried_over_key_reads() {
 warn_on_quit = true
 warn_on_quit_with_running_process = false
 show_debug_overlay = true
+auto_update = false
 simple_mode = true
 
 [font]
@@ -795,7 +796,8 @@ sidebar_width = 300
         GeneralConfig {
             warn_on_quit: true,
             warn_on_quit_with_running_process: false,
-            show_debug_overlay: true
+            show_debug_overlay: true,
+            auto_update: false
         }
     );
     assert_eq!(c.font.ui_family, "Inter");
@@ -922,8 +924,8 @@ fn carried_over_keys_warn_on_bad_values_and_unsupported_features() {
             "`general.tmux_enabled` is not supported yet; ignored",
         ),
         (
-            "general.auto_update = false",
-            "`general.auto_update` is not supported yet; ignored",
+            "general.app_icon = \"default\"",
+            "`general.app_icon` is not supported yet; ignored",
         ),
         ("general.simple_mode = false", "only `true` is supported"),
         (
