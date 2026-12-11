@@ -14,6 +14,21 @@ cargo bench -p termy-engine
 cargo run -p termy --release    # a window running your shell
 ```
 
+## Install
+
+Release packages come from `scripts/package-*.sh` ([docs/RELEASING.md](docs/RELEASING.md)):
+
+- **Debian, Ubuntu** (22.04 and later): `sudo apt install ./termy_X.Y.Z_amd64.deb`.
+- **Any Linux**: `tar -xzf termy-X.Y.Z-linux-x86_64.tar.gz && termy-X.Y.Z-linux-x86_64/install.sh`
+  installs to `~/.local` (`--prefix DIR` elsewhere, `--uninstall` to remove), or run
+  `Termy-X.Y.Z-x86_64.AppImage` directly. Drawing needs a Vulkan driver or EGL; window
+  libraries (xkbcommon, Wayland or X11) are loaded at run time and every desktop has them.
+- **macOS** 13 and later: open `Termy-X.Y.Z-macos-universal.dmg` and drag Termy to Applications.
+- **Windows**: unzip `Termy-X.Y.Z-windows-x64.zip`, or run the setup when one is published.
+
+From source: `cargo build --profile dist -p termy` gives the same binary as the packages
+(`target/dist/termy`); `--release` builds twice as fast for development.
+
 ## The app
 
 `termy` opens a window running `shell.program` from the config, else your login shell; the window closes when its shell exits, and the app when the last window closes. Settings come from `$XDG_CONFIG_HOME/termy/config.toml` (else `~/.config/termy/config.toml`); [config.example.toml](config.example.toml) lists every key with its default. ⌘, (Ctrl+, on Linux and Windows) opens the file as text, writing the example there first when there is none: in the default text editor on macOS (`open -t`), Notepad on Windows, and through `xdg-open` on Linux, which falls back to `$VISUAL`, `$EDITOR` or `vi` in a new tab. Saving applies it. There is no settings window and no command palette.
