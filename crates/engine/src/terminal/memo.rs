@@ -45,10 +45,18 @@ impl Default for ClusterMemo {
 }
 
 impl ClusterMemo {
-    /// The cluster whose base character starts at `start`, if memoized.
+    /// The cluster whose base character starts at `start`, if memoized. The
+    /// caller has already decoded the extent up to `from`; `after_zwj` when its
+    /// last character there is a ZWJ.
     #[inline]
-    pub fn get(&mut self, bytes: &[u8], start: usize) -> Option<Placed> {
-        let key = key(bytes, start)?;
+    pub fn get(
+        &mut self,
+        bytes: &[u8],
+        start: usize,
+        from: usize,
+        after_zwj: bool,
+    ) -> Option<Placed> {
+        let key = key(bytes, start, from, after_zwj)?;
         let set = &mut self.sets[slot(&key)];
         if set[0].0 == key {
             return Some(set[0].1);
@@ -62,7 +70,11 @@ impl ClusterMemo {
 
     /// Records the cluster whose base character starts at `start`.
     pub fn put(&mut self, bytes: &[u8], start: usize, placed: Placed) {
-        if let Some(key) = key(bytes, start) {
+        let Some((_, len, props)) = next_char(&bytes[start..]) else {
+            return;
+        };
+        let after_zwj = props.class() == ClusterClass::Zwj;
+        if let Some(key) = key(bytes, start, start + len, after_zwj) {
             let set = &mut self.sets[slot(&key)];
             set[1] = set[0];
             set[0] = (key, placed);
@@ -75,13 +87,12 @@ fn slot(key: &Key) -> usize {
     (mix.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59) as usize
 }
 
-/// The extent starting at `start` as a key: its bytes, zero padded. `None`
-/// when it is longer than `KEY_BYTES` or runs to the end of `bytes` (later
-/// input could still join it).
-fn key(bytes: &[u8], start: usize) -> Option<Key> {
-    let (_, len, props) = next_char(&bytes[start..])?;
-    let mut end = start + len;
-    let mut after_zwj = props.class() == ClusterClass::Zwj;
+/// The extent starting at `start` as a key: its bytes, zero padded. It is
+/// known up to `from` (`after_zwj` when the character before `from` is a
+/// ZWJ). `None` when it is longer than `KEY_BYTES` or runs to the end of
+/// `bytes` (later input could still join it).
+fn key(bytes: &[u8], start: usize, from: usize, mut after_zwj: bool) -> Option<Key> {
+    let mut end = from;
     loop {
         if end - start > KEY_BYTES {
             return None;

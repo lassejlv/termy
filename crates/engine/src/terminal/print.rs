@@ -9,7 +9,7 @@ use crate::cell::{Cell, CellFlags, fill_ascii};
 use crate::intern::Interner;
 use crate::parser::decode_utf8;
 use crate::style::StyleId;
-use crate::width::{self, Props};
+use crate::width::{self, ClusterClass, Props};
 
 /// Outcome of offering a code point to the cluster before it in a batched run.
 enum Join {
@@ -203,8 +203,8 @@ impl Joining<'_> {
         )
     }
 
-    /// Stores the finished cluster into its cell when its text is already
-    /// interned; false leaves that to `print`, which can grow the table.
+    /// Stores the finished, extended cluster into its cell when its text is
+    /// already interned; false leaves that to `print`, which can grow the table.
     #[cold]
     #[inline(never)]
     fn store(
@@ -214,9 +214,6 @@ impl Joining<'_> {
         graphemes: &Interner<String>,
         text: &ClusterText,
     ) -> bool {
-        if !self.cluster.extended() {
-            return true;
-        }
         let Some(id) = cache.lookup(graphemes, text) else {
             return false;
         };
@@ -376,7 +373,9 @@ impl Terminal {
             let (cp, len, props) = if state == 0 {
                 match write_run(cells, bytes, &mut x, &mut used, &mut last, pen) {
                     Run::Check(cp, len, props) => {
-                        if let Some(placed) = cluster_memo.get(bytes, last.pos)
+                        let after_zwj = props.class() == ClusterClass::Zwj;
+                        if let Some(placed) =
+                            cluster_memo.get(bytes, last.pos, used + len, after_zwj)
                             && place(cells, &mut x, last, pen, placed)
                         {
                             used = last.pos + placed.len as usize;
@@ -423,13 +422,15 @@ impl Terminal {
                 }
                 Join::Place => {
                     if state != 0 {
-                        // An open cluster ends here: store it, unless `print` has to.
-                        if x + props.width() as usize > cells.len()
-                            || !joining.store(cells, cluster_cache, graphemes, cluster_text)
-                        {
+                        // An open cluster ends here: store it, unless `print` has to
+                        // (one placed from the memo is stored already).
+                        if x + props.width() as usize > cells.len() {
                             break;
                         }
                         if joining.cluster.extended() {
+                            if !joining.store(cells, cluster_cache, graphemes, cluster_text) {
+                                break;
+                            }
                             let placed = Placed {
                                 len: (used - last.pos).min(u8::MAX as usize) as u8,
                                 id: cells[last.x].content(),
