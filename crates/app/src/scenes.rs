@@ -15,10 +15,26 @@ pub const SCENES: &[Scene] = &[
     ("vim", |s| s.show(vim(false).as_bytes())),
     ("vim-insert", |s| s.show(vim(true).as_bytes())),
     ("unicode", |s| s.show(unicode().as_bytes())),
+    ("tui", |s| s.show(tui().as_bytes())),
     ("sgr", |s| s.show(sgr().as_bytes())),
     ("colors", |s| s.show(colors().as_bytes())),
     ("links", |s| s.show(links().as_bytes())),
     ("line-sizes", |s| s.show(LINE_SIZES.as_bytes())),
+    // A recorded byte stream, for comparing renders of real programs: TERMY_REPLAY=FILE, and
+    // TERMY_REPLAY_GRID=COLSxROWS for the grid the program drew at (with a `--size` that fits it).
+    ("replay", |s| {
+        let grid = std::env::var("TERMY_REPLAY_GRID").unwrap_or_default();
+        if let Some((cols, rows)) = grid.split_once('x')
+            && let (Ok(cols), Ok(rows)) = (cols.parse(), rows.parse())
+        {
+            s.size = (cols, rows);
+        }
+        let path = std::env::var_os("TERMY_REPLAY").unwrap_or_default();
+        match std::fs::read(&path) {
+            Ok(bytes) => s.show(&bytes),
+            Err(err) => s.show(format!("TERMY_REPLAY={}: {err}", path.display()).as_bytes()),
+        }
+    }),
     ("selection", selection),
     ("scrollback", scrollback),
     ("typing", |s| {
@@ -207,6 +223,55 @@ pub fn unicode() -> String {
         "╰──────────────┴─────────────╯",
     ] {
         out.push_str(line);
+        out.push_str("\r\n");
+    }
+    out.push_str(PROMPT);
+    out
+}
+
+/// The marks agent TUIs draw (Claude Code's logo, tool calls, spinner and footer), powerline
+/// caps, and words of scripts that shape across their cells.
+pub fn tui() -> String {
+    let mut out = String::from(PROMPT);
+    out.push_str("claude\r\n");
+    let (ok, err, warm, dim, off) = (
+        "\x1b[38;2;95;215;95m",
+        "\x1b[38;2;255;107;128m",
+        "\x1b[38;2;215;119;87m",
+        "\x1b[2m",
+        "\x1b[0m",
+    );
+    for line in [
+        format!("{warm} ▐▛███▜▌{off}   \x1b[1mClaude Code\x1b[0m v2.1"),
+        format!("{warm}▝▜█████▛▘{off}  Opus · ~/src/termy"),
+        format!("{warm}  ▘▘ ▝▝{off}"),
+        format!("{dim}{}{off}", "╌".repeat(60)),
+        format!("{dim}>{off} fix the failing test in search.rs"),
+        format!("{ok}⏺{off} Read(\x1b[1mcrates/app/src/search.rs{off})"),
+        format!("  {dim}⎿{off}  Read 200 lines {dim}(ctrl+r to expand){off}"),
+        format!("{ok}⏺{off} Update(\x1b[1msearch.rs{off})"),
+        format!(
+            "  {dim}⎿{off}  \x1b[48;2;61;28;28m 42 -  let top = t.viewport_line(0);      {off}"
+        ),
+        format!("     \x1b[48;2;28;61;28m 42 +  let top = t.viewport_line(0).max(1); {off}"),
+        format!("{err}⏺{off} Bash(cargo test)"),
+        format!("  {dim}⎿{off}  {err}error: 1 test failed{off}  ☐ fix it  ☒ read it  ✔ ✗"),
+        format!(
+            "{warm}✻ Thinking…{off} {dim}(3s · ↑ 296 tokens · esc to interrupt){off}  · ✢ ✳ ✶ ✽"
+        ),
+        format!("{dim}{}{off}", "─".repeat(60)),
+        format!("> \x1b[7m {off}"),
+        format!("{dim}{}{off}", "─".repeat(60)),
+        format!(
+            "  \x1b[38;2;95;135;255m⏵⏵ accept edits on{off} {dim}(shift+tab to cycle){off}  ⧉ In search.rs"
+        ),
+        format!("  \x1b[38;2;72;150;140m⏸ plan mode on{off}  ⏴ ⏶ ⏷ ⏹"),
+        format!(
+            "\x1b[34m\u{e0b6}\x1b[30;44m termy {off}\x1b[34;42m\u{e0b0}\x1b[30m main {off}\x1b[32m\u{e0b4}{off}"
+        ),
+        "हिन्दी नमस्ते  ภาษาไทย น้ำ กำลัง  বাংলা  ភាសាខ្មែរ".to_owned(),
+    ] {
+        out.push_str(&line);
         out.push_str("\r\n");
     }
     out.push_str(PROMPT);
