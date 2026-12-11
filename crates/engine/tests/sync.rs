@@ -30,6 +30,60 @@ fn a_query_pauses_before_following_text_even_in_one_read() {
 }
 
 #[test]
+fn extended_queries_are_answered_inside_a_held_frame() {
+    for request in [
+        "\x1bZ",
+        "\x1b[x",
+        "\x1b[1$w",
+        "\x1b[1;1*y",
+        "\x1b[#|",
+        "\x1b[#S",
+        "\x1b[#R",
+        "\x1b[\"v",
+        "\x1b[&u",
+        "\x1b[>4g",
+        "\x1b['|",
+        "\x1b[?e",
+        "\x1bP+Q544e\x1b\\",
+        "\x1b]60\x07",
+        "\x1b]61;allowWindowOps\x07",
+        "\x1b]62;allowFontOps\x07",
+        "\x1b]1337;ReportCellSize\x07",
+        "\x1b]99;i=id:p=?;\x1b\\",
+        "\x1b]21;foreground=?;background=?\x07",
+    ] {
+        let mut t = term(20, 3);
+        t.set_cell_pixel_size(8, 16);
+        for byte in format!("{BEGIN}a{request}b").as_bytes() {
+            t.feed(std::slice::from_ref(byte));
+        }
+        assert!(!reply(&mut t).is_empty(), "no reply to {request:?}");
+        assert_eq!(row(&t, 0), "a", "{request:?}");
+        assert!(t.synchronized_output());
+    }
+}
+
+#[test]
+fn clipboard_queries_are_identified_by_metadata_not_field_order() {
+    let mut t = term(20, 3);
+    t.feed(format!("{BEGIN}a\x1b]5522;id=a:type=read;Lg==\x1b\\b").as_bytes());
+    assert!(t.pending_clipboard_mime_read().is_some());
+    assert_eq!(row(&t, 0), "a");
+    assert!(t.synchronized_output());
+}
+
+#[test]
+fn question_marks_in_text_are_not_queries() {
+    let mut t = term(20, 3);
+    t.feed(format!("{BEGIN}a\x1b]2;Ready?\x07b\x1b]66;w=1;?\x07c").as_bytes());
+    assert_eq!(row(&t, 0), "");
+    assert_eq!(t.title(), "");
+    t.feed(END.as_bytes());
+    assert_eq!(row(&t, 0), "ab?c");
+    assert_eq!(t.title(), "Ready?");
+}
+
+#[test]
 fn an_update_shows_at_once() {
     let mut t = term(20, 3);
     t.feed(format!("a{BEGIN}b\x1b[1;5Hc").as_bytes());

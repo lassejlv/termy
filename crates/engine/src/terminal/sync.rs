@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use super::Terminal;
 use super::handler::Handler;
+use super::osc::{number, split_once};
 use crate::parser::{Params, Parser, Perform};
 
 /// Most bytes held; an update this large is shown at once.
@@ -52,7 +53,7 @@ struct Marker {
     ended: bool,
     begun: bool,
     query: bool,
-    /// A DECRQSS or XTGETTCAP string is open; its end is a query.
+    /// A DECRQSS, XTGETTCAP or XTGETXRES string is open; its end is a query.
     dcs_query: bool,
 }
 
@@ -69,6 +70,15 @@ impl Perform for Marker {
         self.query |= match (intermediates, action) {
             ([] | [b'?'], b'n') | ([] | [b'>' | b'='], b'c') => true,
             ([b'$'] | [b'?', b'$'], b'p') | ([b'?'], b'u' | b'm' | b'S') | ([b'>'], b'q') => true,
+            ([], b'x') => first <= 1,
+            ([b'$'], b'w') => matches!(first, 1 | 2),
+            ([b'*'], b'y')
+            | ([b'#'], b'|' | b'R' | b'S')
+            | ([b'"'], b'v')
+            | ([b'&'], b'u')
+            | ([b'>'], b'g')
+            | ([b'\''], b'|')
+            | ([b'?'], b'e') => true,
             ([], b't') => matches!(first, 11 | 13..=16 | 18..=21),
             _ => false,
         };
@@ -82,19 +92,38 @@ impl Perform for Marker {
     }
 
     fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
-        // RIS resets the mode.
-        self.ended |= !ignore && intermediates.is_empty() && byte == b'c';
+        if !ignore && intermediates.is_empty() {
+            self.ended |= byte == b'c';
+            self.query |= byte == b'Z';
+        }
     }
 
     fn osc_dispatch(&mut self, data: &[u8], _: bool) {
-        // Color, clipboard, font and status queries end in `?`; kitty's clipboard reads ask.
-        self.query |= data.ends_with(b"?")
-            || data.windows(2).any(|w| w == b";?")
-            || data.starts_with(b"5522;type=read");
+        let (command, rest) = split_once(data, b';');
+        let metadata = || split_once(rest, b';').0.split(|&b| b == b':');
+        self.query |= match number(command) {
+            Some(4 | 5 | 10..=19) => rest.split(|&b| b == b';').any(|f| f == b"?"),
+            Some(21) => rest.split(|&b| b == b';').any(|f| f.ends_with(b"=?")),
+            Some(22 | 50) => rest.starts_with(b"?"),
+            Some(52) => split_once(rest, b';').1 == b"?",
+            Some(60..=62) => true,
+            Some(99) => metadata().any(|f| matches!(f, b"p=?" | b"p=alive")),
+            Some(1337) => matches!(
+                split_once(rest, b'=').0,
+                b"ReportCellSize" | b"ReportVariable"
+            ),
+            Some(5522) => metadata().any(|f| f == b"type=read"),
+            Some(7501) => rest == b"?",
+            _ => false,
+        };
     }
 
     fn hook(&mut self, _: &Params, intermediates: &[u8], ignore: bool, action: u8) {
-        self.dcs_query = !ignore && matches!(intermediates, [b'$' | b'+']) && action == b'q';
+        self.dcs_query = !ignore
+            && matches!(
+                (intermediates, action),
+                ([b'$'], b'q') | ([b'+'], b'q' | b'Q')
+            );
     }
 
     fn unhook(&mut self) {
