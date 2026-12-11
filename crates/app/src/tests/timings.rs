@@ -132,3 +132,40 @@ fn feed_only(rt: &mut Runtime<Term>, bytes: &str) {
         local.terminal.feed(bytes.as_bytes());
     }
 }
+
+#[test]
+#[ignore = "measurement; run in release"]
+fn split_motion_frame_timings() {
+    let mut rt = runtime("");
+    rt.set_viewport(rt.state.metrics.window_size(200, 50), 2.0);
+    rt.frame(FRAME);
+    rt.frame(FRAME);
+    let mut samples = Vec::new();
+    for round in 0..4 {
+        press(&mut rt, Key::Command('d'), shortcut());
+        for n in 0..60 {
+            feed_only(
+                &mut rt,
+                &format!("pass {round} row {n}: \x1b[32mok\x1b[0m\r\n"),
+            );
+            let start = std::time::Instant::now();
+            rt.frame(1.0 / 120.0);
+            if rt.animating() {
+                samples.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        press(&mut rt, Key::Command('w'), shortcut());
+        for _ in 0..60 {
+            rt.frame(1.0 / 120.0);
+        }
+    }
+    samples.sort_by(f64::total_cmp);
+    let n = samples.len();
+    assert!(n > 0);
+    eprintln!(
+        "200x50 split with live output: {n} moving frames, p50 {:.3} ms, p95 {:.3} ms, max {:.3} ms",
+        samples[n / 2],
+        samples[n * 95 / 100],
+        samples[n - 1]
+    );
+}
