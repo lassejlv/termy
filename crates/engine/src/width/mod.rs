@@ -3,15 +3,15 @@
 //! BMP is expanded into a flat 64 KiB table at compile time.
 //!
 //! Width rules: East Asian Wide/Fullwidth and Emoji_Presentation are 2;
-//! nonspacing and enclosing marks, format characters, default ignorables,
-//! controls and Hangul medial/final jamo are 0 (except U+00AD, which is 1);
-//! everything else, including ambiguous width, is 1.
+//! nonspacing and enclosing marks, format characters (U+00AD too), default
+//! ignorables, controls and Hangul medial/final jamo are 0; everything else,
+//! including ambiguous width, is 1.
 
 mod grapheme;
 mod tables;
 
 pub(crate) use grapheme::Segmenter;
-use tables::{EMOJI_VS_BASES, SHIFT1, SHIFT2, STAGE1, STAGE2, STAGE3};
+use tables::{EMOJI_MODIFIER_BASES, EMOJI_VS_BASES, SHIFT1, SHIFT2, STAGE1, STAGE2, STAGE3};
 
 /// Display width of a code point in cells: 0, 1 or 2.
 pub fn char_width(cp: u32) -> u8 {
@@ -52,7 +52,7 @@ pub(crate) enum ClusterClass {
 pub(crate) struct Props(u8);
 
 const JOINS: u8 = 1 << 6;
-const CLOSER: u8 = 1 << 7;
+const REGIONAL: u8 = 1 << 7;
 
 impl Props {
     /// Width and class of printable ASCII.
@@ -85,43 +85,41 @@ impl Props {
         }
     }
 
-    /// Joins the cluster before it on its own merit (unless a control
-    /// precedes): zero width, or an extending class.
+    /// Joins the cluster before it on its own merit: zero width, or an emoji
+    /// modifier (after a modifier base).
     #[inline]
     pub fn joins(self) -> bool {
         self.0 & JOINS != 0
     }
 
+    /// A regional indicator, which joins only another one. (Testing the class
+    /// rather than the bit keeps `write_run`'s registers out of the stack.)
     #[inline]
     pub fn regional(self) -> bool {
         self.class() == ClusterClass::RegionalIndicator
     }
 
-    /// Prepend or Hangul L: anything printed after it may join it.
-    #[inline]
-    pub fn leads(self) -> bool {
-        self.0 & 0b11_1000 == 0b11_1000
-    }
-
-    /// Lets the next code point join even without join bits: ZWJ (in an
-    /// emoji sequence), a linker (in a conjunct), Prepend or Hangul L. The
-    /// four classes numbered 12 to 15.
+    /// A ZWJ, after which a pictograph without join bits joins an emoji sequence.
     #[inline]
     pub fn arms(self) -> bool {
-        self.0 & 0b11_0000 == 0b11_0000
+        self.class() == ClusterClass::Zwj
     }
 
-    /// Joins a cluster, is a regional indicator, or leads one: a printer's
-    /// run must look closer.
+    /// Joins a cluster or is a regional indicator: a printer's run must look closer.
     #[inline]
     pub fn needs_cluster_check(self) -> bool {
-        self.0 & (JOINS | CLOSER) != 0
+        self.0 & (JOINS | REGIONAL) != 0
     }
 }
 
-/// Has emoji variation sequences: VS16 makes it wide, VS15 narrow.
+/// Has emoji variation sequences: VS16 makes it wide.
 pub(crate) fn emoji_vs_base(c: char) -> bool {
     EMOJI_VS_BASES.binary_search(&(c as u32)).is_ok()
+}
+
+/// An emoji modifier (skin tone) after it joins its cluster.
+pub(crate) fn emoji_modifier_base(c: char) -> bool {
+    EMOJI_MODIFIER_BASES.binary_search(&(c as u32)).is_ok()
 }
 
 #[inline]
@@ -175,7 +173,7 @@ mod tests {
             ('a', 1),
             ('\u{e9}', 1),
             ('\u{301}', 0),
-            ('\u{ad}', 1),
+            ('\u{ad}', 0),
             ('\u{200b}', 0),
             ('\u{200d}', 0),
             ('\u{fe0f}', 0),
@@ -230,26 +228,22 @@ mod tests {
         }
         assert!(emoji_vs_base('\u{2764}') && emoji_vs_base('#'));
         assert!(!emoji_vs_base('a') && !emoji_vs_base('\u{1f600}'));
-        for cp in [0x301, 0x200d, 0x93f, 0x94d, 0x1f3fd, 0x1161, 0x200b] {
+        assert!(emoji_modifier_base('\u{1f44b}') && emoji_modifier_base('\u{270c}'));
+        assert!(!emoji_modifier_base('\u{2764}') && !emoji_modifier_base('a'));
+        // Zero width or an emoji modifier: a spacing mark or a conjunct
+        // consonant takes a cell of its own.
+        for cp in [0x301, 0x200d, 0x94d, 0x1f3fd, 0x1161, 0x200b, 0xad, 0x600] {
             assert!(props(cp).joins(), "U+{cp:04X}");
         }
-        for cp in ['a' as u32, 0x4e2d, 0x1f600, 0x1f1e9, 0x915, 0x1100, 0xd4e] {
+        for cp in [
+            'a' as u32, 0x4e2d, 0x1f600, 0x1f1e9, 0x915, 0x93f, 0xe33, 0x1100, 0xd4e,
+        ] {
             assert!(!props(cp).joins(), "U+{cp:04X}");
         }
-        for cp in [0x600, 0xd4e, 0x1100, 0x115f] {
-            assert!(
-                props(cp).leads() && props(cp).needs_cluster_check(),
-                "U+{cp:04X}"
-            );
-        }
-        for cp in ['a' as u32, 0x1f1e9, 0x200d, 0xac00] {
-            assert!(!props(cp).leads(), "U+{cp:04X}");
-        }
         assert!(props(0x1f1e9).needs_cluster_check() && props(0x1f1e9).regional());
-        for cp in [0x200d, 0x94d, 0x600, 0x1100] {
-            assert!(props(cp).arms(), "U+{cp:04X}");
-        }
-        for cp in ['a' as u32, 0x301, 0x200c, 0x1f1e9, 0x915] {
+        assert!(!props(0x1100).needs_cluster_check() && !props(0x93f).needs_cluster_check());
+        assert!(props(0x200d).arms());
+        for cp in ['a' as u32, 0x301, 0x94d, 0x600, 0x1100, 0x1f1e9] {
             assert!(!props(cp).arms(), "U+{cp:04X}");
         }
         for cp in 0..0x11_0000 {

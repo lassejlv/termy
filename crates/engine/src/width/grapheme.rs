@@ -1,7 +1,10 @@
-//! Extended grapheme cluster boundaries (UAX #29), decided one code point at
-//! a time from a two-byte state: the class of the last code point and the
-//! progress through the rules that look further back (emoji ZWJ sequences,
-//! Indic conjuncts, regional indicator pairs).
+//! Extended grapheme cluster state (UAX #29), advanced one code point at a
+//! time in two bytes: the class of the last code point and the progress
+//! through the rules that look further back (emoji ZWJ sequences, Indic
+//! conjuncts, regional indicator pairs). The printer reads only the emoji
+//! states (`ri_open`, `after_joiner`), since the terminal's width policy gives
+//! other code points with a width cells of their own; `boundary`, the full
+//! decision, proves the state machine against GraphemeBreakTest.txt.
 
 use super::{ClusterClass as C, Props};
 
@@ -21,17 +24,12 @@ const CONSONANT: u16 = 1 << 6;
 const LINKED: u16 = 1 << 7;
 /// Ends an odd run of regional indicators: the next one pairs (GB12, GB13).
 const RI_ODD: u16 = 1 << 8;
-/// A code point without join bits may still join: after `ExtPict Extend* ZWJ`,
-/// a linked conjunct, Prepend or Hangul L.
-const STICKY: u16 = 1 << 9;
-/// The last code point is a Prepend (its class, as one bit).
-const PREPEND: u16 = 1 << 10;
+/// Right after `ExtPict Extend* ZWJ`, where a pictograph joins (GB11).
+const JOINER: u16 = 1 << 9;
 
 impl Segmenter {
     /// The state after printable ASCII, the same as at the start of text.
     pub const ASCII: Segmenter = Segmenter(0);
-    /// `bits` of a state after a Prepend has this bit set.
-    pub const AFTER_PREPEND: u16 = PREPEND;
 
     /// The state as 16 bits, for packing.
     pub fn bits(self) -> u16 {
@@ -47,6 +45,7 @@ impl Segmenter {
     }
 
     /// Whether a cluster boundary falls before `c`.
+    #[cfg(test)]
     pub fn boundary(self, c: char, props: Props) -> bool {
         let has = |bit| self.0 & bit != 0;
         match (self.last(), props.class()) {
@@ -85,7 +84,7 @@ impl Segmenter {
                 _ => false,
             };
         let ri_odd = class == C::RegionalIndicator && !(last == class && has(RI_ODD));
-        let sticky = linked || (class == C::Zwj && picto) || props.leads();
+        let joiner = class == C::Zwj && picto;
         let bit = |on: bool, bit: u16| if on { bit } else { 0 };
         self.0 = (props.0 >> 2 & 0b1111) as u16
             | bit(c == '\r', CR)
@@ -93,8 +92,7 @@ impl Segmenter {
             | bit(consonant, CONSONANT)
             | bit(linked, LINKED)
             | bit(ri_odd, RI_ODD)
-            | bit(sticky, STICKY)
-            | bit(class == C::Prepend, PREPEND);
+            | bit(joiner, JOINER);
     }
 
     /// The state after `c` at the start of text: `advance` from the default,
@@ -106,18 +104,22 @@ impl Segmenter {
             C::Pictographic => PICTO,
             C::Consonant => CONSONANT,
             C::RegionalIndicator => RI_ODD,
-            C::Prepend => STICKY | PREPEND,
-            C::L => STICKY,
             C::Control if c == '\r' => CR,
             _ => 0,
         };
         Segmenter((props.0 >> 2 & 0b1111) as u16 | first)
     }
 
-    /// A code point without join bits may join next.
+    /// After an emoji ZWJ, where a pictograph without join bits joins.
     #[inline]
-    pub fn sticky(self) -> bool {
-        self.0 & STICKY != 0
+    pub fn after_joiner(self) -> bool {
+        self.0 & JOINER != 0
+    }
+
+    /// After an odd run of regional indicators, which the next one pairs with.
+    #[inline]
+    pub fn ri_open(self) -> bool {
+        self.0 & RI_ODD != 0
     }
 }
 

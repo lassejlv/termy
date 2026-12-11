@@ -138,9 +138,10 @@ fn variation_selectors_change_width() {
     let t = run(6, 1, "\u{2764}\u{fe0f}x");
     assert!(cell(&t, 0, 0).flags().contains(CellFlags::WIDE));
     assert_eq!(cell(&t, 2, 0).char(), Some('x'));
+    // VS15 keeps the width, as Ink and glibc lay it out (tests/grapheme.rs).
     let t = run(6, 1, "\u{231a}\u{fe0e}x");
-    assert!(!cell(&t, 0, 0).flags().contains(CellFlags::WIDE));
-    assert_eq!(cell(&t, 1, 0).char(), Some('x'));
+    assert!(cell(&t, 0, 0).flags().contains(CellFlags::WIDE));
+    assert_eq!(cell(&t, 2, 0).char(), Some('x'));
     let t = run(6, 1, "a\u{fe0f}x");
     assert_eq!(
         cell(&t, 0, 0).char(),

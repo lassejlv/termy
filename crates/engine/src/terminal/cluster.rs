@@ -1,25 +1,28 @@
 //! Grapheme clusters: when a code point joins the cluster before it, what that
 //! does to its width, and storing finished clusters in the grapheme table.
 //!
-//! Clusters are extended grapheme clusters (UAX #29, `width::Segmenter`),
-//! placed as in kitty's text-sizing algorithm: a zero-width code point that
-//! starts a cluster of its own joins the cluster before it anyway (or is
-//! dropped when there is none), since it has no cell. A cluster occupies the
-//! width of its first character, except that VS16, emoji modifiers and the
-//! Thai and Lao SARA AM widen it and VS15 narrows it.
+//! The width policy is the one TUIs lay out by (Claude Code's Ink, glibc's
+//! wcswidth, string-width): every code point with a width takes cells of its
+//! own, so a spacing vowel sign or the second consonant of an Indic conjunct
+//! adds a cell, and a code point without width joins the cell before it (or is
+//! dropped when there is none). Only emoji sequences join with a width of
+//! their own: a regional indicator pair, a pictograph after a ZWJ in an emoji
+//! sequence (the state of UAX #29 rules GB11-GB13, `width::Segmenter`) and an
+//! emoji modifier after a modifier base. VS16 widens an emoji with a variation
+//! sequence, a keycap (U+20E3) widens a keycap base (`#`, `*`, digits), and
+//! VS15 leaves the width as it is.
 
 use super::Terminal;
 use crate::cell::{Cell, CellFlags};
 use crate::intern::Interner;
-use crate::width::{self, Props, Segmenter};
+use crate::width::{self, ClusterClass, Props, Segmenter};
 
 /// Longest cluster kept, in UTF-8 bytes; further combining marks are dropped.
 pub(super) const MAX_CLUSTER_BYTES: usize = 64;
 const VS15: char = '\u{fe0e}';
 const VS16: char = '\u{fe0f}';
+const KEYCAP: char = '\u{20e3}';
 const EMOJI_MODIFIERS: std::ops::RangeInclusive<char> = '\u{1f3fb}'..='\u{1f3ff}';
-const THAI_SARA_AM: char = '\u{e33}';
-const LAO_SARA_AM: char = '\u{eb3}';
 
 /// Where the last printed cluster sits and the break state after it: 16
 /// bytes, written in full after every printed run.
@@ -52,7 +55,6 @@ pub(super) enum Effect {
     Ignore,
     Keep,
     Wide,
-    Narrow,
 }
 
 impl Cluster {
@@ -134,39 +136,37 @@ impl Cluster {
         self.state = 0;
     }
 
-    /// `c` continues this cluster: no boundary falls before it, or it has
-    /// no width of its own.
+    /// `c` continues this cluster: it has no width of its own, or it
+    /// continues an emoji sequence (see the module docs).
     #[inline]
     pub fn joins(&self, c: char, props: Props) -> bool {
-        self.active()
-            && (!self.segmenter().boundary(c, props) || props.width() == 0 && !c.is_control())
+        if !self.active() {
+            return false;
+        }
+        if props.width() == 0 {
+            return !c.is_control();
+        }
+        match props.class() {
+            ClusterClass::RegionalIndicator => self.segmenter().ri_open(),
+            ClusterClass::Pictographic => self.after_joiner(),
+            _ => EMOJI_MODIFIERS.contains(&c) && width::emoji_modifier_base(self.prev),
+        }
     }
 
-    /// A code point without join bits may continue the cluster.
+    /// After an emoji ZWJ: a pictograph, which has no join bits, joins.
     #[inline]
-    pub fn sticky(&self) -> bool {
-        self.segmenter().sticky()
-    }
-
-    /// The cluster ends in a Prepend, which even ASCII continues.
-    #[inline]
-    pub fn after_prepend(&self) -> bool {
-        self.state & Segmenter::AFTER_PREPEND as u32 != 0
-    }
-
-    /// Its text is not stored yet, or it ends in a Prepend: ASCII printed
-    /// next must look at it first.
-    #[inline]
-    pub fn unsettled(&self) -> bool {
-        self.state & (EXTENDED | Segmenter::AFTER_PREPEND as u32) != 0
+    pub fn after_joiner(&self) -> bool {
+        self.segmenter().after_joiner()
     }
 
     /// Width change from appending `c` (which `joins` accepted).
     pub fn effect(&self, c: char) -> Effect {
+        let keycap_base = matches!(self.base, '#' | '*' | '0'..='9');
         match c {
             VS15 | VS16 if !width::emoji_vs_base(self.prev) => Effect::Ignore,
-            VS16 | THAI_SARA_AM | LAO_SARA_AM => Effect::Wide,
-            VS15 => Effect::Narrow,
+            // A keycap base turns wide with its keycap, not with VS16 alone.
+            VS16 if !keycap_base => Effect::Wide,
+            KEYCAP if keycap_base => Effect::Wide,
             _ if EMOJI_MODIFIERS.contains(&c) => Effect::Wide,
             _ => Effect::Keep,
         }
@@ -300,10 +300,8 @@ impl Terminal {
         }
         self.cluster.append(c, props, &mut self.cluster_text);
         let x = self.cluster.x as usize;
-        match effect {
-            Effect::Wide if !self.cluster.wide() => self.widen_cluster(x),
-            Effect::Narrow if self.cluster.wide() => self.narrow_cluster(x),
-            _ => {}
+        if effect == Effect::Wide && !self.cluster.wide() {
+            self.widen_cluster(x);
         }
     }
 
@@ -372,22 +370,6 @@ impl Terminal {
             } else {
                 self.cursor.x = (x + 2) as u16;
             }
-        }
-    }
-
-    /// Makes the wide cluster at `x` one cell wide.
-    fn narrow_cluster(&mut self, x: usize) {
-        self.cluster.set_wide(false);
-        let y = self.cluster.y;
-        let mut row = self.grid.row_mut(y);
-        let cells = row.cells_mut(x + 2);
-        cells[x].set_flags(cells[x].flags().without(CellFlags::WIDE));
-        cells[x + 1] = Cell::new(0, cells[x + 1].style(), CellFlags::EMPTY);
-        self.mark_row(y);
-        if self.cursor.pending_wrap && self.cursor.x as usize == x + 1 {
-            self.cursor.pending_wrap = false;
-        } else if self.cursor.x as usize == x + 2 {
-            self.cursor.x = (x + 1) as u16;
         }
     }
 }

@@ -4,12 +4,11 @@
 //!
 //! The key is the cluster's *extent*: its base character, then every following
 //! character that needs a cluster check (`Props::needs_cluster_check`) or is
-//! *armed*: follows a ZWJ, Prepend or Hangul L, or a linker and then only
-//! characters with join bits. A character outside the extent cannot join (only
-//! a ZWJ, a linker, Prepend or L let one without join bits in), so the join
-//! rules end the cluster inside it, and the result is a function of the
-//! extent's bytes alone. Grapheme ids are cleared with the memo
-//! when ids are collected.
+//! *armed*: follows a ZWJ, then only characters with join bits. A character
+//! outside the extent cannot join (only a ZWJ lets one without join bits in),
+//! so the join rules end the cluster inside it, and the result is a function
+//! of the extent's bytes alone. Grapheme ids are cleared with the memo when
+//! ids are collected.
 
 use super::cluster::Cluster;
 use super::print::next_char;

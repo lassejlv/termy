@@ -117,7 +117,7 @@ fn place(cells: &mut [Cell], x: &mut usize, last: Last, pen: Cell, placed: Place
 
 /// `Joining::cluster` is built and describes the last written character.
 const OPEN: u8 = 1;
-/// The cluster is sticky: a character without join bits may still join it.
+/// After an emoji ZWJ: a pictograph without join bits may still join.
 const WATCH: u8 = 2;
 
 /// The last character a batched run wrote: its column and where it starts in
@@ -171,9 +171,9 @@ impl Joining<'_> {
         }
         let cluster = &mut self.cluster;
         if !cluster.joins(c, props) {
-            // Without a cell of its own, or leading a cluster: left to `print`.
+            // Without a cell of its own, or a stray emoji modifier: left to `print`.
             return (
-                if props.joins() || props.leads() {
+                if props.joins() {
                     Join::Stop
                 } else {
                     Join::Place
@@ -192,10 +192,16 @@ impl Joining<'_> {
                 cluster.append(c, props, text);
                 join = Join::Widened;
             }
-            Effect::Narrow if cluster.wide() => return (Join::Stop, OPEN),
             _ => cluster.append(c, props, text),
         }
-        (join, if cluster.sticky() { OPEN | WATCH } else { OPEN })
+        (
+            join,
+            if cluster.after_joiner() {
+                OPEN | WATCH
+            } else {
+                OPEN
+            },
+        )
     }
 
     /// Stores the finished, extended cluster into its cell when its text is
@@ -252,11 +258,9 @@ impl Terminal {
             }
             return;
         }
-        let bytes = if self.cluster.unsettled() {
-            self.settle_cluster(bytes)
-        } else {
-            bytes
-        };
+        if self.cluster.extended() {
+            self.flush_cluster();
+        }
         let pen = self.pen_cell();
         let Some(&last) = bytes.last() else {
             return;
@@ -307,24 +311,6 @@ impl Terminal {
         }
     }
 
-    /// Before an ASCII run: a cluster ending in Prepend takes its first
-    /// character, and an extended cluster is stored (it stays open).
-    #[cold]
-    #[inline(never)]
-    fn settle_cluster<'a>(&mut self, bytes: &'a [u8]) -> &'a [u8] {
-        let mut bytes = bytes;
-        if self.cluster.after_prepend()
-            && let Some((&b, rest)) = bytes.split_first()
-        {
-            self.print(b as char);
-            bytes = rest;
-        }
-        if self.cluster.extended() {
-            self.flush_cluster();
-        }
-        bytes
-    }
-
     /// Prints the valid UTF-8 text at the start of `bytes` (see `Perform::print_utf8`).
     pub(super) fn print_utf8(&mut self, bytes: &[u8]) -> usize {
         let fast =
@@ -351,12 +337,12 @@ impl Terminal {
     /// already decoded. Returns the bytes consumed.
     fn print_segment(&mut self, bytes: &[u8], first: u32) -> usize {
         let props = char_props(first);
-        let joins = (props.needs_cluster_check() || self.cluster.sticky())
+        let joins = (props.needs_cluster_check() || self.cluster.after_joiner())
             && self.cluster.joins(
                 char::from_u32(first).unwrap_or(char::REPLACEMENT_CHARACTER),
                 props,
             );
-        if joins || props.width() == 0 || props.leads() {
+        if joins || props.width() == 0 {
             return 0;
         }
         self.finish_cluster();

@@ -11,13 +11,12 @@ emoji/emoji-variation-sequences.txt (all flattened into one directory).
 Each code point gets one property byte:
   bits 0-1  width: 0, 1 or 2 terminal cells
   bits 2-5  grapheme cluster break class (UAX #29), see CLASSES
-  bit  6    may join the cluster before it on its own: zero width, or class
-            extend, linker, zwj or spacing mark
-  bit  7    needs a closer look when printed: a regional indicator, or a
-            prepend or Hangul L, after which any character may join
+  bit  6    may join the cluster before it on its own: zero width, or an
+            emoji modifier
+  bit  7    a regional indicator, which joins only another one
 The bytes are stored in a three-level trie with deduplicated blocks. Code points
-with emoji variation sequences (VS15/VS16 change their presentation) are listed
-separately, sorted.
+with emoji variation sequences (VS15/VS16 change their presentation) and emoji
+modifier bases are listed separately, sorted.
 The bytes are stored in a three-level trie with deduplicated blocks.
 """
 import os
@@ -82,7 +81,6 @@ def main():
 
     for cp in list(range(0x1160, 0x1200)) + list(range(0xD7B0, 0xD800)):
         width[cp] = 0
-    width[0x00AD] = 1  # soft hyphen: visible, like every wcwidth implementation
     width[0x115F] = 2  # Hangul choseong filler starts a wide syllable block
 
     # Each class's position in the list is its number; keep in step with
@@ -124,10 +122,17 @@ def main():
          if line.split("#", 1)[0].strip()}
     )
 
-    joining = {number[c] for c in ("Extend", "ExtendNoConjunct", "Linker", "ZWJ", "SpacingMark")}
-    closer = {number[c] for c in ("Regional_Indicator", "Prepend", "L")}
+    modifier = [False] * N
+    modifier_bases = []
+    for a, b, fields in records(path("emoji-data.txt")):
+        for cp in range(a, b + 1):
+            if fields[0] == "Emoji_Modifier":
+                modifier[cp] = True
+            elif fields[0] == "Emoji_Modifier_Base":
+                modifier_bases.append(cp)
+    regional = number["Regional_Indicator"]
     props = bytes(
-        width[cp] | cls[cp] << 2 | (width[cp] == 0 or cls[cp] in joining) << 6 | (cls[cp] in closer) << 7
+        width[cp] | cls[cp] << 2 | (width[cp] == 0 or modifier[cp]) << 6 | (cls[cp] == regional) << 7
         for cp in range(N)
     )
 
@@ -178,6 +183,8 @@ def main():
     print(emit("STAGE3", "u8", list(stage3)))
     print()
     print(emit("EMOJI_VS_BASES", "u32", vs_bases))
+    print()
+    print(emit("EMOJI_MODIFIER_BASES", "u32", sorted(set(modifier_bases))))
 
 
 main()
