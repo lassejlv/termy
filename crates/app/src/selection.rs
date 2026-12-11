@@ -83,8 +83,8 @@ impl Selection {
         self.span.map_or(self.anchor.line, |(a, _)| a.line)
     }
 
-    /// The selected text: rows' trailing blanks dropped, lines joined by `\n` except where the
-    /// terminal wrapped one line onto the next.
+    /// The selected text: lines joined by `\n` except where the terminal wrapped one line onto
+    /// the next, and trailing blanks dropped where a line ends.
     pub fn text(&self, t: &Terminal) -> String {
         let Some((a, b)) = self.span else {
             return String::new();
@@ -105,9 +105,12 @@ impl Selection {
             for x in c0..c1 {
                 push_cell(&mut out, t, &row, x);
             }
-            let keep = out[start..].trim_end_matches(' ').len();
-            out.truncate(start + keep);
-            if line != b.line && !(row.wrapped() && c1 == cols) {
+            let continues = row.wrapped() && c1 == cols;
+            if !continues {
+                let keep = out[start..].trim_end_matches(' ').len();
+                out.truncate(start + keep);
+            }
+            if line != b.line && !continues {
                 out.push('\n');
             }
         }
@@ -117,7 +120,10 @@ impl Selection {
 
 fn push_cell(out: &mut String, t: &Terminal, row: &RowView<'_>, x: u16) {
     let cell = row.cell(x);
-    if cell.flags().contains(CellFlags::WIDE_SPACER) {
+    if cell
+        .flags()
+        .intersects(CellFlags::WIDE_SPACER.union(CellFlags::WRAP_SPACER))
+    {
         return;
     }
     match t.grapheme(&cell) {

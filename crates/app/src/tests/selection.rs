@@ -54,3 +54,18 @@ fn a_selection_starting_on_half_a_wide_character_copies_all_of_it() {
     drag(&mut rt, (3, 0), (6, 0));
     assert_eq!(rt.state.selected_text(), "漢字c");
 }
+
+#[test]
+fn copying_a_wrapped_line_keeps_the_spaces_at_the_wrap() {
+    let line = format!("{} world", "x".repeat(79));
+    let mut rt = runtime(&line);
+    click(&mut rt, (3, 0), 3);
+    assert_eq!(rt.state.selected_text(), line);
+    let mut rt = runtime(&format!("{}漢字  \r\nnext", "x".repeat(79)));
+    click(&mut rt, (3, 0), 3);
+    assert_eq!(
+        rt.state.selected_text(),
+        format!("{}漢字", "x".repeat(79)),
+        "the blank a wide character left at the wrap is not text; a line's own end still drops its blanks"
+    );
+}
