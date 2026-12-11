@@ -99,17 +99,13 @@ pub(crate) struct Haystack<'a> {
     pub graphemes: &'a Interner<String>,
 }
 
-/// One logical line: the rows from `first` (index into the grid's lines)
-/// through `last`, every row but the last soft-wrapped.
-#[derive(Clone, Copy)]
-struct Logical {
-    first: usize,
-    last: usize,
-}
-
 impl Haystack<'_> {
     /// The first match after `from` (`Forward`) or the last one before it
     /// (`Backward`); without `from`, from the first or last line.
+    ///
+    /// Rows are visited one at a time, by the row a match starts on, so a call
+    /// costs the rows between `from` and the match, however long the logical
+    /// line around them is.
     pub fn find(&self, query: &Query, from: Option<Point>, direction: Direction) -> Option<Match> {
         let total = self.grid.total_lines();
         if total == 0 {
@@ -122,11 +118,11 @@ impl Haystack<'_> {
             None if direction == Direction::Forward => 0,
             None => total - 1,
         };
-        let mut line = self.logical(start_index);
+        let mut index = start_index;
         let mut found = Vec::new();
         loop {
             found.clear();
-            self.matches_in(line, query, &mut found);
+            self.matches_in(index..index + 1, query, &mut found);
             let pick = match direction {
                 Direction::Forward => found.iter().find(|m| from.is_none_or(|p| m.start > p)),
                 Direction::Backward => found
@@ -137,9 +133,9 @@ impl Haystack<'_> {
             if let Some(&m) = pick {
                 return Some(m);
             }
-            line = match direction {
-                Direction::Forward if line.last + 1 < total => self.logical(line.last + 1),
-                Direction::Backward if line.first > 0 => self.logical(line.first - 1),
+            index = match direction {
+                Direction::Forward if index + 1 < total => index + 1,
+                Direction::Backward if index > 0 => index - 1,
                 _ => return None,
             };
         }
@@ -160,23 +156,10 @@ impl Haystack<'_> {
             while last + 1 < total && self.grid.line(last).wrapped() {
                 last += 1;
             }
-            self.matches_in(Logical { first, last }, query, &mut found);
+            self.matches_in(first..last + 1, query, &mut found);
             first = last + 1;
         }
         found
-    }
-
-    /// The logical line containing line `index`.
-    fn logical(&self, index: usize) -> Logical {
-        let mut first = index;
-        while first > 0 && self.grid.line(first - 1).wrapped() {
-            first -= 1;
-        }
-        let mut last = index;
-        while last + 1 < self.grid.total_lines() && self.grid.line(last).wrapped() {
-            last += 1;
-        }
-        Logical { first, last }
     }
 
     /// Row `index` and how many of its cells hold text: all of them when its
@@ -202,11 +185,12 @@ impl Haystack<'_> {
         }
     }
 
-    /// Appends the matches in `line`, in order.
-    fn matches_in(&self, line: Logical, query: &Query, out: &mut Vec<Match>) {
+    /// Appends the matches that start on rows `rows` (consecutive rows of one
+    /// logical line), in order; a match may run on into the rows after them.
+    fn matches_in(&self, rows: Range<usize>, query: &Query, out: &mut Vec<Match>) {
         match &query.ascii {
-            Some(needle) => self.ascii_matches(line.first..line.last + 1, needle, query.fold, out),
-            None => self.text_matches(line, query, out),
+            Some(needle) => self.ascii_matches(rows, needle, query.fold, out),
+            None => self.text_matches(rows, query, out),
         }
     }
 
@@ -307,11 +291,16 @@ impl Haystack<'_> {
         Some((index, x))
     }
 
-    /// Any text: the line's cells unrolled into code points.
-    fn text_matches(&self, line: Logical, query: &Query, out: &mut Vec<Match>) {
+    /// Any text: the cells of `rows` unrolled into code points, then as much of
+    /// the rows after them as a match starting on them can reach.
+    fn text_matches(&self, rows: Range<usize>, query: &Query, out: &mut Vec<Match>) {
+        let k = query.chars.len();
         // (code point, row index, column, first code point of its cell)
         let mut text: Vec<(char, usize, usize, bool)> = Vec::new();
-        for index in line.first..=line.last {
+        // Code points on `rows`, where a match may start.
+        let mut starts = 0;
+        let mut index = rows.start;
+        loop {
             let (row, n) = self.row_cells(index);
             for x in 0..n {
                 let cell = row.cell(x as u16);
@@ -332,9 +321,18 @@ impl Haystack<'_> {
                     None => push(cell.char().unwrap_or(' ')),
                 }
             }
+            if index < rows.end {
+                starts = text.len();
+            }
+            // The last possible start needs `k` code points and the one after them,
+            // which tells whether its last cell ends there.
+            let enough = index + 1 >= rows.end && text.len() >= starts + k;
+            if enough || !self.continues(index, row) {
+                break;
+            }
+            index += 1;
         }
-        let k = query.chars.len();
-        for start in 0..text.len().saturating_sub(k - 1) {
+        for start in 0..starts.min(text.len().saturating_sub(k - 1)) {
             let window = &text[start..start + k];
             let ends_cell = text.get(start + k).is_none_or(|next| next.3);
             if window[0].3

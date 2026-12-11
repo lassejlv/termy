@@ -152,3 +152,70 @@ fn viewport_mapping_and_scrolling_to_a_line() {
     t.scroll_to_line(4);
     assert_eq!(t.display_offset(), 0);
 }
+
+/// Every match, stepping with `search` from the previous one.
+fn stepped(t: &Terminal, q: &Query, direction: Direction) -> Vec<Match> {
+    std::iter::successors(t.search(q, None, direction), |m| {
+        t.search(q, Some(m.start), direction)
+    })
+    .collect()
+}
+
+#[test]
+fn stepping_through_a_long_wrapped_line_agrees_with_search_all() {
+    let mut t = Terminal::new(TerminalOptions {
+        cols: 7,
+        rows: 3,
+        scrollback_lines: 1000,
+        ..Default::default()
+    });
+    // One logical line of ~100 rows: matches start on every row, cross row
+    // ends, sit beside wide characters and clusters, and follow a newline.
+    let text = "ab 中é ab\u{301}x 文ab a".repeat(30);
+    t.feed(format!("{text}\r\n{text}").as_bytes());
+    for needle in ["ab", "a", "b 中", "é a", "文ab", "ab\u{301}", "x 文"] {
+        let q = query(needle, Case::Sensitive);
+        let all = t.search_all(&q);
+        assert!(all.len() > 10, "{needle:?}");
+        assert_eq!(
+            stepped(&t, &q, Direction::Forward),
+            all,
+            "{needle:?} forward"
+        );
+        let mut back = stepped(&t, &q, Direction::Backward);
+        back.reverse();
+        assert_eq!(back, all, "{needle:?} backward");
+    }
+}
+
+#[test]
+fn stepping_through_a_long_wrapped_line_costs_the_rows_passed() {
+    // A minified file is one logical line through the whole scrollback. Walking
+    // its matches one search at a time must not rescan the line for each one.
+    let mut t = Terminal::new(TerminalOptions {
+        cols: 80,
+        rows: 10,
+        scrollback_lines: 2000,
+        ..Default::default()
+    });
+    t.feed("x=1;fü(x);".repeat(16_000).as_bytes());
+    assert!(t.lines().end - t.lines().start > 1500);
+    for needle in ["x=", "fü"] {
+        let q = query(needle, Case::Sensitive);
+        let start = std::time::Instant::now();
+        let all = t.search_all(&q);
+        let once = start.elapsed();
+        let start = std::time::Instant::now();
+        let mut from = None;
+        for _ in 0..1000 {
+            from = t.search(&q, from, Direction::Forward).map(|m| m.start);
+        }
+        let stepped = start.elapsed();
+        assert_eq!(from, Some(all[999].start));
+        // Rescanning the line per call costs about 500 passes over it.
+        assert!(
+            stepped < once * 20,
+            "{needle:?}: 1000 steps {stepped:?}, one full pass {once:?}"
+        );
+    }
+}
