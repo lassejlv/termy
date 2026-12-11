@@ -10,14 +10,17 @@ impl Grid {
     /// Shrinking the height first drops blank rows below the cursor, then moves
     /// rows from the top into scrollback; growing pulls rows back from scrollback,
     /// then adds blank rows. With `reflow`, soft-wrapped lines are rewrapped to the
-    /// new width; otherwise rows are cut or padded.
+    /// new width; otherwise rows are cut or padded. A width change renumbers
+    /// lines from the same first line number.
     pub fn resize(&mut self, cols: u16, rows: u16, cursor: &mut (u16, u16), reflow: bool) {
         if cols != self.cols {
+            let first_line = self.first_line;
             *self = if reflow {
                 self.rewrapped(cols, cursor)
             } else {
                 self.cut(cols, cursor)
             };
+            self.first_line = first_line;
         }
         self.set_rows(rows, cursor);
     }
@@ -38,6 +41,7 @@ impl Grid {
             while self.history_len() > self.max_history {
                 let slot = self.lines.pop_front().expect("history is not empty");
                 self.free.push(slot);
+                self.first_line += 1;
             }
         } else {
             let extra = rows - self.rows;

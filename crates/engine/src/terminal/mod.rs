@@ -14,6 +14,7 @@ mod esc;
 mod event;
 mod gc;
 mod kitty;
+mod lines;
 mod memo;
 mod modes;
 mod osc;
@@ -29,7 +30,7 @@ pub use osc::{Hyperlink, encode_clipboard_reply};
 pub use palette::{Palette, Rgb};
 
 use crate::cell::{Cell, CellFlags};
-use crate::grid::{Grid, RowView};
+use crate::grid::Grid;
 use crate::input::{InputModes, MouseEncoding, MouseMode};
 use crate::intern::Interner;
 use crate::parser::{Params, Parser, Perform};
@@ -317,12 +318,6 @@ impl Terminal {
         &self.title
     }
 
-    /// Row `y` of the viewport, which is scrolled `display_offset` lines into history.
-    pub fn viewport_row(&self, y: u16) -> RowView<'_> {
-        self.grid
-            .line(self.grid.history_len() - self.display_offset + y as usize)
-    }
-
     /// The style of `id`; ids this terminal never handed out read as the default style.
     pub fn style(&self, id: StyleId) -> &Style {
         let key = self.styles.try_get(id.0 as u32);
@@ -377,28 +372,6 @@ impl Terminal {
 
     pub fn clear_damage(&mut self) {
         self.damage.clear();
-    }
-
-    /// Scrolls the viewport through history; positive `delta` moves up (back in time).
-    pub fn scroll_display(&mut self, delta: isize) {
-        let max = self.grid.history_len() as isize;
-        let offset = (self.display_offset as isize)
-            .saturating_add(delta)
-            .clamp(0, max) as usize;
-        if offset != self.display_offset {
-            self.display_offset = offset;
-            self.damage.mark_all();
-        }
-    }
-
-    /// Lines the viewport is scrolled back into history.
-    pub fn display_offset(&self) -> usize {
-        self.display_offset
-    }
-
-    /// Lines of scrollback on the active screen.
-    pub fn history_len(&self) -> usize {
-        self.grid.history_len()
     }
 
     pub fn is_alt_screen(&self) -> bool {

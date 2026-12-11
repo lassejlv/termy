@@ -25,6 +25,9 @@ pub(crate) struct Grid {
     cells: Vec<Cell>,
     meta: Vec<RowMeta>,
     free: Vec<u32>,
+    /// Absolute number of `lines[0]`: how many lines have left the front of
+    /// scrollback, so line numbers stay stable while history is evicted.
+    first_line: u64,
 }
 
 impl Grid {
@@ -46,6 +49,7 @@ impl Grid {
             cells: Vec::with_capacity(cols as usize * rows as usize),
             meta: Vec::with_capacity(rows as usize),
             free: Vec::new(),
+            first_line: 0,
         }
     }
 
@@ -70,6 +74,11 @@ impl Grid {
 
     pub fn total_lines(&self) -> usize {
         self.lines.len()
+    }
+
+    /// Absolute number of the oldest line (see `Grid::first_line`).
+    pub fn first_line(&self) -> u64 {
+        self.first_line
     }
 
     /// Line `index` counting from the oldest scrollback line.
@@ -146,6 +155,7 @@ impl Grid {
         if to_history && top == 0 && self.max_history > 0 {
             for _ in 0..n {
                 let slot = if self.history_len() >= self.max_history {
+                    self.first_line += 1;
                     self.lines.pop_front().expect("history is not empty")
                 } else {
                     self.alloc_slot()
@@ -210,6 +220,7 @@ impl Grid {
         for y in 0..self.rows {
             fresh.push_line(self.row(y));
         }
+        fresh.first_line = self.first_line + self.history_len() as u64;
         *self = fresh;
     }
 

@@ -7,6 +7,7 @@ pub mod input;
 mod intern;
 pub mod parser;
 pub mod pty;
+mod search;
 pub mod session;
 mod style;
 mod terminal;
@@ -22,6 +23,7 @@ pub use input::{
 };
 pub use parser::{Params, Parser, Perform};
 pub use pty::{Pty, PtyOptions};
+pub use search::{Case, Direction, Match, Point, Query};
 pub use session::{Session, SessionOptions};
 pub use style::{Attrs, Color, Style, StyleId, Underline};
 pub use terminal::{

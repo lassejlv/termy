@@ -1,0 +1,95 @@
+//! The active screen's lines: the scrollback viewport, absolute line
+//! numbers, and search over them.
+
+use super::Terminal;
+use crate::grid::RowView;
+use crate::search::{Direction, Haystack, Match, Point, Query};
+use std::ops::Range;
+
+impl Terminal {
+    /// Row `y` of the viewport, which is scrolled `display_offset` lines into history.
+    pub fn viewport_row(&self, y: u16) -> RowView<'_> {
+        self.grid
+            .line(self.grid.history_len() - self.display_offset + y as usize)
+    }
+
+    /// Scrolls the viewport through history; positive `delta` moves up (back in time).
+    pub fn scroll_display(&mut self, delta: isize) {
+        let max = self.grid.history_len() as isize;
+        let offset = (self.display_offset as isize)
+            .saturating_add(delta)
+            .clamp(0, max) as usize;
+        if offset != self.display_offset {
+            self.display_offset = offset;
+            self.damage.mark_all();
+        }
+    }
+
+    /// Lines the viewport is scrolled back into history.
+    pub fn display_offset(&self) -> usize {
+        self.display_offset
+    }
+
+    /// Lines of scrollback on the active screen.
+    pub fn history_len(&self) -> usize {
+        self.grid.history_len()
+    }
+
+    /// Absolute numbers of the active screen's lines, the oldest scrollback
+    /// line first and the bottom row last (see [`Point`]).
+    pub fn lines(&self) -> Range<u64> {
+        let first = self.grid.first_line();
+        first..first + self.grid.total_lines() as u64
+    }
+
+    /// Absolute line number of viewport row `y`.
+    pub fn viewport_line(&self, y: u16) -> u64 {
+        self.lines().end - self.rows() as u64 - self.display_offset as u64 + y as u64
+    }
+
+    /// The viewport row showing absolute `line`, if it is visible.
+    pub fn line_viewport_row(&self, line: u64) -> Option<u16> {
+        let top = self.viewport_line(0);
+        (top..top + self.rows() as u64)
+            .contains(&line)
+            .then(|| (line - top) as u16)
+    }
+
+    /// Scrolls the viewport as little as needed to show absolute `line`.
+    pub fn scroll_to_line(&mut self, line: u64) {
+        let top = self.viewport_line(0);
+        let rows = self.rows() as u64;
+        let delta = if line < top {
+            (top - line) as isize
+        } else if line >= top + rows {
+            -((line - (top + rows - 1)) as isize)
+        } else {
+            0
+        };
+        self.scroll_display(delta);
+    }
+
+    /// The first match of `query` after `from` toward newer lines, or the last
+    /// one before it toward older lines, on the active screen; without `from`,
+    /// from the oldest or the newest line. Scans line by line from `from`.
+    pub fn search(
+        &self,
+        query: &Query,
+        from: Option<Point>,
+        direction: Direction,
+    ) -> Option<Match> {
+        self.haystack().find(query, from, direction)
+    }
+
+    /// Every match of `query` on the active screen, oldest first.
+    pub fn search_all(&self, query: &Query) -> Vec<Match> {
+        self.haystack().find_all(query)
+    }
+
+    pub(crate) fn haystack(&self) -> Haystack<'_> {
+        Haystack {
+            grid: &self.grid,
+            graphemes: &self.graphemes,
+        }
+    }
+}

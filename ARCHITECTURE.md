@@ -31,6 +31,7 @@ Everything public is re-exported from `lib.rs`. Linux, macOS and Windows (ConPTY
 | `grid` | `Screen` rows storage, scrollback ring, scroll regions, resize (reflow) | core |
 | `terminal` | `Terminal`: implements `Perform`; cursor, modes, SGR, tabs, charsets, alt screen, OSC, DSR/DA replies, events, damage | core |
 | `width` | Unicode East Asian width / zero-width tables generated into const arrays; `char_width(u32) -> u8` | core |
+| `search` | Literal search over scrollback + screen: `Query` (case-sensitive, insensitive, smart), `Match` / `Point` in absolute line numbers | core |
 | `pty` | `Pty`: spawn a child on a pseudo-terminal, read/write/resize/wait/kill; posix_openpt on Unix, ConPTY on Windows; raw bindings declared in `pty/unix_sys.rs` / `pty/windows_sys.rs` (no libc / windows-sys crates) | io |
 | `input` | Key, mouse, paste and focus encoding (legacy xterm + kitty keyboard protocol) given `InputModes` | io |
 | `config` | `Config` + a small TOML-subset parser in `config/toml.rs` | io |
@@ -82,7 +83,7 @@ Styles are interned per terminal as (style, hyperlink id) so cells stay 8 bytes;
 
 ### grid
 
-Every line (scrollback first, then the screen) is a slot in one cell slab; a ring of slot indices orders them. Scrolling the full screen is an O(1) slot-index move, a region scroll rotates the region's slot indices, never a cell copy. Each slot stores how many leading cells are initialized, so recycling or clearing a row is O(1) and cells past that length read as blank. Rows carry a soft-wrap flag; resize reflows soft-wrapped lines on the primary screen and cuts/pads on the alternate screen. Scrollback has a line limit from config.
+Every line (scrollback first, then the screen) is a slot in one cell slab; a ring of slot indices orders them. Scrolling the full screen is an O(1) slot-index move, a region scroll rotates the region's slot indices, never a cell copy. Each slot stores how many leading cells are initialized, so recycling or clearing a row is O(1) and cells past that length read as blank. Rows carry a soft-wrap flag; resize reflows soft-wrapped lines on the primary screen and cuts/pads on the alternate screen. Scrollback has a line limit from config. Lines have absolute numbers (the oldest line's number grows as scrollback evicts it), so positions survive new output; a width change renumbers from the same first number.
 
 ```rust
 pub struct RowView<'a> { .. }
@@ -124,6 +125,13 @@ impl Terminal {
     pub fn scroll_display(&mut self, delta: isize);       // scrollback viewing, positive = up into history
     pub fn display_offset(&self) -> usize;
     pub fn history_len(&self) -> usize;
+    // Lines and search (active screen)
+    pub fn lines(&self) -> Range<u64>;                      // absolute line numbers, oldest scrollback line .. bottom row
+    pub fn viewport_line(&self, y: u16) -> u64;
+    pub fn line_viewport_row(&self, line: u64) -> Option<u16>;
+    pub fn scroll_to_line(&mut self, line: u64);          // least scroll that shows `line`
+    pub fn search(&self, q: &Query, from: Option<Point>, dir: Direction) -> Option<Match>; // next/previous from a position
+    pub fn search_all(&self, q: &Query) -> Vec<Match>;
     pub fn text(&self) -> String;                          // visible screen as text, for tests
 }
 pub fn encode_clipboard_reply(selection: u8, data: &[u8], out: &mut Vec<u8>); // answer to Event::ClipboardLoad
@@ -134,6 +142,18 @@ Damage marks viewport rows touched by output; the renderer also redraws the rows
 Coverage target: everything `vttest` main menus 1–2, 5–8 exercise; xterm SGR incl. 256/truecolor and colon forms; DECSTBM/DECSLRM; insert/delete line/char; erase variants; tab stops; DECSC/DECRC; alt screen 47/1047/1049; origin mode; autowrap with pending-wrap; charsets (DEC special graphics); bracketed paste 2004; mouse modes 1000/1002/1003/1006; focus 1004; synchronized output 2026; cursor style DECSCUSR; OSC 0/2 title, 4/10/11/12/104 colors, 7 cwd, 8 hyperlinks, 52 clipboard; DA1/DA2/DSR/DECRQM replies; kitty keyboard protocol flags (CSI > u, < u, = u, ? u).
 
 As built: vttest menus 1, 2, 6, 7, 8 (and 3 for the VT100 sets) match their reference screens when driven through `Pty` + `Terminal` at 80x24, except where a screen needs 132 columns: DECCOLM clears the screen, resets margins and homes the cursor like a VT100 but leaves the width to the window. Also implemented: DECSCA/DECSED/DECSEL, REP, DECALN, VT52 mode, G0-G3 with SS2/SS3/LS2/LS3, DECRQSS (m, r, s, SP q, " q), XTVERSION, DA3, DECREQTPARM, XTWINOPS 18/22/23, OSC 52 read requests as events. Grapheme clusters are always on (DECRQM 2027 reports permanently set). Deliberately absent: 8-bit C1 controls, GR (8-bit) charsets, double-width/height lines, sixel/kitty graphics, rectangle operations (DECFRA/DECCRA/DECERA).
+
+### search
+
+```rust
+pub struct Point { pub line: u64, pub col: u16 }          // absolute line number, column
+pub struct Match { pub start: Point, pub end: Point }      // first and last cell, inclusive
+pub enum Case { Sensitive, Insensitive, Smart }           // Smart: insensitive unless the text has an uppercase letter
+pub enum Direction { Forward, Backward }
+impl Query { pub fn new(text: &str, case: Case) -> Option<Query>; } // None for empty text
+```
+
+Lines are searched as text: a cell contributes its character or grapheme cluster, a blank cell inside a row's written part a space, wide and wrap spacers nothing, and soft-wrapped rows continue their line, so a match can span rows. Matches start and end on cell boundaries (a cluster is matched whole). Case-insensitive search folds each code point to its lowercase form when that is a single code point. `search` scans line by line from its starting position and stops at the first match; regular expressions are out of scope. Printable-ASCII text is matched straight from the cells: 16 cells at a time are tested for the first character (SSE2 on x86_64) and rows are prefetched ahead, about 1 GB/s of text over 100 000 lines of scrollback on capy-box (`cargo bench -p termy-engine`), close to the memory bandwidth of reading 8-byte cells.
 
 ### input
 

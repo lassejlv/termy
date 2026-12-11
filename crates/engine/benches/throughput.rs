@@ -11,7 +11,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use termy_engine::{Params, Parser, Perform, Terminal, TerminalOptions};
+use termy_engine::{Case, Params, Parser, Perform, Query, Terminal, TerminalOptions};
 
 /// Counts live heap bytes.
 struct Counting;
@@ -135,6 +135,43 @@ fn memory() {
     );
 }
 
+/// Search over 100 000 lines of ASCII scrollback: a needle that never occurs
+/// (every cell is scanned) and a common word, case-sensitive and not.
+fn search() {
+    let mut t = Terminal::new(TerminalOptions {
+        cols: 120,
+        rows: 40,
+        scrollback_lines: 100_000,
+        ..Default::default()
+    });
+    let data = streams::ascii(16 << 20, 5);
+    t.feed(&data);
+    let lines = t.lines();
+    // Text kept: the stream's text bytes in proportion to the lines kept.
+    let fed_lines = data.iter().filter(|&&b| b == b'\n').count();
+    let text_bytes = data.len() - 2 * fed_lines;
+    let bytes = text_bytes * (lines.end - lines.start) as usize / fed_lines;
+    println!(
+        "Terminal::search_all over {} lines ({:.1} MB of text), best of {RUNS}:",
+        lines.end - lines.start,
+        bytes as f64 / 1e6
+    );
+    for (name, needle, case) in [
+        ("absent", "zebra!", Case::Sensitive),
+        ("absent, any case", "zebra!", Case::Insensitive),
+        ("common word", "cursor", Case::Sensitive),
+    ] {
+        let query = Query::new(needle, case).unwrap();
+        let mut count = 0;
+        let time = best(|| {
+            let start = Instant::now();
+            count = t.search_all(&query).len();
+            start.elapsed()
+        });
+        report(&format!("{name} ({count})"), bytes, time);
+    }
+}
+
 fn main() {
     let workloads = [
         ("ascii", streams::ascii(SIZE, 1)),
@@ -151,4 +188,5 @@ fn main() {
         report(name, data.len(), best(|| parse(data)));
     }
     memory();
+    search();
 }
