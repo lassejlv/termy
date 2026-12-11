@@ -99,12 +99,15 @@ impl Terminal {
         };
         let st = if bell_terminated { "\x07" } else { "\x1b\\" };
         match command {
-            0 => {
-                self.icon = text_prefix(rest, MAX_TITLE);
-                self.set_title(text_prefix(rest, MAX_TITLE));
+            0..=2 => {
+                let text = text_prefix(&self.title_text(rest), MAX_TITLE);
+                if command != 2 {
+                    self.icon = text.clone();
+                }
+                if command != 1 {
+                    self.set_title(text);
+                }
             }
-            1 => self.icon = text_prefix(rest, MAX_TITLE),
-            2 => self.set_title(text_prefix(rest, MAX_TITLE)),
             4 => self.osc_palette(rest, st),
             5 => self.osc_special_colors(rest, st),
             7 => self.osc_cwd(rest),
@@ -114,6 +117,7 @@ impl Terminal {
             21 => self.osc_kitty_colors(rest, st),
             22 => self.osc_pointer_shape(rest, st),
             46 => self.osc_log_file(rest),
+            60..=62 => self.report_allowed(command, rest, st),
             50 => self.osc_font(rest, st),
             52 => self.osc_clipboard(rest),
             99 => self.osc_kitty_notification(rest, st),

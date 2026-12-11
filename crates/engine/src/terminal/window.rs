@@ -13,7 +13,7 @@ use super::{Event, Margins, Terminal};
 use crate::parser::Params;
 
 /// Largest screen dimension a program may ask for.
-const MAX_REQUESTED: u16 = 1000;
+pub(super) const MAX_REQUESTED: u16 = 1000;
 
 /// A window operation a program asked for (XTWINOPS, OSC 1337 StealFocus). The engine never
 /// performs one: the embedder does what its user allows, or nothing.
@@ -199,6 +199,7 @@ impl Terminal {
             self.title.clone()
         };
         let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        let text = self.title_report(&text);
         self.reply(format_args!("\x1b]{}{text}\x1b\\", kind as char));
     }
 
@@ -217,7 +218,10 @@ impl Terminal {
     pub(super) fn set_column_mode(&mut self, wide: bool) {
         self.request_size(if wide { 132 } else { 80 }, self.rows());
         self.margins = Margins::full(self.cols(), self.rows());
-        self.erase_display(2, false);
+        // DECNCSM (mode 95) keeps the screen.
+        if !self.modes.keep_screen_on_columns {
+            self.erase_display(2, false);
+        }
         self.goto(0, 0);
     }
 
@@ -230,7 +234,7 @@ impl Terminal {
         }
     }
 
-    fn request_size(&mut self, cols: u16, rows: u16) {
+    pub(super) fn request_size(&mut self, cols: u16, rows: u16) {
         if !self.modes.allow_resize || (cols, rows) == (self.cols(), self.rows()) {
             return;
         }

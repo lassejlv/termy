@@ -30,8 +30,11 @@ impl Terminal {
 
     pub(super) fn carriage_return(&mut self) {
         self.cursor.pending_wrap = false;
-        self.cursor.x = if self.cursor.x >= self.margins.left {
-            self.margins.left
+        let (m, options) = (self.margins, self.modes.margin_options);
+        self.cursor.x = if self.cursor.x > m.right && options & 2 != 0 {
+            0
+        } else if self.cursor.x >= m.left || options & 1 != 0 {
+            m.left
         } else {
             0
         };
@@ -121,8 +124,50 @@ impl Terminal {
         } else {
             0
         };
+        if self.modes.autowrap && (self.modes.reverse_wrap || self.modes.reverse_wrap_extended) {
+            return self.reverse_wrap_back(n.max(1), left);
+        }
         self.cursor.x = self.cursor.x.saturating_sub(n).max(left);
         self.cursor.pending_wrap = false;
+    }
+
+    /// BS and CUB under reverse wraparound (45), as xterm: past the left margin the cursor
+    /// continues at the right margin of the line above if that line wrapped onto this one.
+    /// The extended form (1045) wraps across any line and from the top margin to the bottom.
+    fn reverse_wrap_back(&mut self, mut count: u16, left: u16) {
+        let extended = self.modes.reverse_wrap_extended;
+        let m = self.margins;
+        if self.cursor.pending_wrap {
+            self.cursor.pending_wrap = false;
+            count -= 1;
+            if count == 0 {
+                return;
+            }
+        }
+        if self.cursor.x == left && !extended && self.cursor.y <= m.top {
+            self.cursor.y = m.top;
+            return;
+        }
+        loop {
+            let amount = (self.cursor.x - left).min(count);
+            count -= amount;
+            self.cursor.x -= amount;
+            if count == 0 {
+                return;
+            }
+            if self.cursor.y == m.top {
+                if !extended {
+                    return;
+                }
+                (self.cursor.x, self.cursor.y) = (m.right, m.bottom);
+            } else if self.cursor.y == 0 || !extended && !self.grid.row(self.cursor.y - 1).wrapped()
+            {
+                return;
+            } else {
+                (self.cursor.x, self.cursor.y) = (m.right, self.cursor.y - 1);
+            }
+            count -= 1;
+        }
     }
 
     /// CUP: zero-based `row`/`col`, relative to the margins in origin mode.

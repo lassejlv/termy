@@ -10,11 +10,11 @@ use crate::style::{Attrs, Underline};
 
 /// A rectangle of screen cells, inclusive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Rect {
-    top: u16,
-    left: u16,
-    bottom: u16,
-    right: u16,
+pub(super) struct Rect {
+    pub top: u16,
+    pub left: u16,
+    pub bottom: u16,
+    pub right: u16,
 }
 
 /// DECCARA and DECRARA attributes, by SGR number.
@@ -31,7 +31,7 @@ const CHANGEABLE: [(u16, Attrs); 7] = [
 impl Terminal {
     /// The rectangle in parameters `first` to `first + 3` (top, left, bottom, right);
     /// `None` when it is empty.
-    fn rect(&self, params: &Params, first: usize) -> Option<Rect> {
+    pub(super) fn rect(&self, params: &Params, first: usize) -> Option<Rect> {
         self.corners(params, first)
             .filter(|r| r.top <= r.bottom && r.left <= r.right)
     }

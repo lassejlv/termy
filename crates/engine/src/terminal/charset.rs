@@ -30,6 +30,20 @@ impl Charset {
         }
     }
 
+    /// The final byte that designates it (DECCIR's Sdesig).
+    pub fn designator(self) -> char {
+        match self {
+            Charset::Ascii => 'B',
+            Charset::DecSpecial => '0',
+            Charset::Uk | Charset::Latin1 => 'A',
+        }
+    }
+
+    /// A 96-character set.
+    pub fn is_96(self) -> bool {
+        self == Charset::Latin1
+    }
+
     fn map(self, c: char) -> char {
         match self {
             Charset::Latin1 => match c {
@@ -95,6 +109,17 @@ impl Charsets {
     /// Uses G`g` for the next character only (SS2, SS3).
     pub fn single_shift(&mut self, g: u8) {
         self.single_shift = Some(g & 3);
+        self.update();
+    }
+
+    /// GL, a pending single shift and G0-G3 (DECCIR).
+    pub fn state(&self) -> (u8, Option<u8>, [Charset; 4]) {
+        (self.gl, self.single_shift, self.g)
+    }
+
+    /// Puts back what [`Charsets::state`] gave (DECRSPS).
+    pub fn restore(&mut self, gl: u8, single_shift: Option<u8>, g: [Charset; 4]) {
+        (self.gl, self.single_shift, self.g) = (gl & 3, single_shift, g);
         self.update();
     }
 

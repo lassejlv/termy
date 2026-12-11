@@ -47,6 +47,22 @@ pub(super) struct Modes {
     pub rect_extent: bool,
     /// XTCHECKSUM bits for DECRQCRA.
     pub checksum: u8,
+    /// XTSMTITLE 0 / 1: titles are set / queried in hex.
+    pub title_set_hex: bool,
+    pub title_query_hex: bool,
+    /// DECBKM (67): the backarrow key sends BS, not DEL.
+    pub backarrow_bs: bool,
+    /// DECNCSM (95): DECCOLM doesn't clear the screen.
+    pub keep_screen_on_columns: bool,
+    /// Reverse wraparound (45): BS and CUB continue on the line above when it wrapped.
+    pub reverse_wrap: bool,
+    /// Extended reverse wraparound (1045): across any line, and from the top to the bottom.
+    pub reverse_wrap_extended: bool,
+    /// DECSCL conformance level, 61-65.
+    pub level: u8,
+    /// XTMARGINS: CR goes to the left margin also from left of it (1), and to column one
+    /// from right of the right margin (2).
+    pub margin_options: u8,
     /// 1007: the wheel sends cursor keys on the alternate screen.
     pub alternate_scroll: bool,
     /// XTSHIFTESCAPE: the application wants Shift+mouse reported.
@@ -109,6 +125,14 @@ impl Default for Modes {
             c1_8bit: false,
             rect_extent: false,
             checksum: 0,
+            title_set_hex: false,
+            title_query_hex: false,
+            backarrow_bs: false,
+            keep_screen_on_columns: false,
+            reverse_wrap: false,
+            reverse_wrap_extended: false,
+            level: 62,
+            margin_options: 0,
             vt52: false,
             vt52_address: None,
         }
@@ -126,6 +150,8 @@ impl Modes {
         self.app_cursor = d.app_cursor;
         self.app_keypad = d.app_keypad;
         self.left_right_margins = d.left_right_margins;
+        self.reverse_wrap = d.reverse_wrap;
+        self.reverse_wrap_extended = d.reverse_wrap_extended;
     }
 }
 
@@ -174,6 +200,10 @@ impl Terminal {
             25 => self.modes.cursor_visible = on,
             40 => self.modes.allow_resize = on,
             46 => self.set_logging(on),
+            45 => self.modes.reverse_wrap = on,
+            1045 => self.modes.reverse_wrap_extended = on,
+            67 => self.modes.backarrow_bs = on,
+            95 => self.modes.keep_screen_on_columns = on,
             9 | 1000 | 1002 | 1003 => self.modes.mouse_tracking = if on { mode } else { 0 },
             1001 => {
                 self.modes.mouse_tracking = if on { mode } else { 0 };
@@ -265,8 +295,15 @@ impl Terminal {
     }
 
     pub(super) fn report_dec_mode(&mut self, mode: u16) {
+        let value = self.dec_mode_value(mode);
+        self.reply(format_args!("\x1b[?{mode};{value}$y"));
+    }
+
+    /// DECRQM's answer for DEC private mode `mode`: 1 set, 2 reset, 3 / 4 permanently, 0 not
+    /// recognized.
+    pub(super) fn dec_mode_value(&self, mode: u16) -> u8 {
         let m = &self.modes;
-        let value = match mode {
+        match mode {
             1 => state(m.app_cursor),
             2 => state(!m.vt52),
             3 => state(self.cols() == 132),
@@ -276,6 +313,13 @@ impl Terminal {
             12 => state(self.cursor_blink),
             25 => state(m.cursor_visible),
             40 => state(m.allow_resize),
+            45 => state(m.reverse_wrap),
+            1045 => state(m.reverse_wrap_extended),
+            67 => state(m.backarrow_bs),
+            95 => state(m.keep_screen_on_columns),
+            // Autorepeat is the keyboard's; jump scrolling, no Tektronix, no national sets.
+            8 => PERMANENTLY_SET,
+            4 | 38 | 42 => PERMANENTLY_RESET,
             46 if self.security.allow_log_file => state(m.logging),
             46 => PERMANENTLY_RESET,
             9 | 1000 | 1002 | 1003 => state(m.mouse_tracking == mode),
@@ -304,8 +348,7 @@ impl Terminal {
             2500 => state(self.bidi.mirror_boxes),
             2501 => state(self.bidi.autodetect),
             _ => NOT_RECOGNIZED,
-        };
-        self.reply(format_args!("\x1b[?{mode};{value}$y"));
+        }
     }
 }
 

@@ -287,3 +287,29 @@ fn kitty_clipboard_protocol() {
         termy_terminal_free(t);
     }
 }
+
+#[test]
+fn pointer_hiding_and_bell_volume() {
+    let t = termy_terminal_new(20, 3, 100);
+    unsafe {
+        assert_eq!(
+            termy_terminal_pointer_hide(t),
+            TERMY_POINTER_HIDE_UNLESS_TRACKING
+        );
+        assert_eq!(termy_terminal_bell_volume(t), 8);
+        feed(t, b"\x1b[>0p\x1b[3 t");
+        assert_eq!(termy_terminal_pointer_hide(t), TERMY_POINTER_HIDE_NEVER);
+        assert_eq!(termy_terminal_bell_volume(t), 3);
+        feed(t, b"\x1b[>3p");
+        assert_eq!(
+            termy_terminal_pointer_hide(t),
+            TERMY_POINTER_HIDE_EVEN_OUTSIDE
+        );
+        assert_eq!(
+            termy_terminal_pointer_hide(null()),
+            TERMY_POINTER_HIDE_UNLESS_TRACKING
+        );
+        assert_eq!(termy_terminal_bell_volume(null()), 8);
+        termy_terminal_free(t);
+    }
+}

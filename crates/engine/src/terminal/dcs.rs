@@ -49,12 +49,16 @@ enum Request {
     Decrqss,
     /// `DCS + q Pt ST`
     Xtgettcap,
+    /// `DCS + Q Pt ST` (XTGETXRES)
+    Xtgetxres,
     /// `DCS P1 ; P2 ; P3 q` sixel data `ST`
     Sixel,
     /// `DCS Pc ; Pl | key/hex ; ... ST` (DECUDK)
     Udk,
     /// `DCS Pm p` ReGIS `ST`
     Regis,
+    /// `DCS 1 $ t` / `DCS 2 $ t` (DECRSPS): cursor information or tab stops.
+    Restore { tabs: bool },
 }
 
 #[derive(Debug, Default)]
@@ -69,6 +73,7 @@ impl Dcs {
         self.request = match (ignore, intermediates, action) {
             (false, [b'$'], b'q') => Request::Decrqss,
             (false, [b'+'], b'q') => Request::Xtgettcap,
+            (false, [b'+'], b'Q') => Request::Xtgetxres,
             _ => Request::None,
         };
     }
@@ -105,6 +110,12 @@ impl Terminal {
                 self.dcs.request = Request::Regis;
                 self.regis_start(params);
             }
+            (false, [b'$'], b't') if matches!(params.get(0), Some(1 | 2)) => {
+                self.dcs.data.clear();
+                self.dcs.request = Request::Restore {
+                    tabs: params.get(0) == Some(2),
+                };
+            }
             _ => self.dcs.hook(params, intermediates, ignore, action),
         }
     }
@@ -126,9 +137,14 @@ impl Terminal {
         match std::mem::take(&mut self.dcs.request) {
             Request::Decrqss => self.decrqss(),
             Request::Xtgettcap => self.xtgettcap(),
+            Request::Xtgetxres => self.xtgetxres(),
             Request::Sixel => self.sixel_finish(),
             Request::Udk => self.udk_finish(),
             Request::Regis => self.regis_finish(),
+            Request::Restore { tabs } => {
+                let data = std::mem::take(&mut self.dcs.data);
+                self.restore_presentation(tabs, &data);
+            }
             Request::None => {}
         }
     }
@@ -162,6 +178,24 @@ impl Terminal {
         self.dcs.data = data;
     }
 
+    /// XTGETXRES: there are no X resources; each name (hex) is answered as unknown, and a name
+    /// that isn't hex isn't echoed (see `xtgettcap`).
+    fn xtgetxres(&mut self) {
+        let data = std::mem::take(&mut self.dcs.data);
+        for hex_name in data.split(|&b| b == b';') {
+            let name: &[u8] = if hex_decode(hex_name).is_some() {
+                hex_name
+            } else {
+                b""
+            };
+            let mut reply = b"\x1bP0+R".to_vec();
+            reply.extend_from_slice(name);
+            reply.extend_from_slice(b"\x1b\\");
+            self.reply_bytes(&reply);
+        }
+        self.dcs.data = data;
+    }
+
     fn decrqss(&mut self) {
         let m = self.margins;
         let value = match self.dcs.data.as_slice() {
@@ -177,6 +211,19 @@ impl Terminal {
                 Some(format!("{} q", base + !self.cursor_blink as u8))
             }
             b"\"q" => Some(format!("{}\"q", self.cursor.pen.protected as u8)),
+            b"\"p" => {
+                let controls = if self.modes.c1_8bit { 0 } else { 1 };
+                Some(format!("{};{controls}\"p", self.modes.level))
+            }
+            b"t" => Some(format!("{}t", self.rows())),
+            b"$|" => Some(format!("{}$|", self.cols())),
+            b"*|" => Some(format!("{}*|", self.rows())),
+            b"*x" => Some(format!("{}*x", if self.modes.rect_extent { 2 } else { 1 })),
+            b" t" => Some(format!("{} t", self.bell_volume())),
+            b" u" => Some(format!("{} u", self.margin_bell_volume())),
+            // The main display, no status line (DECSASD / DECSSDT).
+            b"$}" => Some("0$}".to_owned()),
+            b"$~" => Some("0$~".to_owned()),
             _ => None,
         };
         match value {

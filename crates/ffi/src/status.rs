@@ -1,9 +1,9 @@
 //! What programs report about themselves: OSC 7501 program status records, OSC 9;4
-//! progress and the OSC 22 pointer shape.
+//! progress, the OSC 22 pointer shape, XTSMPOINTER and the DECSWBV bell volume.
 
 use std::ffi::c_char;
 
-use termy_engine::{BlockedKind, ProgressState, StatusState};
+use termy_engine::{BlockedKind, PointerMode, ProgressState, StatusState};
 
 use crate::abi::{Error, TermyResult, as_mut, call, query, write, write_str};
 use crate::terminal::{TermyTerminal, terminal};
@@ -21,6 +21,12 @@ pub const TERMY_PROGRESS_NORMAL: TermyProgressState = 1;
 pub const TERMY_PROGRESS_ERROR: TermyProgressState = 2;
 pub const TERMY_PROGRESS_INDETERMINATE: TermyProgressState = 3;
 pub const TERMY_PROGRESS_PAUSED: TermyProgressState = 4;
+
+pub type TermyPointerHide = u32;
+pub const TERMY_POINTER_HIDE_NEVER: TermyPointerHide = 0;
+pub const TERMY_POINTER_HIDE_UNLESS_TRACKING: TermyPointerHide = 1;
+pub const TERMY_POINTER_HIDE_ALWAYS: TermyPointerHide = 2;
+pub const TERMY_POINTER_HIDE_EVEN_OUTSIDE: TermyPointerHide = 3;
 
 pub type TermyBlockedKind = u32;
 pub const TERMY_BLOCKED_NONE: TermyBlockedKind = 0;
@@ -149,4 +155,21 @@ pub unsafe extern "C" fn termy_terminal_pointer_shape(
         let shape = unsafe { terminal(t) }?.pointer_shape();
         unsafe { write_str(shape.map(|s| s.name()), name, len) }
     })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_pointer_hide(t: *const TermyTerminal) -> TermyPointerHide {
+    query(TERMY_POINTER_HIDE_UNLESS_TRACKING, || {
+        Some(match unsafe { terminal(t) }.ok()?.pointer_mode() {
+            PointerMode::Never => TERMY_POINTER_HIDE_NEVER,
+            PointerMode::UnlessTracking => TERMY_POINTER_HIDE_UNLESS_TRACKING,
+            PointerMode::Always => TERMY_POINTER_HIDE_ALWAYS,
+            PointerMode::Hidden => TERMY_POINTER_HIDE_EVEN_OUTSIDE,
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_bell_volume(t: *const TermyTerminal) -> u8 {
+    query(8, || Some(unsafe { terminal(t) }.ok()?.bell_volume()))
 }

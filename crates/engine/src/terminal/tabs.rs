@@ -50,14 +50,14 @@ impl TabStops {
         self.bits.fill(0);
     }
 
-    fn get(&self, x: u16) -> bool {
+    pub fn is_set(&self, x: u16) -> bool {
         self.bits[x as usize / 64] & (1 << (x % 64)) != 0
     }
 
     /// Next stop after `x`, or `limit` when none comes first.
     pub fn next(&self, x: u16, limit: u16) -> u16 {
         (x + 1..limit)
-            .find(|&c| self.get(c))
+            .find(|&c| self.is_set(c))
             .unwrap_or(limit.max(x))
     }
 
@@ -65,7 +65,7 @@ impl TabStops {
     pub fn prev(&self, x: u16, limit: u16) -> u16 {
         (limit..x)
             .rev()
-            .find(|&c| self.get(c))
+            .find(|&c| self.is_set(c))
             .unwrap_or(limit.min(x))
     }
 }

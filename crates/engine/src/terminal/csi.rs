@@ -105,7 +105,7 @@ impl Terminal {
                     self.set_dec_mode(p[0] as u16, action == b'h');
                 }
             }
-            ([b'?'], b'n') => self.dec_device_status(raw),
+            ([b'?'], b'n') => self.dec_device_status(raw, params),
             ([b'?'], b'S') => self.graphics_attributes(params),
             ([b'!'], b'p') => self.soft_reset(),
             ([b'"'], b'p') => self.set_conformance_level(raw, params.get(1).unwrap_or(0)),
@@ -137,6 +137,29 @@ impl Terminal {
             ([b'*'], b'x') => self.select_attribute_extent(raw),
             ([b'*'], b'y') => self.report_checksum(params),
             ([b'#'], b'y') => self.set_checksum_extension(raw),
+            ([b'#'], b'{' | b'p') => self.push_sgr(params),
+            ([b'#'], b'}' | b'q') => self.pop_sgr(),
+            ([b'#'], b'|') => self.report_sgr(params),
+            ([b'$'], b'w') => self.report_presentation(raw),
+            ([b'?'], b'W') if raw == 5 => self.reset_tab_stops(),
+            ([b'>'], b't') => self.title_modes(params, true),
+            ([b'>'], b'T') => self.title_modes(params, false),
+            ([b'>'], b'p') => self.set_pointer_mode(params.get(0).unwrap_or(1)),
+            ([b' '], b't') => self.set_bell_volume(raw, false),
+            ([b' '], b'u') => self.set_bell_volume(raw, true),
+            ([b','], b'|') => self.assign_color(params),
+            ([b'*'], b'|') => self.set_lines_per_screen(raw),
+            ([b'"'], b'v') => self.report_displayed_extent(),
+            ([b'&'], b'u') => self.report_supplemental_set(),
+            ([b'>'], b'g') => self.report_format_keys(raw),
+            ([b'>'], b'e') => self.set_margin_options(params),
+            ([b'?'], b'e') => {
+                let options = self.modes.margin_options;
+                self.reply(format_args!("\x1b[>{options}e"));
+            }
+            ([b'#'], b'S') => self.report_title_position(),
+            ([b'?'], b's') => self.save_dec_modes(params),
+            ([b'?'], b'r') => self.restore_dec_modes(params),
             ([b'\''], b'}') => self.edit_columns(n, true),
             ([b'\''], b'~') => self.edit_columns(n, false),
             ([b'>'], b's') => self.modes.mouse_shift = raw == 1,
@@ -146,7 +169,9 @@ impl Terminal {
             ([b'>'], b'm') => self.set_modify_keys(raw, params.get(1)),
             ([b'>'], b'n') => self.set_modify_keys(raw, None),
             ([b'?'], b'm') => self.report_modify_keys(raw),
-            ([b'>'], b'f') if raw == 4 => self.modes.format_other_keys = params.get(1) == Some(1),
+            ([b'>'], b'f') if raw == 4 || params.is_empty() => {
+                self.modes.format_other_keys = params.get(1) == Some(1)
+            }
             ([b'>'], b'u') => self.kitty[self.alt_active as usize].push(raw as u8),
             ([b'<'], b'u') => self.kitty[self.alt_active as usize].pop(n),
             ([b'='], b'u') => {
@@ -167,7 +192,7 @@ impl Terminal {
         }
     }
 
-    fn dec_device_status(&mut self, request: u16) {
+    fn dec_device_status(&mut self, request: u16, params: &Params) {
         match request {
             996 => self.report_color_scheme(),
             6 => {
@@ -176,6 +201,12 @@ impl Terminal {
             }
             15 => self.reply(format_args!("\x1b[?13n")),
             25 => self.report_udk_status(),
+            // DECMSR: no macro space; DECCKSR: a memory checksum of nothing.
+            62 => self.reply(format_args!("\x1b[0*{{")),
+            63 => {
+                let id = params.get(1).unwrap_or(0);
+                self.reply(format_args!("\x1bP{id}!~0000\x1b\\"));
+            }
             26 => self.reply(format_args!("\x1b[?27;1;0;0n")),
             _ => {}
         }
@@ -216,6 +247,7 @@ impl Terminal {
             return;
         }
         self.soft_reset();
+        self.modes.level = level as u8;
         self.modes.c1_8bit = level > 61 && controls != 1;
     }
 

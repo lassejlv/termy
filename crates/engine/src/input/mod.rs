@@ -51,6 +51,8 @@ pub struct InputModes {
     /// Mode 5522: a paste is announced with the clipboard's types (`Terminal::paste_event`,
     /// [`encode_paste_event`]) instead of sent as text.
     pub paste_events: bool,
+    /// DECBKM (mode 67): Backspace sends BS (and Ctrl+Backspace DEL), legacy encoding only.
+    pub backarrow_bs: bool,
 }
 
 impl Default for InputModes {
@@ -73,6 +75,7 @@ impl Default for InputModes {
             modify_other_keys: 0,
             format_other_keys: false,
             paste_events: false,
+            backarrow_bs: false,
         }
     }
 }

@@ -28,7 +28,10 @@ pub(super) fn encode(ev: &KeyEvent<'_>, modes: &InputModes, out: &mut Vec<u8>) {
         // Mode 7727 (mintty): an unambiguous Escape.
         Key::Escape if modes.app_escape && mods.is_empty() => out.extend_from_slice(b"\x1bO["),
         Key::Escape => alt_prefixed(alt, b"\x1b", out),
-        Key::Backspace => alt_prefixed(alt, if ctrl { b"\x08" } else { b"\x7f" }, out),
+        Key::Backspace => {
+            let bs = ctrl != modes.backarrow_bs;
+            alt_prefixed(alt, if bs { b"\x08" } else { b"\x7f" }, out)
+        }
         Key::Tab => alt_prefixed(
             alt,
             if mods.contains(Mods::SHIFT) {

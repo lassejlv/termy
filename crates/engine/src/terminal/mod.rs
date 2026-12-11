@@ -32,6 +32,7 @@ mod notify;
 mod osc;
 mod palette;
 mod pointer;
+mod presentation;
 mod print;
 mod progress;
 mod prompt;
@@ -40,12 +41,14 @@ mod regis;
 mod security;
 mod session_status;
 mod sgr;
+mod sgr_stack;
 mod shell;
 mod status;
 mod styles;
 mod sync;
 mod tabs;
 mod udk;
+mod vt;
 mod window;
 
 pub use bidi::VisualRow;
@@ -64,6 +67,7 @@ pub use progress::{Progress, ProgressState};
 pub use security::SecurityPolicy;
 pub use shell::Command;
 pub use status::{BlockedKind, ProgramStatus, StatusRecord, StatusState};
+pub use vt::PointerMode;
 pub use window::{ColorScheme, FullScreen, Maximize, WindowOp, WindowState};
 
 use crate::base64;
@@ -230,6 +234,12 @@ pub struct Terminal {
     icon: String,
     window: WindowState,
     badge: String,
+    pointer_mode: PointerMode,
+    bell_volume: u8,
+    margin_bell_volume: u8,
+    /// XTSAVE: DEC private mode values, one per mode.
+    saved_modes: Vec<(u16, bool)>,
+    sgr_stack: Vec<sgr_stack::Saved>,
     /// ReGIS: its interpreter and bitmap once a program used it, and the bitmap's image.
     regis: Option<Box<crate::regis::Regis>>,
     regis_image: Option<crate::image::ImageId>,
@@ -324,6 +334,11 @@ impl Terminal {
             icon: String::new(),
             window: WindowState::default(),
             badge: String::new(),
+            pointer_mode: PointerMode::default(),
+            bell_volume: 8,
+            margin_bell_volume: 8,
+            saved_modes: Vec::new(),
+            sgr_stack: Vec::new(),
             regis: None,
             regis_image: None,
             sync: Default::default(),
@@ -487,6 +502,7 @@ impl Terminal {
             },
             kitty_flags: self.kitty[self.alt_active as usize].current(),
             paste_events: m.paste_events,
+            backarrow_bs: m.backarrow_bs,
             alt_screen: self.alt_active,
             newline: m.newline,
             alternate_scroll: m.alternate_scroll,

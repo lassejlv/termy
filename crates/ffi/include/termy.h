@@ -635,6 +635,20 @@ bool termy_terminal_paste_event(termy_terminal_t *terminal, termy_clipboard_loca
 termy_result_t termy_terminal_pointer_shape(const termy_terminal_t *terminal, const char **name,
                                             size_t *len);
 
+/* When to hide the mouse pointer while the user types (XTSMPOINTER, CSI > Ps p). */
+typedef uint32_t termy_pointer_hide_t;
+#define TERMY_POINTER_HIDE_NEVER 0            /* never */
+#define TERMY_POINTER_HIDE_UNLESS_TRACKING 1  /* unless the program tracks the mouse (default) */
+#define TERMY_POINTER_HIDE_ALWAYS 2           /* always, until the pointer leaves the window */
+#define TERMY_POINTER_HIDE_EVEN_OUTSIDE 3     /* always, also after it leaves and comes back */
+
+/* The program's choice, TERMY_POINTER_HIDE_UNLESS_TRACKING for a NULL terminal. */
+termy_pointer_hide_t termy_terminal_pointer_hide(const termy_terminal_t *terminal);
+
+/* The bell volume the program set with DECSWBV (CSI Ps SP t): 0 or 1 is off, 2-4 low, 5-8
+ * high; 8 until it sets one, and for a NULL terminal. Ring quieter, or not at all. */
+uint8_t termy_terminal_bell_volume(const termy_terminal_t *terminal);
+
 /* ------------------------------------------------------------------------------------------
  * Progress (OSC 9;4)
  *
@@ -1241,6 +1255,7 @@ typedef struct termy_input_modes_t {
   bool format_other_keys;    /* modified keys as CSI code ; mods u */
   bool paste_events;         /* mode 5522: on paste call termy_terminal_paste_event, not
                                 termy_encode_paste */
+  bool backarrow_bs;         /* DECBKM (mode 67): Backspace sends BS, Ctrl+Backspace DEL */
 } termy_input_modes_t;
 
 termy_result_t termy_terminal_input_modes(const termy_terminal_t *terminal,

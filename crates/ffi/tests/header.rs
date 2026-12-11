@@ -164,6 +164,10 @@ fn constants_match() {
         TERMY_CLIPBOARD_UNAVAILABLE,
         TERMY_CLIPBOARD_BUSY,
         TERMY_CLIPBOARD_IO,
+        TERMY_POINTER_HIDE_NEVER,
+        TERMY_POINTER_HIDE_UNLESS_TRACKING,
+        TERMY_POINTER_HIDE_ALWAYS,
+        TERMY_POINTER_HIDE_EVEN_OUTSIDE,
         TERMY_PROGRESS_NONE,
         TERMY_PROGRESS_NORMAL,
         TERMY_PROGRESS_ERROR,
@@ -414,6 +418,7 @@ fn layouts_match() {
             app_cursor, app_keypad, bracketed_paste, focus_events, alt_screen, newline, mouse,
             mouse_encoding, kitty_flags, alternate_scroll, mouse_shift, cell_width, cell_height,
             alt_no_escape, app_escape, modify_other_keys, format_other_keys, paste_events,
+            backarrow_bs,
         },
         "termy_key_event_t" => TermyKeyEvent {
             key, codepoint, shifted_codepoint, base_layout_codepoint, mods, action, text, text_len,
