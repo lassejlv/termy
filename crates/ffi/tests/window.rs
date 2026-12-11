@@ -127,3 +127,18 @@ fn font_log_file_and_app_id() {
         termy_terminal_free(t);
     }
 }
+
+#[test]
+fn eight_bit_controls() {
+    let t = termy_terminal_new(20, 5, 0);
+    unsafe {
+        assert_eq!(termy_terminal_set_utf8(t, false), TERMY_OK);
+        feed(t, b"\x1b G\x9b5n");
+        assert_eq!(output(t), b"\x9b0n");
+        assert_eq!(
+            termy_terminal_set_utf8(std::ptr::null_mut(), true),
+            TERMY_ERR_NULL
+        );
+        termy_terminal_free(t);
+    }
+}

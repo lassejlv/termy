@@ -152,6 +152,9 @@ pub struct TerminalConfig {
     /// `bidi = "implicit"`: right-to-left text is laid out for display
     /// ([`crate::Terminal::visual_row`]); `"off"` shows every row as stored.
     pub bidi: bool,
+    /// `utf8`: UTF-8 input (default); off, 8-bit C1 controls and Latin-1, as xterm without
+    /// UTF-8 ([`crate::Terminal::set_utf8`]).
+    pub utf8: bool,
 }
 
 /// Largest `[images] memory_limit`, in MiB.
@@ -285,7 +288,10 @@ impl Default for Config {
             images: ImagesConfig {
                 memory_limit: crate::DEFAULT_IMAGE_MEMORY,
             },
-            terminal: TerminalConfig { bidi: true },
+            terminal: TerminalConfig {
+                bidi: true,
+                utf8: true,
+            },
             selection: SelectionConfig {
                 word_separators: crate::DEFAULT_WORD_SEPARATORS.to_owned(),
                 copy_on_select: false,
@@ -385,6 +391,7 @@ impl Config {
             security: self.security,
             image_memory_limit: self.images.memory_limit,
             bidi: self.terminal.bidi,
+            utf8: self.terminal.utf8,
             ..TerminalOptions::default()
         }
     }

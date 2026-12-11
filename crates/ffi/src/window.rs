@@ -230,3 +230,11 @@ pub unsafe extern "C" fn termy_terminal_set_font(
         Ok(())
     })
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_set_utf8(t: *mut TermyTerminal, utf8: bool) -> TermyResult {
+    call(|| {
+        unsafe { as_mut(t) }?.get_mut()?.set_utf8(utf8);
+        Ok(())
+    })
+}

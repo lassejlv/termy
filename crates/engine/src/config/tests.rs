@@ -623,6 +623,9 @@ fn security_policy() {
         allow_log_file: true,
     };
     assert_eq!(config.terminal_options(80, 24).security, open);
+    let (config, _) = load("[terminal]\nutf8 = false\n");
+    assert!(!config.terminal.utf8 && !config.terminal_options(80, 24).utf8);
+    assert!(load("").0.terminal.utf8);
     let (config, warnings) = load("security.allow_udk = \"yes\"\nsecurity.x = 1\n");
     assert_eq!(warnings.len(), 2, "{warnings:?}");
     assert_eq!(config.security, safe);

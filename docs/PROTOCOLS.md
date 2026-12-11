@@ -16,7 +16,7 @@ reason. Spec links point at the document the behavior follows.
 | --- | --- | --- | --- |
 | BEL, BS, HT, LF/VT/FF, CR, SO/SI | [ghostty control](https://ghostty.org/docs/vt/control/bel) | yes | LNM makes LF a CR LF. |
 | CAN, SUB | [vt100.net](https://vt100.net/emu/dec_ansi_parser) | yes | Abort a sequence. |
-| 8-bit C1 controls | xterm ctlseqs | no | UTF-8 environment: bytes >= 0x80 are text. |
+| 8-bit C1 controls | xterm ctlseqs | yes, behind config | xterm's rule: recognized only when UTF-8 is off (`[terminal] utf8 = false`, `Terminal::set_utf8`, `TerminalOptions::utf8`). Then 0x80-0x9f act as ESC and the byte minus 0x40 in every state (0x9b CSI, 0x9d OSC, 0x90 DCS, 0x9c ST, 0x84 IND, 0x85 NEL, 0x8d RI, ...) and 0xa0-0xff are Latin-1 text (OSC text kept as UTF-8). In UTF-8 (the default) raw C1 bytes are stray continuation bytes, as before. Split invariance and a fuzz round cover the 8-bit path; the UTF-8 feed path is unchanged (one branch per feed call). |
 | DECSC / DECRC `ESC 7` / `ESC 8` | [ghostty](https://ghostty.org/docs/vt/esc/decsc) | yes | Per screen. |
 | IND, NEL, HTS, RI `ESC D/E/H/M` | [ghostty](https://ghostty.org/docs/vt/esc/ind) | yes | |
 | RIS `ESC c` | [ghostty](https://ghostty.org/docs/vt/esc/ris) | yes | Also clears program status records, pointer shapes, color stacks. |
@@ -26,7 +26,7 @@ reason. Spec links point at the document the behavior follows.
 | SS2, SS3, LS2, LS3 `ESC N/O/n/o` | xterm ctlseqs | yes | |
 | DECID `ESC Z` | xterm ctlseqs | yes | Answers like DA1. |
 | VT52 mode | vttest | yes | |
-| S7C1T / S8C1T `ESC SP F/G` | xterm ctlseqs | no | Replies are always 7-bit. |
+| S7C1T / S8C1T `ESC SP F/G`, DECSCL `CSI Pl ; Pc " p` | xterm ctlseqs, VT510 RM | yes | After S8C1T (or DECSCL 62-65 with Pc 0/2) every reply's `ESC [`, `ESC ]`, `ESC P`, `ESC \`, `ESC _` become C1: single bytes without UTF-8, UTF-8 encoded with it (as xterm). S7C1T, DECSCL 61 or Pc 1, and RIS go back to 7-bit; DECSCL also soft-resets. Keys and mouse reports the embedder encodes stay 7-bit. |
 
 ## CSI
 

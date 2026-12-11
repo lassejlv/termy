@@ -9,7 +9,8 @@
 //! go through the byte-wise UTF-8 decoder.
 //!
 //! Deviations from the DEC diagram, all for a UTF-8 environment:
-//! - 8-bit C1 controls are not recognized. Bytes >= 0x80 are UTF-8 in the
+//! - 8-bit C1 controls are not recognized unless UTF-8 is off
+//!   ([`Parser::set_utf8`], as xterm). Bytes >= 0x80 are UTF-8 in the
 //!   ground state, string data in OSC/DCS/SOS/PM/APC strings, and ignored
 //!   inside escape and control sequence headers.
 //! - `:` separates sub-parameters instead of sending the sequence to ignore.
@@ -137,6 +138,8 @@ pub struct Parser {
     osc: Vec<u8>,
     osc_overflow: bool,
     utf8: Utf8,
+    /// Not UTF-8: bytes 0x80-0x9f are C1 controls and 0xa0-0xff Latin-1 characters.
+    eight_bit: bool,
 }
 
 impl Parser {
@@ -144,8 +147,51 @@ impl Parser {
         Self::default()
     }
 
+    /// UTF-8 input (the default), or 8-bit input as xterm without UTF-8 reads it: bytes
+    /// 0x80-0x9f are C1 controls (0x9b CSI, 0x9d OSC, 0x90 DCS, 0x9c ST, 0x84 IND, ...), each
+    /// acting as ESC and the byte minus 0x40, and 0xa0-0xff are Latin-1 characters.
+    pub fn set_utf8(&mut self, utf8: bool) {
+        self.eight_bit = !utf8;
+        self.utf8 = Utf8::default();
+    }
+
     /// Parses `bytes`, calling `performer` for every recognized action.
     pub fn advance<P: Perform>(&mut self, performer: &mut P, bytes: &[u8]) {
+        if self.eight_bit {
+            return self.advance_eight_bit(performer, bytes);
+        }
+        self.advance_utf8(performer, bytes);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn advance_eight_bit<P: Perform>(&mut self, p: &mut P, bytes: &[u8]) {
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let n = rest.iter().position(|&b| b >= 0x80).unwrap_or(rest.len());
+            self.advance_utf8(p, &rest[..n]);
+            let Some(&b) = rest.get(n) else {
+                break;
+            };
+            match (b, self.state) {
+                (0x80..=0x9f, _) => {
+                    self.step(p, 0x1b);
+                    self.step(p, b - 0x40);
+                }
+                (_, State::Ground) => p.print(b as char),
+                // OSC text is Latin-1 here, kept as UTF-8.
+                (_, State::OscString) => {
+                    let mut utf8 = [0; 2];
+                    self.advance_utf8(p, (b as char).encode_utf8(&mut utf8).as_bytes());
+                }
+                // String data; ignored inside sequence headers.
+                _ => self.advance_utf8(p, &[b]),
+            }
+            rest = &rest[n + 1..];
+        }
+    }
+
+    fn advance_utf8<P: Perform>(&mut self, performer: &mut P, bytes: &[u8]) {
         let mut i = 0;
         while i < bytes.len() {
             i = match self.state {

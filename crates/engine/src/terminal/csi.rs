@@ -108,6 +108,7 @@ impl Terminal {
             ([b'?'], b'n') => self.dec_device_status(raw),
             ([b'?'], b'S') => self.graphics_attributes(params),
             ([b'!'], b'p') => self.soft_reset(),
+            ([b'"'], b'p') => self.set_conformance_level(raw, params.get(1).unwrap_or(0)),
             ([b'$'], b'p') => self.report_ansi_mode(raw),
             ([b'?', b'$'], b'p') => self.report_dec_mode(raw),
             ([b' '], b'q') => self.set_cursor_style(raw),
@@ -195,6 +196,16 @@ impl Terminal {
             self.margins.right = right - 1;
             self.goto(0, 0);
         }
+    }
+
+    /// DECSCL `CSI Pl ; Pc " p`: a soft reset, then 7-bit replies for level 61 (VT100) or
+    /// Pc 1, 8-bit for levels 62-65 with Pc 0 or 2.
+    fn set_conformance_level(&mut self, level: u16, controls: u16) {
+        if !(61..=65).contains(&level) {
+            return;
+        }
+        self.soft_reset();
+        self.modes.c1_8bit = level > 61 && controls != 1;
     }
 
     /// DECSTR.

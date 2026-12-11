@@ -431,6 +431,12 @@ termy_result_t termy_terminal_set_security_policy(termy_terminal_t *terminal,
 termy_result_t termy_config_security(const termy_config_t *config,
                                      termy_security_policy_t *out);
 
+/* UTF-8 input (the default). Off, as xterm without UTF-8: bytes 0x80-0x9f are 8-bit C1
+ * controls (CSI, OSC, DCS, ST, IND, NEL, ...) and 0xa0-0xff Latin-1 text. A terminal from a
+ * config follows its [terminal] utf8. Replies use 8-bit C1 introducers after S8C1T or DECSCL
+ * (single bytes without UTF-8, UTF-8 encoded with it); keys you encode stay 7-bit. */
+termy_result_t termy_terminal_set_utf8(termy_terminal_t *terminal, bool utf8);
+
 /* OSC 50 font requests (with allow_font_change). */
 typedef uint32_t termy_font_request_kind_t;
 #define TERMY_FONT_SET 1   /* use the family in the event's data, at size points if size > 0 */

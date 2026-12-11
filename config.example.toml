@@ -64,6 +64,7 @@ memory_limit = 320   # MiB of decoded inline images (kitty graphics, sixel) per 
 # Unicode bidi algorithm for display, as "BiDi in Terminal Emulators" recommends (programs
 # can switch with BDSM, SCP and DECSET 2500/2501); "off" shows every row as stored.
 bidi = "implicit"
+utf8 = true  # false: bytes 0x80-0x9f are 8-bit C1 controls (CSI, OSC, DCS, ST ...) and 0xa0-0xff Latin-1, as xterm without UTF-8
 
 [selection]
 word_separators = "\"'`()[]{}<>|;,│"   # besides whitespace, characters that end a double-clicked word

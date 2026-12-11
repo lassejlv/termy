@@ -24,6 +24,9 @@ impl Terminal {
             ([], b'M') => self.reverse_index(),
             ([], b'Z') => self.reply(format_args!("\x1b[?62;4;22c")),
             ([], b'c') => self.full_reset(),
+            // S7C1T / S8C1T: replies with 7-bit or 8-bit introducers.
+            ([b' '], b'F') => self.modes.c1_8bit = false,
+            ([b' '], b'G') => self.modes.c1_8bit = true,
             ([], b'=') => self.modes.app_keypad = true,
             ([], b'>') => self.modes.app_keypad = false,
             ([], b'N') => self.charsets.single_shift(2),
@@ -109,6 +112,7 @@ impl Terminal {
             security: self.security,
             image_memory_limit: self.graphics.limit(),
             bidi: self.bidi.enabled,
+            utf8: self.utf8,
         };
         let output = std::mem::take(&mut self.output);
         let events = std::mem::take(&mut self.events);

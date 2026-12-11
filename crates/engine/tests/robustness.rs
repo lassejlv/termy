@@ -203,12 +203,48 @@ fn random_input_keeps_invariants() {
                 3 => {
                     let _ = t.animate_images(rng.below(100_000));
                 }
+                4 => t.set_utf8(rng.below(4) != 0),
                 _ => {}
             }
             check_invariants(&t);
             let _ = t.take_output();
             let _ = t.drain_events().count();
         }
+    }
+}
+
+#[test]
+fn eight_bit_controls_split_anywhere() {
+    // Without UTF-8, C1 bytes act as ESC sequences wherever a feed splits them.
+    let mut rng = Rng(0x7f4a_7c15_9e37_79b9);
+    for _ in 0..rounds() / 4 {
+        let (cols, rows) = (2 + rng.below(20) as u16, 1 + rng.below(6) as u16);
+        let len = rng.below(300) as usize;
+        let mut input = noise(&mut rng, len);
+        for b in input.iter_mut() {
+            if rng.below(8) == 0 {
+                *b = 0x80 + rng.below(0x80) as u8;
+            }
+        }
+        let options = termy_engine::TerminalOptions {
+            cols,
+            rows,
+            utf8: false,
+            ..Default::default()
+        };
+        let mut whole = Terminal::new(options.clone());
+        whole.feed(&input);
+        let mut split = Terminal::new(options);
+        let mut rest = &input[..];
+        while !rest.is_empty() {
+            let n = (1 + rng.below(8) as usize).min(rest.len());
+            split.feed(&rest[..n]);
+            rest = &rest[n..];
+        }
+        check_invariants(&whole);
+        assert_eq!(grid(&whole), grid(&split), "{input:?}");
+        assert_eq!(pos(&whole), pos(&split), "{input:?}");
+        assert_eq!(whole.take_output(), split.take_output(), "{input:?}");
     }
 }
 

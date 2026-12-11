@@ -118,6 +118,8 @@ pub struct TerminalOptions {
     pub image_memory_limit: usize,
     /// Lay out right-to-left text for display (implicit BiDi mode), see [`Terminal::visual_row`].
     pub bidi: bool,
+    /// UTF-8 input; off, bytes 0x80-0x9f are 8-bit C1 controls ([`Terminal::set_utf8`]).
+    pub utf8: bool,
 }
 
 impl Default for TerminalOptions {
@@ -135,6 +137,7 @@ impl Default for TerminalOptions {
             security: SecurityPolicy::default(),
             image_memory_limit: crate::image::DEFAULT_IMAGE_MEMORY,
             bidi: true,
+            utf8: true,
         }
     }
 }
@@ -224,6 +227,8 @@ pub struct Terminal {
     icon: String,
     window: WindowState,
     badge: String,
+    /// UTF-8 input (`TerminalOptions::utf8`).
+    utf8: bool,
     udk: udk::Udk,
     kitty_clipboard: kitty_clipboard::KittyClipboard,
     highlight: Option<highlight::Highlight>,
@@ -280,7 +285,11 @@ impl Terminal {
         let cols = opts.cols.clamp(1, Self::MAX_SIZE);
         let rows = opts.rows.clamp(1, Self::MAX_SIZE);
         Terminal {
-            parser: Parser::new(),
+            parser: {
+                let mut parser = Parser::new();
+                parser.set_utf8(opts.utf8);
+                parser
+            },
             grid: Grid::new(cols, rows, opts.scrollback_lines),
             inactive: Grid::new(cols, rows, 0),
             alt_active: false,
@@ -308,6 +317,7 @@ impl Terminal {
             icon: String::new(),
             window: WindowState::default(),
             badge: String::new(),
+            utf8: opts.utf8,
             udk: Default::default(),
             kitty_clipboard: Default::default(),
             highlight: None,
@@ -643,14 +653,58 @@ impl Terminal {
     fn reply(&mut self, args: std::fmt::Arguments<'_>) {
         use std::io::Write;
         if self.output.len() < MAX_OUTPUT {
+            let start = self.output.len();
             let _ = self.output.write_fmt(args);
+            self.eight_bit_controls(start);
         }
     }
 
     fn reply_bytes(&mut self, bytes: &[u8]) {
         if self.output.len() < MAX_OUTPUT {
+            let start = self.output.len();
             self.output.extend_from_slice(bytes);
+            self.eight_bit_controls(start);
         }
+    }
+
+    /// After S8C1T, the 7-bit introducers (`ESC [`, `ESC ]`, `ESC P`, `ESC \\`, `ESC _`) of the
+    /// output from `start` on become C1 controls: single bytes when UTF-8 is off, UTF-8 encoded
+    /// (as xterm sends them) when it is on.
+    fn eight_bit_controls(&mut self, start: usize) {
+        if !self.modes.c1_8bit {
+            return;
+        }
+        let (mut read, mut write) = (start, start);
+        let out = &mut self.output;
+        while read < out.len() {
+            match (out[read], out.get(read + 1)) {
+                (0x1b, Some(&b @ 0x40..=0x5f)) => {
+                    let c1 = b + 0x40;
+                    if self.utf8 {
+                        out[write] = 0xc2;
+                        out[write + 1] = c1;
+                        write += 2;
+                    } else {
+                        out[write] = c1;
+                        write += 1;
+                    }
+                    read += 2;
+                }
+                (b, _) => {
+                    out[write] = b;
+                    write += 1;
+                    read += 1;
+                }
+            }
+        }
+        out.truncate(write);
+    }
+
+    /// UTF-8 input (the default) or 8-bit: C1 controls as single bytes 0x80-0x9f and
+    /// Latin-1 text, as xterm reads them without UTF-8 (config `[terminal] utf8`).
+    pub fn set_utf8(&mut self, utf8: bool) {
+        self.utf8 = utf8;
+        self.parser.set_utf8(utf8);
     }
 
     /// Output the embedder asked for with data it supplied (clipboard answers, paste events):

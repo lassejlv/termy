@@ -278,15 +278,18 @@ impl Reader {
     }
 
     fn terminal(&mut self, field: &str, path: &str, v: &Item) -> bool {
-        if field != "bidi" {
-            return false;
+        match field {
+            "bidi" => {
+                let bidi = string(path, v).and_then(|s| match s {
+                    "implicit" => Ok(true),
+                    "off" => Ok(false),
+                    _ => Err(invalid(path, v, "\"implicit\" or \"off\"")),
+                });
+                set(&mut self.config.terminal.bidi, bidi, &mut self.warnings);
+            }
+            "utf8" => set(&mut self.config.terminal.utf8, boolean(path, v), &mut self.warnings),
+            _ => return false,
         }
-        let bidi = string(path, v).and_then(|s| match s {
-            "implicit" => Ok(true),
-            "off" => Ok(false),
-            _ => Err(invalid(path, v, "\"implicit\" or \"off\"")),
-        });
-        set(&mut self.config.terminal.bidi, bidi, &mut self.warnings);
         true
     }
 

@@ -41,6 +41,8 @@ pub(super) struct Modes {
     pub logging: bool,
     /// 5522: pastes are announced as OSC 5522 type listings.
     pub paste_events: bool,
+    /// S8C1T: replies use 8-bit C1 introducers.
+    pub c1_8bit: bool,
     /// 1007: the wheel sends cursor keys on the alternate screen.
     pub alternate_scroll: bool,
     /// XTSHIFTESCAPE: the application wants Shift+mouse reported.
@@ -100,6 +102,7 @@ impl Default for Modes {
             sixel_right: false,
             logging: false,
             paste_events: false,
+            c1_8bit: false,
             vt52: false,
             vt52_address: None,
         }
