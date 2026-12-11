@@ -1,0 +1,184 @@
+//! Keybindings, the font size, and config changes applied to a running window.
+
+use termy_engine::config::Theme;
+use termy_engine::{CursorShape, Rgb};
+
+use super::*;
+
+fn ctrl_shift() -> Mods {
+    Mods {
+        shift: true,
+        ..ctrl()
+    }
+}
+
+fn background(rt: &mut Runtime<Term>) -> Rgb {
+    with_terminal(rt, |t| t.palette().background)
+}
+
+#[test]
+fn font_size_chords_change_the_grid_and_keep_the_window() {
+    let mut rt = runtime("$ ");
+    let (cols, rows) = rt.state.size;
+    let window = rt.state.surface;
+    press(&mut rt, Key::Command('='), ctrl());
+    assert_eq!(rt.state.font_size, 15.0);
+    let (wider, taller) = rt.state.size;
+    assert!(wider < cols && taller <= rows, "{:?}", rt.state.size);
+    assert_eq!(
+        with_terminal(&mut rt, |t| (t.cols(), t.rows())),
+        rt.state.size
+    );
+    // Ctrl+Shift+= types `+`, which `ctrl+plus` binds.
+    press(&mut rt, Key::Command('+'), ctrl_shift());
+    assert_eq!(rt.state.font_size, 16.0);
+    for _ in 0..3 {
+        press(&mut rt, Key::Command('-'), ctrl());
+    }
+    assert_eq!(rt.state.font_size, 13.0);
+    assert!(rt.state.size.0 > cols);
+    press(&mut rt, Key::Command('0'), ctrl());
+    assert_eq!(rt.state.font_size, 14.0);
+    assert_eq!(rt.state.size, (cols, rows));
+    assert_eq!(rt.state.surface, window, "the window keeps its size");
+    assert!(
+        sent(&mut rt).is_empty(),
+        "bound chords don't reach the shell"
+    );
+}
+
+#[test]
+fn an_unbound_chord_reaches_the_shell_and_a_rebound_one_runs_its_action() {
+    let mut rt = runtime("$ ");
+    let (mut config, _) = Config::from_toml_str(
+        "[keybindings]\n\"ctrl+=\" = \"none\"\n\"alt+c\" = \"clear_scrollback\"\n",
+    )
+    .unwrap();
+    config.font.size = rt.state.config.font.size;
+    rt.state.apply_config(config, 2.0);
+    press(&mut rt, Key::Command('='), ctrl());
+    assert_eq!(rt.state.font_size, 14.0);
+    assert!(
+        !sent(&mut rt).is_empty(),
+        "the chord is the application's again"
+    );
+    feed(&mut rt, &"line\r\n".repeat(40));
+    assert!(with_terminal(&mut rt, |t| t.history_len()) > 0);
+    press(
+        &mut rt,
+        text("c"),
+        Mods {
+            alt: true,
+            ..Mods::default()
+        },
+    );
+    assert_eq!(with_terminal(&mut rt, |t| t.history_len()), 0);
+    assert!(sent(&mut rt).is_empty());
+}
+
+#[test]
+fn history_chords_scroll_the_main_screen_and_pass_through_on_the_alternate_one() {
+    let mut rt = runtime(&"line\r\n".repeat(100));
+    let top = Mods {
+        shift: true,
+        ..ctrl()
+    };
+    press(&mut rt, Key::Home, top);
+    let history = with_terminal(&mut rt, |t| t.history_len());
+    assert_eq!(with_terminal(&mut rt, |t| t.display_offset()), history);
+    press(&mut rt, Key::End, top);
+    assert_eq!(with_terminal(&mut rt, |t| t.display_offset()), 0);
+    assert!(sent(&mut rt).is_empty());
+    feed(&mut rt, "\x1b[?1049h");
+    press(&mut rt, Key::Home, top);
+    assert_eq!(with_terminal(&mut rt, |t| t.display_offset()), 0);
+    assert!(
+        !sent(&mut rt).is_empty(),
+        "the full-screen application gets the key"
+    );
+}
+
+#[test]
+fn a_new_config_applies_its_theme_font_cursor_and_padding_live() {
+    let mut rt = runtime("$ ");
+    let nord = Theme::named("nord").unwrap();
+    let (config, warnings) = Config::from_toml_str(
+        "[theme]\nname = \"nord\"\n[font]\nsize = 20\n[cursor]\nstyle = \"bar\"\n[window]\npadding = { x = 30, y = 30 }\n",
+    )
+    .unwrap();
+    assert!(warnings.is_empty());
+    let (cols, _) = rt.state.size;
+    rt.update(move |s, tx| s.apply_config(config, tx.scale()));
+    rt.frame(FRAME);
+    assert_eq!(background(&mut rt), nord.background);
+    assert_eq!(rt.state.screen.window_bg, nord.background);
+    assert_eq!(rt.state.font_size, 20.0);
+    assert!(rt.state.size.0 < cols);
+    assert_eq!(rt.state.metrics.pad, [30.0, 30.0]);
+    assert_eq!(
+        with_terminal(&mut rt, |t| t.cursor().shape),
+        CursorShape::Bar
+    );
+}
+
+#[test]
+fn a_broken_config_file_keeps_the_config_and_shows_a_notice() {
+    let dir = std::env::temp_dir().join(format!("termy-reload-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    let mut rt = runtime("$ ");
+    std::fs::write(&path, "[theme]\nname = \"gruvbox-dark\"\n").unwrap();
+    let p = path.clone();
+    rt.update(move |s, tx| s.reload_from(&p, tx));
+    rt.frame(FRAME);
+    let gruvbox = Theme::named("gruvbox-dark").unwrap();
+    assert_eq!(background(&mut rt), gruvbox.background);
+    assert!(rt.state.notice.is_none());
+    std::fs::write(&path, "[theme\nname = \"nord\"\n").unwrap();
+    rt.update(move |s, tx| s.reload_from(&path, tx));
+    rt.frame(FRAME);
+    assert_eq!(
+        background(&mut rt),
+        gruvbox.background,
+        "the old config stays"
+    );
+    let notice = rt
+        .state
+        .notice
+        .as_ref()
+        .map(|n| n.text.clone())
+        .unwrap_or_default();
+    assert!(notice.contains("keeping the previous config"), "{notice}");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("notice"))
+    );
+    drag(&mut rt, (0, 0), (1, 0));
+    assert!(rt.state.selection.is_some(), "the notice takes no input");
+    rt.frame(crate::reload::NOTICE + 0.1);
+    rt.frame(FRAME);
+    assert!(rt.state.notice.is_none(), "the notice times out");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_light_and_dark_theme_follow_the_system_appearance() {
+    let mut rt = runtime("$ ");
+    let (config, _) = Config::from_toml_str(
+        "[theme]\nname = { light = \"solarized-light\", dark = \"one-dark\" }\n",
+    )
+    .unwrap();
+    rt.update(move |s, tx| s.apply_config(config, tx.scale()));
+    rt.frame(FRAME);
+    let light = Theme::named("solarized-light").unwrap();
+    let dark = Theme::named("one-dark").unwrap();
+    rt.set_system_dark(false);
+    rt.frame(FRAME);
+    rt.frame(FRAME);
+    assert_eq!(background(&mut rt), light.background);
+    rt.set_system_dark(true);
+    rt.frame(FRAME);
+    rt.frame(FRAME);
+    assert_eq!(background(&mut rt), dark.background);
+}

@@ -1,0 +1,140 @@
+//! The live config: reloading the file when it changes and applying what changed (font,
+//! padding, theme, cursor, keybindings), the light or dark theme the system appearance picks,
+//! and the notice a bad file leaves on screen.
+
+use std::io;
+use std::path::Path;
+use std::time::Duration;
+
+use rune::{AppHandle, Tx};
+use termy_engine::config::{self, Watch};
+use termy_engine::{Config, ConfigError};
+
+use crate::app::{Term, View};
+use crate::screen::Screen;
+
+/// How long a notice stays on screen.
+pub const NOTICE: f64 = 8.0;
+
+/// A problem with the config file, shown in a corner of the window until it is fixed or times
+/// out.
+pub struct Notice {
+    pub text: String,
+    pub since: f64,
+}
+
+/// Watches the config file for this window, reloading it on each change. None when there is
+/// no config path or the platform can't watch it.
+pub fn watch(handle: AppHandle<Term>) -> Option<Watch> {
+    let path = Config::default_path()?;
+    let watched = config::watch(&path, move || {
+        handle.update(|s: &mut Term, tx: &mut Tx| s.reload(tx));
+    });
+    match watched {
+        Ok(watch) => Some(watch),
+        Err(err) => {
+            if err.kind() != io::ErrorKind::NotFound {
+                eprintln!("termy: not watching {}: {err}", path.display());
+            }
+            None
+        }
+    }
+}
+
+impl Term {
+    /// Reads the config file again. A file that no longer parses keeps the config in use; a
+    /// removed file gives the defaults.
+    pub fn reload(&mut self, tx: &mut Tx) {
+        if let Some(path) = Config::default_path() {
+            self.reload_from(&path, tx);
+        }
+    }
+
+    pub fn reload_from(&mut self, path: &Path, tx: &mut Tx) {
+        tx.instant();
+        let name = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy();
+        let (config, problem) = match Config::from_path(path) {
+            Ok((config, warnings)) => (
+                Some(config),
+                warnings.first().map(|w| format!("{name}:{w}")),
+            ),
+            Err(ConfigError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+                (Some(Config::default()), None)
+            }
+            Err(e) => (
+                None,
+                Some(format!("{name}: {e}; keeping the previous config")),
+            ),
+        };
+        self.notice = problem.map(|text| Notice {
+            text,
+            since: tx.clock(),
+        });
+        if let Some(config) = config {
+            self.apply_config(config, tx.scale());
+        }
+    }
+
+    /// Switches to `config`, redoing only what it changes. A new configured font size replaces
+    /// a size the font size actions chose.
+    pub fn apply_config(&mut self, config: Config, scale: f32) {
+        let old = std::mem::replace(&mut self.config, config);
+        let new = &self.config;
+        let theme = new.theme != old.theme || new.light_theme != old.light_theme;
+        let cursor = (new.cursor != old.cursor).then_some(new.cursor);
+        let cells = new.font != old.font || new.window.padding != old.window.padding;
+        if new.font.size != old.font.size {
+            self.font_size = new.font.size;
+        }
+        if let Some(c) = cursor {
+            self.backend
+                .with_terminal(|t| t.set_default_cursor(c.shape, c.blink));
+        }
+        if theme {
+            self.apply_theme();
+        }
+        if cells {
+            self.remeasure(scale);
+        } else {
+            self.refresh(View::Keep, true);
+        }
+    }
+
+    /// Gives the terminal the theme's colors.
+    pub fn apply_theme(&mut self) {
+        let palette = self.theme().terminal_palette();
+        self.backend.with_terminal(|t| t.set_palette(palette));
+        self.screen = Screen::default();
+    }
+
+    /// The system appearance changed (or was first seen): the theme follows it when the config
+    /// gives a light and a dark one.
+    pub fn set_dark(&mut self, dark: bool) {
+        if dark == self.dark {
+            return;
+        }
+        self.dark = dark;
+        if self.config.light_theme.is_some() {
+            self.apply_theme();
+            self.refresh(View::Keep, true);
+        }
+    }
+
+    /// Clears a notice whose time is up, or asks to wake when it will be. Returns whether it
+    /// cleared one.
+    pub fn notice_done(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let Some(notice) = &self.notice else {
+            return false;
+        };
+        let left = NOTICE - (now - notice.since);
+        if left > 0.0 {
+            tx.wake_after(Duration::from_secs_f64(left));
+            return false;
+        }
+        self.notice = None;
+        true
+    }
+}

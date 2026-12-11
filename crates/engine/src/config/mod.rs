@@ -142,6 +142,20 @@ impl Default for Config {
     }
 }
 
+impl Theme {
+    /// The terminal's colors under this theme.
+    pub fn terminal_palette(&self) -> Palette {
+        let mut palette = Palette {
+            foreground: self.foreground,
+            background: self.background,
+            cursor: Some(self.cursor),
+            ..Palette::default()
+        };
+        palette.colors[..16].copy_from_slice(&self.palette);
+        palette
+    }
+}
+
 /// Tokyo Night, the first of [`THEMES`].
 impl Default for Theme {
     fn default() -> Self {
@@ -192,14 +206,7 @@ impl std::error::Error for ConfigError {
 impl Config {
     /// Terminal settings (scrollback, cursor, colors) for a `cols` x `rows` grid.
     pub fn terminal_options(&self, cols: u16, rows: u16) -> TerminalOptions {
-        let theme = &self.theme;
-        let mut palette = Palette {
-            foreground: theme.foreground,
-            background: theme.background,
-            cursor: Some(theme.cursor),
-            ..Palette::default()
-        };
-        palette.colors[..16].copy_from_slice(&theme.palette);
+        let palette = self.theme.terminal_palette();
         TerminalOptions {
             cols,
             rows,

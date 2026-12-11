@@ -25,9 +25,13 @@ pub struct Metrics {
 
 impl Metrics {
     pub fn measure(config: &Config) -> Metrics {
+        Metrics::measure_at(config, config.font.size)
+    }
+
+    /// [`Metrics::measure`] with the font at `size` points instead of the configured size.
+    pub fn measure_at(config: &Config, size: f32) -> Metrics {
         let font = &config.font;
-        let base =
-            TextStyle::new(font.size, 400.0).family(Family::Named(family_list(&font.family)));
+        let base = TextStyle::new(size, 400.0).family(Family::Named(family_list(&font.family)));
         // One advance of a monospace font: the narrow cells of a row are one shaped line, so the
         // cell must be exactly as wide as the font advances.
         const PROBE: &str = "0000000000000000";
@@ -45,7 +49,7 @@ impl Metrics {
             line_height: cell_h,
             ..base
         };
-        let stroke = (font.size / 14.0).round().max(1.0);
+        let stroke = (size / 14.0).round().max(1.0);
         let (cap, baseline) = rune::text::ink("H", style)
             .map_or((cell_h * 0.1, cell_h * 0.78), |i| {
                 (i.bounds[1], i.bounds[1] + i.bounds[3])
@@ -58,7 +62,7 @@ impl Metrics {
             cell_w: if cell_w.is_finite() && cell_w > 0.0 {
                 cell_w
             } else {
-                font.size * 0.6
+                size * 0.6
             },
             cell_h,
             pad: [

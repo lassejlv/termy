@@ -252,3 +252,14 @@ fn a_new_default_cursor_applies_unless_the_application_set_one() {
         (CursorShape::Block, false)
     );
 }
+
+#[test]
+fn clear_history_drops_the_scrollback_and_keeps_the_screen() {
+    let mut t = term(10, 3);
+    t.feed(b"1\r\n2\r\n3\r\n4\r\n5");
+    assert_eq!(t.history_len(), 2);
+    t.scroll_display(1);
+    t.clear_history();
+    assert_eq!((t.history_len(), t.display_offset()), (0, 0));
+    assert!(t.text().contains('5'));
+}

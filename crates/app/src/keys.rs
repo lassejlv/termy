@@ -1,18 +1,19 @@
-//! Keys from Rune to the terminal: window shortcuts first, then every other key encoded for the
-//! application (legacy xterm or kitty, as the terminal's modes say).
+//! Keys from Rune to the terminal: chords bound in `[keybindings]` first, then every other key
+//! encoded for the application (legacy xterm or kitty, as the terminal's modes say).
 
 use rune::{Key as RuneKey, KeyEvent as RuneKeyEvent, KeyPlatform, Modifier, PhysicalKeyCode, Tx};
+use termy_engine::config::{Action, ChordKey, ChordMods, Keybindings};
 use termy_engine::{Key, KeyAction, KeyEvent, Keypad, KittyFlags, ModifierKey, Mods, encode_key};
 
-use crate::app::{Shortcut, Term};
+use crate::app::Term;
 
 /// Every key the window gets, before Rune's focus navigation (so Tab reaches the shell); and,
 /// as the window's `on_key`, lone modifier keys, which Rune hands only there.
 pub fn on_key(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
     tx.instant();
-    if let Some(shortcut) = shortcut(ev, tx.key_platform(), s.modes.alt_screen) {
+    if let Some(action) = binding(&s.config.keybindings, ev, tx.key_base(), s.modes.alt_screen) {
         s.touch(tx);
-        s.run(shortcut, tx);
+        s.run(action, tx);
         return true;
     }
     // Lone modifier presses and releases reach the application only with kitty's "report all
@@ -57,30 +58,82 @@ fn send(s: &mut Term, ev: &RuneKeyEvent, action: KeyAction, tx: &mut Tx) -> bool
     true
 }
 
-/// The window shortcuts: copy and paste (⌘C/⌘V on macOS, Ctrl+Shift+C/V and Shift+Insert
-/// elsewhere) and Shift+PageUp/PageDown through history on the primary screen.
-pub fn shortcut(ev: &RuneKeyEvent, platform: KeyPlatform, alt_screen: bool) -> Option<Shortcut> {
+/// The action `keybindings` bind this key to. `base` is the character the key types with no
+/// modifiers, so Ctrl+Shift+C is `ctrl+shift+c`; a chord without Shift also matches the
+/// character Shift types (`ctrl+plus` is Ctrl+Shift+= on a US layout). Scrolling through
+/// history and between prompts acts on the main screen only: a full-screen application gets
+/// those keys.
+pub fn binding(
+    keybindings: &Keybindings,
+    ev: &RuneKeyEvent,
+    base: Option<char>,
+    alt_screen: bool,
+) -> Option<Action> {
     let m = &ev.mods;
-    let mac = platform == KeyPlatform::Mac;
-    let only_shift = m.shift && !m.ctrl && !m.alt && !m.logo;
-    match &ev.key {
-        RuneKey::Command(c) => {
-            let chord = if mac {
-                m.cmd && !m.ctrl && !m.alt && !m.shift
-            } else {
-                m.ctrl && m.shift && !m.alt && !m.logo
-            };
-            match c.to_ascii_lowercase() {
-                'c' if chord => Some(Shortcut::Copy),
-                'v' if chord => Some(Shortcut::Paste),
-                _ => None,
-            }
+    let mut mods = ChordMods::NONE;
+    for (held, bit) in [
+        (m.ctrl, ChordMods::CTRL),
+        (m.shift, ChordMods::SHIFT),
+        (m.alt, ChordMods::ALT),
+        (m.logo, ChordMods::SUPER),
+    ] {
+        if held {
+            mods = mods | bit;
         }
-        RuneKey::Insert if !mac && only_shift => Some(Shortcut::Paste),
-        RuneKey::PageUp if only_shift && !alt_screen => Some(Shortcut::Page(1)),
-        RuneKey::PageDown if only_shift && !alt_screen => Some(Shortcut::Page(-1)),
-        _ => None,
     }
+    let char_key = |typed: char| {
+        let key = base.unwrap_or(typed).to_lowercase().next().unwrap_or(typed);
+        let typed = typed.to_lowercase().next().unwrap_or(typed);
+        let key = if key == ' ' {
+            ChordKey::Space
+        } else {
+            ChordKey::Char(key)
+        };
+        (key, Some(ChordKey::Char(typed)))
+    };
+    let (key, typed) = match &ev.key {
+        RuneKey::Command(c) => char_key(*c),
+        RuneKey::Text(text) => char_key(single(text)?),
+        RuneKey::Enter => (ChordKey::Enter, None),
+        RuneKey::Tab => (ChordKey::Tab, None),
+        RuneKey::Escape => (ChordKey::Escape, None),
+        RuneKey::Backspace => (ChordKey::Backspace, None),
+        RuneKey::Delete => (ChordKey::Delete, None),
+        RuneKey::Insert => (ChordKey::Insert, None),
+        RuneKey::Home => (ChordKey::Home, None),
+        RuneKey::End => (ChordKey::End, None),
+        RuneKey::PageUp => (ChordKey::PageUp, None),
+        RuneKey::PageDown => (ChordKey::PageDown, None),
+        RuneKey::Up => (ChordKey::Up, None),
+        RuneKey::Down => (ChordKey::Down, None),
+        RuneKey::Left => (ChordKey::Left, None),
+        RuneKey::Right => (ChordKey::Right, None),
+        RuneKey::Function(n) => (ChordKey::F(*n), None),
+        _ => return None,
+    };
+    let shifted = mods.contains(ChordMods::SHIFT).then_some(typed).flatten();
+    keybindings
+        .iter()
+        .find(|&&(chord, action)| {
+            let hit = (chord.mods == mods && chord.key == key)
+                || (shifted == Some(chord.key) && chord.mods == mods.without(ChordMods::SHIFT));
+            hit && !(alt_screen && history(action))
+        })
+        .map(|&(_, action)| action)
+}
+
+/// Actions that move through the main screen's history.
+fn history(action: Action) -> bool {
+    matches!(
+        action,
+        Action::ScrollPageUp
+            | Action::ScrollPageDown
+            | Action::ScrollToTop
+            | Action::ScrollToBottom
+            | Action::ScrollToPromptPrev
+            | Action::ScrollToPromptNext
+            | Action::SelectLastOutput
+    )
 }
 
 /// What Rune knows about a key beyond its `KeyEvent`.

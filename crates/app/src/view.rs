@@ -2,7 +2,8 @@
 //! method is composing.
 
 use rune::{
-    Cursor, Cx, El, ImePurpose, OptionAsAlt, PointerButton, Span, TextStyle, el, grid, rich, text,
+    Cursor, Cx, El, ImePurpose, OptionAsAlt, PointerButton, Span, TextStyle, Tx, col, el, grid,
+    rich, spacer, text,
 };
 use termy_engine::CursorShape;
 use termy_engine::config::OptionAsAlt as OptionKeys;
@@ -12,7 +13,7 @@ use crate::colors::color;
 use crate::mouse;
 use crate::screen::Caret;
 
-pub fn view(s: &Term, _: &mut Cx<Term>) -> El {
+pub fn view(s: &Term, cx: &mut Cx<Term>) -> El {
     let m = &s.metrics;
     let (cols, rows) = (s.size.0, s.screen.rows().len() as u16);
     let bg = color(s.screen.window_bg);
@@ -61,8 +62,26 @@ pub fn view(s: &Term, _: &mut Cx<Term>) -> El {
             );
         }
     }
+    if s.config.light_theme.is_some() {
+        // Remounted when the system appearance changes, so the theme follows it.
+        let dark = cx.system_dark();
+        root = root.child(
+            el().key(if dark {
+                "appearance-dark"
+            } else {
+                "appearance-light"
+            })
+            .on_mount(move |s: &mut Term, tx: &mut Tx| {
+                tx.instant();
+                s.set_dark(dark);
+            }),
+        );
+    }
+    if let Some(notice) = &s.notice {
+        root = root.child(notice_box(s, &notice.text));
+    }
     if s.bell.is_some() {
-        let tint = color(s.config.theme.foreground).alpha(0.08);
+        let tint = color(s.theme().foreground).alpha(0.08);
         root = root.child(
             el().key("bell")
                 .absolute(0.0, 0.0)
@@ -125,7 +144,7 @@ fn caret(s: &Term, c: &Caret) -> El {
 /// Input-method composition at the cursor, underlined, over the cells it covers.
 fn composing(s: &Term, c: &Caret, preedit: &str) -> El {
     let [x, y] = cell_origin(s, c);
-    let fg = color(s.config.theme.foreground);
+    let fg = color(s.theme().foreground);
     el().key("preedit")
         .absolute(x, y)
         .h(s.metrics.cell_h)
@@ -136,5 +155,34 @@ fn composing(s: &Term, c: &Caret, preedit: &str) -> El {
                 vec![Span::new(0, preedit.len()).color(fg).underline(fg)],
             )
             .font(s.metrics.style),
+        )
+}
+
+/// A config problem, along the bottom of the window over the grid: one line in the theme's
+/// colors with a red edge, cut to the window's width. It takes no input.
+fn notice_box(s: &Term, message: &str) -> El {
+    let m = &s.metrics;
+    let theme = s.theme();
+    col()
+        .key("notice-layer")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .px(m.pad[0])
+        .pb(m.pad[1])
+        .child(spacer())
+        .child(
+            el().key("notice")
+                .w_full()
+                .fill(color(theme.selection))
+                .border(1.0, color(theme.palette[1]))
+                .radius(4.0)
+                .padding(6.0)
+                .child(
+                    text(message)
+                        .font(m.style)
+                        .color(color(theme.foreground))
+                        .truncate(),
+                ),
         )
 }

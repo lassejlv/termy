@@ -5,11 +5,15 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use rune::{App, AppSpec, Ime, Tx, Waker, WindowHandle};
-use termy_engine::{Config, Event, Hyperlink, InputModes, Session, encode_focus, encode_paste};
+use termy_engine::config::{Theme, Watch};
+use termy_engine::{
+    Config, Event, Hyperlink, InputModes, Session, SessionOptions, encode_focus, encode_paste,
+};
 
 use crate::backend::Backend;
 use crate::metrics::Metrics;
 use crate::mouse::Pointer;
+use crate::reload::Notice;
 use crate::screen::{Look, Screen};
 use crate::selection::{self, Point, Selection, Unit};
 use crate::{keys, scenes, view};
@@ -28,6 +32,16 @@ pub struct Term {
     pub config: Config,
     pub backend: Backend,
     pub metrics: Metrics,
+    /// The font size in use: the configured one, changed by the font size actions.
+    pub font_size: f32,
+    /// The system appearance as the view last saw it; picks the light theme when there is one.
+    pub dark: bool,
+    /// A config reload's problem, shown until it is fixed or times out.
+    pub notice: Option<Notice>,
+    /// The terminal surface's size in points, which the grid fills.
+    pub surface: (f32, f32),
+    /// Reloads the config when its file changes; none headless.
+    pub watch: Option<Watch>,
     pub screen: Screen,
     pub selection: Option<Selection>,
     /// Columns and rows of the grid.
@@ -63,29 +77,33 @@ pub struct Term {
 #[derive(Clone, Copy, PartialEq)]
 pub enum View {
     Keep,
+    /// The oldest line of history.
+    Top,
     /// Lines towards older output (negative: towards the bottom).
     By(isize),
     Bottom,
 }
 
-/// Window shortcuts the terminal handles itself.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Shortcut {
-    Copy,
-    Paste,
-    /// Scroll the view by pages; positive goes back in history.
-    Page(isize),
-}
-
-pub fn app(config: Config) -> App<Term> {
+/// A window running a shell in `cwd` (the home directory when none), showing `notice` (a
+/// problem with the config file) for a while.
+pub fn app(config: Config, cwd: Option<PathBuf>, notice: Option<String>) -> App<Term> {
     let metrics = Metrics::measure(&config);
     let transparent = config.window.opacity < 1.0;
-    let app = hooks(App::new(spec(&metrics)).init(move || Term::new(config, metrics)));
+    let app = hooks(App::new(spec(&metrics)).init(move || {
+        let mut term = Term::new(config, metrics);
+        term.cwd = cwd;
+        term.notice = notice.map(|text| Notice { text, since: 0.0 });
+        term
+    }));
     let handle = app.handle();
     app.transparent(transparent)
         .on_ready(move |window: &WindowHandle| {
             let window = window.clone();
-            handle.update(move |s: &mut Term, _| s.window = Some(window));
+            let watcher = handle.clone();
+            handle.update(move |s: &mut Term, _| {
+                s.window = Some(window);
+                s.watch = crate::reload::watch(watcher);
+            });
         })
 }
 
@@ -118,9 +136,14 @@ pub fn spec(metrics: &Metrics) -> AppSpec<Term> {
 impl Term {
     pub fn new(config: Config, metrics: Metrics) -> Term {
         Term {
+            font_size: config.font.size,
             config,
             backend: Backend::Pending,
             metrics,
+            dark: true,
+            notice: None,
+            surface: (0.0, 0.0),
+            watch: None,
             screen: Screen::default(),
             selection: None,
             size: (80, 24),
@@ -149,13 +172,17 @@ impl Term {
     /// Shows `bytes` in a terminal with no shell (a scene, or a message).
     pub fn show(&mut self, bytes: &[u8]) {
         self.backend = Backend::local(&self.config, self.size.0, self.size.1, bytes);
+        self.apply_theme();
         self.selection = None;
         self.refresh(View::Keep, true);
     }
 
     fn spawn(&mut self, waker: Waker) {
         let (cols, rows) = self.size;
-        match Session::from_config(&self.config, cols, rows, move || waker()) {
+        let mut opts = SessionOptions::from_config(&self.config, cols, rows);
+        opts.pty.cwd = self.cwd.clone();
+        opts.terminal.palette = self.theme().terminal_palette();
+        match Session::spawn(opts, move || waker()) {
             Ok(session) => self.backend = Backend::Live(session),
             Err(err) => {
                 eprintln!("termy: could not start the shell: {err}");
@@ -177,9 +204,13 @@ impl Term {
             modes,
             last_view,
             hover,
+            dark,
             ..
         } = self;
-        let selection_bg = config.theme.selection;
+        let selection_bg = match &config.light_theme {
+            Some(light) if !*dark => light.selection,
+            _ => config.theme.selection,
+        };
         let synced = backend.with_terminal(|t| {
             let now = (t.history_len(), t.display_offset(), t.is_alt_screen());
             if let Some(sel) = selection.as_mut() {
@@ -194,6 +225,7 @@ impl Term {
             }
             let delta = match view {
                 View::Keep => 0,
+                View::Top => (t.history_len() - t.display_offset()) as isize,
                 View::By(n) => n,
                 View::Bottom => -(t.display_offset() as isize),
             };
@@ -249,14 +281,11 @@ impl Term {
         self.blink_on = true;
     }
 
-    pub fn run(&mut self, shortcut: Shortcut, tx: &mut Tx) {
-        match shortcut {
-            Shortcut::Copy => self.copy(tx),
-            Shortcut::Paste => tx.request_paste(),
-            Shortcut::Page(n) => {
-                let page = self.size.1.saturating_sub(1).max(1) as isize;
-                self.refresh(View::By(n * page), false);
-            }
+    /// The theme in use: the light one under a light system appearance, when configured.
+    pub fn theme(&self) -> &Theme {
+        match &self.config.light_theme {
+            Some(light) if !self.dark => light,
+            _ => &self.config.theme,
         }
     }
 
@@ -413,7 +442,7 @@ fn poll(s: &mut Term, now: f64, tx: &mut Tx) -> bool {
         tx.close_window();
         return false;
     }
-    let mut changed = s.events(now, tx) | s.bell_done(now);
+    let mut changed = s.events(now, tx) | s.bell_done(now) | s.notice_done(now, tx);
     if s.holding(now, tx) {
         return changed;
     }
@@ -424,22 +453,31 @@ fn poll(s: &mut Term, now: f64, tx: &mut Tx) -> bool {
 /// The terminal surface was laid out: fit the grid to it.
 pub fn on_layout(s: &mut Term, [_, _, w, h]: [f32; 4], tx: &mut Tx) {
     tx.instant();
-    let size = s.metrics.grid_size(w, h);
-    if size == s.size {
+    s.surface = (w, h);
+    if !s.regrid(tx.scale()) {
         tx.live_only();
-        return;
     }
-    s.size = size;
-    s.selection = None;
-    let scale = tx.scale();
-    let px =
-        |cells: u16, cell: f32| (f32::from(cells) * cell * scale).min(f32::from(u16::MAX)) as u16;
-    s.backend.resize(
-        size.0,
-        size.1,
-        (px(size.0, s.metrics.cell_w), px(size.1, s.metrics.cell_h)),
-    );
-    s.refresh(View::Keep, true);
+}
+
+impl Term {
+    /// Fits the grid to the surface with the current metrics, resizing (and reflowing) the
+    /// terminal when its size changes. Returns whether it did.
+    pub fn regrid(&mut self, scale: f32) -> bool {
+        let size = self.metrics.grid_size(self.surface.0, self.surface.1);
+        if size == self.size {
+            return false;
+        }
+        self.size = size;
+        self.selection = None;
+        let px = |cells: u16, cell: f32| {
+            (f32::from(cells) * cell * scale).min(f32::from(u16::MAX)) as u16
+        };
+        let (cell_w, cell_h) = (self.metrics.cell_w, self.metrics.cell_h);
+        self.backend
+            .resize(size.0, size.1, (px(size.0, cell_w), px(size.1, cell_h)));
+        self.refresh(View::Keep, true);
+        true
+    }
 }
 
 pub fn on_paste(s: &mut Term, text: &str, tx: &mut Tx) {

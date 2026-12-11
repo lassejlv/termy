@@ -355,6 +355,11 @@ impl Terminal {
         self.damage.mark_all();
     }
 
+    /// Drops the scrollback, as ED 3 does.
+    pub fn clear_history(&mut self) {
+        self.erase_display(3, false);
+    }
+
     /// Replaces the configured cursor (a config change). DECSCUSR 0 and RIS return to it, and
     /// a cursor the application hasn't restyled takes it at once.
     pub fn set_default_cursor(&mut self, shape: CursorShape, blink: bool) {
