@@ -17,7 +17,7 @@ termy-engine.workspace = true
 # chrome use the configured fonts and the window registers Symbols Nerd Font itself); png (no
 # raster images, and native builds link the codecs anyway); wayland-csd-frame/-title (termy draws
 # its own titlebar, so Adwaita's client-side frame would never show).
-rune = { git = "https://github.com/lassejlv/rune", rev = "bf99c25b2b156a0aa2a962c93df4c55b87aa6714", default-features = false, features = [
+rune = { git = "https://github.com/lassejlv/rune", rev = "c5992c80f378f0dd290b3290d52c53bb2ad3bcaa", default-features = false, features = [
     "accessibility",
     "dbus",
     "metal-backend",

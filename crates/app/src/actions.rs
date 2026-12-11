@@ -48,6 +48,14 @@ impl Term {
             Action::ScrollToPromptNext => self.jump_prompt(Direction::Forward),
             Action::SelectLastOutput => self.select_last_output(),
             Action::SelectAll => self.select_all(tx),
+            Action::SearchNext => self.search_step(Direction::Backward),
+            Action::SearchPrevious => self.search_step(Direction::Forward),
+            Action::ToggleSearchCaseSensitive => self.toggle_search_case(),
+            Action::CloseSearch => {
+                if self.pane().search.is_some() {
+                    self.toggle_search();
+                }
+            }
             Action::NewTab => self.new_tab(),
             Action::CloseTab => self.close_tab(self.active, tx),
             Action::NextTab => self.step_tab(1),

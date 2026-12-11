@@ -69,7 +69,8 @@ pub struct WindowConfig {
     pub padding: Padding,
     /// 0 (transparent) – 1 (opaque).
     pub opacity: f32,
-    /// The platform blurs the desktop behind the window, under a frost of the background.
+    /// The platform blurs the desktop behind the window, under a frost of the background
+    /// (`blur` asks for the same). Off by default: the window is opaque unless configured.
     pub translucent: bool,
     pub tab_bar: TabBar,
     /// How much the window background veils panes without focus: 0 (not at all) – 1 (hidden).
@@ -251,7 +252,7 @@ impl Default for Config {
             window: WindowConfig {
                 padding: Padding { x: 12, y: 8 },
                 opacity: 1.0,
-                translucent: true,
+                translucent: false,
                 tab_bar: TabBar::Auto,
                 inactive_pane_dim: 0.15,
                 width: 1280.0,

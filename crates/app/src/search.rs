@@ -4,7 +4,7 @@
 //! Enter goes to the next older match, Shift+Enter (or Down) to the next newer one, both
 //! wrapping around; Escape closes the bar.
 
-use rune::{Key, KeyEvent, Tx};
+use rune::{Key, KeyEvent, TextEdit, Tx};
 use termy_engine::{Case, Direction, Match, Point, Query, Rgb, Terminal};
 
 use crate::app::{Term, View};
@@ -16,6 +16,9 @@ const VISIBLE_CAP: usize = 4096;
 
 #[derive(Default)]
 pub struct Search {
+    /// The query as typed: Rune's text field, with its own selection, editing and undo.
+    pub field: TextEdit,
+    /// The text last searched for.
     pub text: String,
     query: Option<Query>,
     pub current: Option<Match>,
@@ -130,17 +133,20 @@ impl Search {
 }
 
 impl Term {
-    /// Opens the search bar, or closes it when open.
+    /// Opens the find panel with its field focused, or closes it when open.
     pub fn toggle_search(&mut self) {
         let pane = self.pane_mut();
         if pane.search.take().is_none() {
-            pane.search = Some(Search::default());
+            let mut search = Search::default();
+            search.field.focused = true;
+            pane.search = Some(search);
         }
         self.refresh(View::Keep, true);
     }
 
-    /// A key while the search bar is open: it edits the text and moves between matches.
-    /// Every key stays with the bar.
+    /// A key for the find panel the field didn't take: Escape closes it, Enter and Up go to the
+    /// next older match, Shift+Enter and Down to the next newer one. With the field not focused
+    /// (a click went to the terminal), typing focuses it again and goes into it.
     pub fn search_key(&mut self, ev: &KeyEvent, tx: &mut Tx) {
         let m = &ev.mods;
         let plain = !m.ctrl && !m.alt && !m.logo;
@@ -151,42 +157,55 @@ impl Term {
             }
             Key::Enter | Key::Up if !m.shift => self.search_step(Direction::Backward),
             Key::Enter | Key::Down => self.search_step(Direction::Forward),
-            Key::Backspace => {
-                let mut text = self
-                    .pane()
-                    .search
-                    .as_ref()
-                    .map(|s| s.text.clone())
-                    .unwrap_or_default();
-                text.pop();
-                self.search_text(text);
-            }
             Key::Text(t) if plain => self.search_type(t),
             _ => {}
         }
         tx.instant();
     }
 
-    /// Adds typed or pasted text (its first line) to the search.
+    /// Puts typed or pasted text (its first line) into the field at its caret, focusing it.
     pub fn search_type(&mut self, typed: &str) {
-        let mut text = self
-            .pane()
-            .search
-            .as_ref()
-            .map(|s| s.text.clone())
-            .unwrap_or_default();
-        text.push_str(typed.lines().next().unwrap_or(""));
-        self.search_text(text);
+        if let Some(search) = self.pane_mut().search.as_mut() {
+            search.field.insert(typed.lines().next().unwrap_or(""));
+            search.field.focused = true;
+        }
+        self.sync_search();
     }
 
-    fn search_text(&mut self, text: String) {
+    /// Selects all of the field's text (\`select_all\` while the field has the keyboard).
+    pub fn search_select_all(&mut self) {
+        if let Some(search) = self.pane_mut().search.as_mut() {
+            search.field.anchor = 0;
+            search.field.focus = search.field.text.len();
+        }
+    }
+
+    /// The text selected in the field, for \`copy\` while the field has the keyboard.
+    pub fn search_selected(&self) -> String {
+        let Some(field) = self.pane().search.as_ref().map(|s| &s.field) else {
+            return String::new();
+        };
+        let (a, b) = (field.anchor.min(field.focus), field.anchor.max(field.focus));
+        field.text.get(a..b).unwrap_or_default().to_owned()
+    }
+
+    /// Searches again when the field's text changed (an edit the field made itself). Returns
+    /// whether it did.
+    pub fn sync_search(&mut self) -> bool {
         let pane = self.pane_mut();
         let Some(mut search) = pane.search.take() else {
-            return;
+            return false;
         };
-        pane.backend.with_terminal(|t| search.set_text(text, t));
+        let changed = search.field.text != search.text;
+        if changed {
+            let text = search.field.text.clone();
+            pane.backend.with_terminal(|t| search.set_text(text, t));
+        }
         pane.search = Some(search);
-        self.show_current();
+        if changed {
+            self.show_current();
+        }
+        changed
     }
 
     /// Turns case sensitivity on or off and searches again.

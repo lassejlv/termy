@@ -4,7 +4,7 @@
 //! window's material under a light frost of the theme's background; elsewhere the solid
 //! surface, raised by a soft shadow, never a border.
 
-use rune::{El, Icon, SystemMaterial, TextStyle, Tx, el, icon, row, text};
+use rune::{El, Icon, SystemMaterial, TextStyle, Tx, el, icon, row, text, text_input};
 use termy_engine::Direction;
 
 use crate::app::Term;
@@ -22,6 +22,8 @@ const WIDTH: f32 = 340.0;
 const INSET: f32 = 8.0;
 /// Size of the query and count text.
 const TEXT: f32 = 13.0;
+/// The query field's key: while it has the keyboard, keys it edits with stay with it.
+pub const FIELD: &str = "find-query";
 
 /// Lunicons (`lunicons.json`), outline, vendored in `assets/icons`.
 static FIND: Icon = Icon::svg("search", include_str!("../assets/icons/search.svg"));
@@ -54,19 +56,18 @@ pub fn find_panel(s: &Term, p: &Pane, top: f32, search: &Search, blur: Blur) -> 
             Some((format!("{at} of {total}{more}"), muted))
         }
     };
-    let query = if search.text.is_empty() {
-        text("Find").font(style).color(muted)
-    } else {
-        text(search.text.as_str()).font(style).color(fg).truncate()
-    };
-    let field = row()
-        .key("find-query")
-        .h(CONTROL)
-        .center_y()
+    let field = text_input(&search.field, style)
+        .key(FIELD)
+        .single_line()
+        .placeholder("Find", muted)
+        .caret(fg, fg.alpha(0.25))
+        .on_edit_opt(|s: &mut Term| s.pane_mut().search.as_mut().map(|s| &mut s.field))
+        .on_submit(|s: &mut Term, tx: &mut Tx| {
+            tx.instant();
+            s.search_step(Direction::Backward);
+        })
         .grow(1.0)
-        .min_w(0.0)
-        .child(query.min_w(0.0))
-        .child(el().key("search-caret").size(1.5, TEXT + 3.0).fill(fg));
+        .min_w(0.0);
     let mut panel = row()
         .key("search")
         .w(WIDTH.min(p.rect[2] - 2.0 * INSET).max(0.0))

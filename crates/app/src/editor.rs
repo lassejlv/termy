@@ -1,5 +1,6 @@
-//! The `open_config` action: the config file, written from the commented example first when
-//! it doesn't exist, opened as text in the system's editor. The live reload applies each save.
+//! The `open_config` action: the config file, created empty first when it doesn't exist (every
+//! default lives in code; `config.example.toml` documents them), opened as text in the
+//! system's editor. The live reload applies each save.
 //!
 //! macOS hands it to the default text editor (`open -t`), Windows to Notepad, and Linux to
 //! `xdg-open`; when that fails, `$VISUAL`, `$EDITOR` or `vi` runs in a new tab instead.
@@ -14,11 +15,8 @@ use termy_engine::Config;
 use crate::app::Term;
 use crate::reload::Notice;
 
-/// Every key, commented out at its default.
-const EXAMPLE: &str = include_str!("../../../config.example.toml");
-
-/// Writes the example to `path` (and its directory) unless a file is there. Returns whether it
-/// wrote one.
+/// Creates an empty file at `path` (and its directory) unless a file is there. Returns whether
+/// it made one.
 pub fn ensure(path: &Path) -> io::Result<bool> {
     if path.exists() {
         return Ok(false);
@@ -31,7 +29,7 @@ pub fn ensure(path: &Path) -> io::Result<bool> {
         .create_new(true)
         .open(path)
     {
-        Ok(mut file) => io::Write::write_all(&mut file, EXAMPLE.as_bytes()).map(|()| true),
+        Ok(_) => Ok(true),
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(false),
         Err(err) => Err(err),
     }
@@ -155,12 +153,16 @@ mod tests {
     }
 
     #[test]
-    fn ensure_writes_the_example_once() {
+    fn ensure_creates_an_empty_file_once() {
         let dir = std::env::temp_dir().join(format!("termy-editor-{}", std::process::id()));
         let path = dir.join("nested/config.toml");
         let _ = std::fs::remove_dir_all(&dir);
         assert!(ensure(&path).unwrap());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), EXAMPLE);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "",
+            "defaults live in code"
+        );
         std::fs::write(&path, "[font]\nsize = 20\n").unwrap();
         assert!(!ensure(&path).unwrap());
         assert_eq!(

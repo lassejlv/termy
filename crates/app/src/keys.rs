@@ -28,13 +28,27 @@ pub fn on_key(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     let alt_screen = s.pane().modes.alt_screen;
-    if let Some(action) = binding(&s.config.keybindings, ev, tx.key_base(), alt_screen) {
+    let field = s.pane().search.is_some() && tx.focused() == Some(crate::searchbar::FIELD);
+    let searching = s.pane().search.is_some();
+    let bound = binding(&s.config.keybindings, ev, tx.key_base(), alt_screen)
+        .filter(|a| searching || !a.needs_search());
+    if let Some(action) = bound {
+        if field && !window_level(action) && !action.needs_search() {
+            return field_action(s, ev, action, tx);
+        }
         s.taken.add(tx.physical_key(), &ev.key);
         s.touch(tx);
         s.run(action, tx);
         return true;
     }
     if s.pane().search.is_some() {
+        let ours = matches!(
+            ev.key,
+            RuneKey::Escape | RuneKey::Enter | RuneKey::Up | RuneKey::Down
+        );
+        if field && !ours {
+            return false;
+        }
         s.taken.add(tx.physical_key(), &ev.key);
         s.search_key(ev, tx);
         return true;
@@ -52,6 +66,46 @@ pub fn on_key(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
         KeyAction::Press
     };
     send(s, ev, action, tx)
+}
+
+/// Actions that stay the window's while the find field has the keyboard: tabs, panes,
+/// windows, the font size and the config. Every other chord is the field's.
+fn window_level(action: Action) -> bool {
+    !matches!(
+        action,
+        Action::Copy
+            | Action::Paste
+            | Action::SelectAll
+            | Action::SelectLastOutput
+            | Action::ScrollPageUp
+            | Action::ScrollPageDown
+            | Action::ScrollToTop
+            | Action::ScrollToBottom
+            | Action::ScrollToPromptPrev
+            | Action::ScrollToPromptNext
+            | Action::ClearScreen
+            | Action::ClearScrollback
+    )
+}
+
+/// A chord for the terminal while the find field has the keyboard: select all, copy and paste
+/// act on the field (their platform chords too: \`ctrl+shift+a\` selects the field's text), and
+/// the field gets every other one to handle as text fields do, or not at all.
+fn field_action(s: &mut Term, ev: &RuneKeyEvent, action: Action, tx: &mut Tx) -> bool {
+    match action {
+        Action::SelectAll => s.search_select_all(),
+        Action::Copy => {
+            let text = s.search_selected();
+            if !text.is_empty() {
+                tx.copy(text);
+            }
+        }
+        Action::Paste => tx.request_paste(),
+        _ => return false,
+    }
+    tx.instant();
+    s.taken.add(tx.physical_key(), &ev.key);
+    true
 }
 
 /// Whether the tabs show their numbers (`[tabs] tab_switch_modifier_hints`): while exactly the
@@ -112,6 +166,9 @@ pub fn on_key_up(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
     }
     if s.taken.release(tx.physical_key(), &ev.key) {
         return true;
+    }
+    if s.pane().search.is_some() {
+        return hinted;
     }
     if s.pane().modes.kitty_flags & KittyFlags::REPORT_EVENT_TYPES == 0 {
         if hinted {

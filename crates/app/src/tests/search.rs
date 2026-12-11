@@ -1,4 +1,5 @@
-//! The search bar: typing, moving between matches, the highlights, and closing.
+//! The find panel: typing, moving between matches, the highlights, the field's own editing
+//! chords, and closing.
 
 use super::*;
 
@@ -95,13 +96,9 @@ fn matches_on_screen_are_highlighted_and_the_bar_shows_the_count() {
     let fills = |rt: &Runtime<Term>| rt.instances.len();
     let before = fills(&rt);
     open_search(&mut rt);
-    rt.paste("beta\nignored");
+    rt.paste("beta");
     rt.frame(FRAME);
-    assert_eq!(
-        search_state(&rt).0,
-        "beta",
-        "a paste fills the bar with its first line"
-    );
+    assert_eq!(search_state(&rt).0, "beta", "a paste goes into the field");
     assert_eq!(search_state(&rt).1, (1, 2));
     assert!(fills(&rt) > before, "highlight fills and the bar are drawn");
     assert!(rt.find("search").is_some());
@@ -112,4 +109,68 @@ fn matches_on_screen_are_highlighted_and_the_bar_shows_the_count() {
         rt.state.pane().search.is_none(),
         "the search chord closes an open bar"
     );
+}
+
+#[test]
+fn editing_chords_stay_with_the_find_field() {
+    let mut rt = runtime("hello there\r\n$ ");
+    let board = rune::clipboard::memory();
+    rt.use_clipboard(&board);
+    open_search(&mut rt);
+    for c in ["t", "h", "e", "r", "e"] {
+        press(&mut rt, text(c), Mods::default());
+    }
+    assert_eq!(search_state(&rt).0, "there");
+    let ctrl_shift = Mods {
+        shift: true,
+        ..ctrl()
+    };
+    press(&mut rt, Key::Command('a'), ctrl_shift);
+    assert!(rt.state.selection().is_none(), "select_all is the field's");
+    let field = &rt.state.pane().search.as_ref().unwrap().field;
+    assert_eq!(
+        (field.anchor.min(field.focus), field.anchor.max(field.focus)),
+        (0, 5)
+    );
+    press(&mut rt, Key::Command('c'), ctrl_shift);
+    assert_eq!(board.text().as_deref().map(String::as_str), Some("there"));
+    press(&mut rt, Key::Backspace, Mods::default());
+    assert_eq!(
+        search_state(&rt).0,
+        "",
+        "the selection goes in one keystroke"
+    );
+    assert!(sent(&mut rt).is_empty(), "nothing reaches the shell");
+    press(&mut rt, Key::Escape, Mods::default());
+    press(&mut rt, Key::Command('a'), ctrl_shift);
+    assert!(
+        rt.state.selection().is_some(),
+        "without the field, select_all is the terminal's"
+    );
+}
+
+#[test]
+fn search_chords_act_only_while_the_panel_is_open() {
+    let log: String = (0..20).map(|i| format!("step {i} done\r\n")).collect();
+    let mut rt = runtime(&log);
+    press(&mut rt, Key::Escape, Mods::default());
+    assert_eq!(sent(&mut rt), b"\x1b", "Escape reaches the terminal");
+    press(&mut rt, Key::Function(3), Mods::default());
+    assert_eq!(sent(&mut rt), b"\x1bOR", "and so does F3");
+    open_search(&mut rt);
+    for c in ["d", "o", "n", "e"] {
+        press(&mut rt, text(c), Mods::default());
+    }
+    assert_eq!(search_state(&rt).1, (1, 20));
+    press(&mut rt, Key::Function(3), Mods::default());
+    assert_eq!(search_state(&rt).1, (2, 20), "F3: the next older match");
+    let shift = Mods {
+        shift: true,
+        ..Mods::default()
+    };
+    press(&mut rt, Key::Function(3), shift);
+    assert_eq!(search_state(&rt).1, (1, 20));
+    press(&mut rt, Key::Escape, Mods::default());
+    assert!(rt.state.pane().search.is_none());
+    assert!(sent(&mut rt).is_empty());
 }

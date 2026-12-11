@@ -138,6 +138,23 @@ mod tests {
     }
 
     #[test]
+    fn the_window_is_opaque_unless_configured() {
+        let defaults = Config::default().window;
+        for os in ["macos", "windows", "linux"] {
+            assert_eq!(requested(&defaults, os), WindowBackdrop::None, "{os}");
+            assert!(!transparent(&defaults, os), "{os}");
+        }
+        let blur = WindowConfig {
+            blur: true,
+            ..defaults
+        };
+        assert!(
+            transparent(&blur, "macos"),
+            "the previous Termy's blur asks for it"
+        );
+    }
+
+    #[test]
     fn the_frost_follows_the_blur_and_opacity() {
         assert_eq!(alpha(Blur::Tinted, 1.0), 0.30);
         assert_eq!(alpha(Blur::Untinted, 1.0), 0.50);

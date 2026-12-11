@@ -31,7 +31,7 @@ builtin_symbols = true      # Nerd Font icons from the bundled Symbols Nerd Font
 [window]
 padding = { x = 12, y = 8 }    # pixels between the window edge and the grid, 0 to 1000
 opacity = 1.0                  # the background's alpha, 0 (transparent) to 1 (opaque)
-translucent = true             # blur the desktop behind the window (macOS, Windows 11, Wayland) under
+translucent = false            # blur the desktop behind the window (macOS, Windows 11, Wayland) under
                                # 30% of the background (50% on Wayland), or opacity when below 1
 tab_bar = "auto"               # "auto" (with two tabs or more), "always" or "never"
 inactive_pane_dim = 0.15       # how much the background veils panes without focus, 0 to 1
@@ -146,7 +146,9 @@ sidebar_width = 200                        # its width, 120 to 420
 # clear = true (first) removes every default.
 # Actions: copy, paste, new_window, font_size_up, font_size_down, font_size_reset, search,
 # scroll_page_up, scroll_page_down, scroll_to_top, scroll_to_bottom, scroll_to_prompt_prev,
-# scroll_to_prompt_next, select_last_output, select_all, clear_scrollback, clear_screen (all
+# scroll_to_prompt_next, select_last_output, select_all, search_next, search_previous,
+# toggle_search_case_sensitive, close_search (these four only while the find panel is open; their
+# chords reach the terminal otherwise), clear_scrollback, clear_screen (all
 # but the cursor's line or prompt, moved to the top; Linux and Windows bind ctrl+shift+k as
 # ctrl+k is the shell's kill-line), new_tab, close_tab, next_tab,
 # prev_tab, move_tab_left, move_tab_right, select_tab_1 to select_tab_9 (9 is the last tab),
@@ -155,7 +157,8 @@ sidebar_width = 200                        # its width, 120 to 420
 # the system's text editor). Page, top/bottom and prompt scrolling act on the main screen;
 # full-screen applications get those keys.
 # The defaults on Linux. macOS uses cmd: cmd+c, cmd+v, cmd+n, cmd+= / cmd+- / cmd+0, cmd+f,
-# cmd+home / cmd+end, cmd+up / cmd+down between prompts, cmd+shift+a, cmd+a, cmd+k, cmd+alt+k; tabs cmd+t,
+# cmd+home / cmd+end, cmd+up / cmd+down between prompts, cmd+shift+a, cmd+a, cmd+g / cmd+shift+g /
+# cmd+alt+c in the find panel, cmd+k, cmd+alt+k; tabs cmd+t,
 # cmd+alt+w, cmd+shift+] / cmd+shift+[ and ctrl+tab / ctrl+shift+tab, cmd+shift+left/right to
 # move, cmd+1 to cmd+9; panes cmd+d / cmd+shift+d to split, cmd+alt+arrows to focus,
 # cmd+ctrl+arrows to resize, cmd+ctrl+= to equalize, cmd+w to close, cmd+shift+enter to zoom;
@@ -178,6 +181,10 @@ sidebar_width = 200                        # its width, 120 to 420
 # "ctrl+shift+x" = "scroll_to_prompt_next"
 # "ctrl+shift+g" = "select_last_output"
 # "ctrl+shift+a" = "select_all"
+# "f3" = "search_next"
+# "shift+f3" = "search_previous"
+# "ctrl+shift+alt+c" = "toggle_search_case_sensitive"
+# "escape" = "close_search"
 # "ctrl+shift+k" = "clear_screen"
 # "ctrl+shift+alt+k" = "clear_scrollback"
 # "ctrl+shift+t" = "new_tab"

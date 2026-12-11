@@ -22,6 +22,12 @@ pub enum Action {
     SelectLastOutput,
     /// Select all of the scrollback and the screen.
     SelectAll,
+    /// With the find panel open: the next older match, the next newer one, case sensitivity
+    /// on or off, and closing it. Their chords reach the terminal while it is closed.
+    SearchNext,
+    SearchPrevious,
+    ToggleSearchCaseSensitive,
+    CloseSearch,
     ClearScrollback,
     /// Clear the scrollback and the screen but for the cursor's line (at a prompt, the
     /// prompt), which moves to the top.
@@ -75,6 +81,13 @@ pub const ACTIONS: &[(&str, Action)] = &[
     ("scroll_to_prompt_next", Action::ScrollToPromptNext),
     ("select_last_output", Action::SelectLastOutput),
     ("select_all", Action::SelectAll),
+    ("search_next", Action::SearchNext),
+    ("search_previous", Action::SearchPrevious),
+    (
+        "toggle_search_case_sensitive",
+        Action::ToggleSearchCaseSensitive,
+    ),
+    ("close_search", Action::CloseSearch),
     ("clear_scrollback", Action::ClearScrollback),
     ("clear_screen", Action::ClearScreen),
     ("new_tab", Action::NewTab),
@@ -109,6 +122,18 @@ pub const ACTIONS: &[(&str, Action)] = &[
 ];
 
 impl Action {
+    /// Whether the action only acts while the find panel is open: its chord reaches the
+    /// terminal otherwise (Escape above all).
+    pub fn needs_search(self) -> bool {
+        matches!(
+            self,
+            Action::SearchNext
+                | Action::SearchPrevious
+                | Action::ToggleSearchCaseSensitive
+                | Action::CloseSearch
+        )
+    }
+
     pub fn from_name(name: &str) -> Option<Action> {
         ACTIONS.iter().find(|(n, _)| *n == name).map(|&(_, a)| a)
     }
@@ -298,6 +323,10 @@ const DEFAULTS: &[(&str, Action)] = &[
     ("cmd+down", Action::ScrollToPromptNext),
     ("cmd+shift+a", Action::SelectLastOutput),
     ("cmd+a", Action::SelectAll),
+    ("cmd+g", Action::SearchNext),
+    ("cmd+shift+g", Action::SearchPrevious),
+    ("cmd+alt+c", Action::ToggleSearchCaseSensitive),
+    ("escape", Action::CloseSearch),
     ("cmd+k", Action::ClearScreen),
     ("cmd+alt+k", Action::ClearScrollback),
     ("cmd+t", Action::NewTab),
@@ -352,6 +381,10 @@ const DEFAULTS: &[(&str, Action)] = &[
     ("ctrl+shift+x", Action::ScrollToPromptNext),
     ("ctrl+shift+g", Action::SelectLastOutput),
     ("ctrl+shift+a", Action::SelectAll),
+    ("f3", Action::SearchNext),
+    ("shift+f3", Action::SearchPrevious),
+    ("ctrl+shift+alt+c", Action::ToggleSearchCaseSensitive),
+    ("escape", Action::CloseSearch),
     ("ctrl+shift+k", Action::ClearScreen),
     ("ctrl+shift+alt+k", Action::ClearScrollback),
     ("ctrl+shift+t", Action::NewTab),
