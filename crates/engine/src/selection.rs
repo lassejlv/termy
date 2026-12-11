@@ -190,6 +190,11 @@ impl Terminal {
     /// join without a newline (keeping the blanks at the wrap), and every other line ends with
     /// a newline and loses its trailing blanks; a block gives its columns of each line.
     pub fn selection_text(&self) -> String {
+        self.selection_text_in(self.lines())
+    }
+
+    /// The selected text within a window of absolute rows, without copying the rest.
+    pub fn selection_text_in(&self, lines: std::ops::Range<u64>) -> String {
         let mut out = String::new();
         let Some(sel) = self.selection() else {
             return out;
@@ -198,7 +203,8 @@ impl Terminal {
             return out;
         };
         let cols = self.cols();
-        for line in a.line..=b.line {
+        let end = (b.line + 1).min(lines.end);
+        for line in a.line.max(lines.start)..end {
             let Some(row) = self.line_row(line) else {
                 continue;
             };
@@ -215,7 +221,7 @@ impl Terminal {
             let joins = sel.mode != SelectionMode::Block && row.wrapped() && c1 == cols;
             if !joins {
                 out.truncate(start + out[start..].trim_end_matches(' ').len());
-                if line != b.line {
+                if line + 1 < end {
                     out.push('\n');
                 }
             }

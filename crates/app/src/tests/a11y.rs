@@ -1,6 +1,7 @@
 //! Screen readers: what output is announced and when, the scrollback text, the names and roles
 //! the window's parts have, and that none of it runs while no reader is connected.
 
+use rune::accesskit::{Action, Node, Role, TreeUpdate};
 use termy_engine::{Terminal, TerminalOptions};
 
 use super::*;
@@ -100,6 +101,32 @@ fn lines_gone_from_the_scrollback_before_a_look_are_counted() {
     arrive(&mut speech, &mut t, &burst, 0.1);
     let look = speech.look(&t, 1.0);
     assert_eq!(said(&look), Some("100 lines of output. line 98\nline 99"));
+}
+
+#[test]
+fn a_flood_that_skips_over_the_command_does_not_count_its_echo() {
+    let mut speech = Speech::default();
+    let mut t = term("$ ");
+    speech.look(&t, 0.0);
+    speech.typed(&t);
+    let output: String = (1..=300).map(|i| format!("{i}\r\n")).collect();
+    arrive(&mut speech, &mut t, &format!("seq 300\r\n{output}"), 0.1);
+    assert_eq!(
+        said(&speech.look(&t, 0.5)),
+        Some("300 lines of output. 299\n300")
+    );
+}
+
+#[test]
+fn history_stops_at_the_first_visible_row_even_in_a_long_wrap() {
+    let mut t = term("");
+    t.feed(&vec![b'x'; 40 * 250]);
+    let mut speech = Speech::default();
+    speech.look(&t, 0.0);
+    assert_eq!(speech.history.len(), 200 * 40);
+    t.feed(b"\x1b[?1049h");
+    assert!(speech.look(&t, 0.1).history);
+    assert!(speech.history.is_empty());
 }
 
 #[test]
@@ -225,16 +252,11 @@ fn the_scrollback_text_follows_the_screen_at_most_once_a_second() {
     assert!(speech.history.ends_with("old 5"), "{}", speech.history);
 }
 
-/// The scalar fields of the accessibility node with element key `key`: its tail in the JSON,
-/// where `children`, sorted before `key`, can't be.
-fn node(tree: &str, key: &str) -> Option<String> {
-    let at = tree.find(&format!("\"key\":\"{key}\""))?;
-    let end = tree[at..].find('}')? + at;
-    Some(tree[at..end].to_owned())
-}
-
-fn tree(rt: &Runtime<Term>) -> String {
-    rt.accessibility_json().to_string()
+fn node<'a>(tree: &'a TreeUpdate, key: &str) -> Option<&'a Node> {
+    tree.nodes
+        .iter()
+        .map(|(_, n)| n)
+        .find(|n| n.author_id() == Some(key))
 }
 
 fn ctrl_shift() -> Mods {
@@ -248,33 +270,71 @@ fn ctrl_shift() -> Mods {
 const STEADY: &str = "\x1b[2 q";
 
 fn reader(rt: &mut Runtime<Term>) {
-    rt.update(|s: &mut Term, _| s.speech.active = true);
+    rt.update(|s: &mut Term, _| s.speech.reader = true);
     rt.frame(FRAME);
+}
+
+#[test]
+fn text_selection_tracks_a_drag_without_taking_the_keyboard() {
+    let mut rt = runtime("first line\r\nsecond line\r\nthird");
+    reader(&mut rt);
+    drag(&mut rt, (6, 0), (5, 1));
+    let t = rt.accessibility_tree();
+    let selected = node(&t, "selected-text").expect("an accessible selection");
+    let range = selected.text_selection().unwrap();
+    assert_ne!(range.anchor.node, range.focus.node);
+    assert_eq!(
+        (range.anchor.character_index, range.focus.character_index),
+        (0, 6)
+    );
+    assert!(
+        rt.accessibility_json()
+            .to_string()
+            .contains(r#""value":"line\nsecond""#)
+    );
+    click(&mut rt, (0, 0), 1);
+    assert!(node(&rt.accessibility_tree(), "selected-text").is_none());
+    press(&mut rt, text("x"), Mods::default());
+    assert_eq!(sent(&mut rt), b"x");
+}
+
+#[test]
+fn a_reader_can_activate_a_draggable_tab() {
+    let mut rt = runtime("hello");
+    reader(&mut rt);
+    press(&mut rt, Key::Command('t'), ctrl_shift());
+    assert_eq!(rt.state.active, 1);
+    assert!(rt.accessibility_action("tab-0", Action::Click, None));
+    rt.frame(FRAME);
+    assert_eq!(rt.state.active, 0);
+    rt.update(|s, _| s.begin_rename(0));
+    rt.frame(FRAME);
+    let tree = rt.accessibility_tree();
+    assert_eq!(node(&tree, "tab-name").unwrap().label(), Some("Tab name"));
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|(id, node)| { *id == tree.focus && node.label() == Some("Tab name") })
+    );
 }
 
 #[test]
 fn chrome_has_names_and_roles_and_decorations_stay_out() {
     let mut rt = runtime("$ ");
     press(&mut rt, Key::Command('t'), ctrl_shift());
-    let t = tree(&rt);
-    let tabs = node(&t, "tabs").unwrap_or_else(|| panic!("a tab list: {t}"));
-    assert!(tabs.contains("\"role\":\"tab-list\""), "{tabs}");
+    let t = rt.accessibility_tree();
+    assert_eq!(node(&t, "tabs").unwrap().role(), Role::TabList);
     let second = node(&t, "tab-1").unwrap();
-    assert!(second.contains("\"role\":\"tab\""), "{second}");
-    assert!(second.contains("\"name\""), "{second}");
-    assert!(
-        second.contains("\"states\":[\"selected\"]"),
-        "the active tab: {second}"
-    );
-    let new = node(&t, "new-tab").unwrap();
-    assert!(new.contains("\"name\":\"New tab\""), "{new}");
+    assert_eq!(second.role(), Role::Tab);
+    assert!(second.label().is_some_and(|n| !n.is_empty()));
+    assert_eq!(second.is_selected(), Some(true));
+    assert_eq!(node(&t, "new-tab").unwrap().label(), Some("New tab"));
     for hidden in ["caret", "ime", "readers-off"] {
-        assert!(node(&t, hidden).is_none(), "{hidden} is decoration: {t}");
+        assert!(node(&t, hidden).is_none(), "{hidden} is decoration");
     }
     press(&mut rt, Key::Command('f'), ctrl_shift());
-    let t = tree(&rt);
-    let panel = node(&t, "search").unwrap_or_else(|| panic!("the find panel: {t}"));
-    assert!(panel.contains("\"role\":\"search\""), "{panel}");
+    let t = rt.accessibility_tree();
+    assert_eq!(node(&t, "search").unwrap().role(), Role::Search);
     for (key, name) in [
         ("find-regex", "Regular expression"),
         ("find-case", "Match case"),
@@ -283,11 +343,7 @@ fn chrome_has_names_and_roles_and_decorations_stay_out() {
         ("find-close", "Close"),
         ("find-query", "Find"),
     ] {
-        let found = node(&t, key).unwrap_or_else(|| panic!("{key}: {t}"));
-        assert!(
-            found.contains(&format!("\"name\":\"{name}\"")),
-            "{key}: {found}"
-        );
+        assert_eq!(node(&t, key).unwrap().label(), Some(name), "{key}");
     }
 }
 
@@ -299,9 +355,9 @@ fn without_a_reader_nothing_is_read_built_or_woken_for() {
     rt.frame(1.0);
     assert!(rt.state.speech.history.is_empty(), "nothing looked at");
     assert_eq!(rt.next_wake(), None, "idle");
-    let t = tree(&rt);
-    assert!(node(&t, "grid").unwrap().contains("\"name\":\"Terminal\""));
-    assert!(node(&t, "scrollback").is_none(), "{t}");
+    let t = rt.accessibility_tree();
+    assert_eq!(node(&t, "grid").unwrap().label(), Some("Terminal"));
+    assert!(node(&t, "scrollback").is_none());
 }
 
 #[test]
@@ -309,16 +365,17 @@ fn with_a_reader_panes_are_named_and_the_scrollback_is_there() {
     let lines: String = (0..40).map(|i| format!("line {i}\r\n")).collect();
     let mut rt = runtime(&lines);
     reader(&mut rt);
-    let t = tree(&rt);
-    let scrollback = node(&t, "scrollback").unwrap_or_else(|| panic!("the scrollback: {t}"));
-    assert!(scrollback.contains("\"role\":\"document\""), "{scrollback}");
-    assert!(
-        t.contains("\"name\":\"line 0\"") && t.contains("\"name\":\"line 1\""),
-        "{t}"
-    );
+    let t = rt.accessibility_tree();
+    assert_eq!(node(&t, "scrollback").unwrap().role(), Role::Document);
+    let json = rt.accessibility_json().to_string();
+    assert!(json.contains("\"name\":\"line 0\"") && json.contains("\"name\":\"line 1\""));
     let grid = node(&t, "grid").unwrap();
-    assert!(grid.contains("\"role\":\"terminal\""), "{grid}");
-    assert!(grid.contains("\"name\""), "{grid}");
+    assert_eq!(grid.role(), Role::Terminal);
+    assert!(grid.label().is_some_and(|n| !n.is_empty()));
+    rt.update(|s, _| s.speech.reader = false);
+    rt.frame(FRAME);
+    assert!(!rt.state.speech.active);
+    assert!(rt.state.speech.history.is_empty());
 }
 
 #[test]

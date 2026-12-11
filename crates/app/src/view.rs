@@ -121,7 +121,7 @@ pub fn view(s: &Term, cx: &mut Cx<Term>) -> El {
     for layer in crate::overlay::view(s, band.bottom(), blur) {
         root = root.child(layer);
     }
-    root.child(crate::a11y::watch(cx.a11y_active()))
+    crate::a11y::watch(root, &s.speech, cx.a11y_active())
 }
 
 /// The window's frame as Rune reports it. `TERMY_CHROME=mac` lays the window out as macOS
@@ -211,7 +211,12 @@ fn pane_view(s: &Term, p: &Pane, focused: bool, many: bool, alpha: f32) -> El {
         if let Some(cwd) = &p.cwd {
             screen = screen.description(cwd.display().to_string());
         }
-        if focused && s.focused && p.search.is_none() {
+        if focused
+            && s.focused
+            && p.search.is_none()
+            && s.tab().rename.is_none()
+            && s.extras.picker.is_none()
+        {
             screen = screen.a11y_focused();
         }
         if focused {
@@ -231,6 +236,9 @@ fn pane_view(s: &Term, p: &Pane, focused: bool, many: bool, alpha: f32) -> El {
         .children(images(Layer::Under))
         .child(screen)
         .children(images(Layer::Over));
+    if s.speech.active && focused {
+        pane = pane.children(s.speech.selection(m.line_style()));
+    }
     for d in p.screen.doubles() {
         pane = pane.child(double_row(m, cols, d).a11y_hidden());
     }

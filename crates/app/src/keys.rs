@@ -260,6 +260,7 @@ fn send(s: &mut Term, ev: &RuneKeyEvent, action: KeyAction, tx: &mut Tx) -> bool
         return false;
     };
     if key.action != KeyAction::Release && !matches!(key.key, Key::Modifier(_)) {
+        crate::a11y::typed(s);
         s.touch(tx);
         if let Some(trace) = &s.trace {
             trace.borrow_mut().key();

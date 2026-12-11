@@ -14,6 +14,16 @@ fn select(t: &mut Terminal, from: Point, to: Point, mode: SelectionMode) -> Stri
 }
 
 #[test]
+fn selected_text_can_be_read_in_a_bounded_row_window() {
+    let mut t = run(20, 3, "first line\r\nsecond line\r\nthird");
+    select(&mut t, at(0, 6), at(2, 2), SelectionMode::Simple);
+    assert_eq!(t.selection_text_in(0..2), "line\nsecond line");
+    assert_eq!(t.selection_text_in(1..3), "second line\nthi");
+    assert!(t.selection_text_in(3..10).is_empty());
+    assert_eq!(t.selection_text(), "line\nsecond line\nthi");
+}
+
+#[test]
 fn simple_selection_runs_from_cell_to_cell() {
     let mut t = run(20, 3, "first line\r\nsecond line\r\nthird");
     assert_eq!(

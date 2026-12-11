@@ -46,8 +46,6 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
     let mac = chrome::mac();
     let mut tabs = row()
         .key("tabs")
-        .role("tablist")
-        .label_static("Tabs")
         .h(CONTROL)
         .gap(TAB_GAP)
         .grow(1.0)
@@ -64,6 +62,10 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
             side,
             tabs.center().child(title.key("window-title")),
         );
+    }
+    tabs = tabs.role("tablist").label_static("Tabs");
+    if s.speech.active {
+        tabs = tabs.on_a11y_action(crate::a11y::tab_action);
     }
     for (i, tab) in s.tabs.iter().enumerate() {
         let active = i == s.active;
@@ -204,6 +206,11 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
                 button.pin(Some(4.0), Some(top), None, None)
             } else {
                 button.pin(None, Some(top), Some(4.0), None)
+            });
+        } else if s.speech.active && s.tabs.len() > 1 {
+            label = label.a11y_action("close", "Close tab", move |s: &mut Term, tx| {
+                tx.instant();
+                s.close_tab(i, tx);
             });
         }
         tabs = tabs.child(crate::motion::tab(label));

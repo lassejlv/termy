@@ -17,8 +17,8 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
-use rune::{El, LiveRegion, Tx};
-use termy_engine::{CellFlags, ShellMarks, Terminal};
+use rune::{El, LiveRegion, TextEdit, Tx};
+use termy_engine::{CellFlags, Selection, ShellMarks, Terminal};
 
 use crate::app::Term;
 use crate::layout::PaneId;
@@ -44,6 +44,9 @@ const TAIL: usize = 2;
 pub struct Speech {
     /// A client reads the accessibility tree.
     pub active: bool,
+    #[cfg(test)]
+    pub reader: bool,
+    selection: Option<(Selection, std::ops::Range<u64>, Box<TextEdit>)>,
     /// The pane being followed.
     pane: Option<PaneId>,
     /// The first absolute line not looked at yet.
@@ -74,29 +77,73 @@ impl Speech {
     fn reset(&mut self) {
         *self = Speech {
             active: self.active,
+            #[cfg(test)]
+            reader: self.reader,
             ..Speech::default()
         };
+    }
+
+    fn sync_selection(&mut self, t: &Terminal) -> bool {
+        let Some(sel) = t.selection().filter(|s| s.range().is_some()) else {
+            return self.selection.take().is_some();
+        };
+        let top = t.viewport_line(0);
+        let rows = top.saturating_sub(HISTORY)..top + u64::from(t.rows());
+        if matches!(&self.selection, Some((old, at, _)) if old == sel && *at == rows) {
+            return false;
+        }
+        let mut edit = TextEdit::new(t.selection_text_in(rows.clone()));
+        edit.set_selection(0, edit.text.len());
+        self.selection = Some((*sel, rows, Box::new(edit)));
+        true
+    }
+
+    pub fn selection(&self, style: rune::TextStyle) -> Option<El> {
+        let (_, _, edit) = self.selection.as_ref()?;
+        (!edit.text.is_empty()).then(|| {
+            rune::text_input(edit, style)
+                .key("selected-text")
+                .label_static("Selected text")
+                .read_only(true)
+                .focusable(false)
+                .absolute(0.0, 0.0)
+                .size(0.0, 0.0)
+                .clip_rounded(0.0)
+        })
     }
 
     /// Looks at `t` (the followed pane's terminal) at clock time `now`: queues the lines
     /// output completed and refreshes the scrollback text when it is due. Returns what to say
     /// now, whether the scrollback text changed, and when to look again.
     pub fn look(&mut self, t: &Terminal, now: f64) -> Look {
-        let mut look = Look::default();
+        let mut look = Look {
+            selection: self.sync_selection(t),
+            ..Look::default()
+        };
         if t.is_alt_screen() {
             self.next = None;
+            self.typed = None;
             self.pending.clear();
             self.dropped = 0;
+            if self.history_top.take().is_some() && !self.history.is_empty() {
+                self.history = Rc::default();
+                look.history = true;
+            }
             return look;
         }
         let lines = t.lines();
         let top = lines.end - u64::from(t.rows());
-        let first = line_start(t, top);
-        let current = line_start(t, top + u64::from(t.cursor().y));
+        let floor = top.saturating_sub(HISTORY).max(lines.start);
+        let first = line_start(t, top, floor);
+        let current = line_start(t, top + u64::from(t.cursor().y), floor);
         let size = (t.cols(), t.rows());
         if self.size != size {
             self.size = size;
             self.next = None;
+            self.typed = None;
+            if !self.history.is_empty() {
+                self.history_top = None;
+            }
         }
         // What is on the screen when reading starts (or the lines reflow) isn't news.
         let news = self.next.is_some();
@@ -108,13 +155,19 @@ impl Speech {
         // Lines that scrolled off since the last look, then every line on the screen above the
         // cursor that changed: new output, or a clear or redraw rewriting lines.
         let mut line = self.next.unwrap_or(first).min(first);
-        if line < lines.start {
-            self.lost(lines.start - line, now);
-            line = lines.start;
+        if line < floor {
+            let echo = self
+                .typed
+                .is_some_and(|typed| (line..floor).contains(&typed));
+            let skipped = floor - line - u64::from(echo);
+            if skipped > 0 {
+                self.lost(skipped, now);
+            }
+            line = floor;
         }
         let mut text = std::mem::take(&mut self.text);
         while line < current {
-            let (marks, after) = logical_line(t, line, &mut text);
+            let (marks, after) = logical_line(t, line, current, &mut text);
             let changed = line < first || self.changed(line, &text);
             let prompt = marks.contains(ShellMarks::PROMPT)
                 || marks.contains(ShellMarks::INPUT)
@@ -126,6 +179,9 @@ impl Speech {
         }
         self.text = text;
         self.next = Some(current);
+        if self.typed.is_some_and(|typed| typed < current) {
+            self.typed = None;
+        }
         let at_prompt = t
             .line_row(current)
             .is_some_and(|row| row.marks().contains(ShellMarks::PROMPT));
@@ -181,7 +237,7 @@ impl Speech {
         self.last_at = now;
         if self.pending.len() == MAX_LINES {
             self.pending.remove(0);
-            self.dropped += 1;
+            self.dropped = self.dropped.saturating_add(1);
         }
         self.pending.push(text.to_owned());
     }
@@ -221,7 +277,8 @@ impl Speech {
     pub fn typed(&mut self, t: &Terminal) {
         let lines = t.lines();
         let cursor = lines.end - u64::from(t.rows()) + u64::from(t.cursor().y);
-        self.typed = Some(line_start(t, cursor));
+        let floor = (lines.end - u64::from(t.rows())).saturating_sub(HISTORY);
+        self.typed = Some(line_start(t, cursor, floor.max(lines.start)));
     }
 }
 
@@ -230,13 +287,13 @@ impl Speech {
 pub struct Look {
     pub say: Option<String>,
     pub history: bool,
+    pub selection: bool,
     /// Seconds until it should look again.
     pub wake: Option<f64>,
 }
 
 /// The first row of the logical line row `line` is on.
-fn line_start(t: &Terminal, mut line: u64) -> u64 {
-    let first = t.lines().start;
+fn line_start(t: &Terminal, mut line: u64, first: u64) -> u64 {
     while line > first && t.line_row(line - 1).is_some_and(|row| row.wrapped()) {
         line -= 1;
     }
@@ -245,10 +302,12 @@ fn line_start(t: &Terminal, mut line: u64) -> u64 {
 
 /// The text of the logical line starting at row `line` into `text` (soft-wrapped rows joined,
 /// trailing blanks dropped); returns the shell marks on its rows and the row after it.
-fn logical_line(t: &Terminal, mut line: u64, text: &mut String) -> (ShellMarks, u64) {
+fn logical_line(t: &Terminal, mut line: u64, end: u64, text: &mut String) -> (ShellMarks, u64) {
     text.clear();
     let mut marks = ShellMarks::NONE;
-    while let Some(row) = t.line_row(line) {
+    while line < end
+        && let Some(row) = t.line_row(line)
+    {
         marks = marks.union(row.marks());
         for cell in row.cells() {
             if cell
@@ -274,11 +333,10 @@ fn logical_line(t: &Terminal, mut line: u64, text: &mut String) -> (ShellMarks, 
 /// Up to `HISTORY` lines above `top`, one per line.
 fn history(t: &Terminal, top: u64) -> String {
     let mut line = top.saturating_sub(HISTORY).max(t.lines().start);
-    line = line_start(t, line);
     let mut out = String::new();
     let mut text = String::new();
     while line < top {
-        let (_, after) = logical_line(t, line, &mut text);
+        let (_, after) = logical_line(t, line, top, &mut text);
         out.push_str(&text);
         out.push('\n');
         line = after;
@@ -289,18 +347,25 @@ fn history(t: &Terminal, top: u64) -> String {
 
 /// The keyed element whose mounting tells the app a reader connected or left (the view
 /// rebuilds when it does).
-pub fn watch(readers: bool) -> El {
-    rune::el()
-        .key(if readers { "readers-on" } else { "readers-off" })
-        .a11y_hidden()
-        .on_mount(move |s: &mut Term, tx: &mut Tx| {
-            tx.instant();
-            s.speech.active = readers;
-            s.speech.reset();
-            if readers {
-                poll(s, tx.clock(), tx);
-            }
-        })
+pub fn watch(root: El, speech: &Speech, readers: bool) -> El {
+    #[cfg(test)]
+    let readers = readers || speech.reader;
+    if speech.active == readers {
+        return root;
+    }
+    root.child(
+        rune::el()
+            .key(if readers { "readers-on" } else { "readers-off" })
+            .a11y_hidden()
+            .on_mount(move |s: &mut Term, tx: &mut Tx| {
+                tx.instant();
+                s.speech.active = readers;
+                s.speech.reset();
+                if readers {
+                    poll(s, tx.clock(), tx);
+                }
+            }),
+    )
 }
 
 /// Reads output for a connected reader; returns whether the view changed.
@@ -325,13 +390,15 @@ pub fn poll(s: &mut Term, now: f64, tx: &mut Tx) -> bool {
     let Some(look) = pane.backend.with_terminal(|t| speech.look(t, now)) else {
         return false;
     };
-    if let Some(say) = look.say {
+    if s.focused
+        && let Some(say) = look.say
+    {
         tx.announce(say, LiveRegion::Polite);
     }
     if let Some(wake) = look.wake {
         tx.wake_after(std::time::Duration::from_secs_f64(wake));
     }
-    look.history
+    look.history || look.selection
 }
 
 /// The user typed into the pane with the keyboard.
@@ -400,4 +467,23 @@ pub fn scrollback(text: &Rc<str>) -> El {
 /// An icon-only button's name.
 pub fn icon_button(button: El, name: &'static str) -> El {
     button.role("button").label_static(name)
+}
+
+pub fn tab_action(s: &mut Term, key: &str, action: rune::accesskit::Action, tx: &mut Tx) -> bool {
+    if action != rune::accesskit::Action::Click {
+        return false;
+    }
+    let Some(index) = key
+        .strip_prefix("tab-")
+        .and_then(|n| n.parse::<usize>().ok())
+    else {
+        return false;
+    };
+    if index >= s.tabs.len() {
+        return false;
+    }
+    tx.instant();
+    s.select_tab(index);
+    s.update_title(tx);
+    true
 }
