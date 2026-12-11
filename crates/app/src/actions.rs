@@ -202,7 +202,7 @@ impl Term {
     fn set_pane_font(&mut self, id: PaneId, family: Option<String>, zoom: f32, scale: f32) {
         let configured = self.config.font.size;
         let zoom = (configured + zoom).clamp(*FONT_SIZES.start(), *FONT_SIZES.end()) - configured;
-        let metrics = pane_metrics(&self.config, self.metrics, family.as_deref(), zoom, scale);
+        let metrics = pane_metrics(&self.config, &self.metrics, family.as_deref(), zoom, scale);
         let named = family.as_deref().unwrap_or(&self.config.font.family);
         let Some(pane) = self.tabs.iter_mut().find_map(|t| t.pane_mut(id)) else {
             return;
@@ -225,7 +225,7 @@ impl Term {
     pub fn remeasure(&mut self, scale: f32) {
         self.metrics = Metrics::measure(&self.config, scale);
         self.scale = scale;
-        let (config, metrics) = (&self.config, self.metrics);
+        let (config, metrics) = (&self.config, &self.metrics);
         for pane in self.tabs.iter_mut().flat_map(|t| &mut t.panes) {
             pane.metrics = pane_metrics(config, metrics, pane.family.as_deref(), pane.zoom, scale);
             pane.screen = Screen::default();
@@ -252,14 +252,14 @@ impl Term {
 /// the configured size: the window's own `window` cells when both are the configured ones.
 fn pane_metrics(
     config: &Config,
-    window: Metrics,
+    window: &Metrics,
     family: Option<&str>,
     zoom: f32,
     scale: f32,
 ) -> Metrics {
     let size = (config.font.size + zoom).clamp(*FONT_SIZES.start(), *FONT_SIZES.end());
     match family {
-        None if zoom == 0.0 => window,
+        None if zoom == 0.0 => *window,
         None => Metrics::measure_at(config, size, scale),
         Some(family) => Metrics::measure_family(config, family, size, scale),
     }
