@@ -52,6 +52,9 @@ fn compose(
     replace: bool,
 ) {
     let w = w.min(dst_w.saturating_sub(dx));
+    if w == 0 {
+        return;
+    }
     for y in 0..h.min(dst_h.saturating_sub(dy)) {
         let d = (((dy + y) * dst_w + dx) * 4) as usize;
         let s = (((sy + y) * src_w + sx) * 4) as usize;
@@ -238,8 +241,11 @@ impl Graphics {
             z if z < 0 => 0,
             _ => DEFAULT_GAP,
         };
-        let size = width as usize * height as usize * 4;
+        let size = width as usize * height as usize * 4 + size_of::<Frame>();
         if number == count + 1 {
+            if count as usize >= super::store::MAX_FRAMES {
+                return fail("ENOSPC", "Too many frames");
+            }
             if self.store.used() + size > self.store.limit() {
                 self.trim(Some(image), size);
                 if self.store.used() + size > self.store.limit() {
@@ -270,8 +276,10 @@ impl Graphics {
                 (px.width, px.height),
                 replace,
             );
-            self.store
-                .update(image, |img| img.frames.push(Frame { gap, rgba: canvas }));
+            self.store.update(image, |img| {
+                img.frames.reserve_exact(1);
+                img.frames.push(Frame { gap, rgba: canvas });
+            });
         } else {
             self.store.update(image, |img| {
                 let index = number as usize - 1;
@@ -413,6 +421,7 @@ impl Graphics {
         let index = (cmd.rows.max(1) as usize).min(count) - 1;
         self.store.update(image, |img| {
             img.frames.remove(index);
+            img.frames.shrink_to_fit();
             // Kitty compares the current frame with the removed frame's index among the frames
             // after the root, so removing the frame on display shows the one before it.
             let removed = index.saturating_sub(1);

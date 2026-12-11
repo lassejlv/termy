@@ -260,16 +260,22 @@ impl Graphics {
 
     /// Kitty drops anonymous images nothing shows whenever another is added.
     pub(super) fn drop_unreachable(&mut self, screen: usize) {
-        for image in self.store.on_screen(screen) {
-            let anonymous = self.store.get(image).is_some_and(|i| i.client_id == 0);
-            if anonymous && !self.placements[screen].iter().any(|p| p.image == image) {
-                self.store.remove(image);
-            }
+        let candidates = self.store.anonymous(screen);
+        if candidates.is_empty() {
+            return;
+        }
+        let placed = self.placements[screen].iter().map(|p| p.image).collect();
+        let stale: Vec<_> = candidates.difference(&placed).copied().collect();
+        for image in stale {
+            self.store.remove(image);
         }
     }
 
     /// Evicts images until `room` more bytes fit the budget, then their placements.
     pub(super) fn trim(&mut self, keep: Option<ImageId>, room: usize) {
+        if self.store.used().saturating_add(room) <= self.store.limit() {
+            return;
+        }
         let placed: std::collections::HashSet<ImageId> =
             self.placements.iter().flatten().map(|p| p.image).collect();
         let evicted = self.store.trim(|id| placed.contains(&id), keep, room);
@@ -435,6 +441,9 @@ impl Graphics {
             size: None,
         };
         p.fit(s.cell);
+        if p.cols > super::MAX_SIDE || p.rows > super::MAX_SIDE {
+            return fail("EINVAL", "Image placement too large");
+        }
         let footprint = (p.cols, p.rows);
         match existing {
             Some(i) => {

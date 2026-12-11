@@ -271,7 +271,7 @@ fn quota_enforcement() {
     assert_eq!(k.used(), 2 * cost(4, 3));
     assert_eq!(k.count(), 2);
     // A new frame evicts other images first, then fails once the image alone fills the budget.
-    let room = (2 * cost(4, 3) - cost(4, 3)) / (4 * 3 * 4);
+    let room = cost(4, 3) / (4 * 3 * 4 + size_of::<crate::image::store::Frame>());
     for i in 0..room {
         let frame = [b'0' + i as u8; 36];
         assert_eq!(code(&mut k, "i=2", Some(&frame)), "OK", "frame {i}");

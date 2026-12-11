@@ -208,7 +208,12 @@ mod shm {
         let fd = unsafe { shm_open(cname.as_ptr(), O_RDONLY) };
         // SAFETY: as above; the mode is ignored without O_CREAT.
         #[cfg(not(target_vendor = "apple"))]
-        let fd = unsafe { shm_open(cname.as_ptr(), O_RDONLY, 0) };
+        let fd = unsafe {
+            // Linux shm_open passes flags to openat. Do not block on a FIFO
+            // before read_object can reject non-regular descriptors.
+            let nonblock = if cfg!(target_os = "linux") { 0o4000 } else { 0 };
+            shm_open(cname.as_ptr(), O_RDONLY | nonblock, 0)
+        };
         if fd < 0 {
             let e = std::io::Error::last_os_error();
             return fail(

@@ -31,9 +31,12 @@ struct Component {
     dc: usize,
     ac: usize,
     pred: i32,
+    /// Lowest bit already transmitted per coefficient, or -1 before its first scan.
+    precision: [i8; 64],
 }
 
 struct Frame {
+    visits_left: usize,
     width: usize,
     height: usize,
     progressive: bool,
@@ -115,6 +118,7 @@ fn segment(
         .ok_or(JpegError("truncated"))?;
     let next = at + len.max(2);
     match marker {
+        0xc0..=0xc2 if st.frame.is_some() => return Err(JpegError("duplicate frame")),
         0xc0..=0xc2 => st.frame = Some(frame(seg, marker == 0xc2, max_side, max_bytes)?),
         0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => {
             return Err(JpegError("unsupported JPEG process"));
@@ -168,6 +172,7 @@ fn frame(
             dc: 0,
             ac: 0,
             pred: 0,
+            precision: [-1; 64],
         });
     }
     let hmax = comps.iter().map(|c| c.h).max().unwrap_or(1);
@@ -183,6 +188,7 @@ fn frame(
         c.coefs = vec![[0; 64]; c.bw * c.bh];
     }
     Ok(Frame {
+        visits_left: blocks.saturating_mul(32).min(64 << 20),
         width,
         height,
         progressive,
@@ -315,6 +321,19 @@ fn scan_frame(
     {
         return Err(JpegError("bad progressive scan"));
     }
+    for &m in &members {
+        let comp = &mut frame.comps[m];
+        let precision = &mut comp.precision[sc.start..=sc.end];
+        let expected = if sc.high == 0 { -1 } else { sc.high as i8 };
+        if precision.iter().any(|&v| v != expected) || (sc.high != 0 && sc.high != sc.low + 1) {
+            return Err(JpegError("invalid scan progression"));
+        }
+        precision.fill(sc.low as i8);
+        frame.visits_left = frame
+            .visits_left
+            .checked_sub(comp.coefs.len())
+            .ok_or(JpegError("too many scan blocks"))?;
+    }
     let mut bits = Bits::new(data, start);
     let single = members.len() == 1;
     let units = if single {
@@ -357,7 +376,7 @@ fn scan_frame(
                             progressive,
                         );
                         // Corrupt data ends the scan; what decoded stays.
-                        if decoded.is_err() {
+                        if decoded.is_err() || bits.exhausted {
                             break 'mcus;
                         }
                     }

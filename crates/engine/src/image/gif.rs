@@ -169,7 +169,10 @@ pub fn decode(data: &[u8], max_side: u32, max_bytes: usize) -> Result<Gif, GifEr
     if width == 0 || height == 0 || width > max_side || height > max_side {
         return Err(GifError("bad size"));
     }
-    let size = width as usize * height as usize * 4;
+    let size = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(GifError("too large"))?;
     if size > max_bytes {
         return Err(GifError("too large"));
     }
@@ -211,17 +214,33 @@ pub fn decode(data: &[u8], max_side: u32, max_bytes: usize) -> Result<Gif, GifEr
             Ok(0x2c) => {
                 let (left, top) = (r.u16()? as u32, r.u16()? as u32);
                 let (w, h) = (r.u16()? as u32, r.u16()? as u32);
+                if w == 0 || h == 0 || left + w > width || top + h > height {
+                    return Err(GifError("bad frame rectangle"));
+                }
+                let pixels = w as usize * h as usize;
+                let frame_cost = size + size_of::<super::store::Frame>();
+                // Include the working canvas, disposal backup and index buffer.
+                let scratch = size
+                    .saturating_mul(1 + usize::from(control.disposal == 3))
+                    .saturating_add(pixels.max(indices.capacity()));
+                if frames.len() >= super::store::MAX_FRAMES
+                    || frames.len() + 1 > max_bytes.saturating_sub(scratch) / frame_cost
+                {
+                    break;
+                }
                 let flags = r.u8()?;
                 let local = color_table(&mut r, flags)?;
                 let table = if local.is_empty() { &global } else { &local };
                 let min_size = r.u8()?;
                 lzw_data.clear();
-                r.sub_blocks(&mut lzw_data, usize::MAX)?;
-                if (frames.len() + 1) * size > max_bytes {
+                let available = max_bytes - scratch - (frames.len() + 1) * frame_cost;
+                r.sub_blocks(&mut lzw_data, available.saturating_add(1))?;
+                if lzw_data.len() > available {
                     break;
                 }
                 indices.clear();
-                indices.resize(w as usize * h as usize, 0);
+                indices.reserve_exact(pixels);
+                indices.resize(pixels, 0);
                 let n = lzw(&lzw_data, min_size, &mut indices)?;
                 indices[n..].fill(control.transparent.unwrap_or(0));
                 let saved = (control.disposal == 3).then(|| canvas.clone());

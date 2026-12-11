@@ -58,8 +58,8 @@ impl Placement {
         self.cell_x = self.cell_x.min(cell.width - 1);
         self.cell_y = self.cell_y.min(cell.height - 1);
         if let Some((w, h)) = self.size {
-            self.cols = (w + self.cell_x).div_ceil(cell.width);
-            self.rows = (h + self.cell_y).div_ceil(cell.height);
+            self.cols = w.saturating_add(self.cell_x).div_ceil(cell.width);
+            self.rows = h.saturating_add(self.cell_y).div_ceil(cell.height);
             return;
         }
         let (sw, sh) = (self.src.w as f64, self.src.h as f64);
@@ -71,7 +71,7 @@ impl Placement {
             cols = if rows == 0 {
                 (self.src.w + self.cell_x).div_ceil(cell.width)
             } else {
-                let height = (cell.height * rows + self.cell_y) as f64;
+                let height = cell.height as f64 * rows as f64 + self.cell_y as f64;
                 cells(height * sw / sh / cell.width as f64)
             };
         }
@@ -79,7 +79,7 @@ impl Placement {
             rows = if cols == 0 {
                 (self.src.h + self.cell_y).div_ceil(cell.height)
             } else {
-                let width = (cell.width * cols + self.cell_x) as f64;
+                let width = cell.width as f64 * cols as f64 + self.cell_x as f64;
                 cells(width * sh / sw / cell.height as f64)
             };
         }

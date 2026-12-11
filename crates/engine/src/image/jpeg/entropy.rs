@@ -75,6 +75,7 @@ pub struct Bits<'a> {
     pub at: usize,
     acc: u64,
     count: u32,
+    pub exhausted: bool,
 }
 
 impl<'a> Bits<'a> {
@@ -84,21 +85,22 @@ impl<'a> Bits<'a> {
             at,
             acc: 0,
             count: 0,
+            exhausted: false,
         }
     }
 
     fn fill(&mut self) {
         while self.count <= 56 {
-            let mut byte = 0u8;
-            if let Some(&b) = self.data.get(self.at) {
-                if b != 0xff {
-                    byte = b;
-                    self.at += 1;
-                } else if self.data.get(self.at + 1) == Some(&0) {
-                    byte = 0xff;
-                    self.at += 2;
+            let Some(&byte) = self.data.get(self.at) else {
+                break;
+            };
+            if byte == 0xff {
+                if self.data.get(self.at + 1) != Some(&0) {
+                    break;
                 }
+                self.at += 1;
             }
+            self.at += 1;
             self.acc |= (byte as u64) << (56 - self.count);
             self.count += 8;
         }
@@ -113,7 +115,9 @@ impl<'a> Bits<'a> {
 
     fn skip(&mut self, n: u32) {
         self.acc <<= n;
-        self.count -= n;
+        // Huffman lookahead may peek through padding, but consuming it ends the scan.
+        self.exhausted |= self.count < n;
+        self.count = self.count.saturating_sub(n);
     }
 
     pub fn bits(&mut self, n: u32) -> u32 {

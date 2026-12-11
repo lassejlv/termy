@@ -9,6 +9,7 @@ use super::ImageId;
 
 /// Bytes counted for an image besides its pixels, so a flood of tiny images is bounded too.
 pub(super) const IMAGE_OVERHEAD: usize = 256;
+pub(super) const MAX_FRAMES: usize = 4096;
 
 /// An animation frame: its full RGBA pixels and how long it shows.
 #[derive(Debug)]
@@ -81,7 +82,10 @@ impl Image {
     }
 
     pub fn cost(&self) -> usize {
-        self.frames.iter().map(|f| f.rgba.len()).sum::<usize>() + IMAGE_OVERHEAD
+        // The root frame's metadata is included in IMAGE_OVERHEAD.
+        self.frames.iter().map(|f| f.rgba.capacity()).sum::<usize>()
+            + IMAGE_OVERHEAD
+            + self.frames.capacity().saturating_sub(1) * size_of::<Frame>()
     }
 
     /// The pixels on display.
@@ -93,6 +97,7 @@ impl Image {
 #[derive(Debug)]
 pub(super) struct Store {
     images: HashMap<u64, Image>,
+    anonymous: [std::collections::HashSet<ImageId>; 2],
     /// Client id to image, per screen.
     by_client: [HashMap<u32, u64>; 2],
     next: u64,
@@ -105,6 +110,7 @@ impl Store {
     pub fn new(limit: usize) -> Self {
         Store {
             images: HashMap::new(),
+            anonymous: Default::default(),
             by_client: [HashMap::new(), HashMap::new()],
             next: 1,
             clock: 0,
@@ -197,6 +203,8 @@ impl Store {
         self.used += image.cost();
         if image.client_id != 0 {
             self.by_client[image.screen].insert(image.client_id, id);
+        } else {
+            self.anonymous[image.screen].insert(ImageId(id));
         }
         self.images.insert(id, image);
         ImageId(id)
@@ -204,12 +212,19 @@ impl Store {
 
     pub fn remove(&mut self, id: ImageId) -> Option<Image> {
         let image = self.images.remove(&id.0)?;
+        if image.client_id == 0 {
+            self.anonymous[image.screen].remove(&id);
+        }
         self.used -= image.cost();
         if image.client_id != 0 && self.by_client[image.screen].get(&image.client_id) == Some(&id.0)
         {
             self.by_client[image.screen].remove(&image.client_id);
         }
         Some(image)
+    }
+
+    pub fn anonymous(&self, screen: usize) -> &std::collections::HashSet<ImageId> {
+        &self.anonymous[screen]
     }
 
     /// Ids of the images on `screen`.

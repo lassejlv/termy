@@ -98,6 +98,11 @@ fn gifs_compose_like_pil() {
 
 #[test]
 fn hostile_sizes_are_refused() {
+    let tiny = b"GIF89a\x01\0\x01\0\0\0\0\x2c\0\0\0\0\xff\xff\xff\xff\0\x02\0\x3b";
+    assert_eq!(
+        gif::decode(tiny, 10_000, 1 << 20).unwrap_err().0,
+        "bad frame rectangle"
+    );
     let case = cases().into_iter().find(|c| c.name == "jpeg:444").unwrap();
     assert!(jpeg::decode(&case.data, 16, 1 << 20).is_err());
     assert!(jpeg::decode(&case.data, 100, 100).is_err());
