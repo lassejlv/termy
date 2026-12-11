@@ -90,7 +90,10 @@ fn slot(key: &Key) -> usize {
 /// The extent starting at `start` as a key: its bytes, zero padded. It is
 /// known up to `from` (`after_zwj` when the character before `from` is a
 /// ZWJ). `None` when it is longer than `KEY_BYTES` or runs to the end of
-/// `bytes` (later input could still join it).
+/// `bytes` (later input could still join it). Inlined so the key stays in
+/// registers: returned through memory as words and compared as 16-byte
+/// vectors, it stalled on store-to-load forwarding.
+#[inline(always)]
 fn key(bytes: &[u8], start: usize, from: usize, mut after_zwj: bool) -> Option<Key> {
     let mut end = from;
     loop {
