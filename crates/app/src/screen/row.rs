@@ -97,6 +97,8 @@ struct Pin {
     bold: bool,
     italic: bool,
     color: Color,
+    /// The font size that fits its ink in its cells.
+    size: f32,
 }
 
 /// Reusable buffers for one row, and what the font can draw in the shared line.
@@ -113,6 +115,9 @@ pub(super) struct Builder {
     boxes: Vec<(u16, char, Color)>,
     /// Non-ASCII characters by whether the font draws them one cell wide.
     fits: HashMap<char, bool>,
+    /// Pinned text by its width in cells less one, then by the font size that fits its ink in
+    /// those cells (a symbol from a fallback font can be wider than the cells it covers).
+    sizes: Vec<HashMap<Box<str>, f32>>,
 }
 
 impl Builder {
@@ -198,7 +203,9 @@ impl Builder {
                     Some(c)
                         if width == 1
                             && (c.is_ascii()
-                                || (!boxdraw::covers(c) && self.fits(c, look.metrics))) =>
+                                || (!boxdraw::covers(c)
+                                    && !shapes_across(c)
+                                    && self.fits(c, look.metrics))) =>
                     {
                         let start = self.text.len();
                         self.text.push(c);
@@ -219,6 +226,7 @@ impl Builder {
             x += width;
         }
         self.close_run();
+        self.fit_pins(look.metrics);
         for slot in 0..3 {
             if let Some(d) = self.open[slot].take() {
                 self.decos.push(d);
@@ -233,16 +241,72 @@ impl Builder {
     }
 
     fn pin(&mut self, col: u16, width: u16, text: &str, pen: &Pen) {
+        let (bold, italic, color) = (
+            pen.attrs.contains(Attrs::BOLD),
+            pen.attrs.contains(Attrs::ITALIC),
+            pen.ink(),
+        );
+        // A letter of a script that shapes across cells joins the pinned letters before it, so a
+        // word shapes as one run over all its cells.
+        if text.chars().next().is_some_and(shapes_across)
+            && let Some(last) = self.pins.last_mut()
+            && last.col + last.width == col
+            && (last.bold, last.italic, last.color) == (bold, italic, color)
+            && self.pin_text[last.text.clone()]
+                .chars()
+                .next()
+                .is_some_and(shapes_across)
+        {
+            self.pin_text.push_str(text);
+            last.text.end = self.pin_text.len();
+            last.width += width;
+            return;
+        }
         let start = self.pin_text.len();
         self.pin_text.push_str(text);
         self.pins.push(Pin {
             col,
             width,
             text: start..self.pin_text.len(),
-            bold: pen.attrs.contains(Attrs::BOLD),
-            italic: pen.attrs.contains(Attrs::ITALIC),
-            color: pen.ink(),
+            bold,
+            italic,
+            color,
+            size: 0.0,
         });
+    }
+
+    /// Gives each pin the font size that fits its ink in its cells. The ink, not the advance,
+    /// decides: a symbol from a CJK font advances a whole em but inks one cell. Colour emoji
+    /// have no outlines to measure and go by their advance.
+    fn fit_pins(&mut self, m: &Metrics) {
+        for p in &mut self.pins {
+            let cells = usize::from(p.width.max(1));
+            if self.sizes.len() < cells {
+                self.sizes.resize_with(cells, HashMap::new);
+            }
+            let sizes = &mut self.sizes[cells - 1];
+            if sizes.len() > 4096 {
+                sizes.clear();
+            }
+            let text = &self.pin_text[p.text.clone()];
+            p.size = match sizes.get(text) {
+                Some(&size) => size,
+                None => {
+                    let span = f32::from(p.width) * m.cell_w;
+                    let right = rune::text::ink(text, m.style).map_or_else(
+                        || rune::text::advance(text, m.style),
+                        |ink| ink.bounds[0] + ink.bounds[2],
+                    );
+                    let size = if right > span + 0.5 {
+                        m.style.size * span / right
+                    } else {
+                        m.style.size
+                    };
+                    sizes.insert(Box::from(text), size);
+                    size
+                }
+            };
+        }
     }
 
     /// Extends the open span over the glyph just pushed at `start`, or opens a new one.
@@ -348,6 +412,7 @@ impl Builder {
         }
         for p in &self.pins {
             let style = TextStyle {
+                size: p.size,
                 weight: if p.bold { 700.0 } else { m.style.weight },
                 italic: p.italic,
                 ..m.style
@@ -380,6 +445,26 @@ impl Builder {
         }
         row
     }
+}
+
+/// Whether `c` belongs to a script whose words shape across their cells: the Brahmic scripts of
+/// South and Southeast Asia, where a vowel sign takes a cell of its own but draws on its
+/// consonant, and consonants join into conjuncts.
+fn shapes_across(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x0900..=0x0DFF // Devanagari to Sinhala
+            | 0x0E00..=0x0FFF // Thai, Lao, Tibetan
+            | 0x1000..=0x109F // Myanmar
+            | 0x1780..=0x17FF // Khmer
+            | 0x1900..=0x1AAF // Limbu to Tai Tham
+            | 0x1B00..=0x1C4F // Balinese to Lepcha
+            | 0xA800..=0xA82F // Syloti Nagri
+            | 0xA840..=0xA8FF // Phags-pa, Saurashtra, Devanagari Extended
+            | 0xA980..=0xAAFF // Javanese to Tai Viet
+            | 0xABC0..=0xABFF // Meetei Mayek
+            | 0x11000..=0x11FFF // Brahmi and the other historic Indic scripts
+    )
 }
 
 /// Draws one decoration run in row points.
@@ -494,4 +579,131 @@ impl Hasher {
 pub(super) fn mix(a: u64, b: u64) -> u64 {
     let m = u128::from(a ^ 0xa076_1d64_78bd_642f) * u128::from(b ^ 0xe703_7ed1_a0b4_28db);
     (m as u64) ^ (m >> 64) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use termy_engine::{Config, TerminalOptions};
+
+    use super::*;
+
+    fn scan(bytes: &str) -> Builder {
+        let mut t = Terminal::new(TerminalOptions {
+            cols: 40,
+            rows: 2,
+            ..Default::default()
+        });
+        t.feed(bytes.as_bytes());
+        let metrics = Metrics::measure(&Config::default());
+        let mut b = Builder::default();
+        b.scan(&t, 0, &look(&metrics), Rgb::default(), None, &[]);
+        b
+    }
+
+    fn look(metrics: &Metrics) -> Look<'_> {
+        Look {
+            metrics,
+            selection: None,
+            selection_bg: Rgb::default(),
+            hover: None,
+            blink_off: false,
+            search: None,
+        }
+    }
+
+    fn pins(b: &Builder) -> Vec<(u16, u16, &str)> {
+        b.pins
+            .iter()
+            .map(|p| (p.col, p.width, &b.pin_text[p.text.clone()]))
+            .collect()
+    }
+
+    #[test]
+    fn a_brahmic_word_shapes_as_one_run_over_its_cells() {
+        let b = scan("हिन्दी x न्ह \x1b[1mน้ำ");
+        assert_eq!(pins(&b), [(0, 5, "हिन्दी"), (8, 2, "न्ह"), (11, 2, "น้ำ")]);
+    }
+
+    /// Random rows of joining scripts, marks, clusters, wide and drawn characters in changing
+    /// styles: a row's line holds one character per column, and its pins sit inside the row,
+    /// in order, without overlapping. Rounds: `TERMY_FUZZ_ROUNDS` (default 200).
+    #[test]
+    fn random_rows_keep_their_columns() {
+        const PIECES: &[&str] = &[
+            "a",
+            " ",
+            "क",
+            "ि",
+            "्",
+            "ष",
+            "\u{200d}",
+            "\u{301}",
+            "น",
+            "้",
+            "ำ",
+            "漢",
+            "🦀",
+            "👍🏽",
+            "❤\u{fe0f}",
+            "⏺",
+            "⎿",
+            "─",
+            "▛",
+            "✻",
+            "\u{e0b4}",
+            "\x1b[1m",
+            "\x1b[32m",
+            "\x1b[0m",
+            "\x1b[7m",
+            "\x1b[8m",
+            "\r\n",
+            "\x1b[H",
+            "\x1b[3G",
+            "\x1b[2K",
+        ];
+        let rounds = std::env::var("TERMY_FUZZ_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(200u64);
+        let metrics = Metrics::measure(&Config::default());
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut b = Builder::default();
+        for _ in 0..rounds {
+            let cols = 1 + next(24) as u16;
+            let mut t = Terminal::new(TerminalOptions {
+                cols,
+                rows: 3,
+                ..Default::default()
+            });
+            let input: String = (0..next(80)).map(|_| PIECES[next(PIECES.len())]).collect();
+            t.feed(input.as_bytes());
+            for y in 0..3 {
+                b.scan(&t, y, &look(&metrics), Rgb::default(), None, &[]);
+                assert_eq!(b.text.chars().count(), usize::from(cols), "{input:?}");
+                let mut end = 0;
+                for p in &b.pins {
+                    assert!(p.col >= end && p.width > 0, "{input:?}");
+                    assert!(!b.pin_text[p.text.clone()].is_empty(), "{input:?}");
+                    end = p.col + p.width;
+                }
+                assert!(end <= cols, "{input:?}");
+                let _ = b.grid_row(&metrics, false);
+            }
+        }
+    }
+
+    #[test]
+    fn status_marks_are_shapes_in_the_text_colour() {
+        let b = scan("\x1b[32m⏺\x1b[0m ⎿ ⏵⏵ ⧉");
+        assert_eq!(pins(&b), []);
+        let cols: Vec<u16> = b.boxes.iter().map(|&(col, _, _)| col).collect();
+        assert_eq!(cols, [0, 2, 4, 5, 7]);
+        assert_ne!(b.boxes[0].2, b.boxes[1].2);
+    }
 }
