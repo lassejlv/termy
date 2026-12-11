@@ -185,7 +185,7 @@ impl Sixel {
             }
             State::Raster if self.nparams >= 4 => {
                 let (w, h) = (p[2].min(self.max_side), p[3].min(self.max_side));
-                if self.fits(w, h) {
+                if self.fits(w.max(self.width), h.max(self.height)) {
                     self.width = self.width.max(w);
                     self.height = self.height.max(h);
                     self.grow(w, h);
@@ -227,32 +227,38 @@ impl Sixel {
         self.height = self.height.max(drawn_bottom);
     }
 
-    /// Makes room for at least `w` x `h` pixels, doubling so repeated growth stays linear.
+    /// Makes room for at least `w` x `h` pixels besides what is drawn or declared, doubling so
+    /// repeated growth stays linear, or taking just enough when doubling would not fit.
     fn grow(&mut self, w: u32, h: u32) {
+        let (w, h) = (w.max(self.width), h.max(self.height));
         let rows = self.pixels.len() as u32 / self.stride.max(1);
         if w <= self.stride && h <= rows {
             return;
         }
-        let stride = if w > self.stride {
-            w.max(self.stride * 2).min(self.max_side)
-        } else {
-            self.stride
-        };
-        let rows_new = if h > rows {
-            h.max(rows * 2).min(self.max_side)
-        } else {
-            rows
-        };
-        let (stride, rows_new) = if self.fits(stride, rows_new) {
-            (stride, rows_new)
+        let doubled = (
+            if w > self.stride {
+                w.max(self.stride * 2).min(self.max_side)
+            } else {
+                self.stride
+            },
+            if h > rows {
+                h.max(rows * 2).min(self.max_side)
+            } else {
+                rows
+            },
+        );
+        let (stride, rows_new) = if self.fits(doubled.0, doubled.1) {
+            doubled
         } else {
             (w, h)
         };
         let mut pixels = vec![0u32; stride as usize * rows_new as usize];
         if self.stride > 0 {
-            for (y, old) in self.pixels.chunks_exact(self.stride as usize).enumerate() {
+            let keep = self.stride.min(stride) as usize;
+            let old_rows = self.pixels.chunks_exact(self.stride as usize);
+            for (y, old) in old_rows.take(rows_new as usize).enumerate() {
                 let at = y * stride as usize;
-                pixels[at..at + self.stride as usize].copy_from_slice(old);
+                pixels[at..at + keep].copy_from_slice(&old[..keep]);
             }
         }
         self.pixels = pixels;

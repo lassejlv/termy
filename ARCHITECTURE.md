@@ -30,6 +30,7 @@ Everything public is re-exported from `lib.rs`. Linux, macOS and Windows (ConPTY
 | `cell`, `style` | `Cell` (8 bytes), `Style`, `Color`, `StyleId`, style interning table | core |
 | `grid` | `Screen` rows storage, scrollback ring, scroll regions, resize (reflow) | core |
 | `terminal` | `Terminal`: implements `Perform`; cursor, modes, SGR, tabs, charsets, alt screen, OSC, DSR/DA replies, events, damage | core |
+| `image` | Inline images: the kitty graphics protocol (transmission media, PNG/RGB/RGBA with hand-written zlib and PNG decoders, placements, relative and virtual placements, Unicode placeholders, deletion, animation) and sixel; one RGBA store under a byte budget; placements anchored to lines; the render API | core |
 | `width` | Unicode East Asian width / zero-width and grapheme break tables generated into const arrays; `char_width(u32) -> u8`; UAX #29 cluster boundaries | core |
 | `search` | Literal search over scrollback + screen: `Query` (case-sensitive, insensitive, smart), `Match` / `Point` in absolute line numbers | core |
 | `selection` | The terminal's selection in absolute lines: simple, word, line and block modes, word separators, text extraction, `contains` / `columns` for renderers | TERB-34 |
@@ -53,7 +54,9 @@ pub trait Perform {
     fn osc_dispatch(&mut self, data: &[u8], bell_terminated: bool);    // raw payload; each command splits its own fields
     fn hook(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: u8) {}
     fn put(&mut self, byte: u8) {}
+    fn put_bytes(&mut self, bytes: &[u8]) { for &b in bytes { self.put(b) } } // DCS data in runs (sixel images are megabytes)
     fn unhook(&mut self) {}
+    fn apc_dispatch(&mut self, data: &[u8]) {}                         // ESC _ ... ST payload (kitty graphics); SOS and PM are ignored
 }
 pub struct Parser { .. }               // fixed-size param storage (32 values), OSC buffer (max 4 MiB) reused across sequences
 impl Parser {
@@ -185,7 +188,7 @@ Damage marks viewport rows touched by output; the renderer also redraws the rows
 
 Coverage target: everything `vttest` main menus 1–2, 5–8 exercise; xterm SGR incl. 256/truecolor and colon forms; DECSTBM/DECSLRM; insert/delete line/char; erase variants; tab stops; DECSC/DECRC; alt screen 47/1047/1049; origin mode; autowrap with pending-wrap; charsets (DEC special graphics); bracketed paste 2004; mouse modes 1000/1002/1003/1006; focus 1004; synchronized output 2026; cursor style DECSCUSR; OSC 0/2 title, 4/10/11/12/104 colors, 7 cwd, 8 hyperlinks, 9 and 777 notifications, 52 clipboard, 133 shell marks; DA1/DA2/DSR/DECRQM replies; kitty keyboard protocol flags (CSI > u, < u, = u, ? u).
 
-As built: vttest 2.7, driven through `Pty` + `Terminal` at 80x24 with DEC mode 40 set (so its 132-column screens get 132 columns), matches its reference screens in menus 1, 2, 4 (double-size characters, 80 and 132 columns), 6, 7, 8 (including DCH on double-width lines), 9 (known bugs A-F and L: the right half of a double-width line comes back) and 10 (RIS, DECSTR), menu 3's character-set tests as a VT220-level terminal designates them, and the ISO-6429 cursor-movement tests of menu 11. Not covered: menu 5 (keyboard; needs a person), DECTST, GR (8-bit) rows of menu 3 (shown as U+FFFD), soft fonts, and the rest of menu 11. DECCOLM always clears the screen, resets margins and homes the cursor like a VT100; programs may change the size (DECCOLM 80/132, DECSCPP, XTWINOPS 8, capped at 1000) only while DEC private mode 40 allows it, as with xterm's "allow 80/132", since `reset` sends DECCOLM. An allowed change resizes the screen at once, so the output after it lands at the new size, and `Event::ResizeRequest` asks the embedder to resize the window and PTY to match. DECDWL/DECDHL (ESC # 3/4/5/6) set a row's `LineSize`, which renderers scale by: a double row prints, wraps and moves the cursor within its first `cols / 2` columns, its cells past the middle are hidden (`RowView::cells` stops there) but kept, and show again when it is single (unlike a VT100: vttest's bug L), ED of whole rows, DECALN and new rows are single width, and the size moves with its row through scrolling, scrollback and reflow. Also implemented: DECSCA/DECSED/DECSEL, REP, DECALN, VT52 mode, G0-G3 with SS2/SS3/LS2/LS3, DECRQSS (m, r, s, SP q, " q), XTVERSION, DA3, DECREQTPARM, XTWINOPS 14/16/18/19/22/23, XTGETTCAP (TN/name, Co/colors, RGB, Tc, XT, fullkbd, Ms, Ss/Se, Cs/Cr, Smulx, Setulc, Smol/Rmol, Sync, BE/BD, PS/PE, u6-u9, kbs; one reply per name), DECRQM for every mode DECSET/SM accept, OSC 52 read requests as events. DECRQM 2027 reports permanently set (see width for what joins a cluster). Deliberately absent: 8-bit C1 controls, GR (8-bit) charsets, sixel/kitty graphics, rectangle operations (DECFRA/DECCRA/DECERA).
+As built: vttest 2.7, driven through `Pty` + `Terminal` at 80x24 with DEC mode 40 set (so its 132-column screens get 132 columns), matches its reference screens in menus 1, 2, 4 (double-size characters, 80 and 132 columns), 6, 7, 8 (including DCH on double-width lines), 9 (known bugs A-F and L: the right half of a double-width line comes back) and 10 (RIS, DECSTR), menu 3's character-set tests as a VT220-level terminal designates them, and the ISO-6429 cursor-movement tests of menu 11. Not covered: menu 5 (keyboard; needs a person), DECTST, GR (8-bit) rows of menu 3 (shown as U+FFFD), soft fonts, and the rest of menu 11. DECCOLM always clears the screen, resets margins and homes the cursor like a VT100; programs may change the size (DECCOLM 80/132, DECSCPP, XTWINOPS 8, capped at 1000) only while DEC private mode 40 allows it, as with xterm's "allow 80/132", since `reset` sends DECCOLM. An allowed change resizes the screen at once, so the output after it lands at the new size, and `Event::ResizeRequest` asks the embedder to resize the window and PTY to match. DECDWL/DECDHL (ESC # 3/4/5/6) set a row's `LineSize`, which renderers scale by: a double row prints, wraps and moves the cursor within its first `cols / 2` columns, its cells past the middle are hidden (`RowView::cells` stops there) but kept, and show again when it is single (unlike a VT100: vttest's bug L), ED of whole rows, DECALN and new rows are single width, and the size moves with its row through scrolling, scrollback and reflow. Also implemented: DECSCA/DECSED/DECSEL, REP, DECALN, VT52 mode, G0-G3 with SS2/SS3/LS2/LS3, DECRQSS (m, r, s, SP q, " q), XTVERSION, DA3, DECREQTPARM, XTWINOPS 14/16/18/19/22/23, XTGETTCAP (TN/name, Co/colors, RGB, Tc, XT, fullkbd, Ms, Ss/Se, Cs/Cr, Smulx, Setulc, Smol/Rmol, Sync, BE/BD, PS/PE, u6-u9, kbs; one reply per name), DECRQM for every mode DECSET/SM accept, OSC 52 read requests as events. DECRQM 2027 reports permanently set (see width for what joins a cluster). Deliberately absent: 8-bit C1 controls, GR (8-bit) charsets, rectangle operations (DECFRA/DECCRA/DECERA).
 
 TUI fidelity: 18 programs (Claude Code, Codex, opencode, an Ink and a Textual app, neovim, htop, btop, lazygit, mc, ncdu, tig, fzf, tmux, ranger, nnn, glow, gum) recorded at 80x24, 120x40 and 200x50 with scripted keys and resizes, replayed into kitty 0.41's own screen model, alacritty_terminal 0.25 and libvterm, compared cell by cell (text, width, colours, attributes, soft wrap, cursor, modes, scrollback). `tests/tui_corpus.rs` replays real Claude Code and Ink streams and one minimized stream per decision below against committed text and attribute snapshots (`tests/data/tui/`, `TERMY_BLESS=1` rewrites them). Where the references disagree, termy follows xterm and ghostty's tests:
 
@@ -194,6 +197,30 @@ TUI fidelity: 18 programs (Claude Code, Codex, opencode, an Ink and a Textual ap
 - 47 and 1047 switch screens like 1049, without its cursor save. IL, DL, ED, EL, ECH, ICH, DCH, SU and SD fill with the current background.
 - Tab stops keep their custom stops across a resize; columns a resize adds get the default stop every 8. Synchronized output (2026) never holds bytes back, it only tells the renderer to hold the frame.
 - Reflow counts spaces the program wrote as text (glow pads its lines), never splits a wide character, and pulls lines back from scrollback when the screen grows (ghostty, alacritty; kitty and libvterm leave blank rows). The alternate screen is cut, never rewrapped (xterm, ghostty, alacritty; kitty and libvterm rewrap it). ED 2 doesn't push the screen into scrollback (xterm, ghostty; alacritty does).
+
+### image
+
+```rust
+pub struct ImageId(u64);              // unique for the terminal's lifetime: a retransmission gets a new one
+pub struct ImagePlacement { pub image: ImageId, pub id: u32, pub placement: u32, pub x: i32, pub y: i32,
+    pub cols: u32, pub rows: u32, pub dest: [f32; 4], pub src: [f32; 4], pub z: i32 }
+pub struct ImageView<'a> { pub id: ImageId, pub width: u32, pub height: u32, pub rgba: &'a [u8], pub version: u32 }
+impl Terminal {
+    pub fn image_placements(&self, out: &mut Vec<ImagePlacement>);   // visible in the viewport, draw order
+    pub fn image(&self, id: ImageId) -> Option<ImageView<'_>>;
+    pub fn image_count(&self) -> usize;
+    pub fn images_generation(&self) -> u64;                       // changes with any image, placement or pixel change
+    pub fn animate_images(&mut self, now_ms: u64) -> Option<u64>; // ms until the next frame; None: nothing visible animates
+}
+```
+
+Every image is decoded to straight-alpha RGBA in the engine, PNG included, rather than handed to the host as an opaque blob: placement geometry (kitty sizes from pixel dimensions), animation composition and sixel painting all need the pixels, and an FFI host should only upload textures. The decoders are written for hostile input: zlib inflate with an output limit, PNG with every color type, depth, palette, tRNS and Adam7 and its size bounded from IHDR before inflating, sixel bounded by `MAX_SIDE` (10 000) and the budget as it grows. One store per terminal holds both screens' images under `TerminalOptions::image_memory_limit` (`[images] memory_limit`, 320 MiB, kitty's quota): an image costs its frames' pixels plus 256 bytes, so a flood of tiny images is bounded too; over budget, images nothing shows go first, then the least recently used. Animation frames are stored composed and share the budget (kitty allows frames five times its quota).
+
+Placements hold an absolute line and column, so they scroll with their text, live in scrollback, reflow with the line they start on (`Grid::resize` moves anchors with the text) and go with ED 2 (screen) and ED 3 (all), RIS, the alternate screen being cleared, and once wholly past the scrollback's capacity. Within a scroll region they move only when wholly inside it and are clipped at its edges, as in kitty. Sixel images are placements too; text and erasures paint over their pixels (xterm), which costs the print path one predicted branch while no sixel is on screen.
+
+Kitty conformance: kitty's own graphics tests are ported (`src/image/tests`, `tests/graphics`), and a differential oracle (scripts kept out of the repository) replays random command streams through kitty 0.41's own graphics manager and termy and compares replies, cursor and every drawn rectangle. Where kitty's behavior comes from its internals rather than the protocol, termy picks: `P` without `Q` and placeholders without a placement id take the oldest placement (kitty: hash-map order); placeholder images draw after other images at z = -1 (kitty: by when their line was last redrawn); a placement only touching the screen edge is not drawn (kitty: float rounding); ED 3 leaves placeholder images drawn (kitty blanks them until the line changes). termy keeps xterm's cursor model, so after EL, IND or BS at a pending wrap an image lands where the cursor is, one cell left of kitty's. Files are read only when regular and outside /proc, /sys and /dev (except /dev/shm), opened non-blocking; temporary files are deleted only with `tty-graphics-protocol` in their name inside a temp directory; POSIX shared memory is read on Linux and mapped on macOS, which supports nothing else.
+
+Sixel follows xterm: color registers in RGB and DEC HLS (VT340 palette, register 3 by default), raster attributes, P2 = 1 transparency (else register 0 fills), DECSDM (80) draws at the top-left without moving the cursor, 8452 leaves the cursor right of the image, otherwise it ends on the image's last row at its first column, scrolling as needed. Colors are fixed when a pixel is drawn (foot, WezTerm), not when the register changes later (VT340). DA1 reports 4 (sixel) and 22; XTSMGRAPHICS answers 1024 registers and the screen's (or the 10 000 px) geometry.
 
 ### search
 
@@ -325,6 +352,9 @@ option_as_alt = "none"   # macOS: none | left | right | both
 [scrollback]
 lines = 10000
 
+[images]
+memory_limit = 320        # MiB of decoded inline images per terminal; 0 turns them off
+
 [selection]
 word_separators = "\"'`()[]{}<>|;,│"   # besides whitespace
 
@@ -358,7 +388,7 @@ pub struct ConfigWarning { pub pos: Option<Pos>, pub message: String }   // Disp
 pub enum ConfigError { Io(io::Error), Parse(ParseError) }                 // ParseError { pos: Pos, message }
 ```
 
-`config.example.toml` at the repository root documents every key with its default; a test keeps it in sync with `Config::default()`. Sections: `[general]`, `[font]`, `[window]`, `[cursor]`, `[keyboard]`, `[scrollback]`, `[selection]`, `[mouse]`, `[links]`, `[shell]`, `[clipboard]`, `[tabs]`, `[theme]`, `[keybindings]`. `config/sections.rs` holds the app-side ones (`GeneralConfig`, `TabsConfig`, `MouseConfig`, `LinksConfig`) and their enums (each with every old spelling in `NAMES`), and `NOT_SUPPORTED`: keys of Termy's previous config whose features don't exist yet, which parse and warn.
+`config.example.toml` at the repository root documents every key with its default; a test keeps it in sync with `Config::default()`. Sections: `[general]`, `[font]`, `[window]`, `[cursor]`, `[keyboard]`, `[scrollback]`, `[images]`, `[selection]`, `[mouse]`, `[links]`, `[shell]`, `[clipboard]`, `[tabs]`, `[theme]`, `[keybindings]`. `config/sections.rs` holds the app-side ones (`GeneralConfig`, `TabsConfig`, `MouseConfig`, `LinksConfig`) and their enums (each with every old spelling in `NAMES`), and `NOT_SUPPORTED`: keys of Termy's previous config whose features don't exist yet, which parse and warn.
 
 Themes (`config/themes.rs`): Termy's old built-ins as data, `themes/termy.tsv` (termy, termy-light, tokyo-night, solarized-dark, one-dark, monokai, palenight) and `themes/collection.tsv` (818 iTerm2-Color-Schemes themes, MIT), one line each; then the rewrite's own (`THEMES`) for ids the old set lacks. `Theme::named` matches any spelling the old `normalize_theme_id` did; an id in both sets keeps the old colors. 148 KiB of binary.
 
@@ -424,6 +454,7 @@ C ABI over the engine in the spirit of libghostty: a native front end (Swift/App
 | `abi` | `termy_result_t` codes, per-thread `termy_last_error_message`, the panic guard, null/slice/UTF-8 checks, caller-buffer copy |
 | `terminal` | `termy_terminal_t`: new/free, feed, resize, cursor, title, replies (`read_output`), events (`next_event`), modes, text, scrollback, OSC 52 policy (`clipboard_policy`, `set_clipboard_policy`, `pending_clipboard_read`, `answer_clipboard_read`; `termy_config_clipboard`) |
 | `render` | packed rows, styles, graphemes, hyperlinks, style runs, damage |
+| `image` | `termy_placement_t`, `termy_image_t`: `termy_image_placements`, `termy_image_get` (borrowed RGBA), `termy_image_count`, `termy_image_generation`, `termy_image_animate` |
 | `selection` | `termy_selection_*` on the terminal handle: start/update/clear, mode, range, `contains`, text, word separators; `termy_terminal_viewport_line` |
 | `detect` | `termy_detect_at` (a cell's link, its target and path candidates as NUL-terminated strings in one buffer), `termy_detect_viewport` (spans only), `termy_terminal_cwd` |
 | `palette` | `termy_rgb_t`, `termy_palette_t` get/set |

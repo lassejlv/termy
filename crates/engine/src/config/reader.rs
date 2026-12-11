@@ -3,10 +3,11 @@
 
 use super::toml::{Item, Table, Value};
 use super::{
-    ACTIONS, Action, Chord, Config, ConfigWarning, FileOpener, MAX_SCROLLBACK, NOT_SUPPORTED,
-    OpenModifier, OptionAsAlt, Pos, ScrollbarStyle, ScrollbarVisibility, TabBar, TabBarPosition,
-    TabCloseVisibility, TabStyle, TabTitleMode, TabTitleSource, TabWidthMode, TermProgram, Theme,
-    WindowsShell, WorkingDirFallback, parse_color,
+    ACTIONS, Action, Chord, Config, ConfigWarning, FileOpener, MAX_IMAGE_MEMORY_MIB,
+    MAX_SCROLLBACK, NOT_SUPPORTED, OpenModifier, OptionAsAlt, Pos, ScrollbarStyle,
+    ScrollbarVisibility, TabBar, TabBarPosition, TabCloseVisibility, TabStyle, TabTitleMode,
+    TabTitleSource, TabWidthMode, TermProgram, Theme, WindowsShell, WorkingDirFallback,
+    parse_color,
 };
 use crate::{CursorShape, Rgb};
 
@@ -42,6 +43,7 @@ impl Reader {
                 "cursor" => Reader::cursor,
                 "keyboard" => Reader::keyboard,
                 "scrollback" => Reader::scrollback,
+                "images" => Reader::images,
                 "selection" => Reader::selection,
                 "shell" => Reader::shell,
                 "clipboard" => Reader::clipboard,
@@ -251,6 +253,21 @@ impl Reader {
                 set(
                     &mut scrollback.inactive_tab_lines,
                     value,
+                    &mut self.warnings,
+                );
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn images(&mut self, field: &str, path: &str, v: &Item) -> bool {
+        match field {
+            "memory_limit" => {
+                let mib = int(path, v, 0, MAX_IMAGE_MEMORY_MIB as i64).map(|n| (n as usize) << 20);
+                set(
+                    &mut self.config.images.memory_limit,
+                    mib,
                     &mut self.warnings,
                 );
             }

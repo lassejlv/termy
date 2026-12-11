@@ -44,6 +44,12 @@ impl ImageId {
     pub fn get(self) -> u64 {
         self.0
     }
+
+    /// The id `get` returned (for hosts that hand ids across an FFI boundary); one that names
+    /// no image simply finds nothing.
+    pub fn from_raw(raw: u64) -> Self {
+        ImageId(raw)
+    }
 }
 
 /// The active screen as the graphics layer sees it.

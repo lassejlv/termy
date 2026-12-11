@@ -931,3 +931,17 @@ fn keybindings_clear_removes_the_defaults() {
     let bound: Vec<_> = c.keybindings.iter().copied().collect();
     assert_eq!(bound, [(x, Action::Copy)]);
 }
+
+#[test]
+fn images_memory_limit_is_in_mib() {
+    let (config, warnings) = load("[images]\nmemory_limit = 64\n");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(config.terminal_options(80, 24).image_memory_limit, 64 << 20);
+    assert_eq!(
+        Config::default().images.memory_limit,
+        crate::DEFAULT_IMAGE_MEMORY
+    );
+    let (config, warnings) = load("[images]\nmemory_limit = -1\nsize = 3\n");
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert_eq!(config.images.memory_limit, crate::DEFAULT_IMAGE_MEMORY);
+}

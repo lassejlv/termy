@@ -398,10 +398,64 @@ static int test_protocols(void) {
   return 0;
 }
 
+static int test_images(void) {
+  termy_terminal_t *t = termy_terminal_new(20, 5, 100);
+  CHECK(t != NULL);
+  CHECK(termy_terminal_set_cell_pixel_size(t, 10, 20) == TERMY_OK);
+  CHECK(termy_image_count(t) == 0 && termy_image_placements(t, NULL, 0) == 0);
+  uint64_t generation = termy_image_generation(t);
+  /* kitty: two RGB pixels, red and green, as image 7 */
+  FEED(t, "\x1b_Ga=T,f=24,s=2,v=1,i=7;/wAAAP8A\x1b\\");
+  uint8_t reply[64];
+  size_t reply_len;
+  CHECK(termy_terminal_read_output(t, reply, sizeof reply, &reply_len) == TERMY_OK);
+  CHECK(bytes_eq(reply, reply_len, "\x1b_Gi=7;OK\x1b\\"));
+  CHECK(termy_image_count(t) == 1 && termy_image_generation(t) != generation);
+  termy_placement_t pl[4];
+  CHECK(termy_image_placements(t, pl, 4) == 1);
+  CHECK(pl[0].id == 7 && pl[0].placement == 0 && pl[0].x == 0 && pl[0].y == 0);
+  CHECK(pl[0].cols == 1 && pl[0].rows == 1 && pl[0].z == 0);
+  CHECK(pl[0].dest[0] == 0 && pl[0].dest[2] == 2 && pl[0].dest[3] == 1);
+  CHECK(pl[0].src[0] == 0 && pl[0].src[2] == 2 && pl[0].src[3] == 1);
+  termy_image_t img;
+  CHECK(termy_image_get(t, pl[0].image, &img) == TERMY_OK);
+  CHECK(img.id == pl[0].image && img.width == 2 && img.height == 1 && img.len == 8);
+  static const uint8_t red_green[] = {0xff, 0, 0, 0xff, 0, 0xff, 0, 0xff};
+  CHECK(memcmp(img.rgba, red_green, sizeof red_green) == 0);
+  CHECK(termy_image_get(t, pl[0].image + 1000, &img) == TERMY_ERR_NOT_FOUND);
+  /* sixel: one column of six blue pixels, transparent background */
+  FEED(t, "\x1bP0;1q#1;2;0;0;100#1~\x1b\\");
+  CHECK(termy_image_placements(t, NULL, 0) == 2 && termy_image_placements(t, pl, 4) == 2);
+  CHECK(pl[1].id == 0 && termy_image_get(t, pl[1].image, &img) == TERMY_OK);
+  static const uint8_t blue[] = {0, 0, 0xff, 0xff};
+  CHECK(img.width == 1 && img.height == 6 && memcmp(img.rgba, blue, 4) == 0);
+  /* animation: a second frame, shown 30 ms after the first, then 50 ms */
+  uint64_t wake = 0;
+  FEED(t, "\x1b_Ga=f,i=7,f=24,s=2,v=1,z=50,q=2;AAD//wAA\x1b\\");
+  FEED(t, "\x1b_Ga=a,i=7,r=1,z=30\x1b\\\x1b_Ga=a,i=7,s=3,v=1\x1b\\");
+  CHECK(termy_image_placements(t, pl, 4) == 2);
+  uint32_t version = 0;
+  for (size_t i = 0; i < 2; i++)
+    if (pl[i].id == 7 && termy_image_get(t, pl[i].image, &img) == TERMY_OK) version = img.version;
+  CHECK(termy_image_animate(t, 1000, &wake) && wake == 30);
+  CHECK(termy_image_animate(t, 1030, &wake) && wake == 50);
+  CHECK(termy_image_placements(t, pl, 4) == 2);
+  for (size_t i = 0; i < 2; i++) {
+    if (pl[i].id != 7) continue;
+    CHECK(termy_image_get(t, pl[i].image, &img) == TERMY_OK && img.version != version);
+    CHECK(memcmp(img.rgba, blue, 4) == 0);
+  }
+  /* ED 2 clears the screen's placements and frees the images they showed */
+  FEED(t, "\x1b[2J");
+  CHECK(termy_image_count(t) == 0 && !termy_image_animate(t, 2000, &wake));
+  termy_terminal_free(t);
+  return 0;
+}
+
 int main(void) {
   if (termy_abi_version() != TERMY_ABI_VERSION) return 1;
   if (test_terminal() || test_input() || test_config() || test_session() || test_selection() ||
-      test_detect() || test_protocols())
+      test_detect() || test_protocols() || test_images())
     return 1;
   printf("smoke: ok\n");
   return 0;

@@ -817,6 +817,67 @@ termy_result_t termy_terminal_color(const termy_terminal_t *terminal, termy_colo
                                     termy_rgb_t *out);
 
 /* ------------------------------------------------------------------------------------------
+ * Inline images
+ *
+ * Kitty graphics (every transmission medium and format, placements, relative and virtual
+ * placements with Unicode placeholders, animation) and sixel images are decoded to RGBA by
+ * the engine, under the terminal's image memory budget ([images] memory_limit in the
+ * config). A front end uploads pixels and draws placements. Per frame, when
+ * termy_image_generation changed since the last one: read the placements, upload the pixels
+ * of every image id (and version) not uploaded yet, and draw the placements in order. Those
+ * with z < 0 go under the text, those below -1073741824 also under cells with a non-default
+ * background, the rest over the text. Image ids are unique for the terminal's lifetime, so
+ * textures can be cached by id and freed once no placement names the id.
+ * ---------------------------------------------------------------------------------------- */
+
+/* One placement to draw. dest is in pixels from the top-left corner of viewport cell (x, y),
+ * which is negative or past the edge for a partly visible placement: left, top, width,
+ * height. src is the part of the image drawn, in image pixels (x, y, width, height), scaled
+ * to dest. src can reach past the image (placeholder slices do, as in kitty); what lies
+ * outside is transparent, so sample with a transparent border rather than clamping. */
+typedef struct termy_placement_t {
+  uint64_t image;      /* for termy_image_get */
+  uint32_t id;         /* the program's image id; 0 for sixel and anonymous kitty images */
+  uint32_t placement;  /* the program's placement id, or 0 */
+  int32_t x;
+  int32_t y;
+  uint32_t cols;       /* cells covered */
+  uint32_t rows;
+  float dest[4];
+  float src[4];
+  int32_t z;
+} termy_placement_t;
+
+/* An image's pixels now: width * height straight-alpha RGBA, row-major. rgba is borrowed
+ * until the next call that changes the terminal (feed, resize, termy_image_animate, ...).
+ * version changes whenever the pixels do (an animation frame, text painted over a sixel). */
+typedef struct termy_image_t {
+  uint64_t id;
+  uint32_t width;
+  uint32_t height;
+  const uint8_t *rgba;
+  size_t len; /* width * height * 4 */
+  uint32_t version;
+} termy_image_t;
+
+/* Writes up to cap placements visible in the viewport, in draw order (lowest z first), and
+ * returns how many there are. */
+size_t termy_image_placements(const termy_terminal_t *terminal, termy_placement_t *out,
+                              size_t cap);
+/* The pixels of image id. TERMY_ERR_NOT_FOUND once the image is gone. */
+termy_result_t termy_image_get(const termy_terminal_t *terminal, uint64_t id,
+                               termy_image_t *out);
+/* Images held, on both screens. */
+size_t termy_image_count(const termy_terminal_t *terminal);
+/* Changes whenever images, placements or pixels change; skip image work while it holds. */
+uint64_t termy_image_generation(const termy_terminal_t *terminal);
+/* Advances the animations of images visible in the viewport to now_ms, on any monotonic
+ * millisecond clock. true: call again in *wake_after_ms. false: nothing visible animates, so
+ * schedule nothing; animation costs no CPU while no animated image is on screen. Changed
+ * frames mark damage and bump the generation. */
+bool termy_image_animate(termy_terminal_t *terminal, uint64_t now_ms, uint64_t *wake_after_ms);
+
+/* ------------------------------------------------------------------------------------------
  * Selection
  *
  * One selection per terminal, kept in absolute line numbers: line numbers count every line

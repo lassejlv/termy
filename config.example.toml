@@ -56,6 +56,9 @@ option_as_alt = "none"   # macOS: Option keys that act as Alt: "none", "left", "
 lines = 10000             # lines of history, 0 to 100000
 inactive_tab_lines = 250  # history kept for a tab that isn't shown; "none" keeps `lines`
 
+[images]
+memory_limit = 320   # MiB of decoded inline images (kitty graphics, sixel) per terminal; 0 turns them off
+
 [selection]
 word_separators = "\"'`()[]{}<>|;,│"   # besides whitespace, characters that end a double-clicked word
 copy_on_select = false        # copy a selection as soon as it is made

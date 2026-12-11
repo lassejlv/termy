@@ -56,7 +56,7 @@ reason. Spec links point at the document the behavior follows.
 | XTWINOPS 1 2 3 5 6 9 10 (iconify, move, raise, lower, maximize, full screen), 7 refresh | xterm ctlseqs | yes | `Event::WindowOp` (`TERMY_EVENT_WINDOW_OP`), never executed by the engine: the embedder does what its user allows. 7 redraws everything. |
 | XTWINOPS 11, 13, 15 (state, position, screen size) | xterm ctlseqs | yes | From `Terminal::set_window_state`: 11 answers iconified or not; 13 and 15 are answered only once the embedder gave the position or screen size. |
 | XTWINOPS 20 / 21 (report icon label / title) | xterm ctlseqs | yes, behind config | A known injection vector: a title set by a program, or by a file shown with `cat`, would be typed back into the shell. `[security] allow_title_report = false` by default: the reports are then empty (`OSC L ST`, `OSC l ST`), as xterm's default. Allowed, control characters are still removed. |
-| XTSMGRAPHICS, sixel, kitty graphics | xterm, kitty | (TERB-29) | Images module, owned by the graphics work. |
+| XTSMGRAPHICS `CSI ? Pi ; Pa ; Pv S` | [xterm ctlseqs](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html) | yes | 1024 color registers; sixel geometry is the screen's, at most 10000x10000. |
 | Kitty keyboard `CSI > u`, `CSI < u`, `CSI = u`, `CSI ? u` | [kitty](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) | yes | Per screen, stack of 8. |
 | In-band size report `CSI 48 ; rows ; cols ; h ; w t` (mode 2048) | [in-band resize](https://gist.github.com/rockorager/e695fb2924d36b2bcf1fff4a3704bd83) | yes | On every enable (also when already on), after every resize and cell size change; pixels are the text area from the cell size (0 until set). A `Session` sends it after resizing the pty. |
 | Color scheme `CSI ? 996 n` → `CSI ? 997 ; 1/2 n` (mode 2031) | [contour](https://contour-terminal.org/vt-extensions/color-palette-update-notifications/) | yes | The embedder sets the scheme (`set_color_scheme`, `termy_terminal_set_color_scheme`), else it follows the background's luminance; mode 2031 reports scheme and palette (`set_palette`) changes. |
@@ -80,7 +80,7 @@ reason. Spec links point at the document the behavior follows.
 | 2031 color scheme updates | contour | yes | See `CSI ? 996 n`. |
 | 2048 in-band resize | rockorager | yes | See `CSI 48 t`. |
 | 7727 application escape key | mintty | yes | A lone Escape sends `ESC O [`. `InputModes::app_escape`. |
-| 1070, 8452, 80 (sixel modes) | xterm | (TERB-29) | |
+| 80 DECSDM, 8452, 1070 (sixel modes) | xterm | yes | 1070 (private color registers) is permanently set. |
 
 ## DCS
 
@@ -88,7 +88,15 @@ reason. Spec links point at the document the behavior follows.
 | --- | --- | --- | --- |
 | DECRQSS `DCS $ q Pt ST` | VT510 RM | partial | SGR, DECSTBM, DECSLRM, DECSCUSR, DECSCA today; planned: DECSCL `"p`, DECSLPP `t`, DECSCPP `$\|`, DECSNLS `*\|`, DECSACE `*x`. |
 | XTGETTCAP `DCS + q Pt ST` | xterm ctlseqs | yes | Non-hex names are not echoed. |
-| Sixel, DECUDK, ReGIS | | no / (TERB-29) | Sixel belongs to the graphics work; DECUDK and ReGIS are out of scope. |
+| Sixel `DCS P1 ; P2 ; P3 q ... ST` | [xterm ctlseqs](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html) | yes | RGB and HLS registers, raster attributes, P2 transparency, xterm's cursor placement; decoded to RGBA in the image store (ARCHITECTURE.md, image). |
+| DECUDK, ReGIS | | planned | |
+
+## APC, SOS, PM
+
+| Sequence | Spec | Status | Notes |
+| --- | --- | --- | --- |
+| Kitty graphics `ESC _ G ... ST` | [kitty](https://sw.kovidgoyal.net/kitty/graphics-protocol/) | yes | All of it: every transmission medium and format, placements, relative and virtual placements, Unicode placeholders, deletion, animation, kitty's replies. Checked against kitty's own graphics manager. |
+| Other APC, SOS, PM strings | ECMA-48 | yes | Ignored. |
 
 ## OSC
 

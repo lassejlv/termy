@@ -5,6 +5,7 @@
 mod abi;
 mod config;
 mod detect;
+mod image;
 mod input;
 mod notify;
 mod palette;
@@ -21,6 +22,7 @@ use std::ffi::c_char;
 pub use abi::*;
 pub use config::*;
 pub use detect::*;
+pub use image::*;
 pub use input::*;
 pub use notify::*;
 pub use palette::*;

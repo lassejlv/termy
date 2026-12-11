@@ -52,6 +52,13 @@ fn check_invariants(t: &Terminal) {
         }
     }
     let _ = t.text();
+    let mut placements = Vec::new();
+    t.image_placements(&mut placements);
+    assert!(placements.windows(2).all(|w| w[0].z <= w[1].z));
+    for p in &placements {
+        let img = t.image(p.image).expect("a placement shows a stored image");
+        assert_eq!(img.rgba.len(), img.width as usize * img.height as usize * 4);
+    }
 }
 
 /// Bytes drawn mostly from control-sequence building blocks.
@@ -136,6 +143,22 @@ fn noise(rng: &mut Rng, len: usize) -> Vec<u8> {
         b"\x1b[?2l",
         b"\x1bY",
         b"\x1b<",
+        b"\x1b_G",
+        b"a=T,f=24,s=2,v=2,i=1;",
+        b"a=T,f=24,s=2,v=2,c=3,r=2,U=1,i=2;",
+        b"a=p,i=1,p=2,P=1,Q=0,H=1,V=-1,z=-1",
+        b"a=d,d=A",
+        b"a=f,i=1,f=24,s=2,v=2,z=40;",
+        b"a=a,i=1,s=3,v=1",
+        b"m=1;",
+        b"/wAAAP8AAAD/AAAA",
+        b"\x1bPq",
+        b"\x1bP0;1q",
+        b"#1;2;100;0;0#1!20~-",
+        b"\"1;1;30;30",
+        "\u{10EEEE}\u{305}\u{30D}".as_bytes(),
+        b"\x1b[38;5;2m",
+        b"\x1b[?80h",
     ];
     let mut out = Vec::with_capacity(len + 16);
     while out.len() < len {
@@ -168,9 +191,13 @@ fn random_input_keeps_invariants() {
             let input = noise(&mut rng, len);
             t.feed(&input);
             check_invariants(&t);
-            match rng.below(6) {
+            match rng.below(8) {
                 0 => t.resize(1 + rng.below(30) as u16, 1 + rng.below(12) as u16),
                 1 => t.scroll_display(rng.below(20) as isize - 10),
+                2 => t.set_cell_pixel_size(1 + rng.below(20) as u16, 1 + rng.below(40) as u16),
+                3 => {
+                    let _ = t.animate_images(rng.below(100_000));
+                }
                 _ => {}
             }
             check_invariants(&t);

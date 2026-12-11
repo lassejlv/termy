@@ -415,6 +415,10 @@ fn layouts_match() {
         },
         "termy_shell_marks_t" => TermyShellMarks {},
         "termy_command_t" => TermyCommand { prompt, output_start, output_end, finished, exit_status },
+        "termy_placement_t" => TermyPlacement {
+            image, id, placement, x, y, cols, rows, dest, src, z,
+        },
+        "termy_image_t" => TermyImage { id, width, height, rgba, len, version },
         "termy_status_record_t" => TermyStatusRecord {
             id, id_len, state, kind, progress, app, app_len, title, title_len, msg, msg_len,
             indicator, title_color,
