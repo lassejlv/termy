@@ -474,14 +474,12 @@ pub fn tab_action(s: &mut Term, key: &str, action: rune::accesskit::Action, tx: 
         return false;
     }
     let Some(index) = key
-        .strip_prefix("tab-")
-        .and_then(|n| n.parse::<usize>().ok())
+        .strip_prefix("session-")
+        .and_then(|n| n.parse::<PaneId>().ok())
+        .and_then(|id| s.tabs.iter().position(|tab| tab.id == id))
     else {
         return false;
     };
-    if index >= s.tabs.len() {
-        return false;
-    }
     tx.instant();
     s.select_tab(index);
     s.update_title(tx);

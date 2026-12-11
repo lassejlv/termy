@@ -304,7 +304,8 @@ fn a_reader_can_activate_a_draggable_tab() {
     reader(&mut rt);
     press(&mut rt, Key::Command('t'), ctrl_shift());
     assert_eq!(rt.state.active, 1);
-    assert!(rt.accessibility_action("tab-0", Action::Click, None));
+    let key = format!("session-{}", rt.state.tabs[0].id);
+    assert!(rt.accessibility_action(&key, Action::Click, None));
     rt.frame(FRAME);
     assert_eq!(rt.state.active, 0);
     rt.update(|s, _| s.begin_rename(0));
@@ -324,7 +325,7 @@ fn chrome_has_names_and_roles_and_decorations_stay_out() {
     press(&mut rt, Key::Command('t'), ctrl_shift());
     let t = rt.accessibility_tree();
     assert_eq!(node(&t, "tabs").unwrap().role(), Role::TabList);
-    let second = node(&t, "tab-1").unwrap();
+    let second = node(&t, &format!("session-{}", rt.state.tabs[1].id)).unwrap();
     assert_eq!(second.role(), Role::Tab);
     assert!(second.label().is_some_and(|n| !n.is_empty()));
     assert_eq!(second.is_selected(), Some(true));
