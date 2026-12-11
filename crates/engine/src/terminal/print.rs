@@ -262,6 +262,19 @@ impl Terminal {
         let Some(&last) = bytes.last() else {
             return;
         };
+        // Most runs end on the cursor row before its right edge.
+        let (x, y) = (self.cursor.x as usize, self.cursor.y);
+        if !self.cursor.pending_wrap && x + bytes.len() <= self.right_edge() as usize {
+            let end = x + bytes.len();
+            let mut row = self.grid.row_mut(y);
+            row.split_wide(x);
+            row.split_wide(end);
+            fill_ascii(row.cells_for_write(x, end), bytes, pen);
+            self.cursor.x = end as u16;
+            self.mark_row(y);
+            self.cluster = Cluster::ascii((end - 1) as u16, y, last as char);
+            return;
+        }
         let mut rest = bytes;
         loop {
             if self.cursor.pending_wrap {
