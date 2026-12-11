@@ -1,6 +1,5 @@
-//! The `open_config` action: the config file, created empty first when it doesn't exist (every
-//! default lives in code; `config.example.toml` documents them), opened as text in the
-//! system's editor. The live reload applies each save.
+//! The `open_config` action opens the config in the system's text editor, creating an
+//! empty file if needed. Defaults live in code. The live reload applies each save.
 //!
 //! macOS hands it to the default text editor (`open -t`), Windows to Notepad, and Linux to
 //! `xdg-open`; when that fails, `$VISUAL`, `$EDITOR` or `vi` runs in a new tab instead.

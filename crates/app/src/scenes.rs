@@ -132,13 +132,7 @@ pub fn ls() -> String {
             "Dec 10 20:17",
             "\x1b[1;32mbuild.sh\x1b[0m",
         ),
-        (
-            "-rw-r--r--",
-            " 1",
-            " 1675",
-            "Dec 10 22:44",
-            "config.example.toml",
-        ),
+        ("-rw-r--r--", " 1", " 1675", "Dec 10 22:44", "config.toml"),
         (
             "drwxr-xr-x",
             " 5",

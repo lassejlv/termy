@@ -25,7 +25,7 @@ const TEXT: f32 = 13.0;
 /// The query field's key: while it has the keyboard, keys it edits with stay with it.
 pub const FIELD: &str = "find-query";
 
-/// Lunicons (`lunicons.json`), outline, vendored in `assets/icons`.
+/// Outline Lunicons vendored in `assets/icons`.
 static FIND: Icon = Icon::svg("search", include_str!("../assets/icons/search.svg"));
 static CASE: Icon = Icon::svg(
     "case-sensitive",

@@ -585,9 +585,7 @@ impl Reader {
     fn theme_name(&mut self, v: &Item) {
         let named = |path: &str, item: &Item| {
             string(path, item).and_then(|name| {
-                Theme::named(name).ok_or_else(|| {
-                    invalid(path, item, "a built-in theme (see config.example.toml)")
-                })
+                Theme::named(name).ok_or_else(|| invalid(path, item, "a built-in theme"))
             })
         };
         if let Value::Table(pair) = &v.value {

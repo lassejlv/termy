@@ -39,7 +39,7 @@ $stage = Join-Path $out "stage-windows"
 Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $stage | Out-Null
 Copy-Item $exe $stage
-Copy-Item "$root\LICENSE", "$root\README.md", "$root\config.example.toml" $stage
+Copy-Item "$root\LICENSE", "$root\README.md" $stage
 Copy-Item "$root\crates\app\assets\SymbolsNerdFontMono-LICENSE.txt" $stage
 Copy-Item "$root\crates\engine\src\config\themes\collection-LICENSE" (Join-Path $stage "themes-LICENSE")
 

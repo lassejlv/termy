@@ -95,7 +95,6 @@ install_tree() {
     "$prefix/share/doc/termy/SymbolsNerdFontMono-LICENSE.txt"
   install -Dm644 "$root/crates/engine/src/config/themes/collection-LICENSE" \
     "$prefix/share/doc/termy/themes-LICENSE"
-  install -Dm644 "$root/config.example.toml" "$prefix/share/doc/termy/config.example.toml"
 }
 install_tree "$stage"
 

@@ -177,7 +177,7 @@ pub fn on_key(s: &mut Term, ev: &KeyEvent, tx: &mut Tx) {
     }
 }
 
-/// Writes `[theme] name = id` to the config file, creating it from the example first.
+/// Writes `[theme] name = id` to the config file, creating it if needed.
 fn write_theme(id: &str) -> std::io::Result<()> {
     let path = termy_engine::Config::default_path()
         .ok_or_else(|| std::io::Error::other("no config path: HOME is not set"))?;
@@ -512,12 +512,13 @@ mod tests {
     }
 
     #[test]
-    fn the_example_config_switches_cleanly() {
-        let example = include_str!("../../../config.example.toml");
-        let out = set_theme(example, "dracula");
+    fn switching_from_a_theme_pair_clears_color_overrides() {
+        let src = "[theme]\nname = { light = \"termy-light\", dark = \"termy\" }\nforeground = \"#ffffff\"\n";
+        let out = set_theme(src, "dracula");
         let (config, warnings) = termy_engine::Config::from_toml_str(&out).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(config.theme, Theme::named("dracula").unwrap());
+        assert!(config.light_theme.is_none());
     }
 
     #[test]

@@ -874,7 +874,6 @@ fn render(out: &Out, source: &str) -> String {
         text,
         "# Termy config, migrated from {source}, which is unchanged."
     );
-    text.push_str("# Every key is documented in config.example.toml in Termy's repository.\n");
     text.push_str("# Lines starting `# not supported yet:` are settings whose features Termy doesn't have yet.\n");
     if !out.notes.is_empty() {
         text.push_str("#\n# Not carried over:\n");

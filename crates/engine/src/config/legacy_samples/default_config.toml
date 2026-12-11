@@ -1,5 +1,4 @@
 # Termy config, migrated from config.txt, which is unchanged.
-# Every key is documented in config.example.toml in Termy's repository.
 # Lines starting `# not supported yet:` are settings whose features Termy doesn't have yet.
 #
 # Not carried over:

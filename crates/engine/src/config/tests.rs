@@ -369,13 +369,6 @@ fn default_path_ends_in_termy_config() {
 }
 
 #[test]
-fn example_config_matches_defaults() {
-    let (config, warnings) = load(include_str!("../../../../config.example.toml"));
-    assert!(warnings.is_empty(), "{warnings:?}");
-    assert_eq!(config, Config::default());
-}
-
-#[test]
 fn theme_names_select_built_in_themes_and_overrides_apply_on_top() {
     for (name, _) in THEMES {
         let (config, warnings) = load(&format!("[theme]\nname = \"{name}\""));
@@ -532,30 +525,6 @@ fn bad_keybindings_warn() {
         "{}",
         warnings[2]
     );
-}
-
-#[cfg(not(target_os = "macos"))]
-#[test]
-fn example_keybindings_list_the_defaults() {
-    let example = include_str!("../../../../config.example.toml");
-    let section = &example[example
-        .find("[keybindings]")
-        .expect("a [keybindings] section")..];
-    let mut listed: Vec<(Chord, Action)> = section
-        .lines()
-        .filter_map(|line| {
-            let (chord, action) = line.strip_prefix("# \"")?.split_once("\" = \"")?;
-            Some((
-                Chord::parse(chord)?,
-                Action::from_name(action.strip_suffix('"')?)?,
-            ))
-        })
-        .collect();
-    let mut defaults: Vec<_> = Keybindings::default().iter().copied().collect();
-    let key = |(c, a): &(Chord, Action)| format!("{c:?}{a:?}");
-    listed.sort_by_key(key);
-    defaults.sort_by_key(key);
-    assert_eq!(listed, defaults);
 }
 
 #[test]

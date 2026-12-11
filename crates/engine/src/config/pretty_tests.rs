@@ -41,7 +41,7 @@ fn keys_keep_quotes_they_need_and_strings_stay_as_written() {
 
 #[test]
 fn the_result_parses_to_the_same_config_and_is_stable() {
-    let example = include_str!("../../../../config.example.toml");
+    let example = include_str!("legacy_samples/custom_config.toml");
     let once = prettify(example).unwrap();
     assert_eq!(
         prettify(&once).unwrap(),

@@ -20,7 +20,7 @@ const TAB_MAX: f32 = 220.0;
 const TAB_COMPACT: f32 = 120.0;
 /// Size of a tab's close button.
 const CLOSE: f32 = 16.0;
-/// Lunicons (`lunicons.json`), outline, vendored in `assets/icons`.
+/// Outline Lunicons vendored in `assets/icons`.
 static CLOSE_ICON: Icon = Icon::svg("x", include_str!("../assets/icons/x.svg"));
 static NEW_ICON: Icon = Icon::svg("plus", include_str!("../assets/icons/plus.svg"));
 
