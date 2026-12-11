@@ -30,6 +30,7 @@ pub use selection::{DEFAULT_WORD_SEPARATORS, Selection, SelectionMode};
 pub use session::{Session, SessionOptions};
 pub use style::{Attrs, Color, Style, StyleId, Underline};
 pub use terminal::{
-    ClipboardPolicy, ClipboardRead, Command, CursorShape, CursorState, Damage, Event, Hyperlink,
-    Palette, Rgb, Scroll, Terminal, TerminalOptions, encode_clipboard_reply,
+    BlockedKind, ClipboardPolicy, ClipboardRead, Command, CursorShape, CursorState, Damage, Event,
+    Hyperlink, Palette, ProgramStatus, Rgb, Scroll, StatusRecord, StatusState, Terminal,
+    TerminalOptions, encode_clipboard_reply,
 };

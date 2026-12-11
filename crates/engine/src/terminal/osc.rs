@@ -108,6 +108,7 @@ impl Terminal {
             52 => self.osc_clipboard(rest),
             133 => self.osc_shell_mark(rest),
             777 => self.osc_rxvt(rest),
+            7501 => self.osc_program_status(rest, st),
             104 => {
                 if rest.is_empty() {
                     self.palette.colors = self.default_palette.colors;

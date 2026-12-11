@@ -1,0 +1,103 @@
+//! What programs report about themselves: OSC 7501 program status records.
+
+use std::ffi::c_char;
+
+use termy_engine::{BlockedKind, StatusState};
+
+use crate::abi::{Error, TermyResult, as_mut, call, query, write};
+use crate::terminal::{TermyTerminal, terminal};
+
+pub type TermyStatusState = u32;
+pub const TERMY_STATUS_IDLE: TermyStatusState = 0;
+pub const TERMY_STATUS_WORKING: TermyStatusState = 1;
+pub const TERMY_STATUS_DONE: TermyStatusState = 2;
+pub const TERMY_STATUS_BLOCKED: TermyStatusState = 3;
+pub const TERMY_STATUS_ERROR: TermyStatusState = 4;
+
+pub type TermyBlockedKind = u32;
+pub const TERMY_BLOCKED_NONE: TermyBlockedKind = 0;
+pub const TERMY_BLOCKED_PERMISSION: TermyBlockedKind = 1;
+pub const TERMY_BLOCKED_QUESTION: TermyBlockedKind = 2;
+pub const TERMY_BLOCKED_AUTH: TermyBlockedKind = 3;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct TermyStatusRecord {
+    pub id: *const c_char,
+    pub id_len: usize,
+    pub state: TermyStatusState,
+    pub kind: TermyBlockedKind,
+    pub progress: i32,
+    pub app: *const c_char,
+    pub app_len: usize,
+    pub title: *const c_char,
+    pub title_len: usize,
+    pub msg: *const c_char,
+    pub msg_len: usize,
+}
+
+fn str_parts(s: Option<&str>) -> (*const c_char, usize) {
+    s.map_or((std::ptr::null(), 0), |s| (s.as_ptr().cast(), s.len()))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_status_count(t: *const TermyTerminal) -> usize {
+    query(0, || {
+        Some(
+            unsafe { terminal(t) }
+                .ok()?
+                .program_status()
+                .records()
+                .len(),
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_status_record(
+    t: *const TermyTerminal,
+    index: usize,
+    out: *mut TermyStatusRecord,
+) -> TermyResult {
+    call(|| {
+        let status = unsafe { terminal(t) }?.program_status();
+        let record = status.records().get(index).ok_or(Error::NOT_FOUND)?;
+        let (id, id_len) = (record.id().as_ptr().cast(), record.id().len());
+        let (app, app_len) = str_parts(status.app(record));
+        let (title, title_len) = str_parts(record.title());
+        let (msg, msg_len) = str_parts(record.msg());
+        let out_record = TermyStatusRecord {
+            id,
+            id_len,
+            state: match record.state() {
+                StatusState::Idle => TERMY_STATUS_IDLE,
+                StatusState::Working => TERMY_STATUS_WORKING,
+                StatusState::Done => TERMY_STATUS_DONE,
+                StatusState::Blocked => TERMY_STATUS_BLOCKED,
+                StatusState::Error => TERMY_STATUS_ERROR,
+            },
+            kind: match record.kind() {
+                None => TERMY_BLOCKED_NONE,
+                Some(BlockedKind::Permission) => TERMY_BLOCKED_PERMISSION,
+                Some(BlockedKind::Question) => TERMY_BLOCKED_QUESTION,
+                Some(BlockedKind::Auth) => TERMY_BLOCKED_AUTH,
+            },
+            progress: record.progress().map_or(-1, i32::from),
+            app,
+            app_len,
+            title,
+            title_len,
+            msg,
+            msg_len,
+        };
+        unsafe { write(out, out_record) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_program_exited(t: *mut TermyTerminal) -> TermyResult {
+    call(|| {
+        unsafe { as_mut(t) }?.get_mut()?.program_exited();
+        Ok(())
+    })
+}

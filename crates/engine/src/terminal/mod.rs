@@ -25,6 +25,7 @@ mod palette;
 mod print;
 mod sgr;
 mod shell;
+mod status;
 mod styles;
 mod tabs;
 mod window;
@@ -36,6 +37,7 @@ pub use event::Event;
 pub use osc::{Hyperlink, encode_clipboard_reply};
 pub use palette::{Palette, Rgb};
 pub use shell::Command;
+pub use status::{BlockedKind, ProgramStatus, StatusRecord, StatusState};
 
 use crate::cell::{Cell, CellFlags};
 use crate::grid::Grid;
@@ -189,6 +191,8 @@ pub struct Terminal {
     kitty: [KittyFlags; 2],
     output: Vec<u8>,
     events: Events,
+    /// OSC 7501 records.
+    status: ProgramStatus,
     damage: Damage,
     display_offset: usize,
     /// A row was made double width or height; until then printing and cursor
@@ -242,6 +246,7 @@ impl Terminal {
             kitty: [KittyFlags::default(); 2],
             output: Vec::new(),
             events: Events::default(),
+            status: ProgramStatus::default(),
             damage: Damage::new(rows),
             display_offset: 0,
             double_rows: false,

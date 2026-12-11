@@ -218,6 +218,7 @@ fn feed(shared: &Shared, bytes: &[u8], wake: &dyn Fn()) -> bool {
 
 /// Publishes the exit (after all output has been fed) and wakes one last time.
 fn finish(shared: &Shared, status: ExitStatus, wake: &dyn Fn()) {
+    lock(&shared.terminal).program_exited();
     let _ = shared.exit.set(status);
     lock(&shared.pending).clear();
     shared.woken.store(true, Ordering::Release);

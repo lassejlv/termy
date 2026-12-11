@@ -32,7 +32,10 @@ impl Terminal {
     pub(super) fn osc_shell_mark(&mut self, rest: &[u8]) {
         let mut parts = rest.split(|&b| b == b';');
         let (marks, exit) = match parts.next() {
-            Some(b"A") => (ShellMarks::PROMPT, None),
+            Some(b"A") => {
+                self.drop_running_status();
+                (ShellMarks::PROMPT, None)
+            }
             Some(b"B") => (ShellMarks::INPUT, None),
             Some(b"C") => (ShellMarks::OUTPUT, None),
             Some(b"D") => {

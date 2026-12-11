@@ -28,6 +28,9 @@ pub enum Event {
     /// (only while DEC private mode 40 allows it). Resize the window and the
     /// PTY to match, or call `Terminal::resize` with the window's size to undo it.
     ResizeRequest { cols: u16, rows: u16 },
+    /// OSC 7501 changed the program status records: read them with
+    /// `Terminal::program_status`.
+    ProgramStatus,
 }
 
 impl Event {
@@ -40,6 +43,7 @@ impl Event {
             Event::Bell => Some(1),
             Event::Cwd(_) => Some(2),
             Event::ResizeRequest { .. } => Some(3),
+            Event::ProgramStatus => Some(4),
             Event::ClipboardStore { selection, .. } => Some(256 + *selection as usize),
             Event::ClipboardLoad { selection } => Some(512 + *selection as usize),
             Event::ClipboardReadRequest { .. } => Some(4),
@@ -55,7 +59,8 @@ impl Event {
             Event::Bell
             | Event::ClipboardLoad { .. }
             | Event::ClipboardReadRequest { .. }
-            | Event::ResizeRequest { .. } => 0,
+            | Event::ResizeRequest { .. }
+            | Event::ProgramStatus => 0,
         }
     }
 }

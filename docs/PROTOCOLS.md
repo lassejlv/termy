@@ -112,7 +112,7 @@ reason. Spec links point at the document the behavior follows.
 | OSC 1337 iTerm2 | [iTerm2](https://iterm2.com/documentation-escape-codes.html) | planned | SetUserVar, CurrentDir, SetMark, ReportCellSize, ClearScrollback. File (images): no until the image store exists. |
 | OSC 3008 context signalling | [UAPI](https://uapi-group.org/specifications/specs/osc_context/) | planned | Parsed and ignored. |
 | OSC 5522 kitty clipboard | [kitty](https://sw.kovidgoyal.net/kitty/clipboard/) | planned | Writes and reads as events; the embedder answers. |
-| OSC 7501 program status | [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) | planned | Full spec: records, ids, lifetime, limits, feature detection. |
+| OSC 7501 program status | [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) | yes | Revision 0.4 in full: records by id (256, least recently updated evicted), subtree clear, app inheritance, base64 title/msg without control characters, every limit (whole report discarded), working/blocked dropped at OSC 133;A and program exit, RIS clears, `?` feature detection. `Terminal::program_status`, `Event::ProgramStatus`, `termy_terminal_status_*`. OSC 9;4 is kept separate (no mapping). |
 | OSC 30001 / 30101 kitty color push/pop | [kitty](https://sw.kovidgoyal.net/kitty/color-stack/) | planned | Same stack as XTPUSHCOLORS. |
 | OSC 50 font, OSC 46 log file, OSC 6 / 106 | xterm | no | Fonts and log files are the embedder's; OSC 6 color modes are xterm-only. |
 | OSC 176 app id (foot) | foot | no | No window-class change from programs. |

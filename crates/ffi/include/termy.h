@@ -271,6 +271,7 @@ typedef uint32_t termy_event_kind_t;
                                          screen to cols x rows: resize the window and PTY to match */
 #define TERMY_EVENT_CLIPBOARD_READ_REQUEST 8 /* OSC 52 read (policy ASK): ask the user, then
                                                 termy_terminal_answer_clipboard_read */
+#define TERMY_EVENT_PROGRAM_STATUS 9  /* OSC 7501 changed the program status records */
 
 typedef struct termy_event_t {
   termy_event_kind_t kind;
@@ -320,6 +321,57 @@ termy_result_t termy_terminal_scroll_display(termy_terminal_t *terminal, int32_t
 size_t termy_terminal_display_offset(const termy_terminal_t *terminal);
 /* Lines of history above the screen. */
 size_t termy_terminal_history_len(const termy_terminal_t *terminal);
+
+/* ------------------------------------------------------------------------------------------
+ * Program status (OSC 7501)
+ *
+ * Programs report what they are doing (the Program Status Protocol,
+ * https://www.superlogical.com/rex/docs/build/program-status) as records, one per id: the root
+ * record has the empty id, others are '/'-separated paths ("build/test" is a child of
+ * "build"). Each report replaces its record. Working and blocked records go away at the next
+ * shell prompt (OSC 133;A) and when the program exits (sessions tell the terminal
+ * themselves; call termy_terminal_program_exited for a terminal you feed). At most 256
+ * records, least recently updated first. TERMY_EVENT_PROGRAM_STATUS says they changed.
+ * Everything in a record is the program's text: show it as plain text, and say which
+ * terminal it came from.
+ * ---------------------------------------------------------------------------------------- */
+
+typedef uint32_t termy_status_state_t;
+#define TERMY_STATUS_IDLE 0    /* at rest, waiting for the user's next instruction */
+#define TERMY_STATUS_WORKING 1 /* running; progress may say how far */
+#define TERMY_STATUS_DONE 2    /* finished, the user hasn't seen the result yet */
+#define TERMY_STATUS_BLOCKED 3 /* waiting for the user; kind says for what */
+#define TERMY_STATUS_ERROR 4   /* failed and stopped */
+
+typedef uint32_t termy_blocked_kind_t;
+#define TERMY_BLOCKED_NONE 0
+#define TERMY_BLOCKED_PERMISSION 1 /* approval to do something */
+#define TERMY_BLOCKED_QUESTION 2   /* the user must type an answer */
+#define TERMY_BLOCKED_AUTH 3       /* a login, token or credential */
+
+/* Strings are UTF-8, not NUL-terminated, NULL with length 0 when absent; borrowed until the
+ * next mutating call on the terminal. */
+typedef struct termy_status_record_t {
+  const char *id; /* "" for the root record */
+  size_t id_len;
+  termy_status_state_t state;
+  termy_blocked_kind_t kind; /* TERMY_BLOCKED_NONE unless state is BLOCKED */
+  int32_t progress;          /* 0-100, or -1 for none (indeterminate while working) */
+  const char *app;           /* program identifier, inherited from the nearest ancestor */
+  size_t app_len;
+  const char *title; /* short label */
+  size_t title_len;
+  const char *msg;   /* one line: what it is doing, waiting for or finished */
+  size_t msg_len;
+} termy_status_record_t;
+
+/* Number of records; 0 on NULL. */
+size_t termy_terminal_status_count(const termy_terminal_t *terminal);
+/* Record index (0 = least recently updated). TERMY_ERR_NOT_FOUND past the last one. */
+termy_result_t termy_terminal_status_record(const termy_terminal_t *terminal, size_t index,
+                                            termy_status_record_t *out);
+/* The program attached to this terminal exited: drops working and blocked records. */
+termy_result_t termy_terminal_program_exited(termy_terminal_t *terminal);
 
 /* ------------------------------------------------------------------------------------------
  * Rendering

@@ -1,0 +1,82 @@
+//! Program status entry points, called the way C would call them.
+
+use std::ptr::null;
+
+use termy::*;
+
+fn feed(t: *mut TermyTerminal, s: &[u8]) {
+    assert_eq!(
+        unsafe { termy_terminal_feed(t, s.as_ptr(), s.len()) },
+        TERMY_OK
+    );
+}
+
+fn text(p: *const std::ffi::c_char, len: usize) -> Option<String> {
+    (!p.is_null()).then(|| {
+        String::from_utf8(unsafe { std::slice::from_raw_parts(p.cast::<u8>(), len) }.to_vec())
+            .unwrap()
+    })
+}
+
+#[test]
+fn records_and_their_event() {
+    let t = termy_terminal_new(20, 3, 100);
+    unsafe {
+        feed(
+            t,
+            b"\x1b]7501;state=working:app=deploy:progress=7:msg=RGVwbG95aW5n\x1b\\",
+        );
+        feed(
+            t,
+            b"\x1b]7501;state=blocked:kind=auth:id=eu/west:title=RVU=\x1b\\",
+        );
+        let mut ev = std::mem::zeroed::<TermyEvent>();
+        assert!(termy_terminal_next_event(t, &mut ev));
+        assert_eq!(ev.kind, TERMY_EVENT_PROGRAM_STATUS);
+        assert_eq!(termy_terminal_status_count(t), 2);
+        let mut r = std::mem::zeroed::<TermyStatusRecord>();
+        assert_eq!(termy_terminal_status_record(t, 0, &mut r), TERMY_OK);
+        assert_eq!(text(r.id, r.id_len).as_deref(), Some(""));
+        assert_eq!(
+            (r.state, r.kind, r.progress),
+            (TERMY_STATUS_WORKING, TERMY_BLOCKED_NONE, 7)
+        );
+        assert_eq!(text(r.app, r.app_len).as_deref(), Some("deploy"));
+        assert_eq!(text(r.msg, r.msg_len).as_deref(), Some("Deploying"));
+        assert_eq!(text(r.title, r.title_len), None);
+        assert_eq!(termy_terminal_status_record(t, 1, &mut r), TERMY_OK);
+        assert_eq!(text(r.id, r.id_len).as_deref(), Some("eu/west"));
+        assert_eq!(
+            (r.state, r.kind, r.progress),
+            (TERMY_STATUS_BLOCKED, TERMY_BLOCKED_AUTH, -1)
+        );
+        assert_eq!(
+            text(r.app, r.app_len).as_deref(),
+            Some("deploy"),
+            "inherited"
+        );
+        assert_eq!(text(r.title, r.title_len).as_deref(), Some("EU"));
+        assert_eq!(
+            termy_terminal_status_record(t, 2, &mut r),
+            TERMY_ERR_NOT_FOUND
+        );
+
+        assert_eq!(termy_terminal_program_exited(t), TERMY_OK);
+        assert_eq!(termy_terminal_status_count(t), 0);
+
+        assert_eq!(termy_terminal_status_count(null()), 0);
+        assert_eq!(
+            termy_terminal_status_record(null(), 0, &mut r),
+            TERMY_ERR_NULL
+        );
+        assert_eq!(
+            termy_terminal_status_record(t, 0, std::ptr::null_mut()),
+            TERMY_ERR_NOT_FOUND
+        );
+        assert_eq!(
+            termy_terminal_program_exited(std::ptr::null_mut()),
+            TERMY_ERR_NULL
+        );
+        termy_terminal_free(t);
+    }
+}

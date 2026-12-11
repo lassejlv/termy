@@ -332,3 +332,21 @@ fn clipboard_read_answered_through_with_terminal_reaches_the_child() {
     let text = wait_for_exit(&session, &wakes);
     assert!(text.contains("a   G   k   ="), "{text}");
 }
+
+#[test]
+fn exit_drops_working_status_records() {
+    let (session, wakes) = sh(
+        r"printf '\033]7501;state=working\033\\\033]7501;state=done:id=x\033\\ok'",
+        20,
+        3,
+    );
+    wait_for_exit(&session, &wakes);
+    let ids: Vec<String> = session.with_terminal(|t| {
+        t.program_status()
+            .records()
+            .iter()
+            .map(|r| r.id().to_owned())
+            .collect()
+    });
+    assert_eq!(ids, ["x"]);
+}

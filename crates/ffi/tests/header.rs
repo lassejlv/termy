@@ -117,6 +117,16 @@ fn constants_match() {
         TERMY_EVENT_NOTIFICATION,
         TERMY_EVENT_RESIZE_REQUEST,
         TERMY_EVENT_CLIPBOARD_READ_REQUEST,
+        TERMY_EVENT_PROGRAM_STATUS,
+        TERMY_STATUS_IDLE,
+        TERMY_STATUS_WORKING,
+        TERMY_STATUS_DONE,
+        TERMY_STATUS_BLOCKED,
+        TERMY_STATUS_ERROR,
+        TERMY_BLOCKED_NONE,
+        TERMY_BLOCKED_PERMISSION,
+        TERMY_BLOCKED_QUESTION,
+        TERMY_BLOCKED_AUTH,
         TERMY_CELL_WIDE,
         TERMY_CELL_WIDE_SPACER,
         TERMY_CELL_WRAP_SPACER,
@@ -288,6 +298,8 @@ fn layouts_match() {
         "termy_mouse_action_t" => TermyMouseAction {},
         "termy_mouse_button_t" => TermyMouseButton {},
         "termy_selection_mode_t" => TermySelectionMode {},
+        "termy_status_state_t" => TermyStatusState {},
+        "termy_blocked_kind_t" => TermyBlockedKind {},
         "termy_wake_fn" => TermyWakeFn {},
         "termy_terminal_fn" => TermyTerminalFn {},
         "termy_rgb_t" => TermyRgb { r, g, b },
@@ -318,6 +330,9 @@ fn layouts_match() {
             cols, rows, program, args, args_len, env, env_len, cwd,
         },
         "termy_exit_status_t" => TermyExitStatus { exited, code, signal },
+        "termy_status_record_t" => TermyStatusRecord {
+            id, id_len, state, kind, progress, app, app_len, title, title_len, msg, msg_len,
+        },
     ];
 
     let structs: BTreeSet<_> = code()

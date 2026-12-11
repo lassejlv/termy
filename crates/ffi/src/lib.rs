@@ -9,6 +9,7 @@ mod palette;
 mod render;
 mod selection;
 mod session;
+mod status;
 mod terminal;
 
 use std::ffi::c_char;
@@ -20,6 +21,7 @@ pub use palette::*;
 pub use render::*;
 pub use selection::*;
 pub use session::*;
+pub use status::*;
 pub use terminal::*;
 
 /// Bumped on every incompatible change to `termy.h`.

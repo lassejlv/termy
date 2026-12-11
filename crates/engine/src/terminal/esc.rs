@@ -1,7 +1,7 @@
 //! Escape sequences, including VT52 mode.
 
 use super::charset::Charset;
-use super::{Terminal, TerminalOptions};
+use super::{Event, Terminal, TerminalOptions};
 use crate::grid::LineSize;
 
 impl Terminal {
@@ -109,9 +109,13 @@ impl Terminal {
         let output = std::mem::take(&mut self.output);
         let events = std::mem::take(&mut self.events);
         let title = std::mem::take(&mut self.title);
+        let had_status = !self.status.is_empty();
         *self = Terminal::new(opts);
         self.output = output;
         self.events = events;
         self.title = title;
+        if had_status {
+            self.events.push(Event::ProgramStatus);
+        }
     }
 }
