@@ -167,6 +167,10 @@ impl Parser {
                         self.enter_escape();
                         return i + 1;
                     }
+                    if let Some(end) = self.csi_complete(p, bytes, i + 2) {
+                        i = end;
+                        continue;
+                    }
                     // Complete control sequences are handled without leaving the ground loop.
                     self.enter_params(State::CsiEntry);
                     i = self.csi_params(p, bytes, i + 2);
@@ -231,6 +235,40 @@ impl Parser {
     }
 
     /// Digits and `;` of a CSI sequence in a tight loop; anything else goes to `step`.
+    /// Parses and dispatches a CSI sequence that is complete in `bytes` from
+    /// `i` and has only digits and `;` before its final byte, without the state
+    /// machine. `None` leaves the sequence to `csi_params`.
+    #[inline]
+    fn csi_complete<P: Perform>(&mut self, p: &mut P, bytes: &[u8], mut i: usize) -> Option<usize> {
+        self.params.clear();
+        let mut param = 0u32;
+        let mut open = false;
+        loop {
+            match *bytes.get(i)? {
+                b @ b'0'..=b'9' => {
+                    param = (param * 10 + (b - b'0') as u32).min(u16::MAX as u32);
+                    open = true;
+                }
+                b';' => {
+                    if !self.params.push(param as u16, false) {
+                        return None;
+                    }
+                    param = 0;
+                    open = true;
+                }
+                b @ 0x40..=0x7e => {
+                    if open && !self.params.push(param as u16, false) {
+                        return None;
+                    }
+                    p.csi_dispatch(&self.params, &[], false, b);
+                    return Some(i + 1);
+                }
+                _ => return None,
+            }
+            i += 1;
+        }
+    }
+
     fn csi_params<P: Perform>(&mut self, p: &mut P, bytes: &[u8], mut i: usize) -> usize {
         // The open parameter lives in a register here; it saturates at u16::MAX.
         let mut param = self.param as u32;
