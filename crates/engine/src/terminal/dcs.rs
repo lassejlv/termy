@@ -88,11 +88,14 @@ impl Terminal {
     }
 
     /// One reply per requested name: `DCS 1 + r name[=value] ST` for a known
-    /// capability (hex encoded), `DCS 0 + r name ST` otherwise.
+    /// capability (hex encoded), `DCS 0 + r name ST` otherwise. A name that is
+    /// not hex is not echoed: its bytes would be typed into the program's
+    /// input, so a file shown with `cat` could send CR, ^C or a command line.
     fn xtgettcap(&mut self) {
         let data = std::mem::take(&mut self.dcs.data);
         for hex_name in data.split(|&b| b == b';') {
             let name = hex_decode(hex_name);
+            let hex_name: &[u8] = if name.is_some() { hex_name } else { b"" };
             let cap = name
                 .as_deref()
                 .and_then(|n| CAPABILITIES.iter().find(|(cap, _)| cap.as_bytes() == n));

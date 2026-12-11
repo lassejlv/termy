@@ -110,7 +110,12 @@ fn xtgettcap() {
         ask(&mut t, "\x1bP+q5365\x1b\\"),
         "\x1bP1+r5365=1B5B322071\x1b\\"
     );
-    assert_eq!(ask(&mut t, "\x1bP+qzz\x1b\\"), "\x1bP0+rzz\x1b\\");
+    // A name that is not hex is answered without being echoed into the input.
+    assert_eq!(ask(&mut t, "\x1bP+qzz\x1b\\"), "\x1bP0+r\x1b\\");
+    assert_eq!(
+        ask(&mut t, "\x1bP+q544e;\rexit\r;\x03;5\x1b\\"),
+        "\x1bP1+r544e=787465726D2D323536636F6C6F72\x1b\\\x1bP0+r\x1b\\\x1bP0+r\x1b\\\x1bP0+r\x1b\\"
+    );
 }
 
 #[test]
