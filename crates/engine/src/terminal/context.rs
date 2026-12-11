@@ -90,13 +90,18 @@ impl Terminal {
         }) else {
             return;
         };
-        if id.is_empty() || id.len() > MAX_ID || id.iter().any(|b| !(0x20..0x7f).contains(b)) {
+        let Some(id) = unescape(id, MAX_ID) else {
+            return;
+        };
+        if id.is_empty() || !id.bytes().all(|b| (0x20..0x7f).contains(&b)) {
             return;
         }
-        let id = String::from_utf8_lossy(id).into_owned();
         let found = self.contexts.iter().position(|c| c.id == id);
         match (verb, found) {
             (b"start", found) => {
+                if found.is_none() && self.contexts.len() >= MAX_CONTEXTS {
+                    return;
+                }
                 let mut context = Context {
                     id,
                     ..Context::default()
@@ -105,12 +110,11 @@ impl Terminal {
                     let Some(eq) = field.iter().position(|&b| b == b'=') else {
                         continue;
                     };
-                    let Some(value) = unescape(&field[eq + 1..], MAX_FIELD) else {
-                        continue;
-                    };
                     let slot = match &field[..eq] {
                         b"type" => {
-                            context.kind = ContextKind::parse(&value);
+                            if let Ok(kind) = std::str::from_utf8(&field[eq + 1..]) {
+                                context.kind = ContextKind::parse(kind);
+                            }
                             continue;
                         }
                         b"user" => &mut context.user,
@@ -122,16 +126,14 @@ impl Terminal {
                         b"vm" | b"container" => &mut context.name,
                         _ => continue,
                     };
-                    *slot = value;
-                }
-                match found {
-                    Some(i) => {
-                        self.contexts.truncate(i);
-                        self.contexts.push(context);
+                    if let Some(value) = unescape(&field[eq + 1..], MAX_FIELD) {
+                        *slot = value;
                     }
-                    None if self.contexts.len() < MAX_CONTEXTS => self.contexts.push(context),
-                    None => return,
                 }
+                if let Some(i) = found {
+                    self.contexts.truncate(i);
+                }
+                self.contexts.push(context);
             }
             (b"end", Some(i)) => self.contexts.truncate(i),
             _ => return,

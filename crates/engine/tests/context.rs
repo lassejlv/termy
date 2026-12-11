@@ -40,6 +40,18 @@ fn contexts_nest_update_and_end() {
 }
 
 #[test]
+fn context_ids_are_unescaped_before_length_checks_and_lookup() {
+    let mut t = term(20, 3);
+    let id = "\\x3b".repeat(64);
+    t.feed(format!("\x1b]3008;start={id}\x07").as_bytes());
+    assert_eq!(ids(&t), [";".repeat(64)]);
+    t.feed(format!("\x1b]3008;start={id}x\x07").as_bytes());
+    assert_eq!(t.contexts().len(), 1);
+    t.feed(format!("\x1b]3008;end={id}\x07").as_bytes());
+    assert!(t.contexts().is_empty());
+}
+
+#[test]
 fn contexts_are_bounded() {
     let mut t = term(20, 3);
     for i in 0..40 {
