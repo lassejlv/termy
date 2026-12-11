@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Rules for every agent working on the rewrite. Read [ARCHITECTURE.md](ARCHITECTURE.md) before writing code; it is the contract between crates and between agents.
+Read [ARCHITECTURE.md](ARCHITECTURE.md) before writing code; it is the contract between crates and between agents.
 
 ## Layout
 
@@ -17,20 +17,28 @@ old/            previous codebase; read-only reference, never edit, never depend
 - **Fast, low memory, low CPU.** No allocation on the hot path (feeding bytes, printing, scrolling). No per-cell heap data. Idle means zero CPU: no polling loops, no timers when nothing changes. Measure with `cargo bench -p termy-engine` before and after any hot-path change and put the numbers in your commit message.
 - **Well organized.** One concept per module, small public API, no god files (split past ~800 lines). No dead code, no speculative abstractions, no commented-out code.
 - No multiplexer, no tmux, no plugins, no SSH. Engine first.
-- If `mbx` is on PATH, run every cargo command through it (`mbx cargo ...`). Otherwise plain `cargo`.
-- Build with limited parallelism when other agents share the machine: `CARGO_BUILD_JOBS=4`.
 - Never run anything on another machine. All work happens on this device.
-- No CI. Verification is local: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
+
+## Local builds
+
+- If `mbx` is on PATH, replace `cargo` with `mbx cargo` in every command, including after `flock`.
+- Every command that compiles the app or Rune (including workspace checks, release builds and app benchmarks) must use `CARGO_BUILD_JOBS=3 flock ~/.capy/work/termy-heavy.lock cargo ...`. Reserve `--profile dist` for packaging under the same lock. No background build loops.
+- Engine/FFI-only commands may run without the lock with `CARGO_BUILD_JOBS=2`.
 
 ## Git workflow
 
-Everyone commits to the `rewrite` branch (PR "rewrite"). You work in your own worktree on a local branch forked from `origin/rewrite`. To publish:
+Work in your own worktree on a local branch based on `origin/main`. Publish directly to `main`; never open a PR or force-push. There is no CI. Run all local checks after each rebase and push only if they pass:
 
 ```sh
-git fetch origin rewrite
-git rebase origin/rewrite        # resolve conflicts, keep other agents' work
-cargo test --workspace           # must pass after the rebase
-git push origin HEAD:rewrite
+git fetch origin main &&
+git rebase origin/main &&
+cargo fmt --check &&
+CARGO_BUILD_JOBS=3 flock ~/.capy/work/termy-heavy.lock cargo clippy --workspace --all-targets -- -D warnings &&
+CARGO_BUILD_JOBS=3 flock ~/.capy/work/termy-heavy.lock cargo test --workspace &&
+CARGO_BUILD_JOBS=2 cargo clippy -p termy-engine -p termy-ffi --all-targets --target aarch64-apple-darwin -- -D warnings &&
+git push origin HEAD:main
 ```
 
-Commit small, coherent steps with clear messages and push often so other agents see your API. Never force-push `rewrite`. Never rewrite or revert another agent's work without the Captain's say-so. Stay inside the modules you own (ARCHITECTURE.md lists owners); if you need a change in someone else's module, make the minimal change and say so in the commit message.
+If `main` advances before your push, repeat the sequence. Resolve conflicts keeping other agents' work. Never rewrite or revert another agent's work without the Captain's say-so.
+
+Commit small, coherent steps with clear messages and push often so other agents see your API. Stay inside the modules you own (ARCHITECTURE.md lists owners); if you need a change in someone else's module, make the minimal change and say so in the commit message.
