@@ -31,6 +31,7 @@ static CASE: Icon = Icon::svg(
     "case-sensitive",
     include_str!("../assets/icons/case-sensitive.svg"),
 );
+static REGEX: Icon = Icon::svg("regex", include_str!("../assets/icons/regex.svg"));
 static UP: Icon = Icon::svg("chevron-up", include_str!("../assets/icons/chevron-up.svg"));
 static DOWN: Icon = Icon::svg(
     "chevron-down",
@@ -50,6 +51,10 @@ pub fn find_panel(s: &Term, p: &Pane, top: f32, search: &Search, blur: Blur) -> 
     };
     let count = match search.count {
         _ if search.text.is_empty() => None,
+        _ if search.error.is_some() => Some((
+            "Not a pattern".to_owned(),
+            color(theme.palette[1]).alpha(0.85),
+        )),
         (_, 0) => Some(("No matches".to_owned(), color(theme.palette[1]).alpha(0.85))),
         (at, total) => {
             let more = if total >= COUNT_CAP { "+" } else { "" };
@@ -87,7 +92,21 @@ pub fn find_panel(s: &Term, p: &Pane, top: f32, search: &Search, blur: Blur) -> 
         panel = panel.child(text(count).font(style).color(ink).px(4.0));
     }
     let on = search.case_sensitive;
+    let regex = search.regex;
     panel = panel
+        .child(
+            button(
+                "find-regex",
+                &REGEX,
+                if regex { fg } else { muted },
+                regex,
+                fg,
+            )
+            .on_press(|s: &mut Term, tx: &mut Tx| {
+                tx.instant();
+                s.toggle_search_regex();
+            }),
+        )
         .child(
             button("find-case", &CASE, if on { fg } else { muted }, on, fg).on_press(
                 |s: &mut Term, tx: &mut Tx| {

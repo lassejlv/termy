@@ -174,3 +174,24 @@ fn search_chords_act_only_while_the_panel_is_open() {
     assert!(rt.state.pane().search.is_none());
     assert!(sent(&mut rt).is_empty());
 }
+
+#[test]
+fn the_regex_toggle_searches_by_pattern_and_says_when_it_isnt_one() {
+    let log: String = (0..30).map(|i| format!("step {i} done\r\n")).collect();
+    let mut rt = runtime(&log);
+    open_search(&mut rt);
+    let regex = Mods {
+        shift: true,
+        alt: true,
+        ..ctrl()
+    };
+    press(&mut rt, Key::Command('r'), regex);
+    assert!(rt.state.pane().search.as_ref().unwrap().regex);
+    for c in ["s", "t", "e", "p", " ", "1", "\\", "d", " "] {
+        press(&mut rt, text(c), Mods::default());
+    }
+    assert_eq!(search_state(&rt).1, (1, 10), "step 10 to step 19");
+    press(&mut rt, text("("), Mods::default());
+    let search = rt.state.pane().search.as_ref().unwrap();
+    assert!(search.error.is_some() && search.count == (0, 0));
+}

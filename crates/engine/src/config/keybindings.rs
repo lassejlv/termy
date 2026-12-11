@@ -27,6 +27,7 @@ pub enum Action {
     SearchNext,
     SearchPrevious,
     ToggleSearchCaseSensitive,
+    ToggleSearchRegex,
     CloseSearch,
     ClearScrollback,
     /// Clear the scrollback and the screen but for the cursor's line (at a prompt, the
@@ -87,6 +88,7 @@ pub const ACTIONS: &[(&str, Action)] = &[
         "toggle_search_case_sensitive",
         Action::ToggleSearchCaseSensitive,
     ),
+    ("toggle_search_regex", Action::ToggleSearchRegex),
     ("close_search", Action::CloseSearch),
     ("clear_scrollback", Action::ClearScrollback),
     ("clear_screen", Action::ClearScreen),
@@ -130,6 +132,7 @@ impl Action {
             Action::SearchNext
                 | Action::SearchPrevious
                 | Action::ToggleSearchCaseSensitive
+                | Action::ToggleSearchRegex
                 | Action::CloseSearch
         )
     }
@@ -326,6 +329,7 @@ const DEFAULTS: &[(&str, Action)] = &[
     ("cmd+g", Action::SearchNext),
     ("cmd+shift+g", Action::SearchPrevious),
     ("cmd+alt+c", Action::ToggleSearchCaseSensitive),
+    ("cmd+alt+r", Action::ToggleSearchRegex),
     ("escape", Action::CloseSearch),
     ("cmd+k", Action::ClearScreen),
     ("cmd+alt+k", Action::ClearScrollback),
@@ -384,6 +388,7 @@ const DEFAULTS: &[(&str, Action)] = &[
     ("f3", Action::SearchNext),
     ("shift+f3", Action::SearchPrevious),
     ("ctrl+shift+alt+c", Action::ToggleSearchCaseSensitive),
+    ("ctrl+shift+alt+r", Action::ToggleSearchRegex),
     ("escape", Action::CloseSearch),
     ("ctrl+shift+k", Action::ClearScreen),
     ("ctrl+shift+alt+k", Action::ClearScrollback),

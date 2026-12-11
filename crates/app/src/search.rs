@@ -5,7 +5,7 @@
 //! wrapping around; Escape closes the bar.
 
 use rune::{Key, KeyEvent, TextEdit, Tx};
-use termy_engine::{Case, Direction, Match, Point, Query, Rgb, Terminal};
+use termy_engine::{Case, Direction, Match, Point, Query, RegexError, Rgb, Terminal};
 
 use crate::app::{Term, View};
 
@@ -30,6 +30,10 @@ pub struct Search {
     /// Upper and lower case differ; otherwise smart case (sensitive once the text has an
     /// upper case letter).
     pub case_sensitive: bool,
+    /// The text is a regular expression.
+    pub regex: bool,
+    /// Why the text isn't a regular expression, while it isn't.
+    pub error: Option<RegexError>,
 }
 
 /// What a sync needs to highlight matches.
@@ -72,7 +76,14 @@ impl Search {
         } else {
             Case::Smart
         };
-        self.query = Query::new(&text, case);
+        (self.query, self.error) = match self.regex {
+            _ if text.is_empty() => (None, None),
+            true => match Query::regex(&text, case) {
+                Ok(q) => (Some(q), None),
+                Err(e) => (None, Some(e)),
+            },
+            false => (Query::new(&text, case), None),
+        };
         self.text = text;
         self.current = self
             .query
@@ -91,21 +102,16 @@ impl Search {
         self.recount(t);
     }
 
+    /// The current match's place counting from the newest, and how many there are: one pass
+    /// over everything (a regular expression's matches depend on where the last one ended).
     fn recount(&mut self, t: &Terminal) {
         let (Some(q), Some(current)) = (&self.query, self.current) else {
             self.count = (0, 0);
             return;
         };
-        let (mut total, mut newer, mut from) = (0, 0, None::<Point>);
-        while total < COUNT_CAP {
-            let Some(m) = t.search(q, from, Direction::Forward) else {
-                break;
-            };
-            total += 1;
-            newer += usize::from(m.start > current.start);
-            from = Some(m.start);
-        }
-        self.count = (newer + 1, total);
+        let all = t.search_all(q);
+        let newer = all.iter().filter(|m| m.start > current.start).count();
+        self.count = (newer + 1, all.len().min(COUNT_CAP));
     }
 
     /// Finds the matches on screen.
@@ -206,6 +212,19 @@ impl Term {
             self.show_current();
         }
         changed
+    }
+
+    /// Turns regular expressions on or off and searches again.
+    pub fn toggle_search_regex(&mut self) {
+        let pane = self.pane_mut();
+        let Some(mut search) = pane.search.take() else {
+            return;
+        };
+        search.regex = !search.regex;
+        let text = search.text.clone();
+        pane.backend.with_terminal(|t| search.set_text(text, t));
+        pane.search = Some(search);
+        self.show_current();
     }
 
     /// Turns case sensitivity on or off and searches again.

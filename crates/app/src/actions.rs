@@ -51,6 +51,7 @@ impl Term {
             Action::SearchNext => self.search_step(Direction::Backward),
             Action::SearchPrevious => self.search_step(Direction::Forward),
             Action::ToggleSearchCaseSensitive => self.toggle_search_case(),
+            Action::ToggleSearchRegex => self.toggle_search_regex(),
             Action::CloseSearch => {
                 if self.pane().search.is_some() {
                     self.toggle_search();

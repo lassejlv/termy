@@ -147,7 +147,7 @@ sidebar_width = 200                        # its width, 120 to 420
 # Actions: copy, paste, new_window, font_size_up, font_size_down, font_size_reset, search,
 # scroll_page_up, scroll_page_down, scroll_to_top, scroll_to_bottom, scroll_to_prompt_prev,
 # scroll_to_prompt_next, select_last_output, select_all, search_next, search_previous,
-# toggle_search_case_sensitive, close_search (these four only while the find panel is open; their
+# toggle_search_case_sensitive, toggle_search_regex, close_search (these five only while the find panel is open; their
 # chords reach the terminal otherwise), clear_scrollback, clear_screen (all
 # but the cursor's line or prompt, moved to the top; Linux and Windows bind ctrl+shift+k as
 # ctrl+k is the shell's kill-line), new_tab, close_tab, next_tab,
@@ -158,7 +158,7 @@ sidebar_width = 200                        # its width, 120 to 420
 # full-screen applications get those keys.
 # The defaults on Linux. macOS uses cmd: cmd+c, cmd+v, cmd+n, cmd+= / cmd+- / cmd+0, cmd+f,
 # cmd+home / cmd+end, cmd+up / cmd+down between prompts, cmd+shift+a, cmd+a, cmd+g / cmd+shift+g /
-# cmd+alt+c in the find panel, cmd+k, cmd+alt+k; tabs cmd+t,
+# cmd+alt+c / cmd+alt+r in the find panel, cmd+k, cmd+alt+k; tabs cmd+t,
 # cmd+alt+w, cmd+shift+] / cmd+shift+[ and ctrl+tab / ctrl+shift+tab, cmd+shift+left/right to
 # move, cmd+1 to cmd+9; panes cmd+d / cmd+shift+d to split, cmd+alt+arrows to focus,
 # cmd+ctrl+arrows to resize, cmd+ctrl+= to equalize, cmd+w to close, cmd+shift+enter to zoom;
@@ -184,6 +184,7 @@ sidebar_width = 200                        # its width, 120 to 420
 # "f3" = "search_next"
 # "shift+f3" = "search_previous"
 # "ctrl+shift+alt+c" = "toggle_search_case_sensitive"
+# "ctrl+shift+alt+r" = "toggle_search_regex"
 # "escape" = "close_search"
 # "ctrl+shift+k" = "clear_screen"
 # "ctrl+shift+alt+k" = "clear_scrollback"
