@@ -21,6 +21,7 @@ mod osc;
 mod palette;
 mod print;
 mod sgr;
+mod shell;
 mod tabs;
 
 pub use cursor::{CursorShape, CursorState};
@@ -28,6 +29,7 @@ pub use damage::{Damage, Scroll};
 pub use event::Event;
 pub use osc::{Hyperlink, encode_clipboard_reply};
 pub use palette::{Palette, Rgb};
+pub use shell::Command;
 
 use crate::cell::{Cell, CellFlags};
 use crate::grid::Grid;

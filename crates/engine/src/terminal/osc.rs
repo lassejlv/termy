@@ -37,6 +37,15 @@ pub fn encode_clipboard_reply(selection: u8, data: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(b"\x1b\\");
 }
 
+/// At most `max` bytes of `bytes` as text, cut at a character boundary.
+pub(super) fn text_prefix(bytes: &[u8], max: usize) -> String {
+    let mut end = bytes.len().min(max);
+    while end < bytes.len() && end > 0 && (bytes[end] & 0xc0) == 0x80 {
+        end -= 1;
+    }
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
 fn split_once(data: &[u8], sep: u8) -> (&[u8], &[u8]) {
     match data.iter().position(|&b| b == sep) {
         Some(i) => (&data[..i], &data[i + 1..]),
@@ -81,16 +90,11 @@ impl Terminal {
         };
         let st = if bell_terminated { "\x07" } else { "\x1b\\" };
         match command {
-            0 | 2 => {
-                let mut end = rest.len().min(MAX_TITLE);
-                while end < rest.len() && end > 0 && (rest[end] & 0xc0) == 0x80 {
-                    end -= 1;
-                }
-                self.set_title(String::from_utf8_lossy(&rest[..end]).into_owned());
-            }
+            0 | 2 => self.set_title(text_prefix(rest, MAX_TITLE)),
             4 => self.osc_palette(rest, st),
             7 => self.osc_cwd(rest),
             8 => self.osc_hyperlink(rest),
+            9 => self.osc_notify(rest),
             10..=12 => {
                 for (i, spec) in rest.split(|&b| b == b';').enumerate() {
                     if command as usize + i > 12 {
@@ -100,6 +104,8 @@ impl Terminal {
                 }
             }
             52 => self.osc_clipboard(rest),
+            133 => self.osc_shell_mark(rest),
+            777 => self.osc_rxvt(rest),
             104 => {
                 if rest.is_empty() {
                     self.palette.colors = self.default_palette.colors;

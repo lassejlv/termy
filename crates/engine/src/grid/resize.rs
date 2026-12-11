@@ -1,7 +1,7 @@
 //! Resizing. Rows move between the screen and scrollback when the height
 //! changes; with reflow, soft-wrapped lines are rewrapped to the new width.
 
-use super::{Grid, RowView};
+use super::{Grid, RowMeta, RowView};
 use crate::cell::{Cell, CellFlags};
 
 impl Grid {
@@ -79,6 +79,7 @@ impl Grid {
                 *last = Cell::new(0, last.style(), CellFlags::EMPTY);
             }
             dst.set_wrapped(row.wrapped());
+            dst.copy_marks(row.meta());
             out.lines.push_back(slot);
         }
         cursor.0 = cursor.0.min(cols - 1);
@@ -102,6 +103,7 @@ impl Grid {
             if index == history {
                 old_top = out.next_line();
             }
+            out.carry_marks(row.meta());
             let wrapped = row.wrapped() && index + 1 < end;
             let mut count = if wrapped {
                 self.cols as usize
@@ -166,6 +168,8 @@ struct Rewrap {
     col: usize,
     /// A line is open and accepts more cells.
     open: bool,
+    /// Shell marks of an old row for the line its first cell starts.
+    marks: Option<RowMeta>,
 }
 
 impl Rewrap {
@@ -174,6 +178,7 @@ impl Rewrap {
             grid: Grid::empty(cols, 0, usize::MAX),
             col: 0,
             open: false,
+            marks: None,
         }
     }
 
@@ -186,6 +191,21 @@ impl Rewrap {
         self.grid.lines.push_back(slot);
         self.col = 0;
         self.open = true;
+        if let Some(meta) = self.marks.take() {
+            self.current().copy_marks(meta);
+        }
+    }
+
+    /// Puts the shell marks of an old row on the line where its first cell lands.
+    fn carry_marks(&mut self, meta: RowMeta) {
+        if !meta.has_marks() {
+            return;
+        }
+        if self.open && self.col < self.cols() {
+            self.current().copy_marks(meta);
+        } else {
+            self.marks = Some(meta);
+        }
     }
 
     fn current(&mut self) -> super::RowMut<'_> {

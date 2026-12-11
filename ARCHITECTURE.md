@@ -10,7 +10,7 @@ Termy is a headless terminal engine with two front ends: a C ABI (`termy-ffi`) a
                                    │                          │
                        replies (DA/DSR) back to Pty           ▼
                                    │                 renderer reads rows + damage
-                                 events (title, bell, clipboard, cwd)
+                                 events (title, bell, clipboard, cwd, notifications)
 ```
 
 ## Goals
@@ -92,6 +92,8 @@ impl RowView<'_> {
     pub fn cell(&self, x: u16) -> Cell;
     pub fn cols(&self) -> u16;
     pub fn wrapped(&self) -> bool;    // line continues on the next row
+    pub fn marks(&self) -> ShellMarks;          // OSC 133: PROMPT (A), INPUT (B), OUTPUT (C), DONE (D), DONE_AT_START
+    pub fn exit_status(&self) -> Option<u8>;    // OSC 133;D status (255 for 255+ and negative)
 }
 ```
 
@@ -109,7 +111,7 @@ impl Terminal {
     pub fn cursor(&self) -> CursorState;                  // x, y (screen row; viewport row = y + display_offset), visible, shape (block/underline/bar), blinking
     pub fn input_modes(&self) -> InputModes;              // for input::encode_*
     pub fn take_output(&mut self) -> Option<Vec<u8>>;     // replies to write back to the pty (DA, DSR, OSC queries)
-    pub fn drain_events(&mut self) -> impl Iterator<Item = Event> + '_; // Title(String), Bell, ClipboardStore{selection, data}, ClipboardLoad{selection}, Cwd(String)
+    pub fn drain_events(&mut self) -> impl Iterator<Item = Event> + '_; // Title(String), Bell, ClipboardStore{selection, data}, ClipboardLoad{selection}, Cwd(String), Notification{title, body}
     pub fn title(&self) -> &str;
     pub fn is_alt_screen(&self) -> bool;
     pub fn reverse_video(&self) -> bool;                  // DECSCNM: draw the whole screen inverted
@@ -132,14 +134,19 @@ impl Terminal {
     pub fn scroll_to_line(&mut self, line: u64);          // least scroll that shows `line`
     pub fn search(&self, q: &Query, from: Option<Point>, dir: Direction) -> Option<Match>; // next/previous from a position
     pub fn search_all(&self, q: &Query) -> Vec<Match>;
+    // Shell integration (OSC 133 marks on rows: RowView::marks() -> ShellMarks, RowView::exit_status())
+    pub fn prompt_line(&self, from: Option<u64>, dir: Direction) -> Option<u64>; // next/previous OSC 133;A line
+    pub fn last_command(&self) -> Option<Command>;          // Command { prompt: Option<u64>, output: Range<u64>, finished, exit: Option<u8> }
     pub fn text(&self) -> String;                          // visible screen as text, for tests
 }
 pub fn encode_clipboard_reply(selection: u8, data: &[u8], out: &mut Vec<u8>); // answer to Event::ClipboardLoad
 ```
 
+Shell integration: OSC 133 A/B/C/D set flag bits on the cursor row (the exit status of D lives in the row's metadata too, so rows stay 4 bytes of metadata); marks move with their rows through scrolling and reflow, and a plain erase of whole rows (ED) drops them. `last_command` reads the newest OUTPUT mark: output runs to the DONE row (included when D came mid-line), or through the cursor row while the command runs. OSC 9 (except ConEmu's numbered OSC 9 commands) and OSC 777;notify become `Event::Notification`, title and body capped at 4 KiB.
+
 Damage marks viewport rows touched by output; the renderer also redraws the rows its previous cursor and the current cursor are on. `rows()` lists every viewport row that differs from the last frame, moved rows included, so redrawing those is always correct. Scrolls also leave a hint: `scroll() -> Option<Scroll { top, bottom, delta }>` says viewport rows `top..=bottom` moved up by `delta` (down when negative) since the last `clear_damage`, and `redraw_rows()` lists the rows to draw after moving those pixels (changed rows plus the rows the move exposed). Consecutive scrolls of one region accumulate into one hint; scrolls of different regions, or moves that expose the whole region, drop the hint (the moved rows are then in `redraw_rows`, and a whole-viewport one sets `is_all`). Output scrolls give hints while the viewport is at the bottom (display offset 0) and the scroll region spans the full width; scrolling the viewport through history gives one too.
 
-Coverage target: everything `vttest` main menus 1–2, 5–8 exercise; xterm SGR incl. 256/truecolor and colon forms; DECSTBM/DECSLRM; insert/delete line/char; erase variants; tab stops; DECSC/DECRC; alt screen 47/1047/1049; origin mode; autowrap with pending-wrap; charsets (DEC special graphics); bracketed paste 2004; mouse modes 1000/1002/1003/1006; focus 1004; synchronized output 2026; cursor style DECSCUSR; OSC 0/2 title, 4/10/11/12/104 colors, 7 cwd, 8 hyperlinks, 52 clipboard; DA1/DA2/DSR/DECRQM replies; kitty keyboard protocol flags (CSI > u, < u, = u, ? u).
+Coverage target: everything `vttest` main menus 1–2, 5–8 exercise; xterm SGR incl. 256/truecolor and colon forms; DECSTBM/DECSLRM; insert/delete line/char; erase variants; tab stops; DECSC/DECRC; alt screen 47/1047/1049; origin mode; autowrap with pending-wrap; charsets (DEC special graphics); bracketed paste 2004; mouse modes 1000/1002/1003/1006; focus 1004; synchronized output 2026; cursor style DECSCUSR; OSC 0/2 title, 4/10/11/12/104 colors, 7 cwd, 8 hyperlinks, 9 and 777 notifications, 52 clipboard, 133 shell marks; DA1/DA2/DSR/DECRQM replies; kitty keyboard protocol flags (CSI > u, < u, = u, ? u).
 
 As built: vttest menus 1, 2, 6, 7, 8 (and 3 for the VT100 sets) match their reference screens when driven through `Pty` + `Terminal` at 80x24, except where a screen needs 132 columns: DECCOLM clears the screen, resets margins and homes the cursor like a VT100 but leaves the width to the window. Also implemented: DECSCA/DECSED/DECSEL, REP, DECALN, VT52 mode, G0-G3 with SS2/SS3/LS2/LS3, DECRQSS (m, r, s, SP q, " q), XTVERSION, DA3, DECREQTPARM, XTWINOPS 18/22/23, OSC 52 read requests as events. Grapheme clusters are always on (DECRQM 2027 reports permanently set). Deliberately absent: 8-bit C1 controls, GR (8-bit) charsets, double-width/height lines, sixel/kitty graphics, rectangle operations (DECFRA/DECCRA/DECERA).
 

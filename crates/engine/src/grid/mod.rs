@@ -9,6 +9,7 @@ mod resize;
 mod row;
 
 pub use row::RowView;
+pub use row::ShellMarks;
 pub(crate) use row::{RowMeta, RowMut};
 
 use std::collections::VecDeque;
@@ -231,6 +232,7 @@ impl Grid {
         dst.cells_mut(row.cells().len())
             .copy_from_slice(row.cells());
         dst.set_wrapped(row.wrapped());
+        dst.copy_marks(row.meta());
         self.lines.push_back(slot);
     }
 

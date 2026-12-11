@@ -354,6 +354,7 @@ fn cursor_title_events_and_replies() {
         b"ab\x1b[?25l\x1b[5 q\x1b]2;hello\x07\x07\x1b]52;c;aGk=\x07\x1b]52;p;?\x07",
     );
     feed(t, b"\x1b]7;file://host/tmp/a%20b\x07\x1b[6n\x1b[c");
+    feed(t, b"\x1b]777;notify;Done;make finished\x07");
     let mut c = TermyCursor::default();
     let mut len = 0;
     unsafe {
@@ -392,6 +393,7 @@ fn cursor_title_events_and_replies() {
                 (TERMY_EVENT_CLIPBOARD_STORE, b'c', b"hi".to_vec()),
                 (TERMY_EVENT_CLIPBOARD_LOAD, b'p', vec![]),
                 (TERMY_EVENT_CWD, 0, b"/tmp/a b".to_vec()),
+                (TERMY_EVENT_NOTIFICATION, 0, b"Done\0make finished".to_vec()),
             ]
         );
 

@@ -8,8 +8,54 @@ use crate::cell::{Cell, CellFlags};
 pub(crate) struct RowMeta {
     /// Initialized cells; the rest of the row is blank.
     pub len: u16,
-    /// The line continues on the next row (soft wrap).
-    pub wrapped: bool,
+    /// `WRAPPED` and the row's [`ShellMarks`].
+    pub flags: u8,
+    /// Exit status recorded with [`ShellMarks::DONE`] (with `HAS_EXIT`).
+    pub exit: u8,
+}
+
+impl RowMeta {
+    pub fn has_marks(self) -> bool {
+        self.flags & MARK_BITS != 0
+    }
+}
+
+/// The line continues on the next row (soft wrap).
+const WRAPPED: u8 = 1;
+/// `RowMeta::exit` holds an exit status.
+const HAS_EXIT: u8 = 1 << 6;
+/// The bits [`RowMut::copy_marks`] copies.
+const MARK_BITS: u8 = ShellMarks::ALL | HAS_EXIT;
+
+/// Shell integration marks on a row (OSC 133), set where the cursor was.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShellMarks(u8);
+
+impl ShellMarks {
+    pub const NONE: Self = Self(0);
+    /// A prompt starts (OSC 133;A).
+    pub const PROMPT: Self = Self(1 << 1);
+    /// The command line starts (OSC 133;B).
+    pub const INPUT: Self = Self(1 << 2);
+    /// Command output starts (OSC 133;C).
+    pub const OUTPUT: Self = Self(1 << 3);
+    /// A command finished (OSC 133;D).
+    pub const DONE: Self = Self(1 << 4);
+    /// The command finished at the start of the row, after its last line of output.
+    pub const DONE_AT_START: Self = Self(1 << 5);
+    const ALL: u8 = 0b11_1110;
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
 }
 
 /// Read-only view of one row.
@@ -17,7 +63,7 @@ pub(crate) struct RowMeta {
 pub struct RowView<'a> {
     cells: &'a [Cell],
     cols: u16,
-    wrapped: bool,
+    meta: RowMeta,
 }
 
 impl<'a> RowView<'a> {
@@ -25,7 +71,7 @@ impl<'a> RowView<'a> {
         RowView {
             cells: &cells[..meta.len as usize],
             cols: cells.len() as u16,
-            wrapped: meta.wrapped,
+            meta,
         }
     }
 
@@ -44,7 +90,22 @@ impl<'a> RowView<'a> {
 
     /// The line continues on the next row (it was soft-wrapped).
     pub fn wrapped(&self) -> bool {
-        self.wrapped
+        self.meta.flags & WRAPPED != 0
+    }
+
+    /// Shell integration marks on this row.
+    pub fn marks(&self) -> ShellMarks {
+        ShellMarks(self.meta.flags & ShellMarks::ALL)
+    }
+
+    /// The exit status of the command that finished on this row (OSC 133;D
+    /// with a status; 255 stands for 255 and above, and for negative ones).
+    pub fn exit_status(&self) -> Option<u8> {
+        (self.meta.flags & HAS_EXIT != 0).then_some(self.meta.exit)
+    }
+
+    pub(crate) fn meta(&self) -> RowMeta {
+        self.meta
     }
 
     pub(crate) fn is_blank(&self) -> bool {
@@ -69,7 +130,29 @@ impl<'a> RowMut<'a> {
     }
 
     pub fn set_wrapped(&mut self, wrapped: bool) {
-        self.meta.wrapped = wrapped;
+        self.meta.flags = self.meta.flags & !WRAPPED | if wrapped { WRAPPED } else { 0 };
+    }
+
+    /// Adds shell integration marks; `exit` goes with [`ShellMarks::DONE`].
+    pub fn add_marks(&mut self, marks: ShellMarks, exit: Option<u8>) {
+        self.meta.flags |= marks.0;
+        if marks.contains(ShellMarks::DONE) {
+            self.meta.flags &= !HAS_EXIT;
+            if let Some(exit) = exit {
+                self.meta.flags |= HAS_EXIT;
+                self.meta.exit = exit;
+            }
+        }
+    }
+
+    /// Copies the shell integration marks and exit status of `meta`.
+    pub fn copy_marks(&mut self, meta: RowMeta) {
+        self.meta.flags = self.meta.flags & !MARK_BITS | meta.flags & MARK_BITS;
+        self.meta.exit = meta.exit;
+    }
+
+    pub fn clear_marks(&mut self) {
+        self.meta.flags &= !MARK_BITS;
     }
 
     /// Cells `..end`, materializing blanks past the initialized length.
@@ -123,9 +206,9 @@ impl<'a> RowMut<'a> {
         }
     }
 
-    /// Blanks the whole row and clears its wrap flag.
+    /// Blanks the whole row and clears its wrap flag and marks.
     pub fn clear(&mut self, blank: Cell) {
-        self.meta.wrapped = false;
+        self.meta.flags = 0;
         if blank == Cell::BLANK {
             self.meta.len = 0;
         } else {
@@ -212,7 +295,7 @@ mod tests {
         let mut cells = [ch('x'); 6];
         let mut meta = RowMeta {
             len: 6,
-            wrapped: false,
+            ..RowMeta::default()
         };
         let mut row = RowMut::new(&mut cells, &mut meta);
         row.erase(2, 6, Cell::BLANK);
@@ -250,7 +333,7 @@ mod tests {
         cells[2] = Cell::new(0, StyleId(3), CellFlags::WIDE_SPACER);
         let mut meta = RowMeta {
             len: 4,
-            wrapped: false,
+            ..RowMeta::default()
         };
         let mut row = RowMut::new(&mut cells, &mut meta);
         row.erase(2, 3, Cell::BLANK);

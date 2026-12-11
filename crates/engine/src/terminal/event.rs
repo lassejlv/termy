@@ -12,4 +12,6 @@ pub enum Event {
     ClipboardLoad { selection: u8 },
     /// OSC 7: the shell's working directory.
     Cwd(String),
+    /// OSC 9 (body only) or OSC 777 notify: a desktop notification.
+    Notification { title: String, body: String },
 }

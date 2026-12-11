@@ -246,6 +246,7 @@ typedef uint32_t termy_event_kind_t;
 #define TERMY_EVENT_CLIPBOARD_STORE 3 /* OSC 52 write: put data on clipboard selection */
 #define TERMY_EVENT_CLIPBOARD_LOAD 4  /* OSC 52 read: answer with termy_encode_clipboard_reply */
 #define TERMY_EVENT_CWD 5             /* OSC 7: data is the working directory path (UTF-8) */
+#define TERMY_EVENT_NOTIFICATION 6    /* OSC 9 / OSC 777 notify: data is the title, a NUL byte, then the body (UTF-8) */
 
 typedef struct termy_event_t {
   termy_event_kind_t kind;

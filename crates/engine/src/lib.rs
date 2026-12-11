@@ -15,7 +15,7 @@ pub mod width;
 
 pub use cell::{Cell, CellFlags};
 pub use config::{Config, ConfigError, ConfigWarning};
-pub use grid::RowView;
+pub use grid::{RowView, ShellMarks};
 pub use input::{
     InputModes, Key, KeyAction, KeyEvent, Keypad, KittyFlags, ModifierKey, Mods, MouseAction,
     MouseButton, MouseEncoding, MouseEvent, MouseMode, encode_focus, encode_key, encode_mouse,
@@ -27,6 +27,6 @@ pub use search::{Case, Direction, Match, Point, Query};
 pub use session::{Session, SessionOptions};
 pub use style::{Attrs, Color, Style, StyleId, Underline};
 pub use terminal::{
-    CursorShape, CursorState, Damage, Event, Hyperlink, Palette, Rgb, Scroll, Terminal,
+    Command, CursorShape, CursorState, Damage, Event, Hyperlink, Palette, Rgb, Scroll, Terminal,
     TerminalOptions, encode_clipboard_reply,
 };

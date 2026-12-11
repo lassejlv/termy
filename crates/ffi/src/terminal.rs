@@ -23,6 +23,7 @@ pub const TERMY_EVENT_BELL: TermyEventKind = 2;
 pub const TERMY_EVENT_CLIPBOARD_STORE: TermyEventKind = 3;
 pub const TERMY_EVENT_CLIPBOARD_LOAD: TermyEventKind = 4;
 pub const TERMY_EVENT_CWD: TermyEventKind = 5;
+pub const TERMY_EVENT_NOTIFICATION: TermyEventKind = 6;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -292,7 +293,14 @@ pub unsafe extern "C" fn termy_terminal_next_event(
         if t.events.is_empty() {
             t.events.extend(t.backing.get_mut().drain_events());
         }
-        t.event = Some(t.events.pop_front()?);
+        t.event = Some(match t.events.pop_front()? {
+            // One buffer for C: the title, a NUL byte, then the body.
+            Event::Notification { title, body } => Event::Notification {
+                title: String::new(),
+                body: format!("{title}\0{body}"),
+            },
+            event => event,
+        });
         let ev = match t.event.as_ref()? {
             Event::Title(s) => (TERMY_EVENT_TITLE, 0, s.as_bytes()),
             Event::Bell => (TERMY_EVENT_BELL, 0, &[][..]),
@@ -301,6 +309,7 @@ pub unsafe extern "C" fn termy_terminal_next_event(
             }
             Event::ClipboardLoad { selection } => (TERMY_EVENT_CLIPBOARD_LOAD, *selection, &[][..]),
             Event::Cwd(s) => (TERMY_EVENT_CWD, 0, s.as_bytes()),
+            Event::Notification { body, .. } => (TERMY_EVENT_NOTIFICATION, 0, body.as_bytes()),
         };
         let event = TermyEvent {
             kind: ev.0,

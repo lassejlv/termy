@@ -176,6 +176,17 @@ impl Terminal {
         self.mark_row(y);
     }
 
+    /// Erases whole rows; a plain erase also drops their shell marks.
+    fn erase_rows(&mut self, rows: std::ops::Range<u16>, blank: Cell, selective: bool) {
+        let cols = self.cols() as usize;
+        for y in rows {
+            self.erase_cells(y, 0, cols, blank, selective);
+            if !selective {
+                self.grid.row_mut(y).clear_marks();
+            }
+        }
+    }
+
     /// EL (`selective`: DECSEL).
     pub(super) fn erase_line(&mut self, mode: u16, selective: bool) {
         let blank = self.blank();
@@ -196,21 +207,13 @@ impl Terminal {
         match mode {
             0 => {
                 self.erase_cells(y, x, cols, blank, selective);
-                for row in y + 1..self.rows() {
-                    self.erase_cells(row, 0, cols, blank, selective);
-                }
+                self.erase_rows(y + 1..self.rows(), blank, selective);
             }
             1 => {
-                for row in 0..y {
-                    self.erase_cells(row, 0, cols, blank, selective);
-                }
+                self.erase_rows(0..y, blank, selective);
                 self.erase_cells(y, 0, x + 1, blank, selective);
             }
-            2 => {
-                for row in 0..self.rows() {
-                    self.erase_cells(row, 0, cols, blank, selective);
-                }
-            }
+            2 => self.erase_rows(0..self.rows(), blank, selective),
             3 => {
                 let primary = if self.alt_active {
                     &mut self.inactive
