@@ -155,7 +155,7 @@ fn a_broken_config_file_keeps_the_config_and_shows_a_notice() {
             .any(|e| e.key.as_deref() == Some("notice"))
     );
     drag(&mut rt, (0, 0), (1, 0));
-    assert!(rt.state.selection.is_some(), "the notice takes no input");
+    assert!(rt.state.selection().is_some(), "the notice takes no input");
     rt.frame(crate::reload::NOTICE + 0.1);
     rt.frame(FRAME);
     assert!(rt.state.notice.is_none(), "the notice times out");

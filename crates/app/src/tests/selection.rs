@@ -43,7 +43,7 @@ fn a_selection_keeps_its_text_while_a_full_scrollback_drops_lines() {
     );
     feed(&mut rt, &"evict\r\n".repeat(40));
     assert!(
-        rt.state.selection.is_none(),
+        rt.state.selection().is_none(),
         "a selection whose line left the scrollback ends"
     );
 }
@@ -68,4 +68,36 @@ fn copying_a_wrapped_line_keeps_the_spaces_at_the_wrap() {
         format!("{}漢字", "x".repeat(79)),
         "the blank a wide character left at the wrap is not text; a line's own end still drops its blanks"
     );
+}
+
+#[test]
+fn alt_drag_selects_a_block() {
+    let mut rt = runtime("abcdef\r\nghij\r\nklmnopqr");
+    rt.physical_input(PhysicalInput::Modifiers(Mods {
+        alt: true,
+        ..Mods::default()
+    }));
+    drag(&mut rt, (2, 0), (5, 2));
+    assert_eq!(rt.state.selected_text(), "cdef\nij\nmnop");
+    assert_eq!(
+        rt.state.selection().map(|s| s.mode()),
+        Some(termy_engine::SelectionMode::Block)
+    );
+}
+
+#[test]
+fn double_click_follows_a_wrapped_word_and_the_configured_separators() {
+    let line = format!("{} key=value", "x".repeat(74));
+    let mut rt = runtime(&line);
+    click(&mut rt, (1, 1), 2);
+    assert_eq!(rt.state.selected_text(), "key=value", "across the wrap");
+    let mut config = rt.state.config.clone();
+    config.selection.word_separators = "=".to_owned();
+    rt.state.apply_config(config, 2.0);
+    rt.frame(1.0);
+    click(&mut rt, (1, 1), 2);
+    assert_eq!(rt.state.selected_text(), "value");
+    rt.frame(1.0);
+    click(&mut rt, (77, 0), 2);
+    assert_eq!(rt.state.selected_text(), "key");
 }

@@ -1,5 +1,5 @@
 //! The live config: reloading the file when it changes and applying what changed (font,
-//! padding, theme, cursor, keybindings), the light or dark theme the system appearance picks,
+//! padding, theme, cursor, word separators, keybindings), the light or dark theme the system appearance picks,
 //! and the notice a bad file leaves on screen.
 
 use std::io;
@@ -97,6 +97,11 @@ impl Term {
         if let Some(c) = cursor {
             self.backend
                 .with_terminal(|t| t.set_default_cursor(c.shape, c.blink));
+        }
+        if new.selection != old.selection {
+            let separators = &new.selection.word_separators;
+            self.backend
+                .with_terminal(|t| t.set_word_separators(separators));
         }
         if theme {
             self.apply_theme();

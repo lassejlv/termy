@@ -7,8 +7,8 @@ use std::time::Duration;
 use rune::{App, AppSpec, Ime, Tx, Waker, WindowHandle};
 use termy_engine::config::{Theme, Watch};
 use termy_engine::{
-    Config, Event, Hyperlink, InputModes, Point, Session, SessionOptions, encode_focus,
-    encode_paste,
+    Config, Event, Hyperlink, InputModes, Point, Selection, SelectionMode, Session, SessionOptions,
+    encode_focus, encode_paste,
 };
 
 use crate::backend::Backend;
@@ -17,7 +17,6 @@ use crate::mouse::Pointer;
 use crate::reload::Notice;
 use crate::screen::{Look, Screen};
 use crate::search::{Found, Search};
-use crate::selection::{Selection, Unit};
 use crate::{keys, scenes, view};
 
 /// Half a blink cycle.
@@ -51,7 +50,6 @@ pub struct Term {
     /// Reloads the config when its file changes; none headless.
     pub watch: Option<Watch>,
     pub screen: Screen,
-    pub selection: Option<Selection>,
     /// Columns and rows of the grid.
     pub size: (u16, u16),
     pub focused: bool,
@@ -74,9 +72,6 @@ pub struct Term {
     pub bell: Option<f64>,
     /// When the frame started waiting for a synchronized update to end.
     hold_since: Option<f64>,
-    /// The alternate screen was showing at the last refresh: switching screens ends the
-    /// selection.
-    alt_screen: bool,
     /// The native window, for the bell's attention request; none headless.
     window: Option<WindowHandle>,
     /// Scratch for encoded input.
@@ -167,7 +162,6 @@ impl Term {
             surface: (0.0, 0.0),
             watch: None,
             screen: Screen::default(),
-            selection: None,
             size: (80, 24),
             focused: true,
             blink_on: true,
@@ -180,7 +174,6 @@ impl Term {
             cwd: None,
             bell: None,
             hold_since: None,
-            alt_screen: false,
             window: None,
             out: Vec::new(),
         }
@@ -196,7 +189,6 @@ impl Term {
     pub fn show(&mut self, bytes: &[u8]) {
         self.backend = Backend::local(&self.config, self.size.0, self.size.1, bytes);
         self.apply_theme();
-        self.selection = None;
         self.refresh(View::Keep, true);
     }
 
@@ -222,10 +214,8 @@ impl Term {
             backend,
             screen,
             metrics,
-            selection,
             config,
             modes,
-            alt_screen,
             hover,
             dark,
             text_blink_off,
@@ -237,11 +227,6 @@ impl Term {
             _ => &config.theme,
         };
         let synced = backend.with_terminal(|t| {
-            if selection.is_some_and(|sel| {
-                t.is_alt_screen() != *alt_screen || sel.first_line() < t.lines().start
-            }) {
-                *selection = None;
-            }
             let delta = match view {
                 View::Keep => 0,
                 View::Top => (t.history_len() - t.display_offset()) as isize,
@@ -252,12 +237,12 @@ impl Term {
             if delta != 0 {
                 t.scroll_display(delta);
             }
-            *alt_screen = t.is_alt_screen();
             *modes = t.input_modes();
             if let Some(search) = search.as_mut() {
                 search.find_visible(t);
             }
-            let look = Look {
+            let selection = t.selection().copied();
+            let mut look = Look {
                 metrics,
                 selection: selection.as_ref(),
                 selection_bg: theme.selection,
@@ -271,17 +256,17 @@ impl Term {
                     fg: theme.background,
                 }),
             };
-            let synced = screen.sync(t, &look, full);
+            let mut synced = screen.sync(t, &look, full);
+            if synced.selection_hit {
+                t.clear_selection();
+                look.selection = None;
+                synced = screen.sync(t, &look, true);
+                synced.changed = true;
+            }
             t.clear_damage();
-            synced
+            synced.changed
         });
-        let Some(synced) = synced else { return false };
-        if synced.selection_hit {
-            self.selection = None;
-            self.refresh(View::Keep, true);
-            return true;
-        }
-        synced.changed
+        synced.unwrap_or(false)
     }
 
     /// Writes input to the shell and brings the view back to the bottom, as typing does.
@@ -328,12 +313,16 @@ impl Term {
     }
 
     pub fn selected_text(&mut self) -> String {
-        let Some(sel) = self.selection else {
-            return String::new();
-        };
         self.backend
-            .with_terminal(|t| sel.text(t))
+            .with_terminal(|t| t.selection_text())
             .unwrap_or_default()
+    }
+
+    /// The terminal's selection.
+    pub fn selection(&mut self) -> Option<Selection> {
+        self.backend
+            .with_terminal(|t| t.selection().copied())
+            .flatten()
     }
 
     /// The absolute point of viewport cell `(col, row)`.
@@ -344,22 +333,14 @@ impl Term {
         })
     }
 
-    pub fn select_start(&mut self, at: Point, unit: Unit) {
-        self.selection = self
-            .backend
-            .with_terminal(|t| Selection::start(t, at, unit));
-        self.refresh(View::Keep, true);
+    pub fn select_start(&mut self, at: Point, mode: SelectionMode) {
+        self.backend.with_terminal(|t| t.select(at, mode));
+        self.refresh(View::Keep, false);
     }
 
     pub fn select_extend(&mut self, to: Point) {
-        let Some(mut sel) = self.selection else {
-            return;
-        };
-        self.backend.with_terminal(|t| sel.extend(t, to));
-        if Some(sel) != self.selection {
-            self.selection = Some(sel);
-            self.refresh(View::Keep, true);
-        }
+        self.backend.with_terminal(|t| t.select_to(to));
+        self.refresh(View::Keep, false);
     }
 
     /// Mode 2026: whether this frame keeps the previous one while the application is mid-update,
@@ -580,7 +561,6 @@ impl Term {
             return false;
         }
         self.size = size;
-        self.selection = None;
         let px = |cells: u16, cell: f32| {
             (f32::from(cells) * cell * scale).min(f32::from(u16::MAX)) as u16
         };

@@ -3,10 +3,9 @@
 
 use std::fmt::Write;
 
-use termy_engine::Point;
+use termy_engine::{Point, SelectionMode};
 
 use crate::app::{Term, View};
-use crate::selection::Unit;
 
 /// A scene's name and how it changes the first state.
 pub type Scene = (&'static str, fn(&mut Term));
@@ -317,7 +316,7 @@ pub fn links() -> String {
 /// `ls` with lines 3 to 5 selected across a line break, as a drag leaves it.
 fn selection(s: &mut Term) {
     s.show(ls().as_bytes());
-    s.select_start(Point { line: 4, col: 11 }, Unit::Cell);
+    s.select_start(Point { line: 4, col: 11 }, SelectionMode::Simple);
     s.select_extend(Point { line: 7, col: 46 });
 }
 

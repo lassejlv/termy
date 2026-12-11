@@ -298,7 +298,7 @@ fn output_over_the_selection_clears_it() {
         "output elsewhere leaves it"
     );
     feed(&mut rt, "\x1b[2;1Hother!");
-    assert!(rt.state.selection.is_none());
+    assert!(rt.state.selection().is_none());
 }
 
 #[test]
@@ -515,7 +515,7 @@ fn links_underline_under_the_pointer_and_open_with_ctrl_click() {
     rt.frame(FRAME);
     assert_eq!(rt.take_url_requests(), ["https://example.com/docs"]);
     assert!(
-        rt.state.selection.is_none(),
+        rt.state.selection().is_none(),
         "the click opens, it doesn't select"
     );
     let (x, y) = cell(&rt, 14, 0);

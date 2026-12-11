@@ -8,11 +8,10 @@ use std::time::Duration;
 use rune::{Drag, Mods as RuneMods, Phase, PointerButton, PointerEvent, Tx, WheelEvent};
 use termy_engine::{
     CellFlags, Hyperlink, Key, KeyEvent, LineSize, Mods, MouseAction, MouseButton, MouseEvent,
-    MouseMode, encode_key, encode_mouse,
+    MouseMode, SelectionMode, encode_key, encode_mouse,
 };
 
 use crate::app::{Term, View, on_paste};
-use crate::selection::Unit;
 
 /// Lines one notch of a mouse wheel scrolls through history or sends as arrow keys; an
 /// application reading the mouse gets one wheel report per notch instead, as from xterm.
@@ -151,8 +150,14 @@ pub fn on_drag(s: &mut Term, d: &mut Drag, tx: &mut Tx) {
             }
             match button {
                 MouseButton::Left => {
+                    let mode = match d.clicks {
+                        0 | 1 if held.alt => SelectionMode::Block,
+                        0 | 1 => SelectionMode::Simple,
+                        2 => SelectionMode::Word,
+                        _ => SelectionMode::Line,
+                    };
                     if let Some(at) = s.point(cell.0, cell.1) {
-                        s.select_start(at, Unit::from_clicks(d.clicks));
+                        s.select_start(at, mode);
                     }
                 }
                 MouseButton::Middle => tx.read_primary_selection(|s: &mut Term, text, tx| {
@@ -172,7 +177,7 @@ pub fn on_drag(s: &mut Term, d: &mut Drag, tx: &mut Tx) {
                 tx.live_only();
                 return;
             }
-            if button != MouseButton::Left || s.selection.is_none() {
+            if button != MouseButton::Left || s.selection().is_none() {
                 return;
             }
             let lines = s.autoscroll(d.y);
@@ -190,7 +195,8 @@ pub fn on_drag(s: &mut Term, d: &mut Drag, tx: &mut Tx) {
                 tx.live_only();
                 return;
             }
-            if button == MouseButton::Left && s.selection.is_some_and(|sel| sel.span.is_some()) {
+            if button == MouseButton::Left && s.selection().is_some_and(|sel| sel.range().is_some())
+            {
                 let text = s.selected_text();
                 tx.offer_primary_selection(move |_: &Term| text.clone());
             }

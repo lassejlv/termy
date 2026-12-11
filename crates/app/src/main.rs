@@ -19,7 +19,6 @@ mod reload;
 mod scenes;
 mod screen;
 mod search;
-mod selection;
 #[cfg(test)]
 mod tests;
 mod trace;

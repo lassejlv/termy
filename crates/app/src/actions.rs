@@ -6,12 +6,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use rune::{Tx, WindowSpec, open_window};
 use termy_engine::config::Action;
-use termy_engine::{Direction, Point};
+use termy_engine::{Direction, Point, SelectionMode};
 
 use crate::app::{self, Term, View};
 use crate::metrics::Metrics;
 use crate::screen::Screen;
-use crate::selection::{Selection, Unit};
 
 /// Font sizes the font size actions stay within, in points.
 const FONT_SIZES: std::ops::RangeInclusive<f32> = 4.0..=200.0;
@@ -35,7 +34,6 @@ impl Term {
             }
             Action::ClearScrollback => {
                 self.backend.with_terminal(|t| t.clear_history());
-                self.selection = None;
                 self.refresh(View::Keep, true);
             }
             Action::Search => self.toggle_search(),
@@ -73,17 +71,15 @@ impl Term {
                 return None;
             }
             let at = |line: u64| Point { line, col: 0 };
-            let mut selection = Selection::start(t, at(output.start), Unit::Line);
-            selection.extend(t, at(output.end - 1));
-            let view = match t.line_viewport_row(output.start) {
+            t.select(at(output.start), SelectionMode::Line);
+            t.select_to(at(output.end - 1));
+            Some(match t.line_viewport_row(output.start) {
                 Some(_) => View::Keep,
                 None => View::Line(output.start),
-            };
-            Some((selection, view))
+            })
         });
-        if let Some((selection, view)) = found.flatten() {
-            self.selection = Some(selection);
-            self.refresh(view, true);
+        if let Some(view) = found.flatten() {
+            self.refresh(view, false);
         }
     }
 

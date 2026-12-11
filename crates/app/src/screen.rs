@@ -10,13 +10,12 @@ use std::rc::Rc;
 use rune::shape::Shape;
 use rune::{Color, GridRow, Span, TextStyle};
 use termy_engine::{
-    Attrs, Cell, CellFlags, Color as Ink, Hyperlink, LineSize, Rgb, Terminal, Underline,
+    Attrs, Cell, CellFlags, Color as Ink, Hyperlink, LineSize, Rgb, Selection, Terminal, Underline,
 };
 
 use crate::caret::{Caret, caret, input_cell};
 use crate::metrics::Metrics;
 use crate::search::Found;
-use crate::selection::Selection;
 use crate::{boxdraw, colors};
 
 /// What a sync draws with besides the terminal.
@@ -78,6 +77,8 @@ pub struct Screen {
     cols: u16,
     /// Absolute line of viewport row 0 at the last sync.
     top: u64,
+    /// The selection the rows were built with.
+    selection: Option<Selection>,
     pub window_bg: Rgb,
     pub reverse: bool,
     pub caret: Option<Caret>,
@@ -117,7 +118,8 @@ impl Screen {
             || cols != self.cols
             || usize::from(rows) != self.rows.len()
             || window_bg != self.window_bg
-            || reverse != self.reverse;
+            || reverse != self.reverse
+            || look.selection.copied() != self.selection;
         let top = t.viewport_line(0);
         std::mem::swap(&mut self.rows, &mut self.prev);
         self.rows.clear();
@@ -152,8 +154,8 @@ impl Screen {
             if before.is_some_and(|b| b.content != content)
                 && look
                     .selection
-                    .and_then(Selection::lines)
-                    .is_some_and(|(a, b)| (a..=b).contains(&line))
+                    .and_then(Selection::range)
+                    .is_some_and(|(a, b)| (a.line..=b.line).contains(&line))
             {
                 out.selection_hit = true;
             }
@@ -211,6 +213,7 @@ impl Screen {
         }
         self.cols = cols;
         self.top = top;
+        self.selection = look.selection.copied();
         self.window_bg = window_bg;
         self.reverse = reverse;
         let caret = caret(t);
