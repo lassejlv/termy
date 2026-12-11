@@ -31,7 +31,12 @@ pub const SCENES: &[Scene] = &[
         }
         let path = std::env::var_os("TERMY_REPLAY").unwrap_or_default();
         match std::fs::read(&path) {
-            Ok(bytes) => s.show(&bytes),
+            Ok(bytes) => {
+                // Fed after the theme, so colours the program sets (OSC 4, 10-12) stay set.
+                s.show(b"");
+                s.backend.with_terminal(|t| t.feed(&bytes));
+                s.refresh(View::Keep, true);
+            }
             Err(err) => s.show(format!("TERMY_REPLAY={}: {err}", path.display()).as_bytes()),
         }
     }),
