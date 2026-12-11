@@ -469,10 +469,11 @@ fn a_shell_at_its_marked_prompt_closes_without_asking_however_deep() {
     let marks = r"$(printf '\033]133;D\033\\\033]133;A\033\\')";
     let script = format!(r#"set -m; PS1="{marks}inner$ " sh -i"#);
     run_job(&mut rt, &script, |text| text.contains("inner$"));
-    assert_eq!(
-        running_once(&mut rt, Option::is_some).as_deref(),
-        Some("sh"),
-        "a nested shell that hasn't marked a command yet: asked about"
+    // macOS reports the executable behind sh (normally bash) as the process name.
+    let shell = running_once(&mut rt, Option::is_some);
+    assert!(
+        matches!(shell.as_deref(), Some("sh" | "bash" | "dash" | "zsh")),
+        "a nested shell that hasn't marked a command yet: asked about {shell:?}"
     );
     let command = r"printf '\033]133;C\033\\'";
     let write =
@@ -485,7 +486,7 @@ fn a_shell_at_its_marked_prompt_closes_without_asking_however_deep() {
     );
     write(&mut rt, format!("{command}; cat\n"));
     assert_eq!(
-        running_once(&mut rt, Option::is_some).as_deref(),
+        running_once(&mut rt, |name| name.as_deref() == Some("cat")).as_deref(),
         Some("cat")
     );
 }

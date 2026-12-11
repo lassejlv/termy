@@ -30,6 +30,34 @@ fn output_updates_search_even_when_the_viewport_stays_put() {
 }
 
 #[test]
+fn dense_search_keeps_the_current_highlight_past_the_visible_cap() {
+    use crate::search::Found;
+    use termy_engine::{Case, Query, Terminal, TerminalOptions};
+    let mut t = Terminal::new(TerminalOptions {
+        cols: 200,
+        rows: 50,
+        ..Default::default()
+    });
+    t.feed(&[b'x'; 10_000]);
+    let q = Query::new("xx", Case::Sensitive).unwrap();
+    let mut matches = Vec::new();
+    t.search_visible(&q, 4096, &mut matches);
+    let current = t.search(&q, None, termy_engine::Direction::Backward);
+    let found = Found {
+        matches: &matches,
+        current,
+        bg: Default::default(),
+        current_bg: Default::default(),
+        fg: Default::default(),
+    };
+    let mut hits = Vec::new();
+    found.hits(0, 200, &mut hits);
+    assert_eq!(hits, [(0, 199, false)]);
+    found.hits(49, 200, &mut hits);
+    assert_eq!(hits, [(198, 199, true)]);
+}
+
+#[test]
 fn typing_searches_history_and_enter_walks_older_matches() {
     let log: String = (0..200).map(|i| format!("step {i} done\r\n")).collect();
     let mut rt = runtime(&log);

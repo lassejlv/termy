@@ -165,6 +165,21 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_alone_brings_history_images_back_into_view() {
+        let mut t = terminal();
+        let mut images = Images::default();
+        t.feed(b"\x1b_Ga=T,f=24,s=1,v=1,i=1,q=2;/wAA\x1b\\\n\n\n\n\n\n");
+        images.sync(&t);
+        assert!(images.placements.is_empty());
+        t.scroll_display(2);
+        assert!(images.sync(&t));
+        assert_eq!(images.placements[0].y, 0);
+        t.scroll_display(-2);
+        assert!(images.sync(&t));
+        assert!(images.textures.is_empty());
+    }
+
+    #[test]
     fn layers_split_on_z_and_crop_to_the_image() {
         let mut t = terminal();
         let mut images = Images::default();

@@ -55,18 +55,41 @@ impl Found<'_> {
     pub fn hits(&self, line: u64, cols: u16, out: &mut Vec<(u16, u16, bool)>) {
         out.clear();
         let last = cols.saturating_sub(1);
-        let start = self.matches.partition_point(|m| m.end.line < line);
-        for m in self.matches[start..]
-            .iter()
-            .take_while(|m| m.start.line <= line)
-        {
+        let columns = |m: Match| {
             let a = if m.start.line == line { m.start.col } else { 0 };
             let b = if m.end.line == line {
                 m.end.col.min(last)
             } else {
                 last
             };
-            out.push((a, b, Some(*m) == self.current));
+            (a, b)
+        };
+        // The renderer takes the first hit on a cell. Give the current match
+        // priority even when it overlaps another hit or lies past VISIBLE_CAP.
+        if let Some(m) = self
+            .current
+            .filter(|m| (m.start.line..=m.end.line).contains(&line))
+        {
+            let (a, b) = columns(m);
+            out.push((a, b, true));
+        }
+        let start = self.matches.partition_point(|m| m.end.line < line);
+        for m in self.matches[start..]
+            .iter()
+            .take_while(|m| m.start.line <= line)
+        {
+            if Some(*m) == self.current {
+                continue;
+            }
+            let (a, b) = columns(*m);
+            // Adjacent ordinary hits draw as one span, even on a row of thousands.
+            if let Some((_, end, false)) = out.last_mut()
+                && a <= end.saturating_add(1)
+            {
+                *end = (*end).max(b);
+            } else {
+                out.push((a, b, false));
+            }
         }
     }
 }

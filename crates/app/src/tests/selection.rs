@@ -140,6 +140,21 @@ fn a_click_clears_the_selection() {
 }
 
 #[test]
+fn blinking_does_not_clear_a_selection() {
+    let mut rt = runtime("\x1b[5mblink\x1b[0m");
+    drag(&mut rt, (0, 0), (4, 0));
+    assert_eq!(rt.state.selected_text(), "blink");
+    for _ in 0..120 {
+        rt.frame(FRAME);
+        if rt.state.text_blink_off {
+            break;
+        }
+    }
+    assert!(rt.state.text_blink_off);
+    assert_eq!(rt.state.selected_text(), "blink");
+}
+
+#[test]
 fn output_over_the_selection_clears_it() {
     let mut rt = runtime("keep\r\nchange");
     drag(&mut rt, (0, 1), (5, 1));
