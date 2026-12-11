@@ -1,5 +1,6 @@
 //! The window as programs see it: XTWINOPS (title stack, size reports,
-//! resizing) and the column modes DECCOLM and DECSCPP.
+//! resizing), the column modes DECCOLM and DECSCPP, in-band size reports
+//! (mode 2048) and the color scheme (`CSI ? 996 n`, mode 2031).
 //!
 //! Programs may resize the screen only while DEC private mode 40 allows it,
 //! as with xterm's "allow 80/132 columns"; otherwise `reset`, which sends
@@ -76,5 +77,69 @@ impl Terminal {
         }
         self.resize(cols, rows);
         self.events.push(Event::ResizeRequest { cols, rows });
+    }
+}
+
+/// Whether the window is dark or light, for `CSI ? 996 n` and mode 2031.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ColorScheme {
+    Dark,
+    Light,
+}
+
+impl Terminal {
+    /// The in-band size report (mode 2048): `CSI 48 ; rows ; cols ; height ; width t`, the
+    /// text area in cells and pixels (0 until the cell size is set).
+    pub(super) fn report_size(&mut self) {
+        let (rows, cols) = (self.rows(), self.cols());
+        let (cell_w, cell_h) = self.cell_pixels;
+        let (h, w) = (rows as u32 * cell_h as u32, cols as u32 * cell_w as u32);
+        self.reply(format_args!("\x1b[48;{rows};{cols};{h};{w}t"));
+    }
+
+    /// After the size in cells or pixels changed.
+    pub(super) fn size_changed(&mut self) {
+        if self.modes.in_band_resize {
+            self.report_size();
+        }
+    }
+
+    /// The scheme the embedder set ([`Terminal::set_color_scheme`]), else the one the
+    /// background color suggests.
+    pub fn color_scheme(&self) -> ColorScheme {
+        self.color_scheme.unwrap_or_else(|| {
+            let b = self.palette.background;
+            let luma = 299 * b.r as u32 + 587 * b.g as u32 + 114 * b.b as u32;
+            if luma < 128_000 {
+                ColorScheme::Dark
+            } else {
+                ColorScheme::Light
+            }
+        })
+    }
+
+    /// Tells the terminal whether the window now looks dark or light (a theme or system
+    /// appearance change); programs that enabled mode 2031 hear about it.
+    pub fn set_color_scheme(&mut self, scheme: ColorScheme) {
+        if self.color_scheme != Some(scheme) {
+            self.color_scheme = Some(scheme);
+            self.color_scheme_changed();
+        }
+    }
+
+    /// The user's colors changed: report them under mode 2031.
+    pub(super) fn color_scheme_changed(&mut self) {
+        if self.modes.color_scheme_updates {
+            self.report_color_scheme();
+        }
+    }
+
+    /// `CSI ? 997 ; 1 n` (dark) or `; 2 n` (light).
+    pub(super) fn report_color_scheme(&mut self) {
+        let n = match self.color_scheme() {
+            ColorScheme::Dark => 1,
+            ColorScheme::Light => 2,
+        };
+        self.reply(format_args!("\x1b[?997;{n}n"));
     }
 }

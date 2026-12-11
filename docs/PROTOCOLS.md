@@ -58,8 +58,8 @@ reason. Spec links point at the document the behavior follows.
 | XTWINOPS 20 / 21 (report icon label / title) | xterm ctlseqs | no | Security: echoing the title back lets output type into the shell; xterm disables it too. |
 | XTSMGRAPHICS, sixel, kitty graphics | xterm, kitty | (TERB-29) | Images module, owned by the graphics work. |
 | Kitty keyboard `CSI > u`, `CSI < u`, `CSI = u`, `CSI ? u` | [kitty](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) | yes | Per screen, stack of 8. |
-| In-band size report `CSI 48 ; rows ; cols ; h ; w t` (mode 2048) | [in-band resize](https://gist.github.com/rockorager/e695fb2924d36b2bcf1fff4a3704bd83) | planned | Sent on enable and after every resize. |
-| Color scheme `CSI ? 996 n` → `CSI ? 997 ; 1/2 n` (mode 2031) | [contour](https://contour-terminal.org/vt-extensions/color-palette-update-notifications/) | planned | The embedder tells the engine the scheme; the engine reports. |
+| In-band size report `CSI 48 ; rows ; cols ; h ; w t` (mode 2048) | [in-band resize](https://gist.github.com/rockorager/e695fb2924d36b2bcf1fff4a3704bd83) | yes | On every enable (also when already on), after every resize and cell size change; pixels are the text area from the cell size (0 until set). A `Session` sends it after resizing the pty. |
+| Color scheme `CSI ? 996 n` → `CSI ? 997 ; 1/2 n` (mode 2031) | [contour](https://contour-terminal.org/vt-extensions/color-palette-update-notifications/) | yes | The embedder sets the scheme (`set_color_scheme`, `termy_terminal_set_color_scheme`), else it follows the background's luminance; mode 2031 reports scheme and palette (`set_palette`) changes. |
 
 ## Modes (DECSET / DECRST / DECRQM)
 
@@ -77,8 +77,8 @@ reason. Spec links point at the document the behavior follows.
 | 1007 alternate scroll | xterm ctlseqs | yes | On by default (Ghostty, VTE); `encode_scroll` / `termy_encode_scroll` turn wheel lines into cursor keys (DECCKM-aware) on the alternate screen when the program reads no mouse reports. |
 | 1036 metaSendsEscape, 1039 altSendsEscape | xterm ctlseqs | yes | 1039 on by default; with both reset Alt adds nothing to legacy keys (no 8-bit meta: UTF-8). `InputModes::alt_escape`. |
 | 2027 grapheme clustering | [contour](https://github.com/contour-terminal/terminal-unicode-core) | yes | Permanently set. |
-| 2031 color scheme updates | contour | planned | |
-| 2048 in-band resize | rockorager | planned | |
+| 2031 color scheme updates | contour | yes | See `CSI ? 996 n`. |
+| 2048 in-band resize | rockorager | yes | See `CSI 48 t`. |
 | 7727 application escape key | mintty | yes | A lone Escape sends `ESC O [`. `InputModes::app_escape`. |
 | 1070, 8452, 80 (sixel modes) | xterm | (TERB-29) | |
 

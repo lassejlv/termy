@@ -51,6 +51,10 @@ pub(super) struct Modes {
     pub modify_other_keys: u8,
     /// XTFMTKEYS formatOtherKeys.
     pub format_other_keys: bool,
+    /// 2031: report color scheme changes.
+    pub color_scheme_updates: bool,
+    /// 2048: report size changes in band.
+    pub in_band_resize: bool,
     /// DECANM reset: VT52 compatibility mode.
     pub vt52: bool,
     /// VT52 `ESC Y`: waiting for the row (`None` inside) or the column.
@@ -79,6 +83,8 @@ impl Default for Modes {
             app_escape: false,
             modify_other_keys: 0,
             format_other_keys: false,
+            color_scheme_updates: false,
+            in_band_resize: false,
             focus_events: false,
             bracketed_paste: false,
             sync_output: false,
@@ -148,6 +154,13 @@ impl Terminal {
             1036 => self.modes.meta_escape = on,
             1039 => self.modes.alt_escape = on,
             7727 => self.modes.app_escape = on,
+            2031 => self.modes.color_scheme_updates = on,
+            2048 => {
+                self.modes.in_band_resize = on;
+                if on {
+                    self.report_size();
+                }
+            }
             47 | 1047 => {
                 if on {
                     self.enter_alt_screen(false);
@@ -222,6 +235,8 @@ impl Terminal {
             1036 => state(m.meta_escape),
             1039 => state(m.alt_escape),
             7727 => state(m.app_escape),
+            2031 => state(m.color_scheme_updates),
+            2048 => state(m.in_band_resize),
             47 | 1047 | 1049 => state(self.alt_active),
             // Saving the cursor is an action, not a latched mode.
             1048 => RESET,

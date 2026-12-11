@@ -151,6 +151,7 @@ impl Terminal {
 
     fn dec_device_status(&mut self, request: u16) {
         match request {
+            996 => self.report_color_scheme(),
             6 => {
                 let (row, col) = self.report_position();
                 self.reply(format_args!("\x1b[?{row};{col};1R"));

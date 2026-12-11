@@ -195,12 +195,17 @@ impl Session {
     /// Resizes the terminal grid, then the pty (`SIGWINCH` on Unix) to the grid's size,
     /// which is clamped to `Terminal::MAX_SIZE`.
     pub fn resize(&self, cols: u16, rows: u16, px_w: u16, px_h: u16) -> io::Result<()> {
-        let (cols, rows) = {
+        let (cols, rows, reply) = {
             let mut terminal = lock(&self.shared.terminal);
             terminal.resize(cols, rows);
-            (terminal.cols(), terminal.rows())
+            (terminal.cols(), terminal.rows(), terminal.take_output())
         };
-        self.pty.resize(cols, rows, px_w, px_h)
+        self.pty.resize(cols, rows, px_w, px_h)?;
+        // An in-band size report (mode 2048) follows the resize the pty now has.
+        if let Some(reply) = reply {
+            self.write(&reply);
+        }
+        Ok(())
     }
 
     /// `false` once the child has exited and its output has been fed to the terminal.

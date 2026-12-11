@@ -236,6 +236,25 @@ termy_result_t termy_terminal_feed(termy_terminal_t *terminal, const uint8_t *by
  * Marks everything damaged. */
 termy_result_t termy_terminal_resize(termy_terminal_t *terminal, uint16_t cols, uint16_t rows);
 
+/* The size of one cell in device pixels. Answers XTWINOPS 14/16, gives SGR-pixel mouse
+ * reports their fallback and in-band size reports (mode 2048) their pixels; set it on every
+ * font or scale change. Under mode 2048, resizes and cell size changes queue a size report
+ * (read it with termy_terminal_read_output; sessions send it themselves). */
+termy_result_t termy_terminal_set_cell_pixel_size(termy_terminal_t *terminal, uint16_t width,
+                                                  uint16_t height);
+
+typedef uint32_t termy_color_scheme_t;
+#define TERMY_COLOR_SCHEME_DARK 1
+#define TERMY_COLOR_SCHEME_LIGHT 2
+
+/* Whether the window looks dark or light; call it on theme and system appearance changes.
+ * Programs ask with CSI ? 996 n, and under mode 2031 hear of every change (also on
+ * termy_terminal_set_palette). TERMY_ERR_INVALID for other values. */
+termy_result_t termy_terminal_set_color_scheme(termy_terminal_t *terminal,
+                                               termy_color_scheme_t scheme);
+/* The scheme you set, else the one the background color suggests; 0 on NULL. */
+termy_color_scheme_t termy_terminal_color_scheme(const termy_terminal_t *terminal);
+
 uint16_t termy_terminal_cols(const termy_terminal_t *terminal);
 uint16_t termy_terminal_rows(const termy_terminal_t *terminal);
 

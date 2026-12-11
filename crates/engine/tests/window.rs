@@ -127,3 +127,76 @@ fn embedder_sizes_are_clamped_to_4096() {
     t.resize(4, u16::MAX);
     assert_eq!(size(&t), (4, 4096));
 }
+
+#[test]
+fn in_band_size_reports() {
+    let mut t = common::term(80, 24);
+    t.feed(b"\x1b[?2048$p");
+    assert_eq!(common::reply(&mut t), "\x1b[?2048;2$y");
+    t.feed(b"\x1b[?2048h");
+    assert_eq!(
+        common::reply(&mut t),
+        "\x1b[48;24;80;0;0t",
+        "a report as it is enabled"
+    );
+    t.set_cell_pixel_size(9, 18);
+    assert_eq!(common::reply(&mut t), "\x1b[48;24;80;432;720t");
+    t.set_cell_pixel_size(9, 18);
+    t.resize(80, 24);
+    assert_eq!(t.take_output(), None, "nothing changed");
+    t.resize(100, 30);
+    assert_eq!(common::reply(&mut t), "\x1b[48;30;100;540;900t");
+    t.feed(b"\x1b[?2048h");
+    assert_eq!(
+        common::reply(&mut t),
+        "\x1b[48;30;100;540;900t",
+        "enabling again reports"
+    );
+    t.feed(b"\x1b[?2048l");
+    t.resize(80, 24);
+    assert_eq!(t.take_output(), None);
+    t.feed(b"\x1bc\x1b[?2048h");
+    assert_eq!(
+        common::reply(&mut t),
+        "\x1b[48;24;80;432;720t",
+        "RIS keeps the cell size"
+    );
+}
+
+#[test]
+fn color_scheme_queries_and_updates() {
+    use termy_engine::{ColorScheme, Palette, Rgb};
+    let mut t = common::term(10, 3);
+    t.feed(b"\x1b[?996n");
+    assert_eq!(
+        common::reply(&mut t),
+        "\x1b[?997;1n",
+        "dark from the default background"
+    );
+    let light = Palette {
+        background: Rgb::new(0xfa, 0xf4, 0xe8),
+        ..Palette::default()
+    };
+    t.set_palette(light.clone());
+    assert_eq!(t.take_output(), None, "no updates until mode 2031");
+    assert_eq!(t.color_scheme(), ColorScheme::Light);
+    t.feed(b"\x1b[?2031h");
+    t.set_color_scheme(ColorScheme::Dark);
+    assert_eq!(common::reply(&mut t), "\x1b[?997;1n");
+    t.set_color_scheme(ColorScheme::Dark);
+    assert_eq!(t.take_output(), None, "no change, no report");
+    t.set_palette(light);
+    assert_eq!(
+        common::reply(&mut t),
+        "\x1b[?997;1n",
+        "a palette change reports the set scheme"
+    );
+    t.feed(b"\x1b[?2031$p\x1bc\x1b[?996n");
+    assert_eq!(
+        common::reply(&mut t),
+        "\x1b[?2031;1$y\x1b[?997;1n",
+        "RIS keeps the scheme"
+    );
+    t.feed(b"\x1b[?2031$p");
+    assert_eq!(common::reply(&mut t), "\x1b[?2031;2$y");
+}

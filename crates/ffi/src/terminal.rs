@@ -5,7 +5,8 @@ use std::ffi::c_char;
 use std::ptr::NonNull;
 
 use termy_engine::{
-    ClipboardPolicy, ClipboardRead, Config, CursorShape, Event, Terminal, TerminalOptions,
+    ClipboardPolicy, ClipboardRead, ColorScheme, Config, CursorShape, Event, Terminal,
+    TerminalOptions,
 };
 
 use crate::abi::{
@@ -265,6 +266,50 @@ pub unsafe extern "C" fn termy_terminal_resize(
         check_size(cols, rows)?;
         t.get_mut()?.resize(cols, rows);
         Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_set_cell_pixel_size(
+    t: *mut TermyTerminal,
+    width: u16,
+    height: u16,
+) -> TermyResult {
+    call(|| {
+        unsafe { as_mut(t) }?
+            .get_mut()?
+            .set_cell_pixel_size(width, height);
+        Ok(())
+    })
+}
+
+pub type TermyColorScheme = u32;
+pub const TERMY_COLOR_SCHEME_DARK: TermyColorScheme = 1;
+pub const TERMY_COLOR_SCHEME_LIGHT: TermyColorScheme = 2;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_set_color_scheme(
+    t: *mut TermyTerminal,
+    scheme: TermyColorScheme,
+) -> TermyResult {
+    call(|| {
+        let scheme = match scheme {
+            TERMY_COLOR_SCHEME_DARK => ColorScheme::Dark,
+            TERMY_COLOR_SCHEME_LIGHT => ColorScheme::Light,
+            _ => return Err(Error::INVALID),
+        };
+        unsafe { as_mut(t) }?.get_mut()?.set_color_scheme(scheme);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_color_scheme(t: *const TermyTerminal) -> TermyColorScheme {
+    query(0, || {
+        Some(match unsafe { terminal(t) }.ok()?.color_scheme() {
+            ColorScheme::Dark => TERMY_COLOR_SCHEME_DARK,
+            ColorScheme::Light => TERMY_COLOR_SCHEME_LIGHT,
+        })
     })
 }
 

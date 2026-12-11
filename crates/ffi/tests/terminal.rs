@@ -669,3 +669,36 @@ fn clipboard_policy_and_read_requests() {
         termy_config_free(config);
     }
 }
+
+#[test]
+fn cell_size_color_scheme_and_their_reports() {
+    let t = new(80, 24);
+    let read = |t| {
+        let (mut buf, mut len) = ([0u8; 64], 0);
+        assert_eq!(
+            unsafe { termy_terminal_read_output(t, buf.as_mut_ptr(), buf.len(), &mut len) },
+            TERMY_OK
+        );
+        String::from_utf8(buf[..len].to_vec()).unwrap()
+    };
+    unsafe {
+        feed(t, b"\x1b[?2048h\x1b[?2031h");
+        assert_eq!(read(t), "\x1b[48;24;80;0;0t");
+        assert_eq!(termy_terminal_set_cell_pixel_size(t, 8, 16), TERMY_OK);
+        assert_eq!(read(t), "\x1b[48;24;80;384;640t");
+        assert_eq!(termy_terminal_color_scheme(t), TERMY_COLOR_SCHEME_DARK);
+        assert_eq!(
+            termy_terminal_set_color_scheme(t, TERMY_COLOR_SCHEME_LIGHT),
+            TERMY_OK
+        );
+        assert_eq!(read(t), "\x1b[?997;2n");
+        assert_eq!(termy_terminal_color_scheme(t), TERMY_COLOR_SCHEME_LIGHT);
+        assert_eq!(termy_terminal_set_color_scheme(t, 7), TERMY_ERR_INVALID);
+        assert_eq!(termy_terminal_color_scheme(null()), 0);
+        assert_eq!(
+            termy_terminal_set_cell_pixel_size(null_mut(), 1, 1),
+            TERMY_ERR_NULL
+        );
+        termy_terminal_free(t);
+    }
+}

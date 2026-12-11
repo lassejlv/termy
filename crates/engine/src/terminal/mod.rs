@@ -42,6 +42,7 @@ pub use pointer::PointerShape;
 pub use progress::{Progress, ProgressState};
 pub use shell::Command;
 pub use status::{BlockedKind, ProgramStatus, StatusRecord, StatusState};
+pub use window::ColorScheme;
 
 use crate::cell::{Cell, CellFlags};
 use crate::grid::Grid;
@@ -199,6 +200,8 @@ pub struct Terminal {
     status: ProgramStatus,
     /// OSC 9;4.
     progress: Progress,
+    /// The scheme the embedder set; `None` derives it from the background.
+    color_scheme: Option<ColorScheme>,
     /// OSC 22 stacks per screen, indexed by `alt_active`.
     pointer_shapes: [Vec<PointerShape>; 2],
     damage: Damage,
@@ -257,6 +260,7 @@ impl Terminal {
             status: ProgramStatus::default(),
             progress: Progress::default(),
             pointer_shapes: Default::default(),
+            color_scheme: None,
             damage: Damage::new(rows),
             display_offset: 0,
             double_rows: false,
@@ -313,11 +317,16 @@ impl Terminal {
         self.display_offset = self.display_offset.min(self.grid.history_len());
         self.cluster = Cluster::default();
         self.fit_cursor();
+        self.size_changed();
     }
 
-    /// The size of one cell in pixels, for XTWINOPS 14 and 16 replies.
+    /// The size of one cell in pixels, for XTWINOPS 14 and 16 replies, SGR-pixel mouse
+    /// reports and in-band size reports (mode 2048).
     pub fn set_cell_pixel_size(&mut self, width: u16, height: u16) {
-        self.cell_pixels = (width, height);
+        if self.cell_pixels != (width, height) {
+            self.cell_pixels = (width, height);
+            self.size_changed();
+        }
     }
 
     pub fn cols(&self) -> u16 {
@@ -426,6 +435,7 @@ impl Terminal {
         self.default_palette = palette.clone();
         self.palette = palette;
         self.damage.mark_all();
+        self.color_scheme_changed();
     }
 
     /// Drops the scrollback, as ED 3 does.

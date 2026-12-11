@@ -350,3 +350,16 @@ fn exit_drops_working_status_records() {
     });
     assert_eq!(ids, ["x"]);
 }
+
+#[test]
+fn resize_sends_the_in_band_size_report() {
+    let script = "stty raw -echo; printf '\\033[?2048h'; a=$(dd bs=1 count=15 2>/dev/null); printf ready; b=$(dd bs=1 count=16 2>/dev/null); stty sane; printf '%s' \"$b\" | od -An -c";
+    let (session, wakes) = sh(script, 80, 24);
+    wait_for(&session, &wakes, "ready");
+    session.resize(100, 30, 0, 0).unwrap();
+    let text = wait_for_exit(&session, &wakes);
+    assert!(
+        text.contains("4   8   ;   3   0   ;   1   0   0   ;   0   ;   0   t"),
+        "{text}"
+    );
+}

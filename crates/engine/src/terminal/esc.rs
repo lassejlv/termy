@@ -89,7 +89,8 @@ impl Terminal {
         }
     }
 
-    /// RIS: back to the initial state, keeping size, options and pending output.
+    /// RIS: back to the initial state, keeping size, options, the cell size and color
+    /// scheme the embedder set, and pending output.
     pub(super) fn full_reset(&mut self) {
         let opts = TerminalOptions {
             cols: self.cols(),
@@ -112,10 +113,13 @@ impl Terminal {
         let had_status = !self.status.is_empty();
         let had_progress = self.progress != Progress::default();
         let pointer = self.pointer_shape();
+        let (cell_pixels, color_scheme) = (self.cell_pixels, self.color_scheme);
         *self = Terminal::new(opts);
         self.output = output;
         self.events = events;
         self.title = title;
+        // What the embedder told the terminal about its window.
+        (self.cell_pixels, self.color_scheme) = (cell_pixels, color_scheme);
         if had_status {
             self.events.push(Event::ProgramStatus);
         }
