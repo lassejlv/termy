@@ -493,3 +493,31 @@ fn a_tab_dragged_past_the_end_clamps_and_escape_cancels() {
         "Escape stayed with the drag"
     );
 }
+
+#[test]
+fn the_font_size_chords_zoom_the_focused_pane_only() {
+    let mut rt = runtime("");
+    press(&mut rt, Key::Command('o'), ctrl_shift());
+    let [left, right] = [0, 1].map(|i| rt.state.tab().panes[i].id);
+    let cols = |rt: &Runtime<Term>, id| rt.state.tab().pane(id).unwrap().size.0;
+    let (l0, r0) = (cols(&rt, left), cols(&rt, right));
+    assert_eq!(rt.state.tab().focus, right);
+    press(&mut rt, Key::Command('='), ctrl());
+    press(&mut rt, Key::Command('='), ctrl());
+    assert!(cols(&rt, right) < r0, "the focused pane's grid shrinks");
+    assert_eq!(cols(&rt, left), l0, "the other pane keeps its cells");
+    let pane = |rt: &Runtime<Term>, id| rt.state.tab().pane(id).unwrap().metrics.cell_w;
+    assert!(pane(&rt, right) > pane(&rt, left));
+    assert_eq!(rt.state.font_size(), rt.state.config.font.size + 2.0);
+    let size = on(&mut rt, right, |t| (t.cols(), t.rows()));
+    assert_eq!(size, rt.state.tab().pane(right).unwrap().size, "its pty follows");
+
+    let mut config = rt.state.config.clone();
+    config.font.size += 4.0;
+    rt.update(move |s, tx| s.apply_config(config, tx.scale()));
+    rt.frame(FRAME);
+    let configured = rt.state.config.font.size;
+    assert_eq!(rt.state.font_size(), configured + 2.0, "the zoom is kept over the new size");
+    press(&mut rt, Key::Command('t'), ctrl_shift());
+    assert_eq!(rt.state.font_size(), configured, "a new tab starts at the configured size");
+}

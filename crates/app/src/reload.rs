@@ -95,9 +95,6 @@ impl Term {
             || new.window.opacity != old.window.opacity;
         let cursor = (new.cursor != old.cursor).then_some(new.cursor);
         let cells = new.font != old.font || new.window.padding != old.window.padding;
-        if new.font.size != old.font.size {
-            self.font_size = new.font.size;
-        }
         let separators =
             (new.selection != old.selection).then(|| new.selection.word_separators.clone());
         let clipboard = (new.clipboard != old.clipboard).then_some(new.clipboard);

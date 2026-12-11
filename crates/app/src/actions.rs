@@ -22,8 +22,8 @@ impl Term {
             Action::Copy => self.copy(tx),
             Action::Paste => tx.request_paste(),
             Action::NewWindow => self.new_window(),
-            Action::FontSizeUp => self.set_font_size(self.font_size + 1.0, tx),
-            Action::FontSizeDown => self.set_font_size(self.font_size - 1.0, tx),
+            Action::FontSizeUp => self.set_font_size(self.font_size() + 1.0, tx),
+            Action::FontSizeDown => self.set_font_size(self.font_size() - 1.0, tx),
             Action::FontSizeReset => self.set_font_size(self.config.font.size, tx),
             Action::ScrollPageUp => self.page(1),
             Action::ScrollPageDown => self.page(-1),
@@ -146,23 +146,43 @@ impl Term {
         }
     }
 
-    /// Draws the grid at `size` points: the window keeps its size, the grid gains or loses
-    /// columns and rows, and the terminal reflows.
-    pub fn set_font_size(&mut self, size: f32, tx: &Tx) {
-        let size = size.clamp(*FONT_SIZES.start(), *FONT_SIZES.end());
-        if size == self.font_size {
-            return;
-        }
-        self.font_size = size;
-        self.remeasure(tx.scale());
+    /// The focused pane's font size in points.
+    pub fn font_size(&self) -> f32 {
+        self.config.font.size + self.pane().zoom
     }
 
-    /// Measures the cells again (a new font or padding) and fits every grid on screen to them;
-    /// panes in other tabs fit theirs when their tab shows.
+    /// Draws the focused pane's grid at `size` points: its pane keeps its place, its grid gains
+    /// or loses columns and rows and its terminal reflows. Other panes keep theirs.
+    pub fn set_font_size(&mut self, size: f32, tx: &Tx) {
+        let size = size.clamp(*FONT_SIZES.start(), *FONT_SIZES.end());
+        if size == self.font_size() {
+            return;
+        }
+        let metrics = Metrics::measure_at(&self.config, size, tx.scale());
+        let zoom = size - self.config.font.size;
+        let pane = self.pane_mut();
+        pane.zoom = zoom;
+        pane.metrics = metrics;
+        pane.screen = Screen::default();
+        self.lay_out();
+        self.refresh_visible(true);
+    }
+
+    /// Measures the cells again (a new font, size or padding, or another scale) and fits every
+    /// grid on screen to them: the window's cells, and each zoomed pane's at its own size.
+    /// Panes in other tabs fit theirs when their tab shows.
     pub fn remeasure(&mut self, scale: f32) {
-        self.metrics = Metrics::measure_at(&self.config, self.font_size, scale);
+        self.metrics = Metrics::measure(&self.config, scale);
         self.scale = scale;
+        let (config, metrics) = (&self.config, self.metrics);
         for pane in self.tabs.iter_mut().flat_map(|t| &mut t.panes) {
+            pane.metrics = if pane.zoom == 0.0 {
+                metrics
+            } else {
+                let size =
+                    (config.font.size + pane.zoom).clamp(*FONT_SIZES.start(), *FONT_SIZES.end());
+                Metrics::measure_at(config, size, scale)
+            };
             pane.screen = Screen::default();
         }
         self.lay_out();

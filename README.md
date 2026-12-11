@@ -73,7 +73,7 @@ From source: `cargo build --profile dist -p termy` gives the same binary as the 
 | `copy` the selection | ⌘C | Ctrl+Shift+C |
 | `paste` | ⌘V | Ctrl+Shift+V, Shift+Insert (and middle click: the primary selection) |
 | `new_window` in the shell's directory (OSC 7) | ⌘N | Ctrl+Shift+N |
-| `font_size_up` / `font_size_down` / `font_size_reset` (the grid reflows; the window keeps its size) | ⌘= / ⌘- / ⌘0 | Ctrl+= / Ctrl+- / Ctrl+0 |
+| `font_size_up` / `font_size_down` / `font_size_reset` of the focused pane (its grid reflows; the window and the other panes keep theirs; a configured size change keeps the zoom) | ⌘= / ⌘- / ⌘0 | Ctrl+= / Ctrl+- / Ctrl+0 |
 | `search` the scrollback | ⌘F | Ctrl+Shift+F |
 | `scroll_page_up` / `scroll_page_down` | Shift+PageUp / PageDown | same |
 | `scroll_to_top` / `scroll_to_bottom` | ⌘Home / ⌘End | Ctrl+Shift+Home / End |

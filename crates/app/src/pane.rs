@@ -21,6 +21,11 @@ pub struct Pane {
     pub screen: Screen,
     /// Columns and rows of the grid.
     pub size: (u16, u16),
+    /// The pane's cells: the window's, or its own at a zoomed font size.
+    pub metrics: Metrics,
+    /// Points the pane's font is zoomed by from the configured size (the font size actions);
+    /// a config change of the size keeps the difference.
+    pub zoom: f32,
     /// Where the pane sits in the window, in points, at the last layout.
     pub rect: Rect,
     /// The terminal's input modes at the last refresh.
@@ -53,12 +58,14 @@ pub struct Pane {
 }
 
 impl Pane {
-    pub fn new(id: PaneId, cwd: Option<PathBuf>) -> Pane {
+    pub fn new(id: PaneId, cwd: Option<PathBuf>, metrics: &Metrics) -> Pane {
         Pane {
             id,
             backend: Backend::Pending,
             screen: Screen::default(),
             size: (80, 24),
+            metrics: *metrics,
+            zoom: 0.0,
             rect: [0.0; 4],
             modes: InputModes::default(),
             hover: None,

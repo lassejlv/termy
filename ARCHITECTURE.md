@@ -495,7 +495,7 @@ Rune desktop app: windows of one terminal surface each. Core `rune` with hand-bu
 | --- | --- |
 | `app` | `Term` (the window's state: config, metrics, tabs), `AppSpec`/`App` wiring with the titlebar, `poll` (wake → the panes on screen), mode 2026 hold, cursor and text blink, events from every pane, focus, IME, paste, copy, the close request |
 | `tabs` | `Tab` (panes, split tree, focus, zoom); opening, switching, moving and closing tabs; splitting, focusing, resizing, zooming and closing panes; the close confirmation; laying the current tab out |
-| `pane` | `Pane`: one terminal (backend, screen, size, rectangle, modes, hover, cwd, title, search, pointer); refresh, regrid, the running foreground program |
+| `pane` | `Pane`: one terminal (backend, screen, size, rectangle, its own cell metrics and font zoom, modes, hover, cwd, title, search, pointer); refresh, regrid, the running foreground program |
 | `layout` | the split tree: pane and divider rectangles, the neighbour on a side, resizing, equalizing, adding and removing panes (pure geometry) |
 | `chrome` | the band across the top: titlebar on macOS (traffic lights), caption buttons on Windows and frameless Linux, a plain tab bar under a server frame (pure geometry) |
 | `actions` | what `[keybindings]` actions do: font size, new window, page/top/bottom/prompt scrolling, last output selection, clear scrollback |

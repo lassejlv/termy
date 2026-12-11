@@ -16,6 +16,7 @@ use crate::caret::Caret;
 use crate::chrome::{self, Frame};
 use crate::colors::color;
 use crate::layout::{Axis, DIVIDER, Divider, clamp_ratio};
+use crate::metrics::Metrics;
 use crate::mouse;
 use crate::pane::Pane;
 use crate::reload::Notice;
@@ -149,7 +150,7 @@ fn option_as_alt(keys: OptionKeys) -> OptionAsAlt {
 /// it, the cursor and what an input method composes when it has the keyboard, and a veil of
 /// the background when it hasn't (with other panes on screen).
 fn pane_view(s: &Term, p: &Pane, focused: bool, many: bool, alpha: f32) -> El {
-    let m = &s.metrics;
+    let m = &p.metrics;
     let id = p.id;
     let [x, y, w, h] = p.rect;
     let (cols, rows) = (p.size.0, p.screen.rows().len() as u16);
@@ -202,16 +203,16 @@ fn pane_view(s: &Term, p: &Pane, focused: bool, many: bool, alpha: f32) -> El {
     }
     pane = pane.child(screen);
     for d in p.screen.doubles() {
-        pane = pane.child(double_row(s, cols, d));
+        pane = pane.child(double_row(m, cols, d));
     }
     if let Some(c) = &p.screen.caret
         && (!focused || s.blink_on || !s.focused)
     {
-        pane = pane.child(caret(s, c, focused && s.focused));
+        pane = pane.child(caret(m, c, focused && s.focused));
     }
     if focused {
         let [cx, cy] = match &p.screen.caret {
-            Some(c) => cell_origin(s, c),
+            Some(c) => cell_origin(m, c),
             None => {
                 let (col, row) = p.screen.input;
                 [
@@ -283,8 +284,7 @@ fn divider(s: &Term, d: &Divider) -> El {
         .child(el().absolute(x - gx, y - gy).size(w, h).fill(line))
 }
 
-fn cell_origin(s: &Term, c: &Caret) -> [f32; 2] {
-    let m = &s.metrics;
+fn cell_origin(m: &Metrics, c: &Caret) -> [f32; 2] {
     let k = if c.double { 2.0 } else { 1.0 };
     [
         m.pad[0] + f32::from(c.col) * m.cell_w * k,
@@ -294,9 +294,8 @@ fn cell_origin(s: &Term, c: &Caret) -> [f32; 2] {
 
 /// The cursor: a filled block with the glyph under it in the cell's background colour, a hollow
 /// block where the keyboard isn't, or a bar or underline.
-fn caret(s: &Term, c: &Caret, keyboard: bool) -> El {
-    let m = &s.metrics;
-    let [x, y] = cell_origin(s, c);
+fn caret(m: &Metrics, c: &Caret, keyboard: bool) -> El {
+    let [x, y] = cell_origin(m, c);
     let w = m.cell_w * if c.wide { 2.0 } else { 1.0 } * if c.double { 2.0 } else { 1.0 };
     let ink = color(c.color);
     let thin = (m.cell_w / 8.0).round().max(1.0);
@@ -328,14 +327,14 @@ fn composing(s: &Term, p: &Pane, [x, y]: [f32; 2], preedit: &str) -> El {
     let fg = color(s.theme().foreground);
     el().key("preedit")
         .absolute(x, y)
-        .h(s.metrics.cell_h)
+        .h(p.metrics.cell_h)
         .fill(color(p.screen.window_bg))
         .child(
             rich(
                 preedit,
                 vec![Span::new(0, preedit.len()).color(fg).underline(fg)],
             )
-            .font(s.metrics.style),
+            .font(p.metrics.style),
         )
 }
 
@@ -487,8 +486,7 @@ fn confirm_box(s: &Term) -> El {
 /// A double-width or double-height row over the blank row the grid leaves for it: the row's
 /// grid scaled 2x across (and for DECDHL 2x down, showing its top or bottom half), clipped to
 /// the row.
-fn double_row(s: &Term, cols: u16, d: &Double) -> El {
-    let m = &s.metrics;
+fn double_row(m: &Metrics, cols: u16, d: &Double) -> El {
     let w = f32::from(cols) * m.cell_w;
     let (sy, dy) = match d.size {
         LineSize::DoubleHeightTop => (2.0, 0.0),

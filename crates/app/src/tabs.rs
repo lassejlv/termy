@@ -133,7 +133,7 @@ impl Term {
         let cwd = self.tab().focused().cwd.clone();
         let id = self.next_pane_id();
         let at = self.active + 1;
-        let mut pane = Pane::new(id, cwd);
+        let mut pane = Pane::new(id, cwd, &self.metrics);
         pane.command = command;
         self.tabs.insert(at, Tab::new(pane));
         self.select_tab(at);
@@ -239,10 +239,11 @@ impl Term {
         let cwd = self.tab().focused().cwd.clone();
         let at = self.tab().focus;
         let id = self.next_pane_id();
+        let metrics = self.metrics;
         let tab = self.tab_mut();
         tab.zoomed = false;
         tab.root.split(at, id, axis);
-        tab.panes.push(Pane::new(id, cwd));
+        tab.panes.push(Pane::new(id, cwd, &metrics));
         self.set_focus(id);
         self.lay_out();
         self.start(id);
@@ -275,8 +276,8 @@ impl Term {
     /// Moves the focused pane's nearest divider on `side`'s axis towards `side`.
     pub fn resize_pane(&mut self, side: Side) {
         let cell = match side {
-            Side::Left | Side::Right => self.metrics.cell_w,
-            Side::Up | Side::Down => self.metrics.cell_h,
+            Side::Left | Side::Right => self.pane().metrics.cell_w,
+            Side::Up | Side::Down => self.pane().metrics.cell_h,
         };
         let (area, focus) = (self.area, self.tab().focus);
         if self
@@ -436,7 +437,7 @@ impl Term {
     /// Lays the current tab's panes out in the panes' area and fits each grid to its pane.
     /// Returns whether a grid changed size.
     pub fn lay_out(&mut self) -> bool {
-        let (area, scale, metrics) = (self.area, self.scale, self.metrics);
+        let (area, scale) = (self.area, self.scale);
         if area[2] <= 0.0 || area[3] <= 0.0 {
             return false;
         }
@@ -452,6 +453,7 @@ impl Term {
         for (id, rect) in rects {
             if let Some(pane) = tab.pane_mut(id) {
                 pane.rect = rect;
+                let metrics = pane.metrics;
                 changed |= pane.regrid(&metrics, scale);
             }
         }

@@ -39,7 +39,6 @@ pub struct Term {
     pub config: Config,
     pub metrics: Metrics,
     /// The font size in use: the configured one, changed by the font size actions.
-    pub font_size: f32,
     /// The system appearance as the view last saw it; picks the light theme when there is one.
     pub dark: bool,
     /// A config reload's problem, shown until it is fixed or times out.
@@ -201,7 +200,6 @@ pub fn spec(metrics: &Metrics) -> AppSpec<Term> {
 impl Term {
     pub fn new(config: Config, metrics: &Metrics) -> Term {
         Term {
-            font_size: config.font.size,
             config,
             metrics: *metrics,
             dark: true,
@@ -209,7 +207,7 @@ impl Term {
             trace: None,
             watch: None,
             handle: None,
-            tabs: vec![Tab::new(Pane::new(1, None))],
+            tabs: vec![Tab::new(Pane::new(1, None, metrics))],
             active: 0,
             focused: true,
             blink_on: true,
@@ -339,14 +337,8 @@ impl Term {
         } else {
             1.0
         };
-        pane.refresh(
-            &self.metrics,
-            theme,
-            self.text_blink_off,
-            cell_alpha,
-            view,
-            full,
-        )
+        let metrics = pane.metrics;
+        pane.refresh(&metrics, theme, self.text_blink_off, cell_alpha, view, full)
     }
 
     /// Encodes with `f`, under the terminal's current input modes, into the scratch buffer and
@@ -648,7 +640,7 @@ impl Term {
         displays: &[rune::Display],
         tx: &mut Tx,
     ) {
-        let (w, h) = self.metrics.window_size(cols, rows);
+        let (w, h) = self.pane().metrics.window_size(cols, rows);
         let h = h + self.area_top;
         let fits = displays.iter().any(|d| {
             let scale = d.scale.max(1.0) as f32;

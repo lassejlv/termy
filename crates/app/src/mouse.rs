@@ -54,7 +54,7 @@ impl Term {
     /// (every cell of such a row is two columns wide).
     fn cell_at(&mut self, x: f32, y: f32) -> (u16, u16) {
         let (cols, rows) = self.pane().size;
-        let (col, row) = self.metrics.cell_at(x, y, cols, rows);
+        let (col, row) = self.pane().metrics.cell_at(x, y, cols, rows);
         let double = self.pane_mut().backend.with_terminal(|t| {
             t.try_viewport_row(row)
                 .is_some_and(|r| r.line_size() != LineSize::Single)
@@ -78,7 +78,7 @@ impl Term {
     /// Lines to scroll a selection dragged to `y`: positive above the grid (back in history),
     /// negative below it, more the further out; 0 inside or when there is nowhere to go.
     fn autoscroll(&mut self, y: f32) -> isize {
-        let m = self.metrics;
+        let m = self.pane().metrics;
         let (top, bottom) = (
             m.pad[1],
             m.pad[1] + f32::from(self.pane().size.1) * m.cell_h,
@@ -117,6 +117,7 @@ impl Term {
             return false;
         }
         let (col, row) = self.cell_at(x, y);
+        let pad = self.pane().metrics.pad;
         let px = |v: f32, pad: f32| ((v - pad) * self.scale).floor() as i32;
         let ev = MouseEvent {
             action,
@@ -124,7 +125,7 @@ impl Term {
             col,
             row,
             mods,
-            pixel: Some((px(x, self.metrics.pad[0]), px(y, self.metrics.pad[1]))),
+            pixel: Some((px(x, pad[0]), px(y, pad[1]))),
         };
         let mut tracker = self.pane().pointer.tracker;
         let mut sent = false;
@@ -304,10 +305,10 @@ pub fn on_wheel(s: &mut Term, ev: WheelEvent, tx: &mut Tx) -> bool {
     let lines = match ev.ticks {
         Some(ticks) if reporting => ticks,
         Some(ticks) => ticks * s.config.mouse.scroll_multiplier,
-        None => ev.unrouted_dy.unwrap_or(ev.dy) / s.metrics.cell_h,
+        None => ev.unrouted_dy.unwrap_or(ev.dy) / s.pane().metrics.cell_h,
     };
     let columns = if reporting {
-        ev.dx / s.metrics.cell_w
+        ev.dx / s.pane().metrics.cell_w
     } else {
         0.0
     };

@@ -22,7 +22,7 @@ fn font_size_chords_change_the_grid_and_keep_the_window() {
     let (cols, rows) = rt.state.pane().size;
     let window = rt.state.area;
     press(&mut rt, Key::Command('='), ctrl());
-    assert_eq!(rt.state.font_size, 15.0);
+    assert_eq!(rt.state.font_size(), 15.0);
     let (wider, taller) = rt.state.pane().size;
     assert!(wider < cols && taller <= rows, "{:?}", rt.state.pane().size);
     assert_eq!(
@@ -31,14 +31,14 @@ fn font_size_chords_change_the_grid_and_keep_the_window() {
     );
     // Ctrl+Shift+= types `+`, which `ctrl+plus` binds.
     press(&mut rt, Key::Command('+'), ctrl_shift());
-    assert_eq!(rt.state.font_size, 16.0);
+    assert_eq!(rt.state.font_size(), 16.0);
     for _ in 0..3 {
         press(&mut rt, Key::Command('-'), ctrl());
     }
-    assert_eq!(rt.state.font_size, 13.0);
+    assert_eq!(rt.state.font_size(), 13.0);
     assert!(rt.state.pane().size.0 > cols);
     press(&mut rt, Key::Command('0'), ctrl());
-    assert_eq!(rt.state.font_size, 14.0);
+    assert_eq!(rt.state.font_size(), 14.0);
     assert_eq!(rt.state.pane().size, (cols, rows));
     assert_eq!(rt.state.area, window, "the window keeps its size");
     assert!(
@@ -57,7 +57,7 @@ fn an_unbound_chord_reaches_the_shell_and_a_rebound_one_runs_its_action() {
     config.font.size = rt.state.config.font.size;
     rt.state.apply_config(config, 2.0);
     press(&mut rt, Key::Command('='), ctrl());
-    assert_eq!(rt.state.font_size, 14.0);
+    assert_eq!(rt.state.font_size(), 14.0);
     assert!(
         !sent(&mut rt).is_empty(),
         "the chord is the application's again"
@@ -112,7 +112,7 @@ fn a_new_config_applies_its_theme_font_cursor_and_padding_live() {
     rt.frame(FRAME);
     assert_eq!(background(&mut rt), nord.background);
     assert_eq!(rt.state.pane().screen.window_bg, nord.background);
-    assert_eq!(rt.state.font_size, 20.0);
+    assert_eq!(rt.state.font_size(), 20.0);
     assert!(rt.state.pane().size.0 < cols);
     assert_eq!(rt.state.metrics.pad, [30.0, 30.0]);
     assert_eq!(

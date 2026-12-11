@@ -80,7 +80,9 @@ mod tests {
     use super::*;
 
     fn pane(title: &str, running: Option<bool>) -> Pane {
-        let mut pane = Pane::new(1, Some("/srv/www".into()));
+        let config = termy_engine::Config::default();
+        let metrics = crate::metrics::Metrics::measure(&config, 1.0);
+        let mut pane = Pane::new(1, Some("/srv/www".into()), &metrics);
         pane.title = title.to_owned();
         pane.command_running = running;
         pane
