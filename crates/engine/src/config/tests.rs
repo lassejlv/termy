@@ -32,7 +32,8 @@ padding = { x = 4, y = 0 }
 opacity = 0.9
 translucent = false
 tab_bar = "always"
-inactive_pane_dim = 0.3
+pane_focus_effect = "cinematic"
+pane_focus_strength = 1.2
 
 [cursor]
 style = "bar"
@@ -81,7 +82,8 @@ palette = [
             opacity: 0.9,
             translucent: false,
             tab_bar: TabBar::Always,
-            inactive_pane_dim: 0.3,
+            pane_focus_effect: PaneFocusEffect::Cinematic,
+            pane_focus_strength: 1.2,
             ..Config::default().window
         }
     );

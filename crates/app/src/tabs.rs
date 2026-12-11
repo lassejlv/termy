@@ -258,10 +258,11 @@ impl Term {
         self.report_focus(false);
         self.tab_mut().focus = id;
         self.report_focus(true);
-        if self.tab().zoomed() {
+        let zoomed = self.tab().zoomed();
+        if zoomed {
             self.lay_out();
-            self.refresh_visible(true);
         }
+        self.refresh_visible(zoomed);
     }
 
     /// Focuses the pane next to the focused one on `side`.

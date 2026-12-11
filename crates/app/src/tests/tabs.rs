@@ -9,7 +9,8 @@ use super::*;
 use crate::chrome::BAND;
 use crate::layout::PaneId;
 use crate::tabs::{Closing, Confirm};
-use termy_engine::config::TabCloseVisibility;
+use std::rc::Rc;
+use termy_engine::config::{PaneFocusEffect, TabCloseVisibility};
 
 fn ctrl_shift() -> Mods {
     Mods {
@@ -532,4 +533,25 @@ fn the_font_size_chords_zoom_the_focused_pane_only() {
         configured,
         "a new tab starts at the configured size"
     );
+}
+
+#[test]
+fn moving_the_keyboard_rebuilds_only_the_panes_whose_look_changes() {
+    let first_row =
+        |rt: &Runtime<Term>, id| rt.state.tab().pane(id).unwrap().screen.rows()[0].clone();
+    for effect in [PaneFocusEffect::SoftSpotlight, PaneFocusEffect::Off] {
+        let mut rt = runtime_with("", move |s| s.config.window.pane_focus_effect = effect);
+        press(&mut rt, Key::Command('o'), ctrl_shift());
+        let [left, right] = [0, 1].map(|i| rt.state.tab().panes[i].id);
+        let before = [left, right].map(|id| first_row(&rt, id));
+        press(&mut rt, Key::Left, ctrl_alt());
+        assert_eq!(rt.state.tab().focus, left);
+        let after = [left, right].map(|id| first_row(&rt, id));
+        let rebuilt = (0..2).all(|i| !Rc::ptr_eq(&before[i], &after[i]));
+        let kept = (0..2).all(|i| Rc::ptr_eq(&before[i], &after[i]));
+        match effect {
+            PaneFocusEffect::Off => assert!(kept, "no effect, nothing to rebuild"),
+            _ => assert!(rebuilt, "both panes step forward or back"),
+        }
+    }
 }

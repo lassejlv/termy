@@ -33,7 +33,7 @@ opacity = 0.85
 blur = true
 tab_bar = "always"
 padding = { x = 20, y = 6 }
-inactive_pane_dim = 0
+pane_focus_effect = "off"
 
 [cursor]
 style = "bar"

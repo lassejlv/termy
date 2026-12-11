@@ -246,16 +246,6 @@ fn pane_view(s: &Term, p: &Pane, focused: bool, many: bool, alpha: f32) -> El {
     if let Some(bar) = crate::scrollbar::scrollbar(s, p) {
         pane = pane.child(bar);
     }
-    let dim = s.config.window.inactive_pane_dim.clamp(0.0, 1.0);
-    if many && !focused && dim > 0.0 {
-        pane = pane.child(
-            el().key("veil")
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .fill(color(p.screen.window_bg).alpha(dim)),
-        );
-    }
     pane
 }
 

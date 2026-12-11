@@ -13,6 +13,7 @@ use termy_engine::{Hyperlink, LineSize, Point, Rgb, Selection, Terminal};
 
 use crate::caret::{Caret, caret, input_cell};
 use crate::colors;
+use crate::focus::Fade;
 use crate::metrics::Metrics;
 use crate::search::Found;
 use row::{Builder, fingerprint, mix};
@@ -34,6 +35,8 @@ pub struct Look<'a> {
     pub search: Option<Found<'a>>,
     /// The alpha of cells' own backgrounds: `[window] opacity` under `opacity_cells`, else 1.
     pub cell_alpha: f32,
+    /// How the pane steps back while another pane has the keyboard (`pane_focus_effect`).
+    pub fade: Option<Fade>,
 }
 
 impl Look<'_> {
@@ -96,6 +99,8 @@ pub struct Screen {
     top: u64,
     /// The selection the rows were built with.
     selection: Option<Selection>,
+    /// The fade the rows were built with.
+    fade: Option<Fade>,
     pub window_bg: Rgb,
     pub reverse: bool,
     pub caret: Option<Caret>,
@@ -148,7 +153,8 @@ impl Screen {
             || usize::from(rows) != self.rows.len()
             || window_bg != self.window_bg
             || reverse != self.reverse
-            || look.selection.copied() != self.selection;
+            || look.selection.copied() != self.selection
+            || look.fade != self.fade;
         let top = t.viewport_line(0);
         std::mem::swap(&mut self.rows, &mut self.prev);
         self.rows.clear();
@@ -181,6 +187,9 @@ impl Screen {
             }
             if let Some((a, b)) = look.link_columns(line, cols) {
                 key = mix(key, u64::from(a) << 16 | u64::from(b) | 1 << 48);
+            }
+            if let Some(f) = &look.fade {
+                key = mix(key, f.key());
             }
             for &(a, b, current) in &self.hits {
                 key = mix(
@@ -258,6 +267,7 @@ impl Screen {
         self.cols = cols;
         self.top = top;
         self.selection = look.selection.copied();
+        self.fade = look.fade;
         self.window_bg = window_bg;
         self.reverse = reverse;
         let caret = caret(t).map(|c| bidi::place(t, c));

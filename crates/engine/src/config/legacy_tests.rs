@@ -1,7 +1,7 @@
 use super::*;
 use crate::config::{
-    Config, OptionAsAlt, TabBar, TabBarPosition, TabTitleSource, TabWidthMode, TermProgram, Theme,
-    WindowsShell, WorkingDirFallback,
+    Config, OptionAsAlt, PaneFocusEffect, TabBar, TabBarPosition, TabTitleSource, TabWidthMode,
+    TermProgram, Theme, WindowsShell, WorkingDirFallback,
 };
 use crate::{ClipboardRead, CursorShape};
 
@@ -53,7 +53,7 @@ fn a_customised_config_migrates_to_the_golden_file() {
     assert_eq!((c.cursor.shape, c.cursor.blink), (CursorShape::Bar, false));
     assert_eq!((c.window.opacity, c.window.blur), (0.85, true));
     assert_eq!((c.window.padding.x, c.window.padding.y), (20, 6));
-    assert_eq!(c.window.inactive_pane_dim, 0.0);
+    assert_eq!(c.window.pane_focus_effect, PaneFocusEffect::Off);
     assert_eq!(c.window.tab_bar, TabBar::Always);
     assert_eq!(c.keyboard.option_as_alt, OptionAsAlt::Both);
     assert_eq!(c.tabs.tab_bar_position, TabBarPosition::Right);

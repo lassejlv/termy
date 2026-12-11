@@ -17,8 +17,8 @@ use crate::{CursorShape, Palette, Rgb, TerminalOptions};
 pub use keybindings::{ACTIONS, Action, Chord, ChordKey, ChordMods, Keybindings, Side};
 pub use sections::{
     FileOpener, GeneralConfig, LinksConfig, MouseConfig, NOT_SUPPORTED, OpenModifier,
-    ScrollbarStyle, ScrollbarVisibility, TabBarPosition, TabCloseVisibility, TabStyle,
-    TabTitleMode, TabTitleSource, TabWidthMode, TabsConfig, TermProgram, WindowsShell,
+    PaneFocusEffect, ScrollbarStyle, ScrollbarVisibility, TabBarPosition, TabCloseVisibility,
+    TabStyle, TabTitleMode, TabTitleSource, TabWidthMode, TabsConfig, TermProgram, WindowsShell,
     WorkingDirFallback,
 };
 pub use themes::{THEMES, theme_names};
@@ -74,8 +74,10 @@ pub struct WindowConfig {
     /// (`blur` asks for the same). Off by default: the window is opaque unless configured.
     pub translucent: bool,
     pub tab_bar: TabBar,
-    /// How much the window background veils panes without focus: 0 (not at all) – 1 (hidden).
-    pub inactive_pane_dim: f32,
+    /// How the panes without focus step back from the focused one (Termy's previous four
+    /// styles), and how strongly: 0 – 2.
+    pub pane_focus_effect: PaneFocusEffect,
+    pub pane_focus_strength: f32,
     /// The first window's size in logical pixels, before a size was remembered.
     pub width: f32,
     pub height: f32,
@@ -265,7 +267,8 @@ impl Default for Config {
                 opacity: 1.0,
                 translucent: false,
                 tab_bar: TabBar::Auto,
-                inactive_pane_dim: 0.15,
+                pane_focus_effect: PaneFocusEffect::SoftSpotlight,
+                pane_focus_strength: 0.6,
                 width: 1280.0,
                 height: 820.0,
                 opacity_cells: false,

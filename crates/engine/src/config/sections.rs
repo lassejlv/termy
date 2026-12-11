@@ -173,6 +173,18 @@ config_enum! {
 }
 
 config_enum! {
+    /// How the panes without focus step back: their text fades towards the background, their
+    /// own backgrounds a little, and with `cinematic` their colour drains; the focused pane gets
+    /// a faint ring.
+    PaneFocusEffect {
+        Off = ["off", "none"],
+        SoftSpotlight = ["soft_spotlight", "softspotlight", "soft-spotlight", "spotlight"],
+        Cinematic = ["cinematic"],
+        Minimal = ["minimal"],
+    } default SoftSpotlight
+}
+
+config_enum! {
     ScrollbarVisibility {
         Off = ["off"],
         Always = ["always"],

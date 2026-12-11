@@ -332,17 +332,18 @@ impl Term {
             _ => &self.config.theme,
         };
         let tab = &mut self.tabs[self.active];
+        let window = &self.config.window;
+        let stepped_back = id != tab.focus && tab.visible().count() > 1;
+        let fade = crate::focus::fade(window).filter(|_| stepped_back);
         let Some(pane) = tab.panes.iter_mut().find(|p| p.id == id) else {
             return false;
         };
-        let window = &self.config.window;
         let cell_alpha = if window.opacity_cells {
             window.opacity.clamp(0.0, 1.0)
         } else {
             1.0
         };
-        let metrics = pane.metrics;
-        pane.refresh(&metrics, theme, self.text_blink_off, cell_alpha, view, full)
+        pane.refresh(theme, self.text_blink_off, cell_alpha, fade, view, full)
     }
 
     /// Encodes with `f`, under the terminal's current input modes, into the scratch buffer and

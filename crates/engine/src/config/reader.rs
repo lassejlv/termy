@@ -4,7 +4,7 @@
 use super::toml::{Item, Table, Value};
 use super::{
     ACTIONS, Action, Chord, Config, ConfigWarning, FileOpener, MAX_IMAGE_MEMORY_MIB,
-    MAX_SCROLLBACK, NOT_SUPPORTED, OpenModifier, OptionAsAlt, Pos, ScrollbarStyle,
+    MAX_SCROLLBACK, NOT_SUPPORTED, OpenModifier, OptionAsAlt, PaneFocusEffect, Pos, ScrollbarStyle,
     ScrollbarVisibility, TabBar, TabBarPosition, TabCloseVisibility, TabStyle, TabTitleMode,
     TabTitleSource, TabWidthMode, TermProgram, Theme, WindowsShell, WorkingDirFallback,
     parse_color,
@@ -156,9 +156,14 @@ impl Reader {
                 });
                 set(&mut self.config.window.tab_bar, bar, &mut self.warnings)
             }
-            "inactive_pane_dim" => set(
-                &mut self.config.window.inactive_pane_dim,
-                float(path, v, 0.0, 1.0),
+            "pane_focus_effect" => set(
+                &mut self.config.window.pane_focus_effect,
+                choice(path, v, PaneFocusEffect::NAMES),
+                &mut self.warnings,
+            ),
+            "pane_focus_strength" => set(
+                &mut self.config.window.pane_focus_strength,
+                float(path, v, 0.0, 2.0),
                 &mut self.warnings,
             ),
             "width" | "height" => {

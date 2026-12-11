@@ -7,7 +7,7 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use super::themes;
+use super::{PaneFocusEffect, themes};
 
 /// `config.txt` where Termy's previous version kept it: `%APPDATA%\termy` on Windows, else
 /// `$XDG_CONFIG_HOME/termy` or `~/.config/termy`.
@@ -655,14 +655,25 @@ pub fn migrate(old: &str, source: &str) -> String {
         let (x, y) = (axis(padding.0, 12), axis(padding.1, 8));
         out.set("window", "padding", format!("{{ x = {x}, y = {y} }}"), true);
     }
-    if pane_focus != (None, None) {
-        let strength = pane_focus.1.unwrap_or(0.6).clamp(0.0, 2.0);
-        let dim = if pane_focus.0.as_deref() == Some("off") {
-            0.0
-        } else {
-            (strength * 0.25).min(1.0)
-        };
-        out.set("window", "inactive_pane_dim", format_number(dim), true);
+    if let Some(effect) = pane_focus
+        .0
+        .as_deref()
+        .and_then(|e| PaneFocusEffect::NAMES.iter().find(|(n, _)| *n == e))
+    {
+        out.set(
+            "window",
+            "pane_focus_effect",
+            format!("\"{}\"", effect.1.name()),
+            true,
+        );
+    }
+    if let Some(strength) = pane_focus.1 {
+        out.set(
+            "window",
+            "pane_focus_strength",
+            format_number(strength.clamp(0.0, 2.0)),
+            true,
+        );
     }
     write_keybindings(&mut out, &keybinds);
     write_tasks(&mut out, tasks);

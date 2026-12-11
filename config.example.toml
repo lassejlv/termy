@@ -34,7 +34,8 @@ opacity = 1.0                  # the background's alpha, 0 (transparent) to 1 (o
 translucent = false            # blur the desktop behind the window (macOS, Windows 11, Wayland) under
                                # 30% of the background (50% on Wayland), or opacity when below 1
 tab_bar = "auto"               # "auto" (with two tabs or more), "always" or "never"
-inactive_pane_dim = 0.15       # how much the background veils panes without focus, 0 to 1
+pane_focus_effect = "soft_spotlight"  # panes without focus step back: "off", "soft_spotlight", "cinematic", "minimal"
+pane_focus_strength = 0.6             # how strongly, 0 to 2
 width = 1280                   # first window size in pixels, before a size was remembered
 height = 820
 opacity_cells = false          # opacity also applies to cells with their own background color

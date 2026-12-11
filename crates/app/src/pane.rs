@@ -8,6 +8,7 @@ use termy_engine::{Hyperlink, InputModes, PointerShape};
 
 use crate::app::View;
 use crate::backend::Backend;
+use crate::focus::Fade;
 use crate::images::Images;
 use crate::layout::{PaneId, Rect};
 use crate::metrics::Metrics;
@@ -95,13 +96,14 @@ impl Pane {
     /// anything drawn changed.
     pub fn refresh(
         &mut self,
-        metrics: &Metrics,
         theme: &Theme,
         blink_off: bool,
         cell_alpha: f32,
+        fade: Option<Fade>,
         view: View,
         full: bool,
     ) -> bool {
+        let metrics = self.metrics;
         let Pane {
             backend,
             screen,
@@ -131,7 +133,7 @@ impl Pane {
             }
             let selection = t.selection().copied();
             let mut look = Look {
-                metrics,
+                metrics: &metrics,
                 selection: selection.as_ref(),
                 selection_bg: t.palette().selection_background.unwrap_or(theme.selection),
                 selection_fg: t.palette().selection_foreground,
@@ -146,6 +148,7 @@ impl Pane {
                     fg: theme.background,
                 }),
                 cell_alpha,
+                fade,
             };
             let mut synced = screen.sync(t, &look, full);
             if synced.selection_hit {

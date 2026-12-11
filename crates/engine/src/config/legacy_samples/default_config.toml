@@ -44,7 +44,8 @@ scrollbar_visibility = "on_scroll"
 scrollbar_style = "neutral"
 progress_indicator = true
 padding = { x = 12, y = 8 }
-inactive_pane_dim = 0.15
+pane_focus_effect = "soft_spotlight"
+pane_focus_strength = 0.6
 
 [cursor]
 style = "block"
