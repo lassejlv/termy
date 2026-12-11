@@ -88,7 +88,8 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
                 StatusState::Error => Some(theme.palette[1]),
                 StatusState::Done => Some(theme.palette[2]),
                 _ => None,
-            });
+            })
+            .or_else(|| tab.attention.then_some(theme.palette[4]));
         let number = match i {
             _ if !s.tab_hints => None,
             0..8 => Some(i + 1),

@@ -1,18 +1,17 @@
 //! What programs say about their work. OSC 9;4 progress draws a bar along its tab and sets the
 //! window's taskbar progress (`[window] progress_indicator`); a report lapses after 15 s
 //! without another, as in Ghostty. OSC 7501 program status marks the tab (blocked, error,
-//! done), counts the programs that need the person on the taskbar or Dock badge, and, while
-//! the window is in the background, tells the person once per program and change, naming the
-//! tab: the text is the program's, so the tab is how they know where it came from.
+//! done) and counts the programs that need the person on the taskbar or Dock badge; nothing
+//! shows in the window. In the background a program that newly needs the person, or failed,
+//! makes the window ask for attention, at most every 10 s per pane.
 
 use std::time::Duration;
 
 use rune::{Taskbar, TaskbarProgress, Tx};
-use termy_engine::{BlockedKind, Progress, ProgressState, StatusState};
+use termy_engine::{Progress, ProgressState, StatusState};
 
 use crate::app::Term;
 use crate::layout::PaneId;
-use crate::reload::Notice;
 
 /// Seconds a progress report shows without another.
 const PROGRESS_LAPSE: f64 = 15.0;
@@ -77,18 +76,15 @@ impl Term {
         lapsed
     }
 
-    /// Pane `id`'s program status changed: its tab mark, the badge, and in the background a
-    /// notice and attention request for a program that newly needs the person.
+    /// Pane `id`'s program status changed: its tab's mark and the badge, and in the background
+    /// an attention request for a program that newly needs the person or failed.
     pub fn status_changed(&mut self, id: PaneId, now: f64) {
-        let tab = self.tabs.iter().position(|t| t.pane(id).is_some());
-        let place = self.where_pane(id);
         let focused = self.focused;
         let Some(pane) = self.any_pane(id) else {
             return;
         };
         let read = pane.backend.with_terminal(|t| {
-            let status = t.program_status();
-            let records = status.records();
+            let records = t.program_status().records();
             let summary = records
                 .iter()
                 .map(|r| r.state())
@@ -97,47 +93,18 @@ impl Term {
                 .iter()
                 .filter(|r| r.state() == StatusState::Blocked)
                 .count();
-            let urgent = records
-                .iter()
-                .filter(|r| matches!(r.state(), StatusState::Blocked | StatusState::Error))
-                .max_by_key(|r| urgency(r.state()))
-                .map(|r| {
-                    let app = status.app(r).unwrap_or("A program");
-                    let what = match (r.state(), r.kind()) {
-                        (StatusState::Error, _) => "stopped with an error",
-                        (_, Some(BlockedKind::Permission)) => "needs your permission",
-                        (_, Some(BlockedKind::Question)) => "has a question",
-                        (_, Some(BlockedKind::Auth)) => "needs you to sign in",
-                        _ => "needs you",
-                    };
-                    let detail = r.title().or(r.msg()).unwrap_or_default();
-                    (app.to_owned(), what, detail.to_owned())
-                });
-            (summary, blocked as u32, urgent)
+            (summary, blocked as u32)
         });
-        let Some((summary, blocked, urgent)) = read else {
+        let Some((summary, blocked)) = read else {
             return;
         };
         let was = pane.work.status;
         pane.work.status = summary;
         pane.work.blocked = blocked;
+        let urgent = matches!(summary, Some(StatusState::Blocked | StatusState::Error));
         let quiet = pane.work.notified.is_some_and(|at| now - at < NOTIFY_EVERY);
-        let tell = !focused && was != summary && !quiet && tab.is_some();
-        let notice = urgent.filter(|_| tell).map(|(app, what, detail)| {
+        if !focused && urgent && was != summary && !quiet {
             pane.work.notified = Some(now);
-            let mut text = format!("{place}: {app} {what}");
-            if !detail.is_empty() {
-                text.push_str(": ");
-                text.push_str(&detail);
-            }
-            text
-        });
-        if let Some(text) = notice {
-            self.notice = Some(Notice {
-                text: crate::notify::capitalize(&text),
-                since: now,
-                alert: true,
-            });
             if let Some(window) = &self.window {
                 window.flash(true);
             }

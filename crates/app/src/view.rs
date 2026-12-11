@@ -339,41 +339,52 @@ fn composing(s: &Term, p: &Pane, [x, y]: [f32; 2], preedit: &str) -> El {
         )
 }
 
-/// A notice along the bottom of the window over the panes: one line in the theme's colors
-/// with a red edge for a config problem (blue for a notification), cut to the window's width.
-/// A click activates the desktop notification (OSC 99) it shows.
+/// A notice at the bottom of the window over the panes, for a problem with the config file
+/// (with a red dot) or what a setting asked to hear ("Copied"): one line on the theme's raised
+/// surface with a soft shadow and no border, cut to the window's width. Programs' notifications
+/// never show here; they mark their tab.
 fn notice_box(s: &Term, notice: &Notice) -> El {
     let m = &s.metrics;
     let theme = s.theme();
+    let style = TextStyle {
+        size: 13.0,
+        line_height: 18.0,
+        ..m.ui
+    };
+    let mut line = row().key("notice").gap(8.0).center_y().min_w(0.0);
+    if notice.alert {
+        line = line.child(
+            el().size(6.0, 6.0)
+                .radius(3.0)
+                .fill(color(theme.palette[1])),
+        );
+    }
+    line = line.child(
+        text(notice.text.as_str())
+            .font(style)
+            .color(color(theme.foreground))
+            .truncate()
+            .min_w(0.0),
+    );
     col()
         .key("notice-layer")
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
         .px(m.pad[0])
-        .pb(m.pad[1])
+        .pb(m.pad[1] + 4.0)
+        .items_center()
         .child(spacer())
         .child(
-            el().key("notice")
-                .on_press(|s: &mut Term, tx: &mut Tx| {
-                    tx.instant();
-                    s.activate_notice(tx);
-                })
-                .w_full()
-                .fill(color(theme.selection))
-                .border(1.0, color(theme.palette[if notice.alert { 1 } else { 4 }]))
-                .radius(4.0)
-                .padding(6.0)
-                .child(
-                    text(notice.text.as_str())
-                        .font(TextStyle {
-                            size: m.style.size,
-                            line_height: m.style.line_height,
-                            ..m.ui
-                        })
-                        .color(color(theme.foreground))
-                        .truncate(),
-                ),
+            line.px(12.0)
+                .py(8.0)
+                .radius(12.0)
+                .fill(color(crate::colors::mix(
+                    theme.background,
+                    theme.foreground,
+                    0.06,
+                )))
+                .shadow(6.0, 20.0, rune::Color::BLACK.alpha(0.28)),
         )
 }
 

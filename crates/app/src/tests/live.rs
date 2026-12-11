@@ -267,15 +267,21 @@ fn the_last_commands_output_is_selected() {
 }
 
 #[test]
-fn notifications_show_along_the_bottom() {
+fn notifications_mark_their_tab_and_never_show_in_the_window() {
     let mut rt = runtime("$ ");
+    rt.update(|s, _| s.focused = true);
     feed(&mut rt, "\x1b]777;notify;Build;finished in 3s\x07");
-    let notice = rt.state.notice.as_ref().expect("a notice");
-    assert_eq!(notice.text, "Build: finished in 3s");
-    assert!(!notice.alert);
-    feed(&mut rt, "\x1b]9;done\x07");
-    assert_eq!(rt.state.notice.as_ref().unwrap().text, "done");
-    assert!(rt.find("notice").is_some());
+    assert!(rt.state.notice.is_none());
+    assert!(
+        !rt.state.tab().attention,
+        "the tab being looked at isn't marked"
+    );
+    rt.update(|s, _| s.focused = false);
+    feed(&mut rt, "\x1b]9;Claude is waiting for your input\x07");
+    assert!(rt.state.notice.is_none() && rt.find("notice").is_none());
+    assert!(rt.state.tab().attention, "in the background it is");
+    rt.update(|s, tx| crate::app::on_focus(s, true, tx));
+    assert!(!rt.state.tab().attention, "seen once the window is focused");
 }
 
 #[test]

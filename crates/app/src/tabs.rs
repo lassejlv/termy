@@ -24,6 +24,9 @@ pub struct Tab {
     /// It has been the current tab: under `tab_width_mode = "active_grow_sticky"` it keeps the
     /// width it grew to.
     pub grown: bool,
+    /// A program in it asked for attention (a notification, the bell) while it wasn't being
+    /// viewed: its tab is marked until it is.
+    pub attention: bool,
 }
 
 impl Tab {
@@ -35,6 +38,7 @@ impl Tab {
             zoomed: false,
             dividers: Vec::new(),
             grown: false,
+            attention: false,
         }
     }
 
@@ -134,6 +138,7 @@ impl Term {
         self.tabs[self.active].grown = true;
         self.active = index;
         self.tabs[index].grown = true;
+        self.tabs[index].attention = false;
         self.report_focus(true);
         self.lay_out();
         self.refresh_visible(true);

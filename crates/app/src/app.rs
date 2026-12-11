@@ -69,8 +69,7 @@ pub struct Term {
     pub bell: Option<f64>,
     /// A close waiting for the user to confirm it.
     pub confirm: Option<Confirm>,
-    /// The desktop notification (OSC 99) the notice shows.
-    pub shown: Option<crate::notify::Shown>,
+
     /// The tab under the pointer in the tab bar.
     pub tab_hover: Option<usize>,
     /// The tabs show their numbers: the tab switch modifier is held.
@@ -216,7 +215,7 @@ impl Term {
             taken: keys::Taken::default(),
             bell: None,
             confirm: None,
-            shown: None,
+
             tab_hover: None,
             tab_hints: false,
             area: [0.0; 4],
@@ -486,12 +485,14 @@ impl Term {
     }
 
     /// Hands every pane's terminal events to the window: titles (the tab's label, and the
-    /// window's for the current tab), clipboard writes (OSC 52), the bell, the working
-    /// directory (OSC 7) and notifications (OSC 9/777, shown as a notice and, in a window
-    /// without focus, an attention request: Rune has no desktop notifications at the pin).
-    /// Clipboard reads are refused. Returns whether anything drawn changed.
+    /// window's for the current tab), clipboard writes and reads (OSC 52), the working
+    /// directory (OSC 7), what programs report (progress, status, pointer shapes), and
+    /// requests for attention (the bell, OSC 9/777/99 notifications), which mark their tab
+    /// (notify.rs) or, for a bell in the pane being looked at, tint the window. Returns whether
+    /// anything drawn changed.
     fn events(&mut self, now: f64, tx: &mut Tx) -> bool {
-        let (mut bell, mut notification, mut resize, mut titled) = (false, None, None, false);
+        let (mut bells, mut notified, mut resize, mut titled) =
+            (Vec::new(), Vec::new(), None, false);
         let (active, current) = (self.active, self.tab().focus);
         let alone = self.tabs.len() == 1 && self.tabs[0].panes.len() == 1;
         let mut reads = Vec::new();
@@ -507,7 +508,7 @@ impl Term {
                 pane.backend.with_terminal(|t| {
                     for event in t.drain_events() {
                         match event {
-                            Event::Bell => bell = true,
+                            Event::Bell => bells.push(id),
                             Event::Cwd(path) => cwd = Some(PathBuf::from(path)),
                             Event::Title(text) => title = Some(text),
                             Event::ClipboardStore {
@@ -519,9 +520,7 @@ impl Term {
                             }
                             Event::Progress(p) => progress.push((id, p)),
                             Event::DesktopNotification(n) => notes.push((id, Note::Show(n))),
-                            Event::CloseNotification { id: note } => {
-                                notes.push((id, Note::Close(note)))
-                            }
+                            Event::CloseNotification { .. } => notes.push((id, Note::Close)),
                             Event::NotificationsAliveQuery { id: query } => {
                                 notes.push((id, Note::Alive(query)))
                             }
@@ -531,13 +530,7 @@ impl Term {
                                 reads.push((id, selection, true))
                             }
                             Event::ResizeRequest { cols, rows } => request = Some((cols, rows)),
-                            Event::Notification { title, body } => {
-                                notification = Some(match (title.is_empty(), body.is_empty()) {
-                                    (true, _) => body,
-                                    (false, true) => title,
-                                    (false, false) => format!("{title}: {body}"),
-                                });
-                            }
+                            Event::Notification { .. } => notified.push(id),
                             _ => {}
                         }
                     }
@@ -587,8 +580,8 @@ impl Term {
         let noted = !notes.is_empty();
         for (id, note) in notes {
             match note {
-                Note::Show(n) => self.desktop_notification(id, *n, now),
-                Note::Close(note) => self.close_notification(id, &note),
+                Note::Show(n) => self.desktop_notification(id, *n),
+                Note::Close => self.close_notification(id),
                 Note::Alive(query) => self.notifications_alive(id, &query),
             }
         }
@@ -599,37 +592,26 @@ impl Term {
         if let Some((cols, rows)) = resize {
             self.program_resize(cols, rows, &rune::displays(), tx);
         }
+        let shown = |s: &Term, id: PaneId| s.focused && s.tab().visible().any(|p| p.id == id);
+        let (here, elsewhere): (Vec<PaneId>, Vec<PaneId>) =
+            bells.into_iter().partition(|&id| shown(self, id));
         let noticed = titled
-            || notification.is_some()
+            || !notified.is_empty()
+            || !here.is_empty()
+            || !elsewhere.is_empty()
             || resize.is_some()
             || !reads.is_empty()
             || !progress.is_empty()
             || !statuses.is_empty()
             || noted
             || shaped;
-        if let Some(text) = notification {
-            self.notice = Some(Notice {
-                text,
-                since: now,
-                alert: false,
-            });
-            if !self.focused
-                && let Some(window) = &self.window
-            {
-                window.flash(true);
-            }
+        for pane in notified.into_iter().chain(elsewhere) {
+            self.program_notified(pane);
         }
-        if !bell {
-            return noticed;
-        }
-        if !self.focused {
-            if let Some(window) = &self.window {
-                window.flash(true);
-            }
-            return noticed;
-        }
-        // A focused window tints for a moment: one wake to end it, at most one bell per tint.
-        if self.bell.is_some() {
+
+        // A bell in a pane on screen tints the window for a moment: one wake to end it, at
+        // most one bell per tint.
+        if here.is_empty() || self.bell.is_some() {
             return noticed;
         }
         self.bell = Some(now);
@@ -717,7 +699,7 @@ impl Term {
 /// A notification request from a pane, read with its other events and acted on after them.
 enum Note {
     Show(Box<termy_engine::DesktopNotification>),
-    Close(String),
+    Close,
     Alive(String),
 }
 
@@ -756,7 +738,6 @@ fn poll(s: &mut Term, now: f64, tx: &mut Tx) -> bool {
         | s.bell_done(now)
         | s.notice_done(now, tx)
         | s.progress_done(now, tx);
-    s.notice_closed();
     let ids: Vec<PaneId> = s.tab().visible().map(|p| p.id).collect();
     for id in ids {
         changed |= s.on_pane(id, |s| !s.holding(now, tx) && s.refresh(View::Keep, false));
@@ -795,9 +776,12 @@ pub fn on_paste(s: &mut Term, text: &str, tx: &mut Tx) {
     s.type_with(|modes, out| encode_paste(text, modes, out));
 }
 
-fn on_focus(s: &mut Term, focused: bool, tx: &mut Tx) {
+pub fn on_focus(s: &mut Term, focused: bool, tx: &mut Tx) {
     tx.instant();
     s.focused = focused;
+    if focused {
+        s.tab_mut().attention = false;
+    }
     if !focused {
         s.taken.clear();
         s.tab_hints = false;
