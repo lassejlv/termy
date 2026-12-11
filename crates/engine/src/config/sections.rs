@@ -32,6 +32,8 @@ macro_rules! config_enum {
 /// `[general]`: app behavior.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GeneralConfig {
+    /// Reopen the layout with fresh local shells after quitting.
+    pub native_tab_persistence: bool,
     /// Ask before quitting, always.
     pub warn_on_quit: bool,
     /// Ask before quitting while a tab runs a program other than its shell.
@@ -45,6 +47,7 @@ pub struct GeneralConfig {
 impl Default for GeneralConfig {
     fn default() -> Self {
         GeneralConfig {
+            native_tab_persistence: false,
             warn_on_quit: false,
             warn_on_quit_with_running_process: true,
             show_debug_overlay: false,
@@ -274,7 +277,6 @@ pub const NOT_SUPPORTED: &[(&str, &str)] = &[
     ("general", "tmux_binary"),
     ("general", "tmux_command_prefix"),
     ("general", "tmux_show_active_pane_border"),
-    ("general", "native_tab_persistence"),
     ("general", "native_layout_autosave"),
     ("general", "native_buffer_persistence"),
     ("general", "onboarding_complete"),

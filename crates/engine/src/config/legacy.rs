@@ -84,7 +84,7 @@ const SIMPLE: &[(&str, &str, &str, Kind, bool)] = &[
         "general",
         "native_tab_persistence",
         Kind::Bool,
-        false,
+        true,
     ),
     (
         "native_layout_autosave",

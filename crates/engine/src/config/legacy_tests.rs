@@ -15,6 +15,13 @@ fn load(toml: &str) -> Config {
 }
 
 #[test]
+fn native_layout_restore_requires_opt_in() {
+    assert!(!Config::default().general.native_tab_persistence);
+    let migrated = migrate("native_tab_persistence = true", "config.txt");
+    assert!(load(&migrated).general.native_tab_persistence);
+}
+
+#[test]
 fn the_old_default_config_migrates_to_the_golden_file() {
     let toml = migrate(DEFAULT, "config.txt");
     assert_eq!(toml, include_str!("legacy_samples/default_config.toml"));

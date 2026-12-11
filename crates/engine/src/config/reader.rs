@@ -334,6 +334,7 @@ impl Reader {
         }
         let general = &mut self.config.general;
         let target = match field {
+            "native_tab_persistence" => &mut general.native_tab_persistence,
             "warn_on_quit" => &mut general.warn_on_quit,
             "warn_on_quit_with_running_process" => &mut general.warn_on_quit_with_running_process,
             "show_debug_overlay" => &mut general.show_debug_overlay,

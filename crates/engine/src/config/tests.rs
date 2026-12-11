@@ -694,6 +694,7 @@ fn every_carried_over_key_reads() {
     let (c, warnings) = load(
         r#"
 [general]
+native_tab_persistence = true
 warn_on_quit = true
 warn_on_quit_with_running_process = false
 show_debug_overlay = true
@@ -763,6 +764,7 @@ sidebar_width = 300
     assert_eq!(
         c.general,
         GeneralConfig {
+            native_tab_persistence: true,
             warn_on_quit: true,
             warn_on_quit_with_running_process: false,
             show_debug_overlay: true,
