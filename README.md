@@ -65,7 +65,8 @@ cargo run -p termy --release    # a window running your shell
 | `scroll_to_prompt_prev` / `scroll_to_prompt_next` (OSC 133) | ⌘↑ / ⌘↓ | Ctrl+Shift+Z / X |
 | `select_last_output` of the newest command (OSC 133) | ⌘⇧A | Ctrl+Shift+G |
 | `select_all` of the scrollback and the screen | ⌘A | Ctrl+Shift+A |
-| `clear_scrollback` | ⌘K | Ctrl+Shift+K |
+| `clear_screen`: the scrollback and the screen but for the cursor's line (at a prompt, the whole prompt), which moves to the top; on the alternate screen only the scrollback | ⌘K | Ctrl+Shift+K (bare Ctrl+K stays the shell's kill-line) |
+| `clear_scrollback` alone | ⌘⌥K | Ctrl+Shift+Alt+K |
 | `new_tab` in the shell's directory | ⌘T | Ctrl+Shift+T |
 | `close_pane` (its tab with the last pane, the window with the last tab) | ⌘W | Ctrl+Shift+W |
 | `close_tab` | ⌘⌥W | Ctrl+Shift+Alt+W |

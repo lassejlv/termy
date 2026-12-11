@@ -1,9 +1,12 @@
 //! The cell grid's geometry, measured from the configured font: a cell is one advance of the
-//! font wide and its natural line height (times `font.line_height`) tall.
+//! font wide and `font.size` × `font.line_height` tall (Termy's previous meaning). The height
+//! and the padding are snapped to whole device pixels, so every row starts on a pixel and
+//! rows, fills, the cursor and drawn lines meet without seams. The width stays the font's exact
+//! advance: a row's narrow glyphs are one line at the font's own pitch, and tracking it to a
+//! snapped width would take every row off Rune's ASCII fast path.
 
 use std::sync::Mutex;
 
-use rune::text::{LineHeightMode, RichLayoutOptions};
 use rune::{Family, TextStyle};
 use termy_engine::Config;
 
@@ -27,15 +30,24 @@ pub struct Metrics {
     pub strike: f32,
     pub overline: f32,
     pub stroke: f32,
+    /// The device pixels a point the cells were snapped for.
+    pub scale: f32,
 }
 
 impl Metrics {
-    pub fn measure(config: &Config) -> Metrics {
-        Metrics::measure_at(config, config.font.size)
+    /// The cells for `config`'s font at `scale` device pixels a point.
+    pub fn measure(config: &Config, scale: f32) -> Metrics {
+        Metrics::measure_at(config, config.font.size, scale)
     }
 
     /// [`Metrics::measure`] with the font at `size` points instead of the configured size.
-    pub fn measure_at(config: &Config, size: f32) -> Metrics {
+    pub fn measure_at(config: &Config, size: f32, scale: f32) -> Metrics {
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let snap = |points: f32| (points * scale).round().max(1.0) / scale;
         let font = &config.font;
         let base = TextStyle {
             features: NO_LIGATURES,
@@ -45,15 +57,12 @@ impl Metrics {
         // cell must be exactly as wide as the font advances.
         const PROBE: &str = "0000000000000000";
         let cell_w = rune::text::advance(PROBE, base) / PROBE.len() as f32;
-        let natural = rune::text::measure_with(
-            "0",
-            &[],
-            base,
-            None,
-            RichLayoutOptions::default().line_height_mode(LineHeightMode::FontMetrics),
-        )
-        .1;
-        let cell_h = (natural * font.line_height).round().max(1.0);
+        let cell_w = if cell_w.is_finite() && cell_w > 0.0 {
+            cell_w
+        } else {
+            size * 0.6
+        };
+        let cell_h = snap(size * font.line_height);
         let style = TextStyle {
             line_height: cell_h,
             ..base
@@ -74,20 +83,17 @@ impl Metrics {
                 family: Family::Named(family_list(&font.family, font.builtin_symbols)),
                 ..style
             },
-            cell_w: if cell_w.is_finite() && cell_w > 0.0 {
-                cell_w
-            } else {
-                size * 0.6
-            },
+            cell_w,
             cell_h,
             pad: [
-                f32::from(config.window.padding.x),
-                f32::from(config.window.padding.y),
+                snap(f32::from(config.window.padding.x)),
+                snap(f32::from(config.window.padding.y)),
             ],
             underline: (baseline + stroke).min(cell_h - stroke),
             strike: (x_mid - stroke / 2.0).max(0.0),
             overline: (cap - 2.0 * stroke).max(0.0),
             stroke,
+            scale,
         }
     }
 
@@ -192,4 +198,29 @@ fn intern(list: String) -> &'static str {
     let leaked: &'static str = Box::leak(list.into_boxed_str());
     lists.push(leaked);
     leaked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_are_font_size_times_line_height_on_whole_device_pixels() {
+        let mut config = Config::default();
+        config.font.size = 14.0;
+        config.font.line_height = 1.4;
+        config.window.padding.y = 7;
+        for scale in [1.0, 1.5, 2.0] {
+            let m = Metrics::measure(&config, scale);
+            let px = |points: f32| points * scale;
+            assert_eq!(px(m.cell_h).fract(), 0.0, "cell height at {scale}x");
+            assert_eq!(px(m.pad[1]).fract(), 0.0, "padding at {scale}x");
+            assert!(
+                (m.cell_h - 19.6).abs() <= 0.5 / scale,
+                "{} at {scale}x",
+                m.cell_h
+            );
+            assert_eq!(m.style.tracking, 0.0, "rows keep the ASCII fast path");
+        }
+    }
 }

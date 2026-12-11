@@ -23,6 +23,9 @@ pub enum Action {
     /// Select all of the scrollback and the screen.
     SelectAll,
     ClearScrollback,
+    /// Clear the scrollback and the screen but for the cursor's line (at a prompt, the
+    /// prompt), which moves to the top.
+    ClearScreen,
     NewTab,
     CloseTab,
     NextTab,
@@ -73,6 +76,7 @@ pub const ACTIONS: &[(&str, Action)] = &[
     ("select_last_output", Action::SelectLastOutput),
     ("select_all", Action::SelectAll),
     ("clear_scrollback", Action::ClearScrollback),
+    ("clear_screen", Action::ClearScreen),
     ("new_tab", Action::NewTab),
     ("close_tab", Action::CloseTab),
     ("next_tab", Action::NextTab),
@@ -294,7 +298,8 @@ const DEFAULTS: &[(&str, Action)] = &[
     ("cmd+down", Action::ScrollToPromptNext),
     ("cmd+shift+a", Action::SelectLastOutput),
     ("cmd+a", Action::SelectAll),
-    ("cmd+k", Action::ClearScrollback),
+    ("cmd+k", Action::ClearScreen),
+    ("cmd+alt+k", Action::ClearScrollback),
     ("cmd+t", Action::NewTab),
     ("cmd+alt+w", Action::CloseTab),
     ("cmd+shift+]", Action::NextTab),
@@ -347,7 +352,8 @@ const DEFAULTS: &[(&str, Action)] = &[
     ("ctrl+shift+x", Action::ScrollToPromptNext),
     ("ctrl+shift+g", Action::SelectLastOutput),
     ("ctrl+shift+a", Action::SelectAll),
-    ("ctrl+shift+k", Action::ClearScrollback),
+    ("ctrl+shift+k", Action::ClearScreen),
+    ("ctrl+shift+alt+k", Action::ClearScrollback),
     ("ctrl+shift+t", Action::NewTab),
     ("ctrl+shift+alt+w", Action::CloseTab),
     ("ctrl+tab", Action::NextTab),

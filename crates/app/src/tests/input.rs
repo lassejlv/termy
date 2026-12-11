@@ -436,3 +436,21 @@ fn lone_modifiers_reach_kittys_report_all_keys() {
     rt.frame(FRAME);
     assert_eq!(sent(&mut rt), b"\x1b[57441;2u");
 }
+
+#[test]
+fn clear_screen_keeps_the_prompt_line_at_the_top() {
+    let lines: String = (0..100).map(|i| format!("line {i}\r\n")).collect();
+    let mut rt = runtime(&format!("{lines}$ make"));
+    let ctrl_shift = Mods {
+        shift: true,
+        ..ctrl()
+    };
+    press(&mut rt, Key::Command('k'), ctrl_shift);
+    assert_eq!(with_terminal(&mut rt, |t| t.history_len()), 0);
+    let top = with_terminal(&mut rt, |t| t.text());
+    assert!(top.starts_with("$ make"), "{top:?}");
+    assert!(
+        sent(&mut rt).is_empty(),
+        "ctrl+shift+k stays with the window"
+    );
+}

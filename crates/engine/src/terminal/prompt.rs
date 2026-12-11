@@ -325,7 +325,7 @@ impl Terminal {
     }
 
     /// The first row of the line (soft wraps joined) that row `y` is part of.
-    fn first_line_row(&self, mut y: u16) -> u16 {
+    pub(super) fn first_line_row(&self, mut y: u16) -> u16 {
         while y > 0 && self.grid.row(y - 1).wrapped() {
             y -= 1;
         }

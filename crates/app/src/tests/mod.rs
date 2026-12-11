@@ -18,7 +18,7 @@ fn runtime(output: &str) -> Runtime<Term> {
 
 fn runtime_with(output: &str, prepare: impl FnOnce(&mut Term) + 'static) -> Runtime<Term> {
     let config = Config::default();
-    let metrics = Metrics::measure(&config);
+    let metrics = Metrics::measure(&config, 2.0);
     let spec = app::spec(&metrics);
     let size = spec.size;
     let output = output.to_owned();
@@ -226,7 +226,7 @@ fn unchanged_rows_are_not_rebuilt() {
 #[test]
 fn the_shell_exiting_closes_the_window() {
     let config = Config::default();
-    let metrics = Metrics::measure(&config);
+    let metrics = Metrics::measure(&config, 2.0);
     let spec = app::spec(&metrics);
     let size = spec.size;
     let app = App::new(spec).init(move || {

@@ -33,6 +33,12 @@ impl Term {
             Action::ScrollToBottom => {
                 self.refresh(View::Bottom, false);
             }
+            Action::ClearScreen => {
+                self.pane_mut()
+                    .backend
+                    .with_terminal(|t| t.clear_keeping_cursor_line());
+                self.refresh(View::Bottom, true);
+            }
             Action::ClearScrollback => {
                 self.pane_mut().backend.with_terminal(|t| t.clear_history());
                 self.refresh(View::Keep, true);
@@ -145,7 +151,7 @@ impl Term {
     /// Measures the cells again (a new font or padding) and fits every grid on screen to them;
     /// panes in other tabs fit theirs when their tab shows.
     pub fn remeasure(&mut self, scale: f32) {
-        self.metrics = Metrics::measure_at(&self.config, self.font_size);
+        self.metrics = Metrics::measure_at(&self.config, self.font_size, scale);
         self.scale = scale;
         for pane in self.tabs.iter_mut().flat_map(|t| &mut t.panes) {
             pane.screen = Screen::default();

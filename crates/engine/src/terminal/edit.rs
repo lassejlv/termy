@@ -3,7 +3,7 @@
 use super::{Margins, Terminal};
 use crate::cell::Cell;
 use crate::cell::CellFlags;
-use crate::grid::LineSize;
+use crate::grid::{LineSize, ShellMarks};
 use crate::style::StyleId;
 
 impl Terminal {
@@ -232,6 +232,32 @@ impl Terminal {
             _ => {}
         }
         self.cursor.pending_wrap = false;
+    }
+
+    /// Clears the scrollback and the screen but for the line the cursor is on, which moves to
+    /// the top row with the cursor: the clear of iTerm2's and Ghostty's Cmd+K. At a prompt
+    /// (OSC 133) the whole prompt stays, from the row it starts on; elsewhere the cursor's
+    /// line, wrapped rows included. On the alternate screen only the scrollback goes, so a
+    /// full-screen program keeps its screen.
+    pub fn clear_keeping_cursor_line(&mut self) {
+        if !self.alt_active {
+            let y = self.cursor.y;
+            let start = (0..=y)
+                .rev()
+                .take_while(|&r| r == y || !self.grid.row(r).marks().contains(ShellMarks::OUTPUT))
+                .find(|&r| self.grid.row(r).marks().contains(ShellMarks::PROMPT))
+                .filter(|_| self.at_prompt())
+                .unwrap_or_else(|| self.first_line_row(y));
+            if start > 0 {
+                let blank = self.blank();
+                let bottom = self.rows() - 1;
+                self.grid.scroll_up(0, bottom, start, blank, false);
+                self.cursor.y -= start;
+            }
+            self.clear_selection();
+            self.damage.mark_all();
+        }
+        self.erase_display(3, false);
     }
 
     /// DECALN: fills the screen with single-width rows of `E`, resets margins and

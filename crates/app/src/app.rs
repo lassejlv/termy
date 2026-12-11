@@ -120,7 +120,8 @@ static SYMBOLS: &[&[u8]] = &[include_bytes!("../assets/SymbolsNerdFontMono-Regul
 /// A window of `[window] width` x `height` running a shell in `cwd` (the home directory when
 /// none), showing `notice` (a problem with the config file, or its migration) for a while.
 pub fn app(config: Config, cwd: Option<PathBuf>, notice: Option<Notice>) -> App<Term> {
-    let metrics = Metrics::measure(&config);
+    let scale = rune::displays().first().map_or(1.0, |d| d.scale as f32);
+    let metrics = Metrics::measure(&config, scale);
     let os = std::env::consts::OS;
     let transparent = crate::backdrop::transparent(&config.window, os);
     let window_backdrop = crate::backdrop::requested(&config.window, os);
@@ -220,7 +221,7 @@ impl Term {
             tab_hints: false,
             area: [0.0; 4],
             area_top: 0.0,
-            scale: 1.0,
+            scale: metrics.scale,
             closed: false,
             target: None,
             next_id: 2,
@@ -233,7 +234,7 @@ impl Term {
 
     pub fn with_defaults() -> Term {
         let config = Config::default();
-        let metrics = Metrics::measure(&config);
+        let metrics = Metrics::measure(&config, 1.0);
         Term::new(config, &metrics)
     }
 
@@ -769,7 +770,9 @@ fn poll(s: &mut Term, now: f64, tx: &mut Tx) -> bool {
 /// The panes' area was laid out: fit every pane on screen to it.
 pub fn on_area(s: &mut Term, [_, top, w, h]: [f32; 4], tx: &mut Tx) {
     tx.instant();
-    s.scale = tx.scale();
+    if tx.scale() != s.scale {
+        s.remeasure(tx.scale());
+    }
     let moved = [0.0, 0.0, w, h] != s.area || top != s.area_top;
     s.area = [0.0, 0.0, w, h];
     s.area_top = top;

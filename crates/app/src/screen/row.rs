@@ -632,7 +632,7 @@ mod tests {
             ..Default::default()
         });
         t.feed(bytes.as_bytes());
-        let metrics = Metrics::measure(&Config::default());
+        let metrics = Metrics::measure(&Config::default(), 1.0);
         let mut b = Builder::default();
         b.scan(&t, 0, &look(&metrics), Rgb::default(), None, &[]);
         b
@@ -706,7 +706,7 @@ mod tests {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(200u64);
-        let metrics = Metrics::measure(&Config::default());
+        let metrics = Metrics::measure(&Config::default(), 1.0);
         let mut seed = 0x2545_f491_4f6c_dd1d_u64;
         let mut next = move |n: usize| {
             seed ^= seed << 13;

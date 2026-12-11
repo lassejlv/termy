@@ -410,7 +410,7 @@ const ACTIONS: &[(&str, &str)] = &[
     ("open_settings", "open_config"),
     ("copy", "copy"),
     ("paste", "paste"),
-    ("clear_screen", "clear_scrollback"),
+    ("clear_screen", "clear_screen"),
 ];
 
 /// The new config being written: sections in order, each with its lines.
