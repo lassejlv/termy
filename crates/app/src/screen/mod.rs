@@ -92,6 +92,7 @@ pub struct Screen {
     recent: Vec<Row>,
     grid: Vec<Rc<GridRow>>,
     doubles: Vec<Double>,
+    reading: bool,
     /// What the grid shows in place of a double row.
     blank: Option<Rc<GridRow>>,
     cols: u16,
@@ -114,6 +115,30 @@ pub struct Screen {
 }
 
 impl Screen {
+    pub fn set_reading(&mut self, active: bool) {
+        if active != self.reading {
+            self.reading = active;
+            if !self.doubles.is_empty() {
+                self.grid.clear();
+            }
+        }
+    }
+
+    pub fn reading_caret(&self, c: &Caret) -> (u16, u16) {
+        if !self.reading || !c.double {
+            return (c.col, c.row);
+        }
+        let repeated = self.blank.as_ref().is_some_and(|blank| {
+            self.grid
+                .get(usize::from(c.row))
+                .is_some_and(|row| Rc::ptr_eq(blank, row))
+        });
+        (
+            c.col.saturating_mul(2),
+            c.row.saturating_sub(u16::from(repeated)),
+        )
+    }
+
     /// The rows to hand to `rune::grid`.
     pub fn rows(&self) -> &[Rc<GridRow>] {
         &self.grid
@@ -253,7 +278,7 @@ impl Screen {
             }
             self.rows.push(row);
         }
-        out.changed |= self.rows.len() != self.prev.len() || window_bg != self.window_bg;
+        out.changed |= self.rows.len() != self.grid.len() || window_bg != self.window_bg;
         if out.changed {
             self.grid.clear();
             self.doubles.clear();
@@ -263,10 +288,15 @@ impl Screen {
                     self.grid.push(r.grid.clone());
                     continue;
                 }
-                let blank = self
-                    .blank
-                    .get_or_insert_with(|| Rc::new(GridRow::new("", Vec::new(), style)));
-                self.grid.push(blank.clone());
+                let reading = self
+                    .reading
+                    .then(|| crate::a11y::double_row(t, y as u16, style))
+                    .flatten();
+                self.grid.push(reading.unwrap_or_else(|| {
+                    self.blank
+                        .get_or_insert_with(|| Rc::new(GridRow::new("", Vec::new(), style)))
+                        .clone()
+                }));
                 self.doubles.push(Double {
                     row: y as u16,
                     size: r.size,

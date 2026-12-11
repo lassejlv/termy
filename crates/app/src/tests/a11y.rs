@@ -274,6 +274,79 @@ fn reader(rt: &mut Runtime<Term>) {
     rt.frame(FRAME);
 }
 
+fn terminal_lines(t: &TreeUpdate) -> Vec<&str> {
+    let mut grids = t.nodes.iter().filter(|(_, n)| n.role() == Role::Terminal);
+    let (_, grid) = grids.next().expect("one accessible terminal");
+    assert!(grids.next().is_none(), "the overlays stay hidden");
+    grid.children()
+        .iter()
+        .map(|id| {
+            let (_, run) = t.nodes.iter().find(|(key, _)| key == id).unwrap();
+            assert_eq!(run.role(), Role::TextRun);
+            run.value().unwrap_or_default()
+        })
+        .collect()
+}
+
+#[test]
+fn mixed_double_size_rows_have_one_reading_and_a_scaled_caret() {
+    let mut rt = runtime("normal\r\n\x1b#6wide 汉e\u{301}\r\n\x1b#3TALL\r\n\x1b#4TALL\r\nplain");
+    let inactive = rt.state.pane().screen.rows().to_vec();
+    reader(&mut rt);
+    let tree = rt.accessibility_tree();
+    assert_eq!(
+        &terminal_lines(&tree)[..5],
+        ["normal\n", "wide 汉e\u{301}\n", "TALL\n", "\n", "plain\n"]
+    );
+    assert!(std::rc::Rc::ptr_eq(
+        &inactive[0],
+        &rt.state.pane().screen.rows()[0]
+    ));
+    feed(&mut rt, "\x1b[2;4H");
+    let t = rt.accessibility_tree();
+    let grid = node(&t, "grid").unwrap();
+    let caret = grid.text_selection().unwrap().focus;
+    assert_eq!((caret.node, caret.character_index), (grid.children()[1], 3));
+    feed(&mut rt, "\x1b[4;3H");
+    let t = rt.accessibility_tree();
+    let grid = node(&t, "grid").unwrap();
+    let caret = grid.text_selection().unwrap().focus;
+    assert_eq!((caret.node, caret.character_index), (grid.children()[2], 2));
+    feed(&mut rt, "\x1b[4;1Hother\x1b[K");
+    let t = rt.accessibility_tree();
+    assert_eq!(&terminal_lines(&t)[2..4], ["TALL\n", "other\n"]);
+    feed(
+        &mut rt,
+        "\x1b[H\x1b_Ga=T,f=24,s=1,v=1,i=7,c=12,r=1,C=1,z=-1,q=2;/wAA\x1b\\",
+    );
+    assert!(rt.find("grid-fills").is_some());
+    let t = rt.accessibility_tree();
+    assert_eq!(
+        &terminal_lines(&t)[1..4],
+        ["wide 汉e\u{301}\n", "TALL\n", "other\n"]
+    );
+    rt.update(|s, _| s.speech.reader = false);
+    rt.frame(FRAME);
+    assert!(std::rc::Rc::ptr_eq(
+        &inactive[1],
+        &rt.state.pane().screen.rows()[1]
+    ));
+}
+
+#[test]
+fn only_matching_double_height_halves_share_an_announcement() {
+    let (mut speech, mut t) = ran();
+    arrive(
+        &mut speech,
+        &mut t,
+        "\x1b#6wide\r\n\x1b#3TALL\r\n\x1b#4\x1b[1mTALL  \x1b[m\r\n\x1b#4solo\r\n",
+        0.1,
+    );
+    assert_eq!(said(&speech.look(&t, 0.6)), Some("wide\nTALL\nsolo"));
+    arrive(&mut speech, &mut t, "\r\n\r\n\r\n\r\n\r\n", 1.5);
+    assert_eq!(speech.history.matches("TALL").count(), 1);
+}
+
 #[test]
 fn text_selection_tracks_a_drag_without_taking_the_keyboard() {
     let mut rt = runtime("first line\r\nsecond line\r\nthird");

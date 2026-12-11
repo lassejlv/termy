@@ -17,8 +17,8 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
-use rune::{El, LiveRegion, TextEdit, Tx};
-use termy_engine::{CellFlags, Selection, ShellMarks, Terminal};
+use rune::{Color, El, GridRow, LiveRegion, TextEdit, TextStyle, Tx};
+use termy_engine::{Attrs, CellFlags, LineSize, RowView, Selection, ShellMarks, Terminal};
 
 use crate::app::Term;
 use crate::layout::PaneId;
@@ -172,7 +172,13 @@ impl Speech {
             let prompt = marks.contains(ShellMarks::PROMPT)
                 || marks.contains(ShellMarks::INPUT)
                 || marks.contains(ShellMarks::CONTINUATION);
-            if news && changed && Some(line) != self.typed && !prompt && !text.is_empty() {
+            if news
+                && changed
+                && Some(line) != self.typed
+                && !prompt
+                && !text.is_empty()
+                && !repeated_bottom(t, line, lines.start)
+            {
                 self.queue(&text, now);
             }
             line = after;
@@ -333,16 +339,73 @@ fn logical_line(t: &Terminal, mut line: u64, end: u64, text: &mut String) -> (Sh
 /// Up to `HISTORY` lines above `top`, one per line.
 fn history(t: &Terminal, top: u64) -> String {
     let mut line = top.saturating_sub(HISTORY).max(t.lines().start);
+    let first = line;
     let mut out = String::new();
     let mut text = String::new();
     while line < top {
         let (_, after) = logical_line(t, line, top, &mut text);
-        out.push_str(&text);
-        out.push('\n');
+        if !repeated_bottom(t, line, first) {
+            out.push_str(&text);
+            out.push('\n');
+        }
         line = after;
     }
     out.truncate(out.trim_end_matches('\n').len());
     out
+}
+
+fn repeated_bottom(t: &Terminal, line: u64, first: u64) -> bool {
+    line > first
+        && t.line_row(line).is_some_and(|bottom| {
+            bottom.line_size() == LineSize::DoubleHeightBottom
+                && t.line_row(line - 1).is_some_and(|top| {
+                    top.line_size() == LineSize::DoubleHeightTop && same_text(t, top, bottom)
+                })
+        })
+}
+
+fn same_text(t: &Terminal, a: RowView<'_>, b: RowView<'_>) -> bool {
+    let visible = |cell: termy_engine::Cell| {
+        if cell.is_empty() || t.style(cell.style()).attrs.contains(Attrs::INVISIBLE) {
+            (u32::from(' '), false)
+        } else {
+            (cell.content(), cell.flags().contains(CellFlags::GRAPHEME))
+        }
+    };
+    let end = a.cells().len().max(b.cells().len()) as u16;
+    (0..end).all(|x| visible(a.cell(x)) == visible(b.cell(x)))
+}
+
+pub fn double_row(t: &Terminal, y: u16, style: TextStyle) -> Option<Rc<GridRow>> {
+    if repeated_bottom(t, t.viewport_line(y), t.viewport_line(0)) {
+        return None;
+    }
+    let row = t.viewport_row(y);
+    let mut reading = GridRow::new("", Vec::new(), style).wraps(row.wrapped());
+    for (x, cell) in row.cells().iter().enumerate() {
+        if cell
+            .flags()
+            .intersects(CellFlags::WIDE_SPACER.union(CellFlags::WRAP_SPACER))
+        {
+            continue;
+        }
+        let mut buf = [0; 4];
+        let text = if t.style(cell.style()).attrs.contains(Attrs::INVISIBLE) {
+            " "
+        } else {
+            match t.grapheme(cell) {
+                Some(cluster) => cluster,
+                None => cell.char().unwrap_or(' ').encode_utf8(&mut buf),
+            }
+        };
+        let width = if cell.flags().contains(CellFlags::WIDE) {
+            4
+        } else {
+            2
+        };
+        reading = reading.cell(x as u16 * 2, width, text, style, Color::TRANSPARENT);
+    }
+    Some(Rc::new(reading))
 }
 
 /// The keyed element whose mounting tells the app a reader connected or left (the view
@@ -361,6 +424,7 @@ pub fn watch(root: El, speech: &Speech, readers: bool) -> El {
                 tx.instant();
                 s.speech.active = readers;
                 s.speech.reset();
+                s.refresh_visible(false);
                 if readers {
                     poll(s, tx.clock(), tx);
                 }

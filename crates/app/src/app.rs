@@ -375,6 +375,7 @@ impl Term {
         } else {
             1.0
         };
+        pane.screen.set_reading(self.speech.active);
         pane.refresh(theme, self.text_blink_off, cell_alpha, fade, view, full)
     }
 

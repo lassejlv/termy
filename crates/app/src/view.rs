@@ -261,7 +261,8 @@ fn pane_view(s: &Term, p: &Pane, focused: bool, many: bool, alpha: f32) -> El {
         screen = screen.label_static("Terminal");
     }
     if focused && let Some(c) = &p.screen.caret {
-        screen = screen.grid_caret(c.col, c.row);
+        let (col, row) = p.screen.reading_caret(c);
+        screen = screen.grid_caret(col, row);
     }
     pane = pane
         .child(screen)
