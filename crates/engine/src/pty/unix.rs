@@ -8,13 +8,13 @@
 use std::ffi::{CStr, c_char, c_int};
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::mem::ManuallyDrop;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::OnceLock;
-use std::thread;
 
+use super::unix_exit::ExitWatch;
 pub use super::unix_shell::default_shell;
 use super::{PtyOptions, unix_sys as sys};
 
@@ -25,8 +25,7 @@ use super::{PtyOptions, unix_sys as sys};
 pub struct Pty {
     master: File,
     pid: c_int,
-    status: OnceLock<ExitStatus>,
-    exit_fd: Option<OwnedFd>,
+    exit: ManuallyDrop<ExitWatch>,
 }
 
 impl Pty {
@@ -56,8 +55,7 @@ impl Pty {
         Ok(Pty {
             master: File::from(master),
             pid,
-            status: OnceLock::new(),
-            exit_fd: open_exit_fd(pid),
+            exit: ManuallyDrop::new(ExitWatch::open(pid)?),
         })
     }
 
@@ -115,13 +113,14 @@ impl Pty {
 
     /// Reaps the child if it has exited. Not meant to race with [`Pty::wait`] on another thread.
     pub fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
-        self.reap(sys::WNOHANG)
+        self.exit.reap(self.pid, false)
     }
 
     /// Blocks until the child exits.
     pub fn wait(&self) -> io::Result<ExitStatus> {
-        self.reap(0)
-            .map(|status| status.expect("blocking waitpid returned no status"))
+        self.exit
+            .reap(self.pid, true)
+            .map(|status| status.expect("blocking reap returned no status"))
     }
 
     /// Sends `SIGKILL` to the child unless it has already been reaped.
@@ -138,63 +137,32 @@ impl Pty {
     }
 
     /// An fd that becomes readable when the child exits, for use with `poll`: a pidfd on
-    /// Linux, a kqueue with `EVFILT_PROC`/`NOTE_EXIT` on macOS. `None` where unsupported (or
-    /// if the child exited before registration); then child exit shows up as EOF.
-    pub fn exit_fd(&self) -> Option<BorrowedFd<'_>> {
-        use std::os::fd::AsFd;
-        self.exit_fd.as_ref().map(|fd| fd.as_fd())
+    /// Linux, a kqueue with `EVFILT_PROC`/`NOTE_EXIT` on macOS, else a pipe closed by a helper
+    /// thread that reaps the child.
+    pub fn exit_fd(&self) -> BorrowedFd<'_> {
+        self.exit.fd()
     }
 
     fn signal(&self, sig: c_int) -> io::Result<()> {
-        if self.status.get().is_some() {
+        if self.exit.status().is_some() {
             return Ok(());
         }
         // SAFETY: plain syscall; the pid is our unreaped child, so it cannot have been reused.
         sys::cvt(unsafe { sys::kill(self.pid, sig) }).map(drop)
     }
-
-    fn reap(&self, options: c_int) -> io::Result<Option<ExitStatus>> {
-        if let Some(status) = self.status.get() {
-            return Ok(Some(*status));
-        }
-        let mut raw = 0;
-        loop {
-            // SAFETY: plain syscall with a valid out-pointer.
-            match unsafe { sys::waitpid(self.pid, &mut raw, options) } {
-                0 => return Ok(None),
-                -1 => {
-                    let err = io::Error::last_os_error();
-                    if err.kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return match self.status.get() {
-                        Some(status) => Ok(Some(*status)),
-                        None => Err(err),
-                    };
-                }
-                _ => return Ok(Some(*self.status.get_or_init(|| ExitStatus::from_raw(raw)))),
-            }
-        }
-    }
 }
 
 impl Drop for Pty {
+    /// Sends `SIGHUP`; a child still running is given [`GRACE`](super::unix_exit::GRACE) to
+    /// exit on a detached reaper thread before its process group is killed.
     fn drop(&mut self) {
         let _ = self.signal(sys::SIGHUP);
-        if let Ok(Some(_)) | Err(_) = self.try_wait() {
-            return;
+        let exited = matches!(self.try_wait(), Ok(Some(_)));
+        // SAFETY: `exit` is not used again.
+        let exit = unsafe { ManuallyDrop::take(&mut self.exit) };
+        if !exited {
+            exit.reap_in_background(self.pid);
         }
-        let pid = self.pid;
-        let reaper = thread::Builder::new()
-            .name("termy-reaper".into())
-            .stack_size(16 * 1024);
-        let _ = reaper.spawn(move || {
-            let mut raw = 0;
-            // SAFETY: plain syscall; blocks until the child exits, retrying on EINTR.
-            while unsafe { sys::waitpid(pid, &mut raw, 0) } == -1
-                && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
-            {}
-        });
     }
 }
 
@@ -289,46 +257,4 @@ fn set_winsize(fd: RawFd, cols: u16, rows: u16, px_w: u16, px_h: u16) -> io::Res
     };
     // SAFETY: TIOCSWINSZ reads one `Winsize` through the pointer.
     sys::cvt(unsafe { sys::ioctl(fd, sys::TIOCSWINSZ, &ws as *const sys::Winsize) }).map(drop)
-}
-
-#[cfg(target_os = "linux")]
-fn open_exit_fd(pid: c_int) -> Option<OwnedFd> {
-    // SAFETY: pidfd_open takes a pid and flags and returns a new fd or -1.
-    let fd = unsafe { sys::syscall(sys::SYS_PIDFD_OPEN, pid, 0) };
-    // SAFETY: a non-negative return is a fresh fd we own; pidfds are always close-on-exec.
-    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
-}
-
-/// A kqueue watching the child for `NOTE_EXIT`. A kqueue fd is readable while it has pending
-/// events, so it works with `poll` like a pidfd (xnu implements `select`/`poll` on kqueues
-/// through `kqueue_select`/the `EVFILT_READ` filter on the kqueue itself).
-#[cfg(target_os = "macos")]
-fn open_exit_fd(pid: c_int) -> Option<OwnedFd> {
-    // SAFETY: kqueue takes no arguments and returns a new fd or -1.
-    let fd = unsafe { sys::kqueue() };
-    if fd < 0 {
-        return None;
-    }
-    // SAFETY: a non-negative return is a fresh fd we own.
-    let kq = unsafe { OwnedFd::from_raw_fd(fd) };
-    let change = sys::Kevent {
-        ident: pid as usize,
-        filter: sys::EVFILT_PROC,
-        flags: sys::EV_ADD,
-        fflags: sys::NOTE_EXIT,
-        data: 0,
-        udata: std::ptr::null_mut(),
-    };
-    // SAFETY: one valid change, no event list, no timeout; F_SETFD on an fd we own.
-    unsafe {
-        let registered =
-            sys::kevent(fd, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) == 0;
-        let cloexec = sys::fcntl(fd, sys::F_SETFD, sys::FD_CLOEXEC) == 0;
-        (registered && cloexec).then_some(kq)
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn open_exit_fd(_pid: c_int) -> Option<OwnedFd> {
-    None
 }

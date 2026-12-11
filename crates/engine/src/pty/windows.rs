@@ -270,13 +270,13 @@ impl AttributeList {
         if ok == 0 && err.raw_os_error() != Some(sys::ERROR_INSUFFICIENT_BUFFER) {
             return Err(err);
         }
-        let mut list = AttributeList {
-            buf: vec![0; size.div_ceil(8)],
-        };
+        let mut buf: Vec<u64> = vec![0; size.div_ceil(8)];
         // SAFETY: `buf` holds at least `size` bytes.
         sys::cvt(unsafe {
-            sys::InitializeProcThreadAttributeList(list.as_mut_ptr(), 1, 0, &mut size)
+            sys::InitializeProcThreadAttributeList(buf.as_mut_ptr().cast(), 1, 0, &mut size)
         })?;
+        // Only an initialised list is wrapped, so `Drop` never deletes an uninitialised one.
+        let mut list = AttributeList { buf };
         // SAFETY: the attribute value is the HPCON itself, as documented for this attribute.
         let updated = unsafe {
             sys::UpdateProcThreadAttribute(
@@ -300,8 +300,7 @@ impl AttributeList {
 
 impl Drop for AttributeList {
     fn drop(&mut self) {
-        // SAFETY: the list was initialised in `new` (a failed init leaves it zeroed, which
-        // DeleteProcThreadAttributeList tolerates).
+        // SAFETY: an `AttributeList` only exists once InitializeProcThreadAttributeList succeeded.
         unsafe { sys::DeleteProcThreadAttributeList(self.as_mut_ptr()) };
     }
 }

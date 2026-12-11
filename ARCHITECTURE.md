@@ -242,16 +242,16 @@ impl Pty {                                                  // all platforms
 impl Pty {                                                  // Unix only
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()>;
     pub fn raw_fd(&self) -> RawFd;
-    pub fn exit_fd(&self) -> Option<BorrowedFd<'_>>;        // pollable child-exit fd: Linux pidfd, macOS kqueue (EVFILT_PROC/NOTE_EXIT)
+    pub fn exit_fd(&self) -> BorrowedFd<'_>;                // pollable child-exit fd: pidfd / kqueue (EVFILT_PROC/NOTE_EXIT) / helper-thread pipe
 }
 pub fn default_shell() -> PathBuf;                          // $SHELL / passwd / /bin/sh; Windows: %COMSPEC% / cmd.exe
 ```
 
-Layout: `pty/mod.rs` (options, re-exports), `unix.rs` + `unix_sys.rs` + `unix_shell.rs`, `windows.rs` + `windows_sys.rs`. The sys files declare by hand only the symbols, constants and structs used, each cited against its header (`sys/event.h`; Windows SDK `wincon.h`, `winbase.h`, `processthreadsapi.h`, `synchapi.h`).
+Layout: `pty/mod.rs` (options, re-exports), `unix.rs` + `unix_exit.rs` + `unix_sys.rs` + `unix_shell.rs`, `windows.rs` + `windows_sys.rs`. The sys files declare by hand only the symbols, constants and structs used, each cited against its header (`sys/event.h`; Windows SDK `wincon.h`, `winbase.h`, `processthreadsapi.h`, `synchapi.h`).
 
 The child gets `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERMY=1`, then `PtyOptions::env`; cwd is `cwd`, else `$HOME` / `%USERPROFILE%`.
 
-- **Unix:** `posix_openpt`/`grantpt`/`unlockpt`/`ptsname_r` (`TIOCPTYGNAME` on macOS); `LINES`/`COLUMNS` removed; the default shell runs as a login shell (`argv[0] = "-zsh"`). Fork/exec goes through `std::process::Command` with a `pre_exec` hook doing only `setsid`, `ioctl(TIOCSCTTY)` and `signal(SIG_DFL)` (std builds argv/envp before forking and reports exec failures). EINTR is retried; EIO (Linux) reads as EOF. Drop sends SIGHUP, closes the master and reaps (helper thread if the child is still running).
+- **Unix:** `posix_openpt`/`grantpt`/`unlockpt`/`ptsname_r` (`TIOCPTYGNAME` on macOS); `LINES`/`COLUMNS` removed; the default shell runs as a login shell (`argv[0] = "-zsh"`). Fork/exec goes through `std::process::Command` with a `pre_exec` hook doing only `setsid`, `ioctl(TIOCSCTTY)` and `signal(SIG_DFL)` (std builds argv/envp before forking and reports exec failures). EINTR is retried; EIO (Linux) reads as EOF. Child exit is always pollable: a pidfd on Linux, a kqueue on macOS, or (pidfd blocked by a sandbox or a kernel before 5.3) a pipe that a helper thread closes after `waitpid`. Drop never blocks and never leaks a thread for good. It sends SIGHUP; a child still running gets 3 s on a detached reaper thread, which then SIGKILLs its process group (the child is a session leader) and reaps it.
 - **Windows:** two anonymous pipes, `CreatePseudoConsole`, then `CreateProcessW` with `EXTENDED_STARTUPINFO_PRESENT`, a `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE` attribute list, `STARTF_USESTDHANDLES` with null handles (so the child gets the console's, not ours), and a sorted UTF-16 environment block. The command line is quoted by MSVC rules. Exit status comes from `WaitForSingleObject` + `GetExitCodeProcess`. Drop closes the output pipe, then `ClosePseudoConsole` (which can block until output is read, and terminates attached processes).
 
 ### config
@@ -332,7 +332,7 @@ impl Session {
 
 No timers and no busy loops on any platform; an idle session measures ~0 CPU. `wake` fires on an IO thread when output lands and no earlier wake is unconsumed; `with_terminal` consumes it. Output is fed in chunks of up to 64 KiB per terminal lock; `take_output()` replies join the input queue unless 16 MiB is already queued for the child (a program flooding queries without reading its input). Exit is published only after all output has been fed, followed by a final wake. Layout: `session/mod.rs` (API, shared state, `feed`/`finish`), `io_unix.rs`, `io_windows.rs`.
 
-- **Unix:** one IO thread sleeps in `poll` on the non-blocking master, a wake-up socket pair and the child-exit fd (pidfd / kqueue). Input the master does not take immediately is flushed on `POLLOUT`. After child exit it reads to EOF once the master reports `POLLHUP` (all slave fds closed: the kernel delivers pending output first). It waits at most 100 ms while another process, such as a background job, still holds the pty. Then it reaps and fires the final wake. Drop stops the thread through the socket; the `Pty` drop hangs up the child.
+- **Unix:** one IO thread sleeps in `poll` on the non-blocking master, a wake-up socket pair and the child-exit fd. Master EOF is not exit: a child that closes its tty keeps the session alive until it exits. Input the master does not take immediately is flushed on `POLLOUT`. After child exit it reads to EOF once the master reports `POLLHUP` (all slave fds closed: the kernel delivers pending output first). It waits at most 100 ms while another process, such as a background job, still holds the pty. Then it reaps and fires the final wake. Drop stops the thread through the socket and returns at once; the `Pty` drop hangs up the child and leaves the rest to the reaper.
 - **Windows:** ConPTY pipes are synchronous and not pollable.
   - A reader thread blocks in `ReadFile` and feeds output.
   - A control thread blocks in `WaitForMultipleObjects` on an auto-reset input event and the process handle. On the event it writes the queued input; on process exit it calls `ClosePseudoConsole`, which flushes the console host so the reader drains the last output, sees EOF, and publishes the exit.

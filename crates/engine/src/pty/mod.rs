@@ -5,6 +5,8 @@
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
+mod unix_exit;
+#[cfg(unix)]
 mod unix_shell;
 #[cfg(unix)]
 pub(crate) mod unix_sys;
@@ -17,6 +19,8 @@ use std::path::PathBuf;
 
 #[cfg(unix)]
 pub use unix::{Pty, default_shell};
+#[cfg(all(unix, test))]
+pub(crate) use unix_exit::without_kernel_exit_fd;
 #[cfg(windows)]
 pub use windows::{Pty, default_shell};
 
@@ -48,6 +52,6 @@ impl Default for PtyOptions {
 }
 
 #[cfg(all(test, unix))]
-mod unix_tests;
+pub(crate) mod unix_tests;
 #[cfg(all(test, windows))]
 mod windows_tests;

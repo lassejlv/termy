@@ -144,3 +144,65 @@ fn drop_hangs_up_the_child() {
         thread::yield_now();
     }
 }
+
+/// Whether `pid` and its process group are gone within `limit`.
+pub(crate) fn gone_within(pid: c_int, limit: std::time::Duration) -> bool {
+    let start = std::time::Instant::now();
+    // SAFETY: signal 0 only checks for existence.
+    while unsafe { sys::kill(pid, 0) } == 0 || unsafe { sys::kill(-pid, 0) } == 0 {
+        if start.elapsed() > limit {
+            return false;
+        }
+        thread::sleep(std::time::Duration::from_millis(20));
+    }
+    true
+}
+
+fn drop_kills_a_child_that_ignores_sighup_check() {
+    let pty = sh("trap '' HUP; echo ready; sleep 100", 80, 24);
+    read_until(&pty, "ready");
+    let pid = pty.pid() as c_int;
+    let start = std::time::Instant::now();
+    drop(pty);
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(200),
+        "drop blocked"
+    );
+    thread::sleep(std::time::Duration::from_secs(1));
+    // SAFETY: signal 0 only checks for existence.
+    assert_eq!(
+        unsafe { sys::kill(pid, 0) },
+        0,
+        "SIGHUP should have been ignored"
+    );
+    assert!(
+        gone_within(pid, std::time::Duration::from_millis(2500)),
+        "child survived the escalation"
+    );
+}
+
+#[test]
+fn drop_kills_a_child_that_ignores_sighup() {
+    drop_kills_a_child_that_ignores_sighup_check();
+}
+
+#[test]
+fn drop_kills_a_child_that_ignores_sighup_without_kernel_exit_fd() {
+    super::without_kernel_exit_fd(drop_kills_a_child_that_ignores_sighup_check);
+}
+
+#[test]
+fn helper_exit_fd_reports_status_and_kill() {
+    super::without_kernel_exit_fd(|| {
+        let pty = sh("exit 4", 80, 24);
+        read_to_end(&pty);
+        assert_eq!(pty.wait().unwrap().code(), Some(4));
+        assert_eq!(pty.try_wait().unwrap().and_then(|s| s.code()), Some(4));
+
+        let pty = sh("echo up; sleep 30", 80, 24);
+        read_until(&pty, "up");
+        assert!(pty.try_wait().unwrap().is_none());
+        pty.kill().unwrap();
+        assert_eq!(pty.wait().unwrap().signal(), Some(9));
+    });
+}

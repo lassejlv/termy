@@ -68,7 +68,7 @@ impl Io {
 
 fn run(shared: &Shared, pty: &Pty, wakee: &UnixStream, wake: &dyn Fn()) {
     let mut buf = vec![0u8; CHUNK];
-    let exit_fd = pty.exit_fd().map(|fd| fd.as_raw_fd());
+    let exit_fd = pty.exit_fd().as_raw_fd();
     let mut master_open = true;
     loop {
         let want_write = !lock(&shared.pending).is_empty();
@@ -78,10 +78,10 @@ fn run(shared: &Shared, pty: &Pty, wakee: &UnixStream, wake: &dyn Fn()) {
                 sys::POLLIN | if want_write { sys::POLLOUT } else { 0 },
             ),
             poll_fd(Some(wakee.as_raw_fd()), sys::POLLIN),
-            poll_fd(exit_fd, sys::POLLIN),
+            poll_fd(Some(exit_fd), sys::POLLIN),
         ];
         if poll(&mut fds, None).is_err() {
-            break;
+            return;
         }
 
         if fds[1].revents != 0 {
@@ -101,15 +101,14 @@ fn run(shared: &Shared, pty: &Pty, wakee: &UnixStream, wake: &dyn Fn()) {
                 Err(_) => master_open = false,
             }
         }
-        let exited = fds[2].revents != 0 || (!master_open && exit_fd.is_none());
-        if exited {
+        if fds[2].revents != 0 {
             break;
         }
     }
     if master_open {
         drain_after_exit(shared, pty, &mut buf, wake);
     }
-    // The child is gone (or the pty broke): reap it and wake one last time.
+    // The child has exited: reap it and wake one last time.
     let status = pty.wait().unwrap_or_else(|_| ExitStatus::from_raw(0));
     finish(shared, status, wake);
 }

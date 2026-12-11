@@ -229,3 +229,42 @@ fn replies_to_a_child_that_never_reads_are_bounded() {
         "{pending} bytes queued"
     );
 }
+
+fn drop_returns_and_the_child_is_killed(script: &str) {
+    let (session, wakes) = sh(script, 80, 24);
+    wait_for(&session, &wakes, "ready");
+    thread::sleep(Duration::from_millis(200));
+    assert!(session.is_alive());
+    let pid = session.pid() as std::ffi::c_int;
+    let start = Instant::now();
+    drop(session);
+    assert!(
+        start.elapsed() < Duration::from_millis(200),
+        "drop blocked on the child"
+    );
+    let gone = crate::pty::unix_tests::gone_within(pid, Duration::from_millis(3500));
+    assert!(gone, "child survived the drop");
+}
+
+#[test]
+fn drop_kills_a_child_that_ignores_sighup() {
+    drop_returns_and_the_child_is_killed("trap '' HUP; echo ready; sleep 100");
+}
+
+#[test]
+fn drop_kills_a_child_that_ignores_sighup_without_kernel_exit_fd() {
+    crate::pty::without_kernel_exit_fd(|| {
+        drop_returns_and_the_child_is_killed("trap '' HUP; echo ready; sleep 100")
+    });
+}
+
+/// A child that closes its tty but keeps running is still alive: master EOF is not exit, and
+/// dropping the session does not wait for it.
+#[test]
+fn child_that_closes_its_tty_without_kernel_exit_fd() {
+    crate::pty::without_kernel_exit_fd(|| {
+        drop_returns_and_the_child_is_killed(
+            "trap '' HUP; echo ready; exec 0<&- 1>&- 2>&-; sleep 100",
+        )
+    });
+}

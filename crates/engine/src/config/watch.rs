@@ -111,12 +111,14 @@ mod sys {
     const IN_DELETE: u32 = 0x200;
     const IN_DELETE_SELF: u32 = 0x400;
     const IN_MOVE_SELF: u32 = 0x800;
+    const IN_IGNORED: u32 = 0x8000;
     /// `struct inotify_event` before its name: wd, mask, cookie, len.
     const HEADER: usize = 16;
 
     unsafe extern "C" {
         fn inotify_init1(flags: c_int) -> c_int;
         fn inotify_add_watch(fd: c_int, path: *const c_char, mask: u32) -> c_int;
+        fn inotify_rm_watch(fd: c_int, wd: c_int) -> c_int;
     }
 
     pub struct Watcher {
@@ -160,8 +162,14 @@ mod sys {
             }
         }
 
-        /// Watches the file itself (through a symlink, its target), as it is now.
+        /// Watches the file itself (through a symlink, its target), as it is now. The previous
+        /// file watch is removed first: after a rename-save it would otherwise stay on the old
+        /// inode for as long as that inode lives (a backup file), one more per save.
         pub fn rewatch_file(&mut self, file: &Path) {
+            if let Some(old) = self.file_wd.take() {
+                // SAFETY: plain syscall; EINVAL (the kernel already dropped it) is harmless.
+                unsafe { inotify_rm_watch(self.inotify.as_raw_fd(), old) };
+            }
             let mask = IN_CLOSE_WRITE | IN_MODIFY | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF;
             self.file_wd = self.add(file, mask).ok();
         }
@@ -204,10 +212,12 @@ mod sys {
                     let b = &self.buf[at + i..at + i + 4];
                     u32::from_ne_bytes([b[0], b[1], b[2], b[3]])
                 };
-                let (wd, name_len) = (field(0) as c_int, field(12) as usize);
+                let (wd, mask, name_len) = (field(0) as c_int, field(4), field(12) as usize);
                 let raw = &self.buf[at + HEADER..(at + HEADER + name_len).min(len)];
                 let event_name = &raw[..raw.iter().position(|&b| b == 0).unwrap_or(raw.len())];
-                changed |= Some(wd) == self.file_wd || event_name == name.as_bytes();
+                if mask & IN_IGNORED == 0 {
+                    changed |= Some(wd) == self.file_wd || event_name == name.as_bytes();
+                }
                 at += HEADER + name_len;
             }
             Ok(if changed { Wake::Changed } else { Wake::Other })
@@ -403,6 +413,6 @@ mod sys {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 #[path = "watch_tests.rs"]
 mod tests;

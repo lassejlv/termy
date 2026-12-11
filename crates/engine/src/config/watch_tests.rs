@@ -86,3 +86,47 @@ fn a_missing_directory_is_an_error() {
         "no directory"
     );
 }
+
+/// Inotify watches on inodes other than `dir`, read from the fdinfo of the inotify instance
+/// that watches `dir` (other tests run their own watchers in this process).
+#[cfg(target_os = "linux")]
+fn file_watches(dir: &Path) -> usize {
+    use std::os::unix::fs::MetadataExt;
+    let dir_ino = format!("ino:{:x} ", std::fs::metadata(dir).unwrap().ino());
+    for entry in std::fs::read_dir("/proc/self/fdinfo").unwrap() {
+        let Ok(info) = std::fs::read_to_string(entry.unwrap().path()) else {
+            continue;
+        };
+        let watches: Vec<&str> = info
+            .lines()
+            .filter(|l| l.starts_with("inotify wd:"))
+            .collect();
+        if watches.iter().any(|l| l.contains(&dir_ino)) {
+            return watches.iter().filter(|l| !l.contains(&dir_ino)).count();
+        }
+    }
+    panic!("no inotify instance watches {}", dir.display());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rename_saves_keep_one_file_watch() {
+    let dir = temp_dir("rewatch");
+    let path = dir.join("config.toml");
+    std::fs::write(&path, "a = 0").unwrap();
+    let (_watch, rx) = changes(&path);
+    assert_eq!(file_watches(&dir), 1);
+    for i in 1..=100 {
+        // An editor that keeps a backup: the old inode lives on under another name.
+        let tmp = dir.join("config.toml.tmp");
+        std::fs::write(&tmp, format!("a = {i}")).unwrap();
+        std::fs::rename(&path, dir.join(format!("config.toml.{i}~"))).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "save {i} reported"
+        );
+    }
+    assert_eq!(file_watches(&dir), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
