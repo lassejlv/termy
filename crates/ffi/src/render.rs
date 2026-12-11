@@ -364,7 +364,7 @@ pub unsafe extern "C" fn termy_terminal_dirty_rows(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn termy_terminal_clear_damage(t: *mut TermyTerminal) -> TermyResult {
     call(|| {
-        unsafe { as_mut(t) }?.get_mut().clear_damage();
+        unsafe { as_mut(t) }?.get_mut()?.clear_damage();
         Ok(())
     })
 }

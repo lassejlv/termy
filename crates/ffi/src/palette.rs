@@ -82,7 +82,7 @@ pub unsafe extern "C" fn termy_terminal_set_palette(
     call(|| {
         let t = unsafe { as_mut(t) }?;
         let palette = Palette::from(unsafe { as_ref(palette) }?);
-        t.get_mut().set_palette(palette);
+        t.get_mut()?.set_palette(palette);
         Ok(())
     })
 }

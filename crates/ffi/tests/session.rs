@@ -1,7 +1,7 @@
 //! Session entry points: spawning, the wake callback, locked access, writes and exit.
 #![cfg(unix)]
 
-use std::ffi::{CString, c_char, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -237,6 +237,46 @@ fn callbacks_cannot_deadlock_or_free_their_session() {
             TERMY_ERR_NULL
         );
         waker.free_me.store(null_mut(), Ordering::Release);
+        termy_session_free(s);
+    }
+}
+
+unsafe extern "C" fn keep(t: *mut TermyTerminal, userdata: *mut c_void) {
+    unsafe { *userdata.cast::<*mut TermyTerminal>() = t };
+}
+
+#[test]
+fn a_kept_session_terminal_fails_outside_the_callback() {
+    let s = spawn(&["/bin/sh", "-c", "printf hi; sleep 5"], &[], None)
+        .unwrap()
+        .session;
+    let mut kept: *mut TermyTerminal = null_mut();
+    unsafe {
+        let ud = (&mut kept as *mut *mut TermyTerminal).cast();
+        assert_eq!(termy_session_with_terminal(s, Some(keep), ud), TERMY_OK);
+        assert!(!kept.is_null());
+        let t = kept;
+        assert_eq!(termy_terminal_feed(t, b"x".as_ptr(), 1), TERMY_ERR_INVALID);
+        assert!(
+            CStr::from_ptr(termy_last_error_message())
+                .to_str()
+                .unwrap()
+                .contains("termy_session_with_terminal")
+        );
+        assert_eq!(termy_terminal_resize(t, 5, 5), TERMY_ERR_INVALID);
+        assert_eq!(termy_terminal_cols(t), 0);
+        let mut row = std::mem::zeroed::<TermyRow>();
+        assert_eq!(termy_terminal_row(t, 0, &mut row), TERMY_ERR_INVALID);
+        let mut ev = std::mem::zeroed::<TermyEvent>();
+        assert!(!termy_terminal_next_event(t, &mut ev));
+        let (mut buf, mut len) = ([0u8; 8], 0);
+        assert_eq!(
+            termy_terminal_read_output(t, buf.as_mut_ptr(), buf.len(), &mut len),
+            TERMY_ERR_INVALID
+        );
+        assert_eq!(termy_terminal_clear_damage(t), TERMY_ERR_INVALID);
+        termy_terminal_free(t);
+        assert_eq!(termy_session_with_terminal(s, Some(keep), ud), TERMY_OK);
         termy_session_free(s);
     }
 }

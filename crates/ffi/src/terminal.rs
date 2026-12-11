@@ -64,6 +64,8 @@ enum Backing {
     Owned(Box<Terminal>),
     /// Valid only while the session's lock is held by `termy_session_with_terminal`.
     Borrowed(NonNull<Terminal>),
+    /// A session's handle outside its callback: every call on it fails.
+    Detached,
 }
 
 impl TermyTerminal {
@@ -73,7 +75,7 @@ impl TermyTerminal {
 
     /// A handle for a session's terminal; `attach` it before every use.
     pub(crate) fn detached() -> TermyTerminal {
-        TermyTerminal::new(Backing::Borrowed(NonNull::dangling()))
+        TermyTerminal::new(Backing::Detached)
     }
 
     fn new(backing: Backing) -> TermyTerminal {
@@ -90,39 +92,48 @@ impl TermyTerminal {
     }
 
     pub(crate) fn detach(&mut self) {
-        self.backing = Backing::Borrowed(NonNull::dangling());
+        self.backing = Backing::Detached;
     }
 
-    pub(crate) fn get(&self) -> &Terminal {
+    pub(crate) fn get(&self) -> Result<&Terminal, Error> {
         self.backing.get()
     }
 
-    pub(crate) fn get_mut(&mut self) -> &mut Terminal {
+    pub(crate) fn get_mut(&mut self) -> Result<&mut Terminal, Error> {
         self.backing.get_mut()
     }
 }
 
 impl Backing {
-    fn get(&self) -> &Terminal {
+    fn get(&self) -> Result<&Terminal, Error> {
         match self {
-            Backing::Owned(t) => t,
-            // SAFETY: a borrowed handle is reachable by C only between `attach` and `detach`,
-            // while the session lock keeps the terminal alive and exclusively ours.
-            Backing::Borrowed(p) => unsafe { p.as_ref() },
+            Backing::Owned(t) => Ok(t),
+            // SAFETY: a borrowed handle exists only between `attach` and `detach`, while
+            // the session lock keeps the terminal alive and exclusively ours.
+            Backing::Borrowed(p) => Ok(unsafe { p.as_ref() }),
+            Backing::Detached => Err(detached_error()),
         }
     }
 
-    fn get_mut(&mut self) -> &mut Terminal {
+    fn get_mut(&mut self) -> Result<&mut Terminal, Error> {
         match self {
-            Backing::Owned(t) => t,
+            Backing::Owned(t) => Ok(t),
             // SAFETY: as in `get`.
-            Backing::Borrowed(p) => unsafe { p.as_mut() },
+            Backing::Borrowed(p) => Ok(unsafe { p.as_mut() }),
+            Backing::Detached => Err(detached_error()),
         }
     }
 }
 
+fn detached_error() -> Error {
+    Error::msg(
+        TERMY_ERR_INVALID,
+        "a session's terminal is only usable inside termy_session_with_terminal",
+    )
+}
+
 pub(crate) unsafe fn terminal<'a>(t: *const TermyTerminal) -> Result<&'a Terminal, Error> {
-    Ok(unsafe { as_ref(t) }?.get())
+    unsafe { as_ref(t) }?.get()
 }
 
 fn new_handle(opts: TerminalOptions) -> *mut TermyTerminal {
@@ -188,7 +199,7 @@ pub unsafe extern "C" fn termy_terminal_free(t: *mut TermyTerminal) {
         }
         // SAFETY: `t` came from `termy_terminal_new*`; session terminals are never owned here
         // and are refused below, before `Box::from_raw` could take them.
-        if matches!(unsafe { &(*t).backing }, Backing::Borrowed(_)) {
+        if !matches!(unsafe { &(*t).backing }, Backing::Owned(_)) {
             return None;
         }
         drop(unsafe { Box::from_raw(t) });
@@ -205,7 +216,7 @@ pub unsafe extern "C" fn termy_terminal_feed(
     call(|| {
         let t = unsafe { as_mut(t) }?;
         let bytes = unsafe { slice(bytes, len) }?;
-        t.get_mut().feed(bytes);
+        t.get_mut()?.feed(bytes);
         Ok(())
     })
 }
@@ -219,7 +230,7 @@ pub unsafe extern "C" fn termy_terminal_resize(
     call(|| {
         let t = unsafe { as_mut(t) }?;
         check_size(cols, rows)?;
-        t.get_mut().resize(cols, rows);
+        t.get_mut()?.resize(cols, rows);
         Ok(())
     })
 }
@@ -274,7 +285,7 @@ pub unsafe extern "C" fn termy_terminal_read_output(
     call(|| {
         let t = unsafe { as_mut(t) }?;
         if t.output.is_empty() {
-            t.output = t.get_mut().take_output().unwrap_or_default();
+            t.output = t.get_mut()?.take_output().unwrap_or_default();
         }
         let n = t.output.len().min(cap);
         unsafe { copy_out(&t.output[..n], buf, n, len) }?;
@@ -294,7 +305,7 @@ pub unsafe extern "C" fn termy_terminal_next_event(
             return None;
         }
         if t.events.is_empty() {
-            t.events.extend(t.backing.get_mut().drain_events());
+            t.events.extend(t.backing.get_mut().ok()?.drain_events());
         }
         t.event = Some(match t.events.pop_front()? {
             // One buffer for C: the title, a NUL byte, then the body.
@@ -384,7 +395,7 @@ pub unsafe extern "C" fn termy_terminal_scroll_display(
 ) -> TermyResult {
     call(|| {
         let t = unsafe { as_mut(t) }?;
-        t.get_mut().scroll_display(delta as isize);
+        t.get_mut()?.scroll_display(delta as isize);
         Ok(())
     })
 }

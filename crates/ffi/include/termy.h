@@ -636,7 +636,9 @@ termy_result_t termy_encode_clipboard_reply(uint8_t selection, const uint8_t *da
 typedef void (*termy_wake_fn)(void *userdata);
 
 /* Runs with the session's terminal locked. terminal is valid only during the call: do not
- * keep it, and do not free it (ignored). Inside, termy_session_with_terminal and
+ * keep it, and do not free it (ignored). While the session lives, a kept pointer used later
+ * fails with TERMY_ERR_INVALID (queries return 0/false/NULL) instead of reaching the
+ * terminal. Inside, termy_session_with_terminal and
  * termy_session_resize on the same session return TERMY_ERR_BUSY, termy_session_free on it
  * is ignored; other sessions and termy_session_write are fine. */
 typedef void (*termy_terminal_fn)(termy_terminal_t *terminal, void *userdata);
