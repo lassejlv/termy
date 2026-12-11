@@ -83,6 +83,7 @@ detect_urls = true
 detect_paths = true         # only paths that exist are underlined; directories open in the file manager
 # open_modifier = "cmd"     # "cmd" (Super off macOS), "ctrl" or "alt"; default: cmd on macOS, ctrl elsewhere
 file_opener = "default"     # "default": the system's app for the file; "editor": `editor` at the line
+# Quotes group arguments. Placeholders are replaced after splitting, without shell expansion.
 editor = ""                 # e.g. "code -g {path}:{line}:{col}"; empty: $VISUAL or $EDITOR in a new tab
 
 [shell]

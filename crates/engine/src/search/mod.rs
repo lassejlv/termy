@@ -96,7 +96,7 @@ impl Query {
         })
     }
 
-    /// A regular expression (see [`regex`] for the syntax). `Smart` case is insensitive
+    /// A regular expression (see the search section of `ARCHITECTURE.md`). `Smart` case is insensitive
     /// unless a literal in the pattern has an uppercase letter; `(?i)` and `(?-i)` change it
     /// inside the pattern. An empty pattern is an error.
     pub fn regex(pattern: &str, case: Case) -> Result<Query, RegexError> {

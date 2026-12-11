@@ -162,8 +162,8 @@ impl Pty {
 }
 
 impl Drop for Pty {
-    /// Sends `SIGHUP`; a child still running is given [`GRACE`](super::unix_exit::GRACE) to
-    /// exit on a detached reaper thread before its process group is killed.
+    /// Sends `SIGHUP`; a detached reaper allows three seconds for exit before
+    /// killing the process group. If spawning fails, cleanup is synchronous.
     fn drop(&mut self) {
         let _ = self.signal(sys::SIGHUP);
         let exited = matches!(self.try_wait(), Ok(Some(_)));

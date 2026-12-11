@@ -117,7 +117,7 @@ pub const THEMES: &[(&str, Theme)] = &[
 
 impl Theme {
     /// The built-in theme called `name` (`Tokyo_Night`, `tokyo night` and `tokyo-night` are
-    /// the same; `shell-decide` is not a theme but a light/dark pair, see [`shell_decide`]).
+    /// the same; `shell-decide` is a light/dark pair rather than a single theme).
     pub fn named(name: &str) -> Option<Theme> {
         let id = normalize(name);
         let id = if id == "termylight" {
