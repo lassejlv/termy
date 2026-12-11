@@ -9,6 +9,7 @@
 family = "JetBrains Mono"   # any installed font family
 size = 14.0                 # points, 1 to 200
 line_height = 1.2           # multiple of the font's line height, 0.5 to 3
+builtin_symbols = true      # Nerd Font icons from the bundled Symbols Nerd Font Mono when no installed font has them
 
 [window]
 padding = { x = 12, y = 10 }   # pixels between the window edge and the grid, 0 to 1000

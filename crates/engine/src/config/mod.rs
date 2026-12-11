@@ -40,6 +40,9 @@ pub struct FontConfig {
     pub size: f32,
     /// Multiple of the font's natural line height, 0.5–3.
     pub line_height: f32,
+    /// Draw Nerd Font icons (Private Use Area) with the app's bundled symbol font when no
+    /// installed font has them.
+    pub builtin_symbols: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -130,6 +133,7 @@ impl Default for Config {
                 family: "JetBrains Mono".into(),
                 size: 14.0,
                 line_height: 1.2,
+                builtin_symbols: true,
             },
             window: WindowConfig {
                 padding: Padding { x: 12, y: 10 },

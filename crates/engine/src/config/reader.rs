@@ -83,6 +83,11 @@ impl Reader {
                 float(path, v, 0.5, 3.0),
                 &mut self.warnings,
             ),
+            "builtin_symbols" => set(
+                &mut font.builtin_symbols,
+                boolean(path, v),
+                &mut self.warnings,
+            ),
             _ => return false,
         }
         true

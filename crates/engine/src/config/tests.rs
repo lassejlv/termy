@@ -23,6 +23,7 @@ fn reads_every_field() {
 family = "Iosevka Term"
 size = 13.5
 line_height = 1
+builtin_symbols = false
 
 [window]
 padding = { x = 4, y = 0 }
@@ -63,7 +64,8 @@ palette = [
         FontConfig {
             family: "Iosevka Term".into(),
             size: 13.5,
-            line_height: 1.0
+            line_height: 1.0,
+            builtin_symbols: false
         }
     );
     assert_eq!(
