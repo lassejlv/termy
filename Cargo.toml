@@ -23,6 +23,16 @@ redundant_clone = "warn"
 inefficient_to_string = "warn"
 large_types_passed_by_value = "warn"
 
+# Rune vendors patched crates and applies them through its root [patch.crates-io]; a dependency's
+# [patch] doesn't reach this workspace, so the table is repeated here at the rev crates/app pins.
+# Regenerate with build-rune-apps' `scripts/check_rune_patches.py --print-table <rev>`.
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "d49e7d60585683154547386bded37d0e7a5839f6" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "d49e7d60585683154547386bded37d0e7a5839f6" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "d49e7d60585683154547386bded37d0e7a5839f6" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "d49e7d60585683154547386bded37d0e7a5839f6" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "d49e7d60585683154547386bded37d0e7a5839f6" }
+
 [profile.dev]
 debug = "line-tables-only"
 

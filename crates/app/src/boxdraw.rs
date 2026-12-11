@@ -1,0 +1,206 @@
+//! Box drawing (U+2500..U+257F) and block elements (U+2580..U+259F) drawn as vector shapes that
+//! fill the whole cell, so lines join across rows whatever the line height. Font glyphs for
+//! these stop at the font's ascent and descent and leave gaps between rows.
+
+use rune::Color;
+use rune::shape::Shape;
+
+/// Whether `c` is drawn here rather than by the font.
+pub fn covers(c: char) -> bool {
+    arms(c).is_some() || block(c).is_some() || matches!(c, '╭' | '╮' | '╯' | '╰')
+}
+
+/// Adds `c` in a cell at `x` of a row `w` x `h` points to `shape`. `stroke` is a light line.
+pub fn draw(mut shape: Shape, c: char, x: f32, w: f32, h: f32, stroke: f32, color: Color) -> Shape {
+    if let Some([x0, y0, x1, y1, alpha]) = block(c) {
+        return shape.rect(
+            [x + x0 * w, y0 * h, (x1 - x0) * w, (y1 - y0) * h],
+            color.alpha(color.a * alpha),
+        );
+    }
+    let (cx, cy) = (x + (w / 2.0).floor(), (h / 2.0).floor());
+    // A line of thickness `t` through the centre starts `floor(t / 2)` before it.
+    let lo = |center: f32, t: f32| center - (t / 2.0).floor();
+    if let Some((dx, dy)) = rounded(c) {
+        let t = stroke;
+        let (lx, ly) = (lo(cx, t) + t / 2.0, lo(cy, t) + t / 2.0);
+        let r = (w.min(h) / 2.0).floor().max(1.0);
+        let center = [lx + dx * r, ly + dy * r];
+        let arc: Vec<[f32; 2]> = (0..=12)
+            .map(|i| {
+                let a = i as f32 / 12.0 * std::f32::consts::FRAC_PI_2;
+                [center[0] - dx * r * a.sin(), center[1] - dy * r * a.cos()]
+            })
+            .collect();
+        let span = |a: f32, b: f32| (a.min(b), (a - b).abs());
+        let (hx, hw) = span(lx + dx * r, if dx > 0.0 { x + w } else { x });
+        let (vy, vh) = span(ly + dy * r, if dy > 0.0 { h } else { 0.0 });
+        return shape
+            .stroke(arc, t, color)
+            .rect([hx, ly - t / 2.0, hw, t], color)
+            .rect([lx - t / 2.0, vy, t, vh], color);
+    }
+    let Some([up, right, down, left]) = arms(c) else {
+        return shape;
+    };
+    let heavy = (stroke * 2.0).max(stroke + 1.0);
+    let width = |k: u8| match k {
+        0 => 0.0,
+        2 => heavy,
+        _ => stroke,
+    };
+    // Each arm runs from the cell's edge across the perpendicular line (or its own width when
+    // there is none), so corners and crossings close.
+    let (th, tv) = (width(left).max(width(right)), width(up).max(width(down)));
+    let across = |center: f32, cross: f32, own: f32| {
+        let t = if cross > 0.0 { cross } else { own };
+        (lo(center, t), lo(center, t) + t)
+    };
+    for (k, horizontal, first) in [
+        (left, true, true),
+        (right, true, false),
+        (up, false, true),
+        (down, false, false),
+    ] {
+        let t = width(k);
+        if t == 0.0 {
+            continue;
+        }
+        let offsets: &[f32] = if k == 3 { &[-stroke, stroke] } else { &[0.0] };
+        for &off in offsets {
+            if horizontal {
+                let (a, b) = across(cx, tv, t);
+                let (s, e) = if first { (x, b) } else { (a, x + w) };
+                shape = shape.rect([s, lo(cy, t) + off, e - s, t], color);
+            } else {
+                let (a, b) = across(cy, th, t);
+                let (s, e) = if first { (0.0, b) } else { (a, h) };
+                shape = shape.rect([lo(cx, t) + off, s, t, e - s], color);
+            }
+        }
+    }
+    shape
+}
+
+/// Arms (up, right, down, left) of a line-drawing character: 1 light, 2 heavy, 3 double.
+fn arms(c: char) -> Option<[u8; 4]> {
+    let a = match c {
+        '─' => [0, 1, 0, 1],
+        '━' => [0, 2, 0, 2],
+        '│' => [1, 0, 1, 0],
+        '┃' => [2, 0, 2, 0],
+        '┄' | '┈' | '╌' => [0, 1, 0, 1],
+        '┅' | '┉' | '╍' => [0, 2, 0, 2],
+        '┆' | '┊' | '╎' => [1, 0, 1, 0],
+        '┇' | '┋' | '╏' => [2, 0, 2, 0],
+        '┌' => [0, 1, 1, 0],
+        '┍' => [0, 2, 1, 0],
+        '┎' => [0, 1, 2, 0],
+        '┏' => [0, 2, 2, 0],
+        '┐' => [0, 0, 1, 1],
+        '┑' => [0, 0, 1, 2],
+        '┒' => [0, 0, 2, 1],
+        '┓' => [0, 0, 2, 2],
+        '└' => [1, 1, 0, 0],
+        '┕' => [1, 2, 0, 0],
+        '┖' => [2, 1, 0, 0],
+        '┗' => [2, 2, 0, 0],
+        '┘' => [1, 0, 0, 1],
+        '┙' => [1, 0, 0, 2],
+        '┚' => [2, 0, 0, 1],
+        '┛' => [2, 0, 0, 2],
+        '├' => [1, 1, 1, 0],
+        '┝' => [1, 2, 1, 0],
+        '┠' => [2, 1, 2, 0],
+        '┣' => [2, 2, 2, 0],
+        '┤' => [1, 0, 1, 1],
+        '┥' => [1, 0, 1, 2],
+        '┨' => [2, 0, 2, 1],
+        '┫' => [2, 0, 2, 2],
+        '┬' => [0, 1, 1, 1],
+        '┯' => [0, 2, 1, 2],
+        '┰' => [0, 1, 2, 1],
+        '┳' => [0, 2, 2, 2],
+        '┴' => [1, 1, 0, 1],
+        '┷' => [1, 2, 0, 2],
+        '┸' => [2, 1, 0, 1],
+        '┻' => [2, 2, 0, 2],
+        '┼' => [1, 1, 1, 1],
+        '┿' => [1, 2, 1, 2],
+        '╂' => [2, 1, 2, 1],
+        '╋' => [2, 2, 2, 2],
+        '═' => [0, 3, 0, 3],
+        '║' => [3, 0, 3, 0],
+        '╔' => [0, 3, 3, 0],
+        '╗' => [0, 0, 3, 3],
+        '╚' => [3, 3, 0, 0],
+        '╝' => [3, 0, 0, 3],
+        '╠' => [3, 3, 3, 0],
+        '╣' => [3, 0, 3, 3],
+        '╦' => [0, 3, 3, 3],
+        '╩' => [3, 3, 0, 3],
+        '╬' => [3, 3, 3, 3],
+        '╒' => [0, 3, 1, 0],
+        '╓' => [0, 1, 3, 0],
+        '╕' => [0, 0, 1, 3],
+        '╖' => [0, 0, 3, 1],
+        '╘' => [1, 3, 0, 0],
+        '╙' => [3, 1, 0, 0],
+        '╛' => [1, 0, 0, 3],
+        '╜' => [3, 0, 0, 1],
+        '╞' => [1, 3, 1, 0],
+        '╟' => [3, 1, 3, 0],
+        '╡' => [1, 0, 1, 3],
+        '╢' => [3, 0, 3, 1],
+        '╤' => [0, 3, 1, 3],
+        '╥' => [0, 1, 3, 1],
+        '╧' => [1, 3, 0, 3],
+        '╨' => [3, 1, 0, 1],
+        '╪' => [1, 3, 1, 3],
+        '╫' => [3, 1, 3, 1],
+        '╴' => [0, 0, 0, 1],
+        '╵' => [1, 0, 0, 0],
+        '╶' => [0, 1, 0, 0],
+        '╷' => [0, 0, 1, 0],
+        '╸' => [0, 0, 0, 2],
+        '╹' => [2, 0, 0, 0],
+        '╺' => [0, 2, 0, 0],
+        '╻' => [0, 0, 2, 0],
+        '╼' => [0, 2, 0, 1],
+        '╽' => [1, 0, 2, 0],
+        '╾' => [0, 1, 0, 2],
+        '╿' => [2, 0, 1, 0],
+        _ => return None,
+    };
+    Some(a)
+}
+
+/// The arc's direction from the cell centre: (+1 right / -1 left, +1 down / -1 up).
+fn rounded(c: char) -> Option<(f32, f32)> {
+    match c {
+        '╭' => Some((1.0, 1.0)),
+        '╮' => Some((-1.0, 1.0)),
+        '╯' => Some((-1.0, -1.0)),
+        '╰' => Some((1.0, -1.0)),
+        _ => None,
+    }
+}
+
+/// A block element as a rectangle in cell fractions `[x0, y0, x1, y1]` and its coverage.
+fn block(c: char) -> Option<[f32; 5]> {
+    let e = |n: u32| n as f32 / 8.0;
+    let b = match c {
+        '▀' => [0.0, 0.0, 1.0, 0.5, 1.0],
+        '▁'..='▇' => [0.0, 1.0 - e(c as u32 - 0x2580), 1.0, 1.0, 1.0],
+        '█' => [0.0, 0.0, 1.0, 1.0, 1.0],
+        '▉'..='▏' => [0.0, 0.0, e(0x2590 - c as u32), 1.0, 1.0],
+        '▐' => [0.5, 0.0, 1.0, 1.0, 1.0],
+        '░' => [0.0, 0.0, 1.0, 1.0, 0.25],
+        '▒' => [0.0, 0.0, 1.0, 1.0, 0.5],
+        '▓' => [0.0, 0.0, 1.0, 1.0, 0.75],
+        '▔' => [0.0, 0.0, 1.0, e(1), 1.0],
+        '▕' => [e(7), 0.0, 1.0, 1.0, 1.0],
+        _ => return None,
+    };
+    Some(b)
+}

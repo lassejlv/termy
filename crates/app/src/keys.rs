@@ -1,0 +1,281 @@
+//! Keys from Rune to the terminal: window shortcuts first, then every other key encoded for the
+//! application (legacy xterm or kitty, as the terminal's modes say).
+
+use rune::{Key as RuneKey, KeyEvent as RuneKeyEvent, KeyPlatform, PhysicalKeyCode, Tx};
+use termy_engine::{Key, KeyAction, KeyEvent, Keypad, KittyFlags, Mods, encode_key};
+
+use crate::app::{Shortcut, Term};
+
+/// Every key the window gets, before Rune's focus navigation (so Tab reaches the shell).
+pub fn on_key(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
+    tx.instant();
+    if let Some(shortcut) = shortcut(ev, tx.key_platform(), s.modes.alt_screen) {
+        s.touch(tx);
+        s.run(shortcut, tx);
+        return true;
+    }
+    let action = if tx.key_repeat() {
+        KeyAction::Repeat
+    } else {
+        KeyAction::Press
+    };
+    send(s, ev, action, tx)
+}
+
+/// Key releases, which only the kitty protocol's event types report.
+pub fn on_key_up(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
+    if s.modes.kitty_flags & KittyFlags::REPORT_EVENT_TYPES == 0 {
+        return false;
+    }
+    tx.instant();
+    send(s, ev, KeyAction::Release, tx)
+}
+
+fn send(s: &mut Term, ev: &RuneKeyEvent, action: KeyAction, tx: &mut Tx) -> bool {
+    let input = Input {
+        physical: tx.physical_key(),
+        base: tx.key_base(),
+        caps_lock: tx.key_modifier_state().caps_lock(),
+        num_lock: tx.key_modifier_state().num_lock(),
+        mac: tx.key_platform() == KeyPlatform::Mac,
+    };
+    let Some(key) = engine_key(ev, &input, action) else {
+        return false;
+    };
+    if action != KeyAction::Release {
+        s.touch(tx);
+    }
+    s.send_with(|modes, out| encode_key(&key, modes, out));
+    true
+}
+
+/// The window shortcuts: copy and paste (⌘C/⌘V on macOS, Ctrl+Shift+C/V and Shift+Insert
+/// elsewhere) and Shift+PageUp/PageDown through history on the primary screen.
+pub fn shortcut(ev: &RuneKeyEvent, platform: KeyPlatform, alt_screen: bool) -> Option<Shortcut> {
+    let m = &ev.mods;
+    let mac = platform == KeyPlatform::Mac;
+    let only_shift = m.shift && !m.ctrl && !m.alt && !m.logo;
+    match &ev.key {
+        RuneKey::Command(c) => {
+            let chord = if mac {
+                m.cmd && !m.ctrl && !m.alt && !m.shift
+            } else {
+                m.ctrl && m.shift && !m.alt && !m.logo
+            };
+            match c.to_ascii_lowercase() {
+                'c' if chord => Some(Shortcut::Copy),
+                'v' if chord => Some(Shortcut::Paste),
+                _ => None,
+            }
+        }
+        RuneKey::Insert if !mac && only_shift => Some(Shortcut::Paste),
+        RuneKey::PageUp if only_shift && !alt_screen => Some(Shortcut::Page(1)),
+        RuneKey::PageDown if only_shift && !alt_screen => Some(Shortcut::Page(-1)),
+        _ => None,
+    }
+}
+
+/// What Rune knows about a key beyond its `KeyEvent`.
+#[derive(Clone, Copy, Default)]
+pub struct Input {
+    pub physical: Option<PhysicalKeyCode>,
+    /// The character the key types with no modifiers on the current layout.
+    pub base: Option<char>,
+    pub caps_lock: bool,
+    pub num_lock: bool,
+    pub mac: bool,
+}
+
+/// The engine's view of a Rune key; `None` for keys a terminal doesn't send (media keys, lone
+/// modifiers).
+pub fn engine_key<'a>(
+    ev: &'a RuneKeyEvent,
+    input: &Input,
+    action: KeyAction,
+) -> Option<KeyEvent<'a>> {
+    let m = &ev.mods;
+    let mut mods = Mods::NONE;
+    for (held, bit) in [
+        (m.shift, Mods::SHIFT),
+        (m.alt, Mods::ALT),
+        (m.ctrl, Mods::CTRL),
+        (m.logo, Mods::SUPER),
+        (input.caps_lock, Mods::CAPS_LOCK),
+        (input.num_lock, Mods::NUM_LOCK),
+    ] {
+        if held {
+            mods |= bit;
+        }
+    }
+    let keypad = input.physical.and_then(|code| keypad(code, &ev.key));
+    let named = |key: Key| keypad.unwrap_or(key);
+    let (key, text) = match &ev.key {
+        RuneKey::Text(text) => {
+            let c = input
+                .base
+                .or_else(|| single(text).map(|c| c.to_lowercase().next().unwrap_or(c)))?;
+            // Text an Option (macOS) or AltGr (Ctrl+Alt elsewhere) layout produced is the
+            // character itself, not a chord.
+            let composed =
+                single(text).is_some_and(|t| t != c && t.to_lowercase().next() != Some(c));
+            if composed && input.mac && m.alt && !m.ctrl {
+                mods = mods.without(Mods::ALT);
+            } else if composed && !input.mac && m.ctrl && m.alt {
+                mods = mods.without(Mods::ALT).without(Mods::CTRL);
+            }
+            (keypad.unwrap_or(Key::Char(c)), text.as_str())
+        }
+        RuneKey::Command(c) => (Key::Char(input.base.unwrap_or(*c)), ""),
+        RuneKey::Enter => (named(Key::Enter), ""),
+        RuneKey::Tab => (Key::Tab, ""),
+        RuneKey::Backspace => (Key::Backspace, ""),
+        RuneKey::Escape => (Key::Escape, ""),
+        RuneKey::Up => (named(Key::Up), ""),
+        RuneKey::Down => (named(Key::Down), ""),
+        RuneKey::Left => (named(Key::Left), ""),
+        RuneKey::Right => (named(Key::Right), ""),
+        RuneKey::Home => (named(Key::Home), ""),
+        RuneKey::End => (named(Key::End), ""),
+        RuneKey::PageUp => (named(Key::PageUp), ""),
+        RuneKey::PageDown => (named(Key::PageDown), ""),
+        RuneKey::Insert => (named(Key::Insert), ""),
+        RuneKey::Delete => (named(Key::Delete), ""),
+        RuneKey::Function(n) => (Key::F(*n), ""),
+        RuneKey::CapsLock => (Key::CapsLock, ""),
+        RuneKey::NumLock => (Key::NumLock, ""),
+        RuneKey::ScrollLock => (Key::ScrollLock, ""),
+        RuneKey::PrintScreen => (Key::PrintScreen, ""),
+        RuneKey::Pause => (Key::Pause, ""),
+        RuneKey::ContextMenu => (Key::Menu, ""),
+        _ => return None,
+    };
+    let shifted_key = (m.shift).then(|| single(text)).flatten();
+    let base_layout_key = input.physical.and_then(us_key);
+    Some(KeyEvent {
+        key,
+        mods,
+        action,
+        text,
+        shifted_key,
+        base_layout_key,
+    })
+}
+
+fn single(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    chars.next().filter(|_| chars.next().is_none())
+}
+
+/// The keypad key behind a key event, by where the key sits.
+fn keypad(code: PhysicalKeyCode, key: &RuneKey) -> Option<Key> {
+    use PhysicalKeyCode as P;
+    // With Num Lock off the digit keys move the cursor: the logical key says which.
+    let moved = || match key {
+        RuneKey::Up => Some(Keypad::Up),
+        RuneKey::Down => Some(Keypad::Down),
+        RuneKey::Left => Some(Keypad::Left),
+        RuneKey::Right => Some(Keypad::Right),
+        RuneKey::Home => Some(Keypad::Home),
+        RuneKey::End => Some(Keypad::End),
+        RuneKey::PageUp => Some(Keypad::PageUp),
+        RuneKey::PageDown => Some(Keypad::PageDown),
+        RuneKey::Insert => Some(Keypad::Insert),
+        RuneKey::Delete => Some(Keypad::Delete),
+        _ => None,
+    };
+    let digit = |d: Keypad| {
+        if matches!(key, RuneKey::Text(_)) {
+            Some(d)
+        } else {
+            moved().or(Some(Keypad::Begin))
+        }
+    };
+    let pad = match code {
+        P::Numpad0 => digit(Keypad::D0)?,
+        P::Numpad1 => digit(Keypad::D1)?,
+        P::Numpad2 => digit(Keypad::D2)?,
+        P::Numpad3 => digit(Keypad::D3)?,
+        P::Numpad4 => digit(Keypad::D4)?,
+        P::Numpad5 => digit(Keypad::D5)?,
+        P::Numpad6 => digit(Keypad::D6)?,
+        P::Numpad7 => digit(Keypad::D7)?,
+        P::Numpad8 => digit(Keypad::D8)?,
+        P::Numpad9 => digit(Keypad::D9)?,
+        P::NumpadDecimal => digit(Keypad::Decimal)?,
+        P::NumpadDivide => Keypad::Divide,
+        P::NumpadMultiply => Keypad::Multiply,
+        P::NumpadSubtract => Keypad::Subtract,
+        P::NumpadAdd => Keypad::Add,
+        P::NumpadEnter => Keypad::Enter,
+        P::NumpadEqual => Keypad::Equal,
+        P::NumpadComma => Keypad::Separator,
+        _ => return None,
+    };
+    Some(Key::Keypad(pad))
+}
+
+/// The character of the key at the same place on a US layout (kitty's base layout key).
+fn us_key(code: PhysicalKeyCode) -> Option<char> {
+    use PhysicalKeyCode as P;
+    const LETTERS: [PhysicalKeyCode; 26] = [
+        P::KeyA,
+        P::KeyB,
+        P::KeyC,
+        P::KeyD,
+        P::KeyE,
+        P::KeyF,
+        P::KeyG,
+        P::KeyH,
+        P::KeyI,
+        P::KeyJ,
+        P::KeyK,
+        P::KeyL,
+        P::KeyM,
+        P::KeyN,
+        P::KeyO,
+        P::KeyP,
+        P::KeyQ,
+        P::KeyR,
+        P::KeyS,
+        P::KeyT,
+        P::KeyU,
+        P::KeyV,
+        P::KeyW,
+        P::KeyX,
+        P::KeyY,
+        P::KeyZ,
+    ];
+    const DIGITS: [PhysicalKeyCode; 10] = [
+        P::Digit0,
+        P::Digit1,
+        P::Digit2,
+        P::Digit3,
+        P::Digit4,
+        P::Digit5,
+        P::Digit6,
+        P::Digit7,
+        P::Digit8,
+        P::Digit9,
+    ];
+    if let Some(i) = LETTERS.iter().position(|&k| k == code) {
+        return Some((b'a' + i as u8) as char);
+    }
+    if let Some(i) = DIGITS.iter().position(|&k| k == code) {
+        return Some((b'0' + i as u8) as char);
+    }
+    Some(match code {
+        P::Backquote => '`',
+        P::Minus => '-',
+        P::Equal => '=',
+        P::BracketLeft => '[',
+        P::BracketRight => ']',
+        P::Backslash => '\\',
+        P::Semicolon => ';',
+        P::Quote => '\'',
+        P::Comma => ',',
+        P::Period => '.',
+        P::Slash => '/',
+        P::Space => ' ',
+        _ => return None,
+    })
+}

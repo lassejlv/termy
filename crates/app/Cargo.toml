@@ -8,6 +8,24 @@ publish.workspace = true
 
 [dependencies]
 termy-engine.workspace = true
+# Rune is pre-release: one `dev` commit (2026-12-11) for the crate and the workspace's
+# [patch.crates-io] table. Defaults minus spellcheck, PDF preview, web video, macOS media and the
+# web-only JSPI runner, none of which a terminal uses.
+rune = { git = "https://github.com/anomalyco/rune", rev = "d49e7d60585683154547386bded37d0e7a5839f6", default-features = false, features = [
+    "accessibility",
+    "dbus",
+    "embedded-fonts",
+    "metal-backend",
+    "png",
+    "svg",
+    "wayland-csd-frame",
+    "wayland-csd-title",
+    "x11",
+] }
+
+[features]
+# Headless agent tooling (--snap, --tree, --script) in release builds; debug builds always have it.
+tooling = ["rune/tooling"]
 
 [lints]
 workspace = true
