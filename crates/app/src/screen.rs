@@ -16,7 +16,7 @@ use termy_engine::{
 use crate::caret::{Caret, caret};
 use crate::metrics::Metrics;
 use crate::search::Found;
-use crate::selection::{self, Selection};
+use crate::selection::Selection;
 use crate::{boxdraw, colors};
 
 /// What a sync draws with besides the terminal.
@@ -77,7 +77,7 @@ pub struct Screen {
     blank: Option<Rc<GridRow>>,
     cols: u16,
     /// Absolute line of viewport row 0 at the last sync.
-    top: usize,
+    top: u64,
     pub window_bg: Rgb,
     pub reverse: bool,
     pub caret: Option<Caret>,
@@ -116,7 +116,7 @@ impl Screen {
             || usize::from(rows) != self.rows.len()
             || window_bg != self.window_bg
             || reverse != self.reverse;
-        let top = selection::line_of(t, 0);
+        let top = t.viewport_line(0);
         std::mem::swap(&mut self.rows, &mut self.prev);
         self.rows.clear();
         let mut out = Synced::default();
@@ -127,7 +127,7 @@ impl Screen {
                 self.rows.push(self.prev[yi].clone());
                 continue;
             }
-            let line = top + yi;
+            let line = top + u64::from(y);
             let selected = look.selection.and_then(|s| s.columns(line, cols));
             let (content, blinks) = fingerprint(t, y, look);
             let mut key = mix(
@@ -144,7 +144,9 @@ impl Screen {
                     u64::from(a) << 32 | u64::from(b) << 1 | u64::from(current),
                 );
             }
-            let before = line.checked_sub(self.top).and_then(|i| self.prev.get(i));
+            let before = line
+                .checked_sub(self.top)
+                .and_then(|i| self.prev.get(usize::try_from(i).ok()?));
             if before.is_some_and(|b| b.content != content)
                 && look
                     .selection

@@ -49,6 +49,14 @@ impl Terminal {
         self.lines().end - self.rows() as u64 - self.display_offset as u64 + y as u64
     }
 
+    /// The row of absolute `line` on the active screen, scrollback included; `None` for a line
+    /// that has left the scrollback or doesn't exist yet. Reads history without scrolling the
+    /// viewport (selections, copying).
+    pub fn line_row(&self, line: u64) -> Option<RowView<'_>> {
+        let index = usize::try_from(line.checked_sub(self.grid.first_line())?).ok()?;
+        (index < self.grid.total_lines()).then(|| self.grid.line(index))
+    }
+
     /// The viewport row showing absolute `line`, if it is visible.
     pub fn line_viewport_row(&self, line: u64) -> Option<u16> {
         let top = self.viewport_line(0);

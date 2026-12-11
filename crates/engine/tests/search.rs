@@ -140,6 +140,43 @@ fn positions_survive_scrolling_and_eviction() {
 }
 
 #[test]
+fn rows_by_absolute_line_survive_eviction() {
+    let mut t = Terminal::new(TerminalOptions {
+        cols: 10,
+        rows: 2,
+        scrollback_lines: 3,
+        ..Default::default()
+    });
+    t.feed(b"zero\r\none\r\ntwo");
+    let text = |t: &Terminal, line: u64| {
+        t.line_row(line).map(|row| {
+            row.cells()
+                .iter()
+                .filter_map(|c| c.char())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+    };
+    assert_eq!(text(&t, 0).as_deref(), Some("zero"));
+    assert_eq!(text(&t, 2).as_deref(), Some("two"));
+    assert_eq!(text(&t, 3), None);
+    for i in 3..7 {
+        t.feed(format!("\r\n{i}").as_bytes());
+    }
+    assert_eq!(t.lines(), 2..7);
+    assert_eq!(text(&t, 1), None, "evicted");
+    assert_eq!(text(&t, 2).as_deref(), Some("two"));
+    assert_eq!(text(&t, 6).as_deref(), Some("6"));
+    t.scroll_display(2);
+    assert_eq!(
+        text(&t, 4).as_deref(),
+        Some("4"),
+        "independent of the viewport"
+    );
+}
+
+#[test]
 fn viewport_mapping_and_scrolling_to_a_line() {
     let mut t = run(10, 3, "a\r\nb\r\nc\r\nd\r\ne");
     assert_eq!(t.lines(), 0..5);

@@ -1,15 +1,8 @@
 //! Mouse selection over the terminal's lines: cells, words (double click) or whole lines
-//! (triple click), kept in absolute line numbers so it stays on its text while the view scrolls
-//! through history.
+//! (triple click), kept in the engine's absolute line numbers so it stays on its text while
+//! the view scrolls through history and while a full scrollback drops its oldest lines.
 
-use termy_engine::{CellFlags, RowView, Terminal};
-
-/// A cell by absolute line (0 is the oldest line of scrollback) and column.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Point {
-    pub line: usize,
-    pub col: u16,
-}
+use termy_engine::{CellFlags, Point, RowView, Terminal};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unit {
@@ -41,7 +34,7 @@ pub struct Selection {
 const WORD_BREAKS: &str = "\"'`()[]{}<>|;,│";
 
 impl Selection {
-    pub fn start(t: &mut Terminal, at: Point, unit: Unit) -> Selection {
+    pub fn start(t: &Terminal, at: Point, unit: Unit) -> Selection {
         let mut s = Selection {
             anchor: at,
             unit,
@@ -53,7 +46,7 @@ impl Selection {
         s
     }
 
-    pub fn extend(&mut self, t: &mut Terminal, to: Point) {
+    pub fn extend(&mut self, t: &Terminal, to: Point) {
         if self.unit == Unit::Cell && to == self.anchor && self.span.is_none() {
             return;
         }
@@ -65,8 +58,8 @@ impl Selection {
         self.span = Some(expand(t, a, b, self.unit));
     }
 
-    /// The selected columns of `line` as `start..end`, if any.
-    pub fn columns(&self, line: usize, cols: u16) -> Option<(u16, u16)> {
+    /// The selected columns of absolute `line` as `start..end`, if any.
+    pub fn columns(&self, line: u64, cols: u16) -> Option<(u16, u16)> {
         let (a, b) = self.span?;
         if line < a.line || line > b.line {
             return None;
@@ -81,47 +74,35 @@ impl Selection {
     }
 
     /// The lines the selection covers, inclusive.
-    pub fn lines(&self) -> Option<(usize, usize)> {
+    pub fn lines(&self) -> Option<(u64, u64)> {
         self.span.map(|(a, b)| (a.line, b.line))
     }
 
-    /// Moves the selection by `delta` lines (negative: towards older lines), as when the oldest
-    /// line of a full scrollback is dropped. Returns false when it would leave the buffer.
-    pub fn shift(&mut self, delta: isize) -> bool {
-        let mv = |p: &mut Point| match p.line.checked_add_signed(delta) {
-            Some(line) => {
-                p.line = line;
-                true
-            }
-            None => false,
-        };
-        let mut ok = mv(&mut self.anchor);
-        if let Some((a, b)) = &mut self.span {
-            ok &= mv(a) && mv(b);
-        }
-        ok
+    /// The oldest line the selection reaches, its anchor while it covers nothing yet.
+    pub fn first_line(&self) -> u64 {
+        self.span.map_or(self.anchor.line, |(a, _)| a.line)
     }
 
     /// The selected text: rows' trailing blanks dropped, lines joined by `\n` except where the
     /// terminal wrapped one line onto the next.
-    pub fn text(&self, t: &mut Terminal) -> String {
+    pub fn text(&self, t: &Terminal) -> String {
         let Some((a, b)) = self.span else {
             return String::new();
         };
         let cols = t.cols();
         let mut out = String::new();
         for line in a.line..=b.line {
+            let Some(row) = t.line_row(line) else {
+                continue;
+            };
             let (c0, c1) = self.columns(line, cols).unwrap_or((0, 0));
-            let wrapped = with_line(t, line, |row, t| {
-                let start = out.len();
-                for x in c0..c1 {
-                    push_cell(&mut out, t, &row, x);
-                }
-                let keep = out[start..].trim_end_matches(' ').len();
-                out.truncate(start + keep);
-                row.wrapped()
-            });
-            if line != b.line && !(wrapped && c1 == cols) {
+            let start = out.len();
+            for x in c0..c1 {
+                push_cell(&mut out, t, &row, x);
+            }
+            let keep = out[start..].trim_end_matches(' ').len();
+            out.truncate(start + keep);
+            if line != b.line && !(row.wrapped() && c1 == cols) {
                 out.push('\n');
             }
         }
@@ -140,33 +121,40 @@ fn push_cell(out: &mut String, t: &Terminal, row: &RowView<'_>, x: u16) {
     }
 }
 
+/// Whether absolute `line` continues on the next line (a soft wrap).
+fn wraps(t: &Terminal, line: u64) -> bool {
+    t.line_row(line).is_some_and(|row| row.wrapped())
+}
+
 /// Grows `a..=b` to whole words or lines.
-fn expand(t: &mut Terminal, a: Point, b: Point, unit: Unit) -> (Point, Point) {
+fn expand(t: &Terminal, a: Point, b: Point, unit: Unit) -> (Point, Point) {
     let last = t.cols().saturating_sub(1);
     match unit {
         Unit::Cell => (a, b),
         Unit::Word => {
-            let start = with_line(t, a.line, |row, t| word_edge(t, &row, a.col, false));
-            let end = with_line(t, b.line, |row, t| word_edge(t, &row, b.col, true));
+            let edge = |p: Point, forward| {
+                t.line_row(p.line)
+                    .map_or(p.col, |row| word_edge(t, &row, p.col, forward))
+            };
             (
                 Point {
                     line: a.line,
-                    col: start,
+                    col: edge(a, false),
                 },
                 Point {
                     line: b.line,
-                    col: end,
+                    col: edge(b, true),
                 },
             )
         }
         Unit::Line => {
+            let lines = t.lines();
             let mut first = a.line;
-            while first > 0 && with_line(t, first - 1, |row, _| row.wrapped()) {
+            while first > lines.start && wraps(t, first - 1) {
                 first -= 1;
             }
             let mut end = b.line;
-            let bottom = t.history_len() + usize::from(t.rows()) - 1;
-            while end < bottom && with_line(t, end, |row, _| row.wrapped()) {
+            while end + 1 < lines.end && wraps(t, end) {
                 end += 1;
             }
             (
@@ -216,33 +204,4 @@ fn word_edge(t: &Terminal, row: &RowView<'_>, col: u16, forward: bool) -> u16 {
         }
     }
     x
-}
-
-/// Runs `f` on absolute line `line`, scrolling the viewport to it and back when it isn't on
-/// screen (the engine reads rows through the viewport).
-pub fn with_line<R>(
-    t: &mut Terminal,
-    line: usize,
-    f: impl FnOnce(RowView<'_>, &Terminal) -> R,
-) -> R {
-    let rows = usize::from(t.rows());
-    let history = t.history_len();
-    let offset = t.display_offset();
-    let line = line.min(history + rows - 1);
-    let top = history - offset;
-    if (top..top + rows).contains(&line) {
-        return f(t.viewport_row((line - top) as u16), t);
-    }
-    let target = history.saturating_sub(line);
-    let delta = target as isize - offset as isize;
-    t.scroll_display(delta);
-    let y = line + target - history;
-    let r = f(t.viewport_row(y as u16), t);
-    t.scroll_display(-delta);
-    r
-}
-
-/// The absolute line shown on viewport row `y`.
-pub fn line_of(t: &Terminal, y: u16) -> usize {
-    t.history_len() - t.display_offset() + usize::from(y)
 }

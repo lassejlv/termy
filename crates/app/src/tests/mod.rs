@@ -749,3 +749,4 @@ fn feed_only(rt: &mut Runtime<Term>, bytes: &str) {
 
 mod live;
 mod search;
+mod selection;

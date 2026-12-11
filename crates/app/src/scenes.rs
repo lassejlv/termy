@@ -3,8 +3,10 @@
 
 use std::fmt::Write;
 
+use termy_engine::Point;
+
 use crate::app::{Term, View};
-use crate::selection::{Point, Unit};
+use crate::selection::Unit;
 
 /// A scene's name and how it changes the first state.
 pub type Scene = (&'static str, fn(&mut Term));

@@ -1,0 +1,49 @@
+//! Selection and copy: what is selected stays on its text, and the copied text matches what is
+//! drawn selected.
+
+use super::*;
+
+/// A window whose terminal keeps `lines` of scrollback, showing `output`.
+fn with_scrollback(output: &str, lines: usize) -> Runtime<Term> {
+    let output = output.to_owned();
+    runtime_with("", move |t| {
+        t.config.scrollback.lines = lines;
+        t.show(output.as_bytes());
+    })
+}
+
+fn wheel(rt: &mut Runtime<Term>, lines: f32) {
+    let (x, y) = cell(rt, 10, 10);
+    let dy = rt.state.metrics.cell_h * lines;
+    rt.wheel_event(WheelEvent::new(0.0, dy).at(x, y));
+    rt.frame(FRAME);
+}
+
+#[test]
+fn a_selection_keeps_its_text_while_a_full_scrollback_drops_lines() {
+    let lines: String = (0..60).map(|i| format!("line {i}\r\n")).collect();
+    let mut rt = with_scrollback(&lines, 20);
+    wheel(&mut rt, 10.0);
+    click(&mut rt, (2, 0), 3);
+    assert_eq!(rt.state.selected_text(), "line 27");
+    wheel(&mut rt, -10.0);
+    feed(&mut rt, "more 1\r\nmore 2\r\nmore 3\r\n");
+    assert_eq!(
+        rt.state.selected_text(),
+        "line 27",
+        "the selection in history follows its line as older ones are dropped"
+    );
+    click(&mut rt, (2, 20), 3);
+    assert_eq!(rt.state.selected_text(), "more 1");
+    feed(&mut rt, "more 4\r\nmore 5\r\n");
+    assert_eq!(
+        rt.state.selected_text(),
+        "more 1",
+        "a selection on screen moves up with its line"
+    );
+    feed(&mut rt, &"evict\r\n".repeat(40));
+    assert!(
+        rt.state.selection.is_none(),
+        "a selection whose line left the scrollback ends"
+    );
+}

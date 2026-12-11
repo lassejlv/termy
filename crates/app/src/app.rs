@@ -7,7 +7,8 @@ use std::time::Duration;
 use rune::{App, AppSpec, Ime, Tx, Waker, WindowHandle};
 use termy_engine::config::{Theme, Watch};
 use termy_engine::{
-    Config, Event, Hyperlink, InputModes, Session, SessionOptions, encode_focus, encode_paste,
+    Config, Event, Hyperlink, InputModes, Point, Session, SessionOptions, encode_focus,
+    encode_paste,
 };
 
 use crate::backend::Backend;
@@ -16,7 +17,7 @@ use crate::mouse::Pointer;
 use crate::reload::Notice;
 use crate::screen::{Look, Screen};
 use crate::search::{Found, Search};
-use crate::selection::{self, Point, Selection, Unit};
+use crate::selection::{Selection, Unit};
 use crate::{keys, scenes, view};
 
 /// Half a blink cycle.
@@ -73,9 +74,9 @@ pub struct Term {
     pub bell: Option<f64>,
     /// When the frame started waiting for a synchronized update to end.
     hold_since: Option<f64>,
-    /// History length, view offset and alternate screen at the last refresh, to keep the
-    /// selection on its text while output moves lines.
-    last_view: (usize, usize, bool),
+    /// The alternate screen was showing at the last refresh: switching screens ends the
+    /// selection.
+    alt_screen: bool,
     /// The native window, for the bell's attention request; none headless.
     window: Option<WindowHandle>,
     /// Scratch for encoded input.
@@ -179,7 +180,7 @@ impl Term {
             cwd: None,
             bell: None,
             hold_since: None,
-            last_view: (0, 0, false),
+            alt_screen: false,
             window: None,
             out: Vec::new(),
         }
@@ -224,7 +225,7 @@ impl Term {
             selection,
             config,
             modes,
-            last_view,
+            alt_screen,
             hover,
             dark,
             text_blink_off,
@@ -236,16 +237,10 @@ impl Term {
             _ => &config.theme,
         };
         let synced = backend.with_terminal(|t| {
-            let now = (t.history_len(), t.display_offset(), t.is_alt_screen());
-            if let Some(sel) = selection.as_mut() {
-                let (history, offset, alt) = *last_view;
-                let moved = now.0 == history && now.1 > offset;
-                if now.2 != alt
-                    || now.0 < history
-                    || (moved && !sel.shift(offset as isize - now.1 as isize))
-                {
-                    *selection = None;
-                }
+            if selection.is_some_and(|sel| {
+                t.is_alt_screen() != *alt_screen || sel.first_line() < t.lines().start
+            }) {
+                *selection = None;
             }
             let delta = match view {
                 View::Keep => 0,
@@ -257,7 +252,7 @@ impl Term {
             if delta != 0 {
                 t.scroll_display(delta);
             }
-            *last_view = (t.history_len(), t.display_offset(), t.is_alt_screen());
+            *alt_screen = t.is_alt_screen();
             *modes = t.input_modes();
             if let Some(search) = search.as_mut() {
                 search.find_visible(t);
@@ -344,7 +339,7 @@ impl Term {
     /// The absolute point of viewport cell `(col, row)`.
     pub fn point(&mut self, col: u16, row: u16) -> Option<Point> {
         self.backend.with_terminal(|t| Point {
-            line: selection::line_of(t, row),
+            line: t.viewport_line(row),
             col,
         })
     }

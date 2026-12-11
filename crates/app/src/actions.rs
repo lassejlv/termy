@@ -5,13 +5,13 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use rune::{Tx, WindowSpec, open_window};
-use termy_engine::Direction;
 use termy_engine::config::Action;
+use termy_engine::{Direction, Point};
 
 use crate::app::{self, Term, View};
 use crate::metrics::Metrics;
 use crate::screen::Screen;
-use crate::selection::{Point, Selection, Unit};
+use crate::selection::{Selection, Unit};
 
 /// Font sizes the font size actions stay within, in points.
 const FONT_SIZES: std::ops::RangeInclusive<f32> = 4.0..=200.0;
@@ -72,11 +72,7 @@ impl Term {
             if output.is_empty() {
                 return None;
             }
-            let first = t.lines().start;
-            let at = |line: u64| Point {
-                line: (line - first) as usize,
-                col: 0,
-            };
+            let at = |line: u64| Point { line, col: 0 };
             let mut selection = Selection::start(t, at(output.start), Unit::Line);
             selection.extend(t, at(output.end - 1));
             let view = match t.line_viewport_row(output.start) {
