@@ -48,6 +48,12 @@ pub(super) fn text_prefix(bytes: &[u8], max: usize) -> String {
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
+/// `bytes` as text when it is UTF-8 without control characters and at most `max` bytes.
+pub(super) fn plain_text(bytes: &[u8], max: usize) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok().filter(|t| t.len() <= max)?;
+    (!text.chars().any(char::is_control)).then(|| text.to_owned())
+}
+
 pub(super) fn split_once(data: &[u8], sep: u8) -> (&[u8], &[u8]) {
     match data.iter().position(|&b| b == sep) {
         Some(i) => (&data[..i], &data[i + 1..]),
@@ -114,7 +120,9 @@ impl Terminal {
             110..=119 => self.osc_reset_dynamic(command),
             133 => self.osc_shell_mark(rest),
             777 => self.osc_rxvt(rest),
+            1337 => self.osc_iterm(rest, st),
             7501 => self.osc_program_status(rest, st),
+            21337 => self.osc_session_status(rest),
             30001 => self.push_colors(&Params::default()),
             30101 => self.pop_colors(&Params::default()),
             _ => {}

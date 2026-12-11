@@ -93,3 +93,61 @@ fn marks_prompts_and_commands() {
         termy_terminal_free(t);
     }
 }
+
+#[test]
+fn iterm_user_vars_badge_marks_and_session_status() {
+    let t = termy_terminal_new(20, 4, 100);
+    feed(
+        t,
+        "\x1b]1337;SetUserVar=branch=bWFpbg==\x07\x1b]1337;SetMark\x07",
+    );
+    feed(
+        t,
+        "\x1b]1337;SetBadgeFormat=Y2k=\x07\x1b]1337;RequestAttention=once\x07",
+    );
+    feed(t, "\x1b]21337;status=Thinking;indicator=#102030\x07");
+    unsafe {
+        let (mut text, mut len) = (std::ptr::null(), 0);
+        assert_eq!(
+            termy_terminal_user_var(t, c"branch".as_ptr(), 6, &mut text, &mut len),
+            TERMY_OK
+        );
+        assert_eq!(std::slice::from_raw_parts(text.cast::<u8>(), len), b"main");
+        assert_eq!(
+            termy_terminal_user_var(t, c"nope".as_ptr(), 4, &mut text, &mut len),
+            TERMY_ERR_NOT_FOUND
+        );
+        assert_eq!(termy_terminal_badge(t, &mut text, &mut len), TERMY_OK);
+        assert_eq!(std::slice::from_raw_parts(text.cast::<u8>(), len), b"ci");
+        let (mut marks, mut exit) = (0, 0);
+        assert_eq!(
+            termy_terminal_line_marks(t, 0, &mut marks, &mut exit),
+            TERMY_OK
+        );
+        assert_eq!(marks, TERMY_MARK_BOOKMARK);
+
+        let mut ev = std::mem::zeroed::<TermyEvent>();
+        let mut kinds = Vec::new();
+        while termy_terminal_next_event(t, &mut ev) {
+            let data = if ev.len == 0 {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(ev.data, ev.len)
+            };
+            kinds.push((ev.kind, data.to_vec()));
+        }
+        assert_eq!(
+            kinds,
+            [
+                (TERMY_EVENT_USER_VAR, b"branch".to_vec()),
+                (TERMY_EVENT_BADGE, b"ci".to_vec()),
+                (TERMY_EVENT_ATTENTION, b"once".to_vec()),
+                (TERMY_EVENT_PROGRAM_STATUS, Vec::new()),
+            ]
+        );
+        let mut record = std::mem::zeroed::<TermyStatusRecord>();
+        assert_eq!(termy_terminal_status_record(t, 0, &mut record), TERMY_OK);
+        assert_eq!((record.indicator, record.title_color), (0x102030, -1));
+        termy_terminal_free(t);
+    }
+}

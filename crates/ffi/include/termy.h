@@ -314,6 +314,11 @@ typedef uint32_t termy_event_kind_t;
                                                termy_terminal_answer_notifications_alive */
 #define TERMY_EVENT_WINDOW_OP 15            /* XTWINOPS / OSC 1337 StealFocus asked for a window
                                                operation: termy_terminal_event_window_op */
+#define TERMY_EVENT_USER_VAR 16    /* OSC 1337 SetUserVar: data is the name; termy_terminal_user_var */
+#define TERMY_EVENT_REMOTE_HOST 17 /* OSC 1337 RemoteHost: data is user@host */
+#define TERMY_EVENT_ATTENTION 18   /* OSC 1337 RequestAttention: data is "once" (one Dock bounce),
+                                      "continuous" (until the user comes back) or "stop" */
+#define TERMY_EVENT_BADGE 19       /* OSC 1337 SetBadgeFormat: data is the badge, len 0 for none */
 
 typedef struct termy_event_t {
   termy_event_kind_t kind;
@@ -534,6 +539,8 @@ termy_result_t termy_terminal_progress(const termy_terminal_t *terminal,
  * shell prompt (OSC 133;A) and when the program exits (sessions tell the terminal
  * themselves; call termy_terminal_program_exited for a terminal you feed). At most 256
  * records, least recently updated first. TERMY_EVENT_PROGRAM_STATUS says they changed.
+ * iTerm2's OSC 21337 session status shows up as the root record (idle, with its colors)
+ * until the program sends OSC 7501, which wins.
  * Everything in a record is the program's text: show it as plain text, and say which
  * terminal it came from.
  * ---------------------------------------------------------------------------------------- */
@@ -565,6 +572,8 @@ typedef struct termy_status_record_t {
   size_t title_len;
   const char *msg;   /* one line: what it is doing, waiting for or finished */
   size_t msg_len;
+  int32_t indicator;   /* 0xRRGGBB tab dot color (OSC 21337), -1 for none */
+  int32_t title_color; /* 0xRRGGBB color of the title (OSC 21337 status-color), -1 for none */
 } termy_status_record_t;
 
 /* Number of records; 0 on NULL. */
@@ -590,12 +599,13 @@ typedef uint8_t termy_shell_marks_t;
 #define TERMY_MARK_DONE 0x08          /* a command finished (D) */
 #define TERMY_MARK_DONE_AT_START 0x10 /* ... at the start of the line, after its output */
 #define TERMY_MARK_CONTINUATION 0x20  /* a secondary prompt starts (PS2, continuation lines) */
+#define TERMY_MARK_BOOKMARK 0x40      /* a mark the program set (OSC 1337 SetMark) */
 
 /* Line's marks, and the exit status a command finished with on it (-1: none; 255 stands for
  * 255 and above). TERMY_ERR_NOT_FOUND for a line not on the active screen or its scrollback. */
 termy_result_t termy_terminal_line_marks(const termy_terminal_t *terminal, uint64_t line,
                                          termy_shell_marks_t *marks, int32_t *exit_status);
-/* The line of the next prompt after line from (forward) or the previous one before it;
+/* The line of the next prompt or bookmark after line from (forward) or the previous one before it;
  * from -1 starts at the oldest (forward) or the newest line. Secondary prompts don't count.
  * TERMY_ERR_NOT_FOUND when there is none. */
 termy_result_t termy_terminal_prompt_line(const termy_terminal_t *terminal, int64_t from,
@@ -628,6 +638,15 @@ termy_result_t termy_terminal_command_line(const termy_terminal_t *terminal, con
  * the shell's, not the start of a selection. Call it for a click released where it was
  * pressed, while mouse tracking is off. */
 bool termy_terminal_click_prompt(termy_terminal_t *terminal, uint64_t line, uint16_t col);
+
+/* User variable name (OSC 1337 SetUserVar, without "user."): UTF-8, not NUL-terminated,
+ * borrowed until the next mutating call. TERMY_ERR_NOT_FOUND when unset. */
+termy_result_t termy_terminal_user_var(const termy_terminal_t *terminal, const char *name,
+                                       size_t name_len, const char **value, size_t *len);
+/* The badge (OSC 1337 SetBadgeFormat): text to draw large and faint over the terminal, maybe
+ * several lines; NULL and 0 for none. Borrowed until the next mutating call. */
+termy_result_t termy_terminal_badge(const termy_terminal_t *terminal, const char **text,
+                                    size_t *len);
 
 /* ------------------------------------------------------------------------------------------
  * Rendering

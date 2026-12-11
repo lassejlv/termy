@@ -16,6 +16,7 @@ mod edit;
 mod esc;
 mod event;
 mod gc;
+mod iterm;
 mod kitty;
 mod line_size;
 mod lines;
@@ -30,6 +31,7 @@ mod print;
 mod progress;
 mod prompt;
 mod security;
+mod session_status;
 mod sgr;
 mod shell;
 mod status;
@@ -41,6 +43,7 @@ pub use clipboard::{ClipboardPolicy, ClipboardRead};
 pub use cursor::{CursorShape, CursorState};
 pub use damage::{Damage, Scroll};
 pub use event::Event;
+pub use iterm::Attention;
 pub use notify::{DesktopNotification, Occasion, Urgency};
 pub use osc::{Hyperlink, encode_clipboard_reply};
 pub use palette::{Palette, Rgb};
@@ -202,6 +205,9 @@ pub struct Terminal {
     title_stack: Vec<window::SavedTitles>,
     icon: String,
     window: WindowState,
+    badge: String,
+    user_vars: iterm::UserVars,
+    session_status: session_status::SessionStatus,
     security: SecurityPolicy,
     /// Size of a cell in pixels (width, height); 0 until the host sets it.
     cell_pixels: (u16, u16),
@@ -275,6 +281,9 @@ impl Terminal {
             title_stack: Vec::new(),
             icon: String::new(),
             window: WindowState::default(),
+            badge: String::new(),
+            user_vars: Default::default(),
+            session_status: Default::default(),
             security: opts.security,
             cell_pixels: (0, 0),
             kitty: [KittyFlags::default(); 2],

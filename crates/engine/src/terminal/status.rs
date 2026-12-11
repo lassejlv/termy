@@ -6,6 +6,7 @@
 use super::Terminal;
 use super::base64;
 use super::event::Event;
+use super::palette::Rgb;
 
 /// Most records kept; past it the least recently updated one is removed.
 const MAX_RECORDS: usize = 256;
@@ -13,9 +14,9 @@ const MAX_RECORDS: usize = 256;
 const MAX_SEQUENCE: usize = 4096;
 const MAX_KEY: usize = 16;
 const MAX_MSG_ENCODED: usize = 2732;
-const MAX_MSG: usize = 2048;
+pub(super) const MAX_MSG: usize = 2048;
 const MAX_TITLE_ENCODED: usize = 256;
-const MAX_TITLE: usize = 192;
+pub(super) const MAX_TITLE: usize = 192;
 const MAX_APP: usize = 32;
 const MAX_ID: usize = 128;
 const MAX_SEGMENT: usize = 32;
@@ -57,9 +58,31 @@ pub struct StatusRecord {
     app: Option<String>,
     title: Option<String>,
     msg: Option<String>,
+    indicator: Option<Rgb>,
+    title_color: Option<Rgb>,
 }
 
 impl StatusRecord {
+    /// The root record of an OSC 21337 session status: idle, with its colors.
+    pub(super) fn session(
+        title: Option<String>,
+        msg: Option<String>,
+        indicator: Option<Rgb>,
+        title_color: Option<Rgb>,
+    ) -> Self {
+        StatusRecord {
+            id: String::new(),
+            state: StatusState::Idle,
+            kind: None,
+            progress: None,
+            app: None,
+            title,
+            msg,
+            indicator,
+            title_color,
+        }
+    }
+
     /// `""` for the root record, else a `/`-separated path (`build/test` is a child of `build`).
     pub fn id(&self) -> &str {
         &self.id
@@ -93,12 +116,26 @@ impl StatusRecord {
     pub fn msg(&self) -> Option<&str> {
         self.msg.as_deref()
     }
+
+    /// The color of the tab's dot (OSC 21337 `indicator`; 7501 records have none).
+    pub fn indicator(&self) -> Option<Rgb> {
+        self.indicator
+    }
+
+    /// The title's color (OSC 21337 `status-color`).
+    pub fn title_color(&self) -> Option<Rgb> {
+        self.title_color
+    }
 }
 
 /// The records of one terminal, least recently updated first.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProgramStatus {
     records: Vec<StatusRecord>,
+    /// The program sent OSC 7501: OSC 21337 is ignored from then on.
+    native: bool,
+    /// The root record is an OSC 21337 session status.
+    session: bool,
 }
 
 impl ProgramStatus {
@@ -127,6 +164,29 @@ impl ProgramStatus {
 
     pub fn is_empty(&self) -> bool {
         self.records.is_empty()
+    }
+
+    pub(super) fn is_native(&self) -> bool {
+        self.native
+    }
+
+    /// Replaces the root record with an OSC 21337 status, or removes it (`None`).
+    pub(super) fn set_session(&mut self, record: Option<StatusRecord>) {
+        self.records.retain(|r| !r.id.is_empty());
+        self.session = record.is_some();
+        if let Some(record) = record {
+            self.set(record);
+        }
+    }
+
+    /// A 7501 report arrived: it takes over from OSC 21337.
+    fn go_native(&mut self) {
+        if !self.native {
+            self.native = true;
+            if self.session {
+                self.set_session(None);
+            }
+        }
     }
 
     fn set(&mut self, record: StatusRecord) {
@@ -180,6 +240,7 @@ impl Terminal {
         let Some(report) = parse(rest) else {
             return;
         };
+        self.status.go_native();
         match report {
             Report::Set(record) => self.status.set(record),
             Report::Clear(id) => self.status.clear(&id),
@@ -288,6 +349,8 @@ fn parse(body: &[u8]) -> Option<Report> {
             Some(m) => Some(text(m, MAX_MSG_ENCODED, MAX_MSG)?),
             None => None,
         },
+        indicator: None,
+        title_color: None,
     }))
 }
 

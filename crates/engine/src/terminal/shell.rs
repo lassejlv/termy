@@ -96,14 +96,17 @@ impl Terminal {
         });
     }
 
-    /// The absolute line of the next prompt (OSC 133;A) after line `from`
-    /// toward newer lines, or of the previous one before it toward older
-    /// lines, on the active screen; without `from`, from the oldest or the
-    /// newest line.
+    /// The absolute line of the next prompt (OSC 133;A) or mark (OSC 1337
+    /// SetMark) after line `from` toward newer lines, or of the previous one
+    /// before it toward older lines, on the active screen; without `from`, from
+    /// the oldest or the newest line.
     pub fn prompt_line(&self, from: Option<u64>, direction: Direction) -> Option<u64> {
         let (first, total) = (self.grid.first_line(), self.grid.total_lines());
         let index = |line: u64| line.saturating_sub(first).min(total as u64) as usize;
-        let prompt = |&i: &usize| self.grid.line(i).marks().contains(ShellMarks::PROMPT);
+        let prompt = |&i: &usize| {
+            let marks = self.grid.line(i).marks();
+            marks.contains(ShellMarks::PROMPT) || marks.contains(ShellMarks::BOOKMARK)
+        };
         let found = match direction {
             Direction::Forward => {
                 let start = from.map_or(0, |line| index(line.saturating_add(1)));

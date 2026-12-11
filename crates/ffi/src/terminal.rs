@@ -5,7 +5,7 @@ use std::ffi::c_char;
 use std::ptr::NonNull;
 
 use termy_engine::{
-    ClipboardPolicy, ClipboardRead, ColorScheme, Config, CursorShape, Event, Terminal,
+    Attention, ClipboardPolicy, ClipboardRead, ColorScheme, Config, CursorShape, Event, Terminal,
     TerminalOptions,
 };
 
@@ -36,6 +36,10 @@ pub const TERMY_EVENT_DESKTOP_NOTIFICATION: TermyEventKind = 12;
 pub const TERMY_EVENT_CLOSE_NOTIFICATION: TermyEventKind = 13;
 pub const TERMY_EVENT_NOTIFICATIONS_ALIVE: TermyEventKind = 14;
 pub const TERMY_EVENT_WINDOW_OP: TermyEventKind = 15;
+pub const TERMY_EVENT_USER_VAR: TermyEventKind = 16;
+pub const TERMY_EVENT_REMOTE_HOST: TermyEventKind = 17;
+pub const TERMY_EVENT_ATTENTION: TermyEventKind = 18;
+pub const TERMY_EVENT_BADGE: TermyEventKind = 19;
 
 pub type TermyClipboardRead = u32;
 pub const TERMY_CLIPBOARD_READ_ALLOW: TermyClipboardRead = 0;
@@ -436,6 +440,18 @@ pub unsafe extern "C" fn termy_terminal_next_event(
                 (TERMY_EVENT_NOTIFICATIONS_ALIVE, 0, id.as_bytes())
             }
             Event::WindowOp(_) => (TERMY_EVENT_WINDOW_OP, 0, &[][..]),
+            Event::UserVar { name } => (TERMY_EVENT_USER_VAR, 0, name.as_bytes()),
+            Event::RemoteHost(host) => (TERMY_EVENT_REMOTE_HOST, 0, host.as_bytes()),
+            Event::Attention(a) => (
+                TERMY_EVENT_ATTENTION,
+                0,
+                match a {
+                    Attention::Once => &b"once"[..],
+                    Attention::Continuous => b"continuous",
+                    Attention::Stop => b"stop",
+                },
+            ),
+            Event::Badge(badge) => (TERMY_EVENT_BADGE, 0, badge.as_bytes()),
         };
         let event = TermyEvent {
             kind: ev.0,

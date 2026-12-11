@@ -91,6 +91,9 @@ impl Terminal {
         if new != old {
             self.progress = new;
             self.events.push(Event::Progress(new));
+            if new.state == ProgressState::None {
+                self.session_status_progress_ended();
+            }
         }
     }
 

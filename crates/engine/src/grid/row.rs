@@ -9,7 +9,7 @@ pub(crate) struct RowMeta {
     /// Initialized cells; the rest of the row is blank.
     pub len: u16,
     /// `WRAPPED` and the row's [`ShellMarks`].
-    pub flags: u8,
+    pub flags: u16,
     /// Exit status recorded with [`ShellMarks::DONE`] (with `HAS_EXIT`).
     pub exit: u8,
     pub size: LineSize,
@@ -42,15 +42,15 @@ impl LineSize {
 }
 
 /// The line continues on the next row (soft wrap).
-const WRAPPED: u8 = 1;
+const WRAPPED: u16 = 1;
 /// `RowMeta::exit` holds an exit status.
-const HAS_EXIT: u8 = 1 << 6;
+const HAS_EXIT: u16 = 1 << 6;
 /// The bits [`RowMut::copy_attrs`] copies.
-const MARK_BITS: u8 = ShellMarks::ALL | HAS_EXIT;
+const MARK_BITS: u16 = ShellMarks::ALL | HAS_EXIT;
 
 /// Shell integration marks on a row (OSC 133), set where the cursor was.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ShellMarks(u8);
+pub struct ShellMarks(u16);
 
 impl ShellMarks {
     pub const NONE: Self = Self(0);
@@ -66,7 +66,9 @@ impl ShellMarks {
     pub const DONE_AT_START: Self = Self(1 << 5);
     /// A secondary prompt starts (OSC 133;A or P with k=s or k=c: PS2, continuation lines).
     pub const CONTINUATION: Self = Self(1 << 7);
-    const ALL: u8 = 0b1011_1110;
+    /// A mark the program set (OSC 1337 SetMark), for jumping back to.
+    pub const BOOKMARK: Self = Self(1 << 8);
+    const ALL: u16 = 0b1_1011_1110;
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0

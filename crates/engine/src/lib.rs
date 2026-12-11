@@ -31,9 +31,9 @@ pub use selection::{DEFAULT_WORD_SEPARATORS, Selection, SelectionMode};
 pub use session::{Session, SessionOptions};
 pub use style::{Attrs, Color, Style, StyleId, Underline};
 pub use terminal::{
-    BlockedKind, ClipboardPolicy, ClipboardRead, ColorScheme, Command, CursorShape, CursorState,
-    Damage, DesktopNotification, Event, FullScreen, Hyperlink, Maximize, Occasion, Palette,
-    PointerShape, ProgramStatus, Progress, ProgressState, Rgb, Scroll, SecurityPolicy,
+    Attention, BlockedKind, ClipboardPolicy, ClipboardRead, ColorScheme, Command, CursorShape,
+    CursorState, Damage, DesktopNotification, Event, FullScreen, Hyperlink, Maximize, Occasion,
+    Palette, PointerShape, ProgramStatus, Progress, ProgressState, Rgb, Scroll, SecurityPolicy,
     StatusRecord, StatusState, Terminal, TerminalOptions, Urgency, WindowOp, WindowState,
     encode_clipboard_reply,
 };

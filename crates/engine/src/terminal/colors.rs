@@ -157,6 +157,63 @@ impl Terminal {
         });
     }
 
+    /// OSC 1337 SetColors=key=value (iTerm2): `fg`, `bg`, `bold`, `selbg`, `selfg`,
+    /// `curbg`, `curfg`, `underline` and the 16 ANSI colors by name; values `rgb`,
+    /// `rrggbb`, either after a color space (`srgb:`, `rgb:`, `p3:`, taken as sRGB) or
+    /// `i:N` (palette entry N's color now; iTerm2 keeps following it). Its link, match,
+    /// badge and tab colors and presets have no counterpart here.
+    pub(super) fn iterm_set_colors(&mut self, assignment: &[u8]) {
+        const ANSI: [&[u8]; 16] = [
+            b"black",
+            b"red",
+            b"green",
+            b"yellow",
+            b"blue",
+            b"magenta",
+            b"cyan",
+            b"white",
+            b"br_black",
+            b"br_red",
+            b"br_green",
+            b"br_yellow",
+            b"br_blue",
+            b"br_magenta",
+            b"br_cyan",
+            b"br_white",
+        ];
+        let (key, value) = super::osc::split_once(assignment, b'=');
+        let slot = match key {
+            b"fg" => Slot::Foreground,
+            b"bg" => Slot::Background,
+            b"bold" => Slot::Special(0),
+            b"underline" => Slot::Special(1),
+            b"selbg" => Slot::SelectionBackground,
+            b"selfg" => Slot::SelectionForeground,
+            b"curbg" => Slot::Cursor,
+            b"curfg" => Slot::CursorText,
+            _ => match ANSI.iter().position(|&name| name == key) {
+                Some(i) => Slot::Index(i as u8),
+                None => return,
+            },
+        };
+        let color = match value.strip_prefix(b"i:") {
+            Some(index) => number(index)
+                .filter(|&n| n < 256)
+                .map(|n| self.palette.colors[n as usize]),
+            None => {
+                let hex = match value.iter().position(|&b| b == b':') {
+                    Some(i) if matches!(&value[..i], b"srgb" | b"rgb" | b"p3") => &value[i + 1..],
+                    _ => value,
+                };
+                iterm_hex(hex)
+            }
+        };
+        if let Some(color) = color {
+            slot.set(&mut self.palette, Some(color));
+            self.colors_changed();
+        }
+    }
+
     /// OSC 5 ; index ; spec [...] — special colors 0-4.
     pub(super) fn osc_special_colors(&mut self, rest: &[u8], st: &str) {
         self.indexed_colors(rest, st, 5, |i| {
@@ -344,4 +401,18 @@ impl Terminal {
         let depth = stack.depth;
         self.reply(format_args!("\x1b[{depth};{stored}#Q"));
     }
+}
+
+/// iTerm2's `rgb` (each digit doubled) or `rrggbb`.
+fn iterm_hex(hex: &[u8]) -> Option<Rgb> {
+    let digits = std::str::from_utf8(hex).ok()?;
+    let n = match digits.len() {
+        3 | 6 => digits.len() / 3,
+        _ => return None,
+    };
+    let channel = |i: usize| {
+        let v = u8::from_str_radix(&digits[i * n..(i + 1) * n], 16).ok()?;
+        Some(if n == 1 { v * 17 } else { v })
+    };
+    Some(Rgb::new(channel(0)?, channel(1)?, channel(2)?))
 }

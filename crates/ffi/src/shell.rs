@@ -15,6 +15,7 @@ pub const TERMY_MARK_OUTPUT: TermyShellMarks = 0x04;
 pub const TERMY_MARK_DONE: TermyShellMarks = 0x08;
 pub const TERMY_MARK_DONE_AT_START: TermyShellMarks = 0x10;
 pub const TERMY_MARK_CONTINUATION: TermyShellMarks = 0x20;
+pub const TERMY_MARK_BOOKMARK: TermyShellMarks = 0x40;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -44,6 +45,7 @@ pub unsafe extern "C" fn termy_terminal_line_marks(
             (ShellMarks::DONE, TERMY_MARK_DONE),
             (ShellMarks::DONE_AT_START, TERMY_MARK_DONE_AT_START),
             (ShellMarks::CONTINUATION, TERMY_MARK_CONTINUATION),
+            (ShellMarks::BOOKMARK, TERMY_MARK_BOOKMARK),
         ];
         let value = bits
             .iter()
@@ -128,5 +130,34 @@ pub unsafe extern "C" fn termy_terminal_click_prompt(
                 .ok()?
                 .click_prompt(line, col),
         )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_user_var(
+    t: *const TermyTerminal,
+    name: *const c_char,
+    name_len: usize,
+    value: *mut *const c_char,
+    len: *mut usize,
+) -> TermyResult {
+    call(|| {
+        let name = unsafe { crate::abi::utf8(name, name_len) }?;
+        let found = unsafe { terminal(t) }?
+            .user_var(name)
+            .ok_or(Error::NOT_FOUND)?;
+        unsafe { write_str(Some(found), value, len) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_badge(
+    t: *const TermyTerminal,
+    text: *mut *const c_char,
+    len: *mut usize,
+) -> TermyResult {
+    call(|| {
+        let badge = unsafe { terminal(t) }?.badge();
+        unsafe { write_str((!badge.is_empty()).then_some(badge), text, len) }
     })
 }

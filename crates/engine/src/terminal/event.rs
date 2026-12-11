@@ -45,6 +45,14 @@ pub enum Event {
     /// XTWINOPS or OSC 1337 StealFocus asked for a window operation. Never performed by the
     /// engine: do it only if your user allows programs to.
     WindowOp(super::WindowOp),
+    /// OSC 1337 SetUserVar set user variable `name` (`Terminal::user_var`).
+    UserVar { name: String },
+    /// OSC 1337 RemoteHost: the `user@host` the shell runs on.
+    RemoteHost(String),
+    /// OSC 1337 RequestAttention: bounce the Dock icon (macOS) or flash the taskbar entry.
+    Attention(super::Attention),
+    /// OSC 1337 SetBadgeFormat: the badge changed (`Terminal::badge`; empty: none).
+    Badge(String),
 }
 
 impl Event {
@@ -63,7 +71,11 @@ impl Event {
             Event::DesktopNotification(_)
             | Event::CloseNotification { .. }
             | Event::NotificationsAliveQuery { .. }
-            | Event::WindowOp(_) => None,
+            | Event::WindowOp(_)
+            | Event::UserVar { .. } => None,
+            Event::RemoteHost(_) => Some(8),
+            Event::Attention(_) => Some(9),
+            Event::Badge(_) => Some(10),
             Event::ClipboardStore { selection, .. } => Some(256 + *selection as usize),
             Event::ClipboardLoad { selection } => Some(512 + *selection as usize),
             Event::ClipboardReadRequest { .. } => Some(4),
@@ -78,6 +90,8 @@ impl Event {
             Event::Notification { title, body } => title.len() + body.len(),
             Event::DesktopNotification(n) => n.title.len() + n.body.len(),
             Event::CloseNotification { id } | Event::NotificationsAliveQuery { id } => id.len(),
+            Event::UserVar { name } => name.len(),
+            Event::RemoteHost(s) | Event::Badge(s) => s.len(),
             Event::Bell
             | Event::ClipboardLoad { .. }
             | Event::ClipboardReadRequest { .. }
@@ -85,7 +99,8 @@ impl Event {
             | Event::ProgramStatus
             | Event::Progress(_)
             | Event::PointerShape(_)
-            | Event::WindowOp(_) => 0,
+            | Event::WindowOp(_)
+            | Event::Attention(_) => 0,
         }
     }
 }

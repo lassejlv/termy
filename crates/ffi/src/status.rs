@@ -42,6 +42,13 @@ pub struct TermyStatusRecord {
     pub title_len: usize,
     pub msg: *const c_char,
     pub msg_len: usize,
+    pub indicator: i32,
+    pub title_color: i32,
+}
+
+/// 0xRRGGBB, or -1 for none.
+fn rgb_or_none(c: Option<termy_engine::Rgb>) -> i32 {
+    c.map_or(-1, |c| (c.r as i32) << 16 | (c.g as i32) << 8 | c.b as i32)
 }
 
 fn str_parts(s: Option<&str>) -> (*const c_char, usize) {
@@ -97,6 +104,8 @@ pub unsafe extern "C" fn termy_terminal_status_record(
             title_len,
             msg,
             msg_len,
+            indicator: rgb_or_none(record.indicator()),
+            title_color: rgb_or_none(record.title_color()),
         };
         unsafe { write(out, out_record) }
     })

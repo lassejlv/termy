@@ -126,6 +126,10 @@ fn constants_match() {
         TERMY_EVENT_CLOSE_NOTIFICATION,
         TERMY_EVENT_NOTIFICATIONS_ALIVE,
         TERMY_EVENT_WINDOW_OP,
+        TERMY_EVENT_USER_VAR,
+        TERMY_EVENT_REMOTE_HOST,
+        TERMY_EVENT_ATTENTION,
+        TERMY_EVENT_BADGE,
         TERMY_WINDOW_DEICONIFY,
         TERMY_WINDOW_ICONIFY,
         TERMY_WINDOW_MOVE,
@@ -164,6 +168,7 @@ fn constants_match() {
         TERMY_MARK_DONE,
         TERMY_MARK_DONE_AT_START,
         TERMY_MARK_CONTINUATION,
+        TERMY_MARK_BOOKMARK,
         TERMY_CELL_WIDE,
         TERMY_CELL_WIDE_SPACER,
         TERMY_CELL_WRAP_SPACER,
@@ -412,6 +417,7 @@ fn layouts_match() {
         "termy_command_t" => TermyCommand { prompt, output_start, output_end, finished, exit_status },
         "termy_status_record_t" => TermyStatusRecord {
             id, id_len, state, kind, progress, app, app_len, title, title_len, msg, msg_len,
+            indicator, title_color,
         },
     ];
 
