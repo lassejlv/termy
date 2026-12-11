@@ -73,10 +73,12 @@ pub enum Closing {
     Window,
 }
 
-/// A close the user is asked about: a program other than the shell runs in what it closes.
-pub struct Confirm {
-    pub closing: Closing,
-    pub program: String,
+/// What the user is asked before it happens.
+pub enum Confirm {
+    /// A close, while a program other than the shell (named) runs in what it closes.
+    Close(Closing, String),
+    /// A program in a pane asks to read a clipboard (OSC 52, `[clipboard] read = "ask"`).
+    ClipboardRead(PaneId, u8),
 }
 
 impl Term {
@@ -230,12 +232,7 @@ impl Term {
     /// runs in it.
     pub fn close_pane(&mut self, id: PaneId, tx: &mut Tx) {
         match self.tab().pane(id).and_then(Pane::running) {
-            Some(program) => {
-                self.confirm = Some(Confirm {
-                    closing: Closing::Pane(id),
-                    program,
-                })
-            }
+            Some(program) => self.confirm = Some(Confirm::Close(Closing::Pane(id), program)),
             None => self.remove_pane(self.active, id, tx),
         }
     }
@@ -243,12 +240,7 @@ impl Term {
     /// Closes tab `index`, first asking when a program other than the shell runs in a pane.
     pub fn close_tab(&mut self, index: usize, tx: &mut Tx) {
         match self.tabs[index].panes.iter().find_map(Pane::running) {
-            Some(program) => {
-                self.confirm = Some(Confirm {
-                    closing: Closing::Tab(index),
-                    program,
-                })
-            }
+            Some(program) => self.confirm = Some(Confirm::Close(Closing::Tab(index), program)),
             None => self.remove_tab(index, tx),
         }
     }
@@ -262,15 +254,17 @@ impl Term {
             .find_map(Pane::running)
     }
 
-    /// Answers the close confirmation: `yes` closes what it asked about.
+    /// Answers the question on screen: `yes` closes what it asked about, or lets the program
+    /// read the clipboard.
     pub fn answer(&mut self, yes: bool, tx: &mut Tx) {
-        let Some(confirm) = self.confirm.take() else {
-            return;
+        let closing = match self.confirm.take() {
+            Some(Confirm::Close(closing, _)) if yes => closing,
+            Some(Confirm::ClipboardRead(id, selection)) => {
+                return self.answer_clipboard_read(id, selection, yes, tx);
+            }
+            _ => return,
         };
-        if !yes {
-            return;
-        }
-        match confirm.closing {
+        match closing {
             Closing::Pane(id) => {
                 if let Some(tab) = self.tabs.iter().position(|t| t.pane(id).is_some()) {
                     self.remove_pane(tab, id, tx);
@@ -339,6 +333,9 @@ impl Term {
     /// Returns whether a grid changed size.
     pub fn lay_out(&mut self) -> bool {
         let (area, scale, metrics) = (self.area, self.scale, self.metrics);
+        if area[2] <= 0.0 || area[3] <= 0.0 {
+            return false;
+        }
         let tab = &mut self.tabs[self.active];
         let (mut rects, mut dividers) = (Vec::new(), Vec::new());
         if tab.zoomed() {

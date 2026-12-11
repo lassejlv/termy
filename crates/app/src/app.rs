@@ -473,9 +473,11 @@ impl Term {
         let (mut bell, mut notification, mut resize, mut titled) = (false, None, None, false);
         let (active, current) = (self.active, self.tab().focus);
         let alone = self.tabs.len() == 1 && self.tabs[0].panes.len() == 1;
+        let mut reads = Vec::new();
         for (t, tab) in self.tabs.iter_mut().enumerate() {
             for pane in &mut tab.panes {
                 let (mut cwd, mut title, mut request) = (None, None, None);
+                let id = pane.id;
                 pane.backend.with_terminal(|t| {
                     for event in t.drain_events() {
                         match event {
@@ -486,6 +488,12 @@ impl Term {
                                 selection: b'c',
                                 data,
                             } => tx.copy(String::from_utf8_lossy(&data).into_owned()),
+                            Event::ClipboardLoad { selection } => {
+                                reads.push((id, selection, false))
+                            }
+                            Event::ClipboardReadRequest { selection } => {
+                                reads.push((id, selection, true))
+                            }
                             Event::ResizeRequest { cols, rows } => request = Some((cols, rows)),
                             Event::Notification { title, body } => {
                                 notification = Some(match (title.is_empty(), body.is_empty()) {
@@ -524,10 +532,13 @@ impl Term {
         if titled {
             self.update_title(tx);
         }
+        for &(id, selection, ask) in &reads {
+            self.clipboard_read(id, selection, ask, tx);
+        }
         if let Some((cols, rows)) = resize {
             self.program_resize(cols, rows, &rune::displays(), tx);
         }
-        let noticed = titled || notification.is_some() || resize.is_some();
+        let noticed = titled || notification.is_some() || resize.is_some() || !reads.is_empty();
         if let Some(text) = notification {
             self.notice = Some(Notice {
                 text,
@@ -712,10 +723,7 @@ fn on_close_request(s: &mut Term, tx: &mut Tx) -> CloseResponse {
     }
     match s.running() {
         Some(program) => {
-            s.confirm = Some(Confirm {
-                closing: Closing::Window,
-                program,
-            });
+            s.confirm = Some(Confirm::Close(Closing::Window, program));
             CloseResponse::Defer
         }
         None => CloseResponse::Close,

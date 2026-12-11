@@ -33,7 +33,13 @@ impl Backend {
         match self {
             Backend::Pending => None,
             Backend::Live(session) => Some(session.with_terminal(f)),
-            Backend::Local(local) => Some(f(&mut local.terminal)),
+            Backend::Local(local) => {
+                let result = f(&mut local.terminal);
+                if let Some(reply) = local.terminal.take_output() {
+                    local.sent.extend_from_slice(&reply);
+                }
+                Some(result)
+            }
         }
     }
 

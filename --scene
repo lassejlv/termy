@@ -1,0 +1,294 @@
+{
+  "accessibility": {
+    "bounds": [
+      0.0,
+      0.0,
+      900.0,
+      480.0
+    ],
+    "children": [
+      {
+        "bounds": [
+          0.0,
+          0.0,
+          900.0,
+          480.0
+        ],
+        "children": [
+          {
+            "bounds": [
+              0.0,
+              0.0,
+              900.0,
+              0.0
+            ],
+            "key": "band",
+            "role": "group"
+          },
+          {
+            "bounds": [
+              0.0,
+              0.0,
+              900.0,
+              480.0
+            ],
+            "children": [
+              {
+                "bounds": [
+                  0.0,
+                  0.0,
+                  900.0,
+                  480.0
+                ],
+                "children": [
+                  {
+                    "bounds": [
+                      12.0,
+                      10.0,
+                      672.0,
+                      528.0
+                    ],
+                    "key": "grid",
+                    "name": "Terminal",
+                    "role": "terminal",
+                    "selection": [
+                      1,
+                      0,
+                      1,
+                      0
+                    ]
+                  },
+                  {
+                    "bounds": [
+                      12.0,
+                      10.0,
+                      8.4,
+                      22.0
+                    ],
+                    "key": "caret",
+                    "role": "group"
+                  },
+                  {
+                    "bounds": [
+                      12.0,
+                      10.0,
+                      8.4,
+                      22.0
+                    ],
+                    "key": "ime",
+                    "role": "group"
+                  }
+                ],
+                "key": "pane-1",
+                "role": "group"
+              }
+            ],
+            "key": "panes",
+            "role": "group"
+          }
+        ],
+        "key": "window",
+        "role": "group"
+      },
+      {
+        "bounds": [
+          0.0,
+          0.0,
+          1.0,
+          1.0
+        ],
+        "role": "status",
+        "states": [
+          "live-polite"
+        ]
+      }
+    ],
+    "name": "Termy",
+    "role": "window"
+  },
+  "anim_t": 0.0,
+  "animating": false,
+  "dark_system": true,
+  "elements": [
+    {
+      "backdropBlur": 0.0,
+      "baseline": 0.0,
+      "blur": 0.0,
+      "fill": "#1a1b26ff",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "key": "window",
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "window",
+      "radius": 0.0,
+      "rect": [
+        0.0,
+        0.0,
+        900.0,
+        480.0
+      ],
+      "role": "group",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "key": "band",
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "window/band",
+      "radius": 0.0,
+      "rect": [
+        0.0,
+        0.0,
+        900.0,
+        0.0
+      ],
+      "role": "group",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "key": "panes",
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "window/panes",
+      "radius": 0.0,
+      "rect": [
+        0.0,
+        0.0,
+        900.0,
+        480.0
+      ],
+      "role": "group",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "clips": true,
+      "fill": "#1a1b2600",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "key": "pane-1",
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "window/panes/pane-1",
+      "radius": 0.0,
+      "rect": [
+        0.0,
+        0.0,
+        900.0,
+        480.0
+      ],
+      "role": "group",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "key": "grid",
+      "label": "Terminal",
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "window/panes/pane-1/grid",
+      "radius": 0.0,
+      "rect": [
+        12.0,
+        10.0,
+        672.0,
+        528.0
+      ],
+      "role": "terminal",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "fill": "#c0caf5ff",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "key": "caret",
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "window/panes/pane-1/caret",
+      "radius": 0.0,
+      "rect": [
+        12.0,
+        10.0,
+        8.4,
+        22.0
+      ],
+      "role": "group",
+      "scale": 1.0
+    },
+    {
+      "backdropBlur": 0.0,
+      "blur": 0.0,
+      "fill": "#00000000",
+      "focusVisible": false,
+      "focusable": false,
+      "focused": false,
+      "inert": false,
+      "key": "ime",
+      "layerOpacity": 1.0,
+      "loopPhase": null,
+      "opacity": 1.0,
+      "path": "window/panes/pane-1/ime",
+      "radius": 0.0,
+      "rect": [
+        12.0,
+        10.0,
+        8.4,
+        22.0
+      ],
+      "role": "group",
+      "scale": 1.0
+    }
+  ],
+  "imeArea": [
+    12.0,
+    10.0,
+    8.5,
+    22.0
+  ],
+  "reduced_motion": false,
+  "scale": 2.0,
+  "t": 0.0,
+  "time_scale": 1.0,
+  "title": "Termy",
+  "viewport": [
+    900.0,
+    480.0
+  ],
+  "warnings": []
+}

@@ -6,6 +6,8 @@ use std::fmt::Write;
 use termy_engine::{Point, SelectionMode};
 
 use crate::app::{Term, View};
+use crate::layout::Axis;
+use crate::tabs::Confirm;
 
 /// A scene's name and how it changes the first state.
 pub type Scene = (&'static str, fn(&mut Term));
@@ -42,6 +44,11 @@ pub const SCENES: &[Scene] = &[
     }),
     ("selection", selection),
     ("scrollback", scrollback),
+    ("splits", splits),
+    ("clipboard-ask", |s| {
+        s.show(ls().as_bytes());
+        s.confirm = Some(Confirm::ClipboardRead(s.tab().focus, b'c'));
+    }),
     ("typing", |s| {
         s.show(PROMPT.as_bytes());
         if let crate::backend::Backend::Local(local) = &mut s.pane_mut().backend {
@@ -388,6 +395,19 @@ pub fn links() -> String {
 }
 
 /// `ls` with lines 3 to 5 selected across a line break, as a drag leaves it.
+/// Three tabs, the second split right: `ls` beside vim, the vim pane focused.
+fn splits(s: &mut Term) {
+    s.show(PROMPT.as_bytes());
+    s.pane_mut().title = "cargo test".to_owned();
+    s.new_tab();
+    s.show(ls().as_bytes());
+    s.split(Axis::Row);
+    s.show(vim(false).as_bytes());
+    s.new_tab();
+    s.show(PROMPT.as_bytes());
+    s.select_tab(1);
+}
+
 fn selection(s: &mut Term) {
     s.show(ls().as_bytes());
     s.select_start(Point { line: 4, col: 11 }, SelectionMode::Simple);

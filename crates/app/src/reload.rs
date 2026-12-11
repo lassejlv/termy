@@ -99,6 +99,7 @@ impl Term {
         }
         let separators =
             (new.selection != old.selection).then(|| new.selection.word_separators.clone());
+        let clipboard = (new.clipboard != old.clipboard).then_some(new.clipboard);
         for pane in self.tabs.iter_mut().flat_map(|t| &mut t.panes) {
             pane.backend.with_terminal(|t| {
                 if let Some(c) = cursor {
@@ -106,6 +107,9 @@ impl Term {
                 }
                 if let Some(separators) = &separators {
                     t.set_word_separators(separators);
+                }
+                if let Some(policy) = clipboard {
+                    t.set_clipboard_policy(policy);
                 }
             });
         }

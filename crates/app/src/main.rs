@@ -13,6 +13,7 @@ mod backend;
 mod boxdraw;
 mod caret;
 mod chrome;
+mod clipboard;
 mod colors;
 mod editor;
 mod keys;

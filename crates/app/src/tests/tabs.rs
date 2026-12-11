@@ -317,3 +317,25 @@ fn closing_a_running_program_asks_first() {
     press(&mut rt, Key::Enter, Mods::default());
     assert_eq!(rt.take_shell_request(), Some(Shell::Close));
 }
+
+#[test]
+fn the_splits_scene_shows_both_panes() {
+    let scene = crate::scenes::SCENES
+        .iter()
+        .find(|(name, _)| *name == "splits")
+        .expect("the scene")
+        .1;
+    let mut rt = runtime_with("", scene);
+    rt.frame(FRAME);
+    assert_eq!(rt.state.active, 1);
+    assert_eq!(rt.state.tab().panes.len(), 2);
+    let [left, right] = [0, 1].map(|i| {
+        let pane = &mut rt.state.tab_mut().panes[i];
+        assert!(pane.rect[2] > 0.0, "pane {} laid out", pane.id);
+        pane.backend
+            .with_terminal(|t| t.text())
+            .expect("a terminal")
+    });
+    assert!(left.contains("build.sh"), "{left}");
+    assert!(right.contains("count_lines"), "{right}");
+}

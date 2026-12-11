@@ -21,7 +21,7 @@ use crate::pane::Pane;
 use crate::reload::Notice;
 use crate::screen::Double;
 use crate::search::{COUNT_CAP, Search};
-use crate::tabs::Closing;
+use crate::tabs::{Closing, Confirm};
 
 /// Height of a tab, the new-tab button and the confirm buttons, in points.
 const CONTROL: f32 = 26.0;
@@ -56,8 +56,9 @@ pub fn view(s: &Term, cx: &mut Cx<Term>) -> El {
         .min_h(0.0)
         .on_layout_tx(on_area);
     let tab = s.tab();
-    let many = tab.visible().count() > 1;
-    for pane in tab.visible() {
+    let laid_out = s.area[2] > 0.0 && s.area[3] > 0.0;
+    let many = laid_out && tab.visible().count() > 1;
+    for pane in tab.visible().filter(|p| laid_out || p.id == tab.focus) {
         panes = panes.child(pane_view(s, pane, pane.id == tab.focus, many, alpha));
     }
     if !tab.zoomed() {
@@ -143,7 +144,7 @@ fn pane_view(s: &Term, p: &Pane, focused: bool, many: bool, alpha: f32) -> El {
     let [x, y, w, h] = p.rect;
     let (cols, rows) = (p.size.0, p.screen.rows().len() as u16);
     let mut pane = el().key(format!("pane-{id}"));
-    // Before the first layout a pane fills the area, so the first frame already shows it.
+    // Before the first layout the focused pane fills the area, so the first frame shows it.
     pane = if w > 0.0 && h > 0.0 {
         pane.absolute(x, y).size(w, h)
     } else {
@@ -525,11 +526,30 @@ fn confirm_box(s: &Term) -> El {
         line_height: 18.0,
         ..s.metrics.style
     };
-    let what = match confirm.closing {
-        Closing::Pane(_) => "Close this pane?",
-        Closing::Tab(_) => "Close this tab?",
-        Closing::Window => "Close this window?",
+    let (what, why, no, yes, accent) = match confirm {
+        Confirm::Close(closing, program) => (
+            match closing {
+                Closing::Pane(_) => "Close this pane?",
+                Closing::Tab(_) => "Close this tab?",
+                Closing::Window => "Close this window?",
+            },
+            format!("{program} is still running."),
+            "Cancel",
+            "Close",
+            theme.palette[1],
+        ),
+        Confirm::ClipboardRead(id, _) => (
+            "Allow reading the clipboard?",
+            format!(
+                "A program in {} wants to read what you copied.",
+                s.where_pane(*id)
+            ),
+            "Deny",
+            "Allow",
+            theme.palette[4],
+        ),
     };
+    let accent = color(accent);
     let button =
         |key: &'static str, label: &'static str, fill: rune::Color, ink: rune::Color, yes: bool| {
             el().key(key)
@@ -568,17 +588,13 @@ fn confirm_box(s: &Term) -> El {
                         })
                         .color(fg),
                 )
-                .child(
-                    text(format!("{} is still running.", confirm.program))
-                        .font(style)
-                        .color(fg.alpha(0.62)),
-                )
+                .child(text(why).font(style).color(fg.alpha(0.62)).w_full().wrap())
                 .child(
                     row()
                         .gap(8.0)
                         .child(spacer())
-                        .child(button("cancel", "Cancel", fg.alpha(0.08), fg, false))
-                        .child(button("close", "Close", color(theme.palette[1]), bg, true)),
+                        .child(button("cancel", no, fg.alpha(0.08), fg, false))
+                        .child(button("yes", yes, accent, bg, true)),
                 ),
         )
 }
