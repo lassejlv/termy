@@ -372,3 +372,49 @@ fn events_nobody_drains_stay_bounded() {
         body: "note 99".into()
     }));
 }
+
+#[test]
+fn key_modifier_resources() {
+    let mut t = term(10, 3);
+    assert_eq!(t.input_modes().modify_other_keys, 0);
+    t.feed(b"\x1b[>4;2m");
+    assert_eq!(t.input_modes().modify_other_keys, 2);
+    assert_eq!(ask(&mut t, "\x1b[?4m"), "\x1b[>4;2m");
+    assert_eq!(ask(&mut t, "\x1b[?1m\x1b[?0m"), "\x1b[>1;2m\x1b[>0;0m");
+    assert_eq!(ask(&mut t, "\x1b[?5m"), "", "no such resource");
+    t.feed(b"\x1b[>4;1f");
+    assert!(t.input_modes().format_other_keys);
+    t.feed(b"\x1b[>4;9m");
+    assert_eq!(t.input_modes().modify_other_keys, 2, "clamped");
+    t.feed(b"\x1b[>4n");
+    assert_eq!(t.input_modes().modify_other_keys, 0);
+    t.feed(b"\x1b[>4;1m\x1b[>4m");
+    assert_eq!(
+        t.input_modes().modify_other_keys,
+        0,
+        "no value restores the default"
+    );
+    t.feed(b"\x1b[>1;0m");
+    assert_eq!(
+        ask(&mut t, "\x1b[?1m"),
+        "\x1b[>1;2m",
+        "fixed resources stay"
+    );
+
+    // Alt as ESC (1036 / 1039) and the application escape key (7727).
+    assert!(t.input_modes().alt_escape);
+    assert_eq!(
+        ask(&mut t, "\x1b[?1039$p\x1b[?1036$p"),
+        "\x1b[?1039;1$y\x1b[?1036;2$y"
+    );
+    t.feed(b"\x1b[?1039l");
+    assert!(!t.input_modes().alt_escape);
+    t.feed(b"\x1b[?1036h");
+    assert!(t.input_modes().alt_escape, "either mode prefixes ESC");
+    t.feed(b"\x1b[?7727h");
+    assert!(t.input_modes().app_escape);
+    assert_eq!(ask(&mut t, "\x1b[?7727$p"), "\x1b[?7727;1$y");
+    t.feed(b"\x1bc");
+    let m = t.input_modes();
+    assert!(m.alt_escape && !m.app_escape && !m.format_other_keys);
+}

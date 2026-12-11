@@ -367,6 +367,10 @@ impl Terminal {
             alternate_scroll: m.alternate_scroll,
             mouse_shift: m.mouse_shift,
             cell_size: self.cell_pixels,
+            alt_escape: m.meta_escape || m.alt_escape,
+            app_escape: m.app_escape,
+            modify_other_keys: m.modify_other_keys,
+            format_other_keys: m.format_other_keys,
         }
     }
 

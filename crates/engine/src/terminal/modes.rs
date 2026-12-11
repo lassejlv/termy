@@ -41,6 +41,16 @@ pub(super) struct Modes {
     pub alternate_scroll: bool,
     /// XTSHIFTESCAPE: the application wants Shift+mouse reported.
     pub mouse_shift: bool,
+    /// 1036 metaSendsEscape.
+    pub meta_escape: bool,
+    /// 1039 altSendsEscape.
+    pub alt_escape: bool,
+    /// 7727 application escape key (mintty).
+    pub app_escape: bool,
+    /// XTMODKEYS modifyOtherKeys (0-2).
+    pub modify_other_keys: u8,
+    /// XTFMTKEYS formatOtherKeys.
+    pub format_other_keys: bool,
     /// DECANM reset: VT52 compatibility mode.
     pub vt52: bool,
     /// VT52 `ESC Y`: waiting for the row (`None` inside) or the column.
@@ -64,6 +74,11 @@ impl Default for Modes {
             mouse_format: 0,
             alternate_scroll: true,
             mouse_shift: false,
+            meta_escape: false,
+            alt_escape: true,
+            app_escape: false,
+            modify_other_keys: 0,
+            format_other_keys: false,
             focus_events: false,
             bracketed_paste: false,
             sync_output: false,
@@ -130,6 +145,9 @@ impl Terminal {
             1005 | 1006 | 1015 | 1016 => self.modes.mouse_format = if on { mode } else { 0 },
             1004 => self.modes.focus_events = on,
             1007 => self.modes.alternate_scroll = on,
+            1036 => self.modes.meta_escape = on,
+            1039 => self.modes.alt_escape = on,
+            7727 => self.modes.app_escape = on,
             47 | 1047 => {
                 if on {
                     self.enter_alt_screen(false);
@@ -201,6 +219,9 @@ impl Terminal {
             1005 | 1006 | 1015 | 1016 => state(m.mouse_format == mode),
             1004 => state(m.focus_events),
             1007 => state(m.alternate_scroll),
+            1036 => state(m.meta_escape),
+            1039 => state(m.alt_escape),
+            7727 => state(m.app_escape),
             47 | 1047 | 1049 => state(self.alt_active),
             // Saving the cursor is an action, not a latched mode.
             1048 => RESET,
@@ -212,5 +233,28 @@ impl Terminal {
             _ => NOT_RECOGNIZED,
         };
         self.reply(format_args!("\x1b[?{mode};{value}$y"));
+    }
+}
+
+impl Terminal {
+    /// XTMODKEYS `CSI > Pp ; Pv m`: only modifyOtherKeys (4) is settable; the others are
+    /// fixed at the values the encoder follows. A missing `Pv` restores the initial value.
+    pub(super) fn set_modify_keys(&mut self, resource: u16, value: Option<u16>) {
+        if resource == 4 {
+            self.modes.modify_other_keys = value.unwrap_or(0).min(2) as u8;
+        }
+    }
+
+    /// XTQMODKEYS `CSI ? Pp m`: answers `CSI > Pp ; Pv m`.
+    pub(super) fn report_modify_keys(&mut self, resource: u16) {
+        let value = match resource {
+            // modifyKeyboard, modifyKeypadKeys, modifyModifierKeys, modifySpecialKeys.
+            0 | 3 | 6 | 7 => 0,
+            // modifyCursorKeys, modifyFunctionKeys: CSI 1 ; m X and CSI n ; m ~.
+            1 | 2 => 2,
+            4 => self.modes.modify_other_keys,
+            _ => return,
+        };
+        self.reply(format_args!("\x1b[>{resource};{value}m"));
     }
 }

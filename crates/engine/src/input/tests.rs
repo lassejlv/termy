@@ -709,3 +709,75 @@ fn focus_reports_only_when_enabled() {
     encode_focus(false, &modes, &mut out);
     assert_eq!(out, b"\x1b[I\x1b[O");
 }
+
+#[test]
+fn modify_other_keys_levels_and_format() {
+    let level = |n, format| InputModes {
+        modify_other_keys: n,
+        format_other_keys: format,
+        ..InputModes::default()
+    };
+    let (one, two, two_u) = (level(1, false), level(2, false), level(2, true));
+    let k = |c, mods| KeyEvent::new(Key::Char(c), mods);
+    let cases: &[(KeyEvent<'_>, &InputModes, &str)] = &[
+        // Level 2: every modified key, as xterm and Ghostty send them.
+        (k('a', C), &two, "\x1b[27;5;97~"),
+        (k('a', S), &two, "\x1b[27;2;65~"),
+        (k('a', A), &two, "\x1b[27;3;97~"),
+        (k('a', C | S), &two, "\x1b[27;6;65~"),
+        (k('1', C), &two, "\x1b[27;5;49~"),
+        (k('1', S), &two, "!"),
+        (k(' ', S), &two, "\x1b[27;2;32~"),
+        (k('a', NONE), &two, "a"),
+        (KeyEvent::new(Key::Enter, C), &two, "\x1b[27;5;13~"),
+        (KeyEvent::new(Key::Tab, S), &two, "\x1b[27;2;9~"),
+        (KeyEvent::new(Key::Backspace, A), &two, "\x1b[27;3;127~"),
+        (KeyEvent::new(Key::Escape, A), &two, "\x1b[27;3;27~"),
+        (KeyEvent::new(Key::Enter, NONE), &two, "\r"),
+        (KeyEvent::new(Key::Up, C), &two, "\x1b[1;5A"),
+        // formatOtherKeys: CSI code ; mods u.
+        (k('a', C), &two_u, "\x1b[97;5u"),
+        (KeyEvent::new(Key::Enter, C), &two_u, "\x1b[13;5u"),
+        // Level 1: only keys without a legacy form.
+        (k('a', C), &one, "\x01"),
+        (k('a', A), &one, "\x1ba"),
+        (k('a', C | S), &one, "\x1b[27;6;65~"),
+        (k('x', Mods::SUPER), &one, "\x1b[27;9;120~"),
+        (KeyEvent::new(Key::Enter, C), &one, "\r"),
+    ];
+    for (ev, modes, want) in cases {
+        assert_eq!(
+            key(*ev, modes),
+            *want,
+            "{ev:?} level {}",
+            modes.modify_other_keys
+        );
+    }
+    // The kitty protocol wins.
+    let both = InputModes {
+        kitty_flags: KittyFlags::DISAMBIGUATE,
+        ..two
+    };
+    assert_eq!(key(k('a', C), &both), "\x1b[97;5u");
+}
+
+#[test]
+fn alt_escape_and_application_escape() {
+    let no_alt = InputModes {
+        alt_escape: false,
+        ..InputModes::default()
+    };
+    assert_eq!(
+        key(KeyEvent::new(Key::Char('a'), A), &InputModes::default()),
+        "\x1ba"
+    );
+    assert_eq!(key(KeyEvent::new(Key::Char('a'), A), &no_alt), "a");
+    assert_eq!(key(KeyEvent::new(Key::Enter, A), &no_alt), "\r");
+    assert_eq!(key(KeyEvent::new(Key::Char('a'), A | C), &no_alt), "\x01");
+    let app = InputModes {
+        app_escape: true,
+        ..InputModes::default()
+    };
+    assert_eq!(key(KeyEvent::new(Key::Escape, NONE), &app), "\x1bO[");
+    assert_eq!(key(KeyEvent::new(Key::Escape, A), &app), "\x1b\x1b");
+}

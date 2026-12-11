@@ -657,6 +657,11 @@ typedef struct termy_input_modes_t {
                               used for selection (you may still keep Shift) */
   uint16_t cell_width;     /* termy_terminal_set_cell_pixel_size, 0 until set */
   uint16_t cell_height;
+  bool alt_no_escape;        /* modes 1036 and 1039 both reset: Alt adds nothing (it prefixes
+                                ESC otherwise) */
+  bool app_escape;           /* mode 7727: a lone Escape sends ESC O [ */
+  uint8_t modify_other_keys; /* xterm modifyOtherKeys 0-2 (unused under kitty flags) */
+  bool format_other_keys;    /* modified keys as CSI code ; mods u */
 } termy_input_modes_t;
 
 termy_result_t termy_terminal_input_modes(const termy_terminal_t *terminal,

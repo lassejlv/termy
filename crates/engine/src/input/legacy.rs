@@ -11,11 +11,22 @@ pub(super) fn encode(ev: &KeyEvent<'_>, modes: &InputModes, out: &mut Vec<u8>) {
         return;
     }
     let mods = ev.mods.without_locks();
+    if modes.modify_other_keys > 0 && modify_other_key(ev, mods, modes, out) {
+        return;
+    }
+    // Without metaSendsEscape/altSendsEscape (1036/1039) Alt adds nothing.
+    let mods = if modes.alt_escape {
+        mods
+    } else {
+        mods.without(Mods::ALT)
+    };
     let alt = mods.contains(Mods::ALT);
     let ctrl = mods.contains(Mods::CTRL);
     match ev.key {
         Key::Char(c) => encode_char(ev, c, mods, out),
         Key::Enter => alt_prefixed(alt, enter(modes), out),
+        // Mode 7727 (mintty): an unambiguous Escape.
+        Key::Escape if modes.app_escape && mods.is_empty() => out.extend_from_slice(b"\x1bO["),
         Key::Escape => alt_prefixed(alt, b"\x1b", out),
         Key::Backspace => alt_prefixed(alt, if ctrl { b"\x08" } else { b"\x7f" }, out),
         Key::Tab => alt_prefixed(
@@ -132,6 +143,65 @@ fn encode_char(ev: &KeyEvent<'_>, c: char, mods: Mods, out: &mut Vec<u8>) {
         let mut buf = [0; 4];
         out.extend_from_slice(char_text(ev, c, &mut buf));
     }
+}
+
+/// xterm's modifyOtherKeys: a modified key as `CSI 27 ; mods ; code ~`, or `CSI code ;
+/// mods u` under formatOtherKeys. Level 2 covers every modified character key (as xterm and
+/// Ghostty decide: letters and other 0x40-0x7e characters even with only Shift, anything
+/// with another modifier, and Shift+Space) and modified Enter, Tab, Backspace and Escape;
+/// level 1 only the combinations with no legacy form. Returns whether it wrote anything.
+fn modify_other_key(ev: &KeyEvent<'_>, mods: Mods, modes: &InputModes, out: &mut Vec<u8>) -> bool {
+    if mods.is_empty() {
+        return false;
+    }
+    let shift_only = mods == Mods::SHIFT;
+    let code = match ev.key {
+        Key::Char(c) => {
+            let c = match ev.base_layout_key {
+                Some(base) if mods.contains(Mods::CTRL) && !c.is_ascii() => base,
+                _ => c,
+            };
+            let typed = if mods.contains(Mods::SHIFT) {
+                ev.shifted_key.unwrap_or_else(|| super::key::us_shifted(c))
+            } else {
+                c
+            };
+            let wanted = if modes.modify_other_keys >= 2 {
+                ('\x40'..='\x7e').contains(&typed) || !shift_only || typed == ' '
+            } else {
+                has_no_legacy_form(c, mods)
+            };
+            if !wanted {
+                return false;
+            }
+            typed as u32
+        }
+        Key::Enter if modes.modify_other_keys >= 2 => 13,
+        Key::Tab if modes.modify_other_keys >= 2 => 9,
+        Key::Backspace if modes.modify_other_keys >= 2 => 127,
+        Key::Escape if modes.modify_other_keys >= 2 => 27,
+        _ => return false,
+    };
+    out.extend_from_slice(b"\x1b[");
+    if modes.format_other_keys {
+        push_num(out, code);
+        push_mods(out, mods);
+        out.push(b'u');
+    } else {
+        out.extend_from_slice(b"27");
+        push_mods(out, mods);
+        out.push(b';');
+        push_num(out, code);
+        out.push(b'~');
+    }
+    true
+}
+
+/// The combinations `encode_char` sends as `CSI u` for want of a legacy form.
+fn has_no_legacy_form(c: char, mods: Mods) -> bool {
+    let ctrl = mods.contains(Mods::CTRL);
+    let legacy_ctrl = ctrl && !mods.contains(Mods::SHIFT) && is_legacy_text_key(c);
+    c != ' ' && (mods.contains(Mods::SUPER) || (ctrl && !legacy_ctrl))
 }
 
 /// `CSI code ; mods u` for combinations that have no legacy form (ctrl+shift+a, super+x).

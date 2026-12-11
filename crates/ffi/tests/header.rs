@@ -333,6 +333,7 @@ fn layouts_match() {
         "termy_input_modes_t" => TermyInputModes {
             app_cursor, app_keypad, bracketed_paste, focus_events, alt_screen, newline, mouse,
             mouse_encoding, kitty_flags, alternate_scroll, mouse_shift, cell_width, cell_height,
+            alt_no_escape, app_escape, modify_other_keys, format_other_keys,
         },
         "termy_key_event_t" => TermyKeyEvent {
             key, codepoint, shifted_codepoint, base_layout_codepoint, mods, action, text, text_len,

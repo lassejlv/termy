@@ -125,6 +125,10 @@ impl Terminal {
             }
             ([b'$'], b'|') => self.set_columns_per_page(raw),
             ([b'>'], b's') => self.modes.mouse_shift = raw == 1,
+            ([b'>'], b'm') => self.set_modify_keys(raw, params.get(1)),
+            ([b'>'], b'n') => self.set_modify_keys(raw, None),
+            ([b'?'], b'm') => self.report_modify_keys(raw),
+            ([b'>'], b'f') if raw == 4 => self.modes.format_other_keys = params.get(1) == Some(1),
             ([b'>'], b'u') => self.kitty[self.alt_active as usize].push(raw as u8),
             ([b'<'], b'u') => self.kitty[self.alt_active as usize].pop(n),
             ([b'='], b'u') => {

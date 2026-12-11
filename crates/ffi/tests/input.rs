@@ -391,3 +391,39 @@ fn paste_focus_and_clipboard_reply() {
         assert_eq!(rc, TERMY_ERR_NULL);
     }
 }
+
+#[test]
+fn key_modes() {
+    let k = |c: char, mods| key(TERMY_KEY_CHAR, c as u32, mods);
+    let m = TermyInputModes::default();
+    assert_eq!(encode_key(&k('a', TERMY_MOD_ALT), &m).unwrap(), b"\x1ba");
+    let no_alt = TermyInputModes {
+        alt_no_escape: true,
+        ..m
+    };
+    assert_eq!(encode_key(&k('a', TERMY_MOD_ALT), &no_alt).unwrap(), b"a");
+    let mok = TermyInputModes {
+        modify_other_keys: 2,
+        ..m
+    };
+    assert_eq!(
+        encode_key(&k('a', TERMY_MOD_CTRL), &mok).unwrap(),
+        b"\x1b[27;5;97~"
+    );
+    let csi_u = TermyInputModes {
+        format_other_keys: true,
+        ..mok
+    };
+    assert_eq!(
+        encode_key(&k('a', TERMY_MOD_CTRL), &csi_u).unwrap(),
+        b"\x1b[97;5u"
+    );
+    let app = TermyInputModes {
+        app_escape: true,
+        ..m
+    };
+    assert_eq!(
+        encode_key(&key(TERMY_KEY_ESCAPE, 0, 0), &app).unwrap(),
+        b"\x1bO["
+    );
+}

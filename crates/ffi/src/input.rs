@@ -220,6 +220,10 @@ pub struct TermyInputModes {
     pub mouse_shift: bool,
     pub cell_width: u16,
     pub cell_height: u16,
+    pub alt_no_escape: bool,
+    pub app_escape: bool,
+    pub modify_other_keys: u8,
+    pub format_other_keys: bool,
 }
 
 const MOUSE_MODES: [MouseMode; 5] = [
@@ -256,6 +260,10 @@ impl TermyInputModes {
             mouse_shift: m.mouse_shift,
             cell_width: m.cell_size.0,
             cell_height: m.cell_size.1,
+            alt_no_escape: !m.alt_escape,
+            app_escape: m.app_escape,
+            modify_other_keys: m.modify_other_keys,
+            format_other_keys: m.format_other_keys,
         }
     }
 
@@ -275,6 +283,10 @@ impl TermyInputModes {
             alternate_scroll: self.alternate_scroll,
             mouse_shift: self.mouse_shift,
             cell_size: (self.cell_width, self.cell_height),
+            alt_escape: !self.alt_no_escape,
+            app_escape: self.app_escape,
+            modify_other_keys: self.modify_other_keys.min(2),
+            format_other_keys: self.format_other_keys,
         })
     }
 }

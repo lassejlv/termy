@@ -44,8 +44,8 @@ reason. Spec links point at the document the behavior follows.
 | DECSCA, DECSTR, DECREQTPARM, XTVERSION | xterm ctlseqs | yes | |
 | SM/RM, DECSET/DECRST, DECRQM | xterm ctlseqs | yes | DECRQM answers every mode below. |
 | XTSHIFTESCAPE `CSI > Ps s` | [ghostty](https://ghostty.org/docs/vt/csi/xtshiftescape) | yes | `InputModes::mouse_shift`; the embedder decides whether Shift still selects. |
-| XTMODKEYS `CSI > Pp ; Pv m`, XTQMODKEYS `CSI ? Pp m`, reset `CSI > Pp n` | xterm ctlseqs | planned | modifyOtherKeys (Pp 4) levels 0-2 drive the key encoder; other resources are accepted and reported. |
-| XTFMTKEYS `CSI > 4 ; Pv f` | xterm ctlseqs | planned | formatOtherKeys: 0 sends `CSI 27 ; m ; k ~`, 1 sends `CSI k ; m u`. |
+| XTMODKEYS `CSI > Pp ; Pv m`, XTQMODKEYS `CSI ? Pp m`, reset `CSI > Pp n` | xterm ctlseqs | yes | modifyOtherKeys (Pp 4) levels 0-2 drive the legacy key encoder: level 2 as Ghostty and xterm decide (modified letters even with only Shift, anything with another modifier, Shift+Space, modified Enter/Tab/Backspace/Escape), level 1 only keys without a legacy form. The other resources are fixed and reported as the encoder behaves (modifyCursorKeys/FunctionKeys 2, the rest 0). The kitty protocol wins when both are on. |
+| XTFMTKEYS `CSI > 4 ; Pv f` | xterm ctlseqs | yes | formatOtherKeys: 0 sends `CSI 27 ; m ; k ~`, 1 sends `CSI k ; m u`. |
 | XTPUSHSGR / XTPOPSGR / XTREPORTSGR `CSI # {`, `CSI # }`, `CSI # p/q`, `CSI # \|` | xterm ctlseqs | planned | Stack of 10. |
 | XTPUSHCOLORS / XTPOPCOLORS / XTREPORTCOLORS `CSI # P/Q/R` | xterm ctlseqs, [kitty](https://sw.kovidgoyal.net/kitty/color-stack/) | planned | Stack of 10; kitty's OSC 30001/30101 are the same stack. |
 | Rectangles: DECCRA `$ v`, DECFRA `$ x`, DECERA `$ z`, DECSERA `$ {`, DECCARA `$ r`, DECRARA `$ t`, DECSACE `* x` | VT510 RM, xterm ctlseqs | planned | One page: DECCRA's page numbers are ignored. |
@@ -75,11 +75,11 @@ reason. Spec links point at the document the behavior follows.
 | Motion dedupe | xterm, Ghostty | yes | `MouseTracker` / `termy_encode_mouse_tracked` skip motion within the same cell (the same pixel in SGR-pixels mode). |
 | 1004 focus, 2004 bracketed paste, 2026 synchronized output | xterm, [2026](https://gist.github.com/christianparpart/d8a62cc1ab659194337d73e399004036) | yes | |
 | 1007 alternate scroll | xterm ctlseqs | yes | On by default (Ghostty, VTE); `encode_scroll` / `termy_encode_scroll` turn wheel lines into cursor keys (DECCKM-aware) on the alternate screen when the program reads no mouse reports. |
-| 1036 metaSendsEscape, 1039 altSendsEscape | xterm ctlseqs | planned | In `InputModes`; default set (Alt prefixes ESC). |
+| 1036 metaSendsEscape, 1039 altSendsEscape | xterm ctlseqs | yes | 1039 on by default; with both reset Alt adds nothing to legacy keys (no 8-bit meta: UTF-8). `InputModes::alt_escape`. |
 | 2027 grapheme clustering | [contour](https://github.com/contour-terminal/terminal-unicode-core) | yes | Permanently set. |
 | 2031 color scheme updates | contour | planned | |
 | 2048 in-band resize | rockorager | planned | |
-| 7727 application escape key | mintty | planned | In `InputModes`; Escape sends `CSI 27 ; 1 ; 27 ~`. |
+| 7727 application escape key | mintty | yes | A lone Escape sends `ESC O [`. `InputModes::app_escape`. |
 | 1070, 8452, 80 (sixel modes) | xterm | (TERB-29) | |
 
 ## DCS

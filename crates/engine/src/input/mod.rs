@@ -37,6 +37,17 @@ pub struct InputModes {
     /// The cell size in pixels the embedder set (`Terminal::set_cell_pixel_size`), for
     /// SGR-pixel reports without a pixel position; 0 until set.
     pub cell_size: (u16, u16),
+    /// metaSendsEscape / altSendsEscape (1036 / 1039; 1039 is on by default): Alt prefixes
+    /// ESC. Off, Alt adds nothing to legacy key encodings.
+    pub alt_escape: bool,
+    /// Mode 7727 (mintty): a lone Escape sends `ESC O [`, which can't begin another key.
+    pub app_escape: bool,
+    /// xterm's modifyOtherKeys level (`CSI > 4 ; Pv m`): 0 off, 1 keys without a legacy
+    /// form, 2 every modified key. Unused while kitty flags are active.
+    pub modify_other_keys: u8,
+    /// xterm's formatOtherKeys (`CSI > 4 ; 1 f`): modified keys as `CSI code ; mods u`
+    /// instead of `CSI 27 ; mods ; code ~`.
+    pub format_other_keys: bool,
 }
 
 impl Default for InputModes {
@@ -54,6 +65,10 @@ impl Default for InputModes {
             alternate_scroll: true,
             mouse_shift: false,
             cell_size: (0, 0),
+            alt_escape: true,
+            app_escape: false,
+            modify_other_keys: 0,
+            format_other_keys: false,
         }
     }
 }
