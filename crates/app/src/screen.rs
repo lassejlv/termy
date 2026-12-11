@@ -350,7 +350,7 @@ fn fingerprint(t: &Terminal, y: u16, look: &Look<'_>) -> (u64, bool) {
         let cell = cells.get(usize::from(x)).copied().unwrap_or(Cell::BLANK);
         let flags = cell.flags();
         h.add(
-            u64::from(cell.content()) | u64::from(flags.0) << 32 | u64::from(cell.style().0) << 48,
+            u64::from(cell.content()) | u64::from(flags.0) << 32 | u64::from(cell.style().0) << 46,
         );
         if style != Some(cell.style()) {
             style = Some(cell.style());

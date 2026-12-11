@@ -96,8 +96,13 @@ pub(crate) struct Interner<K> {
     /// Ids below this are permanent (e.g. the default style).
     reserved: usize,
     capacity: usize,
+    /// Of `capacity`, the ids only [`Interner::insert_spare`] may take.
+    spare: usize,
     /// Live id count at which the owner should collect before inserting.
     collect_at: usize,
+    /// Inserts, refused ones included, before the next collection may run, so
+    /// a table full of live ids is not scanned for every new key.
+    credit: usize,
 }
 
 impl<K: Hash + Eq + Clone + Default> Interner<K> {
@@ -108,12 +113,21 @@ impl<K: Hash + Eq + Clone + Default> Interner<K> {
             free: Vec::new(),
             reserved: reserved.len(),
             capacity,
+            spare: 0,
             collect_at: 1024.min(capacity),
+            credit: 0,
         };
         for key in reserved {
             interner.insert(key.clone());
         }
         interner
+    }
+
+    /// Keeps the last `spare` ids for [`Interner::insert_spare`].
+    pub fn with_spare(mut self, spare: usize) -> Self {
+        self.spare = spare;
+        self.collect_at = self.collect_at.min(self.capacity - spare);
+        self
     }
 
     #[inline]
@@ -147,28 +161,41 @@ impl<K: Hash + Eq + Clone + Default> Interner<K> {
 
     /// True when the owner should mark and sweep before the next insert.
     pub fn wants_collect(&self) -> bool {
-        self.live() >= self.collect_at
+        self.live() >= self.collect_at && self.credit == 0
     }
 
-    /// Inserts a key that `lookup` did not find. `None` when every id is in use.
+    /// Inserts a key that `lookup` did not find. `None` when every id but the
+    /// spare ones is in use.
     pub fn insert(&mut self, key: K) -> Option<u32> {
+        self.insert_within(key, self.capacity - self.spare)
+    }
+
+    /// Like [`Interner::insert`], but may take the spare ids too.
+    pub fn insert_spare(&mut self, key: K) -> Option<u32> {
+        self.insert_within(key, self.capacity)
+    }
+
+    fn insert_within(&mut self, key: K, limit: usize) -> Option<u32> {
+        self.credit = self.credit.saturating_sub(1);
+        if self.live() >= limit {
+            return None;
+        }
         let id = match self.free.pop() {
             Some(id) => {
                 self.items[id as usize] = key.clone();
                 id
             }
-            None if self.items.len() < self.capacity => {
+            None => {
                 self.items.push(key.clone());
                 (self.items.len() - 1) as u32
             }
-            None => return None,
         };
         self.map.insert(key, id);
         Some(id)
     }
 
     /// Frees every non-reserved id not set in `marks`. The next collection is
-    /// due once the live count doubles, and not before `min_collect`.
+    /// due once the live count doubles, and not before `min_collect` inserts.
     pub fn sweep(&mut self, marks: &Marks, min_collect: usize) {
         let end = (self.reserved..self.items.len())
             .rev()
@@ -185,7 +212,8 @@ impl<K: Hash + Eq + Clone + Default> Interner<K> {
                 self.free.push(id as u32);
             }
         }
-        self.collect_at = (2 * self.live()).max(min_collect).min(self.capacity);
+        self.collect_at = (2 * self.live()).min(self.capacity - self.spare);
+        self.credit = min_collect;
     }
 
     fn forget(&mut self, id: usize) {
@@ -228,6 +256,30 @@ mod tests {
         assert!(t.insert(1).is_some());
         assert!(t.insert(2).is_some());
         assert!(t.insert(3).is_none());
+        assert!(t.wants_collect());
+    }
+
+    #[test]
+    fn spare_ids_take_only_spare_inserts() {
+        let mut t: Interner<u32> = Interner::new(&[0], 4).with_spare(1);
+        assert!(t.insert(1).is_some() && t.insert(2).is_some());
+        assert_eq!(t.insert(3), None);
+        assert_eq!(t.insert_spare(3), Some(3));
+        assert_eq!(t.insert_spare(4), None);
+    }
+
+    #[test]
+    fn a_full_table_waits_for_credit_before_collecting_again() {
+        let mut t: Interner<u32> = Interner::new(&[0], 3);
+        t.insert(1);
+        t.insert(2);
+        let mut marks = Marks::new(t.id_bound());
+        (0..3).for_each(|id| marks.set(id));
+        t.sweep(&marks, 2);
+        assert!(!t.wants_collect());
+        assert_eq!(t.insert(3), None);
+        assert!(!t.wants_collect());
+        assert_eq!(t.insert(4), None);
         assert!(t.wants_collect());
     }
 }

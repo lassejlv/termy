@@ -66,16 +66,19 @@ The ground state scans for the next byte that is not printable ASCII 16 bytes at
 
 ```rust
 #[repr(C)] #[derive(Clone, Copy)]
-pub struct Cell { content: u32, style: StyleId, flags: CellFlags }   // 8 bytes, asserted at compile time
-// content: Unicode scalar, or 0 for empty, or a grapheme-cluster id when flags has GRAPHEME
+pub struct Cell(u64);   // 8 bytes, asserted at compile time
+// bits 0-31 content: Unicode scalar, or 0 for empty, or a grapheme-cluster id when flags has GRAPHEME
+// bits 32-47 style id bits 0-15, bits 48-61 flags, bits 62-63 style id bits 16-17
 // accessors: char(), content(), style(), flags(), is_empty(); Cell::BLANK
 // flags: WIDE, WIDE_SPACER (2nd half), WRAP_SPACER (last column left empty when a wide char wrapped), GRAPHEME, HYPERLINK, PROTECTED
-pub struct StyleId(pub u16);            // 0 = default style
+pub struct StyleId(pub u32);            // 18 bits; 0 = default style
 pub struct Style { pub fg: Color, pub bg: Color, pub underline_color: Color, pub attrs: Attrs } // Attrs: bold, faint, italic, blink, inverse, invisible, strike, overline + underline(): Underline {None, Single, Double, Curly, Dotted, Dashed}
 pub enum Color { Default, Indexed(u8), Rgb(u8, u8, u8) }
 ```
 
-Styles are interned per terminal as (style, hyperlink id) so cells stay 8 bytes; a cell's hyperlink is found through its style id. Grapheme clusters and hyperlinks live in side tables keyed by id. All three tables are reclaimed by mark and sweep (scan of live cells when a table doubles, at least cells/64 inserts apart), so writing cells never touches reference counts.
+Styles are interned per terminal as (style, hyperlink id) so cells stay 8 bytes; a cell's hyperlink is found through its style id. Grapheme clusters and hyperlinks live in side tables keyed by id. All three tables are reclaimed by mark and sweep (scan of live cells when a table doubles, at least cells/64 inserts apart, refused inserts included, so a table full of live ids is not rescanned for every new key), so writing cells never touches reference counts.
+
+Style ids have 18 bits: 262 144 styles live at once, 4096 of them kept for the fallback below. When a collection leaves more than three quarters live, the oldest half of the primary screen's scrollback is compacted: its RGB colors become the nearest colors of the standard 256-color cube and gray ramp, so the truecolor styles only it used collapse into a few ids, while the screen and newer scrollback keep exact colors. If ids still run out (a screen with more distinct styles than ids and no scrollback to compact), a new style takes its palette reduction from the kept ids, and once those are used, the default style. 2 million distinct truecolor styles through a 200x50 terminal with 10 000 lines of scrollback feed in 0.8 s with every screen cell exact; 200 000 stay exact everywhere (`tests/styles.rs`).
 
 ### width
 
@@ -323,7 +326,7 @@ Conventions:
 - Caller buffers take `(buf, cap, len*)`: `*len` is always the size needed, `TERMY_ERR_BUFFER_TOO_SMALL` when it exceeds `cap`. Borrowed pointers (rows, titles, events, config strings) live until the next mutating call on the handle.
 - Panics: every entry runs under `catch_unwind` and returns `TERMY_ERR_PANIC` where panics unwind (debug/test); the workspace release profile is `panic = "abort"` (Cargo cannot override it per crate), so release builds abort on an internal bug.
 
-Rendering copies nothing: `termy_terminal_row` hands out a pointer to the engine's own cells. `termy_cell_t` is `{ uint32_t content; uint16_t style; uint16_t flags; }`, which is the engine's packed `u64` (content | style << 32 | flags << 48) on little-endian targets; both sides assert size 8, and Rust also asserts little-endian. Styles resolve per id to `termy_style_t` with the palette applied (each color keeps its tag and index too). `termy_terminal_row_runs` coalesces a row into UTF-8 style runs for simple front ends.
+Rendering copies nothing: `termy_terminal_row` hands out a pointer to the engine's own cells. `termy_cell_t` is `{ uint32_t content; uint16_t style; uint16_t flags; }`, which is the engine's packed `u64` (content | style << 32 | flags << 48, style id bits 16-17 in the top two flag bits; `TERMY_CELL_STYLE(cell)` reassembles the id) on little-endian targets; both sides assert size 8, and Rust also asserts little-endian. Styles resolve per id to `termy_style_t` with the palette applied (each color keeps its tag and index too). `termy_terminal_row_runs` coalesces a row into UTF-8 style runs for simple front ends.
 
 A `termy_terminal_t *` is a small FFI struct: the terminal (owned, or borrowed from a session for the duration of a callback) plus an event queue, so events can be polled one at a time with their payload borrowed until the next poll, and a reply buffer, so `read_output` works with any buffer size. Sessions expose their terminal only through `termy_session_with_terminal(s, fn, userdata)`, which holds the session lock for the call; a guard/unlock pair would let C forget the unlock. Re-entrant `with_terminal`/`resize` on the same session return `TERMY_ERR_BUSY` instead of deadlocking, and `termy_session_free` from inside the session's own callback or wake is ignored instead of joining the IO thread from itself. The wake callback runs on the IO thread without the terminal lock.
 

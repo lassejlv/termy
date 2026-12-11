@@ -41,6 +41,7 @@ impl Terminal {
         // Scanning costs O(cells), so collections stay at least cells/64 inserts apart.
         let min = (cells / 64).max(1024);
         self.styles.sweep(&styles, min);
+        self.compact_styles(min);
         self.sgr_cache = SgrCache::default();
         self.graphemes.sweep(&graphemes, min);
         self.cluster_cache = ClusterCache::default();

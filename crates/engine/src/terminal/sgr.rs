@@ -9,24 +9,27 @@ use crate::style::{Attrs, Color, Style, StyleId, Underline};
 
 /// Results of recent SGR sequences: (style id before, parameters) -> (style, id)
 /// after. Colored output repeats a handful of sequences, and a hit skips both
-/// applying the parameters and interning the style. Cleared when ids are collected.
+/// applying the parameters and interning the style. Only ids below 2^16 are
+/// cached, so an id fits the key beside the parameters. Cleared when ids are
+/// collected.
 #[derive(Clone, Debug)]
 pub(super) struct SgrCache {
-    slots: [(u64, Style, StyleId); 64],
+    slots: [(u64, Style, u16); 64],
 }
 
 impl Default for SgrCache {
     fn default() -> Self {
         SgrCache {
-            slots: [(0, Style::default(), StyleId::DEFAULT); 64],
+            slots: [(0, Style::default(), 0); 64],
         }
     }
 }
 
 impl SgrCache {
-    /// Cache key, when the parameters fit; never 0, which empty slots hold.
+    /// Cache key, when the parameters and the id fit; never 0, which empty slots hold.
     fn key(before: StyleId, params: &Params) -> Option<u64> {
-        Some(params.packed()? | (before.0 as u64) << 48)
+        let before = u16::try_from(before.0).ok()?;
+        Some(params.packed()? | (before as u64) << 48)
     }
 
     /// Folds the bytes of the key (each parameter and the style id) without a
@@ -40,11 +43,13 @@ impl SgrCache {
 
     fn get(&self, key: u64) -> Option<(Style, StyleId)> {
         let (k, style, id) = self.slots[Self::slot(key)];
-        (k == key).then_some((style, id))
+        (k == key).then_some((style, StyleId(id as u32)))
     }
 
     fn put(&mut self, key: u64, style: Style, id: StyleId) {
-        self.slots[Self::slot(key)] = (key, style, id);
+        if let Ok(id) = u16::try_from(id.0) {
+            self.slots[Self::slot(key)] = (key, style, id);
+        }
     }
 }
 

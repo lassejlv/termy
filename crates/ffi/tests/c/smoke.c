@@ -38,11 +38,11 @@ static int test_terminal(void) {
   CHECK(row.len == 7 && row.cols == 20 && !row.wrapped);
   CHECK(row.cells[0].content == 'r' && row.cells[3].content == ' ');
   termy_style_t style;
-  CHECK(termy_terminal_style(t, row.cells[0].style, &style) == TERMY_OK);
+  CHECK(termy_terminal_style(t, TERMY_CELL_STYLE(row.cells[0]), &style) == TERMY_OK);
   CHECK(style.attrs == TERMY_ATTR_BOLD);
   CHECK(style.fg.tag == TERMY_COLOR_INDEXED && style.fg.index == 1);
   CHECK(style.fg.rgb.r == 0xcd && style.fg.rgb.g == 0 && style.fg.rgb.b == 0);
-  CHECK(termy_terminal_style(t, row.cells[4].style, &style) == TERMY_OK);
+  CHECK(termy_terminal_style(t, TERMY_CELL_STYLE(row.cells[4]), &style) == TERMY_OK);
   CHECK(style.fg.tag == TERMY_COLOR_RGB && style.fg.rgb.r == 1 && style.fg.rgb.b == 3);
   CHECK(style.bg.tag == TERMY_COLOR_DEFAULT);
   CHECK(termy_terminal_row(t, 3, &row) == TERMY_ERR_INVALID);
@@ -94,7 +94,7 @@ static int test_terminal(void) {
   palette.colors[1] = (termy_rgb_t){1, 2, 3};
   CHECK(termy_terminal_set_palette(t, &palette) == TERMY_OK);
   CHECK(termy_terminal_row(t, 0, &row) == TERMY_OK);
-  CHECK(termy_terminal_style(t, row.cells[0].style, &style) == TERMY_OK);
+  CHECK(termy_terminal_style(t, TERMY_CELL_STYLE(row.cells[0]), &style) == TERMY_OK);
   CHECK(style.fg.rgb.r == 1 && style.fg.rgb.g == 2 && style.fg.rgb.b == 3);
 
   CHECK(termy_terminal_feed(NULL, (const uint8_t *)"x", 1) == TERMY_ERR_NULL);

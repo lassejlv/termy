@@ -23,6 +23,7 @@ mod palette;
 mod print;
 mod sgr;
 mod shell;
+mod styles;
 mod tabs;
 mod window;
 
@@ -49,8 +50,8 @@ use modes::Modes;
 use sgr::SgrCache;
 use tabs::TabStops;
 
-/// Most style ids a terminal hands out; ids are 16 bits in a cell.
-const MAX_STYLES: usize = 1 << 16;
+/// Most style ids a terminal hands out; ids are 18 bits in a cell.
+const MAX_STYLES: usize = 1 << 18;
 /// Upper bound on live grapheme clusters and hyperlinks.
 const MAX_SIDE_ENTRIES: usize = 1 << 24;
 /// Deepest title stack (XTWINOPS 22/23).
@@ -197,7 +198,8 @@ impl Terminal {
             margins: Margins::full(cols, rows),
             tabs: TabStops::new(cols),
             charsets: Charsets::default(),
-            styles: Interner::new(&[StyleKey::default()], MAX_STYLES),
+            styles: Interner::new(&[StyleKey::default()], MAX_STYLES)
+                .with_spare(styles::PALETTE_RESERVE),
             sgr_cache: SgrCache::default(),
             graphemes: Interner::new(&[], MAX_SIDE_ENTRIES),
             cluster_cache: ClusterCache::default(),
@@ -337,7 +339,7 @@ impl Terminal {
 
     /// The style of `id`; ids this terminal never handed out read as the default style.
     pub fn style(&self, id: StyleId) -> &Style {
-        let key = self.styles.try_get(id.0 as u32);
+        let key = self.styles.try_get(id.0);
         &key.unwrap_or(self.styles.get(0)).style
     }
 
@@ -352,7 +354,7 @@ impl Terminal {
 
     /// The OSC 8 hyperlink of a cell with [`CellFlags::HYPERLINK`].
     pub fn hyperlink(&self, cell: &Cell) -> Option<&Hyperlink> {
-        let link = self.styles.try_get(cell.style().0 as u32)?.link;
+        let link = self.styles.try_get(cell.style().0)?.link;
         (link != 0).then(|| self.links.try_get(link)).flatten()
     }
 
@@ -467,22 +469,6 @@ impl Terminal {
                 Cell::new(0, id, self.cursor.pen.flags())
             }
         }
-    }
-
-    fn intern_style(&mut self, key: StyleKey) -> StyleId {
-        if key == StyleKey::default() {
-            return StyleId::DEFAULT;
-        }
-        if let Some(id) = self.styles.lookup(&key) {
-            return StyleId(id as u16);
-        }
-        if self.styles.wants_collect() {
-            self.collect_garbage();
-        }
-        // With every id live, the cell falls back to the default style.
-        self.styles
-            .insert(key)
-            .map_or(StyleId::DEFAULT, |id| StyleId(id as u16))
     }
 
     /// Blank cell for erasing: the pen's background only (xterm BCE).

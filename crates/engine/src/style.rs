@@ -1,8 +1,8 @@
 //! Cell styles: colors and attributes, referenced from cells by interned id.
 
-/// Interned style handle stored in every cell. 0 is the default style.
+/// Interned style handle stored in every cell, 18 bits. 0 is the default style.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct StyleId(pub u16);
+pub struct StyleId(pub u32);
 
 impl StyleId {
     pub const DEFAULT: StyleId = StyleId(0);
@@ -15,6 +15,38 @@ pub enum Color {
     /// Palette index: 0-15 ANSI colors, 16-231 color cube, 232-255 grays.
     Indexed(u8),
     Rgb(u8, u8, u8),
+}
+
+impl Color {
+    /// RGB as the nearest color of the xterm 256-color palette's 6x6x6 cube
+    /// and gray ramp (standard values, whatever the current palette says);
+    /// other colors as they are.
+    pub(crate) fn reduced(self) -> Color {
+        let Color::Rgb(r, g, b) = self else {
+            return self;
+        };
+        const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+        let level = |v: u8| match v {
+            0..48 => 0,
+            48..115 => 1,
+            _ => (v as usize - 35) / 40,
+        };
+        let (ri, gi, bi) = (level(r), level(g), level(b));
+        let avg = (r as u32 + g as u32 + b as u32) / 3;
+        let gray = (avg.saturating_sub(3) / 10).min(23) as u8;
+        let level_of = |i: usize| LEVELS[i];
+        let gray_value = 8 + 10 * gray;
+        let distance = |x: u8, y: u8, z: u8| {
+            let d = |a: u8, b: u8| (a as i32 - b as i32).pow(2);
+            d(r, x) + d(g, y) + d(b, z)
+        };
+        let cube = distance(level_of(ri), level_of(gi), level_of(bi));
+        if distance(gray_value, gray_value, gray_value) < cube {
+            Color::Indexed(232 + gray)
+        } else {
+            Color::Indexed((16 + 36 * ri + 6 * gi + bi) as u8)
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -92,6 +124,27 @@ pub struct Style {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rgb_reduces_to_the_nearest_cube_or_gray_color() {
+        let cases = [
+            ((0, 0, 0), 16),
+            ((255, 255, 255), 231),
+            ((255, 0, 0), 196),
+            ((95, 135, 175), 67),
+            ((128, 128, 128), 244),
+            ((8, 8, 8), 232),
+        ];
+        for ((r, g, b), index) in cases {
+            assert_eq!(
+                Color::Rgb(r, g, b).reduced(),
+                Color::Indexed(index),
+                "{r},{g},{b}"
+            );
+        }
+        assert_eq!(Color::Indexed(3).reduced(), Color::Indexed(3));
+        assert_eq!(Color::Default.reduced(), Color::Default);
+    }
 
     #[test]
     fn underline_kind_round_trips_without_touching_flags() {

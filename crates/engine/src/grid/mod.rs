@@ -13,6 +13,7 @@ pub use row::{LineSize, ShellMarks};
 pub(crate) use row::{RowMeta, RowMut};
 
 use std::collections::VecDeque;
+use std::ops::Range;
 
 use crate::cell::Cell;
 
@@ -238,13 +239,30 @@ impl Grid {
     }
 
     /// Every initialized cell of every line, for garbage collection of side tables.
-    pub fn for_each_cell(&self, mut f: impl FnMut(&Cell)) {
+    pub fn for_each_cell(&self, f: impl FnMut(&Cell)) {
+        self.for_each_cell_in(0..self.lines.len(), f);
+    }
+
+    /// Every initialized cell of lines `lines` (indices, oldest first).
+    pub fn for_each_cell_in(&self, lines: Range<usize>, mut f: impl FnMut(&Cell)) {
         let cols = self.cols as usize;
-        for &slot in &self.lines {
+        for &slot in self.lines.range(lines) {
             let slot = slot as usize;
             let len = self.meta[slot].len as usize;
             self.cells[slot * cols..slot * cols + len]
                 .iter()
+                .for_each(&mut f);
+        }
+    }
+
+    /// Changes every initialized cell of lines `lines` in place.
+    pub fn map_cells_in(&mut self, lines: Range<usize>, mut f: impl FnMut(&mut Cell)) {
+        let cols = self.cols as usize;
+        for &slot in self.lines.range(lines) {
+            let slot = slot as usize;
+            let len = self.meta[slot].len as usize;
+            self.cells[slot * cols..slot * cols + len]
+                .iter_mut()
                 .for_each(&mut f);
         }
     }

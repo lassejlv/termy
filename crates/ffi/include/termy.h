@@ -296,14 +296,17 @@ size_t termy_terminal_history_len(const termy_terminal_t *terminal);
 
 /* content: a Unicode scalar value; 0 for an empty cell (draw nothing / a space); or, when
  * flags has TERMY_CELL_GRAPHEME, a cluster id for termy_terminal_grapheme.
- * style: a style id for termy_terminal_style (0 = default style).
- * flags: TERMY_CELL_* bits. */
+ * style: the low 16 bits of the cell's style id; TERMY_CELL_STYLE(cell) is the whole id
+ * for termy_terminal_style (0 = default style).
+ * flags: TERMY_CELL_* bits; its top two bits are style id bits 16-17. */
 typedef struct termy_cell_t {
   uint32_t content;
   uint16_t style;
   uint16_t flags;
 } termy_cell_t;
 TERMY_STATIC_ASSERT(sizeof(termy_cell_t) == 8, "termy_cell_t must be 8 bytes");
+/* The 18-bit style id of a termy_cell_t. */
+#define TERMY_CELL_STYLE(cell) ((uint32_t)(cell).style | (uint32_t)((cell).flags >> 14) << 16)
 
 #define TERMY_CELL_WIDE 0x0001        /* first half of a two-column character */
 #define TERMY_CELL_WIDE_SPACER 0x0002 /* second half: draw nothing */
@@ -373,7 +376,7 @@ typedef struct termy_style_t {
 
 /* Resolves a style id against the current palette. Unknown ids (from cells copied before
  * later output) resolve to the default style. */
-termy_result_t termy_terminal_style(const termy_terminal_t *terminal, uint16_t id,
+termy_result_t termy_terminal_style(const termy_terminal_t *terminal, uint32_t id,
                                     termy_style_t *out);
 
 /* The UTF-8 text of a TERMY_CELL_GRAPHEME cell (base character plus combining marks, ZWJ
@@ -392,8 +395,7 @@ termy_result_t termy_terminal_hyperlink(const termy_terminal_t *terminal, termy_
 typedef struct termy_run_t {
   uint16_t col;
   uint16_t width;
-  uint16_t style; /* style id */
-  uint16_t reserved;
+  uint32_t style; /* style id */
   uint32_t text_offset;
   uint32_t text_len;
 } termy_run_t;

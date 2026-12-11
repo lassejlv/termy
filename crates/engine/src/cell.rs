@@ -6,7 +6,8 @@ use crate::style::StyleId;
 /// packed into one `u64` so a run of cells is written with wide stores.
 ///
 /// Bits 0-31: Unicode scalar value, 0 for empty, or a grapheme cluster id when
-/// the flags have `GRAPHEME`. Bits 32-47: style id. Bits 48-63: flags.
+/// the flags have `GRAPHEME`. Bits 32-47: style id bits 0-15. Bits 48-61:
+/// flags. Bits 62-63: style id bits 16-17.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Cell(u64);
@@ -19,7 +20,8 @@ impl Cell {
 
     #[inline]
     pub(crate) const fn new(content: u32, style: StyleId, flags: CellFlags) -> Self {
-        Cell(content as u64 | (style.0 as u64) << 32 | (flags.0 as u64) << 48)
+        let style = style.0 as u64;
+        Cell(content as u64 | (style & 0xffff) << 32 | (flags.0 as u64) << 48 | style >> 16 << 62)
     }
 
     /// The character in this cell; `None` for empty cells, wide spacers and grapheme clusters
@@ -56,12 +58,12 @@ impl Cell {
 
     #[inline]
     pub fn style(&self) -> StyleId {
-        StyleId((self.0 >> 32) as u16)
+        StyleId((self.0 >> 32) as u32 & 0xffff | ((self.0 >> 62) as u32) << 16)
     }
 
     #[inline]
     pub fn flags(&self) -> CellFlags {
-        CellFlags((self.0 >> 48) as u16)
+        CellFlags((self.0 >> 48) as u16 & CellFlags::MASK)
     }
 
     /// No character and no cluster (a cluster id can be 0).
@@ -74,9 +76,15 @@ impl Cell {
         self.0 = (self.0 & !0xffff_ffff) | content as u64;
     }
 
+    pub(crate) fn set_style(&mut self, style: StyleId) {
+        let flags = self.flags();
+        *self = Cell::new(self.content(), style, flags);
+    }
+
     #[inline]
     pub(crate) fn set_flags(&mut self, flags: CellFlags) {
-        self.0 = (self.0 & 0xffff_ffff_ffff) | (flags.0 as u64) << 48;
+        let keep = 0xffff_ffff_ffff | !((CellFlags::MASK as u64) << 48);
+        self.0 = (self.0 & keep) | (flags.0 as u64) << 48;
     }
 }
 
@@ -159,6 +167,8 @@ impl CellFlags {
     pub const HYPERLINK: Self = Self(1 << 4);
     /// Protected by DECSCA from selective erase.
     pub const PROTECTED: Self = Self(1 << 5);
+    /// The flag bits; the top two of the 16 hold style id bits.
+    pub(crate) const MASK: u16 = 0x3fff;
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -194,9 +204,26 @@ mod tests {
         let src: Vec<u8> = (0..53).map(|i| 0x20 + (i * 7 % 95) as u8).collect();
         let mut dst = vec![Cell::BLANK; src.len()];
         let flags = CellFlags::HYPERLINK.union(CellFlags::PROTECTED);
-        fill_ascii(&mut dst, &src, Cell::new(0, StyleId(0xbeef), flags));
+        fill_ascii(&mut dst, &src, Cell::new(0, StyleId(0x3beef), flags));
         for (cell, &b) in dst.iter().zip(&src) {
-            assert_eq!(*cell, Cell::new(b as u32, StyleId(0xbeef), flags));
+            assert_eq!(*cell, Cell::new(b as u32, StyleId(0x3beef), flags));
         }
+    }
+
+    #[test]
+    fn style_ids_use_18_bits_beside_the_flags() {
+        let flags = CellFlags::WIDE.union(CellFlags::PROTECTED);
+        let mut cell = Cell::new(7, StyleId(0x2_abcd), flags);
+        assert_eq!(
+            (cell.content(), cell.style(), cell.flags()),
+            (7, StyleId(0x2_abcd), flags)
+        );
+        cell.set_flags(CellFlags::GRAPHEME);
+        assert_eq!(
+            (cell.style(), cell.flags()),
+            (StyleId(0x2_abcd), CellFlags::GRAPHEME)
+        );
+        let cell = cell.with(0, CellFlags::HYPERLINK);
+        assert_eq!(cell.style(), StyleId(0x2_abcd));
     }
 }

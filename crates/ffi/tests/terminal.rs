@@ -33,7 +33,10 @@ fn row(t: *const TermyTerminal, y: u16) -> Vec<TermyCell> {
 
 fn style(t: *const TermyTerminal, id: u16) -> TermyStyle {
     let mut s = TermyStyle::default();
-    assert_eq!(unsafe { termy_terminal_style(t, id, &mut s) }, TERMY_OK);
+    assert_eq!(
+        unsafe { termy_terminal_style(t, id.into(), &mut s) },
+        TERMY_OK
+    );
     s
 }
 

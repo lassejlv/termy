@@ -291,7 +291,7 @@ fn layouts_match() {
         "termy_row_t" => TermyRow { cells, len, cols, wrapped, line_size },
         "termy_color_t" => TermyColor { tag, index, rgb },
         "termy_style_t" => TermyStyle { attrs, underline, fg, bg, underline_color },
-        "termy_run_t" => TermyRun { col, width, style, reserved, text_offset, text_len },
+        "termy_run_t" => TermyRun { col, width, style, text_offset, text_len },
         "termy_palette_t" => TermyPalette { colors, foreground, background, cursor, has_cursor },
         "termy_input_modes_t" => TermyInputModes {
             app_cursor, app_keypad, bracketed_paste, focus_events, alt_screen, newline, mouse,

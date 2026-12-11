@@ -45,7 +45,8 @@ pub const TERMY_COLOR_DEFAULT: u8 = 0;
 pub const TERMY_COLOR_INDEXED: u8 = 1;
 pub const TERMY_COLOR_RGB: u8 = 2;
 
-/// One cell exactly as the engine stores it: `termy_cell_t`.
+/// One cell exactly as the engine stores it: `termy_cell_t`. The top two bits of `flags`
+/// are style id bits 16-17 (`TERMY_CELL_STYLE`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TermyCell {
@@ -54,8 +55,9 @@ pub struct TermyCell {
     pub flags: u16,
 }
 
-// The engine packs a cell as content | style << 32 | flags << 48 in one u64; on a
-// little-endian target that is this struct's layout, so rows are handed out without copying.
+// The engine packs a cell as content | style << 32 | flags << 48 | style >> 16 << 62 in one
+// u64; on a little-endian target that is this struct's layout, so rows are handed out
+// without copying.
 const _: () = assert!(cfg!(target_endian = "little"));
 const _: () = assert!(size_of::<Cell>() == 8 && size_of::<TermyCell>() == 8);
 const _: () = assert!(align_of::<Cell>() == align_of::<u64>() && align_of::<TermyCell>() <= 8);
@@ -100,8 +102,7 @@ pub struct TermyStyle {
 pub struct TermyRun {
     pub col: u16,
     pub width: u16,
-    pub style: u16,
-    pub reserved: u16,
+    pub style: u32,
     pub text_offset: u32,
     pub text_len: u32,
 }
@@ -167,7 +168,7 @@ fn underline(u: Underline) -> u8 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn termy_terminal_style(
     t: *const TermyTerminal,
-    id: u16,
+    id: u32,
     out: *mut TermyStyle,
 ) -> TermyResult {
     call(|| {
@@ -233,13 +234,12 @@ impl Runs<'_> {
         self.n_text += s.len();
     }
 
-    fn start(&mut self, col: u16, style: u16) {
+    fn start(&mut self, col: u16, style: u32) {
         if let Some(run) = self.runs.get_mut(self.n_runs) {
             *run = TermyRun {
                 col,
                 width: 0,
                 style,
-                reserved: 0,
                 text_offset: self.n_text as u32,
                 text_len: 0,
             };
