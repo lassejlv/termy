@@ -8,13 +8,13 @@ mod row;
 use std::rc::Rc;
 
 use rune::GridRow;
-use termy_engine::{Attrs, Cell, CellFlags, Hyperlink, LineSize, Rgb, Selection, Terminal};
+use termy_engine::{Hyperlink, LineSize, Rgb, Selection, Terminal};
 
 use crate::caret::{Caret, caret, input_cell};
 use crate::colors;
 use crate::metrics::Metrics;
 use crate::search::Found;
-use row::{Builder, Pen};
+use row::{Builder, fingerprint, mix};
 
 /// What a sync draws with besides the terminal.
 pub struct Look<'a> {
@@ -258,73 +258,4 @@ fn find(prev: &[Row], key: u64, y: usize, guess: &mut isize) -> Option<Row> {
     let i = prev.iter().position(|r| r.key == key)?;
     *guess = i as isize - y as isize;
     Some(prev[i].clone())
-}
-
-/// Hash of what viewport row `y` shows apart from the selection: every cell, the resolved
-/// colours and attributes of its style, grapheme clusters, the hovered link's cells, whether
-/// the row wraps and, when it has blinking text, the blink's phase. Cheap next to building the
-/// row, so moved rows are found without building. Also says whether the row blinks.
-fn fingerprint(t: &Terminal, y: u16, look: &Look<'_>) -> (u64, bool) {
-    let row = t.viewport_row(y);
-    let cells = row.cells();
-    let cols = t.cols();
-    let mut h = Hasher::new();
-    h.add(u64::from(row.wrapped()) << 32 | u64::from(cols) | (row.line_size() as u64) << 40);
-    let (mut style, mut blink, mut blinks) = (None, false, false);
-    for x in 0..cols {
-        let cell = cells.get(usize::from(x)).copied().unwrap_or(Cell::BLANK);
-        let flags = cell.flags();
-        h.add(
-            u64::from(cell.content()) | u64::from(flags.0) << 32 | u64::from(cell.style().0) << 46,
-        );
-        if style != Some(cell.style()) {
-            style = Some(cell.style());
-            let pen = Pen::of(t, cell.style());
-            blink = pen.attrs.contains(Attrs::BLINK) && !pen.attrs.contains(Attrs::INVISIBLE);
-            let [a, b] = pen.words();
-            h.add(a);
-            h.add(b);
-        }
-        blinks |= blink && !cell.is_empty();
-        if flags.contains(CellFlags::GRAPHEME)
-            && let Some(cluster) = t.grapheme(&cell)
-        {
-            for b in cluster.bytes() {
-                h.add(u64::from(b));
-            }
-        }
-        if flags.contains(CellFlags::HYPERLINK)
-            && look
-                .hover
-                .is_some_and(|link| t.hyperlink(&cell) == Some(link))
-        {
-            h.add(u64::from(x) | 1 << 40);
-        }
-    }
-    if blinks {
-        h.add(u64::from(look.blink_off) | 1 << 41);
-    }
-    (h.finish(), blinks)
-}
-
-/// 64-bit hash of a row's words (wyhash's folded multiply).
-struct Hasher(u64);
-
-impl Hasher {
-    fn new() -> Hasher {
-        Hasher(0x243f_6a88_85a3_08d3)
-    }
-
-    fn add(&mut self, w: u64) {
-        self.0 = mix(self.0, w);
-    }
-
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
-
-fn mix(a: u64, b: u64) -> u64 {
-    let m = u128::from(a ^ 0xa076_1d64_78bd_642f) * u128::from(b ^ 0xe703_7ed1_a0b4_28db);
-    (m as u64) ^ (m >> 64) as u64
 }
