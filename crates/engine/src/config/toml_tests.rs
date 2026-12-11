@@ -243,7 +243,9 @@ fn long_lines_and_big_tables_parse_in_linear_time() {
         assert_eq!(items[n - 1].pos.col as usize, 6 + 4 * (n - 1));
         start.elapsed()
     };
-    let (short, long) = (time(10_000), time(80_000));
+    // Best of five, so a busy machine doesn't decide it.
+    let best = |n: usize| (0..5).map(|_| time(n)).min().unwrap();
+    let (short, long) = (best(10_000), best(80_000));
     // Recounting the line for every position made this about 64 times slower.
     assert!(
         long < short * 24,

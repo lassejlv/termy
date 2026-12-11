@@ -459,7 +459,9 @@ fn crafted_hyperlinks_do_not_collide() {
         assert!(t.hyperlink(&cell(&t, 0, 0)).is_some());
         start.elapsed()
     };
-    let (plain, crafted) = (time(&plain), time(&crafted));
+    // Best of three, so a busy machine doesn't decide it.
+    let best = |uri: &dyn Fn(usize) -> Vec<u8>| (0..3).map(|_| time(uri)).min().unwrap();
+    let (plain, crafted) = (best(&plain), best(&crafted));
     assert!(
         crafted < plain * 5,
         "crafted links {crafted:?}, plain links {plain:?}"

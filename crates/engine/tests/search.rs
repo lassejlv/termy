@@ -245,16 +245,32 @@ fn stepping_through_a_long_wrapped_line_costs_the_rows_passed() {
     assert!(t.lines().end - t.lines().start > 1500);
     for needle in ["x=", "fü"] {
         let q = query(needle, Case::Sensitive);
-        let start = std::time::Instant::now();
         let all = t.search_all(&q);
-        let once = start.elapsed();
-        let start = std::time::Instant::now();
-        let mut from = None;
-        for _ in 0..1000 {
-            from = t.search(&q, from, Direction::Forward).map(|m| m.start);
-        }
-        let stepped = start.elapsed();
-        assert_eq!(from, Some(all[999].start));
+        let step = || {
+            let mut from = None;
+            for _ in 0..1000 {
+                from = t.search(&q, from, Direction::Forward).map(|m| m.start);
+            }
+            from
+        };
+        assert_eq!(step(), Some(all[999].start));
+        // Best of five, so a busy machine doesn't decide it.
+        let best = |f: &dyn Fn()| {
+            (0..5)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    f();
+                    start.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let once = best(&|| {
+            t.search_all(&q);
+        });
+        let stepped = best(&|| {
+            step();
+        });
         // Rescanning the line per call costs about 500 passes over it.
         assert!(
             stepped < once * 20,
