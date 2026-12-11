@@ -151,3 +151,33 @@ fn iterm_user_vars_badge_marks_and_session_status() {
         termy_terminal_free(t);
     }
 }
+
+#[test]
+fn osc_3008_contexts() {
+    let t = termy_terminal_new(20, 3, 100);
+    unsafe {
+        feed(
+            t,
+            "\x1b]3008;start=a1;type=elevate;user=lasse;targetuser=root\x1b\\",
+        );
+        assert_eq!(termy_terminal_context_count(t), 1);
+        let mut c = std::mem::zeroed::<TermyContext>();
+        assert_eq!(termy_terminal_context(t, 0, &mut c), TERMY_OK);
+        assert_eq!(c.kind, TERMY_CONTEXT_ELEVATE);
+        let s = |s: TermyStr| {
+            (!s.ptr.is_null()).then(|| {
+                let bytes = std::slice::from_raw_parts(s.ptr.cast::<u8>(), s.len);
+                String::from_utf8_lossy(bytes).into_owned()
+            })
+        };
+        assert_eq!(s(c.id).as_deref(), Some("a1"));
+        assert_eq!(s(c.target_user).as_deref(), Some("root"));
+        assert_eq!(s(c.cwd), None);
+        let mut ev = std::mem::zeroed::<TermyEvent>();
+        assert!(termy_terminal_next_event(t, &mut ev));
+        assert_eq!(ev.kind, TERMY_EVENT_CONTEXTS);
+        assert_eq!(termy_terminal_context(t, 1, &mut c), TERMY_ERR_NOT_FOUND);
+        assert_eq!(termy_terminal_context_count(std::ptr::null()), 0);
+        termy_terminal_free(t);
+    }
+}

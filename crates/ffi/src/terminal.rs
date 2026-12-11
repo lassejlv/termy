@@ -48,6 +48,7 @@ pub const TERMY_EVENT_CLIPBOARD_WRITE: TermyEventKind = 24;
 pub const TERMY_EVENT_CLIPBOARD_MIME_READ: TermyEventKind = 25;
 pub const TERMY_EVENT_FILE_DOWNLOAD: TermyEventKind = 26;
 pub const TERMY_EVENT_TAB_COLOR: TermyEventKind = 27;
+pub const TERMY_EVENT_CONTEXTS: TermyEventKind = 28;
 
 pub type TermyClipboardRead = u32;
 pub const TERMY_CLIPBOARD_READ_ALLOW: TermyClipboardRead = 0;
@@ -491,6 +492,7 @@ pub unsafe extern "C" fn termy_terminal_next_event(
             Event::ClipboardMimeRead => (TERMY_EVENT_CLIPBOARD_MIME_READ, 0, &[][..]),
             Event::FileDownload { data, .. } => (TERMY_EVENT_FILE_DOWNLOAD, 0, &data[..]),
             Event::TabColor(_) => (TERMY_EVENT_TAB_COLOR, 0, &[][..]),
+            Event::Contexts => (TERMY_EVENT_CONTEXTS, 0, &[][..]),
         };
         let event = TermyEvent {
             kind: ev.0,

@@ -73,6 +73,8 @@ pub enum Event {
     FileDownload { name: String, data: Vec<u8> },
     /// iTerm2's OSC 6 tab color changed (`Terminal::tab_color`; `None`: the default).
     TabColor(Option<super::Rgb>),
+    /// OSC 3008 opened, updated or closed a context (`Terminal::contexts`).
+    Contexts,
 }
 
 impl Event {
@@ -104,6 +106,7 @@ impl Event {
             Event::ClipboardWrite => Some(14),
             Event::ClipboardMimeRead => Some(15),
             Event::TabColor(_) => Some(16),
+            Event::Contexts => Some(17),
             Event::ClipboardStore { selection, .. } => Some(256 + *selection as usize),
             Event::ClipboardLoad { selection } => Some(512 + *selection as usize),
             Event::ClipboardReadRequest { .. } => Some(4),
@@ -136,7 +139,8 @@ impl Event {
             | Event::FontChange(_)
             | Event::ClipboardWrite
             | Event::ClipboardMimeRead
-            | Event::TabColor(_) => 0,
+            | Event::TabColor(_)
+            | Event::Contexts => 0,
         }
     }
 }

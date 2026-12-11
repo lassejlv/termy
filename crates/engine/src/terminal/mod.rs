@@ -6,6 +6,7 @@ mod charset;
 mod clipboard;
 mod cluster;
 mod colors;
+mod context;
 mod control;
 mod csi;
 mod cursor;
@@ -54,6 +55,7 @@ mod window;
 
 pub use bidi::VisualRow;
 pub use clipboard::{ClipboardPolicy, ClipboardRead};
+pub use context::{Context, ContextKind};
 pub use cursor::{CursorShape, CursorState};
 pub use damage::{Damage, Scroll};
 pub use event::Event;
@@ -236,6 +238,7 @@ pub struct Terminal {
     window: WindowState,
     badge: String,
     tab_color: Option<Rgb>,
+    contexts: Vec<context::Context>,
     pointer_mode: PointerMode,
     bell_volume: u8,
     margin_bell_volume: u8,
@@ -340,6 +343,7 @@ impl Terminal {
             window: WindowState::default(),
             badge: String::new(),
             tab_color: None,
+            contexts: Vec::new(),
             pointer_mode: PointerMode::default(),
             bell_volume: 8,
             margin_bell_volume: 8,

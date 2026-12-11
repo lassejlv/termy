@@ -335,6 +335,8 @@ typedef uint32_t termy_event_kind_t;
                                        * (UTF-8, may be empty), a NUL byte, then the file. Never
                                        * save it without asking the user. */
 #define TERMY_EVENT_TAB_COLOR 27 /* iTerm2 OSC 6: the tab color changed, termy_terminal_tab_color */
+#define TERMY_EVENT_CONTEXTS 28  /* OSC 3008: a context opened, changed or closed,
+                                    termy_terminal_context */
 
 typedef struct termy_event_t {
   termy_event_kind_t kind;
@@ -788,6 +790,50 @@ termy_result_t termy_terminal_user_var(const termy_terminal_t *terminal, const c
  * several lines; NULL and 0 for none. Borrowed until the next mutating call. */
 termy_result_t termy_terminal_badge(const termy_terminal_t *terminal, const char **text,
                                     size_t *len);
+
+/* ------------------------------------------------------------------------------------------
+ * Contexts (OSC 3008)
+ *
+ * UAPI.15 hierarchical context signalling (https://uapi-group.org/specifications/specs/
+ * osc_context/), as systemd's run0, systemd-nspawn and systemd-vmspawn send it: who controls
+ * the terminal now. The last context is the active one; tint output under ELEVATE, show the
+ * host or container, and so on.
+ * ---------------------------------------------------------------------------------------- */
+
+typedef uint32_t termy_context_kind_t;
+#define TERMY_CONTEXT_UNKNOWN 0 /* no type, or one this spec version doesn't define */
+#define TERMY_CONTEXT_BOOT 1
+#define TERMY_CONTEXT_CONTAINER 2
+#define TERMY_CONTEXT_VM 3
+#define TERMY_CONTEXT_ELEVATE 4    /* higher privileges (run0 to root) */
+#define TERMY_CONTEXT_CHPRIV 5     /* other privileges (run0 to another user) */
+#define TERMY_CONTEXT_SUBCONTEXT 6 /* the same privileges */
+#define TERMY_CONTEXT_REMOTE 7
+#define TERMY_CONTEXT_SHELL 8
+#define TERMY_CONTEXT_COMMAND 9
+#define TERMY_CONTEXT_APP 10
+#define TERMY_CONTEXT_SERVICE 11
+#define TERMY_CONTEXT_SESSION 12
+
+/* Strings are UTF-8, NULL and 0 when the program didn't give them; borrowed until the next
+ * mutating call on the terminal. */
+typedef struct termy_context_t {
+  termy_str_t id;
+  termy_context_kind_t kind;
+  termy_str_t user;     /* who sent it */
+  termy_str_t hostname; /* where it runs */
+  termy_str_t cwd;      /* shell and command contexts */
+  termy_str_t cmdline;  /* command contexts */
+  termy_str_t target_user;
+  termy_str_t target_host; /* remote contexts */
+  termy_str_t name;        /* the VM or container */
+} termy_context_t;
+
+/* Open contexts (at most 32), 0 on NULL. */
+size_t termy_terminal_context_count(const termy_terminal_t *terminal);
+/* Context index, outermost first. TERMY_ERR_NOT_FOUND past the last one. */
+termy_result_t termy_terminal_context(const termy_terminal_t *terminal, size_t index,
+                                      termy_context_t *out);
 
 /* ------------------------------------------------------------------------------------------
  * Rendering

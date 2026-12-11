@@ -3,9 +3,10 @@
 
 use std::ffi::c_char;
 
-use termy_engine::{Direction, ShellMarks};
+use termy_engine::{ContextKind, Direction, ShellMarks};
 
 use crate::abi::{Error, TermyResult, as_mut, call, query, write, write_str};
+use crate::notify::TermyStr;
 use crate::terminal::{TermyTerminal, terminal};
 
 pub type TermyShellMarks = u8;
@@ -159,5 +160,83 @@ pub unsafe extern "C" fn termy_terminal_badge(
     call(|| {
         let badge = unsafe { terminal(t) }?.badge();
         unsafe { write_str((!badge.is_empty()).then_some(badge), text, len) }
+    })
+}
+
+pub type TermyContextKind = u32;
+pub const TERMY_CONTEXT_UNKNOWN: TermyContextKind = 0;
+pub const TERMY_CONTEXT_BOOT: TermyContextKind = 1;
+pub const TERMY_CONTEXT_CONTAINER: TermyContextKind = 2;
+pub const TERMY_CONTEXT_VM: TermyContextKind = 3;
+pub const TERMY_CONTEXT_ELEVATE: TermyContextKind = 4;
+pub const TERMY_CONTEXT_CHPRIV: TermyContextKind = 5;
+pub const TERMY_CONTEXT_SUBCONTEXT: TermyContextKind = 6;
+pub const TERMY_CONTEXT_REMOTE: TermyContextKind = 7;
+pub const TERMY_CONTEXT_SHELL: TermyContextKind = 8;
+pub const TERMY_CONTEXT_COMMAND: TermyContextKind = 9;
+pub const TERMY_CONTEXT_APP: TermyContextKind = 10;
+pub const TERMY_CONTEXT_SERVICE: TermyContextKind = 11;
+pub const TERMY_CONTEXT_SESSION: TermyContextKind = 12;
+
+const CONTEXT_KINDS: [ContextKind; 13] = [
+    ContextKind::Unknown,
+    ContextKind::Boot,
+    ContextKind::Container,
+    ContextKind::Vm,
+    ContextKind::Elevate,
+    ContextKind::Chpriv,
+    ContextKind::Subcontext,
+    ContextKind::Remote,
+    ContextKind::Shell,
+    ContextKind::Command,
+    ContextKind::App,
+    ContextKind::Service,
+    ContextKind::Session,
+];
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct TermyContext {
+    pub id: TermyStr,
+    pub kind: TermyContextKind,
+    pub user: TermyStr,
+    pub hostname: TermyStr,
+    pub cwd: TermyStr,
+    pub cmdline: TermyStr,
+    pub target_user: TermyStr,
+    pub target_host: TermyStr,
+    pub name: TermyStr,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_context_count(t: *const TermyTerminal) -> usize {
+    query(0, || Some(unsafe { terminal(t) }.ok()?.contexts().len()))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_context(
+    t: *const TermyTerminal,
+    index: usize,
+    out: *mut TermyContext,
+) -> TermyResult {
+    call(|| {
+        let c = unsafe { terminal(t) }?
+            .contexts()
+            .get(index)
+            .ok_or(Error::NOT_FOUND)?;
+        let kind = CONTEXT_KINDS.iter().position(|&k| k == c.kind).unwrap_or(0);
+        let text = |s: &String| TermyStr::of((!s.is_empty()).then_some(s.as_str()));
+        let context = TermyContext {
+            id: text(&c.id),
+            kind: kind as TermyContextKind,
+            user: text(&c.user),
+            hostname: text(&c.hostname),
+            cwd: text(&c.cwd),
+            cmdline: text(&c.cmdline),
+            target_user: text(&c.target_user),
+            target_host: text(&c.target_host),
+            name: text(&c.name),
+        };
+        unsafe { write(out, context) }
     })
 }
