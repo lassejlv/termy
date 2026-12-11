@@ -2,6 +2,7 @@
 
 mod cell;
 pub mod config;
+pub mod detect;
 mod grid;
 pub mod input;
 mod intern;

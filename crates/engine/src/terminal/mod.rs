@@ -11,6 +11,7 @@ mod csi;
 mod cursor;
 mod damage;
 mod dcs;
+mod detect;
 mod edit;
 mod esc;
 mod event;
@@ -226,6 +227,8 @@ pub struct Terminal {
     clipboard: ClipboardPolicy,
     /// The selection of an OSC 52 read waiting for the user (`ClipboardRead::Ask`).
     clipboard_pending: Option<u8>,
+    /// The directory the shell last reported (OSC 7).
+    cwd: Option<String>,
 }
 
 impl Terminal {
@@ -282,6 +285,7 @@ impl Terminal {
             selection: SelectionState::new(opts.word_separators),
             clipboard: opts.clipboard,
             clipboard_pending: None,
+            cwd: None,
         }
     }
 

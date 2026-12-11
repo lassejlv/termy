@@ -11,7 +11,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use termy_engine::{Case, Params, Parser, Perform, Query, Terminal, TerminalOptions};
+use termy_engine::detect::DetectOptions;
+use termy_engine::{Case, Params, Parser, Perform, Point, Query, Terminal, TerminalOptions};
 
 /// Counts live heap bytes.
 struct Counting;
@@ -172,6 +173,55 @@ fn search() {
     }
 }
 
+/// Link detection on a 120x40 screen: realistic compiler and log output, and the worst case
+/// of a screen-long soft-wrapped line with nothing to find.
+fn detect() {
+    const CALLS: u32 = 2_000;
+    let lines = [
+        "error[E0425]: cannot find value `x` in this scope",
+        "  --> crates/engine/src/terminal/print.rs:118:17",
+        "src/index.ts(12,5): error TS2322: Type 'string' is not assignable to type 'number'.",
+        "2026-12-11 09:12:00 INFO listening on http://127.0.0.1:8080/ (see https://termy.dev/docs)",
+        "\tmodified:   crates/app/src/view.rs",
+        "-rw-r--r--  1 lasse staff  1310 Dec 11 09:12 Cargo.toml",
+        "    at Object.<anonymous> (/srv/app/index.js:3:9)",
+        "plain words without anything to find in them at all, just text and more text",
+    ];
+    let mut screen = String::new();
+    for i in 0..40 {
+        screen.push_str(lines[i % lines.len()]);
+        screen.push_str("\r\n");
+    }
+    let wrapped = "word ".repeat(120 * 40 / 5);
+    for (name, text) in [
+        ("compiler/log output", screen),
+        ("one wrapped line, no links", wrapped),
+    ] {
+        let mut t = Terminal::new(options(120, 40));
+        t.feed(text.as_bytes());
+        let mut found = 0;
+        let viewport = best(|| {
+            let start = Instant::now();
+            for _ in 0..CALLS {
+                found = t.detect_viewport(DetectOptions::default()).len();
+            }
+            start.elapsed() / CALLS
+        });
+        let at = Point {
+            line: t.viewport_line(20),
+            col: 60,
+        };
+        let hover = best(|| {
+            let start = Instant::now();
+            for _ in 0..CALLS {
+                std::hint::black_box(t.detect_at(at, DetectOptions::default()));
+            }
+            start.elapsed() / CALLS
+        });
+        println!("  {name:<28} viewport ({found} links) {viewport:>9.1?}  at a cell {hover:>9.1?}");
+    }
+}
+
 fn main() {
     let workloads = [
         ("ascii", streams::ascii(SIZE, 1)),
@@ -189,4 +239,6 @@ fn main() {
     }
     memory();
     search();
+    println!("Link detection, best of {RUNS}:");
+    detect();
 }

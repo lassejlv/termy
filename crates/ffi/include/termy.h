@@ -774,6 +774,51 @@ termy_result_t termy_selection_set_word_separators(termy_terminal_t *terminal,
                                                    const char *separators, size_t len);
 
 /* ------------------------------------------------------------------------------------------
+ * Link detection
+ *
+ * URLs and file paths in plain text, found on demand (under the pointer, or across the
+ * viewport while the open modifier is held), never while output is fed. A soft-wrapped line
+ * is one line; OSC 8 hyperlinks win (cells with TERMY_CELL_HYPERLINK are never detected).
+ * Paths are only candidates: check they exist yourself, off the UI thread, before underlining
+ * or opening one. Relative paths resolve against the directory the shell reported (OSC 7).
+ * ---------------------------------------------------------------------------------------- */
+
+#define TERMY_DETECT_URLS 0x01
+#define TERMY_DETECT_PATHS 0x02
+
+#define TERMY_DETECTED_URL 0
+#define TERMY_DETECTED_PATH 1
+
+typedef struct termy_detected_t {
+  termy_point_t start; /* first cell */
+  termy_point_t end;   /* last cell, inclusive (a wide character's first column) */
+  uint32_t kind;       /* TERMY_DETECTED_* */
+  uint32_t line;       /* a path's line (file:12, file(12,5), "file", line 12), 0 without */
+  uint32_t column;     /* a path's column, 0 without */
+} termy_detected_t;
+
+/* The URL or path covering the cell at line, col, looking for what (TERMY_DETECT_* bits).
+ * Fills *out, and buf with NUL-terminated strings: the target (the URL to open, or the path as
+ * written without quotes or :line:col), then each place the path may be, most likely first
+ * (as written when absolute or ~/, else joined to the shell's directory and normalized, and
+ * for diff headers also without the a/ or b/ prefix; none for a relative path while the
+ * directory is unknown). *len gets the full length; TERMY_ERR_BUFFER_TOO_SMALL when it exceeds
+ * cap (*out is filled anyway). TERMY_ERR_NOT_FOUND when nothing is there; TERMY_ERR_INVALID
+ * for unknown bits in what. Allocates. */
+termy_result_t termy_detect_at(const termy_terminal_t *terminal, uint64_t line, uint16_t col,
+                               uint32_t what, termy_detected_t *out, uint8_t *buf, size_t cap,
+                               size_t *len);
+/* Every URL and path with a cell in the viewport, top to bottom, into out (cap entries).
+ * *count gets how many there are; TERMY_ERR_BUFFER_TOO_SMALL when more than cap (the first
+ * cap are filled). Get a target with termy_detect_at on its start. Allocates. */
+termy_result_t termy_detect_viewport(const termy_terminal_t *terminal, uint32_t what,
+                                     termy_detected_t *out, size_t cap, size_t *count);
+/* The directory the shell last reported with OSC 7, UTF-8, *len bytes, not NUL-terminated
+ * (*ptr NULL, *len 0 before any). Borrowed. Kept across RIS. */
+termy_result_t termy_terminal_cwd(const termy_terminal_t *terminal, const char **ptr,
+                                  size_t *len);
+
+/* ------------------------------------------------------------------------------------------
  * Input encoding
  *
  * Turn key, mouse, paste and focus events into bytes for the program, following the modes

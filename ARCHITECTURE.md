@@ -33,6 +33,7 @@ Everything public is re-exported from `lib.rs`. Linux, macOS and Windows (ConPTY
 | `width` | Unicode East Asian width / zero-width and grapheme break tables generated into const arrays; `char_width(u32) -> u8`; UAX #29 cluster boundaries | core |
 | `search` | Literal search over scrollback + screen: `Query` (case-sensitive, insensitive, smart), `Match` / `Point` in absolute line numbers | core |
 | `selection` | The terminal's selection in absolute lines: simple, word, line and block modes, word separators, text extraction, `contains` / `columns` for renderers | TERB-34 |
+| `detect` | URLs and file paths in plain text, on demand: a hand-written scanner over a logical line, `Detected` spans with `:line:col` and path candidates; no file system I/O | io |
 | `pty` | `Pty`: spawn a child on a pseudo-terminal, read/write/resize/wait/kill; posix_openpt on Unix, ConPTY on Windows; raw bindings declared in `pty/unix_sys.rs` / `pty/windows_sys.rs` (no libc / windows-sys crates) | io |
 | `input` | Key, mouse, paste and focus encoding (legacy xterm + kitty keyboard protocol) given `InputModes` | io |
 | `config` | `Config` + a small TOML-subset parser in `config/toml.rs`, read into `Config` by `config/reader.rs` | io |
@@ -229,6 +230,23 @@ impl Terminal {
 
 One selection per terminal, in absolute line numbers, so it stays on its text while the view scrolls and while a full scrollback drops lines. `Simple` runs from cell to cell and takes a wide character whole; `Word` grows both ends to whole words, following a word across soft wraps (a word is a run of cells that are neither blank nor one of the word separators; a separator or blank selects itself); `Line` grows to whole logical lines; `Block` is the rectangle between the start and the end. The text takes clusters and wide characters whole, joins soft-wrapped rows (keeping the blanks at the wrap, dropping wrap spacers), ends every other line with `\n` without its trailing blanks, and gives a block's columns per line. The terminal ends a selection when its first line leaves the scrollback, when the screen switches (alternate screen) or resets (RIS, which keeps the separators), and when a resize changes the width, because reflow renumbers lines; a height change keeps it. Clearing it when output overwrites selected text is the renderer's call (the app does it with its row fingerprints). Nothing on the feed path touches it.
 
+### detect
+
+```rust
+pub struct DetectOptions { pub urls: bool, pub paths: bool }      // default: both
+pub enum Kind { Url, Path }
+pub struct Detected { pub kind: Kind, pub start: Point, pub end: Point /* inclusive */, pub target: String,
+                      pub candidates: Vec<String>, pub line: Option<u32>, pub column: Option<u32> }
+pub fn candidates(path: &str, cwd: Option<&str>) -> Vec<String>;
+impl Terminal {
+    pub fn detect_at(&self, at: Point, options: DetectOptions) -> Option<Detected>; // the link covering a cell
+    pub fn detect_viewport(&self, options: DetectOptions) -> Vec<Detected>;         // every link with a cell on screen
+    pub fn cwd(&self) -> Option<&str>;                                               // last OSC 7 directory, kept across RIS
+}
+```
+
+Detection runs only when asked (the pointer over a cell, or the viewport while the open modifier is held); the feed path only stores the OSC 7 directory. The text is the row's logical line, read like search reads it (clusters whole, wide and wrap spacers skipped, soft-wrapped rows joined), at most 4096 characters around the row, and scanned by hand without regular expressions (`detect/scan.rs`). URLs: `scheme://` for a fixed list of schemes, `mailto:`-style schemes, and `www.` (opened as `https://`); bracketed IPv6 hosts; trailing punctuation and unbalanced closing brackets and quotes are trimmed, like kitty and iTerm2. Paths: absolute, `~/`, `./`, `../`, Windows `C:\` and `C:/`, a relative path with a slash, or a bare name with a known extension or a known file name (`Makefile`, `.gitignore`); quoted paths may contain spaces; a location follows as `:line[:col]`, `(line[,col])` (tsc, MSBuild) or `", line N` (Python). Prose like `and/or`, `1/2` and `TCP/IP` is not a path. A span touching an OSC 8 hyperlink cell is dropped: explicit links win. Paths are only candidates: the engine does no file system I/O, so `candidates` lists where one may be (as written when absolute or `~/`, else joined to the OSC 7 directory and normalized, and without a diff header's `a/` / `b/` prefix), and the embedder checks existence off the UI thread before underlining or opening it. On capy-box a 120x40 screen of compiler and log output takes about 0.1 ms for the whole viewport and 0.6 µs for one cell; the worst case, one 4800-character soft-wrapped line with nothing to find, 0.25 ms and 0.15 ms (`cargo bench -p termy-engine`).
+
 ### input
 
 ```rust
@@ -407,6 +425,7 @@ C ABI over the engine in the spirit of libghostty: a native front end (Swift/App
 | `terminal` | `termy_terminal_t`: new/free, feed, resize, cursor, title, replies (`read_output`), events (`next_event`), modes, text, scrollback, OSC 52 policy (`clipboard_policy`, `set_clipboard_policy`, `pending_clipboard_read`, `answer_clipboard_read`; `termy_config_clipboard`) |
 | `render` | packed rows, styles, graphemes, hyperlinks, style runs, damage |
 | `selection` | `termy_selection_*` on the terminal handle: start/update/clear, mode, range, `contains`, text, word separators; `termy_terminal_viewport_line` |
+| `detect` | `termy_detect_at` (a cell's link, its target and path candidates as NUL-terminated strings in one buffer), `termy_detect_viewport` (spans only), `termy_terminal_cwd` |
 | `palette` | `termy_rgb_t`, `termy_palette_t` get/set |
 | `input` | `termy_encode_key/mouse/paste/focus/clipboard_reply` |
 | `config` | `termy_config_t`: default/load/load_file/parse, warnings, accessors |

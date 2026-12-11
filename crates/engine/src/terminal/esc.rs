@@ -110,6 +110,7 @@ impl Terminal {
         let output = std::mem::take(&mut self.output);
         let events = std::mem::take(&mut self.events);
         let title = std::mem::take(&mut self.title);
+        let cwd = self.cwd.take();
         let had_status = !self.status.is_empty();
         let had_progress = self.progress != Progress::default();
         let pointer = self.pointer_shape();
@@ -118,6 +119,7 @@ impl Terminal {
         self.output = output;
         self.events = events;
         self.title = title;
+        self.cwd = cwd;
         // What the embedder told the terminal about its window.
         (self.cell_pixels, self.color_scheme) = (cell_pixels, color_scheme);
         if had_status {

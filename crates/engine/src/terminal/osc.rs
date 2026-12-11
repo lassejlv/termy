@@ -134,9 +134,9 @@ impl Terminal {
         let Some(slash) = url.iter().position(|&b| b == b'/') else {
             return;
         };
-        let path = percent_decode(&url[slash..]);
-        self.events
-            .push(Event::Cwd(String::from_utf8_lossy(&path).into_owned()));
+        let path = String::from_utf8_lossy(&percent_decode(&url[slash..])).into_owned();
+        self.cwd = Some(path.clone());
+        self.events.push(Event::Cwd(path));
     }
 
     /// OSC 8 ; params ; uri — an empty URI ends the link.

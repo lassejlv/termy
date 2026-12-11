@@ -192,6 +192,10 @@ fn constants_match() {
         TERMY_SELECTION_WORD,
         TERMY_SELECTION_LINE,
         TERMY_SELECTION_BLOCK,
+        TERMY_DETECT_URLS,
+        TERMY_DETECT_PATHS,
+        TERMY_DETECTED_URL,
+        TERMY_DETECTED_PATH,
         TERMY_MOUSE_MODE_NONE,
         TERMY_MOUSE_MODE_X10,
         TERMY_MOUSE_MODE_NORMAL,
@@ -360,6 +364,7 @@ fn layouts_match() {
         "termy_run_t" => TermyRun { col, width, style, text_offset, text_len },
         "termy_palette_t" => TermyPalette { colors, foreground, background, cursor, has_cursor },
         "termy_point_t" => TermyPoint { line, col },
+        "termy_detected_t" => TermyDetected { start, end, kind, line, column },
         "termy_input_modes_t" => TermyInputModes {
             app_cursor, app_keypad, bracketed_paste, focus_events, alt_screen, newline, mouse,
             mouse_encoding, kitty_flags, alternate_scroll, mouse_shift, cell_width, cell_height,

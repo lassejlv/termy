@@ -285,6 +285,28 @@ static int test_selection(void) {
   return 0;
 }
 
+static int test_detect(void) {
+  termy_terminal_t *t = termy_terminal_new(40, 3, 100);
+  CHECK(t != NULL);
+  FEED(t, "\x1b]7;file://h/w\x07see src/main.rs:10:5 or https://termy.dev");
+  uint64_t top = termy_terminal_viewport_line(t, 0);
+  termy_detected_t d;
+  uint8_t buf[128];
+  size_t len;
+  CHECK(termy_detect_at(t, top, 6, TERMY_DETECT_URLS | TERMY_DETECT_PATHS, &d, buf, sizeof buf,
+                        &len) == TERMY_OK);
+  CHECK(d.kind == TERMY_DETECTED_PATH && d.start.col == 4 && d.end.col == 19);
+  CHECK(d.line == 10 && d.column == 5);
+  static const char want[] = "src/main.rs\0/w/src/main.rs";
+  CHECK(len == sizeof want && memcmp(buf, want, len) == 0);
+  termy_detected_t all[4];
+  size_t count;
+  CHECK(termy_detect_viewport(t, TERMY_DETECT_URLS, all, 4, &count) == TERMY_OK && count == 1);
+  CHECK(all[0].kind == TERMY_DETECTED_URL && all[0].start.col == 24);
+  termy_terminal_free(t);
+  return 0;
+}
+
 static int test_protocols(void) {
   termy_terminal_t *t = termy_terminal_new(20, 3, 100);
   CHECK(t != NULL);
@@ -364,7 +386,7 @@ static int test_protocols(void) {
 int main(void) {
   if (termy_abi_version() != TERMY_ABI_VERSION) return 1;
   if (test_terminal() || test_input() || test_config() || test_session() || test_selection() ||
-      test_protocols())
+      test_detect() || test_protocols())
     return 1;
   printf("smoke: ok\n");
   return 0;
