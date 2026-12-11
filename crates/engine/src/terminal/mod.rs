@@ -35,6 +35,7 @@ mod pointer;
 mod print;
 mod progress;
 mod prompt;
+mod regis;
 mod security;
 mod session_status;
 mod sgr;
@@ -228,6 +229,9 @@ pub struct Terminal {
     icon: String,
     window: WindowState,
     badge: String,
+    /// ReGIS: its interpreter and bitmap once a program used it, and the bitmap's image.
+    regis: Option<Box<crate::regis::Regis>>,
+    regis_image: Option<crate::image::ImageId>,
     sync: sync::SyncUpdate,
     /// UTF-8 input (`TerminalOptions::utf8`).
     utf8: bool,
@@ -319,6 +323,8 @@ impl Terminal {
             icon: String::new(),
             window: WindowState::default(),
             badge: String::new(),
+            regis: None,
+            regis_image: None,
             sync: Default::default(),
             utf8: opts.utf8,
             udk: Default::default(),

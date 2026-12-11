@@ -11,6 +11,7 @@ pub mod input;
 mod intern;
 pub mod parser;
 pub mod pty;
+mod regis;
 mod search;
 mod selection;
 pub mod session;

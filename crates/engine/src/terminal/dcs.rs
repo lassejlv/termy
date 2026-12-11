@@ -53,6 +53,8 @@ enum Request {
     Sixel,
     /// `DCS Pc ; Pl | key/hex ; ... ST` (DECUDK)
     Udk,
+    /// `DCS Pm p` ReGIS `ST`
+    Regis,
 }
 
 #[derive(Debug, Default)]
@@ -99,6 +101,10 @@ impl Terminal {
                 self.dcs.request = Request::Udk;
                 self.udk_start(params);
             }
+            (false, [], b'p') => {
+                self.dcs.request = Request::Regis;
+                self.regis_start(params);
+            }
             _ => self.dcs.hook(params, intermediates, ignore, action),
         }
     }
@@ -107,6 +113,7 @@ impl Terminal {
         match self.dcs.request {
             Request::Sixel => self.graphics.sixel_data(bytes),
             Request::Udk => self.udk_put(bytes),
+            Request::Regis => self.regis_put(bytes),
             _ => {
                 for &b in bytes {
                     self.dcs.put(b);
@@ -121,6 +128,7 @@ impl Terminal {
             Request::Xtgettcap => self.xtgettcap(),
             Request::Sixel => self.sixel_finish(),
             Request::Udk => self.udk_finish(),
+            Request::Regis => self.regis_finish(),
             Request::None => {}
         }
     }

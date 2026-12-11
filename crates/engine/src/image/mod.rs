@@ -396,6 +396,29 @@ impl Graphics {
         Some((p.cols, p.rows))
     }
 
+    /// Redraws image `id`, placed on `screen`, with new pixels of the same size (ReGIS redraws
+    /// its bitmap in place). False when it is gone (evicted, erased, scrolled away) or differs
+    /// in size: place it again.
+    pub fn replace_pixels(&mut self, screen: usize, id: ImageId, rgba: &[u8]) -> bool {
+        if !self.placements[screen].iter().any(|p| p.image == id) {
+            return false;
+        }
+        let replaced = self.store.update(id, |img| {
+            let frame = &mut img.frames[0].rgba;
+            if frame.len() != rgba.len() {
+                return false;
+            }
+            frame.copy_from_slice(rgba);
+            img.version += 1;
+            true
+        });
+        let replaced = replaced.unwrap_or(false);
+        if replaced {
+            self.changed();
+        }
+        replaced
+    }
+
     /// Places RGBA pixels the terminal decoded or drew itself (sixel, ReGIS) with their top-left
     /// corner at absolute `line`, column `col`, stretched over `cells` (columns, rows; 0 for
     /// the image's own size). With `paint_over`, text and erasures paint over them.

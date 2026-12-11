@@ -35,12 +35,12 @@ impl Terminal {
         }
     }
 
-    fn screen_index(&self) -> usize {
+    pub(super) fn screen_index(&self) -> usize {
         self.alt_active as usize
     }
 
     /// Absolute line of screen row 0.
-    fn screen_top(&self) -> i64 {
+    pub(super) fn screen_top(&self) -> i64 {
         (self.grid.first_line() + self.grid.history_len() as u64) as i64
     }
 
