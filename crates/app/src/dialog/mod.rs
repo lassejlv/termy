@@ -74,13 +74,12 @@ impl Term {
     /// A close or clipboard read to confirm (`Term::confirm`) gets its dialog once.
     pub fn present_confirm(&mut self) {
         let Some(confirm) = &self.confirm else {
-            self.extras.confirm_shown = false;
             return;
         };
-        if self.extras.confirm_shown {
+        if self.extras.confirm_shown.is_some() {
             return;
         }
-        self.extras.confirm_shown = true;
+        self.extras.confirm_shown = Some(confirm.clone());
         let (dialog, unsupported) = match confirm {
             Confirm::Close(closing, program) => {
                 let what = match closing {
@@ -99,7 +98,7 @@ impl Term {
                     .detail(why)
                     .button(MessageButton::cancel("Cancel"))
                     .button(MessageButton::destructive("Close"));
-                (dialog, Some(1))
+                (dialog, Some(0))
             }
             Confirm::ClipboardRead(id, _) => {
                 let dialog = MessageDialog::new("Allow reading the clipboard?")
@@ -114,8 +113,9 @@ impl Term {
             }
         };
         self.ask(dialog, unsupported, |s, choice, tx| {
-            s.extras.confirm_shown = false;
-            s.answer(choice == Some(1), tx);
+            if s.extras.confirm_shown.take() == s.confirm {
+                s.answer(choice == Some(1), tx);
+            }
         });
     }
 }

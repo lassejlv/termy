@@ -102,6 +102,7 @@ pub enum Closing {
 }
 
 /// What the user is asked before it happens.
+#[derive(Clone, PartialEq)]
 pub enum Confirm {
     /// A close, while a program other than the shell (named) runs in what it closes, or of the
     /// window under `[general] warn_on_quit`.
@@ -376,6 +377,9 @@ impl Term {
     /// Closes pane `id` of the current tab, first asking when a program other than the shell
     /// runs in it.
     pub fn close_pane(&mut self, id: PaneId, tx: &mut Tx) {
+        if self.confirm.is_some() {
+            return;
+        }
         match self.tab().pane(id).and_then(|p| self.ask_for(p)) {
             Some(program) => {
                 self.confirm = Some(Confirm::Close(Closing::Pane(id), Some(program)));
@@ -386,6 +390,9 @@ impl Term {
 
     /// Closes tab `index`, first asking when a program other than the shell runs in a pane.
     pub fn close_tab(&mut self, index: usize, tx: &mut Tx) {
+        if self.confirm.is_some() {
+            return;
+        }
         match self.tabs[index].panes.iter().find_map(|p| self.ask_for(p)) {
             Some(program) => {
                 self.confirm = Some(Confirm::Close(
@@ -445,6 +452,10 @@ impl Term {
     /// Takes pane `id` out of tab `tab`, ending its shell. The tab goes with its last pane,
     /// and the window with its last tab.
     pub fn remove_pane(&mut self, tab: usize, id: PaneId, tx: &mut Tx) {
+        if matches!(self.confirm, Some(Confirm::Close(Closing::Pane(p), _) | Confirm::ClipboardRead(p, _)) if p == id)
+        {
+            self.confirm = None;
+        }
         let t = &mut self.tabs[tab];
         if t.panes.len() <= 1 {
             self.remove_tab(tab, tx);
@@ -467,8 +478,14 @@ impl Term {
 
     /// Closes tab `index` and the shells in it; the window goes with the last tab.
     pub fn remove_tab(&mut self, index: usize, tx: &mut Tx) {
-        if matches!(self.confirm, Some(Confirm::Close(Closing::Tab(id), _)) if id == self.tabs[index].id)
-        {
+        let removed = &self.tabs[index];
+        if match self.confirm {
+            Some(Confirm::Close(Closing::Tab(id), _)) => id == removed.id,
+            Some(Confirm::Close(Closing::Pane(id), _) | Confirm::ClipboardRead(id, _)) => {
+                removed.pane(id).is_some()
+            }
+            _ => false,
+        } {
             self.confirm = None;
         }
         if self.tabs.len() <= 1 {

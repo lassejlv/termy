@@ -853,6 +853,9 @@ pub fn on_close_request(s: &mut Term, tx: &mut Tx) -> CloseResponse {
     if s.closed {
         return CloseResponse::Close;
     }
+    if s.confirm.is_some() {
+        return CloseResponse::Defer;
+    }
     let running = s.running();
     if running.is_none() && !s.config.general.warn_on_quit {
         return CloseResponse::Close;

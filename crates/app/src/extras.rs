@@ -32,8 +32,8 @@ pub struct Extras {
     pub scrollbars: crate::scrollbar::Showing,
     /// A question waiting headless for its answer.
     pub asking: Option<crate::dialog::Asked>,
-    /// `Term::confirm`'s dialog is up.
-    pub confirm_shown: bool,
+    /// The request the native dialog is answering, even if its pane has since exited.
+    pub confirm_shown: Option<crate::tabs::Confirm>,
     /// A `termy://` link's tab or window, waiting for the person to agree to its command.
     pub link: Option<crate::platform::launch::Pending>,
 }

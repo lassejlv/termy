@@ -303,7 +303,8 @@ pub struct LinksConfig {
     pub open_modifier: OpenModifier,
     pub file_opener: FileOpener,
     /// The editor command for `file_opener = "editor"`, `{path}`, `{line}` and `{col}`
-    /// replaced (`code -g {path}:{line}:{col}`); empty: `$VISUAL` or `$EDITOR` in a new tab.
+    /// replaced in individual arguments (`code -g {path}:{line}:{col}`). Quotes group
+    /// arguments; no shell expansion. Empty: `$VISUAL` or `$EDITOR` in a new tab.
     pub editor: String,
 }
 

@@ -85,6 +85,29 @@ fn scratch(name: &str) -> std::path::PathBuf {
 }
 
 #[test]
+fn replacing_a_url_on_the_same_cells_never_opens_the_old_target() {
+    let mut rt = runtime("https://old.example");
+    rt.physical_input(PhysicalInput::Modifiers(open_mods()));
+    hover(&mut rt, 8, 0);
+    assert_eq!(
+        link(&rt).unwrap().target,
+        Target::Url("https://old.example".into())
+    );
+    feed(&mut rt, "\rhttps://new.example");
+    click(&mut rt, 8, 0);
+    assert!(
+        rt.take_url_requests().is_empty(),
+        "the displayed target changed"
+    );
+    assert_eq!(
+        link(&rt).unwrap().target,
+        Target::Url("https://new.example".into())
+    );
+    click(&mut rt, 8, 0);
+    assert_eq!(rt.take_url_requests(), ["https://new.example"]);
+}
+
+#[test]
 fn a_url_underlines_while_the_modifier_is_held_and_opens_on_click() {
     let mut rt = runtime("see https://example.com/docs, then go");
     let before = rt.state.pane().screen.rows()[0].clone();

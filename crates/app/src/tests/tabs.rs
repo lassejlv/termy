@@ -342,6 +342,32 @@ fn a_revealed_full_screen_menu_bar_pushes_the_panes_down() {
 }
 
 #[test]
+fn closing_a_tab_follows_its_id_and_a_late_answer_cannot_authorize_another_request() {
+    let mut rt = runtime("");
+    let order = three_tabs(&mut rt);
+    run_cat(&mut rt);
+    rt.update(|s, tx| s.close_tab(2, tx));
+    rt.frame(FRAME);
+    rt.update(|s, tx| s.remove_tab(0, tx));
+    answer(&mut rt, Some(1));
+    assert_eq!(rt.state.tabs.len(), 1);
+    assert_eq!(rt.state.tab().focus, order[1]);
+
+    press(&mut rt, Key::Command('t'), shortcut());
+    run_cat(&mut rt);
+    rt.update(|s, tx| s.close_tab(1, tx));
+    rt.frame(FRAME);
+    rt.update(|s, tx| {
+        s.remove_tab(1, tx);
+        assert!(s.confirm.is_none());
+        s.clipboard_read(s.tab().focus, b'c', true, tx);
+    });
+    answer(&mut rt, Some(1));
+    assert!(matches!(rt.state.confirm, Some(Confirm::ClipboardRead(..))));
+    answer(&mut rt, Some(0));
+}
+
+#[test]
 fn closing_a_running_program_asks_first() {
     let mut rt = runtime("");
     run_cat(&mut rt);

@@ -119,9 +119,10 @@ fn always_shows_the_scrollbar_and_a_click_on_the_track_jumps() {
     });
     assert!(rt.find("scrollbar").is_some());
     let (bx, _) = rt.find("scrollbar-strip").unwrap();
-    rt.pointer_down(bx, 8.0);
+    let y = rt.state.area_top + 8.0;
+    rt.pointer_down(bx, y);
     rt.frame(FRAME);
-    rt.pointer_up(bx, 8.0);
+    rt.pointer_up(bx, y);
     rt.frame(FRAME);
     let history = with_terminal(&mut rt, |t| t.history_len());
     assert!(

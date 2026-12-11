@@ -125,14 +125,12 @@ impl Term {
         let spawned = std::thread::Builder::new()
             .name("termy-link-probe".into())
             .spawn(move || {
-                let Some((path, dir)) = d.candidates.iter().find_map(|c| {
+                let resolved = d.candidates.iter().find_map(|c| {
                     let path = expand(c, home.as_deref());
                     let meta = std::fs::metadata(&path).ok()?;
                     Some((path.to_string_lossy().into_owned(), meta.is_dir()))
-                }) else {
-                    return;
-                };
-                let link = Link {
+                });
+                let link = resolved.map(|(path, dir)| Link {
                     start: d.start,
                     end: d.end,
                     target: Target::Path {
@@ -141,16 +139,26 @@ impl Term {
                         line: d.line,
                         column: d.column,
                     },
-                };
+                });
                 handle.update(move |s: &mut Term, tx: &mut Tx| {
                     s.on_pane(id, |s| {
                         let pane = s.pane_mut();
                         if pane.id != id || pane.links.detected.as_ref() != Some(&d) {
                             return;
                         }
+                        let Some(link) = link else {
+                            // A later hover can find a file created after this probe.
+                            if pane.links.link.is_none() {
+                                pane.links.detected = None;
+                            }
+                            return;
+                        };
                         let current = pane
                             .backend
                             .with_terminal(|t| {
+                                if row >= t.rows() || col >= t.cols() {
+                                    return None;
+                                }
                                 t.detect_at(
                                     Point {
                                         line: t.viewport_line(row),
@@ -171,11 +179,13 @@ impl Term {
                 });
             });
         if let Err(err) = spawned {
+            self.pane_mut().links.detected = None;
             eprintln!("termy: could not check a path: {err}");
         }
     }
 
-    /// Opens the underlined link if it covers viewport cell `cell`. Returns whether it did.
+    /// Only open the target the user saw. If output replaced it, refresh the
+    /// underline and consume the stale click without opening either target.
     pub fn open_link_at(&mut self, (col, row): (u16, u16), tx: &mut Tx) -> bool {
         let options = DetectOptions {
             urls: self.config.links.detect_urls,
@@ -195,11 +205,12 @@ impl Term {
             })
             .flatten();
         let hover = &self.pane().links;
-        let Some(link) = hover
-            .link
-            .clone()
-            .filter(|_| current.is_some() && current == hover.detected)
-        else {
+        if current != hover.detected {
+            let stale = hover.link.is_some();
+            self.detect_hover(Some((col, row)), true);
+            return stale;
+        }
+        let Some(link) = hover.link.as_ref() else {
             return false;
         };
         let var = |name| std::env::var(name).ok();
