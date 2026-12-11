@@ -223,6 +223,8 @@ pub fn on_drag(s: &mut Term, d: &mut Drag, tx: &mut Tx) {
                         s.select_start(at, mode);
                     }
                 }
+                MouseButton::Middle
+                    if s.paste_event(termy_engine::ClipboardLocation::Primary, tx) => {}
                 MouseButton::Middle => tx.read_primary_selection(|s: &mut Term, text, tx| {
                     if let Some(text) = text {
                         on_paste(s, &text, tx);

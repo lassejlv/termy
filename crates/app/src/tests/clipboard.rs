@@ -10,6 +10,40 @@ const READ: &str = "\x1b]52;c;?\x07";
 /// "secret" in base64, as the reply carries it.
 const SECRET: &str = "c2VjcmV0";
 
+#[test]
+fn mime_reads_obey_permission_and_paste_only_advertises_formats() {
+    let (mut rt, _board) = window(ClipboardRead::Ask);
+    let read = "\x1b]5522;type=read:id=test;dGV4dC9wbGFpbg==\x07";
+    feed(&mut rt, read);
+    assert!(matches!(rt.state.confirm, Some(Confirm::MimeRead(..))));
+    assert!(sent(&mut rt).is_empty());
+    answer(&mut rt, Some(0));
+    assert!(String::from_utf8(sent(&mut rt)).unwrap().contains("EPERM"));
+    feed(&mut rt, read);
+    answer(&mut rt, Some(1));
+    rt.frame(FRAME);
+    let data = String::from_utf8(sent(&mut rt)).unwrap();
+    assert!(data.contains(SECRET), "{data}");
+    feed(&mut rt, "\x1b[?5522h");
+    press(&mut rt, Key::Command('v'), shortcut());
+    rt.frame(FRAME);
+    let event = String::from_utf8(sent(&mut rt)).unwrap();
+    assert!(event.contains("type=read:status=OK") && event.contains(":pw="));
+    assert!(!event.contains("secret") && !event.contains(SECRET));
+}
+
+#[test]
+fn mime_writes_arrive_on_the_clipboard() {
+    let (mut rt, _board) = window(ClipboardRead::Allow);
+    feed(
+        &mut rt,
+        "\x1b]5522;type=write\x07\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;aGVsbG8=\x07\x1b]5522;type=wdata\x07",
+    );
+    sent(&mut rt);
+    press(&mut rt, Key::Command('v'), shortcut());
+    assert_eq!(sent(&mut rt), b"hello");
+}
+
 /// A window whose terminal reads the clipboard under `read`, with "secret" copied.
 fn window(read: ClipboardRead) -> (Runtime<Term>, rune::clipboard::MemoryClipboard) {
     let mut rt = runtime_with("", move |s| {

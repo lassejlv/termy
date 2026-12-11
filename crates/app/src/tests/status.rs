@@ -12,6 +12,22 @@ fn two_tabs(rt: &mut Runtime<Term>) {
 }
 
 #[test]
+fn a_prompt_title_can_name_the_host_context_and_shell_variables() {
+    let mut rt = runtime_with("", |s| {
+        s.config.tabs.tab_title_prompt_format =
+            "{remote_host} {context} {user.git.branch} {app_id}".into();
+    });
+    feed(
+        &mut rt,
+        "\x1b]133;A\x07\x1b]1337;RemoteHost=me@build\x07\x1b]3008;start=c;type=container;container=web\x07\x1b]1337;SetUserVar=git.branch=bWFpbg==\x07\x1b]176;editor\x07",
+    );
+    assert_eq!(
+        crate::title::tab(rt.state.tab(), &rt.state.config.tabs),
+        "me@build web main editor"
+    );
+}
+
+#[test]
 fn programs_style_their_own_pane_and_tab() {
     use termy_engine::Rgb;
     let mut rt = runtime("");

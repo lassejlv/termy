@@ -100,7 +100,7 @@ impl Term {
                     .button(MessageButton::destructive("Close"));
                 (dialog, Some(0))
             }
-            Confirm::ClipboardRead(id, _) => {
+            Confirm::ClipboardRead(id, _) | Confirm::MimeRead(id, _) => {
                 let dialog = MessageDialog::new("Allow reading the clipboard?")
                     .kind(MessageKind::Warning)
                     .detail(format!(

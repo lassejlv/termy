@@ -109,6 +109,7 @@ pub enum Confirm {
     Close(Closing, Option<String>),
     /// A program in a pane asks to read a clipboard (OSC 52, `[clipboard] read = "ask"`).
     ClipboardRead(PaneId, u8),
+    MimeRead(PaneId, Box<termy_engine::ClipboardMimeRead>),
 }
 
 impl Term {
@@ -429,6 +430,7 @@ impl Term {
             Some(Confirm::ClipboardRead(id, selection)) => {
                 return self.answer_clipboard_read(id, selection, yes, tx);
             }
+            Some(Confirm::MimeRead(id, read)) => return self.answer_mime(id, *read, yes, tx),
             _ => return,
         };
         match closing {
@@ -452,7 +454,7 @@ impl Term {
     /// Takes pane `id` out of tab `tab`, ending its shell. The tab goes with its last pane,
     /// and the window with its last tab.
     pub fn remove_pane(&mut self, tab: usize, id: PaneId, tx: &mut Tx) {
-        if matches!(self.confirm, Some(Confirm::Close(Closing::Pane(p), _) | Confirm::ClipboardRead(p, _)) if p == id)
+        if matches!(self.confirm, Some(Confirm::Close(Closing::Pane(p), _) | Confirm::ClipboardRead(p, _) | Confirm::MimeRead(p, _)) if p == id)
         {
             self.confirm = None;
         }
@@ -481,9 +483,11 @@ impl Term {
         let removed = &self.tabs[index];
         if match self.confirm {
             Some(Confirm::Close(Closing::Tab(id), _)) => id == removed.id,
-            Some(Confirm::Close(Closing::Pane(id), _) | Confirm::ClipboardRead(id, _)) => {
-                removed.pane(id).is_some()
-            }
+            Some(
+                Confirm::Close(Closing::Pane(id), _)
+                | Confirm::ClipboardRead(id, _)
+                | Confirm::MimeRead(id, _),
+            ) => removed.pane(id).is_some(),
             _ => false,
         } {
             self.confirm = None;

@@ -3,14 +3,167 @@
 //! prompt that names the tab it came from. The primary selection answers `p`; every other
 //! selection reads the clipboard.
 
-use rune::Tx;
-use termy_engine::encode_clipboard_reply;
+use rune::{ClipboardOffer, Tx};
+use termy_engine::{
+    ClipboardError, ClipboardLocation, ClipboardMimeRead, ClipboardWrite, encode_clipboard_reply,
+};
 
 use crate::app::Term;
 use crate::layout::PaneId;
 use crate::tabs::Confirm;
 
+const TEXT: &str = "text/plain";
+const LIMIT: usize = 64 << 20;
+
+pub fn write_mime(write: ClipboardWrite, tx: &mut Tx) {
+    let mut offer = ClipboardOffer::new();
+    let mut budget = LIMIT;
+    for (mime, bytes) in write.items {
+        for (_, aliases) in write.aliases.iter().filter(|(name, _)| name == &mime) {
+            for alias in aliases {
+                if bytes.len() <= budget {
+                    budget -= bytes.len();
+                    offer = offer.mime(alias, bytes.clone());
+                }
+            }
+        }
+        offer = offer.mime(mime, bytes);
+    }
+    match write.location {
+        ClipboardLocation::Primary => {
+            if let Some(text) = offer.resolve_text() {
+                tx.offer_primary_selection(move |_: &Term| text.clone());
+            }
+        }
+        ClipboardLocation::Clipboard if !offer.is_empty() => tx.copy_formats(offer),
+        _ => {}
+    }
+}
+
+struct Read {
+    pane: PaneId,
+    request: ClipboardMimeRead,
+    at: usize,
+    budget: usize,
+    items: Vec<(String, Vec<u8>)>,
+}
+
+impl Read {
+    fn next(mut self, s: &mut Term, tx: &mut Tx) {
+        let Some(pane) = s.any_pane(self.pane) else {
+            return;
+        };
+        let next = self
+            .request
+            .mimes
+            .as_ref()
+            .and_then(|names| names.get(self.at))
+            .cloned();
+        let current = pane.backend.with_terminal(|t| {
+            if t.pending_clipboard_mime_read() != Some(&self.request) {
+                return false;
+            }
+            if next.is_none() {
+                let data: Vec<_> = self
+                    .items
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_slice()))
+                    .collect();
+                t.answer_clipboard_data(&data);
+            }
+            true
+        });
+        let Some(mime) = next.filter(|_| current == Some(true)) else {
+            return;
+        };
+        let primary = self.request.location == ClipboardLocation::Primary;
+        let name = mime.clone();
+        let receive = move |s: &mut Term, bytes: Option<Vec<u8>>, tx: &mut Tx| {
+            if let Some(bytes) = bytes.filter(|v| v.len() <= self.budget) {
+                self.budget -= bytes.len();
+                self.items.push((name, bytes));
+            }
+            self.at += 1;
+            self.next(s, tx);
+        };
+        if primary {
+            tx.read_primary_selection_format(mime, receive);
+        } else {
+            tx.read_clipboard_format(mime, receive);
+        }
+    }
+}
+
 impl Term {
+    pub fn read_mime(&mut self, id: PaneId, request: ClipboardMimeRead, tx: &mut Tx) {
+        if request.mimes.is_none() {
+            let primary = request.location == ClipboardLocation::Primary;
+            let answer = move |s: &mut Term, formats: Vec<String>, _: &mut Tx| {
+                if let Some(pane) = s.any_pane(id) {
+                    pane.backend.with_terminal(|t| {
+                        if t.pending_clipboard_mime_read() == Some(&request) {
+                            t.answer_clipboard_types(
+                                &formats.iter().map(String::as_str).collect::<Vec<_>>(),
+                            );
+                        }
+                    });
+                }
+            };
+            if primary {
+                answer(self, vec![TEXT.into()], tx);
+            } else {
+                tx.clipboard_formats(answer);
+            }
+        } else if request.ask && self.confirm.is_none() {
+            self.confirm = Some(Confirm::MimeRead(id, Box::new(request)));
+        } else {
+            let allowed = !request.ask;
+            self.answer_mime(id, request, allowed, tx);
+        }
+    }
+
+    pub fn answer_mime(&mut self, id: PaneId, request: ClipboardMimeRead, yes: bool, tx: &mut Tx) {
+        if yes {
+            Read {
+                pane: id,
+                request,
+                at: 0,
+                budget: LIMIT,
+                items: Vec::new(),
+            }
+            .next(self, tx);
+        } else if let Some(pane) = self.any_pane(id) {
+            pane.backend.with_terminal(|t| {
+                if t.pending_clipboard_mime_read() == Some(&request) {
+                    t.refuse_clipboard_mime_read(ClipboardError::Denied);
+                }
+            });
+        }
+    }
+
+    pub fn paste_event(&mut self, location: ClipboardLocation, tx: &mut Tx) -> bool {
+        let pane = self.pane();
+        if !pane.modes.paste_events || pane.search.is_some() || self.tab().rename.is_some() {
+            return false;
+        }
+        let id = pane.id;
+        let send = move |s: &mut Term, formats: Vec<String>, _: &mut Tx| {
+            if let Some(pane) = s.any_pane(id) {
+                pane.backend.with_terminal(|t| {
+                    t.paste_event(
+                        location,
+                        &formats.iter().map(String::as_str).collect::<Vec<_>>(),
+                    );
+                });
+            }
+        };
+        match location {
+            ClipboardLocation::Clipboard => tx.clipboard_formats(send),
+            ClipboardLocation::Primary => send(self, vec![TEXT.into()], tx),
+        }
+        true
+    }
+
     /// Pane `id` asked to read clipboard `selection`: answered now, or once the user says (`ask`).
     /// A request while another question is on screen is refused.
     pub fn clipboard_read(&mut self, id: PaneId, selection: u8, ask: bool, tx: &mut Tx) {

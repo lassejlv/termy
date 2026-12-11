@@ -29,6 +29,7 @@ impl Term {
         let (active, current) = (self.active, self.tab().focus);
         let alone = self.tabs.len() == 1 && self.tabs[0].panes.len() == 1;
         let mut reads = Vec::new();
+        let mut mime_reads = Vec::new();
         let (mut progress, mut statuses) = (Vec::new(), Vec::new());
         let mut notes = Vec::new();
         let (mut fonts, mut attention) = (Vec::new(), Vec::new());
@@ -39,6 +40,8 @@ impl Term {
                 let mut marks = None;
                 let mut shape_set = None;
                 let mut tint = None;
+                let (mut mime_read, mut mime_write) = (false, false);
+                let (mut vars, mut contexts) = (false, false);
                 let id = pane.id;
                 pane.backend.with_terminal(|t| {
                     let rings = t.bell_volume() > 1;
@@ -52,6 +55,17 @@ impl Term {
                             Event::TabColor(color) => tint = Some(color),
                             Event::FontChange(request) => fonts.push((id, request)),
                             Event::Attention(asked) => attention.push((id, asked)),
+                            Event::RemoteHost(host) => {
+                                pane.remote_host = host;
+                                titled = true;
+                            }
+                            Event::AppId(name) => {
+                                pane.program_id = name;
+                                titled = true;
+                            }
+                            Event::UserVar { .. } => vars = true,
+                            Event::Contexts => contexts = true,
+                            Event::WindowOp(_) => {}
                             Event::Cwd(path) => cwd = Some(PathBuf::from(path)),
                             Event::Title(text) => title = Some(text),
                             Event::ClipboardStore {
@@ -72,6 +86,8 @@ impl Term {
                             Event::ClipboardReadRequest { selection } => {
                                 reads.push((id, selection, true))
                             }
+                            Event::ClipboardWrite => mime_write = true,
+                            Event::ClipboardMimeRead => mime_read = true,
                             Event::ResizeRequest { cols, rows } => request = Some((cols, rows)),
                             Event::Notification { title, body } => {
                                 notified.push(id);
@@ -79,6 +95,39 @@ impl Term {
                             }
                             _ => {}
                         }
+                    }
+                    if vars {
+                        pane.user_vars = t
+                            .user_vars()
+                            .map(|(key, value)| (key.to_owned(), value.chars().take(120).collect()))
+                            .collect();
+                        titled = true;
+                    }
+                    if contexts {
+                        pane.context = t
+                            .contexts()
+                            .iter()
+                            .rev()
+                            .find_map(|c| {
+                                [
+                                    &c.name,
+                                    &c.target_host,
+                                    &c.hostname,
+                                    &c.target_user,
+                                    &c.user,
+                                ]
+                                .into_iter()
+                                .find(|s| !s.is_empty())
+                                .cloned()
+                            })
+                            .unwrap_or_default();
+                        titled = true;
+                    }
+                    if mime_write && let Some(write) = t.take_clipboard_write() {
+                        crate::clipboard::write_mime(write, tx);
+                    }
+                    if mime_read && let Some(read) = t.pending_clipboard_mime_read() {
+                        mime_reads.push((id, read.clone()));
                     }
                     if cwd.is_some()
                         || title.is_some()
@@ -132,6 +181,10 @@ impl Term {
         for &(id, selection, ask) in &reads {
             self.clipboard_read(id, selection, ask, tx);
         }
+        let requested = !mime_reads.is_empty();
+        for (id, read) in mime_reads {
+            self.read_mime(id, read, tx);
+        }
         for &(id, p) in &progress {
             self.progress_reported(id, p, now);
         }
@@ -173,6 +226,7 @@ impl Term {
             || !elsewhere.is_empty()
             || resize.is_some()
             || !reads.is_empty()
+            || requested
             || !progress.is_empty()
             || !statuses.is_empty()
             || noted

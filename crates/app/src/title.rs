@@ -53,13 +53,14 @@ fn shell(pane: &Pane, tabs: &TabsConfig) -> Option<String> {
                 .as_deref()
                 .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "));
             resolve(
+                pane,
                 &tabs.tab_title_command_format,
                 "",
                 command.as_deref().unwrap_or(&pane.title),
             )
         } else {
             let cwd = pane.cwd.as_deref().map(short).unwrap_or_default();
-            resolve(&tabs.tab_title_prompt_format, &cwd, "")
+            resolve(pane, &tabs.tab_title_prompt_format, &cwd, "")
         }),
         _ => Some(pane.title.clone()),
     }
@@ -72,9 +73,37 @@ fn fallback(tabs: &TabsConfig) -> &str {
     }
 }
 
-/// `template` with `{cwd}` and `{command}` filled in.
-fn resolve(template: &str, cwd: &str, command: &str) -> String {
-    template.replace("{cwd}", cwd).replace("{command}", command)
+fn resolve(pane: &Pane, mut template: &str, cwd: &str, command: &str) -> String {
+    let mut out = String::new();
+    while let Some((prefix, rest)) = template.split_once('{')
+        && let Some((key, tail)) = rest.split_once('}')
+    {
+        out.push_str(prefix);
+        let value = match key {
+            "cwd" => cwd,
+            "command" => command,
+            "remote_host" => &pane.remote_host,
+            "app_id" => &pane.program_id,
+            "context" => &pane.context,
+            _ if key.starts_with("user.") => pane
+                .user_vars
+                .iter()
+                .find(|(name, _)| name == &key[5..])
+                .map_or("", |(_, value)| value.as_str()),
+            _ => {
+                out.push('{');
+                out.push_str(key);
+                "}"
+            }
+        };
+        out.push_str(value);
+        if out.len() >= MAX_CHARS * 4 {
+            return out;
+        }
+        template = tail;
+    }
+    out.push_str(template);
+    out
 }
 
 /// A directory as a prompt shows it: under the home directory with `~`.

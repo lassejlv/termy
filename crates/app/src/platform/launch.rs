@@ -221,7 +221,18 @@ pub fn window(app: rune::App<Term>, key: &str) -> rune::App<Term> {
         None => app,
     };
     app.on_frame_encoded(crate::debug::frame)
-        .on_placement(|_: &mut Term, placement, tx: &mut Tx| {
+        .on_placement(|s: &mut Term, placement, tx: &mut Tx| {
+            let state = termy_engine::WindowState {
+                iconified: placement.minimized,
+                position: Some(placement.position),
+                screen: placement.display.map(|(_, size)| size),
+            };
+            if s.window_state != state {
+                s.window_state = state;
+                for pane in s.tabs.iter_mut().flat_map(|t| &mut t.panes) {
+                    pane.backend.with_terminal(|t| t.set_window_state(state));
+                }
+            }
             if let Some(key) = tx.window_key()
                 && super::placement::moved(key, &placement)
             {

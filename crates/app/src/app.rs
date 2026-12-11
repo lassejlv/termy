@@ -71,6 +71,7 @@ pub struct Term {
     pub tab_hints: bool,
     /// The tab bar shown or hidden by `toggle_tab_bar_visibility`, over `[window] tab_bar`.
     pub tab_bar_shown: Option<bool>,
+    pub window_state: termy_engine::WindowState,
     /// The tab being dragged along the tab row, and how far it is off its place.
     pub tab_drag: Option<crate::tabs::TabDrag>,
     pub tab_offset: rune::Live<[f32; 2]>,
@@ -229,6 +230,7 @@ impl Term {
             tab_hover: None,
             tab_hints: false,
             tab_bar_shown: None,
+            window_state: Default::default(),
             tab_drag: None,
             tab_offset: rune::Live::new([0.0, 0.0]),
             area: [0.0; 4],
@@ -287,6 +289,10 @@ impl Term {
     fn show_local(&mut self, bytes: &[u8]) {
         let size = self.pane().size;
         self.pane_mut().backend = Backend::local(&self.config, size.0, size.1, bytes);
+        let state = self.window_state;
+        self.pane_mut()
+            .backend
+            .with_terminal(|t| t.set_window_state(state));
         self.apply_theme();
         self.refresh(View::Keep, true);
     }
@@ -324,6 +330,7 @@ impl Term {
                 let size = font.size + pane.zoom;
                 session.with_terminal(|t| {
                     t.set_color_scheme(scheme);
+                    t.set_window_state(self.window_state);
                     t.set_font(family, size);
                 });
                 let scale = self.scale;
@@ -645,7 +652,9 @@ pub fn on_paste(s: &mut Term, text: &str, tx: &mut Tx) {
         return;
     }
     s.touch(tx);
-    s.type_with(|modes, out| encode_paste(text, modes, out));
+    if !s.paste_event(termy_engine::ClipboardLocation::Clipboard, tx) {
+        s.type_with(|modes, out| encode_paste(text, modes, out));
+    }
 }
 
 pub fn on_focus(s: &mut Term, focused: bool, tx: &mut Tx) {

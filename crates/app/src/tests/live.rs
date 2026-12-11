@@ -385,3 +385,24 @@ fn programs_hear_when_the_theme_turns_light() {
     let sent = sent(&mut rt);
     assert!(sent.ends_with(b"\x1b[?997;2n"), "{sent:?}");
 }
+
+#[test]
+fn every_bundled_theme_can_be_selected_by_id_and_applies_to_live_panes() {
+    use termy_engine::config::{Theme, theme_names};
+    let mut rt = runtime("hello");
+    let mut count = 0;
+    for (id, _) in theme_names() {
+        let (next, warnings) = Config::from_toml_str(&format!("[theme]\nname = \"{id}\"")).unwrap();
+        assert!(warnings.is_empty(), "{id}: {warnings:?}");
+        let expected = Theme::named(id).expect(id);
+        rt.state.apply_config(next, 2.0);
+        assert_eq!(rt.state.theme(), &expected, "{id}");
+        assert_eq!(
+            rt.state.pane().screen.window_bg,
+            expected.background,
+            "{id}"
+        );
+        count += 1;
+    }
+    assert!(count >= 818);
+}

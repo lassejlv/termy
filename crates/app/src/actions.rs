@@ -18,7 +18,11 @@ impl Term {
     pub fn run(&mut self, action: Action, tx: &mut Tx) {
         match action {
             Action::Copy => self.copy(tx),
-            Action::Paste => tx.request_paste(),
+            Action::Paste => {
+                if !self.paste_event(termy_engine::ClipboardLocation::Clipboard, tx) {
+                    tx.request_paste();
+                }
+            }
             Action::NewWindow => self.new_window(),
             Action::FontSizeUp => self.set_font_size(self.font_size() + 1.0, tx),
             Action::FontSizeDown => self.set_font_size(self.font_size() - 1.0, tx),
