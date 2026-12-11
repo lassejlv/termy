@@ -1085,6 +1085,66 @@ termy_result_t termy_terminal_cwd(const termy_terminal_t *terminal, const char *
                                   size_t *len);
 
 /* ------------------------------------------------------------------------------------------
+ * Search
+ *
+ * Finds text or a regular expression in the scrollback and screen, as text: a cell gives its
+ * character or cluster, a blank cell inside a row's written part a space, wide and wrap
+ * spacers nothing, and soft-wrapped rows continue their line, so a match can span rows.
+ * Matches start and end on cell boundaries. Prepare a query once with
+ * termy_search_query_new; it is not tied to a terminal and may be used from any thread.
+ *
+ * Regular expressions are linear in the text (no backtracking) and take what people type
+ * into a search field: literals and escapes, ., classes ([a-z], [^...], [[:alpha:]]),
+ * \d \w \s and their negations (Unicode-aware), the anchors ^ $ (the line's start and end)
+ * \b \B \< \>, groups ( ), (?: ), named groups, alternation |, the quantifiers * + ? {m}
+ * {m,} {m,n} (lazy with a trailing ?), and the i flag ((?i), (?-i), (?i:...)). Matches are
+ * leftmost-first and do not overlap, as in Rust's regex crate. A { or } that doesn't form a
+ * quantifier is a literal. Backreferences, lookaround and \p{...} are errors. One search
+ * does a bounded amount of work (about a second); past it, it ends with what it found.
+ * ---------------------------------------------------------------------------------------- */
+
+typedef struct termy_query_t termy_query_t;
+
+typedef uint32_t termy_search_case_t;
+#define TERMY_SEARCH_CASE_SENSITIVE 0
+#define TERMY_SEARCH_CASE_INSENSITIVE 1 /* each code point folded to its lowercase form */
+#define TERMY_SEARCH_CASE_SMART 2       /* insensitive unless the text has an uppercase letter */
+
+typedef uint32_t termy_search_direction_t;
+#define TERMY_SEARCH_FORWARD 0  /* toward newer lines */
+#define TERMY_SEARCH_BACKWARD 1 /* toward older lines */
+
+typedef struct termy_match_t {
+  termy_point_t start; /* first cell */
+  termy_point_t end;   /* last cell, inclusive; a wide character ends on its first column */
+} termy_match_t;
+
+/* Prepares a search for len bytes of UTF-8 text, a regular expression when regex is true.
+ * Writes the query (NULL on failure) to *out; free it with termy_search_query_free.
+ * TERMY_ERR_PARSE for a pattern the syntax doesn't accept: termy_last_error_message() says
+ * what is wrong, and *error_pos (when error_pos isn't NULL) gets the byte offset in text.
+ * TERMY_ERR_INVALID for empty text or an unknown case mode. */
+termy_result_t termy_search_query_new(const char *text, size_t len, termy_search_case_t case_mode,
+                                      bool regex, termy_query_t **out, size_t *error_pos);
+/* Ignores NULL. */
+void termy_search_query_free(termy_query_t *query);
+
+/* The first match that starts after *from (FORWARD) or the last one that starts before it
+ * (BACKWARD); with from NULL, from the oldest or the newest line. TERMY_ERR_NOT_FOUND when
+ * there is none. A regular expression searches the whole logical line around from. */
+termy_result_t termy_search_next(const termy_terminal_t *terminal, const termy_query_t *query,
+                                 const termy_point_t *from, termy_search_direction_t direction,
+                                 termy_match_t *out);
+/* Every match, oldest first: the first cap go into buf, *len gets how many there are, and
+ * TERMY_ERR_BUFFER_TOO_SMALL says some didn't fit. */
+termy_result_t termy_search_all(const termy_terminal_t *terminal, const termy_query_t *query,
+                                termy_match_t *buf, size_t cap, size_t *len);
+/* The absolute numbers of the active screen's lines: the oldest scrollback line is *first,
+ * the bottom row *end - 1. */
+termy_result_t termy_terminal_lines(const termy_terminal_t *terminal, uint64_t *first,
+                                    uint64_t *end);
+
+/* ------------------------------------------------------------------------------------------
  * Input encoding
  *
  * Turn key, mouse, paste and focus events into bytes for the program, following the modes

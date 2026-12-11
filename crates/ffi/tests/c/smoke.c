@@ -452,10 +452,39 @@ static int test_images(void) {
   return 0;
 }
 
+static int test_search(void) {
+  termy_terminal_t *t = termy_terminal_new(12, 3, 100);
+  CHECK(t != NULL);
+  FEED(t, "say hello wonderful\r\nERR 404 err");
+  /* Row 0 "say hello wo" wraps onto row 1 "nderful". */
+  termy_query_t *q = NULL;
+  CHECK(termy_search_query_new("won\\w+", 6, TERMY_SEARCH_CASE_SMART, true, &q, NULL) == TERMY_OK);
+  termy_match_t m;
+  CHECK(termy_search_next(t, q, NULL, TERMY_SEARCH_FORWARD, &m) == TERMY_OK);
+  CHECK(m.start.line == 0 && m.start.col == 10 && m.end.line == 1 && m.end.col == 6);
+  CHECK(termy_search_next(t, q, &m.start, TERMY_SEARCH_FORWARD, &m) == TERMY_ERR_NOT_FOUND);
+  termy_search_query_free(q);
+
+  CHECK(termy_search_query_new("err", 3, TERMY_SEARCH_CASE_SMART, false, &q, NULL) == TERMY_OK);
+  termy_match_t all[4];
+  size_t n = 0;
+  CHECK(termy_search_all(t, q, all, 4, &n) == TERMY_OK && n == 2);
+  CHECK(all[0].start.col == 0 && all[1].start.col == 8);
+  termy_search_query_free(q);
+
+  size_t pos = 0;
+  CHECK(termy_search_query_new("a{3,1}", 6, TERMY_SEARCH_CASE_SMART, true, &q, &pos) == TERMY_ERR_PARSE);
+  CHECK(q == NULL && pos == 1);
+  uint64_t first, end;
+  CHECK(termy_terminal_lines(t, &first, &end) == TERMY_OK && first == 0 && end == 3);
+  termy_terminal_free(t);
+  return 0;
+}
+
 int main(void) {
   if (termy_abi_version() != TERMY_ABI_VERSION) return 1;
   if (test_terminal() || test_input() || test_config() || test_session() || test_selection() ||
-      test_detect() || test_protocols() || test_images())
+      test_search() || test_detect() || test_protocols() || test_images())
     return 1;
   printf("smoke: ok\n");
   return 0;
