@@ -24,6 +24,8 @@ pub struct Look<'a> {
     pub selection_bg: Rgb,
     /// The link under the pointer: its cells are underlined.
     pub hover: Option<&'a Hyperlink>,
+    /// Blinking text (SGR 5 and 6) is in its hidden phase.
+    pub blink_off: bool,
 }
 
 #[derive(Default)]
@@ -63,6 +65,8 @@ struct Row {
     content: u64,
     /// `content` with the selected columns.
     key: u64,
+    /// The row shows blinking text.
+    blinks: bool,
     grid: Rc<GridRow>,
 }
 
@@ -88,6 +92,11 @@ impl Screen {
     /// The rows to hand to `rune::grid`.
     pub fn rows(&self) -> &[Rc<GridRow>] {
         &self.grid
+    }
+
+    /// Whether a row on screen shows blinking text.
+    pub fn blinking_text(&self) -> bool {
+        self.rows.iter().any(|r| r.blinks)
     }
 
     /// Brings the rows up to date with `t`: damaged rows (all of them with `full`) are read
@@ -117,7 +126,7 @@ impl Screen {
             }
             let line = top + yi;
             let selected = look.selection.and_then(|s| s.columns(line, cols));
-            let content = fingerprint(t, y, look);
+            let (content, blinks) = fingerprint(t, y, look);
             let key = mix(
                 content,
                 selected.map_or(u64::MAX, |(a, b)| u64::from(a) << 16 | u64::from(b)),
@@ -144,7 +153,12 @@ impl Screen {
                         self.builder
                             .grid_row(look.metrics, t.viewport_row(y).wrapped()),
                     );
-                    Row { content, key, grid }
+                    Row {
+                        content,
+                        key,
+                        blinks,
+                        grid,
+                    }
                 }
             };
             if self
@@ -333,15 +347,16 @@ struct Pin {
 }
 
 /// Hash of what viewport row `y` shows apart from the selection: every cell, the resolved
-/// colours and attributes of its style, grapheme clusters, the hovered link's cells and whether
-/// the row wraps. Cheap next to building the row, so moved rows are found without building.
-fn fingerprint(t: &Terminal, y: u16, look: &Look<'_>) -> u64 {
+/// colours and attributes of its style, grapheme clusters, the hovered link's cells, whether
+/// the row wraps and, when it has blinking text, the blink's phase. Cheap next to building the
+/// row, so moved rows are found without building. Also says whether the row blinks.
+fn fingerprint(t: &Terminal, y: u16, look: &Look<'_>) -> (u64, bool) {
     let row = t.viewport_row(y);
     let cells = row.cells();
     let cols = t.cols();
     let mut h = Hasher::new();
     h.add(u64::from(row.wrapped()) << 32 | u64::from(cols));
-    let mut style = None;
+    let (mut style, mut blink, mut blinks) = (None, false, false);
     for x in 0..cols {
         let cell = cells.get(usize::from(x)).copied().unwrap_or(Cell::BLANK);
         let flags = cell.flags();
@@ -350,10 +365,13 @@ fn fingerprint(t: &Terminal, y: u16, look: &Look<'_>) -> u64 {
         );
         if style != Some(cell.style()) {
             style = Some(cell.style());
-            let [a, b] = Pen::of(t, cell.style()).words();
+            let pen = Pen::of(t, cell.style());
+            blink = pen.attrs.contains(Attrs::BLINK) && !pen.attrs.contains(Attrs::INVISIBLE);
+            let [a, b] = pen.words();
             h.add(a);
             h.add(b);
         }
+        blinks |= blink && !cell.is_empty();
         if flags.contains(CellFlags::GRAPHEME)
             && let Some(cluster) = t.grapheme(&cell)
         {
@@ -369,7 +387,10 @@ fn fingerprint(t: &Terminal, y: u16, look: &Look<'_>) -> u64 {
             h.add(u64::from(x) | 1 << 40);
         }
     }
-    h.finish()
+    if blinks {
+        h.add(u64::from(look.blink_off) | 1 << 41);
+    }
+    (h.finish(), blinks)
 }
 
 /// Reusable buffers for one row, and what the font can draw in the shared line.
@@ -443,7 +464,9 @@ impl Builder {
                     .hover
                     .is_some_and(|link| t.hyperlink(&cell) == Some(link));
             self.decorate(x, width, &pen, hovered);
-            let visible = !cell.is_empty() && !pen.attrs.contains(Attrs::INVISIBLE);
+            let visible = !cell.is_empty()
+                && !pen.attrs.contains(Attrs::INVISIBLE)
+                && !(look.blink_off && pen.attrs.contains(Attrs::BLINK));
             match t.grapheme(&cell) {
                 Some(cluster) => {
                     if visible {

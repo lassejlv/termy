@@ -20,6 +20,8 @@ use crate::{keys, scenes, view};
 
 /// Half a blink cycle.
 const BLINK: f64 = 0.6;
+/// Half a cycle of blinking text (SGR 5): shown, then hidden, as slow as xterm's.
+const TEXT_BLINK: f64 = 0.8;
 /// A cursor stops blinking (and the window stops drawing) this long after the last input, as
 /// GTK's cursor blink timeout does.
 const BLINK_STOP: f64 = 15.0;
@@ -49,6 +51,8 @@ pub struct Term {
     pub focused: bool,
     /// The blinking cursor's phase: shown or not.
     pub blink_on: bool,
+    /// Blinking text is in its hidden phase.
+    pub text_blink_off: bool,
     /// Clock time of the last key, click or focus change: blinking restarts from it.
     pub last_input: f64,
     /// The terminal's input modes at the last refresh.
@@ -149,6 +153,7 @@ impl Term {
             size: (80, 24),
             focused: true,
             blink_on: true,
+            text_blink_off: false,
             last_input: 0.0,
             modes: InputModes::default(),
             preedit: None,
@@ -205,6 +210,7 @@ impl Term {
             last_view,
             hover,
             dark,
+            text_blink_off,
             ..
         } = self;
         let selection_bg = match &config.light_theme {
@@ -239,6 +245,7 @@ impl Term {
                 selection: selection.as_ref(),
                 selection_bg,
                 hover: hover.as_ref(),
+                blink_off: *text_blink_off,
             };
             let synced = screen.sync(t, &look, full);
             t.clear_damage();
@@ -368,6 +375,24 @@ impl Term {
         changed
     }
 
+    /// Steps blinking text (SGR 5) on the clock, asking for a wake at the next phase. It blinks
+    /// only while some is on screen and the window is focused; otherwise it shows.
+    fn text_blink(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let off = if self.focused && self.screen.blinking_text() {
+            let phase = (now / TEXT_BLINK).floor();
+            tx.wake_after(Duration::from_secs_f64((phase + 1.0) * TEXT_BLINK - now));
+            !(phase as u64).is_multiple_of(2)
+        } else {
+            false
+        };
+        if off == self.text_blink_off {
+            return false;
+        }
+        self.text_blink_off = off;
+        self.refresh(View::Keep, true);
+        true
+    }
+
     /// Hands the terminal's events to the window: its title, clipboard writes (OSC 52), the
     /// bell and the working directory (OSC 7). Clipboard reads are refused. Returns whether
     /// anything drawn changed.
@@ -447,7 +472,7 @@ fn poll(s: &mut Term, now: f64, tx: &mut Tx) -> bool {
         return changed;
     }
     changed |= s.refresh(View::Keep, false);
-    s.blink(now, tx) || changed
+    s.text_blink(now, tx) | s.blink(now, tx) || changed
 }
 
 /// The terminal surface was laid out: fit the grid to it.

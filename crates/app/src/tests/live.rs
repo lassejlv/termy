@@ -182,3 +182,28 @@ fn a_light_and_dark_theme_follow_the_system_appearance() {
     rt.frame(FRAME);
     assert_eq!(background(&mut rt), dark.background);
 }
+
+#[test]
+fn blinking_text_hides_and_shows_while_the_window_is_focused() {
+    let mut rt = runtime("\x1b[5mblink\x1b[0m steady");
+    let glyphs = |rt: &Runtime<Term>| rt.instances.len();
+    let shown = glyphs(&rt);
+    let mut seen_off = false;
+    for _ in 0..120 {
+        rt.frame(FRAME);
+        if rt.state.text_blink_off {
+            seen_off = true;
+            assert!(glyphs(&rt) < shown, "the blinking word's glyphs are hidden");
+            break;
+        }
+    }
+    assert!(seen_off, "blinking text reaches its hidden phase");
+    rt.window_focus(false);
+    rt.frame(FRAME);
+    rt.frame(FRAME);
+    assert!(
+        !rt.state.text_blink_off,
+        "an unfocused window shows blinking text"
+    );
+    assert_eq!(glyphs(&rt), shown, "unfocused, as first drawn");
+}
