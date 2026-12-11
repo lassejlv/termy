@@ -27,7 +27,13 @@ pub fn write_mime(write: ClipboardWrite, tx: &mut Tx) {
                 }
             }
         }
-        offer = offer.mime(mime, bytes);
+        if mime == TEXT
+            && let Ok(text) = std::str::from_utf8(&bytes)
+        {
+            offer = offer.text(text);
+        } else {
+            offer = offer.mime(mime, bytes);
+        }
     }
     match write.location {
         ClipboardLocation::Primary => {

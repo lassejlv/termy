@@ -41,6 +41,7 @@ fn mime_writes_arrive_on_the_clipboard() {
     );
     sent(&mut rt);
     press(&mut rt, Key::Command('v'), shortcut());
+    rt.frame(FRAME);
     assert_eq!(sent(&mut rt), b"hello");
 }
 
