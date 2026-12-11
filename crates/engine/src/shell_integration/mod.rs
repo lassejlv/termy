@@ -6,7 +6,7 @@
 //! shell at them:
 //! - zsh: `ZDOTDIR` names a directory whose `.zshenv` restores the user's `ZDOTDIR`, runs their
 //!   `.zshenv` and loads the hooks; zsh reads the rest of the user's files itself.
-//! - bash: `bash --posix` with `ENV` naming the script, which turns posix mode off, runs the
+//! - bash: `bash --rcfile` naming the script, which runs the
 //!   startup files bash would have run (login or not) and adds the hooks.
 //! - fish: our directory first in `XDG_DATA_DIRS`, whose `fish/vendor_conf.d` script restores
 //!   the variable and adds the hooks.
@@ -97,7 +97,6 @@ pub fn apply(opts: &mut PtyOptions, features: Features) -> Option<Shell> {
         Shell::Bash => {
             // `None` is the login shell; `-l`/`--login` ask for one.
             let login = opts.program.is_none() || !opts.args.is_empty();
-            env.push(("ENV", dir.join("bash/termy.bash").into()));
             env.push((
                 "TERMY_BASH_INJECT",
                 (if login { "login" } else { "1" }).into(),
@@ -131,7 +130,12 @@ pub fn apply(opts: &mut PtyOptions, features: Features) -> Option<Shell> {
         .collect::<Option<_>>()?;
     if shell == Shell::Bash {
         opts.program = Some(program.to_str()?.to_owned());
-        opts.args = vec!["--posix".to_owned()];
+        let script = dir
+            .join("bash/termy.bash")
+            .into_os_string()
+            .into_string()
+            .ok()?;
+        opts.args = vec!["--rcfile".to_owned(), script];
     }
     for (key, value) in env {
         opts.env.retain(|(k, _)| *k != key);

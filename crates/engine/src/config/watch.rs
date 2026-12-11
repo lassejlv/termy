@@ -76,9 +76,13 @@ fn run(
             Ok(Wake::Other | Wake::Timeout) => continue,
             Ok(Wake::Stop) | Err(_) => return,
         }
-        loop {
-            match watcher.wait(Some(SETTLE), name) {
-                Ok(Wake::Changed | Wake::Other) => continue,
+        let start = std::time::Instant::now();
+        let limit = start + SETTLE * 10;
+        let mut deadline = start + SETTLE;
+        while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+            match watcher.wait(Some(left), name) {
+                Ok(Wake::Changed) => deadline = limit.min(std::time::Instant::now() + SETTLE),
+                Ok(Wake::Other) => continue,
                 Ok(Wake::Timeout) => break,
                 Ok(Wake::Stop) | Err(_) => return,
             }
