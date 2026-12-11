@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use termy_engine::config::Theme;
-use termy_engine::{Hyperlink, InputModes};
+use termy_engine::{Hyperlink, InputModes, PointerShape};
 
 use crate::app::View;
 use crate::backend::Backend;
@@ -13,6 +13,7 @@ use crate::metrics::Metrics;
 use crate::mouse::Pointer;
 use crate::screen::{Look, Screen};
 use crate::search::{Found, Search};
+use crate::status::Work;
 
 pub struct Pane {
     pub id: PaneId,
@@ -36,6 +37,10 @@ pub struct Pane {
     pub explicit: Option<String>,
     /// Under OSC 133 marks: whether a command runs (else the shell is at its prompt).
     pub command_running: Option<bool>,
+    /// What the program reports about its work (OSC 9;4, OSC 7501).
+    pub work: Work,
+    /// The pointer shape the program asked for (OSC 22).
+    pub pointer_shape: Option<PointerShape>,
     /// The search bar, while it is open.
     pub search: Option<Search>,
     pub pointer: Pointer,
@@ -58,6 +63,8 @@ impl Pane {
             title: String::new(),
             explicit: None,
             command_running: None,
+            work: Work::default(),
+            pointer_shape: None,
             search: None,
             pointer: Pointer::default(),
             hold_since: None,

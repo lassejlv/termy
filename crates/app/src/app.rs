@@ -475,10 +475,13 @@ impl Term {
         let (active, current) = (self.active, self.tab().focus);
         let alone = self.tabs.len() == 1 && self.tabs[0].panes.len() == 1;
         let mut reads = Vec::new();
+        let (mut progress, mut statuses) = (Vec::new(), Vec::new());
+        let mut shaped = false;
         for (t, tab) in self.tabs.iter_mut().enumerate() {
             for pane in &mut tab.panes {
                 let (mut cwd, mut title, mut request) = (None, None, None);
                 let mut marks = None;
+                let mut shape_set = None;
                 let id = pane.id;
                 pane.backend.with_terminal(|t| {
                     for event in t.drain_events() {
@@ -493,6 +496,9 @@ impl Term {
                             Event::ClipboardLoad { selection } => {
                                 reads.push((id, selection, false))
                             }
+                            Event::Progress(p) => progress.push((id, p)),
+                            Event::ProgramStatus => statuses.push(id),
+                            Event::PointerShape(shape) => shape_set = Some(shape),
                             Event::ClipboardReadRequest { selection } => {
                                 reads.push((id, selection, true))
                             }
@@ -513,6 +519,10 @@ impl Term {
                 });
                 if let Some(running) = marks {
                     pane.command_running = running;
+                }
+                if let Some(shape) = shape_set {
+                    pane.pointer_shape = shape;
+                    shaped = true;
                 }
                 if let Some(path) = cwd {
                     if t == active && pane.id == current {
@@ -543,10 +553,23 @@ impl Term {
         for &(id, selection, ask) in &reads {
             self.clipboard_read(id, selection, ask, tx);
         }
+        for &(id, p) in &progress {
+            self.progress_reported(id, p, now);
+        }
+        statuses.dedup();
+        for &id in &statuses {
+            self.status_changed(id, now);
+        }
         if let Some((cols, rows)) = resize {
             self.program_resize(cols, rows, &rune::displays(), tx);
         }
-        let noticed = titled || notification.is_some() || resize.is_some() || !reads.is_empty();
+        let noticed = titled
+            || notification.is_some()
+            || resize.is_some()
+            || !reads.is_empty()
+            || !progress.is_empty()
+            || !statuses.is_empty()
+            || shaped;
         if let Some(text) = notification {
             self.notice = Some(Notice {
                 text,
@@ -684,7 +707,11 @@ fn poll(s: &mut Term, now: f64, tx: &mut Tx) -> bool {
         }
         return false;
     }
-    let mut changed = reaped | s.events(now, tx) | s.bell_done(now) | s.notice_done(now, tx);
+    let mut changed = reaped
+        | s.events(now, tx)
+        | s.bell_done(now)
+        | s.notice_done(now, tx)
+        | s.progress_done(now, tx);
     let ids: Vec<PaneId> = s.tab().visible().map(|p| p.id).collect();
     for id in ids {
         changed |= s.on_pane(id, |s| !s.holding(now, tx) && s.refresh(View::Keep, false));

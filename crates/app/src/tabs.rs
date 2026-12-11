@@ -95,6 +95,11 @@ impl Term {
         &mut self.tabs[self.active]
     }
 
+    /// Pane `id` in whichever tab holds it.
+    pub fn any_pane(&mut self, id: PaneId) -> Option<&mut Pane> {
+        self.tabs.iter_mut().find_map(|t| t.pane_mut(id))
+    }
+
     fn next_pane_id(&mut self) -> PaneId {
         let id = self.next_id;
         self.next_id += 1;

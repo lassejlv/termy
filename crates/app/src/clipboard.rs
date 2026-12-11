@@ -8,7 +8,6 @@ use termy_engine::encode_clipboard_reply;
 
 use crate::app::Term;
 use crate::layout::PaneId;
-use crate::pane::Pane;
 use crate::tabs::Confirm;
 
 impl Term {
@@ -57,11 +56,6 @@ impl Term {
             Some(index) => format!("tab {}", index + 1),
             None => "a closed tab".to_owned(),
         }
-    }
-
-    /// Pane `id` in whichever tab holds it.
-    fn any_pane(&mut self, id: PaneId) -> Option<&mut Pane> {
-        self.tabs.iter_mut().find_map(|t| t.pane_mut(id))
     }
 }
 

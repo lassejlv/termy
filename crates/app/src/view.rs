@@ -7,13 +7,13 @@ use rune::{
     Cursor, Cx, Drag, El, ImePurpose, OptionAsAlt, Phase, PointerButton, Span, SystemMaterial,
     TextStyle, Tx, col, el, grid, rich, row, spacer, text,
 };
-use termy_engine::config::{OptionAsAlt as OptionKeys, TabCloseVisibility, TabWidthMode};
-use termy_engine::{CursorShape, LineSize};
+use termy_engine::config::OptionAsAlt as OptionKeys;
+use termy_engine::{CursorShape, LineSize, PointerShape};
 
 use crate::app::{Term, on_area, on_paste};
 use crate::backdrop::{self, Blur};
 use crate::caret::Caret;
-use crate::chrome::{self, Band, Frame};
+use crate::chrome::{self, Frame};
 use crate::colors::color;
 use crate::layout::{Axis, DIVIDER, Divider, clamp_ratio};
 use crate::mouse;
@@ -21,20 +21,16 @@ use crate::pane::Pane;
 use crate::reload::Notice;
 use crate::screen::Double;
 use crate::search::{COUNT_CAP, Search};
+use crate::tabbar::tab_row;
 use crate::tabs::{Closing, Confirm};
 
 /// Height of a tab, the new-tab button and the confirm buttons, in points.
-const CONTROL: f32 = 26.0;
-/// Size of the tab row's text.
-const LABEL: f32 = 12.5;
+pub const CONTROL: f32 = 26.0;
 /// Width of a divider's grab area.
 const GRAB: f32 = 7.0;
-/// Widest a tab gets, and an inactive tab under `tab_width_mode = "active_grow"`.
-const TAB_MAX: f32 = 220.0;
-const TAB_COMPACT: f32 = 120.0;
 
 /// The alpha of secondary text in the window's chrome; higher with `chrome_contrast`.
-fn quiet(s: &Term) -> f32 {
+pub fn quiet(s: &Term) -> f32 {
     if s.config.window.chrome_contrast {
         0.85
     } else {
@@ -174,7 +170,7 @@ fn pane_view(s: &Term, p: &Pane, focused: bool, many: bool, alpha: f32) -> El {
         .cursor(if p.hover.is_some() {
             Cursor::Pointer
         } else {
-            Cursor::Text
+            p.pointer_shape.map_or(Cursor::Text, cursor)
         })
         .pointer_buttons([
             PointerButton::Middle,
@@ -280,141 +276,6 @@ fn divider(s: &Term, d: &Divider) -> El {
             }
         })
         .child(el().absolute(x - gx, y - gy).size(w, h).fill(line))
-}
-
-/// The band across the top: the tabs (each pressed to show it, with a close button while the
-/// pointer is over it) and a button for a new one, between the window's controls; or with
-/// `tab_bar = "never"`, the window's title. Its empty space moves the window, and a double
-/// press there zooms it as the system's titlebar setting says.
-fn tab_row(s: &Term, band: &Band) -> El {
-    let theme = s.theme();
-    let fg = color(theme.foreground);
-    let style = TextStyle {
-        size: LABEL,
-        line_height: CONTROL,
-        ..s.metrics.ui
-    };
-    let config = &s.config.tabs;
-    let contrast = if s.config.window.chrome_contrast {
-        1.6
-    } else {
-        1.0
-    };
-    let quiet = fg.alpha(quiet(s));
-    let mut tabs = row().key("tabs").h(CONTROL).gap(4.0).grow(1.0).min_w(0.0);
-    if band.tabs {
-        for (i, tab) in s.tabs.iter().enumerate() {
-            let active = i == s.active;
-            let hovered = s.tab_hover == Some(i);
-            let fill = if active {
-                fg.alpha(0.10 * contrast)
-            } else if hovered {
-                fg.alpha(0.05 * contrast)
-            } else {
-                fg.alpha(0.0)
-            };
-            let close = s.tabs.len() > 1
-                && match config.tab_close_visibility {
-                    TabCloseVisibility::Hover => hovered,
-                    TabCloseVisibility::ActiveHover => hovered || active,
-                    TabCloseVisibility::Always => true,
-                };
-            let (grow, max) = match config.tab_width_mode {
-                TabWidthMode::Uniform => (1.0, TAB_MAX),
-                TabWidthMode::Stable => (0.0, TAB_MAX),
-                TabWidthMode::ActiveGrow if !active => (0.0, TAB_COMPACT),
-                TabWidthMode::ActiveGrowSticky if !active && !tab.grown => (0.0, TAB_COMPACT),
-                TabWidthMode::ActiveGrow | TabWidthMode::ActiveGrowSticky => (0.0, TAB_MAX),
-            };
-            let mut label = row()
-                .key(format!("tab-{i}"))
-                .h(CONTROL)
-                .px(10.0)
-                .gap(6.0)
-                .center_y()
-                .grow(grow)
-                .min_w(0.0)
-                .max_w(max)
-                .radius(6.0)
-                .fill(fill)
-                .on_press(move |s: &mut Term, tx: &mut Tx| {
-                    tx.instant();
-                    s.select_tab(i);
-                    s.update_title(tx);
-                })
-                .on_hover_change(move |s: &mut Term, inside: bool, tx: &mut Tx| {
-                    tx.instant();
-                    if inside {
-                        s.tab_hover = Some(i);
-                    } else if s.tab_hover == Some(i) {
-                        s.tab_hover = None;
-                    }
-                })
-                .child(
-                    text(crate::title::label(tab.focused(), &s.config.tabs))
-                        .font(style)
-                        .color(if active { fg } else { quiet })
-                        .truncate()
-                        .grow(grow)
-                        .min_w(0.0),
-                );
-            if close {
-                label = label.child(
-                    el().key("close")
-                        .size(16.0, 16.0)
-                        .radius(4.0)
-                        .center()
-                        .on_press(move |s: &mut Term, tx: &mut Tx| {
-                            tx.instant();
-                            s.close_tab(i, tx);
-                        })
-                        .child(text("×").font(style).color(quiet)),
-                );
-            }
-            tabs = tabs.child(label);
-        }
-        tabs = tabs.child(
-            el().key("new-tab")
-                .size(CONTROL, CONTROL)
-                .radius(6.0)
-                .center()
-                .on_press(|s: &mut Term, tx: &mut Tx| {
-                    tx.instant();
-                    s.new_tab();
-                    s.update_title(tx);
-                })
-                .child(text("+").font(style).color(quiet)),
-        );
-    } else {
-        tabs = tabs.center().child(
-            text(crate::title::label(s.tab().focused(), &s.config.tabs))
-                .font(style)
-                .color(quiet)
-                .truncate(),
-        );
-    }
-    col()
-        .key("band")
-        .w_full()
-        .h(band.bottom())
-        .child(el().h(band.top))
-        .child(
-            row()
-                .key("tab-row")
-                .w_full()
-                .h(band.height)
-                .pl(band.left)
-                .pr(band.right)
-                .center_y()
-                .window_drag()
-                .child(tabs),
-        )
-        .child(
-            el().absolute(0.0, band.bottom() - 1.0)
-                .w_full()
-                .h(1.0)
-                .fill(fg.alpha(0.08)),
-        )
 }
 
 fn cell_origin(s: &Term, c: &Caret) -> [f32; 2] {
@@ -671,4 +532,35 @@ fn double_row(s: &Term, cols: u16, d: &Double) -> El {
         .size(w, m.cell_h)
         .clip_rounded(0.0)
         .child(row)
+}
+
+/// The cursor for a pointer shape a program asked for (OSC 22).
+fn cursor(shape: PointerShape) -> Cursor {
+    use PointerShape as P;
+    match shape {
+        P::Alias => Cursor::Alias,
+        P::Cell => Cursor::Cell,
+        P::Copy => Cursor::Copy,
+        P::Crosshair => Cursor::Crosshair,
+        P::Default => Cursor::Default,
+        P::EResize => Cursor::ResizeE,
+        P::WResize => Cursor::ResizeW,
+        P::NResize => Cursor::ResizeN,
+        P::SResize => Cursor::ResizeS,
+        P::EwResize => Cursor::ResizeEw,
+        P::NsResize => Cursor::ResizeNs,
+        P::NeResize | P::SwResize | P::NeswResize => Cursor::ResizeNesw,
+        P::NwResize | P::SeResize | P::NwseResize => Cursor::ResizeNwse,
+        P::Grab => Cursor::Grab,
+        P::Grabbing => Cursor::Grabbing,
+        P::Help => Cursor::Help,
+        P::Move => Cursor::Move,
+        P::NoDrop | P::NotAllowed => Cursor::NotAllowed,
+        P::Pointer => Cursor::Pointer,
+        P::Progress => Cursor::Progress,
+        P::Text | P::VerticalText => Cursor::Text,
+        P::Wait => Cursor::Wait,
+        P::ZoomIn => Cursor::ZoomIn,
+        P::ZoomOut => Cursor::ZoomOut,
+    }
 }

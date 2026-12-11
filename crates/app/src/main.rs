@@ -25,6 +25,8 @@ mod reload;
 mod scenes;
 mod screen;
 mod search;
+mod status;
+mod tabbar;
 mod tabs;
 #[cfg(test)]
 mod tests;

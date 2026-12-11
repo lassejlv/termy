@@ -285,5 +285,6 @@ mod live;
 mod mouse;
 mod search;
 mod selection;
+mod status;
 mod tabs;
 mod timings;
