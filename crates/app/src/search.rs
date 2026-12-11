@@ -187,14 +187,19 @@ impl Term {
     /// Scrolls the current match to the middle of the screen when it is off screen or under
     /// the bar (the top two rows), and redraws the highlights.
     fn show_current(&mut self) {
-        if let Some(m) = self.search.as_ref().and_then(|s| s.current) {
-            self.backend.with_terminal(|t| {
-                if t.line_viewport_row(m.start.line).is_none_or(|row| row < 2) {
-                    let top = m.start.line.saturating_sub(u64::from(t.rows() / 2));
-                    t.scroll_display(t.viewport_line(0) as isize - top as isize);
-                }
-            });
-        }
-        self.refresh(View::Keep, true);
+        let line = self
+            .search
+            .as_ref()
+            .and_then(|s| s.current)
+            .map(|m| m.start.line);
+        let view = line
+            .and_then(|line| {
+                self.backend.with_terminal(|t| {
+                    let hidden = t.line_viewport_row(line).is_none_or(|row| row < 2);
+                    hidden.then(|| View::Line(line.saturating_sub(u64::from(t.rows() / 2))))
+                })
+            })
+            .flatten();
+        self.refresh(view.unwrap_or(View::Keep), true);
     }
 }

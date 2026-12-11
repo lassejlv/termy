@@ -11,6 +11,7 @@ use termy_engine::config::OptionAsAlt as OptionKeys;
 use crate::app::{Term, on_layout, on_paste};
 use crate::colors::color;
 use crate::mouse;
+use crate::reload::Notice;
 use crate::screen::Caret;
 use crate::search::{COUNT_CAP, Search};
 
@@ -82,7 +83,7 @@ pub fn view(s: &Term, cx: &mut Cx<Term>) -> El {
         root = root.child(search_bar(s, search));
     }
     if let Some(notice) = &s.notice {
-        root = root.child(notice_box(s, &notice.text));
+        root = root.child(notice_box(s, notice));
     }
     if s.bell.is_some() {
         let tint = color(s.theme().foreground).alpha(0.08);
@@ -162,9 +163,10 @@ fn composing(s: &Term, c: &Caret, preedit: &str) -> El {
         )
 }
 
-/// A config problem, along the bottom of the window over the grid: one line in the theme's
-/// colors with a red edge, cut to the window's width. It takes no input.
-fn notice_box(s: &Term, message: &str) -> El {
+/// A notice along the bottom of the window over the grid: one line in the theme's colors with
+/// a red edge for a config problem (blue for a notification), cut to the window's width. It
+/// takes no input.
+fn notice_box(s: &Term, notice: &Notice) -> El {
     let m = &s.metrics;
     let theme = s.theme();
     col()
@@ -179,11 +181,11 @@ fn notice_box(s: &Term, message: &str) -> El {
             el().key("notice")
                 .w_full()
                 .fill(color(theme.selection))
-                .border(1.0, color(theme.palette[1]))
+                .border(1.0, color(theme.palette[if notice.alert { 1 } else { 4 }]))
                 .radius(4.0)
                 .padding(6.0)
                 .child(
-                    text(message)
+                    text(notice.text.as_str())
                         .font(m.style)
                         .color(color(theme.foreground))
                         .truncate(),

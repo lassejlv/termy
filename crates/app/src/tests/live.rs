@@ -207,3 +207,89 @@ fn blinking_text_hides_and_shows_while_the_window_is_focused() {
     );
     assert_eq!(glyphs(&rt), shown, "unfocused, as first drawn");
 }
+
+/// Three commands the way a shell with OSC 133 integration prints them.
+fn marked_commands() -> String {
+    let mut out = String::new();
+    for cmd in 1..=3 {
+        out.push_str(&format!(
+            "\x1b]133;A\x07$ \x1b]133;B\x07cmd{cmd}\r\n\x1b]133;C\x07"
+        ));
+        for line in 0..30 {
+            out.push_str(&format!("out{cmd} {line}\r\n"));
+        }
+        out.push_str("\x1b]133;D;0\x07");
+    }
+    out.push_str("\x1b]133;A\x07$ \x1b]133;B\x07");
+    out
+}
+
+fn top_row(rt: &mut Runtime<Term>) -> String {
+    with_terminal(rt, |t| {
+        let mut s = String::new();
+        for cell in t.viewport_row(0).cells() {
+            if let Some(c) = cell.char() {
+                s.push(c);
+            }
+        }
+        s.trim_end().to_owned()
+    })
+}
+
+#[test]
+fn prompt_chords_jump_between_marked_prompts() {
+    let mut rt = runtime(&marked_commands());
+    let prev = ctrl_shift();
+    press(&mut rt, Key::Command('z'), prev);
+    assert_eq!(top_row(&mut rt), "$ cmd3");
+    press(&mut rt, Key::Command('z'), prev);
+    assert_eq!(top_row(&mut rt), "$ cmd2");
+    press(&mut rt, Key::Command('x'), prev);
+    assert_eq!(top_row(&mut rt), "$ cmd3");
+    press(&mut rt, Key::Command('x'), prev);
+    assert_eq!(
+        with_terminal(&mut rt, |t| t.display_offset()),
+        0,
+        "past the last, the bottom"
+    );
+    assert!(sent(&mut rt).is_empty());
+}
+
+#[test]
+fn the_last_commands_output_is_selected() {
+    let mut rt = runtime(&marked_commands());
+    press(&mut rt, Key::Command('g'), ctrl_shift());
+    let text = rt.state.selected_text();
+    let lines: Vec<_> = text.lines().collect();
+    assert_eq!(lines.first(), Some(&"out3 0"));
+    assert_eq!(lines.last(), Some(&"out3 29"));
+    assert_eq!(lines.len(), 30);
+}
+
+#[test]
+fn notifications_show_along_the_bottom() {
+    let mut rt = runtime("$ ");
+    feed(&mut rt, "\x1b]777;notify;Build;finished in 3s\x07");
+    let notice = rt.state.notice.as_ref().expect("a notice");
+    assert_eq!(notice.text, "Build: finished in 3s");
+    assert!(!notice.alert);
+    feed(&mut rt, "\x1b]9;done\x07");
+    assert_eq!(rt.state.notice.as_ref().unwrap().text, "done");
+    assert!(rt.find("notice").is_some());
+}
+
+#[test]
+fn xtwinops_reports_the_cell_size_in_pixels() {
+    let mut rt = runtime("$ ");
+    let m = rt.state.metrics;
+    let reply = with_terminal(&mut rt, |t| {
+        t.feed(b"\x1b[16t");
+        t.take_output().unwrap_or_default()
+    });
+    let expected = format!(
+        "\x1b[6;{};{}t",
+        (m.cell_h * 2.0).round(),
+        (m.cell_w * 2.0).round()
+    );
+    assert_eq!(String::from_utf8_lossy(&reply), expected);
+}

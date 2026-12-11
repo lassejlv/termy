@@ -16,11 +16,12 @@ use crate::screen::Screen;
 /// How long a notice stays on screen.
 pub const NOTICE: f64 = 8.0;
 
-/// A problem with the config file, shown in a corner of the window until it is fixed or times
-/// out.
+/// A line along the bottom of the window for a few seconds: a problem with the config file
+/// (`alert`) or a notification the application sent (OSC 9/777).
 pub struct Notice {
     pub text: String,
     pub since: f64,
+    pub alert: bool,
 }
 
 /// Watches the config file for this window, reloading it on each change. None when there is
@@ -72,6 +73,7 @@ impl Term {
         self.notice = problem.map(|text| Notice {
             text,
             since: tx.clock(),
+            alert: true,
         });
         if let Some(config) = config {
             self.apply_config(config, tx.scale());

@@ -1,14 +1,17 @@
 //! What bound chords do (`[keybindings]`): copy and paste, a new window, the font size,
-//! search, scrolling through history, clearing the scrollback.
+//! search, scrolling through history and between prompts, selecting the last command's
+//! output, clearing the scrollback.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use rune::{Tx, WindowSpec, open_window};
+use termy_engine::Direction;
 use termy_engine::config::Action;
 
 use crate::app::{self, Term, View};
 use crate::metrics::Metrics;
 use crate::screen::Screen;
+use crate::selection::{Point, Selection, Unit};
 
 /// Font sizes the font size actions stay within, in points.
 const FONT_SIZES: std::ops::RangeInclusive<f32> = 4.0..=200.0;
@@ -36,7 +39,9 @@ impl Term {
                 self.refresh(View::Keep, true);
             }
             Action::Search => self.toggle_search(),
-            Action::ScrollToPromptPrev | Action::ScrollToPromptNext | Action::SelectLastOutput => {}
+            Action::ScrollToPromptPrev => self.jump_prompt(Direction::Backward),
+            Action::ScrollToPromptNext => self.jump_prompt(Direction::Forward),
+            Action::SelectLastOutput => self.select_last_output(),
         }
     }
 
@@ -44,6 +49,46 @@ impl Term {
     fn page(&mut self, pages: isize) {
         let page = self.size.1.saturating_sub(1).max(1) as isize;
         self.refresh(View::By(pages * page), false);
+    }
+
+    /// Puts the previous or next prompt (OSC 133) at the top of the screen; past the newest
+    /// one, the view goes back to the bottom.
+    fn jump_prompt(&mut self, direction: Direction) {
+        let view = self.backend.with_terminal(|t| {
+            match t.prompt_line(Some(t.viewport_line(0)), direction) {
+                Some(line) => View::Line(line),
+                None if direction == Direction::Forward => View::Bottom,
+                None => View::Keep,
+            }
+        });
+        self.refresh(view.unwrap_or(View::Keep), false);
+    }
+
+    /// Selects the output of the newest command the shell marked (OSC 133), whole lines, and
+    /// brings its first line into view.
+    fn select_last_output(&mut self) {
+        let found = self.backend.with_terminal(|t| {
+            let output = t.last_command()?.output;
+            if output.is_empty() {
+                return None;
+            }
+            let first = t.lines().start;
+            let at = |line: u64| Point {
+                line: (line - first) as usize,
+                col: 0,
+            };
+            let mut selection = Selection::start(t, at(output.start), Unit::Line);
+            selection.extend(t, at(output.end - 1));
+            let view = match t.line_viewport_row(output.start) {
+                Some(_) => View::Keep,
+                None => View::Line(output.start),
+            };
+            Some((selection, view))
+        });
+        if let Some((selection, view)) = found.flatten() {
+            self.selection = Some(selection);
+            self.refresh(view, true);
+        }
     }
 
     /// Draws the grid at `size` points: the window keeps its size, the grid gains or loses

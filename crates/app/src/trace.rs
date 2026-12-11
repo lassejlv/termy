@@ -1,8 +1,9 @@
 //! Opt-in measurements of a live window, for profiling: with `TERMY_TRACE=FILE`, each window
 //! counts its frames, their CPU time (from the poll that starts a frame to the end of its
-//! draw) and the longest gap between frames, and times typed keys to the presented frame that
-//! first shows the shell's answer. It writes a summary to FILE when the window closes. Off, it
-//! costs one branch per frame.
+//! draw) and the longest wait between frames that showed new output while it streamed (gaps
+//! over a second are idle time, not waiting), and times typed keys to the end of the draw of
+//! the first frame that shows the shell's answer. It appends a summary to FILE when the shell
+//! exits. Off, it costs one branch per frame.
 
 use std::cell::RefCell;
 use std::io::Write;
@@ -25,14 +26,15 @@ pub struct Trace {
     frames: u64,
     cpu: Vec<Duration>,
     longest_gap: Duration,
-    last_drawn: Option<Instant>,
+    /// When the last frame that showed new output was drawn.
+    last_update: Option<Instant>,
+    /// This frame's poll changed the screen.
+    updated: bool,
     poll_at: Option<Instant>,
     /// A typed key waiting for the shell's answer to reach the screen.
     key_at: Option<Instant>,
     /// The key whose answer the frame being drawn shows.
     echo: Option<Instant>,
-    /// The drawn frame that shows it, waiting to be presented.
-    presenting: Option<Instant>,
     latency: Vec<Duration>,
 }
 
@@ -44,11 +46,11 @@ pub fn new() -> Option<Shared> {
         frames: 0,
         cpu: Vec::new(),
         longest_gap: Duration::ZERO,
-        last_drawn: None,
+        last_update: None,
+        updated: false,
         poll_at: None,
         key_at: None,
         echo: None,
-        presenting: None,
         latency: Vec::new(),
     })))
 }
@@ -58,14 +60,8 @@ pub fn hooks(app: App<Term>, trace: Option<&Shared>) -> App<Term> {
     let Some(trace) = trace else {
         return app;
     };
-    let (drawn, presented) = (trace.clone(), trace.clone());
-    app.on_frame_drawn(move |_| drawn.borrow_mut().drawn())
-        .on_frame_presented(move |p| {
-            let mut t = presented.borrow_mut();
-            if let (Some(key), Some(at)) = (t.presenting.take(), p.presented_at()) {
-                t.latency.push(at.saturating_duration_since(key));
-            }
-        })
+    let trace = trace.clone();
+    app.on_frame_drawn(move |_| trace.borrow_mut().drawn())
 }
 
 impl Trace {
@@ -79,6 +75,7 @@ impl Trace {
 
     /// The screen changed in this frame's poll.
     pub fn changed(&mut self) {
+        self.updated = true;
         if let Some(key) = self.key_at.take() {
             self.echo = Some(key);
         }
@@ -90,17 +87,21 @@ impl Trace {
         if let Some(start) = self.poll_at.take() {
             self.cpu.push(now - start);
         }
-        if let Some(last) = self.last_drawn.replace(now) {
-            self.longest_gap = self.longest_gap.max(now - last);
+        if std::mem::take(&mut self.updated)
+            && let Some(gap) = self.last_update.replace(now).map(|last| now - last)
+            && gap < Duration::from_secs(1)
+        {
+            self.longest_gap = self.longest_gap.max(gap);
         }
         if let Some(key) = self.echo.take() {
-            self.presenting = Some(key);
+            self.latency.push(now - key);
         }
     }
 }
 
-impl Drop for Trace {
-    fn drop(&mut self) {
+impl Trace {
+    /// Appends the summary to the trace file.
+    pub fn write(&mut self) {
         let ms = |d: Duration| d.as_secs_f64() * 1e3;
         let stats = |v: &mut Vec<Duration>| {
             v.sort_unstable();
@@ -116,7 +117,7 @@ impl Drop for Trace {
             }
         };
         let line = format!(
-            "frames {} longest_gap {:.2} ms frame_cpu {} key_to_present {}\n",
+            "frames {} longest_update_gap {:.2} ms frame_cpu {} key_to_frame {}\n",
             self.frames,
             ms(self.longest_gap),
             stats(&mut self.cpu),

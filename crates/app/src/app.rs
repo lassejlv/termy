@@ -88,6 +88,8 @@ pub enum View {
     Keep,
     /// The oldest line of history.
     Top,
+    /// Absolute line (the engine's numbering) at the top of the screen, as near as it goes.
+    Line(u64),
     /// Lines towards older output (negative: towards the bottom).
     By(isize),
     Bottom,
@@ -103,7 +105,11 @@ pub fn app(config: Config, cwd: Option<PathBuf>, notice: Option<String>) -> App<
     let app = hooks(App::new(spec(&metrics)).init(move || {
         let mut term = Term::new(config, metrics);
         term.cwd = cwd;
-        term.notice = notice.map(|text| Notice { text, since: 0.0 });
+        term.notice = notice.map(|text| Notice {
+            text,
+            since: 0.0,
+            alert: true,
+        });
         term.trace = traced;
         term
     }));
@@ -244,6 +250,7 @@ impl Term {
             let delta = match view {
                 View::Keep => 0,
                 View::Top => (t.history_len() - t.display_offset()) as isize,
+                View::Line(line) => t.viewport_line(0) as isize - line as isize,
                 View::By(n) => n,
                 View::Bottom => -(t.display_offset() as isize),
             };
@@ -416,10 +423,11 @@ impl Term {
     }
 
     /// Hands the terminal's events to the window: its title, clipboard writes (OSC 52), the
-    /// bell and the working directory (OSC 7). Clipboard reads are refused. Returns whether
-    /// anything drawn changed.
+    /// bell, the working directory (OSC 7) and notifications (OSC 9/777, shown as a notice and,
+    /// in a window without focus, an attention request: Rune has no desktop notifications at
+    /// the pin). Clipboard reads are refused. Returns whether anything drawn changed.
     fn events(&mut self, now: f64, tx: &mut Tx) -> bool {
-        let (mut bell, mut cwd) = (false, None);
+        let (mut bell, mut cwd, mut notification) = (false, None, None);
         self.backend.with_terminal(|t| {
             for event in t.drain_events() {
                 match event {
@@ -434,6 +442,13 @@ impl Term {
                         selection: b'c',
                         data,
                     } => tx.copy(String::from_utf8_lossy(&data).into_owned()),
+                    Event::Notification { title, body } => {
+                        notification = Some(match (title.is_empty(), body.is_empty()) {
+                            (true, _) => body,
+                            (false, true) => title,
+                            (false, false) => format!("{title}: {body}"),
+                        });
+                    }
                     _ => {}
                 }
             }
@@ -442,18 +457,31 @@ impl Term {
             tx.set_represented_file(Some(path.clone()));
             self.cwd = Some(path);
         }
+        let noticed = notification.is_some();
+        if let Some(text) = notification {
+            self.notice = Some(Notice {
+                text,
+                since: now,
+                alert: false,
+            });
+            if !self.focused
+                && let Some(window) = &self.window
+            {
+                window.flash(true);
+            }
+        }
         if !bell {
-            return false;
+            return noticed;
         }
         if !self.focused {
             if let Some(window) = &self.window {
                 window.flash(true);
             }
-            return false;
+            return noticed;
         }
         // A focused window tints for a moment: one wake to end it, at most one bell per tint.
         if self.bell.is_some() {
-            return false;
+            return noticed;
         }
         self.bell = Some(now);
         tx.wake_after(Duration::from_secs_f64(BELL));
@@ -489,6 +517,9 @@ fn poll(s: &mut Term, now: f64, tx: &mut Tx) -> bool {
         trace.borrow_mut().poll();
     }
     if s.backend.exited() {
+        if let Some(trace) = &s.trace {
+            trace.borrow_mut().write();
+        }
         tx.close_window();
         return false;
     }
@@ -517,6 +548,10 @@ impl Term {
     /// terminal when its size changes. Returns whether it did.
     pub fn regrid(&mut self, scale: f32) -> bool {
         let size = self.metrics.grid_size(self.surface.0, self.surface.1);
+        let cell = |len: f32| (len * scale).round().clamp(1.0, f32::from(u16::MAX)) as u16;
+        let cell_px = (cell(self.metrics.cell_w), cell(self.metrics.cell_h));
+        self.backend
+            .with_terminal(|t| t.set_cell_pixel_size(cell_px.0, cell_px.1));
         if size == self.size {
             return false;
         }
