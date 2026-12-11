@@ -284,6 +284,7 @@ impl Theme {
             foreground: self.foreground,
             background: self.background,
             cursor: Some(self.cursor),
+            selection_background: Some(self.selection),
             ..Palette::default()
         };
         palette.colors[..16].copy_from_slice(&self.palette);

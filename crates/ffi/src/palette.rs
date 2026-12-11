@@ -2,7 +2,7 @@
 
 use termy_engine::{Palette, Rgb};
 
-use crate::abi::{TermyResult, as_mut, as_ref, call, write};
+use crate::abi::{Error, TermyResult, as_mut, as_ref, call, write};
 use crate::terminal::{TermyTerminal, terminal};
 
 #[repr(C)]
@@ -59,6 +59,7 @@ impl From<&TermyPalette> for Palette {
             foreground: p.foreground.into(),
             background: p.background.into(),
             cursor: p.has_cursor.then(|| p.cursor.into()),
+            ..Palette::default()
         }
     }
 }
@@ -84,5 +85,38 @@ pub unsafe extern "C" fn termy_terminal_set_palette(
         let palette = Palette::from(unsafe { as_ref(palette) }?);
         t.get_mut()?.set_palette(palette);
         Ok(())
+    })
+}
+
+pub type TermyColorKey = u32;
+pub const TERMY_COLOR_CURSOR_TEXT: TermyColorKey = 1;
+pub const TERMY_COLOR_SELECTION_BACKGROUND: TermyColorKey = 2;
+pub const TERMY_COLOR_SELECTION_FOREGROUND: TermyColorKey = 3;
+pub const TERMY_COLOR_VISUAL_BELL: TermyColorKey = 4;
+pub const TERMY_COLOR_SPECIAL_BOLD: TermyColorKey = 5;
+pub const TERMY_COLOR_SPECIAL_UNDERLINE: TermyColorKey = 6;
+pub const TERMY_COLOR_SPECIAL_BLINK: TermyColorKey = 7;
+pub const TERMY_COLOR_SPECIAL_REVERSE: TermyColorKey = 8;
+pub const TERMY_COLOR_SPECIAL_ITALIC: TermyColorKey = 9;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_color(
+    t: *const TermyTerminal,
+    key: TermyColorKey,
+    out: *mut TermyRgb,
+) -> TermyResult {
+    call(|| {
+        let p = unsafe { terminal(t) }?.palette();
+        let color = match key {
+            TERMY_COLOR_CURSOR_TEXT => p.cursor_text,
+            TERMY_COLOR_SELECTION_BACKGROUND => p.selection_background,
+            TERMY_COLOR_SELECTION_FOREGROUND => p.selection_foreground,
+            TERMY_COLOR_VISUAL_BELL => p.visual_bell,
+            TERMY_COLOR_SPECIAL_BOLD..=TERMY_COLOR_SPECIAL_ITALIC => {
+                p.special[(key - TERMY_COLOR_SPECIAL_BOLD) as usize]
+            }
+            _ => return Err(Error::INVALID),
+        };
+        unsafe { write(out, color.ok_or(Error::NOT_FOUND)?.into()) }
     })
 }

@@ -702,3 +702,29 @@ fn cell_size_color_scheme_and_their_reports() {
         termy_terminal_free(t);
     }
 }
+
+#[test]
+fn colors_beyond_the_palette() {
+    let t = new(10, 3);
+    let mut c = TermyRgb::default();
+    unsafe {
+        assert_eq!(
+            termy_terminal_color(t, TERMY_COLOR_SELECTION_BACKGROUND, &mut c),
+            TERMY_ERR_NOT_FOUND
+        );
+        feed(t, b"\x1b]17;#102030\x07\x1b]5;4;#405060\x07");
+        assert_eq!(
+            termy_terminal_color(t, TERMY_COLOR_SELECTION_BACKGROUND, &mut c),
+            TERMY_OK
+        );
+        assert_eq!((c.r, c.g, c.b), (0x10, 0x20, 0x30));
+        assert_eq!(
+            termy_terminal_color(t, TERMY_COLOR_SPECIAL_ITALIC, &mut c),
+            TERMY_OK
+        );
+        assert_eq!((c.r, c.g, c.b), (0x40, 0x50, 0x60));
+        assert_eq!(termy_terminal_color(t, 99, &mut c), TERMY_ERR_INVALID);
+        assert_eq!(termy_terminal_color(null(), 1, &mut c), TERMY_ERR_NULL);
+        termy_terminal_free(t);
+    }
+}

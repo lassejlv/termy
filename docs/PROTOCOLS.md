@@ -47,7 +47,7 @@ reason. Spec links point at the document the behavior follows.
 | XTMODKEYS `CSI > Pp ; Pv m`, XTQMODKEYS `CSI ? Pp m`, reset `CSI > Pp n` | xterm ctlseqs | yes | modifyOtherKeys (Pp 4) levels 0-2 drive the legacy key encoder: level 2 as Ghostty and xterm decide (modified letters even with only Shift, anything with another modifier, Shift+Space, modified Enter/Tab/Backspace/Escape), level 1 only keys without a legacy form. The other resources are fixed and reported as the encoder behaves (modifyCursorKeys/FunctionKeys 2, the rest 0). The kitty protocol wins when both are on. |
 | XTFMTKEYS `CSI > 4 ; Pv f` | xterm ctlseqs | yes | formatOtherKeys: 0 sends `CSI 27 ; m ; k ~`, 1 sends `CSI k ; m u`. |
 | XTPUSHSGR / XTPOPSGR / XTREPORTSGR `CSI # {`, `CSI # }`, `CSI # p/q`, `CSI # \|` | xterm ctlseqs | planned | Stack of 10. |
-| XTPUSHCOLORS / XTPOPCOLORS / XTREPORTCOLORS `CSI # P/Q/R` | xterm ctlseqs, [kitty](https://sw.kovidgoyal.net/kitty/color-stack/) | planned | Stack of 10; kitty's OSC 30001/30101 are the same stack. |
+| XTPUSHCOLORS / XTPOPCOLORS / XTREPORTCOLORS `CSI # P/Q/R` | xterm ctlseqs, [kitty](https://sw.kovidgoyal.net/kitty/color-stack/) | yes | The whole palette (256 colors, dynamic and special colors), 10 slots; a slot number stores or restores without moving the stack; the report is `CSI depth ; stored # Q`. kitty's OSC 30001/30101 are the same stack. |
 | Rectangles: DECCRA `$ v`, DECFRA `$ x`, DECERA `$ z`, DECSERA `$ {`, DECCARA `$ r`, DECRARA `$ t`, DECSACE `* x` | VT510 RM, xterm ctlseqs | planned | One page: DECCRA's page numbers are ignored. |
 | DECRQCRA `CSI ... * y` (checksum) | VT510 RM | planned | Used by esctest/vttest-style suites. |
 | DECRQPSR `CSI 1 $ w` (DECCIR), `CSI 2 $ w` (DECTABSR) | VT510 RM | planned | |
@@ -96,27 +96,27 @@ reason. Spec links point at the document the behavior follows.
 | --- | --- | --- | --- |
 | OSC 0 / 2 title | [ghostty](https://ghostty.org/docs/vt/osc/0) | yes | OSC 0 also sets the icon name, which termy doesn't show. |
 | OSC 1 icon name | [ghostty](https://ghostty.org/docs/vt/osc/1) | planned | Accepted and ignored: no icon titles. |
-| OSC 4 palette, `?` queries | [ghostty](https://ghostty.org/docs/vt/osc/4) | yes | Planned: indices 256-260 are the special colors. |
-| OSC 5 special colors | [ghostty](https://ghostty.org/docs/vt/osc/5) | planned | bold, underline, blink, reverse, italic. |
+| OSC 4 palette, `?` queries | [ghostty](https://ghostty.org/docs/vt/osc/4) | yes | Indices 256-260 are the special colors. Specs: `rgb:` (1-4 hex digits), `#` forms, kitty's `rgbi:`; an `@alpha` suffix is ignored. X11 color names are not accepted. |
+| OSC 5 special colors | [ghostty](https://ghostty.org/docs/vt/osc/5) | yes | Bold, underline, blink, reverse, italic: kept in `Palette::special` (`termy_terminal_color`); renderers may use them. |
 | OSC 7 working directory | [ghostty](https://ghostty.org/docs/vt/osc/7) | yes | `file://` and `kitty-shell-cwd://`. |
 | OSC 8 hyperlinks | [egmontkob](https://gist.github.com/egmontkob/eb114294efbcd5adb1944c9f3cb5feda) | yes | |
 | OSC 9 notification | [ghostty](https://ghostty.org/docs/vt/osc/9) | yes | |
 | OSC 9;4 progress | [ghostty ConEmu](https://ghostty.org/docs/vt/osc/conemu) | yes | States 0-4 with Ghostty's value rules, values clamped to 100, RIS clears. `Terminal::progress`, `Event::Progress`, `termy_terminal_progress`. The staleness timeout (Ghostty: ~15 s) is the embedder's: the engine has no timers. |
 | OSC 9;9 cwd, other OSC 9;N | ConEmu, kitty | yes | 9;9 reports the directory (quotes optional); the other ConEmu commands 9;1-12 are ignored, never shown as notifications. |
-| OSC 10-19 dynamic colors, queries | [ghostty](https://ghostty.org/docs/vt/osc/1x) | partial | 10-12 today; planned 13-19 (pointer, Tektronix, highlight). |
-| OSC 21 kitty color protocol | [kitty](https://sw.kovidgoyal.net/kitty/color-stack/) | planned | Query, set, reset, dynamic; unknown keys reported. |
+| OSC 10-19 dynamic colors, queries | [ghostty](https://ghostty.org/docs/vt/osc/1x) | yes | All ten, each further spec the next color. 17/19 are the selection colors (`Palette::selection_*`); 13-16 and 18 are kept for queries. Unset colors answer what they look like. |
+| OSC 21 kitty color protocol | [kitty](https://sw.kovidgoyal.net/kitty/color-stack/) | yes | 0-255, foreground, background, selection_*, cursor, cursor_text, visual_bell: `=?` queries (one reply, `rgb:rr/gg/bb`, empty for dynamic), `=` dynamic, bare key resets; unknown keys answered as `unknown=<base64>`. `transparent_background_color1..7` are recognized but not kept (no per-color opacity). |
 | OSC 22 pointer shape | [kitty](https://sw.kovidgoyal.net/kitty/pointer-shapes/), [ghostty](https://ghostty.org/docs/vt/osc/22) | yes | The 30 CSS names plus common X11 cursorfont aliases; set (`=`), push (`>`), pop (`<`), query (`?` with `__current__`, `__default__`, `__grabbed__`); a 16-deep stack per screen; RIS empties both. `Terminal::pointer_shape`, `Event::PointerShape`, `termy_terminal_pointer_shape`. |
 | OSC 52 clipboard | [ghostty](https://ghostty.org/docs/vt/osc/52) | yes | Reads arrive as events; answering is the embedder's choice. |
 | OSC 66 text sizing | [kitty](https://sw.kovidgoyal.net/kitty/text-sizing-protocol/) | planned | |
 | OSC 99 desktop notifications | [kitty](https://sw.kovidgoyal.net/kitty/desktop-notifications/) | planned | Chunks, ids, urgency, actions, buttons, close, queries. |
-| OSC 104, 105, 110-119 resets | [ghostty](https://ghostty.org/docs/vt/osc/104) | partial | 104, 110-112 today; planned 105, 113-119. |
+| OSC 104, 105, 110-119 resets | [ghostty](https://ghostty.org/docs/vt/osc/104) | yes | Back to the palette the embedder set. |
 | OSC 133 shell integration | [FinalTerm](https://gitlab.freedesktop.org/Per_Bothner/specifications/blob/master/proposals/semantic-prompts.md), [kitty](https://sw.kovidgoyal.net/kitty/shell-integration/) | partial | A/B/C/D today; planned: `aid=`, `cl=`, `click_events=`, `k=`, `redraw=` options. |
 | OSC 777 notify | urxvt | yes | |
 | OSC 1337 iTerm2 | [iTerm2](https://iterm2.com/documentation-escape-codes.html) | planned | SetUserVar, CurrentDir, SetMark, ReportCellSize, ClearScrollback. File (images): no until the image store exists. |
 | OSC 3008 context signalling | [UAPI](https://uapi-group.org/specifications/specs/osc_context/) | planned | Parsed and ignored. |
 | OSC 5522 kitty clipboard | [kitty](https://sw.kovidgoyal.net/kitty/clipboard/) | planned | Writes and reads as events; the embedder answers. |
 | OSC 7501 program status | [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) | yes | Revision 0.4 in full: records by id (256, least recently updated evicted), subtree clear, app inheritance, base64 title/msg without control characters, every limit (whole report discarded), working/blocked dropped at OSC 133;A and program exit, RIS clears, `?` feature detection. `Terminal::program_status`, `Event::ProgramStatus`, `termy_terminal_status_*`. OSC 9;4 is kept separate (no mapping). |
-| OSC 30001 / 30101 kitty color push/pop | [kitty](https://sw.kovidgoyal.net/kitty/color-stack/) | planned | Same stack as XTPUSHCOLORS. |
+| OSC 30001 / 30101 kitty color push/pop | [kitty](https://sw.kovidgoyal.net/kitty/color-stack/) | yes | Same stack as XTPUSHCOLORS. |
 | OSC 50 font, OSC 46 log file, OSC 6 / 106 | xterm | no | Fonts and log files are the embedder's; OSC 6 color modes are xterm-only. |
 | OSC 176 app id (foot) | foot | no | No window-class change from programs. |
 | OSC 21337 iTerm2 session status, OSC 9999 | iTerm2, Orca | no | Superseded by OSC 7501. |

@@ -125,6 +125,9 @@ impl Terminal {
             }
             ([b'$'], b'|') => self.set_columns_per_page(raw),
             ([b'>'], b's') => self.modes.mouse_shift = raw == 1,
+            ([b'#'], b'P') => self.push_colors(params),
+            ([b'#'], b'Q') => self.pop_colors(params),
+            ([b'#'], b'R') => self.report_colors(),
             ([b'>'], b'm') => self.set_modify_keys(raw, params.get(1)),
             ([b'>'], b'n') => self.set_modify_keys(raw, None),
             ([b'?'], b'm') => self.report_modify_keys(raw),

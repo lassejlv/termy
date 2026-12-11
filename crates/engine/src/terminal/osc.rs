@@ -1,8 +1,8 @@
-//! Operating system commands: title, colors, working directory, hyperlinks, clipboard.
+//! Operating system commands: dispatch, title, working directory, hyperlinks, clipboard.
 
 use super::cursor::PenCell;
-use super::palette::{Rgb, parse_color};
 use super::{Terminal, base64};
+use crate::parser::Params;
 use crate::terminal::event::Event;
 
 /// Longest window title kept, in bytes.
@@ -55,8 +55,9 @@ pub(super) fn split_once(data: &[u8], sep: u8) -> (&[u8], &[u8]) {
     }
 }
 
-fn number(digits: &[u8]) -> Option<u16> {
-    if digits.is_empty() || digits.len() > 4 || !digits.iter().all(u8::is_ascii_digit) {
+/// A decimal number of up to five digits (OSC 30101 is the longest command).
+pub(super) fn number(digits: &[u8]) -> Option<u16> {
+    if digits.is_empty() || digits.len() > 5 || !digits.iter().all(u8::is_ascii_digit) {
         return None;
     }
     std::str::from_utf8(digits).ok()?.parse().ok()
@@ -94,41 +95,23 @@ impl Terminal {
         match command {
             0 | 2 => self.set_title(text_prefix(rest, MAX_TITLE)),
             4 => self.osc_palette(rest, st),
+            5 => self.osc_special_colors(rest, st),
             7 => self.osc_cwd(rest),
             8 => self.osc_hyperlink(rest),
             9 => self.osc_notify(rest),
-            10..=12 => {
-                for (i, spec) in rest.split(|&b| b == b';').enumerate() {
-                    if command as usize + i > 12 {
-                        break;
-                    }
-                    self.osc_dynamic_color(command + i as u16, spec, st);
-                }
-            }
+            10..=19 => self.osc_dynamic_colors(command, rest, st),
+            21 => self.osc_kitty_colors(rest, st),
             22 => self.osc_pointer_shape(rest, st),
             52 => self.osc_clipboard(rest),
+            104 => self.osc_reset_palette(rest),
+            105 => self.osc_reset_special(rest),
+            110..=119 => self.osc_reset_dynamic(command),
             133 => self.osc_shell_mark(rest),
             777 => self.osc_rxvt(rest),
             7501 => self.osc_program_status(rest, st),
-            104 => {
-                if rest.is_empty() {
-                    self.palette.colors = self.default_palette.colors;
-                } else {
-                    for index in rest.split(|&b| b == b';').filter_map(number) {
-                        if let Some(&default) = self.default_palette.colors.get(index as usize) {
-                            self.palette.colors[index as usize] = default;
-                        }
-                    }
-                }
-                self.damage.mark_all();
-            }
-            110 => self.palette.foreground = self.default_palette.foreground,
-            111 => self.palette.background = self.default_palette.background,
-            112 => self.palette.cursor = self.default_palette.cursor,
+            30001 => self.push_colors(&Params::default()),
+            30101 => self.pop_colors(&Params::default()),
             _ => {}
-        }
-        if matches!(command, 110..=112) {
-            self.damage.mark_all();
         }
     }
 
@@ -136,49 +119,6 @@ impl Terminal {
         if title != self.title {
             self.title = title.clone();
             self.events.push(Event::Title(title));
-        }
-    }
-
-    fn color_reply(&mut self, prefix: std::fmt::Arguments<'_>, c: Rgb, st: &str) {
-        let (r, g, b) = (c.r as u16 * 257, c.g as u16 * 257, c.b as u16 * 257);
-        self.reply(format_args!(
-            "\x1b]{prefix};rgb:{r:04x}/{g:04x}/{b:04x}{st}"
-        ));
-    }
-
-    /// OSC 4 ; index ; spec [; index ; spec ...]
-    fn osc_palette(&mut self, rest: &[u8], st: &str) {
-        let mut parts = rest.split(|&b| b == b';');
-        while let (Some(index), Some(spec)) = (parts.next(), parts.next()) {
-            let Some(index) = number(index).filter(|&i| i < 256) else {
-                continue;
-            };
-            if spec == b"?" {
-                let color = self.palette.colors[index as usize];
-                self.color_reply(format_args!("4;{index}"), color, st);
-            } else if let Some(color) = parse_color(spec) {
-                self.palette.colors[index as usize] = color;
-                self.damage.mark_all();
-            }
-        }
-    }
-
-    /// OSC 10/11/12: default foreground, background and cursor color.
-    fn osc_dynamic_color(&mut self, which: u16, spec: &[u8], st: &str) {
-        if spec == b"?" {
-            let color = match which {
-                10 => self.palette.foreground,
-                11 => self.palette.background,
-                _ => self.palette.cursor.unwrap_or(self.palette.foreground),
-            };
-            self.color_reply(format_args!("{which}"), color, st);
-        } else if let Some(color) = parse_color(spec) {
-            match which {
-                10 => self.palette.foreground = color,
-                11 => self.palette.background = color,
-                _ => self.palette.cursor = Some(color),
-            }
-            self.damage.mark_all();
         }
     }
 

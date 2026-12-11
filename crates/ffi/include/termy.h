@@ -576,6 +576,24 @@ termy_result_t termy_terminal_palette(const termy_terminal_t *terminal, termy_pa
 termy_result_t termy_terminal_set_palette(termy_terminal_t *terminal,
                                           const termy_palette_t *palette);
 
+/* Colors beyond termy_palette_t that programs can set (OSC 5, 17, 19, kitty OSC 21). */
+typedef uint32_t termy_color_key_t;
+#define TERMY_COLOR_CURSOR_TEXT 1          /* text under a block cursor */
+#define TERMY_COLOR_SELECTION_BACKGROUND 2 /* selected text */
+#define TERMY_COLOR_SELECTION_FOREGROUND 3
+#define TERMY_COLOR_VISUAL_BELL 4
+#define TERMY_COLOR_SPECIAL_BOLD 5         /* xterm's colors for bold, underlined, blinking, */
+#define TERMY_COLOR_SPECIAL_UNDERLINE 6    /* reverse and italic text, if you use them */
+#define TERMY_COLOR_SPECIAL_BLINK 7
+#define TERMY_COLOR_SPECIAL_REVERSE 8
+#define TERMY_COLOR_SPECIAL_ITALIC 9
+
+/* The color key is set to; TERMY_ERR_NOT_FOUND while it is dynamic (your choice: reverse
+ * video for selections, the cell's colors for the cursor text, ...). termy_terminal_set_palette
+ * makes these dynamic. TERMY_ERR_INVALID for an unknown key. */
+termy_result_t termy_terminal_color(const termy_terminal_t *terminal, termy_color_key_t key,
+                                    termy_rgb_t *out);
+
 /* ------------------------------------------------------------------------------------------
  * Selection
  *

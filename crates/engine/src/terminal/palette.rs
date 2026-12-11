@@ -1,4 +1,4 @@
-//! Color palette and X11 color specifications (OSC 4/10/11/12).
+//! Color palette and color specifications (xterm's `rgb:` and `#` forms, kitty's `rgbi:`).
 
 /// A 24-bit color.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -14,7 +14,8 @@ impl Rgb {
     }
 }
 
-/// The 256 indexed colors plus the default foreground, background and cursor colors.
+/// The 256 indexed colors, the default foreground, background and cursor colors, and the
+/// rest of xterm's and kitty's settable colors. `None` means dynamic: the renderer's choice.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Palette {
     pub colors: [Rgb; 256],
@@ -22,6 +23,23 @@ pub struct Palette {
     pub background: Rgb,
     /// `None`: draw the cursor in the cell's foreground color.
     pub cursor: Option<Rgb>,
+    /// Text under a block cursor (kitty `cursor_text`); `None`: the cell's background.
+    pub cursor_text: Option<Rgb>,
+    /// Selected text (OSC 17 and 19, kitty `selection_*`); `None`: reverse video.
+    pub selection_background: Option<Rgb>,
+    pub selection_foreground: Option<Rgb>,
+    /// xterm's special colors for bold, underlined, blinking, reverse and italic text
+    /// (OSC 5, OSC 4 256-260); `None`: not used.
+    pub special: [Option<Rgb>; 5],
+    /// kitty's visual bell color.
+    pub visual_bell: Option<Rgb>,
+    /// xterm's pointer (OSC 13/14) and Tektronix (OSC 15/16/18) colors: kept so queries
+    /// answer what a program set.
+    pub pointer_foreground: Option<Rgb>,
+    pub pointer_background: Option<Rgb>,
+    pub tek_foreground: Option<Rgb>,
+    pub tek_background: Option<Rgb>,
+    pub tek_cursor: Option<Rgb>,
 }
 
 const ANSI: [Rgb; 16] = [
@@ -61,13 +79,36 @@ impl Default for Palette {
             foreground: Rgb::new(0xe5, 0xe5, 0xe5),
             background: Rgb::new(0, 0, 0),
             cursor: None,
+            cursor_text: None,
+            selection_background: None,
+            selection_foreground: None,
+            special: [None; 5],
+            visual_bell: None,
+            pointer_foreground: None,
+            pointer_background: None,
+            tek_foreground: None,
+            tek_background: None,
+            tek_cursor: None,
         }
     }
 }
 
-/// Parses `rgb:r/g/b` (1-4 hex digits per channel) or `#rgb`, `#rrggbb`, `#rrrgggbbb`, `#rrrrggggbbbb`.
+/// Parses `rgb:r/g/b` (1-4 hex digits per channel), `#rgb`, `#rrggbb`, `#rrrgggbbb`,
+/// `#rrrrggggbbbb` or `rgbi:r/g/b` (0.0-1.0 each, clipped), ignoring a kitty `@alpha`
+/// suffix. X11 color names are not known.
 pub(super) fn parse_color(spec: &[u8]) -> Option<Rgb> {
     let spec = std::str::from_utf8(spec).ok()?;
+    let spec = spec.split_once('@').map_or(spec, |(color, _)| color);
+    if let Some(rest) = spec.strip_prefix("rgbi:") {
+        let mut parts = rest.split('/');
+        let mut channel = || {
+            let v: f32 = parts.next()?.parse().ok()?;
+            v.is_finite()
+                .then(|| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+        };
+        let rgb = Rgb::new(channel()?, channel()?, channel()?);
+        return parts.next().is_none().then_some(rgb);
+    }
     if let Some(rest) = spec.strip_prefix("rgb:") {
         let mut parts = rest.split('/');
         let mut channel = || scale(parts.next()?);
@@ -119,6 +160,10 @@ mod tests {
         assert_eq!(parse_color(b"#f80"), Some(Rgb::new(0xf0, 0x80, 0)));
         assert_eq!(parse_color(b"#ffff80000000"), Some(Rgb::new(255, 128, 0)));
         assert_eq!(parse_color(b"rgb:ff/80"), None);
+        assert_eq!(parse_color(b"rgbi:1/0.5/0"), Some(Rgb::new(255, 128, 0)));
+        assert_eq!(parse_color(b"rgbi:2/-1/1e-9"), Some(Rgb::new(255, 0, 0)));
+        assert_eq!(parse_color(b"rgbi:nan/0/0"), None);
+        assert_eq!(parse_color(b"#ff0000@0.5"), Some(Rgb::new(255, 0, 0)));
         assert_eq!(parse_color(b"red"), None);
         assert_eq!(parse_color(b"#12345"), None);
     }

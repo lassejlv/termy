@@ -5,6 +5,7 @@ mod base64;
 mod charset;
 mod clipboard;
 mod cluster;
+mod colors;
 mod control;
 mod csi;
 mod cursor;
@@ -200,6 +201,8 @@ pub struct Terminal {
     status: ProgramStatus,
     /// OSC 9;4.
     progress: Progress,
+    /// XTPUSHCOLORS / XTPOPCOLORS.
+    color_stack: colors::ColorStack,
     /// The scheme the embedder set; `None` derives it from the background.
     color_scheme: Option<ColorScheme>,
     /// OSC 22 stacks per screen, indexed by `alt_active`.
@@ -261,6 +264,7 @@ impl Terminal {
             progress: Progress::default(),
             pointer_shapes: Default::default(),
             color_scheme: None,
+            color_stack: Default::default(),
             damage: Damage::new(rows),
             display_offset: 0,
             double_rows: false,
