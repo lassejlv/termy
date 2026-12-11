@@ -1,5 +1,11 @@
 mod common;
 
+#[test]
+fn empty_repeat_work_and_quantifier_depth_are_bounded() {
+    assert!(Query::regex("(){1000}{1000}{1000}", Case::Sensitive).is_err());
+    assert!(Query::regex(&format!("x{}", "*".repeat(20000)), Case::Sensitive).is_err());
+}
+
 use common::*;
 use termy_engine::{Case, Direction, Match, Point, Query, Terminal, TerminalOptions};
 

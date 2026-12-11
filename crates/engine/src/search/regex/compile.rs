@@ -68,6 +68,7 @@ impl Program {
 
 pub(super) fn compile(node: &Node, len: usize) -> Result<Program, RegexError> {
     let mut c = Compiler {
+        work: MAX_INSTS * 8,
         insts: Vec::new(),
         len,
     };
@@ -93,6 +94,7 @@ pub(super) fn compile(node: &Node, len: usize) -> Result<Program, RegexError> {
 }
 
 struct Compiler {
+    work: usize,
     insts: Vec<Inst>,
     /// The pattern's length, where a size error points.
     len: usize,
@@ -115,6 +117,15 @@ impl Compiler {
     }
 
     fn node(&mut self, node: &Node) -> Result<(), RegexError> {
+        // Empty repetitions emit no instructions, and a class may clone many ranges.
+        let cost = match node {
+            Node::Class(c) => 1 + c.ranges.len() + c.perls.len(),
+            _ => 1,
+        };
+        self.work = self.work.checked_sub(cost).ok_or_else(|| RegexError {
+            pos: self.len,
+            msg: "pattern too large to compile".into(),
+        })?;
         match node {
             Node::Empty => {}
             Node::Char(c, false) => {

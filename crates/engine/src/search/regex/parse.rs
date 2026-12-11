@@ -11,7 +11,7 @@ use super::RegexError;
 /// Most repetitions a `{m,n}` asks for.
 const MAX_REPEAT: u32 = 1000;
 /// Deepest group nesting.
-const MAX_DEPTH: usize = 250;
+const MAX_DEPTH: usize = 96;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Node {
@@ -77,8 +77,12 @@ pub(super) fn parse(pattern: &str, fold: bool) -> Result<Parsed, RegexError> {
         pos: 0,
         fold,
         depth: 0,
+        repeats: 0,
         uppercase: false,
     };
+    if pattern.len() > 64 * 1024 {
+        return Err(p.error(0, "pattern too large"));
+    }
     let node = p.alternation()?;
     if p.pos < p.src.len() {
         // Only an unmatched ')' stops an alternation early.
@@ -96,6 +100,7 @@ struct Parser<'a> {
     /// The case-insensitive flag where the parser is.
     fold: bool,
     depth: usize,
+    repeats: usize,
     uppercase: bool,
 }
 
@@ -155,10 +160,13 @@ impl Parser<'_> {
             if c == '|' || c == ')' {
                 break;
             }
+            let previous = std::mem::take(&mut self.repeats);
             let Some(atom) = self.atom()? else {
+                self.repeats = previous;
                 continue;
             };
             items.push(self.quantifiers(atom)?);
+            self.repeats = self.repeats.max(previous);
         }
         Ok(match items.len() {
             0 => Node::Empty,
@@ -191,9 +199,12 @@ impl Parser<'_> {
     /// Whether a `{` at `start` (already consumed) opens a valid `{m}`, `{m,}` or `{m,n}`.
     fn repetition_ahead(&self, start: usize) -> bool {
         let rest = &self.src[start + 1..];
-        let Some(close) = rest.find('}') else {
+        let Some(close) = rest.find(|c: char| !c.is_ascii_digit() && c != ',') else {
             return false;
         };
+        if rest.as_bytes()[close] != b'}' {
+            return false;
+        }
         let body = &rest[..close];
         let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
         match body.split_once(',') {
@@ -218,6 +229,10 @@ impl Parser<'_> {
                 (min, max)
             };
             let greedy = !self.eat('?');
+            self.repeats += 1;
+            if self.repeats > MAX_DEPTH {
+                return Err(self.error(at, "repetitions nested too deep"));
+            }
             atom = Node::Repeat {
                 node: Box::new(atom),
                 min,
