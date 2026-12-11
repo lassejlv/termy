@@ -42,6 +42,7 @@ Everything public is re-exported from `lib.rs`. Unix (Linux, macOS) first; Windo
 pub trait Perform {
     fn print(&mut self, c: char);
     fn print_ascii(&mut self, bytes: &[u8]) { for &b in bytes { self.print(b as char) } } // fast path, printable 0x20..=0x7e run
+    fn print_chars(&mut self, chars: &[char]) { for &c in chars { self.print(c) } }        // fast path, decoded run of UTF-8 text
     fn execute(&mut self, byte: u8);                                   // C0 controls
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: u8); // intermediates include a private marker (?, >, <, =)
     fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8);
@@ -58,7 +59,7 @@ impl Parser {
 pub struct Params { .. }               // groups of param + colon sub-params: iter() -> &[u16], get(i), len()
 ```
 
-The ground state scans for the next byte that is not printable ASCII eight bytes at a time and hands the whole run to `print_ascii`. Sequences split across `advance` calls behave identically to unsplit input (tested at every split point). Params support colon sub-parameters (SGR 38:2::r:g:b, 4:3 curly underline). UTF-8 environment: 8-bit C1 controls are not recognized; malformed UTF-8 prints U+FFFD per maximal subpart.
+The ground state scans for the next byte that is not printable ASCII 16 bytes at a time (SSE2 on x86_64, SWAR elsewhere) and hands the whole run to `print_ascii`; runs of valid UTF-8 text are decoded in one pass and handed to `print_chars`; complete CSI sequences are parsed without leaving the ground loop. Sequences split across `advance` calls behave identically to unsplit input (tested at every split point, and whole vs. byte-at-a-time feeds are compared cell by cell). Params support colon sub-parameters (SGR 38:2::r:g:b, 4:3 curly underline). UTF-8 environment: 8-bit C1 controls are not recognized; malformed UTF-8 prints U+FFFD per maximal subpart.
 
 ### cell, style
 
@@ -131,6 +132,8 @@ pub fn encode_clipboard_reply(selection: u8, data: &[u8], out: &mut Vec<u8>); //
 Damage marks viewport rows touched by output; the renderer also redraws the rows its previous cursor and the current cursor are on.
 
 Coverage target: everything `vttest` main menus 1–2, 5–8 exercise; xterm SGR incl. 256/truecolor and colon forms; DECSTBM/DECSLRM; insert/delete line/char; erase variants; tab stops; DECSC/DECRC; alt screen 47/1047/1049; origin mode; autowrap with pending-wrap; charsets (DEC special graphics); bracketed paste 2004; mouse modes 1000/1002/1003/1006; focus 1004; synchronized output 2026; cursor style DECSCUSR; OSC 0/2 title, 4/10/11/12/104 colors, 7 cwd, 8 hyperlinks, 52 clipboard; DA1/DA2/DSR/DECRQM replies; kitty keyboard protocol flags (CSI > u, < u, = u, ? u).
+
+As built: vttest menus 1, 2, 6, 7, 8 (and 3 for the VT100 sets) match their reference screens when driven through `Pty` + `Terminal` at 80x24, except where a screen needs 132 columns: DECCOLM clears the screen, resets margins and homes the cursor like a VT100 but leaves the width to the window. Also implemented: DECSCA/DECSED/DECSEL, REP, DECALN, VT52 mode, G0-G3 with SS2/SS3/LS2/LS3, DECRQSS (m, r, s, SP q, " q), XTVERSION, DA3, DECREQTPARM, XTWINOPS 18/22/23, OSC 52 read requests as events. Grapheme clusters are always on (DECRQM 2027 reports permanently set). Deliberately absent: 8-bit C1 controls, GR (8-bit) charsets, double-width/height lines, sixel/kitty graphics, rectangle operations (DECFRA/DECCRA/DECERA).
 
 ### input
 
