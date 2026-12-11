@@ -413,12 +413,13 @@ fn the_splits_scene_shows_both_panes() {
 /// Runs `cat` as its own job in the focused pane and returns once it is the foreground
 /// process: the line written comes back twice, the tty's echo and then cat's copy.
 fn run_cat(rt: &mut Runtime<Term>) {
-    run_job(rt, "set -m; cat", |text| text.matches("go").count() >= 2);
+    run_job(rt, "set -m; cat", b"go\n", |text| {
+        text.matches("go").count() >= 2
+    });
 }
 
-/// Runs `script` under `/bin/sh` in the focused pane, writes `go` and a newline to it, and
-/// returns once the screen's text passes `ready`.
-fn run_job(rt: &mut Runtime<Term>, script: &str, ready: impl Fn(&str) -> bool) {
+/// Runs `script` under `/bin/sh` in the focused pane and waits for the expected output.
+fn run_job(rt: &mut Runtime<Term>, script: &str, input: &[u8], ready: impl Fn(&str) -> bool) {
     let config = Config::default();
     let pty = PtyOptions {
         program: Some("/bin/sh".to_owned()),
@@ -437,7 +438,9 @@ fn run_job(rt: &mut Runtime<Term>, script: &str, ready: impl Fn(&str) -> bool) {
         let _ = woke.send(());
     })
     .expect("spawn sh");
-    session.write(b"go\n");
+    if !input.is_empty() {
+        session.write(input);
+    }
     rt.state.pane_mut().backend = Backend::Live(session);
     let shown = |rt: &mut Runtime<Term>| {
         let text = rt.state.pane_mut().backend.with_terminal(|t| t.text());
@@ -468,7 +471,8 @@ fn a_shell_at_its_marked_prompt_closes_without_asking_however_deep() {
     let mut rt = runtime("");
     let marks = r"$(printf '\033]133;D\033\\\033]133;A\033\\')";
     let script = format!(r#"set -m; PS1="{marks}inner$ " sh -i"#);
-    run_job(&mut rt, &script, |text| text.contains("inner$"));
+    // Leave the shell idle: cat's echo probe would launch a program named `go`.
+    run_job(&mut rt, &script, b"", |text| text.contains("inner$"));
     // macOS reports the executable behind sh (normally bash) as the process name.
     let shell = running_once(&mut rt, Option::is_some);
     assert!(
