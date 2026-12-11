@@ -104,6 +104,31 @@ impl Terminal {
         self.haystack().find_all(query)
     }
 
+    /// One-based rank from newest (zero if no longer present), and total
+    /// capped at `limit`, without allocating a list of scrollback matches.
+    pub fn search_rank(&self, query: &Query, current: Match, limit: usize) -> (usize, usize) {
+        self.haystack().rank(query, current, limit)
+    }
+
+    /// Up to `limit` matches intersecting the viewport, oldest first.
+    pub fn search_visible(&self, query: &Query, limit: usize, out: &mut Vec<Match>) {
+        out.clear();
+        if limit == 0 {
+            return;
+        }
+        let top = self.viewport_line(0);
+        let index = self.history_len() - self.display_offset;
+        let end = index + self.rows() as usize;
+        let haystack = self.haystack();
+        let first = haystack.first_candidate(query, index);
+        haystack.visit(query, first..end, |m| {
+            if m.end.line >= top {
+                out.push(m);
+            }
+            out.len() < limit
+        });
+    }
+
     /// Packs up to `max_lines` lines of old scrollback into their compact form (a byte or two
     /// a character), and drops the cells unpacked for reading since the last call. Run it off
     /// the feed path, while output is quiet, until it returns `false` (no work left). A

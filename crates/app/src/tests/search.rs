@@ -14,6 +14,22 @@ fn search_state(rt: &Runtime<Term>) -> (String, (usize, usize), Option<u16>) {
 }
 
 #[test]
+fn output_updates_search_even_when_the_viewport_stays_put() {
+    let mut rt = runtime("");
+    open_search(&mut rt);
+    press(&mut rt, text("x"), Mods::default());
+    assert_eq!(search_state(&rt).1, (0, 0));
+    feed(&mut rt, "x");
+    assert_eq!(search_state(&rt), ("x".into(), (1, 1), Some(0)));
+    feed(&mut rt, "xx");
+    assert_eq!(search_state(&rt).1, (3, 3));
+    feed(&mut rt, "\ry");
+    assert_eq!(search_state(&rt), ("x".into(), (1, 2), Some(2)));
+    feed(&mut rt, "\r\x1b[2K");
+    assert_eq!(search_state(&rt), ("x".into(), (0, 0), None));
+}
+
+#[test]
 fn typing_searches_history_and_enter_walks_older_matches() {
     let log: String = (0..200).map(|i| format!("step {i} done\r\n")).collect();
     let mut rt = runtime(&log);

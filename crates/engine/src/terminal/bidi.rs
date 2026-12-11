@@ -340,6 +340,9 @@ impl Terminal {
     fn scan(&self, first: usize, last: usize) -> Scan {
         let mut key = 0xcbf2_9ce4_8422_2325u64;
         let mut mix = |v: u64| key = (key ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+        // The text may survive a resize unchanged, but erased cells and
+        // right alignment still depend on the full width.
+        mix(u64::from(self.cols()));
         let mut first_rtl = None;
         let mut any_rtl = false;
         for i in first..=last {

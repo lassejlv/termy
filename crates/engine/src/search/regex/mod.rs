@@ -241,6 +241,7 @@ mod tests {
                 for fold in [false, true] {
                     let fast = Query {
                         chars: Vec::new(),
+                        prefix: Vec::new(),
                         fold: false,
                         ascii: None,
                         regex: Some(Box::new(Regex::new(pattern, Some(fold)).unwrap())),

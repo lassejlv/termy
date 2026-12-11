@@ -59,6 +59,8 @@ pub enum Direction {
 pub struct Query {
     /// The text as code points, folded when `fold`.
     chars: Vec<char>,
+    /// KMP fallback lengths for overlapping literal matches.
+    prefix: Vec<usize>,
     fold: bool,
     /// The text as bytes when it is all printable ASCII (folded when `fold`).
     ascii: Option<Vec<u8>>,
@@ -83,9 +85,10 @@ impl Query {
             .collect();
         let ascii = chars
             .iter()
-            .all(|c| (' '..='~').contains(c))
+            .all(|c| (' '..='~').contains(c) && !(fold && *c == 'k'))
             .then(|| chars.iter().map(|&c| c as u8).collect());
         Some(Query {
+            prefix: prefixes(&chars),
             chars,
             fold,
             ascii,
@@ -104,11 +107,10 @@ impl Query {
         };
         let regex = Regex::new(pattern, fold)?;
         // Plain text that can't overlap itself has the same matches as a literal search,
-        // which is faster (except that its ASCII scan doesn't fold the Kelvin sign to `k`).
+        // which is faster.
         if let Some((text, fold)) = &regex.literal {
             let chars: Vec<char> = text.chars().collect();
-            let k = chars.len();
-            if !(1..k).any(|i| chars[i..] == chars[..k - i]) && !(*fold && chars.contains(&'k')) {
+            if prefixes(&chars).last() == Some(&0) {
                 let case = if *fold {
                     Case::Insensitive
                 } else {
@@ -119,11 +121,25 @@ impl Query {
         }
         Ok(Query {
             chars: Vec::new(),
+            prefix: Vec::new(),
             fold: false,
             ascii: None,
             regex: Some(Box::new(regex)),
         })
     }
+}
+
+fn prefixes(chars: &[char]) -> Vec<usize> {
+    let mut prefix = vec![0; chars.len()];
+    let mut n = 0;
+    for i in 1..chars.len() {
+        while n > 0 && chars[i] != chars[n] {
+            n = prefix[n - 1];
+        }
+        n += usize::from(chars[i] == chars[n]);
+        prefix[i] = n;
+    }
+    prefix
 }
 
 /// `c` lowercased when that is one code point.
@@ -149,9 +165,8 @@ impl<'a> Haystack<'a> {
     /// The first match after `from` (`Forward`) or the last one before it
     /// (`Backward`); without `from`, from the first or last line.
     ///
-    /// Rows are visited one at a time, by the row a match starts on, so a call
-    /// costs the rows between `from` and the match, however long the logical
-    /// line around them is.
+    /// Literal searches stop at the first qualifying match going forward;
+    /// backwards they scan bounded groups of rows, newest group first.
     pub fn find(&self, query: &Query, from: Option<Point>, direction: Direction) -> Option<Match> {
         if let Some(regex) = &query.regex {
             return self.find_regex(regex, from, direction);
@@ -167,27 +182,32 @@ impl<'a> Haystack<'a> {
             None if direction == Direction::Forward => 0,
             None => total - 1,
         };
-        let mut index = start_index;
-        let mut found = Vec::new();
-        loop {
-            found.clear();
-            self.matches_in(index..index + 1, query, &mut found);
-            let pick = match direction {
-                Direction::Forward => found.iter().find(|m| from.is_none_or(|p| m.start > p)),
-                Direction::Backward => found
-                    .iter()
-                    .rev()
-                    .find(|m| from.is_none_or(|p| m.start < p)),
-            };
-            if let Some(&m) = pick {
-                return Some(m);
+        let mut pick = None;
+        if direction == Direction::Forward {
+            self.literal_matches(start_index..total, query, |m| {
+                if from.is_none_or(|p| m.start > p) {
+                    pick = Some(m);
+                    return false;
+                }
+                true
+            });
+        } else {
+            let mut end = start_index + 1;
+            let mut chunk = 1;
+            while end > 0 && pick.is_none() {
+                let first = end.saturating_sub(chunk);
+                self.literal_matches(first..end, query, |m| {
+                    if from.is_some_and(|p| m.start >= p) {
+                        return false;
+                    }
+                    pick = Some(m);
+                    true
+                });
+                end = first;
+                chunk = chunk.saturating_mul(2);
             }
-            index = match direction {
-                Direction::Forward if index + 1 < total => index + 1,
-                Direction::Backward if index > 0 => index - 1,
-                _ => return None,
-            };
         }
+        pick
     }
 
     /// The first regex match after `from` or the last one before it: the logical line
@@ -240,41 +260,98 @@ impl<'a> Haystack<'a> {
     /// Every match, oldest first.
     pub fn find_all(&self, query: &Query) -> Vec<Match> {
         let mut found = Vec::new();
+        self.visit(query, 0..self.grid.total_lines(), |m| {
+            found.push(m);
+            true
+        });
+        found
+    }
+
+    /// Count newest first, until the display limit and the current match have
+    /// both been reached. The ordinal is exact even beyond the display limit.
+    pub fn rank(&self, query: &Query, current: Match, limit: usize) -> (usize, usize) {
+        let mut count = 0;
+        let mut newer = 0;
+        let mut found = false;
+        let mut end = self.grid.total_lines();
+        let mut chunk = 128;
+        let mut vm = query.regex.as_ref().map(|r| Vm::new(&r.program));
+        while end != 0 && (!found || count < limit) {
+            let mut record = |m: Match| {
+                count += 1;
+                newer += usize::from(m.start > current.start);
+                found |= m == current;
+                true
+            };
+            if let Some(vm) = &mut vm {
+                let line = self.line_around(end - 1);
+                if !self.regex_line(vm, line, &mut record) {
+                    break;
+                }
+                end = line.0;
+            } else {
+                let start = end.saturating_sub(chunk);
+                self.literal_matches(start..end, query, record);
+                end = start;
+                chunk = chunk.saturating_mul(2);
+            }
+        }
+        (if found { newer + 1 } else { 0 }, count.min(limit))
+    }
+
+    /// Include enough preceding text for matches which wrap into the viewport.
+    /// A literal needs at most k-1 non-spacer cells, a regex the whole line.
+    pub fn first_candidate(&self, query: &Query, mut top: usize) -> usize {
+        let mut remaining = query.chars.len().saturating_sub(1);
+        while top > 0
+            && (query.regex.is_some() || remaining > 0)
+            && self.grid.meta(top - 1).wrapped()
+        {
+            top -= 1;
+            if query.regex.is_none() {
+                let row = self.grid.line(top);
+                for col in (0..row.cols()).rev() {
+                    if !row
+                        .cell(col)
+                        .flags()
+                        .intersects(CellFlags::WIDE_SPACER.union(CellFlags::WRAP_SPACER))
+                    {
+                        remaining -= 1;
+                        if remaining == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        top
+    }
+
+    /// Visit matches starting on these rows. For regexes, start at a logical
+    /// line boundary and share one VM work budget across all rows.
+    pub fn visit(&self, query: &Query, rows: Range<usize>, mut keep: impl FnMut(Match) -> bool) {
         let total = self.grid.total_lines();
         if let Some(regex) = &query.regex {
             let mut vm = Vm::new(&regex.program);
-            let mut first = 0;
-            while first < total {
+            let mut first = rows.start;
+            while first < rows.end {
                 let mut last = first;
                 while last + 1 < total && self.grid.meta(last).wrapped() {
                     last += 1;
                 }
-                let line = (first, last);
-                if !self.regex_line(&mut vm, line, |m| {
-                    found.push(m);
-                    true
-                }) {
+                let mut more = true;
+                if !self.regex_line(&mut vm, (first, last), |m| {
+                    more = m.start.line < self.grid.first_line() + rows.end as u64 && keep(m);
+                    more
+                }) || !more
+                {
                     break;
                 }
-                first = line.1 + 1;
+                first = last + 1;
             }
-            return found;
+        } else {
+            self.literal_matches(rows, query, keep);
         }
-        if let Some(needle) = &query.ascii {
-            // Row by row in one pass: matches cross into the rows a row wraps into.
-            self.ascii_matches(0..total, needle, query.fold, &mut found);
-            return found;
-        }
-        let mut first = 0;
-        while first < total {
-            let mut last = first;
-            while last + 1 < total && self.grid.meta(last).wrapped() {
-                last += 1;
-            }
-            self.matches_in(first..last + 1, query, &mut found);
-            first = last + 1;
-        }
-        found
     }
 
     /// Row `index` and how many of its cells hold text: all of them when its
@@ -301,23 +378,35 @@ impl<'a> Haystack<'a> {
         }
     }
 
-    /// Appends the matches that start on rows `rows` (consecutive rows of one
-    /// logical line), in order; a match may run on into the rows after them.
-    fn matches_in(&self, rows: Range<usize>, query: &Query, out: &mut Vec<Match>) {
-        match &query.ascii {
-            Some(needle) => self.ascii_matches(rows, needle, query.fold, out),
-            None => self.text_matches(rows, query, out),
+    fn literal_matches(&self, rows: Range<usize>, query: &Query, keep: impl FnMut(Match) -> bool) {
+        match query.ascii.as_deref() {
+            Some(needle) if needle.len() <= 16 => {
+                self.ascii_matches(rows, needle, query.fold, keep)
+            }
+            _ => self.text_matches(rows, query, keep),
         }
     }
 
     /// Printable ASCII text, matched cell by cell straight from the grid.
-    fn ascii_matches(&self, rows: Range<usize>, needle: &[u8], fold: bool, out: &mut Vec<Match>) {
+    fn ascii_matches(
+        &self,
+        rows: Range<usize>,
+        needle: &[u8],
+        fold: bool,
+        mut keep: impl FnMut(Match) -> bool,
+    ) {
         let first = Candidate::new(needle[0], fold);
+        let mut scratch = Vec::new();
         for index in rows {
-            let (row, n) = self.row_cells(index);
+            let row = self.grid.line_in(index, &mut scratch);
+            let n = if self.continues(index, row) {
+                row.cols() as usize
+            } else {
+                row.cells().len()
+            };
             let cells = &row.cells()[..n.min(row.cells().len())];
             #[cfg(target_arch = "x86_64")]
-            if index + 4 < self.grid.total_lines() {
+            if index >= self.grid.cold_lines() && index + 4 < self.grid.total_lines() {
                 let ahead = self.grid.line(index + 4).cells();
                 for chunk in ahead.chunks(8) {
                     // SAFETY: a prefetch is only a hint.
@@ -343,11 +432,12 @@ impl<'a> Haystack<'a> {
                     for (x, &cell) in cells.iter().enumerate().take(block).skip(start) {
                         if first.matches(cell)
                             && let Some(end) = self.ascii_rest((index, row, n), x, needle, fold)
-                        {
-                            out.push(Match {
+                            && !keep(Match {
                                 start: self.point(index, x),
                                 end: self.point(end.0, end.1),
-                            });
+                            })
+                        {
+                            return;
                         }
                     }
                 }
@@ -355,11 +445,13 @@ impl<'a> Haystack<'a> {
             }
             if needle[0] == b' ' {
                 for x in cells.len()..cells.len() + blank_tail {
-                    if let Some(end) = self.ascii_rest((index, row, n), x, needle, fold) {
-                        out.push(Match {
+                    if let Some(end) = self.ascii_rest((index, row, n), x, needle, fold)
+                        && !keep(Match {
                             start: self.point(index, x),
                             end: self.point(end.0, end.1),
-                        });
+                        })
+                    {
+                        return;
                     }
                 }
             }
@@ -407,17 +499,26 @@ impl<'a> Haystack<'a> {
         Some((index, x))
     }
 
-    /// Any text: the cells of `rows` unrolled into code points, then as much of
-    /// the rows after them as a match starting on them can reach.
-    fn text_matches(&self, rows: Range<usize>, query: &Query, out: &mut Vec<Match>) {
+    /// Stream code points through the prefix automaton, retaining only the
+    /// last needle's worth of cell boundaries, even across many soft wraps.
+    fn text_matches(&self, rows: Range<usize>, query: &Query, mut keep: impl FnMut(Match) -> bool) {
         let k = query.chars.len();
-        // (code point, row index, column, first code point of its cell)
-        let mut text: Vec<(char, usize, usize, bool)> = Vec::new();
-        // Code points on `rows`, where a match may start.
-        let mut starts = 0;
-        let mut index = rows.start;
-        loop {
-            let (row, n) = self.row_cells(index);
+        let mut starts = vec![None; k];
+        let mut matched = 0;
+        let mut next = 0;
+        let mut tail = k - 1;
+        let mut scratch = Vec::new();
+        for index in rows.start..self.grid.total_lines() {
+            if index >= rows.end && matched == 0 {
+                break;
+            }
+            let row = self.grid.line_in(index, &mut scratch);
+            let wraps = self.continues(index, row);
+            let n = if wraps {
+                row.cols() as usize
+            } else {
+                row.cells().len()
+            };
             for x in 0..n {
                 let cell = row.cell(x as u16);
                 if cell
@@ -426,40 +527,44 @@ impl<'a> Haystack<'a> {
                 {
                     continue;
                 }
-                let mut first = true;
-                let mut push = |c: char| {
+                let point = self.point(index, x);
+                let mut push = |c: char, first: bool, last: bool| {
+                    if index >= rows.end {
+                        if tail == 0 {
+                            return false;
+                        }
+                        tail -= 1;
+                    }
                     let c = if query.fold { fold_char(c) } else { c };
-                    text.push((c, index, x, first));
-                    first = false;
+                    starts[next] = (first && index < rows.end).then_some(point);
+                    next += 1;
+                    if next == k {
+                        next = 0;
+                    }
+                    while matched > 0 && c != query.chars[matched] {
+                        matched = query.prefix[matched - 1];
+                    }
+                    matched += usize::from(c == query.chars[matched]);
+                    if matched == k {
+                        matched = query.prefix[k - 1];
+                        if last && let Some(start) = starts[next] {
+                            return keep(Match { start, end: point });
+                        }
+                    }
+                    true
                 };
-                match self.cluster(cell) {
-                    Some(cluster) => cluster.chars().for_each(&mut push),
-                    None => push(cell.char().unwrap_or(' ')),
+                if let Some(cluster) = self.cluster(cell) {
+                    for (i, c) in cluster.char_indices() {
+                        if !push(c, i == 0, i + c.len_utf8() == cluster.len()) {
+                            return;
+                        }
+                    }
+                } else if !push(cell.char().unwrap_or(' '), true, true) {
+                    return;
                 }
             }
-            if index < rows.end {
-                starts = text.len();
-            }
-            // The last possible start needs `k` code points and the one after them,
-            // which tells whether its last cell ends there.
-            let enough = index + 1 >= rows.end && text.len() >= starts + k;
-            if enough || !self.continues(index, row) {
-                break;
-            }
-            index += 1;
-        }
-        for start in 0..starts.min(text.len().saturating_sub(k - 1)) {
-            let window = &text[start..start + k];
-            let ends_cell = text.get(start + k).is_none_or(|next| next.3);
-            if window[0].3
-                && ends_cell
-                && window.iter().map(|u| u.0).eq(query.chars.iter().copied())
-            {
-                let last = window[k - 1];
-                out.push(Match {
-                    start: self.point(window[0].1, window[0].2),
-                    end: self.point(last.1, last.2),
-                });
+            if !wraps {
+                matched = 0;
             }
         }
     }

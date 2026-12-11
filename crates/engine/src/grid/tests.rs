@@ -7,6 +7,32 @@ use crate::{Terminal, TerminalOptions};
 
 struct Rng(u64);
 
+#[test]
+fn narrow_reflow_retains_the_cursor_window_and_maps_discarded_anchors() {
+    use super::{Grid, ShellMarks};
+    use crate::{Cell, CellFlags, StyleId};
+    let mut grid = Grid::new(12, 3, 2);
+    for (y, text) in ["abcdefghijkl", "ABCDEFGHIJKL", "mnopqrstuvwx"]
+        .iter()
+        .enumerate()
+    {
+        let mut row = grid.row_mut(y as u16);
+        for (cell, ch) in row.cells_mut(12).iter_mut().zip(text.chars()) {
+            *cell = Cell::new(ch as u32, StyleId(0), CellFlags::EMPTY);
+        }
+    }
+    grid.row_mut(1).add_marks(ShellMarks::PROMPT, None);
+    let mut cursor = (4, 1);
+    let mut anchors = [(0, 11), (1, 5), (2, 0)];
+    grid.resize(2, 3, &mut cursor, true, &mut anchors);
+    assert_eq!(grid.history_len(), 2);
+    assert_eq!(cursor, (0, 0));
+    assert_eq!(grid.row(0).cell(0).char(), Some('E'));
+    assert_eq!(grid.row(2).cell(1).char(), Some('J'));
+    assert!(grid.line(0).marks().contains(ShellMarks::PROMPT));
+    assert_eq!(anchors, [(-1, 1), (2, 1), (6, 0)]);
+}
+
 impl Rng {
     fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;

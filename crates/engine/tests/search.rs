@@ -211,6 +211,42 @@ fn stepped(t: &Terminal, q: &Query, direction: Direction) -> Vec<Match> {
 }
 
 #[test]
+fn capped_rank_and_visible_search_preserve_wrapped_matches() {
+    let mut t = run(4, 2, &"abcd".repeat(90));
+    while t.compact(100) {}
+    for q in [
+        query("abcdabcdabcdabcdabcd", Case::Sensitive),
+        Query::regex("a.{18}d", Case::Sensitive).unwrap(),
+    ] {
+        let all = t.search_all(&q);
+        assert!(all.len() > 10);
+        assert_eq!(t.search_rank(&q, all[1], 3), (all.len() - 1, 3));
+        assert_eq!(t.search_rank(&q, *all.last().unwrap(), 3), (1, 3));
+        for offset in [0, 7, 45, 80] {
+            t.scroll_display(offset - t.display_offset() as isize);
+            let mut visible = Vec::new();
+            let top = t.viewport_line(0);
+            let expected: Vec<_> = all
+                .iter()
+                .copied()
+                .filter(|m| m.end.line >= top && m.start.line < top + 2)
+                .take(2)
+                .collect();
+            t.search_visible(&q, 2, &mut visible);
+            assert_eq!(visible, expected);
+            t.search_visible(&q, 0, &mut visible);
+            assert!(visible.is_empty());
+        }
+    }
+}
+
+#[test]
+fn folded_literals_include_the_kelvin_sign() {
+    let t = run(10, 2, "kKK");
+    assert_eq!(t.search_all(&query("k", Case::Insensitive)).len(), 3);
+}
+
+#[test]
 fn stepping_through_a_long_wrapped_line_agrees_with_search_all() {
     let mut t = Terminal::new(TerminalOptions {
         cols: 7,

@@ -416,11 +416,11 @@ impl Terminal {
 
     /// Resizes the screen. The primary screen reflows soft-wrapped lines.
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        self.invalidate_content();
         let (cols, rows) = (cols.clamp(1, Self::MAX_SIZE), rows.clamp(1, Self::MAX_SIZE));
         if cols == self.cols() && rows == self.rows() {
             return;
         }
+        self.invalidate_content();
         if cols != self.cols() {
             self.selection.clear();
         }
@@ -604,6 +604,7 @@ impl Terminal {
             &mut self.grid
         };
         if primary.set_max_history(lines) && !self.alt_active {
+            self.invalidate_content();
             self.display_offset = self.display_offset.min(self.grid.history_len());
             self.damage.mark_all();
         }

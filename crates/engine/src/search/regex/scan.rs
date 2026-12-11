@@ -398,12 +398,12 @@ impl<'h> Haystack<'h> {
     /// The rows of the logical line around row `index`: its first and last.
     pub(in crate::search) fn line_around(&self, index: usize) -> (usize, usize) {
         let mut first = index;
-        while first > 0 && self.grid.line(first - 1).wrapped() {
+        while first > 0 && self.grid.meta(first - 1).wrapped() {
             first -= 1;
         }
         let total = self.grid.total_lines();
         let mut last = index;
-        while last + 1 < total && self.grid.line(last).wrapped() {
+        while last + 1 < total && self.grid.meta(last).wrapped() {
             last += 1;
         }
         (first, last)

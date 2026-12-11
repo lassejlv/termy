@@ -68,6 +68,19 @@ fn autodetection_follows_the_first_strong_character() {
 }
 
 #[test]
+fn cached_paragraphs_follow_width_and_edits_on_other_rows() {
+    let mut t = run(6, 1, "\x1b[2 kab");
+    assert_eq!(t.visual_row(0).unwrap().visual(0), 4);
+    t.resize(10, 1);
+    assert_eq!(t.visual_row(0).unwrap().visual(0), 8);
+
+    let mut t = run(4, 2, "\x1b[?2501habcd12");
+    assert!(t.visual_row(1).is_none());
+    t.feed("\x1b[Hא".as_bytes());
+    assert!(t.visual_row(1).unwrap().is_rtl_paragraph());
+}
+
+#[test]
 fn a_soft_wrapped_paragraph_is_laid_out_whole() {
     // Six Hebrew letters on four columns: rows "אבגד" and "הו". In a left-to-right
     // paragraph each row shows its own part reversed.

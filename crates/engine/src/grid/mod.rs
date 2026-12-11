@@ -365,7 +365,7 @@ impl Grid {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, target_arch = "x86_64"))]
     pub fn cold_lines(&self) -> usize {
         self.cold.len()
     }

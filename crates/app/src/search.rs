@@ -5,7 +5,7 @@
 //! wrapping around; Escape closes the bar.
 
 use rune::{Key, KeyEvent, TextEdit, Tx};
-use termy_engine::{Case, Direction, Match, Point, Query, RegexError, Rgb, Terminal};
+use termy_engine::{Case, Direction, Match, Query, RegexError, Rgb, Terminal};
 
 use crate::app::{Term, View};
 
@@ -21,6 +21,8 @@ pub struct Search {
     /// The text last searched for.
     pub text: String,
     query: Option<Query>,
+    generation: u64,
+    visible_top: Option<u64>,
     pub current: Option<Match>,
     /// The current match's place counting from the newest, and how many there are (at most
     /// [`COUNT_CAP`]).
@@ -53,10 +55,10 @@ impl Found<'_> {
     pub fn hits(&self, line: u64, cols: u16, out: &mut Vec<(u16, u16, bool)>) {
         out.clear();
         let last = cols.saturating_sub(1);
-        for m in self
-            .matches
+        let start = self.matches.partition_point(|m| m.end.line < line);
+        for m in self.matches[start..]
             .iter()
-            .filter(|m| (m.start.line..=m.end.line).contains(&line))
+            .take_while(|m| m.start.line <= line)
         {
             let a = if m.start.line == line { m.start.col } else { 0 };
             let b = if m.end.line == line {
@@ -94,46 +96,60 @@ impl Search {
 
     /// Moves to the next match in `direction`, wrapping around at the end of the scrollback.
     fn step(&mut self, direction: Direction, t: &Terminal) {
+        self.refresh_count(t);
         let Some(q) = &self.query else { return };
         let from = self.current.map(|m| m.start);
-        self.current = t
-            .search(q, from, direction)
-            .or_else(|| t.search(q, None, direction));
-        self.recount(t);
+        if let Some(next) = t.search(q, from, direction) {
+            self.current = Some(next);
+            match direction {
+                Direction::Backward => self.count.0 += 1,
+                Direction::Forward if self.count.0 > 1 => self.count.0 -= 1,
+                _ => self.recount(t),
+            }
+        } else {
+            self.current = t.search(q, None, direction);
+            if direction == Direction::Backward && self.current.is_some() {
+                self.count.0 = 1;
+            } else {
+                self.recount(t);
+            }
+        }
     }
 
-    /// The current match's place counting from the newest, and how many there are: one pass
-    /// over everything (a regular expression's matches depend on where the last one ended).
+    fn refresh_count(&mut self, t: &Terminal) {
+        if self.generation == t.content_generation() {
+            return;
+        }
+        self.recount(t);
+        if self.count.0 == 0
+            && let Some(q) = &self.query
+        {
+            self.current = t.search(q, None, Direction::Backward);
+            self.recount(t);
+        }
+    }
+
     fn recount(&mut self, t: &Terminal) {
+        self.generation = t.content_generation();
+        self.visible_top = None;
         let (Some(q), Some(current)) = (&self.query, self.current) else {
             self.count = (0, 0);
             return;
         };
-        let all = t.search_all(q);
-        let newer = all.iter().filter(|m| m.start > current.start).count();
-        self.count = (newer + 1, all.len().min(COUNT_CAP));
+        self.count = t.search_rank(q, current, COUNT_CAP);
     }
 
     /// Finds the matches on screen.
     pub fn find_visible(&mut self, t: &Terminal) {
-        self.visible.clear();
-        let Some(q) = &self.query else { return };
+        self.refresh_count(t);
         let top = t.viewport_line(0);
-        let bottom = top + u64::from(t.rows());
-        // From the line above, for a match that wraps onto the screen.
-        let mut from = top.checked_sub(1).map(|line| Point { line, col: 0 });
-        while self.visible.len() < VISIBLE_CAP {
-            let found = match from {
-                Some(p) => t.search(q, Some(p), Direction::Forward),
-                None => t.search(q, None, Direction::Forward),
-            };
-            let Some(m) = found.filter(|m| m.start.line < bottom) else {
-                break;
-            };
-            if m.end.line >= top {
-                self.visible.push(m);
-            }
-            from = Some(m.start);
+        if self.visible_top == Some(top) {
+            return;
+        }
+        self.visible_top = Some(top);
+        self.visible.clear();
+        if let Some(q) = &self.query {
+            t.search_visible(q, VISIBLE_CAP, &mut self.visible);
         }
     }
 }
