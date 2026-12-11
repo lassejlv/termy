@@ -171,6 +171,26 @@ fn search() {
         });
         report(&format!("{name} ({count})"), bytes, time);
     }
+    println!("regex, the same lines:");
+    for (name, pattern, case) in [
+        ("literal, absent", "zebra!", Case::Sensitive),
+        ("prefix, absent", r"zebra\d+", Case::Sensitive),
+        ("prefix, any case", r"zebra\d+", Case::Insensitive),
+        ("prefix, common", r"cursor\s+\w+", Case::Sensitive),
+        ("word boundary", r"\bcursor\b", Case::Sensitive),
+        ("no prefix, absent", r"\d{4}-\d\d", Case::Sensitive),
+        ("no prefix, class", r"[A-Z]{3,}", Case::Sensitive),
+        ("alternation", r"error|warn(ing)?", Case::Smart),
+    ] {
+        let query = Query::regex(pattern, case).unwrap();
+        let mut count = 0;
+        let time = best(|| {
+            let start = Instant::now();
+            count = t.search_all(&query).len();
+            start.elapsed()
+        });
+        report(&format!("{name} ({count})"), bytes, time);
+    }
 }
 
 /// Link detection on a 120x40 screen: realistic compiler and log output, and the worst case

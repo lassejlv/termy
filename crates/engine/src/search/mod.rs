@@ -1,4 +1,4 @@
-//! Literal search over scrollback and screen.
+//! Search over scrollback and screen, for literal text or a regular expression ([`regex`]).
 //!
 //! Lines are searched as text: a cell contributes its character or grapheme
 //! cluster, a blank cell within a row's written part a space, and wide and
@@ -10,10 +10,16 @@
 //! Positions are absolute line numbers that stay valid while output scrolls
 //! lines into and out of scrollback; a width change renumbers lines.
 
+mod regex;
+
 use crate::cell::{Cell, CellFlags};
 use crate::grid::{Grid, RowView};
 use crate::intern::Interner;
 use std::ops::Range;
+
+use regex::Regex;
+pub use regex::RegexError;
+use regex::vm::Vm;
 
 /// A cell position: `line` counts every line the screen has had, scrollback
 /// included (see [`crate::Terminal::lines`]); `col` is a column.
@@ -48,7 +54,7 @@ pub enum Direction {
     Backward,
 }
 
-/// A prepared search for one piece of text.
+/// A prepared search: a piece of text, or a regular expression.
 #[derive(Clone, Debug)]
 pub struct Query {
     /// The text as code points, folded when `fold`.
@@ -56,6 +62,8 @@ pub struct Query {
     fold: bool,
     /// The text as bytes when it is all printable ASCII (folded when `fold`).
     ascii: Option<Vec<u8>>,
+    /// A regular expression instead of text.
+    regex: Option<Box<Regex>>,
 }
 
 impl Query {
@@ -77,7 +85,44 @@ impl Query {
             .iter()
             .all(|c| (' '..='~').contains(c))
             .then(|| chars.iter().map(|&c| c as u8).collect());
-        Some(Query { chars, fold, ascii })
+        Some(Query {
+            chars,
+            fold,
+            ascii,
+            regex: None,
+        })
+    }
+
+    /// A regular expression (see [`regex`] for the syntax). `Smart` case is insensitive
+    /// unless a literal in the pattern has an uppercase letter; `(?i)` and `(?-i)` change it
+    /// inside the pattern. An empty pattern is an error.
+    pub fn regex(pattern: &str, case: Case) -> Result<Query, RegexError> {
+        let fold = match case {
+            Case::Sensitive => Some(false),
+            Case::Insensitive => Some(true),
+            Case::Smart => None,
+        };
+        let regex = Regex::new(pattern, fold)?;
+        // Plain text that can't overlap itself has the same matches as a literal search,
+        // which is faster (except that its ASCII scan doesn't fold the Kelvin sign to `k`).
+        if let Some((text, fold)) = &regex.literal {
+            let chars: Vec<char> = text.chars().collect();
+            let k = chars.len();
+            if !(1..k).any(|i| chars[i..] == chars[..k - i]) && !(*fold && chars.contains(&'k')) {
+                let case = if *fold {
+                    Case::Insensitive
+                } else {
+                    Case::Sensitive
+                };
+                return Ok(Query::new(text, case).expect("a literal is not empty"));
+            }
+        }
+        Ok(Query {
+            chars: Vec::new(),
+            fold: false,
+            ascii: None,
+            regex: Some(Box::new(regex)),
+        })
     }
 }
 
@@ -94,12 +139,13 @@ fn fold_char(c: char) -> char {
 }
 
 /// The lines of one screen and the clusters its cells refer to.
+#[derive(Clone, Copy)]
 pub(crate) struct Haystack<'a> {
     pub grid: &'a Grid,
     pub graphemes: &'a Interner<String>,
 }
 
-impl Haystack<'_> {
+impl<'a> Haystack<'a> {
     /// The first match after `from` (`Forward`) or the last one before it
     /// (`Backward`); without `from`, from the first or last line.
     ///
@@ -107,6 +153,9 @@ impl Haystack<'_> {
     /// costs the rows between `from` and the match, however long the logical
     /// line around them is.
     pub fn find(&self, query: &Query, from: Option<Point>, direction: Direction) -> Option<Match> {
+        if let Some(regex) = &query.regex {
+            return self.find_regex(regex, from, direction);
+        }
         let total = self.grid.total_lines();
         if total == 0 {
             return None;
@@ -141,10 +190,76 @@ impl Haystack<'_> {
         }
     }
 
+    /// The first regex match after `from` or the last one before it: the logical line
+    /// around `from` is searched whole (matches depend on where earlier ones ended), then
+    /// the lines after or before it.
+    fn find_regex(
+        &self,
+        regex: &Regex,
+        from: Option<Point>,
+        direction: Direction,
+    ) -> Option<Match> {
+        let total = self.grid.total_lines();
+        if total == 0 {
+            return None;
+        }
+        let origin = self.grid.first_line();
+        let index = match from {
+            Some(p) if p.line < origin => 0,
+            Some(p) => ((p.line - origin) as usize).min(total - 1),
+            None if direction == Direction::Forward => 0,
+            None => total - 1,
+        };
+        let mut vm = Vm::new(&regex.program);
+        let mut line = self.line_around(index);
+        loop {
+            let mut pick = None;
+            self.regex_line(&mut vm, line, |m| match direction {
+                Direction::Forward if from.is_none_or(|p| m.start > p) => {
+                    pick = Some(m);
+                    false
+                }
+                Direction::Forward => true,
+                Direction::Backward if from.is_none_or(|p| m.start < p) => {
+                    pick = Some(m);
+                    true
+                }
+                Direction::Backward => false,
+            });
+            if pick.is_some() || vm.spent() {
+                return pick;
+            }
+            line = match direction {
+                Direction::Forward if line.1 + 1 < total => self.line_around(line.1 + 1),
+                Direction::Backward if line.0 > 0 => self.line_around(line.0 - 1),
+                _ => return None,
+            };
+        }
+    }
+
     /// Every match, oldest first.
     pub fn find_all(&self, query: &Query) -> Vec<Match> {
         let mut found = Vec::new();
         let total = self.grid.total_lines();
+        if let Some(regex) = &query.regex {
+            let mut vm = Vm::new(&regex.program);
+            let mut first = 0;
+            while first < total {
+                let mut last = first;
+                while last + 1 < total && self.grid.line(last).wrapped() {
+                    last += 1;
+                }
+                let line = (first, last);
+                if !self.regex_line(&mut vm, line, |m| {
+                    found.push(m);
+                    true
+                }) {
+                    break;
+                }
+                first = line.1 + 1;
+            }
+            return found;
+        }
         if let Some(needle) = &query.ascii {
             // Row by row in one pass: matches cross into the rows a row wraps into.
             self.ascii_matches(0..total, needle, query.fold, &mut found);
@@ -164,8 +279,9 @@ impl Haystack<'_> {
 
     /// Row `index` and how many of its cells hold text: all of them when its
     /// line continues on the next row.
-    fn row_cells(&self, index: usize) -> (RowView<'_>, usize) {
-        let row = self.grid.line(index);
+    fn row_cells(&self, index: usize) -> (RowView<'a>, usize) {
+        let grid: &'a Grid = self.grid;
+        let row = grid.line(index);
         let n = if self.continues(index, row) {
             row.cols() as usize
         } else {
@@ -348,12 +464,13 @@ impl Haystack<'_> {
         }
     }
 
-    fn cluster(&self, cell: Cell) -> Option<&str> {
+    fn cluster(&self, cell: Cell) -> Option<&'a str> {
         if !cell.flags().contains(CellFlags::GRAPHEME) {
             return None;
         }
+        let graphemes: &'a Interner<String> = self.graphemes;
         Some(
-            self.graphemes
+            graphemes
                 .try_get(cell.content())
                 .map_or("\u{fffd}", String::as_str),
         )

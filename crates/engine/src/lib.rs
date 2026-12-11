@@ -29,7 +29,7 @@ pub use input::{
 };
 pub use parser::{Params, Parser, Perform};
 pub use pty::{Pty, PtyOptions, process_name};
-pub use search::{Case, Direction, Match, Point, Query};
+pub use search::{Case, Direction, Match, Point, Query, RegexError};
 pub use selection::{DEFAULT_WORD_SEPARATORS, Selection, SelectionMode};
 pub use session::{Session, SessionOptions};
 pub use style::{Attrs, Color, Style, StyleId, Underline};
