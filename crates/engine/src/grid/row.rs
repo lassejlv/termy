@@ -16,7 +16,7 @@ pub(crate) struct RowMeta {
 }
 
 impl RowMeta {
-    /// Has shell marks or a line size, which [`RowMut::copy_attrs`] copies.
+    /// Has shell marks, BiDi modes or a line size, which [`RowMut::copy_attrs`] copies.
     pub fn has_attrs(self) -> bool {
         self.flags & MARK_BITS != 0 || self.size != LineSize::Single
     }
@@ -45,8 +45,11 @@ impl LineSize {
 const WRAPPED: u16 = 1;
 /// `RowMeta::exit` holds an exit status.
 const HAS_EXIT: u16 = 1 << 6;
+/// The BiDi modes the paragraph starting on the row was written under (`terminal/bidi.rs`).
+const BIDI_SHIFT: u16 = 9;
+const BIDI_BITS: u16 = 0b1111 << BIDI_SHIFT;
 /// The bits [`RowMut::copy_attrs`] copies.
-const MARK_BITS: u16 = ShellMarks::ALL | HAS_EXIT;
+const MARK_BITS: u16 = ShellMarks::ALL | HAS_EXIT | BIDI_BITS;
 
 /// Shell integration marks on a row (OSC 133), set where the cursor was.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -144,6 +147,11 @@ impl<'a> RowView<'a> {
         self.meta.size
     }
 
+    /// The BiDi modes of the paragraph that starts on this row, as `terminal/bidi.rs` packs them.
+    pub(crate) fn bidi(&self) -> u8 {
+        ((self.meta.flags & BIDI_BITS) >> BIDI_SHIFT) as u8
+    }
+
     pub(crate) fn meta(&self) -> RowMeta {
         self.meta
     }
@@ -200,6 +208,11 @@ impl<'a> RowMut<'a> {
 
     pub fn set_line_size(&mut self, size: LineSize) {
         self.meta.size = size;
+    }
+
+    pub fn set_bidi(&mut self, modes: u8) {
+        self.meta.flags =
+            self.meta.flags & !BIDI_BITS | (u16::from(modes) << BIDI_SHIFT) & BIDI_BITS;
     }
 
     /// Cells `..end`, materializing blanks past the initialized length.

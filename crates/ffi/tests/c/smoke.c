@@ -297,8 +297,7 @@ static int test_bidi(void) {
   CHECK(logical[0] == 5 && logical[1] == 4 && logical[2] == 3 && logical[3] == 2);
   CHECK(logical[4] == 0 && logical[5] == 1);
   CHECK((flags[3] & TERMY_VISUAL_RTL) && !(flags[0] & TERMY_VISUAL_RTL));
-  CHECK(termy_terminal_visual_row(t, 1, logical, flags, 6, &rtl) == TERMY_OK);
-  FEED(t, "\x1b[ k");
+  /* A paragraph keeps the modes it was written under: the row below never got SCP 2. */
   CHECK(termy_terminal_visual_row(t, 1, logical, flags, 6, &rtl) == TERMY_ERR_NOT_FOUND);
   CHECK(termy_bidi_mirror('[') == ']');
   termy_terminal_free(t);

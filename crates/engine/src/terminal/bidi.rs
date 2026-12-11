@@ -1,6 +1,8 @@
 //! Right-to-left text on screen, after "BiDi in Terminal Emulators" (terminal-wg): the data
 //! stays in logical order and only its display is reordered, a paragraph (soft-wrapped rows
-//! joined) at a time. In implicit mode (the default) each paragraph runs through the bidi
+//! joined) at a time. Each paragraph keeps the modes it was written under, stored on its first
+//! row: a line feed into a new paragraph gives it the current modes, and so does a mode change
+//! while the cursor is at a paragraph's first position, as the spec says. In implicit mode (the default) each paragraph runs through the bidi
 //! algorithm, left-to-right unless SCP or autodetection (DECSET 2501) says otherwise; in
 //! explicit mode (BDSM reset) a row shows as written, reversed whole when the direction is
 //! right-to-left. The alternate screen is never reordered: the application there owns the
@@ -74,7 +76,13 @@ pub(super) enum Path {
     Rtl,
 }
 
-/// The BiDi modes and the layout cache.
+/// The modes as a paragraph's first row stores them.
+const EXPLICIT: u8 = 1;
+const RTL: u8 = 2;
+const AUTODETECT: u8 = 4;
+const BOXES: u8 = 8;
+
+/// The current BiDi modes and the layout cache.
 #[derive(Default)]
 pub(super) struct BidiState {
     /// `[terminal] bidi = "implicit"`: reorder at all.
@@ -87,6 +95,9 @@ pub(super) struct BidiState {
     pub autodetect: bool,
     /// DECSET 2500: box drawing (U+2500..U+257F) mirrors at right-to-left levels.
     pub mirror_boxes: bool,
+    /// A mode is set, or some row holds one: line feeds must stamp paragraphs. Until then a line
+    /// feed costs one test of this flag.
+    stamping: bool,
     bidi: Bidi,
     cache: Vec<Entry>,
     clock: u64,
@@ -122,6 +133,14 @@ impl BidiState {
             ..BidiState::default()
         }
     }
+
+    fn modes(&self) -> u8 {
+        let bit = |on, bit| if on { bit } else { 0 };
+        bit(self.explicit, EXPLICIT)
+            | bit(self.path == Path::Rtl, RTL)
+            | bit(self.autodetect, AUTODETECT)
+            | bit(self.mirror_boxes, BOXES)
+    }
 }
 
 /// Paragraph facts found in one pass over its cells.
@@ -142,9 +161,34 @@ impl Terminal {
             2 => Path::Rtl,
             _ => return,
         };
-        if self.bidi.path != path {
-            self.bidi.path = path;
-            self.damage.mark_all();
+        self.bidi.path = path;
+        self.bidi_mode_changed();
+    }
+
+    /// A BiDi mode changed: the paragraph whose first position the cursor is at takes it.
+    pub(super) fn bidi_mode_changed(&mut self) {
+        self.bidi.stamping |= self.bidi.modes() != 0;
+        if self.cursor.x == 0 && !self.alt_active {
+            self.enter_paragraph();
+        }
+    }
+
+    /// The cursor's row takes the current modes when it starts a paragraph (a line feed moved
+    /// the cursor there, or a mode changed at its start).
+    #[inline]
+    pub(super) fn enter_paragraph(&mut self) {
+        if !self.bidi.stamping {
+            return;
+        }
+        let y = self.cursor.y;
+        let index = self.grid.history_len() + usize::from(y);
+        if index > 0 && self.grid.line(index - 1).wrapped() {
+            return;
+        }
+        let modes = self.bidi.modes();
+        if self.grid.row(y).bidi() != modes {
+            self.grid.row_mut(y).set_bidi(modes);
+            self.damage.mark(y);
         }
     }
 
@@ -156,25 +200,27 @@ impl Terminal {
             return None;
         }
         let index = self.grid.history_len() - self.display_offset + usize::from(y);
-        let explicit = self.bidi.explicit;
-        let model_rtl = self.bidi.path == Path::Rtl;
         let (first, last) = self.paragraph(index);
+        let modes = self.grid.line(first).bidi();
+        let explicit = modes & EXPLICIT != 0;
+        let model_rtl = modes & RTL != 0;
+        let boxes = modes & BOXES != 0;
         let too_long = last - first + 1 > MAX_ROWS;
         if explicit || too_long {
             if !model_rtl {
                 return None;
             }
-            return Some(self.mirrored_row(index));
+            return Some(self.mirrored_row(index, boxes));
         }
         let scan = self.scan(first, last);
         let rtl = match scan.first_rtl {
-            Some(rtl) if self.bidi.autodetect => rtl,
+            Some(rtl) if modes & AUTODETECT != 0 => rtl,
             _ => model_rtl,
         };
         if !rtl && !scan.any_rtl {
             return None;
         }
-        let key = scan.key ^ u64::from(rtl) << 63 ^ u64::from(self.bidi.mirror_boxes) << 62;
+        let key = scan.key ^ u64::from(rtl) << 63 ^ u64::from(boxes) << 62;
         let first_line = self.grid.first_line() + first as u64;
         self.bidi.clock += 1;
         let clock = self.bidi.clock;
@@ -186,7 +232,7 @@ impl Terminal {
         let at = match hit {
             Some(at) => at,
             None => {
-                let rows = self.layout(first, last, rtl);
+                let rows = self.layout(first, last, rtl, boxes);
                 let entry = Entry {
                     first_line,
                     key,
@@ -294,7 +340,7 @@ impl Terminal {
     }
 
     /// Runs the algorithm over rows `first..=last` in direction `rtl` and lays out each row.
-    fn layout(&mut self, first: usize, last: usize, rtl: bool) -> Vec<VisualRow> {
+    fn layout(&mut self, first: usize, last: usize, rtl: bool, boxes: bool) -> Vec<VisualRow> {
         let mut chars = std::mem::take(&mut self.bidi.chars);
         let mut units = std::mem::take(&mut self.bidi.units);
         chars.clear();
@@ -344,7 +390,7 @@ impl Terminal {
                 let level = state.levels[k - start];
                 let mirrored = level & 1 == 1
                     && (is_mirrored(chars[k])
-                        || state.mirror_boxes && ('\u{2500}'..='\u{257f}').contains(&chars[k]));
+                        || boxes && ('\u{2500}'..='\u{257f}').contains(&chars[k]));
                 for w in 0..u16::from(u.width) {
                     row.to_logical.push(u.col + w);
                     if let Some(f) = row.flags.get_mut(usize::from(u.col + w)) {
@@ -370,7 +416,7 @@ impl Terminal {
     }
 
     /// Explicit right-to-left: grid row `index` reversed whole, mirrorable glyphs mirrored.
-    fn mirrored_row(&mut self, index: usize) -> &VisualRow {
+    fn mirrored_row(&mut self, index: usize, boxes: bool) -> &VisualRow {
         let cols = self.grid.cols();
         let mut row = VisualRow {
             rtl: true,
@@ -389,8 +435,7 @@ impl Terminal {
                 continue;
             }
             if let Some(c) = self.base(&cell)
-                && (is_mirrored(c)
-                    || self.bidi.mirror_boxes && ('\u{2500}'..='\u{257f}').contains(&c))
+                && (is_mirrored(c) || boxes && ('\u{2500}'..='\u{257f}').contains(&c))
             {
                 row.flags[col] |= MIRRORED;
             }

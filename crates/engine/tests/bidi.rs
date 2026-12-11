@@ -44,9 +44,16 @@ fn a_right_to_left_paragraph_aligns_right() {
     // Plain text in a right-to-left paragraph aligns right too.
     let mut t = run(6, 1, "\x1b[2 kab");
     assert_eq!(order(&mut t, 0), Some(vec![5, 4, 3, 2, 0, 1]));
-    // SCP 0 goes back to the default, left to right.
+    // A paragraph keeps the modes it was written under: SCP 0 mid-line changes the current
+    // mode only, at the paragraph's first position it changes the paragraph.
     t.feed(b"\x1b[ k");
+    assert_eq!(order(&mut t, 0), Some(vec![5, 4, 3, 2, 0, 1]));
+    t.feed(b"\r\x1b[0 k");
     assert_eq!(order(&mut t, 0), None);
+    // A line feed gives the new paragraph the current modes.
+    let mut t = run(6, 2, "\x1b[2 kab\r\ncd");
+    assert_eq!(order(&mut t, 0), Some(vec![5, 4, 3, 2, 0, 1]));
+    assert_eq!(order(&mut t, 1), Some(vec![5, 4, 3, 2, 0, 1]));
 }
 
 #[test]
@@ -91,7 +98,7 @@ fn brackets_mirror_at_right_to_left_levels() {
     // Box drawing mirrors only under DECSET 2500.
     let mut t = run(8, 1, "\x1b[2 k\u{5d0}\u{250c}");
     assert!(!t.visual_row(0).unwrap().is_mirrored(1));
-    t.feed(b"\x1b[?2500h");
+    t.feed(b"\r\x1b[?2500h");
     assert!(t.visual_row(0).unwrap().is_mirrored(1));
 }
 
@@ -102,7 +109,7 @@ fn explicit_mode_and_the_alternate_screen_show_rows_as_written() {
     t.feed(b"\x1b[8$p");
     assert_eq!(reply(&mut t), "\x1b[8;2$y");
     // Explicit right to left: the whole row reversed, a wide character kept whole.
-    t.feed(b"\x1b[2 k\r\x1b[K\x1b[2C\xe6\xbc\xa2");
+    t.feed(b"\r\x1b[2 k\x1b[K\x1b[2C\xe6\xbc\xa2");
     let row = t.visual_row(0).unwrap();
     assert_eq!(
         (0..4).map(|x| row.logical(x)).collect::<Vec<_>>(),

@@ -51,6 +51,7 @@ impl Terminal {
             self.cursor.y += 1;
             self.fit_cursor();
         }
+        self.enter_paragraph();
     }
 
     /// RI: up one row, scrolling down at the top margin; it ends a pending wrap too.

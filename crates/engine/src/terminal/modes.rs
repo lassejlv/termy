@@ -141,7 +141,7 @@ impl Terminal {
             // BDSM: implicit (set) or explicit (reset) BiDi.
             8 => {
                 self.bidi.explicit = !on;
-                self.damage.mark_all();
+                self.bidi_mode_changed();
             }
             20 => self.modes.newline = on,
             _ => {}
@@ -235,11 +235,11 @@ impl Terminal {
             5522 => self.modes.paste_events = on,
             2500 => {
                 self.bidi.mirror_boxes = on;
-                self.damage.mark_all();
+                self.bidi_mode_changed();
             }
             2501 => {
                 self.bidi.autodetect = on;
-                self.damage.mark_all();
+                self.bidi_mode_changed();
             }
             _ => {}
         }
