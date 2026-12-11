@@ -232,7 +232,7 @@ pub fn encode_paste_event(
     out: &mut Vec<u8>,
 ) {
     let mut pw = b":pw=".to_vec();
-    crate::terminal::base64::encode(password.as_bytes(), &mut pw);
+    crate::base64::encode(password.as_bytes(), &mut pw);
     let loc: &[u8] = match location {
         ClipboardLocation::Clipboard => b"",
         ClipboardLocation::Primary => b":loc=primary",
@@ -246,7 +246,7 @@ pub fn encode_paste_event(
         out.extend_from_slice(&pw);
         if packet != b"OK" && packet != b"DONE" {
             out.push(b';');
-            crate::terminal::base64::encode(types.join(" ").as_bytes(), out);
+            crate::base64::encode(types.join(" ").as_bytes(), out);
         }
         out.extend_from_slice(b"\x1b\\");
     }

@@ -1,7 +1,6 @@
 //! The terminal: applies parsed control functions to the screen model and
 //! exposes what a renderer and the I/O layer need.
 
-pub(crate) mod base64;
 mod charset;
 mod clipboard;
 mod cluster;
