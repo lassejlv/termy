@@ -420,3 +420,76 @@ fn holding_the_tab_switch_modifier_numbers_the_tabs() {
     rt.frame(FRAME);
     assert!(rt.find("hint").is_none());
 }
+
+/// Three tabs and the ids of their panes, in tab order.
+fn three_tabs(rt: &mut Runtime<Term>) -> Vec<PaneId> {
+    press(rt, Key::Command('t'), ctrl_shift());
+    press(rt, Key::Command('t'), ctrl_shift());
+    tab_order(rt)
+}
+
+fn tab_order(rt: &Runtime<Term>) -> Vec<PaneId> {
+    rt.state.tabs.iter().map(|t| t.panes[0].id).collect()
+}
+
+#[test]
+fn dragging_a_tab_moves_it_and_a_click_only_selects() {
+    let mut rt = runtime("");
+    let ids = three_tabs(&mut rt);
+    let (a, y) = rt.find("tab-0").expect("tab 0");
+    let (b, _) = rt.find("tab-1").expect("tab 1");
+    let step = b - a;
+    rt.pointer_down(a, y);
+    rt.frame(FRAME);
+    rt.pointer_move(a + 2.0, y);
+    rt.frame(FRAME);
+    rt.pointer_up(a + 2.0, y);
+    rt.frame(FRAME);
+    assert_eq!(tab_order(&rt), ids, "within the slop: a click");
+    assert_eq!(rt.state.active, 0, "which shows the tab");
+    rt.pointer_down(a, y);
+    rt.frame(FRAME);
+    for i in 1..=8 {
+        rt.pointer_move(a + step * 2.0 * i as f32 / 8.0, y);
+        rt.frame(FRAME);
+    }
+    rt.pointer_up(a + step * 2.0, y);
+    rt.frame(FRAME);
+    assert_eq!(
+        tab_order(&rt),
+        [ids[1], ids[2], ids[0]],
+        "dropped two places on"
+    );
+    assert_eq!(rt.state.active, 2, "the dragged tab stays current");
+}
+
+#[test]
+fn a_tab_dragged_past_the_end_clamps_and_escape_cancels() {
+    let mut rt = runtime("");
+    let ids = three_tabs(&mut rt);
+    let (c, y) = rt.find("tab-2").expect("tab 2");
+    rt.pointer_down(c, y);
+    rt.frame(FRAME);
+    rt.pointer_move(1.0, y);
+    rt.frame(FRAME);
+    rt.pointer_up(1.0, y);
+    rt.frame(FRAME);
+    assert_eq!(
+        tab_order(&rt),
+        [ids[2], ids[0], ids[1]],
+        "clamped to the first place"
+    );
+    let (a, y) = rt.find("tab-0").expect("tab 0");
+    rt.pointer_down(a, y);
+    rt.frame(FRAME);
+    rt.pointer_move(a + 300.0, y);
+    rt.frame(FRAME);
+    press(&mut rt, Key::Escape, Mods::default());
+    rt.pointer_up(a + 300.0, y);
+    rt.frame(FRAME);
+    assert_eq!(tab_order(&rt), [ids[2], ids[0], ids[1]], "cancelled");
+    assert!(
+        sent_to(&mut rt, ids[2]).is_empty(),
+        "Escape stayed with the drag"
+    );
+}

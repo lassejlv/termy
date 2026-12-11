@@ -73,6 +73,18 @@ impl Tab {
     }
 }
 
+/// How far a press on a tab moves before it is a drag, in points.
+const DRAG_SLOP: f32 = 4.0;
+/// Space between tabs in the tab row, in points.
+pub const TAB_GAP: f32 = 2.0;
+
+/// A tab being dragged along the tab row.
+pub struct TabDrag {
+    pub index: usize,
+    /// It moved past the slop: it follows the pointer.
+    pub moved: bool,
+}
+
 /// What a close waits for the user to confirm.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Closing {
@@ -153,9 +165,72 @@ impl Term {
     /// Moves the current tab `by` places along the bar.
     pub fn move_tab(&mut self, by: isize) {
         let to = (self.active as isize + by).clamp(0, self.tabs.len() as isize - 1) as usize;
-        let tab = self.tabs.remove(self.active);
+        self.move_tab_to(self.active, to);
+    }
+
+    /// Moves tab `from` to place `to` (clamped), the current tab staying current.
+    pub fn move_tab_to(&mut self, from: usize, to: usize) {
+        let to = to.min(self.tabs.len() - 1);
+        if from >= self.tabs.len() || from == to {
+            return;
+        }
+        let current = self.active;
+        let tab = self.tabs.remove(from);
         self.tabs.insert(to, tab);
-        self.active = to;
+        self.active = match current {
+            c if c == from => to,
+            c if from < c && c <= to => c - 1,
+            c if to <= c && c < from => c + 1,
+            c => c,
+        };
+    }
+
+    /// A press and drag on tab `index` in the tab row: the press shows the tab; past
+    /// `DRAG_SLOP` the tab follows the pointer along the row (clamped to its ends) and the
+    /// release drops it at the place it is over. Escape (Rune ends the drag cancelled) puts it
+    /// back.
+    pub fn drag_tab(&mut self, index: usize, d: &rune::Drag, tx: &mut Tx) {
+        let step = d.w + TAB_GAP;
+        let n = self.tabs.len();
+        match d.phase {
+            rune::Phase::Down => {
+                tx.instant();
+                self.select_tab(index);
+                self.update_title(tx);
+                self.tab_drag = Some(TabDrag {
+                    index,
+                    moved: false,
+                });
+                self.tab_offset.set([0.0, 0.0]);
+            }
+            rune::Phase::Move => {
+                let Some(drag) = self.tab_drag.as_mut() else {
+                    return;
+                };
+                let started = !drag.moved && d.dx.abs() > DRAG_SLOP;
+                drag.moved |= started;
+                if drag.moved {
+                    let left = -(index as f32) * step;
+                    let right = (n - 1 - index) as f32 * step;
+                    self.tab_offset.set([d.dx.clamp(left, right), 0.0]);
+                }
+                if !started {
+                    tx.live_only();
+                }
+            }
+            rune::Phase::Up => {
+                tx.instant();
+                if let Some(drag) = self.tab_drag.take()
+                    && drag.moved
+                    && !d.cancelled()
+                {
+                    let places = (d.dx / step).round() as isize;
+                    let to = (index as isize + places).clamp(0, n as isize - 1) as usize;
+                    self.move_tab_to(index, to);
+                }
+                self.tab_offset.set([0.0, 0.0]);
+            }
+        }
     }
 
     /// Splits the focused pane along `axis`, the new pane (focused, its shell in the focused

@@ -74,6 +74,9 @@ pub struct Term {
     pub tab_hover: Option<usize>,
     /// The tabs show their numbers: the tab switch modifier is held.
     pub tab_hints: bool,
+    /// The tab being dragged along the tab row, and how far it is off its place.
+    pub tab_drag: Option<crate::tabs::TabDrag>,
+    pub tab_offset: rune::Live<[f32; 2]>,
     /// The panes' area at the last layout, from its own top left, in points.
     pub area: Rect,
     /// Where the panes' area starts down the window: below the band.
@@ -219,6 +222,8 @@ impl Term {
 
             tab_hover: None,
             tab_hints: false,
+            tab_drag: None,
+            tab_offset: rune::Live::new([0.0, 0.0]),
             area: [0.0; 4],
             area_top: 0.0,
             scale: metrics.scale,

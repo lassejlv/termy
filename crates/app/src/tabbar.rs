@@ -10,7 +10,7 @@ use termy_engine::{ProgressState, StatusState};
 use crate::app::Term;
 use crate::chrome::{self, Band};
 use crate::colors::color;
-use crate::tabs::Tab;
+use crate::tabs::{TAB_GAP, Tab};
 use crate::view::{CONTROL, quiet};
 
 /// Size of the tab row's text.
@@ -44,7 +44,12 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
     };
     let quiet = fg.alpha(quiet(s));
     let mac = chrome::mac();
-    let mut tabs = row().key("tabs").h(CONTROL).gap(2.0).grow(1.0).min_w(0.0);
+    let mut tabs = row()
+        .key("tabs")
+        .h(CONTROL)
+        .gap(TAB_GAP)
+        .grow(1.0)
+        .min_w(0.0);
     if !band.tabs {
         let title = text(crate::title::label(s.tab().focused(), &s.config.tabs))
             .font(style)
@@ -133,11 +138,7 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
             .max_w(max)
             .radius(6.0)
             .fill(fill)
-            .on_press(move |s: &mut Term, tx: &mut Tx| {
-                tx.instant();
-                s.select_tab(i);
-                s.update_title(tx);
-            })
+            .on_drag(move |s: &mut Term, d: &mut rune::Drag, tx: &mut Tx| s.drag_tab(i, d, tx))
             .on_hover_change(move |s: &mut Term, inside: bool, tx: &mut Tx| {
                 tx.instant();
                 if inside {
@@ -147,6 +148,9 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
                 }
             })
             .child(title);
+        if s.tab_drag.as_ref().is_some_and(|d| d.index == i && d.moved) {
+            label = label.live_offset(&s.tab_offset);
+        }
         if s.config.window.progress_indicator
             && let Some(bar) = progress_bar(s, tab)
         {
