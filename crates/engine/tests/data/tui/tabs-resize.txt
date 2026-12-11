@@ -1,0 +1,20 @@
+# Tab stops survive a resize: custom stops stay, and columns a resize adds get the default stop every
+# 8 columns. libvterm agrees cell for cell; kitty resets every stop to the default on resize.
+size 20 4
+out \e[3g\e[1;5H\eH\e[1;13H\eH\e[1;1H\ta\tb\tc
+resize 40 4
+out \e[2;1H\ta\tb\tc\td\te
+resize 10 4
+resize 30 4
+out \e[3;1H\ta\tb\tc\td
+--- snapshot
+cursor 29,2 visible block
+modes alt=0 sync=0 app-cursor=0 app-keypad=0 paste=0 focus=0 mouse=none/x10 kitty=0
+title ""
+history 1
+h01 |    a       b      c
+screen 30x4
+000~|    a       b           c
+001 |  d      e
+002 |    a           b       c    d
+003 |

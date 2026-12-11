@@ -1,0 +1,23 @@
+# Erasing or overwriting either half of a wide character blanks the whole character: EL, EL1, ECH,
+# ICH and DCH starting on its right half, and printing over its left or right half. xterm (DamagedCells),
+# ghostty and kitty agree; alacritty and libvterm leave half a glyph behind.
+size 16 6
+out \e[2J\e[H中文字abc\r\n中文字abc\r\n中文字abc\r\n中文字abc\r\n中文字abc\r\n中文字abc
+out \e[1;4H\e[K
+out \e[2;4H\e[1K
+out \e[3;4H\e[1X
+out \e[4;4H\e[1@
+out \e[5;2H\e[P
+out \e[6;3Hx\e[6;6Hy
+--- snapshot
+cursor 6,5 visible block
+modes alt=0 sync=0 app-cursor=0 app-keypad=0 paste=0 focus=0 mouse=none/x10 kitty=0
+title ""
+history 0
+screen 16x6
+000 |中
+001 |    字abc
+002 |中  字abc
+003 |中   字abc
+004 | 文字abc
+005 |中x  yabc

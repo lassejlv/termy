@@ -1,0 +1,33 @@
+# Background colour erase: EL, EL1, EL2, ECH, ICH, DCH, IL, DL, ED and SU fill with the current
+# background, indexed or RGB (xterm, alacritty, libvterm; kitty leaves IL, DL, ED and SU blank).
+size 16 12
+out \e[2J\e[Hrow 01 text\r\nrow 02 text\r\nrow 03 text\r\nrow 04 text\r\nrow 05 text\r\nrow 06 text\r\nrow 07 text\r\nrow 08 text\r\nrow 09 text\r\nrow 10 text
+out \e[44m\e[1;5H\e[K\e[2;5H\e[1K\e[3;5H\e[2K\e[4;5H\e[3X\e[5;5H\e[2@\e[6;5H\e[2P
+out \e[48;2;10;20;30m\e[7;1H\e[L\e[9;1H\e[M\e[11;5H\e[J\e[48;5;100m\e[S\e[m
+--- snapshot
+cursor 4,10 visible block
+modes alt=0 sync=0 app-cursor=0 app-keypad=0 paste=0 focus=0 mouse=none/x10 kitty=0
+title ""
+history 0
+screen 16x12
+000 |     2 text
+     @0-4 bg=4
+001 |
+     @0-15 bg=4
+002 |row    text
+     @4-6 bg=4
+003 |row   05 text
+     @4-5 bg=4
+004 |row  text
+     @14-15 bg=4
+005 |
+     @0-15 bg=#0a141e
+006 |row 07 text
+007 |row 09 text
+008 |row 10 text
+009 |
+     @4-15 bg=#0a141e
+010 |
+     @0-15 bg=#0a141e
+011 |
+     @0-15 bg=100

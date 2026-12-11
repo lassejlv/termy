@@ -1,0 +1,12 @@
+# The kitty keyboard flag stack belongs to each screen (kitty, alacritty): flags pushed on the main
+# screen don't apply on the alternate screen, which pushes and pops its own.
+size 10 2
+out \e[>5u\e[?1049h\e[>1u\e[>3u\e[<u
+--- snapshot
+cursor 0,0 visible block
+modes alt=1 sync=0 app-cursor=0 app-keypad=0 paste=0 focus=0 mouse=none/x10 kitty=1
+title ""
+history 0
+screen 10x2
+000 |
+001 |

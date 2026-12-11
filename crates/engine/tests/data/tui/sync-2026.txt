@@ -1,0 +1,13 @@
+# Synchronized output (?2026) only tells the renderer to hold the frame: the screen model takes every
+# byte at once (kitty, libvterm). alacritty buffers the bytes themselves until the end of the update.
+size 20 3
+out \e[?2026hframe 1\e[2;1Hpartial
+--- snapshot
+cursor 7,1 visible block
+modes alt=0 sync=1 app-cursor=0 app-keypad=0 paste=0 focus=0 mouse=none/x10 kitty=0
+title ""
+history 0
+screen 20x3
+000 |frame 1
+001 |partial
+002 |

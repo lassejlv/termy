@@ -99,8 +99,18 @@ pub(super) struct SavedCursor {
 
 impl SavedCursor {
     pub fn clamp(&mut self, cols: u16, rows: u16) {
-        self.x = self.x.min(cols - 1);
+        (self.x, self.pending_wrap) = resume_wrap(self.x.min(cols - 1), self.pending_wrap, cols);
         self.y = self.y.min(rows - 1);
-        self.pending_wrap = false;
+    }
+}
+
+/// Where a cursor waiting to wrap lands after a resize: still waiting on the last column, or on the
+/// next cell once the resize moved it off the last column, where its next character would have gone
+/// (kitty, ghostty, alacritty, libvterm).
+pub(super) fn resume_wrap(x: u16, pending_wrap: bool, cols: u16) -> (u16, bool) {
+    if pending_wrap && x + 1 < cols {
+        (x + 1, false)
+    } else {
+        (x, pending_wrap)
     }
 }

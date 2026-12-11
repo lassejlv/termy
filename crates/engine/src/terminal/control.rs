@@ -37,8 +37,10 @@ impl Terminal {
         self.fit_cursor();
     }
 
-    /// IND / LF: down one row, scrolling at the bottom margin.
+    /// IND / LF: down one row, scrolling at the bottom margin. Like every vertical motion it ends a
+    /// pending wrap (xterm, ghostty, kitty).
     pub(super) fn index(&mut self) {
+        self.cursor.pending_wrap = false;
         let y = self.cursor.y;
         if y == self.margins.bottom {
             if self.cursor.x >= self.margins.left && self.cursor.x <= self.margins.right {
@@ -50,8 +52,9 @@ impl Terminal {
         }
     }
 
-    /// RI: up one row, scrolling down at the top margin.
+    /// RI: up one row, scrolling down at the top margin; it ends a pending wrap too.
     pub(super) fn reverse_index(&mut self) {
+        self.cursor.pending_wrap = false;
         let y = self.cursor.y;
         if y == self.margins.top {
             if self.cursor.x >= self.margins.left && self.cursor.x <= self.margins.right {

@@ -44,7 +44,7 @@ use crate::selection::SelectionState;
 use crate::style::{Color, Style, StyleId};
 use charset::Charsets;
 use cluster::{Cluster, ClusterCache, ClusterText};
-use cursor::{Cursor, PenCell, SavedCursor};
+use cursor::{Cursor, PenCell, SavedCursor, resume_wrap};
 use dcs::Dcs;
 use event::Events;
 use kitty::KittyFlags;
@@ -273,14 +273,14 @@ impl Terminal {
             self.grid.resize(cols, rows, &mut active, true);
             self.inactive.resize(cols, rows, &mut alt_saved, false);
         }
-        self.cursor.x = active.0;
+        (self.cursor.x, self.cursor.pending_wrap) =
+            resume_wrap(active.0, self.cursor.pending_wrap, cols);
         self.cursor.y = active.1;
-        self.cursor.pending_wrap = false;
-        for saved in &mut self.saved {
-            saved.clamp(cols, rows);
-        }
         if self.alt_active {
             (self.saved[0].x, self.saved[0].y) = saved;
+        }
+        for saved in &mut self.saved {
+            saved.clamp(cols, rows);
         }
         self.margins = Margins::full(cols, rows);
         self.tabs.resize(cols);

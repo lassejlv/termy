@@ -1,0 +1,12 @@
+# REP repeats the last printed character, a wide one included (xterm, kitty, alacritty; libvterm repeats
+# a wide character one time too few).
+size 20 2
+out \e[2J\eHab\e[3b\r\n中\e[2b
+--- snapshot
+cursor 6,1 visible block
+modes alt=0 sync=0 app-cursor=0 app-keypad=0 paste=0 focus=0 mouse=none/x10 kitty=0
+title ""
+history 0
+screen 20x2
+000 |abbbb
+001 |中中中

@@ -1,0 +1,24 @@
+# Scroll regions: IL and DL stay inside DECSTBM, LF at the bottom margin and RI at the top margin scroll
+# only the region, SU and SD too, and DECSC/DECRC under origin mode keep region-relative positions.
+size 12 12
+out \e[2J\e[Hline 01\r\nline 02\r\nline 03\r\nline 04\r\nline 05\r\nline 06\r\nline 07\r\nline 08\r\nline 09\r\nline 10\r\nline 11\r\nline 12
+out \e[3;9r\e[5;1H\e[2L\e[1M\e[9;1H\n\n\e[3;1H\eM\e[S\e[2T
+out \e[?6h\e[2;3Hor\e7\e[?6l\e[1;1H\e8X\e[r\e[?6l
+--- snapshot
+cursor 0,0 visible block
+modes alt=0 sync=0 app-cursor=0 app-keypad=0 paste=0 focus=0 mouse=none/x10 kitty=0
+title ""
+history 0
+screen 12x12
+000 |line 01
+001 |line 02
+002 |
+003 |  orX
+004 |
+005 |line 05
+006 |line 06
+007 |line 07
+008 |
+009 |line 10
+010 |line 11
+011 |line 12
