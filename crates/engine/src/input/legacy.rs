@@ -15,7 +15,7 @@ pub(super) fn encode(ev: &KeyEvent<'_>, modes: &InputModes, out: &mut Vec<u8>) {
     let ctrl = mods.contains(Mods::CTRL);
     match ev.key {
         Key::Char(c) => encode_char(ev, c, mods, out),
-        Key::Enter => alt_prefixed(alt, b"\r", out),
+        Key::Enter => alt_prefixed(alt, enter(modes), out),
         Key::Escape => alt_prefixed(alt, b"\x1b", out),
         Key::Backspace => alt_prefixed(alt, if ctrl { b"\x08" } else { b"\x7f" }, out),
         Key::Tab => alt_prefixed(
@@ -66,6 +66,10 @@ fn functional(key: Key, mods: Mods, modes: &InputModes, out: &mut Vec<u8>) {
         out.extend_from_slice(b"\x1b[");
     }
     out.push(letter);
+}
+
+fn enter(modes: &InputModes) -> &'static [u8] {
+    if modes.newline { b"\r\n" } else { b"\r" }
 }
 
 fn tilde_number(key: Key) -> Option<u32> {
@@ -185,7 +189,9 @@ fn encode_keypad(ev: &KeyEvent<'_>, k: Keypad, mods: Mods, modes: &InputModes, o
         out.push(app);
     } else if k == Keypad::Begin {
         out.extend_from_slice(b"\x1b[E");
-    } else if k != Keypad::Enter && !ev.text.is_empty() {
+    } else if k == Keypad::Enter {
+        out.extend_from_slice(enter(modes));
+    } else if !ev.text.is_empty() {
         out.extend_from_slice(ev.text.as_bytes());
     } else {
         out.push(plain);

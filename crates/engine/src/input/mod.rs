@@ -26,6 +26,8 @@ pub struct InputModes {
     /// Active kitty keyboard protocol enhancement flags (`CSI > flags u`).
     pub kitty_flags: u8,
     pub alt_screen: bool,
+    /// LNM (`CSI 20 h`): Enter sends CR LF instead of CR (legacy encoding only).
+    pub newline: bool,
 }
 
 /// Which mouse events the application asked for.

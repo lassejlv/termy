@@ -287,6 +287,7 @@ impl Terminal {
             },
             kitty_flags: self.kitty[self.alt_active as usize].current(),
             alt_screen: self.alt_active,
+            newline: m.newline,
         }
     }
 

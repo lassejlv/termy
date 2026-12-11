@@ -213,6 +213,33 @@ fn legacy_keypad() {
 }
 
 #[test]
+fn newline_mode_sends_cr_lf_for_enter() {
+    let lnm = InputModes {
+        newline: true,
+        ..InputModes::default()
+    };
+    assert_eq!(key(KeyEvent::new(Key::Enter, NONE), &lnm), "\r\n");
+    assert_eq!(key(KeyEvent::new(Key::Enter, A), &lnm), "\x1b\r\n");
+    assert_eq!(
+        key(KeyEvent::new(Key::Keypad(Keypad::Enter), NONE), &lnm),
+        "\r\n"
+    );
+    let app_keypad = InputModes {
+        app_keypad: true,
+        ..lnm
+    };
+    assert_eq!(
+        key(KeyEvent::new(Key::Keypad(Keypad::Enter), NONE), &app_keypad),
+        "\x1bOM"
+    );
+    let kitty = InputModes {
+        kitty_flags: KittyFlags::DISAMBIGUATE,
+        ..lnm
+    };
+    assert_eq!(key(KeyEvent::new(Key::Enter, NONE), &kitty), "\r");
+}
+
+#[test]
 fn legacy_ignores_releases() {
     let ev = ch('a', NONE, "a").with_action(KeyAction::Release);
     assert_eq!(key(ev, &InputModes::default()), "");

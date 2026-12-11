@@ -137,7 +137,7 @@ Coverage target: everything `vttest` main menus 1–2, 5–8 exercise; xterm SGR
 ```rust
 #[derive(Clone, Copy, Default)]
 pub struct InputModes { pub app_cursor: bool, pub app_keypad: bool, pub bracketed_paste: bool, pub focus_events: bool,
-    pub mouse: MouseMode, pub mouse_encoding: MouseEncoding, pub kitty_flags: u8, pub alt_screen: bool }
+    pub mouse: MouseMode, pub mouse_encoding: MouseEncoding, pub kitty_flags: u8, pub alt_screen: bool, pub newline: bool }  // newline = LNM: Enter sends CR LF (legacy only)
 pub enum MouseMode { None, X10, Normal, ButtonEvent, AnyEvent }   // 9 / 1000 / 1002 / 1003
 pub enum MouseEncoding { X10, Sgr, Urxvt }                           // default / 1006 / 1015
 pub struct KittyFlags;  // DISAMBIGUATE, REPORT_EVENT_TYPES, REPORT_ALTERNATE_KEYS, REPORT_ALL_KEYS, REPORT_ASSOCIATED_TEXT (u8 consts)
