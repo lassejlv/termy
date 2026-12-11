@@ -73,6 +73,8 @@ pub struct Term {
     pub shown: Option<crate::notify::Shown>,
     /// The tab under the pointer in the tab bar.
     pub tab_hover: Option<usize>,
+    /// The tabs show their numbers: the tab switch modifier is held.
+    pub tab_hints: bool,
     /// The panes' area at the last layout, from its own top left, in points.
     pub area: Rect,
     /// Where the panes' area starts down the window: below the band.
@@ -215,6 +217,7 @@ impl Term {
             confirm: None,
             shown: None,
             tab_hover: None,
+            tab_hints: false,
             area: [0.0; 4],
             area_top: 0.0,
             scale: 1.0,
@@ -781,6 +784,7 @@ fn on_focus(s: &mut Term, focused: bool, tx: &mut Tx) {
     s.focused = focused;
     if !focused {
         s.taken.clear();
+        s.tab_hints = false;
     }
     s.touch(tx);
     if focused && let Some(window) = &s.window {

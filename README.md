@@ -43,7 +43,8 @@ cargo run -p termy --release    # a window running your shell
 | `warn_on_quit`, `warn_on_quit_with_running_process` | `[general]` (the second also governs closing a tab or pane) | works |
 | `show_debug_overlay` | `[general]` | read; app wiring pending |
 | `tab_title_*` (7), `tab_close_visibility`, `tab_width_mode` | `[tabs]`, same names | works (no tab renaming yet, so the `manual` source is always empty) |
-| `tab_bar_position`, `tab_style`, `tab_switch_modifier_hints`, `sidebar_enabled`, `sidebar_width` | `[tabs]`, same names | read; app wiring pending |
+| `tab_switch_modifier_hints` | `[tabs]` | works: holding the `select_tab_1` modifiers (⌘, Alt on Linux) numbers the tabs |
+| `tab_bar_position`, `tab_style`, `sidebar_enabled`, `sidebar_width` | `[tabs]`, same names | read; app wiring pending |
 | `keybind = trigger=action`, `keybind = clear` | `[keybindings] "chord" = "action"`, `clear = true` | works for actions that exist (others listed in the header) |
 | `simple_mode` | none | always on: no settings window or command palette; Cmd/Ctrl+, opens the file |
 | `auto_update`, `multiplexer_enabled`, `tmux_*` (6), `native_*_persistence`/`autosave` (3), `onboarding_complete`, `command_palette_show_keybinds`, `inspector_height`, `app_icon`, `task.*` | `[general]` (kept as comments), `[tasks]` | not supported yet: parse and warn |

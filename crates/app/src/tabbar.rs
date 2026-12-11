@@ -95,6 +95,23 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
                         s.tab_hover = None;
                     }
                 });
+            let number = match i {
+                _ if !s.tab_hints => None,
+                0..8 => Some(i + 1),
+                _ if i + 1 == s.tabs.len() => Some(9),
+                _ => None,
+            };
+            if let Some(n) = number {
+                label = label.child(
+                    text(n.to_string())
+                        .key("hint")
+                        .font(TextStyle {
+                            weight: 600.0,
+                            ..style
+                        })
+                        .color(quiet),
+                );
+            }
             if let Some(mark) = mark {
                 label = label.child(
                     el().key("mark")

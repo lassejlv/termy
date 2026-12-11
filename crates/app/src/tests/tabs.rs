@@ -393,3 +393,26 @@ fn explicit_titles_name_the_tab_and_close_buttons_follow_the_config() {
     press(&mut rt, Key::Command('t'), ctrl_shift());
     assert!(rt.find("close").is_some(), "always shown");
 }
+
+#[test]
+fn holding_the_tab_switch_modifier_numbers_the_tabs() {
+    let mut rt = runtime("");
+    press(&mut rt, Key::Command('t'), ctrl_shift());
+    let held = |pressed| KeyEvent {
+        key: Key::Modifier {
+            modifier: Modifier::AltLeft,
+            pressed,
+        },
+        mods: Mods {
+            alt: pressed,
+            ..Mods::default()
+        },
+    };
+    rt.key(held(true));
+    rt.frame(FRAME);
+    assert!(rt.state.tab_hints);
+    assert!(rt.find("hint").is_some());
+    rt.key(held(false));
+    rt.frame(FRAME);
+    assert!(rt.find("hint").is_none());
+}

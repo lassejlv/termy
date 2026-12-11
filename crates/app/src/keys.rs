@@ -11,6 +11,12 @@ use crate::app::Term;
 /// as the window's `on_key`, lone modifier keys, which Rune hands only there.
 pub fn on_key(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
     tx.instant();
+    let mut hinted = false;
+    if let RuneKey::Modifier { modifier, pressed } = ev.key {
+        let hints = tab_hints(s, &ev.mods, modifier, pressed);
+        hinted = hints != s.tab_hints;
+        s.tab_hints = hints;
+    }
     if s.confirm.is_some() {
         s.taken.add(tx.physical_key(), &ev.key);
         match ev.key {
@@ -37,7 +43,7 @@ pub fn on_key(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
     if matches!(ev.key, RuneKey::Modifier { .. })
         && s.pane().modes.kitty_flags & KittyFlags::REPORT_ALL_KEYS == 0
     {
-        return false;
+        return hinted;
     }
     let action = if tx.key_repeat() {
         KeyAction::Repeat
@@ -47,14 +53,58 @@ pub fn on_key(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
     send(s, ev, action, tx)
 }
 
+/// Whether the tabs show their numbers (`[tabs] tab_switch_modifier_hints`): while exactly the
+/// modifiers of the `select_tab_1` chord are held, after a press or release of \`modifier\`.
+fn tab_hints(s: &Term, mods: &rune::Mods, modifier: Modifier, pressed: bool) -> bool {
+    if !s.config.tabs.tab_switch_modifier_hints {
+        return false;
+    }
+    let Some(chord) = s.config.keybindings.chords(Action::SelectTab(1)).next() else {
+        return false;
+    };
+    let bit = match modifier {
+        Modifier::ShiftLeft | Modifier::ShiftRight => ChordMods::SHIFT,
+        Modifier::ControlLeft | Modifier::ControlRight => ChordMods::CTRL,
+        Modifier::AltLeft | Modifier::AltRight => ChordMods::ALT,
+        Modifier::SuperLeft | Modifier::SuperRight => ChordMods::SUPER,
+        _ => ChordMods::NONE,
+    };
+    let mut held = ChordMods::NONE;
+    for (on, b) in [
+        (mods.ctrl, ChordMods::CTRL),
+        (mods.shift, ChordMods::SHIFT),
+        (mods.alt, ChordMods::ALT),
+        (mods.logo, ChordMods::SUPER),
+    ] {
+        if on {
+            held = held | b;
+        }
+    }
+    let held = if pressed {
+        held | bit
+    } else {
+        held.without(bit)
+    };
+    held == chord.mods
+}
+
 /// Key releases, which only the kitty protocol's event types report, and only for keys whose
 /// press the application got.
 pub fn on_key_up(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
+    let mut hinted = false;
+    if let RuneKey::Modifier { modifier, .. } = ev.key {
+        let hints = tab_hints(s, &ev.mods, modifier, false);
+        hinted = hints != s.tab_hints;
+        s.tab_hints = hints;
+    }
     if s.taken.release(tx.physical_key(), &ev.key) {
         return true;
     }
     if s.pane().modes.kitty_flags & KittyFlags::REPORT_EVENT_TYPES == 0 {
-        return false;
+        if hinted {
+            tx.instant();
+        }
+        return hinted;
     }
     tx.instant();
     send(s, ev, KeyAction::Release, tx)
