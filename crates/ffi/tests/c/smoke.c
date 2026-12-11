@@ -146,7 +146,8 @@ static int test_input(void) {
 }
 
 static int test_config(void) {
-  const char *src = "[font]\nsize = 16\nbogus = 1\n[theme]\nforeground = \"#ff0000\"\n";
+  const char *src =
+      "[font]\nsize = 16\nbogus = 1\nfamily = \"JetBrains Mono\"\n[theme]\nforeground = \"#ff0000\"\n";
   termy_config_t *config;
   CHECK(termy_config_parse(src, strlen(src), &config) == TERMY_OK);
   termy_font_config_t font;

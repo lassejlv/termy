@@ -33,15 +33,18 @@ fn defaults() {
             line_height: 0.0,
         };
         assert_eq!(termy_config_font(c, &mut font), TERMY_OK);
-        assert_eq!(str_of(font.family, font.family_len), "JetBrains Mono");
-        assert_eq!((font.size, font.line_height), (14.0, 1.2));
+        assert_eq!(
+            str_of(font.family, font.family_len),
+            termy_engine::config::DEFAULT_FONT_FAMILY
+        );
+        assert_eq!((font.size, font.line_height), (14.0, 1.4));
         let mut w = TermyWindowConfig {
             padding_x: 0,
             padding_y: 0,
             opacity: 0.0,
         };
         assert_eq!(termy_config_window(c, &mut w), TERMY_OK);
-        assert_eq!((w.padding_x, w.padding_y, w.opacity), (12, 10, 1.0));
+        assert_eq!((w.padding_x, w.padding_y, w.opacity), (12, 8, 1.0));
         let mut cur = TermyCursorConfig {
             shape: 9,
             blink: false,
@@ -63,17 +66,17 @@ fn defaults() {
         assert_eq!(
             theme.background,
             TermyRgb {
-                r: 0x1a,
-                g: 0x1b,
-                b: 0x26
+                r: 0x0b,
+                g: 0x10,
+                b: 0x20
             }
         );
         assert_eq!(
             theme.palette[1],
             TermyRgb {
-                r: 0xf7,
-                g: 0x76,
-                b: 0x8e
+                r: 0xf1,
+                g: 0xb8,
+                b: 0xc5
             }
         );
         assert_eq!(termy_config_warning_count(c), 0);

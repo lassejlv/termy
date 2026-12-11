@@ -194,8 +194,17 @@ config_enum! {
         Home = ["home", "user"],
         /// Termy's own working directory.
         Process = ["process", "cwd"],
-    } default Home
+    } default Process
 }
+
+/// Termy has always started in the home directory on macOS and Windows, and where it was
+/// started from on Linux.
+pub const DEFAULT_WORKING_DIR_FALLBACK: WorkingDirFallback =
+    if cfg!(any(target_os = "macos", windows)) {
+        WorkingDirFallback::Home
+    } else {
+        WorkingDirFallback::Process
+    };
 
 config_enum! {
     /// The shell new sessions run on Windows when `program` is unset.

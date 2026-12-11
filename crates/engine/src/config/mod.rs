@@ -175,7 +175,7 @@ impl Default for ShellConfig {
             integration: true,
             integration_features: crate::shell_integration::Features::default(),
             working_dir: None,
-            working_dir_fallback: WorkingDirFallback::default(),
+            working_dir_fallback: sections::DEFAULT_WORKING_DIR_FALLBACK,
             windows_shell: WindowsShell::default(),
             term: "xterm-256color".into(),
             colorterm: Some("truecolor".into()),
@@ -206,23 +206,35 @@ fn parse_color(s: &str) -> Option<Rgb> {
     u32::from_str_radix(digits, 16).ok().map(hex)
 }
 
+/// A monospace font every install of the platform has.
+pub const DEFAULT_FONT_FAMILY: &str = if cfg!(target_os = "macos") {
+    "Menlo"
+} else if cfg!(windows) {
+    "Consolas"
+} else {
+    "monospace"
+};
+
+/// The window chrome's font: the system UI font on macOS, the terminal font elsewhere.
+pub const DEFAULT_UI_FONT_FAMILY: &str = if cfg!(target_os = "macos") {
+    ".SystemUIFont"
+} else {
+    DEFAULT_FONT_FAMILY
+};
+
 impl Default for Config {
     fn default() -> Self {
         Config {
             general: GeneralConfig::default(),
             font: FontConfig {
-                family: "JetBrains Mono".into(),
+                family: DEFAULT_FONT_FAMILY.into(),
                 size: 14.0,
-                line_height: 1.2,
+                line_height: 1.4,
                 builtin_symbols: true,
-                ui_family: if cfg!(target_os = "macos") {
-                    ".SystemUIFont".into()
-                } else {
-                    "JetBrains Mono".into()
-                },
+                ui_family: DEFAULT_UI_FONT_FAMILY.into(),
             },
             window: WindowConfig {
-                padding: Padding { x: 12, y: 10 },
+                padding: Padding { x: 12, y: 8 },
                 opacity: 1.0,
                 translucent: true,
                 tab_bar: TabBar::Auto,
@@ -279,10 +291,10 @@ impl Theme {
     }
 }
 
-/// Tokyo Night, the first of [`THEMES`].
+/// Termy's own dark theme.
 impl Default for Theme {
     fn default() -> Self {
-        THEMES[0].1
+        Theme::named("termy").expect("built in")
     }
 }
 

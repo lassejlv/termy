@@ -12,7 +12,9 @@ fn empty_file_gives_defaults() {
     assert!(warnings.is_empty());
     assert_eq!(config.font.size, 14.0);
     assert_eq!(config.scrollback.lines, 10_000);
-    assert_eq!(config.theme.background, hex(0x1a1b26));
+    assert_eq!(config.theme.background, hex(0x0b1020));
+    assert_eq!((config.font.line_height, config.window.padding.y), (1.4, 8));
+    assert_eq!(config.shell.term_program, TermProgram::Ghostty);
 }
 
 #[test]
@@ -131,7 +133,7 @@ fn padding_accepts_a_table_section_and_dotted_keys() {
     assert!(warnings.is_empty());
     assert_eq!(config.window.padding, Padding { x: 1, y: 2 });
     let (config, _) = load("window.padding.x = 7\nfont.size = 20");
-    assert_eq!(config.window.padding, Padding { x: 7, y: 10 });
+    assert_eq!(config.window.padding, Padding { x: 7, y: 8 });
     assert_eq!(config.font.size, 20.0);
 }
 

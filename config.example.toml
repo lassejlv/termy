@@ -22,14 +22,14 @@ simple_mode = true                          # always: there is no settings windo
 # inspector_height, app_icon; also [tasks.<name>] tables.
 
 [font]
-family = "JetBrains Mono"   # any installed font family
+# family = "Menlo"         # any installed font family; default: Menlo on macOS, Consolas on Windows, monospace elsewhere
 size = 14.0                 # points, 1 to 200
-line_height = 1.2           # multiple of the font's line height, 0.5 to 3
+line_height = 1.4           # multiple of the font's line height, 0.5 to 3
 builtin_symbols = true      # Nerd Font icons from the bundled Symbols Nerd Font Mono when no installed font has them
 # ui_family = ".SystemUIFont"  # tab bar and other chrome; default: the system UI font on macOS, `family` elsewhere
 
 [window]
-padding = { x = 12, y = 10 }   # pixels between the window edge and the grid, 0 to 1000
+padding = { x = 12, y = 8 }    # pixels between the window edge and the grid, 0 to 1000
 opacity = 1.0                  # the background's alpha, 0 (transparent) to 1 (opaque)
 translucent = true             # blur the desktop behind the window (macOS, Windows 11, Wayland) under
                                # 30% of the background (50% on Wayland), or opacity when below 1
@@ -72,7 +72,7 @@ integration = "auto"     # "auto": bash, zsh and fish send prompt/command marks 
 integration_cwd = true   # the shell reports its directory (OSC 7): new windows open there
 integration_title = true # the window title shows the directory, and the running command (zsh)
 # working_dir = "~/src"  # where new sessions start; default: the directory a window was opened from, else:
-working_dir_fallback = "home"   # "home", or "process" (Termy's own working directory)
+# working_dir_fallback = "home"  # "home", or "process" (Termy's own working directory); default: home on macOS and Windows, process elsewhere
 windows_shell = "auto"   # Windows, without `program`: "auto" (%COMSPEC%), "cmd", "powershell", "pwsh" or "git_bash"
 term = "xterm-256color"  # TERM for programs
 colorterm = "truecolor"  # COLORTERM for programs; "none" leaves it empty
@@ -92,16 +92,16 @@ write = "allow"  # "allow" or "deny"
 # cursor, selection, palette, or single colors black, red, green, yellow, blue, magenta, cyan,
 # white, bright_black .. bright_white (also color0 .. color15). The values below are the default's.
 [theme]
-name = "tokyo-night"
-foreground = "#c0caf5"
-background = "#1a1b26"
-cursor = "#c0caf5"
-selection = "#33467c"
+name = "termy"
+foreground = "#e7ebf5"
+background = "#0b1020"
+cursor = "#a7e9a3"
+selection = "#4d5260"
 palette = [
   # black      red        green      yellow     blue       magenta    cyan       white
-  "#15161e", "#f7768e", "#9ece6a", "#e0af68", "#7aa2f7", "#bb9af7", "#7dcfff", "#a9b1d6",
+  "#0b1020", "#f1b8c5", "#a7e9a3", "#d8d49a", "#3a4568", "#9fa9d6", "#84bbf3", "#d0d8eb",
   # bright variants
-  "#414868", "#ff899d", "#9fe044", "#faba4a", "#8db0ff", "#c7a9ff", "#a4daff", "#c0caf5",
+  "#30385a", "#f1b8c5", "#a7e9a3", "#e7ebf5", "#5f6f99", "#b3bdd6", "#c9e0fa", "#f4f7ff",
 ]
 
 [tabs]
