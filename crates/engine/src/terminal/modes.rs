@@ -224,7 +224,12 @@ impl Terminal {
                 }
             }
             2004 => self.modes.bracketed_paste = on,
-            2026 => self.modes.sync_output = on,
+            2026 => {
+                self.modes.sync_output = on;
+                if on {
+                    self.begin_sync();
+                }
+            }
             80 => self.modes.sixel_display = on,
             8452 => self.modes.sixel_right = on,
             5522 => self.modes.paste_events = on,

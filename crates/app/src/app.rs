@@ -446,6 +446,8 @@ impl Term {
             tx.wake_after(Duration::from_secs_f64(left));
             return true;
         }
+        // The engine holds the update itself; a local terminal has no IO thread to show it.
+        pane.backend.with_terminal(|t| t.flush_sync());
         false
     }
 

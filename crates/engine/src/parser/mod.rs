@@ -88,6 +88,13 @@ pub trait Perform {
 
     /// An application program command: the raw payload between `ESC _` and `ESC \`.
     fn apc_dispatch(&mut self, _data: &[u8]) {}
+
+    /// Asked after every escape sequence, BEL-terminated OSC and control sequence the state
+    /// machine dispatches (not the plain `CSI digits final` fast path): true stops
+    /// [`Parser::advance`] right there.
+    fn paused(&mut self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -140,6 +147,8 @@ pub struct Parser {
     utf8: Utf8,
     /// Not UTF-8: bytes 0x80-0x9f are C1 controls and 0xa0-0xff Latin-1 characters.
     eight_bit: bool,
+    /// The performer asked to stop ([`Perform::paused`]).
+    stop: bool,
 }
 
 impl Parser {
@@ -155,23 +164,28 @@ impl Parser {
         self.utf8 = Utf8::default();
     }
 
-    /// Parses `bytes`, calling `performer` for every recognized action.
-    pub fn advance<P: Perform>(&mut self, performer: &mut P, bytes: &[u8]) {
+    /// Parses `bytes`, calling `performer` for every recognized action. Returns how many
+    /// bytes it took: all of them, unless the performer paused it ([`Perform::paused`]).
+    pub fn advance<P: Perform>(&mut self, performer: &mut P, bytes: &[u8]) -> usize {
+        self.stop = false;
         if self.eight_bit {
             return self.advance_eight_bit(performer, bytes);
         }
-        self.advance_utf8(performer, bytes);
+        self.advance_utf8(performer, bytes)
     }
 
     #[cold]
     #[inline(never)]
-    fn advance_eight_bit<P: Perform>(&mut self, p: &mut P, bytes: &[u8]) {
+    fn advance_eight_bit<P: Perform>(&mut self, p: &mut P, bytes: &[u8]) -> usize {
         let mut rest = bytes;
         while !rest.is_empty() {
             let n = rest.iter().position(|&b| b >= 0x80).unwrap_or(rest.len());
-            self.advance_utf8(p, &rest[..n]);
+            let taken = self.advance_utf8(p, &rest[..n]);
+            if self.stop {
+                return bytes.len() - rest.len() + taken;
+            }
             let Some(&b) = rest.get(n) else {
-                break;
+                return bytes.len();
             };
             match (b, self.state) {
                 (0x80..=0x9f, _) => {
@@ -185,15 +199,21 @@ impl Parser {
                     self.advance_utf8(p, (b as char).encode_utf8(&mut utf8).as_bytes());
                 }
                 // String data; ignored inside sequence headers.
-                _ => self.advance_utf8(p, &[b]),
+                _ => {
+                    self.advance_utf8(p, &[b]);
+                }
             }
             rest = &rest[n + 1..];
+            if self.stop {
+                break;
+            }
         }
+        bytes.len() - rest.len()
     }
 
-    fn advance_utf8<P: Perform>(&mut self, performer: &mut P, bytes: &[u8]) {
+    fn advance_utf8<P: Perform>(&mut self, performer: &mut P, bytes: &[u8]) -> usize {
         let mut i = 0;
-        while i < bytes.len() {
+        while i < bytes.len() && !self.stop {
             i = match self.state {
                 State::Ground => self.ground(performer, bytes, i),
                 State::CsiEntry | State::CsiParam => self.csi_params(performer, bytes, i),
@@ -205,6 +225,7 @@ impl Parser {
                 }
             };
         }
+        i
     }
 
     fn ground<P: Perform>(&mut self, p: &mut P, bytes: &[u8], mut i: usize) -> usize {
@@ -240,7 +261,7 @@ impl Parser {
                     // Complete control sequences are handled without leaving the ground loop.
                     self.enter_params(State::CsiEntry);
                     i = self.csi_params(p, bytes, i + 2);
-                    if self.state != State::Ground {
+                    if self.state != State::Ground || self.stop {
                         return i;
                     }
                 }
@@ -458,8 +479,7 @@ impl Parser {
                     self.state = State::ApcString;
                 }
                 0x30..=0x7e => {
-                    p.esc_dispatch(self.intermediates(), self.ignoring, b);
-                    self.state = State::Ground;
+                    self.dispatch_esc(p, b);
                 }
                 _ => {}
             },
@@ -467,8 +487,7 @@ impl Parser {
                 _ if c0 => p.execute(b),
                 0x20..=0x2f => self.collect(b),
                 0x30..=0x7e => {
-                    p.esc_dispatch(self.intermediates(), self.ignoring, b);
-                    self.state = State::Ground;
+                    self.dispatch_esc(p, b);
                 }
                 _ => {}
             },
@@ -535,6 +554,7 @@ impl Parser {
                 if b == 0x07 {
                     self.dispatch_osc(p, true);
                     self.state = State::Ground;
+                    self.stop = p.paused();
                 }
             }
             State::ApcString | State::DcsIgnore | State::SosPmString => {}
@@ -605,6 +625,13 @@ impl Parser {
         self.close_params();
         p.csi_dispatch(&self.params, self.intermediates(), self.ignoring, action);
         self.state = State::Ground;
+        self.stop = p.paused();
+    }
+
+    fn dispatch_esc<P: Perform>(&mut self, p: &mut P, byte: u8) {
+        p.esc_dispatch(self.intermediates(), self.ignoring, byte);
+        self.state = State::Ground;
+        self.stop = p.paused();
     }
 
     fn hook<P: Perform>(&mut self, p: &mut P, action: u8) {

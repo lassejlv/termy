@@ -458,7 +458,7 @@ fn modes_damage_and_scrollback() {
     unsafe {
         feed(
             t,
-            b"\x1b[?1h\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[>5u\x1b[?2026h\x1b[?5h",
+            b"\x1b[?1h\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[>5u\x1b[?5h\x1b[?2026h",
         );
         assert_eq!(termy_terminal_input_modes(t, &mut m), TERMY_OK);
         assert!(m.app_cursor && m.bracketed_paste && !m.focus_events);
@@ -467,10 +467,13 @@ fn modes_damage_and_scrollback() {
         assert_eq!(m.kitty_flags, 5);
         assert!(termy_terminal_synchronized_output(t));
         assert!(termy_terminal_reverse_video(t));
+        // The update is held until it ends.
         feed(t, b"\x1b[?1049h");
-        assert!(termy_terminal_is_alt_screen(t));
-        feed(t, b"\x1b[?1049l\x1b[?2026l");
-        assert!(!termy_terminal_is_alt_screen(t) && !termy_terminal_synchronized_output(t));
+        assert!(!termy_terminal_is_alt_screen(t));
+        feed(t, b"\x1b[?2026l");
+        assert!(termy_terminal_is_alt_screen(t) && !termy_terminal_synchronized_output(t));
+        feed(t, b"\x1b[?1049l");
+        assert!(!termy_terminal_is_alt_screen(t));
 
         assert!(termy_terminal_damage_all(t));
         assert_eq!(termy_terminal_clear_damage(t), TERMY_OK);

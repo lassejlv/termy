@@ -363,3 +363,18 @@ fn resize_sends_the_in_band_size_report() {
         "{text}"
     );
 }
+
+#[test]
+fn a_held_update_shows_after_its_timeout_without_more_output() {
+    // The program begins a synchronized update and goes quiet: the IO thread must wake on
+    // the update's deadline and show it.
+    let (session, wakes) = sh("printf 'before\\033[?2026hheld'; sleep 3", 80, 5);
+    let started = Instant::now();
+    let text = wait_for(&session, &wakes, "held");
+    assert!(text.contains("beforeheld"), "{text:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "shown by the timeout, not the exit"
+    );
+    assert!(session.with_terminal(|t| !t.synchronized_output()));
+}

@@ -238,3 +238,20 @@ pub unsafe extern "C" fn termy_terminal_set_utf8(t: *mut TermyTerminal, utf8: bo
         Ok(())
     })
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_sync_deadline_ms(t: *const TermyTerminal) -> i64 {
+    query(-1, || {
+        let deadline = unsafe { terminal(t) }.ok()?.sync_deadline()?;
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        Some(i64::try_from(left.as_millis()).unwrap_or(i64::MAX))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_commit_sync_if_due(t: *mut TermyTerminal) -> bool {
+    query(false, || {
+        let t = unsafe { as_mut(t) }.ok()?.get_mut().ok()?;
+        Some(t.commit_sync_if_due(std::time::Instant::now()))
+    })
+}

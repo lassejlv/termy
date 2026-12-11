@@ -8,6 +8,11 @@ pub(super) struct Handler<'a>(pub(super) &'a mut Terminal);
 
 impl Perform for Handler<'_> {
     #[inline]
+    fn paused(&mut self) -> bool {
+        self.0.take_sync_pause()
+    }
+
+    #[inline]
     fn print(&mut self, c: char) {
         self.0.print(c);
     }

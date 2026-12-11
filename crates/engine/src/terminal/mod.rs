@@ -41,6 +41,7 @@ mod sgr;
 mod shell;
 mod status;
 mod styles;
+mod sync;
 mod tabs;
 mod udk;
 mod window;
@@ -227,6 +228,7 @@ pub struct Terminal {
     icon: String,
     window: WindowState,
     badge: String,
+    sync: sync::SyncUpdate,
     /// UTF-8 input (`TerminalOptions::utf8`).
     utf8: bool,
     udk: udk::Udk,
@@ -317,6 +319,7 @@ impl Terminal {
             icon: String::new(),
             window: WindowState::default(),
             badge: String::new(),
+            sync: Default::default(),
             utf8: opts.utf8,
             udk: Default::default(),
             kitty_clipboard: Default::default(),
@@ -353,9 +356,21 @@ impl Terminal {
 
     /// Parses `bytes` and applies them to the screen.
     pub fn feed(&mut self, bytes: &[u8]) {
-        let mut parser = std::mem::take(&mut self.parser);
-        parser.advance(&mut Handler(self), bytes);
-        self.parser = parser;
+        if self.holding_sync() {
+            self.commit_sync_if_due(std::time::Instant::now());
+        }
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            if self.holding_sync() {
+                let taken = self.hold_sync(rest);
+                rest = &rest[taken..];
+                continue;
+            }
+            let mut parser = std::mem::take(&mut self.parser);
+            let taken = parser.advance(&mut Handler(self), rest);
+            self.parser = parser;
+            rest = &rest[taken..];
+        }
         self.flush_cluster();
     }
 
@@ -565,9 +580,10 @@ impl Terminal {
         self.modes.reverse_video
     }
 
-    /// Mode 2026: the application is mid-update; renderers should hold the previous frame.
+    /// Mode 2026: an update is being held (see [`Terminal::sync_deadline`]). The screen
+    /// shows the frame before it meanwhile, so renderers need not hold anything themselves.
     pub fn synchronized_output(&self) -> bool {
-        self.modes.sync_output
+        self.holding_sync()
     }
 
     /// The viewport as text: rows joined by newlines, trailing blanks trimmed.

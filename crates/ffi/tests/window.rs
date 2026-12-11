@@ -142,3 +142,20 @@ fn eight_bit_controls() {
         termy_terminal_free(t);
     }
 }
+
+#[test]
+fn synchronized_updates() {
+    let t = termy_terminal_new(20, 5, 0);
+    unsafe {
+        assert_eq!(termy_terminal_sync_deadline_ms(t), -1);
+        feed(t, b"\x1b[?2026hx");
+        assert!(termy_terminal_synchronized_output(t));
+        let left = termy_terminal_sync_deadline_ms(t);
+        assert!((0..=150).contains(&left), "{left}");
+        assert!(!termy_terminal_commit_sync_if_due(t));
+        std::thread::sleep(std::time::Duration::from_millis(left as u64 + 5));
+        assert!(termy_terminal_commit_sync_if_due(t));
+        assert!(!termy_terminal_synchronized_output(t));
+        termy_terminal_free(t);
+    }
+}

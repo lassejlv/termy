@@ -1,7 +1,8 @@
 //! A running terminal: a [`Pty`] child, the [`Terminal`] it draws into, and one IO thread
 //! that moves bytes between them.
 //!
-//! IO never polls on a timer, so an idle session costs no CPU. On Unix one IO thread sleeps
+//! IO never polls on a timer, so an idle session costs no CPU; the one timeout is a held
+//! synchronized update's (mode 2026), at most a second after the program began it. On Unix one IO thread sleeps
 //! in `poll` on the pty master, a wake-up socket and the child-exit fd (pidfd / kqueue). On
 //! Windows a reader thread blocks in `ReadFile` on the console output, and a control thread
 //! waits on an input event and the process handle. Output is fed to the terminal in chunks of
@@ -253,6 +254,34 @@ fn feed(shared: &Shared, bytes: &[u8], wake: &dyn Fn()) -> bool {
         wake();
     }
     reply.is_some()
+}
+
+/// Shows a held synchronized update (mode 2026) whose deadline passed, queues the replies it
+/// caused and wakes. Returns whether there are replies to send.
+fn commit_sync(shared: &Shared, wake: &dyn Fn()) -> bool {
+    let reply = {
+        let mut terminal = lock(&shared.terminal);
+        if !terminal.commit_sync_if_due(std::time::Instant::now()) {
+            return false;
+        }
+        terminal.take_output()
+    };
+    if let Some(reply) = &reply {
+        let mut pending = lock(&shared.pending);
+        if pending.len() < MAX_PENDING_REPLIES {
+            pending.extend_from_slice(reply);
+        }
+    }
+    if !shared.woken.swap(true, Ordering::AcqRel) {
+        wake();
+    }
+    reply.is_some()
+}
+
+/// How long until a held synchronized update must be shown; `None` while none is held.
+fn sync_timeout(shared: &Shared) -> Option<std::time::Duration> {
+    let deadline = lock(&shared.terminal).sync_deadline()?;
+    Some(deadline.saturating_duration_since(std::time::Instant::now()))
 }
 
 /// Publishes the exit (after all output has been fed) and wakes one last time.

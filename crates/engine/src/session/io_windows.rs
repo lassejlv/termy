@@ -9,11 +9,11 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::ptr;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use super::{Shared, Wake, feed, finish, lock};
+use super::{Shared, Wake, commit_sync, feed, finish, lock, sync_timeout};
 use crate::pty::{Pty, windows_sys as sys};
 
 /// Bytes read and fed per terminal lock.
@@ -35,18 +35,22 @@ impl Io {
         }
         // SAFETY: CreateEventW returned a fresh handle we own.
         let event = Arc::new(unsafe { OwnedHandle::from_raw_handle(event) });
+        // Both threads wake the consumer: the reader for output, the control thread when a
+        // held synchronized update times out.
+        let wake = Arc::new(Mutex::new(wake));
         let reader = {
             let (shared, pty, event) = (Arc::clone(shared), Arc::clone(pty), Arc::clone(&event));
+            let wake = Arc::clone(&wake);
             thread::Builder::new()
                 .name("termy-io".into())
-                .spawn(move || read_loop(&shared, &pty, &event, &*wake))?
+                .spawn(move || read_loop(&shared, &pty, &event, &|| (lock(&wake))()))?
         };
         let control = {
             let (shared, pty, event) = (Arc::clone(shared), Arc::clone(pty), Arc::clone(&event));
             thread::Builder::new()
                 .name("termy-io-control".into())
                 .stack_size(64 * 1024)
-                .spawn(move || control_loop(&shared, &pty, &event))
+                .spawn(move || control_loop(&shared, &pty, &event, &|| (lock(&wake))()))
         };
         let control = match control {
             Ok(control) => control,
@@ -97,7 +101,8 @@ fn read_loop(shared: &Shared, pty: &Pty, event: &OwnedHandle, wake: &dyn Fn()) {
         match pty.read(&mut buf) {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                if feed(shared, &buf[..n], wake) {
+                // Replies to send, or a held update whose timeout the control thread keeps.
+                if feed(shared, &buf[..n], wake) || sync_timeout(shared).is_some() {
                     signal(event);
                 }
             }
@@ -111,15 +116,21 @@ fn read_loop(shared: &Shared, pty: &Pty, event: &OwnedHandle, wake: &dyn Fn()) {
     finish(shared, status, wake);
 }
 
-fn control_loop(shared: &Shared, pty: &Pty, event: &OwnedHandle) {
+fn control_loop(shared: &Shared, pty: &Pty, event: &OwnedHandle, wake: &dyn Fn()) {
     let handles = [event.as_raw_handle(), pty.process_handle()];
     let mut batch = Vec::new();
     loop {
+        let timeout = sync_timeout(shared).map_or(sys::INFINITE, |t| {
+            t.as_millis().clamp(1, sys::INFINITE as u128 - 1) as sys::Dword
+        });
         // SAFETY: both handles stay open for the lifetime of this thread.
-        let woke = unsafe { sys::WaitForMultipleObjects(2, handles.as_ptr(), 0, sys::INFINITE) };
-        if woke != sys::WAIT_OBJECT_0 || shared.shutdown.load(Ordering::Acquire) {
+        let woke = unsafe { sys::WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout) };
+        if woke != sys::WAIT_OBJECT_0 && woke != sys::WAIT_TIMEOUT
+            || shared.shutdown.load(Ordering::Acquire)
+        {
             break;
         }
+        commit_sync(shared, wake);
         mem::swap(&mut *lock(&shared.pending), &mut batch);
         if !batch.is_empty() && pty.write_all(&batch).is_err() {
             break;

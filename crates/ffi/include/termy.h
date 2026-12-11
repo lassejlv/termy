@@ -459,9 +459,16 @@ termy_result_t termy_terminal_set_font(termy_terminal_t *terminal, const char *f
 bool termy_terminal_is_alt_screen(const termy_terminal_t *terminal);
 /* DECSCNM: draw the whole screen with foreground and background swapped. */
 bool termy_terminal_reverse_video(const termy_terminal_t *terminal);
-/* Mode 2026: the program is mid-update; keep showing the previous frame. Cap the hold
- * yourself (about 150 ms) in case the program never ends it. */
+/* Mode 2026: an update is being held. The engine keeps the program's output (up to 2 MiB)
+ * unparsed until the update ends, so the screen shows the frame before it meanwhile; draw as
+ * usual, there is nothing to hold yourself. */
 bool termy_terminal_synchronized_output(const termy_terminal_t *terminal);
+/* Milliseconds until a held update must be shown even without its end (150 ms after its last
+ * begin, a second at most); -1 while none is held. A terminal you feed yourself: call
+ * termy_terminal_commit_sync_if_due then (a session does it on its own). */
+int64_t termy_terminal_sync_deadline_ms(const termy_terminal_t *terminal);
+/* Shows a held update whose deadline passed; true when it did (redraw). */
+bool termy_terminal_commit_sync_if_due(termy_terminal_t *terminal);
 
 /* The viewport as UTF-8 text: rows joined by '\n', trailing blanks trimmed. For tests and
  * accessibility; allocates. */
