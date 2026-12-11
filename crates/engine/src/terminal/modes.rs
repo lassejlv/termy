@@ -204,10 +204,18 @@ impl Terminal {
             1045 => self.modes.reverse_wrap_extended = on,
             67 => self.modes.backarrow_bs = on,
             95 => self.modes.keep_screen_on_columns = on,
-            9 | 1000 | 1002 | 1003 => self.modes.mouse_tracking = if on { mode } else { 0 },
+            9 | 1000 | 1002 | 1003 => {
+                self.modes.mouse_tracking = if on { mode } else { 0 };
+                if on {
+                    self.locator.off();
+                }
+            }
             1001 => {
                 self.modes.mouse_tracking = if on { mode } else { 0 };
                 self.end_highlight();
+                if on {
+                    self.locator.off();
+                }
             }
             1005 | 1006 | 1015 | 1016 => self.modes.mouse_format = if on { mode } else { 0 },
             1004 => self.modes.focus_events = on,

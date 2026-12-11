@@ -1430,6 +1430,13 @@ termy_result_t termy_terminal_mouse_highlight_range(const termy_terminal_t *term
                                                     uint16_t *start_x, uint16_t *start_y,
                                                     uint16_t *end_x, uint16_t *end_y);
 
+/* The DEC locator (DECELR, DECSLE, DECEFR, DECRQLP): a mouse mode of its own that
+ * termy_input_modes_t doesn't show. Pass every mouse event (presses, releases, motion; with
+ * pixel positions for programs that ask for pixels) to this before encoding it: it keeps the
+ * locator's position and queues the reports the program asked for (read_output, or sent by a
+ * session). True: the locator is on, so neither encode the event nor select with it. */
+bool termy_terminal_locator_event(termy_terminal_t *terminal, const termy_mouse_event_t *event);
+
 /* The wheel when the program reads no mouse reports: under alternate scroll (mode 1007) on
  * the alternate screen, lines up (positive) or down become cursor keys. *len is 0 when you
  * should scroll the scrollback instead. */

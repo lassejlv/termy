@@ -152,6 +152,10 @@ impl Terminal {
             ([b'"'], b'v') => self.report_displayed_extent(),
             ([b'&'], b'u') => self.report_supplemental_set(),
             ([b'>'], b'g') => self.report_format_keys(raw),
+            ([b'\''], b'z') => self.enable_locator(params),
+            ([b'\''], b'{') => self.select_locator_events(params),
+            ([b'\''], b'w') => self.set_locator_filter(params),
+            ([b'\''], b'|') => self.request_locator(),
             ([b'>'], b'e') => self.set_margin_options(params),
             ([b'?'], b'e') => {
                 let options = self.modes.margin_options;
@@ -201,6 +205,9 @@ impl Terminal {
             }
             15 => self.reply(format_args!("\x1b[?13n")),
             25 => self.report_udk_status(),
+            // A locator is there, and it is a mouse.
+            55 => self.reply(format_args!("\x1b[?50n")),
+            56 => self.reply(format_args!("\x1b[?57;1n")),
             // DECMSR: no macro space; DECCKSR: a memory checksum of nothing.
             62 => self.reply(format_args!("\x1b[0*{{")),
             63 => {

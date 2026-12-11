@@ -467,6 +467,36 @@ fn mouse_highlight_tracking() {
 }
 
 #[test]
+fn dec_locator() {
+    let t = termy_terminal_new(40, 10, 0);
+    let press = TermyMouseEvent {
+        action: TERMY_MOUSE_PRESS,
+        button: TERMY_MOUSE_BUTTON_LEFT,
+        mods: 0,
+        col: 4,
+        row: 2,
+        has_pixel: false,
+        pixel_x: 0,
+        pixel_y: 0,
+    };
+    unsafe {
+        assert!(!termy_terminal_locator_event(t, &press));
+        let s = b"\x1b[1'z\x1b[1'{";
+        assert_eq!(termy_terminal_feed(t, s.as_ptr(), s.len()), TERMY_OK);
+        assert!(termy_terminal_locator_event(t, &press));
+        let (mut buf, mut len) = ([0u8; 32], 0);
+        assert_eq!(
+            termy_terminal_read_output(t, buf.as_mut_ptr(), 32, &mut len),
+            TERMY_OK
+        );
+        assert_eq!(&buf[..len], b"\x1b[2;4;3;5;1&w");
+        assert!(!termy_terminal_locator_event(std::ptr::null_mut(), &press));
+        assert!(!termy_terminal_locator_event(t, std::ptr::null()));
+        termy_terminal_free(t);
+    }
+}
+
+#[test]
 fn user_defined_keys() {
     let src = "[security]\nallow_udk = true\n";
     unsafe {

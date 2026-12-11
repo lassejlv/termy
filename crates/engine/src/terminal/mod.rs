@@ -26,6 +26,7 @@ mod kitty_clipboard;
 mod line_size;
 mod lines;
 mod links;
+mod locator;
 mod memo;
 mod modes;
 mod notify;
@@ -249,6 +250,7 @@ pub struct Terminal {
     udk: udk::Udk,
     kitty_clipboard: kitty_clipboard::KittyClipboard,
     highlight: Option<highlight::Highlight>,
+    locator: locator::Locator,
     /// The window's font, for OSC 50 queries.
     font: Option<(String, f32)>,
     user_vars: iterm::UserVars,
@@ -346,6 +348,7 @@ impl Terminal {
             udk: Default::default(),
             kitty_clipboard: Default::default(),
             highlight: None,
+            locator: locator::Locator::default(),
             font: None,
             user_vars: Default::default(),
             session_status: Default::default(),

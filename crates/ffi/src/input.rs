@@ -595,6 +595,18 @@ pub unsafe extern "C" fn termy_terminal_mouse_highlight(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_locator_event(
+    t: *mut TermyTerminal,
+    ev: *const TermyMouseEvent,
+) -> bool {
+    query(false, || {
+        let ev = unsafe { as_ref(ev) }.ok()?.to_engine().ok()?;
+        let t = unsafe { as_mut(t) }.ok()?.get_mut().ok()?;
+        Some(t.locator_event(&ev))
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn termy_terminal_mouse_highlight_range(
     t: *const TermyTerminal,
     start_x: *mut u16,
