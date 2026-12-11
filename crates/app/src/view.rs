@@ -23,7 +23,6 @@ use crate::pane::Pane;
 use crate::reload::Notice;
 use crate::screen::Double;
 use crate::tabbar::tab_row;
-use crate::tabs::{Closing, Confirm};
 
 /// Height of a tab, the new-tab button and the confirm buttons, in points.
 pub const CONTROL: f32 = 26.0;
@@ -114,8 +113,8 @@ pub fn view(s: &Term, cx: &mut Cx<Term>) -> El {
                 .fill(tint),
         );
     }
-    if s.confirm.is_some() {
-        root = root.child(confirm_box(s));
+    for layer in crate::overlay::view(s, band.bottom(), blur) {
+        root = root.child(layer);
     }
     root
 }
@@ -386,102 +385,6 @@ fn notice_box(s: &Term, notice: &Notice) -> El {
                     0.06,
                 )))
                 .shadow(6.0, 20.0, rune::Color::BLACK.alpha(0.28)),
-        )
-}
-
-/// A close waiting for the user: what closes and what still runs there, Cancel and a red
-/// Close. Enter closes and Escape cancels.
-fn confirm_box(s: &Term) -> El {
-    let Some(confirm) = &s.confirm else {
-        return el();
-    };
-    let theme = s.theme();
-    let fg = color(theme.foreground);
-    let style = TextStyle {
-        size: 13.0,
-        line_height: 18.0,
-        ..s.metrics.ui
-    };
-    let (what, why, no, yes, accent) = match confirm {
-        Confirm::Close(closing, program) => (
-            match closing {
-                Closing::Pane(_) => "Close this pane?",
-                Closing::Tab(_) => "Close this tab?",
-                Closing::Window => "Close this window?",
-            },
-            match program {
-                Some(program) => format!("{program} is still running."),
-                None if s.tabs.len() > 1 => format!("Its {} tabs close with it.", s.tabs.len()),
-                None => "Its shell closes with it.".to_owned(),
-            },
-            "Cancel",
-            "Close",
-            theme.palette[1],
-        ),
-        Confirm::ClipboardRead(id, _) => (
-            "Allow reading the clipboard?",
-            format!(
-                "A program in {} wants to read what you copied.",
-                s.where_pane(*id)
-            ),
-            "Deny",
-            "Allow",
-            theme.palette[4],
-        ),
-    };
-    let accent = color(accent);
-    let button =
-        |key: &'static str, label: &'static str, fill: rune::Color, ink: rune::Color, yes: bool| {
-            el().key(key)
-                .h(CONTROL)
-                .px(14.0)
-                .radius(6.0)
-                .center()
-                .fill(fill)
-                .on_press(move |s: &mut Term, tx: &mut Tx| {
-                    tx.instant();
-                    s.answer(yes, tx);
-                })
-                .child(text(label).font(style).color(ink))
-        };
-    let bg = color(theme.background);
-    el().key("confirm-layer")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .fill(bg.alpha(0.4))
-        .center()
-        .child(
-            col()
-                .key("confirm")
-                .w(320.0)
-                .padding(16.0)
-                .gap(12.0)
-                .radius(10.0)
-                .fill(bg)
-                .border(1.0, fg.alpha(0.10))
-                .child(
-                    text(what)
-                        .font(TextStyle {
-                            weight: 500.0,
-                            ..style
-                        })
-                        .color(fg),
-                )
-                .child(
-                    text(why)
-                        .font(style)
-                        .color(fg.alpha(quiet(s)))
-                        .w_full()
-                        .wrap(),
-                )
-                .child(
-                    row()
-                        .gap(8.0)
-                        .child(spacer())
-                        .child(button("cancel", no, fg.alpha(0.08), fg, false))
-                        .child(button("yes", yes, accent, bg, true)),
-                ),
         )
 }
 

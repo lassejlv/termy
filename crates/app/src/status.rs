@@ -103,13 +103,17 @@ impl Term {
         pane.work.blocked = blocked;
         let urgent = matches!(summary, Some(StatusState::Blocked | StatusState::Error));
         let quiet = pane.work.notified.is_some_and(|at| now - at < NOTIFY_EVERY);
-        if !focused && urgent && was != summary && !quiet {
+        let speak = !focused && urgent && was != summary && !quiet;
+        if speak {
             pane.work.notified = Some(now);
             if let Some(window) = &self.window {
                 window.flash(true);
             }
         }
         self.update_taskbar();
+        if speak {
+            self.post_status(id);
+        }
     }
 
     /// The window's taskbar button (the Dock icon on macOS): the most pressing progress of any
@@ -121,12 +125,17 @@ impl Term {
         let panes = || self.tabs.iter().flat_map(|t| &t.panes);
         let progress = if self.config.window.progress_indicator {
             panes()
-                .filter_map(|p| p.work.progress.map(|(p, _)| taskbar_progress(p.state)))
+                .filter_map(|p| {
+                    p.work
+                        .progress
+                        .map(|(p, _)| taskbar_progress(p.state, p.value))
+                })
                 .max_by_key(|p| match p {
-                    TaskbarProgress::None => 0,
-                    TaskbarProgress::Busy => 1,
-                    TaskbarProgress::Paused => 2,
-                    TaskbarProgress::Error => 3,
+                    TaskbarProgress::None => (0, 0),
+                    TaskbarProgress::Normal(percent) => (1, *percent),
+                    TaskbarProgress::Busy => (2, 0),
+                    TaskbarProgress::Paused => (3, 0),
+                    TaskbarProgress::Error => (4, 0),
                 })
                 .unwrap_or_default()
         } else {
@@ -145,11 +154,12 @@ impl Term {
     }
 }
 
-/// What a taskbar shows for a progress state: it has no percentages.
-fn taskbar_progress(state: ProgressState) -> TaskbarProgress {
+/// What a taskbar shows for a progress state and its percent.
+fn taskbar_progress(state: ProgressState, percent: u8) -> TaskbarProgress {
     match state {
         ProgressState::None => TaskbarProgress::None,
-        ProgressState::Normal | ProgressState::Indeterminate => TaskbarProgress::Busy,
+        ProgressState::Normal => TaskbarProgress::Normal(percent),
+        ProgressState::Indeterminate => TaskbarProgress::Busy,
         ProgressState::Paused => TaskbarProgress::Paused,
         ProgressState::Error => TaskbarProgress::Error,
     }

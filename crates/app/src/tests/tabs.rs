@@ -296,11 +296,17 @@ fn closing_a_running_program_asks_first() {
     assert_eq!(rt.state.pane().running().as_deref(), Some("cat"));
     press(&mut rt, Key::Command('w'), ctrl_shift());
     assert!(rt.state.confirm.is_some(), "a close to confirm");
-    press(&mut rt, Key::Escape, Mods::default());
+    let dialog = rt.state.extras.asking.as_ref().expect("a native dialog");
+    assert_eq!(dialog.message, "Close this pane?");
+    assert_eq!(dialog.detail, "cat is still running. Closing ends it.");
+    assert_eq!(dialog.buttons, ["Cancel", "Close"]);
+    press(&mut rt, Key::Enter, Mods::default());
+    assert!(rt.state.confirm.is_some(), "keys don't answer it");
+    answer(&mut rt, Some(0));
     assert!(rt.state.confirm.is_none());
     assert!(rt.take_shell_request().is_none(), "cancelled");
     press(&mut rt, Key::Command('w'), ctrl_shift());
-    press(&mut rt, Key::Enter, Mods::default());
+    answer(&mut rt, Some(1));
     assert_eq!(rt.take_shell_request(), Some(Shell::Close));
 }
 
@@ -383,7 +389,9 @@ fn warn_on_quit_asks_before_every_close_of_the_window() {
         rt.state.confirm,
         Some(Confirm::Close(Closing::Window, None))
     ));
-    assert!(rt.find("confirm").is_some());
+    let dialog = rt.state.extras.asking.as_ref().expect("a native dialog");
+    assert_eq!(dialog.message, "Close this window?");
+    assert!(rt.find("confirm").is_none(), "nothing drawn in the window");
 }
 
 #[test]

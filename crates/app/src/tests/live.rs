@@ -122,7 +122,7 @@ fn a_new_config_applies_its_theme_font_cursor_and_padding_live() {
 }
 
 #[test]
-fn a_broken_config_file_keeps_the_config_and_shows_a_notice() {
+fn a_broken_config_file_keeps_the_config_and_raises_an_alert() {
     let dir = std::env::temp_dir().join(format!("termy-reload-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("config.toml");
@@ -135,20 +135,25 @@ fn a_broken_config_file_keeps_the_config_and_shows_a_notice() {
     assert_eq!(background(&mut rt), gruvbox.background);
     assert!(rt.state.notice.is_none());
     std::fs::write(&path, "[theme\nname = \"nord\"\n").unwrap();
-    rt.update(move |s, tx| s.reload_from(&path, tx));
+    let p = path.clone();
+    rt.update(move |s, tx| s.reload_from(&p, tx));
     rt.frame(FRAME);
     assert_eq!(
         background(&mut rt),
         gruvbox.background,
         "the old config stays"
     );
-    let notice = rt
-        .state
-        .notice
-        .as_ref()
-        .map(|n| n.text.clone())
-        .unwrap_or_default();
-    assert!(notice.contains("keeping the previous config"), "{notice}");
+    let dialog = rt.state.extras.asking.as_ref().expect("a native alert");
+    assert!(dialog.detail.contains("config.toml:"), "{}", dialog.detail);
+    assert!(
+        rt.state.notice.is_none(),
+        "nothing drawn in the window for it"
+    );
+    answer(&mut rt, Some(1));
+    // A key the config doesn't know is a warning: a notice that takes no input and times out.
+    std::fs::write(&path, "[theme]\nname = \"gruvbox-dark\"\nfrobnicate = 1\n").unwrap();
+    rt.update(move |s, tx| s.reload_from(&path, tx));
+    rt.frame(FRAME);
     assert!(
         rt.elements()
             .iter()

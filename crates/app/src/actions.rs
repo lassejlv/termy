@@ -2,13 +2,11 @@
 //! search, scrolling through history and between prompts, selecting the last command's
 //! output, clearing the scrollback, and tabs and panes.
 
-use std::sync::atomic::{AtomicU32, Ordering};
-
-use rune::{Tx, WindowSpec, open_window};
+use rune::Tx;
 use termy_engine::config::Action;
 use termy_engine::{Direction, Point, SelectionMode};
 
-use crate::app::{self, Term, View};
+use crate::app::{Term, View};
 use crate::layout::Axis;
 use crate::metrics::Metrics;
 use crate::screen::Screen;
@@ -81,6 +79,16 @@ impl Term {
                 let shown = crate::chrome::shows_tabs(self.tab_bar(), self.tabs.len());
                 self.tab_bar_shown = Some(!shown);
             }
+            Action::Quit
+            | Action::MinimizeWindow
+            | Action::RestartApp
+            | Action::SwitchTheme
+            | Action::PrettifyConfig
+            | Action::AppInfo
+            | Action::CheckForUpdates
+            | Action::ViewReleaseNotes
+            | Action::BrowseReleaseNotes
+            | Action::SetDefaultTerminal => self.run_app_action(action, tx),
         }
         if !self.closed {
             self.update_title(tx);
@@ -199,11 +207,10 @@ impl Term {
 
     /// Opens another window, its shell in this one's working directory (OSC 7).
     fn new_window(&self) {
-        static NEXT: AtomicU32 = AtomicU32::new(2);
-        let key = format!("termy-{}", NEXT.fetch_add(1, Ordering::Relaxed));
-        open_window(WindowSpec::from_app(
-            key,
-            app::app(self.config.clone(), self.pane().cwd.clone(), None),
-        ));
+        crate::platform::launch::open_window(
+            self.config.clone(),
+            self.pane().cwd.clone(),
+            Vec::new(),
+        );
     }
 }

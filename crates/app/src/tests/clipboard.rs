@@ -43,8 +43,14 @@ fn a_read_waits_for_the_user_to_allow_it() {
         "nothing is sent before the answer"
     );
     assert_eq!(rt.state.where_pane(rt.state.tab().focus), "this window");
-    press(&mut rt, Key::Enter, Mods::default());
-    rt.frame(FRAME);
+    let dialog = rt.state.extras.asking.as_ref().expect("a native dialog");
+    assert_eq!(dialog.message, "Allow reading the clipboard?");
+    assert_eq!(
+        dialog.detail,
+        "A program in this window wants to read what you copied."
+    );
+    assert_eq!(dialog.buttons, ["Deny", "Allow"]);
+    answer(&mut rt, Some(1));
     assert!(rt.state.confirm.is_none());
     let reply = String::from_utf8(sent(&mut rt)).unwrap();
     assert!(reply.starts_with("\x1b]52;c;"), "{reply:?}");
@@ -56,8 +62,7 @@ fn a_refused_read_sends_nothing() {
     let (mut rt, _board) = window(ClipboardRead::Ask);
     feed(&mut rt, READ);
     assert!(asking(&rt));
-    press(&mut rt, Key::Escape, Mods::default());
-    rt.frame(FRAME);
+    answer(&mut rt, None);
     assert!(rt.state.confirm.is_none());
     assert!(sent(&mut rt).is_empty());
     let pending = rt

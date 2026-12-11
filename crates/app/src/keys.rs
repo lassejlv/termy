@@ -19,12 +19,13 @@ pub fn on_key(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
         hinted |= relink(s, &ev.mods, modifier, pressed);
     }
     if s.confirm.is_some() {
+        // Its native dialog takes the answer; the terminal gets no keys meanwhile.
         s.taken.add(tx.physical_key(), &ev.key);
-        match ev.key {
-            RuneKey::Enter => s.answer(true, tx),
-            RuneKey::Escape => s.answer(false, tx),
-            _ => {}
-        }
+        return true;
+    }
+    if s.extras.picker.is_some() {
+        s.taken.add(tx.physical_key(), &ev.key);
+        crate::themes::on_key(s, ev, tx);
         return true;
     }
     let alt_screen = s.pane().modes.alt_screen;

@@ -62,6 +62,12 @@ pub const SCENES: &[Scene] = &[
             local.echo = true;
         }
     }),
+    ("update", crate::platform_scenes::update),
+    ("update-latest", crate::platform_scenes::update_latest),
+    ("themes", crate::platform_scenes::themes),
+    ("debug-overlay", crate::platform_scenes::debug),
+    ("link-preview", crate::platform_scenes::link_preview),
+    ("scrollbar", crate::platform_scenes::scrollbar),
 ];
 
 /// DECDHL, DECDWL and DECSWL rows, as vttest's banner pages draw them.

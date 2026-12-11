@@ -68,10 +68,10 @@ impl Term {
             Err(ConfigError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
                 (Some(Config::default()), None)
             }
-            Err(e) => (
-                None,
-                Some(format!("{name}: {e}; keeping the previous config")),
-            ),
+            Err(e) => {
+                self.config_unreadable(format!("{name}: {e}"));
+                (None, None)
+            }
         };
         self.notice = problem.map(|text| Notice {
             text,

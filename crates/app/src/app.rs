@@ -98,6 +98,8 @@ pub struct Term {
     pub(crate) window: Option<WindowHandle>,
     /// Scratch for encoded input.
     out: Vec<u8>,
+    /// The platform features' state: notifications, placement, updates, overlays.
+    pub extras: crate::extras::Extras,
 }
 
 /// How a refresh moves the view through history.
@@ -120,9 +122,15 @@ pub enum View {
 /// Rune's built-in Inter, which nothing in the window uses.
 static SYMBOLS: &[&[u8]] = &[include_bytes!("../assets/SymbolsNerdFontMono-Regular.ttf")];
 
-/// A window of `[window] width` x `height` running a shell in `cwd` (the home directory when
-/// none), showing `notice` (a problem with the config file, or its migration) for a while.
-pub fn app(config: Config, cwd: Option<PathBuf>, notice: Option<Notice>) -> App<Term> {
+/// A window of `[window] width` x `height` running a shell (or `command`) in `cwd` (the home
+/// directory when none), showing `notice` (a problem with the config file, or its migration)
+/// for a while.
+pub fn app(
+    config: Config,
+    cwd: Option<PathBuf>,
+    command: Vec<String>,
+    notice: Option<Notice>,
+) -> App<Term> {
     let scale = rune::displays().first().map_or(1.0, |d| d.scale as f32);
     let metrics = Metrics::measure(&config, scale);
     let os = std::env::consts::OS;
@@ -144,6 +152,7 @@ pub fn app(config: Config, cwd: Option<PathBuf>, notice: Option<Notice>) -> App<
     let app = hooks(App::new(spec).init(move || {
         let mut term = Term::new(config, &metrics);
         term.tab_mut().panes[0].cwd = cwd;
+        term.tab_mut().panes[0].command = command;
         term.notice = notice;
         term.trace = traced;
         term
@@ -235,6 +244,7 @@ impl Term {
             title: String::new(),
             window: None,
             out: Vec::new(),
+            extras: Default::default(),
         }
     }
 
@@ -510,6 +520,7 @@ impl Term {
     fn events(&mut self, now: f64, tx: &mut Tx) -> bool {
         let (mut bells, mut notified, mut resize, mut titled) =
             (Vec::new(), Vec::new(), None, false);
+        let mut messages = Vec::new();
         let (active, current) = (self.active, self.tab().focus);
         let alone = self.tabs.len() == 1 && self.tabs[0].panes.len() == 1;
         let mut reads = Vec::new();
@@ -547,7 +558,10 @@ impl Term {
                                 reads.push((id, selection, true))
                             }
                             Event::ResizeRequest { cols, rows } => request = Some((cols, rows)),
-                            Event::Notification { .. } => notified.push(id),
+                            Event::Notification { title, body } => {
+                                notified.push(id);
+                                messages.push((id, title, body));
+                            }
                             _ => {}
                         }
                     }
@@ -624,6 +638,13 @@ impl Term {
             || shaped;
         for pane in notified.into_iter().chain(elsewhere) {
             self.program_notified(pane);
+        }
+        for (pane, title, body) in messages {
+            self.system_notify(
+                pane,
+                crate::platform::system_notify::Note::message(title, body),
+                false,
+            );
         }
 
         // A bell in a pane on screen tints the window for a moment: one wake to end it, at
@@ -761,6 +782,7 @@ fn poll(s: &mut Term, now: f64, tx: &mut Tx) -> bool {
     for id in ids {
         changed |= s.on_pane(id, |s| !s.holding(now, tx) && s.refresh(View::Keep, false));
     }
+    changed |= s.poll_extras(now, !changed, tx);
     if changed && let Some(trace) = &s.trace {
         trace.borrow_mut().changed();
     }

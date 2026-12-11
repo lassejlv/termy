@@ -50,6 +50,13 @@ fn feed(rt: &mut Runtime<Term>, bytes: &str) {
     rt.frame(FRAME);
 }
 
+/// Answers the native dialog up (headless, it waits in `Extras::asking`) with button `choice`.
+fn answer(rt: &mut Runtime<Term>, choice: Option<usize>) {
+    assert!(rt.state.extras.asking.is_some(), "a dialog is up");
+    rt.update(move |s, tx| s.answer_asked(choice, tx));
+    rt.frame(FRAME);
+}
+
 fn press(rt: &mut Runtime<Term>, key: Key, mods: Mods) {
     rt.key(KeyEvent { key, mods });
     rt.frame(FRAME);
@@ -294,6 +301,7 @@ fn the_working_directory_follows_osc_7() {
 
 mod bidi;
 mod clipboard;
+mod extras;
 mod input;
 mod links;
 mod live;

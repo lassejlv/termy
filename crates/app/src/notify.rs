@@ -32,6 +32,7 @@ impl Term {
         if n.occasion != Occasion::Always && self.focused {
             return;
         }
+        self.post_desktop_notification(pane, &n);
         self.program_notified(pane);
     }
 
