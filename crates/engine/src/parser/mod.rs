@@ -169,6 +169,12 @@ impl Parser {
                     }
                     if let Some(end) = self.csi_complete(p, bytes, i + 2) {
                         i = end;
+                        // Colored output: text usually follows the sequence directly.
+                        if let Some(0x20..=0x7e) = bytes.get(i) {
+                            let n = scan::printable_run(&bytes[i..]);
+                            p.print_ascii(&bytes[i..i + n]);
+                            i += n;
+                        }
                         continue;
                     }
                     // Complete control sequences are handled without leaving the ground loop.
