@@ -73,6 +73,7 @@ pub struct Pane {
     pub program_id: String,
     pub context: String,
     pub user_vars: Vec<(String, String)>,
+    pub logging: crate::logging::Logging,
 }
 
 impl Pane {
@@ -110,6 +111,7 @@ impl Pane {
             program_id: String::new(),
             context: String::new(),
             user_vars: Vec::new(),
+            logging: Default::default(),
         }
     }
 

@@ -42,6 +42,7 @@ impl Term {
                 let mut tint = None;
                 let (mut mime_read, mut mime_write) = (false, false);
                 let (mut vars, mut contexts) = (false, false);
+                let (mut logging, mut rotate) = (None, false);
                 let id = pane.id;
                 pane.backend.with_terminal(|t| {
                     let rings = t.bell_volume() > 1;
@@ -66,6 +67,8 @@ impl Term {
                             Event::UserVar { .. } => vars = true,
                             Event::Contexts => contexts = true,
                             Event::WindowOp(_) => {}
+                            Event::Logging(on) => logging = Some(on),
+                            Event::LogFile(_) => rotate = true,
                             Event::Cwd(path) => cwd = Some(PathBuf::from(path)),
                             Event::Title(text) => title = Some(text),
                             Event::ClipboardStore {
@@ -141,6 +144,11 @@ impl Term {
                         marks = Some((command_running(t), line, t.at_prompt()));
                     }
                 });
+                if rotate || logging.is_some() {
+                    let enabled = self.config.security.allow_log_file
+                        && logging.unwrap_or(pane.logging.active());
+                    pane.logging.update(&pane.backend, enabled, rotate);
+                }
                 if let Some((running, line, at_prompt)) = marks {
                     titled |= running != pane.command_running || line != pane.command_line;
                     pane.command_running = running;

@@ -27,6 +27,7 @@ mod images;
 mod keys;
 mod layout;
 mod links;
+mod logging;
 mod metrics;
 mod motion;
 mod mouse;

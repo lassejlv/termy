@@ -108,6 +108,9 @@ impl Term {
         let security = (new.security != old.security).then_some(new.security);
         let utf8 = (new.terminal.utf8 != old.terminal.utf8).then_some(new.terminal.utf8);
         for pane in self.tabs.iter_mut().flat_map(|t| &mut t.panes) {
+            if security.is_some_and(|policy| !policy.allow_log_file) {
+                pane.logging.update(&pane.backend, false, false);
+            }
             pane.backend.with_terminal(|t| {
                 if let Some(c) = cursor {
                     t.set_default_cursor(c.shape, c.blink);
