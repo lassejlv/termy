@@ -49,6 +49,7 @@ mod status;
 mod styles;
 mod sync;
 mod tabs;
+mod text_size;
 mod udk;
 mod vt;
 mod window;

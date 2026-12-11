@@ -189,6 +189,17 @@ fn noise(rng: &mut Rng, len: usize) -> Vec<u8> {
         b"\x1b]1337;MultipartFile=inline=1",
         b"\x1b]1337;FilePart=R0lGODlh",
         b"\x1b]1337;FileEnd",
+        b"\x1b]66;w=2;",
+        b"\x1b]66;w=1;",
+        b"\x1b]66;s=2:w=5;",
+        b"\x1b]66;w=2:c=1;",
+        b"\x1b[?45h",
+        b"\x1b[?1045h",
+        b"\x1b9",
+        b"\x1b6",
+        b"\x1bP1$t3;9;1;@;@;H;0;0;@;BBBB",
+        b"\x1b[1'z",
+        b"\x1b[2$w",
         b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+P+/HgAFhAJ/wlseKgAAAABJRU5ErkJggg==",
     ];
     let mut out = Vec::with_capacity(len + 16);

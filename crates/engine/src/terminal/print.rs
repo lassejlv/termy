@@ -511,7 +511,7 @@ impl Terminal {
         self.fit_cursor();
     }
 
-    fn put_char(&mut self, c: char, props: Props) {
+    pub(super) fn put_char(&mut self, c: char, props: Props) {
         let width = props.width() as u16;
         if self.cursor.pending_wrap {
             self.wrap();

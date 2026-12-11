@@ -121,6 +121,7 @@ impl Terminal {
             60..=62 => self.report_allowed(command, rest, st),
             50 => self.osc_font(rest, st),
             52 => self.osc_clipboard(rest),
+            66 => self.osc_text_size(rest),
             99 => self.osc_kitty_notification(rest, st),
             104 => self.osc_reset_palette(rest),
             105 => self.osc_reset_special(rest),

@@ -63,6 +63,11 @@ impl Props {
         self.0 & 0b11
     }
 
+    /// The same code point at another width (OSC 66 `w`), 0-2.
+    pub fn with_width(self, width: u8) -> Props {
+        Props(self.0 & !0b11 | width & 0b11)
+    }
+
     #[inline]
     pub fn class(self) -> ClusterClass {
         match (self.0 >> 2) & 0b1111 {
