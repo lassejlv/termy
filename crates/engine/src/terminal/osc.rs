@@ -9,6 +9,8 @@ use crate::terminal::event::Event;
 const MAX_TITLE: usize = 4096;
 /// Longest hyperlink URI accepted, in bytes.
 const MAX_URI: usize = 8192;
+/// Longest hyperlink `id=` accepted, in bytes.
+const MAX_LINK_ID: usize = 256;
 
 /// An OSC 8 hyperlink.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -197,13 +199,13 @@ impl Terminal {
     /// OSC 8 ; params ; uri — an empty URI ends the link.
     fn osc_hyperlink(&mut self, rest: &[u8]) {
         let (params, uri) = split_once(rest, b';');
-        let link = if uri.is_empty() || uri.len() > MAX_URI {
+        let id = params
+            .split(|&b| b == b':')
+            .find_map(|kv| kv.strip_prefix(b"id="))
+            .unwrap_or_default();
+        let link = if uri.is_empty() || uri.len() > MAX_URI || id.len() > MAX_LINK_ID {
             0
         } else {
-            let id = params
-                .split(|&b| b == b':')
-                .find_map(|kv| kv.strip_prefix(b"id="))
-                .unwrap_or_default();
             let key = Hyperlink {
                 id: String::from_utf8_lossy(id).into_owned(),
                 uri: String::from_utf8_lossy(uri).into_owned(),

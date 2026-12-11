@@ -264,6 +264,17 @@ fn hyperlink_ids() {
 }
 
 #[test]
+fn oversized_hyperlink_ids_and_uris_are_ignored() {
+    let id = "i".repeat(256);
+    let mut t = run(10, 1, &format!("\x1b]8;id={id};http://x\x07a"));
+    assert_eq!(t.hyperlink(&cell(&t, 0, 0)).unwrap().id(), Some(&id[..]));
+    t.feed(format!("\x1b]8;id={id}i;http://x\x07b").as_bytes());
+    assert_eq!(t.hyperlink(&cell(&t, 1, 0)), None);
+    t.feed(format!("\x1b]8;;http://{}\x07c", "x".repeat(8192)).as_bytes());
+    assert_eq!(t.hyperlink(&cell(&t, 2, 0)), None);
+}
+
+#[test]
 fn vt52_mode() {
     let mut t = term(10, 5);
     t.feed(b"\x1b[?2l\x1bY$%X\x1bA\x1bDY\x1bHZ\x1bZ");
