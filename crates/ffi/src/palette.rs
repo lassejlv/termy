@@ -120,3 +120,21 @@ pub unsafe extern "C" fn termy_terminal_color(
         unsafe { write(out, color.ok_or(Error::NOT_FOUND)?.into()) }
     })
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_special_color_modes(t: *const TermyTerminal) -> u8 {
+    crate::abi::query(0x1f, || {
+        Some(unsafe { terminal(t) }.ok()?.palette().special_modes)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_tab_color(
+    t: *const TermyTerminal,
+    out: *mut TermyRgb,
+) -> TermyResult {
+    call(|| {
+        let color = unsafe { terminal(t) }?.tab_color();
+        unsafe { write(out, color.ok_or(Error::NOT_FOUND)?.into()) }
+    })
+}

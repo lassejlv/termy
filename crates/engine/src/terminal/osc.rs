@@ -110,6 +110,7 @@ impl Terminal {
             }
             4 => self.osc_palette(rest, st),
             5 => self.osc_special_colors(rest, st),
+            6 | 106 => self.osc_special_modes(command, rest),
             7 => self.osc_cwd(rest),
             8 => self.osc_hyperlink(rest),
             9 => self.osc_notify(rest),

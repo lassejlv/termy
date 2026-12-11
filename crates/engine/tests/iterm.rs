@@ -233,3 +233,25 @@ fn session_status_maps_onto_the_root_record() {
     );
     assert!(events(&mut t).contains(&Event::ProgramStatus));
 }
+
+#[test]
+fn tab_color() {
+    let mut t = term(20, 3);
+    t.feed(b"\x1b]6;1;bg;red;brightness;255\x07\x1b]6;1;bg;blue;brightness;300\x07");
+    assert_eq!(t.tab_color(), Some(Rgb::new(255, 0, 255)));
+    assert_eq!(
+        events(&mut t).last(),
+        Some(&Event::TabColor(Some(Rgb::new(255, 0, 255))))
+    );
+    t.feed(b"\x1b]6;1;bg;teal;brightness;9\x07\x1b]6;1;bg;green;brightness\x07");
+    assert_eq!(
+        t.tab_color(),
+        Some(Rgb::new(255, 0, 255)),
+        "bad channels are ignored"
+    );
+    t.feed(b"\x1b]6;1;bg;*;default\x07");
+    assert_eq!(
+        (t.tab_color(), events(&mut t)),
+        (None, vec![Event::TabColor(None)])
+    );
+}

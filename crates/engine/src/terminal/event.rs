@@ -71,6 +71,8 @@ pub enum Event {
     /// OSC 1337 `File=` without `inline=1`: the program offers the user a file named `name`
     /// (may be empty), at most 8 MiB like every event's payload. Never save it without asking.
     FileDownload { name: String, data: Vec<u8> },
+    /// iTerm2's OSC 6 tab color changed (`Terminal::tab_color`; `None`: the default).
+    TabColor(Option<super::Rgb>),
 }
 
 impl Event {
@@ -101,6 +103,7 @@ impl Event {
             Event::FontChange(_) => None,
             Event::ClipboardWrite => Some(14),
             Event::ClipboardMimeRead => Some(15),
+            Event::TabColor(_) => Some(16),
             Event::ClipboardStore { selection, .. } => Some(256 + *selection as usize),
             Event::ClipboardLoad { selection } => Some(512 + *selection as usize),
             Event::ClipboardReadRequest { .. } => Some(4),
@@ -132,7 +135,8 @@ impl Event {
             | Event::Logging(_)
             | Event::FontChange(_)
             | Event::ClipboardWrite
-            | Event::ClipboardMimeRead => 0,
+            | Event::ClipboardMimeRead
+            | Event::TabColor(_) => 0,
         }
     }
 }

@@ -5,8 +5,8 @@
 //! program reach files, the network or iTerm2's own UI are not supported (docs/PROTOCOLS.md).
 
 use super::event::Event;
-use super::osc::{plain_text, split_once};
-use super::{CursorShape, Terminal, WindowOp, base64};
+use super::osc::{number, plain_text, split_once};
+use super::{CursorShape, Rgb, Terminal, WindowOp, base64};
 use crate::grid::ShellMarks;
 
 /// Most user variables kept; setting another drops the oldest.
@@ -110,6 +110,37 @@ impl Terminal {
             }
             _ => {}
         }
+    }
+
+    /// iTerm2's tab color, one channel at a time: `OSC 6 ; 1 ; bg ; red|green|blue ;
+    /// brightness ; N ST` (0-255, the others from the current color or black), and
+    /// `OSC 6 ; 1 ; bg ; * ; default ST` for none.
+    pub(super) fn osc_tab_color(&mut self, rest: &[u8]) {
+        let mut parts = rest.split(|&b| b == b';');
+        let (channel, what, value) = (parts.next(), parts.next(), parts.next());
+        let color = match (channel, what, value.and_then(number)) {
+            (Some(b"*"), Some(b"default"), _) => None,
+            (Some(channel), Some(b"brightness"), Some(v)) => {
+                let (mut c, v) = (self.tab_color.unwrap_or_default(), v.min(255) as u8);
+                match channel {
+                    b"red" => c.r = v,
+                    b"green" => c.g = v,
+                    b"blue" => c.b = v,
+                    _ => return,
+                }
+                Some(c)
+            }
+            _ => return,
+        };
+        if color != self.tab_color {
+            self.tab_color = color;
+            self.events.push(Event::TabColor(color));
+        }
+    }
+
+    /// The tab color the program set (iTerm2's OSC 6), for the tab or the title bar.
+    pub fn tab_color(&self) -> Option<Rgb> {
+        self.tab_color
     }
 
     /// The badge OSC 1337 SetBadgeFormat set: text to draw large and faint over the terminal

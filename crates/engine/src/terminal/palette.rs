@@ -31,6 +31,10 @@ pub struct Palette {
     /// xterm's special colors for bold, underlined, blinking, reverse and italic text
     /// (OSC 5, OSC 4 256-260); `None`: not used.
     pub special: [Option<Rgb>; 5],
+    /// Which special colors are in use (OSC 6 / 106, xterm's colorBDMode ... colorITMode):
+    /// bit `i` for `special[i]`, all on by default; bit 5 is colorAttrMode, a special color
+    /// overriding the cell's SGR color (off by default).
+    pub special_modes: u8,
     /// kitty's visual bell color.
     pub visual_bell: Option<Rgb>,
     /// xterm's pointer (OSC 13/14) and Tektronix (OSC 15/16/18) colors: kept so queries
@@ -83,6 +87,7 @@ impl Default for Palette {
             selection_background: None,
             selection_foreground: None,
             special: [None; 5],
+            special_modes: 0x1f,
             visual_bell: None,
             pointer_foreground: None,
             pointer_background: None,

@@ -129,3 +129,17 @@ fn the_color_stack() {
     t.feed(b"\x1bc");
     assert_eq!(ask(&mut t, "\x1b[#R"), "\x1b[0;0#Q");
 }
+
+#[test]
+fn special_color_modes() {
+    let mut t = term(20, 3);
+    assert_eq!(t.palette().special_modes, 0x1f);
+    t.feed(b"\x1b]6;0;0;4;0\x07\x1b]106;5;1\x1b\\");
+    assert_eq!(t.palette().special_modes, 0b10_1110);
+    t.feed(b"\x1b]106;0;1;6;1;x;1\x07");
+    assert_eq!(
+        t.palette().special_modes,
+        0b10_1111,
+        "bad numbers are skipped"
+    );
+}

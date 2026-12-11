@@ -747,3 +747,23 @@ fn colors_beyond_the_palette() {
         termy_terminal_free(t);
     }
 }
+
+#[test]
+fn special_color_modes_and_tab_color() {
+    let t = new(10, 3);
+    let mut c = TermyRgb::default();
+    unsafe {
+        assert_eq!(termy_terminal_special_color_modes(t), 0x1f);
+        assert_eq!(termy_terminal_tab_color(t, &mut c), TERMY_ERR_NOT_FOUND);
+        feed(t, b"\x1b]106;1;0\x07\x1b]6;1;bg;green;brightness;128\x07");
+        assert_eq!(termy_terminal_special_color_modes(t), 0x1d);
+        assert_eq!(termy_terminal_tab_color(t, &mut c), TERMY_OK);
+        assert_eq!((c.r, c.g, c.b), (0, 128, 0));
+        let mut ev = std::mem::zeroed::<TermyEvent>();
+        assert!(termy_terminal_next_event(t, &mut ev));
+        assert_eq!((ev.kind, ev.len), (TERMY_EVENT_TAB_COLOR, 0));
+        assert_eq!(termy_terminal_special_color_modes(null()), 0x1f);
+        assert_eq!(termy_terminal_tab_color(null(), &mut c), TERMY_ERR_NULL);
+        termy_terminal_free(t);
+    }
+}

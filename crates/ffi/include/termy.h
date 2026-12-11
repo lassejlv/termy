@@ -334,6 +334,7 @@ typedef uint32_t termy_event_kind_t;
 #define TERMY_EVENT_FILE_DOWNLOAD 26 /* OSC 1337 File= without inline=1: data is the file name
                                        * (UTF-8, may be empty), a NUL byte, then the file. Never
                                        * save it without asking the user. */
+#define TERMY_EVENT_TAB_COLOR 27 /* iTerm2 OSC 6: the tab color changed, termy_terminal_tab_color */
 
 typedef struct termy_event_t {
   termy_event_kind_t kind;
@@ -955,6 +956,15 @@ typedef uint32_t termy_color_key_t;
  * makes these dynamic. TERMY_ERR_INVALID for an unknown key. */
 termy_result_t termy_terminal_color(const termy_terminal_t *terminal, termy_color_key_t key,
                                     termy_rgb_t *out);
+
+/* Which special colors are in use (xterm OSC 6 / 106): bit i for TERMY_COLOR_SPECIAL_BOLD + i,
+ * all five on by default; bit 5 (colorAttrMode, off by default) asks that a special color
+ * override the cell's own SGR color. 0x1f for a NULL terminal. */
+uint8_t termy_terminal_special_color_modes(const termy_terminal_t *terminal);
+
+/* The tab color the program set with iTerm2's OSC 6 (TERMY_EVENT_TAB_COLOR), for the tab or the
+ * title bar; TERMY_ERR_NOT_FOUND when it set none. */
+termy_result_t termy_terminal_tab_color(const termy_terminal_t *terminal, termy_rgb_t *out);
 
 /* ------------------------------------------------------------------------------------------
  * Inline images

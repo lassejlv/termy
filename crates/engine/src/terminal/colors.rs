@@ -214,6 +214,25 @@ impl Terminal {
         }
     }
 
+    /// OSC 6 / OSC 106 ; c ; f [; c ; f ...]: special color `c` (0-4, 5 colorAttrMode) in use
+    /// when `f` isn't 0. iTerm2's `OSC 6 ; 1 ; bg ; ...` is its tab color.
+    pub(super) fn osc_special_modes(&mut self, command: u16, rest: &[u8]) {
+        if command == 6 && rest.starts_with(b"1;bg;") {
+            return self.osc_tab_color(&rest[5..]);
+        }
+        let mut parts = fields(rest);
+        let mut modes = self.palette.special_modes;
+        while let (Some(c), Some(f)) = (parts.next(), parts.next()) {
+            if let (Some(c @ 0..=5), Some(f)) = (number(c), number(f)) {
+                modes = modes & !(1 << c) | u8::from(f != 0) << c;
+            }
+        }
+        if modes != self.palette.special_modes {
+            self.palette.special_modes = modes;
+            self.colors_changed();
+        }
+    }
+
     /// OSC 5 ; index ; spec [...] — special colors 0-4.
     pub(super) fn osc_special_colors(&mut self, rest: &[u8], st: &str) {
         self.indexed_colors(rest, st, 5, |i| {
