@@ -91,6 +91,7 @@ impl Term {
         let theme = new.theme != old.theme || new.light_theme != old.light_theme;
         let backdrop = theme
             || new.window.translucent != old.window.translucent
+            || new.window.blur != old.window.blur
             || new.window.opacity != old.window.opacity;
         let cursor = (new.cursor != old.cursor).then_some(new.cursor);
         let cells = new.font != old.font || new.window.padding != old.window.padding;

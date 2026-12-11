@@ -21,6 +21,9 @@ pub struct Tab {
     pub zoomed: bool,
     /// The dividers between the panes on screen, at the last layout.
     pub dividers: Vec<Divider>,
+    /// It has been the current tab: under `tab_width_mode = "active_grow_sticky"` it keeps the
+    /// width it grew to.
+    pub grown: bool,
 }
 
 impl Tab {
@@ -31,6 +34,7 @@ impl Tab {
             panes: vec![pane],
             zoomed: false,
             dividers: Vec::new(),
+            grown: false,
         }
     }
 
@@ -75,8 +79,9 @@ pub enum Closing {
 
 /// What the user is asked before it happens.
 pub enum Confirm {
-    /// A close, while a program other than the shell (named) runs in what it closes.
-    Close(Closing, String),
+    /// A close, while a program other than the shell (named) runs in what it closes, or of the
+    /// window under `[general] warn_on_quit`.
+    Close(Closing, Option<String>),
     /// A program in a pane asks to read a clipboard (OSC 52, `[clipboard] read = "ask"`).
     ClipboardRead(PaneId, u8),
 }
@@ -121,7 +126,9 @@ impl Term {
             return;
         }
         self.report_focus(false);
+        self.tabs[self.active].grown = true;
         self.active = index;
+        self.tabs[index].grown = true;
         self.report_focus(true);
         self.lay_out();
         self.refresh_visible(true);
@@ -231,27 +238,39 @@ impl Term {
     /// Closes pane `id` of the current tab, first asking when a program other than the shell
     /// runs in it.
     pub fn close_pane(&mut self, id: PaneId, tx: &mut Tx) {
-        match self.tab().pane(id).and_then(Pane::running) {
-            Some(program) => self.confirm = Some(Confirm::Close(Closing::Pane(id), program)),
+        match self.tab().pane(id).and_then(|p| self.ask_for(p)) {
+            Some(program) => {
+                self.confirm = Some(Confirm::Close(Closing::Pane(id), Some(program)));
+            }
             None => self.remove_pane(self.active, id, tx),
         }
     }
 
     /// Closes tab `index`, first asking when a program other than the shell runs in a pane.
     pub fn close_tab(&mut self, index: usize, tx: &mut Tx) {
-        match self.tabs[index].panes.iter().find_map(Pane::running) {
-            Some(program) => self.confirm = Some(Confirm::Close(Closing::Tab(index), program)),
+        match self.tabs[index].panes.iter().find_map(|p| self.ask_for(p)) {
+            Some(program) => {
+                self.confirm = Some(Confirm::Close(Closing::Tab(index), Some(program)));
+            }
             None => self.remove_tab(index, tx),
         }
     }
 
     /// Whether closing the window should ask first: what runs in it, if anything other than
-    /// shells.
+    /// shells and `[general] warn_on_quit_with_running_process` is on.
     pub fn running(&self) -> Option<String> {
         self.tabs
             .iter()
             .flat_map(|t| &t.panes)
-            .find_map(Pane::running)
+            .find_map(|p| self.ask_for(p))
+    }
+
+    /// The program a close of pane `p` asks about, if closes ask at all.
+    fn ask_for(&self, p: &Pane) -> Option<String> {
+        if !self.config.general.warn_on_quit_with_running_process {
+            return None;
+        }
+        p.running()
     }
 
     /// Answers the question on screen: `yes` closes what it asked about, or lets the program

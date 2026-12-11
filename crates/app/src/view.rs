@@ -7,7 +7,7 @@ use rune::{
     Cursor, Cx, Drag, El, ImePurpose, OptionAsAlt, Phase, PointerButton, Span, SystemMaterial,
     TextStyle, Tx, col, el, grid, rich, row, spacer, text,
 };
-use termy_engine::config::OptionAsAlt as OptionKeys;
+use termy_engine::config::{OptionAsAlt as OptionKeys, TabCloseVisibility, TabWidthMode};
 use termy_engine::{CursorShape, LineSize};
 
 use crate::app::{Term, on_area, on_paste};
@@ -29,6 +29,18 @@ const CONTROL: f32 = 26.0;
 const LABEL: f32 = 12.5;
 /// Width of a divider's grab area.
 const GRAB: f32 = 7.0;
+/// Widest a tab gets, and an inactive tab under `tab_width_mode = "active_grow"`.
+const TAB_MAX: f32 = 220.0;
+const TAB_COMPACT: f32 = 120.0;
+
+/// The alpha of secondary text in the window's chrome; higher with `chrome_contrast`.
+fn quiet(s: &Term) -> f32 {
+    if s.config.window.chrome_contrast {
+        0.85
+    } else {
+        0.62
+    }
+}
 
 pub fn view(s: &Term, cx: &mut Cx<Term>) -> El {
     let band = chrome::band(s.config.window.tab_bar, s.tabs.len(), frame(cx));
@@ -280,19 +292,39 @@ fn tab_row(s: &Term, band: &Band) -> El {
     let style = TextStyle {
         size: LABEL,
         line_height: CONTROL,
-        ..s.metrics.style
+        ..s.metrics.ui
     };
+    let config = &s.config.tabs;
+    let contrast = if s.config.window.chrome_contrast {
+        1.6
+    } else {
+        1.0
+    };
+    let quiet = fg.alpha(quiet(s));
     let mut tabs = row().key("tabs").h(CONTROL).gap(4.0).grow(1.0).min_w(0.0);
     if band.tabs {
         for (i, tab) in s.tabs.iter().enumerate() {
             let active = i == s.active;
             let hovered = s.tab_hover == Some(i);
             let fill = if active {
-                fg.alpha(0.10)
+                fg.alpha(0.10 * contrast)
             } else if hovered {
-                fg.alpha(0.05)
+                fg.alpha(0.05 * contrast)
             } else {
                 fg.alpha(0.0)
+            };
+            let close = s.tabs.len() > 1
+                && match config.tab_close_visibility {
+                    TabCloseVisibility::Hover => hovered,
+                    TabCloseVisibility::ActiveHover => hovered || active,
+                    TabCloseVisibility::Always => true,
+                };
+            let (grow, max) = match config.tab_width_mode {
+                TabWidthMode::Uniform => (1.0, TAB_MAX),
+                TabWidthMode::Stable => (0.0, TAB_MAX),
+                TabWidthMode::ActiveGrow if !active => (0.0, TAB_COMPACT),
+                TabWidthMode::ActiveGrowSticky if !active && !tab.grown => (0.0, TAB_COMPACT),
+                TabWidthMode::ActiveGrow | TabWidthMode::ActiveGrowSticky => (0.0, TAB_MAX),
             };
             let mut label = row()
                 .key(format!("tab-{i}"))
@@ -300,9 +332,9 @@ fn tab_row(s: &Term, band: &Band) -> El {
                 .px(10.0)
                 .gap(6.0)
                 .center_y()
-                .grow(1.0)
+                .grow(grow)
                 .min_w(0.0)
-                .max_w(220.0)
+                .max_w(max)
                 .radius(6.0)
                 .fill(fill)
                 .on_press(move |s: &mut Term, tx: &mut Tx| {
@@ -319,14 +351,14 @@ fn tab_row(s: &Term, band: &Band) -> El {
                     }
                 })
                 .child(
-                    text(tab.focused().label())
+                    text(crate::title::label(tab.focused(), &s.config.tabs))
                         .font(style)
-                        .color(fg.alpha(if active { 1.0 } else { 0.62 }))
+                        .color(if active { fg } else { quiet })
                         .truncate()
-                        .grow(1.0)
+                        .grow(grow)
                         .min_w(0.0),
                 );
-            if hovered && s.tabs.len() > 1 {
+            if close {
                 label = label.child(
                     el().key("close")
                         .size(16.0, 16.0)
@@ -336,7 +368,7 @@ fn tab_row(s: &Term, band: &Band) -> El {
                             tx.instant();
                             s.close_tab(i, tx);
                         })
-                        .child(text("×").font(style).color(fg.alpha(0.62))),
+                        .child(text("×").font(style).color(quiet)),
                 );
             }
             tabs = tabs.child(label);
@@ -351,13 +383,13 @@ fn tab_row(s: &Term, band: &Band) -> El {
                     s.new_tab();
                     s.update_title(tx);
                 })
-                .child(text("+").font(style).color(fg.alpha(0.62))),
+                .child(text("+").font(style).color(quiet)),
         );
     } else {
         tabs = tabs.center().child(
-            text(s.tab().focused().label())
+            text(crate::title::label(s.tab().focused(), &s.config.tabs))
                 .font(style)
-                .color(fg.alpha(0.62))
+                .color(quiet)
                 .truncate(),
         );
     }
@@ -464,7 +496,11 @@ fn notice_box(s: &Term, notice: &Notice) -> El {
                 .padding(6.0)
                 .child(
                     text(notice.text.as_str())
-                        .font(m.style)
+                        .font(TextStyle {
+                            size: m.style.size,
+                            line_height: m.style.line_height,
+                            ..m.ui
+                        })
                         .color(color(theme.foreground))
                         .truncate(),
                 ),
@@ -529,7 +565,7 @@ fn confirm_box(s: &Term) -> El {
     let style = TextStyle {
         size: 13.0,
         line_height: 18.0,
-        ..s.metrics.style
+        ..s.metrics.ui
     };
     let (what, why, no, yes, accent) = match confirm {
         Confirm::Close(closing, program) => (
@@ -538,7 +574,11 @@ fn confirm_box(s: &Term) -> El {
                 Closing::Tab(_) => "Close this tab?",
                 Closing::Window => "Close this window?",
             },
-            format!("{program} is still running."),
+            match program {
+                Some(program) => format!("{program} is still running."),
+                None if s.tabs.len() > 1 => format!("Its {} tabs close with it.", s.tabs.len()),
+                None => "Its shell closes with it.".to_owned(),
+            },
             "Cancel",
             "Close",
             theme.palette[1],
@@ -593,7 +633,13 @@ fn confirm_box(s: &Term) -> El {
                         })
                         .color(fg),
                 )
-                .child(text(why).font(style).color(fg.alpha(0.62)).w_full().wrap())
+                .child(
+                    text(why)
+                        .font(style)
+                        .color(fg.alpha(quiet(s)))
+                        .w_full()
+                        .wrap(),
+                )
                 .child(
                     row()
                         .gap(8.0)

@@ -31,7 +31,7 @@ pub enum Blur {
 /// under the view instead.
 pub fn requested(window: &WindowConfig, os: &str) -> WindowBackdrop {
     match os {
-        _ if !window.translucent => WindowBackdrop::None,
+        _ if !translucent(window) => WindowBackdrop::None,
         "macos" => WindowBackdrop::None,
         "windows" => WindowBackdrop::Acrylic,
         _ => WindowBackdrop::Blur,
@@ -41,12 +41,12 @@ pub fn requested(window: &WindowConfig, os: &str) -> WindowBackdrop {
 /// Whether the window starts transparent: see-through by `opacity`, or over macOS vibrancy.
 /// Rune makes it transparent itself where Windows or Wayland grant the requested backdrop.
 pub fn transparent(window: &WindowConfig, os: &str) -> bool {
-    window.opacity < 1.0 || (window.translucent && os == "macos")
+    window.opacity < 1.0 || (translucent(window) && os == "macos")
 }
 
 /// The blur behind the window this frame.
 pub fn blur(window: &WindowConfig, cx: &Cx<Term>) -> Blur {
-    if !window.translucent || rune::is_headless() || cx.system_reduced_transparency() {
+    if !translucent(window) || rune::is_headless() || cx.system_reduced_transparency() {
         return Blur::None;
     }
     if cfg!(target_os = "macos") {
@@ -57,6 +57,11 @@ pub fn blur(window: &WindowConfig, cx: &Cx<Term>) -> Blur {
         b if b.is_active() => Blur::Tinted,
         _ => Blur::None,
     }
+}
+
+/// `translucent`, or the previous Termy's `blur` (`background_blur`), which asks for the same.
+fn translucent(window: &WindowConfig) -> bool {
+    window.translucent || window.blur
 }
 
 /// The alpha of the window's background over `blur`: the frost, or `opacity` when it is

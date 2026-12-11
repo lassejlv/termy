@@ -23,7 +23,7 @@ fn runtime_with(output: &str, prepare: impl FnOnce(&mut Term) + 'static) -> Runt
     let size = spec.size;
     let output = output.to_owned();
     let app = App::new(spec).init(move || {
-        let mut term = Term::new(config, metrics);
+        let mut term = Term::new(config, &metrics);
         term.show(output.as_bytes());
         prepare(&mut term);
         term
@@ -230,7 +230,7 @@ fn the_shell_exiting_closes_the_window() {
     let spec = app::spec(&metrics);
     let size = spec.size;
     let app = App::new(spec).init(move || {
-        let mut term = Term::new(config.clone(), metrics);
+        let mut term = Term::new(config.clone(), &metrics);
         let pty = PtyOptions {
             program: Some("/bin/sh".to_owned()),
             args: vec!["-c".to_owned(), "printf done".to_owned()],

@@ -1,0 +1,133 @@
+//! Tab titles (`[tabs] tab_title_*`): the first source in `TabsConfig::title_sources` with a
+//! title wins. Explicit titles are OSC 0/2 titles that start with `tab_title_explicit_prefix`;
+//! the shell's title is, under OSC 133 marks with `tab_title_shell_integration`,
+//! `tab_title_prompt_format` at the prompt (`{cwd}`) and `tab_title_command_format` while a
+//! command runs (`{command}`, the title the shell set for it), else what the program set.
+
+use std::path::Path;
+
+use termy_engine::config::{TabTitleSource, TabsConfig};
+
+use crate::pane::Pane;
+
+/// Most characters a tab title keeps.
+const MAX_CHARS: usize = 120;
+
+/// What pane `pane`'s tab is called.
+pub fn label(pane: &Pane, tabs: &TabsConfig) -> String {
+    tabs.title_sources()
+        .into_iter()
+        .find_map(|source| {
+            let title = match source {
+                TabTitleSource::Manual => None,
+                TabTitleSource::Explicit => pane.explicit.clone(),
+                TabTitleSource::Shell => shell(pane, tabs),
+                TabTitleSource::Fallback => Some(fallback(tabs).to_owned()),
+            }?;
+            let title = title.trim();
+            (!title.is_empty()).then(|| title.chars().take(MAX_CHARS).collect())
+        })
+        .unwrap_or_else(|| fallback(tabs).to_owned())
+}
+
+/// Sorts an OSC 0/2 title: the explicit tab title (prefix removed), or the program's own.
+pub fn set(pane: &mut Pane, title: String, tabs: &TabsConfig) {
+    let prefix = tabs.tab_title_explicit_prefix.as_str();
+    match title.strip_prefix(prefix).filter(|_| !prefix.is_empty()) {
+        Some(explicit) => pane.explicit = Some(explicit.to_owned()),
+        None => pane.title = title,
+    }
+}
+
+fn shell(pane: &Pane, tabs: &TabsConfig) -> Option<String> {
+    match pane.command_running {
+        Some(running) if tabs.tab_title_shell_integration => Some(if running {
+            resolve(&tabs.tab_title_command_format, "", &pane.title)
+        } else {
+            let cwd = pane.cwd.as_deref().map(short).unwrap_or_default();
+            resolve(&tabs.tab_title_prompt_format, &cwd, "")
+        }),
+        _ => Some(pane.title.clone()),
+    }
+}
+
+fn fallback(tabs: &TabsConfig) -> &str {
+    match tabs.tab_title_fallback.trim() {
+        "" => "Terminal",
+        title => title,
+    }
+}
+
+/// `template` with `{cwd}` and `{command}` filled in.
+fn resolve(template: &str, cwd: &str, command: &str) -> String {
+    template.replace("{cwd}", cwd).replace("{command}", command)
+}
+
+/// A directory as a prompt shows it: under the home directory with `~`.
+fn short(dir: &Path) -> String {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    match home.as_deref().and_then(|home| dir.strip_prefix(home).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => dir.display().to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use termy_engine::config::TabTitleMode;
+
+    use super::*;
+
+    fn pane(title: &str, running: Option<bool>) -> Pane {
+        let mut pane = Pane::new(1, Some("/srv/www".into()));
+        pane.title = title.to_owned();
+        pane.command_running = running;
+        pane
+    }
+
+    #[test]
+    fn the_shell_title_follows_the_prompt_and_the_command() {
+        let tabs = TabsConfig::default();
+        assert_eq!(label(&pane("ignored", Some(false)), &tabs), "/srv/www");
+        assert_eq!(label(&pane("cargo test", Some(true)), &tabs), "cargo test");
+        assert_eq!(
+            label(&pane("vim", None), &tabs),
+            "vim",
+            "no marks: the program's title"
+        );
+        assert_eq!(label(&pane("", None), &tabs), "Terminal");
+        let tabs = TabsConfig {
+            tab_title_prompt_format: "in {cwd}".into(),
+            tab_title_command_format: "{command}!".into(),
+            ..TabsConfig::default()
+        };
+        assert_eq!(label(&pane("", Some(false)), &tabs), "in /srv/www");
+        assert_eq!(label(&pane("make", Some(true)), &tabs), "make!");
+    }
+
+    #[test]
+    fn explicit_titles_win_under_smart_and_static_keeps_the_fallback() {
+        let mut tabs = TabsConfig::default();
+        let mut p = pane("", None);
+        set(&mut p, "termy:tab:Deploy".into(), &tabs);
+        set(&mut p, "zsh".into(), &tabs);
+        assert_eq!(p.explicit.as_deref(), Some("Deploy"));
+        assert_eq!(label(&p, &tabs), "Deploy");
+        tabs.tab_title_mode = TabTitleMode::Shell;
+        assert_eq!(label(&p, &tabs), "zsh");
+        tabs.tab_title_mode = TabTitleMode::Static;
+        tabs.tab_title_fallback = "Work".into();
+        assert_eq!(label(&p, &tabs), "Work");
+    }
+
+    #[test]
+    fn home_is_a_tilde() {
+        let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+            return;
+        };
+        assert_eq!(short(&home), "~");
+        assert_eq!(short(&home.join("src/termy")), "~/src/termy");
+        assert_eq!(short(Path::new("/etc")), "/etc");
+    }
+}

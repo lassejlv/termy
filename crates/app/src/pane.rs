@@ -30,8 +30,12 @@ pub struct Pane {
     pub cwd: Option<PathBuf>,
     /// A program and its arguments to run instead of the shell (the config editor).
     pub command: Vec<String>,
-    /// The title the terminal set (OSC 0/2).
+    /// The title the program set (OSC 0/2).
     pub title: String,
+    /// The tab title an OSC 0/2 title with `tab_title_explicit_prefix` set.
+    pub explicit: Option<String>,
+    /// Under OSC 133 marks: whether a command runs (else the shell is at its prompt).
+    pub command_running: Option<bool>,
     /// The search bar, while it is open.
     pub search: Option<Search>,
     pub pointer: Pointer,
@@ -52,6 +56,8 @@ impl Pane {
             cwd,
             command: Vec::new(),
             title: String::new(),
+            explicit: None,
+            command_running: None,
             search: None,
             pointer: Pointer::default(),
             hold_since: None,
@@ -150,23 +156,6 @@ impl Pane {
         };
         let foreground = session.foreground_pid()?;
         (foreground != session.pid()).then(|| program_name(foreground))
-    }
-
-    /// What the pane's tab is called: the terminal's title, else the last part of its working
-    /// directory.
-    pub fn label(&self) -> String {
-        if !self.title.trim().is_empty() {
-            return self.title.trim().to_owned();
-        }
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        match &self.cwd {
-            Some(dir) if Some(dir) == home.as_ref() => "~".to_owned(),
-            Some(dir) => dir.file_name().map_or_else(
-                || dir.display().to_string(),
-                |n| n.to_string_lossy().into_owned(),
-            ),
-            None => "Shell".to_owned(),
-        }
     }
 }
 

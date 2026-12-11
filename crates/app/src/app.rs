@@ -10,8 +10,8 @@ use rune::{
 };
 use termy_engine::config::{Theme, Watch};
 use termy_engine::{
-    Config, Event, InputModes, Point, Selection, SelectionMode, Session, SessionOptions,
-    encode_focus, encode_paste,
+    Config, Direction, Event, InputModes, Point, Selection, SelectionMode, Session, SessionOptions,
+    Terminal, encode_focus, encode_paste,
 };
 
 use crate::backend::Backend;
@@ -113,9 +113,9 @@ pub enum View {
 /// Rune's built-in Inter, which nothing in the window uses.
 static SYMBOLS: &[&[u8]] = &[include_bytes!("../assets/SymbolsNerdFontMono-Regular.ttf")];
 
-/// A window running a shell in `cwd` (the home directory when none), showing `notice` (a
-/// problem with the config file) for a while.
-pub fn app(config: Config, cwd: Option<PathBuf>, notice: Option<String>) -> App<Term> {
+/// A window of `[window] width` x `height` running a shell in `cwd` (the home directory when
+/// none), showing `notice` (a problem with the config file, or its migration) for a while.
+pub fn app(config: Config, cwd: Option<PathBuf>, notice: Option<Notice>) -> App<Term> {
     let metrics = Metrics::measure(&config);
     let os = std::env::consts::OS;
     let transparent = crate::backdrop::transparent(&config.window, os);
@@ -130,16 +130,13 @@ pub fn app(config: Config, cwd: Option<PathBuf>, notice: Option<String>) -> App<
     let traced = trace.clone();
     let spec = AppSpec {
         fonts: symbols,
+        size: (config.window.width, config.window.height),
         ..spec(&metrics)
     };
     let app = hooks(App::new(spec).init(move || {
-        let mut term = Term::new(config, metrics);
+        let mut term = Term::new(config, &metrics);
         term.tab_mut().panes[0].cwd = cwd;
-        term.notice = notice.map(|text| Notice {
-            text,
-            since: 0.0,
-            alert: true,
-        });
+        term.notice = notice;
         term.trace = traced;
         term
     }));
@@ -194,11 +191,11 @@ pub fn spec(metrics: &Metrics) -> AppSpec<Term> {
 }
 
 impl Term {
-    pub fn new(config: Config, metrics: Metrics) -> Term {
+    pub fn new(config: Config, metrics: &Metrics) -> Term {
         Term {
             font_size: config.font.size,
             config,
-            metrics,
+            metrics: *metrics,
             dark: true,
             notice: None,
             trace: None,
@@ -231,7 +228,7 @@ impl Term {
     pub fn with_defaults() -> Term {
         let config = Config::default();
         let metrics = Metrics::measure(&config);
-        Term::new(config, metrics)
+        Term::new(config, &metrics)
     }
 
     /// The pane input goes to: the one an event is for, else the current tab's focused pane.
@@ -481,6 +478,7 @@ impl Term {
         for (t, tab) in self.tabs.iter_mut().enumerate() {
             for pane in &mut tab.panes {
                 let (mut cwd, mut title, mut request) = (None, None, None);
+                let mut marks = None;
                 let id = pane.id;
                 pane.backend.with_terminal(|t| {
                     for event in t.drain_events() {
@@ -509,7 +507,13 @@ impl Term {
                             _ => {}
                         }
                     }
+                    if cwd.is_some() || title.is_some() {
+                        marks = Some(command_running(t));
+                    }
                 });
+                if let Some(running) = marks {
+                    pane.command_running = running;
+                }
                 if let Some(path) = cwd {
                     if t == active && pane.id == current {
                         tx.set_represented_file(Some(path.clone()));
@@ -518,7 +522,7 @@ impl Term {
                     titled = true;
                 }
                 if let Some(text) = title {
-                    pane.title = text;
+                    crate::title::set(pane, text, &self.config.tabs);
                     titled = true;
                 }
                 // Only a window showing one pane follows a program's resize; elsewhere the
@@ -575,7 +579,10 @@ impl Term {
 
     /// Titles the window after the current tab.
     pub fn update_title(&mut self, tx: &mut Tx) {
-        let label = self.tab().focused().label();
+        let mut label = crate::title::label(self.tab().focused(), &self.config.tabs);
+        if self.config.window.show_termy_in_titlebar {
+            label.push_str(" — Termy");
+        }
         if label != self.title {
             tx.set_title(label.clone());
             self.title = label;
@@ -644,6 +651,15 @@ impl Term {
             }
         }
         !exited.is_empty()
+    }
+}
+
+/// Under OSC 133 marks, whether a command runs (output started, not finished); none without
+/// marks.
+fn command_running(t: &Terminal) -> Option<bool> {
+    match t.last_command() {
+        Some(command) => Some(!command.finished),
+        None => t.prompt_line(None, Direction::Backward).map(|_| false),
     }
 }
 
@@ -719,19 +735,18 @@ fn on_focus(s: &mut Term, focused: bool, tx: &mut Tx) {
 }
 
 /// The window's close button or the system asked to close: first ask when a program other
-/// than a shell runs in a pane.
-fn on_close_request(s: &mut Term, tx: &mut Tx) -> CloseResponse {
+/// than a shell runs in a pane, or always under `[general] warn_on_quit`.
+pub fn on_close_request(s: &mut Term, tx: &mut Tx) -> CloseResponse {
     tx.instant();
     if s.closed {
         return CloseResponse::Close;
     }
-    match s.running() {
-        Some(program) => {
-            s.confirm = Some(Confirm::Close(Closing::Window, program));
-            CloseResponse::Defer
-        }
-        None => CloseResponse::Close,
+    let running = s.running();
+    if running.is_none() && !s.config.general.warn_on_quit {
+        return CloseResponse::Close;
     }
+    s.confirm = Some(Confirm::Close(Closing::Window, running));
+    CloseResponse::Defer
 }
 
 fn on_ime(s: &mut Term, ime: &Ime, tx: &mut Tx) -> bool {

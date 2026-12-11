@@ -11,6 +11,9 @@ use termy_engine::Config;
 pub struct Metrics {
     /// The text style of every cell: family, size and a line height of one cell.
     pub style: TextStyle,
+    /// The family of the window's own text (tabs, prompts, notices): `[font] ui_family`, then
+    /// the cell font.
+    pub ui: TextStyle,
     /// The style of Nerd Font icons (the Private Use Area): the cell style with the bundled
     /// symbol font after the cell's own families, when `font.builtin_symbols` is on.
     pub icons: TextStyle,
@@ -65,6 +68,8 @@ impl Metrics {
         });
         Metrics {
             style,
+            ui: TextStyle::new(size, 400.0)
+                .family(Family::Named(ui_family_list(&font.ui_family, &font.family))),
             icons: TextStyle {
                 family: Family::Named(family_list(&font.family, font.builtin_symbols)),
                 ..style
@@ -145,19 +150,41 @@ pub const SYMBOLS_FAMILY: &str = "Symbols Nerd Font Mono";
 /// symbol font, as a CSS list. Interned: Rune's `Family::Named` holds a `&'static str` and
 /// the family is fixed for the process.
 fn family_list(family: &str, symbols: bool) -> &'static str {
-    static LISTS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
-    let clean: String = family
-        .chars()
-        .filter(|c| !matches!(c, '"' | ',' | '\\'))
-        .collect();
-    let mut list = if clean.trim().is_empty() {
+    let clean = clean(family);
+    let mut list = if clean.is_empty() {
         "ui-monospace".to_owned()
     } else {
-        format!("\"{}\", ui-monospace", clean.trim())
+        format!("\"{clean}\", ui-monospace")
     };
     if symbols {
         list.push_str(&format!(", \"{SYMBOLS_FAMILY}\""));
     }
+    intern(list)
+}
+
+/// The UI family, then the cell font's list. A dotted name (macOS's `.SystemUIFont`, the
+/// previous Termy's default) is the system's UI font.
+fn ui_family_list(ui: &str, family: &str) -> &'static str {
+    let ui = match clean(ui) {
+        name if name.starts_with('.') => "system-ui".to_owned(),
+        name if name.is_empty() => return family_list(family, false),
+        name => format!("\"{name}\""),
+    };
+    intern(format!("{ui}, {}", family_list(family, false)))
+}
+
+/// A family name without the characters that would break a CSS list.
+fn clean(family: &str) -> String {
+    family
+        .chars()
+        .filter(|c| !matches!(c, '"' | ',' | '\\'))
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn intern(list: String) -> &'static str {
+    static LISTS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
     let mut lists = LISTS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(found) = lists.iter().find(|l| **l == list) {
         return found;

@@ -8,6 +8,8 @@ use termy_engine::Terminal;
 use super::*;
 use crate::chrome::BAND;
 use crate::layout::PaneId;
+use crate::tabs::{Closing, Confirm};
+use termy_engine::config::TabCloseVisibility;
 
 fn ctrl_shift() -> Mods {
     Mods {
@@ -285,37 +287,7 @@ fn a_revealed_full_screen_menu_bar_pushes_the_panes_down() {
 #[test]
 fn closing_a_running_program_asks_first() {
     let mut rt = runtime("");
-    let config = Config::default();
-    let pty = PtyOptions {
-        program: Some("/bin/sh".to_owned()),
-        args: vec!["-c".to_owned(), "set -m; cat".to_owned()],
-        env: Vec::new(),
-        cwd: None,
-        cols: 80,
-        rows: 24,
-    };
-    let opts = SessionOptions {
-        pty,
-        terminal: config.terminal_options(80, 24),
-    };
-    let (woke, wakes) = std::sync::mpsc::channel();
-    let session = Session::spawn(opts, move || {
-        let _ = woke.send(());
-    })
-    .expect("spawn sh");
-    // The line comes back twice, the tty's echo and then cat's copy, once cat (its own job,
-    // so the foreground process group) has read it.
-    session.write(b"go\n");
-    rt.state.pane_mut().backend = Backend::Live(session);
-    let echoed = |rt: &mut Runtime<Term>| {
-        let text = rt.state.pane_mut().backend.with_terminal(|t| t.text());
-        text.is_some_and(|text| text.matches("go").count() >= 2)
-    };
-    while !echoed(&mut rt) {
-        wakes
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("cat answers");
-    }
+    run_cat(&mut rt);
     assert_eq!(rt.state.pane().running().as_deref(), Some("cat"));
     press(&mut rt, Key::Command('w'), ctrl_shift());
     assert!(rt.state.confirm.is_some(), "a close to confirm");
@@ -347,4 +319,77 @@ fn the_splits_scene_shows_both_panes() {
     });
     assert!(left.contains("build.sh"), "{left}");
     assert!(right.contains("count_lines"), "{right}");
+}
+
+/// Runs `cat` as its own job in the focused pane and returns once it is the foreground
+/// process: the line written comes back twice, the tty's echo and then cat's copy.
+fn run_cat(rt: &mut Runtime<Term>) {
+    let config = Config::default();
+    let pty = PtyOptions {
+        program: Some("/bin/sh".to_owned()),
+        args: vec!["-c".to_owned(), "set -m; cat".to_owned()],
+        env: Vec::new(),
+        cwd: None,
+        cols: 80,
+        rows: 24,
+    };
+    let opts = SessionOptions {
+        pty,
+        terminal: config.terminal_options(80, 24),
+    };
+    let (woke, wakes) = std::sync::mpsc::channel();
+    let session = Session::spawn(opts, move || {
+        let _ = woke.send(());
+    })
+    .expect("spawn sh");
+    session.write(b"go\n");
+    rt.state.pane_mut().backend = Backend::Live(session);
+    let echoed = |rt: &mut Runtime<Term>| {
+        let text = rt.state.pane_mut().backend.with_terminal(|t| t.text());
+        text.is_some_and(|text| text.matches("go").count() >= 2)
+    };
+    while !echoed(rt) {
+        wakes
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("cat answers");
+    }
+}
+
+#[test]
+fn closes_skip_the_question_when_running_programs_dont_warn() {
+    let mut rt = runtime_with("", |s| {
+        s.config.general.warn_on_quit_with_running_process = false;
+    });
+    run_cat(&mut rt);
+    rt.update(|s, tx| {
+        let _ = crate::app::on_close_request(s, tx);
+    });
+    assert!(rt.state.confirm.is_none());
+}
+
+#[test]
+fn warn_on_quit_asks_before_every_close_of_the_window() {
+    let mut rt = runtime_with("", |s| s.config.general.warn_on_quit = true);
+    rt.update(|s, tx| {
+        let _ = crate::app::on_close_request(s, tx);
+    });
+    rt.frame(FRAME);
+    assert!(matches!(
+        rt.state.confirm,
+        Some(Confirm::Close(Closing::Window, None))
+    ));
+    assert!(rt.find("confirm").is_some());
+}
+
+#[test]
+fn explicit_titles_name_the_tab_and_close_buttons_follow_the_config() {
+    let mut rt = runtime_with("", |s| {
+        s.config.tabs.tab_close_visibility = TabCloseVisibility::Always;
+    });
+    feed(&mut rt, "\x1b]2;termy:tab:Build\x07");
+    let label = crate::title::label(rt.state.tab().focused(), &rt.state.config.tabs);
+    assert_eq!(label, "Build");
+    assert!(rt.find("close").is_none(), "a lone tab has no close button");
+    press(&mut rt, Key::Command('t'), ctrl_shift());
+    assert!(rt.find("close").is_some(), "always shown");
 }
