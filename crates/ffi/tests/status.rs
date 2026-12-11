@@ -251,6 +251,12 @@ fn kitty_clipboard_protocol() {
             TERMY_OK
         );
         assert!(!read.list_types && !read.ask);
+        let borrowed = read.mimes.ptr;
+        assert_eq!(
+            termy_terminal_pending_clipboard_mime_read(t, &mut read),
+            TERMY_OK
+        );
+        assert_eq!(borrowed, read.mimes.ptr);
         assert_eq!(s(read.mimes).as_deref(), Some("text/plain"));
         let data = TermyClipboardItem {
             mime: st("text/plain"),

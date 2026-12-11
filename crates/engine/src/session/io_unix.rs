@@ -29,6 +29,14 @@ impl Io {
     pub(super) fn start(shared: &Arc<Shared>, pty: &Arc<Pty>, wake: Wake) -> io::Result<Io> {
         pty.set_nonblocking(true)?;
         let (waker, wakee) = UnixStream::pair()?;
+        // A C host may use the default SIGPIPE disposition. The peer can already
+        // be gone when stop() pokes; suppress the signal on this socket only.
+        #[cfg(target_os = "macos")]
+        {
+            let enabled = 1i32;
+            // SAFETY: a live socket and a pointer to a socket-option-sized int.
+            sys::cvt(unsafe { sys::setsockopt(waker.as_raw_fd(), 0xffff, 0x1022, &enabled, 4) })?;
+        }
         waker.set_nonblocking(true)?;
         wakee.set_nonblocking(true)?;
         let (shared, pty) = (Arc::clone(shared), Arc::clone(pty));
@@ -113,7 +121,7 @@ fn run(shared: &Shared, pty: &Pty, wakee: &UnixStream, wake: &dyn Fn()) {
         }
     }
     if master_open {
-        drain_after_exit(shared, pty, &mut buf, wake);
+        drain_after_exit(shared, pty, wakee, &mut buf, wake);
     }
     // The child has exited: reap it and wake one last time.
     let status = pty.wait().unwrap_or_else(|_| ExitStatus::from_raw(0));
@@ -125,9 +133,28 @@ fn run(shared: &Shared, pty: &Pty, wakee: &UnixStream, wake: &dyn Fn()) {
 /// slave fd is closed the master reports `POLLHUP`, and the kernel delivers all pending
 /// output before EOF, so we read to EOF. Otherwise another process holds the pty and we stop
 /// after [`EXIT_LINGER`].
-fn drain_after_exit(shared: &Shared, pty: &Pty, buf: &mut [u8], wake: &dyn Fn()) {
+fn drain_after_exit(
+    shared: &Shared,
+    pty: &Pty,
+    wakee: &UnixStream,
+    buf: &mut [u8],
+    wake: &dyn Fn(),
+) {
     let mut deadline = Some(Instant::now() + EXIT_LINGER);
-    loop {
+    while !shared.shutdown.load(Ordering::Acquire) {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            // Keep draining finite data after HUP, but never let a background
+            // writer extend the deadline by keeping the master readable.
+            let mut fds = [
+                poll_fd(Some(pty.raw_fd()), sys::POLLIN),
+                poll_fd(None, 0),
+                poll_fd(None, 0),
+            ];
+            if poll(&mut fds, Some(Duration::ZERO)).is_err() || fds[0].revents & sys::POLLHUP == 0 {
+                return;
+            }
+            deadline = None;
+        }
         match pty.read(buf) {
             Ok(0) => return,
             Ok(n) => feed(shared, pty, &buf[..n], wake),
@@ -141,10 +168,15 @@ fn drain_after_exit(shared: &Shared, pty: &Pty, buf: &mut [u8], wake: &dyn Fn())
                 };
                 let mut fds = [
                     poll_fd(Some(pty.raw_fd()), sys::POLLIN),
-                    poll_fd(None, 0),
+                    poll_fd(Some(wakee.as_raw_fd()), sys::POLLIN),
                     poll_fd(None, 0),
                 ];
-                if poll(&mut fds, timeout).is_err() || fds[0].revents == 0 {
+                if poll(&mut fds, timeout).is_err() {
+                    return;
+                }
+                if fds[1].revents != 0 {
+                    drain(wakee);
+                } else if fds[0].revents == 0 {
                     return;
                 }
                 if fds[0].revents & sys::POLLHUP != 0 {
@@ -176,7 +208,7 @@ fn write_some(pty: &Pty, mut bytes: &[u8]) -> usize {
 
 fn flush(shared: &Shared, pty: &Pty) {
     let mut pending = lock(&shared.pending);
-    let n = write_some(pty, &pending);
+    let n = write_some(pty, pending.as_slices().0);
     pending.drain(..n);
 }
 

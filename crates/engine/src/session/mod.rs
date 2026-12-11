@@ -94,6 +94,7 @@ fn expand_home(dir: &str) -> std::path::PathBuf {
 }
 
 pub struct Session {
+    resize_lock: Mutex<()>,
     shared: Arc<Shared>,
     pty: Arc<Pty>,
     io: Io,
@@ -112,7 +113,7 @@ impl std::fmt::Debug for Session {
 struct Shared {
     terminal: Mutex<Terminal>,
     /// Bytes for the pty that it has not accepted yet.
-    pending: Mutex<Vec<u8>>,
+    pending: Mutex<std::collections::VecDeque<u8>>,
     /// A wake was delivered and the consumer has not looked at the terminal since.
     woken: AtomicBool,
     exit: OnceLock<ExitStatus>,
@@ -143,14 +144,19 @@ impl Session {
         let pty = Arc::new(Pty::spawn(&opts.pty)?);
         let shared = Arc::new(Shared {
             terminal: Mutex::new(terminal),
-            pending: Mutex::new(Vec::new()),
+            pending: Mutex::default(),
             woken: AtomicBool::new(false),
             exit: OnceLock::new(),
             shutdown: AtomicBool::new(false),
             compaction: Compaction::default(),
         });
         let io = Io::start(&shared, &pty, Box::new(wake))?;
-        Ok(Session { shared, pty, io })
+        Ok(Session {
+            shared,
+            pty,
+            io,
+            resize_lock: Mutex::new(()),
+        })
     }
 
     /// Spawns the configured shell at `cols` x `rows`.
@@ -198,7 +204,7 @@ impl Session {
             0
         };
         if written < bytes.len() {
-            pending.extend_from_slice(&bytes[written..]);
+            pending.extend(&bytes[written..]);
             drop(pending);
             self.io.poke();
         }
@@ -207,6 +213,7 @@ impl Session {
     /// Resizes the terminal grid, then the pty (`SIGWINCH` on Unix) to the grid's size,
     /// which is clamped to `Terminal::MAX_SIZE`.
     pub fn resize(&self, cols: u16, rows: u16, px_w: u16, px_h: u16) -> io::Result<()> {
+        let _transaction = lock(&self.resize_lock);
         let (cols, rows, reply, poke) = {
             let mut terminal = lock(&self.shared.terminal);
             terminal.resize(cols, rows);
@@ -277,8 +284,8 @@ fn feed(shared: &Shared, bytes: &[u8], wake: &dyn Fn()) -> bool {
     };
     if let Some(reply) = &reply {
         let mut pending = lock(&shared.pending);
-        if pending.len() < MAX_PENDING_REPLIES {
-            pending.extend_from_slice(reply);
+        if reply.len() <= MAX_PENDING_REPLIES.saturating_sub(pending.len()) {
+            pending.extend(reply);
         }
     }
     if !shared.woken.swap(true, Ordering::AcqRel) {
@@ -299,8 +306,8 @@ fn commit_sync(shared: &Shared, wake: &dyn Fn()) -> bool {
     };
     if let Some(reply) = &reply {
         let mut pending = lock(&shared.pending);
-        if pending.len() < MAX_PENDING_REPLIES {
-            pending.extend_from_slice(reply);
+        if reply.len() <= MAX_PENDING_REPLIES.saturating_sub(pending.len()) {
+            pending.extend(reply);
         }
     }
     if !shared.woken.swap(true, Ordering::AcqRel) {

@@ -3,7 +3,7 @@
 //! Every [`Pty`](super::Pty) gets a pollable fd that becomes readable when its child exits:
 //! a pidfd on Linux, a kqueue with `EVFILT_PROC`/`NOTE_EXIT` on macOS, or, where neither is
 //! available (pidfd blocked by a sandbox, a kernel before 5.3), a pipe closed by a helper
-//! thread blocked in `waitpid`. Dropping a pty never blocks and never leaks a thread forever:
+//! thread blocked in `waitid` without reaping. Normally drop delegates cleanup to a reaper:
 //! after `SIGHUP` the child gets [`GRACE`] to exit before its process group is killed.
 
 use std::ffi::c_int;
@@ -11,7 +11,7 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
-use std::sync::{Arc, OnceLock};
+use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
@@ -23,35 +23,27 @@ pub(super) const GRACE: Duration = Duration::from_secs(3);
 #[derive(Debug)]
 pub(super) struct ExitWatch {
     fd: OwnedFd,
-    /// A helper thread reaps the child (`fd` is its pipe); otherwise the owner calls `waitpid`.
-    helper: bool,
-    status: Arc<OnceLock<ExitStatus>>,
+    // Only the owner reaps. Hold this lock across the nonblocking waitpid
+    // and publication, never across a blocking wait for exit.
+    status: Mutex<Option<ExitStatus>>,
 }
 
 impl ExitWatch {
     pub(super) fn open(pid: c_int) -> io::Result<ExitWatch> {
-        let status = Arc::new(OnceLock::new());
+        let status = Mutex::new(None);
         if let Some(fd) = kernel_exit_fd(pid).filter(|_| use_kernel_exit_fd()) {
-            return Ok(ExitWatch {
-                fd,
-                helper: false,
-                status,
-            });
+            return Ok(ExitWatch { fd, status });
         }
         let (reader, writer) = io::pipe()?;
-        let reaped = Arc::clone(&status);
         thread::Builder::new()
             .name("termy-wait".into())
             .stack_size(16 * 1024)
             .spawn(move || {
-                if let Some(raw) = waitpid(pid, 0) {
-                    let _ = reaped.set(ExitStatus::from_raw(raw));
-                }
+                let _ = observe_exit(pid);
                 drop(writer);
             })?;
         Ok(ExitWatch {
             fd: OwnedFd::from(reader),
-            helper: true,
             status,
         })
     }
@@ -60,33 +52,38 @@ impl ExitWatch {
         self.fd.as_fd()
     }
 
-    pub(super) fn status(&self) -> Option<ExitStatus> {
-        self.status.get().copied()
+    pub(super) fn signal(&self, pid: c_int, sig: c_int) -> io::Result<()> {
+        let status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        if status.is_some() {
+            return Ok(());
+        }
+        // SAFETY: no waitpid can retire this PID while the lock is held.
+        sys::cvt(unsafe { sys::kill(pid, sig) }).map(drop)
     }
 
     /// Reaps the child if it has exited, or blocks until it does when `block` is set.
     pub(super) fn reap(&self, pid: c_int, block: bool) -> io::Result<Option<ExitStatus>> {
-        if let Some(status) = self.status() {
-            return Ok(Some(status));
-        }
-        if self.helper {
-            if block {
-                wait_readable(self.fd.as_raw_fd(), None)?;
+        if block {
+            if let Some(status) = *self.status.lock().unwrap_or_else(|e| e.into_inner()) {
+                return Ok(Some(status));
             }
-            return match self.status() {
-                None if block => Err(io::Error::other("the child was reaped elsewhere")),
-                status => Ok(status),
-            };
+            wait_readable(self.fd.as_raw_fd(), None)?;
         }
-        let options = if block { 0 } else { sys::WNOHANG };
+        let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        if status.is_some() {
+            return Ok(*status);
+        }
         let mut raw = 0;
         loop {
             // SAFETY: plain syscall with a valid out-pointer.
-            match unsafe { sys::waitpid(pid, &mut raw, options) } {
+            match unsafe { sys::waitpid(pid, &mut raw, sys::WNOHANG) } {
                 0 => return Ok(None),
                 -1 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
-                -1 => return self.status().map(Some).ok_or_else(io::Error::last_os_error),
-                _ => return Ok(Some(*self.status.get_or_init(|| ExitStatus::from_raw(raw)))),
+                -1 => return Err(io::Error::last_os_error()),
+                _ => {
+                    *status = Some(ExitStatus::from_raw(raw));
+                    return Ok(*status);
+                }
             }
         }
     }
@@ -101,17 +98,16 @@ impl ExitWatch {
         let spawned = reaper.spawn(move || self.escalate(pid, GRACE));
         if spawned.is_err() {
             kill_group(pid);
+            reap_owned(pid);
         }
     }
 
     fn escalate(self, pid: c_int, grace: Duration) {
         let exited = wait_readable(self.fd.as_raw_fd(), Some(grace)).unwrap_or(false);
-        if !exited && self.status().is_none() {
+        if !exited {
             kill_group(pid);
         }
-        if !self.helper {
-            let _ = self.reap(pid, true);
-        }
+        reap_owned(pid);
     }
 }
 
@@ -124,15 +120,33 @@ fn kill_group(pid: c_int) {
     }
 }
 
-/// Blocking `waitpid`, retrying EINTR; the raw status, or `None` on error.
-fn waitpid(pid: c_int, options: c_int) -> Option<c_int> {
+/// POSIX waitid(P_PID, ..., WEXITED | WNOWAIT) keeps the PID reserved.
+fn observe_exit(pid: c_int) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    const FLAGS: c_int = 4 | 0x20;
+    #[cfg(not(target_os = "macos"))]
+    const FLAGS: c_int = 4 | 0x01000000;
+    let mut info = [0u64; 32];
+    loop {
+        // SAFETY: writable, aligned storage larger than siginfo_t on Darwin and Linux.
+        if unsafe { sys::waitid(1, pid as u32, info.as_mut_ptr().cast(), FLAGS) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+/// After drop, the reaper exclusively owns this child.
+fn reap_owned(pid: c_int) {
     let mut raw = 0;
     loop {
         // SAFETY: plain syscall with a valid out-pointer.
-        match unsafe { sys::waitpid(pid, &mut raw, options) } {
+        match unsafe { sys::waitpid(pid, &mut raw, 0) } {
             -1 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
-            -1 | 0 => return None,
-            _ => return Some(raw),
+            _ => return,
         }
     }
 }

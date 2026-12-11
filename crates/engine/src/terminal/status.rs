@@ -256,6 +256,7 @@ impl Terminal {
     /// Tells the terminal its program exited: working and blocked records are dropped, as
     /// at a new shell prompt (OSC 133;A). A [`crate::Session`] calls this itself.
     pub fn program_exited(&mut self) {
+        self.flush_sync();
         self.drop_running_status();
     }
 

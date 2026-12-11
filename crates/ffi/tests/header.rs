@@ -70,12 +70,12 @@ fn every_function_is_declared_exported_and_linkable() {
     assert!(declared.len() >= 60, "{declared:?}");
 
     let mut c = String::from(
-        "#include \"termy.h\"\ntypedef void (*fn_t)(void);\nstatic const fn_t fns[] = {\n",
+        "#include \"termy.h\"\ntypedef void (*fn_t)(void);\nstatic const volatile fn_t fns[] = {\n",
     );
     for name in &declared {
         writeln!(c, "  (fn_t){name},").unwrap();
     }
-    c.push_str("};\nint main(void) { return sizeof fns / sizeof fns[0] == 0; }\n");
+    c.push_str("};\nint main(void) { for (size_t i = 0; i < sizeof fns / sizeof fns[0]; ++i) if (!fns[i]) return 1; return 0; }\n");
     let dir = scratch("header-fns");
     let src = dir.join("fns.c");
     std::fs::write(&src, c).unwrap();

@@ -149,7 +149,10 @@ pub unsafe extern "C" fn termy_terminal_pending_clipboard_mime_read(
         let credential = read.credential.as_ref();
         let password = TermyStr::of(credential.map(|c| c.password.as_str()));
         let name = TermyStr::of(credential.map(|c| c.name.as_str()));
-        handle.clipboard.mimes = joined;
+        // A caller can query the same pending read again while borrowing its MIME list.
+        if handle.clipboard.mimes != joined {
+            handle.clipboard.mimes = joined;
+        }
         let summary = TermyClipboardMimeRead {
             location: loc,
             list_types,

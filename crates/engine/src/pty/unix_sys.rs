@@ -137,6 +137,11 @@ unsafe extern "C" {
     pub fn proc_name(pid: c_int, buffer: *mut std::ffi::c_void, size: u32) -> c_int;
     pub fn signal(sig: c_int, handler: usize) -> usize;
     pub fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+    // Darwin sys/socket.h, SOL_SOCKET / SO_NOSIGPIPE.
+    #[cfg(target_os = "macos")]
+    pub fn setsockopt(fd: c_int, level: c_int, name: c_int, value: *const c_int, len: u32)
+    -> c_int;
+    pub fn waitid(kind: c_int, id: u32, info: *mut std::ffi::c_void, options: c_int) -> c_int;
     pub fn kill(pid: c_int, sig: c_int) -> c_int;
     pub fn getuid() -> u32;
     pub fn getpwuid_r(

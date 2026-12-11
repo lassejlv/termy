@@ -604,7 +604,8 @@ typedef struct termy_clipboard_mime_read_t {
   termy_str_t name;
 } termy_clipboard_mime_read_t;
 
-/* The read waiting for an answer; valid until it is answered. TERMY_ERR_NOT_FOUND: none. */
+/* Repeated queries preserve the borrowed strings until the request is answered, replaced
+ * or reset, or the handle expires. TERMY_ERR_NOT_FOUND: none. */
 termy_result_t termy_terminal_pending_clipboard_mime_read(termy_terminal_t *terminal,
                                                           termy_clipboard_mime_read_t *out);
 /* Answers a list_types read with the types on the clipboard. False when none waits. */

@@ -82,9 +82,12 @@ impl Io {
     pub(super) fn stop(&mut self, pty: &Pty) {
         self.poke();
         if let Some(control) = self.control.take() {
+            // SAFETY: the join handle owns a live thread handle. Close the console
+            // before joining as well, covering a write starting after cancellation.
+            unsafe { sys::CancelSynchronousIo(control.as_raw_handle()) };
+            pty.hang_up();
             let _ = control.join();
         }
-        pty.hang_up();
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
@@ -119,7 +122,7 @@ fn read_loop(shared: &Shared, pty: &Pty, event: &OwnedHandle, wake: &dyn Fn()) {
 
 fn control_loop(shared: &Shared, pty: &Pty, event: &OwnedHandle, wake: &dyn Fn()) {
     let handles = [event.as_raw_handle(), pty.process_handle()];
-    let mut batch = Vec::new();
+    let mut batch = std::collections::VecDeque::new();
     loop {
         let timeout = io_timeout(shared).map_or(sys::INFINITE, |t| {
             t.as_millis().clamp(1, sys::INFINITE as u128 - 1) as sys::Dword
@@ -136,7 +139,7 @@ fn control_loop(shared: &Shared, pty: &Pty, event: &OwnedHandle, wake: &dyn Fn()
             quiet(shared);
         }
         mem::swap(&mut *lock(&shared.pending), &mut batch);
-        if !batch.is_empty() && pty.write_all(&batch).is_err() {
+        if !batch.is_empty() && pty.write_all(batch.make_contiguous()).is_err() {
             break;
         }
         batch.clear();

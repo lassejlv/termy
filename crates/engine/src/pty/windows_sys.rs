@@ -145,6 +145,7 @@ unsafe extern "system" {
         name: *const u16,
     ) -> Handle;
     pub fn SetEvent(event: Handle) -> Bool;
+    pub fn CancelSynchronousIo(thread: Handle) -> Bool;
 }
 
 /// Turns a `FALSE` return into the thread's last error.

@@ -50,12 +50,17 @@ impl Pty {
                 Ok(())
             });
         }
-        let pid = cmd.spawn()?.id() as c_int;
+        let mut child = cmd.spawn()?;
+        let pid = child.id() as c_int;
+        let exit = ExitWatch::open(pid).inspect_err(|_| {
+            let _ = child.kill();
+            let _ = child.wait();
+        })?;
 
         Ok(Pty {
             master: File::from(master),
             pid,
-            exit: ManuallyDrop::new(ExitWatch::open(pid)?),
+            exit: ManuallyDrop::new(exit),
         })
     }
 
@@ -152,11 +157,7 @@ impl Pty {
     }
 
     fn signal(&self, sig: c_int) -> io::Result<()> {
-        if self.exit.status().is_some() {
-            return Ok(());
-        }
-        // SAFETY: plain syscall; the pid is our unreaped child, so it cannot have been reused.
-        sys::cvt(unsafe { sys::kill(self.pid, sig) }).map(drop)
+        self.exit.signal(self.pid, sig)
     }
 }
 
