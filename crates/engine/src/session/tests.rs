@@ -244,6 +244,8 @@ fn replies_to_a_child_that_never_reads_are_bounded() {
         exit: OnceLock::new(),
         shutdown: AtomicBool::new(false),
         compaction: Default::default(),
+        tap: Mutex::new(None),
+        tapped: AtomicBool::new(false),
     };
     let queries = b"\x1b[6n".repeat(16 * 1024);
     for _ in 0..300 {
@@ -434,4 +436,37 @@ fn an_exited_child_leaves_its_scrollback_packed() {
         assert!(!t.needs_compaction());
         assert!(t.cold_lines() > 400, "{}", t.cold_lines());
     });
+}
+
+#[test]
+fn an_output_tap_sees_the_raw_bytes() {
+    let (session, wakes) = sh(
+        "read _; printf '\\033[1mbold\\033[m tapped\\n'; read _; printf 'second\\n'; read _; printf 'last'",
+        40,
+        5,
+    );
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    session.set_output_tap(Some(Box::new(move |bytes: &[u8]| {
+        sink.lock().unwrap().extend_from_slice(bytes)
+    })));
+    session.write(b"\n");
+    wait_for(&session, &wakes, "tapped");
+    let raw = String::from_utf8_lossy(&seen.lock().unwrap()).into_owned();
+    assert!(raw.contains("\x1b[1mbold\x1b[m tapped"), "{raw:?}");
+    let before = seen.lock().unwrap().len();
+    let next = Arc::new(Mutex::new(Vec::new()));
+    let sink = next.clone();
+    session.set_output_tap(Some(Box::new(move |bytes| {
+        sink.lock().unwrap().extend_from_slice(bytes)
+    })));
+    session.write(b"\n");
+    wait_for(&session, &wakes, "second");
+    assert_eq!(seen.lock().unwrap().len(), before, "replaced");
+    assert!(String::from_utf8_lossy(&next.lock().unwrap()).contains("second"));
+    session.set_output_tap(None);
+    let before = next.lock().unwrap().len();
+    session.write(b"\n");
+    assert!(wait_for_exit(&session, &wakes).contains("last"));
+    assert_eq!(next.lock().unwrap().len(), before, "removed");
 }

@@ -491,10 +491,12 @@ Migration (`config/legacy.rs`): `Config::load` finds no `config.toml` but the ol
 pub struct SessionOptions { pub pty: PtyOptions, pub terminal: TerminalOptions }
 impl SessionOptions { pub fn from_config(config: &Config, cols: u16, rows: u16) -> Self; }
 pub struct Session { .. }
+pub type OutputTap = Box<dyn FnMut(&[u8]) + Send>;
 impl Session {
     pub fn spawn(opts: SessionOptions, wake: impl Fn() + Send + 'static) -> io::Result<Session>;
     pub fn from_config(config: &Config, cols: u16, rows: u16, wake: impl Fn() + Send + 'static) -> io::Result<Session>;
     pub fn with_terminal<R>(&self, f: impl FnOnce(&mut Terminal) -> R) -> R;   // locks; re-arms the wake
+    pub fn set_output_tap(&self, tap: Option<OutputTap>);
     pub fn write(&self, bytes: &[u8]);                                         // never blocks; queues what the pty won't take
     pub fn resize(&self, cols: u16, rows: u16, px_w: u16, px_h: u16) -> io::Result<()>;  // terminal, then pty (SIGWINCH)
     pub fn is_alive(&self) -> bool;
@@ -504,6 +506,8 @@ impl Session {
 ```
 
 No timers and no busy loops on any platform; an idle session measures ~0 CPU. Besides a held synchronized update's deadline, the one timed wait is compaction's: while old scrollback waits to be packed, the IO thread sleeps 1 ms at a time and packs 1024 lines (`Terminal::compact`) after two such waits pass without output, then sleeps without a timeout again once nothing is left. `wake` fires on an IO thread when output lands and no earlier wake is unconsumed; `with_terminal` consumes it. Output is fed in chunks of up to 64 KiB per terminal lock; `take_output()` replies join the input queue unless 16 MiB is already queued for the child (a program flooding queries without reading its input). Exit is published only after all output has been fed, followed by a final wake. Layout: `session/mod.rs` (API, shared state, `feed`/`finish`), `io_unix.rs`, `io_windows.rs`.
+
+An optional output tap (`termy_session_set_output_tap` in C) sees the raw chunks on the reader thread before parsing, outside the terminal lock. With no tap this costs one atomic flag check per read. Set or remove it outside `with_terminal`: replacement waits for the callback. File policy and writing belong to the host; a logging event drained by the UI is not a byte boundary in this stream.
 
 - **Unix:** one IO thread sleeps in `poll` on the non-blocking master, a wake-up socket pair and the child-exit fd. Master EOF is not exit: a child that closes its tty keeps the session alive until it exits. Input the master does not take immediately is flushed on `POLLOUT`. After child exit it reads to EOF once the master reports `POLLHUP` (all slave fds closed: the kernel delivers pending output first). It waits at most 100 ms while another process, such as a background job, still holds the pty. Then it reaps and fires the final wake. Drop stops the thread through the socket and returns at once; the `Pty` drop hangs up the child and leaves the rest to the reaper.
 - **Windows:** ConPTY pipes are synchronous and not pollable.

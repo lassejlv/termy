@@ -410,6 +410,7 @@ fn layouts_match() {
         "termy_blocked_kind_t" => TermyBlockedKind {},
         "termy_wake_fn" => TermyWakeFn {},
         "termy_terminal_fn" => TermyTerminalFn {},
+        "termy_output_fn" => TermyOutputFn {},
         "termy_rgb_t" => TermyRgb { r, g, b },
         "termy_config_warning_t" => TermyConfigWarning { line, col, message, message_len },
         "termy_font_config_t" => TermyFontConfig { family, family_len, size, line_height },

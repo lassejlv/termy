@@ -359,3 +359,48 @@ fn default_options_spawn_the_configured_shell() {
         termy_session_free(s);
     }
 }
+
+struct Output {
+    session: *mut TermySession,
+    raw: Vec<u8>,
+    reentry: TermyResult,
+}
+
+unsafe extern "C" fn on_output(userdata: *mut c_void, bytes: *const u8, len: usize) {
+    let out = unsafe { &mut *userdata.cast::<Output>() };
+    out.raw
+        .extend_from_slice(unsafe { std::slice::from_raw_parts(bytes, len) });
+    out.reentry = unsafe { termy_session_set_output_tap(out.session, None, null_mut()) };
+    unsafe { termy_session_free(out.session) };
+}
+
+#[test]
+fn the_output_tap_sees_raw_bytes() {
+    let s = spawn(
+        &["/bin/sh", "-c", "read _; printf '\\033[1mraw\\033[m'"],
+        &[],
+        None,
+    )
+    .unwrap();
+    let s = s.session;
+    let seen = Box::into_raw(Box::new(Output {
+        session: s,
+        raw: vec![],
+        reentry: TERMY_OK,
+    }));
+    assert_eq!(
+        unsafe { termy_session_set_output_tap(s, Some(on_output), seen.cast()) },
+        TERMY_OK
+    );
+    unsafe { termy_session_write(s, b"\n".as_ptr(), 1) };
+    wait_until(|| unsafe { !termy_session_is_alive(s) });
+    assert_eq!(
+        unsafe { termy_session_set_output_tap(s, None, null_mut()) },
+        TERMY_OK
+    );
+    unsafe { termy_session_free(s) };
+    let seen = unsafe { Box::from_raw(seen) };
+    assert_eq!(seen.reentry, TERMY_ERR_BUSY);
+    let expected = b"\x1b[1mraw\x1b[m";
+    assert!(seen.raw.windows(expected.len()).any(|w| w == expected));
+}

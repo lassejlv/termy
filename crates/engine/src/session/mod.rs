@@ -119,7 +119,13 @@ struct Shared {
     exit: OnceLock<ExitStatus>,
     shutdown: AtomicBool,
     compaction: Compaction,
+    /// [`Session::set_output_tap`]; `tapped` says whether one is set without locking it.
+    tap: Mutex<Option<OutputTap>>,
+    tapped: AtomicBool,
 }
+
+/// Sees the program's raw output, see [`Session::set_output_tap`].
+pub type OutputTap = Box<dyn FnMut(&[u8]) + Send>;
 
 /// Replies to the child's queries are dropped while this much input is already queued
 /// for it, so a program that floods queries without reading its input cannot grow the
@@ -149,6 +155,8 @@ impl Session {
             exit: OnceLock::new(),
             shutdown: AtomicBool::new(false),
             compaction: Compaction::default(),
+            tap: Mutex::new(None),
+            tapped: AtomicBool::new(false),
         });
         let io = Io::start(&shared, &pty, Box::new(wake))?;
         Ok(Session {
@@ -167,6 +175,20 @@ impl Session {
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<Session> {
         Session::spawn(SessionOptions::from_config(config, cols, rows), wake)
+    }
+
+    /// Receives raw PTY output in read order before parsing, including control sequences.
+    /// The callback runs on the IO thread without the terminal lock. Keep it short and
+    /// don't change the tap or drop the session from it. Chunks need not align with events.
+    ///
+    /// Replacing or removing (`None`) the tap waits for any running callback. Call this
+    /// outside [`Self::with_terminal`]. Without a tap the IO thread only tests a flag.
+    pub fn set_output_tap(&self, tap: Option<OutputTap>) {
+        let mut slot = lock(&self.shared.tap);
+        self.shared.tapped.store(tap.is_some(), Ordering::Release);
+        let old = std::mem::replace(&mut *slot, tap);
+        drop(slot);
+        drop(old);
     }
 
     /// Runs `f` with the terminal locked and re-arms the wake callback. Replies `f` caused
@@ -277,6 +299,11 @@ impl Drop for Session {
 /// Feeds child output to the terminal and fires the wake if it is armed. Returns whether the
 /// IO side has new work: a reply the terminal queued in `pending`, or packing to wait for.
 fn feed(shared: &Shared, bytes: &[u8], wake: &dyn Fn()) -> bool {
+    if shared.tapped.load(Ordering::Acquire)
+        && let Some(tap) = lock(&shared.tap).as_mut()
+    {
+        tap(bytes);
+    }
     let (reply, pack) = {
         let mut terminal = lock(&shared.terminal);
         terminal.feed(bytes);

@@ -18,6 +18,8 @@ use crate::config::TermyConfig;
 use crate::terminal::{TermyTerminal, check_size};
 
 pub type TermyWakeFn = Option<unsafe extern "C" fn(userdata: *mut c_void)>;
+pub type TermyOutputFn =
+    Option<unsafe extern "C" fn(userdata: *mut c_void, bytes: *const u8, len: usize)>;
 pub type TermyTerminalFn =
     Option<unsafe extern "C" fn(terminal: *mut TermyTerminal, userdata: *mut c_void)>;
 
@@ -48,15 +50,15 @@ pub struct TermySession {
     /// The handle lent to `termy_session_with_terminal` callbacks; it keeps their event queue
     /// between calls. Locked only while the session's terminal lock is held.
     view: Mutex<TermyTerminal>,
-    /// Identifies this session's wake callback on its IO thread.
+    /// Identifies this session's callbacks on its IO thread.
     token: u64,
 }
 
 thread_local! {
     /// Sessions whose terminal this thread holds in a `termy_session_with_terminal` callback.
     static HELD: RefCell<Vec<*const TermySession>> = const { RefCell::new(Vec::new()) };
-    /// The session whose wake callback is running on this thread, 0 for none.
-    static WAKING: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The session whose IO callback is running on this thread, 0 for none.
+    static IN_IO: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -65,22 +67,20 @@ fn holds(s: *const TermySession) -> bool {
     HELD.with(|held| held.borrow().contains(&s))
 }
 
-/// The C wake callback and its userdata, sent to the IO thread.
-struct Wake {
-    f: unsafe extern "C" fn(*mut c_void),
+struct IoCallback<F> {
+    f: F,
     userdata: *mut c_void,
     token: u64,
 }
 
 // SAFETY: the header requires the callback and its userdata to be usable from the IO thread.
-unsafe impl Send for Wake {}
+unsafe impl<F: Send> Send for IoCallback<F> {}
 
-impl Wake {
-    fn fire(&self) {
-        let outer = WAKING.replace(self.token);
-        // SAFETY: a valid callback, as the header requires.
-        unsafe { (self.f)(self.userdata) };
-        WAKING.set(outer);
+impl<F: Copy> IoCallback<F> {
+    fn fire(&self, call: impl FnOnce(F, *mut c_void)) {
+        let outer = IN_IO.replace(self.token);
+        call(self.f, self.userdata);
+        IN_IO.set(outer);
     }
 }
 
@@ -137,10 +137,10 @@ pub unsafe extern "C" fn termy_session_new(
         };
         let opts = unsafe { session_options(config, options.as_ref()) }?;
         let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-        let wake = wake.map(|f| Wake { f, userdata, token });
+        let wake = wake.map(|f| IoCallback { f, userdata, token });
         let session = Session::spawn(opts, move || {
             if let Some(wake) = &wake {
-                wake.fire();
+                wake.fire(|f, data| unsafe { f(data) });
             }
         })
         .map_err(|e| Error::msg(TERMY_ERR_IO, format!("cannot start session: {e}")))?;
@@ -160,7 +160,7 @@ pub unsafe extern "C" fn termy_session_free(s: *mut TermySession) {
         let session = unsafe { s.as_ref() }?;
         // Freeing from inside its own callbacks would deadlock or join the IO thread from
         // itself; the header documents those calls as ignored.
-        if holds(s) || WAKING.get() == session.token {
+        if holds(s) || IN_IO.get() == session.token {
             return None;
         }
         drop(unsafe { Box::from_raw(s) });
@@ -194,6 +194,34 @@ pub unsafe extern "C" fn termy_session_with_terminal(
             HELD.with(|held| held.borrow_mut().retain(|&p| p != s));
             view.detach();
         });
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_session_set_output_tap(
+    s: *const TermySession,
+    tap: TermyOutputFn,
+    userdata: *mut c_void,
+) -> TermyResult {
+    call(|| {
+        let session = unsafe { as_ref(s) }?;
+        if holds(s) || IN_IO.get() == session.token {
+            return Err(Error::msg(
+                TERMY_ERR_BUSY,
+                "cannot change output tap from a session callback",
+            ));
+        }
+        session.session.set_output_tap(tap.map(|f| {
+            let tap = IoCallback {
+                f,
+                userdata,
+                token: session.token,
+            };
+            Box::new(move |bytes: &[u8]| {
+                tap.fire(|f, data| unsafe { f(data, bytes.as_ptr(), bytes.len()) });
+            }) as termy_engine::OutputTap
+        }));
         Ok(())
     })
 }

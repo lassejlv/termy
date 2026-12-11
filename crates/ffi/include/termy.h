@@ -1565,8 +1565,8 @@ termy_result_t termy_session_new(const termy_config_t *config,
                                  const termy_session_options_t *options, termy_wake_fn wake,
                                  void *userdata, termy_session_t **out);
 
-/* Stops the IO thread, hangs up the program (SIGHUP) and frees the session. No wake
- * callback runs after it returns. Ignores NULL. */
+/* Stops the IO thread, hangs up the program (SIGHUP) and frees the session. No wake or
+ * output callback runs after it returns. Ignores NULL. */
 void termy_session_free(termy_session_t *session);
 
 /* Calls f(terminal, userdata) with the terminal locked; see termy_terminal_fn. Events and
@@ -1574,6 +1574,17 @@ void termy_session_free(termy_session_t *session);
  * hold the lock, so return promptly. */
 termy_result_t termy_session_with_terminal(const termy_session_t *session, termy_terminal_fn f,
                                            void *userdata);
+
+/* Called on the IO thread with raw PTY output in read order, before parsing. bytes is
+ * borrowed only for this call. Chunks need not align with terminal events. Keep it short.
+ * termy_session_free on its own session is ignored. userdata must be usable from that
+ * thread until replacement, removal or session free returns. */
+typedef void (*termy_output_fn)(void *userdata, const uint8_t *bytes, size_t len);
+
+/* Sets the session's output tap; NULL removes it. Waits for a running tap to finish.
+ * Returns TERMY_ERR_BUSY from a wake, output or terminal callback on this session. */
+termy_result_t termy_session_set_output_tap(const termy_session_t *session, termy_output_fn tap,
+                                            void *userdata);
 
 /* Sends bytes to the program's input. Never blocks: what the pty does not take now is
  * queued. Ignored after the program exited. */
