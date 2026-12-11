@@ -524,7 +524,7 @@ Rune desktop app: windows of one terminal surface each. Core `rune` with hand-bu
 | --- | --- |
 | `app` | `Term` (the window's state: config, metrics, tabs), `AppSpec`/`App` wiring with the titlebar, `poll` (wake → the panes on screen), mode 2026 hold, cursor and text blink, events from every pane, focus, IME, paste, copy, the close request |
 | `tabs` | `Tab` (panes, split tree, focus, zoom); opening, switching, moving and closing tabs; splitting, focusing, resizing, zooming and closing panes; the close confirmation; laying the current tab out |
-| `pane` | `Pane`: one terminal (backend, screen, size, rectangle, its own cell metrics and font zoom, modes, hover, cwd, title, search, pointer); refresh, regrid, the running foreground program |
+| `pane` | `Pane`: one terminal (backend, screen, size, rectangle, its own cell metrics and font zoom, modes, hover, cwd, title, search, pointer, images); refresh, regrid (with the size in pixels the program is told, which image programs need), the running foreground program |
 | `layout` | the split tree: pane and divider rectangles, the neighbour on a side, resizing, equalizing, adding and removing panes (pure geometry) |
 | `chrome` | the band across the top: titlebar on macOS (traffic lights), caption buttons on Windows and frameless Linux, a plain tab bar under a server frame (pure geometry) |
 | `actions` | what `[keybindings]` actions do: font size, new window, page/top/bottom/prompt scrolling, last output selection, clear scrollback |
@@ -542,6 +542,7 @@ Rune desktop app: windows of one terminal surface each. Core `rune` with hand-bu
 | `trace` | `TERMY_TRACE`: frame CPU, update gaps and key-to-frame latency of a live window; `TERMY_STARTUP`: the first frame's time after `main`, on stderr |
 | `backend` | `Backend`: `Pending`, `Live(Session)`, or `Local` (a `Terminal` with no child: scenes, tests, the spawn-error message) |
 | `screen` | `Screen`: terminal rows → `rune::GridRow`s, damage, content hashing and row reuse, double-width/height rows; `screen/row.rs` builds one row (spans, fills, pinned cells, decorations, box drawing) |
+| `images` | inline images: one `rune::Pixels` per engine `ImageId`, re-uploaded only when its version changes (animation frames, text over a sixel) and dropped when no placement shows it; placements as pane children cropped to their source rectangle (outside the image is transparent), z < 0 under the grid and the rest over it, in the pane's own cell metrics, clipped by the pane; animations stepped only for panes on screen, waking when the next frame is due. Kitty's placeholder cells (U+10EEEE) draw no glyph. Not yet: z between -1073741824 and 0 over non-default cell backgrounds (drawn under them; needs an underlay in Rune's grid) |
 | `caret` | the cursor as drawn: cell, shape, colors, the glyph under a block |
 | `boxdraw` | box drawing (U+2500–257F), block elements (U+2580–259F), braille, sextants, dashes, powerline separators and agent marks (⏴⏵⏶⏷⏸⏹⏺ ⧉ ⎿) as vector shapes |
 | `colors` | palette, SGR 7 and DECSCNM resolution; sRGB bytes → Rune's linear colour |

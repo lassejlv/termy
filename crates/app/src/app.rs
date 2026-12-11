@@ -309,7 +309,11 @@ impl Term {
             Ok(session) => {
                 let scheme = self.color_scheme();
                 session.with_terminal(|t| t.set_color_scheme(scheme));
-                self.pane_mut().backend = Backend::Live(session);
+                let scale = self.scale;
+                let pane = self.pane_mut();
+                pane.backend = Backend::Live(session);
+                let metrics = pane.metrics;
+                pane.send_size(&metrics, scale, true);
             }
             Err(err) => {
                 eprintln!("termy: could not start the shell: {err}");

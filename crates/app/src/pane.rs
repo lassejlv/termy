@@ -27,6 +27,8 @@ pub struct Pane {
     /// Points the pane's font is zoomed by from the configured size (the font size actions);
     /// a config change of the size keeps the difference.
     pub zoom: f32,
+    /// The cell size in device pixels the program was last told.
+    cell_px: (u16, u16),
     /// Where the pane sits in the window, in points, at the last layout.
     pub rect: Rect,
     /// The terminal's input modes at the last refresh.
@@ -85,6 +87,7 @@ impl Pane {
             pointer: Pointer::default(),
             hold_since: None,
             images: Images::default(),
+            cell_px: (0, 0),
         }
     }
 
@@ -161,23 +164,33 @@ impl Pane {
     /// reflowing) the terminal when its size changes. Returns whether it did.
     pub fn regrid(&mut self, metrics: &Metrics, scale: f32) -> bool {
         let size = metrics.grid_size(self.rect[2], self.rect[3]);
+        let resized = size != self.size;
+        self.size = size;
+        self.send_size(metrics, scale, resized);
+        resized
+    }
+
+    /// Tells the terminal its cell size in device pixels and, when the grid or the cells
+    /// changed (or `force`), the program its size in cells and pixels: image programs
+    /// (`kitten icat`, chafa) size what they send by the pixels.
+    pub fn send_size(&mut self, metrics: &Metrics, scale: f32, force: bool) {
         let cell = |len: f32| (len * scale).round().clamp(1.0, f32::from(u16::MAX)) as u16;
         let cell_px = (cell(metrics.cell_w), cell(metrics.cell_h));
         self.backend
             .with_terminal(|t| t.set_cell_pixel_size(cell_px.0, cell_px.1));
-        if size == self.size {
-            return false;
+        if !force && cell_px == self.cell_px {
+            return;
         }
-        self.size = size;
-        let px = |cells: u16, cell: f32| {
-            (f32::from(cells) * cell * scale).min(f32::from(u16::MAX)) as u16
+        self.cell_px = cell_px;
+        let size = self.size;
+        let px = |cells: u16, cell: u16| {
+            (u32::from(cells) * u32::from(cell)).min(u16::MAX.into()) as u16
         };
         self.backend.resize(
             size.0,
             size.1,
-            (px(size.0, metrics.cell_w), px(size.1, metrics.cell_h)),
+            (px(size.0, cell_px.0), px(size.1, cell_px.1)),
         );
-        true
     }
 
     /// The program in the foreground of the terminal when it isn't the shell, by name: what a
