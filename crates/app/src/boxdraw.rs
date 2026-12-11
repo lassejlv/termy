@@ -77,13 +77,16 @@ pub fn draw(mut shape: Shape, c: char, x: f32, w: f32, h: f32, stroke: f32, colo
         } else {
             (w, (h / 2.0).floor())
         };
+        // Dashes of whole points from whole points of the cell, so every dash of a cell snaps to
+        // the same length however the cell sits on the pixel grid.
         let slot = len / f32::from(n);
+        let dash = (slot / 2.0).round().max(1.0);
         for i in 0..n {
-            let start = f32::from(i) * slot + slot / 4.0;
+            let start = (f32::from(i) * slot + (slot - dash) / 2.0).round();
             let rect = if vertical {
-                [across - (t / 2.0).floor(), start, t, slot / 2.0]
+                [across - (t / 2.0).floor(), start, t, dash]
             } else {
-                [x + start, across - (t / 2.0).floor(), slot / 2.0, t]
+                [x + start, across - (t / 2.0).floor(), dash, t]
             };
             shape = shape.rect(rect, color);
         }
@@ -605,6 +608,19 @@ mod tests {
             .map(|r| r[0] + r[2])
             .fold(f32::MIN, f32::max);
         assert_eq!(right, 2.0 * w);
+    }
+
+    #[test]
+    fn dashes_are_whole_points_long_on_a_fractional_advance() {
+        for c in ['┄', '┈', '╌', '┅'] {
+            let shape = draw(Shape::new(), c, 12.6, 8.4, 22.0, 1.0, Color::WHITE);
+            let rects = rects(&shape);
+            assert!(rects.len() >= 2, "{c}");
+            for r in &rects {
+                assert_eq!(r[2], r[2].round(), "{c} {r:?}");
+                assert!((r[0] - 12.6).fract().abs() < 1e-4, "{c} {r:?}");
+            }
+        }
     }
 
     #[test]
