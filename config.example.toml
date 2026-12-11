@@ -148,7 +148,8 @@ sidebar_enabled = false                    # the workspace sidebar
 sidebar_width = 200                        # its width, 120 to 420
 
 # Chords the window handles instead of sending them to the terminal: "modifiers+key" = "action".
-# Modifiers are ctrl, shift, alt (option) and super (cmd); the key is one character or a name:
+# Modifiers are ctrl, shift, alt (option), super (cmd) and secondary (cmd on macOS, ctrl
+# elsewhere); the key is one character or a name:
 # enter, tab, escape, space, backspace, delete, insert, home, end, page_up, page_down, up, down,
 # left, right, f1 to f24, plus, minus, equal. "none" unbinds a default so the application gets it;
 # clear = true (first) removes every default.
@@ -164,8 +165,11 @@ sidebar_width = 200                        # its width, 120 to 420
 # focus_pane_1 to focus_pane_9 (in layout order, 9 is the last pane), resize_pane_left/right/up/down,
 # equalize_panes, close_pane (its tab with the last pane), zoom_pane, open_config (this file in
 # the system's text editor), rename_tab (an empty name gives back the automatic title; a double
-# click on a tab does it too), toggle_tab_bar_visibility (whatever [window] tab_bar says). Page, top/bottom and prompt scrolling act on the main screen;
-# full-screen applications get those keys.
+# click on a tab does it too), toggle_tab_bar_visibility (whatever [window] tab_bar says), quit,
+# minimize_window, restart_app, switch_theme (pick a theme; written here), prettify_config (this
+# file canonically formatted, comments kept), app_info, check_for_updates, view_release_notes,
+# browse_release_notes, set_default_terminal. Page, top/bottom and prompt scrolling act on the
+# main screen; full-screen applications get those keys.
 # The defaults on Linux. macOS uses cmd: cmd+c, cmd+v, cmd+n, cmd+= / cmd+- / cmd+0, cmd+f,
 # cmd+home / cmd+end, cmd+up / cmd+down between prompts, cmd+shift+a, cmd+a, cmd+g / cmd+shift+g /
 # cmd+alt+c / cmd+alt+r in the find panel, cmd+k, cmd+alt+k; tabs cmd+t,
@@ -173,7 +177,7 @@ sidebar_width = 200                        # its width, 120 to 420
 # move, cmd+1 to cmd+9, cmd+shift+i to rename, cmd+shift+t to show or hide the tab bar; panes
 # cmd+d / cmd+shift+d to split, cmd+alt+arrows, cmd+] / cmd+[ and cmd+alt+1 to cmd+alt+9 to
 # focus, cmd+ctrl+arrows to resize, cmd+ctrl+= to equalize, cmd+w to close, cmd+shift+enter to
-# zoom; cmd+, opens this file:
+# zoom; cmd+, opens this file, cmd+q quits and cmd+m minimizes:
 [keybindings]
 # "ctrl+shift+c" = "copy"
 # "ctrl+shift+v" = "paste"
@@ -245,3 +249,4 @@ sidebar_width = 200                        # its width, 120 to 420
 # "ctrl+," = "open_config"
 # "ctrl+shift+alt+i" = "rename_tab"
 # "ctrl+shift+alt+t" = "toggle_tab_bar_visibility"
+# "ctrl+shift+q" = "quit"

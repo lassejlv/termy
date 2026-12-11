@@ -469,11 +469,23 @@ fn chords_parse_modifiers_and_keys() {
 fn keybindings_replace_and_unbind_defaults() {
     let defaults = Keybindings::default();
     assert!(defaults.iter().count() >= 15, "every default chord parses");
+    // Actions old Termy left unbound too: they run from a binding the user adds.
+    let unbound = [
+        Action::MinimizeWindow,
+        Action::RestartApp,
+        Action::SwitchTheme,
+        Action::PrettifyConfig,
+        Action::AppInfo,
+        Action::CheckForUpdates,
+        Action::ViewReleaseNotes,
+        Action::BrowseReleaseNotes,
+        Action::SetDefaultTerminal,
+    ];
     for &(name, action) in ACTIONS {
         assert_eq!(Action::from_name(name), Some(action));
         assert_eq!(action.name(), name);
         assert!(
-            defaults.chords(action).next().is_some(),
+            unbound.contains(&action) || defaults.chords(action).next().is_some(),
             "{name} has a default chord"
         );
     }

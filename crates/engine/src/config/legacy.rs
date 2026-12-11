@@ -433,6 +433,15 @@ const ACTIONS: &[(&str, &str)] = &[
     ("close_search", "close_search"),
     ("rename_tab", "rename_tab"),
     ("toggle_tab_bar_visibility", "toggle_tab_bar_visibility"),
+    ("quit", "quit"),
+    ("minimize_window", "minimize_window"),
+    ("restart_app", "restart_app"),
+    ("switch_theme", "switch_theme"),
+    ("prettify_config", "prettify_config"),
+    ("app_info", "app_info"),
+    ("check_for_updates", "check_for_updates"),
+    ("view_release_notes", "view_release_notes"),
+    ("browse_release_notes", "browse_release_notes"),
 ];
 
 /// The new config being written: sections in order, each with its lines.

@@ -64,6 +64,16 @@ pub enum Action {
     RenameTab,
     /// Show the tab bar or hide it, whatever `[window] tab_bar` says, until toggled again.
     ToggleTabBar,
+    Quit,
+    MinimizeWindow,
+    RestartApp,
+    SwitchTheme,
+    PrettifyConfig,
+    AppInfo,
+    CheckForUpdates,
+    ViewReleaseNotes,
+    BrowseReleaseNotes,
+    SetDefaultTerminal,
 }
 
 /// A direction from a pane.
@@ -144,6 +154,25 @@ pub const ACTIONS: &[(&str, Action)] = &[
     ("open_config", Action::OpenConfig),
     ("rename_tab", Action::RenameTab),
     ("toggle_tab_bar_visibility", Action::ToggleTabBar),
+    // Quit the app: every window, asking first where a program runs.
+    ("quit", Action::Quit),
+    ("minimize_window", Action::MinimizeWindow),
+    // Start the app again: the same binary, a fresh process.
+    ("restart_app", Action::RestartApp),
+    // Pick a theme from a searchable list; the pick is written to the config file.
+    ("switch_theme", Action::SwitchTheme),
+    // Rewrite the config file canonically formatted, keeping its comments.
+    ("prettify_config", Action::PrettifyConfig),
+    // The app's version and build: the About panel on macOS, a dialog elsewhere.
+    ("app_info", Action::AppInfo),
+    // Ask GitHub for a newer release now, whatever `general.auto_update` says.
+    ("check_for_updates", Action::CheckForUpdates),
+    // The running version's release notes, in the browser.
+    ("view_release_notes", Action::ViewReleaseNotes),
+    // Every release's notes, in the browser.
+    ("browse_release_notes", Action::BrowseReleaseNotes),
+    // Make Termy the system's default terminal where the system has one.
+    ("set_default_terminal", Action::SetDefaultTerminal),
 ];
 
 impl Action {
@@ -183,6 +212,12 @@ impl ChordMods {
     pub const ALT: ChordMods = ChordMods(4);
     /// Cmd on macOS, the Windows or Super key elsewhere.
     pub const SUPER: ChordMods = ChordMods(8);
+    /// Cmd on macOS, Ctrl elsewhere: the platform's command modifier.
+    pub const SECONDARY: ChordMods = if cfg!(target_os = "macos") {
+        ChordMods::SUPER
+    } else {
+        ChordMods::CTRL
+    };
 
     pub const fn contains(self, other: ChordMods) -> bool {
         self.0 & other.0 == other.0
@@ -254,9 +289,9 @@ pub struct Chord {
 }
 
 impl Chord {
-    /// Parses `mod+mod+key`: modifiers `ctrl`, `shift`, `alt` (or `option`) and `super`
-    /// (or `cmd`), then one character or a key name (`enter`, `page_up`, `f5`, `plus`, ...).
-    /// Case doesn't matter.
+    /// Parses `mod+mod+key`: modifiers `ctrl`, `shift`, `alt` (or `option`), `super`
+    /// (or `cmd`) and `secondary` (Cmd on macOS, Ctrl elsewhere), then one character or a key
+    /// name (`enter`, `page_up`, `f5`, `plus`, ...). Case doesn't matter.
     pub fn parse(s: &str) -> Option<Chord> {
         let s = s.trim().to_ascii_lowercase();
         let (mods, key) = match s.strip_suffix("++") {
@@ -274,6 +309,7 @@ impl Chord {
                     "shift" => ChordMods::SHIFT,
                     "alt" | "option" | "opt" => ChordMods::ALT,
                     "super" | "cmd" | "command" | "logo" => ChordMods::SUPER,
+                    "secondary" => ChordMods::SECONDARY,
                     _ => return None,
                 };
         }
@@ -400,6 +436,8 @@ const DEFAULTS: &[(&str, Action)] = &[
     ("cmd+,", Action::OpenConfig),
     ("cmd+shift+i", Action::RenameTab),
     ("cmd+shift+t", Action::ToggleTabBar),
+    ("cmd+q", Action::Quit),
+    ("cmd+m", Action::MinimizeWindow),
 ];
 
 #[cfg(not(target_os = "macos"))]
@@ -474,6 +512,7 @@ const DEFAULTS: &[(&str, Action)] = &[
     ("ctrl+,", Action::OpenConfig),
     ("ctrl+shift+alt+i", Action::RenameTab),
     ("ctrl+shift+alt+t", Action::ToggleTabBar),
+    ("ctrl+shift+q", Action::Quit),
 ];
 
 impl Default for Keybindings {

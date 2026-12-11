@@ -3,6 +3,7 @@
 
 mod keybindings;
 mod legacy;
+mod pretty;
 mod reader;
 mod sections;
 mod themes;
@@ -15,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 use crate::{CursorShape, Palette, Rgb, TerminalOptions};
 pub use keybindings::{ACTIONS, Action, Chord, ChordKey, ChordMods, Keybindings, Side};
+pub use pretty::prettify;
 pub use sections::{
     FileOpener, GeneralConfig, LinksConfig, MouseConfig, NOT_SUPPORTED, OpenModifier,
     PaneFocusEffect, ScrollbarStyle, ScrollbarVisibility, TabBarPosition, TabCloseVisibility,
