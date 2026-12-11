@@ -376,7 +376,7 @@ Rune desktop app: windows of one terminal surface each. Core `rune` with hand-bu
 | `search` | the search bar: query, current match and count, visible matches for highlighting |
 | `trace` | `TERMY_TRACE`: frame CPU, update gaps and key-to-frame latency of a live window |
 | `backend` | `Backend`: `Pending`, `Live(Session)`, or `Local` (a `Terminal` with no child: scenes, tests, the spawn-error message) |
-| `screen` | `Screen`: terminal rows → `rune::GridRow`s, damage, content hashing and row reuse, double-width/height rows |
+| `screen` | `Screen`: terminal rows → `rune::GridRow`s, damage, content hashing and row reuse, double-width/height rows; `screen/row.rs` builds one row (spans, fills, pinned cells, decorations, box drawing) |
 | `caret` | the cursor as drawn: cell, shape, colors, the glyph under a block |
 | `boxdraw` | box drawing (U+2500–257F) and block elements (U+2580–259F) as vector shapes |
 | `colors` | palette, SGR 7 and DECSCNM resolution; sRGB bytes → Rune's linear colour |

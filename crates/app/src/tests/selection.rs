@@ -1,5 +1,5 @@
-//! Selection and copy: what is selected stays on its text, and the copied text matches what is
-//! drawn selected.
+//! The pointer: selection and copy (what is selected stays on its text, and the copied text
+//! matches what is drawn selected), mouse reports and links.
 
 use super::*;
 
@@ -100,4 +100,160 @@ fn double_click_follows_a_wrapped_word_and_the_configured_separators() {
     rt.frame(1.0);
     click(&mut rt, (77, 0), 2);
     assert_eq!(rt.state.selected_text(), "key");
+}
+
+#[test]
+fn drag_selects_and_the_copy_shortcut_copies() {
+    let mut rt = runtime("first line\r\nsecond line\r\nthird");
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    drag(&mut rt, (6, 0), (5, 1));
+    assert_eq!(rt.state.selected_text(), "line\nsecond");
+    press(
+        &mut rt,
+        Key::Command('c'),
+        Mods {
+            shift: true,
+            ..ctrl()
+        },
+    );
+    rt.frame(FRAME);
+    assert_eq!(
+        clipboard.text().as_deref().map(String::as_str),
+        Some("line\nsecond")
+    );
+    assert!(
+        sent(&mut rt).is_empty(),
+        "the copy chord isn't sent to the shell"
+    );
+}
+
+#[test]
+fn double_click_selects_a_word_and_triple_click_a_line() {
+    let mut rt = runtime("cargo build --release && ok\r\nnext");
+    click(&mut rt, (8, 0), 2);
+    assert_eq!(rt.state.selected_text(), "build");
+    click(&mut rt, (14, 0), 3);
+    assert_eq!(rt.state.selected_text(), "cargo build --release && ok");
+}
+
+#[test]
+fn a_click_clears_the_selection() {
+    let mut rt = runtime("some text here");
+    drag(&mut rt, (0, 0), (3, 0));
+    assert_eq!(rt.state.selected_text(), "some");
+    click(&mut rt, (8, 0), 1);
+    assert_eq!(rt.state.selected_text(), "");
+}
+
+#[test]
+fn output_over_the_selection_clears_it() {
+    let mut rt = runtime("keep\r\nchange");
+    drag(&mut rt, (0, 1), (5, 1));
+    assert_eq!(rt.state.selected_text(), "change");
+    feed(&mut rt, "\x1b[1;1Hkept");
+    assert_eq!(
+        rt.state.selected_text(),
+        "change",
+        "output elsewhere leaves it"
+    );
+    feed(&mut rt, "\x1b[2;1Hother!");
+    assert!(rt.state.selection().is_none());
+}
+
+#[test]
+fn mouse_reports_go_to_the_app_and_shift_forces_selection() {
+    let mut rt = runtime("\x1b[?1000h\x1b[?1006hhello world");
+    let (x, y) = cell(&rt, 2, 1);
+    rt.pointer_down(x, y);
+    rt.frame(FRAME);
+    rt.pointer_up(x, y);
+    rt.frame(FRAME);
+    assert_eq!(sent(&mut rt), b"\x1b[<0;3;2M\x1b[<0;3;2m");
+    rt.physical_input(PhysicalInput::Modifiers(Mods {
+        shift: true,
+        ..Mods::default()
+    }));
+    drag(&mut rt, (0, 0), (4, 0));
+    assert!(sent(&mut rt).is_empty());
+    assert_eq!(rt.state.selected_text(), "hello");
+}
+
+#[test]
+fn links_underline_under_the_pointer_and_open_with_ctrl_click() {
+    let mut rt = runtime(
+        "\x1b]8;;https://example.com/docs\x1b\\the docs\x1b]8;;\x1b\\ and \x1b]8;;javascript:alert(1)\x1b\\bad\x1b]8;;\x1b\\",
+    );
+    let before = rt.state.screen.rows()[0].clone();
+    let (x, y) = cell(&rt, 2, 0);
+    rt.pointer_move(x, y);
+    rt.frame(FRAME);
+    assert_eq!(
+        rt.state.hover.as_ref().map(|l| l.uri()),
+        Some("https://example.com/docs")
+    );
+    assert!(
+        !std::rc::Rc::ptr_eq(&before, &rt.state.screen.rows()[0]),
+        "the link's row is redrawn underlined"
+    );
+    rt.physical_input(PhysicalInput::Modifiers(ctrl()));
+    rt.pointer_down(x, y);
+    rt.frame(FRAME);
+    rt.pointer_up(x, y);
+    rt.frame(FRAME);
+    assert_eq!(rt.take_url_requests(), ["https://example.com/docs"]);
+    assert!(
+        rt.state.selection().is_none(),
+        "the click opens, it doesn't select"
+    );
+    let (x, y) = cell(&rt, 14, 0);
+    rt.pointer_move(x, y);
+    rt.frame(FRAME);
+    rt.pointer_down(x, y);
+    rt.frame(FRAME);
+    rt.pointer_up(x, y);
+    rt.frame(FRAME);
+    assert!(
+        rt.take_url_requests().is_empty(),
+        "only web, mail, ftp and file links open"
+    );
+    rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+    let (x, y) = cell(&rt, 30, 5);
+    rt.pointer_move(x, y);
+    rt.frame(FRAME);
+    assert!(rt.state.hover.is_none());
+}
+
+#[test]
+fn dragging_a_selection_past_the_top_scrolls_history() {
+    let lines: String = (0..100).map(|i| format!("line {i}\r\n")).collect();
+    let mut rt = runtime(&lines);
+    let (x, y) = cell(&rt, 3, 5);
+    rt.pointer_down(x, y);
+    rt.frame(FRAME);
+    rt.pointer_move(x, y - 20.0);
+    rt.frame(FRAME);
+    rt.pointer_move(x, -15.0);
+    for _ in 0..10 {
+        rt.frame(0.05);
+    }
+    let scrolled = with_terminal(&mut rt, |t| t.display_offset());
+    assert!(scrolled >= 5, "scrolled {scrolled} lines");
+    rt.pointer_move(x, y);
+    rt.frame(0.05);
+    for _ in 0..10 {
+        rt.frame(0.05);
+    }
+    assert_eq!(
+        with_terminal(&mut rt, |t| t.display_offset()),
+        scrolled,
+        "stops once back inside"
+    );
+    rt.pointer_up(x, y);
+    rt.frame(FRAME);
+    let text = rt.state.selected_text();
+    assert!(
+        text.lines().count() > 10,
+        "the selection reaches the lines scrolled in: {text:?}"
+    );
 }
