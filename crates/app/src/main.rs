@@ -27,6 +27,7 @@ mod scenes;
 mod screen;
 mod scrollbar;
 mod search;
+mod searchbar;
 mod status;
 mod tabbar;
 mod tabs;

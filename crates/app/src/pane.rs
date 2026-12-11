@@ -121,8 +121,8 @@ impl Pane {
                 search: search.as_ref().map(|s| Found {
                     matches: &s.visible,
                     current: s.current,
-                    bg: theme.palette[3],
-                    current_bg: theme.palette[1],
+                    bg: crate::colors::mix(theme.background, theme.palette[3], 0.35),
+                    current_bg: theme.palette[3],
                     fg: theme.background,
                 }),
                 cell_alpha,

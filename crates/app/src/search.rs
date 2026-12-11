@@ -1,5 +1,6 @@
-//! Search through the scrollback: a bar in the top right corner that takes the keyboard while
-//! it is open, every match on screen highlighted, and the current match scrolled into view.
+//! Search through the scrollback: a find panel in the top right corner (`find`) that takes the
+//! keyboard while it is open, every match on screen highlighted, and the current match
+//! scrolled into view.
 //! Enter goes to the next older match, Shift+Enter (or Down) to the next newer one, both
 //! wrapping around; Escape closes the bar.
 
@@ -23,6 +24,9 @@ pub struct Search {
     pub count: (usize, usize),
     /// The matches on screen, oldest first.
     pub visible: Vec<Match>,
+    /// Upper and lower case differ; otherwise smart case (sensitive once the text has an
+    /// upper case letter).
+    pub case_sensitive: bool,
 }
 
 /// What a sync needs to highlight matches.
@@ -32,6 +36,7 @@ pub struct Found<'a> {
     pub current: Option<Match>,
     pub bg: Rgb,
     pub current_bg: Rgb,
+    /// The current match's text colour; other matches keep their own.
     pub fg: Rgb,
 }
 
@@ -59,7 +64,12 @@ impl Found<'_> {
 
 impl Search {
     fn set_text(&mut self, text: String, t: &Terminal) {
-        self.query = Query::new(&text, Case::Smart);
+        let case = if self.case_sensitive {
+            Case::Sensitive
+        } else {
+            Case::Smart
+        };
+        self.query = Query::new(&text, case);
         self.text = text;
         self.current = self
             .query
@@ -179,7 +189,20 @@ impl Term {
         self.show_current();
     }
 
-    fn search_step(&mut self, direction: Direction) {
+    /// Turns case sensitivity on or off and searches again.
+    pub fn toggle_search_case(&mut self) {
+        let pane = self.pane_mut();
+        let Some(mut search) = pane.search.take() else {
+            return;
+        };
+        search.case_sensitive = !search.case_sensitive;
+        let text = search.text.clone();
+        pane.backend.with_terminal(|t| search.set_text(text, t));
+        pane.search = Some(search);
+        self.show_current();
+    }
+
+    pub fn search_step(&mut self, direction: Direction) {
         let pane = self.pane_mut();
         let Some(mut search) = pane.search.take() else {
             return;

@@ -175,7 +175,7 @@ impl Builder {
             let hit = hits.iter().find(|&&(a, b, _)| x <= b && x + width > a);
             let pen = match (hit, &look.search, look.selection_fg) {
                 (Some(&(_, _, current)), Some(f), _) => Pen {
-                    fg: f.fg,
+                    fg: if current { f.fg } else { pen.fg },
                     bg: if current { f.current_bg } else { f.bg },
                     ..pen
                 },

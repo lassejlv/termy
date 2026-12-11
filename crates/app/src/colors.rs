@@ -10,6 +10,12 @@ use termy_engine::{Attrs, Color as Ink, Palette, Rgb, Style};
 static LINEAR: LazyLock<[f32; 256]> =
     LazyLock::new(|| std::array::from_fn(|i| rune::color::srgb_decode(i as f32 / 255.0)));
 
+/// `a` moved `t` of the way to `b`.
+pub fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let m = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
+    Rgb::new(m(a.r, b.r), m(a.g, b.g), m(a.b, b.b))
+}
+
 pub fn color(c: Rgb) -> Color {
     let l = &*LINEAR;
     Color {

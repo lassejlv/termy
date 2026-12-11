@@ -45,6 +45,11 @@ pub const SCENES: &[Scene] = &[
     ("selection", selection),
     ("scrollback", scrollback),
     ("splits", splits),
+    ("search", |s| {
+        s.show(ls().as_bytes());
+        s.toggle_search();
+        s.search_type("staff");
+    }),
     ("clipboard-ask", |s| {
         s.show(ls().as_bytes());
         s.confirm = Some(Confirm::ClipboardRead(s.tab().focus, b'c'));

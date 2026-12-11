@@ -20,7 +20,6 @@ use crate::mouse;
 use crate::pane::Pane;
 use crate::reload::Notice;
 use crate::screen::Double;
-use crate::search::{COUNT_CAP, Search};
 use crate::tabbar::tab_row;
 use crate::tabs::{Closing, Confirm};
 
@@ -92,7 +91,13 @@ pub fn view(s: &Term, cx: &mut Cx<Term>) -> El {
     }
     let focused = tab.focused();
     if let Some(search) = &focused.search {
-        root = root.child(search_bar(s, focused, band.bottom(), search));
+        root = root.child(crate::searchbar::find_panel(
+            s,
+            focused,
+            band.bottom(),
+            search,
+            blur,
+        ));
     }
     if let Some(notice) = &s.notice {
         root = root.child(notice_box(s, notice));
@@ -369,53 +374,6 @@ fn notice_box(s: &Term, notice: &Notice) -> El {
                         .color(color(theme.foreground))
                         .truncate(),
                 ),
-        )
-}
-
-/// The search bar, in the top right corner of the focused pane: the text being searched for
-/// with a caret, and which match is current out of how many.
-fn search_bar(s: &Term, p: &Pane, top: f32, search: &Search) -> El {
-    let m = &s.metrics;
-    let theme = s.theme();
-    let fg = color(theme.foreground);
-    let count = match search.count {
-        _ if search.text.is_empty() => String::new(),
-        (_, 0) => "no matches".to_owned(),
-        (at, total) => {
-            let more = if total >= COUNT_CAP { "+" } else { "" };
-            format!("{at}/{total}{more}")
-        }
-    };
-    let field = row()
-        .center_y()
-        .child(
-            text(search.text.as_str())
-                .font(m.style)
-                .color(fg)
-                .truncate(),
-        )
-        .child(el().key("search-caret").size(2.0, m.cell_h).fill(fg));
-    let [x, y, w, _] = p.rect;
-    row()
-        .key("search-layer")
-        .absolute(x, top + y)
-        .w(w)
-        .px(m.pad[0])
-        .pt(m.pad[1])
-        .child(spacer())
-        .child(
-            row()
-                .key("search")
-                .w((m.cell_w * 36.0).min(w - 2.0 * m.pad[0]).max(0.0))
-                .center_y()
-                .gap(m.cell_w)
-                .fill(color(theme.selection))
-                .border(1.0, color(theme.palette[4]))
-                .radius(4.0)
-                .padding(6.0)
-                .child(text("Find").font(m.style).color(fg.alpha(0.6)))
-                .child(field.grow(1.0).min_w(0.0))
-                .child(text(count).font(m.style).color(fg.alpha(0.8))),
         )
 }
 

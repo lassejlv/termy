@@ -460,6 +460,7 @@ Rune desktop app: windows of one terminal surface each. Core `rune` with hand-bu
 | `reload` | the config watch, applying a changed config, the light/dark theme switch, the notice |
 | `backdrop` | `[window] translucent` and `opacity`: the blur each platform asks for, the frost over it, the solid fallback, the appearance the theme gives the window |
 | `notify` | kitty's OSC 99 desktop notifications as the window's notice: occasion, replacement, close and liveness queries, activation and close reports |
+| `searchbar` | the find panel: query, count, case toggle, previous/next and close, material or surface with a shadow |
 | `scrollbar` | a pane's scrollbar: when it shows, the thumb's place and length, dragging along it |
 | `status` | what programs report: OSC 9;4 progress (lapsing after 15 s) and OSC 7501 status per pane, the taskbar/Dock progress and badge, the background notice for a program that needs the person |
 | `tabbar` | the tab row: titles, status marks, progress bars, close buttons and widths as `[tabs]` says, the new-tab button |

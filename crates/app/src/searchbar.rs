@@ -1,0 +1,150 @@
+//! The find panel: a compact floating row in the top right corner of the focused pane, inset
+//! from its edges. A search icon, the query (placeholder "Find"), how many matches there are,
+//! a case toggle, previous and next, and close, every control one height. On macOS it is the
+//! window's material under a light frost of the theme's background; elsewhere the solid
+//! surface, raised by a soft shadow, never a border.
+
+use rune::{El, Icon, SystemMaterial, TextStyle, Tx, el, icon, row, text};
+use termy_engine::Direction;
+
+use crate::app::Term;
+use crate::backdrop::{self, Blur};
+use crate::colors::{color, mix};
+use crate::pane::Pane;
+use crate::search::{COUNT_CAP, Search};
+use crate::view::quiet;
+
+/// Height of the panel's controls, the padding around them, and the panel's width.
+const CONTROL: f32 = 28.0;
+const PAD: f32 = 4.0;
+const WIDTH: f32 = 340.0;
+/// Space between the panel and the pane's edges.
+const INSET: f32 = 8.0;
+/// Size of the query and count text.
+const TEXT: f32 = 13.0;
+
+/// Lunicons (`lunicons.json`), outline, vendored in `assets/icons`.
+static FIND: Icon = Icon::svg("search", include_str!("../assets/icons/search.svg"));
+static CASE: Icon = Icon::svg(
+    "case-sensitive",
+    include_str!("../assets/icons/case-sensitive.svg"),
+);
+static UP: Icon = Icon::svg("chevron-up", include_str!("../assets/icons/chevron-up.svg"));
+static DOWN: Icon = Icon::svg(
+    "chevron-down",
+    include_str!("../assets/icons/chevron-down.svg"),
+);
+static CLOSE: Icon = Icon::svg("x", include_str!("../assets/icons/x.svg"));
+
+/// The panel over pane `p`, whose top is `top` points down the window.
+pub fn find_panel(s: &Term, p: &Pane, top: f32, search: &Search, blur: Blur) -> El {
+    let theme = s.theme();
+    let fg = color(theme.foreground);
+    let muted = fg.alpha(quiet(s));
+    let style = TextStyle {
+        size: TEXT,
+        line_height: CONTROL,
+        ..s.metrics.ui
+    };
+    let count = match search.count {
+        _ if search.text.is_empty() => None,
+        (_, 0) => Some(("No matches".to_owned(), color(theme.palette[1]).alpha(0.85))),
+        (at, total) => {
+            let more = if total >= COUNT_CAP { "+" } else { "" };
+            Some((format!("{at} of {total}{more}"), muted))
+        }
+    };
+    let query = if search.text.is_empty() {
+        text("Find").font(style).color(muted)
+    } else {
+        text(search.text.as_str()).font(style).color(fg).truncate()
+    };
+    let field = row()
+        .key("find-query")
+        .h(CONTROL)
+        .center_y()
+        .grow(1.0)
+        .min_w(0.0)
+        .child(query.min_w(0.0))
+        .child(el().key("search-caret").size(1.5, TEXT + 3.0).fill(fg));
+    let mut panel = row()
+        .key("search")
+        .w(WIDTH.min(p.rect[2] - 2.0 * INSET).max(0.0))
+        .h(CONTROL + 2.0 * PAD)
+        .padding(PAD)
+        .gap(2.0)
+        .center_y()
+        .radius(14.0)
+        .shadow(6.0, 20.0, rune::Color::BLACK.alpha(0.28))
+        .child(
+            el().size(CONTROL - 4.0, CONTROL)
+                .center()
+                .child(icon(&FIND, 14.0).color(muted)),
+        )
+        .child(field);
+    if let Some((count, ink)) = count {
+        panel = panel.child(text(count).font(style).color(ink).px(4.0));
+    }
+    let on = search.case_sensitive;
+    panel = panel
+        .child(
+            button("find-case", &CASE, if on { fg } else { muted }, on, fg).on_press(
+                |s: &mut Term, tx: &mut Tx| {
+                    tx.instant();
+                    s.toggle_search_case();
+                },
+            ),
+        )
+        .child(
+            button("find-prev", &UP, muted, false, fg).on_press(|s: &mut Term, tx: &mut Tx| {
+                tx.instant();
+                s.search_step(Direction::Backward);
+            }),
+        )
+        .child(button("find-next", &DOWN, muted, false, fg).on_press(
+            |s: &mut Term, tx: &mut Tx| {
+                tx.instant();
+                s.search_step(Direction::Forward);
+            },
+        ))
+        .child(button("find-close", &CLOSE, muted, false, fg).on_press(
+            |s: &mut Term, tx: &mut Tx| {
+                tx.instant();
+                s.toggle_search();
+            },
+        ));
+    let bg = color(theme.background);
+    panel = if cfg!(target_os = "macos") && blur == Blur::Tinted {
+        panel
+            .fill(bg.alpha(backdrop::alpha(blur, s.config.window.opacity)))
+            .system_material(SystemMaterial::Popover)
+    } else {
+        panel.fill(color(mix(theme.background, theme.foreground, 0.06)))
+    };
+    let [x, y, w, _] = p.rect;
+    row()
+        .key("search-layer")
+        .absolute(x, top + y)
+        .w(w)
+        .px(INSET)
+        .pt(INSET)
+        .child(rune::spacer())
+        .child(panel)
+}
+
+/// A square icon button one control high: `ink` for its icon, a quiet fill while `on`.
+fn button(
+    key: &'static str,
+    glyph: &'static Icon,
+    ink: rune::Color,
+    on: bool,
+    fg: rune::Color,
+) -> El {
+    el().key(key)
+        .size(CONTROL, CONTROL)
+        .radius(10.0)
+        .center()
+        .fill(fg.alpha(if on { 0.12 } else { 0.0 }))
+        .hover_fill(fg.alpha(if on { 0.16 } else { 0.06 }))
+        .child(icon(glyph, 16.0).color(ink))
+}
