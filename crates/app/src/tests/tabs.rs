@@ -254,7 +254,7 @@ fn closing_a_pane_gives_its_place_to_its_sibling() {
 }
 
 #[test]
-fn a_titlebar_band_shows_one_tab_clear_of_the_window_controls() {
+fn a_titlebar_band_keeps_the_panes_clear_of_the_window_controls() {
     let mut rt = runtime("");
     let mut insets = ChromeInsets::default();
     insets.trailing = 138.0;
@@ -273,6 +273,10 @@ fn a_titlebar_band_shows_one_tab_clear_of_the_window_controls() {
         "the band keeps its height at any font size"
     );
     assert!(rt.state.pane().size.1 < rows);
+    assert!(rt.find("tab-0").is_none(), "one tab: the window's title");
+    press(&mut rt, Key::Command('t'), ctrl_shift());
+    assert!(rt.find("tab-1").is_some(), "the second tab brings the tabs");
+    assert_eq!(rt.state.area_top, BAND);
 }
 
 #[test]

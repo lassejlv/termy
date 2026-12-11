@@ -3,12 +3,12 @@
 //! (OSC 9;4), with a close button as `tab_close_visibility` says and sized as
 //! `tab_width_mode` says, then a button for a new tab.
 
-use rune::{El, TextStyle, Tx, col, el, row, text};
+use rune::{El, Icon, TextStyle, Tx, col, el, icon, row, text};
 use termy_engine::config::{TabCloseVisibility, TabWidthMode};
 use termy_engine::{ProgressState, StatusState};
 
 use crate::app::Term;
-use crate::chrome::Band;
+use crate::chrome::{self, Band};
 use crate::colors::color;
 use crate::tabs::Tab;
 use crate::view::{CONTROL, quiet};
@@ -18,6 +18,11 @@ const LABEL: f32 = 12.5;
 /// Widest a tab gets, and an inactive tab under `tab_width_mode = "active_grow"`.
 const TAB_MAX: f32 = 220.0;
 const TAB_COMPACT: f32 = 120.0;
+/// Size of a tab's close button.
+const CLOSE: f32 = 16.0;
+/// Lunicons (`lunicons.json`), outline, vendored in `assets/icons`.
+static CLOSE_ICON: Icon = Icon::svg("x", include_str!("../assets/icons/x.svg"));
+static NEW_ICON: Icon = Icon::svg("plus", include_str!("../assets/icons/plus.svg"));
 
 /// The band across the top: the tabs (each pressed to show it, with a close button while the
 /// pointer is over it) and a button for a new one, between the window's controls; or with
@@ -38,136 +43,152 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
         1.0
     };
     let quiet = fg.alpha(quiet(s));
-    let mut tabs = row().key("tabs").h(CONTROL).gap(4.0).grow(1.0).min_w(0.0);
-    if band.tabs {
-        for (i, tab) in s.tabs.iter().enumerate() {
-            let active = i == s.active;
-            let hovered = s.tab_hover == Some(i);
-            let fill = if active {
-                fg.alpha(0.10 * contrast)
-            } else if hovered {
-                fg.alpha(0.05 * contrast)
-            } else {
-                fg.alpha(0.0)
+    let mac = chrome::mac();
+    let mut tabs = row().key("tabs").h(CONTROL).gap(2.0).grow(1.0).min_w(0.0);
+    if !band.tabs {
+        let title = text(crate::title::label(s.tab().focused(), &s.config.tabs))
+            .font(style)
+            .color(quiet)
+            .truncate();
+        let side = band.left.max(band.right);
+        return band_box(band, side, side, tabs.center().child(title));
+    }
+    for (i, tab) in s.tabs.iter().enumerate() {
+        let active = i == s.active;
+        let hovered = s.tab_hover == Some(i);
+        let fill = if active {
+            fg.alpha(0.10 * contrast)
+        } else if hovered {
+            fg.alpha(0.05 * contrast)
+        } else {
+            fg.alpha(0.0)
+        };
+        let close = s.tabs.len() > 1
+            && match config.tab_close_visibility {
+                TabCloseVisibility::Hover => hovered,
+                TabCloseVisibility::ActiveHover => hovered || active,
+                TabCloseVisibility::Always => true,
             };
-            let close = s.tabs.len() > 1
-                && match config.tab_close_visibility {
-                    TabCloseVisibility::Hover => hovered,
-                    TabCloseVisibility::ActiveHover => hovered || active,
-                    TabCloseVisibility::Always => true,
-                };
-            let (grow, max) = match config.tab_width_mode {
-                TabWidthMode::Uniform => (1.0, TAB_MAX),
-                TabWidthMode::Stable => (0.0, TAB_MAX),
-                TabWidthMode::ActiveGrow if !active => (0.0, TAB_COMPACT),
-                TabWidthMode::ActiveGrowSticky if !active && !tab.grown => (0.0, TAB_COMPACT),
-                TabWidthMode::ActiveGrow | TabWidthMode::ActiveGrowSticky => (0.0, TAB_MAX),
-            };
-            let mark = tab_status(tab)
-                .filter(|&state| state != StatusState::Done || !active)
-                .and_then(|state| match state {
-                    StatusState::Blocked => Some(theme.palette[3]),
-                    StatusState::Error => Some(theme.palette[1]),
-                    StatusState::Done => Some(theme.palette[2]),
-                    _ => None,
-                });
-            let mut label = row()
-                .key(format!("tab-{i}"))
-                .h(CONTROL)
-                .px(10.0)
-                .gap(6.0)
-                .center_y()
-                .grow(grow)
-                .min_w(0.0)
-                .max_w(max)
-                .radius(6.0)
-                .fill(fill)
+        let widest = if cfg!(windows) {
+            TAB_MAX
+        } else {
+            f32::INFINITY
+        };
+        let (grow, max) = match config.tab_width_mode {
+            TabWidthMode::Uniform => (1.0, widest),
+            TabWidthMode::Stable => (0.0, TAB_MAX),
+            TabWidthMode::ActiveGrow if !active => (0.0, TAB_COMPACT),
+            TabWidthMode::ActiveGrowSticky if !active && !tab.grown => (0.0, TAB_COMPACT),
+            TabWidthMode::ActiveGrow | TabWidthMode::ActiveGrowSticky => (0.0, TAB_MAX),
+        };
+        let mark = tab_status(tab)
+            .filter(|&state| state != StatusState::Done || !active)
+            .and_then(|state| match state {
+                StatusState::Blocked => Some(theme.palette[3]),
+                StatusState::Error => Some(theme.palette[1]),
+                StatusState::Done => Some(theme.palette[2]),
+                _ => None,
+            });
+        let number = match i {
+            _ if !s.tab_hints => None,
+            0..8 => Some(i + 1),
+            _ if i + 1 == s.tabs.len() => Some(9),
+            _ => None,
+        };
+        let mut title = row().h(CONTROL).gap(6.0).center_y().min_w(0.0);
+        if let Some(n) = number {
+            title = title.child(
+                text(n.to_string())
+                    .key("hint")
+                    .font(TextStyle {
+                        weight: 600.0,
+                        ..style
+                    })
+                    .color(quiet),
+            );
+        }
+        if let Some(mark) = mark {
+            title = title.child(
+                el().key("mark")
+                    .size(6.0, 6.0)
+                    .radius(3.0)
+                    .fill(color(mark)),
+            );
+        }
+        title = title.child(
+            text(crate::title::label(tab.focused(), &s.config.tabs))
+                .font(style)
+                .color(if active { fg } else { quiet })
+                .truncate()
+                .min_w(0.0),
+        );
+        let mut label = row()
+            .key(format!("tab-{i}"))
+            .h(CONTROL)
+            .px(CLOSE + 8.0)
+            .center()
+            .grow(grow)
+            .min_w(0.0)
+            .max_w(max)
+            .radius(6.0)
+            .fill(fill)
+            .on_press(move |s: &mut Term, tx: &mut Tx| {
+                tx.instant();
+                s.select_tab(i);
+                s.update_title(tx);
+            })
+            .on_hover_change(move |s: &mut Term, inside: bool, tx: &mut Tx| {
+                tx.instant();
+                if inside {
+                    s.tab_hover = Some(i);
+                } else if s.tab_hover == Some(i) {
+                    s.tab_hover = None;
+                }
+            })
+            .child(title);
+        if s.config.window.progress_indicator
+            && let Some(bar) = progress_bar(s, tab)
+        {
+            label = label.child(bar);
+        }
+        if close {
+            let button = el()
+                .key("close")
+                .size(CLOSE, CLOSE)
+                .radius(4.0)
+                .center()
                 .on_press(move |s: &mut Term, tx: &mut Tx| {
                     tx.instant();
-                    s.select_tab(i);
-                    s.update_title(tx);
+                    s.close_tab(i, tx);
                 })
-                .on_hover_change(move |s: &mut Term, inside: bool, tx: &mut Tx| {
-                    tx.instant();
-                    if inside {
-                        s.tab_hover = Some(i);
-                    } else if s.tab_hover == Some(i) {
-                        s.tab_hover = None;
-                    }
-                });
-            let number = match i {
-                _ if !s.tab_hints => None,
-                0..8 => Some(i + 1),
-                _ if i + 1 == s.tabs.len() => Some(9),
-                _ => None,
-            };
-            if let Some(n) = number {
-                label = label.child(
-                    text(n.to_string())
-                        .key("hint")
-                        .font(TextStyle {
-                            weight: 600.0,
-                            ..style
-                        })
-                        .color(quiet),
-                );
-            }
-            if let Some(mark) = mark {
-                label = label.child(
-                    el().key("mark")
-                        .size(6.0, 6.0)
-                        .radius(3.0)
-                        .fill(color(mark)),
-                );
-            }
-            if s.config.window.progress_indicator
-                && let Some(bar) = progress_bar(s, tab)
-            {
-                label = label.child(bar);
-            }
-            label = label.child(
-                text(crate::title::label(tab.focused(), &s.config.tabs))
-                    .font(style)
-                    .color(if active { fg } else { quiet })
-                    .truncate()
-                    .grow(grow)
-                    .min_w(0.0),
-            );
-            if close {
-                label = label.child(
-                    el().key("close")
-                        .size(16.0, 16.0)
-                        .radius(4.0)
-                        .center()
-                        .on_press(move |s: &mut Term, tx: &mut Tx| {
-                            tx.instant();
-                            s.close_tab(i, tx);
-                        })
-                        .child(text("×").font(style).color(quiet)),
-                );
-            }
-            tabs = tabs.child(label);
+                .child(icon(&CLOSE_ICON, 12.0).color(quiet));
+            let top = (CONTROL - CLOSE) / 2.0;
+            label = label.child(if mac {
+                button.pin(Some(4.0), Some(top), None, None)
+            } else {
+                button.pin(None, Some(top), Some(4.0), None)
+            });
         }
-        tabs = tabs.child(
-            el().key("new-tab")
-                .size(CONTROL, CONTROL)
-                .radius(6.0)
-                .center()
-                .on_press(|s: &mut Term, tx: &mut Tx| {
-                    tx.instant();
-                    s.new_tab();
-                    s.update_title(tx);
-                })
-                .child(text("+").font(style).color(quiet)),
-        );
-    } else {
-        tabs = tabs.center().child(
-            text(crate::title::label(s.tab().focused(), &s.config.tabs))
-                .font(style)
-                .color(quiet)
-                .truncate(),
-        );
+        tabs = tabs.child(label);
     }
+    tabs = tabs.child(
+        el().key("new-tab")
+            .size(CONTROL, CONTROL)
+            .radius(6.0)
+            .center()
+            .on_press(|s: &mut Term, tx: &mut Tx| {
+                tx.instant();
+                s.new_tab();
+                s.update_title(tx);
+            })
+            .child(icon(&NEW_ICON, 14.0).color(quiet)),
+    );
+    band_box(band, band.left, band.right, tabs)
+}
+
+/// The band with `content` between `left` and `right`: flush on the panes below, with no
+/// line between them. Its empty space moves the window.
+fn band_box(band: &Band, left: f32, right: f32, content: El) -> El {
     col()
         .key("band")
         .w_full()
@@ -178,17 +199,11 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
                 .key("tab-row")
                 .w_full()
                 .h(band.height)
-                .pl(band.left)
-                .pr(band.right)
+                .pl(left)
+                .pr(right)
                 .center_y()
                 .window_drag()
-                .child(tabs),
-        )
-        .child(
-            el().absolute(0.0, band.bottom() - 1.0)
-                .w_full()
-                .h(1.0)
-                .fill(fg.alpha(0.08)),
+                .child(content),
         )
 }
 

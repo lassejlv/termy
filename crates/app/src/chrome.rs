@@ -16,6 +16,14 @@ pub const LIGHTS: (f32, f32) = (16.0, (BAND - 14.0) / 2.0);
 /// Space between the window's controls (or its edge) and the tabs.
 pub const GAP: f32 = 8.0;
 
+/// Whether the window is laid out as on macOS: on a Mac, or headless with `TERMY_CHROME=mac`.
+pub fn mac() -> bool {
+    static MAC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MAC.get_or_init(|| {
+        cfg!(target_os = "macos") || std::env::var("TERMY_CHROME").is_ok_and(|v| v == "mac")
+    })
+}
+
 /// What the window's frame does with the top of the window, as Rune reports it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Frame {
@@ -51,16 +59,16 @@ impl Band {
     }
 }
 
-/// The band for `tabs` open tabs under `mode` in `frame`. A titlebar is always there (the
-/// window's controls need it) and shows the tabs even when there is one, unless
-/// `tab_bar = "never"`. In full screen, and under a server-drawn frame, the band is a tab bar
-/// alone: `"auto"` shows it with two tabs or more.
+/// The band for `tabs` open tabs under `mode` in `frame`. `"auto"` shows the tabs with two or
+/// more, `"always"` with one too, `"never"` not at all. Where the window draws its own
+/// titlebar the band is always there for the window's controls: without tabs it carries the
+/// window's title. In full screen, and under a server-drawn frame, it is a tab bar alone.
 pub fn band(mode: TabBar, tabs: usize, frame: Frame) -> Band {
     let titlebar = frame.own_titlebar && !frame.full_screen;
     let shows_tabs = match mode {
         TabBar::Always => true,
         TabBar::Never => false,
-        TabBar::Auto => titlebar || tabs > 1,
+        TabBar::Auto => tabs > 1,
     };
     Band {
         top: frame.top,
@@ -85,11 +93,18 @@ mod tests {
     };
 
     #[test]
-    fn a_macos_titlebar_shows_one_tab_beside_the_traffic_lights() {
+    fn a_macos_titlebar_with_one_tab_is_a_plain_titlebar_and_tabs_come_with_the_second() {
         let b = band(TabBar::Auto, 1, MAC);
-        assert_eq!((b.top, b.height, b.tabs), (0.0, BAND, true));
+        assert_eq!((b.top, b.height, b.tabs), (0.0, BAND, false));
+        assert_eq!(
+            b.bottom(),
+            BAND,
+            "the panes still start below the traffic lights"
+        );
+        let b = band(TabBar::Auto, 2, MAC);
+        assert_eq!((b.height, b.tabs), (BAND, true));
         assert!(b.left >= MAC.leading + GAP);
-        assert_eq!(b.bottom(), BAND);
+        assert!(band(TabBar::Always, 1, MAC).tabs);
     }
 
     #[test]
@@ -149,7 +164,11 @@ mod tests {
             trailing: 138.0,
             ..Frame::default()
         };
-        let b = band(TabBar::Auto, 1, csd);
+        let b = band(TabBar::Auto, 2, csd);
         assert_eq!((b.height, b.left, b.right), (BAND, GAP, 138.0 + GAP));
+        assert!(
+            !band(TabBar::Auto, 1, csd).tabs,
+            "one tab: the window's title"
+        );
     }
 }

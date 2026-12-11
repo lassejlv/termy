@@ -116,10 +116,7 @@ pub fn view(s: &Term, cx: &mut Cx<Term>) -> El {
 /// The window's frame as Rune reports it. `TERMY_CHROME=mac` lays the window out as macOS
 /// would, for headless renders with `--chrome`.
 fn frame(cx: &Cx<Term>) -> Frame {
-    static MAC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let mac = *MAC.get_or_init(|| {
-        cfg!(target_os = "macos") || std::env::var("TERMY_CHROME").is_ok_and(|v| v == "mac")
-    });
+    let mac = chrome::mac();
     let insets = cx.chrome_insets();
     Frame {
         own_titlebar: mac || insets.height > 0.0,
