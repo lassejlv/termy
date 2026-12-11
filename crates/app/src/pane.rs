@@ -158,7 +158,7 @@ impl Pane {
                 synced.changed = true;
             }
             t.clear_damage();
-            images.sync(t) | synced.changed
+            images.sync(t, synced.changed) | synced.changed
         });
         synced.unwrap_or(false)
     }

@@ -15,8 +15,12 @@ use crate::layout::PaneId;
 /// A pane's images as last read from its terminal.
 #[derive(Default)]
 pub struct Images {
-    generation: (u64, u64, bool, u16, u16),
+    /// What the placements were read at: the terminal's image generation, the line at the top
+    /// of its viewport, which screen is up and the screen size.
+    read_at: (u64, u64, bool, u16, u16),
     placements: Vec<ImagePlacement>,
+    /// The placements read before, kept for their allocation.
+    spare: Vec<ImagePlacement>,
     /// Pixels by image, with the version they hold.
     textures: HashMap<ImageId, (u32, Pixels, [u32; 2])>,
 }
@@ -29,20 +33,30 @@ pub enum Layer {
 }
 
 impl Images {
-    /// Re-reads placements and pixels when the terminal's images changed; whether they did.
-    pub fn sync(&mut self, t: &Terminal) -> bool {
-        let generation = (
+    /// Re-reads the placements when the terminal's images changed, its viewport moved (output
+    /// or the view scrolled it), its screen switched or resized, or `screen_changed` (Unicode
+    /// placeholders are text), keeping the pixels of the images they show. Returns whether
+    /// what the images draw changed.
+    pub fn sync(&mut self, t: &Terminal, screen_changed: bool) -> bool {
+        let read_at = (
             t.images_generation(),
             t.viewport_line(0),
             t.is_alt_screen(),
             t.cols(),
             t.rows(),
         );
-        if generation == self.generation {
+        if read_at == self.read_at && !screen_changed {
             return false;
         }
-        self.generation = generation;
-        t.image_placements(&mut self.placements);
+        let images_changed = read_at.0 != self.read_at.0;
+        self.read_at = read_at;
+        let mut fresh = std::mem::take(&mut self.spare);
+        t.image_placements(&mut fresh);
+        let moved = fresh != self.placements;
+        self.spare = std::mem::replace(&mut self.placements, fresh);
+        if !images_changed && !moved {
+            return false;
+        }
         let visible: std::collections::HashSet<_> =
             self.placements.iter().map(|p| p.image).collect();
         self.textures.retain(|id, _| visible.contains(id));
@@ -152,15 +166,16 @@ mod tests {
     fn sync_uploads_once_per_version_and_drops_unused_images() {
         let mut t = terminal();
         let mut images = Images::default();
-        images.sync(&t);
-        assert!(!images.sync(&t));
+        images.sync(&t, true);
+        assert!(!images.sync(&t, false));
         // Two RGB pixels as image 1, placed twice.
         t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=1,q=2;/wAAAP8A\x1b\\\x1b_Ga=p,i=1,p=2,q=2\x1b\\");
-        assert!(images.sync(&t));
+        assert!(images.sync(&t, true));
         assert_eq!((images.placements.len(), images.textures.len()), (2, 1));
-        assert!(!images.sync(&t), "nothing changed");
+        assert!(!images.sync(&t, false), "nothing changed");
+        assert!(!images.sync(&t, true), "text changed, the images did not");
         t.feed(b"\x1b_Ga=d,d=A\x1b\\");
-        assert!(images.sync(&t));
+        assert!(images.sync(&t, true));
         assert!(images.textures.is_empty());
     }
 
@@ -169,14 +184,40 @@ mod tests {
         let mut t = terminal();
         let mut images = Images::default();
         t.feed(b"\x1b_Ga=T,f=24,s=1,v=1,i=1,q=2;/wAA\x1b\\\n\n\n\n\n\n");
-        images.sync(&t);
+        images.sync(&t, false);
         assert!(images.placements.is_empty());
         t.scroll_display(2);
-        assert!(images.sync(&t));
+        assert!(images.sync(&t, false));
         assert_eq!(images.placements[0].y, 0);
         t.scroll_display(-2);
-        assert!(images.sync(&t));
+        assert!(images.sync(&t, false));
         assert!(images.textures.is_empty());
+    }
+
+    #[test]
+    fn placements_follow_scrolling_and_placeholder_text() {
+        let mut t = terminal();
+        let mut images = Images::default();
+        t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=1,r=2,q=2;/wAAAP8A\x1b\\");
+        images.sync(&t, true);
+        assert_eq!(images.placements[0].y, 0);
+        // Output scrolls the screen: the image moves up with its line.
+        t.feed(b"\r\n\n\n\n");
+        assert!(images.sync(&t, false));
+        assert_eq!(images.placements[0].y, -1);
+        // Viewing the scrollback brings it back.
+        t.scroll_display(1);
+        assert!(images.sync(&t, false));
+        assert_eq!(images.placements[0].y, 0);
+        t.scroll_display(-1);
+        // A virtual placement shows where its placeholder cells are, until text covers them.
+        t.feed(b"\x1b_Ga=T,U=1,f=24,s=2,v=1,i=2,c=1,r=1,q=2;/wAAAP8A\x1b\\");
+        t.feed("\x1b[3;1H\x1b[38;5;2m\u{10EEEE}\u{305}\u{305}".as_bytes());
+        images.sync(&t, true);
+        assert!(images.placements.iter().any(|p| p.id == 2 && p.y == 2));
+        t.feed(b"\x1b[3;1H ");
+        assert!(images.sync(&t, true));
+        assert!(images.placements.iter().all(|p| p.id != 2));
     }
 
     #[test]
@@ -185,7 +226,7 @@ mod tests {
         let mut images = Images::default();
         t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=1,z=-1,q=2;/wAAAP8A\x1b\\");
         t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=2,q=2;/wAAAP8A\x1b\\");
-        images.sync(&t);
+        images.sync(&t, true);
         let under = images.elements(Layer::Under, [4.0, 4.0], [5.0, 10.0], 2.0);
         let over = images.elements(Layer::Over, [4.0, 4.0], [5.0, 10.0], 2.0);
         assert_eq!((under.len(), over.len()), (1, 1));
