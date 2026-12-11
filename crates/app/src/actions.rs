@@ -41,6 +41,7 @@ impl Term {
             Action::ScrollToPromptPrev => self.jump_prompt(Direction::Backward),
             Action::ScrollToPromptNext => self.jump_prompt(Direction::Forward),
             Action::SelectLastOutput => self.select_last_output(),
+            Action::SelectAll => self.select_all(tx),
             Action::NewTab => self.new_tab(),
             Action::CloseTab => self.close_tab(self.active, tx),
             Action::NextTab => self.step_tab(1),
@@ -80,6 +81,33 @@ impl Term {
             }
         });
         self.refresh(view.unwrap_or(View::Keep), false);
+    }
+
+    /// Selects every line of the scrollback and the screen, offered as the primary selection.
+    fn select_all(&mut self, tx: &mut Tx) {
+        let selected = self.pane_mut().backend.with_terminal(|t| {
+            let lines = t.lines();
+            if lines.is_empty() {
+                return false;
+            }
+            t.select(
+                Point {
+                    line: lines.start,
+                    col: 0,
+                },
+                SelectionMode::Line,
+            );
+            t.select_to(Point {
+                line: lines.end - 1,
+                col: 0,
+            });
+            true
+        });
+        if selected == Some(true) {
+            self.refresh(View::Keep, true);
+            let text = self.selected_text();
+            tx.offer_primary_selection(move |_: &Term| text.clone());
+        }
     }
 
     /// Selects the output of the newest command the shell marked (OSC 133), whole lines, and

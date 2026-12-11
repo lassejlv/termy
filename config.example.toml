@@ -127,14 +127,14 @@ sidebar_width = 200                        # its width, 120 to 420
 # clear = true (first) removes every default.
 # Actions: copy, paste, new_window, font_size_up, font_size_down, font_size_reset, search,
 # scroll_page_up, scroll_page_down, scroll_to_top, scroll_to_bottom, scroll_to_prompt_prev,
-# scroll_to_prompt_next, select_last_output, clear_scrollback, new_tab, close_tab, next_tab,
+# scroll_to_prompt_next, select_last_output, select_all, clear_scrollback, new_tab, close_tab, next_tab,
 # prev_tab, move_tab_left, move_tab_right, select_tab_1 to select_tab_9 (9 is the last tab),
 # split_right, split_down, focus_pane_left/right/up/down, resize_pane_left/right/up/down,
 # equalize_panes, close_pane (its tab with the last pane), zoom_pane, open_config (this file in
 # the system's text editor). Page, top/bottom and prompt scrolling act on the main screen;
 # full-screen applications get those keys.
 # The defaults on Linux. macOS uses cmd: cmd+c, cmd+v, cmd+n, cmd+= / cmd+- / cmd+0, cmd+f,
-# cmd+home / cmd+end, cmd+up / cmd+down between prompts, cmd+shift+a, cmd+k; tabs cmd+t,
+# cmd+home / cmd+end, cmd+up / cmd+down between prompts, cmd+shift+a, cmd+a, cmd+k; tabs cmd+t,
 # cmd+alt+w, cmd+shift+] / cmd+shift+[ and ctrl+tab / ctrl+shift+tab, cmd+shift+left/right to
 # move, cmd+1 to cmd+9; panes cmd+d / cmd+shift+d to split, cmd+alt+arrows to focus,
 # cmd+ctrl+arrows to resize, cmd+ctrl+= to equalize, cmd+w to close, cmd+shift+enter to zoom;
@@ -156,6 +156,7 @@ sidebar_width = 200                        # its width, 120 to 420
 # "ctrl+shift+z" = "scroll_to_prompt_prev"
 # "ctrl+shift+x" = "scroll_to_prompt_next"
 # "ctrl+shift+g" = "select_last_output"
+# "ctrl+shift+a" = "select_all"
 # "ctrl+shift+k" = "clear_scrollback"
 # "ctrl+shift+t" = "new_tab"
 # "ctrl+shift+alt+w" = "close_tab"

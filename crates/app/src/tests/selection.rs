@@ -257,3 +257,25 @@ fn dragging_a_selection_past_the_top_scrolls_history() {
         "the selection reaches the lines scrolled in: {text:?}"
     );
 }
+
+#[test]
+fn select_all_takes_the_scrollback_and_the_screen_and_copies() {
+    let lines: String = (0..100).map(|i| format!("line {i}\r\n")).collect();
+    let mut rt = runtime(&format!("{lines}$ "));
+    let board = rune::clipboard::memory();
+    rt.use_clipboard(&board);
+    let ctrl_shift = Mods {
+        shift: true,
+        ..ctrl()
+    };
+    press(&mut rt, Key::Command('a'), ctrl_shift);
+    let text = rt.state.selected_text();
+    assert!(text.starts_with("line 0\n"), "{text:?}");
+    assert!(text.contains("line 99\n"));
+    assert!(text.trim_end().ends_with('$'));
+    press(&mut rt, Key::Command('c'), ctrl_shift);
+    assert_eq!(
+        board.text().as_deref().map(String::as_str),
+        Some(text.as_str())
+    );
+}
