@@ -56,8 +56,8 @@ fn modes_select_tracking_and_encoding() {
     t.feed(b"\x1b[?1016l");
     assert_eq!(t.input_modes().mouse_encoding, MouseEncoding::X10);
     assert_eq!(ask_mode(&mut t, "1005"), 2);
-    // Highlight tracking is not recognized.
-    assert_eq!(ask_mode(&mut t, "1001"), 0);
+    // Highlight tracking (tests/highlight.rs) is a tracking mode like the others.
+    assert_eq!(ask_mode(&mut t, "1001"), 2);
 
     // Alternate scroll is on until a program turns it off.
     assert!(t.input_modes().alternate_scroll);
