@@ -117,7 +117,7 @@ impl Terminal {
     pub fn cursor(&self) -> CursorState;                  // x, y (screen row; viewport row = y + display_offset), visible, shape (block/underline/bar), blinking
     pub fn input_modes(&self) -> InputModes;              // for input::encode_*
     pub fn take_output(&mut self) -> Option<Vec<u8>>;     // replies to write back to the pty (DA, DSR, OSC queries)
-    pub fn drain_events(&mut self) -> impl Iterator<Item = Event> + '_; // Title(String), Bell, ClipboardStore{selection, data}, ClipboardLoad{selection}, Cwd(String), Notification{title, body}, ResizeRequest{cols, rows}
+    pub fn drain_events(&mut self) -> impl Iterator<Item = Event> + '_; // Title(String), Bell, ClipboardStore{selection, data}, ClipboardLoad{selection}, Cwd(String), Notification{title, body}, ResizeRequest{cols, rows}; at most 64 (8 MiB) wait, superseded ones dropped first
     pub fn title(&self) -> &str;
     pub fn is_alt_screen(&self) -> bool;
     pub fn reverse_video(&self) -> bool;                  // DECSCNM: draw the whole screen inverted

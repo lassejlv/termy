@@ -44,6 +44,7 @@ use charset::Charsets;
 use cluster::{Cluster, ClusterCache, ClusterText};
 use cursor::{Cursor, PenCell, SavedCursor};
 use dcs::Dcs;
+use event::Events;
 use kitty::KittyFlags;
 use memo::ClusterMemo;
 use modes::Modes;
@@ -171,7 +172,7 @@ pub struct Terminal {
     /// Kitty keyboard flags per screen, indexed by `alt_active`.
     kitty: [KittyFlags; 2],
     output: Vec<u8>,
-    events: Vec<Event>,
+    events: Events,
     damage: Damage,
     display_offset: usize,
     /// A row was made double width or height; until then printing and cursor
@@ -216,7 +217,7 @@ impl Terminal {
             cell_pixels: (0, 0),
             kitty: [KittyFlags::default(); 2],
             output: Vec::new(),
-            events: Vec::new(),
+            events: Events::default(),
             damage: Damage::new(rows),
             display_offset: 0,
             double_rows: false,
@@ -328,9 +329,12 @@ impl Terminal {
         }
     }
 
-    /// Events since the last call, oldest first.
+    /// Events since the last call, oldest first. At most 64 events (8 MiB of payload)
+    /// wait between calls: past that, an event a later one of its kind supersedes (a
+    /// title, directory, resize request, bell, or clipboard request per selection) is
+    /// dropped first, else the oldest.
     pub fn drain_events(&mut self) -> impl Iterator<Item = Event> + '_ {
-        self.events.drain(..)
+        self.events.drain()
     }
 
     pub fn title(&self) -> &str {

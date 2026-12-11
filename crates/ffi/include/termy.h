@@ -261,7 +261,9 @@ typedef struct termy_event_t {
 
 /* Pops the oldest pending event into *out; false when there is none (or on NULL). The data
  * stays valid until the next termy_terminal_next_event call or until the terminal is freed
- * (for a session terminal, until the session is freed). */
+ * (for a session terminal, until the session is freed). At most 64 events (8 MiB of data)
+ * wait: past that, an event a later one of its kind supersedes (title, bell, cwd, resize
+ * request, clipboard request per selection) is dropped first, else the oldest. */
 bool termy_terminal_next_event(termy_terminal_t *terminal, termy_event_t *out);
 
 bool termy_terminal_is_alt_screen(const termy_terminal_t *terminal);

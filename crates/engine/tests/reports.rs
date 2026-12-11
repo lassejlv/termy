@@ -317,3 +317,31 @@ fn clear_history_drops_the_scrollback_and_keeps_the_screen() {
     assert_eq!((t.history_len(), t.display_offset()), (0, 0));
     assert!(t.text().contains('5'));
 }
+
+#[test]
+fn events_nobody_drains_stay_bounded() {
+    let mut t = term(80, 24);
+    let mut bulk = Vec::new();
+    for i in 0..100 {
+        bulk.extend_from_slice(format!("\x1b]2;title {i}\x07").as_bytes());
+        bulk.extend_from_slice(b"\x1b]7;file://host/");
+        bulk.extend(std::iter::repeat_n(b'd', 64 << 10));
+        bulk.push(7);
+        bulk.extend_from_slice(format!("\x1b]9;note {i}\x07").as_bytes());
+    }
+    t.feed(&bulk);
+    t.feed(&[7; 1_000_000]);
+    let events: Vec<Event> = t.drain_events().collect();
+    assert_eq!(events.len(), 64);
+    assert_eq!(events.last(), Some(&Event::Bell));
+    assert_eq!(events.iter().filter(|e| **e == Event::Bell).count(), 1);
+    assert!(events.contains(&Event::Title("title 99".into())));
+    assert_eq!(
+        events.iter().filter(|e| matches!(e, Event::Cwd(_))).count(),
+        1
+    );
+    assert!(events.contains(&Event::Notification {
+        title: String::new(),
+        body: "note 99".into()
+    }));
+}
