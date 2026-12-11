@@ -9,7 +9,8 @@ use termy_engine::{
     encode_focus, encode_key, encode_mouse, encode_paste, encode_scroll,
 };
 
-use crate::abi::{Error, TermyResult, as_mut, as_ref, call, copy_out, slice, utf8};
+use crate::abi::{Error, TermyResult, as_mut, as_ref, call, copy_out, query, slice, utf8, write};
+use crate::terminal::{TermyTerminal, terminal};
 
 pub type TermyKey = u32;
 pub const TERMY_KEY_CHAR: TermyKey = 1;
@@ -318,7 +319,7 @@ pub struct TermyMouseEvent {
 }
 
 impl TermyMouseEvent {
-    fn to_engine(self) -> Result<MouseEvent, Error> {
+    pub(crate) fn to_engine(self) -> Result<MouseEvent, Error> {
         let action = match self.action {
             TERMY_MOUSE_PRESS => MouseAction::Press,
             TERMY_MOUSE_RELEASE => MouseAction::Release,
@@ -538,6 +539,39 @@ pub unsafe extern "C" fn termy_encode_clipboard_reply(
             encode_into(buf, cap, len, |out| {
                 encode_clipboard_reply(selection, data, out)
             })
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_mouse_highlight(
+    t: *mut TermyTerminal,
+    ev: *const TermyMouseEvent,
+) -> bool {
+    query(false, || {
+        let ev = unsafe { as_ref(ev) }.ok()?.to_engine().ok()?;
+        let t = unsafe { as_mut(t) }.ok()?.get_mut().ok()?;
+        Some(t.mouse_highlight(&ev))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_mouse_highlight_range(
+    t: *const TermyTerminal,
+    start_x: *mut u16,
+    start_y: *mut u16,
+    end_x: *mut u16,
+    end_y: *mut u16,
+) -> TermyResult {
+    call(|| {
+        let (start, end) = unsafe { terminal(t) }?
+            .mouse_highlight_range()
+            .ok_or(Error::NOT_FOUND)?;
+        unsafe {
+            write(start_x, start.0)?;
+            write(start_y, start.1)?;
+            write(end_x, end.0)?;
+            write(end_y, end.1)
         }
     })
 }

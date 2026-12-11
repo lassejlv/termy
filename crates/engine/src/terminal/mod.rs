@@ -17,6 +17,7 @@ mod event;
 mod gc;
 mod graphics;
 mod handler;
+mod highlight;
 mod host;
 mod iterm;
 mod kitty;
@@ -215,6 +216,7 @@ pub struct Terminal {
     icon: String,
     window: WindowState,
     badge: String,
+    highlight: Option<highlight::Highlight>,
     /// The window's font, for OSC 50 queries.
     font: Option<(String, f32)>,
     user_vars: iterm::UserVars,
@@ -294,6 +296,7 @@ impl Terminal {
             icon: String::new(),
             window: WindowState::default(),
             badge: String::new(),
+            highlight: None,
             font: None,
             user_vars: Default::default(),
             session_status: Default::default(),
@@ -422,7 +425,8 @@ impl Terminal {
             focus_events: m.focus_events,
             mouse: match m.mouse_tracking {
                 9 => MouseMode::X10,
-                1000 => MouseMode::Normal,
+                // Highlight tracking reports presses and releases as 1000 does.
+                1000 | 1001 => MouseMode::Normal,
                 1002 => MouseMode::ButtonEvent,
                 1003 => MouseMode::AnyEvent,
                 _ => MouseMode::None,

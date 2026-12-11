@@ -2,7 +2,7 @@
 
 use super::{Margins, Terminal};
 
-/// Mouse tracking protocol (DECSET 9/1000/1002/1003), stored as its mode number.
+/// Mouse tracking protocol (DECSET 9/1000/1001/1002/1003), stored as its mode number.
 pub(super) type MouseTracking = u16;
 /// Mouse report encoding (DECSET 1005/1006/1015/1016), 0 for the X10 default.
 pub(super) type MouseFormat = u16;
@@ -158,6 +158,10 @@ impl Terminal {
             40 => self.modes.allow_resize = on,
             46 => self.set_logging(on),
             9 | 1000 | 1002 | 1003 => self.modes.mouse_tracking = if on { mode } else { 0 },
+            1001 => {
+                self.modes.mouse_tracking = if on { mode } else { 0 };
+                self.end_highlight();
+            }
             1005 | 1006 | 1015 | 1016 => self.modes.mouse_format = if on { mode } else { 0 },
             1004 => self.modes.focus_events = on,
             1007 => self.modes.alternate_scroll = on,
@@ -243,6 +247,7 @@ impl Terminal {
             46 if self.security.allow_log_file => state(m.logging),
             46 => PERMANENTLY_RESET,
             9 | 1000 | 1002 | 1003 => state(m.mouse_tracking == mode),
+            1001 => state(m.mouse_tracking == 1001),
             1005 | 1006 | 1015 | 1016 => state(m.mouse_format == mode),
             1004 => state(m.focus_events),
             1007 => state(m.alternate_scroll),

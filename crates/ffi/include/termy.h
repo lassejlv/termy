@@ -1208,6 +1208,18 @@ termy_result_t termy_encode_mouse_tracked(termy_mouse_tracker_t *tracker,
                                           const termy_input_modes_t *modes, uint8_t *buf,
                                           size_t cap, size_t *len);
 
+/* Mouse highlight tracking (mode 1001): presses and releases are encoded as in mode 1000;
+ * the program may answer a press with XTHIMOUSE. Pass every motion and release to this
+ * first: while a highlight runs it moves the highlight's end, and a release queues the
+ * report (read_output, or sent by a session) and ends it. True: the event was the
+ * highlight's, don't encode it. */
+bool termy_terminal_mouse_highlight(termy_terminal_t *terminal, const termy_mouse_event_t *event);
+/* The highlighted cells while a highlight runs, start and end in reading order (screen
+ * coordinates): draw them like a selection. TERMY_ERR_NOT_FOUND when none runs. */
+termy_result_t termy_terminal_mouse_highlight_range(const termy_terminal_t *terminal,
+                                                    uint16_t *start_x, uint16_t *start_y,
+                                                    uint16_t *end_x, uint16_t *end_y);
+
 /* The wheel when the program reads no mouse reports: under alternate scroll (mode 1007) on
  * the alternate screen, lines up (positive) or down become cursor keys. *len is 0 when you
  * should scroll the scrollback instead. */

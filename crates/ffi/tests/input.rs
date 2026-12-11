@@ -427,3 +427,41 @@ fn key_modes() {
         b"\x1bO["
     );
 }
+
+#[test]
+fn mouse_highlight_tracking() {
+    let t = termy_terminal_new(40, 10, 0);
+    let s = b"\x1b[?1001h\x1b[1;5;3;1;11T";
+    unsafe {
+        assert_eq!(termy_terminal_feed(t, s.as_ptr(), s.len()), TERMY_OK);
+        let (mut sx, mut sy, mut ex, mut ey) = (0, 0, 0, 0);
+        assert_eq!(
+            termy_terminal_mouse_highlight_range(t, &mut sx, &mut sy, &mut ex, &mut ey),
+            TERMY_OK
+        );
+        assert_eq!((sx, sy, ex, ey), (4, 2, 4, 2));
+        let release = TermyMouseEvent {
+            action: TERMY_MOUSE_RELEASE,
+            button: TERMY_MOUSE_BUTTON_LEFT,
+            mods: 0,
+            col: 4,
+            row: 2,
+            has_pixel: false,
+            pixel_x: 0,
+            pixel_y: 0,
+        };
+        assert!(termy_terminal_mouse_highlight(t, &release));
+        let (mut buf, mut len) = ([0u8; 16], 0);
+        assert_eq!(
+            termy_terminal_read_output(t, buf.as_mut_ptr(), 16, &mut len),
+            TERMY_OK
+        );
+        assert_eq!(&buf[..len], b"\x1b[t%#");
+        assert!(!termy_terminal_mouse_highlight(t, &release));
+        assert_eq!(
+            termy_terminal_mouse_highlight_range(t, &mut sx, &mut sy, &mut ex, &mut ey),
+            TERMY_ERR_NOT_FOUND
+        );
+        termy_terminal_free(t);
+    }
+}

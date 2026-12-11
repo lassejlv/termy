@@ -60,6 +60,7 @@ impl Terminal {
                 self.scroll_down(n);
                 self.fit_cursor();
             }
+            b'T' if params.len() == 5 => self.start_highlight(params),
             b'X' => self.erase_chars(n),
             b'Z' => self.tab_back(n),
             b'b' => self.repeat_last(n),
