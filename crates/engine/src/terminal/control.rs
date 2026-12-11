@@ -30,11 +30,8 @@ impl Terminal {
 
     pub(super) fn carriage_return(&mut self) {
         self.cursor.pending_wrap = false;
-        let (m, options) = (self.margins, self.modes.margin_options);
-        self.cursor.x = if self.cursor.x > m.right && options & 2 != 0 {
-            0
-        } else if self.cursor.x >= m.left || options & 1 != 0 {
-            m.left
+        self.cursor.x = if self.cursor.x >= self.margins.left {
+            self.margins.left
         } else {
             0
         };

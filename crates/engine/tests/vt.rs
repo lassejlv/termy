@@ -213,22 +213,10 @@ fn allowed_features() {
 }
 
 #[test]
-fn margin_options() {
+fn margin_options_are_not_kept() {
     let mut t = term(20, 3);
-    t.feed(b"\x1b[?69h\x1b[5;10s\x1b[1;3H\r");
-    assert_eq!(pos(&t), (0, 0), "left of the margin: column one");
-    t.feed(b"\x1b[>1e\x1b[1;3H\r");
-    assert_eq!(pos(&t), (4, 0), "option 1: the left margin");
-    t.feed(b"\x1b[1;15H\r");
-    assert_eq!(pos(&t), (4, 0));
-    t.feed(b"\x1b[>1;2e\x1b[1;15H\r\x1b[?e");
-    assert_eq!(
-        pos(&t),
-        (0, 0),
-        "option 2: column one from right of the margin"
-    );
-    assert_eq!(reply(&mut t), "\x1b[>3e");
-    t.feed(b"\x1b[>e\x1b[?e");
+    t.feed(b"\x1b[?69h\x1b[5;10s\x1b[>1;2e\x1b[1;3H\r\x1b[?e");
+    assert_eq!(pos(&t), (0, 0));
     assert_eq!(reply(&mut t), "\x1b[>0e");
 }
 

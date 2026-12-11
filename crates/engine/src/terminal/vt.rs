@@ -1,7 +1,7 @@
 //! The rest of the VT510 and xterm controls a program may use: title modes (XTSMTITLE /
 //! XTRMTITLE), pointer mode (XTSMPOINTER), bell volumes (DECSWBV / DECSMBV), DECAC colors,
-//! lines per screen (DECSNLS), margin options (XTMARGINS), and the reports DECRQDE,
-//! DECRQUPSS, XTQFMTKEYS, XTTITLEPOS and XTQALLOWED / XTQDISALLOWED / XTQALLOWABLE.
+//! lines per screen (DECSNLS), and the reports DECRQDE, DECRQUPSS, XTQFMTKEYS, XTTITLEPOS
+//! and XTQALLOWED / XTQDISALLOWED / XTQALLOWABLE.
 
 use std::borrow::Cow;
 
@@ -165,20 +165,6 @@ impl Terminal {
             _ => return,
         };
         self.reply(format_args!("\x1b[>{pp};{value}f"));
-    }
-
-    /// XTMARGINS `CSI > Pm e`: the options are OR'd; 0 or none clears them. Option 4 (left
-    /// and right margins outside the scroll region) is not kept.
-    pub(super) fn set_margin_options(&mut self, params: &Params) {
-        let mut options = 0;
-        for group in params.iter() {
-            options = if group[0] == 0 {
-                0
-            } else {
-                options | (group[0] & 3) as u8
-            };
-        }
-        self.modes.margin_options = options;
     }
 
     /// XTTITLEPOS `CSI # S`: `CSI Pn ; Pm # S`, the title stack's depth and its capacity.

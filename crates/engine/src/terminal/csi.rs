@@ -156,11 +156,8 @@ impl Terminal {
             ([b'\''], b'{') => self.select_locator_events(params),
             ([b'\''], b'w') => self.set_locator_filter(params),
             ([b'\''], b'|') => self.request_locator(),
-            ([b'>'], b'e') => self.set_margin_options(params),
-            ([b'?'], b'e') => {
-                let options = self.modes.margin_options;
-                self.reply(format_args!("\x1b[>{options}e"));
-            }
+            // XTMARGINS: no options (PROTOCOLS.md says why).
+            ([b'?'], b'e') => self.reply(format_args!("\x1b[>0e")),
             ([b'#'], b'S') => self.report_title_position(),
             ([b'?'], b's') => self.save_dec_modes(params),
             ([b'?'], b'r') => self.restore_dec_modes(params),

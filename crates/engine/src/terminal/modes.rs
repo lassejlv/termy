@@ -60,9 +60,6 @@ pub(super) struct Modes {
     pub reverse_wrap_extended: bool,
     /// DECSCL conformance level, 61-65.
     pub level: u8,
-    /// XTMARGINS: CR goes to the left margin also from left of it (1), and to column one
-    /// from right of the right margin (2).
-    pub margin_options: u8,
     /// 1007: the wheel sends cursor keys on the alternate screen.
     pub alternate_scroll: bool,
     /// XTSHIFTESCAPE: the application wants Shift+mouse reported.
@@ -132,7 +129,6 @@ impl Default for Modes {
             reverse_wrap: false,
             reverse_wrap_extended: false,
             level: 62,
-            margin_options: 0,
             vt52: false,
             vt52_address: None,
         }
