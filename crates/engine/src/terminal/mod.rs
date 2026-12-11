@@ -31,7 +31,7 @@ use crate::grid::{Grid, RowView};
 use crate::input::{InputModes, MouseEncoding, MouseMode};
 use crate::intern::Interner;
 use crate::parser::{Params, Parser, Perform};
-use crate::style::{Style, StyleId};
+use crate::style::{Color, Style, StyleId};
 use charset::Charsets;
 use cursor::{Cursor, SavedCursor};
 use dcs::Dcs;
@@ -75,10 +75,25 @@ impl Default for TerminalOptions {
 }
 
 /// Key of an interned style: the visual style plus the hyperlink id (0 = none).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct StyleKey {
     style: Style,
     link: u32,
+}
+
+impl std::hash::Hash for StyleKey {
+    /// Three words instead of one write per field: interning runs after every SGR change.
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let color = |c: Color| match c {
+            Color::Default => 0,
+            Color::Indexed(i) => 1 << 24 | i as u64,
+            Color::Rgb(r, g, b) => 2 << 24 | (r as u64) << 16 | (g as u64) << 8 | b as u64,
+        };
+        let s = &self.style;
+        state.write_u64(color(s.fg) | color(s.bg) << 32);
+        state.write_u64(color(s.underline_color) | (s.attrs.bits() as u64) << 32);
+        state.write_u32(self.link);
+    }
 }
 
 /// Scroll margins, inclusive.
@@ -184,6 +199,7 @@ impl Terminal {
         let mut parser = std::mem::take(&mut self.parser);
         parser.advance(&mut Handler(self), bytes);
         self.parser = parser;
+        self.flush_cluster();
     }
 
     /// Resizes the screen. The primary screen reflows soft-wrapped lines.
@@ -293,14 +309,14 @@ impl Terminal {
 
     /// The cluster of a cell with [`CellFlags::GRAPHEME`]; `None` for other cells.
     pub fn grapheme(&self, cell: &Cell) -> Option<&str> {
-        cell.flags
+        cell.flags()
             .contains(CellFlags::GRAPHEME)
-            .then(|| self.graphemes.get(cell.content).as_str())
+            .then(|| self.graphemes.get(cell.content()).as_str())
     }
 
     /// The OSC 8 hyperlink of a cell with [`CellFlags::HYPERLINK`].
     pub fn hyperlink(&self, cell: &Cell) -> Option<&Hyperlink> {
-        let link = self.styles.get(cell.style.0 as u32).link;
+        let link = self.styles.get(cell.style().0 as u32).link;
         (link != 0).then(|| self.links.get(link))
     }
 
@@ -361,7 +377,7 @@ impl Terminal {
             let start = out.len();
             for cell in row.cells() {
                 if cell
-                    .flags
+                    .flags()
                     .intersects(CellFlags::WIDE_SPACER.union(CellFlags::WRAP_SPACER))
                 {
                     continue;
@@ -429,7 +445,7 @@ impl Terminal {
     /// Blank cell for erasing: the pen's background only (xterm BCE).
     fn blank(&mut self) -> Cell {
         let bg = self.cursor.pen.style.bg;
-        if bg == crate::style::Color::Default {
+        if bg == Color::Default {
             return Cell::BLANK;
         }
         let style = self.intern_style(StyleKey {
@@ -472,32 +488,37 @@ impl Perform for Handler<'_> {
         self.0.print_ascii(bytes);
     }
 
+    #[inline]
+    fn print_chars(&mut self, chars: &[char]) {
+        self.0.print_chars(chars);
+    }
+
     fn execute(&mut self, byte: u8) {
-        self.0.cluster = Cluster::default();
+        self.0.finish_cluster();
         self.0.execute(byte);
     }
 
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: u8) {
-        self.0.cluster = Cluster::default();
+        self.0.finish_cluster();
         if !ignore {
             self.0.csi(params, intermediates, action);
         }
     }
 
     fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
-        self.0.cluster = Cluster::default();
+        self.0.finish_cluster();
         if !ignore {
             self.0.esc(intermediates, byte);
         }
     }
 
     fn osc_dispatch(&mut self, data: &[u8], bell_terminated: bool) {
-        self.0.cluster = Cluster::default();
+        self.0.finish_cluster();
         self.0.osc(data, bell_terminated);
     }
 
     fn hook(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: u8) {
-        self.0.cluster = Cluster::default();
+        self.0.finish_cluster();
         self.0.dcs.hook(params, intermediates, ignore, action);
     }
 

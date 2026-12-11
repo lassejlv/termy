@@ -2,59 +2,119 @@
 
 use crate::style::StyleId;
 
-/// One grid cell: a character (or grapheme cluster id), a style id and flags.
-#[repr(C)]
+/// One grid cell: a character (or grapheme cluster id), a style id and flags,
+/// packed into one `u64` so a run of cells is written with wide stores.
+///
+/// Bits 0-31: Unicode scalar value, 0 for empty, or a grapheme cluster id when
+/// the flags have `GRAPHEME`. Bits 32-47: style id. Bits 48-63: flags.
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Cell {
-    /// Unicode scalar value, 0 for empty, or a grapheme cluster id when `flags` has `GRAPHEME`.
-    pub(crate) content: u32,
-    pub(crate) style: StyleId,
-    pub(crate) flags: CellFlags,
-}
+pub struct Cell(u64);
 
 const _: () = assert!(std::mem::size_of::<Cell>() == 8);
 
 impl Cell {
     /// Empty cell with the default style.
-    pub const BLANK: Cell = Cell {
-        content: 0,
-        style: StyleId::DEFAULT,
-        flags: CellFlags::EMPTY,
-    };
+    pub const BLANK: Cell = Cell(0);
 
+    #[inline]
     pub(crate) const fn new(content: u32, style: StyleId, flags: CellFlags) -> Self {
-        Cell {
-            content,
-            style,
-            flags,
-        }
+        Cell(content as u64 | (style.0 as u64) << 32 | (flags.0 as u64) << 48)
     }
 
     /// The character in this cell; `None` for empty cells, wide spacers and grapheme clusters
     /// (read those with `Terminal::grapheme`).
     pub fn char(&self) -> Option<char> {
-        if self.content == 0 || self.flags.contains(CellFlags::GRAPHEME) {
+        if self.content() == 0 || self.flags().contains(CellFlags::GRAPHEME) {
             None
         } else {
-            char::from_u32(self.content)
+            char::from_u32(self.content())
         }
     }
 
     /// Raw content: a scalar value, 0, or a grapheme id when `GRAPHEME` is set.
+    #[inline]
     pub fn content(&self) -> u32 {
-        self.content
+        self.0 as u32
     }
 
+    #[inline]
     pub fn style(&self) -> StyleId {
-        self.style
+        StyleId((self.0 >> 32) as u16)
     }
 
+    #[inline]
     pub fn flags(&self) -> CellFlags {
-        self.flags
+        CellFlags((self.0 >> 48) as u16)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.content == 0
+        self.content() == 0
+    }
+
+    #[inline]
+    pub(crate) fn set_content(&mut self, content: u32) {
+        self.0 = (self.0 & !0xffff_ffff) | content as u64;
+    }
+
+    #[inline]
+    pub(crate) fn set_flags(&mut self, flags: CellFlags) {
+        self.0 = (self.0 & 0xffff_ffff_ffff) | (flags.0 as u64) << 48;
+    }
+}
+
+/// Fills `dst` with the printable ASCII bytes of `src`, all with `style` and `flags`.
+#[inline]
+pub(crate) fn fill_ascii(dst: &mut [Cell], src: &[u8], style: StyleId, flags: CellFlags) {
+    assert_eq!(dst.len(), src.len());
+    let attrs = Cell::new(0, style, flags).0;
+    // SAFETY: SSE2 is part of the x86_64 baseline.
+    #[cfg(target_arch = "x86_64")]
+    let done = unsafe { sse2::fill_ascii(dst, src, attrs) };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
+    for (cell, &b) in dst[done..].iter_mut().zip(&src[done..]) {
+        *cell = Cell(attrs | b as u64);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod sse2 {
+    use std::arch::x86_64::*;
+
+    use super::Cell;
+
+    /// Widens 16 bytes at a time into cells; returns how many were written.
+    #[target_feature(enable = "sse2")]
+    pub(super) fn fill_ascii(dst: &mut [Cell], src: &[u8], attrs: u64) -> usize {
+        let zero = _mm_setzero_si128();
+        let high = _mm_set1_epi32((attrs >> 32) as i32);
+        let (chunks, _) = src.as_chunks::<16>();
+        for (chunk, out) in chunks.iter().zip(dst.as_chunks_mut::<16>().0) {
+            let (lo, hi) = chunk.split_at(8);
+            let v = _mm_set_epi64x(
+                i64::from_le_bytes(hi.try_into().unwrap()),
+                i64::from_le_bytes(lo.try_into().unwrap()),
+            );
+            let (b0, b1) = (_mm_unpacklo_epi8(v, zero), _mm_unpackhi_epi8(v, zero));
+            let words = [
+                _mm_unpacklo_epi16(b0, zero),
+                _mm_unpackhi_epi16(b0, zero),
+                _mm_unpacklo_epi16(b1, zero),
+                _mm_unpackhi_epi16(b1, zero),
+            ];
+            let ptr = out.as_mut_ptr().cast::<__m128i>();
+            for (k, w) in words.into_iter().enumerate() {
+                // SAFETY: `out` holds 16 cells (8 x 16 bytes) and k < 4 addresses
+                // pairs 2k and 2k+1 inside it. `Cell` is a transparent u64, so each
+                // pair of cells is 16 plain bytes; the stores are unaligned.
+                unsafe {
+                    _mm_storeu_si128(ptr.add(2 * k), _mm_unpacklo_epi32(w, high));
+                    _mm_storeu_si128(ptr.add(2 * k + 1), _mm_unpackhi_epi32(w, high));
+                }
+            }
+        }
+        chunks.len() * 16
     }
 }
 
@@ -91,5 +151,21 @@ impl CellFlags {
 
     pub const fn without(self, other: Self) -> Self {
         Self(self.0 & !other.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fill_ascii_matches_cell_new() {
+        let src: Vec<u8> = (0..53).map(|i| 0x20 + (i * 7 % 95) as u8).collect();
+        let mut dst = vec![Cell::BLANK; src.len()];
+        let flags = CellFlags::HYPERLINK.union(CellFlags::PROTECTED);
+        fill_ascii(&mut dst, &src, StyleId(0xbeef), flags);
+        for (cell, &b) in dst.iter().zip(&src) {
+            assert_eq!(*cell, Cell::new(b as u32, StyleId(0xbeef), flags));
+        }
     }
 }

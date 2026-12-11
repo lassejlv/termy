@@ -1,0 +1,154 @@
+//! Feed throughput and memory. `cargo bench -p termy-engine`.
+//!
+//! Each workload is at least 32 MB fed through `Terminal::feed` in 64 KiB
+//! chunks (the I/O thread's read size) at 120x40 with 10 000 lines of
+//! scrollback; the best of three runs is reported.
+
+#[path = "../tests/common/streams.rs"]
+mod streams;
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use termy_engine::{Params, Parser, Perform, Terminal, TerminalOptions};
+
+/// Counts live heap bytes.
+struct Counting;
+
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        LIVE.fetch_add(layout.size(), Ordering::Relaxed);
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        LIVE.fetch_add(new_size, Ordering::Relaxed);
+        LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+const SIZE: usize = 32 << 20;
+const CHUNK: usize = 64 << 10;
+const RUNS: usize = 3;
+
+fn options(cols: u16, rows: u16) -> TerminalOptions {
+    TerminalOptions {
+        cols,
+        rows,
+        scrollback_lines: 10_000,
+        ..Default::default()
+    }
+}
+
+fn best(mut run: impl FnMut() -> Duration) -> Duration {
+    (0..RUNS).map(|_| run()).min().unwrap()
+}
+
+fn report(name: &str, bytes: usize, time: Duration) {
+    let mbps = bytes as f64 / time.as_secs_f64() / 1e6;
+    println!(
+        "{name:<28} {:>7.1} MB  {:>8.1} ms  {mbps:>8.1} MB/s",
+        bytes as f64 / 1e6,
+        time.as_secs_f64() * 1e3
+    );
+}
+
+fn feed(data: &[u8]) -> Duration {
+    let mut t = Terminal::new(options(120, 40));
+    // Warm up: fill the scrollback so the run measures steady state.
+    t.feed(&data[..data.len().min(4 << 20)]);
+    let start = Instant::now();
+    for chunk in data.chunks(CHUNK) {
+        t.feed(chunk);
+    }
+    let elapsed = start.elapsed();
+    std::hint::black_box(&t);
+    elapsed
+}
+
+/// Parser cost alone: a performer that only counts.
+#[derive(Default)]
+struct Count(usize);
+
+impl Perform for Count {
+    fn print(&mut self, _: char) {
+        self.0 += 1;
+    }
+    fn print_ascii(&mut self, bytes: &[u8]) {
+        self.0 += bytes.len();
+    }
+    fn execute(&mut self, _: u8) {
+        self.0 += 1;
+    }
+    fn csi_dispatch(&mut self, _: &Params, _: &[u8], _: bool, _: u8) {
+        self.0 += 1;
+    }
+    fn esc_dispatch(&mut self, _: &[u8], _: bool, _: u8) {
+        self.0 += 1;
+    }
+    fn osc_dispatch(&mut self, _: &[u8], _: bool) {
+        self.0 += 1;
+    }
+}
+
+fn parse(data: &[u8]) -> Duration {
+    let mut parser = Parser::new();
+    let mut count = Count::default();
+    let start = Instant::now();
+    for chunk in data.chunks(CHUNK) {
+        parser.advance(&mut count, chunk);
+    }
+    let elapsed = start.elapsed();
+    std::hint::black_box(count.0);
+    elapsed
+}
+
+fn memory() {
+    let before = LIVE.load(Ordering::Relaxed);
+    let mut t = Terminal::new(options(200, 50));
+    let empty = LIVE.load(Ordering::Relaxed) - before;
+    let line = format!("{}\r\n", "x".repeat(200));
+    for _ in 0..10_100 {
+        t.feed(line.as_bytes());
+    }
+    let full = LIVE.load(Ordering::Relaxed) - before;
+    let cells = 200 * (50 + t.history_len());
+    println!(
+        "memory 200x50 + {} lines: {:.2} MB heap ({:.2} bytes/cell incl. overhead; empty terminal {:.1} KB; Cell = {} bytes)",
+        t.history_len(),
+        full as f64 / 1e6,
+        full as f64 / cells as f64,
+        empty as f64 / 1e3,
+        std::mem::size_of::<termy_engine::Cell>(),
+    );
+}
+
+fn main() {
+    let workloads = [
+        ("ascii", streams::ascii(SIZE, 1)),
+        ("sgr (ls/git colored)", streams::sgr_heavy(SIZE, 2)),
+        ("utf-8 / cjk / emoji", streams::unicode(SIZE, 3)),
+        ("cursor (vim-like)", streams::cursor_heavy(SIZE, 4, 120, 40)),
+    ];
+    println!("Terminal::feed at 120x40, 10k scrollback, best of {RUNS}:");
+    for (name, data) in &workloads {
+        report(name, data.len(), best(|| feed(data)));
+    }
+    println!("Parser::advance only:");
+    for (name, data) in &workloads {
+        report(name, data.len(), best(|| parse(data)));
+    }
+    memory();
+}

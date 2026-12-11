@@ -83,6 +83,40 @@ impl<'a> RowMut<'a> {
         &mut self.cells[..end]
     }
 
+    /// Cells `start..end` for the caller to overwrite entirely; only the gap
+    /// between the initialized length and `start` is blanked.
+    #[inline]
+    pub fn cells_for_write(&mut self, start: usize, end: usize) -> &mut [Cell] {
+        let len = self.len();
+        if start > len {
+            self.cells[len..start].fill(Cell::BLANK);
+        }
+        self.meta.len = self.meta.len.max(end as u16);
+        &mut self.cells[start..end]
+    }
+
+    /// Hands `write` the cells from `start` to the end of the row; it returns how
+    /// many leading cells it overwrote. Cells past those keep their old contents.
+    #[inline]
+    pub fn write_from(&mut self, start: usize, write: impl FnOnce(&mut [Cell]) -> usize) -> usize {
+        let len = self.len();
+        if start > len {
+            self.cells[len..start].fill(Cell::BLANK);
+        }
+        let written = write(&mut self.cells[start..]);
+        self.meta.len = self.meta.len.max((start + written) as u16);
+        written
+    }
+
+    /// After overwriting the cells before `x`, blanks a wide-character spacer
+    /// at `x` whose first half was overwritten.
+    #[inline]
+    pub fn clear_orphan_spacer(&mut self, x: usize) {
+        if x < self.len() && self.cells[x].flags().contains(CellFlags::WIDE_SPACER) {
+            self.cells[x] = Cell::new(0, self.cells[x].style(), CellFlags::EMPTY);
+        }
+    }
+
     /// Blanks the whole row and clears its wrap flag.
     pub fn clear(&mut self, blank: Cell) {
         self.meta.wrapped = false;
@@ -112,7 +146,7 @@ impl<'a> RowMut<'a> {
     pub fn erase_unprotected(&mut self, start: usize, end: usize, blank: Cell) {
         let end = end.min(self.len());
         for x in start..end {
-            if !self.cells[x].flags.contains(CellFlags::PROTECTED) {
+            if !self.cells[x].flags().contains(CellFlags::PROTECTED) {
                 self.split_wide(x);
                 self.split_wide(x + 1);
                 self.cells[x] = blank;
@@ -124,9 +158,9 @@ impl<'a> RowMut<'a> {
     /// wide character, both halves are cleared (keeping their style).
     #[inline]
     pub fn split_wide(&mut self, x: usize) {
-        if x > 0 && x < self.len() && self.cells[x].flags.contains(CellFlags::WIDE_SPACER) {
-            self.cells[x - 1] = Cell::new(0, self.cells[x - 1].style, CellFlags::EMPTY);
-            self.cells[x] = Cell::new(0, self.cells[x].style, CellFlags::EMPTY);
+        if x > 0 && x < self.len() && self.cells[x].flags().contains(CellFlags::WIDE_SPACER) {
+            self.cells[x - 1] = Cell::new(0, self.cells[x - 1].style(), CellFlags::EMPTY);
+            self.cells[x] = Cell::new(0, self.cells[x].style(), CellFlags::EMPTY);
         }
     }
 

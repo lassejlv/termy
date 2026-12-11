@@ -13,9 +13,9 @@ impl Terminal {
         let mut cells = 0;
         for grid in [&self.grid, &self.inactive] {
             grid.for_each_cell(|cell| {
-                styles.set(cell.style.0 as usize);
-                if cell.flags.contains(CellFlags::GRAPHEME) {
-                    graphemes.set(cell.content as usize);
+                styles.set(cell.style().0 as usize);
+                if cell.flags().contains(CellFlags::GRAPHEME) {
+                    graphemes.set(cell.content() as usize);
                 }
             });
             cells += grid.total_lines() * grid.cols() as usize;

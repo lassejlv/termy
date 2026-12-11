@@ -13,6 +13,8 @@ Each code point gets one property byte:
   bits 2-4  cluster class: 0 other, 1 extend, 2 zwj, 3 regional indicator,
             4 spacing mark, 5 extended pictographic, 6 emoji modifier
   bit  5    emoji variation base (VS15/VS16 change its presentation)
+  bit  6    joins the previous cluster on its own merit: zero width, or class
+            extend, zwj, spacing mark or emoji modifier
 The bytes are stored in a three-level trie with deduplicated blocks.
 """
 import os
@@ -100,7 +102,8 @@ def main():
         if line:
             vs_base[int(line.split(";")[0].split()[0], 16)] = 1
 
-    props = bytes(width[cp] | cls[cp] << 2 | vs_base[cp] << 5 for cp in range(N))
+    joins = lambda cp: width[cp] == 0 or cls[cp] in (1, 2, 4, 6)
+    props = bytes(width[cp] | cls[cp] << 2 | vs_base[cp] << 5 | joins(cp) << 6 for cp in range(N))
 
     best = None
     for s1 in range(6, 13):

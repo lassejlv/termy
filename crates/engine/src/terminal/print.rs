@@ -8,7 +8,7 @@
 //! narrows it, as in Ghostty and kitty.
 
 use super::Terminal;
-use crate::cell::{Cell, CellFlags};
+use crate::cell::{Cell, CellFlags, fill_ascii};
 use crate::style::StyleId;
 use crate::width::{self, ClusterClass, Props};
 
@@ -23,8 +23,12 @@ pub(super) struct Cluster {
     active: bool,
     x: u16,
     y: u16,
+    /// First code point of the cluster.
+    base: char,
     /// Last code point of the cluster.
     prev: char,
+    /// Code points were joined; the cluster text is in `Terminal::scratch`.
+    extended: bool,
     /// The cluster is a single regional indicator waiting for its pair.
     ri_open: bool,
     emoji: EmojiState,
@@ -45,6 +49,7 @@ impl Cluster {
             active: true,
             x,
             y,
+            base: c,
             prev: c,
             ..Cluster::default()
         };
@@ -97,6 +102,7 @@ impl Terminal {
             }
             return;
         }
+        self.finish_cluster();
         let style = self.pen_style();
         let flags = self.cursor.pen.flags();
         let mut rest = bytes;
@@ -111,10 +117,7 @@ impl Terminal {
             let mut row = self.grid.row_mut(y);
             row.split_wide(x);
             row.split_wide(x + n);
-            let cells = &mut row.cells_mut(x + n)[x..];
-            for (cell, &b) in cells.iter_mut().zip(&rest[..n]) {
-                *cell = Cell::new(b as u32, style, flags);
-            }
+            fill_ascii(row.cells_for_write(x, x + n), &rest[..n], style, flags);
             rest = &rest[n..];
             last = (x + n - 1, y);
             if x + n > right {
@@ -138,6 +141,89 @@ impl Terminal {
         }
     }
 
+    /// Prints a run of characters without controls (see `Perform::print_chars`).
+    pub(super) fn print_chars(&mut self, chars: &[char]) {
+        if self.modes.insert || self.charsets.active() || self.modes.vt52_address.is_some() {
+            chars.iter().for_each(|&c| self.print(c));
+            return;
+        }
+        let mut rest = chars;
+        while let Some(&c) = rest.first() {
+            match self.print_segment(rest) {
+                0 => {
+                    self.print(c);
+                    rest = &rest[1..];
+                }
+                n => rest = &rest[n..],
+            }
+        }
+    }
+
+    /// Writes the leading characters of `chars` that start new clusters and fit
+    /// on the cursor row, in one pass. Returns how many it wrote; 0 when the
+    /// first one needs `print` (it joins a cluster, or is wide at the edge).
+    fn print_segment(&mut self, chars: &[char]) -> usize {
+        let props = width::props(chars[0] as u32);
+        if props.joins() || self.cluster.joins(props.class()) {
+            return 0;
+        }
+        self.finish_cluster();
+        if self.cursor.pending_wrap {
+            self.wrap();
+        }
+        let style = self.pen_style();
+        let flags = self.cursor.pen.flags();
+        let right = self.right_edge() as usize;
+        let (x0, y) = (self.cursor.x as usize, self.cursor.y);
+        let mut row = self.grid.row_mut(y);
+        row.split_wide(x0);
+        let mut count = 0;
+        let mut last = 0;
+        let written = row.write_from(x0, |cells| {
+            let limit = right + 1 - x0;
+            let mut x = 0;
+            let mut ri_open = false;
+            for &c in chars {
+                let props = width::props(c as u32);
+                let w = props.width() as usize;
+                let ri = props.is_regional_indicator();
+                if props.joins() || x + w > limit || (ri && ri_open) {
+                    break;
+                }
+                if w == 1 {
+                    cells[x] = Cell::new(c as u32, style, flags);
+                } else {
+                    cells[x] = Cell::new(c as u32, style, flags.union(CellFlags::WIDE));
+                    cells[x + 1] = Cell::new(0, style, flags.union(CellFlags::WIDE_SPACER));
+                }
+                ri_open = ri && !ri_open;
+                last = x;
+                x += w;
+                count += 1;
+                if x == limit {
+                    break;
+                }
+            }
+            x
+        });
+        if count == 0 {
+            return 0;
+        }
+        let end = x0 + written;
+        row.clear_orphan_spacer(end);
+        self.mark_row(y);
+        if end > right {
+            self.cursor.x = right as u16;
+            self.cursor.pending_wrap = self.modes.autowrap;
+        } else {
+            self.cursor.x = end as u16;
+        }
+        let c = chars[count - 1];
+        self.cluster = Cluster::start((x0 + last) as u16, y, c, width::props(c as u32).class());
+        self.last_char = Some(c);
+        count
+    }
+
     pub(super) fn print(&mut self, c: char) {
         if self.modes.vt52_address.is_some() {
             self.vt52_address(c);
@@ -149,10 +235,12 @@ impl Terminal {
             c
         };
         let props = width::props(c as u32);
-        if self.cluster.joins(props.class()) || (props.width() == 0 && self.cluster.active) {
+        let zero_width = props.width() == 0 && !c.is_control();
+        if self.cluster.joins(props.class()) || (zero_width && self.cluster.active) {
             self.extend_cluster(c, props);
             return;
         }
+        self.finish_cluster();
         match props.width() {
             0 => {}
             w => {
@@ -232,8 +320,9 @@ impl Terminal {
     }
 
     /// Appends `c` to the cluster printed last.
+    /// Appends `c` to the cluster printed last. The cell gets the cluster's
+    /// grapheme id when the cluster ends or the feed does.
     fn extend_cluster(&mut self, c: char, props: Props) {
-        let (x, y) = (self.cluster.x as usize, self.cluster.y);
         let widen = match c {
             VS15 | VS16 => {
                 if !width::props(self.cluster.prev as u32).emoji_vs_base() {
@@ -244,29 +333,53 @@ impl Terminal {
             _ if props.class() == ClusterClass::EmojiModifier => Some(true),
             _ => None,
         };
-        self.cluster.advance(c, props.class());
-
-        let base = self.grid.row(y).cell(x as u16);
-        self.scratch.clear();
-        if base.flags.contains(CellFlags::GRAPHEME) {
-            self.scratch.push_str(self.graphemes.get(base.content));
-        } else {
-            self.scratch.push(base.char().unwrap_or(' '));
+        if !self.cluster.extended {
+            self.scratch.clear();
+            self.scratch.push(self.cluster.base);
+            self.cluster.extended = true;
         }
+        self.cluster.advance(c, props.class());
         if self.scratch.len() + c.len_utf8() <= MAX_CLUSTER_BYTES {
             self.scratch.push(c);
+        }
+        if let Some(wide) = widen {
+            let (x, y) = (self.cluster.x as usize, self.cluster.y);
+            let is_wide = self
+                .grid
+                .row(y)
+                .cell(x as u16)
+                .flags()
+                .contains(CellFlags::WIDE);
+            if wide && !is_wide {
+                self.widen_cluster(x);
+            } else if !wide && is_wide {
+                self.narrow_cluster(x);
+            }
+        }
+    }
+
+    /// Stores the cluster printed last into its cell. It stays open, so input
+    /// fed later can still extend it.
+    pub(super) fn flush_cluster(&mut self) {
+        if self.cluster.extended {
             let id = self.intern_grapheme();
+            let (x, y) = (self.cluster.x as usize, self.cluster.y);
             let mut row = self.grid.row_mut(y);
             let cell = &mut row.cells_mut(x + 1)[x];
-            cell.content = id;
-            cell.flags = cell.flags.union(CellFlags::GRAPHEME);
+            cell.set_content(id);
+            cell.set_flags(cell.flags().union(CellFlags::GRAPHEME));
+            self.mark_row(y);
         }
-        match widen {
-            Some(true) if !base.flags.contains(CellFlags::WIDE) => self.widen_cluster(x),
-            Some(false) if base.flags.contains(CellFlags::WIDE) => self.narrow_cluster(x),
-            _ => {}
+    }
+
+    /// Stores and ends the cluster printed last. Runs before anything but
+    /// printing touches the grid.
+    #[inline]
+    pub(super) fn finish_cluster(&mut self) {
+        if self.cluster.extended {
+            self.flush_cluster();
         }
-        self.mark_row(y);
+        self.cluster = Cluster::default();
     }
 
     fn intern_grapheme(&mut self) -> u32 {
@@ -290,12 +403,12 @@ impl Terminal {
         let mut row = self.grid.row_mut(y);
         row.split_wide(x + 2);
         let cells = row.cells_mut(x + 2);
-        cells[x].flags = cells[x].flags.union(CellFlags::WIDE);
+        cells[x].set_flags(cells[x].flags().union(CellFlags::WIDE));
         cells[x + 1] = Cell::new(
             0,
-            cells[x].style,
+            cells[x].style(),
             cells[x]
-                .flags
+                .flags()
                 .without(CellFlags::WIDE)
                 .without(CellFlags::GRAPHEME)
                 .union(CellFlags::WIDE_SPACER),
@@ -315,8 +428,8 @@ impl Terminal {
         let y = self.cluster.y;
         let mut row = self.grid.row_mut(y);
         let cells = row.cells_mut(x + 2);
-        cells[x].flags = cells[x].flags.without(CellFlags::WIDE);
-        cells[x + 1] = Cell::new(0, cells[x + 1].style, CellFlags::EMPTY);
+        cells[x].set_flags(cells[x].flags().without(CellFlags::WIDE));
+        cells[x + 1] = Cell::new(0, cells[x + 1].style(), CellFlags::EMPTY);
         if self.cursor.pending_wrap && self.cursor.x as usize == x + 1 {
             self.cursor.pending_wrap = false;
         } else if self.cursor.x as usize == x + 2 {

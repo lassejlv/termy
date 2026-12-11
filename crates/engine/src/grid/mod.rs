@@ -146,8 +146,7 @@ impl Grid {
                     self.alloc_slot()
                 };
                 self.reset_slot(slot, blank);
-                let at = self.history_len() + bottom as usize + 1;
-                self.lines.insert(at, slot);
+                self.insert_line(self.history_len() + bottom as usize + 1, slot);
             }
             return n;
         }
@@ -155,9 +154,18 @@ impl Grid {
             let h = self.history_len();
             let slot = self.lines.remove(h + top as usize).expect("row in range");
             self.reset_slot(slot, blank);
-            self.lines.insert(h + bottom as usize, slot);
+            self.insert_line(h + bottom as usize, slot);
         }
         0
+    }
+
+    #[inline]
+    fn insert_line(&mut self, at: usize, slot: u32) {
+        if at == self.lines.len() {
+            self.lines.push_back(slot);
+        } else {
+            self.lines.insert(at, slot);
+        }
     }
 
     /// Scrolls screen rows `top..=bottom` down by `n`, filling the top with `blank` rows.

@@ -69,10 +69,10 @@ impl Grid {
             let cells = dst.cells_mut(n);
             cells.copy_from_slice(&row.cells()[..n]);
             if let Some(last) = cells.last_mut()
-                && last.flags.contains(CellFlags::WIDE)
+                && last.flags().contains(CellFlags::WIDE)
                 && n == cols as usize
             {
-                *last = Cell::new(0, last.style, CellFlags::EMPTY);
+                *last = Cell::new(0, last.style(), CellFlags::EMPTY);
             }
             dst.set_wrapped(row.wrapped());
             out.lines.push_back(slot);
@@ -110,7 +110,7 @@ impl Grid {
             }
             for x in 0..count {
                 let cell = row.cell(x as u16);
-                let pos = if cell.flags.contains(CellFlags::WRAP_SPACER) {
+                let pos = if cell.flags().contains(CellFlags::WRAP_SPACER) {
                     out.next_pos()
                 } else {
                     out.push(cell)
@@ -211,12 +211,12 @@ impl Rewrap {
         let mut cell = cell;
         if self.cols() < 2
             && cell
-                .flags
+                .flags()
                 .intersects(CellFlags::WIDE.union(CellFlags::WIDE_SPACER))
         {
-            cell = Cell::new(0, cell.style, CellFlags::EMPTY);
+            cell = Cell::new(0, cell.style(), CellFlags::EMPTY);
         }
-        let width = if cell.flags.contains(CellFlags::WIDE) {
+        let width = if cell.flags().contains(CellFlags::WIDE) {
             2
         } else {
             1

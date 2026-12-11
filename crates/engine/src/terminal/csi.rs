@@ -13,6 +13,9 @@ fn arg(params: &Params, i: usize, default: u16) -> u16 {
 
 impl Terminal {
     pub(super) fn csi(&mut self, params: &Params, intermediates: &[u8], action: u8) {
+        if action == b'm' && intermediates.is_empty() {
+            return self.sgr(params);
+        }
         let n = arg(params, 0, 1);
         let raw = params.get(0).unwrap_or(0);
         match (intermediates, action) {
@@ -63,7 +66,6 @@ impl Terminal {
                     self.set_dec_mode(p[0], action == b'h');
                 }
             }
-            ([], b'm') => self.sgr(params),
             ([], b'n') => self.device_status(raw),
             ([b'?'], b'n') => self.dec_device_status(raw),
             ([b'!'], b'p') => self.soft_reset(),

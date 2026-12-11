@@ -55,6 +55,17 @@ impl Props {
     pub fn emoji_vs_base(self) -> bool {
         self.0 & 0b10_0000 != 0
     }
+
+    /// Joins whatever cluster precedes it: zero width, or an extending class.
+    #[inline]
+    pub fn joins(self) -> bool {
+        self.0 & 0b100_0000 != 0
+    }
+
+    #[inline]
+    pub fn is_regional_indicator(self) -> bool {
+        (self.0 >> 2) & 0b111 == 3
+    }
 }
 
 #[inline]
@@ -120,5 +131,12 @@ mod tests {
         assert!(props(0x2764).emoji_vs_base());
         assert!(props('#' as u32).emoji_vs_base());
         assert!(!props('a' as u32).emoji_vs_base());
+        for cp in [0x301, 0x200d, 0x93f, 0x1f3fd, 0x1161, 0x200b] {
+            assert!(props(cp).joins(), "U+{cp:04X}");
+        }
+        for cp in ['a' as u32, 0x4e2d, 0x1f600, 0x1f1e9] {
+            assert!(!props(cp).joins(), "U+{cp:04X}");
+        }
+        assert!(props(0x1f1e9).is_regional_indicator());
     }
 }

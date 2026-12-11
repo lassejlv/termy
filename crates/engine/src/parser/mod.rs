@@ -3,8 +3,10 @@
 //! ground state and colon sub-parameters.
 //!
 //! The parser is a byte-at-a-time state machine, so input split at any point
-//! produces the same calls as the unsplit input. Runs of printable ASCII are
-//! scanned eight bytes at a time and handed over in one `print_ascii` call.
+//! produces the same characters as the unsplit input. In the ground state, runs
+//! of printable ASCII go to `print_ascii` and runs of valid UTF-8 text to
+//! `print_chars`, decoded in one pass; only malformed or split sequences go
+//! through the byte-wise UTF-8 decoder.
 //!
 //! Deviations from the DEC diagram, all for a UTF-8 environment:
 //! - 8-bit C1 controls are not recognized. Bytes >= 0x80 are UTF-8 in the
@@ -26,6 +28,8 @@ pub const MAX_INTERMEDIATES: usize = 2;
 pub const MAX_OSC_LEN: usize = 1 << 22;
 /// OSC buffers above this capacity are released after dispatch.
 const OSC_KEEP_CAPACITY: usize = 1 << 16;
+/// Most characters handed to one `print_chars` call.
+const CHAR_BATCH: usize = 1024;
 
 /// Receives the actions recognized by [`Parser::advance`].
 pub trait Perform {
@@ -36,6 +40,14 @@ pub trait Perform {
     fn print_ascii(&mut self, bytes: &[u8]) {
         for &b in bytes {
             self.print(b as char);
+        }
+    }
+
+    /// A run of printable characters decoded from UTF-8 text (no C0 controls or
+    /// DEL; ASCII may be mixed in). Runs may be split anywhere between characters.
+    fn print_chars(&mut self, chars: &[char]) {
+        for &c in chars {
+            self.print(c);
         }
     }
 
@@ -107,6 +119,8 @@ pub struct Parser {
     osc: Vec<u8>,
     osc_overflow: bool,
     utf8: Utf8,
+    /// Characters decoded from the current UTF-8 run.
+    chars: Vec<char>,
 }
 
 impl Parser {
@@ -146,6 +160,10 @@ impl Parser {
                     i += n;
                 }
                 0x1b => {
+                    if bytes.get(i + 1) == Some(&b'[') {
+                        self.enter_params(State::CsiEntry);
+                        return i + 2;
+                    }
                     self.enter_escape();
                     return i + 1;
                 }
@@ -154,10 +172,77 @@ impl Parser {
                     i += 1;
                 }
                 0x7f => i += 1,
-                _ => {
-                    self.utf8_start(p, b);
-                    i += 1;
+                _ => match self.decode_run(&bytes[i..]) {
+                    0 => {
+                        self.utf8_start(p, b);
+                        i += 1;
+                    }
+                    n => {
+                        p.print_chars(&self.chars);
+                        i += n;
+                    }
+                },
+            }
+        }
+        i
+    }
+
+    /// Decodes the complete, valid characters at the start of `bytes` into
+    /// `self.chars`, stopping at controls, malformed or truncated sequences and
+    /// after `CHAR_BATCH` characters. Returns the bytes consumed.
+    fn decode_run(&mut self, bytes: &[u8]) -> usize {
+        self.chars.clear();
+        let mut i = 0;
+        while let Some(&b0) = bytes.get(i) {
+            let cont = |k: usize| {
+                bytes
+                    .get(i + k)
+                    .copied()
+                    .filter(|b| b & 0xc0 == 0x80)
+                    .map(|b| (b & 0x3f) as u32)
+            };
+            let (c, n) = match b0 {
+                0x20..=0x7e => (b0 as u32, 1),
+                0xc2..=0xdf => match cont(1) {
+                    Some(c1) => (((b0 & 0x1f) as u32) << 6 | c1, 2),
+                    None => break,
+                },
+                0xe0..=0xef => {
+                    let (lo, hi) = match b0 {
+                        0xe0 => (0xa0, 0xbf),
+                        0xed => (0x80, 0x9f),
+                        _ => (0x80, 0xbf),
+                    };
+                    match (bytes.get(i + 1), cont(2)) {
+                        (Some(&b1), Some(c2)) if (lo..=hi).contains(&b1) => (
+                            ((b0 & 0x0f) as u32) << 12 | ((b1 & 0x3f) as u32) << 6 | c2,
+                            3,
+                        ),
+                        _ => break,
+                    }
                 }
+                0xf0..=0xf4 => {
+                    let (lo, hi) = match b0 {
+                        0xf0 => (0x90, 0xbf),
+                        0xf4 => (0x80, 0x8f),
+                        _ => (0x80, 0xbf),
+                    };
+                    match (bytes.get(i + 1), cont(2), cont(3)) {
+                        (Some(&b1), Some(c2), Some(c3)) if (lo..=hi).contains(&b1) => (
+                            ((b0 & 0x07) as u32) << 18 | ((b1 & 0x3f) as u32) << 12 | c2 << 6 | c3,
+                            4,
+                        ),
+                        _ => break,
+                    }
+                }
+                _ => break,
+            };
+            // The lead and range checks above only admit scalar values.
+            let Some(c) = char::from_u32(c) else { break };
+            self.chars.push(c);
+            i += n;
+            if self.chars.len() == CHAR_BATCH {
+                break;
             }
         }
         i
