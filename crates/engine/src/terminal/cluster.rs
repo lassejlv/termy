@@ -70,6 +70,16 @@ impl Cluster {
         cluster
     }
 
+    /// This cluster placed at `x`, `y`, its text already stored in its cell.
+    pub fn stored_at(self, x: u16, y: u16) -> Self {
+        Cluster {
+            x,
+            y,
+            state: self.state & !EXTENDED,
+            ..self
+        }
+    }
+
     /// A cluster starting with printable ASCII `c`, which only GB9 rules extend.
     #[inline]
     pub fn ascii(x: u16, y: u16, c: char) -> Self {

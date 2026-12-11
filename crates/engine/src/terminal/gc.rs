@@ -4,6 +4,7 @@
 
 use super::Terminal;
 use super::cluster::ClusterCache;
+use super::memo::ClusterMemo;
 use super::sgr::SgrCache;
 use crate::cell::CellFlags;
 use crate::intern::Marks;
@@ -43,6 +44,7 @@ impl Terminal {
         self.sgr_cache = SgrCache::default();
         self.graphemes.sweep(&graphemes, min);
         self.cluster_cache = ClusterCache::default();
+        self.cluster_memo = ClusterMemo::default();
         self.links.sweep(&links, min);
     }
 }

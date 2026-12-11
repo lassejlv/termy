@@ -14,6 +14,7 @@ mod esc;
 mod event;
 mod gc;
 mod kitty;
+mod memo;
 mod modes;
 mod osc;
 mod palette;
@@ -38,6 +39,7 @@ use cluster::{Cluster, ClusterCache, ClusterText};
 use cursor::{Cursor, PenCell, SavedCursor};
 use dcs::Dcs;
 use kitty::KittyFlags;
+use memo::ClusterMemo;
 use modes::Modes;
 use sgr::SgrCache;
 use tabs::TabStops;
@@ -148,6 +150,7 @@ pub struct Terminal {
     sgr_cache: SgrCache,
     graphemes: Interner<String>,
     cluster_cache: ClusterCache,
+    cluster_memo: ClusterMemo,
     links: Interner<Hyperlink>,
     palette: Palette,
     default_palette: Palette,
@@ -188,6 +191,7 @@ impl Terminal {
             sgr_cache: SgrCache::default(),
             graphemes: Interner::new(&[], MAX_SIDE_ENTRIES),
             cluster_cache: ClusterCache::default(),
+            cluster_memo: ClusterMemo::default(),
             links: Interner::new(&[Hyperlink::default()], MAX_SIDE_ENTRIES),
             default_palette: opts.palette.clone(),
             palette: opts.palette,

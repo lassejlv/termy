@@ -66,6 +66,12 @@ impl Props {
         self.0 & 0b100_0000 != 0
     }
 
+    /// A regional indicator, which joins only a cluster of one regional indicator.
+    #[inline]
+    pub fn regional(self) -> bool {
+        self.0 & 0b1000_0000 != 0
+    }
+
     /// Joins a cluster or is a regional indicator: a printer's run must look closer.
     #[inline]
     pub fn needs_cluster_check(self) -> bool {

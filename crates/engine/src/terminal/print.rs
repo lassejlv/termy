@@ -4,6 +4,7 @@
 
 use super::Terminal;
 use super::cluster::{Cluster, ClusterCache, ClusterText, Effect};
+use super::memo::Placed;
 use crate::cell::{Cell, CellFlags, fill_ascii};
 use crate::intern::Interner;
 use crate::parser::decode_utf8;
@@ -32,7 +33,7 @@ enum Run {
 
 /// The printable character at the start of `bytes`, with its length and properties.
 #[inline(always)]
-fn next_char(bytes: &[u8]) -> Option<(u32, usize, Props)> {
+pub(super) fn next_char(bytes: &[u8]) -> Option<(u32, usize, Props)> {
     match *bytes.first()? {
         b @ 0x20..=0x7e => Some((b as u32, 1, Props::ASCII)),
         0x00..=0x7f => None,
@@ -79,14 +80,38 @@ fn write_run(
             break Run::End;
         }
         next = next_char(&bytes[pos..]);
-        if let Some((cp, len, props)) = next
-            && props.needs_cluster_check()
+        // A regional indicator joins only another one.
+        if let Some((cp, len, next_props)) = next
+            && next_props.needs_cluster_check()
+            && (next_props.joins() || props.regional())
         {
-            break Run::Check(cp, len, props);
+            break Run::Check(cp, len, next_props);
         }
     };
     (*x, *used, *last) = (col, pos, prev);
     run
+}
+
+/// Writes a memoized cluster into its base cell at `last`, widening it into
+/// the cell at `x` when it grew wide; false when that does not fit or the
+/// cluster would narrow (only `print` handles either).
+fn place(cells: &mut [Cell], x: &mut usize, last: Last, pen: Cell, placed: Placed) -> bool {
+    let base_wide = cells[last.x].flags().contains(CellFlags::WIDE);
+    match (base_wide, placed.wide) {
+        (false, true) if *x < cells.len() => {
+            cells[*x] = pen.with(0, CellFlags::WIDE_SPACER);
+            *x += 1;
+        }
+        (false, true) | (true, false) => return false,
+        _ => {}
+    }
+    let flags = if placed.wide {
+        CellFlags::GRAPHEME.union(CellFlags::WIDE)
+    } else {
+        CellFlags::GRAPHEME
+    };
+    cells[last.x] = pen.with(placed.id, flags);
+    true
 }
 
 /// `Joining::cluster` is built and describes the last written character.
@@ -318,6 +343,7 @@ impl Terminal {
             grid,
             graphemes,
             cluster_cache,
+            cluster_memo,
             cluster_text,
             ..
         } = self;
@@ -336,7 +362,21 @@ impl Terminal {
         loop {
             let (cp, len, props) = if state == 0 {
                 match write_run(cells, bytes, &mut x, &mut used, &mut last, pen) {
-                    Run::Check(cp, len, props) => (cp, len, props),
+                    Run::Check(cp, len, props) => {
+                        if let Some(placed) = cluster_memo.get(bytes, last.pos)
+                            && place(cells, &mut x, last, pen, placed)
+                        {
+                            used = last.pos + placed.len as usize;
+                            joining.cluster = placed.cluster.stored_at((x0 + last.x) as u16, y);
+                            state = if joining.cluster.after_joiner() {
+                                OPEN | WATCH
+                            } else {
+                                OPEN
+                            };
+                            continue;
+                        }
+                        (cp, len, props)
+                    }
                     Run::End => break,
                 }
             } else {
@@ -369,12 +409,22 @@ impl Terminal {
                     break;
                 }
                 Join::Place => {
-                    // An open cluster ends here: store it, unless `print` has to.
-                    if state != 0
-                        && (x + props.width() as usize > cells.len()
-                            || !joining.store(cells, cluster_cache, graphemes, cluster_text))
-                    {
-                        break;
+                    if state != 0 {
+                        // An open cluster ends here: store it, unless `print` has to.
+                        if x + props.width() as usize > cells.len()
+                            || !joining.store(cells, cluster_cache, graphemes, cluster_text)
+                        {
+                            break;
+                        }
+                        if joining.cluster.extended() {
+                            let placed = Placed {
+                                len: (used - last.pos).min(u8::MAX as usize) as u8,
+                                id: cells[last.x].content(),
+                                wide: joining.cluster.wide(),
+                                cluster: joining.cluster,
+                            };
+                            cluster_memo.put(bytes, last.pos, placed);
+                        }
                     }
                     state = 0;
                 }

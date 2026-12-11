@@ -319,3 +319,61 @@ fn bulk_and_bytewise_feeding_agree() {
         }
     }
 }
+
+#[test]
+fn repeated_clusters_match_bytewise_feeding() {
+    // Repeats come from the cluster memo once seen; feeding in random chunks
+    // also cuts clusters at feed boundaries.
+    const PIECES: &[&str] = &[
+        "e\u{301}",
+        "e\u{301}\u{302}",
+        "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+        "\u{1f468}\u{200d}\u{1f469}",
+        "\u{1f468}\u{200d}a",
+        "\u{1f1e9}\u{1f1f0}",
+        "\u{1f1e9}\u{1f1f0}\u{1f1f8}",
+        "\u{2764}\u{fe0f}",
+        "\u{231a}\u{fe0e}",
+        "a\u{fe0f}",
+        "\u{261d}\u{1f3fd}",
+        "1\u{fe0f}\u{20e3}",
+        "\u{1100}\u{1161}\u{11a8}",
+        "中",
+        "x",
+        " ",
+        "\r\n",
+    ];
+    let mut rng = Rng(0x2f6e_2b1a_9c4d_0e37);
+    for _ in 0..rounds() / 100 + 1 {
+        let cols = 3 + rng.below(12) as u16;
+        let input: String = (0..400)
+            .map(|_| PIECES[rng.below(PIECES.len() as u64) as usize])
+            .collect();
+        let mut chunked = term(cols, 3);
+        let mut rest = input.as_bytes();
+        while !rest.is_empty() {
+            let n = (1 + rng.below(40) as usize).min(rest.len());
+            chunked.feed(&rest[..n]);
+            rest = &rest[n..];
+        }
+        let mut bytewise = term(cols, 3);
+        for b in input.bytes() {
+            bytewise.feed(&[b]);
+        }
+        assert_eq!(
+            full_text(&mut chunked),
+            full_text(&mut bytewise),
+            "{input:?} at {cols}"
+        );
+        assert_eq!(pos(&chunked), pos(&bytewise), "{input:?} at {cols}");
+        for y in 0..3 {
+            for x in 0..cols {
+                assert_eq!(
+                    cell(&chunked, x, y).flags(),
+                    cell(&bytewise, x, y).flags(),
+                    "{input:?} cell {x},{y} at {cols}"
+                );
+            }
+        }
+    }
+}
