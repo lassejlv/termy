@@ -34,7 +34,7 @@ use crate::intern::Interner;
 use crate::parser::{Params, Parser, Perform};
 use crate::style::{Color, Style, StyleId};
 use charset::Charsets;
-use cluster::{Cluster, ClusterCache};
+use cluster::{Cluster, ClusterCache, ClusterText};
 use cursor::{Cursor, PenCell, SavedCursor};
 use dcs::Dcs;
 use kitty::KittyFlags;
@@ -164,10 +164,9 @@ pub struct Terminal {
     damage: Damage,
     display_offset: usize,
     cluster: Cluster,
-    /// Last printed character, for REP.
     dcs: Dcs,
-    /// Scratch buffer for building grapheme clusters.
-    scratch: String,
+    /// Text of the grapheme cluster being joined.
+    cluster_text: ClusterText,
 }
 
 impl Terminal {
@@ -205,7 +204,7 @@ impl Terminal {
             display_offset: 0,
             cluster: Cluster::default(),
             dcs: Dcs::default(),
-            scratch: String::new(),
+            cluster_text: ClusterText::default(),
         }
     }
 

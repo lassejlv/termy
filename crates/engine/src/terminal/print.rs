@@ -3,7 +3,7 @@
 //! `cluster`.
 
 use super::Terminal;
-use super::cluster::{Cluster, ClusterCache, Effect};
+use super::cluster::{Cluster, ClusterCache, ClusterText, Effect};
 use crate::cell::{Cell, CellFlags, fill_ascii};
 use crate::intern::Interner;
 use crate::parser::decode_utf8;
@@ -14,7 +14,9 @@ use crate::width::{self, Props};
 enum Join {
     /// Appended to the cluster (or dropped as an unused variation selector).
     Consumed,
-    /// Needs `print`: a width change.
+    /// Appended to the cluster, which now needs a spacer cell after it.
+    Widened,
+    /// Needs `print`: a width change that does not fit here.
     Stop,
     /// Starts a new cluster.
     Place,
@@ -42,8 +44,9 @@ fn next_char(bytes: &[u8]) -> Option<(u32, usize, Props)> {
 }
 
 /// Writes characters that start new clusters into `cells` from column `x`,
-/// advancing `x`, `used` (bytes consumed) and `last`. Kept out of line and free
-/// of calls so its few live values stay in registers.
+/// advancing `x`, `used` (bytes consumed) and `last`. The first character was
+/// already offered to the cluster before it. Kept out of line and free of
+/// calls so its few live values stay in registers.
 #[inline(never)]
 fn write_run(
     cells: &mut [Cell],
@@ -52,9 +55,9 @@ fn write_run(
     used: &mut usize,
     last: &mut Last,
     pen: Cell,
-    mut checked: bool,
 ) -> Run {
     let (mut col, mut pos, mut prev) = (*x, *used, *last);
+    let mut checked = true;
     let run = loop {
         let Some((cp, len, props)) = next_char(&bytes[pos..]) else {
             break Run::End;
@@ -123,22 +126,19 @@ struct Joining {
 
 impl Joining {
     /// Offers `cp` to the cluster of the last written character, building that
-    /// cluster on first use.
+    /// cluster on first use; `room` says a spacer cell fits after it. Returns
+    /// what to do with `cp` and the new state bits.
     #[cold]
     #[inline(never)]
-    /// Returns what to do with `cp` and the new state bits.
     fn join(
         &mut self,
         state: u8,
         last: Last,
         cp: u32,
         props: Props,
-        scratch: &mut String,
+        text: &mut ClusterText,
+        room: bool,
     ) -> (Join, u8) {
-        if last.cp() == 0 {
-            // Nothing written yet: the caller already checked the first character.
-            return (Join::Place, state);
-        }
         let c = char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER);
         if state & OPEN == 0 {
             let base = char::from_u32(last.cp()).unwrap_or(char::REPLACEMENT_CHARACTER);
@@ -156,14 +156,22 @@ impl Joining {
                 OPEN,
             );
         }
+        let mut join = Join::Consumed;
         match cluster.effect(c, props) {
             Effect::Ignore => {}
-            Effect::Wide if !cluster.wide() => return (Join::Stop, OPEN),
+            Effect::Wide if !cluster.wide() => {
+                if !room {
+                    return (Join::Stop, OPEN);
+                }
+                cluster.set_wide(true);
+                cluster.append(c, props, text);
+                join = Join::Widened;
+            }
             Effect::Narrow if cluster.wide() => return (Join::Stop, OPEN),
-            _ => cluster.append(c, props, scratch),
+            _ => cluster.append(c, props, text),
         }
         (
-            Join::Consumed,
+            join,
             if cluster.after_joiner() {
                 OPEN | WATCH
             } else {
@@ -181,7 +189,7 @@ impl Joining {
         cells: &mut [Cell],
         cache: &mut ClusterCache,
         graphemes: &Interner<String>,
-        text: &str,
+        text: &ClusterText,
     ) -> bool {
         if !self.cluster.extended() {
             return true;
@@ -311,7 +319,7 @@ impl Terminal {
             grid,
             graphemes,
             cluster_cache,
-            scratch,
+            cluster_text,
             ..
         } = self;
         let mut row = grid.row_mut(y);
@@ -325,55 +333,51 @@ impl Terminal {
             base: (x0, y),
         };
         let mut state = 0u8;
-        // The next character was already offered to the cluster before it.
-        let mut checked = true;
         loop {
-            if state != 0 {
+            let (cp, len, props) = if state == 0 {
+                match write_run(cells, bytes, &mut x, &mut used, &mut last, pen) {
+                    Run::Check(cp, len, props) => (cp, len, props),
+                    Run::End => break,
+                }
+            } else {
                 // A cluster is open: the next character joins it or ends it.
-                let Some((cp, len, props)) = next_char(&bytes[used..]) else {
+                let Some(next) = next_char(&bytes[used..]) else {
                     break;
                 };
-                // Without join bits only a pending ZWJ could make it join.
-                let (join, next) = if props.needs_cluster_check() || state & WATCH != 0 {
-                    joining.join(state, last, cp, props, scratch)
-                } else {
-                    (Join::Place, state)
-                };
-                match join {
-                    Join::Consumed => {
-                        state = next;
-                        used += len;
-                        continue;
-                    }
-                    Join::Stop => break,
-                    Join::Place => {
-                        if x + props.width() as usize > cells.len()
-                            || !joining.store(cells, cluster_cache, graphemes, scratch)
-                        {
-                            break;
-                        }
-                        state = 0;
-                        checked = true;
-                    }
-                }
-            }
-            let Run::Check(cp, len, props) =
-                write_run(cells, bytes, &mut x, &mut used, &mut last, pen, checked)
-            else {
-                break;
+                next
             };
-            let (join, next) = joining.join(0, last, cp, props, scratch);
+            // Without join bits only a pending ZWJ could make it join an open cluster.
+            let (join, next) = if state == 0 || props.needs_cluster_check() || state & WATCH != 0 {
+                joining.join(state, last, cp, props, cluster_text, x < cells.len())
+            } else {
+                (Join::Place, state)
+            };
             match join {
                 Join::Consumed => {
                     state = next;
                     used += len;
-                    checked = false;
+                }
+                Join::Widened => {
+                    cells[last.x()] = pen.with(last.cp(), CellFlags::WIDE);
+                    cells[x] = pen.with(0, CellFlags::WIDE_SPACER);
+                    x += 1;
+                    state = next;
+                    used += len;
                 }
                 Join::Stop => {
                     state = next;
                     break;
                 }
-                Join::Place => checked = true,
+                Join::Place => {
+                    // An open cluster ends here: store it, unless `print` has to.
+                    if state != 0
+                        && (x + props.width() as usize > cells.len()
+                            || !joining.store(cells, cluster_cache, graphemes, cluster_text))
+                    {
+                        break;
+                    }
+                    state = 0;
+                }
             }
         }
         let written = x;

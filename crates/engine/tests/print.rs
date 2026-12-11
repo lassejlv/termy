@@ -162,6 +162,20 @@ fn skin_tone_modifier_joins_and_widens() {
 }
 
 #[test]
+fn clusters_sharing_a_prefix_keep_their_own_text() {
+    // 16, 24 and 44 bytes long: the cluster cache keys texts of up to 32 bytes by value.
+    let short = format!("e{}{}", "\u{20dd}".repeat(3), "\u{301}".repeat(3));
+    let longer = format!("{short}{}", "\u{302}".repeat(4));
+    let longest = format!("{longer}{}", "\u{303}".repeat(10));
+    let clusters = [longer, short, longest];
+    let t = run(10, 1, &(clusters.concat().repeat(2) + "x"));
+    for (x, cluster) in (0..6).zip(clusters.iter().cycle()) {
+        assert_eq!(t.grapheme(&cell(&t, x, 0)), Some(cluster.as_str()));
+    }
+    assert_eq!(cell(&t, 6, 0).char(), Some('x'));
+}
+
+#[test]
 fn hangul_jamo_compose_into_one_cell() {
     let t = run(6, 1, "\u{1100}\u{1161}\u{11a8}x");
     assert_eq!(

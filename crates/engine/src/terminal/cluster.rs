@@ -10,7 +10,7 @@
 
 use super::Terminal;
 use crate::cell::{Cell, CellFlags};
-use crate::intern::{FxHasher, Interner};
+use crate::intern::Interner;
 use crate::width::{self, ClusterClass, Props};
 
 /// Longest cluster kept, in UTF-8 bytes; further combining marks are dropped.
@@ -35,7 +35,7 @@ pub(super) struct Cluster {
 const ACTIVE: u8 = 1;
 /// Occupies two cells.
 const WIDE: u8 = 1 << 1;
-/// Code points were joined; the cluster text is in `Terminal::scratch`.
+/// Code points were joined; the cluster text is in `Terminal::cluster_text`.
 const EXTENDED: u8 = 1 << 2;
 /// The cluster is a single regional indicator waiting for its pair.
 const RI_OPEN: u8 = 1 << 3;
@@ -149,17 +149,15 @@ impl Cluster {
         }
     }
 
-    /// Appends `c` to the cluster text in `scratch` and advances the break state.
+    /// Appends `c` to the cluster text and advances the break state.
     #[inline]
-    pub fn append(&mut self, c: char, props: Props, scratch: &mut String) {
+    pub fn append(&mut self, c: char, props: Props, text: &mut ClusterText) {
         if !self.extended() {
-            scratch.clear();
-            scratch.push(self.base);
+            text.clear();
+            text.push(self.base);
             self.state |= EXTENDED;
         }
-        if scratch.len() + c.len_utf8() <= MAX_CLUSTER_BYTES {
-            scratch.push(c);
-        }
+        text.push(c);
         self.advance(c, props.class());
     }
 
@@ -177,41 +175,101 @@ impl Cluster {
     }
 }
 
-/// Grapheme ids of recently interned clusters, in 64 slots picked by a hash of
-/// the cluster text, so repeated clusters skip the hash table. A hit is checked
-/// against the interned text. Cleared when ids are collected.
+/// Bytes of a cluster text that serve as its own cache key.
+const KEY_BYTES: usize = 32;
+type Key = [u64; KEY_BYTES / 8];
+
+/// Text of the cluster being joined: UTF-8 packed little-endian into words,
+/// so a short text compares as four words. Bytes past the end are zero in the
+/// last word and stale in the words after it.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ClusterText {
+    words: [u64; MAX_CLUSTER_BYTES / 8],
+    len: u8,
+}
+
+impl ClusterText {
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    /// Appends `c` unless the text is full.
+    fn push(&mut self, c: char) {
+        let (len, n) = (self.len as usize, c.len_utf8());
+        if len + n > MAX_CLUSTER_BYTES {
+            return;
+        }
+        // Encoded in registers: byte stores read back as a word would stall.
+        let cp = c as u64;
+        let value = match n {
+            1 => cp,
+            2 => 0x80c0 | cp >> 6 | (cp & 0x3f) << 8,
+            3 => 0x80_80e0 | cp >> 12 | (cp >> 6 & 0x3f) << 8 | (cp & 0x3f) << 16,
+            _ => {
+                0x8080_80f0
+                    | cp >> 18
+                    | (cp >> 12 & 0x3f) << 8
+                    | (cp >> 6 & 0x3f) << 16
+                    | (cp & 0x3f) << 24
+            }
+        };
+        let (i, shift) = (len / 8, len % 8 * 8);
+        self.words[i] = self.words[i] & ((1 << shift) - 1) | value << shift;
+        if shift + n * 8 > 64 {
+            self.words[i + 1] = value >> (64 - shift);
+        }
+        self.len += n as u8;
+    }
+
+    /// Calls `f` with the text as a string.
+    pub fn with_str<R>(&self, f: impl FnOnce(&str) -> R) -> R {
+        let mut bytes = [0; MAX_CLUSTER_BYTES];
+        for (chunk, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(self.words) {
+            *chunk = word.to_le_bytes();
+        }
+        f(std::str::from_utf8(&bytes[..self.len as usize]).unwrap_or_default())
+    }
+
+    /// The text itself as a cache key, when it is short enough.
+    fn key(&self) -> Option<Key> {
+        let len = self.len as usize;
+        (len <= KEY_BYTES)
+            .then(|| std::array::from_fn(|i| if i * 8 < len { self.words[i] } else { 0 }))
+    }
+}
+
+/// Grapheme ids of recently interned clusters of up to `KEY_BYTES`, keyed by
+/// the text itself in 32 sets of two, most recently used first, so repeated
+/// clusters skip the hash table. Cleared when ids are collected.
 #[derive(Clone, Debug)]
 pub(super) struct ClusterCache {
-    slots: [(u64, u32); 64],
+    sets: [[(Key, u32); 2]; 32],
 }
 
 impl Default for ClusterCache {
     fn default() -> Self {
         ClusterCache {
-            slots: [(0, 0); 64],
+            sets: [[([0; KEY_BYTES / 8], 0); 2]; 32],
         }
     }
 }
 
 impl ClusterCache {
-    fn hash(cluster: &str) -> u64 {
-        use std::hash::Hasher;
-        let mut h = FxHasher::default();
-        h.write(cluster.as_bytes());
-        h.finish() | 1
-    }
-
     /// The id of an already interned cluster, through the cache.
-    pub fn lookup(&mut self, graphemes: &Interner<String>, cluster: &str) -> Option<u32> {
-        let hash = Self::hash(cluster);
-        let slot = (hash >> 58) as usize;
-        let (h, id) = self.slots[slot];
-        if h == hash && graphemes.try_get(id).is_some_and(|s| s == cluster) {
-            return Some(id);
+    pub fn lookup(&mut self, graphemes: &Interner<String>, text: &ClusterText) -> Option<u32> {
+        let Some(key) = text.key() else {
+            return text.with_str(|s| graphemes.lookup(s));
+        };
+        let mix = key[0] ^ key[1].rotate_left(16) ^ key[2].rotate_left(32) ^ key[3].rotate_left(48);
+        let set = &mut self.sets[(mix.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59) as usize];
+        if set[0].0 == key {
+            return Some(set[0].1);
         }
-        let id = graphemes.lookup(cluster)?;
-        self.slots[slot] = (hash, id);
-        Some(id)
+        if set[1].0 != key {
+            set[1] = (key, text.with_str(|s| graphemes.lookup(s))?);
+        }
+        set.swap(0, 1);
+        Some(set[0].1)
     }
 }
 
@@ -223,7 +281,7 @@ impl Terminal {
         if effect == Effect::Ignore {
             return;
         }
-        self.cluster.append(c, props, &mut self.scratch);
+        self.cluster.append(c, props, &mut self.cluster_text);
         let x = self.cluster.x as usize;
         match effect {
             Effect::Wide if !self.cluster.wide() => self.widen_cluster(x),
@@ -256,15 +314,18 @@ impl Terminal {
         self.cluster.end();
     }
 
-    /// Grapheme id of the cluster in `scratch`.
+    /// Grapheme id of the cluster in `cluster_text`.
     fn intern_grapheme(&mut self) -> u32 {
-        if let Some(id) = self.cluster_cache.lookup(&self.graphemes, &self.scratch) {
+        if let Some(id) = self
+            .cluster_cache
+            .lookup(&self.graphemes, &self.cluster_text)
+        {
             return id;
         }
         if self.graphemes.wants_collect() {
             self.collect_garbage();
         }
-        let s = self.scratch.clone();
+        let s = self.cluster_text.with_str(str::to_owned);
         self.graphemes.insert(s).unwrap_or(0)
     }
 

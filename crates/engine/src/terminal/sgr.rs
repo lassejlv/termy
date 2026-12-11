@@ -50,7 +50,7 @@ impl SgrCache {
 impl Terminal {
     pub(super) fn sgr(&mut self, params: &Params) {
         // A plain reset needs neither the cache nor the previous style.
-        if self.cursor.pen.link == 0 && params.get(0).unwrap_or(0) == 0 && params.len() <= 1 {
+        if self.cursor.pen.link == 0 && params.get(0).unwrap_or(0) == 0 && params.get(1).is_none() {
             self.cursor.pen.style = Style::default();
             self.cursor.pen.id = PenCell::new(StyleId::DEFAULT, self.cursor.pen.flags());
             return;
