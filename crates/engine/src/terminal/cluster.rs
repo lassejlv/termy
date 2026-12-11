@@ -18,33 +18,31 @@ pub(super) const MAX_CLUSTER_BYTES: usize = 64;
 const VS15: char = '\u{fe0e}';
 const VS16: char = '\u{fe0f}';
 
-/// Where the last printed cluster sits and the break state after it.
+/// Where the last printed cluster sits and the break state after it: 16
+/// bytes, written in full after every printed run.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Cluster {
-    pub active: bool,
     pub x: u16,
     pub y: u16,
     /// First code point of the cluster.
     pub base: char,
     /// Last code point of the cluster.
     pub prev: char,
-    /// Occupies two cells.
-    pub wide: bool,
-    /// Code points were joined; the cluster text is in `Terminal::scratch`.
-    pub extended: bool,
-    /// The cluster is a single regional indicator waiting for its pair.
-    ri_open: bool,
-    emoji: EmojiState,
+    state: u8,
 }
 
-/// Progress through `ExtPict Extend* ZWJ` (UAX #29 rule GB11).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum EmojiState {
-    #[default]
-    None,
-    Pictographic,
-    Joiner,
-}
+/// `Cluster::state` bits.
+const ACTIVE: u8 = 1;
+/// Occupies two cells.
+const WIDE: u8 = 1 << 1;
+/// Code points were joined; the cluster text is in `Terminal::scratch`.
+const EXTENDED: u8 = 1 << 2;
+/// The cluster is a single regional indicator waiting for its pair.
+const RI_OPEN: u8 = 1 << 3;
+/// Progress through `ExtPict Extend* ZWJ` (UAX #29 rule GB11): a pictograph...
+const PICTOGRAPH: u8 = 1 << 4;
+/// ...followed by ZWJ.
+const JOINER: u8 = 1 << 5;
 
 /// What appending a code point does to a cluster's width.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,14 +58,13 @@ impl Cluster {
     /// A cluster starting with `c` at `x`, `y`.
     #[inline]
     pub fn start(x: u16, y: u16, c: char, props: Props) -> Self {
+        let wide = if props.width() == 2 { WIDE } else { 0 };
         let mut cluster = Cluster {
-            active: true,
             x,
             y,
             base: c,
             prev: c,
-            wide: props.width() == 2,
-            ..Cluster::default()
+            state: ACTIVE | wide,
         };
         cluster.advance(c, props.class());
         cluster
@@ -77,19 +74,51 @@ impl Cluster {
     #[inline]
     pub fn ascii(x: u16, y: u16, c: char) -> Self {
         Cluster {
-            active: true,
             x,
             y,
             base: c,
             prev: c,
-            ..Cluster::default()
+            state: ACTIVE,
         }
+    }
+
+    #[inline]
+    pub fn active(&self) -> bool {
+        self.state & ACTIVE != 0
+    }
+
+    #[inline]
+    pub fn wide(&self) -> bool {
+        self.state & WIDE != 0
+    }
+
+    #[inline]
+    pub fn extended(&self) -> bool {
+        self.state & EXTENDED != 0
+    }
+
+    fn set(&mut self, bit: u8, on: bool) {
+        self.state = if on {
+            self.state | bit
+        } else {
+            self.state & !bit
+        };
+    }
+
+    pub fn set_wide(&mut self, wide: bool) {
+        self.set(WIDE, wide);
+    }
+
+    /// Ends the cluster (anything but printing happened); `base` stays for REP.
+    #[inline]
+    pub fn end(&mut self) {
+        self.state = 0;
     }
 
     /// `c` continues this cluster.
     #[inline]
     pub fn joins(&self, c: char, props: Props) -> bool {
-        if !self.active {
+        if !self.active() {
             return false;
         }
         match props.class() {
@@ -97,8 +126,8 @@ impl Cluster {
             | ClusterClass::Zwj
             | ClusterClass::SpacingMark
             | ClusterClass::EmojiModifier => true,
-            ClusterClass::Pictographic => self.emoji == EmojiState::Joiner,
-            ClusterClass::RegionalIndicator => self.ri_open,
+            ClusterClass::Pictographic => self.after_joiner(),
+            ClusterClass::RegionalIndicator => self.state & RI_OPEN != 0,
             ClusterClass::Other => props.width() == 0 && !c.is_control(),
         }
     }
@@ -106,7 +135,7 @@ impl Cluster {
     /// Only a pending ZWJ lets a code point without the join bits continue the cluster.
     #[inline]
     pub fn after_joiner(&self) -> bool {
-        self.emoji == EmojiState::Joiner
+        self.state & JOINER != 0
     }
 
     /// Width change from appending `c` (which `joins` accepted).
@@ -123,10 +152,10 @@ impl Cluster {
     /// Appends `c` to the cluster text in `scratch` and advances the break state.
     #[inline]
     pub fn append(&mut self, c: char, props: Props, scratch: &mut String) {
-        if !self.extended {
+        if !self.extended() {
             scratch.clear();
             scratch.push(self.base);
-            self.extended = true;
+            self.state |= EXTENDED;
         }
         if scratch.len() + c.len_utf8() <= MAX_CLUSTER_BYTES {
             scratch.push(c);
@@ -136,15 +165,15 @@ impl Cluster {
 
     fn advance(&mut self, c: char, class: ClusterClass) {
         self.prev = c;
-        self.ri_open = class == ClusterClass::RegionalIndicator && !self.ri_open;
-        self.emoji = match (class, self.emoji) {
-            (ClusterClass::Pictographic, _) => EmojiState::Pictographic,
-            (ClusterClass::Extend | ClusterClass::EmojiModifier, EmojiState::Pictographic) => {
-                EmojiState::Pictographic
-            }
-            (ClusterClass::Zwj, EmojiState::Pictographic) => EmojiState::Joiner,
-            _ => EmojiState::None,
+        let ri_open = class == ClusterClass::RegionalIndicator && self.state & RI_OPEN == 0;
+        let emoji = match class {
+            ClusterClass::Pictographic => PICTOGRAPH,
+            ClusterClass::Extend | ClusterClass::EmojiModifier => self.state & PICTOGRAPH,
+            ClusterClass::Zwj if self.state & PICTOGRAPH != 0 => JOINER,
+            _ => 0,
         };
+        self.state =
+            (self.state & (ACTIVE | WIDE | EXTENDED)) | emoji | if ri_open { RI_OPEN } else { 0 };
     }
 }
 
@@ -197,8 +226,8 @@ impl Terminal {
         self.cluster.append(c, props, &mut self.scratch);
         let x = self.cluster.x as usize;
         match effect {
-            Effect::Wide if !self.cluster.wide => self.widen_cluster(x),
-            Effect::Narrow if self.cluster.wide => self.narrow_cluster(x),
+            Effect::Wide if !self.cluster.wide() => self.widen_cluster(x),
+            Effect::Narrow if self.cluster.wide() => self.narrow_cluster(x),
             _ => {}
         }
     }
@@ -206,7 +235,7 @@ impl Terminal {
     /// Stores the cluster printed last into its cell. It stays open, so input
     /// fed later can still extend it.
     pub(super) fn flush_cluster(&mut self) {
-        if self.cluster.extended {
+        if self.cluster.extended() {
             let id = self.intern_grapheme();
             let (x, y) = (self.cluster.x as usize, self.cluster.y);
             let mut row = self.grid.row_mut(y);
@@ -221,11 +250,10 @@ impl Terminal {
     /// printing touches the grid.
     #[inline]
     pub(super) fn finish_cluster(&mut self) {
-        if self.cluster.extended {
+        if self.cluster.extended() {
             self.flush_cluster();
-            self.cluster.extended = false;
         }
-        self.cluster.active = false;
+        self.cluster.end();
     }
 
     /// Grapheme id of the cluster in `scratch`.
@@ -246,7 +274,7 @@ impl Terminal {
         if x + 1 > right {
             return;
         }
-        self.cluster.wide = true;
+        self.cluster.set_wide(true);
         let y = self.cluster.y;
         let mut row = self.grid.row_mut(y);
         row.split_wide(x + 2);
@@ -271,7 +299,7 @@ impl Terminal {
 
     /// Makes the wide cluster at `x` one cell wide.
     fn narrow_cluster(&mut self, x: usize) {
-        self.cluster.wide = false;
+        self.cluster.set_wide(false);
         let y = self.cluster.y;
         let mut row = self.grid.row_mut(y);
         let cells = row.cells_mut(x + 2);

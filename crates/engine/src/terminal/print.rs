@@ -158,8 +158,8 @@ impl Joining {
         }
         match cluster.effect(c, props) {
             Effect::Ignore => {}
-            Effect::Wide if !cluster.wide => return (Join::Stop, OPEN),
-            Effect::Narrow if cluster.wide => return (Join::Stop, OPEN),
+            Effect::Wide if !cluster.wide() => return (Join::Stop, OPEN),
+            Effect::Narrow if cluster.wide() => return (Join::Stop, OPEN),
             _ => cluster.append(c, props, scratch),
         }
         (
@@ -183,7 +183,7 @@ impl Joining {
         graphemes: &Interner<String>,
         text: &str,
     ) -> bool {
-        if !self.cluster.extended {
+        if !self.cluster.extended() {
             return true;
         }
         let Some(id) = cache.lookup(graphemes, text) else {
@@ -224,11 +224,10 @@ impl Terminal {
             }
             return;
         }
-        if self.cluster.extended {
+        if self.cluster.extended() {
             self.flush_cluster();
         }
-        let style = self.pen_style();
-        let flags = self.cursor.pen.flags();
+        let pen = self.pen_cell();
         let mut rest = bytes;
         let mut last = (0, 0);
         while !rest.is_empty() {
@@ -241,7 +240,7 @@ impl Terminal {
             let mut row = self.grid.row_mut(y);
             row.split_wide(x);
             row.split_wide(x + n);
-            fill_ascii(row.cells_for_write(x, x + n), &rest[..n], style, flags);
+            fill_ascii(row.cells_for_write(x, x + n), &rest[..n], pen);
             rest = &rest[n..];
             last = (x + n - 1, y);
             if x + n > right {
@@ -250,7 +249,7 @@ impl Terminal {
                     self.cursor.pending_wrap = true;
                 } else if let Some(&b) = rest.last() {
                     // Without autowrap the rest overwrites the last column.
-                    row.cells_mut(right + 1)[right] = Cell::new(b as u32, style, flags);
+                    row.cells_mut(right + 1)[right] = pen.with(b as u32, CellFlags::EMPTY);
                     last.0 = right;
                     rest = &[];
                 }
@@ -261,7 +260,6 @@ impl Terminal {
         }
         if let Some(&b) = bytes.last() {
             self.cluster = Cluster::ascii(last.0 as u16, last.1, b as char);
-            self.last_char = Some(b as char);
         }
     }
 
@@ -308,7 +306,7 @@ impl Terminal {
         if x0 + props.width() as usize > right + 1 {
             return 0;
         }
-        let pen = Cell::new(0, self.pen_style(), self.cursor.pen.flags());
+        let pen = self.pen_cell();
         let Terminal {
             grid,
             graphemes,
@@ -398,7 +396,6 @@ impl Terminal {
         } else {
             Cluster::start((x0 + last.x()) as u16, y, base, last.props())
         };
-        self.last_char = Some(base);
         used
     }
 
@@ -420,7 +417,6 @@ impl Terminal {
         self.finish_cluster();
         if props.width() > 0 {
             self.put_char(c, props);
-            self.last_char = Some(c);
         }
     }
 
@@ -496,7 +492,8 @@ impl Terminal {
 
     /// REP: prints the last printed character `n` more times.
     pub(super) fn repeat_last(&mut self, n: u16) {
-        if let Some(c) = self.last_char {
+        let c = self.cluster.base;
+        if c != '\0' {
             let n = n.min(self.cols() * self.rows());
             for _ in 0..n {
                 self.print(c);

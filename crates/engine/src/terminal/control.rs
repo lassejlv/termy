@@ -1,7 +1,7 @@
 //! C0 controls and the cursor motions shared by several control functions.
 
 use super::Terminal;
-use super::cursor::PenId;
+use super::cursor::PenCell;
 use super::event::Event;
 
 impl Terminal {
@@ -17,8 +17,8 @@ impl Terminal {
                 }
             }
             0x0d => self.carriage_return(),
-            0x0e => self.charsets.gl = 1,
-            0x0f => self.charsets.gl = 0,
+            0x0e => self.charsets.invoke(1),
+            0x0f => self.charsets.invoke(0),
             _ => {}
         }
     }
@@ -153,7 +153,7 @@ impl Terminal {
     /// DECSC.
     pub(super) fn save_cursor(&mut self) {
         let mut pen = self.cursor.pen;
-        pen.id = PenId::NONE;
+        pen.id = PenCell::NONE;
         self.saved[self.alt_active as usize] = super::cursor::SavedCursor {
             x: self.cursor.x,
             y: self.cursor.y,

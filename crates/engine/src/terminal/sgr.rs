@@ -3,7 +3,7 @@
 use std::fmt::Write;
 
 use super::Terminal;
-use super::cursor::PenId;
+use super::cursor::PenCell;
 use crate::parser::{Params, ParamsIter};
 use crate::style::{Attrs, Color, Style, StyleId, Underline};
 
@@ -52,20 +52,20 @@ impl Terminal {
         // A plain reset needs neither the cache nor the previous style.
         if self.cursor.pen.link == 0 && params.get(0).unwrap_or(0) == 0 && params.len() <= 1 {
             self.cursor.pen.style = Style::default();
-            self.cursor.pen.id = PenId::new(StyleId::DEFAULT);
+            self.cursor.pen.id = PenCell::new(StyleId::DEFAULT, self.cursor.pen.flags());
             return;
         }
         let before = self.pen_style();
         let key = SgrCache::key(before, params);
         if let Some((style, id)) = key.and_then(|key| self.sgr_cache.get(key)) {
             self.cursor.pen.style = style;
-            self.cursor.pen.id = PenId::new(id);
+            self.cursor.pen.id = PenCell::new(id, self.cursor.pen.flags());
             return;
         }
         let style = self.cursor.pen.style;
         apply(&mut self.cursor.pen.style, params);
         if self.cursor.pen.style != style {
-            self.cursor.pen.id = PenId::NONE;
+            self.cursor.pen.id = PenCell::NONE;
         }
         if let Some(key) = key {
             let id = self.pen_style();
@@ -133,8 +133,8 @@ fn apply(style: &mut Style, params: &Params) {
 
 /// Extended color after 38/48/58: colon form inside `group` (`38:5:n`, `38:2:cs:r:g:b`,
 /// `38:2:r:g:b`), or semicolon form taking the following groups (`38;5;n`, `38;2;r;g;b`).
-fn extended(group: &[u16], groups: &mut ParamsIter<'_>) -> Option<Color> {
-    let byte = |v: u16| u8::try_from(v).ok();
+fn extended(group: &[u32], groups: &mut ParamsIter<'_>) -> Option<Color> {
+    let byte = |v: u32| u8::try_from(v).ok();
     if group.len() > 1 {
         return match group[1] {
             5 => byte(*group.get(2)?).map(Color::Indexed),

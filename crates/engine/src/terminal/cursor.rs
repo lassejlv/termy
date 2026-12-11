@@ -1,7 +1,7 @@
 //! Cursor position, pen and appearance.
 
 use super::charset::Charsets;
-use crate::cell::CellFlags;
+use crate::cell::{Cell, CellFlags};
 use crate::style::{Style, StyleId};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -25,26 +25,27 @@ pub struct CursorState {
     pub blinking: bool,
 }
 
-/// A pen's interned style id, or none. One word, so storing it and loading it
-/// back right after (every SGR does) forwards in a single step.
+/// A pen's interned style id and cell flags as a blank cell to write characters
+/// into, or none after a change. One word, so storing it and loading it back
+/// right after (every SGR does) forwards in a single step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct PenId(u32);
+pub(super) struct PenCell(u64);
 
-impl PenId {
-    pub const NONE: PenId = PenId(u32::MAX);
+impl PenCell {
+    pub const NONE: PenCell = PenCell(u64::MAX);
 
     #[inline]
-    pub fn new(id: StyleId) -> Self {
-        PenId(id.0 as u32)
+    pub fn new(id: StyleId, flags: CellFlags) -> Self {
+        PenCell(Cell::new(0, id, flags).bits())
     }
 
     #[inline]
-    pub fn get(self) -> Option<StyleId> {
-        (self != Self::NONE).then_some(StyleId(self.0 as u16))
+    pub fn get(self) -> Option<Cell> {
+        (self != Self::NONE).then_some(Cell::from_bits(self.0))
     }
 }
 
-impl Default for PenId {
+impl Default for PenCell {
     fn default() -> Self {
         Self::NONE
     }
@@ -58,8 +59,8 @@ pub(super) struct Pen {
     pub link: u32,
     /// DECSCA.
     pub protected: bool,
-    /// Interned id of `style` + `link`; none after a change.
-    pub id: PenId,
+    /// Interned `style` + `link` and the flags as a cell; none after a change.
+    pub id: PenCell,
 }
 
 impl Pen {

@@ -1,5 +1,6 @@
 //! Control sequence dispatch (CSI).
 
+use super::cursor::PenCell;
 use super::{Margins, Terminal};
 use crate::parser::Params;
 
@@ -13,79 +14,104 @@ fn arg(params: &Params, i: usize, default: u16) -> u16 {
 
 impl Terminal {
     pub(super) fn csi(&mut self, params: &Params, intermediates: &[u8], action: u8) {
-        if action == b'm' && intermediates.is_empty() {
+        if intermediates.is_empty() {
+            self.csi_plain(params, action);
+        } else {
+            self.csi_marked(params, intermediates, action);
+        }
+    }
+
+    /// Control sequences without intermediates: one jump on the final byte.
+    #[inline]
+    fn csi_plain(&mut self, params: &Params, action: u8) {
+        if action == b'm' {
             return self.sgr(params);
         }
         let n = arg(params, 0, 1);
         let raw = params.get(0).unwrap_or(0);
-        match (intermediates, action) {
-            ([], b'@') => self.insert_chars(n),
-            ([], b'A') => self.cursor_up(n),
-            ([], b'B' | b'e') => self.cursor_down(n),
-            ([], b'C' | b'a') => self.cursor_forward(n),
-            ([], b'D') => self.cursor_back(n),
-            ([], b'E') => {
+        match action {
+            b'@' => self.insert_chars(n),
+            b'A' => self.cursor_up(n),
+            b'B' | b'e' => self.cursor_down(n),
+            b'C' | b'a' => self.cursor_forward(n),
+            b'D' => self.cursor_back(n),
+            b'E' => {
                 self.cursor_down(n);
                 self.carriage_return();
             }
-            ([], b'F') => {
+            b'F' => {
                 self.cursor_up(n);
                 self.carriage_return();
             }
-            ([], b'G' | b'`') => self.goto_col(n - 1),
-            ([], b'H' | b'f') => self.goto(n - 1, arg(params, 1, 1) - 1),
-            ([], b'I') => self.tab_forward(n),
-            ([], b'J') => self.erase_display(raw, false),
-            ([b'?'], b'J') => self.erase_display(raw, true),
-            ([], b'K') => self.erase_line(raw, false),
-            ([b'?'], b'K') => self.erase_line(raw, true),
-            ([], b'L') => self.insert_lines(n),
-            ([], b'M') => self.delete_lines(n),
-            ([], b'P') => self.delete_chars(n),
-            ([], b'S') => self.scroll_up(n, false),
-            ([], b'T') if params.len() <= 1 => self.scroll_down(n),
-            ([], b'X') => self.erase_chars(n),
-            ([], b'Z') => self.tab_back(n),
-            ([], b'b') => self.repeat_last(n),
-            ([], b'c') if raw == 0 => self.reply(format_args!("\x1b[?62;22c")),
-            ([b'>'], b'c') if raw == 0 => self.reply(format_args!("\x1b[>1;10;0c")),
-            ([b'='], b'c') if raw == 0 => self.reply(format_args!("\x1bP!|00000000\x1b\\")),
-            ([], b'd') => self.goto_row(n - 1),
-            ([], b'g') => match raw {
+            b'G' | b'`' => self.goto_col(n - 1),
+            b'H' | b'f' => self.goto(n - 1, arg(params, 1, 1) - 1),
+            b'I' => self.tab_forward(n),
+            b'J' => self.erase_display(raw, false),
+            b'K' => self.erase_line(raw, false),
+            b'L' => self.insert_lines(n),
+            b'M' => self.delete_lines(n),
+            b'P' => self.delete_chars(n),
+            b'S' => self.scroll_up(n, false),
+            b'T' if params.len() <= 1 => self.scroll_down(n),
+            b'X' => self.erase_chars(n),
+            b'Z' => self.tab_back(n),
+            b'b' => self.repeat_last(n),
+            b'c' if raw == 0 => self.reply(format_args!("\x1b[?62;22c")),
+            b'd' => self.goto_row(n - 1),
+            b'g' => match raw {
                 0 => self.tabs.set(self.cursor.x, false),
                 3 => self.tabs.clear_all(),
                 _ => {}
             },
-            ([], b'h' | b'l') => {
+            b'h' | b'l' => {
                 for p in params.iter() {
-                    self.set_ansi_mode(p[0], action == b'h');
+                    self.set_ansi_mode(p[0] as u16, action == b'h');
                 }
             }
+            b'n' => self.device_status(raw),
+            b'r' => self.set_top_bottom_margins(n, arg(params, 1, self.rows())),
+            b's' if self.modes.left_right_margins => {
+                self.set_left_right_margins(n, arg(params, 1, self.cols()));
+            }
+            b's' => self.save_cursor(),
+            b't' => self.window_op(params),
+            b'u' => self.restore_cursor(),
+            b'x' if raw <= 1 => self.reply(format_args!("\x1b[{};1;1;128;128;1;0x", raw + 2)),
+
+            _ => {}
+        }
+    }
+
+    /// Private and intermediate forms (`CSI ? ...`, `CSI > ...`, `CSI ... $ p`), rarer.
+    #[inline(never)]
+    fn csi_marked(&mut self, params: &Params, intermediates: &[u8], action: u8) {
+        let n = arg(params, 0, 1);
+        let raw = params.get(0).unwrap_or(0);
+        match (intermediates, action) {
+            ([b'?'], b'J') => self.erase_display(raw, true),
+            ([b'?'], b'K') => self.erase_line(raw, true),
+            ([b'>'], b'c') if raw == 0 => self.reply(format_args!("\x1b[>1;10;0c")),
+            ([b'='], b'c') if raw == 0 => self.reply(format_args!("\x1bP!|00000000\x1b\\")),
             ([b'?'], b'h' | b'l') => {
                 for p in params.iter() {
-                    self.set_dec_mode(p[0], action == b'h');
+                    self.set_dec_mode(p[0] as u16, action == b'h');
                 }
             }
-            ([], b'n') => self.device_status(raw),
             ([b'?'], b'n') => self.dec_device_status(raw),
             ([b'!'], b'p') => self.soft_reset(),
             ([b'$'], b'p') => self.report_ansi_mode(raw),
             ([b'?', b'$'], b'p') => self.report_dec_mode(raw),
             ([b' '], b'q') => self.set_cursor_style(raw),
-            ([b'"'], b'q') => self.cursor.pen.protected = raw == 1,
+            ([b'"'], b'q') => {
+                self.cursor.pen.protected = raw == 1;
+                self.cursor.pen.id = PenCell::NONE;
+            }
             ([b'>'], b'q') if raw == 0 => {
                 self.reply(format_args!(
                     "\x1bP>|termy({})\x1b\\",
                     env!("CARGO_PKG_VERSION")
                 ));
             }
-            ([], b'r') => self.set_top_bottom_margins(n, arg(params, 1, self.rows())),
-            ([], b's') if self.modes.left_right_margins => {
-                self.set_left_right_margins(n, arg(params, 1, self.cols()));
-            }
-            ([], b's') => self.save_cursor(),
-            ([], b't') => self.window_op(params),
-            ([], b'u') => self.restore_cursor(),
             ([b'?'], b'u') => {
                 let flags = self.kitty[self.alt_active as usize].current();
                 self.reply(format_args!("\x1b[?{flags}u"));
@@ -95,7 +121,6 @@ impl Terminal {
             ([b'='], b'u') => {
                 self.kitty[self.alt_active as usize].modify(raw as u8, arg(params, 1, 1))
             }
-            ([], b'x') if raw <= 1 => self.reply(format_args!("\x1b[{};1;1;128;128;1;0x", raw + 2)),
             _ => {}
         }
     }

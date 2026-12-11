@@ -22,7 +22,7 @@ impl Terminal {
             });
             cells += grid.total_lines() * grid.cols() as usize;
         }
-        if let Some(id) = self.cursor.pen.id.get() {
+        if let Some(id) = self.cursor.pen.id.get().map(|c| c.style()) {
             styles.set(id.0 as usize);
         }
 

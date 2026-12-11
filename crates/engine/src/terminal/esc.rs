@@ -25,16 +25,18 @@ impl Terminal {
             ([], b'c') => self.full_reset(),
             ([], b'=') => self.modes.app_keypad = true,
             ([], b'>') => self.modes.app_keypad = false,
-            ([], b'N') => self.charsets.single_shift = Some(2),
-            ([], b'O') => self.charsets.single_shift = Some(3),
-            ([], b'n') => self.charsets.gl = 2,
-            ([], b'o') => self.charsets.gl = 3,
+            ([], b'N') => self.charsets.single_shift(2),
+            ([], b'O') => self.charsets.single_shift(3),
+            ([], b'n') => self.charsets.invoke(2),
+            ([], b'o') => self.charsets.invoke(3),
             ([b'#'], b'8') => self.screen_alignment(),
             ([g @ (b'(' | b')' | b'*' | b'+')], set) => {
-                self.charsets.g[(g - b'(') as usize] = Charset::from_final(set);
+                self.charsets
+                    .designate((g - b'(') as usize, Charset::from_final(set));
             }
             ([g @ (b'-' | b'.' | b'/')], set) => {
-                self.charsets.g[(g - b',') as usize] = Charset::from_final_96(set);
+                self.charsets
+                    .designate((g - b',') as usize, Charset::from_final_96(set));
             }
             _ => {}
         }
@@ -46,8 +48,8 @@ impl Terminal {
             b'B' => self.cursor_down(1),
             b'C' => self.cursor_forward(1),
             b'D' => self.cursor_back(1),
-            b'F' => self.charsets.g[0] = Charset::DecSpecial,
-            b'G' => self.charsets.g[0] = Charset::Ascii,
+            b'F' => self.charsets.designate(0, Charset::DecSpecial),
+            b'G' => self.charsets.designate(0, Charset::Ascii),
             b'H' => self.goto(0, 0),
             b'I' => self.reverse_index(),
             b'J' => self.erase_display(0, false),

@@ -151,14 +151,15 @@ impl Terminal {
     }
 
     fn erase_cells(&mut self, y: u16, start: usize, end: usize, blank: Cell, selective: bool) {
+        let to_end = end == self.cols() as usize;
         let mut row = self.grid.row_mut(y);
         if selective {
             row.erase_unprotected(start, end, blank);
         } else {
             row.erase(start, end, blank);
         }
-        if end == self.cols() as usize {
-            self.grid.row_mut(y).set_wrapped(false);
+        if to_end {
+            row.set_wrapped(false);
         }
         self.mark_row(y);
     }

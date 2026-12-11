@@ -32,6 +32,16 @@ impl Cell {
         }
     }
 
+    #[inline]
+    pub(crate) const fn bits(self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    pub(crate) const fn from_bits(bits: u64) -> Self {
+        Cell(bits)
+    }
+
     /// This cell's style and flags with `content` and `extra` flags added.
     #[inline]
     pub(crate) const fn with(self, content: u32, extra: CellFlags) -> Cell {
@@ -70,11 +80,11 @@ impl Cell {
     }
 }
 
-/// Fills `dst` with the printable ASCII bytes of `src`, all with `style` and `flags`.
+/// Fills `dst` with the printable ASCII bytes of `src`, with the style and flags of `pen`.
 #[inline]
-pub(crate) fn fill_ascii(dst: &mut [Cell], src: &[u8], style: StyleId, flags: CellFlags) {
+pub(crate) fn fill_ascii(dst: &mut [Cell], src: &[u8], pen: Cell) {
     assert_eq!(dst.len(), src.len());
-    let attrs = Cell::new(0, style, flags).0;
+    let attrs = pen.0;
     // SAFETY: SSE2 is part of the x86_64 baseline.
     #[cfg(target_arch = "x86_64")]
     let done = if src.len() >= 16 {
@@ -182,7 +192,7 @@ mod tests {
         let src: Vec<u8> = (0..53).map(|i| 0x20 + (i * 7 % 95) as u8).collect();
         let mut dst = vec![Cell::BLANK; src.len()];
         let flags = CellFlags::HYPERLINK.union(CellFlags::PROTECTED);
-        fill_ascii(&mut dst, &src, StyleId(0xbeef), flags);
+        fill_ascii(&mut dst, &src, Cell::new(0, StyleId(0xbeef), flags));
         for (cell, &b) in dst.iter().zip(&src) {
             assert_eq!(*cell, Cell::new(b as u32, StyleId(0xbeef), flags));
         }

@@ -35,7 +35,7 @@ use crate::parser::{Params, Parser, Perform};
 use crate::style::{Color, Style, StyleId};
 use charset::Charsets;
 use cluster::{Cluster, ClusterCache};
-use cursor::{Cursor, PenId, SavedCursor};
+use cursor::{Cursor, PenCell, SavedCursor};
 use dcs::Dcs;
 use kitty::KittyFlags;
 use modes::Modes;
@@ -165,7 +165,6 @@ pub struct Terminal {
     display_offset: usize,
     cluster: Cluster,
     /// Last printed character, for REP.
-    last_char: Option<char>,
     dcs: Dcs,
     /// Scratch buffer for building grapheme clusters.
     scratch: String,
@@ -205,7 +204,6 @@ impl Terminal {
             damage: Damage::new(rows),
             display_offset: 0,
             cluster: Cluster::default(),
-            last_char: None,
             dcs: Dcs::default(),
             scratch: String::new(),
         }
@@ -428,7 +426,7 @@ impl Terminal {
     #[inline]
     fn mark_row(&mut self, y: u16) {
         let v = y as usize + self.display_offset;
-        if v < self.rows() as usize {
+        if v < self.damage.height() as usize {
             self.damage.mark(v as u16);
         }
     }
@@ -442,16 +440,23 @@ impl Terminal {
     /// Style id of the current pen, interned on first use after a change.
     #[inline]
     fn pen_style(&mut self) -> StyleId {
+        self.pen_cell().style()
+    }
+
+    /// Blank cell carrying the current pen's style id and flags, interned on
+    /// first use after a change.
+    #[inline]
+    fn pen_cell(&mut self) -> Cell {
         match self.cursor.pen.id.get() {
-            Some(id) => id,
+            Some(cell) => cell,
             None => {
                 let key = StyleKey {
                     style: self.cursor.pen.style,
                     link: self.cursor.pen.link,
                 };
                 let id = self.intern_style(key);
-                self.cursor.pen.id = PenId::new(id);
-                id
+                self.cursor.pen.id = PenCell::new(id, self.cursor.pen.flags());
+                Cell::new(0, id, self.cursor.pen.flags())
             }
         }
     }

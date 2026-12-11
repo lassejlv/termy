@@ -7,10 +7,12 @@ pub const MAX_PARAMS: usize = 32;
 ///
 /// Values are grouped: `CSI 38:2::255:0:0;1 m` holds two groups,
 /// `[38, 2, 0, 255, 0, 0]` and `[1]`. An empty parameter reads as 0 and
-/// values saturate at `u16::MAX`.
+/// values saturate at `u16::MAX`. They are stored as `u32`: the parser writes
+/// them one at a time and the terminal reads them right after, and a wide load
+/// over two 16-bit stores would miss store-to-load forwarding.
 #[derive(Clone, Default)]
 pub struct Params {
-    values: [u16; MAX_PARAMS],
+    values: [u32; MAX_PARAMS],
     /// Bit `i` set: `values[i]` was introduced by `:` and continues the previous group.
     subparams: u32,
     len: u8,
@@ -31,15 +33,16 @@ impl Params {
     pub fn get(&self, index: usize) -> Option<u16> {
         if self.subparams == 0 {
             return if index < self.len as usize {
-                Some(self.values[index % MAX_PARAMS])
+                Some(self.values[index % MAX_PARAMS] as u16)
             } else {
                 None
             };
         }
-        self.iter().nth(index).map(|group| group[0])
+        self.iter().nth(index).map(|group| group[0] as u16)
     }
 
-    /// Iterates over groups; each group is a parameter followed by its sub-parameters.
+    /// Iterates over groups; each group is a parameter followed by its sub-parameters
+    /// (all at most `u16::MAX`).
     pub fn iter(&self) -> ParamsIter<'_> {
         ParamsIter {
             params: self,
@@ -71,7 +74,7 @@ impl Params {
         if i == MAX_PARAMS {
             return false;
         }
-        self.values[i] = value;
+        self.values[i] = value as u32;
         self.subparams |= (subparam as u32) << i;
         self.len += 1;
         true
@@ -100,9 +103,9 @@ pub struct ParamsIter<'a> {
 }
 
 impl<'a> Iterator for ParamsIter<'a> {
-    type Item = &'a [u16];
+    type Item = &'a [u32];
 
-    fn next(&mut self) -> Option<&'a [u16]> {
+    fn next(&mut self) -> Option<&'a [u32]> {
         let len = self.params.len as usize;
         let start = self.pos;
         if start >= len {
@@ -140,7 +143,7 @@ mod tests {
             (3, true),
             (4, false),
         ]);
-        let groups: Vec<&[u16]> = p.iter().collect();
+        let groups: Vec<&[u32]> = p.iter().collect();
         assert_eq!(groups, [&[38, 2, 0, 1, 2, 3][..], &[4][..]]);
         assert_eq!(p.len(), 2);
         assert_eq!(p.get(1), Some(4));

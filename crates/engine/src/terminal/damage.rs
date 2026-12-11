@@ -6,6 +6,8 @@ pub struct Damage {
     all: bool,
     bits: Vec<u64>,
     rows: u16,
+    /// Row marked last, so repeated marks of one row (every print on it) are free.
+    last: u16,
 }
 
 impl Damage {
@@ -14,6 +16,7 @@ impl Damage {
             all: true,
             bits: vec![0; (rows as usize).div_ceil(64)],
             rows,
+            last: u16::MAX,
         }
     }
 
@@ -34,6 +37,10 @@ impl Damage {
                 .is_some_and(|w| w & (1 << (y % 64)) != 0)
     }
 
+    pub(super) fn height(&self) -> u16 {
+        self.rows
+    }
+
     /// Changed viewport rows in ascending order (every row when [`Damage::is_all`]).
     pub fn rows(&self) -> impl Iterator<Item = u16> + '_ {
         (0..self.rows).filter(|&y| self.is_dirty(y))
@@ -41,7 +48,10 @@ impl Damage {
 
     #[inline]
     pub(super) fn mark(&mut self, y: u16) {
-        self.bits[y as usize / 64] |= 1 << (y % 64);
+        if y != self.last {
+            self.last = y;
+            self.bits[y as usize / 64] |= 1 << (y % 64);
+        }
     }
 
     /// Marks rows `top..=bottom`, clipped to the viewport.
@@ -59,6 +69,7 @@ impl Damage {
     pub(super) fn clear(&mut self) {
         self.all = false;
         self.bits.fill(0);
+        self.last = u16::MAX;
     }
 
     pub(super) fn resize(&mut self, rows: u16) {
