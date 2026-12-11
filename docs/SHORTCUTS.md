@@ -32,11 +32,11 @@ Toggling the tab bar overrides `window.tab_bar` until the setting changes.
 | `split_right` | ⌘D | Ctrl+Shift+D or Ctrl+Shift+O |
 | `split_down` | ⌘⇧D | Ctrl+Shift+E or Ctrl+Shift+Alt+D |
 | `focus_pane_left`, `focus_pane_right`, `focus_pane_up`, `focus_pane_down` | ⌘⌥ + arrow | Ctrl+Alt + arrow |
-| `focus_pane_next` / `focus_pane_previous` | ⌘] / ⌘[ | Ctrl+Shift+] / Ctrl+Shift+[ |
+| `focus_pane_next` / `focus_pane_previous` | ⌘] or ⌘O / ⌘[ | Ctrl+Shift+] / Ctrl+Shift+[ |
 | `focus_pane_1` … `focus_pane_9` | ⌘⌥1 … ⌘⌥9 | Ctrl+Shift+1 … Ctrl+Shift+9 |
-| `resize_pane_left`, `resize_pane_right`, `resize_pane_up`, `resize_pane_down` | ⌘⌃ + arrow | Ctrl+Shift+Alt + arrow |
+| `resize_pane_left`, `resize_pane_right`, `resize_pane_up`, `resize_pane_down` | ⌘⌃ or ⌘⌥⇧ + arrow | Ctrl+Shift+Alt + arrow |
 | `equalize_panes` | ⌘⌃= | Ctrl+Shift+Alt+= |
-| `zoom_pane` | ⌘⇧Enter | Ctrl+Shift+Enter |
+| `zoom_pane` | ⌘⇧Enter or ⌘Enter | Ctrl+Shift+Enter |
 | `font_size_up` / `font_size_down` | ⌘= / ⌘- | Ctrl+= / Ctrl+- |
 | `font_size_reset` | ⌘0 | Ctrl+0 |
 
