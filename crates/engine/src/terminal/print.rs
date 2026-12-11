@@ -312,7 +312,7 @@ impl Terminal {
         let mut i = 0;
         while let Some((cp, n)) = decode_utf8(&bytes[i..]) {
             if fast {
-                let used = self.print_segment(&bytes[i..]);
+                let used = self.print_segment(&bytes[i..], cp);
                 if used > 0 {
                     i += used;
                     continue;
@@ -327,15 +327,15 @@ impl Terminal {
     /// Decodes and writes characters from the start of `bytes` onto the cursor
     /// row in one pass, joining clusters as it goes, until a character needs
     /// `print`: it does not fit, needs a width change, or a cluster it ends is
-    /// not interned yet. Returns the bytes consumed.
-    fn print_segment(&mut self, bytes: &[u8]) -> usize {
-        let Some((first, _)) = decode_utf8(bytes) else {
-            return 0;
-        };
+    /// not interned yet. `first` is the character at the start of `bytes`,
+    /// already decoded. Returns the bytes consumed.
+    fn print_segment(&mut self, bytes: &[u8], first: u32) -> usize {
         let props = char_props(first);
-        let c = char::from_u32(first).unwrap_or(char::REPLACEMENT_CHARACTER);
         let joins = (props.needs_cluster_check() || self.cluster.after_joiner())
-            && self.cluster.joins(c, props);
+            && self.cluster.joins(
+                char::from_u32(first).unwrap_or(char::REPLACEMENT_CHARACTER),
+                props,
+            );
         if joins || props.width() == 0 {
             return 0;
         }
