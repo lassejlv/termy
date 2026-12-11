@@ -28,6 +28,8 @@ pub struct Pane {
     /// Points the pane's font is zoomed by from the configured size (the font size actions);
     /// a config change of the size keeps the difference.
     pub zoom: f32,
+    /// Last manual zoom, separate from temporary OSC 50 changes.
+    pub user_zoom: f32,
     /// The cell size in device pixels the program was last told.
     cell_px: (u16, u16),
     /// Where the pane sits in the window, in points, at the last layout.
@@ -85,6 +87,7 @@ impl Pane {
             size: (80, 24),
             metrics: *metrics,
             zoom: 0.0,
+            user_zoom: 0.0,
             rect: [0.0; 4],
             modes: InputModes::default(),
             hover: None,

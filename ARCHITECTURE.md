@@ -679,6 +679,8 @@ New output is announced politely (`Tx::announce`). The app compares completed lo
 
 **Lifetime.** The shell (`shell.program`, else the login shell) starts in `AppSpec::setup` at the initial 80×24 grid; the first layout resizes it to the window. When it exits the window closes, as most terminals do by default. If it can't start, the window shows the error. Headless runs never start a shell.
 
+**Layout restore.** `[general] native_tab_persistence` defaults off. For a plain interactive launch only, `restore` consumes the versioned `restore/layout` file in `platform::Dirs::state` before starting any restored shells. The bounded tree reader assigns new pane IDs and accepts no program, arguments, input or terminal data. Unix asks the OS for the shell's own cwd (`/proc` or macOS `proc_pidinfo`), not an OSC 7 host's path; Windows checks for a local drive. `setup` starts every pending pane through the ordinary configured shell path. The first ready window drains additional layouts once. Rune calls `on_close` before `on_quit` for a window deliberately closed, but `on_quit` first for an app quit: only still-open windows contribute. `on_display_close` commits them together via a private temporary file and rename. No watcher or periodic saver.
+
 ## Packaging
 
 One script per platform builds every release artifact from a checkout; [docs/RELEASING.md](docs/RELEASING.md) has the exact commands. Packages use the `dist` profile (`Cargo.toml`: `release` plus fat LTO, one codegen unit, `strip = true`); `release` keeps thin LTO and 16 codegen units because it builds in half the time.

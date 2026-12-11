@@ -130,6 +130,7 @@ pub fn app(
     cwd: Option<PathBuf>,
     command: Vec<String>,
     notice: Option<Notice>,
+    layout: Option<crate::restore::Window>,
 ) -> App<Term> {
     let scale = rune::displays().first().map_or(1.0, |d| d.scale as f32);
     let metrics = Metrics::measure(&config, scale);
@@ -153,6 +154,9 @@ pub fn app(
         let mut term = Term::new(config, &metrics);
         term.tab_mut().panes[0].cwd = cwd;
         term.tab_mut().panes[0].command = command;
+        if let Some(layout) = layout {
+            layout.apply(&mut term);
+        }
         term.notice = notice;
         term.trace = traced;
         term
@@ -167,10 +171,11 @@ pub fn app(
             crate::trace::first_frame();
             let window = window.clone();
             let watcher = handle.clone();
-            handle.update(move |s: &mut Term, _| {
+            handle.update(move |s: &mut Term, tx| {
                 s.window = Some(window);
                 s.handle = Some(watcher.clone());
                 s.watch = crate::reload::watch(watcher);
+                crate::restore::open_others(&s.config, tx);
             });
         })
 }
@@ -583,11 +588,20 @@ impl Term {
 
 fn setup(s: &mut Term, waker: Waker) {
     s.waker = Some(waker);
-    let id = s.tab().focus;
-    if !matches!(s.pane().backend, Backend::Pending) {
-        return;
+    let active = s.active;
+    for i in 0..s.tabs.len() {
+        s.active = i;
+        for j in 0..s.tabs[i].panes.len() {
+            let pane = &s.tabs[i].panes[j];
+            if matches!(pane.backend, Backend::Pending) {
+                s.start(pane.id);
+            }
+        }
     }
-    s.start(id);
+    s.active = active;
+    if s.tabs.len() > 1 {
+        s.fit_history();
+    }
 }
 
 fn poll(s: &mut Term, now: f64, tx: &mut Tx) -> bool {

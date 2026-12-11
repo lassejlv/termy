@@ -39,6 +39,7 @@ mod platform;
 mod platform_scenes;
 mod reload;
 mod rename;
+mod restore;
 mod scenes;
 mod screen;
 mod scrollbar;
@@ -102,10 +103,13 @@ fn main() {
         since: 0.0,
         alert,
     });
-    let app = app::app(config, launch.dir, launch.command, notice);
+    let layout = restore::begin(&config, headless, rune::extra_args());
+    let app = app::app(config, launch.dir, launch.command, notice, layout);
     if headless {
         app.run();
     } else {
-        platform::launch::first(app).run();
+        platform::launch::first(app)
+            .on_display_close(restore::finish)
+            .run();
     }
 }

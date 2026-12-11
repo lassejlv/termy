@@ -206,9 +206,13 @@ pub fn open_window(
     cwd: Option<PathBuf>,
     command: Vec<String>,
 ) -> rune::AppHandle<Term> {
+    open_app(app::app(config, cwd, command, None, None))
+}
+
+pub fn open_app(app: rune::App<Term>) -> rune::AppHandle<Term> {
     static NEXT: AtomicU32 = AtomicU32::new(2);
     let key = format!("termy-{}", NEXT.fetch_add(1, Ordering::Relaxed));
-    let app = window(app::app(config, cwd, command, None), &key);
+    let app = window(app, &key);
     let handle = app.handle();
     rune::open_window(WindowSpec::from_app(key, app));
     handle
@@ -241,13 +245,17 @@ pub fn window(app: rune::App<Term>, key: &str) -> rune::App<Term> {
             false
         })
         .on_close(|s: &mut Term, tx: &mut Tx| {
+            s.closed = true;
             super::placement::flush();
             if let Some(key) = tx.window_key() {
                 super::placement::release(key);
             }
             s.extras.closed();
         })
-        .on_quit(|_: &mut Term, _: &mut Tx| super::placement::flush())
+        .on_quit(|s: &mut Term, _: &mut Tx| {
+            super::placement::flush();
+            crate::restore::capture(s);
+        })
 }
 
 /// The hooks of the instance's first window, which hears every later launch, link and opened

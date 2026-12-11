@@ -12,7 +12,7 @@ use crate::metrics::Metrics;
 use crate::screen::Screen;
 
 /// Font sizes the font size actions stay within, in points.
-const FONT_SIZES: std::ops::RangeInclusive<f32> = 4.0..=200.0;
+pub(crate) const FONT_SIZES: std::ops::RangeInclusive<f32> = 4.0..=200.0;
 
 impl Term {
     pub fn run(&mut self, action: Action, tx: &mut Tx) {
@@ -190,6 +190,7 @@ impl Term {
     /// or loses columns and rows and its terminal reflows. Other panes keep theirs.
     pub fn set_font_size(&mut self, size: f32, tx: &Tx) {
         let size = size.clamp(*FONT_SIZES.start(), *FONT_SIZES.end());
+        self.pane_mut().user_zoom = size - self.config.font.size;
         if size == self.font_size() {
             return;
         }
