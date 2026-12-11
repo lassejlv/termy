@@ -299,7 +299,11 @@ impl Term {
         opts.pty.cwd = pane.cwd.clone();
         opts.terminal.palette = self.theme().terminal_palette();
         match Session::spawn(opts, move || waker()) {
-            Ok(session) => self.pane_mut().backend = Backend::Live(session),
+            Ok(session) => {
+                let scheme = self.color_scheme();
+                session.with_terminal(|t| t.set_color_scheme(scheme));
+                self.pane_mut().backend = Backend::Live(session);
+            }
             Err(err) => {
                 eprintln!("termy: could not start the shell: {err}");
                 let msg = format!("\x1b[31mtermy: could not start the shell: {err}\x1b[0m\r\n");

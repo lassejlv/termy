@@ -164,7 +164,12 @@ fn pane_view(s: &Term, p: &Pane, focused: bool, many: bool, alpha: f32) -> El {
         } else {
             Cursor::Text
         })
-        .pointer_buttons([PointerButton::Middle, PointerButton::Secondary])
+        .pointer_buttons([
+            PointerButton::Middle,
+            PointerButton::Secondary,
+            PointerButton::Back,
+            PointerButton::Forward,
+        ])
         .on_drag(move |s: &mut Term, d: &mut Drag, tx: &mut Tx| {
             s.on_pane(id, |s| mouse::on_drag(s, d, tx));
         })

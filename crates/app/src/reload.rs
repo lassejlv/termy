@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use rune::{AppHandle, Tx};
 use termy_engine::config::{self, Watch};
-use termy_engine::{Config, ConfigError};
+use termy_engine::{ColorScheme, Config, ConfigError};
 
 use crate::app::Term;
 use crate::screen::Screen;
@@ -127,13 +127,26 @@ impl Term {
         }
     }
 
-    /// Gives every terminal the theme's colors.
+    /// Gives every terminal the theme's colors, and tells programs that asked (mode 2031)
+    /// whether it is dark or light.
     pub fn apply_theme(&mut self) {
         let palette = self.theme().terminal_palette();
+        let scheme = self.color_scheme();
         for pane in self.tabs.iter_mut().flat_map(|t| &mut t.panes) {
-            pane.backend
-                .with_terminal(|t| t.set_palette(palette.clone()));
+            pane.backend.with_terminal(|t| {
+                t.set_palette(palette.clone());
+                t.set_color_scheme(scheme);
+            });
             pane.screen = Screen::default();
+        }
+    }
+
+    /// Whether the theme in use is dark or light.
+    pub fn color_scheme(&self) -> ColorScheme {
+        if crate::backdrop::dark(self.theme()) {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
         }
     }
 

@@ -288,7 +288,7 @@ fn closing_a_running_program_asks_first() {
     let config = Config::default();
     let pty = PtyOptions {
         program: Some("/bin/sh".to_owned()),
-        args: vec!["-c".to_owned(), "set -m; sleep 5".to_owned()],
+        args: vec!["-c".to_owned(), "set -m; cat".to_owned()],
         env: Vec::new(),
         cwd: None,
         cols: 80,
@@ -298,16 +298,25 @@ fn closing_a_running_program_asks_first() {
         pty,
         terminal: config.terminal_options(80, 24),
     };
-    rt.state.pane_mut().backend = Backend::Live(Session::spawn(opts, || {}).expect("spawn sh"));
-    let mut running = None;
-    for _ in 0..100 {
-        running = rt.state.pane().running();
-        if running.is_some() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+    let (woke, wakes) = std::sync::mpsc::channel();
+    let session = Session::spawn(opts, move || {
+        let _ = woke.send(());
+    })
+    .expect("spawn sh");
+    // The line comes back twice, the tty's echo and then cat's copy, once cat (its own job,
+    // so the foreground process group) has read it.
+    session.write(b"go\n");
+    rt.state.pane_mut().backend = Backend::Live(session);
+    let echoed = |rt: &mut Runtime<Term>| {
+        let text = rt.state.pane_mut().backend.with_terminal(|t| t.text());
+        text.is_some_and(|text| text.matches("go").count() >= 2)
+    };
+    while !echoed(&mut rt) {
+        wakes
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("cat answers");
     }
-    assert_eq!(running.as_deref(), Some("sleep"));
+    assert_eq!(rt.state.pane().running().as_deref(), Some("cat"));
     press(&mut rt, Key::Command('w'), ctrl_shift());
     assert!(rt.state.confirm.is_some(), "a close to confirm");
     press(&mut rt, Key::Escape, Mods::default());

@@ -82,7 +82,7 @@ pub fn scheme(config: &Config) -> ColorScheme {
 }
 
 /// The theme's background is dark (relative luminance under a half).
-fn dark(theme: &Theme) -> bool {
+pub fn dark(theme: &Theme) -> bool {
     let Rgb { r, g, b } = theme.background;
     0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b) < 127.5
 }

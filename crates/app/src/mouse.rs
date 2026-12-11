@@ -1,21 +1,19 @@
 //! The pointer over the terminal: selection with the mouse (click-drag, double-click words,
 //! triple-click lines, scrolling history while dragged past an edge), middle-click paste of the
 //! primary selection, OSC 8 links (underlined under the pointer, opened by Ctrl/⌘+click), mouse
-//! reports when the application asks for them (Shift forces selection), and the wheel.
+//! reports when the application asks for them (cell or pixel positions; Shift forces selection
+//! unless the application asked for it too), copy on select, and the wheel (both directions).
 
 use std::time::Duration;
 
 use rune::{Drag, Mods as RuneMods, Phase, PointerButton, PointerEvent, Tx, WheelEvent};
 use termy_engine::{
-    CellFlags, Hyperlink, Key, KeyEvent, LineSize, Mods, MouseAction, MouseButton, MouseEvent,
-    MouseMode, SelectionMode, encode_key, encode_mouse,
+    CellFlags, Hyperlink, LineSize, Mods, MouseAction, MouseButton, MouseEvent, MouseMode,
+    MouseTracker, SelectionMode, encode_scroll,
 };
 
 use crate::app::{Term, View, on_paste};
-
-/// Lines one notch of a mouse wheel scrolls through history or sends as arrow keys; an
-/// application reading the mouse gets one wheel report per notch instead, as from xterm.
-const NOTCH_LINES: f32 = 3.0;
+use crate::reload::Notice;
 /// How often a selection dragged past the top or bottom scrolls, and its most lines a step.
 const AUTOSCROLL_EVERY: Duration = Duration::from_millis(50);
 const AUTOSCROLL_MAX: f32 = 8.0;
@@ -26,10 +24,11 @@ const OPENABLE: [&str; 5] = ["http://", "https://", "mailto:", "ftp://", "file:/
 pub struct Pointer {
     /// The button whose press the application was sent.
     reported: Option<MouseButton>,
-    /// The cell the last report was for.
-    last: Option<(u16, u16)>,
-    /// Wheel travel short of a whole line, in lines.
+    /// Drops motion reports that stay in the cell (or pixel) last reported.
+    tracker: MouseTracker,
+    /// Wheel travel short of a whole line or column, in lines and columns.
     wheel: f32,
+    wheel_x: f32,
     /// The cell under the pointer while no button is held.
     hovered: Option<(u16, u16)>,
 }
@@ -104,28 +103,39 @@ impl Term {
         }
     }
 
-    /// Sends a mouse report if the application asked for this kind; false otherwise.
+    /// Sends a mouse report for the point `(x, y)` if the application asked for this kind;
+    /// false otherwise. Motion within the cell (or pixel, under 1016) last reported is dropped.
     fn report(
         &mut self,
         action: MouseAction,
         button: Option<MouseButton>,
-        (col, row): (u16, u16),
+        (x, y): (f32, f32),
         mods: Mods,
     ) -> bool {
         if self.pane().modes.mouse == MouseMode::None {
             return false;
         }
+        let (col, row) = self.cell_at(x, y);
+        let px = |v: f32, pad: f32| ((v - pad) * self.scale).floor() as i32;
         let ev = MouseEvent {
             action,
             button,
             col,
             row,
             mods,
-            pixel: None,
+            pixel: Some((px(x, self.metrics.pad[0]), px(y, self.metrics.pad[1]))),
         };
+        let mut tracker = self.pane().pointer.tracker;
         let mut sent = false;
-        self.send_with(|modes, out| sent = encode_mouse(&ev, modes, out));
+        self.send_with(|modes, out| sent = tracker.encode(&ev, modes, out));
+        self.pane_mut().pointer.tracker = tracker;
         sent
+    }
+
+    /// Shift selects instead of reporting, unless the application asked for Shift+mouse
+    /// (XTSHIFTESCAPE).
+    fn shift_selects(&self, shift: bool) -> bool {
+        shift && !self.pane().modes.mouse_shift
     }
 }
 
@@ -135,8 +145,11 @@ pub fn on_drag(s: &mut Term, d: &mut Drag, tx: &mut Tx) {
         PointerButton::Primary => MouseButton::Left,
         PointerButton::Middle => MouseButton::Middle,
         PointerButton::Secondary => MouseButton::Right,
+        PointerButton::Back => MouseButton::Back,
+        PointerButton::Forward => MouseButton::Forward,
         _ => return,
     };
+    let at = (d.x, d.y);
     let cell = s.cell_at(d.x, d.y);
     let held = d.press_mods();
     let m = mods(held);
@@ -153,10 +166,8 @@ pub fn on_drag(s: &mut Term, d: &mut Drag, tx: &mut Tx) {
                 open(&link, tx);
                 return;
             }
-            if !held.shift && s.report(MouseAction::Press, Some(button), cell, m) {
-                let pointer = &mut s.pane_mut().pointer;
-                pointer.reported = Some(button);
-                pointer.last = Some(cell);
+            if !s.shift_selects(held.shift) && s.report(MouseAction::Press, Some(button), at, m) {
+                s.pane_mut().pointer.reported = Some(button);
                 return;
             }
             match button {
@@ -181,10 +192,7 @@ pub fn on_drag(s: &mut Term, d: &mut Drag, tx: &mut Tx) {
         }
         Phase::Move => {
             if let Some(b) = s.pane().pointer.reported {
-                if s.pane().pointer.last != Some(cell) {
-                    s.pane_mut().pointer.last = Some(cell);
-                    s.report(MouseAction::Motion, Some(b), cell, m);
-                }
+                s.report(MouseAction::Motion, Some(b), at, m);
                 tx.live_only();
                 return;
             }
@@ -202,13 +210,23 @@ pub fn on_drag(s: &mut Term, d: &mut Drag, tx: &mut Tx) {
         }
         Phase::Up => {
             if let Some(b) = s.pane_mut().pointer.reported.take() {
-                s.report(MouseAction::Release, Some(b), cell, m);
+                s.report(MouseAction::Release, Some(b), at, m);
                 tx.live_only();
                 return;
             }
             if button == MouseButton::Left && s.selection().is_some_and(|sel| sel.range().is_some())
             {
                 let text = s.selected_text();
+                if s.config.selection.copy_on_select {
+                    tx.copy(text.clone());
+                    if s.config.selection.copy_on_select_toast {
+                        s.notice = Some(Notice {
+                            text: "Copied".to_owned(),
+                            since: tx.clock(),
+                            alert: false,
+                        });
+                    }
+                }
                 tx.offer_primary_selection(move |_: &Term| text.clone());
             }
         }
@@ -218,15 +236,19 @@ pub fn on_drag(s: &mut Term, d: &mut Drag, tx: &mut Tx) {
 /// Pointer motion with no button held: the link under it, and reports in any-event mode
 /// (1003). Only a change of hovered link redraws anything.
 pub fn on_move(s: &mut Term, p: PointerEvent, tx: &mut Tx) {
+    if p.pressing {
+        tx.live_only();
+        return;
+    }
+    if s.pane().modes.mouse == MouseMode::AnyEvent {
+        s.report(MouseAction::Motion, None, (p.x, p.y), mods(tx.mods()));
+    }
     let cell = s.cell_at(p.x, p.y);
-    if p.pressing || s.pane().pointer.hovered == Some(cell) {
+    if s.pane().pointer.hovered == Some(cell) {
         tx.live_only();
         return;
     }
     s.pane_mut().pointer.hovered = Some(cell);
-    if s.pane().modes.mouse == MouseMode::AnyEvent {
-        s.report(MouseAction::Motion, None, cell, mods(tx.mods()));
-    }
     let link = s.link_at(cell);
     if link == s.pane().hover {
         tx.live_only();
@@ -265,46 +287,59 @@ fn open(link: &Hyperlink, tx: &mut Tx) {
     }
 }
 
-/// The wheel: reports to an application that asked for the mouse (Shift scrolls instead),
-/// arrow keys on the alternate screen (as xterm's alternate scroll), history otherwise. A
-/// trackpad moves one line, or one report, per cell of travel.
+/// The wheel: reports to an application that asked for the mouse (Shift scrolls instead,
+/// unless it asked for Shift too), cursor keys on the alternate screen under alternate scroll
+/// (1007), history otherwise. A notch moves `[mouse] scroll_multiplier` lines, or one report; a
+/// trackpad one line, or one report, per cell of travel. Sideways travel is reported only.
 pub fn on_wheel(s: &mut Term, ev: WheelEvent, tx: &mut Tx) -> bool {
     tx.instant();
     let modes = s.pane().modes;
-    let reporting = modes.mouse != MouseMode::None && !ev.mods.shift;
+    let reporting = modes.mouse != MouseMode::None && !s.shift_selects(ev.mods.shift);
     let lines = match ev.ticks {
         Some(ticks) if reporting => ticks,
-        Some(ticks) => ticks * NOTCH_LINES,
+        Some(ticks) => ticks * s.config.mouse.scroll_multiplier,
         None => ev.unrouted_dy.unwrap_or(ev.dy) / s.metrics.cell_h,
     };
+    let columns = if reporting {
+        ev.dx / s.metrics.cell_w
+    } else {
+        0.0
+    };
     let pointer = &mut s.pane_mut().pointer;
-    pointer.wheel += lines;
-    let n = pointer.wheel.trunc();
-    pointer.wheel -= n;
-    let n = n as isize;
-    if n == 0 {
+    let [n, sideways] =
+        [(&mut pointer.wheel, lines), (&mut pointer.wheel_x, columns)].map(|(travel, by)| {
+            *travel += by;
+            let whole = travel.trunc();
+            *travel -= whole;
+            whole as isize
+        });
+    if n == 0 && sideways == 0 {
         tx.live_only();
         return true;
     }
-    let cell = s.cell_at(ev.x, ev.y);
+    let at = (ev.x, ev.y);
     let m = mods(ev.mods);
     if reporting {
-        let button = if n > 0 {
+        let up = if n > 0 {
             MouseButton::WheelUp
         } else {
             MouseButton::WheelDown
         };
-        for _ in 0..n.unsigned_abs() {
-            s.report(MouseAction::Press, Some(button), cell, m);
-        }
-    } else if modes.alt_screen {
-        let key = KeyEvent::new(if n > 0 { Key::Up } else { Key::Down }, Mods::NONE);
-        s.send_with(|modes, out| {
-            for _ in 0..n.unsigned_abs() {
-                encode_key(&key, modes, out);
+        let left = if sideways > 0 {
+            MouseButton::WheelLeft
+        } else {
+            MouseButton::WheelRight
+        };
+        for (button, times) in [(up, n), (left, sideways)] {
+            for _ in 0..times.unsigned_abs() {
+                s.report(MouseAction::Press, Some(button), at, m);
             }
-        });
-    } else {
+        }
+        return true;
+    }
+    let mut keys = false;
+    s.send_with(|modes, out| keys = encode_scroll(n as i32, modes, out));
+    if !keys {
         s.refresh(View::By(n), false);
     }
     true

@@ -357,3 +357,14 @@ fn a_program_resize_moves_the_window_when_it_fits_and_is_undone_when_not() {
     rt.frame(FRAME);
     assert_eq!(with_terminal(&mut rt, |t| (t.cols(), t.rows())), (50, 12));
 }
+
+#[test]
+fn programs_hear_when_the_theme_turns_light() {
+    let mut rt = runtime("\x1b[?2031h");
+    let (config, _) =
+        Config::from_toml_str("[theme]\nname = \"catppuccin-latte\"\n").expect("a config");
+    rt.update(move |s, tx| s.apply_config(config, tx.scale()));
+    rt.frame(FRAME);
+    let sent = sent(&mut rt);
+    assert!(sent.ends_with(b"\x1b[?997;2n"), "{sent:?}");
+}
