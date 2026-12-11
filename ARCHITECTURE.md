@@ -190,7 +190,7 @@ pub fn encode_focus(focused: bool, modes: &InputModes, out: &mut Vec<u8>);
 
 `Key` is platform-neutral: `Char(c)` (the key's unshifted character on the active layout), Enter, Tab, Backspace, Escape, arrows, Home/End/PageUp/PageDown, Insert/Delete, `F(1..=35)`, `Keypad(Keypad)`, lock keys, PrintScreen, Pause, Menu, `Modifier(ModifierKey)`. `text` is what the key typed with the current layout and modifiers; macOS Option-as-Alt is the app's call (clear ALT and pass the composed text, or keep ALT).
 
-Legacy encoding follows the kitty spec's legacy section and xterm-256color terminfo (F13–F24 = shifted F1–F12); combinations with no legacy form (ctrl+shift+letter, super+key) use `CSI code ; mods u`. With any kitty flag set, unmodified Enter/Tab/Backspace and plain text keep their legacy bytes unless REPORT_ALL_KEYS is set, cursor keys always use the CSI form, and lock modifiers are reported only with REPORT_ALL_KEYS. Paste converts `\n`/`\r\n` to `\r` and removes bracket markers from bracketed pastes.
+Legacy encoding follows the kitty spec's legacy section and xterm-256color terminfo (F13–F24 = shifted F1–F12); combinations with no legacy form (ctrl+shift+letter, super+key) use `CSI code ; mods u`. With Ctrl, a non-ASCII key whose `base_layout_key` is a legacy key encodes as that key, so Ctrl+С on a Russian layout sends ^C. With any kitty flag set, unmodified Enter/Tab/Backspace and plain text keep their legacy bytes unless REPORT_ALL_KEYS is set, cursor keys always use the CSI form, and lock modifiers are reported only with REPORT_ALL_KEYS. Paste converts `\n`/`\r\n` to `\r` and removes bracket markers from bracketed pastes.
 
 ### pty
 

@@ -135,6 +135,32 @@ fn legacy_non_ascii_keys() {
     assert_eq!(key(ch('ø', S, "Ø"), &legacy), "Ø");
     assert_eq!(key(ch('ø', A, "ø"), &legacy), "\x1bø");
     assert_eq!(key(ch('ø', C, ""), &legacy), "\x1b[248;5u");
+    let us = |c: char, mods: Mods, base: char| KeyEvent {
+        base_layout_key: Some(base),
+        ..ch(c, mods, "")
+    };
+    assert_eq!(
+        key(us('с', C, 'c'), &legacy),
+        "\x03",
+        "ctrl+С on a Russian layout"
+    );
+    assert_eq!(key(us('с', C | A, 'c'), &legacy), "\x1b\x03");
+    assert_eq!(key(us('с', C | S, 'c'), &legacy), "\x1b[99;6u");
+    assert_eq!(
+        key(us('é', C, '2'), &legacy),
+        "\0",
+        "ctrl+2 on a French layout"
+    );
+    assert_eq!(
+        key(us('ø', A, 'o'), &legacy),
+        "\x1bø",
+        "alt keeps the layout's text"
+    );
+    assert_eq!(
+        key(us('с', C, 'c'), &kitty(KittyFlags::DISAMBIGUATE)),
+        "\x1b[1089;5u",
+        "the kitty protocol reports the layout's key"
+    );
 }
 
 #[test]

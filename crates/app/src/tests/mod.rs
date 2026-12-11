@@ -747,6 +747,7 @@ fn feed_only(rt: &mut Runtime<Term>, bytes: &str) {
     }
 }
 
+mod input;
 mod live;
 mod search;
 mod selection;

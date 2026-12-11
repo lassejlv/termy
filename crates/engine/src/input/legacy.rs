@@ -105,10 +105,17 @@ fn alt_prefixed(alt: bool, bytes: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(bytes);
 }
 
+/// A character key. With Ctrl, a key of a non-Latin layout is the key at its place on a US
+/// layout (`base_layout_key`), so Ctrl+С on a Russian layout is Ctrl+C, as xterm-like terminals
+/// send it.
 fn encode_char(ev: &KeyEvent<'_>, c: char, mods: Mods, out: &mut Vec<u8>) {
     let alt = mods.contains(Mods::ALT);
     let ctrl = mods.contains(Mods::CTRL);
     let shift = mods.contains(Mods::SHIFT);
+    let c = match ev.base_layout_key {
+        Some(base) if ctrl && !c.is_ascii() && is_legacy_text_key(base) => base,
+        _ => c,
+    };
     if c == ' ' && !mods.contains(Mods::SUPER) {
         return alt_prefixed(alt, if ctrl { b"\0" } else { b" " }, out);
     }
