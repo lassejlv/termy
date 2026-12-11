@@ -11,6 +11,7 @@ use rune::{Color, GridRow, Span, TextStyle};
 use termy_engine::{Attrs, Cell, CellFlags, Color as Ink, Rgb, Terminal, Underline};
 
 use super::Look;
+use super::bidi::{self, Visual};
 use crate::metrics::Metrics;
 use crate::{boxdraw, colors};
 
@@ -123,6 +124,8 @@ pub(super) struct Builder {
     /// Pinned text by its width in cells less one, then by the font size that fits its ink in
     /// those cells (a symbol from a fallback font can be wider than the cells it covers).
     sizes: Vec<HashMap<Box<str>, f32>>,
+    /// The display order of the row being built.
+    pub(super) visual: Visual,
 }
 
 impl Builder {
@@ -157,8 +160,11 @@ impl Builder {
         let link = look.link_columns(t.viewport_line(y), cols);
         let mut style = None;
         let mut pen = Pen::of(t, termy_engine::StyleId::DEFAULT);
-        let mut x = 0;
-        while x < cols {
+        // `vx` is the column drawn at, `x` the cell drawn there: the same but in right-to-left
+        // rows.
+        let mut vx = 0;
+        while vx < cols {
+            let x = self.visual.logical(vx);
             let cell = cells.get(usize::from(x)).copied().unwrap_or(Cell::BLANK);
             let flags = cell.flags();
             if style != Some(cell.style()) {
@@ -166,7 +172,7 @@ impl Builder {
                 pen = Pen::of(t, cell.style());
             }
             if flags.contains(CellFlags::WIDE_SPACER) {
-                x += 1;
+                vx += 1;
                 continue;
             }
             let width = if flags.contains(CellFlags::WIDE) {
@@ -174,7 +180,7 @@ impl Builder {
             } else {
                 1
             }
-            .min(cols - x);
+            .min(cols - vx);
             let sel = selected.is_some_and(|(a, b)| x < b && x + width > a);
             let hit = hits.iter().find(|&&(a, b, _)| x <= b && x + width > a);
             let pen = match (hit, &look.search, look.selection_fg) {
@@ -193,8 +199,8 @@ impl Builder {
             };
             if bg != window_bg {
                 match self.fills.last_mut() {
-                    Some(last) if last.1 == x && last.2 == bg => last.1 = x + width,
-                    _ => self.fills.push((x, x + width, bg)),
+                    Some(last) if last.1 == vx && last.2 == bg => last.1 = vx + width,
+                    _ => self.fills.push((vx, vx + width, bg)),
                 }
             }
             let hovered = flags.contains(CellFlags::HYPERLINK)
@@ -202,7 +208,7 @@ impl Builder {
                     .hover
                     .is_some_and(|link| t.hyperlink(&cell) == Some(link))
                 || link.is_some_and(|(a, b)| a <= x && x <= b);
-            self.decorate(x, width, &pen, hovered);
+            self.decorate(vx, width, &pen, hovered);
             // Kitty's Unicode placeholders (U+10EEEE) show their image, never a glyph.
             let placeholder = cell.char() == Some(PLACEHOLDER)
                 || t.grapheme(&cell)
@@ -214,7 +220,7 @@ impl Builder {
             match t.grapheme(&cell) {
                 Some(cluster) => {
                     if visible {
-                        self.pin(x, width, cluster, &pen, false);
+                        self.pin(vx, width, cluster, &pen, false);
                     }
                     self.spaces(width);
                 }
@@ -225,14 +231,15 @@ impl Builder {
                                 || (!drawn(c, cells, x)
                                     && !shapes_across(c)
                                     && !is_pua(c)
+                                    && !(self.visual.is_on() && bidi::is_rtl(c))
                                     && self.fits(c, look.metrics))) =>
                     {
                         let start = self.text.len();
-                        self.text.push(c);
+                        self.text.push(self.visual.glyph(c, x));
                         self.extend_run(start, &pen);
                     }
                     Some(c) if width == 1 && drawn(c, cells, x) => {
-                        self.boxes.push((x, c, pen.ink()));
+                        self.boxes.push((vx, self.visual.glyph(c, x), pen.ink()));
                         self.spaces(1);
                     }
                     Some(c) => {
@@ -249,13 +256,14 @@ impl Builder {
                             width
                         };
                         let mut buf = [0; 4];
-                        self.pin(x, span, c.encode_utf8(&mut buf), &pen, is_pua(c));
+                        let c = self.visual.glyph(c, x);
+                        self.pin(vx, span, c.encode_utf8(&mut buf), &pen, is_pua(c));
                         self.spaces(width);
                     }
                     None => self.spaces(width),
                 },
             }
-            x += width;
+            vx += width;
         }
         self.close_run();
         self.fit_pins(look.metrics);
@@ -278,6 +286,23 @@ impl Builder {
             pen.attrs.contains(Attrs::ITALIC),
             pen.ink(),
         );
+        // In a reordered row a right-to-left word arrives last letter first: each joining letter
+        // goes before the pinned letters to its right, so the word is pinned in logical order.
+        if self.visual.is_on()
+            && text.chars().next().is_some_and(bidi::joins)
+            && let Some(last) = self.pins.last_mut()
+            && last.col + last.width == col
+            && (last.bold, last.italic, last.color) == (bold, italic, color)
+            && self.pin_text[last.text.clone()]
+                .chars()
+                .next()
+                .is_some_and(bidi::joins)
+        {
+            self.pin_text.insert_str(last.text.start, text);
+            last.text.end = self.pin_text.len();
+            last.width += width;
+            return;
+        }
         // A letter of a script that shapes across cells joins the pinned letters before it, so a
         // word shapes as one run over all its cells.
         if text.chars().next().is_some_and(shapes_across)
@@ -306,6 +331,14 @@ impl Builder {
             color,
             size: 0.0,
         });
+    }
+
+    /// The shared line and the pins (column, width, text), for tests.
+    #[cfg(test)]
+    pub(super) fn contents(&self) -> (&str, Vec<(u16, u16, &str)>) {
+        let pins = self.pins.iter();
+        let pins = pins.map(|p| (p.col, p.width, &self.pin_text[p.text.clone()]));
+        (self.text.as_str(), pins.collect())
     }
 
     /// Gives each pin the font size that fits its ink in its cells. The ink, not the advance,
@@ -439,7 +472,7 @@ impl Builder {
     /// The row the buffers hold, as Rune draws it.
     pub(super) fn grid_row(&self, m: &Metrics, wrapped: bool, cell_alpha: f32) -> GridRow {
         let mut row = GridRow::new(self.text.as_str(), self.spans.clone(), m.line_style())
-            .byte_order(true)
+            .byte_order(!self.visual.is_on())
             .wraps(wrapped);
         for &(start, end, bg) in &self.fills {
             row = row.fill(start, end, colors::color(bg).alpha(cell_alpha));

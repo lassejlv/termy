@@ -18,6 +18,8 @@ pub struct Caret {
     /// The glyph's colour on a filled block: the cell's background.
     pub text_color: Rgb,
     pub glyph: Option<Glyph>,
+    /// The cell reads right to left: an I-beam goes on its right side.
+    pub rtl: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -68,6 +70,7 @@ pub fn caret(t: &Terminal) -> Option<Caret> {
         blinking: c.blinking,
         color: pal.cursor.unwrap_or(fg),
         text_color: pal.cursor_text.unwrap_or(bg),
+        rtl: false,
         glyph: text
             .filter(|_| !attrs.contains(Attrs::INVISIBLE))
             .map(|text| Glyph {

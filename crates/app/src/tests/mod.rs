@@ -292,6 +292,7 @@ fn the_working_directory_follows_osc_7() {
     );
 }
 
+mod bidi;
 mod clipboard;
 mod input;
 mod links;

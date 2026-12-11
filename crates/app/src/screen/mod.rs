@@ -3,6 +3,7 @@
 //! up after output scrolled, the same history line after the view scrolled) reuses it, so Rune
 //! keeps its shaped text and drawn instances.
 
+mod bidi;
 mod row;
 
 use std::rc::Rc;
@@ -126,7 +127,7 @@ impl Screen {
     /// Brings the rows up to date with `t`: damaged rows (all of them with `full`) are read
     /// again and rebuilt unless their content matches a row already built. Leaves the damage for
     /// the caller to clear.
-    pub fn sync(&mut self, t: &Terminal, look: &Look<'_>, full: bool) -> Synced {
+    pub fn sync(&mut self, t: &mut Terminal, look: &Look<'_>, full: bool) -> Synced {
         let (cols, rows) = (t.cols(), t.rows());
         let pal = t.palette();
         let reverse = t.reverse_video();
@@ -165,6 +166,11 @@ impl Screen {
             let line = top + u64::from(y);
             let selected = look.selection.and_then(|s| s.columns(line, cols));
             let (content, blinks) = fingerprint(t, y, look);
+            // A reordered row's look also depends on the rest of its paragraph.
+            let content = match self.builder.visual.read(t, y) {
+                Some(order) => mix(content, order),
+                None => content,
+            };
             let mut key = mix(
                 content,
                 selected.map_or(u64::MAX, |(a, b)| u64::from(a) << 16 | u64::from(b)),
@@ -254,7 +260,7 @@ impl Screen {
         self.selection = look.selection.copied();
         self.window_bg = window_bg;
         self.reverse = reverse;
-        let caret = caret(t);
+        let caret = caret(t).map(|c| bidi::place(t, c));
         if caret != self.caret {
             self.caret = caret;
             out.changed = true;

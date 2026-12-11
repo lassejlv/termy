@@ -51,15 +51,19 @@ fn mods(m: RuneMods) -> Mods {
 
 impl Term {
     /// The cell under a point; on a double-width or double-height row, the cell drawn there
-    /// (every cell of such a row is two columns wide).
+    /// (every cell of such a row is two columns wide); in a row shown right to left, the logical
+    /// cell drawn there.
     fn cell_at(&mut self, x: f32, y: f32) -> (u16, u16) {
         let (cols, rows) = self.pane().size;
         let (col, row) = self.pane().metrics.cell_at(x, y, cols, rows);
-        let double = self.pane_mut().backend.with_terminal(|t| {
-            t.try_viewport_row(row)
-                .is_some_and(|r| r.line_size() != LineSize::Single)
+        let mapped = self.pane_mut().backend.with_terminal(|t| {
+            let double = t
+                .try_viewport_row(row)
+                .is_some_and(|r| r.line_size() != LineSize::Single);
+            let col = if double { col / 2 } else { col };
+            t.visual_row(row).map_or(col, |v| v.logical(col))
         });
-        (if double == Some(true) { col / 2 } else { col }, row)
+        (mapped.unwrap_or(col), row)
     }
 
     /// The OSC 8 link of viewport cell `(col, row)`.

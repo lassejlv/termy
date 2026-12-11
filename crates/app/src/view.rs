@@ -322,6 +322,10 @@ fn caret(m: &Metrics, c: &Caret, keyboard: bool) -> El {
             block
         }
         (CursorShape::Block, false) => caret.size(w, m.cell_h).border(thin, ink),
+        (CursorShape::Bar, _) if c.rtl => caret
+            .absolute(x + w - thin, y)
+            .size(thin, m.cell_h)
+            .fill(ink),
         (CursorShape::Bar, _) => caret.size(thin, m.cell_h).fill(ink),
         (CursorShape::Underline, _) => caret
             .absolute(x, y + m.cell_h - 2.0 * thin)

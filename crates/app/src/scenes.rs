@@ -21,6 +21,7 @@ pub const SCENES: &[Scene] = &[
     ("sgr", |s| s.show(sgr().as_bytes())),
     ("colors", |s| s.show(colors().as_bytes())),
     ("links", |s| s.show(links().as_bytes())),
+    ("bidi", |s| s.show(bidi().as_bytes())),
     ("line-sizes", |s| s.show(LINE_SIZES.as_bytes())),
     // A recorded byte stream, for comparing renders of real programs: TERMY_REPLAY=FILE, and
     // TERMY_REPLAY_GRID=COLSxROWS for the grid the program drew at (with a `--size` that fits it).
@@ -227,6 +228,33 @@ pub fn vim(insert: bool) -> String {
 }
 
 /// Wide CJK and emoji, combining marks, right-to-left text, box drawing and block elements.
+/// Right-to-left text as `cat` shows it: Hebrew and Arabic in English sentences, numbers and
+/// brackets, a wrapped paragraph, right-to-left and autodetected paragraphs, and the other
+/// joining scripts.
+pub fn bidi() -> String {
+    let mut out = String::from(PROMPT);
+    out.push_str("cat bidi.txt\r\n");
+    for line in [
+        "Hebrew:   the word שלום means peace, עולם is world.",
+        "Arabic:   مرحبا بالعالم means hello world (joined letters).",
+        "Numbers:  פרק 12 עמוד 345 / الصفحة ١٢٣ من ٤٥٦",
+        "Brackets: [עברית (מוטה) כאן] and «النص (العربي)»",
+        "Mixed:    car is AUTO in hebrew: מכונית is מכונית.",
+        "Syriac:   ܫܠܡܐ ܥܠܡܐ   Thaana: ދިވެހި   N'Ko: ߒߞߏ ߞߊ߲",
+        "Wrapped:  זוהי שורה ארוכה בעברית שנמשכת אל מעבר לרוחב המסוף ונעטפת לשורה הבאה בלי שבירה.",
+    ] {
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    // A right-to-left paragraph (SCP 2), then autodetection (DECSET 2501) back on the default.
+    out.push_str("\x1b[2 kשלום, world! זו פסקה מימין לשמאל.\r\n\x1b[0 k");
+    out.push_str(
+        "\x1b[?2501hمرحبا: autodetected right to left.\r\nplain English stays left.\r\n\x1b[?2501l",
+    );
+    out.push_str(PROMPT);
+    out
+}
+
 pub fn unicode() -> String {
     let mut out = String::from(PROMPT);
     out.push_str("cat unicode.txt\r\n");
@@ -235,7 +263,7 @@ pub fn unicode() -> String {
         "Emoji:    🦀 Rust  🚀 fast  ✅ done  👍🏽 skin tone  🇩🇰 flag  👨‍👩‍👧 family",
         "Accents:  café naïve e\u{301} a\u{308} Å ñ ø ß  Ελληνικά  Кириллица",
         "Symbols:  → ← ↑ ↓ ⇒ ∀ ∃ ∑ √ ∞ ≠ ≤ ≥ ± × ÷ • … € £ ¥ © ®",
-        "Hebrew:   שלום עולם (left to right, as a terminal lays cells)",
+        "Hebrew:   שלום עולם (laid out right to left)",
     ] {
         out.push_str(line);
         out.push_str("\r\n");
