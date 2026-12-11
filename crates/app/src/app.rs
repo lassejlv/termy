@@ -69,6 +69,8 @@ pub struct Term {
     pub bell: Option<f64>,
     /// A close waiting for the user to confirm it.
     pub confirm: Option<Confirm>,
+    /// The desktop notification (OSC 99) the notice shows.
+    pub shown: Option<crate::notify::Shown>,
     /// The tab under the pointer in the tab bar.
     pub tab_hover: Option<usize>,
     /// The panes' area at the last layout, from its own top left, in points.
@@ -211,6 +213,7 @@ impl Term {
             taken: keys::Taken::default(),
             bell: None,
             confirm: None,
+            shown: None,
             tab_hover: None,
             area: [0.0; 4],
             area_top: 0.0,
@@ -476,6 +479,7 @@ impl Term {
         let alone = self.tabs.len() == 1 && self.tabs[0].panes.len() == 1;
         let mut reads = Vec::new();
         let (mut progress, mut statuses) = (Vec::new(), Vec::new());
+        let mut notes = Vec::new();
         let mut shaped = false;
         for (t, tab) in self.tabs.iter_mut().enumerate() {
             for pane in &mut tab.panes {
@@ -497,6 +501,13 @@ impl Term {
                                 reads.push((id, selection, false))
                             }
                             Event::Progress(p) => progress.push((id, p)),
+                            Event::DesktopNotification(n) => notes.push((id, Note::Show(n))),
+                            Event::CloseNotification { id: note } => {
+                                notes.push((id, Note::Close(note)))
+                            }
+                            Event::NotificationsAliveQuery { id: query } => {
+                                notes.push((id, Note::Alive(query)))
+                            }
                             Event::ProgramStatus => statuses.push(id),
                             Event::PointerShape(shape) => shape_set = Some(shape),
                             Event::ClipboardReadRequest { selection } => {
@@ -556,6 +567,14 @@ impl Term {
         for &(id, p) in &progress {
             self.progress_reported(id, p, now);
         }
+        let noted = !notes.is_empty();
+        for (id, note) in notes {
+            match note {
+                Note::Show(n) => self.desktop_notification(id, *n, now),
+                Note::Close(note) => self.close_notification(id, &note),
+                Note::Alive(query) => self.notifications_alive(id, &query),
+            }
+        }
         statuses.dedup();
         for &id in &statuses {
             self.status_changed(id, now);
@@ -569,6 +588,7 @@ impl Term {
             || !reads.is_empty()
             || !progress.is_empty()
             || !statuses.is_empty()
+            || noted
             || shaped;
         if let Some(text) = notification {
             self.notice = Some(Notice {
@@ -677,6 +697,13 @@ impl Term {
     }
 }
 
+/// A notification request from a pane, read with its other events and acted on after them.
+enum Note {
+    Show(Box<termy_engine::DesktopNotification>),
+    Close(String),
+    Alive(String),
+}
+
 /// Under OSC 133 marks, whether a command runs (output started, not finished); none without
 /// marks.
 fn command_running(t: &Terminal) -> Option<bool> {
@@ -712,6 +739,7 @@ fn poll(s: &mut Term, now: f64, tx: &mut Tx) -> bool {
         | s.bell_done(now)
         | s.notice_done(now, tx)
         | s.progress_done(now, tx);
+    s.notice_closed();
     let ids: Vec<PaneId> = s.tab().visible().map(|p| p.id).collect();
     for id in ids {
         changed |= s.on_pane(id, |s| !s.holding(now, tx) && s.refresh(View::Keep, false));

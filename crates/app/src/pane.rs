@@ -108,7 +108,8 @@ impl Pane {
             let mut look = Look {
                 metrics,
                 selection: selection.as_ref(),
-                selection_bg: theme.selection,
+                selection_bg: t.palette().selection_background.unwrap_or(theme.selection),
+                selection_fg: t.palette().selection_foreground,
                 hover: hover.as_ref(),
                 blink_off,
                 search: search.as_ref().map(|s| Found {

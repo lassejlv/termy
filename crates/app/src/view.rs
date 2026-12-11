@@ -336,7 +336,7 @@ fn composing(s: &Term, p: &Pane, [x, y]: [f32; 2], preedit: &str) -> El {
 
 /// A notice along the bottom of the window over the panes: one line in the theme's colors
 /// with a red edge for a config problem (blue for a notification), cut to the window's width.
-/// It takes no input.
+/// A click activates the desktop notification (OSC 99) it shows.
 fn notice_box(s: &Term, notice: &Notice) -> El {
     let m = &s.metrics;
     let theme = s.theme();
@@ -350,6 +350,10 @@ fn notice_box(s: &Term, notice: &Notice) -> El {
         .child(spacer())
         .child(
             el().key("notice")
+                .on_press(|s: &mut Term, tx: &mut Tx| {
+                    tx.instant();
+                    s.activate_notice(tx);
+                })
                 .w_full()
                 .fill(color(theme.selection))
                 .border(1.0, color(theme.palette[if notice.alert { 1 } else { 4 }]))

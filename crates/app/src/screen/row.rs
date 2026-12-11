@@ -173,12 +173,13 @@ impl Builder {
             .min(cols - x);
             let sel = selected.is_some_and(|(a, b)| x < b && x + width > a);
             let hit = hits.iter().find(|&&(a, b, _)| x <= b && x + width > a);
-            let pen = match (hit, &look.search) {
-                (Some(&(_, _, current)), Some(f)) => Pen {
+            let pen = match (hit, &look.search, look.selection_fg) {
+                (Some(&(_, _, current)), Some(f), _) => Pen {
                     fg: f.fg,
                     bg: if current { f.current_bg } else { f.bg },
                     ..pen
                 },
+                (None, _, Some(fg)) if sel => Pen { fg, ..pen },
                 _ => pen,
             };
             let bg = if sel && hit.is_none() {
@@ -642,6 +643,7 @@ mod tests {
             metrics,
             selection: None,
             selection_bg: Rgb::default(),
+            selection_fg: None,
             hover: None,
             blink_off: false,
             search: None,

@@ -67,7 +67,7 @@ pub fn caret(t: &Terminal) -> Option<Caret> {
         shape: c.shape,
         blinking: c.blinking,
         color: pal.cursor.unwrap_or(fg),
-        text_color: bg,
+        text_color: pal.cursor_text.unwrap_or(bg),
         glyph: text
             .filter(|_| !attrs.contains(Attrs::INVISIBLE))
             .map(|text| Glyph {

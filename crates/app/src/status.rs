@@ -134,7 +134,7 @@ impl Term {
         });
         if let Some(text) = notice {
             self.notice = Some(Notice {
-                text: capitalize(&text),
+                text: crate::notify::capitalize(&text),
                 since: now,
                 alert: true,
             });
@@ -186,13 +186,4 @@ fn taskbar_progress(state: ProgressState) -> TaskbarProgress {
         ProgressState::Paused => TaskbarProgress::Paused,
         ProgressState::Error => TaskbarProgress::Error,
     }
-}
-
-/// `text` with its first letter upper case.
-fn capitalize(text: &str) -> String {
-    let mut chars = text.chars();
-    chars
-        .next()
-        .map(|c| c.to_uppercase().chain(chars).collect())
-        .unwrap_or_default()
 }

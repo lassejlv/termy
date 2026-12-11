@@ -21,6 +21,8 @@ pub struct Look<'a> {
     pub metrics: &'a Metrics,
     pub selection: Option<&'a Selection>,
     pub selection_bg: Rgb,
+    /// The selected text's colour when the palette sets one (OSC 19), else its own.
+    pub selection_fg: Option<Rgb>,
     /// The link under the pointer: its cells are underlined.
     pub hover: Option<&'a Hyperlink>,
     /// Blinking text (SGR 5 and 6) is in its hidden phase.

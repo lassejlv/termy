@@ -20,6 +20,7 @@ mod keys;
 mod layout;
 mod metrics;
 mod mouse;
+mod notify;
 mod pane;
 mod reload;
 mod scenes;
