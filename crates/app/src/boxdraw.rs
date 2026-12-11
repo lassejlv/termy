@@ -375,10 +375,14 @@ fn draw_cells(
     h: f32,
     color: Color,
 ) -> Shape {
-    // Unrounded: the renderer snaps every edge to the pixel grid, so parts and neighbouring
-    // cells share their edges exactly (rounding inside the cell left a pixel seam between cells
-    // a fractional advance wide).
-    let edge = |len: f32, n: u8, i: u8| len * f32::from(i) / f32::from(n);
+    // Parts are unrounded: the renderer snaps every edge to the pixel grid, so parts and
+    // neighbouring cells share their edges exactly (rounding inside the cell left a pixel seam
+    // between cells a fractional advance wide). Dots sit on whole points, so the dots of every
+    // cell space alike.
+    let edge = |len: f32, n: u8, i: u8| {
+        let at = len * f32::from(i) / f32::from(n);
+        if dots { at.round() } else { at }
+    };
     let dot = (w / 4.0).min(h / 8.0).round().max(1.0);
     for part in 0..cols * rows {
         if mask & 1 << part == 0 {
