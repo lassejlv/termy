@@ -5,8 +5,8 @@
 //! while the cursor is at a paragraph's first position, as the spec says. In implicit mode (the default) each paragraph runs through the bidi
 //! algorithm, left-to-right unless SCP or autodetection (DECSET 2501) says otherwise; in
 //! explicit mode (BDSM reset) a row shows as written, reversed whole when the direction is
-//! right-to-left. The alternate screen is never reordered: the application there owns the
-//! layout of every cell.
+//! right-to-left. The alternate screen is no exception: a full-screen program that lays out its
+//! own BiDi switches to explicit mode, as the spec asks.
 //! Rows with nothing right-to-left in them cost one scan of their cells; others are cached by
 //! content, so a cached row is never stale whatever the renderer does with damage.
 
@@ -168,7 +168,7 @@ impl Terminal {
     /// A BiDi mode changed: the paragraph whose first position the cursor is at takes it.
     pub(super) fn bidi_mode_changed(&mut self) {
         self.bidi.stamping |= self.bidi.modes() != 0;
-        if self.cursor.x == 0 && !self.alt_active {
+        if self.cursor.x == 0 {
             self.enter_paragraph();
         }
     }
@@ -196,7 +196,7 @@ impl Terminal {
     /// right-to-left in its paragraph, or BiDi off), else the column maps, levels and
     /// mirroring. See [`VisualRow`].
     pub fn visual_row(&mut self, y: u16) -> Option<&VisualRow> {
-        if !self.bidi.enabled || self.alt_active || y >= self.rows() {
+        if !self.bidi.enabled || y >= self.rows() {
             return None;
         }
         let index = self.grid.history_len() - self.display_offset + usize::from(y);

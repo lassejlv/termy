@@ -1062,8 +1062,8 @@ termy_result_t termy_selection_set_word_separators(termy_terminal_t *terminal,
  * wrapped rows joined) at a time, following "BiDi in Terminal Emulators": implicit mode by
  * default (Unicode bidi algorithm, UAX #9), explicit mode after BDSM reset (CSI 8 l), the
  * paragraph direction from SCP (CSI 0/1/2 SP k) or, under DECSET 2501, the first strong
- * character; each paragraph keeps the modes it was written under. The alternate screen is
- * never reordered; [terminal] bidi = "off" turns it off.
+ * character; each paragraph keeps the modes it was written under, on either screen.
+ * [terminal] bidi = "off" turns it off.
  * Draw cell logical[x] at visual column x; the cursor, selection and mouse stay logical.
  * Shape right-to-left runs (Arabic joining) in visual order across their cells.
  * ---------------------------------------------------------------------------------------- */

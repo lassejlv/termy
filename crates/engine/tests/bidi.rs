@@ -103,7 +103,7 @@ fn brackets_mirror_at_right_to_left_levels() {
 }
 
 #[test]
-fn explicit_mode_and_the_alternate_screen_show_rows_as_written() {
+fn explicit_mode_shows_rows_as_written_on_either_screen() {
     let mut t = run(4, 1, "\x1b[8l\u{5d0}\u{5d1}");
     assert_eq!(order(&mut t, 0), None);
     t.feed(b"\x1b[8$p");
@@ -115,12 +115,12 @@ fn explicit_mode_and_the_alternate_screen_show_rows_as_written() {
         (0..4).map(|x| row.logical(x)).collect::<Vec<_>>(),
         [2, 3, 1, 0]
     );
-    t.feed("\x1b[8h\x1b[?1049h\u{5d0}\u{5d1}".as_bytes());
-    assert_eq!(
-        order(&mut t, 0),
-        None,
-        "the alternate screen is never reordered"
-    );
+    // The alternate screen is reordered like the main one (a BiDi-unaware `less`), unless the
+    // program asks for explicit mode.
+    t.feed("\x1b[0 k\x1b[8h\x1b[?1049h\u{5d0}\u{5d1}".as_bytes());
+    assert_eq!(order(&mut t, 0), Some(vec![1, 0, 2, 3]));
+    t.feed("\x1b[H\x1b[8l".as_bytes());
+    assert_eq!(order(&mut t, 0), None);
 }
 
 #[test]
