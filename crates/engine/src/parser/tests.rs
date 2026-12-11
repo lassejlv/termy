@@ -164,6 +164,20 @@ fn csi_subparams() {
 }
 
 #[test]
+fn colon_forms_match_the_state_machine() {
+    // Whole sequences take the fast path, byte-at-a-time feeds the state machine.
+    check(b"\x1b[1:m", &["csi [[1, 0]] \"\" m"]);
+    for input in [
+        &b"\x1b[4:3;58:2::255:0:0mx"[..],
+        b"\x1b[1:m\x1b[:m\x1b[;:;m\x1b[38:5:196;1m",
+        b"\x1b[1:2:3:4:5:6:7:8:9:10:11:12:13:14:15:16:17:18:19:20:21:22:23:24:25:26:27:28:29:30:31:32:33m",
+    ] {
+        let chunks: Vec<&[u8]> = input.chunks(1).collect();
+        assert_eq!(parse(input), parse_chunks(&chunks), "{:?}", String::from_utf8_lossy(input));
+    }
+}
+
+#[test]
 fn csi_param_overflow_sets_ignore() {
     let mut seq = b"\x1b[".to_vec();
     for _ in 0..MAX_PARAMS {

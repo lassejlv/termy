@@ -242,8 +242,8 @@ impl Parser {
 
     /// Digits and `;` of a CSI sequence in a tight loop; anything else goes to `step`.
     /// Parses and dispatches a CSI sequence that is complete in `bytes` from
-    /// `i` and has only digits and `;` before its final byte, without the state
-    /// machine. `None` leaves the sequence to `csi_params`.
+    /// `i` and has only digits, `;` and `:` before its final byte, without the
+    /// state machine. `None` leaves the sequence to `csi_params`.
     #[inline]
     fn csi_complete<P: Perform>(&mut self, p: &mut P, bytes: &[u8], mut i: usize) -> Option<usize> {
         self.params.clear();
@@ -262,6 +262,7 @@ impl Parser {
                     param = 0;
                     open = true;
                 }
+
                 b @ 0x40..=0x7e => {
                     if open && !self.params.push(param as u16, false) {
                         return None;
@@ -269,7 +270,16 @@ impl Parser {
                     p.csi_dispatch(&self.params, &[], false, b);
                     return Some(i + 1);
                 }
-                _ => return None,
+                b => {
+                    // `:` makes the value after it a sub-parameter (checked here, off
+                    // the path of plain sequences); anything else needs the state machine.
+                    if b != b':' || !self.params.push(param as u16, false) {
+                        return None;
+                    }
+                    self.params.next_is_sub();
+                    param = 0;
+                    open = true;
+                }
             }
             i += 1;
         }

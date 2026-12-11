@@ -71,6 +71,14 @@ impl Params {
         self.subparams = 0;
     }
 
+    /// Marks the value pushed next as a sub-parameter (it follows a `:`), so a
+    /// caller can push it with `subparam` false.
+    pub(crate) fn next_is_sub(&mut self) {
+        if (self.len as usize) < MAX_PARAMS {
+            self.subparams |= 1 << self.len;
+        }
+    }
+
     /// Appends a value; returns false when storage is full.
     pub(crate) fn push(&mut self, value: u16, subparam: bool) -> bool {
         let i = self.len as usize;
