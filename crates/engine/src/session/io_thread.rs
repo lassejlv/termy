@@ -12,9 +12,8 @@ use crate::pty::{Pty, sys};
 
 /// Bytes read and fed per terminal lock.
 const CHUNK: usize = 64 * 1024;
-/// How long output may keep arriving after the child exits. Linux hands pty output to the
-/// master asynchronously, so the child's last write can land after its exit is observed;
-/// background jobs that keep the pty open must not hold the session open forever.
+/// How long output may keep arriving after the child exits while some other process (a
+/// background job) still holds the pty open; such jobs must not keep the session alive.
 const EXIT_LINGER: Duration = Duration::from_millis(100);
 
 pub(super) fn run(shared: &Shared, pty: &Pty, wakee: &UnixStream, wake: &dyn Fn()) {
@@ -63,22 +62,35 @@ pub(super) fn run(shared: &Shared, pty: &Pty, wakee: &UnixStream, wake: &dyn Fn(
     finish(shared, pty, wake);
 }
 
-/// Feeds output still in flight when the child exited, until EOF or [`EXIT_LINGER`].
+/// Feeds output still in flight when the child exited. Linux moves pty output to the master
+/// asynchronously, so the child's last write can land after its exit is observed. Once every
+/// slave fd is closed the master reports `POLLHUP`, and the kernel delivers all pending
+/// output before EOF, so we read to EOF. Otherwise another process holds the pty and we stop
+/// after [`EXIT_LINGER`].
 fn drain_after_exit(shared: &Shared, pty: &Pty, buf: &mut [u8], wake: &dyn Fn()) {
-    let deadline = Instant::now() + EXIT_LINGER;
+    let mut deadline = Some(Instant::now() + EXIT_LINGER);
     loop {
         match pty.read(buf) {
             Ok(0) => return,
             Ok(n) => feed(shared, pty, &buf[..n], wake),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                let left = deadline.saturating_duration_since(Instant::now());
+                let timeout = match deadline {
+                    Some(d) => match d.saturating_duration_since(Instant::now()) {
+                        Duration::ZERO => return,
+                        left => Some(left),
+                    },
+                    None => None,
+                };
                 let mut fds = [
                     poll_fd(Some(pty.raw_fd()), sys::POLLIN),
                     poll_fd(None, 0),
                     poll_fd(None, 0),
                 ];
-                if left.is_zero() || poll(&mut fds, Some(left)).is_err() || fds[0].revents == 0 {
+                if poll(&mut fds, timeout).is_err() || fds[0].revents == 0 {
                     return;
+                }
+                if fds[0].revents & sys::POLLHUP != 0 {
+                    deadline = None;
                 }
             }
             Err(_) => return,

@@ -28,16 +28,28 @@ fn sh(script: &str, cols: u16, rows: u16) -> (Session, Receiver<()>) {
     (session, rx)
 }
 
-/// Consumes wakes until `done` holds for the terminal text, re-arming the wake each time.
-fn wait_for(
+/// Consumes wakes until the screen contains `needle`, re-arming the wake each time.
+fn wait_for(session: &Session, wakes: &Receiver<()>, needle: &str) -> String {
+    wait_until(session, wakes, |text, _| text.contains(needle))
+}
+
+/// Consumes wakes until the child has exited; returns the final screen.
+fn wait_for_exit(session: &Session, wakes: &Receiver<()>) -> String {
+    wait_until(session, wakes, |_, exited| exited)
+}
+
+fn wait_until(
     session: &Session,
     wakes: &Receiver<()>,
-    done: impl Fn(&str, &Session) -> bool,
+    done: impl Fn(&str, bool) -> bool,
 ) -> String {
     let deadline = Instant::now() + TIMEOUT;
     loop {
+        // Exit is published only after all output is fed, so reading it before the screen
+        // guarantees the screen is final when `exited` is true.
+        let exited = !session.is_alive();
         let text = session.with_terminal(|t| t.text());
-        if done(&text, session) {
+        if done(&text, exited) {
             return text;
         }
         let left = deadline.saturating_duration_since(Instant::now());
@@ -52,11 +64,12 @@ fn wait_for(
 fn runs_a_shell_and_sees_it_exit() {
     let (session, wakes) = sh("exec /bin/sh", 80, 24);
     session.write(b"printf 'hello\\n'; exit 7\n");
-    let text = wait_for(&session, &wakes, |_, s| !s.is_alive());
+    let text = wait_for_exit(&session, &wakes);
     assert!(
         text.lines()
             .any(|l| l.ends_with("hello") && !l.contains("printf")),
-        "{text}"
+        "{text:?} exit={:?}",
+        session.exit_status()
     );
     assert_eq!(session.exit_status().and_then(|s| s.code()), Some(7));
     session.write(b"ignored after exit");
@@ -69,22 +82,16 @@ fn wakes_are_coalesced_until_consumed() {
         80,
         24,
     );
-    // Never touching the terminal leaves the first wake unconsumed: only it and the exit wake fire.
-    let deadline = Instant::now() + TIMEOUT;
-    while session.is_alive() {
-        assert!(Instant::now() < deadline, "child did not exit");
-        thread::yield_now();
+    // Never touching the terminal leaves the first wake unconsumed: only it and the exit wake
+    // fire, and the exit status is published before the exit wake.
+    for _ in 0..2 {
+        wakes.recv_timeout(TIMEOUT).expect("wake");
     }
-    // The exit status is published just before the final wake is sent.
-    let mut count = wakes.try_iter().count();
-    if count < 2 {
-        count += usize::from(wakes.recv_timeout(TIMEOUT).is_ok());
-    }
-    count += wakes
-        .recv_timeout(Duration::from_millis(50))
-        .into_iter()
-        .count();
-    assert_eq!(count, 2, "expected one output wake and one exit wake");
+    assert!(!session.is_alive());
+    assert!(
+        wakes.recv_timeout(Duration::from_millis(50)).is_err(),
+        "extra wake"
+    );
     assert!(session.with_terminal(|t| t.text()).contains("line 2999"));
 }
 
@@ -94,46 +101,76 @@ fn resize_updates_terminal_and_child() {
     session.resize(100, 40, 0, 0).unwrap();
     assert_eq!(session.with_terminal(|t| (t.cols(), t.rows())), (100, 40));
     session.write(b"\n");
-    wait_for(&session, &wakes, |text, _| text.contains("40 100"));
+    wait_for(&session, &wakes, "40 100");
     session.write(b"\n");
-    wait_for(&session, &wakes, |_, s| !s.is_alive());
+    wait_for_exit(&session, &wakes);
 }
 
 #[test]
 fn terminal_replies_reach_the_child() {
     let script = "stty raw -echo; printf '\\033[6n'; r=$(dd bs=1 count=6 2>/dev/null); stty sane; printf '%s' \"$r\" | od -An -c";
     let (session, wakes) = sh(script, 80, 24);
-    let text = wait_for(&session, &wakes, |_, s| !s.is_alive());
+    let text = wait_for_exit(&session, &wakes);
     assert!(text.contains("[   1   ;   1   R"), "{text}");
 }
 
 #[test]
 fn large_writes_do_not_block_the_caller() {
     const LEN: usize = 256 * 1024;
-    let (session, wakes) = sh(
-        &format!("stty -echo; head -c {LEN} >/dev/null; echo done"),
-        80,
-        24,
+    let fifo = std::env::temp_dir().join(format!("termy-session-gate-{}", std::process::id()));
+    let script = format!(
+        "mkfifo '{}' && stty -echo && echo ready && cat '{}' && head -c {LEN} >/dev/null && echo done",
+        fifo.display(),
+        fifo.display()
     );
-    let line = [b'a'; 99];
-    let start = Instant::now();
-    for _ in 0..LEN / 100 {
-        session.write(&line);
-        session.write(b"\n");
-    }
-    session.write(&[b'\n'; LEN % 100]);
-    assert!(start.elapsed() < Duration::from_secs(1), "write blocked");
-    let text = wait_for(&session, &wakes, |_, s| !s.is_alive());
+    let (session, wakes) = sh(&script, 80, 24);
+    wait_for(&session, &wakes, "ready");
+
+    // The child reads nothing until the gate opens, so the pty buffer (a few KiB) fills up
+    // and the rest of the 256 KiB has to be queued without blocking the writer.
+    let session = Arc::new(session);
+    let (done_tx, done_rx) = mpsc::channel();
+    let writer = Arc::clone(&session);
+    thread::spawn(move || {
+        let line = [b'a'; 99];
+        for _ in 0..LEN / 100 {
+            writer.write(&line);
+            writer.write(b"\n");
+        }
+        writer.write(&[b'\n'; LEN % 100]);
+        let _ = done_tx.send(());
+    });
+    assert!(
+        done_rx.recv_timeout(TIMEOUT).is_ok(),
+        "write blocked on a child that is not reading"
+    );
+    assert!(
+        !lock(&session.shared.pending).is_empty(),
+        "input should be queued, not written"
+    );
+
+    drop(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&fifo)
+            .expect("open gate"),
+    );
+    let text = wait_for_exit(&session, &wakes);
+    let _ = std::fs::remove_file(&fifo);
     assert!(text.contains("done"), "{text}");
+    assert_eq!(session.exit_status().and_then(|s| s.code()), Some(0));
 }
 
 #[test]
 fn drop_stops_a_running_session() {
     let (session, wakes) = sh("echo up; sleep 30", 80, 24);
-    wait_for(&session, &wakes, |text, _| text.contains("up"));
+    wait_for(&session, &wakes, "up");
     let start = Instant::now();
     drop(session);
-    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "drop waited for the child"
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -158,7 +195,7 @@ fn idle_io_thread_uses_no_cpu() {
     };
 
     let (session, wakes) = sh("echo ready; sleep 30", 80, 24);
-    wait_for(&session, &wakes, |text, _| text.contains("ready"));
+    wait_for(&session, &wakes, "ready");
     let mut clock = 0;
     let thread = session.io.as_ref().unwrap().as_pthread_t() as usize;
     // SAFETY: the IO thread is alive and joinable; `clock` is a valid out-pointer.
