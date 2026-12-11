@@ -47,11 +47,13 @@ pub struct MouseEvent {
 
 impl MouseEvent {
     /// The position SGR-pixel reports give.
-    fn pixels(&self, modes: &InputModes) -> (i32, i32) {
-        self.pixel.unwrap_or((
-            i32::from(self.col) * i32::from(modes.cell_size.0),
-            i32::from(self.row) * i32::from(modes.cell_size.1),
-        ))
+    pub(crate) fn pixels(&self, cell_size: (u16, u16)) -> (i32, i32) {
+        self.pixel.unwrap_or_else(|| {
+            (
+                i32::from(self.col).saturating_mul(i32::from(cell_size.0)),
+                i32::from(self.row).saturating_mul(i32::from(cell_size.1)),
+            )
+        })
     }
 }
 
@@ -152,7 +154,7 @@ pub fn encode_mouse(ev: &MouseEvent, modes: &InputModes, out: &mut Vec<u8>) -> b
             out.push(final_byte);
         }
         MouseEncoding::SgrPixels => {
-            let (px, py) = ev.pixels(modes);
+            let (px, py) = ev.pixels(modes.cell_size);
             out.extend_from_slice(b"\x1b[<");
             push_num(out, code);
             for v in [px, py] {
@@ -184,7 +186,7 @@ pub struct MouseTracker {
 impl MouseTracker {
     pub fn encode(&mut self, ev: &MouseEvent, modes: &InputModes, out: &mut Vec<u8>) -> bool {
         let at = if modes.mouse_encoding == MouseEncoding::SgrPixels {
-            ev.pixels(modes)
+            ev.pixels(modes.cell_size)
         } else {
             (i32::from(ev.col), i32::from(ev.row))
         };

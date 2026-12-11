@@ -29,6 +29,16 @@ fn press(t: &Terminal, col: u16, row: u16) -> Vec<u8> {
 }
 
 #[test]
+fn changing_tracking_mode_ends_the_highlight() {
+    let mut t = term(40, 10);
+    t.feed(b"\x1b[?1001h\x1b[1;5;3;2;6T");
+    assert!(t.mouse_highlight_range().is_some());
+    t.feed(b"\x1b[?1003h");
+    assert!(t.mouse_highlight_range().is_none());
+    assert!(!t.mouse_highlight(&ev(MouseAction::Release, 5, 3)));
+}
+
+#[test]
 fn a_highlight_from_the_programs_start_to_the_release() {
     let mut t = term(40, 10);
     t.feed(b"\x1b[?1001h\x1b[?1001$p");

@@ -32,6 +32,7 @@ impl Locator {
     pub(super) fn off(&mut self) {
         self.on = false;
         self.filter = None;
+        self.buttons = 0;
     }
 }
 
@@ -116,10 +117,7 @@ impl Terminal {
         }
         let (cols, rows) = (self.cols(), self.rows());
         let (cw, ch) = self.cell_pixels;
-        let pixel = ev.pixel.unwrap_or((
-            i32::from(ev.col) * i32::from(cw),
-            i32::from(ev.row) * i32::from(ch),
-        ));
+        let pixel = ev.pixels(self.cell_pixels);
         let inside_px = pixel.0 >= 0
             && pixel.1 >= 0
             && (cw == 0 || pixel.0 < i32::from(cols) * i32::from(cw))

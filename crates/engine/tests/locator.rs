@@ -75,6 +75,23 @@ fn one_shot_and_pixels() {
 }
 
 #[test]
+fn one_shot_does_not_latch_a_button_after_the_locator_turns_off() {
+    let mut t = term(20, 5);
+    t.feed(b"\x1b[2'z\x1b[1'{");
+    t.locator_event(&ev(MouseAction::Press, Some(MouseButton::Left), 1, 1));
+    assert_eq!(reply(&mut t), "\x1b[2;4;2;2;1&w");
+    t.locator_event(&ev(MouseAction::Release, Some(MouseButton::Left), 1, 1));
+    t.feed(b"\x1b[1'z");
+    motion(&mut t, 2, 2);
+    t.feed(b"\x1b['|");
+    assert_eq!(reply(&mut t), "\x1b[1;0;3;3;1&w");
+    t.set_cell_pixel_size(u16::MAX, u16::MAX);
+    motion(&mut t, u16::MAX, u16::MAX);
+    t.feed(b"\x1b['|");
+    assert_eq!(reply(&mut t), "\x1b[0&w");
+}
+
+#[test]
 fn filter_rectangle() {
     let mut t = term(20, 5);
     t.feed(b"\x1b[1'z");

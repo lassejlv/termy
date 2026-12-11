@@ -254,6 +254,17 @@ fn sgr_pixels_report_positions_in_the_text_area() {
 }
 
 #[test]
+fn out_of_range_cells_do_not_wrap_the_pixel_fallback() {
+    let mut t = term(80, 24);
+    t.set_cell_pixel_size(u16::MAX, u16::MAX);
+    t.feed(b"\x1b[?1003h\x1b[?1016h");
+    assert_eq!(
+        encode(&t, ev(Motion, None, u16::MAX, u16::MAX)).unwrap(),
+        b"\x1b[<35;2147483647;2147483647M"
+    );
+}
+
+#[test]
 fn tracker_dedupes_motion_by_cell_or_pixel() {
     let mut t = term(80, 24);
     t.feed(b"\x1b[?1003h\x1b[?1006h");
