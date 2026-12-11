@@ -190,6 +190,19 @@ impl Action {
     }
 
     pub fn from_name(name: &str) -> Option<Action> {
+        let name = match name {
+            "cycle_tabs" | "switch_tab_right" => "next_tab",
+            "switch_tab_left" => "prev_tab",
+            "close_pane_or_tab" => "close_pane",
+            "split_pane_vertical" => "split_right",
+            "split_pane_horizontal" => "split_down",
+            "toggle_pane_zoom" => "zoom_pane",
+            name => name,
+        };
+        if let Some([digit @ b'1'..=b'9']) = name.strip_prefix("switch_to_tab_").map(str::as_bytes)
+        {
+            return Some(Action::SelectTab(digit - b'0'));
+        }
         ACTIONS.iter().find(|(n, _)| *n == name).map(|&(_, a)| a)
     }
 
@@ -416,6 +429,7 @@ const DEFAULTS: &[(&str, Action)] = &[
     ("cmd+alt+up", Action::FocusPane(Side::Up)),
     ("cmd+alt+down", Action::FocusPane(Side::Down)),
     ("cmd+]", Action::FocusPaneNext),
+    ("cmd+o", Action::FocusPaneNext),
     ("cmd+[", Action::FocusPanePrevious),
     ("cmd+alt+1", Action::FocusPaneAt(1)),
     ("cmd+alt+2", Action::FocusPaneAt(2)),
@@ -430,9 +444,14 @@ const DEFAULTS: &[(&str, Action)] = &[
     ("cmd+ctrl+right", Action::ResizePane(Side::Right)),
     ("cmd+ctrl+up", Action::ResizePane(Side::Up)),
     ("cmd+ctrl+down", Action::ResizePane(Side::Down)),
+    ("cmd+alt+shift+left", Action::ResizePane(Side::Left)),
+    ("cmd+alt+shift+right", Action::ResizePane(Side::Right)),
+    ("cmd+alt+shift+up", Action::ResizePane(Side::Up)),
+    ("cmd+alt+shift+down", Action::ResizePane(Side::Down)),
     ("cmd+ctrl+=", Action::EqualizePanes),
     ("cmd+w", Action::ClosePane),
     ("cmd+shift+enter", Action::ZoomPane),
+    ("cmd+enter", Action::ZoomPane),
     ("cmd+,", Action::OpenConfig),
     ("cmd+shift+i", Action::RenameTab),
     ("cmd+shift+t", Action::ToggleTabBar),

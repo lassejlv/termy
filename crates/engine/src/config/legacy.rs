@@ -377,15 +377,9 @@ const ACTIONS: &[(&str, &str)] = &[
     ("new_tab", "new_tab"),
     ("new_window", "new_window"),
     ("close_tab", "close_tab"),
-    ("close_pane_or_tab", "close_pane"),
     ("close_pane", "close_pane"),
     ("move_tab_left", "move_tab_left"),
     ("move_tab_right", "move_tab_right"),
-    ("switch_tab_left", "prev_tab"),
-    ("switch_tab_right", "next_tab"),
-    ("cycle_tabs", "next_tab"),
-    ("split_pane_vertical", "split_right"),
-    ("split_pane_horizontal", "split_down"),
     ("focus_pane_left", "focus_pane_left"),
     ("focus_pane_right", "focus_pane_right"),
     ("focus_pane_up", "focus_pane_up"),
@@ -405,7 +399,6 @@ const ACTIONS: &[(&str, &str)] = &[
     ("resize_pane_right", "resize_pane_right"),
     ("resize_pane_up", "resize_pane_up"),
     ("resize_pane_down", "resize_pane_down"),
-    ("toggle_pane_zoom", "zoom_pane"),
     ("zoom_in", "font_size_up"),
     ("zoom_out", "font_size_down"),
     ("zoom_reset", "font_size_reset"),
@@ -765,6 +758,7 @@ fn write_keybindings(out: &mut Out, binds: &[(String, String)]) {
                 .iter()
                 .find(|(old, _)| *old == action)
                 .map(|(_, new)| *new)
+                .or_else(|| super::Action::from_name(&action).map(super::Action::name))
         };
         let Some(new) = new else {
             out.notes.push(format!(

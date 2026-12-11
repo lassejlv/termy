@@ -224,6 +224,27 @@ fn old_triggers_become_chords() {
 }
 
 #[test]
+fn old_tab_and_split_names_resolve_in_both_config_formats() {
+    for (old, new) in [
+        ("switch_to_tab_1", "select_tab_1"),
+        ("switch_to_tab_9", "select_tab_9"),
+        ("cycle_tabs", "next_tab"),
+        ("split_pane_vertical", "split_right"),
+        ("split_pane_horizontal", "split_down"),
+        ("toggle_pane_zoom", "zoom_pane"),
+    ] {
+        let action = crate::config::Action::from_name(old).unwrap();
+        assert_eq!(action.name(), new);
+        let config = migrate(&format!("keybind = ctrl-shift-y={old}\n"), "config.txt");
+        assert!(
+            config.contains(&format!("\"ctrl+shift+y\" = \"{new}\"")),
+            "{config}"
+        );
+    }
+    assert_eq!(crate::config::Action::from_name("switch_to_tab_10"), None);
+}
+
+#[test]
 fn old_pane_tab_and_find_actions_keep_their_binds() {
     for action in [
         "focus_pane_next",
