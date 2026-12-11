@@ -95,17 +95,23 @@ impl<'a> RowMut<'a> {
         &mut self.cells[start..end]
     }
 
-    /// Hands `write` the cells from `start` to the end of the row; it returns how
-    /// many leading cells it overwrote. Cells past those keep their old contents.
+    /// The cells from `start` to the end of the row, for the caller to overwrite a
+    /// prefix of and then report with [`RowMut::wrote`]. Blanks the gap between
+    /// the initialized length and `start`.
     #[inline]
-    pub fn write_from(&mut self, start: usize, write: impl FnOnce(&mut [Cell]) -> usize) -> usize {
+    pub fn tail_from(&mut self, start: usize) -> &mut [Cell] {
         let len = self.len();
         if start > len {
             self.cells[len..start].fill(Cell::BLANK);
+            self.meta.len = start as u16;
         }
-        let written = write(&mut self.cells[start..]);
-        self.meta.len = self.meta.len.max((start + written) as u16);
-        written
+        &mut self.cells[start..]
+    }
+
+    /// Records that the cells before `end` hold written content.
+    #[inline]
+    pub fn wrote(&mut self, end: usize) {
+        self.meta.len = self.meta.len.max(end as u16);
     }
 
     /// After overwriting the cells before `x`, blanks a wide-character spacer

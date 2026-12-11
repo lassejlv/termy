@@ -3,6 +3,7 @@
 
 mod base64;
 mod charset;
+mod cluster;
 mod control;
 mod csi;
 mod cursor;
@@ -33,11 +34,11 @@ use crate::intern::Interner;
 use crate::parser::{Params, Parser, Perform};
 use crate::style::{Color, Style, StyleId};
 use charset::Charsets;
+use cluster::{Cluster, ClusterCache};
 use cursor::{Cursor, SavedCursor};
 use dcs::Dcs;
 use kitty::KittyFlags;
 use modes::Modes;
-use print::{Cluster, ClusterCache};
 use sgr::SgrCache;
 use tabs::TabStops;
 
@@ -518,8 +519,8 @@ impl Perform for Handler<'_> {
     }
 
     #[inline]
-    fn print_chars(&mut self, chars: &[char]) {
-        self.0.print_chars(chars);
+    fn print_utf8(&mut self, bytes: &[u8]) -> usize {
+        self.0.print_utf8(bytes)
     }
 
     fn execute(&mut self, byte: u8) {

@@ -32,6 +32,12 @@ impl Cell {
         }
     }
 
+    /// This cell's style and flags with `content` and `extra` flags added.
+    #[inline]
+    pub(crate) const fn with(self, content: u32, extra: CellFlags) -> Cell {
+        Cell(self.0 | content as u64 | (extra.0 as u64) << 48)
+    }
+
     /// Raw content: a scalar value, 0, or a grapheme id when `GRAPHEME` is set.
     #[inline]
     pub fn content(&self) -> u32 {

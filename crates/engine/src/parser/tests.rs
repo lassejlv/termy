@@ -36,11 +36,6 @@ impl Perform for Log {
         self.text.push_str(std::str::from_utf8(bytes).unwrap());
     }
 
-    fn print_chars(&mut self, chars: &[char]) {
-        assert!(chars.iter().all(|&c| c >= ' ' && c != '\x7f'), "{chars:?}");
-        self.text.extend(chars);
-    }
-
     fn execute(&mut self, byte: u8) {
         self.push(format!("exec {byte:#04x}"));
     }

@@ -3,7 +3,7 @@
 //! never on the print path otherwise.
 
 use super::Terminal;
-use super::print::ClusterCache;
+use super::cluster::ClusterCache;
 use super::sgr::SgrCache;
 use crate::cell::CellFlags;
 use crate::intern::Marks;

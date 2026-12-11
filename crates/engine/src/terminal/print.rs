@@ -1,140 +1,208 @@
-//! Printing: placing characters on the grid, autowrap and grapheme clustering.
-//!
-//! Clustering follows UAX #29 for extending characters, ZWJ emoji sequences
-//! and regional indicator pairs, without the Prepend and Hangul syllable rules;
-//! instead any other zero-width character joins the cluster before it, as in
-//! xterm, which also composes conjoining jamo. A cluster occupies the width
-//! of its first character, except that VS16 and emoji modifiers widen it and VS15
-//! narrows it, as in Ghostty and kitty.
+//! Printing: placing characters on the grid and autowrap. Runs of ASCII and of
+//! UTF-8 text are written in one pass per row; grapheme cluster rules live in
+//! `cluster`.
 
 use super::Terminal;
+use super::cluster::{Cluster, ClusterCache, Effect};
 use crate::cell::{Cell, CellFlags, fill_ascii};
+use crate::intern::Interner;
+use crate::parser::decode_utf8;
 use crate::style::StyleId;
-use crate::width::{self, ClusterClass, Props};
+use crate::width::{self, Props};
 
-/// Longest cluster kept, in UTF-8 bytes; further combining marks are dropped.
-const MAX_CLUSTER_BYTES: usize = 64;
-const VS15: char = '\u{fe0e}';
-const VS16: char = '\u{fe0f}';
-
-/// Where the last printed cluster sits and the break state after it.
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Cluster {
-    active: bool,
-    x: u16,
-    y: u16,
-    /// First code point of the cluster.
-    base: char,
-    /// Last code point of the cluster.
-    prev: char,
-    /// Code points were joined; the cluster text is in `Terminal::scratch`.
-    extended: bool,
-    /// The cluster is a single regional indicator waiting for its pair.
-    ri_open: bool,
-    emoji: EmojiState,
+/// Outcome of offering a code point to the cluster before it in a batched run.
+enum Join {
+    /// Appended to the cluster (or dropped as an unused variation selector).
+    Consumed,
+    /// Needs `print`: a width change.
+    Stop,
+    /// Starts a new cluster.
+    Place,
 }
 
-/// Grapheme ids of recently interned clusters of at most 8 UTF-8 bytes (accented
-/// letters, most emoji sequences), keyed by their zero-padded bytes, so repeated
-/// clusters skip hashing the string. Cleared when ids are collected.
-#[derive(Clone, Debug)]
-pub(super) struct ClusterCache {
-    slots: [(u64, u32); 64],
+/// Why a batched run stopped.
+enum Run {
+    /// End of text, a control, malformed input, a character that does not fit, or a full row.
+    End,
+    /// This character may join the cluster before it (it was not written).
+    Check(u32, usize, Props),
 }
 
-impl Default for ClusterCache {
-    fn default() -> Self {
-        ClusterCache {
-            slots: [(0, 0); 64],
+/// The printable character at the start of `bytes`, with its length and properties.
+#[inline(always)]
+fn next_char(bytes: &[u8]) -> Option<(u32, usize, Props)> {
+    match *bytes.first()? {
+        b @ 0x20..=0x7e => Some((b as u32, 1, Props::ASCII)),
+        0x00..=0x7f => None,
+        _ => {
+            let (cp, len) = decode_utf8(bytes)?;
+            Some((cp, len, width::props(cp)))
         }
     }
 }
 
-impl ClusterCache {
-    /// Clusters never contain NUL, so zero padding keeps keys distinct.
-    fn key(cluster: &str) -> Option<u64> {
-        let bytes = cluster.as_bytes();
-        let mut word = [0u8; 8];
-        word.get_mut(..bytes.len())?.copy_from_slice(bytes);
-        Some(u64::from_le_bytes(word))
-    }
-
-    fn slot(key: u64) -> usize {
-        (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize
-    }
-
-    fn get(&self, key: u64) -> Option<u32> {
-        let (k, id) = self.slots[Self::slot(key)];
-        (k == key).then_some(id)
-    }
-
-    fn put(&mut self, key: u64, id: u32) {
-        self.slots[Self::slot(key)] = (key, id);
-    }
+/// Writes characters that start new clusters into `cells` from column `x`,
+/// advancing `x`, `used` (bytes consumed) and `last`. Kept out of line and free
+/// of calls so its few live values stay in registers.
+#[inline(never)]
+fn write_run(
+    cells: &mut [Cell],
+    bytes: &[u8],
+    x: &mut usize,
+    used: &mut usize,
+    last: &mut Last,
+    pen: Cell,
+    mut checked: bool,
+) -> Run {
+    let (mut col, mut pos, mut prev) = (*x, *used, *last);
+    let run = loop {
+        let Some((cp, len, props)) = next_char(&bytes[pos..]) else {
+            break Run::End;
+        };
+        if props.needs_cluster_check() && !checked {
+            break Run::Check(cp, len, props);
+        }
+        checked = false;
+        let w = props.width() as usize;
+        if col + w > cells.len() {
+            break Run::End;
+        }
+        if w == 1 {
+            cells[col] = pen.with(cp, CellFlags::EMPTY);
+        } else {
+            cells[col] = pen.with(cp, CellFlags::WIDE);
+            cells[col + 1] = pen.with(0, CellFlags::WIDE_SPACER);
+        }
+        prev = Last::new(col, cp, props);
+        col += w;
+        pos += len;
+        if col == cells.len() {
+            break Run::End;
+        }
+    };
+    (*x, *used, *last) = (col, pos, prev);
+    run
 }
 
-/// Progress through `ExtPict Extend* ZWJ` (UAX #29 rule GB11).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum EmojiState {
-    #[default]
-    None,
-    Pictographic,
-    Joiner,
-}
+/// `Joining::cluster` is built and describes the last written character.
+const OPEN: u8 = 1;
+/// A ZWJ waits for a pictograph, which has no join bits of its own.
+const WATCH: u8 = 2;
 
-impl Cluster {
-    /// A cluster starting with ASCII `c`, which no rule but GB9 extends.
+/// The last character a batched run wrote: column, code point and properties.
+#[derive(Clone, Copy)]
+struct Last(u64);
+
+impl Last {
+    const NONE: Last = Last(0);
+
     #[inline]
-    fn ascii(x: u16, y: u16, c: char) -> Self {
-        Cluster {
-            active: true,
-            x,
-            y,
-            base: c,
-            prev: c,
-            extended: false,
-            ri_open: false,
-            emoji: EmojiState::None,
+    fn new(x: usize, cp: u32, props: Props) -> Self {
+        Last(x as u64 | (cp as u64) << 16 | (props.bits() as u64) << 40)
+    }
+
+    fn x(self) -> usize {
+        self.0 as u16 as usize
+    }
+
+    fn cp(self) -> u32 {
+        (self.0 >> 16) as u32 & 0x1f_ffff
+    }
+
+    fn props(self) -> Props {
+        Props::from_bits((self.0 >> 40) as u8)
+    }
+}
+
+/// Cluster state of a batched run, kept out of the loop's registers.
+struct Joining {
+    cluster: Cluster,
+    /// Column and row where the run starts.
+    base: (usize, u16),
+}
+
+impl Joining {
+    /// Offers `cp` to the cluster of the last written character, building that
+    /// cluster on first use.
+    #[cold]
+    #[inline(never)]
+    /// Returns what to do with `cp` and the new state bits.
+    fn join(
+        &mut self,
+        state: u8,
+        last: Last,
+        cp: u32,
+        props: Props,
+        scratch: &mut String,
+    ) -> (Join, u8) {
+        if last.cp() == 0 {
+            // Nothing written yet: the caller already checked the first character.
+            return (Join::Place, state);
         }
+        let c = char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER);
+        if state & OPEN == 0 {
+            let base = char::from_u32(last.cp()).unwrap_or(char::REPLACEMENT_CHARACTER);
+            let (x0, y) = self.base;
+            self.cluster = Cluster::start((x0 + last.x()) as u16, y, base, last.props());
+        }
+        let cluster = &mut self.cluster;
+        if !cluster.joins(c, props) {
+            return (
+                if props.joins() {
+                    Join::Stop
+                } else {
+                    Join::Place
+                },
+                OPEN,
+            );
+        }
+        match cluster.effect(c, props) {
+            Effect::Ignore => {}
+            Effect::Wide if !cluster.wide => return (Join::Stop, OPEN),
+            Effect::Narrow if cluster.wide => return (Join::Stop, OPEN),
+            _ => cluster.append(c, props, scratch),
+        }
+        (
+            Join::Consumed,
+            if cluster.after_joiner() {
+                OPEN | WATCH
+            } else {
+                OPEN
+            },
+        )
     }
 
-    fn start(x: u16, y: u16, c: char, class: ClusterClass) -> Self {
-        let mut cluster = Cluster {
-            active: true,
-            x,
-            y,
-            base: c,
-            prev: c,
-            ..Cluster::default()
+    /// Stores the finished cluster into its cell when its text is already
+    /// interned; false leaves that to `print`, which can grow the table.
+    #[cold]
+    #[inline(never)]
+    fn store(
+        &self,
+        cells: &mut [Cell],
+        cache: &mut ClusterCache,
+        graphemes: &Interner<String>,
+        text: &str,
+    ) -> bool {
+        if !self.cluster.extended {
+            return true;
+        }
+        let Some(id) = cache.lookup(graphemes, text) else {
+            return false;
         };
-        cluster.advance(c, class);
-        cluster
+        let cell = &mut cells[self.cluster.x as usize - self.base.0];
+        cell.set_content(id);
+        cell.set_flags(cell.flags().union(CellFlags::GRAPHEME));
+        true
     }
+}
 
-    fn joins(&self, class: ClusterClass) -> bool {
-        self.active
-            && match class {
-                ClusterClass::Extend
-                | ClusterClass::Zwj
-                | ClusterClass::SpacingMark
-                | ClusterClass::EmojiModifier => true,
-                ClusterClass::Pictographic => self.emoji == EmojiState::Joiner,
-                ClusterClass::RegionalIndicator => self.ri_open,
-                ClusterClass::Other => false,
-            }
-    }
-
-    fn advance(&mut self, c: char, class: ClusterClass) {
-        self.prev = c;
-        self.ri_open = class == ClusterClass::RegionalIndicator && !self.ri_open;
-        self.emoji = match (class, self.emoji) {
-            (ClusterClass::Pictographic, _) => EmojiState::Pictographic,
-            (ClusterClass::Extend | ClusterClass::EmojiModifier, EmojiState::Pictographic) => {
-                EmojiState::Pictographic
-            }
-            (ClusterClass::Zwj, EmojiState::Pictographic) => EmojiState::Joiner,
-            _ => EmojiState::None,
-        };
+/// Properties of a code point; printable ASCII skips the table.
+#[inline]
+fn char_props(cp: u32) -> Props {
+    if (0x20..0x7f).contains(&cp) {
+        Props::ASCII
+    } else {
+        width::props(cp)
     }
 }
 
@@ -197,30 +265,38 @@ impl Terminal {
         }
     }
 
-    /// Prints a run of characters without controls (see `Perform::print_chars`).
-    pub(super) fn print_chars(&mut self, chars: &[char]) {
-        if self.modes.insert || self.charsets.active() || self.modes.vt52_address.is_some() {
-            chars.iter().for_each(|&c| self.print(c));
-            return;
-        }
-        let mut rest = chars;
-        while let Some(&c) = rest.first() {
-            match self.print_segment(rest) {
-                0 => {
-                    self.print(c);
-                    rest = &rest[1..];
+    /// Prints the valid UTF-8 text at the start of `bytes` (see `Perform::print_utf8`).
+    pub(super) fn print_utf8(&mut self, bytes: &[u8]) -> usize {
+        let fast =
+            !(self.modes.insert || self.charsets.active() || self.modes.vt52_address.is_some());
+        let mut i = 0;
+        while let Some((cp, n)) = decode_utf8(&bytes[i..]) {
+            if fast {
+                let used = self.print_segment(&bytes[i..]);
+                if used > 0 {
+                    i += used;
+                    continue;
                 }
-                n => rest = &rest[n..],
             }
+            self.print(char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER));
+            i += n;
         }
+        i
     }
 
-    /// Writes the leading characters of `chars` that start new clusters and fit
-    /// on the cursor row, in one pass. Returns how many it wrote; 0 when the
-    /// first one needs `print` (it joins a cluster, or is wide at the edge).
-    fn print_segment(&mut self, chars: &[char]) -> usize {
-        let props = width::props(chars[0] as u32);
-        if props.joins() || self.cluster.joins(props.class()) {
+    /// Decodes and writes characters from the start of `bytes` onto the cursor
+    /// row in one pass, joining clusters as it goes, until a character needs
+    /// `print`: it does not fit, needs a width change, or a cluster it ends is
+    /// not interned yet. Returns the bytes consumed.
+    fn print_segment(&mut self, bytes: &[u8]) -> usize {
+        let Some((first, _)) = decode_utf8(bytes) else {
+            return 0;
+        };
+        let props = char_props(first);
+        let c = char::from_u32(first).unwrap_or(char::REPLACEMENT_CHARACTER);
+        let joins = (props.needs_cluster_check() || self.cluster.after_joiner())
+            && self.cluster.joins(c, props);
+        if joins || props.width() == 0 {
             return 0;
         }
         self.finish_cluster();
@@ -232,45 +308,79 @@ impl Terminal {
         if x0 + props.width() as usize > right + 1 {
             return 0;
         }
-        let style = self.pen_style();
-        let flags = self.cursor.pen.flags();
-        let mut row = self.grid.row_mut(y);
+        let pen = Cell::new(0, self.pen_style(), self.cursor.pen.flags());
+        let Terminal {
+            grid,
+            graphemes,
+            cluster_cache,
+            scratch,
+            ..
+        } = self;
+        let mut row = grid.row_mut(y);
         row.split_wide(x0);
-        let mut count = 0;
-        let mut last = 0;
-        let written = row.write_from(x0, |cells| {
-            let limit = right + 1 - x0;
-            let mut x = 0;
-            let mut ri_open = false;
-            for &c in chars {
-                // Printable ASCII is one cell wide and starts a cluster: skip the table.
-                let props = if c < '\u{7f}' {
-                    Props::ASCII
-                } else {
-                    width::props(c as u32)
+        let cells = &mut row.tail_from(x0)[..right + 1 - x0];
+        let mut x = 0;
+        let mut used = 0;
+        let mut last = Last::NONE;
+        let mut joining = Joining {
+            cluster: Cluster::default(),
+            base: (x0, y),
+        };
+        let mut state = 0u8;
+        // The next character was already offered to the cluster before it.
+        let mut checked = true;
+        loop {
+            if state != 0 {
+                // A cluster is open: the next character joins it or ends it.
+                let Some((cp, len, props)) = next_char(&bytes[used..]) else {
+                    break;
                 };
-                let w = props.width() as usize;
-                let ri = props.is_regional_indicator();
-                if props.joins() || x + w > limit || (ri && ri_open) {
-                    break;
-                }
-                if w == 1 {
-                    cells[x] = Cell::new(c as u32, style, flags);
+                // Without join bits only a pending ZWJ could make it join.
+                let (join, next) = if props.needs_cluster_check() || state & WATCH != 0 {
+                    joining.join(state, last, cp, props, scratch)
                 } else {
-                    cells[x] = Cell::new(c as u32, style, flags.union(CellFlags::WIDE));
-                    cells[x + 1] = Cell::new(0, style, flags.union(CellFlags::WIDE_SPACER));
-                }
-                ri_open = ri && !ri_open;
-                last = x;
-                x += w;
-                count += 1;
-                if x == limit {
-                    break;
+                    (Join::Place, state)
+                };
+                match join {
+                    Join::Consumed => {
+                        state = next;
+                        used += len;
+                        continue;
+                    }
+                    Join::Stop => break,
+                    Join::Place => {
+                        if x + props.width() as usize > cells.len()
+                            || !joining.store(cells, cluster_cache, graphemes, scratch)
+                        {
+                            break;
+                        }
+                        state = 0;
+                        checked = true;
+                    }
                 }
             }
-            x
-        });
-        if count == 0 {
+            let Run::Check(cp, len, props) =
+                write_run(cells, bytes, &mut x, &mut used, &mut last, pen, checked)
+            else {
+                break;
+            };
+            let (join, next) = joining.join(0, last, cp, props, scratch);
+            match join {
+                Join::Consumed => {
+                    state = next;
+                    used += len;
+                    checked = false;
+                }
+                Join::Stop => {
+                    state = next;
+                    break;
+                }
+                Join::Place => checked = true,
+            }
+        }
+        let written = x;
+        row.wrote(x0 + written);
+        if written == 0 {
             return 0;
         }
         let end = x0 + written;
@@ -282,10 +392,14 @@ impl Terminal {
         } else {
             self.cursor.x = end as u16;
         }
-        let c = chars[count - 1];
-        self.cluster = Cluster::start((x0 + last) as u16, y, c, width::props(c as u32).class());
-        self.last_char = Some(c);
-        count
+        let base = char::from_u32(last.cp()).unwrap_or(char::REPLACEMENT_CHARACTER);
+        self.cluster = if state & OPEN != 0 {
+            joining.cluster
+        } else {
+            Cluster::start((x0 + last.x()) as u16, y, base, last.props())
+        };
+        self.last_char = Some(base);
+        used
     }
 
     pub(super) fn print(&mut self, c: char) {
@@ -299,18 +413,14 @@ impl Terminal {
             c
         };
         let props = width::props(c as u32);
-        let zero_width = props.width() == 0 && !c.is_control();
-        if self.cluster.joins(props.class()) || (zero_width && self.cluster.active) {
+        if self.cluster.joins(c, props) {
             self.extend_cluster(c, props);
             return;
         }
         self.finish_cluster();
-        match props.width() {
-            0 => {}
-            w => {
-                self.put_char(c, w as u16, props.class());
-                self.last_char = Some(c);
-            }
+        if props.width() > 0 {
+            self.put_char(c, props);
+            self.last_char = Some(c);
         }
     }
 
@@ -327,7 +437,8 @@ impl Terminal {
         self.cursor.x = self.margins.left;
     }
 
-    fn put_char(&mut self, c: char, width: u16, class: ClusterClass) {
+    fn put_char(&mut self, c: char, props: Props) {
+        let width = props.width() as u16;
         if self.cursor.pending_wrap {
             self.wrap();
         }
@@ -374,142 +485,12 @@ impl Terminal {
             cells[x + 1] = Cell::new(0, style, flags.union(CellFlags::WIDE_SPACER));
         }
         self.mark_row(y);
-        self.cluster = Cluster::start(x as u16, y, c, class);
+        self.cluster = Cluster::start(x as u16, y, c, props);
         if x + w > right as usize {
             self.cursor.x = right;
             self.cursor.pending_wrap = self.modes.autowrap;
         } else {
             self.cursor.x = (x + w) as u16;
-        }
-    }
-
-    /// Appends `c` to the cluster printed last.
-    /// Appends `c` to the cluster printed last. The cell gets the cluster's
-    /// grapheme id when the cluster ends or the feed does.
-    fn extend_cluster(&mut self, c: char, props: Props) {
-        let widen = match c {
-            VS15 | VS16 => {
-                if !width::props(self.cluster.prev as u32).emoji_vs_base() {
-                    return;
-                }
-                Some(c == VS16)
-            }
-            _ if props.class() == ClusterClass::EmojiModifier => Some(true),
-            _ => None,
-        };
-        if !self.cluster.extended {
-            self.scratch.clear();
-            self.scratch.push(self.cluster.base);
-            self.cluster.extended = true;
-        }
-        self.cluster.advance(c, props.class());
-        if self.scratch.len() + c.len_utf8() <= MAX_CLUSTER_BYTES {
-            self.scratch.push(c);
-        }
-        if let Some(wide) = widen {
-            let (x, y) = (self.cluster.x as usize, self.cluster.y);
-            let is_wide = self
-                .grid
-                .row(y)
-                .cell(x as u16)
-                .flags()
-                .contains(CellFlags::WIDE);
-            if wide && !is_wide {
-                self.widen_cluster(x);
-            } else if !wide && is_wide {
-                self.narrow_cluster(x);
-            }
-        }
-    }
-
-    /// Stores the cluster printed last into its cell. It stays open, so input
-    /// fed later can still extend it.
-    pub(super) fn flush_cluster(&mut self) {
-        if self.cluster.extended {
-            let id = self.intern_grapheme();
-            let (x, y) = (self.cluster.x as usize, self.cluster.y);
-            let mut row = self.grid.row_mut(y);
-            let cell = &mut row.cells_mut(x + 1)[x];
-            cell.set_content(id);
-            cell.set_flags(cell.flags().union(CellFlags::GRAPHEME));
-            self.mark_row(y);
-        }
-    }
-
-    /// Stores and ends the cluster printed last. Runs before anything but
-    /// printing touches the grid.
-    #[inline]
-    pub(super) fn finish_cluster(&mut self) {
-        if self.cluster.extended {
-            self.flush_cluster();
-            self.cluster.extended = false;
-        }
-        self.cluster.active = false;
-    }
-
-    /// Grapheme id of the cluster in `scratch`.
-    fn intern_grapheme(&mut self) -> u32 {
-        let small = ClusterCache::key(&self.scratch);
-        if let Some(id) = small.and_then(|key| self.cluster_cache.get(key)) {
-            return id;
-        }
-        let id = match self.graphemes.lookup(self.scratch.as_str()) {
-            Some(id) => id,
-            None => {
-                if self.graphemes.wants_collect() {
-                    self.collect_garbage();
-                }
-                let s = self.scratch.clone();
-                self.graphemes.insert(s).unwrap_or(0)
-            }
-        };
-        if let Some(key) = small {
-            self.cluster_cache.put(key, id);
-        }
-        id
-    }
-
-    /// Makes the narrow cluster at `x` on the cursor row two cells wide, if it fits.
-    fn widen_cluster(&mut self, x: usize) {
-        let right = self.right_edge() as usize;
-        if x + 1 > right {
-            return;
-        }
-        let y = self.cluster.y;
-        let mut row = self.grid.row_mut(y);
-        row.split_wide(x + 2);
-        let cells = row.cells_mut(x + 2);
-        cells[x].set_flags(cells[x].flags().union(CellFlags::WIDE));
-        cells[x + 1] = Cell::new(
-            0,
-            cells[x].style(),
-            cells[x]
-                .flags()
-                .without(CellFlags::WIDE)
-                .without(CellFlags::GRAPHEME)
-                .union(CellFlags::WIDE_SPACER),
-        );
-        if !self.cursor.pending_wrap && self.cursor.x as usize == x + 1 {
-            if x + 2 > right {
-                self.cursor.x = right as u16;
-                self.cursor.pending_wrap = self.modes.autowrap;
-            } else {
-                self.cursor.x = (x + 2) as u16;
-            }
-        }
-    }
-
-    /// Makes the wide cluster at `x` one cell wide.
-    fn narrow_cluster(&mut self, x: usize) {
-        let y = self.cluster.y;
-        let mut row = self.grid.row_mut(y);
-        let cells = row.cells_mut(x + 2);
-        cells[x].set_flags(cells[x].flags().without(CellFlags::WIDE));
-        cells[x + 1] = Cell::new(0, cells[x + 1].style(), CellFlags::EMPTY);
-        if self.cursor.pending_wrap && self.cursor.x as usize == x + 1 {
-            self.cursor.pending_wrap = false;
-        } else if self.cursor.x as usize == x + 2 {
-            self.cursor.x = (x + 1) as u16;
         }
     }
 
