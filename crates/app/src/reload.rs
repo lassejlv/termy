@@ -34,7 +34,10 @@ pub fn watch(handle: AppHandle<Term>) -> Option<Watch> {
     match watched {
         Ok(watch) => Some(watch),
         Err(err) => {
-            if err.kind() != io::ErrorKind::NotFound {
+            if !matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::Unsupported
+            ) {
                 eprintln!("termy: not watching {}: {err}", path.display());
             }
             None
