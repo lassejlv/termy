@@ -78,6 +78,9 @@ impl Term {
             since: tx.clock(),
             alert: true,
         });
+        if self.notice.is_some() {
+            tx.animated();
+        }
         if let Some(config) = config {
             self.apply_config(config, tx.scale());
         }
@@ -188,6 +191,7 @@ impl Term {
             return false;
         }
         self.notice = None;
+        tx.animated();
         true
     }
 }

@@ -323,6 +323,7 @@ mod extras;
 mod input;
 mod links;
 mod live;
+mod motion;
 mod mouse;
 mod search;
 mod selection;

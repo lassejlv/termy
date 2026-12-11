@@ -68,6 +68,7 @@ pub struct Pane {
     pub badge: String,
     /// The colour a program gave its tab (iTerm2's OSC 6).
     pub tab_color: Option<Rgb>,
+    pub split_axis: Option<crate::layout::Axis>,
     pub remote_host: String,
     pub program_id: String,
     pub context: String,
@@ -104,6 +105,7 @@ impl Pane {
             family: None,
             badge: String::new(),
             tab_color: None,
+            split_axis: None,
             remote_host: String::new(),
             program_id: String::new(),
             context: String::new(),

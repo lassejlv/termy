@@ -56,7 +56,12 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
             .color(quiet)
             .truncate();
         let side = band.left.max(band.right);
-        return band_box(band, side, side, tabs.center().child(title));
+        return band_box(
+            band,
+            side,
+            side,
+            tabs.center().child(title.key("window-title")),
+        );
     }
     for (i, tab) in s.tabs.iter().enumerate() {
         let active = i == s.active;
@@ -145,7 +150,7 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
                 .min_w(0.0),
         });
         let mut label = row()
-            .key(format!("tab-{i}"))
+            .key(format!("session-{}", tab.id))
             .h(CONTROL)
             .px(CLOSE + 8.0)
             .center()
@@ -163,9 +168,14 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
                     s.tab_hover = None;
                 }
             })
-            .child(title);
+            .child(
+                title
+                    .key(format!("tab-{i}"))
+                    .instant_changes()
+                    .transition(rune::Transition::none()),
+            );
         if s.tab_drag.as_ref().is_some_and(|d| d.index == i && d.moved) {
-            label = label.live_offset(&s.tab_offset);
+            label = label.live_offset(&s.tab_offset).raise();
         }
         if s.config.window.progress_indicator
             && let Some(bar) = progress_bar(s, tab)
@@ -190,7 +200,7 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
                 button.pin(None, Some(top), Some(4.0), None)
             });
         }
-        tabs = tabs.child(label);
+        tabs = tabs.child(crate::motion::tab(label));
     }
     tabs = tabs.child(
         el().key("new-tab")
@@ -198,7 +208,7 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
             .radius(6.0)
             .center()
             .on_press(|s: &mut Term, tx: &mut Tx| {
-                tx.instant();
+                crate::motion::reflow(tx);
                 s.new_tab();
                 s.update_title(tx);
             })
@@ -212,12 +222,14 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
 fn band_box(band: &Band, left: f32, right: f32, content: El) -> El {
     col()
         .key("band")
+        .frame_motion(rune::Anim::INSTANT)
         .w_full()
         .h(band.bottom())
         .child(el().h(band.top))
         .child(
             row()
                 .key("tab-row")
+                .transition(rune::Transition::none())
                 .w_full()
                 .h(band.height)
                 .pl(left)

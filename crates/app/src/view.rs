@@ -55,10 +55,14 @@ pub fn view(s: &Term, cx: &mut Cx<Term>) -> El {
     root = root.child(if band.height > 0.0 {
         tab_row(s, &band)
     } else {
-        el().key("band").w_full().h(band.bottom())
+        el().key("band")
+            .frame_motion(rune::Anim::INSTANT)
+            .w_full()
+            .h(band.bottom())
     });
     let mut panes = el()
         .key("panes")
+        .frame_motion(rune::Anim::INSTANT)
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -154,7 +158,7 @@ fn pane_view(s: &Term, p: &Pane, focused: bool, many: bool, alpha: f32) -> El {
     let id = p.id;
     let [x, y, w, h] = p.rect;
     let (cols, rows) = (p.size.0, p.screen.rows().len() as u16);
-    let mut pane = el().key(format!("pane-{id}"));
+    let mut pane = crate::motion::pane(el().key(format!("pane-{id}")), p.split_axis);
     // Before the first layout the focused pane fills the area, so the first frame shows it.
     pane = if w > 0.0 && h > 0.0 {
         pane.absolute(x, y).size(w, h)
@@ -197,6 +201,8 @@ fn pane_view(s: &Term, p: &Pane, focused: bool, many: bool, alpha: f32) -> El {
         });
     let mut screen = grid(cols, m.cell_w, m.cell_h, p.screen.rows().to_vec())
         .key("grid")
+        .instant_changes()
+        .transition(rune::Transition::none())
         .label("Terminal")
         .absolute(m.pad[0], m.pad[1])
         .size(f32::from(cols) * m.cell_w, f32::from(rows) * m.cell_h);
@@ -385,8 +391,7 @@ fn notice_box(s: &Term, notice: &Notice) -> El {
             .truncate()
             .min_w(0.0),
     );
-    col()
-        .key("notice-layer")
+    crate::motion::overlay(col().key("notice-layer"), 5.0)
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()

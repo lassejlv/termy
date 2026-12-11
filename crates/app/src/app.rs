@@ -587,7 +587,6 @@ fn setup(s: &mut Term, waker: Waker) {
 }
 
 fn poll(s: &mut Term, now: f64, tx: &mut Tx) -> bool {
-    tx.instant();
     if let Some(trace) = &s.trace {
         trace.borrow_mut().poll();
     }
@@ -623,8 +622,8 @@ fn poll(s: &mut Term, now: f64, tx: &mut Tx) -> bool {
 
 /// The panes' area was laid out: fit every pane on screen to it.
 pub fn on_area(s: &mut Term, [_, top, w, h]: [f32; 4], tx: &mut Tx) {
-    tx.instant();
     if tx.scale() != s.scale {
+        tx.instant();
         s.remeasure(tx.scale());
     }
     let moved = [0.0, 0.0, w, h] != s.area || top != s.area_top;

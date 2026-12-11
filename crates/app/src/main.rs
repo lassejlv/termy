@@ -28,6 +28,7 @@ mod keys;
 mod layout;
 mod links;
 mod metrics;
+mod motion;
 mod mouse;
 mod notify;
 mod overlay;

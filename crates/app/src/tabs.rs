@@ -15,7 +15,7 @@ const RESIZE_CELLS: f32 = 4.0;
 
 pub struct Tab {
     /// The founding pane's unique ID, retained even after that pane exits.
-    id: PaneId,
+    pub id: PaneId,
     pub panes: Vec<Pane>,
     pub root: Node,
     pub focus: PaneId,
@@ -279,6 +279,7 @@ impl Term {
                 {
                     let places = (d.dx / step).round() as isize;
                     let to = (index as isize + places).clamp(0, n as isize - 1) as usize;
+                    crate::motion::reflow(tx);
                     self.move_tab_to(index, to);
                 }
                 self.tab_offset.set([0.0, 0.0]);
@@ -296,7 +297,9 @@ impl Term {
         let tab = self.tab_mut();
         tab.zoomed = false;
         tab.root.split(at, id, axis);
-        tab.panes.push(Pane::new(id, cwd, &metrics));
+        let mut pane = Pane::new(id, cwd, &metrics);
+        pane.split_axis = Some(axis);
+        tab.panes.push(pane);
         self.set_focus(id);
         self.lay_out();
         self.start(id);
@@ -454,6 +457,9 @@ impl Term {
     /// Takes pane `id` out of tab `tab`, ending its shell. The tab goes with its last pane,
     /// and the window with its last tab.
     pub fn remove_pane(&mut self, tab: usize, id: PaneId, tx: &mut Tx) {
+        if tab == self.active {
+            crate::motion::reflow(tx);
+        }
         if matches!(self.confirm, Some(Confirm::Close(Closing::Pane(p), _) | Confirm::ClipboardRead(p, _) | Confirm::MimeRead(p, _)) if p == id)
         {
             self.confirm = None;
@@ -480,6 +486,7 @@ impl Term {
 
     /// Closes tab `index` and the shells in it; the window goes with the last tab.
     pub fn remove_tab(&mut self, index: usize, tx: &mut Tx) {
+        crate::motion::reflow(tx);
         let removed = &self.tabs[index];
         if match self.confirm {
             Some(Confirm::Close(Closing::Tab(id), _)) => id == removed.id,

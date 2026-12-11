@@ -129,7 +129,7 @@ pub fn find_panel(s: &Term, p: &Pane, top: f32, search: &Search, blur: Blur) -> 
         ))
         .child(button("find-close", &CLOSE, muted, false, fg).on_press(
             |s: &mut Term, tx: &mut Tx| {
-                tx.instant();
+                crate::motion::reflow(tx);
                 s.toggle_search();
             },
         ));
@@ -142,8 +142,7 @@ pub fn find_panel(s: &Term, p: &Pane, top: f32, search: &Search, blur: Blur) -> 
         panel.fill(color(mix(theme.background, theme.foreground, 0.06)))
     };
     let [x, y, w, _] = p.rect;
-    row()
-        .key("search-layer")
+    crate::motion::overlay(row().key("search-layer"), -5.0)
         .absolute(x, top + y)
         .w(w)
         .px(INSET)

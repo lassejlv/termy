@@ -16,6 +16,21 @@ const FONT_SIZES: std::ops::RangeInclusive<f32> = 4.0..=200.0;
 
 impl Term {
     pub fn run(&mut self, action: Action, tx: &mut Tx) {
+        if matches!(
+            action,
+            Action::NewTab
+                | Action::MoveTabLeft
+                | Action::MoveTabRight
+                | Action::SplitRight
+                | Action::SplitDown
+                | Action::EqualizePanes
+                | Action::ZoomPane
+                | Action::ToggleTabBar
+                | Action::Search
+                | Action::CloseSearch
+        ) {
+            crate::motion::reflow(tx);
+        }
         match action {
             Action::Copy => self.copy(tx),
             Action::Paste => {
