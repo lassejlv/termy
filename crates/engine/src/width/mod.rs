@@ -60,16 +60,6 @@ impl Props {
         self.0 & 0b10_0000 != 0
     }
 
-    #[inline]
-    pub fn bits(self) -> u8 {
-        self.0
-    }
-
-    #[inline]
-    pub fn from_bits(bits: u8) -> Self {
-        Props(bits)
-    }
-
     /// Joins whatever cluster precedes it: zero width, or an extending class.
     #[inline]
     pub fn joins(self) -> bool {

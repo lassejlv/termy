@@ -57,30 +57,32 @@ fn write_run(
     pen: Cell,
 ) -> Run {
     let (mut col, mut pos, mut prev) = (*x, *used, *last);
-    let mut checked = true;
+    let mut next = next_char(&bytes[pos..]);
     let run = loop {
-        let Some((cp, len, props)) = next_char(&bytes[pos..]) else {
+        let Some((cp, len, props)) = next else {
             break Run::End;
         };
-        if props.needs_cluster_check() && !checked {
-            break Run::Check(cp, len, props);
-        }
-        checked = false;
         let w = props.width() as usize;
-        if col + w > cells.len() {
+        let Some(dst) = cells.get_mut(col..col + w) else {
             break Run::End;
-        }
+        };
         if w == 1 {
-            cells[col] = pen.with(cp, CellFlags::EMPTY);
+            dst[0] = pen.with(cp, CellFlags::EMPTY);
         } else {
-            cells[col] = pen.with(cp, CellFlags::WIDE);
-            cells[col + 1] = pen.with(0, CellFlags::WIDE_SPACER);
+            dst[0] = pen.with(cp, CellFlags::WIDE);
+            dst[1] = pen.with(0, CellFlags::WIDE_SPACER);
         }
-        prev = Last::new(col, cp, props);
+        prev = Last { x: col, pos };
         col += w;
         pos += len;
         if col == cells.len() {
             break Run::End;
+        }
+        next = next_char(&bytes[pos..]);
+        if let Some((cp, len, props)) = next
+            && props.needs_cluster_check()
+        {
+            break Run::Check(cp, len, props);
         }
     };
     (*x, *used, *last) = (col, pos, prev);
@@ -92,39 +94,35 @@ const OPEN: u8 = 1;
 /// A ZWJ waits for a pictograph, which has no join bits of its own.
 const WATCH: u8 = 2;
 
-/// The last character a batched run wrote: column, code point and properties.
-#[derive(Clone, Copy)]
-struct Last(u64);
+/// The last character a batched run wrote: its column and where it starts in
+/// the input.
+#[derive(Clone, Copy, Default)]
+struct Last {
+    x: usize,
+    pos: usize,
+}
 
 impl Last {
-    const NONE: Last = Last(0);
-
-    #[inline]
-    fn new(x: usize, cp: u32, props: Props) -> Self {
-        Last(x as u64 | (cp as u64) << 16 | (props.bits() as u64) << 40)
-    }
-
-    fn x(self) -> usize {
-        self.0 as u16 as usize
-    }
-
-    fn cp(self) -> u32 {
-        (self.0 >> 16) as u32 & 0x1f_ffff
-    }
-
-    fn props(self) -> Props {
-        Props::from_bits((self.0 >> 40) as u8)
+    /// Its code point and properties, decoded again from the input.
+    fn char(self, bytes: &[u8]) -> (char, Props) {
+        let (cp, _, props) = next_char(&bytes[self.pos..]).unwrap_or((0xfffd, 1, Props::ASCII));
+        (
+            char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER),
+            props,
+        )
     }
 }
 
 /// Cluster state of a batched run, kept out of the loop's registers.
-struct Joining {
+struct Joining<'a> {
     cluster: Cluster,
     /// Column and row where the run starts.
     base: (usize, u16),
+    /// The input of the run.
+    bytes: &'a [u8],
 }
 
-impl Joining {
+impl Joining<'_> {
     /// Offers `cp` to the cluster of the last written character, building that
     /// cluster on first use; `room` says a spacer cell fits after it. Returns
     /// what to do with `cp` and the new state bits.
@@ -141,9 +139,9 @@ impl Joining {
     ) -> (Join, u8) {
         let c = char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER);
         if state & OPEN == 0 {
-            let base = char::from_u32(last.cp()).unwrap_or(char::REPLACEMENT_CHARACTER);
+            let (base, base_props) = last.char(self.bytes);
             let (x0, y) = self.base;
-            self.cluster = Cluster::start((x0 + last.x()) as u16, y, base, last.props());
+            self.cluster = Cluster::start((x0 + last.x) as u16, y, base, base_props);
         }
         let cluster = &mut self.cluster;
         if !cluster.joins(c, props) {
@@ -328,10 +326,11 @@ impl Terminal {
         let cells = &mut row.tail_from(x0)[..right + 1 - x0];
         let mut x = 0;
         let mut used = 0;
-        let mut last = Last::NONE;
+        let mut last = Last::default();
         let mut joining = Joining {
             cluster: Cluster::default(),
             base: (x0, y),
+            bytes,
         };
         let mut state = 0u8;
         loop {
@@ -359,7 +358,7 @@ impl Terminal {
                     used += len;
                 }
                 Join::Widened => {
-                    cells[last.x()] = pen.with(last.cp(), CellFlags::WIDE);
+                    cells[last.x] = pen.with(joining.cluster.base as u32, CellFlags::WIDE);
                     cells[x] = pen.with(0, CellFlags::WIDE_SPACER);
                     x += 1;
                     state = next;
@@ -395,11 +394,11 @@ impl Terminal {
         } else {
             self.cursor.x = end as u16;
         }
-        let base = char::from_u32(last.cp()).unwrap_or(char::REPLACEMENT_CHARACTER);
         self.cluster = if state & OPEN != 0 {
             joining.cluster
         } else {
-            Cluster::start((x0 + last.x()) as u16, y, base, last.props())
+            let (base, props) = last.char(bytes);
+            Cluster::start((x0 + last.x) as u16, y, base, props)
         };
         used
     }
