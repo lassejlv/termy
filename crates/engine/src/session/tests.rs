@@ -97,6 +97,31 @@ fn wakes_are_coalesced_until_consumed() {
 }
 
 #[test]
+fn an_unfinished_update_is_visible_when_exit_is_published() {
+    let (session, wakes) = sh("printf '\\033[?2026hfinished'", 80, 24);
+    assert!(wait_for_exit(&session, &wakes).contains("finished"));
+    assert!(!session.with_terminal(|t| t.synchronized_output()));
+}
+
+#[test]
+fn concurrent_resizes_leave_the_child_and_screen_at_the_same_size() {
+    let (session, wakes) = sh("read _; stty size", 80, 24);
+    thread::scope(|scope| {
+        let session = &session;
+        for n in 0..4 {
+            scope.spawn(move || {
+                for i in 0..12 {
+                    session.resize(80 + n, 24 + i, 0, 0).unwrap();
+                }
+            });
+        }
+    });
+    let expected = session.with_terminal(|t| format!("{} {}", t.rows(), t.cols()));
+    session.write(b"\n");
+    assert!(wait_for_exit(&session, &wakes).contains(&expected));
+}
+
+#[test]
 fn resize_updates_terminal_and_child() {
     let (session, wakes) = sh("read _; stty size; read _", 80, 24);
     session.resize(100, 40, 0, 0).unwrap();

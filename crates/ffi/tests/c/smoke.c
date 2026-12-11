@@ -4,6 +4,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <stdatomic.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -501,6 +502,10 @@ static int test_search(void) {
 }
 
 int main(void) {
+#ifdef SIGPIPE
+  /* Exercise session cleanup as a C host with the default signal disposition. */
+  CHECK(signal(SIGPIPE, SIG_DFL) != SIG_ERR);
+#endif
   if (termy_abi_version() != TERMY_ABI_VERSION) return 1;
   if (test_terminal() || test_input() || test_config() || test_session() || test_selection() ||
       test_search() || test_detect() || test_bidi() || test_protocols() || test_images())

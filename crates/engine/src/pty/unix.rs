@@ -116,16 +116,16 @@ impl Pty {
         Ok(())
     }
 
-    /// Reaps the child if it has exited. Not meant to race with [`Pty::wait`] on another thread.
+    /// Reaps the child if it has exited. Concurrent waiters share its status.
     pub fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
         self.exit.reap(self.pid, false)
     }
 
     /// Blocks until the child exits.
     pub fn wait(&self) -> io::Result<ExitStatus> {
-        self.exit
-            .reap(self.pid, true)
-            .map(|status| status.expect("blocking reap returned no status"))
+        self.exit.reap(self.pid, true).and_then(|status| {
+            status.ok_or_else(|| io::Error::other("exit notification without status"))
+        })
     }
 
     /// Sends `SIGKILL` to the child unless it has already been reaped.
@@ -151,7 +151,7 @@ impl Pty {
 
     /// An fd that becomes readable when the child exits, for use with `poll`: a pidfd on
     /// Linux, a kqueue with `EVFILT_PROC`/`NOTE_EXIT` on macOS, else a pipe closed by a helper
-    /// thread that reaps the child.
+    /// thread that observes the exit without reaping the child.
     pub fn exit_fd(&self) -> BorrowedFd<'_> {
         self.exit.fd()
     }
