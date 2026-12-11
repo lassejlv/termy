@@ -5,9 +5,11 @@
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher, RandomState};
 
-/// FxHash (multiply-rotate): fast on the short keys interned here.
+/// FxHash (multiply-rotate): fast on the short numeric keys of the style table.
+/// Not for text: words that differ only in their top bits can collide whatever
+/// the multiplier, so output could be crafted to make lookups linear.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct FxHasher(u64);
 
@@ -88,10 +90,16 @@ impl Marks {
     }
 }
 
-/// Maps keys to dense ids and back.
-pub(crate) struct Interner<K> {
+/// The hasher of the style table.
+pub(crate) type Fx = BuildHasherDefault<FxHasher>;
+
+/// Maps keys to dense ids and back. Keys hash with std's randomly keyed
+/// SipHash unless `S` says otherwise: the text interned here comes from
+/// program output, and with a fixed or multiplicative hash, crafted output
+/// can make every key collide.
+pub(crate) struct Interner<K, S = RandomState> {
     items: Vec<K>,
-    map: HashMap<K, u32, BuildHasherDefault<FxHasher>>,
+    map: HashMap<K, u32, S>,
     free: Vec<u32>,
     /// Ids below this are permanent (e.g. the default style).
     reserved: usize,
@@ -105,7 +113,7 @@ pub(crate) struct Interner<K> {
     credit: usize,
 }
 
-impl<K: Hash + Eq + Clone + Default> Interner<K> {
+impl<K: Hash + Eq + Clone + Default, S: BuildHasher + Default> Interner<K, S> {
     pub fn new(reserved: &[K], capacity: usize) -> Self {
         let mut interner = Interner {
             items: Vec::new(),

@@ -415,3 +415,53 @@ fn repeated_clusters_match_bytewise_feeding() {
         }
     }
 }
+
+#[test]
+fn crafted_hyperlinks_do_not_collide() {
+    // In each group of four 8-byte words, byte 7 is '!' in all four or 'a' in
+    // all four. Those strings have one FxHash for every multiplier, so with it
+    // each new link compared against all the others.
+    let crafted = |v: usize| {
+        let mut uri = Vec::new();
+        for group in 0..12 {
+            for word in 0..4u8 {
+                let mut bytes = *b"x/abcde!";
+                bytes[1] = b'0' + word;
+                if v >> group & 1 == 1 {
+                    bytes[7] = b'a';
+                }
+                uri.extend_from_slice(&bytes);
+            }
+        }
+        uri
+    };
+    let plain = |v: usize| {
+        let mut uri = crafted(0);
+        let n = uri.len();
+        uri[n - 16..].copy_from_slice(format!("{v:016}").as_bytes());
+        uri
+    };
+    let time = |uri: &dyn Fn(usize) -> Vec<u8>| {
+        let mut input = Vec::new();
+        for v in 0..4000 {
+            input.extend_from_slice(b"\x1b]8;;");
+            input.extend_from_slice(&uri(v));
+            input.extend_from_slice(b"\x1b\\X");
+        }
+        let mut t = Terminal::new(termy_engine::TerminalOptions {
+            cols: 200,
+            rows: 50,
+            scrollback_lines: 1000,
+            ..Default::default()
+        });
+        let start = std::time::Instant::now();
+        t.feed(&input);
+        assert!(t.hyperlink(&cell(&t, 0, 0)).is_some());
+        start.elapsed()
+    };
+    let (plain, crafted) = (time(&plain), time(&crafted));
+    assert!(
+        crafted < plain * 5,
+        "crafted links {crafted:?}, plain links {plain:?}"
+    );
+}

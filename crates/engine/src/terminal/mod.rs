@@ -37,7 +37,7 @@ pub use shell::Command;
 use crate::cell::{Cell, CellFlags};
 use crate::grid::Grid;
 use crate::input::{InputModes, MouseEncoding, MouseMode};
-use crate::intern::Interner;
+use crate::intern::{Fx, Interner};
 use crate::parser::{Params, Parser, Perform};
 use crate::style::{Color, Style, StyleId};
 use charset::Charsets;
@@ -155,7 +155,7 @@ pub struct Terminal {
     margins: Margins,
     tabs: TabStops,
     charsets: Charsets,
-    styles: Interner<StyleKey>,
+    styles: Interner<StyleKey, Fx>,
     sgr_cache: SgrCache,
     graphemes: Interner<String>,
     cluster_cache: ClusterCache,
