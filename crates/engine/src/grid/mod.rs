@@ -12,6 +12,7 @@
 mod cold;
 mod resize;
 mod row;
+mod snapshot;
 #[cfg(test)]
 mod tests;
 

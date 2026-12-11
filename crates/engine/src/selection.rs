@@ -100,6 +100,31 @@ pub(crate) struct SelectionState {
     separators: String,
 }
 
+crate::snapshot::tags!(SelectionMode {
+    Simple,
+    Word,
+    Line,
+    Block
+});
+crate::snapshot::record!(Point { line, col });
+crate::snapshot::record!(Selection { mode, anchor, span });
+
+impl Terminal {
+    pub(crate) fn restore_selection(
+        &mut self,
+        selection: Option<Selection>,
+    ) -> crate::snapshot::Result<()> {
+        let valid = |p: Point| self.lines().contains(&p.line) && p.col < self.cols();
+        if let Some(s) = selection {
+            crate::snapshot::check(
+                valid(s.anchor) && s.span.is_none_or(|(a, b)| a <= b && valid(a) && valid(b)),
+            )?;
+        }
+        self.selection.current = selection;
+        Ok(())
+    }
+}
+
 impl SelectionState {
     pub(crate) fn new(separators: String) -> SelectionState {
         SelectionState {

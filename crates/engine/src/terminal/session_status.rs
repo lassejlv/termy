@@ -120,3 +120,11 @@ fn text(value: &[u8], max: usize) -> Option<Option<String>> {
     let text = std::str::from_utf8(value).ok()?;
     (text.len() <= max && !text.chars().any(char::is_control)).then(|| Some(text.to_owned()))
 }
+
+crate::snapshot::record!(Fields {
+    indicator,
+    status,
+    status_color,
+    detail
+});
+crate::snapshot::record!(SessionStatus { fields, then });

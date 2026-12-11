@@ -283,3 +283,6 @@ fn hex_encode(bytes: &[u8], out: &mut Vec<u8>) {
         out.extend_from_slice(&[DIGITS[(b >> 4) as usize], DIGITS[(b & 15) as usize]]);
     }
 }
+
+crate::snapshot::variants!(Request { 0=>None,1=>Decrqss,2=>Xtgettcap,3=>Xtgetxres,4=>Sixel,5=>Udk,6=>Regis,7=>Restore { tabs } });
+crate::snapshot::record!(Dcs { request, data }, |v| v.data.len() <= MAX_REQUEST + 1);

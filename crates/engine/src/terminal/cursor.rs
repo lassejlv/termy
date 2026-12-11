@@ -114,3 +114,5 @@ pub(super) fn resume_wrap(x: u16, pending_wrap: bool, cols: u16) -> (u16, bool) 
         (x, pending_wrap)
     }
 }
+
+crate::snapshot::record!(Pen { style, link, protected } default { id });

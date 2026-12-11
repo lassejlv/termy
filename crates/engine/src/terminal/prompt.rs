@@ -451,3 +451,26 @@ fn ansi_c(s: &[u8], mut i: usize, out: &mut Vec<u8>) -> usize {
     }
     i
 }
+
+crate::snapshot::tags!(Redraw { All, Last, Never });
+crate::snapshot::tags!(Click {
+    Off,
+    Events,
+    RelativeEvents,
+    Line,
+    Lines
+});
+crate::snapshot::record!(
+    Prompt {
+        active,
+        eol,
+        redraw,
+        click,
+        special_keys,
+        command_line
+    },
+    |v| v
+        .command_line
+        .as_ref()
+        .is_none_or(|s| s.len() <= MAX_COMMAND_LINE)
+);

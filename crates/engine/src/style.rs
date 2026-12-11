@@ -121,6 +121,25 @@ pub struct Style {
     pub attrs: Attrs,
 }
 
+crate::snapshot::variants!(Color { 0=>Default, 1=>Indexed(i), 2=>Rgb(r,g,b) });
+crate::snapshot::record!(Style {
+    fg,
+    bg,
+    underline_color,
+    attrs
+});
+
+impl crate::snapshot::Wire for Attrs {
+    fn encode(&self, w: &mut crate::snapshot::Writer) {
+        w.put(&self.0);
+    }
+    fn decode(r: &mut crate::snapshot::Reader<'_>) -> crate::snapshot::Result<Self> {
+        let bits = r.get::<u16>()?;
+        crate::snapshot::check(bits >> Self::UNDERLINE_SHIFT <= 5)?;
+        Ok(Self(bits))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -192,3 +192,17 @@ impl Terminal {
         }
     }
 }
+
+crate::snapshot::record!(
+    Locator {
+        on,
+        one_shot,
+        pixels,
+        report_down,
+        report_up,
+        filter,
+        at,
+        buttons
+    },
+    |v| v.buttons <= 15
+);

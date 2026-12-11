@@ -39,6 +39,27 @@ fn cost(link: &Hyperlink) -> usize {
 }
 
 impl Links {
+    pub(super) fn save(&self, w: &mut crate::snapshot::Writer) {
+        self.table.save(w);
+        w.put(&self.retry_in);
+    }
+
+    pub(super) fn load(
+        &mut self,
+        r: &mut crate::snapshot::Reader<'_>,
+    ) -> crate::snapshot::Result<()> {
+        self.table.load(r)?;
+        self.retry_in = r.get()?;
+        crate::snapshot::check(self.retry_in <= RETRY_AFTER)?;
+        self.bytes = self
+            .table
+            .entries()
+            .filter(|l| !l.uri().is_empty())
+            .map(|l| cost(l))
+            .sum();
+        crate::snapshot::limit(self.bytes <= self.budget)
+    }
+
     pub fn new(budget: usize) -> Self {
         Links {
             table: Interner::new(&[Arc::default()], MAX_SIDE_ENTRIES),

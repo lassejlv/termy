@@ -131,6 +131,30 @@ impl<'a> Iterator for ParamsIter<'a> {
     }
 }
 
+impl crate::snapshot::Wire for Params {
+    fn encode(&self, w: &mut crate::snapshot::Writer) {
+        w.put(&self.len);
+        w.put(&self.subparams);
+        for &value in &self.values[..self.len as usize] {
+            w.put(&(value as u16));
+        }
+    }
+    fn decode(r: &mut crate::snapshot::Reader<'_>) -> crate::snapshot::Result<Self> {
+        let mut p = Self {
+            len: r.get()?,
+            subparams: r.get()?,
+            ..Self::default()
+        };
+        crate::snapshot::check(
+            p.len as usize <= MAX_PARAMS && p.subparams & !mask(p.len + 1) == 0,
+        )?;
+        for value in &mut p.values[..p.len as usize] {
+            *value = u32::from(r.get::<u16>()?);
+        }
+        Ok(p)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -184,3 +184,7 @@ impl Terminal {
         }
     }
 }
+
+crate::snapshot::record!(Hyperlink { id, uri }, |v| v.uri.len() <= 3 * MAX_URI
+    && v.id.len() <= 3 * MAX_LINK_ID
+    && (!v.uri.is_empty() || v.id.is_empty()));

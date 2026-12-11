@@ -18,6 +18,7 @@ mod placement;
 mod png;
 mod render;
 mod sixel;
+mod snapshot;
 mod store;
 #[cfg(test)]
 mod tests;

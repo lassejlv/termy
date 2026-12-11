@@ -448,3 +448,5 @@ fn iterm_hex(hex: &[u8]) -> Option<Rgb> {
     };
     Some(Rgb::new(channel(0)?, channel(1)?, channel(2)?))
 }
+
+crate::snapshot::record!(ColorStack { slots, depth }, |v| v.depth <= STACK);

@@ -217,3 +217,15 @@ impl Graphics {
         self.iterm.take()
     }
 }
+
+crate::snapshot::variants!(Size { 0=>Auto, 1=>Cells(n), 2=>Pixels(n), 3=>Percent(n) });
+crate::snapshot::record!(FileArgs {
+    name,
+    size,
+    width,
+    height,
+    preserve_aspect,
+    inline,
+    move_cursor
+});
+crate::snapshot::record!(Upload { args, data });

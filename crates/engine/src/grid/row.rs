@@ -347,6 +347,16 @@ impl<'a> RowMut<'a> {
     }
 }
 
+crate::snapshot::record!(
+    RowMeta {
+        len,
+        flags,
+        exit,
+        size
+    },
+    |v| v.flags & !(WRAPPED | MARK_BITS) == 0
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;

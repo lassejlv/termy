@@ -45,6 +45,7 @@ mod session_status;
 mod sgr;
 mod sgr_stack;
 mod shell;
+mod snapshot;
 mod status;
 mod styles;
 mod sync;

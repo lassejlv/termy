@@ -186,3 +186,32 @@ impl Canvas {
         }
     }
 }
+
+crate::snapshot::tags!(Mode {
+    Overlay,
+    Replace,
+    Erase,
+    Complement
+});
+crate::snapshot::record!(
+    Write {
+        color,
+        mode,
+        pattern,
+        multiplier,
+        negate
+    },
+    |v| v.color < 16 && (1..=16).contains(&v.multiplier)
+);
+crate::snapshot::record!(
+    Canvas {
+        pixels,
+        background,
+        step,
+        budget
+    },
+    |v| v.pixels.len() == WIDTH * HEIGHT
+        && v.background < 16
+        && v.pixels.iter().all(|p| *p == UNSET || *p < 16)
+        && v.budget <= super::PIXEL_BUDGET
+);

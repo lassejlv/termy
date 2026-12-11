@@ -420,3 +420,23 @@ fn one_time_password() -> String {
     };
     format!("{:016x}{:016x}", half(), half())
 }
+
+crate::snapshot::record!(ClipboardWrite { location, items, aliases } default { credential }, |v| v.items.is_empty() && v.aliases.len() <= MAX_MIMES);
+crate::snapshot::record!(
+    Writing {
+        id,
+        write,
+        encoded,
+        size
+    },
+    |v| v.encoded.len() <= MAX_MIMES
+        && v.id
+            .as_ref()
+            .is_none_or(|id| id.len() <= MAX_ID && sanitize_id(id.as_bytes()) == *id)
+        && v.encoded
+            .iter()
+            .all(|(mime, data)| mime.len() <= MAX_MIME && data.iter().copied().all(is_base64))
+        && v.size <= MAX_WRITE / 3 * 4 + 4
+        && v.size == v.encoded.iter().map(|(_, b)| b.len()).sum::<usize>()
+);
+crate::snapshot::record!(KittyClipboard { write } default { finished, read, paste_token });

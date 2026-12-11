@@ -47,6 +47,8 @@ impl KittyFlags {
     }
 }
 
+crate::snapshot::record!(KittyFlags { stack, len }, |v| v.len as usize <= DEPTH);
+
 #[cfg(test)]
 mod tests {
     use super::*;

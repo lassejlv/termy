@@ -33,6 +33,17 @@ pub enum Attention {
 #[derive(Clone, Debug, Default)]
 pub(super) struct UserVars(Vec<(String, String)>);
 
+impl crate::snapshot::Wire for UserVars {
+    fn encode(&self, w: &mut crate::snapshot::Writer) {
+        w.put(&self.0);
+    }
+    fn decode(r: &mut crate::snapshot::Reader<'_>) -> crate::snapshot::Result<Self> {
+        let vars = Self(r.get()?);
+        crate::snapshot::check(vars.0.len() <= MAX_USER_VARS)?;
+        Ok(vars)
+    }
+}
+
 impl Terminal {
     /// OSC 1337 ; command [= value]. `st` terminates replies.
     pub(super) fn osc_iterm(&mut self, rest: &[u8], st: &str) {

@@ -95,6 +95,27 @@ fn hls(h: u32, l: u32, s: u32) -> u32 {
 }
 
 impl Sixel {
+    pub(super) fn restore_limit(&mut self, budget: usize) -> crate::snapshot::Result<()> {
+        use crate::snapshot::{check, limit};
+        self.max_bytes = budget;
+        self.max_side = super::MAX_SIDE;
+        limit(self.pixels.len() <= budget / 4)?;
+        check(
+            self.register < REGISTERS
+                && self.nparams <= self.params.len()
+                && self.params.iter().all(|&p| p <= 1 << 20)
+                && self.width <= self.stride
+                && self.stride <= self.max_side
+                && self.height <= self.max_side
+                && self.pixels.len() >= (self.stride * self.height) as usize
+                && self.pixels.len() <= (self.stride * self.max_side) as usize
+                && self
+                    .pixels
+                    .len()
+                    .is_multiple_of(self.stride.max(1) as usize),
+        )
+    }
+
     /// Starts an image for DCS parameters `P2` (1 = unset pixels stay transparent) within the
     /// given limits.
     pub fn new(p2: u16, max_side: u32, max_bytes: usize) -> Self {
@@ -287,3 +308,12 @@ impl Sixel {
         })
     }
 }
+
+crate::snapshot::tags!(State {
+    Data,
+    Repeat,
+    Color,
+    Raster
+});
+crate::snapshot::record!(Sixel {palette, register, transparent, state, params, nparams,
+    x, y, width, height, pixels, stride} default {max_side, max_bytes});

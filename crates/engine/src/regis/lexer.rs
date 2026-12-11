@@ -338,3 +338,22 @@ fn matching(raw: &[u8], open: usize, l: u8, r: u8) -> usize {
     }
     raw.len()
 }
+
+crate::snapshot::variants!(State { 0=>Top, 1=>Group {depth,quote,bracket}, 2=>Bracket, 3=>Str(q), 4=>StrQuote(q), 5=>At, 6=>DefineName, 7=>Define(c,b), 8=>Hex(n) });
+crate::snapshot::record!(
+    Lexer {
+        state,
+        buf,
+        overflow,
+        command,
+        defined
+    },
+    |v| v.buf.len() <= MAX_TOKEN
+        && v.defined.is_empty()
+        && match v.state {
+            State::Define(c, _) => c.is_ascii_uppercase(),
+            State::Group { depth, .. } => depth > 0 && depth <= 1 << 24,
+            State::Hex(Some(n)) => n <= 15,
+            _ => true,
+        }
+);

@@ -11,6 +11,7 @@
 mod font;
 mod lexer;
 mod raster;
+mod snapshot;
 mod style;
 mod text;
 

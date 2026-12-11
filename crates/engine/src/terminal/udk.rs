@@ -167,6 +167,33 @@ impl Terminal {
     }
 }
 
+crate::snapshot::record!(
+    Loading {
+        clear_all,
+        lock,
+        selector,
+        string,
+        nibble,
+        invalid,
+        defined
+    },
+    |v| v.nibble.is_none_or(|n| n < 16)
+        && v.string.as_ref().is_none_or(|s| s.len() <= MAX_KEY)
+        && v.defined.len() <= SELECTORS.len()
+        && v.defined
+            .iter()
+            .all(|(i, s)| *i < SELECTORS.len() && s.len() <= MAX_KEY)
+);
+crate::snapshot::record!(
+    Udk {
+        keys,
+        locked,
+        loading
+    },
+    |v| v.keys.iter().flatten().all(|s| s.len() <= MAX_KEY)
+        && v.keys.iter().flatten().map(|s| s.len()).sum::<usize>() <= MAX_TOTAL
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;

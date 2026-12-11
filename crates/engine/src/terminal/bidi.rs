@@ -488,3 +488,6 @@ impl Terminal {
         &self.bidi.explicit_row
     }
 }
+
+crate::snapshot::tags!(Path { Default, Ltr, Rtl });
+crate::snapshot::record!(BidiState { enabled, explicit, path, autodetect, mirror_boxes, stamping } default { bidi, cache, cached_bytes, scans, clock, chars, units, levels, order, explicit_row });

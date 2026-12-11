@@ -130,6 +130,24 @@ impl Charsets {
     }
 }
 
+crate::snapshot::tags!(Charset {
+    Ascii,
+    DecSpecial,
+    Uk,
+    Latin1
+});
+crate::snapshot::record!(
+    Charsets {
+        g,
+        gl,
+        single_shift,
+        active
+    },
+    |v| v.gl < 4
+        && v.single_shift.is_none_or(|s| s < 4)
+        && v.active == (v.g[v.gl as usize] != Charset::Ascii || v.single_shift.is_some())
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;

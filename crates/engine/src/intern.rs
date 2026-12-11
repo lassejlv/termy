@@ -232,6 +232,64 @@ impl<K: Hash + Eq + Clone + Default, S: BuildHasher + Default> Interner<K, S> {
     }
 }
 
+impl<K: Hash + Eq + Clone + Default + crate::snapshot::Wire, S: BuildHasher + Default>
+    Interner<K, S>
+{
+    pub(crate) fn save(&self, w: &mut crate::snapshot::Writer) {
+        w.charge(self.items.len(), 96 + size_of::<K>() * 3);
+        w.put(&self.items);
+        w.put(&self.free);
+        w.put(&self.collect_at);
+        w.put(&self.credit);
+    }
+
+    pub(crate) fn load(
+        &mut self,
+        r: &mut crate::snapshot::Reader<'_>,
+    ) -> crate::snapshot::Result<()> {
+        use crate::snapshot::{check, limit};
+        let n = r.count(self.capacity.min(1 << 20))?;
+        r.charge(n, 96 + size_of::<K>() * 3)?;
+        let items = (0..n)
+            .map(|_| r.get())
+            .collect::<crate::snapshot::Result<Vec<K>>>()?;
+        let free_len = r.count(n)?;
+        r.charge(free_len, 4)?;
+        let free = (0..free_len)
+            .map(|_| r.get())
+            .collect::<crate::snapshot::Result<Vec<u32>>>()?;
+        let collect_at = r.get::<usize>()?;
+        let credit = r.get::<usize>()?;
+        check(
+            items.starts_with(&self.items[..self.reserved])
+                && free.len() <= n
+                && collect_at <= self.capacity,
+        )?;
+        limit(credit <= 1 << 27)?;
+        let mut dead = vec![false; n];
+        for &id in &free {
+            let i = id as usize;
+            check(i >= self.reserved && i < n && !dead[i] && items[i] == K::default())?;
+            dead[i] = true;
+        }
+        self.map.clear();
+        for (i, item) in items.iter().enumerate() {
+            if !dead[i] {
+                check(self.map.insert(item.clone(), i as u32).is_none())?;
+            }
+        }
+        self.items = items;
+        self.free = free;
+        self.collect_at = collect_at;
+        self.credit = credit;
+        Ok(())
+    }
+
+    pub(crate) fn entries(&self) -> impl Iterator<Item = &K> {
+        self.map.keys()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

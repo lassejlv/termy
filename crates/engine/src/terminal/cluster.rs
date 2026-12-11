@@ -205,6 +205,14 @@ pub(super) struct ClusterText {
 }
 
 impl ClusterText {
+    pub(super) fn from_text(s: &str) -> Self {
+        let mut text = Self::default();
+        for c in s.chars() {
+            text.push(c);
+        }
+        text
+    }
+
     fn clear(&mut self) {
         self.len = 0;
     }
@@ -373,3 +381,14 @@ impl Terminal {
         }
     }
 }
+
+crate::snapshot::record!(
+    Cluster {
+        x,
+        y,
+        base,
+        prev,
+        state
+    },
+    |v| v.state & !(ACTIVE | WIDE | EXTENDED | 0x3ff) == 0 && (v.active() || v.state == 0)
+);

@@ -107,6 +107,68 @@ pub(super) struct Store {
 }
 
 impl Store {
+    pub(super) fn save(&self, w: &mut crate::snapshot::Writer) {
+        w.put(&self.next);
+        w.put(&self.clock);
+        let mut ids = self.ids();
+        ids.sort_unstable();
+        w.charge(ids.len(), 384);
+        w.put(&ids.len());
+        for id in ids {
+            w.put(&id);
+            w.put(&self.images[&id.0]);
+        }
+    }
+
+    pub(super) fn load(
+        &mut self,
+        r: &mut crate::snapshot::Reader<'_>,
+    ) -> crate::snapshot::Result<()> {
+        use crate::snapshot::{check, limit};
+        self.next = r.get()?;
+        self.clock = r.get()?;
+        check(self.next > 0 && self.next < 1 << 62 && self.clock < 1 << 62)?;
+        let n = r.count((self.limit / IMAGE_OVERHEAD).min(1 << 20))?;
+        r.charge(n, 384)?;
+        for _ in 0..n {
+            let id = r.get::<ImageId>()?;
+            r.blob_limit = self.limit - self.used;
+            let img = r.get::<Image>()?;
+            check(
+                id.0 < self.next
+                    && img.screen < 2
+                    && img.used <= self.clock
+                    && img.order < self.next,
+            )?;
+            check(
+                (1..=super::MAX_SIDE).contains(&img.width)
+                    && (1..=super::MAX_SIDE).contains(&img.height),
+            )?;
+            check(img.current < img.frames.len() && img.frames.len() <= MAX_FRAMES)?;
+            let size = img.width as usize * img.height as usize * 4;
+            check(img.frames.iter().all(|f| f.rgba.len() == size))?;
+            check(
+                img.version < 1 << 31
+                    && img.loops < 1 << 31
+                    && img.shown_at.is_none_or(|t| t < 1 << 62),
+            )?;
+            let bytes = img.cost();
+            limit(bytes <= self.limit - self.used)?;
+            self.used += bytes;
+            if img.client_id == 0 {
+                self.anonymous[img.screen].insert(id);
+            } else {
+                check(
+                    self.by_client[img.screen]
+                        .insert(img.client_id, id.0)
+                        .is_none(),
+                )?;
+            }
+            check(self.images.insert(id.0, img).is_none())?;
+        }
+        Ok(())
+    }
+
     pub fn new(limit: usize) -> Self {
         Store {
             images: HashMap::new(),

@@ -135,6 +135,37 @@ impl Perform for Marker {
     }
 }
 
+impl crate::snapshot::Wire for SyncUpdate {
+    fn encode(&self, w: &mut crate::snapshot::Writer) {
+        w.put(&self.deadline.is_some());
+        if self.deadline.is_some() {
+            w.put(&self.bytes);
+            w.put(&self.scanner);
+            w.put(&self.marker.dcs_query);
+        }
+    }
+
+    fn decode(r: &mut crate::snapshot::Reader<'_>) -> crate::snapshot::Result<Self> {
+        if !r.get::<bool>()? {
+            return Ok(Self::default());
+        }
+        let bytes = r.get::<Vec<u8>>()?;
+        crate::snapshot::limit(bytes.len() < MAX_SYNC_BYTES)?;
+        let now = Instant::now();
+        Ok(Self {
+            bytes,
+            scanner: r.get()?,
+            marker: Marker {
+                dcs_query: r.get()?,
+                ..Marker::default()
+            },
+            started: Some(now),
+            deadline: Some(now + SYNC_TIMEOUT),
+            ..Self::default()
+        })
+    }
+}
+
 impl Terminal {
     /// Mode 2026 was set: hold what follows, unless it is the held bytes being parsed.
     pub(super) fn begin_sync(&mut self) {

@@ -13,6 +13,7 @@ macro_rules! shapes {
         /// A mouse pointer shape: the CSS `cursor` keywords.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum PointerShape { $($variant),* }
+        crate::snapshot::tags!(PointerShape { $($variant),* });
 
         impl PointerShape {
             const ALL: &[PointerShape] = &[$(PointerShape::$variant),*];

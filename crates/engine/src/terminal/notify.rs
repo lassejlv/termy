@@ -77,6 +77,23 @@ pub struct DesktopNotification {
 #[derive(Clone, Debug, Default)]
 pub(super) struct Pending(VecDeque<(String, DesktopNotification)>);
 
+impl crate::snapshot::Wire for Pending {
+    fn encode(&self, w: &mut crate::snapshot::Writer) {
+        w.put(&self.0.len());
+        for entry in &self.0 {
+            w.put(entry);
+        }
+    }
+    fn decode(r: &mut crate::snapshot::Reader<'_>) -> crate::snapshot::Result<Self> {
+        let n = r.count(MAX_PENDING)?;
+        Ok(Self(
+            (0..n)
+                .map(|_| r.get())
+                .collect::<crate::snapshot::Result<_>>()?,
+        ))
+    }
+}
+
 /// The metadata of one OSC 99 chunk.
 struct Meta<'a> {
     pairs: Vec<(u8, &'a [u8])>,

@@ -16,6 +16,7 @@ mod search;
 mod selection;
 pub mod session;
 pub mod shell_integration;
+mod snapshot;
 mod style;
 mod terminal;
 pub mod width;
@@ -34,6 +35,7 @@ pub use pty::{Pty, PtyOptions, process_name};
 pub use search::{Case, Direction, Match, Point, Query, RegexError};
 pub use selection::{DEFAULT_WORD_SEPARATORS, Selection, SelectionMode};
 pub use session::{OutputTap, Session, SessionOptions};
+pub use snapshot::{SNAPSHOT_VERSION, SnapshotError};
 pub use style::{Attrs, Color, Style, StyleId, Underline};
 pub use terminal::{
     Attention, BlockedKind, ClipboardCredential, ClipboardError, ClipboardMimeRead,

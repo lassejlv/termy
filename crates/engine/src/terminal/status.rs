@@ -138,6 +138,18 @@ pub struct ProgramStatus {
     session: bool,
 }
 
+crate::snapshot::record!(StatusRecord {
+    id,
+    state,
+    kind,
+    progress,
+    app,
+    title,
+    msg,
+    indicator,
+    title_color
+});
+
 impl ProgramStatus {
     /// Every record, least recently updated first.
     pub fn records(&self) -> &[StatusRecord] {
@@ -387,3 +399,15 @@ fn text(encoded: &[u8], max_encoded: usize, max: usize) -> Option<String> {
     let text = String::from_utf8(base64::decode(encoded)?).ok()?;
     (text.len() <= max && !text.chars().any(char::is_control)).then_some(text)
 }
+
+crate::snapshot::record!(
+    ProgramStatus {
+        records,
+        native,
+        session
+    },
+    |v| v.records.len() <= MAX_RECORDS
+        && v.records
+            .iter()
+            .all(|r| r.id.len() <= MAX_ID && r.progress.is_none_or(|p| p <= 100))
+);

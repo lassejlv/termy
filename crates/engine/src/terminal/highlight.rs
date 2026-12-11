@@ -120,3 +120,6 @@ impl Terminal {
         }
     }
 }
+
+crate::snapshot::record!(Highlight { start, end, rows }, |v| v.rows.0 <= v.rows.1
+    && v.rows.1 < Terminal::MAX_SIZE);

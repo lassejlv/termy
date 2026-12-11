@@ -70,6 +70,14 @@ impl TabStops {
     }
 }
 
+crate::snapshot::record!(TabStops { bits, cols }, |v| v.bits.len()
+    == (v.cols as usize).div_ceil(64));
+impl TabStops {
+    pub(super) fn width(&self) -> u16 {
+        self.cols
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

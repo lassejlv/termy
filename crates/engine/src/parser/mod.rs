@@ -20,6 +20,7 @@
 
 mod params;
 mod scan;
+mod snapshot;
 #[cfg(test)]
 mod tests;
 mod utf8;

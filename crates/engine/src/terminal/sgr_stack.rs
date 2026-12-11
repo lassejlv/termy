@@ -129,3 +129,11 @@ fn intersect(a: Style, b: Style) -> Style {
     }
     style
 }
+
+crate::snapshot::record!(Saved {
+    style,
+    attrs,
+    underline,
+    fg,
+    bg
+});
