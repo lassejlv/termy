@@ -1,0 +1,232 @@
+/* End-to-end check of the C ABI from C: terminal, rendering, input, config, session.
+ * Built and run by tests/c_abi.rs; prints "smoke: ok" on success. */
+#define _POSIX_C_SOURCE 200809L
+
+#include <stdatomic.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+#include "termy.h"
+
+#define CHECK(cond)                                                                  \
+  do {                                                                               \
+    if (!(cond)) {                                                                   \
+      fprintf(stderr, "%s:%d: CHECK(%s) failed (last error: %s)\n", __FILE__, __LINE__, \
+              #cond, termy_last_error_message());                                    \
+      return 1;                                                                      \
+    }                                                                                \
+  } while (0)
+
+#define FEED(t, s) CHECK(termy_terminal_feed((t), (const uint8_t *)(s), strlen(s)) == TERMY_OK)
+
+static int bytes_eq(const void *p, size_t len, const char *want) {
+  return len == strlen(want) && (len == 0 || memcmp(p, want, len) == 0);
+}
+
+static int test_terminal(void) {
+  termy_terminal_t *t = termy_terminal_new(20, 3, 100);
+  CHECK(t != NULL);
+  CHECK(termy_terminal_new(0, 3, 0) == NULL);
+  CHECK(termy_terminal_cols(t) == 20 && termy_terminal_rows(t) == 3);
+
+  FEED(t, "\x1b[1;31mred\x1b[0m \x1b[38;2;1;2;3mrgb\x1b[0m\r\n");
+  FEED(t, "\xe4\xb8\xad" "e\xcc\x81" "\x1b]2;hello\x07\x07");
+
+  termy_row_t row;
+  CHECK(termy_terminal_row(t, 0, &row) == TERMY_OK);
+  CHECK(row.len == 7 && row.cols == 20 && !row.wrapped);
+  CHECK(row.cells[0].content == 'r' && row.cells[3].content == ' ');
+  termy_style_t style;
+  CHECK(termy_terminal_style(t, row.cells[0].style, &style) == TERMY_OK);
+  CHECK(style.attrs == TERMY_ATTR_BOLD);
+  CHECK(style.fg.tag == TERMY_COLOR_INDEXED && style.fg.index == 1);
+  CHECK(style.fg.rgb.r == 0xcd && style.fg.rgb.g == 0 && style.fg.rgb.b == 0);
+  CHECK(termy_terminal_style(t, row.cells[4].style, &style) == TERMY_OK);
+  CHECK(style.fg.tag == TERMY_COLOR_RGB && style.fg.rgb.r == 1 && style.fg.rgb.b == 3);
+  CHECK(style.bg.tag == TERMY_COLOR_DEFAULT);
+  CHECK(termy_terminal_row(t, 3, &row) == TERMY_ERR_INVALID);
+
+  CHECK(termy_terminal_row(t, 1, &row) == TERMY_OK);
+  CHECK(row.cells[0].content == 0x4e2d && row.cells[0].flags == TERMY_CELL_WIDE);
+  CHECK(row.cells[1].flags == TERMY_CELL_WIDE_SPACER);
+  CHECK(row.cells[2].flags & TERMY_CELL_GRAPHEME);
+  const char *cluster;
+  size_t cluster_len;
+  CHECK(termy_terminal_grapheme(t, row.cells[2], &cluster, &cluster_len) == TERMY_OK);
+  CHECK(bytes_eq(cluster, cluster_len, "e\xcc\x81"));
+
+  termy_run_t runs[8];
+  uint8_t text[64];
+  size_t n_runs, n_text;
+  CHECK(termy_terminal_row_runs(t, 0, runs, 8, &n_runs, text, sizeof text, &n_text) == TERMY_OK);
+  CHECK(n_runs == 3 && bytes_eq(text, n_text, "red rgb"));
+  CHECK(runs[2].col == 4 && runs[2].width == 3 && runs[2].text_offset == 4);
+  CHECK(termy_terminal_row_runs(t, 0, runs, 1, &n_runs, text, 64, &n_text) ==
+        TERMY_ERR_BUFFER_TOO_SMALL);
+
+  size_t title_len;
+  const char *title = termy_terminal_title(t, &title_len);
+  CHECK(bytes_eq(title, title_len, "hello"));
+  termy_event_t ev;
+  CHECK(termy_terminal_next_event(t, &ev) && ev.kind == TERMY_EVENT_TITLE);
+  CHECK(bytes_eq(ev.data, ev.len, "hello"));
+  CHECK(termy_terminal_next_event(t, &ev) && ev.kind == TERMY_EVENT_BELL);
+  CHECK(!termy_terminal_next_event(t, &ev));
+
+  termy_cursor_t cursor;
+  CHECK(termy_terminal_cursor(t, &cursor) == TERMY_OK);
+  CHECK(cursor.x == 3 && cursor.y == 1 && cursor.visible && cursor.shape == TERMY_CURSOR_BLOCK);
+
+  FEED(t, "\x1b[6n");
+  uint8_t reply[32];
+  size_t reply_len;
+  CHECK(termy_terminal_read_output(t, reply, sizeof reply, &reply_len) == TERMY_OK);
+  CHECK(bytes_eq(reply, reply_len, "\x1b[2;4R"));
+
+  CHECK(termy_terminal_clear_damage(t) == TERMY_OK);
+  FEED(t, "\x1b[3;1Hz");
+  uint16_t dirty[3];
+  CHECK(termy_terminal_dirty_rows(t, dirty, 3) == 1 && dirty[0] == 2);
+
+  termy_palette_t palette;
+  CHECK(termy_terminal_palette(t, &palette) == TERMY_OK);
+  palette.colors[1] = (termy_rgb_t){1, 2, 3};
+  CHECK(termy_terminal_set_palette(t, &palette) == TERMY_OK);
+  CHECK(termy_terminal_row(t, 0, &row) == TERMY_OK);
+  CHECK(termy_terminal_style(t, row.cells[0].style, &style) == TERMY_OK);
+  CHECK(style.fg.rgb.r == 1 && style.fg.rgb.g == 2 && style.fg.rgb.b == 3);
+
+  CHECK(termy_terminal_feed(NULL, (const uint8_t *)"x", 1) == TERMY_ERR_NULL);
+  CHECK(termy_terminal_cursor(t, NULL) == TERMY_ERR_NULL);
+  termy_terminal_free(t);
+  termy_terminal_free(NULL);
+  return 0;
+}
+
+static int test_input(void) {
+  termy_input_modes_t modes;
+  memset(&modes, 0, sizeof modes);
+  uint8_t buf[32];
+  size_t len;
+
+  termy_key_event_t key;
+  memset(&key, 0, sizeof key);
+  key.key = TERMY_KEY_ENTER;
+  CHECK(termy_encode_key(&key, &modes, buf, sizeof buf, &len) == TERMY_OK);
+  CHECK(bytes_eq(buf, len, "\r"));
+  key.key = TERMY_KEY_CHAR;
+  key.codepoint = 'c';
+  key.mods = TERMY_MOD_CTRL;
+  CHECK(termy_encode_key(&key, &modes, buf, sizeof buf, &len) == TERMY_OK);
+  CHECK(bytes_eq(buf, len, "\x03"));
+  key.key = TERMY_KEY_UP;
+  key.mods = 0;
+  modes.app_cursor = true;
+  CHECK(termy_encode_key(&key, &modes, buf, sizeof buf, &len) == TERMY_OK);
+  CHECK(bytes_eq(buf, len, "\x1bOA"));
+  key.key = TERMY_KEY_F(12);
+  key.mods = TERMY_MOD_SHIFT;
+  CHECK(termy_encode_key(&key, &modes, buf, 2, &len) == TERMY_ERR_BUFFER_TOO_SMALL && len == 7);
+  key.key = 9999;
+  CHECK(termy_encode_key(&key, &modes, buf, sizeof buf, &len) == TERMY_ERR_INVALID);
+
+  termy_mouse_event_t mouse = {TERMY_MOUSE_PRESS, TERMY_MOUSE_BUTTON_LEFT, 0, 4, 1};
+  CHECK(termy_encode_mouse(&mouse, &modes, buf, sizeof buf, &len) == TERMY_OK && len == 0);
+  modes.mouse = TERMY_MOUSE_MODE_NORMAL;
+  modes.mouse_encoding = TERMY_MOUSE_ENCODING_SGR;
+  CHECK(termy_encode_mouse(&mouse, &modes, buf, sizeof buf, &len) == TERMY_OK);
+  CHECK(bytes_eq(buf, len, "\x1b[<0;5;2M"));
+
+  modes.bracketed_paste = true;
+  CHECK(termy_encode_paste("a\nb", 3, &modes, buf, sizeof buf, &len) == TERMY_OK);
+  CHECK(bytes_eq(buf, len, "\x1b[200~a\rb\x1b[201~"));
+  CHECK(termy_encode_focus(true, &modes, buf, sizeof buf, &len) == TERMY_OK && len == 0);
+  return 0;
+}
+
+static int test_config(void) {
+  const char *src = "[font]\nsize = 16\nbogus = 1\n[theme]\nforeground = \"#ff0000\"\n";
+  termy_config_t *config;
+  CHECK(termy_config_parse(src, strlen(src), &config) == TERMY_OK);
+  termy_font_config_t font;
+  CHECK(termy_config_font(config, &font) == TERMY_OK);
+  CHECK(font.size == 16.0f && bytes_eq(font.family, font.family_len, "JetBrains Mono"));
+  CHECK(termy_config_warning_count(config) == 1);
+  termy_config_warning_t warning;
+  CHECK(termy_config_warning(config, 0, &warning) == TERMY_OK && warning.line == 3);
+  termy_theme_t theme;
+  CHECK(termy_config_theme(config, &theme) == TERMY_OK);
+  CHECK(theme.foreground.r == 0xff && theme.foreground.g == 0);
+
+  termy_terminal_t *t = termy_terminal_new_with_config(config, 10, 2);
+  termy_config_free(config);
+  CHECK(t != NULL);
+  termy_style_t style;
+  CHECK(termy_terminal_style(t, 0, &style) == TERMY_OK && style.fg.rgb.r == 0xff);
+  termy_terminal_free(t);
+
+  CHECK(termy_config_parse("[font", 5, &config) == TERMY_ERR_PARSE && config == NULL);
+  CHECK(strstr(termy_last_error_message(), "1:") != NULL);
+  return 0;
+}
+
+static atomic_int wakes;
+
+static void on_wake(void *userdata) {
+  (void)userdata;
+  atomic_fetch_add(&wakes, 1);
+}
+
+struct capture {
+  uint8_t text[256];
+  size_t len;
+  termy_result_t rc;
+};
+
+static void read_screen(termy_terminal_t *t, void *userdata) {
+  struct capture *c = userdata;
+  c->rc = termy_terminal_text(t, c->text, sizeof c->text, &c->len);
+}
+
+static void sleep_ms(long ms) {
+  struct timespec ts = {0, ms * 1000000L};
+  nanosleep(&ts, NULL);
+}
+
+static int test_session(void) {
+  const char *args[] = {"-c", "printf hi"};
+  termy_session_options_t opts;
+  memset(&opts, 0, sizeof opts);
+  opts.cols = 20;
+  opts.rows = 3;
+  opts.program = "/bin/sh";
+  opts.args = args;
+  opts.args_len = 2;
+
+  termy_session_t *s;
+  CHECK(termy_session_new(NULL, &opts, on_wake, NULL, &s) == TERMY_OK && s != NULL);
+  for (int i = 0; i < 2000 && (atomic_load(&wakes) == 0 || termy_session_is_alive(s)); i++)
+    sleep_ms(5);
+  CHECK(atomic_load(&wakes) > 0);
+  CHECK(!termy_session_is_alive(s));
+
+  struct capture capture = {{0}, 0, 99};
+  CHECK(termy_session_with_terminal(s, read_screen, &capture) == TERMY_OK);
+  CHECK(capture.rc == TERMY_OK && bytes_eq(capture.text, capture.len, "hi"));
+  termy_exit_status_t status;
+  CHECK(termy_session_exit_status(s, &status) == TERMY_OK);
+  CHECK(status.exited && status.code == 0 && status.signal == 0);
+  termy_session_free(s);
+
+  opts.cols = 0;
+  CHECK(termy_session_new(NULL, &opts, NULL, NULL, &s) == TERMY_ERR_INVALID && s == NULL);
+  return 0;
+}
+
+int main(void) {
+  if (termy_abi_version() != TERMY_ABI_VERSION) return 1;
+  if (test_terminal() || test_input() || test_config() || test_session()) return 1;
+  printf("smoke: ok\n");
+  return 0;
+}

@@ -1,0 +1,681 @@
+/*
+ * termy.h: C ABI of the Termy terminal engine (termy-ffi).
+ *
+ * Link libtermy (cdylib) or libtermy.a (staticlib; on Linux also link
+ * -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc).
+ * Hand-written; a test keeps it in sync with the Rust side (functions, constants, layouts).
+ *
+ * Conventions
+ * - Every symbol is prefixed termy_, every type is termy_*_t. Enumerations are fixed-width
+ *   integer typedefs with #define constants, so their size never depends on the compiler.
+ * - Functions that can fail return termy_result_t. Pure queries return their value directly
+ *   and return 0 / false / NULL when the handle is NULL. No function is undefined behaviour
+ *   on a NULL pointer: NULL arguments give TERMY_ERR_NULL (or the zero value).
+ * - Byte buffers are (pointer, length) pairs. A pointer may be NULL when its length is 0.
+ *   Strings the library returns are UTF-8 (pointer, length) and NOT NUL-terminated, unless a
+ *   function says otherwise. Strings the library takes as const char * alone are
+ *   NUL-terminated UTF-8.
+ * - Caller buffers ("buf, cap, len"): *len always receives the full size needed. When that is
+ *   more than cap the call returns TERMY_ERR_BUFFER_TOO_SMALL and writes nothing useful;
+ *   call again with a larger buffer. buf may be NULL when cap is 0 (size query).
+ * - Handles are created by termy_*_new / termy_*_load* and released by the matching
+ *   termy_*_free, which accepts NULL. Never free a handle twice or use it after free.
+ * - Borrowed pointers into a handle (rows, titles, strings, events) stay valid until the
+ *   next call that mutates that handle (feed, resize, scroll, clear, set, next_event, free).
+ *   Functions taking a const handle never invalidate them.
+ * - Panics: a bug inside the library returns TERMY_ERR_PANIC in debug builds (the handle
+ *   involved should then be freed); release builds are compiled with panic=abort and abort
+ *   the process. Invalid arguments never reach a panic.
+ *
+ * Threading
+ * - termy_terminal_t is not thread-safe: use it from one thread at a time (it may move
+ *   between threads).
+ * - termy_config_t is immutable after creation: any thread may read it concurrently.
+ * - termy_session_t functions are thread-safe, except termy_session_free, which must not
+ *   race with other calls on the same session.
+ * - Encoders (termy_encode_*) are pure and thread-safe.
+ * - termy_last_error_message is per thread.
+ */
+#ifndef TERMY_H
+#define TERMY_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#define TERMY_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
+#else
+#define TERMY_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
+#endif
+
+/* ------------------------------------------------------------------------------------------
+ * Version and errors
+ * ---------------------------------------------------------------------------------------- */
+
+/* Bumped on every incompatible change to this header. Compare with termy_abi_version(). */
+#define TERMY_ABI_VERSION 1
+
+typedef uint32_t termy_result_t;
+#define TERMY_OK 0
+#define TERMY_ERR_NULL 1             /* a required pointer argument was NULL */
+#define TERMY_ERR_INVALID 2          /* an argument is out of range or malformed */
+#define TERMY_ERR_BUFFER_TOO_SMALL 3 /* *len holds the size needed */
+#define TERMY_ERR_NOT_FOUND 4        /* no such item (index past the end, no grapheme, ...) */
+#define TERMY_ERR_IO 5               /* an OS call failed; see termy_last_error_message */
+#define TERMY_ERR_PARSE 6            /* invalid config syntax; see termy_last_error_message */
+#define TERMY_ERR_BUSY 7             /* re-entrant call from inside a session callback */
+#define TERMY_ERR_PANIC 8            /* internal bug (debug builds only) */
+
+/* The ABI version the library was built with (TERMY_ABI_VERSION). */
+uint32_t termy_abi_version(void);
+
+/* The library version, e.g. "0.1.0". NUL-terminated, static. */
+const char *termy_version(void);
+
+/* Message for the last failed call on this thread, NUL-terminated; "" if none was recorded.
+ * Set by calls that fail with IO, parse, and some invalid-argument errors. Valid until the
+ * next failing call on this thread. */
+const char *termy_last_error_message(void);
+
+/* ------------------------------------------------------------------------------------------
+ * Handles
+ * ---------------------------------------------------------------------------------------- */
+
+typedef struct termy_terminal_t termy_terminal_t; /* screen model; see Terminal below */
+typedef struct termy_session_t termy_session_t;   /* shell + pty + terminal + IO thread */
+typedef struct termy_config_t termy_config_t;     /* parsed config.toml, immutable */
+
+/* ------------------------------------------------------------------------------------------
+ * Config
+ * ---------------------------------------------------------------------------------------- */
+
+typedef struct termy_rgb_t {
+  uint8_t r, g, b;
+} termy_rgb_t;
+
+typedef uint32_t termy_cursor_shape_t;
+#define TERMY_CURSOR_BLOCK 0
+#define TERMY_CURSOR_UNDERLINE 1
+#define TERMY_CURSOR_BAR 2
+
+/* A problem that did not stop the config from loading. line/col are 1-based, 0 when the
+ * warning concerns the whole file. message borrows from the config handle. */
+typedef struct termy_config_warning_t {
+  uint32_t line;
+  uint32_t col;
+  const char *message;
+  size_t message_len;
+} termy_config_warning_t;
+
+typedef struct termy_font_config_t {
+  const char *family; /* borrowed from the config */
+  size_t family_len;
+  float size;        /* points */
+  float line_height; /* multiple of the font's natural line height */
+} termy_font_config_t;
+
+typedef struct termy_window_config_t {
+  uint16_t padding_x; /* logical pixels between window edge and grid */
+  uint16_t padding_y;
+  float opacity; /* 0 (transparent) to 1 (opaque) */
+} termy_window_config_t;
+
+typedef struct termy_cursor_config_t {
+  termy_cursor_shape_t shape;
+  bool blink;
+} termy_cursor_config_t;
+
+/* program is NULL (and program_len 0) when the user's login shell should run. Read the
+ * arguments and environment with termy_config_shell_arg / termy_config_shell_env. */
+typedef struct termy_shell_config_t {
+  const char *program;
+  size_t program_len;
+  size_t args_len;
+  size_t env_len;
+} termy_shell_config_t;
+
+typedef struct termy_theme_t {
+  termy_rgb_t foreground;
+  termy_rgb_t background;
+  termy_rgb_t cursor;
+  termy_rgb_t selection;
+  termy_rgb_t palette[16]; /* ANSI colors 0-15 */
+} termy_theme_t;
+
+/* Every constructor writes the new handle (or NULL on failure) to *out. Free it with
+ * termy_config_free. */
+
+/* The built-in defaults. */
+termy_result_t termy_config_new_default(termy_config_t **out);
+
+/* Loads termy_config_default_path(). Never fails on a missing or broken file: a missing
+ * file gives the defaults, an unreadable or invalid one the defaults plus a warning. */
+termy_result_t termy_config_load(termy_config_t **out);
+
+/* Loads a file. TERMY_ERR_IO when it cannot be read, TERMY_ERR_PARSE on a syntax error;
+ * unknown keys and bad values only produce warnings. path: NUL-terminated UTF-8. */
+termy_result_t termy_config_load_file(const char *path, termy_config_t **out);
+
+/* Parses TOML text (UTF-8, len bytes). TERMY_ERR_PARSE on a syntax error; the message has
+ * the line:column. */
+termy_result_t termy_config_parse(const char *src, size_t len, termy_config_t **out);
+
+void termy_config_free(termy_config_t *config);
+
+/* The config file location ($XDG_CONFIG_HOME/termy/config.toml, ...), as bytes into buf.
+ * TERMY_ERR_NOT_FOUND when no location can be determined (no HOME). */
+termy_result_t termy_config_default_path(uint8_t *buf, size_t cap, size_t *len);
+
+size_t termy_config_warning_count(const termy_config_t *config);
+/* TERMY_ERR_NOT_FOUND when index >= termy_config_warning_count. */
+termy_result_t termy_config_warning(const termy_config_t *config, size_t index,
+                                    termy_config_warning_t *out);
+
+/* Accessors. Strings borrow from the config and live as long as it. */
+termy_result_t termy_config_font(const termy_config_t *config, termy_font_config_t *out);
+termy_result_t termy_config_window(const termy_config_t *config, termy_window_config_t *out);
+termy_result_t termy_config_cursor(const termy_config_t *config, termy_cursor_config_t *out);
+size_t termy_config_scrollback_lines(const termy_config_t *config);
+termy_result_t termy_config_shell(const termy_config_t *config, termy_shell_config_t *out);
+/* TERMY_ERR_NOT_FOUND when index >= args_len. */
+termy_result_t termy_config_shell_arg(const termy_config_t *config, size_t index,
+                                      const char **ptr, size_t *len);
+/* TERMY_ERR_NOT_FOUND when index >= env_len. */
+termy_result_t termy_config_shell_env(const termy_config_t *config, size_t index,
+                                      const char **key, size_t *key_len, const char **value,
+                                      size_t *value_len);
+termy_result_t termy_config_theme(const termy_config_t *config, termy_theme_t *out);
+
+/* ------------------------------------------------------------------------------------------
+ * Terminal
+ *
+ * A terminal parses bytes (termy_terminal_feed) into a screen of rows x cols cells plus
+ * scrollback. Coordinates are 0-based. "Viewport" rows are what to draw: the screen scrolled
+ * termy_terminal_display_offset() lines back into history.
+ * ---------------------------------------------------------------------------------------- */
+
+/* A new terminal with xterm colors, or NULL when cols or rows is 0. scrollback: lines of
+ * history kept (0 for none). */
+termy_terminal_t *termy_terminal_new(uint16_t cols, uint16_t rows, size_t scrollback);
+
+/* A new terminal with the config's scrollback, cursor and theme (config may be NULL for the
+ * defaults; it is not retained). NULL when cols or rows is 0. */
+termy_terminal_t *termy_terminal_new_with_config(const termy_config_t *config, uint16_t cols,
+                                                 uint16_t rows);
+
+/* Frees a terminal from termy_terminal_new*. Ignores NULL and the borrowed terminal of a
+ * session callback (sessions own theirs). */
+void termy_terminal_free(termy_terminal_t *terminal);
+
+/* Parses and applies len bytes of program output. Escape sequences may be split across
+ * calls. Never fails on any byte content. */
+termy_result_t termy_terminal_feed(termy_terminal_t *terminal, const uint8_t *bytes, size_t len);
+
+/* Resizes; the primary screen reflows soft-wrapped lines. TERMY_ERR_INVALID for a 0 size.
+ * Marks everything damaged. */
+termy_result_t termy_terminal_resize(termy_terminal_t *terminal, uint16_t cols, uint16_t rows);
+
+uint16_t termy_terminal_cols(const termy_terminal_t *terminal);
+uint16_t termy_terminal_rows(const termy_terminal_t *terminal);
+
+typedef struct termy_cursor_t {
+  uint16_t x; /* column */
+  uint16_t y; /* screen row; the viewport row is y + termy_terminal_display_offset() */
+  termy_cursor_shape_t shape;
+  bool visible; /* DECTCEM */
+  bool blinking;
+} termy_cursor_t;
+
+termy_result_t termy_terminal_cursor(const termy_terminal_t *terminal, termy_cursor_t *out);
+
+/* The window title (OSC 0/2) as UTF-8, *len bytes, not NUL-terminated. Borrowed. Returns
+ * NULL when terminal or len is NULL. */
+const char *termy_terminal_title(const termy_terminal_t *terminal, size_t *len);
+
+/* Moves up to cap bytes of pending replies (to DA, DSR, OSC queries, ...) into buf and sets
+ * *len to the number moved; call until *len is 0. Write them to the program's input.
+ * Session terminals never have pending replies: the session sends them itself. */
+termy_result_t termy_terminal_read_output(termy_terminal_t *terminal, uint8_t *buf, size_t cap,
+                                          size_t *len);
+
+typedef uint32_t termy_event_kind_t;
+#define TERMY_EVENT_TITLE 1           /* data: new title (UTF-8) */
+#define TERMY_EVENT_BELL 2            /* BEL */
+#define TERMY_EVENT_CLIPBOARD_STORE 3 /* OSC 52 write: put data on clipboard selection */
+#define TERMY_EVENT_CLIPBOARD_LOAD 4  /* OSC 52 read: answer with termy_encode_clipboard_reply */
+#define TERMY_EVENT_CWD 5             /* OSC 7: data is the working directory path (UTF-8) */
+
+typedef struct termy_event_t {
+  termy_event_kind_t kind;
+  uint8_t selection;   /* clipboard events: 'c' clipboard, 'p' primary, 's' selection, ... */
+  const uint8_t *data; /* NULL when len is 0 */
+  size_t len;
+} termy_event_t;
+
+/* Pops the oldest pending event into *out; false when there is none (or on NULL). The data
+ * stays valid until the next termy_terminal_next_event call or until the terminal is freed
+ * (for a session terminal, until the session is freed). */
+bool termy_terminal_next_event(termy_terminal_t *terminal, termy_event_t *out);
+
+bool termy_terminal_is_alt_screen(const termy_terminal_t *terminal);
+/* DECSCNM: draw the whole screen with foreground and background swapped. */
+bool termy_terminal_reverse_video(const termy_terminal_t *terminal);
+/* Mode 2026: the program is mid-update; keep showing the previous frame. Cap the hold
+ * yourself (about 150 ms) in case the program never ends it. */
+bool termy_terminal_synchronized_output(const termy_terminal_t *terminal);
+
+/* The viewport as UTF-8 text: rows joined by '\n', trailing blanks trimmed. For tests and
+ * accessibility; allocates. */
+termy_result_t termy_terminal_text(const termy_terminal_t *terminal, uint8_t *buf, size_t cap,
+                                   size_t *len);
+
+/* Scrollback viewing: positive delta scrolls up (back in time), clamped to the history.
+ * Marks everything damaged when the offset changes. */
+termy_result_t termy_terminal_scroll_display(termy_terminal_t *terminal, int32_t delta);
+/* Lines the viewport is scrolled back, 0 at the bottom. */
+size_t termy_terminal_display_offset(const termy_terminal_t *terminal);
+/* Lines of history above the screen. */
+size_t termy_terminal_history_len(const termy_terminal_t *terminal);
+
+/* ------------------------------------------------------------------------------------------
+ * Rendering
+ *
+ * A row is an array of 8-byte cells, exactly as the engine stores them, so reading a row
+ * copies nothing. Per frame: for each dirty row, read it with termy_terminal_row, resolve
+ * each cell's style id with termy_terminal_style (cache by id within the frame), draw, then
+ * termy_terminal_clear_damage. Also redraw the rows the old and new cursor are on: damage
+ * covers output only.
+ * ---------------------------------------------------------------------------------------- */
+
+/* content: a Unicode scalar value; 0 for an empty cell (draw nothing / a space); or, when
+ * flags has TERMY_CELL_GRAPHEME, a cluster id for termy_terminal_grapheme.
+ * style: a style id for termy_terminal_style (0 = default style).
+ * flags: TERMY_CELL_* bits. */
+typedef struct termy_cell_t {
+  uint32_t content;
+  uint16_t style;
+  uint16_t flags;
+} termy_cell_t;
+TERMY_STATIC_ASSERT(sizeof(termy_cell_t) == 8, "termy_cell_t must be 8 bytes");
+
+#define TERMY_CELL_WIDE 0x0001        /* first half of a two-column character */
+#define TERMY_CELL_WIDE_SPACER 0x0002 /* second half: draw nothing */
+#define TERMY_CELL_WRAP_SPACER 0x0004 /* last column left empty because a wide char wrapped */
+#define TERMY_CELL_GRAPHEME 0x0008    /* content is a grapheme cluster id */
+#define TERMY_CELL_HYPERLINK 0x0010   /* termy_terminal_hyperlink finds an OSC 8 link */
+#define TERMY_CELL_PROTECTED 0x0020   /* DECSCA protected */
+
+/* cells[0 .. len) are the row's initialized cells; columns len .. cols are blank (all-zero
+ * cells: empty, default style). wrapped: the line continues on the next row (soft wrap).
+ * cells is borrowed (see Conventions); it may be dangling when len is 0. */
+typedef struct termy_row_t {
+  const termy_cell_t *cells;
+  uint16_t len;
+  uint16_t cols;
+  bool wrapped;
+} termy_row_t;
+
+/* Viewport row y. TERMY_ERR_INVALID when y >= rows. */
+termy_result_t termy_terminal_row(const termy_terminal_t *terminal, uint16_t y,
+                                  termy_row_t *out);
+
+#define TERMY_COLOR_DEFAULT 0 /* the terminal's default fg / bg (underline: the fg) */
+#define TERMY_COLOR_INDEXED 1 /* palette entry index */
+#define TERMY_COLOR_RGB 2     /* direct color */
+
+/* tag says how the program chose the color; rgb is always the resolved color (palette
+ * applied, defaults filled in), so simple renderers can ignore tag and index. */
+typedef struct termy_color_t {
+  uint8_t tag;
+  uint8_t index; /* TERMY_COLOR_INDEXED only */
+  termy_rgb_t rgb;
+} termy_color_t;
+
+#define TERMY_ATTR_BOLD 0x0001
+#define TERMY_ATTR_FAINT 0x0002
+#define TERMY_ATTR_ITALIC 0x0004
+#define TERMY_ATTR_BLINK 0x0008
+#define TERMY_ATTR_INVERSE 0x0010 /* not applied to fg/bg: swap them yourself */
+#define TERMY_ATTR_INVISIBLE 0x0020
+#define TERMY_ATTR_STRIKE 0x0040
+#define TERMY_ATTR_OVERLINE 0x0080
+
+#define TERMY_UNDERLINE_NONE 0
+#define TERMY_UNDERLINE_SINGLE 1
+#define TERMY_UNDERLINE_DOUBLE 2
+#define TERMY_UNDERLINE_CURLY 3
+#define TERMY_UNDERLINE_DOTTED 4
+#define TERMY_UNDERLINE_DASHED 5
+
+typedef struct termy_style_t {
+  uint16_t attrs;    /* TERMY_ATTR_* bits */
+  uint8_t underline; /* TERMY_UNDERLINE_* */
+  termy_color_t fg;
+  termy_color_t bg;
+  termy_color_t underline_color;
+} termy_style_t;
+
+/* Resolves a style id against the current palette. Unknown ids (from cells copied before
+ * later output) resolve to the default style. */
+termy_result_t termy_terminal_style(const termy_terminal_t *terminal, uint16_t id,
+                                    termy_style_t *out);
+
+/* The UTF-8 text of a TERMY_CELL_GRAPHEME cell (base character plus combining marks, ZWJ
+ * sequences, ...). Borrowed. TERMY_ERR_NOT_FOUND for other cells and for stale ids. */
+termy_result_t termy_terminal_grapheme(const termy_terminal_t *terminal, termy_cell_t cell,
+                                       const char **ptr, size_t *len);
+
+/* The OSC 8 link of a TERMY_CELL_HYPERLINK cell: its URI and its id= parameter (*id NULL,
+ * *id_len 0 when absent). Borrowed. TERMY_ERR_NOT_FOUND when the cell has no link. */
+termy_result_t termy_terminal_hyperlink(const termy_terminal_t *terminal, termy_cell_t cell,
+                                        const char **uri, size_t *uri_len, const char **id,
+                                        size_t *id_len);
+
+/* A run of cells with one style. Its text is text[text_offset .. text_offset + text_len)
+ * of the text buffer passed to termy_terminal_row_runs, covering width columns from col. */
+typedef struct termy_run_t {
+  uint16_t col;
+  uint16_t width;
+  uint16_t style; /* style id */
+  uint16_t reserved;
+  uint32_t text_offset;
+  uint32_t text_len;
+} termy_run_t;
+
+/* Convenience for simple front ends: viewport row y as style runs of UTF-8 text. Empty cells
+ * become spaces, wide characters count two columns, graphemes are expanded. Columns after
+ * the last run are blank with the default style. *runs_len and *text_len receive the sizes
+ * needed; TERMY_ERR_BUFFER_TOO_SMALL when either buffer is too small (a row never needs more
+ * than cols runs). TERMY_ERR_INVALID when y >= rows. */
+termy_result_t termy_terminal_row_runs(const termy_terminal_t *terminal, uint16_t y,
+                                       termy_run_t *runs, size_t runs_cap, size_t *runs_len,
+                                       uint8_t *text, size_t text_cap, size_t *text_len);
+
+/* Damage: viewport rows changed since the last termy_terminal_clear_damage. */
+/* Everything must be redrawn (resize, scroll, screen switch, palette change). */
+bool termy_terminal_damage_all(const termy_terminal_t *terminal);
+/* Row y changed (always true when termy_terminal_damage_all). false when y >= rows. */
+bool termy_terminal_row_dirty(const termy_terminal_t *terminal, uint16_t y);
+/* Writes up to cap dirty row indices, ascending, and returns how many rows are dirty. */
+size_t termy_terminal_dirty_rows(const termy_terminal_t *terminal, uint16_t *rows, size_t cap);
+termy_result_t termy_terminal_clear_damage(termy_terminal_t *terminal);
+
+/* The 256 indexed colors and the default foreground, background and cursor colors. */
+typedef struct termy_palette_t {
+  termy_rgb_t colors[256];
+  termy_rgb_t foreground;
+  termy_rgb_t background;
+  termy_rgb_t cursor; /* meaningful only when has_cursor */
+  bool has_cursor;    /* false: draw the cursor in the cell's foreground color */
+} termy_palette_t;
+
+/* The current palette, including program changes (OSC 4/10/11/12). */
+termy_result_t termy_terminal_palette(const termy_terminal_t *terminal, termy_palette_t *out);
+/* Replaces the palette (a theme change); program resets (OSC 104/110-112, RIS) return to
+ * it. Marks everything damaged. */
+termy_result_t termy_terminal_set_palette(termy_terminal_t *terminal,
+                                          const termy_palette_t *palette);
+
+/* ------------------------------------------------------------------------------------------
+ * Input encoding
+ *
+ * Turn key, mouse, paste and focus events into bytes for the program, following the modes
+ * it enabled. Get the modes with termy_terminal_input_modes (for a session: inside
+ * termy_session_with_terminal), encode, then write the bytes (termy_session_write).
+ * ---------------------------------------------------------------------------------------- */
+
+#define TERMY_MOUSE_MODE_NONE 0
+#define TERMY_MOUSE_MODE_X10 1          /* mode 9: presses only */
+#define TERMY_MOUSE_MODE_NORMAL 2       /* mode 1000: presses and releases */
+#define TERMY_MOUSE_MODE_BUTTON_EVENT 3 /* mode 1002: + motion with a button held */
+#define TERMY_MOUSE_MODE_ANY_EVENT 4    /* mode 1003: + all motion */
+
+#define TERMY_MOUSE_ENCODING_X10 0
+#define TERMY_MOUSE_ENCODING_SGR 1   /* mode 1006 */
+#define TERMY_MOUSE_ENCODING_URXVT 2 /* mode 1015 */
+
+#define TERMY_KITTY_DISAMBIGUATE 0x01
+#define TERMY_KITTY_REPORT_EVENT_TYPES 0x02
+#define TERMY_KITTY_REPORT_ALTERNATE_KEYS 0x04
+#define TERMY_KITTY_REPORT_ALL_KEYS 0x08
+#define TERMY_KITTY_REPORT_ASSOCIATED_TEXT 0x10
+
+typedef struct termy_input_modes_t {
+  bool app_cursor;         /* DECCKM */
+  bool app_keypad;         /* DECKPAM */
+  bool bracketed_paste;    /* mode 2004 */
+  bool focus_events;       /* mode 1004 */
+  bool alt_screen;         /* the alternate screen is active */
+  bool newline;            /* LNM: Enter sends CR LF */
+  uint8_t mouse;           /* TERMY_MOUSE_MODE_*; 0 means handle the mouse yourself */
+  uint8_t mouse_encoding;  /* TERMY_MOUSE_ENCODING_* */
+  uint8_t kitty_flags;     /* TERMY_KITTY_* bits; 0 means legacy xterm key encoding */
+} termy_input_modes_t;
+
+termy_result_t termy_terminal_input_modes(const termy_terminal_t *terminal,
+                                          termy_input_modes_t *out);
+
+typedef uint32_t termy_key_t;
+#define TERMY_KEY_CHAR 1 /* a character key: set codepoint */
+#define TERMY_KEY_ENTER 2
+#define TERMY_KEY_TAB 3
+#define TERMY_KEY_BACKSPACE 4
+#define TERMY_KEY_ESCAPE 5
+#define TERMY_KEY_UP 6
+#define TERMY_KEY_DOWN 7
+#define TERMY_KEY_LEFT 8
+#define TERMY_KEY_RIGHT 9
+#define TERMY_KEY_HOME 10
+#define TERMY_KEY_END 11
+#define TERMY_KEY_PAGE_UP 12
+#define TERMY_KEY_PAGE_DOWN 13
+#define TERMY_KEY_INSERT 14
+#define TERMY_KEY_DELETE 15
+#define TERMY_KEY_CAPS_LOCK 16
+#define TERMY_KEY_SCROLL_LOCK 17
+#define TERMY_KEY_NUM_LOCK 18
+#define TERMY_KEY_PRINT_SCREEN 19
+#define TERMY_KEY_PAUSE 20
+#define TERMY_KEY_MENU 21
+/* F1 .. F35 are TERMY_KEY_F1 + 0 .. TERMY_KEY_F1 + 34. */
+#define TERMY_KEY_F1 0x100
+#define TERMY_KEY_F35 0x122
+#define TERMY_KEY_F(n) (TERMY_KEY_F1 + (n) - 1)
+/* Keypad keys, in kitty's order. */
+#define TERMY_KEY_KP_0 0x200
+#define TERMY_KEY_KP_1 0x201
+#define TERMY_KEY_KP_2 0x202
+#define TERMY_KEY_KP_3 0x203
+#define TERMY_KEY_KP_4 0x204
+#define TERMY_KEY_KP_5 0x205
+#define TERMY_KEY_KP_6 0x206
+#define TERMY_KEY_KP_7 0x207
+#define TERMY_KEY_KP_8 0x208
+#define TERMY_KEY_KP_9 0x209
+#define TERMY_KEY_KP_DECIMAL 0x20a
+#define TERMY_KEY_KP_DIVIDE 0x20b
+#define TERMY_KEY_KP_MULTIPLY 0x20c
+#define TERMY_KEY_KP_SUBTRACT 0x20d
+#define TERMY_KEY_KP_ADD 0x20e
+#define TERMY_KEY_KP_ENTER 0x20f
+#define TERMY_KEY_KP_EQUAL 0x210
+#define TERMY_KEY_KP_SEPARATOR 0x211
+#define TERMY_KEY_KP_LEFT 0x212
+#define TERMY_KEY_KP_RIGHT 0x213
+#define TERMY_KEY_KP_UP 0x214
+#define TERMY_KEY_KP_DOWN 0x215
+#define TERMY_KEY_KP_PAGE_UP 0x216
+#define TERMY_KEY_KP_PAGE_DOWN 0x217
+#define TERMY_KEY_KP_HOME 0x218
+#define TERMY_KEY_KP_END 0x219
+#define TERMY_KEY_KP_INSERT 0x21a
+#define TERMY_KEY_KP_DELETE 0x21b
+#define TERMY_KEY_KP_BEGIN 0x21c
+/* Modifier keys themselves; reported only with TERMY_KITTY_REPORT_ALL_KEYS. */
+#define TERMY_KEY_LEFT_SHIFT 0x300
+#define TERMY_KEY_LEFT_CONTROL 0x301
+#define TERMY_KEY_LEFT_ALT 0x302
+#define TERMY_KEY_LEFT_SUPER 0x303
+#define TERMY_KEY_RIGHT_SHIFT 0x304
+#define TERMY_KEY_RIGHT_CONTROL 0x305
+#define TERMY_KEY_RIGHT_ALT 0x306
+#define TERMY_KEY_RIGHT_SUPER 0x307
+
+typedef uint32_t termy_mods_t; /* TERMY_MOD_* bits; values above 0xff are invalid */
+#define TERMY_MOD_SHIFT 0x01
+#define TERMY_MOD_ALT 0x02
+#define TERMY_MOD_CTRL 0x04
+#define TERMY_MOD_SUPER 0x08
+#define TERMY_MOD_CAPS_LOCK 0x40
+#define TERMY_MOD_NUM_LOCK 0x80
+
+typedef uint32_t termy_key_action_t;
+#define TERMY_KEY_PRESS 0
+#define TERMY_KEY_REPEAT 1
+#define TERMY_KEY_RELEASE 2
+
+typedef struct termy_key_event_t {
+  termy_key_t key;
+  uint32_t codepoint;             /* TERMY_KEY_CHAR: the key's unshifted character ('a') */
+  uint32_t shifted_codepoint;     /* the character with shift applied, 0 if unknown */
+  uint32_t base_layout_codepoint; /* the key on a US layout, 0 if unknown (kitty) */
+  termy_mods_t mods;              /* held modifiers; for a modifier key, after the event */
+  termy_key_action_t action;
+  const char *text; /* UTF-8 text the key produced ("A" for shift+a), may be NULL */
+  size_t text_len;
+} termy_key_event_t;
+
+/* Bytes for a key event. *len is 0 for events the active mode does not report (releases in
+ * legacy mode, lone modifiers). TERMY_ERR_INVALID for unknown keys, actions, codepoints that
+ * are not Unicode scalar values, or non-UTF-8 text. */
+termy_result_t termy_encode_key(const termy_key_event_t *event, const termy_input_modes_t *modes,
+                                uint8_t *buf, size_t cap, size_t *len);
+
+typedef uint32_t termy_mouse_action_t;
+#define TERMY_MOUSE_PRESS 0
+#define TERMY_MOUSE_RELEASE 1
+#define TERMY_MOUSE_MOTION 2 /* report only when the cell under the pointer changes */
+
+typedef uint32_t termy_mouse_button_t;
+#define TERMY_MOUSE_BUTTON_NONE 0 /* motion with no button held */
+#define TERMY_MOUSE_BUTTON_LEFT 1
+#define TERMY_MOUSE_BUTTON_MIDDLE 2
+#define TERMY_MOUSE_BUTTON_RIGHT 3
+#define TERMY_MOUSE_BUTTON_WHEEL_UP 4
+#define TERMY_MOUSE_BUTTON_WHEEL_DOWN 5
+#define TERMY_MOUSE_BUTTON_WHEEL_LEFT 6
+#define TERMY_MOUSE_BUTTON_WHEEL_RIGHT 7
+#define TERMY_MOUSE_BUTTON_BACK 8
+#define TERMY_MOUSE_BUTTON_FORWARD 9
+
+typedef struct termy_mouse_event_t {
+  termy_mouse_action_t action;
+  termy_mouse_button_t button;
+  termy_mods_t mods;
+  uint16_t col; /* 0-based cell coordinates */
+  uint16_t row;
+} termy_mouse_event_t;
+
+/* Bytes for a mouse event. *len is 0 when the program did not ask for this event: handle it
+ * yourself (selection, scrollback). */
+termy_result_t termy_encode_mouse(const termy_mouse_event_t *event,
+                                  const termy_input_modes_t *modes, uint8_t *buf, size_t cap,
+                                  size_t *len);
+
+/* Bytes for pasted UTF-8 text: newlines become CR, and with bracketed paste the text is
+ * wrapped and stripped of bracket markers. TERMY_ERR_INVALID for non-UTF-8 text. */
+termy_result_t termy_encode_paste(const char *text, size_t text_len,
+                                  const termy_input_modes_t *modes, uint8_t *buf, size_t cap,
+                                  size_t *len);
+
+/* Focus report (CSI I / CSI O) when the program enabled mode 1004; otherwise *len is 0. */
+termy_result_t termy_encode_focus(bool focused, const termy_input_modes_t *modes, uint8_t *buf,
+                                  size_t cap, size_t *len);
+
+/* The OSC 52 answer to TERMY_EVENT_CLIPBOARD_LOAD: selection from the event, data the
+ * clipboard contents. Only answer programs you trust to read the clipboard. */
+termy_result_t termy_encode_clipboard_reply(uint8_t selection, const uint8_t *data,
+                                            size_t data_len, uint8_t *buf, size_t cap,
+                                            size_t *len);
+
+/* ------------------------------------------------------------------------------------------
+ * Session (Unix)
+ *
+ * A session runs a program on a pseudo-terminal and feeds its output into a terminal on a
+ * dedicated IO thread that sleeps while nothing happens. Replies to the program's queries are
+ * sent automatically. Typical loop: the wake callback posts a redraw to your UI thread; the
+ * UI thread calls termy_session_with_terminal to read rows, events and damage.
+ * ---------------------------------------------------------------------------------------- */
+
+/* Called on the session's IO thread when new output reached the terminal, at most once until
+ * the next termy_session_with_terminal call (which re-arms it), and once more when the
+ * program exits. Keep it short: post a message to your UI thread. It may call
+ * termy_session_with_terminal and termy_session_is_alive; termy_session_free on its own
+ * session is ignored there. userdata must be usable from that thread. */
+typedef void (*termy_wake_fn)(void *userdata);
+
+/* Runs with the session's terminal locked. terminal is valid only during the call: do not
+ * keep it, and do not free it (ignored). Inside, termy_session_with_terminal and
+ * termy_session_resize on the same session return TERMY_ERR_BUSY, termy_session_free on it
+ * is ignored; other sessions and termy_session_write are fine. */
+typedef void (*termy_terminal_fn)(termy_terminal_t *terminal, void *userdata);
+
+/* All pointers are borrowed for the duration of termy_session_new only. */
+typedef struct termy_session_options_t {
+  uint16_t cols; /* initial size, both at least 1 */
+  uint16_t rows;
+  const char *program;      /* NULL: the config's shell (default: login shell) */
+  const char *const *args;  /* arguments after the program name; used only with program */
+  size_t args_len;
+  const char *const *env;   /* extra "KEY=VALUE" entries, after the config's */
+  size_t env_len;
+  const char *cwd;          /* NULL: $HOME */
+} termy_session_options_t;
+
+/* Starts a session. config may be NULL (defaults); options may be NULL (80x24, configured
+ * shell); wake may be NULL (poll instead). Writes the handle (NULL on failure) to *out.
+ * TERMY_ERR_IO when the pty or process cannot be created. */
+termy_result_t termy_session_new(const termy_config_t *config,
+                                 const termy_session_options_t *options, termy_wake_fn wake,
+                                 void *userdata, termy_session_t **out);
+
+/* Stops the IO thread, hangs up the program (SIGHUP) and frees the session. No wake
+ * callback runs after it returns. Ignores NULL. */
+void termy_session_free(termy_session_t *session);
+
+/* Calls f(terminal, userdata) with the terminal locked; see termy_terminal_fn. Events and
+ * borrowed pointers obtained inside are valid only inside. The IO thread waits while you
+ * hold the lock, so return promptly. */
+termy_result_t termy_session_with_terminal(const termy_session_t *session, termy_terminal_fn f,
+                                           void *userdata);
+
+/* Sends bytes to the program's input. Never blocks: what the pty does not take now is
+ * queued. Ignored after the program exited. */
+termy_result_t termy_session_write(const termy_session_t *session, const uint8_t *bytes,
+                                   size_t len);
+
+/* Resizes the terminal (reflow) and the pty (SIGWINCH). Pixel sizes may be 0. */
+termy_result_t termy_session_resize(const termy_session_t *session, uint16_t cols, uint16_t rows,
+                                    uint16_t px_width, uint16_t px_height);
+
+/* false once the program exited and all its output reached the terminal. */
+bool termy_session_is_alive(const termy_session_t *session);
+
+uint32_t termy_session_pid(const termy_session_t *session);
+
+typedef struct termy_exit_status_t {
+  bool exited;    /* false while the program runs; then code and signal are 0 */
+  int32_t code;   /* exit code, -1 when killed by a signal */
+  int32_t signal; /* terminating signal, 0 when it exited normally */
+} termy_exit_status_t;
+
+termy_result_t termy_session_exit_status(const termy_session_t *session,
+                                         termy_exit_status_t *out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* TERMY_H */

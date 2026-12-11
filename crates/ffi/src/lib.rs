@@ -1,1 +1,37 @@
-//! C ABI over termy-engine. See ARCHITECTURE.md at the repository root.
+//! C ABI over termy-engine. `include/termy.h` declares every function here and documents
+//! ownership, lifetimes and threading; the per-function safety contracts live there.
+#![allow(clippy::missing_safety_doc)]
+
+mod abi;
+mod config;
+mod input;
+mod palette;
+mod render;
+#[cfg(unix)]
+mod session;
+mod terminal;
+
+use std::ffi::c_char;
+
+pub use abi::*;
+pub use config::*;
+pub use input::*;
+pub use palette::*;
+pub use render::*;
+#[cfg(unix)]
+pub use session::*;
+pub use terminal::*;
+
+/// Bumped on every incompatible change to `termy.h`.
+pub const TERMY_ABI_VERSION: u32 = 1;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn termy_abi_version() -> u32 {
+    TERMY_ABI_VERSION
+}
+
+/// The crate version, NUL-terminated, static.
+#[unsafe(no_mangle)]
+pub extern "C" fn termy_version() -> *const c_char {
+    concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast()
+}

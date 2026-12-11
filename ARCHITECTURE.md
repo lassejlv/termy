@@ -258,7 +258,31 @@ Measured on capy-box: the kernel pty, not the session, bounds throughput (a bare
 
 ## `termy-ffi`
 
-C ABI over the engine, hand-written header `crates/ffi/include/termy.h`. Opaque pointers, explicit create/free, no Rust types across the boundary, all functions `termy_*`. Covers terminal (feed, resize, rows/cells iteration, styles, cursor, damage, events), session, input encoding and config. A C test (`crates/ffi/tests/c`) compiles against the header and links the staticlib.
+C ABI over the engine in the spirit of libghostty: a native front end (Swift/AppKit, C, Zig, ...) embeds the engine without Rust. Library name `termy` (cdylib + staticlib + rlib), zero dependencies besides `termy-engine`. The header `crates/ffi/include/termy.h` is hand-written and is the contract: it documents ownership, lifetimes and threading for every function.
+
+| Module | Owns |
+| --- | --- |
+| `abi` | `termy_result_t` codes, per-thread `termy_last_error_message`, the panic guard, null/slice/UTF-8 checks, caller-buffer copy |
+| `terminal` | `termy_terminal_t`: new/free, feed, resize, cursor, title, replies (`read_output`), events (`next_event`), modes, text, scrollback |
+| `render` | packed rows, styles, graphemes, hyperlinks, style runs, damage |
+| `palette` | `termy_rgb_t`, `termy_palette_t` get/set |
+| `input` | `termy_encode_key/mouse/paste/focus/clipboard_reply` |
+| `config` | `termy_config_t`: default/load/load_file/parse, warnings, accessors |
+| `session` | `termy_session_t` (Unix): new with wake callback, `with_terminal`, write, resize, liveness, exit status |
+
+Conventions:
+- Opaque handles `termy_terminal_t`, `termy_session_t`, `termy_config_t` with explicit `_new`/`_free`. Enumerations are `typedef uint32_t` (or `uint8_t` inside packed render structs) with `#define` constants. `TERMY_ABI_VERSION` / `termy_abi_version()`.
+- Fallible functions return `termy_result_t` (`TERMY_OK`, `_ERR_NULL`, `_INVALID`, `_BUFFER_TOO_SMALL`, `_NOT_FOUND`, `_IO`, `_PARSE`, `_BUSY`, `_PANIC`); pure queries return values and 0/false/NULL for a NULL handle. Every pointer is null-checked, every index range-checked, every `const char *` and text buffer UTF-8-checked, so no argument reaches a panic.
+- Caller buffers take `(buf, cap, len*)`: `*len` is always the size needed, `TERMY_ERR_BUFFER_TOO_SMALL` when it exceeds `cap`. Borrowed pointers (rows, titles, events, config strings) live until the next mutating call on the handle.
+- Panics: every entry runs under `catch_unwind` and returns `TERMY_ERR_PANIC` where panics unwind (debug/test); the workspace release profile is `panic = "abort"` (Cargo cannot override it per crate), so release builds abort on an internal bug.
+
+Rendering copies nothing: `termy_terminal_row` hands out a pointer to the engine's own cells. `termy_cell_t` is `{ uint32_t content; uint16_t style; uint16_t flags; }`, which is the engine's packed `u64` (content | style << 32 | flags << 48) on little-endian targets; both sides assert size 8, and Rust also asserts little-endian. Styles resolve per id to `termy_style_t` with the palette applied (each color keeps its tag and index too). `termy_terminal_row_runs` coalesces a row into UTF-8 style runs for simple front ends.
+
+A `termy_terminal_t *` is a small FFI struct: the terminal (owned, or borrowed from a session for the duration of a callback) plus an event queue, so events can be polled one at a time with their payload borrowed until the next poll, and a reply buffer, so `read_output` works with any buffer size. Sessions expose their terminal only through `termy_session_with_terminal(s, fn, userdata)`, which holds the session lock for the call; a guard/unlock pair would let C forget the unlock. Re-entrant `with_terminal`/`resize` on the same session return `TERMY_ERR_BUSY` instead of deadlocking, and `termy_session_free` from inside the session's own callback or wake is ignored instead of joining the IO thread from itself. The wake callback runs on the IO thread without the terminal lock.
+
+Verification: Rust integration tests call every entry point as C would, including NULL and invalid arguments (`tests/{terminal,input,config,session}.rs`). `tests/c_abi.rs` builds `tests/c/smoke.c` with the system `cc` (`-std=c11 -Wall -Wextra -Werror -pedantic`) against the header and `libtermy.a` and runs it (terminal, styles, graphemes, runs, events, replies, palette, keys, mouse, paste, config, a session running `printf hi` with a wake), and compiles the header as C++17. `tests/header.rs` keeps the header in sync: declared functions equal exported ones and all link, every `#define` equals its Rust constant, and a generated C program prints `sizeof`/`_Alignof`/`offsetof` for every struct and typedef, compared with Rust's.
+
+Sizes (release, x86_64 Linux): `libtermy.so` 913 KB (717 KB stripped, 62 exported functions); `libtermy.a` 26 MB as an archive (it carries std), and a C program statically linked against it with `--gc-sections` and stripped is 709 KB.
 
 ## `termy` app
 

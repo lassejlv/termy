@@ -1,0 +1,279 @@
+//! Input encoders, called the way C would call them.
+
+use std::ptr::{null, null_mut};
+
+use termy::*;
+
+fn key(key: TermyKey, codepoint: u32, mods: TermyMods) -> TermyKeyEvent {
+    TermyKeyEvent {
+        key,
+        codepoint,
+        shifted_codepoint: 0,
+        base_layout_codepoint: 0,
+        mods,
+        action: TERMY_KEY_PRESS,
+        text: null(),
+        text_len: 0,
+    }
+}
+
+fn encode_key(ev: &TermyKeyEvent, modes: &TermyInputModes) -> Result<Vec<u8>, TermyResult> {
+    let mut buf = [0u8; 64];
+    let mut len = 0;
+    match unsafe { termy_encode_key(ev, modes, buf.as_mut_ptr(), buf.len(), &mut len) } {
+        TERMY_OK => Ok(buf[..len].to_vec()),
+        rc => Err(rc),
+    }
+}
+
+fn encode_mouse(ev: &TermyMouseEvent, modes: &TermyInputModes) -> Result<Vec<u8>, TermyResult> {
+    let mut buf = [0u8; 64];
+    let mut len = 0;
+    match unsafe { termy_encode_mouse(ev, modes, buf.as_mut_ptr(), buf.len(), &mut len) } {
+        TERMY_OK => Ok(buf[..len].to_vec()),
+        rc => Err(rc),
+    }
+}
+
+#[test]
+fn legacy_keys() {
+    let m = TermyInputModes::default();
+    assert_eq!(encode_key(&key(TERMY_KEY_ENTER, 0, 0), &m).unwrap(), b"\r");
+    assert_eq!(encode_key(&key(TERMY_KEY_UP, 0, 0), &m).unwrap(), b"\x1b[A");
+    assert_eq!(
+        encode_key(&key(TERMY_KEY_CHAR, 'c' as u32, TERMY_MOD_CTRL), &m).unwrap(),
+        b"\x03"
+    );
+    assert_eq!(
+        encode_key(&key(TERMY_KEY_F1 + 4, 0, 0), &m).unwrap(),
+        b"\x1b[15~"
+    );
+    assert_eq!(encode_key(&key(TERMY_KEY_F35, 0, 0), &m).unwrap(), b"");
+    assert_eq!(
+        encode_key(&key(TERMY_KEY_KP_ENTER, 0, 0), &m).unwrap(),
+        b"\r"
+    );
+    assert_eq!(
+        encode_key(&key(TERMY_KEY_LEFT_SHIFT, 0, TERMY_MOD_SHIFT), &m).unwrap(),
+        b""
+    );
+    let app = TermyInputModes {
+        app_cursor: true,
+        ..m
+    };
+    assert_eq!(
+        encode_key(&key(TERMY_KEY_UP, 0, 0), &app).unwrap(),
+        b"\x1bOA"
+    );
+
+    let mut ev = key(TERMY_KEY_CHAR, 'a' as u32, TERMY_MOD_SHIFT);
+    ev.text = c"A".as_ptr();
+    ev.text_len = 1;
+    assert_eq!(encode_key(&ev, &m).unwrap(), b"A");
+    ev.action = TERMY_KEY_RELEASE;
+    assert_eq!(encode_key(&ev, &m).unwrap(), b"");
+}
+
+#[test]
+fn kitty_keys() {
+    let m = TermyInputModes {
+        kitty_flags: TERMY_KITTY_DISAMBIGUATE | TERMY_KITTY_REPORT_EVENT_TYPES,
+        ..TermyInputModes::default()
+    };
+    assert_eq!(
+        encode_key(&key(TERMY_KEY_ESCAPE, 0, 0), &m).unwrap(),
+        b"\x1b[27u"
+    );
+    let mut ev = key(TERMY_KEY_CHAR, 'a' as u32, TERMY_MOD_CTRL);
+    ev.action = TERMY_KEY_RELEASE;
+    assert_eq!(encode_key(&ev, &m).unwrap(), b"\x1b[97;5:3u");
+}
+
+#[test]
+fn invalid_key_events() {
+    let m = TermyInputModes::default();
+    for bad in [
+        key(0, 0, 0),
+        key(22, 0, 0),
+        key(TERMY_KEY_F35 + 1, 0, 0),
+        key(TERMY_KEY_KP_BEGIN + 1, 0, 0),
+        key(TERMY_KEY_RIGHT_SUPER + 1, 0, 0),
+        key(TERMY_KEY_CHAR, 0, 0),
+        key(TERMY_KEY_CHAR, 0xd800, 0),
+        key(TERMY_KEY_ENTER, 0, 0x100),
+        TermyKeyEvent {
+            action: 3,
+            ..key(TERMY_KEY_ENTER, 0, 0)
+        },
+        TermyKeyEvent {
+            shifted_codepoint: 0x110000,
+            ..key(TERMY_KEY_ENTER, 0, 0)
+        },
+        TermyKeyEvent {
+            text: c"\xff".as_ptr(),
+            text_len: 1,
+            ..key(TERMY_KEY_ENTER, 0, 0)
+        },
+        TermyKeyEvent {
+            text_len: 1,
+            ..key(TERMY_KEY_ENTER, 0, 0)
+        },
+    ] {
+        let rc = encode_key(&bad, &m).unwrap_err();
+        assert!(
+            rc == TERMY_ERR_INVALID || rc == TERMY_ERR_NULL,
+            "{bad:?}: {rc}"
+        );
+    }
+    let bad_modes = TermyInputModes { mouse: 5, ..m };
+    assert_eq!(
+        encode_key(&key(TERMY_KEY_ENTER, 0, 0), &bad_modes),
+        Err(TERMY_ERR_INVALID)
+    );
+}
+
+#[test]
+fn small_buffers_report_the_needed_size() {
+    let m = TermyInputModes::default();
+    let ev = key(TERMY_KEY_F1 + 11, 0, TERMY_MOD_CTRL);
+    let mut len = 0;
+    let mut buf = [0u8; 2];
+    unsafe {
+        let rc = termy_encode_key(&ev, &m, buf.as_mut_ptr(), buf.len(), &mut len);
+        assert_eq!((rc, len), (TERMY_ERR_BUFFER_TOO_SMALL, 7));
+        let rc = termy_encode_key(&ev, &m, null_mut(), 0, &mut len);
+        assert_eq!((rc, len), (TERMY_ERR_BUFFER_TOO_SMALL, 7));
+        let rc = termy_encode_key(&ev, &m, null_mut(), 8, &mut len);
+        assert_eq!(rc, TERMY_ERR_NULL);
+        assert_eq!(
+            termy_encode_key(&ev, &m, buf.as_mut_ptr(), 2, null_mut()),
+            TERMY_ERR_NULL
+        );
+        assert_eq!(
+            termy_encode_key(null(), &m, buf.as_mut_ptr(), 2, &mut len),
+            TERMY_ERR_NULL
+        );
+        assert_eq!(
+            termy_encode_key(&ev, null(), buf.as_mut_ptr(), 2, &mut len),
+            TERMY_ERR_NULL
+        );
+    }
+}
+
+#[test]
+fn mouse() {
+    let off = TermyInputModes::default();
+    let sgr = TermyInputModes {
+        mouse: TERMY_MOUSE_MODE_NORMAL,
+        mouse_encoding: TERMY_MOUSE_ENCODING_SGR,
+        ..off
+    };
+    let press = TermyMouseEvent {
+        action: TERMY_MOUSE_PRESS,
+        button: TERMY_MOUSE_BUTTON_LEFT,
+        mods: 0,
+        col: 4,
+        row: 1,
+    };
+    assert_eq!(encode_mouse(&press, &off).unwrap(), b"");
+    assert_eq!(encode_mouse(&press, &sgr).unwrap(), b"\x1b[<0;5;2M");
+    let release = TermyMouseEvent {
+        action: TERMY_MOUSE_RELEASE,
+        ..press
+    };
+    assert_eq!(encode_mouse(&release, &sgr).unwrap(), b"\x1b[<0;5;2m");
+    let wheel = TermyMouseEvent {
+        button: TERMY_MOUSE_BUTTON_WHEEL_DOWN,
+        ..press
+    };
+    assert_eq!(encode_mouse(&wheel, &sgr).unwrap(), b"\x1b[<65;5;2M");
+    let motion = TermyMouseEvent {
+        action: TERMY_MOUSE_MOTION,
+        button: TERMY_MOUSE_BUTTON_NONE,
+        ..press
+    };
+    assert_eq!(encode_mouse(&motion, &sgr).unwrap(), b"");
+    for bad in [
+        TermyMouseEvent { action: 3, ..press },
+        TermyMouseEvent {
+            button: 10,
+            ..press
+        },
+        TermyMouseEvent {
+            mods: 0x1000,
+            ..press
+        },
+    ] {
+        assert_eq!(encode_mouse(&bad, &sgr), Err(TERMY_ERR_INVALID));
+    }
+    let bad_modes = TermyInputModes {
+        mouse_encoding: 3,
+        ..sgr
+    };
+    assert_eq!(encode_mouse(&press, &bad_modes), Err(TERMY_ERR_INVALID));
+    let mut len = 0;
+    unsafe {
+        assert_eq!(
+            termy_encode_mouse(null(), &sgr, null_mut(), 0, &mut len),
+            TERMY_ERR_NULL
+        );
+    }
+}
+
+#[test]
+fn paste_focus_and_clipboard_reply() {
+    let mut buf = [0u8; 64];
+    let mut len = 0;
+    let plain = TermyInputModes::default();
+    let modes = TermyInputModes {
+        bracketed_paste: true,
+        focus_events: true,
+        ..plain
+    };
+    unsafe {
+        let text = "a\nb\x1b[201~";
+        let rc = termy_encode_paste(
+            text.as_ptr().cast(),
+            text.len(),
+            &modes,
+            buf.as_mut_ptr(),
+            64,
+            &mut len,
+        );
+        assert_eq!(rc, TERMY_OK);
+        assert_eq!(&buf[..len], b"\x1b[200~a\rb\x1b[201~");
+        let rc = termy_encode_paste(c"\xff".as_ptr(), 1, &modes, buf.as_mut_ptr(), 64, &mut len);
+        assert_eq!(rc, TERMY_ERR_INVALID);
+        assert_eq!(
+            termy_encode_paste(null(), 0, &plain, buf.as_mut_ptr(), 64, &mut len),
+            TERMY_OK
+        );
+        assert_eq!(len, 0);
+        assert_eq!(
+            termy_encode_paste(null(), 2, &plain, buf.as_mut_ptr(), 64, &mut len),
+            TERMY_ERR_NULL
+        );
+
+        assert_eq!(
+            termy_encode_focus(true, &modes, buf.as_mut_ptr(), 64, &mut len),
+            TERMY_OK
+        );
+        assert_eq!(&buf[..len], b"\x1b[I");
+        assert_eq!(
+            termy_encode_focus(false, &plain, buf.as_mut_ptr(), 64, &mut len),
+            TERMY_OK
+        );
+        assert_eq!(len, 0);
+        assert_eq!(
+            termy_encode_focus(true, null(), buf.as_mut_ptr(), 64, &mut len),
+            TERMY_ERR_NULL
+        );
+
+        let rc =
+            termy_encode_clipboard_reply(b'c', b"hi".as_ptr(), 2, buf.as_mut_ptr(), 64, &mut len);
+        assert_eq!(rc, TERMY_OK);
+        assert_eq!(&buf[..len], b"\x1b]52;c;aGk=\x1b\\");
+        let rc = termy_encode_clipboard_reply(b'c', null(), 2, buf.as_mut_ptr(), 64, &mut len);
+        assert_eq!(rc, TERMY_ERR_NULL);
+    }
+}
