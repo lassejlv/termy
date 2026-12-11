@@ -369,6 +369,8 @@ impl Terminal {
             bytes,
         };
         let mut state = 0u8;
+        // A cluster placed from the memo, with the input offset of its base.
+        let mut settled: Option<(usize, Cluster)> = None;
         loop {
             let (cp, len, props) = if state == 0 {
                 match write_run(cells, bytes, &mut x, &mut used, &mut last, pen) {
@@ -378,13 +380,11 @@ impl Terminal {
                             cluster_memo.get(bytes, last.pos, used + len, after_zwj)
                             && place(cells, &mut x, last, pen, placed)
                         {
+                            // The character after it never joins it (that is where
+                            // its first run ended it), so the next run starts there.
                             used = last.pos + placed.len as usize;
-                            joining.cluster = placed.cluster.stored_at((x0 + last.x) as u16, y);
-                            state = if joining.cluster.after_joiner() {
-                                OPEN | WATCH
-                            } else {
-                                OPEN
-                            };
+                            let cluster = placed.cluster.stored_at((x0 + last.x) as u16, y);
+                            settled = Some((last.pos, cluster));
                             continue;
                         }
                         (cp, len, props)
@@ -422,8 +422,7 @@ impl Terminal {
                 }
                 Join::Place => {
                     if state != 0 {
-                        // An open cluster ends here: store it, unless `print` has to
-                        // (one placed from the memo is stored already).
+                        // An open cluster ends here: store it, unless `print` has to.
                         if x + props.width() as usize > cells.len() {
                             break;
                         }
@@ -458,11 +457,13 @@ impl Terminal {
         } else {
             self.cursor.x = end as u16;
         }
-        self.cluster = if state & OPEN != 0 {
-            joining.cluster
-        } else {
-            let (base, props) = last.char(bytes);
-            Cluster::start((x0 + last.x) as u16, y, base, props)
+        self.cluster = match settled {
+            _ if state & OPEN != 0 => joining.cluster,
+            Some((pos, cluster)) if pos == last.pos => cluster,
+            _ => {
+                let (base, props) = last.char(bytes);
+                Cluster::start((x0 + last.x) as u16, y, base, props)
+            }
         };
         used
     }
