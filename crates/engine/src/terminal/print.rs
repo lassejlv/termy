@@ -44,6 +44,21 @@ enum EmojiState {
 }
 
 impl Cluster {
+    /// A cluster starting with ASCII `c`, which no rule but GB9 extends.
+    #[inline]
+    fn ascii(x: u16, y: u16, c: char) -> Self {
+        Cluster {
+            active: true,
+            x,
+            y,
+            base: c,
+            prev: c,
+            extended: false,
+            ri_open: false,
+            emoji: EmojiState::None,
+        }
+    }
+
     fn start(x: u16, y: u16, c: char, class: ClusterClass) -> Self {
         let mut cluster = Cluster {
             active: true,
@@ -102,7 +117,9 @@ impl Terminal {
             }
             return;
         }
-        self.finish_cluster();
+        if self.cluster.extended {
+            self.flush_cluster();
+        }
         let style = self.pen_style();
         let flags = self.cursor.pen.flags();
         let mut rest = bytes;
@@ -136,7 +153,7 @@ impl Terminal {
             self.mark_row(y);
         }
         if let Some(&b) = bytes.last() {
-            self.cluster = Cluster::start(last.0 as u16, last.1, b as char, ClusterClass::Other);
+            self.cluster = Cluster::ascii(last.0 as u16, last.1, b as char);
             self.last_char = Some(b as char);
         }
     }
@@ -378,8 +395,9 @@ impl Terminal {
     pub(super) fn finish_cluster(&mut self) {
         if self.cluster.extended {
             self.flush_cluster();
+            self.cluster.extended = false;
         }
-        self.cluster = Cluster::default();
+        self.cluster.active = false;
     }
 
     fn intern_grapheme(&mut self) -> u32 {

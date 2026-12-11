@@ -81,18 +81,29 @@ struct StyleKey {
     link: u32,
 }
 
-impl std::hash::Hash for StyleKey {
-    /// Three words instead of one write per field: interning runs after every SGR change.
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+impl StyleKey {
+    /// The key as two words, one-to-one: fg | bg, underline color | attrs | link.
+    #[inline]
+    fn packed(&self) -> [u64; 2] {
         let color = |c: Color| match c {
             Color::Default => 0,
             Color::Indexed(i) => 1 << 24 | i as u64,
             Color::Rgb(r, g, b) => 2 << 24 | (r as u64) << 16 | (g as u64) << 8 | b as u64,
         };
         let s = &self.style;
-        state.write_u64(color(s.fg) | color(s.bg) << 32);
-        state.write_u64(color(s.underline_color) | (s.attrs.bits() as u64) << 32);
-        state.write_u32(self.link);
+        [
+            color(s.fg) | color(s.bg) << 32,
+            color(s.underline_color) | (s.attrs.bits() as u64) << 26 | (self.link as u64) << 37,
+        ]
+    }
+}
+
+impl std::hash::Hash for StyleKey {
+    /// Two words instead of one write per field: interning runs after every SGR change.
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let [a, b] = self.packed();
+        state.write_u64(a);
+        state.write_u64(b);
     }
 }
 
@@ -404,9 +415,9 @@ impl Terminal {
     }
 
     fn mark_rows(&mut self, top: u16, bottom: u16) {
-        for y in top..=bottom {
-            self.mark_row(y);
-        }
+        let offset = self.display_offset;
+        self.damage
+            .mark_range(top as usize + offset, bottom as usize + offset);
     }
 
     /// Style id of the current pen, interned on first use after a change.

@@ -44,6 +44,14 @@ impl Damage {
         self.bits[y as usize / 64] |= 1 << (y % 64);
     }
 
+    /// Marks rows `top..=bottom`, clipped to the viewport.
+    pub(super) fn mark_range(&mut self, top: usize, bottom: usize) {
+        let bottom = bottom.min(self.rows as usize - 1);
+        for y in top..=bottom {
+            self.bits[y / 64] |= 1 << (y % 64);
+        }
+    }
+
     pub(super) fn mark_all(&mut self) {
         self.all = true;
     }

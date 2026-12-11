@@ -160,12 +160,16 @@ impl Parser {
                     i += n;
                 }
                 0x1b => {
-                    if bytes.get(i + 1) == Some(&b'[') {
-                        self.enter_params(State::CsiEntry);
-                        return i + 2;
+                    if bytes.get(i + 1) != Some(&b'[') {
+                        self.enter_escape();
+                        return i + 1;
                     }
-                    self.enter_escape();
-                    return i + 1;
+                    // Complete control sequences are handled without leaving the ground loop.
+                    self.enter_params(State::CsiEntry);
+                    i = self.csi_params(p, bytes, i + 2);
+                    if self.state != State::Ground {
+                        return i;
+                    }
                 }
                 0x00..=0x1f => {
                     p.execute(b);
@@ -287,26 +291,41 @@ impl Parser {
         true
     }
 
+    /// Digits and `;` of a CSI sequence in a tight loop; anything else goes to `step`.
     fn csi_params<P: Perform>(&mut self, p: &mut P, bytes: &[u8], mut i: usize) -> usize {
+        // The open parameter lives in a register here; it saturates at u16::MAX.
+        let mut param = self.param as u32;
+        let start = i;
         while let Some(&b) = bytes.get(i) {
             match b {
                 b'0'..=b'9' => {
-                    self.param = self
-                        .param
-                        .saturating_mul(10)
-                        .saturating_add((b - b'0') as u16);
+                    param = (param * 10 + (b - b'0') as u32).min(u16::MAX as u32);
                     self.param_open = true;
                 }
-                b';' => self.finish_param(false),
-                _ => {
-                    self.step(p, b);
-                    return i + 1;
+                b';' => {
+                    self.param = param as u16;
+                    self.finish_param(false);
+                    param = 0;
                 }
+                _ => break,
             }
-            self.state = State::CsiParam;
             i += 1;
         }
-        i
+        self.param = param as u16;
+        if i > start {
+            self.state = State::CsiParam;
+        }
+        match bytes.get(i) {
+            Some(&b @ 0x40..=0x7e) => {
+                self.dispatch_csi(p, b);
+                i + 1
+            }
+            Some(&b) => {
+                self.step(p, b);
+                i + 1
+            }
+            None => i,
+        }
     }
 
     fn osc_string<P: Perform>(&mut self, p: &mut P, bytes: &[u8], i: usize) -> usize {

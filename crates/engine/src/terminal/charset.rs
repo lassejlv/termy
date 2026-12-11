@@ -55,12 +55,12 @@ impl Charsets {
     /// Printed characters need mapping.
     #[inline]
     pub fn active(&self) -> bool {
-        self.g[self.gl as usize] != Charset::Ascii || self.single_shift.is_some()
+        self.g[self.gl as usize & 3] != Charset::Ascii || self.single_shift.is_some()
     }
 
     pub fn map(&mut self, c: char) -> char {
         let set = self.single_shift.take().unwrap_or(self.gl);
-        self.g[set as usize].map(c)
+        self.g[set as usize & 3].map(c)
     }
 }
 
