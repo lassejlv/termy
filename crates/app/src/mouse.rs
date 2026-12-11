@@ -14,7 +14,8 @@ use termy_engine::{
 use crate::app::{Term, View, on_paste};
 use crate::selection::Unit;
 
-/// Lines one notch of a mouse wheel scrolls.
+/// Lines one notch of a mouse wheel scrolls through history or sends as arrow keys; an
+/// application reading the mouse gets one wheel report per notch instead, as from xterm.
 const NOTCH_LINES: f32 = 3.0;
 /// How often a selection dragged past the top or bottom scrolls, and its most lines a step.
 const AUTOSCROLL_EVERY: Duration = Duration::from_millis(50);
@@ -247,12 +248,15 @@ fn open(link: &Hyperlink, tx: &mut Tx) {
 }
 
 /// The wheel: reports to an application that asked for the mouse (Shift scrolls instead),
-/// arrow keys on the alternate screen (as xterm's alternate scroll), history otherwise.
+/// arrow keys on the alternate screen (as xterm's alternate scroll), history otherwise. A
+/// trackpad moves one line, or one report, per cell of travel.
 pub fn on_wheel(s: &mut Term, ev: WheelEvent, tx: &mut Tx) -> bool {
     tx.instant();
+    let reporting = s.modes.mouse != MouseMode::None && !ev.mods.shift;
     let lines = match ev.ticks {
+        Some(ticks) if reporting => ticks,
         Some(ticks) => ticks * NOTCH_LINES,
-        None => ev.dy / s.metrics.cell_h,
+        None => ev.unrouted_dy.unwrap_or(ev.dy) / s.metrics.cell_h,
     };
     s.pointer.wheel += lines;
     let n = s.pointer.wheel.trunc();
@@ -264,7 +268,7 @@ pub fn on_wheel(s: &mut Term, ev: WheelEvent, tx: &mut Tx) -> bool {
     }
     let cell = s.cell_at(ev.x, ev.y);
     let m = mods(ev.mods);
-    if s.modes.mouse != MouseMode::None && !ev.mods.shift {
+    if reporting {
         let button = if n > 0 {
             MouseButton::WheelUp
         } else {
