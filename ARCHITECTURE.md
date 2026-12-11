@@ -434,6 +434,7 @@ Rune desktop app: windows of one terminal surface each. Core `rune` with hand-bu
 | `chrome` | the band across the top: titlebar on macOS (traffic lights), caption buttons on Windows and frameless Linux, a plain tab bar under a server frame (pure geometry) |
 | `actions` | what `[keybindings]` actions do: font size, new window, page/top/bottom/prompt scrolling, last output selection, clear scrollback |
 | `reload` | the config watch, applying a changed config, the light/dark theme switch, the notice |
+| `editor` | `open_config`: writing the example config when the file is missing, handing it to the system's text editor, or an editor in a new tab |
 | `search` | the search bar: query, current match and count, visible matches for highlighting |
 | `trace` | `TERMY_TRACE`: frame CPU, update gaps and key-to-frame latency of a live window |
 | `backend` | `Backend`: `Pending`, `Live(Session)`, or `Local` (a `Terminal` with no child: scenes, tests, the spawn-error message) |

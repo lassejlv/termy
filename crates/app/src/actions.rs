@@ -56,6 +56,7 @@ impl Term {
             Action::EqualizePanes => self.equalize(),
             Action::ClosePane => self.close_pane(self.tab().focus, tx),
             Action::ZoomPane => self.toggle_zoom(),
+            Action::OpenConfig => self.open_config(tx),
         }
         if !self.closed {
             self.update_title(tx);

@@ -28,6 +28,8 @@ pub struct Pane {
     pub hover: Option<Hyperlink>,
     /// The shell's working directory (OSC 7): new tabs and panes start there.
     pub cwd: Option<PathBuf>,
+    /// A program and its arguments to run instead of the shell (the config editor).
+    pub command: Vec<String>,
     /// The title the terminal set (OSC 0/2).
     pub title: String,
     /// The search bar, while it is open.
@@ -48,6 +50,7 @@ impl Pane {
             modes: InputModes::default(),
             hover: None,
             cwd,
+            command: Vec::new(),
             title: String::new(),
             search: None,
             pointer: Pointer::default(),

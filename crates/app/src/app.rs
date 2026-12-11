@@ -5,7 +5,9 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use rune::{App, AppSpec, Chrome, CloseResponse, Ime, Titlebar, Tx, Waker, WindowHandle};
+use rune::{
+    App, AppHandle, AppSpec, Chrome, CloseResponse, Ime, Titlebar, Tx, Waker, WindowHandle,
+};
 use termy_engine::config::{Theme, Watch};
 use termy_engine::{
     Config, Event, InputModes, Point, Selection, SelectionMode, Session, SessionOptions,
@@ -46,6 +48,8 @@ pub struct Term {
     pub trace: Option<crate::trace::Shared>,
     /// Reloads the config when its file changes; none headless.
     pub watch: Option<Watch>,
+    /// Reaches this window from other threads; none headless.
+    pub handle: Option<AppHandle<Term>>,
     pub tabs: Vec<Tab>,
     /// The tab on screen.
     pub active: usize,
@@ -145,6 +149,7 @@ pub fn app(config: Config, cwd: Option<PathBuf>, notice: Option<String>) -> App<
             let watcher = handle.clone();
             handle.update(move |s: &mut Term, _| {
                 s.window = Some(window);
+                s.handle = Some(watcher.clone());
                 s.watch = crate::reload::watch(watcher);
             });
         })
@@ -193,6 +198,7 @@ impl Term {
             notice: None,
             trace: None,
             watch: None,
+            handle: None,
             tabs: vec![Tab::new(Pane::new(1, None))],
             active: 0,
             focused: true,
@@ -275,7 +281,16 @@ impl Term {
     fn spawn(&mut self, waker: Waker) {
         let pane = self.pane();
         let (cols, rows) = pane.size;
-        let mut opts = SessionOptions::from_config(&self.config, cols, rows);
+        let mut opts = match pane.command.split_first() {
+            Some((program, args)) => {
+                let mut config = self.config.clone();
+                config.shell.program = Some(program.clone());
+                config.shell.args = args.to_vec();
+                config.shell.integration = false;
+                SessionOptions::from_config(&config, cols, rows)
+            }
+            None => SessionOptions::from_config(&self.config, cols, rows),
+        };
         opts.pty.cwd = pane.cwd.clone();
         opts.terminal.palette = self.theme().terminal_palette();
         match Session::spawn(opts, move || waker()) {

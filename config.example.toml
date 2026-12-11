@@ -69,13 +69,15 @@ palette = [
 # scroll_to_prompt_next, select_last_output, clear_scrollback, new_tab, close_tab, next_tab,
 # prev_tab, move_tab_left, move_tab_right, select_tab_1 to select_tab_9 (9 is the last tab),
 # split_right, split_down, focus_pane_left/right/up/down, resize_pane_left/right/up/down,
-# equalize_panes, close_pane (its tab with the last pane), zoom_pane. Page, top/bottom and
-# prompt scrolling act on the main screen; full-screen applications get those keys.
+# equalize_panes, close_pane (its tab with the last pane), zoom_pane, open_config (this file in
+# the system's text editor). Page, top/bottom and prompt scrolling act on the main screen;
+# full-screen applications get those keys.
 # The defaults on Linux. macOS uses cmd: cmd+c, cmd+v, cmd+n, cmd+= / cmd+- / cmd+0, cmd+f,
 # cmd+home / cmd+end, cmd+up / cmd+down between prompts, cmd+shift+a, cmd+k; tabs cmd+t,
 # cmd+alt+w, cmd+shift+] / cmd+shift+[ and ctrl+tab / ctrl+shift+tab, cmd+shift+left/right to
 # move, cmd+1 to cmd+9; panes cmd+d / cmd+shift+d to split, cmd+alt+arrows to focus,
-# cmd+ctrl+arrows to resize, cmd+ctrl+= to equalize, cmd+w to close, cmd+shift+enter to zoom:
+# cmd+ctrl+arrows to resize, cmd+ctrl+= to equalize, cmd+w to close, cmd+shift+enter to zoom;
+# cmd+, opens this file:
 [keybindings]
 # "ctrl+shift+c" = "copy"
 # "ctrl+shift+v" = "paste"
@@ -124,3 +126,4 @@ palette = [
 # "ctrl+shift+alt+=" = "equalize_panes"
 # "ctrl+shift+w" = "close_pane"
 # "ctrl+shift+enter" = "zoom_pane"
+# "ctrl+," = "open_config"

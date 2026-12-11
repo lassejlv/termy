@@ -96,10 +96,18 @@ impl Term {
 
     /// Opens a tab after the current one, its shell in the current pane's working directory.
     pub fn new_tab(&mut self) {
+        self.open_tab(Vec::new());
+    }
+
+    /// Opens a tab after the current one running `command` (the shell when empty) in the
+    /// current pane's working directory.
+    pub fn open_tab(&mut self, command: Vec<String>) {
         let cwd = self.tab().focused().cwd.clone();
         let id = self.next_pane_id();
         let at = self.active + 1;
-        self.tabs.insert(at, Tab::new(Pane::new(id, cwd)));
+        let mut pane = Pane::new(id, cwd);
+        pane.command = command;
+        self.tabs.insert(at, Tab::new(pane));
         self.select_tab(at);
         self.start(id);
     }

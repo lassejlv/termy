@@ -40,6 +40,8 @@ pub enum Action {
     ClosePane,
     /// Show the focused pane alone in its tab, or all of them again.
     ZoomPane,
+    /// Open the config file in the system's text editor.
+    OpenConfig,
 }
 
 /// A direction from a pane.
@@ -96,6 +98,7 @@ pub const ACTIONS: &[(&str, Action)] = &[
     ("equalize_panes", Action::EqualizePanes),
     ("close_pane", Action::ClosePane),
     ("zoom_pane", Action::ZoomPane),
+    ("open_config", Action::OpenConfig),
 ];
 
 impl Action {
@@ -313,6 +316,7 @@ const DEFAULTS: &[(&str, Action)] = &[
     ("cmd+ctrl+=", Action::EqualizePanes),
     ("cmd+w", Action::ClosePane),
     ("cmd+shift+enter", Action::ZoomPane),
+    ("cmd+,", Action::OpenConfig),
 ];
 
 #[cfg(not(target_os = "macos"))]
@@ -364,6 +368,7 @@ const DEFAULTS: &[(&str, Action)] = &[
     ("ctrl+shift+alt+=", Action::EqualizePanes),
     ("ctrl+shift+w", Action::ClosePane),
     ("ctrl+shift+enter", Action::ZoomPane),
+    ("ctrl+,", Action::OpenConfig),
 ];
 
 impl Default for Keybindings {

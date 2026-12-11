@@ -13,6 +13,7 @@ mod boxdraw;
 mod caret;
 mod chrome;
 mod colors;
+mod editor;
 mod keys;
 mod layout;
 mod metrics;

@@ -16,7 +16,7 @@ cargo run -p termy --release    # a window running your shell
 
 ## The app
 
-`termy` opens a window running `shell.program` from the config, else your login shell; the window closes when its shell exits, and the app when the last window closes. Settings come from `$XDG_CONFIG_HOME/termy/config.toml` (else `~/.config/termy/config.toml`); [config.example.toml](config.example.toml) lists every key with its default.
+`termy` opens a window running `shell.program` from the config, else your login shell; the window closes when its shell exits, and the app when the last window closes. Settings come from `$XDG_CONFIG_HOME/termy/config.toml` (else `~/.config/termy/config.toml`); [config.example.toml](config.example.toml) lists every key with its default. ⌘, (Ctrl+, on Linux and Windows) opens the file as text, writing the example there first when there is none: in the default text editor on macOS (`open -t`), Notepad on Windows, and through `xdg-open` on Linux, which falls back to `$VISUAL`, `$EDITOR` or `vi` in a new tab. Saving applies it. There is no settings window and no command palette.
 
 **Live config.** The file is watched (inotify on Linux, kqueue on macOS) and every window applies a change at once: font, size and line height, padding, theme, cursor and keybindings. A file that no longer parses keeps the config in use; problems show as a one-line notice along the bottom of the window for a few seconds (and on stderr at startup). Scrollback and shell apply to new windows; an opacity change applies at once only in a window that started translucent.
 
@@ -49,6 +49,7 @@ cargo run -p termy --release    # a window running your shell
 | `resize_pane_left` / `right` / `up` / `down` (four cells) | ⌘⌃ arrows | Ctrl+Shift+Alt+arrows |
 | `equalize_panes` | ⌘⌃= | Ctrl+Shift+Alt+= |
 | `zoom_pane` (the focused pane alone, and back) | ⌘⇧Enter | Ctrl+Shift+Enter |
+| `open_config` in the system's text editor | ⌘, | Ctrl+, |
 
 Scrolling and prompt actions act on the main screen; full-screen programs get those keys. The search bar takes the keyboard while open: type or paste to search (case-insensitive unless the text has a capital), Enter or ↑ for the next older match, Shift+Enter or ↓ for the next newer one, Esc to close. Matches on screen are highlighted and the bar shows which match is current out of how many.
 
