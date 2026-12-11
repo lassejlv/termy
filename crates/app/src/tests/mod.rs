@@ -67,6 +67,19 @@ fn ctrl() -> Mods {
     }
 }
 
+/// The default `[links] open_modifier`: ⌘ on macOS, Ctrl elsewhere.
+fn open_mods() -> Mods {
+    if cfg!(target_os = "macos") {
+        Mods {
+            logo: true,
+            cmd: true,
+            ..Mods::default()
+        }
+    } else {
+        ctrl()
+    }
+}
+
 /// The centre of viewport cell `(col, row)` in window points.
 fn cell(rt: &Runtime<Term>, col: u16, row: u16) -> (f32, f32) {
     let m = &rt.state.metrics;
@@ -281,6 +294,7 @@ fn the_working_directory_follows_osc_7() {
 
 mod clipboard;
 mod input;
+mod links;
 mod live;
 mod mouse;
 mod search;

@@ -8,7 +8,7 @@ mod row;
 use std::rc::Rc;
 
 use rune::GridRow;
-use termy_engine::{Hyperlink, LineSize, Rgb, Selection, Terminal};
+use termy_engine::{Hyperlink, LineSize, Point, Rgb, Selection, Terminal};
 
 use crate::caret::{Caret, caret, input_cell};
 use crate::colors;
@@ -25,12 +25,26 @@ pub struct Look<'a> {
     pub selection_fg: Option<Rgb>,
     /// The link under the pointer: its cells are underlined.
     pub hover: Option<&'a Hyperlink>,
+    /// The detected link under the pointer (`[links]`), first and last cell: underlined.
+    pub link: Option<(Point, Point)>,
     /// Blinking text (SGR 5 and 6) is in its hidden phase.
     pub blink_off: bool,
     /// Search matches to highlight.
     pub search: Option<Found<'a>>,
     /// The alpha of cells' own backgrounds: `[window] opacity` under `opacity_cells`, else 1.
     pub cell_alpha: f32,
+}
+
+impl Look<'_> {
+    /// The columns of `line` the detected link covers, first and last.
+    fn link_columns(&self, line: u64, cols: u16) -> Option<(u16, u16)> {
+        let (a, b) = self.link?;
+        (a.line..=b.line).contains(&line).then(|| {
+            let first = if line == a.line { a.col } else { 0 };
+            let last = if line == b.line { b.col } else { cols - 1 };
+            (first, last)
+        })
+    }
 }
 
 #[derive(Default)]
@@ -158,6 +172,9 @@ impl Screen {
             self.hits.clear();
             if let Some(found) = &look.search {
                 found.hits(t.viewport_line(y), cols, &mut self.hits);
+            }
+            if let Some((a, b)) = look.link_columns(line, cols) {
+                key = mix(key, u64::from(a) << 16 | u64::from(b) | 1 << 48);
             }
             for &(a, b, current) in &self.hits {
                 key = mix(

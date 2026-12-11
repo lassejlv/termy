@@ -196,7 +196,7 @@ fn links_underline_under_the_pointer_and_open_with_ctrl_click() {
         !std::rc::Rc::ptr_eq(&before, &rt.state.pane().screen.rows()[0]),
         "the link's row is redrawn underlined"
     );
-    rt.physical_input(PhysicalInput::Modifiers(ctrl()));
+    rt.physical_input(PhysicalInput::Modifiers(open_mods()));
     rt.pointer_down(x, y);
     rt.frame(FRAME);
     rt.pointer_up(x, y);

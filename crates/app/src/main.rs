@@ -18,6 +18,7 @@ mod colors;
 mod editor;
 mod keys;
 mod layout;
+mod links;
 mod metrics;
 mod mouse;
 mod notify;

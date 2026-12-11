@@ -27,6 +27,8 @@ pub struct Pane {
     pub modes: InputModes,
     /// The OSC 8 link under the pointer, underlined and opened by Ctrl/⌘+click.
     pub hover: Option<Hyperlink>,
+    /// The plain-text URL or path under the pointer while the open modifier is held.
+    pub links: crate::links::Hover,
     /// The shell's working directory (OSC 7): new tabs and panes start there.
     pub cwd: Option<PathBuf>,
     /// A program and its arguments to run instead of the shell (the config editor).
@@ -60,6 +62,7 @@ impl Pane {
             rect: [0.0; 4],
             modes: InputModes::default(),
             hover: None,
+            links: Default::default(),
             cwd,
             command: Vec::new(),
             title: String::new(),
@@ -90,6 +93,7 @@ impl Pane {
             screen,
             modes,
             hover,
+            links,
             search,
             scroll,
             ..
@@ -117,6 +121,7 @@ impl Pane {
                 selection_bg: t.palette().selection_background.unwrap_or(theme.selection),
                 selection_fg: t.palette().selection_foreground,
                 hover: hover.as_ref(),
+                link: links.link.as_ref().map(|l| (l.start, l.end)),
                 blink_off,
                 search: search.as_ref().map(|s| Found {
                     matches: &s.visible,

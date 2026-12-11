@@ -16,6 +16,7 @@ pub fn on_key(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
         let hints = tab_hints(s, &ev.mods, modifier, pressed);
         hinted = hints != s.tab_hints;
         s.tab_hints = hints;
+        hinted |= relink(s, &ev.mods, modifier, pressed);
     }
     if s.confirm.is_some() {
         s.taken.add(tx.physical_key(), &ev.key);
@@ -88,6 +89,17 @@ fn tab_hints(s: &Term, mods: &rune::Mods, modifier: Modifier, pressed: bool) -> 
     held == chord.mods
 }
 
+/// Detects the link under the pointer again once the open modifier is pressed or released.
+fn relink(s: &mut Term, mods: &rune::Mods, modifier: Modifier, pressed: bool) -> bool {
+    let held = crate::links::held(
+        s.config.links.open_modifier,
+        mods,
+        Some((modifier, pressed)),
+    );
+    let cell = s.pane().pointer.hovered;
+    s.detect_hover(cell, held)
+}
+
 /// Key releases, which only the kitty protocol's event types report, and only for keys whose
 /// press the application got.
 pub fn on_key_up(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
@@ -96,6 +108,7 @@ pub fn on_key_up(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
         let hints = tab_hints(s, &ev.mods, modifier, false);
         hinted = hints != s.tab_hints;
         s.tab_hints = hints;
+        hinted |= relink(s, &ev.mods, modifier, false);
     }
     if s.taken.release(tx.physical_key(), &ev.key) {
         return true;

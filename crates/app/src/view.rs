@@ -169,7 +169,7 @@ fn pane_view(s: &Term, p: &Pane, focused: bool, many: bool, alpha: f32) -> El {
                 0.0
             },
         ))
-        .cursor(if p.hover.is_some() {
+        .cursor(if p.hover.is_some() || p.links.link.is_some() {
             Cursor::Pointer
         } else {
             p.pointer_shape.map_or(Cursor::Text, cursor)

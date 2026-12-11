@@ -1,6 +1,7 @@
 //! The pointer over the terminal: selection with the mouse (click-drag, double-click words,
 //! triple-click lines, scrolling history while dragged past an edge), middle-click paste of the
-//! primary selection, OSC 8 links (underlined under the pointer, opened by Ctrl/⌘+click), mouse
+//! primary selection, OSC 8 links (underlined under the pointer, opened by a click with
+//! `[links] open_modifier`; plain-text URLs and paths in `links`), mouse
 //! reports when the application asks for them (cell or pixel positions; Shift forces selection
 //! unless the application asked for it too), copy on select, and the wheel (both directions).
 
@@ -13,6 +14,7 @@ use termy_engine::{
 };
 
 use crate::app::{Term, View, on_paste};
+use crate::links;
 use crate::reload::Notice;
 /// How often a selection dragged past the top or bottom scrolls, and its most lines a step.
 const AUTOSCROLL_EVERY: Duration = Duration::from_millis(50);
@@ -30,7 +32,7 @@ pub struct Pointer {
     wheel: f32,
     wheel_x: f32,
     /// The cell under the pointer while no button is held.
-    hovered: Option<(u16, u16)>,
+    pub hovered: Option<(u16, u16)>,
 }
 
 fn mods(m: RuneMods) -> Mods {
@@ -159,12 +161,15 @@ pub fn on_drag(s: &mut Term, d: &mut Drag, tx: &mut Tx) {
             let id = s.pane().id;
             s.set_focus(id);
             s.pane_mut().pointer.reported = None;
-            if button == MouseButton::Left
-                && held.cmd
-                && let Some(link) = s.link_at(cell)
+            if button == MouseButton::Left && links::held(s.config.links.open_modifier, &held, None)
             {
-                open(&link, tx);
-                return;
+                if let Some(link) = s.link_at(cell) {
+                    open(&link, tx);
+                    return;
+                }
+                if s.open_link_at(cell, tx) {
+                    return;
+                }
             }
             if !s.shift_selects(held.shift) && s.report(MouseAction::Press, Some(button), at, m) {
                 s.pane_mut().pointer.reported = Some(button);
@@ -249,9 +254,15 @@ pub fn on_move(s: &mut Term, p: PointerEvent, tx: &mut Tx) {
         return;
     }
     s.pane_mut().pointer.hovered = Some(cell);
+    let held = links::held(s.config.links.open_modifier, &tx.mods(), None);
+    let relinked = s.detect_hover(Some(cell), held);
     let link = s.link_at(cell);
     if link == s.pane().hover {
-        tx.live_only();
+        if relinked {
+            tx.instant();
+        } else {
+            tx.live_only();
+        }
         return;
     }
     tx.instant();
@@ -261,6 +272,9 @@ pub fn on_move(s: &mut Term, p: PointerEvent, tx: &mut Tx) {
 
 /// The pointer left the terminal: nothing is hovered.
 pub fn on_leave(s: &mut Term, inside: bool, tx: &mut Tx) {
+    if !inside && s.detect_hover(None, false) {
+        tx.instant();
+    }
     let pane = s.pane_mut();
     if inside || (pane.hover.is_none() && pane.pointer.hovered.is_none()) {
         tx.live_only();

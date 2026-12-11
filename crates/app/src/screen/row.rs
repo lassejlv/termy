@@ -151,6 +151,7 @@ impl Builder {
         let row = t.viewport_row(y);
         let cells = row.cells();
         let cols = t.cols();
+        let link = look.link_columns(t.viewport_line(y), cols);
         let mut style = None;
         let mut pen = Pen::of(t, termy_engine::StyleId::DEFAULT);
         let mut x = 0;
@@ -196,7 +197,8 @@ impl Builder {
             let hovered = flags.contains(CellFlags::HYPERLINK)
                 && look
                     .hover
-                    .is_some_and(|link| t.hyperlink(&cell) == Some(link));
+                    .is_some_and(|link| t.hyperlink(&cell) == Some(link))
+                || link.is_some_and(|(a, b)| a <= x && x <= b);
             self.decorate(x, width, &pen, hovered);
             let visible = !cell.is_empty()
                 && !pen.attrs.contains(Attrs::INVISIBLE)
@@ -645,6 +647,7 @@ mod tests {
             selection_bg: Rgb::default(),
             selection_fg: None,
             hover: None,
+            link: None,
             blink_off: false,
             search: None,
             cell_alpha: 1.0,

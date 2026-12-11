@@ -476,6 +476,7 @@ Rune desktop app: windows of one terminal surface each. Core `rune` with hand-bu
 | `colors` | palette, SGR 7 and DECSCNM resolution; sRGB bytes → Rune's linear colour |
 | `metrics` | cell size and decoration geometry from the configured font |
 | `keys` | chords → `[keybindings]` actions, else Rune key events → `input::encode_key` |
+| `links` | `[links]`: the detected URL or path under the pointer while the open modifier is held (paths checked on disk on a thread, never on the UI thread), underlined; a click with the modifier opens it (http/https/mailto through Rune, other schemes, files and directories with the system's opener, files under `file_opener = "editor"` in the editor template or `$VISUAL`/`$EDITOR` in a new tab at the line) |
 | `mouse` | selection gestures (the engine's `selection`), mouse reports, middle-click paste, wheel |
 | `view` | the element tree: the tab row, each pane's grid, cursor, preedit and IME anchor, the veil over panes without the keyboard, the dividers, the search bar, notice and close confirmation |
 | `scenes` | canned byte streams for headless renders |
