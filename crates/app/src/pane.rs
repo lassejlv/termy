@@ -41,6 +41,8 @@ pub struct Pane {
     pub work: Work,
     /// The pointer shape the program asked for (OSC 22).
     pub pointer_shape: Option<PointerShape>,
+    /// Lines of history, and how far back the view is, at the last refresh.
+    pub scroll: (usize, usize),
     /// The search bar, while it is open.
     pub search: Option<Search>,
     pub pointer: Pointer,
@@ -65,6 +67,7 @@ impl Pane {
             command_running: None,
             work: Work::default(),
             pointer_shape: None,
+            scroll: (0, 0),
             search: None,
             pointer: Pointer::default(),
             hold_since: None,
@@ -78,6 +81,7 @@ impl Pane {
         metrics: &Metrics,
         theme: &Theme,
         blink_off: bool,
+        cell_alpha: f32,
         view: View,
         full: bool,
     ) -> bool {
@@ -87,6 +91,7 @@ impl Pane {
             modes,
             hover,
             search,
+            scroll,
             ..
         } = self;
         let synced = backend.with_terminal(|t| {
@@ -100,6 +105,7 @@ impl Pane {
             if delta != 0 {
                 t.scroll_display(delta);
             }
+            *scroll = (t.history_len(), t.display_offset());
             *modes = t.input_modes();
             if let Some(search) = search.as_mut() {
                 search.find_visible(t);
@@ -119,6 +125,7 @@ impl Pane {
                     current_bg: theme.palette[1],
                     fg: theme.background,
                 }),
+                cell_alpha,
             };
             let mut synced = screen.sync(t, &look, full);
             if synced.selection_hit {

@@ -427,12 +427,12 @@ impl Builder {
     }
 
     /// The row the buffers hold, as Rune draws it.
-    pub(super) fn grid_row(&self, m: &Metrics, wrapped: bool) -> GridRow {
+    pub(super) fn grid_row(&self, m: &Metrics, wrapped: bool, cell_alpha: f32) -> GridRow {
         let mut row = GridRow::new(self.text.as_str(), self.spans.clone(), m.line_style())
             .byte_order(true)
             .wraps(wrapped);
         for &(start, end, bg) in &self.fills {
-            row = row.fill(start, end, colors::color(bg));
+            row = row.fill(start, end, colors::color(bg).alpha(cell_alpha));
         }
         for p in &self.pins {
             let base = if p.icon { m.icons } else { m.style };
@@ -647,6 +647,7 @@ mod tests {
             hover: None,
             blink_off: false,
             search: None,
+            cell_alpha: 1.0,
         }
     }
 
@@ -733,7 +734,7 @@ mod tests {
                     end = p.col + p.width;
                 }
                 assert!(end <= cols, "{input:?}");
-                let _ = b.grid_row(&metrics, false);
+                let _ = b.grid_row(&metrics, false, 1.0);
             }
         }
     }

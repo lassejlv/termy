@@ -29,6 +29,8 @@ pub struct Look<'a> {
     pub blink_off: bool,
     /// Search matches to highlight.
     pub search: Option<Found<'a>>,
+    /// The alpha of cells' own backgrounds: `[window] opacity` under `opacity_cells`, else 1.
+    pub cell_alpha: f32,
 }
 
 #[derive(Default)]
@@ -185,7 +187,11 @@ impl Screen {
                     self.builder
                         .scan(t, y, look, window_bg, selected, &self.hits);
                     let view = t.viewport_row(y);
-                    let grid = Rc::new(self.builder.grid_row(look.metrics, view.wrapped()));
+                    let grid = Rc::new(self.builder.grid_row(
+                        look.metrics,
+                        view.wrapped(),
+                        look.cell_alpha,
+                    ));
                     Row {
                         content,
                         key,

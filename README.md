@@ -34,7 +34,7 @@ cargo run -p termy --release    # a window running your shell
 | `padding_x`, `padding_y`, `background_opacity`, `auto_hide_tabbar`, `pane_focus_effect`, `pane_focus_strength` | `[window] padding`, `opacity`, `tab_bar`, `inactive_pane_dim` | works |
 | `window_width`, `window_height`, `background_blur`, `chrome_contrast`, `show_termy_in_titlebar` | `[window] width`, `height`, `blur` (turns `translucent` on), `chrome_contrast`, `show_termy_in_titlebar` (" — Termy" after the window title) | works |
 | `progress_indicator_enabled` | `[window] progress_indicator` | works |
-| `background_opacity_cells`, `scrollbar_visibility`, `scrollbar_style` | `[window] opacity_cells`, `scrollbar_*` | read; app wiring pending |
+| `background_opacity_cells`, `scrollbar_visibility`, `scrollbar_style` | `[window] opacity_cells` (cells' own backgrounds take `opacity` too), `scrollbar_visibility` (`on_scroll`: while the view is scrolled back; `always`: whenever there is history; never over a full-screen program), `scrollbar_style` (`neutral`, `muted_theme`, `theme`); pressing or dragging along the scrollbar scrolls | works |
 | `scrollback_history`, `inactive_tab_scrollback` | `[scrollback] lines`, `inactive_tab_lines` | `lines` works; `inactive_tab_lines` app wiring pending |
 | `copy_on_select`, `copy_on_select_toast`, `mouse_scroll_multiplier` | `[selection]`, `[mouse] scroll_multiplier` | works |
 | `shell`, `windows_shell`, `working_dir`, `working_dir_fallback`, `term`, `colorterm`, `term_program`, `shell_integration_enabled` | `[shell] program`, `windows_shell`, `working_dir`, `working_dir_fallback`, `term`, `colorterm`, `term_program`, `integration` | works |

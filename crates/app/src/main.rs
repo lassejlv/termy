@@ -25,6 +25,7 @@ mod pane;
 mod reload;
 mod scenes;
 mod screen;
+mod scrollbar;
 mod search;
 mod status;
 mod tabbar;

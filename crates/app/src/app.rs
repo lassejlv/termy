@@ -327,7 +327,20 @@ impl Term {
         let Some(pane) = tab.panes.iter_mut().find(|p| p.id == id) else {
             return false;
         };
-        pane.refresh(&self.metrics, theme, self.text_blink_off, view, full)
+        let window = &self.config.window;
+        let cell_alpha = if window.opacity_cells {
+            window.opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        pane.refresh(
+            &self.metrics,
+            theme,
+            self.text_blink_off,
+            cell_alpha,
+            view,
+            full,
+        )
     }
 
     /// Encodes with `f`, under the terminal's current input modes, into the scratch buffer and

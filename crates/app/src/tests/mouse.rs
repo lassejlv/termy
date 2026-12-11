@@ -107,3 +107,26 @@ fn a_notch_scrolls_the_configured_lines() {
     rt.frame(FRAME);
     assert_eq!(with_terminal(&mut rt, |t| t.display_offset()), 5);
 }
+
+#[test]
+fn the_scrollbar_shows_while_scrolled_back_and_drags_the_view() {
+    let lines: String = (0..200).map(|i| format!("line {i}\r\n")).collect();
+    let mut rt = runtime(&lines);
+    assert!(rt.find("scrollbar").is_none(), "at the bottom");
+    let (x, y) = cell(&rt, 10, 10);
+    rt.wheel_event(WheelEvent::new(0.0, rt.state.metrics.cell_h * 5.0).at(x, y));
+    rt.frame(FRAME);
+    let (bx, by) = rt.find("scrollbar").expect("scrolled back");
+    rt.pointer_down(bx, by);
+    rt.frame(FRAME);
+    rt.pointer_move(bx, 2.0);
+    rt.frame(FRAME);
+    rt.pointer_up(bx, 2.0);
+    rt.frame(FRAME);
+    let history = with_terminal(&mut rt, |t| t.history_len());
+    assert_eq!(
+        with_terminal(&mut rt, |t| t.display_offset()),
+        history,
+        "the top"
+    );
+}
