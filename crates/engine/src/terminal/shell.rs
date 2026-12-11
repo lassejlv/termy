@@ -28,27 +28,43 @@ pub struct Command {
 }
 
 impl Terminal {
-    /// OSC 133 ; A | B | C | D [; status] [; options]: marks the cursor row.
+    /// OSC 133 ; L | A | N | P | B | I | C | D [; status] [; options]: marks the cursor row
+    /// and follows the prompt (see `prompt.rs`).
     pub(super) fn osc_shell_mark(&mut self, rest: &[u8]) {
-        let mut parts = rest.split(|&b| b == b';');
-        let (marks, exit) = match parts.next() {
-            Some(b"A") => {
-                self.drop_running_status();
-                (ShellMarks::PROMPT, None)
+        let (command, options) = super::osc::split_once(rest, b';');
+        let (marks, exit) = match command {
+            b"L" => {
+                self.fresh_line();
+                return;
             }
-            Some(b"B") => (ShellMarks::INPUT, None),
-            Some(b"C") => (ShellMarks::OUTPUT, None),
-            Some(b"D") => {
+            b"A" | b"N" => {
+                self.fresh_line();
+                (self.prompt_start(options, true), None)
+            }
+            b"P" => (self.prompt_start(options, false), None),
+            b"B" | b"I" => {
+                self.input_start(command == b"I");
+                (ShellMarks::INPUT, None)
+            }
+            b"C" => {
+                self.output_start(options);
+                (ShellMarks::OUTPUT, None)
+            }
+            b"D" => {
+                self.command_end();
                 let at_start = self.cursor.x == 0 && !self.cursor.pending_wrap;
                 let marks = if at_start {
                     ShellMarks::DONE.union(ShellMarks::DONE_AT_START)
                 } else {
                     ShellMarks::DONE
                 };
-                (marks, parts.next().and_then(exit_status))
+                (marks, exit_status(super::osc::split_once(options, b';').0))
             }
             _ => return,
         };
+        if marks.is_empty() {
+            return;
+        }
         let y = self.cursor.y;
         self.grid.row_mut(y).add_marks(marks, exit);
         self.mark_row(y);

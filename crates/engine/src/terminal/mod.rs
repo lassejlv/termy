@@ -27,6 +27,7 @@ mod palette;
 mod pointer;
 mod print;
 mod progress;
+mod prompt;
 mod sgr;
 mod shell;
 mod status;
@@ -211,6 +212,7 @@ pub struct Terminal {
     color_scheme: Option<ColorScheme>,
     /// OSC 22 stacks per screen, indexed by `alt_active`.
     pointer_shapes: [Vec<PointerShape>; 2],
+    prompt: prompt::Prompt,
     damage: Damage,
     display_offset: usize,
     /// A row was made double width or height; until then printing and cursor
@@ -267,6 +269,7 @@ impl Terminal {
             status: ProgramStatus::default(),
             progress: Progress::default(),
             pointer_shapes: Default::default(),
+            prompt: Default::default(),
             color_scheme: None,
             color_stack: Default::default(),
             notifications: Default::default(),
@@ -304,6 +307,10 @@ impl Terminal {
         let mut active = (self.cursor.x, self.cursor.y);
         let mut saved = (self.saved[0].x, self.saved[0].y);
         let mut alt_saved = (self.saved[1].x, self.saved[1].y);
+        let at_prompt = self.at_prompt();
+        if at_prompt {
+            self.clear_prompt_for_redraw(cols, &mut active);
+        }
         if self.alt_active {
             self.inactive.resize(cols, rows, &mut saved, true);
             self.grid.resize(cols, rows, &mut active, false);
@@ -326,6 +333,7 @@ impl Terminal {
         self.display_offset = self.display_offset.min(self.grid.history_len());
         self.cluster = Cluster::default();
         self.fit_cursor();
+        self.prompt_resized(at_prompt);
         self.size_changed();
     }
 

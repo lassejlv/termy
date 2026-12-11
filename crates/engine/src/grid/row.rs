@@ -64,7 +64,9 @@ impl ShellMarks {
     pub const DONE: Self = Self(1 << 4);
     /// The command finished at the start of the row, after its last line of output.
     pub const DONE_AT_START: Self = Self(1 << 5);
-    const ALL: u8 = 0b11_1110;
+    /// A secondary prompt starts (OSC 133;A or P with k=s or k=c: PS2, continuation lines).
+    pub const CONTINUATION: Self = Self(1 << 7);
+    const ALL: u8 = 0b1011_1110;
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0

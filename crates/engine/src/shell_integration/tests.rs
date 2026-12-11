@@ -262,16 +262,22 @@ fn marks_and_cwd_land_in_the_engine() {
         session.write(b"false\r");
         let mut cwd = None;
         let deadline = Instant::now() + TIMEOUT;
-        let failed = loop {
-            let (last, events) =
-                session.with_terminal(|t| (t.last_command(), t.drain_events().collect::<Vec<_>>()));
+        let (failed, command_line) = loop {
+            let (last, events, command_line) = session.with_terminal(|t| {
+                let events = t.drain_events().collect::<Vec<_>>();
+                (
+                    t.last_command(),
+                    events,
+                    t.command_line().map(str::to_owned),
+                )
+            });
             for event in events {
                 if let crate::Event::Cwd(path) = event {
                     cwd = Some(path);
                 }
             }
             if let Some(command) = last.filter(|c| c.finished) {
-                break command;
+                break (command, command_line);
             }
             assert!(
                 wakes.recv_timeout(deadline - Instant::now()).is_ok(),
@@ -280,6 +286,13 @@ fn marks_and_cwd_land_in_the_engine() {
         };
         assert_eq!(failed.exit, Some(1), "{shell}");
         assert!(failed.prompt.is_some(), "{shell}: prompt mark");
+        if shell == "zsh" {
+            assert_eq!(
+                command_line.as_deref(),
+                Some("false"),
+                "zsh: OSC 133;C cmdline"
+            );
+        }
         let home_path = fs::canonicalize(&home).unwrap();
         assert_eq!(
             cwd.as_deref().map(Path::new),

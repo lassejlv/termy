@@ -493,6 +493,60 @@ termy_result_t termy_terminal_status_record(const termy_terminal_t *terminal, si
 termy_result_t termy_terminal_program_exited(termy_terminal_t *terminal);
 
 /* ------------------------------------------------------------------------------------------
+ * Shell integration (OSC 133)
+ *
+ * Shells mark their prompts, command lines, output and exit statuses (Termy's own shell
+ * integration does so for bash, zsh and fish). Lines are absolute (see
+ * termy_terminal_viewport_line).
+ * ---------------------------------------------------------------------------------------- */
+
+typedef uint8_t termy_shell_marks_t;
+#define TERMY_MARK_PROMPT 0x01        /* a prompt starts (OSC 133;A) */
+#define TERMY_MARK_INPUT 0x02         /* the command line starts (B) */
+#define TERMY_MARK_OUTPUT 0x04        /* command output starts (C) */
+#define TERMY_MARK_DONE 0x08          /* a command finished (D) */
+#define TERMY_MARK_DONE_AT_START 0x10 /* ... at the start of the line, after its output */
+#define TERMY_MARK_CONTINUATION 0x20  /* a secondary prompt starts (PS2, continuation lines) */
+
+/* Line's marks, and the exit status a command finished with on it (-1: none; 255 stands for
+ * 255 and above). TERMY_ERR_NOT_FOUND for a line not on the active screen or its scrollback. */
+termy_result_t termy_terminal_line_marks(const termy_terminal_t *terminal, uint64_t line,
+                                         termy_shell_marks_t *marks, int32_t *exit_status);
+/* The line of the next prompt after line from (forward) or the previous one before it;
+ * from -1 starts at the oldest (forward) or the newest line. Secondary prompts don't count.
+ * TERMY_ERR_NOT_FOUND when there is none. */
+termy_result_t termy_terminal_prompt_line(const termy_terminal_t *terminal, int64_t from,
+                                          bool forward, uint64_t *line);
+
+typedef struct termy_command_t {
+  int64_t prompt;        /* the line its prompt starts on, -1 if unmarked */
+  uint64_t output_start; /* its output: lines [output_start, output_end) */
+  uint64_t output_end;   /* through the cursor line while it runs */
+  bool finished;
+  int32_t exit_status;   /* -1: unknown or still running */
+} termy_command_t;
+
+/* The most recent command that started output. TERMY_ERR_NOT_FOUND when none did. */
+termy_result_t termy_terminal_last_command(const termy_terminal_t *terminal,
+                                           termy_command_t *out);
+/* The cursor is at a shell prompt or in its command line (after OSC 133;A, P, B or I and
+ * before C or D), on the primary screen. Use it to skip "close anyway?" confirmations. */
+bool termy_terminal_at_prompt(const termy_terminal_t *terminal);
+/* The command line the shell sent with the latest OSC 133;C (kitty's cmdline / cmdline_url),
+ * decoded, without control characters except newline and tab: UTF-8, not NUL-terminated,
+ * borrowed until the next mutating call; NULL and 0 when it sent none. The program's text:
+ * show it as plain text. */
+termy_result_t termy_terminal_command_line(const termy_terminal_t *terminal, const char **text,
+                                           size_t *len);
+/* A plain left click on absolute line, column col: when the cursor is at a prompt whose shell
+ * takes clicks (OSC 133;A click_events=1|2, or cl=line|m|v|w) and the click is on or below
+ * it, queues what moves the shell's cursor there (an SGR mouse press, or arrow keys; read
+ * with termy_terminal_read_output or sent by a session) and returns true: the click is then
+ * the shell's, not the start of a selection. Call it for a click released where it was
+ * pressed, while mouse tracking is off. */
+bool termy_terminal_click_prompt(termy_terminal_t *terminal, uint64_t line, uint16_t col);
+
+/* ------------------------------------------------------------------------------------------
  * Rendering
  *
  * A row is an array of 8-byte cells, exactly as the engine stores them, so reading a row

@@ -337,6 +337,26 @@ static int test_protocols(void) {
   CHECK(termy_terminal_notification_activated(t, "job", 3, -1) == TERMY_OK);
   CHECK(termy_terminal_read_output(t, reply, sizeof reply, &reply_len) == TERMY_OK);
   CHECK(bytes_eq(reply, reply_len, "\x1b]99;i=job;\x1b\\"));
+
+  FEED(t, "\x1b]133;A;cl=line\x07$ \x1b]133;B\x07ls -l");
+  CHECK(termy_terminal_at_prompt(t));
+  uint64_t line;
+  CHECK(termy_terminal_prompt_line(t, -1, false, &line) == TERMY_OK);
+  termy_shell_marks_t marks;
+  int32_t exit_status;
+  CHECK(termy_terminal_line_marks(t, line, &marks, &exit_status) == TERMY_OK);
+  CHECK(marks == (TERMY_MARK_PROMPT | TERMY_MARK_INPUT) && exit_status == -1);
+  CHECK(termy_terminal_click_prompt(t, line, 2));
+  CHECK(termy_terminal_read_output(t, reply, sizeof reply, &reply_len) == TERMY_OK);
+  CHECK(bytes_eq(reply, reply_len, "\x1b[D\x1b[D\x1b[D\x1b[D\x1b[D"));
+  FEED(t, "\r\n\x1b]133;C;cmdline_url=ls%20-l\x07");
+  const char *command;
+  size_t command_len;
+  CHECK(termy_terminal_command_line(t, &command, &command_len) == TERMY_OK);
+  CHECK(bytes_eq(command, command_len, "ls -l") && !termy_terminal_at_prompt(t));
+  termy_command_t cmd;
+  CHECK(termy_terminal_last_command(t, &cmd) == TERMY_OK);
+  CHECK(cmd.prompt == (int64_t)line && !cmd.finished && cmd.exit_status == -1);
   termy_terminal_free(t);
   return 0;
 }

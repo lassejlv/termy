@@ -26,7 +26,7 @@ function __termy_setup --on-event fish_prompt
             if string match -q '*cwd*' -- "$TERMY_SHELL_FEATURES"
                 printf '\e]7;file://%s%s\a' $hostname (string escape --style=url -- $PWD)
             end
-            printf '\e]133;A\a'
+            printf '\e]133;A;cl=line\a'
         end
         __termy_mark_prompt
     end

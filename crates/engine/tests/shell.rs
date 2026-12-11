@@ -71,12 +71,12 @@ fn last_command_output_and_status() {
     // Output without a final newline ends on the line D is on.
     t.feed(format!("{B}printf z\r\n{C}z{}", done("0")).as_bytes());
     assert_eq!(t.last_command().map(|c| c.output), Some(6..7));
-    // Running: through the cursor line.
+    // Running: through the cursor line. The prompt after "z" starts a fresh line.
     t.feed(format!("{A}$ {B}sleep\r\n{C}tick\r\n").as_bytes());
     let running = t.last_command().unwrap();
     assert_eq!(
         (running.output, running.finished, running.exit),
-        (7..9, false, None)
+        (8..10, false, None)
     );
 }
 

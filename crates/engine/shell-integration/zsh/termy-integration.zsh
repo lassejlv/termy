@@ -32,7 +32,7 @@ _termy_precmd() {
     fi
     [[ ${TERMY_SHELL_FEATURES-} == *cwd* ]] && _termy_osc7
     [[ ${TERMY_SHELL_FEATURES-} == *title* ]] && builtin print -nr -- $'\e]2;'"${(V)${(%):-%~}}"$'\a'
-    builtin print -nr -- $'\e]133;A\a'
+    builtin print -nr -- $'\e]133;A;cl=line\a'
     [[ $PS1 == *$'%{\e]133;B\a%}' ]] || PS1+=$'%{\e]133;B\a%}'
 }
 
@@ -50,7 +50,7 @@ _termy_preexec() {
     builtin emulate -L zsh
     _termy_ran=1
     [[ ${TERMY_SHELL_FEATURES-} == *title* ]] && builtin print -nr -- $'\e]2;'"${(V)1[1,200]}"$'\a'
-    builtin print -nr -- $'\e]133;C\a'
+    builtin print -n -f '\e]133;C;cmdline=%q\a' -- "$1"
     # The prompt mark goes last, after anything the user's prompt hooks print.
     precmd_functions=(${precmd_functions:#_termy_precmd} _termy_precmd)
 }

@@ -10,6 +10,7 @@ mod palette;
 mod render;
 mod selection;
 mod session;
+mod shell;
 mod status;
 mod terminal;
 
@@ -23,6 +24,7 @@ pub use palette::*;
 pub use render::*;
 pub use selection::*;
 pub use session::*;
+pub use shell::*;
 pub use status::*;
 pub use terminal::*;
 

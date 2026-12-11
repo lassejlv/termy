@@ -65,7 +65,7 @@ if [[ $- == *i* && -z ${__termy_installed-} ]]; then
         [[ ${TERMY_SHELL_FEATURES-} == *title* ]] && builtin printf '\e]2;%s\a' "${PWD/#$HOME/$tilde}"
         # Wrap PS1 in the prompt marks, again whenever the user's prompt code rebuilt it.
         if [[ $PS1 != "$__termy_ps1" ]]; then
-            PS1='\[\e]133;A\a\]'$PS1'\[\e]133;B\a\]'
+            PS1='\[\e]133;A;redraw=last;cl=line\a\]'$PS1'\[\e]133;B\a\]'
             __termy_ps1=$PS1
         fi
         __termy_at_prompt=1

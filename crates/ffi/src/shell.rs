@@ -1,0 +1,132 @@
+//! Shell integration (OSC 133): the marks on lines, moving between prompts, the last command,
+//! the prompt state, click-to-move in the command line and the command line itself.
+
+use std::ffi::c_char;
+
+use termy_engine::{Direction, ShellMarks};
+
+use crate::abi::{Error, TermyResult, as_mut, call, query, write, write_str};
+use crate::terminal::{TermyTerminal, terminal};
+
+pub type TermyShellMarks = u8;
+pub const TERMY_MARK_PROMPT: TermyShellMarks = 0x01;
+pub const TERMY_MARK_INPUT: TermyShellMarks = 0x02;
+pub const TERMY_MARK_OUTPUT: TermyShellMarks = 0x04;
+pub const TERMY_MARK_DONE: TermyShellMarks = 0x08;
+pub const TERMY_MARK_DONE_AT_START: TermyShellMarks = 0x10;
+pub const TERMY_MARK_CONTINUATION: TermyShellMarks = 0x20;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct TermyCommand {
+    pub prompt: i64,
+    pub output_start: u64,
+    pub output_end: u64,
+    pub finished: bool,
+    pub exit_status: i32,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_line_marks(
+    t: *const TermyTerminal,
+    line: u64,
+    marks: *mut TermyShellMarks,
+    exit: *mut i32,
+) -> TermyResult {
+    call(|| {
+        let t = unsafe { terminal(t) }?;
+        let row = t.line_row(line).ok_or(Error::NOT_FOUND)?;
+        let m = row.marks();
+        let bits = [
+            (ShellMarks::PROMPT, TERMY_MARK_PROMPT),
+            (ShellMarks::INPUT, TERMY_MARK_INPUT),
+            (ShellMarks::OUTPUT, TERMY_MARK_OUTPUT),
+            (ShellMarks::DONE, TERMY_MARK_DONE),
+            (ShellMarks::DONE_AT_START, TERMY_MARK_DONE_AT_START),
+            (ShellMarks::CONTINUATION, TERMY_MARK_CONTINUATION),
+        ];
+        let value = bits
+            .iter()
+            .filter(|(mark, _)| m.contains(*mark))
+            .fold(0, |acc, (_, bit)| acc | bit);
+        unsafe {
+            write(marks, value)?;
+            write(exit, row.exit_status().map_or(-1, i32::from))
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_prompt_line(
+    t: *const TermyTerminal,
+    from: i64,
+    forward: bool,
+    out: *mut u64,
+) -> TermyResult {
+    call(|| {
+        let t = unsafe { terminal(t) }?;
+        let direction = if forward {
+            Direction::Forward
+        } else {
+            Direction::Backward
+        };
+        let line = t
+            .prompt_line(u64::try_from(from).ok(), direction)
+            .ok_or(Error::NOT_FOUND)?;
+        unsafe { write(out, line) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_last_command(
+    t: *const TermyTerminal,
+    out: *mut TermyCommand,
+) -> TermyResult {
+    call(|| {
+        let c = unsafe { terminal(t) }?
+            .last_command()
+            .ok_or(Error::NOT_FOUND)?;
+        let command = TermyCommand {
+            prompt: c.prompt.map_or(-1, |p| p as i64),
+            output_start: c.output.start,
+            output_end: c.output.end,
+            finished: c.finished,
+            exit_status: c.exit.map_or(-1, i32::from),
+        };
+        unsafe { write(out, command) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_at_prompt(t: *const TermyTerminal) -> bool {
+    query(false, || Some(unsafe { terminal(t) }.ok()?.at_prompt()))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_command_line(
+    t: *const TermyTerminal,
+    text: *mut *const c_char,
+    len: *mut usize,
+) -> TermyResult {
+    call(|| {
+        let line = unsafe { terminal(t) }?.command_line();
+        unsafe { write_str(line, text, len) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn termy_terminal_click_prompt(
+    t: *mut TermyTerminal,
+    line: u64,
+    col: u16,
+) -> bool {
+    query(false, || {
+        Some(
+            unsafe { as_mut(t) }
+                .ok()?
+                .get_mut()
+                .ok()?
+                .click_prompt(line, col),
+        )
+    })
+}
