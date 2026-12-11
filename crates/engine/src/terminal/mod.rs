@@ -163,6 +163,8 @@ pub struct Terminal {
     default_cursor_blink: bool,
     title: String,
     title_stack: Vec<String>,
+    /// Size of a cell in pixels (width, height); 0 until the host sets it.
+    cell_pixels: (u16, u16),
     /// Kitty keyboard flags per screen, indexed by `alt_active`.
     kitty: [KittyFlags; 2],
     output: Vec<u8>,
@@ -204,6 +206,7 @@ impl Terminal {
             default_cursor_blink: opts.cursor_blink,
             title: String::new(),
             title_stack: Vec::new(),
+            cell_pixels: (0, 0),
             kitty: [KittyFlags::default(); 2],
             output: Vec::new(),
             events: Vec::new(),
@@ -255,6 +258,11 @@ impl Terminal {
         self.damage.resize(rows);
         self.display_offset = self.display_offset.min(self.grid.history_len());
         self.cluster = Cluster::default();
+    }
+
+    /// The size of one cell in pixels, for XTWINOPS 14 and 16 replies.
+    pub fn set_cell_pixel_size(&mut self, width: u16, height: u16) {
+        self.cell_pixels = (width, height);
     }
 
     pub fn cols(&self) -> u16 {

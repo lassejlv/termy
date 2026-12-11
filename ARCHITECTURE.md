@@ -107,6 +107,7 @@ impl Terminal {
     pub fn new(opts: TerminalOptions) -> Self;
     pub fn feed(&mut self, bytes: &[u8]);                // parse + apply
     pub fn resize(&mut self, cols: u16, rows: u16);      // reflows primary screen
+    pub fn set_cell_pixel_size(&mut self, width: u16, height: u16); // for XTWINOPS 14/16 (unanswered until set)
     pub fn cols(&self) -> u16; pub fn rows(&self) -> u16;
     pub fn cursor(&self) -> CursorState;                  // x, y (screen row; viewport row = y + display_offset), visible, shape (block/underline/bar), blinking
     pub fn input_modes(&self) -> InputModes;              // for input::encode_*
@@ -148,7 +149,7 @@ Damage marks viewport rows touched by output; the renderer also redraws the rows
 
 Coverage target: everything `vttest` main menus 1–2, 5–8 exercise; xterm SGR incl. 256/truecolor and colon forms; DECSTBM/DECSLRM; insert/delete line/char; erase variants; tab stops; DECSC/DECRC; alt screen 47/1047/1049; origin mode; autowrap with pending-wrap; charsets (DEC special graphics); bracketed paste 2004; mouse modes 1000/1002/1003/1006; focus 1004; synchronized output 2026; cursor style DECSCUSR; OSC 0/2 title, 4/10/11/12/104 colors, 7 cwd, 8 hyperlinks, 9 and 777 notifications, 52 clipboard, 133 shell marks; DA1/DA2/DSR/DECRQM replies; kitty keyboard protocol flags (CSI > u, < u, = u, ? u).
 
-As built: vttest menus 1, 2, 6, 7, 8 (and 3 for the VT100 sets) match their reference screens when driven through `Pty` + `Terminal` at 80x24, except where a screen needs 132 columns: DECCOLM clears the screen, resets margins and homes the cursor like a VT100 but leaves the width to the window. Also implemented: DECSCA/DECSED/DECSEL, REP, DECALN, VT52 mode, G0-G3 with SS2/SS3/LS2/LS3, DECRQSS (m, r, s, SP q, " q), XTVERSION, DA3, DECREQTPARM, XTWINOPS 18/22/23, OSC 52 read requests as events. Grapheme clusters are always on (DECRQM 2027 reports permanently set). Deliberately absent: 8-bit C1 controls, GR (8-bit) charsets, double-width/height lines, sixel/kitty graphics, rectangle operations (DECFRA/DECCRA/DECERA).
+As built: vttest menus 1, 2, 6, 7, 8 (and 3 for the VT100 sets) match their reference screens when driven through `Pty` + `Terminal` at 80x24, except where a screen needs 132 columns: DECCOLM clears the screen, resets margins and homes the cursor like a VT100 but leaves the width to the window. Also implemented: DECSCA/DECSED/DECSEL, REP, DECALN, VT52 mode, G0-G3 with SS2/SS3/LS2/LS3, DECRQSS (m, r, s, SP q, " q), XTVERSION, DA3, DECREQTPARM, XTWINOPS 14/16/18/19/22/23, XTGETTCAP (TN/name, Co/colors, RGB, Tc, XT, fullkbd, Ms, Ss/Se, Cs/Cr, Smulx, Setulc, Smol/Rmol, Sync, BE/BD, PS/PE, u6-u9, kbs; one reply per name), DECRQM for every mode DECSET/SM accept, OSC 52 read requests as events. Grapheme clusters are always on (DECRQM 2027 reports permanently set). Deliberately absent: 8-bit C1 controls, GR (8-bit) charsets, double-width/height lines, sixel/kitty graphics, rectangle operations (DECFRA/DECCRA/DECERA).
 
 ### search
 

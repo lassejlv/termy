@@ -4,7 +4,42 @@ use super::{CursorShape, Terminal, sgr};
 use crate::parser::Params;
 
 /// Longest DCS payload collected; longer requests are dropped.
-const MAX_REQUEST: usize = 64;
+const MAX_REQUEST: usize = 1024;
+
+/// XTGETTCAP answers: terminfo capability, and its string value (`None`
+/// for a boolean), with escapes as the bytes they stand for.
+const CAPABILITIES: &[(&str, Option<&str>)] = &[
+    ("TN", Some("xterm-256color")),
+    ("name", Some("xterm-256color")),
+    ("Co", Some("256")),
+    ("colors", Some("256")),
+    ("RGB", Some("8/8/8")),
+    ("Tc", None),
+    ("XT", None),
+    ("fullkbd", None),
+    ("Ms", Some("\x1b]52;%p1%s;%p2%s\x07")),
+    ("Ss", Some("\x1b[%p1%d q")),
+    ("Se", Some("\x1b[2 q")),
+    ("Cs", Some("\x1b]12;%p1%s\x07")),
+    ("Cr", Some("\x1b]112\x07")),
+    ("Smulx", Some("\x1b[4:%p1%dm")),
+    (
+        "Setulc",
+        Some("\x1b[58:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%d%;m"),
+    ),
+    ("Smol", Some("\x1b[53m")),
+    ("Rmol", Some("\x1b[55m")),
+    ("Sync", Some("\x1b[?2026%?%p1%{1}%-%tl%eh%;")),
+    ("BE", Some("\x1b[?2004h")),
+    ("BD", Some("\x1b[?2004l")),
+    ("PS", Some("\x1b[200~")),
+    ("PE", Some("\x1b[201~")),
+    ("u6", Some("\x1b[%i%d;%dR")),
+    ("u7", Some("\x1b[6n")),
+    ("u8", Some("\x1b[?%[;0123456789]c")),
+    ("u9", Some("\x1b[c")),
+    ("kbs", Some("\x7f")),
+];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Request {
@@ -47,9 +82,35 @@ impl Terminal {
     pub(super) fn dcs_unhook(&mut self) {
         match std::mem::take(&mut self.dcs.request) {
             Request::Decrqss => self.decrqss(),
-            Request::Xtgettcap => self.reply(format_args!("\x1bP0+r\x1b\\")),
+            Request::Xtgettcap => self.xtgettcap(),
             Request::None => {}
         }
+    }
+
+    /// One reply per requested name: `DCS 1 + r name[=value] ST` for a known
+    /// capability (hex encoded), `DCS 0 + r name ST` otherwise.
+    fn xtgettcap(&mut self) {
+        let data = std::mem::take(&mut self.dcs.data);
+        for hex_name in data.split(|&b| b == b';') {
+            let name = hex_decode(hex_name);
+            let cap = name
+                .as_deref()
+                .and_then(|n| CAPABILITIES.iter().find(|(cap, _)| cap.as_bytes() == n));
+            let reply = match cap {
+                Some((_, Some(value))) => {
+                    let mut out = b"\x1bP1+r".to_vec();
+                    out.extend_from_slice(hex_name);
+                    out.push(b'=');
+                    hex_encode(value.as_bytes(), &mut out);
+                    out
+                }
+                Some((_, None)) => [b"\x1bP1+r", hex_name].concat(),
+                None => [b"\x1bP0+r", hex_name].concat(),
+            };
+            self.output.extend_from_slice(&reply);
+            self.output.extend_from_slice(b"\x1b\\");
+        }
+        self.dcs.data = data;
     }
 
     fn decrqss(&mut self) {
@@ -73,5 +134,22 @@ impl Terminal {
             Some(v) => self.reply(format_args!("\x1bP1$r{v}\x1b\\")),
             None => self.reply(format_args!("\x1bP0$r\x1b\\")),
         }
+    }
+}
+
+fn hex_decode(hex: &[u8]) -> Option<Vec<u8>> {
+    let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    hex.chunks(2)
+        .map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?))
+        .collect()
+}
+
+fn hex_encode(bytes: &[u8], out: &mut Vec<u8>) {
+    const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    for &b in bytes {
+        out.extend_from_slice(&[DIGITS[(b >> 4) as usize], DIGITS[(b & 15) as usize]]);
     }
 }

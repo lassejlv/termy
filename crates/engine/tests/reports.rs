@@ -68,7 +68,61 @@ fn decrqss() {
     assert_eq!(ask(&mut t, "\x1b[2;4r\x1bP$qr\x1b\\"), "\x1bP1$r2;4r\x1b\\");
     assert_eq!(ask(&mut t, "\x1b[5 q\x1bP$q q\x1b\\"), "\x1bP1$r5 q\x1b\\");
     assert_eq!(ask(&mut t, "\x1bP$qz\x1b\\"), "\x1bP0$r\x1b\\");
-    assert_eq!(ask(&mut t, "\x1bP+q544e\x1b\\"), "\x1bP0+r\x1b\\");
+}
+
+#[test]
+fn decrqm_reports_every_supported_mode() {
+    let mut t = term(10, 5);
+    // Latched DEC modes follow DECSET / DECRST.
+    for mode in [
+        1, 5, 6, 7, 12, 25, 9, 1000, 1002, 1003, 1006, 1015, 1004, 47, 1047, 1049, 66, 69, 2004,
+        2026,
+    ] {
+        assert_eq!(
+            ask(&mut t, &format!("\x1b[?{mode}h\x1b[?{mode}$p")),
+            format!("\x1b[?{mode};1$y")
+        );
+        assert_eq!(
+            ask(&mut t, &format!("\x1b[?{mode}l\x1b[?{mode}$p")),
+            format!("\x1b[?{mode};2$y")
+        );
+    }
+    assert_eq!(ask(&mut t, "\x1b[?2$p"), "\x1b[?2;1$y");
+    assert_eq!(ask(&mut t, "\x1b[?1048$p"), "\x1b[?1048;2$y");
+    assert_eq!(ask(&mut t, "\x1b[2$p\x1b[12$p"), "\x1b[2;4$y\x1b[12;3$y");
+}
+
+#[test]
+fn xtgettcap() {
+    let mut t = term(10, 5);
+    // TN, then Co and an unknown name in one request, then the boolean Tc.
+    assert_eq!(
+        ask(&mut t, "\x1bP+q544e\x1b\\"),
+        "\x1bP1+r544e=787465726D2D323536636F6C6F72\x1b\\"
+    );
+    assert_eq!(
+        ask(&mut t, "\x1bP+q436f;7a7a\x1b\\"),
+        "\x1bP1+r436f=323536\x1b\\\x1bP0+r7a7a\x1b\\"
+    );
+    assert_eq!(ask(&mut t, "\x1bP+q5463\x1b\\"), "\x1bP1+r5463\x1b\\");
+    // Values are the capability's bytes: Se is ESC [ 2 SP q.
+    assert_eq!(
+        ask(&mut t, "\x1bP+q5365\x1b\\"),
+        "\x1bP1+r5365=1B5B322071\x1b\\"
+    );
+    assert_eq!(ask(&mut t, "\x1bP+qzz\x1b\\"), "\x1bP0+rzz\x1b\\");
+}
+
+#[test]
+fn window_size_reports() {
+    let mut t = term(80, 24);
+    assert_eq!(ask(&mut t, "\x1b[18t"), "\x1b[8;24;80t");
+    assert_eq!(ask(&mut t, "\x1b[19t"), "\x1b[9;24;80t");
+    // Pixel sizes only once the host has given the cell size.
+    assert_eq!(ask(&mut t, "\x1b[14t\x1b[16t"), "");
+    t.set_cell_pixel_size(9, 18);
+    assert_eq!(ask(&mut t, "\x1b[14t"), "\x1b[4;432;720t");
+    assert_eq!(ask(&mut t, "\x1b[16t"), "\x1b[6;18;9t");
 }
 
 #[test]

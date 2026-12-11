@@ -170,7 +170,10 @@ impl Terminal {
 
     pub(super) fn report_ansi_mode(&mut self, mode: u16) {
         let value = match mode {
+            // KAM: the keyboard is never locked; SRM: no local echo.
+            2 => PERMANENTLY_RESET,
             4 => state(self.modes.insert),
+            12 => PERMANENTLY_SET,
             20 => state(self.modes.newline),
             _ => NOT_RECOGNIZED,
         };
@@ -192,6 +195,8 @@ impl Terminal {
             1006 | 1015 => state(m.mouse_format == mode),
             1004 => state(m.focus_events),
             47 | 1047 | 1049 => state(self.alt_active),
+            // Saving the cursor is an action, not a latched mode.
+            1048 => RESET,
             66 => state(m.app_keypad),
             69 => state(m.left_right_margins),
             2004 => state(m.bracketed_paste),
