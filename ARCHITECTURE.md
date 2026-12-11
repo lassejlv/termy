@@ -584,7 +584,9 @@ Rune desktop app: windows of one terminal surface each. Core `rune` with hand-bu
 
 | Module | Owns |
 | --- | --- |
-| `app` | `Term` (the window's state: config, metrics, tabs), `AppSpec`/`App` wiring with the titlebar, `poll` (wake → the panes on screen), mode 2026 hold, cursor and text blink, events from every pane, focus, IME, paste, copy, the close request |
+| `app` | `Term` (the window's state: config, metrics, tabs), `AppSpec`/`App` wiring with the titlebar, `poll` (wake → the panes on screen), cursor and text blink, focus, IME, paste, copy, the close request |
+| `events` | Drain events from every pane, then apply the requests outside the terminal lock. The engine holds synchronized updates and wakes live sessions when they expire; `backend` commits a due update on local terminals. |
+| `motion` | Interruptible Rune transitions for panels, tabs and split geometry. The terminal sees the target size, not every intermediate presentation frame. |
 | `tabs` | `Tab` (panes, split tree, focus, zoom); opening, switching, moving and closing tabs; splitting, focusing, resizing, zooming and closing panes; the close confirmation; laying the current tab out |
 | `pane` | `Pane`: one terminal (backend, screen, size, rectangle, its own cell metrics and font zoom, modes, hover, cwd, title, search, pointer, images); refresh, regrid (with the size in pixels the program is told, which image programs need), the running foreground program |
 | `layout` | the split tree: pane and divider rectangles, the neighbour on a side, resizing, equalizing, adding and removing panes (pure geometry) |
@@ -608,7 +610,7 @@ Rune desktop app: windows of one terminal surface each. Core `rune` with hand-bu
 | `tabbar` | the tab row: titles, status marks, progress bars, close buttons and widths as `[tabs]` says, the new-tab button |
 | `title` | tab titles from `[tabs] tab_title_*`: the tab's own name (`rename_tab`), explicit, shell (prompt and command formats under OSC 133), fallback |
 | `rename` | naming a tab in its place in the tab row: the field, Enter/Esc, keeping the name when the field loses the keyboard |
-| `clipboard` | OSC 52 reads: answering at once under `read = "allow"`, the question under `"ask"`, the answer to the pane that asked |
+| `clipboard` | OSC 52 and OSC 5522: MIME offers, sequential bounded reads, native permission checks and mode 5522 paste events. Match each asynchronous completion against the original pane and its pending request. |
 | `editor` | `open_config`: creating an empty config when the file is missing, handing it to the system's text editor, or an editor in a new tab |
 | `search` | the search bar: query, current match and count, visible matches for highlighting |
 | `trace` | `TERMY_TRACE`: frame CPU, update gaps and key-to-frame latency of a live window; `TERMY_STARTUP`: the first frame's time after `main`, on stderr |
@@ -620,7 +622,7 @@ Rune desktop app: windows of one terminal surface each. Core `rune` with hand-bu
 | `colors` | palette, SGR 7 and DECSCNM resolution; sRGB bytes → Rune's linear colour |
 | `focus` | `[window] pane_focus_effect`: how panes without the keyboard step back (text and cell backgrounds towards the pane's background, colour drained), applied as rows are built and part of their cache key |
 | `metrics` | cell size and decoration geometry from the configured font |
-| `keys` | chords → `[keybindings]` actions, else Rune key events → `input::encode_key` |
+| `keys` | chords → `[keybindings]` actions, else Rune key events → `Terminal::encode_key` (including permitted DECUDK definitions) |
 | `links` | `[links]`: the detected URL or path under the pointer while the open modifier is held (paths checked on disk on a thread, never on the UI thread), underlined; a click with the modifier opens it (http/https/mailto through Rune, other schemes, files and directories with the system's opener, files under `file_opener = "editor"` in the editor template or `$VISUAL`/`$EDITOR` in a new tab at the line) |
 | `mouse` | selection gestures (the engine's `selection`), mouse reports, middle-click paste, wheel |
 | `view` | the element tree: the tab row, each pane's grid, cursor, preedit and IME anchor, the dividers, the search bar, notice and close confirmation |
@@ -634,7 +636,7 @@ Rune desktop app: windows of one terminal surface each. Core `rune` with hand-bu
 
 **Frame cost** (200×50, release, headless, JetBrains Mono; `cargo test -p termy --release -- --ignored frame_timings --nocapture`): with every cell its own colour and every 7th bold, a full screen of new content takes 3.0 ms: rows 0.5 ms, glyph emission 2.3 ms, layout the rest. Word-coloured output takes 1.9 ms: rows 0.22 ms, emission 1.6 ms. Before the grid fast path these were 11.9 and 5.8 ms, nearly all Parley shaping; glyph emission is now the main cost. A screen seen before (the screen under vim when it exits) takes 0.25–0.37 ms. A one-line scroll takes 0.3–0.46 ms, one changed row 0.3–0.37 ms, and nothing changed 0.05 ms.
 
-**Events.** The title goes to the window. OSC 52 writes go to the clipboard; reads are refused. OSC 7 stores the shell's working directory (for windows opened later) and sets the macOS represented file. BEL tints a focused window for 120 ms (one wake, no animation) and asks for attention (urgency hint, Dock bounce) when unfocused, cleared on focus.
+**Events.** OSC 7 stores the shell's working directory and sets the macOS represented file. OSC 6 tints the tab, OSC 50 sets the pane's font when permitted, OSC 1337 sets its badge or requests attention, and OSC 21337 supplies indicator and title colours. OSC 176 is pane metadata, never a change to Termy's trusted desktop identity: Rune sets the native app ID at window creation. OSC 3008 contexts, remote hosts and user variables are opt-in title fields. Window placement feeds XTWINOPS reports; program requests to move, raise, lower, minimize or maximize a window are ignored. Screen resize requests follow the limited DEC mode 40 policy. BEL tints a focused window for 120 ms unless silenced and asks for attention when unfocused, cleared on focus.
 
 **Idle.** The session's wake calls Rune's `Waker`; there is no timer. A blinking cursor (window focused, terminal asks for blink) arms `Tx::wake_after` for the next phase and stops blinking 15 s after the last input (GTK's blink timeout), so an idle window draws nothing. Synchronized output (2026) holds the frame until the mode resets or 150 ms pass.
 

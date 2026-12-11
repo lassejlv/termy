@@ -47,6 +47,31 @@ fn pins(b: &Builder) -> Vec<(u16, u16, &str)> {
 }
 
 #[test]
+fn forced_widths_place_following_text_at_the_exact_cell_boundary() {
+    let b = scan("\x1b]66;w=1;👨‍👩‍👧\x07A\x1b]66;w=2;x\x07B\x1b]66;w=1;🐈\x07C");
+    assert_eq!(pins(&b)[..2], [(0, 1, "👨‍👩‍👧"), (2, 2, "x")]);
+    assert_eq!(b.text.chars().nth(1), Some('A'));
+    assert_eq!(b.text.chars().nth(4), Some('B'));
+    assert_eq!(b.text.chars().nth(6), Some('C'));
+    let metrics = Metrics::measure(&Config::default(), 1.0);
+    for p in &b.pins {
+        let text = &b.pin_text[p.text.clone()];
+        let style = rune::TextStyle {
+            size: p.size,
+            ..metrics.style
+        };
+        let right = rune::text::ink(text, style).map_or_else(
+            || rune::text::advance(text, style),
+            |ink| ink.bounds[0] + ink.bounds[2],
+        );
+        assert!(
+            right <= f32::from(p.width) * metrics.cell_w + 1.0,
+            "{text}: {right}"
+        );
+    }
+}
+
+#[test]
 fn a_brahmic_word_shapes_as_one_run_over_its_cells() {
     let b = scan("हिन्दी x न्ह \x1b[1mน้ำ");
     assert_eq!(pins(&b), [(0, 5, "हिन्दी"), (8, 2, "न्ह"), (11, 2, "น้ำ")]);

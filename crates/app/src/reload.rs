@@ -116,6 +116,9 @@ impl Term {
                     t.set_word_separators(separators);
                 }
                 if let Some(policy) = clipboard {
+                    if new.clipboard.read != old.clipboard.read {
+                        t.refuse_clipboard_mime_read(termy_engine::ClipboardError::Denied);
+                    }
                     t.set_clipboard_policy(policy);
                 }
                 if let Some(policy) = security {

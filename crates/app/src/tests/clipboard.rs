@@ -45,6 +45,64 @@ fn mime_writes_arrive_on_the_clipboard() {
     assert_eq!(sent(&mut rt), b"hello");
 }
 
+#[test]
+fn a_policy_change_revokes_pending_mime_permission() {
+    let (mut rt, _board) = window(ClipboardRead::Ask);
+    let read = "\x1b]5522;type=read:id=first;dGV4dC9wbGFpbg==\x07";
+    feed(&mut rt, read);
+    let mut config = rt.state.config.clone();
+    config.clipboard.read = ClipboardRead::Deny;
+    rt.update(move |s, tx| s.apply_config(config, tx.scale()));
+    answer(&mut rt, Some(1));
+    rt.frame(FRAME);
+    feed(&mut rt, read);
+    let data = String::from_utf8(sent(&mut rt)).unwrap();
+    assert_eq!(data.matches("EPERM").count(), 2);
+    assert!(!data.contains(SECRET));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_real_shell_awaits_mime_consent_in_its_own_tab() {
+    use std::time::Duration;
+    let (mut rt, _board) = window(ClipboardRead::Ask);
+    let script = r#"stty raw -echo
+printf '\033]176;builder\007\033]3008;start=c;type=container;container=web\007\033]5522;type=read;dGV4dC9wbGFpbg==\007'
+expected=$(printf '\033]5522;type=read:status=EPERM\033\\')
+reply=$(dd bs=1 count="${#expected}" 2>/dev/null)
+if [ "$reply" = "$expected" ]; then printf 'denied'; else printf 'wrong'; fi
+read hold"#;
+    let options = SessionOptions {
+        pty: PtyOptions {
+            program: Some("/bin/sh".into()),
+            args: vec!["-c".into(), script.into()],
+            env: Vec::new(),
+            cwd: None,
+            cols: 80,
+            rows: 24,
+        },
+        terminal: rt.state.config.terminal_options(80, 24),
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let session = Session::spawn(options, move || {
+        let _ = tx.send(());
+    })
+    .unwrap();
+    rt.state.pane_mut().backend = Backend::Live(session);
+    while rt.state.extras.asking.is_none() {
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("permission request");
+        rt.frame(FRAME);
+    }
+    assert_eq!(rt.state.pane().program_id, "builder");
+    assert_eq!(rt.state.pane().context, "web");
+    answer(&mut rt, Some(0));
+    while !with_terminal(&mut rt, |t| t.text().contains("denied")) {
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("denial reached the requesting shell");
+    }
+}
+
 /// A window whose terminal reads the clipboard under `read`, with "secret" copied.
 fn window(read: ClipboardRead) -> (Runtime<Term>, rune::clipboard::MemoryClipboard) {
     let mut rt = runtime_with("", move |s| {

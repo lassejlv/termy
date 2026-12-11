@@ -123,7 +123,10 @@ impl Term {
                             .unwrap_or_default();
                         titled = true;
                     }
-                    if mime_write && let Some(write) = t.take_clipboard_write() {
+                    if mime_write
+                        && let Some(write) = t.take_clipboard_write()
+                        && t.clipboard_policy().write
+                    {
                         crate::clipboard::write_mime(write, tx);
                     }
                     if mime_read && let Some(read) = t.pending_clipboard_mime_read() {
