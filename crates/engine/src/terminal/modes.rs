@@ -43,6 +43,10 @@ pub(super) struct Modes {
     pub paste_events: bool,
     /// S8C1T: replies use 8-bit C1 introducers.
     pub c1_8bit: bool,
+    /// DECSACE 2: DECCARA / DECRARA work on rectangles, not streams.
+    pub rect_extent: bool,
+    /// XTCHECKSUM bits for DECRQCRA.
+    pub checksum: u8,
     /// 1007: the wheel sends cursor keys on the alternate screen.
     pub alternate_scroll: bool,
     /// XTSHIFTESCAPE: the application wants Shift+mouse reported.
@@ -103,6 +107,8 @@ impl Default for Modes {
             logging: false,
             paste_events: false,
             c1_8bit: false,
+            rect_extent: false,
+            checksum: 0,
             vt52: false,
             vt52_address: None,
         }

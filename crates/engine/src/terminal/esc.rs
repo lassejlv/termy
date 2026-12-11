@@ -22,6 +22,8 @@ impl Terminal {
             }
             ([], b'H') => self.tabs.set(self.cursor.x, true),
             ([], b'M') => self.reverse_index(),
+            ([], b'6') => self.back_index(),
+            ([], b'9') => self.forward_index(),
             ([], b'Z') => self.reply(format_args!("\x1b[?62;4;22c")),
             ([], b'c') => self.full_reset(),
             // S7C1T / S8C1T: replies with 7-bit or 8-bit introducers.

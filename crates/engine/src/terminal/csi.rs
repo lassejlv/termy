@@ -128,6 +128,17 @@ impl Terminal {
                 self.reply(format_args!("\x1b[?{flags}u"));
             }
             ([b'$'], b'|') => self.set_columns_per_page(raw),
+            ([b'$'], b'v') => self.copy_rect(params),
+            ([b'$'], b'x') => self.fill_rect(params),
+            ([b'$'], b'z') => self.erase_rect(params, false),
+            ([b'$'], b'{') => self.erase_rect(params, true),
+            ([b'$'], b'r') => self.change_rect_attributes(params, false),
+            ([b'$'], b't') => self.change_rect_attributes(params, true),
+            ([b'*'], b'x') => self.select_attribute_extent(raw),
+            ([b'*'], b'y') => self.report_checksum(params),
+            ([b'#'], b'y') => self.set_checksum_extension(raw),
+            ([b'\''], b'}') => self.edit_columns(n, true),
+            ([b'\''], b'~') => self.edit_columns(n, false),
             ([b'>'], b's') => self.modes.mouse_shift = raw == 1,
             ([b'#'], b'P') => self.push_colors(params),
             ([b'#'], b'Q') => self.pop_colors(params),

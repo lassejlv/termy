@@ -35,6 +35,7 @@ mod pointer;
 mod print;
 mod progress;
 mod prompt;
+mod rect;
 mod regis;
 mod security;
 mod session_status;
