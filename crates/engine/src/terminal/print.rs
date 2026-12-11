@@ -236,9 +236,11 @@ impl Terminal {
             self.flush_cluster();
         }
         let pen = self.pen_cell();
+        let Some(&last) = bytes.last() else {
+            return;
+        };
         let mut rest = bytes;
-        let mut last = (0, 0);
-        while !rest.is_empty() {
+        loop {
             if self.cursor.pending_wrap {
                 self.wrap();
             }
@@ -250,24 +252,23 @@ impl Terminal {
             row.split_wide(x + n);
             fill_ascii(row.cells_for_write(x, x + n), &rest[..n], pen);
             rest = &rest[n..];
-            last = (x + n - 1, y);
             if x + n > right {
                 self.cursor.x = right as u16;
                 if self.modes.autowrap {
                     self.cursor.pending_wrap = true;
-                } else if let Some(&b) = rest.last() {
+                } else if !rest.is_empty() {
                     // Without autowrap the rest overwrites the last column.
-                    row.cells_mut(right + 1)[right] = pen.with(b as u32, CellFlags::EMPTY);
-                    last.0 = right;
+                    row.cells_mut(right + 1)[right] = pen.with(last as u32, CellFlags::EMPTY);
                     rest = &[];
                 }
             } else {
                 self.cursor.x = (x + n) as u16;
             }
             self.mark_row(y);
-        }
-        if let Some(&b) = bytes.last() {
-            self.cluster = Cluster::ascii(last.0 as u16, last.1, b as char);
+            if rest.is_empty() {
+                self.cluster = Cluster::ascii((x + n - 1) as u16, y, last as char);
+                return;
+            }
         }
     }
 

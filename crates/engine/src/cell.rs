@@ -94,8 +94,10 @@ pub(crate) fn fill_ascii(dst: &mut [Cell], src: &[u8], pen: Cell) {
     };
     #[cfg(not(target_arch = "x86_64"))]
     let done = 0;
-    for (cell, &b) in dst[done..].iter_mut().zip(&src[done..]) {
-        *cell = Cell(attrs | b as u64);
+    let (mut dst, mut src) = (&mut dst[done..], &src[done..]);
+    while let ([d, dr @ ..], [s, sr @ ..]) = (dst, src) {
+        *d = Cell(attrs | *s as u64);
+        (dst, src) = (dr, sr);
     }
 }
 
