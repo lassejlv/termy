@@ -79,3 +79,30 @@ fn shift_and_a_trackpad_scroll_history_under_mouse_reporting() {
     assert!(sent(&mut rt).is_empty());
     assert_eq!(with_terminal(&mut rt, |t| t.display_offset()), 4);
 }
+
+#[test]
+fn the_input_method_stays_on_while_the_cursor_is_hidden_or_scrolled_away() {
+    let lines: String = (0..100).map(|i| format!("line {i}\r\n")).collect();
+    let mut rt = runtime(&format!("{lines}$ \x1b[?25l"));
+    assert!(rt.state.screen.caret.is_none());
+    assert!(
+        rt.find("ime").is_some(),
+        "an application that hides the cursor still gets composed text"
+    );
+    rt.ime(Ime::Preedit("ka".to_owned(), None, Vec::new()));
+    rt.frame(FRAME);
+    assert!(rt.find("preedit").is_some(), "and sees the composition");
+    rt.ime(Ime::Commit("か".to_owned()));
+    rt.frame(FRAME);
+    assert_eq!(sent(&mut rt), "か".as_bytes());
+    feed(&mut rt, "\x1b[?25h");
+    let (x, y) = cell(&rt, 10, 10);
+    let dy = rt.state.metrics.cell_h * 30.0;
+    rt.wheel_event(WheelEvent::new(0.0, dy).at(x, y));
+    rt.frame(FRAME);
+    assert!(
+        rt.state.screen.caret.is_none(),
+        "the cursor is below the view"
+    );
+    assert!(rt.find("ime").is_some());
+}

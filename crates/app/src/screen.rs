@@ -13,7 +13,7 @@ use termy_engine::{
     Attrs, Cell, CellFlags, Color as Ink, Hyperlink, LineSize, Rgb, Terminal, Underline,
 };
 
-use crate::caret::{Caret, caret};
+use crate::caret::{Caret, caret, input_cell};
 use crate::metrics::Metrics;
 use crate::search::Found;
 use crate::selection::Selection;
@@ -81,6 +81,8 @@ pub struct Screen {
     pub window_bg: Rgb,
     pub reverse: bool,
     pub caret: Option<Caret>,
+    /// The cell an input method composes at: the cursor's, drawn or not.
+    pub input: (u16, u16),
     builder: Builder,
     /// Scratch: the search matches on the row being synced.
     hits: Vec<(u16, u16, bool)>,
@@ -214,6 +216,11 @@ impl Screen {
         let caret = caret(t);
         if caret != self.caret {
             self.caret = caret;
+            out.changed = true;
+        }
+        let input = input_cell(t);
+        if input != self.input {
+            self.input = input;
             out.changed = true;
         }
         out

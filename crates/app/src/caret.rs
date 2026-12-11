@@ -27,6 +27,16 @@ pub struct Glyph {
     pub italic: bool,
 }
 
+/// Where an input method composes: the cursor's viewport cell, also while the cursor is hidden,
+/// and the bottom row while the view is scrolled back past it.
+pub fn input_cell(t: &Terminal) -> (u16, u16) {
+    let c = t.cursor();
+    let row = usize::from(c.y)
+        .saturating_add(t.display_offset())
+        .min(usize::from(t.rows()) - 1);
+    (c.x.min(t.cols() - 1), row as u16)
+}
+
 /// The cursor as the renderer draws it; `None` while hidden or scrolled out of view.
 pub fn caret(t: &Terminal) -> Option<Caret> {
     let c = t.cursor();

@@ -49,24 +49,33 @@ pub fn view(s: &Term, cx: &mut Cx<Term>) -> El {
     for d in s.screen.doubles() {
         root = root.child(double_row(s, cols, d));
     }
-    if let Some(c) = &s.screen.caret {
-        if s.blink_on || !s.focused {
-            root = root.child(caret(s, c));
+    if let Some(c) = &s.screen.caret
+        && (s.blink_on || !s.focused)
+    {
+        root = root.child(caret(s, c));
+    }
+    let [x, y] = match &s.screen.caret {
+        Some(c) => cell_origin(s, c),
+        None => {
+            let (col, row) = s.screen.input;
+            [
+                m.pad[0] + f32::from(col) * m.cell_w,
+                m.pad[1] + f32::from(row) * m.cell_h,
+            ]
         }
-        if let Some(preedit) = &s.preedit {
-            root = root.child(composing(s, c, preedit));
-        }
-        if s.focused {
-            let [x, y] = cell_origin(s, c);
-            root = root.child(
-                el().key("ime")
-                    .absolute(x, y)
-                    .size(m.cell_w, m.cell_h)
-                    .ime_cursor()
-                    .ime_purpose(ImePurpose::Terminal)
-                    .ime_option_as_alt_mode(option_as_alt(s.config.keyboard.option_as_alt)),
-            );
-        }
+    };
+    if let Some(preedit) = &s.preedit {
+        root = root.child(composing(s, [x, y], preedit));
+    }
+    if s.focused {
+        root = root.child(
+            el().key("ime")
+                .absolute(x, y)
+                .size(m.cell_w, m.cell_h)
+                .ime_cursor()
+                .ime_purpose(ImePurpose::Terminal)
+                .ime_option_as_alt_mode(option_as_alt(s.config.keyboard.option_as_alt)),
+        );
     }
     if s.config.light_theme.is_some() {
         // Remounted when the system appearance changes, so the theme follows it.
@@ -152,8 +161,7 @@ fn caret(s: &Term, c: &Caret) -> El {
 }
 
 /// Input-method composition at the cursor, underlined, over the cells it covers.
-fn composing(s: &Term, c: &Caret, preedit: &str) -> El {
-    let [x, y] = cell_origin(s, c);
+fn composing(s: &Term, [x, y]: [f32; 2], preedit: &str) -> El {
     let fg = color(s.theme().foreground);
     el().key("preedit")
         .absolute(x, y)
