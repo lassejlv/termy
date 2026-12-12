@@ -33,6 +33,23 @@ fn mime_reads_obey_permission_and_paste_only_advertises_formats() {
 }
 
 #[test]
+fn mime_lists_for_discovery_and_paste_agree_without_granting_an_unprompted_read() {
+    let (mut rt, _board) = window(ClipboardRead::Deny);
+    feed(&mut rt, "\x1b]5522;type=read;Lg==\x1b\\");
+    rt.frame(FRAME);
+    let types = String::from_utf8(sent(&mut rt)).unwrap();
+    assert!(types.contains(";dGV4dC9wbGFpbg==\x1b\\"), "{types:?}");
+    feed(&mut rt, "\x1b[?5522h");
+    press(&mut rt, Key::Command('v'), shortcut());
+    rt.frame(FRAME);
+    let paste = String::from_utf8(sent(&mut rt)).unwrap();
+    assert!(paste.contains(";dGV4dC9wbGFpbg==\x1b\\"));
+    assert!(!paste.contains(SECRET));
+    feed(&mut rt, "\x1b]5522;type=read;dGV4dC9wbGFpbg==\x1b\\");
+    assert!(String::from_utf8(sent(&mut rt)).unwrap().contains("EPERM"));
+}
+
+#[test]
 fn mime_writes_arrive_on_the_clipboard() {
     let (mut rt, _board) = window(ClipboardRead::Allow);
     feed(

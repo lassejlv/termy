@@ -15,6 +15,21 @@ use crate::tabs::Confirm;
 const TEXT: &str = "text/plain";
 const LIMIT: usize = 64 << 20;
 
+fn advertised_types(formats: &[String]) -> Vec<&str> {
+    let mut types = Vec::with_capacity(formats.len());
+    for format in formats {
+        let mime = if rune::clipboard::is_plain_text_mime(format) {
+            TEXT
+        } else {
+            format.as_str()
+        };
+        if !types.contains(&mime) {
+            types.push(mime);
+        }
+    }
+    types
+}
+
 pub fn write_mime(write: ClipboardWrite, tx: &mut Tx) {
     let mut offer = ClipboardOffer::new();
     let mut budget = LIMIT;
@@ -105,12 +120,11 @@ impl Term {
         if request.mimes.is_none() {
             let primary = request.location == ClipboardLocation::Primary;
             let answer = move |s: &mut Term, formats: Vec<String>, _: &mut Tx| {
+                let types = advertised_types(&formats);
                 if let Some(pane) = s.any_pane(id) {
                     pane.backend.with_terminal(|t| {
                         if t.pending_clipboard_mime_read() == Some(&request) {
-                            t.answer_clipboard_types(
-                                &formats.iter().map(String::as_str).collect::<Vec<_>>(),
-                            );
+                            t.answer_clipboard_types(&types);
                         }
                     });
                 }
@@ -154,12 +168,10 @@ impl Term {
         }
         let id = pane.id;
         let send = move |s: &mut Term, formats: Vec<String>, _: &mut Tx| {
+            let types = advertised_types(&formats);
             if let Some(pane) = s.any_pane(id) {
                 pane.backend.with_terminal(|t| {
-                    t.paste_event(
-                        location,
-                        &formats.iter().map(String::as_str).collect::<Vec<_>>(),
-                    );
+                    t.paste_event(location, &types);
                 });
             }
         };
@@ -224,5 +236,35 @@ fn read(selection: u8, tx: &mut Tx, then: impl FnOnce(&mut Term, String) + 'stat
         tx.read_primary_selection(move |s: &mut Term, text, _| then(s, text.unwrap_or_default()));
     } else {
         tx.read_clipboard(move |s: &mut Term, content, _| then(s, content.text().to_owned()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::advertised_types;
+
+    #[test]
+    fn x11_text_targets_share_one_mime_type_without_losing_other_formats() {
+        let formats = [
+            "image/png",
+            "UTF8_STRING",
+            "TEXT",
+            "STRING",
+            "text/plain;charset=utf-8",
+            "text/plain",
+            "application/x-termy",
+            "image/png",
+            "text/plain;charset=utf-16",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            advertised_types(&formats),
+            [
+                "image/png",
+                "text/plain",
+                "application/x-termy",
+                "text/plain;charset=utf-16",
+            ]
+        );
     }
 }
