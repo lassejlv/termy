@@ -73,6 +73,54 @@ fn motion_within_a_cell_is_reported_once() {
 }
 
 #[test]
+fn horizontal_notches_keep_their_count_and_pixel_motion_keeps_its_remainder() {
+    let mut rt = runtime("\x1b[?1000h\x1b[?1006h");
+    let (x, y) = cell(&rt, 2, 1);
+    let half = rt.state.metrics.cell_w / 2.0;
+    let pixels = WheelEvent::new(half, 0.0).precise(true).at(x, y);
+    rt.wheel_event(pixels);
+    rt.frame(FRAME);
+    assert!(sent(&mut rt).is_empty());
+    for ticks in [-1.0, 1.0] {
+        rt.wheel_event(
+            WheelEvent::new(120.0 * ticks, 0.0)
+                .notch(true)
+                .ticks(Some(0.0))
+                .ticks_x(Some(ticks))
+                .at(x, y),
+        );
+        rt.frame(FRAME);
+    }
+    assert_eq!(sent(&mut rt), b"\x1b[<67;3;2M\x1b[<66;3;2M");
+    rt.wheel_event(pixels);
+    rt.frame(FRAME);
+    assert_eq!(sent(&mut rt), b"\x1b[<66;3;2M");
+}
+
+#[test]
+fn alternate_scroll_scales_only_vertical_notches() {
+    let mut rt = runtime("\x1b[?1049h\x1b[?1007h");
+    rt.state.config.mouse.scroll_multiplier = 5.0;
+    let (x, y) = cell(&rt, 2, 1);
+    rt.wheel_event(
+        WheelEvent::new(120.0, 0.0)
+            .ticks(Some(0.0))
+            .ticks_x(Some(1.0))
+            .at(x, y),
+    );
+    rt.frame(FRAME);
+    assert!(sent(&mut rt).is_empty());
+    rt.wheel_event(
+        WheelEvent::new(0.0, 120.0)
+            .ticks(Some(1.0))
+            .ticks_x(Some(0.0))
+            .at(x, y),
+    );
+    rt.frame(FRAME);
+    assert_eq!(sent(&mut rt), b"\x1b[A".repeat(5));
+}
+
+#[test]
 fn the_sideways_wheel_reports_buttons_6_and_7() {
     let mut rt = runtime("\x1b[?1000h\x1b[?1006h");
     let (x, y) = cell(&rt, 2, 1);

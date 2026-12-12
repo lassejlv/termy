@@ -31,10 +31,10 @@ large_types_passed_by_value = "warn"
 # decorations (crates/app/Cargo.toml), so that crate isn't in the graph.
 # Regenerate with build-rune-apps' `scripts/check_rune_patches.py --print-table <rev>`.
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/lassejlv/rune", rev = "002a7cb513ac3359583d2cf665a0bee4eaa33abd" }
-naga = { git = "https://github.com/lassejlv/rune", rev = "002a7cb513ac3359583d2cf665a0bee4eaa33abd" }
-winit = { git = "https://github.com/lassejlv/rune", rev = "002a7cb513ac3359583d2cf665a0bee4eaa33abd" }
-parley_engine = { git = "https://github.com/lassejlv/rune", rev = "002a7cb513ac3359583d2cf665a0bee4eaa33abd" }
+wgpu-hal = { git = "https://github.com/lassejlv/rune", rev = "d0f5a07c960969a404b839fbe2373960699b1119" }
+naga = { git = "https://github.com/lassejlv/rune", rev = "d0f5a07c960969a404b839fbe2373960699b1119" }
+winit = { git = "https://github.com/lassejlv/rune", rev = "d0f5a07c960969a404b839fbe2373960699b1119" }
+parley_engine = { git = "https://github.com/lassejlv/rune", rev = "d0f5a07c960969a404b839fbe2373960699b1119" }
 
 [profile.dev]
 debug = "line-tables-only"

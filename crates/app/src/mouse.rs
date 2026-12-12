@@ -366,13 +366,17 @@ pub fn on_wheel(s: &mut Term, ev: WheelEvent, tx: &mut Tx) -> bool {
         None => ev.unrouted_dy.unwrap_or(ev.dy) / s.pane().metrics.cell_h,
     };
     let columns = if reporting {
-        ev.dx / s.pane().metrics.cell_w
+        ev.ticks_x
+            .unwrap_or_else(|| ev.dx / s.pane().metrics.cell_w)
     } else {
         0.0
     };
     let pointer = &mut s.pane_mut().pointer;
     let [n, sideways] =
         [(&mut pointer.wheel, lines), (&mut pointer.wheel_x, columns)].map(|(travel, by)| {
+            if ev.ticks.is_some() && by.fract() == 0.0 {
+                return by as isize;
+            }
             *travel += by;
             let whole = travel.trunc();
             *travel -= whole;
