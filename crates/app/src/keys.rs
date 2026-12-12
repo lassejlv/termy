@@ -6,6 +6,7 @@ use termy_engine::config::{Action, ChordKey, ChordMods, Keybindings};
 use termy_engine::{Key, KeyAction, KeyEvent, Keypad, KittyFlags, ModifierKey, Mods};
 
 use crate::app::Term;
+use crate::layout::PaneId;
 
 /// Every key the window gets, before Rune's focus navigation (so Tab reaches the shell); and,
 /// as the window's `on_key`, lone modifier keys, which Rune hands only there.
@@ -17,6 +18,9 @@ pub fn on_key(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
         hinted = hints != s.tab_hints;
         s.tab_hints = hints;
         hinted |= relink(s, &ev.mods, modifier, pressed);
+        if !pressed {
+            return release_modifier(s, ev, modifier, tx) || hinted;
+        }
     }
     if s.confirm.is_some() {
         // Its native dialog takes the answer; the terminal gets no keys meanwhile.
@@ -56,10 +60,10 @@ pub fn on_key(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
             ev.key,
             RuneKey::Escape | RuneKey::Enter | RuneKey::Up | RuneKey::Down
         );
+        s.taken.add(tx.physical_key(), &ev.key);
         if field && !ours {
             return false;
         }
-        s.taken.add(tx.physical_key(), &ev.key);
         s.search_key(ev, tx);
         return true;
     }
@@ -186,24 +190,19 @@ fn relink(s: &mut Term, mods: &rune::Mods, modifier: Modifier, pressed: bool) ->
 /// Key releases, which only the kitty protocol's event types report, and only for keys whose
 /// press the application got.
 pub fn on_key_up(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
-    let mut hinted = false;
     if let RuneKey::Modifier { modifier, .. } = ev.key {
         let hints = tab_hints(s, &ev.mods, modifier, false);
-        hinted = hints != s.tab_hints;
+        let mut hinted = hints != s.tab_hints;
         s.tab_hints = hints;
         hinted |= relink(s, &ev.mods, modifier, false);
+        return release_modifier(s, ev, modifier, tx) || hinted;
     }
     if s.taken.release(tx.physical_key(), &ev.key) {
         return true;
     }
-    if s.pane().search.is_some() {
-        return hinted;
-    }
-    if s.pane().modes.kitty_flags & KittyFlags::REPORT_EVENT_TYPES == 0 {
-        if hinted {
-            tx.instant();
-        }
-        return hinted;
+    if s.pane().search.is_some() || s.pane().modes.kitty_flags & KittyFlags::REPORT_EVENT_TYPES == 0
+    {
+        return false;
     }
     tx.instant();
     send(s, ev, KeyAction::Release, tx)
@@ -212,27 +211,38 @@ pub fn on_key_up(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
 /// Keys held down whose press a keybinding or the search bar took: their releases stay with
 /// the window too.
 #[derive(Default)]
-pub struct Taken(Vec<(Option<PhysicalKeyCode>, RuneKey)>);
+pub struct Taken {
+    window: Vec<(Option<PhysicalKeyCode>, RuneKey)>,
+    modifiers: Vec<(Modifier, PaneId)>,
+}
 
 impl Taken {
     fn add(&mut self, physical: Option<PhysicalKeyCode>, key: &RuneKey) {
-        if !self.0.iter().any(|taken| same(taken, physical, key)) {
-            self.0.push((physical, key.clone()));
+        if matches!(key, RuneKey::Modifier { .. }) {
+            return;
+        }
+        if !self.window.iter().any(|taken| same(taken, physical, key)) {
+            self.window.push((physical, key.clone()));
         }
     }
 
     /// Whether this release ends a taken press, which it forgets.
     fn release(&mut self, physical: Option<PhysicalKeyCode>, key: &RuneKey) -> bool {
-        let Some(i) = self.0.iter().position(|taken| same(taken, physical, key)) else {
+        let Some(i) = self
+            .window
+            .iter()
+            .position(|taken| same(taken, physical, key))
+        else {
             return false;
         };
-        self.0.swap_remove(i);
+        self.window.swap_remove(i);
         true
     }
 
     /// The window lost the keyboard: no release will come.
     pub fn clear(&mut self) {
-        self.0.clear();
+        self.window.clear();
+        self.modifiers.clear();
     }
 }
 
@@ -248,15 +258,30 @@ fn same(
     }
 }
 
-fn send(s: &mut Term, ev: &RuneKeyEvent, action: KeyAction, tx: &mut Tx) -> bool {
-    let input = Input {
+fn key_input(tx: &Tx) -> Input {
+    Input {
         physical: tx.physical_key(),
         base: tx.key_base(),
         caps_lock: tx.key_modifier_state().caps_lock(),
         num_lock: tx.key_modifier_state().num_lock(),
         mac: tx.key_platform() == KeyPlatform::Mac,
+    }
+}
+
+fn release_modifier(s: &mut Term, ev: &RuneKeyEvent, modifier: Modifier, tx: &mut Tx) -> bool {
+    let held = &mut s.taken.modifiers;
+    let Some(at) = held.iter().position(|&(m, _)| m == modifier) else {
+        return false;
     };
-    let Some(key) = engine_key(ev, &input, action) else {
+    let (_, id) = held.swap_remove(at);
+    if let Some(key) = engine_key(ev, &key_input(tx), KeyAction::Release) {
+        s.release_key(id, &key);
+    }
+    true
+}
+
+fn send(s: &mut Term, ev: &RuneKeyEvent, action: KeyAction, tx: &mut Tx) -> bool {
+    let Some(key) = engine_key(ev, &key_input(tx), action) else {
         return false;
     };
     if key.action != KeyAction::Release && !matches!(key.key, Key::Modifier(_)) {
@@ -266,7 +291,16 @@ fn send(s: &mut Term, ev: &RuneKeyEvent, action: KeyAction, tx: &mut Tx) -> bool
             trace.borrow_mut().key();
         }
     }
-    s.type_key(&key);
+    if s.type_key(&key)
+        && let RuneKey::Modifier {
+            modifier,
+            pressed: true,
+        } = ev.key
+        && s.pane().modes.kitty_flags & KittyFlags::REPORT_EVENT_TYPES != 0
+        && !s.taken.modifiers.iter().any(|&(m, _)| m == modifier)
+    {
+        s.taken.modifiers.push((modifier, s.pane().id));
+    }
     true
 }
 

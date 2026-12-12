@@ -7,6 +7,75 @@ fn open_search(rt: &mut Runtime<Term>) {
     press(rt, Key::Command('f'), shortcut());
 }
 
+fn modifier(rt: &mut Runtime<Term>, key: rune::PhysicalKeyCode, pressed: bool, mods: Mods) {
+    rt.physical_input(PhysicalInput::Key {
+        key,
+        mods,
+        pressed,
+        repeat: false,
+        text: None,
+        consumed_mods: Default::default(),
+    });
+    rt.frame(FRAME);
+}
+
+#[test]
+fn find_pairs_modifier_releases_without_sending_its_own_input_to_kitty() {
+    use rune::PhysicalKeyCode::{ControlLeft, ShiftLeft};
+    for flags in [11, 31] {
+        let mut rt = runtime(&format!("\x1b[>{flags}u"));
+        modifier(&mut rt, ControlLeft, true, Mods::default());
+        modifier(&mut rt, ShiftLeft, true, ctrl());
+        open_search(&mut rt);
+        modifier(
+            &mut rt,
+            ShiftLeft,
+            false,
+            Mods {
+                shift: true,
+                ..ctrl()
+            },
+        );
+        modifier(&mut rt, ControlLeft, false, ctrl());
+        assert_eq!(
+            sent(&mut rt),
+            b"\x1b[57442;5u\x1b[57441;6u\x1b[57441;5:3u\x1b[57442;1:3u"
+        );
+        modifier(&mut rt, ShiftLeft, true, Mods::default());
+        press(&mut rt, text("example"), Mods::default());
+        assert_eq!(search_state(&rt).0, "example");
+        press(&mut rt, Key::Escape, Mods::default());
+        modifier(
+            &mut rt,
+            ShiftLeft,
+            false,
+            Mods {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        assert!(sent(&mut rt).is_empty());
+    }
+}
+
+#[test]
+fn a_modifier_release_goes_to_the_pane_that_received_the_press() {
+    let mut rt = runtime("\x1b[>11u");
+    modifier(
+        &mut rt,
+        rune::PhysicalKeyCode::ControlLeft,
+        true,
+        Mods::default(),
+    );
+    open_search(&mut rt);
+    rt.update(|s, _| s.new_tab());
+    feed(&mut rt, "\x1b[>11u");
+    modifier(&mut rt, rune::PhysicalKeyCode::ControlLeft, false, ctrl());
+    assert!(sent(&mut rt).is_empty());
+    rt.update(|s, _| s.select_tab(0));
+    assert_eq!(sent(&mut rt), b"\x1b[57442;5u\x1b[57442;1:3u");
+}
+
 fn search_state(rt: &Runtime<Term>) -> (String, (usize, usize), Option<u16>) {
     let s = rt.state.pane().search.as_ref().expect("the bar is open");
     let col = s.current.map(|m| m.start.col);

@@ -409,7 +409,7 @@ impl Term {
 
     /// Writes `key` to the input pane's shell as its terminal encodes it (its modes, and the
     /// strings a program defined for it with DECUDK), bringing the view back to the bottom.
-    pub fn type_key(&mut self, key: &termy_engine::KeyEvent<'_>) {
+    pub fn type_key(&mut self, key: &termy_engine::KeyEvent<'_>) -> bool {
         let mut out = std::mem::take(&mut self.out);
         out.clear();
         let pane = self.pane_mut();
@@ -442,6 +442,19 @@ impl Term {
         if sent {
             self.refresh(View::Bottom, false);
         }
+        sent
+    }
+
+    pub fn release_key(&mut self, id: PaneId, key: &termy_engine::KeyEvent<'_>) {
+        let mut out = std::mem::take(&mut self.out);
+        out.clear();
+        if let Some(pane) = self.any_pane(id) {
+            pane.backend.with_terminal(|t| t.encode_key(key, &mut out));
+            if !out.is_empty() {
+                pane.backend.write(&out);
+            }
+        }
+        self.out = out;
     }
 
     /// Restarts the cursor's blink, shown.
