@@ -70,6 +70,11 @@ pub struct Pane {
     pub tab_color: Option<Rgb>,
 }
 
+fn device_cell(metrics: &Metrics, scale: f32) -> (u16, u16) {
+    let cell = |len: f32| (len * scale).round().clamp(1.0, f32::from(u16::MAX)) as u16;
+    (cell(metrics.cell_w), cell(metrics.cell_h))
+}
+
 impl Pane {
     pub fn new(id: PaneId, cwd: Option<PathBuf>, metrics: &Metrics) -> Pane {
         Pane {
@@ -127,6 +132,9 @@ impl Pane {
             ..
         } = self;
         let synced = backend.with_terminal(|t| {
+            // A replay or the first frame can arrive before the first regrid.
+            let (cw, ch) = device_cell(&metrics, metrics.scale);
+            t.set_cell_pixel_size(cw, ch);
             let delta = match view {
                 View::Keep => 0,
                 View::Top => (t.history_len() - t.display_offset()) as isize,
@@ -161,6 +169,8 @@ impl Pane {
                 cell_alpha,
                 fade,
             };
+            let images_changed = images.sync(t, !t.damage().is_empty() || full);
+            screen.split_background = images.split_background();
             let mut synced = screen.sync(t, &look, full);
             if synced.selection_hit {
                 t.clear_selection();
@@ -169,7 +179,7 @@ impl Pane {
                 synced.changed = true;
             }
             t.clear_damage();
-            images.sync(t, synced.changed) | synced.changed
+            images_changed || synced.changed
         });
         synced.unwrap_or(false)
     }
@@ -188,8 +198,7 @@ impl Pane {
     /// changed (or `force`), the program its size in cells and pixels: image programs
     /// (`kitten icat`, chafa) size what they send by the pixels.
     pub fn send_size(&mut self, metrics: &Metrics, scale: f32, force: bool) {
-        let cell = |len: f32| (len * scale).round().clamp(1.0, f32::from(u16::MAX)) as u16;
-        let cell_px = (cell(metrics.cell_w), cell(metrics.cell_h));
+        let cell_px = device_cell(metrics, scale);
         self.backend
             .with_terminal(|t| t.set_cell_pixel_size(cell_px.0, cell_px.1));
         if !force && cell_px == self.cell_px {

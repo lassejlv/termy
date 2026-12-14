@@ -1,7 +1,7 @@
 //! Inline images (kitty graphics, sixel, iTerm2): one Rune `Pixels` per engine image, uploaded
 //! again only when the image's version changes (an animation frame, text painted over a
 //! sixel), and each placement the engine reports drawn as an element of the pane, cropped to
-//! its source rectangle. Images below z 0 draw under the grid, the rest over it.
+//! its source rectangle. Kitty has layers below backgrounds, below text and above text.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -28,11 +28,28 @@ pub struct Images {
 /// Where a placement draws relative to the text.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Layer {
+    Behind,
     Under,
     Over,
 }
 
+impl Layer {
+    fn at(z: i32) -> Self {
+        match z {
+            ..-1_073_741_824 => Self::Behind,
+            -1_073_741_824..0 => Self::Under,
+            _ => Self::Over,
+        }
+    }
+}
+
 impl Images {
+    pub fn split_background(&self) -> bool {
+        self.placements
+            .iter()
+            .any(|p| Layer::at(p.z) == Layer::Under)
+    }
+
     /// Re-reads the placements when the terminal's images changed, its viewport moved (output
     /// or the view scrolled it), its screen switched or resized, or `screen_changed` (Unicode
     /// placeholders are text), keeping the pixels of the images they show. Returns whether
@@ -84,7 +101,7 @@ impl Images {
     /// `origin` (points) with cells of `cell` points, at `scale` device pixels a point (the
     /// engine's pixels).
     pub fn elements(&self, layer: Layer, origin: [f32; 2], cell: [f32; 2], scale: f32) -> Vec<El> {
-        let wanted = |p: &&ImagePlacement| (p.z < 0) == (layer == Layer::Under);
+        let wanted = |p: &&ImagePlacement| Layer::at(p.z) == layer;
         let scale = scale.max(f32::EPSILON);
         self.placements
             .iter()
@@ -222,6 +239,10 @@ mod tests {
 
     #[test]
     fn layers_split_on_z_and_crop_to_the_image() {
+        assert!(Layer::at(-1_073_741_825) == Layer::Behind);
+        assert!(Layer::at(-1_073_741_824) == Layer::Under);
+        assert!(Layer::at(-1) == Layer::Under);
+        assert!(Layer::at(0) == Layer::Over);
         let mut t = terminal();
         let mut images = Images::default();
         t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=1,z=-1,q=2;/wAAAP8A\x1b\\");

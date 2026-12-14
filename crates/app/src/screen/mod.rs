@@ -72,6 +72,9 @@ struct Row {
     /// Double-width or double-height rows draw scaled, over the grid.
     size: LineSize,
     grid: Rc<GridRow>,
+    background: Option<Rc<GridRow>>,
+    /// Joined paragraphs need a fresh ordering when their neighbors change.
+    standalone: bool,
 }
 
 /// A double-width or double-height row (DECDWL, DECDHL): its cells drawn twice as wide (and
@@ -80,6 +83,7 @@ pub struct Double {
     pub row: u16,
     pub size: LineSize,
     pub grid: Rc<GridRow>,
+    pub background: Option<Rc<GridRow>>,
 }
 
 #[derive(Default)]
@@ -92,6 +96,13 @@ pub struct Screen {
     recent: Vec<Row>,
     grid: Vec<Rc<GridRow>>,
     doubles: Vec<Double>,
+    pub split_background: bool,
+    pub backgrounds: Vec<Rc<GridRow>>,
+    pub block: Option<Rc<GridRow>>,
+    /// Per-frame indexes avoid scanning all cached rows on every miss.
+    previous_keys: std::collections::HashMap<u64, usize>,
+    shown: std::collections::HashSet<u64>,
+    ordinary: bool,
     /// What the grid shows in place of a double row.
     blank: Option<Rc<GridRow>>,
     cols: u16,
@@ -146,7 +157,9 @@ impl Screen {
             self.builder.forget_measures();
             self.recent.clear();
         }
+        let split_changed = self.split_background == self.backgrounds.is_empty();
         let all = fonts_changed
+            || split_changed
             || full
             || t.damage().is_all()
             || cols != self.cols
@@ -161,13 +174,30 @@ impl Screen {
         if fonts_changed {
             self.prev.clear();
         }
+        let ordinary = look.selection.is_none()
+            && look.hover.is_none()
+            && look.link.is_none()
+            && look.search.is_none()
+            && t.mouse_highlight_range().is_none();
+        let reuse_moves = !all && self.ordinary && ordinary && !t.damage().scrolls().is_empty();
+        self.ordinary = ordinary;
+        self.previous_keys.clear();
         let mut out = Synced::default();
+        let mut block_dirty = false;
         let mut guess = 0isize;
         for y in 0..rows {
             let yi = usize::from(y);
             if !all && !t.damage().is_dirty(y) {
                 self.rows.push(self.prev[yi].clone());
                 continue;
+            }
+            if reuse_moves && let Some(src) = t.damage().source_row(y) {
+                let row = &self.prev[usize::from(src)];
+                if row.standalone && !row.blinks && (y == 0 || !t.viewport_row(y - 1).wrapped()) {
+                    out.changed |= !Rc::ptr_eq(&row.grid, &self.prev[yi].grid);
+                    self.rows.push(row.clone());
+                    continue;
+                }
             }
             let line = top + u64::from(y);
             let selected = look
@@ -192,6 +222,9 @@ impl Screen {
                 mix(content, rendering),
                 selected.map_or(u64::MAX, |(a, b)| u64::from(a) << 16 | u64::from(b)),
             );
+            if self.split_background {
+                key = mix(key, 1 << 53);
+            }
             self.hits.clear();
             if let Some(found) = &look.search {
                 found.hits(t.viewport_line(y), cols, &mut self.hits);
@@ -219,10 +252,11 @@ impl Screen {
             {
                 out.selection_hit = true;
             }
-            let reused = find(&self.prev, key, yi, &mut guess).or_else(|| {
-                let i = self.recent.iter().position(|r| r.key == key)?;
-                Some(self.recent.remove(i))
-            });
+            let reused =
+                find(&self.prev, key, yi, &mut guess, &mut self.previous_keys).or_else(|| {
+                    let i = self.recent.iter().position(|r| r.key == key)?;
+                    Some(self.recent.remove(i))
+                });
             let row = match reused {
                 Some(row) => row,
                 None => {
@@ -230,6 +264,9 @@ impl Screen {
                     self.builder
                         .scan(t, y, look, window_bg, selected, &self.hits);
                     let view = t.viewport_row(y);
+                    let background = self.split_background.then(|| {
+                        Rc::new(self.builder.take_background(look.metrics, look.cell_alpha))
+                    });
                     let grid = Rc::new(self.builder.grid_row(
                         look.metrics,
                         view.wrapped(),
@@ -240,6 +277,8 @@ impl Screen {
                         key,
                         blinks,
                         size: view.line_size(),
+                        background,
+                        standalone: !view.wrapped() && !self.builder.visual.is_on(),
                         grid,
                     }
                 }
@@ -254,12 +293,23 @@ impl Screen {
             self.rows.push(row);
         }
         out.changed |= self.rows.len() != self.prev.len() || window_bg != self.window_bg;
+        let caret = caret(t).map(|c| bidi::place(t, c));
+        if let Some(c) = &caret {
+            block_dirty = self
+                .prev
+                .get(c.row as usize)
+                .is_none_or(|p| p.key != self.rows[c.row as usize].key);
+        }
         if out.changed {
             self.grid.clear();
+            self.backgrounds.clear();
             self.doubles.clear();
             let style = look.metrics.style;
             for (y, r) in self.rows.iter().enumerate() {
                 if r.size == LineSize::Single {
+                    if let Some(bg) = &r.background {
+                        self.backgrounds.push(bg.clone());
+                    }
                     self.grid.push(r.grid.clone());
                     continue;
                 }
@@ -267,10 +317,14 @@ impl Screen {
                     .blank
                     .get_or_insert_with(|| Rc::new(GridRow::new("", Vec::new(), style)));
                 self.grid.push(blank.clone());
+                if self.split_background {
+                    self.backgrounds.push(blank.clone());
+                }
                 self.doubles.push(Double {
                     row: y as u16,
                     size: r.size,
                     grid: r.grid.clone(),
+                    background: r.background.clone(),
                 });
             }
             self.keep_recent(cols != self.cols);
@@ -281,8 +335,15 @@ impl Screen {
         self.fade = look.fade;
         self.window_bg = window_bg;
         self.reverse = reverse;
-        let caret = caret(t).map(|c| bidi::place(t, c));
-        if caret != self.caret {
+        if caret != self.caret || block_dirty || fonts_changed {
+            self.block = caret
+                .as_ref()
+                .filter(|c| c.has_ink && c.shape == termy_engine::CursorShape::Block)
+                .map(|c| {
+                    self.builder.visual.read(t, c.row);
+                    self.builder.scan(t, c.row, look, window_bg, None, &[]);
+                    Rc::new(self.builder.block_row(look.metrics, c.text_color))
+                });
             self.caret = caret;
             out.changed = true;
         }
@@ -303,18 +364,28 @@ impl Screen {
             self.recent.clear();
         }
         let cap = self.rows.len();
-        for row in self.prev.drain(..).rev() {
-            let shown = self.rows.iter().any(|r| r.key == row.key);
-            if !resized && !shown && !self.recent.iter().any(|r| r.key == row.key) {
-                self.recent.insert(0, row);
+        self.shown.clear();
+        self.shown
+            .extend(self.rows.iter().chain(&self.recent).map(|r| r.key));
+        let old = self.recent.len();
+        for row in self.prev.drain(..) {
+            if !resized && self.shown.insert(row.key) {
+                self.recent.push(row);
             }
         }
+        self.recent.rotate_left(old);
         self.recent.truncate(cap);
     }
 }
 
 /// The previous row with `key`, trying the displacement the last match had first.
-fn find(prev: &[Row], key: u64, y: usize, guess: &mut isize) -> Option<Row> {
+fn find(
+    prev: &[Row],
+    key: u64,
+    y: usize,
+    guess: &mut isize,
+    keys: &mut std::collections::HashMap<u64, usize>,
+) -> Option<Row> {
     if let Some(row) = y
         .checked_add_signed(*guess)
         .and_then(|i| prev.get(i))
@@ -322,7 +393,10 @@ fn find(prev: &[Row], key: u64, y: usize, guess: &mut isize) -> Option<Row> {
     {
         return Some(row.clone());
     }
-    let i = prev.iter().position(|r| r.key == key)?;
+    if keys.is_empty() {
+        keys.extend(prev.iter().enumerate().map(|(i, r)| (r.key, i)));
+    }
+    let i = *keys.get(&key)?;
     *guess = i as isize - y as isize;
     Some(prev[i].clone())
 }

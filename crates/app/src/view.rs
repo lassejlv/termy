@@ -207,17 +207,29 @@ fn pane_view(s: &Term, p: &Pane, focused: bool, many: bool, alpha: f32) -> El {
         p.images
             .elements(layer, m.pad, [m.cell_w, m.cell_h], s.scale)
     };
-    pane = pane
-        .children(images(Layer::Under))
-        .child(screen)
-        .children(images(Layer::Over));
-    for d in p.screen.doubles() {
-        pane = pane.child(double_row(m, cols, d));
+    pane = pane.children(images(Layer::Behind));
+    if !p.screen.backgrounds.is_empty() {
+        let bg = grid(cols, m.cell_w, m.cell_h, p.screen.backgrounds.clone())
+            .key("grid-bg")
+            .absolute(m.pad[0], m.pad[1])
+            .size(f32::from(cols) * m.cell_w, f32::from(rows) * m.cell_h);
+        pane = pane.child(bg);
+        for d in p.screen.doubles() {
+            if let Some(bg) = &d.background {
+                pane = pane.child(double_row(m, cols, d, bg, "background-"));
+            }
+        }
+        pane = pane.children(images(Layer::Under));
     }
+    pane = pane.child(screen);
+    for d in p.screen.doubles() {
+        pane = pane.child(double_row(m, cols, d, &d.grid, ""));
+    }
+    pane = pane.children(images(Layer::Over));
     if let Some(c) = &p.screen.caret
         && (!focused || s.blink_on || !s.focused)
     {
-        pane = pane.child(caret(m, c, focused && s.focused));
+        pane = pane.child(caret(m, c, focused && s.focused, p));
     }
     if focused {
         let [cx, cy] = match &p.screen.caret {
@@ -310,7 +322,7 @@ fn cell_origin(m: &Metrics, c: &Caret) -> [f32; 2] {
 
 /// The cursor: a filled block with the glyph under it in the cell's background colour, a hollow
 /// block where the keyboard isn't, or a bar or underline.
-fn caret(m: &Metrics, c: &Caret, keyboard: bool) -> El {
+fn caret(m: &Metrics, c: &Caret, keyboard: bool, p: &Pane) -> El {
     let [x, y] = cell_origin(m, c);
     let w = m.cell_w * if c.wide { 2.0 } else { 1.0 } * if c.double { 2.0 } else { 1.0 };
     let ink = color(c.color);
@@ -319,13 +331,16 @@ fn caret(m: &Metrics, c: &Caret, keyboard: bool) -> El {
     match (c.shape, keyboard) {
         (CursorShape::Block, true) => {
             let mut block = caret.size(w, m.cell_h).fill(ink);
-            if let Some(g) = &c.glyph {
-                let style = TextStyle {
-                    weight: if g.bold { 700.0 } else { m.style.weight },
-                    italic: g.italic,
-                    ..m.style
-                };
-                block = block.child(text(g.text.as_str()).font(style).color(color(c.text_color)));
+            if let Some(row) = &p.screen.block {
+                let cols = p.size.0;
+                let double = p.screen.doubles().iter().find(|d| d.row == c.row);
+                let (sx, sy, dy) = scaling(double.map_or(LineSize::Single, |d| d.size), m);
+                let glyphs = grid(cols, m.cell_w, m.cell_h, vec![row.clone()])
+                    .absolute(m.pad[0] - x, dy)
+                    .size(f32::from(cols) * m.cell_w, m.cell_h)
+                    .origin(0.0, 0.0)
+                    .scale_xy(sx, sy);
+                block = block.clip_rounded(0.0).child(glyphs);
             }
             block
         }
@@ -410,23 +425,34 @@ fn notice_box(s: &Term, notice: &Notice) -> El {
 /// A double-width or double-height row over the blank row the grid leaves for it: the row's
 /// grid scaled 2x across (and for DECDHL 2x down, showing its top or bottom half), clipped to
 /// the row.
-fn double_row(m: &Metrics, cols: u16, d: &Double) -> El {
+fn double_row(
+    m: &Metrics,
+    cols: u16,
+    d: &Double,
+    content: &std::rc::Rc<rune::GridRow>,
+    layer: &str,
+) -> El {
     let w = f32::from(cols) * m.cell_w;
-    let (sy, dy) = match d.size {
-        LineSize::DoubleHeightTop => (2.0, 0.0),
-        LineSize::DoubleHeightBottom => (2.0, -m.cell_h),
-        _ => (1.0, 0.0),
-    };
-    let row = grid(cols, m.cell_w, m.cell_h, vec![d.grid.clone()])
+    let (sx, sy, dy) = scaling(d.size, m);
+    let row = grid(cols, m.cell_w, m.cell_h, vec![content.clone()])
         .absolute(0.0, dy)
         .size(w, m.cell_h)
         .origin(0.0, 0.0)
-        .scale_xy(2.0, sy);
-    el().key(format!("double-{}", d.row))
+        .scale_xy(sx, sy);
+    el().key(format!("double-{layer}{}", d.row))
         .absolute(m.pad[0], m.pad[1] + f32::from(d.row) * m.cell_h)
         .size(w, m.cell_h)
         .clip_rounded(0.0)
         .child(row)
+}
+
+fn scaling(size: LineSize, m: &Metrics) -> (f32, f32, f32) {
+    match size {
+        LineSize::Single => (1.0, 1.0, 0.0),
+        LineSize::DoubleHeightTop => (2.0, 2.0, 0.0),
+        LineSize::DoubleHeightBottom => (2.0, 2.0, -m.cell_h),
+        _ => (2.0, 1.0, 0.0),
+    }
 }
 
 /// The cursor for a pointer shape a program asked for (OSC 22).

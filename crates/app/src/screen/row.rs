@@ -488,6 +488,35 @@ impl Builder {
         })
     }
 
+    /// Extract fills only when an image sits between the fills and glyphs.
+    pub(super) fn take_background(&mut self, m: &Metrics, alpha: f32) -> GridRow {
+        let mut row = GridRow::new("", Vec::new(), m.line_style());
+        for (start, end, bg) in self.fills.drain(..) {
+            row = row.fill(start, end, colors::color(bg).alpha(alpha));
+        }
+        row
+    }
+
+    /// Repaint the same shaped runs and geometry in the cursor's text color.
+    /// The view clips this row to the block, keeping joined scripts intact.
+    pub(super) fn block_row(&mut self, m: &Metrics, ink: Rgb) -> GridRow {
+        self.fills.clear();
+        let ink = colors::color(ink);
+        for span in &mut self.spans {
+            *span = span.clone().color(ink);
+        }
+        for pin in &mut self.pins {
+            pin.color = ink;
+        }
+        for (_, _, color) in &mut self.boxes {
+            *color = ink;
+        }
+        for deco in &mut self.decos {
+            deco.color = ink;
+        }
+        self.grid_row(m, false, 1.0)
+    }
+
     /// The row the buffers hold, as Rune draws it.
     pub(super) fn grid_row(&self, m: &Metrics, wrapped: bool, cell_alpha: f32) -> GridRow {
         let mut row = GridRow::new(self.text.as_str(), self.spans.clone(), m.line_style())

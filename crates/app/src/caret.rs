@@ -1,6 +1,6 @@
 //! The cursor as the view draws it: its cell, shape and colors, and the glyph under a block.
 
-use termy_engine::{Attrs, CellFlags, CursorShape, LineSize, Rgb, Terminal};
+use termy_engine::{CellFlags, CursorShape, LineSize, Rgb, Terminal};
 
 use crate::colors;
 
@@ -17,16 +17,9 @@ pub struct Caret {
     pub color: Rgb,
     /// The glyph's colour on a filled block: the cell's background.
     pub text_color: Rgb,
-    pub glyph: Option<Glyph>,
+    pub has_ink: bool,
     /// The cell reads right to left: an I-beam goes on its right side.
     pub rtl: bool,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Glyph {
-    pub text: String,
-    pub bold: bool,
-    pub italic: bool,
 }
 
 /// Where an input method composes: the cursor's viewport cell, also while the cursor is hidden,
@@ -56,11 +49,6 @@ pub fn caret(t: &Terminal) -> Option<Caret> {
     let pal = t.palette();
     let style = t.style(cell.style());
     let (fg, bg) = colors::resolve(style, pal, t.reverse_video());
-    let attrs = style.attrs;
-    let text = match t.grapheme(&cell) {
-        Some(cluster) => Some(cluster.to_owned()),
-        None => cell.char().filter(|c| !c.is_whitespace()).map(String::from),
-    };
     Some(Caret {
         col,
         row,
@@ -71,12 +59,6 @@ pub fn caret(t: &Terminal) -> Option<Caret> {
         color: pal.cursor.unwrap_or(fg),
         text_color: pal.cursor_text.unwrap_or(bg),
         rtl: false,
-        glyph: text
-            .filter(|_| !attrs.contains(Attrs::INVISIBLE))
-            .map(|text| Glyph {
-                text,
-                bold: attrs.contains(Attrs::BOLD),
-                italic: attrs.contains(Attrs::ITALIC),
-            }),
+        has_ink: !cell.is_empty() && cell.char() != Some(' '),
     })
 }

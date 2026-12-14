@@ -208,6 +208,41 @@ fn leaving_a_full_screen_program_reuses_the_rows_it_covered() {
 }
 
 #[test]
+fn image_layers_split_only_while_an_image_is_between_fills_and_text() {
+    let mut rt = runtime("\x1b[44mabc\x1b[H");
+    assert!(rt.find("grid-bg").is_none());
+    feed(&mut rt, "\x1b_Ga=T,f=24,s=1,v=1,i=1,z=-1,q=2;/wAA\x1b\\");
+    assert!(rt.find("grid-bg").is_some());
+    let screen = &rt.state.pane().screen;
+    assert_eq!(screen.backgrounds.len(), screen.rows().len());
+    feed(&mut rt, "\x1b_Ga=d,d=A\x1b\\");
+    assert!(rt.find("grid-bg").is_none());
+    feed(
+        &mut rt,
+        "\x1b_Ga=T,f=24,s=1,v=1,i=1,z=-1073741825,q=2;/wAA\x1b\\",
+    );
+    assert!(rt.find("grid-bg").is_none());
+}
+
+#[test]
+fn block_cursor_reuses_the_rendered_row_until_its_ink_changes() {
+    let mut rt = runtime("\x1b[2 q╭\r");
+    let block = rt.state.pane().screen.block.clone().unwrap();
+    feed(&mut rt, "\x1b[2;1Hsecond\x1b[H");
+    assert!(std::rc::Rc::ptr_eq(
+        &block,
+        rt.state.pane().screen.block.as_ref().unwrap()
+    ));
+    feed(&mut rt, "╰\r");
+    assert!(!std::rc::Rc::ptr_eq(
+        &block,
+        rt.state.pane().screen.block.as_ref().unwrap()
+    ));
+    feed(&mut rt, "\x1b[2K");
+    assert!(rt.state.pane().screen.block.is_none());
+}
+
+#[test]
 fn the_cursor_follows_the_terminal() {
     let mut rt = runtime("$ ");
     assert!(rt.find("caret").is_some());
