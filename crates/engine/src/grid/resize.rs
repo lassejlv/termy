@@ -21,6 +21,10 @@ impl Grid {
         reflow: bool,
         anchors: &mut [(i64, u16)],
     ) {
+        // Avoid a temporary slab with both the old height and the new width.
+        if usize::from(cols) * usize::from(self.rows) > crate::Terminal::MAX_CELLS {
+            self.set_rows(rows, cursor);
+        }
         if cols != self.cols {
             let first_line = self.first_line;
             *self = if reflow {

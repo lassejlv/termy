@@ -208,6 +208,7 @@ impl Terminal {
     pub(super) fn save_cursor(&mut self) {
         let mut pen = self.cursor.pen;
         pen.id = PenCell::NONE;
+        pen.link = 0;
         self.saved[self.alt_active as usize] = super::cursor::SavedCursor {
             x: self.cursor.x,
             y: self.cursor.y,
@@ -224,7 +225,11 @@ impl Terminal {
         self.cursor.x = saved.x.min(self.cols() - 1);
         self.cursor.y = saved.y.min(self.rows() - 1);
         self.cursor.pending_wrap = saved.pending_wrap;
-        self.cursor.pen = saved.pen;
+        // OSC 8 spans are independent of cursor save/restore.
+        self.cursor.pen = super::cursor::Pen {
+            link: self.cursor.pen.link,
+            ..saved.pen
+        };
         self.modes.origin = saved.origin;
         self.charsets = saved.charsets;
         self.fit_cursor();

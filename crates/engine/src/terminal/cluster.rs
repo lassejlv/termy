@@ -344,12 +344,53 @@ impl Terminal {
         self.graphemes.insert(s).unwrap_or(0)
     }
 
-    /// Makes the narrow cluster at `x` on the cursor row two cells wide, if it fits.
-    fn widen_cluster(&mut self, x: usize) {
-        let right = self.right_edge() as usize;
-        if x + 1 > right {
-            return;
+    /// Widening is a second write. Insert just the new spacer, or move the base
+    /// and its original style together when the pair would cross the margin.
+    fn widen_cluster(&mut self, mut x: usize) {
+        let mut right = self.right_edge() as usize;
+        let mut inserted = false;
+        if x >= right {
+            let left = self.margins.left as usize;
+            if !self.modes.autowrap || right <= left {
+                return;
+            }
+            let y = self.cluster.y;
+            let base = self.grid.row(y).cell(x as u16);
+            let wrap = if right == self.cols() as usize - 1 {
+                Cell::new(0, crate::StyleId::DEFAULT, CellFlags::WRAP_SPACER)
+            } else {
+                Cell::BLANK
+            };
+            self.grid.row_mut(y).cells_mut(x + 1)[x] = wrap;
+            self.mark_row(y);
+            self.wrap();
+            self.cluster.y = self.cursor.y;
+            self.cluster.x = self.cursor.x;
+            x = self.cursor.x as usize;
+            right = self.right_edge() as usize;
+            let blank = self.blank();
+            let mut row = self.grid.row_mut(self.cursor.y);
+            if self.modes.insert {
+                row.insert_blanks(x, 2.min(right + 1 - x), right + 1, blank);
+                inserted = true;
+            }
+            row.split_wide(x);
+            row.cells_mut(x + 1)[x] = base;
+            self.mark_row(self.cursor.y);
+            self.images_covered(self.cursor.y, x, x + 1);
+            if x >= right {
+                self.cursor.pending_wrap = true;
+                return;
+            }
+            self.cursor.x += 1;
         }
+        if self.modes.insert && !inserted {
+            let blank = self.blank();
+            self.grid
+                .row_mut(self.cluster.y)
+                .insert_blanks(x + 1, 1, right + 1, blank);
+        }
+        self.images_covered(self.cluster.y, x + 1, x + 2);
         self.cluster.set_wide(true);
         let y = self.cluster.y;
         let mut row = self.grid.row_mut(y);

@@ -20,6 +20,10 @@ pub struct Scroll {
 #[derive(Clone, Debug)]
 pub struct Damage {
     all: bool,
+    cols: u16,
+    /// Dirty column intervals after replaying the ordered moves. Empty is (MAX,0).
+    spans: Vec<(u16, u16)>,
+    moves: Vec<Scroll>,
     /// Rows to draw after applying `scroll`.
     redraw: Rows,
     /// Rows `top..=bottom` that moved; with `redraw`, the rows that differ.
@@ -33,9 +37,18 @@ pub struct Damage {
     last: u16,
 }
 
+impl Default for Damage {
+    fn default() -> Self {
+        Self::new(0, 0)
+    }
+}
+
 impl Damage {
-    pub(super) fn new(rows: u16) -> Self {
+    pub(super) fn new(cols: u16, rows: u16) -> Self {
         Damage {
+            cols,
+            spans: vec![(u16::MAX, 0); rows as usize],
+            moves: Vec::with_capacity(32),
             all: true,
             redraw: Rows::new(rows),
             moved: None,
@@ -44,6 +57,37 @@ impl Damage {
             rows,
             last: u16::MAX,
         }
+    }
+
+    /// Replay these viewport moves in order, then repaint the intervals returned
+    /// by `changed_columns`. The simpler single-scroll API remains independent.
+    pub fn scrolls(&self) -> &[Scroll] {
+        if self.all { &[] } else { &self.moves }
+    }
+
+    /// Half-open conservative column span after applying all `scrolls`.
+    /// A wide character cut by a write can extend beyond the written range.
+    pub fn changed_columns(&self, y: u16) -> Option<std::ops::Range<u16>> {
+        let &(a, b) = self.spans.get(usize::from(y))?;
+        if self.all {
+            Some(0..self.cols)
+        } else {
+            (a < b).then_some(a..b)
+        }
+    }
+
+    /// Previous frame row whose content can be reused without patching.
+    pub fn source_row(&self, y: u16) -> Option<u16> {
+        if y >= self.rows || self.changed_columns(y).is_some() {
+            return None;
+        }
+        let mut src = y;
+        for m in self.scrolls().iter().rev() {
+            if (m.top..=m.bottom).contains(&src) {
+                src = (i32::from(src) + m.delta) as u16;
+            }
+        }
+        Some(src)
     }
 
     /// Everything must be redrawn (resize, screen switch, palette change, ...).
@@ -87,6 +131,16 @@ impl Damage {
 
     #[inline]
     pub(super) fn mark(&mut self, y: u16) {
+        self.mark_span(y, 0, self.cols);
+    }
+
+    #[inline]
+    pub(super) fn mark_span(&mut self, y: u16, start: u16, end: u16) {
+        if self.all {
+            return;
+        }
+        let span = &mut self.spans[y as usize];
+        *span = (span.0.min(start), span.1.max(end));
         if y != self.last {
             self.last = y;
             self.redraw.set(y);
@@ -95,6 +149,9 @@ impl Damage {
 
     /// Marks rows `top..=bottom`, clipped to the viewport.
     pub(super) fn mark_range(&mut self, top: usize, bottom: usize) {
+        if let Some(spans) = self.spans.get_mut(top..=bottom.min(self.rows as usize - 1)) {
+            spans.fill((0, self.cols));
+        }
         self.redraw.set_range(top, bottom);
     }
 
@@ -107,6 +164,11 @@ impl Damage {
             return;
         }
         let height = (bottom - top + 1) as i32;
+        if delta.unsigned_abs() >= height as u32 || self.moves.len() == 32 {
+            self.mark_all();
+            return;
+        }
+        self.record_move(top, bottom, delta);
         let total = self.scroll.map_or(0, |s| s.delta) + delta;
         if !self.mixed
             && self.moved.is_none_or(|region| region == (top, bottom))
@@ -122,6 +184,29 @@ impl Damage {
             });
         } else {
             self.unhinted_move(top, bottom);
+        }
+    }
+
+    fn record_move(&mut self, top: u16, bottom: u16, delta: i32) {
+        let part = &mut self.spans[top as usize..=bottom as usize];
+        let n = delta.unsigned_abs() as usize;
+        let keep = part.len() - n;
+        if delta > 0 {
+            part.copy_within(n.., 0);
+            part[keep..].fill((0, self.cols));
+        } else {
+            part.copy_within(..keep, n);
+            part[..n].fill((0, self.cols));
+        }
+        if let Some(m) = self.moves.last_mut()
+            && (m.top, m.bottom) == (top, bottom)
+            && m.delta.signum() == delta.signum()
+        {
+            // A whole region exposed since the last frame needs no larger move.
+            let height = part.len() as i32;
+            m.delta = (m.delta + delta).clamp(-height, height);
+        } else {
+            self.moves.push(Scroll { top, bottom, delta });
         }
     }
 
@@ -147,6 +232,8 @@ impl Damage {
 
     pub(super) fn clear(&mut self) {
         self.all = false;
+        self.moves.clear();
+        self.spans.fill((u16::MAX, 0));
         self.redraw.clear();
         self.moved = None;
         self.scroll = None;
@@ -154,8 +241,8 @@ impl Damage {
         self.last = u16::MAX;
     }
 
-    pub(super) fn resize(&mut self, rows: u16) {
-        *self = Damage::new(rows);
+    pub(super) fn resize(&mut self, cols: u16, rows: u16) {
+        *self = Damage::new(cols, rows);
     }
 }
 
@@ -338,7 +425,7 @@ mod tests {
             (140, 500),
             (149, 149),
         ] {
-            let mut damage = Damage::new(150);
+            let mut damage = Damage::new(80, 150);
             damage.clear();
             damage.mark_range(top, bottom);
             let expected: Vec<u16> = (top as u16..=bottom.min(149) as u16).collect();

@@ -56,7 +56,7 @@ impl SgrCache {
 impl Terminal {
     pub(super) fn sgr(&mut self, params: &Params) {
         // A plain reset needs neither the cache nor the previous style.
-        if self.cursor.pen.link == 0 && params.get(0).unwrap_or(0) == 0 && params.get(1).is_none() {
+        if self.cursor.pen.link == 0 && params.plain_reset() {
             self.cursor.pen.style = Style::default();
             self.cursor.pen.id = PenCell::new(StyleId::DEFAULT, self.cursor.pen.flags());
             return;
@@ -87,20 +87,24 @@ fn apply(style: &mut Style, params: &Params) {
     }
     let mut groups = params.iter();
     while let Some(group) = groups.next() {
+        if group.len() > 1 && !matches!(group[0], 4 | 38 | 48 | 58) {
+            continue;
+        }
         let a = &mut style.attrs;
         match group[0] {
             0 => *style = Style::default(),
             1 => a.set(Attrs::BOLD, true),
             2 => a.set(Attrs::FAINT, true),
             3 => a.set(Attrs::ITALIC, true),
-            4 => a.set_underline(match group.get(1) {
+            4 if group.len() <= 2 => a.set_underline(match group.get(1) {
+                Some(0) if groups.omitted(1) => Underline::Single,
                 None | Some(1) => Underline::Single,
                 Some(0) => Underline::None,
                 Some(2) => Underline::Double,
                 Some(3) => Underline::Curly,
                 Some(4) => Underline::Dotted,
                 Some(5) => Underline::Dashed,
-                Some(_) => Underline::Single,
+                Some(_) => continue,
             }),
             5 | 6 => a.set(Attrs::BLINK, true),
             7 => a.set(Attrs::INVERSE, true),
@@ -141,26 +145,29 @@ fn apply(style: &mut Style, params: &Params) {
 /// `38:2:r:g:b`), or semicolon form taking the following groups (`38;5;n`, `38;2;r;g;b`).
 fn extended(group: &[u32], groups: &mut ParamsIter<'_>) -> Option<Color> {
     let byte = |v: u32| u8::try_from(v).ok();
-    if group.len() > 1 {
-        return match group[1] {
-            5 => byte(*group.get(2)?).map(Color::Indexed),
-            2 => {
-                let rgb = match group.len() {
-                    6.. => &group[3..6],
-                    5 => &group[2..5],
-                    _ => return None,
-                };
-                Some(Color::Rgb(byte(rgb[0])?, byte(rgb[1])?, byte(rgb[2])?))
+    // A semicolon may introduce a whole colon group (38;2:r:g:b).
+    let spec = if group.len() > 1 {
+        &group[1..]
+    } else {
+        groups.next()?
+    };
+    let rgb = |r, g, b| Some(Color::Rgb(byte(r)?, byte(g)?, byte(b)?));
+    match spec {
+        [5, n] if !groups.omitted(1) => byte(*n).map(Color::Indexed),
+        [2, r, g, b] | [2, _, r, g, b] if !groups.omitted(3) => rgb(*r, *g, *b),
+        [kind] if group.len() == 1 => {
+            let mut next = || {
+                let v = groups.next()?;
+                (v.len() == 1 && !groups.omitted(1)).then_some(v[0])
+            };
+            match kind {
+                5 => byte(next()?).map(Color::Indexed),
+                2 => {
+                    let (r, g, b) = (next(), next(), next());
+                    rgb(r?, g?, b?)
+                }
+                _ => None,
             }
-            _ => None,
-        };
-    }
-    let mut next = || groups.next().map(|g| g[0]);
-    match next()? {
-        5 => byte(next()?).map(Color::Indexed),
-        2 => {
-            let (r, g, b) = (next()?, next()?, next()?);
-            Some(Color::Rgb(byte(r)?, byte(g)?, byte(b)?))
         }
         _ => None,
     }

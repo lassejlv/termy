@@ -52,6 +52,18 @@ pub(crate) struct Grid {
 }
 
 impl Grid {
+    /// An absent alternate screen. Empty collections allocate no slab.
+    pub fn unallocated() -> Self {
+        Self::empty(0, 0, 0)
+    }
+
+    pub fn prepare_resize(&mut self, cols: u16, limit: usize) {
+        if cols != self.cols {
+            // The reflow writer needs the new cap before it allocates rows.
+            self.max_history = limit;
+        }
+    }
+
     pub fn new(cols: u16, rows: u16, max_history: usize) -> Self {
         let mut grid = Grid::empty(cols, rows, max_history);
         for _ in 0..rows {

@@ -235,6 +235,7 @@ impl Terminal {
     }
 
     pub(super) fn request_size(&mut self, cols: u16, rows: u16) {
+        let (cols, rows) = Self::bounded_size(cols, rows);
         if !self.modes.allow_resize || (cols, rows) == (self.cols(), self.rows()) {
             return;
         }

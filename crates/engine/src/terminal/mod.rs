@@ -17,6 +17,7 @@ mod edit;
 mod esc;
 mod event;
 mod gc;
+mod geometry;
 mod graphics;
 mod handler;
 mod highlight;
@@ -84,7 +85,7 @@ use crate::selection::SelectionState;
 use crate::style::{Color, Style, StyleId};
 use charset::Charsets;
 use cluster::{Cluster, ClusterCache, ClusterText};
-use cursor::{Cursor, PenCell, SavedCursor, resume_wrap};
+use cursor::{Cursor, PenCell, SavedCursor};
 use dcs::Dcs;
 use event::Events;
 use handler::Handler;
@@ -110,6 +111,8 @@ pub struct TerminalOptions {
     pub rows: u16,
     /// Lines of scrollback kept for the primary screen.
     pub scrollback_lines: usize,
+    /// Dense-equivalent history budget, independent of idle compaction.
+    pub scrollback_bytes: usize,
     /// Cursor shape for DECSCUSR 0 and after reset.
     pub cursor_shape: CursorShape,
     pub cursor_blink: bool,
@@ -139,6 +142,7 @@ impl Default for TerminalOptions {
             cols: 80,
             rows: 24,
             scrollback_lines: 10_000,
+            scrollback_bytes: 256 << 20,
             cursor_shape: CursorShape::Block,
             cursor_blink: false,
             palette: Palette::default(),
@@ -213,6 +217,10 @@ pub struct Terminal {
     grid: Grid,
     /// The other screen: alternate while the primary is active, and vice versa.
     inactive: Grid,
+    history_lines: usize,
+    history_bytes: usize,
+    /// Primary cursor during an alternate screen visit, distinct from DECSC.
+    parked: geometry::Parked,
     alt_active: bool,
     cursor: Cursor,
     /// DECSC state per screen, indexed by `alt_active`.
@@ -304,21 +312,20 @@ pub struct Terminal {
 }
 
 impl Terminal {
-    /// Most columns, and most rows, a terminal has; `new` and `resize` clamp
-    /// to it (a 4096x4096 screen is 128 MiB of cells).
-    pub const MAX_SIZE: u16 = 4096;
-
     pub fn new(opts: TerminalOptions) -> Self {
-        let cols = opts.cols.clamp(1, Self::MAX_SIZE);
-        let rows = opts.rows.clamp(1, Self::MAX_SIZE);
+        let (cols, rows) = Self::bounded_size(opts.cols, opts.rows);
+        let history = geometry::history_limit(cols, opts.scrollback_lines, opts.scrollback_bytes);
         Terminal {
             parser: {
                 let mut parser = Parser::new();
                 parser.set_utf8(opts.utf8);
                 parser
             },
-            grid: Grid::new(cols, rows, opts.scrollback_lines),
-            inactive: Grid::new(cols, rows, 0),
+            grid: Grid::new(cols, rows, history),
+            inactive: Grid::unallocated(),
+            history_lines: opts.scrollback_lines,
+            history_bytes: opts.scrollback_bytes,
+            parked: geometry::Parked::default(),
             alt_active: false,
             cursor: Cursor::default(),
             saved: [SavedCursor::default(); 2],
@@ -376,7 +383,7 @@ impl Terminal {
             color_scheme: None,
             color_stack: Default::default(),
             notifications: Default::default(),
-            damage: Damage::new(rows),
+            damage: Damage::new(cols, rows),
             display_offset: 0,
             double_rows: false,
             cluster: Cluster::default(),
@@ -421,59 +428,6 @@ impl Terminal {
             rest = &rest[taken..];
         }
         self.flush_cluster();
-    }
-
-    /// Resizes the screen. The primary screen reflows soft-wrapped lines.
-    pub fn resize(&mut self, cols: u16, rows: u16) {
-        let (cols, rows) = (cols.clamp(1, Self::MAX_SIZE), rows.clamp(1, Self::MAX_SIZE));
-        if cols == self.cols() && rows == self.rows() {
-            return;
-        }
-        self.invalidate_content();
-        if cols != self.cols() {
-            self.selection.clear();
-        }
-        // The primary screen reflows around its cursor; while the alternate
-        // screen is up, that is the position DECSC/1049 saved for it.
-        let mut active = (self.cursor.x, self.cursor.y);
-        let mut saved = (self.saved[0].x, self.saved[0].y);
-        let mut alt_saved = (self.saved[1].x, self.saved[1].y);
-        let at_prompt = self.at_prompt();
-        if at_prompt {
-            self.clear_prompt_for_redraw(cols, &mut active);
-        }
-        let mut anchors = [self.graphics.anchors(0), self.graphics.anchors(1)];
-        if self.alt_active {
-            self.inactive
-                .resize(cols, rows, &mut saved, true, &mut anchors[0]);
-            self.grid
-                .resize(cols, rows, &mut active, false, &mut anchors[1]);
-        } else {
-            self.grid
-                .resize(cols, rows, &mut active, true, &mut anchors[0]);
-            self.inactive
-                .resize(cols, rows, &mut alt_saved, false, &mut anchors[1]);
-        }
-        for (screen, anchors) in anchors.iter().enumerate() {
-            self.graphics.set_anchors(screen, anchors);
-        }
-        (self.cursor.x, self.cursor.pending_wrap) =
-            resume_wrap(active.0, self.cursor.pending_wrap, cols);
-        self.cursor.y = active.1;
-        if self.alt_active {
-            (self.saved[0].x, self.saved[0].y) = saved;
-        }
-        for saved in &mut self.saved {
-            saved.clamp(cols, rows);
-        }
-        self.margins = Margins::full(cols, rows);
-        self.tabs.resize(cols);
-        self.damage.resize(rows);
-        self.display_offset = self.display_offset.min(self.grid.history_len());
-        self.cluster = Cluster::default();
-        self.fit_cursor();
-        self.prompt_resized(at_prompt);
-        self.size_changed();
     }
 
     /// The size of one cell in pixels, for XTWINOPS 14 and 16 replies, SGR-pixel mouse
@@ -604,21 +558,6 @@ impl Terminal {
         self.erase_display(3, false);
     }
 
-    /// Keeps at most `lines` of scrollback from now on (a tab put away, a config change),
-    /// dropping the oldest beyond it and their memory.
-    pub fn set_scrollback_lines(&mut self, lines: usize) {
-        let primary = if self.alt_active {
-            &mut self.inactive
-        } else {
-            &mut self.grid
-        };
-        if primary.set_max_history(lines) && !self.alt_active {
-            self.invalidate_content();
-            self.display_offset = self.display_offset.min(self.grid.history_len());
-            self.damage.mark_all();
-        }
-    }
-
     /// Replaces the configured cursor (a config change). DECSCUSR 0 and RIS return to it, and
     /// a cursor the application hasn't restyled takes it at once.
     pub fn set_default_cursor(&mut self, shape: CursorShape, blink: bool) {
@@ -684,6 +623,22 @@ impl Terminal {
         let v = y as usize + self.display_offset;
         if v < self.damage.height() as usize {
             self.damage.mark(v as u16);
+        }
+    }
+
+    #[inline]
+    fn mark_cells(&mut self, y: u16, start: usize, end: usize) {
+        if self.damage.is_all() {
+            return;
+        }
+        let v = y as usize + self.display_offset;
+        if v < self.damage.height() as usize {
+            // Edits can clear the other half of a wide glyph at either boundary.
+            self.damage.mark_span(
+                v as u16,
+                start.saturating_sub(1) as u16,
+                (end + 1).min(self.cols() as usize) as u16,
+            );
         }
     }
 

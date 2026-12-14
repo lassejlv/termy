@@ -136,6 +136,7 @@ pub struct Parser {
     param: u16,
     /// A parameter is open: digits or a separator were seen since the sequence started.
     param_open: bool,
+    param_digits: bool,
     /// The open parameter follows a `:`.
     param_sub: bool,
     intermediates: [u8; MAX_INTERMEDIATES],
@@ -325,7 +326,6 @@ impl Parser {
         true
     }
 
-    /// Digits and `;` of a CSI sequence in a tight loop; anything else goes to `step`.
     /// Parses and dispatches a CSI sequence that is complete in `bytes` from
     /// `i` and has only digits, `;` and `:` before its final byte, without the
     /// state machine. `None` leaves the sequence to `csi_params`.
@@ -333,50 +333,55 @@ impl Parser {
     fn csi_complete<P: Perform>(&mut self, p: &mut P, bytes: &[u8], mut i: usize) -> Option<usize> {
         self.params.clear();
         let mut param = 0u32;
-        let mut open = false;
+        let mut digits = false;
         loop {
             match *bytes.get(i)? {
                 b @ b'0'..=b'9' => {
                     param = (param * 10 + (b - b'0') as u32).min(u16::MAX as u32);
-                    open = true;
+                    digits = true;
                 }
-                b';' => {
+                b @ (b';' | b':') => {
+                    if !digits {
+                        self.params.omit();
+                    }
                     if !self.params.push(param as u16, false) {
                         return None;
                     }
+                    if b == b':' {
+                        self.params.next_is_sub();
+                    }
                     param = 0;
-                    open = true;
+                    digits = false;
                 }
-
                 b @ 0x40..=0x7e => {
-                    if open && !self.params.push(param as u16, false) {
-                        return None;
+                    if digits || !self.params.is_empty() {
+                        if !digits {
+                            self.params.omit();
+                        }
+                        if !self.params.push(param as u16, false) {
+                            return None;
+                        }
                     }
                     p.csi_dispatch(&self.params, &[], false, b);
                     return Some(i + 1);
                 }
-                b => {
-                    // `:` makes the value after it a sub-parameter (checked here, off
-                    // the path of plain sequences); anything else needs the state machine.
-                    if b != b':' || !self.params.push(param as u16, false) {
-                        return None;
-                    }
-                    self.params.next_is_sub();
-                    param = 0;
-                    open = true;
-                }
+                _ => return None,
             }
             i += 1;
         }
     }
 
+    /// Streaming fallback for incomplete and private CSI sequences.
     fn csi_params<P: Perform>(&mut self, p: &mut P, bytes: &[u8], mut i: usize) -> usize {
         // The open parameter lives in a register here; it saturates at u16::MAX.
         let mut param = self.param as u32;
         let start = i;
         while let Some(&b) = bytes.get(i) {
             match b {
-                b'0'..=b'9' => param = (param * 10 + (b - b'0') as u32).min(u16::MAX as u32),
+                b'0'..=b'9' => {
+                    self.param_digits = true;
+                    param = (param * 10 + (b - b'0') as u32).min(u16::MAX as u32)
+                }
                 b';' => {
                     self.param = param as u16;
                     self.finish_param(false);
@@ -443,6 +448,8 @@ impl Parser {
             0x18 | 0x1a => {
                 if self.state == State::DcsPassthrough {
                     p.unhook();
+                } else if matches!(self.state, State::OscString | State::ApcString) {
+                    self.release_string();
                 }
                 p.execute(b);
                 self.state = State::Ground;
@@ -576,6 +583,7 @@ impl Parser {
         self.params.clear();
         self.param = 0;
         self.param_open = false;
+        self.param_digits = false;
         self.param_sub = false;
         self.intermediate_len = 0;
         self.ignoring = false;
@@ -600,6 +608,7 @@ impl Parser {
             b';' => self.finish_param(false),
             b':' => self.finish_param(true),
             _ => {
+                self.param_digits = true;
                 self.param = self
                     .param
                     .saturating_mul(10)
@@ -611,6 +620,10 @@ impl Parser {
 
     /// Closes the open parameter at a separator; `next_sub` when the separator was `:`.
     fn finish_param(&mut self, next_sub: bool) {
+        if !self.param_digits {
+            self.params.omit();
+        }
+        self.param_digits = false;
         if !self.params.push(self.param, self.param_sub) {
             self.ignoring = true;
         }
@@ -620,6 +633,9 @@ impl Parser {
     }
 
     fn close_params(&mut self) {
+        if self.param_open && !self.param_digits {
+            self.params.omit();
+        }
         if self.param_open && !self.params.push(self.param, self.param_sub) {
             self.ignoring = true;
         }
@@ -644,22 +660,29 @@ impl Parser {
         self.state = State::DcsPassthrough;
     }
 
+    // A checkpoint must not retain completed or cancelled clipboard payloads.
+    fn release_string(&mut self) {
+        if self.osc.capacity() > OSC_KEEP_CAPACITY {
+            self.osc = Vec::new();
+        } else {
+            self.osc.clear();
+        }
+    }
+
     fn dispatch_apc<P: Perform>(&mut self, p: &mut P) {
         if !self.osc_overflow {
             p.apc_dispatch(&self.osc);
+            self.stop = p.paused();
         }
-        if self.osc.capacity() > OSC_KEEP_CAPACITY {
-            self.osc = Vec::new();
-        }
+        self.release_string();
     }
 
     fn dispatch_osc<P: Perform>(&mut self, p: &mut P, bell_terminated: bool) {
         if !self.osc_overflow {
             p.osc_dispatch(&self.osc, bell_terminated);
+            self.stop = p.paused();
         }
-        if self.osc.capacity() > OSC_KEEP_CAPACITY {
-            self.osc = Vec::new();
-        }
+        self.release_string();
     }
 }
 

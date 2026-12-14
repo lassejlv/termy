@@ -141,7 +141,6 @@ impl Terminal {
             }
         };
         keep(self.cursor.pen.link);
-        self.saved.iter().for_each(|saved| keep(saved.pen.link));
         primary.for_each_cell_in(history..primary.total_lines(), |c| {
             if let Some(link) = link_of(styles, c) {
                 keep(link);

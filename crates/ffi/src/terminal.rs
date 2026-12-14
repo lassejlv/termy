@@ -206,10 +206,13 @@ pub(crate) fn shape(shape: CursorShape) -> TermyCursorShape {
 
 pub(crate) fn check_size(cols: u16, rows: u16) -> Result<(), Error> {
     let size = 1..=Terminal::MAX_SIZE;
-    if !size.contains(&cols) || !size.contains(&rows) {
+    if !size.contains(&cols)
+        || !size.contains(&rows)
+        || Terminal::bounded_size(cols, rows) != (cols, rows)
+    {
         return Err(Error::msg(
             TERMY_ERR_INVALID,
-            "cols and rows must be 1 to 4096",
+            "cols and rows must be 1 to 4096, with at most 1048576 cells",
         ));
     }
     Ok(())

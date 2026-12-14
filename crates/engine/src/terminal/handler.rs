@@ -33,7 +33,10 @@ impl Perform for Handler<'_> {
     }
 
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: u8) {
-        self.0.finish_cluster();
+        // SGR changes the next pen without moving the base of an open grapheme.
+        if action != b'm' || !intermediates.is_empty() || ignore {
+            self.0.finish_cluster();
+        }
         if !ignore {
             self.0.csi(params, intermediates, action);
         }

@@ -60,6 +60,9 @@ impl Frame {
 fn frames_drawn_from_damage_match_the_screen() {
     const PIECES: &[&str] = &[
         "abc",
+        "界",
+        "❤️",
+        "\x1b[2P",
         "x",
         "\r\n",
         "\n\n\n",
@@ -92,6 +95,7 @@ fn frames_drawn_from_damage_match_the_screen() {
         let mut t = term(8, 8);
         t.clear_damage();
         let mut frames = [Frame::new(&t, true), Frame::new(&t, false)];
+        let mut detailed = frames[0].rows.clone();
         for _ in 0..40 {
             for _ in 0..1 + below(6) {
                 t.feed(PIECES[below(PIECES.len() as u64) as usize].as_bytes());
@@ -100,6 +104,27 @@ fn frames_drawn_from_damage_match_the_screen() {
                 }
             }
             let screen: Vec<Vec<Cell>> = (0..t.rows()).map(|y| row(&t, y)).collect();
+            let previous = detailed.clone();
+            for scroll in t.damage().scrolls() {
+                let rows = &mut detailed[scroll.top as usize..=scroll.bottom as usize];
+                let n = scroll.delta.unsigned_abs() as usize % rows.len();
+                if scroll.delta > 0 {
+                    rows.rotate_left(n);
+                } else {
+                    rows.rotate_right(n);
+                }
+            }
+            for y in 0..t.rows() {
+                if let Some(range) = t.damage().changed_columns(y) {
+                    for x in range {
+                        detailed[y as usize][x as usize] = t.viewport_row(y).cell(x);
+                    }
+                } else {
+                    let source = t.damage().source_row(y).unwrap();
+                    assert_eq!(previous[source as usize], screen[y as usize]);
+                }
+            }
+            assert_eq!(detailed, screen);
             for frame in &mut frames {
                 frame.update(&t);
                 assert_eq!(frame.rows, screen, "hint: {}", frame.hint);
@@ -107,4 +132,20 @@ fn frames_drawn_from_damage_match_the_screen() {
             t.clear_damage();
         }
     }
+}
+
+#[test]
+fn partial_redraw_and_independent_rotations() {
+    let mut t = term(80, 10);
+    t.clear_damage();
+    t.feed(b"\x1b[4;16Ha\x1b[4;18Hb");
+    let span = t.damage().changed_columns(3).unwrap();
+    assert!(span.contains(&15) && span.contains(&17) && span.len() <= 5);
+    t.clear_damage();
+    t.feed(b"\x1b[1;4r\x1b[S\x1b[6;10r\x1b[T");
+    assert_eq!(t.damage().scrolls().len(), 2);
+    assert_eq!(t.damage().source_row(0), Some(1));
+    assert_eq!(t.damage().source_row(9), Some(8));
+    assert_eq!(t.damage().changed_columns(3), Some(0..80));
+    assert_eq!(t.damage().changed_columns(5), Some(0..80));
 }

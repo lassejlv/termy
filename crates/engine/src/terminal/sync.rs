@@ -50,6 +50,7 @@ impl std::fmt::Debug for SyncUpdate {
 /// shows what came before it, is answered, and the rest of the update is held again.
 #[derive(Default)]
 struct Marker {
+    saved_sync: Option<bool>,
     ended: bool,
     begun: bool,
     query: bool,
@@ -86,6 +87,12 @@ impl Perform for Marker {
             match action {
                 b'h' => self.begun = true,
                 b'l' => self.ended = true,
+                b's' => self.saved_sync = Some(true),
+                b'r' => match self.saved_sync {
+                    Some(true) => self.begun = true,
+                    Some(false) => self.ended = true,
+                    None => {}
+                },
                 _ => {}
             }
         }
@@ -151,7 +158,14 @@ impl Terminal {
         sync.bytes.clear();
         sync.scanner = Parser::new();
         sync.scanner.set_utf8(self.utf8);
-        sync.marker = Marker::default();
+        sync.marker = Marker {
+            saved_sync: self
+                .saved_modes
+                .iter()
+                .find(|(mode, _)| *mode == 2026)
+                .map(|(_, on)| *on),
+            ..Marker::default()
+        };
         let limit = started + SYNC_MAX_HOLD;
         (sync.deadline, sync.started) = (
             Some((now + SYNC_TIMEOUT).min(limit.max(now))),
@@ -200,6 +214,7 @@ impl Terminal {
         if self.sync.deadline.take().is_none() {
             return;
         }
+        self.sync.started = None;
         let bytes = std::mem::take(&mut self.sync.bytes);
         self.invalidate_content();
         self.sync.replaying = true;

@@ -15,6 +15,8 @@ pub struct Params {
     values: [u32; MAX_PARAMS],
     /// Bit `i` set: `values[i]` was introduced by `:` and continues the previous group.
     subparams: u32,
+    /// Empty fields read as zero except where SGR needs the distinction.
+    omitted: u32,
     len: u8,
 }
 
@@ -54,7 +56,7 @@ impl Params {
     /// 5 values, all below 256.
     pub(crate) fn packed(&self) -> Option<u64> {
         let n = self.len as usize;
-        if n > 5 {
+        if n > 5 || self.omitted != 0 {
             return None;
         }
         let mut key = (n + 1) as u64 | ((self.subparams & 0x1f) as u64) << 3;
@@ -69,6 +71,17 @@ impl Params {
     pub(crate) fn clear(&mut self) {
         self.len = 0;
         self.subparams = 0;
+        self.omitted = 0;
+    }
+
+    pub(super) fn omit(&mut self) {
+        if self.len < 32 {
+            self.omitted |= 1 << self.len;
+        }
+    }
+
+    pub(crate) fn plain_reset(&self) -> bool {
+        self.len == 0 || (self.len == 1 && self.values[0] == 0)
     }
 
     /// Marks the value pushed next as a sub-parameter (it follows a `:`), so a
@@ -111,6 +124,13 @@ impl std::fmt::Debug for Params {
 pub struct ParamsIter<'a> {
     params: &'a Params,
     pos: usize,
+}
+
+impl ParamsIter<'_> {
+    /// Whether one of the last n values was missing.
+    pub(crate) fn omitted(&self, n: usize) -> bool {
+        self.params.omitted & (mask(n as u8) << (self.pos - n)) != 0
+    }
 }
 
 impl<'a> Iterator for ParamsIter<'a> {

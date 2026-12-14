@@ -145,7 +145,7 @@ impl Terminal {
             self.grid
                 .row_mut(self.cursor.y)
                 .insert_blanks(x as usize, n as usize, end, blank);
-            self.mark_row(self.cursor.y);
+            self.mark_cells(self.cursor.y, x as usize, end);
         }
         self.cursor.pending_wrap = false;
     }
@@ -159,7 +159,7 @@ impl Terminal {
             self.grid
                 .row_mut(self.cursor.y)
                 .delete_cells(x as usize, n as usize, end, blank);
-            self.mark_row(self.cursor.y);
+            self.mark_cells(self.cursor.y, x as usize, end);
         }
         self.cursor.pending_wrap = false;
     }
@@ -171,7 +171,7 @@ impl Terminal {
         let end = (x + n as usize).min(self.line_end(self.cursor.y) as usize + 1);
         self.grid.row_mut(self.cursor.y).erase(x, end, blank);
         self.images_covered(self.cursor.y, x, end);
-        self.mark_row(self.cursor.y);
+        self.mark_cells(self.cursor.y, x, end);
         self.cursor.pending_wrap = false;
     }
 
@@ -186,7 +186,7 @@ impl Terminal {
         if to_end {
             row.set_wrapped(false);
         }
-        self.mark_row(y);
+        self.mark_cells(y, start, end);
         self.images_covered(y, start, end);
     }
 
@@ -298,6 +298,15 @@ impl Terminal {
     pub(super) fn enter_alt_screen(&mut self, clear: bool) {
         let pointer = self.pointer_shape();
         if !self.alt_active {
+            self.parked = super::geometry::Parked {
+                position: (self.cursor.x, self.cursor.y),
+                wrap: self.cursor.pending_wrap,
+                saved_on_entry: clear,
+                resized: false,
+            };
+            if self.inactive.rows() == 0 {
+                self.inactive = crate::grid::Grid::new(self.cols(), self.rows(), 0);
+            }
             std::mem::swap(&mut self.grid, &mut self.inactive);
             self.alt_active = true;
             self.display_offset = 0;
@@ -314,11 +323,19 @@ impl Terminal {
         self.pointer_shape_changed(pointer);
     }
 
-    pub(super) fn exit_alt_screen(&mut self) {
+    pub(super) fn exit_alt_screen(&mut self, release: bool) {
         let pointer = self.pointer_shape();
         if self.alt_active {
             std::mem::swap(&mut self.grid, &mut self.inactive);
             self.alt_active = false;
+            if self.parked.resized {
+                (self.cursor.x, self.cursor.y) = self.parked.position;
+                self.cursor.pending_wrap = self.parked.wrap;
+            }
+            if release {
+                self.inactive = crate::grid::Grid::unallocated();
+                self.graphics.clear_screen(1);
+            }
             self.selection.clear();
             self.damage.mark_all();
             self.fit_cursor();

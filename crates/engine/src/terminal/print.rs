@@ -274,7 +274,7 @@ impl Terminal {
             row.split_wide(end);
             fill_ascii(row.cells_for_write(x, end), bytes, pen);
             self.cursor.x = end as u16;
-            self.mark_row(y);
+            self.mark_cells(y, x, end);
             self.images_covered(y, x, end);
             self.cluster = Cluster::ascii((end - 1) as u16, y, last as char);
             return;
@@ -304,7 +304,7 @@ impl Terminal {
             } else {
                 self.cursor.x = (x + n) as u16;
             }
-            self.mark_row(y);
+            self.mark_cells(y, x, x + n);
             self.images_covered(y, x, x + n);
             if rest.is_empty() {
                 self.cluster = Cluster::ascii((x + n - 1) as u16, y, last as char);
@@ -457,7 +457,7 @@ impl Terminal {
         }
         let end = x0 + written;
         row.clear_orphan_spacer(end);
-        self.mark_row(y);
+        self.mark_cells(y, x0, end);
         self.images_covered(y, x0, end);
         if end > right {
             self.cursor.x = right as u16;
@@ -505,6 +505,11 @@ impl Terminal {
         }
         if self.margins.left == 0 && self.right_edge() == self.cols() - 1 {
             self.grid.row_mut(self.cursor.y).set_wrapped(true);
+            self.mark_cells(
+                self.cursor.y,
+                self.cols() as usize - 1,
+                self.cols() as usize,
+            );
         }
         self.index();
         self.cursor.x = self.margins.left;
@@ -558,7 +563,15 @@ impl Terminal {
             cells[x] = Cell::new(c as u32, style, flags.union(CellFlags::WIDE));
             cells[x + 1] = Cell::new(0, style, flags.union(CellFlags::WIDE_SPACER));
         }
-        self.mark_row(y);
+        self.mark_cells(
+            y,
+            x,
+            if self.modes.insert {
+                right as usize + 1
+            } else {
+                x + w
+            },
+        );
         self.images_covered(y, x, x + w);
         self.cluster = Cluster::start(x as u16, y, c, props);
         if x + w > right as usize {

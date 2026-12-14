@@ -122,7 +122,7 @@ impl Metrics {
                 .floor()
                 .clamp(1.0, f32::from(u16::MAX)) as u16
         };
-        (
+        termy_engine::Terminal::bounded_size(
             fit(w, self.pad[0], self.cell_w),
             fit(h, self.pad[1], self.cell_h),
         )

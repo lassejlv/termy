@@ -100,7 +100,7 @@ pub(super) struct Store {
     anonymous: [std::collections::HashSet<ImageId>; 2],
     /// Client id to image, per screen.
     by_client: [HashMap<u32, u64>; 2],
-    next: u64,
+    pub(super) next: u64,
     clock: u64,
     used: usize,
     limit: usize,

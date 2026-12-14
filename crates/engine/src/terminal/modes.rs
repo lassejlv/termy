@@ -224,10 +224,7 @@ impl Terminal {
                 if on {
                     self.enter_alt_screen(false);
                 } else {
-                    if mode == 1047 && self.alt_active {
-                        self.enter_alt_screen(true);
-                    }
-                    self.exit_alt_screen();
+                    self.exit_alt_screen(mode == 1047);
                 }
             }
             66 => self.modes.app_keypad = on,
@@ -248,12 +245,10 @@ impl Terminal {
             }
             1049 => {
                 if on {
-                    if !self.alt_active {
-                        self.save_cursor();
-                    }
+                    self.save_cursor();
                     self.enter_alt_screen(true);
                 } else if self.alt_active {
-                    self.exit_alt_screen();
+                    self.exit_alt_screen(true);
                     self.restore_cursor();
                 }
             }

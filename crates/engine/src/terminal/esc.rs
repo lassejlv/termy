@@ -100,11 +100,8 @@ impl Terminal {
         let opts = TerminalOptions {
             cols: self.cols(),
             rows: self.rows(),
-            scrollback_lines: if self.alt_active {
-                self.inactive.max_history()
-            } else {
-                self.grid.max_history()
-            },
+            scrollback_lines: self.history_lines,
+            scrollback_bytes: self.history_bytes,
             cursor_shape: self.default_cursor_shape,
             cursor_blink: self.default_cursor_blink,
             palette: self.default_palette.clone(),
@@ -142,7 +139,10 @@ impl Terminal {
         // User-defined keys live in the terminal's setup, as on a VT220.
         let udk = std::mem::take(&mut self.udk);
         let regis_reports = self.regis_reports;
-        *self = Terminal::new(opts);
+        let mut fresh = Terminal::new(opts);
+        fresh.content_generation = self.content_generation.wrapping_add(1);
+        fresh.graphics.continue_after_reset(&self.graphics);
+        *self = fresh;
         self.regis_reports = regis_reports;
         (self.icon, self.window, self.font, self.udk) = (icon, window, font, udk);
         self.output = output;

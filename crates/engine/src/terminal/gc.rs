@@ -29,9 +29,6 @@ impl Terminal {
 
         let mut links = Marks::new(self.links.id_bound());
         links.set(self.cursor.pen.link as usize);
-        for saved in &self.saved {
-            links.set(saved.pen.link as usize);
-        }
         for id in 0..self.styles.id_bound() {
             if styles.get(id) {
                 links.set(self.styles.get(id as u32).link as usize);

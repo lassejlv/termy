@@ -137,6 +137,12 @@ impl Graphics {
         }
     }
 
+    /// Even a full reset must not alias a texture still held by a renderer.
+    pub fn continue_after_reset(&mut self, previous: &Self) {
+        self.store.next = previous.store.next;
+        self.generation = previous.generation.wrapping_add(1);
+    }
+
     pub fn limit(&self) -> usize {
         self.store.limit()
     }
