@@ -17,6 +17,13 @@ pub struct SecurityPolicy {
     pub allow_log_file: bool,
 }
 
+checkpoint!(SecurityPolicy {
+    allow_title_report,
+    allow_udk,
+    allow_font_change,
+    allow_log_file
+});
+
 impl Default for SecurityPolicy {
     fn default() -> Self {
         SecurityPolicy {

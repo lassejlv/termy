@@ -18,6 +18,8 @@ pub(super) struct ColorStack {
     depth: usize,
 }
 
+checkpoint!(ColorStack { slots, depth });
+
 /// A color an OSC 10-19 or OSC 21 key names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Slot {

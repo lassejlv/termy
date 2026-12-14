@@ -12,6 +12,8 @@ use crate::style::StyleId;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Cell(u64);
 
+checkpoint!(Cell { 0 });
+
 const _: () = assert!(std::mem::size_of::<Cell>() == 8);
 
 impl Cell {

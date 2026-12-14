@@ -64,6 +64,12 @@ pub struct WindowState {
     pub screen: Option<(u32, u32)>,
 }
 
+checkpoint!(WindowState {
+    iconified,
+    position,
+    screen
+});
+
 /// A title stack entry (XTWINOPS 22): the icon label and the title, each if pushed.
 pub(super) type SavedTitles = (Option<String>, Option<String>);
 
@@ -250,6 +256,8 @@ pub enum ColorScheme {
     Dark,
     Light,
 }
+
+checkpoint_enum!(ColorScheme { 0 => Dark, 1 => Light });
 
 impl Terminal {
     /// The in-band size report (mode 2048): `CSI 48 ; rows ; cols ; height ; width t`, the

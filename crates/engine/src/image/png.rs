@@ -452,7 +452,7 @@ impl Convert<'_> {
 }
 
 /// CRC-32 (IEEE) as PNG chunks use it.
-fn crc32(data: &[u8]) -> u32 {
+pub(crate) fn crc32(data: &[u8]) -> u32 {
     const TABLE: [u32; 256] = {
         let mut table = [0u32; 256];
         let mut i = 0;

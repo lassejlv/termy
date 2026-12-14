@@ -1,5 +1,8 @@
 //! Headless terminal engine. See ARCHITECTURE.md at the repository root.
 
+#[macro_use]
+mod snapshot;
+pub use snapshot::{SNAPSHOT_VERSION, SnapshotError};
 mod base64;
 pub mod bidi;
 mod cell;

@@ -117,6 +117,8 @@ enum State {
     SosPmString,
 }
 
+checkpoint_enum!(State { 0 => Ground, 1 => Escape, 2 => EscapeIntermediate, 3 => CsiEntry, 4 => CsiParam, 5 => CsiIntermediate, 6 => CsiIgnore, 7 => DcsEntry, 8 => DcsParam, 9 => DcsIntermediate, 10 => DcsPassthrough, 11 => DcsIgnore, 12 => OscString, 13 => ApcString, 14 => SosPmString });
+
 /// Incremental UTF-8 decoder state.
 #[derive(Clone, Copy, Debug, Default)]
 struct Utf8 {
@@ -127,6 +129,13 @@ struct Utf8 {
     lower: u8,
     upper: u8,
 }
+
+checkpoint!(Utf8 {
+    codepoint,
+    needed,
+    lower,
+    upper
+});
 
 /// Escape sequence parser. Fixed-size parameter storage; the OSC buffer is reused across sequences.
 #[derive(Default)]
@@ -151,6 +160,23 @@ pub struct Parser {
     /// The performer asked to stop ([`Perform::paused`]).
     stop: bool,
 }
+
+checkpoint!(Parser {
+    state,
+    params,
+    param,
+    param_open,
+    param_digits,
+    param_sub,
+    intermediates,
+    intermediate_len,
+    ignoring,
+    osc,
+    osc_overflow,
+    utf8,
+    eight_bit,
+    stop
+});
 
 impl Parser {
     pub fn new() -> Self {

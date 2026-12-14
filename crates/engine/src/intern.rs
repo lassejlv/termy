@@ -113,6 +113,60 @@ pub(crate) struct Interner<K, S = RandomState> {
     credit: usize,
 }
 
+impl<K: Hash + Eq + Clone + crate::snapshot::Wire, S: BuildHasher + Default> crate::snapshot::Wire
+    for Interner<K, S>
+{
+    fn write(&self, w: &mut crate::snapshot::Writer) {
+        self.items.write(w);
+        self.free.write(w);
+        self.reserved.write(w);
+        self.capacity.write(w);
+        self.spare.write(w);
+        self.collect_at.write(w);
+        self.credit.write(w);
+    }
+    fn read(r: &mut crate::snapshot::Reader<'_>) -> Result<Self, crate::SnapshotError> {
+        let items = Vec::<K>::read(r)?;
+        let free = Vec::<u32>::read(r)?;
+        let reserved = usize::read(r)?;
+        let capacity = usize::read(r)?;
+        let spare = usize::read(r)?;
+        let collect_at = usize::read(r)?;
+        let credit = usize::read(r)?;
+        if capacity > 1 << 24
+            || items.len() > capacity
+            || reserved > items.len()
+            || spare > capacity
+        {
+            return Err(crate::SnapshotError::Invalid);
+        }
+        let mut unused = Marks::new(items.len());
+        for &id in &free {
+            let i = id as usize;
+            if i >= items.len() || i < reserved || unused.get(i) {
+                return Err(crate::SnapshotError::Invalid);
+            }
+            unused.set(i);
+        }
+        let mut map = HashMap::with_hasher(S::default());
+        for (i, key) in items.iter().enumerate() {
+            if !unused.get(i) {
+                map.insert(key.clone(), i as u32);
+            }
+        }
+        Ok(Self {
+            items,
+            map,
+            free,
+            reserved,
+            capacity,
+            spare,
+            collect_at,
+            credit,
+        })
+    }
+}
+
 impl<K: Hash + Eq + Clone + Default, S: BuildHasher + Default> Interner<K, S> {
     pub fn new(reserved: &[K], capacity: usize) -> Self {
         let mut interner = Interner {

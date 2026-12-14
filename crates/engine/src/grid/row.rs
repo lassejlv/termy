@@ -15,6 +15,13 @@ pub(crate) struct RowMeta {
     pub size: LineSize,
 }
 
+checkpoint!(RowMeta {
+    len,
+    flags,
+    exit,
+    size
+});
+
 impl RowMeta {
     /// Has shell marks, BiDi modes or a line size, which [`RowMut::copy_attrs`] copies.
     pub fn has_attrs(self) -> bool {
@@ -46,6 +53,8 @@ pub enum LineSize {
     DoubleHeightTop,
     DoubleHeightBottom,
 }
+
+checkpoint_enum!(LineSize { 0 => Single, 1 => DoubleWidth, 2 => DoubleHeightTop, 3 => DoubleHeightBottom });
 
 impl LineSize {
     pub fn is_double(self) -> bool {

@@ -9,6 +9,7 @@
 //! into cold rows of a byte or two a character (`cold.rs`), in front of the
 //! slab's lines; reading one decodes it into a cache the next compaction drops.
 
+mod checkpoint;
 mod cold;
 mod resize;
 mod row;

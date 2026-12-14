@@ -12,6 +12,8 @@ pub enum CursorShape {
     Bar,
 }
 
+checkpoint_enum!(CursorShape { 0 => Block, 1 => Underline, 2 => Bar });
+
 /// Cursor as a renderer sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CursorState {
@@ -30,6 +32,8 @@ pub struct CursorState {
 /// right after (every SGR does) forwards in a single step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PenCell(u64);
+
+checkpoint!(PenCell { 0 });
 
 impl PenCell {
     pub const NONE: PenCell = PenCell(u64::MAX);
@@ -63,6 +67,13 @@ pub(super) struct Pen {
     pub id: PenCell,
 }
 
+checkpoint!(Pen {
+    style,
+    link,
+    protected,
+    id
+});
+
 impl Pen {
     #[inline]
     pub fn flags(&self) -> CellFlags {
@@ -86,6 +97,13 @@ pub(super) struct Cursor {
     pub pen: Pen,
 }
 
+checkpoint!(Cursor {
+    x,
+    y,
+    pending_wrap,
+    pen
+});
+
 /// DECSC state.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct SavedCursor {
@@ -96,6 +114,15 @@ pub(super) struct SavedCursor {
     pub origin: bool,
     pub charsets: Charsets,
 }
+
+checkpoint!(SavedCursor {
+    x,
+    y,
+    pending_wrap,
+    pen,
+    origin,
+    charsets
+});
 
 impl SavedCursor {
     pub fn clamp(&mut self, cols: u16, rows: u16) {

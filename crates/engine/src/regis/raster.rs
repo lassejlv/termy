@@ -21,6 +21,8 @@ pub(super) enum Mode {
     Complement,
 }
 
+checkpoint_enum!(Mode { 0 => Overlay, 1 => Replace, 2 => Erase, 3 => Complement });
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Write {
     pub color: u8,
@@ -31,6 +33,14 @@ pub(super) struct Write {
     pub multiplier: u16,
     pub negate: bool,
 }
+
+checkpoint!(Write {
+    color,
+    mode,
+    pattern,
+    multiplier,
+    negate
+});
 
 impl Default for Write {
     fn default() -> Self {
@@ -52,6 +62,13 @@ pub(super) struct Canvas {
     /// Pixel writes left before drawing stops, so no ReGIS string runs unbounded.
     pub budget: u64,
 }
+
+checkpoint!(Canvas {
+    pixels,
+    background,
+    step,
+    budget
+});
 
 impl Canvas {
     pub fn new() -> Self {

@@ -28,6 +28,17 @@ pub(super) struct Locator {
     buttons: u8,
 }
 
+checkpoint!(Locator {
+    on,
+    one_shot,
+    pixels,
+    report_down,
+    report_up,
+    filter,
+    at,
+    buttons
+});
+
 impl Locator {
     pub(super) fn off(&mut self) {
         self.on = false;

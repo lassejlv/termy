@@ -13,6 +13,8 @@ pub(super) struct Coord {
     pub y: Component,
 }
 
+checkpoint!(Coord { x, y });
+
 /// One element of an option group.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Item {
@@ -22,6 +24,8 @@ pub(super) enum Item {
     Coord(Coord),
     Str(Vec<u8>),
 }
+
+checkpoint_enum!(Item { 0 => Letter(a), 1 => Number(a), 2 => Group(a), 3 => Coord(a), 4 => Str(a) });
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Token {
@@ -42,6 +46,8 @@ pub(super) enum Token {
     /// `@.`: forget every macrograph.
     ClearMacros,
 }
+
+checkpoint_enum!(Token { 0 => Command(a), 1 => Options(a, b), 2 => Coord(a), 3 => Str(a), 4 => Digit(a), 5 => Hex(a), 6 => End, 7 => Invoke(a), 8 => ClearMacros });
 
 #[derive(Debug, Default)]
 enum State {
@@ -66,6 +72,8 @@ enum State {
     Hex(Option<u8>),
 }
 
+checkpoint_enum!(State { 0 => Top, 1 => Group { depth, quote, bracket }, 2 => Bracket, 3 => Str(a), 4 => StrQuote(a), 5 => At, 6 => DefineName, 7 => Define(a, b), 8 => Hex(a) });
+
 #[derive(Debug, Default)]
 pub(super) struct Lexer {
     state: State,
@@ -76,6 +84,14 @@ pub(super) struct Lexer {
     /// Finished macrograph definitions, for the interpreter to store.
     pub defined: Vec<(u8, Vec<u8>)>,
 }
+
+checkpoint!(Lexer {
+    state,
+    buf,
+    overflow,
+    command,
+    defined
+});
 
 impl Lexer {
     pub fn push(&mut self, b: u8, out: &mut Vec<Token>) {

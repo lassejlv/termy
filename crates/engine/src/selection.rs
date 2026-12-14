@@ -30,6 +30,8 @@ pub enum SelectionMode {
     Block,
 }
 
+checkpoint_enum!(SelectionMode { 0 => Simple, 1 => Word, 2 => Line, 3 => Block });
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Selection {
     mode: SelectionMode,
@@ -39,6 +41,8 @@ pub struct Selection {
     /// corners); `None` while a simple or block selection hasn't left the cell it started in.
     span: Option<(Point, Point)>,
 }
+
+checkpoint!(Selection { mode, anchor, span });
 
 impl Selection {
     pub fn mode(&self) -> SelectionMode {
@@ -99,6 +103,11 @@ pub(crate) struct SelectionState {
     current: Option<Selection>,
     separators: String,
 }
+
+checkpoint!(SelectionState {
+    current,
+    separators
+});
 
 impl SelectionState {
     pub(crate) fn new(separators: String) -> SelectionState {

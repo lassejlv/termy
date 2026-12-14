@@ -36,6 +36,8 @@ enum State {
     Raster,
 }
 
+checkpoint_enum!(State { 0 => Data, 1 => Repeat, 2 => Color, 3 => Raster });
+
 /// A sixel image being decoded.
 #[derive(Debug)]
 pub struct Sixel {
@@ -57,6 +59,23 @@ pub struct Sixel {
     max_side: u32,
     max_bytes: usize,
 }
+
+checkpoint!(Sixel {
+    palette,
+    register,
+    transparent,
+    state,
+    params,
+    nparams,
+    x,
+    y,
+    width,
+    height,
+    pixels,
+    stride,
+    max_side,
+    max_bytes
+});
 
 /// A finished sixel image.
 #[derive(Debug)]

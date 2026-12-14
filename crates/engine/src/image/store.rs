@@ -19,6 +19,8 @@ pub(super) struct Frame {
     pub rgba: Vec<u8>,
 }
 
+checkpoint!(Frame { gap, rgba });
+
 /// Kitty's animation states (`a=a,s=`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Animation {
@@ -28,6 +30,8 @@ pub(super) enum Animation {
     Loading,
     Running,
 }
+
+checkpoint_enum!(Animation { 0 => Stopped, 1 => Loading, 2 => Running });
 
 #[derive(Debug)]
 pub(super) struct Image {
@@ -53,6 +57,23 @@ pub(super) struct Image {
     /// Draw order among equal z: kitty's image id, which a retransmission keeps.
     pub order: u64,
 }
+
+checkpoint!(Image {
+    screen,
+    client_id,
+    client_number,
+    width,
+    height,
+    frames,
+    current,
+    animation,
+    max_loops,
+    loops,
+    shown_at,
+    used,
+    version,
+    order
+});
 
 impl Image {
     pub fn from_frame(
@@ -104,6 +125,60 @@ pub(super) struct Store {
     clock: u64,
     used: usize,
     limit: usize,
+}
+
+impl crate::snapshot::Wire for Store {
+    fn write(&self, w: &mut crate::snapshot::Writer) {
+        self.next.write(w);
+        self.clock.write(w);
+        self.limit.write(w);
+        let mut keys: Vec<_> = self.images.keys().copied().collect();
+        keys.sort_unstable();
+        keys.len().write(w);
+        for id in keys {
+            id.write(w);
+            self.images[&id].write(w);
+        }
+    }
+
+    fn read(r: &mut crate::snapshot::Reader<'_>) -> Result<Self, crate::SnapshotError> {
+        let next = u64::read(r)?;
+        let clock = u64::read(r)?;
+        let mut store = Self::new(usize::read(r)?);
+        store.next = next;
+        store.clock = clock;
+        let n = usize::read(r)?;
+        r.charge::<Image>(n)?;
+        for _ in 0..n {
+            let id = u64::read(r)?;
+            let image = Image::read(r)?;
+            if id == 0
+                || id >= next
+                || image.screen > 1
+                || image.frames.is_empty()
+                || image.frames.len() > MAX_FRAMES
+                || image.current >= image.frames.len()
+                || !(1..=super::MAX_SIDE).contains(&image.width)
+                || !(1..=super::MAX_SIDE).contains(&image.height)
+                || image
+                    .frames
+                    .iter()
+                    .any(|f| f.rgba.len() != image.width as usize * image.height as usize * 4)
+            {
+                return Err(crate::SnapshotError::Invalid);
+            }
+            if image.client_id == 0 {
+                store.anonymous[image.screen].insert(ImageId(id));
+            } else {
+                store.by_client[image.screen].insert(image.client_id, id);
+            }
+            store.used += image.cost();
+            if store.images.insert(id, image).is_some() {
+                return Err(crate::SnapshotError::Invalid);
+            }
+        }
+        Ok(store)
+    }
 }
 
 impl Store {

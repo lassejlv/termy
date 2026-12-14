@@ -33,6 +33,8 @@ pub enum Attention {
 #[derive(Clone, Debug, Default)]
 pub(super) struct UserVars(Vec<(String, String)>);
 
+checkpoint!(UserVars { 0 });
+
 impl Terminal {
     /// OSC 1337 ; command [= value]. `st` terminates replies.
     pub(super) fn osc_iterm(&mut self, rest: &[u8], st: &str) {

@@ -18,6 +18,7 @@ mod load;
 pub(crate) mod placeholder;
 mod placement;
 mod png;
+pub(crate) use png::crc32;
 mod preload;
 mod render;
 mod sixel;
@@ -47,6 +48,8 @@ const MAX_PLACEMENTS: usize = 10_000;
 /// client id gives a new `ImageId`, so renderers can cache textures by it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ImageId(u64);
+
+checkpoint!(ImageId { 0 });
 
 impl ImageId {
     pub fn get(self) -> u64 {
@@ -96,6 +99,15 @@ struct Upload {
     order: (u64, u32),
 }
 
+checkpoint!(Upload {
+    cmd,
+    screen,
+    data,
+    frame,
+    target,
+    order
+});
+
 /// A sixel image being received, with the cell it started at.
 #[derive(Debug)]
 struct SixelUpload {
@@ -103,6 +115,8 @@ struct SixelUpload {
     line: i64,
     col: u16,
 }
+
+checkpoint!(SixelUpload { decoder, line, col });
 
 /// Images and placements of both screens.
 #[derive(Debug)]
@@ -127,6 +141,8 @@ pub(crate) struct Graphics {
     /// An iTerm2 multipart transfer in progress.
     iterm: Option<iterm::Upload>,
 }
+
+checkpoint!(Graphics { store, placements, upload, sixel, serial, generation, sixels, virtuals, unloaded, iterm } skip { pending, defer, ready });
 
 impl Graphics {
     pub fn new(limit: usize) -> Self {

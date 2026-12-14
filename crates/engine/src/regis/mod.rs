@@ -46,6 +46,14 @@ struct Text {
     spacing: Option<(i32, i32)>,
 }
 
+checkpoint!(Text {
+    cell,
+    direction,
+    italic,
+    alphabet,
+    spacing
+});
+
 impl Default for Text {
     fn default() -> Self {
         Text {
@@ -64,6 +72,8 @@ struct Figure {
     closed: bool,
     points: Vec<(i32, i32)>,
 }
+
+checkpoint!(Figure { closed, points });
 
 pub(crate) struct Regis {
     pub reports: bool,
@@ -100,6 +110,36 @@ pub(crate) struct Regis {
     /// Something was drawn since the last `take_dirty`.
     dirty: bool,
 }
+
+checkpoint!(Regis {
+    reports,
+    lexer,
+    tokens,
+    command,
+    canvas,
+    colors,
+    pos,
+    write,
+    temp,
+    text,
+    saved_text,
+    address,
+    multiplier,
+    positions,
+    figure,
+    center_mode,
+    arc,
+    filling,
+    macros,
+    alphabets,
+    alphabet_names,
+    load_alphabet,
+    load_char,
+    load_rows,
+    expansion,
+    depth,
+    dirty
+});
 
 impl Regis {
     pub fn new() -> Self {

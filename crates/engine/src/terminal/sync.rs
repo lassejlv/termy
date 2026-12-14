@@ -36,6 +36,16 @@ pub(super) struct SyncUpdate {
     replaying: bool,
 }
 
+checkpoint!(SyncUpdate {
+    scanner,
+    marker,
+    bytes,
+    deadline,
+    started,
+    pause,
+    replaying
+});
+
 impl std::fmt::Debug for SyncUpdate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SyncUpdate")
@@ -59,6 +69,14 @@ struct Marker {
     preload: crate::image::Preload,
     defer: bool,
 }
+
+checkpoint!(Marker {
+    saved_sync,
+    ended,
+    begun,
+    query,
+    dcs_query
+} skip {preload,defer});
 
 impl Perform for Marker {
     fn print(&mut self, _: char) {}

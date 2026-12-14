@@ -37,6 +37,8 @@ pub enum StatusState {
     Error,
 }
 
+checkpoint_enum!(StatusState { 0 => Idle, 1 => Working, 2 => Done, 3 => Blocked, 4 => Error });
+
 /// What a blocked program waits for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BlockedKind {
@@ -47,6 +49,8 @@ pub enum BlockedKind {
     /// A login, token or credential.
     Auth,
 }
+
+checkpoint_enum!(BlockedKind { 0 => Permission, 1 => Question, 2 => Auth });
 
 /// One program status record: exactly the keys of the last report for its id.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +65,18 @@ pub struct StatusRecord {
     indicator: Option<Rgb>,
     title_color: Option<Rgb>,
 }
+
+checkpoint!(StatusRecord {
+    id,
+    state,
+    kind,
+    progress,
+    app,
+    title,
+    msg,
+    indicator,
+    title_color
+});
 
 impl StatusRecord {
     /// The root record of an OSC 21337 session status: idle, with its colors.
@@ -137,6 +153,12 @@ pub struct ProgramStatus {
     /// The root record is an OSC 21337 session status.
     session: bool,
 }
+
+checkpoint!(ProgramStatus {
+    records,
+    native,
+    session
+});
 
 impl ProgramStatus {
     /// Every record, least recently updated first.

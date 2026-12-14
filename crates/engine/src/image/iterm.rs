@@ -17,6 +17,8 @@ pub(crate) enum Size {
     Percent(u32),
 }
 
+checkpoint_enum!(Size { 0 => Auto, 1 => Cells(a), 2 => Pixels(a), 3 => Percent(a) });
+
 impl Size {
     fn parse(v: &str) -> Size {
         let num = |s: &str| s.parse::<u32>().ok();
@@ -54,6 +56,16 @@ pub(crate) struct FileArgs {
     pub inline: bool,
     pub move_cursor: bool,
 }
+
+checkpoint!(FileArgs {
+    name,
+    size,
+    width,
+    height,
+    preserve_aspect,
+    inline,
+    move_cursor
+});
 
 impl FileArgs {
     /// `key=value` pairs separated by `;`; unknown keys are ignored, as iTerm2 does.
@@ -95,6 +107,8 @@ pub(crate) struct Upload {
     pub args: FileArgs,
     pub data: Vec<u8>,
 }
+
+checkpoint!(Upload { args, data });
 
 /// Decodes PNG, JPEG or GIF bytes into a store image for `screen`.
 pub(super) fn decode(data: &[u8], screen: usize, budget: usize) -> Option<Image> {

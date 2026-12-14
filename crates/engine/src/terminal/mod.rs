@@ -3,6 +3,7 @@
 
 mod bidi;
 mod charset;
+mod checkpoint;
 mod clipboard;
 mod cluster;
 mod colors;
@@ -164,6 +165,8 @@ struct StyleKey {
     link: u32,
 }
 
+checkpoint!(StyleKey { style, link });
+
 impl StyleKey {
     /// The key as two words, one-to-one: fg | bg, underline color | attrs | link.
     #[inline]
@@ -198,6 +201,13 @@ struct Margins {
     left: u16,
     right: u16,
 }
+
+checkpoint!(Margins {
+    top,
+    bottom,
+    left,
+    right
+});
 
 impl Margins {
     fn full(cols: u16, rows: u16) -> Self {

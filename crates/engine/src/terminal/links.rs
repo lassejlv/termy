@@ -34,6 +34,13 @@ pub(super) struct Links {
     retry_in: usize,
 }
 
+checkpoint!(Links {
+    table,
+    bytes,
+    budget,
+    retry_in
+});
+
 fn cost(link: &Hyperlink) -> usize {
     link.uri().len() + link.id().map_or(0, str::len) + ENTRY_OVERHEAD
 }

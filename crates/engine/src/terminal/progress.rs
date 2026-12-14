@@ -21,6 +21,8 @@ pub enum ProgressState {
     Paused,
 }
 
+checkpoint_enum!(ProgressState { 0 => None, 1 => Normal, 2 => Error, 3 => Indeterminate, 4 => Paused });
+
 /// OSC 9;4 progress. The protocol has no lifetime: a program killed mid-way leaves its
 /// progress behind, so embedders should let it lapse (Ghostty: about 15 s without an
 /// update).
@@ -30,6 +32,8 @@ pub struct Progress {
     /// 0-100.
     pub value: u8,
 }
+
+checkpoint!(Progress { state, value });
 
 impl Terminal {
     /// OSC 9 ; rest: `true` when `rest` was a ConEmu sub-command (1 to 12 then `;`).

@@ -28,6 +28,8 @@ pub enum Urgency {
     Critical,
 }
 
+checkpoint_enum!(Urgency { 0 => Low, 1 => Normal, 2 => Critical });
+
 /// When a notification should be shown.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Occasion {
@@ -38,6 +40,8 @@ pub enum Occasion {
     /// Only while the window is not visible to the user.
     Invisible,
 }
+
+checkpoint_enum!(Occasion { 0 => Always, 1 => Unfocused, 2 => Invisible });
 
 /// A notification a program asked for with OSC 99. All text is plain text from the
 /// program: show it as such, and say which terminal it came from.
@@ -73,9 +77,29 @@ pub struct DesktopNotification {
     pub report_close: bool,
 }
 
+checkpoint!(DesktopNotification {
+    id,
+    title,
+    body,
+    app_name,
+    types,
+    icon_names,
+    icon_id,
+    buttons,
+    urgency,
+    occasion,
+    expires_ms,
+    sound,
+    focus,
+    report,
+    report_close
+});
+
 /// Notifications being assembled, by id (`""` for unidentified ones).
 #[derive(Clone, Debug, Default)]
 pub(super) struct Pending(VecDeque<(String, DesktopNotification)>);
+
+checkpoint!(Pending { 0 });
 
 /// The metadata of one OSC 99 chunk.
 struct Meta<'a> {

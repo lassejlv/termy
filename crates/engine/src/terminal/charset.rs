@@ -11,6 +11,8 @@ pub(super) enum Charset {
     Latin1,
 }
 
+checkpoint_enum!(Charset { 0 => Ascii, 1 => DecSpecial, 2 => Uk, 3 => Latin1 });
+
 impl Charset {
     /// Charset for the final byte of a designation (`ESC ( 0`).
     pub fn from_final(byte: u8) -> Charset {
@@ -82,6 +84,13 @@ pub(super) struct Charsets {
     /// Printed characters need mapping; kept up to date by every change.
     active: bool,
 }
+
+checkpoint!(Charsets {
+    g,
+    gl,
+    single_shift,
+    active
+});
 
 impl Charsets {
     /// Printed characters need mapping.

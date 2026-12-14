@@ -35,6 +35,8 @@ pub enum ContextKind {
     Session,
 }
 
+checkpoint_enum!(ContextKind { 0 => Unknown, 1 => Boot, 2 => Container, 3 => Vm, 4 => Elevate, 5 => Chpriv, 6 => Subcontext, 7 => Remote, 8 => Shell, 9 => Command, 10 => App, 11 => Service, 12 => Session });
+
 impl ContextKind {
     fn parse(name: &str) -> ContextKind {
         match name {
@@ -69,6 +71,18 @@ pub struct Context {
     /// The VM's or container's name.
     pub name: String,
 }
+
+checkpoint!(Context {
+    id,
+    kind,
+    user,
+    hostname,
+    cwd,
+    cmdline,
+    target_user,
+    target_host,
+    name
+});
 
 /// `\x3b` and `\x5c` back to `;` and `\`; `None` past `max` bytes or not UTF-8. (The parser
 /// already dropped control characters.)

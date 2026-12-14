@@ -88,6 +88,49 @@ pub(super) struct Modes {
     pub vt52_address: Option<Option<u16>>,
 }
 
+checkpoint!(Modes {
+    insert,
+    newline,
+    app_cursor,
+    reverse_video,
+    origin,
+    autowrap,
+    cursor_visible,
+    app_keypad,
+    left_right_margins,
+    allow_resize,
+    mouse_tracking,
+    mouse_format,
+    focus_events,
+    bracketed_paste,
+    sync_output,
+    logging,
+    paste_events,
+    c1_8bit,
+    rect_extent,
+    checksum,
+    title_set_hex,
+    title_query_hex,
+    backarrow_bs,
+    keep_screen_on_columns,
+    reverse_wrap,
+    reverse_wrap_extended,
+    level,
+    alternate_scroll,
+    mouse_shift,
+    meta_escape,
+    alt_escape,
+    app_escape,
+    modify_other_keys,
+    format_other_keys,
+    color_scheme_updates,
+    in_band_resize,
+    sixel_display,
+    sixel_right,
+    vt52,
+    vt52_address
+});
+
 impl Default for Modes {
     fn default() -> Self {
         Modes {

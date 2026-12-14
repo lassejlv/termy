@@ -39,6 +39,38 @@ pub(super) struct Command {
     pub parent_y: i32,
 }
 
+checkpoint!(Command {
+    action,
+    delete,
+    medium,
+    compressed,
+    format,
+    more,
+    id,
+    number,
+    placement,
+    quiet,
+    x,
+    y,
+    w,
+    h,
+    width,
+    height,
+    size,
+    offset,
+    cols,
+    rows,
+    cell_x,
+    cell_y,
+    z,
+    cursor,
+    unicode,
+    parent,
+    parent_placement,
+    parent_x,
+    parent_y
+});
+
 /// Parses an APC body that starts with `G`; `None` when it is malformed (kitty drops those
 /// silently). Returns the command and its decoded payload.
 pub(super) fn parse(apc: &[u8]) -> Option<(Command, Vec<u8>)> {

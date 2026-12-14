@@ -14,6 +14,8 @@ pub struct ClipboardPolicy {
     pub write: bool,
 }
 
+checkpoint!(ClipboardPolicy { read, write });
+
 /// What happens when a program asks to read the clipboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClipboardRead {
@@ -25,6 +27,8 @@ pub enum ClipboardRead {
     /// Ignored.
     Deny,
 }
+
+checkpoint_enum!(ClipboardRead { 0 => Allow, 1 => Ask, 2 => Deny });
 
 /// Raw `Terminal`s pass reads and writes to the embedder, which decides.
 impl Default for ClipboardPolicy {

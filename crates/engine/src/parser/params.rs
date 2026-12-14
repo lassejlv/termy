@@ -20,6 +20,13 @@ pub struct Params {
     len: u8,
 }
 
+checkpoint!(Params {
+    values,
+    subparams,
+    omitted,
+    len
+});
+
 impl Params {
     /// Number of top-level parameters (groups).
     pub fn len(&self) -> usize {

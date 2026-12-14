@@ -18,12 +18,21 @@ struct Fields {
     detail: Option<String>,
 }
 
+checkpoint!(Fields {
+    indicator,
+    status,
+    status_color,
+    detail
+});
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct SessionStatus {
     fields: Fields,
     /// `expires-on=progress-end`: the fields once the OSC 9;4 progress bar stops.
     then: Option<Fields>,
 }
+
+checkpoint!(SessionStatus { fields, then });
 
 impl Terminal {
     /// OSC 21337 ; key=value ; ... — omitted fields stay, empty ones clear, unknown keys are

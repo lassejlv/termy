@@ -17,6 +17,8 @@ pub(super) struct Highlight {
     rows: (u16, u16),
 }
 
+checkpoint!(Highlight { start, end, rows });
+
 impl Terminal {
     /// XTHIMOUSE `CSI func ; startx ; starty ; firstrow ; lastrow T`, under mode 1001: a
     /// non-zero func starts the highlight at (startx, starty); its end stays on rows firstrow

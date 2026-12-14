@@ -19,6 +19,8 @@ pub struct Hyperlink {
     uri: String,
 }
 
+checkpoint!(Hyperlink { id, uri });
+
 impl Hyperlink {
     pub fn uri(&self) -> &str {
         &self.uri

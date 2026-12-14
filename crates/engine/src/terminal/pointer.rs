@@ -37,6 +37,8 @@ shapes! {
     ZoomOut = "zoom-out",
 }
 
+checkpoint_enum!(PointerShape {0 => Alias, 1 => Cell, 2 => Copy, 3 => Crosshair, 4 => Default, 5 => EResize, 6 => EwResize, 7 => Grab, 8 => Grabbing, 9 => Help, 10 => Move, 11 => NResize, 12 => NeResize, 13 => NeswResize, 14 => NoDrop, 15 => NotAllowed, 16 => NsResize, 17 => NwResize, 18 => NwseResize, 19 => Pointer, 20 => Progress, 21 => SResize, 22 => SeResize, 23 => SwResize, 24 => Text, 25 => VerticalText, 26 => WResize, 27 => Wait, 28 => ZoomIn, 29 => ZoomOut});
+
 impl PointerShape {
     /// The shape a CSS name or an X11 `cursorfont.h` name stands for.
     pub fn from_name(name: &str) -> Option<PointerShape> {

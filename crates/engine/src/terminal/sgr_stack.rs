@@ -21,6 +21,14 @@ pub(super) struct Saved {
     bg: bool,
 }
 
+checkpoint!(Saved {
+    style,
+    attrs,
+    underline,
+    fg,
+    bg
+});
+
 const ATTRS: [(u16, Attrs); 7] = [
     (1, Attrs::BOLD),
     (2, Attrs::FAINT),

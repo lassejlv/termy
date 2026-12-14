@@ -29,6 +29,8 @@ pub struct Point {
     pub col: u16,
 }
 
+checkpoint!(Point { line, col });
+
 /// A match from its first cell to its last cell, inclusive; a wide character
 /// at the end ends on its first column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

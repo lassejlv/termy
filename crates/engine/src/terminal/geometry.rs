@@ -10,6 +10,13 @@ pub(super) struct Parked {
     pub saved_on_entry: bool,
 }
 
+checkpoint!(Parked {
+    position,
+    wrap,
+    resized,
+    saved_on_entry
+});
+
 // Charge a dense row plus its slot, row metadata and cold header. Compaction
 // timing and feed fragmentation must not change which lines survive.
 pub(super) fn history_limit(cols: u16, lines: usize, bytes: usize) -> usize {

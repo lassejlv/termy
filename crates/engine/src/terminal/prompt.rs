@@ -28,6 +28,8 @@ enum Click {
     Lines,
 }
 
+checkpoint_enum!(Click { 0 => Off, 1 => Events, 2 => RelativeEvents, 3 => Line, 4 => Lines });
+
 /// What of its prompt the shell redraws after a resize (kitty's `redraw`, Ghostty's `last`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Redraw {
@@ -36,6 +38,8 @@ enum Redraw {
     Last,
     Never,
 }
+
+checkpoint_enum!(Redraw { 0 => All, 1 => Last, 2 => Never });
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct Prompt {
@@ -49,6 +53,15 @@ pub(super) struct Prompt {
     special_keys: bool,
     command_line: Option<String>,
 }
+
+checkpoint!(Prompt {
+    active,
+    eol,
+    redraw,
+    click,
+    special_keys,
+    command_line
+});
 
 impl Prompt {
     /// The options of a primary OSC 133;A or N, which replace the previous prompt's.

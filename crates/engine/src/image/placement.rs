@@ -19,6 +19,8 @@ pub(crate) struct Rect {
     pub h: u32,
 }
 
+checkpoint!(Rect { x, y, w, h });
+
 #[derive(Clone, Debug)]
 pub(super) struct Placement {
     pub image: ImageId,
@@ -49,6 +51,27 @@ pub(super) struct Placement {
     /// An exact size in pixels to draw at (iTerm2), instead of kitty's sizing from cells.
     pub size: Option<(u32, u32)>,
 }
+
+checkpoint!(Placement {
+    image,
+    client_id,
+    serial,
+    line,
+    col,
+    req_cols,
+    req_rows,
+    cols,
+    rows,
+    cell_x,
+    cell_y,
+    src,
+    z,
+    is_virtual,
+    parent,
+    parent_offset,
+    sixel,
+    size
+});
 
 impl Placement {
     /// Recomputes the footprint for `cell`, exactly as kitty does when it places or rescales: a

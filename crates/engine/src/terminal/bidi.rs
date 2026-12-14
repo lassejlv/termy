@@ -76,6 +76,8 @@ pub(super) enum Path {
     Rtl,
 }
 
+checkpoint_enum!(Path { 0 => Default, 1 => Ltr, 2 => Rtl });
+
 /// The modes as a paragraph's first row stores them.
 const EXPLICIT: u8 = 1;
 const RTL: u8 = 2;
@@ -112,6 +114,8 @@ pub(super) struct BidiState {
     /// The last row laid out in explicit right-to-left mode.
     explicit_row: VisualRow,
 }
+
+checkpoint!(BidiState { enabled, explicit, path, autodetect, mirror_boxes, stamping } skip { bidi, cache, cached_bytes, scans, clock, chars, units, levels, order, explicit_row });
 
 /// One character of a paragraph: its row (relative to the paragraph's first), column and
 /// width in cells.

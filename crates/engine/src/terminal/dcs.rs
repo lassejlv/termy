@@ -61,11 +61,15 @@ enum Request {
     Restore { tabs: bool },
 }
 
+checkpoint_enum!(Request { 0 => None, 1 => Decrqss, 2 => Xtgettcap, 3 => Xtgetxres, 4 => Sixel, 5 => Udk, 6 => Regis, 7 => Restore { tabs } });
+
 #[derive(Debug, Default)]
 pub(super) struct Dcs {
     request: Request,
     data: Vec<u8>,
 }
+
+checkpoint!(Dcs { request, data });
 
 impl Dcs {
     pub fn hook(&mut self, _params: &Params, intermediates: &[u8], ignore: bool, action: u8) {

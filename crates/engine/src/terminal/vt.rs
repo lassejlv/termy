@@ -22,6 +22,8 @@ pub enum PointerMode {
     Hidden,
 }
 
+checkpoint_enum!(PointerMode { 0 => Never, 1 => UnlessTracking, 2 => Always, 3 => Hidden });
+
 /// xterm's runtime feature categories (OSC 60-62) and their subcategories.
 const FEATURES: [(&str, &str); 7] = [
     ("allowColorOps", "SetColor,GetColor,GetAnsiColor"),

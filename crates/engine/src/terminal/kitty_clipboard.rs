@@ -53,6 +53,8 @@ pub struct ClipboardCredential {
     pub name: String,
 }
 
+checkpoint!(ClipboardCredential { password, name });
+
 /// A finished OSC 5522 write ([`Terminal::take_clipboard_write`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClipboardWrite {
@@ -63,6 +65,13 @@ pub struct ClipboardWrite {
     pub aliases: Vec<(String, Vec<String>)>,
     pub credential: Option<ClipboardCredential>,
 }
+
+checkpoint!(ClipboardWrite {
+    location,
+    items,
+    aliases,
+    credential
+});
 
 /// An OSC 5522 read waiting for the embedder ([`Terminal::pending_clipboard_mime_read`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,6 +87,14 @@ pub struct ClipboardMimeRead {
     id: Option<String>,
 }
 
+checkpoint!(ClipboardMimeRead {
+    location,
+    mimes,
+    credential,
+    ask,
+    id
+});
+
 #[derive(Debug, Default)]
 pub(super) struct KittyClipboard {
     write: Option<Writing>,
@@ -85,6 +102,13 @@ pub(super) struct KittyClipboard {
     read: Option<ClipboardMimeRead>,
     paste_token: Option<(String, ClipboardLocation, Instant)>,
 }
+
+checkpoint!(KittyClipboard {
+    write,
+    finished,
+    read,
+    paste_token
+});
 
 #[derive(Debug)]
 struct Writing {
@@ -94,6 +118,13 @@ struct Writing {
     encoded: Vec<(String, Vec<u8>)>,
     size: usize,
 }
+
+checkpoint!(Writing {
+    id,
+    write,
+    encoded,
+    size
+});
 
 impl Terminal {
     /// OSC 5522 ; metadata ; payload.

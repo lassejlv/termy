@@ -39,6 +39,12 @@ pub(super) struct Udk {
     loading: Option<Loading>,
 }
 
+checkpoint!(Udk {
+    keys,
+    locked,
+    loading
+});
+
 #[derive(Debug, Default)]
 struct Loading {
     clear_all: bool,
@@ -50,6 +56,16 @@ struct Loading {
     invalid: bool,
     defined: Vec<(usize, Vec<u8>)>,
 }
+
+checkpoint!(Loading {
+    clear_all,
+    lock,
+    selector,
+    string,
+    nibble,
+    invalid,
+    defined
+});
 
 impl Loading {
     fn byte(&mut self, b: u8) {

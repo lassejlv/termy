@@ -8,6 +8,8 @@ pub struct Rgb {
     pub b: u8,
 }
 
+checkpoint!(Rgb { r, g, b });
+
 impl Rgb {
     pub const fn new(r: u8, g: u8, b: u8) -> Self {
         Rgb { r, g, b }
@@ -45,6 +47,24 @@ pub struct Palette {
     pub tek_background: Option<Rgb>,
     pub tek_cursor: Option<Rgb>,
 }
+
+checkpoint!(Palette {
+    colors,
+    foreground,
+    background,
+    cursor,
+    cursor_text,
+    selection_background,
+    selection_foreground,
+    special,
+    special_modes,
+    visual_bell,
+    pointer_foreground,
+    pointer_background,
+    tek_foreground,
+    tek_background,
+    tek_cursor
+});
 
 const ANSI: [Rgb; 16] = [
     Rgb::new(0x00, 0x00, 0x00),

@@ -17,6 +17,8 @@ pub enum Color {
     Rgb(u8, u8, u8),
 }
 
+checkpoint_enum!(Color { 0 => Default, 1 => Indexed(a), 2 => Rgb(a, b, c) });
+
 impl Color {
     /// RGB as the nearest color of the xterm 256-color palette's 6x6x6 cube
     /// and gray ramp (standard values, whatever the current palette says);
@@ -75,6 +77,8 @@ impl Underline {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Attrs(u16);
 
+checkpoint!(Attrs { 0 });
+
 impl Attrs {
     pub const BOLD: Attrs = Attrs(1);
     pub const FAINT: Attrs = Attrs(1 << 1);
@@ -120,6 +124,13 @@ pub struct Style {
     pub underline_color: Color,
     pub attrs: Attrs,
 }
+
+checkpoint!(Style {
+    fg,
+    bg,
+    underline_color,
+    attrs
+});
 
 #[cfg(test)]
 mod tests {

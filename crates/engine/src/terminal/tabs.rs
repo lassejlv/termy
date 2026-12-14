@@ -6,6 +6,8 @@ pub(super) struct TabStops {
     cols: u16,
 }
 
+checkpoint!(TabStops { bits, cols });
+
 const INTERVAL: u16 = 8;
 
 impl TabStops {

@@ -40,6 +40,14 @@ pub(super) struct Cluster {
     state: u32,
 }
 
+checkpoint!(Cluster {
+    x,
+    y,
+    base,
+    prev,
+    state
+});
+
 /// `Cluster::state` bits.
 const ACTIVE: u32 = 1 << 16;
 /// Occupies two cells.
@@ -203,6 +211,8 @@ pub(super) struct ClusterText {
     words: [u64; MAX_CLUSTER_BYTES / 8],
     len: u8,
 }
+
+checkpoint!(ClusterText { words, len });
 
 impl ClusterText {
     fn clear(&mut self) {

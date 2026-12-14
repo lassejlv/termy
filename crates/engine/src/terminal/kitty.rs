@@ -8,6 +8,8 @@ pub(super) struct KittyFlags {
     len: u8,
 }
 
+checkpoint!(KittyFlags { stack, len });
+
 impl KittyFlags {
     pub fn current(&self) -> u8 {
         if self.len == 0 {

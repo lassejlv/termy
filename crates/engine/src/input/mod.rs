@@ -226,6 +226,8 @@ pub enum ClipboardLocation {
     Primary,
 }
 
+checkpoint_enum!(ClipboardLocation { 0 => Clipboard, 1 => Primary });
+
 /// Appends a paste event (mode 5522): the OSC 5522 listing of `types` on `location`, with
 /// `password` for reading them without a prompt, as kitty and the paste-events spec give it.
 pub fn encode_paste_event(
