@@ -97,7 +97,7 @@ pub(crate) struct Upload {
 }
 
 /// Decodes PNG, JPEG or GIF bytes into a store image for `screen`.
-fn decode(data: &[u8], screen: usize, budget: usize) -> Option<Image> {
+pub(super) fn decode(data: &[u8], screen: usize, budget: usize) -> Option<Image> {
     if data.starts_with(b"\x89PNG") {
         let png = png::decode(data, MAX_SIDE, budget).ok()?;
         return Some(Image::from_frame(
@@ -169,14 +169,13 @@ fn size(
 impl Graphics {
     /// Shows the file as an inline image at the cursor; the cells it covers, or `None` when
     /// the data is no image the engine decodes (or too large).
-    pub fn iterm_image(
+    pub(super) fn iterm_image(
         &mut self,
         args: &FileArgs,
-        data: &[u8],
+        image: Image,
         s: &ScreenInfo,
         session: (u16, u16),
     ) -> Option<(u32, u32)> {
-        let image = decode(data, s.index, self.store.limit())?;
         let animated = image.frames.len() > 1;
         let px = size(args, (image.width, image.height), s.cell, session);
         // Aspect-ratio expansion can exceed the requested side limit by the

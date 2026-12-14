@@ -6,6 +6,8 @@
 
 mod animation;
 mod command;
+mod decode;
+pub(crate) use decode::{Decode, Decoded};
 mod file;
 mod gif;
 mod inflate;
@@ -16,9 +18,11 @@ mod load;
 pub(crate) mod placeholder;
 mod placement;
 mod png;
+mod preload;
 mod render;
 mod sixel;
 mod store;
+pub(crate) use preload::Preload;
 #[cfg(test)]
 mod tests;
 
@@ -103,6 +107,9 @@ struct SixelUpload {
 /// Images and placements of both screens.
 #[derive(Debug)]
 pub(crate) struct Graphics {
+    pub defer: bool,
+    pub ready: preload::Ready,
+    pub pending: Option<Box<Decode>>,
     store: Store,
     placements: [Vec<Placement>; 2],
     upload: Option<Upload>,
@@ -125,6 +132,9 @@ impl Graphics {
     pub fn new(limit: usize) -> Self {
         Graphics {
             store: Store::new(limit),
+            defer: false,
+            ready: Default::default(),
+            pending: None,
             placements: [Vec::new(), Vec::new()],
             upload: None,
             sixel: None,
@@ -139,6 +149,7 @@ impl Graphics {
 
     /// Even a full reset must not alias a texture still held by a renderer.
     pub fn continue_after_reset(&mut self, previous: &Self) {
+        self.defer = previous.defer;
         self.store.next = previous.store.next;
         self.generation = previous.generation.wrapping_add(1);
     }

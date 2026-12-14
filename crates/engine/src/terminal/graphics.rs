@@ -73,14 +73,14 @@ impl Terminal {
                 let colon = value.iter().position(|&b| b == b':').unwrap_or(value.len());
                 let args = FileArgs::parse(&value[..colon]);
                 if let Some(data) = crate::base64::decode(value.get(colon + 1..).unwrap_or(&[])) {
-                    self.iterm_show(&args, data);
+                    self.iterm_show(args, data);
                 }
             }
             b"MultipartFile" => self.graphics.iterm_begin(FileArgs::parse(value)),
             b"FilePart" => self.graphics.iterm_part(value),
             _ => {
                 if let Some(upload) = self.graphics.iterm_end() {
-                    self.iterm_show(&upload.args, upload.data);
+                    self.iterm_show(upload.args, upload.data);
                 }
             }
         }
@@ -88,22 +88,30 @@ impl Terminal {
 
     /// An inline image at the cursor, which then ends right of its last row (iTerm2), or a
     /// download for the embedder.
-    fn iterm_show(&mut self, args: &FileArgs, data: Vec<u8>) {
+    fn iterm_show(&mut self, args: FileArgs, data: Vec<u8>) {
         if !args.inline {
-            let name = args.name.clone();
+            let name = args.name;
             self.events.push(Event::FileDownload { name, data });
             return;
         }
         let info = self.screen_info();
         let session = (self.cols(), self.rows());
-        let Some((cols, rows)) = self.graphics.iterm_image(args, &data, &info, session) else {
+        let effect = self.graphics.decode_inline(args, data, &info, session);
+        self.apply_image_effect(effect);
+    }
+
+    pub(crate) fn commit_upload(&mut self, decoded: crate::image::Decoded) {
+        let info = self.screen_info();
+        let size = (self.cols(), self.rows());
+        let batch = decoded.is_batch();
+        if batch && !self.holding_sync() {
             return;
-        };
-        self.damage.mark_all();
-        if args.move_cursor {
-            let x = info.cursor_x as u64 + cols as u64;
-            let y = self.cursor.y as u64 + rows as u64 - 1;
-            self.cursor_after_image(x, y);
+        }
+        let effect = self.graphics.commit(decoded, &info, size);
+        if batch {
+            self.complete_batch();
+        } else {
+            self.apply_image_effect(effect);
         }
     }
 
@@ -355,5 +363,57 @@ impl Terminal {
             self.damage.mark_all();
         }
         next
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Terminal, TerminalOptions};
+
+    #[test]
+    fn upload_handoff_commits_before_later_text_and_keeps_sync_atomic() {
+        let chunks = "\x1b_Ga=T,f=24,s=2,v=1,i=1,m=1;/wAA\x1b\\\x1b_Gm=0;AP8A\x1b\\";
+        let inline = "\x1b]1337;File=inline=1:R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\x07";
+        for (start, end, expected) in [("", "", 2), ("\x1b[?2026h", "\x1b[?2026l", 1)] {
+            let input = format!("old{start}\rnew{chunks}{inline}END{end}\x1b[6n");
+            let mut reference = Terminal::new(TerminalOptions::default());
+            reference.feed(input.as_bytes());
+            assert_eq!(reference.image_count(), 2);
+            for size in [1, 9, input.len()] {
+                let mut t = Terminal::new(TerminalOptions::default());
+                let mut jobs = 0;
+                for chunk in input.as_bytes().chunks(size) {
+                    let mut rest = chunk;
+                    while !rest.is_empty() {
+                        let (n, job) = t.feed_part(rest, true);
+                        assert!(n > 0);
+                        rest = &rest[n..];
+                        if let Some(job) = job {
+                            jobs += 1;
+                            let prepared = job.prepare();
+                            if !start.is_empty() {
+                                assert_eq!(t.text(), "old");
+                                assert_eq!(t.image_count(), 0);
+                                assert!(t.synchronized_output());
+                            }
+                            t.commit_upload(prepared);
+                        }
+                    }
+                }
+                assert_eq!(jobs, expected);
+                assert_eq!(t.text(), reference.text());
+                assert_eq!(t.cursor(), reference.cursor());
+                assert_eq!(t.image_count(), 2);
+                let mut control = Terminal::new(TerminalOptions::default());
+                control.feed(input.as_bytes());
+                assert_eq!(t.take_output(), control.take_output());
+                let mut view = Vec::new();
+                t.image_placements(&mut view);
+                for placement in view {
+                    let id = placement.image;
+                    assert_eq!(t.image(id).unwrap().rgba, control.image(id).unwrap().rgba);
+                }
+            }
+        }
     }
 }

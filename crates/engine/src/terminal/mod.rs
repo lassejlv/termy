@@ -411,23 +411,40 @@ impl Terminal {
 
     /// Parses `bytes` and applies them to the screen.
     pub fn feed(&mut self, bytes: &[u8]) {
+        self.feed_part(bytes, false);
+    }
+
+    pub(crate) fn feed_part(
+        &mut self,
+        bytes: &[u8],
+        defer: bool,
+    ) -> (usize, Option<Box<crate::image::Decode>>) {
         if self.holding_sync() {
             self.commit_sync_if_due(std::time::Instant::now());
         }
         let mut rest = bytes;
         while !rest.is_empty() {
             if self.holding_sync() {
-                let taken = self.hold_sync(rest);
+                let taken = self.hold_sync(rest, defer);
                 rest = &rest[taken..];
+                if self.graphics.pending.is_some() {
+                    break;
+                }
                 continue;
             }
             self.invalidate_content();
             let mut parser = std::mem::take(&mut self.parser);
+            self.graphics.defer = defer;
             let taken = parser.advance(&mut Handler(self), rest);
+            self.graphics.defer = false;
             self.parser = parser;
             rest = &rest[taken..];
+            if self.graphics.pending.is_some() {
+                break;
+            }
         }
         self.flush_cluster();
+        (bytes.len() - rest.len(), self.graphics.pending.take())
     }
 
     /// The size of one cell in pixels, for XTWINOPS 14 and 16 replies, SGR-pixel mouse

@@ -201,7 +201,27 @@ impl Graphics {
                 (start, payload)
             }
         };
-        let pixels = load::decode(&start, data, self.store.limit());
+        self.decode_kitty(
+            start,
+            data,
+            super::decode::Target::Image {
+                order,
+                answer,
+                query,
+            },
+            s,
+        )
+    }
+
+    pub(super) fn finish_image(
+        &mut self,
+        start: Command,
+        order: (u64, u32),
+        answer: Command,
+        query: bool,
+        pixels: Result<Pixels, Failure>,
+        s: &ScreenInfo,
+    ) -> Effect {
         if start.action == b'q' {
             let result = pixels.map(|_| query);
             return Effect {

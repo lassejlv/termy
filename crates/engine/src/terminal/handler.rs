@@ -9,7 +9,7 @@ pub(super) struct Handler<'a>(pub(super) &'a mut Terminal);
 impl Perform for Handler<'_> {
     #[inline]
     fn paused(&mut self) -> bool {
-        self.0.take_sync_pause()
+        self.0.take_sync_pause() || self.0.graphics.pending.is_some()
     }
 
     #[inline]

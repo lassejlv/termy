@@ -198,10 +198,36 @@ impl Graphics {
             start.quiet
         };
         answer.action = b'f';
-        let result = load::decode(&start, data, self.store.limit())
-            .and_then(|px| self.put_frame(&start, image, frame, px));
+        self.decode_kitty(
+            start,
+            data,
+            super::decode::Target::Frame {
+                image,
+                number: frame,
+                answer,
+            },
+            s,
+        )
+    }
+
+    pub(super) fn finish_frame(
+        &mut self,
+        start: Command,
+        image: ImageId,
+        frame: u32,
+        answer: Command,
+        pixels: Result<Pixels, Failure>,
+    ) -> Effect {
+        if self
+            .store
+            .get(image)
+            .is_none_or(|i| frame as usize > i.frames.len() + 1)
+        {
+            return Effect::default();
+        }
+        let result = pixels.and_then(|px| self.put_frame(&start, image, frame, px));
         let effect = Effect {
-            reply: reply(&answer, cmd.id, frame, &result.map(|()| true)),
+            reply: reply(&answer, answer.id, frame, &result.map(|()| true)),
             ..Effect::default()
         };
         self.trim(Some(image), 0);

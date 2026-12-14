@@ -306,7 +306,17 @@ fn feed(shared: &Shared, bytes: &[u8], wake: &dyn Fn()) -> bool {
     }
     let (reply, pack) = {
         let mut terminal = lock(&shared.terminal);
-        terminal.feed(bytes);
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let (taken, upload) = terminal.feed_part(rest, true);
+            rest = &rest[taken..];
+            if let Some(upload) = upload {
+                drop(terminal);
+                let decoded = upload.prepare();
+                terminal = lock(&shared.terminal);
+                terminal.commit_upload(decoded);
+            }
+        }
         (terminal.take_output(), shared.compaction.fed(&terminal))
     };
     if let Some(reply) = &reply {

@@ -56,6 +56,8 @@ struct Marker {
     query: bool,
     /// A DECRQSS, XTGETTCAP or XTGETXRES string is open; its end is a query.
     dcs_query: bool,
+    preload: crate::image::Preload,
+    defer: bool,
 }
 
 impl Perform for Marker {
@@ -105,7 +107,15 @@ impl Perform for Marker {
         }
     }
 
+    fn apc_dispatch(&mut self, data: &[u8]) {
+        if self.defer {
+            self.preload.apc(data);
+        }
+    }
     fn osc_dispatch(&mut self, data: &[u8], _: bool) {
+        if self.defer {
+            self.preload.osc(data);
+        }
         let (command, rest) = split_once(data, b';');
         let metadata = || split_once(rest, b';').0.split(|&b| b == b':');
         self.query |= match number(command) {
@@ -184,29 +194,45 @@ impl Terminal {
 
     /// Holds bytes of an update and shows it when it ends (or asks something); returns how
     /// many bytes it took, up to and including that sequence.
-    pub(super) fn hold_sync(&mut self, bytes: &[u8]) -> usize {
+    pub(super) fn hold_sync(&mut self, bytes: &[u8], defer: bool) -> usize {
         let sync = &mut self.sync;
         let room = bytes.len().min(MAX_SYNC_BYTES - sync.bytes.len());
-        let mut marker = std::mem::take(&mut sync.marker);
+        let marker = &mut sync.marker;
         (marker.begun, marker.ended, marker.query) = (false, false, false);
-        let taken = sync.scanner.advance(&mut marker, &bytes[..room]);
+        marker.defer = defer;
+        let taken = sync.scanner.advance(marker, &bytes[..room]);
         sync.bytes.extend_from_slice(&bytes[..taken]);
         let (begun, ended, query) = (marker.begun, marker.ended, marker.query);
-        sync.marker = marker;
         let now = Instant::now();
         if begun && !ended {
             let limit = sync.started.map_or(now, |s| s + SYNC_MAX_HOLD);
             sync.deadline = Some((now + SYNC_TIMEOUT).min(limit.max(now)));
         }
         if ended || query || sync.bytes.len() == MAX_SYNC_BYTES {
-            let started = sync.started.unwrap_or(now);
-            self.commit_sync();
-            // After a query the update goes on: hold the rest of it.
-            if query && !ended && self.modes.sync_output {
-                self.hold_from(now, started);
+            if defer && !sync.marker.preload.is_empty() {
+                let queue = std::mem::take(&mut sync.marker.preload);
+                self.graphics.pending = Some(Box::new(crate::image::Decode::batch(
+                    queue,
+                    self.graphics.limit(),
+                )));
+            } else {
+                self.complete_batch();
             }
         }
         taken
+    }
+
+    pub(super) fn complete_batch(&mut self) {
+        let marker = &self.sync.marker;
+        let resume = marker.query && !marker.ended;
+        let started = self.sync.started;
+        self.commit_sync();
+        if resume
+            && self.modes.sync_output
+            && let Some(started) = started
+        {
+            self.hold_from(Instant::now(), started);
+        }
     }
 
     /// Parses the held update.
@@ -215,6 +241,7 @@ impl Terminal {
             return;
         }
         self.sync.started = None;
+        self.sync.marker.preload = Default::default();
         let bytes = std::mem::take(&mut self.sync.bytes);
         self.invalidate_content();
         self.sync.replaying = true;
@@ -222,6 +249,7 @@ impl Terminal {
         parser.advance(&mut Handler(self), &bytes);
         self.parser = parser;
         self.sync.replaying = false;
+        self.graphics.ready = Default::default();
         let mut bytes = bytes;
         bytes.clear();
         bytes.shrink_to(RETAINED_SYNC_BYTES);
