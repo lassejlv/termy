@@ -19,6 +19,6 @@ Reopen Termy to reconnect. Sessions end when the server stops or your computer r
 For session, tab, and pane commands, run `cargo run -p termy -- ctl --help`
 or read the [CLI guide](docs/CONTROL.md).
 On Linux you can also [install just the server and CLI](docs/CONTROL.md#headless-linux-install).
-To control your Linux sessions from another Mac or Linux machine, [opt in to Tailscale sharing](docs/CONTROL.md#share-over-tailscale).
+To control a Linux VM from your Mac, follow the [Tailscale setup guide](docs/REMOTE.md).
 
 See [Configuration](ARCHITECTURE.md#config) for the settings file location and examples.
