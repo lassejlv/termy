@@ -95,7 +95,7 @@ fn run(shared: &Shared, pty: &Pty, wakee: &UnixStream, wake: &dyn Fn()) {
             flush(shared, pty);
         }
         if fds.iter().all(|fd| fd.revents == 0) {
-            quiet(shared);
+            quiet(shared, wake);
             continue;
         }
 

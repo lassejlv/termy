@@ -13,7 +13,7 @@ pub fn on_key(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
     tx.instant();
     let mut hinted = false;
     if let RuneKey::Modifier { modifier, pressed } = ev.key {
-        let hints = tab_hints(s, &ev.mods, modifier, pressed);
+        let hints = s.client.is_none() && tab_hints(s, &ev.mods, modifier, pressed);
         hinted = hints != s.tab_hints;
         s.tab_hints = hints;
         hinted |= relink(s, &ev.mods, modifier, pressed);
@@ -33,6 +33,7 @@ pub fn on_key(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
     let searching = s.pane().search.is_some() && !renaming;
     let field = renaming || searching && tx.focused() == Some(crate::searchbar::FIELD);
     let bound = binding(&s.config.keybindings, ev, tx.key_base(), alt_screen)
+        .filter(|&a| s.client.is_none() || !manages_layout(a))
         .filter(|a| searching || !a.needs_search());
     if let Some(action) = bound {
         if field && !window_level(action) && !action.needs_search() {
@@ -76,6 +77,31 @@ pub fn on_key(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
         KeyAction::Press
     };
     send(s, ev, action, tx)
+}
+
+fn manages_layout(action: Action) -> bool {
+    matches!(
+        action,
+        Action::NewTab
+            | Action::CloseTab
+            | Action::NextTab
+            | Action::PrevTab
+            | Action::MoveTabLeft
+            | Action::MoveTabRight
+            | Action::SelectTab(_)
+            | Action::SplitRight
+            | Action::SplitDown
+            | Action::FocusPane(_)
+            | Action::FocusPaneAt(_)
+            | Action::FocusPaneNext
+            | Action::FocusPanePrevious
+            | Action::ResizePane(_)
+            | Action::EqualizePanes
+            | Action::ClosePane
+            | Action::ZoomPane
+            | Action::RenameTab
+            | Action::ToggleTabBar
+    )
 }
 
 /// Actions that stay the window's while the find field has the keyboard: tabs, panes,

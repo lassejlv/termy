@@ -32,12 +32,18 @@ impl Term {
                 self.refresh(View::Bottom, false);
             }
             Action::ClearScreen => {
+                if let crate::backend::Backend::Remote(pane) = &self.pane().backend {
+                    pane.clear_screen();
+                }
                 self.pane_mut()
                     .backend
                     .with_terminal(|t| t.clear_keeping_cursor_line());
                 self.refresh(View::Bottom, true);
             }
             Action::ClearScrollback => {
+                if let crate::backend::Backend::Remote(pane) = &self.pane().backend {
+                    pane.clear_history();
+                }
                 self.pane_mut().backend.with_terminal(|t| t.clear_history());
                 self.refresh(View::Keep, true);
             }
@@ -207,8 +213,7 @@ impl Term {
         let Some(pane) = self.tabs.iter_mut().find_map(|t| t.pane_mut(id)) else {
             return;
         };
-        pane.backend
-            .with_terminal(|t| t.set_font(named, metrics.style.size));
+        pane.backend.set_font(named, metrics.style.size);
         pane.family = family;
         pane.zoom = zoom;
         pane.metrics = metrics;
@@ -232,7 +237,7 @@ impl Term {
             let family = pane.family.as_deref().unwrap_or(&config.font.family);
             let size = pane.metrics.style.size;
             pane.zoom = size - config.font.size;
-            pane.backend.with_terminal(|t| t.set_font(family, size));
+            pane.backend.set_font(family, size);
         }
         self.lay_out();
         self.refresh_visible(true);
@@ -244,6 +249,7 @@ impl Term {
             self.config.clone(),
             self.pane().cwd.clone(),
             Vec::new(),
+            None,
         );
     }
 }

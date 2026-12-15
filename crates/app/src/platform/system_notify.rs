@@ -180,7 +180,7 @@ impl Term {
         tx.focus_window(key);
         if let (Some(id), Some(p)) = (osc99, self.any_pane(pane)) {
             p.backend
-                .with_terminal(|t| t.notification_activated(id, button));
+                .with_reply(|t| t.notification_activated(id, button));
         }
     }
 }

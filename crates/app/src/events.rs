@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use rune::Tx;
-use termy_engine::{Attention, Direction, Event, Terminal};
+use termy_engine::{Attention, ClipboardRead, Direction, Event, Terminal};
 
 use crate::app::{Term, View};
 use crate::layout::PaneId;
@@ -57,8 +57,12 @@ impl Term {
                             Event::ClipboardStore {
                                 selection: b'c',
                                 data,
-                            } => tx.copy(String::from_utf8_lossy(&data).into_owned()),
-                            Event::ClipboardLoad { selection } => {
+                            } if self.config.clipboard.write => {
+                                tx.copy(String::from_utf8_lossy(&data).into_owned())
+                            }
+                            Event::ClipboardLoad { selection }
+                                if self.config.clipboard.read == ClipboardRead::Allow =>
+                            {
                                 reads.push((id, selection, false))
                             }
                             Event::Progress(p) => progress.push((id, p)),
@@ -69,7 +73,9 @@ impl Term {
                             }
                             Event::ProgramStatus => statuses.push(id),
                             Event::PointerShape(shape) => shape_set = Some(shape),
-                            Event::ClipboardReadRequest { selection } => {
+                            Event::ClipboardReadRequest { selection }
+                                if self.config.clipboard.read == ClipboardRead::Ask =>
+                            {
                                 reads.push((id, selection, true))
                             }
                             Event::ResizeRequest { cols, rows } => request = Some((cols, rows)),
@@ -120,8 +126,8 @@ impl Term {
                     if alone {
                         resize = Some(size);
                     } else {
-                        let (cols, rows) = pane.size;
-                        pane.backend.with_terminal(|t| t.resize(cols, rows));
+                        let metrics = pane.metrics;
+                        pane.send_size(&metrics, self.scale, true);
                     }
                 }
             }
@@ -220,10 +226,9 @@ impl Term {
         if fits {
             tx.resize_window_instant((w, h));
         } else {
-            let (cols, rows) = self.pane().size;
-            self.pane_mut()
-                .backend
-                .with_terminal(|t| t.resize(cols, rows));
+            let metrics = self.pane().metrics;
+            let scale = self.scale;
+            self.pane_mut().send_size(&metrics, scale, true);
         }
         self.refresh(View::Keep, true);
     }

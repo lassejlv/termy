@@ -11,7 +11,7 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -19,6 +19,31 @@ use super::unix_sys as sys;
 
 /// How long a dropped pty's child may take to exit after `SIGHUP` before it is killed.
 pub(super) const GRACE: Duration = Duration::from_secs(3);
+
+static REAPERS: Mutex<usize> = Mutex::new(0);
+static REAPED: Condvar = Condvar::new();
+
+/// Waits for cleanup scheduled by dropped PTYs before their host process exits.
+/// Returns false if cleanup did not finish within `timeout`.
+pub fn wait_for_reapers(timeout: Duration) -> bool {
+    let count = REAPERS.lock().expect("reaper count");
+    let (count, _) = REAPED
+        .wait_timeout_while(count, timeout, |n| *n > 0)
+        .expect("reaper count");
+    *count == 0
+}
+
+struct Reaping;
+
+impl Drop for Reaping {
+    fn drop(&mut self) {
+        let mut n = REAPERS.lock().expect("reaper count");
+        *n -= 1;
+        if *n == 0 {
+            REAPED.notify_all();
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct ExitWatch {
@@ -95,7 +120,12 @@ impl ExitWatch {
         let reaper = thread::Builder::new()
             .name("termy-reaper".into())
             .stack_size(16 * 1024);
-        let spawned = reaper.spawn(move || self.escalate(pid, GRACE));
+        *REAPERS.lock().expect("reaper count") += 1;
+        let pending = Reaping;
+        let spawned = reaper.spawn(move || {
+            self.escalate(pid, GRACE);
+            drop(pending);
+        });
         if spawned.is_err() {
             kill_group(pid);
             reap_owned(pid);

@@ -15,7 +15,7 @@ const RESIZE_CELLS: f32 = 4.0;
 
 pub struct Tab {
     /// The founding pane's unique ID, retained even after that pane exits.
-    id: PaneId,
+    pub(crate) id: PaneId,
     pub panes: Vec<Pane>,
     pub root: Node,
     pub focus: PaneId,
@@ -139,11 +139,17 @@ impl Term {
     /// Opens a tab after the current one running `command` (the shell when empty) in the
     /// current pane's working directory.
     pub fn open_tab(&mut self, command: Vec<String>) {
+        if let Some(client) = &self.client {
+            client.open_tab(termy_server::Launch {
+                command,
+                ..Default::default()
+            });
+            return;
+        }
         let cwd = self.tab().focused().cwd.clone();
         let id = self.next_pane_id();
         let at = self.active + 1;
-        let mut pane = Pane::new(id, cwd, &self.metrics);
-        pane.command = command;
+        let pane = Pane::new(id, cwd, &self.metrics);
         self.tabs.insert(at, Tab::new(pane));
         self.select_tab(at);
         self.start(id);
@@ -151,6 +157,9 @@ impl Term {
 
     /// Shows tab `index` (the last one past the end).
     pub fn select_tab(&mut self, index: usize) {
+        if self.client.is_some() {
+            return;
+        }
         let index = index.min(self.tabs.len() - 1);
         if index == self.active {
             return;
@@ -170,6 +179,9 @@ impl Term {
     /// Gives the tabs not shown the smaller scrollback `[scrollback] inactive_tab_lines` asks
     /// for (their oldest lines go, and their memory) and the current tab the whole one.
     pub fn fit_history(&mut self) {
+        if self.client.is_some() {
+            return;
+        }
         let lines = self.config.scrollback.lines;
         let away = self
             .config
@@ -304,7 +316,7 @@ impl Term {
 
     /// Moves the keyboard to pane `id` of the current tab.
     pub fn set_focus(&mut self, id: PaneId) {
-        if self.tab().focus == id || self.tab().pane(id).is_none() {
+        if self.client.is_some() || self.tab().focus == id || self.tab().pane(id).is_none() {
             return;
         }
         self.report_focus(false);
@@ -522,6 +534,9 @@ impl Term {
             return false;
         }
         let tab = &mut self.tabs[self.active];
+        if let Some(client) = &mut self.client {
+            client.viewport(tab.focus, self.metrics.grid_size(area[2], area[3]));
+        }
         let (mut rects, mut dividers) = (Vec::new(), Vec::new());
         if tab.zoomed() {
             rects.push((tab.focus, area));

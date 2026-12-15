@@ -19,6 +19,8 @@ use std::path::PathBuf;
 
 #[cfg(unix)]
 pub use unix::{Pty, default_shell, process_name};
+#[cfg(unix)]
+pub use unix_exit::wait_for_reapers;
 #[cfg(all(unix, test))]
 pub(crate) use unix_exit::without_kernel_exit_fd;
 #[cfg(windows)]

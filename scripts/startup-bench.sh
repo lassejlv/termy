@@ -22,8 +22,10 @@ done
 [[ -x "$bin" ]] || { echo "no executable at $bin (cargo build --release -p termy)" >&2; exit 1; }
 
 work="$(mktemp -d)"
+export TERMY_RUNTIME_DIR="$work/runtime"
 xvfb_pid=""
 cleanup() {
+  "$bin" ctl shutdown >/dev/null 2>&1 || true
   [[ -n "$xvfb_pid" ]] && kill "$xvfb_pid" 2>/dev/null
   rm -rf "$work"
 }
@@ -42,7 +44,7 @@ if [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
 fi
 
 mkdir -p "$work/config/termy"
-printf '[shell]\nprogram = "/bin/sleep"\nargs = ["60"]\nintegration = "off"\n' > "$work/config/termy/config.toml"
+printf '[shell]\nprogram = "/bin/sleep"\nargs = ["60"]\nintegration = "none"\n' > "$work/config/termy/config.toml"
 
 times=()
 for i in $(seq "$runs"); do

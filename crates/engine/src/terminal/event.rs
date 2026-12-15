@@ -151,12 +151,20 @@ impl Event {
 #[derive(Debug, Default)]
 pub(super) struct Events {
     queue: Vec<Event>,
+    pub mirrored: bool,
+    pub image_file: bool,
     /// Payload bytes in `queue`.
     bytes: usize,
 }
 
 impl Events {
     pub fn push(&mut self, event: Event) {
+        if !self.mirrored {
+            self.deliver(event);
+        }
+    }
+
+    pub fn deliver(&mut self, event: Event) {
         self.bytes += event.payload();
         self.queue.push(event);
         while self.queue.len() > MAX_EVENTS || self.bytes > MAX_EVENT_BYTES {
@@ -183,6 +191,23 @@ impl Events {
             }
         }
         oldest
+    }
+}
+
+impl super::Terminal {
+    /// Marks this terminal as a display mirror. Only the owner may open program-
+    /// supplied image files or generate host events when processing PTY output.
+    pub fn set_mirror(&mut self) {
+        self.events.mirrored = true;
+    }
+
+    /// Enqueues a host event received from the trusted owner of this display.
+    pub fn deliver_view_event(&mut self, event: Event) {
+        self.events.deliver(event);
+    }
+
+    pub(crate) fn took_image_file(&mut self) -> bool {
+        std::mem::take(&mut self.events.image_file)
     }
 }
 

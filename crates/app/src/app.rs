@@ -2,7 +2,6 @@
 //! terminal in each; startup, the poll that brings the panes on screen up to date with their
 //! terminals on each wake, window focus, the input method, paste and copy.
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use rune::{
@@ -10,8 +9,7 @@ use rune::{
 };
 use termy_engine::config::{TabBar, Theme, Watch};
 use termy_engine::{
-    Config, InputModes, Point, Selection, SelectionMode, Session, SessionOptions, encode_focus,
-    encode_paste,
+    Config, InputModes, Point, Selection, SelectionMode, encode_focus, encode_paste,
 };
 
 use crate::backend::Backend;
@@ -78,7 +76,8 @@ pub struct Term {
     pub area: Rect,
     /// Where the panes' area starts down the window: below the band.
     pub area_top: f32,
-    local_only: bool,
+    pub client: Option<termy_server::Client>,
+    launch: Option<termy_server::Launch>,
     /// Device pixels a point at the last layout.
     pub scale: f32,
     /// The window is closing: nothing more to do.
@@ -87,8 +86,6 @@ pub struct Term {
     /// pane under the pointer).
     target: Option<PaneId>,
     pub(crate) next_id: PaneId,
-    /// Wakes the window when a shell writes; new panes' sessions take a copy.
-    waker: Option<Waker>,
     /// The window title last set.
     pub title: String,
     /// The native window, for the bell's attention request; none headless.
@@ -122,12 +119,7 @@ static SYMBOLS: &[&[u8]] = &[include_bytes!("../assets/SymbolsNerdFontMono-Regul
 /// A window of `[window] width` x `height` running a shell (or `command`) in `cwd` (the home
 /// directory when none), showing `notice` (a problem with the config file, or its migration)
 /// for a while.
-pub fn app(
-    config: Config,
-    cwd: Option<PathBuf>,
-    command: Vec<String>,
-    notice: Option<Notice>,
-) -> App<Term> {
+pub fn app(config: Config, launch: termy_server::Launch, notice: Option<Notice>) -> App<Term> {
     let scale = rune::displays().first().map_or(1.0, |d| d.scale as f32);
     let metrics = Metrics::measure(&config, scale);
     let os = std::env::consts::OS;
@@ -148,8 +140,7 @@ pub fn app(
     };
     let app = hooks(App::new(spec).init(move || {
         let mut term = Term::new(config, &metrics);
-        term.tab_mut().panes[0].cwd = cwd;
-        term.tab_mut().panes[0].command = command;
+        term.launch = Some(launch);
         term.notice = notice;
         term.trace = traced;
         term
@@ -233,12 +224,12 @@ impl Term {
             tab_offset: rune::Live::new([0.0, 0.0]),
             area: [0.0; 4],
             area_top: 0.0,
-            local_only: false,
+            client: None,
+            launch: None,
             scale: metrics.scale,
             closed: false,
             target: None,
             next_id: 2,
-            waker: None,
             title: String::new(),
             window: None,
             out: Vec::new(),
@@ -280,64 +271,15 @@ impl Term {
 
     /// Shows `bytes` in the current pane's terminal with no shell (a scene, or a message).
     pub fn show(&mut self, bytes: &[u8]) {
-        self.local_only = true;
-        self.show_local(bytes);
-    }
-
-    fn show_local(&mut self, bytes: &[u8]) {
         let size = self.pane().size;
         self.pane_mut().backend = Backend::local(&self.config, size.0, size.1, bytes);
         self.apply_theme();
         self.refresh(View::Keep, true);
     }
 
-    /// Starts pane `id`'s shell; in a window without shells (headless, a scene, a test), an
-    /// empty terminal the app feeds.
+    /// An empty local terminal for a scene or a headless test.
     pub fn start(&mut self, id: PaneId) {
-        let shells = !rune::is_headless() && !self.local_only;
-        self.on_pane(id, |s| match s.waker.clone() {
-            Some(waker) if shells => s.spawn(waker),
-            _ => s.show_local(b""),
-        });
-    }
-
-    fn spawn(&mut self, waker: Waker) {
-        let pane = self.pane();
-        let (cols, rows) = pane.size;
-        let mut opts = match pane.command.split_first() {
-            Some((program, args)) => {
-                let mut config = self.config.clone();
-                config.shell.program = Some(program.clone());
-                config.shell.args = args.to_vec();
-                config.shell.integration = false;
-                SessionOptions::from_config(&config, cols, rows)
-            }
-            None => SessionOptions::from_config(&self.config, cols, rows),
-        };
-        opts.pty.cwd = pane.cwd.clone();
-        opts.terminal.palette = self.theme().terminal_palette();
-        match Session::spawn(opts, move || waker()) {
-            Ok(session) => {
-                let scheme = self.color_scheme();
-                let font = &self.config.font;
-                let family = pane.family.as_deref().unwrap_or(&font.family);
-                let size = font.size + pane.zoom;
-                session.with_terminal(|t| {
-                    t.set_color_scheme(scheme);
-                    t.set_font(family, size);
-                });
-                let scale = self.scale;
-                let pane = self.pane_mut();
-                pane.backend = Backend::Live(session);
-                let metrics = pane.metrics;
-                pane.send_size(&metrics, scale, true);
-            }
-            Err(err) => {
-                eprintln!("termy: could not start the shell: {err}");
-                let msg = format!("\x1b[31mtermy: could not start the shell: {err}\x1b[0m\r\n");
-                self.show_local(msg.as_bytes());
-            }
-        }
+        self.on_pane(id, |s| s.show(b""));
     }
 
     /// Brings the input pane's screen up to date with its terminal, moving the view first.
@@ -443,6 +385,9 @@ impl Term {
 
     /// `[window] tab_bar`, or what `toggle_tab_bar_visibility` set over it.
     pub fn tab_bar(&self) -> TabBar {
+        if self.client.is_some() {
+            return TabBar::Never;
+        }
         if self.tab().rename.is_some() {
             return TabBar::Always;
         }
@@ -571,12 +516,17 @@ impl Term {
 }
 
 fn setup(s: &mut Term, waker: Waker) {
-    s.waker = Some(waker);
     let id = s.tab().focus;
-    if !matches!(s.pane().backend, Backend::Pending) {
+    if !matches!(s.pane().backend, Backend::Pending(_)) {
         return;
     }
-    s.start(id);
+    if let Some(launch) = s.launch.take()
+        && !rune::is_headless()
+    {
+        s.connect(launch, waker);
+    } else {
+        s.start(id);
+    }
 }
 
 fn poll(s: &mut Term, now: f64, tx: &mut Tx) -> bool {
@@ -584,7 +534,11 @@ fn poll(s: &mut Term, now: f64, tx: &mut Tx) -> bool {
     if let Some(trace) = &s.trace {
         trace.borrow_mut().poll();
     }
-    let reaped = s.reap(tx);
+    let reaped = if s.client.is_some() {
+        s.poll_server(tx)
+    } else {
+        s.reap(tx)
+    };
     if s.closed {
         if let Some(trace) = &s.trace {
             trace.borrow_mut().write();
@@ -651,6 +605,9 @@ pub fn on_paste(s: &mut Term, text: &str, tx: &mut Tx) {
 pub fn on_focus(s: &mut Term, focused: bool, tx: &mut Tx) {
     tx.instant();
     s.focused = focused;
+    if let Some(client) = &s.client {
+        client.set_focused(focused);
+    }
     if focused {
         s.tab_mut().attention = false;
     }

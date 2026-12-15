@@ -1,0 +1,114 @@
+# Controlling Termy from a shell or agent
+
+`termy` opens the terminal. `termy ctl` controls the same sessions without opening a window or requiring a display. Both are the same executable; there is no service to install. From a checkout use `target/debug/termy` after `cargo build -p termy`. In the macOS bundle the executable is `/Applications/Termy.app/Contents/MacOS/termy`; on Windows use `termy.exe`.
+
+## Start and reconnect
+
+A normal launch starts or reuses the local server. It attaches to the selected session if detached, otherwise creates one. Every session starts with one tab, and every tab with one pane running the configured shell. Closing a window or quitting the desktop leaves the PTYs, programs, scrollback, layout and selected panes running. Reopen `termy` to see them again. This is not disk persistence: a server exit or reboot ends the sessions.
+
+The existing `termy DIR`, `termy --working-directory DIR`, `termy -e PROGRAM ARG...` and `termy --new-tab` launches still work. A directory or program requests a fresh terminal, not a different command in the shell you left running. A second ordinary launch opens another window. Use `./ctl` if you mean a relative directory named `ctl`.
+
+To start a session before opening the desktop, or to run a job with no GUI:
+
+```sh
+session=$(termy ctl session new build --cwd .)
+job=$(termy ctl run -s "$session" --no-focus --wait -- sh -c 'printf "done: %s\n" "$PWD"')
+termy ctl capture -p "$job" --history 100
+termy ctl pane close "$job"
+```
+
+## Targets and focus
+
+`termy ctl ls` shows the whole tree. `*` marks the selected session, tab or pane within its parent. Capture the ID returned by a creation command rather than assuming a number. IDs are stable across renames, layout changes, switches and reattachment, but only for the lifetime of this server. Names are labels, not selectors.
+
+| Selector | Meaning |
+| --- | --- |
+| `-s s1`, `--session s1` | Session, its selected tab and that tab's focused pane |
+| `-t t2`, `--tab t2` | Tab and its focused pane, even if not shown |
+| `-p p3`, `--pane p3` | Exactly that pane, even if in another tab or a detached session |
+| `--current` | Ignore the caller's pane and use the server's current selection |
+
+Use at most one ID selector. Each child gets `TERMY_SESSION`, `TERMY_TAB` and `TERMY_PANE`. With no explicit ID, a command run inside Termy targets its **calling pane**. From another terminal it targets the current selection. `termy ctl whoami` prints all three IDs. `whoami --current` can differ after a switch.
+
+Creating a session, tab or split normally selects it. `--no-focus` leaves the selection alone (the first session is always selected). Switching a session changes which panes the window displays; if the target is in another window, the windows exchange sessions. A detached server remembers the selected session for the next normal launch. Sending input, waiting and capturing by ID never take focus.
+
+When you start `run` **inside** Termy, the job gets focus while it runs. If it is still selected when it exits, focus returns to your calling pane so you can issue the next command. Its output remains available by ID. `--no-focus` keeps the job in the background throughout.
+
+```sh
+right=$(termy ctl split right --percent 45)
+lower=$(termy ctl split -p "$right" below --percent 35)
+termy ctl resize -p "$lower" 40 --axis vertical
+termy ctl focus "$right"
+termy ctl send -p "$lower" --enter 'printf "ready:%s\n" "$TERMY_PANE"'
+termy ctl wait -p "$lower" "ready:$lower" --timeout-ms 3000
+termy ctl capture -p "$lower"
+```
+
+The window shows all panes of the selected tab at once. Its keyboard goes to the focused pane. Pointer selection, scrolling, copying, pasting and terminal mouse reporting still work. There is no management UI: no tab bar, focus-on-click, draggable splitters or tab/pane shortcuts. `tab_bar` and layout keybindings do not override this.
+
+## Commands
+
+Run `termy ctl --help` for a compact reference. The following are the arguments after `termy ctl`.
+
+| Command | Effect |
+| --- | --- |
+| `status` | `running` or `stopped`. JSON includes server PID and engine checkpoint version. |
+| `start` | Start a server without a window or shell, or reuse the running one. |
+| `ls`, `whoami` | Inspect the full tree or identify the target. |
+| `session list`, `tab list`, `pane list` | List sessions, tabs of the target session or panes of the target tab. |
+| `session new [NAME]`, `tab new [NAME]` | Start a session or insert a tab after the target tab. Prints the new session or tab ID. |
+| `session rename [ID] NAME`, `tab rename [ID] NAME` | Change a label. Quote names with spaces; no control characters, 1–256 UTF-8 bytes. |
+| `session switch ID\|next\|prev`, `tab switch ID\|next\|prev` | Select by stable ID or step in list order, wrapping at either end. |
+| `split [right\|below\|left\|above] [--percent N]` | Split the target pane. Prints the new pane ID. Defaults to right, 50% for the new pane. |
+| `focus ID\|next\|prev\|left\|right\|up\|down` | Select a pane, cycle in layout order, or move to a neighbour. |
+| `resize PERCENT [--axis horizontal\|vertical]` | Set the target's side of its nearest matching split to 1–99%. Horizontal changes width, vertical changes height. |
+| `run [--split SIDE] [--wait] -- PROGRAM [ARG ...]` | Run a program directly in a new tab or split. Prints its **pane** ID and retains output even after exit. `--wait` waits for exit and returns the child's exit status. |
+| `send [--enter] TEXT`, `send [--enter] --stdin` | Write literal UTF-8 text or raw stdin bytes to a PTY, optionally followed by Enter. No interpolation, quoting, shell or paste wrapper is added. |
+| `key KEY ...` | Send a sequence of keypresses with the target's terminal modes. Examples: `ctrl+c`, `alt+left`, `shift+tab`, `enter`, `esc`, `space`, `up`, `home`, `pageup`, `backspace`, `delete`, `F4`. |
+| `capture [--history N]` | Read the current screen as text, optionally including up to 100,000 preceding rows. Joins soft wraps and omits trailing blank lines. This is not a raw escape log. |
+| `wait TEXT [--timeout-ms N]` | Wait for a case-sensitive literal on the screen or in newly produced output. Default 5,000 ms, range 1–3,600,000. A closed target stops the wait; it never moves to another pane. |
+| `pane close [ID]`, `tab close [ID]`, `session close [ID]` | **Terminate** the target and all its children, without a prompt. |
+| `shutdown` | **Terminate every session** and stop this server. Not needed to close a window. |
+
+Only `start`, `session new` and the desktop start a missing server. `session new` starts in the invoking directory. Tabs and splits inherit the target's last reported directory (OSC 7), falling back to its starting directory. Use `--cwd DIR` with `new`, `split` or `run` for an explicit directory; relative paths resolve at the caller.
+
+Programs inherit the server's environment plus the shell configuration and Termy IDs. For explicit commands the launcher also supplies its `PATH`, unless overridden by the shell configuration. Other changes in the calling shell are not forwarded. Pass overrides explicitly, e.g. `termy ctl run -- env MODE=test make`.
+
+`new` and `split` also take `-- PROGRAM ARG...` in place of the interactive shell. Their panes disappear on exit, unlike `run`. An empty tab and then an empty session disappear with the last pane. The last shell exiting closes its window. Closing a session explicitly can show another detached session in its place. Close a retained `run` pane when finished inspecting it.
+
+For literal flags use `send -- -h` or `wait -- --done`. For command lines requiring shell syntax, pass the shell explicitly after `--` or send text to an existing shell. A PTY can echo input before a command has run; use `run --wait` for a completion status, or wait for an output marker not present literally in the input, as above. Screen and history are bounded: output overwritten by a full-screen program or evicted from scrollback is not a durable log.
+
+## Machine-readable results
+
+Add `--json` before the `--` separator. A successful request prints one object to stdout. Example `split --json`:
+
+```json
+{"schema_version":1,"ok":true,"result":{"id":"p4","session":"s1","tab":"t2","pane":"p4"}}
+```
+
+`ls --json` returns a `result` array of sessions (`id`, `name`, `active`, `attached`, selected `tab`, `tabs`). Each tab gives its selected `pane`, the `panes` array and `layout`: a pane ID or `{axis, ratio, children}` where `ratio` is the first child's share. Pane entries include IDs, focus, PID, grid size, title, directory, `exited` and `exit_code`. `capture --json` returns `pane`, `cols`, `rows`, zero-based `cursor`, `alternate_screen` and `text`.
+
+Failures print a diagnostic to stderr, also one object with `--json`:
+
+```json
+{"schema_version":1,"ok":false,"error":{"code":"not_found","message":"no such pane: p42"}}
+```
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Success, including `status` with no server |
+| 1 | Other error, e.g. spawn failure, limit or input queue full |
+| 2 | Invalid arguments |
+| 3 | Server unavailable, incompatible protocol or unsafe endpoint |
+| 4 | Target not found, closed or no neighbour |
+| 5 | `wait` timed out |
+| 6 | Input to an exited pane or exit before a match |
+
+`run --wait` distinguishes a successful control request from the program result: even a nonzero program exit returns `ok: true` and `result.exit_code` on stdout. Unix signals map to `128 + signal`; exit codes outside 0–255 are returned as 1 with the original code in JSON. Cancelling the waiting CLI does not terminate the program.
+
+## Local scope and limits
+
+- Treat the local endpoint like access to your shell. Processes running as your user can control sessions and read their screens. There is no TCP listener or remote access.
+- Unix uses `$XDG_RUNTIME_DIR/termy` or `/tmp/termy-<uid>`, with directory permissions `0700` and socket permissions `0600`. Windows uses a local, per-user named pipe. To isolate a test server, set `TERMY_RUNTIME_DIR` for **both** the app and CLI. On Unix use a short absolute path in a trusted directory (`export TERMY_RUNTIME_DIR=$(mktemp -d)`); on Windows this value isolates the pipe name. Shut down that server before removing the directory.
+- The host allows 256 panes, at most 64 per tab. CLI input is limited to 1 MiB per request, replies to 32 MiB. Large pastes or input to a program that is not reading can fill the 16 MiB input backlog. Request less history or send smaller chunks rather than assuming a partial write.
+- Use the same executable for the server and desktop. A newer desktop can attach to an older server when its engine can read the host's checkpoints. An incompatible reader fails before changing the session; it does not kill or replace the server. The server still runs its original engine. To upgrade it, finish important work before `termy ctl shutdown`, then reopen Termy.

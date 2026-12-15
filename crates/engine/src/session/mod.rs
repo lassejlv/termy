@@ -122,10 +122,30 @@ struct Shared {
     /// [`Session::set_output_tap`]; `tapped` says whether one is set without locking it.
     tap: Mutex<Option<OutputTap>>,
     tapped: AtomicBool,
+    observer: Option<Observer>,
 }
 
 /// Sees the program's raw output, see [`Session::set_output_tap`].
 pub type OutputTap = Box<dyn FnMut(&[u8]) + Send>;
+
+/// A change ordered with respect to [`Session::with_terminal`] checkpoints.
+#[derive(Clone, Copy, Debug)]
+pub enum Update<'a> {
+    Output(&'a [u8]),
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
+    /// A held update timed out without further PTY bytes.
+    Flush,
+    /// The output burst ended and the owning terminal finished packing its history.
+    Compact,
+    /// A decoded or file-backed image, or the final program state. Resynchronize
+    /// from a checkpoint rather than repeating external IO on a display.
+    Checkpoint,
+}
+
+type Observer = Box<dyn Fn(Update<'_>) + Send + Sync>;
 
 /// Replies to the child's queries are dropped while this much input is already queued
 /// for it, so a program that floods queries without reading its input cannot grow the
@@ -141,9 +161,25 @@ impl Session {
     /// changed and the previous wake has been consumed, and once more when the child exits.
     /// The pty gets the terminal's size, clamped to `Terminal::MAX_SIZE`; `opts.pty.cols` and
     /// `rows` are overridden so the two always agree.
-    pub fn spawn(
+    pub fn spawn(opts: SessionOptions, wake: impl Fn() + Send + 'static) -> io::Result<Session> {
+        Self::start(opts, wake, None)
+    }
+
+    /// Starts a session with an ordered feed for a second view of its terminal. Unlike
+    /// [`Self::set_output_tap`], `observe` runs under the terminal lock, after each change.
+    /// Only append to a buffer here; never block on IO or call back into the session.
+    pub fn spawn_observed(
+        opts: SessionOptions,
+        wake: impl Fn() + Send + 'static,
+        observe: impl Fn(Update<'_>) + Send + Sync + 'static,
+    ) -> io::Result<Session> {
+        Self::start(opts, wake, Some(Box::new(observe)))
+    }
+
+    fn start(
         mut opts: SessionOptions,
         wake: impl Fn() + Send + 'static,
+        observer: Option<Observer>,
     ) -> io::Result<Session> {
         let terminal = Terminal::new(opts.terminal);
         (opts.pty.cols, opts.pty.rows) = (terminal.cols(), terminal.rows());
@@ -157,6 +193,7 @@ impl Session {
             compaction: Compaction::default(),
             tap: Mutex::new(None),
             tapped: AtomicBool::new(false),
+            observer,
         });
         let io = Io::start(&shared, &pty, Box::new(wake))?;
         Ok(Session {
@@ -208,7 +245,7 @@ impl Session {
             self.io.poke();
         }
         if let Some(reply) = reply {
-            self.write(&reply);
+            let _ = self.try_write(&reply);
         }
         result
     }
@@ -216,10 +253,26 @@ impl Session {
     /// Sends `bytes` to the child. Never blocks on the pty: whatever it does not accept now is
     /// queued and written by the IO thread as the child reads.
     pub fn write(&self, bytes: &[u8]) {
-        if bytes.is_empty() || self.shared.exit.get().is_some() {
-            return;
+        let _ = self.enqueue(bytes, usize::MAX);
+    }
+
+    /// Like [`Self::write`], rejecting all bytes if the child has exited or accepting them
+    /// could take the input backlog past 16 MiB.
+    pub fn try_write(&self, bytes: &[u8]) -> io::Result<()> {
+        self.enqueue(bytes, MAX_PENDING_REPLIES)
+    }
+
+    fn enqueue(&self, bytes: &[u8], limit: usize) -> io::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
         }
         let mut pending = lock(&self.shared.pending);
+        if self.shared.exit.get().is_some() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if bytes.len() > limit.saturating_sub(pending.len()) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         let written = if pending.is_empty() {
             self.io.write_now(&self.pty, bytes)
         } else {
@@ -230,6 +283,7 @@ impl Session {
             drop(pending);
             self.io.poke();
         }
+        Ok(())
     }
 
     /// Resizes the terminal grid, then the pty (`SIGWINCH` on Unix) to the grid's size,
@@ -239,6 +293,12 @@ impl Session {
         let (cols, rows, reply, poke) = {
             let mut terminal = lock(&self.shared.terminal);
             terminal.resize(cols, rows);
+            if let Some(observe) = &self.shared.observer {
+                observe(Update::Resize {
+                    cols: terminal.cols(),
+                    rows: terminal.rows(),
+                });
+            }
             let poke = self.compaction_due(&mut terminal);
             (
                 terminal.cols(),
@@ -253,7 +313,7 @@ impl Session {
         self.pty.resize(cols, rows, px_w, px_h)?;
         // An in-band size report (mode 2048) follows the resize the pty now has.
         if let Some(reply) = reply {
-            self.write(&reply);
+            let _ = self.try_write(&reply);
         }
         Ok(())
     }
@@ -309,12 +369,23 @@ fn feed(shared: &Shared, bytes: &[u8], wake: &dyn Fn()) -> bool {
         let mut rest = bytes;
         while !rest.is_empty() {
             let (taken, upload) = terminal.feed_part(rest, true);
+            let chunk = &rest[..taken];
             rest = &rest[taken..];
             if let Some(upload) = upload {
                 drop(terminal);
                 let decoded = upload.prepare();
                 terminal = lock(&shared.terminal);
                 terminal.commit_upload(decoded);
+                if let Some(observe) = &shared.observer {
+                    terminal.took_image_file();
+                    observe(Update::Checkpoint);
+                }
+            } else if let Some(observe) = &shared.observer {
+                if terminal.took_image_file() {
+                    observe(Update::Checkpoint);
+                } else if !chunk.is_empty() {
+                    observe(Update::Output(chunk));
+                }
             }
         }
         (terminal.take_output(), shared.compaction.fed(&terminal))
@@ -338,6 +409,13 @@ fn commit_sync(shared: &Shared, wake: &dyn Fn()) -> bool {
         let mut terminal = lock(&shared.terminal);
         if !terminal.commit_sync_if_due(std::time::Instant::now()) {
             return false;
+        }
+        if let Some(observe) = &shared.observer {
+            observe(if terminal.took_image_file() {
+                Update::Checkpoint
+            } else {
+                Update::Flush
+            });
         }
         terminal.take_output()
     };
@@ -372,7 +450,13 @@ fn io_timeout(shared: &Shared) -> Option<std::time::Duration> {
 /// and wakes one last time.
 fn finish(shared: &Shared, status: ExitStatus, wake: &dyn Fn()) {
     while lock(&shared.terminal).compact(Compaction::BATCH) {}
-    lock(&shared.terminal).program_exited();
+    {
+        let mut terminal = lock(&shared.terminal);
+        terminal.program_exited();
+        if let Some(observe) = &shared.observer {
+            observe(Update::Checkpoint);
+        }
+    }
     let _ = shared.exit.set(status);
     lock(&shared.pending).clear();
     shared.woken.store(true, Ordering::Release);
@@ -420,19 +504,22 @@ impl Compaction {
 }
 
 /// A [`Compaction::QUIET`] wait passed without output: packs a batch if the one before did too.
-fn quiet(shared: &Shared) {
+fn quiet(shared: &Shared, wake: &dyn Fn()) {
     let mut terminal = lock(&shared.terminal);
     let state = &shared.compaction.0;
-    if state.load(Ordering::Relaxed) == Compaction::BUSY {
-        state.store(Compaction::STILL, Ordering::Relaxed);
-    } else {
-        let more = terminal.compact(Compaction::BATCH);
-        let next = if more {
-            Compaction::STILL
-        } else {
-            Compaction::NONE
-        };
-        state.store(next, Ordering::Relaxed);
+    match state.load(Ordering::Relaxed) {
+        Compaction::BUSY => state.store(Compaction::STILL, Ordering::Relaxed),
+        Compaction::STILL if !terminal.compact(Compaction::BATCH) => {
+            state.store(Compaction::NONE, Ordering::Relaxed);
+            if let Some(observe) = &shared.observer {
+                observe(Update::Compact);
+                drop(terminal);
+                if !shared.woken.swap(true, Ordering::AcqRel) {
+                    wake();
+                }
+            }
+        }
+        _ => {}
     }
 }
 

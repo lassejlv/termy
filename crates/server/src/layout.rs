@@ -87,7 +87,8 @@ impl Node {
                     Axis::Column => (h, y),
                 };
                 let room = (len - DIVIDER).max(0.0);
-                let first = (room * ratio).round().clamp(0.0, room);
+                let min = (room / 2.).min(1.);
+                let first = (room * ratio).round().clamp(min, room - min);
                 let second = room - first;
                 let (a, line, b) = match axis {
                     Axis::Row => (
@@ -116,17 +117,59 @@ impl Node {
     /// Puts `new` beside `at` along `axis` (after it), halving `at`'s place. Whether `at`
     /// was found.
     pub fn split(&mut self, at: PaneId, new: PaneId, axis: Axis) -> bool {
+        self.divide(at, new, axis, 0.5, false)
+    }
+
+    pub(crate) fn divide(
+        &mut self,
+        at: PaneId,
+        new: PaneId,
+        axis: Axis,
+        share: f32,
+        before: bool,
+    ) -> bool {
         match self {
             Node::Pane(id) if *id == at => {
+                let (a, b) = if before { (new, at) } else { (at, new) };
                 *self = Node::Split {
                     axis,
-                    ratio: 0.5,
-                    children: Box::new([Node::Pane(at), Node::Pane(new)]),
+                    ratio: if before { share } else { 1.0 - share },
+                    children: Box::new([Node::Pane(a), Node::Pane(b)]),
                 };
                 true
             }
             Node::Pane(_) => false,
-            Node::Split { children, .. } => children.iter_mut().any(|c| c.split(at, new, axis)),
+            Node::Split { children, .. } => children
+                .iter_mut()
+                .any(|c| c.divide(at, new, axis, share, before)),
+        }
+    }
+
+    /// Gives the branch containing `id` a share of its nearest matching split.
+    pub(crate) fn set_share(
+        &mut self,
+        id: PaneId,
+        along: Option<Axis>,
+        share: f32,
+    ) -> Option<bool> {
+        match self {
+            Self::Pane(pane) => (*pane == id).then_some(false),
+            Self::Split {
+                axis,
+                ratio,
+                children,
+            } => {
+                for (i, child) in children.iter_mut().enumerate() {
+                    if let Some(done) = child.set_share(id, along, share) {
+                        if done || along.is_some_and(|a| a != *axis) {
+                            return Some(done);
+                        }
+                        *ratio = if i == 0 { share } else { 1.0 - share };
+                        return Some(true);
+                    }
+                }
+                None
+            }
         }
     }
 
