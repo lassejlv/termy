@@ -4,9 +4,15 @@ use std::sync::atomic::AtomicBool;
 
 use crate::command::{INPUT_LIMIT, Kind, Op, Request};
 use crate::host;
-use crate::local::{self, Stream};
+use crate::local::{self, Mode, Stream};
 use crate::output::{Failure, Output, Reply, Result};
 use crate::wire::{self, Reader};
+
+const SERVER_HELP: &str = "\
+Usage: termy server start
+
+Start a local server without opening a window or shell. A new server stays
+running when idle. An existing server keeps its current settings and lifetime.";
 
 const HELP: &str = "\
 Usage: termy ctl COMMAND [OPTIONS] [--json]
@@ -33,8 +39,10 @@ Use one target: --session/-s s1, --tab/-t t2 or --pane/-p p3. Inside Termy the
 calling pane is the default; --current uses the active window instead. New, split
 and run accept --cwd DIR and --no-focus. Use -- before commands or literal flags.
 Creation prints an ID; run prints a pane ID. --json also gives the parent IDs.
-Only start, session new and opening a window start a missing server. Closing a
-window detaches; shutdown ends every session. TERMY_RUNTIME_DIR isolates a server.
+Only start, session new and opening a window start a missing server. Automatic
+hosts stop after 10 seconds without sessions or clients. Start keeps a new host
+running. Closing a window detaches; shutdown ends every session.
+TERMY_RUNTIME_DIR isolates a server.
 Exit: 1 failure, 2 usage, 3 unavailable, 4 not found, 5 timeout, 6 pane exited.
 run --wait returns the program's exit status.";
 
@@ -42,9 +50,15 @@ run --wait returns the program's exit status.";
 /// Other invocations, including Rune's headless tooling, belong to the app.
 pub fn dispatch() -> Option<u8> {
     let mut args = std::env::args_os().skip(1);
-    match args.next()?.to_str()? {
-        local::SERVER_ARG if args.len() == 0 => {
-            return Some(match host::serve() {
+    let command = args.next()?;
+    match command.to_str()? {
+        local::SERVER_ARG => {
+            let mode = match args.next() {
+                None => Mode::Automatic,
+                Some(arg) if arg == local::PERSISTENT_ARG && args.len() == 0 => Mode::Persistent,
+                _ => return Some(2),
+            };
+            return Some(match host::serve(mode) {
                 Ok(()) => 0,
                 Err(e) if e.kind() == io::ErrorKind::AddrInUse => 0,
                 Err(e) => {
@@ -53,7 +67,7 @@ pub fn dispatch() -> Option<u8> {
                 }
             });
         }
-        "ctl" | "--ctl" => {}
+        "ctl" | "--ctl" | "server" => {}
         _ => return None,
     }
     let Ok(args) = args
@@ -68,8 +82,17 @@ pub fn dispatch() -> Option<u8> {
         || args[0] == "help"
         || flags.clone().any(|s| matches!(s.as_str(), "-h" | "--help"))
     {
-        println!("{HELP}");
+        let help = if command == "server" {
+            SERVER_HELP
+        } else {
+            HELP
+        };
+        println!("{help}");
         return Some(0);
+    }
+    if command == "server" && args != ["start"] {
+        eprintln!("{SERVER_HELP}");
+        return Some(2);
     }
     let json = flags.any(|s| s == "--json");
     let reply = request(&args).unwrap_or_else(|e| Reply::render(Err(e), json));
@@ -123,7 +146,11 @@ pub(crate) fn request_from(args: &[String], source: Option<u32>) -> Result<Reply
     if args.len() > 4096 || buf.len() > wire::REQUEST_LIMIT {
         return Err(Failure::invalid("request exceeds 4096 arguments or 2 MiB"));
     }
-    let start = matches!(req.op, Op::Start | Op::Create(Kind::Session, _));
+    let start = match req.op {
+        Op::Start => Some(Mode::Persistent),
+        Op::Create(Kind::Session, _) => Some(Mode::Automatic),
+        _ => None,
+    };
     let mut socket = match local::connect(start) {
         Ok(s) => s,
         Err(e) if matches!(req.op, Op::Status) && local::absent(&e) => {

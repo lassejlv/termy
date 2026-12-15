@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::mpsc::{Sender, SyncSender};
+use std::time::{Duration, Instant};
 
 use termy_engine::config::Side;
 use termy_engine::{ColorScheme, Config};
@@ -9,11 +10,13 @@ use termy_engine::{ColorScheme, Config};
 use crate::command::{Kind, Open, Step, Target};
 use crate::host::Signal;
 use crate::layout::{self, Axis, Node, PaneId};
+use crate::local::Mode;
 use crate::output::{Failure, Result};
 use crate::pane::Pane;
 
 const MAX_PANES: usize = 256;
 const MAX_PER_TAB: usize = 64;
+const IDLE_GRACE: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug)]
 pub struct Tab {
@@ -80,18 +83,43 @@ pub struct World {
     appearance: Option<(bool, ColorScheme)>,
     next: u32,
     wake: Sender<Signal>,
+    mode: Mode,
+    clients: usize,
+    pub idle_deadline: Option<Instant>,
 }
 
 impl World {
-    pub fn new(wake: Sender<Signal>) -> Self {
+    pub fn new(wake: Sender<Signal>, mode: Mode, config: Config) -> Self {
         Self {
             sessions: Vec::new(),
             panes: BTreeMap::new(),
             active: 0,
             next: 1,
             wake,
-            config: Config::load().0,
+            config,
             appearance: None,
+            mode,
+            clients: 0,
+            idle_deadline: (mode == Mode::Automatic).then(|| Instant::now() + IDLE_GRACE),
+        }
+    }
+
+    pub fn connected(&mut self) {
+        self.clients += 1;
+        if self.idle_deadline.take().is_some() {
+            let _ = self.wake.send(Signal::IdleChanged);
+        }
+    }
+
+    pub fn disconnected(&mut self, now: Instant) {
+        self.clients -= 1;
+        self.arm_if_idle(now);
+    }
+
+    fn arm_if_idle(&mut self, now: Instant) {
+        if self.mode == Mode::Automatic && self.clients == 0 && self.sessions.is_empty() {
+            self.idle_deadline = Some(now + IDLE_GRACE);
+            let _ = self.wake.send(Signal::IdleChanged);
         }
     }
 
@@ -524,6 +552,67 @@ impl World {
                     .or_else(|| self.sessions.last())
                     .map_or(0, |s| s.id);
             }
+            self.arm_if_idle(Instant::now());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn an_automatic_host_waits_for_ten_continuously_empty_seconds() {
+        let (wake, signals) = mpsc::channel();
+        let grace = Duration::from_secs(10);
+        let start = Instant::now();
+        let mut world = World::new(wake, Mode::Automatic, Config::default());
+        let first = world.idle_deadline.unwrap();
+        assert!((start + grace..=Instant::now() + grace).contains(&first));
+
+        world.connected();
+        assert!(matches!(signals.try_recv(), Ok(Signal::IdleChanged)));
+        world.connected();
+        world.disconnected(first);
+        assert_eq!(world.idle_deadline, None);
+
+        world.disconnected(first);
+        assert!(matches!(signals.try_recv(), Ok(Signal::IdleChanged)));
+        assert_eq!(world.idle_deadline, Some(first + grace));
+        world.connected();
+        assert_eq!(world.idle_deadline, None);
+        let later = first + Duration::from_secs(9);
+        world.disconnected(later);
+        assert_eq!(world.idle_deadline, Some(later + grace));
+    }
+
+    #[test]
+    fn explicit_start_never_arms_an_idle_deadline() {
+        let (wake, _) = mpsc::channel();
+        let mut world = World::new(wake, Mode::Persistent, Config::default());
+        assert_eq!(world.idle_deadline, None);
+        world.connected();
+        world.disconnected(Instant::now());
+        assert_eq!(world.idle_deadline, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_last_detached_session_keeps_the_host_alive_without_clients() {
+        use crate::command::Open;
+
+        let (wake, _signals) = mpsc::channel();
+        let mut world = World::new(wake, Mode::Automatic, Config::default());
+        world.connected();
+        let open = Open {
+            command: vec!["/bin/cat".into()],
+            ..Open::default()
+        };
+        let at = world.create(Kind::Session, None, open).unwrap();
+        world.disconnected(Instant::now());
+        assert_eq!(world.idle_deadline, None);
+        world.close(Kind::Session, at);
+        assert!(world.idle_deadline.is_some());
     }
 }

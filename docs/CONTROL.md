@@ -20,7 +20,11 @@ Run `termy ctl ls` to check the connection. If you don’t see the window’s se
 
 A normal launch starts or reuses the local server. It attaches to the selected session if detached, otherwise creates one. Every session starts with one tab, and every tab with one pane running the configured shell. Closing a window or quitting the desktop leaves the PTYs, programs, scrollback, layout and selected panes running. Reopen `termy` to see them again. This is not disk persistence: a server exit or reboot ends the sessions.
 
-The existing `termy DIR`, `termy --working-directory DIR`, `termy -e PROGRAM ARG...` and `termy --new-tab` launches still work. A directory or program requests a fresh terminal, not a different command in the shell you left running. A second ordinary launch opens another window. Use `./ctl` if you mean a relative directory named `ctl`.
+An automatically started server stops after 10 seconds with **no sessions and no connected clients**. A detached session still counts. Connecting cancels the countdown; the next time the server is empty it gets another 10 seconds. Even `termy ctl status` connects to a running server, so polling it can keep the server alive.
+
+Run `termy server start` (or `termy ctl start`) to start a server without a window or shell. A server started this way stays running when empty. If a server is already running, either command reuses it without changing its settings or idle behavior.
+
+The existing `termy DIR`, `termy --working-directory DIR`, `termy -e PROGRAM ARG...` and `termy --new-tab` launches still work. A directory or program requests a fresh terminal, not a different command in the shell you left running. A second ordinary launch opens another window. Use `./ctl` or `./server` for relative directories with those names.
 
 To start a session before opening the desktop, or to run a job with no GUI:
 
@@ -77,7 +81,7 @@ Run `termy ctl --help` for a compact reference. The following are the arguments 
 | Command | Effect |
 | --- | --- |
 | `status` | `running` or `stopped`. JSON includes server PID and engine checkpoint version. |
-| `start` | Start a server without a window or shell, or reuse the running one. |
+| `start` | Like `termy server start`: keep a new server running when idle, or reuse the current one unchanged. |
 | `ls`, `whoami` | Inspect the full tree or identify the target. |
 | `session list`, `tab list`, `pane list` | List sessions, tabs of the target session or panes of the target tab. |
 | `session new [NAME]`, `tab new [NAME]` | Start a session or insert a tab after the target tab. Prints the new session or tab ID. |
@@ -94,7 +98,7 @@ Run `termy ctl --help` for a compact reference. The following are the arguments 
 | `pane close [ID]`, `tab close [ID]`, `session close [ID]` | **Terminate** the target and all its children, without a prompt. |
 | `shutdown` | **Terminate every session** and stop this server. Not needed to close a window. |
 
-Only `start`, `session new` and the desktop start a missing server. `session new` starts in the invoking directory. Tabs and splits inherit the target's last reported directory (OSC 7), falling back to its starting directory. Use `--cwd DIR` with `new`, `split` or `run` for an explicit directory; relative paths resolve at the caller.
+Of the `ctl` commands, only `start` and `session new` (also `new`) start a missing server. `session new` starts in the invoking directory. Tabs and splits inherit the target's last reported directory (OSC 7), falling back to its starting directory. Use `--cwd DIR` with `new`, `split` or `run` for an explicit directory; relative paths resolve at the caller.
 
 Programs inherit the server's environment plus the shell configuration and Termy IDs. For explicit commands the launcher also supplies its `PATH`, unless overridden by the shell configuration. Other changes in the calling shell are not forwarded. Pass overrides explicitly, e.g. `termy ctl run -- env MODE=test make`.
 

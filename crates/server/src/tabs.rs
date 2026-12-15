@@ -40,7 +40,7 @@ pub(crate) struct Controls {
 
 impl Launch {
     pub fn forward_tab(&self) -> io::Result<bool> {
-        let mut socket = match local::connect(false) {
+        let mut socket = match local::connect(None) {
             Ok(socket) => socket,
             Err(e) if local::absent(&e) => return Ok(false),
             Err(e) => return Err(e),

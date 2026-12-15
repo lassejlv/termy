@@ -19,7 +19,14 @@ use windows as platform;
 pub use platform::{Listener, Stream};
 
 pub const SERVER_ARG: &str = "--termy-server";
+pub const PERSISTENT_ARG: &str = "--persistent";
 pub const TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mode {
+    Automatic,
+    Persistent,
+}
 
 pub fn absent(err: &io::Error) -> bool {
     matches!(
@@ -43,28 +50,67 @@ pub fn resource_limit(err: &io::Error) -> bool {
         .is_some_and(|code| LIMITS.contains(&code))
 }
 
-pub fn connect(start: bool) -> io::Result<Stream> {
-    let mut stream = match platform::connect() {
-        Err(e) if start && absent(&e) => launch()?,
-        other => other?,
+pub fn connect(start: Option<Mode>) -> io::Result<Stream> {
+    use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+
+    match open(start) {
+        Err(e)
+            if matches!(
+                e.kind(),
+                BrokenPipe | ConnectionAborted | ConnectionReset | UnexpectedEof
+            ) =>
+        {
+            open(start)
+        }
+        result => result,
+    }
+}
+
+fn open(start: Option<Mode>) -> io::Result<Stream> {
+    let mut stream = match (start, platform::connect()) {
+        (Some(mode), Err(e)) if absent(&e) => launch(mode)?,
+        (_, other) => other?,
     };
-    platform::timeout(&stream, Some(TIMEOUT))?;
-    stream.write_all(MAGIC)?;
-    check_version(&mut stream)?;
+    handshake(&mut stream)?;
     Ok(stream)
 }
 
-fn launch() -> io::Result<Stream> {
+struct Startup {
+    deadline: Instant,
+    delay: Duration,
+}
+
+impl Startup {
+    fn new() -> Self {
+        Self {
+            deadline: Instant::now() + Duration::from_secs(5),
+            delay: Duration::from_millis(2),
+        }
+    }
+
+    fn retry(&mut self) -> bool {
+        if Instant::now() >= self.deadline {
+            return false;
+        }
+        std::thread::sleep(self.delay);
+        self.delay = (self.delay * 2).min(Duration::from_millis(50));
+        true
+    }
+}
+
+fn launch(mode: Mode) -> io::Result<Stream> {
     let mut command = Command::new(std::env::current_exe()?);
     command
         .arg(SERVER_ARG)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if mode == Mode::Persistent {
+        command.arg(PERSISTENT_ARG);
+    }
     platform::detach(&mut command);
     let mut child = command.spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut delay = Duration::from_millis(2);
+    let mut startup = Startup::new();
     loop {
         match platform::connect() {
             Ok(stream) => {
@@ -76,9 +122,7 @@ fn launch() -> io::Result<Stream> {
                 return Ok(stream);
             }
             Err(e) if absent(&e) => {
-                if child.try_wait()?.is_some_and(|status| !status.success())
-                    || Instant::now() >= deadline
-                {
+                if child.try_wait()?.is_some_and(|status| !status.success()) || !startup.retry() {
                     return Err(io::Error::other(format!(
                         "could not start local server: {e}"
                     )));
@@ -86,18 +130,12 @@ fn launch() -> io::Result<Stream> {
             }
             Err(e) => return Err(e),
         }
-        std::thread::sleep(delay);
-        delay = (delay * 2).min(Duration::from_millis(50));
     }
 }
 
-pub fn accept(stream: &mut Stream) -> io::Result<()> {
+pub fn handshake(stream: &mut Stream) -> io::Result<()> {
     platform::timeout(stream, Some(TIMEOUT))?;
     stream.write_all(MAGIC)?;
-    check_version(stream)
-}
-
-fn check_version(stream: &mut Stream) -> io::Result<()> {
     let mut bytes = [0; MAGIC.len()];
     stream.read_exact(&mut bytes)?;
     if bytes != MAGIC {

@@ -595,7 +595,7 @@ Sizes (release, x86_64 Linux): `libtermy.so` 913 KB (717 KB stripped, 62 exporte
 
 ## `termy-server`
 
-The application ships as one executable. `termy_server::dispatch` handles `termy ctl` and the private host invocation before initializing Rune, notification services or the GPU. A window's `Client::attach` opens the local endpoint, starting the same executable detached if absent. A CLI invocation is one request and one response; a window uses a long-lived, bidirectional stream. Neither needs a network listener. See [the command and lifetime contract](docs/CONTROL.md).
+The application ships as one executable. `termy_server::dispatch` handles `termy ctl`, `termy server start` and the private host invocation before initializing Rune, notification services or the GPU. A window's `Client::attach` opens the local endpoint, starting the same executable detached if absent. A CLI invocation is one request and one response; a window uses a long-lived, bidirectional stream. Neither needs a network listener. See [the command and lifetime contract](docs/CONTROL.md).
 
 | Module | Owns |
 | --- | --- |
@@ -605,6 +605,8 @@ The application ships as one executable. `termy_server::dispatch` handles `termy
 | `pane` | One authoritative engine `Session` and its pending changes per pane |
 | `desktop`, `frame`, `effects` | Attachment, ordered display updates, host events and input sent by stable ID |
 | `tabs` | Window-scoped tab requests, close checks and forwarding `--new-tab` to the front window |
+
+**Host lifetime.** The desktop and `ctl session new` start automatic hosts. `server start` and `ctl start` start persistent hosts. The choice applies only to a new process. An automatic host waits up to 10 seconds on its signal channel only while both the session list and the client count are empty, including at startup. Otherwise it blocks without a timer. Admission before the handshake, disconnection, session removal and the final deadline check share the registry lock. If shutdown wins before the handshake, a client can reconnect before sending a request; requests are never replayed.
 
 **Ownership.** A server-issued ID names a session, tab or pane for the life of the host; positions are not handles. The registry mutex orders layout changes, ID resolution and child exits. A tab owns a binary split tree and the ID of its focused leaf. Only one window can size a session at a time. Switching to another window's session swaps their subscriptions. Closing a window drops the subscription, not the PTYs. The host reaps normal exits, retains completed `run` panes for inspection and waits for PTY cleanup on shutdown. No state is restored after the host exits.
 

@@ -123,12 +123,17 @@ impl Listener {
             .truncate(false)
             .mode(0o600)
             .open(lock_path)?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(io::ErrorKind::AddrInUse.into());
+        let mut startup = super::Startup::new();
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if !connect().is_err_and(|e| super::absent(&e)) || !startup.retry() {
+                        return Err(io::ErrorKind::AddrInUse.into());
+                    }
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
             }
-            Err(std::fs::TryLockError::Error(e)) => return Err(e),
         }
         let path = dir.join("server.sock");
         if existing_socket(&path)? {

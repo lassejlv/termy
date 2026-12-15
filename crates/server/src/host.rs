@@ -7,18 +7,19 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::Instant;
 
-use termy_engine::{Case, Direction, Point, Query, Terminal};
+use termy_engine::{Case, Config, Direction, Point, Query, Terminal};
 
 use crate::command::{INPUT_LIMIT, Kind, Op, Request};
 use crate::input::Stroke;
 use crate::layout::PaneId;
-use crate::local::{self, Listener, Stream};
+use crate::local::{self, Listener, Mode, Stream};
 use crate::model::{Place, World};
 use crate::output::{Failure, Output, Reply, Result, capture, exit_code, quote};
 use crate::{cli, desktop, tabs, wire};
 
 pub enum Signal {
     Output(PaneId),
+    IdleChanged,
     Shutdown(Stream, bool),
     Failed(io::Error),
 }
@@ -60,11 +61,19 @@ pub struct Server {
     stopping: AtomicBool,
 }
 
-pub fn serve() -> io::Result<()> {
+struct Connection(Arc<Server>);
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.0.world().disconnected(Instant::now());
+    }
+}
+
+pub fn serve(mode: Mode) -> io::Result<()> {
     let (listener, guard) = Listener::bind()?;
     let (signals, receive) = mpsc::channel();
     let server = Arc::new(Server {
-        world: Mutex::new(World::new(signals.clone())),
+        world: Mutex::new(World::new(signals.clone(), mode, Config::load().0)),
         changed: Condvar::new(),
         signals,
         stopping: AtomicBool::new(false),
@@ -79,9 +88,24 @@ pub fn serve() -> io::Result<()> {
         })?;
     let mut reply = None;
     let mut error = None;
-    for signal in receive {
+    let mut deadline = server.world().idle_deadline;
+    loop {
+        let signal = match deadline {
+            Some(end) => receive
+                .recv_timeout(end.saturating_duration_since(Instant::now()))
+                .unwrap_or(Signal::IdleChanged),
+            None => receive.recv().expect("server holds a sender"),
+        };
         match signal {
             Signal::Output(id) => server.output(id),
+            Signal::IdleChanged => {
+                let world = server.world();
+                deadline = world.idle_deadline;
+                if deadline.is_some_and(|end| end <= Instant::now()) {
+                    server.stopping.store(true, Ordering::Release);
+                    break;
+                }
+            }
             Signal::Shutdown(socket, json) => {
                 reply = Some((socket, json));
                 break;
@@ -147,31 +171,34 @@ impl Server {
                 }
                 other => other?,
             };
-            if self.stopping() {
-                return Ok(());
-            }
             if Arc::strong_count(self) >= 128 {
                 continue;
             }
-            let server = Arc::clone(self);
+            let mut world = self.world();
+            if self.stopping() {
+                return Ok(());
+            }
+            world.connected();
+            drop(world);
+            let client = Connection(Arc::clone(self));
             let _ = thread::Builder::new()
                 .name("termy-client".into())
                 .spawn(move || {
-                    let _ = server.connection(socket);
+                    let _ = client.0.connection(socket);
                 });
         }
         Ok(())
     }
 
-    fn connection(self: Arc<Self>, mut socket: Stream) -> io::Result<()> {
-        local::accept(&mut socket)?;
+    fn connection(self: &Arc<Self>, mut socket: Stream) -> io::Result<()> {
+        local::handshake(&mut socket)?;
         let mut buf = Vec::new();
         wire::receive(&mut socket, &mut buf, wire::REQUEST_LIMIT)?;
         let mut request = wire::Reader(&buf);
         match request.byte()? {
-            wire::CONTROL => cli::handle(socket, request, &self),
+            wire::CONTROL => cli::handle(socket, request, self),
             wire::ATTACH => desktop::serve(socket, request, self),
-            wire::NEW_TAB => tabs::forward(socket, &self),
+            wire::NEW_TAB => tabs::forward(socket, self),
             _ => Err(wire::invalid()),
         }
     }
