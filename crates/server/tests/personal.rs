@@ -267,6 +267,15 @@ fn a_live_registration_crosses_runtime_environments_but_never_redirects_to_a_rep
     };
     let initial = status();
     assert!(initial.status.success(), "{initial:?}");
+    let no_home = home
+        .command()
+        .env_remove("TERMY_RUNTIME_DIR")
+        .env_remove("HOME")
+        .env("XDG_RUNTIME_DIR", &home.0)
+        .args(["server", "status", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(no_home.stdout, initial.stdout, "{no_home:?}");
     assert!(
         String::from_utf8_lossy(&initial.stdout).contains(&format!(r#""pid":{}"#, host.0.id()))
     );

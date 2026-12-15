@@ -68,19 +68,30 @@ pub fn record(event: Event) -> io::Result<()> {
     log.write_all(line.as_bytes())
 }
 
-fn read_since(path: &Path, offset: &mut u64) -> Result<String> {
+#[derive(Default)]
+struct Cursor {
+    offset: u64,
+    tail: Vec<u8>,
+}
+
+fn read_since(path: &Path, cursor: &mut Cursor) -> Result<String> {
     let mut log = match file(path, OpenOptions::new().read(true)) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            *offset = 0;
+            *cursor = Cursor::default();
             return Ok(String::new());
         }
         Err(e) => return Err(e.into()),
     };
-    if log.metadata()?.len() < *offset {
-        *offset = 0;
+    let mut recent = [0; 64];
+    if !cursor.tail.is_empty() {
+        log.seek(SeekFrom::Start(cursor.offset - cursor.tail.len() as u64))?;
+        let previous = &mut recent[..cursor.tail.len()];
+        if log.read_exact(previous).is_err() || previous != cursor.tail {
+            log.rewind()?;
+            *cursor = Cursor::default();
+        }
     }
-    log.seek(SeekFrom::Start(*offset))?;
     let mut text = String::new();
     let bytes = log
         .take(LIMIT + 1)
@@ -89,7 +100,13 @@ fn read_since(path: &Path, offset: &mut u64) -> Result<String> {
     if bytes > LIMIT {
         return Err(Failure::new("too_large", "server log exceeds 1 MiB"));
     }
-    *offset += bytes;
+    if bytes != 0 {
+        cursor.offset += bytes;
+        cursor.tail.clear();
+        cursor
+            .tail
+            .extend_from_slice(&text.as_bytes()[text.len().saturating_sub(recent.len())..]);
+    }
     Ok(text)
 }
 
@@ -105,7 +122,7 @@ fn reply(text: &str, json: bool) -> Reply {
 
 pub fn read(json: bool) -> Result<Reply> {
     match path(Access::Inspect) {
-        Ok(path) => Ok(reply(&read_since(&path, &mut 0)?, json)),
+        Ok(path) => Ok(reply(&read_since(&path, &mut Cursor::default())?, json)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(reply("", json)),
         Err(e) => Err(e.into()),
     }
@@ -114,9 +131,9 @@ pub fn read(json: bool) -> Result<Reply> {
 pub fn follow(json: bool) -> Result<Reply> {
     let path = path(Access::Create)?;
     let changes = Watch::new(&path)?;
-    let mut offset = 0;
+    let mut cursor = Cursor::default();
     loop {
-        let text = read_since(&path, &mut offset)?;
+        let text = read_since(&path, &mut cursor)?;
         if !text.is_empty() {
             writeln!(io::stdout().lock(), "{}", reply(&text, json).text)
                 .map_err(|e| Failure::new("write_failed", e.to_string()))?;

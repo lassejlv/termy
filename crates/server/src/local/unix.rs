@@ -62,25 +62,29 @@ fn registered() -> io::Result<Stream> {
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes)?;
     let dir = PathBuf::from(OsString::from_vec(bytes));
-    let socket = private::directory(&dir, Access::Inspect).map(|path| path.join("server.sock"));
-    let result = match socket {
-        Ok(path) if still_bound(&path, id) => Stream::connect(path),
-        _ => Err(io::Error::other(format!(
-            "Termy server (pid {}) lost its private socket; refusing to use a replacement",
-            u32::from_le_bytes(pid)
-        ))),
-    };
+    let result = private::directory(&dir, Access::Inspect)
+        .and_then(|dir| connect_bound(&dir.join("server.sock"), id));
     if !held(&record)? {
         return Err(io::ErrorKind::ConnectionAborted.into());
     }
-    result
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(io::Error::other(format!(
+            "Termy server (pid {}) lost its private socket; refusing to use a replacement",
+            u32::from_le_bytes(pid)
+        ))),
+        other => other,
+    }
 }
 
 fn legacy_in(dir: &Path) -> io::Result<Stream> {
     let absent = || io::Error::from(io::ErrorKind::NotFound);
-    let dir = private::directory(dir, Access::Inspect).map_err(|_| absent())?;
+    let skip_untrusted = |e: io::Error| match e.kind() {
+        io::ErrorKind::PermissionDenied | io::ErrorKind::NotADirectory => absent(),
+        _ => e,
+    };
+    let dir = private::directory(dir, Access::Inspect).map_err(skip_untrusted)?;
     let lock = private::file(&dir.join("server.lock"), OpenOptions::new().read(true))
-        .map_err(|_| absent())?;
+        .map_err(skip_untrusted)?;
     if !held(&lock)? {
         return Err(absent());
     }
@@ -89,7 +93,7 @@ fn legacy_in(dir: &Path) -> io::Result<Stream> {
     if !meta.file_type().is_socket() || meta.uid() != uid() || meta.mode() & 0o777 != 0o600 {
         return Err(absent());
     }
-    Stream::connect(path)
+    connect_bound(&path, socket_id(&meta))
 }
 
 fn legacy() -> io::Result<Stream> {
@@ -163,6 +167,17 @@ fn still_bound(path: &Path, id: [u8; 16]) -> bool {
         .is_ok_and(|m| m.file_type().is_socket() && m.uid() == uid() && socket_id(&m) == id)
 }
 
+fn connect_bound(path: &Path, id: [u8; 16]) -> io::Result<Stream> {
+    if !still_bound(path, id) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let stream = Stream::connect(path)?;
+    if !still_bound(path, id) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    Ok(stream)
+}
+
 fn elect() -> io::Result<Option<File>> {
     if std::env::var_os("TERMY_RUNTIME_DIR").is_some() {
         return Ok(None);
@@ -179,14 +194,19 @@ fn elect() -> io::Result<Option<File>> {
 }
 
 fn publish(dir: &Path, id: [u8; 16]) -> io::Result<File> {
+    let pid = std::process::id().to_le_bytes();
+    let path = dir.as_os_str().as_bytes();
+    if (pid.len() + id.len() + path.len()) as u64 > private::file_size_limit()? {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
     let state = private::state(Access::Inspect)?;
     let pending = state.join("server.endpoint.next");
     let mut active = private::file(&pending, OpenOptions::new().write(true).create(true))?;
     acquire(&active)?;
     active.set_len(0)?;
-    active.write_all(&std::process::id().to_le_bytes())?;
+    active.write_all(&pid)?;
     active.write_all(&id)?;
-    active.write_all(dir.as_os_str().as_bytes())?;
+    active.write_all(path)?;
     fs::rename(pending, state.join("server.endpoint"))?;
     Ok(active)
 }
@@ -201,10 +221,7 @@ impl Drop for Guard {
 }
 
 pub fn wake_listener(guard: &Guard) -> io::Result<()> {
-    if !still_bound(&guard.path, guard.id) {
-        return Err(io::ErrorKind::NotFound.into());
-    }
-    Stream::connect(&guard.path).map(drop)
+    connect_bound(&guard.path, guard.id).map(drop)
 }
 
 fn acquire(lock: &File) -> io::Result<()> {

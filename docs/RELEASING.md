@@ -68,7 +68,8 @@ Smoke-test the [per-user install](CONTROL.md#headless-linux-install) on the matc
 (
   set -eu
   sandbox=$(mktemp -d)
-  export HOME="$sandbox" XDG_STATE_HOME="$sandbox/state" TERMY_RUNTIME_DIR="$sandbox/run"
+  export HOME="$sandbox" XDG_CONFIG_HOME="$sandbox/config" XDG_STATE_HOME="$sandbox/state"
+  export TERMY_RUNTIME_DIR="$sandbox/run"
   pkg="termy-server-0.1.0-linux-$(uname -m)"
   tar -xzf "target/package/$pkg.tgz" -C "$sandbox"
   "$sandbox/$pkg/install.sh"

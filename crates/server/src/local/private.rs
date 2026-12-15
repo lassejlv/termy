@@ -109,7 +109,10 @@ pub fn directory(path: &Path, access: Access) -> io::Result<PathBuf> {
 pub fn state(access: Access) -> io::Result<PathBuf> {
     let base = absolute("XDG_STATE_HOME")
         .or_else(|| absolute("HOME").map(|home| home.join(".local/state")))
-        .ok_or_else(|| io::Error::other("set HOME or XDG_STATE_HOME to an absolute path"))?;
+        .ok_or_else(|| match access {
+            Access::Inspect => io::ErrorKind::NotFound.into(),
+            Access::Create => io::Error::other("set HOME or XDG_STATE_HOME to an absolute path"),
+        })?;
     let (path, mode) = owned(&base.join("termy"), access)?;
     if mode & 0o700 != 0o700 {
         return Err(denied(&path));
@@ -140,12 +143,19 @@ fn checked_file(path: &Path, options: &mut OpenOptions, forbidden: u32) -> io::R
             Err(denied(path))
         }
     };
-    match fs::symlink_metadata(path) {
-        Ok(meta) => check(&meta)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+    for _ in 0..2 {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => check(&meta)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let file = options.mode(0o600).open(path)?;
+        let meta = file.metadata()?;
+        if meta.nlink() == 0 {
+            continue;
+        }
+        check(&meta)?;
+        return Ok(file);
     }
-    let file = options.mode(0o600).open(path)?;
-    check(&file.metadata()?)?;
-    Ok(file)
+    Err(denied(path))
 }
