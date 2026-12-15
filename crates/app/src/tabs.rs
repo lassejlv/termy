@@ -5,6 +5,7 @@
 use rune::Tx;
 use termy_engine::config::Side;
 use termy_engine::encode_focus;
+use termy_server::TabAction;
 
 use crate::app::{Term, View};
 use crate::layout::{Axis, Divider, Node, PaneId, Rect, neighbor};
@@ -88,7 +89,7 @@ pub const TAB_GAP: f32 = 2.0;
 
 /// A tab being dragged along the tab row.
 pub struct TabDrag {
-    pub index: usize,
+    pub id: u32,
     /// It moved past the slop: it follows the pointer.
     pub moved: bool,
 }
@@ -139,11 +140,12 @@ impl Term {
     /// Opens a tab after the current one running `command` (the shell when empty) in the
     /// current pane's working directory.
     pub fn open_tab(&mut self, command: Vec<String>) {
-        if let Some(client) = &self.client {
-            client.open_tab(termy_server::Launch {
+        self.end_rename(true);
+        if self.client.is_some() {
+            self.tab_input(crate::tab_input::Input::Open(termy_server::Launch {
                 command,
                 ..Default::default()
-            });
+            }));
             return;
         }
         let cwd = self.tab().focused().cwd.clone();
@@ -157,14 +159,14 @@ impl Term {
 
     /// Shows tab `index` (the last one past the end).
     pub fn select_tab(&mut self, index: usize) {
-        if self.client.is_some() {
-            return;
-        }
         let index = index.min(self.tabs.len() - 1);
-        if index == self.active {
+        if index == self.active && !self.waiting_for_tab() {
             return;
         }
         self.end_rename(true);
+        if self.request_tab(TabAction::Select(self.tabs[index].id)) {
+            return;
+        }
         self.report_focus(false);
         self.tabs[self.active].grown = true;
         self.active = index;
@@ -235,6 +237,9 @@ impl Term {
         if from >= self.tabs.len() || from == to {
             return;
         }
+        if self.request_tab(TabAction::Move(self.tabs[from].id, self.tabs[to].id)) {
+            return;
+        }
         let current = self.active;
         let tab = self.tabs.remove(from);
         self.tabs.insert(to, tab);
@@ -250,21 +255,22 @@ impl Term {
     /// `DRAG_SLOP` the tab follows the pointer along the row (clamped to its ends) and the
     /// release drops it at the place it is over. Escape (Rune ends the drag cancelled) puts it
     /// back.
-    pub fn drag_tab(&mut self, index: usize, d: &rune::Drag, tx: &mut Tx) {
+    pub fn drag_tab(&mut self, id: u32, d: &rune::Drag, tx: &mut Tx) {
+        let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
+            return;
+        };
         let step = d.w + TAB_GAP;
         let n = self.tabs.len();
         match d.phase {
             rune::Phase::Down => {
                 tx.instant();
-                self.select_tab(index);
                 if d.clicks == 2 {
                     self.begin_rename(index);
+                } else {
+                    self.select_tab(index);
                 }
                 self.update_title(tx);
-                self.tab_drag = Some(TabDrag {
-                    index,
-                    moved: false,
-                });
+                self.tab_drag = Some(TabDrag { id, moved: false });
                 self.tab_offset.set([0.0, 0.0]);
             }
             rune::Phase::Move => {
@@ -392,6 +398,11 @@ impl Term {
         if self.confirm.is_some() {
             return;
         }
+        if self.client.is_some() && self.tab().panes.len() > 1
+            || self.request_tab(TabAction::CloseSingle(self.tab().id))
+        {
+            return;
+        }
         match self.tab().pane(id).and_then(|p| self.ask_for(p)) {
             Some(program) => {
                 self.confirm = Some(Confirm::Close(Closing::Pane(id), Some(program)));
@@ -403,6 +414,9 @@ impl Term {
     /// Closes tab `index`, first asking when a program other than the shell runs in a pane.
     pub fn close_tab(&mut self, index: usize, tx: &mut Tx) {
         if self.confirm.is_some() {
+            return;
+        }
+        if self.request_tab(TabAction::Close(self.tabs[index].id)) {
             return;
         }
         match self.tabs[index].panes.iter().find_map(|p| self.ask_for(p)) {
@@ -490,6 +504,9 @@ impl Term {
 
     /// Closes tab `index` and the shells in it; the window goes with the last tab.
     pub fn remove_tab(&mut self, index: usize, tx: &mut Tx) {
+        if self.request_tab(TabAction::ConfirmClose(self.tabs[index].id)) {
+            return;
+        }
         let removed = &self.tabs[index];
         if match self.confirm {
             Some(Confirm::Close(Closing::Tab(id), _)) => id == removed.id,

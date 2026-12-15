@@ -89,7 +89,12 @@ impl Term {
                 };
                 let why = match program {
                     Some(program) => format!("{program} is still running. Closing ends it."),
-                    None if self.client.is_some() => "The session will keep running.".to_owned(),
+                    None if self.client.is_some() && matches!(closing, Closing::Window) => {
+                        "The session will keep running.".to_owned()
+                    }
+                    None if self.client.is_some() => {
+                        "Closing ends this tab's shell and any running programs.".to_owned()
+                    }
                     None if self.tabs.len() > 1 && matches!(closing, Closing::Window) => {
                         format!("Its {} tabs close with it.", self.tabs.len())
                     }

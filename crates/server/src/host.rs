@@ -13,9 +13,9 @@ use crate::command::{INPUT_LIMIT, Kind, Op, Request};
 use crate::input::Stroke;
 use crate::layout::PaneId;
 use crate::local::{self, Listener, Stream};
-use crate::model::World;
+use crate::model::{Place, World};
 use crate::output::{Failure, Output, Reply, Result, capture, exit_code, quote};
-use crate::{cli, desktop, wire};
+use crate::{cli, desktop, tabs, wire};
 
 pub enum Signal {
     Output(PaneId),
@@ -125,6 +125,11 @@ impl Server {
         self.world.lock().expect("session registry")
     }
 
+    pub fn close(&self, world: &mut World, kind: Kind, at: Place) {
+        world.close(kind, at);
+        self.changed.notify_all();
+    }
+
     fn listen(self: &Arc<Self>, mut listener: Listener) -> io::Result<()> {
         while !self.stopping() {
             let socket = match listener.accept() {
@@ -166,6 +171,7 @@ impl Server {
         match request.byte()? {
             wire::CONTROL => cli::handle(socket, request, &self),
             wire::ATTACH => desktop::serve(socket, request, self),
+            wire::NEW_TAB => tabs::forward(socket, &self),
             _ => Err(wire::invalid()),
         }
     }
@@ -323,8 +329,7 @@ impl Server {
             Op::Close(kind) => {
                 let at = place()?;
                 let result = world.identity(at, kind);
-                world.close(kind, at);
-                self.changed.notify_all();
+                self.close(&mut world, kind, at);
                 Ok(result)
             }
             Op::Resize(axis, percent) => {

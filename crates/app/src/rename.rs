@@ -28,13 +28,22 @@ impl Term {
 
     /// Ends the naming under way, keeping the name typed when `keep`.
     pub fn end_rename(&mut self, keep: bool) {
-        for tab in &mut self.tabs {
-            let Some(field) = tab.rename.take() else {
-                continue;
-            };
-            if keep {
-                let name = field.text.split_whitespace().collect::<Vec<_>>().join(" ");
-                tab.name = (!name.is_empty()).then(|| name.chars().take(MAX_CHARS).collect());
+        if let Some((tab, field)) = self
+            .tabs
+            .iter_mut()
+            .find_map(|t| t.rename.take().map(|field| (t, field)))
+            && keep
+        {
+            let name = field.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let mut name: String = name.chars().take(MAX_CHARS).collect();
+            if self.client.is_some() {
+                while name.len() > 256 {
+                    name.pop();
+                }
+                let id = tab.id;
+                self.request_tab(termy_server::TabAction::Rename(id, name));
+            } else {
+                tab.name = (!name.is_empty()).then_some(name);
             }
         }
     }
@@ -53,12 +62,12 @@ impl Term {
 }
 
 /// The field in place of tab `index`'s title.
-pub fn field(edit: &TextEdit, index: usize, style: TextStyle, ink: Color) -> El {
+pub fn field(edit: &TextEdit, id: u32, style: TextStyle, ink: Color) -> El {
     text_input(edit, style)
         .key(FIELD)
         .single_line()
         .caret(ink, ink.alpha(0.25))
-        .on_edit_opt(move |s: &mut Term| s.tabs.get_mut(index)?.rename.as_mut())
+        .on_edit_opt(move |s: &mut Term| s.tabs.iter_mut().find(|t| t.id == id)?.rename.as_mut())
         .on_focus_lost(|s: &mut Term, tx: &mut Tx| {
             s.end_rename(true);
             s.update_title(tx);

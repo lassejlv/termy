@@ -138,7 +138,7 @@ fn percent(word: &str) -> Result<u8, String> {
         .ok_or_else(|| "percent must be between 1 and 99".into())
 }
 
-fn name(word: &str) -> Result<String, String> {
+pub(crate) fn name(word: &str) -> Result<String, String> {
     if word.trim().is_empty() || word.len() > 256 || word.chars().any(char::is_control) {
         return Err("name must be 1–256 bytes with no control characters".into());
     }

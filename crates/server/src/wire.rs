@@ -5,6 +5,7 @@ use std::io::{self, Read, Write};
 pub const MAGIC: &[u8] = b"TERMY\x01";
 pub const CONTROL: u8 = 1;
 pub const ATTACH: u8 = 2;
+pub const NEW_TAB: u8 = 3;
 pub const REQUEST_LIMIT: usize = 2 << 20;
 pub const REPLY_LIMIT: usize = 32 << 20;
 pub const SNAPSHOT_LIMIT: usize = 512 << 20;

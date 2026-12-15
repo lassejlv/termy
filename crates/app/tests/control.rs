@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 use termy_engine::{Case, Direction, Event, Query, SelectionMode};
 use termy_server::{Client, DisplayEvent, Launch, View};
 
+#[path = "control/tabs.rs"]
+mod tabs;
+
 struct Runtime(PathBuf);
 
 impl Runtime {

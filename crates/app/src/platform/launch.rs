@@ -361,13 +361,14 @@ impl Term {
     /// A tab after the current one in `dir` (the current pane's folder when none), running
     /// `command` (the shell when empty).
     fn new_tab_in(&mut self, dir: Option<PathBuf>, command: Vec<String>, input: Option<String>) {
-        if let Some(client) = &self.client {
-            client.open_tab(termy_server::Launch {
+        if self.client.is_some() {
+            self.end_rename(true);
+            self.tab_input(crate::tab_input::Input::Open(termy_server::Launch {
                 cwd: dir,
                 command,
                 input,
                 ..Default::default()
-            });
+            }));
             return;
         }
         let from = self.tab().focus;

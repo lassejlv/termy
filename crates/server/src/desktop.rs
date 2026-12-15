@@ -1,6 +1,7 @@
 //! A window subscribes to one session. Its own engine terminals are display mirrors:
 //! selection, scrolling and search stay local; only the server answers PTY queries.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -19,6 +20,7 @@ use crate::layout::PaneId;
 use crate::local::{self, Stream};
 use crate::model::{Tab, Viewer, World};
 use crate::output::{Failure, Result};
+use crate::tabs::TabAction;
 use crate::wire::{self, Reader};
 
 const DATA: u8 = 1;
@@ -31,6 +33,9 @@ const CONFIG: u8 = 7;
 const CLIPBOARD: u8 = 8;
 const FONT: u8 = 9;
 const VIEWPORT: u8 = 10;
+const TAB: u8 = 11;
+const TAB_CONTROLS: u8 = 0x80;
+const LEGACY_TAB: u8 = 0;
 const MAX_WRITE: usize = 16 << 20;
 
 /// A normal launch reattaches. An explicit program, directory or new window starts fresh.
@@ -46,7 +51,7 @@ pub struct Launch {
 }
 
 impl Launch {
-    fn message(&self, tag: u8) -> Vec<u8> {
+    pub(crate) fn message(&self, tag: u8) -> Vec<u8> {
         let mut buf = vec![tag];
         if tag == wire::ATTACH {
             wire::number(&mut buf, SNAPSHOT_VERSION);
@@ -59,7 +64,7 @@ impl Launch {
                     1 + u8::from(dark) + 2 * u8::from(scheme == ColorScheme::Dark)
                 }
             };
-            buf.push(appearance);
+            buf.push(appearance | TAB_CONTROLS);
             let cwd = std::env::current_dir().ok();
             wire::text(
                 &mut buf,
@@ -75,7 +80,7 @@ impl Launch {
         buf
     }
 
-    fn read(mut reader: Reader<'_>) -> io::Result<(Self, Option<String>)> {
+    pub(crate) fn read(mut reader: Reader<'_>) -> io::Result<(Self, Option<String>)> {
         let new_tab = reader.byte()? != 0;
         let new_window = reader.byte()? != 0;
         let path = reader.text()?;
@@ -186,7 +191,8 @@ pub(crate) fn serve(
 ) -> io::Result<()> {
     offer_checkpoint(&mut socket, request.number()?)?;
     let grid = request.number()?;
-    let appearance = request.byte()?;
+    let options = request.byte()?;
+    let appearance = options & !TAB_CONTROLS;
     let caller = request.text()?;
     let (mut launch, search_path) = Launch::read(request)?;
     launch.grid = (grid != 0).then(|| Terminal::bounded_size(grid as u16, (grid >> 16) as u16));
@@ -213,6 +219,7 @@ pub(crate) fn serve(
             notify,
             dirty: true,
             typing: Vec::new(),
+            controls: (options & TAB_CONTROLS != 0).then(crate::tabs::Controls::default),
             error: None,
         };
         if let Err(e) = attach(&mut world, view, launch, caller, search_path) {
@@ -245,7 +252,7 @@ pub(crate) fn serve(
             let Some(index) = world.viewing(id) else {
                 break;
             };
-            if let Err(e) = input(&mut world, index, Reader(&buf)) {
+            if let Err(e) = input(&server, &mut world, index, Reader(&buf)) {
                 let session = &mut world.sessions[index];
                 if let Some(viewer) = &mut session.viewer {
                     viewer.error = Some(e.message);
@@ -263,10 +270,11 @@ pub(crate) fn serve(
     output.map(drop)
 }
 
-fn input(world: &mut World, index: usize, mut message: Reader<'_>) -> Result<()> {
+fn input(server: &Server, world: &mut World, index: usize, mut message: Reader<'_>) -> Result<()> {
     let tag = message.byte()?;
     let session = world.sessions[index].id;
     match tag {
+        TAB => crate::tabs::handle(server, world, index, message)?,
         FOCUS => {
             let focused = message.byte()? != 0;
             if focused {
@@ -276,22 +284,7 @@ fn input(world: &mut World, index: usize, mut message: Reader<'_>) -> Result<()>
                 viewer.focused = focused;
             }
         }
-        OPEN => {
-            let (launch, search_path) = Launch::read(message)?;
-            let open = Open {
-                cwd: launch.cwd,
-                command: launch.command,
-                search_path,
-                ..Open::default()
-            };
-            let at = world.create(Kind::Tab, Some(world.current(index)), open)?;
-            world.select(at, Some(index));
-            if let Some(text) = launch.input
-                && let Some(viewer) = &mut world.sessions[index].viewer
-            {
-                viewer.typing.push((at.pane, text));
-            }
-        }
+        OPEN => crate::tabs::open(world, index, message, false)?,
         CONFIG => {
             let dark = message.byte()? != 0;
             let scheme = if message.byte()? == 1 {
@@ -368,6 +361,10 @@ pub struct View {
     pub active: usize,
     pub tabs: Vec<Tab>,
     pub panes: BTreeMap<PaneId, RemotePane>,
+    pub confirm_close: Option<(u32, String)>,
+    pub raise: bool,
+    pub tab_target: Option<PaneId>,
+    pub tab_controls: bool,
 }
 
 pub enum DisplayEvent {
@@ -381,7 +378,7 @@ pub enum DisplayEvent {
 struct Events {
     send: SyncSender<DisplayEvent>,
     woken: Arc<AtomicBool>,
-    wake: Box<dyn Fn() + Send>,
+    wake: Box<dyn Fn() + Send + Sync>,
 }
 
 impl Events {
@@ -406,18 +403,21 @@ pub struct Client {
     events: Receiver<DisplayEvent>,
     woken: Arc<AtomicBool>,
     viewport: Option<(PaneId, (u16, u16))>,
+    current: Cell<(u32, PaneId)>,
+    legacy: Cell<bool>,
+    legacy_target: Cell<Option<u32>>,
 }
 
 impl Client {
     /// Starts the connection off the UI thread; layout and failures arrive via [`Self::poll`].
-    pub fn attach(launch: Launch, wake: impl Fn() + Send + 'static) -> io::Result<Self> {
+    pub fn attach(launch: Launch, wake: impl Fn() + Send + Sync + 'static) -> io::Result<Self> {
         let (send, events) = mpsc::sync_channel(16);
         let woken = Arc::new(AtomicBool::new(false));
-        let updates = Events {
+        let updates = Arc::new(Events {
             send,
             woken: Arc::clone(&woken),
             wake: Box::new(wake),
-        };
+        });
         let input = Arc::new(Outbox::default());
         let handle = Arc::clone(&input);
         thread::Builder::new()
@@ -434,6 +434,9 @@ impl Client {
             events,
             woken,
             viewport: None,
+            current: Cell::new((0, 0)),
+            legacy: Cell::new(false),
+            legacy_target: Cell::new(None),
         })
     }
 
@@ -445,10 +448,65 @@ impl Client {
             .map(DisplayEvent::Error)
             .into_iter()
             .chain(self.events.try_iter())
+            .map(|mut event| {
+                if let DisplayEvent::Layout(view) = &mut event {
+                    let tab = &view.tabs[view.active];
+                    let (session, _) = self.current.replace((view.session, tab.focus));
+                    if !view.tab_controls {
+                        self.legacy.set(true);
+                        view.tab_target = self.legacy_target.take().map(|id| {
+                            if session == view.session && tab.id == id {
+                                tab.focus
+                            } else {
+                                0
+                            }
+                        });
+                    }
+                } else if matches!(event, DisplayEvent::Error(_)) {
+                    self.legacy_target.set(None);
+                }
+                event
+            })
     }
 
-    pub fn open_tab(&self, launch: Launch) {
-        self.input.send(launch.message(OPEN));
+    pub fn legacy(&self) -> bool {
+        self.legacy.get()
+    }
+
+    fn tab_request(&self) -> Vec<u8> {
+        let (session, pane) = self.current.get();
+        let mut out = vec![TAB];
+        wire::number(&mut out, session);
+        wire::number(&mut out, pane);
+        out
+    }
+
+    pub fn open_tab(&self, launch: Launch) -> bool {
+        if self.legacy() {
+            self.legacy_target.set(Some(0));
+            return self.input.send(launch.message(OPEN));
+        }
+        let mut out = self.tab_request();
+        out.extend(launch.message(0));
+        self.input.send(out)
+    }
+
+    pub fn tab(&self, action: TabAction) -> bool {
+        if self.legacy() {
+            let wait = match action {
+                TabAction::Select(id) => Some(id),
+                TabAction::ConfirmClose(_) => Some(0),
+                _ => None,
+            };
+            let mut out = vec![LEGACY_TAB];
+            wire::number(&mut out, self.current.get().1);
+            action.encode(&mut out);
+            self.legacy_target.set(wait);
+            return self.input.send(out) && wait.is_some();
+        }
+        let mut out = self.tab_request();
+        action.encode(&mut out);
+        self.input.send(out)
     }
 
     pub fn set_focused(&self, focused: bool) {
@@ -483,7 +541,7 @@ impl Drop for Client {
     }
 }
 
-fn read_updates(launch: Launch, input: &Arc<Outbox>, updates: &Events) -> io::Result<()> {
+fn read_updates(launch: Launch, input: &Arc<Outbox>, updates: &Arc<Events>) -> io::Result<()> {
     let mut socket = local::connect(true)?;
     input.connect(socket.try_clone()?)?;
     wire::send(&mut socket, &launch.message(wire::ATTACH))?;
@@ -491,10 +549,17 @@ fn read_updates(launch: Launch, input: &Arc<Outbox>, updates: &Events) -> io::Re
     local::streaming(&socket)?;
     let mut writer = socket.try_clone()?;
     let output = Arc::clone(input);
+    let replies = Arc::clone(updates);
     thread::Builder::new()
         .name("termy-input".into())
         .spawn(move || {
             while let Some(data) = output.next() {
+                if data[0] == LEGACY_TAB {
+                    if let Err(error) = crate::tabs::legacy(Reader(&data[1..])) {
+                        let _ = replies.emit(DisplayEvent::Error(error.message));
+                    }
+                    continue;
+                }
                 if wire::send(&mut writer, &data).is_err() {
                     break;
                 }
@@ -524,6 +589,10 @@ fn read_updates(launch: Launch, input: &Arc<Outbox>, updates: &Events) -> io::Re
                 active: layout.active,
                 tabs: layout.tabs.clone(),
                 panes,
+                confirm_close: frames.confirm_close.take(),
+                raise: frames.raise,
+                tab_target: frames.tab_target,
+                tab_controls: frames.controls,
             }))?;
         }
         for (id, text) in frames.typing.drain(..) {
@@ -572,10 +641,10 @@ impl Outbox {
         }
     }
 
-    fn send(&self, data: Vec<u8>) {
+    fn send(&self, data: Vec<u8>) -> bool {
         let mut pending = self.pending.lock().expect("input queue");
         if pending.closed {
-            return;
+            return false;
         }
         if data[0] == SIZE {
             if let Some(old) = pending
@@ -585,15 +654,16 @@ impl Outbox {
                 .find(|m| m.get(..5) == data.get(..5))
             {
                 *old = data;
-                return;
+                return true;
             }
         } else if data.len() + pending.bytes > MAX_WRITE + 16 || pending.queue.len() >= 4096 {
             pending.error = Some("Server input queue is full; input was not sent".into());
-            return;
+            return false;
         }
         pending.bytes += data.len();
         pending.queue.push_back(data);
         self.ready.notify_one();
+        true
     }
 
     fn next(&self) -> Option<Vec<u8>> {

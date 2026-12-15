@@ -58,7 +58,17 @@ termy ctl wait -p "$lower" "ready:$lower" --timeout-ms 3000
 termy ctl capture -p "$lower"
 ```
 
-The window shows all panes of the selected tab at once. Its keyboard goes to the focused pane. Pointer selection, scrolling, copying, pasting and terminal mouse reporting still work. There is no management UI: no tab bar, focus-on-click, draggable splitters or tab/pane shortcuts. `tab_bar` and layout keybindings do not override this.
+## Tabs in the window
+
+The bar shows the same tabs as `termy ctl tab list` for the window's session. Click **+** or press **⌘T** (**Ctrl+Shift+T** on Linux and Windows) to open a tab. Click a tab to switch, drag to reorder, or double-click to rename. Enter keeps the name, Escape cancels, and an empty name restores the automatic title. **Ctrl+Tab** and **Ctrl+Shift+Tab** cycle tabs.
+
+**⌘W** (**Ctrl+Shift+W**) closes a single-pane tab. The tab's close button or **⌘Option+W** (**Ctrl+Shift+Alt+W**) closes the whole tab, including any splits. Closing a tab ends its programs; closing the **window** detaches instead. Switching sessions and managing splits remain CLI-only. All panes of the selected tab are visible; the keyboard goes to the focused pane.
+
+The first tab is visible by default. In `[window]`, `tab_bar = "auto"` hides the bar until a second tab opens, and `"never"` hides it even with several tabs. `"always"` restores the default. **⌘Shift+T** (**Ctrl+Shift+Alt+T**) toggles visibility in this window.
+
+When reconnecting to a server from before desktop tab controls, you can still open and select tabs, give them ordinary names and close them with confirmation. Wait for a tab to open or close before typing: the older server cannot confirm the destination, so Termy discards input during that transition. Reordering, clearing a name, names starting with `-` and reliable `--new-tab` forwarding to a secondary window need the updated server.
+
+There is no need to restart while working. To upgrade the server, finish and save work in **all** sessions (including detached ones), quit Termy, run `~/.local/bin/termy ctl shutdown` from another terminal, then reopen the updated app. Shutdown ends every session.
 
 ## Commands
 

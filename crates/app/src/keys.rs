@@ -13,7 +13,7 @@ pub fn on_key(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
     tx.instant();
     let mut hinted = false;
     if let RuneKey::Modifier { modifier, pressed } = ev.key {
-        let hints = s.client.is_none() && tab_hints(s, &ev.mods, modifier, pressed);
+        let hints = tab_hints(s, &ev.mods, modifier, pressed);
         hinted = hints != s.tab_hints;
         s.tab_hints = hints;
         hinted |= relink(s, &ev.mods, modifier, pressed);
@@ -29,11 +29,12 @@ pub fn on_key(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     let alt_screen = s.pane().modes.alt_screen;
-    let renaming = tx.focused() == Some(crate::rename::FIELD) && s.tab().rename.is_some();
-    let searching = s.pane().search.is_some() && !renaming;
+    let renaming =
+        tx.focused() == Some(crate::rename::FIELD) && s.tabs.iter().any(|t| t.rename.is_some());
+    let searching = s.pane().search.is_some() && !renaming && !s.waiting_for_tab();
     let field = renaming || searching && tx.focused() == Some(crate::searchbar::FIELD);
     let bound = binding(&s.config.keybindings, ev, tx.key_base(), alt_screen)
-        .filter(|&a| s.client.is_none() || !manages_layout(a))
+        .filter(|&a| s.client.is_none() || !manages_panes(a, s.tab().panes.len()))
         .filter(|a| searching || !a.needs_search());
     if let Some(action) = bound {
         if field && !window_level(action) && !action.needs_search() {
@@ -52,7 +53,7 @@ pub fn on_key(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
         s.taken.add(tx.physical_key(), &ev.key);
         return true;
     }
-    if s.pane().search.is_some() {
+    if searching {
         let ours = matches!(
             ev.key,
             RuneKey::Escape | RuneKey::Enter | RuneKey::Up | RuneKey::Down
@@ -79,29 +80,20 @@ pub fn on_key(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
     send(s, ev, action, tx)
 }
 
-fn manages_layout(action: Action) -> bool {
-    matches!(
-        action,
-        Action::NewTab
-            | Action::CloseTab
-            | Action::NextTab
-            | Action::PrevTab
-            | Action::MoveTabLeft
-            | Action::MoveTabRight
-            | Action::SelectTab(_)
-            | Action::SplitRight
-            | Action::SplitDown
-            | Action::FocusPane(_)
-            | Action::FocusPaneAt(_)
-            | Action::FocusPaneNext
-            | Action::FocusPanePrevious
-            | Action::ResizePane(_)
-            | Action::EqualizePanes
-            | Action::ClosePane
-            | Action::ZoomPane
-            | Action::RenameTab
-            | Action::ToggleTabBar
-    )
+fn manages_panes(action: Action, panes: usize) -> bool {
+    action == Action::ClosePane && panes > 1
+        || matches!(
+            action,
+            Action::SplitRight
+                | Action::SplitDown
+                | Action::FocusPane(_)
+                | Action::FocusPaneAt(_)
+                | Action::FocusPaneNext
+                | Action::FocusPanePrevious
+                | Action::ResizePane(_)
+                | Action::EqualizePanes
+                | Action::ZoomPane
+        )
 }
 
 /// Actions that stay the window's while the find field has the keyboard: tabs, panes,
@@ -136,7 +128,7 @@ fn field_action(
     tx: &mut Tx,
 ) -> bool {
     let field = if renaming {
-        s.tab_mut().rename.as_mut()
+        s.tabs.iter_mut().find_map(|t| t.rename.as_mut())
     } else {
         s.pane_mut().search.as_mut().map(|s| &mut s.field)
     };
@@ -222,7 +214,7 @@ pub fn on_key_up(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
     if s.taken.release(tx.physical_key(), &ev.key) {
         return true;
     }
-    if s.pane().search.is_some() {
+    if tx.focused() == Some(crate::rename::FIELD) || s.pane().search.is_some() {
         return hinted;
     }
     if s.pane().modes.kitty_flags & KittyFlags::REPORT_EVENT_TYPES == 0 {
@@ -291,7 +283,11 @@ fn send(s: &mut Term, ev: &RuneKeyEvent, action: KeyAction, tx: &mut Tx) -> bool
             trace.borrow_mut().key();
         }
     }
-    s.type_key(&key);
+    if s.waiting_for_tab() {
+        s.tab_input(crate::tab_input::Input::Key(ev.clone(), input, action));
+    } else {
+        s.type_key(&key);
+    }
     true
 }
 

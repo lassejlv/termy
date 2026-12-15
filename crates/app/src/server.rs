@@ -10,7 +10,7 @@ use crate::app::Term;
 use crate::backend::Backend;
 use crate::layout::PaneId;
 use crate::pane::Pane;
-use crate::tabs::{Confirm, Tab};
+use crate::tabs::{Closing, Confirm, Tab};
 
 pub fn instance_id() -> String {
     let id = crate::platform::APP_ID;
@@ -32,7 +32,10 @@ impl Term {
         });
         launch.appearance = Some((self.dark, self.color_scheme()));
         match Client::attach(launch, move || waker()) {
-            Ok(client) => self.client = Some(client),
+            Ok(client) => {
+                self.client = Some(client);
+                self.tab_input.waiting = true;
+            }
             Err(err) => self.server_error(&err.to_string()),
         }
     }
@@ -44,6 +47,7 @@ impl Term {
     }
 
     fn server_error(&mut self, message: &str) {
+        self.tab_input = Default::default();
         eprintln!("termy: {message}");
         let msg = format!("\x1b[31mtermy: {}\x1b[0m\r\n", message.escape_debug());
         self.show(msg.as_bytes());
@@ -55,9 +59,16 @@ impl Term {
         };
         let events: Vec<_> = client.poll().collect();
         let changed = !events.is_empty();
+        let mut target = None;
         for event in events {
             match event {
-                DisplayEvent::Layout(view) => self.install(view, tx),
+                DisplayEvent::Layout(view) => {
+                    if matches!(self.pane().backend, Backend::Pending(_)) {
+                        target = Some(view.tabs[view.active].focus);
+                    }
+                    target = view.tab_target.or(target);
+                    self.install(view, tx);
+                }
                 DisplayEvent::Type(id, text) => self.extras.type_later(id, text),
                 DisplayEvent::Closed => {
                     self.closed = true;
@@ -73,6 +84,9 @@ impl Term {
                     }
                 }
                 DisplayEvent::Error(e) => {
+                    if self.client.as_ref().is_some_and(|c| c.legacy()) {
+                        self.tab_input = Default::default();
+                    }
                     if matches!(self.pane().backend, Backend::Pending(_)) {
                         self.server_error(&e);
                     } else {
@@ -85,38 +99,75 @@ impl Term {
                 }
             }
         }
+        if let Some(target) = target
+            && !self.closed
+        {
+            self.resume_tab(target, tx);
+        }
         changed
     }
 
     fn install(&mut self, mut view: View, tx: &mut Tx) {
+        if view.raise
+            && let Some(key) = tx.window_key()
+        {
+            tx.focus_window(key.to_owned());
+        }
         let pending = match &mut self.pane_mut().backend {
             Backend::Pending(bytes) => Some(std::mem::take(bytes)),
             _ => None,
         };
-        let moved = self.tab().focus != view.tabs[view.active].focus;
+        let active = &view.tabs[view.active];
+        let moved = self.tab().focus != active.focus;
         if moved {
             if view.panes.contains_key(&self.tab().focus) {
                 self.report_focus(false);
             }
             self.preedit = None;
-            self.taken.clear();
             self.touch(tx);
+        }
+        let present = |id| view.tabs.iter().any(|t| t.id == id);
+        if self.tab().id != active.id && self.tab().rename.is_some() {
+            self.end_rename(present(self.tab().id));
         }
         if let Some(Confirm::ClipboardRead(id, _)) = self.confirm
             && !view.panes.contains_key(&id)
         {
             self.confirm = None;
         }
-        let mut panes: BTreeMap<_, _> = std::mem::take(&mut self.tabs)
+        if let Some(Confirm::Close(Closing::Tab(id), _)) = self.confirm {
+            let before = self.tabs.iter().find(|t| t.id == id);
+            let after = view.tabs.iter().find(|t| t.id == id);
+            if after.is_none()
+                || !view.tab_controls && before.map(|t| &t.root) != after.map(|t| &t.root)
+            {
+                self.confirm = None;
+            }
+        }
+        if let Some((id, program)) = view.confirm_close
+            && self.confirm.is_none()
+            && present(id)
+        {
+            self.confirm = Some(Confirm::Close(Closing::Tab(id), Some(program)));
+        }
+        if self.tab_drag.as_ref().is_some_and(|d| !present(d.id)) {
+            self.tab_drag = None;
+            self.tab_offset.set([0.0, 0.0]);
+        }
+        self.tab_hover = self.tab_hover.filter(|&id| present(id));
+        let mut previous: BTreeMap<_, _> = std::mem::take(&mut self.tabs)
             .into_iter()
-            .flat_map(|tab| tab.panes)
-            .map(|p| (p.id, p))
+            .map(|tab| (tab.id, tab))
             .collect();
-        for tab in view.tabs {
+        for (index, tab) in view.tabs.into_iter().enumerate() {
+            let mut old = previous.remove(&tab.id);
             let mut next = Vec::new();
             for id in tab.panes() {
                 let remote = view.panes.remove(&id).expect("validated server layout");
-                let pane = panes.remove(&id).filter(|pane| {
+                let pane = old.as_mut().and_then(|t| {
+                    let i = t.panes.iter().position(|p| p.id == id)?;
+                    Some(t.panes.swap_remove(i))
+                }).filter(|pane| {
                     matches!(&pane.backend, Backend::Remote(old) if old.same_terminal(&remote))
                 }).unwrap_or_else(|| self.remote_pane(id, remote));
                 next.push(pane);
@@ -128,10 +179,11 @@ impl Term {
                 focus: tab.focus,
                 name: tab.name,
                 zoomed: false,
-                grown: false,
+                grown: index == view.active || old.as_ref().is_some_and(|t| t.grown),
                 dividers: Vec::new(),
-                attention: false,
-                rename: None,
+                attention: !(index == view.active && self.focused)
+                    && old.as_ref().is_some_and(|t| t.attention),
+                rename: old.and_then(|t| t.rename),
             });
         }
         self.active = view.active;
