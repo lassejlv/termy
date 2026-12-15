@@ -9,6 +9,7 @@ mod host;
 mod input;
 pub mod layout;
 mod local;
+mod logs;
 mod model;
 mod output;
 mod pane;

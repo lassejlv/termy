@@ -13,15 +13,22 @@ use crate::command::{INPUT_LIMIT, Kind, Op, Request};
 use crate::input::Stroke;
 use crate::layout::PaneId;
 use crate::local::{self, Listener, Mode, Stream};
+use crate::logs::{self, Event};
 use crate::model::{Place, World};
 use crate::output::{Failure, Output, Reply, Result, capture, exit_code, quote};
 use crate::{cli, desktop, tabs, wire};
 
 pub enum Signal {
     Output(PaneId),
+    Sessions(usize),
     IdleChanged,
     Shutdown(Stream, bool),
     Failed(io::Error),
+}
+
+pub enum Shutdown {
+    IfEmpty,
+    Confirmed,
 }
 
 struct ScreenWait {
@@ -72,6 +79,7 @@ impl Drop for Connection {
 pub fn serve(mode: Mode) -> io::Result<()> {
     let (listener, guard) = Listener::bind()?;
     local::report_bound()?;
+    let _ = logs::record(Event::Started(mode));
     let (signals, receive) = mpsc::channel();
     let server = Arc::new(Server {
         world: Mutex::new(World::new(signals.clone(), mode, Config::load().0)),
@@ -99,6 +107,9 @@ pub fn serve(mode: Mode) -> io::Result<()> {
         };
         match signal {
             Signal::Output(id) => server.output(id),
+            Signal::Sessions(count) => {
+                let _ = logs::record(Event::Sessions(count));
+            }
             Signal::IdleChanged => {
                 let world = server.world();
                 deadline = world.idle_deadline;
@@ -118,7 +129,7 @@ pub fn serve(mode: Mode) -> io::Result<()> {
         }
     }
     server.stopping.store(true, Ordering::Release);
-    if error.is_some() || local::wake_listener().is_ok() {
+    if error.is_some() || local::wake_listener(&guard).is_ok() {
         let _ = listener.join();
     }
     {
@@ -131,6 +142,13 @@ pub fn serve(mode: Mode) -> io::Result<()> {
     if !termy_engine::pty::wait_for_reapers(std::time::Duration::from_secs(5)) {
         error = Some(io::Error::other("timed out waiting for PTY cleanup"));
     }
+    let _ = logs::record(if error.is_some() {
+        Event::Failed
+    } else if reply.is_some() {
+        Event::Stopped
+    } else {
+        Event::Idle
+    });
     #[cfg(unix)]
     drop(guard);
     #[cfg(windows)]
@@ -202,6 +220,15 @@ impl Server {
             wire::CONTROL => cli::handle(socket, request, self),
             wire::ATTACH => desktop::serve(socket, request, self),
             wire::NEW_TAB => tabs::forward(socket, self),
+            op @ (wire::SERVER_STATUS | wire::STOP_IF_EMPTY) => {
+                let json = request.byte()? != 0;
+                request.end()?;
+                if op == wire::STOP_IF_EMPTY {
+                    return self.shutdown(socket, json, Shutdown::IfEmpty);
+                }
+                let status = Output::server_status(Some(&self.world()));
+                cli::respond(&mut socket, Reply::render(Ok(status), json))
+            }
             _ => Err(wire::invalid()),
         }
     }
@@ -210,7 +237,22 @@ impl Server {
         self.stopping.load(Ordering::Acquire)
     }
 
-    pub fn shutdown(&self, socket: Stream, json: bool) -> io::Result<()> {
+    pub fn shutdown(&self, mut socket: Stream, json: bool, policy: Shutdown) -> io::Result<()> {
+        let world = self.world();
+        if matches!(policy, Shutdown::IfEmpty) && !world.sessions.is_empty() {
+            let count = world.sessions.len();
+            drop(world);
+            let sessions = if count == 1 { "session" } else { "sessions" };
+            let warning = Failure::new(
+                "confirmation_required",
+                format!(
+                    "refusing to stop: {count} {sessions} would end, including detached ones. Save your work, then run termy server stop --yes to end all sessions"
+                ),
+            );
+            return cli::respond(&mut socket, Reply::render(Err(warning), json));
+        }
+        self.stopping.store(true, Ordering::Release);
+        drop(world);
         self.signals
             .send(Signal::Shutdown(socket, json))
             .map_err(|_| io::ErrorKind::BrokenPipe.into())

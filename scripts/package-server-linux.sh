@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+die() { echo "package-server-linux: $*" >&2; exit 1; }
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+arch="$(uname -m)"
+out="$root/target/package"
+while (($#)); do
+  case "$1" in
+    --arch) arch="${2:?--arch needs a value}"; shift 2 ;;
+    --out) out="${2:?--out needs a directory}"; shift 2 ;;
+    -h|--help) echo "Usage: scripts/package-server-linux.sh [--arch x86_64|aarch64] [--out DIR]"; exit 0 ;;
+    *) die "unknown argument: $1" ;;
+  esac
+done
+case "$arch" in
+  x86_64) machine="Advanced Micro Devices X86-64" ;;
+  arm64|aarch64) arch=aarch64; machine=AArch64 ;;
+  *) die "unsupported architecture $arch" ;;
+esac
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+target="$arch-unknown-linux-musl"
+target_dir="${CARGO_TARGET_DIR:-$root/target}"
+ln -s "$root/crates" "$work/crates"
+awk '
+  /^members =/ { print "members = [\"crates/engine\", \"crates/server\"]"; next }
+  /^\[/ { skip = ($0 == "[patch.crates-io]") }
+  !skip { print }
+' "$root/Cargo.toml" > "$work/Cargo.toml"
+manifest="$work/Cargo.toml"
+cargo generate-lockfile --offline --manifest-path "$manifest"
+[[ "$(grep -c '^\[\[package\]\]' "$work/Cargo.lock")" == 2 ]] || die "expected only termy-server and termy-engine"
+version="$(cargo pkgid --frozen --manifest-path "$manifest" -p termy-server)"
+version="${version##*@}"
+cargo build --frozen --manifest-path "$manifest" -p termy-server --bin termy-headless \
+  --profile dist --target "$target" --target-dir "$target_dir" --config "target.$target.linker='rust-lld'"
+
+bin="$target_dir/$target/dist/termy-headless"
+[[ -x "$bin" ]] || die "no executable at $bin"
+elf="$(LC_ALL=C readelf -Whld "$bin")"
+[[ "$elf" == *ELF64* && "$elf" == *"$machine"* ]] || die "not a 64-bit $arch executable"
+[[ "$elf" != *INTERP* && "$elf" != *NEEDED* ]] || die "unexpected dynamic dependency"
+
+name="termy-server-$version-linux-$arch"
+stage="$work/$name"
+install -dm755 "$stage" "$stage/bin"
+install -m755 "$bin" "$stage/bin/termy"
+install -m755 "$root/packaging/linux/install-server.sh" "$stage/install.sh"
+printf '%s\n' "$arch" > "$stage/ARCH"
+chmod 644 "$stage/ARCH"
+install -m644 "$root/LICENSE" "$root/packaging/linux/musl-COPYRIGHT" "$root/docs/CONTROL.md" "$stage/"
+install -m644 "$root/packaging/terminfo/termy.terminfo" "$stage/"
+install -m644 "$root/crates/engine/src/config/themes/collection-LICENSE" "$stage/themes-LICENSE"
+install -m644 "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$stage/rust-COPYRIGHT.html"
+mkdir -p "$out"
+tar -C "$work" --sort=name --mtime="@${SOURCE_DATE_EPOCH:-0}" --owner=0 --group=0 --numeric-owner \
+  -cf - "$name" | gzip -n > "$out/$name.tgz"
+(
+  cd "$out"
+  sha256sum "$name.tgz" > "$name.tgz.sha256"
+  sha256sum -c "$name.tgz.sha256"
+)
+echo "Wrote $out/$name.tgz and its .sha256"

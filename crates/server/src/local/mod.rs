@@ -9,6 +9,8 @@ use std::time::Duration;
 use crate::wire::MAGIC;
 
 #[cfg(unix)]
+pub mod private;
+#[cfg(unix)]
 mod unix;
 #[cfg(unix)]
 use unix as platform;
@@ -29,6 +31,21 @@ const START_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum Mode {
     Automatic,
     Persistent,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Inspect,
+    Create,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Automatic => "auto",
+            Self::Persistent => "kept",
+        }
+    }
 }
 
 pub fn absent(err: &io::Error) -> bool {
@@ -147,6 +164,9 @@ pub fn disconnect(stream: &Stream) {
     platform::disconnect(stream);
 }
 
-pub fn wake_listener() -> io::Result<()> {
+#[cfg(unix)]
+pub use unix::wake_listener;
+#[cfg(windows)]
+pub fn wake_listener(_: &()) -> io::Result<()> {
     platform::connect().map(drop)
 }

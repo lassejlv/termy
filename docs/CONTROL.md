@@ -1,6 +1,47 @@
 # Controlling Termy from a shell or agent
 
-`termy` opens the terminal. `termy ctl` controls the same sessions without opening a window or requiring a display. Both are the same executable; there is no service to install. From a checkout use `target/debug/termy` after `cargo build -p termy`. In the macOS bundle the executable is `/Applications/Termy.app/Contents/MacOS/termy`; on Windows use `termy.exe`.
+The desktop `termy` opens the terminal. `termy ctl` controls the same sessions without opening a window or requiring a display. Both the desktop and the headless Linux build include `ctl` and `server`; there is no service to install. From a checkout use `target/debug/termy` after `cargo build -p termy`. In the macOS bundle the executable is `/Applications/Termy.app/Contents/MacOS/termy`; on Windows use `termy.exe`.
+
+## Headless Linux install
+
+If you already use the desktop, you already have the commands. Otherwise, as your normal user, build a static package on Linux with [Rust and rustup](https://rustup.rs/), Bash, GNU binutils, coreutils, awk, tar and gzip. There are no desktop or display dependencies. From the repository root:
+
+```sh
+rustup target add "$(uname -m)-unknown-linux-musl"
+scripts/package-server-linux.sh
+cd target/package
+```
+
+Or start here in a directory containing a trusted archive for your machine (`x86_64` or `aarch64`) and its `.sha256`. No build tools are needed on the destination. A checksum verifies the bytes, not the publisher.
+
+```sh
+package="termy-server-0.1.0-linux-$(uname -m)"
+sha256sum -c "$package.tgz.sha256" &&
+  tar -xzf "$package.tgz" &&
+  "./$package/install.sh"
+export PATH="$HOME/.local/bin:$PATH"
+command -v termy
+termy --version
+termy server status
+```
+
+The installer only adds `~/.local/bin/termy`. It won't overwrite a file or link, edit your profile or start a host. Add the PATH line to your shell profile if needed. To use both builds, run `./$package/bin/termy` directly instead of installing over or shadowing a desktop command. Both use the same local endpoint. The headless binary never opens windows. Its shells run as you and need a working `/dev/pts` and a shell on the host. It uses `xterm-256color` by default. If you opt into `[shell] term = "termy"`, run `tic -x -o "$HOME/.terminfo" "$package/termy.terminfo"`.
+
+## Manage the personal server
+
+```sh
+termy server start            # no window or shell
+termy server status --json    # running, PID, mode, sessions, detached, clients and sharing
+termy server logs             # lifecycle events, not terminal output
+termy server logs --follow    # Ctrl+C to leave; no connection to the host
+termy server stop             # refuses while any sessions exist
+```
+
+`status` reports `auto` or `kept`, the number of sessions (including detached ones), other connected clients, and local-only sharing. It succeeds with `running: false` and `mode: null` if no host exists. `status`, `logs`, `stop`, help and version never start a server.
+
+**Stopping ends every session, even detached ones.** With sessions present, `stop` exits 1 (`confirmation_required`) without reading stdin. Save your work in **all** sessions, then run `termy server stop --yes` from another terminal to confirm. `stop` with no server exits 3. The existing `termy ctl shutdown` remains unconditional.
+
+Logs contain Unix timestamps, host PIDs, startup mode, session counts and stop reasons only. They start over at 1 MiB. `logs --json` returns `result.text` (empty before the first log). `logs --follow --json` emits one JSON object per batch, including across host restarts. The host continues if logging fails.
 
 ## Install the CLI on macOS
 
@@ -98,7 +139,7 @@ Run `termy ctl --help` for a compact reference. The following are the arguments 
 | `pane close [ID]`, `tab close [ID]`, `session close [ID]` | **Terminate** the target and all its children, without a prompt. |
 | `shutdown` | **Terminate every session** and stop this server. Not needed to close a window. |
 
-Of the `ctl` commands, only `start` and `session new` (also `new`) start a missing server. `session new` starts in the invoking directory. Tabs and splits inherit the target's last reported directory (OSC 7), falling back to its starting directory. Use `--cwd DIR` with `new`, `split` or `run` for an explicit directory; relative paths resolve at the caller.
+Valid `ctl` commands, even `ls`, start a missing server automatically except `status`, `whoami` and `shutdown`. `start` keeps a new one running. A command that needs a target can still fail if no sessions exist. `session new` starts in the invoking directory. Tabs and splits inherit the target's last reported directory (OSC 7), falling back to its starting directory. Use `--cwd DIR` with `new`, `split` or `run` for an explicit directory; relative paths resolve at the caller.
 
 Programs inherit the server's environment plus the shell configuration and Termy IDs. For explicit commands the launcher also supplies its `PATH`, unless overridden by the shell configuration. Other changes in the calling shell are not forwarded. Pass overrides explicitly, e.g. `termy ctl run -- env MODE=test make`.
 
@@ -137,6 +178,9 @@ Failures print a diagnostic to stderr, also one object with `--json`:
 ## Local scope and limits
 
 - Treat the local endpoint like access to your shell. Processes running as your user can control sessions and read their screens. There is no TCP listener or remote access.
-- Unix uses `$XDG_RUNTIME_DIR/termy` or `/tmp/termy-<uid>`, with directory permissions `0700` and socket permissions `0600`. Windows uses a local, per-user named pipe. To isolate a test server, set `TERMY_RUNTIME_DIR` for **both** the app and CLI. On Unix use a short absolute path in a trusted directory (`export TERMY_RUNTIME_DIR=$(mktemp -d)`); on Windows this value isolates the pipe name. Shut down that server before removing the directory.
+- Unix uses `$XDG_RUNTIME_DIR/termy/server.sock`, falling back to `$XDG_STATE_HOME/termy/run/server.sock` (default `~/.local/state/termy/run/server.sock`) if the runtime base is unset or missing. Relative XDG paths are ignored. Keep these paths short: Unix socket addresses are limited to about 100 bytes. The runtime directory is `0700` and the socket `0600`. Use parent directories owned by you or root and not writable by other users (sticky directories like `/tmp` are allowed). Windows uses a local, per-user named pipe.
+- On Unix, the log is `$XDG_STATE_HOME/termy/server.log` (default `~/.local/state/termy/server.log`, `0600`). On Windows it is under `%LOCALAPPDATA%\Termy\Logs`. To isolate a test server, set `TERMY_RUNTIME_DIR` for **both** the app and CLI. On Unix use a short absolute path in a trusted directory (`export TERMY_RUNTIME_DIR=$(mktemp -d)`); on Windows this value isolates the pipe name. Isolated servers use a separate `server-<hash>.log` in the state log folder. Shut down that server before removing the directory.
+- Keep the same state home across shells and the desktop. A new client can find a running host even when only one shell has `XDG_RUNTIME_DIR`. It reuses a live private host in the old `/tmp/termy-<uid>` or standard Linux `/run/user/<uid>/termy` directory until that host stops. Older hosts report only basic status and don't support guarded stop or lifecycle logs. Use `termy ctl ls` to see their sessions. If an old client has no `XDG_RUNTIME_DIR`, it cannot discover a **new** state-directory socket: update the client or set its `TERMY_RUNTIME_DIR` to the running host's socket directory before launching it.
+- Don't remove the runtime directory while the server is alive. If the OS removes its socket during logout and the server survives, commands report the registered PID and refuse to target a replacement. Ending that process also ends its sessions.
 - The host allows 256 panes, at most 64 per tab. CLI input is limited to 1 MiB per request, replies to 32 MiB. Large pastes or input to a program that is not reading can fill the 16 MiB input backlog. Request less history or send smaller chunks rather than assuming a partial write.
-- Use the same executable for the server and desktop. A newer desktop can attach to an older server when its engine can read the host's checkpoints. An incompatible reader fails before changing the session; it does not kill or replace the server. The server still runs its original engine. To upgrade it, finish important work before `termy ctl shutdown`, then reopen Termy.
+- A newer desktop can attach to an older server when its engine can read the host's checkpoints. An incompatible reader fails before changing the session; it does not kill or replace the server. The server still runs its original engine. To upgrade it, finish important work before stopping the server, then reopen Termy. Sessions live in memory; they aren't guaranteed to survive logout or reboot.
