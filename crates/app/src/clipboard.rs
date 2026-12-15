@@ -4,7 +4,7 @@
 //! selection reads the clipboard.
 
 use rune::Tx;
-use termy_engine::encode_clipboard_reply;
+use termy_engine::{ClipboardRead, encode_clipboard_reply};
 
 use crate::app::Term;
 use crate::layout::PaneId;
@@ -16,7 +16,9 @@ impl Term {
     pub fn clipboard_read(&mut self, id: PaneId, selection: u8, ask: bool, tx: &mut Tx) {
         if !ask {
             return read(selection, tx, move |s, data| {
-                if let Some(pane) = s.any_pane(id) {
+                if s.config.clipboard.read == ClipboardRead::Allow
+                    && let Some(pane) = s.any_pane(id)
+                {
                     let mut reply = Vec::new();
                     encode_clipboard_reply(selection, data.as_bytes(), &mut reply);
                     pane.backend.write(&reply);
@@ -26,8 +28,7 @@ impl Term {
         if self.confirm.is_none() {
             self.confirm = Some(Confirm::ClipboardRead(id, selection));
         } else if let Some(pane) = self.any_pane(id) {
-            pane.backend
-                .with_terminal(|t| t.answer_clipboard_read(None));
+            pane.backend.answer_clipboard(selection, None);
         }
     }
 
@@ -35,15 +36,16 @@ impl Term {
     pub fn answer_clipboard_read(&mut self, id: PaneId, selection: u8, yes: bool, tx: &mut Tx) {
         if !yes {
             if let Some(pane) = self.any_pane(id) {
-                pane.backend
-                    .with_terminal(|t| t.answer_clipboard_read(None));
+                pane.backend.answer_clipboard(selection, None);
             }
             return;
         }
         read(selection, tx, move |s, data| {
-            if let Some(pane) = s.any_pane(id) {
+            if s.config.clipboard.read == ClipboardRead::Ask
+                && let Some(pane) = s.any_pane(id)
+            {
                 pane.backend
-                    .with_terminal(|t| t.answer_clipboard_read(Some(data.as_bytes())));
+                    .answer_clipboard(selection, Some(data.as_bytes()));
             }
         });
     }

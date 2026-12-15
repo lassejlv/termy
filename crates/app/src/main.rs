@@ -25,7 +25,7 @@ mod extras;
 mod focus;
 mod images;
 mod keys;
-mod layout;
+use termy_server::layout;
 mod links;
 mod metrics;
 mod mouse;
@@ -41,6 +41,7 @@ mod screen;
 mod scrollbar;
 mod search;
 mod searchbar;
+mod server;
 mod status;
 mod tabbar;
 mod tabs;
@@ -55,6 +56,21 @@ mod view;
 use termy_engine::ConfigWarning;
 
 fn main() {
+    if let Some(status) = termy_server::dispatch() {
+        std::process::exit(status.into());
+    }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == "-h" || a == "--help")
+    {
+        println!(
+            "Usage: termy [--new-tab] [--working-directory DIR | DIR] [-e PROGRAM ARGS...]\n       termy ctl --help   Control sessions, tabs and panes\n"
+        );
+        if cfg!(any(debug_assertions, feature = "tooling")) {
+            rune::extra_args();
+        }
+        return;
+    }
     platform::crash::install();
     trace::started();
     // The Wayland app_id and X11 WM_CLASS, named like assets/linux/<id>.desktop.
@@ -71,7 +87,7 @@ fn main() {
     let headless = rune::is_headless();
     if !headless {
         rune::url_schemes(["termy"]);
-        if !rune::single_instance(platform::APP_ID) {
+        if !rune::single_instance(&server::instance_id()) {
             return;
         }
         if let Err(err) =
@@ -99,7 +115,13 @@ fn main() {
         since: 0.0,
         alert,
     });
-    let app = app::app(config, launch.dir, launch.command, notice);
+    let launch = termy_server::Launch {
+        cwd: launch.dir,
+        command: launch.command,
+        new_tab: launch.tab,
+        ..Default::default()
+    };
+    let app = app::app(config, launch, notice);
     if headless {
         app.run();
     } else {

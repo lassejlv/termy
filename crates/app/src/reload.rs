@@ -87,6 +87,7 @@ impl Term {
     /// a size the font size actions chose.
     pub fn apply_config(&mut self, config: Config, scale: f32) {
         let old = std::mem::replace(&mut self.config, config);
+        self.configure_server();
         let new = &self.config;
         if new.window.tab_bar != old.window.tab_bar {
             self.tab_bar_shown = None;
@@ -171,6 +172,7 @@ impl Term {
         }
         self.dark = dark;
         if self.config.light_theme.is_some() {
+            self.configure_server();
             self.apply_theme();
             self.refresh_visible(true);
         }

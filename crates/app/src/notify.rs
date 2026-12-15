@@ -48,7 +48,7 @@ impl Term {
     pub fn notifications_alive(&mut self, pane: PaneId, query: &str) {
         if let Some(p) = self.any_pane(pane) {
             p.backend
-                .with_terminal(|t| t.answer_notifications_alive(query, &[]));
+                .with_reply(|t| t.answer_notifications_alive(query, &[]));
         }
     }
 }

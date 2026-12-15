@@ -165,7 +165,7 @@ impl Term {
         let Some(at) = self.point(cell.0, cell.1) else {
             return false;
         };
-        let moved = self.pane_mut().backend.with_terminal(|t| {
+        let moved = self.pane_mut().backend.with_reply(|t| {
             let moved = t.click_prompt(at.line, at.col);
             if moved {
                 t.clear_selection();

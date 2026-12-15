@@ -205,13 +205,19 @@ pub fn open_window(
     config: Config,
     cwd: Option<PathBuf>,
     command: Vec<String>,
-) -> rune::AppHandle<Term> {
+    input: Option<String>,
+) {
     static NEXT: AtomicU32 = AtomicU32::new(2);
     let key = format!("termy-{}", NEXT.fetch_add(1, Ordering::Relaxed));
-    let app = window(app::app(config, cwd, command, None), &key);
-    let handle = app.handle();
+    let launch = termy_server::Launch {
+        cwd,
+        command,
+        input,
+        new_window: true,
+        ..Default::default()
+    };
+    let app = window(app::app(config, launch, None), &key);
     rune::open_window(WindowSpec::from_app(key, app));
-    handle
 }
 
 /// Window `key`'s remembered placement and the hooks that keep it.
@@ -235,6 +241,7 @@ pub fn window(app: rune::App<Term>, key: &str) -> rune::App<Term> {
                 super::placement::release(key);
             }
             s.extras.closed();
+            s.client.take();
         })
         .on_quit(|_: &mut Term, _: &mut Tx| super::placement::flush())
 }
@@ -253,7 +260,18 @@ pub fn first(app: rune::App<Term>) -> rune::App<Term> {
                 return;
             }
             match Launch::parse(&args, launch.cwd.as_deref()) {
-                Ok(l) => s.open_launch(l, tx),
+                Ok(mut l) => {
+                    let shell = &s.config.shell;
+                    if !l.tab
+                        && l.dir.is_none()
+                        && shell.working_dir.is_none()
+                        && shell.working_dir_fallback
+                            == termy_engine::config::WorkingDirFallback::Process
+                    {
+                        l.dir = launch.cwd;
+                    }
+                    s.open_launch(l, tx);
+                }
                 Err(err) => eprintln!("termy: {err}"),
             }
         })
@@ -272,10 +290,10 @@ impl Term {
     /// A later launch: a window, or a tab in this one.
     pub fn open_launch(&mut self, launch: Launch, tx: &mut Tx) {
         if launch.tab {
-            self.new_tab_in(launch.dir, launch.command);
+            self.new_tab_in(launch.dir, launch.command, None);
             tx.focus_window("main");
         } else {
-            open_window(self.config.clone(), launch.dir, launch.command);
+            open_window(self.config.clone(), launch.dir, launch.command, None);
         }
     }
 
@@ -331,19 +349,9 @@ impl Term {
         tx: &mut Tx,
     ) {
         if window {
-            let handle = open_window(self.config.clone(), dir, Vec::new());
-            if let Some(text) = input {
-                handle.update(move |s: &mut Term, _| {
-                    let pane = s.tab().focus;
-                    s.extras.type_later(pane, text);
-                });
-            }
+            open_window(self.config.clone(), dir, Vec::new(), input);
         } else {
-            self.new_tab_in(dir, Vec::new());
-            if let Some(text) = input {
-                let pane = self.tab().focus;
-                self.extras.type_later(pane, text);
-            }
+            self.new_tab_in(dir, Vec::new(), input);
             tx.focus_window("main");
         }
     }
@@ -352,10 +360,22 @@ impl Term {
 impl Term {
     /// A tab after the current one in `dir` (the current pane's folder when none), running
     /// `command` (the shell when empty).
-    fn new_tab_in(&mut self, dir: Option<PathBuf>, command: Vec<String>) {
+    fn new_tab_in(&mut self, dir: Option<PathBuf>, command: Vec<String>, input: Option<String>) {
+        if let Some(client) = &self.client {
+            client.open_tab(termy_server::Launch {
+                cwd: dir,
+                command,
+                input,
+                ..Default::default()
+            });
+            return;
+        }
         let from = self.tab().focus;
         let before = dir.and_then(|d| self.any_pane(from).map(|p| p.cwd.replace(d)));
         self.open_tab(command);
+        if let Some(text) = input {
+            self.extras.type_later(self.tab().focus, text);
+        }
         if let Some(before) = before
             && let Some(p) = self.any_pane(from)
         {

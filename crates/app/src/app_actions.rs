@@ -42,6 +42,9 @@ impl Term {
         }
         let detail = match running {
             Some(program) => format!("{program} is still running. Quitting ends it."),
+            None if self.client.is_some() => {
+                "Windows will close. Sessions keep running.".to_owned()
+            }
             None => "Every window and the programs in them will close.".to_owned(),
         };
         let dialog = MessageDialog::warning("Quit Termy?")

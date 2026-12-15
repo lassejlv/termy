@@ -40,8 +40,6 @@ pub struct Pane {
     pub links: crate::links::Hover,
     /// The shell's working directory (OSC 7): new tabs and panes start there.
     pub cwd: Option<PathBuf>,
-    /// A program and its arguments to run instead of the shell (the config editor).
-    pub command: Vec<String>,
     /// The title the program set (OSC 0/2).
     pub title: String,
     /// The tab title an OSC 0/2 title with `tab_title_explicit_prefix` set.
@@ -79,7 +77,7 @@ impl Pane {
     pub fn new(id: PaneId, cwd: Option<PathBuf>, metrics: &Metrics) -> Pane {
         Pane {
             id,
-            backend: Backend::Pending,
+            backend: Backend::Pending(Vec::new()),
             screen: Screen::default(),
             size: (80, 24),
             metrics: *metrics,
@@ -89,7 +87,6 @@ impl Pane {
             hover: None,
             links: Default::default(),
             cwd,
-            command: Vec::new(),
             title: String::new(),
             explicit: None,
             command_running: None,
@@ -220,15 +217,16 @@ impl Pane {
     /// close asks about. Nothing while the cursor is at the prompt of a shell that marks its
     /// commands (OSC 133 C and D), however deep it runs (ssh, a nested shell).
     pub fn running(&self) -> Option<String> {
-        let Backend::Live(session) = &self.backend else {
-            return None;
-        };
-        if session.with_terminal(|t| t.at_prompt() && t.last_command().is_some()) {
-            return None;
+        #[cfg(test)]
+        if let Backend::Live(session) = &self.backend {
+            if session.with_terminal(|t| t.at_prompt() && t.last_command().is_some()) {
+                return None;
+            }
+            let foreground = session.foreground_pid()?;
+            return (foreground != session.pid()).then(|| {
+                termy_engine::process_name(foreground).unwrap_or_else(|| "A program".to_owned())
+            });
         }
-        let foreground = session.foreground_pid()?;
-        (foreground != session.pid()).then(|| {
-            termy_engine::process_name(foreground).unwrap_or_else(|| "A program".to_owned())
-        })
+        None
     }
 }

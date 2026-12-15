@@ -202,7 +202,7 @@ EOF
         fi
     ) &
     shot=$!
-    XDG_CONFIG_HOME="$config_home" "$app" --window-script "$work/session.json" >"$logs/window.txt" 2>&1 &
+    TERMY_RUNTIME_DIR="$work/runtime" XDG_CONFIG_HOME="$config_home" "$app" --window-script "$work/session.json" >"$logs/window.txt" 2>&1 &
     app_pid=$!
     status=timeout
     for _ in $(seq 1 40); do
@@ -218,6 +218,7 @@ EOF
         sleep 1
     done
     kill "$app_pid" 2>/dev/null
+    TERMY_RUNTIME_DIR="$work/runtime" "$app" ctl shutdown >"$logs/server.txt" 2>&1
     wait "$shot" 2>/dev/null
     case $status in
         0) record PASS window "opened, ran the script, closed when the shell exited; png/window-screen.png" ;;

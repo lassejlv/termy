@@ -22,8 +22,10 @@ done
 [[ -x "$bin" ]] || { echo "no executable at $bin (cargo build --release -p termy)" >&2; exit 1; }
 
 work="$(mktemp -d)"
+export TERMY_RUNTIME_DIR="$work/runtime"
 xvfb_pid=""
 cleanup() {
+  "$bin" ctl shutdown >/dev/null 2>&1 || true
   [[ -n "$xvfb_pid" ]] && kill "$xvfb_pid" 2>/dev/null
   rm -rf "$work"
 }
