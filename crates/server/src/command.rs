@@ -252,8 +252,30 @@ impl Request {
     }
 
     pub fn parse(args: &[String], cwd: &Path, source: Option<PaneId>) -> Result<Self, String> {
+        Self::from_args(Args::new(args)?, cwd, source)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn remote(args: &[String]) -> Result<(Self, Vec<String>), String> {
+        let parsed = Args::new(args)?;
+        let mut ordered: Vec<String> = parsed.words.iter().map(|s| (*s).to_owned()).collect();
+        ordered.extend(parsed.options.iter().map(|&(k, v)| {
+            if v.is_empty() {
+                k.to_owned()
+            } else {
+                format!("{k}={v}")
+            }
+        }));
+        if !parsed.tail.is_empty() {
+            ordered.push("--".into());
+            ordered.extend_from_slice(parsed.tail);
+        }
+        let request = Self::from_args(parsed, Path::new(""), None)?;
+        Ok((request, ordered))
+    }
+
+    fn from_args(mut a: Args<'_>, cwd: &Path, source: Option<PaneId>) -> Result<Self, String> {
         use Kind::{Pane, Session, Tab};
-        let mut a = Args::new(args)?;
         let json = a.take("--json").is_some();
         let source = if a.take("--current").is_some() {
             None

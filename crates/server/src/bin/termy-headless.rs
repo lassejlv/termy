@@ -2,6 +2,7 @@ use std::process::ExitCode;
 
 const HELP: &str = "\
 Usage: termy server --help    Manage your local server
+       termy remote --help    Manage pinned Tailscale servers
        termy ctl --help       Control sessions, tabs and panes
 
 This is the headless build of Termy. It cannot open a window.";

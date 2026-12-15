@@ -36,7 +36,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-for cmd in cargo tic tar gzip; do command -v "$cmd" >/dev/null || die "$cmd is required"; done
+for cmd in cargo python3 tic tar gzip; do command -v "$cmd" >/dev/null || die "$cmd is required"; done
 
 version="$(cargo pkgid --manifest-path "$root/Cargo.toml" -p termy)"
 version="${version##*@}"
@@ -95,6 +95,8 @@ install_tree() {
     "$prefix/share/doc/termy/SymbolsNerdFontMono-LICENSE.txt"
   install -Dm644 "$root/crates/engine/src/config/themes/collection-LICENSE" \
     "$prefix/share/doc/termy/themes-LICENSE"
+  cargo metadata --locked --manifest-path "$root/Cargo.toml" --format-version 1 --filter-platform "$arch-unknown-linux-gnu" |
+    python3 "$root/scripts/server-licenses.py" > "$prefix/share/doc/termy/server-LICENSES"
 }
 install_tree "$stage"
 
