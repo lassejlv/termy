@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::Instant;
 
-use termy_engine::{Case, Direction, Point, Query};
+use termy_engine::{Case, Direction, Point, Query, Terminal};
 
 use crate::command::{INPUT_LIMIT, Kind, Op, Request};
 use crate::input::Stroke;
@@ -21,6 +21,36 @@ pub enum Signal {
     Output(PaneId),
     Shutdown(Stream, bool),
     Failed(io::Error),
+}
+
+struct ScreenWait {
+    query: Query,
+    overlap: u64,
+    first_unchecked: [Option<u64>; 2],
+}
+
+impl ScreenWait {
+    fn new(text: &str) -> Result<Self> {
+        let query =
+            Query::new(text, Case::Sensitive).ok_or_else(|| Failure::invalid("empty query"))?;
+        Ok(Self {
+            query,
+            overlap: (text.len() - 1) as u64,
+            first_unchecked: [None; 2],
+        })
+    }
+
+    fn matched(&mut self, t: &Terminal) -> bool {
+        let top = t.viewport_line(0);
+        let next = &mut self.first_unchecked[usize::from(t.is_alt_screen())];
+        let first = next.unwrap_or(top).min(top);
+        *next = Some(first.max(top.saturating_sub(self.overlap)));
+        let from = first.checked_sub(1).map(|line| Point {
+            line,
+            col: u16::MAX,
+        });
+        t.search(&self.query, from, Direction::Forward).is_some()
+    }
 }
 
 pub struct Server {
@@ -361,10 +391,8 @@ impl Server {
             }
             Op::Wait(text, timeout) => {
                 let id = place()?.pane;
-                let query = Query::new(&text, Case::Sensitive)
-                    .ok_or_else(|| Failure::invalid("empty query"))?;
+                let mut wait = ScreenWait::new(&text)?;
                 let deadline = Instant::now() + timeout;
-                let mut start = None;
                 world.panes.get_mut(&id).expect("resolved pane").readers += 1;
                 let result = loop {
                     if cancelled.load(Ordering::Relaxed) {
@@ -374,18 +402,7 @@ impl Server {
                         break Err(Failure::missing("pane closed while waiting"));
                     };
                     let alive = pane.process.is_alive();
-                    let matched = pane.process.with_terminal(|t| {
-                        let line = *start.get_or_insert_with(|| t.viewport_line(0));
-                        let from = line
-                            .min(t.viewport_line(0))
-                            .checked_sub(1)
-                            .map(|line| Point {
-                                line,
-                                col: u16::MAX,
-                            });
-                        t.search(&query, from, Direction::Forward).is_some()
-                    });
-                    if matched {
+                    if pane.process.with_terminal(|t| wait.matched(t)) {
                         break Ok(Output::new(
                             "matched",
                             format!(r#"{{"pane":"p{id}","matched":true}}"#),
@@ -412,5 +429,43 @@ impl Server {
                 result
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use termy_engine::TerminalOptions;
+
+    fn screen() -> Terminal {
+        Terminal::new(TerminalOptions {
+            cols: 5,
+            rows: 2,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn leaving_an_alternate_screen_does_not_match_preexisting_scrollback() {
+        let mut t = screen();
+        t.feed(b"old\r\none\r\ntwo\r\n\x1b[?1049h");
+        let mut wait = ScreenWait::new("old").unwrap();
+        assert!(!wait.matched(&t));
+        t.feed(b"\x1b[?1049l");
+        assert!(!wait.matched(&t));
+        t.feed(b"old");
+        assert!(wait.matched(&t));
+    }
+
+    #[test]
+    fn waits_follow_wrapped_output_across_wakes_and_scrolled_off_rows() {
+        let mut t = screen();
+        let mut wait = ScreenWait::new("start-middle-finish").unwrap();
+        t.feed(b"start-");
+        assert!(!wait.matched(&t));
+        t.feed(b"middle-");
+        assert!(!wait.matched(&t));
+        t.feed(b"finish\r\none\r\ntwo\r\n");
+        assert!(wait.matched(&t));
     }
 }
