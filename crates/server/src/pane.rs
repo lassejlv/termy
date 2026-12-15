@@ -21,6 +21,7 @@ pub struct Pane {
     pub grid: (u16, u16),
     history: usize,
     pub keep: bool,
+    explicit_command: bool,
     pub return_to: Option<PaneId>,
     pub readers: usize,
     pub cwd: Option<PathBuf>,
@@ -78,6 +79,7 @@ impl Pane {
             grid,
             history: config.scrollback.lines,
             keep: open.keep,
+            explicit_command: !open.command.is_empty(),
             return_to: None,
             readers: 0,
             cwd,
@@ -89,6 +91,20 @@ impl Pane {
         self.process
             .with_terminal(|t| t.cwd().map(PathBuf::from))
             .or_else(|| self.cwd.clone())
+    }
+
+    pub fn running(&self) -> Option<String> {
+        if self.process.exit_status().is_some()
+            || self
+                .process
+                .with_terminal(|t| t.at_prompt() && t.last_command().is_some())
+        {
+            return None;
+        }
+        let foreground = self.process.foreground_pid().unwrap_or(self.process.pid());
+        (self.explicit_command || foreground != self.process.pid()).then(|| {
+            termy_engine::process_name(foreground).unwrap_or_else(|| "A program".to_owned())
+        })
     }
 
     pub fn unattended(&self, terminal: &mut Terminal) {

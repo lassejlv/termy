@@ -64,7 +64,7 @@ pub struct Term {
     pub confirm: Option<Confirm>,
 
     /// The tab under the pointer in the tab bar.
-    pub tab_hover: Option<usize>,
+    pub tab_hover: Option<u32>,
     /// The tabs show their numbers: the tab switch modifier is held.
     pub tab_hints: bool,
     /// The tab bar shown or hidden by `toggle_tab_bar_visibility`, over `[window] tab_bar`.
@@ -77,6 +77,7 @@ pub struct Term {
     /// Where the panes' area starts down the window: below the band.
     pub area_top: f32,
     pub client: Option<termy_server::Client>,
+    pub tab_input: crate::tab_input::TabInput,
     launch: Option<termy_server::Launch>,
     /// Device pixels a point at the last layout.
     pub scale: f32,
@@ -227,6 +228,7 @@ impl Term {
             area: [0.0; 4],
             area_top: 0.0,
             client: None,
+            tab_input: Default::default(),
             launch: None,
             scale: metrics.scale,
             closed: false,
@@ -387,9 +389,6 @@ impl Term {
 
     /// `[window] tab_bar`, or what `toggle_tab_bar_visibility` set over it.
     pub fn tab_bar(&self) -> TabBar {
-        if self.client.is_some() {
-            return TabBar::Never;
-        }
         if self.tab().rename.is_some() {
             return TabBar::Always;
         }
@@ -591,9 +590,13 @@ pub fn on_area(s: &mut Term, [_, top, w, h]: [f32; 4], tx: &mut Tx) {
 pub fn on_paste(s: &mut Term, text: &str, tx: &mut Tx) {
     tx.instant();
     if tx.focused() == Some(crate::rename::FIELD)
-        && let Some(field) = s.tab_mut().rename.as_mut()
+        && let Some(field) = s.tabs.iter_mut().find_map(|t| t.rename.as_mut())
     {
         field.paste(&text.replace(['\r', '\n'], " "));
+        return;
+    }
+    if s.waiting_for_tab() && s.target.is_none() {
+        s.tab_input(crate::tab_input::Input::Paste(text.to_owned()));
         return;
     }
     if s.pane().search.is_some() {
@@ -645,6 +648,11 @@ pub fn on_close_request(s: &mut Term, tx: &mut Tx) -> CloseResponse {
 fn on_ime(s: &mut Term, ime: &Ime, tx: &mut Tx) -> bool {
     tx.instant();
     match ime {
+        Ime::Commit(text) if s.waiting_for_tab() => {
+            s.preedit = None;
+            s.tab_input(crate::tab_input::Input::Commit(text.clone()));
+            true
+        }
         Ime::Commit(text) if s.pane().search.is_some() => {
             s.search_type(text);
             true

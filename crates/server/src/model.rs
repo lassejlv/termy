@@ -37,6 +37,7 @@ pub struct Viewer {
     pub notify: SyncSender<()>,
     pub dirty: bool,
     pub typing: Vec<(PaneId, String)>,
+    pub controls: Option<crate::tabs::Controls>,
     pub error: Option<String>,
 }
 

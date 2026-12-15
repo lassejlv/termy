@@ -59,8 +59,9 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
         return band_box(band, side, side, tabs.center().child(title));
     }
     for (i, tab) in s.tabs.iter().enumerate() {
+        let id = tab.id;
         let active = i == s.active;
-        let hovered = s.tab_hover == Some(i);
+        let hovered = s.tab_hover == Some(id);
         let focused = tab.focused();
         let fill = if let Some(tint) = focused.tab_color {
             color(tint).alpha(if active {
@@ -133,7 +134,7 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
             );
         }
         title = title.child(match &tab.rename {
-            Some(field) => crate::rename::field(field, i, style, fg),
+            Some(field) => crate::rename::field(field, id, style, fg),
             None => text(crate::title::tab(tab, &s.config.tabs))
                 .font(style)
                 .color(focused.work.title_color.map(color).unwrap_or(if active {
@@ -145,7 +146,11 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
                 .min_w(0.0),
         });
         let mut label = row()
-            .key(format!("tab-{i}"))
+            .key(if s.client.is_some() {
+                format!("tab-t{id}")
+            } else {
+                format!("tab-{i}")
+            })
             .h(CONTROL)
             .px(CLOSE + 8.0)
             .center()
@@ -154,17 +159,17 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
             .max_w(max)
             .radius(6.0)
             .fill(fill)
-            .on_drag(move |s: &mut Term, d: &mut rune::Drag, tx: &mut Tx| s.drag_tab(i, d, tx))
+            .on_drag(move |s: &mut Term, d: &mut rune::Drag, tx: &mut Tx| s.drag_tab(id, d, tx))
             .on_hover_change(move |s: &mut Term, inside: bool, tx: &mut Tx| {
                 tx.instant();
                 if inside {
-                    s.tab_hover = Some(i);
-                } else if s.tab_hover == Some(i) {
+                    s.tab_hover = Some(id);
+                } else if s.tab_hover == Some(id) {
                     s.tab_hover = None;
                 }
             })
             .child(title);
-        if s.tab_drag.as_ref().is_some_and(|d| d.index == i && d.moved) {
+        if s.tab_drag.as_ref().is_some_and(|d| d.id == id && d.moved) {
             label = label.live_offset(&s.tab_offset);
         }
         if s.config.window.progress_indicator
@@ -180,7 +185,9 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
                 .center()
                 .on_press(move |s: &mut Term, tx: &mut Tx| {
                     tx.instant();
-                    s.close_tab(i, tx);
+                    if let Some(index) = s.tabs.iter().position(|t| t.id == id) {
+                        s.close_tab(index, tx);
+                    }
                 })
                 .child(icon(&CLOSE_ICON, 12.0).color(quiet));
             let top = (CONTROL - CLOSE) / 2.0;

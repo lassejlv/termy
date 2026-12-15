@@ -16,6 +16,7 @@ use crate::wire::{self, Reader};
 const CLOSED: u8 = 0;
 const FRAME: u8 = 1;
 const FAILED: u8 = 2;
+const TAB_FRAME: u8 = 3;
 
 fn node(buf: &mut Vec<u8>, tree: &Node) {
     match tree {
@@ -94,7 +95,18 @@ impl Frame {
         self.count = 0;
         self.header.clear();
         let header = &mut self.header;
-        header.push(FRAME);
+        if let Some(controls) = &mut view.controls
+            && (view.dirty || controls.target.is_some())
+        {
+            header.push(TAB_FRAME);
+            wire::number(header, controls.target.take().unwrap_or(u32::MAX));
+            header.push(u8::from(std::mem::take(&mut controls.raise)));
+            let (tab, program) = controls.confirm.take().unwrap_or_default();
+            wire::number(header, tab);
+            wire::text(header, &program);
+        } else {
+            header.push(FRAME);
+        }
         wire::text(header, view.error.take().as_deref().unwrap_or_default());
         wire::number(header, view.typing.len() as u32);
         for (id, text) in view.typing.drain(..) {
@@ -187,6 +199,10 @@ pub struct Receiver {
     pub changed: bool,
     pub typing: Vec<(PaneId, String)>,
     pub error: Option<String>,
+    pub controls: bool,
+    pub tab_target: Option<PaneId>,
+    pub raise: bool,
+    pub confirm_close: Option<(u32, String)>,
     header: Vec<u8>,
     data: Vec<u8>,
     events: Vec<u8>,
@@ -196,10 +212,21 @@ impl Receiver {
     pub fn read(&mut self, mut socket: impl Read) -> io::Result<bool> {
         wire::receive(&mut socket, &mut self.header, wire::REQUEST_LIMIT)?;
         let mut reader = Reader(&self.header);
+        self.tab_target = None;
+        self.raise = false;
         match reader.byte()? {
             CLOSED => return Ok(false),
             FAILED => return Err(io::Error::other(reader.text()?.to_owned())),
             FRAME => {}
+            TAB_FRAME => {
+                self.controls = true;
+                let target = reader.number()?;
+                self.tab_target = (target != u32::MAX).then_some(target);
+                self.raise = reader.byte()? != 0;
+                let tab = reader.number()?;
+                let program = reader.text()?;
+                self.confirm_close = (tab != 0).then(|| (tab, program.to_owned()));
+            }
             _ => return Err(wire::invalid()),
         }
         let error = reader.text()?;
@@ -209,8 +236,8 @@ impl Receiver {
                 .push((reader.number()?, reader.text()?.to_owned()));
         }
         let count = reader.number()?;
-        self.changed = count > 0;
-        if self.changed {
+        self.changed = count > 0 || self.tab_target.is_some();
+        if count > 0 {
             self.layout.session = reader.number()?;
             self.layout.active = reader.number()? as usize;
             if self.layout.active >= count as usize {

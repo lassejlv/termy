@@ -82,15 +82,19 @@ pub fn dispatch() -> Option<u8> {
 }
 
 fn request(args: &[String]) -> Result<Reply> {
+    let source = std::env::var("TERMY_PANE")
+        .ok()
+        .and_then(|s| Kind::Pane.target(&s).ok())
+        .map(|p| p.id);
+    request_from(args, source)
+}
+
+pub(crate) fn request_from(args: &[String], source: Option<u32>) -> Result<Reply> {
     let directory = std::env::current_dir().ok();
     let cwd = directory
         .as_deref()
         .and_then(Path::to_str)
         .unwrap_or_default();
-    let source = std::env::var("TERMY_PANE")
-        .ok()
-        .and_then(|s| Kind::Pane.target(&s).ok())
-        .map(|p| p.id);
     let req = Request::parse(args, Path::new(cwd), source).map_err(Failure::invalid)?;
     if let Op::Create(_, open) = &req.op
         && let Some(path) = &open.cwd

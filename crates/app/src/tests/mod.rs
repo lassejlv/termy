@@ -17,7 +17,8 @@ fn runtime(output: &str) -> Runtime<Term> {
 }
 
 fn runtime_with(output: &str, prepare: impl FnOnce(&mut Term) + 'static) -> Runtime<Term> {
-    let config = Config::default();
+    let mut config = Config::default();
+    config.window.tab_bar = termy_engine::config::TabBar::Auto;
     let metrics = Metrics::measure(&config, 2.0);
     let spec = app::spec(&metrics);
     let size = (spec.size.0, spec.size.1 + titlebar());
@@ -378,6 +379,7 @@ fn the_working_directory_follows_osc_7() {
 mod bidi;
 mod clipboard;
 mod extras;
+mod host_tabs;
 mod input;
 mod links;
 mod live;

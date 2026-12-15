@@ -43,6 +43,7 @@ mod search;
 mod searchbar;
 mod server;
 mod status;
+mod tab_input;
 mod tabbar;
 mod tabs;
 #[cfg(test)]
@@ -75,7 +76,6 @@ fn main() {
     trace::started();
     // The Wayland app_id and X11 WM_CLASS, named like assets/linux/<id>.desktop.
     rune::set_app_id("com.lassevestergaard.termy");
-    rune::prewarm_gpu();
     let cwd = std::env::current_dir().ok();
     let launch = match platform::launch::Launch::parse(rune::extra_args(), cwd.as_deref()) {
         Ok(launch) => launch,
@@ -84,7 +84,24 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let launch = termy_server::Launch {
+        cwd: launch.dir,
+        command: launch.command,
+        new_tab: launch.tab,
+        ..Default::default()
+    };
     let headless = rune::is_headless();
+    if !headless && launch.new_tab {
+        match launch.forward_tab() {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("termy: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    rune::prewarm_gpu();
     if !headless {
         rune::url_schemes(["termy"]);
         if !rune::single_instance(&server::instance_id()) {
@@ -115,12 +132,6 @@ fn main() {
         since: 0.0,
         alert,
     });
-    let launch = termy_server::Launch {
-        cwd: launch.dir,
-        command: launch.command,
-        new_tab: launch.tab,
-        ..Default::default()
-    };
     let app = app::app(config, launch, notice);
     if headless {
         app.run();
