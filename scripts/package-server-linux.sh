@@ -33,35 +33,8 @@ awk '
 manifest="$work/Cargo.toml"
 cp "$root/Cargo.lock" "$work/Cargo.lock"
 cargo metadata --format-version 1 --filter-platform "$target" --manifest-path "$manifest" > "$work/metadata.json"
-python3 - "$root" "$work" <<'PY'
-import json, sys, tomllib
-from pathlib import Path
-
-root, work = map(Path, sys.argv[1:])
-
-def locked(directory):
-    packages = tomllib.loads((directory / "Cargo.lock").read_text())["package"]
-    return {(p["name"], p["version"], p.get("source"), p.get("checksum")) for p in packages}
-
-if not locked(work) <= locked(root):
-    sys.exit("headless dependencies differ from the workspace lockfile")
-
-with (work / "third-party-LICENSES").open("wb") as notices:
-    for package in json.loads((work / "metadata.json").read_text())["packages"]:
-        if package["name"] in ("termy-server", "termy-engine"):
-            continue
-        if not (package["source"] or "").startswith("registry+"):
-            sys.exit("unexpected non-registry dependency")
-        source = Path(package["manifest_path"]).parent
-        files = sorted(source.glob("LICENSE*")) + sorted(source.glob("NOTICE*"))
-        if package["name"] == "aws-lc-sys":
-            files.extend(sorted((source / "aws-lc/third_party").rglob("LICENSE")))
-        if not files:
-            sys.exit(f"missing licenses for {package['name']}")
-        for path in files:
-            header = f"\n{package['name']} {package['version']} / {path.relative_to(source)}\n\n"
-            notices.write(header.encode() + path.read_bytes() + b"\n")
-PY
+python3 "$root/scripts/server-licenses.py" "$root/Cargo.lock" "$work/Cargo.lock" \
+  < "$work/metadata.json" > "$work/third-party-LICENSES"
 
 cc="CC_${target//-/_}"
 if [[ -z "${!cc:-}" ]]; then

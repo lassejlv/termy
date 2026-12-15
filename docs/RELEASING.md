@@ -19,6 +19,18 @@ git tag -a vX.Y.Z -m "Termy X.Y.Z"
 
 Packages build with the `dist` profile (`Cargo.toml`): fat LTO, one codegen unit, stripped.
 It takes about twice as long as `--release`, which stays the everyday build.
+Mac and Linux packaging use Python 3 to collect the server's dependency notices, including
+the TLS provider, from the locked Cargo sources.
+
+For an isolated Linux remote CLI regression test, run the following as a normal user with
+unprivileged user, mount and network namespaces enabled, Python 3, iproute2, util-linux
+and `/usr/bin/tailscale` installed. No daemon login is needed: inside the test's private
+mount namespace a fixture covers that executable. Two private network namespaces exercise
+real TLS and PTYs without routing to any live network.
+
+```sh
+cargo test -p termy-server --test remote -- --ignored
+```
 
 ## 2. Linux (x86_64 or aarch64, built on that architecture)
 
