@@ -1,0 +1,154 @@
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct Home(PathBuf);
+
+impl Home {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        let path = PathBuf::from(format!(
+            "/tmp/termy-personal-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        Self(path)
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_termy-headless"));
+        cmd.env_clear()
+            .env("HOME", &self.0)
+            .env("PATH", "/usr/bin:/bin")
+            .env("SHELL", "/bin/sh")
+            .env("TERMY_RUNTIME_DIR", self.0.join("runtime"));
+        cmd
+    }
+
+    fn run(&self, args: &[&str], code: i32) -> Output {
+        let out = self.command().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
+        out
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.run(args, 0);
+        String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = self.command().args(["ctl", "shutdown"]).output();
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn only_valid_local_work_starts_a_missing_host() {
+    let home = Home::new();
+    for args in [
+        &["--version"][..],
+        &["--help"],
+        &["server", "--help"],
+        &["ctl", "new", "--help"],
+        &["ctl", "status"],
+    ] {
+        home.run(args, 0);
+    }
+    for args in [
+        &["-e", "sh"][..],
+        &["ctl", "ls", "--wait"],
+        &["ctl", "session", "new", "--cwd", "/no/such/directory"],
+        &["ctl", "run"],
+        &["server", "start", "--bad"],
+    ] {
+        home.run(args, 2);
+    }
+    home.run(&["ctl", "shutdown"], 3);
+    home.run(&["ctl", "whoami"], 3);
+    assert_eq!(home.ok(&["ctl", "status"]), "stopped");
+    assert!(home.ok(&["ctl", "ls", "--json"]).contains("\"result\":[]"));
+    assert_eq!(home.ok(&["ctl", "status"]), "running");
+    home.ok(&["ctl", "shutdown"]);
+    home.run(&["ctl", "send", "-p", "p1", "hello"], 4);
+    assert_eq!(home.ok(&["ctl", "status"]), "running");
+}
+
+#[test]
+fn status_counts_other_connections_and_detached_sessions_without_promoting_the_host() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let home = Home::new();
+    let status = || home.ok(&["server", "status", "--json"]);
+    let cold = status();
+    assert!(cold.contains(r#""running":false,"pid":null"#), "{cold}");
+    assert!(cold.contains(r#""mode":null"#), "{cold}");
+    home.ok(&["ctl", "ls"]);
+    let empty = status();
+    assert!(empty.contains(r#""mode":"auto""#), "{empty}");
+    assert!(empty.contains(r#""clients":0"#), "{empty}");
+    home.ok(&["server", "start", "--json"]);
+    assert_eq!(status(), empty);
+
+    let mut other = UnixStream::connect(home.0.join("runtime/server.sock")).unwrap();
+    let mut hello = [0; 6];
+    other.read_exact(&mut hello).unwrap();
+    other.write_all(&hello).unwrap();
+    home.ok(&["ctl", "new", "--", "/bin/cat"]);
+    let busy = status();
+    for field in [
+        r#""sessions":1"#,
+        r#""detached":1"#,
+        r#""clients":1"#,
+        r#""sharing":"local""#,
+    ] {
+        assert!(busy.contains(field), "{busy}");
+    }
+    drop(other);
+    home.ok(&["ctl", "shutdown"]);
+    assert_eq!(status(), cold);
+    home.ok(&["server", "start"]);
+    let text = home.ok(&["server", "status"]);
+    assert!(
+        text.contains("kept") && text.contains("local only"),
+        "{text}"
+    );
+}
+
+#[test]
+fn stop_requires_deliberate_confirmation_for_even_one_detached_session() {
+    let home = Home::new();
+    home.run(&["server", "stop"], 3);
+    home.run(&["server", "stop", "--yes"], 3);
+    assert_eq!(home.ok(&["ctl", "status"]), "stopped");
+    home.ok(&["ctl", "new", "--", "/bin/cat"]);
+    let before = home.ok(&["ctl", "ls", "--json"]);
+    for args in [&["server", "stop"][..], &["server", "stop", "--json"]] {
+        let out = home.run(args, 1);
+        let warning = String::from_utf8(out.stderr).unwrap();
+        assert!(out.stdout.is_empty());
+        assert!(
+            warning.contains("detached") && warning.contains("--yes"),
+            "{warning}"
+        );
+        if args.contains(&"--json") {
+            assert!(
+                warning.contains(r#""code":"confirmation_required""#),
+                "{warning}"
+            );
+        }
+    }
+    assert_eq!(home.ok(&["ctl", "ls", "--json"]), before);
+    home.ok(&["server", "stop", "--yes", "--json"]);
+    assert_eq!(home.ok(&["ctl", "status"]), "stopped");
+    home.ok(&["server", "start"]);
+    home.ok(&["server", "stop"]);
+    assert_eq!(home.ok(&["ctl", "status"]), "stopped");
+}

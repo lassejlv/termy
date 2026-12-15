@@ -83,8 +83,8 @@ pub struct World {
     appearance: Option<(bool, ColorScheme)>,
     next: u32,
     wake: Sender<Signal>,
-    mode: Mode,
-    clients: usize,
+    pub mode: Mode,
+    pub clients: usize,
     pub idle_deadline: Option<Instant>,
 }
 

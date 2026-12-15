@@ -23,7 +23,7 @@ pub(crate) fn legacy(mut request: Reader<'_>) -> Result<()> {
             ));
         }
     };
-    let result = crate::cli::request_from(&args, Some(pane))?;
+    let result = crate::cli::control(&args, Some(pane), None)?;
     if result.failed {
         return Err(Failure::invalid(result.text));
     }

@@ -88,8 +88,12 @@ impl Drop for Runtime {
 fn control_is_headless_and_only_creation_starts_the_server() {
     let rt = Runtime::new();
     assert!(rt.ok(&["status", "--json"]).contains("\"running\":false"));
-    assert!(!rt.run(&["ls"]).status.success());
+    assert_eq!(rt.run(&["ls", "--bad"]).status.code(), Some(2));
     assert_eq!(rt.run(&["bogus"]).status.code(), Some(2));
+    assert_eq!(rt.ok(&["status"]), "stopped");
+    assert_eq!(rt.ok(&["ls"]), "");
+    assert_eq!(rt.ok(&["status"]), "running");
+    rt.ok(&["shutdown"]);
     let id = rt.ok(&["session", "new", "work"]);
     assert!(id.starts_with('s'), "{id}");
     let listing = rt.ok(&["ls", "--json"]);

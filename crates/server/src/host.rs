@@ -24,6 +24,11 @@ pub enum Signal {
     Failed(io::Error),
 }
 
+pub enum Shutdown {
+    IfEmpty,
+    Confirmed,
+}
+
 struct ScreenWait {
     query: Query,
     overlap: u64,
@@ -202,6 +207,15 @@ impl Server {
             wire::CONTROL => cli::handle(socket, request, self),
             wire::ATTACH => desktop::serve(socket, request, self),
             wire::NEW_TAB => tabs::forward(socket, self),
+            op @ (wire::SERVER_STATUS | wire::STOP_IF_EMPTY) => {
+                let json = request.byte()? != 0;
+                request.end()?;
+                if op == wire::STOP_IF_EMPTY {
+                    return self.shutdown(socket, json, Shutdown::IfEmpty);
+                }
+                let status = Output::server_status(Some(&self.world()));
+                cli::respond(&mut socket, Reply::render(Ok(status), json))
+            }
             _ => Err(wire::invalid()),
         }
     }
@@ -210,7 +224,22 @@ impl Server {
         self.stopping.load(Ordering::Acquire)
     }
 
-    pub fn shutdown(&self, socket: Stream, json: bool) -> io::Result<()> {
+    pub fn shutdown(&self, mut socket: Stream, json: bool, policy: Shutdown) -> io::Result<()> {
+        let world = self.world();
+        if matches!(policy, Shutdown::IfEmpty) && !world.sessions.is_empty() {
+            let count = world.sessions.len();
+            drop(world);
+            let sessions = if count == 1 { "session" } else { "sessions" };
+            let warning = Failure::new(
+                "confirmation_required",
+                format!(
+                    "refusing to stop: {count} {sessions} would end, including detached ones. Save your work, then run termy server stop --yes to end all sessions"
+                ),
+            );
+            return cli::respond(&mut socket, Reply::render(Err(warning), json));
+        }
+        self.stopping.store(true, Ordering::Release);
+        drop(world);
         self.signals
             .send(Signal::Shutdown(socket, json))
             .map_err(|_| io::ErrorKind::BrokenPipe.into())

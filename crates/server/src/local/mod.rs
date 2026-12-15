@@ -31,6 +31,15 @@ pub enum Mode {
     Persistent,
 }
 
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Automatic => "auto",
+            Self::Persistent => "kept",
+        }
+    }
+}
+
 pub fn absent(err: &io::Error) -> bool {
     matches!(
         err.kind(),

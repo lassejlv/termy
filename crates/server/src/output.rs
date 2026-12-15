@@ -88,6 +88,30 @@ impl Output {
         )
     }
 
+    pub fn server_status(world: Option<&World>) -> Self {
+        let sessions = world.map_or(0, |w| w.sessions.len());
+        let detached = world.map_or(0, |w| {
+            w.sessions.iter().filter(|s| s.viewer.is_none()).count()
+        });
+        let clients = world.map_or(0, |w| w.clients - 1);
+        let mode = world.map(|w| w.mode.as_str());
+        let mut status = Self::status(world.is_some());
+        if let Some(mode) = mode {
+            let _ = write!(status.plain, " (pid {})\nmode: {mode}", std::process::id());
+        }
+        let _ = write!(
+            status.plain,
+            "\nsessions: {sessions} ({detached} detached)\nclients: {clients}\nsharing: local only"
+        );
+        let mode = mode.map_or_else(|| "null".into(), quote);
+        status.json.pop();
+        let _ = write!(
+            status.json,
+            r#","mode":{mode},"sessions":{sessions},"detached":{detached},"clients":{clients},"sharing":"local"}}"#
+        );
+        status
+    }
+
     pub fn done() -> Self {
         Self::new("ok", "{}".into())
     }
