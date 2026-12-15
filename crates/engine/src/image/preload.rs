@@ -23,7 +23,8 @@ impl Preload {
         if self.jobs.len() >= MAX_JOBS {
             return;
         }
-        let Some((cmd, payload)) = command::parse(bytes) else {
+        let pending = self.kitty.as_ref().map(|(cmd, _)| cmd);
+        let Some((cmd, payload)) = command::parse(bytes, pending) else {
             return;
         };
         if !matches!(cmd.action, b't' | b'T' | b'q' | b'f') || cmd.medium != b'd' {

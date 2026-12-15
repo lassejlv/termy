@@ -26,7 +26,6 @@ pub(super) enum Target {
     Frame {
         image: ImageId,
         number: u32,
-        answer: Command,
     },
 }
 
@@ -124,15 +123,9 @@ impl Graphics {
                 },
                 pixels,
             ) => self.finish_image(cmd, order, answer, query, pixels, s),
-            ResultData::Kitty(
-                cmd,
-                Target::Frame {
-                    image,
-                    number,
-                    answer,
-                },
-                pixels,
-            ) => self.finish_frame(cmd, image, number, answer, pixels),
+            ResultData::Kitty(cmd, Target::Frame { image, number }, pixels) => {
+                self.finish_frame(cmd, image, number, pixels)
+            }
             ResultData::Inline(args, Some(mut img)) => {
                 img.screen = s.index;
                 let extent = self.iterm_image(&args, img, s, size);

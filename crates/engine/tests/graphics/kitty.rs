@@ -12,6 +12,56 @@ fn place(p: &ImagePlacement) -> (i32, i32, [f32; 4]) {
 }
 
 #[test]
+fn chunked_frame_replies_identify_the_upload() {
+    let mut t = screen(10, 5, 10, 20);
+    let red = [255, 0, 0, 255];
+    let green = [0, 255, 0, 255];
+    assert_eq!(send(&mut t, "a=T,i=7,s=1,v=1", &red), Some(ok("i=7")));
+    let image = layers(&t)[0].image;
+    assert_eq!(send(&mut t, "a=f,i=7,s=1,v=1,m=1", &green[..3]), None);
+    assert_eq!(send(&mut t, "a=f,m=0", &green[3..]), Some(ok("i=7,r=2")));
+    assert_eq!(t.image(image).unwrap().rgba, red);
+    send(&mut t, "a=a,i=7,c=2", b"");
+    assert_eq!(t.image(image).unwrap().rgba, green);
+}
+
+#[test]
+fn continuation_without_action_edits_the_displayed_frame() {
+    let mut t = screen(10, 5, 10, 20);
+    send(&mut t, "a=T,i=7,s=2,v=1,f=24", b"abcdef");
+    let image = layers(&t)[0].image;
+    let version = t.image(image).unwrap().version;
+    let generation = t.images_generation();
+    assert_eq!(send(&mut t, "a=f,i=7,r=1,s=2,v=1,f=24,m=1", b"abc"), None);
+    assert_eq!(send(&mut t, "m=1", b"xyz"), None);
+    assert_eq!(t.image(image).unwrap().rgba, b"abc\xffdef\xff");
+    assert_eq!(send(&mut t, "m=0", b""), Some(ok("i=7,r=1")));
+    assert_ne!(t.images_generation(), generation);
+    let view = t.image(image).unwrap();
+    assert_ne!(view.version, version);
+    assert_eq!(view.rgba, b"abc\xffxyz\xff");
+    assert_eq!(layers(&t).len(), 1);
+}
+
+#[test]
+fn chunked_frame_errors_respect_quiet_levels() {
+    let mut t = screen(10, 5, 10, 20);
+    send(&mut t, "a=t,i=7,s=1,v=1", b"rgba");
+    let upload = |t: &mut Terminal, first, last, data: &[u8]| {
+        let keys = format!("a=f,i=7,s=1,v=1,m=1,q={first}");
+        assert_eq!(send(t, &keys, b"rgb"), None);
+        send(t, &format!("a=f,m=0,q={last}"), data)
+    };
+    assert_eq!(
+        upload(&mut t, 1, 0, b""),
+        Some(("ENODATA".into(), "i=7,r=2".into()))
+    );
+    assert_eq!(upload(&mut t, 2, 0, b""), None);
+    assert_eq!(upload(&mut t, 0, 2, &[0; 16]), None);
+    assert_eq!(upload(&mut t, 1, 0, b"a"), None);
+}
+
+#[test]
 fn image_put() {
     let mut t = screen(10, 5, 10, 20);
     assert_eq!(put_image(&mut t, 1, CW, CH, Put::default()), "OK");
