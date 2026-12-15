@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 pub use std::os::unix::net::UnixStream as Stream;
 
-use super::private::{self, Access, denied, uid};
+use super::Access;
+use super::private::{self, denied, uid};
 
 unsafe extern "C" {
     fn setsid() -> i32;

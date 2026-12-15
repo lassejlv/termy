@@ -11,6 +11,7 @@ use crate::wire::{self, Reader};
 const SERVER_HELP: &str = "\
 Usage: termy server start [--json]         Start a kept server or reuse the current one
        termy server status [--json]        Show mode, sessions, other clients and sharing
+       termy server logs [--follow] [--json]  Read private server lifecycle events
        termy server stop [--yes] [--json]  End every session and stop the server
 
 Start opens no window or shell and never changes a running server's lifetime.
@@ -123,6 +124,8 @@ fn server(args: &[String], json: bool) -> Result<Reply> {
     match words.as_slice() {
         ["start"] => control(args, None, None),
         ["status"] => inspect(json),
+        ["logs"] => crate::logs::read(json),
+        ["logs", "--follow"] => crate::logs::follow(json),
         ["stop"] => {
             let mut socket = local::connect(None).map_err(unavailable)?;
             wire::send(&mut socket, &[wire::STOP_IF_EMPTY, u8::from(json)])?;

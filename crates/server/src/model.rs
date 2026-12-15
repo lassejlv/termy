@@ -348,6 +348,7 @@ impl World {
                     viewer: None,
                     grid: size,
                 });
+                let _ = self.wake.send(Signal::Sessions(self.sessions.len()));
                 self.current(self.sessions.len() - 1)
             }
             Kind::Tab => {
@@ -530,6 +531,7 @@ impl World {
             self.fit_history(at.session);
         } else {
             let removed = self.sessions.remove(at.session);
+            let _ = self.wake.send(Signal::Sessions(self.sessions.len()));
             self.panes.retain(|_, p| p.session != removed.id);
             let next = self.sessions.iter().rposition(|s| s.viewer.is_none());
             if kind == Kind::Session

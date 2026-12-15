@@ -3,6 +3,8 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
+use super::Access;
+
 unsafe extern "C" {
     fn geteuid() -> u32;
 }
@@ -17,12 +19,6 @@ pub fn denied(path: &Path) -> io::Error {
         io::ErrorKind::PermissionDenied,
         format!("unsafe Termy path: {}", path.display()),
     )
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Access {
-    Inspect,
-    Create,
 }
 
 pub fn absolute(name: &str) -> Option<PathBuf> {

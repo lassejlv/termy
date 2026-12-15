@@ -13,12 +13,14 @@ use crate::command::{INPUT_LIMIT, Kind, Op, Request};
 use crate::input::Stroke;
 use crate::layout::PaneId;
 use crate::local::{self, Listener, Mode, Stream};
+use crate::logs::{self, Event};
 use crate::model::{Place, World};
 use crate::output::{Failure, Output, Reply, Result, capture, exit_code, quote};
 use crate::{cli, desktop, tabs, wire};
 
 pub enum Signal {
     Output(PaneId),
+    Sessions(usize),
     IdleChanged,
     Shutdown(Stream, bool),
     Failed(io::Error),
@@ -77,6 +79,7 @@ impl Drop for Connection {
 pub fn serve(mode: Mode) -> io::Result<()> {
     let (listener, guard) = Listener::bind()?;
     local::report_bound()?;
+    let _ = logs::record(Event::Started(mode));
     let (signals, receive) = mpsc::channel();
     let server = Arc::new(Server {
         world: Mutex::new(World::new(signals.clone(), mode, Config::load().0)),
@@ -104,6 +107,9 @@ pub fn serve(mode: Mode) -> io::Result<()> {
         };
         match signal {
             Signal::Output(id) => server.output(id),
+            Signal::Sessions(count) => {
+                let _ = logs::record(Event::Sessions(count));
+            }
             Signal::IdleChanged => {
                 let world = server.world();
                 deadline = world.idle_deadline;
@@ -136,6 +142,13 @@ pub fn serve(mode: Mode) -> io::Result<()> {
     if !termy_engine::pty::wait_for_reapers(std::time::Duration::from_secs(5)) {
         error = Some(io::Error::other("timed out waiting for PTY cleanup"));
     }
+    let _ = logs::record(if error.is_some() {
+        Event::Failed
+    } else if reply.is_some() {
+        Event::Stopped
+    } else {
+        Event::Idle
+    });
     #[cfg(unix)]
     drop(guard);
     #[cfg(windows)]

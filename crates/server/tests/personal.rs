@@ -210,3 +210,100 @@ fn default_clients_find_the_private_xdg_or_state_socket() {
         assert_eq!(status.stdout, initial, "{name}: {status:?}");
     }
 }
+
+#[test]
+fn private_logs_follow_host_events_but_never_record_shell_or_control_data() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Child, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct Follower(Child);
+
+    impl Drop for Follower {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let home = Home::new();
+    let logs = || home.ok(&["server", "logs"]);
+    assert_eq!(logs(), "");
+    home.run(&["server", "logs", "--unknown"], 2);
+    assert_eq!(home.ok(&["ctl", "status"]), "stopped");
+
+    home.ok(&["server", "start"]);
+    let mut follow = Follower(
+        home.command()
+            .args(["server", "logs", "--follow"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let (send, lines) = mpsc::channel();
+    let stdout = follow.0.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            send.send(line.unwrap()).unwrap();
+        }
+    });
+    let next = || lines.recv_timeout(Duration::from_secs(5)).unwrap();
+    let first = next();
+    assert!(first.contains("started mode=kept"), "{first}");
+    home.ok(&[
+        "ctl",
+        "new",
+        "private-name",
+        "--",
+        "sh",
+        "-c",
+        "echo private-output; exec cat",
+    ]);
+    home.ok(&["ctl", "send", "--enter", "private-input"]);
+    home.ok(&["ctl", "wait", "private-output"]);
+    home.ok(&["ctl", "wait", "private-input"]);
+    let second = next();
+    home.ok(&["server", "stop", "--yes"]);
+    let last = next();
+    drop(follow);
+    reader.join().unwrap();
+    assert!(second.contains("sessions=1"), "{second}");
+    assert!(last.contains("stopped reason=requested"), "{last}");
+    let text = logs();
+    assert_eq!(text, format!("{first}\n{second}\n{last}"));
+    assert!(!text.contains("private-"), "{text}");
+    assert!(
+        home.ok(&["server", "logs", "--json"])
+            .contains(r#""result":{"text":"#)
+    );
+    assert_eq!(home.ok(&["ctl", "status"]), "stopped");
+
+    let state = home.0.join(".local/state/termy");
+    assert_eq!(
+        fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let log = fs::read_dir(&state)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(
+        fs::metadata(&log).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    fs::rename(&log, state.join("unrelated")).unwrap();
+    std::os::unix::fs::symlink("unrelated", &log).unwrap();
+    home.run(&["server", "logs"], 3);
+    home.ok(&["server", "start"]);
+    home.ok(&["server", "stop"]);
+    assert_eq!(
+        fs::read_to_string(state.join("unrelated"))
+            .unwrap()
+            .trim_end(),
+        text
+    );
+}

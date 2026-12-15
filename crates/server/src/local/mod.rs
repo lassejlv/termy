@@ -33,6 +33,12 @@ pub enum Mode {
     Persistent,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Inspect,
+    Create,
+}
+
 impl Mode {
     pub fn as_str(self) -> &'static str {
         match self {
