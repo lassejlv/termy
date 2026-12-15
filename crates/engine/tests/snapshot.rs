@@ -87,3 +87,19 @@ fn no_completed_or_cancelled_string_payloads_in_snapshots() {
         assert!(!t.encode_snapshot().windows(8).any(|s| s == b"c2VjcmV0"));
     }
 }
+
+#[test]
+fn parked_cursor_and_explicit_save_survive_checkpoint_and_reflow() {
+    for mode in [47, 1047] {
+        let mut t = terminal();
+        // DECSC at column two, then park the live cursor after the sixth letter.
+        t.feed(format!("ab\x1b7cdef\x1b[?{mode}h\x1b[Halt").as_bytes());
+        let mut restored = Terminal::decode_snapshot(&t.encode_snapshot()).unwrap();
+        restored.resize(4, 4);
+        restored.feed(format!("\x1b[?{mode}lX").as_bytes());
+        assert_eq!(restored.text(), "abcd\nefX", "mode {mode}, parked cursor");
+
+        restored.feed(b"\x1b8Y");
+        assert_eq!(restored.text(), "abYd\nefX", "mode {mode}, explicit save");
+    }
+}

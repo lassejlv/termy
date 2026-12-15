@@ -225,6 +225,29 @@ fn image_layers_split_only_while_an_image_is_between_fills_and_text() {
 }
 
 #[test]
+fn double_width_row_splits_its_background_only_for_middle_layer_images() {
+    let mut rt = runtime("\x1b#6\x1b[44mwide\r");
+    assert!(rt.find("double-0").is_some());
+    assert!(rt.find("double-background-0").is_none());
+
+    // Replace the same image on the same row, changing only its z-index.
+    for (z, split) in [
+        (-1, true),
+        (0, false),
+        (-1_073_741_824, true),
+        (-1_073_741_825, false),
+    ] {
+        feed(
+            &mut rt,
+            &format!("\x1b_Ga=T,f=24,s=1,v=1,i=1,C=1,z={z},q=2;/wAA\x1b\\"),
+        );
+        assert!(rt.find("double-0").is_some(), "z={z}");
+        assert_eq!(rt.find("double-background-0").is_some(), split, "z={z}");
+        assert_eq!(rt.find("grid-bg").is_some(), split, "z={z}");
+    }
+}
+
+#[test]
 fn block_cursor_reuses_the_rendered_row_until_its_ink_changes() {
     let mut rt = runtime("\x1b[2 q╭\r");
     let block = rt.state.pane().screen.block.clone().unwrap();

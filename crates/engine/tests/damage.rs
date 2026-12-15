@@ -149,3 +149,29 @@ fn partial_redraw_and_independent_rotations() {
     assert_eq!(t.damage().changed_columns(3), Some(0..80));
     assert_eq!(t.damage().changed_columns(5), Some(0..80));
 }
+
+#[test]
+fn scroll_history_overflow_invalidates_reuse_for_one_frame() {
+    let mut t = term(8, 6);
+    t.clear_damage();
+    // Disjoint regions keep adjacent moves from coalescing.
+    for _ in 0..16 {
+        t.feed(b"\x1b[1;3r\x1b[S\x1b[4;6r\x1b[T");
+    }
+    assert_eq!(t.damage().scrolls().len(), 32);
+    t.feed(b"\x1b[1;3r\x1b[S");
+    let damage = t.damage();
+    assert!(damage.is_all());
+    assert!(damage.scrolls().is_empty());
+    assert!(damage.scroll().is_none());
+    for y in 0..t.rows() {
+        assert_eq!(damage.source_row(y), None);
+        assert_eq!(damage.changed_columns(y), Some(0..t.cols()));
+    }
+
+    t.clear_damage();
+    t.feed(b"\x1b[S");
+    assert_eq!(t.damage().source_row(0), Some(1));
+    assert_eq!(t.damage().changed_columns(2), Some(0..8));
+    assert_eq!(t.damage().changed_columns(3), None);
+}

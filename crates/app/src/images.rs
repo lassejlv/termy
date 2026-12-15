@@ -197,6 +197,23 @@ mod tests {
     }
 
     #[test]
+    fn reset_replaces_cached_pixels_even_without_an_intermediate_frame() {
+        let mut t = terminal();
+        let mut images = Images::default();
+        for (payload, expected) in [("/wAA", [255, 0, 0, 255]), ("AP8A", [0, 255, 0, 255])] {
+            // Same client ID, placement and dimensions. RIS and the upload
+            // arrive together, so the renderer never sees an empty screen.
+            t.feed(format!("\x1bc\x1b_Ga=T,f=24,s=1,v=1,i=1,q=2;{payload}\x1b\\").as_bytes());
+            assert!(images.sync(&t, false));
+            assert_eq!(images.placements.len(), 1);
+            assert_eq!(images.textures.len(), 1);
+            let id = images.placements[0].image;
+            assert_eq!(images.textures[&id].1.rgba(), expected);
+            assert!(!images.sync(&t, false));
+        }
+    }
+
+    #[test]
     fn scrolling_alone_brings_history_images_back_into_view() {
         let mut t = terminal();
         let mut images = Images::default();
