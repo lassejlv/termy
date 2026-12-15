@@ -110,6 +110,22 @@ aur-build version="":
 aur-install version="":
     ./scripts/aur/build-local.sh install "{{ version }}"
 
+# Build the Nix package (mirrors .github/workflows/nix.yml)
+nix-build:
+    nix build -L .#
+
+# Check the flake (evaluates outputs and builds packages)
+nix-check:
+    nix flake check -L
+
+# Enter the Nix dev shell (Rust toolchain + system deps)
+nix-develop:
+    nix develop
+
+# Run Termy from the Nix package
+nix-run *args:
+    nix run .# -- {{ args }}
+
 generate-keybindings-doc:
     cargo run -p termy_cli --bin xtask -- generate-keybindings-doc
 

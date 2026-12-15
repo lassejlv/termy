@@ -41,6 +41,9 @@ Clone and verify the workspace:
 cargo check --workspace
 ```
 
+With Nix (Linux), `nix develop` provides the Rust toolchain and system
+dependencies, and `just nix-build` builds the package.
+
 ### Windows prerequisites
 
 - [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/) (2022 or newer) with the **Desktop development with C++** workload: the MSVC toolset and a Windows 10/11 SDK. Release builds compile GPUI's shaders with the SDK's `fxc.exe`. Add the **MSVC ARM64 build tools** component, plus [LLVM](https://github.com/llvm/llvm-project/releases) (`clang` on `PATH`, needed by `ring`), to build for `aarch64-pc-windows-msvc`.

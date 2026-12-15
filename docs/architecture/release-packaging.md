@@ -13,6 +13,7 @@ Release packaging is rooted in `scripts/`. GitHub release workflows should call 
 - release artifact CI: `.github/workflows/release.yml`
 - GitHub macOS signing setup: `docs/architecture/macos-release-signing.md`
 - stable release finalization and AUR dispatch: `.github/workflows/finalize-stable-release.yml`
+- Nix package: `flake.nix` (CI: `.github/workflows/nix.yml`)
 
 The app version used by packaging scripts comes from `crates/desktop_app/Cargo.toml` unless an explicit version is passed.
 

@@ -14,6 +14,7 @@
       system:
       let
         pkgs = import nixpkgs { inherit system; };
+        version = (builtins.fromTOML (builtins.readFile ./crates/desktop_app/Cargo.toml)).package.version;
 
         nativeBuildInputs = with pkgs; [
           cargo
@@ -40,7 +41,7 @@
 
         termy = pkgs.rustPlatform.buildRustPackage {
           pname = "termy";
-          version = "latest";
+          inherit version;
           src = pkgs.lib.cleanSource self;
 
           cargoLock = {
@@ -62,7 +63,7 @@
 
           meta = {
             description = "A fast, minimal terminal emulator built with GPUI and Termy's custom terminal engine";
-            homepage = "https://github.com/termy-org/termy";
+            homepage = "https://github.com/lassejlv/termy";
             license = pkgs.lib.licenses.mit;
             mainProgram = "termy";
             platforms = [

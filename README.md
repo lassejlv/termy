@@ -45,6 +45,12 @@ Termy is a Rust workspace. Build and launch the desktop app with:
 cargo run --release -p termy
 ```
 
+With Nix (Linux):
+
+```bash
+nix run .#
+```
+
 See the [installation guide](https://termy.sh/docs/getting-started/installation) for platform-specific steps.
 
 ## What you can shape
