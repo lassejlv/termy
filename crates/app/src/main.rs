@@ -65,7 +65,7 @@ fn main() {
         .is_some_and(|a| a == "-h" || a == "--help")
     {
         println!(
-            "Usage: termy [--new-tab] [--working-directory DIR | DIR] [-e PROGRAM ARGS...]\n       termy ctl --help   Control sessions, tabs and panes\n"
+            "Usage: termy [--new-tab] [--working-directory DIR | DIR] [-e PROGRAM ARGS...]\n       termy server start   Start or reuse the local server\n       termy ctl --help     Control sessions, tabs and panes\n"
         );
         if cfg!(any(debug_assertions, feature = "tooling")) {
             rune::extra_args();

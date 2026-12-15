@@ -23,6 +23,19 @@ fn isolated(test: impl FnOnce(&Runtime)) {
 }
 
 #[test]
+fn a_new_tab_falls_back_to_a_window_if_the_host_retires_before_greeting() {
+    isolated(|rt| {
+        rt.ok(&["shutdown"]);
+        let listener = UnixListener::bind(rt.0.join("server.sock")).unwrap();
+        let host = std::thread::spawn(move || {
+            listener.accept().unwrap();
+        });
+        assert!(!Launch::default().forward_tab().unwrap());
+        host.join().unwrap();
+    });
+}
+
+#[test]
 fn desktop_tab_actions_edit_only_the_attached_session() {
     isolated(|rt| {
         let mut display = Display::open(Launch::default());

@@ -187,7 +187,7 @@ fn accept_checkpoint(socket: &mut Stream) -> io::Result<()> {
 pub(crate) fn serve(
     mut socket: Stream,
     mut request: Reader<'_>,
-    server: Arc<Server>,
+    server: &Arc<Server>,
 ) -> io::Result<()> {
     offer_checkpoint(&mut socket, request.number()?)?;
     let grid = request.number()?;
@@ -228,7 +228,7 @@ pub(crate) fn serve(
         }
         id
     };
-    let source = Arc::clone(&server);
+    let source = Arc::clone(server);
     let output = thread::Builder::new()
         .name("termy-display".into())
         .spawn(move || {
@@ -252,7 +252,7 @@ pub(crate) fn serve(
             let Some(index) = world.viewing(id) else {
                 break;
             };
-            if let Err(e) = input(&server, &mut world, index, Reader(&buf)) {
+            if let Err(e) = input(server, &mut world, index, Reader(&buf)) {
                 let session = &mut world.sessions[index];
                 if let Some(viewer) = &mut session.viewer {
                     viewer.error = Some(e.message);
@@ -542,7 +542,7 @@ impl Drop for Client {
 }
 
 fn read_updates(launch: Launch, input: &Arc<Outbox>, updates: &Arc<Events>) -> io::Result<()> {
-    let mut socket = local::connect(true)?;
+    let mut socket = local::connect(Some(local::Mode::Automatic))?;
     input.connect(socket.try_clone()?)?;
     wire::send(&mut socket, &launch.message(wire::ATTACH))?;
     accept_checkpoint(&mut socket)?;
