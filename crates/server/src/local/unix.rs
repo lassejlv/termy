@@ -5,7 +5,7 @@ use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub use std::os::unix::net::UnixStream as Stream;
 
@@ -123,14 +123,17 @@ impl Listener {
             .truncate(false)
             .mode(0o600)
             .open(lock_path)?;
-        let mut startup = super::Startup::new();
+        let deadline = Instant::now() + super::START_TIMEOUT;
+        let mut delay = Duration::from_millis(2);
         loop {
             match lock.try_lock() {
                 Ok(()) => break,
                 Err(std::fs::TryLockError::WouldBlock) => {
-                    if !connect().is_err_and(|e| super::absent(&e)) || !startup.retry() {
+                    if Instant::now() >= deadline || !connect().is_err_and(|e| super::absent(&e)) {
                         return Err(io::ErrorKind::AddrInUse.into());
                     }
+                    std::thread::sleep(delay);
+                    delay = (delay * 2).min(Duration::from_millis(50));
                 }
                 Err(std::fs::TryLockError::Error(e)) => return Err(e),
             }

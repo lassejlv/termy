@@ -45,6 +45,8 @@ fn simultaneous_explicit_starts_reuse_the_same_empty_host() {
     }
     assert_eq!(rt.ok(&["status", "--json"]), expected);
     assert_eq!(rt.ok(&["ls"]), "");
+    rt.ok(&["shutdown"]);
+    assert_eq!(rt.ok(&["status"]), "stopped");
 }
 
 #[test]
@@ -77,25 +79,54 @@ fn start_keeps_only_a_new_host_running_when_empty() {
     assert_ne!(auto.ok(&["start", "--json"]), original);
 }
 
+fn during_handshake(rt: &Runtime, cmd: &mut Command) -> (std::process::Child, UnixStream) {
+    let endpoint = rt.0.join("server.sock");
+    let listener = UnixListener::bind(&endpoint).unwrap();
+    let child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (mut pending, _) = listener.accept().unwrap();
+    pending
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    pending.read_exact(&mut [0; 6]).unwrap();
+    drop(listener);
+    fs::remove_file(endpoint).unwrap();
+    (child, pending)
+}
+
 #[test]
 fn a_start_can_cross_idle_shutdown_before_the_handshake() {
     let rt = Runtime::new();
     let lock = fs::File::create(rt.0.join("server.lock")).unwrap();
     lock.lock().unwrap();
-    let endpoint = rt.0.join("server.sock");
-    let listener = UnixListener::bind(&endpoint).unwrap();
-    let child = server(&rt, &["start"])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let (pending, _) = listener.accept().unwrap();
-    drop(listener);
-    fs::remove_file(endpoint).unwrap();
+    let (child, pending) = during_handshake(&rt, &mut server(&rt, &["start"]));
     drop(pending);
     std::thread::sleep(Duration::from_millis(75));
     drop(lock);
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(rt.ok(&["status"]), "running");
+}
+
+#[test]
+fn a_partial_incompatible_greeting_does_not_start_a_replacement() {
+    let rt = Runtime::new();
+    let (child, mut pending) = during_handshake(&rt, &mut server(&rt, &["start"]));
+    pending.write_all(b"NO").unwrap();
+    drop(pending);
+    assert_eq!(child.wait_with_output().unwrap().status.code(), Some(3));
+    assert_eq!(rt.ok(&["status"]), "stopped");
+}
+
+#[test]
+fn a_lost_handshake_does_not_redirect_shutdown_to_a_new_host() {
+    let rt = Runtime::new();
+    let (child, pending) = during_handshake(&rt, rt.ctl().arg("shutdown"));
+    let replacement = rt.ok(&["start", "--json"]);
+    drop(pending);
+    assert_eq!(child.wait_with_output().unwrap().status.code(), Some(3));
+    assert_eq!(rt.ok(&["status", "--json"]), replacement);
 }

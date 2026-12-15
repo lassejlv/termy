@@ -71,6 +71,7 @@ impl Drop for Connection {
 
 pub fn serve(mode: Mode) -> io::Result<()> {
     let (listener, guard) = Listener::bind()?;
+    local::report_bound()?;
     let (signals, receive) = mpsc::channel();
     let server = Arc::new(Server {
         world: Mutex::new(World::new(signals.clone(), mode, Config::load().0)),
@@ -176,6 +177,8 @@ impl Server {
             }
             let mut world = self.world();
             if self.stopping() {
+                drop(world);
+                drop(listener);
                 return Ok(());
             }
             world.connected();

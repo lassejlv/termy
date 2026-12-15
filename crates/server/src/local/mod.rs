@@ -3,7 +3,8 @@
 
 use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use crate::wire::MAGIC;
 
@@ -21,6 +22,8 @@ pub use platform::{Listener, Stream};
 pub const SERVER_ARG: &str = "--termy-server";
 pub const PERSISTENT_ARG: &str = "--persistent";
 pub const TIMEOUT: Duration = Duration::from_secs(10);
+const READY: &[u8] = b"ready\n";
+const START_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mode {
@@ -51,19 +54,20 @@ pub fn resource_limit(err: &io::Error) -> bool {
 }
 
 pub fn connect(start: Option<Mode>) -> io::Result<Stream> {
-    use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
-
     match open(start) {
-        Err(e)
-            if matches!(
-                e.kind(),
-                BrokenPipe | ConnectionAborted | ConnectionReset | UnexpectedEof
-            ) =>
-        {
-            open(start)
-        }
+        Err(e) if start.is_some() && retired(&e) => open(start),
         result => result,
     }
+}
+
+fn retired(error: &io::Error) -> bool {
+    use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+
+    absent(error)
+        || matches!(
+            error.kind(),
+            BrokenPipe | ConnectionAborted | ConnectionReset | UnexpectedEof
+        )
 }
 
 fn open(start: Option<Mode>) -> io::Result<Stream> {
@@ -75,69 +79,54 @@ fn open(start: Option<Mode>) -> io::Result<Stream> {
     Ok(stream)
 }
 
-struct Startup {
-    deadline: Instant,
-    delay: Duration,
-}
-
-impl Startup {
-    fn new() -> Self {
-        Self {
-            deadline: Instant::now() + Duration::from_secs(5),
-            delay: Duration::from_millis(2),
-        }
-    }
-
-    fn retry(&mut self) -> bool {
-        if Instant::now() >= self.deadline {
-            return false;
-        }
-        std::thread::sleep(self.delay);
-        self.delay = (self.delay * 2).min(Duration::from_millis(50));
-        true
-    }
-}
-
 fn launch(mode: Mode) -> io::Result<Stream> {
     let mut command = Command::new(std::env::current_exe()?);
     command
         .arg(SERVER_ARG)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null());
     if mode == Mode::Persistent {
         command.arg(PERSISTENT_ARG);
     }
     platform::detach(&mut command);
     let mut child = command.spawn()?;
-    let mut startup = Startup::new();
-    loop {
-        match platform::connect() {
-            Ok(stream) => {
-                let _ = std::thread::Builder::new()
-                    .name("termy-server-wait".into())
-                    .spawn(move || {
-                        let _ = child.wait();
-                    });
-                return Ok(stream);
+    let mut pipe = child.stdout.take().expect("piped server stdout");
+    let (notify, ready) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("termy-server-wait".into())
+        .spawn(move || {
+            let mut ack = [0; READY.len()];
+            let bound = pipe.read_exact(&mut ack).is_ok() && ack == READY;
+            drop(pipe);
+            if bound {
+                let _ = notify.send(true);
             }
-            Err(e) if absent(&e) => {
-                if child.try_wait()?.is_some_and(|status| !status.success()) || !startup.retry() {
-                    return Err(io::Error::other(format!(
-                        "could not start local server: {e}"
-                    )));
-                }
+            let status = child.wait();
+            if !bound {
+                let _ = notify.send(status.is_ok_and(|s| s.success()));
             }
-            Err(e) => return Err(e),
-        }
+        })?;
+    if ready.recv_timeout(START_TIMEOUT) != Ok(true) {
+        return Err(io::Error::other("could not start local server"));
     }
+    platform::connect()
+}
+
+pub fn report_bound() -> io::Result<()> {
+    let mut pipe = io::stdout().lock();
+    pipe.write_all(READY)?;
+    pipe.flush()
 }
 
 pub fn handshake(stream: &mut Stream) -> io::Result<()> {
     platform::timeout(stream, Some(TIMEOUT))?;
     stream.write_all(MAGIC)?;
     let mut bytes = [0; MAGIC.len()];
-    stream.read_exact(&mut bytes)?;
+    stream.read_exact(&mut bytes[..1])?;
+    stream
+        .read_exact(&mut bytes[1..])
+        .map_err(|e| io::Error::other(format!("incomplete Termy server greeting: {e}")))?;
     if bytes != MAGIC {
         return Err(io::Error::other("incompatible Termy server protocol"));
     }
