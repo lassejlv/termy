@@ -51,7 +51,8 @@ pub(super) fn reply(
 impl Graphics {
     /// Runs the kitty graphics command in an APC string (`G...`).
     pub fn kitty(&mut self, apc: &[u8], s: &ScreenInfo) -> Effect {
-        let Some((cmd, payload)) = command::parse(apc) else {
+        let pending = self.upload.as_ref().map(|u| &u.cmd);
+        let Some((cmd, payload)) = command::parse(apc, pending) else {
             return Effect::default();
         };
         if cmd.id != 0 && cmd.number != 0 {
@@ -449,9 +450,9 @@ impl Graphics {
             cell_y: cmd.cell_y,
             src: Rect {
                 x: src_x,
-                y: src_y,
+                y: src_y as f32,
                 w: if cmd.w != 0 { cmd.w } else { width }.min(width - src_x.min(width)),
-                h: if cmd.h != 0 { cmd.h } else { height }.min(height - src_y.min(height)),
+                h: if cmd.h != 0 { cmd.h } else { height }.min(height - src_y.min(height)) as f32,
             },
             z: cmd.z,
             is_virtual: cmd.unicode,

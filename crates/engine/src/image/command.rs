@@ -73,14 +73,18 @@ checkpoint!(Command {
 
 /// Parses an APC body that starts with `G`; `None` when it is malformed (kitty drops those
 /// silently). Returns the command and its decoded payload.
-pub(super) fn parse(apc: &[u8]) -> Option<(Command, Vec<u8>)> {
+pub(super) fn parse(apc: &[u8], pending: Option<&Command>) -> Option<(Command, Vec<u8>)> {
     let body = apc.strip_prefix(b"G")?;
     let (control, payload) = match body.iter().position(|&b| b == b';') {
         Some(i) => (&body[..i], &body[i + 1..]),
         None => (body, &[][..]),
     };
     let mut c = Command {
-        action: b't',
+        action: if pending.is_some_and(|cmd| cmd.action == b'f') {
+            b'f'
+        } else {
+            b't'
+        },
         delete: b'a',
         medium: b'd',
         format: 32,

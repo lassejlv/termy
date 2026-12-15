@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const SNAPSHOT_VERSION: u32 = 1;
+pub const SNAPSHOT_VERSION: u32 = 2;
 const MAGIC: &[u8; 8] = b"TERMYVT\0";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +36,7 @@ pub(crate) struct Writer {
     now: Instant,
 }
 pub(crate) struct Reader<'a> {
+    pub version: u32,
     data: &'a [u8],
     now: Instant,
     budget: usize,
@@ -109,15 +110,17 @@ impl Terminal {
             return Err(SnapshotError::Invalid);
         }
         let (data, crc) = bytes.split_at(bytes.len() - 4);
+        let version = u32::from_le_bytes(data[8..12].try_into().unwrap());
+        if !(1..=SNAPSHOT_VERSION).contains(&version) {
+            return Err(SnapshotError::Version);
+        }
         let mut r = Reader {
-            data: &data[8..],
+            version,
+            data: &data[12..],
             now: Instant::now(),
             budget: 2 << 30,
             depth: 0,
         };
-        if u32::read(&mut r)? != SNAPSHOT_VERSION {
-            return Err(SnapshotError::Version);
-        }
         if crate::image::crc32(data).to_le_bytes() != crc {
             return Err(SnapshotError::Corrupt);
         }

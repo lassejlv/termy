@@ -152,12 +152,7 @@ impl Graphics {
                 cols: p.cols,
                 rows: p.rows,
                 dest,
-                src: [
-                    p.src.x as f32,
-                    p.src.y as f32,
-                    p.src.w as f32,
-                    p.src.h as f32,
-                ],
+                src: [p.src.x as f32, p.src.y, p.src.w as f32, p.src.h],
                 z: p.z,
             };
             order.push((p.z, rank(p.image), p.serial, placed));

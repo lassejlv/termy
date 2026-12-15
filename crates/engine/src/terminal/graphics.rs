@@ -217,7 +217,7 @@ impl Terminal {
             if to_history {
                 self.graphics.drop_lines_before(screen, limit);
             } else {
-                self.graphics.scroll_all(screen, delta, limit);
+                self.graphics.scroll_all(screen, delta, base, limit);
             }
         } else {
             // Kitty scrolls placements with the region only when they lie wholly inside it,

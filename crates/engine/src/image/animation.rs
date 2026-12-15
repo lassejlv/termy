@@ -132,17 +132,19 @@ impl Graphics {
                 .is_some_and(|u| u.frame != 0 && u.target == Some(image));
         let (start, data, frame) = if continuing {
             let mut up = self.upload.take().expect("checked");
-            if cmd.quiet != 0 {
+            let too_large =
+                up.data.len() + payload.len() > load::direct_limit(&up.cmd, self.store.limit());
+            if cmd.quiet != 0 && (!cmd.more || too_large) {
                 up.cmd.quiet = cmd.quiet;
             }
-            up.data.extend_from_slice(&payload);
-            if up.data.len() > load::direct_limit(&up.cmd, self.store.limit()) {
+            if too_large {
                 let err = fail("EFBIG", "Too much data");
                 return Effect {
-                    reply: reply(&cmd, cmd.id, up.frame, &err),
+                    reply: reply(&up.cmd, up.cmd.id, up.frame, &err),
                     ..Effect::default()
                 };
             }
+            up.data.extend_from_slice(&payload);
             if cmd.more {
                 self.upload = Some(up);
                 return Effect::default();
@@ -169,7 +171,7 @@ impl Graphics {
                     cmd.offset,
                     self.store.limit(),
                 ) {
-                    Ok(data) => (cmd.clone(), data, frame),
+                    Ok(data) => (cmd, data, frame),
                     Err(e) => {
                         return Effect {
                             reply: reply(&cmd, cmd.id, frame, &Err(e)),
@@ -188,23 +190,15 @@ impl Graphics {
                 });
                 return Effect::default();
             } else {
-                (cmd.clone(), payload, frame)
+                (cmd, payload, frame)
             }
         };
-        let mut answer = cmd.clone();
-        answer.quiet = if cmd.quiet != 0 {
-            cmd.quiet
-        } else {
-            start.quiet
-        };
-        answer.action = b'f';
         self.decode_kitty(
             start,
             data,
             super::decode::Target::Frame {
                 image,
                 number: frame,
-                answer,
             },
             s,
         )
@@ -215,7 +209,6 @@ impl Graphics {
         start: Command,
         image: ImageId,
         frame: u32,
-        answer: Command,
         pixels: Result<Pixels, Failure>,
     ) -> Effect {
         if self
@@ -227,7 +220,7 @@ impl Graphics {
         }
         let result = pixels.and_then(|px| self.put_frame(&start, image, frame, px));
         let effect = Effect {
-            reply: reply(&answer, answer.id, frame, &result.map(|()| true)),
+            reply: reply(&start, start.id, frame, &result.map(|()| true)),
             ..Effect::default()
         };
         self.trim(Some(image), 0);

@@ -352,11 +352,12 @@ impl Graphics {
         self.changed();
     }
 
-    /// Kitty's scroll of the whole screen by `delta` lines when the lines did not keep their
-    /// numbers: every placement moves, and those wholly above line `limit` go.
-    pub fn scroll_all(&mut self, screen: usize, delta: i64, limit: i64) {
+    /// Reverse scrolling inserts blank rows at `top` without pulling history back onto the screen.
+    pub fn scroll_all(&mut self, screen: usize, delta: i64, top: i64, limit: i64) {
         for p in self.placements[screen].iter_mut().filter(|p| !p.is_virtual) {
-            p.line += delta;
+            if delta < 0 || p.end_line() > top {
+                p.line += delta;
+            }
         }
         self.retain_placements(
             screen,
@@ -498,9 +499,9 @@ impl Graphics {
             cell_y: 0,
             src: placement::Rect {
                 x: 0,
-                y: 0,
+                y: 0.0,
                 w: width,
-                h: height,
+                h: height as f32,
             },
             z: 0,
             is_virtual: false,
@@ -542,8 +543,10 @@ impl Graphics {
         }
         for (image, src, row, c0, c1) in hits {
             self.store.update(image, |img| {
-                let y0 = src.y + row * cell.height;
-                let y1 = (y0 + cell.height).min(src.y + src.h).min(img.height);
+                let y0 = src.y as u32 + row * cell.height;
+                let y1 = (y0 + cell.height)
+                    .min((src.y + src.h) as u32)
+                    .min(img.height);
                 let xa = (src.x + c0 * cell.width).min(img.width);
                 let xb = (src.x + c1 * cell.width).min(src.x + src.w).min(img.width);
                 let width = img.width as usize;

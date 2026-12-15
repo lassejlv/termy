@@ -87,6 +87,7 @@ pub fn runs(cells: impl Iterator<Item = Cell>, out: &mut Vec<Run>) {
     };
     for mut cur in cells {
         let continues = len > 0
+            && cur.placeholder
             && cur.id_low == prev.id_low
             && cur.placement == prev.placement
             && (cur.row == 0 || cur.row == prev.row)

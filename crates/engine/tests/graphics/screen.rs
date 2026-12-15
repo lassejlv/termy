@@ -55,6 +55,20 @@ fn scrollback_view_shows_images_in_history() {
 }
 
 #[test]
+fn reverse_index_scrolls_the_screen_but_not_history() {
+    let mut t = screen(10, 5, 10, 20);
+    one_cell(&mut t, 1);
+    t.feed(b"\n\n\n\n\n\x1b[H");
+    assert!(layers(&t).is_empty());
+    one_cell(&mut t, 2);
+    t.feed(b"\x1bM");
+    let positions = |t: &Terminal| layers(t).iter().map(|p| (p.id, p.y)).collect::<Vec<_>>();
+    assert_eq!(positions(&t), [(2, 1)]);
+    t.scroll_display(1);
+    assert_eq!(positions(&t), [(1, 0), (2, 2)]);
+}
+
+#[test]
 fn placements_follow_their_text_through_resize() {
     let mut t = screen(10, 5, 10, 20);
     t.feed(b"abcdefghijkl\r\n");
@@ -77,6 +91,37 @@ fn placements_follow_their_text_through_resize() {
         (l[0].cols, l[0].rows, l[0].dest),
         (2, 2, [0.0, 0.0, 10.0, 20.0])
     );
+}
+
+#[test]
+fn old_checkpoints_restore_integer_source_rectangles() {
+    let bytes = include_bytes!("../data/images/kitty-placement-v1.bin");
+    let t = Terminal::decode_snapshot(bytes).unwrap();
+    let p = layers(&t)[0];
+    assert_eq!((p.id, p.placement), (4, 9));
+    assert_eq!(p.src, [0., 1., 1., 2.]);
+    assert_eq!(p.dest, [0., 0., 10., 40.]);
+    assert_eq!(
+        t.image(p.image).unwrap().rgba,
+        [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255]
+    );
+}
+
+#[test]
+fn fractional_clips_survive_checkpoints_and_rescaling() {
+    let mut t = screen(10, 5, 10, 20);
+    t.feed(b"\x1b[1;2r");
+    send(&mut t, "a=T,i=7,s=1,v=1,c=4,r=2", &[0, 255, 0, 255]);
+    t.feed(b"\x1bD");
+    assert_eq!(layers(&t).len(), 1);
+    let mut restored = Terminal::decode_snapshot(&t.encode_snapshot()).unwrap();
+    assert_eq!(layers(&restored), layers(&t));
+    restored.set_cell_pixel_size(5, 10);
+    let p = layers(&restored)[0];
+    assert_eq!(p.src, [0., 0.5, 1., 0.5]);
+    assert_eq!(p.dest, [0., 0., 20., 10.]);
+    restored.feed(b"\x1bD");
+    assert!(layers(&restored).is_empty());
 }
 
 #[test]
