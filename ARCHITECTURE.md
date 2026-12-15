@@ -595,20 +595,23 @@ Sizes (release, x86_64 Linux): `libtermy.so` 913 KB (717 KB stripped, 62 exporte
 
 ## `termy-server`
 
-The application ships as one executable. `termy_server::dispatch` handles `termy ctl`, `termy server start` and the private host invocation before initializing Rune, notification services or the GPU. A window's `Client::attach` opens the local endpoint, starting the same executable detached if absent. A CLI invocation is one request and one response; a window uses a long-lived, bidirectional stream. Neither needs a network listener. See [the command and lifetime contract](docs/CONTROL.md).
+The desktop and the Rune-free `termy-headless` binary (installed as `termy` on Linux) use `termy_server::dispatch` for `termy ctl`, `termy server` and the private host invocation. This runs before any desktop initialization. Both start a missing host by detaching their own executable and speak the same local protocol. A window's `Client::attach` opens a long-lived, bidirectional stream. Neither needs a network listener. See [the command and lifetime contract](docs/CONTROL.md).
 
 | Module | Owns |
 | --- | --- |
 | `local`, `wire` | Private endpoint, startup arbitration, protocol handshake, length-prefixed frames and bounded reads |
 | `cli`, `command`, `input`, `output` | CLI dispatch, shared client/host grammar, terminal-aware key encoding, cell/scrollback capture, plain or JSON results |
 | `host`, `model`, `layout` | Listener, requests, output and child-exit wakes, sessions, tabs, split geometry and viewer assignment |
+| `logs` | Private host lifecycle events, bounded to 1 MiB. Follow uses filesystem notifications, not an IPC client. |
 | `pane` | One authoritative engine `Session` and its pending changes per pane |
 | `desktop`, `frame`, `effects` | Attachment, ordered display updates, host events and input sent by stable ID |
 | `tabs` | Window-scoped tab requests, close checks and forwarding `--new-tab` to the front window |
 
-**Host lifetime.** The desktop and `ctl session new` start automatic hosts. `server start` and `ctl start` start persistent hosts. The choice applies only to a new process. An automatic host arms a 10-second deadline on its signal channel when it has neither sessions nor clients, including at startup. Otherwise it blocks without a timer. Admission before the handshake, disconnection, session removal and the final deadline check share the registry lock.
+**Host lifetime.** The desktop and validated `ctl` work (including `ls`, excluding `status`, `whoami` and `shutdown`) start automatic hosts. `server start` and `ctl start` start persistent hosts. The choice applies only to a new process. An automatic host arms a 10-second deadline on its signal channel when it has neither sessions nor clients, including at startup. Otherwise it blocks without a timer. Admission before the handshake, disconnection, session removal and the final deadline check share the registry lock. So do the empty check and shutdown decision for `server stop`, so a session cannot appear between them. `stop --yes` uses the existing unconditional shutdown request.
 
 **Startup.** A launcher waits for its child to confirm the bind over a private pipe or exit after losing the race to another host. If a host retires before replying to the handshake, a command allowed to start one can retry once. Other commands never switch hosts, and requests are never replayed.
+
+**Unix discovery.** Without a `TERMY_RUNTIME_DIR` override, `server.endpoint` in the private state directory serializes launches across different runtime environments. Its socket directory is authoritative only while the host holds the lock. Clients try the usual runtime, the live registration, then a private, locked legacy `/tmp/termy-<uid>` endpoint. No new host binds at the old fallback. A directory-specific lock still protects the socket, including for older and isolated clients. An override disables discovery. Older hosts close the connection on the new status and guarded stop frames. Only status can fall back to the older basic query.
 
 **Ownership.** A server-issued ID names a session, tab or pane for the life of the host; positions are not handles. The registry mutex orders layout changes, ID resolution and child exits. A tab owns a binary split tree and the ID of its focused leaf. Only one window can size a session at a time. Switching to another window's session swaps their subscriptions. Closing a window drops the subscription, not the PTYs. The host reaps normal exits, retains completed `run` panes for inspection and waits for PTY cleanup on shutdown. No state is restored after the host exits.
 
@@ -711,17 +714,18 @@ Rune desktop app: windows of one terminal surface each. Core `rune` with hand-bu
 
 ## Packaging
 
-One script per platform builds every release artifact from a checkout; [docs/RELEASING.md](docs/RELEASING.md) has the exact commands. Packages use the `dist` profile (`Cargo.toml`: `release` plus fat LTO, one codegen unit, `strip = true`); `release` keeps thin LTO and 16 codegen units because it builds in half the time.
+Platform scripts build release artifacts from a checkout; [docs/RELEASING.md](docs/RELEASING.md) has the exact commands. Packages use the `dist` profile (`Cargo.toml`: `release` plus fat LTO, one codegen unit, `strip = true`); `release` keeps thin LTO and 16 codegen units because it builds in half the time.
 
 | Script | Artifacts | Tested |
 | --- | --- | --- |
 | `scripts/package-linux.sh` | `termy-V-linux-ARCH.tar.gz` (prefix tree + `install.sh`), `termy_V_ARCH.deb` (`dpkg-deb`), `Termy-V-ARCH.AppImage` (`appimagetool`) | on capy-box: each installed in a scratch prefix and launched under Xvfb |
+| `scripts/package-server-linux.sh` | `termy-server-V-linux-ARCH.tgz` (static musl `bin/termy`, account installer, docs and licenses) and SHA-256 | ELF machine, no interpreter or shared objects |
 | `scripts/package-macos.sh` | universal `Termy.app` (`lipo`), hardened runtime + `packaging/macos/termy.entitlements`, notarized and stapled DMG and ZIP; `--no-sign` is an ad-hoc dry run | no (no Mac here) |
 | `scripts/package-windows.ps1` | zip; setup.exe from `packaging/windows/termy.iss` when Inno Setup is installed | no |
 
 `packaging/` holds what the packages add to the binary: hicolor icons cut from the old Termy icon, `termy.icns` and `termy.ico`, `Info.plist` (bundle id `com.lassevestergaard.termy`, macOS 13+, the `termy` URL scheme, folder and executable document types), and `terminfo/termy.terminfo`. The desktop entry lives with the app (`crates/app/assets/linux/`).
 
-The Linux binary links only libc (glibc 2.35+), libm and libgcc_s; Vulkan or EGL, X11 or Wayland, xkbcommon and fontconfig are opened with `dlopen`. `package-linux.sh` fails when a new `DT_NEEDED` appears, so the .deb's `Depends` (libc6, libgcc-s1, libfontconfig1, libxkbcommon0, a Vulkan loader or EGL, Wayland or X11) can't drift.
+The Linux desktop binary links only libc (glibc 2.35+), libm and libgcc_s; Vulkan or EGL, X11 or Wayland, xkbcommon and fontconfig are opened with `dlopen`. `package-linux.sh` fails when a new `DT_NEEDED` appears, so the .deb's `Depends` (libc6, libgcc-s1, libfontconfig1, libxkbcommon0, a Vulkan loader or EGL, Wayland or X11) can't drift.
 
 **Terminfo.** `termy` (alias `xterm-termy`) is xterm-256color plus what Termy implements beyond it: `Tc`/`setrgbf`/`setrgbb`, `Smulx` and `Setulc` (styled, colored underlines), `Ss`/`Se`, `Sync` (2026), `BE`/`BD`/`PS`/`PE`, `fe`/`fd`, `Ms` (OSC 52) and the title. It ships with every package but stays opt-in (`[shell] term = "termy"`): `TERM` defaults to `xterm-256color` as the old Termy's did, because hosts reached over ssh rarely have the entry and their programs would fall back to a dumb terminal.
 

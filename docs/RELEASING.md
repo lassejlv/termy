@@ -49,6 +49,19 @@ tar -xzf target/package/termy-*-linux-x86_64.tar.gz -C /tmp && /tmp/termy-*/inst
 scripts/startup-bench.sh --bin target/dist/termy       # first frame under Xvfb when there is no DISPLAY
 ```
 
+### Headless Linux (native or cross-build)
+
+Use a Linux rustup toolchain, Bash, coreutils, GNU binutils (`readelf`), awk, tar and gzip. The script uses the toolchain's musl libraries and `rust-lld`. After adding the targets it builds offline, even with an empty Cargo cache. A temporary workspace uses this checkout's release profile and only the server and engine sources: otherwise Cargo resolves the desktop's Rune patches even for `-p termy-server`.
+
+```sh
+rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+scripts/package-server-linux.sh --arch x86_64
+scripts/package-server-linux.sh --arch aarch64
+(cd target/package && sha256sum -c termy-server-*.tgz.sha256)
+```
+
+Each `termy-server-X.Y.Z-linux-ARCH.tgz` contains an executable `bin/termy`, `install.sh`, `ARCH`, the CLI guide and licenses. Keep the `.tgz` suffix: the desktop updater treats Linux `.tar.gz` files as desktop builds. Packaging rejects the wrong ELF architecture, a dynamic interpreter and shared-library dependencies. Follow the [per-user installation steps](CONTROL.md#headless-linux-install) with a disposable home and check `termy ctl ls`, `termy server status`, `termy server logs` and `termy server stop` before distributing.
+
 ## 3. macOS (on a Mac with Xcode command line tools)
 
 ```sh
