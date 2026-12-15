@@ -54,27 +54,40 @@ pub fn record(event: Event) -> io::Result<()> {
         now.subsec_millis(),
         std::process::id()
     );
-    if log
-        .seek(SeekFrom::End(0))?
-        .saturating_add(line.len() as u64)
-        > LIMIT
-    {
+    #[cfg(unix)]
+    let limit = LIMIT.min(crate::local::private::file_size_limit()?);
+    #[cfg(windows)]
+    let limit = LIMIT;
+    let Some(room) = limit.checked_sub(line.len() as u64) else {
+        return Ok(());
+    };
+    if log.seek(SeekFrom::End(0))? > room {
         log.set_len(0)?;
         log.rewind()?;
     }
     log.write_all(line.as_bytes())
 }
 
-fn read_since(path: &Path, offset: &mut u64) -> io::Result<String> {
-    let mut log = file(path, OpenOptions::new().read(true))?;
+fn read_since(path: &Path, offset: &mut u64) -> Result<String> {
+    let mut log = match file(path, OpenOptions::new().read(true)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            *offset = 0;
+            return Ok(String::new());
+        }
+        Err(e) => return Err(e.into()),
+    };
     if log.metadata()?.len() < *offset {
         *offset = 0;
     }
     log.seek(SeekFrom::Start(*offset))?;
     let mut text = String::new();
-    let bytes = log.take(LIMIT + 1).read_to_string(&mut text)? as u64;
+    let bytes = log
+        .take(LIMIT + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| Failure::new("log_read_failed", e.to_string()))? as u64;
     if bytes > LIMIT {
-        return Err(io::Error::other("server log exceeds 1 MiB"));
+        return Err(Failure::new("too_large", "server log exceeds 1 MiB"));
     }
     *offset += bytes;
     Ok(text)
@@ -91,8 +104,8 @@ fn reply(text: &str, json: bool) -> Reply {
 }
 
 pub fn read(json: bool) -> Result<Reply> {
-    match path(Access::Inspect).and_then(|path| read_since(&path, &mut 0)) {
-        Ok(text) => Ok(reply(&text, json)),
+    match path(Access::Inspect) {
+        Ok(path) => Ok(reply(&read_since(&path, &mut 0)?, json)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(reply("", json)),
         Err(e) => Err(e.into()),
     }
@@ -103,14 +116,10 @@ pub fn follow(json: bool) -> Result<Reply> {
     let changes = Watch::new(&path)?;
     let mut offset = 0;
     loop {
-        match read_since(&path, &mut offset) {
-            Ok(text) if !text.is_empty() => {
-                writeln!(io::stdout().lock(), "{}", reply(&text, json).text)
-                    .map_err(|e| Failure::new("write_failed", e.to_string()))?;
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => offset = 0,
-            Err(e) => return Err(e.into()),
+        let text = read_since(&path, &mut offset)?;
+        if !text.is_empty() {
+            writeln!(io::stdout().lock(), "{}", reply(&text, json).text)
+                .map_err(|e| Failure::new("write_failed", e.to_string()))?;
         }
         changes.wait()?;
     }

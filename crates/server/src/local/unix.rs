@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -21,7 +21,9 @@ unsafe extern "C" {
 fn directory(access: Access) -> io::Result<PathBuf> {
     let path = if let Some(dir) = std::env::var_os("TERMY_RUNTIME_DIR") {
         PathBuf::from(dir)
-    } else if let Some(base) = private::absolute("XDG_RUNTIME_DIR") {
+    } else if let Some(base) = private::absolute("XDG_RUNTIME_DIR")
+        && base.try_exists()?
+    {
         base.join("termy")
     } else {
         private::state(access)?.join("run")
@@ -38,12 +40,6 @@ fn existing_socket(path: &Path) -> io::Result<bool> {
     }
 }
 
-fn connect_in(dir: PathBuf) -> io::Result<Stream> {
-    let socket = dir.join("server.sock");
-    existing_socket(&socket)?;
-    Stream::connect(socket)
-}
-
 fn held(file: &File) -> io::Result<bool> {
     match file.try_lock_shared() {
         Ok(()) => Ok(false),
@@ -58,19 +54,31 @@ fn registered() -> io::Result<Stream> {
     if !held(&record)? {
         return Err(io::ErrorKind::NotFound.into());
     }
+    let mut reader = (&record).take(4096);
+    let mut pid = [0; 4];
+    let mut id = [0; 16];
+    reader.read_exact(&mut pid)?;
+    reader.read_exact(&mut id)?;
     let mut bytes = Vec::new();
-    record.take(4096).read_to_end(&mut bytes)?;
-    if bytes.is_empty() {
-        return Err(io::ErrorKind::NotFound.into());
-    }
+    reader.read_to_end(&mut bytes)?;
     let dir = PathBuf::from(OsString::from_vec(bytes));
-    connect_in(private::directory(&dir, Access::Inspect)?)
+    let socket = private::directory(&dir, Access::Inspect).map(|path| path.join("server.sock"));
+    let result = match socket {
+        Ok(path) if still_bound(&path, id) => Stream::connect(path),
+        _ => Err(io::Error::other(format!(
+            "Termy server (pid {}) lost its private socket; refusing to use a replacement",
+            u32::from_le_bytes(pid)
+        ))),
+    };
+    if !held(&record)? {
+        return Err(io::ErrorKind::ConnectionAborted.into());
+    }
+    result
 }
 
-fn legacy() -> io::Result<Stream> {
-    let dir = PathBuf::from(format!("/tmp/termy-{}", uid()));
+fn legacy_in(dir: &Path) -> io::Result<Stream> {
     let absent = || io::Error::from(io::ErrorKind::NotFound);
-    let dir = private::directory(&dir, Access::Inspect).map_err(|_| absent())?;
+    let dir = private::directory(dir, Access::Inspect).map_err(|_| absent())?;
     let lock = private::file(&dir.join("server.lock"), OpenOptions::new().read(true))
         .map_err(|_| absent())?;
     if !held(&lock)? {
@@ -84,15 +92,30 @@ fn legacy() -> io::Result<Stream> {
     Stream::connect(path)
 }
 
-pub fn connect() -> io::Result<Stream> {
-    let primary = directory(Access::Inspect).and_then(connect_in);
-    if std::env::var_os("TERMY_RUNTIME_DIR").is_some()
-        || !primary.as_ref().is_err_and(super::absent)
-    {
-        return primary;
+fn legacy() -> io::Result<Stream> {
+    #[cfg(target_os = "linux")]
+    match legacy_in(&PathBuf::from(format!("/run/user/{}/termy", uid()))) {
+        Err(e) if super::absent(&e) => {}
+        other => return other,
     }
-    match registered() {
-        Err(e) if super::absent(&e) => legacy(),
+    legacy_in(&PathBuf::from(format!("/tmp/termy-{}", uid())))
+}
+
+pub fn connect() -> io::Result<Stream> {
+    let isolated = std::env::var_os("TERMY_RUNTIME_DIR").is_some();
+    if !isolated {
+        match registered() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            other => return other,
+        }
+    }
+    let primary = directory(Access::Inspect).and_then(|dir| {
+        let socket = dir.join("server.sock");
+        existing_socket(&socket)?;
+        Stream::connect(socket)
+    });
+    match primary {
+        Err(e) if !isolated && super::absent(&e) => legacy(),
         other => other,
     }
 }
@@ -122,30 +145,63 @@ pub struct Listener(UnixListener);
 
 pub struct Guard {
     _lock: File,
-    record: Option<File>,
+    active: Option<File>,
+    election: Option<File>,
     path: PathBuf,
-    device: u64,
-    inode: u64,
+    id: [u8; 16],
 }
 
-impl Guard {
-    fn still_bound(&self) -> bool {
-        fs::symlink_metadata(&self.path).is_ok_and(|m| {
-            m.file_type().is_socket() && m.dev() == self.device && m.ino() == self.inode
-        })
+fn socket_id(meta: &fs::Metadata) -> [u8; 16] {
+    let mut id = [0; 16];
+    id[..8].copy_from_slice(&meta.dev().to_le_bytes());
+    id[8..].copy_from_slice(&meta.ino().to_le_bytes());
+    id
+}
+
+fn still_bound(path: &Path, id: [u8; 16]) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|m| m.file_type().is_socket() && m.uid() == uid() && socket_id(&m) == id)
+}
+
+fn elect() -> io::Result<Option<File>> {
+    if std::env::var_os("TERMY_RUNTIME_DIR").is_some() {
+        return Ok(None);
     }
+    let state = private::state(Access::Create)?;
+    let election = File::open(&state)?;
+    acquire(&election)?;
+    match legacy() {
+        Ok(_) => return Err(io::ErrorKind::AddrInUse.into()),
+        Err(e) if super::absent(&e) => {}
+        Err(e) => return Err(e),
+    }
+    Ok(Some(election))
+}
+
+fn publish(dir: &Path, id: [u8; 16]) -> io::Result<File> {
+    let state = private::state(Access::Inspect)?;
+    let pending = state.join("server.endpoint.next");
+    let mut active = private::file(&pending, OpenOptions::new().write(true).create(true))?;
+    acquire(&active)?;
+    active.set_len(0)?;
+    active.write_all(&std::process::id().to_le_bytes())?;
+    active.write_all(&id)?;
+    active.write_all(dir.as_os_str().as_bytes())?;
+    fs::rename(pending, state.join("server.endpoint"))?;
+    Ok(active)
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        if self.still_bound() {
+        drop(self.active.take());
+        if still_bound(&self.path, self.id) {
             let _ = fs::remove_file(&self.path);
         }
     }
 }
 
 pub fn wake_listener(guard: &Guard) -> io::Result<()> {
-    if !guard.still_bound() {
+    if !still_bound(&guard.path, guard.id) {
         return Err(io::ErrorKind::NotFound.into());
     }
     Stream::connect(&guard.path).map(drop)
@@ -172,31 +228,8 @@ fn acquire(lock: &File) -> io::Result<()> {
 impl Listener {
     pub fn bind() -> io::Result<(Self, Guard)> {
         let dir = directory(Access::Create)?;
-        let record = if std::env::var_os("TERMY_RUNTIME_DIR").is_none() {
-            let path = private::state(Access::Create)?.join("server.endpoint");
-            let record = private::file(&path, OpenOptions::new().write(true).create(true))?;
-            acquire(&record)?;
-            match legacy() {
-                Ok(_) => return Err(io::ErrorKind::AddrInUse.into()),
-                Err(e) if super::absent(&e) => {}
-                Err(e) => return Err(e),
-            }
-            Some(record)
-        } else {
-            None
-        };
-        let lock_path = dir.join("server.lock");
-        if let Ok(m) = fs::symlink_metadata(&lock_path)
-            && (!m.is_file() || m.uid() != uid() || m.nlink() != 1 || m.mode() & 0o022 != 0)
-        {
-            return Err(denied(&lock_path));
-        }
-        let lock = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(lock_path)?;
+        let election = elect()?;
+        let lock = private::runtime_lock(&dir.join("server.lock"))?;
         acquire(&lock)?;
         let path = dir.join("server.sock");
         if existing_socket(&path)? {
@@ -210,15 +243,14 @@ impl Listener {
         let meta = fs::symlink_metadata(&path)?;
         let mut guard = Guard {
             _lock: lock,
-            record,
+            active: None,
+            election,
             path,
-            device: meta.dev(),
-            inode: meta.ino(),
+            id: socket_id(&meta),
         };
         fs::set_permissions(&guard.path, Permissions::from_mode(0o600))?;
-        if let Some(record) = &mut guard.record {
-            record.set_len(0)?;
-            record.write_all(dir.as_os_str().as_bytes())?;
+        if guard.election.is_some() {
+            guard.active = Some(publish(&dir, guard.id)?);
         }
         Ok((Self(listener), guard))
     }

@@ -1,12 +1,21 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Home(PathBuf);
+
+struct OwnedChild(Child);
+
+impl Drop for OwnedChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 
 impl Home {
     fn new() -> Self {
@@ -21,7 +30,11 @@ impl Home {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_termy-headless"));
+        self.isolated(env!("CARGO_BIN_EXE_termy-headless"))
+    }
+
+    fn isolated(&self, program: &str) -> Command {
+        let mut cmd = Command::new(program);
         cmd.env_clear()
             .env("HOME", &self.0)
             .env("PATH", "/usr/bin:/bin")
@@ -212,21 +225,69 @@ fn default_clients_find_the_private_xdg_or_state_socket() {
 }
 
 #[test]
+fn a_live_registration_crosses_runtime_environments_but_never_redirects_to_a_replacement() {
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
+
+    let home = Home::new();
+    let uid = fs::metadata(&home.0).unwrap().uid();
+    if [
+        format!("/tmp/termy-{uid}/server.sock"),
+        format!("/run/user/{uid}/termy/server.sock"),
+    ]
+    .iter()
+    .any(|path| fs::symlink_metadata(path).is_ok())
+    {
+        eprintln!("skipping default discovery with a real endpoint present");
+        return;
+    }
+    let mut host = OwnedChild(
+        home.command()
+            .env_remove("TERMY_RUNTIME_DIR")
+            .env("XDG_RUNTIME_DIR", &home.0)
+            .arg("--termy-server")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut ready = [0; 6];
+    host.0
+        .stdout
+        .take()
+        .unwrap()
+        .read_exact(&mut ready)
+        .unwrap();
+    assert_eq!(&ready, b"ready\n");
+    let status = || {
+        home.command()
+            .env_remove("TERMY_RUNTIME_DIR")
+            .args(["server", "status", "--json"])
+            .output()
+            .unwrap()
+    };
+    let initial = status();
+    assert!(initial.status.success(), "{initial:?}");
+    assert!(
+        String::from_utf8_lossy(&initial.stdout).contains(&format!(r#""pid":{}"#, host.0.id()))
+    );
+    let original = home.0.join("termy/server.sock");
+    fs::remove_file(&original).unwrap();
+    let other = UnixListener::bind(original).unwrap();
+    other.set_nonblocking(true).unwrap();
+    let changed = status();
+    assert_eq!(changed.status.code(), Some(3), "{changed:?}");
+    assert_eq!(
+        other.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
 fn private_logs_follow_host_events_but_never_record_shell_or_control_data() {
     use std::io::{BufRead, BufReader};
     use std::os::unix::fs::PermissionsExt;
-    use std::process::{Child, Stdio};
     use std::sync::mpsc;
     use std::time::Duration;
-
-    struct Follower(Child);
-
-    impl Drop for Follower {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
 
     let home = Home::new();
     let logs = || home.ok(&["server", "logs"]);
@@ -235,7 +296,7 @@ fn private_logs_follow_host_events_but_never_record_shell_or_control_data() {
     assert_eq!(home.ok(&["ctl", "status"]), "stopped");
 
     home.ok(&["server", "start"]);
-    let mut follow = Follower(
+    let mut follow = OwnedChild(
         home.command()
             .args(["server", "logs", "--follow"])
             .stdout(Stdio::piped())
@@ -305,5 +366,37 @@ fn private_logs_follow_host_events_but_never_record_shell_or_control_data() {
             .unwrap()
             .trim_end(),
         text
+    );
+}
+
+#[test]
+fn a_low_file_size_limit_cannot_kill_the_session_host() {
+    let home = Home::new();
+    home.ok(&["server", "start"]);
+    home.ok(&["server", "stop"]);
+    let state = home.0.join(".local/state/termy");
+    let log = fs::read_dir(state).unwrap().next().unwrap().unwrap().path();
+    let file = fs::OpenOptions::new().write(true).open(&log).unwrap();
+    file.set_len((1 << 20) + 1).unwrap();
+    home.run(&["server", "logs"], 1);
+    file.set_len(8192).unwrap();
+    let limited = home
+        .isolated("/bin/sh")
+        .args([
+            "-c",
+            "ulimit -f 1; exec \"$@\"",
+            "sh",
+            env!("CARGO_BIN_EXE_termy-headless"),
+            "server",
+            "start",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(limited.status.success(), "{limited:?}");
+    home.ok(&["ctl", "new", "--", "/bin/cat"]);
+    assert_eq!(
+        home.run(&["ctl", "status", "--json"], 0).stdout,
+        limited.stdout
     );
 }

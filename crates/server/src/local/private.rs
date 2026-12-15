@@ -7,6 +7,17 @@ use super::Access;
 
 unsafe extern "C" {
     fn geteuid() -> u32;
+    fn getrlimit(resource: i32, limits: *mut [u64; 2]) -> i32;
+}
+
+pub fn file_size_limit() -> io::Result<u64> {
+    const RLIMIT_FSIZE: i32 = 1;
+    let mut limits = [0; 2];
+    // SAFETY: sys/resource.h on supported 64-bit Unix targets uses two u64 rlim_t values.
+    if unsafe { getrlimit(RLIMIT_FSIZE, &mut limits) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(limits[0])
 }
 
 pub fn uid() -> u32 {
@@ -36,7 +47,7 @@ fn mkdir(path: &Path) -> io::Result<()> {
 
 fn parent(path: &Path, access: Access) -> io::Result<PathBuf> {
     let mut base = path;
-    while access == Access::Create && !base.try_exists()? {
+    while !base.try_exists()? {
         base = base.parent().ok_or_else(|| denied(path))?;
     }
     let mut parent = base.canonicalize()?;
@@ -49,6 +60,9 @@ fn parent(path: &Path, access: Access) -> io::Result<PathBuf> {
         {
             return Err(denied(ancestor));
         }
+    }
+    if access == Access::Inspect && base != path {
+        return Err(io::ErrorKind::NotFound.into());
     }
     for component in path
         .strip_prefix(base)
@@ -107,8 +121,20 @@ pub fn state(access: Access) -> io::Result<PathBuf> {
 }
 
 pub fn file(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+    checked_file(path, options, 0o077)
+}
+
+pub fn runtime_lock(path: &Path) -> io::Result<File> {
+    checked_file(path, OpenOptions::new().write(true).create(true), 0o022)
+}
+
+fn checked_file(path: &Path, options: &mut OpenOptions, forbidden: u32) -> io::Result<File> {
     let check = |meta: &fs::Metadata| {
-        if meta.is_file() && meta.uid() == uid() && meta.nlink() == 1 && meta.mode() & 0o077 == 0 {
+        if meta.is_file()
+            && meta.uid() == uid()
+            && meta.nlink() == 1
+            && meta.mode() & forbidden == 0
+        {
             Ok(())
         } else {
             Err(denied(path))

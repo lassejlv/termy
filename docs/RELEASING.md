@@ -60,7 +60,26 @@ scripts/package-server-linux.sh --arch aarch64
 (cd target/package && sha256sum -c termy-server-*.tgz.sha256)
 ```
 
-Each `termy-server-X.Y.Z-linux-ARCH.tgz` contains an executable `bin/termy`, `install.sh`, `ARCH`, the CLI guide and licenses. Keep the `.tgz` suffix: the desktop updater treats Linux `.tar.gz` files as desktop builds. Packaging rejects the wrong ELF architecture, a dynamic interpreter and shared-library dependencies. Follow the [per-user installation steps](CONTROL.md#headless-linux-install) with a disposable home and check `termy ctl ls`, `termy server status`, `termy server logs` and `termy server stop` before distributing.
+Each `termy-server-X.Y.Z-linux-ARCH.tgz` contains an executable `bin/termy`, `install.sh`, `ARCH`, the terminfo source, the CLI guide and licenses. Keep the `.tgz` suffix: the desktop updater treats Linux `.tar.gz` files as desktop builds. Packaging rejects the wrong ELF architecture, a dynamic interpreter and shared-library dependencies.
+
+Smoke-test the [per-user install](CONTROL.md#headless-linux-install) on the matching architecture. Isolate the endpoint as well as the home so this can't contact a real server:
+
+```sh
+(
+  set -eu
+  sandbox=$(mktemp -d)
+  export HOME="$sandbox" XDG_STATE_HOME="$sandbox/state" TERMY_RUNTIME_DIR="$sandbox/run"
+  pkg="termy-server-0.1.0-linux-$(uname -m)"
+  tar -xzf "target/package/$pkg.tgz" -C "$sandbox"
+  "$sandbox/$pkg/install.sh"
+  export PATH="$HOME/.local/bin:$PATH"
+  termy ctl ls
+  termy server status
+  termy server logs
+  termy server stop
+  rm -rf "$sandbox"
+)
+```
 
 ## 3. macOS (on a Mac with Xcode command line tools)
 

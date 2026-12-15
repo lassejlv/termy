@@ -37,6 +37,7 @@ impl Runtime {
             .env("XDG_CONFIG_HOME", &self.0)
             .env("HOME", &self.0)
             .env("SHELL", "/bin/sh")
+            .env_remove("XDG_STATE_HOME")
             .env_remove("TERMY_PANE")
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY");

@@ -1,7 +1,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::RawHandle;
+use std::os::windows::io::{AsRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
 
 use crate::local::Access;
@@ -24,10 +24,44 @@ pub(super) fn file(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
     {
         return Err(io::Error::other("unsafe Termy log path"));
     }
-    options.open(path)
+    let file = options.open(path)?;
+    let mut info = StandardInfo::default();
+    const FILE_STANDARD_INFO: i32 = 1;
+    // SAFETY: the open handle stays live and the output matches winbase.h FILE_STANDARD_INFO.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FILE_STANDARD_INFO,
+            &mut info,
+            size_of::<StandardInfo>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if info.links != 1 {
+        return Err(io::Error::other("unsafe Termy log link count"));
+    }
+    Ok(file)
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct StandardInfo {
+    allocation_size: i64,
+    end_of_file: i64,
+    links: u32,
+    delete_pending: u8,
+    directory: u8,
 }
 
 unsafe extern "system" {
+    fn GetFileInformationByHandleEx(
+        handle: RawHandle,
+        class: i32,
+        info: *mut StandardInfo,
+        size: u32,
+    ) -> i32;
     fn FindFirstChangeNotificationW(path: *const u16, subtree: i32, filter: u32) -> RawHandle;
     fn FindNextChangeNotification(handle: RawHandle) -> i32;
     fn FindCloseChangeNotification(handle: RawHandle) -> i32;

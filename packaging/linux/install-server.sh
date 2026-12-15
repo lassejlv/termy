@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+umask 077
 
 die() { echo "install.sh: $*" >&2; exit 1; }
 
