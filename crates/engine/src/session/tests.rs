@@ -246,6 +246,7 @@ fn replies_to_a_child_that_never_reads_are_bounded() {
         compaction: Default::default(),
         tap: Mutex::new(None),
         tapped: AtomicBool::new(false),
+        observer: None,
     };
     let queries = b"\x1b[6n".repeat(16 * 1024);
     for _ in 0..300 {

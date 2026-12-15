@@ -59,6 +59,16 @@ impl Terminal {
     /// An APC string: kitty graphics commands start with `G`.
     pub(super) fn apc(&mut self, data: &[u8]) {
         if data.first() == Some(&b'G') {
+            let params = data[1..].split(|&b| b == b';').next().unwrap_or_default();
+            if params
+                .split(|&b| b == b',')
+                .any(|pair| matches!(pair, b"t=f" | b"t=t" | b"t=s"))
+            {
+                if self.events.mirrored {
+                    return;
+                }
+                self.events.image_file = true;
+            }
             let info = self.screen_info();
             let effect = self.graphics.kitty(data, &info);
             self.apply_image_effect(effect);
