@@ -10,15 +10,30 @@ use crate::wire::{self, Reader};
 
 const SERVER_HELP: &str = "\
 Usage: termy server start [--json]         Start a kept server or reuse the current one
+       termy server start --tailscale [--allow-node NODE] [--json]  Share on Linux
+       termy server unshare [--json]       Disable sharing without closing sessions
        termy server status [--json]        Show mode, sessions, other clients and sharing
        termy server logs [--follow] [--json]  Read private server lifecycle events
        termy server stop [--yes] [--json]  End every session and stop the server
 
 Start opens no window or shell and never changes a running server's lifetime.
-Stop refuses if any sessions exist. --yes ends all of them, even detached ones.";
+Stop refuses if any sessions exist. --yes ends all of them, even detached ones.
+Sharing gives shell access as you. Default: your Tailscale user only. --allow-node
+instead limits access to one fingerprint from termy remote identity.";
+
+const REMOTE_HELP: &str = "\
+Usage: termy remote discover [--json]      List visible Tailscale peers, not services
+       termy remote identity [--json]      Show this device's node fingerprint
+       termy remote add NAME ADDRESS --fingerprint SHA256 [--json]
+       termy remote list [--json]
+       termy remote remove NAME [--json]
+
+Use the address and public-key fingerprint from termy server status on the
+Linux host. Verify them independently. Use termy ctl --server NAME status
+to check a saved server. Remote CLI requires Tailscale on Mac or Linux.";
 
 const HELP: &str = "\
-Usage: termy ctl COMMAND [OPTIONS] [--json]
+Usage: termy ctl [--server NAME] COMMAND [OPTIONS] [--json]
 
   status | start | shutdown       Check, start, or terminate the server and all panes
   ls                              List sessions, tabs and panes with stable IDs
@@ -42,14 +57,16 @@ Use one target: --session/-s s1, --tab/-t t2 or --pane/-p p3. Inside Termy the
 calling pane is the default; --current uses the active window instead. New, split
 and run accept --cwd DIR and --no-focus. Use -- before commands or literal flags.
 Creation prints an ID; run prints a pane ID. --json also gives the parent IDs.
-Ordinary commands start a missing server, except status, whoami and shutdown.
+--server uses only a pinned remote (termy remote --help), never the local host,
+caller's pane, cwd or PATH. Start and shutdown are local only.
+Ordinary local commands start a missing server, except status, whoami and shutdown.
 Automatic hosts stop after 10 seconds without sessions or clients. Start keeps
 a new host running. Closing a window detaches; shutdown ends every session.
 TERMY_RUNTIME_DIR isolates a server.
 Exit: 1 failure, 2 usage, 3 unavailable, 4 not found, 5 timeout, 6 pane exited.
 run --wait returns the program's exit status.";
 
-/// Handles the local CLI and the detached server before any desktop initialization.
+/// Handles the CLI and the detached server before any desktop initialization.
 /// Other invocations, including Rune's headless tooling, belong to the app.
 pub fn dispatch() -> Option<u8> {
     let mut args = std::env::args_os().skip(1);
@@ -74,7 +91,13 @@ pub fn dispatch() -> Option<u8> {
                 }
             });
         }
-        "ctl" | "--ctl" | "server" => {}
+        "ctl" | "--ctl" | "server" | "remote" => {}
+        "connect" if args.len() != 0 => {
+            eprintln!(
+                "termy: remote windows are not supported; use termy ctl --server NAME COMMAND"
+            );
+            return Some(2);
+        }
         _ => return None,
     }
     let Ok(args) = args
@@ -91,6 +114,8 @@ pub fn dispatch() -> Option<u8> {
     {
         let help = if command == "server" {
             SERVER_HELP
+        } else if command == "remote" {
+            REMOTE_HELP
         } else {
             HELP
         };
@@ -100,6 +125,15 @@ pub fn dispatch() -> Option<u8> {
     let json = flags.any(|s| s == "--json");
     let result = if command == "server" {
         server(&args, json)
+    } else if command == "remote" {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            crate::remote::manage(&args, json, REMOTE_HELP).map(|out| Reply::render(Ok(out), json))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            Err(Failure::invalid("remote CLI requires macOS or Linux"))
+        }
     } else {
         request(&args)
     };
@@ -123,6 +157,15 @@ fn server(args: &[String], json: bool) -> Result<Reply> {
     }
     match words.as_slice() {
         ["start"] => control(args, None, None),
+        #[cfg(target_os = "linux")]
+        ["start", "--tailscale"] => sharing(wire::SHARE, None, json),
+        #[cfg(target_os = "linux")]
+        ["start", "--tailscale", "--allow-node", node] => {
+            crate::remote::validate_fingerprint(node)?;
+            sharing(wire::SHARE, Some(node), json)
+        }
+        #[cfg(target_os = "linux")]
+        ["unshare"] => sharing(wire::UNSHARE, None, json),
         ["status"] => inspect(json),
         ["logs"] => crate::logs::read(json),
         ["logs", "--follow"] => crate::logs::follow(json),
@@ -138,11 +181,25 @@ fn server(args: &[String], json: bool) -> Result<Reply> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn sharing(action: u8, node: Option<&str>, json: bool) -> Result<Reply> {
+    let start = (action == wire::SHARE).then_some(Mode::Persistent);
+    let mut socket = local::connect(start).map_err(unavailable)?;
+    let mut buf = vec![action, u8::from(json)];
+    if let Some(node) = node {
+        wire::text(&mut buf, node);
+    }
+    wire::send(&mut socket, &buf)?;
+    receive(socket, buf).map_err(|_| {
+        Failure::new("server_unavailable", "no reply to sharing request; check termy server status. Older hosts cannot share; your sessions have not been replaced")
+    })
+}
+
 fn inspect(json: bool) -> Result<Reply> {
     let mut socket = match local::connect(None) {
         Ok(socket) => socket,
         Err(e) if local::absent(&e) => {
-            return Ok(Reply::render(Ok(Output::server_status(None)), json));
+            return Ok(Reply::render(Ok(Output::server_status(None, None)), json));
         }
         Err(e) => return Err(e.into()),
     };
@@ -173,6 +230,16 @@ fn unavailable(error: io::Error) -> Failure {
 }
 
 fn request(args: &[String]) -> Result<Reply> {
+    if args
+        .iter()
+        .take_while(|s| *s != "--")
+        .any(|s| s == "--server" || s.starts_with("--server="))
+    {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return crate::remote::control(args);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        return Err(Failure::invalid("remote CLI requires macOS or Linux"));
+    }
     let source = std::env::var("TERMY_PANE")
         .ok()
         .and_then(|s| Kind::Pane.target(&s).ok())
@@ -203,17 +270,7 @@ pub(crate) fn control(args: &[String], source: Option<u32>, start: Option<Mode>)
     if let Op::Create(_, open) = &req.op {
         wire::command_path(&mut buf, &open.command);
     }
-    if matches!(req.op, Op::Send { text: None, .. }) {
-        let read = io::stdin()
-            .take((INPUT_LIMIT + 1) as u64)
-            .read_to_end(&mut buf)?;
-        if read > INPUT_LIMIT {
-            return Err(Failure::invalid("input exceeds 1 MiB"));
-        }
-    }
-    if args.len() > 4096 || buf.len() > wire::REQUEST_LIMIT {
-        return Err(Failure::invalid("request exceeds 4096 arguments or 2 MiB"));
-    }
+    append_input(&req, args.len(), &mut buf)?;
     let start = match req.op {
         Op::Start => Some(Mode::Persistent),
         Op::Status | Op::Shutdown | Op::Whoami => None,
@@ -231,6 +288,21 @@ pub(crate) fn control(args: &[String], source: Option<u32>, start: Option<Mode>)
         local::streaming(&socket)?;
     }
     Ok(receive(socket, buf)?)
+}
+
+pub(crate) fn append_input(req: &Request, argc: usize, buf: &mut Vec<u8>) -> Result<()> {
+    if matches!(req.op, Op::Send { text: None, .. }) {
+        let read = io::stdin()
+            .take((INPUT_LIMIT + 1) as u64)
+            .read_to_end(buf)?;
+        if read > INPUT_LIMIT {
+            return Err(Failure::invalid("input exceeds 1 MiB"));
+        }
+    }
+    if argc > 4096 || buf.len() > wire::REQUEST_LIMIT {
+        return Err(Failure::invalid("request exceeds 4096 arguments or 2 MiB"));
+    }
+    Ok(())
 }
 
 fn receive(mut socket: Stream, mut buf: Vec<u8>) -> io::Result<Reply> {
@@ -260,7 +332,7 @@ pub fn handle(mut socket: Stream, mut reader: Reader<'_>, server: &host::Server)
     }
     let cancelled = AtomicBool::new(false);
     if !req.waits() {
-        let result = server.execute(req, reader.0, &cancelled);
+        let result = server.execute(req, reader.0, &cancelled, None);
         return respond(&mut socket, Reply::render(result, json));
     }
     local::streaming(&socket)?;
@@ -272,7 +344,7 @@ pub fn handle(mut socket: Stream, mut reader: Reader<'_>, server: &host::Server)
                 let _ = monitor.read(&mut [0]);
                 server.cancel(&cancelled);
             })?;
-        let result = server.execute(req, reader.0, &cancelled);
+        let result = server.execute(req, reader.0, &cancelled, None);
         let written = respond(&mut socket, Reply::render(result, json));
         local::disconnect(&socket);
         written

@@ -64,6 +64,14 @@ pub struct Output {
     pub exit: u8,
 }
 
+pub struct Sharing {
+    pub address: String,
+    pub pin: String,
+    pub port: u16,
+    pub policy: &'static str,
+    pub available: bool,
+}
+
 impl Output {
     pub fn new(plain: impl Into<String>, json: String) -> Self {
         Self {
@@ -88,7 +96,7 @@ impl Output {
         )
     }
 
-    pub fn server_status(world: Option<&World>) -> Self {
+    pub fn server_status(world: Option<&World>, sharing: Option<&Sharing>) -> Self {
         let sessions = world.map_or(0, |w| w.sessions.len());
         let detached = world.map_or(0, |w| {
             w.sessions.iter().filter(|s| s.viewer.is_none()).count()
@@ -101,14 +109,42 @@ impl Output {
         }
         let _ = write!(
             status.plain,
-            "\nsessions: {sessions} ({detached} detached)\nclients: {clients}\nsharing: local only"
+            "\nsessions: {sessions} ({detached} detached)\nclients: {clients}"
         );
         let mode = mode.map_or_else(|| "null".into(), quote);
         status.json.pop();
         let _ = write!(
             status.json,
-            r#","mode":{mode},"sessions":{sessions},"detached":{detached},"clients":{clients},"sharing":"local"}}"#
+            r#","mode":{mode},"sessions":{sessions},"detached":{detached},"clients":{clients}"#
         );
+        if let Some(Sharing {
+            address,
+            pin,
+            port,
+            policy,
+            available,
+        }) = sharing
+        {
+            let _ = write!(status.plain, "\nsharing: Tailscale ({policy}, TCP {port})");
+            if *available {
+                let _ = write!(
+                    status.plain,
+                    "\nVerify on the client: termy remote add build {address} --fingerprint {pin}"
+                );
+            } else {
+                status
+                    .plain
+                    .push_str("\nunavailable; check Tailscale or run termy server unshare");
+            }
+            let _ = write!(
+                status.json,
+                r#","sharing":"tailscale","address":{},"port":{port},"fingerprint":"{pin}","policy":"{policy}","available":{available}}}"#,
+                quote(address)
+            );
+        } else {
+            status.plain.push_str("\nsharing: local only");
+            status.json.push_str(r#","sharing":"local"}"#);
+        }
         status
     }
 

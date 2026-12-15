@@ -13,6 +13,8 @@ mod logs;
 mod model;
 mod output;
 mod pane;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod remote;
 mod tabs;
 mod wire;
 
