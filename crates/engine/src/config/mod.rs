@@ -268,7 +268,7 @@ impl Default for Config {
                 padding: Padding { x: 12, y: 8 },
                 opacity: 1.0,
                 translucent: false,
-                tab_bar: TabBar::Always,
+                tab_bar: TabBar::Auto,
                 pane_focus_effect: PaneFocusEffect::SoftSpotlight,
                 pane_focus_strength: 0.6,
                 width: 1280.0,

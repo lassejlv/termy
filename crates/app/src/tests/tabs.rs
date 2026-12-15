@@ -172,6 +172,8 @@ fn splitting_shares_the_pane_and_fits_each_terminal_to_its_half() {
     press(&mut rt, Key::Command('d'), shortcut());
     let p = panes(&mut rt);
     assert_eq!(p.len(), 2);
+    assert!(rt.find("tab-0").is_none(), "a split is still one tab");
+    assert!(rt.find("new-tab").is_none());
     assert_eq!(
         rt.state.tab().focus,
         p[1].0,
