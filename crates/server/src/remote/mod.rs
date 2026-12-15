@@ -7,7 +7,7 @@ mod tls;
 
 use std::io::{Read, Write};
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aws_lc_rs::digest;
 
@@ -57,7 +57,7 @@ pub(crate) fn manage(args: &[String], json: bool, help: &'static str) -> Result<
         return Err(Failure::invalid(help));
     }
     match words.as_slice() {
-        ["list"] | ["ls"] => profiles::list(),
+        ["list" | "ls"] => profiles::list(),
         ["remove", name] => profiles::remove(name),
         ["discover"] => {
             let net = Network::read()?;
@@ -116,7 +116,7 @@ fn exchange(profile: &Profile, request: &[u8], operation: &Op) -> Result<Reply> 
     let net = Network::read()?;
     let peer = profile.resolve(&net)?;
     let dest = SocketAddr::new(peer.address()?, PORT);
-    let source = net.local.address()?;
+    let source = net.local.source_for(dest.ip())?;
     let socket = tls::socket(SocketAddr::new(source, 0))
         .map_err(|_| unavailable("could not bind the local Tailscale interface"))?;
     socket
@@ -125,15 +125,18 @@ fn exchange(profile: &Profile, request: &[u8], operation: &Op) -> Result<Reply> 
     let tcp = socket.into();
     let mut stream = tls::connect(tcp, &profile.pin)?;
     let tcp = &stream.sock.tcp;
-    let current = Network::read()?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let current = Network::read_by(deadline)?;
     if tcp.local_addr()?.ip() != source
         || tcp.peer_addr()? != dest
-        || current.local.address()? != source
+        || current.local.source_for(dest.ip())? != source
         || net.local.node() != current.local.node()
     {
         return Err(unavailable("Tailscale connection changed"));
     }
-    profile.resolve(&current)?.peer_identity(tcp.peer_addr()?)?;
+    profile
+        .resolve(&current)?
+        .peer_identity(tcp.peer_addr()?, deadline)?;
     stream.sock.start_frame();
     wire::send(&mut stream, request)?;
     stream.flush()?;

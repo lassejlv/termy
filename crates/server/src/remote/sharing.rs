@@ -2,7 +2,7 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -48,15 +48,15 @@ struct Binding {
 }
 
 impl Binding {
-    fn network(&self) -> Result<Network> {
-        let net = Network::read()?;
-        if net.local.local_identity(self.endpoint)? != self.host {
+    fn network(&self, deadline: Instant) -> Result<Network> {
+        let net = Network::read_by(deadline)?;
+        if net.local.local_identity(self.endpoint, deadline)? != self.host {
             return Err(unavailable(DENIED));
         }
         Ok(net)
     }
 
-    fn authorize(&self, tcp: &TcpStream) -> Result<Identity> {
+    fn authorize(&self, tcp: &TcpStream, deadline: Instant) -> Result<Identity> {
         let addr = tcp.peer_addr()?;
         if self.revoked.load(Ordering::Acquire)
             || !tailnet(addr.ip())
@@ -65,9 +65,14 @@ impl Binding {
         {
             return Err(unavailable(DENIED));
         }
-        let net = self.network()?;
-        let peer = net.resolve(&addr.ip().to_string())?.peer_identity(addr)?;
-        if self.revoked.load(Ordering::Acquire) || !self.policy.permits(&self.host, &peer) {
+        let net = self.network(deadline)?;
+        let peer = net
+            .resolve(&addr.ip().to_string())?
+            .peer_identity(addr, deadline)?;
+        if self.revoked.load(Ordering::Acquire)
+            || Instant::now() >= deadline
+            || !self.policy.permits(&self.host, &peer)
+        {
             return Err(unavailable(DENIED));
         }
         Ok(peer)
@@ -99,16 +104,16 @@ impl Client {
     }
 
     fn handle(&self, binding: &Binding, server: &Server) -> Result<()> {
-        let peer = binding.authorize(&self.tcp)?;
+        let peer = binding.authorize(&self.tcp, Instant::now() + AUTH_WINDOW)?;
         let mut stream = tls::server::accept(self.tcp.try_clone()?, Arc::clone(&binding.tls))?;
         let mut frame = Vec::new();
         wire::receive(&mut stream, &mut frame, wire::REQUEST_LIMIT)?;
         let refresh = || {
             let until = Instant::now() + AUTH_WINDOW;
-            if binding.authorize(&self.tcp)? != peer || Instant::now() >= until {
+            if binding.authorize(&self.tcp, until)? != peer {
                 return Err(unavailable(DENIED));
             }
-            Ok(Some(until))
+            Ok(until)
         };
         let mut valid_until = refresh()?;
         let (req, input) = protocol::decode(&frame, &binding.home)?;
@@ -125,30 +130,30 @@ impl Client {
         let result = if invalid_cwd {
             Err(Failure::invalid("not a directory on the server"))
         } else if req.waits() {
-            self.tcp.set_read_timeout(Some(AUTH_WINDOW))?;
             let done = AtomicBool::new(false);
             thread::scope(|scope| {
                 thread::Builder::new()
                     .name("termy-revoke".into())
                     .spawn_scoped(scope, || {
-                        self.monitor(&done, binding, &peer);
+                        self.monitor(&done, binding, &peer, valid_until);
                         if !done.load(Ordering::Acquire) {
                             self.cancel();
                             server.cancel(&self.cancelled);
                         }
                     })?;
-                let result = server.execute(req, input, &self.cancelled, valid_until);
+                let result = server.execute(req, input, &self.cancelled, Some(valid_until));
                 done.store(true, Ordering::Release);
                 let _ = self.tcp.shutdown(Shutdown::Read);
                 Ok::<_, io::Error>(result)
             })?
         } else {
-            server.execute(req, input, &self.cancelled, valid_until)
+            server.execute(req, input, &self.cancelled, Some(valid_until))
         };
         let reply = Reply::render(result, json);
-        if self.cancelled.load(Ordering::Acquire) || binding.authorize(&self.tcp)? != peer {
+        if self.cancelled.load(Ordering::Acquire) {
             return Err(unavailable(DENIED));
         }
+        refresh()?;
         stream.sock.start_frame();
         stream.write_all(&[u8::from(reply.failed), reply.exit])?;
         wire::send(&mut stream, reply.text.as_bytes())?;
@@ -156,23 +161,39 @@ impl Client {
         Ok(())
     }
 
-    fn monitor(&self, done: &AtomicBool, binding: &Binding, expected: &Identity) {
+    fn monitor(
+        &self,
+        done: &AtomicBool,
+        binding: &Binding,
+        expected: &Identity,
+        mut expires: Instant,
+    ) {
         while !done.load(Ordering::Acquire) {
-            let Err(err) = (&self.tcp).read(&mut [0]) else {
-                break;
-            };
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
+            let wait = expires
+                .saturating_duration_since(Instant::now())
+                .saturating_sub(AUTH_WINDOW / 2);
+            if !wait.is_zero() {
+                if self.tcp.set_read_timeout(Some(wait)).is_err() {
+                    break;
+                }
+                match (&self.tcp).read(&mut [0]) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                        ) => {}
+                    _ => break,
+                }
             }
-            if !matches!(
-                err.kind(),
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-            ) || !binding
-                .authorize(&self.tcp)
+            let next = Instant::now() + AUTH_WINDOW;
+            if !binding
+                .authorize(&self.tcp, expires)
                 .is_ok_and(|who| &who == expected)
             {
                 break;
             }
+            expires = next;
         }
     }
 }
@@ -187,7 +208,6 @@ struct Share {
     binding: Arc<Binding>,
     listener: TcpListener,
     accepting: thread::JoinHandle<()>,
-    clients: Arc<Mutex<Vec<Weak<Client>>>>,
 }
 
 impl Share {
@@ -215,72 +235,79 @@ impl Share {
         socket.listen(16)?;
         let listener = TcpListener::from(socket);
         let incoming = listener.try_clone()?;
-        let clients = Arc::new(Mutex::new(Vec::<Weak<Client>>::new()));
-        let active = Arc::clone(&clients);
         let service = Arc::clone(&binding);
+        let mut world = server.world();
+        let worker = Arc::clone(&server);
         let accepting = thread::Builder::new()
             .name("termy-share".into())
-            .spawn(move || {
-                for incoming in incoming.incoming() {
-                    if service.revoked.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let tcp = match incoming {
-                        Ok(tcp) => tcp,
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted
-                            ) =>
-                        {
-                            continue;
-                        }
-                        Err(e) if local::resource_limit(&e) => {
-                            thread::sleep(std::time::Duration::from_millis(100));
-                            continue;
-                        }
-                        Err(_) => break,
-                    };
-                    let mut active = active.lock().expect("remote clients");
-                    active.retain(|client| client.strong_count() != 0);
-                    if active.len() == MAX_CONNECTIONS {
-                        continue;
-                    }
-                    let client = Arc::new(Client {
-                        tcp,
-                        cancelled: AtomicBool::new(false),
-                    });
-                    active.push(Arc::downgrade(&client));
-                    let server = Arc::clone(&server);
-                    let service = Arc::clone(&service);
-                    let _ = thread::Builder::new()
-                        .name("termy-remote".into())
-                        .spawn(move || {
-                            let _ = client.handle(&service, &server);
-                        });
-                }
-            })?;
+            .spawn(move || Self::listen(incoming, service, worker))?;
+        world.connected();
         Ok(Self {
             binding,
             listener,
             accepting,
-            clients,
         })
+    }
+
+    fn listen(listener: TcpListener, binding: Arc<Binding>, server: Arc<Server>) {
+        let mut active: Vec<Weak<Client>> = Vec::new();
+        for incoming in listener.incoming() {
+            if binding.revoked.load(Ordering::Acquire) {
+                break;
+            }
+            let tcp = match incoming {
+                Ok(tcp) => tcp,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) if local::resource_limit(&e) => {
+                    thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            active.retain(|client| client.strong_count() != 0);
+            if active.len() == MAX_CONNECTIONS {
+                continue;
+            }
+            let client = Arc::new(Client {
+                tcp,
+                cancelled: AtomicBool::new(false),
+            });
+            active.push(Arc::downgrade(&client));
+            let server = Arc::clone(&server);
+            let binding = Arc::clone(&binding);
+            let _ = thread::Builder::new()
+                .name("termy-remote".into())
+                .spawn(move || {
+                    let _ = client.handle(&binding, &server);
+                });
+        }
+        binding.revoked.store(true, Ordering::Release);
+        let _ = SockRef::from(&listener).shutdown(Shutdown::Both);
+        for client in active.iter().filter_map(Weak::upgrade) {
+            client.cancel();
+        }
+        server.sharing_stopped();
+    }
+
+    fn listening(&self) -> bool {
+        !self.binding.revoked.load(Ordering::Acquire)
+            && !self.accepting.is_finished()
+            && SockRef::from(&self.listener)
+                .device()
+                .is_ok_and(|dev| dev.as_deref() == Some(b"tailscale0"))
     }
 
     fn stop(self) {
         self.binding.revoked.store(true, Ordering::Release);
         let _ = SockRef::from(&self.listener).shutdown(Shutdown::Both);
         let _ = self.accepting.join();
-        for client in self
-            .clients
-            .lock()
-            .expect("remote clients")
-            .iter()
-            .filter_map(Weak::upgrade)
-        {
-            client.cancel();
-        }
     }
 }
 
@@ -292,9 +319,17 @@ impl Server {
             .expect("sharing")
             .active
             .as_ref()
-            .map(|share| (Arc::clone(&share.binding), !share.accepting.is_finished()));
-        let details = current
-            .map(|(binding, accepting)| binding.describe(accepting && binding.network().is_ok()));
+            .map(|share| Arc::clone(&share.binding));
+        let ready = current.filter(|binding| binding.network(Instant::now() + AUTH_WINDOW).is_ok());
+        let sharing = self.sharing.lock().expect("sharing");
+        let details = sharing.active.as_ref().map(|share| {
+            share.binding.describe(
+                share.listening()
+                    && ready
+                        .as_ref()
+                        .is_some_and(|b| Arc::ptr_eq(b, &share.binding)),
+            )
+        });
         Output::server_status(Some(&self.world()), details.as_ref())
     }
 
@@ -303,7 +338,6 @@ impl Server {
         sharing.generation = sharing.generation.wrapping_add(1);
         if let Some(share) = sharing.active.take() {
             share.stop();
-            self.sharing_stopped();
         }
     }
 
@@ -318,9 +352,10 @@ impl Server {
         } else {
             Policy::Owner
         };
-        let net = Network::read()?;
+        let deadline = Instant::now() + AUTH_WINDOW;
+        let net = Network::read_by(deadline)?;
         let endpoint = SocketAddr::new(net.local.address()?, PORT);
-        let host = net.local.local_identity(endpoint)?;
+        let host = net.local.local_identity(endpoint, deadline)?;
         if host.owner.is_none() && policy == Policy::Owner {
             return Err(unavailable(
                 "this Tailscale node has no user owner; verify one client's termy remote identity and use --allow-node NODE",
@@ -332,7 +367,7 @@ impl Server {
         }
         let share = if let Some(existing) = &sharing.active {
             if policy != existing.binding.policy
-                || existing.accepting.is_finished()
+                || !existing.listening()
                 || existing.binding.host != host
                 || existing.binding.endpoint != endpoint
             {
@@ -343,7 +378,6 @@ impl Server {
             existing
         } else {
             let share = Share::start(Arc::clone(self), policy, endpoint, host)?;
-            self.world().connected();
             sharing.active.insert(share)
         };
         let details = share.binding.describe(true);

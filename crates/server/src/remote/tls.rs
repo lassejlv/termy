@@ -212,12 +212,7 @@ pub(super) mod server {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
                     .map_err(|_| unavailable("could not generate a sharing key"))?;
-                if key.as_ref().len() as u64 > private::file_size_limit()? {
-                    return Err(unavailable("file size limit too small for sharing key"));
-                }
-                let mut f = private::file(&path, OpenOptions::new().write(true).create_new(true))?;
-                f.write_all(key.as_ref())?;
-                f.sync_all()?;
+                crate::remote::profiles::publish(&path, key.as_ref())?;
                 bytes.extend_from_slice(key.as_ref());
             }
             Err(e) => return Err(e.into()),

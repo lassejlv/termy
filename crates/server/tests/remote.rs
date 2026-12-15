@@ -116,3 +116,31 @@ fn profiles_are_private_files_not_links_or_addresses_from_the_environment() {
     client.run(&["remote", "remove", "build"], 0);
     assert!(!path.exists() && !client.0.join("run").exists());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs Linux user/network/mount namespaces, iproute2, util-linux, Python 3 and /usr/bin/tailscale"]
+fn isolated_tailscale_shares_a_live_pty_and_revokes_pending_requests() {
+    let status = Command::new("unshare")
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/bin")
+        .args([
+            "--user",
+            "--map-user=65534",
+            "--map-group=65534",
+            "--keep-caps",
+            "--mount",
+            "--net",
+            "--pid",
+            "--fork",
+            "--mount-proc",
+            "--kill-child",
+            "--",
+            "python3",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/tailnet.py"),
+            env!("CARGO_BIN_EXE_termy-headless"),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}

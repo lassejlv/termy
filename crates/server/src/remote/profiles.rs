@@ -1,6 +1,6 @@
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -49,10 +49,42 @@ fn lookup_error(e: io::Error) -> Failure {
     }
 }
 
+fn enrollment_lock(path: &Path) -> io::Result<File> {
+    let lock = private::file(
+        &path.with_file_name("enrollment.lock"),
+        OpenOptions::new().write(true).create(true),
+    )?;
+    lock.try_lock().map_err(io::Error::from)?;
+    Ok(lock)
+}
+
+pub(super) fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let _lock = enrollment_lock(path)?;
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+        Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+    }
+    if bytes.len() as u64 > private::file_size_limit()? {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    let pending = path.with_extension("pending");
+    let mut file = private::file(&pending, OpenOptions::new().write(true).create(true))?;
+    file.set_len(0)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(pending, path)
+}
+
 impl Profile {
     pub fn new(device: &Device, address: &str, pin: &str) -> Result<Self> {
-        let address = if address.parse::<std::net::IpAddr>().is_ok() {
-            device.address()?.to_string()
+        let address = if let Ok(ip) = address.trim_end_matches('.').parse::<std::net::IpAddr>() {
+            if ip != device.address()? {
+                return Err(Failure::invalid(
+                    "use the address shown by termy server status",
+                ));
+            }
+            ip.to_string()
         } else {
             device.dns().to_ascii_lowercase()
         };
@@ -65,7 +97,12 @@ impl Profile {
 
     pub fn resolve<'a>(&self, network: &'a Network) -> Result<&'a Device> {
         let device = network.resolve(&self.address)?;
-        if device.node() != self.node {
+        if device.node() != self.node
+            || self
+                .address
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| device.address().ok() != Some(ip))
+        {
             return Err(unavailable(
                 "Tailscale node changed; verify the host independently",
             ));
@@ -76,19 +113,12 @@ impl Profile {
     pub fn save(&self, alias: &str) -> Result<()> {
         let path = path(alias, Access::Create)?;
         let bytes = serde_json::to_vec(self).map_err(io::Error::other)?;
-        if bytes.len() as u64 > private::file_size_limit()? {
-            return Err(unavailable("file size limit too small for remote profile"));
-        }
-        let mut file = private::file(&path, OpenOptions::new().write(true).create_new(true))
-            .map_err(|e| match e.kind() {
-                io::ErrorKind::AlreadyExists => {
-                    Failure::invalid("server name already exists; remove it before re-enrolling")
-                }
-                _ => e.into(),
-            })?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        Ok(())
+        publish(&path, &bytes).map_err(|e| match e.kind() {
+            io::ErrorKind::AlreadyExists => {
+                Failure::invalid("server name already exists; remove it before re-enrolling")
+            }
+            _ => e.into(),
+        })
     }
 
     pub fn load(alias: &str) -> Result<Self> {
@@ -115,6 +145,7 @@ impl Profile {
 
 pub(super) fn remove(alias: &str) -> Result<Output> {
     let path = path(alias, Access::Inspect)?;
+    let _lock = enrollment_lock(&path)?;
     private::file(&path, OpenOptions::new().read(true)).map_err(lookup_error)?;
     fs::remove_file(path)?;
     Ok(Output::done())

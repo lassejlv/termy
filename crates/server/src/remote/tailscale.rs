@@ -57,11 +57,14 @@ fn output(mut pipe: UnixStream, child: &mut Child, deadline: Instant) -> io::Res
     }
 }
 
-fn run(mut command: Command, timeout: Duration) -> io::Result<Vec<u8>> {
+fn run(mut command: Command, deadline: Instant) -> io::Result<Vec<u8>> {
+    if deadline <= Instant::now() {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
     let (pipe, writer) = UnixStream::pair()?;
     let mut child = command.stdout(OwnedFd::from(writer)).spawn()?;
     drop(command);
-    let result = output(pipe, &mut child, Instant::now() + timeout);
+    let result = output(pipe, &mut child, deadline);
     if result.is_err() && !matches!(child.try_wait(), Ok(Some(_))) {
         let _ = child.kill();
         let _ = thread::Builder::new()
@@ -71,7 +74,7 @@ fn run(mut command: Command, timeout: Duration) -> io::Result<Vec<u8>> {
     result
 }
 
-fn query<T: serde::de::DeserializeOwned>(args: &[&str]) -> Result<T> {
+fn query<T: serde::de::DeserializeOwned>(args: &[&str], deadline: Instant) -> Result<T> {
     let mut command = Command::new(CLI);
     command
         .env_clear()
@@ -87,7 +90,10 @@ fn query<T: serde::de::DeserializeOwned>(args: &[&str]) -> Result<T> {
             command.env("HOME", home);
         }
     }
-    let data = run(command, Duration::from_secs(3)).map_err(|_| unavailable(DAEMON))?;
+    let data = run(command, deadline).map_err(|_| unavailable(DAEMON))?;
+    if Instant::now() >= deadline {
+        return Err(unavailable(DAEMON));
+    }
     serde_json::from_slice(&data)
         .map_err(|_| unavailable("unsupported response from the local Tailscale daemon"))
 }
@@ -206,7 +212,11 @@ fn current(expiry: Option<&str>) -> bool {
 
 impl Network {
     pub fn read() -> Result<Self> {
-        let network: Self = query(&["status", "--json"])?;
+        Self::read_by(Instant::now() + Duration::from_secs(3))
+    }
+
+    pub fn read_by(deadline: Instant) -> Result<Self> {
+        let network: Self = query(&["status", "--json"], deadline)?;
         network.running()?;
         Ok(network)
     }
@@ -257,7 +267,7 @@ impl Network {
         }
         let mut matches = self.visible().filter(|p| {
             if let Some(ip) = ip {
-                p.address().ok() == Some(ip)
+                p.assigned().any(|actual| actual == ip)
             } else {
                 let name = p.dns();
                 name.eq_ignore_ascii_case(address)
@@ -287,21 +297,28 @@ impl Device {
         if dns_name(name) { name } else { "" }
     }
 
-    pub fn address(&self) -> Result<IpAddr> {
-        if self.id.is_empty()
-            || self.expired
-            || !self.in_map
-            || !current(self.key_expiry.as_deref())
-        {
-            return Err(unavailable(IDENTITY));
-        }
+    fn assigned(&self) -> impl Iterator<Item = IpAddr> {
+        let valid = !self.id.is_empty()
+            && !self.expired
+            && self.in_map
+            && current(self.key_expiry.as_deref());
         self.ips
             .iter()
             .flatten()
             .copied()
-            .filter(|ip| tailnet(*ip))
+            .filter(move |ip| valid && tailnet(*ip))
+    }
+
+    pub fn address(&self) -> Result<IpAddr> {
+        self.assigned()
             .min_by_key(IpAddr::is_ipv6)
             .ok_or_else(|| unavailable(IDENTITY))
+    }
+
+    pub fn source_for(&self, target: IpAddr) -> Result<IpAddr> {
+        self.assigned()
+            .find(|ip| ip.is_ipv4() == target.is_ipv4())
+            .ok_or_else(|| unavailable("no local Tailscale address in the server's address family"))
     }
 
     pub fn node(&self) -> String {
@@ -309,16 +326,21 @@ impl Device {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn local_identity(&self, endpoint: SocketAddr) -> Result<Identity> {
-        self.identify(endpoint, Subject::Local)
+    pub fn local_identity(&self, endpoint: SocketAddr, deadline: Instant) -> Result<Identity> {
+        self.identify(endpoint, Subject::Local, deadline)
     }
 
-    pub fn peer_identity(&self, endpoint: SocketAddr) -> Result<Identity> {
-        self.identify(endpoint, Subject::Peer)
+    pub fn peer_identity(&self, endpoint: SocketAddr, deadline: Instant) -> Result<Identity> {
+        self.identify(endpoint, Subject::Peer, deadline)
     }
 
-    fn identify(&self, endpoint: SocketAddr, subject: Subject) -> Result<Identity> {
-        let answer: WhoIs = query(&["whois", "--json", &endpoint.to_string()])?;
+    fn identify(
+        &self,
+        endpoint: SocketAddr,
+        subject: Subject,
+        deadline: Instant,
+    ) -> Result<Identity> {
+        let answer: WhoIs = query(&["whois", "--json", &endpoint.to_string()], deadline)?;
         self.verified(endpoint.ip(), answer, subject)
     }
 
@@ -330,7 +352,7 @@ impl Device {
             Subject::Local => node.machine_authorized == Some(true) && node.online != Some(false),
             Subject::Peer => node.online == Some(true) && node.machine_authorized != Some(false),
         };
-        if self.address()? != ip
+        if !self.assigned().any(|v| v == ip)
             || !self.online
             || !approved
             || self.key.is_empty()
@@ -447,6 +469,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_dual_stack_client_uses_its_assigned_ipv6_for_an_ipv6_host() {
+        let mut n = network();
+        let source = "fd7a:115c:a1e0::10".parse().unwrap();
+        let host = "fd7a:115c:a1e0::20".parse().unwrap();
+        n.local.ips.as_mut().unwrap().push(source);
+        n.peers.as_mut().unwrap().get_mut("other").unwrap().ips = Some(vec![host]);
+        let destination = n.resolve("build").unwrap().address().unwrap();
+        assert_eq!(destination, host);
+        assert_eq!(n.local.source_for(destination).unwrap(), source);
+        let proof: WhoIs = serde_json::from_value(json!({
+            "UserProfile":{"ID":42,"LoginName":"owner@example.test"},
+            "Node":{"StableID":"local","User":42,"Addresses":["fd7a:115c:a1e0::10/128"],"Key":"test-key","Online":true}
+        })).unwrap();
+        assert!(n.local.verified(source, proof, Subject::Peer).is_ok());
+        assert!(n.resolve("fd7a:115c:a1e0::21").is_err());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn owner_policy_requires_a_user_and_node_policy_never_grants_the_whole_tag() {
@@ -499,7 +539,9 @@ mod tests {
         hang.args(["-c", "exec 1>&-; exec sleep 10"]);
         let started = Instant::now();
         assert_eq!(
-            run(hang, Duration::from_millis(100)).unwrap_err().kind(),
+            run(hang, started + Duration::from_millis(100))
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::TimedOut
         );
         assert!(started.elapsed() < Duration::from_secs(3));

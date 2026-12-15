@@ -16,7 +16,7 @@ Usage: termy server start [--json]         Start a kept server or reuse the curr
        termy server logs [--follow] [--json]  Read private server lifecycle events
        termy server stop [--yes] [--json]  End every session and stop the server
 
-Start opens no window or shell and never changes a running server's lifetime.
+Plain start opens no window or shell; sharing keeps a running server alive.
 Stop refuses if any sessions exist. --yes ends all of them, even detached ones.
 Sharing gives shell access as you. Default: your Tailscale user only. --allow-node
 instead limits access to one fingerprint from termy remote identity.";
@@ -92,7 +92,11 @@ pub fn dispatch() -> Option<u8> {
             });
         }
         "ctl" | "--ctl" | "server" | "remote" => {}
-        "connect" if args.len() != 0 => {
+        "connect"
+            if args
+                .next()
+                .is_some_and(|s| !s.as_encoded_bytes().starts_with(b"-")) =>
+        {
             eprintln!(
                 "termy: remote windows are not supported; use termy ctl --server NAME COMMAND"
             );

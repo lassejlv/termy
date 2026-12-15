@@ -1,44 +1,57 @@
+#[cfg(target_os = "linux")]
 use std::path::Path;
 
 use crate::command::{Op, Request};
 use crate::output::{Failure, Result};
 use crate::wire;
 
-const METHODS: &[&[&str]] = &[
-    &["status"],
-    &["ls"],
-    &["whoami"],
-    &["session", "list"],
-    &["session", "new"],
-    &["session", "rename"],
-    &["session", "switch"],
-    &["session", "close"],
-    &["tab", "list"],
-    &["tab", "new"],
-    &["tab", "rename"],
-    &["tab", "switch"],
-    &["tab", "close"],
-    &["pane", "list"],
-    &["pane", "close"],
-    &["split"],
-    &["focus"],
-    &["resize"],
-    &["run"],
-    &["send"],
-    &["key"],
-    &["capture"],
-    &["wait"],
-    &["new"],
-    &["list"],
-    &["close"],
+const STATUS: u8 = 0;
+const METHODS: &[(u8, &[&str])] = &[
+    (STATUS, &["status"]),
+    (1, &["ls"]),
+    (2, &["whoami"]),
+    (3, &["session", "list"]),
+    (4, &["session", "new"]),
+    (5, &["session", "rename"]),
+    (6, &["session", "switch"]),
+    (7, &["session", "close"]),
+    (8, &["tab", "list"]),
+    (9, &["tab", "new"]),
+    (10, &["tab", "rename"]),
+    (11, &["tab", "switch"]),
+    (12, &["tab", "close"]),
+    (13, &["pane", "list"]),
+    (14, &["pane", "close"]),
+    (15, &["split"]),
+    (16, &["focus"]),
+    (17, &["resize"]),
+    (18, &["run"]),
+    (19, &["send"]),
+    (20, &["key"]),
+    (21, &["capture"]),
+    (22, &["wait"]),
+    (23, &["new"]),
+    (24, &["list"]),
+    (25, &["close"]),
+    (26, &["session", "ls"]),
+    (27, &["tab", "ls"]),
+    (28, &["pane", "ls"]),
+    (29, &["pane", "split"]),
+    (30, &["pane", "focus"]),
+    (31, &["pane", "resize"]),
+    (32, &["pane", "send"]),
+    (33, &["pane", "key"]),
+    (34, &["pane", "send-key"]),
+    (35, &["pane", "capture"]),
+    (36, &["pane", "wait"]),
+    (37, &["send-key"]),
 ];
 
 pub(super) fn status() -> [u8; 5] {
-    [0; 5]
+    [STATUS, 0, 0, 0, 0]
 }
 
-fn parse(args: &[String], home: &Path) -> Result<Request> {
-    let request = Request::parse(args, home, None).map_err(Failure::invalid)?;
+fn validate(request: Request) -> Result<Request> {
     match request.op {
         Op::Start | Op::Shutdown => return Err(Failure::invalid("server lifecycle is local only")),
         Op::Status
@@ -58,38 +71,31 @@ fn parse(args: &[String], home: &Path) -> Result<Request> {
 }
 
 pub(super) fn encode(args: &[String]) -> Result<(Request, Vec<u8>)> {
-    let request = parse(args, Path::new(""))?;
-    let mut words = args.to_vec();
-    let command = if words.first().is_some_and(|s| s == "--json") {
-        &words[1..]
-    } else {
-        &words[..]
-    };
-    let (code, method) = METHODS
+    let (request, words) = Request::remote(args).map_err(Failure::invalid)?;
+    let request = validate(request)?;
+    let &(code, method) = METHODS
         .iter()
-        .enumerate()
-        .find(|(_, m)| command.get(..m.len()).is_some_and(|a| a == **m))
+        .find(|(_, m)| words.get(..m.len()).is_some_and(|a| a == *m))
         .ok_or_else(|| Failure::invalid("use termy ctl --server NAME COMMAND [OPTIONS]"))?;
-    let offset = words.len() - command.len();
-    words.drain(offset..offset + method.len());
-    let mut message = vec![code as u8];
-    wire::args(&mut message, &words);
+    let mut message = vec![code];
+    wire::args(&mut message, &words[method.len()..]);
     Ok((request, message))
 }
 
 #[cfg(target_os = "linux")]
 pub(super) fn decode<'a>(bytes: &'a [u8], home: &Path) -> Result<(Request, &'a [u8])> {
     let mut reader = wire::Reader(bytes);
-    let code = usize::from(reader.byte()?);
-    let method = METHODS
-        .get(code)
+    let code = reader.byte()?;
+    let (_, method) = METHODS
+        .iter()
+        .find(|(id, _)| *id == code)
         .ok_or_else(|| Failure::invalid("unknown remote operation"))?;
-    let mut args: Vec<_> = method.iter().map(|v| v.to_string()).collect();
+    let mut args: Vec<_> = method.iter().map(ToString::to_string).collect();
     args.extend(reader.args()?);
     if args.len() > 4096 || args.iter().any(|arg| arg.contains('\0')) {
         return Err(Failure::invalid("invalid remote parameters"));
     }
-    let req = parse(&args, home)?;
+    let req = validate(Request::parse(&args, home, None).map_err(Failure::invalid)?)?;
     if reader.0.len() > crate::command::INPUT_LIMIT
         || !reader.0.is_empty() && !matches!(req.op, Op::Send { text: None, .. })
     {
@@ -104,7 +110,7 @@ mod tests {
     use crate::command::Kind;
 
     fn encode_words(words: &[&str]) -> Result<Vec<u8>> {
-        let args: Vec<_> = words.iter().map(|v| v.to_string()).collect();
+        let args: Vec<_> = words.iter().map(ToString::to_string).collect();
         encode(&args).map(|(_, bytes)| bytes)
     }
 
@@ -140,6 +146,19 @@ mod tests {
         let target = req.target.unwrap();
         assert_eq!((target.kind, target.id), (Kind::Pane, 17));
         assert_eq!(input, [0, 0xff, b'\n']);
+    }
+
+    #[test]
+    fn flags_can_precede_or_split_the_verb_without_modifying_literal_arguments() {
+        let home = Path::new("/home/test");
+        let args = encode_words(&["session", "--json", "list"]).unwrap();
+        let (req, _) = decode(&args, home).unwrap();
+        assert!(req.json && matches!(req.op, Op::List(Some(Kind::Session))));
+        let args = encode_words(&["-p", "p17", "pane", "--enter", "send", "--", "--json"]).unwrap();
+        let (req, _) = decode(&args, home).unwrap();
+        assert!(!req.json);
+        assert_eq!(req.target.unwrap().id, 17);
+        assert!(matches!(req.op, Op::Send { text: Some(value), enter: true } if value == "--json"));
     }
 
     #[test]
