@@ -31,8 +31,51 @@ awk '
   !skip { print }
 ' "$root/Cargo.toml" > "$work/Cargo.toml"
 manifest="$work/Cargo.toml"
-cargo generate-lockfile --offline --manifest-path "$manifest"
-[[ "$(grep -c '^\[\[package\]\]' "$work/Cargo.lock")" == 2 ]] || die "expected only termy-server and termy-engine"
+cp "$root/Cargo.lock" "$work/Cargo.lock"
+cargo metadata --format-version 1 --filter-platform "$target" --manifest-path "$manifest" > "$work/metadata.json"
+python3 - "$root" "$work" <<'PY'
+import json, sys, tomllib
+from pathlib import Path
+
+root, work = map(Path, sys.argv[1:])
+
+def locked(directory):
+    packages = tomllib.loads((directory / "Cargo.lock").read_text())["package"]
+    return {(p["name"], p["version"], p.get("source"), p.get("checksum")) for p in packages}
+
+if not locked(work) <= locked(root):
+    sys.exit("headless dependencies differ from the workspace lockfile")
+
+with (work / "third-party-LICENSES").open("wb") as notices:
+    for package in json.loads((work / "metadata.json").read_text())["packages"]:
+        if package["name"] in ("termy-server", "termy-engine"):
+            continue
+        if not (package["source"] or "").startswith("registry+"):
+            sys.exit("unexpected non-registry dependency")
+        source = Path(package["manifest_path"]).parent
+        files = sorted(source.glob("LICENSE*")) + sorted(source.glob("NOTICE*"))
+        if package["name"] == "aws-lc-sys":
+            files.extend(sorted((source / "aws-lc/third_party").rglob("LICENSE")))
+        if not files:
+            sys.exit(f"missing licenses for {package['name']}")
+        for path in files:
+            header = f"\n{package['name']} {package['version']} / {path.relative_to(source)}\n\n"
+            notices.write(header.encode() + path.read_bytes() + b"\n")
+PY
+
+cc="CC_${target//-/_}"
+if [[ -z "${!cc:-}" ]]; then
+  if command -v "$arch-linux-musl-gcc" >/dev/null; then
+    export "$cc=$arch-linux-musl-gcc"
+  elif [[ "$arch" == "$(uname -m)" ]] && command -v musl-gcc >/dev/null; then
+    export "$cc=musl-gcc"
+  elif command -v zig >/dev/null; then
+    export "$cc=zig cc" "AR_${target//-/_}=zig ar"
+    export "CFLAGS_${target//-/_}=-target $arch-linux-musl -fno-sanitize=undefined"
+  else
+    die "install Zig or a musl C toolchain for $arch to build the TLS provider"
+  fi
+fi
 version="$(cargo pkgid --frozen --manifest-path "$manifest" -p termy-server)"
 version="${version##*@}"
 cargo build --frozen --manifest-path "$manifest" -p termy-server --bin termy-headless \
@@ -52,6 +95,7 @@ install -m755 "$root/packaging/linux/install-server.sh" "$stage/install.sh"
 printf '%s\n' "$arch" > "$stage/ARCH"
 chmod 644 "$stage/ARCH"
 install -m644 "$root/LICENSE" "$root/packaging/linux/musl-COPYRIGHT" "$root/docs/CONTROL.md" "$stage/"
+install -m644 "$work/third-party-LICENSES" "$stage/"
 install -m644 "$root/packaging/terminfo/termy.terminfo" "$stage/"
 install -m644 "$root/crates/engine/src/config/themes/collection-LICENSE" "$stage/themes-LICENSE"
 install -m644 "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$stage/rust-COPYRIGHT.html"
