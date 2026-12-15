@@ -3,6 +3,8 @@
 //! handed to the running instance, being the default terminal, system notifications and the
 //! process's own CPU and memory.
 
+#[cfg(unix)]
+pub mod cli;
 pub mod crash;
 pub mod default_terminal;
 pub mod launch;

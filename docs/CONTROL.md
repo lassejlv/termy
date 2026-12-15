@@ -2,6 +2,20 @@
 
 `termy` opens the terminal. `termy ctl` controls the same sessions without opening a window or requiring a display. Both are the same executable; there is no service to install. From a checkout use `target/debug/termy` after `cargo build -p termy`. In the macOS bundle the executable is `/Applications/Termy.app/Contents/MacOS/termy`; on Windows use `termy.exe`.
 
+## Install the CLI on macOS
+
+Drag Termy to Applications, open it there and choose **Window → Install Termy CLI…**. This links `~/.local/bin/termy` to the running app’s executable. It doesn’t replace another command or edit your shell files. You can run `~/.local/bin/termy ctl ls` immediately.
+
+Check `command -v termy` in your shell. If it finds nothing or points to a different executable, choose **Copy PATH Command** and run the following in zsh or bash:
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+To keep the change for new shells, add that line to `~/.zshrc` or your bash profile. In fish, use `fish_add_path --move ~/.local/bin` instead. If `termy` is an alias or function, rename it or use the full path.
+
+Run `termy ctl ls` to check the connection. If you don’t see the window’s sessions, check that the shell uses the same [runtime directory](#local-scope-and-limits) as the app. A shell profile can set `TERMY_RUNTIME_DIR` or `XDG_RUNTIME_DIR` even when Termy opened from Finder has neither.
+
 ## Start and reconnect
 
 A normal launch starts or reuses the local server. It attaches to the selected session if detached, otherwise creates one. Every session starts with one tab, and every tab with one pane running the configured shell. Closing a window or quitting the desktop leaves the PTYs, programs, scrollback, layout and selected panes running. Reopen `termy` to see them again. This is not disk persistence: a server exit or reboot ends the sessions.
