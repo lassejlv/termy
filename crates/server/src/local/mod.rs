@@ -9,6 +9,8 @@ use std::time::Duration;
 use crate::wire::MAGIC;
 
 #[cfg(unix)]
+pub mod private;
+#[cfg(unix)]
 mod unix;
 #[cfg(unix)]
 use unix as platform;
@@ -156,6 +158,9 @@ pub fn disconnect(stream: &Stream) {
     platform::disconnect(stream);
 }
 
-pub fn wake_listener() -> io::Result<()> {
+#[cfg(unix)]
+pub use unix::wake_listener;
+#[cfg(windows)]
+pub fn wake_listener(_: &()) -> io::Result<()> {
     platform::connect().map(drop)
 }

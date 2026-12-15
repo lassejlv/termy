@@ -123,7 +123,7 @@ pub fn serve(mode: Mode) -> io::Result<()> {
         }
     }
     server.stopping.store(true, Ordering::Release);
-    if error.is_some() || local::wake_listener().is_ok() {
+    if error.is_some() || local::wake_listener(&guard).is_ok() {
         let _ = listener.join();
     }
     {

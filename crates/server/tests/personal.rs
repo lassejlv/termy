@@ -152,3 +152,61 @@ fn stop_requires_deliberate_confirmation_for_even_one_detached_session() {
     home.ok(&["server", "stop"]);
     assert_eq!(home.ok(&["ctl", "status"]), "stopped");
 }
+
+#[test]
+fn a_server_does_not_follow_symlinks_or_share_its_runtime() {
+    use std::os::unix::fs::symlink;
+
+    let home = Home::new();
+    let runtime = home.0.join("runtime");
+    let target = home.0.join("other");
+    fs::DirBuilder::new().mode(0o700).create(&target).unwrap();
+    symlink(&target, &runtime).unwrap();
+    home.run(&["ctl", "ls"], 3);
+    assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+    fs::remove_file(&runtime).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&runtime).unwrap();
+    let other = target.join("record");
+    fs::write(&other, b"untouched").unwrap();
+    for file in ["server.lock", "server.sock"] {
+        let link = runtime.join(file);
+        symlink(&other, &link).unwrap();
+        home.run(&["server", "start"], 3);
+        assert_eq!(fs::read(&other).unwrap(), b"untouched");
+        fs::remove_file(link).unwrap();
+    }
+    assert_eq!(home.ok(&["ctl", "status"]), "stopped");
+}
+
+#[test]
+fn default_clients_find_the_private_xdg_or_state_socket() {
+    let home = Home::new();
+    for (name, suffix) in [
+        ("XDG_RUNTIME_DIR", "termy"),
+        ("XDG_STATE_HOME", "termy/run"),
+        ("HOME", ".local/state/termy/run"),
+    ] {
+        let base = home.0.join(name);
+        let runtime = base.join(suffix);
+        let isolated = |args: &[&str]| {
+            let out = home
+                .command()
+                .env("TERMY_RUNTIME_DIR", &runtime)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            out.stdout
+        };
+        let initial = isolated(&["ctl", "start", "--json"]);
+        let status = home
+            .command()
+            .env_remove("TERMY_RUNTIME_DIR")
+            .env(name, base)
+            .args(["ctl", "status", "--json"])
+            .output()
+            .unwrap();
+        isolated(&["ctl", "shutdown"]);
+        assert_eq!(status.stdout, initial, "{name}: {status:?}");
+    }
+}
