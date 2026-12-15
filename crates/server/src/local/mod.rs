@@ -60,7 +60,7 @@ pub fn connect(start: Option<Mode>) -> io::Result<Stream> {
     }
 }
 
-fn retired(error: &io::Error) -> bool {
+pub fn retired(error: &io::Error) -> bool {
     use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
 
     absent(error)
@@ -75,7 +75,9 @@ fn open(start: Option<Mode>) -> io::Result<Stream> {
         (Some(mode), Err(e)) if absent(&e) => launch(mode)?,
         (_, other) => other?,
     };
-    handshake(&mut stream)?;
+    platform::timeout(&stream, Some(TIMEOUT))?;
+    check_version(&mut stream)?;
+    stream.write_all(MAGIC).map_err(io::Error::other)?;
     Ok(stream)
 }
 
@@ -119,9 +121,13 @@ pub fn report_bound() -> io::Result<()> {
     pipe.flush()
 }
 
-pub fn handshake(stream: &mut Stream) -> io::Result<()> {
+pub fn accept(stream: &mut Stream) -> io::Result<()> {
     platform::timeout(stream, Some(TIMEOUT))?;
     stream.write_all(MAGIC)?;
+    check_version(stream)
+}
+
+fn check_version(stream: &mut Stream) -> io::Result<()> {
     let mut bytes = [0; MAGIC.len()];
     stream.read_exact(&mut bytes[..1])?;
     stream

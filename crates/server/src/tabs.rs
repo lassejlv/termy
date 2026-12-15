@@ -42,7 +42,7 @@ impl Launch {
     pub fn forward_tab(&self) -> io::Result<bool> {
         let mut socket = match local::connect(None) {
             Ok(socket) => socket,
-            Err(e) if local::absent(&e) => return Ok(false),
+            Err(e) if local::retired(&e) => return Ok(false),
             Err(e) => return Err(e),
         };
         wire::send(&mut socket, &[wire::NEW_TAB])?;

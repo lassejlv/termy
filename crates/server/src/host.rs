@@ -194,7 +194,7 @@ impl Server {
     }
 
     fn connection(self: &Arc<Self>, mut socket: Stream) -> io::Result<()> {
-        local::handshake(&mut socket)?;
+        local::accept(&mut socket)?;
         let mut buf = Vec::new();
         wire::receive(&mut socket, &mut buf, wire::REQUEST_LIMIT)?;
         let mut request = wire::Reader(&buf);

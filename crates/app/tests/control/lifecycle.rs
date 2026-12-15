@@ -87,11 +87,7 @@ fn during_handshake(rt: &Runtime, cmd: &mut Command) -> (std::process::Child, Un
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let (mut pending, _) = listener.accept().unwrap();
-    pending
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
-    pending.read_exact(&mut [0; 6]).unwrap();
+    let (pending, _) = listener.accept().unwrap();
     drop(listener);
     fs::remove_file(endpoint).unwrap();
     (child, pending)
