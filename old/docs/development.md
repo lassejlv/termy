@@ -38,12 +38,12 @@ Note:
 Prerequisites: macOS with `xctrace` / Activity Monitor installed. This harness
 is not supported on Linux or Windows.
 
-Run the automated real-window render benchmark compare on macOS:
+Compare two Termy worktrees on macOS:
 
 ```sh
 cargo run -p termy_cli --bin xtask -- benchmark-compare \
-  --baseline termy:/path/to/termy/worktree \
-  --candidate ghostty:/Applications/Ghostty.app \
+  --baseline termy:/path/to/baseline/worktree \
+  --candidate termy:/path/to/candidate/worktree \
   --output /tmp/termy-benchmark-compare
 ```
 
@@ -51,13 +51,7 @@ This builds the release `termy` binary for any Termy target, launches real app
 windows with deterministic benchmark scenarios, records an Activity Monitor
 trace with `xctrace`, and writes a comparison report.
 
-Target specs use `kind:/path`:
-
-- `termy:/path/to/worktree`
-- `ghostty:/path/to/ghostty`
-- `ghostty:/Applications/Ghostty.app`
-
-Legacy Termy-only compare syntax still works:
+The older `--baseline-root` and `--candidate-root` flags also accept worktree paths:
 
 ```sh
 cargo run -p termy_cli --bin xtask -- benchmark-compare \
@@ -72,16 +66,11 @@ Notes:
   starts, and reports the median of the per-pair deltas. One run per side
   (the default) lets a single scheduler stall decide a latency gate; CI runs
   five pairs for `echo-train`.
-- Shared report tables use external Activity Monitor data so mixed-app runs stay
-  comparable.
-- Shared frame cadence now comes from a second `Animation Hitches` trace pass,
-  so `Displayed frame p50/p95/p99`, `Displayed FPS avg`, and hitch counts work
-  for both Termy and Ghostty.
-- Termy emits additional in-app frame/redraw diagnostics; Ghostty runs do not,
-  so those appear as app-specific diagnostics rather than headline metrics.
-- Ghostty benchmark targets require Ghostty `>= 1.2.0`.
-- Ghostty runs use a generated config with `initial-command = direct:...` and
-  launch via `--config-default-files=false --config-file=...` instead of `-e`.
+- Shared report tables use external Activity Monitor data.
+- A second `Animation Hitches` trace provides `Displayed frame p50/p95/p99`,
+  `Displayed FPS avg`, and hitch counts for both worktrees.
+- Termy's in-app frame and redraw diagnostics appear separately from the
+  headline metrics.
 
 Artifacts are written under the chosen output directory:
 
