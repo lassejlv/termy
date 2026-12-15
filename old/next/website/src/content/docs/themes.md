@@ -1,6 +1,6 @@
 ---
 title: Themes and fonts
-description: Search Termy's theme library, or bring the theme you already use in Ghostty, Alacritty, kitty or Rex.
+description: Search Termy's theme library, or bring the theme you already use in Alacritty, kitty or Rex.
 tags: ['Since 0.3.0']
 ---
 
@@ -14,7 +14,6 @@ Choose **Import…** to bring in the theme another terminal uses, or any of thei
 
 | From | What's read |
 | --- | --- |
-| Ghostty | `theme` and its colors |
 | Alacritty | `[colors]` and its `import`s |
 | kitty | `kitty.conf` and its `include`s |
 | Rex | Its custom themes |

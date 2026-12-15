@@ -35,7 +35,7 @@ Work branch: `fix/engine-audit` (not committed yet). Statuses: ✅ fixed + teste
 | CPU-5 | ✅ | `ordinary_base` now includes Hebrew letters `U+05D0–05F2`, Arabic letters and digits (`0620–064A`, `0660–066F`, `0671–06D3`, `06D5`, `06EE–06FF`; no prepend marks) and Thai consonants `0E01–0E2E`, plus PUA planes `F0000–10FFFD`. The exhaustive `ordinary_bases_always_break_from_each_other` and `scalar_properties_match_*` tests pass. Bench (release, 120 cols, ns/char, base → new): Hebrew 43.7 → 20.0, Arabic 36.1 → 13.3, Thai 41.0 → 21.1, Nerd Font PUA 42.1 → 12.4, ASCII unchanged at 2.2. Indic: `indic_base` adds consonants and independent vowels of Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada and Malayalam (no prepend marks). Appending any virama (`ends_ordinary_run`, ccc=9 marks) clears `grapheme_ordinary` the way ZWJ does, so a following consonant is segmented (GB9c conjuncts). Bench (release, 120 cols, ns/char, before → after): Hindi 54.6 → 34.4, Bengali 55.5 → 34.3, Telugu 51.5 → 30.9. Tests: `marks_that_join_indic_bases_end_the_ordinary_run` (exhaustive over the block's bases × zero-width marks), `indic_text_matches_grapheme_segmentation` (400 random mixed-script strings vs `graphemes()`; a mutant without the virama hook fails it), plus the existing exhaustive break/width tests. |
 | LOW-3 | ✅ | `write_ascii` keeps the run fast path with DECAWM off. At the margin only the last byte of the run is written, `pending_wrap` follows `autowrap`, and `grapheme_at_margin` tracks reaching the margin. Test: `ascii_runs_without_autowrap_match_scalar_output`. |
 | LOW-11 | ✅ | `escape_byte`: a byte ≥ 0x80 abandons the escape and is reprocessed in ground state. Test: `escape_followed_by_non_ascii_text_prints_the_text`, including byte-by-byte input. |
-| LOW-12 | ✅ ⚠ behavior change | IL/DL inside the scroll region now do a carriage return (VT510, xterm, kitty, Ghostty). The old test `inserting_and_deleting_lines_preserve_the_cursor_column` encoded the previous Alacritty-era behavior. It's renamed to `…_return_to_the_left_margin` with updated assertions; please review. |
+| LOW-12 | ✅ ⚠ behavior change | IL/DL inside the scroll region now do a carriage return (VT510, xterm, kitty). The old test `inserting_and_deleting_lines_preserve_the_cursor_column` encoded the previous Alacritty-era behavior. It's renamed to `…_return_to_the_left_margin` with updated assertions; please review. |
 | LOW-13 | ✅ ⚠ behavior change | OSC 7 `file://` paths are percent-decoded via a shared `terminal_engine::percent_decode`, used by both the engine dispatch and `osc_intercept`. Malformed escapes or non-UTF-8 drop the event (engine) or fall back to the raw URL (intercept). The old intercept test `parse_osc_7_preserves_percent_escaped_paths` was renamed and now expects `/tmp/a b`. Hostname is still ignored. Test: `osc7_file_urls_are_percent_decoded`. |
 | LOW-14 | ✅ | The clipboard permission dialog quotes the program-supplied name as "A terminal application calling itself “…”", strips control characters, and truncates to 64 chars (MIME list to 256). |
 | LOW-1 | ✅ | The Unix writer polls the PTY master *and* a nonblocking wake socket. `WriterHandle::wake()` (resize, close, replies) always writes a byte to it, even when a channel Wake is already pending. The poll timeout is now a 1 s backstop instead of 10 ms, so a blocked writer no longer wakes ~100×/s. Poll/resize helpers moved to `transport/unix/master.rs` for the line budget. Existing resize-under-backpressure tests pass. |
@@ -44,7 +44,7 @@ Work branch: `fix/engine-audit` (not committed yet). Statuses: ✅ fixed + teste
 | CPU-6 | ✅ | Core: the "is this placement the image's prototype" lookup is hoisted out of the per-placeholder-cell loops (`kitty_graphics.rs` snapshot and `placement.rs` origin resolution), going from O(P²·C) to O(P·(P+C)). Desktop: `terminal_generation` is removed from `KittyGraphicsRenderCacheKey`, so plain text output no longer re-snapshots graphics every frame; the engine bumps the graphics revision for scroll, view and placeholder changes. ⚠ Worth a quick visual check with kitty images and Unicode placeholders while output scrolls. |
 | LOW-5 | ✅ | `Row::clear` drops packed contents via `Row::discard_packed` (reusing a decoded cache's allocation) instead of decoding them only to blank them. |
 | LOW-6 | ✅ | `PackedCells::encode` shrinks recycled scalar buffers above 2× the need and style/extra runs above 2·len + 4, so a single run no longer keeps capacity 4+ from a wider row. |
-| LOW-18 | ✅ | `transport::belongs_to_parent_terminal` is a shared denylist (TMUX/TMUX_PANE/STY/WINDOW, ZELLIJ*, KITTY_*, ITERM_*, TERM_SESSION_ID, WT_*, ALACRITTY_*, WEZTERM_*, GHOSTTY_*, VTE_VERSION, KONSOLE_*, TERMINAL_EMULATOR, COLUMNS/LINES, `VSCODE_*`). It filters inherited variables on Unix and Windows, and explicit overrides still win. Test: `child_environment_drops_the_parent_terminals_identity`. |
+| LOW-18 | ✅ | `transport::belongs_to_parent_terminal` is a shared denylist covering variables such as `TMUX`, `TMUX_PANE`, `STY`, `WINDOW`, `ZELLIJ`, `KITTY_WINDOW_ID`, `ITERM_SESSION_ID`, `TERM_SESSION_ID`, `WT_SESSION`, `ALACRITTY_WINDOW_ID`, `WEZTERM_PANE`, `VTE_VERSION`, `KONSOLE_VERSION`, `TERMINAL_EMULATOR`, `COLUMNS`, `LINES` and `VSCODE_*`. It filters inherited variables on Unix and Windows, and explicit overrides still win. Test: `child_environment_drops_the_parent_terminals_identity`. |
 | LOW-20 | ✅ | Unix transport constants (fcntl, signals, poll bits, FIONREAD, TIOCSWINSZ, IUTF8) now come from `libc`. `close_range` is limited to `target_os = "linux"` (Android uses the scan). ⚠ Only macOS was compiled locally; Linux/Android/Windows need CI. |
 | LOW-7 | ✅ | `mark_scroll_damage` returns early once the last pending scroll for the same region and direction already covers the whole region, so the dirty-row rotate no longer runs per line during a flood. |
 | LOW-8 | ✅ | Leaving the 1049 alternate screen frees it (entry clears it anyway); 47/1047 keep their contents. `clear_scrollback`/`reset` shrink the history deque, and `trim_history` shrinks it when capacity exceeds 2× the limit. Reflow (`ReflowWindow`, `reflow_primary`, `wrap_logical`) moved to `grid/reflow.rs` to keep `grid.rs` under the line budget. Tests: `leaving_the_1049_alternate_screen_releases_it`, `clearing_and_trimming_history_release_its_capacity`. |
@@ -237,7 +237,7 @@ Work branch: `fix/engine-audit` (not committed yet). Statuses: ✅ fixed + teste
   - The reply lane preempts at any partial-write boundary.
   - The macOS raw-mode input queue is about 1022 bytes (measured), so any paste over about 1 KiB into a TUI is written in pieces.
   - A bracketed paste is one framed entry (`desktop_app/.../interaction/input.rs:658`), so a DSR/CPR, DA or OSC 11 reply generated mid-paste lands inside `ESC[200~…ESC[201~`. It can also land inside a key's escape sequence.
-- **Fix:** only switch lanes at entry boundaries (offset == 0), or use strict FIFO like xterm/Ghostty. Update the test.
+- **Fix:** only switch lanes at entry boundaries (offset == 0), or use strict FIFO like xterm. Update the test.
 
 ### COR-2: Reply-queue overflow SIGKILLs the shell
 - **Where:** `transport/unix.rs:853-855`, `1331-1343`, `924-934`; `transport/windows.rs:1017-1029`.
@@ -418,7 +418,7 @@ Work branch: `fix/engine-audit` (not committed yet). Statuses: ✅ fixed + teste
 
 ### LOW-12: IL/DL (`CSI L`/`CSI M`) don't move the cursor to column 1 (measured)
 - **Where:** `grid.rs:940-951`.
-- **Problem:** the cursor stays in its column; xterm, kitty and Ghostty move it to column 1.
+- **Problem:** the cursor stays in its column; xterm and kitty move it to column 1.
 
 ### LOW-13: OSC 7 not percent-decoded; hostname ignored
 - **Where:** `dispatch.rs:737-743`.
@@ -447,7 +447,7 @@ Work branch: `fix/engine-audit` (not committed yet). Statuses: ✅ fixed + teste
 
 ### LOW-18: Environment leakage into shells (plausible)
 - **Where:** `transport/unix/launch.rs:22-46`, Windows `transport/windows/launch.rs:357`.
-- **Problem:** the shell inherits the full parent environment; the code can add overrides but never remove variables. When Termy is launched from another terminal or an IDE, `TMUX`, `TMUX_PANE`, `STY`, `ZELLIJ*`, `KITTY_WINDOW_ID`, `ITERM_SESSION_ID`, `WT_SESSION`, `VSCODE_*`, `GHOSTTY_RESOURCES_DIR` and `COLUMNS`/`LINES` reach the shell.
+- **Problem:** the shell inherits the full parent environment; the code can add overrides but never remove variables. When Termy is launched from another terminal or an IDE, `TMUX`, `TMUX_PANE`, `STY`, `ZELLIJ*`, `KITTY_WINDOW_ID`, `ITERM_SESSION_ID`, `WT_SESSION`, `VSCODE_*` and `COLUMNS`/`LINES` reach the shell.
 - **Fix:** strip a denylist before applying overrides.
 
 ### LOW-19: Signal mask not reset in the child (latent)

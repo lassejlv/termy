@@ -204,11 +204,10 @@ socket (`data.open`), not Rex's WebSocket protocol.
 ## Themes
 
 **Settings → Theme & Font** searches Termy's theme library. **Import…**
-brings in the theme Ghostty (`theme` and its colors), Alacritty
-(`[colors]` and `import`s), kitty (`kitty.conf` and its `include`s) or Rex
-(its custom themes) uses, or any of their theme files, as a JSON file in
-`~/.config/termy-next/themes`, and switches to it. The welcome tour's last
-page has the same list.
+loads the active theme or a theme file from Alacritty (`[colors]` and `import`s),
+kitty (`kitty.conf` and its `include`s) or Rex (custom themes). Termy Next saves
+the theme as a JSON file in `~/.config/termy-next/themes` and switches to it.
+The welcome tour's last page has the same list.
 
 ## The termy command
 
