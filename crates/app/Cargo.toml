@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 termy-engine.workspace = true
+termy-server.workspace = true
 # Rune is pre-release: one commit for the crate and the workspace's [patch.crates-io] table. It is
 # lassejlv/rune, a fork of anomalyco/rune `dev` at d49e7d6 (2026-12-11) plus the grid fast path
 # (tracked rows included), taskbar progress values with the Dock's bar and message dialogs as
