@@ -111,8 +111,11 @@ fn verify_owner(handle: RawHandle, expected: &str) -> io::Result<()> {
 }
 
 fn name(sid: &str) -> Vec<u16> {
+    let Some(runtime) = std::env::var_os("TERMY_RUNTIME_DIR") else {
+        return wide(&format!(r"\\.\pipe\termy-{sid}"));
+    };
     let mut state = DefaultHasher::new();
-    std::env::var_os("TERMY_RUNTIME_DIR").hash(&mut state);
+    runtime.hash(&mut state);
     wide(&format!(r"\\.\pipe\termy-{sid}-{:x}", state.finish()))
 }
 
@@ -318,9 +321,15 @@ impl Listener {
         if let Err(e) = self
             .next
             .perform(|pipe, op| unsafe { sys::ConnectNamedPipe(pipe, op) })
-            && e.raw_os_error() != Some(sys::ERROR_PIPE_CONNECTED)
         {
-            return Err(e);
+            match e.raw_os_error() {
+                Some(sys::ERROR_PIPE_CONNECTED) => {}
+                Some(sys::ERROR_NO_DATA) => {
+                    self.next = instance(&self.name, &self.sddl, 0)?;
+                    return Err(io::ErrorKind::ConnectionAborted.into());
+                }
+                _ => return Err(e),
+            }
         }
         let next = instance(&self.name, &self.sddl, 0)?;
         Ok(std::mem::replace(&mut self.next, next))

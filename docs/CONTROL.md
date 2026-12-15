@@ -32,6 +32,8 @@ Use at most one ID selector. Each child gets `TERMY_SESSION`, `TERMY_TAB` and `T
 
 Creating a session, tab or split normally selects it. `--no-focus` leaves the selection alone (the first session is always selected). Switching a session changes which panes the window displays; if the target is in another window, the windows exchange sessions. A detached server remembers the selected session for the next normal launch. Sending input, waiting and capturing by ID never take focus.
 
+When you start `run` **inside** Termy, the job gets focus while it runs. If it is still selected when it exits, focus returns to your calling pane so you can issue the next command. Its output remains available by ID. `--no-focus` keeps the job in the background throughout.
+
 ```sh
 right=$(termy ctl split right --percent 45)
 lower=$(termy ctl split -p "$right" below --percent 35)
@@ -68,7 +70,9 @@ Run `termy ctl --help` for a compact reference. The following are the arguments 
 | `pane close [ID]`, `tab close [ID]`, `session close [ID]` | **Terminate** the target and all its children, without a prompt. |
 | `shutdown` | **Terminate every session** and stop this server. Not needed to close a window. |
 
-Only `start`, `session new` and the desktop start a missing server. `session new` starts in the invoking directory. Tabs and splits inherit the target's last reported directory (OSC 7), falling back to its starting directory. Use `--cwd DIR` with `new`, `split` or `run` for an explicit directory; relative paths resolve at the caller. Programs inherit the server's environment plus the shell configuration and Termy IDs, not arbitrary changes in a different shell.
+Only `start`, `session new` and the desktop start a missing server. `session new` starts in the invoking directory. Tabs and splits inherit the target's last reported directory (OSC 7), falling back to its starting directory. Use `--cwd DIR` with `new`, `split` or `run` for an explicit directory; relative paths resolve at the caller.
+
+Programs inherit the server's environment plus the shell configuration and Termy IDs. For explicit commands the launcher also supplies its `PATH`, unless overridden by the shell configuration. Other changes in the calling shell are not forwarded. Pass overrides explicitly, e.g. `termy ctl run -- env MODE=test make`.
 
 `new` and `split` also take `-- PROGRAM ARG...` in place of the interactive shell. Their panes disappear on exit, unlike `run`. An empty tab and then an empty session disappear with the last pane. The last shell exiting closes its window. Closing a session explicitly can show another detached session in its place. Close a retained `run` pane when finished inspecting it.
 

@@ -19,7 +19,9 @@ pub struct Pane {
     pub tab: u32,
     pub process: Session,
     pub grid: (u16, u16),
+    history: usize,
     pub keep: bool,
+    pub return_to: Option<PaneId>,
     pub readers: usize,
     pub cwd: Option<PathBuf>,
     pub changes: Arc<Mutex<Changes>>,
@@ -74,7 +76,9 @@ impl Pane {
             tab,
             process,
             grid,
+            history: config.scrollback.lines,
             keep: open.keep,
+            return_to: None,
             readers: 0,
             cwd,
             changes,
@@ -91,6 +95,21 @@ impl Pane {
         terminal.drain_events().for_each(drop);
         terminal.answer_clipboard_read(None);
         terminal.resize(self.grid.0, self.grid.1);
+    }
+
+    pub fn history_limit(&mut self, lines: usize) {
+        if self.history == lines {
+            return;
+        }
+        self.history = lines;
+        self.process.with_terminal(|t| {
+            t.set_scrollback_lines(lines);
+            let mut changes = self.changes.lock().expect("change buffer");
+            if changes.room(8) {
+                wire::number(&mut changes.bytes, wire::HISTORY);
+                wire::number(&mut changes.bytes, lines as u32);
+            }
+        });
     }
 
     pub fn write(&self, data: &[u8]) -> Result<()> {
@@ -117,31 +136,36 @@ impl Pane {
 #[derive(Default)]
 pub struct Changes {
     watching: bool,
+    burst: bool,
     bytes: Vec<u8>,
 }
 
 impl Changes {
-    const LIMIT: usize = 4 << 20;
+    fn room(&mut self, bytes: usize) -> bool {
+        if self.watching && self.bytes.len() + bytes > self.bytes.capacity() {
+            self.watching = false;
+            self.burst = true;
+        }
+        self.watching
+    }
 
     fn record(&mut self, update: Update<'_>) {
         if !self.watching {
             return;
         }
         match update {
-            Update::Output(bytes) => {
+            Update::Output(bytes) if self.room(4 + bytes.len()) => {
                 wire::number(&mut self.bytes, bytes.len() as u32);
-                self.bytes.extend(bytes);
+                self.bytes.extend_from_slice(bytes);
             }
-            Update::Resize { cols, rows } => {
+            Update::Resize { cols, rows } if self.room(8) => {
                 wire::number(&mut self.bytes, 0);
                 self.bytes.extend(cols.to_le_bytes());
                 self.bytes.extend(rows.to_le_bytes());
             }
-            Update::Flush => self.bytes.extend([0; 8]),
-            Update::Checkpoint => self.stop(),
-        }
-        if self.bytes.len() > Self::LIMIT {
-            self.stop();
+            Update::Flush if self.room(8) => self.bytes.extend([0; 8]),
+            Update::Compact if self.room(4) => wire::number(&mut self.bytes, wire::COMPACT),
+            _ => self.watching = false,
         }
     }
 
@@ -154,15 +178,23 @@ impl Changes {
     }
 
     pub fn take(&mut self, t: &Terminal, out: &mut Vec<u8>) -> bool {
+        let capacity = if self.burst {
+            wire::DELTA_LIMIT
+        } else {
+            128 * 1024 + 16
+        };
         if !self.watching {
+            self.bytes.clear();
+            self.bytes.reserve_exact(capacity);
             *out = t.encode_snapshot();
             self.watching = true;
             return true;
         }
         out.clear();
-        if out.capacity() > Self::LIMIT {
+        if out.capacity() > wire::DELTA_LIMIT {
             *out = Vec::new();
         }
+        out.reserve_exact(capacity);
         std::mem::swap(out, &mut self.bytes);
         false
     }

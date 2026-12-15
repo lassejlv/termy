@@ -82,15 +82,19 @@ pub fn dispatch() -> Option<u8> {
 }
 
 fn request(args: &[String]) -> Result<Reply> {
-    let cwd = std::env::current_dir()?;
+    let directory = std::env::current_dir().ok();
+    let cwd = directory
+        .as_deref()
+        .and_then(Path::to_str)
+        .unwrap_or_default();
     let source = std::env::var("TERMY_PANE")
         .ok()
         .and_then(|s| Kind::Pane.target(&s).ok())
         .map(|p| p.id);
-    let req = Request::parse(args, &cwd, source).map_err(Failure::invalid)?;
+    let req = Request::parse(args, Path::new(cwd), source).map_err(Failure::invalid)?;
     if let Op::Create(_, open) = &req.op
         && let Some(path) = &open.cwd
-        && !path.is_dir()
+        && (!path.is_absolute() || !path.is_dir())
     {
         return Err(Failure::invalid(format!(
             "not a directory: {}",
@@ -99,12 +103,11 @@ fn request(args: &[String]) -> Result<Reply> {
     }
     let mut buf = vec![wire::CONTROL];
     wire::number(&mut buf, source.unwrap_or(0));
-    wire::text(
-        &mut buf,
-        cwd.to_str()
-            .ok_or_else(|| Failure::invalid("directory must be UTF-8"))?,
-    );
+    wire::text(&mut buf, cwd);
     wire::args(&mut buf, args);
+    if let Op::Create(_, open) = &req.op {
+        wire::command_path(&mut buf, &open.command);
+    }
     if matches!(req.op, Op::Send { text: None, .. }) {
         let read = io::stdin()
             .take((INPUT_LIMIT + 1) as u64)
@@ -148,8 +151,11 @@ pub fn handle(mut socket: Stream, mut reader: Reader<'_>, server: &host::Server)
     let source = reader.number()?;
     let cwd = Path::new(reader.text()?);
     let args = reader.args()?;
-    let req =
+    let mut req =
         Request::parse(&args, cwd, (source != 0).then_some(source)).map_err(|_| wire::invalid())?;
+    if let Op::Create(_, open) = &mut req.op {
+        open.search_path = reader.command_path(&open.command)?;
+    }
     let json = req.json;
     if matches!(req.op, Op::Shutdown) {
         reader.end()?;

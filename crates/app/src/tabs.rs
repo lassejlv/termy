@@ -179,6 +179,9 @@ impl Term {
     /// Gives the tabs not shown the smaller scrollback `[scrollback] inactive_tab_lines` asks
     /// for (their oldest lines go, and their memory) and the current tab the whole one.
     pub fn fit_history(&mut self) {
+        if self.client.is_some() {
+            return;
+        }
         let lines = self.config.scrollback.lines;
         let away = self
             .config
@@ -531,6 +534,9 @@ impl Term {
             return false;
         }
         let tab = &mut self.tabs[self.active];
+        if let Some(client) = &mut self.client {
+            client.viewport(tab.focus, self.metrics.grid_size(area[2], area[3]));
+        }
         let (mut rects, mut dividers) = (Vec::new(), Vec::new());
         if tab.zoomed() {
             rects.push((tab.focus, area));

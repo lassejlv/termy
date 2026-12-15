@@ -16,6 +16,7 @@ pub const TOKEN_USER: u32 = 1;
 pub const SE_KERNEL_OBJECT: u32 = 6;
 pub const OWNER_SECURITY_INFORMATION: u32 = 1;
 pub const ERROR_PIPE_BUSY: i32 = 231;
+pub const ERROR_NO_DATA: i32 = 232;
 pub const ERROR_IO_PENDING: i32 = 997;
 pub const ERROR_PIPE_CONNECTED: i32 = 535;
 

@@ -30,6 +30,7 @@ const CLEAR_HISTORY: u8 = 6;
 const CONFIG: u8 = 7;
 const CLIPBOARD: u8 = 8;
 const FONT: u8 = 9;
+const VIEWPORT: u8 = 10;
 const MAX_WRITE: usize = 16 << 20;
 
 /// A normal launch reattaches. An explicit program, directory or new window starts fresh.
@@ -70,10 +71,11 @@ impl Launch {
         wire::text(&mut buf, cwd.as_deref().unwrap_or_default());
         wire::args(&mut buf, &self.command);
         wire::text(&mut buf, self.input.as_deref().unwrap_or_default());
+        wire::command_path(&mut buf, &self.command);
         buf
     }
 
-    fn read(mut reader: Reader<'_>) -> io::Result<Self> {
+    fn read(mut reader: Reader<'_>) -> io::Result<(Self, Option<String>)> {
         let new_tab = reader.byte()? != 0;
         let new_window = reader.byte()? != 0;
         let path = reader.text()?;
@@ -81,19 +83,29 @@ impl Launch {
         let command = reader.args()?;
         let text = reader.text()?;
         let input = (!text.is_empty()).then(|| text.to_owned());
+        let search_path = reader.command_path(&command)?;
         reader.end()?;
-        Ok(Self {
-            cwd,
-            command,
-            new_tab,
-            new_window,
-            input,
-            ..Self::default()
-        })
+        Ok((
+            Self {
+                cwd,
+                command,
+                new_tab,
+                new_window,
+                input,
+                ..Self::default()
+            },
+            search_path,
+        ))
     }
 }
 
-fn attach(world: &mut World, mut viewer: Viewer, launch: Launch, caller: &str) -> Result<()> {
+fn attach(
+    world: &mut World,
+    mut viewer: Viewer,
+    launch: Launch,
+    caller: &str,
+    search_path: Option<String>,
+) -> Result<()> {
     world.configure(launch.appearance);
     let available = world
         .session_index(world.active)
@@ -102,6 +114,7 @@ fn attach(world: &mut World, mut viewer: Viewer, launch: Launch, caller: &str) -
     let mut open = Open {
         cwd: launch.cwd,
         command: launch.command,
+        search_path,
         grid: launch.grid,
         select: false,
         ..Open::default()
@@ -175,8 +188,8 @@ pub(crate) fn serve(
     let grid = request.number()?;
     let appearance = request.byte()?;
     let caller = request.text()?;
-    let mut launch = Launch::read(request)?;
-    launch.grid = (grid != 0).then_some((grid as u16, (grid >> 16) as u16));
+    let (mut launch, search_path) = Launch::read(request)?;
+    launch.grid = (grid != 0).then(|| Terminal::bounded_size(grid as u16, (grid >> 16) as u16));
     if let Some(bits) = appearance.checked_sub(1) {
         let scheme = if bits & 2 != 0 {
             ColorScheme::Dark
@@ -196,12 +209,13 @@ pub(crate) fn serve(
         let id = world.allocate().map_err(|e| io::Error::other(e.message))?;
         let view = Viewer {
             id,
+            focused: true,
             notify,
             dirty: true,
             typing: Vec::new(),
             error: None,
         };
-        if let Err(e) = attach(&mut world, view, launch, caller) {
+        if let Err(e) = attach(&mut world, view, launch, caller, search_path) {
             drop(world);
             return frame::failed(socket, &e.message);
         }
@@ -253,12 +267,21 @@ fn input(world: &mut World, index: usize, mut message: Reader<'_>) -> Result<()>
     let tag = message.byte()?;
     let session = world.sessions[index].id;
     match tag {
-        FOCUS => world.active = session,
+        FOCUS => {
+            let focused = message.byte()? != 0;
+            if focused {
+                world.active = session;
+            }
+            if let Some(viewer) = &mut world.sessions[index].viewer {
+                viewer.focused = focused;
+            }
+        }
         OPEN => {
-            let launch = Launch::read(message)?;
+            let (launch, search_path) = Launch::read(message)?;
             let open = Open {
                 cwd: launch.cwd,
                 command: launch.command,
+                search_path,
                 ..Open::default()
             };
             let at = world.create(Kind::Tab, Some(world.current(index)), open)?;
@@ -285,6 +308,11 @@ fn input(world: &mut World, index: usize, mut message: Reader<'_>) -> Result<()>
             };
             match tag {
                 DATA => pane.write(message.0)?,
+                VIEWPORT => {
+                    let grid = message.number()?;
+                    world.sessions[index].grid =
+                        Terminal::bounded_size(grid as u16, (grid >> 16) as u16);
+                }
                 SIZE => {
                     let grid = message.number()?;
                     let pixels = message.number()?;
@@ -377,6 +405,7 @@ pub struct Client {
     input: Arc<Outbox>,
     events: Receiver<DisplayEvent>,
     woken: Arc<AtomicBool>,
+    viewport: Option<(PaneId, (u16, u16))>,
 }
 
 impl Client {
@@ -404,6 +433,7 @@ impl Client {
             input,
             events,
             woken,
+            viewport: None,
         })
     }
 
@@ -421,8 +451,21 @@ impl Client {
         self.input.send(launch.message(OPEN));
     }
 
-    pub fn focused(&self) {
-        self.input.send(vec![FOCUS]);
+    pub fn set_focused(&self, focused: bool) {
+        self.input.send(vec![FOCUS, u8::from(focused)]);
+    }
+
+    /// The unsplit area, for sizing new tabs and layouts while detached. Summing
+    /// individual PTYs would accumulate their rounding, minimums and padding.
+    pub fn viewport(&mut self, pane: PaneId, grid: (u16, u16)) {
+        if self.viewport != Some((pane, grid)) {
+            self.viewport = Some((pane, grid));
+            let mut out = vec![VIEWPORT];
+            wire::number(&mut out, pane);
+            out.extend(grid.0.to_le_bytes());
+            out.extend(grid.1.to_le_bytes());
+            self.input.send(out);
+        }
     }
 
     pub fn configure(&self, dark: bool, scheme: ColorScheme) {

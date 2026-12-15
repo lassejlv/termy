@@ -44,7 +44,7 @@ if [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
 fi
 
 mkdir -p "$work/config/termy"
-printf '[shell]\nprogram = "/bin/sleep"\nargs = ["60"]\nintegration = "off"\n' > "$work/config/termy/config.toml"
+printf '[shell]\nprogram = "/bin/sleep"\nargs = ["60"]\nintegration = "none"\n' > "$work/config/termy/config.toml"
 
 times=()
 for i in $(seq "$runs"); do

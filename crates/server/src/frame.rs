@@ -149,7 +149,7 @@ impl Frame {
             if !buffers.events.is_empty() {
                 wire::send(&mut socket, &buffers.events)?;
             }
-            if buffers.data.capacity() > 4 << 20 || buffers.events.capacity() > 64 << 10 {
+            if buffers.data.capacity() > wire::DELTA_LIMIT || buffers.events.capacity() > 64 << 10 {
                 *buffers = Buffers::default();
             }
         }
@@ -241,7 +241,11 @@ impl Receiver {
             let id = reader.number()?;
             let full = reader.byte()? != 0;
             let events = reader.byte()? != 0;
-            let max = if full { wire::SNAPSHOT_LIMIT } else { 4 << 20 };
+            let max = if full {
+                wire::SNAPSHOT_LIMIT
+            } else {
+                wire::DELTA_LIMIT
+            };
             wire::receive(&mut socket, &mut self.data, max)?;
             self.events.clear();
             if events {
@@ -253,9 +257,7 @@ impl Receiver {
                 t.set_mirror();
                 if let Some(old) = self.layout.panes.get(&id) {
                     let mut old = old.terminal.lock().expect("display terminal");
-                    if old.display_offset() != 0 && old.is_alt_screen() == t.is_alt_screen() {
-                        t.scroll_to_line(old.viewport_line(0));
-                    }
+                    preserve_view(&old, &mut t);
                     for event in old.drain_events() {
                         t.deliver_view_event(event);
                     }
@@ -272,14 +274,23 @@ impl Receiver {
                     );
                 }
                 self.changed = true;
-                if self.data.capacity() > 4 << 20 {
+                if self.data.capacity() > wire::DELTA_LIMIT {
                     self.data = Vec::new();
                 }
             } else {
                 let mirror = self.layout.panes.get(&id).ok_or_else(wire::invalid)?;
                 let mut t = mirror.terminal.lock().expect("display terminal");
-                apply(&mut t, Reader(&self.data))?;
+                let pack = apply(&mut t, Reader(&self.data))?;
                 effects::deliver(&mut t, &self.events)?;
+                drop(t);
+                if pack {
+                    while mirror
+                        .terminal
+                        .lock()
+                        .expect("display terminal")
+                        .compact(1024)
+                    {}
+                }
             }
         }
         if self.changed
@@ -296,20 +307,44 @@ impl Receiver {
     }
 }
 
-fn apply(t: &mut Terminal, mut reader: Reader<'_>) -> io::Result<()> {
+fn preserve_view(old: &Terminal, next: &mut Terminal) {
+    if old.is_alt_screen() != next.is_alt_screen() {
+        return;
+    }
+    if old.display_offset() != 0 {
+        next.scroll_to_line(old.viewport_line(0));
+    }
+    if old.cols() == next.cols()
+        && let Some(selection) = old.selection()
+        && let Some((start, end)) = selection.range()
+        && next.lines().contains(&start.line)
+        && next.lines().contains(&end.line)
+    {
+        next.select(start, selection.mode());
+        next.select_to(end);
+        if old.selection_text() != next.selection_text() {
+            next.clear_selection();
+        }
+    }
+}
+
+fn apply(t: &mut Terminal, mut reader: Reader<'_>) -> io::Result<bool> {
+    let mut pack = false;
     while !reader.0.is_empty() {
-        let n = reader.number()?;
-        if n == 0 {
-            let size = reader.number()?;
-            if size == 0 {
-                t.flush_sync();
-            } else {
-                t.resize(size as u16, (size >> 16) as u16);
+        match reader.number()? {
+            wire::COMPACT => pack = true,
+            wire::HISTORY => t.set_scrollback_lines(reader.number()? as usize),
+            0 => {
+                let size = reader.number()?;
+                if size == 0 {
+                    t.flush_sync();
+                } else {
+                    t.resize(size as u16, (size >> 16) as u16);
+                }
             }
-        } else {
-            t.feed(reader.take(n as usize)?);
+            n => t.feed(reader.take(n as usize)?),
         }
         t.take_output();
     }
-    Ok(())
+    Ok(pack)
 }

@@ -138,6 +138,8 @@ pub enum Update<'a> {
     },
     /// A held update timed out without further PTY bytes.
     Flush,
+    /// The output burst ended and the owning terminal finished packing its history.
+    Compact,
     /// A decoded or file-backed image, or the final program state. Resynchronize
     /// from a checkpoint rather than repeating external IO on a display.
     Checkpoint,
@@ -243,7 +245,7 @@ impl Session {
             self.io.poke();
         }
         if let Some(reply) = reply {
-            self.write(&reply);
+            let _ = self.try_write(&reply);
         }
         result
     }
@@ -311,7 +313,7 @@ impl Session {
         self.pty.resize(cols, rows, px_w, px_h)?;
         // An in-band size report (mode 2048) follows the resize the pty now has.
         if let Some(reply) = reply {
-            self.write(&reply);
+            let _ = self.try_write(&reply);
         }
         Ok(())
     }
@@ -502,19 +504,22 @@ impl Compaction {
 }
 
 /// A [`Compaction::QUIET`] wait passed without output: packs a batch if the one before did too.
-fn quiet(shared: &Shared) {
+fn quiet(shared: &Shared, wake: &dyn Fn()) {
     let mut terminal = lock(&shared.terminal);
     let state = &shared.compaction.0;
-    if state.load(Ordering::Relaxed) == Compaction::BUSY {
-        state.store(Compaction::STILL, Ordering::Relaxed);
-    } else {
-        let more = terminal.compact(Compaction::BATCH);
-        let next = if more {
-            Compaction::STILL
-        } else {
-            Compaction::NONE
-        };
-        state.store(next, Ordering::Relaxed);
+    match state.load(Ordering::Relaxed) {
+        Compaction::BUSY => state.store(Compaction::STILL, Ordering::Relaxed),
+        Compaction::STILL if !terminal.compact(Compaction::BATCH) => {
+            state.store(Compaction::NONE, Ordering::Relaxed);
+            if let Some(observe) = &shared.observer {
+                observe(Update::Compact);
+                drop(terminal);
+                if !shared.woken.swap(true, Ordering::AcqRel) {
+                    wake();
+                }
+            }
+        }
+        _ => {}
     }
 }
 

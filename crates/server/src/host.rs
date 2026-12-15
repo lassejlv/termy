@@ -96,7 +96,7 @@ impl Server {
     }
 
     fn listen(self: &Arc<Self>, mut listener: Listener) -> io::Result<()> {
-        loop {
+        while !self.stopping() {
             let socket = match listener.accept() {
                 Err(e)
                     if matches!(
@@ -104,6 +104,10 @@ impl Server {
                         io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
                     ) =>
                 {
+                    continue;
+                }
+                Err(e) if local::resource_limit(&e) => {
+                    thread::sleep(std::time::Duration::from_millis(100));
                     continue;
                 }
                 other => other?,
@@ -121,6 +125,7 @@ impl Server {
                     let _ = server.connection(socket);
                 });
         }
+        Ok(())
     }
 
     fn connection(self: Arc<Self>, mut socket: Stream) -> io::Result<()> {
@@ -165,12 +170,18 @@ impl Server {
             }
             t.clear_damage();
         });
-        if !pane.process.is_alive() && !pane.keep && pane.readers == 0 {
+        let exited = !pane.process.is_alive();
+        if exited && !pane.keep && pane.readers == 0 {
             if let Ok(at) = world.find(None, Some(id)) {
                 world.close(Kind::Pane, at);
             }
-        } else if let Some(viewer) = viewer {
-            viewer.wake();
+        } else {
+            if let Some(viewer) = viewer {
+                viewer.wake();
+            }
+            if exited {
+                world.finish_job(id);
+            }
         }
         self.changed.notify_all();
     }
@@ -224,12 +235,18 @@ impl Server {
                 };
                 let wait = open.wait;
                 let select = open.select || world.active == 0;
+                let return_to = source.filter(|_| select && open.keep);
                 let from = world.find(None, source).ok().map(|p| p.session);
                 let result_kind = if open.keep { Kind::Pane } else { kind };
                 if world.sessions.iter().all(|s| s.viewer.is_none()) {
                     world.configure(None);
                 }
                 let at = world.create(kind, base, open)?;
+                world
+                    .panes
+                    .get_mut(&at.pane)
+                    .expect("created pane")
+                    .return_to = return_to;
                 if select {
                     world.select(at, from);
                 }
@@ -244,6 +261,7 @@ impl Server {
                             .get(&at.pane)
                             .ok_or_else(|| Failure::missing("pane closed while waiting"))?;
                         if let Some(exit) = pane.process.exit_status() {
+                            world.finish_job(at.pane);
                             let code = exit_code(exit);
                             result.exit = u8::try_from(code).unwrap_or(1);
                             result.json.pop();

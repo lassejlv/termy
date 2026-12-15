@@ -605,11 +605,11 @@ pub fn on_paste(s: &mut Term, text: &str, tx: &mut Tx) {
 pub fn on_focus(s: &mut Term, focused: bool, tx: &mut Tx) {
     tx.instant();
     s.focused = focused;
+    if let Some(client) = &s.client {
+        client.set_focused(focused);
+    }
     if focused {
         s.tab_mut().attention = false;
-        if let Some(client) = &s.client {
-            client.focused();
-        }
     }
     if !focused {
         s.taken.clear();

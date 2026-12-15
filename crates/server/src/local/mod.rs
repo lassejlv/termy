@@ -28,6 +28,21 @@ pub fn absent(err: &io::Error) -> bool {
     )
 }
 
+pub fn resource_limit(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::OutOfMemory | io::ErrorKind::WouldBlock
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    const LIMITS: &[i32] = &[23, 24];
+    #[cfg(windows)]
+    const LIMITS: &[i32] = &[4, 8, 1450];
+    err.raw_os_error()
+        .is_some_and(|code| LIMITS.contains(&code))
+}
+
 pub fn connect(start: bool) -> io::Result<Stream> {
     let mut stream = match platform::connect() {
         Err(e) if start && absent(&e) => launch()?,

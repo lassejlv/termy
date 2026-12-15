@@ -95,7 +95,9 @@ impl Term {
         };
         let moved = self.tab().focus != view.tabs[view.active].focus;
         if moved {
-            self.report_focus(false);
+            if view.panes.contains_key(&self.tab().focus) {
+                self.report_focus(false);
+            }
             self.preedit = None;
             self.taken.clear();
             self.touch(tx);
@@ -139,7 +141,6 @@ impl Term {
         if moved {
             self.report_focus(true);
         }
-        self.fit_history();
         self.lay_out();
         self.refresh_visible(true);
         self.update_title(tx);

@@ -223,9 +223,11 @@ pub fn on_drag(s: &mut Term, d: &mut Drag, tx: &mut Tx) {
                         s.select_start(at, mode);
                     }
                 }
-                MouseButton::Middle => tx.read_primary_selection(|s: &mut Term, text, tx| {
-                    if let Some(text) = text {
-                        on_paste(s, &text, tx);
+                MouseButton::Middle => tx.read_primary_selection(move |s: &mut Term, text, tx| {
+                    if let Some(text) = text
+                        && s.tab().visible().any(|pane| pane.id == id)
+                    {
+                        s.on_pane(id, |s| on_paste(s, &text, tx));
                     }
                 }),
                 _ => {}

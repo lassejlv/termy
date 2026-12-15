@@ -67,7 +67,9 @@ impl Stroke {
     pub fn encode(&self, terminal: &Terminal, bytes: &mut Vec<u8>) {
         let mut buf = [0; 4];
         let mut event = KeyEvent::new(self.key, self.mods);
-        if let Key::Char(ch) = self.key {
+        if let Key::Char(ch) = self.key
+            && (!self.mods.contains(Mods::SHIFT) || ch.is_alphabetic())
+        {
             let typed = if self.mods.contains(Mods::SHIFT) {
                 ch.to_ascii_uppercase()
             } else {

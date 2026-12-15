@@ -33,6 +33,7 @@ impl Tab {
 
 pub struct Viewer {
     pub id: u32,
+    pub focused: bool,
     pub notify: SyncSender<()>,
     pub dirty: bool,
     pub typing: Vec<(PaneId, String)>,
@@ -51,6 +52,7 @@ pub struct Session {
     pub tabs: Vec<Tab>,
     pub active: usize,
     pub viewer: Option<Viewer>,
+    pub grid: (u16, u16),
 }
 
 impl Session {
@@ -162,7 +164,7 @@ impl World {
         }
     }
 
-    fn fit_history(&self, index: usize) {
+    fn fit_history(&mut self, index: usize) {
         let session = &self.sessions[index];
         let selected = session.tabs[session.active].id;
         let history = self.config.scrollback;
@@ -170,14 +172,16 @@ impl World {
             .inactive_tab_lines
             .unwrap_or(history.lines)
             .min(history.lines);
-        for pane in self.panes.values().filter(|p| p.session == session.id) {
+        for pane in self.panes.values_mut().filter(|p| p.session == session.id) {
             let lines = if pane.tab == selected {
                 history.lines
             } else {
                 away
             };
-            pane.process
-                .with_terminal(|t| t.set_scrollback_lines(lines));
+            pane.history_limit(lines);
+        }
+        if let Some(viewer) = &session.viewer {
+            viewer.wake();
         }
     }
 
@@ -238,9 +242,9 @@ impl World {
             return Err(Failure::new("limit", "server pane limit reached"));
         }
         let (session, tab, size) = if kind == Kind::Session {
-            let grid = open.grid.or_else(|| {
-                base.map(|at| extent(&self.sessions[at.session].tabs[at.tab].root, &self.panes))
-            });
+            let grid = open
+                .grid
+                .or_else(|| base.map(|at| self.sessions[at.session].grid));
             (self.allocate()?, self.allocate()?, grid.unwrap_or((80, 24)))
         } else {
             let at = base.ok_or_else(|| Failure::missing("no current session"))?;
@@ -253,7 +257,7 @@ impl World {
             if open.cwd.is_none() {
                 open.cwd = pane.directory().filter(|path| path.is_dir());
             }
-            let size = extent(&t.root, &self.panes);
+            let size = s.grid;
             let (session, tab) = (s.id, t.id);
             (
                 session,
@@ -285,6 +289,9 @@ impl World {
             config.shell.program = Some(program.clone());
             config.shell.args = args.to_vec();
             config.shell.integration = false;
+            if let Some(path) = open.search_path.take() {
+                config.shell.env.insert(0, ("PATH".to_owned(), path));
+            }
         }
         let scheme = self.appearance.map(|(_, scheme)| scheme);
         let pane = Pane::spawn(
@@ -310,6 +317,7 @@ impl World {
                     tabs: vec![new_tab],
                     active: 0,
                     viewer: None,
+                    grid: size,
                 });
                 self.current(self.sessions.len() - 1)
             }
@@ -344,7 +352,7 @@ impl World {
                     f32::from(open.percent) / 100.0,
                     before,
                 );
-                self.fit(at, size);
+                self.fit(at);
                 Place { pane: id, ..at }
             }
         };
@@ -397,9 +405,11 @@ impl World {
     }
 
     pub fn select(&mut self, to: Place, from: Option<usize>) {
-        if let Some(from) = from.or_else(|| self.session_index(self.active))
+        let attached = |&i: &usize| self.sessions[i].viewer.is_some();
+        if let Some(from) = from
+            .filter(attached)
+            .or_else(|| self.session_index(self.active).filter(attached))
             && from != to.session
-            && self.sessions[from].viewer.is_some()
         {
             let original = self.detach(from);
             let other = self.detach(to.session);
@@ -415,9 +425,27 @@ impl World {
         self.fit_history(to.session);
     }
 
+    pub fn finish_job(&mut self, id: PaneId) {
+        if let Some(caller) = self.panes.get_mut(&id).and_then(|p| p.return_to.take())
+            && let Some(active) = self.session_index(self.active)
+            && self.current(active).pane == id
+            && let Ok(to) = self.find(None, Some(caller))
+        {
+            self.select(to, Some(active));
+        }
+    }
+
     pub fn detach(&mut self, index: usize) -> Option<Viewer> {
         let s = &mut self.sessions[index];
         let viewer = s.viewer.take();
+        if viewer.as_ref().is_some_and(|v| v.focused) {
+            let old = &self.panes[&s.tabs[s.active].focus];
+            let mut report = Vec::new();
+            old.process.with_terminal(|t| {
+                termy_engine::encode_focus(false, &t.input_modes(), &mut report)
+            });
+            let _ = old.write(&report);
+        }
         for p in self.panes.values().filter(|p| p.session == s.id) {
             p.process.with_terminal(|t| {
                 p.changes.lock().expect("change buffer").stop();
@@ -429,19 +457,18 @@ impl World {
 
     pub fn resize(&mut self, at: Place, axis: Option<Axis>, percent: u8) -> Result<()> {
         let t = &mut self.sessions[at.session].tabs[at.tab];
-        let size = extent(&t.root, &self.panes);
         if t.root.set_share(at.pane, axis, f32::from(percent) / 100.) != Some(true) {
             return Err(Failure::invalid("pane has no split along that axis"));
         }
-        self.fit(at, size);
+        self.fit(at);
         Ok(())
     }
 
-    fn fit(&mut self, at: Place, size: (u16, u16)) {
+    fn fit(&mut self, at: Place) {
         let s = &mut self.sessions[at.session];
         if s.viewer.is_none() || s.active != at.tab {
             let mut rects = Vec::new();
-            let area = [0., 0., f32::from(size.0), f32::from(size.1)];
+            let area = [0., 0., f32::from(s.grid.0), f32::from(s.grid.1)];
             s.tabs[at.tab]
                 .root
                 .lay_out(area, &mut rects, &mut Vec::new());
@@ -457,13 +484,12 @@ impl World {
         let session = &mut self.sessions[at.session];
         let tab = &mut session.tabs[at.tab];
         if kind == Kind::Pane && tab.root != Node::Pane(at.pane) {
-            let size = extent(&tab.root, &self.panes);
             tab.root.remove(at.pane);
             if tab.focus == at.pane {
                 tab.focus = tab.panes()[0];
             }
             self.panes.remove(&at.pane);
-            self.fit(at, size);
+            self.fit(at);
         } else if kind != Kind::Session && session.tabs.len() > 1 {
             for id in session.tabs.remove(at.tab).panes() {
                 self.panes.remove(&id);
@@ -496,20 +522,6 @@ impl World {
                     .find(|s| s.viewer.is_some())
                     .or_else(|| self.sessions.last())
                     .map_or(0, |s| s.id);
-            }
-        }
-    }
-}
-
-fn extent(root: &Node, panes: &BTreeMap<u32, Pane>) -> (u16, u16) {
-    match root {
-        Node::Pane(id) => panes[id].grid,
-        Node::Split { axis, children, .. } => {
-            let (a, b) = extent(&children[0], panes);
-            let (c, d) = extent(&children[1], panes);
-            match axis {
-                Axis::Row => (a.saturating_add(c).saturating_add(1), b.max(d)),
-                Axis::Column => (a.max(c), b.saturating_add(d).saturating_add(1)),
             }
         }
     }

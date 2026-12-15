@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use termy_engine::{Case, Direction, Event, Query};
+use termy_engine::{Case, Direction, Event, Query, SelectionMode};
 use termy_server::{Client, DisplayEvent, Launch, View};
 
 struct Runtime(PathBuf);
@@ -126,6 +126,77 @@ fn a_caller_inside_a_pane_can_target_itself_or_the_active_view() {
     let failed = rt.run(&["split", "--", "/no/such/program"]);
     assert_eq!(failed.status.code(), Some(1));
     assert_eq!(rt.ok(&["ls", "--json"]), listing);
+}
+
+#[test]
+fn an_in_pane_job_returns_to_its_shell_when_done() {
+    let rt = Runtime::new();
+    rt.ok(&["session", "new"]);
+    let original = rt.ok(&["whoami"]);
+    let first = original.split_whitespace().last().unwrap();
+    let job = rt
+        .ctl()
+        .env("TERMY_PANE", first)
+        .args(["run", "--wait", "--", "/bin/echo", "complete"])
+        .output()
+        .unwrap();
+    assert!(job.status.success());
+    assert_eq!(rt.ok(&["whoami"]), original);
+    let id = String::from_utf8(job.stdout).unwrap();
+    assert_eq!(rt.ok(&["capture", "-p", id.trim()]), "complete");
+}
+
+#[test]
+fn a_new_program_uses_the_launchers_command_path_not_a_stale_server_path() {
+    let rt = Runtime::new();
+    rt.ok(&["session", "new"]);
+    std::os::unix::fs::symlink("/bin/echo", rt.0.join("local-command")).unwrap();
+    let job = rt
+        .ctl()
+        .env("PATH", &rt.0)
+        .args(["run", "--wait", "--", "local-command", "found"])
+        .output()
+        .unwrap();
+    assert!(job.status.success(), "{job:?}");
+    let id = String::from_utf8(job.stdout).unwrap();
+    assert_eq!(rt.ok(&["capture", "-p", id.trim()]), "found");
+}
+
+#[test]
+fn shifted_punctuation_is_encoded_as_text_in_legacy_mode() {
+    let rt = Runtime::new();
+    rt.ok(&["session", "new", "--", "/bin/cat"]);
+    rt.ok(&["key", "shift+1", "shift+/"]);
+    assert_eq!(rt.ok(&["wait", "!?", "--timeout-ms", "1000"]), "matched");
+}
+
+#[test]
+fn temporary_descriptor_exhaustion_does_not_destroy_running_panes() {
+    let rt = Runtime::new();
+    let startup = rt
+        .isolated(Command::new("/bin/sh"))
+        .args([
+            "-c",
+            "ulimit -n 40; exec \"$@\"",
+            "sh",
+            env!("CARGO_BIN_EXE_termy"),
+            "ctl",
+            "start",
+        ])
+        .output()
+        .unwrap();
+    assert!(startup.status.success(), "{startup:?}");
+    rt.ok(&["session", "new", "--", "/bin/cat"]);
+    let initial = rt.ok(&["ls", "--json"]);
+    let clients: Vec<_> = (0..50)
+        .filter_map(|_| UnixStream::connect(rt.0.join("server.sock")).ok())
+        .collect();
+    assert!(clients.len() >= 30);
+    std::thread::sleep(Duration::from_millis(150));
+    drop(clients);
+    assert_eq!(rt.ok(&["ls", "--json"]), initial);
+    rt.ok(&["send", "still alive"]);
+    rt.ok(&["wait", "still alive"]);
 }
 
 #[test]
@@ -279,6 +350,28 @@ fn a_tiny_split_does_not_grow_the_parent_tab_on_every_resize() {
     }
     rt.ok(&["close", &pane]);
     assert!(rt.ok(&["capture", "--json"]).contains("\"rows\":24"));
+}
+
+#[test]
+fn deeply_nested_splits_do_not_change_a_detached_sessions_grid() {
+    let rt = Runtime::new();
+    rt.ok(&["session", "new"]);
+    let p = rt
+        .ok(&["whoami"])
+        .split_whitespace()
+        .last()
+        .unwrap()
+        .to_owned();
+    let panes: Vec<_> = (0..7)
+        .map(|_| rt.ok(&["split", "-p", &p, "below"]))
+        .collect();
+    for pane in panes {
+        rt.ok(&["close", &pane]);
+    }
+    assert!(
+        rt.ok(&["capture", "--json"])
+            .contains("\"cols\":80,\"rows\":24")
+    );
 }
 
 #[test]
@@ -484,6 +577,7 @@ fn has_red_pixel(view: &View, id: u32) -> bool {
 fn desktop_views_follow_the_cli_and_reattach_to_the_same_pty() {
     let Some(path) = std::env::var_os("TERMY_TEST_DISPLAY") else {
         let rt = Runtime::new();
+        rt.config("[scrollback]\nlines = 200\ninactive_tab_lines = 2");
         rt.ok(&["start"]);
         let result = rt
             .isolated(Command::new(std::env::current_exe().unwrap()))
@@ -502,6 +596,7 @@ fn desktop_views_follow_the_cli_and_reattach_to_the_same_pty() {
     let mut display = Display::open(Launch::default());
     let view = display.until(|v| v.panes.len() == 1);
     let session = format!("s{}", view.session);
+    let tab = format!("t{}", view.tabs[0].id);
     let left = view.tabs[0].focus;
     let left_id = format!("p{left}");
     view.panes[&left].write(b"printf '\\033]2;app-title\\007\\007'; echo shell=$$\r");
@@ -512,6 +607,25 @@ fn desktop_views_follow_the_cli_and_reattach_to_the_same_pty() {
             .count()
     });
     assert_eq!(bells, 1);
+    view.panes[&left].write(b"i=0; while [ $i -lt 60 ]; do echo line=$i; i=$((i+1)); done\r");
+    display.until(|v| shows(v, left, "line=59"));
+    let temp = rt.ok(&["tab", "new"]);
+    rt.ok(&["tab", "switch", &tab]);
+    rt.ok(&["tab", "close", &temp]);
+    let view = display.until(|v| v.tabs.len() == 1 && !shows(v, left, "line=14"));
+    view.panes[&left].with_terminal(|t| {
+        let query = Query::new("line=59", Case::Sensitive).unwrap();
+        let found = t.search(&query, None, Direction::Forward).unwrap();
+        t.select(found.start, SelectionMode::Simple);
+        t.select_to(found.end);
+        assert_eq!(t.selection_text(), "line=59");
+    });
+    view.panes[&left].clear_history();
+    let view = display.until(|v| v.panes[&left].with_terminal(|t| t.history_len() == 0));
+    assert_eq!(
+        view.panes[&left].with_terminal(|t| t.selection_text()),
+        "line=59"
+    );
     let right = rt.ok(&["split", "right"]);
     let right_id = right[1..].parse().unwrap();
     let side = display.until(|v| v.panes.len() == 2 && v.tabs[v.active].focus == right_id);
@@ -531,7 +645,17 @@ fn desktop_views_follow_the_cli_and_reattach_to_the_same_pty() {
         "\"name\":\"away\",\"active\":true,\"attached\":true,\"tab\":\"{new_tab}\""
     )));
     display.until(|v| format!("s{}", v.session) == detached && v.tabs.len() == 2);
-    rt.ok(&["session", "switch", &session]);
+    let switch = rt
+        .ctl()
+        .env("TERMY_PANE", &left_id)
+        .args(["session", "switch", &session])
+        .output()
+        .unwrap();
+    assert!(switch.status.success());
+    assert!(
+        rt.ok(&["ls", "--json"])
+            .contains("\"active\":true,\"attached\":true")
+    );
     let view = display.until(|v| v.tabs[0].focus == left);
     view.panes[&left].write(b"printf '\\033_Ga=T,q=2,i=1,f=24,s=1,v=1;/wAA\\033\\\\'\r");
     display.until(|v| has_red_pixel(v, left));

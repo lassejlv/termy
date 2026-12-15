@@ -8,6 +8,9 @@ pub const ATTACH: u8 = 2;
 pub const REQUEST_LIMIT: usize = 2 << 20;
 pub const REPLY_LIMIT: usize = 32 << 20;
 pub const SNAPSHOT_LIMIT: usize = 512 << 20;
+pub const DELTA_LIMIT: usize = 4 << 20;
+pub const COMPACT: u32 = u32::MAX;
+pub const HISTORY: u32 = u32::MAX - 1;
 
 pub fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid local server message")
@@ -48,6 +51,14 @@ pub fn args(buf: &mut Vec<u8>, values: &[String]) {
     }
 }
 
+pub fn command_path(buf: &mut Vec<u8>, command: &[String]) {
+    if !command.is_empty()
+        && let Ok(path) = std::env::var("PATH")
+    {
+        text(buf, &path);
+    }
+}
+
 pub struct Reader<'a>(pub &'a [u8]);
 
 impl<'a> Reader<'a> {
@@ -78,6 +89,13 @@ impl<'a> Reader<'a> {
             return Err(invalid());
         }
         (0..count).map(|_| self.text().map(str::to_owned)).collect()
+    }
+
+    pub fn command_path(&mut self, command: &[String]) -> io::Result<Option<String>> {
+        if command.is_empty() || self.0.is_empty() {
+            return Ok(None);
+        }
+        self.text().map(|path| Some(path.to_owned()))
     }
 
     pub fn end(self) -> io::Result<()> {

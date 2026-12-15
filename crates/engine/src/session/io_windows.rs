@@ -136,7 +136,7 @@ fn control_loop(shared: &Shared, pty: &Pty, event: &OwnedHandle, wake: &dyn Fn()
         }
         commit_sync(shared, wake);
         if woke == sys::WAIT_TIMEOUT {
-            quiet(shared);
+            quiet(shared, wake);
         }
         mem::swap(&mut *lock(&shared.pending), &mut batch);
         if !batch.is_empty() && pty.write_all(batch.make_contiguous()).is_err() {
