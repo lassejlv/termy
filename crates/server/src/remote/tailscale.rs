@@ -17,6 +17,7 @@ use crate::output::{Failure, Result};
 const DAEMON: &str = "Tailscale unavailable; check the installed Tailscale CLI and daemon";
 const IDENTITY: &str = "Tailscale could not verify this connection";
 const MAX_JSON: usize = 16 << 20;
+pub(super) const AUTH_WINDOW: Duration = Duration::from_secs(2);
 
 #[cfg(target_os = "linux")]
 const CLI: &str = "/usr/bin/tailscale";
@@ -202,11 +203,11 @@ fn dns_name(name: &str) -> bool {
         })
 }
 
-fn current(expiry: Option<&str>) -> bool {
+fn valid_through_grant(expiry: Option<&str>) -> bool {
     match expiry {
         None | Some("0001-01-01T00:00:00Z") => true,
         Some(value) => OffsetDateTime::parse(value, &Rfc3339)
-            .is_ok_and(|expires| expires > OffsetDateTime::now_utc()),
+            .is_ok_and(|expires| expires > OffsetDateTime::now_utc() + AUTH_WINDOW),
     }
 }
 
@@ -301,7 +302,7 @@ impl Device {
         let valid = !self.id.is_empty()
             && !self.expired
             && self.in_map
-            && current(self.key_expiry.as_deref());
+            && valid_through_grant(self.key_expiry.as_deref());
         self.ips
             .iter()
             .flatten()
@@ -358,7 +359,7 @@ impl Device {
             || self.key.is_empty()
             || node.key != self.key
             || node.expired
-            || !current(node.key_expiry.as_deref())
+            || !valid_through_grant(node.key_expiry.as_deref())
             || node.unsigned
             || node.stable_id != self.id
             || node.user != self.user

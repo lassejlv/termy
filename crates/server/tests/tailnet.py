@@ -53,6 +53,9 @@ def daemon():
         sys.exit(1)
     proof = dict(StableID=peer["ID"], User=peer["UserID"], Tags=peer["Tags"],
                  Key=peer["PublicKey"], Addresses=[ip + ("/128" if ":" in ip else "/32")])
+    if local and mode == ("expiring-host" if peer == device(local) else "expiring-peer"):
+        from datetime import datetime, timedelta, timezone
+        proof["KeyExpiry"] = (datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat()
     proof.update({"MachineAuthorized": True} if peer == device(local) else {"Online": True})
     print(json.dumps({"Node": proof, "UserProfile": {"ID": peer["UserID"], "LoginName": "fixture"}}))
 
@@ -166,6 +169,10 @@ def test(binary):
         for mode in ["unknown", "revoked", "tagged", "absent", "changed"]:
             MODE.write_text(mode)
             remote("status", code=3)
+        for mode in ["expiring-host", "expiring-peer"]:
+            MODE.write_text(mode)
+            remote("session", "rename", "expires", code=3)
+            assert "existing" in host("ctl", "session", "list")
         MODE.write_text("owner")
         wait = waiting("disconnect")
         wait.kill()

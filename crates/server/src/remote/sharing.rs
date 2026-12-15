@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use rustls::ServerConfig;
 use socket2::SockRef;
 
-use super::tailscale::{Identity, Network, tailnet};
+use super::tailscale::{AUTH_WINDOW, Identity, Network, tailnet};
 use super::{PORT, protocol, tls, unavailable, validate_fingerprint};
 use crate::command::Op;
 use crate::host::Server;
@@ -19,7 +19,6 @@ use crate::wire;
 
 const MAX_CONNECTIONS: usize = 8;
 const DENIED: &str = "Tailscale access denied";
-const AUTH_WINDOW: Duration = Duration::from_secs(2);
 
 #[derive(PartialEq, Eq)]
 pub(super) enum Policy {
