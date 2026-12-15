@@ -57,6 +57,10 @@ fn chunked_frame_errors_respect_quiet_levels() {
         Some(("ENODATA".into(), "i=7,r=2".into()))
     );
     assert_eq!(upload(&mut t, 2, 0, b""), None);
+    assert_eq!(
+        upload(&mut t, 1, 0, &[0; 16]),
+        Some(("EFBIG".into(), "i=7,r=2".into()))
+    );
     assert_eq!(upload(&mut t, 0, 2, &[0; 16]), None);
     assert_eq!(upload(&mut t, 1, 0, b"a"), None);
 }
@@ -105,6 +109,25 @@ fn image_put() {
     assert_eq!(put_image(&mut t, 3, 2 * CW, 2 * CH, three), "OK");
     assert_eq!(pos(&t), (3, 2));
     assert_eq!(place(&layers(&t)[0]), (0, 0, [0.0, 0.0, 30.0, 60.0]));
+}
+
+#[test]
+fn unscaled_images_cover_only_their_pixel_rows() {
+    let mut t = screen(20, 10, 10, 20);
+    let centered = Put {
+        cx: 2,
+        ..Put::default()
+    };
+    put_image(&mut t, 42, 16, 16, centered);
+    assert_eq!(pos(&t), (2, 0));
+    delete(&mut t, "d=y,y=2");
+    let p = layers(&t)[0];
+    assert_eq!((p.cols, p.rows), (2, 1));
+    t.set_cell_pixel_size(8, 12);
+    let p = layers(&t)[0];
+    assert_eq!((p.cols, p.rows), (3, 2));
+    delete(&mut t, "d=y,y=2");
+    assert!(layers(&t).is_empty());
 }
 
 #[test]
@@ -241,6 +264,61 @@ fn image_parents() {
 
 const INDEX: &[u8] = b"\x1bD";
 const REVERSE_INDEX: &[u8] = b"\x1bM";
+
+#[test]
+fn clipping_accounts_for_the_first_cell_offset_and_partial_last_row() {
+    let mut t = screen(10, 5, 10, 20);
+    t.feed(b"\x1b[1;2r");
+    let offset = Put {
+        cy: 7,
+        ..Put::default()
+    };
+    put_image(&mut t, 7, 10, 27, offset);
+    t.feed(INDEX);
+    let lower = layers(&t)[0];
+    assert_eq!(lower.src, [0., 13., 10., 14.]);
+    assert_eq!(lower.dest, [0., 0., 10., 14.]);
+    t.feed(b"\x1b[H");
+    put_image(&mut t, 7, 10, 27, offset);
+    t.feed(b"\x1b[H\x1bM");
+    let upper = layers(&t)[0];
+    assert_eq!(upper.src, [0., 0., 10., 13.]);
+    assert_eq!(upper.dest, [0., 7., 10., 13.]);
+}
+
+#[test]
+fn scrolling_clips_scaled_images_at_both_margins() {
+    for (w, h, c, r, width) in [(1, 2, 0, 2, 20.), (20, 80, 1, 0, 10.), (10, 80, 1, 2, 10.)] {
+        for reverse in [false, true] {
+            let mut t = screen(10, 6, 10, 20);
+            t.feed(b"\x1b[2;5r");
+            t.feed(if reverse { b"\x1b[4;1H" } else { b"\x1b[2;1H" });
+            let put = Put {
+                c,
+                r,
+                cursor: 1,
+                ..Put::default()
+            };
+            assert_eq!(put_image(&mut t, 7, w, h, put), "OK");
+            let (scroll, y, source) = if reverse {
+                t.feed(b"\x1b[2;1H");
+                (REVERSE_INDEX, 4, [0., 0., 1., 0.5])
+            } else {
+                t.feed(b"\x1b[5;1H");
+                (INDEX, 1, [0., 0.5, 1., 1.])
+            };
+            t.feed(scroll);
+            let visible = layers(&t);
+            assert_eq!(visible.len(), 1, "{w}x{h}, reverse={reverse}");
+            let p = &visible[0];
+            assert_eq!((p.y, p.rows), (y, 1));
+            assert_near(src(&t, p), source);
+            assert_near(p.dest, [0., 0., width, 20.]);
+            t.feed(scroll);
+            assert!(layers(&t).is_empty());
+        }
+    }
+}
 
 #[test]
 fn scroll() {

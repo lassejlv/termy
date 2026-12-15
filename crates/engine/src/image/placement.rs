@@ -2,6 +2,7 @@
 //! the text, and the cell footprint and pixel rectangles kitty derives for it.
 
 use super::ImageId;
+use crate::snapshot::{Reader, SnapshotError, Wire, Writer};
 
 /// Pixel size of a cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,15 +12,32 @@ pub(crate) struct CellSize {
 }
 
 /// A source rectangle in image pixels.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Rect {
     pub x: u32,
-    pub y: u32,
+    pub y: f32,
     pub w: u32,
-    pub h: u32,
+    pub h: f32,
 }
 
-checkpoint!(Rect { x, y, w, h });
+impl Wire for Rect {
+    fn write(&self, w: &mut Writer) {
+        (self.x, self.y, self.w, self.h).write(w);
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, SnapshotError> {
+        let (x, y, w, h) = if r.version == 1 {
+            let (x, y, w, h) = <(u32, u32, u32, u32)>::read(r)?;
+            (x, y as f32, w, h as f32)
+        } else {
+            <(u32, f32, u32, f32)>::read(r)?
+        };
+        if !y.is_finite() || !h.is_finite() || y < 0.0 || h < 0.0 {
+            return Err(SnapshotError::Invalid);
+        }
+        Ok(Self { x, y, w, h })
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct Placement {
@@ -74,9 +92,8 @@ checkpoint!(Placement {
 });
 
 impl Placement {
-    /// Recomputes the footprint for `cell`, exactly as kitty does when it places or rescales: a
-    /// missing column count comes from the image width, and a missing row count always from the
-    /// aspect ratio over those columns (so a 1x5 pixel image in 5x10 cells covers 3 rows).
+    /// At native size each axis covers the image pixels and its cell offset. Only an explicit
+    /// column or row count scales the other axis by the source aspect ratio.
     pub fn fit(&mut self, cell: CellSize) {
         self.cell_x = self.cell_x.min(cell.width - 1);
         self.cell_y = self.cell_y.min(cell.height - 1);
@@ -99,8 +116,8 @@ impl Placement {
             };
         }
         if rows == 0 {
-            rows = if cols == 0 {
-                (self.src.h + self.cell_y).div_ceil(cell.height)
+            rows = if self.req_cols == 0 {
+                cells((sh + self.cell_y as f64) / cell.height as f64)
             } else {
                 let width = cell.width as f64 * cols as f64 + self.cell_x as f64;
                 cells(width * sh / sw / cell.height as f64)
@@ -126,7 +143,7 @@ impl Placement {
             }
             (0, r) => {
                 let h = r as f64 * ch - top;
-                (h * sw / sh.max(1.0), h)
+                (if sh > 0.0 { h * sw / sh } else { 0.0 }, h)
             }
             (c, r) => (c as f64 * cw - left, r as f64 * ch - top),
         };
@@ -169,24 +186,33 @@ pub(super) fn scroll_in_region(
     if p.end_line() <= top || p.line > bottom {
         return false;
     }
+    let clipped = if p.line < top {
+        (top - p.line) as u32
+    } else if p.end_line() > bottom + 1 {
+        (p.end_line() - bottom - 1) as u32
+    } else {
+        return true;
+    };
+    let height = p.dest(cell)[3];
+    let visible = if p.line < top {
+        height - (clipped * cell.height - p.cell_y) as f32
+    } else {
+        height.min(((p.rows - clipped) * cell.height - p.cell_y) as f32)
+    };
+    if visible <= 0.0 {
+        return false;
+    }
+    let source_height = visible * (p.src.h / height);
     if p.line < top {
-        let clipped = (top - p.line) as u32;
-        let px = clipped * cell.height;
-        if p.src.h <= px {
-            return false;
-        }
-        p.src.y += px;
-        p.src.h -= px;
-        p.rows -= clipped;
+        p.src.y += p.src.h - source_height;
+        p.cell_y = 0;
         p.line = top;
-    } else if p.end_line() - 1 > bottom {
-        let clipped = (p.end_line() - 1 - bottom) as u32;
-        let px = clipped * cell.height;
-        if p.src.h <= px {
-            return false;
-        }
-        p.src.h -= px;
-        p.rows -= clipped;
+    }
+    p.src.h = source_height;
+    p.rows -= clipped;
+    p.req_rows = p.req_rows.saturating_sub(clipped);
+    if let Some((_, h)) = &mut p.size {
+        *h = visible as u32;
     }
     true
 }

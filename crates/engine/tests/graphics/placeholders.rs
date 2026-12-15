@@ -125,6 +125,17 @@ fn third_diacritic_is_the_high_byte() {
 }
 
 #[test]
+fn erasure_ends_the_placeholder_run_even_for_a_black_foreground() {
+    let mut t = screen(10, 5, 10, 20);
+    put_image(&mut t, 1 << 24, 40, 20, virt(4, 1));
+    let first = cell(&[D[0], D[0], D[1]]);
+    t.feed(format!("\x1b[38:2:0:0:0m{first}{}", cell(&[]).repeat(3)).as_bytes());
+    assert_srcs(&t, &[[0., 0., 1., 1.]]);
+    t.feed(b"\x1b[1;3H\x1b[2X");
+    assert_srcs(&t, &[[0., 0., 0.5, 1.]]);
+}
+
+#[test]
 fn underline_color_names_the_placement() {
     let mut t = screen(10, 5, 10, 20);
     let one = Put { p: 1, ..virt(1, 1) };
