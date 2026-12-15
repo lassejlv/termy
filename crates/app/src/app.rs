@@ -145,6 +145,8 @@ pub fn app(config: Config, launch: termy_server::Launch, notice: Option<Notice>)
         term.trace = traced;
         term
     }));
+    #[cfg(unix)]
+    let app = crate::platform::cli::menu(app);
     let app = crate::trace::hooks(app, trace.as_ref());
     let handle = app.handle();
     app.transparent(transparent)
