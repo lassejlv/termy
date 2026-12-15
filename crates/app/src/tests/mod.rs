@@ -17,8 +17,7 @@ fn runtime(output: &str) -> Runtime<Term> {
 }
 
 fn runtime_with(output: &str, prepare: impl FnOnce(&mut Term) + 'static) -> Runtime<Term> {
-    let mut config = Config::default();
-    config.window.tab_bar = termy_engine::config::TabBar::Auto;
+    let config = Config::default();
     let metrics = Metrics::measure(&config, 2.0);
     let spec = app::spec(&metrics);
     let size = (spec.size.0, spec.size.1 + titlebar());

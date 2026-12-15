@@ -60,11 +60,11 @@ termy ctl capture -p "$lower"
 
 ## Tabs in the window
 
-The bar shows the same tabs as `termy ctl tab list` for the window's session. Click **+** or press **⌘T** (**Ctrl+Shift+T** on Linux and Windows) to open a tab. Click a tab to switch, drag to reorder, or double-click to rename. Enter keeps the name, Escape cancels, and an empty name restores the automatic title. **Ctrl+Tab** and **Ctrl+Shift+Tab** cycle tabs.
+Press **⌘T** (**Ctrl+Shift+T** on Linux and Windows) to open a second tab. The tab bar appears and shows the same tabs as `termy ctl tab list` for the window's session. Click **+** to open another tab, click a tab to switch, drag to reorder, or double-click to rename. Enter keeps the name, Escape cancels, and an empty name restores the automatic title. **Ctrl+Tab** and **Ctrl+Shift+Tab** cycle tabs.
 
 **⌘W** (**Ctrl+Shift+W**) closes a single-pane tab. The tab's close button or **⌘Option+W** (**Ctrl+Shift+Alt+W**) closes the whole tab, including any splits. Closing a tab ends its programs; closing the **window** detaches instead. Switching sessions and managing splits remain CLI-only. All panes of the selected tab are visible; the keyboard goes to the focused pane.
 
-The first tab is visible by default. In `[window]`, `tab_bar = "auto"` hides the bar until a second tab opens, and `"never"` hides it even with several tabs. `"always"` restores the default. **⌘Shift+T** (**Ctrl+Shift+Alt+T**) toggles visibility in this window.
+By default, `[window]` uses `tab_bar = "auto"`: the bar and **+** disappear when only one tab remains, even if it has several panes. Use `"always"` to show them with one tab or `"never"` to hide them with any number of tabs. **⌘Shift+T** (**Ctrl+Shift+Alt+T**) toggles visibility in this window.
 
 When reconnecting to a server from before desktop tab controls, you can still open and select tabs, give them ordinary names and close them with confirmation. Wait for a tab to open or close before typing: the older server cannot confirm the destination, so Termy discards input during that transition. Reordering, clearing a name, names starting with `-` and reliable `--new-tab` forwarding to a secondary window need the updated server.
 

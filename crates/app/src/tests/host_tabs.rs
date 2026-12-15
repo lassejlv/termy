@@ -1,10 +1,11 @@
 use super::*;
 
 #[test]
-fn the_first_tab_and_new_tab_button_show_unless_the_config_hides_them() {
+fn the_tab_bar_and_new_tab_button_follow_the_tab_count_and_visibility_setting() {
     for (toml, single, multiple) in [
-        ("", true, true),
+        ("", false, true),
         ("[window]\ntab_bar = \"auto\"", false, true),
+        ("[window]\ntab_bar = \"always\"", true, true),
         ("[window]\ntab_bar = \"never\"", false, false),
     ] {
         let (config, warnings) = Config::from_toml_str(toml).unwrap();
@@ -13,8 +14,13 @@ fn the_first_tab_and_new_tab_button_show_unless_the_config_hides_them() {
         assert_eq!(rt.find("tab-0").is_some(), single, "{toml}");
         assert_eq!(rt.find("new-tab").is_some(), single, "{toml}");
         press(&mut rt, Key::Command('t'), shortcut());
+        assert_eq!(rt.state.tabs.len(), 2, "{toml}");
         assert_eq!(rt.find("tab-1").is_some(), multiple, "{toml}");
         assert_eq!(rt.find("new-tab").is_some(), multiple, "{toml}");
+        press(&mut rt, Key::Command('w'), shortcut());
+        assert_eq!(rt.state.tabs.len(), 1, "{toml}");
+        assert_eq!(rt.find("tab-0").is_some(), single, "{toml}");
+        assert_eq!(rt.find("new-tab").is_some(), single, "{toml}");
     }
 }
 
