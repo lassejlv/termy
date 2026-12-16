@@ -101,13 +101,13 @@ impl Output {
         }
         let _ = write!(
             status.plain,
-            "\nsessions: {sessions} ({detached} detached)\nclients: {clients}\nsharing: local only"
+            "\nsessions: {sessions} ({detached} detached)\nclients: {clients}"
         );
         let mode = mode.map_or_else(|| "null".into(), quote);
         status.json.pop();
         let _ = write!(
             status.json,
-            r#","mode":{mode},"sessions":{sessions},"detached":{detached},"clients":{clients},"sharing":"local"}}"#
+            r#","mode":{mode},"sessions":{sessions},"detached":{detached},"clients":{clients}}}"#
         );
         status
     }

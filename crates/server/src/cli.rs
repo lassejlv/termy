@@ -10,7 +10,7 @@ use crate::wire::{self, Reader};
 
 const SERVER_HELP: &str = "\
 Usage: termy server start [--json]         Start a kept server or reuse the current one
-       termy server status [--json]        Show mode, sessions, other clients and sharing
+       termy server status [--json]        Show mode, sessions and other clients
        termy server logs [--follow] [--json]  Read private server lifecycle events
        termy server stop [--yes] [--json]  End every session and stop the server
 

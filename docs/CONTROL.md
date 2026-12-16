@@ -1,43 +1,18 @@
 # Controlling Termy from a shell or agent
 
-The desktop `termy` opens the terminal. `termy ctl` controls the same sessions without opening a window or requiring a display. Both the desktop and the headless Linux build include `ctl` and `server`; there is no service to install. From a checkout use `target/debug/termy` after `cargo build -p termy`. In the macOS bundle the executable is `/Applications/Termy.app/Contents/MacOS/termy`; on Windows use `termy.exe`.
-
-## Headless Linux install
-
-If you already use the desktop, you already have the commands. Otherwise, as your normal user, build a static package on Linux with [Rust and rustup](https://rustup.rs/), Bash, GNU binutils, coreutils, awk, tar and gzip. There are no desktop or display dependencies. From the repository root:
-
-```sh
-rustup target add "$(uname -m)-unknown-linux-musl"
-scripts/package-server-linux.sh
-cd target/package
-```
-
-Or start here in a directory containing a trusted archive for your machine (`x86_64` or `aarch64`) and its `.sha256`. No build tools are needed on the destination. A checksum verifies the bytes, not the publisher.
-
-```sh
-package="termy-server-0.1.0-linux-$(uname -m)"
-sha256sum -c "$package.tgz.sha256" &&
-  tar -xzf "$package.tgz" &&
-  "./$package/install.sh"
-export PATH="$HOME/.local/bin:$PATH"
-command -v termy
-termy --version
-termy server status
-```
-
-The installer only adds `~/.local/bin/termy`. It won't overwrite a file or link, edit your profile or start a host. Add the PATH line to your shell profile if needed. To use both builds, run `./$package/bin/termy` directly instead of installing over or shadowing a desktop command. Both use the same local endpoint. The headless binary never opens windows. Its shells run as you and need a working `/dev/pts` and a shell on the host. It uses `xterm-256color` by default. If you opt into `[shell] term = "termy"`, run `tic -x -o "$HOME/.terminfo" "$package/termy.terminfo"`.
+The desktop `termy` opens the terminal. `termy ctl` controls the same sessions without opening a window or requiring a display. Both are the same executable; there is no service to install. From a checkout use `target/debug/termy` after `cargo build -p termy`. In the macOS bundle the executable is `/Applications/Termy.app/Contents/MacOS/termy`; on Windows use `termy.exe`.
 
 ## Manage the personal server
 
 ```sh
 termy server start            # no window or shell
-termy server status --json    # running, PID, mode, sessions, detached, clients and sharing
+termy server status --json    # running, PID, mode, sessions, detached and clients
 termy server logs             # lifecycle events, not terminal output
 termy server logs --follow    # Ctrl+C to leave; no connection to the host
 termy server stop             # refuses while any sessions exist
 ```
 
-`status` reports `auto` or `kept`, the number of sessions (including detached ones), other connected clients, and local-only sharing. It succeeds with `running: false` and `mode: null` if no host exists. `status`, `logs`, `stop`, help and version never start a server.
+`status` reports `auto` or `kept`, the number of sessions (including detached ones), and other connected clients. It succeeds with `running: false` and `mode: null` if no host exists. `status`, `logs`, `stop`, help and version never start a server.
 
 **Stopping ends every session, even detached ones.** With sessions present, `stop` exits 1 (`confirmation_required`) without reading stdin. Save your work in **all** sessions, then run `termy server stop --yes` from another terminal to confirm. `stop` with no server exits 3. The existing `termy ctl shutdown` remains unconditional.
 
