@@ -5,19 +5,19 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::tailscale::{Device, Network};
-use super::{unavailable, validate_fingerprint};
+use super::{ConnectError, unavailable, validate_fingerprint};
 use crate::local::{Access, private};
 use crate::output::{Failure, Output, Result};
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Profile {
+pub(crate) struct Profile {
     address: String,
     node: String,
     pub pin: String,
 }
 
-pub(super) fn validate_alias(name: &str) -> Result<()> {
+pub(crate) fn validate_alias(name: &str) -> Result<()> {
     if !(1..=63).contains(&name.len())
         || name.starts_with('-')
         || !name
@@ -77,7 +77,7 @@ pub(super) fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 impl Profile {
-    pub fn new(device: &Device, address: &str, pin: &str) -> Result<Self> {
+    pub(super) fn new(device: &Device, address: &str, pin: &str) -> Result<Self> {
         let address = if let Ok(ip) = address.trim_end_matches('.').parse::<std::net::IpAddr>() {
             if ip != device.address()? {
                 return Err(Failure::invalid(
@@ -95,7 +95,10 @@ impl Profile {
         })
     }
 
-    pub fn resolve<'a>(&self, network: &'a Network) -> Result<&'a Device> {
+    pub(super) fn resolve<'a>(
+        &self,
+        network: &'a Network,
+    ) -> std::result::Result<&'a Device, ConnectError> {
         let device = network.resolve(&self.address)?;
         if device.node() != self.node
             || self
@@ -103,7 +106,7 @@ impl Profile {
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| device.address().ok() != Some(ip))
         {
-            return Err(unavailable(
+            return Err(ConnectError::Refused(
                 "Tailscale node changed; verify the host independently",
             ));
         }

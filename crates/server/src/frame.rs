@@ -18,7 +18,7 @@ const FRAME: u8 = 1;
 const FAILED: u8 = 2;
 const TAB_FRAME: u8 = 3;
 
-fn node(buf: &mut Vec<u8>, tree: &Node) {
+pub(crate) fn node(buf: &mut Vec<u8>, tree: &Node) {
     match tree {
         Node::Pane(id) => {
             buf.push(0);
@@ -38,12 +38,13 @@ fn node(buf: &mut Vec<u8>, tree: &Node) {
     }
 }
 
-fn read_node(
+pub(crate) fn read_node(
     reader: &mut Reader<'_>,
     ids: &mut BTreeSet<PaneId>,
     depth: usize,
+    limit: usize,
 ) -> io::Result<Node> {
-    if depth > 64 {
+    if depth > 64 || ids.len() >= limit {
         return Err(wire::invalid());
     }
     let axis = match reader.byte()? {
@@ -59,15 +60,15 @@ fn read_node(
         _ => return Err(wire::invalid()),
     };
     let ratio = f32::from_bits(reader.number()?);
-    if !(0.0..1.0).contains(&ratio) {
+    if !(0.0 < ratio && ratio < 1.0) {
         return Err(wire::invalid());
     }
     Ok(Node::Split {
         axis,
         ratio,
         children: Box::new([
-            read_node(reader, ids, depth + 1)?,
-            read_node(reader, ids, depth + 1)?,
+            read_node(reader, ids, depth + 1, limit)?,
+            read_node(reader, ids, depth + 1, limit)?,
         ]),
     })
 }
@@ -250,7 +251,7 @@ impl Receiver {
                 let label = reader.text()?;
                 let name = (!label.is_empty()).then(|| label.to_owned());
                 let focus = reader.number()?;
-                let root = read_node(&mut reader, &mut ids, 0)?;
+                let root = read_node(&mut reader, &mut ids, 0, usize::MAX)?;
                 let tab = Tab {
                     id,
                     name,

@@ -12,11 +12,13 @@ use rustls::{
 };
 use socket2::{Domain, Socket, TcpKeepalive, Type};
 
-use super::{fingerprint, unavailable};
+use super::{ConnectError, fingerprint, unavailable};
 use crate::output::Result;
 
-const ALPN: &[u8] = b"termy-ctl/1";
+pub(super) const ALPN: &[u8] = b"termy-ctl/1";
+pub(super) const VIEW: &[u8] = b"termy-view/1";
 const TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) type ClientStream = StreamOwned<ClientConnection, Transport>;
 
 pub(super) fn socket(addr: SocketAddr) -> io::Result<Socket> {
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
@@ -36,7 +38,7 @@ pub(super) struct Transport {
 }
 
 impl Transport {
-    fn new(tcp: TcpStream) -> io::Result<Self> {
+    pub(super) fn new(tcp: TcpStream) -> io::Result<Self> {
         tcp.set_nodelay(true)?;
         socket2::SockRef::from(&tcp).set_tcp_keepalive(
             &TcpKeepalive::new()
@@ -51,6 +53,20 @@ impl Transport {
 
     pub fn start_frame(&mut self) {
         self.deadline = Some(Instant::now() + TIMEOUT);
+    }
+
+    pub fn bound_read(&mut self) {
+        if self.deadline.is_none() {
+            self.start_frame();
+        }
+    }
+
+    pub fn write_before(&mut self, bytes: &[u8], expires: Instant) -> io::Result<()> {
+        let end = self.deadline;
+        self.deadline = Some(end.map_or(expires, |deadline| deadline.min(expires)));
+        let result = self.write_all(bytes);
+        self.deadline = end;
+        result
     }
 
     pub fn wait(&mut self, limit: Option<Duration>) {
@@ -79,6 +95,11 @@ impl Write for Transport {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.tcp.set_write_timeout(self.remaining()?)?;
         self.tcp.write(bytes)
+    }
+
+    fn write_vectored(&mut self, bytes: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        self.tcp.set_write_timeout(self.remaining()?)?;
+        self.tcp.write_vectored(bytes)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -141,7 +162,7 @@ impl ServerCertVerifier for PinnedKey {
     }
 }
 
-fn client_config(pin: &str) -> Result<ClientConfig> {
+fn client_config(pin: &str, protocol: &[u8]) -> Result<ClientConfig> {
     let builder = ClientConfig::builder_with_provider(Arc::new(default_provider()))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(io::Error::other)?;
@@ -153,32 +174,40 @@ fn client_config(pin: &str) -> Result<ClientConfig> {
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
-    config.alpn_protocols.push(ALPN.into());
+    config.alpn_protocols.push(protocol.into());
     Ok(config)
 }
 
-pub(super) fn connect(
+pub(super) fn connect_for(
     tcp: TcpStream,
     pin: &str,
-) -> Result<StreamOwned<ClientConnection, Transport>> {
-    let config = client_config(pin)?;
+    protocol: &[u8],
+) -> std::result::Result<ClientStream, ConnectError> {
+    let config = client_config(pin, protocol)?;
     let name = ServerName::from(tcp.peer_addr()?.ip());
     let mut conn = ClientConnection::new(Arc::new(config), name).map_err(io::Error::other)?;
     let mut sock = Transport::new(tcp)?;
+    let incompatible =
+        || ConnectError::Refused("incompatible remote Termy protocol; check both versions");
     conn.complete_io(&mut sock).map_err(|error| {
-        if matches!(
-            error.get_ref().and_then(|e| e.downcast_ref::<Error>()),
+        match error.get_ref().and_then(|e| e.downcast_ref::<Error>()) {
+            Some(
+                Error::NoApplicationProtocol
+                | Error::AlertReceived(rustls::AlertDescription::NoApplicationProtocol),
+            ) => incompatible(),
             Some(Error::InvalidCertificate(
-                rustls::CertificateError::ApplicationVerificationFailure
-            ))
-        ) {
-            unavailable("server public key mismatch; verify the fingerprint on the host")
-        } else {
-            unavailable("remote TLS handshake failed; check Tailscale access and Termy versions")
+                rustls::CertificateError::ApplicationVerificationFailure,
+            )) => ConnectError::Refused(
+                "server public key mismatch; verify the fingerprint on the host",
+            ),
+            _ => unavailable(
+                "remote TLS handshake failed; check Tailscale access and Termy versions",
+            )
+            .into(),
         }
     })?;
-    if conn.is_handshaking() || conn.alpn_protocol() != Some(ALPN) {
-        return Err(unavailable("incompatible remote Termy protocol"));
+    if conn.is_handshaking() || conn.alpn_protocol() != Some(protocol) {
+        return Err(incompatible());
     }
     Ok(StreamOwned::new(conn, sock))
 }
@@ -240,7 +269,7 @@ pub(super) mod server {
             .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(Arc::new(
                 keys,
             ))));
-        config.alpn_protocols.push(ALPN.into());
+        config.alpn_protocols = vec![ALPN.into(), VIEW.into()];
         config.send_tls13_tickets = 0;
         Ok((Arc::new(config), pin))
     }
@@ -252,7 +281,7 @@ pub(super) mod server {
         let mut conn = ServerConnection::new(config).map_err(io::Error::other)?;
         let mut sock = Transport::new(tcp)?;
         conn.complete_io(&mut sock)?;
-        if conn.is_handshaking() || conn.alpn_protocol() != Some(ALPN) {
+        if conn.is_handshaking() || !matches!(conn.alpn_protocol(), Some(ALPN | VIEW)) {
             return Err(unavailable("incompatible remote Termy protocol"));
         }
         Ok(StreamOwned::new(conn, sock))
@@ -287,8 +316,9 @@ pub(super) mod server {
                         }
                     }
                 });
-                assert!(connect(TcpStream::connect(addr).unwrap(), &wrong).is_err());
-                let mut stream = connect(TcpStream::connect(addr).unwrap(), &pin).unwrap();
+                assert!(connect_for(TcpStream::connect(addr).unwrap(), &wrong, ALPN).is_err());
+                let mut stream =
+                    connect_for(TcpStream::connect(addr).unwrap(), &pin, ALPN).unwrap();
                 let mut reply = [0; 8];
                 stream.read_exact(&mut reply).unwrap();
                 assert_eq!(&reply, b"verified");
@@ -300,13 +330,17 @@ pub(super) mod server {
             let (config, pin) = service();
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
-            for versions in [vec![], vec![b"termy-ctl/2".to_vec()]] {
+            for versions in [
+                vec![],
+                vec![b"termy-ctl/2".to_vec()],
+                vec![b"termy-view/2".to_vec()],
+            ] {
                 thread::scope(|scope| {
                     scope.spawn(|| {
                         let (tcp, _) = listener.accept().unwrap();
                         assert!(accept(tcp, Arc::clone(&config)).is_err());
                     });
-                    let mut client = client_config(&pin).unwrap();
+                    let mut client = client_config(&pin, ALPN).unwrap();
                     client.alpn_protocols = versions;
                     let mut conn =
                         ClientConnection::new(Arc::new(client), ServerName::from(addr.ip()))
@@ -315,6 +349,64 @@ pub(super) mod server {
                     let _ = conn.complete_io(&mut tcp);
                 });
             }
+        }
+
+        #[test]
+        fn requesting_a_window_never_negotiates_control_on_an_older_host() {
+            let (config, pin) = service();
+            let mut old = (*config).clone();
+            old.alpn_protocols = vec![ALPN.to_vec()];
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    let (tcp, _) = listener.accept().unwrap();
+                    assert!(accept(tcp, Arc::new(old)).is_err());
+                    let (tcp, _) = listener.accept().unwrap();
+                    let stream = accept(tcp, config).unwrap();
+                    assert_eq!(stream.conn.alpn_protocol(), Some(VIEW));
+                });
+                let older = connect_for(TcpStream::connect(addr).unwrap(), &pin, VIEW).err();
+                let stream = connect_for(TcpStream::connect(addr).unwrap(), &pin, VIEW).unwrap();
+                assert_eq!(stream.conn.alpn_protocol(), Some(VIEW));
+                assert!(matches!(older, Some(ConnectError::Refused(_))), "{older:?}");
+            });
+        }
+
+        #[test]
+        fn simultaneous_window_bursts_drain_tls_records_in_order() {
+            use crate::remote::stream::{self, Grant};
+
+            fn exchange(conn: impl Into<rustls::Connection>, tcp: Transport) {
+                let (mut reader, mut writer) = stream::split(conn.into(), tcp).unwrap();
+                let grant = Grant::new(Instant::now() + TIMEOUT, &|| unreachable!());
+                thread::scope(|scope| {
+                    scope.spawn(|| {
+                        for n in [1, 16364, 17, 1 << 20, 7, 61436, 3 << 20] {
+                            let bytes = vec![n as u8; n];
+                            writer.send(&bytes, &grant).unwrap();
+                        }
+                    });
+                    let mut buf = Vec::new();
+                    for n in [1usize, 16364, 17, 1 << 20, 7, 61436, 3 << 20] {
+                        reader.receive(&mut buf, 3 << 20).unwrap();
+                        assert_eq!(buf.len(), n);
+                        assert!(buf.iter().all(|b| *b == n as u8));
+                    }
+                });
+            }
+            let (config, pin) = service();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    let (tcp, _) = listener.accept().unwrap();
+                    let stream = accept(tcp, config).unwrap();
+                    exchange(stream.conn, stream.sock);
+                });
+                let stream = connect_for(TcpStream::connect(addr).unwrap(), &pin, VIEW).unwrap();
+                exchange(stream.conn, stream.sock);
+            });
         }
     }
 }

@@ -10,7 +10,7 @@ use rustls::ServerConfig;
 use socket2::SockRef;
 
 use super::tailscale::{AUTH_WINDOW, Identity, Network, tailnet};
-use super::{PORT, protocol, tls, unavailable, validate_fingerprint};
+use super::{PORT, protocol, tls, unavailable, validate_fingerprint, view};
 use crate::command::Op;
 use crate::host::Server;
 use crate::local;
@@ -37,6 +37,7 @@ impl Policy {
 }
 
 struct Binding {
+    instance: [u8; 16],
     host: Identity,
     endpoint: SocketAddr,
     home: PathBuf,
@@ -105,8 +106,6 @@ impl Client {
     fn handle(&self, binding: &Binding, server: &Server) -> Result<()> {
         let peer = binding.authorize(&self.tcp, Instant::now() + AUTH_WINDOW)?;
         let mut stream = tls::server::accept(self.tcp.try_clone()?, Arc::clone(&binding.tls))?;
-        let mut frame = Vec::new();
-        wire::receive(&mut stream, &mut frame, wire::REQUEST_LIMIT)?;
         let refresh = || {
             let until = Instant::now() + AUTH_WINDOW;
             if binding.authorize(&self.tcp, until)? != peer {
@@ -114,6 +113,18 @@ impl Client {
             }
             Ok(until)
         };
+        if stream.conn.alpn_protocol() == Some(tls::VIEW) {
+            return view::serve(
+                server,
+                stream,
+                binding.instance,
+                &binding.home,
+                &binding.revoked,
+                &refresh,
+            );
+        }
+        let mut frame = Vec::new();
+        wire::receive(&mut stream, &mut frame, wire::REQUEST_LIMIT)?;
         let mut valid_until = refresh()?;
         let (req, input) = protocol::decode(&frame, &binding.home)?;
         let json = req.json;
@@ -200,6 +211,7 @@ impl Client {
 #[derive(Default)]
 pub(crate) struct Connector {
     generation: u64,
+    instance: Option<[u8; 16]>,
     active: Option<Share>,
 }
 
@@ -215,6 +227,7 @@ impl Share {
         policy: Policy,
         endpoint: SocketAddr,
         host: Identity,
+        instance: [u8; 16],
     ) -> Result<Self> {
         let home = local::private::absolute("HOME")
             .filter(|p| p.is_dir())
@@ -223,6 +236,7 @@ impl Share {
             .map_err(|_| unavailable("cannot bind the local Tailscale address on tailscale0"))?;
         let (tls, pin) = tls::server::config()?;
         let binding = Arc::new(Binding {
+            instance,
             host,
             endpoint,
             home,
@@ -376,7 +390,16 @@ impl Server {
             }
             existing
         } else {
-            let share = Share::start(Arc::clone(self), policy, endpoint, host)?;
+            let instance = if let Some(existing) = sharing.instance {
+                existing
+            } else {
+                let mut nonce = [0; 16];
+                aws_lc_rs::rand::fill(&mut nonce)
+                    .map_err(|_| unavailable("could not identify this server instance"))?;
+                sharing.instance = Some(nonce);
+                nonce
+            };
+            let share = Share::start(Arc::clone(self), policy, endpoint, host, instance)?;
             sharing.active.insert(share)
         };
         let details = share.binding.describe(true);
