@@ -5,8 +5,8 @@ The engine parses the sequences and keeps state. For anything outside the grid
 (notifications, progress, pointer shapes, clipboard), the embedder receives an `Event`
 or queries `Terminal`. The same information is available through `termy.h`.
 
-Status: **yes** supported, **partial** (see notes), **planned** (being built), **no** with the
-reason. Spec links point at the document the behavior follows.
+Status: **yes** supported, **partial** (see notes), **no** with the reason. Spec links point
+at the document the behavior follows.
 
 [xterm-esc]: https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Controls-beginning-with-ESC
 [xterm-csi]: https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Functions-using-CSI-_-ordered-by-the-final-character_s_
