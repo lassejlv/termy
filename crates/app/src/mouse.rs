@@ -70,9 +70,6 @@ impl Term {
 
     /// The OSC 8 link of viewport cell `(col, row)`.
     fn link_at(&mut self, (col, row): (u16, u16)) -> Option<Hyperlink> {
-        if self.remote.is_some() {
-            return None;
-        }
         self.pane_mut()
             .backend
             .with_terminal(|t| {
@@ -226,7 +223,6 @@ pub fn on_drag(s: &mut Term, d: &mut Drag, tx: &mut Tx) {
                         s.select_start(at, mode);
                     }
                 }
-                MouseButton::Middle if s.remote.is_some() => s.remote_paste(Some(id), tx),
                 MouseButton::Middle => tx.read_primary_selection(move |s: &mut Term, text, tx| {
                     if let Some(text) = text
                         && s.tab().visible().any(|pane| pane.id == id)

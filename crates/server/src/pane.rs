@@ -151,35 +151,22 @@ impl Pane {
 /// backlog with another checkpoint instead of keeping an unbounded log or losing bytes.
 #[derive(Default)]
 pub struct Changes {
-    watch: Watch,
+    watching: bool,
     burst: bool,
     bytes: Vec<u8>,
 }
 
-#[derive(Default, PartialEq, Eq)]
-enum Watch {
-    #[default]
-    Refresh,
-    Record,
-    Projected,
-}
-
 impl Changes {
     fn room(&mut self, bytes: usize) -> bool {
-        if self.watch == Watch::Projected {
-            self.watch = Watch::Refresh;
-        } else if self.watch == Watch::Record && self.bytes.len() + bytes > self.bytes.capacity() {
-            self.watch = Watch::Refresh;
+        if self.watching && self.bytes.len() + bytes > self.bytes.capacity() {
+            self.watching = false;
             self.burst = true;
         }
-        self.watch == Watch::Record
+        self.watching
     }
 
     fn record(&mut self, update: Update<'_>) {
-        if self.watch != Watch::Record {
-            if !matches!(update, Update::Compact) {
-                self.watch = Watch::Refresh;
-            }
+        if !self.watching {
             return;
         }
         match update {
@@ -194,13 +181,8 @@ impl Changes {
             }
             Update::Flush if self.room(8) => self.bytes.extend([0; 8]),
             Update::Compact if self.room(4) => wire::number(&mut self.bytes, wire::COMPACT),
-            _ => self.watch = Watch::Refresh,
+            _ => self.watching = false,
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    pub fn projected(&mut self) {
-        self.watch = Watch::Projected;
     }
 
     pub fn stop(&mut self) {
@@ -208,7 +190,7 @@ impl Changes {
     }
 
     pub fn pending(&self) -> bool {
-        self.watch == Watch::Refresh || !self.bytes.is_empty()
+        !self.watching || !self.bytes.is_empty()
     }
 
     pub fn take(&mut self, t: &Terminal, out: &mut Vec<u8>) -> bool {
@@ -217,11 +199,11 @@ impl Changes {
         } else {
             128 * 1024 + 16
         };
-        if self.watch != Watch::Record {
+        if !self.watching {
             self.bytes.clear();
             self.bytes.reserve_exact(capacity);
             *out = t.encode_snapshot();
-            self.watch = Watch::Record;
+            self.watching = true;
             return true;
         }
         out.clear();

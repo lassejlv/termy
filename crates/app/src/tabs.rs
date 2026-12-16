@@ -140,9 +140,6 @@ impl Term {
     /// Opens a tab after the current one running `command` (the shell when empty) in the
     /// current pane's working directory.
     pub fn open_tab(&mut self, command: Vec<String>) {
-        if self.input_paused() || self.remote.is_some() && !command.is_empty() {
-            return;
-        }
         self.end_rename(true);
         if self.client.is_some() {
             self.tab_input(crate::tab_input::Input::Open(termy_server::Launch {

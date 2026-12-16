@@ -15,7 +15,6 @@ use crate::output::{Failure, Result};
 use crate::pane::Pane;
 
 const MAX_PANES: usize = 256;
-pub(crate) const MAX_REMOTE_PANES: usize = 16;
 const MAX_PER_TAB: usize = 64;
 const IDLE_GRACE: Duration = Duration::from_secs(10);
 
@@ -37,7 +36,6 @@ impl Tab {
 
 pub struct Viewer {
     pub id: u32,
-    pub remote_owner: Option<[u8; 16]>,
     pub focused: bool,
     pub notify: SyncSender<()>,
     pub dirty: bool,
@@ -47,10 +45,6 @@ pub struct Viewer {
 }
 
 impl Viewer {
-    pub fn remote(&self) -> bool {
-        self.remote_owner.is_some()
-    }
-
     pub fn wake(&self) {
         let _ = self.notify.try_send(());
     }
@@ -66,10 +60,6 @@ pub struct Session {
 }
 
 impl Session {
-    fn pinned(&self) -> bool {
-        self.viewer.as_ref().is_some_and(Viewer::remote)
-    }
-
     pub fn changed(&mut self) {
         if let Some(viewer) = &mut self.viewer {
             viewer.dirty = true;
@@ -288,11 +278,6 @@ impl World {
         } else {
             let at = base.ok_or_else(|| Failure::missing("no current session"))?;
             let s = &self.sessions[at.session];
-            if s.pinned()
-                && self.panes.values().filter(|p| p.session == s.id).count() >= MAX_REMOTE_PANES
-            {
-                return Err(Failure::new("limit", "remote window pane limit reached"));
-            }
             let t = &s.tabs[at.tab];
             if kind == Kind::Pane && t.panes().len() >= MAX_PER_TAB {
                 return Err(Failure::new("limit", "tab pane limit reached"));
@@ -455,8 +440,6 @@ impl World {
             .filter(attached)
             .or_else(|| self.session_index(self.active).filter(attached))
             && from != to.session
-            && !self.sessions[from].pinned()
-            && !self.sessions[to.session].pinned()
         {
             let original = self.detach(from);
             let other = self.detach(to.session);
@@ -552,7 +535,6 @@ impl World {
             self.panes.retain(|_, p| p.session != removed.id);
             let next = self.sessions.iter().rposition(|s| s.viewer.is_none());
             if kind == Kind::Session
-                && !removed.pinned()
                 && let Some(viewer) = removed.viewer
                 && let Some(index) = next
             {
@@ -615,47 +597,6 @@ mod tests {
         world.connected();
         world.disconnected(Instant::now());
         assert_eq!(world.idle_deadline, None);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn pinned_windows_neither_swap_with_local_viewers_nor_follow_a_closed_session() {
-        let (wake, _signals) = mpsc::channel();
-        let mut world = World::new(wake, Mode::Persistent, Config::default());
-        let mut create = || {
-            world
-                .create(
-                    Kind::Session,
-                    None,
-                    Open {
-                        command: vec!["/bin/cat".into()],
-                        ..Open::default()
-                    },
-                )
-                .unwrap()
-        };
-        let local = create();
-        let pinned = create();
-        let detached = create();
-        for (at, id, remote) in [(local, 51, false), (pinned, 52, true)] {
-            world.sessions[at.session].viewer = Some(Viewer {
-                id,
-                remote_owner: remote.then_some([1; 16]),
-                focused: false,
-                notify: mpsc::sync_channel(1).0,
-                dirty: true,
-                typing: Vec::new(),
-                controls: None,
-                error: None,
-            });
-        }
-        world.select(pinned, Some(local.session));
-        world.select(detached, Some(pinned.session));
-        assert_eq!(world.viewing(51), Some(local.session));
-        assert_eq!(world.viewing(52), Some(pinned.session));
-        world.close(Kind::Session, pinned);
-        assert_eq!(world.viewing(52), None);
-        assert_eq!(world.viewing(51), Some(local.session));
     }
 
     #[cfg(unix)]

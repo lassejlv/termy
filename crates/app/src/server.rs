@@ -34,7 +34,7 @@ impl Term {
         match Client::attach(launch, move || waker()) {
             Ok(client) => {
                 self.client = Some(client);
-                self.tab_input.waiting = self.remote.is_none();
+                self.tab_input.waiting = true;
             }
             Err(err) => self.server_error(&err.to_string()),
         }
@@ -49,10 +49,6 @@ impl Term {
     fn server_error(&mut self, message: &str) {
         self.tab_input = Default::default();
         eprintln!("termy: {message}");
-        if self.remote.is_some() {
-            self.pause_remote(message.into());
-            return;
-        }
         let msg = format!("\x1b[31mtermy: {}\x1b[0m\r\n", message.escape_debug());
         self.show(msg.as_bytes());
     }
@@ -67,36 +63,19 @@ impl Term {
         for event in events {
             match event {
                 DisplayEvent::Layout(view) => {
-                    if let Some(remote) = &mut self.remote {
-                        remote.session = Some(view.session);
-                        if remote.paused.take().is_some() {
-                            self.tab_input = Default::default();
-                            self.client
-                                .as_ref()
-                                .expect("connected")
-                                .set_focused(self.focused);
-                        }
-                    } else if matches!(self.pane().backend, Backend::Pending(_)) {
+                    if matches!(self.pane().backend, Backend::Pending(_)) {
                         target = Some(view.tabs[view.active].focus);
                     }
                     target = view.tab_target.or(target);
                     self.install(view, tx);
                 }
-                DisplayEvent::Type(id, text) => {
-                    if self.remote.is_none() {
-                        self.extras.type_later(id, text);
-                    }
-                }
+                DisplayEvent::Type(id, text) => self.extras.type_later(id, text),
                 DisplayEvent::Closed => {
                     self.closed = true;
                     tx.close_window();
                 }
                 DisplayEvent::Disconnected(e) => {
-                    if self.remote.is_some() {
-                        target = None;
-                        self.server_error(&e);
-                        self.update_title(tx);
-                    } else if matches!(self.pane().backend, Backend::Pending(_)) {
+                    if matches!(self.pane().backend, Backend::Pending(_)) {
                         self.server_error(&e);
                     } else {
                         eprintln!("termy: lost server connection: {e}");
@@ -140,16 +119,7 @@ impl Term {
         };
         let active = &view.tabs[view.active];
         let moved = self.tab().focus != active.focus;
-        let replacement = !moved
-            && self.remote.is_some()
-            && matches!(
-                &self.pane().backend,
-                Backend::Remote(old) if !old.same_terminal(&view.panes[&active.focus])
-            );
         if moved {
-            if !self.tab_input.waiting {
-                self.cancel_remote_paste();
-            }
             if view.panes.contains_key(&self.tab().focus) {
                 self.report_focus(false);
             }
@@ -217,12 +187,10 @@ impl Term {
             });
         }
         self.active = view.active;
-        if let Some(bytes) = pending
-            && self.remote.is_none()
-        {
+        if let Some(bytes) = pending {
             self.pane_mut().backend.write(&bytes);
         }
-        if moved || replacement {
+        if moved {
             self.report_focus(true);
         }
         self.lay_out();
@@ -234,11 +202,6 @@ impl Term {
         let mut pane = Pane::new(id, remote.cwd(), &self.metrics);
         remote.with_terminal(|t| {
             pane.size = (t.cols(), t.rows());
-            if self.remote.is_some() {
-                pane.title = t.title().to_owned();
-                t.set_word_separators(&self.config.selection.word_separators);
-                return;
-            }
             pane.badge = t.badge().to_owned();
             pane.pointer_shape = t.pointer_shape();
             pane.tab_color = t.tab_color();

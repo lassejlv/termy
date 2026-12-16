@@ -30,7 +30,7 @@ impl Home {
     }
 
     fn command(&self) -> Command {
-        self.isolated(env!("CARGO_BIN_EXE_termy-headless"))
+        self.isolated(env!("CARGO_BIN_EXE_termy"))
     }
 
     fn isolated(&self, program: &str) -> Command {
@@ -75,8 +75,7 @@ fn only_valid_local_work_starts_a_missing_host() {
         home.run(args, 0);
     }
     for args in [
-        &["-e", "sh"][..],
-        &["ctl", "ls", "--wait"],
+        &["ctl", "ls", "--wait"][..],
         &["ctl", "session", "new", "--cwd", "/no/such/directory"],
         &["ctl", "run"],
         &["server", "start", "--bad"],
@@ -116,12 +115,7 @@ fn status_counts_other_connections_and_detached_sessions_without_promoting_the_h
     other.write_all(&hello).unwrap();
     home.ok(&["ctl", "new", "--", "/bin/cat"]);
     let busy = status();
-    for field in [
-        r#""sessions":1"#,
-        r#""detached":1"#,
-        r#""clients":1"#,
-        r#""sharing":"local""#,
-    ] {
+    for field in [r#""sessions":1"#, r#""detached":1"#, r#""clients":1"#] {
         assert!(busy.contains(field), "{busy}");
     }
     drop(other);
@@ -129,10 +123,7 @@ fn status_counts_other_connections_and_detached_sessions_without_promoting_the_h
     assert_eq!(status(), cold);
     home.ok(&["server", "start"]);
     let text = home.ok(&["server", "status"]);
-    assert!(
-        text.contains("kept") && text.contains("local only"),
-        "{text}"
-    );
+    assert!(text.contains("kept"), "{text}");
 }
 
 #[test]
@@ -395,7 +386,7 @@ fn a_low_file_size_limit_cannot_kill_the_session_host() {
             "-c",
             "ulimit -f 1; exec \"$@\"",
             "sh",
-            env!("CARGO_BIN_EXE_termy-headless"),
+            env!("CARGO_BIN_EXE_termy"),
             "server",
             "start",
             "--json",

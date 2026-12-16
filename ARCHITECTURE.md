@@ -18,7 +18,7 @@ Termy is a headless terminal engine with two front ends: a C ABI (`termy-ffi`) a
 - Throughput: plain ASCII output parses and lands on the grid at ≥ 1 GB/s; mixed real-world output (SGR-heavy, UTF-8) ≥ 300 MB/s. Benchmarks in `crates/engine/benches`.
 - Memory: a cell is **8 bytes**. A 200×50 screen with 10 000 lines of scrollback stays under ~20 MB while output streams, and old scrollback is packed to a byte or two a character once it goes quiet (see grid). Scrollback limit is configurable.
 - CPU: no work without input. Damage tracking per row so renderers redraw only what changed.
-- Zero external dependencies in `termy-engine` and `termy-ffi`. The server's Mac/Linux network dependencies are confined to the [opt-in connector](#personal-tailscale-connector).
+- Zero external dependencies in `termy-engine`, `termy-ffi` and `termy-server`.
 
 ## `termy-engine` modules
 
@@ -595,7 +595,7 @@ Sizes (release, x86_64 Linux): `libtermy.so` 913 KB (717 KB stripped, 62 exporte
 
 ## `termy-server`
 
-The desktop and the Rune-free `termy-headless` binary (installed as `termy` on Linux) use `termy_server::dispatch` for `termy ctl`, `termy server`, `termy remote` and the private host invocation. This runs before any desktop initialization. Local commands and the desktop start a missing host by detaching their own executable and speak the same local protocol. A window's `Client::attach` opens a long-lived, bidirectional stream. Neither needs a network listener. See [the command and lifetime contract](docs/CONTROL.md).
+The application ships as one executable. `termy_server::dispatch` handles `termy ctl`, `termy server` and the private host invocation before initializing Rune, notification services or the GPU. A missing host is started by detaching the same executable. A CLI invocation is one request and one response; a window's `Client::attach` opens a long-lived, bidirectional stream. Neither needs a network listener. See [the command and lifetime contract](docs/CONTROL.md).
 
 | Module | Owns |
 | --- | --- |
@@ -603,8 +603,6 @@ The desktop and the Rune-free `termy-headless` binary (installed as `termy` on L
 | `cli`, `command`, `input`, `output` | CLI dispatch, shared client/host grammar, terminal-aware key encoding, cell/scrollback capture, plain or JSON results |
 | `host`, `model`, `layout` | Listener, requests, output and child-exit wakes, sessions, tabs, split geometry and viewer assignment |
 | `logs` | Private host lifecycle events, bounded to 1 MiB. Follow uses filesystem notifications, not an IPC client. |
-| `remote` | Tailscale device verification and discovery, pinned TLS, profiles, CLI protocol and the opt-in Linux listener |
-| `remote::view`, `remote::stream` | Window ownership and resume, ordered display frames, duplex TLS and activity-based reauthorization |
 | `pane` | One authoritative engine `Session` and its pending changes per pane |
 | `desktop`, `frame`, `effects` | Attachment, ordered display updates, host events and input sent by stable ID |
 | `tabs` | Window-scoped tab requests, close checks and forwarding `--new-tab` to the front window |
@@ -615,44 +613,13 @@ The desktop and the Rune-free `termy-headless` binary (installed as `termy` on L
 
 **Unix discovery.** Without a `TERMY_RUNTIME_DIR` override, a lock on the private state directory serializes launches across runtime environments. After binding, the host atomically publishes a separately locked `server.endpoint` there (host PID, socket device and inode, then the directory bytes). Clients use a live registration, refusing a changed socket. Without one, they try the usual runtime then private, locked previous endpoints (`/run/user/<uid>/termy` on Linux and `/tmp/termy-<uid>`). No new host binds at the old `/tmp` fallback. A directory-specific lock still protects the socket, including for older and isolated clients. An override disables discovery. Older hosts close the connection on the new status and guarded stop frames. Only status can fall back to the older basic query.
 
-**Ownership.** A server-issued ID names a session, tab or pane for the life of the host; positions are not handles. The registry mutex orders layout changes, ID resolution and child exits. A tab owns a binary split tree and the ID of its focused leaf. Only one window can size a session at a time. Switching between two local windows' sessions swaps their subscriptions; network windows stay pinned. Closing a window drops the subscription, not the PTYs. The host reaps normal exits, retains completed `run` panes for inspection and waits for PTY cleanup on shutdown. No state is restored after the host exits.
+**Ownership.** A server-issued ID names a session, tab or pane for the life of the host; positions are not handles. The registry mutex orders layout changes, ID resolution and child exits. A tab owns a binary split tree and the ID of its focused leaf. Only one window can size a session at a time. Switching to another window's session swaps their subscriptions. Closing a window drops the subscription, not the PTYs. The host reaps normal exits, retains completed `run` panes for inspection and waits for PTY cleanup on shutdown. No state is restored after the host exits.
 
-**Local delivery.** `Session::spawn_observed` records output, grid changes, synchronized flushes and checkpoint boundaries under the same terminal lock as `Session::with_terminal`. Unlike the pre-parse output tap this is ordered with checkpoints. The callback appends to a preallocated per-pane buffer; no socket IO runs under the registry or terminal locks. A display writer sends the split tree and the first opaque engine checkpoint for each new pane as one frame. Subsequent frames carry deltas, including history-limit changes. On buffer overflow (128 KiB initially, 4 MiB for bursts), a deferred image commit, a file transfer or program exit, the next frame replaces that pane's backlog with a fresh checkpoint. A detached pane buffers no display stream. When checkpoint versions differ the reader must decode an engine-generated sample before the host attaches a viewer or creates a PTY.
+**Delivery.** `Session::spawn_observed` records output, grid changes, synchronized flushes and checkpoint boundaries under the same terminal lock as `Session::with_terminal`. Unlike the pre-parse output tap this is ordered with checkpoints. The callback appends to a preallocated per-pane buffer; no socket IO runs under the registry or terminal locks. A display writer sends the split tree and the first opaque engine checkpoint for each new pane as one frame. Subsequent frames carry deltas, including history-limit changes. On buffer overflow (128 KiB initially, 4 MiB for bursts), a deferred image commit, a file transfer or program exit, the next frame replaces that pane's backlog with a fresh checkpoint. A detached pane buffers no display stream. When checkpoint versions differ the reader must decode an engine-generated sample before the host attaches a viewer or creates a PTY.
 
 **Mirrors.** A reader thread feeds the same engine on the desktop, outside Rune's event loop. When the host finishes packing quiet scrollback the reader packs the mirror in batches; it needs no timer of its own. Selection, search and scrolling are local. The server alone emits program replies, handles image files and supplies the window's host events. A mirror suppresses duplicate events and discards automatic replies; only explicit user input and answers from the desktop go back. Detached clipboard requests are refused, not replayed on reconnect. The window's bounded writer queues input and coalesces grid sizes. The host bounds pending input with `Session::try_write`. Output wakes are coalesced; CLI waits sleep on changes and release their target on timeout, exit, close or disconnect.
 
 **Trust.** IPC grants the same access as the shell. Unix uses a mode-0700 user-owned directory, a mode-0600 socket and a file lock for stale-socket recovery. Windows uses a named pipe scoped to the current user SID, owner verification, a protected per-user DACL, first-instance creation and rejection of remote clients. A protocol mismatch never starts a replacement host.
-
-### Personal Tailscale connector
-
-Only an explicit local `server start --tailscale` request starts the connector. It lives in the Linux host that owns the PTYs. It counts as one connected client, so sharing keeps even an empty automatic host alive. Unshare interrupts the listener and accepted sockets, cancels pending waits and releases that client under the same registry lock as command execution. It does not close panes or undo a command already accepted. An old host rejects the new private request rather than being restarted or shadowed.
-
-The single listener binds the daemon's own Tailscale IP and `SO_BINDTODEVICE=tailscale0` before `listen`. The client selects a numeric address from the local daemon's network map, binds its own Tailscale IP and on Linux also pins the interface. Neither side resolves user input via system DNS. The installed Tailscale CLI runs at a fixed path with a clean environment, bounded output and a timeout. Status supplies the map; `whois --json IP:port` must agree about the accepted socket's actual peer, exact assigned address, stable device ID, user and tags. The server also checks its own identity. Admission requires the same non-tagged owner, or a local opt-in to exactly one device instead. Network grants still apply. This is permission to use the host Unix account, not isolation between users of the allowed client device.
-
-The client also requires TLS 1.3 with a pinned Ed25519 raw public key (RFC 7250). It checks the SHA-256 digest of the DER SubjectPublicKeyInfo against the independently acquired host fingerprint, and verifies the TLS handshake signature. Enrollment saves the node and key fingerprints only after an authenticated status exchange. Each subsequent call checks both; there's no retry against another target. No HTTP, SSH, Tailscale login material, command-line secrets or network listener for ordinary local use.
-
-`termy-ctl/1` is a separate ALPN protocol. One encrypted frame selects an allowlisted method by stable opcode and supplies only its parameters and optional explicit stdin. The host validates it into `command::Request` using the existing grammar, its own home directory and no caller ID or search path. It calls `Server::execute` directly, never the trusted IPC dispatcher. No lifecycle, attach, startup, checkpoint or arbitrary frame forwarding. Replies carry failure and exit status separately from rendered text or JSON. Eight concurrent connections, 2 MiB request, 1 MiB input, 32 MiB reply and bounded handshake and frame IO. Identity checks run on admission, before handling requests and before replies. The registry rejects work queued past a two-second authorization window. Pending waits monitor the connection and must reauthorize before each window expires. The idle listener blocks without a timer.
-
-**Why dependencies here:** `rustls` with AWS-LC handles TLS, the handshake proof and hybrid key exchange. `aws-lc-rs` also supplies key generation and SHA-256. `socket2` binds the interface before listening without adding unsafe socket code. `serde` and `serde_json` decode the daemon's evolving JSON into typed fields and validate private profiles. `time` parses the daemon's RFC 3339 key expiries including offsets and fractional seconds. Hand-rolling these security checks would make the network trust boundary harder to audit. No new dependency in the engine, FFI or Windows server; no async runtime, helper service or embedded Tailscale client.
-
-### Remote desktop
-
-`termy-view/1` is a separate TLS ALPN on the same opt-in listener. Its first message requests a new host shell in the host's home, one exact session or a resume. The registry rejects missing or occupied sessions before assigning a viewer. Six of the eight connections can hold windows, leaving capacity for `ctl`. A fresh random host instance survives unshare/reshare but not a restart. The accepted reply binds that instance, the session ID and a random per-window nonce. A resume can wait for its own previous connection to detach; it cannot displace any viewer. No ID is resolved against another instance.
-
-The session's reader handles only pane input (1 MiB), viewport and grid sizes, focus, clears and tab operations. It never dispatches a local launch, config, font, clipboard or lifecycle message. Each endpoint rechecks the socket's Tailscale identities on active traffic using a maximum two-second grant. The desktop also checks its frozen profile. An idle stream sleeps in a socket read, with TCP keepalive for dead peers. The TLS state lock covers record processing, not blocking reads or writes. Frames have a ten-second IO budget once started, including a bounded wait for the first display and each promised continuation.
-
-The host projects the active screen of each pane, not raw output or engine checkpoints. `engine::terminal::display` (`TD01`) validates the geometry, rows, style and grapheme tables, input modes, title, palette and resolved image placements. A full base is followed by ordered changed spans and new history, refreshing the base after reflow, screen switches or exhausted dictionaries. One pane gets at most 524,288 cells including up to 10,000 recent history rows, 512 placements of 128 committed bitmaps within 8 MiB of RGBA, and 16 MiB on the wire. It carries no command parser, file transfers, image paths, animation streams, hyperlinks, clipboard operations or notification requests.
-
-The window validates session, sequence, split tree, unique IDs and pane membership before publishing. At most 16 panes; 32 MiB per frame. Multiple new panes start with a layout followed by one bounded, ordered base per new pane. None is published until the set is complete. Live batches validate all payloads before mutating any mirror. Excess dirty panes retain their damage and lead the next batch. The receiver packs old history off the UI thread. A gap or a lost base reconnects to get fresh state; malformed state stops the viewer. Disconnect invalidates the input generation and drops queued data. Retry starts at 250 ms and doubles up to eight seconds. Only an accepted session can resume: the client never repeats a creation request, input or command.
-
-On Linux, exercise the real listener, PTYs, TLS and desktop against the isolated daemon fixture (user, network, PID and mount namespaces, iproute2, util-linux, Python 3 and `/usr/bin/tailscale`):
-
-```sh
-cargo build --locked -p termy-server --bin termy-headless
-cargo test --locked -p termy-server --test remote -- --ignored
-cargo test --locked -p termy-server --test viewer -- --ignored
-TERMY_TEST_HOST="$PWD/target/debug/termy-headless" cargo test --locked -p termy --bin termy remote_window::rune_viewer -- --ignored
-```
 
 ## `termy` app
 
@@ -662,7 +629,6 @@ Rune desktop app: windows of one terminal surface each. Core `rune` with hand-bu
 | --- | --- |
 | `app` | `Term` (the window's state: config, metrics, tabs), `AppSpec`/`App` wiring with the titlebar, `poll` (wake → the panes on screen), mode 2026 hold, cursor and text blink, events from every pane, focus, IME, paste, copy, the close request |
 | `server` | the window’s host connection, installing a layout by pane ID, startup input and disconnects |
-| `remote` | `connect` parsing, remote alias, session and connection state, pausing input |
 | `tabs`, `tab_input` | Tab gestures, ordered keyboard input, focused and visible panes, local geometry and confirmations; local layout editing only for scenes and tests |
 | `pane` | `Pane`: one terminal (backend, screen, size, rectangle, its own cell metrics and font zoom, modes, hover, cwd, title, search, pointer, images); refresh, regrid (with the size in pixels the program is told, which image programs need), the running foreground program |
 | `termy_server::layout` | the shared split tree: pane and divider rectangles, directional neighbours and split ratios |
@@ -703,8 +669,6 @@ Rune desktop app: windows of one terminal surface each. Core `rune` with hand-bu
 | `scenes` | canned byte streams for headless renders |
 
 **Windows, tabs and panes.** The host chooses the tab, split tree and keyboard focus. Each visible leaf gets its own `rune::grid`; only the current tab builds rows. `Term::lay_out` fits the leaves to the space below the window controls and sends each pane's actual grid and pixel sizes to its PTY. The host estimates sizes in cells when detached. Non-current tabs keep running with the configured `inactive_tab_lines` budget on the host and mirror. Pointer events go to the pane under the pointer (`Term::on_pane`) without changing keyboard focus. Tab controls operate on the attached session; switching sessions and managing splits remain CLI-only.
-
-**Remote windows.** `termy connect NAME [--session sID]` on Mac or Linux resolves one pinned profile before starting Rune. It neither joins the local single instance nor registers launch, drop or link handlers that could route local data to the host. New Window uses the same profile, not the local host. A separate status line identifies the alias and session even when the tab strip hides. The host owns terminal replies and the pixel geometry of projected images. The client selects, searches and copies locally. Only deliberate paste reads are queued for terminal input, at gesture time, in order with tab acknowledgements, keyboard and IME input. Blur, expiry, stale targets and disconnect discard pending paste. The app does not act on program requests from a remote display.
 
 **Tab changes.** The window renders the host's tab order and selection. It requests changes by session and tab ID, retaining local presentation state by ID. The high bit of the attach options opts into tab replies; only those viewers receive extended frames. A reply identifies the resulting focused pane or rejects the change. Input waiting for the reply is encoded with that pane's terminal modes, never the previous tab's. Older hosts still accept open requests and their existing control commands, without replacing the host or its PTYs.
 
@@ -750,18 +714,17 @@ Rune desktop app: windows of one terminal surface each. Core `rune` with hand-bu
 
 ## Packaging
 
-Platform scripts build release artifacts from a checkout; [docs/RELEASING.md](docs/RELEASING.md) has the exact commands. Packages use the `dist` profile (`Cargo.toml`: `release` plus fat LTO, one codegen unit, `strip = true`); `release` keeps thin LTO and 16 codegen units because it builds in half the time.
+One script per platform builds every release artifact from a checkout; [docs/RELEASING.md](docs/RELEASING.md) has the exact commands. Packages use the `dist` profile (`Cargo.toml`: `release` plus fat LTO, one codegen unit, `strip = true`); `release` keeps thin LTO and 16 codegen units because it builds in half the time.
 
 | Script | Artifacts | Tested |
 | --- | --- | --- |
 | `scripts/package-linux.sh` | `termy-V-linux-ARCH.tar.gz` (prefix tree + `install.sh`), `termy_V_ARCH.deb` (`dpkg-deb`), `Termy-V-ARCH.AppImage` (`appimagetool`) | on capy-box: each installed in a scratch prefix and launched under Xvfb |
-| `scripts/package-server-linux.sh` | `termy-server-V-linux-ARCH.tgz` (static musl `bin/termy`, account installer, docs and licenses) and SHA-256 | ELF machine, no interpreter or shared objects |
 | `scripts/package-macos.sh` | universal `Termy.app` (`lipo`), hardened runtime + `packaging/macos/termy.entitlements`, notarized and stapled DMG and ZIP; `--no-sign` is an ad-hoc dry run | no (no Mac here) |
 | `scripts/package-windows.ps1` | zip; setup.exe from `packaging/windows/termy.iss` when Inno Setup is installed | no |
 
 `packaging/` holds what the packages add to the binary: hicolor icons cut from the old Termy icon, `termy.icns` and `termy.ico`, `Info.plist` (bundle id `com.lassevestergaard.termy`, macOS 13+, the `termy` URL scheme, folder and executable document types), and `terminfo/termy.terminfo`. The desktop entry lives with the app (`crates/app/assets/linux/`).
 
-The Linux desktop binary links only libc (glibc 2.35+), libm and libgcc_s; Vulkan or EGL, X11 or Wayland, xkbcommon and fontconfig are opened with `dlopen`. `package-linux.sh` fails when a new `DT_NEEDED` appears, so the .deb's `Depends` (libc6, libgcc-s1, libfontconfig1, libxkbcommon0, a Vulkan loader or EGL, Wayland or X11) can't drift.
+The Linux binary links only libc (glibc 2.35+), libm and libgcc_s; Vulkan or EGL, X11 or Wayland, xkbcommon and fontconfig are opened with `dlopen`. `package-linux.sh` fails when a new `DT_NEEDED` appears, so the .deb's `Depends` (libc6, libgcc-s1, libfontconfig1, libxkbcommon0, a Vulkan loader or EGL, Wayland or X11) can't drift.
 
 **Terminfo.** `termy` (alias `xterm-termy`) is xterm-256color plus what Termy implements beyond it: `Tc`/`setrgbf`/`setrgbb`, `Smulx` and `Setulc` (styled, colored underlines), `Ss`/`Se`, `Sync` (2026), `BE`/`BD`/`PS`/`PE`, `fe`/`fd`, `Ms` (OSC 52) and the title. It ships with every package but stays opt-in (`[shell] term = "termy"`): `TERM` defaults to `xterm-256color` as the old Termy's did, because hosts reached over ssh rarely have the entry and their programs would fall back to a dumb terminal.
 

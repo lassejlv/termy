@@ -42,7 +42,7 @@ while [ $# -gt 0 ]; do
 done
 
 [ "$(uname -s)" = Darwin ] || die "this script runs on macOS"
-for cmd in cargo python3 lipo codesign hdiutil ditto shasum tic plutil; do
+for cmd in cargo lipo codesign hdiutil ditto shasum tic plutil; do
   command -v "$cmd" >/dev/null || die "$cmd is required"
 done
 if [ "$sign" -eq 1 ]; then
@@ -106,9 +106,6 @@ tic -x -o "$contents/Resources/terminfo" "$root/packaging/terminfo/termy.terminf
 cp "$root/LICENSE" "$contents/Resources/LICENSE"
 cp "$root/crates/app/assets/SymbolsNerdFontMono-LICENSE.txt" "$contents/Resources/"
 cp "$root/crates/engine/src/config/themes/collection-LICENSE" "$contents/Resources/themes-LICENSE"
-cargo metadata --locked --manifest-path "$root/Cargo.toml" --format-version 1 \
-  --filter-platform aarch64-apple-darwin --filter-platform x86_64-apple-darwin |
-  python3 "$root/scripts/server-licenses.py" > "$contents/Resources/server-LICENSES"
 xattr -cr "$app"
 
 if [ "$sign" -eq 1 ]; then

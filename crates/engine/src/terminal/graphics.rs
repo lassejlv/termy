@@ -14,17 +14,6 @@ use crate::style::Color;
 /// Cell size assumed until the host calls `set_cell_pixel_size`.
 const DEFAULT_CELL: (u16, u16) = (10, 20);
 
-pub(super) fn size_from_pixels(pixels: (u16, u16)) -> CellSize {
-    let (w, h) = match pixels {
-        (0, _) | (_, 0) => DEFAULT_CELL,
-        size => size,
-    };
-    CellSize {
-        width: w as u32,
-        height: h as u32,
-    }
-}
-
 /// The id a placeholder color encodes: an indexed color's index or an RGB color's 24 bits.
 fn color_id(c: Color) -> u32 {
     match c {
@@ -36,7 +25,14 @@ fn color_id(c: Color) -> u32 {
 
 impl Terminal {
     pub(super) fn cell_size(&self) -> CellSize {
-        size_from_pixels(self.cell_pixels)
+        let (w, h) = match self.cell_pixels {
+            (0, _) | (_, 0) => DEFAULT_CELL,
+            size => size,
+        };
+        CellSize {
+            width: w as u32,
+            height: h as u32,
+        }
     }
 
     pub(super) fn screen_index(&self) -> usize {
@@ -293,22 +289,17 @@ impl Terminal {
     }
 
     /// Placeholder runs on the viewport's rows, when the screen has virtual placements.
-    pub(super) fn placeholder_runs(
-        &self,
-        view: &Viewport,
-        limit: usize,
-    ) -> Vec<(u16, placeholder::Run)> {
+    fn placeholder_runs(&self) -> Vec<(u16, placeholder::Run)> {
         let mut out = Vec::new();
-        if limit == 0 || !self.graphics.wants_placeholders(self.screen_index()) {
+        if !self.graphics.wants_placeholders(self.screen_index()) {
             return out;
         }
         let mut runs = Vec::new();
-        let mut scratch = Vec::new();
-        let start = (view.top as u64 - self.grid.first_line()) as usize;
-        for y in (0..view.rows).rev() {
-            let row = self.grid.line_in(start + y as usize, &mut scratch);
-            let cells = row.cells().iter().map(|cell| {
-                let (first, rest) = match self.grapheme(cell) {
+        for y in 0..self.rows() {
+            let row = self.viewport_row(y);
+            let cells = (0..row.cols()).map(|x| {
+                let cell = row.cell(x);
+                let (first, rest) = match self.grapheme(&cell) {
                     Some(text) => {
                         let mut chars = text.chars();
                         (chars.next(), chars.as_str())
@@ -332,12 +323,8 @@ impl Terminal {
             });
             runs.clear();
             placeholder::runs(cells, &mut runs);
-            out.extend(runs.iter().rev().take(limit - out.len()).map(|&r| (y, r)));
-            if out.len() == limit {
-                break;
-            }
+            out.extend(runs.iter().map(|&r| (y, r)));
         }
-        out.reverse();
         out
     }
 
@@ -352,37 +339,23 @@ impl Terminal {
 
     /// The image placements visible in the viewport, in draw order (lowest z first), into `out`.
     pub fn image_placements(&self, out: &mut Vec<ImagePlacement>) {
-        if let Some(display) = &self.display {
-            display.visible(self, out);
-            return;
-        }
-        let view = self.viewport();
-        let runs = self.placeholder_runs(&view, usize::MAX);
-        self.graphics.visible(&view, &runs, out);
+        let runs = self.placeholder_runs();
+        self.graphics.visible(&self.viewport(), &runs, out);
     }
 
     /// The pixels of an image a placement shows.
     pub fn image(&self, id: ImageId) -> Option<ImageView<'_>> {
-        if let Some(display) = &self.display {
-            return display.image(id);
-        }
         self.graphics.image(id)
     }
 
     /// Images held, every screen counted.
     pub fn image_count(&self) -> usize {
-        if let Some(display) = &self.display {
-            return display.len();
-        }
         self.graphics.image_count()
     }
 
     /// Changes whenever images or placements change (including animation frames); renderers can
     /// skip image work while it stays the same.
     pub fn images_generation(&self) -> u64 {
-        if let Some(display) = &self.display {
-            return display.generation;
-        }
         self.graphics.generation()
     }
 
@@ -390,9 +363,8 @@ impl Terminal {
     /// millisecond clock). Returns the milliseconds until the next frame is due, or `None` when
     /// nothing visible animates: the host only needs to wake (and call this again) then.
     pub fn animate_images(&mut self, now_ms: u64) -> Option<u64> {
-        let view = self.viewport();
-        let runs = self.placeholder_runs(&view, usize::MAX);
-        let shown = self.graphics.shown(&view, &runs);
+        let runs = self.placeholder_runs();
+        let shown = self.graphics.shown(&self.viewport(), &runs);
         let before = self.graphics.generation();
         let next = self
             .graphics

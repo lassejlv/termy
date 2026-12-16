@@ -64,14 +64,6 @@ pub struct Output {
     pub exit: u8,
 }
 
-pub struct Sharing {
-    pub address: String,
-    pub pin: String,
-    pub port: u16,
-    pub policy: &'static str,
-    pub available: bool,
-}
-
 impl Output {
     pub fn new(plain: impl Into<String>, json: String) -> Self {
         Self {
@@ -90,18 +82,13 @@ impl Output {
         } else {
             ("null".into(), "null".into())
         };
-        let viewer = if running && cfg!(target_os = "linux") {
-            r#","view_protocol":"termy-view/1""#
-        } else {
-            ""
-        };
         Self::new(
             if running { "running" } else { "stopped" },
-            format!(r#"{{"running":{running},"pid":{pid},"snapshot_version":{version}{viewer}}}"#),
+            format!(r#"{{"running":{running},"pid":{pid},"snapshot_version":{version}}}"#),
         )
     }
 
-    pub fn server_status(world: Option<&World>, sharing: Option<&Sharing>) -> Self {
+    pub fn server_status(world: Option<&World>) -> Self {
         let sessions = world.map_or(0, |w| w.sessions.len());
         let detached = world.map_or(0, |w| {
             w.sessions.iter().filter(|s| s.viewer.is_none()).count()
@@ -120,36 +107,8 @@ impl Output {
         status.json.pop();
         let _ = write!(
             status.json,
-            r#","mode":{mode},"sessions":{sessions},"detached":{detached},"clients":{clients}"#
+            r#","mode":{mode},"sessions":{sessions},"detached":{detached},"clients":{clients}}}"#
         );
-        if let Some(Sharing {
-            address,
-            pin,
-            port,
-            policy,
-            available,
-        }) = sharing
-        {
-            let _ = write!(status.plain, "\nsharing: Tailscale ({policy}, TCP {port})");
-            if *available {
-                let _ = write!(
-                    status.plain,
-                    "\nVerify on the client: termy remote add build {address} --fingerprint {pin}"
-                );
-            } else {
-                status
-                    .plain
-                    .push_str("\nunavailable; check Tailscale or run termy server unshare");
-            }
-            let _ = write!(
-                status.json,
-                r#","sharing":"tailscale","address":{},"port":{port},"fingerprint":"{pin}","policy":"{policy}","available":{available}}}"#,
-                quote(address)
-            );
-        } else {
-            status.plain.push_str("\nsharing: local only");
-            status.json.push_str(r#","sharing":"local"}"#);
-        }
         status
     }
 

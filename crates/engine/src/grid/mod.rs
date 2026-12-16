@@ -123,27 +123,6 @@ impl Grid {
         self.first_line
     }
 
-    /// Shift a mirror's window forward, keeping the overlapping lines in their slots.
-    pub fn display_window(&mut self, first: u64, history: usize) {
-        let drop = (first - self.first_line).min(self.history_len() as u64) as usize;
-        let cold = drop.min(self.cold.len());
-        self.cold.drain(..cold);
-        self.free.extend(self.lines.drain(..drop - cold));
-        self.first_line = first;
-        while self.history_len() < history {
-            let slot = self.alloc_slot();
-            self.lines.push_back(slot);
-        }
-    }
-
-    /// Replace a whole hot row, including one that just went into history.
-    pub fn display_row(&mut self, index: usize, meta: RowMeta, cells: &[Cell]) {
-        let slot = self.lines[index - self.cold.len()] as usize;
-        let start = slot * self.cols as usize;
-        self.cells[start..start + cells.len()].copy_from_slice(cells);
-        self.meta[slot] = meta;
-    }
-
     /// Line `index` counting from the oldest scrollback line.
     pub fn line(&self, index: usize) -> RowView<'_> {
         match self.cold.get(index) {

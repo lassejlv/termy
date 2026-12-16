@@ -73,9 +73,6 @@ impl Term {
     /// Detects the link at viewport cell `cell` while `held`, else drops it. Returns whether
     /// the underlined link (then the rows are refreshed) or the held state changed.
     pub fn detect_hover(&mut self, cell: Option<(u16, u16)>, held: bool) -> bool {
-        if self.remote.is_some() {
-            return false;
-        }
         let options = DetectOptions {
             urls: self.config.links.detect_urls,
             paths: self.config.links.detect_paths,
@@ -190,9 +187,6 @@ impl Term {
     /// Only open the target the user saw. If output replaced it, refresh the
     /// underline and consume the stale click without opening either target.
     pub fn open_link_at(&mut self, (col, row): (u16, u16), tx: &mut Tx) -> bool {
-        if self.remote.is_some() {
-            return false;
-        }
         let options = DetectOptions {
             urls: self.config.links.detect_urls,
             paths: self.config.links.detect_paths,

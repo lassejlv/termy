@@ -97,7 +97,7 @@ impl Term {
     /// Edits `path` in a new tab with the user's terminal editor; on Windows, which has no
     /// shell to run it, says the file couldn't be opened.
     fn edit_in_tab(&mut self, path: &Path, tx: &mut Tx) {
-        if cfg!(windows) || self.remote.is_some() {
+        if cfg!(windows) {
             return self.alert(&format!("could not open {}", path.display()), tx);
         }
         let var = |name| std::env::var(name).ok();

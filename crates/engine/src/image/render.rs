@@ -107,22 +107,6 @@ impl Graphics {
     /// placeholder runs on the viewport's rows (viewport row, run).
     pub fn visible(&self, view: &Viewport, runs: &[(u16, Run)], out: &mut Vec<ImagePlacement>) {
         out.clear();
-        let mut order = Vec::new();
-        self.visit_visible(view, runs, |rank, serial, p| {
-            order.push((p.z, rank, serial, p))
-        });
-        order.sort_by_key(|&(z, image, serial, _)| (z, image, serial));
-        out.extend(order.into_iter().map(|(.., p)| p));
-    }
-
-    /// Visit layers before sorting so a display projection can limit its
-    /// candidates. Resolve each virtual anchor once, not once per child.
-    pub fn visit_visible(
-        &self,
-        view: &Viewport,
-        runs: &[(u16, Run)],
-        mut visit: impl FnMut(u64, u64, ImagePlacement),
-    ) {
         let screen = view.screen;
         let cell = view.cell;
         let key = |r: &Run| Some((self.store.by_client(screen, r.image_id)?, r.placement));
@@ -150,6 +134,7 @@ impl Graphics {
             }
         }
         let rank = |id: ImageId| self.store.get(id).map_or(0, |i| i.order);
+        let mut order: Vec<(i32, u64, u64, ImagePlacement)> = Vec::new();
         // Like kitty, what decides is the drawn rectangle, not the cells the placement claims.
         let ch = cell.height as f64;
         let visible = |line: i64, dest: [f32; 4]| {
@@ -177,7 +162,7 @@ impl Graphics {
                 src: [p.src.x as f32, p.src.y, p.src.w as f32, p.src.h],
                 z: p.z,
             };
-            visit(rank(p.image), p.serial, placed);
+            order.push((p.z, rank(p.image), p.serial, placed));
         }
         for &(y, run) in runs {
             let Some(virt) = virtual_for(&run) else {
@@ -213,8 +198,10 @@ impl Graphics {
                 src: s.src,
                 z: -1,
             };
-            visit(rank(virt.image), u64::MAX, placed);
+            order.push((-1, rank(virt.image), u64::MAX, placed));
         }
+        order.sort_by_key(|&(z, image, serial, _)| (z, image, serial));
+        out.extend(order.into_iter().map(|(.., p)| p));
     }
 
     /// Images on `screen` with a placement in the viewport, for animation.

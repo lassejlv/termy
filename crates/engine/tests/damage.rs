@@ -175,3 +175,15 @@ fn scroll_history_overflow_invalidates_reuse_for_one_frame() {
     assert_eq!(t.damage().changed_columns(2), Some(0..8));
     assert_eq!(t.damage().changed_columns(3), None);
 }
+
+#[test]
+fn a_wide_character_wrapping_inside_side_margins_redraws_its_spacer() {
+    let mut t = term(10, 3);
+    t.feed(b"\x1b[1;10Hx\x1b[?69h\x1b[3;10s\x1b[1;10H");
+    let mut frame = Frame::new(&t, false);
+    t.clear_damage();
+    t.feed("中".as_bytes());
+    frame.update(&t);
+    let screen: Vec<_> = (0..t.rows()).map(|y| row(&t, y)).collect();
+    assert_eq!(frame.rows, screen);
+}
