@@ -15,6 +15,9 @@ impl Terminal {
     /// The URL or path at cell `at` (absolute line, see [`Terminal::lines`]), if any. Scans the
     /// logical line `at` is on; `None` on a cell with an OSC 8 hyperlink.
     pub fn detect_at(&self, at: Point, options: DetectOptions) -> Option<Detected> {
+        if self.display.is_some() {
+            return None;
+        }
         let index = usize::try_from(at.line.checked_sub(self.grid.first_line())?).ok()?;
         if index >= self.grid.total_lines() {
             return None;
@@ -38,6 +41,9 @@ impl Terminal {
     /// Every URL and path with a cell in the viewport, top to bottom.
     pub fn detect_viewport(&self, options: DetectOptions) -> Vec<Detected> {
         let mut found = Vec::new();
+        if self.display.is_some() {
+            return found;
+        }
         let top = self.viewport_line(0);
         let bottom = top + self.rows() as u64;
         let first = self.grid.history_len() - self.display_offset;

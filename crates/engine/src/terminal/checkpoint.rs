@@ -17,7 +17,7 @@ checkpoint!(Terminal {
     pointer_shapes, prompt, display_offset, double_rows, cluster,
     dcs, graphics, cluster_text, selection, clipboard,
     clipboard_pending, cwd, bidi, content_generation,
-} skip { sgr_cache, cluster_cache, cluster_memo, output, events, damage });
+} skip { sgr_cache, cluster_cache, cluster_memo, output, events, damage, display });
 
 impl Terminal {
     pub(crate) fn valid_checkpoint(&mut self) -> bool {

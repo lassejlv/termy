@@ -23,6 +23,20 @@ checkpoint!(RowMeta {
 });
 
 impl RowMeta {
+    pub fn valid_display(self, cols: u16) -> bool {
+        let width = if self.size.is_double() {
+            (cols / 2).max(1)
+        } else {
+            cols
+        };
+        self.len <= width
+            && self.flags & !(WRAPPED | MARK_BITS) == 0
+            && (self.exit == 0 || self.exit_status().is_some())
+            && (self.marks().contains(ShellMarks::DONE)
+                || self.exit_status().is_none()
+                    && !self.marks().contains(ShellMarks::DONE_AT_START))
+    }
+
     /// Has shell marks, BiDi modes or a line size, which [`RowMut::copy_attrs`] copies.
     pub fn has_attrs(self) -> bool {
         self.flags & MARK_BITS != 0 || self.size != LineSize::Single

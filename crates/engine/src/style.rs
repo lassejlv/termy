@@ -114,6 +114,10 @@ impl Attrs {
     pub const fn bits(self) -> u16 {
         self.0
     }
+
+    pub(crate) fn from_bits(bits: u16) -> Option<Self> {
+        (usize::from(bits >> Self::UNDERLINE_SHIFT) < Underline::ALL.len()).then_some(Self(bits))
+    }
 }
 
 /// Visual style of a cell.

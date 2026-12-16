@@ -14,6 +14,7 @@ mod cursor;
 mod damage;
 mod dcs;
 mod detect;
+mod display;
 mod edit;
 mod esc;
 mod event;
@@ -61,6 +62,7 @@ pub use clipboard::{ClipboardPolicy, ClipboardRead};
 pub use context::{Context, ContextKind};
 pub use cursor::{CursorShape, CursorState};
 pub use damage::{Damage, Scroll};
+pub use display::{DisplayEncoder, DisplayError};
 pub use event::Event;
 pub use host::FontRequest;
 pub use iterm::Attention;
@@ -319,6 +321,7 @@ pub struct Terminal {
     /// BiDi modes and the display layout of right-to-left rows.
     bidi: bidi::BidiState,
     content_generation: u64,
+    display: Option<Box<display::Images>>,
 }
 
 impl Terminal {
@@ -406,6 +409,7 @@ impl Terminal {
             cwd: None,
             bidi: bidi::BidiState::new(opts.bidi),
             content_generation: 0,
+            display: None,
         }
     }
 

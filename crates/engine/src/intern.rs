@@ -217,6 +217,12 @@ impl<K: Hash + Eq + Clone + Default, S: BuildHasher + Default> Interner<K, S> {
         self.items.len()
     }
 
+    /// A display mirror only resolves dense IDs. Never hash peer-supplied keys
+    /// or allow them to select a sparse allocation.
+    pub fn extend_display(&mut self, values: Vec<K>) {
+        self.items.extend(values);
+    }
+
     pub fn live(&self) -> usize {
         self.items.len() - self.free.len()
     }
