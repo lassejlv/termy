@@ -1,10 +1,10 @@
 # Controlling Termy from a shell or agent
 
-The desktop `termy` opens the terminal. `termy ctl` controls the same sessions without opening a window or requiring a display. Both the desktop and the headless Linux build include `ctl` and `server`; there is no service to install. Control is local by default. [Share over Tailscale](#share-over-tailscale) to reach your Linux sessions from another Mac or Linux machine. From a checkout use `target/debug/termy` after `cargo build -p termy`. In the macOS bundle the executable is `/Applications/Termy.app/Contents/MacOS/termy`; on Windows use `termy.exe`.
+The desktop `termy` opens the terminal. `termy ctl` controls the same sessions without opening a window or requiring a display. Both the desktop and the headless Linux build include `ctl` and `server`; there is no service to install. From a checkout use `target/debug/termy` after `cargo build -p termy`. In the macOS bundle the executable is `/Applications/Termy.app/Contents/MacOS/termy`; on Windows use `termy.exe`.
 
 ## Headless Linux install
 
-If you already use the desktop, you already have the commands. Otherwise you can use a trusted package or [build a static package](RELEASING.md#headless-linux-native-or-cross-build) on Linux as a normal user. Building needs Rust with rustup, Zig or a musl C compiler, Python 3.11+, Bash, GNU binutils, coreutils, awk, tar and gzip. There are no desktop or display dependencies. From the repository root:
+If you already use the desktop, you already have the commands. Otherwise, as your normal user, build a static package on Linux with [Rust and rustup](https://rustup.rs/), Bash, GNU binutils, coreutils, awk, tar and gzip. There are no desktop or display dependencies. From the repository root:
 
 ```sh
 rustup target add "$(uname -m)-unknown-linux-musl"
@@ -37,7 +37,7 @@ termy server logs --follow    # Ctrl+C to leave; no connection to the host
 termy server stop             # refuses while any sessions exist
 ```
 
-`status` reports `auto` or `kept`, the number of sessions (including detached ones), other connected clients and sharing. It succeeds with `running: false` and `mode: null` if no host exists. `status`, `logs`, `stop`, `unshare`, help and version never start a server.
+`status` reports `auto` or `kept`, the number of sessions (including detached ones), other connected clients, and local-only sharing. It succeeds with `running: false` and `mode: null` if no host exists. `status`, `logs`, `stop`, help and version never start a server.
 
 **Stopping ends every session, even detached ones.** With sessions present, `stop` exits 1 (`confirmation_required`) without reading stdin. Save your work in **all** sessions, then run `termy server stop --yes` from another terminal to confirm. `stop` with no server exits 3. The existing `termy ctl shutdown` remains unconditional.
 
@@ -57,68 +57,6 @@ To keep the change for new shells, add that line to `~/.zshrc` or your bash prof
 
 Run `termy ctl ls` to check the connection. If you don’t see the window’s sessions, check that the shell uses the same [runtime directory](#local-scope-and-limits) as the app. A shell profile can set `TERMY_RUNTIME_DIR` or `XDG_RUNTIME_DIR` even when Termy opened from Finder has neither.
 
-## Share over Tailscale
-
-**This grants shell access as the Linux user running Termy.** Use a personal host and trusted, single-user client devices. Any process on an allowed device can connect as that Tailscale node. It can read and control all your sessions, run programs and access that account's files and environment. The remote protocol has no host administration commands, but a shell running as you can run local commands. Don't use this to sandbox an agent.
-
-### 1. Check both machines
-
-Install the current Termy CLI on both machines. The [Linux package](#headless-linux-install) can be either the client or the host. On a Mac use the [desktop CLI](#install-the-cli-on-macos). This is CLI access only; a window still connects locally.
-
-Both machines must already be signed in to [Tailscale](https://tailscale.com/docs/install). Use a current release with `status --json` and `whois --json`. On Linux use the system daemon, `/usr/bin/tailscale`, and the kernel `tailscale0` interface (Linux 5.7+ with unprivileged interface binding). Keep Tailscale's [anti-spoofing rules](https://tailscale.com/docs/reference/netfilter-modes) enabled. On macOS install [Tailscale](https://tailscale.com/docs/reference/tailscale-cli?tab=macos) in `/Applications/Tailscale.app`. No Tailscale auth key, admin token, SSH, proxy, Serve or public port is needed by Termy.
-
-Before sharing, restrict [tailnet grants](https://tailscale.com/docs/reference/syntax/grants) to the intended client → host on **TCP 43721**. Grants and ACLs are additive: check for overlapping rules, including allow-all. Termy does not change or audit your policy. On an untagged host the default application policy admits only devices owned by the same Tailscale user. A [tagged device](https://tailscale.com/docs/concepts/tailscale-identity) has no user owner. To restrict access to **one device instead**, including when either side is tagged, run `termy remote identity` on that client and independently verify its full `sha256:…` node fingerprint on the host. This is not the Termy service key.
-
-### 2. On the Linux host
-
-Use the host console as your normal user, not root. Use the same state and runtime directories as your local sessions.
-
-```sh
-termy server start --tailscale
-# Or, instead of the line above, authorize one specific device:
-# termy server start --tailscale --allow-node sha256:…  # client's node fingerprint
-termy server status
-```
-
-The host shows its private address and a `termy remote add` command with this account's **public-key fingerprint**. Copy that command over a trusted channel. Use `server status --json` for `sharing`, `available`, `address`, `port`, `fingerprint` and `policy` when shared. Only the validated Tailscale address is used, preferring IPv4. One account can listen on this port at a time.
-
-This reuses an existing, sharing-capable host, including its PTYs. The listener counts as a client and keeps an automatic host alive. If no host exists, `start` starts a kept **local** host even if enabling sharing fails. An older host cannot add a listener; Termy refuses rather than starting another host or killing your work. See [upgrading a running host](#tabs-in-the-window). No sharing setting is restored after a restart.
-
-### 3. On the Mac or Linux client
-
-```sh
-termy remote discover                  # visible peers, not a scan for services
-# Run the exact command from step 2, substituting the verified address and key:
-termy remote add build "$ADDRESS" --fingerprint "$FINGERPRINT"
-termy remote list
-termy ctl --server build status --json
-termy ctl --server build ls --json
-
-session=$(termy ctl --server build session new work)
-pane=$(termy ctl --server build split -s "$session" right)
-termy ctl --server build send -p "$pane" --enter 'printf "ready:%s\n" "$TERMY_PANE"'
-termy ctl --server build wait -p "$pane" "ready:$pane"
-job=$(termy ctl --server build run -s "$session" --wait -- sh -c 'printf "done: %s\n" "$PWD"')
-termy ctl --server build capture -p "$job" --json
-```
-
-Discovery reads the daemon's visible peers, not a list of Termy installations. Use the displayed IP or an unambiguous MagicDNS name. `add` requires the independent service fingerprint and a successful authenticated status check. It saves the server's stable node fingerprint and service key pin in a private profile. Names are 1–63 lowercase ASCII letters, digits, `_` or `-`, not starting with `-`. Profiles are never implicitly selected or overwritten. `remote` commands also accept `--json`.
-
-Put `--server NAME` immediately after `ctl`, then use the documented [commands](#commands) except local-only `start` and `shutdown`. Use explicit IDs for stable targets. Without an ID, the remote selection is used, never the client's `TERMY_PANE`. New sessions start in the host's home directory. Explicit relative `--cwd` paths resolve there; without `--cwd`, tabs, splits and jobs inherit the target's directory on the host. No client cwd, PATH, configuration or startup input is sent. Commands, arguments and `send --stdin` data you supply explicitly **are** sent. Quoting matters: use single quotes to defer variable expansion to the host.
-
-The [JSON and exit contracts](#machine-readable-results) are the same, including `run --wait`. An unknown alias, changed node or key, missing daemon, offline server, denied connection or incompatible protocol fails instead of starting or using a local server. An interrupted command may already have run. **Check before retrying**; Termy never replays it. IDs are only stable until that host exits.
-
-### 4. Stop sharing or replace a pin
-
-```sh
-termy server unshare          # on the host: disconnect remote clients, keep PTYs
-termy remote remove build    # on the client: forget this profile only
-```
-
-To change the allowed node, unshare first. Termy rechecks identity during outstanding waits and before replying. Authorization depends on what the local daemon knows: key expiry and reported control-plane sync failures block access, but a policy change is not necessarily visible instantly. Use `unshare` to cut off active connections now. It does not kill programs already started. It also releases the idle hold: an otherwise empty automatic host can now expire. If Tailscale becomes unavailable or changes identity, check local `server status`, unshare and deliberately share again. Removing a client profile does **not** revoke access to the host.
-
-The host keeps its private signing key in the Termy state directory (`share.key`, or a separate `share-…key` for an isolated runtime). Client profiles live under `remotes/` there. Directories are private and files are `0600`. Do not copy the private key to the client. If the node or service key changes, verify the intended machine and new key independently before removing and re-adding its profile. Changing a service key is not a way to revoke client permissions; use `unshare` and your tailnet policy.
-
 ## Start and reconnect
 
 A normal launch starts or reuses the local server. It attaches to the selected session if detached, otherwise creates one. Every session starts with one tab, and every tab with one pane running the configured shell. Closing a window or quitting the desktop leaves the PTYs, programs, scrollback, layout and selected panes running. Reopen `termy` to see them again. This is not disk persistence: a server exit or reboot ends the sessions.
@@ -127,7 +65,7 @@ An automatically started server stops after 10 seconds with **no sessions and no
 
 Run `termy server start` (or `termy ctl start`) to start a server without a window or shell. A server started this way stays running when empty. If a server is already running, either command reuses it without changing its settings or idle behavior.
 
-The existing `termy DIR`, `termy --working-directory DIR`, `termy -e PROGRAM ARG...` and `termy --new-tab` launches still work. A directory or program requests a fresh terminal, not a different command in the shell you left running. A second ordinary launch opens another window. Use `./ctl`, `./server` or `./remote` for relative directories with those names.
+The existing `termy DIR`, `termy --working-directory DIR`, `termy -e PROGRAM ARG...` and `termy --new-tab` launches still work. A directory or program requests a fresh terminal, not a different command in the shell you left running. A second ordinary launch opens another window. Use `./ctl` or `./server` for relative directories with those names.
 
 To start a session before opening the desktop, or to run a job with no GUI:
 
@@ -239,7 +177,7 @@ Failures print a diagnostic to stderr, also one object with `--json`:
 
 ## Local scope and limits
 
-- Treat the local endpoint like access to your shell. Processes running as your user can control sessions and read their screens. There is no TCP listener unless you explicitly [share over Tailscale](#share-over-tailscale). The local protocol is never exposed over the network.
+- Treat the local endpoint like access to your shell. Processes running as your user can control sessions and read their screens. There is no TCP listener or remote access.
 - Unix uses `$XDG_RUNTIME_DIR/termy/server.sock`, falling back to `$XDG_STATE_HOME/termy/run/server.sock` (default `~/.local/state/termy/run/server.sock`) if the runtime base is unset or missing. Relative XDG paths are ignored. Keep these paths short: Unix socket addresses are limited to about 100 bytes. The runtime directory is `0700` and the socket `0600`. Use parent directories owned by you or root and not writable by other users (sticky directories like `/tmp` are allowed). Windows uses a local, per-user named pipe.
 - On Unix, the log is `$XDG_STATE_HOME/termy/server.log` (default `~/.local/state/termy/server.log`, `0600`). On Windows it is under `%LOCALAPPDATA%\Termy\Logs`. To isolate a test server, set `TERMY_RUNTIME_DIR` for **both** the app and CLI. On Unix use a short absolute path in a trusted directory (`export TERMY_RUNTIME_DIR=$(mktemp -d)`); on Windows this value isolates the pipe name. Isolated servers use a separate `server-<hash>.log` in the state log folder. Shut down that server before removing the directory.
 - Keep the same state home across shells and the desktop. A new client can find a running host even when only one shell has `XDG_RUNTIME_DIR`. It reuses a live private host in the old `/tmp/termy-<uid>` or standard Linux `/run/user/<uid>/termy` directory until that host stops. Older hosts report only basic status and don't support guarded stop or lifecycle logs. Use `termy ctl ls` to see their sessions. If an old client has no `XDG_RUNTIME_DIR`, it cannot discover a **new** state-directory socket: update the client or set its `TERMY_RUNTIME_DIR` to the running host's socket directory before launching it.

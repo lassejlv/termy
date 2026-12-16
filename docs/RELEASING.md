@@ -19,18 +19,6 @@ git tag -a vX.Y.Z -m "Termy X.Y.Z"
 
 Packages build with the `dist` profile (`Cargo.toml`): fat LTO, one codegen unit, stripped.
 It takes about twice as long as `--release`, which stays the everyday build.
-Mac and Linux packaging use Python 3 to collect the server's dependency notices, including
-the TLS provider, from the locked Cargo sources.
-
-For an isolated Linux remote CLI regression test, run the following as a normal user with
-unprivileged user, mount and network namespaces enabled, Python 3, iproute2, util-linux
-and `/usr/bin/tailscale` installed. No daemon login is needed: inside the test's private
-mount namespace a fixture covers that executable. Two private network namespaces exercise
-real TLS and PTYs without routing to any live network.
-
-```sh
-cargo test -p termy-server --test remote -- --ignored
-```
 
 ## 2. Linux (x86_64 or aarch64, built on that architecture)
 
@@ -63,9 +51,7 @@ scripts/startup-bench.sh --bin target/dist/termy       # first frame under Xvfb 
 
 ### Headless Linux (native or cross-build)
 
-Use a Linux rustup toolchain, Bash, coreutils, GNU binutils (`readelf`), Python 3.11+, awk, tar, gzip and a C compiler for the TLS provider. [Zig](https://ziglang.org/download/) on PATH works for both CPUs (tested with 0.15.2). Alternatively install `musl-gcc` for the native CPU or `<arch>-linux-musl-gcc` for the target. The script uses Rust's musl libraries and `rust-lld` for the final link.
-
-The first build needs registry access for the locked dependencies. To build offline with a populated cache, set `CARGO_NET_OFFLINE=true`. A temporary workspace uses this checkout's release profile, lockfile and only the server and engine sources: otherwise Cargo resolves the desktop's Rune patches even for `-p termy-server`. Metadata resolution prunes the lockfile; the script verifies each remaining package's name, version, source and checksum against the checkout before a frozen build.
+Use a Linux rustup toolchain, Bash, coreutils, GNU binutils (`readelf`), awk, tar and gzip. The script uses the toolchain's musl libraries and `rust-lld`. After adding the targets it builds offline, even with an empty Cargo cache. A temporary workspace uses this checkout's release profile and only the server and engine sources: otherwise Cargo resolves the desktop's Rune patches even for `-p termy-server`.
 
 ```sh
 rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
@@ -74,7 +60,7 @@ scripts/package-server-linux.sh --arch aarch64
 (cd target/package && sha256sum -c termy-server-*.tgz.sha256)
 ```
 
-Each `termy-server-X.Y.Z-linux-ARCH.tgz` contains an executable `bin/termy`, `install.sh`, `ARCH`, the terminfo source, the CLI guide and licenses, including `third-party-LICENSES` from the registry sources. Tailscale is not bundled. Keep the `.tgz` suffix: the desktop updater treats Linux `.tar.gz` files as desktop builds. Packaging rejects the wrong ELF architecture, a dynamic interpreter and shared-library dependencies.
+Each `termy-server-X.Y.Z-linux-ARCH.tgz` contains an executable `bin/termy`, `install.sh`, `ARCH`, the terminfo source, the CLI guide and licenses. Keep the `.tgz` suffix: the desktop updater treats Linux `.tar.gz` files as desktop builds. Packaging rejects the wrong ELF architecture, a dynamic interpreter and shared-library dependencies.
 
 Smoke-test the [per-user install](CONTROL.md#headless-linux-install) on the matching architecture. Isolate the endpoint as well as the home so this can't contact a real server:
 

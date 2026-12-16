@@ -31,24 +31,8 @@ awk '
   !skip { print }
 ' "$root/Cargo.toml" > "$work/Cargo.toml"
 manifest="$work/Cargo.toml"
-cp "$root/Cargo.lock" "$work/Cargo.lock"
-cargo metadata --format-version 1 --filter-platform "$target" --manifest-path "$manifest" > "$work/metadata.json"
-python3 "$root/scripts/server-licenses.py" "$root/Cargo.lock" "$work/Cargo.lock" \
-  < "$work/metadata.json" > "$work/third-party-LICENSES"
-
-cc="CC_${target//-/_}"
-if [[ -z "${!cc:-}" ]]; then
-  if command -v "$arch-linux-musl-gcc" >/dev/null; then
-    export "$cc=$arch-linux-musl-gcc"
-  elif [[ "$arch" == "$(uname -m)" ]] && command -v musl-gcc >/dev/null; then
-    export "$cc=musl-gcc"
-  elif command -v zig >/dev/null; then
-    export "$cc=zig cc" "AR_${target//-/_}=zig ar"
-    export "CFLAGS_${target//-/_}=-target $arch-linux-musl -fno-sanitize=undefined"
-  else
-    die "install Zig or a musl C toolchain for $arch to build the TLS provider"
-  fi
-fi
+cargo generate-lockfile --offline --manifest-path "$manifest"
+[[ "$(grep -c '^\[\[package\]\]' "$work/Cargo.lock")" == 2 ]] || die "expected only termy-server and termy-engine"
 version="$(cargo pkgid --frozen --manifest-path "$manifest" -p termy-server)"
 version="${version##*@}"
 cargo build --frozen --manifest-path "$manifest" -p termy-server --bin termy-headless \
@@ -68,7 +52,6 @@ install -m755 "$root/packaging/linux/install-server.sh" "$stage/install.sh"
 printf '%s\n' "$arch" > "$stage/ARCH"
 chmod 644 "$stage/ARCH"
 install -m644 "$root/LICENSE" "$root/packaging/linux/musl-COPYRIGHT" "$root/docs/CONTROL.md" "$stage/"
-install -m644 "$work/third-party-LICENSES" "$stage/"
 install -m644 "$root/packaging/terminfo/termy.terminfo" "$stage/"
 install -m644 "$root/crates/engine/src/config/themes/collection-LICENSE" "$stage/themes-LICENSE"
 install -m644 "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$stage/rust-COPYRIGHT.html"

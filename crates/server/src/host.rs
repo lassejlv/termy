@@ -66,8 +66,6 @@ pub struct Server {
     changed: Condvar,
     signals: mpsc::Sender<Signal>,
     stopping: AtomicBool,
-    #[cfg(target_os = "linux")]
-    pub sharing: Mutex<crate::remote::sharing::Connector>,
 }
 
 struct Connection(Arc<Server>);
@@ -88,8 +86,6 @@ pub fn serve(mode: Mode) -> io::Result<()> {
         changed: Condvar::new(),
         signals,
         stopping: AtomicBool::new(false),
-        #[cfg(target_os = "linux")]
-        sharing: Mutex::default(),
     });
     let incoming = Arc::clone(&server);
     let listener = thread::Builder::new()
@@ -133,8 +129,6 @@ pub fn serve(mode: Mode) -> io::Result<()> {
         }
     }
     server.stopping.store(true, Ordering::Release);
-    #[cfg(target_os = "linux")]
-    server.unshare();
     if error.is_some() || local::wake_listener(&guard).is_ok() {
         let _ = listener.join();
     }
@@ -226,33 +220,13 @@ impl Server {
             wire::CONTROL => cli::handle(socket, request, self),
             wire::ATTACH => desktop::serve(socket, request, self),
             wire::NEW_TAB => tabs::forward(socket, self),
-            #[cfg(target_os = "linux")]
-            op @ (wire::SHARE | wire::UNSHARE) => {
-                let json = request.byte()? != 0;
-                let policy = if op == wire::SHARE && !request.0.is_empty() {
-                    Some(request.text()?)
-                } else {
-                    None
-                };
-                request.end()?;
-                let result = if op == wire::SHARE {
-                    self.share(policy)
-                } else {
-                    self.unshare();
-                    Ok(Output::done())
-                };
-                cli::respond(&mut socket, Reply::render(result, json))
-            }
             op @ (wire::SERVER_STATUS | wire::STOP_IF_EMPTY) => {
                 let json = request.byte()? != 0;
                 request.end()?;
                 if op == wire::STOP_IF_EMPTY {
                     return self.shutdown(socket, json, Shutdown::IfEmpty);
                 }
-                #[cfg(target_os = "linux")]
-                let status = self.local_status();
-                #[cfg(not(target_os = "linux"))]
-                let status = Output::server_status(Some(&self.world()), None);
+                let status = Output::server_status(Some(&self.world()));
                 cli::respond(&mut socket, Reply::render(Ok(status), json))
             }
             _ => Err(wire::invalid()),
@@ -287,12 +261,6 @@ impl Server {
     pub fn cancel(&self, cancelled: &AtomicBool) {
         let _world = self.world();
         cancelled.store(true, Ordering::Relaxed);
-        self.changed.notify_all();
-    }
-
-    #[cfg(target_os = "linux")]
-    pub fn sharing_stopped(&self) {
-        self.world().disconnected(Instant::now());
         self.changed.notify_all();
     }
 
@@ -331,7 +299,6 @@ impl Server {
         request: Request,
         stdin: &[u8],
         cancelled: &AtomicBool,
-        valid_until: Option<Instant>,
     ) -> Result<Output> {
         let Request {
             source, target, op, ..
@@ -340,13 +307,6 @@ impl Server {
             return Err(Failure::invalid("unexpected standard input"));
         }
         let mut world = self.world();
-        if valid_until.is_some_and(|end| Instant::now() >= end || cancelled.load(Ordering::Acquire))
-        {
-            return Err(Failure::new(
-                "server_unavailable",
-                "remote authorization expired",
-            ));
-        }
         if self.stopping() {
             return Err(Failure::new(
                 "server_unavailable",
