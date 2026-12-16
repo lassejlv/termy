@@ -1,5 +1,0 @@
-node_modules/
-dist/
-core/src/wasm/
-*.node
-pty/npm/
