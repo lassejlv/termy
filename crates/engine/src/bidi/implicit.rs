@@ -56,9 +56,9 @@ impl Bidi {
         let t = |s: &Self, k: usize| s.types[seq[k] as usize];
 
         // W1: NSM takes the type before it (ON after an isolate initiator or PDI).
-        for k in 0..seq.len() {
-            if t(self, k) == NSM {
-                self.types[seq[k] as usize] = match k {
+        for (k, &i) in seq.iter().enumerate() {
+            if self.types[i as usize] == NSM {
+                self.types[i as usize] = match k {
                     0 => sos,
                     _ => match t(self, k - 1) {
                         LRI | RLI | FSI | PDI => ON,
@@ -104,8 +104,8 @@ impl Bidi {
             let touches =
                 (k > 0 && t(self, k - 1) == EN) || (run_end < seq.len() && t(self, run_end) == EN);
             if touches {
-                for j in k..run_end {
-                    self.types[seq[j] as usize] = EN;
+                for &j in &seq[k..run_end] {
+                    self.types[j as usize] = EN;
                 }
             }
             k = run_end;
@@ -149,8 +149,8 @@ impl Bidi {
             } else {
                 direction(level)
             };
-            for j in k..run_end {
-                self.types[seq[j] as usize] = resolved;
+            for &j in &seq[k..run_end] {
+                self.types[j as usize] = resolved;
             }
             k = run_end;
         }
@@ -204,8 +204,8 @@ impl Bidi {
         for p in 0..self.pairs.len() {
             let (open, close) = self.pairs[p];
             let mut found = None;
-            for k in open + 1..close {
-                match strong(self.types[seq[k] as usize]) {
+            for &i in &seq[open + 1..close] {
+                match strong(self.types[i as usize]) {
                     Some(d) if d == embedding => {
                         found = Some(embedding);
                         break;

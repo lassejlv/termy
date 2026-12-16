@@ -41,6 +41,7 @@ fn options_with(program: &str, args: &[&str], home: &Path, env: &[(&str, String)
         "XDG_CONFIG_HOME".into(),
         home.join(".config").display().to_string(),
     ));
+    env.push(("skip_global_compinit".into(), "1".into()));
     let mut opts = PtyOptions {
         program: Some(program.to_owned()),
         args: args.iter().map(|a| a.to_string()).collect(),
