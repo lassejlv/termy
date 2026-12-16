@@ -2,6 +2,7 @@
 //! the first retained line. Each update replaces the set, reusing unchanged
 //! bitmaps by ID and version; nothing accumulates as images scroll away.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -61,35 +62,42 @@ impl Encoder {
                 .iter()
                 .map(|&(y, run)| (history.rows + y, run)),
         );
-        let mut placements = Vec::new();
-        t.graphics.visible(&view, &runs, &mut placements);
+        let mut candidates = Vec::new();
+        let mut ordinal = 0;
+        t.graphics.visit_visible(&view, &runs, |rank, serial, p| {
+            let Some(image) = t.image(p.image) else {
+                return;
+            };
+            if image.rgba.len() > MAX_RGBA || !valid(&p, image, w, view.cell) {
+                return;
+            }
+            let order = (p.z, rank, serial, ordinal);
+            ordinal += 1;
+            let onscreen = visible(&p, w.history, w.rows, view.cell);
+            candidates.push(((onscreen, order), p, image));
+            if candidates.len() == 2 * MAX_PLACEMENTS {
+                candidates.select_nth_unstable_by_key(MAX_PLACEMENTS, |(key, ..)| Reverse(*key));
+                candidates.truncate(MAX_PLACEMENTS);
+            }
+        });
+        candidates.sort_unstable_by_key(|(key, ..)| Reverse(*key));
         let mut selected = Vec::new();
         let mut images = HashMap::new();
         let mut remaining = MAX_RGBA;
-        for onscreen in [true, false] {
-            for (i, p) in placements.iter().enumerate().rev() {
-                if selected.len() == MAX_PLACEMENTS {
-                    break;
-                }
-                let Some(image) = t.image(p.image) else {
-                    continue;
-                };
-                if !valid(p, image, w, view.cell)
-                    || visible(p, w.history, w.rows, view.cell) != onscreen
-                {
-                    continue;
-                }
-                if !images.contains_key(&p.image) {
-                    if images.len() >= MAX_IMAGES || image.rgba.len() > remaining {
-                        continue;
-                    }
-                    remaining -= image.rgba.len();
-                    images.insert(p.image, image);
-                }
-                selected.push(i);
+        for ((_, order), p, image) in candidates {
+            if selected.len() == MAX_PLACEMENTS {
+                break;
             }
+            if !images.contains_key(&p.image) {
+                if images.len() >= MAX_IMAGES || image.rgba.len() > remaining {
+                    continue;
+                }
+                remaining -= image.rgba.len();
+                images.insert(p.image, image);
+            }
+            selected.push((order, p));
         }
-        selected.sort_unstable();
+        selected.sort_unstable_by_key(|(order, _)| *order);
         let reuse = |image: &ImageView<'_>| {
             base.is_some() && self.versions.get(&image.id) == Some(&image.version)
         };
@@ -102,8 +110,7 @@ impl Encoder {
         out.push(1);
         out.extend((selected.len() as u16).to_le_bytes());
         let mut versions = HashMap::new();
-        for i in selected {
-            let p = placements[i];
+        for (_, p) in selected {
             out.extend(p.image.get().to_le_bytes());
             out.extend(p.id.to_le_bytes());
             out.extend(p.placement.to_le_bytes());

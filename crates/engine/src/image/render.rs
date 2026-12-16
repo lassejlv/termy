@@ -1,6 +1,8 @@
 //! What a renderer reads: the placements visible in the viewport in draw order, and the pixels
 //! of the images they show.
 
+use std::collections::HashMap;
+
 use super::placeholder::{self, Run};
 use super::placement::{CellSize, Placement};
 use super::{Graphics, ImageId};
@@ -70,36 +72,19 @@ impl Graphics {
         self.virtuals[screen] != 0
     }
 
-    /// The virtual placement a placeholder run shows.
-    fn virtual_for(&self, screen: usize, run: &Run) -> Option<&Placement> {
-        let image = self.store.by_client(screen, run.image_id)?;
-        self.placements[screen]
-            .iter()
-            .filter(|p| {
-                p.is_virtual
-                    && p.image == image
-                    && (run.placement == 0 || p.client_id == run.placement)
-            })
-            .min_by_key(|p| p.serial)
-    }
-
-    /// Absolute (line, col) of a placement, following its parents; `runs` (absolute line, run)
-    /// place virtual ones.
-    fn position(&self, screen: usize, p: &Placement, runs: &[(i64, Run)]) -> Option<(i64, i64)> {
+    /// Absolute (line, col) following up to eight parents. The list stays
+    /// in serial order: puts replace in place, new placements append.
+    fn position(
+        &self,
+        screen: usize,
+        p: &Placement,
+        anchors: &HashMap<u64, (i64, i64)>,
+    ) -> Option<(i64, i64)> {
         let (mut line, mut col) = (0i64, 0i64);
         let mut current = p;
         for _ in 0..=8 {
             if current.is_virtual {
-                let at = runs
-                    .iter()
-                    .filter(|(_, r)| {
-                        self.virtual_for(screen, r)
-                            .is_some_and(|v| v.serial == current.serial)
-                    })
-                    .fold(None, |acc: Option<(i64, i64)>, (l, r)| {
-                        let (l, c) = (*l, r.x as i64);
-                        Some(acc.map_or((l, c), |(al, ac)| (al.min(l), ac.min(c))))
-                    })?;
+                let at = anchors.get(&current.serial)?;
                 return Some((at.0 + line, at.1 + col));
             }
             match current.parent {
@@ -107,9 +92,11 @@ impl Graphics {
                 Some((image, serial)) => {
                     line += current.parent_offset.1 as i64;
                     col += current.parent_offset.0 as i64;
-                    current = self.placements[screen]
-                        .iter()
-                        .find(|q| q.image == image && q.serial == serial)?;
+                    let list = &self.placements[screen];
+                    current = &list[list.binary_search_by_key(&serial, |q| q.serial).ok()?];
+                    if current.image != image {
+                        return None;
+                    }
                 }
             }
         }
@@ -120,13 +107,48 @@ impl Graphics {
     /// placeholder runs on the viewport's rows (viewport row, run).
     pub fn visible(&self, view: &Viewport, runs: &[(u16, Run)], out: &mut Vec<ImagePlacement>) {
         out.clear();
+        let mut order = Vec::new();
+        self.visit_visible(view, runs, |rank, serial, p| {
+            order.push((p.z, rank, serial, p))
+        });
+        order.sort_by_key(|&(z, image, serial, _)| (z, image, serial));
+        out.extend(order.into_iter().map(|(.., p)| p));
+    }
+
+    /// Visit layers before sorting so a display projection can limit its
+    /// candidates. Resolve each virtual anchor once, not once per child.
+    pub fn visit_visible(
+        &self,
+        view: &Viewport,
+        runs: &[(u16, Run)],
+        mut visit: impl FnMut(u64, u64, ImagePlacement),
+    ) {
         let screen = view.screen;
         let cell = view.cell;
-        let runs: Vec<(i64, Run)> = runs
+        let key = |r: &Run| Some((self.store.by_client(screen, r.image_id)?, r.placement));
+        let mut virtuals: HashMap<_, Option<&Placement>> = runs
             .iter()
-            .map(|&(y, r)| (view.top + y as i64, r))
+            .filter_map(|(_, r)| Some((key(r)?, None)))
             .collect();
-        let mut order: Vec<(i32, u64, u64, ImagePlacement)> = Vec::new();
+        if !virtuals.is_empty() {
+            for p in self.placements[screen].iter().filter(|p| p.is_virtual) {
+                for id in [0, p.client_id] {
+                    if let Some(slot) = virtuals.get_mut(&(p.image, id)) {
+                        slot.get_or_insert(p);
+                    }
+                }
+            }
+        }
+        let virtual_for = |r: &Run| virtuals.get(&key(r)?).copied().flatten();
+        let mut anchors = HashMap::new();
+        for &(y, run) in runs {
+            if let Some(p) = virtual_for(&run) {
+                let at = (view.top + i64::from(y), i64::from(run.x));
+                let origin = anchors.entry(p.serial).or_insert(at);
+                origin.0 = origin.0.min(at.0);
+                origin.1 = origin.1.min(at.1);
+            }
+        }
         let rank = |id: ImageId| self.store.get(id).map_or(0, |i| i.order);
         // Like kitty, what decides is the drawn rectangle, not the cells the placement claims.
         let ch = cell.height as f64;
@@ -135,7 +157,7 @@ impl Graphics {
             top < view.rows as f64 * ch && top + dest[3] as f64 > 0.0
         };
         for p in self.placements[screen].iter().filter(|p| !p.is_virtual) {
-            let Some((line, col)) = self.position(screen, p, &runs) else {
+            let Some((line, col)) = self.position(screen, p, &anchors) else {
                 continue;
             };
             let dest = p.dest(cell);
@@ -155,10 +177,10 @@ impl Graphics {
                 src: [p.src.x as f32, p.src.y, p.src.w as f32, p.src.h],
                 z: p.z,
             };
-            order.push((p.z, rank(p.image), p.serial, placed));
+            visit(rank(p.image), p.serial, placed);
         }
-        for &(line, run) in &runs {
-            let Some(virt) = self.virtual_for(screen, &run) else {
+        for &(y, run) in runs {
+            let Some(virt) = virtual_for(&run) else {
                 continue;
             };
             let Some(image) = self.store.get(virt.image) else {
@@ -179,7 +201,7 @@ impl Graphics {
                 id: image.client_id,
                 placement: virt.client_id,
                 x: (run.x + s.col_offset) as i32,
-                y: (line + s.row_offset as i64 - view.top) as i32,
+                y: (u32::from(y) + s.row_offset) as i32,
                 cols: s.cols,
                 rows: s.rows,
                 dest: [
@@ -191,10 +213,8 @@ impl Graphics {
                 src: s.src,
                 z: -1,
             };
-            order.push((-1, rank(virt.image), u64::MAX, placed));
+            visit(rank(virt.image), u64::MAX, placed);
         }
-        order.sort_by_key(|&(z, image, serial, _)| (z, image, serial));
-        out.extend(order.into_iter().map(|(.., p)| p));
     }
 
     /// Images on `screen` with a placement in the viewport, for animation.

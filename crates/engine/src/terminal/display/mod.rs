@@ -311,6 +311,9 @@ impl Terminal {
         let old_view = self.viewport_line(0);
         let keep =
             self.display.is_some() && previous.alt == window.alt && previous.cols == window.cols;
+        if keep && rows.changes_selection(self, window, full) {
+            self.clear_selection();
+        }
         let offset = if keep && self.display_offset > 0 {
             window
                 .top()

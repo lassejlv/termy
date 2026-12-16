@@ -114,6 +114,11 @@ impl Encoder {
                     content = text.chars().next().unwrap_or(char::REPLACEMENT_CHARACTER) as u32;
                 }
             }
+            if !flags.contains(CellFlags::GRAPHEME)
+                && (!valid_scalar(content) || content == 0 && flags.contains(CellFlags::WIDE))
+            {
+                content = char::REPLACEMENT_CHARACTER as u32;
+            }
             let style = *t.style(cell.style());
             let tag = EXTENDED | flags.0 as u8;
             if style != Style::default() {
@@ -182,6 +187,12 @@ impl Encoder {
 /// Even a screen full of unique colors must leave room for subsequent patches.
 fn budget(cap: usize, full: bool) -> usize {
     if full { cap / 2 } else { cap }
+}
+
+fn valid_scalar(content: u32) -> bool {
+    content == 0
+        || char::from_u32(content)
+            .is_some_and(|c| !c.is_control() && width::char_width(content) != 0)
 }
 
 fn valid_cluster(text: &str) -> bool {
@@ -357,12 +368,56 @@ impl Update {
             id as u32
         } else {
             let content = r.u32()?;
-            if content != 0 && char::from_u32(content).is_none_or(char::is_control) {
+            if !valid_scalar(content) {
                 return Err(INVALID);
             }
             content
         };
         Ok(Cell::new(content, StyleId(style as u32), flags))
+    }
+
+    /// A reset can reuse absolute line numbers and cluster IDs. Check even
+    /// offscreen selected rows before replacing the old grid or dictionaries.
+    pub fn changes_selection(&self, t: &Terminal, w: Window, full: bool) -> bool {
+        let Some(selection) = t.selection() else {
+            return false;
+        };
+        let Some((a, b)) = selection.range() else {
+            return full;
+        };
+        let mut cells = self.cells.as_slice();
+        for &(index, meta) in &self.rows {
+            let (row, rest) = cells.split_at(meta.len as usize);
+            cells = rest;
+            let line = w.first + index as u64;
+            if !(a.line..=b.line).contains(&line) {
+                continue;
+            }
+            let Some(old) = t.line_row(line) else {
+                return true;
+            };
+            if old.wrapped() != meta.wrapped() || old.cells().len() != row.len() {
+                return true;
+            }
+            for (before, after) in old.cells().iter().zip(row) {
+                if before.flags() != after.flags() {
+                    return true;
+                }
+                if full && after.flags().contains(CellFlags::GRAPHEME) {
+                    if t.grapheme(before)
+                        != self
+                            .clusters
+                            .get(after.content() as usize)
+                            .map(String::as_str)
+                    {
+                        return true;
+                    }
+                } else if before.content() != after.content() {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn apply(self, t: &mut Terminal) {

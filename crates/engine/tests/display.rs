@@ -629,3 +629,107 @@ fn display_batches_bound_pane_count_and_combined_wire_bytes() {
     assert!(Terminal::apply_displays(&mut updates).is_err());
     assert!(updates.iter().all(|(t, _)| t.text() == "small"));
 }
+
+#[test]
+fn a_reset_cannot_retarget_a_selection_to_new_text_at_the_same_history_line() {
+    let mut source = run(18, 3, "cafe\u{301}\r\none\r\ntwo\r\nthree");
+    let (mut viewer, mut encoder) = (fresh(), DisplayEncoder::default());
+    sync(&mut encoder, &mut source, &mut viewer);
+    let at = Point { line: 0, col: 1 };
+    viewer.select(at, SelectionMode::Word);
+    assert_eq!(viewer.selection_text(), "cafe\u{301}");
+    assert!(viewer.line_viewport_row(at.line).is_none());
+    source.feed("\x1bccafe\u{302}\r\none\r\ntwo\r\nthree".as_bytes());
+    sync(&mut encoder, &mut source, &mut viewer);
+    assert!(viewer.selection().is_none());
+    assert!(viewer.selection_text().is_empty());
+
+    viewer.select(Point { line: 3, col: 1 }, SelectionMode::Word);
+    viewer.scroll_display(1);
+    source.feed(b"\rother");
+    sync(&mut encoder, &mut source, &mut viewer);
+    assert!(
+        viewer.selection().is_none(),
+        "offscreen patch changed selected text"
+    );
+}
+
+#[test]
+fn zero_width_scalars_cannot_be_standalone_display_cells() {
+    let mut source = run(15, 2, "visibleÉ");
+    let frame = encode(&mut DisplayEncoder::default(), &mut source);
+    let start = frame.windows(8).position(|s| s == b"visible\x80").unwrap() + 8;
+    for cp in [0x202eu32, 0xad, 0x301, 0x200d, 0xfe0f] {
+        let mut bad = frame.clone();
+        bad[start..start + 4].copy_from_slice(&cp.to_le_bytes());
+        assert!(fresh().apply_display(&bad).is_err(), "U+{cp:04X}");
+    }
+
+    let mut source = run(
+        24,
+        2,
+        "\x1b]66;w=1;\u{202e}\x07\x1b]66;w=2;\u{301}\x07e\u{301}👩‍💻",
+    );
+    assert_eq!(cell(&source, 0, 0).char(), Some('\u{202e}'));
+    let mut viewer = fresh();
+    viewer
+        .apply_display(&encode(&mut DisplayEncoder::default(), &mut source))
+        .unwrap();
+    assert_eq!(viewer.text(), "��e\u{301}👩‍💻");
+    assert_eq!(viewer.cursor(), source.cursor());
+}
+
+#[test]
+fn compacting_each_display_commit_preserves_the_next_history_patch() {
+    let (mut source, mut viewer, mut encoder) = (term(32, 6), fresh(), DisplayEncoder::default());
+    source.set_scrollback_lines(1000);
+    let query = Query::new("item", Case::Sensitive).unwrap();
+    let mut n = 0;
+    for count in [1600, 1, 670, 13, 900, 1100] {
+        for _ in 0..count {
+            source.feed(format!("\x1b[32mitem {n} ❤️\x1b[m\r\n").as_bytes());
+            n += 1;
+        }
+        while source.compact(57) {}
+        sync(&mut encoder, &mut source, &mut viewer);
+        while viewer.compact(43) {}
+        assert_eq!(viewer.lines(), source.lines());
+        assert_eq!(viewer.search_all(&query), source.search_all(&query));
+        for line in viewer.lines() {
+            let old = source.line_row(line).unwrap();
+            let new = viewer.line_row(line).unwrap();
+            assert_eq!(old.cells().len(), new.cells().len());
+            for (a, b) in old.cells().iter().zip(new.cells()) {
+                assert_eq!(a.char(), b.char(), "line {line}");
+                assert_eq!(source.grapheme(a), viewer.grapheme(b));
+                assert_eq!(source.style(a.style()), viewer.style(b.style()));
+            }
+        }
+    }
+}
+
+#[test]
+fn many_relative_placements_share_one_virtual_parent_without_capping_local_rendering() {
+    let mut source = run(
+        1024,
+        6,
+        "\x1b_Ga=T,f=24,s=1,v=1,i=42,p=1,U=1,c=1,r=1,q=2;/wAA\x1b\\",
+    );
+    for p in 2..=1025 {
+        source.feed(format!("\x1b_Ga=p,i=42,p={p},P=42,Q=1,H=2,V=1,z=1,q=2\x1b\\").as_bytes());
+    }
+    source.feed(b"\x1b[38;5;42m");
+    source.feed("\u{10eeee}\u{305}\u{305} ".repeat(512).as_bytes());
+    let (mut viewer, mut encoder) = (fresh(), DisplayEncoder::default());
+    sync(&mut encoder, &mut source, &mut viewer);
+    let all = placements(&source);
+    assert_eq!(all.len(), 512 + 1024);
+    let projected = placements(&viewer);
+    assert_eq!(projected, all[all.len() - 512..]);
+    assert!(projected.iter().all(|p| (p.x, p.y) == (2, 1)));
+    source.feed(b"\x1b_Ga=p,i=42,p=2,P=42,Q=1,H=4,V=3,z=2,q=2\x1b\\");
+    sync(&mut encoder, &mut source, &mut viewer);
+    let all = placements(&source);
+    assert_eq!(placements(&viewer), all[all.len() - 512..]);
+    assert_eq!(all.last().unwrap().placement, 2);
+}
