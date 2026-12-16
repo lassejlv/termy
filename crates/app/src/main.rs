@@ -35,7 +35,6 @@ mod pane;
 mod platform;
 mod platform_scenes;
 mod reload;
-mod remote;
 mod rename;
 mod scenes;
 mod screen;
@@ -66,39 +65,30 @@ fn main() {
         .is_some_and(|a| a == "-h" || a == "--help")
     {
         println!(
-            "Usage: termy [--new-tab] [--working-directory DIR | DIR] [-e PROGRAM ARGS...]\n       termy connect NAME [--session s1]  Open a remote window (Mac/Linux)\n       termy server --help  Manage the local server\n       termy remote --help  Manage pinned Tailscale servers (Mac/Linux)\n       termy ctl --help     Control sessions, tabs and panes\n"
+            "Usage: termy [--new-tab] [--working-directory DIR | DIR] [-e PROGRAM ARGS...]\n       termy server --help  Manage the local server\n       termy remote --help  Manage pinned Tailscale servers (Mac/Linux)\n       termy ctl --help     Control sessions, tabs and panes\n"
         );
         if cfg!(any(debug_assertions, feature = "tooling")) {
             rune::extra_args();
         }
         return;
     }
-    let target = remote::launch();
-    let remote = target.is_some();
     platform::crash::install();
     trace::started();
     // The Wayland app_id and X11 WM_CLASS, named like assets/linux/<id>.desktop.
     rune::set_app_id("com.lassevestergaard.termy");
-    let launch = if let Some(target) = target {
-        termy_server::Launch {
-            remote: Some(target),
-            ..Default::default()
+    let cwd = std::env::current_dir().ok();
+    let launch = match platform::launch::Launch::parse(rune::extra_args(), cwd.as_deref()) {
+        Ok(launch) => launch,
+        Err(err) => {
+            eprintln!("termy: {err}");
+            std::process::exit(2);
         }
-    } else {
-        let cwd = std::env::current_dir().ok();
-        let launch = match platform::launch::Launch::parse(rune::extra_args(), cwd.as_deref()) {
-            Ok(launch) => launch,
-            Err(err) => {
-                eprintln!("termy: {err}");
-                std::process::exit(2);
-            }
-        };
-        termy_server::Launch {
-            cwd: launch.dir,
-            command: launch.command,
-            new_tab: launch.tab,
-            ..Default::default()
-        }
+    };
+    let launch = termy_server::Launch {
+        cwd: launch.dir,
+        command: launch.command,
+        new_tab: launch.tab,
+        ..Default::default()
     };
     let headless = rune::is_headless();
     if !headless && launch.new_tab {
@@ -112,7 +102,7 @@ fn main() {
         }
     }
     rune::prewarm_gpu();
-    if !headless && !remote {
+    if !headless {
         rune::url_schemes(["termy"]);
         if !rune::single_instance(&server::instance_id()) {
             return;
@@ -145,8 +135,6 @@ fn main() {
     let app = app::app(config, launch, notice);
     if headless {
         app.run();
-    } else if remote {
-        platform::launch::window(app, "main").run();
     } else {
         platform::launch::first(app).run();
     }

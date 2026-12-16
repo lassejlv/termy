@@ -121,14 +121,6 @@ impl SelectionState {
     pub(crate) fn clear(&mut self) {
         self.current = None;
     }
-
-    pub(crate) fn retain_lines(&mut self, lines: std::ops::Range<u64>) {
-        self.current = self.current.filter(|s| {
-            lines.contains(&s.anchor.line)
-                && s.span
-                    .is_none_or(|(a, b)| lines.contains(&a.line) && lines.contains(&b.line))
-        });
-    }
 }
 
 impl Terminal {

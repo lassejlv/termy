@@ -536,9 +536,6 @@ impl Terminal {
                 let mut row = self.grid.row_mut(self.cursor.y);
                 row.split_wide(x);
                 row.cells_mut(x + 1)[x] = Cell::new(0, StyleId::DEFAULT, CellFlags::WRAP_SPACER);
-                if self.margins.left != 0 {
-                    self.mark_cells(self.cursor.y, x, x + 1);
-                }
             }
             self.cursor.pending_wrap = true;
             self.wrap();

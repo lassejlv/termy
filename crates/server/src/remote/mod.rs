@@ -2,10 +2,8 @@ mod profiles;
 mod protocol;
 #[cfg(target_os = "linux")]
 pub(crate) mod sharing;
-mod stream;
 mod tailscale;
 mod tls;
-pub(crate) mod view;
 
 use std::io::{Read, Write};
 use std::net::SocketAddr;
@@ -13,8 +11,7 @@ use std::time::{Duration, Instant};
 
 use aws_lc_rs::digest;
 
-pub(crate) use self::profiles::Profile;
-pub(crate) use self::profiles::validate_alias;
+use self::profiles::Profile;
 use self::tailscale::Network;
 use crate::cli;
 use crate::command::{Op, Open};
@@ -22,33 +19,6 @@ use crate::output::{Failure, Output, Reply, Result};
 use crate::wire;
 
 const PORT: u16 = 43721;
-
-#[derive(Debug)]
-enum ConnectError {
-    Unavailable(Failure),
-    Refused(&'static str),
-}
-
-impl From<Failure> for ConnectError {
-    fn from(error: Failure) -> Self {
-        Self::Unavailable(error)
-    }
-}
-
-impl From<std::io::Error> for ConnectError {
-    fn from(error: std::io::Error) -> Self {
-        Self::Unavailable(error.into())
-    }
-}
-
-impl From<ConnectError> for Failure {
-    fn from(error: ConnectError) -> Self {
-        match error {
-            ConnectError::Unavailable(e) => e,
-            ConnectError::Refused(message) => unavailable(message),
-        }
-    }
-}
 
 fn unavailable(message: &'static str) -> Failure {
     Failure::new("server_unavailable", message)
@@ -142,10 +112,7 @@ pub(crate) fn control(args: &[String]) -> Result<Reply> {
     exchange(&profile, &frame, &req.op)
 }
 
-fn connect(
-    profile: &Profile,
-    protocol: &[u8],
-) -> std::result::Result<(tls::ClientStream, tailscale::Identity, String), ConnectError> {
+fn exchange(profile: &Profile, request: &[u8], operation: &Op) -> Result<Reply> {
     let net = Network::read()?;
     let peer = profile.resolve(&net)?;
     let dest = SocketAddr::new(peer.address()?, PORT);
@@ -156,7 +123,7 @@ fn connect(
         .connect_timeout(&dest.into(), Duration::from_secs(5))
         .map_err(|_| unavailable("remote unreachable; check sharing and Tailscale grants"))?;
     let tcp = socket.into();
-    let stream = tls::connect_for(tcp, &profile.pin, protocol)?;
+    let mut stream = tls::connect(tcp, &profile.pin)?;
     let tcp = &stream.sock.tcp;
     let deadline = Instant::now() + Duration::from_secs(3);
     let current = Network::read_by(deadline)?;
@@ -165,16 +132,11 @@ fn connect(
         || current.local.source_for(dest.ip())? != source
         || net.local.node() != current.local.node()
     {
-        return Err(ConnectError::Refused("Tailscale connection changed"));
+        return Err(unavailable("Tailscale connection changed"));
     }
-    let identity = profile
+    profile
         .resolve(&current)?
         .peer_identity(tcp.peer_addr()?, deadline)?;
-    Ok((stream, identity, current.local.node()))
-}
-
-fn exchange(profile: &Profile, request: &[u8], operation: &Op) -> Result<Reply> {
-    let (mut stream, ..) = connect(profile, tls::ALPN)?;
     stream.sock.start_frame();
     wire::send(&mut stream, request)?;
     stream.flush()?;

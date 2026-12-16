@@ -325,7 +325,7 @@ impl Terminal {
             let cell = &mut row.cells_mut(x + 1)[x];
             cell.set_content(id);
             cell.set_flags(cell.flags().union(CellFlags::GRAPHEME));
-            self.mark_cells(y, x, x + 1);
+            self.mark_row(y);
         }
     }
 

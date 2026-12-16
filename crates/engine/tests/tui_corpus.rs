@@ -46,10 +46,6 @@ fn size(args: &str) -> (u16, u16) {
 
 /// Replays a stream and returns the terminal it leaves.
 fn replay(stream: &str) -> Terminal {
-    replay_steps(stream, |_| {})
-}
-
-fn replay_steps(stream: &str, mut step: impl FnMut(&mut Terminal)) -> Terminal {
     let mut term: Option<Terminal> = None;
     for line in stream
         .lines()
@@ -84,7 +80,6 @@ fn replay_steps(stream: &str, mut step: impl FnMut(&mut Terminal)) -> Terminal {
             }
             _ => panic!("unknown stream line {line:?}"),
         }
-        step(term.as_mut().unwrap());
     }
     term.expect("stream without size")
 }
@@ -292,57 +287,11 @@ fn check(name: &str) {
 
 macro_rules! corpus {
     ($($test:ident => $name:literal),* $(,)?) => {
-        const RECORDINGS: &[&str] = &[$($name),*];
-
         $(#[test]
         fn $test() {
             check($name);
         })*
     };
-}
-
-#[test]
-fn display_stream_tracks_recorded_tuis_and_images_at_each_step() {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/tui");
-    for name in RECORDINGS {
-        let file = std::fs::read_to_string(dir.join(format!("{name}.txt"))).unwrap();
-        let (stream, _) = file.split_once(SEPARATOR).unwrap();
-        let mut mirror = Terminal::new(Default::default());
-        let mut encoder = termy_engine::DisplayEncoder::default();
-        replay_steps(stream, |source| {
-            let mut frame = Vec::new();
-            encoder.encode(source, &mut frame).unwrap();
-            mirror
-                .apply_display(&frame)
-                .unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert_eq!(mirror.cursor(), source.cursor(), "{name}");
-            assert_eq!(mirror.input_modes(), source.input_modes(), "{name}");
-            assert_eq!(mirror.text(), source.text(), "{name}");
-            assert_eq!(mirror.lines(), source.lines(), "{name}");
-            for line in source.lines() {
-                let a = source.line_row(line).unwrap();
-                let b = mirror.line_row(line).unwrap();
-                assert_eq!(a.wrapped(), b.wrapped(), "{name} line {line}");
-                assert_eq!(a.cells().len(), b.cells().len(), "{name} line {line}");
-                for (c, d) in a.cells().iter().zip(b.cells()) {
-                    assert_eq!(source.style(c.style()), mirror.style(d.style()), "{name}");
-                    assert_eq!(c.char(), d.char(), "{name}");
-                    assert_eq!(source.grapheme(c), mirror.grapheme(d), "{name}");
-                    assert_eq!(c.flags().without(CellFlags::HYPERLINK), d.flags(), "{name}");
-                }
-            }
-            let (mut expected, mut actual) = (Vec::new(), Vec::new());
-            source.image_placements(&mut expected);
-            mirror.image_placements(&mut actual);
-            assert_eq!(actual, expected, "{name}");
-            for p in actual {
-                let original = source.image(p.image).unwrap();
-                let copy = mirror.image(p.image).unwrap();
-                assert_eq!((copy.width, copy.height), (original.width, original.height));
-                assert_eq!(copy.rgba, original.rgba, "{name}");
-            }
-        });
-    }
 }
 
 corpus! {

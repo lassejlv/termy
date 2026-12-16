@@ -2,12 +2,12 @@
 //! selection, scrolling and search stay local; only the server answers PTY queries.
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use termy_engine::config::WorkingDirFallback;
@@ -19,18 +19,9 @@ use crate::host::Server;
 use crate::layout::PaneId;
 use crate::local::{self, Stream};
 use crate::model::{Tab, Viewer, World};
-use crate::output::Result;
+use crate::output::{Failure, Result};
 use crate::tabs::TabAction;
 use crate::wire::{self, Reader};
-
-mod actions;
-mod launch;
-mod outbox;
-use actions::input;
-#[cfg(target_os = "linux")]
-pub(crate) use actions::remote_input;
-pub use launch::{Launch, Remote};
-pub(crate) use outbox::Outbox;
 
 const DATA: u8 = 1;
 const SIZE: u8 = 2;
@@ -46,6 +37,72 @@ const TAB: u8 = 11;
 const TAB_CONTROLS: u8 = 0x80;
 const LEGACY_TAB: u8 = 0;
 const MAX_WRITE: usize = 16 << 20;
+
+/// A normal launch reattaches. An explicit program, directory or new window starts fresh.
+#[derive(Debug, Default)]
+pub struct Launch {
+    pub cwd: Option<PathBuf>,
+    pub command: Vec<String>,
+    pub new_tab: bool,
+    pub new_window: bool,
+    pub input: Option<String>,
+    pub grid: Option<(u16, u16)>,
+    pub appearance: Option<(bool, ColorScheme)>,
+}
+
+impl Launch {
+    pub(crate) fn message(&self, tag: u8) -> Vec<u8> {
+        let mut buf = vec![tag];
+        if tag == wire::ATTACH {
+            wire::number(&mut buf, SNAPSHOT_VERSION);
+            let (cols, rows) = self.grid.unwrap_or_default();
+            buf.extend(cols.to_le_bytes());
+            buf.extend(rows.to_le_bytes());
+            let appearance = match self.appearance {
+                None => 0,
+                Some((dark, scheme)) => {
+                    1 + u8::from(dark) + 2 * u8::from(scheme == ColorScheme::Dark)
+                }
+            };
+            buf.push(appearance | TAB_CONTROLS);
+            let cwd = std::env::current_dir().ok();
+            wire::text(
+                &mut buf,
+                cwd.as_deref().and_then(|p| p.to_str()).unwrap_or_default(),
+            );
+        }
+        buf.extend([u8::from(self.new_tab), u8::from(self.new_window)]);
+        let cwd = self.cwd.as_ref().map(|path| path.to_string_lossy());
+        wire::text(&mut buf, cwd.as_deref().unwrap_or_default());
+        wire::args(&mut buf, &self.command);
+        wire::text(&mut buf, self.input.as_deref().unwrap_or_default());
+        wire::command_path(&mut buf, &self.command);
+        buf
+    }
+
+    pub(crate) fn read(mut reader: Reader<'_>) -> io::Result<(Self, Option<String>)> {
+        let new_tab = reader.byte()? != 0;
+        let new_window = reader.byte()? != 0;
+        let path = reader.text()?;
+        let cwd = (!path.is_empty()).then(|| PathBuf::from(path));
+        let command = reader.args()?;
+        let text = reader.text()?;
+        let input = (!text.is_empty()).then(|| text.to_owned());
+        let search_path = reader.command_path(&command)?;
+        reader.end()?;
+        Ok((
+            Self {
+                cwd,
+                command,
+                new_tab,
+                new_window,
+                input,
+                ..Self::default()
+            },
+            search_path,
+        ))
+    }
+}
 
 fn attach(
     world: &mut World,
@@ -158,7 +215,6 @@ pub(crate) fn serve(
         let id = world.allocate().map_err(|e| io::Error::other(e.message))?;
         let view = Viewer {
             id,
-            remote_owner: None,
             focused: true,
             notify,
             dirty: true,
@@ -214,6 +270,91 @@ pub(crate) fn serve(
     output.map(drop)
 }
 
+fn input(server: &Server, world: &mut World, index: usize, mut message: Reader<'_>) -> Result<()> {
+    let tag = message.byte()?;
+    let session = world.sessions[index].id;
+    match tag {
+        TAB => crate::tabs::handle(server, world, index, message)?,
+        FOCUS => {
+            let focused = message.byte()? != 0;
+            if focused {
+                world.active = session;
+            }
+            if let Some(viewer) = &mut world.sessions[index].viewer {
+                viewer.focused = focused;
+            }
+        }
+        OPEN => crate::tabs::open(world, index, message, false)?,
+        CONFIG => {
+            let dark = message.byte()? != 0;
+            let scheme = if message.byte()? == 1 {
+                ColorScheme::Dark
+            } else {
+                ColorScheme::Light
+            };
+            world.configure(Some((dark, scheme)));
+        }
+        _ => {
+            let id = message.number()?;
+            let Some(pane) = world.panes.get_mut(&id).filter(|p| p.session == session) else {
+                return Ok(());
+            };
+            match tag {
+                DATA => pane.write(message.0)?,
+                VIEWPORT => {
+                    let grid = message.number()?;
+                    world.sessions[index].grid =
+                        Terminal::bounded_size(grid as u16, (grid >> 16) as u16);
+                }
+                SIZE => {
+                    let grid = message.number()?;
+                    let pixels = message.number()?;
+                    pane.resize(
+                        grid as u16,
+                        (grid >> 16) as u16,
+                        pixels as u16,
+                        (pixels >> 16) as u16,
+                    )?;
+                    if let Some(viewer) = &world.sessions[index].viewer {
+                        viewer.wake();
+                    }
+                }
+                CLEAR_SCREEN | CLEAR_HISTORY => {
+                    pane.process.with_terminal(|t| {
+                        if tag == CLEAR_SCREEN {
+                            t.clear_keeping_cursor_line();
+                        } else {
+                            t.clear_history();
+                        }
+                        pane.changes.lock().expect("change buffer").stop();
+                    });
+                    if let Some(viewer) = &world.sessions[index].viewer {
+                        viewer.wake();
+                    }
+                }
+                CLIPBOARD => {
+                    let selection = message.byte()?;
+                    let allowed = message.byte()? != 0;
+                    pane.process.with_terminal(|t| {
+                        if t.pending_clipboard_read() == Some(selection) {
+                            t.answer_clipboard_read(allowed.then_some(message.0));
+                        }
+                    });
+                }
+                FONT => {
+                    let size = f32::from_bits(message.number()?);
+                    let family = message.text()?;
+                    if size.is_finite() && family.len() <= 1024 {
+                        pane.process.with_terminal(|t| t.set_font(family, size));
+                    }
+                }
+                _ => return Err(Failure::invalid("unknown desktop message")),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A complete selection and split tree with one terminal per leaf.
 pub struct View {
     pub session: u32,
@@ -234,7 +375,7 @@ pub enum DisplayEvent {
     Closed,
 }
 
-pub(crate) struct Events {
+struct Events {
     send: SyncSender<DisplayEvent>,
     woken: Arc<AtomicBool>,
     wake: Box<dyn Fn() + Send + Sync>,
@@ -247,7 +388,7 @@ impl Events {
         }
     }
 
-    pub(crate) fn emit(&self, event: DisplayEvent) -> io::Result<()> {
+    fn emit(&self, event: DisplayEvent) -> io::Result<()> {
         self.send
             .send(event)
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
@@ -259,29 +400,25 @@ impl Events {
 /// Window-scoped stream. Dropping it detaches without terminating the session.
 pub struct Client {
     input: Arc<Outbox>,
-    remote: Option<Remote>,
     events: Receiver<DisplayEvent>,
     woken: Arc<AtomicBool>,
-    viewport: Cell<Option<(PaneId, (u16, u16))>>,
-    epoch: Cell<u64>,
+    viewport: Option<(PaneId, (u16, u16))>,
     current: Cell<(u32, PaneId)>,
     legacy: Cell<bool>,
     legacy_target: Cell<Option<u32>>,
-    requested_close: Cell<Option<u32>>,
 }
 
 impl Client {
     /// Starts the connection off the UI thread; layout and failures arrive via [`Self::poll`].
     pub fn attach(launch: Launch, wake: impl Fn() + Send + Sync + 'static) -> io::Result<Self> {
-        let remote = launch.remote.clone();
-        let (send, events) = mpsc::sync_channel(if remote.is_some() { 1 } else { 16 });
+        let (send, events) = mpsc::sync_channel(16);
         let woken = Arc::new(AtomicBool::new(false));
         let updates = Arc::new(Events {
             send,
             woken: Arc::clone(&woken),
             wake: Box::new(wake),
         });
-        let input = Arc::new(Outbox::new(remote.is_some()));
+        let input = Arc::new(Outbox::default());
         let handle = Arc::clone(&input);
         thread::Builder::new()
             .name("termy-view".into())
@@ -294,22 +431,19 @@ impl Client {
             })?;
         Ok(Self {
             input,
-            remote,
             events,
             woken,
-            viewport: Cell::new(None),
-            epoch: Cell::new(0),
+            viewport: None,
             current: Cell::new((0, 0)),
             legacy: Cell::new(false),
             legacy_target: Cell::new(None),
-            requested_close: Cell::new(None),
         })
     }
 
     /// Re-arms the wakeup and drains control changes. Output is already in the mirrors.
     pub fn poll(&self) -> impl Iterator<Item = DisplayEvent> + '_ {
         self.woken.store(false, Ordering::Release);
-        let error = self.input.take_error();
+        let error = self.input.pending.lock().expect("input queue").error.take();
         error
             .map(DisplayEvent::Error)
             .into_iter()
@@ -317,19 +451,6 @@ impl Client {
             .map(|mut event| {
                 if let DisplayEvent::Layout(view) = &mut event {
                     let tab = &view.tabs[view.active];
-                    let epoch = view.panes[&tab.focus].epoch;
-                    if self.epoch.replace(epoch) != epoch {
-                        self.viewport.set(None);
-                        self.requested_close.set(None);
-                    }
-                    if self.input.remote {
-                        view.confirm_close = view.confirm_close.take().filter(|(id, _)| {
-                            view.tab_target == Some(0) && self.requested_close.get() == Some(*id)
-                        });
-                        if view.tab_target.is_some() {
-                            self.requested_close.set(None);
-                        }
-                    }
                     let (session, _) = self.current.replace((view.session, tab.focus));
                     if !view.tab_controls {
                         self.legacy.set(true);
@@ -352,10 +473,6 @@ impl Client {
         self.legacy.get()
     }
 
-    pub fn remote(&self) -> Option<&Remote> {
-        self.remote.as_ref()
-    }
-
     fn tab_request(&self) -> Vec<u8> {
         let (session, pane) = self.current.get();
         let mut out = vec![TAB];
@@ -365,27 +482,13 @@ impl Client {
     }
 
     pub fn open_tab(&self, launch: Launch) -> bool {
-        if launch.remote.is_some() {
-            self.input.error("Cannot change servers with a tab request");
-            return false;
-        }
-        if self.input.remote {
-            if launch.cwd.is_some() || !launch.command.is_empty() || launch.input.is_some() {
-                self.input
-                    .error("Remote tabs start the host shell; launch data was not sent");
-                return false;
-            }
-            let mut out = self.tab_request();
-            out.push(0);
-            return self.input.send(self.epoch.get(), out);
-        }
         if self.legacy() {
             self.legacy_target.set(Some(0));
-            return self.input.send(0, launch.message(OPEN));
+            return self.input.send(launch.message(OPEN));
         }
         let mut out = self.tab_request();
         out.extend(launch.message(0));
-        self.input.send(0, out)
+        self.input.send(out)
     }
 
     pub fn tab(&self, action: TabAction) -> bool {
@@ -399,49 +502,36 @@ impl Client {
             wire::number(&mut out, self.current.get().1);
             action.encode(&mut out);
             self.legacy_target.set(wait);
-            return self.input.send(0, out) && wait.is_some();
+            return self.input.send(out) && wait.is_some();
         }
         let mut out = self.tab_request();
-        if self.input.remote
-            && let TabAction::Close(id) | TabAction::CloseSingle(id) = action
-        {
-            self.requested_close.set(Some(id));
-        }
         action.encode(&mut out);
-        self.input.send(self.epoch.get(), out)
+        self.input.send(out)
     }
 
     pub fn set_focused(&self, focused: bool) {
-        self.input
-            .send(self.epoch.get(), vec![FOCUS, u8::from(focused)]);
+        self.input.send(vec![FOCUS, u8::from(focused)]);
     }
 
     /// The unsplit area, for sizing new tabs and layouts while detached. Summing
     /// individual PTYs would accumulate their rounding, minimums and padding.
     pub fn viewport(&mut self, pane: PaneId, grid: (u16, u16)) {
-        if self.viewport.get() != Some((pane, grid)) {
+        if self.viewport != Some((pane, grid)) {
+            self.viewport = Some((pane, grid));
             let mut out = vec![VIEWPORT];
             wire::number(&mut out, pane);
             out.extend(grid.0.to_le_bytes());
             out.extend(grid.1.to_le_bytes());
-            if self.input.send(self.epoch.get(), out) {
-                self.viewport.set(Some((pane, grid)));
-            }
+            self.input.send(out);
         }
     }
 
     pub fn configure(&self, dark: bool, scheme: ColorScheme) {
-        if self.input.remote {
-            return;
-        }
-        self.input.send(
-            0,
-            vec![
-                CONFIG,
-                u8::from(dark),
-                u8::from(scheme == ColorScheme::Dark),
-            ],
-        );
+        self.input.send(vec![
+            CONFIG,
+            u8::from(dark),
+            u8::from(scheme == ColorScheme::Dark),
+        ]);
     }
 }
 
@@ -452,15 +542,6 @@ impl Drop for Client {
 }
 
 fn read_updates(launch: Launch, input: &Arc<Outbox>, updates: &Arc<Events>) -> io::Result<()> {
-    if let Some(remote) = launch.remote {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return crate::remote::view::run(remote, launch.grid.unwrap_or((80, 24)), input, updates);
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        return Err(io::Error::other(format!(
-            "cannot connect to {} on this platform",
-            remote.alias()
-        )));
-    }
     let mut socket = local::connect(Some(local::Mode::Automatic))?;
     input.connect(socket.try_clone()?)?;
     wire::send(&mut socket, &launch.message(wire::ATTACH))?;
@@ -472,7 +553,7 @@ fn read_updates(launch: Launch, input: &Arc<Outbox>, updates: &Arc<Events>) -> i
     thread::Builder::new()
         .name("termy-input".into())
         .spawn(move || {
-            while let Some(data) = output.next(0) {
+            while let Some(data) = output.next() {
                 if data[0] == LEGACY_TAB {
                     if let Err(error) = crate::tabs::legacy(Reader(&data[1..])) {
                         let _ = replies.emit(DisplayEvent::Error(error.message));
@@ -487,18 +568,6 @@ fn read_updates(launch: Launch, input: &Arc<Outbox>, updates: &Arc<Events>) -> i
         })?;
     let mut frames = frame::Receiver::default();
     while frames.read(&mut socket)? {
-        updates.publish(&mut frames, input, 0)?;
-    }
-    updates.emit(DisplayEvent::Closed)
-}
-
-impl Events {
-    pub(crate) fn publish(
-        &self,
-        frames: &mut frame::Receiver,
-        input: &Arc<Outbox>,
-        epoch: u64,
-    ) -> io::Result<()> {
         if frames.changed {
             let layout = &frames.layout;
             let panes = layout
@@ -509,14 +578,13 @@ impl Events {
                         id,
                         RemotePane {
                             id,
-                            epoch,
                             mirror: mirror.clone(),
                             input: Arc::clone(input),
                         },
                     )
                 })
                 .collect();
-            self.emit(DisplayEvent::Layout(View {
+            updates.emit(DisplayEvent::Layout(View {
                 session: layout.session,
                 active: layout.active,
                 tabs: layout.tabs.clone(),
@@ -528,29 +596,96 @@ impl Events {
             }))?;
         }
         for (id, text) in frames.typing.drain(..) {
-            self.emit(DisplayEvent::Type(id, text))?;
+            updates.emit(DisplayEvent::Type(id, text))?;
         }
         if let Some(error) = frames.error.take() {
-            self.emit(DisplayEvent::Error(error))?;
+            updates.emit(DisplayEvent::Error(error))?;
         }
-        self.notify();
+        updates.notify();
+    }
+    updates.emit(DisplayEvent::Closed)
+}
+
+#[derive(Default)]
+struct Outbox {
+    pending: Mutex<Pending>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct Pending {
+    socket: Option<Stream>,
+    queue: VecDeque<Vec<u8>>,
+    bytes: usize,
+    error: Option<String>,
+    closed: bool,
+}
+
+impl Outbox {
+    fn connect(&self, socket: Stream) -> io::Result<()> {
+        let mut pending = self.pending.lock().expect("input queue");
+        if pending.closed {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        pending.socket = Some(socket);
         Ok(())
+    }
+
+    fn close(&self) {
+        let mut pending = self.pending.lock().expect("input queue");
+        pending.closed = true;
+        pending.queue.clear();
+        self.ready.notify_one();
+        if let Some(socket) = pending.socket.take() {
+            local::disconnect(&socket);
+        }
+    }
+
+    fn send(&self, data: Vec<u8>) -> bool {
+        let mut pending = self.pending.lock().expect("input queue");
+        if pending.closed {
+            return false;
+        }
+        if data[0] == SIZE {
+            if let Some(old) = pending
+                .queue
+                .iter_mut()
+                .rev()
+                .find(|m| m.get(..5) == data.get(..5))
+            {
+                *old = data;
+                return true;
+            }
+        } else if data.len() + pending.bytes > MAX_WRITE + 16 || pending.queue.len() >= 4096 {
+            pending.error = Some("Server input queue is full; input was not sent".into());
+            return false;
+        }
+        pending.bytes += data.len();
+        pending.queue.push_back(data);
+        self.ready.notify_one();
+        true
+    }
+
+    fn next(&self) -> Option<Vec<u8>> {
+        let pending = self.pending.lock().expect("input queue");
+        let mut pending = self
+            .ready
+            .wait_while(pending, |p| p.queue.is_empty() && !p.closed)
+            .expect("input queue");
+        let data = pending.queue.pop_front()?;
+        pending.bytes -= data.len();
+        Some(data)
     }
 }
 
 /// A live, addressable terminal. Writes always target this ID, never a mutable index.
 pub struct RemotePane {
     id: PaneId,
-    epoch: u64,
     mirror: Mirror,
     input: Arc<Outbox>,
 }
 
 impl RemotePane {
-    pub fn is_network(&self) -> bool {
-        self.input.remote
-    }
-
     pub fn same_terminal(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.mirror.terminal, &other.mirror.terminal)
     }
@@ -566,20 +701,23 @@ impl RemotePane {
         result
     }
 
-    fn send(&self, tag: u8, payload: &[u8]) -> bool {
+    fn send(&self, tag: u8, payload: &[u8]) {
         if payload.len() > MAX_WRITE {
-            self.input.error("Input exceeds 16 MiB; nothing was sent");
-            return false;
+            self.input.pending.lock().expect("input queue").error =
+                Some("Input exceeds 16 MiB; nothing was sent".into());
+            return;
         }
         let mut buf = Vec::with_capacity(payload.len() + 5);
         buf.push(tag);
         wire::number(&mut buf, self.id);
         buf.extend(payload);
-        self.input.send(self.epoch, buf)
+        self.input.send(buf);
     }
 
-    pub fn write(&self, bytes: &[u8]) -> bool {
-        bytes.is_empty() || self.send(DATA, bytes)
+    pub fn write(&self, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            self.send(DATA, bytes);
+        }
     }
 
     pub fn resize(&self, cols: u16, rows: u16, px: (u16, u16)) {
@@ -604,18 +742,12 @@ impl RemotePane {
     }
 
     pub fn answer_clipboard(&self, selection: u8, data: Option<&[u8]>) {
-        if self.input.remote {
-            return;
-        }
         let mut bytes = vec![selection, u8::from(data.is_some())];
         bytes.extend(data.unwrap_or_default());
         self.send(CLIPBOARD, &bytes);
     }
 
     pub fn font(&self, family: &str, size: f32) {
-        if self.input.remote {
-            return;
-        }
         let mut buf = Vec::new();
         wire::number(&mut buf, size.to_bits());
         wire::text(&mut buf, family);

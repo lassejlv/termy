@@ -90,14 +90,9 @@ impl Output {
         } else {
             ("null".into(), "null".into())
         };
-        let viewer = if running && cfg!(target_os = "linux") {
-            r#","view_protocol":"termy-view/1""#
-        } else {
-            ""
-        };
         Self::new(
             if running { "running" } else { "stopped" },
-            format!(r#"{{"running":{running},"pid":{pid},"snapshot_version":{version}{viewer}}}"#),
+            format!(r#"{{"running":{running},"pid":{pid},"snapshot_version":{version}}}"#),
         )
     }
 

@@ -18,17 +18,6 @@ pub fn on_key(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
         s.tab_hints = hints;
         hinted |= relink(s, &ev.mods, modifier, pressed);
     }
-    if s.remote.is_some() {
-        if matches!(ev.key, RuneKey::Modifier { pressed: false, .. }) {
-            if s.taken.release(tx.physical_key(), &ev.key) {
-                return true;
-            }
-        } else if s.input_paused() {
-            s.taken.add(tx.physical_key(), &ev.key);
-        } else if tx.key_repeat() && s.taken.contains(tx.physical_key(), &ev.key) {
-            return true;
-        }
-    }
     if s.confirm.is_some() {
         // Its native dialog takes the answer; the terminal gets no keys meanwhile.
         s.taken.add(tx.physical_key(), &ev.key);
@@ -79,7 +68,6 @@ pub fn on_key(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
     // Lone modifier presses and releases reach the application only with kitty's "report all
     // keys"; otherwise they stay with the window (an Alt tap, a held modifier for a click).
     if matches!(ev.key, RuneKey::Modifier { .. })
-        && !s.waiting_for_tab()
         && s.pane().modes.kitty_flags & KittyFlags::REPORT_ALL_KEYS == 0
     {
         return hinted;
@@ -226,12 +214,10 @@ pub fn on_key_up(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
     if s.taken.release(tx.physical_key(), &ev.key) {
         return true;
     }
-    if tx.focused() == Some(crate::rename::FIELD)
-        || !s.waiting_for_tab() && s.pane().search.is_some()
-    {
+    if tx.focused() == Some(crate::rename::FIELD) || s.pane().search.is_some() {
         return hinted;
     }
-    if !s.waiting_for_tab() && s.pane().modes.kitty_flags & KittyFlags::REPORT_EVENT_TYPES == 0 {
+    if s.pane().modes.kitty_flags & KittyFlags::REPORT_EVENT_TYPES == 0 {
         if hinted {
             tx.instant();
         }
@@ -247,12 +233,8 @@ pub fn on_key_up(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
 pub struct Taken(Vec<(Option<PhysicalKeyCode>, RuneKey)>);
 
 impl Taken {
-    fn contains(&self, physical: Option<PhysicalKeyCode>, key: &RuneKey) -> bool {
-        self.0.iter().any(|taken| same(taken, physical, key))
-    }
-
     fn add(&mut self, physical: Option<PhysicalKeyCode>, key: &RuneKey) {
-        if !self.contains(physical, key) {
+        if !self.0.iter().any(|taken| same(taken, physical, key)) {
             self.0.push((physical, key.clone()));
         }
     }
@@ -278,11 +260,8 @@ fn same(
     physical: Option<PhysicalKeyCode>,
     key: &RuneKey,
 ) -> bool {
-    match (taken, physical, taken_key, key) {
-        (Some(a), Some(b), ..) => *a == b,
-        (_, _, RuneKey::Modifier { modifier: a, .. }, RuneKey::Modifier { modifier: b, .. }) => {
-            a == b
-        }
+    match (taken, physical) {
+        (Some(a), Some(b)) => *a == b,
         _ => taken_key == key,
     }
 }

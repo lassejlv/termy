@@ -48,11 +48,6 @@ impl Launch {
                     }
                 }
                 "--new-tab" => launch.tab = true,
-                "connect" => {
-                    return Err(
-                        "use termy connect NAME [--session s1] or ./connect for a directory".into(),
-                    );
-                }
                 "--working-directory" | "-d" | "--cwd" => match args.next() {
                     Some(dir) => launch.dir = Some(folder(Path::new(dir), cwd)),
                     None => return Err(format!("{arg} needs a folder")),
@@ -212,6 +207,8 @@ pub fn open_window(
     command: Vec<String>,
     input: Option<String>,
 ) {
+    static NEXT: AtomicU32 = AtomicU32::new(2);
+    let key = format!("termy-{}", NEXT.fetch_add(1, Ordering::Relaxed));
     let launch = termy_server::Launch {
         cwd,
         command,
@@ -219,12 +216,6 @@ pub fn open_window(
         new_window: true,
         ..Default::default()
     };
-    open(config, launch);
-}
-
-pub fn open(config: Config, launch: termy_server::Launch) {
-    static NEXT: AtomicU32 = AtomicU32::new(2);
-    let key = format!("termy-{}", NEXT.fetch_add(1, Ordering::Relaxed));
     let app = window(app::app(config, launch, None), &key);
     rune::open_window(WindowSpec::from_app(key, app));
 }

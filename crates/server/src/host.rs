@@ -292,17 +292,7 @@ impl Server {
 
     #[cfg(target_os = "linux")]
     pub fn sharing_stopped(&self) {
-        let mut world = self.world();
-        for index in 0..world.sessions.len() {
-            if world.sessions[index]
-                .viewer
-                .as_ref()
-                .is_some_and(|v| v.remote())
-            {
-                world.detach(index);
-            }
-        }
-        world.disconnected(Instant::now());
+        self.world().disconnected(Instant::now());
         self.changed.notify_all();
     }
 
@@ -315,12 +305,10 @@ impl Server {
             .session_index(pane.session)
             .and_then(|i| world.sessions[i].viewer.as_ref());
         pane.process.with_terminal(|t| {
-            if viewer.is_none_or(|v| v.remote()) {
+            if viewer.is_none() {
                 pane.unattended(t);
             }
-            if !viewer.is_some_and(|v| v.remote()) {
-                t.clear_damage();
-            }
+            t.clear_damage();
         });
         let exited = !pane.process.is_alive();
         if exited && !pane.keep && pane.readers == 0 {

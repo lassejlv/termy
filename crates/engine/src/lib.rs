@@ -41,8 +41,8 @@ pub use style::{Attrs, Color, Style, StyleId, Underline};
 pub use terminal::{
     Attention, BlockedKind, ClipboardCredential, ClipboardError, ClipboardMimeRead,
     ClipboardPolicy, ClipboardRead, ClipboardWrite, ColorScheme, Command, Context, ContextKind,
-    CursorShape, CursorState, Damage, DesktopNotification, DisplayEncoder, DisplayError, Event,
-    FontRequest, FullScreen, Hyperlink, Maximize, Occasion, Palette, PointerMode, PointerShape,
-    ProgramStatus, Progress, ProgressState, Rgb, Scroll, SecurityPolicy, StatusRecord, StatusState,
-    Terminal, TerminalOptions, Urgency, VisualRow, WindowOp, WindowState, encode_clipboard_reply,
+    CursorShape, CursorState, Damage, DesktopNotification, Event, FontRequest, FullScreen,
+    Hyperlink, Maximize, Occasion, Palette, PointerMode, PointerShape, ProgramStatus, Progress,
+    ProgressState, Rgb, Scroll, SecurityPolicy, StatusRecord, StatusState, Terminal,
+    TerminalOptions, Urgency, VisualRow, WindowOp, WindowState, encode_clipboard_reply,
 };

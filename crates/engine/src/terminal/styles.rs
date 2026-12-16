@@ -115,7 +115,6 @@ impl Terminal {
                 c.set_style(StyleId(new));
             }
         });
-        self.damage.display_baseline = false;
         if self.display_offset > 0 {
             self.damage.mark_all();
         }

@@ -23,22 +23,6 @@ impl Term {
     /// bell in the pane being looked at, tint the window; and how a pane looks (OSC 50 fonts,
     /// OSC 1337 badges, OSC 6 tab colours). Returns whether anything drawn changed.
     pub(crate) fn events(&mut self, now: f64, tx: &mut Tx) -> bool {
-        if self.remote.is_some() {
-            let mut changed = false;
-            for pane in self.tabs.iter_mut().flat_map(|t| &mut t.panes) {
-                pane.backend.with_terminal(|t| {
-                    t.drain_events().for_each(drop);
-                    if t.title() != pane.title {
-                        t.title().clone_into(&mut pane.title);
-                        changed = true;
-                    }
-                });
-            }
-            if changed {
-                self.update_title(tx);
-            }
-            return changed;
-        }
         let (mut bells, mut notified, mut resize, mut titled) =
             (Vec::new(), Vec::new(), None, false);
         let mut messages = Vec::new();
