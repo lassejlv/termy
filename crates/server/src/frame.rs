@@ -186,6 +186,17 @@ pub struct Mirror {
     pub cwd: Option<PathBuf>,
 }
 
+impl Mirror {
+    pub fn compact(&self) {
+        while self
+            .terminal
+            .lock()
+            .expect("display terminal")
+            .compact(1024)
+        {}
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct Layout {
     pub session: u32,
@@ -312,12 +323,7 @@ impl Receiver {
                 effects::deliver(&mut t, &self.events)?;
                 drop(t);
                 if pack {
-                    while mirror
-                        .terminal
-                        .lock()
-                        .expect("display terminal")
-                        .compact(1024)
-                    {}
+                    mirror.compact();
                 }
             }
         }

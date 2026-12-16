@@ -18,6 +18,7 @@ use crate::output::{Failure, Output, Reply, Result, Sharing};
 use crate::wire;
 
 const MAX_CONNECTIONS: usize = 8;
+pub(super) const MAX_VIEWERS: usize = MAX_CONNECTIONS - 2;
 const DENIED: &str = "Tailscale access denied";
 
 #[derive(PartialEq, Eq)]

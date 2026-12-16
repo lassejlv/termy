@@ -5,14 +5,13 @@ use crate::terminal::{CursorShape, CursorState, Modes, Palette, Rgb};
 
 const MAX_TITLE: usize = 512;
 
-fn safe_title(s: &str) -> bool {
-    !s.chars().any(|c| {
-        c.is_control()
-            || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-    })
-}
-
 impl DisplayEncoder {
+    /// Whether a character can be shown in a projected title or tab label.
+    pub fn allows_title_char(c: char) -> bool {
+        !c.is_control()
+            && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }
+
     pub(super) fn encode_state(&mut self, t: &Terminal, full: bool, out: &mut Vec<u8>) {
         let c = t.cursor();
         out.extend(c.x.to_le_bytes());
@@ -51,7 +50,11 @@ impl DisplayEncoder {
         out.extend(m.cell_size.1.to_le_bytes());
 
         let title = &t.title[..t.title.floor_char_boundary(MAX_TITLE)];
-        let title = if safe_title(title) { title } else { "" };
+        let title = if title.chars().all(Self::allows_title_char) {
+            title
+        } else {
+            ""
+        };
         let changed = full || title != self.title;
         out.push(changed as u8);
         if changed {
@@ -147,7 +150,7 @@ impl<'a> State<'a> {
         let title = if r.boolean()? {
             let n = r.u16()? as usize;
             let title = r.text(n)?;
-            if n > MAX_TITLE || !safe_title(title) {
+            if n > MAX_TITLE || !title.chars().all(DisplayEncoder::allows_title_char) {
                 return Err(INVALID);
             }
             Some(title)

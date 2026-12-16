@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::sync::{Arc, Mutex};
 
@@ -15,38 +15,65 @@ const DISPLAY_LIMIT: usize = DisplayEncoder::MAX_BYTES;
 pub(super) const CLOSED: u8 = 0;
 pub(super) const TOO_LARGE: u8 = 2;
 const FRAME: u8 = 1;
+const START: u8 = 3;
+const PART: u8 = 4;
+const RESYNC: u8 = 5;
 
 fn label(value: &str) -> io::Result<Option<String>> {
     if value.is_empty() {
         return Ok(None);
     }
     let mut name = command::name(value).map_err(|_| wire::invalid())?;
-    name.retain(|c| !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'));
-    Ok(Some(name))
+    name.retain(DisplayEncoder::allows_title_char);
+    Ok((!name.trim().is_empty()).then_some(name))
 }
 
 #[cfg(target_os = "linux")]
 mod send {
     use super::*;
     use crate::model::World;
+    use crate::pane::Pane;
 
     #[derive(Default)]
     pub(in crate::remote::view) struct Sender {
         encoders: BTreeMap<u32, DisplayEncoder>,
         seq: u32,
         data: Vec<u8>,
+        parts: VecDeque<u32>,
+        cursor: u32,
     }
 
     impl Sender {
+        pub fn more(&self) -> bool {
+            !self.parts.is_empty()
+        }
+
+        fn pane(&mut self, id: u32, pane: &Pane) -> io::Result<()> {
+            let encoder = self.encoders.entry(id).or_default();
+            let data = &mut self.data;
+            wire::number(data, id);
+            let len = data.len();
+            wire::number(data, 0);
+            pane.process.with_terminal(|t| {
+                pane.unattended(t);
+                encoder.encode(t, data).map_err(|_| wire::invalid())?;
+                pane.changes.lock().expect("change buffer").projected();
+                Ok::<_, io::Error>(())
+            })?;
+            let n = data.len() - len - 4;
+            if n > DISPLAY_LIMIT || data.len() > FRAME_LIMIT {
+                return Err(wire::invalid());
+            }
+            data[len..len + 4].copy_from_slice(&(n as u32).to_le_bytes());
+            Ok(())
+        }
+
         pub fn prepare(&mut self, world: &mut World, viewer: u32) -> io::Result<&[u8]> {
             let Some(index) = world.viewing(viewer) else {
                 return Ok(&[CLOSED]);
             };
             let session = &mut world.sessions[index];
             let view = session.viewer.as_mut().expect("attached window");
-            let controls = view.controls.as_mut().expect("network tab controls");
-            let reply = controls.target.take();
-            let changed = std::mem::take(&mut view.dirty) || reply.is_some();
             let data = &mut self.data;
             if data.capacity() > wire::DELTA_LIMIT {
                 *data = Vec::new();
@@ -55,9 +82,43 @@ mod send {
             data.push(FRAME);
             self.seq = self.seq.wrapping_add(1);
             wire::number(data, self.seq);
-            data.push(u8::from(view.error.take().is_some()));
+            if let Some(id) = self.parts.pop_front() {
+                let Some(pane) = world.panes.get(&id).filter(|p| p.session == session.id) else {
+                    return Ok(&[RESYNC]);
+                };
+                data[0] = PART;
+                self.pane(id, pane)?;
+                return Ok(&self.data);
+            }
+            let controls = view.controls.as_mut().expect("network tab controls");
+            let changed = std::mem::take(&mut view.dirty) || controls.target.is_some();
+            if changed {
+                self.encoders.retain(|id, _| world.panes.contains_key(id));
+                self.parts.extend(world.panes.iter().filter_map(|(&id, p)| {
+                    (p.session == session.id && !self.encoders.contains_key(&id)).then_some(id)
+                }));
+                if self.encoders.len() + self.parts.len() > PANE_LIMIT {
+                    return Err(wire::invalid());
+                }
+            }
+            let defer = self.parts.len() > 1
+                || self
+                    .parts
+                    .front()
+                    .is_some_and(|&id| controls.target.is_some_and(|p| p != id));
+            let (reply, confirm, error) = if defer {
+                view.wake();
+                (None, None, false)
+            } else {
+                (
+                    controls.target.take(),
+                    controls.confirm.take(),
+                    view.error.take().is_some(),
+                )
+            };
+            data.push(u8::from(error));
             wire::number(data, reply.unwrap_or(u32::MAX));
-            let (confirm, program) = controls.confirm.take().unwrap_or_default();
+            let (confirm, program) = confirm.unwrap_or_default();
             wire::number(data, confirm);
             wire::text(
                 data,
@@ -65,7 +126,7 @@ mod send {
                     ""
                 } else if program.trim().is_empty()
                     || program.len() > 256
-                    || program.chars().any(char::is_control)
+                    || !program.chars().all(DisplayEncoder::allows_title_char)
                 {
                     "A program"
                 } else {
@@ -73,15 +134,6 @@ mod send {
                 },
             );
             if changed {
-                self.encoders.retain(|id, _| world.panes.contains_key(id));
-                let count = world
-                    .panes
-                    .values()
-                    .filter(|p| p.session == session.id)
-                    .count();
-                if count > PANE_LIMIT {
-                    return Err(wire::invalid());
-                }
                 wire::number(data, session.tabs.len() as u32);
                 wire::number(data, session.id);
                 wire::number(data, session.active as u32);
@@ -91,32 +143,36 @@ mod send {
                     wire::number(data, tab.focus);
                     frame::node(data, &tab.root);
                 }
+                if self.parts.len() > 1 {
+                    data[0] = START;
+                    return Ok(&self.data);
+                }
             } else {
                 wire::number(data, 0);
             }
-            for (&id, pane) in &world.panes {
-                if pane.session != session.id
+            let first = self
+                .parts
+                .pop_front()
+                .or_else(|| reply.filter(|&id| id == session.tabs[session.active].focus));
+            if let Some(id) = first {
+                self.pane(id, &world.panes[&id])?;
+            }
+            let start = self.cursor;
+            for (&id, pane) in world.panes.range(start..).chain(world.panes.range(..start)) {
+                if Some(id) == first
+                    || pane.session != session.id
                     || !pane.changes.lock().expect("change buffer").pending()
                 {
                     continue;
                 }
-                let encoder = self.encoders.entry(id).or_default();
-                wire::number(data, id);
-                let len = data.len();
-                wire::number(data, 0);
-                pane.process.with_terminal(|t| {
-                    pane.unattended(t);
-                    encoder.encode(t, data).map_err(|_| wire::invalid())?;
-                    pane.changes.lock().expect("change buffer").projected();
-                    Ok::<_, io::Error>(())
-                })?;
-                let n = data.len() - len - 4;
-                if n > DISPLAY_LIMIT || data.len() > FRAME_LIMIT {
-                    return Err(wire::invalid());
+                if self.data.len() + 8 + DISPLAY_LIMIT > FRAME_LIMIT {
+                    self.cursor = id;
+                    view.wake();
+                    break;
                 }
-                data[len..len + 4].copy_from_slice(&(n as u32).to_le_bytes());
+                self.pane(id, pane)?;
             }
-            Ok(data)
+            Ok(&self.data)
         }
     }
 }
@@ -127,6 +183,7 @@ pub(super) use send::Sender;
 pub(super) struct Receiver {
     session: u32,
     next: u32,
+    parts: VecDeque<u32>,
     pub frame: frame::Receiver,
 }
 
@@ -138,8 +195,13 @@ impl Receiver {
         Self {
             session,
             next: 1,
+            parts: VecDeque::new(),
             frame,
         }
+    }
+
+    pub fn more(&self) -> bool {
+        !self.parts.is_empty()
     }
 
     pub fn apply(&mut self, bytes: &[u8]) -> io::Result<bool> {
@@ -152,15 +214,38 @@ impl Receiver {
                 "session exceeds remote display limits",
             ));
         }
-        let mut r = Reader(bytes);
-        if r.byte()? != FRAME {
-            return Err(wire::invalid());
+        if bytes == [RESYNC] {
+            return Err(io::ErrorKind::ConnectionReset.into());
         }
+        let mut r = Reader(bytes);
+        let kind = r.byte()?;
         if r.number()? != self.next {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionReset,
                 "display update out of order",
             ));
+        }
+        if let Some(&pane) = self.parts.front() {
+            if kind != PART || id(&mut r)? != pane {
+                return Err(wire::invalid());
+            }
+            let n = r.number()? as usize;
+            let payload = r.take(n)?;
+            r.end()?;
+            let mirror = &self.frame.layout.panes[&pane];
+            mirror
+                .terminal
+                .lock()
+                .expect("unpublished display")
+                .apply_display(payload)
+                .map_err(|_| wire::invalid())?;
+            mirror.compact();
+            self.next = self.next.wrapping_add(1);
+            self.parts.pop_front();
+            return Ok(true);
+        }
+        if !matches!(kind, FRAME | START) {
+            return Err(wire::invalid());
         }
         let error = match r.byte()? {
             0 => None,
@@ -196,10 +281,23 @@ impl Receiver {
                 return Err(wire::invalid());
             }
         }
-        if visible
+        let mut added = visible
             .panes
             .keys()
-            .any(|id| !layout.panes.contains_key(id) && !payloads.contains_key(id))
+            .filter(|id| !layout.panes.contains_key(id));
+        if kind == START {
+            if !payloads.is_empty()
+                || tab_target.is_some()
+                || confirm != 0
+                || added.clone().take(2).count() < 2
+            {
+                return Err(wire::invalid());
+            }
+            self.parts.extend(added.copied());
+        } else if added.any(|id| !payloads.contains_key(id))
+            || tab_target.is_some_and(|id| {
+                id == visible.tabs[visible.active].focus && !payloads.contains_key(&id)
+            })
         {
             return Err(wire::invalid());
         }
@@ -211,9 +309,12 @@ impl Receiver {
             let mut updates: Vec<_> = guards
                 .iter_mut()
                 .map(|t| &mut **t)
-                .zip(payloads.into_values())
+                .zip(payloads.values().copied())
                 .collect();
             Terminal::apply_displays(&mut updates).map_err(|_| wire::invalid())?;
+        }
+        for pane in payloads.keys() {
+            visible.panes[pane].compact();
         }
         self.frame.changed = next.is_some();
         if let Some(layout) = next {
@@ -312,6 +413,60 @@ mod tests {
         wire::number(&mut bytes, data.len() as u32);
         bytes.extend(data);
         bytes
+    }
+
+    #[test]
+    fn multipart_layout_requires_each_missing_pane_once_in_order() {
+        let mut start = header(1, 1);
+        start[0] = START;
+        wire::number(&mut start, 2);
+        wire::text(&mut start, "build\u{202e}");
+        wire::number(&mut start, 3);
+        frame::node(
+            &mut start,
+            &Node::Split {
+                axis: crate::layout::Axis::Row,
+                ratio: 0.5,
+                children: Box::new([Node::Pane(4), Node::Pane(3)]),
+            },
+        );
+        let mut source = Terminal::new(Default::default());
+        let mut data = Vec::new();
+        DisplayEncoder::default()
+            .encode(&mut source, &mut data)
+            .unwrap();
+        let part = |seq, pane| {
+            let mut bytes = vec![PART];
+            wire::number(&mut bytes, seq);
+            wire::number(&mut bytes, pane);
+            wire::number(&mut bytes, data.len() as u32);
+            bytes.extend_from_slice(&data);
+            bytes
+        };
+        let mut receiver = Receiver::new(1);
+        assert!(receiver.apply(&part(1, 3)).is_err());
+        let mut premature = start.clone();
+        premature[6..10].copy_from_slice(&3u32.to_le_bytes());
+        assert!(receiver.apply(&premature).is_err());
+        assert!(receiver.apply(&start).unwrap());
+        assert!(receiver.more());
+        assert_eq!(receiver.frame.layout.tabs[0].name.as_deref(), Some("build"));
+        for bad in [part(2, 4), part(2, 5), part(3, 3), one(&data)] {
+            assert!(receiver.apply(&bad).is_err());
+        }
+        assert!(receiver.apply(&part(2, 3)).unwrap());
+        assert!(receiver.more());
+        assert!(receiver.apply(&part(3, 3)).is_err());
+        let mut extra = part(3, 4);
+        extra.push(0);
+        assert!(receiver.apply(&extra).is_err());
+        assert!(receiver.apply(&part(3, 4)).unwrap());
+        assert!(!receiver.more());
+        assert!(receiver.apply(&part(4, 4)).is_err());
+        assert_eq!(
+            receiver.apply(&[RESYNC]).unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset
+        );
     }
 
     #[test]

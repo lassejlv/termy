@@ -9,14 +9,15 @@ use std::time::Instant;
 use rustls::{ServerConnection, StreamOwned};
 
 use super::{
-    ACCEPTED, Attachment, BUSY, DRAINING, FAILED, HELLO_LIMIT, LIMIT, MISSING, RESTARTED, Request,
-    frames,
+    ACCEPTED, Attachment, BUSY, DRAINING, FAILED, FULL, HELLO_LIMIT, LIMIT, MISSING, RESTARTED,
+    Request, frames,
 };
 use crate::command::{INPUT_LIMIT, Kind, Open};
 use crate::desktop;
 use crate::host::Server;
 use crate::model::{MAX_REMOTE_PANES, Viewer, World};
 use crate::output::Result;
+use crate::remote::sharing::MAX_VIEWERS;
 use crate::remote::stream::{self, Grant};
 use crate::remote::{tls, unavailable};
 use crate::wire::{self, Reader};
@@ -38,9 +39,22 @@ fn claim(
         aws_lc_rs::rand::fill(&mut nonce).map_err(|_| FAILED)?;
         nonce
     };
+    let allocate = |world: &mut World| {
+        if world
+            .sessions
+            .iter()
+            .filter_map(|s| s.viewer.as_ref())
+            .filter(|v| v.remote())
+            .count()
+            >= MAX_VIEWERS
+        {
+            return Err(FULL);
+        }
+        world.allocate().map_err(|_| LIMIT)
+    };
     let (viewer, at) = match request {
         Request::New(grid) => {
-            let viewer = world.allocate().map_err(|_| LIMIT)?;
+            let viewer = allocate(world)?;
             let open = Open {
                 cwd: Some(home.to_owned()),
                 grid: Some(grid),
@@ -68,7 +82,7 @@ fn claim(
             {
                 return Err(LIMIT);
             }
-            let viewer = world.allocate().map_err(|_| LIMIT)?;
+            let viewer = allocate(world)?;
             world.detach(index);
             (viewer, world.current(index))
         }
@@ -187,7 +201,7 @@ pub(in crate::remote) fn serve(
             .spawn_scoped(scope, move || {
                 let mut sender = frames::Sender::default();
                 loop {
-                    let closed = changes.recv().is_err();
+                    let closed = !sender.more() && changes.recv().is_err();
                     if revoked.load(Ordering::Acquire) || grant.check().is_err() {
                         break;
                     }
@@ -253,5 +267,123 @@ mod tests {
         let (other, _) = open(&mut world, exact, [4; 16]).unwrap();
         assert_eq!(open(&mut world, resume, [4; 16]), Err(BUSY));
         assert_eq!(world.viewing(other), Some(at.session));
+    }
+
+    #[test]
+    fn a_session_with_four_full_sized_images_can_reattach_without_an_oversized_frame() {
+        let mut world = World::new(mpsc::channel().0, Mode::Persistent, Default::default());
+        let open = || Open {
+            command: vec!["/bin/cat".into()],
+            ..Open::default()
+        };
+        let at = world.create(Kind::Session, None, open()).unwrap();
+        for _ in 1..4 {
+            world.create(Kind::Tab, Some(at), open()).unwrap();
+        }
+        for pane in world.panes.values() {
+            pane.process.with_terminal(|t| {
+                t.feed(b"\x1b[?80h\x1bPq\"1;1;2048;1024#1@\x1b\\");
+                assert_eq!(t.image_count(), 1);
+            });
+        }
+        let session = world.sessions[at.session].id;
+        let (viewer, _) = claim(
+            &mut world,
+            Request::Exact(session),
+            [3; 16],
+            Path::new("/"),
+            mpsc::sync_channel(1).0,
+        )
+        .unwrap();
+        let mut sender = frames::Sender::default();
+        let mut receiver = frames::Receiver::new(session);
+        let mut total = 0;
+        for _ in 0..5 {
+            let packet = sender.prepare(&mut world, viewer).unwrap();
+            assert!(packet.len() <= frames::FRAME_LIMIT);
+            total += packet.len();
+            assert!(receiver.apply(packet).unwrap());
+            assert_eq!(sender.more(), receiver.more());
+            if !receiver.more() {
+                break;
+            }
+        }
+        assert!(!receiver.more());
+        assert!(total > frames::FRAME_LIMIT);
+        assert_eq!(receiver.frame.layout.panes.len(), 4);
+        for pane in receiver.frame.layout.panes.values() {
+            assert_eq!(pane.terminal.lock().unwrap().image_count(), 1);
+        }
+        for pane in world.panes.values() {
+            pane.process.with_terminal(|t| {
+                t.feed(b"\x1bcnew\x1b[?80h\x1bPq\"1;1;2048;1024#2@\x1b\\");
+                pane.changes.lock().unwrap().stop();
+            });
+        }
+        for _ in 0..2 {
+            let packet = sender.prepare(&mut world, viewer).unwrap();
+            assert!(packet.len() <= frames::FRAME_LIMIT);
+            assert!(receiver.apply(packet).unwrap());
+            assert!(!receiver.more());
+        }
+        for pane in receiver.frame.layout.panes.values() {
+            let t = pane.terminal.lock().unwrap();
+            assert_eq!(t.image_count(), 1);
+            assert!(t.text().contains("new"));
+        }
+    }
+
+    #[test]
+    fn a_tab_ack_never_overtakes_the_target_modes_during_multipart_changes() {
+        let mut world = World::new(mpsc::channel().0, Mode::Persistent, Default::default());
+        let open = || Open {
+            command: vec!["/bin/cat".into()],
+            ..Open::default()
+        };
+        let at = world.create(Kind::Session, None, open()).unwrap();
+        let session = world.sessions[at.session].id;
+        let (viewer, _) = claim(
+            &mut world,
+            Request::Exact(session),
+            [5; 16],
+            Path::new("/"),
+            mpsc::sync_channel(1).0,
+        )
+        .unwrap();
+        let mut sender = frames::Sender::default();
+        let mut receiver = frames::Receiver::new(session);
+        receiver
+            .apply(sender.prepare(&mut world, viewer).unwrap())
+            .unwrap();
+        world.create(Kind::Tab, Some(at), open()).unwrap();
+        world.create(Kind::Tab, Some(at), open()).unwrap();
+        world.select(at, Some(at.session));
+        let pane = &world.panes[&at.pane];
+        pane.process.with_terminal(|t| {
+            t.feed(b"\x1b[?2004h");
+            pane.changes.lock().unwrap().stop();
+        });
+        world.sessions[at.session]
+            .viewer
+            .as_mut()
+            .unwrap()
+            .controls
+            .as_mut()
+            .unwrap()
+            .target = Some(at.pane);
+        for _ in 0..4 {
+            receiver
+                .apply(sender.prepare(&mut world, viewer).unwrap())
+                .unwrap();
+            if !receiver.more() && receiver.frame.tab_target == Some(at.pane) {
+                let t = receiver.frame.layout.panes[&at.pane]
+                    .terminal
+                    .lock()
+                    .unwrap();
+                assert!(t.input_modes().bracketed_paste);
+                return;
+            }
+        }
+        panic!("acknowledgement lost");
     }
 }

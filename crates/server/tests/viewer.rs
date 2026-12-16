@@ -218,6 +218,16 @@ fn exercise() {
     assert!(fresh.client.tab(TabAction::Select(limited.tabs[0].id)));
     fresh.until(|v| v.active == 0 && v.tabs.len() == 16);
     drop(fresh);
+    let mut others = Vec::new();
+    for _ in 0..6 {
+        let mut viewer = Window::new(None);
+        viewer.until(|_| true);
+        others.push(viewer);
+    }
+    let sessions = ctl(&["session", "list"]);
+    assert!(Window::new(None).disconnect().contains("window limit"));
+    assert_eq!(ctl(&["session", "list"]), sessions);
+    drop(others);
     let mut window = Window::new(Some("s1"));
     window.until(displayed);
     host("restart");

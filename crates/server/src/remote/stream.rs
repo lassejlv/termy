@@ -38,7 +38,7 @@ impl<'a> Grant<'a> {
 pub(super) struct Reader {
     conn: Arc<Mutex<Connection>>,
     transport: BufReader<Transport>,
-    first_display: bool,
+    expecting: bool,
 }
 
 pub(super) struct Writer {
@@ -58,13 +58,13 @@ pub(super) fn split(conn: Connection, transport: Transport) -> io::Result<(Reade
     )?;
     #[cfg(target_os = "linux")]
     socket.set_tcp_user_timeout(Some(Duration::from_secs(15)))?;
-    let first_display = matches!(conn, Connection::Client(_));
+    let expecting = matches!(conn, Connection::Client(_));
     let conn = Arc::new(Mutex::new(conn));
     Ok((
         Reader {
             conn: Arc::clone(&conn),
             transport: BufReader::with_capacity(16 << 10, transport),
-            first_display,
+            expecting,
         },
         Writer {
             conn,
@@ -75,8 +75,12 @@ pub(super) fn split(conn: Connection, transport: Transport) -> io::Result<(Reade
 }
 
 impl Reader {
+    pub fn expect_frame(&mut self) {
+        self.expecting = true;
+    }
+
     pub fn receive(&mut self, buf: &mut Vec<u8>, limit: usize) -> io::Result<()> {
-        if std::mem::take(&mut self.first_display) {
+        if std::mem::take(&mut self.expecting) {
             self.transport.get_mut().start_frame();
         } else {
             self.transport.get_mut().wait(None);

@@ -89,8 +89,12 @@ impl Window<'_> {
                         if !frames.apply(&reply)? {
                             return Ok(());
                         }
-                        self.events.publish(&mut frames.frame, self.input, epoch)?;
-                        self.delay = FIRST_RETRY;
+                        if frames.more() {
+                            reader.expect_frame();
+                        } else {
+                            self.events.publish(&mut frames.frame, self.input, epoch)?;
+                            self.delay = FIRST_RETRY;
+                        }
                         if reply.capacity() > wire::DELTA_LIMIT {
                             reply = Vec::new();
                         }

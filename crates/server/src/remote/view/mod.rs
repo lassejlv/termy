@@ -21,6 +21,7 @@ const RESTARTED: u8 = 3;
 const LIMIT: u8 = 4;
 const FAILED: u8 = 5;
 const DRAINING: u8 = 6;
+const FULL: u8 = 7;
 const HELLO_LIMIT: usize = 1 + 16 + 4 + 16;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -105,10 +106,11 @@ impl Request {
             }
             MISSING => "Session not found. Check the session ID with ctl.",
             BUSY => "Session already open. Close its other window first.",
-            DRAINING if matches!(self, Self::Resume(_)) => {
+            DRAINING | FULL if matches!(self, Self::Resume(_)) => {
                 r.end()?;
                 return Err(io::ErrorKind::WouldBlock.into());
             }
+            FULL => "Remote window limit reached. Close another remote window first.",
             RESTARTED => "Server restarted. Check the new sessions before connecting again.",
             LIMIT => "Session exceeds the remote display limits.",
             FAILED => "The server could not open the session.",

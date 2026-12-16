@@ -11,6 +11,7 @@ use crate::wire::{self, Reader};
 #[derive(Clone, Debug)]
 pub struct Remote {
     pub(crate) alias: String,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) session: Option<u32>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) profile: crate::remote::Profile,
@@ -60,6 +61,7 @@ impl Remote {
 
     pub fn fresh(&self) -> Self {
         Self {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             session: None,
             ..self.clone()
         }
