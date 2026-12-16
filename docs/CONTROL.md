@@ -63,7 +63,7 @@ Run `termy ctl ls` to check the connection. If you don’t see the window’s se
 
 ### 1. Check both machines
 
-Install the current Termy CLI on both machines. The [Linux package](#headless-linux-install) can be either the client or the host. On a Mac use the [desktop CLI](#install-the-cli-on-macos). This is CLI access only; a window still connects locally.
+Install Termy on both machines. The [Linux package](#headless-linux-install) can be the host or a command-line client. Opening a remote window needs the Mac or Linux **desktop** executable on the client. On a Mac use the [desktop CLI](#install-the-cli-on-macos).
 
 Both machines must already be signed in to [Tailscale](https://tailscale.com/docs/install). Use a current release with `status --json` and `whois --json`. On Linux use the system daemon, `/usr/bin/tailscale`, and the kernel `tailscale0` interface (Linux 5.7+ with unprivileged interface binding). Keep Tailscale's [anti-spoofing rules](https://tailscale.com/docs/reference/netfilter-modes) enabled. On macOS install [Tailscale](https://tailscale.com/docs/reference/tailscale-cli?tab=macos) in `/Applications/Tailscale.app`. No Tailscale auth key, admin token, SSH, proxy, Serve or public port is needed by Termy.
 
@@ -108,7 +108,33 @@ Put `--server NAME` immediately after `ctl`, then use the documented [commands](
 
 The [JSON and exit contracts](#machine-readable-results) are the same, including `run --wait`. An unknown alias, changed node or key, missing daemon, offline server, denied connection or incompatible protocol fails instead of starting or using a local server. An interrupted command may already have run. **Check before retrying**; Termy never replays it. IDs are only stable until that host exits.
 
-### 4. Stop sharing or replace a pin
+### 4. Open a remote window
+
+Use `termy --help` to check the desktop lists `connect`. Check `termy ctl --server build status --json` for `"view_protocol":"termy-view/1"`. If it's missing, the running host supports only the earlier CLI protocol. Updating a file on disk doesn't replace a running process. Keep using `ctl` until it's safe to [upgrade the host](#tabs-in-the-window).
+
+```sh
+termy connect build                 # fresh session on build, in the host user's home
+termy ctl --server build ls --json  # in another local terminal; look for attached: false
+termy connect build --session s1    # use the ID of a detached session on build
+```
+
+Each invocation opens its own window. Check the alias and session ID at the bottom before typing. An explicit ID never creates a session, takes over a busy viewer or falls back to a local shell. The window stays on that session: changing the server's selected session doesn't swap a remote window. Use a separate `connect` for another session. An ordinary `termy` launch and `--new-tab` target **local** windows only.
+
+Use the [normal tab controls](#tabs-in-the-window) in the remote window. New tabs use the host shell. New Window opens a fresh session on that same server. Use `ctl` for sessions and splits. For example, from a second terminal on the client, substitute the session shown in your window:
+
+```sh
+pane=$(termy ctl --server build split -s s1 right) &&
+  termy ctl --server build resize -p "$pane" 40 --axis horizontal &&
+  termy ctl --server build send -p "$pane" --enter 'uname -s'
+```
+
+**Closing the window detaches. Closing a tab ends its programs.** Output continues while detached. Reattach with `--session` to see the current state. If the connection drops, input pauses and Termy retries with increasing delays up to eight seconds. It checks the saved profile, Tailscale identities and service key again, and resumes only the same running server instance and session. If the server restarted, the session ended or somebody else attached, check `ls` before reconnecting. No pending typing, paste or tab request is replayed. Check what actually ran before trying again, especially if an initial connection broke before it returned a session ID.
+
+The host runs the programs, answers terminal queries and handles image files. You can select, search, copy and paste deliberately. Programs cannot read or write the viewer clipboard, open local links, trigger desktop notifications or manipulate local files through the display stream. Drops, local startup commands, `PATH`, configuration and working directories are not sent. A paste is sent to the remote account like typed input.
+
+One host accepts up to six remote windows, leaving room for CLI connections. A window supports 16 panes across all tabs, 1 MiB per input and 32 MiB per frame. A large initial view arrives in parts. The display keeps up to 10,000 recent history rows per pane, within 524,288 cells including the screen, and up to 8 MiB of committed image pixels per pane. Oversized images are omitted; this is a view of the current pixels, not a replay of image animations. A session over the display limits still works with `ctl`. Use `capture --history` for more history, subject to the host's own limits.
+
+### 5. Stop sharing or replace a pin
 
 ```sh
 termy server unshare          # on the host: disconnect remote clients, keep PTYs
@@ -127,7 +153,7 @@ An automatically started server stops after 10 seconds with **no sessions and no
 
 Run `termy server start` (or `termy ctl start`) to start a server without a window or shell. A server started this way stays running when empty. If a server is already running, either command reuses it without changing its settings or idle behavior.
 
-The existing `termy DIR`, `termy --working-directory DIR`, `termy -e PROGRAM ARG...` and `termy --new-tab` launches still work. A directory or program requests a fresh terminal, not a different command in the shell you left running. A second ordinary launch opens another window. Use `./ctl`, `./server` or `./remote` for relative directories with those names.
+The existing `termy DIR`, `termy --working-directory DIR`, `termy -e PROGRAM ARG...` and `termy --new-tab` launches still work. A directory or program requests a fresh terminal, not a different command in the shell you left running. A second ordinary launch opens another window. Use `./ctl`, `./server`, `./remote` or `./connect` for relative directories with those names.
 
 To start a session before opening the desktop, or to run a job with no GUI:
 
@@ -151,7 +177,7 @@ termy ctl pane close "$job"
 
 Use at most one ID selector. Each child gets `TERMY_SESSION`, `TERMY_TAB` and `TERMY_PANE`. With no explicit ID, a command run inside Termy targets its **calling pane**. From another terminal it targets the current selection. `termy ctl whoami` prints all three IDs. `whoami --current` can differ after a switch.
 
-Creating a session, tab or split normally selects it. `--no-focus` leaves the selection alone (the first session is always selected). Switching a session changes which panes the window displays; if the target is in another window, the windows exchange sessions. A detached server remembers the selected session for the next normal launch. Sending input, waiting and capturing by ID never take focus.
+Creating a session, tab or split normally selects it. `--no-focus` leaves the selection alone (the first session is always selected). Switching between local sessions changes which panes the window displays; if the target is in another local window, the windows exchange sessions. [Remote windows](#4-open-a-remote-window) stay on their own session. A detached server remembers the selected session for the next normal launch. Sending input, waiting and capturing by ID never take focus.
 
 When you start `run` **inside** Termy, the job gets focus while it runs. If it is still selected when it exits, focus returns to your calling pane so you can issue the next command. Its output remains available by ID. `--no-focus` keeps the job in the background throughout.
 
@@ -205,7 +231,7 @@ Valid `ctl` commands, even `ls`, start a missing server automatically except `st
 
 Programs inherit the server's environment plus the shell configuration and Termy IDs. For explicit commands the launcher also supplies its `PATH`, unless overridden by the shell configuration. Other changes in the calling shell are not forwarded. Pass overrides explicitly, e.g. `termy ctl run -- env MODE=test make`.
 
-`new` and `split` also take `-- PROGRAM ARG...` in place of the interactive shell. Their panes disappear on exit, unlike `run`. An empty tab and then an empty session disappear with the last pane. The last shell exiting closes its window. Closing a session explicitly can show another detached session in its place. Close a retained `run` pane when finished inspecting it.
+`new` and `split` also take `-- PROGRAM ARG...` in place of the interactive shell. Their panes disappear on exit, unlike `run`. An empty tab and then an empty session disappear with the last pane. The last shell exiting closes its window. Closing a session explicitly can show another detached session in a local window, never in a remote one. Close a retained `run` pane when finished inspecting it.
 
 For literal flags use `send -- -h` or `wait -- --done`. For command lines requiring shell syntax, pass the shell explicitly after `--` or send text to an existing shell. A PTY can echo input before a command has run; use `run --wait` for a completion status, or wait for an output marker not present literally in the input, as above. Screen and history are bounded: output overwritten by a full-screen program or evicted from scrollback is not a durable log.
 

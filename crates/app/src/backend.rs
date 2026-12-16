@@ -99,16 +99,17 @@ impl Backend {
         Some(deadline.saturating_duration_since(now))
     }
 
-    pub fn write(&mut self, bytes: &[u8]) {
+    pub fn write(&mut self, bytes: &[u8]) -> bool {
         match self {
             Backend::Pending(pending) => {
                 if pending.len() + bytes.len() <= 16 << 20 {
                     pending.extend(bytes);
                 } else {
                     eprintln!("termy: startup input exceeds 16 MiB; input was not sent");
+                    return false;
                 }
             }
-            Backend::Remote(pane) => pane.write(bytes),
+            Backend::Remote(pane) => return pane.write(bytes),
             #[cfg(test)]
             Backend::Live(session) => session.write(bytes),
             Backend::Local(local) => {
@@ -118,6 +119,7 @@ impl Backend {
                 }
             }
         }
+        true
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16, px: (u16, u16)) {

@@ -8,7 +8,7 @@ import time
 from tailnet import CLIENT, HOST, MODE, setup
 
 
-def test(host_binary, runner):
+def test(host_binary, runner, test_name="isolated_remote_window"):
     with open(host_binary, "rb") as host_file, open(runner, "rb") as tests:
         child, ns = setup()
         for source, name in [(host_file, "termy"), (tests, "viewer")]:
@@ -41,7 +41,7 @@ def test(host_binary, runner):
                               "--fingerprint", status["fingerprint"]))
         assert host("ctl", "session", "new", "existing", "--", "/bin/sh", "-i") == "s1"
         proc = sp.Popen(command(CLIENT, "TERMY_VIEW_FIXTURE=1", "/tmp/viewer", "--ignored",
-                                "--exact", "isolated_remote_window", "--nocapture"),
+                                "--exact", test_name, "--nocapture"),
                         text=True, stdout=sp.PIPE, stdin=sp.PIPE)
         for line in proc.stdout:
             if not line.startswith("fixture:"):

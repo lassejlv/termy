@@ -34,7 +34,7 @@ impl Term {
                 _ => return,
             }
         }
-        if self.waiting_for_tab() && (self.remote.is_some() || action != Action::Paste) {
+        if self.waiting_for_tab() && action != Action::Paste {
             self.tab_input(crate::tab_input::Input::Action(action));
             return;
         }

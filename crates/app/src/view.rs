@@ -43,12 +43,10 @@ pub fn view(s: &Term, cx: &mut Cx<Term>) -> El {
     let bg = color(s.tab().focused().screen.window_bg);
     let blur = backdrop::blur(&s.config.window, cx);
     let alpha = backdrop::alpha(blur, s.config.window.opacity);
-    let mut root = col()
-        .key("window")
-        .w_full()
-        .h_full()
-        .fill(bg.alpha(alpha))
-        .on_paste(on_paste);
+    let mut root = col().key("window").w_full().h_full().fill(bg.alpha(alpha));
+    if s.remote.is_none() {
+        root = root.on_paste(on_paste);
+    }
     if cfg!(target_os = "macos") && blur == Blur::Tinted {
         root = root.system_material(SystemMaterial::Popover);
     }

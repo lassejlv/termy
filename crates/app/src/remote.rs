@@ -149,7 +149,6 @@ impl Term {
             self.tab_drag = None;
             self.tab_offset.set([0., 0.]);
             self.preedit = None;
-            self.taken.clear();
             self.confirm = None;
             self.end_rename(false);
         }

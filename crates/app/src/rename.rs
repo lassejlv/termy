@@ -31,6 +31,9 @@ impl Term {
 
     /// Ends the naming under way, keeping the name typed when `keep`.
     pub fn end_rename(&mut self, keep: bool) {
+        if self.remote.is_some() && self.tabs.iter().any(|tab| tab.rename.is_some()) {
+            self.cancel_remote_paste();
+        }
         if let Some((tab, field)) = self
             .tabs
             .iter_mut()

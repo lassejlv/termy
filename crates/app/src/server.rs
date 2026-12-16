@@ -147,7 +147,9 @@ impl Term {
                 Backend::Remote(old) if !old.same_terminal(&view.panes[&active.focus])
             );
         if moved {
-            self.cancel_remote_paste();
+            if !self.tab_input.waiting {
+                self.cancel_remote_paste();
+            }
             if view.panes.contains_key(&self.tab().focus) {
                 self.report_focus(false);
             }

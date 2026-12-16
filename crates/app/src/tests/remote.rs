@@ -103,3 +103,131 @@ fn a_clipboard_reply_cannot_follow_a_reconnect_or_failed_tab_request() {
     rt.frame(FRAME);
     assert_eq!(sent(&mut rt), b"before after");
 }
+
+#[test]
+fn a_slow_tab_ack_cannot_reread_the_clipboard_or_keep_paste_after_blur() {
+    for blur in [false, true] {
+        let mut rt = runtime_with("", connected);
+        let board = rune::clipboard::memory();
+        rt.use_clipboard(&board);
+        rt.state.new_tab();
+        let second = rt.state.tab().focus;
+        feed(&mut rt, "\x1b[?2004h");
+        rt.state.select_tab(0);
+        rt.state.tab_input.waiting = true;
+        board.set_text("chosen");
+        press(&mut rt, Key::Command('v'), shortcut());
+        press(&mut rt, text("!"), Mods::default());
+        rt.frame(FRAME);
+        if blur {
+            rt.update(|s, tx| app::on_focus(s, false, tx));
+            rt.frame(FRAME);
+        }
+        board.set_text("later");
+        if blur {
+            rt.update(|s, tx| app::on_focus(s, true, tx));
+            rt.frame(FRAME);
+            assert!(rt.state.waiting_for_tab());
+        }
+        assert!(sent(&mut rt).is_empty());
+        rt.state.select_tab(1);
+        rt.update(move |s, tx| s.resume_tab(second, tx));
+        rt.frame(FRAME);
+        rt.frame(FRAME);
+        assert_eq!(
+            sent(&mut rt),
+            if blur {
+                b"".as_slice()
+            } else {
+                b"\x1b[200~chosen\x1b[201~!"
+            }
+        );
+    }
+}
+
+#[test]
+fn remote_key_releases_use_the_confirmed_tab_modes() {
+    let mut rt = runtime_with("", connected);
+    rt.state.new_tab();
+    let second = rt.state.tab().focus;
+    feed(&mut rt, "\x1b[>3u");
+    rt.state.select_tab(0);
+    rt.state.tab_input.waiting = true;
+    press(&mut rt, text("a"), Mods::default());
+    rt.key_up(KeyEvent {
+        key: text("a"),
+        mods: Mods::default(),
+    });
+    rt.frame(FRAME);
+    assert!(sent(&mut rt).is_empty());
+    rt.state.select_tab(1);
+    rt.update(move |s, tx| s.resume_tab(second, tx));
+    rt.frame(FRAME);
+    assert_eq!(sent(&mut rt), b"a\x1b[97;1:3u");
+}
+
+#[test]
+fn a_remote_paste_requires_a_live_gesture_and_never_falls_through_to_the_shell() {
+    let mut rt = runtime_with("", connected);
+    let board = rune::clipboard::memory();
+    rt.use_clipboard(&board);
+    board.set_text("field only");
+    rt.paste("untargeted late response");
+    rt.frame(FRAME);
+    rt.state.tab_input.waiting = true;
+    rt.update(|s, tx| {
+        s.run(termy_engine::config::Action::RenameTab, tx);
+        s.run(termy_engine::config::Action::Paste, tx);
+    });
+    rt.frame(FRAME);
+    rt.frame(FRAME);
+    rt.update(|s, tx| s.resume_tab(s.tab().focus, tx));
+    rt.frame(FRAME);
+    assert_eq!(rt.state.tab().rename.as_ref().unwrap().text, "field only");
+    rt.state.end_rename(false);
+    rt.state.tab_input.waiting = true;
+    press(&mut rt, Key::Command('v'), shortcut());
+    press(&mut rt, Key::Enter, Mods::default());
+    rt.frame(2.1);
+    rt.update(|s, tx| s.resume_tab(s.tab().focus, tx));
+    rt.frame(FRAME);
+    assert!(sent(&mut rt).is_empty());
+}
+
+#[test]
+fn closing_find_while_paste_is_pending_cannot_send_it_to_the_shell() {
+    let mut rt = runtime_with("", connected);
+    let board = rune::clipboard::memory();
+    rt.use_clipboard(&board);
+    board.set_text("for find");
+    rt.update(|s, tx| {
+        s.toggle_search();
+        s.remote_paste(None, tx);
+        s.toggle_search();
+    });
+    rt.frame(FRAME);
+    rt.frame(FRAME);
+    assert!(sent(&mut rt).is_empty());
+}
+
+#[test]
+fn a_key_pressed_while_paused_cannot_send_a_release_on_resume() {
+    let mut rt = runtime_with("\x1b[>3u", connected);
+    rt.state.pause_remote("Reconnecting".into());
+    press(&mut rt, text("a"), Mods::default());
+    rt.state.pause_remote("Still reconnecting".into());
+    rt.state.remote.as_mut().unwrap().paused = None;
+    rt.key_up(KeyEvent {
+        key: text("a"),
+        mods: Mods::default(),
+    });
+    rt.frame(FRAME);
+    assert!(sent(&mut rt).is_empty());
+    press(&mut rt, text("a"), Mods::default());
+    rt.key_up(KeyEvent {
+        key: text("a"),
+        mods: Mods::default(),
+    });
+    rt.frame(FRAME);
+    assert_eq!(sent(&mut rt), b"a\x1b[97;1:3u");
+}

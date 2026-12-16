@@ -328,9 +328,13 @@ impl Term {
             pane.modes = modes;
         }
         f(&pane.modes, &mut out);
-        let sent = !out.is_empty();
-        if sent {
-            pane.backend.write(&out);
+        self.write_input(out)
+    }
+
+    fn write_input(&mut self, out: Vec<u8>) -> bool {
+        let sent = !out.is_empty() && self.pane_mut().backend.write(&out);
+        if !out.is_empty() && !sent && self.remote.is_some() {
+            self.tab_input.discard();
         }
         self.out = out;
         sent
@@ -375,12 +379,7 @@ impl Term {
             Some(modes) => pane.modes = modes,
             None => termy_engine::encode_key(key, &pane.modes, &mut out),
         }
-        let sent = !out.is_empty();
-        if sent {
-            pane.backend.write(&out);
-        }
-        self.out = out;
-        if sent {
+        if self.write_input(out) {
             self.refresh(View::Bottom, false);
         }
     }

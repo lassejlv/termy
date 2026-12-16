@@ -566,22 +566,20 @@ impl RemotePane {
         result
     }
 
-    fn send(&self, tag: u8, payload: &[u8]) {
+    fn send(&self, tag: u8, payload: &[u8]) -> bool {
         if payload.len() > MAX_WRITE {
             self.input.error("Input exceeds 16 MiB; nothing was sent");
-            return;
+            return false;
         }
         let mut buf = Vec::with_capacity(payload.len() + 5);
         buf.push(tag);
         wire::number(&mut buf, self.id);
         buf.extend(payload);
-        self.input.send(self.epoch, buf);
+        self.input.send(self.epoch, buf)
     }
 
-    pub fn write(&self, bytes: &[u8]) {
-        if !bytes.is_empty() {
-            self.send(DATA, bytes);
-        }
+    pub fn write(&self, bytes: &[u8]) -> bool {
+        bytes.is_empty() || self.send(DATA, bytes)
     }
 
     pub fn resize(&self, cols: u16, rows: u16, px: (u16, u16)) {
