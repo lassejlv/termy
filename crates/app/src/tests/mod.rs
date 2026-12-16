@@ -383,6 +383,9 @@ mod input;
 mod links;
 mod live;
 mod mouse;
+mod remote;
+#[cfg(target_os = "linux")]
+mod remote_window;
 mod search;
 mod selection;
 mod status;

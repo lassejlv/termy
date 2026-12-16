@@ -106,8 +106,10 @@ impl Terminal {
         if fresh {
             // A new prompt starts its own line: output that wrapped onto this row stays a line
             // of its own when the screen reflows.
-            if self.cursor.x == 0 && self.cursor.y > 0 {
+            if self.cursor.x == 0 && self.cursor.y > 0 && self.grid.row(self.cursor.y - 1).wrapped()
+            {
                 self.grid.row_mut(self.cursor.y - 1).set_wrapped(false);
+                self.mark_row(self.cursor.y - 1);
             }
             if primary {
                 self.prompt.set_options(options);

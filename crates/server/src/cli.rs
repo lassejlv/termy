@@ -92,16 +92,6 @@ pub fn dispatch() -> Option<u8> {
             });
         }
         "ctl" | "--ctl" | "server" | "remote" => {}
-        "connect"
-            if args
-                .next()
-                .is_some_and(|s| !s.as_encoded_bytes().starts_with(b"-")) =>
-        {
-            eprintln!(
-                "termy: remote windows are not supported; use termy ctl --server NAME COMMAND"
-            );
-            return Some(2);
-        }
         _ => return None,
     }
     let Ok(args) = args

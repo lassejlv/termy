@@ -19,6 +19,6 @@ mod tabs;
 mod wire;
 
 pub use cli::dispatch;
-pub use desktop::{Client, DisplayEvent, Launch, RemotePane, View};
+pub use desktop::{Client, DisplayEvent, Launch, Remote, RemotePane, View};
 pub use model::Tab;
 pub use tabs::TabAction;

@@ -180,6 +180,9 @@ impl Search {
 impl Term {
     /// Opens the find panel with its field focused, or closes it when open.
     pub fn toggle_search(&mut self) {
+        if self.pane().search.is_some() {
+            self.cancel_remote_paste();
+        }
         let pane = self.pane_mut();
         if pane.search.take().is_none() {
             let mut search = Search::default();
@@ -197,6 +200,7 @@ impl Term {
         let plain = !m.ctrl && !m.alt && !m.logo;
         match &ev.key {
             Key::Escape => {
+                self.cancel_remote_paste();
                 self.pane_mut().search = None;
                 self.refresh(View::Keep, true);
             }

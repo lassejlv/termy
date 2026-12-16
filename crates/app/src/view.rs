@@ -43,12 +43,10 @@ pub fn view(s: &Term, cx: &mut Cx<Term>) -> El {
     let bg = color(s.tab().focused().screen.window_bg);
     let blur = backdrop::blur(&s.config.window, cx);
     let alpha = backdrop::alpha(blur, s.config.window.opacity);
-    let mut root = col()
-        .key("window")
-        .w_full()
-        .h_full()
-        .fill(bg.alpha(alpha))
-        .on_paste(on_paste);
+    let mut root = col().key("window").w_full().h_full().fill(bg.alpha(alpha));
+    if s.remote.is_none() {
+        root = root.on_paste(on_paste);
+    }
     if cfg!(target_os = "macos") && blur == Blur::Tinted {
         root = root.system_material(SystemMaterial::Popover);
     }
@@ -66,8 +64,14 @@ pub fn view(s: &Term, cx: &mut Cx<Term>) -> El {
     let tab = s.tab();
     let laid_out = s.area[2] > 0.0 && s.area[3] > 0.0;
     let many = laid_out && tab.visible().count() > 1;
-    for pane in tab.visible().filter(|p| laid_out || p.id == tab.focus) {
-        panes = panes.child(pane_view(s, pane, pane.id == tab.focus, many, alpha));
+    if let Some(remote) = &s.remote
+        && remote.session.is_none()
+    {
+        panes = panes.child(remote.opening(s));
+    } else {
+        for pane in tab.visible().filter(|p| laid_out || p.id == tab.focus) {
+            panes = panes.child(pane_view(s, pane, pane.id == tab.focus, many, alpha));
+        }
     }
     if !tab.zoomed() {
         for d in &tab.dividers {
@@ -75,6 +79,9 @@ pub fn view(s: &Term, cx: &mut Cx<Term>) -> El {
         }
     }
     root = root.child(panes);
+    if let Some(remote) = &s.remote {
+        root = root.child(remote.status(s));
+    }
     if s.config.light_theme.is_some() {
         // Remounted when the system appearance changes, so the theme follows it.
         let dark = cx.system_dark();

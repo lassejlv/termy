@@ -77,6 +77,7 @@ pub struct Term {
     /// Where the panes' area starts down the window: below the band.
     pub area_top: f32,
     pub client: Option<termy_server::Client>,
+    pub remote: Option<crate::remote::Window>,
     pub tab_input: crate::tab_input::TabInput,
     launch: Option<termy_server::Launch>,
     /// Device pixels a point at the last layout.
@@ -141,6 +142,10 @@ pub fn app(config: Config, launch: termy_server::Launch, notice: Option<Notice>)
     };
     let app = hooks(App::new(spec).init(move || {
         let mut term = Term::new(config, &metrics);
+        term.remote = launch
+            .remote
+            .as_ref()
+            .map(|r| crate::remote::Window::connecting(r.alias()));
         term.launch = Some(launch);
         term.notice = notice;
         term.trace = traced;
@@ -228,6 +233,7 @@ impl Term {
             area: [0.0; 4],
             area_top: 0.0,
             client: None,
+            remote: None,
             tab_input: Default::default(),
             launch: None,
             scale: metrics.scale,
@@ -312,6 +318,9 @@ impl Term {
     /// Encodes with `f`, under the terminal's current input modes, into the scratch buffer and
     /// writes the result to the input pane's shell. Returns whether there was anything to write.
     pub fn send_with(&mut self, f: impl FnOnce(&InputModes, &mut Vec<u8>)) -> bool {
+        if self.input_paused() {
+            return false;
+        }
         let mut out = std::mem::take(&mut self.out);
         out.clear();
         let pane = self.pane_mut();
@@ -319,9 +328,13 @@ impl Term {
             pane.modes = modes;
         }
         f(&pane.modes, &mut out);
-        let sent = !out.is_empty();
-        if sent {
-            pane.backend.write(&out);
+        self.write_input(out)
+    }
+
+    fn write_input(&mut self, out: Vec<u8>) -> bool {
+        let sent = !out.is_empty() && self.pane_mut().backend.write(&out);
+        if !out.is_empty() && !sent && self.remote.is_some() {
+            self.tab_input.discard();
         }
         self.out = out;
         sent
@@ -339,6 +352,9 @@ impl Term {
     /// Writes `key` to the input pane's shell as its terminal encodes it (its modes, and the
     /// strings a program defined for it with DECUDK), bringing the view back to the bottom.
     pub fn type_key(&mut self, key: &termy_engine::KeyEvent<'_>) {
+        if self.input_paused() {
+            return;
+        }
         let mut out = std::mem::take(&mut self.out);
         out.clear();
         let pane = self.pane_mut();
@@ -363,12 +379,7 @@ impl Term {
             Some(modes) => pane.modes = modes,
             None => termy_engine::encode_key(key, &pane.modes, &mut out),
         }
-        let sent = !out.is_empty();
-        if sent {
-            pane.backend.write(&out);
-        }
-        self.out = out;
-        if sent {
+        if self.write_input(out) {
             self.refresh(View::Bottom, false);
         }
     }
@@ -481,6 +492,9 @@ impl Term {
     /// Titles the window after the current tab.
     pub fn update_title(&mut self, tx: &mut Tx) {
         let mut label = crate::title::tab(self.tab(), &self.config.tabs);
+        if let Some(remote) = &self.remote {
+            label = format!("{} — {label}", remote.alias);
+        }
         if self.config.window.show_termy_in_titlebar {
             label.push_str(" — Termy");
         }
@@ -532,6 +546,7 @@ fn setup(s: &mut Term, waker: Waker) {
 
 fn poll(s: &mut Term, now: f64, tx: &mut Tx) -> bool {
     tx.instant();
+    s.expire_remote_paste(now);
     if let Some(trace) = &s.trace {
         trace.borrow_mut().poll();
     }
@@ -589,6 +604,9 @@ pub fn on_area(s: &mut Term, [_, top, w, h]: [f32; 4], tx: &mut Tx) {
 
 pub fn on_paste(s: &mut Term, text: &str, tx: &mut Tx) {
     tx.instant();
+    if s.input_paused() {
+        return;
+    }
     if tx.focused() == Some(crate::rename::FIELD)
         && let Some(field) = s.tabs.iter_mut().find_map(|t| t.rename.as_mut())
     {
@@ -617,6 +635,7 @@ pub fn on_focus(s: &mut Term, focused: bool, tx: &mut Tx) {
         s.tab_mut().attention = false;
     }
     if !focused {
+        s.cancel_remote_paste();
         s.taken.clear();
         s.tab_hints = false;
     }
@@ -647,6 +666,9 @@ pub fn on_close_request(s: &mut Term, tx: &mut Tx) -> CloseResponse {
 
 fn on_ime(s: &mut Term, ime: &Ime, tx: &mut Tx) -> bool {
     tx.instant();
+    if s.input_paused() {
+        return true;
+    }
     match ime {
         Ime::Commit(text) if s.waiting_for_tab() => {
             s.preedit = None;

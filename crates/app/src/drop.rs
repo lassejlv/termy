@@ -51,6 +51,9 @@ impl Term {
     /// Types `paths` into the pane at `(x, y)` in the window, which takes the keyboard.
     pub fn dropped(&mut self, paths: &[PathBuf], (x, y): (f32, f32), tx: &mut Tx) {
         tx.instant();
+        if self.remote.is_some() {
+            return;
+        }
         let y = y - self.area_top;
         let tab = self.tab();
         let pane = tab

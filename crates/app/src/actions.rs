@@ -16,12 +16,31 @@ const FONT_SIZES: std::ops::RangeInclusive<f32> = 4.0..=200.0;
 
 impl Term {
     pub fn run(&mut self, action: Action, tx: &mut Tx) {
+        if self.input_paused() {
+            match action {
+                Action::CloseTab | Action::ClosePane => {
+                    self.closed = true;
+                    tx.close_window();
+                    return;
+                }
+                Action::Quit
+                | Action::MinimizeWindow
+                | Action::Copy
+                | Action::SelectAll
+                | Action::ScrollPageUp
+                | Action::ScrollPageDown
+                | Action::ScrollToTop
+                | Action::ScrollToBottom => {}
+                _ => return,
+            }
+        }
         if self.waiting_for_tab() && action != Action::Paste {
             self.tab_input(crate::tab_input::Input::Action(action));
             return;
         }
         match action {
             Action::Copy => self.copy(tx),
+            Action::Paste if self.remote.is_some() => self.remote_paste(None, tx),
             Action::Paste => tx.request_paste(),
             Action::NewWindow => self.new_window(),
             Action::FontSizeUp => self.set_font_size(self.font_size() + 1.0, tx),
@@ -39,6 +58,9 @@ impl Term {
                 if let crate::backend::Backend::Remote(pane) = &self.pane().backend {
                     pane.clear_screen();
                 }
+                if self.remote.is_some() {
+                    return;
+                }
                 self.pane_mut()
                     .backend
                     .with_terminal(|t| t.clear_keeping_cursor_line());
@@ -47,6 +69,9 @@ impl Term {
             Action::ClearScrollback => {
                 if let crate::backend::Backend::Remote(pane) = &self.pane().backend {
                     pane.clear_history();
+                }
+                if self.remote.is_some() {
+                    return;
                 }
                 self.pane_mut().backend.with_terminal(|t| t.clear_history());
                 self.refresh(View::Keep, true);
@@ -249,6 +274,20 @@ impl Term {
 
     /// Opens another window, its shell in this one's working directory (OSC 7).
     fn new_window(&self) {
+        if self.remote.is_some() {
+            if !self.input_paused()
+                && let Some(target) = self.client.as_ref().and_then(|c| c.remote())
+            {
+                crate::platform::launch::open(
+                    self.config.clone(),
+                    termy_server::Launch {
+                        remote: Some(target.fresh()),
+                        ..Default::default()
+                    },
+                );
+            }
+            return;
+        }
         crate::platform::launch::open_window(
             self.config.clone(),
             self.pane().cwd.clone(),

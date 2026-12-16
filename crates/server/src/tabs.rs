@@ -40,6 +40,11 @@ pub(crate) struct Controls {
 
 impl Launch {
     pub fn forward_tab(&self) -> io::Result<bool> {
+        if self.remote.is_some() {
+            return Err(io::Error::other(
+                "cannot forward a remote launch to a local window",
+            ));
+        }
         let mut socket = match local::connect(None) {
             Ok(socket) => socket,
             Err(e) if local::retired(&e) => return Ok(false),
@@ -70,6 +75,9 @@ pub(crate) fn forward(mut socket: Stream, server: &Server) -> io::Result<()> {
             .iter()
             .filter_map(|s| {
                 let view = s.viewer.as_ref()?;
+                if view.remote() {
+                    return None;
+                }
                 Some((
                     view.focused,
                     s.id == world.active,
@@ -109,13 +117,23 @@ pub(crate) fn open(
         search_path,
         ..Open::default()
     };
+    open_tab(world, index, open, raise, launch.input)
+}
+
+fn open_tab(
+    world: &mut World,
+    index: usize,
+    open: Open,
+    raise: bool,
+    input: Option<String>,
+) -> Result<()> {
     let at = world.create(Kind::Tab, Some(world.current(index)), open)?;
     world.select(at, Some(index));
     if let Some(viewer) = &mut world.sessions[index].viewer {
         if let Some(controls) = &mut viewer.controls {
             controls.raise |= raise;
         }
-        if let Some(text) = launch.input {
+        if let Some(text) = input {
             viewer.typing.push((at.pane, text));
         }
     }
@@ -132,7 +150,18 @@ pub(crate) fn handle(
     let result = if message.number()? != session || message.number()? != world.current(index).pane {
         Ok(false)
     } else if message.0.first() == Some(&0) {
-        open(world, index, Reader(&message.0[1..]), false).map(|_| true)
+        if world.sessions[index]
+            .viewer
+            .as_ref()
+            .is_some_and(|v| v.remote())
+        {
+            if message.0 != [0] {
+                return Err(Failure::invalid("remote tabs cannot accept launch data"));
+            }
+            open_tab(world, index, Open::default(), false, None).map(|_| true)
+        } else {
+            open(world, index, Reader(&message.0[1..]), false).map(|_| true)
+        }
     } else {
         TabAction::read(message).and_then(|action| action.apply(server, world, index))
     };

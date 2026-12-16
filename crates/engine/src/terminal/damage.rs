@@ -19,6 +19,8 @@ pub struct Scroll {
 /// exposed.
 #[derive(Clone, Debug)]
 pub struct Damage {
+    /// The last clear was a display projection, with no intervening reflow or reset.
+    pub(super) display_baseline: bool,
     all: bool,
     cols: u16,
     /// Dirty column intervals after replaying the ordered moves. Empty is (MAX,0).
@@ -46,6 +48,7 @@ impl Default for Damage {
 impl Damage {
     pub(super) fn new(cols: u16, rows: u16) -> Self {
         Damage {
+            display_baseline: false,
             cols,
             spans: vec![(u16::MAX, 0); rows as usize],
             moves: Vec::with_capacity(32),
@@ -231,6 +234,7 @@ impl Damage {
     }
 
     pub(super) fn clear(&mut self) {
+        self.display_baseline = false;
         self.all = false;
         self.moves.clear();
         self.spans.fill((u16::MAX, 0));
