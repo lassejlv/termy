@@ -14,6 +14,22 @@ pub type Scene = (&'static str, fn(&mut Term));
 
 pub const SCENES: &[Scene] = &[
     ("ls", |s| s.show(ls().as_bytes())),
+    ("remote", |s| {
+        s.show(ls().as_bytes());
+        s.remote = Some(crate::remote::Window {
+            alias: "build".into(),
+            session: Some(1),
+            paused: None,
+        });
+    }),
+    ("reconnecting", |s| {
+        s.show(ls().as_bytes());
+        s.remote = Some(crate::remote::Window {
+            alias: "build".into(),
+            session: Some(1),
+            paused: Some("Reconnecting… Input paused.".into()),
+        });
+    }),
     ("vim", |s| s.show(vim(false).as_bytes())),
     ("vim-insert", |s| s.show(vim(true).as_bytes())),
     ("unicode", |s| s.show(unicode().as_bytes())),

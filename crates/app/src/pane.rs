@@ -128,10 +128,13 @@ impl Pane {
             images,
             ..
         } = self;
+        let projected = backend.projected();
         let synced = backend.with_terminal(|t| {
             // A replay or the first frame can arrive before the first regrid.
-            let (cw, ch) = device_cell(&metrics, metrics.scale);
-            t.set_cell_pixel_size(cw, ch);
+            if !projected {
+                let (cw, ch) = device_cell(&metrics, metrics.scale);
+                t.set_cell_pixel_size(cw, ch);
+            }
             let delta = match view {
                 View::Keep => 0,
                 View::Top => (t.history_len() - t.display_offset()) as isize,
@@ -196,8 +199,10 @@ impl Pane {
     /// (`kitten icat`, chafa) size what they send by the pixels.
     pub fn send_size(&mut self, metrics: &Metrics, scale: f32, force: bool) {
         let cell_px = device_cell(metrics, scale);
-        self.backend
-            .with_terminal(|t| t.set_cell_pixel_size(cell_px.0, cell_px.1));
+        if !self.backend.projected() {
+            self.backend
+                .with_terminal(|t| t.set_cell_pixel_size(cell_px.0, cell_px.1));
+        }
         if !force && cell_px == self.cell_px {
             return;
         }

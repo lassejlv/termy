@@ -16,6 +16,9 @@ const MAX_CHARS: usize = 96;
 impl Term {
     /// Starts naming tab `index`, showing it.
     pub fn begin_rename(&mut self, index: usize) {
+        if self.input_paused() {
+            return;
+        }
         self.end_rename(true);
         self.select_tab(index);
         let tab = &mut self.tabs[index];

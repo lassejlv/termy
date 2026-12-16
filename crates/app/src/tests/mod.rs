@@ -383,6 +383,7 @@ mod input;
 mod links;
 mod live;
 mod mouse;
+mod remote;
 mod search;
 mod selection;
 mod status;

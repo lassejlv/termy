@@ -20,6 +20,7 @@ impl Term {
         match action {
             Action::Quit => self.quit(tx),
             Action::MinimizeWindow => tx.minimize(),
+            Action::RestartApp if self.remote.is_some() => {}
             Action::RestartApp => tx.relaunch(),
             Action::SwitchTheme => self.switch_theme(),
             Action::PrettifyConfig => self.prettify_config(tx),

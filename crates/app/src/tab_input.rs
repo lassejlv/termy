@@ -1,4 +1,6 @@
 use std::collections::VecDeque;
+use std::rc::Rc;
+use std::time::Duration;
 
 use rune::{Key, KeyEvent, Tx};
 use termy_engine::KeyAction;
@@ -7,6 +9,7 @@ use termy_server::{Launch, TabAction};
 
 use crate::app::{self, Term};
 use crate::keys;
+use crate::layout::PaneId;
 use crate::tabs::{Closing, Confirm};
 
 #[derive(Default)]
@@ -14,6 +17,7 @@ pub struct TabInput {
     pub waiting: bool,
     queue: VecDeque<Input>,
     bytes: usize,
+    paste: Option<(Rc<()>, f64)>,
 }
 
 pub enum Input {
@@ -44,7 +48,70 @@ impl Term {
         self.tab_input.waiting
     }
 
+    pub fn remote_paste(&mut self, primary: Option<PaneId>, tx: &mut Tx) {
+        if self.input_paused() || self.waiting_for_tab() {
+            return;
+        }
+        let focus = self.tab().focus;
+        let target = primary.unwrap_or(focus);
+        let ticket = Rc::new(());
+        self.tab_input.waiting = true;
+        self.tab_input.paste = Some((Rc::clone(&ticket), tx.clock() + 2.0));
+        tx.wake_after(Duration::from_secs(2));
+        let deliver = move |s: &mut Term, text: &str, tx: &mut Tx| {
+            if !s
+                .tab_input
+                .paste
+                .as_ref()
+                .is_some_and(|(current, _)| Rc::ptr_eq(current, &ticket))
+            {
+                return;
+            }
+            if s.input_paused()
+                || !s.focused
+                || s.tab().focus != focus
+                || !s.tab().visible().any(|p| p.id == target)
+            {
+                s.cancel_remote_paste();
+                return;
+            }
+            s.tab_input.paste = None;
+            s.tab_input.waiting = false;
+            if !text.is_empty() {
+                s.on_pane(target, |s| app::on_paste(s, text, tx));
+            }
+            s.resume_tab(focus, tx);
+        };
+        if primary.is_some() {
+            tx.read_primary_selection(move |s, text, tx| {
+                deliver(s, text.as_deref().unwrap_or_default(), tx)
+            });
+        } else {
+            tx.read_clipboard(move |s, content, tx| deliver(s, content.text(), tx));
+        }
+    }
+
+    pub fn cancel_remote_paste(&mut self) {
+        if self.tab_input.paste.is_some() {
+            self.tab_input = TabInput::default();
+        }
+    }
+
+    pub fn expire_remote_paste(&mut self, now: f64) {
+        if self
+            .tab_input
+            .paste
+            .as_ref()
+            .is_some_and(|(_, deadline)| now >= *deadline)
+        {
+            self.cancel_remote_paste();
+        }
+    }
+
     pub fn tab_input(&mut self, input: Input) {
+        if self.input_paused() {
+            return;
+        }
         if !self.tab_input.waiting {
             let Some(client) = &self.client else { return };
             self.tab_input.waiting = match input {
@@ -80,6 +147,9 @@ impl Term {
     }
 
     pub fn resume_tab(&mut self, target: u32, tx: &mut Tx) {
+        if self.tab_input.paste.is_some() {
+            return;
+        }
         if target != self.tab().focus {
             if !self.tab_input.queue.is_empty() && self.confirm.is_none() && self.notice.is_none() {
                 self.notice = Some(crate::reload::Notice {

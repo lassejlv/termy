@@ -66,8 +66,14 @@ pub fn view(s: &Term, cx: &mut Cx<Term>) -> El {
     let tab = s.tab();
     let laid_out = s.area[2] > 0.0 && s.area[3] > 0.0;
     let many = laid_out && tab.visible().count() > 1;
-    for pane in tab.visible().filter(|p| laid_out || p.id == tab.focus) {
-        panes = panes.child(pane_view(s, pane, pane.id == tab.focus, many, alpha));
+    if let Some(remote) = &s.remote
+        && remote.session.is_none()
+    {
+        panes = panes.child(remote.opening(s));
+    } else {
+        for pane in tab.visible().filter(|p| laid_out || p.id == tab.focus) {
+            panes = panes.child(pane_view(s, pane, pane.id == tab.focus, many, alpha));
+        }
     }
     if !tab.zoomed() {
         for d in &tab.dividers {
@@ -75,6 +81,9 @@ pub fn view(s: &Term, cx: &mut Cx<Term>) -> El {
         }
     }
     root = root.child(panes);
+    if let Some(remote) = &s.remote {
+        root = root.child(remote.status(s));
+    }
     if s.config.light_theme.is_some() {
         // Remounted when the system appearance changes, so the theme follows it.
         let dark = cx.system_dark();

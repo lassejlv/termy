@@ -24,6 +24,10 @@ pub struct Local {
 }
 
 impl Backend {
+    pub fn projected(&self) -> bool {
+        matches!(self, Self::Remote(pane) if pane.is_network())
+    }
+
     pub fn local(config: &Config, cols: u16, rows: u16, bytes: &[u8]) -> Backend {
         let mut terminal = Terminal::new(config.terminal_options(cols, rows));
         terminal.set_font(&config.font.family, config.font.size);
@@ -52,7 +56,9 @@ impl Backend {
     }
 
     pub fn with_reply<R>(&mut self, f: impl FnOnce(&mut Terminal) -> R) -> Option<R> {
-        if let Backend::Remote(pane) = self {
+        if let Backend::Remote(pane) = self
+            && !pane.is_network()
+        {
             let (result, reply) = pane.with_terminal(|t| (f(t), t.take_output()));
             if let Some(reply) = reply {
                 pane.write(&reply);
