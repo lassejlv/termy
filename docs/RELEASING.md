@@ -17,6 +17,9 @@ cargo test --workspace
 git tag -a vX.Y.Z -m "Termy X.Y.Z"
 ```
 
+`just release-check` runs the four checks; on Linux and macOS, `just package` runs this
+platform's script below.
+
 Packages build with the `dist` profile (`Cargo.toml`): fat LTO, one codegen unit, stripped.
 It takes about twice as long as `--release`, which stays the everyday build.
 

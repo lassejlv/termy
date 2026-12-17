@@ -13,6 +13,9 @@ From the repository root, run:
 cargo run -p termy
 ```
 
+With [just](https://github.com/casey/just) installed, `just run` does the same and `just` lists
+the other development commands: `just check` runs formatting, clippy and the tests a change must pass.
+
 Closing the window leaves your shell and programs running on a local server.
 Reopen Termy to reconnect. Sessions end when the server stops or your computer restarts.
 

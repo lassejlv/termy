@@ -20,7 +20,7 @@ old/            previous codebase; read-only reference, never edit, never depend
 - If `mbx` is on PATH, run every cargo command through it (`mbx cargo ...`). Otherwise plain `cargo`.
 - Build with limited parallelism when other agents share the machine: `CARGO_BUILD_JOBS=4`.
 - Never run anything on another machine. All work happens on this device.
-- No CI. Verification is local: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
+- No CI. Verification is local: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`. `just check` runs all three (through `mbx` when it is on PATH); `just` lists the other recipes in the root `justfile`.
 
 ## Git workflow
 
