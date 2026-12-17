@@ -92,7 +92,8 @@ impl Term {
                         || t.at_prompt() != pane.at_prompt
                     {
                         let line = t.command_line().map(str::to_owned);
-                        marks = Some((command_running(t), line, t.at_prompt()));
+                        let running = command_running(t, pane.command_running);
+                        marks = Some((running, line, t.at_prompt()));
                     }
                 });
                 if let Some((running, line, at_prompt)) = marks {
@@ -253,8 +254,12 @@ enum Note {
 }
 
 /// Under OSC 133 marks, whether a command runs (output started, not finished); none without
-/// marks.
-fn command_running(t: &Terminal) -> Option<bool> {
+/// marks. The alternate screen has no marks of its own: a program there is a running command
+/// when the shell marked its commands `before`.
+fn command_running(t: &Terminal, before: Option<bool>) -> Option<bool> {
+    if t.is_alt_screen() {
+        return before.map(|_| true);
+    }
     match t.last_command() {
         Some(command) => Some(!command.finished),
         None => t.prompt_line(None, Direction::Backward).map(|_| false),
