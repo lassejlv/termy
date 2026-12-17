@@ -89,7 +89,7 @@ release:
 package *args:
     scripts/package-linux.sh "$@"
 
-# Release packages for this OS into target/package (scripts/package-macos.sh)
+# Release packages for this OS into target/package (scripts/package-macos.sh; `--arch arm64` for one slice)
 [macos]
 package *args:
     scripts/package-macos.sh "$@"
