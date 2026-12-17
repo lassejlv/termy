@@ -16,8 +16,13 @@ cargo run -p termy
 With [just](https://github.com/casey/just) installed, `just run` does the same and `just` lists
 the other development commands: `just check` runs formatting, clippy and the tests a change must pass.
 
-Closing the window leaves your shell and programs running on a local server.
-Reopen Termy to reconnect. Sessions end when the server stops or your computer restarts.
+Closing the window on Linux and Windows, or quitting Termy, leaves your tabs, splits and programs
+running on a local server. (On macOS every tab is a window of its own, so closing one closes that
+tab; quit with ⌘Q to keep them.) Reopen Termy to reconnect: it reattaches the session you left
+last, with all its tabs and splits. On Linux and Windows Termy quits with its last window; on macOS
+it stays in the Dock, and clicking its icon or pressing ⌘N brings the session back. If you left
+several, each later launch reattaches the next one, and `termy ctl ls` lists them all. Sessions
+end when the server stops or your computer restarts.
 
 For session, tab, and pane commands, run `cargo run -p termy -- ctl --help`
 or read the [CLI guide](docs/CONTROL.md).

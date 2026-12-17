@@ -6,7 +6,9 @@
 //! Command line: `termy [--new-tab] [--working-directory DIR | DIR] [-e PROGRAM ARGS...]`.
 //! `-e` (or `--`) runs the program in place of the shell, as xterm does and
 //! `X-TerminalArgExec=-e` tells `xdg-terminal-exec`. A later launch opens a window in the
-//! running instance, or a tab in its front window with `--new-tab`.
+//! running instance, or a tab in its front window with `--new-tab`. A launch without a folder or
+//! program, the first one or a later one, reattaches the detached session that most recently
+//! lost its windows, with all its tabs and splits, and starts a session only when none is.
 //!
 //! Links: `termy://` brings Termy forward; `termy://new` opens a tab and `termy://window` a
 //! window, both with `?dir=` (an absolute folder, local only on Windows) and `?cmd=`, a
@@ -15,7 +17,7 @@
 //! `termy://settings`) opens the config file.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use rune::{LaunchArgs, MessageButton, MessageDialog, MessageKind, Tx, WindowHandle, WindowSpec};
 use termy_engine::Config;
@@ -207,8 +209,6 @@ pub fn open_window(
     command: Vec<String>,
     input: Option<String>,
 ) {
-    static NEXT: AtomicU32 = AtomicU32::new(2);
-    let key = format!("termy-{}", NEXT.fetch_add(1, Ordering::Relaxed));
     let launch = termy_server::Launch {
         cwd,
         command,
@@ -216,8 +216,33 @@ pub fn open_window(
         new_window: true,
         ..Default::default()
     };
+    open(config, launch);
+}
+
+/// Opens a window on the detached session that most recently lost its windows, with all its
+/// tabs and splits; with none detached, on a new session, which starts in `caller` under
+/// `working_dir_fallback = "process"`.
+pub fn reopen(config: Config, caller: Option<PathBuf>) {
+    let launch = termy_server::Launch {
+        caller,
+        ..Default::default()
+    };
+    open(config, launch);
+}
+
+fn open(config: Config, launch: termy_server::Launch) {
+    static NEXT: AtomicU32 = AtomicU32::new(2);
+    let key = format!("termy-{}", NEXT.fetch_add(1, Ordering::Relaxed));
     let app = window(app::app(config, launch, None), &key);
     rune::open_window(WindowSpec::from_app(key, app));
+}
+
+/// Terminal windows opened and not yet closed.
+static WINDOWS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether no terminal window is open (macOS, where the app outlives its last window).
+fn windowless() -> bool {
+    WINDOWS.load(Ordering::Relaxed) == 0
 }
 
 /// Opens a native tab's window (macOS) for `launch`, as a tab after `join`'s when given, taking
@@ -259,9 +284,11 @@ pub fn window(app: rune::App<Term>, key: &str) -> rune::App<Term> {
     hooks(app)
 }
 
-/// The hooks every window has: frame timing, placement writes and letting go of its session
-/// when it closes.
+/// The hooks every window has: frame timing, placement writes, later launches, links and opened
+/// files (the first window still running hears them), and letting go of its session when it
+/// closes.
 fn hooks(app: rune::App<Term>) -> rune::App<Term> {
+    WINDOWS.fetch_add(1, Ordering::Relaxed);
     app.on_frame_encoded(crate::debug::frame)
         .on_placement(|_: &mut Term, placement, tx: &mut Tx| {
             if let Some(key) = tx.window_key()
@@ -278,14 +305,10 @@ fn hooks(app: rune::App<Term>) -> rune::App<Term> {
             }
             s.extras.closed();
             s.client.take();
+            s.closed = true;
+            WINDOWS.fetch_sub(1, Ordering::Relaxed);
         })
         .on_quit(|_: &mut Term, _: &mut Tx| super::placement::flush())
-}
-
-/// The hooks of the instance's first window, which hears every later launch, link and opened
-/// file.
-pub fn first(app: rune::App<Term>) -> rune::App<Term> {
-    window(app, "main")
         .on_open_args(|s: &mut Term, launch: LaunchArgs, tx: &mut Tx| {
             let args: Vec<String> = launch
                 .args()
@@ -296,40 +319,60 @@ pub fn first(app: rune::App<Term>) -> rune::App<Term> {
                 return;
             }
             match Launch::parse(&args, launch.cwd.as_deref()) {
-                Ok(mut l) => {
-                    let shell = &s.config.shell;
-                    if !l.tab
-                        && l.dir.is_none()
-                        && shell.working_dir.is_none()
-                        && shell.working_dir_fallback
-                            == termy_engine::config::WorkingDirFallback::Process
-                    {
-                        l.dir = launch.cwd;
-                    }
-                    s.open_launch(l, tx);
-                }
+                Ok(l) => s.open_launch(l, launch.cwd, tx),
                 Err(err) => eprintln!("termy: {err}"),
             }
         })
         .on_open_url(|s: &mut Term, url: &str, tx: &mut Tx| s.open_link(url, tx))
         .on_open_files(|s: &mut Term, files, tx: &mut Tx| s.open_files(files, tx))
-        .on_reopen(|s: &mut Term, visible, tx: &mut Tx| {
-            if visible {
-                return false;
-            }
-            s.open_launch(Launch::default(), tx);
-            true
-        })
+}
+
+/// The instance's first window. On macOS the app outlives it, staying in the Dock with no
+/// window, as Mac apps do; elsewhere the app ends with its last window. Reopening the app with no
+/// window open (its Dock icon, a desktop entry's activation) reattaches the newest detached
+/// session.
+pub fn first(app: rune::App<Term>) -> rune::App<Term> {
+    let app = window(app, "main").on_reopen(|s: &mut Term, visible, _: &mut Tx| {
+        if visible {
+            return false;
+        }
+        reopen(s.config.clone(), None);
+        true
+    });
+    if cfg!(target_os = "macos") {
+        app.keep_running()
+    } else {
+        app
+    }
+}
+
+/// Brings the window handling the current event forward.
+fn focus_this(tx: &mut Tx) {
+    if let Some(key) = tx.window_key() {
+        tx.focus_window(key.to_owned());
+    }
 }
 
 impl Term {
-    /// A later launch: a window, or a tab in this one.
-    pub fn open_launch(&mut self, launch: Launch, tx: &mut Tx) {
-        if launch.tab {
+    /// A later launch: a tab in this window, a fresh window for a folder or program, else a
+    /// window reattaching the newest detached session (a new session in `caller` when none is).
+    pub fn open_launch(&mut self, launch: Launch, caller: Option<PathBuf>, tx: &mut Tx) {
+        if launch.tab && !self.closed {
             self.new_tab_in(launch.dir, launch.command, None);
-            tx.focus_window("main");
+            focus_this(tx);
+        } else if launch.dir.is_none() && launch.command.is_empty() {
+            reopen(self.config.clone(), caller);
         } else {
             open_window(self.config.clone(), launch.dir, launch.command, None);
+        }
+    }
+
+    /// A new window from the menu: the `new_window` action in a window, `reopen` with none.
+    pub fn new_window_from_menu(&mut self, _: &mut Tx) {
+        if self.closed {
+            reopen(self.config.clone(), None);
+        } else {
+            self.new_window();
         }
     }
 
@@ -344,7 +387,8 @@ impl Term {
             }
         };
         match link {
-            Link::Activate => tx.focus_window("main"),
+            Link::Activate if self.closed && windowless() => reopen(self.config.clone(), None),
+            Link::Activate => focus_this(tx),
             Link::OpenConfig => self.open_config(tx),
             Link::Open {
                 window,
@@ -384,11 +428,11 @@ impl Term {
         input: Option<String>,
         tx: &mut Tx,
     ) {
-        if window {
+        if window || self.closed {
             open_window(self.config.clone(), dir, Vec::new(), input);
         } else {
             self.new_tab_in(dir, Vec::new(), input);
-            tx.focus_window("main");
+            focus_this(tx);
         }
     }
 }

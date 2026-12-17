@@ -34,13 +34,15 @@ Run `termy ctl ls` to check the connection. If you don’t see the window’s se
 
 ## Start and reconnect
 
-A normal launch starts or reuses the local server. It attaches to the selected session if detached, otherwise creates one. Every session starts with one tab, and every tab with one pane running the configured shell. Closing a window or quitting the desktop leaves the PTYs, programs, scrollback, layout and selected panes running. Reopen `termy` to see them again. This is not disk persistence: a server exit or reboot ends the sessions.
+A normal launch starts or reuses the local server. It reattaches the detached session that most recently lost its windows (or a detached one created later, such as with `ctl session new`), otherwise creates one. Every session starts with one tab, and every tab with one pane running the configured shell. Closing a window or quitting the desktop leaves the PTYs, programs, scrollback, layout and selected panes running. Reopen `termy` to see them again. This is not disk persistence: a server exit or reboot ends the sessions.
 
 An automatically started server stops after 10 seconds with **no sessions and no connected clients**. A detached session still counts. Connecting cancels the countdown; the next time the server is empty it gets another 10 seconds. Even `termy ctl status` connects to a running server, so polling it can keep the server alive.
 
 Run `termy server start` (or `termy ctl start`) to start a server without a window or shell. A server started this way stays running when empty. If a server is already running, either command reuses it without changing its settings or idle behavior.
 
-The existing `termy DIR`, `termy --working-directory DIR`, `termy -e PROGRAM ARG...` and `termy --new-tab` launches still work. A directory or program requests a fresh terminal, not a different command in the shell you left running. A second ordinary launch opens another window. Use `./ctl` or `./server` for relative directories with those names.
+The existing `termy DIR`, `termy --working-directory DIR`, `termy -e PROGRAM ARG...` and `termy --new-tab` launches still work. A directory or program requests a fresh terminal, not a different command in the shell you left running. A later ordinary launch while Termy runs opens another window the same way: it reattaches the newest detached session, else creates one. With several sessions detached, each launch picks up the next. To reach one directly, find it with `termy ctl ls` and run `termy ctl session switch ID` from a shell in a window, which shows it there.
+
+On Linux and Windows the desktop app quits when its last window closes; the server and its sessions keep running. On macOS it stays in the Dock as Mac apps do: clicking the Dock icon, or pressing **⌘N** with no window open, reattaches the newest detached session. Use `./ctl` or `./server` for relative directories with those names.
 
 To start a session before opening the desktop, or to run a job with no GUI:
 

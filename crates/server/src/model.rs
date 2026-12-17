@@ -74,6 +74,9 @@ pub struct Session {
     pub typing: Vec<(PaneId, String)>,
     /// The native tab whose window, when it attaches, activates the app (a forwarded launch).
     pub focusing: Option<u32>,
+    /// When it last lost its windows (or was created), in `World::tick` order: a plain launch
+    /// reattaches the detached session with the latest.
+    pub left: u64,
 }
 
 impl Session {
@@ -135,6 +138,7 @@ pub struct World {
     pub mode: Mode,
     pub clients: usize,
     pub idle_deadline: Option<Instant>,
+    clock: u64,
 }
 
 impl World {
@@ -150,7 +154,20 @@ impl World {
             mode,
             clients: 0,
             idle_deadline: (mode == Mode::Automatic).then(|| Instant::now() + IDLE_GRACE),
+            clock: 0,
         }
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+
+    /// The detached session that most recently lost its windows, or was created without one.
+    pub fn newest_detached(&self) -> Option<usize> {
+        (0..self.sessions.len())
+            .filter(|&i| !self.sessions[i].attached())
+            .max_by_key(|&i| self.sessions[i].left)
     }
 
     pub fn connected(&mut self) {
@@ -405,6 +422,7 @@ impl World {
         };
         let place = match kind {
             Kind::Session => {
+                let left = self.tick();
                 self.sessions.push(Session {
                     id: session,
                     name: open.name.unwrap_or_else(|| format!("session-{session}")),
@@ -415,6 +433,7 @@ impl World {
                     opening: Vec::new(),
                     typing: Vec::new(),
                     focusing: None,
+                    left,
                 });
                 let _ = self.wake.send(Signal::Sessions(self.sessions.len()));
                 self.current(self.sessions.len() - 1)
@@ -577,6 +596,9 @@ impl World {
     /// Takes every window off session `index`, which keeps running unseen.
     pub fn detach(&mut self, index: usize) -> Vec<Viewer> {
         let viewers = std::mem::take(&mut self.sessions[index].viewers);
+        if !viewers.is_empty() {
+            self.sessions[index].left = self.tick();
+        }
         for viewer in &viewers {
             self.unwatch(index, viewer.focused, viewer.tab);
         }
@@ -591,6 +613,9 @@ impl World {
         let s = &mut self.sessions[index];
         if let Some(at) = s.viewers.iter().position(|v| v.id == id) {
             let viewer = s.viewers.remove(at);
+            if !s.attached() {
+                self.sessions[index].left = self.tick();
+            }
             self.unwatch(index, viewer.focused, viewer.tab);
         }
     }

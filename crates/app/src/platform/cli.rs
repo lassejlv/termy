@@ -12,7 +12,12 @@ const PATH_COMMAND: &str = r#"export PATH="$HOME/.local/bin:$PATH""#;
 
 pub(crate) fn menu(app: App<Term>) -> App<Term> {
     if cfg!(target_os = "macos") || (rune::is_headless() && crate::chrome::mac()) {
+        let new_window = MenuItem::new("New Window", Term::new_window_from_menu)
+            .menu("Shell")
+            .key_equivalent("cmd+n".parse().expect("a valid shortcut"))
+            .keys_first();
         app.standard_menus()
+            .menu_item(new_window)
             .menu_item(MenuItem::separator().menu("Window").after("performClose:"))
             .menu_item(
                 MenuItem::new("Install Termy CLI…", install)

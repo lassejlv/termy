@@ -1,7 +1,7 @@
 use super::*;
 use termy_server::TabAction;
 
-fn isolated(test: impl FnOnce(&Runtime)) {
+pub(super) fn isolated(test: impl FnOnce(&Runtime)) {
     if let Some(path) = std::env::var_os("TERMY_TEST_TABS") {
         let rt = std::mem::ManuallyDrop::new(Runtime(path.into()));
         test(&rt);

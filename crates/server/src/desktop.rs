@@ -40,10 +40,14 @@ const PINNED: u8 = 0x20;
 const LEGACY_TAB: u8 = 0;
 const MAX_WRITE: usize = 16 << 20;
 
-/// A normal launch reattaches. An explicit program, directory or new window starts fresh.
+/// A normal launch reattaches the detached session that most recently lost its windows. An
+/// explicit program, directory or new window starts fresh.
 #[derive(Debug, Default)]
 pub struct Launch {
     pub cwd: Option<PathBuf>,
+    /// Where the launch came from (this process's folder when none): a new session starts there
+    /// under `working_dir_fallback = "process"`, a reattached one is left as it is.
+    pub caller: Option<PathBuf>,
     pub command: Vec<String>,
     pub new_tab: bool,
     pub new_window: bool,
@@ -90,7 +94,7 @@ impl Launch {
                 (Some(_), Some(_)) => NATIVE_TABS | PINNED,
             };
             buf.push(appearance | TAB_CONTROLS | native);
-            let cwd = std::env::current_dir().ok();
+            let cwd = self.caller.clone().or_else(|| std::env::current_dir().ok());
             wire::text(
                 &mut buf,
                 cwd.as_deref().and_then(|p| p.to_str()).unwrap_or_default(),
@@ -190,11 +194,8 @@ fn attach(
             world.create(Kind::Tab, Some(base), open)?
         }
         Some(Pin::Selected) | None => {
-            let available = world
-                .session_index(world.active)
-                .filter(|&i| !world.sessions[i].attached());
             let resume = !launch.new_window && open.command.is_empty() && open.cwd.is_none();
-            match available {
+            match world.newest_detached() {
                 Some(i) if resume || launch.new_tab => {
                     world.detach(i);
                     world.sessions[i].opening.clear();
