@@ -1,5 +1,7 @@
 //! The macOS menu bar: Termy, Shell, Edit and View hold the actions with their chords, beside
-//! Rune's standard Edit and Window items and the tab items AppKit adds. Termy's own Copy,
+//! Rune's standard Edit and Window items and the items AppKit adds: Show Tab Bar and Show All
+//! Tabs, and Enter Full Screen in View (AppKit puts it there on its own, after any item of the
+//! app's, so View has no full screen item of Termy's: `toggle_fullscreen` stays a chord). Termy's own Copy,
 //! Paste, Select All and Quit stand in for the standard ones, so a rebound chord shows there
 //! too. Each item lets the window's keys see its chord first (`MenuItem::keys_first`), so a
 //! chord still runs once, through `[keybindings]`, and a pick runs the action.
@@ -101,8 +103,6 @@ pub fn items(keys: &Keybindings) -> Vec<MenuItem<Term>> {
         view("Reset Font Size", Action::FontSizeReset),
         MenuItem::separator().menu("View"),
         view("Switch Theme…", Action::SwitchTheme),
-        MenuItem::separator().menu("View"),
-        view("Toggle Full Screen", Action::ToggleFullScreen),
     ]);
     items
 }
