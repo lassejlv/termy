@@ -457,3 +457,97 @@ fn keys_a_program_defined_with_decudk_send_its_strings_when_allowed() {
     press(&mut rt, Key::Function(6), shift);
     assert_eq!(sent(&mut rt), b"ls\r");
 }
+
+fn option() -> Mods {
+    Mods {
+        alt: true,
+        ..Mods::default()
+    }
+}
+
+fn command() -> Mods {
+    Mods {
+        logo: true,
+        cmd: true,
+        ..Mods::default()
+    }
+}
+
+fn mac(output: &str) -> Runtime<Term> {
+    let mut rt = runtime(output);
+    rt.set_key_platform(rune::KeyPlatform::Mac);
+    rt
+}
+
+#[test]
+fn macos_text_editing_chords_send_what_a_shell_binds() {
+    let mut rt = mac("$ ");
+    press(&mut rt, Key::Left, option());
+    press(&mut rt, Key::Right, option());
+    assert_eq!(sent(&mut rt), b"\x1bb\x1bf", "Option+←/→ move by word");
+    press(&mut rt, Key::Backspace, command());
+    assert_eq!(
+        sent(&mut rt),
+        b"\x15",
+        "Cmd+Delete deletes to the line's start"
+    );
+    press(&mut rt, Key::Left, command());
+    press(&mut rt, Key::Right, command());
+    assert_eq!(sent(&mut rt), b"\x01\x05", "Cmd+←/→ go to the line's ends");
+    press(&mut rt, Key::Backspace, option());
+    assert_eq!(sent(&mut rt), b"\x1b\x7f", "Option+Delete deletes a word");
+}
+
+#[test]
+fn macos_text_editing_leaves_other_chords_alone() {
+    let mut rt = mac("$ ");
+    let shift_option = Mods {
+        shift: true,
+        ..option()
+    };
+    press(&mut rt, Key::Left, shift_option);
+    press(&mut rt, Key::Left, Mods::default());
+    press(&mut rt, Key::Backspace, Mods::default());
+    press(
+        &mut rt,
+        Key::Right,
+        Mods {
+            alt: true,
+            ..command()
+        },
+    );
+    assert_eq!(sent(&mut rt), b"\x1b[1;4D\x1b[D\x7f\x1b[1;11C");
+}
+
+#[test]
+fn option_still_types_the_layouts_characters_on_macos() {
+    let mut rt = mac("$ ");
+    press_physical(&mut rt, PhysicalKeyCode::KeyA, text("å"), option(), 'a');
+    assert_eq!(sent(&mut rt), "å".as_bytes(), "Option types å");
+    press_physical(&mut rt, PhysicalKeyCode::KeyB, text("b"), option(), 'b');
+    assert_eq!(sent(&mut rt), b"\x1bb", "Option as Alt sends Meta+B");
+}
+
+#[test]
+fn macos_text_editing_chords_reach_kitty_applications_as_the_same_chords() {
+    let mut rt = mac("\x1b[>1u");
+    press(&mut rt, Key::Left, option());
+    press(&mut rt, Key::Backspace, command());
+    assert_eq!(sent(&mut rt), b"\x1b[98;3u\x1b[117;5u");
+}
+
+#[test]
+fn other_platforms_keep_xterm_alt_and_super_keys() {
+    let mut rt = runtime("$ ");
+    rt.set_key_platform(rune::KeyPlatform::Linux);
+    press(&mut rt, Key::Left, option());
+    press(
+        &mut rt,
+        Key::Backspace,
+        Mods {
+            logo: true,
+            ..Mods::default()
+        },
+    );
+    assert_eq!(sent(&mut rt), b"\x1b[1;3D\x7f");
+}

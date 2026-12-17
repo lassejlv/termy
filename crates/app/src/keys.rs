@@ -416,6 +416,18 @@ pub fn engine_key<'a>(
             mods |= bit;
         }
     }
+    if input.mac
+        && let Some((c, chord)) = mac_editing(ev)
+    {
+        return Some(KeyEvent {
+            key: Key::Char(c),
+            mods: mods.without(Mods::ALT).without(Mods::SUPER) | chord,
+            action,
+            text: "",
+            shifted_key: None,
+            base_layout_key: Some(c),
+        });
+    }
     let keypad = input.physical.and_then(|code| keypad(code, &ev.key));
     let named = |key: Key| keypad.unwrap_or(key);
     let (key, text) = match &ev.key {
@@ -473,6 +485,25 @@ pub fn engine_key<'a>(
         text,
         shifted_key,
         base_layout_key,
+    })
+}
+
+/// macOS's text editing chords, sent as the Emacs chords a shell's line editor binds, as
+/// Terminal.app, iTerm2 and Ghostty send them: Option+←/→ move by word (Meta+B/F), Cmd+←/→ to
+/// the start or end of the line (Ctrl+A/E) and Cmd+Delete deletes to its start (Ctrl+U).
+/// Option+Delete needs nothing: Meta+Backspace already deletes the word before the cursor.
+fn mac_editing(ev: &RuneKeyEvent) -> Option<(char, Mods)> {
+    let m = &ev.mods;
+    if m.shift || m.ctrl || m.alt == m.logo {
+        return None;
+    }
+    Some(match (&ev.key, m.alt) {
+        (RuneKey::Left, true) => ('b', Mods::ALT),
+        (RuneKey::Right, true) => ('f', Mods::ALT),
+        (RuneKey::Left, false) => ('a', Mods::CTRL),
+        (RuneKey::Right, false) => ('e', Mods::CTRL),
+        (RuneKey::Backspace, false) => ('u', Mods::CTRL),
+        _ => return None,
     })
 }
 
