@@ -287,11 +287,11 @@ fn marks_and_cwd_land_in_the_engine() {
         };
         assert_eq!(failed.exit, Some(1), "{shell}");
         assert!(failed.prompt.is_some(), "{shell}: prompt mark");
-        if shell == "zsh" {
+        if shell != "fish" {
             assert_eq!(
                 command_line.as_deref(),
                 Some("false"),
-                "zsh: OSC 133;C cmdline"
+                "{shell}: OSC 133;C cmdline"
             );
         }
         let home_path = fs::canonicalize(&home).unwrap();

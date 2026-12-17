@@ -1,5 +1,5 @@
-# Termy shell integration for bash 3.2+: OSC 133 marks (A prompt, B input, C output, D;status
-# done), OSC 7 working directory and window titles.
+# Termy shell integration for bash 3.2+: OSC 133 marks (A prompt, B input, C output with the
+# command line, D;status done), OSC 7 working directory and window titles.
 #
 # Termy starts interactive bash with --rcfile pointing here, including on Apple Bash 3.2.
 # Restore normal startup by sourcing
@@ -53,6 +53,25 @@ if [[ $- == *i* && -z ${__termy_installed-} ]]; then
         builtin printf '\e]7;file://%s%s\a' "${HOSTNAME-}" "$out"
     }
 
+    # The C mark, with the command about to run as its cmdline and, when asked for, the title.
+    # Bash has no preexec argument: the command is the newest history entry, as kitty's and
+    # Ghostty's integrations read it (a command history leaves out shows the one before it).
+    __termy_output() {
+        local cmd
+        cmd=$(HISTTIMEFORMAT= builtin history 1)
+        cmd=${cmd#*[[:digit:]]*[[:space:]]}
+        cmd=${cmd#"${cmd%%[![:space:]]*}"}
+        if [[ -z $cmd ]]; then
+            builtin printf '\e]133;C\a'
+            return 0
+        fi
+        if [[ ${TERMY_SHELL_FEATURES-} == *title* ]]; then
+            local title=${cmd//[[:cntrl:]]/ }
+            builtin printf '\e]2;%s\a' "${title:0:200}"
+        fi
+        builtin printf '\e]133;C;cmdline=%q\a' "$cmd"
+    }
+
     __termy_precmd() {
         local st=$__termy_status tilde='~'
         if [[ $__termy_ran == 1 ]]; then
@@ -77,14 +96,14 @@ if [[ $- == *i* && -z ${__termy_installed-} ]]; then
     if [[ ${TERMY_BASH_PREEXEC-} != debug ]] &&
         (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) )); then
         # PS0 is expanded after a command is read; the subscript assigns without printing.
-        PS0=${PS0-}'${__termy_ps0[__termy_ran=1]}\e]133;C\a'
+        PS0=${PS0-}'${__termy_ps0[__termy_ran=1]}$(__termy_output)'
     else
         __termy_debug() {
             [[ ${__termy_at_prompt-} == 1 ]] || return 0
             case $BASH_COMMAND in __termy_*) return 0 ;; esac
             __termy_at_prompt=0
             __termy_ran=1
-            builtin printf '\e]133;C\a'
+            __termy_output
         }
         # Preserve a theme's DEBUG handler, including its access to $_.
         # trap -p prints a shell-quoted declaration produced by bash itself.

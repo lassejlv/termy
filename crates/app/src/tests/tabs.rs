@@ -819,3 +819,30 @@ fn a_tab_put_away_keeps_only_inactive_tab_lines_of_history() {
         "shown again, it keeps the whole scrollback"
     );
 }
+
+#[test]
+fn a_marked_shell_titles_its_tab_by_directory_then_command_on_either_screen() {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let prompt =
+        format!("\x1b]7;file://box{home}\x07\x1b]0;user@box: ~\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+    let mut rt = runtime(&prompt);
+    assert_eq!(
+        tab_title(&rt),
+        "~",
+        "the prompt's directory, not the shell's title"
+    );
+    feed(
+        &mut rt,
+        "\x1b]2;vim notes.txt\x07\x1b]133;C;cmdline=vim\\ notes.txt\x07",
+    );
+    assert_eq!(tab_title(&rt), "vim notes.txt");
+    feed(&mut rt, "\x1b[?1049h\x1b]2;notes.txt - VIM\x07");
+    assert_eq!(
+        tab_title(&rt),
+        "vim notes.txt",
+        "a full-screen program is still the command"
+    );
+    feed(&mut rt, "\x1b[?1049l\x1b]133;D;0\x07");
+    feed(&mut rt, &prompt);
+    assert_eq!(tab_title(&rt), "~");
+}

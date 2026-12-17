@@ -28,7 +28,7 @@ pub struct Notice {
 /// no config path or the platform can't watch it.
 pub fn watch(handle: AppHandle<Term>) -> Option<Watch> {
     let path = Config::default_path()?;
-    let watched = config::watch(&path, move || {
+    let watched = watch_file(&path, move || {
         handle.update(|s: &mut Term, tx: &mut Tx| s.reload(tx));
     });
     match watched {
@@ -43,6 +43,15 @@ pub fn watch(handle: AppHandle<Term>) -> Option<Watch> {
             None
         }
     }
+}
+
+/// Watches `path`, creating its directory first: on a fresh install it doesn't exist yet, and
+/// the watch needs it to see the file appear.
+fn watch_file(path: &Path, on_change: impl FnMut() + Send + 'static) -> io::Result<Watch> {
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    config::watch(path, on_change)
 }
 
 impl Term {
@@ -191,5 +200,33 @@ impl Term {
         }
         self.notice = None;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_missing_config_directory_is_created_and_the_new_file_seen() {
+        let root = std::env::temp_dir().join(format!("termy-first-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let path = root.join("termy/config.toml");
+        let (tx, rx) = mpsc::channel();
+        let _watch = watch_file(&path, move || {
+            let _ = tx.send(());
+        })
+        .expect("watches before the directory exists");
+        assert!(root.join("termy").is_dir());
+        std::fs::write(&path, "[font]\nsize = 20\n").unwrap();
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the first config file is reloaded"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
