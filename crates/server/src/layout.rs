@@ -275,6 +275,33 @@ impl Node {
         inside
     }
 
+    /// Every split's ratio, depth first.
+    pub fn ratios(&self, out: &mut Vec<f32>) {
+        if let Node::Split {
+            ratio, children, ..
+        } = self
+        {
+            out.push(*ratio);
+            children.iter().for_each(|c| c.ratios(out));
+        }
+    }
+
+    /// Gives every split the ratio at its depth-first place in `ratios`. Whether `ratios`
+    /// holds exactly one ratio strictly between 0 and 1 per split; nothing changes otherwise.
+    pub fn set_ratios(&mut self, ratios: &[f32]) -> bool {
+        let mut own = Vec::new();
+        self.ratios(&mut own);
+        if own.len() != ratios.len() || !ratios.iter().all(|r| *r > 0.0 && *r < 1.0) {
+            return false;
+        }
+        for (index, &value) in ratios.iter().enumerate() {
+            if let Some(ratio) = self.ratio_mut(index) {
+                *ratio = value;
+            }
+        }
+        true
+    }
+
     /// Gives every pane along a run of same-axis splits an equal share.
     pub fn equalize(&mut self) {
         if let Node::Split {
@@ -445,5 +472,23 @@ mod tests {
         let (panes, _) = laid(&n);
         assert_eq!(panes[1].1[3], 150.0);
         assert!(n.ratio_mut(2).is_none());
+    }
+
+    #[test]
+    fn ratios_round_trip_depth_first_and_reject_another_shape() {
+        let mut n = three();
+        assert!(n.set_ratios(&[0.3, 0.75]));
+        let mut ratios = Vec::new();
+        n.ratios(&mut ratios);
+        assert_eq!(ratios, [0.3, 0.75]);
+        let (panes, _) = laid(&n);
+        assert_eq!(panes[0].1[2], 240.0);
+        assert_eq!(panes[1].1[3], 450.0);
+        let before = n.clone();
+        assert!(!n.set_ratios(&[0.5]));
+        assert!(!n.set_ratios(&[0.5, 1.0]));
+        assert!(!n.set_ratios(&[f32::NAN, 0.5]));
+        assert_eq!(n, before);
+        assert!(Node::Pane(1).set_ratios(&[]));
     }
 }

@@ -231,3 +231,85 @@ fn a_close_confirmation_cannot_include_a_later_split() {
         assert!(rt.ok(&["capture", "-t", &tab]).contains("waiting"));
     });
 }
+
+#[test]
+fn desktop_pane_actions_split_focus_resize_and_close_by_id() {
+    use termy_engine::config::Side;
+    use termy_server::layout::{Axis, Node};
+
+    fn ratios(view: &View) -> Vec<f32> {
+        let mut out = Vec::new();
+        view.tabs[view.active].root.ratios(&mut out);
+        out
+    }
+
+    isolated(|rt| {
+        let mut display = Display::open(Launch::default());
+        let view = display.until(|v| v.tabs.len() == 1);
+        let tab = view.tabs[0].id;
+        let first = view.tabs[0].focus;
+
+        display.client.tab(TabAction::Split(first, Side::Right));
+        let view = display.until(|v| v.tabs[0].panes().len() == 2);
+        let right = view.tabs[0].focus;
+        assert_ne!(right, first);
+        assert_eq!(view.tab_target, Some(right));
+        assert!(matches!(
+            view.tabs[0].root,
+            Node::Split {
+                axis: Axis::Row,
+                ..
+            }
+        ));
+        view.panes[&right].write(b"echo right=$TERMY_PANE\r");
+        display.until(|v| shows(v, right, &format!("right=p{right}")));
+        assert!(
+            !rt.ok(&["capture", "-p", &format!("p{first}")])
+                .contains("right=")
+        );
+
+        display.client.tab(TabAction::Split(right, Side::Down));
+        let view = display.until(|v| v.tabs[0].panes().len() == 3);
+        let below = view.tabs[0].focus;
+        assert_eq!(view.tabs[0].panes(), [first, right, below]);
+
+        display.client.tab(TabAction::Focus(first));
+        display.until(|v| v.tabs[0].focus == first && v.tab_target == Some(first));
+        assert!(rt.ok(&["whoami"]).ends_with(&format!("p{first}")));
+
+        display.client.tab(TabAction::Ratios(tab, vec![0.3, 0.75]));
+        display.until(|v| ratios(v) == [0.3, 0.75]);
+        display.client.tab(TabAction::Ratios(tab, vec![0.5]));
+        display.until(|v| v.tab_target == Some(0));
+        assert_eq!(ratios(display.view.as_ref().unwrap()), [0.3, 0.75]);
+
+        display.view.as_ref().unwrap().panes[&below].write(b"exit\r");
+        display.until(|v| v.tabs[0].panes() == [first, right]);
+
+        let busy = rt.ok(&[
+            "split",
+            "-p",
+            &format!("p{right}"),
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo waiting; read a",
+        ]);
+        let busy = busy[1..].parse::<u32>().unwrap();
+        display.until(|v| shows(v, busy, "waiting"));
+        display.client.tab(TabAction::ClosePane(busy));
+        let view = display.until(|v| v.confirm_close.as_ref().is_some_and(|(p, _)| *p == busy));
+        assert_eq!(view.tab_target, Some(0));
+        assert_eq!(view.tabs[0].panes().len(), 3);
+        display.client.tab(TabAction::ConfirmClosePane(busy));
+        display.until(|v| v.tabs[0].panes() == [first, right]);
+
+        display.client.tab(TabAction::ClosePane(right));
+        display.until(|v| v.tabs[0].root == Node::Pane(first));
+        rt.ok(&["tab", "new"]);
+        display.until(|v| v.tabs.len() == 2);
+        let last = display.view.as_ref().unwrap().tabs[1].focus;
+        display.client.tab(TabAction::ClosePane(last));
+        display.until(|v| v.tabs.len() == 1 && v.tabs[0].id == tab);
+    });
+}

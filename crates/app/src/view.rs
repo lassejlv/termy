@@ -285,13 +285,6 @@ fn divider(s: &Term, d: &Divider) -> El {
     let line = color(s.theme().foreground).alpha(0.14);
     let [x, y, w, h] = d.rect;
     let (split, axis, span) = (d.split, d.axis, d.span);
-    if s.client.is_some() {
-        return el()
-            .key(format!("divider-{split}"))
-            .absolute(x, y)
-            .size(w, h)
-            .fill(line);
-    }
     let (gx, gy, gw, gh, cursor) = match axis {
         Axis::Row => (x - (GRAB - DIVIDER) / 2.0, y, GRAB, h, Cursor::ResizeColumn),
         Axis::Column => (x, y - (GRAB - DIVIDER) / 2.0, w, GRAB, Cursor::ResizeRow),
@@ -312,7 +305,11 @@ fn divider(s: &Term, d: &Divider) -> El {
                 }
                 Phase::Move | Phase::Up => {
                     let ratio = drag.data + travel / (span.1 - DIVIDER).max(1.0);
-                    s.set_ratio(split, clamp_ratio(ratio, span.1));
+                    s.set_ratio(
+                        split,
+                        clamp_ratio(ratio, span.1),
+                        matches!(drag.phase, Phase::Up),
+                    );
                 }
             }
         })
