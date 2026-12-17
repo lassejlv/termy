@@ -412,7 +412,7 @@ mod tests {
             Launch::Tab(vec![
                 "/bin/sh".into(),
                 "-c".into(),
-                "nvim \"$@\"".into(),
+                format!("{}nvim \"$@\"", crate::editor::TITLE_FILE),
                 "nvim".into(),
                 "+3".into(),
                 "/w/it's.rs".into(),
