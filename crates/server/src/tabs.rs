@@ -1,10 +1,13 @@
 use std::io::{self, Read, Write};
 
+use termy_engine::config::Side;
+
 use crate::command::{self, Kind, Open};
 use crate::desktop::Launch;
 use crate::host::Server;
+use crate::layout::PaneId;
 use crate::local::{self, Stream};
-use crate::model::{Place, World};
+use crate::model::{Place, Session, World};
 use crate::output::{Failure, Result};
 use crate::wire::{self, Reader};
 
@@ -150,6 +153,10 @@ pub(crate) fn handle(
     result.map(|_| ())
 }
 
+/// The most splits a tab can hold: one fewer than its panes.
+const MAX_SPLITS: u32 = 64;
+
+/// What a window asks of its session's tabs and the panes in them, by ID.
 pub enum TabAction {
     Select(u32),
     Move(u32, u32),
@@ -157,6 +164,23 @@ pub enum TabAction {
     Close(u32),
     CloseSingle(u32),
     ConfirmClose(u32),
+    /// Split pane `id`, the new pane (focused, half its place) on this side of it.
+    Split(PaneId, Side),
+    /// Give pane `id` the keyboard.
+    Focus(PaneId),
+    /// Every split of tab `id`, depth first, at these ratios (a divider moved or evened out).
+    Ratios(u32, Vec<f32>),
+    /// Close pane `id`, asking first while a program other than the shell runs in it.
+    ClosePane(PaneId),
+    /// Close pane `id` after the user confirmed it.
+    ConfirmClosePane(PaneId),
+}
+
+const SIDES: [Side; 4] = [Side::Left, Side::Right, Side::Up, Side::Down];
+
+/// The tab of `session` holding pane `id`.
+fn tab_of(session: &Session, id: PaneId) -> Option<usize> {
+    session.tabs.iter().position(|t| t.panes().contains(&id))
 }
 
 impl TabAction {
@@ -168,12 +192,26 @@ impl TabAction {
             Self::Close(id) => (4, id),
             Self::CloseSingle(id) => (5, id),
             Self::ConfirmClose(id) => (6, id),
+            Self::Split(id, _) => (7, id),
+            Self::Focus(id) => (8, id),
+            Self::Ratios(id, _) => (9, id),
+            Self::ClosePane(id) => (10, id),
+            Self::ConfirmClosePane(id) => (11, id),
         };
         out.push(op);
         wire::number(out, id);
         match self {
             Self::Move(_, to) => wire::number(out, to),
             Self::Rename(_, name) => wire::text(out, &name),
+            Self::Split(_, side) => {
+                out.push(SIDES.iter().position(|&s| s == side).unwrap_or(1) as u8);
+            }
+            Self::Ratios(_, ratios) => {
+                wire::number(out, ratios.len() as u32);
+                for ratio in ratios {
+                    wire::number(out, ratio.to_bits());
+                }
+            }
             _ => {}
         }
     }
@@ -196,6 +234,23 @@ impl TabAction {
             4 => Self::Close(id),
             5 => Self::CloseSingle(id),
             6 => Self::ConfirmClose(id),
+            7 => {
+                let side = SIDES.get(usize::from(input.byte()?));
+                Self::Split(id, *side.ok_or_else(|| Failure::invalid("unknown side"))?)
+            }
+            8 => Self::Focus(id),
+            9 => {
+                let count = input.number()?;
+                if count > MAX_SPLITS {
+                    return Err(Failure::invalid("too many splits"));
+                }
+                let ratios = (0..count)
+                    .map(|_| input.number().map(f32::from_bits))
+                    .collect::<io::Result<_>>()?;
+                Self::Ratios(id, ratios)
+            }
+            10 => Self::ClosePane(id),
+            11 => Self::ConfirmClosePane(id),
             _ => return Err(Failure::invalid("unknown tab action")),
         };
         input.end()?;
@@ -272,6 +327,83 @@ impl TabAction {
                     ..current
                 };
                 server.close(world, Kind::Tab, at);
+            }
+            Self::Split(pane, side) => {
+                let Some(tab) = tab_of(session, pane) else {
+                    return Ok(false);
+                };
+                let open = Open {
+                    side,
+                    ..Open::default()
+                };
+                let at = world.create(
+                    Kind::Pane,
+                    Some(Place {
+                        tab,
+                        pane,
+                        ..current
+                    }),
+                    open,
+                )?;
+                world.select(at, Some(index));
+            }
+            Self::Focus(pane) => {
+                let Some(tab) = tab_of(session, pane) else {
+                    return Ok(false);
+                };
+                world.select(
+                    Place {
+                        tab,
+                        pane,
+                        ..current
+                    },
+                    Some(index),
+                );
+            }
+            Self::Ratios(id, ratios) => {
+                let Some(tab) = position(id) else {
+                    return Ok(false);
+                };
+                if !session.tabs[tab].root.set_ratios(&ratios) {
+                    return Ok(false);
+                }
+                let pane = session.tabs[tab].focus;
+                world.fit(Place {
+                    tab,
+                    pane,
+                    ..current
+                });
+            }
+            Self::ClosePane(pane) | Self::ConfirmClosePane(pane) => {
+                let Some(tab) = tab_of(session, pane) else {
+                    return Ok(false);
+                };
+                let Some(controls) = session.viewer.as_mut().and_then(|v| v.controls.as_mut())
+                else {
+                    return Ok(false);
+                };
+                if matches!(self, Self::ConfirmClosePane(_)) {
+                    if controls.closing.take() != Some((pane, vec![pane])) {
+                        return Err(Failure::missing(
+                            "Pane changed while waiting for confirmation",
+                        ));
+                    }
+                } else if world.config.general.warn_on_quit_with_running_process
+                    && let Some(program) = world.panes[&pane].running()
+                {
+                    controls.confirm = Some((pane, program));
+                    controls.closing = Some((pane, vec![pane]));
+                    return Ok(false);
+                }
+                server.close(
+                    world,
+                    Kind::Pane,
+                    Place {
+                        tab,
+                        pane,
+                        ..current
+                    },
+                );
             }
         }
         Ok(true)

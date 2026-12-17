@@ -130,7 +130,8 @@ impl Term {
         if self.tab().id != active.id && self.tab().rename.is_some() {
             self.end_rename(present(self.tab().id));
         }
-        if let Some(Confirm::ClipboardRead(id, _)) = self.confirm
+        if let Some(Confirm::ClipboardRead(id, _) | Confirm::Close(Closing::Pane(id), _)) =
+            self.confirm
             && !view.panes.contains_key(&id)
         {
             self.confirm = None;
@@ -146,9 +147,13 @@ impl Term {
         }
         if let Some((id, program)) = view.confirm_close
             && self.confirm.is_none()
-            && present(id)
         {
-            self.confirm = Some(Confirm::Close(Closing::Tab(id), Some(program)));
+            let closing = if present(id) {
+                Some(Closing::Tab(id))
+            } else {
+                view.panes.contains_key(&id).then_some(Closing::Pane(id))
+            };
+            self.confirm = closing.map(|closing| Confirm::Close(closing, Some(program)));
         }
         if self.tab_drag.as_ref().is_some_and(|d| !present(d.id)) {
             self.tab_drag = None;
@@ -178,7 +183,7 @@ impl Term {
                 root: tab.root,
                 focus: tab.focus,
                 name: tab.name,
-                zoomed: false,
+                zoomed: old.as_ref().is_some_and(|t| t.zoomed),
                 grown: index == view.active || old.as_ref().is_some_and(|t| t.grown),
                 dividers: Vec::new(),
                 attention: !(index == view.active && self.focused)

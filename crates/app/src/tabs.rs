@@ -306,8 +306,17 @@ impl Term {
     /// Splits the focused pane along `axis`, the new pane (focused, its shell in the focused
     /// pane's working directory) after it.
     pub fn split(&mut self, axis: Axis) {
-        let cwd = self.tab().focused().cwd.clone();
         let at = self.tab().focus;
+        if self.client.is_some() {
+            self.tab_mut().zoomed = false;
+            let side = match axis {
+                Axis::Row => Side::Right,
+                Axis::Column => Side::Down,
+            };
+            self.request_tab(TabAction::Split(at, side));
+            return;
+        }
+        let cwd = self.tab().focused().cwd.clone();
         let id = self.next_pane_id();
         let metrics = self.metrics;
         let tab = self.tab_mut();
@@ -322,7 +331,10 @@ impl Term {
 
     /// Moves the keyboard to pane `id` of the current tab.
     pub fn set_focus(&mut self, id: PaneId) {
-        if self.client.is_some() || self.tab().focus == id || self.tab().pane(id).is_none() {
+        if self.tab().focus == id
+            || self.tab().pane(id).is_none()
+            || self.request_tab(TabAction::Focus(id))
+        {
             return;
         }
         self.report_focus(false);
@@ -358,20 +370,24 @@ impl Term {
         {
             self.lay_out();
             self.refresh_visible(true);
+            self.send_ratios();
         }
     }
 
-    /// Moves divider `split` so its first side is `ratio` of the split.
-    pub fn set_ratio(&mut self, split: usize, ratio: f32) {
+    /// Moves divider `split` so its first side is `ratio` of the split; the host hears of it
+    /// once the divider is `placed` (the drag ended).
+    pub fn set_ratio(&mut self, split: usize, ratio: f32, placed: bool) {
         let Some(r) = self.tab_mut().root.ratio_mut(split) else {
             return;
         };
-        if *r == ratio {
-            return;
+        if *r != ratio {
+            *r = ratio;
+            self.lay_out();
+            self.refresh_visible(true);
         }
-        *r = ratio;
-        self.lay_out();
-        self.refresh_visible(true);
+        if placed {
+            self.send_ratios();
+        }
     }
 
     /// Gives the panes along each run of same-way splits an equal share.
@@ -379,6 +395,17 @@ impl Term {
         self.tab_mut().root.equalize();
         self.lay_out();
         self.refresh_visible(true);
+        self.send_ratios();
+    }
+
+    /// Tells the host the current tab's split ratios, which the window already shows.
+    fn send_ratios(&mut self) {
+        if self.client.is_none() {
+            return;
+        }
+        let mut ratios = Vec::new();
+        self.tab().root.ratios(&mut ratios);
+        self.request_tab(TabAction::Ratios(self.tab().id, ratios));
     }
 
     /// Shows the focused pane alone, or all the tab's panes again.
@@ -398,9 +425,13 @@ impl Term {
         if self.confirm.is_some() {
             return;
         }
-        if self.client.is_some() && self.tab().panes.len() > 1
-            || self.request_tab(TabAction::CloseSingle(self.tab().id))
-        {
+        if self.client.is_some() {
+            let action = if self.tab().panes.len() > 1 {
+                TabAction::ClosePane(id)
+            } else {
+                TabAction::CloseSingle(self.tab().id)
+            };
+            self.request_tab(action);
             return;
         }
         match self.tab().pane(id).and_then(|p| self.ask_for(p)) {
@@ -478,6 +509,9 @@ impl Term {
     /// Takes pane `id` out of tab `tab`, ending its shell. The tab goes with its last pane,
     /// and the window with its last tab.
     pub fn remove_pane(&mut self, tab: usize, id: PaneId, tx: &mut Tx) {
+        if self.request_tab(TabAction::ConfirmClosePane(id)) {
+            return;
+        }
         if matches!(self.confirm, Some(Confirm::Close(Closing::Pane(p), _) | Confirm::ClipboardRead(p, _)) if p == id)
         {
             self.confirm = None;

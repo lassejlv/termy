@@ -34,7 +34,9 @@ pub fn on_key(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
     let searching = s.pane().search.is_some() && !renaming && !s.waiting_for_tab();
     let field = renaming || searching && tx.focused() == Some(crate::searchbar::FIELD);
     let bound = binding(&s.config.keybindings, ev, tx.key_base(), alt_screen)
-        .filter(|&a| s.client.is_none() || !manages_panes(a, s.tab().panes.len()))
+        .filter(|&a| {
+            !s.client.as_ref().is_some_and(|c| c.legacy()) || !manages_panes(a, s.tab().panes.len())
+        })
         .filter(|a| searching || !a.needs_search());
     if let Some(action) = bound {
         if field && !window_level(action) && !action.needs_search() {

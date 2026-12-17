@@ -494,7 +494,7 @@ impl World {
         Ok(())
     }
 
-    fn fit(&mut self, at: Place) {
+    pub(crate) fn fit(&mut self, at: Place) {
         let s = &mut self.sessions[at.session];
         if s.viewer.is_none() || s.active != at.tab {
             let mut rects = Vec::new();
