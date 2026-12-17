@@ -96,6 +96,7 @@ impl Term {
             }
             Action::Quit
             | Action::MinimizeWindow
+            | Action::ToggleFullScreen
             | Action::RestartApp
             | Action::SwitchTheme
             | Action::PrettifyConfig

@@ -107,6 +107,11 @@ impl Term {
             || new.window.translucent != old.window.translucent
             || new.window.blur != old.window.blur
             || new.window.opacity != old.window.opacity;
+        if new.keybindings != old.keybindings
+            && let Some(handle) = &self.handle
+        {
+            crate::menus::refresh_bar(handle, &new.keybindings);
+        }
         let cursor = (new.cursor != old.cursor).then_some(new.cursor);
         let cells = new.font != old.font || new.window.padding != old.window.padding;
         let separators =

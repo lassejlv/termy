@@ -3,7 +3,8 @@
 //! primary selection, OSC 8 links (underlined under the pointer, opened by a click with
 //! `[links] open_modifier`; plain-text URLs and paths in `links`), mouse
 //! reports when the application asks for them (cell or pixel positions; Shift forces selection
-//! unless the application asked for it too), copy on select, and the wheel (both directions).
+//! unless the application asked for it too), copy on select, the wheel (both directions), and a
+//! right-click the application doesn't take opening the context menu (`menus`).
 
 use std::time::Duration;
 
@@ -34,6 +35,9 @@ pub struct Pointer {
     wheel_x: f32,
     /// The cell under the pointer while no button is held.
     pub hovered: Option<(u16, u16)>,
+    /// The cell a right-click the application didn't take went down on: its release opens
+    /// the context menu.
+    pub menu: Option<(u16, u16)>,
 }
 
 fn mods(m: RuneMods) -> Mods {
@@ -55,7 +59,7 @@ impl Term {
     /// The cell under a point; on a double-width or double-height row, the cell drawn there
     /// (every cell of such a row is two columns wide); in a row shown right to left, the logical
     /// cell drawn there.
-    fn cell_at(&mut self, x: f32, y: f32) -> (u16, u16) {
+    pub fn cell_at(&mut self, x: f32, y: f32) -> (u16, u16) {
         let (cols, rows) = self.pane().size;
         let (col, row) = self.pane().metrics.cell_at(x, y, cols, rows);
         let mapped = self.pane_mut().backend.with_terminal(|t| {
@@ -69,7 +73,7 @@ impl Term {
     }
 
     /// The OSC 8 link of viewport cell `(col, row)`.
-    fn link_at(&mut self, (col, row): (u16, u16)) -> Option<Hyperlink> {
+    pub fn link_at(&mut self, (col, row): (u16, u16)) -> Option<Hyperlink> {
         self.pane_mut()
             .backend
             .with_terminal(|t| {
@@ -197,10 +201,11 @@ pub fn on_drag(s: &mut Term, d: &mut Drag, tx: &mut Tx) {
             let id = s.pane().id;
             s.set_focus(id);
             s.pane_mut().pointer.reported = None;
+            s.pane_mut().pointer.menu = None;
             if button == MouseButton::Left && links::held(s.config.links.open_modifier, &held, None)
             {
                 if let Some(link) = s.link_at(cell) {
-                    open(&link, tx);
+                    open(link.uri(), tx);
                     return;
                 }
                 if s.open_link_at(cell, tx) {
@@ -223,6 +228,7 @@ pub fn on_drag(s: &mut Term, d: &mut Drag, tx: &mut Tx) {
                         s.select_start(at, mode);
                     }
                 }
+                MouseButton::Right => s.pane_mut().pointer.menu = Some(cell),
                 MouseButton::Middle => tx.read_primary_selection(move |s: &mut Term, text, tx| {
                     if let Some(text) = text
                         && s.tab().visible().any(|pane| pane.id == id)
@@ -336,9 +342,8 @@ pub fn on_leave(s: &mut Term, inside: bool, tx: &mut Tx) {
     s.refresh(View::Keep, true);
 }
 
-/// Opens a link with the platform's opener, for the schemes in `OPENABLE`.
-fn open(link: &Hyperlink, tx: &mut Tx) {
-    let uri = link.uri();
+/// Opens an OSC 8 link with the platform's opener, for the schemes in `OPENABLE`.
+pub fn open(uri: &str, tx: &mut Tx) {
     if !OPENABLE.iter().any(|scheme| {
         uri.len() > scheme.len()
             && uri.as_bytes()[..scheme.len()].eq_ignore_ascii_case(scheme.as_bytes())

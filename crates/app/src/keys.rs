@@ -28,6 +28,11 @@ pub fn on_key(s: &mut Term, ev: &RuneKeyEvent, tx: &mut Tx) -> bool {
         crate::themes::on_key(s, ev, tx);
         return true;
     }
+    if s.open_menu().is_some() {
+        s.taken.add(tx.physical_key(), &ev.key);
+        crate::menus::fallback_key(s, ev, tx);
+        return true;
+    }
     let alt_screen = s.pane().modes.alt_screen;
     let renaming =
         tx.focused() == Some(crate::rename::FIELD) && s.tabs.iter().any(|t| t.rename.is_some());
@@ -129,6 +134,24 @@ fn field_action(
     renaming: bool,
     tx: &mut Tx,
 ) -> bool {
+    if !edit_field(s, action, renaming, tx) {
+        return false;
+    }
+    s.taken.add(tx.physical_key(), &ev.key);
+    true
+}
+
+/// A menu's Copy, Paste or Select All while the tab's name or the find panel has the keyboard:
+/// it acts on that field, as its chord would. False when no field has it.
+pub fn edit_focused_field(s: &mut Term, action: Action, tx: &mut Tx) -> bool {
+    let renaming =
+        tx.focused() == Some(crate::rename::FIELD) && s.tabs.iter().any(|t| t.rename.is_some());
+    let searching = s.pane().search.is_some() && tx.focused() == Some(crate::searchbar::FIELD);
+    (renaming || searching) && edit_field(s, action, renaming, tx)
+}
+
+/// Select all, copy and paste on the tab's name (`renaming`) or the find panel's field.
+fn edit_field(s: &mut Term, action: Action, renaming: bool, tx: &mut Tx) -> bool {
     let field = if renaming {
         s.tabs.iter_mut().find_map(|t| t.rename.as_mut())
     } else {
@@ -153,7 +176,6 @@ fn field_action(
         _ => return false,
     }
     tx.instant();
-    s.taken.add(tx.physical_key(), &ev.key);
     true
 }
 

@@ -1,6 +1,6 @@
-//! What the app-wide `[keybindings]` actions do: quit, minimize, restart, switch the theme,
-//! prettify the config file, the app's info, update checks and release notes, and being the
-//! default terminal.
+//! What the app-wide `[keybindings]` actions do: quit, minimize, full screen, restart, switch
+//! the theme, prettify the config file, the app's info, update checks and release notes, and
+//! being the default terminal.
 
 use rune::{AboutPanel, MessageButton, MessageDialog, Tx};
 use termy_engine::Config;
@@ -20,6 +20,7 @@ impl Term {
         match action {
             Action::Quit => self.quit(tx),
             Action::MinimizeWindow => tx.minimize(),
+            Action::ToggleFullScreen => tx.toggle_full_screen(),
             Action::RestartApp => tx.relaunch(),
             Action::SwitchTheme => self.switch_theme(),
             Action::PrettifyConfig => self.prettify_config(tx),

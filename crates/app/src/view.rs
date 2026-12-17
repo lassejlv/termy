@@ -192,6 +192,9 @@ fn pane_view(s: &Term, p: &Pane, focused: bool, many: bool, alpha: f32) -> El {
         .on_pointer_move_local(move |s: &mut Term, ev, tx: &mut Tx| {
             s.on_pane(id, |s| mouse::on_move(s, ev, tx));
         })
+        .on_secondary_press(move |s: &mut Term, at, tx: &mut Tx| {
+            s.on_pane(id, |s| crate::menus::open_context(s, at, tx));
+        })
         .on_hover_change(move |s: &mut Term, inside, tx: &mut Tx| {
             s.on_pane(id, |s| mouse::on_leave(s, inside, tx));
         });

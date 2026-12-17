@@ -1,6 +1,6 @@
 //! What floats over the panes for the platform features: the link preview by the pointer, the
-//! update notice in the bottom right corner, the debug overlay, the theme picker and the drop
-//! target. Each is a raised surface in the theme's colours with a soft shadow and no border.
+//! update notice in the bottom right corner, the debug overlay, the theme picker, a pop-up menu
+//! drawn in the window (`menus`) and the drop target. Each is a raised surface in the theme's colours with a soft shadow and no border.
 
 use rune::{El, Icon, SystemMaterial, TextStyle, Tx, col, el, row, spacer, text};
 
@@ -30,6 +30,9 @@ pub fn view(s: &Term, top: f32, blur: Blur) -> Vec<El> {
     }
     if let Some(picker) = &s.extras.picker {
         layers.push(crate::themes::view(s, picker, top, blur));
+    }
+    if let Some(menu) = s.open_menu() {
+        layers.push(crate::menus::fallback_view(s, menu, blur));
     }
     layers
 }
