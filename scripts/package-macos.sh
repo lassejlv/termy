@@ -107,14 +107,15 @@ for t in $targets; do
   [ -x "$slice" ] || die "no binary at $slice"
   slices="$slices $slice"
 done
-# shellcheck disable=SC2086 # one argument per slice and per arch
+# shellcheck disable=SC2086 # one argument per slice
 if [ "$arch" = universal ]; then
   lipo -create $slices -output "$contents/MacOS/termy"
 else
   cp $slices "$contents/MacOS/termy"
 fi
-# shellcheck disable=SC2086 # one argument per arch
-lipo -verify_arch $lipo_archs "$contents/MacOS/termy" || die "the binary lacks a slice of: $lipo_archs"
+for a in $lipo_archs; do
+  lipo "$contents/MacOS/termy" -verify_arch "$a" || die "the binary lacks its $a slice"
+done
 sed -e "s/@VERSION@/$version/g" -e "s/@BUILD@/$version/g" \
   "$root/packaging/macos/Info.plist" > "$contents/Info.plist"
 plutil -lint "$contents/Info.plist" >/dev/null || die "invalid Info.plist"
