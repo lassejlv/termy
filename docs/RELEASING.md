@@ -57,6 +57,7 @@ scripts/startup-bench.sh --bin target/dist/termy       # first frame under Xvfb 
 ```sh
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 scripts/package-macos.sh --no-sign                     # dry run: ad-hoc signed app, DMG, ZIP
+scripts/package-macos.sh --no-sign --arch arm64        # one slice only (arm64 or x86_64)
 
 export TERMY_SIGN_IDENTITY="Developer ID Application: NAME (TEAMID)"
 export TERMY_NOTARY_PROFILE=termy                      # xcrun notarytool store-credentials termy ...
@@ -65,12 +66,15 @@ scripts/package-macos.sh
 ```
 
 It builds both slices (`MACOSX_DEPLOYMENT_TARGET=13.0`, Rune's minimum), `lipo`s them into
-`Termy.app/Contents/MacOS/termy`, writes `Info.plist` from `packaging/macos/Info.plist`
+`Termy.app/Contents/MacOS/termy` (`--arch arm64` or `--arch x86_64` builds and ships that
+one slice instead, and only needs its Rust target; the default `--arch universal` is what a
+release ships), writes `Info.plist` from `packaging/macos/Info.plist`
 (bundle id `com.lassevestergaard.termy`, the previous Termy's), adds the icon, the compiled
 terminfo and the licenses, signs with the hardened runtime and `packaging/macos/termy.entitlements`,
 notarizes and staples the app, then builds, signs, notarizes and staples
 `Termy-X.Y.Z-macos-universal.dmg` (with an Applications link) and zips the stapled app.
-Checksums go to `Termy-X.Y.Z-macos-universal.sha256`. On a CI runner,
+Checksums go to `Termy-X.Y.Z-macos-universal.sha256`; a single-arch build names all three
+`-macos-arm64` or `-macos-x86_64`. `CARGO=/path/to/cargo` picks the cargo it runs. On a CI runner,
 `old/scripts/setup-macos-signing.sh` imports the same certificate and API key into a temporary
 keychain and exports `TERMY_SIGN_IDENTITY` and `TERMY_NOTARY_KEY`.
 
