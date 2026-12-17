@@ -64,6 +64,8 @@ pub enum Action {
     RenameTab,
     /// Show the tab bar or hide it, whatever `[window] tab_bar` says, until toggled again.
     ToggleTabBar,
+    /// Fill the screen with the window, or put it back.
+    ToggleFullScreen,
     Quit,
     MinimizeWindow,
     RestartApp,
@@ -154,6 +156,7 @@ pub const ACTIONS: &[(&str, Action)] = &[
     ("open_config", Action::OpenConfig),
     ("rename_tab", Action::RenameTab),
     ("toggle_tab_bar_visibility", Action::ToggleTabBar),
+    ("toggle_fullscreen", Action::ToggleFullScreen),
     // Quit the app: every window, asking first where a program runs.
     ("quit", Action::Quit),
     ("minimize_window", Action::MinimizeWindow),
@@ -436,6 +439,7 @@ const DEFAULTS: &[(&str, Action)] = &[
     ("cmd+,", Action::OpenConfig),
     ("cmd+shift+i", Action::RenameTab),
     ("cmd+shift+t", Action::ToggleTabBar),
+    ("cmd+ctrl+f", Action::ToggleFullScreen),
     ("cmd+q", Action::Quit),
     ("cmd+m", Action::MinimizeWindow),
 ];
@@ -512,6 +516,7 @@ const DEFAULTS: &[(&str, Action)] = &[
     ("ctrl+,", Action::OpenConfig),
     ("ctrl+shift+alt+i", Action::RenameTab),
     ("ctrl+shift+alt+t", Action::ToggleTabBar),
+    ("f11", Action::ToggleFullScreen),
     ("ctrl+shift+q", Action::Quit),
 ];
 
