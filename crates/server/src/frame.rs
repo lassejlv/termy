@@ -17,6 +17,8 @@ const CLOSED: u8 = 0;
 const FRAME: u8 = 1;
 const FAILED: u8 = 2;
 const TAB_FRAME: u8 = 3;
+/// A native tab window's frame: a tab frame and the tabs to open windows for.
+const NATIVE_FRAME: u8 = 4;
 
 fn node(buf: &mut Vec<u8>, tree: &Node) {
     match tree {
@@ -90,20 +92,53 @@ impl Frame {
         let Some(index) = world.viewing(viewer) else {
             return false;
         };
+        let session = &world.sessions[index];
+        if session.native() && session.viewers.iter().any(|v| v.id == viewer && v.dirty) {
+            world.open_windows(index, index);
+        }
         let session = &mut world.sessions[index];
-        let view = session.viewer.as_mut().expect("attached window");
+        let id = session.id;
+        let at = session
+            .viewers
+            .iter()
+            .position(|v| v.id == viewer)
+            .expect("attached window");
+        let view = &mut session.viewers[at];
+        let pinned = match view.tab {
+            Some(tab) => match session.tabs.iter().position(|t| t.id == tab) {
+                Some(index) => Some(index),
+                None => return false,
+            },
+            None => None,
+        };
         self.count = 0;
         self.header.clear();
         let header = &mut self.header;
         if let Some(controls) = &mut view.controls
-            && (view.dirty || controls.target.is_some())
+            && (view.dirty || controls.target.is_some() || !view.windows.is_empty())
         {
-            header.push(TAB_FRAME);
+            header.push(if pinned.is_some() {
+                NATIVE_FRAME
+            } else {
+                TAB_FRAME
+            });
             wire::number(header, controls.target.take().unwrap_or(u32::MAX));
-            header.push(u8::from(std::mem::take(&mut controls.raise)));
+            let raise = u8::from(std::mem::take(&mut controls.raise));
+            header.push(if std::mem::take(&mut controls.focus) {
+                2
+            } else {
+                raise
+            });
             let (tab, program) = controls.confirm.take().unwrap_or_default();
             wire::number(header, tab);
             wire::text(header, &program);
+            if pinned.is_some() {
+                wire::number(header, view.windows.len() as u32);
+                for (session, tab) in view.windows.drain(..) {
+                    wire::number(header, session);
+                    wire::number(header, tab);
+                }
+            }
         } else {
             header.push(FRAME);
         }
@@ -113,11 +148,15 @@ impl Frame {
             wire::number(header, id);
             wire::text(header, &text);
         }
+        let shown = match pinned {
+            Some(tab) => tab..tab + 1,
+            None => 0..session.tabs.len(),
+        };
         if std::mem::take(&mut view.dirty) {
-            wire::number(header, session.tabs.len() as u32);
-            wire::number(header, session.id);
-            wire::number(header, session.active as u32);
-            for tab in &session.tabs {
+            wire::number(header, shown.len() as u32);
+            wire::number(header, id);
+            wire::number(header, pinned.map_or(session.active, |_| 0) as u32);
+            for tab in &session.tabs[shown.clone()] {
                 wire::number(header, tab.id);
                 wire::text(header, tab.name.as_deref().unwrap_or_default());
                 wire::number(header, tab.focus);
@@ -126,8 +165,11 @@ impl Frame {
         } else {
             wire::number(header, 0);
         }
+        let shown = &session.tabs[shown];
         for (&id, pane) in &world.panes {
-            if pane.session != session.id || !pane.changes.lock().expect("change buffer").pending()
+            if pane.session != session.id
+                || !shown.iter().any(|t| t.id == pane.tab)
+                || !pane.changes.lock().expect("change buffer").pending()
             {
                 continue;
             }
@@ -202,7 +244,13 @@ pub struct Receiver {
     pub controls: bool,
     pub tab_target: Option<PaneId>,
     pub raise: bool,
+    /// Raising also activates the app and takes the keyboard.
+    pub focus: bool,
     pub confirm_close: Option<(u32, String)>,
+    /// The window is a native tab's, showing one tab.
+    pub native: bool,
+    /// Tabs, by session and tab ID, to open native tab windows for.
+    pub windows: Vec<(u32, u32)>,
     header: Vec<u8>,
     data: Vec<u8>,
     events: Vec<u8>,
@@ -214,18 +262,27 @@ impl Receiver {
         let mut reader = Reader(&self.header);
         self.tab_target = None;
         self.raise = false;
+        self.focus = false;
         match reader.byte()? {
             CLOSED => return Ok(false),
             FAILED => return Err(io::Error::other(reader.text()?.to_owned())),
             FRAME => {}
-            TAB_FRAME => {
+            tag @ (TAB_FRAME | NATIVE_FRAME) => {
                 self.controls = true;
                 let target = reader.number()?;
                 self.tab_target = (target != u32::MAX).then_some(target);
-                self.raise = reader.byte()? != 0;
+                let raise = reader.byte()?;
+                self.raise = raise != 0;
+                self.focus = raise == 2;
                 let tab = reader.number()?;
                 let program = reader.text()?;
                 self.confirm_close = (tab != 0).then(|| (tab, program.to_owned()));
+                if tag == NATIVE_FRAME {
+                    self.native = true;
+                    for _ in 0..reader.number()? {
+                        self.windows.push((reader.number()?, reader.number()?));
+                    }
+                }
             }
             _ => return Err(wire::invalid()),
         }

@@ -29,6 +29,7 @@ use termy_server::layout;
 mod links;
 mod metrics;
 mod mouse;
+mod native_tabs;
 mod notify;
 mod overlay;
 mod pane;

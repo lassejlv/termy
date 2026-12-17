@@ -38,6 +38,8 @@ pub(crate) struct Controls {
     pub target: Option<u32>,
     pub confirm: Option<(u32, String)>,
     pub raise: bool,
+    /// Raising also activates the app and takes the keyboard (a forwarded launch).
+    pub focus: bool,
     closing: Option<(u32, Vec<u32>)>,
 }
 
@@ -71,14 +73,15 @@ pub(crate) fn forward(mut socket: Stream, server: &Server) -> io::Result<()> {
         world
             .sessions
             .iter()
-            .filter_map(|s| {
-                let view = s.viewer.as_ref()?;
-                Some((
-                    view.focused,
-                    s.id == world.active,
-                    view.id,
-                    view.controls.is_some(),
-                ))
+            .flat_map(|s| {
+                s.viewers.iter().map(|view| {
+                    (
+                        view.focused,
+                        s.id == world.active,
+                        view.id,
+                        view.controls.is_some(),
+                    )
+                })
             })
             .max()
     };
@@ -93,15 +96,17 @@ pub(crate) fn forward(mut socket: Stream, server: &Server) -> io::Result<()> {
         world
             .viewing(id)
             .ok_or_else(|| Failure::missing("window closed"))
-            .and_then(|index| open(&mut world, index, Reader(&message), true))
+            .and_then(|index| open(&mut world, index, id, Reader(&message), true))
     };
     let error = result.err().map_or_else(String::new, |e| e.message);
     wire::send(socket, error.as_bytes())
 }
 
+/// A tab after window `viewer`'s, which a native tab's window opens a window for.
 pub(crate) fn open(
     world: &mut World,
     index: usize,
+    viewer: u32,
     message: Reader<'_>,
     raise: bool,
 ) -> Result<()> {
@@ -112,14 +117,21 @@ pub(crate) fn open(
         search_path,
         ..Open::default()
     };
-    let at = world.create(Kind::Tab, Some(world.current(index)), open)?;
+    let at = world.create(Kind::Tab, Some(world.seat(index, viewer)), open)?;
     world.select(at, Some(index));
-    if let Some(viewer) = &mut world.sessions[index].viewer {
-        if let Some(controls) = &mut viewer.controls {
+    let session = &mut world.sessions[index];
+    let native = session.native();
+    if native && raise {
+        session.focusing = Some(session.tabs[at.tab].id);
+    }
+    if native && let Some(text) = launch.input {
+        session.typing.push((at.pane, text));
+    } else if let Some(view) = session.viewer_mut(viewer) {
+        if let Some(controls) = &mut view.controls {
             controls.raise |= raise;
         }
         if let Some(text) = launch.input {
-            viewer.typing.push((at.pane, text));
+            view.typing.push((at.pane, text));
         }
     }
     Ok(())
@@ -129,26 +141,26 @@ pub(crate) fn handle(
     server: &Server,
     world: &mut World,
     index: usize,
+    viewer: u32,
     mut message: Reader<'_>,
 ) -> Result<()> {
     let session = world.sessions[index].id;
-    let result = if message.number()? != session || message.number()? != world.current(index).pane {
-        Ok(false)
-    } else if message.0.first() == Some(&0) {
-        open(world, index, Reader(&message.0[1..]), false).map(|_| true)
-    } else {
-        TabAction::read(message).and_then(|action| action.apply(server, world, index))
-    };
-    if let Some(s) = world.sessions.get_mut(index).filter(|s| s.id == session)
-        && let Some(view) = &mut s.viewer
-        && let Some(controls) = &mut view.controls
-    {
-        controls.target = Some(if matches!(result, Ok(true)) {
-            s.tabs[s.active].focus
+    let result =
+        if message.number()? != session || message.number()? != world.seat(index, viewer).pane {
+            Ok(false)
+        } else if message.0.first() == Some(&0) {
+            open(world, index, viewer, Reader(&message.0[1..]), false).map(|_| true)
         } else {
-            0
-        });
-        view.wake();
+            TabAction::read(message).and_then(|action| action.apply(server, world, index, viewer))
+        };
+    if world.viewing(viewer) == Some(index) {
+        let target = matches!(result, Ok(true)).then(|| world.seat(index, viewer).pane);
+        if let Some(view) = world.sessions[index].viewer_mut(viewer)
+            && let Some(controls) = &mut view.controls
+        {
+            controls.target = Some(target.unwrap_or(0));
+            view.wake();
+        }
     }
     result.map(|_| ())
 }
@@ -257,8 +269,8 @@ impl TabAction {
         Ok(action)
     }
 
-    fn apply(self, server: &Server, world: &mut World, index: usize) -> Result<bool> {
-        let current = world.current(index);
+    fn apply(self, server: &Server, world: &mut World, index: usize, viewer: u32) -> Result<bool> {
+        let current = world.seat(index, viewer);
         let session = &mut world.sessions[index];
         let position = |id| session.tabs.iter().position(|t| t.id == id);
         match self {
@@ -303,11 +315,15 @@ impl TabAction {
                 {
                     return Ok(false);
                 }
-                let Some(controls) = session.viewer.as_mut().and_then(|v| v.controls.as_mut())
+                let panes = target.panes();
+                let Some(controls) = session
+                    .viewers
+                    .iter_mut()
+                    .find(|v| v.id == viewer)
+                    .and_then(|v| v.controls.as_mut())
                 else {
                     return Ok(false);
                 };
-                let panes = target.panes();
                 if matches!(self, Self::ConfirmClose(_)) {
                     if controls.closing.take() != Some((id, panes)) {
                         return Err(Failure::missing(
@@ -378,7 +394,11 @@ impl TabAction {
                 let Some(tab) = tab_of(session, pane) else {
                     return Ok(false);
                 };
-                let Some(controls) = session.viewer.as_mut().and_then(|v| v.controls.as_mut())
+                let Some(controls) = session
+                    .viewers
+                    .iter_mut()
+                    .find(|v| v.id == viewer)
+                    .and_then(|v| v.controls.as_mut())
                 else {
                     return Ok(false);
                 };

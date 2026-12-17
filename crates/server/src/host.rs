@@ -271,7 +271,7 @@ impl Server {
         };
         let viewer = world
             .session_index(pane.session)
-            .and_then(|i| world.sessions[i].viewer.as_ref());
+            .and_then(|i| world.sessions[i].viewer_of(pane.tab));
         pane.process.with_terminal(|t| {
             if viewer.is_none() {
                 pane.unattended(t);
@@ -346,7 +346,7 @@ impl Server {
                 let return_to = source.filter(|_| select && open.keep);
                 let from = world.find(None, source).ok().map(|p| p.session);
                 let result_kind = if open.keep { Kind::Pane } else { kind };
-                if world.sessions.iter().all(|s| s.viewer.is_none()) {
+                if !world.sessions.iter().any(|s| s.attached()) {
                     world.configure(None);
                 }
                 let at = world.create(kind, base, open)?;

@@ -13,7 +13,7 @@ use std::thread;
 use termy_engine::config::WorkingDirFallback;
 use termy_engine::{ColorScheme, SNAPSHOT_VERSION, Terminal, TerminalOptions};
 
-use crate::command::{Kind, Open};
+use crate::command::{Kind, Open, Target};
 use crate::frame::{self, Frame, Mirror};
 use crate::host::Server;
 use crate::layout::PaneId;
@@ -35,6 +35,8 @@ const FONT: u8 = 9;
 const VIEWPORT: u8 = 10;
 const TAB: u8 = 11;
 const TAB_CONTROLS: u8 = 0x80;
+const NATIVE_TABS: u8 = 0x40;
+const PINNED: u8 = 0x20;
 const LEGACY_TAB: u8 = 0;
 const MAX_WRITE: usize = 16 << 20;
 
@@ -48,6 +50,19 @@ pub struct Launch {
     pub input: Option<String>,
     pub grid: Option<(u16, u16)>,
     pub appearance: Option<(bool, ColorScheme)>,
+    /// The window is a native tab's (macOS), showing one tab of its session.
+    pub pin: Option<Pin>,
+}
+
+/// Which tab a native tab's window shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pin {
+    /// The attached session's selected tab; the host asks for windows for its other tabs.
+    Selected,
+    /// Tab `id`, which the host asked a window for.
+    Tab(u32),
+    /// A new tab after tab `id`, in that tab's session.
+    After(u32),
 }
 
 impl Launch {
@@ -64,12 +79,26 @@ impl Launch {
                     1 + u8::from(dark) + 2 * u8::from(scheme == ColorScheme::Dark)
                 }
             };
-            buf.push(appearance | TAB_CONTROLS);
+            let pinned = match self.pin {
+                Some(Pin::Tab(id)) => Some((1, id)),
+                Some(Pin::After(id)) => Some((2, id)),
+                _ => None,
+            };
+            let native = match (self.pin, pinned) {
+                (None, _) => 0,
+                (Some(_), None) => NATIVE_TABS,
+                (Some(_), Some(_)) => NATIVE_TABS | PINNED,
+            };
+            buf.push(appearance | TAB_CONTROLS | native);
             let cwd = std::env::current_dir().ok();
             wire::text(
                 &mut buf,
                 cwd.as_deref().and_then(|p| p.to_str()).unwrap_or_default(),
             );
+            if let Some((kind, id)) = pinned {
+                buf.push(kind);
+                wire::number(&mut buf, id);
+            }
         }
         buf.extend([u8::from(self.new_tab), u8::from(self.new_window)]);
         let cwd = self.cwd.as_ref().map(|path| path.to_string_lossy());
@@ -112,10 +141,6 @@ fn attach(
     search_path: Option<String>,
 ) -> Result<()> {
     world.configure(launch.appearance);
-    let available = world
-        .session_index(world.active)
-        .filter(|&i| world.sessions[i].viewer.is_none());
-    let resume = !launch.new_window && launch.command.is_empty() && launch.cwd.is_none();
     let mut open = Open {
         cwd: launch.cwd,
         command: launch.command,
@@ -124,32 +149,83 @@ fn attach(
         select: false,
         ..Open::default()
     };
-    let at = match available {
-        Some(i) if resume || launch.new_tab => {
-            world.detach(i);
-            let current = world.current(i);
-            if launch.new_tab {
-                world.create(Kind::Tab, Some(current), open)?
-            } else {
-                current
+    let tab = |world: &World, id| {
+        world.find(
+            Some(Target {
+                kind: Kind::Tab,
+                id,
+            }),
+            None,
+        )
+    };
+    let at = match launch.pin {
+        Some(Pin::Tab(id)) => {
+            let at = tab(world, id)?;
+            let s = &mut world.sessions[at.session];
+            if s.viewers.iter().any(|v| v.mirrors(id)) {
+                return Err(Failure::invalid("tab already has a window"));
             }
+            s.opening.retain(|&t| t != id);
+            let panes = s.tabs[at.tab].panes();
+            let (typing, rest) = std::mem::take(&mut s.typing)
+                .into_iter()
+                .partition(|(pane, _)| panes.contains(pane));
+            s.typing = rest;
+            viewer.typing = typing;
+            if let Some(controls) = &mut viewer.controls {
+                controls.raise = s.active == at.tab;
+                controls.focus = s.focusing.take_if(|&mut t| t == id).is_some();
+            }
+            world.unwatch(at.session, false, Some(id));
+            viewer.tab = Some(id);
+            world.sessions[at.session].viewers.push(viewer);
+            world.sessions[at.session].changed();
+            return Ok(());
         }
-        _ => {
-            let shell = &world.config.shell;
-            if open.cwd.is_none()
-                && shell.working_dir.is_none()
-                && !caller.is_empty()
-                && shell.working_dir_fallback == WorkingDirFallback::Process
-            {
-                open.cwd = Some(caller.into());
+        Some(Pin::After(id)) => {
+            let base = tab(world, id)?;
+            if !world.sessions[base.session].native() {
+                return Err(Failure::invalid("not a native tab"));
             }
-            world.create(Kind::Session, None, open)?
+            world.create(Kind::Tab, Some(base), open)?
+        }
+        Some(Pin::Selected) | None => {
+            let available = world
+                .session_index(world.active)
+                .filter(|&i| !world.sessions[i].attached());
+            let resume = !launch.new_window && open.command.is_empty() && open.cwd.is_none();
+            match available {
+                Some(i) if resume || launch.new_tab => {
+                    world.detach(i);
+                    world.sessions[i].opening.clear();
+                    let current = world.current(i);
+                    if launch.new_tab {
+                        world.create(Kind::Tab, Some(current), open)?
+                    } else {
+                        current
+                    }
+                }
+                _ => {
+                    let shell = &world.config.shell;
+                    if open.cwd.is_none()
+                        && shell.working_dir.is_none()
+                        && !caller.is_empty()
+                        && shell.working_dir_fallback == WorkingDirFallback::Process
+                    {
+                        open.cwd = Some(caller.into());
+                    }
+                    world.create(Kind::Session, None, open)?
+                }
+            }
         }
     };
     if let Some(text) = launch.input {
         viewer.typing.push((at.pane, text));
     }
-    world.sessions[at.session].viewer = Some(viewer);
+    if launch.pin.is_some() {
+        viewer.tab = Some(world.sessions[at.session].tabs[at.tab].id);
+    }
+    world.sessions[at.session].viewers.push(viewer);
     world.select(at, Some(at.session));
     Ok(())
 }
@@ -192,9 +268,21 @@ pub(crate) fn serve(
     offer_checkpoint(&mut socket, request.number()?)?;
     let grid = request.number()?;
     let options = request.byte()?;
-    let appearance = options & !TAB_CONTROLS;
+    let appearance = options & !(TAB_CONTROLS | NATIVE_TABS | PINNED);
     let caller = request.text()?;
+    let pin = if options & PINNED != 0 {
+        let kind = request.byte()?;
+        let id = request.number()?;
+        Some(match kind {
+            1 => Pin::Tab(id),
+            2 => Pin::After(id),
+            _ => return Err(wire::invalid()),
+        })
+    } else {
+        (options & NATIVE_TABS != 0).then_some(Pin::Selected)
+    };
     let (mut launch, search_path) = Launch::read(request)?;
+    launch.pin = pin.filter(|_| options & TAB_CONTROLS != 0);
     launch.grid = (grid != 0).then(|| Terminal::bounded_size(grid as u16, (grid >> 16) as u16));
     if let Some(bits) = appearance.checked_sub(1) {
         let scheme = if bits & 2 != 0 {
@@ -221,6 +309,8 @@ pub(crate) fn serve(
             typing: Vec::new(),
             controls: (options & TAB_CONTROLS != 0).then(crate::tabs::Controls::default),
             error: None,
+            tab: None,
+            windows: Vec::new(),
         };
         if let Err(e) = attach(&mut world, view, launch, caller, search_path) {
             drop(world);
@@ -252,39 +342,53 @@ pub(crate) fn serve(
             let Some(index) = world.viewing(id) else {
                 break;
             };
-            if let Err(e) = input(server, &mut world, index, Reader(&buf)) {
-                let session = &mut world.sessions[index];
-                if let Some(viewer) = &mut session.viewer {
-                    viewer.error = Some(e.message);
-                    viewer.wake();
-                }
+            if let Err(e) = input(server, &mut world, index, id, Reader(&buf))
+                && let Some(i) = world.viewing(id)
+                && let Some(viewer) = world.sessions[i].viewer_mut(id)
+            {
+                viewer.error = Some(e.message);
+                viewer.wake();
             }
         }
     }
     let mut world = server.world();
     if let Some(i) = world.viewing(id) {
-        world.detach(i);
+        world.release(i, id);
     }
     drop(world);
     local::disconnect(&socket);
     output.map(drop)
 }
 
-fn input(server: &Server, world: &mut World, index: usize, mut message: Reader<'_>) -> Result<()> {
+fn input(
+    server: &Server,
+    world: &mut World,
+    index: usize,
+    viewer: u32,
+    mut message: Reader<'_>,
+) -> Result<()> {
     let tag = message.byte()?;
     let session = world.sessions[index].id;
     match tag {
-        TAB => crate::tabs::handle(server, world, index, message)?,
+        TAB => crate::tabs::handle(server, world, index, viewer, message)?,
         FOCUS => {
             let focused = message.byte()? != 0;
+            let Some(view) = world.sessions[index].viewer_mut(viewer) else {
+                return Ok(());
+            };
+            view.focused = focused;
+            let pinned = view.tab.is_some();
             if focused {
                 world.active = session;
-            }
-            if let Some(viewer) = &mut world.sessions[index].viewer {
-                viewer.focused = focused;
+                if pinned {
+                    let at = world.seat(index, viewer);
+                    if world.sessions[index].active != at.tab {
+                        world.select(at, Some(index));
+                    }
+                }
             }
         }
-        OPEN => crate::tabs::open(world, index, message, false)?,
+        OPEN => crate::tabs::open(world, index, viewer, message, false)?,
         CONFIG => {
             let dark = message.byte()? != 0;
             let scheme = if message.byte()? == 1 {
@@ -315,9 +419,7 @@ fn input(server: &Server, world: &mut World, index: usize, mut message: Reader<'
                         pixels as u16,
                         (pixels >> 16) as u16,
                     )?;
-                    if let Some(viewer) = &world.sessions[index].viewer {
-                        viewer.wake();
-                    }
+                    world.sessions[index].wake();
                 }
                 CLEAR_SCREEN | CLEAR_HISTORY => {
                     pane.process.with_terminal(|t| {
@@ -328,9 +430,7 @@ fn input(server: &Server, world: &mut World, index: usize, mut message: Reader<'
                         }
                         pane.changes.lock().expect("change buffer").stop();
                     });
-                    if let Some(viewer) = &world.sessions[index].viewer {
-                        viewer.wake();
-                    }
+                    world.sessions[index].wake();
                 }
                 CLIPBOARD => {
                     let selection = message.byte()?;
@@ -363,8 +463,14 @@ pub struct View {
     pub panes: BTreeMap<PaneId, RemotePane>,
     pub confirm_close: Option<(u32, String)>,
     pub raise: bool,
+    /// Raising also activates the app and takes the keyboard.
+    pub focus: bool,
     pub tab_target: Option<PaneId>,
     pub tab_controls: bool,
+    /// A native tab's window: `tabs` holds its one tab.
+    pub native: bool,
+    /// Tabs, by session and tab ID, to open native tab windows for.
+    pub windows: Vec<(u32, u32)>,
 }
 
 pub enum DisplayEvent {
@@ -568,7 +674,7 @@ fn read_updates(launch: Launch, input: &Arc<Outbox>, updates: &Arc<Events>) -> i
         })?;
     let mut frames = frame::Receiver::default();
     while frames.read(&mut socket)? {
-        if frames.changed {
+        if frames.changed || !frames.windows.is_empty() {
             let layout = &frames.layout;
             let panes = layout
                 .panes
@@ -591,8 +697,11 @@ fn read_updates(launch: Launch, input: &Arc<Outbox>, updates: &Arc<Events>) -> i
                 panes,
                 confirm_close: frames.confirm_close.take(),
                 raise: frames.raise,
+                focus: frames.focus,
                 tab_target: frames.tab_target,
                 tab_controls: frames.controls,
+                native: frames.native,
+                windows: std::mem::take(&mut frames.windows),
             }))?;
         }
         for (id, text) in frames.typing.drain(..) {
