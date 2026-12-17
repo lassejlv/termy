@@ -240,6 +240,23 @@ fn open(config: Config, launch: termy_server::Launch) {
 /// Terminal windows opened and not yet closed.
 static WINDOWS: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    /// The first window's app, which outlives its window on macOS.
+    static FIRST: std::cell::RefCell<Option<rune::AppHandle<Term>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The last window closed (macOS): the menu bar's items left with its app, so the first
+/// window's app, hidden but running, puts them back for ⌘N and the rest to work without a
+/// window.
+fn keep_menus() {
+    #[cfg(target_os = "macos")]
+    FIRST.with(|first| {
+        if let Some(handle) = first.borrow().as_ref() {
+            let _ = handle.set_menu(super::cli::items());
+        }
+    });
+}
+
 /// Whether no terminal window is open (macOS, where the app outlives its last window).
 fn windowless() -> bool {
     WINDOWS.load(Ordering::Relaxed) == 0
@@ -306,7 +323,9 @@ fn hooks(app: rune::App<Term>) -> rune::App<Term> {
             s.extras.closed();
             s.client.take();
             s.closed = true;
-            WINDOWS.fetch_sub(1, Ordering::Relaxed);
+            if WINDOWS.fetch_sub(1, Ordering::Relaxed) == 1 {
+                keep_menus();
+            }
         })
         .on_quit(|_: &mut Term, _: &mut Tx| super::placement::flush())
         .on_open_args(|s: &mut Term, launch: LaunchArgs, tx: &mut Tx| {
@@ -340,6 +359,7 @@ pub fn first(app: rune::App<Term>) -> rune::App<Term> {
         true
     });
     if cfg!(target_os = "macos") {
+        FIRST.with(|first| *first.borrow_mut() = Some(app.handle()));
         app.keep_running()
     } else {
         app
