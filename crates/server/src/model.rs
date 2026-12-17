@@ -72,6 +72,8 @@ pub struct Session {
     pub opening: Vec<u32>,
     /// Input for new shells in native tabs whose windows haven't attached yet.
     pub typing: Vec<(PaneId, String)>,
+    /// The native tab whose window, when it attaches, activates the app (a forwarded launch).
+    pub focusing: Option<u32>,
 }
 
 impl Session {
@@ -412,6 +414,7 @@ impl World {
                     grid: size,
                     opening: Vec::new(),
                     typing: Vec::new(),
+                    focusing: None,
                 });
                 let _ = self.wake.send(Signal::Sessions(self.sessions.len()));
                 self.current(self.sessions.len() - 1)

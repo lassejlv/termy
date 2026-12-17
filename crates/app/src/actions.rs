@@ -69,8 +69,12 @@ impl Term {
             Action::CloseTab => self.close_tab(self.active, tx),
             Action::NextTab => self.step_tab(1),
             Action::PrevTab => self.step_tab(-1),
+            Action::MoveTabLeft if self.move_native_tab(-1) => {}
+            Action::MoveTabRight if self.move_native_tab(1) => {}
             Action::MoveTabLeft => self.move_tab(-1),
             Action::MoveTabRight => self.move_tab(1),
+            Action::SelectTab(n)
+                if self.select_native_tab((n < 9).then(|| usize::from(n.max(1)) - 1)) => {}
             Action::SelectTab(n) if n >= 9 => self.select_tab(self.tabs.len() - 1),
             Action::SelectTab(n) => self.select_tab(usize::from(n.max(1)) - 1),
             Action::SplitRight => self.split(Axis::Row),

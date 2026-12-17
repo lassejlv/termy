@@ -174,6 +174,7 @@ fn attach(
             viewer.typing = typing;
             if let Some(controls) = &mut viewer.controls {
                 controls.raise = s.active == at.tab;
+                controls.focus = s.focusing.take_if(|&mut t| t == id).is_some();
             }
             world.unwatch(at.session, false, Some(id));
             viewer.tab = Some(id);
@@ -462,6 +463,8 @@ pub struct View {
     pub panes: BTreeMap<PaneId, RemotePane>,
     pub confirm_close: Option<(u32, String)>,
     pub raise: bool,
+    /// Raising also activates the app and takes the keyboard.
+    pub focus: bool,
     pub tab_target: Option<PaneId>,
     pub tab_controls: bool,
     /// A native tab's window: `tabs` holds its one tab.
@@ -694,6 +697,7 @@ fn read_updates(launch: Launch, input: &Arc<Outbox>, updates: &Arc<Events>) -> i
                 panes,
                 confirm_close: frames.confirm_close.take(),
                 raise: frames.raise,
+                focus: frames.focus,
                 tab_target: frames.tab_target,
                 tab_controls: frames.controls,
                 native: frames.native,

@@ -231,6 +231,14 @@ pub fn open_tab_window(
     static NEXT: AtomicU32 = AtomicU32::new(1);
     let key = format!("termy-tab-{}", NEXT.fetch_add(1, Ordering::Relaxed));
     let app = hooks(app::app(config, launch, None));
+    if !focus {
+        app.handle().update(|s: &mut Term, _| {
+            s.focused = false;
+            if let Some(client) = &s.client {
+                client.set_focused(false);
+            }
+        });
+    }
     let app = if focus { app } else { app.open_inactive() };
     let spec = WindowSpec::from_app(key, app);
     let spec = match join {

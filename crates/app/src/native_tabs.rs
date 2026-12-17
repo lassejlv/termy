@@ -24,6 +24,25 @@ impl Term {
         Ok(())
     }
 
+    /// Puts the group's tab bar in this window's titlebar row, its selected tab tinted like the
+    /// tab bar Termy draws elsewhere, and keeps `native_bar` saying whether it shows.
+    pub fn native_titlebar(&self) {
+        let (Some(window), Some(handle)) =
+            (self.window.as_ref().filter(|_| NATIVE), self.handle.clone())
+        else {
+            return;
+        };
+        let contrast = if self.config.window.chrome_contrast {
+            1.6
+        } else {
+            1.0
+        };
+        let tint = crate::colors::color(self.theme().foreground).alpha(0.10 * contrast);
+        window.tabs_in_titlebar(Some(tint), move |shown| {
+            handle.update(move |s: &mut Term, _| s.native_bar = shown);
+        });
+    }
+
     /// Opens the windows the host asks for, one per tab, leaving the keyboard where it is: this
     /// session's tabs join this window's group, another session's tabs (a session switch) a new
     /// group of their own.
@@ -48,10 +67,11 @@ impl Term {
     }
 
     /// Brings the window forward when the host selected its tab: as the group's selected tab,
-    /// leaving the keyboard with the app the person is using; otherwise as the focused window.
-    pub fn raise(&self, tx: &mut Tx) {
+    /// leaving the keyboard with the app the person is using, unless `focus` (a forwarded
+    /// launch) asks for it; otherwise as the focused window.
+    pub fn raise(&self, focus: bool, tx: &mut Tx) {
         match &self.window {
-            Some(window) if self.native => {
+            Some(window) if self.native && !focus => {
                 window.select_tab();
             }
             _ => {
@@ -74,6 +94,24 @@ impl Term {
             window.select_next_tab();
         }
         true
+    }
+
+    /// Shows the group's tab at `index` as its bar orders them, the last one for `None` (Cmd+1–9).
+    /// False when the window shows the host's tabs itself or has no group.
+    pub fn select_native_tab(&self, index: Option<usize>) -> bool {
+        self.window
+            .as_ref()
+            .filter(|_| self.native)
+            .is_some_and(|w| w.select_tab_at(index))
+    }
+
+    /// Moves the window's tab `by` places along the group's bar. False when the window shows the
+    /// host's tabs itself or the tab is already at that end.
+    pub fn move_native_tab(&self, by: isize) -> bool {
+        self.window
+            .as_ref()
+            .filter(|_| self.native)
+            .is_some_and(|w| w.move_tab(by))
     }
 
     /// Shows or hides the group's tab bar (Window → Show Tab Bar). False when the window shows

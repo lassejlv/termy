@@ -80,6 +80,8 @@ pub struct Term {
     pub client: Option<termy_server::Client>,
     /// The window is a native tab's (macOS), showing one of its session's tabs.
     pub native: bool,
+    /// The native tab bar shows in the titlebar row (two tabs or more in the group).
+    pub native_bar: bool,
     pub tab_input: crate::tab_input::TabInput,
     launch: Option<termy_server::Launch>,
     /// Device pixels a point at the last layout.
@@ -168,6 +170,7 @@ pub fn app(config: Config, launch: termy_server::Launch, notice: Option<Notice>)
                 s.window = Some(window);
                 s.handle = Some(watcher.clone());
                 s.watch = crate::reload::watch(watcher);
+                s.native_titlebar();
             });
         })
 }
@@ -235,6 +238,7 @@ impl Term {
             area_top: 0.0,
             client: None,
             native: false,
+            native_bar: false,
             tab_input: Default::default(),
             launch: None,
             scale: metrics.scale,
@@ -491,7 +495,7 @@ impl Term {
     /// Titles the window after the current tab.
     pub fn update_title(&mut self, tx: &mut Tx) {
         let mut label = crate::title::tab(self.tab(), &self.config.tabs);
-        if self.config.window.show_termy_in_titlebar {
+        if self.config.window.show_termy_in_titlebar && !crate::native_tabs::NATIVE {
             label.push_str(" — Termy");
         }
         if label != self.title {

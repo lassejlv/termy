@@ -162,6 +162,7 @@ impl Term {
             });
             pane.screen = Screen::default();
         }
+        self.native_titlebar();
     }
 
     /// Whether the theme in use is dark or light.

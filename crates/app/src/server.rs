@@ -36,6 +36,9 @@ impl Term {
         }
         match Client::attach(launch, move || waker()) {
             Ok(client) => {
+                if !self.focused {
+                    client.set_focused(false);
+                }
                 self.client = Some(client);
                 self.tab_input.waiting = true;
             }
@@ -114,7 +117,7 @@ impl Term {
         self.native = view.native;
         self.open_windows(view.session, std::mem::take(&mut view.windows));
         if view.raise {
-            self.raise(tx);
+            self.raise(view.focus, tx);
         }
         let pending = match &mut self.pane_mut().backend {
             Backend::Pending(bytes) => Some(std::mem::take(bytes)),

@@ -123,7 +123,12 @@ impl Frame {
                 TAB_FRAME
             });
             wire::number(header, controls.target.take().unwrap_or(u32::MAX));
-            header.push(u8::from(std::mem::take(&mut controls.raise)));
+            let raise = u8::from(std::mem::take(&mut controls.raise));
+            header.push(if std::mem::take(&mut controls.focus) {
+                2
+            } else {
+                raise
+            });
             let (tab, program) = controls.confirm.take().unwrap_or_default();
             wire::number(header, tab);
             wire::text(header, &program);
@@ -239,6 +244,8 @@ pub struct Receiver {
     pub controls: bool,
     pub tab_target: Option<PaneId>,
     pub raise: bool,
+    /// Raising also activates the app and takes the keyboard.
+    pub focus: bool,
     pub confirm_close: Option<(u32, String)>,
     /// The window is a native tab's, showing one tab.
     pub native: bool,
@@ -255,6 +262,7 @@ impl Receiver {
         let mut reader = Reader(&self.header);
         self.tab_target = None;
         self.raise = false;
+        self.focus = false;
         match reader.byte()? {
             CLOSED => return Ok(false),
             FAILED => return Err(io::Error::other(reader.text()?.to_owned())),
@@ -263,7 +271,9 @@ impl Receiver {
                 self.controls = true;
                 let target = reader.number()?;
                 self.tab_target = (target != u32::MAX).then_some(target);
-                self.raise = reader.byte()? != 0;
+                let raise = reader.byte()?;
+                self.raise = raise != 0;
+                self.focus = raise == 2;
                 let tab = reader.number()?;
                 let program = reader.text()?;
                 self.confirm_close = (tab != 0).then(|| (tab, program.to_owned()));

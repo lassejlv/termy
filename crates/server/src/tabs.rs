@@ -38,6 +38,8 @@ pub(crate) struct Controls {
     pub target: Option<u32>,
     pub confirm: Option<(u32, String)>,
     pub raise: bool,
+    /// Raising also activates the app and takes the keyboard (a forwarded launch).
+    pub focus: bool,
     closing: Option<(u32, Vec<u32>)>,
 }
 
@@ -119,6 +121,9 @@ pub(crate) fn open(
     world.select(at, Some(index));
     let session = &mut world.sessions[index];
     let native = session.native();
+    if native && raise {
+        session.focusing = Some(session.tabs[at.tab].id);
+    }
     if native && let Some(text) = launch.input {
         session.typing.push((at.pane, text));
     } else if let Some(view) = session.viewer_mut(viewer) {

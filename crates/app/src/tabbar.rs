@@ -50,6 +50,9 @@ pub fn tab_row(s: &Term, band: &Band) -> El {
         .gap(TAB_GAP)
         .grow(1.0)
         .min_w(0.0);
+    if s.native_bar && !band.tabs {
+        return band_box(band, band.left, band.right, tabs);
+    }
     if !band.tabs {
         let title = text(crate::title::tab(s.tab(), &s.config.tabs))
             .font(style)

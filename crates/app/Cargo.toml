@@ -19,7 +19,7 @@ termy-server.workspace = true
 # chrome use the configured fonts and the window registers Symbols Nerd Font itself); png (no
 # raster images, and native builds link the codecs anyway); wayland-csd-frame/-title (termy draws
 # its own titlebar, so Adwaita's client-side frame would never show).
-rune = { git = "https://github.com/lassejlv/rune", rev = "02244b8ed6cd85ed4999c9ebcd38a06caebfe1a1", default-features = false, features = [
+rune = { git = "https://github.com/lassejlv/rune", rev = "3f1500c260c51c3697d3ec525c66b4e2c99579a7", default-features = false, features = [
     "accessibility",
     "dbus",
     "metal-backend",
@@ -28,7 +28,7 @@ rune = { git = "https://github.com/lassejlv/rune", rev = "02244b8ed6cd85ed4999c9
 ] }
 # Rune's system notifications (Notification Center, toasts, the freedesktop server), at the same
 # commit: Rune itself re-exports none.
-rune-notify = { git = "https://github.com/lassejlv/rune", rev = "02244b8ed6cd85ed4999c9ebcd38a06caebfe1a1" }
+rune-notify = { git = "https://github.com/lassejlv/rune", rev = "3f1500c260c51c3697d3ec525c66b4e2c99579a7" }
 
 [features]
 # Headless agent tooling (--snap, --tree, --script) in release builds; debug builds always have it.
