@@ -27,6 +27,7 @@ mod images;
 mod keys;
 use termy_server::layout;
 mod links;
+mod menus;
 mod metrics;
 mod mouse;
 mod native_tabs;

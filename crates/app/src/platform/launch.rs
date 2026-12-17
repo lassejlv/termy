@@ -248,11 +248,10 @@ thread_local! {
 /// The last window closed (macOS): the menu bar's items left with its app, so the first
 /// window's app, hidden but running, puts them back for ⌘N and the rest to work without a
 /// window.
-fn keep_menus() {
-    #[cfg(target_os = "macos")]
+fn keep_menus(keys: &termy_engine::config::Keybindings) {
     FIRST.with(|first| {
         if let Some(handle) = first.borrow().as_ref() {
-            let _ = handle.set_menu(super::cli::items());
+            let _ = handle.set_menu(crate::menus::bar_items(keys));
         }
     });
 }
@@ -324,7 +323,7 @@ fn hooks(app: rune::App<Term>) -> rune::App<Term> {
             s.client.take();
             s.closed = true;
             if WINDOWS.fetch_sub(1, Ordering::Relaxed) == 1 {
-                keep_menus();
+                keep_menus(&s.config.keybindings);
             }
         })
         .on_quit(|_: &mut Term, _: &mut Tx| super::placement::flush())

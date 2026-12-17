@@ -29,6 +29,8 @@ pub struct Extras {
     update_started: bool,
     pub update: Option<crate::updates::Notice>,
     pub picker: Option<crate::themes::Picker>,
+    /// A pop-up menu drawn in the window, where the platform has no native ones.
+    pub menu: Option<crate::menus::Fallback>,
     pub scrollbars: crate::scrollbar::Showing,
     /// A question waiting headless for its answer.
     pub asking: Option<crate::dialog::Asked>,

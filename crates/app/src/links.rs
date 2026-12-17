@@ -210,12 +210,18 @@ impl Term {
             self.detect_hover(Some((col, row)), true);
             return stale;
         }
-        let Some(link) = hover.link.as_ref() else {
+        let Some(link) = hover.link.clone() else {
             return false;
         };
+        self.open_target(&link.target, tx);
+        true
+    }
+
+    /// Opens a detected URL or a path found on disk as `[links]` says.
+    pub fn open_target(&mut self, target: &Target, tx: &mut Tx) {
         let var = |name| std::env::var(name).ok();
         let launch = launch(
-            &link.target,
+            target,
             &self.config.links,
             std::env::consts::OS,
             (var("VISUAL"), var("EDITOR")),
@@ -247,7 +253,6 @@ impl Term {
                 }
             }
         }
-        true
     }
 }
 

@@ -382,6 +382,7 @@ mod host_tabs;
 mod input;
 mod links;
 mod live;
+mod menus;
 mod mouse;
 mod search;
 mod selection;

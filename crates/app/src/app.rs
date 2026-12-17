@@ -139,6 +139,7 @@ pub fn app(config: Config, launch: termy_server::Launch, notice: Option<Notice>)
     };
     let trace = crate::trace::new();
     let traced = trace.clone();
+    let keys = config.keybindings.clone();
     let spec = AppSpec {
         fonts: symbols,
         size: (config.window.width, config.window.height),
@@ -151,8 +152,7 @@ pub fn app(config: Config, launch: termy_server::Launch, notice: Option<Notice>)
         term.trace = traced;
         term
     }));
-    #[cfg(unix)]
-    let app = crate::platform::cli::menu(app);
+    let app = crate::menus::bar(app, &keys);
     let app = crate::trace::hooks(app, trace.as_ref());
     let handle = app.handle();
     app.transparent(transparent)
@@ -184,6 +184,7 @@ pub fn hooks(app: App<Term>) -> App<Term> {
         .modifier_keys()
         .on_focus(on_focus)
         .on_ime(on_ime)
+        .on_popup_menu(crate::menus::on_popup_menu)
         .chrome(Chrome {
             full_size_content: true,
             traffic_lights: Some(LIGHTS),
