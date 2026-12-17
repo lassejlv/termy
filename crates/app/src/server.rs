@@ -31,6 +31,9 @@ impl Term {
             self.metrics.grid_size(window.width, window.height)
         });
         launch.appearance = Some((self.dark, self.color_scheme()));
+        if crate::native_tabs::NATIVE && launch.pin.is_none() {
+            launch.pin = Some(termy_server::Pin::Selected);
+        }
         match Client::attach(launch, move || waker()) {
             Ok(client) => {
                 self.client = Some(client);
@@ -108,10 +111,10 @@ impl Term {
     }
 
     fn install(&mut self, mut view: View, tx: &mut Tx) {
-        if view.raise
-            && let Some(key) = tx.window_key()
-        {
-            tx.focus_window(key.to_owned());
+        self.native = view.native;
+        self.open_windows(view.session, std::mem::take(&mut view.windows));
+        if view.raise {
+            self.raise(tx);
         }
         let pending = match &mut self.pane_mut().backend {
             Backend::Pending(bytes) => Some(std::mem::take(bytes)),

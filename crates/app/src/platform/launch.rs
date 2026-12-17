@@ -17,7 +17,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use rune::{LaunchArgs, MessageButton, MessageDialog, MessageKind, Tx, WindowSpec};
+use rune::{LaunchArgs, MessageButton, MessageDialog, MessageKind, Tx, WindowHandle, WindowSpec};
 use termy_engine::Config;
 
 use crate::app::{self, Term};
@@ -220,12 +220,40 @@ pub fn open_window(
     rune::open_window(WindowSpec::from_app(key, app));
 }
 
+/// Opens a native tab's window (macOS) for `launch`, as a tab after `join`'s when given, taking
+/// the keyboard with `focus`. Its group places it, so it keeps no placement of its own.
+pub fn open_tab_window(
+    config: Config,
+    launch: termy_server::Launch,
+    join: Option<WindowHandle>,
+    focus: bool,
+) -> WindowHandle {
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    let key = format!("termy-tab-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let app = hooks(app::app(config, launch, None));
+    let app = if focus { app } else { app.open_inactive() };
+    let spec = WindowSpec::from_app(key, app);
+    let spec = match join {
+        Some(host) => spec.on_created(move |window| {
+            host.add_tabbed_window(&window);
+        }),
+        None => spec,
+    };
+    rune::open_window(spec)
+}
+
 /// Window `key`'s remembered placement and the hooks that keep it.
 pub fn window(app: rune::App<Term>, key: &str) -> rune::App<Term> {
     let app = match super::placement::claim(key) {
         Some(placement) => app.window_placement(placement),
         None => app,
     };
+    hooks(app)
+}
+
+/// The hooks every window has: frame timing, placement writes and letting go of its session
+/// when it closes.
+fn hooks(app: rune::App<Term>) -> rune::App<Term> {
     app.on_frame_encoded(crate::debug::frame)
         .on_placement(|_: &mut Term, placement, tx: &mut Tx| {
             if let Some(key) = tx.window_key()
@@ -363,12 +391,15 @@ impl Term {
     fn new_tab_in(&mut self, dir: Option<PathBuf>, command: Vec<String>, input: Option<String>) {
         if self.client.is_some() {
             self.end_rename(true);
-            self.tab_input(crate::tab_input::Input::Open(termy_server::Launch {
+            let launch = termy_server::Launch {
                 cwd: dir,
                 command,
                 input,
                 ..Default::default()
-            }));
+            };
+            if let Err(launch) = self.open_native_tab(launch) {
+                self.tab_input(crate::tab_input::Input::Open(launch));
+            }
             return;
         }
         let from = self.tab().focus;

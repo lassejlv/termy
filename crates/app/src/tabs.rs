@@ -142,10 +142,13 @@ impl Term {
     pub fn open_tab(&mut self, command: Vec<String>) {
         self.end_rename(true);
         if self.client.is_some() {
-            self.tab_input(crate::tab_input::Input::Open(termy_server::Launch {
+            let launch = termy_server::Launch {
                 command,
                 ..Default::default()
-            }));
+            };
+            if let Err(launch) = self.open_native_tab(launch) {
+                self.tab_input(crate::tab_input::Input::Open(launch));
+            }
             return;
         }
         let cwd = self.tab().focused().cwd.clone();
@@ -200,6 +203,9 @@ impl Term {
 
     /// Shows the tab `by` places on, wrapping around.
     pub fn step_tab(&mut self, by: isize) {
+        if self.step_native_tab(by) {
+            return;
+        }
         let n = self.tabs.len() as isize;
         self.select_tab((self.active as isize + by).rem_euclid(n) as usize);
     }

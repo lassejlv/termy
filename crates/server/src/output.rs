@@ -90,9 +90,7 @@ impl Output {
 
     pub fn server_status(world: Option<&World>) -> Self {
         let sessions = world.map_or(0, |w| w.sessions.len());
-        let detached = world.map_or(0, |w| {
-            w.sessions.iter().filter(|s| s.viewer.is_none()).count()
-        });
+        let detached = world.map_or(0, |w| w.sessions.iter().filter(|s| !s.attached()).count());
         let clients = world.map_or(0, |w| w.clients - 1);
         let mode = world.map(|w| w.mode.as_str());
         let mut status = Self::status(world.is_some());
@@ -265,7 +263,7 @@ impl World {
         let mut entries = Vec::new();
         for s in &self.sessions {
             let active = self.active == s.id;
-            let attached = s.viewer.is_some();
+            let attached = s.attached();
             let _ = writeln!(plain, "s{} {} {}", s.id, marker(active), s.name);
             let mut entry = format!(
                 r#""id":"s{}","name":{},"active":{active},"attached":{attached},"tab":"t{}""#,

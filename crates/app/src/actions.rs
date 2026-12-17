@@ -85,6 +85,7 @@ impl Term {
             Action::ZoomPane => self.toggle_zoom(),
             Action::OpenConfig => self.open_config(tx),
             Action::RenameTab => self.begin_rename(self.active),
+            Action::ToggleTabBar if self.toggle_native_tab_bar() => {}
             Action::ToggleTabBar => {
                 let shown = crate::chrome::shows_tabs(self.tab_bar(), self.tabs.len());
                 self.tab_bar_shown = Some(!shown);

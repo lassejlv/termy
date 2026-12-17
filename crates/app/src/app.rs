@@ -5,7 +5,8 @@
 use std::time::Duration;
 
 use rune::{
-    App, AppHandle, AppSpec, Chrome, CloseResponse, Ime, Titlebar, Tx, Waker, WindowHandle,
+    App, AppHandle, AppSpec, Chrome, CloseResponse, Ime, MacWindowOptions, Titlebar, Tx, Waker,
+    WindowHandle,
 };
 use termy_engine::config::{TabBar, Theme, Watch};
 use termy_engine::{
@@ -77,6 +78,8 @@ pub struct Term {
     /// Where the panes' area starts down the window: below the band.
     pub area_top: f32,
     pub client: Option<termy_server::Client>,
+    /// The window is a native tab's (macOS), showing one of its session's tabs.
+    pub native: bool,
     pub tab_input: crate::tab_input::TabInput,
     launch: Option<termy_server::Launch>,
     /// Device pixels a point at the last layout.
@@ -151,6 +154,7 @@ pub fn app(config: Config, launch: termy_server::Launch, notice: Option<Notice>)
     let app = crate::trace::hooks(app, trace.as_ref());
     let handle = app.handle();
     app.transparent(transparent)
+        .macos_window(MacWindowOptions::default().tabbing_identifier(crate::platform::APP_ID))
         .window_backdrop(window_backdrop)
         .color_scheme(scheme)
         .on_close_request(on_close_request)
@@ -158,6 +162,8 @@ pub fn app(config: Config, launch: termy_server::Launch, notice: Option<Notice>)
             crate::trace::first_frame();
             let window = window.clone();
             let watcher = handle.clone();
+            let tabs = handle.clone();
+            window.on_new_tab(move || tabs.update(|s: &mut Term, _| s.new_tab()));
             handle.update(move |s: &mut Term, _| {
                 s.window = Some(window);
                 s.handle = Some(watcher.clone());
@@ -228,6 +234,7 @@ impl Term {
             area: [0.0; 4],
             area_top: 0.0,
             client: None,
+            native: false,
             tab_input: Default::default(),
             launch: None,
             scale: metrics.scale,
@@ -391,6 +398,9 @@ impl Term {
     pub fn tab_bar(&self) -> TabBar {
         if self.tab().rename.is_some() {
             return TabBar::Always;
+        }
+        if self.native {
+            return TabBar::Never;
         }
         match self.tab_bar_shown {
             Some(true) => TabBar::Always,
@@ -634,7 +644,7 @@ pub fn on_close_request(s: &mut Term, tx: &mut Tx) -> CloseResponse {
     if s.closed {
         return CloseResponse::Close;
     }
-    if s.confirm.is_some() {
+    if s.confirm.is_some() || s.close_native_tab(tx) {
         return CloseResponse::Defer;
     }
     let running = s.running();
