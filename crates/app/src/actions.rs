@@ -253,7 +253,7 @@ impl Term {
     }
 
     /// Opens another window, its shell in this one's working directory (OSC 7).
-    fn new_window(&self) {
+    pub fn new_window(&self) {
         crate::platform::launch::open_window(
             self.config.clone(),
             self.pane().cwd.clone(),

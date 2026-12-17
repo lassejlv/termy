@@ -15,6 +15,8 @@ use termy_server::{Client, DisplayEvent, Launch, View};
 
 #[path = "control/lifecycle.rs"]
 mod lifecycle;
+#[path = "control/reattach.rs"]
+mod reattach;
 #[path = "control/tabs.rs"]
 mod tabs;
 
