@@ -15,7 +15,7 @@
 # Notarization credentials, one of:
 #   TERMY_NOTARY_PROFILE                                    a `notarytool store-credentials` profile
 #   TERMY_NOTARY_KEY, TERMY_NOTARY_KEY_ID, TERMY_NOTARY_ISSUER   an App Store Connect API key (.p8)
-# (old/scripts/setup-macos-signing.sh imports the same API key and certificate on a CI runner.)
+# (scripts/setup-macos-signing.sh imports the same API key and certificate on a CI runner.)
 #
 # Needs Xcode command line tools (lipo, codesign, hdiutil, ditto, xcrun) and the Rust targets of
 # the chosen arch: rustup target add aarch64-apple-darwin x86_64-apple-darwin. Written for the
