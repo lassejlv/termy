@@ -51,8 +51,8 @@ jobs:
           VERSION: ${{ inputs.version }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          if [[ "$DRY_RUN" != true && "$GITHUB_REF" != refs/heads/main ]]; then
-            echo "::error::Publishing npm packages requires main."
+          if [[ "$DRY_RUN" != true && "$GITHUB_REF" != refs/heads/legacy ]]; then
+            echo "::error::Publishing npm packages requires legacy."
             exit 1
           fi
           bash ../scripts/validate-release-version.sh "$VERSION"
@@ -135,7 +135,7 @@ jobs:
 
   publish:
     needs: build
-    if: github.ref == 'refs/heads/main' && !inputs.dry_run
+    if: github.ref == 'refs/heads/legacy' && !inputs.dry_run
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: npm-publish

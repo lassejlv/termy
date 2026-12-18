@@ -10,7 +10,7 @@ on:
       - Cargo.lock
       - .github/workflows/swift-sdk.yml
   push:
-    branches: [main]
+    branches: [legacy]
     paths:
       - sdk/swift/**
       - crates/core/**

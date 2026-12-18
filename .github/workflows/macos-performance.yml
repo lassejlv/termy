@@ -12,7 +12,7 @@ on:
       baseline_ref:
         description: "Git ref used as the benchmark baseline"
         required: false
-        default: "main"
+        default: "legacy"
       duration_secs:
         description: "Seconds per benchmark scenario"
         required: false

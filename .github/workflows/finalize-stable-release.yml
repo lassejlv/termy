@@ -20,8 +20,15 @@ jobs:
     timeout-minutes: 70
     permissions:
       contents: write
-      actions: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
+      - name: Release version
+        id: version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: printf 'version=%s\n' "${TAG#v}" >> "$GITHUB_OUTPUT"
+
       - name: Wait for required release assets
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
@@ -71,18 +78,15 @@ jobs:
               make_latest: "true"
             });
 
-      - name: Trigger AUR publish
-        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
-        with:
-          script: |
-            const version = context.payload.release.tag_name.replace(/^v/, "");
-            await github.rest.actions.createWorkflowDispatch({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              workflow_id: "aur-publish.yml",
-              ref: "main",
-              inputs: { version }
-            });
+  publish-aur:
+    name: Publish to AUR
+    needs: finalize-stable-release
+    permissions:
+      contents: read
+    uses: ./.github/workflows/aur-publish.yml
+    with:
+      version: ${{ needs.finalize-stable-release.outputs.version }}
+    secrets: inherit
 
   # Opens a winget-pkgs pull request for the new version. Needs a classic
   # token with public_repo scope for an account that has a fork of

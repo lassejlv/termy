@@ -12,7 +12,7 @@ Termy and Termy Next assemble their apps without Developer ID, notarization, or 
 
 ## Configure GitHub Actions
 
-Before merging the workflow change, configure **Settings → Environments → macos-signing** with required maintainers as reviewers and prevent self-review. Allow the `main` branch and the protected release tag patterns `v*` and `next-v*`. Limit creation and movement of these tags to release maintainers. Before approving a signing job, confirm the workflow and tagged commit are reviewed and on `main`; a tag name alone doesn't establish this. The release signers check ancestry, and the manual credential verifier only runs from `main`.
+Before merging the workflow change, configure **Settings → Environments → macos-signing** with required maintainers as reviewers and prevent self-review. Allow the `legacy` branch and the protected release tag patterns `v*` and `next-v*`. Limit creation and movement of these tags to release maintainers. Before approving a signing job, confirm the workflow and tagged commit are reviewed and on `legacy` (this app's branch; `main` is the rewrite); a tag name alone doesn't establish this. The release signers check ancestry, and the manual credential verifier only runs from `legacy`.
 
 Add this environment **variable**:
 
@@ -37,7 +37,7 @@ On macOS, `base64 < /path/to/file | tr -d '\n'` produces the value for either fi
 
 The release job checks that the imported certificate belongs to `APPLE_TEAM_ID`, signs the bundled CLI and app with hardened runtime and [`scripts/macos/termy.entitlements`](../../scripts/macos/termy.entitlements), signs the DMG, submits the DMG to Apple's notary service, staples the accepted ticket, and verifies the result. Missing or invalid credentials fail the macOS job. The stable release finalization also waits for both signed macOS DMGs before marking the release latest.
 
-After adding or rotating credentials, a maintainer can run the manual **Verify macOS signing credentials** workflow from `main`. It imports the `.p12` into a temporary keychain and checks that the Team API key can reach Apple's notary service, without publishing a release.
+After adding or rotating credentials, a maintainer can run the manual **Verify macOS signing credentials** workflow from `legacy` (only while a copy of it is on the default branch, which GitHub requires for manual runs). It imports the `.p12` into a temporary keychain and checks that the Team API key can reach Apple's notary service, without publishing a release.
 
 ## Validate the first signed release
 

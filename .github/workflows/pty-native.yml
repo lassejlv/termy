@@ -14,7 +14,7 @@ on:
       - Cargo.lock
       - .github/workflows/pty-native.yml
   push:
-    branches: [main]
+    branches: [legacy]
     paths:
       - crates/pty/**
       - crates/core/Cargo.toml

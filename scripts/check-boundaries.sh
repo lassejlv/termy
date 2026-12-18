@@ -136,7 +136,7 @@ require_pattern 'types: \[released\]' \
 require_pattern 'Termy-\$\{tag\}-linux-x86_64\.tar\.gz' \
   ".github/workflows/finalize-stable-release.yml" \
   "stable release finalization must wait for the AUR source asset"
-require_pattern 'createWorkflowDispatch' \
+require_pattern 'uses: \./\.github/workflows/aur-publish\.yml' \
   ".github/workflows/finalize-stable-release.yml" \
   "stable release finalization must trigger the AUR workflow"
 forbid_pattern 'name: Trigger AUR publish' \

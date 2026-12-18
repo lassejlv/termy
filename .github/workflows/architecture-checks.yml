@@ -3,7 +3,7 @@ name: Architecture Checks
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [legacy]
 
 permissions:
   contents: read
