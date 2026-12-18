@@ -25,7 +25,7 @@ pub struct Extras {
     typing: Vec<(PaneId, String, Option<f64>)>,
     /// The debug overlay's figures, while it shows.
     pub meter: Option<crate::debug::Meter>,
-    /// The automatic update check ran (or wasn't due) this launch.
+    /// The automatic update checks were started (from the first window) or passed over.
     update_started: bool,
     pub update: Option<crate::updates::Notice>,
     pub picker: Option<crate::themes::Picker>,
@@ -74,8 +74,8 @@ impl Term {
         crate::platform::placement::flush_settled();
         if !self.extras.update_started && self.handle.is_some() {
             self.extras.update_started = true;
-            if self.config.general.auto_update && self.extras.key.as_deref() == Some("main") {
-                self.check_for_updates(false, tx);
+            if self.extras.key.as_deref() == Some("main") {
+                self.start_updates();
             }
         }
         let scrolled = self.track_scrollbars(now, tx);

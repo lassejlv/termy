@@ -144,8 +144,16 @@ fn update_notice(s: &Term, notice: &Notice, blur: Blur) -> El {
     };
     let (title, detail) = match &notice.found {
         Found::Newer(r) => (
-            format!("Termy {} is available", r.tag.trim_start_matches('v')),
+            format!("Termy {} is available", r.version),
             format!("You have {VERSION}."),
+        ),
+        Found::Downloading(r) => (
+            format!("Downloading Termy {}…", r.version),
+            format!("You have {VERSION}."),
+        ),
+        Found::Ready(r) => (
+            format!("Termy {} is ready", r.version),
+            "Restart to update. Your sessions keep running.".to_owned(),
         ),
         Found::Latest => (format!("Termy {VERSION} is up to date"), String::new()),
         Found::Failed(err) => ("Couldn't check for updates".to_owned(), err.clone()),
@@ -168,7 +176,7 @@ fn update_notice(s: &Term, notice: &Notice, blur: Blur) -> El {
         .gap(2.0)
         .child(text(title).font(title_style).color(fg));
     if !detail.is_empty() {
-        words = words.child(text(detail).font(meta).color(muted));
+        words = words.child(text(detail).font(meta).color(muted).max_lines(3));
     }
     let mut card = col()
         .key("update")
@@ -178,20 +186,28 @@ fn update_notice(s: &Term, notice: &Notice, blur: Blur) -> El {
         .radius(14.0)
         .label("Update")
         .child(row().gap(8.0).child(words).child(close));
-    if let Found::Newer(release) = &notice.found {
+    if let Found::Newer(release) | Found::Ready(release) = &notice.found {
         let page = release.page.clone();
-        let download = release.download.clone().unwrap_or_else(|| page.clone());
         let notes = button("update-notes", "Release notes", s, false).on_press(
             move |_: &mut Term, tx: &mut Tx| {
                 let _ = tx.open_url(&page);
             },
         );
-        let get = button("update-download", "Download", s, true).on_press(
-            move |_: &mut Term, tx: &mut Tx| {
-                let _ = tx.open_url(&download);
-            },
-        );
-        card = card.child(row().gap(8.0).child(spacer()).child(notes).child(get));
+        let act = if let Found::Newer(release) = &notice.found {
+            let download = release
+                .download
+                .clone()
+                .unwrap_or_else(|| release.page.clone());
+            button("update-download", "Download", s, true).on_press(
+                move |_: &mut Term, tx: &mut Tx| {
+                    let _ = tx.open_url(&download);
+                },
+            )
+        } else {
+            button("update-restart", "Restart", s, true)
+                .on_press(|s: &mut Term, tx: &mut Tx| s.restart_to_update(tx))
+        };
+        card = card.child(row().gap(8.0).child(spacer()).child(notes).child(act));
     }
     let m = &s.metrics;
     col()

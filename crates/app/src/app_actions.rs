@@ -25,7 +25,7 @@ impl Term {
             Action::SwitchTheme => self.switch_theme(),
             Action::PrettifyConfig => self.prettify_config(tx),
             Action::AppInfo => app_info(),
-            Action::CheckForUpdates => self.check_for_updates(true, tx),
+            Action::CheckForUpdates => self.check_for_updates(tx),
             Action::ViewReleaseNotes => open(tx, &release_notes_url()),
             Action::BrowseReleaseNotes => open(tx, &format!("https://github.com/{REPO}/releases")),
             Action::SetDefaultTerminal => crate::platform::default_terminal::set_with_dialog(),

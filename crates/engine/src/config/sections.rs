@@ -38,8 +38,8 @@ pub struct GeneralConfig {
     pub warn_on_quit_with_running_process: bool,
     /// FPS, CPU and memory in a corner of the window.
     pub show_debug_overlay: bool,
-    /// Look for a newer release on GitHub once a day.
-    pub auto_update: bool,
+    /// Look for newer releases, and download and install them or only tell.
+    pub auto_update: AutoUpdate,
 }
 
 impl Default for GeneralConfig {
@@ -48,7 +48,7 @@ impl Default for GeneralConfig {
             warn_on_quit: false,
             warn_on_quit_with_running_process: true,
             show_debug_overlay: false,
-            auto_update: true,
+            auto_update: AutoUpdate::Install,
         }
     }
 }
@@ -116,6 +116,20 @@ impl TabsConfig {
             TabTitleMode::Static => vec![Manual, Fallback],
         }
     }
+}
+
+config_enum! {
+    /// `[general] auto_update`: `true`, `"notify"` or `false` (`true` and `false` are TOML
+    /// booleans; the strings are accepted too).
+    AutoUpdate {
+        /// Check at launch and every few hours, download a newer release in the background and
+        /// offer to restart into it, where Termy can update itself (a macOS app, an AppImage).
+        Install = ["true", "install"],
+        /// Check the same way, but only tell about a newer release.
+        Notify = ["notify"],
+        /// Never check on its own; `check_for_updates` still does.
+        Off = ["false", "off"],
+    } default Install
 }
 
 config_enum! {

@@ -18,6 +18,24 @@ pub fn update(s: &mut Term) {
             version: Version::parse("0.2.0").expect("a version"),
             page: "https://github.com/lassejlv/termy/releases/tag/v0.2.0".into(),
             download: None,
+            manifest: None,
+            files: Vec::new(),
+        }),
+        since: 0.0,
+    });
+}
+
+/// A newer release in place, waiting for a restart.
+pub fn update_ready(s: &mut Term) {
+    s.show(ls().as_bytes());
+    s.extras.update = Some(Notice {
+        found: Found::Ready(Release {
+            tag: "v1.5.0-alpha.2".into(),
+            version: Version::parse("1.5.0-alpha.2").expect("a version"),
+            page: "https://github.com/lassejlv/termy/releases/tag/v1.5.0-alpha.2".into(),
+            download: None,
+            manifest: None,
+            files: Vec::new(),
         }),
         since: 0.0,
     });

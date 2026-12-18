@@ -114,9 +114,13 @@ people on the stable channel:
 - AUR and winget are published only by `main`'s `finalize-stable-release.yml`, on a stable
   release published from a commit that has that workflow. Tags on `rewrite` don't run `main`'s
   workflows. Homebrew has no tap or cask for Termy.
-- This app's own check (`crates/app/src/updates`) offers a prerelease build newer prereleases
-  and releases, and a release build only releases. Neither is ever offered a lower version, so
-  1.5.0-alpha.1 is never sent back to 1.0.0-rc.13. Pick a version above the old app's latest.
+- This app's own updater (`crates/app/src/updates`) reads GitHub's release list, which leaves
+  drafts out, so a release reaches it only once it is published. It offers a prerelease build
+  newer prereleases and releases, a release build only releases, never a lower version, and only
+  releases that carry `termy-update.json`: the old app's releases have none, so 1.5.0-alpha.1 is
+  never sent back to 1.0.0-rc.13. Pick a version above the old app's latest. A future stable
+  release of this app must ship `termy-update.json` too (`scripts/update-manifest.sh`), or
+  prerelease builds won't be offered it.
 - termy.sh's Releases list shows every `v*` release, labelled "Pre-release".
 
 Steps:
@@ -136,8 +140,10 @@ Steps:
    The workflow checks that the tag matches the version, that the commit is on `rewrite` and that
    the notes exist. It builds the macOS app (universal and arm64), signs it with Developer ID,
    notarizes and staples the app and DMGs, and builds the Linux tarball, .deb and AppImage on
-   x86_64 and aarch64 (Ubuntu 22.04, glibc 2.35). It writes `checksums.txt` and creates the
-   draft prerelease with the notes. It fails rather than edit a release that already exists.
+   x86_64 and aarch64 (Ubuntu 22.04, glibc 2.35). It writes `checksums.txt` and the updater's
+   manifest `termy-update.json` (each self-updating platform's package: the macOS ZIPs and the
+   AppImages, with size and SHA-256), and creates the draft prerelease with the notes. It fails
+   rather than edit a release that already exists.
 4. Check the draft's files on a Mac and on Linux. Then publish it from the release page with
    **Set as a pre-release** still ticked and **Set as the latest release** unticked.
 

@@ -3,7 +3,7 @@
 
 use super::toml::{Item, Table, Value};
 use super::{
-    ACTIONS, Action, Chord, Config, ConfigWarning, FileOpener, MAX_IMAGE_MEMORY_MIB,
+    ACTIONS, Action, AutoUpdate, Chord, Config, ConfigWarning, FileOpener, MAX_IMAGE_MEMORY_MIB,
     MAX_SCROLLBACK, NOT_SUPPORTED, OpenModifier, OptionAsAlt, PaneFocusEffect, Pos, ScrollbarStyle,
     ScrollbarVisibility, TabBar, TabBarPosition, TabCloseVisibility, TabStyle, TabTitleMode,
     TabTitleSource, TabWidthMode, TermProgram, Theme, WindowsShell, WorkingDirFallback,
@@ -338,7 +338,15 @@ impl Reader {
             "warn_on_quit" => &mut general.warn_on_quit,
             "warn_on_quit_with_running_process" => &mut general.warn_on_quit_with_running_process,
             "show_debug_overlay" => &mut general.show_debug_overlay,
-            "auto_update" => &mut general.auto_update,
+            "auto_update" => {
+                let mode = match v.value {
+                    Value::Boolean(true) => Ok(AutoUpdate::Install),
+                    Value::Boolean(false) => Ok(AutoUpdate::Off),
+                    _ => choice(path, v, AutoUpdate::NAMES),
+                };
+                set(&mut general.auto_update, mode, &mut self.warnings);
+                return true;
+            }
             "simple_mode" => {
                 // There is no settings window or command palette: simple mode is how Termy is.
                 if !matches!(v.value, Value::Boolean(true)) {

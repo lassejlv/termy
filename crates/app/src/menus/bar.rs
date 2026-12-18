@@ -13,6 +13,7 @@ use rune::{App, AppHandle, MenuItem, Tx};
 use termy_engine::config::{Action, Keybindings};
 
 use crate::app::Term;
+use crate::updates::Phase;
 
 fn has_bar() -> bool {
     cfg!(target_os = "macos") || (rune::is_headless() && crate::chrome::mac())
@@ -34,6 +35,23 @@ pub fn refresh_bar(handle: &AppHandle<Term>, keys: &Keybindings) {
         && let Err(err) = handle.set_menu(items(keys))
     {
         eprintln!("termy: menu bar: {err}");
+    }
+}
+
+/// The update's item: Check for Updates…, greyed out while one downloads, then Restart to
+/// Update once it is in place.
+fn update_item(item: impl Fn(&str, Action) -> MenuItem<Term>) -> MenuItem<Term> {
+    match crate::updates::phase() {
+        Phase::Idle => item("Check for Updates…", Action::CheckForUpdates),
+        Phase::Downloading(_) => {
+            item("Downloading Update…", Action::CheckForUpdates).enabled(false)
+        }
+        Phase::Ready(_) => {
+            MenuItem::with_action("Restart to Update", |s: &mut Term, tx: &mut Tx| {
+                s.restart_to_update(tx)
+            })
+            .id("restart_to_update")
+        }
     }
 }
 
@@ -68,7 +86,7 @@ pub fn items(keys: &Keybindings) -> Vec<MenuItem<Term>> {
         MenuItem::about("About Termy", |s: &mut Term, tx: &mut Tx| {
             s.menu_action(Action::AppInfo, tx)
         }),
-        item("Check for Updates…", Action::CheckForUpdates),
+        update_item(item),
         MenuItem::separator(),
         item("Settings…", Action::OpenConfig),
     ];
