@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Rules for every agent working on the rewrite. Read [ARCHITECTURE.md](ARCHITECTURE.md) before writing code; it is the contract between crates and between agents.
+Rules for every agent working on Termy. Read [ARCHITECTURE.md](ARCHITECTURE.md) before writing code; it is the contract between crates and between agents.
 
 ## Layout
 
@@ -8,7 +8,6 @@ Rules for every agent working on the rewrite. Read [ARCHITECTURE.md](ARCHITECTUR
 crates/engine   termy-engine  headless engine, zero external dependencies
 crates/ffi      termy-ffi     C ABI (cdylib + staticlib) + include/termy.h
 crates/app      termy         Rune desktop app
-old/            previous codebase; read-only reference, never edit, never depend on it
 ```
 
 ## Hard rules
@@ -24,13 +23,14 @@ old/            previous codebase; read-only reference, never edit, never depend
 
 ## Git workflow
 
-Everyone commits to the `rewrite` branch (PR "rewrite"). You work in your own worktree on a local branch forked from `origin/rewrite`. To publish:
+Work goes to `main` through pull requests. You work in your own worktree on a branch forked from `origin/main`, and open the pull request against `main`. Before you push:
 
 ```sh
-git fetch origin rewrite
-git rebase origin/rewrite        # resolve conflicts, keep other agents' work
-cargo test --workspace           # must pass after the rebase
-git push origin HEAD:rewrite
+git fetch origin main
+git merge origin/main            # resolve conflicts, keep other agents' work
+just check                       # must pass after the merge
 ```
 
-Commit small, coherent steps with clear messages and push often so other agents see your API. Never force-push `rewrite`. Never rewrite or revert another agent's work without the Captain's say-so. Stay inside the modules you own (ARCHITECTURE.md lists owners); if you need a change in someone else's module, make the minimal change and say so in the commit message.
+The previous app lives on the `legacy` branch; never merge it into `main` or `main` into it.
+
+Commit small, coherent steps with clear messages. Never force-push `main`. Never rewrite or revert another agent's work without the Captain's say-so. Stay inside the modules you own (ARCHITECTURE.md lists owners); if you need a change in someone else's module, make the minimal change and say so in the commit message.

@@ -2,7 +2,7 @@ name: Prerelease
 
 # Builds Termy's prerelease packages (docs/RELEASING.md, "Prereleases").
 #
-# - Pushing a tag vX.Y.Z-alpha.N, -beta.N or -rc.N on a rewrite commit builds macOS (universal and
+# - Pushing a tag vX.Y.Z-alpha.N, -beta.N or -rc.N on a main commit builds macOS (universal and
 #   arm64, Developer ID signed, notarized and stapled) and Linux (x86_64 and aarch64: tarball, .deb,
 #   AppImage), writes checksums.txt and the updater's manifest (termy-update.json:
 #   scripts/update-manifest.sh), and creates a *draft* prerelease with docs/releases/X.Y.Z.md as
@@ -19,7 +19,7 @@ on:
       - "v*-beta.*"
       - "v*-rc.*"
   pull_request:
-    branches: [rewrite]
+    branches: [main]
     paths:
       - .github/workflows/prerelease.yml
       - scripts/package-linux.sh
@@ -77,8 +77,8 @@ jobs:
               || { echo "::error::$version isn't X.Y.Z-alpha|beta|rc.N; stable releases don't go through this workflow"; exit 1; }
             [[ "$REF_NAME" == "v$version" ]] \
               || { echo "::error::tag $REF_NAME doesn't match Cargo.toml's version $version"; exit 1; }
-            git merge-base --is-ancestor HEAD refs/remotes/origin/rewrite \
-              || { echo "::error::$REF_NAME isn't on rewrite"; exit 1; }
+            git merge-base --is-ancestor HEAD refs/remotes/origin/main \
+              || { echo "::error::$REF_NAME isn't on main"; exit 1; }
             [[ -s "$notes" ]] || { echo "::error::no release notes at $notes"; exit 1; }
           elif [[ ! -s "$notes" ]]; then
             echo "::warning::no release notes at $notes yet; a tag push would fail"

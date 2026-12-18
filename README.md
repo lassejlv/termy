@@ -2,6 +2,11 @@
 
 Termy is a desktop terminal for macOS, Linux, and Windows.
 
+This is Termy 1.5, a rewrite, released so far as prereleases on
+[Releases](https://github.com/lassejlv/termy/releases). The current stable release is still the
+previous Termy, [1.0.0-rc.13](https://github.com/lassejlv/termy/releases/latest), whose code is on
+the [`legacy`](https://github.com/lassejlv/termy/tree/legacy) branch.
+
 ## Run from source
 
 Install [Rust and Cargo](https://rustup.rs/). On Debian or Ubuntu with X11,

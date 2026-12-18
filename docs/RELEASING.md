@@ -110,7 +110,7 @@ tag. For a prerelease the workflow below does this.
 
 ## Prereleases
 
-A prerelease is `X.Y.Z-alpha.N`, `-beta.N` or `-rc.N`, built from `rewrite` by
+A prerelease is `X.Y.Z-alpha.N`, `-beta.N` or `-rc.N`, built from `main` by
 [`.github/workflows/prerelease.yml`](../.github/workflows/prerelease.yml). It must never reach
 people on the stable channel:
 
@@ -118,9 +118,9 @@ people on the stable channel:
   `/releases/latest` skips prereleases, and that is all the old app reads: its Sparkle feed
   (`releases/latest/download/appcast-<arch>.xml`), its Windows updater, `install-linux.sh`, and the
   download page and version on termy.sh. The prerelease ships no `appcast-*.xml`.
-- AUR and winget are published only by `main`'s `finalize-stable-release.yml`, on a stable
-  release published from a commit that has that workflow. Tags on `rewrite` don't run `main`'s
-  workflows. Homebrew has no tap or cask for Termy.
+- AUR and winget are published only by the previous app's `finalize-stable-release.yml` (on
+  `legacy`, below), on a stable release published from a commit that has that workflow. Tags on
+  `main` don't run `legacy`'s workflows. Homebrew has no tap or cask for Termy.
 - This app's own updater (`crates/app/src/updates`) reads GitHub's release list, which leaves
   drafts out, so a release reaches it only once it is published. It offers a prerelease build
   newer prereleases and releases, a release build only releases, never a lower version, and only
@@ -134,17 +134,17 @@ Steps:
 
 1. Bump `[workspace.package] version` in `Cargo.toml` (and `Cargo.lock` with `cargo update -w`).
    Write the notes to `docs/releases/X.Y.Z-alpha.N.md` (the full version): what's new and the known gaps.
-2. Run `just release-check`. Merge to `rewrite`; a pull request that touches the workflow, the
+2. Run `just release-check`. Merge to `main`; a pull request that touches the workflow, the
    packaging scripts, `packaging/` or `docs/releases/` runs a dry run (below).
 3. Tag the merged commit and push the tag:
 
    ```sh
-   git fetch origin rewrite && git checkout origin/rewrite
+   git fetch origin main && git checkout origin/main
    git tag -a vX.Y.Z-alpha.N -m "Termy X.Y.Z-alpha.N"
    git push origin vX.Y.Z-alpha.N
    ```
 
-   The workflow checks that the tag matches the version, that the commit is on `rewrite` and that
+   The workflow checks that the tag matches the version, that the commit is on `main` and that
    the notes exist. It builds the macOS app (universal and arm64), signs it with Developer ID,
    notarizes and staples the app and DMGs, and builds the Linux tarball, .deb and AppImage on
    x86_64 and aarch64 (Ubuntu 22.04, glibc 2.35). It writes `checksums.txt` and the updater's
@@ -160,10 +160,29 @@ signed with `--no-sign`, because signing secrets are only released to `main` and
 uploads the files and `checksums.txt` as the `termy-X.Y.Z-dry-run-unsigned` artifact of the run,
 and publishes nothing.
 
-Signing uses the secrets `main`'s release workflow already has, in the `macos-signing`
-environment (deployments from `main`, `v*` and `next-v*` tags): `APPLE_CERTIFICATE_P12_BASE64`,
+Signing uses the secrets the previous app's release workflow already has, in the `macos-signing`
+environment (deployments from the `main` branch and `v*` and `next-v*` tags): `APPLE_CERTIFICATE_P12_BASE64`,
 `APPLE_CERTIFICATE_PASSWORD`, `APPLE_NOTARY_KEY_P8_BASE64`, `APPLE_NOTARY_KEY_ID`,
 `APPLE_NOTARY_ISSUER_ID`, and the `APPLE_TEAM_ID` variable.
+
+## The previous app (`legacy`)
+
+The previous Termy (1.0.0-rc.13 and older, and Termy Next's `next-v*` releases) is on the
+`legacy` branch, which starts at the last commit of its code on `main` (b9baabd9). It stays the
+stable channel until this app ships a stable release: GitHub's latest release is still
+v1.0.0-rc.13, and its Sparkle feed, Windows updater, `install-linux.sh`, termy.sh, AUR and
+winget all follow that.
+
+Its release workflows (`release.yml`, `finalize-stable-release.yml` with AUR and winget,
+`aur-publish.yml`, `release-next.yml`) exist only on `legacy`. GitHub runs a release's workflows
+from the tagged commit, so a hotfix is cut there: branch from `legacy`, merge back into
+`legacy`, then tag that commit and publish the release as before (`legacy`'s own
+`docs/RELEASING.md`). Nothing from `legacy` is merged into `main`.
+
+`scripts/install-linux.sh` stays on `main` unchanged, because its documented URL is
+`raw.githubusercontent.com/lassejlv/termy/main/scripts/install-linux.sh`. It installs the latest
+stable release's Linux tarball, which must contain `termy-cli`; replace it before this app's
+first stable release, whose tarball doesn't.
 
 ## Terminfo
 
