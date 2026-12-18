@@ -1,0 +1,16 @@
+[package]
+name = "termy-engine"
+description = "Headless terminal engine: VT parser, screen, scrollback, PTY, input encoding, config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "throughput"
+harness = false

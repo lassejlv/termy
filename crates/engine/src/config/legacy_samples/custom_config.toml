@@ -1,0 +1,79 @@
+# Termy config, migrated from ~/.config/termy/config.txt, which is unchanged.
+# Lines starting `# not supported yet:` are settings whose features Termy doesn't have yet.
+#
+# Not carried over:
+# - line 38: unknown key `mystery_key`
+# - line 39: not `key = value`: font_size_typo
+# - line 59: unknown color `purple`
+# - line 41: keybind action `toggle_command_palette` (cmd-shift-p) does not exist yet
+# - line 46: keybind trigger `ctrl-k ctrl-c` has no equivalent (key sequences and fn are not supported)
+# - line 47: keybind trigger `fn-f1` has no equivalent (key sequences and fn are not supported)
+# - task `build`: tasks are not supported yet (command = cargo build)
+# - task `build`: tasks are not supported yet (working_dir = crates/cli)
+
+[general]
+# not supported yet: tmux_enabled = true
+
+[theme]
+name = { light = "catppuccin-latte", dark = "dracula-plus" }
+foreground = "#e0e0e0"
+background = "#101010"
+red = "#ff0000"
+bright_blue = "#0000ff"
+
+[font]
+family = "JetBrains Mono"
+ui_family = "Inter"
+size = 15.5
+line_height = 1.6
+
+[window]
+opacity = 0.85
+blur = true
+tab_bar = "always"
+padding = { x = 20, y = 6 }
+pane_focus_effect = "off"
+
+[cursor]
+style = "bar"
+blink = false
+
+[keyboard]
+option_as_alt = "both"
+
+[scrollback]
+lines = 5000
+inactive_tab_lines = "none"
+
+[selection]
+copy_on_select = true
+
+[mouse]
+scroll_multiplier = 1.5
+
+[shell]
+program = "/bin/zsh"
+working_dir = "~/code"
+working_dir_fallback = "cwd"
+windows_shell = "powershell_7"
+term_program = "termy"
+colorterm = "none"
+integration = "none"
+
+[clipboard]
+read = "allow"
+
+[tabs]
+tab_bar_position = "right"
+tab_width_mode = "active-grow"
+tab_title_priority = ["shell", "manual"]
+tab_title_fallback = "Shell"
+
+[keybindings]
+clear = true
+"super+=" = "font_size_up"
+"ctrl+-" = "font_size_down"
+"alt+page_up" = "prev_tab"
+"super+c" = "none"
+"ctrl+shift+c" = "paste"
+"super+shift+t" = "new_tab"

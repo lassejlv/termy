@@ -1,108 +1,35 @@
-<p align="center">
-  <img alt="Termy — The terminal, at full speed" src="./assets/termy-readme-hero-v2.png" width="900" />
-</p>
+# Termy
 
-<p align="center">
-  <a href="https://github.com/lassejlv/termy/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/lassejlv/termy?style=flat-square&color=7aa2f7&labelColor=16161e" /></a>
-  <a href="https://github.com/lassejlv/termy/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/lassejlv/termy?style=flat-square&color=9ece6a&labelColor=16161e" /></a>
-  <a href="./LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-c0caf5?style=flat-square&labelColor=16161e" /></a>
-</p>
+Termy is a desktop terminal for macOS, Linux, and Windows.
 
-<p align="center">
-  <a href="https://termy.sh/download"><strong>Download</strong></a> ·
-  <a href="https://termy.sh/docs"><strong>Documentation</strong></a> ·
-  <a href="https://github.com/lassejlv/termy/releases"><strong>Releases</strong></a> ·
-  <a href="./CONTRIBUTING.md"><strong>Contribute</strong></a>
-</p>
+This is Termy 1.5, a rewrite, released so far as prereleases on
+[Releases](https://github.com/lassejlv/termy/releases). The current stable release is still the
+previous Termy, [1.0.0-rc.13](https://github.com/lassejlv/termy/releases/latest), whose code is on
+the [`legacy`](https://github.com/lassejlv/termy/tree/legacy) branch.
 
-Termy is a fast, native terminal for macOS, Linux, and Windows. It combines GPU-accelerated rendering with the terminal workflows you use every day—tabs, splits, search, tasks, layouts, themes, and optional tmux sessions—without turning the interface into a control panel.
+## Run from source
 
-- Damage-scoped GPU rendering with dirty-span cell caching
-- Tabs, splits, search, tasks, and reusable layouts
-- Configurable keybindings, colors, themes, and terminal behavior
-- Optional tmux control-mode sessions
-- Native platform integration with a reusable headless runtime and FFI
+Install [Rust and Cargo](https://rustup.rs/). On Debian or Ubuntu with X11,
+you also need `libxkbcommon-x11-0`.
 
-## Install
+From the repository root, run:
 
-Download the latest build from **[termy.sh/download](https://termy.sh/download)** or browse every artifact on **[GitHub Releases](https://github.com/lassejlv/termy/releases)**.
-
-macOS DMGs from v0.2.75 onward are signed and notarized. Open the DMG and drag
-Termy to `/Applications`. See [macOS troubleshooting](https://termy.sh/docs/getting-started/troubleshooting)
-if the app still does not open.
-
-On Windows, run `Termy-<version>-windows-x64-Setup.exe` (or the `arm64` one on
-ARM64 PCs). It installs for the current user without an administrator prompt;
-pass `/ALLUSERS` or pick **Install for all users** to install under Program
-Files. See the [installation guide](https://termy.sh/docs/getting-started/installation#windows)
-for SmartScreen and winget notes.
-
-### Build from source
-
-Termy is a Rust workspace. Build and launch the desktop app with:
-
-```bash
-cargo run --release -p termy
+```sh
+cargo run -p termy
 ```
 
-See the [installation guide](https://termy.sh/docs/getting-started/installation) for platform-specific steps.
+With [just](https://github.com/casey/just) installed, `just run` does the same and `just` lists
+the other development commands: `just check` runs formatting, clippy and the tests a change must pass.
 
-## What you can shape
+Closing the window on Linux and Windows, or quitting Termy, leaves your tabs, splits and programs
+running on a local server. (On macOS every tab is a window of its own, so closing one closes that
+tab; quit with ⌘Q to keep them.) Reopen Termy to reconnect: it reattaches the session you left
+last, with all its tabs and splits. On Linux and Windows Termy quits with its last window; on macOS
+it stays in the Dock, and clicking its icon or pressing ⌘N brings the session back. If you left
+several, each later launch reattaches the next one, and `termy ctl ls` lists them all. Sessions
+end when the server stops or your computer restarts.
 
-Termy keeps its behavior in plain configuration rather than burying it in hidden application state.
+For session, tab, and pane commands, run `cargo run -p termy -- ctl --help`
+or read the [CLI guide](docs/CONTROL.md).
 
-| Surface | What you control |
-| --- | --- |
-| Appearance | Themes, colors, fonts, chrome contrast, and tab presentation |
-| Input | Keybindings, terminal behavior, mouse reporting, and shortcuts |
-| Workspace | Tabs, split panes, tasks, reusable layouts, and working directories |
-| Sessions | Local shells and optional tmux-backed sessions |
-
-Start with [Customize Termy](https://termy.sh/docs/customize) or use the complete [configuration reference](https://termy.sh/docs/reference/configuration-reference).
-
-## Architecture
-
-Termy is more than a window around a PTY. Its terminal emulation uses Termy's own streaming parser, screen storage, and native PTY runtime. The repository also contains a GPUI desktop application, CLI, native FFI, website, and release tooling.
-
-```text
-desktop / embedding hosts
-        │
-        ├── terminal UI and platform integration
-        │
-        ├── reusable command, search, theme, and release crates
-        │
-        └── terminal runtime, PTY, parser, and rendering snapshots
-```
-
-Read [Project Layout](./docs/architecture/project-layout.md) for ownership boundaries and [Release Packaging](./docs/architecture/release-packaging.md) for artifact flow.
-
-## Sponsors
-
-Termy is supported by companies and people who care about fast, native developer tools.
-
-<p align="center">
-  <a href="https://neon.tech">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="./assets/legends/neon-logo-dark-color.svg" />
-      <source media="(prefers-color-scheme: light)" srcset="./assets/legends/neon-logo-light-color.svg" />
-      <img alt="Neon" src="./assets/legends/neon-logo-light-color.svg" width="157" />
-    </picture>
-  </a>
-  &nbsp;&nbsp;&nbsp;&nbsp;
-  <a href="https://github.com/mezotv">
-    <img alt="Dominik Koch" src="https://github.com/mezotv.png" width="64" />
-  </a>
-</p>
-
-<p align="center">Analytics by <a href="https://kobbe.io">Kobbe</a>.</p>
-
-## Roadmap and contributing
-
-- [Engineering quality roadmap](./docs/engineering/roadmap.md)
-- [Contributor setup and validation](./CONTRIBUTING.md)
-
-Contributions are welcome. Keep changes scoped, run the nearest validation command, and preserve the boundaries documented in the architecture guide.
-
-<p align="center">
-  <sub>MIT licensed · Built in Rust · <a href="https://termy.sh">termy.sh</a></sub>
-</p>
+See [Configuration](ARCHITECTURE.md#config) for the settings file location and examples.

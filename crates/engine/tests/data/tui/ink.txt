@@ -1,0 +1,149 @@
+# Ink 8 demo: Static log, round border box, wrapped CJK/emoji text, an OSC 8 link, typed input, then resizes to 30x14 and 46x14 (reflow leaves Ink's old frame above the redraw, as in every reflowing terminal).
+size 40 14
+out \e[?2026h\e[32m● started 開始 ✔\e[39m\r\n
+out \e[?25l\e[36m╭────────────────────────────────────╮\e[39m\r\n\e[36m│\e[39m \e[35m⠋\e[39m Working… \e
+out [2m(0 ticks · esc to quit)\e[22m \e[36m│\e[39m\r\n\e[36m│\e[39m ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    \x20
+out \e[36m│\e[39m\r\n\e[36m│\e[39m Wrapped text with 中文字符 and     \e[36m│\e[39m\r\n\e[36m│\e[39m emoji 👩
+out ‍💻 🇩🇰 ❤️ that keeps going so \e[36m│\e[39m\r\n\e[36m│\e[39m  it has to wrap inside the box at  \e[36
+out m│\e[39m\r\n\e[36m│\e[39m narrow sizes. \e]8;;https://example.com\x07example link\e]8;;\x07        \x20
+out \e[36m│\e[39m\r\n\e[36m│\e[39m ┌────────────────────────────────┐ \e[36m│\e[39m\r\n\e[36m│\e[39m │\x20
+out \e[1m❯ \e[22m\e[7m \e[27m                            │ \e[36m│\e[39m\r\n\e[36m│\e[39m └─────────────
+out ───────────────────┘ \e[36m│\e[39m\r\n\e[36m│\e[39m \e[90m40x14\e[39m                             \x20
+out \e[36m│\e[39m\r\n\e[36m╰────────────────────────────────────╯\e[39m\r\n\e[?2026l
+out \e[?2026h\e[2K\e[1A\e[2K\e[1A\e[2K\e[1A\e[2K\e[1A\e[2K\e[1A\e[2K\e[1A\e[2K\e[1A\e[2K\e[1A\e[2K\e[1A
+out \e[2K\e[1A\e[2K\e[1A\e[2K\e[1A\e[2K\e[G\e[36m╭────────────────────────────────────╮\e[39m\r\n\e[36m│
+out \e[39m \e[35m⠋\e[39m Working… \e[2m(0 ticks · esc to quit)\e[22m \e[36m│\e[39m\r\n\e[36m│\e[39m ░░░░
+out ░░░░░░░░░░░░░░░░░░░░░░░░░░     \e[36m│\e[39m\r\n\e[36m│\e[39m Wrapped text with 中文字符 and     \e[36m│
+out \e[39m\r\n\e[36m│\e[39m emoji 👩‍💻 🇩🇰 ❤️ that keeps going so \e[36m│\e[39m\r\n\e[36m│\e[39m  it has t
+out o wrap inside the box at  \e[36m│\e[39m\r\n\e[36m│\e[39m narrow sizes. \e]8;;https://example.com\x07
+out example link\e]8;;\x07         \e[36m│\e[39m\r\n\e[36m│\e[39m ┌────────────────────────────────┐ \e[
+out 36m│\e[39m\r\n\e[36m│\e[39m │ \e[1m❯ \e[22m世界 👋🏽 ok\e[7m \e[27m                  │ \e[36m│\e[39m\r\n
+out \e[36m│\e[39m └────────────────────────────────┘ \e[36m│\e[39m\r\n\e[36m│\e[39m \e[90m40x14\e[39m  \x20
+out                            \e[36m│\e[39m\r\n\e[36m╰────────────────────────────────────╯\e[39m\r\n\e
+out [?2026l
+out \e[?2026h\e[2K\e[1A\e[2K\e[1A\e[2K\e[1A\e[2K\e[1A\e[2K\e[1A\e[2K\e[1A\e[2K\e[1A\e[2K\e[1A\e[2K\e[1A
+out \e[2K\e[1A\e[2K\e[1A\e[2K\e[1A\e[2K\e[G\e[32m● > 世界 👋🏽 ok\e[39m\r\n\e[36m╭──────────────────────────
+out ──────────╮\e[39m\r\n\e[36m│\e[39m \e[35m⠋\e[39m Working… \e[2m(0 ticks · esc to quit)\e[22m \e[36m│
+out \e[39m\r\n\e[36m│\e[39m ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░     \e[36m│\e[39m\r\n\e[36m│\e[39m Wrapped te
+out xt with 中文字符 and     \e[36m│\e[39m\r\n\e[36m│\e[39m emoji 👩‍💻 🇩🇰 ❤️ that keeps going so \e[36m│\e[39
+out m\r\n\e[36m│\e[39m  it has to wrap inside the box at  \e[36m│\e[39m\r\n\e[36m│\e[39m narrow sizes.\x20
+out \e]8;;https://example.com\x07example link\e]8;;\x07         \e[36m│\e[39m\r\n\e[36m│\e[39m ┌────────
+out ────────────────────────┐ \e[36m│\e[39m\r\n\e[36m│\e[39m │ \e[1m❯ \e[22m\e[7m \e[27m               \x20
+out             │ \e[36m│\e[39m\r\n\e[36m│\e[39m └────────────────────────────────┘ \e[36m│\e[39m\r\n\e[
+out 36m│\e[39m \e[90m40x14\e[39m                              \e[36m│\e[39m\r\n\e[36m╰──────────────────
+out ──────────────────╯\e[39m\r\n\e[?2026l
+resize 30 14
+out \e[2K\e[1A\e[2K\e[1A\e[2K\e[1A\e[2K\e[1A\e[2K\e[1A\e[2K\e[1A\e[2K\e[1A\e[2K\e[1A\e[2K\e[1A\e[2K\e[1A
+out \e[2K\e[1A\e[2K\e[1A\e[2K\e[G
+out \e[?2026h\e[36m╭────────────────────────────────────╮\e[39m\r\n\e[36m│\e[39m \e[35m⠋\e[39m Working…\x20
+out \e[2m(0 ticks · esc to quit)\e[22m\e[36m│\e[39m\r\n\e[36m│\e[39m ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░\e[36
+out m│\e[39m\r\n\e[36m│\e[39m Wrapped text with 中文字符 and \e[36m│\e[39m\r\n\e[36m│\e[39m emoji 👩‍💻 🇩🇰 ❤️\x20
+out that keeps going so\e[36m│\e[39m\r\n\e[36m│\e[39m  it has to wrap inside the box at \e[36m│\e[39m\r
+out \n\e[36m│\e[39m narrow sizes. \e]8;;https://example.com\x07example link\e]8;;\x07  \e[36m│\e[39m\r\n
+out \e[36m│\e[39m ┌────────────────────────────────┐\e[36m│\e[39m\r\n\e[36m│\e[39m │ \e[1m❯ \e[22m\e[7m\x20
+out \e[27m                       │\e[36m│\e[39m\r\n\e[36m│\e[39m └────────────────────────────────┘\e[36
+out m│\e[39m\r\n\e[36m│\e[39m \e[90m40x14\e[39m                       \e[36m│\e[39m\r\n\e[36m╰──────────
+out ──────────────────────────╯\e[39m\r\n\e[?2026l
+out \e[?2026h\e[2K\e[1A\e[2K\e[1A\e[2K\e[1A\e[2K\e[1A\e[2K\e[1A\e[2K\e[1A\e[2K\e[1A\e[2K\e[1A\e[2K\e[1A
+out \e[2K\e[1A\e[2K\e[1A\e[2K\e[1A\e[2K\e[G\e[36m╭──────────────────────────╮\e[39m\r\n\e[36m│\e[39m \e[
+out 35m⠋\e[39m Working… \e[2m(0 ticks · \e[22m   \e[36m│\e[39m\r\n\e[36m│\e[39m \e[2mesc to quit)\e[22m\x20
+out             \e[36m│\e[39m\r\n\e[36m│\e[39m ░░░░░░░░░░░░░░░░░░░░░░░░ \e[36m│\e[39m\r\n\e[36m│\e[39m ░
+out ░░░░░                   \e[36m│\e[39m\r\n\e[36m│\e[39m Wrapped text with        \e[36m│\e[39m\r\n\e[
+out 36m│\e[39m 中文字符 and emoji 👩‍💻 🇩🇰 \e[36m│\e[39m\r\n\e[36m│\e[39m  ❤️ that keeps going so  \e[36m│\e[3
+out 9m\r\n\e[36m│\e[39m it has to wrap inside    \e[36m│\e[39m\r\n\e[36m│\e[39m the box at narrow sizes.
+out  \e[36m│\e[39m\r\n\e[36m│\e[39m  \e]8;;https://example.com\x07example link\e]8;;\x07            \e[3
+out 6m│\e[39m\r\n\e[36m│\e[39m ┌──────────────────────┐ \e[36m│\e[39m\r\n\e[36m│\e[39m │ \e[1m❯ \e[22m\e
+out [7m \e[27m                  │ \e[36m│\e[39m\r\n\e[36m│\e[39m └──────────────────────┘ \e[36m│\e[39m
+out \r\n\e[36m│\e[39m \e[90m30x14\e[39m                    \e[36m│\e[39m\r\n\e[36m╰─────────────────────
+out ─────╯\e[39m\e[?2026l
+resize 46 14
+out \e[?2026h\e[1;1H\e[J\e[36m╭──────────────────────────╮\e[39m\r\n\e[36m│\e[39m \e[35m⠋\e[39m Working…
+out  \e[2m(0 ticks · \e[22m   \e[36m│\e[39m\r\n\e[36m│\e[39m \e[2mesc to quit)\e[22m             \e[36m│
+out \e[39m\r\n\e[36m│\e[39m ░░░░░░░░░░░░░░░░░░░░░░░░ \e[36m│\e[39m\r\n\e[36m│\e[39m ░░░░░░             \x20
+out      \e[36m│\e[39m\r\n\e[36m│\e[39m Wrapped text with        \e[36m│\e[39m\r\n\e[36m│\e[39m 中文字符 and
+out  emoji 👩‍💻 🇩🇰 \e[36m│\e[39m\r\n\e[36m│\e[39m  ❤️ that keeps going so  \e[36m│\e[39m\r\n\e[36m│\e[39m
+out  it has to wrap inside    \e[36m│\e[39m\r\n\e[36m│\e[39m the box at narrow sizes. \e[36m│\e[39m\r\n
+out \e[36m│\e[39m  \e]8;;https://example.com\x07example link\e]8;;\x07            \e[36m│\e[39m\r\n\e[36
+out m│\e[39m ┌──────────────────────┐ \e[36m│\e[39m\r\n\e[36m│\e[39m │ \e[1m❯ \e[22m\e[7m \e[27m       \x20
+out           │ \e[36m│\e[39m\r\n\e[36m│\e[39m └──────────────────────┘ \e[36m│\e[39m\r\n\e[36m│\e[39m\x20
+out \e[90m30x14\e[39m                    \e[36m│\e[39m\r\n\e[36m╰──────────────────────────╯\e[39m\e[?20
+out 26l
+out \e[?2026h\e[1;1H\e[J\e[36m╭──────────────────────────────────────────╮\e[39m\r\n\e[36m│\e[39m \e[35m
+out ⠋\e[39m Working… \e[2m(0 ticks · esc to quit)\e[22m       \e[36m│\e[39m\r\n\e[36m│\e[39m ░░░░░░░░░░░
+out ░░░░░░░░░░░░░░░░░░░           \e[36m│\e[39m\r\n\e[36m│\e[39m Wrapped text with 中文字符 and emoji 👩‍💻 \x20
+out \e[36m│\e[39m\r\n\e[36m│\e[39m 🇩🇰 ❤️ that keeps going so it has to wrap \e[36m│\e[39m\r\n\e[36m│\e[3
+out 9m  inside the box at narrow sizes. \e]8;;https://example.com\x07example\e]8;;\x07 \e[36m│\e[39m\r\n
+out \e[36m│\e[39m \e]8;;https://example.com\x07 link\e]8;;\x07                                    \e[36m
+out │\e[39m\r\n\e[36m│\e[39m ┌──────────────────────────────────────┐ \e[36m│\e[39m\r\n\e[36m│\e[39m │\x20
+out \e[1m❯ \e[22m\e[7m \e[27m                                  │ \e[36m│\e[39m\r\n\e[36m│\e[39m └───────
+out ───────────────────────────────┘ \e[36m│\e[39m\r\n\e[36m│\e[39m \e[90m46x14\e[39m                  \x20
+out                  \e[36m│\e[39m\r\n\e[36m╰──────────────────────────────────────────╯\e[39m\r\n\e[?20
+out 26l
+--- snapshot
+cursor 0,12 hidden block
+modes alt=0 sync=0 app-cursor=0 app-keypad=0 paste=0 focus=0 mouse=none/x10 kitty=0
+title ""
+history 18
+h18 |● started 開始 ✔
+     @0-15 fg=2
+h17 |● > 世界 👋🏽 ok
+     @0-13 fg=2
+h16 |╭────────────────────────────────────╮
+     @0-37 fg=6
+h15 |│ ⠋ Working… (0 ticks · esc to quit) │
+     @0-0 fg=6;@2-2 fg=5;@13-35 faint;@37-37 fg=6
+h14 |│ ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░     │
+     @0-0 fg=6;@37-37 fg=6
+h13 |│ Wrapped text with 中文字符 and     │
+     @0-0 fg=6;@37-37 fg=6
+h12 |│ emoji 👩‍💻 🇩🇰 ❤️ that keeps going so │
+     @0-0 fg=6;@37-37 fg=6
+h11 |│  it has to wrap inside the box at  │
+     @0-0 fg=6;@37-37 fg=6
+h10 |╭────────────────────────────────────╮
+     @0-37 fg=6
+h09 |│ ⠋ Working… (0 ticks · esc to quit)│
+     @0-0 fg=6;@2-2 fg=5;@13-35 faint;@36-36 fg=6
+h08 |│ ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░│
+     @0-0 fg=6;@32-32 fg=6
+h07 |│ Wrapped text with 中文字符 and │
+     @0-0 fg=6;@33-33 fg=6
+h06 |│ emoji 👩‍💻 🇩🇰 ❤️ that keeps going so│
+     @0-0 fg=6;@36-36 fg=6
+h05 |│  it has to wrap inside the box at │
+     @0-0 fg=6;@36-36 fg=6
+h04 |╭──────────────────────────╮
+     @0-27 fg=6
+h03 |│ ⠋ Working… (0 ticks ·    │
+     @0-0 fg=6;@2-2 fg=5;@13-23 faint;@27-27 fg=6
+h02 |╭──────────────────────────╮
+     @0-27 fg=6
+h01 |│ ⠋ Working… (0 ticks ·    │
+     @0-0 fg=6;@2-2 fg=5;@13-23 faint;@27-27 fg=6
+screen 46x14
+000 |╭──────────────────────────────────────────╮
+     @0-43 fg=6
+001 |│ ⠋ Working… (0 ticks · esc to quit)       │
+     @0-0 fg=6;@2-2 fg=5;@13-35 faint;@43-43 fg=6
+002 |│ ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░           │
+     @0-0 fg=6;@43-43 fg=6
+003 |│ Wrapped text with 中文字符 and emoji 👩‍💻  │
+     @0-0 fg=6;@43-43 fg=6
+004 |│ 🇩🇰 ❤️ that keeps going so it has to wrap │
+     @0-0 fg=6;@43-43 fg=6
+005 |│  inside the box at narrow sizes. example │
+     @0-0 fg=6;@35-41 link=https://example.com;@43-43 fg=6
+006 |│  link                                    │
+     @0-0 fg=6;@2-6 link=https://example.com;@43-43 fg=6
+007 |│ ┌──────────────────────────────────────┐ │
+     @0-0 fg=6;@43-43 fg=6
+008 |│ │ ❯                                    │ │
+     @0-0 fg=6;@4-5 bold;@6-6 inverse;@43-43 fg=6
+009 |│ └──────────────────────────────────────┘ │
+     @0-0 fg=6;@43-43 fg=6
+010 |│ 46x14                                    │
+     @0-0 fg=6;@2-6 fg=8;@43-43 fg=6
+011 |╰──────────────────────────────────────────╯
+     @0-43 fg=6
+012 |
+013 |

@@ -1,0 +1,36 @@
+# kitten icat --unicode-placeholder: a virtual placement (U=1, 5x2 cells), then U+10EEEE placeholder cells
+# showing it: the id's low 24 bits in a colon-form RGB foreground, rows and columns in diacritics, and
+# the high byte in a third diacritic.
+# Placements, replies and cursor match kitty 0.41.1's own graphics manager on this stream.
+size 40 12
+cell 10 20
+out \r\e_Ga=T,q=2,f=100,U=1,s=48,v=32,X=1,c=5,r=2,i=4108273759;iVBORw0KGgoAAAANSUhEUgAAADAAAAAgCAYAAABU1
+out PscAAABSklEQVR4nGNkYGj4z8rAwDCIcSM+eRYGDoYhDUY9MNBgwDyQ9aCeWKUYCh8qNDbC2EMzBpDcTJEHtpxvwCmXb4hbjmJAq
+out Qf2HW8gqGYi1HOVloTVkgyQ3MzEwAEVIBIfJsLxyKD9eAN2sygBSOaQ5IET+0lzPAw07W8YeA+c3U6e42GgdnvDwHng0voGCm2Eg
+out Ir1DVT3AP2LUWrYh2QGI0MG/sbcnekNVLARFUzKbBjijTkq2jnqAbLAqAcQYNQDZAEq2kmwItNc2EA92xgYGHoXNpDU9iKEh2ZFh
+out gSIakrobWygimUdGxuoGvokNeaMd1Lmiead1Hc8SR5g4GBgsDhInifqDtLG8WTlAduTDQyHzYn3SOXJBgZWGuYzsjKx00VIY2ynf
+out gNONflQNbR0PAMDhaWQz008rUo6lW5Dc1gFCYx6YKDBkPcAAFkQQ/96jANIAAAAAElFTkSuQmCC\e\\\e[38:2:223:72:95m   
+out               􎻮̅̅ⷿ􎻮̅̍ⷿ􎻮̅̎ⷿ􎻮̅̐ⷿ􎻮̅̒ⷿ\n\r                 􎻮̍̅ⷿ􎻮̍̍ⷿ􎻮̍̎ⷿ􎻮̍̐ⷿ􎻮̍̒ⷿ\e[39m\n
+--- snapshot
+cursor 22,2 visible block
+modes alt=0 sync=0 app-cursor=0 app-keypad=0 paste=0 focus=0 mouse=none/x10 kitty=0
+title ""
+history 0
+screen 40x12
+000 |                 􎻮̅̅ⷿ􎻮̅̍ⷿ􎻮̅̎ⷿ􎻮̅̐ⷿ􎻮̅̒ⷿ
+     @0-21 fg=#df485f
+001 |                 􎻮̍̅ⷿ􎻮̍̍ⷿ􎻮̍̎ⷿ􎻮̍̐ⷿ􎻮̍̒ⷿ
+     @0-21 fg=#df485f
+002 |
+003 |
+004 |
+005 |
+006 |
+007 |
+008 |
+009 |
+010 |
+011 |
+images 1 placements 2
+  4108273759/0 at 17,0 5x1 z=-1 dest=0,3,50,17 src=0,0,48,16 image=48x32 695af670fce38ad8
+  4108273759/0 at 17,1 5x1 z=-1 dest=0,0,50,20 src=0,16,48,19.2 image=48x32 695af670fce38ad8

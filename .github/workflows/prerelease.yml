@@ -1,0 +1,442 @@
+name: Prerelease
+
+# Builds Termy's prerelease packages (docs/RELEASING.md, "Prereleases").
+#
+# - Pushing a tag vX.Y.Z-alpha.N, -beta.N or -rc.N on a main commit builds macOS (universal and
+#   arm64, Developer ID signed, notarized and stapled) and Linux (x86_64 and aarch64: tarball, .deb,
+#   AppImage), writes checksums.txt and the updater's manifest (termy-update.json:
+#   scripts/update-manifest.sh), and creates a *draft* prerelease with docs/releases/X.Y.Z.md as
+#   its notes. The app's updater lists releases through GitHub's API, which leaves drafts out, so
+#   nothing is offered until the draft is published. It is never marked latest, so nothing that reads
+#   /releases/latest (the old app's updaters, install-linux.sh, termy.sh) sees it.
+# - A pull request that touches the release machinery, or a manual run, is a dry run: the same
+#   builds unsigned, uploaded as workflow artifacts, and nothing is published.
+
+on:
+  push:
+    tags:
+      - "v*-alpha.*"
+      - "v*-beta.*"
+      - "v*-rc.*"
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/prerelease.yml
+      - scripts/package-linux.sh
+      - scripts/package-macos.sh
+      - scripts/check-macos-app.sh
+      - scripts/setup-macos-signing.sh
+      - crates/server/src/local/**
+      - scripts/update-manifest.sh
+      - packaging/**
+      - docs/releases/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prerelease-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  APPIMAGETOOL_VERSION: "1.9.1"
+  APPIMAGETOOL_X86_64_SHA256: ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+  APPIMAGETOOL_AARCH64_SHA256: f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158
+
+jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Resolve and check the version
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version="$(awk -F'"' '/^\[workspace.package\]/ {p = 1} p && /^version *=/ {print $2; exit}' Cargo.toml)"
+          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]] \
+            || { echo "::error::Cargo.toml version '$version' isn't X.Y.Z or X.Y.Z-pre"; exit 1; }
+          notes="docs/releases/$version.md"
+          publish=false
+          if [[ "$GITHUB_EVENT_NAME" == push && "$REF_TYPE" == tag ]]; then
+            publish=true
+            [[ "$version" =~ -(alpha|beta|rc)\.(0|[1-9][0-9]*)$ ]] \
+              || { echo "::error::$version isn't X.Y.Z-alpha|beta|rc.N; stable releases don't go through this workflow"; exit 1; }
+            [[ "$REF_NAME" == "v$version" ]] \
+              || { echo "::error::tag $REF_NAME doesn't match Cargo.toml's version $version"; exit 1; }
+            git merge-base --is-ancestor HEAD refs/remotes/origin/main \
+              || { echo "::error::$REF_NAME isn't on main"; exit 1; }
+            [[ -s "$notes" ]] || { echo "::error::no release notes at $notes"; exit 1; }
+          elif [[ ! -s "$notes" ]]; then
+            echo "::warning::no release notes at $notes yet; a tag push would fail"
+          fi
+          echo "Termy $version, publish=$publish"
+          printf 'version=%s\npublish=%s\n' "$version" "$publish" >> "$GITHUB_OUTPUT"
+
+  macos-build:
+    name: Build macOS
+    needs: version
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: macos-dist
+
+      - name: Build both slices and the unsigned packages
+        run: |
+          scripts/package-macos.sh --no-sign
+          scripts/package-macos.sh --no-sign --no-build --arch arm64
+
+      # The host's posix_spawn launch (crates/server/src/local/macos.rs) only builds on macOS.
+      - name: Test the host launch
+        run: cargo test --locked -p termy-server --lib local::macos
+
+      # package-macos.sh already checked each app's usage strings, entitlements and layout. This
+      # also starts each packaged app's session host and checks that TCC will charge its panes'
+      # privacy requests to Termy, not to the runner's shell.
+      - name: Check the packaged apps
+        run: |
+          for zip in target/package/*.zip; do
+            dir="$(mktemp -d)"
+            ditto -x -k "$zip" "$dir"
+            scripts/check-macos-app.sh --host "$dir/Termy.app"
+          done
+
+      # Both slices go to the signing job as a tar, which keeps their execute bits.
+      - name: Archive the slices
+        run: tar -cf "$RUNNER_TEMP/slices.tar" target/aarch64-apple-darwin/dist/termy target/x86_64-apple-darwin/dist/termy
+
+      - name: Upload the slices
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos-slices
+          path: ${{ runner.temp }}/slices.tar
+          if-no-files-found: error
+
+      - name: Upload the unsigned packages
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unsigned-macos
+          path: |
+            target/package/*.dmg
+            target/package/*.zip
+          if-no-files-found: error
+
+  macos-sign:
+    name: Sign and notarize macOS
+    needs: [version, macos-build]
+    if: needs.version.outputs.publish == 'true'
+    runs-on: macos-26
+    timeout-minutes: 60
+    environment: macos-signing
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      # package-macos.sh reads the version with cargo pkgid.
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: stable
+
+      - name: Download the slices
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-slices
+          path: ${{ runner.temp }}/slices
+          digest-mismatch: error
+
+      - name: Stage the slices
+        run: |
+          tar -xf "$RUNNER_TEMP/slices/slices.tar"
+          lipo target/aarch64-apple-darwin/dist/termy -verify_arch arm64
+          lipo target/x86_64-apple-darwin/dist/termy -verify_arch x86_64
+
+      - name: Import Developer ID and notarization credentials
+        env:
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          TERMY_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          TERMY_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: scripts/setup-macos-signing.sh
+
+      - name: Sign, notarize and staple
+        env:
+          TERMY_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          TERMY_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          scripts/package-macos.sh --no-build --arch universal
+          scripts/package-macos.sh --no-build --arch arm64
+
+      # Fails unless every DMG and every app (in each DMG and each ZIP) is signed by Termy's
+      # Developer ID team with the hardened runtime, notarized and stapled, and every app carries
+      # the privacy usage strings and entitlements on every executable, keeps grants across
+      # updates and starts a host responsible for its panes (scripts/check-macos-app.sh), and
+      # prints the proof.
+      - name: Verify the signed packages
+        env:
+          TEAM: V62Z6SMR4K
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          check_signature() {
+            codesign --verify --deep --strict --verbose=2 "$1"
+            codesign -dv --verbose=2 "$1" > "$RUNNER_TEMP/sig.txt" 2>&1
+            grep -E '^(Identifier|Authority|TeamIdentifier|Timestamp|CodeDirectory)' "$RUNNER_TEMP/sig.txt"
+            grep -qx "TeamIdentifier=$TEAM" "$RUNNER_TEMP/sig.txt" || fail "$1 isn't signed by team $TEAM"
+            grep -q "^Authority=Developer ID Application: .*($TEAM)$" "$RUNNER_TEMP/sig.txt" \
+              || fail "$1 isn't signed with a Developer ID Application certificate"
+            grep -q '^Timestamp=' "$RUNNER_TEMP/sig.txt" || fail "$1 has no secure timestamp"
+          }
+          check_notarized() {
+            local file="$1"
+            shift
+            xcrun stapler validate "$file"
+            spctl -a -vv "$@" "$file" > "$RUNNER_TEMP/spctl.txt" 2>&1 \
+              || { cat "$RUNNER_TEMP/spctl.txt"; fail "Gatekeeper rejects $file"; }
+            cat "$RUNNER_TEMP/spctl.txt"
+            grep -q 'source=Notarized Developer ID' "$RUNNER_TEMP/spctl.txt" || fail "$file isn't notarized"
+          }
+          check_app() {
+            check_signature "$1"
+            grep -q 'flags=.*runtime' "$RUNNER_TEMP/sig.txt" || fail "$1 lacks the hardened runtime"
+            check_notarized "$1" -t execute
+            scripts/check-macos-app.sh --team "$TEAM" --host "$1" || fail "$1 fails the privacy checks"
+          }
+          set -- target/package/*.dmg target/package/*.zip
+          [[ $# -eq 4 ]] || fail "expected 2 DMGs and 2 ZIPs, found: $*"
+          for dmg in target/package/*.dmg; do
+            echo "=== $dmg"
+            check_signature "$dmg"
+            check_notarized "$dmg" -t open --context context:primary-signature
+            mnt="$(mktemp -d)"
+            hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg" >/dev/null
+            echo "=== $dmg: Termy.app"
+            check_app "$mnt/Termy.app"
+            hdiutil detach "$mnt" >/dev/null
+          done
+          for zip in target/package/*.zip; do
+            echo "=== $zip: Termy.app"
+            dir="$(mktemp -d)"
+            ditto -x -k "$zip" "$dir"
+            check_app "$dir/Termy.app"
+          done
+
+      - name: Remove signing credentials
+        if: always()
+        run: |
+          if [[ -n "${TERMY_SIGNING_DIR:-}" && -d "$TERMY_SIGNING_DIR" ]]; then
+            security delete-keychain "$TERMY_SIGNING_DIR/signing.keychain-db" || true
+            rm -rf "$TERMY_SIGNING_DIR"
+          fi
+
+      - name: Upload the signed packages
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: signed-macos
+          path: |
+            target/package/*.dmg
+            target/package/*.zip
+          if-no-files-found: error
+
+  linux:
+    name: Build Linux ${{ matrix.arch }}
+    needs: version
+    # The oldest supported glibc: 22.04's 2.35 (docs/RELEASING.md).
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev ncurses-bin dpkg-dev binutils
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: linux-${{ matrix.arch }}-dist
+
+      - name: Install appimagetool
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          case "$ARCH" in
+            x86_64) sha256="$APPIMAGETOOL_X86_64_SHA256" ;;
+            aarch64) sha256="$APPIMAGETOOL_AARCH64_SHA256" ;;
+          esac
+          tool="$RUNNER_TEMP/appimagetool.AppImage"
+          curl -fsSL -o "$tool" \
+            "https://github.com/AppImage/appimagetool/releases/download/$APPIMAGETOOL_VERSION/appimagetool-$ARCH.AppImage"
+          echo "$sha256  $tool" | sha256sum -c -
+          chmod +x "$tool"
+          printf 'APPIMAGETOOL=%s\n' "$tool" >> "$GITHUB_ENV"
+
+      - name: Build the packages
+        run: scripts/package-linux.sh --appimagetool "$APPIMAGETOOL"
+
+      - name: Check the packages
+        env:
+          ARCH: ${{ matrix.arch }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          cd target/package
+          deb_arch="$([[ "$ARCH" == x86_64 ]] && echo amd64 || echo arm64)"
+          ls -l "termy-$VERSION-linux-$ARCH.tar.gz" "termy_${VERSION//-/\~}_$deb_arch.deb" "Termy-$VERSION-$ARCH.AppImage"
+          dpkg-deb --info "termy_${VERSION//-/\~}_$deb_arch.deb"
+          tar -xzf "termy-$VERSION-linux-$ARCH.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/termy-$VERSION-linux-$ARCH/bin/termy" --version
+
+      - name: Upload the packages
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: |
+            target/package/*.tar.gz
+            target/package/*.deb
+            target/package/*.AppImage
+          if-no-files-found: error
+
+  checksums:
+    name: Checksums
+    needs: [version, macos-build, macos-sign, linux]
+    # macos-sign is skipped on a dry run; then the unsigned packages stand in.
+    if: >-
+      !cancelled()
+      && needs.macos-build.result == 'success'
+      && needs.linux.result == 'success'
+      && (needs.macos-sign.result == 'success'
+          || (needs.macos-sign.result == 'skipped' && needs.version.outputs.publish != 'true'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      MACOS: ${{ needs.version.outputs.publish == 'true' && 'signed-macos' || 'unsigned-macos' }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Checkout the manifest script
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/update-manifest.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Download macOS packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ env.MACOS }}
+          path: dist
+          digest-mismatch: error
+
+      - name: Download Linux packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: linux-*
+          path: dist
+          merge-multiple: true
+          digest-mismatch: error
+
+      - name: Write checksums.txt
+        run: |
+          cd dist
+          sha256sum -- *.dmg *.zip *.tar.gz *.deb *.AppImage > checksums.txt
+          cat checksums.txt
+
+      # What the app's updater installs from: each self-updating platform's package, its size and
+      # SHA-256 (crates/app/src/updates).
+      - name: Write termy-update.json
+        run: |
+          scripts/update-manifest.sh dist "$VERSION" > "$RUNNER_TEMP/termy-update.json"
+          mv "$RUNNER_TEMP/termy-update.json" dist/termy-update.json
+          cat dist/termy-update.json
+
+      - name: Upload the prerelease files
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: termy-${{ env.VERSION }}${{ needs.version.outputs.publish != 'true' && '-dry-run-unsigned' || '' }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Draft the prerelease
+    needs: [version, checksums]
+    if: needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Checkout the notes
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: docs/releases
+
+      - name: Download the prerelease files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: termy-${{ env.VERSION }}
+          path: dist
+          digest-mismatch: error
+
+      # A draft, a prerelease, never latest; gh fails rather than touch an existing release.
+      - name: Create the draft prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --draft \
+            --prerelease \
+            --latest=false \
+            --title "Termy $VERSION" \
+            --notes-file "docs/releases/$VERSION.md"

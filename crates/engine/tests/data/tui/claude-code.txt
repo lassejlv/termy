@@ -1,0 +1,129 @@
+# Claude Code 2.1.341 REPL from its alt-screen switch: multi-line input with CJK, Hangul, emoji sequences and its own glyphs, then resizes to 100x30, 70x20 and back to 80x24.
+size 80 24
+out \e[?1049h\e[2J\e[H\e[<u\e[>5u\e[>4;2m\e[?1000h\e[?1002h\e[?1003h\e[?1006h\e[?25l\e[?2026h\e[H\r\e[1C
+out \e[1B▐▛███▛█\e[12GClaude\e[19GCode\e[24Gv2.1.341\r\e[1B▝▜██████▀\e[12GOpus\e[17G5.5\e[21G·\e[23GAPI
+out \e[27GUsage\e[33GBilling\r\e[1C\e[1B▝▝\e[7G▝▝\e[12G/home/capy/.capy/work/tui/proj\r\e[2B⚠\e[3GRemote
+out \e[10Gmanaged\e[18Gsettings\e[27Gfailed\e[34Gto\e[37Gload\e[42G(authentication\e[58Grejected\e[67G(4
+out 01))\e[74G·\e[76Gno\r\e[2C\e[1Bremote\e[10Gpolicy\e[17Gapplied\e[25G·\e[27G/status\e[35Gfor\e[39Gdet
+out ails\r\e[2B▎\e[3GAuto\e[8Gmode\e[13Gis\e[16Gnow\e[20GClaude\e[27GCode's\e[34Gdefault\e[42Gpermission
+out \e[53Gmode.\r\e[1B▎\e[3GAuto\e[8Gmode\e[13Glets\e[18GClaude\e[25Ghandle\e[32Gpermission\e[43Gprompts
+out \e[51Gautomatically.\e[66GClaude\e[73Gchecks\r\e[1B▎\e[3Geach\e[8Gtool\e[13Gcall\e[18Gfor\e[22Grisky
+out \e[28Gactions\e[36Gand\e[40Gprompt\e[47Ginjection\e[57Gbefore\e[64Gexecuting,\e[75Gruns\r\e[1B▎\e[3G
+out the\e[7Gones\e[12Git\e[15Gassesses\e[24Gas\e[27Glower-risk,\e[39Gand\e[43Gblocks\e[50Gthe\e[54Grest.
+out \r\e[1B▎\e[3G\e]8;id=awvmy8;https://code.claude.com/docs/en/permission-modes\x07https://code.claude.
+out com/docs/en/permission-modes\e]8;;\x07\r\e[60C\e[7B◐\e[63Gmedium\e[70G·\e[72G/effort\r\e[1B─────────
+out ───────────────────────────────────────────────────────────────────────\r\e[1B❯ \e[7mT\e[27mry\e[7G"
+out how\e[12Gdoes\e[17G<filepath>\e[28Gwork?"\r\e[1B────────────────────────────────────────────────────
+out ────────────────────────────\r\e[2C\e[1B⏸\e[5Gmanual\e[12Gmode\e[17Gon\e[24;1H\e[22;3H\e[?2026l
+out \e]0;✳ Claude Code\x07
+out \e[?2026h\e[H\r\e[19C\e[23B·\e[22G?\e[24Gfor\e[28Gshortcuts\e[38G·\e[40G←\e[42Gfor\e[46Gagents\e[24;
+out 1H\e[22;3H\e[?2026l\e[>0q\e[c
+out \e[?2026$p\e[c
+out \e[?2026h\e[H\r\e[1C\e[1B       \r\e[1B ▐▂\e[7G▂\e[9G \r\e[1B·▜██████·\e[24;1H\e[22;3H\e[?2026l
+out \e[?2026h\e[H\r\e[3B~\e[9G~\e[24;1H\e[22;3H\e[?2026l
+out \e[?2026h\e[H\r\e[1C\e[1B▐▟███▟█\r\e[1B▝▜█\e[7G█\e[9G▀\r\e[1B ▝▝   ▝▝ \e[24;1H\e[22;3H\e[?2026l
+out \e[?2026h\e[H\r\e[2C\e[1B▛\e[7G▛\e[24;1H\e[22;3H\e[?2026l
+out \e[?2026h\e[H\r\e[2C\e[1B▂\e[7G▂\e[24;1H\e[22;3H\e[?2026l
+out \e[?2026h\e[H\r\e[2C\e[1B▛\e[7G▛\e[24;1H\e[22;3H\e[?2026l
+out \e[?2026h\e[H\r\e[60C\e[18B◐\e[63Gmedium\e[70G·\e[72G/effort\r\e[1B─────────────────────────────────
+out ───────────────────────────────────────────────\r\e[1B❯ hello world, this is a long line of input th
+out at should wrap around the input\e[K\r\e[1B  box\e[7Gat some point\e[7m \e[27m\e[K\r\e[19C\e[2B\e[K\e
+out [24;1H\e[22;20H\e[?2026l
+out \e[?2026h\e[H\r\e[57C\e[17Bctrl+g\e[65Gto\e[68Gedit\e[73Gin\e[76GVim\r\e[1B─────────────────────────
+out ───────────────────────────────────────────────────────\r\e[1B❯ hello world, this is a long line of\x20
+out input that should wrap around the input\e[K\r\e[1B  box at some point\e[21G\e[K\r\e[2C\e[1B\e[7m \e[
+out 27m\e[K\e[24;1H\e[22;3H\e[?2026l
+out \e[?2026h\e[H\r\e[21B\e[K\e[3G你好世界\e[12Gこんにちは\e[23G한국어\e[31G \e[30G👋🏽\r\e[32G \e[34G \e[33G🇩🇰\r\e[35
+out G \e[37G \e[36G👨‍👩‍👧\r\e[38G ⏺ ✻ ⎿ ✔ ✗ ● ◯ ▶\e[55G★\e[7m \e[27m\e[24;1H\e[22;56H\e[?2026l
+resize 100 30
+out \e[?1000h\e[?1002h\e[?1003h\e[?1006h
+out \e[?2026h\e[2J\e[H\r\e[1C\e[1B▐▛███▛█\e[12GClaude\e[19GCode\e[24Gv2.1.341\r\e[1B▝▜██████▀\e[12GOpus
+out \e[17G5.5\e[21G·\e[23GAPI\e[27GUsage\e[33GBilling\r\e[1C\e[1B▝▝\e[7G▝▝\e[12G/home/capy/.capy/work/tu
+out i/proj\r\e[2B⚠\e[3GRemote\e[10Gmanaged\e[18Gsettings\e[27Gfailed\e[34Gto\e[37Gload\e[42G(authenticat
+out ion\e[58Grejected\e[67G(401))\e[74G·\e[76Gno\e[79Gremote\e[86Gpolicy\e[93Gapplied\r\e[2C\e[1B·\e[5G/
+out status\e[13Gfor\e[17Gdetails\r\e[2B▎\e[3GAuto\e[8Gmode\e[13Gis\e[16Gnow\e[20GClaude\e[27GCode's\e[34
+out Gdefault\e[42Gpermission\e[53Gmode.\r\e[1B▎\e[3GAuto\e[8Gmode\e[13Glets\e[18GClaude\e[25Ghandle\e[32
+out Gpermission\e[43Gprompts\e[51Gautomatically.\e[66GClaude\e[73Gchecks\e[80Geach\e[85Gtool\e[90Gcall\e
+out [95Gfor\r\e[1B▎\e[3Grisky\e[9Gactions\e[17Gand\e[21Gprompt\e[28Ginjection\e[38Gbefore\e[45Gexecuting
+out ,\e[56Gruns\e[61Gthe\e[65Gones\e[70Git\e[73Gassesses\e[82Gas\e[85Glower-risk,\e[97Gand\r\e[1B▎\e[3Gb
+out locks\e[10Gthe\e[14Grest.\r\e[1B▎\e[3G\e]8;id=awvmy8;https://code.claude.com/docs/en/permission-mode
+out s\x07https://code.claude.com/docs/en/permission-modes\e]8;;\x07\r\e[77C\e[12Bctrl+g\e[85Gto\e[88Gedi
+out t\e[93Gin\e[96GVim\r\e[1B───────────────────────────────────────────────────────────────────────────
+out ─────────────────────────\r\e[1B❯ hello\e[9Gworld,\e[16Gthis\e[21Gis\e[24Ga\e[26Glong\e[31Gline\e[36
+out Gof\e[39Ginput\e[45Gthat\e[50Gshould\e[57Gwrap\e[62Garound\e[69Gthe\e[73Ginput\e[79Gbox\e[83Gat\e[86
+out Gsome\e[91Gpoint\r\e[1B\e[K\e[3G你好世界\e[12Gこんにちは\e[23G한국어\e[31G \e[30G👋🏽\r\e[32G \e[34G \e[33G🇩🇰\r\e[
+out 35G \e[37G \e[36G👨‍👩‍👧\r\e[38G ⏺ ✻ ⎿ ✔ ✗ ● ◯ ▶\e[55G★\e[7m \e[27m\r\e[1B────────────────────────────
+out ────────────────────────────────────────────────────────────────────────\r\e[2C\e[1B⏸\e[5Gmanual\e[1
+out 2Gmode\e[17Gon\e[30;1H\e[28;56H\e[?2026l
+resize 70 20
+out \e[?1000h\e[?1002h\e[?1003h\e[?1006h
+out \e[?2026h\e[2J\e[H\e[2G▐▛███▛█\e[12GClaude\e[19GCode\e[24Gv2.1.341\r\e[1B▝▜██████▀\e[12GOpus\e[17G5.
+out 5\e[21G·\e[23GAPI\e[27GUsage\e[33GBilling\r\e[1C\e[1B▝▝\e[7G▝▝\e[12G/home/capy/.capy/work/tui/proj\r
+out \e[2B⚠\e[3GRemote\e[10Gmanaged\e[18Gsettings\e[27Gfailed\e[34Gto\e[37Gload\e[42G(authentication\e[58
+out Grejected\r\e[2C\e[1B(401))\e[10G·\e[12Gno\e[15Gremote\e[22Gpolicy\e[29Gapplied\e[37G·\e[39G/status
+out \e[47Gfor\e[51Gdetails\r\e[2B▎\e[3GAuto\e[8Gmode\e[13Gis\e[16Gnow\e[20GClaude\e[27GCode's\e[34Gdefau
+out lt\e[42Gpermission\e[53Gmode.\r\e[1B▎\e[3GAuto\e[8Gmode\e[13Glets\e[18GClaude\e[25Ghandle\e[32Gpermi
+out ssion\e[43Gprompts\e[51Gautomatically.\r\e[1B▎\e[3GClaude\e[10Gchecks\e[17Geach\e[22Gtool\e[27Gcall
+out \e[32Gfor\e[36Grisky\e[42Gactions\e[50Gand\e[54Gprompt\e[61Ginjection\r\e[1B▎\e[3Gbefore\e[10Gexecut
+out ing,\e[21Gruns\e[26Gthe\e[30Gones\e[35Git\e[38Gassesses\e[47Gas\e[50Glower-risk,\e[62Gand\r\e[1B▎\e[
+out 3Gblocks\e[10Gthe\e[14Grest.\r\e[1B▎\e[3G\e]8;id=awvmy8;https://code.claude.com/docs/en/permission-m
+out odes\x07https://code.claude.com/docs/en/permission-modes\e]8;;\x07\r\e[47C\e[1Bctrl+g\e[55Gto\e[58Ge
+out dit\e[63Gin\e[66GVim\r\e[1B──────────────────────────────────────────────────────────────────────\r
+out \e[1B❯ hello\e[9Gworld,\e[16Gthis\e[21Gis\e[24Ga\e[26Glong\e[31Gline\e[36Gof\e[39Ginput\e[45Gthat\e[
+out 50Gshould\e[57Gwrap\e[62Garound\r\e[2C\e[1Bthe\e[7Ginput\e[13Gbox\e[17Gat\e[20Gsome\e[25Gpoint\r\e[1
+out B\e[K\e[3G你好世界\e[12Gこんにちは\e[23G한국어\e[31G \e[30G👋🏽\r\e[32G \e[34G \e[33G🇩🇰\r\e[35G \e[37G \e[36G👨‍👩‍👧
+out \r\e[38G ⏺ ✻ ⎿ ✔ ✗ ● ◯ ▶\e[55G★\e[7m \e[27m\r\e[1B──────────────────────────────────────────────────
+out ────────────────────\r\e[2C\e[1B⏸\e[5Gmanual\e[12Gmode\e[17Gon\e[20;1H\e[18;56H\e[?2026l
+resize 80 24
+out \e[?1000h\e[?1002h\e[?1003h\e[?1006h
+out \e[?2026h\e[2J\e[H\r\e[1C\e[1B▐▛███▛█\e[12GClaude\e[19GCode\e[24Gv2.1.341\r\e[1B▝▜██████▀\e[12GOpus
+out \e[17G5.5\e[21G·\e[23GAPI\e[27GUsage\e[33GBilling\r\e[1C\e[1B▝▝\e[7G▝▝\e[12G/home/capy/.capy/work/tu
+out i/proj\r\e[2B⚠\e[3GRemote\e[10Gmanaged\e[18Gsettings\e[27Gfailed\e[34Gto\e[37Gload\e[42G(authenticat
+out ion\e[58Grejected\e[67G(401))\e[74G·\e[76Gno\r\e[2C\e[1Bremote\e[10Gpolicy\e[17Gapplied\e[25G·\e[27G
+out /status\e[35Gfor\e[39Gdetails\r\e[2B▎\e[3GAuto\e[8Gmode\e[13Gis\e[16Gnow\e[20GClaude\e[27GCode's\e[3
+out 4Gdefault\e[42Gpermission\e[53Gmode.\r\e[1B▎\e[3GAuto\e[8Gmode\e[13Glets\e[18GClaude\e[25Ghandle\e[3
+out 2Gpermission\e[43Gprompts\e[51Gautomatically.\e[66GClaude\e[73Gchecks\r\e[1B▎\e[3Geach\e[8Gtool\e[13
+out Gcall\e[18Gfor\e[22Grisky\e[28Gactions\e[36Gand\e[40Gprompt\e[47Ginjection\e[57Gbefore\e[64Gexecutin
+out g,\e[75Gruns\r\e[1B▎\e[3Gthe\e[7Gones\e[12Git\e[15Gassesses\e[24Gas\e[27Glower-risk,\e[39Gand\e[43Gb
+out locks\e[50Gthe\e[54Grest.\r\e[1B▎\e[3G\e]8;id=awvmy8;https://code.claude.com/docs/en/permission-mode
+out s\x07https://code.claude.com/docs/en/permission-modes\e]8;;\x07\r\e[57C\e[5Bctrl+g\e[65Gto\e[68Gedit
+out \e[73Gin\e[76GVim\r\e[1B────────────────────────────────────────────────────────────────────────────
+out ────\r\e[1B❯ hello\e[9Gworld,\e[16Gthis\e[21Gis\e[24Ga\e[26Glong\e[31Gline\e[36Gof\e[39Ginput\e[45Gt
+out hat\e[50Gshould\e[57Gwrap\e[62Garound\e[69Gthe\e[73Ginput\r\e[2C\e[1Bbox\e[7Gat\e[10Gsome\e[15Gpoint
+out \r\e[1B\e[K\e[3G你好世界\e[12Gこんにちは\e[23G한국어\e[31G \e[30G👋🏽\r\e[32G \e[34G \e[33G🇩🇰\r\e[35G \e[37G \e[36
+out G👨‍👩‍👧\r\e[38G ⏺ ✻ ⎿ ✔ ✗ ● ◯ ▶\e[55G★\e[7m \e[27m\r\e[1B────────────────────────────────────────────
+out ────────────────────────────────────\r\e[2C\e[1B⏸\e[5Gmanual\e[12Gmode\e[17Gon\e[24;1H\e[22;56H\e[?2
+out 026l
+out \e[?2026h\e[H\r\e[57C\e[17B   ◐ medium · /effort\e[24;1H\e[22;56H\e[?2026l
+--- snapshot
+cursor 55,21 hidden block
+modes alt=1 sync=0 app-cursor=0 app-keypad=0 paste=0 focus=0 mouse=any/sgr kitty=5
+title "✳ Claude Code"
+history 0
+screen 80x24
+000 |
+001 | ▐▛███▛█   Claude Code v2.1.341
+002 |▝▜██████▀  Opus 5.5 · API Usage Billing
+003 | ▝▝   ▝▝   /home/capy/.capy/work/tui/proj
+004 |
+005 |⚠ Remote managed settings failed to load (authentication rejected (401)) · no
+006 |  remote policy applied · /status for details
+007 |
+008 |▎ Auto mode is now Claude Code's default permission mode.
+009 |▎ Auto mode lets Claude handle permission prompts automatically. Claude checks
+010 |▎ each tool call for risky actions and prompt injection before executing, runs
+011 |▎ the ones it assesses as lower-risk, and blocks the rest.
+012 |▎ https://code.claude.com/docs/en/permission-modes
+     @2-49 link=https://code.claude.com/docs/en/permission-modes
+013 |
+014 |
+015 |
+016 |
+017 |                                                            ◐ medium · /effort
+018 |────────────────────────────────────────────────────────────────────────────────
+019 |❯ hello world, this is a long line of input that should wrap around the input
+020 |  box at some point
+021 |  你好世界 こんにちは 한국어 👋🏽 🇩🇰 👨‍👩‍👧 ⏺ ✻ ⎿ ✔ ✗ ● ◯ ▶ ★
+     @55-55 inverse
+022 |────────────────────────────────────────────────────────────────────────────────
+023 |  ⏸ manual mode on

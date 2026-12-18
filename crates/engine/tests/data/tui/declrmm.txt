@@ -1,0 +1,16 @@
+# DECLRMM (?69) with DECSLRM: printing wraps at the right margin back to the left margin, ICH shifts only
+# up to the right margin, and CR inside the margins returns to the left margin (xterm). kitty, alacritty
+# and libvterm don't implement left/right margins.
+size 20 4
+out \e[2J\e[H01234567890123456789\e[?69h\e[5;15s\e[1;5Habcdefghijklmn
+out \e[2;5H\e[2@\e[3;8H\rcr\e[?69l
+--- snapshot
+cursor 6,2 visible block
+modes alt=0 sync=0 app-cursor=0 app-keypad=0 paste=0 focus=0 mouse=none/x10 kitty=0
+title ""
+history 0
+screen 20x4
+000 |0123abcdefghijk56789
+001 |      lmn
+002 |    cr
+003 |
