@@ -2,12 +2,13 @@
 //! replacement for a listener that responded with a different protocol or a timeout.
 
 use std::io::{self, Read, Write};
-use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::wire::MAGIC;
 
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(unix)]
 pub mod private;
 #[cfg(unix)]
@@ -99,18 +100,11 @@ fn open(start: Option<Mode>) -> io::Result<Stream> {
 }
 
 fn launch(mode: Mode) -> io::Result<Stream> {
-    let mut command = Command::new(std::env::current_exe()?);
-    command
-        .arg(SERVER_ARG)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    if mode == Mode::Persistent {
-        command.arg(PERSISTENT_ARG);
-    }
-    platform::detach(&mut command);
-    let mut child = command.spawn()?;
-    let mut pipe = child.stdout.take().expect("piped server stdout");
+    let args: &[&str] = match mode {
+        Mode::Automatic => &[SERVER_ARG],
+        Mode::Persistent => &[SERVER_ARG, PERSISTENT_ARG],
+    };
+    let (mut pipe, wait) = start(args)?;
     let (notify, ready) = mpsc::channel();
     std::thread::Builder::new()
         .name("termy-server-wait".into())
@@ -121,9 +115,9 @@ fn launch(mode: Mode) -> io::Result<Stream> {
             if bound {
                 let _ = notify.send(true);
             }
-            let status = child.wait();
+            let succeeded = wait();
             if !bound {
-                let _ = notify.send(status.is_ok_and(|s| s.success()));
+                let _ = notify.send(succeeded);
             }
         })?;
     if ready.recv_timeout(START_TIMEOUT) != Ok(true) {
@@ -131,6 +125,26 @@ fn launch(mode: Mode) -> io::Result<Stream> {
     }
     platform::connect()
 }
+
+/// Starts the detached host, returning its stdout and a call that reaps it and reports success.
+#[cfg(not(target_os = "macos"))]
+fn start(args: &[&str]) -> io::Result<(impl Read + Send + 'static, impl FnOnce() -> bool + Send)> {
+    use std::process::{Command, Stdio};
+
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    platform::detach(&mut command);
+    let mut child = command.spawn()?;
+    let pipe = child.stdout.take().expect("piped server stdout");
+    Ok((pipe, move || child.wait().is_ok_and(|s| s.success())))
+}
+
+#[cfg(target_os = "macos")]
+use macos::start;
 
 pub fn report_bound() -> io::Result<()> {
     let mut pipe = io::stdout().lock();

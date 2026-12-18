@@ -17,6 +17,8 @@
 #   TERMY_NOTARY_KEY, TERMY_NOTARY_KEY_ID, TERMY_NOTARY_ISSUER   an App Store Connect API key (.p8)
 # (scripts/setup-macos-signing.sh imports the same API key and certificate on a CI runner.)
 #
+# The signed app must pass scripts/check-macos-app.sh (usage strings, entitlements, layout).
+#
 # Needs Xcode command line tools (lipo, codesign, hdiutil, ditto, xcrun) and the Rust targets of
 # the chosen arch: rustup target add aarch64-apple-darwin x86_64-apple-darwin. Written for the
 # bash 3.2 macOS ships.
@@ -43,7 +45,7 @@ while [ $# -gt 0 ]; do
     --profile) [ $# -ge 2 ] || die "--profile needs a value"; profile="$2"; shift 2 ;;
     --no-build) build=0; shift ;;
     --out) [ $# -ge 2 ] || die "--out needs a value"; out="$2"; shift 2 ;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
 done
@@ -139,6 +141,7 @@ else
   log "Ad-hoc signing (--no-sign): runs on this Mac, Gatekeeper rejects it elsewhere"
   codesign --force --sign - --entitlements "$root/packaging/macos/termy.entitlements" "$app"
 fi
+"$root/scripts/check-macos-app.sh" "$app"
 
 # Submits a file, waits, and fails unless Apple accepts it (printing the log when it doesn't).
 notarize_file() {
@@ -148,7 +151,7 @@ notarize_file() {
   id="$(printf '%s' "$result" | sed -n 's/.*"id" *: *"\([^"]*\)".*/\1/p' | head -n1)"
   status="$(printf '%s' "$result" | sed -n 's/.*"status" *: *"\([^"]*\)".*/\1/p' | head -n1)"
   if [ "$status" != Accepted ]; then
-    [ -n "$id" ] && xcrun notarytool log "$id" "${notary_args[@]}" >&2 || true
+    if [ -n "$id" ]; then xcrun notarytool log "$id" "${notary_args[@]}" >&2 || true; fi
     die "notarization of $(basename "$file") returned '${status:-no status}'"
   fi
   log "Notarization $id of $(basename "$file"): $status"
