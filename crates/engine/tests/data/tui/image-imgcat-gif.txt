@@ -1,0 +1,29 @@
+# iTerm2's own imgcat script (iterm2.com/utilities/imgcat) -l -W 6 -r on a 3-frame animated GIF: one File= sequence, 6 cells wide with the aspect
+# ratio kept; the GIF becomes an animation (100, 200 and 300 ms frames).
+size 40 12
+cell 10 20
+out \e]1337;File=inline=1;size=295;name=YW5pbS5naWY=;width=6;preserveAspectRatio=1:R0lGODlhGAAQAIEAAP///
+out /8AAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQACgAAACwAAAAAGAAQAAAIMwADCBxIsKDBgwgTKlzIsGFBABAjAnA4UGJEi
+out gItQsQYQONEjB45hgSpkaPJkyhTqkQZEAAh+QQBFAACACwAAAAAGAAQAIH///8A/wAAAAAAAAAIOAADCBxIsKDBgwgTKlzIsOFCA
+out QAiSnQ4EKLEiBQFWryYMcDGiRk/Ygx5cSRFkQA6qlzJsqVLhwEBACH5BAEeAAIALAAAAAAYABAAgf///wAA/wAAAAAAAAg4AAMIH
+out EiwoMGDCBMqXMiwocOBAgBInPhQYMSJEisGuIhRI0eKFT9mDIlx5EORADSqXMmypUuEAQEAOw==\x07\n
+--- snapshot
+cursor 6,2 visible block
+modes alt=0 sync=0 app-cursor=0 app-keypad=0 paste=0 focus=0 mouse=none/x10 kitty=0
+title ""
+history 0
+screen 40x12
+000 |
+001 |
+002 |
+003 |
+004 |
+005 |
+006 |
+007 |
+008 |
+009 |
+010 |
+011 |
+images 1 placements 1
+  0/0 at 0,0 6x2 z=0 dest=0,0,60,40 src=0,0,24,16 image=24x16 88bd91d5a9fca3c3

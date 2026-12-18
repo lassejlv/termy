@@ -1,0 +1,31 @@
+# iTerm2's own imgcat script (iterm2.com/utilities/imgcat) on a 48x32 RGBA PNG: MultipartFile= with the file's name and size, 200-byte
+# FilePart= chunks, FileEnd, then a newline. The image takes its own size (5x2 cells) at the cursor.
+size 40 12
+cell 10 20
+out \e]1337;MultipartFile=inline=1;size=387;name=dGVzdC5wbmc=\x07\e]1337;FilePart=iVBORw0KGgoAAAANSUhEUg
+out AAADAAAAAgCAYAAABU1PscAAABSklEQVR4nGNkYGj4z8rAwDCIcSM+eRYGDoYhDUY9MNBgwDyQ9aCeWKUYCh8qNDbC2EMzBpDcTJ
+out EHtpxvwCmXb4hbjmJAqQf2HW8gqGYi1HOVloTVkgyQ3MzEwAEVIBIfJsLxyKD9eAN2sygBSOaQ5IET\x07\e]1337;FilePart=+
+out 0lzPAw07W8YeA+c3U6e42GgdnvDwHng0voGCm2EgIr1DVT3AP2LUWrYh2QGI0MG/sbcnekNVLARFUzKbBjijTkq2jnqAbLAqAcQY
+out NQDZAEq2kmwItNc2EA92xgYGHoXNpDU9iKEh2ZFhgSIakrobWygimUdGxuoGvokNeaMd1Lmiead1Hc8SR5g4GBgsDhInifqDtLG
+out \x07\e]1337;FilePart=8WTlAduTDQyHzYn3SOXJBgZWGuYzsjKx00VIY2ynfgNONflQNbR0PAMDhaWQz008rUo6lW5Dc1gFCYx
+out 6YKDBkPcAAFkQQ/96jANIAAAAAElFTkSuQmCC\x07\e]1337;FileEnd\x07\n
+--- snapshot
+cursor 5,2 visible block
+modes alt=0 sync=0 app-cursor=0 app-keypad=0 paste=0 focus=0 mouse=none/x10 kitty=0
+title ""
+history 0
+screen 40x12
+000 |
+001 |
+002 |
+003 |
+004 |
+005 |
+006 |
+007 |
+008 |
+009 |
+010 |
+011 |
+images 1 placements 1
+  0/0 at 0,0 5x2 z=0 dest=0,0,48,32 src=0,0,48,32 image=48x32 695af670fce38ad8

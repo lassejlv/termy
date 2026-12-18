@@ -1,0 +1,62 @@
+# A heavily customised config from Termy's previous version.
+theme = Tokyo_Night
+theme_mode = system
+theme_light = Catppuccin Latte
+theme_dark = Dracula+
+font_family = "JetBrains Mono"
+ui_font_family = Inter
+font_size = 15.5
+line_height = 1.6
+cursor_style = beam
+cursor_blink = off
+background_opacity = 0.85
+background_blur = yes
+padding_x = 20
+padding_y = 6.4
+macos_option_as_alt = true
+auto_hide_tabbar = false
+tab_bar_position = right
+tab_width_mode = active-grow
+tab_title_priority = shell, bogus, manual, shell
+tab_title_fallback = 'Shell'
+clipboard_read = true
+shell = /bin/zsh
+working_dir = ~/code
+working_dir_fallback = cwd
+windows_shell = powershell_7
+term_program = termy
+colorterm = none
+scrollback = 5000
+inactive_tab_scrollback = none
+mouse_scroll_multiplier = 1.5
+pane_focus_effect = off
+copy_on_select = 1
+shell_integration_enabled = false
+tmux_enabled = true
+simple_mode = true
+notifications_enabled = true
+mystery_key = 1
+font_size_typo
+keybind = clear
+keybind = cmd-shift-p=toggle_command_palette
+keybind = ctrl-shift-c=copy
+keybind = cmd-==zoom_in
+keybind = ctrl--=zoom_out
+keybind = alt-pageup=switch_tab_left
+keybind = ctrl-k ctrl-c=copy
+keybind = fn-f1=copy
+keybind = cmd-c=unbind
+keybind = ctrl-shift-c=paste
+keybind = Command-Shift-T=new_tab
+task.build.command = cargo build
+task.build.working_dir = crates/cli
+
+[colors]
+foreground = #E0E0E0
+bg = #101010
+color1 = #ff0000
+brightblue = #0000ff
+purple = #800080
+
+[tab_title]
+ignored = 1

@@ -1,0 +1,20 @@
+# 1049 saves the cursor and its attributes, switches to a cleared alternate screen and restores both on
+# the way back. 47 and 1047 switch screens too (xterm), so their text never reaches the main screen; the
+# cursor is shared between the screens, as in xterm. alacritty ignores 47 and 1047, libvterm ignores 47.
+size 20 6
+out \e[2J\e[Hmain 1\r\nmain 2\e[3;5H\e[31m\e[?1049h
+out alt text\e[5;2H\e[44mblue
+out \e[?1049lX\e[?47h47-alt\e[?47l\e[?1047h1047\e[?1047lY\e[m
+--- snapshot
+cursor 16,2 visible block
+modes alt=0 sync=0 app-cursor=0 app-keypad=0 paste=0 focus=0 mouse=none/x10 kitty=0
+title ""
+history 0
+screen 20x6
+000 |main 1
+001 |main 2
+002 |    X          Y
+     @4-4 fg=1;@15-15 fg=1
+003 |
+004 |
+005 |

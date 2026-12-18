@@ -1,0 +1,90 @@
+# Termy config, migrated from config.txt, which is unchanged.
+# Lines starting `# not supported yet:` are settings whose features Termy doesn't have yet.
+#
+# Not carried over:
+# - simple_mode = false: the settings window and command palette are gone; Cmd/Ctrl+, opens this file
+
+[general]
+# not supported yet: app_icon = "default"
+auto_update = true
+# not supported yet: multiplexer_enabled = false
+# not supported yet: tmux_enabled = false
+# not supported yet: tmux_persistence = true
+# not supported yet: tmux_exclusive = false
+# not supported yet: native_tab_persistence = false
+# not supported yet: native_layout_autosave = false
+# not supported yet: native_buffer_persistence = false
+show_debug_overlay = false
+# not supported yet: onboarding_complete = true
+# not supported yet: tmux_binary = "tmux"
+# not supported yet: tmux_show_active_pane_border = false
+warn_on_quit = false
+warn_on_quit_with_running_process = true
+# not supported yet: inspector_height = 280
+# not supported yet: command_palette_show_keybinds = true
+
+[theme]
+name = "termy"
+
+[font]
+size = 14
+line_height = 1.4
+
+[window]
+chrome_contrast = false
+tab_bar = "auto"
+show_termy_in_titlebar = true
+width = 1280
+height = 820
+opacity = 1
+opacity_cells = false
+blur = false
+scrollbar_visibility = "on_scroll"
+scrollbar_style = "neutral"
+progress_indicator = true
+padding = { x = 12, y = 8 }
+pane_focus_effect = "soft_spotlight"
+pane_focus_strength = 0.6
+
+[cursor]
+style = "block"
+blink = true
+
+[keyboard]
+option_as_alt = "none"
+
+[scrollback]
+lines = 1000
+
+[selection]
+copy_on_select = false
+copy_on_select_toast = true
+
+[mouse]
+scroll_multiplier = 3
+
+[shell]
+windows_shell = "auto"
+term = "xterm-256color"
+colorterm = "truecolor"
+term_program = "ghostty"
+integration = "auto"
+
+[clipboard]
+read = "ask"
+
+[tabs]
+tab_title_priority = ["manual", "explicit", "shell", "fallback"]
+tab_title_mode = "smart"
+tab_title_fallback = "Terminal"
+tab_title_explicit_prefix = "termy:tab:"
+tab_title_shell_integration = true
+tab_title_prompt_format = "{cwd}"
+tab_title_command_format = "{command}"
+tab_close_visibility = "hover"
+tab_width_mode = "uniform"
+tab_bar_position = "top"
+tab_style = "native"
+tab_switch_modifier_hints = true
+sidebar_enabled = false
+sidebar_width = 200
