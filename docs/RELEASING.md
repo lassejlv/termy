@@ -71,7 +71,8 @@ one slice instead, and only needs its Rust target; the default `--arch universal
 release ships), writes `Info.plist` from `packaging/macos/Info.plist`
 (bundle id `com.lassevestergaard.termy`, the previous Termy's), adds the icon, the compiled
 terminfo and the licenses, signs with the hardened runtime and `packaging/macos/termy.entitlements`,
-notarizes and staples the app, then builds, signs, notarizes and staples
+checks the app with `scripts/check-macos-app.sh` (privacy usage strings, entitlements on every
+executable, layout), notarizes and staples the app, then builds, signs, notarizes and staples
 `Termy-X.Y.Z-macos-universal.dmg` (with an Applications link) and zips the stapled app.
 Checksums go to `Termy-X.Y.Z-macos-universal.sha256`; a single-arch build names all three
 `-macos-arm64` or `-macos-x86_64`. `CARGO=/path/to/cargo` picks the cargo it runs. On a CI runner,
@@ -84,6 +85,12 @@ Check the result the way a user's Mac will:
 spctl --assess --type execute --verbose=2 /Volumes/Termy/Termy.app
 xcrun stapler validate target/package/Termy-*-macos-universal.dmg
 ```
+
+`scripts/check-macos-app.sh --team V62Z6SMR4K --host /Volumes/Termy/Termy.app` also checks the
+Developer ID requirement that keeps privacy grants across updates and starts the app's session
+host to confirm it is the responsible process for its panes (it asks for `sudo` to run
+`launchctl procinfo`). Privacy prompts themselves can only be checked by hand; see
+[MACOS-PERMISSIONS.md](MACOS-PERMISSIONS.md).
 
 ## 4. Windows (untested skeleton)
 

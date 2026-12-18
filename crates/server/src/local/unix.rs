@@ -4,19 +4,13 @@ use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 pub use std::os::unix::net::UnixStream as Stream;
 
 use super::Access;
 use super::private::{self, denied, uid};
-
-unsafe extern "C" {
-    fn setsid() -> i32;
-}
 
 fn directory(access: Access) -> io::Result<PathBuf> {
     let path = if let Some(dir) = std::env::var_os("TERMY_RUNTIME_DIR") {
@@ -124,7 +118,14 @@ pub fn connect() -> io::Result<Stream> {
     }
 }
 
-pub fn detach(command: &mut Command) {
+#[cfg(not(target_os = "macos"))]
+pub fn detach(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+
+    unsafe extern "C" {
+        fn setsid() -> i32;
+    }
+
     // SAFETY: setsid is async-signal-safe; the hook touches only the forked child.
     unsafe {
         command.pre_exec(|| {
