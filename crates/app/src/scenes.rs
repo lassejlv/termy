@@ -64,6 +64,7 @@ pub const SCENES: &[Scene] = &[
     }),
     ("update", crate::platform_scenes::update),
     ("update-latest", crate::platform_scenes::update_latest),
+    ("update-ready", crate::platform_scenes::update_ready),
     ("themes", crate::platform_scenes::themes),
     ("debug-overlay", crate::platform_scenes::debug),
     ("link-preview", crate::platform_scenes::link_preview),

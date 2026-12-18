@@ -107,6 +107,7 @@ impl Term {
             || new.window.translucent != old.window.translucent
             || new.window.blur != old.window.blur
             || new.window.opacity != old.window.opacity;
+        crate::updates::set_mode(new.general.auto_update);
         if new.keybindings != old.keybindings
             && let Some(handle) = &self.handle
         {

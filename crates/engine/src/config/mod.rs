@@ -18,7 +18,7 @@ use crate::{CursorShape, Palette, Rgb, TerminalOptions};
 pub use keybindings::{ACTIONS, Action, Chord, ChordKey, ChordMods, Keybindings, Side};
 pub use pretty::prettify;
 pub use sections::{
-    FileOpener, GeneralConfig, LinksConfig, MouseConfig, NOT_SUPPORTED, OpenModifier,
+    AutoUpdate, FileOpener, GeneralConfig, LinksConfig, MouseConfig, NOT_SUPPORTED, OpenModifier,
     PaneFocusEffect, ScrollbarStyle, ScrollbarVisibility, TabBarPosition, TabCloseVisibility,
     TabStyle, TabTitleMode, TabTitleSource, TabWidthMode, TabsConfig, TermProgram, WindowsShell,
     WorkingDirFallback,

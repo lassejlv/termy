@@ -130,6 +130,22 @@ palette = [
 }
 
 #[test]
+fn auto_update_installs_notifies_or_stays_off() {
+    let mode = |value: &str| {
+        let (c, warnings) = load(&format!("[general]\nauto_update = {value}\n"));
+        (c.general.auto_update, warnings.len())
+    };
+    assert_eq!(Config::default().general.auto_update, AutoUpdate::Install);
+    assert_eq!(mode("true"), (AutoUpdate::Install, 0));
+    assert_eq!(mode("false"), (AutoUpdate::Off, 0));
+    assert_eq!(mode("\"notify\""), (AutoUpdate::Notify, 0));
+    assert_eq!(mode("\"Notify\""), (AutoUpdate::Notify, 0));
+    assert_eq!(mode("\"off\""), (AutoUpdate::Off, 0));
+    assert_eq!(mode("\"sometimes\""), (AutoUpdate::Install, 1));
+    assert_eq!(mode("3"), (AutoUpdate::Install, 1));
+}
+
+#[test]
 fn padding_accepts_a_table_section_and_dotted_keys() {
     let (config, warnings) = load("[window.padding]\nx = 1\ny = 2\n");
     assert!(warnings.is_empty());
@@ -766,7 +782,7 @@ sidebar_width = 300
             warn_on_quit: true,
             warn_on_quit_with_running_process: false,
             show_debug_overlay: true,
-            auto_update: false
+            auto_update: AutoUpdate::Off
         }
     );
     assert_eq!(c.font.ui_family, "Inter");

@@ -54,6 +54,11 @@ pub fn register(key: &str, handle: AppHandle<Term>) {
     windows.push((key.to_owned(), handle));
 }
 
+/// The open windows that can be reached, by key.
+pub fn windows() -> Vec<(String, AppHandle<Term>)> {
+    WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 pub fn unregister(key: &str) {
     WINDOWS
         .lock()
@@ -62,6 +67,9 @@ pub fn unregister(key: &str) {
 }
 
 fn clicked(click: Click) {
+    if click.get("update").is_some() {
+        return crate::updates::clicked(&click);
+    }
     let (Some(window), Some(pane)) = (click.get("window"), click.get("pane")) else {
         return;
     };

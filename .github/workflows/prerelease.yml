@@ -4,8 +4,10 @@ name: Prerelease
 #
 # - Pushing a tag vX.Y.Z-alpha.N, -beta.N or -rc.N on a rewrite commit builds macOS (universal and
 #   arm64, Developer ID signed, notarized and stapled) and Linux (x86_64 and aarch64: tarball, .deb,
-#   AppImage), writes checksums.txt, and creates a *draft* prerelease with
-#   docs/releases/X.Y.Z.md as its notes. It is never marked latest, so nothing that reads
+#   AppImage), writes checksums.txt and the updater's manifest (termy-update.json:
+#   scripts/update-manifest.sh), and creates a *draft* prerelease with docs/releases/X.Y.Z.md as
+#   its notes. The app's updater lists releases through GitHub's API, which leaves drafts out, so
+#   nothing is offered until the draft is published. It is never marked latest, so nothing that reads
 #   /releases/latest (the old app's updaters, install-linux.sh, termy.sh) sees it.
 # - A pull request that touches the release machinery, or a manual run, is a dry run: the same
 #   builds unsigned, uploaded as workflow artifacts, and nothing is published.
@@ -23,6 +25,7 @@ on:
       - scripts/package-linux.sh
       - scripts/package-macos.sh
       - scripts/setup-macos-signing.sh
+      - scripts/update-manifest.sh
       - packaging/**
       - docs/releases/**
   workflow_dispatch:
@@ -286,6 +289,13 @@ jobs:
       MACOS: ${{ needs.version.outputs.publish == 'true' && 'signed-macos' || 'unsigned-macos' }}
       VERSION: ${{ needs.version.outputs.version }}
     steps:
+      - name: Checkout the manifest script
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/update-manifest.sh
+          sparse-checkout-cone-mode: false
+
       - name: Download macOS packages
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -306,6 +316,14 @@ jobs:
           cd dist
           sha256sum -- *.dmg *.zip *.tar.gz *.deb *.AppImage > checksums.txt
           cat checksums.txt
+
+      # What the app's updater installs from: each self-updating platform's package, its size and
+      # SHA-256 (crates/app/src/updates).
+      - name: Write termy-update.json
+        run: |
+          scripts/update-manifest.sh dist "$VERSION" > "$RUNNER_TEMP/termy-update.json"
+          mv "$RUNNER_TEMP/termy-update.json" dist/termy-update.json
+          cat dist/termy-update.json
 
       - name: Upload the prerelease files
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

@@ -161,6 +161,8 @@ fn the_update_notice_offers_notes_and_download_and_goes_when_closed() {
                 version: Version::parse("9.0.0").unwrap(),
                 page: "https://github.com/lassejlv/termy/releases/tag/v9.0.0".into(),
                 download: Some("https://example.com/termy.dmg".into()),
+                manifest: None,
+                files: Vec::new(),
             }),
             since: tx.clock(),
         })
@@ -179,6 +181,21 @@ fn the_update_notice_offers_notes_and_download_and_goes_when_closed() {
         ]
     );
     assert!(rt.find("update").is_some(), "it stays until closed");
+}
+
+#[test]
+fn a_ready_update_offers_a_restart_and_stays() {
+    let mut rt = runtime("");
+    rt.update(|s, _| crate::platform_scenes::update_ready(s));
+    rt.frame(FRAME);
+    assert!(rt.find("update-restart").is_some());
+    assert!(rt.find("update-download").is_none());
+    rt.frame(60.0);
+    rt.frame(60.0 + FRAME);
+    assert!(rt.find("update").is_some(), "it doesn't lapse");
+    rt.click("update-close");
+    rt.frame(60.0 + 2.0 * FRAME);
+    assert!(rt.find("update").is_none());
 }
 
 #[test]

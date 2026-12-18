@@ -1,4 +1,5 @@
-//! Just enough JSON to read GitHub's release list: values, with strings unescaped.
+//! Just enough JSON to read GitHub's release list and the update manifest: values, with strings
+//! unescaped.
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Json {
@@ -21,6 +22,13 @@ impl Json {
     pub fn str(&self) -> Option<&str> {
         match self {
             Json::String(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn number(&self) -> Option<f64> {
+        match self {
+            Json::Number(n) => Some(*n),
             _ => None,
         }
     }
