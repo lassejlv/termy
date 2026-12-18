@@ -1,8 +1,8 @@
 # Releasing Termy
 
 Every artifact is built from a clean checkout of the release commit by one script per platform.
-There is no CI; each step below is one command, so a workflow later is a matter of running the
-same commands on the matching runner.
+Each step below is one command. Prereleases run the same commands in a GitHub workflow
+([Prereleases](#prereleases)); a stable release is still cut by hand.
 
 ## 1. Version
 
@@ -75,7 +75,7 @@ notarizes and staples the app, then builds, signs, notarizes and staples
 `Termy-X.Y.Z-macos-universal.dmg` (with an Applications link) and zips the stapled app.
 Checksums go to `Termy-X.Y.Z-macos-universal.sha256`; a single-arch build names all three
 `-macos-arm64` or `-macos-x86_64`. `CARGO=/path/to/cargo` picks the cargo it runs. On a CI runner,
-`old/scripts/setup-macos-signing.sh` imports the same certificate and API key into a temporary
+`scripts/setup-macos-signing.sh` imports the same certificate and API key into a temporary
 keychain and exports `TERMY_SIGN_IDENTITY` and `TERMY_NOTARY_KEY`.
 
 Check the result the way a user's Mac will:
@@ -99,9 +99,58 @@ install, the previous Termy's AppId so it upgrades in place). Nothing is code-si
 ## 5. Publish
 
 Upload everything in `target/package/` (plus the `.sha256` files) to the GitHub release for the
-tag. A later workflow is these jobs: Linux x86_64 and aarch64 runners → step 2; a macOS runner
-→ `old/scripts/setup-macos-signing.sh` then step 3; a Windows runner → step 4; then one job that
-creates the release from the artifacts.
+tag. For a prerelease the workflow below does this.
+
+## Prereleases
+
+A prerelease is `X.Y.Z-alpha.N`, `-beta.N` or `-rc.N`, built from `rewrite` by
+[`.github/workflows/prerelease.yml`](../.github/workflows/prerelease.yml). It must never reach
+people on the stable channel:
+
+- The GitHub release is a **draft prerelease, never latest** (`--latest=false`). GitHub's
+  `/releases/latest` skips prereleases, and that is all the old app reads: its Sparkle feed
+  (`releases/latest/download/appcast-<arch>.xml`), its Windows updater, `install-linux.sh`, and the
+  download page and version on termy.sh. The prerelease ships no `appcast-*.xml`.
+- AUR and winget are published only by `main`'s `finalize-stable-release.yml`, on a stable
+  release published from a commit that has that workflow. Tags on `rewrite` don't run `main`'s
+  workflows. Homebrew has no tap or cask for Termy.
+- This app's own check (`crates/app/src/updates`) offers a prerelease build newer prereleases
+  and releases, and a release build only releases. Neither is ever offered a lower version, so
+  1.5.0-alpha.1 is never sent back to 1.0.0-rc.13. Pick a version above the old app's latest.
+- termy.sh's Releases list shows every `v*` release, labelled "Pre-release".
+
+Steps:
+
+1. Bump `[workspace.package] version` in `Cargo.toml` (and `Cargo.lock` with `cargo update -w`).
+   Write the notes to `docs/releases/X.Y.Z-alpha.N.md` (the full version): what's new and the known gaps.
+2. Run `just release-check`. Merge to `rewrite`; a pull request that touches the workflow, the
+   packaging scripts, `packaging/` or `docs/releases/` runs a dry run (below).
+3. Tag the merged commit and push the tag:
+
+   ```sh
+   git fetch origin rewrite && git checkout origin/rewrite
+   git tag -a vX.Y.Z-alpha.N -m "Termy X.Y.Z-alpha.N"
+   git push origin vX.Y.Z-alpha.N
+   ```
+
+   The workflow checks that the tag matches the version, that the commit is on `rewrite` and that
+   the notes exist. It builds the macOS app (universal and arm64), signs it with Developer ID,
+   notarizes and staples the app and DMGs, and builds the Linux tarball, .deb and AppImage on
+   x86_64 and aarch64 (Ubuntu 22.04, glibc 2.35). It writes `checksums.txt` and creates the
+   draft prerelease with the notes. It fails rather than edit a release that already exists.
+4. Check the draft's files on a Mac and on Linux. Then publish it from the release page with
+   **Set as a pre-release** still ticked and **Set as the latest release** unticked.
+
+A pull request run, or a manual run from the Actions tab (only once the workflow is on the
+default branch), is a **dry run**. It runs the same builds unsigned: macOS packages ad-hoc
+signed with `--no-sign`, because signing secrets are only released to `main` and `v*` tags. It
+uploads the files and `checksums.txt` as the `termy-X.Y.Z-dry-run-unsigned` artifact of the run,
+and publishes nothing.
+
+Signing uses the secrets `main`'s release workflow already has, in the `macos-signing`
+environment (deployments from `main`, `v*` and `next-v*` tags): `APPLE_CERTIFICATE_P12_BASE64`,
+`APPLE_CERTIFICATE_PASSWORD`, `APPLE_NOTARY_KEY_P8_BASE64`, `APPLE_NOTARY_KEY_ID`,
+`APPLE_NOTARY_ISSUER_ID`, and the `APPLE_TEAM_ID` variable.
 
 ## Terminfo
 

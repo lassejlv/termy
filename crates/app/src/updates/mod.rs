@@ -488,6 +488,26 @@ mod tests {
     }
 
     #[test]
+    fn the_rewrite_is_never_offered_the_old_app() {
+        let list = r#"[
+          {"tag_name": "next-v0.6.4", "prerelease": true, "draft": false,
+           "html_url": "https://github.com/lassejlv/termy/releases/tag/next-v0.6.4", "assets": []},
+          {"tag_name": "v1.0.0-rc.13", "prerelease": false, "draft": false,
+           "html_url": "https://github.com/lassejlv/termy/releases/tag/v1.0.0-rc.13", "assets": []},
+          {"tag_name": "v1.0.0-rc.12", "prerelease": true, "draft": false,
+           "html_url": "https://github.com/lassejlv/termy/releases/tag/v1.0.0-rc.12", "assets": []}
+        ]"#;
+        let releases = parse_releases(list, "macos", "aarch64").unwrap();
+        assert_eq!(
+            releases.iter().map(|r| r.tag.as_str()).collect::<Vec<_>>(),
+            ["v1.0.0-rc.13", "v1.0.0-rc.12"],
+            "Termy Next's tags aren't Termy's"
+        );
+        assert_eq!(newest(&releases, &v(VERSION)), None);
+        assert_eq!(newest(&releases, &v("1.5.0-alpha.1")), None);
+    }
+
+    #[test]
     fn the_check_runs_at_most_daily_and_remembers_a_dismissal() {
         let memory = Memory {
             checked: 1_000_000,
