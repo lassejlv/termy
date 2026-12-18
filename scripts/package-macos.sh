@@ -151,6 +151,7 @@ notarize_file() {
     [ -n "$id" ] && xcrun notarytool log "$id" "${notary_args[@]}" >&2 || true
     die "notarization of $(basename "$file") returned '${status:-no status}'"
   fi
+  log "Notarization $id of $(basename "$file"): $status"
 }
 
 if [ "$notarize" -eq 1 ]; then

@@ -178,6 +178,55 @@ jobs:
           scripts/package-macos.sh --no-build --arch universal
           scripts/package-macos.sh --no-build --arch arm64
 
+      # Fails unless every DMG and every app (in each DMG and each ZIP) is signed by Termy's
+      # Developer ID team with the hardened runtime, notarized and stapled, and prints the proof.
+      - name: Verify the signed packages
+        env:
+          TEAM: V62Z6SMR4K
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          check_signature() {
+            codesign --verify --deep --strict --verbose=2 "$1"
+            codesign -dv --verbose=2 "$1" > "$RUNNER_TEMP/sig.txt" 2>&1
+            grep -E '^(Identifier|Authority|TeamIdentifier|Timestamp|CodeDirectory)' "$RUNNER_TEMP/sig.txt"
+            grep -qx "TeamIdentifier=$TEAM" "$RUNNER_TEMP/sig.txt" || fail "$1 isn't signed by team $TEAM"
+            grep -q "^Authority=Developer ID Application: .*($TEAM)$" "$RUNNER_TEMP/sig.txt" \
+              || fail "$1 isn't signed with a Developer ID Application certificate"
+            grep -q '^Timestamp=' "$RUNNER_TEMP/sig.txt" || fail "$1 has no secure timestamp"
+          }
+          check_notarized() {
+            local file="$1"
+            shift
+            xcrun stapler validate "$file"
+            spctl -a -vv "$@" "$file" > "$RUNNER_TEMP/spctl.txt" 2>&1 \
+              || { cat "$RUNNER_TEMP/spctl.txt"; fail "Gatekeeper rejects $file"; }
+            cat "$RUNNER_TEMP/spctl.txt"
+            grep -q 'source=Notarized Developer ID' "$RUNNER_TEMP/spctl.txt" || fail "$file isn't notarized"
+          }
+          check_app() {
+            check_signature "$1"
+            grep -q 'flags=.*runtime' "$RUNNER_TEMP/sig.txt" || fail "$1 lacks the hardened runtime"
+            check_notarized "$1" -t execute
+          }
+          set -- target/package/*.dmg target/package/*.zip
+          [[ $# -eq 4 ]] || fail "expected 2 DMGs and 2 ZIPs, found: $*"
+          for dmg in target/package/*.dmg; do
+            echo "=== $dmg"
+            check_signature "$dmg"
+            check_notarized "$dmg" -t open --context context:primary-signature
+            mnt="$(mktemp -d)"
+            hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg" >/dev/null
+            echo "=== $dmg: Termy.app"
+            check_app "$mnt/Termy.app"
+            hdiutil detach "$mnt" >/dev/null
+          done
+          for zip in target/package/*.zip; do
+            echo "=== $zip: Termy.app"
+            dir="$(mktemp -d)"
+            ditto -x -k "$zip" "$dir"
+            check_app "$dir/Termy.app"
+          done
+
       - name: Remove signing credentials
         if: always()
         run: |
