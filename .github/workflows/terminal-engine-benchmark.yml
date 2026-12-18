@@ -9,7 +9,7 @@ on:
       - "scripts/benchmark-terminal-facades.py"
       - ".github/workflows/terminal-engine-benchmark.yml"
   push:
-    branches: [main]
+    branches: [legacy]
     paths:
       - "Cargo.lock"
       - "Cargo.toml"

@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   verify:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/legacy'
     runs-on: macos-26
     timeout-minutes: 10
     environment: macos-signing

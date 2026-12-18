@@ -64,8 +64,9 @@ Use `scripts/build-dmg-signed.sh` when a Developer ID signing identity is requir
 
 The release workflow requires the Developer ID certificate and App Store Connect team API key described in [macOS release signing](macos-release-signing.md). Both macOS architectures must be signed and notarized before the release workflow attaches artifacts. Stable release finalization waits for those signed DMGs.
 
-AUR publishing is dispatched from `main`. Configure the protected
-`aur-publish` GitHub environment for that branch with a release maintainer
+AUR publishing runs from `finalize-stable-release.yml` on the release tag (this code lives on
+the `legacy` branch; `main` is the rewrite). Configure the protected
+`aur-publish` GitHub environment for `v*` tags with a release maintainer
 review, and move `AUR_USERNAME`, `AUR_EMAIL`, and `AUR_SSH_PRIVATE_KEY`
 there before enabling the new workflow. Remove the repository-wide copies at
 cutover so other refs cannot request the credentials.
