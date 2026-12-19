@@ -20,6 +20,7 @@ use crate::{cli, desktop, tabs, wire};
 
 pub enum Signal {
     Output(PaneId),
+    Workspace,
     Sessions(usize),
     IdleChanged,
     Shutdown(Stream, bool),
@@ -80,9 +81,14 @@ pub fn serve(mode: Mode) -> io::Result<()> {
     let (listener, guard) = Listener::bind()?;
     local::report_bound()?;
     let _ = logs::record(Event::Started(mode));
+    let config = Config::load().0;
+    let mut workspace = crate::recovery::Writer::default();
+    if !config.general.restore_workspace {
+        workspace.update(None);
+    }
     let (signals, receive) = mpsc::channel();
     let server = Arc::new(Server {
-        world: Mutex::new(World::new(signals.clone(), mode, Config::load().0)),
+        world: Mutex::new(World::new(signals.clone(), mode, config)),
         changed: Condvar::new(),
         signals,
         stopping: AtomicBool::new(false),
@@ -107,6 +113,10 @@ pub fn serve(mode: Mode) -> io::Result<()> {
         };
         match signal {
             Signal::Output(id) => server.output(id),
+            Signal::Workspace => {
+                let snapshot = server.world().workspace_snapshot();
+                workspace.update(snapshot);
+            }
             Signal::Sessions(count) => {
                 let _ = logs::record(Event::Sessions(count));
             }
@@ -132,11 +142,22 @@ pub fn serve(mode: Mode) -> io::Result<()> {
     if error.is_some() || local::wake_listener(&guard).is_ok() {
         let _ = listener.join();
     }
+    let enabled = Config::load().0.general.restore_workspace;
     {
         let mut world = server.world();
+        let save = enabled && world.has_desktop();
+        let snapshot = if save {
+            world.workspace_snapshot()
+        } else {
+            None
+        };
         world.sessions.clear();
         world.panes.clear();
         server.changed.notify_all();
+        drop(world);
+        if save || !enabled {
+            workspace.update(snapshot);
+        }
     }
     #[cfg(unix)]
     if !termy_engine::pty::wait_for_reapers(std::time::Duration::from_secs(5)) {
@@ -272,12 +293,12 @@ impl Server {
         let viewer = world
             .session_index(pane.session)
             .and_then(|i| world.sessions[i].viewer_of(pane.tab));
-        pane.process.with_terminal(|t| {
-            if viewer.is_none() {
-                pane.unattended(t);
-            }
+        let cwd_changed = pane.process.with_terminal(|t| {
+            let changed = viewer.is_none() && pane.unattended(t);
             t.clear_damage();
+            changed
         });
+        let session = pane.session;
         let exited = !pane.process.is_alive();
         if exited && !pane.keep && pane.readers == 0 {
             if let Ok(at) = world.find(None, Some(id)) {
@@ -289,6 +310,9 @@ impl Server {
             }
             if exited {
                 world.finish_job(id);
+            }
+            if cwd_changed {
+                world.workspace_changed(session);
             }
         }
         self.changed.notify_all();

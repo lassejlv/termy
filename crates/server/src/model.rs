@@ -13,9 +13,10 @@ use crate::layout::{self, Axis, Node, PaneId};
 use crate::local::Mode;
 use crate::output::{Failure, Result};
 use crate::pane::Pane;
+use crate::recovery::Recovery;
 
 const MAX_PANES: usize = 256;
-const MAX_PER_TAB: usize = 64;
+pub(crate) const MAX_PER_TAB: usize = 64;
 const IDLE_GRACE: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug)]
@@ -132,9 +133,10 @@ pub struct World {
     pub panes: BTreeMap<PaneId, Pane>,
     pub active: u32,
     pub config: Config,
-    appearance: Option<(bool, ColorScheme)>,
+    pub recovery: Recovery,
+    pub appearance: Option<(bool, ColorScheme)>,
     next: u32,
-    wake: Sender<Signal>,
+    pub wake: Sender<Signal>,
     pub mode: Mode,
     pub clients: usize,
     pub idle_deadline: Option<Instant>,
@@ -150,6 +152,7 @@ impl World {
             next: 1,
             wake,
             config,
+            recovery: Recovery::default(),
             appearance: None,
             mode,
             clients: 0,
@@ -275,6 +278,11 @@ impl World {
                 self.fit_history(i);
             }
         }
+        if old.general.restore_workspace != self.config.general.restore_workspace
+            && (!self.config.general.restore_workspace || self.has_desktop())
+        {
+            self.queue_workspace();
+        }
     }
 
     fn fit_history(&mut self, index: usize) {
@@ -346,6 +354,31 @@ impl World {
                 })
             }
         }
+    }
+
+    pub fn add_session(
+        &mut self,
+        id: u32,
+        name: Option<String>,
+        tabs: Vec<Tab>,
+        active: usize,
+        grid: (u16, u16),
+    ) -> Place {
+        let left = self.tick();
+        self.sessions.push(Session {
+            id,
+            name: name.unwrap_or_else(|| format!("session-{id}")),
+            tabs,
+            active,
+            viewers: Vec::new(),
+            grid,
+            opening: Vec::new(),
+            typing: Vec::new(),
+            focusing: None,
+            left,
+        });
+        let _ = self.wake.send(Signal::Sessions(self.sessions.len()));
+        self.current(self.sessions.len() - 1)
     }
 
     pub fn create(&mut self, kind: Kind, base: Option<Place>, mut open: Open) -> Result<Place> {
@@ -421,23 +454,7 @@ impl World {
             focus: id,
         };
         let place = match kind {
-            Kind::Session => {
-                let left = self.tick();
-                self.sessions.push(Session {
-                    id: session,
-                    name: open.name.unwrap_or_else(|| format!("session-{session}")),
-                    tabs: vec![new_tab],
-                    active: 0,
-                    viewers: Vec::new(),
-                    grid: size,
-                    opening: Vec::new(),
-                    typing: Vec::new(),
-                    focusing: None,
-                    left,
-                });
-                let _ = self.wake.send(Signal::Sessions(self.sessions.len()));
-                self.current(self.sessions.len() - 1)
-            }
+            Kind::Session => self.add_session(session, open.name, vec![new_tab], 0, size),
             Kind::Tab => {
                 let at = base.expect("tab creation checked the session");
                 new_tab.name = open.name;
@@ -475,6 +492,7 @@ impl World {
         };
         if !open.select && kind != Kind::Session {
             self.fit_history(place.session);
+            self.workspace_changed(session);
         }
         Ok(place)
     }
@@ -558,6 +576,7 @@ impl World {
         }
         session.changed();
         self.fit_history(to.session);
+        self.desktop_selected(to.session);
     }
 
     /// Asks a window of session `via`, the focused one first, to open a native tab window for
@@ -617,6 +636,7 @@ impl World {
                 self.sessions[index].left = self.tick();
             }
             self.unwatch(index, viewer.focused, viewer.tab);
+            self.workspace_changed(self.sessions[index].id);
         }
     }
 
@@ -668,6 +688,7 @@ impl World {
             }
         }
         s.changed();
+        self.workspace_changed(self.sessions[at.session].id);
     }
 
     pub fn close(&mut self, kind: Kind, at: Place) {
@@ -692,6 +713,7 @@ impl World {
             }
             session.changed();
             self.fit_history(at.session);
+            self.workspace_changed(self.sessions[at.session].id);
         } else {
             let removed = self.sessions.remove(at.session);
             let _ = self.wake.send(Signal::Sessions(self.sessions.len()));
@@ -718,6 +740,7 @@ impl World {
                     .map_or(0, |s| s.id);
             }
             self.arm_if_idle(Instant::now());
+            self.desktop_closed(removed.id);
         }
     }
 }

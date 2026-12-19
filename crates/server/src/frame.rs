@@ -166,6 +166,7 @@ impl Frame {
             wire::number(header, 0);
         }
         let shown = &session.tabs[shown];
+        let mut cwd_changed = false;
         for (&id, pane) in &world.panes {
             if pane.session != session.id
                 || !shown.iter().any(|t| t.id == pane.tab)
@@ -178,7 +179,7 @@ impl Frame {
             }
             let buffers = &mut self.buffers[self.count];
             let full = pane.process.with_terminal(|t| {
-                effects::take(t, &mut buffers.events);
+                cwd_changed |= effects::take(t, &mut buffers.events);
                 pane.changes
                     .lock()
                     .expect("change buffer")
@@ -192,6 +193,9 @@ impl Frame {
                 wire::text(header, cwd.as_deref().unwrap_or_default());
             }
             self.count += 1;
+        }
+        if cwd_changed {
+            world.workspace_changed(id);
         }
         true
     }

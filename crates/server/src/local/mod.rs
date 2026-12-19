@@ -1,6 +1,7 @@
 //! The server is the installed executable in a non-windowed mode. Never start a
 //! replacement for a listener that responded with a different protocol or a timeout.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read, Write};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -21,6 +22,17 @@ mod windows;
 use windows as platform;
 
 pub use platform::{Listener, Stream};
+#[cfg(windows)]
+pub use windows::{create_private, verify_file};
+
+pub fn state_name(stem: &str, extension: &str) -> String {
+    let Some(runtime) = std::env::var_os("TERMY_RUNTIME_DIR") else {
+        return format!("{stem}.{extension}");
+    };
+    let mut hash = DefaultHasher::new();
+    runtime.hash(&mut hash);
+    format!("{stem}-{:016x}.{extension}", hash.finish())
+}
 
 pub const SERVER_ARG: &str = "--termy-server";
 pub const PERSISTENT_ARG: &str = "--persistent";

@@ -107,10 +107,13 @@ impl Pane {
         })
     }
 
-    pub fn unattended(&self, terminal: &mut Terminal) {
-        terminal.drain_events().for_each(drop);
+    pub fn unattended(&self, terminal: &mut Terminal) -> bool {
+        let changed = terminal
+            .drain_events()
+            .any(|e| matches!(e, termy_engine::Event::Cwd(_)));
         terminal.answer_clipboard_read(None);
         terminal.resize(self.grid.0, self.grid.1);
+        changed
     }
 
     pub fn history_limit(&mut self, lines: usize) {
