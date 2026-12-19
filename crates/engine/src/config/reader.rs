@@ -338,6 +338,7 @@ impl Reader {
             "warn_on_quit" => &mut general.warn_on_quit,
             "warn_on_quit_with_running_process" => &mut general.warn_on_quit_with_running_process,
             "show_debug_overlay" => &mut general.show_debug_overlay,
+            "restore_workspace" => &mut general.restore_workspace,
             "auto_update" => {
                 let mode = match v.value {
                     Value::Boolean(true) => Ok(AutoUpdate::Install),

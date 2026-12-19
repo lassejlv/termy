@@ -40,6 +40,8 @@ pub struct GeneralConfig {
     pub show_debug_overlay: bool,
     /// Look for newer releases, and download and install them or only tell.
     pub auto_update: AutoUpdate,
+    /// Recover the last desktop layout with fresh shells after a host restart.
+    pub restore_workspace: bool,
 }
 
 impl Default for GeneralConfig {
@@ -49,6 +51,7 @@ impl Default for GeneralConfig {
             warn_on_quit_with_running_process: true,
             show_debug_overlay: false,
             auto_update: AutoUpdate::Install,
+            restore_workspace: false,
         }
     }
 }
