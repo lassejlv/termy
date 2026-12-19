@@ -23,6 +23,7 @@ mod feed;
 mod fetch;
 mod install;
 mod json;
+mod restart;
 mod sha256;
 mod version;
 
@@ -38,6 +39,7 @@ use crate::platform::{Dirs, VERSION, unix_now, write_atomic};
 pub use feed::Release;
 use feed::{Manifest, Package};
 use install::Install;
+pub use restart::resume;
 pub use version::Version;
 
 /// How often a running Termy checks.
@@ -69,7 +71,7 @@ pub enum Phase {
     #[default]
     Idle,
     Downloading(Release),
-    Ready(Release),
+    Ready(Release, Install),
 }
 
 static PHASE: Mutex<Phase> = Mutex::new(Phase::Idle);
@@ -151,11 +153,11 @@ fn check(asked: bool, progress: &dyn Fn(Found)) -> Found {
     static BUSY: Mutex<()> = Mutex::new(());
     let _busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
     let ready = match phase() {
-        Phase::Ready(release) => Some(release),
+        Phase::Ready(release, install) => Some((release, install)),
         _ => None,
     };
     let running = Version::parse(VERSION).expect("the crate version is semver");
-    let floor = ready.as_ref().map_or(running, |r| r.version.clone());
+    let floor = ready.as_ref().map_or(running, |(r, _)| r.version.clone());
     let releases = match fetch::releases()
         .and_then(|text| feed::parse_releases(&text, std::env::consts::OS, std::env::consts::ARCH))
     {
@@ -163,9 +165,11 @@ fn check(asked: bool, progress: &dyn Fn(Found)) -> Found {
         Err(err) => return Found::Failed(err),
     };
     let Some(mut release) = feed::newest(&releases, &floor).cloned() else {
-        return ready.map_or(Found::Latest, Found::Ready);
+        return ready.map_or(Found::Latest, |(r, _)| Found::Ready(r));
     };
-    let install = Install::detect();
+    let install = ready
+        .as_ref()
+        .map_or_else(Install::detect, |(_, i)| i.clone());
     if install.links_to_page() {
         release.download = None;
     }
@@ -187,11 +191,11 @@ fn check(asked: bool, progress: &dyn Fn(Found)) -> Found {
     progress(Found::Downloading(release.clone()));
     match download_and_apply(&install, &release) {
         Ok(()) => {
-            set_phase(Phase::Ready(release.clone()));
+            set_phase(Phase::Ready(release.clone(), install));
             Found::Ready(release)
         }
         Err(err) => {
-            set_phase(ready.map_or(Phase::Idle, Phase::Ready));
+            set_phase(ready.map_or(Phase::Idle, |(r, i)| Phase::Ready(r, i)));
             Found::Failed(format!("Termy {} didn't install: {err}", release.version))
         }
     }
@@ -457,20 +461,12 @@ impl Term {
 
     /// "Restart to Update": quits, detaching every session, and starts the update in place.
     pub fn restart_to_update(&mut self, tx: &mut Tx) {
-        if !matches!(phase(), Phase::Ready(_)) {
+        let Phase::Ready(_, install) = phase() else {
             return;
-        }
+        };
         tx.instant();
-        match Install::detect().relaunch() {
-            None => tx.relaunch(),
-            Some(Ok(())) => tx.quit(),
-            Some(Err(err)) => {
-                self.extras.update = Some(Notice {
-                    found: Found::Failed(err),
-                    since: tx.clock(),
-                });
-                tx.wake_after(Duration::from_secs_f64(LAPSE));
-            }
+        if let Err(err) = restart::start(install) {
+            self.update_found(Found::Failed(err), true, tx);
         }
     }
 

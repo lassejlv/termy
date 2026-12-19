@@ -180,6 +180,16 @@ fn request(args: &[String]) -> Result<Reply> {
     control(args, source, Some(Mode::Automatic))
 }
 
+pub fn session_list_json() -> std::result::Result<String, String> {
+    let args = ["session", "list", "--json"].map(String::from);
+    let reply = control(&args, None, None).map_err(|e| e.message)?;
+    if reply.failed {
+        Err(reply.text)
+    } else {
+        Ok(reply.text)
+    }
+}
+
 pub(crate) fn control(args: &[String], source: Option<u32>, start: Option<Mode>) -> Result<Reply> {
     let directory = std::env::current_dir().ok();
     let cwd = directory

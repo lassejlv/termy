@@ -79,7 +79,11 @@ fn main() {
     // The Wayland app_id and X11 WM_CLASS, named like assets/linux/<id>.desktop.
     rune::set_app_id("com.lassevestergaard.termy");
     let cwd = std::env::current_dir().ok();
-    let launch = match platform::launch::Launch::parse(rune::extra_args(), cwd.as_deref()) {
+    let after = std::env::var("RUNE_RELAUNCH_AFTER")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    let launch = match platform::launch::Launch::initial(rune::extra_args(), cwd.as_deref(), after)
+    {
         Ok(launch) => launch,
         Err(err) => {
             eprintln!("termy: {err}");
@@ -134,7 +138,20 @@ fn main() {
         since: 0.0,
         alert,
     });
-    let app = app::app(config, launch, notice);
+    let mut sessions = if !headless && after.is_some() {
+        updates::resume(rune::extra_args())
+    } else {
+        Vec::new()
+    }
+    .into_iter();
+    let app = app::app(config, sessions.next().unwrap_or(launch), notice);
+    if sessions.len() > 0 {
+        app.handle().update(move |s, _| {
+            for launch in sessions {
+                platform::launch::open(s.config.clone(), launch);
+            }
+        });
+    }
     if headless {
         app.run();
     } else {

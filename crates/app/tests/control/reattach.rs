@@ -1,12 +1,56 @@
 use super::tabs::isolated;
 use super::*;
 use termy_engine::config::Side;
+use termy_server::Pin;
 use termy_server::TabAction;
 
 fn detached(rt: &Runtime) -> usize {
     rt.ok(&["ls", "--json"])
         .matches("\"attached\":false")
         .count()
+}
+
+#[test]
+fn an_update_can_reopen_each_native_group_by_its_selected_live_tab() {
+    isolated(|rt| {
+        let pinned = |pin| {
+            Display::open(Launch {
+                pin: Some(pin),
+                ..Launch::default()
+            })
+        };
+        let mut first = pinned(Pin::Selected);
+        let a = first.until(|v| v.native).tabs[0].id;
+        let mut second = pinned(Pin::After(a));
+        let b = second.until(|v| v.native).tabs[0].id;
+        rt.ok(&["split", "right"]);
+        let layout = second.until(|v| v.panes.len() == 2).tabs[0].root.clone();
+        let mut other = pinned(Pin::Selected);
+        let c = other.until(|v| v.native).tabs[0].id;
+        let before = rt.ok(&["ls"]);
+        let sessions = termy_server::session_list_json().unwrap();
+        assert_eq!(sessions.matches("\"attached\":true").count(), 2);
+        assert!(sessions.contains(&format!("\"tab\":\"t{b}\"")));
+        assert!(sessions.contains(&format!("\"tab\":\"t{c}\"")));
+        drop((first, second, other));
+        rt.until(&["ls", "--json"], |_| detached(rt) == 2);
+
+        let mut back = pinned(Pin::Tab(b));
+        let view = back.until(|v| v.native);
+        assert_eq!(view.tabs[0].root, layout);
+        assert_eq!(view.windows, [(view.session, a)]);
+        let mut background = pinned(Pin::Tab(a));
+        background.client.set_focused(false);
+        background.until(|v| v.native && v.windows.is_empty());
+        let mut separate = pinned(Pin::Tab(c));
+        separate.until(|v| v.native && v.windows.is_empty());
+        assert_eq!(detached(rt), 0);
+        assert_eq!(
+            rt.ok(&["ls"]),
+            before,
+            "same sessions, tabs, panes and shell PIDs"
+        );
+    });
 }
 
 #[test]
