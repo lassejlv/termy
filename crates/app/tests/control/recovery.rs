@@ -1,5 +1,6 @@
 use super::tabs::isolated;
 use super::*;
+use termy_server::Pin;
 use termy_server::TabAction;
 use termy_server::layout::{Axis, Node};
 
@@ -86,6 +87,70 @@ fn state(rt: &Runtime) -> Option<PathBuf> {
         .flatten()
         .map(|entry| entry.path())
         .find(|path| path.extension().is_some_and(|s| s == "bin"))
+}
+
+#[test]
+fn native_recovery_pins_the_selected_tab_and_opens_the_others_inactive() {
+    let pinned = |pin| {
+        Display::open(Launch {
+            pin: Some(pin),
+            ..Launch::default()
+        })
+    };
+    isolated(|rt| {
+        rt.config(ENABLED);
+        let mut first = pinned(Pin::Selected);
+        let a = first.until(|v| v.native).tabs[0].id;
+        let mut middle = pinned(Pin::After(a));
+        let b = middle.until(|v| v.native).tabs[0].id;
+        let right = rt.ok(&["split", "right"]);
+        rt.ok(&["split", "below"]);
+        rt.ok(&["focus", &right]);
+        let mut last = pinned(Pin::After(b));
+        last.until(|v| v.native);
+        last.client.set_focused(false);
+        middle.client.set_focused(true);
+        rt.until(&["whoami"], |s| s.ends_with(&format!(" t{b} {right}")));
+        rt.ok(&["shutdown"]);
+        drop((first, middle, last));
+
+        assert_eq!(rt.ok(&["ls"]), "");
+        let mut primary = pinned(Pin::Selected);
+        let view = primary.until(|v| v.native);
+        assert_eq!(view.tabs.len(), 1);
+        let selected = &view.tabs[0];
+        assert_eq!(selected.panes().len(), 3);
+        assert_eq!(selected.focus, selected.panes()[1]);
+        let order: Vec<_> = rt
+            .ok(&["tab", "list"])
+            .lines()
+            .map(|line| {
+                line.split_whitespace().next().unwrap()[1..]
+                    .parse::<u32>()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(order.len(), 3);
+        assert_eq!(order[1], selected.id);
+        assert_eq!(
+            view.windows,
+            [(view.session, order[0]), (view.session, order[2])]
+        );
+        let mut background = Vec::new();
+        for &(_, id) in &view.windows {
+            let mut window = pinned(Pin::Tab(id));
+            window.client.set_focused(false);
+            let tab = window.until(|v| v.native);
+            assert_eq!(tab.tabs[0].id, id);
+            assert!(!tab.raise && !tab.focus && tab.windows.is_empty());
+            background.push(window);
+        }
+        assert_eq!(
+            rt.ok(&["whoami"]),
+            format!("s{} t{} p{}", view.session, selected.id, selected.focus)
+        );
+        assert_eq!(pids(rt).len(), 5);
+    });
 }
 
 fn two_tabs(rt: &Runtime) -> Display {
