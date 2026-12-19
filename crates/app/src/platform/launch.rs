@@ -36,6 +36,17 @@ pub struct Launch {
 }
 
 impl Launch {
+    pub fn initial(
+        args: &[String],
+        cwd: Option<&Path>,
+        after: Option<u32>,
+    ) -> Result<Launch, String> {
+        if after.is_some_and(|pid| pid != 0 && pid != std::process::id()) {
+            return Ok(Launch::default());
+        }
+        Self::parse(args, cwd)
+    }
+
     /// Reads `args` (without the program name), relative folders against `cwd`. A file names
     /// its folder.
     pub fn parse(args: &[String], cwd: Option<&Path>) -> Result<Launch, String> {
@@ -230,7 +241,7 @@ pub fn reopen(config: Config, caller: Option<PathBuf>) {
     open(config, launch);
 }
 
-fn open(config: Config, launch: termy_server::Launch) {
+pub fn open(config: Config, launch: termy_server::Launch) {
     static NEXT: AtomicU32 = AtomicU32::new(2);
     let key = format!("termy-{}", NEXT.fetch_add(1, Ordering::Relaxed));
     let app = window(app::app(config, launch, None), &key);
@@ -326,7 +337,10 @@ fn hooks(app: rune::App<Term>) -> rune::App<Term> {
                 keep_menus(&s.config.keybindings);
             }
         })
-        .on_quit(|_: &mut Term, _: &mut Tx| super::placement::flush())
+        .on_quit(|s: &mut Term, _: &mut Tx| {
+            s.client.take();
+            super::placement::flush();
+        })
         .on_open_args(|s: &mut Term, launch: LaunchArgs, tx: &mut Tx| {
             let args: Vec<String> = launch
                 .args()
@@ -526,6 +540,21 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_rune_relaunch_does_not_replay_the_original_launch_request() {
+        for request in [vec!["--new-tab"], vec!["-e", "make"], vec!["--cwd", "/tmp"]] {
+            let args = args(&request);
+            assert_ne!(
+                Launch::initial(&args, None, None).unwrap(),
+                Launch::default()
+            );
+            assert_eq!(
+                Launch::initial(&args, None, Some(42)).unwrap(),
+                Launch::default()
+            );
+        }
     }
 
     #[test]

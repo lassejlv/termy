@@ -21,6 +21,11 @@ impl Term {
             Action::Quit => self.quit(tx),
             Action::MinimizeWindow => tx.minimize(),
             Action::ToggleFullScreen => tx.toggle_full_screen(),
+            Action::RestartApp
+                if matches!(crate::updates::phase(), crate::updates::Phase::Ready(..)) =>
+            {
+                self.restart_to_update(tx)
+            }
             Action::RestartApp => tx.relaunch(),
             Action::SwitchTheme => self.switch_theme(),
             Action::PrettifyConfig => self.prettify_config(tx),

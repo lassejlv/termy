@@ -127,33 +127,6 @@ impl Install {
             }
         }
     }
-
-    /// Starts the installed (new) Termy once this process exits, for an install Rune's
-    /// relaunch would get wrong: an AppImage, whose executable is in a mount that goes away
-    /// with this process. `None`: `Tx::relaunch` does it. The new process waits for this one
-    /// to exit before it claims the single instance, as Rune's relaunch has it
-    /// (`RUNE_RELAUNCH_AFTER`).
-    pub fn relaunch(&self) -> Option<Result<(), String>> {
-        let Install::AppImage(image) = self else {
-            return None;
-        };
-        let mut cmd = Command::new(image);
-        for var in ["APPDIR", "APPIMAGE", "ARGV0", "OWD"] {
-            cmd.env_remove(var);
-        }
-        cmd.env("RUNE_RELAUNCH_AFTER", std::process::id().to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if let Some(home) = std::env::var_os("HOME") {
-            cmd.current_dir(home);
-        }
-        Some(
-            cmd.spawn()
-                .map(drop)
-                .map_err(|err| format!("couldn't start {}: {err}", image.display())),
-        )
-    }
 }
 
 /// Runs `program` with `args`; its error output when it fails.

@@ -17,7 +17,7 @@ mod recovery;
 mod tabs;
 mod wire;
 
-pub use cli::dispatch;
+pub use cli::{dispatch, session_list_json};
 pub use desktop::{Client, DisplayEvent, Launch, Pin, RemotePane, View};
 pub use model::Tab;
 pub use tabs::TabAction;

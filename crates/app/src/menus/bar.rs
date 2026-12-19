@@ -46,7 +46,7 @@ fn update_item(item: impl Fn(&str, Action) -> MenuItem<Term>) -> MenuItem<Term> 
         Phase::Downloading(_) => {
             item("Downloading Update…", Action::CheckForUpdates).enabled(false)
         }
-        Phase::Ready(_) => {
+        Phase::Ready(..) => {
             MenuItem::with_action("Restart to Update", |s: &mut Term, tx: &mut Tx| {
                 s.restart_to_update(tx)
             })
