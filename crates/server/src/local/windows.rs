@@ -4,10 +4,13 @@
 
 mod sys;
 
+use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::os::windows::process::CommandExt;
+use std::path::Path;
 use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
@@ -80,15 +83,15 @@ fn user() -> io::Result<String> {
     }
 }
 
-fn verify_owner(handle: RawHandle, expected: &str) -> io::Result<()> {
+fn verify_owner(handle: RawHandle, kind: u32, expected: &str) -> io::Result<()> {
     let mut owner = null_mut();
     let mut descriptor = null_mut();
-    // SAFETY: a live pipe with READ_CONTROL and valid outputs for its owner and
+    // SAFETY: a live handle with READ_CONTROL and valid outputs for its owner and
     // descriptor. Other fields are not requested. owner is borrowed from descriptor.
     let code = unsafe {
         sys::GetSecurityInfo(
             handle,
-            sys::SE_KERNEL_OBJECT,
+            kind,
             sys::OWNER_SECURITY_INFORMATION,
             &mut owner,
             null_mut(),
@@ -104,7 +107,7 @@ fn verify_owner(handle: RawHandle, expected: &str) -> io::Result<()> {
     if owner.is_null() || sid_string(owner)? != expected {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "wrong Termy pipe owner",
+            "wrong Termy object owner",
         ));
     }
     Ok(())
@@ -139,7 +142,7 @@ pub fn connect() -> io::Result<Stream> {
         });
         match result {
             Ok(handle) => {
-                verify_owner(handle.as_raw_handle(), &sid)?;
+                verify_owner(handle.as_raw_handle(), sys::SE_KERNEL_OBJECT, &sid)?;
                 return Stream::new(handle);
             }
             Err(e) if e.raw_os_error() == Some(sys::ERROR_PIPE_BUSY) && Instant::now() < end => {
@@ -267,10 +270,13 @@ pub struct Listener {
     next: Stream,
 }
 
-fn instance(name: &[u16], sddl: &[u16], first: u32) -> io::Result<Stream> {
+fn with_security<T>(
+    sddl: &[u16],
+    create: impl FnOnce(&sys::SecurityAttributes) -> io::Result<T>,
+) -> io::Result<T> {
     let mut descriptor = null_mut();
     // SAFETY: sddl is a NUL-terminated SDDL revision 1 descriptor. The allocation
-    // outlives CreateNamedPipeW, which copies it into the pipe object's security.
+    // outlives the call creating the object.
     unsafe {
         if sys::ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl.as_ptr(),
@@ -287,18 +293,51 @@ fn instance(name: &[u16], sddl: &[u16], first: u32) -> io::Result<Stream> {
             descriptor,
             inherit: 0,
         };
-        let file = owned(sys::CreateNamedPipeW(
-            name.as_ptr(),
-            sys::PIPE_ACCESS_DUPLEX | sys::OVERLAPPED | first,
-            sys::PIPE_REJECT_REMOTE_CLIENTS,
-            255,
-            65536,
-            65536,
-            0,
-            &attributes,
-        ))?;
-        Stream::new(file)
+        create(&attributes)
     }
+}
+
+pub fn verify_file(file: &File) -> io::Result<()> {
+    verify_owner(file.as_raw_handle(), sys::SE_FILE_OBJECT, &user()?)
+}
+
+pub fn create_private(path: &Path) -> io::Result<File> {
+    let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let sid = user()?;
+    with_security(&wide(&format!("O:{sid}D:P(A;;GA;;;{sid})")), |attributes| {
+        // SAFETY: a live NUL-terminated path, valid descriptor and no template handle.
+        owned(unsafe {
+            sys::CreateFileW(
+                name.as_ptr(),
+                sys::GENERIC_READ_WRITE,
+                0,
+                attributes,
+                sys::CREATE_NEW,
+                0,
+                null_mut(),
+            )
+        })
+        .map(File::from)
+    })
+}
+
+fn instance(name: &[u16], sddl: &[u16], first: u32) -> io::Result<Stream> {
+    with_security(sddl, |attributes| {
+        // SAFETY: the live name is NUL-terminated and the descriptor outlives the call.
+        let file = owned(unsafe {
+            sys::CreateNamedPipeW(
+                name.as_ptr(),
+                sys::PIPE_ACCESS_DUPLEX | sys::OVERLAPPED | first,
+                sys::PIPE_REJECT_REMOTE_CLIENTS,
+                255,
+                65536,
+                65536,
+                0,
+                attributes,
+            )
+        })?;
+        Stream::new(file)
+    })
 }
 
 impl Listener {

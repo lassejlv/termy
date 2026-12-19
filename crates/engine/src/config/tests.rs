@@ -130,6 +130,19 @@ palette = [
 }
 
 #[test]
+fn workspace_recovery_requires_an_explicit_boolean() {
+    for (value, enabled, warnings) in [("true", true, 0), ("false", false, 0), ("'true'", false, 1)]
+    {
+        let (config, notes) = load(&format!("[general]\nrestore_workspace = {value}"));
+        assert_eq!(
+            (config.general.restore_workspace, notes.len()),
+            (enabled, warnings)
+        );
+    }
+    assert!(!Config::default().general.restore_workspace);
+}
+
+#[test]
 fn auto_update_installs_notifies_or_stays_off() {
     let mode = |value: &str| {
         let (c, warnings) = load(&format!("[general]\nauto_update = {value}\n"));
@@ -782,7 +795,8 @@ sidebar_width = 300
             warn_on_quit: true,
             warn_on_quit_with_running_process: false,
             show_debug_overlay: true,
-            auto_update: AutoUpdate::Off
+            auto_update: AutoUpdate::Off,
+            restore_workspace: false,
         }
     );
     assert_eq!(c.font.ui_family, "Inter");

@@ -297,6 +297,7 @@ impl TabAction {
                 session.tabs.insert(to, tab);
                 session.active = session.tabs.iter().position(|t| t.id == active).unwrap();
                 session.changed();
+                world.workspace_changed(world.sessions[index].id);
             }
             Self::Rename(id, name) => {
                 let Some(tab) = position(id) else {

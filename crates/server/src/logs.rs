@@ -1,5 +1,4 @@
 use std::fs::OpenOptions;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,13 +23,7 @@ pub enum Event {
 }
 
 fn path(access: Access) -> io::Result<PathBuf> {
-    let base = state(access)?;
-    let Some(runtime) = std::env::var_os("TERMY_RUNTIME_DIR") else {
-        return Ok(base.join("server.log"));
-    };
-    let mut hash = DefaultHasher::new();
-    runtime.hash(&mut hash);
-    Ok(base.join(format!("server-{:016x}.log", hash.finish())))
+    Ok(state(access)?.join(crate::local::state_name("server", "log")))
 }
 
 pub fn record(event: Event) -> io::Result<()> {

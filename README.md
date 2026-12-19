@@ -27,7 +27,8 @@ tab; quit with ⌘Q to keep them.) Reopen Termy to reconnect: it reattaches the 
 last, with all its tabs and splits. On Linux and Windows Termy quits with its last window; on macOS
 it stays in the Dock, and clicking its icon or pressing ⌘N brings the session back. If you left
 several, each later launch reattaches the next one, and `termy ctl ls` lists them all. Sessions
-end when the server stops or your computer restarts.
+end when the server stops or your computer restarts. To reopen the last layout and local
+folders with fresh shells, [enable workspace recovery](docs/CONTROL.md#recover-the-last-workspace).
 
 For session, tab, and pane commands, run `cargo run -p termy -- ctl --help`
 or read the [CLI guide](docs/CONTROL.md).

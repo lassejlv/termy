@@ -13,6 +13,7 @@ mod logs;
 mod model;
 mod output;
 mod pane;
+mod recovery;
 mod tabs;
 mod wire;
 

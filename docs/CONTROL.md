@@ -44,6 +44,25 @@ The existing `termy DIR`, `termy --working-directory DIR`, `termy -e PROGRAM ARG
 
 On Linux and Windows the desktop app quits when its last window closes; the server and its sessions keep running. On macOS it stays in the Dock as Mac apps do: clicking the Dock icon, or pressing **⌘N** with no window open, reattaches the newest detached session. Use `./ctl` or `./server` for relative directories with those names.
 
+### Recover the last workspace
+
+To reopen one layout after the server stops, crashes or the machine restarts, add this to [config.toml](../ARCHITECTURE.md#config). It is **off by default**.
+
+```toml
+[general]
+restore_workspace = true
+```
+
+Open `termy` without arguments. Live sessions always take priority. On an empty server, the first plain launch can reopen the last active desktop session once: tab order, split directions and proportions, selected tab, focused pane in each tab and local folders. Each pane gets a **fresh shell** using the current configuration. This does not save or replay commands, programs, input, output, scrollback, titles, tab names or environment. A folder, `-e`, `--new-tab`, a new-window request or `ctl` never triggers recovery. A newly opened desktop session becomes the one saved.
+
+**macOS:** Termy saves the server order shown by `termy ctl tab list`. Neither dragging a native tab nor moving it with **⌘Shift+←/→** changes that order. The selected tab and its focused pane reopen first, with the other tabs opening in the background. Their positions in the native tab bar can differ from the ones you left.
+
+The server saves changes as you work. On Linux and macOS it checks each pane's own process directory, not the path reported by terminal output. Shell integration's directory reports trigger a check; without reports a `cd` may not be reflected until another layout or focus change, detach or orderly shutdown. Windows uses local drive paths from shell startup only. Missing or unknown folders fall back to your home directory. Closing the last tab of the saved session forgets it; quitting or detaching keeps it. Setting `restore_workspace = false` removes saved state when the server reads the setting (including desktop config reload or server startup).
+
+Paths are private but not encrypted. The file is `$XDG_STATE_HOME/termy/workspace.bin` (default `~/.local/state/termy/workspace.bin`, mode `0600`) or `%LOCALAPPDATA%\Termy\workspace.bin` on Windows. `TERMY_RUNTIME_DIR` overrides get separate files like the server logs. Layouts over 64 panes aren't saved. Invalid state is ignored; if saving fails or a crash interrupts a write, the last completed save may be older.
+
+### Start without a window
+
 To start a session before opening the desktop, or to run a job with no GUI:
 
 ```sh

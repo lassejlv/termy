@@ -7,12 +7,16 @@ use termy_engine::{Attention, DesktopNotification, Event, FontRequest, Occasion,
 
 use crate::wire::{self, Reader, number, text};
 
-pub fn take(terminal: &mut Terminal, out: &mut Vec<u8>) {
+pub fn take(terminal: &mut Terminal, out: &mut Vec<u8>) -> bool {
     out.clear();
+    let mut cwd_changed = false;
     for event in terminal.drain_events() {
         match event {
             Event::Title(_) => out.push(1),
-            Event::Cwd(_) => out.push(2),
+            Event::Cwd(_) => {
+                cwd_changed = true;
+                out.push(2);
+            }
             Event::Bell => out.push(3),
             Event::Badge(_) => out.push(4),
             Event::TabColor(_) => out.push(5),
@@ -75,6 +79,7 @@ pub fn take(terminal: &mut Terminal, out: &mut Vec<u8>) {
             _ => {}
         }
     }
+    cwd_changed
 }
 
 pub fn deliver(terminal: &mut Terminal, data: &[u8]) -> io::Result<()> {

@@ -184,6 +184,9 @@ fn attach(
             viewer.tab = Some(id);
             world.sessions[at.session].viewers.push(viewer);
             world.sessions[at.session].changed();
+            if world.active == world.sessions[at.session].id {
+                world.desktop_selected(at.session);
+            }
             return Ok(());
         }
         Some(Pin::After(id)) => {
@@ -205,6 +208,13 @@ fn attach(
                     } else {
                         current
                     }
+                }
+                _ if resume
+                    && !launch.new_tab
+                    && launch.input.is_none()
+                    && let Some(restored) = world.restore(open.grid) =>
+                {
+                    restored
                 }
                 _ => {
                     let shell = &world.config.shell;
@@ -381,6 +391,7 @@ fn input(
             let pinned = view.tab.is_some();
             if focused {
                 world.active = session;
+                world.desktop_selected(index);
                 if pinned {
                     let at = world.seat(index, viewer);
                     if world.sessions[index].active != at.tab {
