@@ -6,7 +6,7 @@
 #   Termy-VERSION-ARCH.AppImage       when appimagetool is available (--appimagetool or PATH)
 #
 #   scripts/package-linux.sh [--profile dist] [--no-build] [--out DIR] [--appimagetool PATH]
-#                            [--no-appimage] [--no-deb]
+#                            [--appimage-runtime PATH] [--no-appimage] [--no-deb]
 #
 # The binary comes from `cargo build --profile PROFILE -p termy` (default `dist`: fat LTO, one
 # codegen unit, stripped). Everything lands in target/package unless --out says otherwise.
@@ -21,6 +21,7 @@ profile=dist
 build=1
 out="$root/target/package"
 appimagetool="${APPIMAGETOOL:-}"
+appimage_runtime="${APPIMAGE_RUNTIME:-}"
 want_appimage=1
 want_deb=1
 while [[ $# -gt 0 ]]; do
@@ -29,6 +30,7 @@ while [[ $# -gt 0 ]]; do
     --no-build) build=0; shift ;;
     --out) [[ $# -ge 2 ]] || die "--out needs a value"; out="$2"; shift 2 ;;
     --appimagetool) [[ $# -ge 2 ]] || die "--appimagetool needs a value"; appimagetool="$2"; shift 2 ;;
+    --appimage-runtime) [[ $# -ge 2 ]] || die "--appimage-runtime needs a value"; appimage_runtime="$2"; shift 2 ;;
     --no-appimage) want_appimage=0; shift ;;
     --no-deb) want_deb=0; shift ;;
     -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
@@ -128,7 +130,8 @@ if [[ "$want_deb" -eq 1 ]]; then
   gzip -9n "$deb_root/usr/share/doc/termy/README.md"
   installed_kb="$(du -sk "$deb_root/usr" | cut -f1)"
   # Debian sorts "~" before everything, so 0.2.0~beta.1 comes before 0.2.0; "-" would start
-  # a Debian revision instead.
+  # a Debian revision instead. The file keeps the plain version: GitHub renames "~" in release
+  # asset names to ".", which would no longer match checksums.txt.
   deb_version="${version//-/\~}"
   mkdir -p "$deb_root/DEBIAN"
   # Depends: what the binary links (glibc, libgcc) plus what it always dlopens (fontconfig,
@@ -150,7 +153,7 @@ Description: fast, minimal terminal emulator
  truecolor, styled underlines, the kitty keyboard protocol, OSC 8 links,
  OSC 52 clipboard, shell integration for bash, zsh and fish, and live config.
 EOF
-  deb="$out/termy_${deb_version}_$deb_arch.deb"
+  deb="$out/termy_${version}_$deb_arch.deb"
   log "Writing $deb"
   dpkg-deb --root-owner-group -Zxz --build "$deb_root" "$deb" >/dev/null
 fi
@@ -172,8 +175,15 @@ if [[ "$want_appimage" -eq 1 ]]; then
     ln -s termy.png "$appdir/.DirIcon"
     appimage="$out/Termy-$version-$arch.AppImage"
     log "Writing $appimage"
-    # appimagetool is itself an AppImage; extract-and-run works without FUSE.
-    ARCH="$arch" APPIMAGE_EXTRACT_AND_RUN=1 "$appimagetool" --no-appstream "$appdir" "$appimage" >&2
+    # appimagetool is itself an AppImage; extract-and-run works without FUSE. Without
+    # --appimage-runtime it downloads the runtime it prepends from type2-runtime's moving
+    # "continuous" release.
+    runtime_args=()
+    if [[ -n "$appimage_runtime" ]]; then
+      [[ -f "$appimage_runtime" ]] || die "no AppImage runtime at $appimage_runtime"
+      runtime_args=(--runtime-file "$appimage_runtime")
+    fi
+    ARCH="$arch" APPIMAGE_EXTRACT_AND_RUN=1 "$appimagetool" --no-appstream "${runtime_args[@]}" "$appdir" "$appimage" >&2
   fi
 fi
 

@@ -44,6 +44,11 @@ env:
   APPIMAGETOOL_VERSION: "1.9.1"
   APPIMAGETOOL_X86_64_SHA256: ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
   APPIMAGETOOL_AARCH64_SHA256: f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158
+  # The runtime appimagetool prepends to each AppImage. Without --runtime-file it downloads one
+  # from type2-runtime's moving "continuous" release, which is unpinned and has failed builds.
+  APPIMAGE_RUNTIME_VERSION: "20251108"
+  APPIMAGE_RUNTIME_X86_64_SHA256: 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
+  APPIMAGE_RUNTIME_AARCH64_SHA256: 00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444
 
 jobs:
   version:
@@ -303,23 +308,26 @@ jobs:
         with:
           key: linux-${{ matrix.arch }}-dist
 
-      - name: Install appimagetool
+      - name: Install appimagetool and its runtime
         env:
           ARCH: ${{ matrix.arch }}
         run: |
           case "$ARCH" in
-            x86_64) sha256="$APPIMAGETOOL_X86_64_SHA256" ;;
-            aarch64) sha256="$APPIMAGETOOL_AARCH64_SHA256" ;;
+            x86_64) tool_sha256="$APPIMAGETOOL_X86_64_SHA256"; runtime_sha256="$APPIMAGE_RUNTIME_X86_64_SHA256" ;;
+            aarch64) tool_sha256="$APPIMAGETOOL_AARCH64_SHA256"; runtime_sha256="$APPIMAGE_RUNTIME_AARCH64_SHA256" ;;
           esac
           tool="$RUNNER_TEMP/appimagetool.AppImage"
-          curl -fsSL -o "$tool" \
+          runtime="$RUNNER_TEMP/appimage-runtime"
+          curl -fsSL --retry 3 -o "$tool" \
             "https://github.com/AppImage/appimagetool/releases/download/$APPIMAGETOOL_VERSION/appimagetool-$ARCH.AppImage"
-          echo "$sha256  $tool" | sha256sum -c -
+          curl -fsSL --retry 3 -o "$runtime" \
+            "https://github.com/AppImage/type2-runtime/releases/download/$APPIMAGE_RUNTIME_VERSION/runtime-$ARCH"
+          printf '%s  %s\n%s  %s\n' "$tool_sha256" "$tool" "$runtime_sha256" "$runtime" | sha256sum -c -
           chmod +x "$tool"
-          printf 'APPIMAGETOOL=%s\n' "$tool" >> "$GITHUB_ENV"
+          printf 'APPIMAGETOOL=%s\nAPPIMAGE_RUNTIME=%s\n' "$tool" "$runtime" >> "$GITHUB_ENV"
 
       - name: Build the packages
-        run: scripts/package-linux.sh --appimagetool "$APPIMAGETOOL"
+        run: scripts/package-linux.sh --appimagetool "$APPIMAGETOOL" --appimage-runtime "$APPIMAGE_RUNTIME"
 
       - name: Check the packages
         env:
@@ -328,8 +336,11 @@ jobs:
         run: |
           cd target/package
           deb_arch="$([[ "$ARCH" == x86_64 ]] && echo amd64 || echo arm64)"
-          ls -l "termy-$VERSION-linux-$ARCH.tar.gz" "termy_${VERSION//-/\~}_$deb_arch.deb" "Termy-$VERSION-$ARCH.AppImage"
-          dpkg-deb --info "termy_${VERSION//-/\~}_$deb_arch.deb"
+          deb="termy_${VERSION}_$deb_arch.deb"
+          ls -l "termy-$VERSION-linux-$ARCH.tar.gz" "$deb" "Termy-$VERSION-$ARCH.AppImage"
+          dpkg-deb --info "$deb"
+          [[ "$(dpkg-deb --field "$deb" Version)" == "${VERSION//-/\~}" ]] \
+            || { echo "::error::$deb's Version isn't ${VERSION//-/\~}"; exit 1; }
           tar -xzf "termy-$VERSION-linux-$ARCH.tar.gz" -C "$RUNNER_TEMP"
           "$RUNNER_TEMP/termy-$VERSION-linux-$ARCH/bin/termy" --version
 
@@ -381,9 +392,14 @@ jobs:
           merge-multiple: true
           digest-mismatch: error
 
+      # GitHub renames release assets with other characters (a .deb's "~" becomes "."), and
+      # checksums.txt must list the names people download.
       - name: Write checksums.txt
         run: |
           cd dist
+          for file in *; do
+            [[ "$file" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::GitHub would rename $file"; exit 1; }
+          done
           sha256sum -- *.dmg *.zip *.tar.gz *.deb *.AppImage > checksums.txt
           cat checksums.txt
 

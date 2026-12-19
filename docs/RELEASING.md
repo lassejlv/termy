@@ -31,8 +31,15 @@ AppImage. Build on the oldest distribution you support: the binary needs the gli
 built against or newer (2.35 when built on Debian 13, i.e. Ubuntu 22.04+, Debian 12+).
 
 ```sh
-scripts/package-linux.sh --appimagetool /path/to/appimagetool-x86_64.AppImage
+scripts/package-linux.sh --appimagetool /path/to/appimagetool-x86_64.AppImage \
+  --appimage-runtime /path/to/runtime-x86_64
 ```
+
+`--appimage-runtime` is the [type2 runtime](https://github.com/AppImage/type2-runtime/releases)
+the AppImage starts with; without it appimagetool downloads one from the moving `continuous`
+release. The prerelease workflow pins both by version and SHA-256. The .deb's file name keeps the
+version's `-` (GitHub renames a `~` in release asset names), while its control file says
+`X.Y.Z~alpha.N` so Debian sorts prereleases before the release.
 
 Output in `target/package/`:
 
