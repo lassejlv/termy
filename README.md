@@ -34,3 +34,8 @@ For session, tab, and pane commands, run `cargo run -p termy -- ctl --help`
 or read the [CLI guide](docs/CONTROL.md).
 
 See [Configuration](ARCHITECTURE.md#config) for the settings file location and examples.
+
+## License
+
+Termy is source-available under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE).
+Third-party components retain their own licenses.

@@ -124,7 +124,7 @@ if [[ "$want_deb" -eq 1 ]]; then
     echo
     echo "Files: *"
     echo "Copyright: Lasse Vestergaard"
-    echo "License: MIT"
+    echo "License: MITNC-1.0"
     sed 's/^$/./; s/^/ /' "$root/LICENSE"
   } > "$deb_root/usr/share/doc/termy/copyright"
   gzip -9n "$deb_root/usr/share/doc/termy/README.md"
