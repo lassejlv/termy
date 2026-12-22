@@ -1,9 +1,9 @@
 //! Automatic shell integration: bash, zsh and fish learn to send OSC 133 prompt/command marks
 //! (with exit status), OSC 7 working directories and titles, without editing any dotfile.
 //!
-//! The scripts in `crates/engine/shell-integration/` are embedded and written once per process
-//! to a per-user cache directory named after their content hash. [`apply`] then points the
-//! shell at them:
+//! The scripts in `crates/engine/shell-integration/` are embedded and written to a per-user
+//! cache directory named after their content hash, again whenever a spawn finds one missing.
+//! [`apply`] then points the shell at them:
 //! - zsh: `ZDOTDIR` names a directory whose `.zshenv` restores the user's `ZDOTDIR`, runs their
 //!   `.zshenv` and loads the hooks; zsh reads the rest of the user's files itself.
 //! - bash: `bash --rcfile` naming the script, which runs the
@@ -152,17 +152,20 @@ fn env_value(opts: &PtyOptions, name: &str) -> Option<OsString> {
     }
 }
 
-/// Writes the scripts (once per process) and returns their directory.
+/// write any missing script and return their directory
+///
+/// runs on every spawn so scripts a cache cleaner removed while termy runs come back
+/// before the next shell points `ZDOTDIR` at them
 fn install() -> io::Result<&'static Path> {
-    static DIR: OnceLock<Result<PathBuf, io::ErrorKind>> = OnceLock::new();
-    let dir = DIR.get_or_init(|| {
-        let dir = cache_dir()
-            .ok_or(io::ErrorKind::NotFound)?
-            .join(format!("termy/shell-integration-{:016x}", content_hash()));
-        write_files(&dir).map_err(|e| e.kind())?;
-        Ok(dir)
-    });
-    dir.as_deref().map_err(|&kind| kind.into())
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let dir = DIR
+        .get_or_init(|| {
+            Some(cache_dir()?.join(format!("termy/shell-integration-{:016x}", content_hash())))
+        })
+        .as_deref()
+        .ok_or(io::ErrorKind::NotFound)?;
+    write_files(dir)?;
+    Ok(dir)
 }
 
 /// Writes every file that is missing, through a temporary name so a concurrent Termy never
