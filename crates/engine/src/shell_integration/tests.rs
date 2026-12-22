@@ -304,6 +304,20 @@ fn marks_and_cwd_land_in_the_engine() {
     }
 }
 
+/// a cache cleaner wiping the scripts while termy runs
+#[test]
+fn removed_scripts_are_written_again() {
+    let dir = std::env::temp_dir().join(format!("termy-si-rewrite-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    write_files(&dir).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    write_files(&dir).unwrap();
+    for (name, contents) in FILES {
+        assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), contents);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn unknown_shells_and_bash_with_arguments_are_left_alone() {
     let mut opts = PtyOptions {
