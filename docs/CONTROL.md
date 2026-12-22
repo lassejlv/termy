@@ -6,13 +6,13 @@ The desktop `termy` opens the terminal. `termy ctl` controls the same sessions w
 
 ```sh
 termy server start            # no window or shell
-termy server status --json    # running, PID, mode, sessions, detached and clients
+termy server status --json    # running, PID, version, mode, sessions, detached and clients
 termy server logs             # lifecycle events, not terminal output
 termy server logs --follow    # Ctrl+C to leave; no connection to the host
 termy server stop             # refuses while any sessions exist
 ```
 
-`status` reports `auto` or `kept`, the number of sessions (including detached ones), and other connected clients. It succeeds with `running: false` and `mode: null` if no host exists. `status`, `logs`, `stop`, help and version never start a server.
+`status` reports `auto` or `kept`, the number of sessions (including detached ones), and other connected clients. It succeeds with `running: false` and `mode: null` if no host exists. It also reports the host's `version` and `build` (the size and modification time of the executable it started from). `status`, `logs`, `stop`, help and version never start a server.
 
 **Stopping ends every session, even detached ones.** With sessions present, `stop` exits 1 (`confirmation_required`) without reading stdin. Save your work in **all** sessions, then run `termy server stop --yes` from another terminal to confirm. `stop` with no server exits 3. The existing `termy ctl shutdown` remains unconditional.
 
@@ -181,4 +181,4 @@ Failures print a diagnostic to stderr, also one object with `--json`:
 - Keep the same state home across shells and the desktop. A new client can find a running host even when only one shell has `XDG_RUNTIME_DIR`. It reuses a live private host in the old `/tmp/termy-<uid>` or standard Linux `/run/user/<uid>/termy` directory until that host stops. Older hosts report only basic status and don't support guarded stop or lifecycle logs. Use `termy ctl ls` to see their sessions. If an old client has no `XDG_RUNTIME_DIR`, it cannot discover a **new** state-directory socket: update the client or set its `TERMY_RUNTIME_DIR` to the running host's socket directory before launching it.
 - Don't remove the runtime directory while the server is alive. If the OS removes its socket during logout and the server survives, commands report the registered PID and refuse to target a replacement. Ending that process also ends its sessions.
 - The host allows 256 panes, at most 64 per tab. CLI input is limited to 1 MiB per request, replies to 32 MiB. Large pastes or input to a program that is not reading can fill the 16 MiB input backlog. Request less history or send smaller chunks rather than assuming a partial write.
-- A newer desktop can attach to an older server when its engine can read the host's checkpoints. An incompatible reader fails before changing the session; it does not kill or replace the server. The server still runs its original engine. To upgrade it, finish important work before stopping the server, then reopen Termy. Sessions live in memory; they aren't guaranteed to survive logout or reboot.
+- A newer desktop can attach to an older server when its engine can read the host's checkpoints. An incompatible reader fails before changing the session; it does not kill or replace the server. The server still runs its original engine. When the host runs another version or build, `termy server status` adds a warning and the desktop shows a notice once after attaching. Hosts from 1.5.0-alpha.3 and earlier report no version, so they always count as older. To upgrade the host, finish important work before stopping the server, then reopen Termy. Sessions live in memory; they aren't guaranteed to survive logout or reboot.

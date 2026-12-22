@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rune::{Tx, Waker};
 use termy_server::{Client, DisplayEvent, Launch, RemotePane, View};
@@ -11,6 +13,27 @@ use crate::backend::Backend;
 use crate::layout::PaneId;
 use crate::pane::Pane;
 use crate::tabs::{Closing, Confirm, Tab};
+
+/// a stale host warning waiting for a window to show it
+static HOST_WARNING: Mutex<Option<String>> = Mutex::new(None);
+
+/// ask once per process, off the ui thread, whether the host runs another termy
+///
+/// an update leaves the running host alone, so the app can attach to an older engine
+fn check_host(wake: Waker) {
+    static CHECKED: AtomicBool = AtomicBool::new(false);
+    if CHECKED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("termy-host-check".into())
+        .spawn(move || {
+            if let Some(warning) = termy_server::stale_host() {
+                *HOST_WARNING.lock().unwrap_or_else(|e| e.into_inner()) = Some(warning);
+                wake();
+            }
+        });
+}
 
 pub fn instance_id() -> String {
     let id = crate::platform::APP_ID;
@@ -34,6 +57,7 @@ impl Term {
         if crate::native_tabs::NATIVE && launch.pin.is_none() {
             launch.pin = Some(termy_server::Pin::Selected);
         }
+        let wake = waker.clone();
         match Client::attach(launch, move || waker()) {
             Ok(client) => {
                 if !self.focused {
@@ -41,6 +65,7 @@ impl Term {
                 }
                 self.client = Some(client);
                 self.tab_input.waiting = true;
+                check_host(wake);
             }
             Err(err) => self.server_error(&err.to_string()),
         }
@@ -50,6 +75,23 @@ impl Term {
         if let Some(client) = &self.client {
             client.configure(self.dark, self.color_scheme());
         }
+    }
+
+    /// show the stale host warning in the first window that polls after it arrives
+    fn host_warning(&mut self, tx: &Tx) -> bool {
+        let Some(text) = HOST_WARNING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
+            return false;
+        };
+        self.notice = Some(crate::reload::Notice {
+            text,
+            since: tx.clock(),
+            alert: true,
+        });
+        true
     }
 
     fn server_error(&mut self, message: &str) {
@@ -64,7 +106,7 @@ impl Term {
             return false;
         };
         let events: Vec<_> = client.poll().collect();
-        let changed = !events.is_empty();
+        let changed = !events.is_empty() | self.host_warning(tx);
         let mut target = None;
         for event in events {
             match event {

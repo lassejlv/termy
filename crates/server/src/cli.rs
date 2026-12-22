@@ -4,13 +4,14 @@ use std::sync::atomic::AtomicBool;
 
 use crate::command::{INPUT_LIMIT, Kind, Op, Request};
 use crate::host;
+use crate::identity;
 use crate::local::{self, Mode, Stream};
 use crate::output::{Failure, Output, Reply, Result};
 use crate::wire::{self, Reader};
 
 const SERVER_HELP: &str = "\
 Usage: termy server start [--json]         Start a kept server or reuse the current one
-       termy server status [--json]        Show mode, sessions and other clients
+       termy server status [--json]        Show version, mode, sessions and clients
        termy server logs [--follow] [--json]  Read private server lifecycle events
        termy server stop [--yes] [--json]  End every session and stop the server
 
@@ -52,6 +53,8 @@ run --wait returns the program's exit status.";
 /// Handles the local CLI and the detached server before any desktop initialization.
 /// Other invocations, including Rune's headless tooling, belong to the app.
 pub fn dispatch() -> Option<u8> {
+    // pinned before an update can replace the executable under a host
+    identity::build();
     let mut args = std::env::args_os().skip(1);
     let command = args.next()?;
     match command.to_str()? {
@@ -123,7 +126,7 @@ fn server(args: &[String], json: bool) -> Result<Reply> {
     }
     match words.as_slice() {
         ["start"] => control(args, None, None),
-        ["status"] => inspect(json),
+        ["status"] => inspect(json).map(|reply| warn(reply, json)),
         ["logs"] => crate::logs::read(json),
         ["logs", "--follow"] => crate::logs::follow(json),
         ["stop"] => {
@@ -151,6 +154,30 @@ fn inspect(json: bool) -> Result<Reply> {
         Err(e) if local::retired(&e) => lifecycle_control("status", json),
         other => Ok(other?),
     }
+}
+
+/// add a stale host warning to the plain status, json readers compare `version` and `build`
+fn warn(mut reply: Reply, json: bool) -> Reply {
+    if !json
+        && !reply.failed
+        && let Some(warning) = stale_host()
+    {
+        reply.text.push_str("\nwarning: ");
+        reply.text.push_str(&warning);
+    }
+    reply
+}
+
+/**
+ * check whether the running host is another termy than this process
+ *
+ * @returns what to tell the person, none when the host runs this termy, none runs or it
+ * can't be asked
+ */
+pub fn stale_host() -> Option<String> {
+    let reply = inspect(true).ok().filter(|reply| !reply.failed)?;
+    let mismatch = identity::compare(&reply.text, identity::VERSION, identity::build())?;
+    Some(mismatch.message(identity::field(&reply.text, "pid")?))
 }
 
 fn lifecycle_control(verb: &str, json: bool) -> Result<Reply> {

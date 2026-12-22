@@ -106,6 +106,12 @@ fn status_counts_other_connections_and_detached_sessions_without_promoting_the_h
     let empty = status();
     assert!(empty.contains(r#""mode":"auto""#), "{empty}");
     assert!(empty.contains(r#""clients":0"#), "{empty}");
+    let version = format!(r#""version":"{}","build":""#, env!("CARGO_PKG_VERSION"));
+    assert!(empty.contains(&version), "{empty}");
+    assert!(
+        home.ok(&["server", "status"])
+            .contains(&format!("version: {}", env!("CARGO_PKG_VERSION")))
+    );
     home.ok(&["server", "start", "--json"]);
     assert_eq!(status(), empty);
 
@@ -124,6 +130,32 @@ fn status_counts_other_connections_and_detached_sessions_without_promoting_the_h
     home.ok(&["server", "start"]);
     let text = home.ok(&["server", "status"]);
     assert!(text.contains("kept"), "{text}");
+}
+
+/// an update replacing the executable under a running host
+#[test]
+fn status_warns_when_the_host_runs_another_build() {
+    let home = Home::new();
+    assert!(!home.ok(&["server", "status"]).contains("warning"));
+    let copy = home.0.join("termy");
+    fs::copy(env!("CARGO_BIN_EXE_termy"), &copy).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    let file = fs::File::options().write(true).open(&copy).unwrap();
+    file.set_modified(later).unwrap();
+    drop(file);
+    let started = home
+        .isolated(copy.to_str().unwrap())
+        .args(["server", "start"])
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let text = home.ok(&["server", "status"]);
+    assert!(
+        text.contains("warning: ") && text.contains("another build"),
+        "{text}"
+    );
+    let json = home.ok(&["server", "status", "--json"]);
+    assert!(!json.contains("warning"), "{json}");
 }
 
 #[test]
