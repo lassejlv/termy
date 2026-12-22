@@ -3317,7 +3317,7 @@ dependencies = [
 
 [[package]]
 name = "termy"
-version = "1.5.0-alpha.3"
+version = "1.5.0-alpha.4"
 dependencies = [
  "rune",
  "rune-notify",
@@ -3327,18 +3327,18 @@ dependencies = [
 
 [[package]]
 name = "termy-engine"
-version = "1.5.0-alpha.3"
+version = "1.5.0-alpha.4"
 
 [[package]]
 name = "termy-ffi"
-version = "1.5.0-alpha.3"
+version = "1.5.0-alpha.4"
 dependencies = [
  "termy-engine",
 ]
 
 [[package]]
 name = "termy-server"
-version = "1.5.0-alpha.3"
+version = "1.5.0-alpha.4"
 dependencies = [
  "termy-engine",
 ]
