@@ -5,6 +5,7 @@ use std::process::ExitStatus;
 use termy_engine::{CellFlags, Terminal};
 
 use crate::command::Kind;
+use crate::identity;
 use crate::layout::{Axis, Node};
 use crate::model::{Place, Tab, World};
 use crate::wire;
@@ -74,17 +75,21 @@ impl Output {
     }
 
     pub fn status(running: bool) -> Self {
-        let (pid, version) = if running {
+        let (pid, version, release, build) = if running {
             (
                 std::process::id().to_string(),
                 termy_engine::SNAPSHOT_VERSION.to_string(),
+                quote(identity::VERSION),
+                identity::build().map_or_else(|| "null".into(), quote),
             )
         } else {
-            ("null".into(), "null".into())
+            ("null".into(), "null".into(), "null".into(), "null".into())
         };
         Self::new(
             if running { "running" } else { "stopped" },
-            format!(r#"{{"running":{running},"pid":{pid},"snapshot_version":{version}}}"#),
+            format!(
+                r#"{{"running":{running},"pid":{pid},"snapshot_version":{version},"version":{release},"build":{build}}}"#
+            ),
         )
     }
 
@@ -95,7 +100,12 @@ impl Output {
         let mode = world.map(|w| w.mode.as_str());
         let mut status = Self::status(world.is_some());
         if let Some(mode) = mode {
-            let _ = write!(status.plain, " (pid {})\nmode: {mode}", std::process::id());
+            let _ = write!(
+                status.plain,
+                " (pid {})\nversion: {}\nmode: {mode}",
+                std::process::id(),
+                identity::VERSION
+            );
         }
         let _ = write!(
             status.plain,

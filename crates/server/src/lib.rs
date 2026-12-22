@@ -6,6 +6,7 @@ mod desktop;
 mod effects;
 mod frame;
 mod host;
+mod identity;
 mod input;
 pub mod layout;
 mod local;

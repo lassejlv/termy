@@ -106,6 +106,12 @@ fn status_counts_other_connections_and_detached_sessions_without_promoting_the_h
     let empty = status();
     assert!(empty.contains(r#""mode":"auto""#), "{empty}");
     assert!(empty.contains(r#""clients":0"#), "{empty}");
+    let version = format!(r#""version":"{}","build":""#, env!("CARGO_PKG_VERSION"));
+    assert!(empty.contains(&version), "{empty}");
+    assert!(
+        home.ok(&["server", "status"])
+            .contains(&format!("version: {}", env!("CARGO_PKG_VERSION")))
+    );
     home.ok(&["server", "start", "--json"]);
     assert_eq!(status(), empty);
 

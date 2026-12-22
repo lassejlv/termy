@@ -52,6 +52,8 @@ run --wait returns the program's exit status.";
 /// Handles the local CLI and the detached server before any desktop initialization.
 /// Other invocations, including Rune's headless tooling, belong to the app.
 pub fn dispatch() -> Option<u8> {
+    // pinned before an update can replace the executable under a host
+    crate::identity::build();
     let mut args = std::env::args_os().skip(1);
     let command = args.next()?;
     match command.to_str()? {
