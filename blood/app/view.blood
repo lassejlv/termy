@@ -260,7 +260,7 @@ priv fn composing(s: app.app.Term, p: app.pane.Pane, x: f32, y: f32, preedit: st
             let under = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: m.underline, right: 0.0, bottom: 0.0 }, blocks_input: false })
             v.stack("line", ui.Box { w: .Fill, h: .Fill, style: under }) { mut v =>
                 let ink = v.style(ui.Style { bg: .Some(fg) })
-                v.spacer_styled("ink", .Fill, .Fixed { pt: m.stroke }, ink)
+                v.rect("ink", ui.Box { w: .Fill, h: .Fixed { pt: m.stroke }, style: ink })
             }
         }
     }

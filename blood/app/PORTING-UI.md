@@ -61,6 +61,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU. 
 - **`v.on_input` belongs to the node closed just before it**, so put it after the block. The node gets keys only once it has the focus: `cmds.focus(id)` at the start.
 - **Space, Enter, Tab and Backspace are `Key`, never `Text`.** `Text` is a typed character or what an input method committed.
 - **Other threads** call `app.handle.Handle.send(msg)`, which is `handle.update(|s, tx| ..)`: the closure's body goes in the arm that handles `msg`. `wake()` asks for a poll alone. A handle belongs to one thread: `share()` one for each.
+- **A spacer draws nothing**, `spacer_styled` with a `bg` included. A line, thumb or dot is `v.rect(key, ui.Box { .. })`.
 - **Do not wrap rows in `v.scope`**: memos inside a scope never hold.
 - **Rows** are `v.row_rev(key, rev, ..)`: the block runs only when `rev` changes. Use the row fingerprint `screen/mod` already keeps.
 

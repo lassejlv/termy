@@ -103,7 +103,7 @@ pub fn scrollbar(s: app.app.Term, p: app.pane.Pane, mut v: ui.View<app.app.Msg>)
                 let width = if held { THUMB_WIDE } else { THUMB }
                 app.view.at(mut v, "thumb-place", STRIP - INSET - width, INSET + top) { mut v =>
                     let look = v.style(ui.Style { bg: .Some(ink), radius: width / 2.0, fade_enter: true, fade_exit: true, blocks_input: false })
-                    v.spacer_styled("scrollbar", .Fixed { pt: width }, .Fixed { pt: length }, look)
+                    v.rect("scrollbar", app.view.sized(width, length, look))
                 }
             }
         }
