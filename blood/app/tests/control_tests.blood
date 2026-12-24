@@ -159,7 +159,8 @@ priv fn Runtime.close(rt: Runtime) needs { app.tx.Sys } {
     let _: Option<()> = try std.sys.Fs.remove_tree(rt.dir)
 }
 
-priv fn name_of(setting: str) -> str {
+/// The name in `NAME=value`.
+pub fn name_of(setting: str) -> str {
     let at = setting.find("=") catch { std.NotFound {} => setting.len() }
     setting[..at].clone()
 }

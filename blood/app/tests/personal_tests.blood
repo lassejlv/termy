@@ -1,0 +1,314 @@
+/// `termy server` and `termy ctl` as one user's: a home directory with nothing in it, and an
+/// environment that names nothing else. The helpers are in control_tests.blood.
+namespace app.tests.personal
+
+struct Home { dir: str, bin: str }
+
+/// The home of a test, as `app.tests.control.runtime` gives a runtime.
+priv fn home() -> Option<Home> needs { app.tx.Sys } {
+    let .Some(bin) = app.tests.control.program() else { return .None }
+    if app.tests.control.inside() is .Some(dir) { return .Some(Home { dir, bin }) }
+    let h = Home { dir: "/tmp/termy-personal-${std.sys.Process.pid()}", bin }
+    app.tests.control.private_dir(h.dir)
+    let passed = app.tests.control.again(h.dir, ["TERMY_BIN=${h.bin}", "PATH=/usr/bin:/bin"])
+    app.tests.control.stop(h.bin, h.env([], ""))
+    let _: Option<()> = try std.sys.Fs.remove_tree(h.dir)
+    if !passed { app.tests.control.broken("the test failed in its copy") }
+    .None
+}
+
+priv fn Home.path(h: Home, rest: str) -> str { "${h.dir}/$rest" }
+
+/// All a program gets, with `set` (`NAME=value`) on top and without the variable `gone`.
+priv fn Home.env(h: Home, set: [str], gone: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in ["HOME=${h.dir}", "PATH=/usr/bin:/bin", "SHELL=/bin/sh", "TERMY_RUNTIME_DIR=${h.dir}/runtime"] {
+        let name = app.tests.control.name_of(e)
+        if name != gone && !set.any({ s => app.tests.control.name_of(s) == name }) { out.push(e.clone()) }
+    }
+    for e in set { out.push(e.clone()) }
+    out
+}
+
+/// Runs the program, which must end with `code`.
+priv fn Home.run(h: Home, args: [str], code: i32) -> app.tests.control.Ran needs { app.tx.Sys } {
+    let ran = app.tests.control.output(h.bin, args, h.env([], ""))
+    if ran.code != code { app.tests.control.broken("${std.text.join(args.to_vec(), " ")}: not $code but ${ran.show()}") }
+    ran
+}
+
+priv fn Home.ok(h: Home, args: [str]) -> str needs { app.tx.Sys } { h.run(args, 0).out.trim_end().clone() }
+
+test "only valid local work starts a missing host" {
+    provide { app.tx.Sys } {
+        let .Some(h) = home() else { return }
+        let _ = h.run(["--version"], 0)
+        let _ = h.run(["--help"], 0)
+        let _ = h.run(["server", "--help"], 0)
+        let _ = h.run(["ctl", "new", "--help"], 0)
+        let _ = h.run(["ctl", "status"], 0)
+        let _ = h.run(["ctl", "ls", "--wait"], 2)
+        let _ = h.run(["ctl", "session", "new", "--cwd", "/no/such/directory"], 2)
+        let _ = h.run(["ctl", "run"], 2)
+        let _ = h.run(["server", "start", "--bad"], 2)
+        let _ = h.run(["ctl", "shutdown"], 3)
+        let _ = h.run(["ctl", "whoami"], 3)
+        assert h.ok(["ctl", "status"]) == "stopped"
+        assert h.ok(["ctl", "ls", "--json"]).contains("\"result\":[]")
+        assert h.ok(["ctl", "status"]) == "running"
+        let _ = h.ok(["ctl", "shutdown"])
+        let _ = h.run(["ctl", "send", "-p", "p1", "hello"], 4)
+        assert h.ok(["ctl", "status"]) == "running"
+    }
+}
+
+priv fn status(h: Home) -> str needs { app.tx.Sys } { h.ok(["server", "status", "--json"]) }
+
+test "status counts other connections and detached sessions without promoting the host" {
+    provide { app.tx.Sys } {
+        let .Some(h) = home() else { return }
+        let cold = status(h)
+        assert cold.contains("\"running\":false,\"pid\":null")
+        assert cold.contains("\"mode\":null")
+        let _ = h.ok(["ctl", "ls"])
+        let empty = status(h)
+        assert empty.contains("\"mode\":\"auto\"")
+        assert empty.contains("\"clients\":0")
+        assert empty.contains("\"version\":\"${engine.VERSION}\",\"build\":\"")
+        assert h.ok(["server", "status"]).contains("version: ${engine.VERSION}")
+        let _ = h.ok(["server", "start", "--json"])
+        assert status(h) == empty
+
+        let other = std.os.unix_connect(h.path("runtime/server.sock"))?
+        let greeted = try greet(other)
+        let _ = h.ok(["ctl", "new", "--", "/bin/cat"])
+        let busy = status(h)
+        std.os.close_quiet(move other)
+        assert greeted is .Ok(_)
+        assert busy.contains("\"sessions\":1")
+        assert busy.contains("\"detached\":1")
+        assert busy.contains("\"clients\":1")
+        let _ = h.ok(["ctl", "shutdown"])
+        assert status(h) == cold
+        let _ = h.ok(["server", "start"])
+        assert h.ok(["server", "status"]).contains("kept")
+    }
+}
+
+/// Answers the server's greeting with its own.
+priv fn greet(stream: std.os.Fd) needs { std.os.Libc } fails { server.wire.Error } {
+    let hello: [u8; 6] = [0; 6]
+    server.wire.read_exact(stream, mut hello)?
+    server.wire.write_all(stream, hello)?
+}
+
+/// An update replacing the executable under a running host.
+test "status warns when the host runs another build" {
+    provide { app.tx.Sys } {
+        let .Some(h) = home() else { return }
+        assert !h.ok(["server", "status"]).contains("warning")
+        let copy = h.path("termy")
+        let _ = std.sys.Fs.copy_file(h.bin, copy)?
+        let later = std.os.Timespec { sec: std.sys.Clock.wall().ns / 1_000_000_000 + 60, nsec: 0 }
+        std.os.utimens(copy, std.os.FileTimes { access: later, modified: later }, 0)?
+        assert app.tests.control.output(copy, ["server", "start"], h.env([], "")).code == 0
+        let text = h.ok(["server", "status"])
+        assert text.contains("warning: ") && text.contains("another build")
+        assert !status(h).contains("warning")
+    }
+}
+
+test "stop requires deliberate confirmation for even one detached session" {
+    provide { app.tx.Sys } {
+        let .Some(h) = home() else { return }
+        let _ = h.run(["server", "stop"], 3)
+        let _ = h.run(["server", "stop", "--yes"], 3)
+        assert h.ok(["ctl", "status"]) == "stopped"
+        let _ = h.ok(["ctl", "new", "--", "/bin/cat"])
+        let before = h.ok(["ctl", "ls", "--json"])
+        let plain = h.run(["server", "stop"], 1)
+        let json = h.run(["server", "stop", "--json"], 1)
+        for refused in [plain.clone(), json.clone()] {
+            assert refused.out == ""
+            assert refused.err.contains("detached") && refused.err.contains("--yes")
+        }
+        assert json.err.contains("\"code\":\"confirmation_required\"")
+        assert h.ok(["ctl", "ls", "--json"]) == before
+        let _ = h.ok(["server", "stop", "--yes", "--json"])
+        assert h.ok(["ctl", "status"]) == "stopped"
+        let _ = h.ok(["server", "start"])
+        let _ = h.ok(["server", "stop"])
+        assert h.ok(["ctl", "status"]) == "stopped"
+    }
+}
+
+test "a server does not follow symlinks or share its runtime" {
+    provide { app.tx.Sys } {
+        let .Some(h) = home() else { return }
+        let runtime = h.path("runtime")
+        let target = h.path("other")
+        app.tests.control.private_dir(target)
+        std.sys.Fs.symlink(target, runtime)?
+        let _ = h.run(["ctl", "ls"], 3)
+        assert std.sys.Fs.list(target)?.is_empty()
+        std.sys.Fs.remove(runtime)?
+        app.tests.control.private_dir(runtime)
+        let other = std.path.join(target, "record")
+        std.sys.write_text(other, "untouched")?
+        for file in ["server.lock", "server.sock"] {
+            let link = std.path.join(runtime, file)
+            std.sys.Fs.symlink(other, link)?
+            let _ = h.run(["server", "start"], 3)
+            assert std.sys.Fs.read_text(other)? == "untouched"
+            std.sys.Fs.remove(link)?
+        }
+        assert h.ok(["ctl", "status"]) == "stopped"
+    }
+}
+
+/// The program's output with the runtime directory `runtime`.
+priv fn isolated(h: Home, runtime: str, args: [str]) -> str needs { app.tx.Sys } {
+    let ran = app.tests.control.output(h.bin, args, h.env(["TERMY_RUNTIME_DIR=$runtime"], ""))
+    if ran.code != 0 { app.tests.control.broken("$runtime: ${ran.show()}") }
+    ran.out
+}
+
+test "default clients find the private xdg or state socket" {
+    provide { app.tx.Sys } {
+        let .Some(h) = home() else { return }
+        for case in [("XDG_RUNTIME_DIR", "termy"), ("XDG_STATE_HOME", "termy/run"), ("HOME", ".local/state/termy/run")] {
+            let base = h.path(case.0)
+            let runtime = std.path.join(base, case.1)
+            let initial = isolated(h, runtime, ["ctl", "start", "--json"])
+            let found = app.tests.control.output(h.bin, ["ctl", "status", "--json"], h.env(["${case.0}=$base"], "TERMY_RUNTIME_DIR"))
+            let _ = isolated(h, runtime, ["ctl", "shutdown"])
+            assert found.code == 0
+            assert found.out == initial
+        }
+    }
+}
+
+priv fn default_status(h: Home) -> app.tests.control.Ran needs { app.tx.Sys } {
+    app.tests.control.output(h.bin, ["server", "status", "--json"], h.env([], "TERMY_RUNTIME_DIR"))
+}
+
+/// Reads what `child` prints until `done` likes all of it, for at most five seconds.
+priv fn read_until(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, done: |[u8]| -> bool) needs { app.tx.Sys } {
+    let deadline = engine.time.Instant.now().plus(5 * app.tests.control.SECOND)
+    while !done(buf.view_of()) {
+        let left = deadline.since(engine.time.Instant.now())
+        let n = child.read_stdout_within(mut buf, left) catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { app.tests.control.broken("no more output after ${std.text.from_utf8_lossy(buf.view_of())}") }
+    }
+}
+
+test "a live registration crosses runtime environments but never redirects to a replacement" {
+    provide { app.tx.Sys } {
+        let .Some(h) = home() else { return }
+        let uid = server.local.private.uid()
+        if app.tests.control.there("/tmp/termy-$uid/server.sock") || app.tests.control.there("/run/user/$uid/termy/server.sock") {
+            std.sys.Stdio.eprintln("skipping default discovery with a real endpoint present")
+            return
+        }
+        // The original kills it if this fails.
+        let host = app.tests.control.spawn(h.bin, ["--termy-server"], h.env(["XDG_RUNTIME_DIR=${h.dir}"], "TERMY_RUNTIME_DIR"))
+        defer std.sys.IoChild.abort(move host)
+        let ready = std.bytes.Bytes.new()
+        read_until(mut host, mut ready) { b => b.len() >= 6 }
+        assert ready.view_of() == b"ready\n"
+        let initial = default_status(h)
+        assert initial.code == 0
+        let no_home = app.tests.control.output(h.bin, ["server", "status", "--json"], homeless(h))
+        assert no_home.out == initial.out
+        assert initial.out.contains("\"pid\":${host.pid()}")
+        let original = h.path("termy/server.sock")
+        std.sys.Fs.remove(original)?
+        let other = std.os.unix_listen(original, 128)?
+        defer std.os.close_quiet(move other)
+        std.os.set_nonblocking(other)?
+        assert default_status(h).code == 3
+        // Nobody knocked on the replacement.
+        assert knocked(other) == std.os.EAGAIN
+    }
+}
+
+/// Neither a home nor a runtime directory, only the XDG one.
+priv fn homeless(h: Home) -> Vec<str> { [e.clone() for e in h.env(["XDG_RUNTIME_DIR=${h.dir}"], "TERMY_RUNTIME_DIR") if !e.starts_with("HOME=")] }
+
+/// The error of accepting a client; 0 when there is one.
+priv fn knocked(listener: std.os.Fd) -> i32 needs { std.os.Libc } {
+    let stream = std.os.unix_accept(listener) catch { std.os.Errno { code } => return code }
+    std.os.close_quiet(move stream)
+    0
+}
+
+/// The next line `child` prints. `buf` keeps what follows it.
+priv fn next_line(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes) -> str needs { app.tx.Sys } {
+    read_until(mut child, mut buf) { b => std.text.from_utf8_lossy(b).contains("\n") }
+    let text = std.text.from_utf8_lossy(buf.view_of())
+    let pair = std.text.split_once(text, "\n") catch { std.NotFound {} => return "" }
+    buf.clear()
+    buf.push_bytes(pair.after)
+    pair.before
+}
+
+test "private logs follow host events but never record shell or control data" {
+    provide { app.tx.Sys } {
+        let .Some(h) = home() else { return }
+        assert h.ok(["server", "logs"]) == ""
+        let _ = h.run(["server", "logs", "--unknown"], 2)
+        assert h.ok(["ctl", "status"]) == "stopped"
+
+        let _ = h.ok(["server", "start"])
+        let follow = app.tests.control.spawn(h.bin, ["server", "logs", "--follow"], h.env([], ""))
+        let buf = std.bytes.Bytes.new()
+        let first = next_line(mut follow, mut buf)
+        let _ = h.ok(["ctl", "new", "private-name", "--", "sh", "-c", "echo private-output; exec cat"])
+        let _ = h.ok(["ctl", "send", "--enter", "private-input"])
+        let _ = h.ok(["ctl", "wait", "private-output"])
+        let _ = h.ok(["ctl", "wait", "private-input"])
+        let second = next_line(mut follow, mut buf)
+        let _ = h.ok(["server", "stop", "--yes"])
+        let last = next_line(mut follow, mut buf)
+        std.sys.IoChild.abort(move follow)
+        assert first.contains("started mode=kept")
+        assert second.contains("sessions=1")
+        assert last.contains("stopped reason=requested")
+        let text = h.ok(["server", "logs"])
+        assert text == "$first\n$second\n$last"
+        assert !text.contains("private-")
+        assert h.ok(["server", "logs", "--json"]).contains("\"result\":{\"text\":")
+        assert h.ok(["ctl", "status"]) == "stopped"
+
+        let state = h.path(".local/state/termy")
+        assert app.tests.control.mode(state)? == 0o700
+        let log = std.path.join(state, std.sys.Fs.list(state)?[0].name)
+        assert app.tests.control.mode(log)? == 0o600
+        let unrelated = std.path.join(state, "unrelated")
+        std.sys.Fs.rename(log, unrelated)?
+        std.sys.Fs.symlink("unrelated", log)?
+        let _ = h.run(["server", "logs"], 3)
+        let _ = h.ok(["server", "start"])
+        let _ = h.ok(["server", "stop"])
+        assert std.sys.Fs.read_text(unrelated)?.trim_end() == text
+    }
+}
+
+test "a low file size limit cannot kill the session host" {
+    provide { app.tx.Sys } {
+        let .Some(h) = home() else { return }
+        let _ = h.ok(["server", "start"])
+        let _ = h.ok(["server", "stop"])
+        let state = h.path(".local/state/termy")
+        let log = std.path.join(state, std.sys.Fs.list(state)?[0].name)
+        let file = std.sys.Fs.open(log, .WriteOnly)?
+        defer std.os.close_quiet(move file)
+        std.sys.Fs.truncate(file, (1 << 20) + 1)?
+        let _ = h.run(["server", "logs"], 1)
+        std.sys.Fs.truncate(file, 8192)?
+        let limited = app.tests.control.output("/bin/sh", ["-c", "ulimit -f 1; exec \"$$@\"", "sh", h.bin.clone(), "server", "start", "--json"], h.env([], ""))
+        assert limited.code == 0
+        let _ = h.ok(["ctl", "new", "--", "/bin/cat"])
+        assert h.run(["ctl", "status", "--json"], 0).out == limited.out
+    }
+}

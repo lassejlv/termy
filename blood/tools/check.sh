@@ -8,6 +8,17 @@ export PATH="$HOME/.blood/bin:$PATH"
 
 step() { printf '== %s\n' "$*"; "$@"; }
 
+# The tests that run the program check nothing without TERMY_BIN, and each says when it did: so the
+# count is what shows that they ran.
+drive() {
+    want=$(cat app/tests/control_tests.blood app/tests/control/*_tests.blood app/tests/personal_tests.blood | grep -c '^test "')
+    TERMY_BIN=.out/termy BLOOD_NO_VERDICT_CACHE=1 blood test app.tests.control app.tests.control.lifecycle app.tests.control.reattach \
+        app.tests.control.recovery app.tests.control.tabs app.tests.personal --show-output >.out/drive.log 2>&1 || { cat .out/drive.log; return 1; }
+    ran=$(grep -c '^termy test: checked the program$' .out/drive.log || true)
+    echo "$ran of $want tests ran .out/termy"
+    [ "$ran" = "$want" ]
+}
+
 # The app's C embeds its font with C23's #embed, so it needs the clang 19 that tools/setup.sh
 # installs.
 if [ -z "${BLOOD_CC:-}" ] && command -v clang-19 >/dev/null; then export BLOOD_CC=clang-19; fi
@@ -23,6 +34,7 @@ step python3 tools/check_guide.py
 # A build leaves the test files out, so it finds names that only they have. Needs clang 19.
 if [ -n "${BLOOD_CC:-}" ]; then
     step blood build app.main -o .out/termy
+    step drive
     step blood build app.tooling.main -o .out/termy-tooling
 fi
 step ffi/tests/run.sh

@@ -7,7 +7,7 @@ priv fn ratios(view: server.desktop.View) -> Vec<f32> {
     out
 }
 
-priv fn name(view: server.desktop.View, at: u64) -> str { view.tabs[at].name ?? "" }
+priv fn name(view: server.desktop.View, at: u64) -> str { if view.tabs[at].name is .Some(name) { name.clone() } else { "" } }
 
 priv fn count(text: str) -> u64 { std.text.lines(text).len() }
 

@@ -22,6 +22,13 @@ priv fn arranged(v: server.desktop.View) -> bool {
     v.tabs[1].root is .Split { axis: .Row, ratio, children } && ratio == 0.625 && children[1] is .Split { axis: .Column, ratio: inner, .. } && inner == 0.375
 }
 
+/// Every pane, in the order of the tabs and their splits.
+priv fn leaves(view: server.desktop.View) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for t in view.tabs { t.root.panes(mut out) }
+    out
+}
+
 test "a live desktop reattaches but host shutdown recovers only the layout" {
     provide { app.tests.control.Sys } {
         let .Some(rt) = app.tests.control.isolated() else { return }
@@ -60,8 +67,7 @@ test "a live desktop reattaches but host shutdown recovers only the layout" {
         let view = restored.until { _ => true }
         assert view.tabs.len() == 3
         assert arranged(view)
-        let ids: Vec<u32> = []
-        for t in view.tabs { for id in t.panes() { ids.push(id) } }
+        let ids = leaves(view)
         assert ids.len() == 5
         let dirs = ["third", "", "right", "below", "second"]
         for i in 0..5u64 {
@@ -151,7 +157,23 @@ priv fn two_tabs(rt: app.tests.control.Runtime) -> app.tests.control.Display nee
 }
 
 priv fn contents(path: str) -> str needs { app.tx.Sys } {
-    std.text.from_utf8_lossy(std.sys.Fs.read(path) catch { std.sys.IoError { .. } => [] })
+    let bytes: Vec<u8> = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return "" }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Waits until nothing listens on the server's socket any more.
+priv fn gone(rt: app.tests.control.Runtime) needs { app.tx.Sys } {
+    let deadline = engine.time.Instant.now().plus(5 * app.tests.control.SECOND)
+    while !refuses(rt) {
+        if deadline.since(engine.time.Instant.now()) == 0 { app.tests.control.broken("the killed server still listens") }
+        app.tests.control.millis(10)
+    }
+}
+
+priv fn refuses(rt: app.tests.control.Runtime) -> bool needs { std.os.Libc } {
+    let stream = std.os.unix_connect(rt.path("server.sock")) catch { std.os.Errno { code } => return code == std.os.ECONNREFUSED }
+    std.os.close_quiet(move stream)
+    false
 }
 
 test "a directory report triggers a private save but is not a local path" {
@@ -180,8 +202,11 @@ test "a directory report triggers a private save but is not a local path" {
         for forbidden in ["private-label", "private-output", "remote-only", "printf", "TERMY_PANE"] { assert !text.contains(forbidden) }
         let pid = number(std.text.split(rt.ok(["status", "--json"]), "\"pid\":")[1])
         assert pid > 1
-        std.sys.Process.kill(pid, 9)?
+        assert app.tests.control.output("kill", ["-KILL", "$pid"], rt.env([])).code == 0
         display.close()
+        // Rust asks for the status at once, and fails one time in four: a client that reaches the
+        // dying server is reset.
+        gone(rt)
         rt.until(["status"]) { s => s == "stopped" }
         assert rt.ok(["ls"]) == ""
         let restored = app.tests.control.open(server.desktop.Launch {})
@@ -312,7 +337,7 @@ test "the default does not save and clears a previous opt-in at startup" {
 
 /// Writes `data` over a file, or a new one of the usual mode.
 priv fn overwrite(path: str, data: [u8]) needs { app.tx.Sys } fails { std.sys.IoError } {
-    let file = std.sys.Fs.open_mode_os(path, .Truncate, 0o666)?
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o666)?
     let written = try std.sys.Fs.write_all(file, data)
     std.os.close_quiet(move file)
     if written is .Err(e) { fail std.sys.io(e.kind, e.path) }

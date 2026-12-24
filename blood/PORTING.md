@@ -494,6 +494,8 @@ test "platform" { provide { Sys } { assert probe()? >= 0 && Sys.getppid() > 0 &&
 - In a loop over a million cases, count the mismatches and assert the count.
 - `#[ignore]` tests: guard on an environment variable and say so in the test.
 - `blood test` runs unoptimized and caches verdicts. `blood test engine/grid`, `-k text`, `--release`, `--show-output`.
+- `env!("CARGO_BIN_EXE_termy")` is the environment variable `TERMY_BIN`: `app/tests/control_tests.blood`, `control/` and `personal_tests.blood` run the program it names, and pass without checking anything when it is not set. `check.sh` sets it and counts them.
+- Every test is a process of its own, `std.sys.Process.self_path()` with `std.os.args()`, so a test can run itself again in another environment. That is also how to clean up after a failed `assert`, which skips every `defer`: `again` in `app/tests/control_tests.blood`.
 - A path is relative to the directory `blood test` was started in; `fixture` finds the repository by itself.
 - Tests that run in parallel must not share files: use `std.test.TempDir`.
 
