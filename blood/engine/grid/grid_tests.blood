@@ -1,0 +1,181 @@
+/// Compaction changes no line: a terminal that packs its scrollback at random points reads,
+/// searches, reflows and evicts exactly like one that never does. `TERMY_FUZZ_ROUNDS` raises
+/// the rounds. The tests keep a hot window of a few lines, so most history is packed.
+namespace engine.grid
+
+test "narrow reflow retains the cursor window and maps discarded anchors" {
+    let grid = Grid.new(12, 3, 2)
+    let texts: [str; 3] = ["abcdefghijkl", "ABCDEFGHIJKL", "mnopqrstuvwx"]
+    for y in 0..3u16 {
+        let row = grid.row_mut(y)
+        let cells = row.cells_mut(12)
+        for x in 0..12u64 { cells[x] = ch(texts[y.to_u64()].byte(x).to_u32()) }
+    }
+    let marked = grid.row_mut(1)
+    marked.add_marks(ShellMarks.PROMPT, .None)
+    let cursor: (u16, u16) = (4, 1)
+    let anchors: [(i64, u16); 3] = [(0, 11), (1, 5), (2, 0)]
+    grid.resize(2, 3, mut cursor, true, mut anchors)
+    assert grid.history_len() == 2
+    assert cursor == (0, 0)
+    assert grid.row(0).cell(0).char() == .Some('E')
+    assert grid.row(2).cell(1).char() == .Some('J')
+    assert grid.line(0).marks().contains(ShellMarks.PROMPT)
+    assert anchors == [(-1, 1), (2, 1), (6, 0)]
+}
+
+struct TestRng { state: u64 }
+
+priv fn TestRng.next(mut r: TestRng) -> u64 {
+    r.state ^= r.state << 13
+    r.state ^= r.state >> 7
+    r.state ^= r.state << 17
+    r.state
+}
+
+priv fn TestRng.below(mut r: TestRng, n: u64) -> u64 { r.next() % std.num.max(n, 1) }
+
+priv fn rounds() -> u64 needs { std.sys.Env } {
+    let .Some(text) = std.sys.Env.var("TERMY_FUZZ_ROUNDS") else { return 300 }
+    std.num.parse_u64(text) ?? 300
+}
+
+/// A hot window of 6 lines, `HOT_HISTORY` in Rust's unit tests.
+const HOT_IN_TESTS: u64 = 6
+
+priv fn terminal(cols: u16, rows: u16, scrollback_lines: u64, link_budget: u64) -> engine.terminal.Terminal {
+    let t = engine.terminal.Terminal.new(engine.terminal.TerminalOptions {
+        cols, rows, scrollback_lines, link_budget, sip: engine.intern.fixed_key(),
+    })
+    t.grid.hot_history = HOT_IN_TESTS
+    t
+}
+
+/// Output pieces: plain, Latin-1, two-byte and astral text, wide characters, clusters, styles,
+/// links, shell marks, double rows, erasing, scrolling and the alternate screen.
+const PIECES: [str; 35] = [
+    "hello ", "world", "drwxr-xr-x  2 user staff   64 Dec 11 09:41 src", "héllo wörld ", "─┼─ ж ", "中文", "😀",
+    "e\u{301}", "👨\u{200d}👩", "\x1b[1;31m", "\x1b[38;5;123m", "\x1b[38;2;10;20;30m", "\x1b[m", "\x1b[44m\x1b[K",
+    "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\", "\x1b]133;A\x1b\\$$ ", "\x1b]133;B\x1b\\",
+    "\x1b]133;C\x1b\\", "\x1b]133;D;1\x1b\\", "\x1b]1337;SetMark\x07", "\x1b#6", "\x1b#3", "\r\n", "\r\n", "\r\n",
+    "\n", "\t", "\x1b[2K", "\x1b[3J", "\x1b[2;4r\x1b[3S\x1b[r", "\x1bM", "\x1b[?1049h", "\x1b[?1049l", "\x1b[?7l",
+    "\x1b[?7h",
+]
+
+priv fn noise(mut rng: TestRng) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..rng.below(400) {
+        out.push_str(PIECES[rng.below(PIECES.len())])
+        match rng.below(8) {
+            0 => for _ in 0..rng.below(30) { out.push('x') },
+            1 => out.push_str("\x1b]8;;https://e.com/${rng.below(500)}\x1b\\L\x1b]8;;\x1b\\"),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The first thing that differs, or nothing.
+priv fn difference(a: engine.terminal.Terminal, b: engine.terminal.Terminal) -> str {
+    if a.lines() != b.lines() { return "lines" }
+    if a.history_len() != b.history_len() { return "history_len" }
+    if a.display_offset() != b.display_offset() { return "display_offset" }
+    if a.cursor() != b.cursor() { return "cursor" }
+    let (first, end) = a.lines()
+    for line in first..end {
+        let .Some(ra) = a.line_row(line) else { return "line $line of a" }
+        let .Some(rb) = b.line_row(line) else { return "line $line of b" }
+        if !std.slice.eq(ra.cells(), rb.cells()) { return "cells of line $line" }
+        if ra.cols() != rb.cols() { return "cols of line $line" }
+        if ra.wrapped() != rb.wrapped() { return "wrap of line $line" }
+        if ra.marks() != rb.marks() { return "marks of line $line" }
+        if ra.exit_status() != rb.exit_status() { return "exit status of line $line" }
+        if ra.line_size() != rb.line_size() { return "size of line $line" }
+    }
+    if a.text() != b.text() { return "text" }
+    for needle in ["xx", "wörld", "中", "link"] {
+        let .Some(query) = engine.search.Query.new(needle, .Smart) else { return "query $needle" }
+        if a.search_all(query) != b.search_all(query) { return "matches of $needle" }
+    }
+    if a.prompt_line(.None, .Forward) != b.prompt_line(.None, .Forward) { return "next prompt" }
+    if a.prompt_line(.None, .Backward) != b.prompt_line(.None, .Backward) { return "last prompt" }
+    if a.last_command() != b.last_command() { return "last command" }
+    ""
+}
+
+test "packed scrollback reads like unpacked" {
+    provide { std.sys.Host } {
+        let count = rounds()
+        let rng = TestRng { state: 0x7f4a_7c15_2545_f491 ^ count }
+        let packed_any = false
+        for round in 0..count {
+            let cols = 1 + rng.below(40).to_u16()
+            let rows = 1 + rng.below(8).to_u16()
+            let history = 1 + rng.below(80)
+            // Small budgets take old links off packed rows.
+            let budgets: [u64; 3] = [2_000, 8_000, 1 << 20]
+            let links = budgets[rng.below(3)]
+            let a = terminal(cols, rows, history, links)
+            let b = terminal(cols, rows, history, links)
+            for step in 0..12u64 {
+                let input = noise(mut rng)
+                a.feed(input)
+                b.feed(input)
+                match rng.below(6) {
+                    0 => {
+                        let cols = 1 + rng.below(40).to_u16()
+                        let rows = 1 + rng.below(8).to_u16()
+                        a.resize(cols, rows)
+                        b.resize(cols, rows)
+                    }
+                    1 => {
+                        let delta = rng.below(60).to_i64() - 20
+                        a.scroll_display(delta)
+                        b.scroll_display(delta)
+                    }
+                    _ => {}
+                }
+                let budgets: [u64; 4] = [0, 1, 3, std.u64.MAX]
+                let budget = budgets[rng.below(4)]
+                while a.compact(budget) && budget > 0 && rng.below(3) > 0 {}
+                if a.cold_lines() > 0 { packed_any = true }
+                assert (round, step, difference(a, b)) == (round, step, "")
+            }
+        }
+        assert packed_any
+    }
+}
+
+priv fn letters(row: RowView) -> str {
+    let s = ""
+    for c in row.cells() { if c.char() is .Some(ch) { std.text.push_scalar(mut s, ch) } }
+    s
+}
+
+priv fn line_text(t: engine.terminal.Terminal, line: u64) -> str {
+    let .Some(row) = t.line_row(line) else { return "no line $line" }
+    letters(row)
+}
+
+/// Rust also counts here that reading `DECODED_KEEP` packed rows asks for another compaction,
+/// which drops its decode cache. There is no cache to drop: `cold.blood`.
+test "compaction packs all but the hot window" {
+    let t = terminal(20, 4, 1000, engine.terminal.DEFAULT_LINK_BUDGET)
+    for i in 0..200u64 { t.feed("line $i\r\n") }
+    assert t.needs_compaction()
+    assert t.compact(50)
+    assert t.cold_lines() == 50
+    assert !t.compact(std.u64.MAX)
+    assert !t.needs_compaction()
+    assert t.cold_lines() == t.history_len() - HOT_IN_TESTS
+    let first = t.lines().0
+    for line in first..first + 17 { assert line_text(t, line).starts_with("line ") }
+    assert !t.needs_compaction()
+    assert !t.compact(0)
+    assert line_text(t, first + 7) == "line 7"
+    // A taller screen takes rows back from the packed history, the newest first.
+    t.resize(20, 4 + HOT_IN_TESTS.to_u16() + 10)
+    assert t.cold_lines() == t.history_len()
+    assert letters(t.viewport_row(0)) == "line 181"
+    assert line_text(t, first + 180) == "line 180"
+}
