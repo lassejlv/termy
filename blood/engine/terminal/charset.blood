@@ -1,0 +1,155 @@
+/// G0-G3 character set designation and invocation (ASCII, DEC special
+/// graphics, UK, ISO Latin-1 supplemental).
+namespace engine.terminal
+
+@derive(Copy, Eq, Show, Default, std.arena.Ordinal)
+pub enum Charset {
+    @std.Default(default) Ascii,
+    DecSpecial,
+    Uk,
+    /// 96-character ISO Latin-1 supplemental set: GL 0x20-0x7f shows U+00A0-U+00FF.
+    Latin1,
+}
+
+impl engine.snapshot.Wire for Charset {
+    fn write(x: Self, mut w: engine.snapshot.Writer) { w.tag(std.arena.Ordinal.index(x).to_u8()) }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        let tag = r.tag()?
+        if tag >= 4 { fail .Invalid }
+        std.arena.Ordinal.of(tag.to_u64())
+    }
+}
+
+/// Charset for the final byte of a designation (`ESC ( 0`).
+pub fn Charset.from_final(byte: u8) -> Charset {
+    match byte {
+        '0' => .DecSpecial,
+        'A' => .Uk,
+        _ => .Ascii,
+    }
+}
+
+/// Charset for the final byte of a 96-character designation (`ESC - A`).
+pub fn Charset.from_final_96(byte: u8) -> Charset { if byte == 'A' { .Latin1 } else { .Ascii } }
+
+/// The final byte that designates it (DECCIR's Sdesig).
+pub fn Charset.designator(c: Charset) -> u8 {
+    match c {
+        .Ascii => 'B',
+        .DecSpecial => '0',
+        .Uk | .Latin1 => 'A',
+    }
+}
+
+/// A 96-character set.
+pub fn Charset.is_96(c: Charset) -> bool { c == .Latin1 }
+
+pub fn Charset.map_char(set: Charset, c: u32) -> u32 {
+    match set {
+        .Latin1 => if c >= ' ' && c <= 0x7f { c + 0x80 } else { c },
+        .Ascii => c,
+        .Uk => if c == '#' { 0xa3 } else { c },
+        .DecSpecial => if c >= '_' && c <= '~' { DEC_SPECIAL[(c - '_').to_u64()] } else { c },
+    }
+}
+
+/// DEC special graphics for 0x5f..=0x7e.
+const DEC_SPECIAL: [u32; 32] = [
+    0xa0, 0x25c6, 0x2592, 0x2409, 0x240c, 0x240d, 0x240a, 0xb0, 0xb1, 0x2424, 0x240b,
+    0x2518, 0x2510, 0x250c, 0x2514, 0x253c, 0x23ba, 0x23bb, 0x2500, 0x23bc, 0x23bd,
+    0x251c, 0x2524, 0x2534, 0x252c, 0x2502, 0x2264, 0x2265, 0x3c0, 0x2260, 0xa3, 0xb7,
+]
+
+@derive(Copy, Show)
+pub struct Charsets {
+    g: [Charset; 4] = [.Ascii; 4],
+    /// Charset invoked into GL (0-3).
+    gl: u8 = 0,
+    /// SS2/SS3: charset for the next character only.
+    shift: Option<u8> = .None,
+    /// Printed characters need mapping; kept up to date by every change.
+    mapping: bool = false,
+}
+
+impl engine.snapshot.Wire for Charsets {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        for set in x.g { engine.snapshot.Wire.write(set, mut w) }
+        engine.snapshot.Wire.write(x.gl, mut w)
+        engine.snapshot.Wire.write(x.shift, mut w)
+        engine.snapshot.Wire.write(x.mapping, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        let g: [Charset; 4] = [.Ascii; 4]
+        for i in 0..4u64 { g[i] = engine.snapshot.Wire.read(mut r)? }
+        Charsets {
+            g,
+            gl: engine.snapshot.Wire.read(mut r)?,
+            shift: engine.snapshot.Wire.read(mut r)?,
+            mapping: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+/// Printed characters need mapping.
+@inline
+pub fn Charsets.active(c: Charsets) -> bool { c.mapping }
+
+pub fn Charsets.update(mut c: Charsets) {
+    c.mapping = c.g[c.gl.to_u64() & 3] != .Ascii || c.shift is .Some(_)
+}
+
+/// Designates `set` into G`g`.
+pub fn Charsets.designate(mut c: Charsets, g: u64, set: Charset) {
+    c.g[g & 3] = set
+    c.update()
+}
+
+/// Invokes G`g` into GL (SI, SO, LS2, LS3).
+pub fn Charsets.invoke(mut c: Charsets, g: u8) {
+    c.gl = g & 3
+    c.update()
+}
+
+/// Uses G`g` for the next character only (SS2, SS3).
+pub fn Charsets.single_shift(mut c: Charsets, g: u8) {
+    c.shift = .Some(g & 3)
+    c.update()
+}
+
+/// GL, a pending single shift and G0-G3 (DECCIR).
+pub fn Charsets.state(c: Charsets) -> (u8, Option<u8>, [Charset; 4]) { (c.gl, c.shift, c.g) }
+
+/// Puts back what [`Charsets.state`] gave (DECRSPS).
+pub fn Charsets.restore(mut c: Charsets, gl: u8, shift: Option<u8>, g: [Charset; 4]) {
+    c.gl = gl & 3
+    c.shift = shift
+    c.g = g
+    c.update()
+}
+
+pub fn Charsets.map_next(mut c: Charsets, ch: u32) -> u32 {
+    let set = c.shift ?? c.gl
+    c.shift = .None
+    c.update()
+    c.g[set.to_u64() & 3].map_char(ch)
+}
+
+test "dec special and single shift" {
+    let cs = Charsets {}
+    cs.designate(0, .DecSpecial)
+    assert cs.active()
+    assert cs.map_next('q') == 0x2500
+    assert cs.map_next('A') == 'A'
+    cs.designate(0, .Ascii)
+    cs.designate(2, .Uk)
+    assert !cs.active()
+    cs.single_shift(2)
+    assert cs.active()
+    assert cs.map_next('#') == 0xa3
+    assert cs.map_next('#') == '#'
+    assert !cs.active()
+    cs.designate(1, Charset.from_final_96('A'))
+    cs.invoke(1)
+    assert cs.map_next('#') == 0xa3
+    assert cs.map_next(' ') == 0xa0
+}

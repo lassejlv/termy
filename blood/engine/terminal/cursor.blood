@@ -1,0 +1,165 @@
+/// Cursor position, pen and appearance.
+namespace engine.terminal
+
+@derive(Copy, Eq, Show, Default, std.arena.Ordinal)
+pub enum CursorShape {
+    @std.Default(default) Block,
+    Underline,
+    Bar,
+}
+
+impl engine.snapshot.Wire for CursorShape {
+    fn write(x: Self, mut w: engine.snapshot.Writer) { w.tag(std.arena.Ordinal.index(x).to_u8()) }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        let tag = r.tag()?
+        if tag >= 3 { fail .Invalid }
+        std.arena.Ordinal.of(tag.to_u64())
+    }
+}
+
+/// Cursor as a renderer sees it.
+@derive(Copy, Eq, Show)
+pub struct CursorState {
+    /// Column on the screen.
+    x: u16,
+    /// Row on the screen; the viewport row is `y + display_offset`.
+    y: u16,
+    /// DECTCEM.
+    visible: bool,
+    shape: CursorShape,
+    blinking: bool,
+}
+
+/// A pen's interned style id and cell flags as a blank cell to write characters
+/// into, or none after a change. One word, so storing it and loading it back
+/// right after (every SGR does) forwards in a single step.
+@derive(Copy, Eq, Show)
+pub struct PenCell { bits: u64 = 0xffff_ffff_ffff_ffff }
+
+impl engine.snapshot.Wire for PenCell {
+    fn write(x: Self, mut w: engine.snapshot.Writer) { engine.snapshot.Wire.write(x.bits, mut w) }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        PenCell { bits: engine.snapshot.Wire.read(mut r)? }
+    }
+}
+
+pub const PenCell.NONE: PenCell = PenCell { bits: 0xffff_ffff_ffff_ffff }
+
+@inline
+pub fn PenCell.new(id: engine.style.StyleId, flags: engine.cell.CellFlags) -> PenCell {
+    PenCell { bits: engine.cell.Cell.new(0, id, flags).bits() }
+}
+
+@inline
+pub fn PenCell.get(p: PenCell) -> Option<engine.cell.Cell> {
+    if p.bits == PenCell.NONE.bits { .None } else { .Some(engine.cell.Cell.from_bits(p.bits)) }
+}
+
+/// Attributes applied to printed characters.
+@derive(Copy, Show)
+pub struct Pen {
+    style: engine.style.Style = engine.style.Style {},
+    /// Hyperlink id, 0 for none.
+    link: u32 = 0,
+    /// DECSCA.
+    protected: bool = false,
+    /// Interned `style` + `link` and the flags as a cell; none after a change.
+    id: PenCell = PenCell {},
+}
+
+impl engine.snapshot.Wire for Pen {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.style, mut w)
+        engine.snapshot.Wire.write(x.link, mut w)
+        engine.snapshot.Wire.write(x.protected, mut w)
+        engine.snapshot.Wire.write(x.id, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Pen {
+            style: engine.snapshot.Wire.read(mut r)?,
+            link: engine.snapshot.Wire.read(mut r)?,
+            protected: engine.snapshot.Wire.read(mut r)?,
+            id: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+@inline
+pub fn Pen.flags(p: Pen) -> engine.cell.CellFlags {
+    let flags = engine.cell.CellFlags.EMPTY
+    if p.link != 0 { flags = flags.union(engine.cell.CellFlags.HYPERLINK) }
+    if p.protected { flags = flags.union(engine.cell.CellFlags.PROTECTED) }
+    flags
+}
+
+@derive(Copy, Show)
+pub struct Cursor {
+    x: u16 = 0,
+    y: u16 = 0,
+    /// The last column was printed; the next character wraps first (DECAWM).
+    pending_wrap: bool = false,
+    pen: Pen = Pen {},
+}
+
+impl engine.snapshot.Wire for Cursor {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.x, mut w)
+        engine.snapshot.Wire.write(x.y, mut w)
+        engine.snapshot.Wire.write(x.pending_wrap, mut w)
+        engine.snapshot.Wire.write(x.pen, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Cursor {
+            x: engine.snapshot.Wire.read(mut r)?,
+            y: engine.snapshot.Wire.read(mut r)?,
+            pending_wrap: engine.snapshot.Wire.read(mut r)?,
+            pen: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+/// DECSC state.
+@derive(Copy, Show)
+pub struct SavedCursor {
+    x: u16 = 0,
+    y: u16 = 0,
+    pending_wrap: bool = false,
+    pen: Pen = Pen {},
+    origin: bool = false,
+    charsets: Charsets = Charsets {},
+}
+
+impl engine.snapshot.Wire for SavedCursor {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.x, mut w)
+        engine.snapshot.Wire.write(x.y, mut w)
+        engine.snapshot.Wire.write(x.pending_wrap, mut w)
+        engine.snapshot.Wire.write(x.pen, mut w)
+        engine.snapshot.Wire.write(x.origin, mut w)
+        engine.snapshot.Wire.write(x.charsets, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        SavedCursor {
+            x: engine.snapshot.Wire.read(mut r)?,
+            y: engine.snapshot.Wire.read(mut r)?,
+            pending_wrap: engine.snapshot.Wire.read(mut r)?,
+            pen: engine.snapshot.Wire.read(mut r)?,
+            origin: engine.snapshot.Wire.read(mut r)?,
+            charsets: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+pub fn SavedCursor.clamp(mut s: SavedCursor, cols: u16, rows: u16) {
+    let at = resume_wrap(std.num.min(s.x, cols - 1), s.pending_wrap, cols)
+    s.x = at.0
+    s.pending_wrap = at.1
+    s.y = std.num.min(s.y, rows - 1)
+}
+
+/// Where a cursor waiting to wrap lands after a resize: still waiting on the last column, or on the
+/// next cell once the resize moved it off the last column, where its next character would have gone
+/// (kitty, ghostty, alacritty, libvterm).
+pub fn resume_wrap(x: u16, pending_wrap: bool, cols: u16) -> (u16, bool) {
+    if pending_wrap && x + 1 < cols { (x + 1, false) } else { (x, pending_wrap) }
+}

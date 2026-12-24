@@ -1,0 +1,236 @@
+/// Color palette and color specifications (xterm's `rgb:` and `#` forms, kitty's `rgbi:`).
+namespace engine.terminal
+
+/// A 24-bit color.
+@derive(Copy, Eq, Hash, Show, Default)
+pub struct Rgb { r: u8 = 0, g: u8 = 0, b: u8 = 0 }
+
+impl engine.snapshot.Wire for Rgb {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        w.data.push(x.r)
+        w.data.push(x.g)
+        w.data.push(x.b)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Rgb { r: r.tag()?, g: r.tag()?, b: r.tag()? }
+    }
+}
+
+pub fn Rgb.new(r: u8, g: u8, b: u8) -> Rgb { Rgb { r, g, b } }
+
+/// The 256 indexed colors, the default foreground, background and cursor colors, and the
+/// rest of xterm's and kitty's settable colors. `.None` means dynamic: the renderer's choice.
+@derive(Eq)
+pub struct Palette {
+    /// Always 256.
+    colors: Vec<Rgb>,
+    foreground: Rgb,
+    background: Rgb,
+    /// `.None`: draw the cursor in the cell's foreground color.
+    cursor: Option<Rgb> = .None,
+    /// Text under a block cursor (kitty `cursor_text`); `.None`: the cell's background.
+    cursor_text: Option<Rgb> = .None,
+    /// Selected text (OSC 17 and 19, kitty `selection_*`); `.None`: reverse video.
+    selection_background: Option<Rgb> = .None,
+    selection_foreground: Option<Rgb> = .None,
+    /// xterm's special colors for bold, underlined, blinking, reverse and italic text
+    /// (OSC 5, OSC 4 256-260); `.None`: not used.
+    special: [Option<Rgb>; 5] = [.None; 5],
+    /// Which special colors are in use (OSC 6 / 106, xterm's colorBDMode ... colorITMode):
+    /// bit `i` for `special[i]`, all on by default; bit 5 is colorAttrMode, a special color
+    /// overriding the cell's SGR color (off by default).
+    special_modes: u8 = 0x1f,
+    /// kitty's visual bell color.
+    visual_bell: Option<Rgb> = .None,
+    /// xterm's pointer (OSC 13/14) and Tektronix (OSC 15/16/18) colors: kept so queries
+    /// answer what a program set.
+    pointer_foreground: Option<Rgb> = .None,
+    pointer_background: Option<Rgb> = .None,
+    tek_foreground: Option<Rgb> = .None,
+    tek_background: Option<Rgb> = .None,
+    tek_cursor: Option<Rgb> = .None,
+}
+
+impl engine.snapshot.Wire for Palette {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        for c in x.colors { engine.snapshot.Wire.write(c, mut w) }
+        engine.snapshot.Wire.write(x.foreground, mut w)
+        engine.snapshot.Wire.write(x.background, mut w)
+        engine.snapshot.Wire.write(x.cursor, mut w)
+        engine.snapshot.Wire.write(x.cursor_text, mut w)
+        engine.snapshot.Wire.write(x.selection_background, mut w)
+        engine.snapshot.Wire.write(x.selection_foreground, mut w)
+        for c in x.special { engine.snapshot.Wire.write(c, mut w) }
+        engine.snapshot.Wire.write(x.special_modes, mut w)
+        engine.snapshot.Wire.write(x.visual_bell, mut w)
+        engine.snapshot.Wire.write(x.pointer_foreground, mut w)
+        engine.snapshot.Wire.write(x.pointer_background, mut w)
+        engine.snapshot.Wire.write(x.tek_foreground, mut w)
+        engine.snapshot.Wire.write(x.tek_background, mut w)
+        engine.snapshot.Wire.write(x.tek_cursor, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        let colors: Vec<Rgb> = Vec.with_capacity(256)
+        for _ in 0..256u64 { colors.push(engine.snapshot.Wire.read(mut r)?) }
+        let foreground: Rgb = engine.snapshot.Wire.read(mut r)?
+        let background: Rgb = engine.snapshot.Wire.read(mut r)?
+        let cursor: Option<Rgb> = engine.snapshot.Wire.read(mut r)?
+        let cursor_text: Option<Rgb> = engine.snapshot.Wire.read(mut r)?
+        let selection_background: Option<Rgb> = engine.snapshot.Wire.read(mut r)?
+        let selection_foreground: Option<Rgb> = engine.snapshot.Wire.read(mut r)?
+        let special: [Option<Rgb>; 5] = [.None; 5]
+        for i in 0..5u64 { special[i] = engine.snapshot.Wire.read(mut r)? }
+        Palette {
+            colors, foreground, background, cursor, cursor_text,
+            selection_background, selection_foreground, special,
+            special_modes: engine.snapshot.Wire.read(mut r)?,
+            visual_bell: engine.snapshot.Wire.read(mut r)?,
+            pointer_foreground: engine.snapshot.Wire.read(mut r)?,
+            pointer_background: engine.snapshot.Wire.read(mut r)?,
+            tek_foreground: engine.snapshot.Wire.read(mut r)?,
+            tek_background: engine.snapshot.Wire.read(mut r)?,
+            tek_cursor: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+const ANSI: [(u8, u8, u8); 16] = [
+    (0x00, 0x00, 0x00),
+    (0xcd, 0x00, 0x00),
+    (0x00, 0xcd, 0x00),
+    (0xcd, 0xcd, 0x00),
+    (0x00, 0x00, 0xee),
+    (0xcd, 0x00, 0xcd),
+    (0x00, 0xcd, 0xcd),
+    (0xe5, 0xe5, 0xe5),
+    (0x7f, 0x7f, 0x7f),
+    (0xff, 0x00, 0x00),
+    (0x00, 0xff, 0x00),
+    (0xff, 0xff, 0x00),
+    (0x5c, 0x5c, 0xff),
+    (0xff, 0x00, 0xff),
+    (0x00, 0xff, 0xff),
+    (0xff, 0xff, 0xff),
+]
+
+priv fn cube_level(v: u64) -> u8 { if v == 0 { 0 } else { (55 + v * 40).to_u8() } }
+
+impl std.Default for Palette {
+    /// xterm's colors: 16 ANSI colors, the 6x6x6 cube and a 24-step gray ramp.
+    fn default() -> Self {
+        let colors: Vec<Rgb> = Vec.with_capacity(256)
+        for c in ANSI { colors.push(Rgb.new(c.0, c.1, c.2)) }
+        for i in 0..216u64 {
+            colors.push(Rgb.new(cube_level(i / 36), cube_level(i / 6 % 6), cube_level(i % 6)))
+        }
+        for i in 0..24u64 {
+            let v = (8 + i * 10).to_u8()
+            colors.push(Rgb.new(v, v, v))
+        }
+        Palette { colors, foreground: Rgb.new(0xe5, 0xe5, 0xe5), background: Rgb.new(0, 0, 0) }
+    }
+}
+
+/// Parses `rgb:r/g/b` (1-4 hex digits per channel), `#rgb`, `#rrggbb`, `#rrrgggbbb`,
+/// `#rrrrggggbbbb` or `rgbi:r/g/b` (0.0-1.0 each, clipped), ignoring a kitty `@alpha`
+/// suffix. X11 color names are not known.
+pub fn parse_color(spec: [u8]) -> Option<Rgb> {
+    if !spec.is_valid_utf8() { return .None }
+    let end: u64 = 0
+    while end < spec.len() && spec[end] != '@' { end += 1 }
+    let color = spec[..end]
+    if color.starts_with(b"rgbi:") { return three_channels(color[5..], true) }
+    if color.starts_with(b"rgb:") { return three_channels(color[4..], false) }
+    if !color.starts_with(b"#") { return .None }
+    let hex = color[1..]
+    if hex.is_empty() || hex.len() % 3 != 0 || hex.len() > 12 { return .None }
+    let n = hex.len() / 3
+    let .Some(r) = high_channel(hex[..n]) else { return .None }
+    let .Some(g) = high_channel(hex[n..2 * n]) else { return .None }
+    let .Some(b) = high_channel(hex[2 * n..]) else { return .None }
+    .Some(Rgb.new(r, g, b))
+}
+
+/// `r/g/b`, each a fraction (`rgbi:`) or a hex channel (`rgb:`).
+priv fn three_channels(rest: [u8], fractions: bool) -> Option<Rgb> {
+    let out: [u8; 3] = [0; 3]
+    let from: u64 = 0
+    for i in 0..3u64 {
+        let to = from
+        while to < rest.len() && rest[to] != '/' { to += 1 }
+        if (to == rest.len()) != (i == 2) { return .None }
+        let part = rest[from..to]
+        let channel = if fractions { fraction(part) } else { scale(part) }
+        let .Some(v) = channel else { return .None }
+        out[i] = v
+        from = to + 1
+    }
+    .Some(Rgb.new(out[0], out[1], out[2]))
+}
+
+priv fn fraction(part: [u8]) -> Option<u8> {
+    let v = std.num.parse_f32_bytes(part) catch { std.Malformed { .. } => return .None }
+    if !std.f32.is_finite(v) { return .None }
+    .Some(std.f32.round(std.f32.clamp(v, 0.0, 1.0) * 255.0).to_u8())
+}
+
+/// In `#` forms the digits are the high bits of each channel.
+priv fn high_channel(digits: [u8]) -> Option<u8> {
+    if digits[0] == '+' { return .None }
+    let .Some(v) = hex_value(digits) else { return .None }
+    .Some((match digits.len() {
+        1 => v << 4,
+        2 => v,
+        3 => v >> 4,
+        _ => v >> 8,
+    }).to_u8())
+}
+
+/// Scales a 1-4 digit hex channel to 8 bits.
+priv fn scale(digits: [u8]) -> Option<u8> {
+    if digits.is_empty() || digits.len() > 4 { return .None }
+    let .Some(v) = hex_value(digits) else { return .None }
+    let max = (1u32 << (4 * digits.len()).to_u32()) - 1
+    .Some(((v * 255 + max / 2) / max).to_u8())
+}
+
+/// Up to four digits; like Rust's `from_str_radix`, a `+` may lead them.
+priv fn hex_value(digits: [u8]) -> Option<u32> {
+    let from: u64 = if digits.len() > 1 && digits[0] == '+' { 1 } else { 0 }
+    let v: u32 = 0
+    for i in from..digits.len() {
+        let b = std.text.ascii_lower(digits[i])
+        if b >= '0' && b <= '9' { v = v << 4 | (b - '0').to_u32() }
+        else if b >= 'a' && b <= 'f' { v = v << 4 | (b - 'a' + 10).to_u32() }
+        else { return .None }
+    }
+    .Some(v)
+}
+
+test "color specs" {
+    assert parse_color(b"rgb:ff/80/00") == .Some(Rgb.new(255, 128, 0))
+    assert parse_color(b"rgb:f/8/0") == .Some(Rgb.new(255, 136, 0))
+    assert parse_color(b"rgb:ffff/0000/8080") == .Some(Rgb.new(255, 0, 128))
+    assert parse_color(b"#ff8000") == .Some(Rgb.new(255, 128, 0))
+    assert parse_color(b"#f80") == .Some(Rgb.new(0xf0, 0x80, 0))
+    assert parse_color(b"#ffff80000000") == .Some(Rgb.new(255, 128, 0))
+    assert parse_color(b"rgb:ff/80") is .None
+    assert parse_color(b"rgb:ff/80/00/00") is .None
+    assert parse_color(b"rgbi:1/0.5/0") == .Some(Rgb.new(255, 128, 0))
+    assert parse_color(b"rgbi:2/-1/1e-9") == .Some(Rgb.new(255, 0, 0))
+    assert parse_color(b"rgbi:nan/0/0") is .None
+    assert parse_color(b"rgbi:inf/0/0") is .None
+    assert parse_color(b"#ff0000@0.5") == .Some(Rgb.new(255, 0, 0))
+    assert parse_color(b"red") is .None
+    assert parse_color(b"#12345") is .None
+}
+
+test "default palette matches xterm" {
+    let p: Palette = std.Default.default()
+    assert p.colors.len() == 256
+    assert p.colors[16] == Rgb.new(0, 0, 0)
+    assert p.colors[196] == Rgb.new(255, 0, 0)
+    assert p.colors[231] == Rgb.new(255, 255, 255)
+    assert p.colors[232] == Rgb.new(8, 8, 8)
+    assert p.colors[255] == Rgb.new(238, 238, 238)
+}

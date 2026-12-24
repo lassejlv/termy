@@ -1,0 +1,81 @@
+/// Horizontal tab stops.
+namespace engine.terminal
+
+pub struct TabStops { bits: Vec<u64>, cols: u16 }
+
+impl engine.snapshot.Wire for TabStops {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.bits, mut w)
+        engine.snapshot.Wire.write(x.cols, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        TabStops { bits: engine.snapshot.Wire.read(mut r)?, cols: engine.snapshot.Wire.read(mut r)? }
+    }
+}
+
+const TAB_INTERVAL: u16 = 8
+
+pub fn TabStops.new(cols: u16) -> TabStops {
+    let tabs = TabStops { bits: Vec.filled((cols.to_u64() + 63) / 64, 0), cols }
+    tabs.reset_from(0)
+    tabs
+}
+
+/// Default stops every 8 columns from `start` on.
+priv fn TabStops.reset_from(mut t: TabStops, start: u16) {
+    for x in start..t.cols { t.set(x, x % TAB_INTERVAL == 0 && x > 0) }
+}
+
+pub fn TabStops.resize(mut t: TabStops, cols: u16) {
+    let old = t.cols
+    let words = (cols.to_u64() + 63) / 64
+    t.bits.truncate(words)
+    while t.bits.len() < words { t.bits.push(0) }
+    t.cols = cols
+    if cols > old { t.reset_from(old) }
+}
+
+pub fn TabStops.set(mut t: TabStops, x: u16, on: bool) {
+    if x >= t.cols { return }
+    let word = x.to_u64() / 64
+    let bit = 1u64 << (x % 64)
+    if on { t.bits[word] |= bit } else { t.bits[word] &= ~bit }
+}
+
+pub fn TabStops.clear_all(mut t: TabStops) { for word in mut t.bits { word = 0 } }
+
+pub fn TabStops.is_set(t: TabStops, x: u16) -> bool { t.bits[x.to_u64() / 64] & 1u64 << (x % 64) != 0 }
+
+/// Next stop after `x`, or `limit` when none comes first.
+pub fn TabStops.next(t: TabStops, x: u16, limit: u16) -> u16 {
+    let c = x + 1
+    while c < limit {
+        if t.is_set(c) { return c }
+        c += 1
+    }
+    std.num.max(limit, x)
+}
+
+/// Previous stop before `x`, or `limit` when none comes first.
+pub fn TabStops.prev(t: TabStops, x: u16, limit: u16) -> u16 {
+    let c = x
+    while c > limit {
+        c -= 1
+        if t.is_set(c) { return c }
+    }
+    std.num.min(limit, x)
+}
+
+test "default stops and resize" {
+    let t = TabStops.new(20)
+    assert t.next(0, 19) == 8
+    assert t.next(8, 19) == 16
+    assert t.next(16, 19) == 19
+    assert t.prev(16, 0) == 8
+    assert t.prev(3, 0) == 0
+    t.clear_all()
+    t.set(5, true)
+    t.resize(30)
+    assert t.next(0, 29) == 5
+    assert t.next(5, 29) == 24
+}

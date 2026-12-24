@@ -1,0 +1,38 @@
+/// What programs may only do with the user's consent: the switches the embedder sets (config
+/// `[security]`), each off by default where the harm is real.
+namespace engine.terminal
+
+/// Escape sequences that can hurt the user, and whether programs may use them.
+@derive(Copy, Eq, Show)
+pub struct SecurityPolicy {
+    /// XTWINOPS 20 and 21 report the real icon label and title. A known injection vector: a
+    /// title a program, or a file shown with `cat`, set is typed back into the shell's input.
+    /// Off, the reports are empty, as xterm's are by default.
+    allow_title_report: bool = false,
+    /// DECUDK may define what the shifted function keys send. Off, definitions are ignored.
+    allow_udk: bool = false,
+    /// OSC 50 may change the font (`Event.FontChange`).
+    allow_font_change: bool = true,
+    /// OSC 46 and DEC mode 46 may log the program's output to a file it names
+    /// (`Event.LogFile`, `Event.Logging`): writing to any path the user can.
+    allow_log_file: bool = false,
+}
+
+impl std.Default for SecurityPolicy { fn default() -> Self { SecurityPolicy {} } }
+
+impl engine.snapshot.Wire for SecurityPolicy {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.allow_title_report, mut w)
+        engine.snapshot.Wire.write(x.allow_udk, mut w)
+        engine.snapshot.Wire.write(x.allow_font_change, mut w)
+        engine.snapshot.Wire.write(x.allow_log_file, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        SecurityPolicy {
+            allow_title_report: engine.snapshot.Wire.read(mut r)?,
+            allow_udk: engine.snapshot.Wire.read(mut r)?,
+            allow_font_change: engine.snapshot.Wire.read(mut r)?,
+            allow_log_file: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
