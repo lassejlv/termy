@@ -125,19 +125,29 @@ pub fn Terminal.change_rect_attributes(mut t: Terminal, params: engine.parser.Pa
     for i in 4..params.len() { codes.push(params.get(i) ?? 0) }
     if codes.is_empty() { codes.push(0) }
     let end = t.cols() - 1
+    // The style of the cell before and what it became: neighbors mostly share theirs.
+    let from = engine.style.StyleId.DEFAULT
+    let id = from
+    let changed = false
     for y in r.top..r.bottom + 1 {
         let x0 = if rect || y == r.top { r.left } else { 0 }
         let x1 = if rect || y == r.bottom { r.right } else { end }
+        // Cells this loop writes past `shown` are behind it, so the length stays right.
+        let shown = t.grid.row(y).cells().len()
         for x in x0..x1 + 1 {
-            let old = t.grid.row(y).cell(x)
+            let at = x.to_u64()
+            let old = if at < shown { t.grid.stored_cell(y, at) } else { engine.cell.Cell.BLANK }
             if old.flags().contains(engine.cell.CellFlags.WIDE_SPACER) { continue }
             if old.is_empty() && !rect { continue }
-            let key = StyleKey {}
-            if t.styles.try_get(old.style().id) is .Some(k) { key = k.to_owned() }
-            for code in codes { change_attrs(mut key.style.attrs, code, reverse) }
-            let id = t.intern_style(key)
+            if old.style() != from || !changed {
+                from = old.style()
+                let key = StyleKey {}
+                if t.styles.try_get(from.id) is .Some(k) { key = k.to_owned() }
+                for code in codes { change_attrs(mut key.style.attrs, code, reverse) }
+                id = t.intern_style(key)
+                changed = true
+            }
             let content = if old.is_empty() { ' ' } else { old.content() }
-            let at = x.to_u64()
             let row = t.grid.row_mut(y)
             let cells = row.cells_for_write(at, at + 1)
             cells[0] = engine.cell.Cell.new(content, id, old.flags())

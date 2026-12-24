@@ -48,10 +48,9 @@ pub fn Grid.prepare_resize(mut g: Grid, cols: u16, limit: u64) {
 
 pub fn Grid.new(cols: u16, rows: u16, max_history: u64) -> Grid {
     let grid = Grid.empty(cols, rows, max_history)
-    for _ in 0..rows {
-        let slot = grid.alloc_slot()
-        grid.lines.push_back(slot)
-    }
+    grid.cells = Vec.filled(cols.to_u64() * rows.to_u64(), engine.cell.Cell.BLANK)
+    grid.meta = Vec.filled(rows.to_u64(), RowMeta {})
+    for slot in 0..rows { grid.lines.push_back(slot.to_u32()) }
     grid
 }
 
@@ -164,6 +163,10 @@ pub fn Grid.erase_tail(mut g: Grid, y: u16, x: u16) {
     }
     g.meta[slot].flags = meta.flags & ~WRAPPED
 }
+
+/// The stored cell at `x`, `y`, whether the row's length and size show it or not.
+@inline(always)
+pub fn Grid.stored_cell(g: Grid, y: u16, x: u64) -> engine.cell.Cell { g.cells[g.slot_of(y) * g.cols.to_u64() + x] }
 
 /// [`RowMut.add_marks`] of screen row `y`.
 pub fn Grid.add_marks(mut g: Grid, y: u16, marks: ShellMarks, exit: Option<u8>) {
