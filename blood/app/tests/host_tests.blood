@@ -123,6 +123,28 @@ test "translucent colors, borders and shadows are Rune's bytes" {
     }
 }
 
+/// The theme picker's swatch: bars 2.5 points wide, 2 apart. And a border under a pixel.
+priv fn bars(_s: (), mut v: ui.View<()>) {
+    v.stack("root", ui.Box.fill()) { mut v =>
+        let _ = v.paint_rect(box(0.0, 0.0, 400.0, 300.0, rgb(0u8, 0u8, 0u8, 1.0)))
+        for i in 0u64..4 {
+            let _ = v.paint_rect(ui.PaintRect { radius: 1.0, ..box(40.0 + i.to_f32() * 4.5, 20.0, 2.5, 12.0, WHITE) })
+        }
+        let _ = v.paint_rect(ui.PaintRect { radius: 4.0, border_w: 0.5, border_color: WHITE, ..box(80.3, 20.3, 20.0, 20.0, ui.Color.clear()) })
+    }
+}
+
+test "boxes and borders are whole pixels, as in Rune" {
+    provide { ui.WindowHost } {
+        let .Some(px) = pixels(bars) else { return }
+        let row = ""
+        for x in 38u64..58 { row.push(match at(px, x, 26).0 { 0 => ".", 255 => "#", _ => "?" }) }
+        assert row == "..###..##..###..##.."
+        assert at(px, 79, 30).0 == 0 && at(px, 80, 30).0 == 255 && at(px, 81, 30).0 == 0
+        assert at(px, 98, 30).0 == 0 && at(px, 99, 30).0 == 255 && at(px, 100, 30).0 == 0
+    }
+}
+
 /// Fonts for what the text's own lacks: the colour font for emoji, whole sequences at once, and
 /// words that run right to left with all their letters.
 test "emoji sequences and right-to-left words draw whole" {

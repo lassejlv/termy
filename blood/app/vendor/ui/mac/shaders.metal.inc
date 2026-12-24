@@ -28,6 +28,9 @@ struct QuadVOut {
     uint   iid        [[flat]];
     float4 fill       [[flat]];
     float4 second_ink [[flat]];
+    // Termy: the box and its border's width on whole pixels.
+    float4 rect       [[flat]];
+    float  border     [[flat]];
 };
 
 struct TriVOut {
@@ -115,13 +118,30 @@ static inline bool clip_reject(float4 c, float2 pt) {
            pt.y < c.y || pt.y >= c.y + c.w;
 }
 
+// Termy: a box draws from whole pixels to whole pixels, each edge on its nearest, as Rune's do
+// (pixel_snap/edges.rs). One half a pixel across or more keeps a pixel, a thinner one its own edges.
+static inline float4 on_pixels(float4 r, float scale) {
+    float2 origin = round(r.xy * scale * 64.0f) / 64.0f;
+    float2 end = round((r.xy + r.zw) * scale * 64.0f) / 64.0f;
+    float2 lo = floor(origin + 0.5f);
+    float2 hi = max(floor(end + 0.5f), lo + 1.0f);
+    bool2 whole = end - origin >= float2(0.5f);
+    return float4(select(r.xy, lo / scale, whole), select(r.zw, (hi - lo) / scale, whole));
+}
+
+// Termy: a border is whole pixels wide, rounded down but never under one, as in Rune.
+static inline float line_width(float w, float scale) {
+    return w > 0.0f ? max(floor(w * scale + 1.0f / 64.0f), 1.0f) / scale : w;
+}
+
 // Exact 4-corner CSG intersection clip coverage in [0, 1].
 // All-zero rect is unclipped (1.0); max(radii) <= 0.01 keeps the exact AABB fast path (0 or 1).
 // Inherited radii are never shrunk to the sub-rect, avoiding bleed on short lines/nested clips
 // and eliminating midline discontinuities when r_i > min(w, h) * 0.5.
 static inline float clip_coverage(ClipRect cr, float2 pt, float aa) {
-    float4 c = cr.rect;
-    if (!any(c != 0.0f)) return 1.0f;
+    if (!any(cr.rect != 0.0f)) return 1.0f;
+    // 'aa' is half a pixel, in points.
+    float4 c = on_pixels(cr.rect, 0.5f / aa);
     float x0 = c.x, y0 = c.y, x1 = c.x + c.z, y1 = c.y + c.w;
     if (!(c.z > 0.0f && c.w > 0.0f && c.z < 1e9f && c.w < 1e9f) ||
         !(pt.x >= x0 && pt.x <= x1 && pt.y >= y0 && pt.y <= y1)) {
@@ -252,10 +272,11 @@ vertex QuadVOut quad_vs(
     // Only a plain rect casts a shadow: a glass quad keeps its rim light in the shadow lanes.
     float pad  = (q.kind == 0u && blur > 0.01f && float(q.shadow.w) > 0.001f) ? (blur * 2.4f + abs(dy) + 2.0f) : 1.5f;
 
-    float x0 = q.rect.x - pad;
-    float y0 = q.rect.y - pad;
-    float x1 = q.rect.x + q.rect.z + pad;
-    float y1 = q.rect.y + q.rect.w + pad;
+    float4 rect = on_pixels(q.rect, max(u.scale, 1.0f));
+    float x0 = rect.x - pad;
+    float y0 = rect.y - pad;
+    float x1 = rect.x + rect.z + pad;
+    float y1 = rect.y + rect.w + pad;
 
     float2 corners[6] = {
         float2(x0, y0), float2(x1, y0), float2(x0, y1),
@@ -269,6 +290,8 @@ vertex QuadVOut quad_vs(
     out.iid = iid;
     out.fill = ink(q.fill);
     out.second_ink = ink(q.second_ink);
+    out.rect = rect;
+    out.border = line_width(float(q.border.x), max(u.scale, 1.0f));
     return out;
 }
 
@@ -294,8 +317,8 @@ fragment QuadFOut quad_fs(
         discard_fragment();
     }
 
-    float2 center = q.rect.xy + q.rect.zw * 0.5f;
-    float2 half_sz = q.rect.zw * 0.5f;
+    float2 center = in.rect.xy + in.rect.zw * 0.5f;
+    float2 half_sz = in.rect.zw * 0.5f;
     float2 p = pt - center;
     float rad = quad_corner_radius(p, q.radii);
     float max_rad = max(max(float(q.radii.x), float(q.radii.y)), max(float(q.radii.z), float(q.radii.w)));
@@ -306,8 +329,8 @@ fragment QuadFOut quad_fs(
     // bounds against `pt` (avoiding `center +/- half_sz` rounding drift) so adjacent quads share
     // an exact boundary with zero 1px gaps or double-blended seams.
     float fill_cov = (max_rad <= 0.01f)
-        ? ((pt.x >= q.rect.x && pt.x < q.rect.x + q.rect.z &&
-            pt.y >= q.rect.y && pt.y < q.rect.y + q.rect.w) ? 1.0f : 0.0f)
+        ? ((pt.x >= in.rect.x && pt.x < in.rect.x + in.rect.z &&
+            pt.y >= in.rect.y && pt.y < in.rect.y + in.rect.w) ? 1.0f : 0.0f)
         : clamp(0.5f - d / (2.0f * aa), 0.0f, 1.0f);
 
     // Vibrancy hole: punch alpha (or replace with optional translucent tint) via dual-source
@@ -365,7 +388,7 @@ fragment QuadFOut quad_fs(
             hi_tint = unpre / mx;
         }
 
-        float ny = clamp((pt.y - q.rect.y) / max(q.rect.w, 1.0f), 0.0f, 1.0f);
+        float ny = clamp((pt.y - in.rect.y) / max(in.rect.w, 1.0f), 0.0f, 1.0f);
         float4 out_col = in.fill * fill_cov;
         if (wash > 0.0005f) {
             float sheen = exp(-ny * 5.2f) * wash * fill_cov;
@@ -407,10 +430,10 @@ fragment QuadFOut quad_fs(
     if (q.kind == 5u) {
         if (fill_cov <= 0.0005f) discard_fragment();
         float t = (float(q.shadow.x) > 0.5f)
-            ? clamp((pt.y - q.rect.y) / max(q.rect.w, 1.0f), 0.0f, 1.0f)
-            : clamp((pt.x - q.rect.x) / max(q.rect.z, 1.0f), 0.0f, 1.0f);
+            ? clamp((pt.y - in.rect.y) / max(in.rect.w, 1.0f), 0.0f, 1.0f)
+            : clamp((pt.x - in.rect.x) / max(in.rect.z, 1.0f), 0.0f, 1.0f);
         float4 grad = mix(in.fill, in.second_ink, t);
-        float bw = float(q.border.x);
+        float bw = in.border;
         float rim_a = float(q.shadow.y);
         float ra = 0.0f;
         if (bw > 0.01f && rim_a > 0.001f) {
@@ -432,7 +455,7 @@ fragment QuadFOut quad_fs(
         float4 radii = clamp(float4(q.radii), float4(0.0f), float4(min(half_sz.x, half_sz.y))) * u.scale;
         under = box_shadow(sp, half_sz * u.scale, max(float(q.shadow.x) * 0.5f * u.scale, 0.01f), radii) * float(q.shadow.w);
     }
-    float bw = float(q.border.x);
+    float bw = in.border;
     float4 edge = in.second_ink;
     float4 over = in.fill * fill_cov;
     if (bw > 0.01f && edge.a > 0.001f) {

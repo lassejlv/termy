@@ -128,6 +128,22 @@ fn to_ndc(pt: vec2<f32>) -> vec4<f32> {
     return vec4<f32>((pt.x / vp.x) * 2.0 - 1.0, 1.0 - (pt.y / vp.y) * 2.0, 0.0, 1.0);
 }
 
+// Termy: a box draws from whole pixels to whole pixels, each edge on its nearest, as Rune's do
+// (pixel_snap/edges.rs). One half a pixel across or more keeps a pixel, a thinner one its own edges.
+fn on_pixels(r: vec4<f32>) -> vec4<f32> {
+    let origin = round(r.xy * u.scale * 64.0) / 64.0;
+    let end = round((r.xy + r.zw) * u.scale * 64.0) / 64.0;
+    let lo = floor(origin + 0.5);
+    let hi = max(floor(end + 0.5), lo + 1.0);
+    let whole = end - origin >= vec2<f32>(0.5);
+    return vec4<f32>(select(r.xy, lo / u.scale, whole), select(r.zw, (hi - lo) / u.scale, whole));
+}
+
+// Termy: a border is whole pixels wide, rounded down but never under one, as in Rune.
+fn line_width(w: f32) -> f32 {
+    return select(w, max(floor(w * u.scale + 1.0 / 64.0), 1.0) / u.scale, w > 0.0);
+}
+
 // Per-instance scissor clip in points: all-zero is none, and one with no area hides the instance.
 fn clipped(c: vec4<f32>, pt: vec2<f32>) -> bool {
     if (all(c == vec4<f32>(0.0))) { return false; }
@@ -139,8 +155,8 @@ fn clipped(c: vec4<f32>, pt: vec2<f32>) -> bool {
 // Inherited radii are never shrunk to the sub-rect, avoiding bleed on short lines/nested clips
 // and eliminating midline discontinuities when r_i > min(w, h) * 0.5.
 fn clip_coverage(cr: ClipRect, pt: vec2<f32>, aa: f32) -> f32 {
-    let c = cr.rect;
-    if (all(c == vec4<f32>(0.0))) { return 1.0; }
+    if (all(cr.rect == vec4<f32>(0.0))) { return 1.0; }
+    let c = on_pixels(cr.rect);
     let x0 = c.x;
     let y0 = c.y;
     let x1 = c.x + c.z;
@@ -237,6 +253,9 @@ struct QuadVOut {
     @location(1) @interpolate(flat) iid: u32,
     @location(2) @interpolate(flat) fill: vec4<f32>,
     @location(3) @interpolate(flat) second_ink: vec4<f32>,
+    // Termy: the box and its border's width on whole pixels.
+    @location(4) @interpolate(flat) rect: vec4<f32>,
+    @location(5) @interpolate(flat) border: f32,
 }
 
 @vertex
@@ -245,8 +264,9 @@ fn quad_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     let sh = f16x4(q.shadow);
     // Only a plain rect casts a shadow: a glass quad keeps its rim light in the shadow lanes.
     let pad = select(1.5, sh.x * 2.4 + abs(sh.y) + 2.0, q.kind == 0u && sh.x > 0.01 && sh.w > 0.001);
-    let lo = q.rect.xy - vec2<f32>(pad);
-    let hi = q.rect.xy + q.rect.zw + vec2<f32>(pad);
+    let rect = on_pixels(q.rect);
+    let lo = rect.xy - vec2<f32>(pad);
+    let hi = rect.xy + rect.zw + vec2<f32>(pad);
     var corners = array<vec2<f32>, 6>(
         vec2<f32>(lo.x, lo.y), vec2<f32>(hi.x, lo.y), vec2<f32>(lo.x, hi.y),
         vec2<f32>(hi.x, lo.y), vec2<f32>(hi.x, hi.y), vec2<f32>(lo.x, hi.y),
@@ -257,6 +277,8 @@ fn quad_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     out.iid = iid;
     out.fill = ink(q.fill);
     out.second_ink = ink(q.second_ink);
+    out.rect = rect;
+    out.border = line_width(f16x4(q.border).x);
     return out;
 }
 
@@ -274,8 +296,8 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
     } else if (clipped(q.clip, in.pt)) {
         discard;
     }
-    let half_sz = q.rect.zw * 0.5;
-    let p = in.pt - (q.rect.xy + half_sz);
+    let half_sz = in.rect.zw * 0.5;
+    let p = in.pt - (in.rect.xy + half_sz);
     let r4 = f16x4(q.radii);
     let rad = quad_corner_radius(p, r4);
     let max_rad = max(max(r4.x, r4.y), max(r4.z, r4.w));
@@ -332,7 +354,7 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         }
         var col = fill * fill_cov;
         if (lit.z > 0.0005) {
-            let ny = clamp((in.pt.y - q.rect.y) / max(q.rect.w, 1.0), 0.0, 1.0);
+            let ny = clamp((in.pt.y - in.rect.y) / max(in.rect.w, 1.0), 0.0, 1.0);
             let sheen = exp(-ny * 5.2) * lit.z * fill_cov;
             col = vec4<f32>(col.rgb + hi * sheen, clamp(col.a + sheen * 0.4, 0.0, 1.0));
         }
@@ -363,14 +385,13 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
     if (q.kind == 5u) {
         if (fill_cov <= 0.0005) { discard; }
         let gsh = f16x4(q.shadow);
-        let gb = f16x4(q.border);
-        let tx = clamp((in.pt.x - q.rect.x) / max(q.rect.z, 1.0), 0.0, 1.0);
-        let ty = clamp((in.pt.y - q.rect.y) / max(q.rect.w, 1.0), 0.0, 1.0);
+        let tx = clamp((in.pt.x - in.rect.x) / max(in.rect.z, 1.0), 0.0, 1.0);
+        let ty = clamp((in.pt.y - in.rect.y) / max(in.rect.w, 1.0), 0.0, 1.0);
         let t = select(tx, ty, gsh.x > 0.5);
         let grad = mix(fill, in.second_ink, t);
         var ra = 0.0;
-        if (gb.x > 0.01 && gsh.y > 0.001) {
-            let ring = clamp(fill_cov - clamp(0.5 - (d + gb.x) / (2.0 * aa), 0.0, 1.0), 0.0, 1.0);
+        if (in.border > 0.01 && gsh.y > 0.001) {
+            let ring = clamp(fill_cov - clamp(0.5 - (d + in.border) / (2.0 * aa), 0.0, 1.0), 0.0, 1.0);
             ra = clamp(gsh.y * ring, 0.0, 1.0);
         }
         let gcol = (vec4<f32>(ra, ra, ra, ra) + grad * max(fill_cov - ra, 0.0)) * clip_cov;
@@ -385,7 +406,7 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         let radii = min(max(r4, vec4<f32>(0.0)), vec4<f32>(min(half_sz.x, half_sz.y))) * u.scale;
         under = box_shadow(sp, half_sz * u.scale, max(shadow.x * 0.5 * u.scale, 0.01), radii) * shadow.w;
     }
-    let bw = f16x4(q.border).x;
+    let bw = in.border;
     let edge = in.second_ink;
     var over = fill * fill_cov;
     if (bw > 0.01 && edge.a > 0.001) {
@@ -420,8 +441,8 @@ fn vibrancy_fs(in: QuadVOut) -> @location(0) vec4<f32> {
     } else if (clipped(q.clip, in.pt)) {
         discard;
     }
-    let half_sz = q.rect.zw * 0.5;
-    let p = in.pt - (q.rect.xy + half_sz);
+    let half_sz = in.rect.zw * 0.5;
+    let p = in.pt - (in.rect.xy + half_sz);
     let r4 = f16x4(q.radii);
     let rad = quad_corner_radius(p, r4);
     let max_rad = max(max(r4.x, r4.y), max(r4.z, r4.w));
