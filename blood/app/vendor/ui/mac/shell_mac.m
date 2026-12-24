@@ -2027,6 +2027,11 @@ static bool visit_pick_reopen_shell(void *ptr, void *ctx_ptr) {
     mac_note_app(UI_NOTE_REOPEN, flag ? 1 : 0, 0, nil);
     return YES;
 }
+// Termy: a click on a system notification, which ui.desktop's Notification Center delegate hears.
+- (void)notificationClicked:(NSNotification *)n {
+    NSString *ident = n.userInfo[@"id"], *action = n.userInfo[@"action"];
+    if (ident) mac_note_app(UI_NOTE_CLICK, 0, 0, @[ ident, action ?: @"" ]);
+}
 // Termy: links and files the system opens with the app, at launch too.
 - (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)urls {
     (void)application;
@@ -2215,6 +2220,9 @@ static void ensure_app_initialized(void) {
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     g_app_delegate = [[UiAppDelegate alloc] init];
     [NSApp setDelegate:g_app_delegate];
+    // ui.desktop is a package of its own; its name for this is BLOOD_DESKTOP_NOTIF_CLICKED.
+    [[NSNotificationCenter defaultCenter] addObserver:g_app_delegate selector:@selector(notificationClicked:)
+                                                 name:@"BloodDesktopNotificationClicked" object:nil];
     build_native_menus(); // Termy: termy_menu.inc
     [NSApp finishLaunching];
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;

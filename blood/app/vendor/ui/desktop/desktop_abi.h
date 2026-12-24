@@ -127,6 +127,20 @@ int32_t blood_ui_desktop_notify(
     uint32_t has_identifier, const uint8_t *identifier, uint64_t identifier_len
 );
 
+/* Termy: `blood_ui_desktop_notify` with a choice of sound and buttons. `actions` holds each button's
+ * identifier and its label, every string ended by a zero byte; at most ten show. A click
+ * is queued as before, and also posted on the main thread as the NSNotification
+ * `BLOOD_DESKTOP_NOTIF_CLICKED`, with "id" and "action" (empty for the body) in its userInfo.
+ */
+#define BLOOD_DESKTOP_NOTIF_CLICKED "BloodDesktopNotificationClicked"
+int32_t blood_ui_desktop_notify_with(
+    const uint8_t *title, uint64_t title_len,
+    const uint8_t *body, uint64_t body_len,
+    uint32_t has_subtitle, const uint8_t *subtitle, uint64_t subtitle_len,
+    uint32_t has_identifier, const uint8_t *identifier, uint64_t identifier_len,
+    uint32_t sound, const uint8_t *actions, uint64_t actions_len
+);
+
 /* Dismisses any pending or delivered local notification matching `identifier`.
  * `identifier` must be non-empty valid UTF-8 with no embedded NUL (at most
  * `BLOOD_DESKTOP_MAX_INPUT_BYTES`). On macOS, requires a bundled `.app` with a bundle

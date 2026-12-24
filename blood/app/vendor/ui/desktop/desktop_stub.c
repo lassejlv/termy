@@ -87,6 +87,18 @@ int32_t blood_ui_desktop_notify(
     return BLOOD_DESKTOP_ERR_UNSUPPORTED;
 }
 
+int32_t blood_ui_desktop_notify_with(
+    const uint8_t *title, uint64_t title_len,
+    const uint8_t *body, uint64_t body_len,
+    uint32_t has_subtitle, const uint8_t *subtitle, uint64_t subtitle_len,
+    uint32_t has_identifier, const uint8_t *identifier, uint64_t identifier_len,
+    uint32_t sound, const uint8_t *actions, uint64_t actions_len
+) {
+    (void)sound; (void)actions; (void)actions_len;
+    return blood_ui_desktop_notify(title, title_len, body, body_len, has_subtitle, subtitle, subtitle_len,
+        has_identifier, identifier, identifier_len);
+}
+
 int32_t blood_ui_desktop_dismiss_notification(const uint8_t *identifier, uint64_t identifier_len) {
     (void)identifier;
     (void)identifier_len;

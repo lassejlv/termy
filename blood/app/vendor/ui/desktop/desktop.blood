@@ -81,6 +81,11 @@ pub struct Notification {
     /// Optional non-empty identifier returned by `poll_notification_click` when clicked.
     /// When `.None`, the host assigns a generated identifier.
     identifier: Option<str> = .None,
+    /// Termy: whether it makes a sound.
+    sound: bool = true,
+    /// Termy: its buttons, each its identifier and its label. `ui.Note.NotificationClick` says which
+    /// was clicked.
+    actions: Vec<(str, str)> = [],
 }
 
 /// Capability-gated host service for optional desktop integrations.
@@ -263,6 +268,10 @@ pub fn validate_notification(note: Notification) fails { Error } {
     validate_opt_text("subtitle", note.subtitle)?
     if note.identifier is .Some(id) {
         validate_notification_identifier(id)?
+    }
+    for a in note.actions {
+        validate_notification_identifier(a.0)?
+        validate_text("action", a.1)?
     }
 }
 

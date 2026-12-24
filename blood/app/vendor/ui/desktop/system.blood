@@ -69,6 +69,19 @@ pub extern service DesktopSys {
         identifier: [u8],
     ) -> i32 = "blood_ui_desktop_notify"
 
+    /// Termy: with a choice of sound, and buttons as pairs of strings each ended by a zero byte.
+    @target(os = "macos", os = "linux", os = "windows")
+    fn notify_with(
+        title: [u8],
+        body: [u8],
+        has_subtitle: u32,
+        subtitle: [u8],
+        has_identifier: u32,
+        identifier: [u8],
+        sound: u32,
+        actions: [u8],
+    ) -> i32 = "blood_ui_desktop_notify_with"
+
     @target(os = "macos", os = "linux", os = "windows")
     fn dismiss_notification(identifier: [u8]) -> i32 = "blood_ui_desktop_dismiss_notification"
 
@@ -303,7 +316,15 @@ pub layer Host.Live: Host needs { DesktopSys } {
         let sub: view str = opt_to_str_view(note.subtitle)
         let has_id: u32 = if note.identifier is .Some(_) { 1u32 } else { 0u32 }
         let ident: view str = opt_to_str_view(note.identifier)
-        let rc: i32 = DesktopSys.notify(note.title, note.body, has_sub, sub, has_id, ident)
+        let actions: Vec<u8> = []
+        for a in note.actions {
+            actions.push_bytes(a.0)
+            actions.push(0u8)
+            actions.push_bytes(a.1)
+            actions.push(0u8)
+        }
+        let sound: u32 = if note.sound { 1u32 } else { 0u32 }
+        let rc: i32 = DesktopSys.notify_with(note.title, note.body, has_sub, sub, has_id, ident, sound, actions.view_of())
         if rc != DESKTOP_OK { fail status_to_error(rc) }
     }
 

@@ -906,6 +906,12 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
             }
             if (payload != nil) {
                 desktop_notif_clicks_push(payload);
+                // Termy: which button it was, for the window host to pass on.
+                bool on_body = [response.actionIdentifier isEqualToString:UNNotificationDefaultActionIdentifier];
+                NSDictionary *what = @{ @"id" : ident, @"action" : on_body ? @"" : response.actionIdentifier };
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [[NSNotificationCenter defaultCenter] postNotificationName:@BLOOD_DESKTOP_NOTIF_CLICKED object:nil userInfo:what];
+                });
             }
         } @catch (NSException *ex) {
             (void)ex;
@@ -915,6 +921,21 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
             }
         }
     }
+}
+// Termy: shown while the app is in front too, as Rune shows them; the app decides when to post.
+- (void)userNotificationCenter:(__unused UNUserNotificationCenter *)center
+       willPresentNotification:(UNNotification *)notification
+         withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completionHandler {
+    UNNotificationPresentationOptions options = notification.request.content.sound != nil ? UNNotificationPresentationOptionSound : 0;
+    if (@available(macOS 11.0, *)) {
+        options |= UNNotificationPresentationOptionList | UNNotificationPresentationOptionBanner;
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        options |= UNNotificationPresentationOptionAlert;
+#pragma clang diagnostic pop
+    }
+    completionHandler(options);
 }
 @end
 
@@ -1222,11 +1243,61 @@ static int32_t desktop_notify_on_main(UNNotificationRequest *req) {
     }
 }
 
+// Termy: a notification's buttons are a category of its own, one for each set of them. The center
+// holds one set of categories, replaced whole, so all made this run go with each new one; past the
+// cap the oldest goes, and what is still shown of it keeps its text without the buttons.
+#define BLOOD_DESKTOP_CATEGORY_CAP 64u
+
+static NSArray<UNNotificationAction *> *desktop_parse_actions(const uint8_t *ptr, uint64_t len, NSMutableString *key) {
+    NSMutableArray<NSString *> *strings = [NSMutableArray array];
+    uint64_t from = 0u;
+    for (uint64_t i = 0u; i < len; i++) {
+        if (ptr[i] != 0u) continue;
+        NSString *one = [[NSString alloc] initWithBytes:ptr + from length:(NSUInteger)(i - from) encoding:NSUTF8StringEncoding];
+        if (one == nil) return nil;
+        [strings addObject:one];
+        from = i + 1u;
+    }
+    NSMutableArray<UNNotificationAction *> *actions = [NSMutableArray array];
+    for (NSUInteger i = 0u; i + 1u < strings.count && actions.count < 10u; i += 2u) {
+        // No options: the app does not come forward, and the action itself decides.
+        [actions addObject:[UNNotificationAction actionWithIdentifier:strings[i] title:strings[i + 1u] options:0]];
+        [key appendFormat:@"%lu:%@%lu:%@", (unsigned long)strings[i].length, strings[i], (unsigned long)strings[i + 1u].length, strings[i + 1u]];
+    }
+    return actions;
+}
+
+/* Must run exclusively on the main queue/thread. */
+static void desktop_register_category_on_main(UNNotificationCategory *category) {
+    static NSMutableArray<UNNotificationCategory *> *kept = nil;
+    if (kept == nil) kept = [NSMutableArray array];
+    for (UNNotificationCategory *one in kept) {
+        if ([one.identifier isEqualToString:category.identifier]) return;
+    }
+    if (kept.count >= BLOOD_DESKTOP_CATEGORY_CAP) [kept removeObjectAtIndex:0];
+    [kept addObject:category];
+    @try {
+        [desktop_notification_center() setNotificationCategories:[NSSet setWithArray:kept]];
+    } @catch (__unused NSException *ex) {
+    }
+}
+
 int32_t blood_ui_desktop_notify(
     const uint8_t *title_ptr, uint64_t title_len,
     const uint8_t *body_ptr, uint64_t body_len,
     uint32_t has_subtitle, const uint8_t *subtitle_ptr, uint64_t subtitle_len,
     uint32_t has_identifier, const uint8_t *identifier_ptr, uint64_t identifier_len
+) {
+    return blood_ui_desktop_notify_with(title_ptr, title_len, body_ptr, body_len, has_subtitle, subtitle_ptr, subtitle_len,
+        has_identifier, identifier_ptr, identifier_len, 1u, NULL, 0u);
+}
+
+int32_t blood_ui_desktop_notify_with(
+    const uint8_t *title_ptr, uint64_t title_len,
+    const uint8_t *body_ptr, uint64_t body_len,
+    uint32_t has_subtitle, const uint8_t *subtitle_ptr, uint64_t subtitle_len,
+    uint32_t has_identifier, const uint8_t *identifier_ptr, uint64_t identifier_len,
+    uint32_t sound, const uint8_t *actions_ptr, uint64_t actions_len
 ) {
     if (has_subtitle == 0u && subtitle_len != 0) return BLOOD_DESKTOP_ERR_INVALID_ARG;
     if (has_identifier == 0u && identifier_len != 0) return BLOOD_DESKTOP_ERR_INVALID_ARG;
@@ -1256,6 +1327,13 @@ int32_t blood_ui_desktop_notify(
         if (!desktop_can_use_notifications()) {
             return BLOOD_DESKTOP_ERR_NO_BUNDLE;
         }
+        UNNotificationCategory *category = nil;
+        if (actions_ptr != NULL && actions_len > 0u) {
+            NSMutableString *key = [NSMutableString stringWithString:@"termy."];
+            NSArray<UNNotificationAction *> *actions = desktop_parse_actions(actions_ptr, actions_len, key);
+            if (actions == nil) return BLOOD_DESKTOP_ERR_INVALID_ARG;
+            category = [UNNotificationCategory categoryWithIdentifier:key actions:actions intentIdentifiers:@[] options:0];
+        }
         /* Build the immutable request from ARC-owned NSStrings before any async dispatch. */
         UNNotificationRequest *req = nil;
         @try {
@@ -1263,7 +1341,8 @@ int32_t blood_ui_desktop_notify(
             content.title = title;
             content.body = body;
             if (subtitle != nil) content.subtitle = subtitle;
-            content.sound = [UNNotificationSound defaultSound];
+            if (sound != 0u) content.sound = [UNNotificationSound defaultSound];
+            if (category != nil) content.categoryIdentifier = category.identifier;
             NSString *reqId = (identifier != nil) ? identifier : [[NSUUID UUID] UUIDString];
             req = [UNNotificationRequest requestWithIdentifier:reqId content:content trigger:nil];
         } @catch (__unused NSException *ex) {
@@ -1271,10 +1350,12 @@ int32_t blood_ui_desktop_notify(
         }
         if (req == nil) return BLOOD_DESKTOP_ERR_FAILED;
         if ([NSThread isMainThread]) {
+            if (category != nil) desktop_register_category_on_main(category);
             return desktop_notify_on_main(req);
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             @autoreleasepool {
+                if (category != nil) desktop_register_category_on_main(category);
                 (void)desktop_notify_on_main(req);
             }
         });
