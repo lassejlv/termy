@@ -105,15 +105,16 @@ priv fn Grid.hot_line(g: Grid, index: u64) -> RowView {
     RowView.new(g.cells.view_of()[slot * cols..(slot + 1) * cols], g.cols, g.meta[slot])
 }
 
-/// The written cells of line `index` when it is not packed, else none. A `RowView` is a dozen words
+/// [`RowView.cells`] of line `index` when it is not packed, else none. A `RowView` is a dozen words
 /// to copy and drop, which a scan over all of history notices.
 @inline
 pub fn Grid.hot_cells(g: Grid, index: u64) -> [engine.cell.Cell] {
     let cold = g.cold.len()
     if index < cold { return g.cells.view_of()[0..0] }
     let slot = g.lines.slots[g.lines.at(index - cold)].to_u64()
-    let from = slot * g.cols.to_u64()
-    g.cells.view_of()[from..from + std.num.min(g.meta[slot].len, g.cols).to_u64()]
+    let cols = g.cols.to_u64()
+    let cells = g.cells.view_of()[slot * cols..(slot + 1) * cols]
+    cells[..shown(cells, g.cols, g.meta[slot])]
 }
 
 /// Line `index` of [`Grid.line`], decoding a cold line into `scratch`: for passes over every line.

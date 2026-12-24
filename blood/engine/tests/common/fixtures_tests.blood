@@ -2,15 +2,20 @@
 /// `include_bytes!` in the Rust tests). Tests that call this run under `provide { std.sys.Host }`.
 namespace engine.tests.common
 
-/// The bytes of `crates/engine/<path>`, from any working directory inside the repository.
-pub fn fixture(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Where `crates/engine/<path>` is, from any working directory inside the repository.
+pub fn fixture_path(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let up = ""
     for _ in 0..8u64 {
         let full = "${up}crates/engine/$path"
-        if std.sys.Fs.exists(full)? { return std.sys.Fs.read(full)? }
+        if std.sys.Fs.exists(full)? { return full }
         up.push("../")
     }
     fail std.sys.io(.NotFound, path)
+}
+
+/// The bytes of `crates/engine/<path>`.
+pub fn fixture(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read(fixture_path(path)?)?
 }
 
 pub fn fixture_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {

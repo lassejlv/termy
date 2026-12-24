@@ -940,7 +940,7 @@ pub struct RemotePane {
 }
 
 /// What a `RemotePane` holds on to.
-struct PaneLink { terminal: std.sync.Shared<std.sync.Mutex<engine.terminal.Terminal>>, input: std.sync.Shared<Outbox> }
+struct PaneLink { terminal: std.sync.Shared<std.sync.Mutex<Vec<engine.terminal.Terminal>>>, input: std.sync.Shared<Outbox> }
 
 priv fn PaneLink.close(move l: PaneLink) needs { std.os.Libc } {
     let PaneLink { terminal, input } = move l
@@ -974,7 +974,7 @@ pub fn RemotePane.cwd(p: RemotePane) -> Option<str> { p.cwd.clone() }
 pub fn RemotePane.with_terminal<R>(p: RemotePane, f: (mut engine.terminal.Terminal) -> R) -> R needs { std.os.Libc } {
     let link = p.link()
     defer link.close()
-    std.sync.Shared.with_mutex(link.terminal) { mut t => watched(mut t, f) }
+    std.sync.Shared.with_mutex(link.terminal) { mut all => watched(mut all[0], f) }
 }
 
 /// Automatic replies are the host's to send.

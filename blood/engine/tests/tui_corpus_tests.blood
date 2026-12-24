@@ -2,7 +2,8 @@
 /// text, attribute, cursor and mode snapshot. Streams live in the Rust crate's
 /// `tests/data/tui/<name>.txt`: `#` comment lines, then `size C R`, `cell W H` (pixels), `out <bytes>`
 /// (escapes \e \r \n \t \\ \xNN) and `resize C R` lines, then `--- snapshot` and the expected
-/// snapshot. The Rust test writes the snapshots (`TERMY_BLESS=1`); this one only reads them.
+/// snapshot. To rewrite the snapshots from the current engine:
+/// `TERMY_BLESS=1 BLOOD_NO_VERDICT_CACHE=1 blood test engine.tests.tui_corpus`.
 namespace engine.tests.tui_corpus
 
 const MARKER: str = "\n--- snapshot\n"
@@ -275,13 +276,31 @@ priv fn fnv(bytes: [u8]) -> u64 {
     h
 }
 
-priv fn check(name: str) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound, std.Malformed, std.Overflow } {
-    let file = engine.tests.common.fixture_text("tests/data/tui/$name.txt")?
-    let parts = std.text.split_once(file, MARKER)?
+priv fn check(name: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.NotFound, std.Malformed, std.Overflow } {
+    let path = engine.tests.common.fixture_path("tests/data/tui/$name.txt")?
+    let file = std.sys.Fs.read_text(path)?
+    let end = file.find(MARKER) ?? file.len()
+    let stream: view str = file[..end]
+    let actual = snapshot(replay(stream)?)
+    if std.sys.Env.var("TERMY_BLESS") is .Some(_) {
+        std.sys.Fs.write(path, std.bytes.of_str(blessed(stream, actual)))?
+        return
+    }
+    if end == file.len() { dbg("$name: no snapshot; run with TERMY_BLESS=1") }
+    assert end < file.len()
     // By line, so a failure shows the line rather than two whole screens.
-    let (actual, expected) = (snapshot(replay(parts.before)?).split("\n"), parts.after.split("\n"))
+    let committed = file[end + MARKER.len()..].clone()
+    let (actual, expected) = (actual.split("\n"), committed.split("\n"))
     for i in 0..std.num.min(actual.len(), expected.len()) { assert actual[i] == expected[i] }
     assert actual.len() == expected.len()
+}
+
+/// The file with `actual` as its snapshot.
+priv fn blessed(stream: str, actual: str) -> str {
+    let out = trim_end(stream)
+    out.push(MARKER)
+    out.push(actual)
+    out
 }
 
 test "alt screen" { provide { std.sys.Host } { check("alt-screen")? } }

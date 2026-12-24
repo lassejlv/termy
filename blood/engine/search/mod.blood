@@ -602,3 +602,25 @@ priv fn packed_screen(cols: u16, input: str, pack: bool) -> engine.terminal.Term
     if pack { while t.compact(1024) {} }
     t
 }
+
+test "the hidden half of a double width row is not searched" {
+    // "efgh" stays stored under the right half, where the row reads as blank.
+    let t = engine.terminal.Terminal.new(engine.terminal.TerminalOptions { cols: 8, rows: 2, sip: engine.intern.fixed_key() })
+    t.feed(b"abcdefghi\x1b[1;1H\x1b#6wxyb")
+    assert t.viewport_row(0).wrapped() && t.viewport_row(0).cells().len() == 4
+    assert (count(t, "b "), count(t, "be"), count(t, "efgh"), count(t, "i")) == (1, 0, 0, 1)
+}
+
+test "an empty row after a wrapped one holds no text" {
+    // The wide character left a spacer at the end of row 0 and wrapped; erasing it empties row 1.
+    // Rust's ASCII scan reads one blank past the end of such a row, its regexes do not.
+    let t = engine.terminal.Terminal.new(engine.terminal.TerminalOptions { cols: 5, rows: 3, sip: engine.intern.fixed_key() })
+    t.feed("a\x1b[4C中\x1b[2K")
+    assert t.viewport_row(0).wrapped() && t.viewport_row(1).cells().is_empty()
+    assert count(t, "  ") == 2
+}
+
+priv fn count(t: engine.terminal.Terminal, text: str) -> u64 {
+    let .Some(query) = Query.new(text, .Sensitive) else { return 0 }
+    t.search_all(query).len()
+}

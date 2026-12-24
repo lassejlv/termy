@@ -160,8 +160,9 @@ pub fn failed(socket: std.os.Fd, msg: str) needs { std.os.Libc } fails { server.
     server.wire.send(socket, bytes)?
 }
 
-/// A pane as the desktop keeps it. `key` stays the same for the life of the mirror.
-pub struct Mirror { id: u32, key: u64, terminal: std.sync.Shared<std.sync.Mutex<engine.terminal.Terminal>>, cwd: Option<str> }
+/// A pane as the desktop keeps it. `key` stays the same for the life of the mirror. The lock guards
+/// one terminal in a `Vec`: it moves its value out and back, and a `Terminal` is 14 KB.
+pub struct Mirror { id: u32, key: u64, terminal: std.sync.Shared<std.sync.Mutex<Vec<engine.terminal.Terminal>>>, cwd: Option<str> }
 
 priv fn Mirror.close(move m: Mirror) {
     let Mirror { terminal, .. } = move m
@@ -301,13 +302,13 @@ priv fn Receiver.read_pane(mut r: Receiver, mut reader: server.wire.Reader, sock
         }
         next.set_mirror()
         if r.mirror(id) is .Some(at) {
-            std.sync.Shared.with_mutex(r.layout.panes[at].terminal) { mut old => replace(mut old, move next, move effects)? }
+            std.sync.Shared.with_mutex(r.layout.panes[at].terminal) { mut all => replace(mut all[0], move next, move effects)? }
         } else {
             server.effects.deliver(mut next, move effects)?
             r.layout.panes.push(Mirror {
                 id,
                 key: std.sync.next_unique_id(),
-                terminal: std.sync.Shared.new_mutex(move next),
+                terminal: std.sync.Shared.new_mutex<Vec<engine.terminal.Terminal>>([move next]),
                 cwd: if cwd.is_empty() { .None } else { .Some(cwd) },
             })
         }
@@ -317,10 +318,10 @@ priv fn Receiver.read_pane(mut r: Receiver, mut reader: server.wire.Reader, sock
     }
     let .Some(at) = r.mirror(id) else { fail server.wire.invalid() }
     let changes = server.wire.Reader { data: std.mem.take(mut r.data) }
-    let pack = std.sync.Shared.with_mutex(r.layout.panes[at].terminal) { mut t => update(mut t, mut changes, move effects)? }
+    let pack = std.sync.Shared.with_mutex(r.layout.panes[at].terminal) { mut all => update(mut all[0], mut changes, move effects)? }
     r.data = std.mem.take(mut changes.data)
     if pack {
-        while std.sync.Shared.with_mutex(r.layout.panes[at].terminal, { mut t => t.compact(1024) }) {}
+        while std.sync.Shared.with_mutex(r.layout.panes[at].terminal, { mut all => all[0].compact(1024) }) {}
     }
 }
 
