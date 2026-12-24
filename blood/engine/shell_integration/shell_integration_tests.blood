@@ -185,3 +185,51 @@ test "features are passed to the scripts" {
         assert names == ["cwd"]
     }
 }
+
+/// What the terminal knows after one command.
+struct Landed { exit: Option<u8>, prompted: bool, command_line: Option<str>, cwd: Option<str> }
+
+/// Runs `false` in `shell` until its command mark arrives.
+priv fn land(session: engine.session.Session, wakes: engine.session.Wakes) -> Option<Landed> needs { std.os.Libc } {
+    session.write(b"false\r")
+    let cwd: Option<str> = .None
+    let deadline = engine.time.Instant.now().plus(TIMEOUT)
+    loop {
+        let (events, landed) = session.with_terminal { mut t => (t.drain_events(), finished_command(t)) }
+        for event in events { if event is .Cwd(path) { cwd = .Some(path.clone()) } }
+        if landed is .Some(l) { return .Some(Landed { exit: l.exit, prompted: l.prompted, command_line: l.command_line.clone(), cwd }) }
+        if !wakes.next(deadline.since(engine.time.Instant.now())) { return .None }
+    }
+}
+
+priv fn finished_command(t: engine.terminal.Terminal) -> Option<Landed> {
+    let .Some(command) = t.last_command() else { return .None }
+    if !command.finished { return .None }
+    let line: Option<str> = if t.command_line() is .Some(l) { .Some(l.to_owned()) } else { .None }
+    .Some(Landed { exit: command.exit, prompted: command.prompt is .Some(_), command_line: line, cwd: .None })
+}
+
+test "marks and cwd land in the engine" {
+    provide { engine.session.Live } {
+        for shell in ["bash", "zsh", "fish"] {
+            if !installed(shell) { continue }
+            let dir = std.r#test.TempDir.with_prefix("termy-si-engine")?
+            defer dir.close_quiet()
+            let home = make_home(dir, [])?
+            let opts = engine.session.SessionOptions {
+                pty: options(shell, [], home, []),
+                terminal: engine.terminal.TerminalOptions { sip: engine.intern.fixed_key() },
+            }
+            let wakes = engine.session.Wakes.new()
+            defer wakes.close()
+            let session = engine.session.Session.spawn(move opts, wakes.callback())?
+            let landed = land(session, wakes)
+            session.close()
+            let .Some(l) = landed else { assert shell == "finished a command"; return }
+            // OSC 133;C cmdline
+            let line: Option<str> = if shell == "fish" { l.command_line.clone() } else { .Some("false") }
+            assert (shell.clone(), l.exit, l.prompted) == (shell.clone(), .Some(1), true)
+            assert (shell.clone(), l.command_line.clone(), l.cwd.clone()) == (shell.clone(), line, .Some(home.clone()))
+        }
+    }
+}
