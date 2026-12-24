@@ -114,3 +114,186 @@ pub fn SelectionState.new(move separators: str) -> SelectionState { SelectionSta
 
 /// Ends the selection (screen switch, width change), keeping the separators.
 pub fn SelectionState.clear(mut s: SelectionState) { s.current = .None }
+
+namespace engine.terminal
+
+/// The selection, unless there is none or its first line has left the scrollback.
+pub fn Terminal.selection(t: Terminal) -> Option<engine.selection.Selection> {
+    let .Some(sel) = t.selection.current else { return .None }
+    if sel.first_line() >= t.lines().0 { .Some(sel) } else { .None }
+}
+
+/// Starts a selection at `at` (an absolute line, see [`Terminal.lines`]; points past
+/// the lines or columns are clamped to them): a word or line mode one covers its word or
+/// line at once.
+pub fn Terminal.select(mut t: Terminal, at: engine.search.Point, mode: engine.selection.SelectionMode) {
+    let anchor = engine.selection.clamp(t, at)
+    let span: Option<(engine.search.Point, engine.search.Point)> = match mode {
+        .Simple | .Block => .None,
+        .Word | .Line => .Some(engine.selection.expand(t, anchor, anchor, mode)),
+    }
+    t.selection.current = .Some(engine.selection.Selection { mode, anchor, span })
+}
+
+/// Extends the selection from where it started to `to`.
+pub fn Terminal.select_to(mut t: Terminal, to: engine.search.Point) {
+    let .Some(sel) = t.selection() else {
+        t.selection.clear()
+        return
+    }
+    let to = engine.selection.clamp(t, to)
+    let a = sel.anchor
+    let simple = sel.mode is .Simple | .Block
+    let span: Option<(engine.search.Point, engine.search.Point)> = if simple && to == a && sel.span is .None {
+        .None
+    } else if sel.mode == .Block {
+        .Some((
+            engine.search.Point { line: std.num.min(a.line, to.line), col: std.num.min(a.col, to.col) },
+            engine.search.Point { line: std.num.max(a.line, to.line), col: std.num.max(a.col, to.col) },
+        ))
+    } else if to < a {
+        .Some(engine.selection.expand(t, to, a, sel.mode))
+    } else {
+        .Some(engine.selection.expand(t, a, to, sel.mode))
+    }
+    t.selection.current = .Some(engine.selection.Selection { mode: sel.mode, anchor: a, span })
+}
+
+pub fn Terminal.clear_selection(mut t: Terminal) { t.selection.clear() }
+
+/// The characters besides whitespace that end a word.
+pub fn Terminal.word_separators(t: Terminal) -> view str { t.selection.separators }
+
+pub fn Terminal.set_word_separators(mut t: Terminal, separators: str) { t.selection.separators = separators.clone() }
+
+/// The selected text. Wide characters and grapheme clusters come whole, soft-wrapped rows
+/// join without a newline (keeping the blanks at the wrap), and every other line ends with
+/// a newline and loses its trailing blanks; a block gives its columns of each line.
+pub fn Terminal.selection_text(t: Terminal) -> str {
+    let out = ""
+    let .Some(sel) = t.selection() else { return out }
+    let .Some((a, b)) = sel.span else { return out }
+    let cols = t.cols()
+    for line in a.line..b.line + 1 {
+        let .Some(row) = t.line_row(line) else { continue }
+        let (from, to) = sel.columns(line, cols) ?? (0, 0)
+        if from > 0 && row.cell(from).flags().contains(engine.cell.CellFlags.WIDE_SPACER) { from -= 1 }
+        if sel.mode != .Block && row.wrapped() && to == cols {
+            for x in from..to { engine.selection.push_cell(t, mut out, row.cell(x)) }
+            continue
+        }
+        let text = ""
+        for x in from..to { engine.selection.push_cell(t, mut text, row.cell(x)) }
+        let end = text.len()
+        while end > 0 && text.byte(end - 1) == ' ' { end -= 1 }
+        out.push(text[..end])
+        if line != b.line { out.push("\n") }
+    }
+    out
+}
+
+namespace engine.selection
+
+pub fn push_cell(t: engine.terminal.Terminal, mut out: str, cell: engine.cell.Cell) {
+    if engine.search.is_spacer(cell) { return }
+    if t.grapheme(cell) is .Some(cluster) { out.push(cluster) } else { out.push_char(std.text.Char(cell.char() ?? ' ')) }
+}
+
+/// `p` moved onto the nearest existing line and column, so a selection never spans
+/// lines that don't exist (walking those made `selection_text` run for ever).
+pub fn clamp(t: engine.terminal.Terminal, p: engine.search.Point) -> engine.search.Point {
+    let (first, end) = t.lines()
+    engine.search.Point { line: std.num.clamp(p.line, first, end - 1), col: std.num.min(p.col, t.cols() - 1) }
+}
+
+/// Grows `a..=b` (`a <= b`) to what `mode` selects.
+pub fn expand(t: engine.terminal.Terminal, a: engine.search.Point, b: engine.search.Point, mode: SelectionMode) -> (engine.search.Point, engine.search.Point) {
+    match mode {
+        .Simple | .Block => (cell_start(t, a), cell_end(t, b)),
+        .Word => (word_edge(t, a, false), word_edge(t, b, true)),
+        .Line => {
+            let (start, end) = t.lines()
+            let first = a.line
+            while first > start && wraps(t, first - 1) { first -= 1 }
+            let last = b.line
+            while last + 1 < end && wraps(t, last) { last += 1 }
+            (engine.search.Point { line: first, col: 0 }, engine.search.Point { line: last, col: t.cols() - 1 })
+        }
+    }
+}
+
+/// Whether absolute `line`, an existing one, continues on the next one (a soft wrap).
+priv fn wraps(t: engine.terminal.Terminal, line: u64) -> bool { t.grid.meta(line - t.lines().0).wrapped() }
+
+priv fn flags(t: engine.terminal.Terminal, p: engine.search.Point) -> engine.cell.CellFlags {
+    let .Some(row) = t.line_row(p.line) else { return engine.cell.CellFlags.EMPTY }
+    row.cell(p.col).flags()
+}
+
+/// `p`, moved onto the wide character whose right half it is.
+priv fn cell_start(t: engine.terminal.Terminal, p: engine.search.Point) -> engine.search.Point {
+    if p.col > 0 && flags(t, p).contains(engine.cell.CellFlags.WIDE_SPACER) { engine.search.Point { col: p.col - 1, ..p } } else { p }
+}
+
+/// `p`, moved onto the right half of the wide character it starts.
+priv fn cell_end(t: engine.terminal.Terminal, p: engine.search.Point) -> engine.search.Point {
+    if p.col + 1 < t.cols() && flags(t, p).contains(engine.cell.CellFlags.WIDE) { engine.search.Point { col: p.col + 1, ..p } } else { p }
+}
+
+/// What a cell is to word selection.
+@derive(Copy, Eq)
+enum Class {
+    Blank,
+    Separator,
+    Word,
+    /// The right half of a wide character, or the blank a wide character left at a wrap:
+    /// part of whatever is around it.
+    Spacer,
+}
+
+priv fn class(t: engine.terminal.Terminal, cell: engine.cell.Cell) -> Class {
+    if engine.search.is_spacer(cell) { return .Spacer }
+    if t.grapheme(cell) is .Some(_) { return .Word }
+    let .Some(c) = cell.char() else { return .Blank }
+    if std.text.is_whitespace(std.text.Char(c)) { return .Blank }
+    for s in t.word_separators().chars() { if s == c { return .Separator } }
+    .Word
+}
+
+/// The next cell toward newer (`forward`) or older text, across a soft wrap.
+priv fn step(t: engine.terminal.Terminal, p: engine.search.Point, forward: bool) -> Option<engine.search.Point> {
+    let last = t.cols() - 1
+    let (start, end) = t.lines()
+    if forward {
+        if p.col < last { return .Some(engine.search.Point { col: p.col + 1, ..p }) }
+        if p.line + 1 < end && wraps(t, p.line) { return .Some(engine.search.Point { line: p.line + 1, col: 0 }) }
+    } else {
+        if p.col > 0 { return .Some(engine.search.Point { col: p.col - 1, ..p }) }
+        if p.line > start && wraps(t, p.line - 1) { return .Some(engine.search.Point { line: p.line - 1, col: last }) }
+    }
+    .None
+}
+
+/// The first (or last, with `forward`) cell of the word around `p`, following it across
+/// soft wraps; `p` itself when it is a blank or a separator.
+priv fn word_edge(t: engine.terminal.Terminal, p: engine.search.Point, forward: bool) -> engine.search.Point {
+    let p = cell_start(t, p)
+    // Kept while the walk is on it: a packed row is decoded by every `line_row`.
+    let .Some(row) = t.line_row(p.line) else { return p }
+    if class(t, row.cell(p.col)) != .Word { return p }
+    let edge = p
+    let at = p
+    while step(t, at, forward) is .Some(next) {
+        if next.line != at.line {
+            let .Some(other) = t.line_row(next.line) else { break }
+            row = move other
+        }
+        match class(t, row.cell(next.col)) {
+            .Word => edge = next,
+            .Spacer => {}
+            .Blank | .Separator => break,
+        }
+        at = next
+    }
+    if forward { cell_end(t, edge) } else { edge }
+}

@@ -1,0 +1,248 @@
+namespace engine.tests.search
+
+priv fn query(text: str, case: engine.search.Case) -> engine.search.Query {
+    let q = engine.search.Query.new(text, case)
+    assert q is .Some(_)
+    match move q {
+        .Some(q) => q,
+        .None => engine.search.Query { chars: [], prefix: [], fold: false, ascii: .None, regex: .None },
+    }
+}
+
+priv fn at(line: u64, col: u16) -> engine.search.Point { engine.search.Point { line, col } }
+
+priv fn run(cols: u16, rows: u16, input: str) -> engine.terminal.Terminal { engine.tests.common.run(cols, rows, input) }
+
+priv fn scrolling(cols: u16, rows: u16, scrollback_lines: u64) -> engine.terminal.Terminal {
+    engine.terminal.Terminal.new(engine.terminal.TerminalOptions { cols, rows, scrollback_lines, sip: engine.intern.fixed_key() })
+}
+
+priv fn found(t: engine.terminal.Terminal, text: str, case: engine.search.Case) -> Vec<(u64, u16, u64, u16)> {
+    [(m.start.line, m.start.col, m.end.line, m.end.col) for m in t.search_all(query(text, case))]
+}
+
+test "empty repeat work and quantifier depth are bounded" {
+    assert (try engine.search.Query.regex("(){1000}{1000}{1000}", .Sensitive)) is .Err(_)
+    let deep = "x"
+    for _ in 0..20000u64 { deep.push("*") }
+    assert (try engine.search.Query.regex(deep, .Sensitive)) is .Err(_)
+}
+
+test "finds every occurrence in screen order" {
+    let t = run(20, 4, "foo bar foo\r\nbarfoo\r\nfo o")
+    assert found(t, "foo", .Sensitive) == [(0, 0, 0, 2), (0, 8, 0, 10), (1, 3, 1, 5)]
+    assert found(t, "o o", .Sensitive) == [(2, 1, 2, 3)]
+    assert engine.search.Query.new("", .Sensitive) is .None
+}
+
+test "case modes" {
+    let t = run(30, 2, "Error error ERROR\r\nÉcole école")
+    assert found(t, "error", .Sensitive).len() == 1
+    assert found(t, "error", .Insensitive).len() == 3
+    assert found(t, "error", .Smart).len() == 3
+    assert found(t, "Error", .Smart).len() == 1
+    assert found(t, "école", .Smart).len() == 2
+    assert found(t, "École", .Smart).len() == 1
+}
+
+test "soft wrapped rows are one line" {
+    // "hello world" wraps after "hello wo" at 8 columns.
+    let t = run(8, 3, "hello world\r\nworld")
+    assert found(t, "world", .Sensitive) == [(0, 6, 1, 2), (2, 0, 2, 4)]
+    // A hard line break does not join lines.
+    let hard = run(8, 3, "hello wo\r\nrld")
+    assert found(hard, "world", .Sensitive).is_empty()
+}
+
+test "wide characters and clusters match whole cells" {
+    let t = run(20, 2, "a中文b e\u{301}x é")
+    // Columns: a=0, 中=1-2, 文=3-4, b=5, space=6, e+U+0301=7, x=8, space=9, é=10.
+    assert found(t, "中文b", .Sensitive) == [(0, 1, 0, 5)]
+    assert found(t, "a中", .Sensitive) == [(0, 0, 0, 1)]
+    assert found(t, "e\u{301}x", .Sensitive) == [(0, 7, 0, 8)]
+    // A cluster is matched whole: its base alone does not match.
+    assert found(t, "ex", .Sensitive).is_empty()
+    assert found(t, "é", .Sensitive) == [(0, 10, 0, 10)]
+    // ASCII text does not match across a wide character.
+    assert found(t, "ab", .Sensitive).is_empty()
+}
+
+test "wide character wrapped to the next row" {
+    // At 4 columns "abc" leaves one column, too narrow for 中: it wraps.
+    let t = run(4, 3, "abc中d")
+    assert found(t, "c中d", .Sensitive) == [(0, 2, 1, 2)]
+}
+
+test "blanks inside a row are spaces" {
+    let t = run(20, 2, "a\x1b[5Gb")
+    assert found(t, "a   b", .Sensitive) == [(0, 0, 0, 4)]
+}
+
+/// Every match, stepping with `search` from the previous one.
+priv fn stepped(t: engine.terminal.Terminal, q: engine.search.Query, direction: engine.search.Direction) -> Vec<engine.search.Match> {
+    let out: Vec<engine.search.Match> = []
+    let from: Option<engine.search.Point> = .None
+    while t.search(q, from, direction) is .Some(m) {
+        out.push(m)
+        from = .Some(m.start)
+    }
+    out
+}
+
+test "next and previous from a position" {
+    let t = run(20, 4, "x1 x2\r\nx3\r\n\r\nx4")
+    let q = query("x", .Sensitive)
+    assert [m.start for m in stepped(t, q, .Forward)] == [at(0, 0), at(0, 3), at(1, 0), at(3, 0)]
+    assert [m.start for m in stepped(t, q, .Backward)] == [at(3, 0), at(1, 0), at(0, 3), at(0, 0)]
+    assert t.search(q, .Some(at(3, 0)), .Forward) is .None
+}
+
+test "positions survive scrolling and eviction" {
+    let t = scrolling(10, 3, 5)
+    t.feed("zero\r\nneedle\r\ntwo")
+    let needle = query("needle", .Sensitive)
+    assert t.search(needle, .None, .Forward).get()?.start == at(1, 0)
+    for i in 0..4u64 { t.feed("\r\nline $i") }
+    // Scrolled into history: same line number.
+    assert t.search_all(needle)[0].start == at(1, 0)
+    for i in 4..20u64 { t.feed("\r\nline $i") }
+    // Evicted: the numbers of the lines that remain did not shift.
+    assert t.search_all(needle).is_empty()
+    let (start, end) = t.lines()
+    assert end - start == 8
+    assert t.search_all(query("line 19", .Sensitive))[0].start == at(end - 1, 0)
+    assert t.search_all(query("line 15", .Sensitive))[0].start.line == end - 5
+}
+
+/// The text of absolute `line`, without trailing blanks.
+priv fn text(t: engine.terminal.Terminal, line: u64) -> Option<str> {
+    let .Some(row) = t.line_row(line) else { return .None }
+    let out = ""
+    for c in row.cells() { if c.char() is .Some(cp) { out.push_scalar(cp) } }
+    .Some(out.trim_end().clone())
+}
+
+test "rows by absolute line survive eviction" {
+    let t = scrolling(10, 2, 3)
+    t.feed("zero\r\none\r\ntwo")
+    assert text(t, 0) == .Some("zero")
+    assert text(t, 2) == .Some("two")
+    assert text(t, 3) is .None
+    for i in 3..7u64 { t.feed("\r\n$i") }
+    assert t.lines() == (2, 7)
+    // Evicted.
+    assert text(t, 1) is .None
+    assert text(t, 2) == .Some("two")
+    assert text(t, 6) == .Some("6")
+    t.scroll_display(2)
+    // Independent of the viewport.
+    assert text(t, 4) == .Some("4")
+}
+
+test "viewport mapping and scrolling to a line" {
+    let t = run(10, 3, "a\r\nb\r\nc\r\nd\r\ne")
+    assert t.lines() == (0, 5)
+    assert t.viewport_line(0) == 2
+    assert t.line_viewport_row(4) == .Some(2)
+    assert t.line_viewport_row(0) is .None
+    t.scroll_to_line(0)
+    assert t.display_offset() == 2
+    assert t.line_viewport_row(0) == .Some(0)
+    t.scroll_to_line(4)
+    assert t.display_offset() == 0
+    // Lines far past either end scroll to that end without overflowing.
+    t.scroll_to_line(0)
+    t.scroll_to_line((1u64 << 63) + 4)
+    assert t.display_offset() == 0
+    t.scroll_to_line(std.u64.MAX)
+    assert t.display_offset() == 0
+}
+
+priv fn repeated(text: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(text) }
+    out
+}
+
+test "capped rank and visible search preserve wrapped matches" {
+    let t = run(4, 2, repeated("abcd", 90))
+    while t.compact(100) {}
+    let queries: Vec<engine.search.Query> = [
+        query("abcdabcdabcdabcdabcd", .Sensitive),
+        engine.search.Query.regex("a.{18}d", .Sensitive)?,
+    ]
+    for q in queries {
+        let all = t.search_all(q)
+        assert all.len() > 10
+        assert t.search_rank(q, all[1], 3) == (all.len() - 1, 3)
+        assert t.search_rank(q, all[all.len() - 1], 3) == (1, 3)
+        for offset in [0i64, 7, 45, 80] {
+            t.scroll_display(offset - t.display_offset().to_i64())
+            let visible: Vec<engine.search.Match> = []
+            let top = t.viewport_line(0)
+            let expected = [m for m in all if m.end.line >= top && m.start.line < top + 2]
+            expected.truncate(2)
+            t.search_visible(q, 2, mut visible)
+            assert visible == expected
+            t.search_visible(q, 0, mut visible)
+            assert visible.is_empty()
+        }
+    }
+}
+
+test "folded literals include the kelvin sign" {
+    let t = run(10, 2, "kK\u{212a}")
+    assert t.search_all(query("k", .Insensitive)).len() == 3
+}
+
+test "stepping through a long wrapped line agrees with search_all" {
+    let t = scrolling(7, 3, 1000)
+    // One logical line of ~100 rows: matches start on every row, cross row
+    // ends, sit beside wide characters and clusters, and follow a newline.
+    let line = repeated("ab 中é ab\u{301}x 文ab a", 30)
+    t.feed("$line\r\n$line")
+    for needle in ["ab", "a", "b 中", "é a", "文ab", "ab\u{301}", "x 文"] {
+        let q = query(needle, .Sensitive)
+        let all = t.search_all(q)
+        assert all.len() > 10
+        assert (needle.clone(), stepped(t, q, .Forward) == all) == (needle.clone(), true)
+        let back = stepped(t, q, .Backward)
+        back.reverse()
+        assert (needle.clone(), back == all) == (needle.clone(), true)
+    }
+}
+
+/// Where the 1000th match starts, one search at a time.
+priv fn step_1000(t: engine.terminal.Terminal, q: engine.search.Query) -> Option<engine.search.Point> {
+    let from: Option<engine.search.Point> = .None
+    for _ in 0..1000u64 { from = if t.search(q, from, .Forward) is .Some(m) { .Some(m.start) } else { .None } }
+    from
+}
+
+test "stepping through a long wrapped line costs the rows passed" {
+    // A minified file is one logical line through the whole scrollback. Walking
+    // its matches one search at a time must not rescan the line for each one.
+    let t = scrolling(80, 10, 2000)
+    t.feed(repeated("x=1;fü(x);", 16_000))
+    let (start, end) = t.lines()
+    assert end - start > 1500
+    for needle in ["x=", "fü"] {
+        let q = query(needle, .Sensitive)
+        let all = t.search_all(q)
+        assert step_1000(t, q) == .Some(all[999].start)
+        // Best of five, so a busy machine doesn't decide it.
+        let once = std.u64.MAX
+        let steps = std.u64.MAX
+        for _ in 0..5u64 {
+            let a = std.perf.now_ns()
+            let _ = t.search_all(q).len().black_box()
+            let b = std.perf.now_ns()
+            let _ = step_1000(t, q) is .Some(_)
+            let c = std.perf.now_ns()
+            once = std.num.min(once, b - a)
+            steps = std.num.min(steps, c - b)
+        }
+        // Rescanning the line per call costs about 500 passes over it.
+        assert steps < once * 20
+    }
+}

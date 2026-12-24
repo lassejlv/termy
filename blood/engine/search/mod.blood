@@ -495,3 +495,38 @@ priv fn Candidate.any16(k: Candidate, cells: [engine.cell.Cell], at: u64) -> boo
     for i in 0..16u64 { hits |= if k.matches(window[i]) { 1 } else { 0 } }
     hits != 0
 }
+
+/// xorshift64, below `n`, for the random screens of the tests.
+@overflow(wrap)
+priv fn random(mut seed: u64, n: u64) -> u64 {
+    seed ^= seed << 13
+    seed ^= seed >> 7
+    seed ^= seed << 17
+    seed % n
+}
+
+test "ascii scan agrees with the general path" {
+    let pieces = [
+        "ab", "Ab", "a b", " ", "  ", "ba", "aB", "中", "e\u{301}", "\u{1f600}", "\r\n", "\x1b[3C", "x", "bb",
+    ]
+    let seed: u64 = 0x2545_f491_4f6c_dd1d
+    for _ in 0..300u64 {
+        let cols = 3 + random(mut seed, 10).to_u16()
+        let t = engine.terminal.Terminal.new(engine.terminal.TerminalOptions {
+            cols, rows: 4, scrollback_lines: 20, sip: engine.intern.fixed_key(),
+        })
+        let input = ""
+        for _ in 0..80u64 { input.push(pieces[random(mut seed, pieces.len())]) }
+        t.feed(input)
+        for needle in ["a", "b", "ab", "ba", "a b", " a", "b ", "  ", "bb a", "x"] {
+            for case in [Case.Sensitive, Case.Insensitive] {
+                let .Some(fast) = Query.new(needle, case) else { continue }
+                let general = fast.clone()
+                general.ascii = .None
+                assert fast.ascii is .Some(_)
+                let same = t.haystack().find_all(fast) == t.haystack().find_all(general)
+                assert (needle.clone(), input.clone(), cols, same) == (needle.clone(), input.clone(), cols, true)
+            }
+        }
+    }
+}

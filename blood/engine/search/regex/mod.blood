@@ -131,3 +131,45 @@ pub fn Class.matches(class: Class, c: u32) -> bool {
     }
     hit != class.negated
 }
+
+/// xorshift64, below `n`, for the random screens of the tests.
+@overflow(wrap)
+priv fn random(mut seed: u64, n: u64) -> u64 {
+    seed ^= seed << 13
+    seed ^= seed >> 7
+    seed ^= seed << 17
+    seed % n
+}
+
+/// The skip to the literal prefix finds what reading every code point finds.
+test "the prefix scan agrees with the full scan" {
+    let pieces = [
+        "ab", "Ab", "a b", " ", "  ", "ba", "aB", "\u{4e2d}", "e\u{301}", "a\u{301}", "\u{212a}", "k", "\r\n", "\x1b[3C", "x",
+        "bb", "\u{1f600}",
+    ]
+    let patterns = [
+        "ab", "a.", "ab+", "b a", " a", "a\\w", "\\bab", "^ab", "a\\b", "e.", "k", "ka", "  ", " ", "ab|x", "x\\s*b", "a.*b",
+    ]
+    let seed: u64 = 0x2545_f491_4f6c_dd1d
+    for _ in 0..300u64 {
+        let cols = 3 + random(mut seed, 10).to_u16()
+        let t = engine.terminal.Terminal.new(engine.terminal.TerminalOptions {
+            cols, rows: 4, scrollback_lines: 20, sip: engine.intern.fixed_key(),
+        })
+        let input = ""
+        for _ in 0..80u64 { input.push(pieces[random(mut seed, pieces.len())]) }
+        t.feed(input)
+        for pattern in patterns {
+            for fold in [false, true] {
+                let regex = Regex.new(pattern, .Some(fold))?
+                let full = regex.clone()
+                full.program.prefixes.clear()
+                full.program.first = .None
+                let fast = engine.search.Query { chars: [], prefix: [], fold: false, ascii: .None, regex: .Some(Box.new(move regex)) }
+                let slow = engine.search.Query { chars: [], prefix: [], fold: false, ascii: .None, regex: .Some(Box.new(move full)) }
+                let same = t.haystack().find_all(fast) == t.haystack().find_all(slow)
+                assert (pattern.clone(), fold, input.clone(), same) == (pattern.clone(), fold, input.clone(), true)
+            }
+        }
+    }
+}

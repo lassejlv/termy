@@ -1,0 +1,184 @@
+namespace engine.tests.selection
+
+priv fn at(line: u64, col: u16) -> engine.search.Point { engine.search.Point { line, col } }
+
+priv fn run(cols: u16, rows: u16, input: str) -> engine.terminal.Terminal { engine.tests.common.run(cols, rows, input) }
+
+priv fn scrolling(cols: u16, rows: u16, scrollback_lines: u64) -> engine.terminal.Terminal {
+    engine.terminal.Terminal.new(engine.terminal.TerminalOptions { cols, rows, scrollback_lines, sip: engine.intern.fixed_key() })
+}
+
+priv fn select(mut t: engine.terminal.Terminal, from: engine.search.Point, to: engine.search.Point, mode: engine.selection.SelectionMode) -> str {
+    t.select(from, mode)
+    t.select_to(to)
+    t.selection_text()
+}
+
+priv fn word(mut t: engine.terminal.Terminal, p: engine.search.Point) -> str { select(mut t, p, p, .Word) }
+
+test "simple selection runs from cell to cell" {
+    let t = run(20, 3, "first line\r\nsecond line\r\nthird")
+    assert select(mut t, at(0, 6), at(1, 5), .Simple) == "line\nsecond"
+    let sel = t.selection().get()?
+    assert sel.range() == .Some((at(0, 6), at(1, 5)))
+    assert sel.contains(at(0, 6)) && sel.contains(at(0, 19)) && sel.contains(at(1, 0))
+    assert !sel.contains(at(0, 5)) && !sel.contains(at(1, 6)) && !sel.contains(at(2, 0))
+    assert sel.columns(0, 20) == .Some((6, 20))
+    assert sel.columns(1, 20) == .Some((0, 6))
+    assert sel.columns(2, 20) is .None
+    // Dragged back over the anchor: the same cells, the other way.
+    assert select(mut t, at(1, 5), at(0, 6), .Simple) == "line\nsecond"
+    // A click that hasn't moved covers nothing.
+    t.select(at(0, 2), .Simple)
+    t.select_to(at(0, 2))
+    assert t.selection().get()?.range() is .None
+    assert t.selection_text() == ""
+    t.clear_selection()
+    assert t.selection() is .None
+    t.select_to(at(0, 4))
+    // Extending nothing selects nothing.
+    assert t.selection() is .None
+}
+
+test "wide characters and clusters are taken whole" {
+    let t = run(20, 2, "ab漢字cd e\u{301}👍🏽!")
+    // a=0 b=1 漢=2-3 字=4-5 c=6 d=7 space=8 é=9 👍🏽=10-11 !=12
+    assert select(mut t, at(0, 3), at(0, 4), .Simple) == "漢字"
+    assert t.selection().get()?.range() == .Some((at(0, 2), at(0, 5)))
+    assert select(mut t, at(0, 9), at(0, 12), .Simple) == "e\u{301}👍🏽!"
+}
+
+test "trailing blanks go and wrapped rows join" {
+    let t = run(8, 4, "ab   \r\nhello wo\x1b[1mrld\x1b[0m\r\nend")
+    // Row 1 "hello wo" wraps onto row 2 "rld".
+    assert select(mut t, at(0, 0), at(3, 7), .Simple) == "ab\nhello world\nend"
+    // A blank at the wrap is text.
+    let blank = run(4, 3, "abc 1234")
+    assert select(mut blank, at(0, 0), at(1, 3), .Simple) == "abc 1234"
+    // The blank a wide character leaves at the wrap is not.
+    let wide = run(4, 3, "abc漢")
+    assert select(mut wide, at(0, 0), at(1, 3), .Simple) == "abc漢"
+}
+
+test "word selection uses the separators" {
+    let t = run(40, 2, "cargo build --release && (ok) x=1,y")
+    assert word(mut t, at(0, 8)) == "build"
+    assert word(mut t, at(0, 13)) == "--release"
+    assert word(mut t, at(0, 26)) == "ok"
+    // A separator selects itself, and so does a blank.
+    assert word(mut t, at(0, 25)) == "("
+    assert word(mut t, at(0, 5)) == ""
+    assert word(mut t, at(0, 30)) == "x=1"
+    t.set_word_separators("=-,")
+    assert t.word_separators() == "=-,"
+    assert word(mut t, at(0, 30)) == "x"
+    assert word(mut t, at(0, 16)) == "release"
+    assert word(mut t, at(0, 26)) == "(ok)"
+    // Dragging from one word to another takes both whole.
+    t.set_word_separators(engine.selection.DEFAULT_WORD_SEPARATORS)
+    assert select(mut t, at(0, 8), at(0, 1), .Word) == "cargo build"
+}
+
+test "a double click takes a word across a soft wrap" {
+    // "longword" wraps after "lon" at 8 columns; a wide character wrapped leaves a spacer.
+    let t = run(8, 4, "say: lonGword ok\r\nxyzabcd漢字 z")
+    assert word(mut t, at(0, 6)) == "lonGword"
+    assert word(mut t, at(1, 2)) == "lonGword"
+    assert word(mut t, at(2, 1)) == "xyzabcd漢字"
+    // From the right half of 字.
+    assert word(mut t, at(3, 3)) == "xyzabcd漢字"
+}
+
+test "a triple click takes the logical line" {
+    let t = run(8, 5, "one\r\nhello wonderful world\r\nlast")
+    for row in 1..4u64 { assert (row, select(mut t, at(row, 2), at(row, 2), .Line)) == (row, "hello wonderful world") }
+    assert select(mut t, at(0, 1), at(1, 0), .Line) == "one\nhello wonderful world"
+}
+
+test "block selection takes the same columns of each line" {
+    let t = run(20, 4, "abcdef\r\nghij\r\nklmnopqr")
+    assert select(mut t, at(2, 5), at(0, 2), .Block) == "cdef\nij\nmnop"
+    let sel = t.selection().get()?
+    assert sel.mode() == .Block
+    assert sel.range() == .Some((at(0, 2), at(2, 5)))
+    assert sel.contains(at(1, 3)) && !sel.contains(at(1, 6)) && !sel.contains(at(1, 1))
+    assert sel.columns(1, 20) == .Some((2, 6))
+}
+
+test "the selection keeps its text through scrolling and eviction" {
+    let t = scrolling(10, 3, 5)
+    t.feed("zero\r\none\r\ntwo\r\nthree")
+    assert select(mut t, at(1, 0), at(2, 2), .Simple) == "one\ntwo"
+    t.scroll_display(1)
+    for i in 0..4u64 { t.feed("\r\nline $i") }
+    assert t.lines() == (0, 8)
+    // After scrolling.
+    assert t.selection_text() == "one\ntwo"
+    t.feed("\r\nmore")
+    assert t.lines() == (1, 9)
+    // After the line before it left.
+    assert t.selection_text() == "one\ntwo"
+    t.feed("\r\nmore")
+    // Its first line left the scrollback.
+    assert t.selection() is .None
+    assert t.selection_text() == ""
+}
+
+test "a width change ends the selection and a height change keeps it" {
+    let t = run(10, 4, "alpha\r\nbeta\r\ngamma")
+    assert select(mut t, at(1, 0), at(2, 4), .Simple) == "beta\ngamma"
+    t.resize(10, 2)
+    // Rows only move to scrollback.
+    assert t.selection_text() == "beta\ngamma"
+    t.resize(10, 6)
+    assert t.selection_text() == "beta\ngamma"
+    t.resize(4, 6)
+    // Reflow renumbers lines, so a width change ends it.
+    assert t.selection() is .None
+}
+
+test "switching screens and reset end the selection" {
+    let t = run(10, 3, "text")
+    t.select(at(0, 0), .Line)
+    t.feed("\x1b[?1049h")
+    assert t.selection() is .None
+    t.select(at(0, 0), .Line)
+    t.feed("\x1b[?1049l")
+    assert t.selection() is .None
+    t.set_word_separators(":")
+    t.select(at(0, 0), .Line)
+    t.feed("\x1bc")
+    assert t.selection() is .None
+    // RIS keeps the configured separators.
+    assert t.word_separators() == ":"
+}
+
+test "selecting anywhere never panics" {
+    let t = scrolling(7, 4, 3)
+    t.feed("a漢b\u{301}字👍🏽 x,y\r\n\x1b#6wide\r\n漢字漢字漢字")
+    let (start, end) = t.lines()
+    let modes: Vec<engine.selection.SelectionMode> = [.Simple, .Word, .Line, .Block]
+    let cols: Vec<u16> = [0, 1, 3, 6, 9]
+    for mode in modes {
+        for line in start.saturating_sub(1)..end + 1 {
+            for col in cols {
+                t.select(at(line, col), mode)
+                for to in [at(start, 0), at(line + 1, 5), at(end + 2, 0)] {
+                    t.select_to(to)
+                    if t.selection() is .Some(sel) {
+                        let _ = sel.contains(at(line, col))
+                        let _ = sel.columns(line, t.cols())
+                    }
+                    assert t.selection_text().len() < 200
+                }
+            }
+        }
+    }
+}
+
+test "points past the lines select up to the first or last line" {
+    let t = run(10, 3, "one\r\ntwo\r\nthree")
+    assert select(mut t, at(1, 0), at(std.u64.MAX, 9), .Simple) == "two\nthree"
+    assert t.selection().get()?.range() == .Some((at(1, 0), at(2, 9)))
+    assert select(mut t, at(std.u64.MAX, 0), at(0, 0), .Block) == "o\nt\nt"
+}

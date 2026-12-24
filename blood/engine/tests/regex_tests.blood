@@ -1,0 +1,329 @@
+/// Regex search: a conformance table against Rust's `regex` crate for the supported syntax
+/// (generated with it, outside the repository), the terminal-specific rules (cells, soft
+/// wraps, case), errors, and bounds on hostile patterns.
+namespace engine.tests.regex
+
+priv fn run(cols: u16, rows: u16, input: str) -> engine.terminal.Terminal { engine.tests.common.run(cols, rows, input) }
+
+priv fn scrolling(cols: u16, rows: u16, scrollback_lines: u64) -> engine.terminal.Terminal {
+    engine.terminal.Terminal.new(engine.terminal.TerminalOptions { cols, rows, scrollback_lines, sip: engine.intern.fixed_key() })
+}
+
+/// Code points of the row before column `col`: its cells but the spacers.
+priv fn index(row: engine.grid.RowView, col: u16) -> u64 {
+    let n: u64 = 0
+    for x in 0..col { if !engine.search.is_spacer(row.cell(x)) { n += 1 } }
+    n
+}
+
+/// Matches of `pattern` in a one-line terminal showing `text`, as code point index ranges.
+priv fn matches(pattern: str, case: engine.search.Case, text: str) -> Vec<(u64, u64)> fails { engine.search.regex.RegexError } {
+    let t = run(120, 2, text)
+    let q = engine.search.Query.regex(pattern, case)?
+    let row = t.viewport_row(0)
+    let out: Vec<(u64, u64)> = []
+    for m in t.search_all(q) {
+        assert m.start.line == 0 && m.end.line == 0
+        out.push((index(row, m.start.col), index(row, m.end.col) + 1))
+    }
+    out
+}
+
+test "matches agree with rusts regex" {
+    // Pattern, case, text and the matches the `regex` crate finds (non-empty ones, as code
+    // point ranges).
+    let table: Vec<(str, engine.search.Case, str, Vec<(u64, u64)>)> = [
+        ("error", .Sensitive, "an error and another error", [(3, 8), (21, 26)]),
+        ("err(or)?", .Sensitive, "error err errand", [(0, 5), (6, 9), (10, 13)]),
+        ("e.r", .Sensitive, "ear err e r eXr", [(0, 3), (4, 7), (8, 11), (12, 15)]),
+        ("a.c", .Sensitive, "abc a c a c axxc", [(0, 3), (4, 7), (8, 11)]),
+        ("[a-c]+", .Sensitive, "xxabcabcyy cab", [(2, 8), (11, 14)]),
+        ("[^a-c ]+", .Sensitive, "abc def ghi", [(4, 7), (8, 11)]),
+        ("[a-zA-Z_][a-zA-Z0-9_]*", .Sensitive, "fn main_1() { let x2 = 3; }", [(0, 2), (3, 9), (14, 17), (18, 20)]),
+        ("\\d+", .Sensitive, "port 8080 and 443, 7", [(5, 9), (14, 17), (19, 20)]),
+        ("\\d{3}-\\d{4}", .Sensitive, "call 555-1234 or 55-12345", [(5, 13)]),
+        ("\\w+", .Sensitive, "h\u{e9}llo w\u{f6}rld_1 a-b", [(0, 5), (6, 13), (14, 15), (16, 17)]),
+        ("\\W+", .Sensitive, "h\u{e9}llo, w\u{f6}rld! a-b", [(5, 7), (12, 14), (15, 16)]),
+        ("\\s+", .Sensitive, "a  b c   d", [(1, 3), (4, 5), (6, 9)]),
+        ("\\S+", .Sensitive, "a  b c   d", [(0, 1), (3, 4), (5, 6), (9, 10)]),
+        ("\\bcat\\b", .Sensitive, "cat concat cat's bobcat cat", [(0, 3), (11, 14), (24, 27)]),
+        ("\\Bcat", .Sensitive, "cat concat bobcat", [(7, 10), (14, 17)]),
+        ("\\<foo", .Sensitive, "foo xfoo foo_bar", [(0, 3), (9, 12)]),
+        ("foo\\>", .Sensitive, "foo foox foo-bar", [(0, 3), (9, 12)]),
+        ("^\\w+", .Sensitive, "start of line", [(0, 5)]),
+        ("\\w+$$", .Sensitive, "end of line", [(7, 11)]),
+        ("^$$", .Sensitive, "", []),
+        ("^abc$$", .Sensitive, "abc", [(0, 3)]),
+        ("^abc$$", .Sensitive, "abcd", []),
+        ("a|b|c", .Sensitive, "xaybzc", [(1, 2), (3, 4), (5, 6)]),
+        ("cat|category", .Sensitive, "category cat", [(0, 3), (9, 12)]),
+        ("(cat|category)s?", .Sensitive, "categorys cats", [(0, 3), (10, 14)]),
+        ("a*", .Sensitive, "baaab", [(1, 4)]),
+        ("a+?", .Sensitive, "aaa", [(0, 1), (1, 2), (2, 3)]),
+        ("a*?b", .Sensitive, "aaab ab b", [(0, 4), (5, 7), (8, 9)]),
+        ("a{2}", .Sensitive, "aaaaa", [(0, 2), (2, 4)]),
+        ("a{2,3}", .Sensitive, "aaaaaaa", [(0, 3), (3, 6)]),
+        ("a{2,}", .Sensitive, "a aa aaaaa", [(2, 4), (5, 10)]),
+        ("a{2,3}?", .Sensitive, "aaaaa", [(0, 2), (2, 4)]),
+        ("(ab)+", .Sensitive, "ababab abab", [(0, 6), (7, 11)]),
+        ("(?:ab|cd)+", .Sensitive, "abcdab xcd", [(0, 6), (8, 10)]),
+        ("(a|ab)(c|bcd)", .Sensitive, "abcd", [(0, 4)]),
+        ("(a+)(b+)?", .Sensitive, "aaabbb aaa", [(0, 6), (7, 10)]),
+        ("x*y*z*", .Sensitive, "xyzzy", [(0, 4), (4, 5)]),
+        ("colou?r", .Sensitive, "color colour colouur", [(0, 5), (6, 12)]),
+        ("https?://[^ ]+", .Sensitive, "see https://example.com/a?b=c and http://x.y", [(4, 29), (34, 44)]),
+        ("[0-9a-f]{6,}", .Sensitive, "sha 1a2b3c4d5e and abcdef0 zzz", [(4, 14), (19, 26)]),
+        ("\\.rs\\b", .Sensitive, "main.rs lib.rsx mod.rs", [(4, 7), (19, 22)]),
+        ("\\[\\w+\\]", .Sensitive, "[info] [warn] [x-y]", [(0, 6), (7, 13)]),
+        ("\\(\\)", .Sensitive, "fn x() {}", [(4, 6)]),
+        ("[\\[\\]]", .Sensitive, "a[b]c", [(1, 2), (3, 4)]),
+        ("[]a]+", .Sensitive, "]a] b", [(0, 3)]),
+        ("[a-]+", .Sensitive, "a-a -b", [(0, 3), (4, 5)]),
+        ("[-a]+", .Sensitive, "-a- c", [(0, 3)]),
+        ("[^]a]+", .Sensitive, "]]xyz]a", [(2, 5)]),
+        ("\\x41\\x{42}\\u{43}", .Sensitive, "ABC abc", [(0, 3)]),
+        ("[[:digit:]]+", .Sensitive, "a1b22c333", [(1, 2), (3, 5), (6, 9)]),
+        ("[[:alpha:]]+", .Sensitive, "ab1cd2", [(0, 2), (3, 5)]),
+        ("[[:^alpha:]]+", .Sensitive, "ab12cd-", [(2, 4), (6, 7)]),
+        ("[[:upper:]][[:lower:]]+", .Sensitive, "Hello World hELLO", [(0, 5), (6, 11)]),
+        ("[[:punct:]]+", .Sensitive, "a,b;c!?d", [(1, 2), (3, 4), (5, 7)]),
+        ("(?i)hello", .Sensitive, "Hello HELLO hello hElLo", [(0, 5), (6, 11), (12, 17), (18, 23)]),
+        ("(?i:a)b", .Sensitive, "ab Ab aB AB", [(0, 2), (3, 5)]),
+        ("a(?i)b|c", .Sensitive, "ab aB C c", [(0, 2), (3, 5), (6, 7), (8, 9)]),
+        ("(?i)é", .Sensitive, "\u{e9} \u{c9} e", [(0, 1), (2, 3)]),
+        ("(?i)[a-c]+", .Sensitive, "ABC abc xYz", [(0, 3), (4, 7)]),
+        ("(?i)[^a]", .Sensitive, "aAb", [(2, 3)]),
+        ("hello", .Insensitive, "Hello HELLO hello", [(0, 5), (6, 11), (12, 17)]),
+        ("[A-C]+", .Insensitive, "abc ABC", [(0, 3), (4, 7)]),
+        ("(?-i)A", .Insensitive, "A a", [(0, 1)]),
+        ("é+", .Insensitive, "\u{c9}\u{e9}\u{c9}", [(0, 3)]),
+        ("straße", .Insensitive, "STRASSE stra\u{df}e STRA\u{df}E", [(8, 14), (15, 21)]),
+        (".+", .Sensitive, "h\u{e9}llo \u{4e16}\u{754c} ok", [(0, 11)]),
+        ("..", .Sensitive, "a\u{e9}", [(0, 2)]),
+        ("^.", .Sensitive, "xyz", [(0, 1)]),
+        (".$$", .Sensitive, "xyz", [(2, 3)]),
+        ("\\bé\\w*", .Sensitive, "\u{e9}a \u{e9}t\u{e9} e", [(0, 2), (3, 6)]),
+        ("(?:a?)*b", .Sensitive, "aab b", [(0, 3), (4, 5)]),
+        ("(a*)*b", .Sensitive, "aaab", [(0, 4)]),
+        ("(a|)+b", .Sensitive, "aab", [(0, 3)]),
+        ("(|a)+b", .Sensitive, "aab", [(0, 3)]),
+        ("(?:)+", .Sensitive, "abc", []),
+        ("(?:a*?)+?b", .Sensitive, "aab", [(0, 3)]),
+        ("a**", .Sensitive, "aaa", [(0, 3)]),
+        ("a{2}{2}", .Sensitive, "aaaaa", [(0, 4)]),
+        ("(?P<name>ab)c", .Sensitive, "abc", [(0, 3)]),
+        ("(?<n>x)+", .Sensitive, "xxx", [(0, 3)]),
+        ("\\$$\\d+(\\.\\d\\d)?", .Sensitive, "$$5 $$12.50 $$3.1", [(0, 2), (3, 9), (10, 12)]),
+        ("[^\\s]+@[^\\s]+\\.\\w+", .Sensitive, "mail bob@example.com now", [(5, 20)]),
+        ("\\b\\w{4}\\b", .Sensitive, "the quick brown fox jumps over", [(26, 30)]),
+        ("(\\w+)\\s+\\w+", .Sensitive, "one two three four", [(0, 7), (8, 18)]),
+        ("\\d+(ms|s)\\b", .Sensitive, "took 15ms then 2s and 3sec", [(5, 9), (15, 17)]),
+        ("(?i)ERROR|warn(ing)?", .Sensitive, "Error: warning WARN errors", [(0, 5), (7, 14), (15, 19), (20, 25)]),
+        ("TODO|FIXME", .Sensitive, "// TODO fix FIXME later", [(3, 7), (12, 17)]),
+        ("\\s$$", .Sensitive, "trailing ", [(8, 9)]),
+        ("^\\s+", .Sensitive, "   indented", [(0, 3)]),
+        ("a\\.b", .Sensitive, "a.b axb", [(0, 3)]),
+        ("a\\\\b", .Sensitive, "a\\b ab", [(0, 3)]),
+        ("\\t", .Sensitive, "a b", []),
+        ("[\\t ]+", .Sensitive, "a   b", [(1, 4)]),
+        ("a|", .Sensitive, "ba", [(1, 2)]),
+        ("|a", .Sensitive, "ba", []),
+        ("\\b", .Sensitive, "ab cd", []),
+        ("(a|b)*c", .Sensitive, "abababc ac c", [(0, 7), (8, 10), (11, 12)]),
+        ("(ab|a)(bc|c)", .Sensitive, "abc", [(0, 3)]),
+        (".*?x", .Sensitive, "aaxbbx", [(0, 3), (3, 6)]),
+        (".*x", .Sensitive, "aaxbbx", [(0, 6)]),
+        ("[α-ω]+", .Sensitive, "\u{3b1}\u{3b2}\u{3b3} ABC \u{3b4}", [(0, 3), (8, 9)]),
+        ("\\w+", .Sensitive, "\u{65e5}\u{672c}\u{8a9e} \u{30c6}\u{30b9}\u{30c8}", [(0, 3), (4, 7)]),
+        ("\\d", .Sensitive, "\u{663} 3", [(0, 1), (2, 3)]),
+        ("\\s", .Sensitive, "a\u{a0}b", [(1, 2)]),
+        ("[^a-z]+", .Sensitive, "ABC123abc", [(0, 6)]),
+        ("(?i)k", .Sensitive, "K k \u{212a}", [(0, 1), (2, 3), (4, 5)]),
+        ("\\x{212a}", .Sensitive, "\u{212a}", [(0, 1)]),
+    ]
+    assert table.len() == 107
+    for row in table { assert (row.0.clone(), row.2.clone(), matches(row.0, row.1, row.2)?) == (row.0.clone(), row.2.clone(), row.3.clone()) }
+}
+
+priv fn found(t: engine.terminal.Terminal, pattern: str, case: engine.search.Case) -> Vec<(u64, u16, u64, u16)> fails { engine.search.regex.RegexError } {
+    let q = engine.search.Query.regex(pattern, case)?
+    [(m.start.line, m.start.col, m.end.line, m.end.col) for m in t.search_all(q)]
+}
+
+test "a soft wrapped line is one line" {
+    // "hello world" wraps after "hello wo" at 8 columns.
+    let t = run(8, 4, "hello world\r\nworld")
+    assert found(t, "wo+rld", .Sensitive)? == [(0, 6, 1, 2), (2, 0, 2, 4)]
+    assert found(t, "^hello", .Sensitive)? == [(0, 0, 0, 4)]
+    // A wrapped row doesn't start a line, nor end one.
+    assert found(t, "^rld", .Sensitive)?.is_empty()
+    assert found(t, "wo$$", .Sensitive)?.is_empty()
+    assert found(t, "world$$", .Sensitive)? == [(0, 6, 1, 2), (2, 0, 2, 4)]
+    assert found(t, "^.*$$", .Sensitive)? == [(0, 0, 1, 2), (2, 0, 2, 4)]
+    // A hard line break ends a line.
+    let hard = run(8, 3, "hello wo\r\nrld")
+    assert found(hard, "wo\\s*rld", .Sensitive)?.is_empty()
+    // The blank a wide character leaves at a wrap is not text.
+    let wide = run(4, 3, "abc漢字")
+    assert found(wide, "c漢", .Sensitive)? == [(0, 2, 1, 0)]
+}
+
+test "matches start and end on cell boundaries" {
+    // Columns: e+U+0301 = 0, x = 1, 中 = 2-3, y = 4.
+    let t = run(20, 2, "e\u{301}x中y")
+    // Not inside a cluster.
+    assert found(t, "e", .Sensitive)?.is_empty()
+    assert found(t, "e.", .Sensitive)? == [(0, 0, 0, 0)]
+    assert found(t, "e\u{301}x", .Sensitive)? == [(0, 0, 0, 1)]
+    assert found(t, "\u{301}", .Sensitive)?.is_empty()
+    assert found(t, "x.y", .Sensitive)? == [(0, 1, 0, 4)]
+    // A wide match ends on its first column.
+    assert found(t, "中", .Sensitive)? == [(0, 2, 0, 2)]
+    // Marks are word characters.
+    assert found(t, "\\w+", .Sensitive)? == [(0, 0, 0, 4)]
+    // The literal prefix scan must not skip a cluster that starts with the prefix.
+    let cluster = run(20, 2, "be\u{301}e")
+    assert found(cluster, "be.e", .Sensitive)? == [(0, 0, 0, 2)]
+}
+
+test "smart case follows the pattern and flags override it" {
+    let t = run(40, 2, "Error error ERROR")
+    assert found(t, "error", .Smart)?.len() == 3
+    assert found(t, "Error", .Smart)?.len() == 1
+    // An escape isn't an uppercase literal.
+    assert found(t, "\\Werror", .Smart)?.len() == 2
+    assert found(t, "[A-Z]rror", .Smart)?.len() == 1
+    assert found(t, "(?i)Error", .Smart)?.len() == 3
+    assert found(t, "(?-i)error", .Insensitive)?.len() == 1
+    assert found(t, "error", .Sensitive)?.len() == 1
+    assert found(t, "ERR", .Insensitive)?.len() == 3
+}
+
+test "bad patterns say what and where" {
+    let cases: Vec<(str, u64, str)> = [
+        ("", 0, "empty pattern"),
+        ("ab(c", 2, "unclosed group"),
+        ("ab)c", 2, "unopened group"),
+        ("a[bc", 1, "unclosed character class"),
+        ("*a", 0, "repetition operator missing expression"),
+        ("x{3,2}", 1, "invalid repetition range"),
+        ("x{2000}", 1, "repetition count over 1000"),
+        ("[z-a]", 1, "invalid class range"),
+        ("a\\q", 1, "unrecognized escape"),
+        ("(a)\\1", 3, "backreferences are not supported"),
+        ("\\p{L}", 0, "Unicode classes"),
+        ("(?=a)", 0, "lookaround is not supported"),
+        ("(?x)a", 2, "only the i, m and s flags are supported"),
+        ("a{1000}{1000}", 13, "pattern too large"),
+    ]
+    for c in cases {
+        let r: Result<engine.search.Query, engine.search.regex.RegexError> = try engine.search.Query.regex(c.0, .Sensitive)
+        let e = match r {
+            .Err(e) => e.clone(),
+            .Ok(_) => engine.search.regex.RegexError { pos: std.u64.MAX, msg: "accepted" },
+        }
+        assert (c.0.clone(), e.pos) == (c.0.clone(), c.1)
+        assert e.msg.starts_with(c.2)
+    }
+    // Braces that don't make a quantifier are literals, as in most tools.
+    let t = run(20, 2, "fn x() { a{1 }")
+    assert found(t, "\\{ a\\{1", .Sensitive)?.len() == 1
+    assert found(t, "{ a{1 }", .Sensitive)?.len() == 1
+}
+
+test "next and previous from a position" {
+    let t = run(12, 4, "foo1 foo22\r\nbar foo333\r\nfoo4")
+    let q = engine.search.Query.regex("foo\\d+", .Sensitive)?
+    let starts: Vec<engine.search.Point> = [at(0, 0), at(0, 5), at(1, 4), at(2, 0)]
+    assert start(t.search(q, .None, .Forward)) == .Some(starts[0])
+    assert start(t.search(q, .None, .Backward)) == .Some(starts[3])
+    for i in 0..4u64 {
+        let next: Option<engine.search.Point> = if i == 3 { .None } else { .Some(starts[i + 1]) }
+        let prev: Option<engine.search.Point> = if i == 0 { .None } else { .Some(starts[i - 1]) }
+        assert (i, start(t.search(q, .Some(starts[i]), .Forward))) == (i, next)
+        assert (i, start(t.search(q, .Some(starts[i]), .Backward))) == (i, prev)
+    }
+    assert [m.start for m in t.search_all(q)] == starts
+}
+
+priv fn at(line: u64, col: u16) -> engine.search.Point { engine.search.Point { line, col } }
+
+priv fn start(m: Option<engine.search.Match>) -> Option<engine.search.Point> { if m is .Some(m) { .Some(m.start) } else { .None } }
+
+test "positions survive eviction" {
+    let t = scrolling(10, 3, 5)
+    for i in 0..20u64 { t.feed("line $i\r\n") }
+    let q = engine.search.Query.regex("line 1\\d", .Sensitive)?
+    assert t.lines() == (13, 21)
+    // "line 1n" is on absolute line n.
+    assert [m.start.line for m in t.search_all(q)] == [13, 14, 15, 16, 17, 18, 19]
+}
+
+test "hostile patterns stay linear" {
+    let t = scrolling(200, 50, 2000)
+    let line = ""
+    for _ in 0..199u64 { line.push("a") }
+    line.push("\r\n")
+    for _ in 0..2000u64 { t.feed(line) }
+    for pattern in ["(a*)*b", "(a|aa)*c", "(a+a+)+b", "(?:a?){30}a{30}", "(x+x+)+y", "(.*a){20}", "^(a|a)*$$"] {
+        let q = engine.search.Query.regex(pattern, .Sensitive)?
+        let from = std.perf.now_ns()
+        let _ = t.search_all(q).len().black_box()
+        let _ = t.search(q, .None, .Backward) is .Some(_)
+        let ms = (std.perf.now_ns() - from) / 1_000_000
+        assert (pattern.clone(), ms < 10_000) == (pattern.clone(), true)
+    }
+}
+
+/// xorshift64, below `n`, for the random screens of the tests.
+@overflow(wrap)
+priv fn random(mut seed: u64, n: u64) -> u64 {
+    seed ^= seed << 13
+    seed ^= seed >> 7
+    seed ^= seed << 17
+    seed % n
+}
+
+/// Random patterns, valid or not, and random screens: no panic, matches in order, apart and
+/// on cell boundaries, and the same matches stepping forward one at a time.
+test "random patterns never panic and agree with stepping" {
+    let atoms = [
+        "a", "b", "é", "中", ".", "\\w", "\\W", "\\d", "\\s", "\\b", "\\B", "^", "$$", "[a-c]",
+        "[^a]", "(", ")", "|", "*", "+", "?", "{2}", "{1,3}", "{", "}", "[", "]", "\\", "(?i)",
+        "(?:", "\\<", "\\>", "x", " ", "\u{301}",
+    ]
+    let pieces = ["ab", "a b", "\u{e9}", "e\u{301}", "\u{4e2d}", "\r\n", "x", "  ", "1"]
+    let cases: [engine.search.Case; 3] = [.Sensitive, .Insensitive, .Smart]
+    let seed: u64 = 0x51ed_270b_27a4_9a6b
+    for _ in 0..400u64 {
+        let t = scrolling(3 + random(mut seed, 12).to_u16(), 3, 10)
+        let input = ""
+        for _ in 0..40u64 { input.push(pieces[random(mut seed, pieces.len())]) }
+        t.feed(input)
+        for _ in 0..8u64 {
+            let pattern = ""
+            let len = 1 + random(mut seed, 6)
+            for _ in 0..len { pattern.push(atoms[random(mut seed, atoms.len())]) }
+            let case = cases[random(mut seed, 3)]
+            let r: Result<engine.search.Query, engine.search.regex.RegexError> = try engine.search.Query.regex(pattern, case)
+            if r is .Ok(q) {
+                let all = t.search_all(q)
+                for i in 1..all.len() { assert (pattern.clone(), all[i - 1].end < all[i].start) == (pattern.clone(), true) }
+                for m in all {
+                    assert m.start <= m.end
+                    for p in [m.start, m.end] {
+                        let line = t.line_row(p.line)
+                        assert line is .Some(row) && !row.cell(p.col).flags().contains(engine.cell.CellFlags.WIDE_SPACER)
+                    }
+                }
+                let stepped: Vec<engine.search.Match> = []
+                let from: Option<engine.search.Point> = .None
+                while t.search(q, from, .Forward) is .Some(m) {
+                    stepped.push(m)
+                    from = .Some(m.start)
+                }
+                assert (pattern.clone(), input.clone(), stepped == all) == (pattern.clone(), input.clone(), true)
+            }
+        }
+    }
+}
