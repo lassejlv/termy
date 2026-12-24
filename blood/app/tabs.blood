@@ -59,10 +59,22 @@ pub const DRAG_SLOP: f32 = 4.0
 /// Space between tabs in the tab row, in points.
 pub const TAB_GAP: f32 = 2.0
 
+/// One step of a press and drag on a tab, as Rune's `Drag`: where the pointer is in the window
+/// and how wide the tab is, in points.
+@derive(Copy, Eq, Show)
+pub struct Drag { phase: Phase = .Move, x: f32, w: f32, clicks: u32 = 0, cancelled: bool = false }
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Down, Move, Up }
+
 /// A tab being dragged along the tab row.
 @derive(Copy, Eq, Show)
 pub struct TabDrag {
     id: u32
+    /// Where in the window it was pressed.
+    x: f32 = 0.0
+    /// Escape put it back: the rest of the drag does nothing.
+    cancelled: bool = false
     /// It moved past the slop: it follows the pointer.
     moved: bool = false
 }
@@ -81,19 +93,415 @@ pub enum Confirm {
     ClipboardRead(u32, u8)
 }
 
+/// How far a resize binding moves a divider, in cells.
+const RESIZE_CELLS: f32 = 4.0
+
+/// The panes in layout order.
+pub fn Tab.order(t: Tab) -> Vec<u32> {
+    let out: Vec<u32> = []
+    t.root.panes(mut out)
+    out
+}
+
+/// `by` places on from `at` among `n`, wrapping around.
+priv fn wrapped(at: u64, by: i64, n: u64) -> u64 {
+    let n = n.to_i64()
+    (((at.to_i64() + by) % n + n) % n).to_u64()
+}
+
+/// `by` places on from `at` among `n`, no further than the ends.
+priv fn clamped(at: u64, by: i64, n: u64) -> u64 { std.num.clamp(at.to_i64() + by, 0, n.to_i64() - 1).to_u64() }
+
+/// Where tab `c` is once the tab at `from` has moved to `to`.
+priv fn after_move(c: u64, from: u64, to: u64) -> u64 {
+    if c == from { to } else if from < c && c <= to { c - 1 } else if to <= c && c < from { c + 1 } else { c }
+}
+
 namespace app.app
 
-/// Where pane `id` is, in whichever tab holds it: the tab's place and the pane's in it.
-pub fn Term.pane_place(s: Term, id: u32) -> Option<(u64, u64)> {
-    for t in 0..s.tabs.len() { if s.tabs[t].place(id) is .Some(p) { return .Some((t, p)) } }
+priv fn Term.next_pane_id(mut s: Term) -> u32 {
+    let id = s.next_id
+    s.next_id += 1
+    id
+}
+
+/// Opens a tab after the current one, its shell in the current pane's working directory.
+pub fn Term.new_tab(mut s: Term, mut tx: app.tx.Tx) needs { app.tx.Sys } { s.open_tab([], mut tx) }
+
+/// Opens a tab after the current one running `command` (the shell when empty) in the
+/// current pane's working directory.
+pub fn Term.open_tab(mut s: Term, move command: Vec<str>, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    s.end_rename(true, mut tx)
+    if s.client is .Some(_) {
+        let launch = server.desktop.Launch { command: move command }
+        if move s.open_native_tab(move launch, mut tx) is .Some(launch) { s.tab_input(.Open(move launch), mut tx) }
+        return
+    }
+    let cwd = s.tab().focused().cwd.clone()
+    let id = s.next_pane_id()
+    let at = s.active + 1
+    let _ = s.tabs.insert(at, app.tabs.Tab.new(app.pane.Pane.new(id, cwd, s.metrics))) ?? ()
+    s.select_tab(at, mut tx)
+    s.start(id)
+}
+
+/// Shows tab `index` (the last one past the end).
+pub fn Term.select_tab(mut s: Term, index: u64, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let index = std.num.min(index, s.tabs.len() - 1)
+    if index == s.active && !s.waiting_for_tab() { return }
+    s.end_rename(true, mut tx)
+    if s.request_tab(.Select(s.tabs[index].id), mut tx) { return }
+    s.report_focus(false)
+    s.tabs[s.active].grown = true
+    s.active = index
+    s.tabs[index].grown = true
+    s.tabs[index].attention = false
+    s.fit_history()
+    s.report_focus(true)
+    let _ = s.lay_out()
+    let _ = s.refresh_visible(true)
+}
+
+/// Gives the tabs not shown the smaller scrollback `[scrollback] inactive_tab_lines` asks
+/// for (their oldest lines go, and their memory) and the current tab the whole one.
+pub fn Term.fit_history(mut s: Term) needs { app.tx.Sys } {
+    if s.client is .Some(_) { return }
+    let lines = s.config.scrollback.lines
+    let away = std.num.min(s.config.scrollback.inactive_tab_lines ?? lines, lines)
+    for i in 0..s.tabs.len() {
+        let keep = if i == s.active { lines } else { away }
+        for p in 0..s.tabs[i].panes.len() {
+            let _ = s.tabs[i].panes[p].backend.with_terminal { mut t => t.set_scrollback_lines(keep) }
+        }
+    }
+}
+
+/// Shows the tab `by` places on, wrapping around.
+pub fn Term.step_tab(mut s: Term, by: i64, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    if s.step_native_tab(by) { return }
+    s.select_tab(app.tabs.wrapped(s.active, by, s.tabs.len()), mut tx)
+}
+
+/// Focuses the pane at `place` (from 1) in the current tab's layout order; 9 and past the
+/// last pane, the last.
+pub fn Term.focus_pane_at(mut s: Term, place: u8, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let order = s.tab().order()
+    if order.is_empty() { return }
+    let at = std.num.max(place, 1).to_u64() - 1
+    s.set_focus(if place < 9 && at < order.len() { order[at] } else { order[order.len() - 1] }, mut tx)
+}
+
+/// Focuses the pane `by` places on from the focused one in layout order, wrapping round.
+pub fn Term.step_pane(mut s: Term, by: i64, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let order = s.tab().order()
+    let at: u64 = 0
+    for i in 0..order.len() { if order[i] == s.tab().focus { at = i } }
+    s.set_focus(order[app.tabs.wrapped(at, by, order.len())], mut tx)
+}
+
+/// Moves the current tab `by` places along the bar.
+pub fn Term.move_tab(mut s: Term, by: i64, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let from = s.active
+    s.move_tab_to(from, app.tabs.clamped(from, by, s.tabs.len()), mut tx)
+}
+
+/// Moves tab `from` to place `to` (clamped), the current tab staying current.
+pub fn Term.move_tab_to(mut s: Term, from: u64, to: u64, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let to = std.num.min(to, s.tabs.len() - 1)
+    if from >= s.tabs.len() || from == to { return }
+    if s.request_tab(.Move(s.tabs[from].id, s.tabs[to].id), mut tx) { return }
+    if move (try s.tabs.remove(from)).ok() is .Some(tab) { let _ = s.tabs.insert(to, move tab) ?? () }
+    s.active = app.tabs.after_move(s.active, from, to)
+}
+
+/// A press and drag on tab `id` in the tab row: the press shows the tab; past
+/// `DRAG_SLOP` the tab follows the pointer along the row (clamped to its ends) and the
+/// release drops it at the place it is over. Escape puts it back (`cancel_tab_drag`).
+pub fn Term.drag_tab(mut s: Term, id: u32, d: app.tabs.Drag, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let .Some(index) = s.tab_place(id) else { return }
+    let step = d.w + app.tabs.TAB_GAP
+    let n = s.tabs.len()
+    if d.phase is .Down {
+        if d.clicks == 2 { s.begin_rename(index, mut tx) } else { s.select_tab(index, mut tx) }
+        s.update_title(mut tx)
+        s.tab_drag = .Some(app.tabs.TabDrag { id, x: d.x })
+        s.tab_offset = STILL
+        return
+    }
+    let .Some(drag) = s.tab_drag else { return }
+    let dx = d.x - drag.x
+    if d.phase is .Move {
+        if drag.cancelled { return }
+        if std.f32.abs(dx) > app.tabs.DRAG_SLOP { drag.moved = true }
+        s.tab_drag = .Some(drag)
+        if drag.moved { s.tab_offset = (std.f32.clamp(dx, -(index.to_f32() * step), (n - 1 - index).to_f32() * step), 0.0) }
+        return
+    }
+    s.tab_drag = .None
+    s.tab_offset = STILL
+    if drag.moved && !drag.cancelled && !d.cancelled {
+        s.move_tab_to(index, app.tabs.clamped(index, std.f32.round(dx / step).to_i64(), n), mut tx)
+    }
+}
+
+/// Puts back the tab being dragged. False when none is.
+pub fn Term.cancel_tab_drag(mut s: Term) -> bool {
+    let .Some(drag) = s.tab_drag else { return false }
+    if drag.cancelled { return false }
+    drag.cancelled = true
+    drag.moved = false
+    s.tab_drag = .Some(drag)
+    s.tab_offset = STILL
+    true
+}
+
+/// The place of tab `id`.
+pub fn Term.tab_place(s: Term, id: u32) -> Option<u64> {
+    for i in 0..s.tabs.len() { if s.tabs[i].id == id { return .Some(i) } }
     .None
 }
 
-/// Where the pane input goes to is among the current tab's panes (`pane_mut` in Rust):
-/// `s.tabs[s.active].panes[s.pane_index()]` is the place to change it.
-pub fn Term.pane_index(s: Term) -> u64 { s.tabs[s.active].place(s.current()) ?? 0 }
+/// Splits the focused pane along `axis`, the new pane (focused, its shell in the focused
+/// pane's working directory) after it.
+pub fn Term.split(mut s: Term, axis: server.layout.Axis, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let at = s.tab().focus
+    if s.client is .Some(_) {
+        s.tabs[s.active].zoomed = false
+        let _ = s.request_tab(.Split(at, if axis is .Row { .Right } else { .Down }), mut tx)
+        return
+    }
+    let cwd = s.tab().focused().cwd.clone()
+    let id = s.next_pane_id()
+    let i = s.active
+    s.tabs[i].zoomed = false
+    let _ = s.tabs[i].root.split(at, id, axis)
+    s.tabs[i].panes.push(app.pane.Pane.new(id, cwd, s.metrics))
+    s.set_focus(id, mut tx)
+    let _ = s.lay_out()
+    s.start(id)
+    let _ = s.refresh_visible(true)
+}
+
+/// Moves the keyboard to pane `id` of the current tab.
+pub fn Term.set_focus(mut s: Term, id: u32, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    if s.tab().focus == id || s.tab().place(id) is .None || s.request_tab(.Focus(id), mut tx) { return }
+    s.report_focus(false)
+    s.tabs[s.active].focus = id
+    s.report_focus(true)
+    let zoomed = s.tab().is_zoomed()
+    if zoomed { let _ = s.lay_out() }
+    let _ = s.refresh_visible(zoomed)
+}
+
+/// Focuses the pane next to the focused one on `side`.
+pub fn Term.focus_side(mut s: Term, side: engine.config.Side, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let panes = [(p.id, p.rect) for p in s.tab().panes if s.tab().shows(p.id)]
+    if server.layout.neighbor(panes, s.tab().focus, side) is .Some(id) { s.set_focus(id, mut tx) }
+}
+
+/// Moves the focused pane's nearest divider on `side`'s axis towards `side`.
+pub fn Term.resize_pane(mut s: Term, side: engine.config.Side, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let cell = if side is .Left | .Right { s.pane().metrics.cell_w } else { s.pane().metrics.cell_h }
+    let (area, focus) = (s.area, s.tab().focus)
+    if s.tabs[s.active].root.resize(focus, side, app.tabs.RESIZE_CELLS * cell, area) {
+        let _ = s.lay_out()
+        let _ = s.refresh_visible(true)
+        s.send_ratios(mut tx)
+    }
+}
+
+/// Moves divider `split` so its first side is `ratio` of the split; the host hears of it
+/// once the divider is `placed` (the drag ended).
+pub fn Term.set_ratio(mut s: Term, split: u64, ratio: f32, placed: bool, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let .Some(before) = s.tab().root.ratio(split) else { return }
+    if before != ratio {
+        let _ = s.tabs[s.active].root.set_ratio(split, ratio)
+        let _ = s.lay_out()
+        let _ = s.refresh_visible(true)
+    }
+    if placed { s.send_ratios(mut tx) }
+}
+
+/// Gives the panes along each run of same-way splits an equal share.
+pub fn Term.equalize(mut s: Term, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    s.tabs[s.active].root.equalize()
+    let _ = s.lay_out()
+    let _ = s.refresh_visible(true)
+    s.send_ratios(mut tx)
+}
+
+/// Tells the host the current tab's split ratios, which the window already shows.
+priv fn Term.send_ratios(mut s: Term, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    if s.client is .None { return }
+    let ratios: Vec<f32> = []
+    s.tab().root.ratios(mut ratios)
+    let _ = s.request_tab(.Ratios(s.tab().id, move ratios), mut tx)
+}
+
+/// Shows the focused pane alone, or all the tab's panes again.
+pub fn Term.toggle_zoom(mut s: Term) needs { app.tx.Sys } {
+    if s.tab().panes.len() < 2 { return }
+    s.tabs[s.active].zoomed = !s.tab().zoomed
+    let _ = s.lay_out()
+    let _ = s.refresh_visible(true)
+}
+
+/// Closes pane `id` of the current tab, first asking when a program other than the shell
+/// runs in it.
+pub fn Term.close_pane(mut s: Term, id: u32, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    if s.confirm is .Some(_) { return }
+    if s.client is .Some(_) {
+        let _ = s.request_tab(if s.tab().panes.len() > 1 { .ClosePane(id) } else { .CloseSingle(s.tab().id) }, mut tx)
+        return
+    }
+    let program: Option<str> = if s.tab().pane(id) is .Some(p) { s.ask_for(p) } else { .None }
+    if program is .Some(_) { s.confirm = .Some(.Close(.Pane(id), move program)) }
+    else { s.remove_pane(s.active, id, mut tx) }
+}
+
+/// Closes tab `index`, first asking when a program other than the shell runs in a pane.
+pub fn Term.close_tab(mut s: Term, index: u64, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    if s.confirm is .Some(_) || s.request_tab(.Close(s.tabs[index].id), mut tx) { return }
+    for p in s.tabs[index].panes {
+        if s.ask_for(p) is .Some(program) {
+            s.confirm = .Some(.Close(.Tab(s.tabs[index].id), .Some(program.clone())))
+            return
+        }
+    }
+    s.remove_tab(index, mut tx)
+}
+
+/// Whether closing the window should ask first: what runs in it, if anything other than
+/// shells and `[general] warn_on_quit_with_running_process` is on.
+pub fn Term.running(s: Term) -> Option<str> {
+    for t in s.tabs { for p in t.panes { if s.ask_for(p) is .Some(program) { return .Some(program.clone()) } } }
+    .None
+}
+
+/// The program a close of pane `p` asks about, if closes ask at all.
+priv fn Term.ask_for(s: Term, p: app.pane.Pane) -> Option<str> {
+    if s.config.general.warn_on_quit_with_running_process { p.running() } else { .None }
+}
+
+/// Answers the question on screen: `yes` closes what it asked about, or lets the program
+/// read the clipboard.
+pub fn Term.answer(mut s: Term, yes: bool, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    match move s.confirm.take() {
+        .Some(.ClipboardRead(id, selection)) => s.answer_clipboard_read(id, selection, yes, mut tx),
+        .Some(.Close(closing, _)) if yes => match closing {
+            .Pane(id) => if s.find_pane(id) is .Some((tab, _)) { s.remove_pane(tab, id, mut tx) },
+            .Tab(id) => if s.tab_place(id) is .Some(index) { s.remove_tab(index, mut tx) },
+            .Window => {
+                s.closed = true
+                tx.close_window()
+            }
+        },
+        _ => {}
+    }
+}
+
+/// Takes pane `id` out of tab `tab`, ending its shell. The tab goes with its last pane,
+/// and the window with its last tab.
+pub fn Term.remove_pane(mut s: Term, tab: u64, id: u32, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    if s.request_tab(.ConfirmClosePane(id), mut tx) { return }
+    let asked = if s.confirm is .Some(.Close(.Pane(p), _)) { p == id } else if s.confirm is .Some(.ClipboardRead(p, _)) { p == id } else { false }
+    if asked { s.confirm = .None }
+    if s.tabs[tab].panes.len() <= 1 { s.remove_tab(tab, mut tx); return }
+    let order = s.tabs[tab].order()
+    let at: u64 = 0
+    for i in 0..order.len() { if order[i] == id { at = i } }
+    let _ = s.tabs[tab].root.remove(id)
+    if s.tabs[tab].place(id) is .Some(p) {
+        if move (try s.tabs[tab].panes.remove(p)).ok() is .Some(gone) { s.let_go(move gone) }
+    }
+    if s.tabs[tab].focus == id {
+        let rest = [p for p in order if p != id]
+        s.tabs[tab].focus = rest[std.num.min(at.saturating_sub(1), rest.len() - 1)]
+    }
+    if tab == s.active {
+        s.report_focus(true)
+        let _ = s.lay_out()
+        let _ = s.refresh_visible(true)
+    }
+}
+
+/// Closes tab `index` and the shells in it; the window goes with the last tab.
+pub fn Term.remove_tab(mut s: Term, index: u64, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let id = s.tabs[index].id
+    if s.request_tab(.ConfirmClose(id), mut tx) { return }
+    let asked = if s.confirm is .Some(.Close(.Tab(t), _)) { t == id }
+        else if s.confirm is .Some(.Close(.Pane(p), _)) { s.tabs[index].place(p) is .Some(_) }
+        else if s.confirm is .Some(.ClipboardRead(p, _)) { s.tabs[index].place(p) is .Some(_) }
+        else { false }
+    if asked { s.confirm = .None }
+    if s.tabs.len() <= 1 {
+        s.closed = true
+        tx.close_window()
+        return
+    }
+    if move (try s.tabs.remove(index)).ok() is .Some(gone) {
+        let app.tabs.Tab { panes, .. } = move gone
+        for p in move panes { s.let_go(move p) }
+    }
+    if s.active > index || s.active >= s.tabs.len() { s.active = s.active.saturating_sub(1) }
+    s.fit_history()
+    s.report_focus(true)
+    let _ = s.lay_out()
+    let _ = s.refresh_visible(true)
+}
+
+/// Ends a pane taken out of its tab.
+priv fn Term.let_go(s: Term, move pane: app.pane.Pane) needs { app.tx.Sys } {
+    let pane = move pane
+    pane.close(s.fonts)
+}
+
+/// Tells the current tab's focused pane it gained or lost the keyboard (when the window has
+/// it and the application asked, DEC mode 1004).
+pub fn Term.report_focus(mut s: Term, gained: bool) needs { app.tx.Sys } {
+    if !s.focused { return }
+    let id = s.tab().focus
+    s.on_pane(id) { mut s => let _ = s.send_with { modes, mut out => engine.input.encode_focus(gained, modes, mut out) } }
+}
+
+/// Lays the current tab's panes out in the panes' area and fits each grid to its pane.
+/// Returns whether a grid changed size.
+pub fn Term.lay_out(mut s: Term) -> bool needs { app.tx.Sys } {
+    let (area, scale, i) = (s.area, s.scale, s.active)
+    if area[2] <= 0.0 || area[3] <= 0.0 { return false }
+    let rects: Vec<(u32, [f32; 4])> = []
+    let dividers: Vec<server.layout.Divider> = []
+    if s.tabs[i].is_zoomed() { rects.push((s.tabs[i].focus, area)) }
+    else { s.tabs[i].root.lay_out(area, mut rects, mut dividers) }
+    s.tabs[i].dividers = move dividers
+    let changed = false
+    for (id, rect) in rects {
+        if s.tabs[i].place(id) is .Some(p) {
+            s.tabs[i].panes[p].rect = rect
+            let metrics = s.tabs[i].panes[p].metrics
+            if s.tabs[i].panes[p].regrid(metrics, scale) { changed = true }
+        }
+    }
+    changed
+}
+
+/// Brings every pane on screen up to date; with `full`, rebuilds every row.
+pub fn Term.refresh_visible(mut s: Term, full: bool) -> bool needs { app.tx.Sys } {
+    let ids = [p.id for p in s.tab().panes if s.tab().shows(p.id)]
+    let changed = false
+    for id in ids { if s.on_pane(id, { mut s => s.refresh(.Keep, full) }) { changed = true } }
+    changed
+}
 
 namespace app.tabs
+
+test "places wrap, stop at the ends and follow a moved tab" {
+    assert wrapped(2, 1, 3) == 0 && wrapped(0, -1, 3) == 2 && wrapped(1, 1, 3) == 2 && wrapped(0, -4, 3) == 2
+    assert clamped(1, 5, 3) == 2 && clamped(1, -5, 3) == 0 && clamped(1, 1, 3) == 2
+    // The dragged tab stays current; the ones it passes make room.
+    assert after_move(0, 0, 2) == 2 && after_move(1, 0, 2) == 0 && after_move(2, 0, 2) == 1
+    assert after_move(0, 2, 0) == 1 && after_move(2, 2, 0) == 0 && after_move(3, 0, 2) == 3
+}
 
 test "a zoomed tab shows its focused pane alone" {
     let m = app.metrics.Metrics {

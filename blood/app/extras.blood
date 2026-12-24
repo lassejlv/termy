@@ -19,6 +19,7 @@ pub struct Extras {
     typing: Vec<(u32, str, Option<f64>)> = []
     /// The automatic update checks were started (from the first window) or passed over.
     update_started: bool = false
+    picker: Option<app.themes.Picker> = .None
     /// A question waiting headless for its answer.
     asking: Option<app.dialog.Asked> = .None
     /// The debug overlay's figures, while it shows.

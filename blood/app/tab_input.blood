@@ -1,0 +1,95 @@
+/// Tab requests a window sends its host, and the input that waits until the host has answered:
+/// what is typed after a tab switch goes to the new tab, in order.
+namespace app.tab_input
+
+pub struct TabInput {
+    waiting: bool = false
+    queue: std.VecDeque<Input> = std.VecDeque.new<Input>()
+    bytes: u64 = 0
+}
+
+pub enum Input {
+    Open(server.desktop.Launch),
+    Tab(server.tabs.TabAction),
+    Action(engine.config.Action),
+    Key(app.keys.KeyEvent, engine.input.KeyAction),
+    Paste(str),
+    Commit(str),
+}
+
+/// The most that waits, in bytes of text and in inputs.
+const LIMIT: u64 = 16 << 20
+const COUNT: u64 = 4096
+
+/// The bytes of text `input` holds.
+priv fn weight(input: Input) -> u64 {
+    match input {
+        .Key(ev, _) => if ev.key is .Text(text) { text.len() } else { 0 },
+        .Paste(text) => text.len(),
+        .Commit(text) => text.len(),
+        .Open(launch) => {
+            let n: u64 = 0
+            for word in launch.command { n += word.len() }
+            if launch.input is .Some(text) { n += text.len() }
+            n
+        }
+        .Tab(.Rename(_, name)) => name.len(),
+        .Tab(_) | .Action(_) => 0,
+    }
+}
+
+/// Queues `input`. False when the queue is full.
+pub fn TabInput.push(mut q: TabInput, move input: Input) -> bool {
+    let bytes = weight(input)
+    if q.bytes + bytes > LIMIT || q.queue.len() >= COUNT { return false }
+    q.bytes += bytes
+    q.queue.push_back(move input)
+    true
+}
+
+namespace app.app
+
+/// Asks the host for `action`. False when the window has its tabs itself.
+pub fn Term.request_tab(mut s: Term, move action: server.tabs.TabAction, mut tx: app.tx.Tx) -> bool needs { app.tx.Sys } {
+    let legacy = if s.client is .Some(client) { client.legacy() } else { return false }
+    let closing: Option<u32> = match action {
+        .Close(id) => .Some(id),
+        .CloseSingle(id) => .Some(id),
+        _ => .None,
+    }
+    if legacy && closing is .Some(id) {
+        s.confirm = .Some(.Close(.Tab(id), .None))
+        return true
+    }
+    s.tab_input(.Tab(move action), mut tx)
+    true
+}
+
+pub fn Term.waiting_for_tab(s: Term) -> bool { s.tab_input.waiting }
+
+/// Sends a tab request, or queues any input while one waits for its answer.
+pub fn Term.tab_input(mut s: Term, move input: app.tab_input.Input, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    if s.tab_input.waiting {
+        if !s.tab_input.push(move input) { std.sys.Stdio.eprintln("termy: tab input queue is full; input was not sent") }
+        return
+    }
+    let .Some(client) = s.client else { return }
+    let sent = match input {
+        .Open(launch) => client.open_tab(launch),
+        .Tab(action) => client.tab(action),
+        _ => { assert false; false }
+    }
+    s.tab_input.waiting = sent
+}
+
+namespace app.tab_input
+
+test "the queue counts the text it holds and stops at its limits" {
+    let q = TabInput {}
+    assert q.push(.Paste("abc")) && q.push(.Commit("de")) && q.push(.Tab(.Rename(1, "four")))
+    assert q.push(.Key(app.keys.KeyEvent { key: .Text("x") }, .Press)) && q.push(.Action(.Copy))
+    assert q.bytes == 10 && q.queue.len() == 5
+    assert !q.push(.Paste("x".repeat(16 << 20))) && q.queue.len() == 5
+    while q.queue.len() < 4096 { assert q.push(.Action(.Copy)) }
+    assert !q.push(.Action(.Copy))
+}

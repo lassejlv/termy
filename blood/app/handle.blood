@@ -89,6 +89,10 @@ pub fn Handle.take(h: Handle) -> Vec<app.app.Msg> {
 pub struct Window {
     /// Asks for the person's attention, or stops asking.
     pub flash: Option<bool> = .None
+    /// A press on the empty band, by its clicks: one moves the window, two zoom it.
+    pub band: Option<u32> = .None
+    /// What it asks of its macOS tab group.
+    pub group: Option<app.native_tabs.Group> = .None
     /// The taskbar button's progress and badge.
     pub taskbar: Option<app.status.Taskbar> = .None
 }

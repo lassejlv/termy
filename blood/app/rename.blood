@@ -9,3 +9,50 @@ pub const FIELD: str = "tab-name"
 
 /// Most characters a name keeps.
 pub const MAX_CHARS: u64 = 96
+
+/// The field in place of a tab's title, in at most `room` points.
+pub fn field(mut v: ui.View<app.app.Msg>, edit: ui.TextField, style: app.metrics.TextStyle, ink: ui.Color, room: f32, focused: bool) {
+    let width = std.num.min(app.el.advance(mut v, edit.value, style) + app.field.CARET, room)
+    app.field.view(mut v, edit, .TabName, FIELD, "", app.field.Look { style, ink, placeholder_ink: ink, width, focused })
+}
+
+namespace app.app
+
+/// Starts naming tab `index`, showing it.
+pub fn Term.begin_rename(mut s: Term, index: u64, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    s.end_rename(true, mut tx)
+    s.select_tab(index, mut tx)
+    let field = ui.TextField {}
+    field.set(app.title.tab(s.tabs[index], s.config.tabs, s.home))
+    field.select_all()
+    s.tabs[index].rename = .Some(move field)
+}
+
+/// Ends the naming under way, keeping the name typed when `keep`.
+pub fn Term.end_rename(mut s: Term, keep: bool, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].rename.take() is .Some(field) {
+            if !keep { return }
+            let name = app.title.first_chars(app.title.one_line(field.value), app.rename.MAX_CHARS)
+            if s.client is .Some(_) {
+                name = name[..name.floor_char_boundary(std.num.min(name.len(), 256))].clone()
+                let _ = s.request_tab(.Rename(s.tabs[i].id, move name), mut tx)
+            } else {
+                s.tabs[i].name = if name.is_empty() { .None } else { .Some(move name) }
+            }
+            return
+        }
+    }
+}
+
+/// A key the field doesn't take while it has the keyboard: Enter keeps the name, Escape
+/// drops it. Returns whether it was one of them.
+pub fn Term.rename_key(mut s: Term, ev: app.keys.KeyEvent, mut tx: app.tx.Tx) -> bool needs { app.tx.Sys } {
+    match ev.key {
+        .Enter => s.end_rename(true, mut tx),
+        .Escape => s.end_rename(false, mut tx),
+        _ => return false,
+    }
+    s.update_title(mut tx)
+    true
+}

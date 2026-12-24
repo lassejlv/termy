@@ -31,6 +31,9 @@ pub enum Msg {
     Due
     /// The window's close button, or the system, asked it to close.
     Close
+    /// The pointer on the tab row or the find panel.
+    Tabbar { press: app.tabbar.Press }
+    Searchbar { press: app.searchbar.Press }
     /// A press in a text field.
     Field { press: app.field.Press }
     /// A message dialog was answered.
@@ -85,6 +88,8 @@ pub struct Term {
     area_top: f32 = 0.0
     /// The window's size, in points.
     size: (f32, f32) = SIZE
+    /// Tab requests the host has not answered, and the input that waits for them.
+    tab_input: app.tab_input.TabInput = app.tab_input.TabInput {}
     /// The press being held, on a pane, a divider or a tab.
     drag: Option<app.mouse.Drag> = .None
     client: Option<server.desktop.Client> = .None
@@ -123,6 +128,8 @@ pub struct Term {
     window: Option<app.handle.Window> = .None
     /// Scratch for encoded input.
     out: Vec<u8> = []
+    /// The chrome's icons, rendered between turns in the theme's text colour.
+    icons: app.icons.Icons = app.icons.Icons {}
     /// The platform features' state: notifications, placement, updates, overlays.
     extras: app.extras.Extras = app.extras.Extras {}
 }
@@ -341,6 +348,8 @@ pub fn on(mut s: Term, move msg: Msg, mut tx: app.tx.Tx) needs { app.tx.Sys } {
             s.closed = true
             tx.close_window()
         }
+        .Tabbar { press } => app.tabbar.on(mut s, press, mut tx),
+        .Searchbar { press } => app.searchbar.on(mut s, press),
         .Input { .. } | .Pane { .. } | .Divider { .. } | .Paste { .. } | .Clipboard { .. } | .Note { .. } | .Reload | .Probed { .. } | .Wake | .Due => {}
     }
     if !s.closed { let _ = s.notice_done(tx.clock, mut tx) }

@@ -1,0 +1,18 @@
+/// What floats over the panes for the platform features: the link preview by the pointer, the
+/// update notice in the bottom right corner, the debug overlay, the theme picker, a pop-up menu
+/// drawn in the window (`menus`) and the drop target. Each is a raised surface in the theme's
+/// colours with a soft shadow and no border.
+namespace app.overlay
+
+/// A raised surface's look: the platform's popover material over a frost of the background on
+/// macOS when the window is translucent, else the background lifted towards the text by `lift`.
+pub fn raised(s: app.app.Term, blur: app.backdrop.Blur, radius: f32, lift: f32) -> ui.Style {
+    let theme = s.theme()
+    let frosted = std.os.macos() && blur == .Tinted
+    let bg = if frosted { app.view.alpha(app.colors.color(theme.background), app.backdrop.alpha(blur, s.config.window.opacity)) }
+        else { app.colors.color(app.colors.mix(theme.background, theme.foreground, lift)) }
+    ui.Style { bg: .Some(bg), vibrancy: frosted, radius, shadow_dy: 6.0, shadow_blur: 20.0, shadow_alpha: 0.28 }
+}
+
+/// How far the picker, menus and notices are lifted; the find panel a little less.
+pub const LIFT: f32 = 0.07

@@ -1,0 +1,265 @@
+/// The tab row in the band across the top of the window: a tab per tab, titled as
+/// `[tabs]` says, marked with its programs' status (OSC 7501) and a bar for their progress
+/// (OSC 9;4), with a close button as `tab_close_visibility` says and sized as
+/// `tab_width_mode` says, then a button for a new tab.
+namespace app.tabbar
+
+/// Size of the tab row's text.
+const LABEL: f32 = 12.5
+/// Widest a tab gets, and an inactive tab under `tab_width_mode = "active_grow"`.
+const TAB_MAX: f32 = 220.0
+const TAB_COMPACT: f32 = 120.0
+/// Size of a tab's close button, its distance from the tab's end, and a tab's side padding.
+const CLOSE: f32 = 16.0
+const CLOSE_INSET: f32 = 4.0
+const SIDE: f32 = CLOSE + 8.0
+/// Space between a tab's number, its mark and its title.
+const GAP: f32 = 6.0
+const MARK: f32 = 6.0
+
+/// What the pointer did in the tab row.
+@derive(Copy, Eq, Show)
+pub enum Press {
+    /// On tab `id`, `w` points wide, at `x` in the window.
+    Drag { id: u32, drag: app.tabs.Drag }
+    Hover(u32)
+    Leave(u32)
+    Close(u32)
+    New
+    /// On the band's empty space, which moves the window; twice zooms it.
+    Band { clicks: u32 }
+}
+
+/// The width of each tab of `n`, sharing `room` points with the new-tab button.
+priv fn tab_width(s: app.app.Term, i: u64, room: f32) -> f32 {
+    let n = s.tabs.len().to_f32()
+    let shared = std.num.max((room - app.view.CONTROL - n * app.tabs.TAB_GAP) / n, 0.0)
+    match s.config.tabs.tab_width_mode {
+        .Uniform => shared,
+        _ => std.num.min(shared, 2.0 * SIDE),
+    }
+}
+
+/// The band across the top: the tabs (each pressed to show it, with a close button while the
+/// pointer is over it) and a button for a new one, between the window's controls; or with
+/// `tab_bar = "never"`, the window's title. Its empty space moves the window, and a double
+/// press there zooms it as the system's titlebar setting says.
+pub fn tab_row(s: app.app.Term, band: app.chrome.Band, mut v: ui.View<app.app.Msg>) {
+    let fg = app.colors.color(s.theme().foreground)
+    let quiet = app.view.quiet(s)
+    let style = app.el.sized(s.metrics.ui, LABEL, app.view.CONTROL, 400.0)
+    v.col("band", ui.Box { w: .Fill, h: ui.Sizing.fixed(band.bottom()) }) { mut v =>
+        v.spacer("top", .Fill, ui.Sizing.fixed(band.top))
+        let titled = !band.tabs && !s.native_bar
+        let side = std.num.max(band.left, band.right)
+        let left = if titled { side } else { band.left }
+        let right = if titled { side } else { band.right }
+        let room = std.num.max(s.size.0 - left - right, 0.0)
+        v.row("tab-row", ui.Box { w: .Fill, h: ui.Sizing.fixed(band.height), align: .Center, pad: ui.Insets { left, right } }) { mut v =>
+            v.stack("tabs", ui.Box { w: ui.Sizing.fixed(room), h: ui.Sizing.fixed(app.view.CONTROL) }) { mut v =>
+                if titled {
+                    let title = app.title.tab(s.tab(), s.config.tabs, s.home)
+                    let wide = std.num.min(app.el.advance(mut v, title, style), room)
+                    v.stack("title", app.el.at((room - wide) / 2.0, 0.0)) { mut v =>
+                        app.el.text_in(mut v, "text", title, style, app.view.alpha(fg, quiet), ui.Sizing.fixed(wide))
+                    }
+                } else if band.tabs {
+                    let x: f32 = 0.0
+                    for i in 0..s.tabs.len() {
+                        let wide = tab_width(s, i, room)
+                        let moved = if s.tab_drag is .Some(d) && d.moved && d.id == s.tabs[i].id { s.tab_offset.0 } else { 0.0 }
+                        tab(mut v, s, i, x + moved, wide, style, fg, quiet)
+                        x += wide + app.tabs.TAB_GAP
+                    }
+                    new_tab(mut v, s, x, quiet)
+                }
+            }
+        }
+        v.on_input() { move e => match e.kind {
+            .Down { button: .Left, clicks } => .Send(app.app.Msg.Tabbar { press: .Band { clicks } })
+            _ => .Pass
+        } }
+    }
+}
+
+priv fn new_tab(mut v: ui.View<app.app.Msg>, s: app.app.Term, x: f32, quiet: f32) {
+    v.stack("new-slot", app.el.at(x, 0.0)) { mut v =>
+        let size = ui.Sizing.fixed(app.view.CONTROL)
+        v.row("new-tab", ui.Box { w: size, h: size, align: .Center, justify: .Center }) { mut v =>
+            v.on_click(app.app.Msg.Tabbar { press: .New })
+            app.icons.view(mut v, s.icons, .Plus, 14.0, quiet)
+        }
+    }
+}
+
+/// The colour behind a tab: the one its program gave it, else the text's, by how near it is.
+priv fn tab_fill(s: app.app.Term, tint: Option<engine.terminal.Rgb>, active: bool, hovered: bool, fg: ui.Color) -> ui.Color {
+    if tint is .Some(tint) {
+        return app.view.alpha(app.colors.color(tint), if active { 0.26 } else if hovered { 0.18 } else { 0.11 })
+    }
+    let contrast: f32 = if s.config.window.chrome_contrast { 1.6 } else { 1.0 }
+    app.view.alpha(fg, if active { 0.10 * contrast } else if hovered { 0.05 * contrast } else { 0.0 })
+}
+
+/// The mark before a tab's title: what a program chose, else how its work stands, else that
+/// something asked for attention.
+priv fn tab_mark(s: app.app.Term, tab: app.tabs.Tab, active: bool) -> Option<engine.terminal.Rgb> {
+    let palette = s.theme().palette
+    if tab.focused().work.indicator is .Some(c) { return .Some(c) }
+    if tab_status(tab) is .Some(state) {
+        match state {
+            .Blocked => return .Some(palette[3]),
+            .Error => return .Some(palette[1]),
+            .Done => if !active { return .Some(palette[2]) },
+            .Idle | .Working => {}
+        }
+    }
+    if tab.attention { .Some(palette[4]) } else { .None }
+}
+
+/// The number a tab shows while the tab switch modifier is held: 1 to 8, and 9 for the last.
+priv fn tab_number(s: app.app.Term, i: u64) -> Option<u64> {
+    if !s.tab_hints { return .None }
+    if i < 8 { return .Some(i + 1) }
+    if i + 1 == s.tabs.len() { .Some(9) } else { .None }
+}
+
+priv fn tab(mut v: ui.View<app.app.Msg>, s: app.app.Term, i: u64, x: f32, wide: f32, style: app.metrics.TextStyle, fg: ui.Color, quiet: f32) {
+    let tab: view app.tabs.Tab = s.tabs[i]
+    let id = tab.id
+    let active = i == s.active
+    let hovered = s.tab_hover == .Some(id)
+    let close = s.tabs.len() > 1 && match s.config.tabs.tab_close_visibility {
+        .Hover => hovered,
+        .ActiveHover => hovered || active,
+        .Always => true,
+    }
+    let close_x = if s.mac { CLOSE_INSET } else { wide - CLOSE_INSET - CLOSE }
+    let look = v.style(ui.Style { bg: .Some(tab_fill(s, tab.focused().tab_color, active, hovered, fg)), radius: 6.0 })
+    let key = if s.client is .Some(_) { "tab-t$id" } else { "tab-$i" }
+    v.stack("slot-$i", app.el.at(x, 0.0)) { mut v =>
+        v.stack(key, ui.Box { w: ui.Sizing.fixed(wide), h: ui.Sizing.fixed(app.view.CONTROL), style: look }) { mut v =>
+            title_row(mut v, s, tab, i, active, wide, style, fg, quiet)
+            if s.config.window.progress_indicator { progress_bar(mut v, s, tab, wide) }
+            if close {
+                v.stack("close-slot", app.el.at(close_x, (app.view.CONTROL - CLOSE) / 2.0)) { mut v =>
+                    v.row("close", ui.Box { w: ui.Sizing.fixed(CLOSE), h: ui.Sizing.fixed(CLOSE), align: .Center, justify: .Center }) { mut v =>
+                        app.icons.view(mut v, s.icons, .X, 12.0, quiet)
+                    }
+                }
+            }
+        }
+        // The close button is a part of the tab, so the pointer over it is still over the tab.
+        v.on_input() { move e =>
+            let over = close && in_close(e.x, e.y, close_x)
+            let at = app.tabs.Drag { x: e.rect.x + e.x, w: wide }
+            match e.kind {
+                .Down { button: .Left, clicks } => if over { .Take } else { drag(id, app.tabs.Drag { phase: .Down, clicks, ..at }) }
+                .Move if s.tab_drag is .Some(_) => drag(id, app.tabs.Drag { phase: .Move, ..at })
+                .Move if !hovered => .Send(app.app.Msg.Tabbar { press: .Hover(id) })
+                .Up { button: .Left } if s.tab_drag is .Some(_) => drag(id, app.tabs.Drag { phase: .Up, ..at })
+                .Up { button: .Left } if over => .Send(app.app.Msg.Tabbar { press: .Close(id) })
+                .Cancel if s.tab_drag is .Some(_) => drag(id, app.tabs.Drag { phase: .Up, cancelled: true, ..at })
+                .Leave => .Send(app.app.Msg.Tabbar { press: .Leave(id) })
+                _ => .Pass
+            }
+        }
+    }
+}
+
+priv fn drag(id: u32, drag: app.tabs.Drag) -> ui.Reply<app.app.Msg> { .Send(app.app.Msg.Tabbar { press: .Drag { id, drag } }) }
+
+priv fn in_close(x: f32, y: f32, close_x: f32) -> bool {
+    let top = (app.view.CONTROL - CLOSE) / 2.0
+    x >= close_x && x < close_x + CLOSE && y >= top && y < top + CLOSE
+}
+
+/// A tab's number, mark and title (or the field that names it), centred.
+priv fn title_row(mut v: ui.View<app.app.Msg>, s: app.app.Term, tab: app.tabs.Tab, i: u64, active: bool, wide: f32, style: app.metrics.TextStyle, fg: ui.Color, quiet: f32) {
+    let muted = app.view.alpha(fg, quiet)
+    let hint_style = app.metrics.TextStyle { weight: 600.0, ..style }
+    let number = if tab_number(s, i) is .Some(n) { "$n" } else { "" }
+    let mark = tab_mark(s, tab, active)
+    let room = wide - 2.0 * SIDE
+    if !number.is_empty() { room -= app.el.advance(mut v, number, hint_style) + GAP }
+    if mark is .Some(_) { room -= MARK + GAP }
+    room = std.num.max(room, 0.0)
+    v.row("label", ui.Box { w: .Fill, h: ui.Sizing.fixed(app.view.CONTROL), gap: GAP, align: .Center, justify: .Center }) { mut v =>
+        if !number.is_empty() { app.el.text(mut v, "hint", number, hint_style, muted) }
+        if mark is .Some(c) { app.el.fill(mut v, "mark", ui.Sizing.fixed(MARK), ui.Sizing.fixed(MARK), MARK / 2.0, app.colors.color(c)) }
+        if tab.rename is .Some(field) {
+            app.rename.field(mut v, field, style, fg, room, s.focused)
+        } else {
+            let title = app.title.tab(tab, s.config.tabs, s.home)
+            let ink = if tab.focused().work.title_color is .Some(c) { app.colors.color(c) } else if active { fg } else { muted }
+            let fits = std.num.min(app.el.advance(mut v, title, style), room)
+            app.el.text_in(mut v, "title", title, style, ink, ui.Sizing.fixed(fits))
+        }
+    }
+}
+
+/// The most pressing program status among a tab's panes (OSC 7501).
+priv fn tab_status(tab: app.tabs.Tab) -> Option<engine.terminal.StatusState> {
+    let most: Option<engine.terminal.StatusState> = .None
+    let rank: u8 = 0
+    for p in tab.panes {
+        if p.work.status is .Some(state) {
+            let r: u8 = match state { .Idle | .Working => 0, .Done => 1, .Error => 2, .Blocked => 3 }
+            if most is .None || r >= rank { most = .Some(state); rank = r }
+        }
+    }
+    most
+}
+
+/// The share of a tab's progress bar and its colour: what its focused pane (else another)
+/// reports (OSC 9;4): the share done, or all of it, dimmer, with no percentage.
+priv fn progress_of(tab: app.tabs.Tab, palette: [engine.terminal.Rgb; 16]) -> Option<(f32, ui.Color)> {
+    let report = tab.focused().work.progress
+    if report is .None {
+        for p in tab.panes { if p.work.progress is .Some(r) { report = .Some(r); break } }
+    }
+    let .Some((progress, _)) = report else { return .None }
+    let value = progress.value.to_f32() / 100.0
+    let least = std.num.max(value, 0.01)
+    match progress.state {
+        .None => .None,
+        .Normal => .Some((value, app.colors.color(palette[4]))),
+        .Error => .Some((least, app.colors.color(palette[1]))),
+        .Paused => .Some((least, app.colors.color(palette[3]))),
+        .Indeterminate => .Some((1.0, app.view.alpha(app.colors.color(palette[4]), 0.5))),
+    }
+}
+
+/// A thin bar along the bottom of a tab.
+priv fn progress_bar(mut v: ui.View<app.app.Msg>, s: app.app.Term, tab: app.tabs.Tab, wide: f32) {
+    let .Some((share, ink)) = progress_of(tab, s.theme().palette) else { return }
+    v.stack("progress-slot", app.el.at(0.0, app.view.CONTROL - 2.0)) { mut v =>
+        app.el.fill(mut v, "progress", ui.Sizing.fixed(wide * std.f32.clamp(share, 0.0, 1.0)), ui.Sizing.fixed(2.0), 1.0, ink)
+    }
+}
+
+/// The pointer did something in the tab row.
+pub fn on(mut s: app.app.Term, press: Press, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    match press {
+        .Drag { id, drag } => s.drag_tab(id, drag, mut tx),
+        .Hover(id) => s.tab_hover = .Some(id),
+        .Leave(id) => if s.tab_hover == .Some(id) { s.tab_hover = .None },
+        .Close(id) => if s.tab_place(id) is .Some(index) { s.close_tab(index, mut tx) },
+        .New => {
+            s.new_tab(mut tx)
+            s.update_title(mut tx)
+        }
+        .Band { clicks } => s.move_window(clicks),
+    }
+}
+
+namespace app.app
+
+/// A press on the band's empty space: it moves the window, twice zooms it.
+priv fn Term.move_window(mut s: Term, clicks: u32) {
+    if move s.window.take() is .Some(window) {
+        let window = move window
+        window.band = .Some(clicks)
+        s.window = .Some(move window)
+    }
+}

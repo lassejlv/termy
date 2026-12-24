@@ -1,0 +1,375 @@
+/// `switch_theme`: a searchable list of the built-in themes, the one in use first, as old
+/// Termy's theme palette was. Moving through the list previews each theme on every pane;
+/// Enter writes it to the config file as `[theme] name` (the colour overrides under it are
+/// commented out so the theme shows, and the file watch applies it); Escape puts the theme
+/// back.
+namespace app.themes
+
+/// Rows the list shows at once.
+const ROWS: u64 = 8
+/// The panel's width, its search bar's and rows' heights, in points.
+const WIDTH: f32 = 520.0
+const BAR: f32 = 50.0
+const ROW: f32 = 40.0
+const FOOTER: f32 = 34.0
+
+pub struct Picker {
+    query: str = ""
+    /// Every theme: id and display name, the one in use first, then by name.
+    all: Vec<(str, str)>
+    /// The themes that match the query, as places in `all`.
+    shown: Vec<u64> = []
+    /// The highlighted row, a place in `shown`.
+    at: u64 = 0
+    /// The theme in use when the picker opened, if a built-in one; and the themes to put back.
+    current: Option<str> = .None
+    before: (engine.config.Theme, Option<engine.config.Theme>)
+}
+
+pub fn Picker.new(theme: engine.config.Theme, light: Option<engine.config.Theme>) -> Picker {
+    let all = [(n.0.clone(), n.1.clone(), std.text.lower(n.1)) for n in engine.config.theme_names()]
+    all.sort_by { a, b => a.2.cmp(b.2) }
+    let list: Vec<(str, str)> = []
+    let current: Option<str> = .None
+    for t in all {
+        if !list.is_empty() && list[list.len() - 1].0 == t.0 { continue }
+        if current is .None && engine.config.Theme.named(t.0) == .Some(theme) {
+            current = .Some(t.0.clone())
+            let _ = list.insert(0, (t.0.clone(), t.1.clone())) ?? ()
+        } else {
+            list.push((t.0.clone(), t.1.clone()))
+        }
+    }
+    let picker = Picker { all: move list, current: move current, before: (theme, light) }
+    picker.filter()
+    picker
+}
+
+/// Keeps the themes whose name or id holds the query (any case), those that start with it
+/// first.
+pub fn Picker.filter(mut p: Picker) {
+    let q = std.text.lower(p.query)
+    let first: Vec<u64> = []
+    let rest: Vec<u64> = []
+    for i in 0..p.all.len() {
+        let name = std.text.lower(p.all[i].1)
+        let id: view str = p.all[i].0
+        if name.starts_with(q) || id.starts_with(q) { first.push(i) }
+        else if name.contains(q) || id.contains(q) { rest.push(i) }
+    }
+    first.append_copy(rest)
+    p.shown = move first
+    p.at = 0
+}
+
+pub fn Picker.selected(p: Picker) -> Option<str> {
+    if p.at < p.shown.len() { .Some(p.all[p.shown[p.at]].0.clone()) } else { .None }
+}
+
+/// The first row on screen, so the highlighted one shows.
+priv fn Picker.first(p: Picker) -> u64 {
+    std.num.min((p.at + 1).saturating_sub(ROWS), p.shown.len().saturating_sub(ROWS))
+}
+
+namespace app.app
+
+pub fn Term.switch_theme(mut s: Term) needs { app.tx.Sys } {
+    if s.extras.picker is .Some(_) { s.close_picker(false); return }
+    s.extras.picker = .Some(app.themes.Picker.new(s.config.theme, s.config.light_theme))
+}
+
+/// Adds `typed` (its first line) to the picker's query and previews the first match.
+pub fn Term.picker_type(mut s: Term, typed: str) needs { app.tx.Sys } {
+    let .Some(picker) = move s.extras.picker.take() else { return }
+    let picker = move picker
+    let lines = typed.lines()
+    if !lines.is_empty() { picker.query.push(lines[0]) }
+    picker.filter()
+    s.extras.picker = .Some(move picker)
+    s.preview()
+}
+
+priv fn Term.preview(mut s: Term) needs { app.tx.Sys } {
+    let id: Option<str> = if s.extras.picker is .Some(picker) { picker.selected() } else { .None }
+    let .Some(id) = id else { return }
+    if engine.config.Theme.named(id) is .Some(theme) {
+        s.config.theme = theme
+        s.config.light_theme = .None
+        s.apply_theme()
+        let _ = s.refresh_visible(true)
+    }
+}
+
+/// Closes the picker: `apply` writes the highlighted theme to the config file, else the
+/// theme from before comes back.
+priv fn Term.close_picker(mut s: Term, apply: bool) needs { app.tx.Sys } {
+    let .Some(picker) = move s.extras.picker.take() else { return }
+    if apply && picker.selected() is .Some(id) {
+        app.themes.write_theme(id) catch {
+            app.platform.Error { why } => std.sys.Stdio.eprintln("termy: could not save the theme: $why")
+        }
+        return
+    }
+    s.config.theme = picker.before.0
+    s.config.light_theme = picker.before.1
+    s.apply_theme()
+    let _ = s.refresh_visible(true)
+}
+
+namespace app.themes
+
+/// Keys while the picker is open: typing filters, arrows move, Enter applies, Escape cancels.
+pub fn on_key(mut s: app.app.Term, ev: app.keys.KeyEvent) needs { app.tx.Sys } {
+    let m = ev.mods
+    match ev.key {
+        .Escape => { s.close_picker(false); return }
+        .Enter => { s.close_picker(true); return }
+        .Text(typed) => {
+            if !m.ctrl && !m.alt && !m.logo { s.picker_type(typed) }
+            return
+        }
+        _ => {}
+    }
+    let .Some(picker) = move s.extras.picker.take() else { return }
+    let picker = move picker
+    let moved = picker.step(ev.key)
+    s.extras.picker = .Some(move picker)
+    if moved { s.preview() }
+}
+
+/// Moves the highlight, or takes back a character of the query. False for any other key.
+priv fn Picker.step(mut p: Picker, key: app.keys.Key) -> bool {
+    let last = p.shown.len().saturating_sub(1)
+    match key {
+        .Up => p.at = if p.at == 0 { last } else { p.at - 1 },
+        .Down => p.at = if p.at >= last { 0 } else { p.at + 1 },
+        .PageUp => p.at = p.at.saturating_sub(ROWS),
+        .PageDown => p.at = std.num.min(p.at + ROWS, last),
+        .Backspace => {
+            if !p.query.is_empty() { p.query = p.query[..p.query.floor_char_boundary(p.query.len() - 1)].clone() }
+            p.filter()
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Writes `[theme] name = id` to the config file, creating it if needed.
+priv fn write_theme(id: str) needs { std.sys.Env, std.sys.Fs } fails { app.platform.Error } {
+    let .Some(path) = engine.config.Config.default_path() else { fail app.platform.Error { why: "no config path: HOME is not set" } }
+    let _ = app.editor.ensure(path) catch { e => fail app.platform.Error { why: engine.config.io_text(e) } }
+    let src = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail app.platform.Error { why: "stream did not contain valid UTF-8" },
+        std.sys.IoError { kind, path } => fail app.platform.Error { why: engine.config.io_text(std.sys.IoError { kind, path }) },
+    }
+    app.platform.write_atomic(path, set_theme(src, id)) catch { e => fail app.platform.Error { why: engine.config.io_text(e) } }
+}
+
+/// Keys under `[theme]` that override a theme's colours.
+const OVERRIDES: [str; 23] = [
+    "foreground", "fg", "background", "bg", "cursor", "selection",
+    "palette", "black", "red", "green", "yellow", "blue",
+    "magenta", "cyan", "white", "bright_black", "bright_red", "bright_green",
+    "bright_yellow", "bright_blue", "bright_magenta", "bright_cyan", "bright_white",
+]
+
+/// `src` with `[theme] name = "id"`: the name replaced or added (with the section when there
+/// is none), and the colour overrides in the section commented out, so the theme shows as it
+/// is. Everything else stays as written.
+pub fn set_theme(src: str, id: str) -> str {
+    let name = "name = \"$id\""
+    let out: Vec<str> = []
+    let in_theme = false
+    let named = false
+    let depth: i64 = 0
+    let header_at: u64 = 0
+    for line in src.lines() {
+        let code = engine.config.trim(before(line, "#"))
+        if depth > 0 {
+            depth += brackets(code)
+            out.push("# $line")
+            continue
+        }
+        if code.starts_with("[") && !code.starts_with("[[") && code.ends_with("]") {
+            if in_theme && !named {
+                let _ = out.insert(header_at + 1, name.clone()) ?? ()
+                named = true
+            }
+            in_theme = engine.config.trim(code[1..code.len() - 1]) == "theme"
+            if in_theme { header_at = out.len() }
+            out.push(line.clone())
+            continue
+        }
+        let key = std.text.trim_matches(engine.config.trim(before(code, "=")), "\"")
+        if in_theme && key == "name" {
+            out.push(name.clone())
+            named = true
+        } else if in_theme && (overrides(key) || key.starts_with("color")) && code.contains("=") {
+            depth = brackets(code)
+            out.push("# $line")
+        } else {
+            out.push(line.clone())
+        }
+    }
+    if in_theme && !named {
+        let _ = out.insert(header_at + 1, name.clone()) ?? ()
+        named = true
+    }
+    if !named {
+        if !out.is_empty() && !engine.config.trim(out[out.len() - 1]).is_empty() { out.push("") }
+        out.push("[theme]")
+        out.push(move name)
+    }
+    let text = std.text.join(out, "\n")
+    text.push("\n")
+    text
+}
+
+/// What stands before the first `mark` in `s`, or all of it.
+priv fn before(s: str, mark: str) -> str {
+    let at = s.find(mark) catch { std.NotFound {} => return s.clone() }
+    s[..at].clone()
+}
+
+priv fn overrides(key: str) -> bool {
+    for o in OVERRIDES { if o == key { return true } }
+    false
+}
+
+/// Opening minus closing brackets outside strings.
+priv fn brackets(code: str) -> i64 {
+    let quoted: u8 = 0
+    let depth: i64 = 0
+    for i in 0..code.len() {
+        let c = code.byte(i)
+        if quoted != 0 { if c == quoted { quoted = 0 } }
+        else if c == '"' || c == '\'' { quoted = c }
+        else if c == '[' { depth += 1 }
+        else if c == ']' { depth -= 1 }
+    }
+    depth
+}
+
+/// The picker: a search bar, up to eight themes each with a swatch of its colours, and the
+/// keys that work, in a compact panel near the top of the window.
+pub fn view(s: app.app.Term, picker: Picker, top: f32, blur: app.backdrop.Blur, mut v: ui.View<app.app.Msg>) {
+    let fg = app.colors.color(s.theme().foreground)
+    let quiet = app.view.quiet(s)
+    let muted = app.view.alpha(fg, quiet)
+    let ui_style = s.metrics.ui
+    let width = if s.area[2] > 0.0 { std.num.max(std.num.min(WIDTH, s.area[2] - 32.0), 200.0) } else { WIDTH }
+    let down = top + std.f32.clamp(s.area[3] * 0.12, 48.0, 96.0)
+    let look = v.style(ui.Style { clip_children: true, ..app.overlay.raised(s, blur, 14.0, app.overlay.LIFT) })
+    app.view.at(mut v, "themes-layer", std.num.max((s.size.0 - width) / 2.0, 0.0), down) { mut v =>
+        v.col("themes", ui.Box { w: ui.Sizing.fixed(width), style: look }) { mut v =>
+            v.describe(0u8, "Themes")
+            v.row("themes-bar", ui.Box { h: ui.Sizing.fixed(BAR), gap: 10.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                app.icons.view(mut v, s.icons, .Search, 16.0, quiet)
+                let big = app.el.sized(ui_style, 17.0, BAR, 400.0)
+                v.row("themes-query", ui.Box { w: .Fill, h: ui.Sizing.fixed(BAR), align: .Center }) { mut v =>
+                    if picker.query.is_empty() {
+                        app.el.fill(mut v, "themes-caret", ui.Sizing.fixed(1.5), ui.Sizing.fixed(20.0), 0.0, fg)
+                        app.el.text(mut v, "query", "Search themes", big, muted)
+                    } else {
+                        let room = width - 32.0 - 26.0 - 1.5
+                        let wide = std.num.min(app.el.advance(mut v, picker.query, big), room)
+                        app.el.text_in(mut v, "query", picker.query, big, fg, ui.Sizing.fixed(wide))
+                        app.el.fill(mut v, "themes-caret", ui.Sizing.fixed(1.5), ui.Sizing.fixed(20.0), 0.0, fg)
+                    }
+                }
+            }
+            app.el.fill(mut v, "rule", .Fill, ui.Sizing.fixed(1.0), 0.0, app.view.alpha(fg, 0.06))
+            v.col("themes-list", ui.Box { pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+                let first = picker.first()
+                for at in first..std.num.min(first + ROWS, picker.shown.len()) {
+                    theme_row(mut v, s, picker, picker.shown[at], at == picker.at)
+                }
+                if picker.shown.is_empty() {
+                    v.row("none", ui.Box { h: ui.Sizing.fixed(ROW), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                        app.el.text(mut v, "none", "No themes match", app.el.sized(ui_style, 13.0, ROW, 400.0), muted)
+                    }
+                }
+            }
+            let foot = v.style(ui.Style { bg: .Some(app.view.alpha(fg, 0.03)) })
+            v.row("themes-footer", ui.Box { h: ui.Sizing.fixed(FOOTER), gap: 16.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0), style: foot }) { mut v =>
+                hint(mut v, "↑↓", "Preview", ui_style, fg, muted)
+                hint(mut v, "↩", "Apply", ui_style, fg, muted)
+                hint(mut v, "esc", "Cancel", ui_style, fg, muted)
+            }
+        }
+    }
+}
+
+/// A key and what it does.
+priv fn hint(mut v: ui.View<app.app.Msg>, cap: str, what: str, style: app.metrics.TextStyle, fg: ui.Color, muted: ui.Color) {
+    v.row(what, ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        let look = v.style(ui.Style { bg: .Some(app.view.alpha(fg, 0.08)), radius: 5.0 })
+        v.row("cap", ui.Box { w: .Hug, h: ui.Sizing.fixed(20.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: look }) { mut v =>
+            app.el.text(mut v, "key", cap, app.el.sized(style, 11.0, 20.0, 400.0), muted)
+        }
+        app.el.text(mut v, "what", what, app.el.sized(style, 12.0, FOOTER, 400.0), muted)
+    }
+}
+
+/// One theme: a swatch (its background with its text and four accent colours), its name, and
+/// "Current" for the theme in use.
+priv fn theme_row(mut v: ui.View<app.app.Msg>, s: app.app.Term, picker: Picker, i: u64, on: bool) {
+    let fg = app.colors.color(s.theme().foreground)
+    let id = picker.all[i].0.clone()
+    let name: view str = picker.all[i].1
+    let look = v.style(ui.Style { bg: .Some(app.view.alpha(fg, if on { 0.08 } else { 0.0 })), radius: 8.0 })
+    v.row("theme-$id", ui.Box { h: ui.Sizing.fixed(ROW), gap: 12.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: look }) { mut v =>
+        v.describe(0u8, name)
+        if engine.config.Theme.named(id) is .Some(t) {
+            let square = v.style(ui.Style { bg: .Some(app.colors.color(t.background)), radius: 6.0, shadow_blur: 1.0, shadow_alpha: 0.25 })
+            v.row("swatch", ui.Box { w: ui.Sizing.fixed(24.0), h: ui.Sizing.fixed(24.0), gap: 2.0, align: .Center, pad: ui.Insets.all(4.0), style: square }) { mut v =>
+                app.el.fill(mut v, "text", ui.Sizing.fixed(2.5), ui.Sizing.fixed(12.0), 1.0, app.colors.color(t.foreground))
+                app.el.fill(mut v, "red", ui.Sizing.fixed(2.5), ui.Sizing.fixed(12.0), 1.0, app.colors.color(t.palette[1]))
+                app.el.fill(mut v, "green", ui.Sizing.fixed(2.5), ui.Sizing.fixed(12.0), 1.0, app.colors.color(t.palette[2]))
+                app.el.fill(mut v, "blue", ui.Sizing.fixed(2.5), ui.Sizing.fixed(12.0), 1.0, app.colors.color(t.palette[4]))
+            }
+        }
+        app.el.text_in(mut v, "name", name, app.el.sized(s.metrics.ui, 13.0, ROW, 500.0), fg, .Fill)
+        if picker.current is .Some(current) && current == id {
+            app.el.text(mut v, "current", "Current", app.el.sized(s.metrics.ui, 12.0, ROW, 400.0), app.view.alpha(fg, app.view.quiet(s)))
+        }
+    }
+}
+
+test "the name is replaced and overrides commented out" {
+    let src = "[font]\nsize = 14\n\n[theme]\nname = \"termy\"  # mine\nforeground = \"#ffffff\"\npalette = [\n  \"#000000\", # black\n  \"#111111\",\n]\ncolor1 = \"#ff0000\"\n\n[tabs]\nposition = \"top\"\n"
+    let want = "[font]\nsize = 14\n\n[theme]\nname = \"dracula\"\n# foreground = \"#ffffff\"\n# palette = [\n#   \"#000000\", # black\n#   \"#111111\",\n# ]\n# color1 = \"#ff0000\"\n\n[tabs]\nposition = \"top\"\n"
+    assert set_theme(src, "dracula") == want
+}
+
+test "a missing name or section is added" {
+    assert set_theme("[theme]\ncursor = \"#fff\"\n[tabs]\n", "nord") == "[theme]\nname = \"nord\"\n# cursor = \"#fff\"\n[tabs]\n"
+    assert set_theme("[font]\nsize = 12\n", "nord") == "[font]\nsize = 12\n\n[theme]\nname = \"nord\"\n"
+    assert set_theme("", "nord") == "[theme]\nname = \"nord\"\n"
+    assert set_theme("[theme]\nname = { light = \"a\", dark = \"b\" }\n", "nord") == "[theme]\nname = \"nord\"\n"
+}
+
+test "switching from a theme pair clears color overrides" {
+    let src = "[theme]\nname = { light = \"termy-light\", dark = \"termy\" }\nforeground = \"#ffffff\"\n"
+    let (config, warnings) = engine.config.Config.from_toml_str(set_theme(src, "dracula"))?
+    assert warnings.is_empty()
+    assert engine.config.Theme.named("dracula") == .Some(config.theme) && config.light_theme is .None
+}
+
+test "the picker puts the theme in use first and filters" {
+    let .Some(dracula) = engine.config.Theme.named("dracula") else { assert false; return }
+    let p = Picker.new(dracula, .None)
+    assert p.current == .Some("dracula") && p.selected() == .Some("dracula")
+    assert p.all.len() > 800
+    p.query = "solarized"
+    p.filter()
+    assert p.shown.len() >= 2
+    for i in p.shown { assert std.text.lower(p.all[i].1).contains("solarized") || p.all[i].0.contains("solarized") }
+    p.query = "zzzz-no-such"
+    p.filter()
+    assert p.selected() == .None
+    p.at = 20
+    p.shown = [i for i in 0..30u64]
+    // The highlighted row is the last on screen.
+    assert p.first() == 13
+}

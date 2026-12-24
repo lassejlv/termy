@@ -162,6 +162,98 @@ pub fn Search.find_visible(mut s: Search, t: engine.terminal.Terminal) {
     s.visible = move found
 }
 
+namespace app.app
+
+/// Changes the input pane's search with `f`, which reads its terminal. False when none is open.
+priv fn Term.searching(mut s: Term, f: |mut app.search.Search, engine.terminal.Terminal| -> ()) -> bool needs { app.tx.Sys } {
+    let (t, p) = (s.active, s.here())
+    let .Some(search) = move s.tabs[t].panes[p].search.take() else { return false }
+    let search = move search
+    let _ = s.tabs[t].panes[p].backend.with_terminal { mut t => f(mut search, t) }
+    s.tabs[t].panes[p].search = .Some(move search)
+    true
+}
+
+/// Opens the find panel with its field focused, or closes it when open.
+pub fn Term.toggle_search(mut s: Term) needs { app.tx.Sys } {
+    let (t, p) = (s.active, s.here())
+    if s.tabs[t].panes[p].search.take() is .None { s.tabs[t].panes[p].search = .Some(app.search.Search {}) }
+    let _ = s.refresh(.Keep, true)
+}
+
+/// A key for the find panel the field didn't take: Escape closes it, Enter and Up go to the
+/// next older match, Shift+Enter and Down to the next newer one. With the field not focused
+/// (a click went to the terminal), typing focuses it again and goes into it.
+pub fn Term.search_key(mut s: Term, ev: app.keys.KeyEvent, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let m = ev.mods
+    match ev.key {
+        .Escape => {
+            s.tabs[s.active].panes[s.here()].search = .None
+            let _ = s.refresh(.Keep, true)
+        }
+        .Enter => s.search_step(if m.shift { .Forward } else { .Backward }),
+        .Up if !m.shift => s.search_step(.Backward),
+        .Down => s.search_step(.Forward),
+        .Text(typed) if !m.ctrl && !m.alt && !m.logo => s.search_type(typed),
+        _ => {}
+    }
+}
+
+/// Puts typed or pasted text (its first line) into the field at its caret, focusing it.
+pub fn Term.search_type(mut s: Term, typed: str) needs { app.tx.Sys } {
+    let lines = typed.lines()
+    let first = if lines.is_empty() { "" } else { lines[0].clone() }
+    let _ = s.searching { mut search, _ =>
+        let _ = search.field.paste(first)
+        search.focused = true
+    }
+    let _ = s.sync_search()
+}
+
+/// Searches again when the field's text changed. Returns whether it did.
+pub fn Term.sync_search(mut s: Term) -> bool needs { app.tx.Sys } {
+    let changed = s.pane().search is .Some(search) && search.field.value != search.text
+    if changed {
+        let _ = s.searching { mut search, t => search.set_text(search.field.value.clone(), t) }
+        s.show_current()
+    }
+    changed
+}
+
+/// Turns regular expressions on or off and searches again.
+pub fn Term.toggle_search_regex(mut s: Term) needs { app.tx.Sys } {
+    if s.searching({ mut search, t =>
+        search.regex = !search.regex
+        search.set_text(search.text.clone(), t)
+    }) { s.show_current() }
+}
+
+/// Turns case sensitivity on or off and searches again.
+pub fn Term.toggle_search_case(mut s: Term) needs { app.tx.Sys } {
+    if s.searching({ mut search, t =>
+        search.case_sensitive = !search.case_sensitive
+        search.set_text(search.text.clone(), t)
+    }) { s.show_current() }
+}
+
+pub fn Term.search_step(mut s: Term, direction: engine.search.Direction) needs { app.tx.Sys } {
+    if s.searching({ mut search, t => search.step(direction, t) }) { s.show_current() }
+}
+
+/// Scrolls the current match to the middle of the screen when it is off screen or under
+/// the bar (the top two rows), and redraws the highlights.
+priv fn Term.show_current(mut s: Term) needs { app.tx.Sys } {
+    let at: Option<u64> = if s.pane().search is .Some(search) && search.current is .Some(m) { .Some(m.start.line) } else { .None }
+    let view: View = .Keep
+    if at is .Some(line) {
+        let hidden = s.with_terminal { mut t => if t.line_viewport_row(line) is .Some(row) && row >= 2 { View.Keep } else { View.Line(line.saturating_sub((t.rows() / 2).to_u64())) } }
+        view = hidden ?? .Keep
+    }
+    let _ = s.refresh(view, true)
+}
+
+namespace app.search
+
 priv fn hit(line: u64, a: u16, b: u16) -> engine.search.Match {
     engine.search.Match { start: engine.search.Point { line, col: a }, end: engine.search.Point { line, col: b } }
 }

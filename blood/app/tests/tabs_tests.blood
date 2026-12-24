@@ -1,0 +1,204 @@
+/// Tabs and split panes: opening, switching, moving and closing tabs; splitting, focusing,
+/// resizing, zooming and closing panes; asking before closing; and where the band and the panes go.
+namespace app.tests.tabs
+
+/// A window laid out, with one tab showing `output`.
+priv fn window(output: str) -> app.app.Term needs { app.tx.Sys } {
+    let s = app.app.Term.new(engine.config.Config.default(), app.tests.METRICS)
+    s.area = [0.0, 0.0, 740.0, 472.0]
+    s.size = (740.0, 472.0)
+    let _ = s.lay_out()
+    s.show(std.bytes.of_str(output))
+    s
+}
+
+priv fn order(s: app.app.Term) -> Vec<u32> { [t.panes[0].id for t in s.tabs] }
+
+/// What the app wrote to pane `p` of the current tab since the last call.
+priv fn sent(mut s: app.app.Term, p: u64) -> str {
+    let bytes = std.mem.take(mut s.tabs[s.active].panes[p].backend.local[0].sent)
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn shown(mut s: app.app.Term) -> str needs { app.tx.Sys } { s.with_terminal({ mut t => t.text() }) ?? "" }
+
+test "a new tab runs its own terminal" {
+    provide { app.tx.Sys } {
+        let tx = app.tx.Tx {}
+        let s = window("first tab")
+        s.new_tab(mut tx)
+        assert (s.tabs.len(), s.active) == (2, 1)
+        assert !shown(mut s).contains("first tab")
+        let _ = s.send_with { _, mut out => out.push_bytes(b"x") }
+        assert sent(mut s, 0) == "x"
+        s.select_tab(0, mut tx)
+        assert s.active == 0 && shown(mut s).contains("first tab")
+        // The other tab's typing stayed there.
+        assert sent(mut s, 0) == ""
+    }
+}
+
+test "tabs cycle and move" {
+    provide { app.tx.Sys } {
+        let tx = app.tx.Tx {}
+        let s = window("")
+        s.new_tab(mut tx)
+        s.new_tab(mut tx)
+        let ids = order(s)
+        assert s.active == 2
+        s.step_tab(1, mut tx)
+        assert s.active == 0
+        s.step_tab(-1, mut tx)
+        assert s.active == 2
+        s.move_tab(-1, mut tx)
+        assert order(s) == [ids[0], ids[2], ids[1]] && s.active == 1
+        s.select_tab(99, mut tx)
+        assert s.active == 2
+    }
+}
+
+test "closing tabs keeps the window until the last" {
+    provide { app.tx.Sys } {
+        let tx = app.tx.Tx {}
+        let s = window("")
+        s.new_tab(mut tx)
+        s.close_tab(1, mut tx)
+        assert s.tabs.len() == 1 && !tx.close && !s.closed
+        s.close_tab(0, mut tx)
+        assert tx.close && s.closed
+    }
+}
+
+test "splitting shares the pane and fits each terminal to its half" {
+    provide { app.tx.Sys } {
+        let tx = app.tx.Tx {}
+        let s = window("")
+        let (cols, rows) = s.pane().size
+        s.split(.Row, mut tx)
+        assert s.tab().panes.len() == 2 && s.tab().focus == s.tab().panes[1].id
+        for p in s.tab().panes {
+            assert p.size == p.metrics.grid_size(p.rect[2], p.rect[3])
+            assert p.size.1 == rows && p.size.0 < cols / 2 + 1
+        }
+        // The halves and the divider fill it.
+        assert s.tab().panes[0].rect[2] + s.tab().panes[1].rect[2] + 1.0 == s.area[2]
+        s.split(.Column, mut tx)
+        assert s.tab().panes.len() == 3 && s.tab().panes[2].size.1 < rows / 2 + 1
+        let ids = s.tab().order()
+        s.step_pane(1, mut tx)
+        assert s.tab().focus == ids[0]
+        s.focus_pane_at(2, mut tx)
+        assert s.tab().focus == ids[1]
+        s.focus_pane_at(9, mut tx)
+        assert s.tab().focus == ids[2]
+    }
+}
+
+test "zoom shows the focused pane alone and back" {
+    provide { app.tx.Sys } {
+        let tx = app.tx.Tx {}
+        let s = window("")
+        s.split(.Row, mut tx)
+        let before = [p.rect for p in s.tab().panes]
+        s.toggle_zoom()
+        assert s.tab().focused().rect == s.area && s.tab().dividers.is_empty()
+        s.toggle_zoom()
+        assert [p.rect for p in s.tab().panes] == before && s.tab().dividers.len() == 1
+    }
+}
+
+test "resizing moves the divider and equalizing evens it out" {
+    provide { app.tx.Sys } {
+        let tx = app.tx.Tx {}
+        let s = window("")
+        s.split(.Row, mut tx)
+        let before = [p.rect for p in s.tab().panes]
+        s.resize_pane(.Left, mut tx)
+        assert s.tab().panes[0].rect[2] < before[0][2] && s.tab().panes[1].rect[2] > before[1][2]
+        s.equalize(mut tx)
+        assert [p.rect for p in s.tab().panes] == before
+    }
+}
+
+test "closing a pane gives its place to its sibling" {
+    provide { app.tx.Sys } {
+        let tx = app.tx.Tx {}
+        let s = window("")
+        let whole = s.pane().rect
+        let left = s.tab().focus
+        s.split(.Row, mut tx)
+        s.close_pane(s.tab().focus, mut tx)
+        assert [p.id for p in s.tab().panes] == [left] && s.tab().focus == left
+        assert s.pane().rect == whole && !tx.close
+    }
+}
+
+test "dragging a tab moves it and a click only selects" {
+    provide { app.tx.Sys } {
+        let tx = app.tx.Tx {}
+        let s = window("")
+        s.new_tab(mut tx)
+        s.new_tab(mut tx)
+        let ids = order(s)
+        let at = app.tabs.Drag { x: 50.0, w: 98.0, clicks: 1 }
+        s.drag_tab(ids[0], app.tabs.Drag { phase: .Down, ..at }, mut tx)
+        s.drag_tab(ids[0], app.tabs.Drag { x: 52.0, ..at }, mut tx)
+        s.drag_tab(ids[0], app.tabs.Drag { phase: .Up, x: 52.0, ..at }, mut tx)
+        // Within the slop: a click, which shows the tab.
+        assert order(s) == ids && s.active == 0
+        s.drag_tab(ids[0], app.tabs.Drag { phase: .Down, ..at }, mut tx)
+        s.drag_tab(ids[0], app.tabs.Drag { x: 250.0, ..at }, mut tx)
+        assert s.tab_offset.0 == 200.0
+        s.drag_tab(ids[0], app.tabs.Drag { phase: .Up, x: 250.0, ..at }, mut tx)
+        // Dropped two places on, and still current.
+        assert order(s) == [ids[1], ids[2], ids[0]] && s.active == 2
+        // Past the end it stops, and Escape puts it back.
+        s.drag_tab(ids[1], app.tabs.Drag { phase: .Down, ..at }, mut tx)
+        s.drag_tab(ids[1], app.tabs.Drag { x: 9000.0, ..at }, mut tx)
+        assert s.tab_offset.0 == 200.0
+        assert s.cancel_tab_drag() && !s.cancel_tab_drag()
+        s.drag_tab(ids[1], app.tabs.Drag { phase: .Up, x: 9000.0, ..at }, mut tx)
+        assert order(s) == [ids[1], ids[2], ids[0]] && s.tab_drag is .None
+    }
+}
+
+test "a tab is renamed in place and escape or an empty name undo it" {
+    provide { app.tx.Sys } {
+        let tx = app.tx.Tx {}
+        let s = window("")
+        s.new_tab(mut tx)
+        s.begin_rename(1, mut tx)
+        assert s.focused_field() == app.rename.FIELD && s.tab_bar() == .Always
+        assert s.field_key(app.keys.KeyEvent { key: .Text("Deploy") }, mut tx)
+        assert s.rename_key(app.keys.KeyEvent { key: .Enter }, mut tx) && s.focused_field() == ""
+        assert s.tab().name == .Some("Deploy") && s.title.starts_with("Deploy")
+        s.begin_rename(1, mut tx)
+        assert s.field_key(app.keys.KeyEvent { key: .Text("x") }, mut tx)
+        assert s.rename_key(app.keys.KeyEvent { key: .Escape }, mut tx) && s.tab().name == .Some("Deploy")
+        // A press elsewhere keeps the name.
+        s.begin_rename(1, mut tx)
+        assert s.field_key(app.keys.KeyEvent { key: .Text("Logs") }, mut tx)
+        s.leave_field(mut tx)
+        assert s.tab().name == .Some("Logs")
+        s.begin_rename(1, mut tx)
+        assert s.field_key(app.keys.KeyEvent { key: .Backspace }, mut tx)
+        s.end_rename(true, mut tx)
+        assert s.tab().name == .None
+    }
+}
+
+test "a tab put away keeps only inactive tab lines of history" {
+    provide { app.tx.Sys } {
+        let tx = app.tx.Tx {}
+        let lines = "line\r\n".repeat(100)
+        let s = window(lines)
+        s.config.scrollback.inactive_tab_lines = .Some(5)
+        assert (s.tabs[0].panes[0].backend.with_terminal({ mut t => t.history_len() }) ?? 0) > 50
+        s.new_tab(mut tx)
+        // The oldest lines go.
+        assert s.tabs[0].panes[0].backend.with_terminal({ mut t => t.history_len() }) == .Some(5)
+        s.select_tab(0, mut tx)
+        let _ = s.with_terminal { mut t => t.feed(std.bytes.of_str(lines)) }
+        assert (s.with_terminal({ mut t => t.history_len() }) ?? 0) > 50
+    }
+}

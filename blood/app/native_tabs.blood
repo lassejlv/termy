@@ -1,0 +1,76 @@
+/// macOS native tabs: each tab is a window of its own in an AppKit tab group, showing one host
+/// tab (`server.desktop.Pin`). AppKit draws the tab bar and the Window menu's tab items; the
+/// window opens new tabs as windows, steps through the group and closes its tab when closed.
+namespace app.native_tabs
+
+/// Whether windows ask the host for native tabs: on macOS.
+pub const NATIVE: bool = std.os.macos()
+
+/// What a window asks of its tab group, in place of `WindowHandle`'s calls: `app.app.run`
+/// carries it out after the turn.
+@derive(Copy, Eq, Show)
+pub enum Group {
+    /// Show this window's tab, leaving the keyboard with the app the person is using.
+    Select,
+    Previous,
+    Next,
+    /// The tab at a place, or the last one.
+    At(Option<u64>),
+    Move(i64),
+    ToggleBar,
+}
+
+namespace app.app
+
+/// Asks the window's tab group for `ask`. False when the window shows the host's tabs itself.
+priv fn Term.ask_group(mut s: Term, ask: app.native_tabs.Group) -> bool {
+    if !s.native { return false }
+    let .Some(window) = move s.window.take() else { return false }
+    let window = move window
+    window.group = .Some(ask)
+    s.window = .Some(move window)
+    true
+}
+
+/// Opens a native tab for `launch` after this window's, in its group. Gives `launch` back
+/// when the window shows the host's tabs itself (elsewhere, or a host from before native
+/// tabs).
+pub fn Term.open_native_tab(mut s: Term, move launch: server.desktop.Launch, mut tx: app.tx.Tx) -> Option<server.desktop.Launch> {
+    if !s.native { return .Some(move launch) }
+    let launch = move launch
+    launch.pin = .Some(.After(s.tab().id))
+    tx.open.push(move launch)
+    .None
+}
+
+/// Shows the tab `by` places on in the window's group, wrapping around. False when the
+/// window shows the host's tabs itself.
+pub fn Term.step_native_tab(mut s: Term, by: i64) -> bool { s.ask_group(if by < 0 { .Previous } else { .Next }) }
+
+/// Shows the group's tab at `index` as its bar orders them, the last one for `.None` (Cmd+1–9).
+/// False when the window shows the host's tabs itself.
+pub fn Term.select_native_tab(mut s: Term, index: Option<u64>) -> bool { s.ask_group(.At(index)) }
+
+/// Moves the window's tab `by` places along the group's bar. False when the window shows the
+/// host's tabs itself.
+pub fn Term.move_native_tab(mut s: Term, by: i64) -> bool { s.ask_group(.Move(by)) }
+
+/// Shows or hides the group's tab bar (Window → Show Tab Bar). False when the window shows
+/// the host's tabs itself.
+pub fn Term.toggle_native_tab_bar(mut s: Term) -> bool { s.ask_group(.ToggleBar) }
+
+/// Brings the window forward when the host selected its tab: as the group's selected tab,
+/// leaving the keyboard with the app the person is using, unless `focus` (a forwarded
+/// launch) asks for it; otherwise as the focused window.
+pub fn Term.raise_window(mut s: Term, focus: bool, mut tx: app.tx.Tx) {
+    if !focus && s.ask_group(.Select) { return }
+    tx.focus_window()
+}
+
+/// The window's close button or the tab's: closes its tab, asking first while a program
+/// other than the shell runs in it. False when closing the window only detaches.
+pub fn Term.close_native_tab(mut s: Term, mut tx: app.tx.Tx) -> bool needs { app.tx.Sys } {
+    if !s.native || tx.quit { return false }
+    s.close_tab(s.active, mut tx)
+    true
+}

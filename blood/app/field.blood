@@ -55,7 +55,7 @@ pub struct Look {
 }
 
 /// Width of the caret and the least room kept between it and the field's end.
-const CARET: f32 = 1.5
+pub const CARET: f32 = 1.5
 
 /// How far the text is moved left so the caret shows, `caret` points into a line of `len`.
 pub fn scroll(caret: f32, len: f32, width: f32) -> f32 {
@@ -165,7 +165,7 @@ pub fn Term.field_press(mut s: Term, p: app.field.Press) {
             }
         }
         .Find => {
-            let (t, i) = (s.active, s.pane_index())
+            let (t, i) = (s.active, s.here())
             if s.tabs[t].panes[i].search.take() is .Some(found) {
                 let found = move found
                 found.focused = true
@@ -173,6 +173,57 @@ pub fn Term.field_press(mut s: Term, p: app.field.Press) {
                 s.tabs[t].panes[i].search = .Some(move found)
             }
         }
+    }
+}
+
+/// Does `f` on the field that has the keyboard, the tab's name before the find panel's query.
+priv fn Term.with_field<R>(mut s: Term, f: |mut ui.TextField| -> R) -> Option<R> {
+    for i in 0..s.tabs.len() {
+        if move s.tabs[i].rename.take() is .Some(field) {
+            let field = move field
+            let out = f(mut field)
+            s.tabs[i].rename = .Some(move field)
+            return .Some(move out)
+        }
+    }
+    let (t, p) = (s.active, s.here())
+    let .Some(found) = move s.tabs[t].panes[p].search.take() else { return .None }
+    let found = move found
+    let out = f(mut found.field)
+    s.tabs[t].panes[p].search = .Some(move found)
+    .Some(move out)
+}
+
+/// What Rune's field did with a key that `on_key` left it.
+pub fn Term.field_key(mut s: Term, ev: app.keys.KeyEvent, mut tx: app.tx.Tx) -> bool needs { app.tx.Sys } {
+    let took = s.with_field({ mut f => app.field.edit(mut f, ev, mut tx) }) ?? false
+    let _ = s.sync_search()
+    took
+}
+
+pub fn Term.select_field(mut s: Term) { let _ = s.with_field { mut f => f.select_all() } }
+
+pub fn Term.field_selection(mut s: Term) -> str { s.with_field({ mut f => f.selected() }) ?? "" }
+
+/// Pastes into a tab's name being typed. False when none is.
+pub fn Term.paste_name(mut s: Term, text: str) -> bool {
+    if s.focused_field() != app.rename.FIELD { return false }
+    let _ = s.with_field { mut f => let _ = f.paste(text) }
+    true
+}
+
+/// A press went elsewhere: a tab's name being typed is kept, and the find field loses the
+/// keyboard.
+pub fn Term.leave_field(mut s: Term, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    if s.focused_field() == app.rename.FIELD {
+        s.end_rename(true, mut tx)
+        s.update_title(mut tx)
+    }
+    let (t, p) = (s.active, s.here())
+    if move s.tabs[t].panes[p].search.take() is .Some(found) {
+        let found = move found
+        found.focused = false
+        s.tabs[t].panes[p].search = .Some(move found)
     }
 }
 

@@ -89,7 +89,7 @@ namespace app.app
 
 /// Pane `id` reported progress at `now`.
 pub fn Term.progress_reported(mut s: Term, id: u32, progress: engine.terminal.Progress, now: f64) {
-    if s.pane_place(id) is .Some((t, p)) {
+    if s.find_pane(id) is .Some((t, p)) {
         s.tabs[t].panes[p].work.progress = if progress.state is .None { .None } else { .Some((progress, now)) }
     }
     s.update_taskbar()

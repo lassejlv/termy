@@ -1,0 +1,29 @@
+/// Small builders the chrome's views share, in place of Rune's element methods.
+namespace app.el
+
+/// The size, line height and weight of the window's own text.
+pub fn sized(style: app.metrics.TextStyle, size: f32, line_height: f32, weight: f32) -> app.metrics.TextStyle {
+    app.metrics.TextStyle { size, line_height, weight, ..style }
+}
+
+/// One line of text, as wide as it is.
+pub fn text(mut v: ui.View<app.app.Msg>, key: str, s: str, style: app.metrics.TextStyle, ink: ui.Color) {
+    text_in(mut v, key, s, style, ink, .Hug)
+}
+
+/// One line of text in `w`, ending in "…" when it is longer.
+pub fn text_in(mut v: ui.View<app.app.Msg>, key: str, s: str, style: app.metrics.TextStyle, ink: ui.Color, w: ui.Sizing) {
+    // The toolkit centres a line in a box up to 2.2 times its size; every parent here centres the rest.
+    v.text_box(key, s, w, ui.Sizing.fixed(std.num.min(style.line_height, style.size * 2.2)), v.style(ui.Style { color: .Some(ink), font: style.font() }))
+}
+
+/// How wide `s` is, in points.
+pub fn advance(mut v: ui.View<app.app.Msg>, s: str, style: app.metrics.TextStyle) -> f32 { v.measure_text(s, style.font()) }
+
+/// Room for a child of a stack at a point of it.
+pub fn at(x: f32, y: f32) -> ui.Box { ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y } } }
+
+/// A filled box.
+pub fn fill(mut v: ui.View<app.app.Msg>, key: str, w: ui.Sizing, h: ui.Sizing, radius: f32, c: ui.Color) {
+    v.rect(key, ui.Box { w, h, style: v.style(ui.Style { bg: .Some(c), radius }) })
+}
