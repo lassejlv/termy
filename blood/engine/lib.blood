@@ -1,0 +1,8 @@
+/// Headless terminal engine. See ARCHITECTURE.md at the repository root.
+///
+/// Blood has no re-exports: what `lib.rs` re-exports as `termy_engine::Cell` keeps the name of its
+/// module here, `engine.cell.Cell`.
+namespace engine
+
+/// `CARGO_PKG_VERSION`. Keep in step with `version` in the package files.
+pub const VERSION: str = "1.5.0-alpha.4"

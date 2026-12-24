@@ -1,0 +1,124 @@
+/// Extended grapheme cluster state (UAX #29), advanced one code point at a
+/// time in two bytes: the class of the last code point and the progress
+/// through the rules that look further back (emoji ZWJ sequences, Indic
+/// conjuncts, regional indicator pairs). The printer reads only the emoji
+/// states (`ri_open`, `after_joiner`), since the terminal's width policy gives
+/// other code points with a width cells of their own; `boundary`, the full
+/// decision, proves the state machine against GraphemeBreakTest.txt.
+namespace engine.width
+
+/// Break state after the text so far. The default is the start of text.
+@derive(Copy, Eq, Show, Default)
+pub struct Segmenter { bits: u16 }
+
+/// The class of the last code point (its `ClusterClass` number).
+const CLASS: u16 = 0b1111
+/// The last code point is U+000D, which U+000A joins (GB3).
+const CR: u16 = 1 << 4
+/// Inside `ExtPict Extend*`, or right after `ExtPict Extend* ZWJ` (GB11).
+const PICTO: u16 = 1 << 5
+/// Inside `Consonant [Extend Linker]*` (GB9c)...
+const CONSONANT: u16 = 1 << 6
+/// ...which holds a linker, so a consonant joins.
+const LINKED: u16 = 1 << 7
+/// Ends an odd run of regional indicators: the next one pairs (GB12, GB13).
+const RI_ODD: u16 = 1 << 8
+/// Right after `ExtPict Extend* ZWJ`, where a pictograph joins (GB11).
+const JOINER: u16 = 1 << 9
+
+/// The state after printable ASCII, the same as at the start of text.
+pub const Segmenter.ASCII: Segmenter = Segmenter { bits: 0 }
+
+/// The state as 16 bits, for packing.
+pub fn Segmenter.bits(s: Segmenter) -> u16 { s.bits }
+
+pub fn Segmenter.from_bits(bits: u16) -> Segmenter { Segmenter { bits } }
+
+priv fn Segmenter.last(s: Segmenter) -> ClusterClass { Props { bits: (s.bits & CLASS).to_u8() << 2 }.class() }
+
+@inline
+priv fn Segmenter.has(s: Segmenter, bit: u16) -> bool { s.bits & bit != 0 }
+
+/// Whether a cluster boundary falls before `c`.
+pub fn Segmenter.boundary(s: Segmenter, c: u32, props: Props) -> bool {
+    match (s.last(), props.class()) {
+        (.Control, _) => !(s.has(CR) && c == '\n'),
+        (_, .Control) => true,
+        (.L, .L | .V | .Lv | .Lvt) => false,
+        (.Lv | .V, .V | .T) => false,
+        (.Lvt | .T, .T) => false,
+        (_, .Extend | .ExtendNoConjunct | .Linker | .Zwj | .SpacingMark) => false,
+        (.Prepend, _) => false,
+        (_, .Consonant) => !s.has(LINKED),
+        (.Zwj, .Pictographic) => !s.has(PICTO),
+        (.RegionalIndicator, .RegionalIndicator) => !s.has(RI_ODD),
+        _ => true,
+    }
+}
+
+/// The state after `c`, whether or not a boundary fell before it.
+pub fn Segmenter.advance(mut s: Segmenter, c: u32, props: Props) {
+    let last = s.last()
+    let class = props.class()
+    let picto = match class {
+        .Pictographic => true,
+        .Extend | .ExtendNoConjunct | .Linker | .Zwj => s.has(PICTO) && !(last is .Zwj),
+        _ => false,
+    }
+    let consonant = match class {
+        .Consonant => true,
+        .Extend | .Linker | .Zwj => s.has(CONSONANT),
+        _ => false,
+    }
+    let linked = consonant && match class {
+        .Linker => true,
+        .Extend | .Zwj => s.has(LINKED),
+        _ => false,
+    }
+    let ri_odd = class is .RegionalIndicator && !(last == class && s.has(RI_ODD))
+    let joiner = class is .Zwj && picto
+    s.bits = (props.bits >> 2 & 0b1111).to_u16()
+        | bit(c == '\r', CR)
+        | bit(picto, PICTO)
+        | bit(consonant, CONSONANT)
+        | bit(linked, LINKED)
+        | bit(ri_odd, RI_ODD)
+        | bit(joiner, JOINER)
+}
+
+@inline
+priv fn bit(on: bool, bit: u16) -> u16 { if on { bit } else { 0 } }
+
+/// The state after `c` at the start of text: `advance` from the default,
+/// spelled out for the printer, which starts a cluster per run.
+@inline
+pub fn Segmenter.start(c: u32, props: Props) -> Segmenter {
+    let first = match props.class() {
+        .Pictographic => PICTO,
+        .Consonant => CONSONANT,
+        .RegionalIndicator => RI_ODD,
+        .Control if c == '\r' => CR,
+        _ => 0,
+    }
+    Segmenter { bits: (props.bits >> 2 & 0b1111).to_u16() | first }
+}
+
+/// After an emoji ZWJ, where a pictograph without join bits joins.
+@inline
+pub fn Segmenter.after_joiner(s: Segmenter) -> bool { s.has(JOINER) }
+
+/// After an odd run of regional indicators, which the next one pairs with.
+@inline
+pub fn Segmenter.ri_open(s: Segmenter) -> bool { s.has(RI_ODD) }
+
+test "start is advance from the start of text" {
+    let differs: u64 = 0
+    for cp in 0..0x11_0000u32 {
+        if engine.text.is_scalar(cp) {
+            let state = Segmenter { bits: 0 }
+            state.advance(cp, props(cp))
+            if Segmenter.start(cp, props(cp)) != state { differs += 1 }
+        }
+    }
+    assert differs == 0
+}

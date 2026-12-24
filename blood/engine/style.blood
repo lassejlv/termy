@@ -1,0 +1,168 @@
+/// Cell styles: colors and attributes, referenced from cells by interned id.
+namespace engine.style
+
+/// Interned style handle stored in every cell, 18 bits. 0 is the default style.
+@derive(Copy, Eq, Ord, Hash, Show, Default)
+pub struct StyleId { id: u32 }
+
+pub const StyleId.DEFAULT: StyleId = StyleId { id: 0 }
+
+@derive(Copy, Eq, Hash, Show, Default)
+pub enum Color {
+    @std.Default(default) Default,
+    /// Palette index: 0-15 ANSI colors, 16-231 color cube, 232-255 grays.
+    Indexed(u8),
+    Rgb(u8, u8, u8),
+}
+
+impl engine.snapshot.Wire for Color {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        match x {
+            .Default => w.tag(0),
+            .Indexed(a) => { w.tag(1); w.data.push(a) }
+            .Rgb(a, b, c) => { w.tag(2); w.data.push(a); w.data.push(b); w.data.push(c) }
+        }
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        match r.tag()? {
+            0 => .Default,
+            1 => .Indexed(r.tag()?),
+            2 => .Rgb(r.tag()?, r.tag()?, r.tag()?),
+            _ => fail .Invalid,
+        }
+    }
+}
+
+const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255]
+
+priv fn level(v: u8) -> u64 { if v < 48 { 0 } else if v < 115 { 1 } else { (v.to_u64() - 35) / 40 } }
+
+priv fn distance(rgb: (u8, u8, u8), x: u8, y: u8, z: u8) -> i32 { square(rgb.0, x) + square(rgb.1, y) + square(rgb.2, z) }
+
+priv fn square(a: u8, b: u8) -> i32 {
+    let d = a.to_i32() - b.to_i32()
+    d * d
+}
+
+/// RGB as the nearest color of the xterm 256-color palette's 6x6x6 cube
+/// and gray ramp (standard values, whatever the current palette says);
+/// other colors as they are.
+pub fn Color.reduced(c: Color) -> Color {
+    let .Rgb(r, g, b) = c else { return c }
+    let ri = level(r)
+    let gi = level(g)
+    let bi = level(b)
+    let avg = (r.to_u32() + g.to_u32() + b.to_u32()) / 3
+    let gray = std.num.min(avg.saturating_sub(3) / 10, 23).to_u8()
+    let gray_value = 8 + 10 * gray
+    let cube = distance((r, g, b), LEVELS[ri], LEVELS[gi], LEVELS[bi])
+    if distance((r, g, b), gray_value, gray_value, gray_value) < cube {
+        .Indexed(232 + gray)
+    } else {
+        .Indexed((16 + 36 * ri + 6 * gi + bi).to_u8())
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, Default, std.arena.Ordinal)
+pub enum Underline {
+    @std.Default(default) None,
+    Single,
+    Double,
+    Curly,
+    Dotted,
+    Dashed,
+}
+
+const UNDERLINES: [Underline; 6] = [.None, .Single, .Double, .Curly, .Dotted, .Dashed]
+
+/// Text attributes: flag bits plus the underline kind in bits 8-10.
+@derive(Copy, Eq, Hash, Show, Default)
+pub struct Attrs { bits: u16 }
+
+impl engine.snapshot.Wire for Attrs {
+    fn write(x: Self, mut w: engine.snapshot.Writer) { engine.snapshot.Wire.write(x.bits, mut w) }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Attrs { bits: engine.snapshot.Wire.read(mut r)? }
+    }
+}
+
+pub const Attrs.BOLD: Attrs = Attrs { bits: 1 }
+pub const Attrs.FAINT: Attrs = Attrs { bits: 1 << 1 }
+pub const Attrs.ITALIC: Attrs = Attrs { bits: 1 << 2 }
+pub const Attrs.BLINK: Attrs = Attrs { bits: 1 << 3 }
+pub const Attrs.INVERSE: Attrs = Attrs { bits: 1 << 4 }
+pub const Attrs.INVISIBLE: Attrs = Attrs { bits: 1 << 5 }
+pub const Attrs.STRIKE: Attrs = Attrs { bits: 1 << 6 }
+pub const Attrs.OVERLINE: Attrs = Attrs { bits: 1 << 7 }
+const UNDERLINE_SHIFT: u16 = 8
+const UNDERLINE_MASK: u16 = 0b111 << UNDERLINE_SHIFT
+
+@inline
+pub fn Attrs.contains(a: Attrs, flag: Attrs) -> bool { a.bits & flag.bits == flag.bits }
+
+pub fn Attrs.set(mut a: Attrs, flag: Attrs, on: bool) {
+    if on { a.bits |= flag.bits } else { a.bits &= ~flag.bits }
+}
+
+pub fn Attrs.underline(a: Attrs) -> Underline { UNDERLINES[((a.bits & UNDERLINE_MASK) >> UNDERLINE_SHIFT).to_u64()] }
+
+pub fn Attrs.set_underline(mut a: Attrs, underline: Underline) {
+    a.bits = a.bits & ~UNDERLINE_MASK | std.arena.Ordinal.index(underline).to_u16() << UNDERLINE_SHIFT
+}
+
+@inline
+pub fn Attrs.bits(a: Attrs) -> u16 { a.bits }
+
+/// Visual style of a cell.
+@derive(Copy, Eq, Hash, Show, Default)
+pub struct Style {
+    fg: Color = .Default,
+    bg: Color = .Default,
+    underline_color: Color = .Default,
+    attrs: Attrs = Attrs { bits: 0 },
+}
+
+impl engine.snapshot.Wire for Style {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.fg, mut w)
+        engine.snapshot.Wire.write(x.bg, mut w)
+        engine.snapshot.Wire.write(x.underline_color, mut w)
+        engine.snapshot.Wire.write(x.attrs, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Style {
+            fg: engine.snapshot.Wire.read(mut r)?,
+            bg: engine.snapshot.Wire.read(mut r)?,
+            underline_color: engine.snapshot.Wire.read(mut r)?,
+            attrs: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+test "rgb reduces to the nearest cube or gray color" {
+    let cases: Vec<((u8, u8, u8), u8)> = [
+        ((0, 0, 0), 16),
+        ((255, 255, 255), 231),
+        ((255, 0, 0), 196),
+        ((95, 135, 175), 67),
+        ((128, 128, 128), 244),
+        ((8, 8, 8), 232),
+    ]
+    for c in cases { assert Color.Rgb(c.0.0, c.0.1, c.0.2).reduced() == Color.Indexed(c.1) }
+    assert Color.Indexed(3).reduced() == Color.Indexed(3)
+    assert Color.Default.reduced() == Color.Default
+}
+
+test "underline kind round trips without touching flags" {
+    let a: Attrs = Attrs { bits: 0 }
+    a.set(Attrs.BOLD, true)
+    a.set(Attrs.OVERLINE, true)
+    for u in UNDERLINES {
+        a.set_underline(u)
+        assert a.underline() == u
+        assert a.contains(Attrs.BOLD) && a.contains(Attrs.OVERLINE)
+    }
+    a.set(Attrs.BOLD, false)
+    assert !a.contains(Attrs.BOLD)
+    assert std.mem.size_of<Style>() == 14
+}

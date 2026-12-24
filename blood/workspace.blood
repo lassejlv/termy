@@ -1,1 +1,4 @@
-Workspace { members: ["app/proto", "app/vendor/**"], toolchain: "0.0.19" }
+Workspace {
+    members: ["engine", "ffi", "server", "examples/*", "app/proto", "app/vendor/**"]
+    toolchain: "0.0.19"
+}

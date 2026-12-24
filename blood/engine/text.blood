@@ -1,0 +1,11 @@
+/// The parts of Rust's `char` the engine uses; a `char` is a `u32` here.
+namespace engine.text
+
+/// Whether `cp` is a Unicode scalar value (`char::from_u32`).
+@inline
+pub fn is_scalar(cp: u32) -> bool { cp < 0x11_0000 && cp & 0xffff_f800 != 0xd800 }
+
+test "surrogates and values past U+10FFFF are not scalars" {
+    assert is_scalar('a') && is_scalar(0xd7ff) && is_scalar(0xe000) && is_scalar(0x10_ffff)
+    assert !is_scalar(0xd800) && !is_scalar(0xdfff) && !is_scalar(0x11_0000)
+}

@@ -1,0 +1,15 @@
+/// C ABI over the engine. `crates/ffi/include/termy.h` declares every function here and documents
+/// ownership, lifetimes and threading.
+namespace ffi
+
+/// Bumped on every incompatible change to `termy.h`.
+pub const TERMY_ABI_VERSION: u32 = 2
+
+@export("termy_abi_version")
+pub fn termy_abi_version() -> u32 { TERMY_ABI_VERSION }
+
+/// The library version, NUL-terminated, static.
+@export("termy_version")
+pub fn termy_version() -> std.ffi.CStr { c"1.5.0-alpha.4" }
+
+test "the C version is the engine's" { assert termy_version().to_str()? == engine.VERSION }

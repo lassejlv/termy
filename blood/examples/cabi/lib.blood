@@ -1,0 +1,138 @@
+/// The shape of every file in blood/ffi: opaque handles, out pointers, borrowed rows, result codes
+/// and a stored C callback.
+namespace cabi
+
+pub const OK: u32 = 0
+pub const ERR_NULL: u32 = 1
+pub const ERR_INVALID: u32 = 2
+pub const ERR_NOT_FOUND: u32 = 4
+
+/// `ex_row_t`. A pointer field is `Ptr<T>` (it may be null), `size_t` is `u64`.
+@repr(C)
+@derive(Copy)
+pub struct Row { cells: std.ffi.Ptr<u64>, len: u64, cols: u16, wrapped: bool }
+
+/// `void (*)(void *)`: a C function pointer, kept as data.
+pub struct Wake { f: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>, data: Option<std.ffi.Ptr<u8>> }
+
+/// What an `ex_term_t *` names. The pointer C holds is a `std.hot` handle, not an address;
+/// `box_new_shared` lets another thread use it (`box_new` traps there).
+struct Term { cells: Vec<u64>, title: str, wake: Option<Wake> }
+
+extern service Shim {
+    fn call(body: (std.ffi.Ctx) -> u32, ctx: std.ffi.Ctx) -> u32 = "shim_call";
+    fn with_bytes(body: (std.ffi.Ctx, [u8]) -> u32, ctx: std.ffi.Ctx, p: Option<std.ffi.Ptr<u8>>, len: u64) -> u32 = "shim_with_bytes";
+    fn with_cstr(body: (std.ffi.Ctx, [u8]) -> u32, ctx: std.ffi.Ctx, s: Option<std.ffi.Ptr<u8>>) -> u32 = "shim_with_cstr";
+    fn fire(f: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>, data: Option<std.ffi.Ptr<u8>>) = "shim_fire";
+    fn ptr(cells: [u64]) -> Option<std.ffi.Ptr<u64>> = "shim_ptr";
+    fn set_error(message: [u8]) = "shim_set_error";
+    fn last_error() -> Option<std.ffi.Ptr<u8>> = "shim_last_error";
+}
+
+/// A failed call: its result code and, where it helps, a message for `ex_last_error`.
+pub struct Error { code: u32, message: str = "" }
+
+/// `Result<(), Error>` as the code C gets.
+priv fn status(r: Result<(), Error>) -> u32 needs { Shim } {
+    match r {
+        .Ok(_) => OK,
+        .Err(e) => {
+            if !e.message.is_empty() { Shim.set_error(e.message) }
+            e.code
+        }
+    }
+}
+
+priv fn handle(t: u64) -> u64 fails { Error } { if t == 0 { fail Error { code: ERR_NULL } } else { t } }
+
+@export("ex_last_error")
+pub fn ex_last_error() -> Option<std.ffi.Ptr<u8>> { provide { Shim } { Shim.last_error() } }
+
+@export("ex_term_new")
+pub fn ex_term_new(cols: u16) -> u64 {
+    if cols == 0 { return 0 }
+    std.hot.box_new_shared(Term { cells: Vec.filled(cols.to_u64(), ' '), title: "", wake: .None })
+}
+
+@export("ex_term_free")
+pub fn ex_term_free(t: u64) { if t != 0 { std.hot.box_drop<Term>(t) } }
+
+@export("ex_term_feed")
+pub fn ex_term_feed(t: u64, bytes: Option<std.ffi.Ptr<u8>>, len: u64) -> u32 {
+    if bytes is .None && len != 0 { return ERR_NULL }
+    provide { Shim } {
+        Shim.with_bytes({ (_: std.ffi.Ctx, bytes: [u8]) -> u32 => status(try feed(t, bytes)) }, std.ffi.Ctx.null(), bytes, len)
+    }
+}
+
+priv fn feed(t: u64, bytes: [u8]) needs { Shim } fails { Error } {
+    let t = handle(t)?
+    let cols = std.hot.with_box<Term, u64>(t) { term => term.cells.len() }
+    if bytes.len() > cols {
+        fail Error { code: ERR_INVALID, message: "too long: ${bytes.len()} bytes" }
+    }
+    std.hot.with_box_mut<Term, ()>(t) { mut term =>
+        for i in 0..bytes.len() { term.cells[i] = bytes[i].to_u64() }
+    }
+    wake(t)
+}
+
+/// The box is free again while the callback runs, so it may call back in.
+priv fn wake(t: u64) needs { Shim } {
+    let wake = std.hot.with_box<Term, Option<Wake>>(t) { term => term.wake.clone() }
+    if wake is .Some(w) { Shim.fire(w.f, w.data) }
+}
+
+@export("ex_term_set_title")
+pub fn ex_term_set_title(t: u64, title: Option<std.ffi.Ptr<u8>>) -> u32 {
+    if title is .None { return ERR_NULL }
+    provide { Shim } {
+        Shim.with_cstr({ (_: std.ffi.Ctx, title: [u8]) -> u32 => status(try set_title(t, title)) }, std.ffi.Ctx.null(), title)
+    }
+}
+
+priv fn set_title(t: u64, title: [u8]) fails { Error } {
+    let t = handle(t)?
+    let text = std.text.from_utf8_slice(title) catch { std.Malformed { .. } => fail Error { code: ERR_INVALID, message: "string is not UTF-8" } }
+    std.hot.with_box_mut<Term, ()>(t) { mut term => term.title = text.clone() }
+}
+
+/// The cells stay valid until the next call that changes the terminal.
+@export("ex_term_row")
+pub fn ex_term_row(t: u64, y: u16, out: Option<std.ffi.MutPtr<Row>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try row(t, y, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn row(t: u64, y: u16, out: Option<std.ffi.MutPtr<Row>>) needs { Shim, std.Unsafe } fails { Error } {
+    let t = handle(t)?
+    let .Some(out) = out else { fail Error { code: ERR_NULL } }
+    if y != 0 { fail Error { code: ERR_NOT_FOUND } }
+    out.write(std.hot.with_box<Term, Row>(t) { term =>
+        Row { cells: Shim.ptr(term.cells) ?? std.ffi.Ptr.null(), len: term.cells.len(), cols: term.cells.len().to_u16(), wrapped: false }
+    })
+}
+
+@export("ex_term_set_wake")
+pub fn ex_term_set_wake(t: u64, f: Option<std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>>, data: Option<std.ffi.Ptr<u8>>) -> u32 {
+    if t == 0 { return ERR_NULL }
+    std.hot.with_box_mut<Term, ()>(t) { mut term =>
+        term.wake = match f { .Some(f) => .Some(Wake { f, data }), .None => .None }
+    }
+    OK
+}
+
+/// A bug inside the library, to see what the caller gets.
+@export("ex_term_bug")
+pub fn ex_term_bug(t: u64) -> u32 {
+    provide { Shim } { Shim.call({ _ => bug(t) }, std.ffi.Ctx.null()) }
+}
+
+priv fn bug(t: u64) -> u32 { std.hot.with_box<Term, u32>(t) { term => term.cells[term.cells.len()].to_u32() } }
+
+test "the entry points work from Blood too" {
+    assert ex_term_new(0) == 0
+    let t = ex_term_new(4)
+    assert ex_term_feed(t, .None, 0) == OK && ex_term_feed(t, .None, 3) == ERR_NULL && ex_term_feed(0, .None, 0) == ERR_NULL
+    assert ex_term_row(t, 0, .None) == ERR_NULL
+    ex_term_free(t)
+}

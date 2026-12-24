@@ -1,0 +1,62 @@
+/// Base64 (RFC 4648, standard alphabet) for OSC 52 and kitty graphics payloads.
+namespace engine.base64
+
+const ALPHABET: [u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+priv fn value(b: u8) -> Option<u8> {
+    if b >= 'A' && b <= 'Z' { return .Some(b - 'A') }
+    if b >= 'a' && b <= 'z' { return .Some(b - 'a' + 26) }
+    if b >= '0' && b <= '9' { return .Some(b - '0' + 52) }
+    match b {
+        '+' => .Some(62),
+        '/' => .Some(63),
+        _ => .None,
+    }
+}
+
+/// Decodes padded or unpadded base64; `.None` on any invalid byte.
+pub fn decode(input: [u8]) -> Option<Vec<u8>> {
+    let end = input.len()
+    if input.ends_with(b"==") { end -= 2 } else if input.ends_with(b"=") { end -= 1 }
+    let out: Vec<u8> = Vec.with_capacity(end * 3 / 4)
+    let acc: u32 = 0
+    let bits: u32 = 0
+    for i in 0..end {
+        let .Some(v) = value(input[i]) else { return .None }
+        acc = acc << 6 | v.to_u32()
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push((acc >> bits).to_u8())
+        }
+    }
+    .Some(out)
+}
+
+/// Appends the padded base64 encoding of `data` to `out`.
+pub fn encode(data: [u8], mut out: Vec<u8>) {
+    let at: u64 = 0
+    while at < data.len() {
+        let len = std.num.min(data.len() - at, 3)
+        let n: u32 = 0
+        for i in 0..3u64 { n = n << 8 | (if i < len { data[at + i] } else { 0 }).to_u32() }
+        for i in 0..4u64 {
+            out.push(if i <= len { ALPHABET[(n >> (18 - 6 * i).to_u32()).to_u64() & 63] } else { '=' })
+        }
+        at += len
+    }
+}
+
+test "round trip" {
+    let samples: Vec<Vec<u8>> = [b"", b"f", b"fo", b"foo", b"foob", b"fooba", b"foobar", [0, 255, 128]]
+    for data in samples {
+        let enc: Vec<u8> = []
+        encode(data, mut enc)
+        assert decode(enc) == .Some(data.clone())
+    }
+    let enc: Vec<u8> = []
+    encode(b"foobar", mut enc)
+    assert enc.to_str()? == "Zm9vYmFy"
+    assert decode(b"Zm9vYg") == .Some(b"foob")
+    assert decode(b"Zm9v!") is .None
+}

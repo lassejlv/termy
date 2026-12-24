@@ -1,0 +1,21 @@
+/// Rust's `Instant`: monotonic nanoseconds, read without a service.
+namespace engine.time
+
+@derive(Copy, Eq, Ord, Show, Default)
+pub struct Instant { ns: u64 }
+
+@inline
+pub fn Instant.now() -> Instant { Instant { ns: std.perf.now_ns() } }
+
+/// Nanoseconds from `earlier` to `t`, 0 when `earlier` is later.
+@inline
+pub fn Instant.since(t: Instant, earlier: Instant) -> u64 { t.ns.saturating_sub(earlier.ns) }
+
+@inline
+pub fn Instant.plus(t: Instant, ns: u64) -> Instant { Instant { ns: t.ns.saturating_add(ns) } }
+
+test "time moves forward" {
+    let a = Instant.now()
+    let b = Instant.now()
+    assert b >= a && a.plus(5).since(a) == 5 && a.since(a.plus(5)) == 0
+}

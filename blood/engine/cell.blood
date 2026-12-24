@@ -1,0 +1,138 @@
+/// The 8-byte screen cell.
+namespace engine.cell
+
+/// One grid cell: a character (or grapheme cluster id), a style id and flags,
+/// packed into one `u64` so a run of cells is written with wide stores.
+///
+/// Bits 0-31: Unicode scalar value, 0 for empty, or a grapheme cluster id when
+/// the flags have `GRAPHEME`. Bits 32-47: style id bits 0-15. Bits 48-61:
+/// flags. Bits 62-63: style id bits 16-17.
+@repr(transparent)
+@derive(Copy, Eq, Hash, Show, Default)
+pub struct Cell { bits: u64 }
+
+impl engine.snapshot.Wire for Cell {
+    fn write(x: Self, mut w: engine.snapshot.Writer) { engine.snapshot.Wire.write(x.bits, mut w) }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Cell { bits: engine.snapshot.Wire.read(mut r)? }
+    }
+}
+
+/// Empty cell with the default style.
+pub const Cell.BLANK: Cell = Cell { bits: 0 }
+
+@inline
+pub fn Cell.new(content: u32, style: engine.style.StyleId, flags: CellFlags) -> Cell {
+    let style = style.id.to_u64()
+    Cell { bits: content.to_u64() | (style & 0xffff) << 32 | flags.bits.to_u64() << 48 | style >> 16 << 62 }
+}
+
+/// The character in this cell; `.None` for empty cells, wide spacers and grapheme clusters
+/// (read those with `Terminal.grapheme`).
+pub fn Cell.char(c: Cell) -> Option<u32> {
+    let content = c.content()
+    if content == 0 || c.flags().contains(CellFlags.GRAPHEME) || !engine.text.is_scalar(content) { .None } else { .Some(content) }
+}
+
+@inline
+pub fn Cell.bits(c: Cell) -> u64 { c.bits }
+
+@inline
+pub fn Cell.from_bits(bits: u64) -> Cell { Cell { bits } }
+
+/// This cell's style and flags with `content` and `extra` flags added.
+@inline
+pub fn Cell.with(c: Cell, content: u32, extra: CellFlags) -> Cell {
+    Cell { bits: c.bits | content.to_u64() | extra.bits.to_u64() << 48 }
+}
+
+/// Raw content: a scalar value, 0, or a grapheme id when `GRAPHEME` is set.
+@inline
+pub fn Cell.content(c: Cell) -> u32 { c.bits.to_u32() }
+
+@inline
+pub fn Cell.style(c: Cell) -> engine.style.StyleId {
+    engine.style.StyleId { id: (c.bits >> 32).to_u32() & 0xffff | (c.bits >> 62).to_u32() << 16 }
+}
+
+@inline
+pub fn Cell.flags(c: Cell) -> CellFlags { CellFlags { bits: (c.bits >> 48).to_u16() & CellFlags.MASK } }
+
+/// No character and no cluster (a cluster id can be 0).
+pub fn Cell.is_empty(c: Cell) -> bool { c.content() == 0 && !c.flags().contains(CellFlags.GRAPHEME) }
+
+@inline
+pub fn Cell.set_content(mut c: Cell, content: u32) { c.bits = c.bits & ~0xffff_ffff | content.to_u64() }
+
+pub fn Cell.set_style(mut c: Cell, style: engine.style.StyleId) { c = Cell.new(c.content(), style, c.flags()) }
+
+@inline
+pub fn Cell.set_flags(mut c: Cell, flags: CellFlags) {
+    let keep = 0xffff_ffff_ffff | ~(CellFlags.MASK.to_u64() << 48)
+    c.bits = c.bits & keep | flags.bits.to_u64() << 48
+}
+
+/// Fills `dst` with the printable ASCII bytes of `src`, with the style and flags of `pen`.
+/// The loop vectorizes to the wide stores the Rust version writes by hand.
+@inline
+pub fn fill_ascii(mut dst: [Cell], src: [u8], pen: Cell) {
+    assert dst.len() == src.len()
+    let attrs = pen.bits
+    for i in 0..src.len() { dst[i] = Cell { bits: attrs | src[i].to_u64() } }
+}
+
+/// Per-cell flags.
+@derive(Copy, Eq, Hash, Show, Default)
+pub struct CellFlags { bits: u16 }
+
+pub const CellFlags.EMPTY: CellFlags = CellFlags { bits: 0 }
+/// First half of a two-column character.
+pub const CellFlags.WIDE: CellFlags = CellFlags { bits: 1 }
+/// Second half of a two-column character; holds no content.
+pub const CellFlags.WIDE_SPACER: CellFlags = CellFlags { bits: 1 << 1 }
+/// Last column left empty because a wide character wrapped to the next row.
+pub const CellFlags.WRAP_SPACER: CellFlags = CellFlags { bits: 1 << 2 }
+/// `content` is a grapheme cluster id.
+pub const CellFlags.GRAPHEME: CellFlags = CellFlags { bits: 1 << 3 }
+/// The style carries an OSC 8 hyperlink (`Terminal.hyperlink`).
+pub const CellFlags.HYPERLINK: CellFlags = CellFlags { bits: 1 << 4 }
+/// Protected by DECSCA from selective erase.
+pub const CellFlags.PROTECTED: CellFlags = CellFlags { bits: 1 << 5 }
+/// The flag bits; the top two of the 16 hold style id bits.
+pub const CellFlags.MASK: u16 = 0x3fff
+
+@inline
+pub fn CellFlags.contains(f: CellFlags, other: CellFlags) -> bool { f.bits & other.bits == other.bits }
+@inline
+pub fn CellFlags.intersects(f: CellFlags, other: CellFlags) -> bool { f.bits & other.bits != 0 }
+@inline
+pub fn CellFlags.union(f: CellFlags, other: CellFlags) -> CellFlags { CellFlags { bits: f.bits | other.bits } }
+@inline
+pub fn CellFlags.without(f: CellFlags, other: CellFlags) -> CellFlags { CellFlags { bits: f.bits & ~other.bits } }
+
+test "grapheme cell with cluster id zero is not empty" {
+    assert Cell.BLANK.is_empty()
+    assert Cell.new(0, engine.style.StyleId { id: 3 }, CellFlags.WIDE_SPACER).is_empty()
+    assert !Cell.new(0, engine.style.StyleId.DEFAULT, CellFlags.GRAPHEME).is_empty()
+    assert !Cell.new('a', engine.style.StyleId.DEFAULT, CellFlags.EMPTY).is_empty()
+}
+
+test "fill_ascii matches Cell.new" {
+    let src: Vec<u8> = [(0x20 + i * 7 % 95).to_u8() for i: u64 in 0..53]
+    let dst: Vec<Cell> = Vec.filled(src.len(), Cell.BLANK)
+    let flags = CellFlags.HYPERLINK.union(CellFlags.PROTECTED)
+    let style = engine.style.StyleId { id: 0x3beef }
+    fill_ascii(mut dst, src, Cell.new(0, style, flags))
+    for i in 0..src.len() { assert dst[i] == Cell.new(src[i].to_u32(), style, flags) }
+}
+
+test "style ids use 18 bits beside the flags" {
+    assert std.mem.size_of<Cell>() == 8
+    let style = engine.style.StyleId { id: 0x2_abcd }
+    let flags = CellFlags.WIDE.union(CellFlags.PROTECTED)
+    let cell = Cell.new(7, style, flags)
+    assert cell.content() == 7 && cell.style() == style && cell.flags() == flags
+    cell.set_flags(CellFlags.GRAPHEME)
+    assert cell.style() == style && cell.flags() == CellFlags.GRAPHEME
+    assert cell.with(0, CellFlags.HYPERLINK).style() == style
+}

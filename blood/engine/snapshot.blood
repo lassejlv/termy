@@ -1,0 +1,236 @@
+/// Versioned checkpoints for trusted local storage. All lengths are little-endian u64.
+/// Field order and enum tags are explicit in each owning module. No raw memory,
+/// pointers, file descriptors, hash seeds, or host clock values go on the wire.
+///
+/// `Terminal.encode_snapshot` and `Terminal.decode_snapshot` come with the terminal.
+namespace engine.snapshot
+
+pub const SNAPSHOT_VERSION: u32 = 2
+pub const MAGIC: [u8; 8] = b"TERMYVT\0"
+
+@derive(Copy, Eq)
+pub enum SnapshotError { Invalid, Version, Corrupt, Limit }
+
+impl std.Show for SnapshotError {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .Invalid => "invalid terminal snapshot",
+            .Version => "unsupported terminal snapshot version",
+            .Corrupt => "terminal snapshot checksum mismatch",
+            .Limit => "terminal snapshot exceeds decode limits",
+        })
+    }
+}
+
+pub struct Writer { data: Vec<u8>, now: engine.time.Instant }
+
+/// Owns the bytes: a local that holds a view cannot be the `mut r` of a generic call. `sip` keys
+/// the hash tables it rebuilds.
+pub struct Reader { version: u32, data: Vec<u8>, at: u64 = 0, now: engine.time.Instant, sip: std.crypto.SipKey, budget: u64, depth: u8 }
+
+/// What `checkpoint!` derives in Rust: each type writes its fields in order beside its definition.
+pub trait Wire {
+    fn write(x: Self, mut w: Writer)
+    fn read(mut r: Reader) -> Self from {} fails { SnapshotError }
+}
+
+pub fn Writer.new(now: engine.time.Instant) -> Writer { Writer { data: [], now } }
+
+/// An enum tag, or a `u8` field.
+@inline
+pub fn Writer.tag(mut w: Writer, tag: u8) { w.data.push(tag) }
+
+/// A length and the bytes.
+pub fn Writer.bytes(mut w: Writer, bytes: [u8]) {
+    w.data.push_u64_le(bytes.len())
+    w.data.push_bytes(bytes)
+}
+
+pub fn Reader.new(version: u32, move data: Vec<u8>, now: engine.time.Instant, sip: std.crypto.SipKey) -> Reader {
+    Reader { version, data, now, sip, budget: 2 << 30, depth: 0 }
+}
+
+pub fn Reader.take(mut r: Reader, n: u64) -> [u8] fails { SnapshotError } {
+    if n > r.left() { fail .Invalid }
+    let from = r.at
+    r.at += n
+    r.data[from..from + n]
+}
+
+/// Bytes not read yet.
+@inline
+pub fn Reader.left(r: Reader) -> u64 { r.data.len() - r.at }
+
+pub fn Reader.tag(mut r: Reader) -> u8 fails { SnapshotError } { r.take(1)?[0] }
+
+/// A length, checked against the bytes left (every element takes at least one) and the budget.
+pub fn Reader.length(mut r: Reader, size: u64) -> u64 fails { SnapshotError } {
+    let n: u64 = Wire.read(mut r)?
+    if n > r.left() { fail .Invalid }
+    r.reserve(n.saturating_mul(size))?
+    n
+}
+
+pub fn Reader.reserve(mut r: Reader, bytes: u64) fails { SnapshotError } {
+    if bytes > r.budget { fail .Limit }
+    r.budget -= bytes
+}
+
+/// The bytes `Writer.bytes` wrote.
+pub fn Reader.bytes(mut r: Reader) -> [u8] fails { SnapshotError } {
+    let n = r.length(1)?
+    r.take(n)?
+}
+
+/// A `char`: a `u32` that must be a scalar value.
+pub fn Reader.scalar(mut r: Reader) -> u32 fails { SnapshotError } {
+    let c: u32 = Wire.read(mut r)?
+    if !engine.text.is_scalar(c) { fail .Invalid }
+    c
+}
+
+/// `Wire.write` behind a `view`, which has no impl of its own.
+pub fn put<T: Wire>(x: T, mut w: Writer) { Wire.write(x, mut w) }
+
+impl Wire for u8 {
+    fn write(x: Self, mut w: Writer) { w.data.push(x) }
+    fn read(mut r: Reader) -> Self fails { SnapshotError } { r.take(1)?[0] }
+}
+impl Wire for u16 {
+    fn write(x: Self, mut w: Writer) { w.data.push_u16_le(x) }
+    fn read(mut r: Reader) -> Self fails { SnapshotError } { std.bytes.load_u16_le(r.take(2)?, 0) }
+}
+impl Wire for u32 {
+    fn write(x: Self, mut w: Writer) { w.data.push_u32_le(x) }
+    fn read(mut r: Reader) -> Self fails { SnapshotError } { std.bytes.load_u32_le(r.take(4)?, 0) }
+}
+impl Wire for u64 {
+    fn write(x: Self, mut w: Writer) { w.data.push_u64_le(x) }
+    fn read(mut r: Reader) -> Self fails { SnapshotError } { std.bytes.load_u64_le(r.take(8)?, 0) }
+}
+impl Wire for i16 {
+    fn write(x: Self, mut w: Writer) { w.data.push_u16_le(x.to_u16()) }
+    fn read(mut r: Reader) -> Self fails { SnapshotError } { std.bytes.load_u16_le(r.take(2)?, 0).to_i16() }
+}
+impl Wire for i32 {
+    fn write(x: Self, mut w: Writer) { w.data.push_u32_le(x.to_u32()) }
+    fn read(mut r: Reader) -> Self fails { SnapshotError } { std.bytes.load_u32_le(r.take(4)?, 0).to_i32() }
+}
+impl Wire for i64 {
+    fn write(x: Self, mut w: Writer) { w.data.push_u64_le(x.to_u64()) }
+    fn read(mut r: Reader) -> Self fails { SnapshotError } { std.bytes.load_u64_le(r.take(8)?, 0).to_i64() }
+}
+impl Wire for f32 {
+    fn write(x: Self, mut w: Writer) { w.data.push_u32_le(std.f32.to_bits(x)) }
+    fn read(mut r: Reader) -> Self fails { SnapshotError } { std.f32.from_bits(std.bytes.load_u32_le(r.take(4)?, 0)) }
+}
+impl Wire for f64 {
+    fn write(x: Self, mut w: Writer) { w.data.push_u64_le(std.f64.to_bits(x)) }
+    fn read(mut r: Reader) -> Self fails { SnapshotError } { std.f64.from_bits(std.bytes.load_u64_le(r.take(8)?, 0)) }
+}
+impl Wire for bool {
+    fn write(x: Self, mut w: Writer) { w.data.push(if x { 1 } else { 0 }) }
+    fn read(mut r: Reader) -> Self fails { SnapshotError } {
+        match r.tag()? {
+            0 => false,
+            1 => true,
+            _ => fail .Invalid,
+        }
+    }
+}
+impl Wire for str {
+    fn write(x: Self, mut w: Writer) { w.bytes(x) }
+    fn read(mut r: Reader) -> Self fails { SnapshotError } {
+        let bytes = r.bytes()?
+        std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail .Invalid }
+    }
+}
+/// The distance to `now`, as a signed number of nanoseconds.
+impl Wire for engine.time.Instant {
+    fn write(x: Self, mut w: Writer) { w.data.push_u64_le(x.ns.wrapping_sub(w.now.ns)) }
+    fn read(mut r: Reader) -> Self fails { SnapshotError } {
+        let d: i64 = Wire.read(mut r)?
+        let ns = r.now.ns.to_i64().checked_add(d) catch { std.Overflow {} => fail .Invalid }
+        if ns < 0 { fail .Invalid }
+        engine.time.Instant { ns: ns.to_u64() }
+    }
+}
+impl<T: Wire> Wire for Vec<T> {
+    fn write(x: Self, mut w: Writer) {
+        w.data.push_u64_le(x.len())
+        for item in x { Wire.write(item, mut w) }
+    }
+    fn read(mut r: Reader) -> Self fails { SnapshotError } {
+        let n = r.length(std.mem.size_of<T>())?
+        if r.depth >= 64 { fail .Limit }
+        r.depth += 1
+        let items: Vec<T> = Vec.with_capacity(n)
+        for _ in 0..n { items.push(Wire.read(mut r)?) }
+        r.depth -= 1
+        items
+    }
+}
+impl<T: Wire> Wire for std.VecDeque<T> {
+    fn write(x: Self, mut w: Writer) {
+        w.data.push_u64_le(x.len())
+        for i in 0..x.len() { if x.get(i) is .Some(item) { put<T>(item, mut w) } }
+    }
+    fn read(mut r: Reader) -> Self fails { SnapshotError } {
+        let items: Vec<T> = Wire.read(mut r)?
+        let out: std.VecDeque<T> = std.VecDeque.with_capacity(items.len())
+        for item in move items { out.push_back(item) }
+        out
+    }
+}
+impl<T: Wire> Wire for Option<T> {
+    fn write(x: Self, mut w: Writer) {
+        match x {
+            .None => w.data.push(0),
+            .Some(v) => { w.data.push(1); Wire.write(v, mut w) }
+        }
+    }
+    fn read(mut r: Reader) -> Self fails { SnapshotError } {
+        let some: bool = Wire.read(mut r)?
+        if some { .Some(Wire.read(mut r)?) } else { .None }
+    }
+}
+impl<T: Wire> Wire for Box<T> {
+    fn write(x: Self, mut w: Writer) { put<T>(x.view(), mut w) }
+    fn read(mut r: Reader) -> Self fails { SnapshotError } { Box.new(Wire.read(mut r)?) }
+}
+impl<A: Wire, B: Wire> Wire for (A, B) {
+    fn write(x: Self, mut w: Writer) { Wire.write(x.0, mut w); Wire.write(x.1, mut w) }
+    fn read(mut r: Reader) -> Self fails { SnapshotError } { (Wire.read(mut r)?, Wire.read(mut r)?) }
+}
+impl<A: Wire, B: Wire, C: Wire> Wire for (A, B, C) {
+    fn write(x: Self, mut w: Writer) { Wire.write(x.0, mut w); Wire.write(x.1, mut w); Wire.write(x.2, mut w) }
+    fn read(mut r: Reader) -> Self fails { SnapshotError } { (Wire.read(mut r)?, Wire.read(mut r)?, Wire.read(mut r)?) }
+}
+impl<A: Wire, B: Wire, C: Wire, D: Wire> Wire for (A, B, C, D) {
+    fn write(x: Self, mut w: Writer) {
+        Wire.write(x.0, mut w); Wire.write(x.1, mut w); Wire.write(x.2, mut w); Wire.write(x.3, mut w)
+    }
+    fn read(mut r: Reader) -> Self fails { SnapshotError } {
+        (Wire.read(mut r)?, Wire.read(mut r)?, Wire.read(mut r)?, Wire.read(mut r)?)
+    }
+}
+
+test "wire types round trip and refuse damage" {
+    let w = Writer.new(engine.time.Instant { ns: 1000 })
+    let list: Vec<Option<(u16, str)>> = [.Some((7, "blood")), .None]
+    Wire.write(list, mut w)
+    Wire.write(engine.style.Color.Rgb(1, 2, 3), mut w)
+    Wire.write(engine.time.Instant { ns: 400 }, mut w)
+    let r = Reader.new(SNAPSHOT_VERSION, w.data.clone(), engine.time.Instant { ns: 5000 }, engine.intern.fixed_key())
+    let back: Vec<Option<(u16, str)>> = Wire.read(mut r)?
+    let color: engine.style.Color = Wire.read(mut r)?
+    let at: engine.time.Instant = Wire.read(mut r)?
+    assert back == list && color == .Rgb(1, 2, 3) && at.ns == 4400 && r.left() == 0
+
+    let short = Reader.new(SNAPSHOT_VERSION, w.data.slice(0, 9), engine.time.Instant { ns: 0 }, engine.intern.fixed_key())
+    let cut: Result<Vec<Option<(u16, str)>>, SnapshotError> = try Wire.read(mut short)
+    assert cut is .Err(.Invalid)
+    let huge = Reader.new(SNAPSHOT_VERSION, b"\xff\xff\xff\xff\xff\xff\xff\x7f", engine.time.Instant { ns: 0 }, engine.intern.fixed_key())
+    let refused: Result<Vec<u8>, SnapshotError> = try Wire.read(mut huge)
+    assert refused is .Err(.Invalid)
+}

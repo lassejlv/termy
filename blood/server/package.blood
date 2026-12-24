@@ -1,0 +1,6 @@
+/// Termy's local PTY host, desktop client and control commands.
+Package {
+    name: "server"
+    version: "1.5.0-alpha.4"
+    deps: [Dep { name: "engine", allow_ffi: true }]
+}

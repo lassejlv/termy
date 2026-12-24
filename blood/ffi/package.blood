@@ -1,0 +1,8 @@
+/// C ABI over the engine. crates/ffi/include/termy.h declares every function and documents
+/// ownership, lifetimes and threading.
+Package {
+    name: "ffi"
+    version: "1.5.0-alpha.4"
+    deps: [Dep { name: "engine", allow_ffi: true }]
+    ffi: Ffi { symbols: ["termy_*"] }
+}

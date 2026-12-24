@@ -1,0 +1,2 @@
+/// Local session host and clients for the Termy desktop executable.
+namespace server

@@ -1,0 +1,18 @@
+/// Test data, read from the Rust crate's `tests/data` at run time (`include_str!` and
+/// `include_bytes!` in the Rust tests). Tests that call this run under `provide { std.sys.Host }`.
+namespace engine.tests.common
+
+/// The bytes of `crates/engine/<path>`, from any working directory inside the repository.
+pub fn fixture(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let up = ""
+    for _ in 0..8u64 {
+        let full = "${up}crates/engine/$path"
+        if std.sys.Fs.exists(full)? { return std.sys.Fs.read(full)? }
+        up.push("../")
+    }
+    fail std.sys.io(.NotFound, path)
+}
+
+pub fn fixture_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.text.from_utf8(fixture(path)?)?
+}

@@ -1,0 +1,27 @@
+namespace engine.width
+
+/// Every boundary of every sample in the Unicode 17.0 GraphemeBreakTest.txt.
+test "grapheme break test" {
+    provide { std.sys.Host } {
+        let data = engine.tests.common.fixture_text("tests/data/GraphemeBreakTest.txt")?
+        let cases: u64 = 0
+        for line in data.lines() {
+            if !line.starts_with("#") {
+                // ÷ cp op cp op ... cp ÷, each op the rule's verdict before the next cp.
+                let tokens = [t.clone() for t in line.split(" ") if !t.is_empty()]
+                assert tokens[0] == "÷" && tokens[tokens.len() - 1] == "÷"
+                let state = Segmenter { bits: 0 }
+                let i: u64 = 1
+                while i < tokens.len() {
+                    let c = std.num.parse_u64_radix(tokens[i], 16)?.to_u32()
+                    let p = props(c)
+                    if i > 1 { assert state.boundary(c, p) == (tokens[i - 1] == "÷") }
+                    state.advance(c, p)
+                    i += 2
+                }
+                cases += 1
+            }
+        }
+        assert cases == 766
+    }
+}

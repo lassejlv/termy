@@ -1,0 +1,6 @@
+/// Headless terminal engine: VT parser, screen, scrollback, PTY, input encoding, config.
+Package {
+    name: "engine"
+    version: "1.5.0-alpha.4"
+    ffi: Ffi { symbols: ["termy_engine_*"] }
+}
