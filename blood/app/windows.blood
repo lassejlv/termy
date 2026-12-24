@@ -24,6 +24,8 @@ struct Open {
     frames: u64 = 0
     /// The root was given the keyboard once it was there to take it.
     keyboard: bool = false
+    /// The Option keys that act as Alt (macOS), as last told.
+    option: engine.config.OptionAsAlt = .None
     /// Where the input method composes, as last told.
     ime: (f32, f32) = NOWHERE
 }
@@ -376,6 +378,12 @@ priv fn App.ask_host(mut a: App, i: u64, tx: app.tx.Tx, mut r: ui.app.Runner<u32
     if tx.primary is .Some(text) { let _ = r.with_window(id) { mut sh => let _ = sh.primary_write(text) } }
     if tx.represented is .Some(path) { let _ = r.with_window(id) { mut sh => let _ = sh.set_represented_file(.Some(path.clone())) } }
     if tx.raise { let _ = r.with_window(id) { mut sh => let _ = sh.raise() } }
+    let option = a.windows[i].term.config.keyboard.option_as_alt
+    if std.os.macos() && option != a.windows[i].option {
+        a.windows[i].option = option
+        let mode: ui.OptionAsAlt = match option { .None => .None, .Left => .Left, .Right => .Right, .Both => .Both }
+        let _ = r.with_window(id) { mut sh => let _ = sh.set_option_as_alt(mode) }
+    }
     if tx.minimize { let _ = r.with_window(id) { mut sh => let _ = sh.minimize() } }
     loop {
         let note: Option<ui.Note> = .None
