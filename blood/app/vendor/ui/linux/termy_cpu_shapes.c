@@ -144,7 +144,7 @@ static bool shade_stroke(const Stroke *k, int32_t x, int32_t y, float clip, Ink 
     return true;
 }
 
-static UiRect stroke_bounds(const UiFrame *f, const StrokeInst *s) {
+static UiRect stroke_bounds(const UiFrame *f, const UiRect *clips, const StrokeInst *s) {
     float pad = s->end_w[2] + 2.0f, x0, y0, x1, y1;
     if (s->meta[3] == 2u) {
         float r = s->end_w[0] + pad;
@@ -154,7 +154,7 @@ static UiRect stroke_bounds(const UiFrame *f, const StrokeInst *s) {
         x1 = maxf(s->ctrl[0], maxf(s->ctrl[2], s->end_w[0])) + pad; y1 = maxf(s->ctrl[1], maxf(s->ctrl[3], s->end_w[1])) + pad;
     }
     UiRect r = box_pixels(x0, y0, x1, y1, f->scale);
-    return s->meta[0] < f->clip_count ? ui_rect_and(r, clip_at(f, s->meta[0]).px) : r;
+    return s->meta[0] < f->clip_count ? ui_rect_and(r, clips[s->meta[0]]) : r;
 }
 
 static void draw_stroke(UiCpu *c, const StrokeInst *s, UiRect r) {
@@ -189,12 +189,12 @@ static float tri_edge_cov(V2 p, V2 a, V2 b, V2 c, bool sharp) {
     return unit01(d + 0.5f);
 }
 
-static UiRect tri_bounds(const UiFrame *f, const TriInst *t) {
+static UiRect tri_bounds(const UiFrame *f, const UiRect *clips, const TriInst *t) {
     float x0 = minf(t->a[0], minf(t->b[0], t->c[0])) - 1.5f, y0 = minf(t->a[1], minf(t->b[1], t->c[1])) - 1.5f;
     float x1 = maxf(t->a[0], maxf(t->b[0], t->c[0])) + 1.5f, y1 = maxf(t->a[1], maxf(t->b[1], t->c[1])) + 1.5f;
     UiRect r = box_pixels(x0, y0, x1, y1, f->scale);
     uint32_t slot = t->meta[0] & 0xFFFFu;
-    return t->meta[0] != UI_NO_CLIP && slot < f->clip_count ? ui_rect_and(r, clip_at(f, slot).px) : r;
+    return t->meta[0] != UI_NO_CLIP && slot < f->clip_count ? ui_rect_and(r, clips[slot]) : r;
 }
 
 static void draw_tri(UiCpu *cpu, const TriInst *t, UiRect r) {

@@ -142,8 +142,8 @@ struct UiGpu {
     WGPUTexture         keep_tex;
     WGPUTextureView     keep_view;
     // Whether the swapchain takes copies: wgpu-native leaves that out of the usages it lists, so the
-    // first configuration tries it ('trying'), and an error clears it.
-    bool                can_keep, trying;
+    // first configuration tries it ('trying'), and an error clears it. 'kept': it is the last frame.
+    bool                can_keep, trying, kept;
     // Termy: the CPU draws ('cpu'), into 'shm' or, offscreen, 'target'; pixels it draws images from.
     bool                cpu;
     UiCpu              *painter;
@@ -367,7 +367,7 @@ bool ui_gpu_post_next(UiGpu *g, UiLinuxPostPass fn, void *ctx) {
     return true;
 }
 
-// Sizes the swapchain (windowed) or the offscreen target (headless) to the window in pixels.
+// Termy: the kept frame, as large as the swapchain.
 static bool make_keep(UiGpu *g) {
     if (g->keep_view) wgpuTextureViewRelease(g->keep_view);
     if (g->keep_tex) wgpuTextureRelease(g->keep_tex);
@@ -378,10 +378,11 @@ static bool make_keep(UiGpu *g) {
     td.format = g->view_fmt;
     g->keep_tex = wgpuDeviceCreateTexture(g->device, &td);
     g->keep_view = g->keep_tex ? wgpuTextureCreateView(g->keep_tex, NULL) : NULL;
-    ui_damage_forget(&g->damage);
+    g->kept = false;
     return g->keep_view != NULL;
 }
 
+// Sizes the swapchain (windowed) or the offscreen target (headless) to the window in pixels.
 static bool configure_targets(UiGpu *g) {
     float fw = roundf((float)g->width_pt * g->scale), fh = roundf((float)g->height_pt * g->scale);
     uint32_t pw = !(fw >= 1.0f) ? 1u : (fw > (float)MAX_IMAGE_DIM ? MAX_IMAGE_DIM : (uint32_t)fw);
@@ -1086,12 +1087,13 @@ static void run_draws(UiGpu *g, WGPURenderPassEncoder rp) {
 // where they are: they may still be the caller's.
 static void keep_touched(UiGpu *g, const UiFrame *f, const UiRect *rects, uint32_t count) {
     uint32_t n[5] = { 0 }, out = 0u;
+    const UiRect *at = f->bounds;
     for (uint32_t k = 0u; k < g->draw_n; k++) {
         UiDraw w = g->draws[k];
-        if (w.kind == UI_DRAW_STROKES) { g->draws[out++] = w; continue; }
+        if (w.kind == UI_DRAW_STROKES) { g->draws[out++] = w; at += w.count; continue; }
         uint32_t first = n[w.kind], to = first;
         for (uint32_t i = w.first; i < w.first + w.count; i++) {
-            UiRect b = ui_frame_bounds(f, w.kind, i);
+            UiRect b = *at++;
             uint32_t j = 0u;
             while (j < count && ui_rect_empty(ui_rect_and(b, rects[j]))) j++;
             if (j == count) continue;
@@ -1160,7 +1162,7 @@ static bool frame_trace(void) {
 }
 
 // Termy: draws and sends what changed, without the GPU.
-static uint64_t paint_on_cpu(UiGpu *g, const UiFrame *f, uint64_t trace0, uint32_t run_count) {
+static uint64_t paint_on_cpu(UiGpu *g, UiFrame *f, uint64_t trace0, uint32_t run_count) {
     uint64_t cpu0 = trace0 ? cpu_ns() : 0uLL, t0 = now_ns();
     bool fresh = false;
     uint32_t *px = g->headless ? g->target : ui_shm_begin(g->shm, g->px_w, g->px_h, g->transparent, &fresh);
@@ -1171,6 +1173,7 @@ static uint64_t paint_on_cpu(UiGpu *g, const UiFrame *f, uint64_t trace0, uint32
     if (fresh || g->headless) ui_damage_forget(&g->damage);
     UiRect rects[UI_MAX_RECTS], all = { 0, 0, (int32_t)g->px_w, (int32_t)g->px_h };
     uint32_t changed = ui_damage_step(&g->damage, f, rects);
+    if (changed == UI_NO_MEMORY) return 0;
     bool lost = atomic_exchange(&g->lost_pixels, false);
     if (changed) ui_cpu_paint(g->painter, f, px, g->px_w, rects, changed);
     if (!g->headless && (changed || lost)) {
@@ -1343,12 +1346,22 @@ uint64_t ui_gpu_render_scene(
         .px_w = g->px_w, .px_h = g->px_h, .transparent = g->transparent,
     };
     if (g->cpu) return paint_on_cpu(g, &frame, trace0, run_count);
-    if (g->headless || !g->can_keep) ui_damage_forget(&g->damage);
-    UiRect rects[UI_MAX_RECTS];
+    if (g->headless) ui_damage_forget(&g->damage);
+    UiRect rects[UI_MAX_RECTS], all = { 0, 0, (int32_t)g->px_w, (int32_t)g->px_h };
     uint32_t changed = ui_damage_step(&g->damage, &frame, rects);
-    if (changed == 0u && !atomic_exchange(&g->lost_pixels, false)) return 1u;
-    bool whole = changed == 1u && rects[0].x0 == 0 && rects[0].y0 == 0 && rects[0].x1 == (int32_t)g->px_w && rects[0].y1 == (int32_t)g->px_h;
-    if (!whole) keep_touched(g, &frame, rects, changed);
+    if (changed == UI_NO_MEMORY) changed = 1u, rects[0] = all;
+    bool lost = atomic_exchange(&g->lost_pixels, false);
+    if (changed == 0u && !lost) return 1u;
+    uint64_t area = 0u;
+    for (uint32_t i = 0u; i < changed; i++) area += (uint64_t)(rects[i].x1 - rects[i].x0) * (uint64_t)(rects[i].y1 - rects[i].y0);
+    // A frame that changed most of the window is drawn straight into the swapchain, and the kept one
+    // falls behind: the next small change draws all of it once.
+    bool most = area * 5u > (uint64_t)g->px_w * g->px_h * 3u;
+    bool keep = !g->headless && g->keep_view && !most && (changed != 0u || g->kept);
+    bool whole = !keep || !g->kept;
+    g->kept = keep;
+    if (whole) changed = 1u, rects[0] = all;
+    else keep_touched(g, &frame, rects, changed);
     base_q = drawn(g, UI_DRAW_QUADS);
     uint32_t upload_cn = cn;
     if (cn < g->prev_clip_count) {
@@ -1426,7 +1439,6 @@ uint64_t ui_gpu_render_scene(
 
     // The opaque backing the Mac window keeps behind its content (sRGB 22, 22, 24).
     WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-    bool keep = !g->headless && g->keep_view;
     ca.view = keep ? g->keep_view : view;
     ca.loadOp = whole ? WGPULoadOp_Clear : WGPULoadOp_Load;
     ca.storeOp = WGPUStoreOp_Store;

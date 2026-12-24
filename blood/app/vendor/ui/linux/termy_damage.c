@@ -15,53 +15,55 @@ static inline uint64_t mix(uint64_t h, uint64_t v) {
     return h ^ (h >> 32);
 }
 
+// 'len' is a multiple of 16. The products of a long instance are worked out side by side.
 static inline uint64_t hash_words(uint64_t h, const void *p, size_t len) {
     const uint8_t *b = p;
-    for (size_t i = 0; i + 8u <= len; i += 8u) {
-        uint64_t w;
-        memcpy(&w, b + i, 8u);
-        h = mix(h, w);
+    for (size_t i = 0; i < len; i += 16u) {
+        uint64_t w[2];
+        memcpy(w, b + i, 16u);
+        unsigned __int128 m = (unsigned __int128)(w[0] ^ (0xA0761D6478BD642FuLL + i)) * (w[1] ^ 0xE7037ED1A0B428DBuLL);
+        h += ((uint64_t)m ^ (uint64_t)(m >> 64)) * (2u * i + 1u);
     }
-    return h;
+    return mix(h, len);
 }
 
 // The clip an instance names, by what it is and not by its slot: slots move when a clip is added.
-static inline uint64_t hash_clip(const UiFrame *f, uint64_t h, uint32_t slot) {
-    return slot < f->clip_count ? hash_words(h, &f->clips[slot], sizeof(ClipRect)) : mix(h, 1u);
+static inline uint64_t hash_clip(const UiDamage *d, const UiFrame *f, uint64_t h, uint32_t slot) {
+    return mix(h, slot < f->clip_count ? d->clip_hash[slot] : 1u);
 }
 
-static uint64_t hash_instance(const UiFrame *f, uint32_t kind, uint32_t i) {
+static uint64_t hash_instance(const UiDamage *d, const UiFrame *f, uint32_t kind, uint32_t i) {
     uint64_t h = 0x243F6A8885A308D3uLL + kind;
     switch (kind) {
         case UI_DRAW_QUADS: {
             QuadInst q = f->quads[i];
             uint32_t flags = q.flags;
-            if ((flags & UI_FLAG_CLIP_INDEX) != 0u) { h = hash_clip(f, h, flags >> 16u); q.flags = flags & 0xFFFFu; }
+            if ((flags & UI_FLAG_CLIP_INDEX) != 0u) { h = hash_clip(d, f, h, flags >> 16u); q.flags = flags & 0xFFFFu; }
             return hash_words(h, &q, sizeof(q));
         }
         case UI_DRAW_IMAGES: {
             ImageInst m = f->images[i];
             uint32_t flags = m.flags;
-            if ((flags & UI_FLAG_CLIP_INDEX) != 0u) { h = hash_clip(f, h, flags >> 16u); m.flags = flags & 0xFFFFu; }
+            if ((flags & UI_FLAG_CLIP_INDEX) != 0u) { h = hash_clip(d, f, h, flags >> 16u); m.flags = flags & 0xFFFFu; }
             uint32_t slot = ui_image_index(m.image);
             h = mix(h, slot < f->pixel_count ? f->pixels[slot].serial : 0u);
             return hash_words(h, &m, sizeof(m));
         }
         case UI_DRAW_TRIS: {
             TriInst t = f->tris[i];
-            h = hash_clip(f, h, t.meta[0]);
+            h = hash_clip(d, f, h, t.meta[0]);
             t.meta[0] = 0u;
             return hash_words(h, &t, sizeof(t));
         }
         case UI_DRAW_STROKES: {
             StrokeInst s = f->strokes[i];
-            h = hash_clip(f, h, s.meta[0]);
+            h = hash_clip(d, f, h, s.meta[0]);
             s.meta[0] = 0u;
             return hash_words(h, &s, sizeof(s));
         }
         default: {
             GlyphInst g = f->glyphs[i];
-            h = hash_clip(f, h, g.clip_ix & 0xFFFFu);
+            h = hash_clip(d, f, h, g.clip_ix & 0xFFFFu);
             g.clip_ix &= 0xFFFF0000u;
             return hash_words(h, &g, sizeof(g));
         }
@@ -101,10 +103,34 @@ static uint32_t gather(const UiDamage *d, UiRect out[UI_MAX_RECTS]) {
     return n;
 }
 
-uint32_t ui_damage_step(UiDamage *d, const UiFrame *f, UiRect out[UI_MAX_RECTS]) {
+// Room for the frame's bounds and clips, grown and never shrunk.
+static bool make_room(UiDamage *d, const UiFrame *f) {
+    uint32_t n = 0u;
+    for (uint32_t k = 0u; k < f->draw_count; k++) n += f->draws[k].count;
+    if (n > d->bounds_cap || !d->bounds) {
+        uint32_t cap = n + n / 4u + 64u;
+        free(d->bounds);
+        d->bounds = malloc((size_t)cap * sizeof(UiRect));
+        d->bounds_cap = d->bounds ? cap : 0u;
+    }
+    if (f->clip_count > d->clips_cap || !d->clips) {
+        uint32_t cap = f->clip_count + f->clip_count / 4u + 64u;
+        free(d->clips);
+        free(d->clip_hash);
+        d->clips = malloc((size_t)cap * sizeof(UiRect));
+        d->clip_hash = malloc((size_t)cap * sizeof(uint64_t));
+        d->clips_cap = d->clips && d->clip_hash ? cap : 0u;
+    }
+    return d->bounds_cap >= n && d->clips_cap >= f->clip_count && d->bounds && d->clips && d->clip_hash;
+}
+
+uint32_t ui_damage_step(UiDamage *d, UiFrame *f, UiRect out[UI_MAX_RECTS]) {
     UiRect all = { 0, 0, (int32_t)f->px_w, (int32_t)f->px_h };
+    if (!make_room(d, f)) return UI_NO_MEMORY;
     if (d->px_w != f->px_w || d->px_h != f->px_h || !d->now) {
-        ui_damage_free(d);
+        free(d->now);
+        free(d->last);
+        d->known = false;
         d->cols = (f->px_w + TILE_W - 1u) / TILE_W;
         d->rows = (f->px_h + TILE_H - 1u) / TILE_H;
         d->px_w = f->px_w;
@@ -112,21 +138,29 @@ uint32_t ui_damage_step(UiDamage *d, const UiFrame *f, UiRect out[UI_MAX_RECTS])
         d->now = malloc((size_t)d->cols * d->rows * sizeof(uint64_t));
         d->last = malloc((size_t)d->cols * d->rows * sizeof(uint64_t));
         if (!d->now || !d->last) {
-            ui_damage_free(d);
-            out[0] = all;
-            return 1u;
+            free(d->now);
+            free(d->last);
+            d->now = d->last = NULL;
+            return UI_NO_MEMORY;
         }
     }
     uint64_t *last = d->last;
     d->last = d->now;
     d->now = last;
     memset(d->now, 0, (size_t)d->cols * d->rows * sizeof(uint64_t));
+    for (uint32_t i = 0u; i < f->clip_count; i++) {
+        d->clips[i] = ui_clip_bounds(f, i);
+        d->clip_hash[i] = hash_words(0u, &f->clips[i], sizeof(ClipRect));
+    }
+    UiRect *at = d->bounds;
+    f->bounds = d->bounds;
     for (uint32_t k = 0u; k < f->draw_count; k++) {
         const UiDraw *w = &f->draws[k];
         for (uint32_t i = w->first; i < w->first + w->count; i++) {
-            UiRect b = ui_rect_and(ui_frame_bounds(f, w->kind, i), all);
+            UiRect b = ui_rect_and(ui_bounds(f, d->clips, w->kind, i), all);
+            *at++ = b;
             if (ui_rect_empty(b)) continue;
-            uint64_t h = hash_instance(f, w->kind, i);
+            uint64_t h = hash_instance(d, f, w->kind, i);
             uint32_t x0 = (uint32_t)b.x0 / TILE_W, x1 = ((uint32_t)b.x1 - 1u) / TILE_W;
             uint32_t y0 = (uint32_t)b.y0 / TILE_H, y1 = ((uint32_t)b.y1 - 1u) / TILE_H;
             for (uint32_t y = y0; y <= y1; y++) {
@@ -148,5 +182,8 @@ void ui_damage_forget(UiDamage *d) { d->known = false; }
 void ui_damage_free(UiDamage *d) {
     free(d->now);
     free(d->last);
+    free(d->bounds);
+    free(d->clips);
+    free(d->clip_hash);
     *d = (UiDamage){ 0 };
 }

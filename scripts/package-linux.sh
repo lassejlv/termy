@@ -96,7 +96,7 @@ x11_libs="libxcb-imdkit.so.1 libxcb-cursor.so.0 libxcb-util.so.1 libxcb-image.so
 # binary links them, and a new one means deciding whether every desktop has it or lib/termy must.
 desktop_libs=""
 if [[ "$blood" -eq 1 ]]; then
-  desktop_libs="$gpu_lib $x11_libs libxcb.so.1 libxcb-randr.so.0 libwayland-client.so.0 libwayland-cursor.so.0
+  desktop_libs="$gpu_lib $x11_libs libxcb.so.1 libxcb-randr.so.0 libxcb-shm.so.0 libwayland-client.so.0 libwayland-cursor.so.0
     libxkbcommon.so.0 libharfbuzz.so.0 libfontconfig.so.1 libfreetype.so.6 libdbus-1.so.3"
 fi
 needed="$(LC_ALL=C objdump -p "$bin" | awk '/NEEDED/ {print $2}' | sort | tr '\n' ' ')"

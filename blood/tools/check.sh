@@ -37,6 +37,7 @@ if [ -n "${BLOOD_CC:-}" ]; then
     step blood build app.main -o .out/termy
     step drive
     step blood build app.tooling.main -o .out/termy-tooling
+    if [ "$(uname -s)" = Linux ]; then step app/tests/render/run.sh; fi
 fi
 step blood test
 step python3 tools/check_guide.py

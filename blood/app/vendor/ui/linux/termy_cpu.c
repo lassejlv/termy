@@ -15,10 +15,15 @@ typedef struct { float r, g, b, a; } Ink;
 
 #define INKS   512u
 #define TABLES 64u
+// The text gamma's exponents, in steps too small to move a byte.
+#define EXPONENTS 200u
+#define EXPONENT_STEP (0.19f / (float)(EXPONENTS - 1u))
 struct UiCpu {
     struct { uint64_t raw; Ink ink; bool set; } inks[INKS];
     // A text colour at each coverage, as bytes; 0 until a glyph needs it.
-    struct { uint64_t raw; float exponent; bool set; uint32_t at[256]; } tables[TABLES];
+    struct { uint64_t raw; uint32_t exponent; bool set; uint32_t at[256]; } tables[TABLES];
+    // A coverage to each exponent, 0 until a glyph needs it.
+    float    gamma[EXPONENTS][256];
     float    unit[256];
     UiFrame  f;
     uint32_t *px;
@@ -48,6 +53,13 @@ static inline float len2(float x, float y) { return sqrtf(x * x + y * y); }
 static inline int32_t to_i32(float x) { return !(x > -1e9f) ? -1000000000 : x > 1e9f ? 1000000000 : (int32_t)x; }
 
 static inline float half_f(uint16_t h) {
+    // Nearly every one is positive and in the normal range.
+    if ((uint32_t)h - 0x0400u < 0x7800u) {
+        uint32_t n = ((uint32_t)h << 13) + (112u << 23);
+        float x;
+        memcpy(&x, &n, 4u);
+        return x;
+    }
     uint32_t o = (uint32_t)(h & 0x7FFFu) << 13, exp = o & 0x0F800000u;
     o += 112u << 23;
     float f;
@@ -457,7 +469,13 @@ static void draw_quad(UiCpu *c, const QuadInst *q, UiRect r) {
     }
 }
 
-static UiRect quad_bounds(const UiFrame *f, const QuadInst *q) {
+// What an instance's flags let through: the box of the clip they name, or its own.
+static inline UiRect flags_bounds(const UiFrame *f, const UiRect *clips, uint32_t flags, const blood_f32x4 *own) {
+    if ((flags & UI_FLAG_CLIP_INDEX) == 0u) return clip_own(own, f->scale).px;
+    return flags >> 16u < f->clip_count ? clips[flags >> 16u] : NOWHERE;
+}
+
+static UiRect quad_bounds(const UiFrame *f, const UiRect *clips, const QuadInst *q) {
     float sh[4] = { 0 };
     if (raw4(&q->shadow) != 0u) half4(&q->shadow, sh);
     float pad = q->kind == 0u && sh[0] > 0.01f && sh[3] > 0.001f ? sh[0] * 2.4f + fabsf(sh[1]) + 2.0f : 1.5f;
@@ -465,7 +483,7 @@ static UiRect quad_bounds(const UiFrame *f, const QuadInst *q) {
     UiRect r = box_pixels(b.x - pad, b.y - pad, b.x + b.w + pad, b.y + b.h + pad, f->scale);
     // A sharp box ends at its edge.
     if (q->kind == 0u && pad == 1.5f && raw4(&q->radii) == 0u) r = box_pixels(b.x, b.y, b.x + b.w, b.y + b.h, f->scale);
-    return ui_rect_and(r, clip_flags(f, q->flags, &q->clip).px);
+    return ui_rect_and(r, flags_bounds(f, clips, q->flags, &q->clip));
 }
 
 // --- Glyphs --------------------------------------------------------------------------------------
@@ -492,18 +510,22 @@ static Glyph glyph_of(const GlyphInst *g) {
     return k;
 }
 
-static UiRect glyph_bounds(const UiFrame *f, const GlyphInst *g) {
-    Glyph k = glyph_of(g);
+static UiRect glyph_bounds(const UiFrame *f, const UiRect *clips, const GlyphInst *g) {
+    V2 size = half2(&g->size);
+    uint16_t uv_w;
+    memcpy(&uv_w, &g->uv_size, 2u);
+    float bitmap = maxf(rnd(half_f(uv_w) * ((g->clip_ix >> 30u) == 3u ? (float)UI_COLOR_ATLAS_DIM : (float)UI_ATLAS_DIM)), 1.0f);
     UiRect r;
-    if (k.stretch > 1.001f) {
-        float spill = 0.5f * k.stretch + 1.0f;
-        r = box_pixels(g->pos[0] - spill, g->pos[1], g->pos[0] + k.size.x + spill, g->pos[1] + k.size.y, 1.0f);
+    if (size.x > 1.001f * bitmap) {
+        float spill = 0.5f * size.x / bitmap + 1.0f;
+        r = box_pixels(g->pos[0] - spill, g->pos[1], g->pos[0] + size.x + spill, g->pos[1] + size.y, 1.0f);
     } else {
-        int32_t x = to_i32(k.px0), y = to_i32(k.py0);
-        r = (UiRect){ x, y, x + to_i32(k.size.x) + (k.fx > 0.0f), y + to_i32(k.size.y) + (k.fy > 0.0f) };
+        float px = g->pos[0], py = g->pos[1];
+        int32_t x = to_i32(flr(px)), y = to_i32(flr(py));
+        r = (UiRect){ x, y, x + (int32_t)size.x + (px > (float)x), y + (int32_t)size.y + (py > (float)y) };
     }
     uint32_t slot = g->clip_ix & 0xFFFFu;
-    return slot < f->clip_count ? ui_rect_and(r, clip_at(f, slot).px) : r;
+    return slot < f->clip_count ? ui_rect_and(r, clips[slot]) : r;
 }
 
 static inline uint32_t coverage_at(const UiFrame *f, const Glyph *k, int32_t x, int32_t y) {
@@ -524,17 +546,27 @@ static inline Ink color_at(const UiFrame *f, const Glyph *k, int32_t x, int32_t 
     return (Ink){ (float)p[0] / 255.0f, (float)p[1] / 255.0f, (float)p[2] / 255.0f, (float)p[3] / 255.0f };
 }
 
-static Ink glyph_texel(const UiFrame *f, const Glyph *k, Ink color, float exponent, int32_t x, int32_t y) {
+// Rune's text gamma on Linux: coverage to a power that falls from 1.02 for black text to 0.83 for
+// white. Which of the steps between them a colour takes.
+static uint32_t text_exponent(Ink c) {
+    float luma = unit01((c.r * 0.2126f + c.g * 0.7152f + c.b * 0.0722f) / maxf(c.a, 1e-6f));
+    return (uint32_t)rnd(luma * (float)(EXPONENTS - 1u));
+}
+static inline float exponent_of(uint32_t step) { return 1.02f - (float)step * EXPONENT_STEP; }
+static inline float gamma_at(UiCpu *c, uint32_t step, uint32_t cov) {
+    float *g = &c->gamma[step][cov];
+    if (*g == 0.0f && cov) *g = powf((float)cov / 255.0f, exponent_of(step));
+    return *g;
+}
+
+static Ink glyph_texel(UiCpu *c, const Glyph *k, Ink color, uint32_t exponent, int32_t x, int32_t y) {
+    const UiFrame *f = &c->f;
     if (k->color) {
         Ink t = color_at(f, k, x, y);
         return scaled((Ink){ t.r * t.a, t.g * t.a, t.b * t.a, t.a }, color.a);
     }
     uint32_t cov = coverage_at(f, k, x, y);
-    return cov ? scaled(color, powf((float)cov / 255.0f, exponent)) : (Ink){ 0 };
-}
-
-static float text_exponent(Ink c) {
-    return mixf(1.02f, 0.83f, unit01((c.r * 0.2126f + c.g * 0.7152f + c.b * 0.0722f) / maxf(c.a, 1e-6f)));
+    return cov ? scaled(color, gamma_at(c, exponent, cov)) : (Ink){ 0 };
 }
 
 static void draw_glyph(UiCpu *c, const GlyphInst *g, UiRect r) {
@@ -554,7 +586,7 @@ static void draw_glyph(UiCpu *c, const GlyphInst *g, UiRect r) {
         c->tables[t].exponent = text_exponent(color);
         memset(c->tables[t].at, 0, sizeof(c->tables[t].at));
     }
-    float exponent = c->tables[t].exponent;
+    uint32_t exponent = c->tables[t].exponent;
     if (plain) {
         // Text at rest: a texel a pixel.
         uint32_t *at = c->tables[t].at;
@@ -567,7 +599,7 @@ static void draw_glyph(UiCpu *c, const GlyphInst *g, UiRect r) {
                 uint32_t v = cov[x];
                 if (v == 0u) continue;
                 uint32_t s = at[v];
-                if (s == 0u) s = at[v] = bytes_of(scaled(color, powf((float)v / 255.0f, exponent)));
+                if (s == 0u) s = at[v] = bytes_of(scaled(color, gamma_at(c, exponent, v)));
                 row[x] = s >> 24 == 255u ? s : over_bytes(s, row[x]);
             }
         }
@@ -588,7 +620,7 @@ static void draw_glyph(UiCpu *c, const GlyphInst *g, UiRect r) {
             if (k.stretch > 1.001f) {
                 float at = ((float)x + 0.5f - g->pos[0]) / k.stretch - 0.5f, l = flr(at);
                 int32_t ty = to_i32(flr((float)y + 0.5f - g->pos[1]));
-                Ink a = glyph_texel(f, &k, color, exponent, to_i32(l), ty), b = glyph_texel(f, &k, color, exponent, to_i32(l) + 1, ty);
+                Ink a = glyph_texel(c, &k, color, exponent, to_i32(l), ty), b = glyph_texel(c, &k, color, exponent, to_i32(l) + 1, ty);
                 float m = at - l;
                 Ink s = scaled((Ink){ mixf(a.r, b.r, m), mixf(a.g, b.g, m), mixf(a.b, b.b, m), mixf(a.a, b.a, m) }, cov);
                 if (s.a > 0.0005f) row[x] = over_ink(s, row[x]);
@@ -607,16 +639,16 @@ static void draw_glyph(UiCpu *c, const GlyphInst *g, UiRect r) {
                 v = mixf(mixf(v, (float)coverage_at(f, &k, tx - 1, ty), k.fx), up, k.fy);
             }
             v /= 255.0f;
-            if (v > 0.002f) row[x] = over_bytes(bytes_of(scaled(color, powf(v, exponent) * cov)), row[x]);
+            if (v > 0.002f) row[x] = over_bytes(bytes_of(scaled(color, powf(v, exponent_of(exponent)) * cov)), row[x]);
         }
     }
 }
 
 // --- Images --------------------------------------------------------------------------------------
 
-static UiRect image_bounds(const UiFrame *f, const ImageInst *m) {
+static UiRect image_bounds(const UiFrame *f, const UiRect *clips, const ImageInst *m) {
     UiRect r = box_pixels(m->rect[0], m->rect[1], m->rect[0] + m->rect[2], m->rect[1] + m->rect[3], f->scale);
-    return ui_rect_and(r, clip_flags(f, m->flags, &m->clip).px);
+    return ui_rect_and(r, flags_bounds(f, clips, m->flags, &m->clip));
 }
 
 static inline Ink image_texel(const UiPixels *p, int32_t x, int32_t y) {
@@ -659,13 +691,15 @@ static void draw_image(UiCpu *c, const ImageInst *m, UiRect r) {
 
 // --- Frames --------------------------------------------------------------------------------------
 
-UiRect ui_frame_bounds(const UiFrame *f, uint32_t kind, uint32_t i) {
+UiRect ui_clip_bounds(const UiFrame *f, uint32_t slot) { return clip_at(f, slot).px; }
+
+UiRect ui_bounds(const UiFrame *f, const UiRect *clips, uint32_t kind, uint32_t i) {
     switch (kind) {
-        case UI_DRAW_QUADS:   return quad_bounds(f, &f->quads[i]);
-        case UI_DRAW_TRIS:    return tri_bounds(f, &f->tris[i]);
-        case UI_DRAW_IMAGES:  return image_bounds(f, &f->images[i]);
-        case UI_DRAW_STROKES: return stroke_bounds(f, &f->strokes[i]);
-        default:              return glyph_bounds(f, &f->glyphs[i]);
+        case UI_DRAW_QUADS:   return quad_bounds(f, clips, &f->quads[i]);
+        case UI_DRAW_TRIS:    return tri_bounds(f, clips, &f->tris[i]);
+        case UI_DRAW_IMAGES:  return image_bounds(f, clips, &f->images[i]);
+        case UI_DRAW_STROKES: return stroke_bounds(f, clips, &f->strokes[i]);
+        default:              return glyph_bounds(f, clips, &f->glyphs[i]);
     }
 }
 
@@ -681,10 +715,11 @@ void ui_cpu_paint(UiCpu *c, const UiFrame *f, uint32_t *px, uint32_t stride, con
         all = i == 0u ? r : ui_rect_or(all, r);
         for (int32_t y = r.y0; y < r.y1; y++) for (int32_t x = r.x0; x < r.x1; x++) px[(size_t)y * stride + (size_t)x] = backing;
     }
+    const UiRect *at = f->bounds;
     for (uint32_t k = 0u; k < f->draw_count; k++) {
         const UiDraw *w = &f->draws[k];
         for (uint32_t i = w->first; i < w->first + w->count; i++) {
-            UiRect b = ui_rect_and(ui_frame_bounds(f, w->kind, i), all);
+            UiRect b = ui_rect_and(*at++, all);
             if (ui_rect_empty(b)) continue;
             for (uint32_t j = 0u; j < count; j++) {
                 UiRect r = ui_rect_and(b, rects[j]);

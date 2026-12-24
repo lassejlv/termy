@@ -18,6 +18,9 @@ typedef struct {
     uint64_t       serial;
 } UiPixels;
 
+// Device pixels, x1 and y1 past the end.
+typedef struct { int32_t x0, y0, x1, y1; } UiRect;
+
 // A frame ready to draw: instances with their clips, and the order they are painted in.
 typedef struct {
     const QuadInst   *quads;
@@ -29,6 +32,8 @@ typedef struct {
     uint32_t          clip_count;
     const UiDraw     *draws;
     uint32_t          draw_count;
+    // The pixels each instance can touch, in painting order (ui_damage_step).
+    const UiRect     *bounds;
     // By ui_image_index; rgba is NULL once the GPU holds the image.
     const UiPixels   *pixels;
     uint32_t          pixel_count;
@@ -41,8 +46,6 @@ typedef struct {
 // The place of an image in 'pixels', past its end for an id that names none.
 uint32_t ui_image_index(uint32_t id);
 
-// Device pixels, x1 and y1 past the end.
-typedef struct { int32_t x0, y0, x1, y1; } UiRect;
 #define UI_MAX_RECTS 12u
 
 static inline UiRect ui_rect_and(UiRect a, UiRect b) {
@@ -55,8 +58,10 @@ static inline UiRect ui_rect_or(UiRect a, UiRect b) {
 }
 static inline bool ui_rect_empty(UiRect r) { return r.x0 >= r.x1 || r.y0 >= r.y1; }
 
-// Every pixel an instance can touch, and its clip (termy_cpu.c).
-UiRect ui_frame_bounds(const UiFrame *f, uint32_t kind, uint32_t i);
+// The pixels a clip lets through (termy_cpu.c).
+UiRect ui_clip_bounds(const UiFrame *f, uint32_t slot);
+// Every pixel an instance can touch, given what each clip lets through.
+UiRect ui_bounds(const UiFrame *f, const UiRect *clips, uint32_t kind, uint32_t i);
 
 // What the last frame looked like, as one hash a tile (termy_damage.c).
 typedef struct {
@@ -64,10 +69,16 @@ typedef struct {
     uint32_t  cols, rows;
     uint32_t  px_w, px_h;
     bool      known;
+    // The frame in hand: each instance's bounds, and each clip's box and hash.
+    UiRect   *bounds, *clips;
+    uint64_t *clip_hash;
+    uint32_t  bounds_cap, clips_cap;
 } UiDamage;
-// The rectangles where 'f' differs from the frame before it, none when nothing does. The whole
-// window after ui_damage_forget, and when its size changed.
-uint32_t ui_damage_step(UiDamage *d, const UiFrame *f, UiRect out[UI_MAX_RECTS]);
+// Fills in f->bounds, and answers the rectangles where 'f' differs from the frame before it: none
+// when nothing does, the whole window after ui_damage_forget and when its size changed. UI_NO_MEMORY
+// when there is none to compare with.
+#define UI_NO_MEMORY 0xFFFFFFFFu
+uint32_t ui_damage_step(UiDamage *d, UiFrame *f, UiRect out[UI_MAX_RECTS]);
 void     ui_damage_forget(UiDamage *d);
 void     ui_damage_free(UiDamage *d);
 

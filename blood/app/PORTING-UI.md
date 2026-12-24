@@ -32,20 +32,24 @@ macOS: the Blood code lowers for `macos-arm64` from here. The Objective-C is ups
 - **Text.** `PaintText.cell_w` pins character *i* to cell *i* with no shaping, kerning or ligatures; it replaces Rune's grid element. `PaintText.stretch_x` is Rune's `scale_xy(stretch_x, 1.0)` for text, within 3 of 255 of it on Linux; the Metal half matches Linux's on a CPU and has not run on a Mac. Fallback faces per stretch of text in Rune's order, color glyphs. 40,960 fills and 65,536 glyphs a frame instead of 4,096 and 32,768.
 - **Input.** `InputEvent.code`, `base`, `caps_lock`, `num_lock`; all five mouse buttons, both wheel axes, modifiers on pointer events, key releases; Compose and dead keys; input methods over XIM and text-input-v3. Ctrl+Q and F11 reach the app.
 - **Colors.** Translucent colors, soft edges, borders, shadows and lines blend in encoded sRGB by Rune's formulas and come out within 1 of 255 of its bytes, text within 4, so keep the Rust alphas. Linux is measured against Rune's window; the Metal shaders only against its formulas on a CPU, never on a Mac. `ui.Color` stays linear.
-- **Measuring.** `UI_FRAME_TRACE=1` prints each frame's shaping, driver and app CPU time.
+- **Drawing (Linux).** A window's first frames are painted on the CPU while a thread makes the GPU, which then takes over; without a hardware GPU the CPU stays, and without a device for one the Vulkan drivers are never loaded. Both draw only what changed. `UI_RENDERER=gpu` waits for the GPU, a software one too, `cpu` never makes one, `handover` hands over to any. See [frame time](#frame-time).
+- **Measuring.** `UI_FRAME_TRACE=1` prints each frame's shaping, painting or driver time, app CPU time and how many rectangles it redrew.
 
 ## Frame time
 
-200x50 cells, release build, 1816x916 pixels, 4-core cloud machine, 300 frames of `gridproto --bench 300`. Every frame gives every cell of the changed rows a new glyph. "App CPU" is the main thread's own time for state, view, layout, encoding and shaping: everything but the driver.
+`termy_damage.c` cuts the window into tiles of 64x16 pixels and keeps a hash of what is painted on each, in order. A frame draws the tiles whose hash changed, and sends nothing when none did. The GPU draws them into a kept copy of the last frame, which the swapchain gets a copy of; the CPU (`termy_cpu.c`) draws them into the memory it shares with the display (`termy_shm.c`). So nothing above the renderer has to say what changed.
 
-| Redraw | App CPU mean | p95 | Whole frame, mean |
-|---|---|---|---|
-| full, a new look every 40 cells | 0.7 ms | 0.9 ms | 35 ms |
-| full, every 8 cells | 1.0 ms | 1.2 ms | 47 ms |
-| full, every cell | 3.7 ms | 4.3 ms | 51 ms |
-| one row of a screen with a look every 8 cells | 0.7 ms | 0.8 ms | 16 ms |
+`termy_cpu.c` is `shaders.wgsl.inc` in C, function by function: **change both**. Compare them with `UI_RENDERER=cpu termy-tooling --snap` against the same without it: all 25 scenes at 1x and 2x were within 2 of 255. `app/tests/render/run.sh` checks that drawing in part gives what drawing whole gives.
 
-The rest of the frame is the software Vulkan driver painting pixels on the CPU. No real GPU was measured. One changed row costs two thirds of a full redraw because `ui` encodes the whole window each frame: a kept row saves its block and its layout, but its fills and runs are copied, placed in draw order and shaped again, spread evenly over about twenty functions. An idle window used 10 ms of CPU in 10 s and 161 MB of memory, driver included.
+The app with a 184x44 screen of coloured words, 1390x880 pixels, 4-core cloud machine, Xvfb, no GPU. CPU time of all the window's threads for each update, 50 a second:
+
+| | Rust | Blood | both through lavapipe: Rust | Blood |
+|---|---|---|---|---|
+| one row | 5.3 ms | 1.9 ms | 6.8 ms | 8.4 ms |
+| whole screen | 16 ms | 6.0 ms | 38 ms | 54 ms |
+| 10 s of blinking cursor | 22 ms | 9 ms | 60 ms | 48 ms |
+
+No real GPU was measured. Of a one-row frame the main thread's share is 1.7 ms, or 2.0 ms when the GPU draws, 0.3 of it to find what changed: `ui` still encodes the whole window each frame (a kept row saves its block and its layout, but its fills and runs are copied, placed in draw order and shaped again), and the hash reads all of it.
 
 ## How app code is shaped
 
