@@ -1,0 +1,189 @@
+/// Synchronized output (mode 2026), held in the engine until the update ends.
+namespace engine.tests.sync
+
+const BEGIN: str = "\x1b[?2026h"
+const END: str = "\x1b[?2026l"
+const MS: u64 = 1_000_000
+
+priv fn row(t: engine.terminal.Terminal, y: u16) -> str {
+    let line = engine.tests.common.grid(t)[y.to_u64()].clone()
+    let end = line.rskip_bytes(line.len(), { b => b == '.' })
+    line[..end].clone()
+}
+
+/// Waits without a service: a test may not sleep on the simulated clock.
+priv fn wait_until(at: engine.time.Instant) { while engine.time.Instant.now() < at {} }
+
+test "a query pauses before following text even in one read" {
+    let text = "${BEGIN}a\x1b[6nb"
+    for split in 0..text.len() + 1 {
+        let t = engine.tests.common.term(20, 3)
+        t.feed(text[..split])
+        t.feed(text[split..])
+        assert (split, row(t, 0)) == (split, "a")
+        assert engine.tests.common.reply(mut t) == "\x1b[1;2R"
+        t.program_exited()
+        assert row(t, 0) == "ab"
+        assert !t.synchronized_output()
+    }
+}
+
+test "extended queries are answered inside a held frame" {
+    for request in [
+        "\x1bZ",
+        "\x1b[x",
+        "\x1b[1$$w",
+        "\x1b[1;1*y",
+        "\x1b[#|",
+        "\x1b[#S",
+        "\x1b[#R",
+        "\x1b[\"v",
+        "\x1b[&u",
+        "\x1b[>4g",
+        "\x1b['|",
+        "\x1b[?e",
+        "\x1bP+Q544e\x1b\\",
+        "\x1b]60\x07",
+        "\x1b]61;allowWindowOps\x07",
+        "\x1b]62;allowFontOps\x07",
+        "\x1b]1337;ReportCellSize\x07",
+        "\x1b]99;i=id:p=?;\x1b\\",
+        "\x1b]21;foreground=?;background=?\x07",
+    ] {
+        let t = engine.tests.common.term(20, 3)
+        t.set_cell_pixel_size(8, 16)
+        let text = "${BEGIN}a${request}b"
+        for i in 0..text.len() { t.feed([text.byte(i)]) }
+        assert (request.clone(), engine.tests.common.reply(mut t).is_empty()) == (request.clone(), false)
+        assert (request.clone(), row(t, 0)) == (request.clone(), "a")
+        assert t.synchronized_output()
+    }
+}
+
+test "clipboard queries are identified by metadata not field order" {
+    let t = engine.tests.common.term(20, 3)
+    t.feed("${BEGIN}a\x1b]5522;id=a:type=read;Lg==\x1b\\b")
+    assert t.pending_clipboard_mime_read() is .Some(_)
+    assert row(t, 0) == "a"
+    assert t.synchronized_output()
+}
+
+test "question marks in text are not queries" {
+    let t = engine.tests.common.term(20, 3)
+    t.feed("${BEGIN}a\x1b]2;Ready?\x07b\x1b]66;w=1;?\x07c")
+    assert row(t, 0) == ""
+    assert t.title() == ""
+    t.feed(END)
+    assert row(t, 0) == "ab?c"
+    assert t.title() == "Ready?"
+}
+
+test "an update shows at once" {
+    let t = engine.tests.common.term(20, 3)
+    t.feed("a${BEGIN}b\x1b[1;5Hc")
+    assert row(t, 0) == "a" // held
+    assert t.synchronized_output()
+    assert t.sync_deadline() is .Some(_)
+    t.feed("d${END}e")
+    assert row(t, 0) == "ab..cde"
+    assert !t.synchronized_output() && t.sync_deadline() is .None
+}
+
+test "splits anywhere hold the same" {
+    let input = "1${BEGIN}23\x1b]0;t\x07${END}4${BEGIN}5\x1b[3;1H6${END}7"
+    let whole = engine.tests.common.term(10, 3)
+    whole.feed(input)
+    for chunk in 1..input.len() {
+        let t = engine.tests.common.term(10, 3)
+        let at: u64 = 0
+        while at < input.len() {
+            let to = std.num.min(at + chunk, input.len())
+            t.feed(input[at..to])
+            at = to
+            // Never half an update: either 5 and 6 are both there or neither is.
+            assert (chunk, row(t, 0).contains("5")) == (chunk, row(t, 2).contains("6"))
+        }
+        assert (chunk, engine.tests.common.grid(t)) == (chunk, engine.tests.common.grid(whole))
+        assert t.title() == "t"
+    }
+}
+
+test "timeouts and the longest hold" {
+    let t = engine.tests.common.term(20, 3)
+    t.feed("${BEGIN}x")
+    let .Some(deadline) = t.sync_deadline() else { fail std.NotFound {} }
+    assert !t.commit_sync_if_due(engine.time.Instant.now())
+    assert row(t, 0) == ""
+    assert t.commit_sync_if_due(deadline)
+    assert row(t, 0) == "x" // 150 ms without an end: shown anyway
+    t.feed(b"y")
+    assert row(t, 0) == "xy" // no longer held
+
+    // A new begin holds again, and extends the wait, but not past one second.
+    t.feed("${BEGIN}1")
+    let .Some(first) = t.sync_deadline() else { fail std.NotFound {} }
+    wait_until(engine.time.Instant.now().plus(20 * MS))
+    t.feed("${BEGIN}2")
+    assert t.sync_deadline() is .Some(later) && later > first
+    t.feed(END)
+    assert row(t, 0) == "xy12"
+
+    // An expired update is shown before new output is held.
+    t.feed("${BEGIN}z")
+    let .Some(deadline) = t.sync_deadline() else { fail std.NotFound {} }
+    wait_until(deadline.plus(5 * MS))
+    t.feed(b"!")
+    assert row(t, 0) == "xy12z!"
+}
+
+test "ris and size end it" {
+    let t = engine.tests.common.term(20, 3)
+    t.feed("old${BEGIN}new\x1bcfresh")
+    assert row(t, 0) == "fresh"
+    assert !t.synchronized_output()
+
+    let t = engine.tests.common.term(20, 3)
+    t.feed(BEGIN)
+    t.feed("z".repeat(3 << 20))
+    assert t.sync_deadline() is .None // 2 MiB: shown at once
+    assert row(t, 1) == "z".repeat(20)
+}
+
+test "a query is answered at once and the rest held" {
+    // A program that asks mid-update and waits must not stall until the timeout.
+    let t = engine.tests.common.term(20, 3)
+    t.feed("${BEGIN}ab\x1b[6n")
+    assert engine.tests.common.reply(mut t) == "\x1b[1;3R"
+    assert row(t, 0) == "ab" // what came before the query shows
+    t.feed(b"cd")
+    assert row(t, 0) == "ab" // the rest is held again
+    assert t.synchronized_output()
+    t.feed("\x1bP$$qm\x1b\\\x1b]11;?\x07e$END")
+    assert row(t, 0) == "abcde"
+    assert engine.tests.common.reply(mut t) == "\x1bP1$$r0m\x1b\\\x1b]11;rgb:0000/0000/0000\x07"
+    assert !t.synchronized_output()
+}
+
+/// The file of a kitty image stops the parser until the host read it, inside a held update too:
+/// the output behind it, and a query that ends the held part, keep their order.
+test "an image file stops the output and what follows waits" {
+    let missing = "\x1b_Ga=T,t=f,f=100,i=7;L25vL3N1Y2gvZmlsZQ==\x1b\\"
+    for split in 0..3u64 {
+        let t = engine.tests.common.term(20, 3)
+        let input = match split {
+            0 => "a${missing}b",
+            1 => "${BEGIN}a${missing}b$END",
+            _ => "${BEGIN}a${missing}\x1b[6nb",
+        }
+        t.feed(input)
+        t.feed(b"c")
+        assert (split, row(t, 0), t.wants_image_files()) == (split, "a", true)
+        provide { engine.image.file.Sys } { t.read_image_files() }
+        assert !t.wants_image_files()
+        let shown = if split == 2 { "a" } else { "abc" }
+        assert (split, row(t, 0)) == (split, shown)
+        assert t.synchronized_output() == (split == 2)
+        assert engine.tests.common.reply(mut t).starts_with("\x1b_Gi=7;E")
+        if t.flush_sync() { assert row(t, 0) == "abc" }
+    }
+}

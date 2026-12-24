@@ -1,0 +1,106 @@
+/// The OSC 8 link budget: live links stay within `TerminalOptions.link_budget`
+/// however many distinct links the output carries; the oldest scrollback loses
+/// its links first, and the screen keeps its own.
+///
+/// Rust counts the live heap with an allocator of its own. Here the table's own account is held to
+/// the budget, and on Linux the resident memory of the test's process to twice of it.
+namespace engine.tests.links
+
+const COLS: u16 = 80
+const ROWS: u16 = 24
+const PER_LINE: u64 = 4
+const URI_PREFIX: str = "https://example.com/"
+
+/// `n` in eight digits.
+priv fn padded(n: u64) -> str {
+    let out = ""
+    out.push_u64_pad_start(n, 8, std.text.Char('0'))
+    out
+}
+
+/// Resident memory in bytes, 0 where there is no /proc.
+priv fn resident() -> u64 needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text("/proc/self/statm")
+    let .Some(statm) = read else { return 0 }
+    let fields = std.text.split_whitespace(statm)
+    if fields.len() < 2 { return 0 }
+    (std.num.parse_u64(fields[1]) ?? 0) * 4096
+}
+
+/// Feeds `links` distinct links of 8 KiB, `PER_LINE` per line, each on its own number.
+/// Returns the most the table's account and the resident memory grew after any line.
+priv fn feed_links(mut t: engine.terminal.Terminal, links: u64) -> (u64, u64) needs { std.sys.Fs } {
+    let before = resident()
+    let accounted: u64 = 0
+    let grown: u64 = 0
+    let tail = "a".repeat(8192 - URI_PREFIX.len() - 9)
+    let line = ""
+    for n in 0..links {
+        let name = padded(n)
+        line.push("\x1b]8;;$URI_PREFIX$name/$tail\x1b\\$name\x1b]8;;\x1b\\ ")
+        if (n + 1) % PER_LINE == 0 {
+            line.push("\r\n")
+            t.feed(line)
+            line = ""
+            accounted = std.num.max(accounted, t.links.bytes)
+            grown = std.num.max(grown, resident().saturating_sub(before))
+        }
+    }
+    t.feed(line)
+    (accounted, grown)
+}
+
+/// The linked words of a row: (number shown, number in the URI or `.None` without a link).
+priv fn words(t: engine.terminal.Terminal, y: u16) -> Vec<(u64, Option<u64>)> {
+    let row = t.viewport_row(y)
+    let out: Vec<(u64, Option<u64>)> = []
+    for i in 0..PER_LINE {
+        let start = (i * 9).to_u16()
+        let text = ""
+        for x in start..start + 8 { if row.cell(x).char() is .Some(c) { text.push_scalar(c) } }
+        let shown = std.num.parse_u64(text) ?? std.u64.MAX
+        if shown == std.u64.MAX { continue }
+        let cell = row.cell(start)
+        let link: Option<u64> = .None
+        if t.hyperlink(cell) is .Some(l) {
+            link = .Some(std.num.parse_u64(l.uri[URI_PREFIX.len()..URI_PREFIX.len() + 8]) ?? std.u64.MAX)
+        }
+        // A link flag without a link would show here.
+        assert (y, link is .Some(_)) == (y, cell.flags().contains(engine.cell.CellFlags.HYPERLINK))
+        out.push((shown, link))
+    }
+    out
+}
+
+/// Feeds `links` links under `budget` and checks they stayed within it,
+/// every link on screen is intact and the oldest scrollback lost its links.
+priv fn check_budget(budget: u64, links: u64, scrollback: u64) needs { std.sys.Fs } {
+    let t = engine.terminal.Terminal.new(engine.terminal.TerminalOptions {
+        cols: COLS, rows: ROWS, scrollback_lines: scrollback, link_budget: budget, sip: engine.intern.fixed_key(),
+    })
+    // Fill the scrollback with plain lines first, so growth below is the links'.
+    for _ in 0..scrollback + ROWS.to_u64() { t.feed(b"00000000 00000000 00000000 00000000\r\n") }
+    let (accounted, grown) = feed_links(mut t, links)
+    assert accounted > budget / 2 && accounted <= budget
+    assert grown <= 2 * budget
+    for y in 0..ROWS - 1 {
+        for word in words(t, y) { assert (y, word.1) == (y, .Some(word.0)) }
+    }
+    t.scroll_display(t.history_len().to_i64())
+    let oldest = words(t, 0)
+    assert oldest.len() == PER_LINE
+    for word in oldest { assert word.1 is .None }
+}
+
+test "links past the budget leave the oldest scrollback" {
+    provide { std.sys.Host } { check_budget(4 << 20, 3000, 1000) }
+}
+
+/// Feeds 2.4 GB, so only with `TERMY_SLOW_TESTS=1` and `--release`.
+test "three hundred thousand 8 kib links stay under the default budget" {
+    provide { std.sys.Host } {
+        if (std.sys.Env.var("TERMY_SLOW_TESTS") ?? "") == "1" {
+            check_budget(engine.terminal.DEFAULT_LINK_BUDGET, 300_000, 10_000)
+        }
+    }
+}

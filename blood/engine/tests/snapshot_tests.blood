@@ -1,0 +1,100 @@
+/// After a checkpoint the same continuation must produce identical state.
+namespace engine.tests.snapshot
+
+priv fn terminal() -> engine.terminal.Terminal {
+    engine.terminal.Terminal.new(engine.terminal.TerminalOptions { cols: 12, rows: 4, sip: engine.intern.fixed_key() })
+}
+
+priv fn restore(bytes: [u8]) -> engine.terminal.Terminal fails { engine.snapshot.SnapshotError } {
+    engine.terminal.Terminal.decode_snapshot(bytes, engine.intern.fixed_key())?
+}
+
+test "resume at every byte" {
+    for text in [
+        "abc❤️X\x1b[38:2::1:2:3m色\x1b[0m\x1b[6n",
+        "\x1b]8;id=a;https://example.test\x1b\\link\x1b]8;;\x07\x1b[?1049hALT\x1b[?1049l",
+        "\x1b[?2026s\x1b[?2026hHELLO\x1b[?2026rEND",
+        "𐀀\x1b_Ga=T,f=24,s=2,v=1,i=1,m=1;/wAA\x1b\\\x1b_Gm=0;AP8A\x1b\\X",
+        "\x1bPq#1;2;100;0;0!8~\x1b\\\x1b[2;3H\x1b7XY\x1b8Z",
+        "\x1b]2;title\x07\x1b[>7u\x1b[?47hX\x1b[?47lY",
+    ] {
+        let input: Vec<u8> = []
+        input.push_str(text)
+        for offset in 0..input.len() + 1 {
+            let t = terminal()
+            t.feed(input.view_of()[..offset])
+            let _ = t.take_output()
+            let _ = t.drain_events()
+            let restored = restore(t.encode_snapshot())?
+            assert restored.damage().is_all()
+            t.feed(input.view_of()[offset..])
+            restored.feed(input.view_of()[offset..])
+            assert t.take_output() == restored.take_output()
+            assert t.drain_events() == restored.drain_events()
+            assert (offset, t.text()) == (offset, restored.text())
+            assert same_state(t, restored)
+        }
+    }
+}
+
+/// The checkpoints agree. A deadline is written as its distance from now, so while an update is
+/// held the two are compared after it was shown.
+priv fn same_state(a: engine.terminal.Terminal, b: engine.terminal.Terminal) -> bool {
+    let a = a.clone()
+    let b = b.clone()
+    a.flush_sync() == b.flush_sync() && a.encode_snapshot() == b.encode_snapshot()
+}
+
+test "packed history and inactive screen" {
+    let t = terminal()
+    for _ in 0..700u64 { t.feed("a界❤️\x1b[31mred\x1b[m\r\n") }
+    while t.compact(100) {}
+    t.feed(b"\x1b[?1049h\x1b]2;alt\x07test")
+    let bytes = t.encode_snapshot()
+    let copy = restore(bytes)?
+    assert copy.encode_snapshot() == bytes
+    go_on(mut t)
+    go_on(mut copy)
+    assert t.text() == copy.text()
+    assert t.encode_snapshot() == copy.encode_snapshot()
+}
+
+priv fn go_on(mut t: engine.terminal.Terminal) {
+    t.resize(10, 6)
+    t.feed(b"\x1b[?1049lmore")
+    t.scroll_display(600)
+}
+
+test "damaged or future snapshots are rejected" {
+    let data = terminal().encode_snapshot()
+    for n in [0u64, 1, 7, 12, 16, data.len() - 1] { assert (try restore(data.view_of()[..n])) is .Err(_) }
+    data[8] += 1
+    assert (try restore(data)) is .Err(.Version)
+    data[8] -= 1
+    data[24] ^= 1
+    assert (try restore(data)) is .Err(.Corrupt)
+}
+
+test "no completed or cancelled string payloads in snapshots" {
+    for end in ["\x07", "\x18", "\x1b\\"] {
+        let t = terminal()
+        t.feed("\x1b]52;c;c2VjcmV0$end")
+        let bytes = t.encode_snapshot()
+        for i in 0..bytes.len() - 7 { assert !bytes.view_of()[i..].starts_with(b"c2VjcmV0") }
+    }
+}
+
+test "parked cursor and explicit save survive checkpoint and reflow" {
+    for mode in [47u16, 1047] {
+        let t = terminal()
+        // DECSC at column two, then park the live cursor after the sixth letter.
+        t.feed("ab\x1b7cdef\x1b[?${mode}h\x1b[Halt")
+        let restored = restore(t.encode_snapshot())?
+        restored.resize(4, 4)
+        restored.feed("\x1b[?${mode}lX")
+        assert (mode, restored.text()) == (mode, "abcd\nefX") // parked cursor
+
+        restored.feed(b"\x1b8Y")
+        assert (mode, restored.text()) == (mode, "abYd\nefX") // explicit save
+    }
+}

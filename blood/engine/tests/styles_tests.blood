@@ -1,0 +1,97 @@
+/// Style ids: 18 bits per cell, reclaimed by mark and sweep, with the oldest
+/// scrollback compacted to palette colors when most ids are live.
+namespace engine.tests.styles
+
+const COLS: u16 = 200
+const ROWS: u16 = 50
+
+priv fn term() -> engine.terminal.Terminal {
+    engine.terminal.Terminal.new(engine.terminal.TerminalOptions {
+        cols: COLS, rows: ROWS, scrollback_lines: 10_000, sip: engine.intern.fixed_key(),
+    })
+}
+
+priv fn rgb(n: u32) -> engine.style.Color { .Rgb((n >> 16).to_u8(), (n >> 8).to_u8(), n.to_u8()) }
+
+/// SGR for color `n` and an `x`.
+priv fn push_colored(mut s: Vec<u8>, n: u32) {
+    s.push_str("\x1b[38;2;")
+    s.push_u64((n >> 16).to_u64())
+    s.push(';')
+    s.push_u64((n >> 8 & 0xff).to_u64())
+    s.push(';')
+    s.push_u64((n & 0xff).to_u64())
+    s.push_str("mx")
+}
+
+/// Feeds `lines` full lines whose every cell has a foreground never used before.
+priv fn truecolor_lines(mut t: engine.terminal.Terminal, lines: u32) {
+    let s: Vec<u8> = []
+    for line in 0..lines {
+        s.clear()
+        for x in 0..COLS.to_u32() { push_colored(mut s, line * COLS.to_u32() + x) }
+        s.push_str("\x1b[m\r\n")
+        t.feed(s)
+    }
+}
+
+/// The foreground of every cell of every line, oldest line first.
+priv fn foregrounds(t: engine.terminal.Terminal) -> Vec<Vec<engine.style.Color>> {
+    let out: Vec<Vec<engine.style.Color>> = []
+    let all = t.lines()
+    for line in all.0..all.1 {
+        if t.line_row(line) is .Some(row) { out.push([t.style(c.style()).fg for c in row.cells()]) }
+    }
+    out
+}
+
+test "two hundred thousand truecolor styles stay exact" {
+    let t = term()
+    truecolor_lines(mut t, 1000)
+    let lines = foregrounds(t)
+    let wrong: u64 = 0
+    for line in 0..1000u32 {
+        assert lines[line.to_u64()].len() == COLS.to_u64()
+        for x in 0..COLS.to_u32() {
+            if lines[line.to_u64()][x.to_u64()] != rgb(line * COLS.to_u32() + x) { wrong += 1 }
+        }
+    }
+    assert wrong == 0
+}
+
+test "pressure compacts the oldest scrollback and keeps the screen exact" {
+    let t = term()
+    let fed: u32 = 1600
+    truecolor_lines(mut t, fed)
+    let lines = foregrounds(t)
+    let reduced: u64 = 0
+    let wrong: u64 = 0
+    for line in 0..fed {
+        for x in 0..COLS.to_u32() {
+            let fg = lines[line.to_u64()][x.to_u64()]
+            let exact = fg == rgb(line * COLS.to_u32() + x)
+            if fg is .Indexed(_) { reduced += 1 } else if !exact { wrong += 1 }
+            if line + 300 >= fed && !exact { wrong += 1 }
+        }
+    }
+    assert wrong == 0
+    assert reduced > 0
+    assert lines[0][0] is .Indexed(_) // the oldest line is compacted
+    // New output still gets exact colors.
+    t.feed(b"\x1b[38;2;1;2;3mnew")
+    let row = t.viewport_row(t.cursor().y)
+    assert t.style(row.cell(0).style()).fg == .Rgb(1, 2, 3)
+}
+
+test "a full table without scrollback falls back to palette colors" {
+    let t = engine.terminal.Terminal.new(engine.terminal.TerminalOptions {
+        cols: 600, rows: 500, scrollback_lines: 0, sip: engine.intern.fixed_key(),
+    })
+    // 300 000 cells, each with a new color: more than there are style ids.
+    let s: Vec<u8> = []
+    for n in 0..300_000u32 { push_colored(mut s, n) }
+    t.feed(s)
+    assert engine.tests.common.style(t, 0, 0).fg == rgb(0)
+    assert engine.tests.common.style(t, 1, 1).fg == rgb(601)
+    assert engine.tests.common.style(t, 599, 499).fg is .Indexed(_)
+}

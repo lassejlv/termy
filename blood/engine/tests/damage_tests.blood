@@ -1,0 +1,158 @@
+/// Renderers that redraw only from damage stay identical to the screen.
+namespace engine.tests.damage
+
+priv fn row(t: engine.terminal.Terminal, y: u16) -> Vec<engine.cell.Cell> {
+    let row = t.viewport_row(y)
+    [row.cell(x) for x: u16 in 0..t.cols()]
+}
+
+priv fn screen_of(t: engine.terminal.Terminal) -> Vec<Vec<engine.cell.Cell>> { [row(t, y) for y: u16 in 0..t.rows()] }
+
+/// What a renderer drew, per viewport row, updated only through damage.
+struct Frame {
+    rows: Vec<Vec<engine.cell.Cell>>,
+    /// Move rows by the scroll hint and draw `redraw_rows`, or draw `rows`.
+    hint: bool,
+}
+
+priv fn Frame.new(t: engine.terminal.Terminal, hint: bool) -> Frame { Frame { rows: screen_of(t), hint } }
+
+priv fn Frame.update(mut f: Frame, t: engine.terminal.Terminal) {
+    let d = t.damage()
+    if d.is_all() {
+        f.rows = screen_of(t)
+        return
+    }
+    if !f.hint {
+        for y in d.rows() { f.rows[y.to_u64()] = row(t, y) }
+        return
+    }
+    if d.scroll() is .Some(s) {
+        let old = f.rows.clone()
+        for y in s.top..s.bottom + 1 {
+            let from = y.to_i32() + s.delta
+            // Rows the move exposes hold nothing until drawn.
+            f.rows[y.to_u64()] = if from >= s.top.to_i32() && from <= s.bottom.to_i32() { old[from.to_u64()].clone() } else { [] }
+        }
+    }
+    for y in d.redraw_rows() { f.rows[y.to_u64()] = row(t, y) }
+}
+
+const PIECES: [str; 24] = [
+    "abc",
+    "界",
+    "❤️",
+    "\x1b[2P",
+    "x",
+    "\r\n",
+    "\n\n\n",
+    "\x1bM",
+    "\x1b[2;5r",
+    "\x1b[3;7r",
+    "\x1b[r",
+    "\x1b[3L",
+    "\x1b[M",
+    "\x1b[2S",
+    "\x1b[T",
+    "\x1b[6;1H",
+    "\x1b[H",
+    "\x1b[1;31mred\x1b[m",
+    "\x1b[K",
+    "\x1b[J",
+    "\x1b[?1049h",
+    "\x1b[?1049l",
+    "\x1b[?69h\x1b[2;6s",
+    "\x1b[?69l",
+]
+
+/// Rows `top..=bottom` of the frame moved as the scroll says; what wraps around is redrawn.
+priv fn rotate(mut rows: Vec<Vec<engine.cell.Cell>>, s: engine.terminal.Scroll) {
+    let old = rows.clone()
+    let n = s.bottom.to_i64() - s.top.to_i64() + 1
+    for i in 0..n {
+        let from = (i + s.delta.to_i64() % n + n) % n
+        rows[s.top.to_u64() + i.to_u64()] = old[s.top.to_u64() + from.to_u64()].clone()
+    }
+}
+
+test "frames drawn from damage match the screen" {
+    let rng = engine.benches.streams.Rng { state: 0x6c8e_9cf5_7093_2bd1 }
+    for _ in 0..200u64 {
+        let t = engine.tests.common.term(8, 8)
+        t.clear_damage()
+        let hinted = Frame.new(t, true)
+        let plain = Frame.new(t, false)
+        let detailed = hinted.rows.clone()
+        for _ in 0..40u64 {
+            for _ in 0..1 + rng.below(6) {
+                t.feed(PIECES[rng.below(PIECES.len())])
+                if rng.below(8) == 0 { t.scroll_display(rng.below(7).to_i64() - 3) }
+            }
+            let screen = screen_of(t)
+            let previous = detailed.clone()
+            for s in t.damage().scrolls() { rotate(mut detailed, s) }
+            for y in 0..t.rows() {
+                let i = y.to_u64()
+                if t.damage().changed_columns(y) is .Some(range) {
+                    for x in range.0..range.1 { detailed[i][x.to_u64()] = t.viewport_row(y).cell(x) }
+                } else {
+                    let .Some(source) = t.damage().source_row(y) else { fail std.NotFound {} }
+                    assert previous[source.to_u64()] == screen[i]
+                }
+            }
+            assert detailed == screen
+            hinted.update(t)
+            assert hinted.rows == screen
+            plain.update(t)
+            assert plain.rows == screen
+            t.clear_damage()
+        }
+    }
+}
+
+test "partial redraw and independent rotations" {
+    let t = engine.tests.common.term(80, 10)
+    t.clear_damage()
+    t.feed(b"\x1b[4;16Ha\x1b[4;18Hb")
+    let span = t.damage().changed_columns(3) ?? (0, 0)
+    assert span.0 <= 15 && span.1 > 17 && span.1 - span.0 <= 5
+    t.clear_damage()
+    t.feed(b"\x1b[1;4r\x1b[S\x1b[6;10r\x1b[T")
+    assert t.damage().scrolls().len() == 2
+    assert t.damage().source_row(0) == .Some(1)
+    assert t.damage().source_row(9) == .Some(8)
+    assert t.damage().changed_columns(3) == .Some((0, 80))
+    assert t.damage().changed_columns(5) == .Some((0, 80))
+}
+
+test "scroll history overflow invalidates reuse for one frame" {
+    let t = engine.tests.common.term(8, 6)
+    t.clear_damage()
+    // Disjoint regions keep adjacent moves from coalescing.
+    for _ in 0..16u64 { t.feed(b"\x1b[1;3r\x1b[S\x1b[4;6r\x1b[T") }
+    assert t.damage().scrolls().len() == 32
+    t.feed(b"\x1b[1;3r\x1b[S")
+    assert t.damage().is_all()
+    assert t.damage().scrolls().is_empty()
+    assert t.damage().scroll() is .None
+    for y in 0..t.rows() {
+        assert t.damage().source_row(y) is .None
+        assert t.damage().changed_columns(y) == .Some((0, t.cols()))
+    }
+
+    t.clear_damage()
+    t.feed(b"\x1b[S")
+    assert t.damage().source_row(0) == .Some(1)
+    assert t.damage().changed_columns(2) == .Some((0, 8))
+    assert t.damage().changed_columns(3) is .None
+}
+
+test "a wide character wrapping inside side margins redraws its spacer" {
+    let t = engine.tests.common.term(10, 3)
+    t.feed(b"\x1b[1;10Hx\x1b[?69h\x1b[3;10s\x1b[1;10H")
+    let frame = Frame.new(t, false)
+    t.clear_damage()
+    t.feed("中")
+    frame.update(t)
+    assert frame.rows == screen_of(t)
+}

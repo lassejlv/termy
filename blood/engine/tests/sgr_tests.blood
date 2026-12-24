@@ -1,0 +1,124 @@
+namespace engine.tests.sgr
+
+priv fn sgr(params: str) -> engine.style.Style {
+    let t = engine.tests.common.run(4, 1, "\x1b[${params}mx")
+    engine.tests.common.style(t, 0, 0)
+}
+
+test "basic attributes" {
+    let s = sgr("1;2;3;5;7;8;9;53")
+    for flag in [
+        engine.style.Attrs.BOLD,
+        engine.style.Attrs.FAINT,
+        engine.style.Attrs.ITALIC,
+        engine.style.Attrs.BLINK,
+        engine.style.Attrs.INVERSE,
+        engine.style.Attrs.INVISIBLE,
+        engine.style.Attrs.STRIKE,
+        engine.style.Attrs.OVERLINE,
+    ] {
+        assert (flag, s.attrs.contains(flag)) == (flag, true)
+    }
+    assert sgr("1;2;3;5;7;8;9;53;22;23;25;27;28;29;55") == engine.style.Style {}
+    assert sgr("1;0") == engine.style.Style {}
+    assert sgr("") == engine.style.Style {}
+}
+
+test "underline styles" {
+    assert sgr("4").attrs.underline() == engine.style.Underline.Single
+    assert sgr("21").attrs.underline() == engine.style.Underline.Double
+    assert sgr("4:2").attrs.underline() == engine.style.Underline.Double
+    assert sgr("4:3").attrs.underline() == engine.style.Underline.Curly
+    assert sgr("4:4").attrs.underline() == engine.style.Underline.Dotted
+    assert sgr("4:5").attrs.underline() == engine.style.Underline.Dashed
+    assert sgr("4:3;4:0").attrs.underline() == engine.style.Underline.None
+    assert sgr("4;24").attrs.underline() == engine.style.Underline.None
+}
+
+test "ansi and bright colors" {
+    let s = sgr("31;42")
+    assert (s.fg, s.bg) == (engine.style.Color.Indexed(1), engine.style.Color.Indexed(2))
+    let s = sgr("97;100")
+    assert (s.fg, s.bg) == (engine.style.Color.Indexed(15), engine.style.Color.Indexed(8))
+    let s = sgr("31;42;39;49")
+    assert (s.fg, s.bg) == (engine.style.Color.Default, engine.style.Color.Default)
+}
+
+test "extended colors semicolon and colon forms" {
+    assert sgr("38;5;196").fg == engine.style.Color.Indexed(196)
+    assert sgr("48;2;1;2;3").bg == engine.style.Color.Rgb(1, 2, 3)
+    assert sgr("38:5:20").fg == engine.style.Color.Indexed(20)
+    assert sgr("38:2::10:20:30").fg == engine.style.Color.Rgb(10, 20, 30)
+    assert sgr("38:2:0:10:20:30").fg == engine.style.Color.Rgb(10, 20, 30)
+    assert sgr("38:2:10:20:30").fg == engine.style.Color.Rgb(10, 20, 30)
+    assert sgr("58:2::1:2:3").underline_color == engine.style.Color.Rgb(1, 2, 3)
+    assert sgr("58;5;9;59").underline_color == engine.style.Color.Default
+    let s = sgr("38;5;100;1;48;2;5;6;7;4")
+    assert s.fg == engine.style.Color.Indexed(100)
+    assert s.bg == engine.style.Color.Rgb(5, 6, 7)
+    assert s.attrs.contains(engine.style.Attrs.BOLD)
+    assert s.attrs.underline() == engine.style.Underline.Single
+}
+
+test "invalid extended colors are ignored" {
+    assert sgr("38;5;300").fg == engine.style.Color.Default
+    assert sgr("38;2;1;2").fg == engine.style.Color.Default
+    assert sgr("38;9;1").fg == engine.style.Color.Default
+    assert sgr("31;38:2:1").fg == engine.style.Color.Indexed(1)
+}
+
+test "identical styles share an id" {
+    let t = engine.tests.common.run(10, 1, "\x1b[1;31ma\x1b[0mb\x1b[31;1mc\x1b[0m")
+    assert engine.tests.common.cell(t, 0, 0).style() == engine.tests.common.cell(t, 2, 0).style()
+    assert engine.tests.common.cell(t, 0, 0).style() != engine.tests.common.cell(t, 1, 0).style()
+    assert engine.tests.common.cell(t, 1, 0).style() == engine.style.StyleId.DEFAULT
+}
+
+test "unused styles are collected" {
+    let t = engine.tests.common.term(4, 2)
+    for i in 0..200_000u32 { t.feed("\x1b[38;2;${i & 0xff};${i >> 8 & 0xff};${i >> 16}mx\r") }
+    t.feed(b"\x1b[1mY")
+    let s = engine.tests.common.style(t, 0, 0)
+    assert s.attrs.contains(engine.style.Attrs.BOLD) // new styles still get ids after 200k distinct ones
+    let last: u32 = 199_999
+    assert s.fg == engine.style.Color.Rgb(last.to_u8(), (last >> 8).to_u8(), (last >> 16).to_u8())
+}
+
+test "graphemes are collected too" {
+    let t = engine.tests.common.term(4, 2)
+    for i in 0..50_000u32 { t.feed("\r${std.text.from_scalar(0x4e00 + i % 20_000)}\u{301}") }
+    let c = engine.tests.common.cell(t, 0, 0)
+    assert c.flags().contains(engine.cell.CellFlags.GRAPHEME)
+    let expected = "${std.text.from_scalar(0x4e00 + 49_999 % 20_000)}\u{301}"
+    assert t.grapheme(c) == .Some(expected)
+}
+
+test "protected and hyperlink flags" {
+    let t = engine.tests.common.run(10, 1, "\x1b[1\"qa\x1b[0\"q\x1b]8;;http://x\x07b\x1b]8;;\x07c")
+    assert engine.tests.common.cell(t, 0, 0).flags().contains(engine.cell.CellFlags.PROTECTED)
+    assert engine.tests.common.cell(t, 1, 0).flags().contains(engine.cell.CellFlags.HYPERLINK)
+    assert t.hyperlink(engine.tests.common.cell(t, 1, 0)) is .Some(link) && link.uri() == "http://x"
+    assert t.hyperlink(engine.tests.common.cell(t, 2, 0)) is .None
+}
+
+test "repeated sgr sequences give the same styles" {
+    // The second pass is served from the SGR result cache; it must match the first.
+    let pool: [str; 14] = [
+        "0", "1", "22", "31", "1;32", "38;5;208", "48;2;1;2;3", "4:3;58:2::9:8:7", "7", "39;49", "", "3;9", "27", "90",
+    ]
+    let seq = ""
+    let state: u64 = 0x2545_f491_4f6c_dd1d
+    for _ in 0..60u64 {
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        seq.push("\x1b[${pool[state % pool.len()]}mx")
+    }
+    let t = engine.tests.common.term(60, 3)
+    t.feed(seq)
+    t.feed(b"\r\n\x1b[0m")
+    t.feed(seq)
+    for x in 0..60u16 {
+        assert (x, engine.tests.common.style(t, x, 0)) == (x, engine.tests.common.style(t, x, 1))
+    }
+}

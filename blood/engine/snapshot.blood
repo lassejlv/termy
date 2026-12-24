@@ -1,8 +1,6 @@
 /// Versioned checkpoints for trusted local storage. All lengths are little-endian u64.
 /// Field order and enum tags are explicit in each owning module. No raw memory,
 /// pointers, file descriptors, hash seeds, or host clock values go on the wire.
-///
-/// `Terminal.encode_snapshot` and `Terminal.decode_snapshot` come with the terminal.
 namespace engine.snapshot
 
 pub const SNAPSHOT_VERSION: u32 = 2
@@ -234,6 +232,40 @@ impl<A: Wire, B: Wire, C: Wire, D: Wire> Wire for (A, B, C, D) {
         (Wire.read(mut r)?, Wire.read(mut r)?, Wire.read(mut r)?, Wire.read(mut r)?)
     }
 }
+
+namespace engine.terminal
+
+/// Save both screens, scrollback, parser, pending synchronized output, images
+/// and protocol state. Treat the result as sensitive terminal data. Drain
+/// transient events and replies first if the host needs them.
+pub fn Terminal.encode_snapshot(t: Terminal) -> Vec<u8> {
+    let w = engine.snapshot.Writer.new(engine.time.Instant.now())
+    w.data.push_bytes(engine.snapshot.MAGIC)
+    w.data.push_u32_le(engine.snapshot.SNAPSHOT_VERSION)
+    engine.snapshot.Wire.write(t, mut w)
+    let crc = engine.image.png.crc32(w.data)
+    w.data.push_u32_le(crc)
+    let engine.snapshot.Writer { data, .. } = move w
+    data
+}
+
+/// Restore a checkpoint created by this engine in the same trust domain.
+/// The checksum detects accidental damage. Never accept snapshots from
+/// programs in a PTY or other untrusted sources. Recreate renderer caches.
+/// `sip` is the key `TerminalOptions.sip` would be.
+pub fn Terminal.decode_snapshot(bytes: [u8], sip: std.crypto.SipKey) -> Terminal fails { engine.snapshot.SnapshotError } {
+    if bytes.len() < 16 || !bytes.starts_with(engine.snapshot.MAGIC) { fail .Invalid }
+    let end = bytes.len() - 4
+    let version = std.bytes.load_u32_le(bytes, 8)
+    if version < 1 || version > engine.snapshot.SNAPSHOT_VERSION { fail .Version }
+    if engine.image.png.crc32(bytes[..end]) != std.bytes.load_u32_le(bytes, end) { fail .Corrupt }
+    let r = engine.snapshot.Reader.new(version, bytes[12..end].to_vec(), engine.time.Instant.now(), sip)
+    let t: Terminal = engine.snapshot.Wire.read(mut r)?
+    if r.left() != 0 || !t.valid_checkpoint() { fail .Invalid }
+    t
+}
+
+namespace engine.snapshot
 
 test "wire types round trip and refuse damage" {
     let w = Writer.new(engine.time.Instant { ns: 1000 })

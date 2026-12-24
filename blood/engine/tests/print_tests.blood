@@ -1,6 +1,201 @@
 namespace engine.tests.print
 
-test "smoke" {
-    let t = engine.tests.common.run(10, 3, "hello\r\nworld 中文x\u{1b}[31mred")
-    assert t.text() == "hello\nworld 中文\nxred"
+test "text wraps at the right edge with pending wrap" {
+    let t = engine.tests.common.term(5, 3)
+    t.feed(b"abcde")
+    assert engine.tests.common.pos(t) == (4, 0) // cursor stays on the last column
+    t.feed(b"f")
+    assert t.text() == "abcde\nf"
+    assert t.viewport_row(0).wrapped()
+    assert !t.viewport_row(1).wrapped()
+    assert engine.tests.common.pos(t) == (1, 1)
+}
+
+test "carriage return clears pending wrap" {
+    let t = engine.tests.common.run(5, 3, "abcde\rX")
+    assert t.text() == "Xbcde"
+    assert !t.viewport_row(0).wrapped()
+}
+
+test "linefeed at bottom scrolls into history" {
+    let t = engine.tests.common.run(4, 2, "1\r\n2\r\n3\r\n4")
+    assert t.text() == "3\n4"
+    assert t.history_len() == 2
+    t.scroll_display(1)
+    assert t.text() == "2\n3"
+    t.scroll_display(10)
+    assert t.display_offset() == 2
+    assert t.text() == "1\n2"
+    t.feed(b"\r\n5")
+    assert t.display_offset() == 3 // viewport stays on the same lines
+    assert t.text() == "1\n2"
+    t.scroll_display(-100)
+    assert t.text() == "4\n5"
+}
+
+test "scrollback limit drops oldest lines" {
+    let t = engine.terminal.Terminal.new(engine.terminal.TerminalOptions {
+        cols: 4, rows: 2, scrollback_lines: 3, sip: engine.intern.fixed_key(),
+    })
+    for i in 0..10u64 { t.feed("$i\r\n") }
+    assert t.history_len() == 3
+    t.scroll_display(3)
+    assert t.text() == "6\n7"
+}
+
+test "autowrap off overwrites last column" {
+    let t = engine.tests.common.run(5, 2, "\x1b[?7labcdefgh")
+    assert t.text() == "abcdh"
+    assert engine.tests.common.pos(t) == (4, 0)
+    let t = engine.tests.common.run(5, 2, "\x1b[?7labcd\u{e9}\u{fc}")
+    assert t.text() == "abcd\u{fc}"
+}
+
+test "wide characters take two cells" {
+    let t = engine.tests.common.run(6, 2, "a中b")
+    assert t.text() == "a中b"
+    assert engine.tests.common.cell(t, 1, 0).flags().contains(engine.cell.CellFlags.WIDE)
+    assert engine.tests.common.cell(t, 2, 0).flags().contains(engine.cell.CellFlags.WIDE_SPACER)
+    assert engine.tests.common.cell(t, 3, 0).char() == .Some('b')
+    assert engine.tests.common.pos(t) == (4, 0)
+}
+
+test "wide character at last column wraps with spacer" {
+    let t = engine.tests.common.run(5, 2, "abcd中")
+    assert engine.tests.common.cell(t, 4, 0).flags().contains(engine.cell.CellFlags.WRAP_SPACER)
+    assert t.viewport_row(0).wrapped()
+    assert t.text() == "abcd\n中"
+    assert engine.tests.common.pos(t) == (2, 1)
+}
+
+test "overwriting half of a wide character clears the other half" {
+    let t = engine.tests.common.run(6, 1, "中文\x1b[2GX")
+    assert engine.tests.common.grid(t) == [".X文..."]
+    let t = engine.tests.common.run(6, 1, "中文\x1b[1GX")
+    assert t.text() == "X 文"
+}
+
+test "combining marks join the previous cell" {
+    let t = engine.tests.common.run(5, 1, "e\u{301}x")
+    assert t.text() == "e\u{301}x"
+    assert engine.tests.common.cell(t, 0, 0).flags().contains(engine.cell.CellFlags.GRAPHEME)
+    assert t.grapheme(engine.tests.common.cell(t, 0, 0)) == .Some("e\u{301}")
+    assert engine.tests.common.cell(t, 0, 0).content() == 0 // the first cluster gets id 0
+    assert !engine.tests.common.cell(t, 0, 0).is_empty()
+    assert engine.tests.common.pos(t) == (2, 0)
+}
+
+test "combining mark after pending wrap joins last column" {
+    let t = engine.tests.common.run(3, 2, "abc\u{301}d")
+    assert t.text() == "abc\u{301}\nd"
+}
+
+test "stray combining mark after control is dropped" {
+    let t = engine.tests.common.run(5, 1, "a\x1b[C\u{301}b")
+    assert t.text() == "a b"
+}
+
+test "emoji zwj sequence is one wide cluster" {
+    let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}"
+    let t = engine.tests.common.run(8, 1, "${family}x")
+    assert t.grapheme(engine.tests.common.cell(t, 0, 0)) == .Some(family)
+    assert engine.tests.common.cell(t, 0, 0).flags().contains(engine.cell.CellFlags.WIDE)
+    assert engine.tests.common.cell(t, 2, 0).char() == .Some('x')
+    assert engine.tests.common.pos(t) == (3, 0)
+}
+
+test "regional indicators pair into flags" {
+    let t = engine.tests.common.run(10, 1, "\u{1f1e9}\u{1f1f0}\u{1f1f8}\u{1f1ea}\u{1f1eb}")
+    assert t.grapheme(engine.tests.common.cell(t, 0, 0)) == .Some("\u{1f1e9}\u{1f1f0}")
+    assert t.grapheme(engine.tests.common.cell(t, 2, 0)) == .Some("\u{1f1f8}\u{1f1ea}")
+    assert engine.tests.common.cell(t, 4, 0).char() == .Some(0x1f1eb)
+    assert engine.tests.common.pos(t) == (6, 0)
+}
+
+test "variation selectors change width" {
+    let t = engine.tests.common.run(6, 1, "\u{2764}\u{fe0f}x")
+    assert engine.tests.common.cell(t, 0, 0).flags().contains(engine.cell.CellFlags.WIDE)
+    assert engine.tests.common.cell(t, 2, 0).char() == .Some('x')
+    // VS15 keeps the width, as Ink and glibc lay it out (tests/grapheme.rs).
+    let t = engine.tests.common.run(6, 1, "\u{231a}\u{fe0e}x")
+    assert engine.tests.common.cell(t, 0, 0).flags().contains(engine.cell.CellFlags.WIDE)
+    assert engine.tests.common.cell(t, 2, 0).char() == .Some('x')
+    let t = engine.tests.common.run(6, 1, "a\u{fe0f}x")
+    assert engine.tests.common.cell(t, 0, 0).char() == .Some('a') // VS16 on a non-emoji is ignored
+    assert engine.tests.common.pos(t) == (2, 0)
+    let t = engine.tests.common.run(6, 1, "1\u{fe0f}\u{20e3}")
+    assert t.grapheme(engine.tests.common.cell(t, 0, 0)) == .Some("1\u{fe0f}\u{20e3}")
+    assert engine.tests.common.pos(t) == (2, 0)
+}
+
+test "skin tone modifier joins and widens" {
+    let t = engine.tests.common.run(6, 1, "\u{261d}\u{1f3fd}x")
+    assert t.grapheme(engine.tests.common.cell(t, 0, 0)) == .Some("\u{261d}\u{1f3fd}")
+    assert engine.tests.common.cell(t, 0, 0).flags().contains(engine.cell.CellFlags.WIDE)
+    assert engine.tests.common.pos(t) == (3, 0)
+}
+
+test "clusters sharing a prefix keep their own text" {
+    // 16, 24 and 44 bytes long: the cluster cache keys texts of up to 32 bytes by value.
+    let short = "e${"\u{20dd}".repeat(3)}${"\u{301}".repeat(3)}"
+    let longer = "$short${"\u{302}".repeat(4)}"
+    let longest = "$longer${"\u{303}".repeat(10)}"
+    let clusters: Vec<str> = [longer, short, longest]
+    let all = std.text.join(clusters, "").repeat(2)
+    let t = engine.tests.common.run(10, 1, "${all}x")
+    for x in 0..6u64 {
+        let cell = engine.tests.common.cell(t, x.to_u16(), 0)
+        assert t.grapheme(cell) == .Some(clusters[x % 3])
+    }
+    assert engine.tests.common.cell(t, 6, 0).char() == .Some('x')
+}
+
+test "hangul jamo compose into one cell" {
+    let t = engine.tests.common.run(6, 1, "\u{1100}\u{1161}\u{11a8}x")
+    assert t.grapheme(engine.tests.common.cell(t, 0, 0)) == .Some("\u{1100}\u{1161}\u{11a8}")
+    assert engine.tests.common.cell(t, 2, 0).char() == .Some('x')
+}
+
+test "malformed utf8 prints replacement" {
+    let t = engine.tests.common.term(6, 1)
+    t.feed(b"a\xffb\xe4\xb8")
+    t.feed(b"\xadc")
+    assert t.text() == "a\u{fffd}b中c"
+}
+
+test "insert mode shifts text right" {
+    let t = engine.tests.common.run(8, 1, "abcdef\x1b[3G\x1b[4hXY\x1b[4lZ")
+    assert t.text() == "abXYZdef"
+}
+
+test "dec special graphics" {
+    let t = engine.tests.common.run(10, 1, "\x1b(0lqqk\x1b(Bq")
+    assert t.text() == "┌──┐q"
+    let t = engine.tests.common.run(10, 1, "\x1b)0a\x0eq\x0fq")
+    assert t.text() == "a─q"
+}
+
+test "repeat previous character" {
+    let t = engine.tests.common.run(10, 1, "ab\x1b[3b")
+    assert t.text() == "abbbb"
+}
+
+test "bell is an event" {
+    let t = engine.tests.common.term(5, 1)
+    t.feed(b"\x07")
+    assert t.drain_events() == [engine.terminal.Event.Bell]
+}
+
+test "split feeds match whole feed" {
+    let input = "a\u{301}中\x1b[1;31mx\x1b[0m\u{1f468}\u{200d}\u{1f469}\r\n\x1b]0;t\x07\x1b[2;3Hz\u{1f1e9}\u{1f1f0}"
+    let bytes: Vec<u8> = []
+    bytes.push_str(input)
+    let whole = engine.tests.common.run(10, 4, input)
+    for at in 0..bytes.len() + 1 {
+        let t = engine.tests.common.term(10, 4)
+        t.feed(bytes.view_of()[..at])
+        t.feed(bytes.view_of()[at..])
+        assert (at, engine.tests.common.grid(t)) == (at, engine.tests.common.grid(whole))
+        assert (at, engine.tests.common.pos(t)) == (at, engine.tests.common.pos(whole))
+    }
 }

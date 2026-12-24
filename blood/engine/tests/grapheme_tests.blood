@@ -1,0 +1,108 @@
+/// Grapheme clusters as the terminal places them. The widths are the ones
+/// TUIs lay out by: each case below is how far Claude Code (Ink) moved its
+/// caret past the text, which glibc's wcswidth and string-width agree with
+/// except where noted. The UAX #29 rules themselves are checked against
+/// GraphemeBreakTest.txt in the width module.
+namespace engine.tests.grapheme
+
+/// Row 0 as one string per cell (a wide cluster's spacer is empty, trailing
+/// empty cells dropped) and the cursor column. Whole and byte-at-a-time feeds,
+/// which take the batched and the per-character printers, must agree.
+priv fn cells(cols: u16, input: str) -> (Vec<str>, u16) {
+    let whole = engine.tests.common.run(cols, 1, input)
+    let bytewise = engine.tests.common.term(cols, 1)
+    for i in 0..input.len() { bytewise.feed([input.byte(i)]) }
+    assert engine.tests.common.grid(whole) == engine.tests.common.grid(bytewise)
+    assert engine.tests.common.pos(whole) == engine.tests.common.pos(bytewise)
+    let row: Vec<str> = []
+    for x in 0..cols {
+        let c = engine.tests.common.cell(whole, x, 0)
+        let text = ""
+        if whole.grapheme(c) is .Some(cluster) { text.push(cluster) } else if c.char() is .Some(ch) { text.push_scalar(ch) }
+        row.push(move text)
+    }
+    while !row.is_empty() && row[row.len() - 1].is_empty() { row.truncate(row.len() - 1) }
+    (row, engine.tests.common.pos(whole).0)
+}
+
+priv fn layout(cells: [str], cursor: u16) -> (Vec<str>, u16) { ([s.clone() for s in cells], cursor) }
+
+test "widths match what tuis lay out" {
+    let cases: Vec<(str, u16)> = [
+        ("\u{2764}\u{fe0f}", 2),
+        ("\u{2764}", 1),
+        ("\u{231a}\u{fe0e}", 2), // VS15 does not narrow (kitty narrows; Ink, glibc do not)
+        ("#\u{fe0f}", 1),        // a keycap base widens with its keycap only
+        ("#\u{fe0f}\u{20e3}", 2),
+        ("1\u{20e3}", 2),
+        ("\u{1f1e9}", 2),
+        ("\u{1f1e9}\u{1f1f0}", 2),
+        ("\u{1f1e9}\u{1f1f0}\u{1f1f8}", 4),
+        ("\u{1f44b}\u{1f3fd}", 2),
+        ("a\u{1f3fd}", 3), // a stray modifier is a swatch of its own
+        ("\u{2764}\u{1f3fd}", 3),
+        ("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", 2),
+        (
+            "\u{1f469}\u{200d}\u{2764}\u{fe0f}\u{200d}\u{1f48b}\u{200d}\u{1f468}",
+            2,
+        ),
+        ("a\u{200d}\u{1f469}", 3),
+        (
+            "\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}",
+            2,
+        ),
+        ("\u{e19}\u{e49}\u{e33}", 2), // Thai SARA AM takes a cell
+        ("\u{915}\u{94d}\u{937}", 2), // Indic conjunct: each consonant a cell
+        ("\u{915}\u{93f}", 2),
+        ("\u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940}", 5),
+        ("\u{1100}\u{1100}", 4),
+        ("\u{1100}\u{1161}\u{11a8}", 2),
+        ("x\u{600}\u{661}", 2), // the number sign has no width (glibc: 3)
+        ("\u{ad}", 0),          // soft hyphen (glibc: 1)
+        ("e\u{301}", 1),
+        ("a\u{200b}b", 2),
+        (
+            "\u{23fa} \u{273b} \u{23bf} \u{2714} \u{25cf} \u{25b6} \u{2605}",
+            13,
+        ),
+        ("\u{25b6}\u{fe0f}", 2),
+    ]
+    for case in cases { assert (case.0.clone(), cells(20, case.0).1) == case }
+}
+
+test "visible code points take cells of their own" {
+    let ksha = ["\u{915}\u{94d}", "\u{937}", "x"]
+    assert cells(8, "\u{915}\u{94d}\u{937}x") == layout(ksha, 3)
+    let nam = ["\u{e19}\u{e49}", "\u{e33}", "x"]
+    assert cells(8, "\u{e19}\u{e49}\u{e33}x") == layout(nam, 3)
+    let hangul = ["\u{1100}", "", "\u{ac00}"]
+    assert cells(8, "\u{1100}\u{ac00}") == layout(hangul, 4)
+    let jamo = "\u{1100}\u{1161}\u{11a8}"
+    assert cells(8, "${jamo}x") == layout([jamo, "", "x"], 3)
+    let swatch = ["a", "\u{1f3fd}"]
+    assert cells(8, "a\u{1f3fd}") == layout(swatch, 3)
+}
+
+test "zero width code points join the cell before" {
+    assert cells(8, "a\u{200b}b") == layout(["a\u{200b}", "b"], 2)
+    assert cells(8, "x\u{600}1") == layout(["x\u{600}", "1"], 2)
+    // With no cell before them they are dropped.
+    assert cells(8, "\u{600}\u{301}1") == layout(["1"], 1)
+}
+
+test "emoji sequences join one wide cell" {
+    let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}"
+    assert cells(8, "${family}x") == layout([family, "", "x"], 3)
+    let keycap = "1\u{fe0f}\u{20e3}"
+    assert cells(8, keycap) == layout([keycap], 2)
+    let bare = "#\u{fe0f}"
+    assert cells(8, "${bare}x") == layout([bare, "x"], 2)
+    let watch = "\u{231a}\u{fe0e}"
+    assert cells(8, watch) == layout([watch], 2)
+}
+
+test "dropped variation selector still ends a hangul sequence" {
+    // VS16 on a base without variations is dropped from the text.
+    let apart = ["\u{1100}", "", "\u{ac00}"]
+    assert cells(8, "\u{1100}\u{fe0f}\u{ac00}") == layout(apart, 4)
+}

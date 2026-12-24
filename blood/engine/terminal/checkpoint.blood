@@ -1,0 +1,184 @@
+/// Stable field order for terminal checkpoints. Transient output and caches are rebuilt.
+namespace engine.terminal
+
+/// Skips the caches, `output`, `events` and `damage`, as Rust does, and `unread`: read the image
+/// files a feed named ([`Terminal.read_image_files`]) before taking a checkpoint.
+impl engine.snapshot.Wire for Terminal {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.parser, mut w)
+        engine.snapshot.Wire.write(x.grid, mut w)
+        engine.snapshot.Wire.write(x.inactive, mut w)
+        engine.snapshot.Wire.write(x.history_lines, mut w)
+        engine.snapshot.Wire.write(x.history_bytes, mut w)
+        engine.snapshot.Wire.write(x.parked, mut w)
+        engine.snapshot.Wire.write(x.alt_active, mut w)
+        engine.snapshot.Wire.write(x.cursor, mut w)
+        for item in x.saved { engine.snapshot.Wire.write(item, mut w) }
+        engine.snapshot.Wire.write(x.modes, mut w)
+        engine.snapshot.Wire.write(x.margins, mut w)
+        engine.snapshot.Wire.write(x.tabs, mut w)
+        engine.snapshot.Wire.write(x.charsets, mut w)
+        engine.snapshot.Wire.write(x.styles, mut w)
+        engine.snapshot.Wire.write(x.graphemes, mut w)
+        engine.snapshot.Wire.write(x.links, mut w)
+        engine.snapshot.Wire.write(x.palette, mut w)
+        engine.snapshot.Wire.write(x.default_palette, mut w)
+        engine.snapshot.Wire.write(x.cursor_shape, mut w)
+        engine.snapshot.Wire.write(x.cursor_blink, mut w)
+        engine.snapshot.Wire.write(x.default_cursor_shape, mut w)
+        engine.snapshot.Wire.write(x.default_cursor_blink, mut w)
+        engine.snapshot.Wire.write(x.title, mut w)
+        engine.snapshot.Wire.write(x.title_stack, mut w)
+        engine.snapshot.Wire.write(x.icon, mut w)
+        engine.snapshot.Wire.write(x.window, mut w)
+        engine.snapshot.Wire.write(x.badge, mut w)
+        engine.snapshot.Wire.write(x.tab_color, mut w)
+        engine.snapshot.Wire.write(x.contexts, mut w)
+        engine.snapshot.Wire.write(x.pointer_mode, mut w)
+        engine.snapshot.Wire.write(x.bell_volume, mut w)
+        engine.snapshot.Wire.write(x.margin_bell_volume, mut w)
+        engine.snapshot.Wire.write(x.assigned_colors, mut w)
+        engine.snapshot.Wire.write(x.saved_modes, mut w)
+        engine.snapshot.Wire.write(x.sgr_stack, mut w)
+        engine.snapshot.Wire.write(x.regis, mut w)
+        engine.snapshot.Wire.write(x.regis_reports, mut w)
+        engine.snapshot.Wire.write(x.regis_image, mut w)
+        engine.snapshot.Wire.write(x.sync, mut w)
+        engine.snapshot.Wire.write(x.utf8, mut w)
+        engine.snapshot.Wire.write(x.udk, mut w)
+        engine.snapshot.Wire.write(x.kitty_clipboard, mut w)
+        engine.snapshot.Wire.write(x.highlight, mut w)
+        engine.snapshot.Wire.write(x.locator, mut w)
+        engine.snapshot.Wire.write(x.font, mut w)
+        engine.snapshot.Wire.write(x.user_vars, mut w)
+        engine.snapshot.Wire.write(x.session_status, mut w)
+        engine.snapshot.Wire.write(x.security, mut w)
+        engine.snapshot.Wire.write(x.cell_pixels, mut w)
+        for item in x.kitty { engine.snapshot.Wire.write(item, mut w) }
+        engine.snapshot.Wire.write(x.status, mut w)
+        engine.snapshot.Wire.write(x.progress, mut w)
+        engine.snapshot.Wire.write(x.notifications, mut w)
+        engine.snapshot.Wire.write(x.color_stack, mut w)
+        engine.snapshot.Wire.write(x.color_scheme, mut w)
+        for item in x.pointer_shapes { engine.snapshot.Wire.write(item, mut w) }
+        engine.snapshot.Wire.write(x.prompt, mut w)
+        engine.snapshot.Wire.write(x.display_offset, mut w)
+        engine.snapshot.Wire.write(x.double_rows, mut w)
+        engine.snapshot.Wire.write(x.cluster, mut w)
+        engine.snapshot.Wire.write(x.dcs, mut w)
+        engine.snapshot.Wire.write(x.graphics, mut w)
+        engine.snapshot.Wire.write(x.cluster_text, mut w)
+        engine.snapshot.Wire.write(x.selection, mut w)
+        engine.snapshot.Wire.write(x.clipboard, mut w)
+        engine.snapshot.Wire.write(x.clipboard_pending, mut w)
+        engine.snapshot.Wire.write(x.cwd, mut w)
+        engine.snapshot.Wire.write(x.bidi, mut w)
+        engine.snapshot.Wire.write(x.content_generation, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        let parser: engine.parser.Parser = engine.snapshot.Wire.read(mut r)?
+        let grid: engine.grid.Grid = engine.snapshot.Wire.read(mut r)?
+        let inactive: engine.grid.Grid = engine.snapshot.Wire.read(mut r)?
+        let history_lines: u64 = engine.snapshot.Wire.read(mut r)?
+        let history_bytes: u64 = engine.snapshot.Wire.read(mut r)?
+        let parked: Parked = engine.snapshot.Wire.read(mut r)?
+        let alt_active: bool = engine.snapshot.Wire.read(mut r)?
+        let cursor: Cursor = engine.snapshot.Wire.read(mut r)?
+        let saved: [SavedCursor; 2] = [engine.snapshot.Wire.read(mut r)?, engine.snapshot.Wire.read(mut r)?]
+        let modes: Modes = engine.snapshot.Wire.read(mut r)?
+        let margins: Margins = engine.snapshot.Wire.read(mut r)?
+        let tabs: TabStops = engine.snapshot.Wire.read(mut r)?
+        let charsets: Charsets = engine.snapshot.Wire.read(mut r)?
+        let styles: engine.intern.Interner<StyleKey> = engine.snapshot.Wire.read(mut r)?
+        let graphemes: engine.intern.Interner<str> = engine.snapshot.Wire.read(mut r)?
+        let links: Links = engine.snapshot.Wire.read(mut r)?
+        let palette: Palette = engine.snapshot.Wire.read(mut r)?
+        let default_palette: Palette = engine.snapshot.Wire.read(mut r)?
+        let cursor_shape: CursorShape = engine.snapshot.Wire.read(mut r)?
+        let cursor_blink: bool = engine.snapshot.Wire.read(mut r)?
+        let default_cursor_shape: CursorShape = engine.snapshot.Wire.read(mut r)?
+        let default_cursor_blink: bool = engine.snapshot.Wire.read(mut r)?
+        let title: str = engine.snapshot.Wire.read(mut r)?
+        let title_stack: Vec<(Option<str>, Option<str>)> = engine.snapshot.Wire.read(mut r)?
+        let icon: str = engine.snapshot.Wire.read(mut r)?
+        let window: WindowState = engine.snapshot.Wire.read(mut r)?
+        let badge: str = engine.snapshot.Wire.read(mut r)?
+        let tab_color: Option<Rgb> = engine.snapshot.Wire.read(mut r)?
+        let contexts: Vec<Context> = engine.snapshot.Wire.read(mut r)?
+        let pointer_mode: PointerMode = engine.snapshot.Wire.read(mut r)?
+        let bell_volume: u8 = engine.snapshot.Wire.read(mut r)?
+        let margin_bell_volume: u8 = engine.snapshot.Wire.read(mut r)?
+        let assigned_colors: (u8, u8) = engine.snapshot.Wire.read(mut r)?
+        let saved_modes: Vec<(u16, bool)> = engine.snapshot.Wire.read(mut r)?
+        let sgr_stack: Vec<Saved> = engine.snapshot.Wire.read(mut r)?
+        let regis: Option<engine.regis.Regis> = engine.snapshot.Wire.read(mut r)?
+        let regis_reports: bool = engine.snapshot.Wire.read(mut r)?
+        let regis_image: Option<engine.image.ImageId> = engine.snapshot.Wire.read(mut r)?
+        let sync: SyncUpdate = engine.snapshot.Wire.read(mut r)?
+        let utf8: bool = engine.snapshot.Wire.read(mut r)?
+        let udk: Udk = engine.snapshot.Wire.read(mut r)?
+        let kitty_clipboard: KittyClipboard = engine.snapshot.Wire.read(mut r)?
+        let highlight: Option<Highlight> = engine.snapshot.Wire.read(mut r)?
+        let locator: Locator = engine.snapshot.Wire.read(mut r)?
+        let font: Option<(str, f32)> = engine.snapshot.Wire.read(mut r)?
+        let user_vars: UserVars = engine.snapshot.Wire.read(mut r)?
+        let session_status: SessionStatus = engine.snapshot.Wire.read(mut r)?
+        let security: SecurityPolicy = engine.snapshot.Wire.read(mut r)?
+        let cell_pixels: (u16, u16) = engine.snapshot.Wire.read(mut r)?
+        let kitty: [KittyFlags; 2] = [engine.snapshot.Wire.read(mut r)?, engine.snapshot.Wire.read(mut r)?]
+        let status: ProgramStatus = engine.snapshot.Wire.read(mut r)?
+        let progress: Progress = engine.snapshot.Wire.read(mut r)?
+        let notifications: PendingNotifications = engine.snapshot.Wire.read(mut r)?
+        let color_stack: ColorStack = engine.snapshot.Wire.read(mut r)?
+        let color_scheme: Option<ColorScheme> = engine.snapshot.Wire.read(mut r)?
+        let pointer_shapes: [Vec<PointerShape>; 2] = [engine.snapshot.Wire.read(mut r)?, engine.snapshot.Wire.read(mut r)?]
+        let prompt: Prompt = engine.snapshot.Wire.read(mut r)?
+        let display_offset: u64 = engine.snapshot.Wire.read(mut r)?
+        let double_rows: bool = engine.snapshot.Wire.read(mut r)?
+        let cluster: Cluster = engine.snapshot.Wire.read(mut r)?
+        let dcs: Dcs = engine.snapshot.Wire.read(mut r)?
+        let graphics: engine.image.Graphics = engine.snapshot.Wire.read(mut r)?
+        let cluster_text: ClusterText = engine.snapshot.Wire.read(mut r)?
+        let selection: engine.selection.SelectionState = engine.snapshot.Wire.read(mut r)?
+        let clipboard: ClipboardPolicy = engine.snapshot.Wire.read(mut r)?
+        let clipboard_pending: Option<u8> = engine.snapshot.Wire.read(mut r)?
+        let cwd: Option<str> = engine.snapshot.Wire.read(mut r)?
+        let bidi: BidiState = engine.snapshot.Wire.read(mut r)?
+        let content_generation: u64 = engine.snapshot.Wire.read(mut r)?
+        Terminal {
+            parser, grid, inactive, history_lines, history_bytes, parked, alt_active, cursor, saved, modes,
+            margins, tabs, charsets, styles, graphemes, links, palette, default_palette, cursor_shape,
+            cursor_blink, default_cursor_shape, default_cursor_blink, title, title_stack, icon, window, badge,
+            tab_color, contexts, pointer_mode, bell_volume, margin_bell_volume, assigned_colors, saved_modes,
+            sgr_stack, regis, regis_reports, regis_image, sync, utf8, udk, kitty_clipboard, highlight, locator,
+            font, user_vars, session_status, security, cell_pixels, kitty, status, progress, notifications,
+            color_stack, color_scheme, pointer_shapes, prompt, display_offset, double_rows, cluster, dcs,
+            graphics, cluster_text, selection, clipboard, clipboard_pending, cwd, bidi, content_generation,
+            damage: Damage.new(0, 0),
+            sip: r.sip,
+        }
+    }
+}
+
+/// Fits the damage to the restored size, and tells whether the parts agree with each other.
+pub fn Terminal.valid_checkpoint(mut t: Terminal) -> bool {
+    let cols = t.cols()
+    let rows = t.rows()
+    t.damage.resize(cols, rows)
+    let size = Terminal.bounded_size(cols, rows)
+    if size.0 != cols || size.1 != rows { return false }
+    let same_size = t.inactive.cols() == cols && t.inactive.rows() == rows
+    let absent = !t.alt_active && t.inactive.cols() == 0 && t.inactive.rows() == 0
+    let max_history = if t.alt_active { t.inactive.max_history() } else { t.grid.max_history() }
+    (same_size || absent)
+        && max_history == history_limit(cols, t.history_lines, t.history_bytes)
+        && t.cursor.x < cols
+        && t.cursor.y < rows
+        && t.margins.top <= t.margins.bottom
+        && t.margins.bottom < rows
+        && t.margins.left <= t.margins.right
+        && t.margins.right < cols
+        && t.display_offset <= t.grid.history_len()
+        && t.styles.id_bound() > 0
+        && (!t.cluster.active() || t.cluster.x < cols && t.cluster.y < rows)
+}
