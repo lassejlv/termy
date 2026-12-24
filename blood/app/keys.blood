@@ -387,6 +387,12 @@ priv fn named(key: ui.KeyIn, mods: Mods, input: Input) -> Option<Key> {
 pub fn on_key(mut s: app.app.Term, ev: KeyEvent, mut tx: app.tx.Tx) -> bool needs { app.tx.Sys } {
     let hinted = follow_modifier(mut s, ev)
     let at = ev.input.physical
+    // A menu the window draws takes every key until it closes.
+    if s.extras.menu is .Some(_) {
+        s.taken.add(at, ev.key)
+        app.menus.on_key(mut s, ev, mut tx)
+        return true
+    }
     // Escape puts a dragged tab back.
     if ev.key is .Escape && s.cancel_tab_drag() { s.taken.add(at, ev.key); return true }
     // Its native dialog takes the answer; the terminal gets no keys meanwhile.

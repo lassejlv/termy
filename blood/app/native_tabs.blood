@@ -6,6 +6,10 @@ namespace app.native_tabs
 /// Whether windows ask the host for native tabs: on macOS.
 pub const NATIVE: bool = std.os.macos()
 
+/// A native tab's window to open for `launch`: a tab after this window's, or with `apart` in a
+/// group of its own with the turn's others.
+pub struct Opening { launch: server.desktop.Launch, apart: bool = false, focus: bool = true }
+
 /// What a window asks of its tab group, in place of `WindowHandle`'s calls: `app.app.run`
 /// carries it out after the turn.
 @derive(Copy, Eq, Show)
@@ -51,8 +55,17 @@ pub fn Term.open_native_tab(mut s: Term, move launch: server.desktop.Launch, mut
     if !s.native { return .Some(move launch) }
     let launch = move launch
     launch.pin = .Some(.After(s.tab().id))
-    tx.open.push(move launch)
+    tx.tabs.push(app.native_tabs.Opening { launch: move launch })
     .None
+}
+
+/// Opens the windows the host asks for, one per tab, leaving the keyboard where it is: this
+/// session's tabs join this window's group, another session's tabs (a session switch) a new
+/// group of their own.
+pub fn Term.open_windows(s: Term, session: u32, windows: [(u32, u32)], mut tx: app.tx.Tx) {
+    for (owner, tab) in windows {
+        tx.tabs.push(app.native_tabs.Opening { launch: server.desktop.Launch { pin: .Some(.Tab(tab)) }, apart: owner != session, focus: false })
+    }
 }
 
 /// Puts the group's tab bar in this window's titlebar row, its selected tab tinted like the

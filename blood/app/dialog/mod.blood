@@ -103,6 +103,16 @@ pub enum Then {
 /// A question waiting for its answer (headless: tests answer it).
 pub struct Asked { message: str, detail: str, buttons: Vec<str>, then: Then }
 
+/// `dialog` as the host's `NSAlert` takes it.
+pub fn alert_spec(dialog: MessageDialog) -> ui.AlertSpec {
+    ui.AlertSpec {
+        kind: match dialog.kind { .Info => 0u8, .Warning => 1u8, .Error => 2u8 }
+        title: dialog.title.clone(), message: dialog.message.clone(), detail: dialog.detail.clone() ?? ""
+        buttons: [(b.label.clone(), match b.role { .Normal => 0u8, .Default => 1u8, .Cancel => 2u8, .Destructive => 3u8 }) for b in dialog.effective_buttons()]
+        default_button: dialog.default_button_index()
+    }
+}
+
 /// What the thread that shows a dialog owns.
 struct Asking { dialog: MessageDialog, unsupported: Option<u64>, then: Then, handle: app.handle.Handle }
 
@@ -151,6 +161,16 @@ pub fn Term.ask(mut s: Term, move dialog: app.dialog.MessageDialog, unsupported:
             buttons: [b.label.clone() for b in dialog.effective_buttons()]
             then: move then
         })
+        return
+    }
+    if std.os.macos() {
+        handle.close()
+        if move s.window.take() is .Some(window) {
+            let window = move window
+            window.sheets.push(app.dialog.alert_spec(dialog))
+            s.window = .Some(move window)
+        }
+        s.extras.sheets.push_back(move then)
         return
     }
     let asking = app.dialog.Asking { dialog: move dialog, unsupported, then: move then, handle: move handle }

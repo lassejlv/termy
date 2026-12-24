@@ -117,6 +117,7 @@ pub fn Term.poll_server(mut s: Term, mut tx: app.tx.Tx) -> bool needs { app.tx.S
             }
         }
     }
+    if target is .Some(id) && !s.closed { s.resume_tab(id, mut tx) }
     changed
 }
 
@@ -125,6 +126,7 @@ pub fn Term.poll_server(mut s: Term, mut tx: app.tx.Tx) -> bool needs { app.tx.S
 priv fn Term.install(mut s: Term, move view: server.desktop.View, mut tx: app.tx.Tx) needs { app.tx.Sys } {
     let server.desktop.View { session, active, tabs, panes, confirm_close, raise, focus, native, windows, tab_controls, .. } = move view
     s.native = native
+    s.open_windows(session, windows, mut tx)
     if raise { s.raise_window(focus, mut tx) }
     let here = s.here()
     let pending = s.tabs[s.active].panes[here].backend.take_pending()

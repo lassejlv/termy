@@ -1,0 +1,90 @@
+/// The right-click menu: it opens where the application doesn't take the click, its items run
+/// their actions, and the window draws it.
+namespace app.tests
+
+priv fn right_click(mut rt: Runtime, at: (u16, u16)) needs { app.tx.Sys } {
+    let (x, y) = rt.cell(at.0, at.1)
+    rt.button(1u32, x, y)
+}
+
+priv fn item_ids(rt: Runtime) -> Vec<str> {
+    let out: Vec<str> = []
+    if rt.state.term.extras.menu is .Some(m) { for e in m.menu.entries { if e is .Item(item) { out.push(item.id.clone()) } } }
+    out
+}
+
+/// Picks item `id` of the open menu, as a click on it does.
+priv fn choose(mut rt: Runtime, id: str) needs { app.tx.Sys } {
+    let at: Option<u64> = .None
+    if rt.state.term.extras.menu is .Some(m) { for i in 0..m.menu.entries.len() { if m.menu.entries[i] is .Item(item) && item.id == id { at = .Some(i) } } }
+    assert at is .Some(_)
+    rt.update { mut s, mut tx => app.app.on(mut s, .Menus { press: app.menus.Press { at } }, mut tx) }
+    rt.frame(FRAME)
+}
+
+test "a right click opens the menu and its items run their actions" {
+    provide { app.tx.Sys } {
+        let rt = runtime("hello")
+        right_click(mut rt, (1, 0))
+        let ids = item_ids(rt)
+        for id in ["copy", "paste", "select_all", "split_right", "split_down", "clear_screen", "search", "close_pane"] { assert ids.contains(id) }
+        // No link under the click.
+        assert !ids.contains("open_link")
+        choose(mut rt, "split_right")
+        assert rt.state.term.tab().panes.len() == 2 && rt.state.term.extras.menu is .None
+    }
+}
+
+test "a right click over a url offers to open and copy it" {
+    provide { app.tx.Sys } {
+        let rt = runtime("see https://example.com/docs now")
+        right_click(mut rt, (8, 0))
+        assert item_ids(rt)[..2] == ["open_link", "copy_link"]
+        choose(mut rt, "copy_link")
+        assert rt.clipboard == .Some("https://example.com/docs")
+        right_click(mut rt, (8, 0))
+        choose(mut rt, "open_link")
+        assert rt.take_urls() == ["https://example.com/docs"]
+    }
+}
+
+test "an application reporting the mouse gets the right click" {
+    provide { app.tx.Sys } {
+        let rt = runtime("\u{1b}[?1000h\u{1b}[?1006h")
+        right_click(mut rt, (2, 1))
+        assert rt.state.term.extras.menu is .None
+        assert rt.typed() == "\u{1b}[<2;3;2M\u{1b}[<2;3;2m"
+    }
+}
+
+test "the window draws the menu and the keyboard picks" {
+    provide { app.tx.Sys } {
+        let rt = runtime("hello")
+        right_click(mut rt, (1, 0))
+        assert rt.find("menu-layer") is .Some(_)
+        rt.press(.Down, NONE)
+        rt.press(.Down, NONE)
+        rt.press(.Enter, NONE)
+        assert rt.state.term.extras.menu is .None && rt.find("menu-layer") is .None
+        // The keys stayed with the menu: Select All, past the disabled Copy.
+        assert rt.typed() == "" && rt.state.term.selection() is .Some(_)
+    }
+}
+
+test "a click picks the item under it and one elsewhere closes the menu" {
+    provide { app.tx.Sys } {
+        let rt = runtime("hello")
+        right_click(mut rt, (1, 0))
+        let .Some(r) = rt.find("menu-layer/menu/menu-select_all") else { assert false; return }
+        rt.pointer_down(r.x + 20.0, r.y + 10.0)
+        rt.pointer_up(r.x + 20.0, r.y + 10.0)
+        assert rt.state.term.extras.menu is .None && rt.state.term.selection() is .Some(_)
+        right_click(mut rt, (1, 0))
+        let (x, y) = rt.cell(70, 20)
+        rt.pointer_down(x, y)
+        rt.pointer_up(x, y)
+        assert rt.state.term.extras.menu is .None
+        // The click went no further: the selection stays.
+        assert rt.state.term.selection() is .Some(_)
+    }
+}

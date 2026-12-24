@@ -1,0 +1,150 @@
+/// A pop-up menu drawn in the window as a raised panel at the click, with its items and their
+/// chords, picked by a click or the keyboard (↑ ↓ ↩, Escape or a click elsewhere closes it).
+/// Rune hands Linux windows every menu this way; here macOS draws its menus so too.
+namespace app.menus
+
+/// Height of an item, a separator, the panel's padding and its least width, in points.
+const ROW: f32 = 26.0
+const SEPARATOR: f32 = 9.0
+const PAD: f32 = 5.0
+const MIN_WIDTH: f32 = 200.0
+/// Room between a title and its chord, and a row's side padding.
+const GAP: f32 = 28.0
+const INSET: f32 = 10.0
+
+/// The menu showing, where it was asked for, and the item the keyboard is on.
+pub struct Fallback {
+    menu: PopupMenu
+    /// The click, in window points.
+    point: (f32, f32)
+    at: Option<u64> = .None
+    /// The pane the click was in, and the link under it.
+    pane: u32
+    link: Option<Link> = .None
+}
+
+/// A click on the drawn menu: item `at`, or outside it.
+@derive(Copy, Eq, Show)
+pub struct Press { at: Option<u64> }
+
+/// Closes the menu, running item `at` of it when one was picked.
+priv fn resolve(mut s: app.app.Term, at: Option<u64>, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let .Some(shown) = move s.extras.menu.take() else { return }
+    let Fallback { menu, pane, link, .. } = move shown
+    let .Some(at) = at else { return }
+    if menu.entries[at] is .Item(item) && s.find_pane(pane) is .Some(_) {
+        s.on_pane(pane, { mut s => pick(mut s, item.id, link, mut tx) })
+    }
+}
+
+/// A click on the menu, or beside it.
+pub fn on(mut s: app.app.Term, press: Press, mut tx: app.tx.Tx) needs { app.tx.Sys } { resolve(mut s, press.at, mut tx) }
+
+/// A key while the menu shows: arrows move through the enabled items, Enter picks, Escape
+/// closes it; nothing reaches the terminal meanwhile.
+pub fn on_key(mut s: app.app.Term, ev: app.keys.KeyEvent, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let .Some(menu) = move s.extras.menu.take() else { return }
+    let menu = move menu
+    let at = menu.at
+    match ev.key {
+        .Down => menu.at = step(menu.menu, at, true),
+        .Up => menu.at = step(menu.menu, at, false),
+        _ => {}
+    }
+    s.extras.menu = .Some(move menu)
+    if ev.key is .Escape { resolve(mut s, .None, mut tx) }
+    if ev.key is .Enter && at is .Some(_) { resolve(mut s, at, mut tx) }
+}
+
+/// The next item for the keyboard from `at`, over the enabled ones, wrapping around.
+priv fn step(menu: PopupMenu, at: Option<u64>, forward: bool) -> Option<u64> {
+    let enabled = [i for i in 0..menu.entries.len() if menu.entries[i] is .Item(item) && item.enabled]
+    if enabled.is_empty() { return .None }
+    let last = enabled.len() - 1
+    let .Some(at) = at else { return .Some(if forward { enabled[0] } else { enabled[last] }) }
+    if forward {
+        for i in enabled { if i > at { return .Some(i) } }
+        return .Some(enabled[0])
+    }
+    for k in 0..enabled.len() { if enabled[last - k] < at { return .Some(enabled[last - k]) } }
+    .Some(enabled[last])
+}
+
+priv fn keycaps(item: PopupItem) -> Option<str> {
+    if item.shortcut is .Some(k) { .Some(std.text.join(k.menu_keycaps(), "+")) } else { .None }
+}
+
+/// The menu at the click, kept inside the window, over a layer that closes it on a click
+/// outside.
+pub fn fallback_view(s: app.app.Term, menu: Fallback, blur: app.backdrop.Blur, mut v: ui.View<app.app.Msg>) {
+    let fg = app.colors.color(s.theme().foreground)
+    let quiet = app.view.quiet(s)
+    let style = app.el.sized(s.metrics.ui, 13.0, ROW, 400.0)
+    let hint_style = app.metrics.TextStyle { size: 12.0, ..style }
+    let width = MIN_WIDTH
+    let height = 2.0 * PAD
+    for entry in menu.menu.entries {
+        match entry {
+            .Item(item) => {
+                let keys = if keycaps(item) is .Some(k) { GAP + app.el.advance(mut v, k, hint_style) } else { 0.0 }
+                width = std.num.max(width, app.el.advance(mut v, item.title, style) + keys + 2.0 * (INSET + PAD))
+                height += ROW
+            }
+            .Separator => height += SEPARATOR,
+        }
+    }
+    let (right, bottom) = (s.area[0] + s.area[2], s.area_top + s.area[3])
+    let x = std.num.max(std.num.min(menu.point.0, right - width - 4.0), 4.0)
+    let y = if menu.point.1 + height + 4.0 > bottom { std.num.max(menu.point.1 - height, 4.0) } else { menu.point.1 }
+    // Over the panes, which are overlays too, and it takes the pointer wherever it is.
+    let layer = v.style(ui.Style { overlay: true, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } })
+    v.stack("menu-layer", ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+        let look = v.style(app.overlay.raised(s, blur, 8.0, app.overlay.LIFT))
+        v.col("menu", ui.Box { w: ui.Sizing.fixed(width), h: ui.Sizing.fixed(height), pad: ui.Insets.all(PAD), style: look }) { mut v =>
+            v.describe(0u8, "Menu")
+            for i in 0..menu.menu.entries.len() {
+                match menu.menu.entries[i] {
+                    .Separator => {
+                        v.col_at("line", i, ui.Box { h: ui.Sizing.fixed(SEPARATOR), justify: .Center }) { mut v =>
+                            app.el.fill(mut v, "rule", .Fill, ui.Sizing.fixed(1.0), 0.0, app.view.alpha(fg, 0.08))
+                        }
+                    }
+                    .Item(item) => row(mut v, item, i, menu.at == .Some(i), style, hint_style, fg, quiet),
+                }
+            }
+        }
+        v.on_input() { move e => if e.kind is .Down { .. } { .Take } else { .Pass } }
+    }
+    v.on_input() { move e => if e.kind is .Down { .. } { .Send(app.app.Msg.Menus { press: Press { at: .None } }) } else { .Pass } }
+}
+
+priv fn row(mut v: ui.View<app.app.Msg>, item: PopupItem, i: u64, on: bool, style: app.metrics.TextStyle, hint_style: app.metrics.TextStyle, fg: ui.Color, quiet: f32) {
+    let ink = app.view.alpha(fg, if item.enabled { 1.0 } else { 0.5 })
+    let hover: Option<ui.Color> = if item.enabled { .Some(app.view.alpha(fg, 0.06)) } else { .None }
+    let look = v.style(ui.Style { bg: .Some(app.view.alpha(fg, if on { 0.06 } else { 0.0 })), hover_bg: hover, radius: 5.0 })
+    v.row("menu-${item.id}", ui.Box { h: ui.Sizing.fixed(ROW), align: .Center, pad: ui.Insets.xy(INSET, 0.0), style: look }) { mut v =>
+        v.describe(0u8, item.title)
+        app.el.text_in(mut v, "title", item.title, style, ink, .Fill)
+        if keycaps(item) is .Some(keys) {
+            app.el.text(mut v, "keys", keys, hint_style, if item.enabled { app.view.alpha(fg, quiet) } else { ink })
+        }
+    }
+    let enabled = item.enabled
+    v.on_input() { move e => match e.kind {
+        .Down { .. } => .Take
+        .Up { button: .Left } if enabled && inside(e) => .Send(app.app.Msg.Menus { press: Press { at: .Some(i) } })
+        _ => .Pass
+    } }
+}
+
+/// Whether a release is still over the item it went down on.
+priv fn inside(e: ui.InputEvent) -> bool { e.x >= 0.0 && e.y >= 0.0 && e.x < e.rect.w && e.y < e.rect.h }
+
+test "the keyboard steps over disabled items and separators" {
+    let item = PopupItem { id: "a", title: "A" }
+    let menu = PopupMenu { entries: [.Item(PopupItem { id: "copy", title: "Copy", enabled: false }), .Item(item.clone()), .Separator, .Item(item.clone())] }
+    assert step(menu, .None, true) == .Some(1) && step(menu, .None, false) == .Some(3)
+    assert step(menu, .Some(1), true) == .Some(3) && step(menu, .Some(3), true) == .Some(1)
+    assert step(menu, .Some(1), false) == .Some(3)
+    assert step(PopupMenu {}, .None, true) == .None
+}

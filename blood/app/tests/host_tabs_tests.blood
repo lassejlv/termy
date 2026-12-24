@@ -1,0 +1,108 @@
+/// Tabs the host keeps: the tab bar's showing, and the input that waits for a tab to be confirmed.
+namespace app.tests
+
+const TABS: str = "rows/band/tab-row/tabs"
+
+priv fn configured(toml: str) -> engine.config.Config {
+    let read = try engine.config.Config.from_toml_str(toml)
+    match read {
+        .Ok((config, warnings)) => { assert warnings.is_empty(); config }
+        .Err(_) => { assert false; engine.config.Config.default() }
+    }
+}
+
+/// Whether the tab bar shows tab `i`, and its new-tab button.
+priv fn bar(rt: Runtime, i: u64) -> (bool, bool) { (rt.find("$TABS/slot-$i/tab-$i") is .Some(_), rt.find("$TABS/new-slot/new-tab") is .Some(_)) }
+
+test "the tab bar and new tab button follow the tab count and visibility setting" {
+    provide { app.tx.Sys } {
+        let cases = [("", false, true), ("[window]\ntab_bar = \"auto\"", false, true), ("[window]\ntab_bar = \"always\"", true, true), ("[window]\ntab_bar = \"never\"", false, false)]
+        for (toml, single, multiple) in cases {
+            let rt = runtime_with("", { mut s => s.config = configured(toml) })
+            assert bar(rt, 0) == (single, single)
+            rt.press(.Command('t'), SHORTCUT)
+            assert rt.state.term.tabs.len() == 2 && bar(rt, 1) == (multiple, multiple)
+            rt.press(.Command('w'), SHORTCUT)
+            assert rt.state.term.tabs.len() == 1 && bar(rt, 0) == (single, single)
+        }
+    }
+}
+
+test "tab switches delay keys and encode paste with the destination modes" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        let original = rt.state.term.tab().focus
+        rt.update { mut s, mut tx => s.new_tab(mut tx) }
+        let destination = rt.state.term.tab().focus
+        rt.feed("\u{1b}[?2004h")
+        rt.update { mut s, mut tx => s.select_tab(0, mut tx); s.tab_input.waiting = true }
+        rt.press(text("x"), NONE)
+        rt.update { mut s, mut tx => app.app.on(mut s, .Paste { text: "one\ntwo" }, mut tx) }
+        rt.frame(FRAME)
+        assert rt.typed() == ""
+        rt.update { mut s, mut tx => s.select_tab(1, mut tx); s.resume_tab(destination, mut tx) }
+        rt.frame(FRAME)
+        assert rt.typed() == "x\u{1b}[200~one\rtwo\u{1b}[201~"
+
+        rt.state.term.tab_input.waiting = true
+        rt.update { mut s, mut tx => app.app.on(mut s, .Paste { text: "wrong tab" }, mut tx) }
+        rt.press(.Command('w'), SHORTCUT)
+        rt.update { mut s, mut tx => s.resume_tab(original, mut tx) }
+        rt.frame(FRAME)
+        assert rt.state.term.tabs.len() == 2 && rt.typed() == ""
+    }
+}
+
+test "a close typed during an open applies to the new tab" {
+    provide { app.tx.Sys } {
+        let rt = runtime("keep me")
+        let original = rt.state.term.tab().focus
+        rt.state.term.tab_input.waiting = true
+        rt.press(.Command('w'), SHORTCUT)
+        assert rt.take_asked() is .None
+        rt.update { mut s, mut tx => s.new_tab(mut tx) }
+        let created = rt.state.term.tab().focus
+        rt.update { mut s, mut tx => s.resume_tab(created, mut tx) }
+        rt.frame(FRAME)
+        assert rt.state.term.tabs.len() == 1 && rt.state.term.tab().focus == original
+        assert (rt.with_terminal({ mut t => t.text() }) ?? "").contains("keep me")
+    }
+}
+
+test "a paste shortcut keeps its place before the next tab switch" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        rt.clipboard = .Some("for the second tab")
+        rt.update { mut s, mut tx => s.new_tab(mut tx) }
+        let second = rt.state.term.tab().focus
+        rt.update { mut s, mut tx => s.select_tab(0, mut tx); s.tab_input.waiting = true }
+        rt.press(.Command('v'), SHORTCUT)
+        rt.press(.Tab, CTRL)
+        rt.update { mut s, mut tx => s.select_tab(1, mut tx); s.resume_tab(second, mut tx) }
+        rt.frame(FRAME)
+        rt.frame(FRAME)
+        assert rt.state.term.active == 0 && rt.typed() == ""
+        rt.update { mut s, mut tx => s.select_tab(1, mut tx) }
+        assert rt.typed() == "for the second tab"
+    }
+}
+
+test "the command chords survive a delayed tab switch" {
+    provide { app.tx.Sys } {
+        let toml = "[keybindings]\n\"cmd+t\" = \"new_tab\"\n\"cmd+1\" = \"select_tab_1\"\n\"cmd+w\" = \"close_pane\""
+        let rt = runtime_with("first", { mut s => s.config = configured(toml) })
+        let cmd = app.keys.Mods { logo: true }
+        let first = rt.state.term.tab().focus
+        rt.press(.Command('t'), cmd)
+        assert rt.state.term.tabs.len() == 2
+        let second = rt.state.term.tab().focus
+        rt.state.term.tab_input.waiting = true
+        rt.press(.Command('1'), cmd)
+        assert rt.state.term.tab().focus == second
+        rt.update { mut s, mut tx => s.resume_tab(second, mut tx) }
+        rt.frame(FRAME)
+        assert rt.state.term.tab().focus == first
+        rt.press(.Command('w'), cmd)
+        assert rt.state.term.tab().focus == second && rt.typed() == ""
+    }
+}

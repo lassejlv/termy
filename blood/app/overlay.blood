@@ -29,6 +29,7 @@ pub fn view(s: app.app.Term, top: f32, blur: app.backdrop.Blur, mut v: ui.View<a
     if s.extras.meter is .Some(meter) { app.debug.view(s, meter, top, mut v) }
     if s.extras.update is .Some(notice) { update_notice(s, notice, blur, mut v) }
     if s.extras.picker is .Some(picker) { app.themes.view(s, picker, top, blur, mut v) }
+    if s.extras.menu is .Some(menu) { app.menus.fallback_view(s, menu, blur, mut v) }
 }
 
 namespace app.pane

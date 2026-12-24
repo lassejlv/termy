@@ -117,6 +117,11 @@ priv fn drag(mut s: app.app.Term, id: u32, d: Drag, held: app.keys.Mods, mut tx:
     let d = Drag { pane: .Some(id), ..d }
     s.drag = if d.phase is .Up { .None } else { .Some(d) }
     let again = s.on_pane(id, { mut s => on_drag(mut s, d, mut tx) })
+    if d.phase is .Up && d.button is .Right && !d.cancelled && s.find_pane(id) is .Some((t, p)) {
+        let r = s.tabs[t].panes[p].rect
+        let point = (r[0] + d.x, s.area_top + r[1] + d.y)
+        s.on_pane(id, { mut s => app.menus.open_context(mut s, point, mut tx) })
+    }
     if again && s.drag is .Some(d) {
         s.drag = .Some(Drag { again: .Some(tx.clock + AUTOSCROLL_EVERY), ..d })
         tx.wake_after(AUTOSCROLL_EVERY)

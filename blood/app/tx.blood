@@ -68,6 +68,8 @@ pub struct Tx {
     pub reads: Vec<app.clipboard.Read> = []
     /// Windows to open, each on what its launch asks for.
     pub open: Vec<server.desktop.Launch> = []
+    /// Native tabs' windows to open (macOS).
+    pub tabs: Vec<app.native_tabs.Opening> = []
     /// The displays there are: width and height in device pixels, and the scale.
     pub displays: Vec<(f32, f32, f32)> = []
     /// Links to open, in order.

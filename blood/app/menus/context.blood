@@ -1,0 +1,112 @@
+/// A pane's right-click menu: Copy, Paste and Select All, splitting and closing the pane,
+/// Clear and Find, and Open Link and Copy Link over a link, each with its chord. A right-click
+/// the application asked for (mouse reporting) goes to it instead; Shift+right-click opens the
+/// menu anyway (`mouse`).
+namespace app.menus
+
+pub const OPEN_LINK: str = "open_link"
+pub const COPY_LINK: str = "copy_link"
+
+/// The link a right-click landed on.
+@derive(Eq, Show)
+pub enum Link {
+    /// An OSC 8 hyperlink's URI.
+    Hyperlink(str),
+    /// A URL in the text, or a path the pointer found on disk.
+    Detected(app.links.Target),
+}
+
+pub fn Link.text(l: Link) -> str {
+    match l {
+        .Hyperlink(uri) => uri.clone(),
+        .Detected(.Url(url)) => url.clone(),
+        .Detected(.Path { path, .. }) => path.clone(),
+    }
+}
+
+priv fn item(keys: engine.config.Keybindings, title: str, action: engine.config.Action) -> PopupEntry {
+    .Item(PopupItem { id: action.name(), title: title.clone(), shortcut: shortcut(keys, action) })
+}
+
+/// The menu over a selection (`selected`) or a `link`.
+pub fn context_menu(keys: engine.config.Keybindings, selected: bool, link: bool) -> PopupMenu {
+    let entries: Vec<PopupEntry> = []
+    if link {
+        entries.push(.Item(PopupItem { id: OPEN_LINK, title: "Open Link" }))
+        entries.push(.Item(PopupItem { id: COPY_LINK, title: "Copy Link" }))
+        entries.push(.Separator)
+    }
+    entries.push(.Item(PopupItem { id: "copy", title: "Copy", enabled: selected, shortcut: shortcut(keys, .Copy) }))
+    entries.push(item(keys, "Paste", .Paste))
+    entries.push(item(keys, "Select All", .SelectAll))
+    entries.push(.Separator)
+    entries.push(item(keys, "Split Right", .SplitRight))
+    entries.push(item(keys, "Split Down", .SplitDown))
+    entries.push(.Separator)
+    entries.push(item(keys, "Clear", .ClearScreen))
+    entries.push(item(keys, "Find…", .Search))
+    entries.push(.Separator)
+    entries.push(item(keys, "Close Pane", .ClosePane))
+    PopupMenu { entries }
+}
+
+/// The right-click of the pane taking the input ended at `point` in the window: opens the menu
+/// for the cell it went down on, unless the application took the click.
+pub fn open_context(mut s: app.app.Term, point: (f32, f32), mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let at = s.here()
+    let .Some(cell) = s.tabs[s.active].panes[at].pointer.menu.take() else { return }
+    let link = s.link_under(cell)
+    let selected = s.selection() is .Some(sel) && sel.range() is .Some(_)
+    let menu = context_menu(s.config.keybindings, selected, link is .Some(_))
+    s.extras.menu = .Some(Fallback { menu: move menu, point, pane: s.tabs[s.active].panes[at].id, link: move link })
+}
+
+/// Runs the item picked from the menu.
+pub fn pick(mut s: app.app.Term, picked: str, link: Option<Link>, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    if link is .Some(link) {
+        if picked == COPY_LINK { tx.copy_text(link.text()); return }
+        if picked == OPEN_LINK {
+            match link {
+                .Hyperlink(uri) => app.mouse.open(uri, mut tx),
+                .Detected(target) => s.open_target(target, mut tx),
+            }
+            return
+        }
+    }
+    if engine.config.Action.from_name(picked) is .Some(action) {
+        s.touch(tx)
+        s.run(action, mut tx)
+    }
+}
+
+namespace app.app
+
+/// The link at viewport cell `cell`: an OSC 8 hyperlink, a URL in the text, or the path
+/// the pointer found there on disk with the open modifier held.
+priv fn Term.link_under(mut s: Term, cell: (u16, u16)) -> Option<app.menus.Link> needs { app.tx.Sys } {
+    if s.link_at(cell) is .Some(link) { return .Some(.Hyperlink(link.uri.clone())) }
+    let urls = engine.detect.DetectOptions { urls: s.config.links.detect_urls, paths: false }
+    if s.detect(cell.0, cell.1, urls) is .Some(d) && d.kind == .Url { return .Some(.Detected(.Url(d.target.clone()))) }
+    let .Some(at) = s.point(cell.0, cell.1) else { return .None }
+    let .Some(found) = s.pane().links.link else { return .None }
+    if found.start <= at && at <= found.end { .Some(.Detected(found.target.clone())) } else { .None }
+}
+
+namespace app.menus
+
+priv fn ids(menu: PopupMenu) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in menu.entries { if e is .Item(item) { out.push(item.id.clone()) } else { out.push("-") } }
+    out
+}
+
+test "link items show over a link and copy needs a selection" {
+    let keys: engine.config.Keybindings = std.Default.default()
+    let plain = context_menu(keys, false, false)
+    assert ids(plain) == ["copy", "paste", "select_all", "-", "split_right", "split_down", "-", "clear_screen", "search", "-", "close_pane"]
+    assert plain.find("copy") is .Some(copy) && !copy.enabled
+    assert plain.find("paste") is .Some(paste) && paste.shortcut is .Some(_)
+    let linked = context_menu(keys, true, true)
+    assert ids(linked)[..4] == [OPEN_LINK, COPY_LINK, "-", "copy"]
+    assert linked.find("copy") is .Some(copy) && copy.enabled
+}

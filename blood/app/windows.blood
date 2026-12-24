@@ -7,6 +7,9 @@ struct Open {
     id: u32
     term: Term
     tx: app.tx.Tx
+    /// A native tab's window, and the one whose tab it goes after (macOS).
+    tab: bool = false
+    join: Option<u32> = .None
     /// The host window was seen, and has its fonts and its handle.
     ready: bool = false
     /// When `Tx.wake_after` comes due, on the host's clock.
@@ -141,6 +144,11 @@ priv fn App.begin(mut a: App, i: u64, mut r: ui.app.Runner<u32, Msg>) needs { ap
     a.windows[i].term.backdrop.reduced_transparency = ui.reduced_transparency()
     a.windows[i].term.apply_backdrop()
     a.windows[i].term.native_titlebar()
+    if id == 1 { app.menus.refresh_bar(a.system, a.windows[i].term.config.keybindings) }
+    if a.windows[i].join is .Some(beside) {
+        let host = r.window_handle(beside)
+        let _ = r.with_window(id) { mut sh => let _ = sh.join_tabs(host) }
+    }
     a.windows[i].term.remeasure(a.windows[i].term.scale)
     a.windows[i].term.fit()
     a.windows[i].term.setup()
@@ -176,7 +184,20 @@ priv fn App.settle(mut a: App, i: u64, mut r: ui.app.Runner<u32, Msg>) -> bool n
         let _ = r.with_window(id) { mut sh => sh.fontset_rev += 1 }
         r.invalidate(id)
     }
-    let app.tx.Tx { quit, close, open, .. } = move tx
+    let app.tx.Tx { quit, close, open, tabs, .. } = move tx
+    let apart: Option<u32> = .None
+    for asked in move tabs {
+        let app.native_tabs.Opening { launch, apart: away, focus } = move asked
+        let term = Term.new(a.windows[i].term.config.clone(), a.windows[i].term.metrics)
+        term.launch = .Some(move launch)
+        term.focused = focus
+        let opened = a.next
+        a.open(move term)
+        let last = a.windows.len() - 1
+        a.windows[last].tab = true
+        a.windows[last].join = if away { apart } else { .Some(id) }
+        if away && apart is .None { apart = .Some(opened) }
+    }
     for launch in move open {
         let term = Term.new(a.windows[i].term.config.clone(), a.windows[i].term.metrics)
         term.launch = .Some(move launch)
@@ -198,15 +219,19 @@ priv fn App.ask_window(mut a: App, i: u64, mut r: ui.app.Runner<u32, Msg>) needs
     let ink = a.windows[i].term.theme().foreground
     let granted: Option<bool> = .None
     let drawn = false
+    let unshown: u32 = 0
     let _ = r.with_window(id) { mut sh =>
         if asked.flash is .Some(on) { let _ = sh.request_attention(on) }
         if asked.band is .Some(clicks) { let _ = if clicks > 1 { sh.titlebar_double_click() } else { sh.start_drag() } }
         if asked.group is .Some(ask) { let _ = app.native_tabs.ask(sh, ask) }
         if asked.taskbar is .Some(shown) { let _ = sh.set_taskbar(app.status.host_taskbar(shown)) }
+        for alert in asked.sheets { if !sh.alert_sheet(alert) { unshown += 1 } }
         if asked.titlebar is .Some(tint) { let _ = sh.tabs_in_titlebar(.Some(tint)) }
         if asked.backdrop is .Some(want) { granted = .Some(app.backdrop.ask(mut sh, want)) }
         drawn = a.windows[i].term.icons.sync(ink.r.to_u32() << 16 | ink.g.to_u32() << 8 | ink.b.to_u32(), a.windows[i].tx.scale, mut sh)
     }
+    // An alert that could not show is one dismissed.
+    for _i in 0..unshown { a.tell(i, .Note { note: .Alert { button: .None } }, mut r) }
     if granted is .Some(blurs) { a.windows[i].term.backdrop.granted = if blurs { .Blur } else { .None } }
     if drawn || granted is .Some(_) { r.invalidate(id) }
 }
@@ -244,8 +269,8 @@ priv fn read_clipboard(sh: ui.Window, read: app.clipboard.Read) -> Option<str> n
 priv fn App.place_next(a: App) needs { app.tx.Sys } {
     for w in a.windows {
         if w.ready { continue }
-        let placement = app.platform.placement.claim(a.system, app.tx.window_key(w.id))
-        let _ = ui.next_window(ui.OpenOptions { placement, transparent: app.backdrop.transparent(w.term.config.window, app.platform.OS) })
+        let placement: Option<ui.WindowPlacement> = if w.tab { .None } else { app.platform.placement.claim(a.system, app.tx.window_key(w.id)) }
+        let _ = ui.next_window(ui.OpenOptions { placement, inactive: w.tab && !w.term.focused, transparent: app.backdrop.transparent(w.term.config.window, app.platform.OS) })
         return
     }
 }

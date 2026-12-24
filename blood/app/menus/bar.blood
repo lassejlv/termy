@@ -1,0 +1,95 @@
+/// The macOS menu bar: Termy, Shell, Edit and View hold the actions with their chords, beside
+/// the host's standard Edit and Window items and the items AppKit adds: Show Tab Bar and Show All
+/// Tabs, and Enter Full Screen in View (AppKit puts it there on its own, after any item of the
+/// app's, so View has no full screen item of Termy's: `toggle_fullscreen` stays a chord). Termy's
+/// own Copy, Paste, Select All and Quit stand in for the standard ones, so a rebound chord shows
+/// there too. Each item lets the window's keys see its chord first (`MenuItem.keys_first`), so a
+/// chord still runs once, through `[keybindings]`, and a pick runs the action.
+///
+/// Only macOS gets one.
+namespace app.menus
+
+const RESTART: str = "restart_to_update"
+const INSTALL_CLI: str = "install_cli"
+
+/// Puts Termy's items in the menu bar, with the chords of `keys`: when the first window opens, and
+/// after the config changed them or an update's state did.
+pub fn refresh_bar(system: app.platform.System, keys: engine.config.Keybindings) needs { app.tx.Sys } {
+    if std.os.macos() && !ui.set_menu(items(keys, app.updates.phase(system))) { std.sys.Stdio.eprintln("termy: menu bar: not set") }
+}
+
+priv fn bar_item(keys: engine.config.Keybindings, title: str, action: engine.config.Action, menu: str) -> ui.MenuItem {
+    let m = ui.MenuItem { id: action.name(), title: title.clone(), menu: menu.clone(), keys_first: true }
+    if shortcut(keys, action) is .Some(s) {
+        m.key = s.key_equivalent()
+        m.mods = ui.Mods {
+            cmd: s.mods.contains(engine.config.ChordMods.SUPER), shift: s.mods.contains(engine.config.ChordMods.SHIFT)
+            opt: s.mods.contains(engine.config.ChordMods.ALT), ctrl: s.mods.contains(engine.config.ChordMods.CTRL)
+        }
+    }
+    m
+}
+
+/// The update's item: Check for Updates…, greyed out while one downloads, then Restart to
+/// Update once it is in place.
+priv fn update_item(keys: engine.config.Keybindings, phase: app.updates.Phase) -> ui.MenuItem {
+    match phase {
+        .Idle => bar_item(keys, "Check for Updates…", .CheckForUpdates, ""),
+        .Downloading(_) => ui.MenuItem { enabled: false, ..bar_item(keys, "Downloading Update…", .CheckForUpdates, "") },
+        .Ready(_, _) => ui.MenuItem { id: RESTART, title: "Restart to Update" },
+    }
+}
+
+/// Termy's items in the menu bar, with the chords of `keys`.
+pub fn items(keys: engine.config.Keybindings, phase: app.updates.Phase) -> Vec<ui.MenuItem> {
+    [
+        ui.MenuItem { id: "app_info", title: "About Termy", about: true },
+        update_item(keys, phase),
+        ui.MenuItem { separator: true },
+        bar_item(keys, "Settings…", .OpenConfig, ""),
+        ui.MenuItem { id: INSTALL_CLI, title: "Install Termy CLI…" },
+        ui.MenuItem { replaces: "terminate:", ..bar_item(keys, "Quit Termy", .Quit, "") },
+        bar_item(keys, "New Tab", .NewTab, "Shell"),
+        bar_item(keys, "New Window", .NewWindow, "Shell"),
+        ui.MenuItem { menu: "Shell", separator: true },
+        bar_item(keys, "Split Right", .SplitRight, "Shell"),
+        bar_item(keys, "Split Down", .SplitDown, "Shell"),
+        ui.MenuItem { menu: "Shell", separator: true },
+        bar_item(keys, "Close Pane", .ClosePane, "Shell"),
+        bar_item(keys, "Close Tab", .CloseTab, "Shell"),
+        ui.MenuItem { replaces: "copy:", ..bar_item(keys, "Copy", .Copy, "Edit") },
+        ui.MenuItem { replaces: "paste:", ..bar_item(keys, "Paste", .Paste, "Edit") },
+        ui.MenuItem { replaces: "selectAll:", ..bar_item(keys, "Select All", .SelectAll, "Edit") },
+        ui.MenuItem { menu: "Edit", after: "select_all", separator: true },
+        ui.MenuItem { after: "select_all", ..bar_item(keys, "Find…", .Search, "Edit") },
+        bar_item(keys, "Increase Font Size", .FontSizeUp, "View"),
+        bar_item(keys, "Decrease Font Size", .FontSizeDown, "View"),
+        bar_item(keys, "Reset Font Size", .FontSizeReset, "View"),
+        ui.MenuItem { menu: "View", separator: true },
+        bar_item(keys, "Switch Theme…", .SwitchTheme, "View"),
+    ]
+}
+
+namespace app.app
+
+/// Item `id` of the menu bar was picked.
+pub fn Term.menu_picked(mut s: Term, id: str, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    if id == app.menus.RESTART { s.restart_to_update(mut tx); return }
+    if id == app.menus.INSTALL_CLI { app.platform.cli.install(mut s); return }
+    let .Some(action) = engine.config.Action.from_name(id) else { return }
+    // With no window open, a new one reattaches the newest detached session.
+    if action == .NewWindow { s.new_window_from_menu(mut tx) } else { s.menu_action(action, mut tx) }
+}
+
+namespace app.menus
+
+test "every item of the menu bar runs something and shows its chord" {
+    let keys: engine.config.Keybindings = std.Default.default()
+    let all = items(keys, .Idle)
+    for m in all {
+        if m.separator || m.id == INSTALL_CLI { continue }
+        assert engine.config.Action.from_name(m.id) is .Some(_)
+    }
+    assert all[0].about && all[1].title == "Check for Updates…"
+    for m in all { if m.id == "copy" { assert m.replaces == "copy:" && m.key == "c" && m.keys_first } }
+}

@@ -26,6 +26,10 @@ pub struct Extras {
     update: Option<app.updates.Notice> = .None
     /// A `termy://` link's tab or window, waiting for the person to agree to its command.
     link: Option<app.platform.launch.Pending> = .None
+    /// A pop-up menu drawn in the window.
+    menu: Option<app.menus.Fallback> = .None
+    /// What the alert sheets up answer, the one in front first (macOS).
+    sheets: std.VecDeque<app.dialog.Then> = std.VecDeque.new<app.dialog.Then>()
     /// A question waiting headless for its answer.
     asking: Option<app.dialog.Asked> = .None
     /// The debug overlay's figures, while it shows.

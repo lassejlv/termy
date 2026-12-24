@@ -51,6 +51,24 @@ priv fn keycap(key: str, mac: bool) -> str {
     std.text.ascii_upper_str(key)
 }
 
+/// AppKit's characters for the keys it names itself.
+const APPKIT: [(str, u32); 15] = [
+    ("escape", 0x1b), ("enter", 0x0d), ("tab", 9), ("backspace", 8), ("space", 32),
+    ("up", 0xf700), ("down", 0xf701), ("left", 0xf702), ("right", 0xf703), ("insert", 0xf727),
+    ("delete", 0xf728), ("home", 0xf729), ("end", 0xf72b), ("pageup", 0xf72c), ("pagedown", 0xf72d),
+]
+
+/// `NSMenuItem.keyEquivalent`: a lowercase letter, a digit or symbol, or AppKit's character for
+/// a named key. Shift stays a modifier beside the unshifted character.
+pub fn Shortcut.key_equivalent(s: Shortcut) -> str {
+    for i in 0..APPKIT.len() { if APPKIT[i].0 == s.key { return std.text.from_scalar(APPKIT[i].1) } }
+    if s.key.len() > 1 && s.key.byte(0) == 'f' {
+        let n: Option<u64> = try std.num.parse_u64(s.key[1..])
+        if n is .Some(n) && n >= 1 && n <= 24 { return std.text.from_scalar(0xf704 + n.to_u32() - 1) }
+    }
+    std.text.ascii_lower_str(keycap(s.key, true))
+}
+
 /// The shortcut a menu shows beside `action`: the first of its chords that names a US key.
 pub fn shortcut(keys: engine.config.Keybindings, action: engine.config.Action) -> Option<Shortcut> {
     for chord in keys.chords(action) {
@@ -119,6 +137,26 @@ pub fn PopupMenu.find(m: PopupMenu, id: str) -> Option<PopupItem> {
         if entry is .Item(item) && item.id == id { return .Some(item.clone()) }
     }
     .None
+}
+
+namespace app.app
+
+/// A menu item was picked: its action, on the find or name field when one has the keyboard
+/// and the action edits text there. A closed window's menu bar runs only the app's own
+/// actions.
+pub fn Term.menu_action(mut s: Term, action: engine.config.Action, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let app_wide = action is .Quit | .AppInfo | .CheckForUpdates | .OpenConfig
+    if s.closed && !app_wide { return }
+    if app.keys.edit_focused_field(mut s, action, mut tx) { return }
+    s.touch(tx)
+    s.run(action, mut tx)
+}
+
+namespace app.menus
+
+test "key equivalents are appkit's characters" {
+    let equivalent = [("a", "a"), ("equal", "="), ("bracketright", "]"), ("enter", "\r"), ("up", "\u{f700}"), ("f5", "\u{f708}"), ("f", "f")]
+    for (key, want) in equivalent { assert Shortcut { mods: engine.config.ChordMods.SUPER, key: key.clone() }.key_equivalent() == want }
 }
 
 priv fn named(keys: engine.config.Keybindings, action: engine.config.Action) -> Option<str> {

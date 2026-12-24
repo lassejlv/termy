@@ -82,6 +82,45 @@ pub fn Term.tab_input(mut s: Term, move input: app.tab_input.Input, mut tx: app.
     s.tab_input.waiting = sent
 }
 
+/// The host answered with the tab whose focused pane is `target`: what waited goes there, in
+/// order, until a tab request in it waits again.
+pub fn Term.resume_tab(mut s: Term, target: u32, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    if target != s.tab().focus {
+        if !s.tab_input.queue.is_empty() && s.confirm is .None && s.notice is .None {
+            s.app_notice("Tab change not confirmed. Input was not sent.", true, tx)
+        }
+        s.tab_input = app.tab_input.TabInput {}
+        return
+    }
+    s.tab_input.waiting = false
+    while !s.tab_input.waiting {
+        if s.confirm is .Some(_) { s.tab_input = app.tab_input.TabInput {}; return }
+        let .Some(input) = s.tab_input.queue.pop_front() else { s.tab_input.bytes = 0; return }
+        s.resume_input(move input, mut tx)
+    }
+}
+
+priv fn Term.resume_input(mut s: Term, move input: app.tab_input.Input, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let renaming = s.tab().rename is .Some(_)
+    match move input {
+        .Tab(action) => s.tab_input(.Tab(move action), mut tx),
+        .Open(launch) => s.tab_input(.Open(move launch), mut tx),
+        .Action(action) => s.run(action, mut tx),
+        .Paste(text) => if renaming { let _ = s.paste_name(text) } else { on_paste(mut s, text, mut tx) },
+        .Commit(text) => {
+            if renaming { let _ = s.paste_name(text) }
+            else if s.pane().search is .Some(_) { s.search_type(text) }
+            else { s.type_with { _, mut out => out.push_bytes(std.bytes.of_str(text)) } }
+        }
+        .Key(ev, action) => {
+            tx.focused = s.focused_field()
+            if renaming { if action != .Release && !s.rename_key(ev, mut tx) { let _ = s.field_key(ev, mut tx) } }
+            else if s.pane().search is .Some(_) { if action != .Release { s.search_key(ev, mut tx) } }
+            else if app.keys.engine_key(ev, ev.input, action) is .Some(key) { s.type_key(key) }
+        }
+    }
+}
+
 namespace app.tab_input
 
 test "the queue counts the text it holds and stops at its limits" {

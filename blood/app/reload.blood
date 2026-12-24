@@ -93,6 +93,7 @@ pub fn Term.apply_config(mut s: Term, move config: engine.config.Config, scale: 
     let backdrop = theme || s.config.window.translucent != old.window.translucent || s.config.window.blur != old.window.blur
         || s.config.window.opacity != old.window.opacity
     app.updates.set_mode(s.system, s.config.general.auto_update)
+    if s.config.keybindings != old.keybindings && s.window is .Some(_) { app.menus.refresh_bar(s.system, s.config.keybindings) }
     let cursor = s.config.cursor != old.cursor
     let cells = s.config.font != old.font || s.config.window.padding != old.window.padding
     let separators = s.config.selection != old.selection

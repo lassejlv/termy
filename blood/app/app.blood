@@ -38,6 +38,8 @@ pub enum Msg {
     /// The pointer on the tab row or the find panel.
     Tabbar { press: app.tabbar.Press }
     Searchbar { press: app.searchbar.Press }
+    /// A press on a menu the window draws.
+    Menus { press: app.menus.Press }
     /// A press on the update notice.
     Overlay { press: app.overlay.Press }
     /// The system could not open the config file at `path`.
@@ -412,6 +414,7 @@ pub fn on(mut s: Term, move msg: Msg, mut tx: app.tx.Tx) needs { app.tx.Sys } {
         .Notified { msg } => app.platform.system_notify.on(mut s, move msg, mut tx),
         .Updates { msg } => app.updates.on(mut s, move msg, mut tx),
         .Tabbar { press } => app.tabbar.on(mut s, press, mut tx),
+        .Menus { press } => app.menus.on(mut s, press, mut tx),
         .Overlay { press } => app.overlay.on(mut s, press, mut tx),
         .Unopened { path } => s.edit_in_vi(path, mut tx),
         .Searchbar { press } => app.searchbar.on(mut s, press),
@@ -480,6 +483,8 @@ priv fn on_note(mut s: Term, move note: ui.Note, mut tx: app.tx.Tx) needs { app.
         .Appearance { dark } => s.set_dark(dark),
         .NewTab => s.new_tab(mut tx),
         .TabShown { shown } => s.native_bar = shown,
+        .Menu { id } => s.menu_picked(id, mut tx),
+        .Alert { button } => if s.extras.sheets.pop_front() is .Some(then) { s.answered(move then, button, mut tx) },
         _ => {}
     }
 }
