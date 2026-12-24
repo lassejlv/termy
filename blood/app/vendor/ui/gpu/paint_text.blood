@@ -23,7 +23,7 @@ pub struct PaintText {
     /// Termy: how much wider the text is drawn, at least 1, as Rune's `scale_xy(stretch_x, 1.0)` on
     /// the group: laid out at its own width from the group's left edge, then pulled apart from
     /// there, so its pixels spread softly to the sides. `at` is where the text ends up; `cell_w`
-    /// and the size are the ones before it. Linux only so far.
+    /// and the size are the ones before it.
     pub stretch_x: f32 = 1.0
 }
 

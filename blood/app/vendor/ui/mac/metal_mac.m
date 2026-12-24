@@ -402,6 +402,9 @@ struct UiMetal {
     id<MTLCommandQueue>        queue;
     UiMetalPipelines           pipelines;
     UiMaterialPipelines        materials;
+    // Termy: how much wider the run being shaped is drawn (PaintText.stretch_x), and the pixel across
+    // that stays in place. shape_runs_to_glyphs sets both before each run, emit_glyph_inst reads them.
+    float                      run_stretch, run_origin_px;
     // Frosted backdrops use a separable blur ping-pong at half-point resolution.
     id<MTLTexture>             blur_tex_a;
     id<MTLTexture>             blur_tex_b;
@@ -2964,6 +2967,11 @@ static bool emit_glyph_inst(
     }
     gi->size[0] = (_Float16)e->w;
     gi->size[1] = (_Float16)e->h;
+    if (m->run_stretch > 1.0f) {
+        // Termy: the pen stood where it would without the stretch. A negative width tells glyph_vs.
+        gi->pos[0] = m->run_origin_px + (gi->pos[0] - m->run_origin_px) * m->run_stretch;
+        gi->size[0] = (_Float16)(-(float)e->w * m->run_stretch);
+    }
     if (e->texture) {
         gi->uv_pos[0] = 0; gi->uv_pos[1] = 0;
         gi->uv_size[0] = 1; gi->uv_size[1] = 1;
@@ -3548,6 +3556,7 @@ static inline bool glyphs_inside_clip(const GlyphInst *gs, uint32_t n, float sc,
     for (uint32_t i = 0; i < n; i++) {
         float gx = gs[i].pos[0], gy = gs[i].pos[1];
         if (!isfinite(gx) || !isfinite(gy)) return false;
+        if (gs[i].size[0] < 0) return false; // Termy: a stretched glyph spreads past its quad.
         float px0 = floorf(gx), py0 = floorf(gy);
         float grow_x = ceilf(gx - px0), grow_y = ceilf(gy - py0);
         double px1 = (double)px0 + (double)(float)gs[i].size[0] + (double)grow_x;
@@ -3693,6 +3702,13 @@ static bool shape_runs_to_glyphs(
             (rclip[0] + rclip[2]) <= (tr->rect[0] + tr->rect[2] + 0.5f);
         float reach_w = self_clipped_scroll ? (tr->rect[2] - shift_x) : tr->rect[2];
         float cx = tr->rect[0] + shift_x, cy = tr->rect[1] + shift_y, cw = reach_w, ch = tr->rect[3];
+        m->run_stretch = banded && isfinite(tr->clip[2]) && isfinite(tr->clip[3]) ? fmaxf(tr->clip[2], 1.0f) : 1.0f;
+        if (m->run_stretch > 1.0f) {
+            // Termy: half a texel of its first and last pixels spreads past its sides.
+            float spill = ceilf(m->run_stretch * 0.5f) / m->scale;
+            cx -= spill;
+            cw += 2.0f * spill;
+        }
         if (has_clip) {
             float x0 = fmaxf(cx, rclip[0]);
             float y0 = fmaxf(cy, rclip[1]);
@@ -3753,6 +3769,16 @@ static bool shape_runs_to_glyphs(
         }
         CTFontRef font = cur_font;
         uint32_t g_start = *out_glyph_count;
+        // Termy: a stretched run is laid out where it lies before the stretch.
+        TextRun narrow;
+        if (m->run_stretch > 1.0f) {
+            m->run_origin_px = roundf(tr->clip[3] * m->scale);
+            shift_px[0] /= m->run_stretch;
+            narrow = *tr;
+            narrow.rect[0] = tr->clip[3] + (tr->rect[0] - tr->clip[3]) / m->run_stretch;
+            narrow.rect[2] = tr->rect[2] / m->run_stretch;
+            tr = &narrow;
+        }
         if (__builtin_expect(m->trace.enabled, 0)) {
             if (want_overlay) m->trace.cur.ov_runs++; else m->trace.cur.base_runs++;
         }

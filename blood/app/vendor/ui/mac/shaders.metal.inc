@@ -174,6 +174,9 @@ struct GlyphVOut {
     float2 frac      [[flat]];
     float2 size      [[flat]];
     float4 ink       [[flat]];
+    // Termy: uv_pos and uv_size, for a stretched glyph. It has a negative size.x, the width it is
+    // drawn at, and there cell counts from the glyph's own left edge, spill included.
+    float4 bitmap    [[flat]];
 };
 
 
@@ -589,7 +592,22 @@ vertex GlyphVOut glyph_vs(
     out.clip_ix = g.clip_ix;
     out.frac = frac;
     out.size = sz;
+    out.bitmap = float4(uv0, uvs);
+    if (sz.x < 0.0f) {
+        // Half a texel spreads past each side, and no texel is wider than the glyph.
+        float spill = 0.5f * -sz.x + 1.0f;
+        out.cell = float2(mix(-spill, -sz.x + spill, o.x), o.y * sz.y);
+        out.pt = (g.pos + out.cell) / max(u.scale, 1e-4f);
+        out.pos = float4(to_ndc_pt(out.pt, u.viewport_pt), 0.0f, 1.0f);
+    }
     return out;
+}
+
+// Termy: one texel of a glyph as it is drawn at its own width, nothing outside its bitmap.
+static inline float4 glyph_texel(texture2d<float> atlas, float4 ink, float opacity, int2 first, int2 size, int2 at) {
+    if (any(at < 0) || any(at >= size)) return float4(0.0f);
+    float4 tex = atlas.read(uint2(first + at));
+    return opacity < 0.0f ? tex * -opacity : ink * tex.r;
 }
 
 fragment float4 glyph_fs(
@@ -616,6 +634,17 @@ fragment float4 glyph_fs(
             float edge = min(pt.y - box.y, box.y + box.w - pt.y);
             coverage_scale *= saturate(edge * (64.0f / float(feather)));
         }
+    }
+    if (in.size.x < 0.0f) {
+        // Termy: Rune draws the row at its own width and stretches the picture with linear filtering.
+        float2 dims = float2(atlas.get_width(), atlas.get_height());
+        int2 first = int2(round(in.bitmap.xy * dims)), size = int2(round(in.bitmap.zw * dims));
+        float x = in.cell.x * float(size.x) / -in.size.x - 0.5f;
+        int2 left = int2(int(floor(x)), int(floor(in.cell.y)));
+        float4 c = mix(glyph_texel(atlas, in.ink, float(in.color.a), first, size, left),
+                       glyph_texel(atlas, in.ink, float(in.color.a), first, size, left + int2(1, 0)), fract(x)) * coverage_scale;
+        if (c.a <= 0.0005f) discard_fragment();
+        return c;
     }
     constexpr sampler s(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
     // Termy: a colour glyph brings a texture of its own, encoded and premultiplied; -color.a is its opacity.
