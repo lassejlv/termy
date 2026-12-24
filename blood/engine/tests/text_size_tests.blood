@@ -1,0 +1,63 @@
+/// kitty's text sizing protocol (OSC 66): the width part.
+namespace engine.tests.text_size
+
+priv fn osc66(mut t: engine.terminal.Terminal, meta: str, text: str) {
+    t.feed("\x1b]66;${meta};${text}\x07")
+}
+
+test "width puts text in that many cells" {
+    let t = engine.tests.common.term(12, 3)
+    osc66(mut t, "w=1", "🐈")
+    assert engine.tests.common.pos(t) == (1, 0) // an emoji in one cell
+    assert !engine.tests.common.cell(t, 0, 0).flags().contains(engine.cell.CellFlags.WIDE)
+    osc66(mut t, "w=2", "a")
+    assert engine.tests.common.pos(t) == (3, 0) // a narrow character in two
+    assert engine.tests.common.cell(t, 1, 0).flags().contains(engine.cell.CellFlags.WIDE)
+    osc66(mut t, "w=2", "👨\u{200d}👩\u{200d}👧")
+    assert engine.tests.common.pos(t) == (5, 0)
+    assert t.grapheme(engine.tests.common.cell(t, 3, 0)) == .Some("👨\u{200d}👩\u{200d}👧")
+    osc66(mut t, "w=4", "abcdef")
+    assert engine.tests.common.pos(t) == (9, 0) // cut to four cells
+    assert engine.tests.common.grid(t)[0] == "🐈a.👨\u{200d}👩\u{200d}👧.abcd..."
+    t.feed(b"\x1b[2;1H")
+    osc66(mut t, "w=3", "ab")
+    assert engine.tests.common.pos(t) == (3, 1) // padded to three
+    osc66(mut t, "", "xyz")
+    assert engine.tests.common.pos(t) == (6, 1) // no width: as printed
+}
+
+test "width accounts for joining and widening" {
+    for text in ["👨‍👩‍👧x", "❤️x", "🇩🇰x", "1️⃣x"] {
+        let t = engine.tests.common.term(10, 2)
+        osc66(mut t, "w=3", text)
+        assert engine.tests.common.pos(t) == (3, 0)
+        assert engine.tests.common.cell(t, 2, 0).char() == .Some('x')
+    }
+    let t = engine.tests.common.term(10, 2)
+    osc66(mut t, "w=3", "ab❤️")
+    assert engine.tests.common.pos(t) == (3, 0)
+    assert engine.tests.common.cell(t, 2, 0).char() == .Some(' ')
+}
+
+test "scale is drawn at the normal size" {
+    let t = engine.tests.common.term(12, 3)
+    osc66(mut t, "s=2", "ab")
+    assert engine.tests.common.pos(t) == (2, 0) // the cursor shows that scale is not supported
+    osc66(mut t, "s=2:w=1:n=1:d=2:v=2:h=1", "c")
+    assert engine.tests.common.pos(t) == (3, 0)
+    osc66(mut t, "w=2:c=1", "猫")
+    assert engine.tests.common.pos(t) == (4, 0) // a part takes its cells
+}
+
+test "bad metadata is ignored" {
+    let t = engine.tests.common.term(12, 3)
+    for meta in ["w=8", "s=0", "n=2:d=1", "v=3", "x=1", "w=1:x=1", "w=x", "w"] {
+        osc66(mut t, meta, "a")
+    }
+    let long = "a".repeat(4097)
+    t.feed("\x1b]66;w=1;${long}\x07")
+    t.feed(b"\x1b]66;w=1\x07")
+    assert engine.tests.common.pos(t) == (0, 0)
+    osc66(mut t, "w=1:q=9", "a")
+    assert engine.tests.common.pos(t) == (1, 0) // unknown keys are skipped
+}

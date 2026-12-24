@@ -1,0 +1,163 @@
+/// Right-to-left text on screen: implicit and explicit modes, paragraph direction, wraps, wide
+/// characters, mirroring and the layout cache.
+namespace engine.tests.bidi
+
+/// Logical columns in visual order for viewport row `y`, `None` in logical order.
+priv fn order(mut t: engine.terminal.Terminal, y: u16) -> Option<Vec<u16>> {
+    let cols = t.cols()
+    let .Some(row) = t.visual_row(y) else { return .None }
+    .Some([row.logical(x) for x: u16 in 0..cols])
+}
+
+/// Viewport row y, which must not be in logical order.
+priv fn shown(mut t: engine.terminal.Terminal, y: u16) -> engine.terminal.VisualRow {
+    let row: Option<engine.terminal.VisualRow> = .None
+    if t.visual_row(y) is .Some(r) { row = .Some(r.to_owned()) }
+    assert row is .Some(_)
+    row ?? engine.terminal.VisualRow {}
+}
+
+test "left to right text stays in logical order" {
+    let t = engine.tests.common.run(10, 2, "plain text\r\n\u{661}\u{662} 12")
+    assert order(mut t, 0) is .None
+    assert order(mut t, 1) is .None // Arabic digits alone don't reorder
+}
+
+test "hebrew in a left to right paragraph" {
+    // a b ␠ א ב ג ␠ d, then erased cells.
+    let t = engine.tests.common.run(10, 1, "ab \u{5d0}\u{5d1}\u{5d2} d")
+    let want: Vec<u16> = [0, 1, 2, 5, 4, 3, 6, 7, 8, 9]
+    assert order(mut t, 0) == .Some(want)
+    let row = shown(mut t, 0)
+    assert !row.is_rtl_paragraph()
+    assert (row.level(0), row.level(3), row.level(6)) == (0, 1, 0)
+    assert row.is_rtl(4) && !row.is_rtl(7)
+    assert (row.visual(3), row.logical(5)) == (5, 3)
+}
+
+test "a right to left paragraph aligns right" {
+    // SCP 2: right to left; "אב 12" fills 5 columns of 8 from the right.
+    let t = engine.tests.common.run(8, 1, "\x1b[2 k\u{5d0}\u{5d1} 12")
+    let row = shown(mut t, 0)
+    assert row.is_rtl_paragraph()
+    // Visually, left to right: erased 7 6 5, then "12" (3 4), space, ב, א.
+    assert order(mut t, 0) == .Some([7, 6, 5, 3, 4, 2, 1, 0])
+    // Plain text in a right-to-left paragraph aligns right too.
+    let t = engine.tests.common.run(6, 1, "\x1b[2 kab")
+    assert order(mut t, 0) == .Some([5, 4, 3, 2, 0, 1])
+    // A paragraph keeps the modes it was written under: SCP 0 mid-line changes the current
+    // mode only, at the paragraph's first position it changes the paragraph.
+    t.feed(b"\x1b[ k")
+    assert order(mut t, 0) == .Some([5, 4, 3, 2, 0, 1])
+    t.feed(b"\r\x1b[0 k")
+    assert order(mut t, 0) is .None
+    // A line feed gives the new paragraph the current modes.
+    let t = engine.tests.common.run(6, 2, "\x1b[2 kab\r\ncd")
+    assert order(mut t, 0) == .Some([5, 4, 3, 2, 0, 1])
+    assert order(mut t, 1) == .Some([5, 4, 3, 2, 0, 1])
+}
+
+test "autodetection follows the first strong character" {
+    let t = engine.tests.common.run(6, 2, "\x1b[?2501h\u{5d0}\u{5d1} ab\r\nab \u{5d0}")
+    // "אב ab" right to left: erased 5, then "ab" (3 4), space, ב, א.
+    assert order(mut t, 0) == .Some([5, 3, 4, 2, 1, 0])
+    assert shown(mut t, 0).is_rtl_paragraph()
+    assert !shown(mut t, 1).is_rtl_paragraph()
+    t.feed(b"\x1b[?2501$p")
+    assert engine.tests.common.reply(mut t) == "\x1b[?2501;1$$y"
+}
+
+test "cached paragraphs follow width and edits on other rows" {
+    let t = engine.tests.common.run(6, 1, "\x1b[2 kab")
+    assert shown(mut t, 0).visual(0) == 4
+    t.resize(10, 1)
+    assert shown(mut t, 0).visual(0) == 8
+
+    let t = engine.tests.common.run(4, 2, "\x1b[?2501habcd12")
+    assert t.visual_row(1) is .None
+    t.feed("\x1b[Hא")
+    assert shown(mut t, 1).is_rtl_paragraph()
+}
+
+test "a soft wrapped paragraph is laid out whole" {
+    // Six Hebrew letters on four columns: rows "אבגד" and "הו". In a left-to-right
+    // paragraph each row shows its own part reversed.
+    let t = engine.tests.common.run(4, 2, "\u{5d0}\u{5d1}\u{5d2}\u{5d3}\u{5d4}\u{5d5}")
+    assert order(mut t, 0) == .Some([3, 2, 1, 0])
+    assert order(mut t, 1) == .Some([1, 0, 2, 3])
+    // The second row alone has nothing to tell its direction: the first row's strong
+    // characters decide (autodetection) for both.
+    let t = engine.tests.common.run(4, 2, "\x1b[?2501h\u{5d0}\u{5d1}\u{5d2}\u{5d3}12")
+    assert shown(mut t, 1).is_rtl_paragraph()
+    assert order(mut t, 1) == .Some([3, 2, 0, 1])
+}
+
+test "wide characters keep their two columns" {
+    // RTL paragraph: 漢 (columns 0-1) then א at 2.
+    let t = engine.tests.common.run(4, 1, "\x1b[2 k\u{6f22}\u{5d0}")
+    assert order(mut t, 0) == .Some([3, 2, 0, 1])
+}
+
+test "brackets mirror at right to left levels" {
+    let t = engine.tests.common.run(8, 1, "\x1b[2 k\u{5d0}(\u{5d1})")
+    let row = shown(mut t, 0)
+    assert row.is_mirrored(1) && row.is_mirrored(3)
+    assert !row.is_mirrored(0)
+    assert engine.bidi.mirror('(') == .Some(')')
+    // Box drawing mirrors only under DECSET 2500.
+    let t = engine.tests.common.run(8, 1, "\x1b[2 k\u{5d0}\u{250c}")
+    assert !shown(mut t, 0).is_mirrored(1)
+    t.feed(b"\r\x1b[?2500h")
+    assert shown(mut t, 0).is_mirrored(1)
+}
+
+test "explicit mode shows rows as written on either screen" {
+    let t = engine.tests.common.run(4, 1, "\x1b[8l\u{5d0}\u{5d1}")
+    assert order(mut t, 0) is .None
+    t.feed(b"\x1b[8$p")
+    assert engine.tests.common.reply(mut t) == "\x1b[8;2$$y"
+    // Explicit right to left: the whole row reversed, a wide character kept whole.
+    t.feed(b"\r\x1b[2 k\x1b[K\x1b[2C\xe6\xbc\xa2")
+    let row = shown(mut t, 0)
+    assert [row.logical(x) for x: u16 in 0..4] == [2, 3, 1, 0]
+    // The alternate screen is reordered like the main one (a BiDi-unaware `less`), unless the
+    // program asks for explicit mode.
+    t.feed("\x1b[0 k\x1b[8h\x1b[?1049h\u{5d0}\u{5d1}")
+    assert order(mut t, 0) == .Some([1, 0, 2, 3])
+    t.feed("\x1b[H\x1b[8l")
+    assert order(mut t, 0) is .None
+}
+
+test "bidi off in the options" {
+    let t = engine.terminal.Terminal.new(engine.terminal.TerminalOptions {
+        sip: engine.intern.fixed_key(),
+        cols: 6,
+        rows: 1,
+        bidi: false,
+    })
+    t.feed("ab \u{5d0}\u{5d1}")
+    assert order(mut t, 0) is .None
+    // RIS keeps the option.
+    t.feed(b"\x1bcab \xd7\x90\xd7\x91")
+    assert order(mut t, 0) is .None
+}
+
+test "the cache follows the content" {
+    let t = engine.tests.common.run(6, 3, "\u{5d0}\u{5d1}\r\nab")
+    assert order(mut t, 0) == .Some([1, 0, 2, 3, 4, 5])
+    t.clear_damage()
+    t.feed("\x1b[1;1H\u{5d2}")
+    // Not reading damage at all still gives the new layout.
+    assert order(mut t, 0) == .Some([1, 0, 2, 3, 4, 5])
+    t.feed(b"\x1b[1;1Hxy")
+    assert order(mut t, 0) is .None
+    t.feed("\x1b[3;1H\u{5d0}\u{5d1}\r\n")
+    // Scrolled up one row: row 1 shows what row 2 showed.
+    assert order(mut t, 1) == .Some([1, 0, 2, 3, 4, 5])
+}
+
+test "combining marks stay with their letter" {
+    // שָׁלוֹם: ש with two marks, ל, ו with a mark, ם: four cells reversed.
+    let t = engine.tests.common.run(6, 1, "\u{5e9}\u{5b8}\u{5c1}\u{5dc}\u{5d5}\u{5b9}\u{5dd}")
+    assert order(mut t, 0) == .Some([3, 2, 1, 0, 4, 5])
+}

@@ -1,0 +1,184 @@
+/// The VT510 and xterm long tail: title modes, reverse wraparound, DECBKM, DECNCSM, bell
+/// volumes, pointer mode, DECAC, DECSNLS, DECRQSS completeness and the remaining reports.
+namespace engine.tests.vt
+
+test "titles in hex" {
+    let t = engine.tests.common.term(20, 3)
+    t.set_security_policy(engine.terminal.SecurityPolicy {
+        allow_title_report: true,
+    })
+    t.feed(b"\x1b[>0;1t\x1b]2;4869\x1b\\")
+    assert t.title() == "Hi"
+    t.feed(b"\x1b[21t")
+    assert engine.tests.common.reply(mut t) == "\x1b]l4869\x1b\\"
+    t.feed(b"\x1b[>0T\x1b]2;4869\x1b\\\x1b[21t")
+    assert t.title() == "4869"
+    assert engine.tests.common.reply(mut t) == "\x1b]l34383639\x1b\\" // queries still in hex
+    t.feed(b"\x1b[>T\x1b[21t")
+    assert engine.tests.common.reply(mut t) == "\x1b]l4869\x1b\\" // no parameters: the defaults
+    t.feed(b"\x1b[>0t\x1b]0;48zz\x1b\\")
+    assert (t.title(), t.icon_name()) == ("H", "H") // stops at the first bad pair
+}
+
+test "reverse wraparound" {
+    let t = engine.tests.common.term(5, 3)
+    t.feed(b"\x1b[?45hABCDEFG\x08\x08\x08")
+    assert engine.tests.common.pos(t) == (4, 0) // back onto the line that wrapped
+    t.feed(b"\x1b[2;3H\x1b[3D")
+    assert engine.tests.common.pos(t) == (4, 0) // CUB wraps too
+    t.feed(b"\x1b[H\x08")
+    assert engine.tests.common.pos(t) == (0, 0) // not past the top
+    t.feed(b"\x1b[2J\x1b[HAB\r\nCD\x08\x08\x08")
+    assert engine.tests.common.pos(t) == (0, 1) // a hard line break stops it
+    t.feed(b"\x1b[HABCDE\x08")
+    assert engine.tests.common.pos(t) == (4, 0) // a pending wrap takes one step
+    t.feed(b"\x1b[?7l\x1b[2;1H\x08")
+    assert engine.tests.common.pos(t) == (0, 1) // needs autowrap
+    t.feed(b"\x1b[?7h\x1b[!p\x1b[2;1H\x08\x1b[?45$p")
+    assert engine.tests.common.pos(t) == (0, 1) // DECSTR resets it
+    assert engine.tests.common.reply(mut t) == "\x1b[?45;2$$y"
+}
+
+test "extended reverse wraparound" {
+    let t = engine.tests.common.term(5, 3)
+    t.feed(b"\x1b[?1045hAB\r\nCD\x1b[2;1H\x08")
+    assert engine.tests.common.pos(t) == (4, 0) // across a hard line break
+    t.feed(b"\x1b[H\x08")
+    assert engine.tests.common.pos(t) == (4, 2) // from the top to the bottom
+    t.feed(b"\x1b[H\x1b[11D")
+    assert engine.tests.common.pos(t) == (4, 0) // around the whole screen
+}
+
+priv fn backspace(t: engine.terminal.Terminal, mods: engine.input.Mods) -> Vec<u8> {
+    let out: Vec<u8> = []
+    t.encode_key(engine.input.KeyEvent.new(engine.input.Key.Backspace, mods), mut out)
+    out
+}
+
+test "backarrow key mode" {
+    let t = engine.tests.common.term(10, 2)
+    assert backspace(t, engine.input.Mods.NONE) == b"\x7f"
+    t.feed(b"\x1b[?67h\x1b[?67$p")
+    assert engine.tests.common.reply(mut t) == "\x1b[?67;1$$y"
+    assert backspace(t, engine.input.Mods.NONE) == b"\x08"
+    assert backspace(t, engine.input.Mods.CTRL) == b"\x7f"
+}
+
+test "column mode can keep the screen" {
+    let t = engine.tests.common.term(80, 3)
+    t.feed(b"hi\x1b[?40h\x1b[?95h\x1b[?3h")
+    assert (t.cols(), engine.tests.common.cell(t, 0, 0).char()) == (132, .Some('h')) // DECNCSM
+    t.feed(b"\x1b[?95l\x1b[?3l")
+    assert (t.cols(), engine.tests.common.cell(t, 0, 0).char()) == (80, .None)
+}
+
+/// The DECRQSS reply for a setting.
+priv fn ask(mut t: engine.terminal.Terminal, what: str) -> str {
+    t.feed("\x1bP$$q${what}\x1b\\")
+    engine.tests.common.reply(mut t)
+}
+
+test "decrqss covers every setting" {
+    let t = engine.tests.common.term(20, 5)
+    assert ask(mut t, "\"p") == "\x1bP1$$r62;1\"p\x1b\\" // DECSCL
+    t.feed(b"\x1b[64;1\"p")
+    assert ask(mut t, "\"p") == "\x1bP1$$r64;1\"p\x1b\\"
+    assert ask(mut t, "t") == "\x1bP1$$r5t\x1b\\" // DECSLPP
+    assert ask(mut t, "$|") == "\x1bP1$$r20$|\x1b\\" // DECSCPP
+    assert ask(mut t, "*|") == "\x1bP1$$r5*|\x1b\\" // DECSNLS
+    assert ask(mut t, "*x") == "\x1bP1$$r1*x\x1b\\" // DECSACE
+    t.feed(b"\x1b[2*x")
+    assert ask(mut t, "*x") == "\x1bP1$$r2*x\x1b\\"
+    t.feed(b"\x1b[3 t\x1b[0 u")
+    assert ask(mut t, " t") == "\x1bP1$$r3 t\x1b\\" // DECSWBV
+    assert ask(mut t, " u") == "\x1bP1$$r8 u\x1b\\" // DECSMBV 0 is high
+    assert ask(mut t, "$}") == "\x1bP1$$r0$}\x1b\\" // DECSASD
+    assert ask(mut t, "$~") == "\x1bP1$$r0$~\x1b\\" // DECSSDT
+}
+
+test "decrqss reports assigned colors keys and title modes" {
+    let t = engine.tests.common.term(20, 5)
+    t.feed(b"\x1b[1;2;4,|\x1b[1;16;0,|\x1bP$q1,|\x1b\\")
+    assert engine.tests.common.reply(mut t) == "\x1bP1$$r2,4,|\x1b\\"
+    t.feed(b"\x1bP$q>4f\x1b\\\x1b[>4;1f\x1bP$q>4f\x1b\\")
+    assert engine.tests.common.reply(mut t) == "\x1bP1$$r>4f\x1b\\\x1bP1$$r>4;1f\x1b\\"
+    t.feed(b"\x1b[>4;2m\x1bP$q>4m\x1b\\\x1bP$q>5m\x1b\\")
+    assert engine.tests.common.reply(mut t) == "\x1bP1$$r>4;2m\x1b\\\x1bP0$$r\x1b\\"
+    t.feed(b"\x1b[>0t\x1bP$q>t\x1b\\\x1bP$q>1t\x1b\\")
+    assert engine.tests.common.reply(mut t) == "\x1bP1$$r>1;0;1;1t\x1b\\\x1bP1$$r>0t\x1b\\"
+}
+
+test "bell volume and pointer mode" {
+    let t = engine.tests.common.term(10, 2)
+    assert (t.bell_volume(), t.pointer_mode()) == (8, engine.terminal.PointerMode.UnlessTracking)
+    t.feed(b"\x1b[0 t\x1b[>2p")
+    assert (t.bell_volume(), t.pointer_mode()) == (0, engine.terminal.PointerMode.Always)
+    t.feed(b"\x1b[9 t\x1b[>p")
+    assert (t.bell_volume(), t.pointer_mode()) == (8, engine.terminal.PointerMode.UnlessTracking)
+}
+
+test "assign color and lines per screen" {
+    let t = engine.tests.common.term(10, 4)
+    let p = t.palette().to_owned()
+    t.feed(b"\x1b[1;2;4,|")
+    assert (t.palette().foreground, t.palette().background) == (p.colors[2], p.colors[4])
+    t.feed(b"\x1b[2;1;1,|\x1b[1;300;1,|")
+    assert t.palette().foreground == p.colors[2] // frame colors and bad indexes do nothing
+    t.feed(b"\x1b[6*|")
+    assert t.rows() == 4 // DECSNLS waits for mode 40
+    t.feed(b"\x1b[?40h\x1b[6*|")
+    assert t.rows() == 6
+}
+
+test "reports" {
+    let t = engine.tests.common.term(20, 5)
+    t.feed(b"\x1b[\"v")
+    assert engine.tests.common.reply(mut t) == "\x1b[5;20;1;1;1\"w" // DECRQDE
+    t.feed(b"\x1b[&u")
+    assert engine.tests.common.reply(mut t) == "\x1bP1!uA\x1b\\" // DECRQUPSS
+    t.feed(b"\x1b[?62n")
+    assert engine.tests.common.reply(mut t) == "\x1b[0*{" // DECMSR
+    t.feed(b"\x1b[?63;7n")
+    assert engine.tests.common.reply(mut t) == "\x1bP7!~0000\x1b\\" // DECCKSR
+    t.feed(b"\x1b[>4g\x1b[>4;1f\x1b[>4g\x1b[>f\x1b[>4g\x1b[>1g\x1b[>5g")
+    assert engine.tests.common.reply(mut t) == "\x1b[>4;0f\x1b[>4;1f\x1b[>4;0f\x1b[>1;0f" // XTQFMTKEYS
+    t.feed(b"\x1bP+Q544e;zz\x1b\\")
+    assert engine.tests.common.reply(mut t) == "\x1bP0+R544e\x1b\\\x1bP0+R\x1b\\" // XTGETXRES
+}
+
+test "allowed features" {
+    let t = engine.tests.common.term(20, 5)
+    t.feed(b"\x1b]60\x1b\\")
+    assert engine.tests.common.reply(mut t) == "\x1b]60;allowColorOps,allowFontOps,allowMouseOps,allowTcapOps,allowTitleOps,allowWindowOps\x1b\\"
+    t.feed(b"\x1b]61;allowWindowOps\x07\x1b]62;allowFontOps\x07\x1b]61;nope\x07")
+    assert engine.tests.common.reply(mut t) == "\x1b]61;GetIconTitle,GetWinTitle,SetXprop\x07\x1b]62;SetFont,GetFont\x07\x1b]61;\x07"
+    t.set_security_policy(engine.terminal.SecurityPolicy {
+        allow_title_report: true,
+        allow_font_change: false,
+    })
+    t.feed(b"\x1b]61;allowWindowOps\x07\x1b]61;allowFontOps\x07")
+    assert engine.tests.common.reply(mut t) == "\x1b]61;SetXprop\x07\x1b]61;SetFont,GetFont\x07"
+}
+
+test "margin options are not kept" {
+    let t = engine.tests.common.term(20, 3)
+    t.feed(b"\x1b[?69h\x1b[5;10s\x1b[>1;2e\x1b[1;3H\r\x1b[?e")
+    assert engine.tests.common.pos(t) == (0, 0)
+    assert engine.tests.common.reply(mut t) == "\x1b[>0e"
+}
+
+test "title stack position" {
+    let t = engine.tests.common.term(20, 3)
+    t.feed(b"\x1b[#S\x1b[22t\x1b[22t\x1b[#S")
+    assert engine.tests.common.reply(mut t) == "\x1b[0;16#S\x1b[2;16#S"
+}
+
+test "cursor moves stay inside double width rows" {
+    let t = engine.tests.common.term(10, 3)
+    t.feed(b"\x1b#6\x1b[2;1H\x1b[?1045h\x08")
+    assert engine.tests.common.pos(t) == (4, 0) // reverse wrap onto a double row
+    t.feed(b"\x1b[1;5H\x1b9")
+    assert engine.tests.common.pos(t) == (4, 0) // DECFI at the end of a double row
+    t.feed(b"\x1bP1$t1;9;1;@;@;@;0;0;@;BBBB\x1b\\")
+    assert engine.tests.common.pos(t) == (4, 0) // DECRSPS onto a double row
+}

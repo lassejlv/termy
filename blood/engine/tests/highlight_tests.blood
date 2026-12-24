@@ -1,0 +1,78 @@
+/// Mouse highlight tracking, DEC mode 1001.
+namespace engine.tests.highlight
+
+priv fn ev(action: engine.input.MouseAction, col: u16, row: u16) -> engine.input.MouseEvent {
+    engine.input.MouseEvent {
+        action,
+        button: if action is .Motion { .None } else { .Some(.Left) },
+        col,
+        row,
+        mods: engine.input.Mods.NONE,
+        pixel: .None,
+    }
+}
+
+priv fn press(t: engine.terminal.Terminal, col: u16, row: u16) -> Vec<u8> {
+    let out: Vec<u8> = []
+    assert engine.input.encode_mouse(ev(engine.input.MouseAction.Press, col, row), t.input_modes(), mut out)
+    out
+}
+
+test "changing tracking mode ends the highlight" {
+    let t = engine.tests.common.term(40, 10)
+    t.feed(b"\x1b[?1001h\x1b[1;5;3;2;6T")
+    assert t.mouse_highlight_range() is .Some(_)
+    t.feed(b"\x1b[?1003h")
+    assert t.mouse_highlight_range() is .None
+    assert !t.mouse_highlight(ev(engine.input.MouseAction.Release, 5, 3))
+}
+
+test "a highlight from the programs start to the release" {
+    let t = engine.tests.common.term(40, 10)
+    t.feed(b"\x1b[?1001h\x1b[?1001$p")
+    assert engine.tests.common.reply(mut t) == "\x1b[?1001;1$$y"
+    assert press(t, 4, 2) == b"\x1b[M %#" // presses are reported as in 1000
+    // The program starts the highlight at (5, 3) and allows rows 2 to 5.
+    t.feed(b"\x1b[1;5;3;2;6T")
+    assert t.mouse_highlight_range() == .Some(((4, 2), (4, 2)))
+    assert t.mouse_highlight(ev(engine.input.MouseAction.Motion, 10, 8))
+    assert t.mouse_highlight_range() == .Some(((4, 2), (10, 4))) // the end stays above lastrow
+    assert t.mouse_highlight(ev(engine.input.MouseAction.Motion, 1, 0))
+    assert t.mouse_highlight_range() == .Some(((1, 1), (4, 2))) // and on or below firstrow
+    assert t.mouse_highlight(ev(engine.input.MouseAction.Release, 12, 9))
+    assert engine.tests.common.reply(mut t) == "\x1b[T%#-%-*" // start, end, mouse
+    assert t.mouse_highlight_range() is .None
+    assert !t.mouse_highlight(ev(engine.input.MouseAction.Release, 1, 1)) // over
+}
+
+test "a release where it started and aborts" {
+    let t = engine.tests.common.term(40, 10)
+    t.feed(b"\x1b[?1001h\x1b[1;5;3;1;11T")
+    assert t.mouse_highlight(ev(engine.input.MouseAction.Release, 4, 2))
+    assert engine.tests.common.reply(mut t) == "\x1b[t%#"
+
+    t.feed(b"\x1b[0;5;3;1;11T")
+    assert !t.mouse_highlight(ev(engine.input.MouseAction.Release, 4, 2)) // func 0: reported as in 1000
+    let tracker = engine.input.MouseTracker {}
+    let out: Vec<u8> = []
+    assert tracker.encode(ev(engine.input.MouseAction.Release, 4, 2), t.input_modes(), mut out)
+    assert out == b"\x1b[M#%#"
+
+    t.feed(b"\x1b[1;5;3;1;11T\x1b[?1001l")
+    assert t.mouse_highlight_range() is .None // leaving the mode ends it
+    t.feed(b"\x1b[1;5;3;1;11T")
+    assert t.mouse_highlight_range() is .None // XTHIMOUSE needs the mode
+    t.feed(b"\x1b[?1000h\x1b[1;5;3;1;11T")
+    assert t.mouse_highlight_range() is .None
+    t.feed(b"x\x1b[2T")
+    let row = "x"
+    row.push(".".repeat(39))
+    assert engine.tests.common.grid(t)[2] == row // CSI T with one parameter still scrolls
+}
+
+test "utf8 coordinates" {
+    let t = engine.tests.common.term(300, 10)
+    t.feed(b"\x1b[?1001h\x1b[?1005h\x1b[1;250;1;1;11T")
+    assert t.mouse_highlight(ev(engine.input.MouseAction.Release, 249, 0))
+    assert engine.tests.common.reply(mut t) == "\x1b[t\u{11a}!"
+}

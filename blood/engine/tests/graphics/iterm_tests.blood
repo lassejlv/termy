@@ -1,0 +1,133 @@
+/// iTerm2's inline images (OSC 1337 File=, MultipartFile=/FilePart=/FileEnd): decoding PNG,
+/// JPEG and animated GIF, iTerm2's sizing, the cursor after an image, and downloads.
+namespace engine.tests.graphics
+
+/// A picture of the Rust crate's tests.
+priv fn picture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    engine.tests.common.fixture("tests/data/images/$name")?
+}
+
+priv fn file(mut t: engine.terminal.Terminal, args: str, data: [u8]) {
+    t.feed("\x1b]1337;File=${args}:${b64(data)}\x07")
+}
+
+/// (cells across, cells down, image size) of the one visible image.
+priv fn shown(t: engine.terminal.Terminal) -> (u32, u32, (u32, u32)) {
+    let l = layers(t)
+    assert l.len() == 1
+    let .Some(img) = t.image(l[0].image) else { return (0, 0, (0, 0)) }
+    (l[0].cols, l[0].rows, (img.width, img.height))
+}
+
+test "png at its own size moves the cursor past it" {
+    provide { std.sys.Host } {
+        let png = picture("iterm.png")?
+        // 40x20 pixels in 10x20 cells: 4x1 cells.
+        let t = screen(20, 5, 10, 20)
+        t.feed(b"ab")
+        file(mut t, "inline=1", png)
+        assert shown(t) == (4, 1, (40, 20))
+        assert (layers(t)[0].x, layers(t)[0].y) == (2, 0)
+        assert layers(t)[0].dest == [0.0, 0.0, 40.0, 20.0] // drawn at its own size
+        assert engine.tests.common.pos(t) == (6, 0)
+        let img = rgba(t, layers(t)[0].image)
+        assert img.slice(0, 4) == [200, 30, 30, 255]
+    }
+}
+
+test "jpeg and sizes in cells pixels and percent" {
+    provide { std.sys.Host } {
+        let jpeg = picture("iterm.jpg")?
+        let t = screen(20, 10, 10, 20)
+        file(mut t, "inline=1;width=8", jpeg)
+        assert shown(t) == (8, 2, (40, 20)) // 8 cells wide keeps the aspect: 80x40 px
+        t.feed(b"\x1bc")
+        t.set_cell_pixel_size(10, 20)
+        file(mut t, "inline=1;height=60px", jpeg)
+        assert shown(t) == (12, 3, (40, 20))
+        t.feed(b"\x1bc")
+        t.set_cell_pixel_size(10, 20)
+        file(mut t, "inline=1;width=45px", jpeg)
+        assert shown(t) == (5, 2, (40, 20))
+        assert layers(t)[0].dest == [0.0, 0.0, 45.0, 22.0] // exact pixels, not whole cells
+        t.feed(b"\x1bc")
+        t.set_cell_pixel_size(10, 20)
+        file(
+            mut t,
+            "inline=1;width=50%;height=2;preserveAspectRatio=0",
+            jpeg,
+        )
+        assert shown(t) == (10, 2, (40, 20))
+        t.feed(b"\x1bc")
+        t.set_cell_pixel_size(10, 20)
+        file(mut t, "inline=1;width=10;height=10", jpeg)
+        assert shown(t) == (10, 3, (40, 20)) // fits the box: 100x50 px
+    }
+}
+
+test "wide images shrink to the session" {
+    provide { std.sys.Host } {
+        let png = picture("iterm.png")?
+        let t = screen(2, 5, 10, 20)
+        file(mut t, "inline=1", png)
+        assert shown(t) == (2, 1, (40, 20)) // 20x10 px
+    }
+}
+
+test "animated gifs animate" {
+    provide { std.sys.Host } {
+        let gif = picture("iterm.gif")?
+        let t = screen(20, 5, 10, 20)
+        file(mut t, "inline=1", gif)
+        let size = shown(t).2
+        assert size == (20, 10)
+        let first = rgba(t, layers(t)[0].image).slice(0, 4)
+        assert first == [255, 0, 0, 255]
+        assert t.animate_images(1000) == .Some(50)
+        assert t.animate_images(1050) == .Some(60)
+        assert rgba(t, layers(t)[0].image).slice(0, 4) == [0, 255, 0, 255]
+    }
+}
+
+test "multipart transfers" {
+    provide { std.sys.Host } {
+        let png = picture("iterm.png")?
+        let t = screen(20, 5, 10, 20)
+        t.feed(b"\x1b]1337;MultipartFile=inline=1;size=111\x07")
+        let data = b64(png)
+        for at in 0..(data.len() + 39) / 40 {
+            t.feed(b"\x1b]1337;FilePart=")
+            t.feed(data[at * 40..std.num.min(at * 40 + 40, data.len())])
+            t.feed(b"\x07")
+        }
+        assert layers(t).is_empty() // nothing before FileEnd
+        t.feed(b"\x1b]1337;FileEnd\x07")
+        assert shown(t) == (4, 1, (40, 20))
+        t.feed(b"\x1b]1337;FileEnd\x07")
+        assert t.image_count() == 1 // a second FileEnd has nothing to finish
+    }
+}
+
+test "cursor can stay and text paints over" {
+    provide { std.sys.Host } {
+        let png = picture("iterm.png")?
+        let t = screen(20, 5, 10, 20)
+        file(mut t, "inline=1;doNotMoveCursor=1", png)
+        assert engine.tests.common.pos(t) == (0, 0)
+        t.feed(b"X")
+        let img = rgba(t, layers(t)[0].image)
+        assert img.slice(0, 4) == [0, 0, 0, 0] // the printed cell is cleared
+        assert img.slice(40, 44) == [200, 30, 30, 255]
+    }
+}
+
+test "downloads and unknown data" {
+    let t = screen(20, 5, 10, 20)
+    let name = b64(b"notes.txt")
+    file(mut t, "name=${name};size=5", b"hello")
+    let events: Vec<engine.terminal.Event> = t.drain_events()
+    assert events == [engine.terminal.Event.FileDownload { name: "notes.txt", data: b"hello" }]
+    assert t.image_count() == 0
+    file(mut t, "inline=1", b"not an image")
+    assert (t.image_count(), engine.tests.common.pos(t)) == (0, (0, 0))
+}

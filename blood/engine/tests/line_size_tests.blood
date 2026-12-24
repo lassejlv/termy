@@ -1,0 +1,104 @@
+/// Double-width and double-height lines (DECDWL, DECDHL, DECSWL).
+namespace engine.tests.line_size
+
+priv fn sizes(t: engine.terminal.Terminal) -> Vec<engine.grid.LineSize> {
+    [t.viewport_row(y).line_size() for y: u16 in 0..t.rows()]
+}
+
+/// Size of the newest scrollback line.
+priv fn last_history(mut t: engine.terminal.Terminal) -> engine.grid.LineSize {
+    t.scroll_display(1)
+    let size = t.viewport_row(0).line_size()
+    t.scroll_display(-1)
+    size
+}
+
+test "escapes set the cursor row size" {
+    let t = engine.tests.common.run(10, 5, "\x1b#3\n\x1b#4\n\x1b#6\n\x1b#6\x1b#5")
+    assert sizes(t) == [.DoubleHeightTop, .DoubleHeightBottom, .DoubleWidth, .Single, .Single]
+}
+
+test "a double row prints and wraps at half width" {
+    let t = engine.tests.common.run(10, 3, "\x1b#6abcdefgh")
+    assert t.text() == "abcde\nfgh"
+    assert !t.viewport_row(0).wrapped() // rewrapping must not join a double row
+    assert t.viewport_row(1).line_size() == engine.grid.LineSize.Single
+    let t = engine.tests.common.run(10, 3, "\x1b#6\x1b[?7labcdefgh")
+    assert t.text() == "abcdh"
+    assert engine.tests.common.pos(t) == (4, 0)
+    let t = engine.tests.common.run(10, 3, "\x1b#6abcd\u{4e2d}x")
+    assert t.text() == "abcd\n\u{4e2d}x" // a wide character that does not fit wraps
+}
+
+test "the cursor stays in the left half" {
+    let t = engine.tests.common.run(10, 3, "\x1b#6\x1b[1;9H")
+    assert engine.tests.common.pos(t) == (4, 0)
+    t.feed(b"\x1b[6n")
+    assert engine.tests.common.reply(mut t) == "\x1b[1;5R"
+    t.feed(b"\x1b[1G\x1b[20C")
+    assert engine.tests.common.pos(t) == (4, 0)
+    t.feed(b"\x1b[1G\t\t")
+    assert engine.tests.common.pos(t) == (4, 0)
+    // Coming from a single row past the middle.
+    t.feed(b"\x1b[2;9H\x1bM")
+    assert engine.tests.common.pos(t) == (4, 0)
+    t.feed(b"\x1b[2;9H\x1b[A")
+    assert engine.tests.common.pos(t) == (4, 0)
+    t.feed(b"\x1b[2;8H\x1b7\x1b[3;1H\x1b8")
+    assert engine.tests.common.pos(t) == (7, 1)
+    t.feed(b"\x1b[1;1H\x1b8\x1b[1d")
+    assert engine.tests.common.pos(t) == (4, 0)
+}
+
+test "a double row hides its right half until it is single again" {
+    let t = engine.tests.common.run(10, 2, "abcdefghij\x1b#6")
+    assert t.text() == "abcde"
+    assert t.viewport_row(0).cells().len() == 5
+    assert engine.tests.common.pos(t) == (4, 0) // the pending wrap at the last column is gone
+    t.feed(b"\x1b#3\x1b[1;2HX")
+    assert t.text() == "aXcde" // double to double keeps the text
+    t.feed(b"\x1b#5\x1b[1;7Hz")
+    assert t.text() == "aXcdefzhij"
+    // A wide character across the middle goes.
+    let t = engine.tests.common.run(10, 1, "abcd\u{4e2d}xyz\x1b#6\x1b#5")
+    assert t.text() == "abcd  xyz"
+}
+
+test "insert and delete stay in the left half" {
+    let t = engine.tests.common.run(10, 1, "\x1b#6abcde\x1b[1G\x1b[@")
+    assert t.text() == " abcd"
+    t.feed(b"\x1b[3P")
+    assert t.text() == "cd"
+    t.feed(b"\x1b#5")
+    assert t.text() == "cd"
+}
+
+test "erasing whole rows makes them single" {
+    let t = engine.tests.common.run(10, 4, "\x1b#6\n\x1b#6\n\x1b#6\n\x1b#6\x1b[2;3H")
+    t.feed(b"\x1b[K")
+    assert sizes(t)[1] == .DoubleWidth // EL keeps the size
+    t.feed(b"\x1b[J")
+    assert sizes(t) == [.DoubleWidth, .DoubleWidth, .Single, .Single]
+    t.feed(b"\x1b[2J")
+    assert sizes(t) == [.Single, .Single, .Single, .Single]
+    t.feed(b"\x1b#6\x1b#8")
+    assert sizes(t) == [.Single, .Single, .Single, .Single] // DECALN
+}
+
+test "sizes move with their rows" {
+    let t = engine.tests.common.run(10, 3, "\x1b#6top\r\n\x1b#3mid\r\n\x1b#4low\r\n")
+    assert sizes(t) == [.DoubleHeightTop, .DoubleHeightBottom, .Single]
+    assert last_history(mut t) == .DoubleWidth // kept in scrollback
+    t.feed(b"\x1b[1;1H\x1b[L")
+    assert sizes(t) == [.Single, .DoubleHeightTop, .DoubleHeightBottom]
+    t.resize(14, 3)
+    assert sizes(t) == [.Single, .DoubleHeightTop, .DoubleHeightBottom] // reflow
+    assert last_history(mut t) == .DoubleWidth
+}
+
+test "a size change damages the row" {
+    let t = engine.tests.common.run(10, 3, "")
+    t.clear_damage()
+    t.feed(b"\x1b[2;1H\x1b#6")
+    assert t.damage().rows() == [1]
+}

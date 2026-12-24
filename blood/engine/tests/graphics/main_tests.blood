@@ -1,0 +1,117 @@
+/// Kitty's graphics tests (kitty_tests/graphics.py) that need a whole screen: placement,
+/// draw order, relative placements, Unicode placeholders, scrolling, reset and deletion; plus
+/// termy's own checks of erasure, the alternate screen, resize and animation.
+namespace engine.tests.graphics
+
+/// Kitty's `create_screen`: `cols` x `lines` cells of `cw` x `ch` pixels, 5 lines of scrollback.
+priv fn screen(cols: u16, lines: u16, cw: u16, ch: u16) -> engine.terminal.Terminal {
+    let t = engine.terminal.Terminal.new(engine.terminal.TerminalOptions {
+        sip: engine.intern.fixed_key(),
+        cols,
+        rows: lines,
+        scrollback_lines: std.num.max(5, lines.to_u64()),
+    })
+    t.set_cell_pixel_size(cw, ch)
+    t
+}
+
+priv fn b64(data: [u8]) -> str {
+    let out: Vec<u8> = []
+    engine.base64.encode(data, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+/// Sends a graphics command; the reply's code and keys (("OK", "i=1,p=2")), if any.
+priv fn send(mut t: engine.terminal.Terminal, keys: str, payload: [u8]) -> Option<(str, str)> {
+    let apc = "\x1b_G$keys"
+    if !payload.is_empty() {
+        apc.push(";")
+        apc.push(b64(payload))
+    }
+    apc.push("\x1b\\")
+    t.feed(apc)
+    let out = engine.tests.common.reply(mut t)
+    if out.is_empty() { return .None }
+    assert out.starts_with("\x1b_G") && out.ends_with("\x1b\\")
+    let semi = out.find(";") ?? 0
+    let message = out[semi + 1..out.len() - 2]
+    let colon = message.find(":") ?? message.len()
+    .Some((message[..colon].clone(), out[3..semi].clone()))
+}
+
+/// Kitty's put_cmd keys, every one spelled out as its test helper does.
+@derive(Copy)
+pub struct Put {
+    z: i32 = 0,
+    c: u32 = 0,
+    r: u32 = 0,
+    x: u32 = 0,
+    y: u32 = 0,
+    w: u32 = 0,
+    h: u32 = 0,
+    cx: u32 = 0,
+    cy: u32 = 0,
+    p: u32 = 0,
+    cursor: u32 = 0,
+    unicode: u32 = 0,
+    parent: u32 = 0,
+    parent_p: u32 = 0,
+    dx: i32 = 0,
+    dy: i32 = 0,
+}
+
+pub fn Put.keys(p: Put) -> str {
+    "z=${p.z},c=${p.c},r=${p.r},x=${p.x},y=${p.y},w=${p.w},h=${p.h},X=${p.cx},Y=${p.cy},p=${p.p},C=${p.cursor},U=${p.unicode},P=${p.parent},Q=${p.parent_p},H=${p.dx},V=${p.dy}"
+}
+
+/// Kitty's put_image: transmits and places w x h RGB pixels as image id (0: none).
+priv fn put_image(mut t: engine.terminal.Terminal, id: u32, w: u32, h: u32, put: Put) -> str {
+    put_image_as(mut t, "T", id, w, h, put)
+}
+
+priv fn put_image_as(mut t: engine.terminal.Terminal, action: str, id: u32, w: u32, h: u32, put: Put) -> str {
+    let name = if id == 0 { "" } else { "i=$id," }
+    let keys = "a=$action,f=24,${name}s=$w,v=$h,${put.keys()}"
+    let data: Vec<u8> = Vec.filled((w * h * 3).to_u64(), 'x')
+    if send(mut t, keys, data) is .Some(r) { r.0 } else { "" }
+}
+
+/// Kitty's put_ref: another placement of image id.
+priv fn put_ref(mut t: engine.terminal.Terminal, id: u32, put: Put) -> (str, str) {
+    send(mut t, "a=p,i=$id,${put.keys()}", b"") ?? ("", "")
+}
+
+priv fn delete(mut t: engine.terminal.Terminal, keys: str) { let _ = send(mut t, "a=d,$keys", b"") }
+
+priv fn layers(t: engine.terminal.Terminal) -> Vec<engine.image.ImagePlacement> {
+    let out: Vec<engine.image.ImagePlacement> = []
+    t.image_placements(mut out)
+    out
+}
+
+/// The pixels image id shows, empty when it is gone.
+priv fn rgba(t: engine.terminal.Terminal, id: engine.image.ImageId) -> Vec<u8> {
+    if t.image(id) is .Some(img) { std.slice.to_vec(img.rgba) } else { [] }
+}
+
+priv fn version(t: engine.terminal.Terminal, id: engine.image.ImageId) -> u32 {
+    if t.image(id) is .Some(img) { img.version } else { 0 }
+}
+
+/// A layer's source rectangle as fractions of its image: left, top, right, bottom.
+priv fn src(t: engine.terminal.Terminal, p: engine.image.ImagePlacement) -> [f32; 4] {
+    let .Some(img) = t.image(p.image) else { return [0.0, 0.0, 0.0, 0.0] }
+    let w = img.width.to_f32()
+    let h = img.height.to_f32()
+    [p.src[0] / w, p.src[1] / h, (p.src[0] + p.src[2]) / w, (p.src[1] + p.src[3]) / h]
+}
+
+priv fn near(a: [f32; 4], b: [f32; 4]) -> bool {
+    for i in 0..4u64 {
+        let d = a[i] - b[i]
+        if d >= 0.0001 || d <= -0.0001 { return false }
+    }
+    true
+}
+
+priv fn ok(keys: str) -> (str, str) { ("OK", keys.clone()) }

@@ -1,0 +1,103 @@
+/// User-defined keys (DECUDK), under the security policy.
+namespace engine.tests.udk
+
+priv fn allowed() -> engine.terminal.Terminal {
+    engine.terminal.Terminal.new(engine.terminal.TerminalOptions {
+        sip: engine.intern.fixed_key(),
+        cols: 20,
+        rows: 4,
+        security: engine.terminal.SecurityPolicy {
+            allow_udk: true,
+        },
+    })
+}
+
+priv fn key(t: engine.terminal.Terminal, n: u8, mods: engine.input.Mods) -> Vec<u8> {
+    let out: Vec<u8> = []
+    t.encode_key(engine.input.KeyEvent.new(engine.input.Key.F(n), mods), mut out)
+    out
+}
+
+/// Whether Shift and the key send bytes a program defined.
+priv fn defined(t: engine.terminal.Terminal, key: engine.input.Key, bytes: [u8]) -> bool {
+    t.user_defined_key(key, engine.input.Mods.SHIFT) is .Some(string) && string == bytes
+}
+
+test "shifted function keys send the definitions" {
+    let t = allowed()
+    // F6 = "ls\r", F20 = "hi"; Pl 1 leaves the keys unlocked.
+    t.feed(b"\x1bP0;1|17/6C730D;34/6869\x1b\\")
+    assert defined(t, engine.input.Key.F(6), b"ls\r")
+    assert key(t, 6, engine.input.Mods.SHIFT) == b"ls\r"
+    assert key(t, 20, engine.input.Mods.SHIFT) == b"hi"
+    assert key(t, 6, engine.input.Mods.NONE) == b"\x1b[17~" // unshifted keys are unchanged
+    assert key(t, 7, engine.input.Mods.SHIFT) == b"\x1b[18;2~" // undefined keys too
+    // Pc 1 keeps the other keys; an empty string clears one.
+    t.feed(b"\x1bP1;1|18/41;34/\x1b\\")
+    assert (key(t, 6, engine.input.Mods.SHIFT), key(t, 7, engine.input.Mods.SHIFT)) == (b"ls\r".to_vec(), b"A".to_vec())
+    assert t.user_defined_key(engine.input.Key.F(20), engine.input.Mods.SHIFT) is .None
+    // Pc 0 clears them all.
+    t.feed(b"\x1bP0;1|19/42\x1b\\")
+    assert t.user_defined_key(engine.input.Key.F(6), engine.input.Mods.SHIFT) is .None
+    assert defined(t, engine.input.Key.F(8), b"B")
+}
+
+test "locking and reports" {
+    let t = allowed()
+    t.feed(b"\x1b[?25n")
+    assert engine.tests.common.reply(mut t) == "\x1b[?20n"
+    t.feed(b"\x1bP|17/41\x1b\\\x1b[?25n")
+    assert engine.tests.common.reply(mut t) == "\x1b[?21n" // Pl 0 locks
+    t.feed(b"\x1bP0;1|17/42\x1b\\")
+    assert defined(t, engine.input.Key.F(6), b"A") // locked
+    t.feed(b"\x1bc")
+    assert defined(t, engine.input.Key.F(6), b"A") // RIS keeps them
+    t.unlock_user_defined_keys(false)
+    t.feed(b"\x1bP1;1|17/42\x1b\\")
+    assert defined(t, engine.input.Key.F(6), b"B")
+    t.unlock_user_defined_keys(true)
+    assert t.user_defined_key(engine.input.Key.F(6), engine.input.Mods.SHIFT) is .None
+}
+
+test "bad definitions and limits" {
+    let t = allowed()
+    // Odd hex, a bad digit, an unknown selector, no slash: each skipped; the good one kept.
+    t.feed(b"\x1bP0;1|17/414;18/4G;22/41;19;20/43\x1b\\")
+    assert t.user_defined_key(engine.input.Key.F(6), engine.input.Mods.SHIFT) is .None
+    assert t.user_defined_key(engine.input.Key.F(7), engine.input.Mods.SHIFT) is .None
+    assert defined(t, engine.input.Key.F(9), b"C")
+    // 1 KiB per key; 4 KiB in all.
+    let long = "41".repeat(1025)
+    t.feed("\x1bP0;1|17/${long}\x1b\\")
+    assert t.user_defined_key(engine.input.Key.F(6), engine.input.Mods.SHIFT) is .None
+    let kib = "41".repeat(1024)
+    t.feed("\x1bP0;1|17/${kib};18/${kib};19/${kib};20/${kib};21/41\x1b\\")
+    assert t.user_defined_key(engine.input.Key.F(9), engine.input.Mods.SHIFT) is .Some(k) && k.len() == 1024
+    assert t.user_defined_key(engine.input.Key.F(10), engine.input.Mods.SHIFT) is .None // over 4 KiB
+}
+
+test "authorizing a key mid sequence cannot activate a denied definition" {
+    let t = engine.tests.common.term(20, 4)
+    let enabled = engine.terminal.SecurityPolicy {
+        allow_udk: true,
+    }
+    t.feed(b"\x1bP0;1|17/41")
+    t.set_security_policy(enabled)
+    t.feed(b"\x1b\\")
+    assert t.user_defined_key(engine.input.Key.F(6), engine.input.Mods.SHIFT) is .None
+    t.feed(b"\x1bP0;1|17/42")
+    t.set_security_policy(engine.terminal.SecurityPolicy.default())
+    t.set_security_policy(enabled)
+    t.feed(b"\x1b\\")
+    assert t.user_defined_key(engine.input.Key.F(6), engine.input.Mods.SHIFT) is .None
+}
+
+test "not without the policy" {
+    let t = engine.tests.common.term(20, 4)
+    t.feed(b"\x1bP0;1|17/41\x1b\\")
+    assert t.user_defined_key(engine.input.Key.F(6), engine.input.Mods.SHIFT) is .None
+    let t = allowed()
+    t.feed(b"\x1bP0;1|17/41\x1b\\")
+    t.set_security_policy(engine.terminal.SecurityPolicy.default())
+    assert key(t, 6, engine.input.Mods.SHIFT) == b"\x1b[17;2~" // a later policy hides them
+}

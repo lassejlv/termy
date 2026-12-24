@@ -1,0 +1,112 @@
+/// How images live with the screen: erasure, the alternate screen, scrollback, resize, budget
+/// and animation.
+namespace engine.tests.graphics
+
+priv fn one_cell(mut t: engine.terminal.Terminal, id: u32) {
+    assert put_image(mut t, id, 10, 20, Put {}) == "OK"
+}
+
+test "erase display clears screen images and three clears scrollback" {
+    let t = screen(10, 5, 10, 20)
+    one_cell(mut t, 1)
+    t.feed(b"\n\n\n\n\n")
+    one_cell(mut t, 2)
+    assert t.image_count() == 2
+    t.feed(b"\x1b[2J")
+    assert t.image_count() == 1 // the image in scrollback stays
+    t.feed(b"\x1b[3J")
+    assert t.image_count() == 0
+}
+
+test "screens keep their own images" {
+    let t = screen(10, 5, 10, 20)
+    one_cell(mut t, 1)
+    t.feed(b"\x1b[?1049h")
+    assert layers(t).is_empty()
+    assert put_ref(mut t, 1, Put {}).0 == "ENOENT" // ids are per screen
+    one_cell(mut t, 1)
+    assert t.image_count() == 2
+    t.feed(b"\x1b[?1049l")
+    assert layers(t).len() == 1
+    assert (layers(t)[0].x, layers(t)[0].y) == (0, 0)
+    t.feed(b"\x1b[?1049h")
+    assert layers(t).is_empty() // 1049 clears the alternate screen and its images
+}
+
+test "scrollback view shows images in history" {
+    let t = screen(10, 5, 10, 20)
+    one_cell(mut t, 1)
+    t.feed(b"\n\n\n\n\n\n")
+    assert layers(t).is_empty()
+    t.scroll_display(2)
+    let l = layers(t)
+    assert (l.len(), l[0].y) == (1, 0)
+}
+
+priv fn id_rows(t: engine.terminal.Terminal) -> Vec<(u32, i32)> { [(p.id, p.y) for p in layers(t)] }
+
+test "reverse index scrolls the screen but not history" {
+    let t = screen(10, 5, 10, 20)
+    one_cell(mut t, 1)
+    t.feed(b"\n\n\n\n\n\x1b[H")
+    assert layers(t).is_empty()
+    one_cell(mut t, 2)
+    t.feed(b"\x1bM")
+    assert id_rows(t) == [(2, 1)]
+    t.scroll_display(1)
+    assert id_rows(t) == [(1, 0), (2, 2)]
+}
+
+test "placements follow their text through resize" {
+    let t = screen(10, 5, 10, 20)
+    t.feed(b"abcdefghijkl\r\n")
+    one_cell(mut t, 1)
+    assert (layers(t)[0].x, layers(t)[0].y) == (0, 2)
+    // Narrower: the wrapped first line takes more rows, so the image moves down with it, step
+    // by step (6 columns leave the line exactly full).
+    for (cols, row) in [(9u16, 2i32), (6, 2), (5, 3), (4, 3), (3, 4), (10, 2)] {
+        t.resize(cols, 5)
+        assert (layers(t)[0].x, layers(t)[0].y) == (0, row)
+    }
+    // A new cell size refits the placement.
+    t.set_cell_pixel_size(5, 10)
+    let l = layers(t)
+    assert (l[0].cols, l[0].rows, l[0].dest) == (2, 2, [0.0, 0.0, 10.0, 20.0])
+}
+
+test "the budget evicts unplaced images first" {
+    let t = engine.terminal.Terminal.new(engine.terminal.TerminalOptions {
+        sip: engine.intern.fixed_key(),
+        cols: 10,
+        rows: 5,
+        image_memory_limit: 3 * (10 * 20 * 4 + 256),
+    })
+    t.set_cell_pixel_size(10, 20)
+    let _ = put_image_as(mut t, "t", 1, 10, 20, Put {})
+    one_cell(mut t, 2)
+    one_cell(mut t, 3)
+    one_cell(mut t, 4)
+    assert t.image_count() == 3
+    assert put_ref(mut t, 1, Put {}).0 == "ENOENT"
+    assert layers(t).len() == 3
+}
+
+test "animation runs only while visible" {
+    let t = screen(10, 5, 10, 20)
+    one_cell(mut t, 1)
+    let red: Vec<u8> = []
+    for _ in 0..200 { red.push_bytes([255, 0, 0]) }
+    assert send(mut t, "a=f,i=1,f=24,s=10,v=20,z=100", red) == .Some(ok("i=1,r=2"))
+    assert t.animate_images(0) is .None // a stopped animation never wakes the host
+    let _ = send(mut t, "a=a,i=1,r=1,z=40", b"")
+    let _ = send(mut t, "a=a,i=1,s=3,v=1", b"")
+    let first = version(t, layers(t)[0].image)
+    assert t.animate_images(1000) == .Some(40)
+    assert t.animate_images(1040) == .Some(100)
+    let shown = layers(t)[0].image
+    assert version(t, shown) != first
+    assert rgba(t, shown).slice(0, 4) == [255, 0, 0, 255]
+    // Scrolled out of view, it costs nothing: no wake-ups.
+    t.feed(b"\n\n\n\n\n\n")
+    assert t.animate_images(2000) is .None
+}

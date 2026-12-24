@@ -1,0 +1,99 @@
+/// The DEC locator: DECELR, DECSLE, DECEFR, DECRQLP and their DECLRP reports.
+namespace engine.tests.locator
+
+priv fn ev(action: engine.input.MouseAction, button: Option<engine.input.MouseButton>, col: u16, row: u16) -> engine.input.MouseEvent {
+    engine.input.MouseEvent {
+        action,
+        button,
+        col,
+        row,
+        mods: engine.input.Mods.NONE,
+        pixel: .None,
+    }
+}
+
+priv fn motion(mut t: engine.terminal.Terminal, col: u16, row: u16) -> bool {
+    t.locator_event(ev(engine.input.MouseAction.Motion, .None, col, row))
+}
+
+test "off until enabled" {
+    let t = engine.tests.common.term(20, 5)
+    assert !motion(mut t, 1, 1)
+    t.feed(b"\x1b['|\x1b[?55n\x1b[?56n")
+    assert engine.tests.common.reply(mut t) == "\x1b[0&w\x1b[?50n\x1b[?57;1n"
+}
+
+test "requests and button transitions" {
+    let t = engine.tests.common.term(20, 5)
+    t.feed(b"\x1b[?1000h\x1b[1'z")
+    assert t.input_modes().mouse == engine.input.MouseMode.None // replaces tracking
+    t.feed(b"\x1b['|")
+    assert engine.tests.common.reply(mut t) == "\x1b[0&w" // no position yet
+    assert motion(mut t, 4, 2)
+    t.feed(b"\x1b['|")
+    assert engine.tests.common.reply(mut t) == "\x1b[1;0;3;5;1&w"
+    t.locator_event(ev(engine.input.MouseAction.Press, .Some(engine.input.MouseButton.Left), 4, 2))
+    assert engine.tests.common.reply(mut t) == "" // transitions are off by default
+    t.feed(b"\x1b[1;3'{")
+    t.locator_event(ev(engine.input.MouseAction.Press, .Some(engine.input.MouseButton.Right), 6, 2))
+    t.locator_event(ev(engine.input.MouseAction.Release, .Some(engine.input.MouseButton.Right), 6, 2))
+    assert engine.tests.common.reply(mut t) == "\x1b[6;5;3;7;1&w\x1b[7;4;3;7;1&w" // left still held
+    t.locator_event(ev(engine.input.MouseAction.Release, .Some(engine.input.MouseButton.Left), 6, 2))
+    t.feed(b"\x1b[4'{")
+    t.locator_event(ev(engine.input.MouseAction.Press, .Some(engine.input.MouseButton.Middle), 6, 2))
+    t.locator_event(ev(engine.input.MouseAction.Release, .Some(engine.input.MouseButton.Middle), 6, 2))
+    assert engine.tests.common.reply(mut t) == "\x1b[3;0;3;7;1&w\x1b[4;2;3;7;1&w"
+    t.feed(b"\x1b[0'z")
+    assert !motion(mut t, 1, 1)
+}
+
+test "one shot and pixels" {
+    let t = engine.tests.common.term(20, 5)
+    t.set_cell_pixel_size(10, 20)
+    t.feed(b"\x1b[2;1'z\x1b[1'{")
+    t.locator_event(engine.input.MouseEvent {
+        pixel: .Some((45, 50)),
+        ..ev(engine.input.MouseAction.Press, .Some(engine.input.MouseButton.Left), 4, 2)
+    })
+    assert engine.tests.common.reply(mut t) == "\x1b[2;4;51;46;1&w"
+    assert !motion(mut t, 4, 2) // one report, then off
+}
+
+test "one shot does not latch a button after the locator turns off" {
+    let t = engine.tests.common.term(20, 5)
+    t.feed(b"\x1b[2'z\x1b[1'{")
+    t.locator_event(ev(engine.input.MouseAction.Press, .Some(engine.input.MouseButton.Left), 1, 1))
+    assert engine.tests.common.reply(mut t) == "\x1b[2;4;2;2;1&w"
+    t.locator_event(ev(engine.input.MouseAction.Release, .Some(engine.input.MouseButton.Left), 1, 1))
+    t.feed(b"\x1b[1'z")
+    motion(mut t, 2, 2)
+    t.feed(b"\x1b['|")
+    assert engine.tests.common.reply(mut t) == "\x1b[1;0;3;3;1&w"
+    t.set_cell_pixel_size(u16.MAX, u16.MAX)
+    motion(mut t, u16.MAX, u16.MAX)
+    t.feed(b"\x1b['|")
+    assert engine.tests.common.reply(mut t) == "\x1b[0&w"
+}
+
+test "filter rectangle" {
+    let t = engine.tests.common.term(20, 5)
+    t.feed(b"\x1b[1'z")
+    motion(mut t, 4, 2)
+    t.feed(b"\x1b[2;4;4;8'w")
+    motion(mut t, 7, 3)
+    assert engine.tests.common.reply(mut t) == "" // inside
+    motion(mut t, 8, 3)
+    assert engine.tests.common.reply(mut t) == "\x1b[10;0;4;9;1&w"
+    motion(mut t, 15, 4)
+    assert engine.tests.common.reply(mut t) == "" // one-shot
+    t.feed(b"\x1b['w")
+    motion(mut t, 15, 4)
+    assert engine.tests.common.reply(mut t) == "" // the position itself is inside
+    motion(mut t, 16, 4)
+    assert engine.tests.common.reply(mut t) == "\x1b[10;0;5;17;1&w" // omitted edges: any motion
+    t.feed(b"\x1b[1;1;2;2'w")
+    assert engine.tests.common.reply(mut t) == "\x1b[10;0;5;17;1&w" // already outside
+    t.feed(b"\x1b['w\x1b[0'{")
+    motion(mut t, 0, 0)
+    assert engine.tests.common.reply(mut t) == "" // DECSLE 0 drops the rectangle
+}

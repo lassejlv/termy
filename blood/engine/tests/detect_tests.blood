@@ -1,0 +1,112 @@
+/// Link detection on the screen: soft wraps, wide characters, OSC 8, the shell's directory.
+namespace engine.tests.detect
+
+priv fn p(t: engine.terminal.Terminal, y: u16, col: u16) -> engine.search.Point {
+    engine.search.Point {
+        line: t.viewport_line(y),
+        col,
+    }
+}
+
+/// The link at a cell where there must be one.
+priv fn found(t: engine.terminal.Terminal, at: engine.search.Point) -> engine.detect.Detected {
+    let d = t.detect_at(at, engine.detect.DetectOptions {})
+    assert d is .Some(_)
+    d ?? engine.detect.Detected { kind: .Url, start: at, end: at, target: "", candidates: [], line: .None, column: .None }
+}
+
+test "a path resolves against the reported directory" {
+    let t = engine.tests.common.run(
+        40,
+        4,
+        "\x1b]7;file://host/home/me/proj\x07  --> src/main.rs:10:5",
+    )
+    assert t.cwd() == .Some("/home/me/proj")
+    let d = found(t, p(t, 0, 8))
+    assert d.kind == engine.detect.Kind.Path
+    assert (d.start, d.end) == (p(t, 0, 6), p(t, 0, 21))
+    assert d.target == "src/main.rs"
+    assert d.candidates == ["/home/me/proj/src/main.rs"]
+    assert (d.line, d.column) == (.Some(10), .Some(5))
+    assert d.contains(p(t, 0, 21))
+    // Off the span, on the arrow.
+    assert t.detect_at(p(t, 0, 3), engine.detect.DetectOptions {}) is .None
+    // Without a directory a relative path has nowhere to be.
+    let t = engine.tests.common.run(40, 4, "src/main.rs")
+    let d = found(t, p(t, 0, 0))
+    assert d.candidates.is_empty()
+}
+
+test "a soft wrapped url is one link" {
+    let url = "https://example.com/a/very/long/path?q=1"
+    let t = engine.tests.common.run(16, 5, "see $url ok")
+    for (y, x) in [(0u16, 4u16), (1, 3), (2, 0), (2, 11)] {
+        let d = found(t, p(t, y, x))
+        assert d.target == url // at {y},{x}
+        assert (d.start, d.end) == (p(t, 0, 4), p(t, 2, 11))
+    }
+    assert t.detect_at(p(t, 2, 13), engine.detect.DetectOptions {}) is .None
+}
+
+test "wide characters map to their cells" {
+    let t = engine.tests.common.run(40, 3, "開く 日本語/ファイル.txt です")
+    // 開く is 4 columns, then a space: the path starts at column 5.
+    let d = found(t, p(t, 0, 6))
+    assert d.target == "日本語/ファイル.txt"
+    assert d.start == p(t, 0, 5)
+    // 日本語 6 + / 1 + ファイル 8 + .txt 4: the last cell is column 23.
+    assert d.end == p(t, 0, 23)
+    // The spacer half of a wide character belongs to it.
+    assert t.detect_at(p(t, 0, 6), engine.detect.DetectOptions {}) == t.detect_at(p(t, 0, 5), engine.detect.DetectOptions {})
+    let t = engine.tests.common.run(40, 3, "x src/👍🏽/a.txt")
+    let d = found(t, p(t, 0, 2))
+    assert d.target == "src/👍🏽/a.txt"
+    assert d.end == p(t, 0, 13)
+}
+
+test "osc8 hyperlinks win" {
+    let t = engine.tests.common.run(
+        60,
+        3,
+        "\x1b]8;;https://a.example\x07https://b.example\x1b]8;;\x07 https://c.example",
+    )
+    assert t.detect_at(p(t, 0, 3), engine.detect.DetectOptions {}) is .None
+    let d = found(t, p(t, 0, 20))
+    assert d.target == "https://c.example"
+    let all = t.detect_viewport(engine.detect.DetectOptions {})
+    assert all.len() == 1
+    assert all[0].target == "https://c.example"
+}
+
+test "the viewport lists every link top to bottom" {
+    let t = engine.tests.common.run(
+        24,
+        4,
+        "old https://gone.example\r\nsrc/a.rs:1 x\r\nhttps://example.com/b\r\nplain\r\nREADME.md",
+    )
+    let list: Vec<(engine.detect.Kind, str, u64)> = []
+    for d in t.detect_viewport(engine.detect.DetectOptions {}) {
+        list.push((d.kind, d.target.clone(), d.start.line - t.viewport_line(0)))
+    }
+    assert list == [(engine.detect.Kind.Path, "src/a.rs", 0), (engine.detect.Kind.Url, "https://example.com/b", 1), (engine.detect.Kind.Path, "README.md", 3)]
+    let urls = engine.detect.DetectOptions {
+        urls: true,
+        paths: false,
+    }
+    assert t.detect_viewport(urls).len() == 1
+    assert t.detect_at(p(t, 3, 0), urls) is .None
+}
+
+test "a link wrapping into the viewport is listed whole" {
+    let t = engine.tests.common.run(10, 2, "https://example.com/x\r\nend")
+    // The URL fills rows 0..=2; row 2 and `end` are on screen.
+    let all = t.detect_viewport(engine.detect.DetectOptions {})
+    assert all.len() == 1
+    assert all[0].target == "https://example.com/x"
+    assert all[0].start.line < t.viewport_line(0)
+}
+
+test "reset keeps the directory" {
+    let t = engine.tests.common.run(20, 2, "\x1b]7;file://h/tmp\x07\x1bc")
+    assert t.cwd() == .Some("/tmp")
+}
