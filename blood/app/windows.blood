@@ -80,6 +80,42 @@ priv fn App.deliver(mut a: App, i: u64, move msg: Msg, now: u64) needs { app.tx.
     a.windows[i].tx.wake = .None
 }
 
+/// Runs the windows until the last one closes. Status 2 when the machine has no display or Vulkan
+/// driver.
+pub fn run(move config: engine.config.Config, move notice: Option<app.reload.Notice>, move launches: Vec<server.desktop.Launch>) -> u8
+    needs { app.tx.Sys }
+{
+    let r = ui.app.Runner.open<u32, Msg>()
+    defer r.close()
+    let a = App { started: std.sys.Clock.now() }
+    let notice = move notice
+    for launch in move launches {
+        let fonts = app.metrics.Fonts {}
+        let term = Term.new(config.clone(), app.metrics.Metrics.measure(config, 1.0, mut fonts))
+        term.launch = .Some(move launch)
+        term.notice = std.mem.take(mut notice)
+        a.open(move term)
+    }
+    while r.next(mut a, { a, mut sh => shell(a, mut sh) }, { id, a, mut v =>
+        if a.place(id) is .Some(i) { app.view.view(a.windows[i].term, mut v) }
+    }, { mut a, from, move msg, mut cmds => turn(mut a, from, move msg, std.sys.Clock.now(), mut cmds) }) {
+        let i: u64 = 0
+        while i < a.windows.len() {
+            if !a.windows[i].ready && !r.is_open(a.windows[i].id) {
+                std.sys.Stdio.eprintln("termy: no window: is there a display and a Vulkan driver?")
+                return 2u8
+            }
+            if a.settle(i, mut r) { i += 1 }
+        }
+        if a.windows.is_empty() { r.request_quit() }
+    }
+    while a.windows.try_pop() is .Some(w) {
+        let Open { term, .. } = move w
+        term.close()
+    }
+    0u8
+}
+
 /// The host window opened: its fonts, its handle and its first terminal.
 priv fn App.begin(mut a: App, i: u64, mut r: ui.app.Runner<u32, Msg>) needs { app.tx.Sys } {
     let id = a.windows[i].id
@@ -88,6 +124,39 @@ priv fn App.begin(mut a: App, i: u64, mut r: ui.app.Runner<u32, Msg>) needs { ap
     if a.windows[i].term.handle is .Some(h) { h.attach(host) }
     a.windows[i].term.fonts.attach(host)
     r.invalidate(id)
+}
+
+/// Carries out what a window's handlers asked for. False when the window is gone.
+priv fn App.settle(mut a: App, i: u64, mut r: ui.app.Runner<u32, Msg>) -> bool needs { app.tx.Sys } {
+    let id = a.windows[i].id
+    if !a.windows[i].ready { a.begin(i, mut r) }
+    let tx = std.mem.replace(mut a.windows[i].tx, app.tx.Tx { window: id, scale: a.windows[i].tx.scale, displays: a.windows[i].tx.displays.clone() })
+    if tx.title is .Some(title) { a.windows[i].term.title = title.clone() }
+    if tx.copied is .Some(text) { let _ = r.with_window(id) { mut sh => let _ = sh.clipboard_write(text) } }
+    if tx.resize is .Some((w, h)) { let _ = r.with_window(id) { mut sh => let _ = sh.set_logical_size(w.round().to_u32(), h.round().to_u32()) } }
+    for url in tx.urls { open_with_system(url) }
+    if tx.paste {
+        let text = ""
+        let _ = r.with_window(id) { mut sh => text = sh.clipboard_read() ?? "" }
+        if !text.is_empty() { a.tell(i, .Paste { text: move text }, mut r) }
+    }
+    for read in tx.reads {
+        let text: Option<str> = .None
+        let _ = r.with_window(id) { mut sh => text = sh.clipboard_read() }
+        a.tell(i, .Clipboard { read, text: move text }, mut r)
+    }
+    a.show_pointer(i, mut r)
+    let app.tx.Tx { quit, close, open, .. } = move tx
+    for launch in move open {
+        let term = Term.new(a.windows[i].term.config.clone(), a.windows[i].term.metrics)
+        term.launch = .Some(move launch)
+        a.open(move term)
+    }
+    if quit { r.request_quit() }
+    if !close { return true }
+    let Open { term, .. } = a.windows.remove(i) catch { std.NotFound {} => return true }
+    term.close()
+    false
 }
 
 /// Delivers what the host answered between turns.

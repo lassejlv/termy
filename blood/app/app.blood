@@ -364,7 +364,6 @@ priv fn on_window(mut s: Term, info: ui.WindowInfo, mut tx: app.tx.Tx) needs { a
 
 pub fn on_focus(mut s: Term, focused: bool, mut tx: app.tx.Tx) needs { app.tx.Sys } {
     s.focused = focused
-    if s.client is .Some(client) { client.set_focused(focused) }
     if focused { s.tabs[s.active].attention = false } else {
         s.taken.clear()
         s.tab_hints = false
@@ -372,4 +371,15 @@ pub fn on_focus(mut s: Term, focused: bool, mut tx: app.tx.Tx) needs { app.tx.Sy
     s.touch(tx)
     if focused { s.flash(false) }
     let _ = s.send_with { modes, mut out => engine.input.encode_focus(focused, modes, mut out) }
+}
+
+/// Lets go of what a closed window held: its session and the threads that reach it.
+pub fn Term.close(move s: Term) needs { app.tx.Sys } {
+    let s = move s
+    if move std.mem.take(mut s.watch) is .Some(w) { w.close() }
+    if s.trace is .Some(t) { t.write() }
+    if move std.mem.take(mut s.handle) is .Some(h) {
+        h.attach(0)
+        h.close()
+    }
 }

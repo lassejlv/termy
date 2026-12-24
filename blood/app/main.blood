@@ -6,6 +6,29 @@ namespace app
 
 const USAGE: str = "Usage: termy [--new-tab] [--working-directory DIR | DIR] [-e PROGRAM ARGS...]\n       termy server --help  Manage the local server\n       termy ctl --help     Control sessions, tabs and panes\n\n"
 
+pub fn main() -> u8 { provide { app.tx.Sys } { start() } }
+
+priv fn start() -> u8 needs { app.tx.Sys } {
+    let args = std.os.args()
+    if !args.is_empty() && (args[0] == "-h" || args[0] == "--help") {
+        let _: Option<()> = try std.sys.Stdio.write_out(USAGE)
+        return 0u8
+    }
+    let after = relaunched_after()
+    let asked = app.platform.launch.Launch.initial(args, .None, after) catch {
+        e => {
+            std.sys.Stdio.eprintln("termy: ${e.why}")
+            return 2u8
+        }
+    }
+    let app.platform.launch.Launch { dir, command, tab } = move asked
+    let launch = server.desktop.Launch { cwd: move dir, command: move command, new_tab: tab }
+    let (config, warnings) = engine.config.Config.load()
+    let path = engine.config.Config.default_path() ?? "config"
+    for warning in warnings { std.sys.Stdio.eprintln("termy: $path:$warning") }
+    app.app.run(move config, first_notice(warnings), [move launch])
+}
+
 /// The process a restart waits for (`RUNE_RELAUNCH_AFTER`).
 priv fn relaunched_after() -> Option<u32> needs { std.sys.Env } {
     let .Some(text) = std.sys.Env.var("RUNE_RELAUNCH_AFTER") else { return .None }
