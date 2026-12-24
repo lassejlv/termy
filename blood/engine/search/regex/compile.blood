@@ -1,0 +1,288 @@
+/// Pattern to program: a Thompson NFA whose `Split`s list the preferred branch first, which
+/// gives leftmost-first matches (as Perl and Rust's regex) with greedy and lazy repetition.
+/// Also finds what the scan skips ahead with: the literals a match starts with, and the code
+/// points it can start with.
+namespace engine.search.regex
+
+pub enum Inst {
+    Char(u32),
+    /// A case-insensitive character, folded: matches what folds to it.
+    Fold(u32),
+    Any,
+    Class(Box<Class>),
+    Look(Look),
+    /// Try both, the first first.
+    Split(u32, u32),
+    Jmp(u32),
+    Match,
+}
+
+pub struct Program {
+    insts: Vec<Inst>,
+    /// Every match starts with one of these printable ASCII literals (folded when
+    /// `prefix_fold`); empty when there are none.
+    prefixes: Vec<Vec<u8>> = [],
+    prefix_fold: bool = false,
+    /// The instructions that can read a match's first code point, when a match can't be
+    /// empty and doesn't start with `Any`: where none accepts the code point, no match
+    /// starts.
+    first: Option<Vec<Inst>> = .None,
+    /// The ASCII code points `first` accepts, a bit each.
+    first_ascii: [u64; 2] = [0, 0],
+    /// When every match runs through the assertions `.0`, then reads the one prefix (which
+    /// can't start again inside itself) and goes on at `.1`: a thread can start there, past
+    /// the prefix the scan found.
+    seed: Option<(Vec<Look>, u32)> = .None,
+}
+
+/// Whether a match could start with the code point `content` of a cell (a blank is a
+/// space).
+@inline
+pub fn Program.may_start_content(p: Program, content: u32) -> bool {
+    let content = if content == 0 { 0x20 } else { content }
+    if content < 128 { return p.first_ascii[(content / 64).to_u64()] & 1u64 << (content % 64) != 0 }
+    engine.text.is_scalar(content) && p.may_start(content)
+}
+
+/// Whether a match could start with `c` (always without a first set).
+@inline
+pub fn Program.may_start(p: Program, c: u32) -> bool {
+    let .Some(first) = p.first else { return true }
+    for i in 0..first.len() {
+        let hit = match first[i] {
+            .Char(want) => c == want,
+            .Fold(want) => fold(c) == want,
+            .Class(class) => class.view().matches(c),
+            _ => true,
+        }
+        if hit { return true }
+    }
+    false
+}
+
+pub fn compile(node: Node, len: u64) -> Program fails { RegexError } {
+    let c = Compiler { work: MAX_INSTS * 8, len }
+    c.node(node)?
+    let _ = c.push(.Match)?
+    let Compiler { insts, .. } = move c
+    let program = Program { insts }
+    let fold: Option<bool> = .None
+    if move literals(node, mut fold) is .Some((set, _)) {
+        if set.all({ p => !p.is_empty() }) {
+            program.prefixes = move set
+            program.prefix_fold = fold ?? false
+        }
+    }
+    program.seed = seed(program)
+    program.first = first(program.insts)
+    for b in 0..128u32 {
+        if program.may_start(b) { program.first_ascii[(b / 64).to_u64()] |= 1u64 << (b % 64) }
+    }
+    program
+}
+
+struct Compiler {
+    work: u64,
+    insts: Vec<Inst> = [],
+    /// The pattern's length, where a size error points.
+    len: u64,
+}
+
+priv fn Compiler.push(mut c: Compiler, move inst: Inst) -> u32 fails { RegexError } {
+    if c.insts.len() >= MAX_INSTS { fail wrong(c.len, "pattern too large (over 10000 steps when compiled)") }
+    c.insts.push(move inst)
+    c.next() - 1
+}
+
+priv fn Compiler.next(c: Compiler) -> u32 { c.insts.len().to_u32() }
+
+priv fn Compiler.node(mut c: Compiler, node: Node) fails { RegexError } {
+    // Empty repetitions emit no instructions, and a class may clone many ranges.
+    let cost = match node {
+        .Class(class) => 1 + class.ranges.len() + class.perls.len(),
+        _ => 1,
+    }
+    if c.work < cost { fail wrong(c.len, "pattern too large to compile") }
+    c.work -= cost
+    match node {
+        .Empty => {}
+        .Char(cp, false) => { let _ = c.push(.Char(cp))? }
+        .Char(cp, true) => { let _ = c.push(.Fold(cp))? }
+        .Any => { let _ = c.push(.Any)? }
+        .Class(class) => { let _ = c.push(.Class(Box.new(class.clone())))? }
+        .Look(look) => { let _ = c.push(.Look(look))? }
+        .Concat(items) => for item in items { c.node(item)? },
+        .Alt(branches) => {
+            // split L1, next; L1: a; jmp end; next: split L2, ...; last branch; end:
+            let jumps: Vec<u32> = []
+            for i in 0..branches.len() - 1 {
+                let split = c.push(.Split(0, 0))?
+                c.node(branches[i])?
+                jumps.push(c.push(.Jmp(0))?)
+                c.insts[split.to_u64()] = .Split(split + 1, c.next())
+            }
+            c.node(branches[branches.len() - 1])?
+            for j in jumps { c.insts[j.to_u64()] = .Jmp(c.next()) }
+        }
+        .Repeat { node, min, max, greedy } => c.repeat(node.view(), min, max, greedy)?,
+    }
+}
+
+/// A split that prefers `body` when greedy.
+priv fn split(greedy: bool, body: u32, out: u32) -> Inst { if greedy { .Split(body, out) } else { .Split(out, body) } }
+
+priv fn Compiler.repeat(mut c: Compiler, node: Node, min: u32, max: Option<u32>, greedy: bool) fails { RegexError } {
+    if max is .Some(max) {
+        for _ in 0..min { c.node(node)? }
+        let splits: Vec<u32> = []
+        for _ in min..max {
+            splits.push(c.push(.Split(0, 0))?)
+            c.node(node)?
+        }
+        for s in splits { c.insts[s.to_u64()] = split(greedy, s + 1, c.next()) }
+    } else if min == 0 && !nullable(node) {
+        // L: split body, end; body; jmp L; end:
+        let l = c.push(.Split(0, 0))?
+        c.node(node)?
+        let _ = c.push(.Jmp(l))?
+        c.insts[l.to_u64()] = split(greedy, l + 1, c.next())
+    } else if min == 0 {
+        // `(e+)?` for a body that can match nothing, as Rust's regex compiles it, so
+        // an iteration that matched nothing ends the loop where Perl's would.
+        let l = c.push(.Split(0, 0))?
+        c.node(node)?
+        let s = c.push(.Split(0, 0))?
+        c.insts[l.to_u64()] = split(greedy, l + 1, s + 1)
+        c.insts[s.to_u64()] = split(greedy, l + 1, s + 1)
+    } else {
+        for _ in 1..min { c.node(node)? }
+        // L: body; split L, end
+        let l = c.next()
+        c.node(node)?
+        let s = c.push(.Split(0, 0))?
+        c.insts[s.to_u64()] = split(greedy, l, s + 1)
+    }
+}
+
+/// The reading instructions reachable from the start without reading, assuming every
+/// assertion holds; `.None` when the program can match without reading or reads `Any`.
+priv fn first(insts: Vec<Inst>) -> Option<Vec<Inst>> {
+    let seen: Vec<bool> = Vec.filled(insts.len(), false)
+    let stack: Vec<u32> = [0]
+    let out: Vec<Inst> = []
+    while stack.try_pop() is .Some(pc) {
+        let at = pc.to_u64()
+        if seen[at] { continue }
+        seen[at] = true
+        match insts[at] {
+            .Jmp(to) => stack.push(to),
+            .Split(a, b) => {
+                stack.push(a)
+                stack.push(b)
+            }
+            .Look(_) => stack.push(pc + 1),
+            .Match | .Any => return .None,
+            .Char(_) | .Fold(_) | .Class(_) => out.push(insts[at].clone()),
+        }
+    }
+    .Some(move out)
+}
+
+/// The assertions and the first instruction after the prefix, when the program starts with
+/// assertions and then reads exactly the prefix, and the prefix can't overlap itself.
+priv fn seed(program: Program) -> Option<(Vec<Look>, u32)> {
+    if program.prefixes.len() != 1 { return .None }
+    let prefix = program.prefixes[0].view_of()
+    let len = prefix.len()
+    for k in 1..len { if prefix[k..] == prefix[..len - k] { return .None } }
+    let pc: u64 = 0
+    let lead: Vec<Look> = []
+    while program.insts[pc] is .Look(look) {
+        lead.push(look)
+        pc += 1
+    }
+    for byte in prefix {
+        let reads = match program.insts[pc] {
+            .Char(c) => !program.prefix_fold && c == byte.to_u32(),
+            .Fold(c) => program.prefix_fold && c == byte.to_u32(),
+            _ => false,
+        }
+        if !reads { return .None }
+        pc += 1
+    }
+    .Some((move lead, pc.to_u32()))
+}
+
+/// Whether `node` can match without reading anything.
+priv fn nullable(node: Node) -> bool {
+    match node {
+        .Empty | .Look(_) => true,
+        .Char(_, _) | .Any | .Class(_) => false,
+        .Concat(items) => {
+            for item in items { if !nullable(item) { return false } }
+            true
+        }
+        .Alt(branches) => {
+            for branch in branches { if nullable(branch) { return true } }
+            false
+        }
+        .Repeat { node, min, .. } => min == 0 || nullable(node.view()),
+    }
+}
+
+/// Most literal prefixes the scan checks a candidate against, and their longest length.
+const MAX_PREFIXES: u64 = 8
+const MAX_PREFIX_LEN: u64 = 16
+
+/// The literal starts of `node`'s matches (printable ASCII), and whether they are whole
+/// matches (so what follows `node` extends them); `.None` past the limits or on mixed folding.
+priv fn literals(node: Node, mut fold: Option<bool>) -> Option<(Vec<Vec<u8>>, bool)> {
+    match node {
+        .Empty | .Look(_) => .Some(([[]], true)),
+        .Char(c, f) if c >= ' ' && c <= '~' && fold != .Some(!f) => {
+            fold = .Some(f)
+            .Some(([[c.to_u8()]], true))
+        }
+        .Concat(items) => {
+            let set: Vec<Vec<u8>> = [[]]
+            for item in items {
+                let .Some((next, whole)) = literals(item, mut fold) else { return .None }
+                let .Some(crossed) = cross(set, next) else { return .None }
+                set = move crossed
+                if !whole { return .Some((move set, false)) }
+            }
+            .Some((move set, true))
+        }
+        .Alt(branches) => {
+            let set: Vec<Vec<u8>> = []
+            let all_whole = true
+            for branch in branches {
+                let .Some((next, whole)) = literals(branch, mut fold) else { return .None }
+                all_whole = all_whole && whole
+                set.append_move(move next)
+            }
+            set.sort()
+            set.dedup()
+            if set.len() > MAX_PREFIXES { return .None }
+            .Some((move set, all_whole))
+        }
+        _ => .Some(([[]], false)),
+    }
+}
+
+/// Every `a` followed by every `b`, cut to the longest prefix length.
+priv fn cross(a: Vec<Vec<u8>>, b: Vec<Vec<u8>>) -> Option<Vec<Vec<u8>>> {
+    if a.len() * b.len() > MAX_PREFIXES { return .None }
+    let out: Vec<Vec<u8>> = []
+    for x in a {
+        for y in b {
+            let v = x.clone()
+            v.push_bytes(y)
+            v.truncate(MAX_PREFIX_LEN)
+            out.push(move v)
+        }
+    }
+    out.sort()
+    out.dedup()
+    .Some(move out)
+}

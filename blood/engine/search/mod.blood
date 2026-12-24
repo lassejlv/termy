@@ -47,3 +47,67 @@ pub enum Direction {
     /// Toward older lines.
     Backward,
 }
+
+/// A prepared search: a piece of text, or a regular expression.
+pub struct Query {
+    /// The text as code points, folded when `fold`.
+    chars: Vec<u32>,
+    /// KMP fallback lengths for overlapping literal matches.
+    prefix: Vec<u64>,
+    fold: bool,
+    /// The text as bytes when it is all printable ASCII (folded when `fold`).
+    ascii: Option<Vec<u8>>,
+    /// A regular expression instead of text.
+    regex: Option<Box<engine.search.regex.Regex>>,
+}
+
+/// `.None` for empty text.
+pub fn Query.new(text: str, case: Case) -> Option<Query> {
+    if text.is_empty() { return .None }
+    let chars = engine.text.scalars(text)
+    let fold = match case {
+        .Sensitive => false,
+        .Insensitive => true,
+        .Smart => !chars.any({ c => engine.text.is_uppercase(c) }),
+    }
+    if fold { for c in mut chars { c = fold_char(c) } }
+    let printable = chars.all({ c => c >= ' ' && c <= '~' && !(fold && c == 'k') })
+    let ascii: Option<Vec<u8>> = if printable { .Some([c.to_u8() for c in chars]) } else { .None }
+    .Some(Query { prefix: prefixes(chars), chars, fold, ascii, regex: .None })
+}
+
+/// A regular expression (see the search section of `ARCHITECTURE.md`). `Smart` case is insensitive
+/// unless a literal in the pattern has an uppercase letter; `(?i)` and `(?-i)` change it
+/// inside the pattern. An empty pattern is an error.
+pub fn Query.regex(pattern: str, case: Case) -> Query fails { engine.search.regex.RegexError } {
+    let fold: Option<bool> = match case {
+        .Sensitive => .Some(false),
+        .Insensitive => .Some(true),
+        .Smart => .None,
+    }
+    let regex = engine.search.regex.Regex.new(pattern, fold)?
+    // Plain text that can't overlap itself has the same matches as a literal search,
+    // which is faster.
+    if regex.literal is .Some((text, fold)) {
+        let prefix = prefixes(engine.text.scalars(text))
+        if prefix[prefix.len() - 1] == 0 {
+            if move Query.new(text, if fold { .Insensitive } else { .Sensitive }) is .Some(query) { return query }
+        }
+    }
+    Query { chars: [], prefix: [], fold: false, ascii: .None, regex: .Some(Box.new(move regex)) }
+}
+
+priv fn prefixes(chars: [u32]) -> Vec<u64> {
+    let prefix: Vec<u64> = Vec.filled(chars.len(), 0)
+    let n: u64 = 0
+    for i in 1..chars.len() {
+        while n > 0 && chars[i] != chars[n] { n = prefix[n - 1] }
+        if chars[i] == chars[n] { n += 1 }
+        prefix[i] = n
+    }
+    prefix
+}
+
+/// `c` lowercased when that is one code point.
+@inline
+pub fn fold_char(c: u32) -> u32 { engine.text.lower(c) ?? c }

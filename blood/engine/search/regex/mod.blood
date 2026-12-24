@@ -1,0 +1,133 @@
+/// Regular expressions for search: a pattern (`parse.blood`) compiled to a Thompson NFA
+/// (`compile.blood`) and run by a Pike VM (`vm.blood`), so time is linear in the text times the
+/// pattern's size and no pattern can make it backtrack. Matching runs over the code points of
+/// a logical line (`scan.blood`) and only starts and ends on cell boundaries.
+///
+/// Case-insensitive matching folds each code point to its lowercase form when that is one
+/// code point, as the literal search does. `\d` is a decimal digit in any script (Unicode
+/// Nd); `\s` is Unicode white space; `\w` is Unicode letters and numbers, marks, `_` and the
+/// other connector punctuation.
+namespace engine.search.regex
+
+/// Most instructions a compiled pattern may have; `a{1000}{1000}` is refused, not built.
+const MAX_INSTS: u64 = 10_000
+
+/// A pattern the regex syntax doesn't accept: what is wrong and where (a byte offset into
+/// the pattern).
+@derive(Eq)
+pub struct RegexError { pos: u64, msg: str }
+
+impl std.Show for RegexError {
+    fn show(x: Self, mut s: str) { s.push("${x.msg} at byte ${x.pos}") }
+}
+
+/// A compiled pattern.
+pub struct Regex {
+    program: Program,
+    /// The text the pattern matches when it is plain text, and whether case-insensitively.
+    literal: Option<(str, bool)>,
+}
+
+/// Compiles `pattern`; `fold` is the case-insensitive flag before any `(?i)`, or `.None`
+/// for smart case (insensitive unless a literal has an uppercase letter).
+pub fn Regex.new(pattern: str, fold: Option<bool>) -> Regex fails { RegexError } {
+    if pattern.is_empty() { fail RegexError { pos: 0, msg: "empty pattern" } }
+    let parsed = parse(pattern, fold ?? false)?
+    if fold is .None && !parsed.uppercase { parsed = parse(pattern, true)? }
+    let program = compile(parsed.node, pattern.len())?
+    Regex { program, literal: literal(parsed.node) }
+}
+
+/// `c` lowercased when that is one code point.
+@inline
+pub fn fold(c: u32) -> u32 { engine.search.fold_char(c) }
+
+/// `\w`: letters, digits, marks, joiners and connector punctuation.
+@inline
+pub fn is_word(c: u32) -> bool {
+    if c < 0x80 { return std.text.is_ascii_alnum(c.to_u8()) || c == '_' }
+    if std.text.is_alphanumeric(std.text.Char(c)) { return true }
+    if c == 0x203f || c == 0x2040 || c == 0x2054 || c == 0xfe33 || c == 0xfe34 || c == 0xff3f { return true }
+    if c >= 0xfe4d && c <= 0xfe4f { return true }
+    engine.width.props(c).class() is .Extend | .ExtendNoConjunct | .Linker | .Zwj | .SpacingMark
+}
+
+/// The text a pattern of plain characters (all folded or none) matches.
+priv fn literal(node: Node) -> Option<(str, bool)> {
+    let text = ""
+    match node {
+        .Char(c, fold) => {
+            text.push_char(std.text.Char(c))
+            .Some((text, fold))
+        }
+        .Concat(items) => {
+            let first: Option<bool> = .None
+            for item in items {
+                let .Char(c, fold) = item else { return .None }
+                if first == .Some(!fold) { return .None }
+                first = .Some(fold)
+                text.push_char(std.text.Char(c))
+            }
+            .Some((text, first ?? false))
+        }
+        _ => .None,
+    }
+}
+
+/// The zero of every run of ten decimal digits (general category Nd) in Unicode 17, from
+/// UnicodeData.txt.
+const DIGIT_ZEROS: [u32; 77] = [
+    0x30, 0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6, 0xd66,
+    0xde6, 0xe50, 0xed0, 0xf20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80, 0x1a90,
+    0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0, 0xaa50, 0xabf0, 0xff10,
+    0x104a0, 0x10d30, 0x10d40, 0x11066, 0x110f0, 0x11136, 0x111d0, 0x112f0, 0x11450, 0x114d0,
+    0x11650, 0x116c0, 0x116d0, 0x116da, 0x11730, 0x118e0, 0x11950, 0x11bf0, 0x11c50, 0x11d50,
+    0x11da0, 0x11de0, 0x11f50, 0x16130, 0x16a60, 0x16ac0, 0x16b50, 0x16d70, 0x1ccf0, 0x1d7ce,
+    0x1d7d8, 0x1d7e2, 0x1d7ec, 0x1d7f6, 0x1e140, 0x1e2f0, 0x1e4f0, 0x1e5f1, 0x1e950, 0x1fbf0,
+]
+
+/// `\d`: a decimal digit in any script.
+@inline
+pub fn is_digit(c: u32) -> bool {
+    if c < 0x80 { return c >= '0' && c <= '9' }
+    let lo: u64 = 0
+    let hi = DIGIT_ZEROS.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if DIGIT_ZEROS[mid] <= c { lo = mid + 1 } else { hi = mid }
+    }
+    lo > 0 && c - DIGIT_ZEROS[lo - 1] < 10
+}
+
+priv fn perl_matches(perl: Perl, c: u32) -> bool {
+    match perl {
+        .Digit => is_digit(c),
+        .Word => is_word(c),
+        .Space => std.text.is_whitespace(std.text.Char(c)),
+    }
+}
+
+priv fn Class.contains_raw(class: Class, c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = class.ranges.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if class.ranges[mid].1 < c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < class.ranges.len() && class.ranges[lo].0 <= c { return true }
+    for p in class.perls { if perl_matches(p.0, c) != p.1 { return true } }
+    false
+}
+
+/// Whether the class matches `c`; a case-insensitive class also through `c`'s other
+/// case.
+@inline
+pub fn Class.matches(class: Class, c: u32) -> bool {
+    let hit = class.contains_raw(c)
+    if !hit && class.fold {
+        let lower = fold(c)
+        hit = lower != c && class.contains_raw(lower)
+        if !hit && engine.text.upper(c) is .Some(u) { hit = u != c && class.contains_raw(u) }
+    }
+    hit != class.negated
+}

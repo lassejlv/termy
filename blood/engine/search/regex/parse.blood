@@ -1,0 +1,470 @@
+/// The pattern syntax: a subset of Rust's `regex` crate that covers what people type into a
+/// terminal's search field. Literals and escapes, `.`, classes with ranges, negation and
+/// `\d \w \s` (and their negations), the anchors `^ $ \A \z \b \B`, groups (plain,
+/// non-capturing, named), alternation, the quantifiers `* + ? {m} {m,} {m,n}` greedy or lazy,
+/// and the `i` flag (`(?i)`, `(?-i)`, `(?i:...)`). A `{` or `}` that doesn't form a
+/// quantifier is a literal, as in most other tools. Backreferences, lookaround, `\p{..}`
+/// classes, nested classes and set operations are reported as errors.
+namespace engine.search.regex
+
+/// Most repetitions a `{m,n}` asks for.
+const MAX_REPEAT: u64 = 1000
+/// Deepest group nesting.
+const MAX_DEPTH: u64 = 96
+
+pub enum Node {
+    Empty,
+    /// A code point; folded (the flag true) when the case-insensitive flag is on.
+    Char(u32, bool),
+    Any,
+    Class(Class),
+    Look(Look),
+    Concat(Vec<Node>),
+    Alt(Vec<Node>),
+    Repeat { node: Box<Node>, min: u32, max: Option<u32>, greedy: bool },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Look {
+    /// `^`, `\A`: the start of the line.
+    Start,
+    /// `$`, `\z`: the end of the line.
+    End,
+    WordBoundary,
+    NotWordBoundary,
+    /// `\<`: a word starts here.
+    WordStart,
+    /// `\>`: a word ends here.
+    WordEnd,
+}
+
+/// `\d`, `\w`, `\s` and their negations.
+@derive(Copy, Eq, Show)
+pub enum Perl { Digit, Word, Space }
+
+@derive(Eq)
+pub struct Class {
+    /// Inclusive ranges, sorted and merged.
+    ranges: Vec<(u32, u32)> = [],
+    /// Perl classes in the set, each possibly negated.
+    perls: Vec<(Perl, bool)> = [],
+    negated: bool = false,
+    /// Case-insensitive: a character also matches through its other case.
+    fold: bool = false,
+}
+
+/// A parsed pattern and whether it has an uppercase letter among its literals (for smart
+/// case; escapes like `\W` don't count).
+pub struct Parsed { node: Node, uppercase: bool }
+
+pub fn parse(pattern: str, fold: bool) -> Parsed fails { RegexError } {
+    if pattern.len() > 64 * 1024 { fail wrong(0, "pattern too large") }
+    let p = Parser { src: pattern.clone(), fold }
+    let node = p.alternation()?
+    // Only an unmatched ')' stops an alternation early.
+    if p.pos < p.src.len() { fail wrong(p.pos, "unopened group: ')' without '('") }
+    Parsed { node, uppercase: p.uppercase }
+}
+
+priv fn wrong(pos: u64, msg: str) -> RegexError { RegexError { pos, msg: msg.clone() } }
+
+struct Parser {
+    src: str,
+    pos: u64 = 0,
+    /// The case-insensitive flag where the parser is.
+    fold: bool,
+    depth: u64 = 0,
+    repeats: u64 = 0,
+    uppercase: bool = false,
+}
+
+priv fn Parser.peek(p: Parser) -> Option<u32> {
+    if p.pos < p.src.len() { .Some(std.text.scalar_at(p.src, p.pos)) } else { .None }
+}
+
+/// The code point after the next one.
+priv fn Parser.peek_second(p: Parser) -> Option<u32> {
+    if p.pos >= p.src.len() { return .None }
+    let at = p.pos + std.text.scalar_len(p.src.byte(p.pos))
+    if at < p.src.len() { .Some(std.text.scalar_at(p.src, at)) } else { .None }
+}
+
+priv fn Parser.bump(mut p: Parser) -> Option<u32> {
+    let .Some(c) = p.peek() else { return .None }
+    p.pos += std.text.scalar_len(p.src.byte(p.pos))
+    .Some(c)
+}
+
+/// Whether the next code point is `c`, an ASCII one.
+priv fn Parser.at(p: Parser, c: u8) -> bool { p.pos < p.src.len() && p.src.byte(p.pos) == c }
+
+priv fn Parser.eat(mut p: Parser, c: u8) -> bool {
+    if !p.at(c) { return false }
+    p.pos += 1
+    true
+}
+
+/// The first `c`, an ASCII one, from the position on.
+priv fn Parser.find(p: Parser, c: u8) -> Option<u64> {
+    for i in p.pos..p.src.len() { if p.src.byte(i) == c { return .Some(i) } }
+    .None
+}
+
+priv fn Parser.literal(mut p: Parser, c: u32) -> Node {
+    if engine.text.is_uppercase(c) { p.uppercase = true }
+    .Char(if p.fold { fold(c) } else { c }, p.fold)
+}
+
+priv fn Parser.alternation(mut p: Parser) -> Node fails { RegexError } {
+    let first = p.concat()?
+    if !p.at('|') { return first }
+    let branches: Vec<Node> = []
+    branches.push(move first)
+    while p.eat('|') { branches.push(p.concat()?) }
+    .Alt(move branches)
+}
+
+priv fn Parser.concat(mut p: Parser) -> Node fails { RegexError } {
+    let items: Vec<Node> = []
+    while p.pos < p.src.len() && !p.at('|') && !p.at(')') {
+        let previous = p.repeats
+        p.repeats = 0
+        match move p.atom()? {
+            .None => p.repeats = previous,
+            .Some(atom) => {
+                items.push(p.quantifiers(move atom)?)
+                p.repeats = std.num.max(p.repeats, previous)
+            }
+        }
+    }
+    if items.len() > 1 { return .Concat(move items) }
+    match move items.try_pop() {
+        .Some(one) => one,
+        .None => .Empty,
+    }
+}
+
+/// One atom, or `.None` for a flag group like `(?i)` that only changes flags.
+priv fn Parser.atom(mut p: Parser) -> Option<Node> fails { RegexError } {
+    let start = p.pos
+    let c = p.bump() ?? 0
+    match c {
+        '(' => return p.group(start)?,
+        '[' => return .Some(.Class(p.class(start)?)),
+        '.' => return .Some(.Any),
+        '^' => return .Some(.Look(.Start)),
+        '$' => return .Some(.Look(.End)),
+        '\\' => return .Some(p.escape(start)?),
+        '*' | '+' | '?' => fail wrong(start, "repetition operator missing expression"),
+        '{' if p.repetition_ahead(start) => fail wrong(start, "repetition operator missing expression"),
+        _ => {}
+    }
+    .Some(p.literal(c))
+}
+
+/// Whether the `{` at `start` opens a valid `{m}`, `{m,}` or `{m,n}`.
+priv fn Parser.repetition_ahead(p: Parser, start: u64) -> bool {
+    let i = start + 1
+    let commas: u64 = 0
+    while i < p.src.len() && (std.text.is_ascii_digit(p.src.byte(i)) || p.src.byte(i) == ',') {
+        if p.src.byte(i) == ',' { commas += 1 }
+        i += 1
+    }
+    i > start + 1 && i < p.src.len() && p.src.byte(i) == '}' && p.src.byte(start + 1) != ',' && commas <= 1
+}
+
+priv fn Parser.quantifiers(mut p: Parser, move atom: Node) -> Node fails { RegexError } {
+    let atom = move atom
+    loop {
+        let at = p.pos
+        let counts: (u32, Option<u32>) = (0, .None)
+        match p.peek() {
+            .Some('*') => {}
+            .Some('+') => counts = (1, .None),
+            .Some('?') => counts = (0, .Some(1)),
+            .Some('{') if p.repetition_ahead(at) => {}
+            _ => return atom,
+        }
+        if p.bump() == .Some('{') { counts = p.counts(at)? }
+        let greedy = !p.eat('?')
+        p.repeats += 1
+        if p.repeats > MAX_DEPTH { fail wrong(at, "repetitions nested too deep") }
+        atom = .Repeat { node: Box.new(move atom), min: counts.0, max: counts.1, greedy }
+    }
+}
+
+/// The digits `from..to` as a count.
+priv fn Parser.count(p: Parser, from: u64, to: u64, at: u64) -> u32 fails { RegexError } {
+    let n: u64 = 0
+    for i in from..to {
+        n = n * 10 + (p.src.byte(i) - '0').to_u64()
+        if n > MAX_REPEAT { fail wrong(at, "repetition count over 1000") }
+    }
+    n.to_u32()
+}
+
+/// The counts of a `{m}`, `{m,}` or `{m,n}` whose `{` (at `at`) was just read; reads
+/// through its `}`.
+priv fn Parser.counts(mut p: Parser, at: u64) -> (u32, Option<u32>) fails { RegexError } {
+    let from = p.pos
+    let close = p.find('}') ?? from
+    p.pos = close + 1
+    let comma = from
+    while comma < close && p.src.byte(comma) != ',' { comma += 1 }
+    let min = p.count(from, comma, at)?
+    if comma == close { return (min, .Some(min)) }
+    if comma + 1 == close { return (min, .None) }
+    let max = p.count(comma + 1, close, at)?
+    if max < min { fail wrong(at, "invalid repetition range: the minimum is over the maximum") }
+    (min, .Some(max))
+}
+
+/// After a `(` at `start`.
+priv fn Parser.group(mut p: Parser, start: u64) -> Option<Node> fails { RegexError } {
+    if p.depth >= MAX_DEPTH { fail wrong(start, "groups nested too deep") }
+    let outer = p.fold
+    if p.eat('?') {
+        let second = p.peek_second()
+        match p.peek() {
+            .Some(':') => p.pos += 1,
+            .Some('P') if second == .Some('<') => {
+                p.pos += 2
+                p.group_name(start)?
+            }
+            .Some('<') if second != .Some('=') && second != .Some('!') => {
+                p.pos += 1
+                p.group_name(start)?
+            }
+            .Some('=') | .Some('!') | .Some('<') => fail wrong(start, "lookaround is not supported"),
+            // `(?flags)`: changes the flags for the rest of the enclosing group.
+            _ => if p.flags(start)? { return .None },
+        }
+    }
+    p.depth += 1
+    let node = p.alternation()?
+    p.depth -= 1
+    p.fold = outer
+    if !p.eat(')') { fail wrong(start, "unclosed group") }
+    .Some(move node)
+}
+
+priv fn Parser.group_name(mut p: Parser, start: u64) fails { RegexError } {
+    let name_start = p.pos
+    while p.peek() is .Some(c) {
+        if c == '>' {
+            if p.pos == name_start { fail wrong(start, "empty group name") }
+            p.pos += 1
+            return
+        }
+        let named = std.text.is_alphanumeric(std.text.Char(c)) || c == '_' || c == '.' || c == '[' || c == ']'
+        if !named { fail wrong(p.pos, "invalid character in group name") }
+        let _ = p.bump()
+    }
+    fail wrong(start, "unclosed group name")
+}
+
+/// Flags after `(?`: true for `(?flags)`, false for `(?flags:` (the group goes on).
+priv fn Parser.flags(mut p: Parser, start: u64) -> bool fails { RegexError } {
+    let negate = false
+    let any = false
+    loop {
+        let at = p.pos
+        match p.bump() {
+            .Some('i') => {
+                p.fold = !negate
+                any = true
+            }
+            // Dot-matches-newline and multi-line change nothing: a line has no newlines
+            // and `^`/`$` already anchor at its ends.
+            .Some('s') | .Some('m') => any = true,
+            .Some('-') if !negate => negate = true,
+            .Some(':') if any || negate => return false,
+            .Some(')') if any => return true,
+            .Some('x') | .Some('U') | .Some('u') | .Some('R') => fail wrong(at, "only the i, m and s flags are supported"),
+            .Some(_) => fail wrong(at, "unrecognized flag"),
+            .None => fail wrong(start, "unclosed group"),
+        }
+    }
+}
+
+/// After a `\` at `start`, outside a class.
+priv fn Parser.escape(mut p: Parser, start: u64) -> Node fails { RegexError } {
+    let .Some(c) = p.bump() else { fail wrong(start, "incomplete escape at the end of the pattern") }
+    if perl(c) is .Some(class) { return .Class(Class { perls: [class] }) }
+    match c {
+        'b' => .Look(.WordBoundary),
+        'B' => .Look(.NotWordBoundary),
+        'A' => .Look(.Start),
+        'z' => .Look(.End),
+        '<' => .Look(.WordStart),
+        '>' => .Look(.WordEnd),
+        _ => {
+            let c = p.escaped_char(c, start)?
+            p.literal(c)
+        }
+    }
+}
+
+/// The character an escape that stands for one character means (`\.`, `\t`, `\x41`).
+priv fn Parser.escaped_char(mut p: Parser, c: u32, start: u64) -> u32 fails { RegexError } {
+    match c {
+        't' => 9,
+        'n' => 10,
+        'r' => 13,
+        'f' => 12,
+        'v' => 11,
+        'a' => 7,
+        'x' => p.hex(start, 2)?,
+        'u' => p.hex(start, 4)?,
+        'U' => p.hex(start, 8)?,
+        'k' => fail wrong(start, "backreferences are not supported"),
+        'p' | 'P' => fail wrong(start, "Unicode classes (\\p) are not supported"),
+        _ => {
+            if c >= '0' && c <= '9' { fail wrong(start, "backreferences are not supported") }
+            // ASCII punctuation or a space.
+            if c >= 0x20 && c < 0x7f && !std.text.is_ascii_alnum(c.to_u8()) { return c }
+            fail wrong(start, "unrecognized escape")
+        }
+    }
+}
+
+/// `\xHH`, `\uHHHH`, `\UHHHHHHHH` (`digits` hex digits) or `\x{H..}`.
+priv fn Parser.hex(mut p: Parser, start: u64, digits: u64) -> u32 fails { RegexError } {
+    let from = p.pos
+    let to = from
+    if p.eat('{') {
+        from += 1
+        let .Some(close) = p.find('}') else { fail wrong(start, "unclosed hex escape") }
+        to = close
+        p.pos = close + 1
+    } else {
+        for _ in 0..digits { if p.bump() is .None { fail wrong(start, "incomplete hex escape") } }
+        to = p.pos
+    }
+    if from == to || to - from > 8 { fail wrong(start, "invalid hex escape") }
+    let value: u32 = 0
+    for i in from..to {
+        let b = p.src.byte(i)
+        if !std.text.is_ascii_hexdigit(b) { fail wrong(start, "invalid hex escape") }
+        let digit = if b <= '9' { b - '0' } else { (b | 0x20) - 'a' + 10 }
+        value = value << 4 | digit.to_u32()
+    }
+    if !engine.text.is_scalar(value) { fail wrong(start, "hex escape is not a Unicode scalar value") }
+    value
+}
+
+/// After a `[` at `start`.
+priv fn Parser.class(mut p: Parser, start: u64) -> Class fails { RegexError } {
+    let class = Class { fold: p.fold }
+    class.negated = p.eat('^')
+    let first = true
+    loop {
+        let at = p.pos
+        let .Some(c) = p.bump() else { fail wrong(start, "unclosed character class") }
+        let lo = c
+        if c == ']' && !first { break }
+        if c == '[' {
+            if !p.at(':') { fail wrong(at, "nested classes are not supported; escape it: \\[") }
+            p.posix(at, mut class)?
+            first = false
+            continue
+        }
+        if (c == '&' || c == '-' || c == '~') && !first && p.peek() == .Some(c) {
+            fail wrong(at, "class set operations are not supported")
+        }
+        if c == '\\' {
+            let .Some(e) = p.bump() else { fail wrong(at, "incomplete escape") }
+            if perl(e) is .Some(set) {
+                class.perls.push(set)
+                first = false
+                continue
+            }
+            lo = p.escaped_char(e, at)?
+        }
+        first = false
+        let hi = lo
+        let second = p.peek_second()
+        if p.at('-') && second is .Some(_) && second != .Some(']') {
+            p.pos += 1
+            let at_hi = p.pos
+            let .Some(c) = p.bump() else { fail wrong(start, "unclosed character class") }
+            hi = c
+            if c == '[' { fail wrong(at_hi, "nested classes are not supported") }
+            if c == '\\' {
+                let .Some(e) = p.bump() else { fail wrong(at_hi, "incomplete escape") }
+                if perl(e) is .Some(_) { fail wrong(at_hi, "a range can't end in a class") }
+                hi = p.escaped_char(e, at_hi)?
+            }
+            if hi < lo { fail wrong(at, "invalid class range: the start is after the end") }
+        }
+        if engine.text.is_uppercase(lo) || engine.text.is_uppercase(hi) { p.uppercase = true }
+        class.ranges.push((lo, hi))
+    }
+    class.ranges.sort_unstable()
+    let merged: Vec<(u32, u32)> = Vec.with_capacity(class.ranges.len())
+    for r in class.ranges {
+        let n = merged.len()
+        if n > 0 && r.0 <= merged[n - 1].1 + 1 { merged[n - 1].1 = std.num.max(merged[n - 1].1, r.1) } else { merged.push(r) }
+    }
+    class.ranges = move merged
+    class
+}
+
+/// A POSIX class like `[:alpha:]` (ASCII, as in Rust's regex) whose `[` is at `at`.
+priv fn Parser.posix(mut p: Parser, at: u64, mut class: Class) fails { RegexError } {
+    p.pos += 1
+    let negated = p.eat('^')
+    let end = p.pos
+    while end + 1 < p.src.len() && !(p.src.byte(end) == ':' && p.src.byte(end + 1) == ']') { end += 1 }
+    if end + 1 >= p.src.len() { fail wrong(at, "unclosed POSIX class") }
+    let ranges: Vec<(u32, u32)> = match p.src[p.pos..end] {
+        "alnum" => [('0', '9'), ('A', 'Z'), ('a', 'z')],
+        "alpha" => [('A', 'Z'), ('a', 'z')],
+        "ascii" => [(0, 0x7f)],
+        "blank" => [(9, 9), (' ', ' ')],
+        "cntrl" => [(0, 0x1f), (0x7f, 0x7f)],
+        "digit" => [('0', '9')],
+        "graph" => [('!', '~')],
+        "lower" => [('a', 'z')],
+        "print" => [(' ', '~')],
+        "punct" => [('!', '/'), (':', '@'), ('[', '`'), ('{', '~')],
+        "space" => [(9, 13), (' ', ' ')],
+        "upper" => [('A', 'Z')],
+        "word" => [('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')],
+        "xdigit" => [('0', '9'), ('A', 'F'), ('a', 'f')],
+        _ => fail wrong(at, "unknown POSIX class"),
+    }
+    p.pos = end + 2
+    class.ranges.append_move(move if negated { complement(ranges) } else { ranges })
+}
+
+/// Every code point outside the sorted, disjoint `ranges`.
+priv fn complement(ranges: [(u32, u32)]) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let next: u32 = 0
+    for r in ranges {
+        if r.0 > next { push_scalars(mut out, next, r.0 - 1) }
+        next = r.1 + 1
+    }
+    push_scalars(mut out, next, 0x10_ffff)
+    out
+}
+
+/// Adds `lo..=hi` without the surrogates, which aren't characters.
+priv fn push_scalars(mut out: Vec<(u32, u32)>, lo: u32, hi: u32) {
+    if lo < 0xd800 { out.push((lo, std.num.min(hi, 0xd7ff))) }
+    if hi > 0xdfff { out.push((std.num.max(lo, 0xe000), hi)) }
+}
+
+/// The class `\d`, `\D` and so on stand for, and whether it is negated.
+priv fn perl(c: u32) -> Option<(Perl, bool)> {
+    match c {
+        'd' => .Some((.Digit, false)),
+        'D' => .Some((.Digit, true)),
+        'w' => .Some((.Word, false)),
+        'W' => .Some((.Word, true)),
+        's' => .Some((.Space, false)),
+        'S' => .Some((.Space, true)),
+        _ => .None,
+    }
+}
