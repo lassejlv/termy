@@ -211,3 +211,141 @@ pub fn scroll_in_region(mut p: Placement, top: i64, bottom: i64, delta: i64, cel
     if p.size is .Some(size) { p.size = .Some((size.0, visible.to_u32())) }
     true
 }
+
+/// The placements of one screen in serial order, oldest first: puts replace in place, new ones are
+/// appended. It keeps the counts and line bounds that let the usual calls end without a look at
+/// the placements.
+pub struct List {
+    /// The ones before `from` are gone.
+    items: Vec<Placement> = [],
+    from: u64 = 0,
+    /// Sixel placements: when nonzero, text and erasures paint over images.
+    sixels: u64 = 0,
+    /// Virtual placements: when nonzero, rendering scans for placeholders.
+    virtuals: u64 = 0,
+    /// Placements with a parent.
+    relatives: u64 = 0,
+    /// No placement other than a virtual one ends above `ends_from`, and no sixel ends below
+    /// `sixels_to`.
+    ends_from: i64 = std.i64.MAX,
+    sixels_to: i64 = std.i64.MIN,
+}
+
+impl engine.snapshot.Wire for List {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.len(), mut w)
+        engine.snapshot.write_items(x.view(), mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        let list = List { items: engine.snapshot.Wire.read(mut r)? }
+        for p in list.items { list.count(p) }
+        list.measure()
+        list
+    }
+}
+
+@inline
+pub fn List.len(l: List) -> u64 { l.items.len() - l.from }
+
+@inline
+pub fn List.is_empty(l: List) -> bool { l.items.len() == l.from }
+
+@inline
+pub fn List.view(l: List) -> [Placement] { l.items.view_of()[l.from..] }
+
+/// The placements, to change in place. Call [`List.measure`] after moving any.
+@inline
+pub fn List.view_mut(mut l: List) -> [Placement] { l.items.slice_mut(l.from, l.items.len()) }
+
+/// Counts `p`, which is about to be in the list.
+priv fn List.count(mut l: List, p: Placement) {
+    if p.sixel { l.sixels += 1 }
+    if p.is_virtual { l.virtuals += 1 }
+    if p.parent is .Some(_) { l.relatives += 1 }
+}
+
+/// Counts `p` out again.
+priv fn List.uncount(mut l: List, p: Placement) {
+    if p.sixel { l.sixels -= 1 }
+    if p.is_virtual { l.virtuals -= 1 }
+    if p.parent is .Some(_) { l.relatives -= 1 }
+}
+
+priv fn List.widen(mut l: List, p: Placement) {
+    if !p.is_virtual { l.ends_from = std.num.min(l.ends_from, p.end_line()) }
+    if p.sixel { l.sixels_to = std.num.max(l.sixels_to, p.end_line()) }
+}
+
+/// Takes the line bounds from the placements as they are now.
+pub fn List.measure(mut l: List) {
+    let from = std.i64.MAX
+    let to = std.i64.MIN
+    for p in l.view() {
+        let end = p.end_line()
+        if !p.is_virtual { from = std.num.min(from, end) }
+        if p.sixel { to = std.num.max(to, end) }
+    }
+    l.ends_from = from
+    l.sixels_to = to
+}
+
+pub fn List.push(mut l: List, p: Placement) {
+    l.count(p)
+    l.widen(p)
+    l.items.push(p)
+}
+
+/// Puts `p` in place of number `i`.
+pub fn List.set(mut l: List, i: u64, p: Placement) {
+    l.uncount(l.items[l.from + i])
+    l.count(p)
+    l.widen(p)
+    l.items[l.from + i] = p
+}
+
+/// Removes the oldest placement and returns it. The room is taken back once half the list is gone,
+/// so this costs the same however long the list is.
+pub fn List.shift(mut l: List) -> Placement {
+    let p = l.items[l.from]
+    l.uncount(p)
+    l.from += 1
+    if l.from * 2 > l.items.len() {
+        l.items.drop_front(l.from)
+        l.from = 0
+    }
+    p
+}
+
+/// Removes the placements `remove` picks, asking once for each in order, and adds their images to
+/// `gone`.
+pub fn List.remove_if(mut l: List, remove: (Placement) -> bool, mut gone: Vec<engine.image.ImageId>) {
+    let to = l.from
+    for i in l.from..l.items.len() {
+        if remove(l.items[i]) {
+            gone.push(l.items[i].image)
+            l.uncount(l.items[i])
+        } else {
+            if to != i { l.items[to] = l.items[i] }
+            to += 1
+        }
+    }
+    if to == l.items.len() { return }
+    l.items.truncate(to)
+    l.measure()
+}
+
+pub fn List.clear(mut l: List) { l = List {} }
+
+test "a list keeps its counts and bounds" {
+    let p = Placement { image: engine.image.ImageId { id: 1 }, client_id: 0, serial: 0, line: 5, col: 0, req_cols: 1, req_rows: 1, cols: 1, rows: 2, src: Rect {}, parent_offset: (0, 0) }
+    let l = List {}
+    for i in 0..100u64 { l.push(Placement { serial: i, line: i.to_i64(), sixel: i % 2 == 0, ..p }) }
+    assert (l.len(), l.sixels, l.ends_from, l.sixels_to) == (100, 50, 2, 100)
+    for i in 0..70u64 { assert l.shift().serial == i }
+    assert (l.len(), l.sixels, l.view()[0].serial, l.items.len() < 100) == (30, 15, 70, true)
+    l.set(0, Placement { serial: 70, line: 0, is_virtual: true, ..p })
+    let gone: Vec<engine.image.ImageId> = []
+    l.remove_if({ q => q.serial > 80 }, mut gone)
+    assert (l.len(), l.virtuals, l.sixels, gone.len()) == (11, 1, 5, 19)
+    assert (l.ends_from, l.sixels_to) == (73, 82)
+}

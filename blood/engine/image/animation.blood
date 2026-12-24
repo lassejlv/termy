@@ -248,7 +248,7 @@ pub fn Graphics.delete_frames(mut g: Graphics, cmd: engine.image.command.Command
     let count: u64 = if g.store.get(image) is .Some(i) { i.frames.len() } else { 0 }
     if count <= 1 {
         if cmd.delete == 'F' {
-            g.retain_placements(screen, { p => p.image == image }, true)
+            g.drop_placements(screen, image)
             g.store.remove(image)
             g.changed()
         }

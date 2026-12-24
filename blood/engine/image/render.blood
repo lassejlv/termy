@@ -56,10 +56,10 @@ pub fn Graphics.image(g: Graphics, id: ImageId) -> Option<ImageView> {
 }
 
 /// Whether `screen` has virtual placements, so the viewport must be scanned for placeholders.
-pub fn Graphics.wants_placeholders(g: Graphics, screen: u64) -> bool { g.virtuals[screen] != 0 }
+pub fn Graphics.wants_placeholders(g: Graphics, screen: u64) -> bool { g.placements[screen].virtuals != 0 }
 
 /// Index in `list`, which stays in serial order: puts replace in place, new placements append.
-priv fn by_serial(list: [engine.image.placement.Placement], serial: u64) -> Option<u64> {
+pub fn by_serial(list: [engine.image.placement.Placement], serial: u64) -> Option<u64> {
     let lo: u64 = 0
     let hi = list.len()
     while lo < hi {
@@ -99,7 +99,7 @@ priv fn Graphics.virtuals_for(g: Graphics, screen: u64, runs: [(u16, engine.imag
     let first: std.BTreeMap<(u64, u32), u64> = std.BTreeMap.new()
     if !runs.is_empty() {
         for i in 0..g.placements[screen].len() {
-            let p = g.placements[screen][i]
+            let p = g.placements[screen].view()[i]
             if !p.is_virtual { continue }
             if !first.contains((p.image.id, 0)) { first.insert((p.image.id, 0), i) }
             if !first.contains((p.image.id, p.client_id)) { first.insert((p.image.id, p.client_id), i) }
@@ -124,7 +124,7 @@ pub fn Graphics.visible(g: Graphics, view_: Viewport, runs: [(u16, engine.image.
     out.clear()
     let screen = view_.screen
     let cell = view_.cell
-    let list: [engine.image.placement.Placement] = g.placements[screen]
+    let list = g.placements[screen].view()
     let virtuals = g.virtuals_for(screen, runs)
     let anchors: std.BTreeMap<u64, (i64, i64)> = std.BTreeMap.new()
     for i in 0..runs.len() {

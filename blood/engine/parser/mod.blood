@@ -435,17 +435,7 @@ priv fn Parser.osc_complete<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], fr
 
 /// The first C0 control in `bytes` from `from` on, or the end.
 @inline(always)
-pub fn text_end(bytes: [u8], from: u64) -> u64 {
-    let at = from
-    while bytes.len() - at >= 16 {
-        let v = std.simd.u8x16.load(bytes, at)
-        let controls = std.simd.boolx16.bitmask(std.simd.u8x16.in_range(v, 0, 0x1f))
-        if controls != 0 { return at + controls.trailing_zeros().to_u64() }
-        at += 16
-    }
-    while at < bytes.len() && bytes[at] >= 0x20 { at += 1 }
-    at
-}
+pub fn text_end(bytes: [u8], from: u64) -> u64 { from + string_run(bytes[from..]) }
 
 /// Parses and dispatches a CSI sequence that is complete in `bytes` from `from` and has at most 16
 /// digits, `;` and `:` before its final byte, or is `CSI ? mode h` or `l`, without the state
@@ -588,6 +578,14 @@ priv fn Parser.csi_params<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], from
 
 priv fn Parser.osc_string<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], from: u64) -> u64 {
     let end = text_end(bytes, from)
+    // An APC string that lies whole in `bytes` goes out from there, without a copy, as an OSC does
+    // in `osc_complete`.
+    if s.state is .ApcString && end < bytes.len() && bytes[end] == 0x1b && s.osc.is_empty() && !s.osc_overflow && end - from <= MAX_OSC_LEN {
+        Perform.apc_dispatch(mut p, bytes[from..end])
+        s.stop = Perform.paused(mut p)
+        s.enter_escape()
+        return end + 1
+    }
     if s.osc.len() + (end - from) > MAX_OSC_LEN {
         s.osc_overflow = true
     } else {
@@ -600,16 +598,12 @@ priv fn Parser.osc_string<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], from
 
 /// Device control string data up to the next byte that ends or cancels it, in one call.
 priv fn Parser.dcs_string<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], from: u64) -> u64 {
-    let end = from
-    while end < bytes.len() && !ends_dcs(bytes[end]) { end += 1 }
+    let end = from + data_run(bytes[from..])
     if end > from { Perform.put_bytes(mut p, bytes[from..end]) }
     if end == bytes.len() { return end }
     s.step(mut p, bytes[end])
     end + 1
 }
-
-@inline
-priv fn ends_dcs(b: u8) -> bool { b == 0x18 || b == 0x1a || b == 0x1b || b == 0x7f }
 
 /// One transition for every state except ground.
 priv fn Parser.step<P: Perform>(mut s: Parser, mut p: P, b: u8) {

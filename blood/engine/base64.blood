@@ -15,26 +15,35 @@ priv fn values() -> [u8; 256] {
 
 /// Decodes padded or unpadded base64; `.None` on any invalid byte.
 pub fn decode(input: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.filled(input.len() / 4 * 3 + 2, 0)
+    match decode_into(input, mut out) {
+        .Some(n) => { out.truncate(n); .Some(out) }
+        .None => .None,
+    }
+}
+
+/// Decodes like [`decode`] onto the end of `out`; false, and `out` as it was, on any invalid byte.
+pub fn decode_onto(input: [u8], mut out: Vec<u8>) -> bool {
+    let used = out.len()
+    out.resize_u8(used + input.len() / 4 * 3 + 2, 0)
+    let tail = out.slice_mut(used, out.len())
+    let n = decode_into(input, mut tail)
+    out.truncate(used + (n ?? 0))
+    n.is_some()
+}
+
+/// Decodes into `out`, which holds two bytes more than the whole groups of `input` need; returns
+/// the bytes written.
+priv fn decode_into(input: [u8], mut out: [u8]) -> Option<u64> {
     let end = input.len()
     if input.ends_with(b"==") { end -= 2 } else if input.ends_with(b"=") { end -= 1 }
-    let out: Vec<u8> = Vec.filled(end * 3 / 4, 0)
-    let seen: u8 = 0
-    let at: u64 = 0
-    let to: u64 = 0
-    while at + 4 <= end {
-        let w = input[at..at + 4]
-        let (a, b) = (VALUES[w[0].to_u64()], VALUES[w[1].to_u64()])
-        let (c, d) = (VALUES[w[2].to_u64()], VALUES[w[3].to_u64()])
-        seen |= a | b | c | d
-        let n = a.to_u32() << 18 | b.to_u32() << 12 | c.to_u32() << 6 | d.to_u32()
-        out[to] = (n >> 16).to_u8()
-        out[to + 1] = (n >> 8).to_u8()
-        out[to + 2] = n.to_u8()
-        at += 4
-        to += 3
-    }
+    let at = end / 4 * 4
+    // Whole groups have no padding left, which `std` would take.
+    if at > 0 && input[at - 1] == '=' { return .None }
+    let to = std.enc.base64_decode_into(input[..at], .Standard, mut out) catch { std.Malformed { .. } => return .None }
     let acc: u32 = 0
     let bits: u32 = 0
+    let seen: u8 = 0
     while at < end {
         let v = VALUES[input[at].to_u64()]
         seen |= v
@@ -47,21 +56,16 @@ pub fn decode(input: [u8]) -> Option<Vec<u8>> {
         }
         at += 1
     }
-    if seen > 63 { .None } else { .Some(out) }
+    if seen > 63 { .None } else { .Some(to) }
 }
 
 /// Appends the padded base64 encoding of `data` to `out`.
 pub fn encode(data: [u8], mut out: Vec<u8>) {
-    let at: u64 = 0
-    while at < data.len() {
-        let len = std.num.min(data.len() - at, 3)
-        let n: u32 = 0
-        for i in 0..3u64 { n = n << 8 | (if i < len { data[at + i] } else { 0 }).to_u32() }
-        for i in 0..4u64 {
-            out.push(if i <= len { ALPHABET[(n >> (18 - 6 * i).to_u32()).to_u64() & 63] } else { '=' })
-        }
-        at += len
-    }
+    let used = out.len()
+    let more = std.enc.base64_encoded_len(data.len(), .Standard)
+    out.resize_u8(used + more, 0)
+    let tail = out.slice_mut(used, used + more)
+    let _ = std.enc.base64_encode_into(data, .Standard, mut tail)
 }
 
 test "round trip" {

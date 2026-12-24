@@ -2,6 +2,9 @@
 /// with kitty's error codes.
 namespace engine.image.load
 
+/// Bytes past the pixels that decoding the last chunk may touch.
+const SPARE: u64 = 16
+
 /// A failed command: kitty's error code and message, sent as `CODE:message`.
 @derive(Eq, Show)
 pub struct Failure { code: str, msg: str }
@@ -21,6 +24,18 @@ pub fn direct_limit(cmd: engine.image.command.Command, budget: u64) -> u64 {
     if cmd.format != 24 && cmd.format != 32 { return budget }
     let raw = cmd.width.to_u64() * cmd.height.to_u64() * (cmd.format.to_u64() / 8)
     std.num.min(raw, budget) + (if cmd.compressed { 1024 } else { 10 })
+}
+
+/// The buffer a transmission in chunks is gathered in, starting with `first`. For raw pixels it
+/// has room for all of them as RGBA, so that it becomes the image without another copy; the pages
+/// of that room cost nothing until data reaches them.
+pub fn gathering(cmd: engine.image.command.Command, move first: Vec<u8>, budget: u64) -> Vec<u8> {
+    let rgba = cmd.width.to_u64() * cmd.height.to_u64() * 4
+    if cmd.format == 100 || cmd.compressed || rgba > budget || rgba <= first.len() { return move first }
+    let data: Vec<u8> = Vec.filled(rgba + SPARE, 0)
+    data.clear()
+    data.push_bytes(first)
+    data
 }
 
 /// Checks the keys that must hold before any data is read.
@@ -52,19 +67,30 @@ pub fn decode(cmd: engine.image.command.Command, move data: Vec<u8>, budget: u64
     }
     if count * 4 > budget { fail Failure { code: "ENOSPC", msg: "Image larger than the image memory limit" } }
     let opaque = bpp == 3
-    let rgba = if opaque { opaque_rgba(bytes, count) } else { bytes.truncate(needed); move bytes }
+    let rgba = if opaque { opaque_rgba(move bytes, count) } else { bytes.truncate(needed); move bytes }
     Pixels { width: cmd.width, height: cmd.height, rgba, opaque }
 }
 
-/// `count` RGB pixels as RGBA.
-priv fn opaque_rgba(rgb: [u8], count: u64) -> Vec<u8> {
-    let out: Vec<u8> = Vec.filled(count * 4, 255)
-    let from: [u8] = rgb[..count * 3]
-    for i in 0..count {
-        out[i * 4] = from[i * 3]
-        out[i * 4 + 1] = from[i * 3 + 1]
-        out[i * 4 + 2] = from[i * 3 + 2]
+/// `count` RGB pixels as RGBA, in the same buffer when it has the room.
+priv fn opaque_rgba(move rgb: Vec<u8>, count: u64) -> Vec<u8> {
+    if rgb.cap() >= count * 4 {
+        rgb.truncate(count * 3)
+        rgb.resize_u8(count * 4, 255)
+        let px = rgb.view_of_mut()
+        // From the last pixel on, so that none is written over before it is read.
+        let i = count
+        while i > 0 {
+            i -= 1
+            std.bytes.store_u32_le_slice(mut px, i * 4, std.bytes.load_u32_le(px, i * 3) | 0xff00_0000)
+        }
+        return move rgb
     }
+    let out: Vec<u8> = Vec.filled(count * 4, 0)
+    let to = out.view_of_mut()
+    for i in 0..count - 1 { std.bytes.store_u32_le_slice(mut to, i * 4, std.bytes.load_u32_le(rgb, i * 3) | 0xff00_0000) }
+    let last = count * 3 - 3
+    let px = rgb[last].to_u32() | rgb[last + 1].to_u32() << 8 | rgb[last + 2].to_u32() << 16
+    std.bytes.store_u32_le_slice(mut to, count * 4 - 4, px | 0xff00_0000)
     out
 }
 

@@ -115,15 +115,11 @@ pub struct Graphics {
     /// Work to do before the next byte is parsed.
     pending: Option<Box<Decode>> = .None,
     store: engine.image.store.Store,
-    placements: [Vec<engine.image.placement.Placement>; 2] = [[], []],
+    placements: [engine.image.placement.List; 2] = [engine.image.placement.List {}, engine.image.placement.List {}],
     upload: Option<Upload> = .None,
     sixel: Option<SixelUpload> = .None,
     serial: u64 = 0,
     generation: u64 = 0,
-    /// Sixel placements per screen: when nonzero, text and erasures paint over images.
-    sixels: [u64; 2] = [0, 0],
-    /// Virtual placements per screen: when nonzero, rendering scans for placeholders.
-    virtuals: [u64; 2] = [0, 0],
     /// Per screen, the client id, number and draw order of the image a transmission is loading
     /// or failed to load: kitty keeps such an image without data until the next transmission
     /// starts, and it answers to its id and shadows older images with its number.
@@ -141,25 +137,32 @@ impl engine.snapshot.Wire for Graphics {
         engine.snapshot.Wire.write(x.sixel, mut w)
         engine.snapshot.Wire.write(x.serial, mut w)
         engine.snapshot.Wire.write(x.generation, mut w)
-        for n in x.sixels { engine.snapshot.Wire.write(n, mut w) }
-        for n in x.virtuals { engine.snapshot.Wire.write(n, mut w) }
+        for l in x.placements { engine.snapshot.Wire.write(l.sixels, mut w) }
+        for l in x.placements { engine.snapshot.Wire.write(l.virtuals, mut w) }
         for u in x.unloaded { engine.snapshot.Wire.write(u, mut w) }
         engine.snapshot.Wire.write(x.iterm, mut w)
     }
     fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
-        Graphics {
+        let g = Graphics {
             store: engine.snapshot.Wire.read(mut r)?,
             placements: [engine.snapshot.Wire.read(mut r)?, engine.snapshot.Wire.read(mut r)?],
             upload: engine.snapshot.Wire.read(mut r)?,
             sixel: engine.snapshot.Wire.read(mut r)?,
             serial: engine.snapshot.Wire.read(mut r)?,
             generation: engine.snapshot.Wire.read(mut r)?,
-            sixels: [engine.snapshot.Wire.read(mut r)?, engine.snapshot.Wire.read(mut r)?],
-            virtuals: [engine.snapshot.Wire.read(mut r)?, engine.snapshot.Wire.read(mut r)?],
-            unloaded: [engine.snapshot.Wire.read(mut r)?, engine.snapshot.Wire.read(mut r)?],
+            unloaded: [no_counts(mut r)?, engine.snapshot.Wire.read(mut r)?],
             iterm: engine.snapshot.Wire.read(mut r)?,
         }
+        for screen in 0..2u64 { for p in g.placements[screen].view() { g.store.placed(p.image) } }
+        g
     }
+}
+
+/// The first of the unloaded images, behind the counts of sixel and virtual placements, which the
+/// lists have taken themselves.
+priv fn no_counts(mut r: engine.snapshot.Reader) -> Option<(u32, u32, u64)> fails { engine.snapshot.SnapshotError } {
+    let _: [u8] = r.take(32)?
+    engine.snapshot.Wire.read(mut r)?
 }
 
 pub fn Graphics.new(limit: u64) -> Graphics { Graphics { store: engine.image.store.Store.new(limit) } }
@@ -179,7 +182,7 @@ pub fn Graphics.image_count(g: Graphics) -> u64 { g.store.count() }
 pub fn Graphics.generation(g: Graphics) -> u64 { g.generation }
 
 @inline
-pub fn Graphics.has_sixels(g: Graphics, screen: u64) -> bool { g.sixels[screen] != 0 }
+pub fn Graphics.has_sixels(g: Graphics, screen: u64) -> bool { g.placements[screen].sixels != 0 }
 
 @inline
 pub fn Graphics.is_empty(g: Graphics, screen: u64) -> bool { g.placements[screen].is_empty() }
@@ -191,75 +194,58 @@ pub fn Graphics.next_serial(mut g: Graphics) -> u64 {
     g.serial
 }
 
-/// Recounts the sixel and virtual placements of `screen` after placements went.
-pub fn Graphics.recount(mut g: Graphics, screen: u64) {
-    let sixels: u64 = 0
-    let virtuals: u64 = 0
-    for p in g.placements[screen] {
-        if p.sixel { sixels += 1 }
-        if p.is_virtual { virtuals += 1 }
-    }
-    g.sixels[screen] = sixels
-    g.virtuals[screen] = virtuals
-}
-
 pub fn Graphics.add_placement(mut g: Graphics, screen: u64, p: engine.image.placement.Placement) {
-    if g.placements[screen].len() >= MAX_PLACEMENTS { let _ = g.placements[screen].try_remove(0) }
+    if g.placements[screen].len() >= MAX_PLACEMENTS { g.store.unplaced(g.placements[screen].shift().image) }
     g.placements[screen].push(p)
-    g.recount(screen)
+    g.store.placed(p.image)
     g.changed()
 }
 
 /// Whether `image` has a placement on `screen`.
 pub fn Graphics.is_placed(g: Graphics, screen: u64, image: ImageId) -> bool {
-    for p in g.placements[screen] { if p.image == image { return true } }
+    if g.store.get(image) is .Some(i) { return i.placed != 0 && i.screen == screen }
+    for p in g.placements[screen].view() { if p.image == image { return true } }
     false
-}
-
-/// Keeps the placements whose entry in `gone` is false.
-priv fn sweep(mut list: Vec<engine.image.placement.Placement>, gone: [bool]) {
-    let i: u64 = 0
-    list.retain { _ => i += 1; !gone[i - 1] }
 }
 
 /// Whether `p` is a relative placement whose parent is not in `list`.
 priv fn orphan(list: [engine.image.placement.Placement], p: engine.image.placement.Placement) -> bool {
     let .Some(parent) = p.parent else { return false }
-    for q in list { if q.image == parent.0 && q.serial == parent.1 { return false } }
-    true
+    let .Some(i) = by_serial(list, parent.1) else { return true }
+    list[i].image != parent.0
+}
+
+/// Removes the relative placements whose parent went, and those relative to them, and adds their
+/// images to `orphaned`.
+@cold
+priv fn sweep(mut list: engine.image.placement.List, mut orphaned: Vec<ImageId>) {
+    let lost: Vec<bool> = []
+    loop {
+        lost.clear()
+        let any = false
+        for p in list.view() {
+            lost.push(orphan(list.view(), p))
+            any = any || lost[lost.len() - 1]
+        }
+        if !any { return }
+        let i: u64 = 0
+        list.remove_if({ _ => i += 1; lost[i - 1] }, mut orphaned)
+    }
 }
 
 /// Removes placements matching `remove`, then relative placements whose parent went, then
 /// images left without placements: anonymous ones always, others when `free`.
 pub fn Graphics.retain_placements(mut g: Graphics, screen: u64, remove: (engine.image.placement.Placement) -> bool, free: bool) {
-    let before = g.placements[screen].len()
     let touched: Vec<ImageId> = []
-    let gone: Vec<bool> = Vec.with_capacity(before)
-    for p in g.placements[screen] {
-        let go = remove(p)
-        gone.push(go)
-        if go { touched.push(p.image) }
-    }
-    if !touched.is_empty() { sweep(mut g.placements[screen], gone) }
+    g.placements[screen].remove_if(remove, mut touched)
     // Kitty drops a placement whose parent is gone when it next draws, and with it an image
     // left without placements, whatever its id.
     let orphaned: Vec<ImageId> = []
-    loop {
-        gone.clear()
-        let any = false
-        for p in g.placements[screen] {
-            let go = orphan(g.placements[screen], p)
-            gone.push(go)
-            if go { any = true; orphaned.push(p.image) }
-        }
-        if !any { break }
-        sweep(mut g.placements[screen], gone)
-    }
-    if g.placements[screen].len() != before {
-        g.recount(screen)
-        g.changed()
-    }
+    if g.placements[screen].relatives != 0 { sweep(mut g.placements[screen], mut orphaned) }
+    if touched.is_empty() && orphaned.is_empty() { return }
+    g.changed()
     for image in orphaned { touched.push(image) }
+    for image in touched { g.store.unplaced(image) }
     touched.sort_unstable()
     touched.dedup()
     for image in touched {
@@ -278,7 +264,6 @@ pub fn Graphics.clear_screen(mut g: Graphics, screen: u64) {
     g.store.clear_screen(screen)
     g.unloaded[screen] = .None
     if g.upload is .Some(u) && u.screen == screen { g.upload = .None }
-    g.recount(screen)
     g.changed()
 }
 
@@ -296,12 +281,11 @@ pub fn Graphics.erase_display(mut g: Graphics, s: ScreenInfo, all: bool) {
 
 /// Placements wholly above line `first`.
 pub fn Graphics.drop_lines_before(mut g: Graphics, screen: u64, first: i64) {
-    for p in g.placements[screen] {
-        if !p.is_virtual && p.end_line() <= first {
-            g.retain_placements(screen, { q => !q.is_virtual && q.end_line() <= first }, false)
-            return
-        }
-    }
+    if g.placements[screen].ends_from > first { return }
+    // The bound can lie below what is there; when it does, take the right one and look again.
+    g.placements[screen].measure()
+    if g.placements[screen].ends_from > first { return }
+    g.retain_placements(screen, { q => !q.is_virtual && q.end_line() <= first }, false)
 }
 
 /// Kitty's scroll of the region of screen rows `rows.0..=rows.1` by `delta` lines. Placements
@@ -309,25 +293,40 @@ pub fn Graphics.drop_lines_before(mut g: Graphics, screen: u64, first: i64) {
 /// the lines that went to scrollback).
 pub fn Graphics.scroll_region(mut g: Graphics, screen: u64, base: (i64, i64), rows: (u16, u16), delta: i64, cell: CellSize) {
     if g.placements[screen].is_empty() { return }
-    let keep: Vec<bool> = Vec.with_capacity(g.placements[screen].len())
-    for i in 0..g.placements[screen].len() {
-        if g.placements[screen][i].is_virtual { keep.push(true); continue }
-        g.placements[screen][i].line -= base.0
-        keep.push(engine.image.placement.scroll_in_region(
-            mut g.placements[screen][i], rows.0.to_i64(), rows.1.to_i64(), delta, cell))
-        g.placements[screen][i].line += base.1
+    let top = rows.0.to_i64()
+    let bottom = rows.1.to_i64()
+    let gone: Vec<u64> = []
+    let list = g.placements[screen].view_mut()
+    for i in 0..list.len() {
+        if list[i].is_virtual { continue }
+        let line = list[i].line - base.0
+        list[i].line = line + base.1
+        if line < top || line + list[i].rows.to_i64() - 1 > bottom { continue }
+        list[i].line = line
+        if !engine.image.placement.scroll_in_region(mut list[i], top, bottom, delta, cell) { gone.push(list[i].serial) }
+        list[i].line += base.1
     }
-    let i: u64 = 0
-    g.retain_placements(screen, { _ => i += 1; !keep[i - 1] }, false)
+    if gone.is_empty() && g.placements[screen].relatives == 0 {
+        g.placements[screen].measure()
+    } else {
+        let at: u64 = 0
+        g.retain_placements(screen, { p =>
+            let go = at < gone.len() && gone[at] == p.serial
+            if go { at += 1 }
+            go
+        }, false)
+        g.placements[screen].measure()
+    }
     g.changed()
 }
 
 /// Reverse scrolling inserts blank rows at `top` without pulling history back onto the screen.
 pub fn Graphics.scroll_all(mut g: Graphics, screen: u64, delta: i64, top: i64, limit: i64) {
-    for i in 0..g.placements[screen].len() {
-        let p = g.placements[screen][i]
-        if !p.is_virtual && (delta < 0 || p.end_line() > top) { g.placements[screen][i].line += delta }
+    let list = g.placements[screen].view_mut()
+    for i in 0..list.len() {
+        if !list[i].is_virtual && (delta < 0 || list[i].end_line() > top) { list[i].line += delta }
     }
+    g.placements[screen].measure()
     g.retain_placements(screen, { p => !p.is_virtual && p.end_line() <= limit }, false)
     g.changed()
 }
@@ -335,25 +334,27 @@ pub fn Graphics.scroll_all(mut g: Graphics, screen: u64, delta: i64, top: i64, l
 /// Absolute anchors of the placements of `screen`, for a reflow to move.
 pub fn Graphics.anchors(g: Graphics, screen: u64) -> Vec<(i64, u16)> {
     let out: Vec<(i64, u16)> = Vec.with_capacity(g.placements[screen].len())
-    for p in g.placements[screen] { out.push((p.line, std.num.clamp(p.col, 0, 0xffff).to_u16())) }
+    for p in g.placements[screen].view() { out.push((p.line, std.num.clamp(p.col, 0, 0xffff).to_u16())) }
     out
 }
 
 /// Takes the anchors back from a reflow, in the order `anchors` gave them.
 pub fn Graphics.set_anchors(mut g: Graphics, screen: u64, anchors: [(i64, u16)]) {
-    for i in 0..std.num.min(anchors.len(), g.placements[screen].len()) {
-        g.placements[screen][i].line = anchors[i].0
-        g.placements[screen][i].col = anchors[i].1.to_i32()
+    let list = g.placements[screen].view_mut()
+    for i in 0..std.num.min(anchors.len(), list.len()) {
+        list[i].line = anchors[i].0
+        list[i].col = anchors[i].1.to_i32()
     }
+    g.placements[screen].measure()
     g.changed()
 }
 
 /// Recomputes every footprint for a new cell size, as kitty's rescale does.
 pub fn Graphics.rescale(mut g: Graphics, cell: CellSize) {
     for screen in 0..2u64 {
-        for i in 0..g.placements[screen].len() {
-            if !g.placements[screen][i].is_virtual { g.placements[screen][i].fit(cell) }
-        }
+        let list = g.placements[screen].view_mut()
+        for i in 0..list.len() { if !list[i].is_virtual { list[i].fit(cell) } }
+        g.placements[screen].measure()
     }
     g.changed()
 }
@@ -378,13 +379,10 @@ pub fn Graphics.sixel_finish(mut g: Graphics, screen: u64, cell: CellSize) -> Op
     let .Some(image) = decoder.finish() else { return .None }
     let engine.image.sixel.Decoded { width, height, rgba } = move image
     let id = g.place_pixels(screen, (line, col), (width, height), move rgba, (0, 0), true, cell)
-    let i = g.placements[screen].len()
-    while i > 0 {
-        i -= 1
-        let p = g.placements[screen][i]
-        if p.image == id { return .Some((p.cols, p.rows)) }
-    }
-    .None
+    // It is the newest placement, unless the image was evicted at once.
+    let list = g.placements[screen].view()
+    if list.is_empty() || list[list.len() - 1].image != id { return .None }
+    .Some((list[list.len() - 1].cols, list[list.len() - 1].rows))
 }
 
 /// Redraws image `id`, placed on `screen`, with new pixels of the same size (ReGIS redraws
@@ -447,9 +445,10 @@ pub fn Graphics.place_image(
 /// Paints columns `x0..x1` of absolute line `line` transparent in the sixel images under
 /// them, as xterm does when text or an erasure covers part of an image.
 pub fn Graphics.erase_cells(mut g: Graphics, screen: u64, line: i64, x0: u16, x1: u16, cell: CellSize) {
+    if line >= g.placements[screen].sixels_to { return }
     let hit = false
     for i in 0..g.placements[screen].len() {
-        let p = g.placements[screen][i]
+        let p = g.placements[screen].view()[i]
         if !p.sixel || !p.covers_line(line) { continue }
         let c0 = std.num.max(x0.to_i32(), p.col)
         let c1 = std.num.min(x1.to_i32(), p.col + p.cols.to_i32())

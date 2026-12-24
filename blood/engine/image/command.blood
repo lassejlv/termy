@@ -97,34 +97,35 @@ impl engine.snapshot.Wire for Command {
 /// silently). `pending` is the action of the transfer in progress. Returns the command and its
 /// decoded payload.
 pub fn parse(apc: [u8], pending: Option<u8>) -> Option<(Command, Vec<u8>)> {
+    let .Some((c, from)) = parse_keys(apc, pending) else { return .None }
+    let .Some(payload) = engine.base64.decode(apc[from..]) else { return .None }
+    .Some((c, payload))
+}
+
+/// Parses like [`parse`] up to the payload; returns the command and where its base64 starts, which
+/// is not looked at.
+pub fn parse_keys(apc: [u8], pending: Option<u8>) -> Option<(Command, u64)> {
     if apc.is_empty() || apc[0] != 'G' { return .None }
-    let body: [u8] = apc[1..]
-    let end = find(body, 0, ';')
+    let end: u64 = 1
+    while end < apc.len() && apc[end] != ';' { end += 1 }
+    let keys: [u8] = apc[1..end]
     let c = Command {
         action: if pending == .Some('f') { 'f' } else { 't' },
         delete: 'a',
         medium: 'd',
         format: 32,
     }
-    if end > 0 {
+    if !keys.is_empty() {
         let at: u64 = 0
         loop {
-            let to = std.num.min(find(body, at, ','), end)
-            if to - at < 2 || body[at + 1] != '=' || !apply(mut c, body[at], body[at + 2..to]) { return .None }
-            if to == end { break }
+            let to = at
+            while to < keys.len() && keys[to] != ',' { to += 1 }
+            if to - at < 2 || keys[at + 1] != '=' || !apply(mut c, keys[at], keys[at + 2..to]) { return .None }
+            if to == keys.len() { break }
             at = to + 1
         }
     }
-    let from = std.num.min(end + 1, body.len())
-    let .Some(payload) = engine.base64.decode(body[from..]) else { return .None }
-    .Some((c, payload))
-}
-
-/// Index of the first `b` from `at` on, or the length.
-priv fn find(bytes: [u8], at: u64, b: u8) -> u64 {
-    let i = at
-    while i < bytes.len() && bytes[i] != b { i += 1 }
-    i
+    .Some((c, std.num.min(end + 1, apc.len())))
 }
 
 /// Sets one key; false when the key or its value is malformed.

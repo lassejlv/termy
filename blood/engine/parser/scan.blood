@@ -15,6 +15,63 @@ pub fn printable_run(bytes: [u8]) -> u64 {
     at
 }
 
+/// Length of the text at the start of `bytes` that an OSC or APC string takes: up to the first
+/// control character, below 0x20.
+@inline(always)
+pub fn string_run(bytes: [u8]) -> u64 {
+    let at: u64 = 0
+    while bytes.len() - at >= 32 {
+        let stops = std.simd.boolx32.bitmask(std.simd.u8x32.load(bytes, at) < 0x20)
+        if stops != 0 { return at + stops.trailing_zeros().to_u64() }
+        at += 32
+    }
+    if bytes.len() - at >= 16 {
+        let stops = std.simd.boolx16.bitmask(std.simd.u8x16.load(bytes, at) < 0x20)
+        if stops != 0 { return at + stops.trailing_zeros().to_u64() }
+        at += 16
+    }
+    while at < bytes.len() && bytes[at] >= 0x20 { at += 1 }
+    at
+}
+
+/// Length of the device control data at the start of `bytes`: up to the first byte that ends or
+/// cancels it, or that it leaves out.
+pub fn data_run(bytes: [u8]) -> u64 {
+    let at: u64 = 0
+    while bytes.len() - at >= 32 {
+        let v = std.simd.u8x32.load(bytes, at)
+        let stops = std.simd.boolx32.bitmask((v == 0x18) | (v == 0x1a) | (v == 0x1b) | (v == 0x7f))
+        if stops != 0 { return at + stops.trailing_zeros().to_u64() }
+        at += 32
+    }
+    while at < bytes.len() && !ends_data(bytes[at]) { at += 1 }
+    at
+}
+
+@inline
+priv fn ends_data(b: u8) -> bool { b == 0x18 || b == 0x1a || b == 0x1b || b == 0x7f }
+
+test "string and data scans match the bytewise ones for every byte and position" {
+    let wrong: u64 = 0
+    for bad in 0..0x100u32 {
+        let b = bad.to_u8()
+        for pos in 0..70u64 {
+            let buf: Vec<u8> = Vec.filled(70, 'a')
+            buf[pos] = b
+            if string_run(buf) != (if b < 0x20 { pos } else { 70 }) { wrong += 1 }
+            if data_run(buf) != (if ends_data(b) { pos } else { 70 }) { wrong += 1 }
+            // Bytes after the first stop must not change the result.
+            if pos + 1 < 70 {
+                for i in pos + 1..70 { buf[i] = 0x1b }
+                if string_run(buf) != (if b < 0x20 { pos } else { pos + 1 }) { wrong += 1 }
+                if data_run(buf) != (if ends_data(b) { pos } else { pos + 1 }) { wrong += 1 }
+            }
+        }
+    }
+    assert wrong == 0
+    assert string_run([]) == 0 && data_run([]) == 0
+}
+
 test "matches bytewise scan for every byte and position" {
     let wrong: u64 = 0
     for bad in 0..0x100u32 {
