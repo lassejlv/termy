@@ -1,0 +1,174 @@
+/// The native menus, filled from the `[keybindings]` actions so each item shows the chord bound
+/// to it now: the macOS menu bar (`bar`) and a pane's right-click menu (`context`), which the
+/// window draws itself (`fallback`). Rune's `Shortcut` and pop-up menu types are here too.
+namespace app.menus
+
+/// A chord as a menu shows it: the modifiers, and the key by its stable US name ("k",
+/// "bracketright", "pageup", "f5").
+@derive(Eq, Show)
+pub struct Shortcut { mods: engine.config.ChordMods, key: str }
+
+/// `Display`: the modifiers in the order ctrl, alt, shift, super, then the key's name.
+pub fn Shortcut.text(s: Shortcut) -> str {
+    let out = ""
+    if s.mods.contains(engine.config.ChordMods.CTRL) { out.push("ctrl+") }
+    if s.mods.contains(engine.config.ChordMods.ALT) { out.push("alt+") }
+    if s.mods.contains(engine.config.ChordMods.SHIFT) { out.push("shift+") }
+    if s.mods.contains(engine.config.ChordMods.SUPER) { out.push("super+") }
+    out.push(s.key)
+    out
+}
+
+/// Punctuation keys whose stable name differs from their symbol.
+const PUNCTUATION: [(str, str); 11] = [
+    ("-", "minus"), ("=", "equal"), (",", "comma"), (".", "period"), ("/", "slash"), (";", "semicolon"),
+    ("'", "quote"), ("[", "bracketleft"), ("]", "bracketright"), ("\\", "backslash"), ("`", "backquote"),
+]
+
+/// Named keys: the stable name, the keycap on macOS and the keycap elsewhere.
+const KEYCAPS: [(str, str, str); 15] = [
+    ("space", "Space", "Space"), ("enter", "↩", "Return"), ("tab", "⇥", "Tab"), ("escape", "⎋", "Esc"),
+    ("backspace", "⌫", "Backspace"), ("delete", "⌦", "Delete"), ("insert", "Insert", "Insert"),
+    ("home", "↖", "Home"), ("end", "↘", "End"), ("pageup", "⇞", "Page Up"), ("pagedown", "⇟", "Page Down"),
+    ("left", "←", "←"), ("right", "→", "→"), ("up", "↑", "↑"), ("down", "↓", "↓"),
+]
+
+/// Keycaps as a menu shows this chord, ending in the key: glyphs on macOS, words elsewhere.
+pub fn Shortcut.menu_keycaps(s: Shortcut) -> Vec<str> {
+    let mac = std.os.macos()
+    let caps: Vec<str> = []
+    if s.mods.contains(engine.config.ChordMods.CTRL) { caps.push(if mac { "⌃" } else { "Ctrl" }) }
+    if s.mods.contains(engine.config.ChordMods.ALT) { caps.push(if mac { "⌥" } else { "Alt" }) }
+    if s.mods.contains(engine.config.ChordMods.SHIFT) { caps.push(if mac { "⇧" } else { "Shift" }) }
+    if s.mods.contains(engine.config.ChordMods.SUPER) { caps.push(if mac { "⌘" } else { "Super" }) }
+    caps.push(keycap(s.key, mac))
+    caps
+}
+
+priv fn keycap(key: str, mac: bool) -> str {
+    for i in 0..KEYCAPS.len() { if KEYCAPS[i].0 == key { return if mac { KEYCAPS[i].1 } else { KEYCAPS[i].2 } } }
+    for i in 0..PUNCTUATION.len() { if PUNCTUATION[i].1 == key { return PUNCTUATION[i].0 } }
+    std.text.ascii_upper_str(key)
+}
+
+/// The shortcut a menu shows beside `action`: the first of its chords that names a US key.
+pub fn shortcut(keys: engine.config.Keybindings, action: engine.config.Action) -> Option<Shortcut> {
+    for chord in keys.chords(action) {
+        if chord_shortcut(chord) is .Some(s) { return .Some(s.clone()) }
+    }
+    .None
+}
+
+priv fn chord_shortcut(chord: engine.config.Chord) -> Option<Shortcut> {
+    let mods = chord.mods
+    let key = match chord.key {
+        .Char(c) => {
+            if c == '+' {
+                mods = mods.with(engine.config.ChordMods.SHIFT)
+                "equal"
+            } else { char_name(c)? }
+        }
+        .Enter => "enter",
+        .Tab => "tab",
+        .Escape => "escape",
+        .Space => "space",
+        .Backspace => "backspace",
+        .Delete => "delete",
+        .Insert => "insert",
+        .Home => "home",
+        .End => "end",
+        .PageUp => "pageup",
+        .PageDown => "pagedown",
+        .Up => "up",
+        .Down => "down",
+        .Left => "left",
+        .Right => "right",
+        .F(n) => "f$n",
+    }
+    .Some(Shortcut { mods, key })
+}
+
+/// The stable name of the US key that types `c` with no modifiers.
+priv fn char_name(c: u32) -> Option<str> {
+    if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { return .Some(std.text.from_scalar(c)) }
+    if c >= 'A' && c <= 'Z' { return .Some(std.text.from_scalar(c + 32)) }
+    for i in 0..PUNCTUATION.len() {
+        if PUNCTUATION[i].0.byte(0).to_u32() == c { return .Some(PUNCTUATION[i].1) }
+    }
+    .None
+}
+
+/// An item of a pop-up menu.
+@derive(Eq, Show)
+pub struct PopupItem {
+    id: str
+    title: str
+    enabled: bool = true
+    shortcut: Option<Shortcut> = .None
+}
+
+@derive(Eq, Show)
+pub enum PopupEntry { Item(PopupItem), Separator }
+
+@derive(Eq, Show)
+pub struct PopupMenu { entries: Vec<PopupEntry> = [] }
+
+/// The item with `id`.
+pub fn PopupMenu.find(m: PopupMenu, id: str) -> Option<PopupItem> {
+    for entry in m.entries {
+        if entry is .Item(item) && item.id == id { return .Some(item.clone()) }
+    }
+    .None
+}
+
+priv fn named(keys: engine.config.Keybindings, action: engine.config.Action) -> Option<str> {
+    let s = shortcut(keys, action)?
+    .Some(s.text())
+}
+
+test "items show the chord bound now" {
+    let keys: engine.config.Keybindings = std.Default.default()
+    let (copy, split) = if std.os.macos() { ("super+c", "super+d") } else { ("ctrl+shift+c", "ctrl+shift+d") }
+    assert named(keys, .Copy) == .Some(copy)
+    assert named(keys, .SplitRight) == .Some(split)
+    // Unbound by default.
+    assert named(keys, .SwitchTheme) == .None
+    for chord in keys.chords(.Copy) { keys.bind(chord, .None) }
+    let .Some(alt_y) = engine.config.Chord.parse("alt+y") else { assert false; return }
+    let .Some(ctrl_alt_t) = engine.config.Chord.parse("ctrl+alt+t") else { assert false; return }
+    keys.bind(alt_y, .Some(.Copy))
+    keys.bind(ctrl_alt_t, .Some(.SwitchTheme))
+    assert named(keys, .Copy) == .Some("alt+y")
+    assert named(keys, .SwitchTheme) == .Some("ctrl+alt+t")
+}
+
+priv fn chord_name(s: str) -> Option<str> {
+    let shown = chord_shortcut(engine.config.Chord.parse(s)?)?
+    .Some(shown.text())
+}
+
+test "chords name their keys as rune does" {
+    assert chord_name("cmd+shift+]") == .Some("shift+super+bracketright")
+    assert chord_name("ctrl+=") == .Some("ctrl+equal")
+    assert chord_name("ctrl+plus") == .Some("ctrl+shift+equal")
+    assert chord_name("cmd+,") == .Some("super+comma")
+    assert chord_name("shift+page_up") == .Some("shift+pageup")
+    assert chord_name("f11") == .Some("f11")
+    // No US key to show.
+    assert chord_name("ctrl+æ") == .None
+}
+
+priv fn caps(s: str) -> str {
+    let .Some(chord) = engine.config.Chord.parse(s) else { return "" }
+    let .Some(shown) = chord_shortcut(chord) else { return "" }
+    std.text.join(shown.menu_keycaps(), "+")
+}
+
+test "menu keycaps are rune's" {
+    if std.os.macos() { assert caps("cmd+shift+k") == "⇧+⌘+K"; return }
+    assert caps("ctrl+shift+c") == "Ctrl+Shift+C"
+    assert caps("alt+enter") == "Alt+Return"
+    assert caps("shift+page_up") == "Shift+Page Up"
+    assert caps("super+]") == "Super+]"
+    assert caps("ctrl+f5") == "Ctrl+F5"
+}
