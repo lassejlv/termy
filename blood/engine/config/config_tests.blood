@@ -295,6 +295,22 @@ test "parses colors" {
     assert parse_color("#+0caf5") == .None
 }
 
+test "terminal options carry theme cursor and scrollback" {
+    let (config, _) = load(
+        "scrollback.lines = 77\ncursor.style = \"underline\"\ncursor.blink = false\ntheme.palette = [\"#000001\", \"#000002\", \"#000003\", \"#000004\", \"#000005\", \"#000006\", \"#000007\", \"#000008\", \"#000009\", \"#00000a\", \"#00000b\", \"#00000c\", \"#00000d\", \"#00000e\", \"#00000f\", \"#000010\"]",
+    )?
+    let opts = config.terminal_options(120, 40, engine.intern.fixed_key())
+    assert (opts.cols, opts.rows, opts.scrollback_lines) == (120, 40, 77)
+    assert opts.cursor_shape is .Underline && !opts.cursor_blink
+    assert opts.palette.foreground == config.theme.foreground
+    assert opts.palette.background == config.theme.background
+    assert opts.palette.cursor == .Some(config.theme.cursor)
+    assert opts.palette.colors[0] == hex(1)
+    assert opts.palette.colors[15] == hex(0x10)
+    let plain: engine.terminal.Palette = std.Default.default()
+    assert opts.palette.colors[16..] == plain.colors[16..]
+}
+
 test "default path ends in termy config" {
     provide { std.sys.Host } {
         if Config.default_path() is .Some(path) { assert path.ends_with("termy/config.toml") }
@@ -422,6 +438,7 @@ test "clipboard policy" {
         write: true,
     }
     assert config.clipboard == ask
+    assert config.terminal_options(80, 24, engine.intern.fixed_key()).clipboard == ask
     let (config, warnings) = load("[clipboard]\nread = \"deny\"\nwrite = \"deny\"\n")?
     assert warnings == []
     assert config.clipboard == engine.terminal.ClipboardPolicy { read: .Deny, write: false }
@@ -452,9 +469,9 @@ test "security policy" {
         allow_font_change: false,
         allow_log_file: true,
     }
-    assert config.security == open
+    assert config.terminal_options(80, 24, engine.intern.fixed_key()).security == open
     let (config, _) = load("[terminal]\nutf8 = false\n")?
-    assert !config.terminal.utf8
+    assert !config.terminal.utf8 && !config.terminal_options(80, 24, engine.intern.fixed_key()).utf8
     assert load("")?.0.terminal.utf8
     let (config, warnings) = load("security.allow_udk = \"yes\"\nsecurity.x = 1\n")?
     assert warnings.len() == 2
@@ -593,7 +610,7 @@ sidebar_width = 300
     assert c.scrollback.inactive_tab_lines == .Some(99)
     assert c.selection.copy_on_select && !c.selection.copy_on_select_toast
     assert c.mouse.scroll_multiplier == 0.5
-    assert !c.terminal.bidi
+    assert !c.terminal.bidi && !c.terminal_options(80, 24, engine.intern.fixed_key()).bidi
     assert c.links == LinksConfig { detect_urls: false, detect_paths: false, open_modifier: .Alt, file_opener: .Editor, editor: "code -g {path}:{line}:{col}", }
     let s = c.shell
     assert s.working_dir == .Some("~/src")
@@ -707,9 +724,9 @@ test "keybindings clear removes the defaults" {
 test "images memory limit is in mib" {
     let (config, warnings) = load("[images]\nmemory_limit = 64\n")?
     assert warnings == []
-    assert config.images.memory_limit == 64 << 20
-    assert default_config().images.memory_limit == DEFAULT_IMAGE_MEMORY
+    assert config.terminal_options(80, 24, engine.intern.fixed_key()).image_memory_limit == 64 << 20
+    assert default_config().images.memory_limit == engine.image.DEFAULT_IMAGE_MEMORY
     let (config, warnings) = load("[images]\nmemory_limit = -1\nsize = 3\n")?
     assert warnings.len() == 2
-    assert config.images.memory_limit == DEFAULT_IMAGE_MEMORY
+    assert config.images.memory_limit == engine.image.DEFAULT_IMAGE_MEMORY
 }

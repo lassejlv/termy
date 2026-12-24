@@ -5,9 +5,6 @@
 /// and the section types live in the files beside this one.
 namespace engine.config
 
-/// `engine.image.DEFAULT_IMAGE_MEMORY`.
-const DEFAULT_IMAGE_MEMORY: u64 = 320 << 20
-
 @derive(Eq, Show, Default)
 pub struct Config {
     general: GeneralConfig = GeneralConfig {},
@@ -128,7 +125,7 @@ pub const MAX_SCROLLBACK: u64 = 100_000
 pub struct ImagesConfig {
     /// Most bytes a terminal's inline images may hold
     /// ([`engine.terminal.TerminalOptions.image_memory_limit`]); the file gives MiB, 0 turns images off.
-    memory_limit: u64 = DEFAULT_IMAGE_MEMORY,
+    memory_limit: u64 = engine.image.DEFAULT_IMAGE_MEMORY,
 }
 
 @derive(Copy, Eq, Show, Default)
@@ -289,6 +286,26 @@ pub fn io_text(e: std.sys.IoError) -> str {
         .UnexpectedEof => return "unexpected end of file",
     }
     "${std.os.Errno { code }.message()} (os error $code)"
+}
+
+/// Terminal settings (scrollback, cursor, colors) for a `cols` x `rows` grid. `sip` keys the
+/// terminal's hash tables, which has no default.
+pub fn Config.terminal_options(c: Config, cols: u16, rows: u16, sip: std.crypto.SipKey) -> engine.terminal.TerminalOptions {
+    engine.terminal.TerminalOptions {
+        cols,
+        rows,
+        scrollback_lines: c.scrollback.lines,
+        cursor_shape: c.cursor.shape,
+        cursor_blink: c.cursor.blink,
+        palette: c.theme.terminal_palette(),
+        word_separators: c.selection.word_separators.clone(),
+        clipboard: c.clipboard,
+        security: c.security,
+        image_memory_limit: c.images.memory_limit,
+        bidi: c.terminal.bidi,
+        utf8: c.terminal.utf8,
+        sip,
+    }
 }
 
 /// Loads [`Config.default_path`]. A missing file gives the defaults; an unreadable or
