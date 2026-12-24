@@ -193,6 +193,8 @@ typedef struct LinuxShell {
     bool                  pending_full;
     double                ptr_x, ptr_y;
     bool                  axis_fine;
+    double                axis_by[2];    // Termy: since the last wl_pointer.frame, by wl_pointer.axis
+    int32_t               axis_steps[2];
 
     // Keyboard: xkbcommon state, and key repeat on Wayland (X11 repeats on its own).
     struct xkb_context   *xkb_ctx;

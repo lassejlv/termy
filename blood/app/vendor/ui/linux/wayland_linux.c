@@ -513,23 +513,38 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, 
     push_point(s, state == WL_POINTER_BUTTON_STATE_PRESSED ? EV_DOWN : EV_UP, bits, s->ptr_x, s->ptr_y);
 }
 // Wayland scrolls down by positive points; the Mac's deltas run the other way, a wheel notch at 24.
+// Termy: one event for each frame, with both axes, the modifiers and touchpad precision. A wheel says
+// how many notches it turned: the points beside that are 10 a notch on some desktops and 15 on others.
+// 12 is Rune's gain for a touchpad.
+static void push_axis(LinuxShell *s) {
+    bool wheel = s->axis_steps[0] != 0 || s->axis_steps[1] != 0;
+    double by[2];
+    for (int i = 0; i < 2; i++) by[i] = wheel ? s->axis_steps[i] * -24.0 : s->axis_by[i] * (s->axis_fine ? -12.0 : -1.0);
+    memset(s->axis_steps, 0, sizeof s->axis_steps);
+    memset(s->axis_by, 0, sizeof s->axis_by);
+    if (by[0] == 0.0 && by[1] == 0.0) return;
+    ui_linux_push(s, (HostEvent){
+        .kind = EV_SCROLL,
+        .mods = (s->xkb_st ? xkb_mods(s->xkb_st) : 0u) | (wheel ? 0u : UI_WHEEL_PRECISE),
+        .a = clamp_fp16(by[WL_POINTER_AXIS_HORIZONTAL_SCROLL]),
+        .b = clamp_fp16(by[WL_POINTER_AXIS_VERTICAL_SCROLL]),
+        .t_ns = mono_ns(),
+    });
+}
 static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
     (void)p; (void)t;
     LinuxShell *s = d;
-    double d1 = -wl_fixed_to_double(v) * (s->axis_fine ? 1.0 : 2.4);
-    // Termy: the horizontal axis, the modifiers and touchpad precision.
-    HostEvent ev = { .kind = EV_SCROLL, .mods = (s->xkb_st ? xkb_mods(s->xkb_st) : 0u) | (s->axis_fine ? UI_WHEEL_PRECISE : 0u), .t_ns = mono_ns() };
-    if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) ev.b = clamp_fp16(d1);
-    else ev.a = clamp_fp16(d1);
-    ui_linux_push(s, ev);
+    if (axis > 1u) return;
+    s->axis_by[axis] += wl_fixed_to_double(v);
+    if (s->wl_seat_ver < 5u) push_axis(s); // no frames to wait for
 }
-static void ptr_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
+static void ptr_frame(void *d, struct wl_pointer *p) { (void)p; push_axis(d); }
 static void ptr_source(void *d, struct wl_pointer *p, uint32_t source) {
     (void)p;
     ((LinuxShell *)d)->axis_fine = source == WL_POINTER_AXIS_SOURCE_FINGER || source == WL_POINTER_AXIS_SOURCE_CONTINUOUS;
 }
 static void ptr_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis) { (void)d; (void)p; (void)t; (void)axis; }
-static void ptr_discrete(void *d, struct wl_pointer *p, uint32_t axis, int32_t v) { (void)d; (void)p; (void)axis; (void)v; }
+static void ptr_discrete(void *d, struct wl_pointer *p, uint32_t axis, int32_t v) { (void)p; if (axis <= 1u) ((LinuxShell *)d)->axis_steps[axis] += v; }
 static const struct wl_pointer_listener ptr_l = {
     .enter = ptr_enter, .leave = ptr_leave, .motion = ptr_motion, .button = ptr_button, .axis = ptr_axis,
     .frame = ptr_frame, .axis_source = ptr_source, .axis_stop = ptr_stop, .axis_discrete = ptr_discrete,
