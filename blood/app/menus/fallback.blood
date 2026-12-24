@@ -96,26 +96,30 @@ pub fn fallback_view(s: app.app.Term, menu: Fallback, blur: app.backdrop.Blur, m
     let (right, bottom) = (s.area[0] + s.area[2], s.area_top + s.area[3])
     let x = std.num.max(std.num.min(menu.point.0, right - width - 4.0), 4.0)
     let y = if menu.point.1 + height + 4.0 > bottom { std.num.max(menu.point.1 - height, 4.0) } else { menu.point.1 }
-    // Over the panes, which are overlays too, and it takes the pointer wherever it is.
-    let layer = v.style(ui.Style { overlay: true, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } })
+    // Over the panes, which are overlays too. One that blocks input would keep the keys from the
+    // root, so a node over the whole window takes the clicks beside the menu.
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
     v.stack("menu-layer", ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
-        let look = v.style(app.overlay.raised(s, blur, 8.0, app.overlay.LIFT))
-        v.col("menu", ui.Box { w: ui.Sizing.fixed(width), h: ui.Sizing.fixed(height), pad: ui.Insets.all(PAD), style: look }) { mut v =>
-            v.describe(0u8, "Menu")
-            for i in 0..menu.menu.entries.len() {
-                match menu.menu.entries[i] {
-                    .Separator => {
-                        v.col_at("line", i, ui.Box { h: ui.Sizing.fixed(SEPARATOR), justify: .Center }) { mut v =>
-                            app.el.fill(mut v, "rule", .Fill, ui.Sizing.fixed(1.0), 0.0, app.view.alpha(fg, 0.08))
+        v.stack("beside", ui.Box { w: .Fill, h: .Fill }) { mut v => {} }
+        v.on_input() { move e => if e.kind is .Down { .. } { .Send(app.app.Msg.Menus { press: Press { at: .None } }) } else { .Pass } }
+        v.stack("menu-slot", app.el.at(x, y)) { mut v =>
+            let look = v.style(app.overlay.raised(s, blur, 8.0, app.overlay.LIFT))
+            v.col("menu", ui.Box { w: ui.Sizing.fixed(width), h: ui.Sizing.fixed(height), pad: ui.Insets.all(PAD), style: look }) { mut v =>
+                v.describe(0u8, "Menu")
+                for i in 0..menu.menu.entries.len() {
+                    match menu.menu.entries[i] {
+                        .Separator => {
+                            v.col_at("line", i, ui.Box { h: ui.Sizing.fixed(SEPARATOR), justify: .Center }) { mut v =>
+                                app.el.fill(mut v, "rule", .Fill, ui.Sizing.fixed(1.0), 0.0, app.view.alpha(fg, 0.08))
+                            }
                         }
+                        .Item(item) => row(mut v, item, i, menu.at == .Some(i), style, hint_style, fg, quiet),
                     }
-                    .Item(item) => row(mut v, item, i, menu.at == .Some(i), style, hint_style, fg, quiet),
                 }
             }
+            v.on_input() { move e => if e.kind is .Down { .. } { .Take } else { .Pass } }
         }
-        v.on_input() { move e => if e.kind is .Down { .. } { .Take } else { .Pass } }
     }
-    v.on_input() { move e => if e.kind is .Down { .. } { .Send(app.app.Msg.Menus { press: Press { at: .None } }) } else { .Pass } }
 }
 
 priv fn row(mut v: ui.View<app.app.Msg>, item: PopupItem, i: u64, on: bool, style: app.metrics.TextStyle, hint_style: app.metrics.TextStyle, fg: ui.Color, quiet: f32) {

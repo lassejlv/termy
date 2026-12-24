@@ -75,7 +75,7 @@ test "a click picks the item under it and one elsewhere closes the menu" {
     provide { app.tx.Sys } {
         let rt = runtime("hello")
         right_click(mut rt, (1, 0))
-        let .Some(r) = rt.find("menu-layer/menu/menu-select_all") else { assert false; return }
+        let .Some(r) = rt.find("menu-layer/menu-slot/menu/menu-select_all") else { assert false; return }
         rt.pointer_down(r.x + 20.0, r.y + 10.0)
         rt.pointer_up(r.x + 20.0, r.y + 10.0)
         assert rt.state.term.extras.menu is .None && rt.state.term.selection() is .Some(_)
@@ -86,5 +86,18 @@ test "a click picks the item under it and one elsewhere closes the menu" {
         assert rt.state.term.extras.menu is .None
         // The click went no further: the selection stays.
         assert rt.state.term.selection() is .Some(_)
+    }
+}
+
+/// The host's own key events: an open menu must not keep them from the root.
+test "keys typed into the window reach the open menu and the shell after it" {
+    provide { app.tx.Sys } {
+        let rt = runtime("hello")
+        right_click(mut rt, (1, 0))
+        assert rt.state.term.extras.menu is .Some(_)
+        rt.event(ui.engine.EV_KEY, 0u32, 27, if std.os.macos() { 0x435 } else { 9 })
+        assert rt.state.term.extras.menu is .None
+        rt.event(ui.engine.EV_TEXT, 0u32, if std.os.macos() { 0x400 } else { 38 }, 'a')
+        assert rt.typed() == "a"
     }
 }
