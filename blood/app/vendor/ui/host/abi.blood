@@ -105,6 +105,29 @@ pub enum PointerCursor {
     ResizeEW
     /// Vertical north-south resize cursor for horizontal splitters (`UI_CURSOR_RESIZE_NS`).
     ResizeNS
+    /// Termy: no pointer, and the other shapes CSS names.
+    Hidden
+    Alias
+    Cell
+    Copy
+    Crosshair
+    ResizeN
+    ResizeS
+    ResizeE
+    ResizeW
+    ResizeNESW
+    ResizeNWSE
+    ResizeColumn
+    ResizeRow
+    Grab
+    Grabbing
+    Help
+    Move
+    NotAllowed
+    Progress
+    Wait
+    ZoomIn
+    ZoomOut
 }
 
 /// Base surface kind discriminants in `WindowHost.open` (`UI_WINDOW_*`, bits 0..6).
@@ -356,19 +379,28 @@ pub fn PointerCursor.raw(c: ui.PointerCursor) -> u32 {
         ui.PointerCursor.Text => 2u32
         ui.PointerCursor.ResizeEW => 3u32
         ui.PointerCursor.ResizeNS => 4u32
-    }
-}
-
-/// Decodes a `UI_CURSOR_*` wire discriminant, returning `None` for unknown values.
-@budget(max_heap_allocs: 0)
-pub fn PointerCursor.from_raw(raw: u32) -> Option<ui.PointerCursor> {
-    match raw {
-        0u32 => Option.Some(ui.PointerCursor.Default)
-        1u32 => Option.Some(ui.PointerCursor.Pointer)
-        2u32 => Option.Some(ui.PointerCursor.Text)
-        3u32 => Option.Some(ui.PointerCursor.ResizeEW)
-        4u32 => Option.Some(ui.PointerCursor.ResizeNS)
-        _ => Option.None
+        ui.PointerCursor.Hidden => 5u32
+        ui.PointerCursor.Alias => 6u32
+        ui.PointerCursor.Cell => 7u32
+        ui.PointerCursor.Copy => 8u32
+        ui.PointerCursor.Crosshair => 9u32
+        ui.PointerCursor.ResizeN => 10u32
+        ui.PointerCursor.ResizeS => 11u32
+        ui.PointerCursor.ResizeE => 12u32
+        ui.PointerCursor.ResizeW => 13u32
+        ui.PointerCursor.ResizeNESW => 14u32
+        ui.PointerCursor.ResizeNWSE => 15u32
+        ui.PointerCursor.ResizeColumn => 16u32
+        ui.PointerCursor.ResizeRow => 17u32
+        ui.PointerCursor.Grab => 18u32
+        ui.PointerCursor.Grabbing => 19u32
+        ui.PointerCursor.Help => 20u32
+        ui.PointerCursor.Move => 21u32
+        ui.PointerCursor.NotAllowed => 22u32
+        ui.PointerCursor.Progress => 23u32
+        ui.PointerCursor.Wait => 24u32
+        ui.PointerCursor.ZoomIn => 25u32
+        ui.PointerCursor.ZoomOut => 26u32
     }
 }
 
@@ -513,6 +545,60 @@ pub extern service WindowHost {
     /// Sets comma-separated OpenType features (e.g. `calt,liga,-dlig,ss01=1`) on `face` (empty clears).
     /// Returns `1` on success, `0` on invalid syntax or when unsupported.
     fn font_features(host: u64, face: u64, features: [u8]) -> u64 = "blood_ui_font_features"
+
+    // --- Termy (window/termy.blood wraps them; 0 where the platform has no such thing) ---
+    /// Text of the primary selection, as `clipboard_read` and `clipboard_write`.
+    fn primary_read(host: u64, mut out: [u8]) -> u64 = "blood_ui_primary_read"
+    fn primary_write(host: u64, text: [u8]) -> u64 = "blood_ui_primary_write"
+    /// Moves the window with the pointer, from the press being handled.
+    fn start_drag(host: u64) -> u64 = "blood_ui_start_drag"
+    /// What a double click on a titlebar does here: zoom or minimize.
+    fn titlebar_double_click(host: u64) -> u64 = "blood_ui_titlebar_double_click"
+    fn minimize(host: u64) -> u64 = "blood_ui_minimize"
+    /// Brings the window forward with the keyboard.
+    fn raise(host: u64) -> u64 = "blood_ui_raise"
+    fn request_attention(host: u64, on: u64) -> u64 = "blood_ui_request_attention"
+    /// Fills `out` with the points the frame's own controls take at the left, right and top;
+    /// answers bit 0 for a window, bit 1 full screen, bit 2 maximized.
+    fn window_state(host: u64, mut out: [f32]) -> u64 = "blood_ui_window_state"
+    /// 20 numbers in physical desktop pixels: frame x, y, content x, y, w, h, scale in millionths,
+    /// bits (maximized, minimized, full screen, has restore, has display, has work area), then
+    /// restore, display and work area as x, y, w, h.
+    fn placement(host: u64, mut out: [i64]) -> u64 = "blood_ui_placement"
+    /// Six numbers a display: x, y, w, h, scale in millionths, and its name's length times two plus
+    /// one for the primary; the names follow each other in `names`. Answers how many there are.
+    fn displays(mut out: [i64], mut names: [u8]) -> u64 = "blood_ui_displays"
+    /// How the next window opens: bits (placed, inactive, transparent, maximized, full screen),
+    /// then x, y, w, h in physical pixels.
+    fn next_window(options: [i64]) -> u64 = "blood_ui_next_window"
+    fn set_app_id(id: [u8]) -> u64 = "blood_ui_set_app_id"
+    fn set_transparent(host: u64, on: u64) -> u64 = "blood_ui_set_transparent"
+    /// 1 when the platform blurs what is behind the window.
+    fn set_backdrop(host: u64, kind: u64) -> u64 = "blood_ui_set_backdrop"
+    /// The system's appearance: 1 light, 2 dark, 0 unknown.
+    fn system_appearance() -> u64 = "blood_ui_system_appearance"
+    fn reduced_transparency() -> u64 = "blood_ui_reduced_transparency"
+    /// `state`: 0 none, 1 normal at `percent`, 2 busy, 3 paused, 4 error.
+    fn set_taskbar(host: u64, state: u64, percent: u64, count: u64, description: [u8]) -> u64 = "blood_ui_set_taskbar"
+    /// The oldest note waiting: kind, a and b as little-endian 32-bit numbers, then strings each
+    /// ended by a zero byte. Answers its length; it stays when `out` is too short for it.
+    fn take_note(host: u64, mut out: [u8]) -> u64 = "blood_ui_take_note"
+    /// macOS: the file the title stands for; empty for none.
+    fn set_represented_file(host: u64, path: [u8]) -> u64 = "blood_ui_set_represented_file"
+    /// macOS: 0 none, 1 left, 2 right, 3 both.
+    fn set_option_as_alt(host: u64, mode: u64) -> u64 = "blood_ui_set_option_as_alt"
+    /// macOS tab groups: 0 select, 1 previous, 2 next, 3 the one at `arg` (-1 the last), 4 move by
+    /// `arg`, 5 show or hide the bar, 6 join the group of the window whose handle is `arg`.
+    fn window_tab(host: u64, op: u64, arg: i64) -> u64 = "blood_ui_window_tab"
+    /// macOS: the group's bar in the titlebar's row, its selected tab tinted `rgba`.
+    fn tabs_in_titlebar(host: u64, rgba: u64) -> u64 = "blood_ui_tabs_in_titlebar"
+    /// macOS: the app's menu items, eight strings each: id, title, menu, after, replaces, key,
+    /// modifiers and flags in decimal.
+    fn set_menu(items: [u8]) -> u64 = "blood_ui_set_menu"
+    /// macOS: an alert, on `host` as a sheet (answered by a note) or modal with 0 (answers the
+    /// button's place plus one). The strings: kind, default button, title, message, detail, then
+    /// each button's label.
+    fn alert(host: u64, strings: [u8]) -> u64 = "blood_ui_alert"
 }
 
 /// Raw native-pointer binding for `Window.bind_external`. Kept separate from `WindowHost`

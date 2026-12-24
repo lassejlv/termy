@@ -761,6 +761,8 @@ pub fn CursorIntent.from_pointer_cursor(p: ui.PointerCursor) -> ui.CursorIntent 
         ui.PointerCursor.Text => ui.CursorIntent.Text
         ui.PointerCursor.ResizeEW => ui.CursorIntent.ResizeEW
         ui.PointerCursor.ResizeNS => ui.CursorIntent.ResizeNS
+        // Termy: the shapes upstream has no intent for.
+        _ => ui.CursorIntent.Default
     }
 }
 

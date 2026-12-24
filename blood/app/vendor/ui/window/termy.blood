@@ -14,3 +14,430 @@ pub fn Window.text_ink(sh: ui.Window, text: str, size_pt: f32, face: u8, line_h:
     if ui.WindowHost.text_ink(sh.core.host_handle(), bytes.view_of(), size_pt, face.to_u64(), line_h, mut at) != 4u64 { return .None }
     .Some(ui.Rect { x: at[0], y: at[1], w: at[2], h: at[3] })
 }
+
+/// The hotkey a note arrives as. Bind it in the view, then take the notes after the turn.
+pub const NOTE: u32 = 7002u32
+
+/// What the host has to say beyond input events.
+@derive(Eq, Show)
+pub enum Note {
+    /// Files dropped on the window, at a point in it.
+    Drop { paths: Vec<str>, x: f32, y: f32 }
+    /// The system went light or dark.
+    Appearance { dark: bool }
+    /// The window moved, was resized or changed state: read `placement`.
+    Moved
+    /// A pick from the menu bar.
+    Menu { id: str }
+    /// The + button of a tab bar.
+    NewTab
+    /// The tab group's bar came or went.
+    TabShown { shown: bool }
+    /// The Dock icon was clicked.
+    Reopen { visible: bool }
+    OpenUrls { urls: Vec<str> }
+    OpenFiles { paths: Vec<str> }
+    /// A click on a system notification; `action` is empty for its body.
+    NotificationClick { id: str, action: str }
+    /// The answer to `alert_sheet`: the button's place.
+    Alert { button: Option<u64> }
+}
+
+priv const ORIGIN: (i32, i32) = (0i32, 0i32)
+priv const NOTHING: (u32, u32) = (0u32, 0u32)
+
+/// Rune's `WindowPlacement`: a window's place on the desktop, in physical pixels.
+@derive(Copy, Eq, Show, Default)
+pub struct WindowPlacement {
+    /// The frame's top-left.
+    position: (i32, i32) = ORIGIN
+    content_position: (i32, i32) = ORIGIN
+    content_size: (u32, u32) = NOTHING
+    /// Physical pixels a point on the window's display.
+    scale: f64 = 0.0
+    maximized: bool = false
+    minimized: bool = false
+    full_screen: bool = false
+    /// The frame a maximized or minimized window returns to, where the system keeps it.
+    restore: Option<((i32, i32), (u32, u32))> = .None
+    display: Option<((i32, i32), (u32, u32))> = .None
+    work_area: Option<((i32, i32), (u32, u32))> = .None
+}
+
+/// Rune's `Display`: a screen, in physical desktop pixels.
+@derive(Eq, Show, Default)
+pub struct DisplayInfo {
+    name: Option<str> = .None
+    position: (i32, i32) = ORIGIN
+    size: (u32, u32) = NOTHING
+    scale: f64 = 1.0
+    primary: bool = false
+}
+
+/// How the next window opens: `ui.next_window(..)` just before it is first declared.
+@derive(Copy, Eq, Show, Default)
+pub struct OpenOptions {
+    placement: Option<ui.WindowPlacement> = .None
+    /// Leaves the keyboard where it is.
+    inactive: bool = false
+    transparent: bool = false
+}
+
+/// A blur of the desktop behind the window.
+@derive(Copy, Eq, Show, Default)
+pub enum Backdrop { @std.Default(default) None, Blur }
+
+/// The bar on the app's Dock or taskbar icon.
+@derive(Copy, Eq, Show, Default)
+pub enum TaskbarProgress {
+    @std.Default(default) None,
+    Normal(u8),
+    Busy,
+    Paused,
+    Error,
+}
+
+/// The app's Dock or taskbar icon: a bar, and a count with what a screen reader says for it.
+@derive(Eq, Show, Default)
+pub struct Taskbar { progress: ui.TaskbarProgress = .None, count: u32 = 0, description: str = "" }
+
+/// Which Option keys act as Alt instead of composing the layout's characters.
+@derive(Copy, Eq, Show, Default)
+pub enum OptionAsAlt { @std.Default(default) None, Left, Right, Both }
+
+/// An item of the macOS menu bar, as Rune's `MenuItem`.
+@derive(Eq, Show, Default)
+pub struct MenuItem {
+    /// What `Note.Menu` says when it is picked.
+    id: str = ""
+    title: str = ""
+    /// The menu it is in: "Shell", "Edit", ..; empty for the app's own.
+    menu: str = ""
+    /// The id of the item it follows; empty for the end of the app's items.
+    after: str = ""
+    /// The selector of the standard item it stands in for (`copy:`).
+    replaces: str = ""
+    /// The key of its shortcut as AppKit writes it, lower case; empty for none.
+    key: str = ""
+    mods: ui.Mods = ui.Mods {}
+    enabled: bool = true
+    separator: bool = false
+    /// The first item of the app's menu, in the standard About item's place.
+    about: bool = false
+    /// The window's keys see the chord before the menu does.
+    keys_first: bool = false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ok(sh: ui.Window) -> bool { sh.core.host_handle() != 0u64 }
+
+/// The text of the primary selection: what was selected last, in any app. `None` when there is
+/// none, and on macOS, which has no such thing.
+pub fn Window.primary_read(sh: ui.Window) -> Option<str> needs { ui.WindowHost } {
+    if !ok(sh) { return .None }
+    let buf: Vec<u8> = []
+    let none = buf.slice_mut(0u64, 0u64)
+    let n = ui.WindowHost.primary_read(sh.core.host_handle(), mut none)
+    if n == 0u64 || n > 64u64 * 1024u64 * 1024u64 { return .None }
+    buf.resize_u8(n, 0u8)
+    let dst = buf.slice_mut(0u64, n)
+    if ui.WindowHost.primary_read(sh.core.host_handle(), mut dst) != n { return .None }
+    .Some(std.text.from_utf8_lossy(buf.view_of()))
+}
+
+/// Offers `text` as the primary selection. False where there is none.
+pub fn Window.primary_write(sh: ui.Window, text: str) -> bool needs { ui.WindowHost } {
+    let bytes = ui.engine.shell_bytes(text)
+    ok(sh) && ui.WindowHost.primary_write(sh.core.host_handle(), bytes.view_of()) == 1u64
+}
+
+/// Moves the window with the pointer, from the press being handled until its release.
+pub fn Window.start_drag(sh: ui.Window) -> bool needs { ui.WindowHost } {
+    ok(sh) && ui.WindowHost.start_drag(sh.core.host_handle()) == 1u64
+}
+
+/// What a double click on a titlebar does on this desktop: zoom, minimize or nothing.
+pub fn Window.titlebar_double_click(sh: ui.Window) -> bool needs { ui.WindowHost } {
+    ok(sh) && ui.WindowHost.titlebar_double_click(sh.core.host_handle()) == 1u64
+}
+
+pub fn Window.minimize(sh: ui.Window) -> bool needs { ui.WindowHost } {
+    ok(sh) && ui.WindowHost.minimize(sh.core.host_handle()) == 1u64
+}
+
+/// Brings the window forward and gives it the keyboard.
+pub fn Window.raise(sh: ui.Window) -> bool needs { ui.WindowHost } {
+    ok(sh) && ui.WindowHost.raise(sh.core.host_handle()) == 1u64
+}
+
+/// Asks for the person's attention (a flashing taskbar button, a bouncing Dock icon), or stops.
+pub fn Window.request_attention(sh: ui.Window, on: bool) -> bool needs { ui.WindowHost } {
+    ok(sh) && ui.WindowHost.request_attention(sh.core.host_handle(), ui.engine.shell_flag(on)) == 1u64
+}
+
+/// See-through where the view leaves the window's background out.
+pub fn Window.set_transparent(sh: ui.Window, on: bool) -> bool needs { ui.WindowHost } {
+    ok(sh) && ui.WindowHost.set_transparent(sh.core.host_handle(), ui.engine.shell_flag(on)) == 1u64
+}
+
+/// Asks for a blur behind the window; whether the system grants it.
+pub fn Window.set_backdrop(sh: ui.Window, backdrop: ui.Backdrop) -> bool needs { ui.WindowHost } {
+    ok(sh) && ui.WindowHost.set_backdrop(sh.core.host_handle(), ui.engine.shell_flag(backdrop is .Blur)) == 1u64
+}
+
+pub fn Window.set_taskbar(sh: ui.Window, bar: ui.Taskbar) -> bool needs { ui.WindowHost } {
+    if !ok(sh) { return false }
+    let (state, percent): (u64, u64) = match bar.progress {
+        .None => (0u64, 0u64),
+        .Normal(p) => (1u64, std.num.min(p.to_u64(), 100u64)),
+        .Busy => (2u64, 0u64),
+        .Paused => (3u64, 0u64),
+        .Error => (4u64, 0u64),
+    }
+    let words = ui.engine.shell_bytes(bar.description)
+    ui.WindowHost.set_taskbar(sh.core.host_handle(), state, percent, bar.count.to_u64(), words.view_of()) == 1u64
+}
+
+/// macOS: the file or folder the window's title stands for.
+pub fn Window.set_represented_file(sh: ui.Window, path: Option<str>) -> bool needs { ui.WindowHost } {
+    let bytes = ui.engine.shell_bytes(path ?? "")
+    ok(sh) && ui.WindowHost.set_represented_file(sh.core.host_handle(), bytes.view_of()) == 1u64
+}
+
+pub fn Window.set_option_as_alt(sh: ui.Window, mode: ui.OptionAsAlt) -> bool needs { ui.WindowHost } {
+    let raw: u64 = match mode { .None => 0u64, .Left => 1u64, .Right => 2u64, .Both => 3u64 }
+    ok(sh) && ui.WindowHost.set_option_as_alt(sh.core.host_handle(), raw) == 1u64
+}
+
+priv fn tab(sh: ui.Window, op: u64, arg: i64) -> bool needs { ui.WindowHost } {
+    ok(sh) && ui.WindowHost.window_tab(sh.core.host_handle(), op, arg) == 1u64
+}
+
+/// macOS: shows this window as its tab group's selected tab, without the keyboard.
+pub fn Window.select_tab(sh: ui.Window) -> bool needs { ui.WindowHost } { tab(sh, 0u64, 0i64) }
+pub fn Window.select_previous_tab(sh: ui.Window) -> bool needs { ui.WindowHost } { tab(sh, 1u64, 0i64) }
+pub fn Window.select_next_tab(sh: ui.Window) -> bool needs { ui.WindowHost } { tab(sh, 2u64, 0i64) }
+/// macOS: the group's tab at `index`, or its last one.
+pub fn Window.select_tab_at(sh: ui.Window, index: Option<u64>) -> bool needs { ui.WindowHost } {
+    tab(sh, 3u64, if index is .Some(i) { i.to_i64() } else { -1i64 })
+}
+/// macOS: moves the window's tab along the group's bar. False at that end already.
+pub fn Window.move_tab(sh: ui.Window, by: i64) -> bool needs { ui.WindowHost } { tab(sh, 4u64, by) }
+pub fn Window.toggle_tab_bar(sh: ui.Window) -> bool needs { ui.WindowHost } { tab(sh, 5u64, 0i64) }
+/// macOS: puts this window as a tab after `host`'s (`Runner.window_handle`).
+pub fn Window.join_tabs(sh: ui.Window, host: u64) -> bool needs { ui.WindowHost } { tab(sh, 6u64, host.to_i64()) }
+
+/// macOS: the group's tab bar in the titlebar's row, its selected tab tinted. `Note.TabShown` says
+/// when the bar comes and goes.
+pub fn Window.tabs_in_titlebar(sh: ui.Window, tint: Option<ui.Color>) -> bool needs { ui.WindowHost } {
+    let rgba: u64 = if tint is .Some(c) {
+        ui.linear_to_srgb_u8(c.r).to_u64() << 24 | ui.linear_to_srgb_u8(c.g).to_u64() << 16 | ui.linear_to_srgb_u8(c.b).to_u64() << 8 | (c.a * 255.0).round().to_u64()
+    } else { 0u64 }
+    ok(sh) && ui.WindowHost.tabs_in_titlebar(sh.core.host_handle(), rgba) == 1u64
+}
+
+/// Where the window is on the desktop. Wayland does not say, and answers `None`.
+pub fn Window.placement(sh: ui.Window) -> Option<ui.WindowPlacement> needs { ui.WindowHost } {
+    if !ok(sh) { return .None }
+    let n: [i64; 20] = [0i64; 20]
+    if ui.WindowHost.placement(sh.core.host_handle(), mut n) != 20u64 { return .None }
+    .Some(placement_of(n))
+}
+
+priv fn frame_of(n: [i64], at: u64) -> ((i32, i32), (u32, u32)) {
+    ((n[at].to_i32(), n[at + 1u64].to_i32()), (n[at + 2u64].to_u32(), n[at + 3u64].to_u32()))
+}
+
+priv fn placement_of(n: [i64]) -> ui.WindowPlacement {
+    let bits = n[7u64]
+    ui.WindowPlacement {
+        position: (n[0u64].to_i32(), n[1u64].to_i32()),
+        content_position: (n[2u64].to_i32(), n[3u64].to_i32()),
+        content_size: (n[4u64].to_u32(), n[5u64].to_u32()),
+        scale: n[6u64].to_f64() / 1.0e6,
+        maximized: bits & 1i64 != 0i64,
+        minimized: bits & 2i64 != 0i64,
+        full_screen: bits & 4i64 != 0i64,
+        restore: if bits & 8i64 != 0i64 { .Some(frame_of(n, 8u64)) } else { .None },
+        display: if bits & 16i64 != 0i64 { .Some(frame_of(n, 12u64)) } else { .None },
+        work_area: if bits & 32i64 != 0i64 { .Some(frame_of(n, 16u64)) } else { .None },
+    }
+}
+
+/// The window's own state beside its size: full screen, maximized, and the points its frame's
+/// controls take from the content at the left, right and top.
+@derive(Copy, Eq, Show, Default)
+pub struct WindowState {
+    full_screen: bool = false
+    maximized: bool = false
+    left: f32 = 0.0
+    right: f32 = 0.0
+    top: f32 = 0.0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Window.state(sh: ui.Window) -> ui.WindowState needs { ui.WindowHost } {
+    if !ok(sh) { return ui.WindowState {} }
+    let at: [f32; 3] = [0.0; 3]
+    let bits = ui.WindowHost.window_state(sh.core.host_handle(), mut at)
+    ui.WindowState { full_screen: bits & 2u64 != 0u64, maximized: bits & 4u64 != 0u64, left: at[0u64], right: at[1u64], top: at[2u64] }
+}
+
+/// The screens there are now, the primary one marked. Empty when the desktop does not say.
+pub fn displays() -> Vec<ui.DisplayInfo> needs { ui.WindowHost } {
+    let n: [i64; 96] = [0i64; 96]
+    let names: [u8; 2048] = [0u8; 2048]
+    let count = std.num.min(ui.WindowHost.displays(mut n, mut names), 16u64)
+    let out: Vec<ui.DisplayInfo> = []
+    let at: u64 = 0u64
+    for i in 0u64..count {
+        let d = i * 6u64
+        let len = (n[d + 5u64] / 2i64).to_u64()
+        let name = if len > 0u64 && at + len <= 2048u64 { std.text.from_utf8_lossy(names[at..at + len]) } else { "" }
+        at += len
+        out.push(ui.DisplayInfo {
+            name: if name.is_empty() { .None } else { .Some(name) },
+            position: (n[d].to_i32(), n[d + 1u64].to_i32()),
+            size: (n[d + 2u64].to_u32(), n[d + 3u64].to_u32()),
+            scale: n[d + 4u64].to_f64() / 1.0e6,
+            primary: n[d + 5u64] % 2i64 == 1i64,
+        })
+    }
+    out
+}
+
+/// How the next window that opens is placed. Windows opened after it are not affected.
+pub fn next_window(options: ui.OpenOptions) -> bool needs { ui.WindowHost } {
+    let p = options.placement ?? ui.WindowPlacement {}
+    let bits: i64 = 0i64
+    if options.placement is .Some(_) { bits |= 1i64 }
+    if options.inactive { bits |= 2i64 }
+    if options.transparent { bits |= 4i64 }
+    if p.maximized { bits |= 8i64 }
+    if p.full_screen { bits |= 16i64 }
+    let n: [i64; 5] = [bits, p.position.0.to_i64(), p.position.1.to_i64(), p.content_size.0.to_i64(), p.content_size.1.to_i64()]
+    ui.WindowHost.next_window(n) == 1u64
+}
+
+/// Names the app to the desktop (WM_CLASS, the Wayland app id): its desktop entry's name. Before
+/// the first window.
+pub fn set_app_id(id: str) -> bool needs { ui.WindowHost } {
+    let bytes = ui.engine.shell_bytes(id)
+    ui.WindowHost.set_app_id(bytes.view_of()) == 1u64
+}
+
+/// Whether the system asks for dark windows; `None` when it does not say.
+pub fn system_dark() -> Option<bool> needs { ui.WindowHost } {
+    match ui.WindowHost.system_appearance() { 1u64 => .Some(false), 2u64 => .Some(true), _ => .None }
+}
+
+/// Whether the person asked the system for less transparency.
+pub fn reduced_transparency() -> bool needs { ui.WindowHost } { ui.WindowHost.reduced_transparency() == 1u64 }
+
+/// Strings for the host, each ended by a zero byte.
+priv fn put_string(mut out: Vec<u8>, s: str) {
+    for i in 0u64..s.len() { if s.byte(i) != 0u8 { out.push(s.byte(i)) } }
+    out.push(0u8)
+}
+
+/// macOS: the app's items in the menu bar, beside the standard Edit and Window ones.
+pub fn set_menu(items: [ui.MenuItem]) -> bool needs { ui.WindowHost } {
+    let out: Vec<u8> = []
+    for m in items {
+        let flags: u64 = (if m.enabled { 1u64 } else { 0u64 }) | (if m.separator { 2u64 } else { 0u64 })
+            | (if m.about { 4u64 } else { 0u64 }) | (if m.keys_first { 8u64 } else { 0u64 })
+        put_string(mut out, m.id)
+        put_string(mut out, m.title)
+        put_string(mut out, m.menu)
+        put_string(mut out, m.after)
+        put_string(mut out, m.replaces)
+        put_string(mut out, m.key)
+        put_string(mut out, "${ui.engine.mac_mod_bits(m.mods)}")
+        put_string(mut out, "$flags")
+    }
+    ui.WindowHost.set_menu(out.view_of()) == 1u64
+}
+
+/// macOS: what an alert says. `kind` is 0 information, 1 warning, 2 error; a button's label comes
+/// with its role, 0 normal, 1 default, 2 cancel, 3 destructive.
+pub struct AlertSpec { kind: u8 = 0, title: str = "", message: str, detail: str = "", buttons: Vec<(str, u8)>, default_button: u64 = 0 }
+
+priv fn alert_strings(a: ui.AlertSpec) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_string(mut out, "${a.kind}")
+    put_string(mut out, "${a.default_button}")
+    put_string(mut out, a.title)
+    put_string(mut out, a.message)
+    put_string(mut out, a.detail)
+    for b in a.buttons { put_string(mut out, "${b.1}${b.0}") }
+    out
+}
+
+/// macOS: shows an alert and waits: the button's place, `None` when dismissed. The outer `None`
+/// is a platform without one. On the main thread.
+pub fn alert(a: ui.AlertSpec) -> Option<Option<u64>> needs { ui.WindowHost } {
+    let strings = alert_strings(a)
+    match ui.WindowHost.alert(0u64, strings.view_of()) {
+        0u64 => .None,
+        n => .Some(if n > a.buttons.len() { Option<u64>.None } else { Option<u64>.Some(n - 1u64) }),
+    }
+}
+
+/// macOS: shows an alert as a sheet of the window; `Note.Alert` answers it.
+pub fn Window.alert_sheet(sh: ui.Window, a: ui.AlertSpec) -> bool needs { ui.WindowHost } {
+    let strings = alert_strings(a)
+    ok(sh) && ui.WindowHost.alert(sh.core.host_handle(), strings.view_of()) == 1u64
+}
+
+/// The oldest thing the host has to say, or `None`.
+pub fn Window.take_note(sh: ui.Window) -> Option<ui.Note> needs { ui.WindowHost } {
+    if !ok(sh) { return .None }
+    let buf: Vec<u8> = []
+    let none = buf.slice_mut(0u64, 0u64)
+    let n = ui.WindowHost.take_note(sh.core.host_handle(), mut none)
+    if n == 0u64 { return .None }
+    buf.resize_u8(n, 0u8)
+    let dst = buf.slice_mut(0u64, n)
+    n = ui.WindowHost.take_note(sh.core.host_handle(), mut dst)
+    if n < 12u64 || n > buf.len() { return .None }
+    note_of(buf.view_of()[0u64..n])
+}
+
+priv fn word(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | b[at + 1u64].to_u32() << 8 | b[at + 2u64].to_u32() << 16 | b[at + 3u64].to_u32() << 24
+}
+
+priv fn note_of(b: [u8]) -> Option<ui.Note> {
+    let (x, y) = (word(b, 4u64).to_i32(), word(b, 8u64).to_i32())
+    let all: Vec<str> = []
+    let from: u64 = 12u64
+    for i in 12u64..b.len() {
+        if b[i] != 0u8 { continue }
+        all.push(std.text.from_utf8_lossy(b[from..i]))
+        from = i + 1u64
+    }
+    let first = if all.is_empty() { "" } else { all[0u64].clone() }
+    let second = if all.len() < 2u64 { "" } else { all[1u64].clone() }
+    match word(b, 0u64) {
+        1u32 => .Some(.Drop { paths: move all, x: x.to_f32() / 16.0, y: y.to_f32() / 16.0 }),
+        2u32 => .Some(.Appearance { dark: x == 1i32 }),
+        3u32 => .Some(.Moved),
+        4u32 => .Some(.Menu { id: move first }),
+        5u32 => .Some(.NewTab),
+        6u32 => .Some(.TabShown { shown: x == 1i32 }),
+        7u32 => .Some(.Reopen { visible: x == 1i32 }),
+        8u32 => .Some(.OpenUrls { urls: move all }),
+        9u32 => .Some(.OpenFiles { paths: move all }),
+        10u32 => .Some(.NotificationClick { id: move first, action: move second }),
+        11u32 => .Some(.Alert { button: if x < 0i32 { .None } else { .Some(x.to_u64()) } }),
+        _ => .None,
+    }
+}
+
+test "a note reads back" {
+    let bytes: Vec<u8> = [1, 0, 0, 0, 0x20, 1, 0, 0, 8, 0, 0, 0]
+    bytes.push_bytes(b"/a b\0/c\0")
+    assert note_of(bytes.view_of()) == .Some(.Drop { paths: ["/a b", "/c"], x: 18.0, y: 0.5 })
+    let alert: Vec<u8> = [11, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]
+    assert note_of(alert.view_of()) == .Some(.Alert { button: .None })
+}

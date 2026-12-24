@@ -172,6 +172,30 @@ extern uint64_t blood_ui_watch_fd(uint64_t host, int32_t fd, uint32_t event_kind
 extern uint64_t blood_ui_rearm_fd(uint64_t watch);
 extern uint64_t blood_ui_unwatch_fd(uint64_t watch);
 extern uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *features_ptr, uint64_t features_len);
+extern uint64_t blood_ui_primary_read(uint64_t host, uint8_t *out_ptr, uint64_t out_len);
+extern uint64_t blood_ui_primary_write(uint64_t host, const uint8_t *text_ptr, uint64_t text_len);
+extern uint64_t blood_ui_start_drag(uint64_t host);
+extern uint64_t blood_ui_titlebar_double_click(uint64_t host);
+extern uint64_t blood_ui_minimize(uint64_t host);
+extern uint64_t blood_ui_raise(uint64_t host);
+extern uint64_t blood_ui_request_attention(uint64_t host, uint64_t on);
+extern uint64_t blood_ui_window_state(uint64_t host, float *out_ptr, uint64_t out_len);
+extern uint64_t blood_ui_placement(uint64_t host, int64_t *out_ptr, uint64_t out_len);
+extern uint64_t blood_ui_displays(int64_t *out_ptr, uint64_t out_len, uint8_t *names_ptr, uint64_t names_len);
+extern uint64_t blood_ui_next_window(const int64_t *options_ptr, uint64_t options_len);
+extern uint64_t blood_ui_set_app_id(const uint8_t *id_ptr, uint64_t id_len);
+extern uint64_t blood_ui_set_transparent(uint64_t host, uint64_t on);
+extern uint64_t blood_ui_set_backdrop(uint64_t host, uint64_t kind);
+extern uint64_t blood_ui_system_appearance(void);
+extern uint64_t blood_ui_reduced_transparency(void);
+extern uint64_t blood_ui_set_taskbar(uint64_t host, uint64_t state, uint64_t percent, uint64_t count, const uint8_t *description_ptr, uint64_t description_len);
+extern uint64_t blood_ui_take_note(uint64_t host, uint8_t *out_ptr, uint64_t out_len);
+extern uint64_t blood_ui_set_represented_file(uint64_t host, const uint8_t *path_ptr, uint64_t path_len);
+extern uint64_t blood_ui_set_option_as_alt(uint64_t host, uint64_t mode);
+extern uint64_t blood_ui_window_tab(uint64_t host, uint64_t op, int64_t arg);
+extern uint64_t blood_ui_tabs_in_titlebar(uint64_t host, uint64_t rgba);
+extern uint64_t blood_ui_set_menu(const uint8_t *items_ptr, uint64_t items_len);
+extern uint64_t blood_ui_alert(uint64_t host, const uint8_t *strings_ptr, uint64_t strings_len);
 
 #ifdef __cplusplus
 }

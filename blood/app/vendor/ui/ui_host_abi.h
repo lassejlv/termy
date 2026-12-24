@@ -43,6 +43,9 @@
 #define UI_CURSOR_TEXT      2u
 #define UI_CURSOR_RESIZE_EW 3u
 #define UI_CURSOR_RESIZE_NS 4u
+// Termy: the shapes after it, in the order of ui.PointerCursor.
+#define UI_CURSOR_HIDDEN    5u
+#define UI_CURSOR_LAST      26u
 
 // blood_ui_present_frame flag bits: synchronous subview transaction, or offscreen-only render.
 #ifndef UI_PRESENT_SYNC_TX
@@ -215,6 +218,21 @@
 #define UI_CAP_A11Y              (1uLL << 13)
 #define UI_CAP_IME               (1uLL << 14)
 #endif
+
+// Termy: what blood_ui_take_note hands over, after a note posted UI_NOTE_HOTKEY as EV_HOTKEY.
+// a and b, then the strings.
+#define UI_NOTE_HOTKEY      7002
+#define UI_NOTE_DROP        1u  // x and y in sixteenths of a point; the paths
+#define UI_NOTE_APPEARANCE  2u  // a: 1 dark
+#define UI_NOTE_MOVED       3u
+#define UI_NOTE_MENU        4u  // the item's id
+#define UI_NOTE_NEW_TAB     5u
+#define UI_NOTE_TAB_BAR     6u  // a: 1 shown
+#define UI_NOTE_REOPEN      7u  // a: 1 when a window is visible
+#define UI_NOTE_OPEN_URLS   8u  // the URLs
+#define UI_NOTE_OPEN_FILES  9u  // the paths
+#define UI_NOTE_CLICK      10u  // a notification: its id, the action's id (empty for the body)
+#define UI_NOTE_ALERT      11u  // a: the button's place, -1 when dismissed
 
 // Prototype contracts for ui_host_abi_gen.h (59 WindowHost functions + Blood-side callback
 // blood_ui_live_relayout_cb of type UiLiveEventFn; capability-gated fns return 0 cleanly when
