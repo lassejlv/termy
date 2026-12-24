@@ -1,0 +1,185 @@
+/// System notifications for programs that want the person while they look elsewhere: OSC 9
+/// and OSC 777 notifications, kitty's OSC 99 desktop notifications (as their occasion says,
+/// with their buttons) and OSC 7501 programs that turn blocked or failed. A click brings the
+/// window forward on the program's tab and pane and, for OSC 99, tells the program.
+/// Notification Center on macOS (only from an app bundle), the desktop's notification server on
+/// Linux; where none can post, the window's attention request is all.
+namespace app.platform.system_notify
+
+/// A notification to post.
+@derive(Eq, Show, Default)
+pub struct Note {
+    title: str = ""
+    body: str = ""
+    /// The OSC 99 notification's own id, for its activation report and replacement.
+    osc99: Option<str> = .None
+    buttons: Vec<str> = []
+    sound: bool = false
+}
+
+/// An OSC 9 or OSC 777 notification: its title, or its body alone.
+pub fn Note.message(title: str, body: str) -> Note {
+    if title.is_empty() { Note { title: body.clone(), sound: true } }
+    else { Note { title: title.clone(), body: body.clone(), sound: true } }
+}
+
+/// Window `key` can be reached through `handle` when one of its notifications is clicked.
+pub fn register(system: app.platform.System, key: str, handle: app.handle.Handle) {
+    unregister(system, key)
+    let own = handle.share()
+    let _ = system.with { mut s => s.windows.push((key.clone(), own)) }
+}
+
+pub fn unregister(system: app.platform.System, key: str) {
+    let _ = system.with { mut s =>
+        let i: u64 = 0
+        while i < s.windows.len() {
+            if s.windows[i].0 != key { i += 1; continue }
+            if s.windows.try_remove(i) is .Some(w) { w.1.close() }
+        }
+    }
+}
+
+/// What reaches a window about its notifications.
+pub enum Msg {
+    /// One was clicked, from pane `pane`: its OSC 99 id and the button, when it had them.
+    Clicked { pane: u32, osc99: Option<str>, button: Option<u16> }
+}
+
+/// Handles what reached a window about its notifications: it comes forward on the pane the click's
+/// came from, and an OSC 99 program that asked hears of it.
+pub fn on(mut s: app.app.Term, move msg: Msg, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let .Clicked { pane, osc99, button } = msg
+    let place = s.find_pane(pane)
+    if place is .Some(at) {
+        s.select_tab(at.0, mut tx)
+        s.set_focus(pane, mut tx)
+    }
+    tx.focus_window()
+    if osc99 is .Some(id) && place is .Some(at) {
+        let _ = s.tabs[at.0].panes[at.1].backend.with_reply { mut t => t.notification_activated(id, button) }
+    }
+}
+
+/// A notification was clicked, on any thread.
+pub fn clicked(system: app.platform.System, click: app.platform.notify.Click) needs { app.tx.Sys } {
+    if click.get("update").is_some() {
+        app.updates.clicked(system, click)
+        return
+    }
+    let .Some(window) = click.get("window") else { return }
+    let .Some(from) = click.get("pane") else { return }
+    let pane = std.num.parse_u64(from) ?? std.u64.MAX
+    if pane > std.u32.MAX.to_u64() { return }
+    let button: Option<u16> = match click.action {
+        .Some(a) => {
+            let n = std.num.parse_u64(a) ?? std.u64.MAX
+            if n <= 0xffff { .Some(n.to_u16()) } else { .None }
+        }
+        .None => .None,
+    }
+    let osc99 = click.get("osc99")
+    let _ = system.with { mut s =>
+        for w in s.windows {
+            if w.0 == window { w.1.send(.Notified { msg: .Clicked { pane: pane.to_u32(), osc99: osc99.clone(), button } }) }
+        }
+    }
+}
+
+/// An OSC 99 notification as posted: its title (or body alone), buttons and sound.
+pub fn from_osc99(n: engine.terminal.DesktopNotification) -> Note {
+    let alone = n.title.is_empty()
+    Note {
+        title: if alone { n.body.clone() } else { n.title.clone() }
+        body: if alone { "" } else { n.body.clone() }
+        osc99: n.id.clone()
+        buttons: n.buttons.clone()
+        sound: n.sound != .Some("silent")
+    }
+}
+
+/// The OSC 7501 record that needs the person, as a notification: what program, and why.
+pub fn from_status(t: engine.terminal.Terminal) -> Option<Note> {
+    let status = t.program_status()
+    let records = status.records()
+    for i in 0..records.len() {
+        if !(records[i].state is .Blocked | .Error) { continue }
+        let program = match status.app(records[i]) {
+            .Some(a) => a.to_owned(),
+            .None => "A program",
+        }
+        let what = if records[i].state == .Error { "failed" } else { "needs you" }
+        let title = match records[i].title {
+            .Some(title) => "$program: $title",
+            .None => "$program $what",
+        }
+        return .Some(Note { title, body: records[i].msg.clone() ?? "", sound: true })
+    }
+    .None
+}
+
+/// `note` from pane `pane` of window `key` as posted; `tag` tells it from the pane's others.
+priv fn notification(key: str, pane: u32, tag: str, note: Note) -> app.platform.notify.Notification {
+    let n = app.platform.notify.Notification.new("$key/$pane/$tag", note.title)
+    n.body = note.body.clone()
+    n.info("window", key)
+    n.info("pane", "$pane")
+    n.sound = note.sound
+    if note.osc99 is .Some(id) { n.info("osc99", id) }
+    for i in 0..note.buttons.len() { n.action("${i + 1}", note.buttons[i]) }
+    n
+}
+
+namespace app.app
+
+/// Posts `note` from pane `pane` while the window is in the background (or, `always`,
+/// whatever its focus).
+pub fn Term.system_notify(mut s: Term, pane: u32, note: app.platform.system_notify.Note, always: bool) needs { app.tx.Sys } {
+    if s.focused && !always || s.window is .None { return }
+    let .Some(key) = s.extras.key.clone() else { return }
+    let tag = note.osc99.clone() ?? ""
+    if note.osc99 is .None {
+        s.extras.notes += 1
+        tag = "${s.extras.notes}"
+    }
+    app.platform.notify.post(s.system, app.platform.system_notify.notification(key, pane, tag, note))
+}
+
+/// Kitty's OSC 99 notification, posted when its occasion allows.
+pub fn Term.post_desktop_notification(mut s: Term, pane: u32, n: engine.terminal.DesktopNotification) needs { app.tx.Sys } {
+    s.system_notify(pane, app.platform.system_notify.from_osc99(n), n.occasion == .Always)
+}
+
+/// Pane `pane`'s program turned blocked or failed (OSC 7501).
+pub fn Term.post_status(mut s: Term, pane: u32) needs { app.tx.Sys } {
+    let .Some((t, p)) = s.find_pane(pane) else { return }
+    let read = s.tabs[t].panes[p].backend.with_terminal { mut t => app.platform.system_notify.from_status(t) }
+    let note: Option<app.platform.system_notify.Note> = read ?? .None
+    if note is .Some(n) { s.system_notify(pane, n, false) }
+}
+
+namespace app.platform.system_notify
+
+test "osc 99 notifications keep their id buttons and silence" {
+    let n = engine.terminal.DesktopNotification { id: .Some("build"), body: "Done", buttons: ["Open"], sound: .Some("silent") }
+    let note = from_osc99(n)
+    assert note.title == "Done" && note.body == ""
+    assert note.osc99 == .Some("build")
+    assert note.buttons == ["Open"]
+    assert !note.sound
+    let posted = notification("main", 3, "build", note)
+    assert posted.id == "main/3/build" && posted.actions == [("1", "Open")] && !posted.sound
+    assert posted.info == [("window", "main"), ("pane", "3"), ("osc99", "build")]
+}
+
+test "a message without a title is its body" {
+    assert Note.message("", "hi") == Note { title: "hi", sound: true }
+    assert Note.message("a", "b") == Note { title: "a", body: "b", sound: true }
+}
+
+test "a blocked program says what it waits for" {
+    let t = engine.terminal.Terminal.new(engine.terminal.TerminalOptions { sip: engine.intern.fixed_key() })
+    // "Approve edit" and "main.rs" in base64.
+    t.feed(b"\x1b]7501;state=blocked:app=claude:title=QXBwcm92ZSBlZGl0:msg=bWFpbi5ycw==\x07")
+    assert from_status(t) is .Some(note) && note.title == "claude: Approve edit" && note.body == "main.rs"
+}

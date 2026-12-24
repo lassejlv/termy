@@ -20,6 +20,10 @@ pub struct Extras {
     /// The automatic update checks were started (from the first window) or passed over.
     update_started: bool = false
     picker: Option<app.themes.Picker> = .None
+    /// The notice of a newer release, or of a check's answer.
+    update: Option<app.updates.Notice> = .None
+    /// A `termy://` link's tab or window, waiting for the person to agree to its command.
+    link: Option<app.platform.launch.Pending> = .None
     /// A question waiting headless for its answer.
     asking: Option<app.dialog.Asked> = .None
     /// The debug overlay's figures, while it shows.

@@ -1,0 +1,593 @@
+/// Updates (`[general] auto_update`, `check_for_updates`).
+///
+/// The feed is GitHub's list of Termy's published releases (`feed`), fetched with the system's
+/// `curl` on a thread of its own (`fetch`). A release build is offered releases, a prerelease
+/// build prereleases too, only versions above its own and only releases that carry the update
+/// manifest the release workflow writes, so the old app's releases never are. Drafts aren't in
+/// the list until they are published.
+///
+/// With `auto_update = true` Termy checks at launch (unless it checked in the last hour) and
+/// every six hours. Where it can update itself (`install`: a macOS app bundle, an AppImage) it
+/// downloads the newer release's package in the background, checks its size and SHA-256
+/// against the manifest (and on macOS the new app's Developer ID signature, team and
+/// notarization) and puts it in place of the installed one, then offers "Restart to Update":
+/// in the macOS menu bar, a system notification with a Restart button and, off macOS, the
+/// notice in the corner. It never restarts on its own; the next launch is the new version
+/// either way. A restart detaches from the session host like quitting does, so every session
+/// and its programs keep running and the new app reattaches them. Elsewhere (a .deb, a
+/// tarball), and with `auto_update = "notify"`, a newer release is only announced, with a link
+/// to it. `check_for_updates` asks now and shows the answer, whatever `auto_update` says
+/// (installing, unless it is `"notify"`).
+namespace app.updates
+
+/// How often a running Termy checks, in seconds.
+const EVERY: i64 = 6 * 60 * 60
+/// A launch checks unless the last check was this recent, in seconds.
+const LAUNCH_GAP: u64 = 60 * 60
+/// How long "up to date" and a failed check stay on screen, in seconds.
+const LAPSE: f64 = 8.0
+/// Whether an automatic check's news shows in the corner of the window too: everywhere but
+/// macOS, whose menu bar carries it.
+const NOTICE_UNASKED: bool = !std.os.macos()
+
+/// What a check found.
+@derive(Eq, Show)
+pub enum Found {
+    /// A newer release to download by hand.
+    Newer(Release),
+    /// A newer release downloading in the background.
+    Downloading(Release),
+    /// A newer release in place, waiting for a restart.
+    Ready(Release),
+    Latest,
+    Failed(str),
+}
+
+/// What the updater has done in this process: an update downloading, or one in place.
+@derive(Eq, Show, Default)
+pub enum Phase {
+    @std.Default(default) Idle,
+    Downloading(Release),
+    Ready(Release, Install),
+}
+
+/// What reaches a window about updates.
+pub enum Msg {
+    /// A check found something; `asked` when the person asked for it.
+    Found { found: Found, asked: bool }
+    /// A notification's Restart button.
+    Restart
+    /// A notification of a newer release: opens its page.
+    Page { url: str }
+    /// What a restart hands to the new process, or why it can't.
+    Launch { install: Install, resume: Result<str, app.platform.Error> }
+}
+
+pub fn phase(system: app.platform.System) -> Phase { system.with { mut s => s.phase.clone() } ?? .Idle }
+
+priv fn set_phase(system: app.platform.System, move phase: Phase) { let _ = system.with { mut s => s.phase = move phase } }
+
+pub fn set_mode(system: app.platform.System, mode: engine.config.AutoUpdate) { let _ = system.with { mut s => s.mode = mode } }
+
+priv fn mode(system: app.platform.System) -> engine.config.AutoUpdate { system.with { mut s => s.mode } ?? .Install }
+
+pub shareable extern service Symbols {
+    @c_symbol("termy_app_updates_thread") fn updates_thread() -> std.ffi.CFn<fn(u64) -> ()>;
+    @c_symbol("termy_app_update_check_thread") fn check_thread() -> std.ffi.CFn<fn(u64) -> ()>;
+}
+
+/// What a checking thread owns. Without a window of its own it tells the one `reach` finds.
+struct Checker { system: app.platform.System, window: Option<app.handle.Handle> }
+
+priv fn Checker.close(move c: Checker) {
+    let Checker { system, window } = move c
+    system.close()
+    if move window is .Some(h) { h.close() }
+}
+
+/// Starts the automatic checks, once per process, on a thread that sleeps between them.
+pub fn start(system: app.platform.System, handle: app.handle.Handle) needs { app.tx.Sys } {
+    let already = system.with { mut s => std.mem.replace(mut s.checking, true) } ?? true
+    if already { return }
+    let _ = system.with { mut s => s.first = .Some(handle.share()) }
+    spawn(Symbols.updates_thread(), Checker { system: system.share(), window: .None }, "start update checks")
+}
+
+priv fn spawn(entry: std.ffi.CFn<fn(u64) -> ()>, move checker: Checker, what: str) needs { app.tx.Sys } {
+    match move engine.thread.spawn(entry, move checker) {
+        .Ok(thread) => thread.detach(),
+        .Err(checker) => {
+            checker.close()
+            std.sys.Stdio.eprintln("termy: could not $what: the thread did not start")
+        }
+    }
+}
+
+@c_fn("termy_app_updates_thread")
+pub fn updates_thread(state: u64) {
+    provide { app.tx.Sys } {
+        engine.thread.set_name(c"termy-updates")
+        let checker = std.hot.box_into_inner<Checker>(state)
+        let gap = LAUNCH_GAP
+        while true {
+            check_if_due(checker, gap)
+            gap = 0
+            std.time.sleep(std.time.seconds(EVERY))
+        }
+    }
+}
+
+priv fn check_if_due(c: Checker, gap: u64) needs { app.tx.Sys } {
+    let memory = Memory.load()
+    let now = app.platform.unix_now()
+    if mode(c.system) == .Off || !memory.due(now, gap) { return }
+    memory.checked = now
+    memory.save()
+    c.tell(check(c, false), false)
+}
+
+@c_fn("termy_app_update_check_thread")
+pub fn check_thread(state: u64) {
+    provide { app.tx.Sys } {
+        engine.thread.set_name(c"termy-update-check")
+        let checker = std.hot.box_into_inner<Checker>(state)
+        checker.tell(check(checker, true), true)
+        checker.close()
+    }
+}
+
+/// Sends `msg` to a window that can show an automatic check's news: the first, else any open
+/// one, else the first's hidden app. False when there is none.
+pub fn reach(system: app.platform.System, move msg: app.app.Msg) -> bool needs { app.tx.Sys } {
+    system.with { mut s =>
+        let at: u64 = 0
+        for i in 0..s.windows.len() { if s.windows[i].0 == "main" { at = i } }
+        if at < s.windows.len() {
+            s.windows[at].1.send(move msg)
+            true
+        } else if s.first is .Some(h) {
+            h.send(move msg)
+            true
+        } else { false }
+    } ?? false
+}
+
+priv fn Checker.tell(c: Checker, move found: Found, asked: bool) needs { app.tx.Sys } {
+    let msg: app.app.Msg = .Updates { msg: .Found { found: move found, asked } }
+    if c.window is .Some(h) { h.send(move msg) } else { let _ = reach(c.system, move msg) }
+}
+
+/// Asks the feed for a newer release and, where this install updates itself and
+/// `auto_update` allows (or the person `asked`), downloads it and puts it in place, telling
+/// the window when the download starts. One check at a time. Blocks.
+priv fn check(c: Checker, asked: bool) -> Found needs { app.tx.Sys } {
+    c.system.wait_turn()
+    let found = check_now(c, asked)
+    c.system.end_turn()
+    found
+}
+
+priv fn check_now(c: Checker, asked: bool) -> Found needs { app.tx.Sys } {
+    let before = phase(c.system)
+    let floor = app.updates.Version.parse(app.platform.VERSION) ?? app.updates.Version.NONE
+    if before is .Ready(r, _) { floor = r.version.clone() }
+    let listed = try releases_now()
+    let releases = match listed {
+        .Ok(list) => list,
+        .Err(e) => return .Failed(e.why.clone()),
+    }
+    let release = match newest(releases, floor) {
+        .Some(r) => r.to_owned(),
+        .None => return if before is .Ready(r, _) { .Ready(r.clone()) } else { .Latest },
+    }
+    let install = if before is .Ready(_, i) { i.clone() } else { Install.detect() }
+    if install.links_to_page() { release.download = .None }
+    let wanted = match mode(c.system) {
+        .Install => true,
+        .Notify => false,
+        .Off => asked,
+    }
+    if !wanted { return .Newer(release) }
+    let able = try install.replaceable()
+    if able is .Err(e) {
+        if asked { std.sys.Stdio.eprintln("termy: Termy can't update itself here: ${e.why}") }
+        return .Newer(release)
+    }
+    set_phase(c.system, .Downloading(release.clone()))
+    c.tell(.Downloading(release.clone()), asked)
+    let done = try download_and_apply(install, release)
+    match done {
+        .Ok(_) => {
+            set_phase(c.system, .Ready(release.clone(), install))
+            .Ready(release)
+        }
+        .Err(e) => {
+            set_phase(c.system, if before is .Ready(_, _) { before.clone() } else { .Idle })
+            .Failed("Termy ${release.version.to_string()} didn't install: ${e.why}")
+        }
+    }
+}
+
+priv fn releases_now() -> Vec<Release> needs { app.tx.Sys } fails { app.platform.Error } {
+    let text = app.updates.fetch.releases()?
+    parse_releases(text, app.platform.OS, app.platform.arch())?
+}
+
+/// Reads `release`'s manifest, downloads this platform's package, checks it and puts it in
+/// place. Blocks.
+priv fn download_and_apply(install: Install, release: Release) needs { app.tx.Sys } fails { app.platform.Error } {
+    let .Some(version) = app.updates.Version.parse(release.tag) else { fail app.platform.err("the release's tag isn't a version") }
+    let .Some(url) = release.manifest else { fail app.platform.err("the release has no manifest") }
+    if !app.updates.fetch.trusted(url) { fail app.platform.err("won't read $url: not one of Termy's releases") }
+    let text = app.updates.fetch.text(url)?
+    let manifest = Manifest.parse(text)?
+    if manifest.version != version {
+        fail app.platform.err("its manifest is for ${manifest.version.to_string()}, not ${version.to_string()}")
+    }
+    let .Some(package) = manifest.package(app.platform.OS, app.platform.arch()) else {
+        fail app.platform.err("there's no package for this platform")
+    }
+    let .Some(from) = release.file(package.name) else { fail app.platform.err("the release has no ${package.name}") }
+    let .Some(dirs) = app.platform.Dirs.get() else { fail app.platform.err("there's no home folder") }
+    let dest = install.download_path(package, dirs.state)
+    if std.path.parent_view(dest) is .Some(dir) {
+        std.sys.Fs.make_dir_all(dir) catch { e => fail app.platform.err("$dir: ${engine.config.io_text(e)}") }
+    }
+    let result = try fetch_and_apply(install, from, dest, package, version)
+    app.platform.remove_quiet(dest)
+    if result is .Err(e) { fail e.clone() }
+}
+
+priv fn fetch_and_apply(install: Install, from: str, dest: str, package: Package, version: app.updates.Version)
+    needs { app.tx.Sys }
+    fails { app.platform.Error }
+{
+    app.updates.fetch.file(from, dest, package.size)?
+    verify(dest, package)?
+    install.apply(dest, version)?
+}
+
+/// The downloaded file is the manifest's: its size and SHA-256.
+priv fn verify(path: str, package: Package) needs { std.sys.Fs } fails { app.platform.Error } {
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        e => fail app.platform.err("$path: ${engine.config.io_text(e)}")
+    }
+    if stat.len != package.size { fail app.platform.err("${package.name} is ${stat.len} bytes, not ${package.size}") }
+    let digest = app.updates.sha256.file(path) catch { e => fail app.platform.err("$path: ${engine.config.io_text(e)}") }
+    if digest != package.sha256 { fail app.platform.err("${package.name}'s SHA-256 doesn't match") }
+}
+
+/// What the update file remembers: when the last automatic check ran, the release whose
+/// notice was closed, and the last release a system notification told of.
+@derive(Eq, Show, Default)
+pub struct Memory {
+    checked: u64 = 0
+    dismissed: Option<str> = .None
+    notified: Option<str> = .None
+}
+
+pub fn Memory.parse(text: str) -> Memory {
+    let memory = Memory {}
+    for line in text.lines() {
+        let at = line.find(" ") ?? line.len()
+        if at == line.len() { continue }
+        let rest = line[at + 1..].clone()
+        let value = engine.config.trim(rest)
+        match line[..at].clone() {
+            "checked" => memory.checked = std.num.parse_u64(value) ?? 0,
+            "dismissed" => memory.dismissed = .Some(value),
+            "notified" => memory.notified = .Some(value),
+            _ => {}
+        }
+    }
+    memory
+}
+
+pub fn Memory.format(m: Memory) -> str {
+    let text = "checked ${m.checked}\n"
+    if m.dismissed is .Some(tag) { text.push("dismissed $tag\n") }
+    if m.notified is .Some(tag) { text.push("notified $tag\n") }
+    text
+}
+
+/// Whether `gap` seconds have passed since the last automatic check (or the clock went
+/// back).
+pub fn Memory.due(m: Memory, now: u64, gap: u64) -> bool { now < m.checked || now - m.checked >= gap }
+
+priv fn Memory.load() -> Memory needs { std.sys.Env, std.sys.Fs } {
+    let .Some(from) = memory_path() else { return Memory {} }
+    let text: Option<str> = try std.sys.Fs.read_text(from)
+    Memory.parse(text ?? "")
+}
+
+priv fn Memory.save(m: Memory) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some(to) = memory_path() else { return }
+    app.platform.write_atomic(to, m.format()) catch {
+        e => std.sys.Stdio.eprintln("termy: could not save $to: ${engine.config.io_text(e)}")
+    }
+}
+
+priv fn memory_path() -> Option<str> needs { std.sys.Env } {
+    let .Some(dirs) = app.platform.Dirs.get() else { return .None }
+    .Some(std.path.join(dirs.state, "update"))
+}
+
+/// The update notice in the corner of the window.
+@derive(Eq, Show)
+pub struct Notice {
+    found: Found
+    /// When it appeared, for the notices that lapse.
+    since: f64
+}
+
+/// `found` as a system notification: a newer release (a click opens its page) or one in place
+/// (with a Restart button).
+priv fn notification(found: Found) -> Option<app.platform.notify.Notification> {
+    match found {
+        .Newer(r) => {
+            let n = app.platform.notify.Notification.new("update/${r.tag}", "Termy ${r.version.to_string()} is available")
+            n.body = "You have ${app.platform.VERSION}."
+            n.info("update", r.tag)
+            n.info("page", r.page)
+            .Some(n)
+        }
+        .Ready(r) => {
+            let n = app.platform.notify.Notification.new("update/${r.tag}", "Termy ${r.version.to_string()} is ready")
+            n.body = "Restart to update. Your sessions keep running."
+            n.info("update", r.tag)
+            n.action("restart", "Restart")
+            .Some(n)
+        }
+        _ => .None,
+    }
+}
+
+/// An update notification was clicked: its Restart button restarts into the update, a click
+/// on a newer release's opens its page.
+pub fn clicked(system: app.platform.System, click: app.platform.notify.Click) needs { app.tx.Sys } {
+    if click.action == .Some("restart") { let _ = reach(system, .Updates { msg: .Restart }) }
+    else if click.get("page") is .Some(url) { let _ = reach(system, .Updates { msg: .Page { url } }) }
+}
+
+/// Handles what reached a window about updates.
+pub fn on(mut s: app.app.Term, move msg: Msg, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    match move msg {
+        .Found { found, asked } => s.update_found(move found, asked, mut tx),
+        .Restart => s.restart_to_update(mut tx),
+        .Page { url } => tx.open_url(url),
+        .Launch { install, resume } => app.updates.restart.launched(mut s, install, resume, mut tx),
+    }
+}
+
+namespace app.app
+
+/// The first window's first poll: automatic checks start, unless headless.
+pub fn Term.start_updates(mut s: Term) needs { app.tx.Sys } {
+    app.updates.set_mode(s.system, s.config.general.auto_update)
+    if s.window is .Some(_) && s.handle is .Some(h) { app.updates.start(s.system, h) }
+}
+
+/// The person asked (`check_for_updates`): checks now on a thread of its own and shows the
+/// answer in this window, whatever it is.
+pub fn Term.check_for_updates(mut s: Term) needs { app.tx.Sys } {
+    s.extras.update = .None
+    let .Some(h) = s.handle else { return }
+    let checker = app.updates.Checker { system: s.system.share(), window: .Some(h.share()) }
+    app.updates.spawn(app.updates.Symbols.check_thread(), move checker, "check for updates")
+}
+
+pub fn Term.update_found(mut s: Term, move found: app.updates.Found, asked: bool, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    if found is .Failed(why) { std.sys.Stdio.eprintln("termy: update: $why") }
+    if !asked && !s.unasked_news_shows(found) { return }
+    if found is .Latest | .Failed(_) { tx.wake_after(app.updates.LAPSE) }
+    s.extras.update = .Some(app.updates.Notice { found: move found, since: tx.clock })
+}
+
+/// Tells of an automatic check's news once per release in a system notification, and answers
+/// whether the window's corner shows it too.
+priv fn Term.unasked_news_shows(mut s: Term, found: app.updates.Found) -> bool needs { app.tx.Sys } {
+    let tag = match found {
+        .Newer(r) | .Ready(r) => r.tag.clone(),
+        _ => return false,
+    }
+    let memory = app.updates.Memory.load()
+    if memory.notified != .Some(tag.clone()) {
+        if s.window is .Some(_) && app.updates.notification(found) is .Some(n) { app.platform.notify.post(s.system, n) }
+        memory.notified = .Some(tag.clone())
+        memory.save()
+    }
+    app.updates.NOTICE_UNASKED && memory.dismissed != .Some(tag)
+}
+
+/// "Restart to Update": quits, detaching every session, and starts the update in place.
+pub fn Term.restart_to_update(mut s: Term, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let now = app.updates.phase(s.system)
+    let .Ready(_, install) = now else { return }
+    let started = try app.updates.restart.start(s.system, install)
+    if started is .Err(e) { s.update_found(.Failed(e.why.clone()), true, mut tx) }
+}
+
+/// The notice goes; a newer release's stays dismissed until a newer one comes out.
+pub fn Term.dismiss_update(mut s: Term) needs { app.tx.Sys } {
+    let notice = s.extras.update.take()
+    let .Some(n) = notice else { return }
+    let tag = match n.found {
+        .Newer(r) | .Ready(r) => r.tag.clone(),
+        _ => return,
+    }
+    let memory = app.updates.Memory.load()
+    memory.dismissed = .Some(tag)
+    memory.save()
+}
+
+/// An "up to date" or failed notice lapses. Returns whether it went.
+pub fn Term.update_lapsed(mut s: Term, now: f64) -> bool {
+    let lapsed = if s.extras.update is .Some(n) { n.found is .Latest | .Failed(_) && now - n.since >= app.updates.LAPSE } else { false }
+    if lapsed { s.extras.update = .None }
+    lapsed
+}
+
+namespace app.updates
+
+test "the check runs at launch and remembers a dismissal" {
+    let memory = Memory { checked: 1_000_000, dismissed: .Some("v0.2.0"), notified: .Some("v0.3.0") }
+    assert Memory.parse(memory.format()) == memory
+    assert !memory.due(1_000_000 + LAUNCH_GAP - 1, LAUNCH_GAP)
+    assert memory.due(1_000_000 + LAUNCH_GAP, LAUNCH_GAP)
+    // After the first, each wake checks.
+    assert memory.due(1_000_000, 0)
+    // The clock went back.
+    assert memory.due(5, LAUNCH_GAP)
+    provide { std.sys.Host } { assert Memory {}.due(app.platform.unix_now(), LAUNCH_GAP) }
+    assert Memory.parse("junk\nchecked x\n") == Memory {}
+}
+
+test "the mode reaches the checking thread" {
+    let system = app.platform.System.new()
+    defer system.close()
+    let other = system.share()
+    defer other.close()
+    for m in [engine.config.AutoUpdate.Notify, engine.config.AutoUpdate.Off, engine.config.AutoUpdate.Install] {
+        set_mode(system, m)
+        assert mode(other) == m
+    }
+}
+
+test "a download must match its manifest" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("pkg")?
+        std.sys.write_text(file, "abc")?
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        let package = Package { name: "pkg", size: 3, sha256: abc }
+        assert (try verify(file, package)) is .Ok(_)
+        assert (try verify(file, Package { size: 4, ..package.clone() })) is .Err(e) && e.why == "pkg is 3 bytes, not 4"
+        assert (try verify(file, Package { sha256: "0".repeat(64), ..package.clone() })) is .Err(e) && e.why == "pkg's SHA-256 doesn't match"
+    }
+}
+
+/// The start of an AppImage, to pass `is_appimage`.
+priv fn test_image() -> Vec<u8> {
+    let image: Vec<u8> = []
+    image.push_bytes(b"\x7fELF\x02\x01\x01\x00AI\x02")
+    image.resize_u8(4096, 7)
+    image
+}
+
+priv fn asset_json(root: str, name: str) -> str {
+    "{\"name\": \"$name\", \"browser_download_url\": \"file://$root/$name\"}"
+}
+
+/// Writes a feed of our own to `root`: Termy 99.0.0 with an AppImage for this platform, whose
+/// manifest gives `sha256` and `size`.
+priv fn write_feed(root: str, sha256: str, size: u64) needs { app.tx.Sys } fails { std.sys.IoError } {
+    let arch = app.platform.arch()
+    let name = "Termy-99.0.0-$arch.AppImage"
+    std.sys.Fs.write("$root/$name", test_image())?
+    std.sys.write_text(
+        "$root/termy-update.json",
+        "{\"schema\": 1, \"version\": \"99.0.0\", \"packages\": {\"linux-$arch\": {\"name\": \"$name\", \"size\": $size, \"sha256\": \"$sha256\"}}}",
+    )?
+    std.sys.write_text(
+        "$root/list.json",
+        "[{\"tag_name\": \"v99.0.0\", \"prerelease\": false, \"draft\": false, \"html_url\": \"https://example.com/99\", \"assets\": [${asset_json(root, name)}, ${asset_json(root, "termy-update.json")}]}]",
+    )?
+}
+
+test "an appimage updates itself from a feed and only with the manifests file" {
+    if !std.os.linux() { return }
+    provide { app.tx.Sys } { provide { std.sys.Env.Test } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let root = dir.join("feed")?
+        let apps = dir.join("apps")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(apps)?
+        let image = "$apps/Termy.AppImage"
+        std.sys.write_text(image, "old")?
+        std.sys.Env.Test.set("HOME", dir.join("home")?)
+        std.sys.Env.Test.set("TERMY_UPDATE_FEED", "file://$root/list.json")
+
+        let checker = Checker { system: app.platform.System.new(), window: .None }
+        defer checker.close()
+        let sha = app.updates.sha256.Sha256.of(test_image())
+
+        // Not an AppImage: the release is only told of, and its page is the way to it.
+        write_feed(root, sha, 4096)?
+        let told = check(checker, true)
+        assert told is .Newer(r) && r.tag == "v99.0.0" && r.download is .None
+        assert phase(checker.system) == .Idle
+
+        // This program as if it ran from a mounted AppImage.
+        std.sys.Env.Test.set("APPDIR", std.path.parent(std.sys.Process.self_path()?)?)
+        std.sys.Env.Test.set("APPIMAGE", image)
+
+        set_mode(checker.system, .Notify)
+        assert check(checker, true) is .Newer(_)
+        set_mode(checker.system, .Off)
+        assert check(checker, false) is .Newer(_)
+        set_mode(checker.system, .Install)
+        assert std.sys.Fs.read_text(image)? == "old"
+
+        // A digest that isn't the file's, and a size that isn't: nothing is replaced or left.
+        write_feed(root, "0".repeat(64), 4096)?
+        assert check(checker, false) is .Failed(why) && why.contains("SHA-256 doesn't match")
+        write_feed(root, sha, 5000)?
+        assert check(checker, false) is .Failed(why) && why.contains("is 4096 bytes, not 5000")
+        write_feed(root, sha, 100)?
+        assert check(checker, false) is .Failed(_)
+        assert std.sys.Fs.read_text(image)? == "old" && std.sys.Fs.list(apps)?.len() == 1
+        assert phase(checker.system) == .Idle
+
+        // The real one goes in place; asking again finds nothing newer than what waits.
+        write_feed(root, sha, 4096)?
+        assert check(checker, false) is .Ready(r) && r.version.to_string() == "99.0.0"
+        assert std.sys.Fs.read(image)? == test_image() && std.sys.Fs.list(apps)?.len() == 1
+        assert std.sys.Fs.stat(image)?.mode & 0o777 == 0o755
+        assert phase(checker.system) == .Ready(check_release(checker), .AppImage(image.clone()))
+        assert check(checker, false) is .Ready(_)
+    } }
+}
+
+priv fn check_release(c: Checker) -> Release {
+    let now = phase(c.system)
+    match now {
+        .Ready(r, _) => r.clone(),
+        _ => Release { tag: "", version: app.updates.Version.NONE, page: "", download: .None, manifest: .None, files: [] },
+    }
+}
+
+test "a notice of an answer lapses and one of a release stays" {
+    provide { app.tx.Sys } { provide { std.sys.Env.Test } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        std.sys.Env.Test.set("HOME", dir.join("home")?)
+        std.sys.Env.Test.set("XDG_STATE_HOME", dir.join("state")?)
+        let s = app.app.Term.new(engine.config.Config.default(), app.tests.METRICS)
+        let tx = app.tx.Tx { clock: 10.0 }
+        s.update_found(.Latest, true, mut tx)
+        assert tx.wake == .Some(LAPSE) && !s.update_lapsed(17.0) && s.update_lapsed(18.0) && s.extras.update is .None
+
+        // An automatic check that failed or found nothing says nothing.
+        s.update_found(.Failed("no net"), false, mut tx)
+        assert s.extras.update is .None
+
+        let release = Release { tag: "v99.0.0", version: v("99.0.0"), page: "https://x", download: .None, manifest: .None, files: [] }
+        s.update_found(.Newer(release.clone()), false, mut tx)
+        assert s.extras.update.is_some() == NOTICE_UNASKED && !s.update_lapsed(1000.0)
+        assert Memory.load().notified == .Some("v99.0.0")
+        s.update_found(.Newer(release.clone()), true, mut tx)
+        s.dismiss_update()
+        assert s.extras.update is .None && Memory.load().dismissed == .Some("v99.0.0")
+        s.update_found(.Newer(release.clone()), false, mut tx)
+        assert s.extras.update is .None
+    } }
+}
+
+test "an update notification offers a restart or its page" {
+    let release = Release { tag: "v99.0.0", version: v("99.0.0"), page: "https://x", download: .None, manifest: .None, files: [] }
+    assert notification(.Ready(release.clone())) is .Some(n) && n.title == "Termy 99.0.0 is ready" && n.actions == [("restart", "Restart")]
+    assert notification(.Newer(release.clone())) is .Some(n) && n.info == [("update", "v99.0.0"), ("page", "https://x")] && n.actions.is_empty()
+    assert notification(.Latest) is .None
+}

@@ -1,7 +1,14 @@
 /* What app/platform needs of C: constants the compiler knows and calls whose structs Blood should
  * not lay out by hand. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #ifdef __APPLE__
@@ -37,6 +44,44 @@ uint64_t termy_app_memory_unit(void) {
     long page = sysconf(_SC_PAGESIZE);
     return page > 0 ? (uint64_t)page : 0;
 #endif
+}
+
+uint32_t termy_app_uid(void) { return (uint32_t)getuid(); }
+
+/* `write` on a socket, which answers EPIPE and raises no signal when the other end is gone. */
+int64_t termy_app_send(int32_t fd, const uint8_t *bytes, size_t len) {
+#ifdef __APPLE__
+    return send(fd, bytes, len, 0);
+#else
+    return send(fd, bytes, len, MSG_NOSIGNAL);
+#endif
+}
+
+/* A stream socket connected to the one at `path`; `hidden` is Linux's abstract namespace, whose
+ * names start with a NUL. -1 and errno when it can't. */
+int32_t termy_app_unix_connect(const uint8_t *path, size_t len, int32_t hidden) {
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    size_t at = hidden ? 1 : 0;
+    if (at + len + 1 > sizeof addr.sun_path) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    memcpy(addr.sun_path + at, path, len);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+#ifdef __APPLE__
+    int on = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+#endif
+    socklen_t size = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + at + len + (hidden ? 0 : 1));
+    if (connect(fd, (struct sockaddr *)&addr, size) != 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    return fd;
 }
 
 #ifdef __APPLE__

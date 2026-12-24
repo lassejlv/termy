@@ -187,6 +187,125 @@ priv fn hex_pair(s: str, at: u64) -> Option<u8> {
     .Some(high << 4 | low)
 }
 
+/// A link's tab or window whose command waits for the person's answer.
+@derive(Eq, Show)
+pub struct Pending { window: bool, dir: Option<str>, command: str }
+
+namespace app.app
+
+/// Opens a window on the detached session that most recently lost its windows, with all its
+/// tabs and splits; with none detached, on a new session, which starts in `caller` under
+/// `working_dir_fallback = "process"`.
+priv fn reopen(caller: Option<str>, mut tx: app.tx.Tx) { tx.open_window(server.desktop.Launch { caller: caller.clone() }) }
+
+/// Opens a window of its own, its shell in `cwd` (or running `command`).
+priv fn open_new(cwd: Option<str>, command: [str], input: Option<str>, mut tx: app.tx.Tx) {
+    tx.open_window(server.desktop.Launch { cwd: cwd.clone(), command: words(command), input: input.clone(), new_window: true })
+}
+
+priv fn words(command: [str]) -> Vec<str> { [c.clone() for c in command] }
+
+/// What a later launch hands over, `args` from folder `cwd`. Links come by themselves.
+pub fn Term.open_args(mut s: Term, args: [str], cwd: Option<str>, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let linked = false
+    let flagged = false
+    for a in args {
+        if a.contains("://") { linked = true }
+        if a.starts_with("-") { flagged = true }
+    }
+    if linked && !flagged { return }
+    let launch = app.platform.launch.Launch.parse(args, cwd) catch {
+        app.platform.Error { why } => { std.sys.Stdio.eprintln("termy: $why"); return }
+    }
+    s.open_launch(launch, cwd, mut tx)
+}
+
+/// A later launch: a tab in this window, a fresh window for a folder or program, else a
+/// window reattaching the newest detached session (a new session in `caller` when none is).
+pub fn Term.open_launch(mut s: Term, launch: app.platform.launch.Launch, caller: Option<str>, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    if launch.tab && !s.closed {
+        s.new_tab_in(launch.dir, launch.command, .None, mut tx)
+        tx.focus_window()
+    } else if launch.dir is .None && launch.command.is_empty() { reopen(caller, mut tx) }
+    else { open_new(launch.dir, launch.command, .None, mut tx) }
+}
+
+/// A new window from the menu: the `new_window` action in a window, `reopen` with none.
+pub fn Term.new_window_from_menu(mut s: Term, mut tx: app.tx.Tx) { if s.closed { reopen(.None, mut tx) } else { s.new_window(mut tx) } }
+
+/// A `termy://` link. A command shows in a native dialog first and is typed into the new
+/// shell only when the person agrees.
+pub fn Term.open_link(mut s: Term, url: str, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let link = app.platform.launch.Link.parse(url) catch {
+        app.platform.Error { why } => { std.sys.Stdio.eprintln("termy: $why"); return }
+    }
+    match link {
+        .Activate => if s.closed && s.system.windowless() { reopen(.None, mut tx) } else { tx.focus_window() },
+        .OpenConfig => std.sys.Stdio.eprintln("termy: opening the config from a link is not ported yet"),
+        .Open { window, dir, command } => {
+            match command {
+                .None => s.open_with_input(window, dir.clone(), .None, mut tx),
+                .Some(c) => s.confirm_command(app.platform.launch.Pending { window, dir: dir.clone(), command: c.clone() }),
+            }
+        }
+    }
+}
+
+/// Files opened with Termy: a folder opens a window there; an executable runs in a new
+/// window's shell, typed as if the person had.
+pub fn Term.open_files(mut s: Term, files: [str], mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    for file in files {
+        if app.platform.is_dir(file) { s.open_with_input(true, .Some(file.clone()), .None, mut tx); continue }
+        let dir: Option<str> = try std.path.parent(file)
+        s.open_with_input(true, dir, .Some(app.drop.quote(file)), mut tx)
+    }
+}
+
+priv fn Term.open_with_input(mut s: Term, window: bool, dir: Option<str>, input: Option<str>, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    if window || s.closed { open_new(dir, [], input, mut tx); return }
+    s.new_tab_in(dir, [], input, mut tx)
+    tx.focus_window()
+}
+
+/// A tab after the current one in `dir` (the current pane's folder when none), running
+/// `command` (the shell when empty).
+priv fn Term.new_tab_in(mut s: Term, dir: Option<str>, command: [str], input: Option<str>, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    if s.client is .Some(_) {
+        s.end_rename(true, mut tx)
+        let launch = server.desktop.Launch { cwd: dir.clone(), command: words(command), input: input.clone() }
+        if move s.open_native_tab(move launch, mut tx) is .Some(back) { s.tab_input(.Open(move back), mut tx) }
+        return
+    }
+    let from = s.find_pane(s.tab().focus)
+    let before: Option<str> = .None
+    if dir is .Some(d) && from is .Some((t, p)) { before = std.mem.replace(mut s.tabs[t].panes[p].cwd, .Some(d.clone())) }
+    let source = s.tab().focus
+    s.open_tab(words(command), mut tx)
+    if input is .Some(text) { s.extras.type_later(s.tab().focus, text) }
+    if dir is .Some(_) && s.find_pane(source) is .Some((t, p)) { s.tabs[t].panes[p].cwd = before }
+}
+
+/// Asks whether to run the command a link brought; opens its tab or window either way,
+/// typing the command into the new shell only when the person agrees.
+priv fn Term.confirm_command(mut s: Term, move pending: app.platform.launch.Pending) needs { app.tx.Sys } {
+    let place = if pending.dir is .Some(d) { " in $d" } else { "" }
+    let dialog = app.dialog.MessageDialog.warning("Run a command from a link?")
+        .detail("A termy:// link wants to run this command$place:\n\n${pending.command}\n\nRun it only if you trust where the link came from.")
+        .button(app.dialog.MessageButton.cancel("Don't run"))
+        .button(app.dialog.MessageButton.destructive("Run"))
+    s.extras.link = .Some(move pending)
+    s.ask(dialog, .Some(0), .RunLink)
+}
+
+/// The answer to a link's command.
+pub fn Term.link_answered(mut s: Term, choice: Option<u64>, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let waiting = s.extras.link.take()
+    let .Some(p) = waiting else { return }
+    s.open_with_input(p.window, p.dir, if choice == .Some(1) { .Some(p.command.clone()) } else { .None }, mut tx)
+}
+
+namespace app.platform.launch
+
 priv fn parsed(args: [str], cwd: Option<str>) -> Launch needs { std.sys.Fs } fails { app.platform.Error } {
     Launch.parse(args, cwd)?
 }
@@ -273,4 +392,54 @@ test "percent decoding" {
     assert (try decode("%")) is .Err(_)
     // Not UTF-8.
     assert (try decode("%ff")) == .Err(app.platform.err("the link isn't UTF-8"))
+}
+
+priv fn window() -> app.app.Term { app.app.Term.new(engine.config.Config.default(), app.tests.METRICS) }
+
+test "a links command runs only when the person agrees" {
+    provide { app.tx.Sys } {
+        let s = window()
+        let tx = app.tx.Tx {}
+        s.open_link("termy://window?dir=/srv&cmd=make%20it", mut tx)
+        // Nothing opens before the answer, and the dialog shows all of it.
+        assert tx.open.is_empty() && s.extras.asking is .Some(a) && a.detail.contains(" in /srv:\n\nmake it\n\n")
+        assert s.extras.asking is .Some(a) && a.buttons == ["Don't run", "Run"]
+        s.answer_asked(.Some(0), mut tx)
+        assert tx.open.len() == 1 && tx.open[0].input is .None && tx.open[0].cwd == .Some("/srv") && tx.open[0].new_window
+
+        s.open_link("termy://window?cmd=make", mut tx)
+        s.answer_asked(.None, mut tx)
+        assert tx.open.len() == 2 && tx.open[1].input is .None
+        s.open_link("termy://window?cmd=make", mut tx)
+        s.answer_asked(.Some(1), mut tx)
+        assert tx.open.len() == 3 && tx.open[2].input == .Some("make")
+
+        // A bad link does nothing.
+        s.open_link("termy://new?cmd=a%0ab", mut tx)
+        assert tx.open.len() == 3 && s.extras.asking is .None
+    }
+}
+
+test "later launches and opened files get windows" {
+    provide { app.tx.Sys } {
+        let s = window()
+        let tx = app.tx.Tx {}
+        s.open_args(["-e", "htop"], .Some("/home/a"), mut tx)
+        assert tx.open[0].command == ["htop"] && tx.open[0].new_window && tx.open[0].caller is .None
+        // With nothing asked for, the newest detached session comes back.
+        s.open_args([], .Some("/home/a"), mut tx)
+        assert !tx.open[1].new_window && tx.open[1].caller == .Some("/home/a")
+        s.open_args(["termy://window"], .None, mut tx)
+        s.open_args(["--what"], .None, mut tx)
+        assert tx.open.len() == 2
+
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let folder = dir.join("a folder")?
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text("$folder/run me", "")?
+        s.open_files([folder.clone(), "$folder/run me"], mut tx)
+        assert tx.open[2].cwd == .Some(folder.clone()) && tx.open[2].input is .None
+        assert tx.open[3].cwd == .Some(folder.clone()) && tx.open[3].input == .Some("'$folder/run me'")
+    }
 }

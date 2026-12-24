@@ -134,24 +134,25 @@ pub fn file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
 
 const PIECE: u64 = 64 * 1024
 
-priv fn hex(bytes: [u8]) -> str {
+/// The digest of `bytes`, for the tests.
+pub fn Sha256.of(bytes: [u8]) -> str {
     let h: Sha256 = std.Default.default()
     h.update(bytes)
     h.hex()
 }
 
 test "matches the fips examples" {
-    assert hex(b"") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    assert hex(b"abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    assert hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+    assert Sha256.of(b"") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert Sha256.of(b"abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert Sha256.of(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
         == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
     let million = Vec.filled<u8>(1_000_000, 'a')
-    assert hex(million) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+    assert Sha256.of(million) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
 }
 
 test "pieces hash as the whole" {
     let data: Vec<u8> = Vec.from_fn(1000) { i => (i * 7 + 3).to_u8() }
-    let whole = hex(data)
+    let whole = Sha256.of(data)
     for split in [0u64, 1, 55, 56, 63, 64, 65, 127, 128, 999] {
         let h: Sha256 = std.Default.default()
         h.update(data.view_of()[..split])

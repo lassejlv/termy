@@ -1,0 +1,390 @@
+/// A small D-Bus client for the session bus: enough to call methods and hear signals. It stands
+/// where Rune's notification library uses `zbus`. One thread owns a connection and may block on it.
+namespace app.platform.dbus
+
+pub shareable extern service Sys {
+    /// Connects to the socket at `path`, in Linux's abstract namespace when `hidden` is 1.
+    fn unix_connect(path: [u8], hidden: i32) -> i32 fails { std.os.Errno } = "termy_app_unix_connect"
+    /// `write` that answers EPIPE and raises no SIGPIPE when the other end is gone.
+    fn send(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "termy_app_send"
+    fn uid() -> u32 = "termy_app_uid"
+}
+
+/// The largest message read, in bytes; the bus itself allows 128 MiB.
+const MAX_MESSAGE: u64 = 16 << 20
+
+/// Writes values in D-Bus's little-endian form.
+pub struct Writer { out: Vec<u8> = [] }
+
+pub fn Writer.align(mut w: Writer, n: u64) { while w.out.len() % n != 0 { w.out.push(0) } }
+
+pub fn Writer.u32(mut w: Writer, x: u32) { w.align(4); w.out.push_u32_le(x) }
+
+pub fn Writer.str(mut w: Writer, s: str) {
+    w.u32(s.len().to_u32())
+    w.out.push_str(s)
+    w.out.push(0)
+}
+
+/// A signature (`g`): one byte of length.
+pub fn Writer.sig(mut w: Writer, s: str) {
+    w.out.push(s.len().to_u8())
+    w.out.push_str(s)
+    w.out.push(0)
+}
+
+/// Starts an array whose elements align to `n`; [`Writer.end`] takes what this returns.
+pub fn Writer.array(mut w: Writer, n: u64) -> (u64, u64) {
+    w.u32(0)
+    let at = w.out.len() - 4
+    w.align(n)
+    (at, w.out.len())
+}
+
+pub fn Writer.end(mut w: Writer, array: (u64, u64)) {
+    let len = w.out.len() - array.1
+    w.out.put_u32_le(array.0, len.to_u32())
+}
+
+/// Reads values, in the byte order of the message they came in.
+pub struct Reader { bytes: Vec<u8>, at: u64 = 0, big: bool = false }
+
+priv fn short() -> app.platform.Error { app.platform.err("a D-Bus message ends early") }
+
+pub fn Reader.byte(mut r: Reader) -> u8 fails { app.platform.Error } {
+    if r.at >= r.bytes.len() { fail short() }
+    r.at += 1
+    r.bytes[r.at - 1]
+}
+
+pub fn Reader.align(mut r: Reader, n: u64) { r.at = (r.at + n - 1) / n * n }
+
+pub fn Reader.u32(mut r: Reader) -> u32 fails { app.platform.Error } {
+    r.align(4)
+    if r.at + 4 > r.bytes.len() { fail short() }
+    r.at += 4
+    u32_at(r.bytes, r.at - 4, r.big)
+}
+
+priv fn u32_at(b: [u8], at: u64, big: bool) -> u32 {
+    let n: u32 = 0
+    for i in 0..4u64 { n = n << 8 | b[at + if big { i } else { 3 - i }].to_u32() }
+    n
+}
+
+priv fn Reader.text(mut r: Reader, len: u64) -> str fails { app.platform.Error } {
+    if r.at + len + 1 > r.bytes.len() { fail short() }
+    let s = std.text.from_utf8_lossy(r.bytes.view_of()[r.at..r.at + len])
+    r.at += len + 1
+    s
+}
+
+pub fn Reader.str(mut r: Reader) -> str fails { app.platform.Error } {
+    let len = r.u32()?
+    r.text(len.to_u64())?
+}
+
+pub fn Reader.sig(mut r: Reader) -> str fails { app.platform.Error } {
+    let len = r.byte()?
+    r.text(len.to_u64())?
+}
+
+/// An array of strings.
+pub fn Reader.strs(mut r: Reader) -> Vec<str> fails { app.platform.Error } {
+    let len = r.u32()?
+    let end = r.at + len.to_u64()
+    let out: Vec<str> = []
+    while r.at < end { out.push(r.str()?) }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Call, Return, Error, Signal, Unknown }
+
+pub struct Message {
+    kind: Kind
+    serial: u32
+    /// The call this answers.
+    reply_to: u32 = 0
+    path: str = ""
+    interface: str = ""
+    member: str = ""
+    /// The name of an error.
+    error: str = ""
+    sender: str = ""
+    signature: str = ""
+    body: Reader
+}
+
+/// Where a method is.
+pub struct Target { name: str, path: str, interface: str }
+
+pub const BUS: Target = Target { name: "org.freedesktop.DBus", path: "/org/freedesktop/DBus", interface: "org.freedesktop.DBus" }
+
+priv fn field(mut w: Writer, code: u8, kind: str, value: str) {
+    w.align(8)
+    w.out.push(code)
+    w.sig(kind)
+    if kind == "g" { w.sig(value) } else { w.str(value) }
+}
+
+/// The bytes of a method call.
+priv fn encode_call(serial: u32, to: Target, member: str, signature: str, body: [u8]) -> Vec<u8> {
+    let w = Writer {}
+    w.out.push_bytes(b"l\x01\x00\x01")
+    w.u32(body.len().to_u32())
+    w.u32(serial)
+    let fields = w.array(8)
+    field(mut w, 1, "o", to.path)
+    field(mut w, 2, "s", to.interface)
+    field(mut w, 3, "s", member)
+    field(mut w, 6, "s", to.name)
+    if !signature.is_empty() { field(mut w, 8, "g", signature) }
+    w.end(fields)
+    w.align(8)
+    w.out.push_bytes(body)
+    w.out
+}
+
+/// How long the message at the front of `bytes` is; none before its first 16 bytes are there.
+priv fn frame_len(bytes: [u8]) -> Option<u64> fails { app.platform.Error } {
+    if bytes.len() < 16 { return .None }
+    if bytes[0] != 'l' && bytes[0] != 'B' { fail app.platform.err("not a D-Bus message") }
+    let big = bytes[0] == 'B'
+    let header = (16 + u32_at(bytes, 12, big).to_u64() + 7) / 8 * 8
+    let len = header + u32_at(bytes, 4, big).to_u64()
+    if len > MAX_MESSAGE { fail app.platform.err("a D-Bus message is too long") }
+    .Some(len)
+}
+
+priv fn decode(frame: [u8]) -> Message fails { app.platform.Error } {
+    let r = Reader { bytes: frame.to_vec(), at: 16, big: frame[0] == 'B' }
+    let kind = match frame[1] {
+        1 => Kind.Call,
+        2 => Kind.Return,
+        3 => Kind.Error,
+        4 => Kind.Signal,
+        _ => Kind.Unknown,
+    }
+    let m = Message { kind, serial: u32_at(frame, 8, r.big), body: Reader { bytes: [], big: r.big } }
+    let end = 16 + u32_at(frame, 12, r.big).to_u64()
+    while r.at < end {
+        r.align(8)
+        let code = r.byte()?
+        match r.sig()? {
+            "u" => {
+                let n = r.u32()?
+                if code == 5 { m.reply_to = n }
+            }
+            "g" => m.signature = r.sig()?,
+            "s" | "o" => {
+                let s = r.str()?
+                match code {
+                    1 => m.path = s,
+                    2 => m.interface = s,
+                    3 => m.member = s,
+                    4 => m.error = s,
+                    7 => m.sender = s,
+                    _ => {}
+                }
+            }
+            _ => fail app.platform.err("an unknown D-Bus header field"),
+        }
+    }
+    r.align(8)
+    if r.at > frame.len() { fail short() }
+    m.body.bytes = frame[r.at..].to_vec()
+    m
+}
+
+/// A connection to the session bus.
+pub struct Conn {
+    fd: std.os.Fd
+    input: Vec<u8> = []
+    serial: u32 = 0
+    /// Messages that came while a call waited for its answer.
+    waiting: Vec<Message> = []
+}
+
+/// The sockets an address names, best first, and whether each is an abstract one.
+priv fn addresses(list: str) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    for address in list.split(";") {
+        if !address.starts_with("unix:") { continue }
+        for pair in address[5..].clone().split(",") {
+            for hidden in [false, true] {
+                let key = if hidden { "abstract=" } else { "path=" }
+                if !pair.starts_with(key) { continue }
+                let path: Option<str> = try unescape(pair[key.len()..].clone())
+                if path is .Some(p) { out.push((p.clone(), hidden)) }
+            }
+        }
+    }
+    out
+}
+
+/// `%2f` and the like in an address.
+priv fn unescape(s: str) -> str fails { app.platform.Error } { app.platform.launch.decode(s.replace("+", "%2b"))? }
+
+priv fn connect() -> std.os.Fd needs { Sys, std.sys.Env } fails { app.platform.Error } {
+    let list = std.sys.Env.var_non_empty("DBUS_SESSION_BUS_ADDRESS") ?? ""
+    if list.is_empty() { list = "unix:path=${std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? "/run/user/${Sys.uid()}"}/bus" }
+    for a in addresses(list) {
+        let raw: Option<i32> = try Sys.unix_connect(a.0, if a.1 { 1 } else { 0 })
+        if raw is .Some(fd) { return std.os.from_raw(fd) }
+    }
+    fail app.platform.err("no session bus")
+}
+
+/// Connects, says who we are and gets a name on the bus.
+pub fn Conn.open(timeout_ms: u64) -> Conn needs { Sys, std.sys.Env, std.os.Libc } fails { app.platform.Error } {
+    let c = Conn { fd: connect()? }
+    let greeted = try c.greet(timeout_ms)
+    if greeted is .Err(e) {
+        let why = e.clone()
+        c.close()
+        fail why
+    }
+    c
+}
+
+priv fn Conn.greet(mut c: Conn, timeout_ms: u64) needs { Sys, std.os.Libc } fails { app.platform.Error } {
+    let hex = ""
+    for b in std.bytes.of_str("${Sys.uid()}") { hex.push_hex_u64(b.to_u64(), 2) }
+    c.send_all("\0AUTH EXTERNAL $hex\r\n")?
+    let until = deadline(timeout_ms)
+    let end = line_end(c.input)
+    while end is .None {
+        c.fill(until)?
+        end = line_end(c.input)
+    }
+    if !c.input.view_of().starts_with(b"OK ") { fail app.platform.err("the session bus refused us") }
+    c.input.clear()
+    c.send_all("BEGIN\r\n")?
+    let _ = c.call(BUS, "Hello", "", [], timeout_ms)?
+}
+
+priv fn line_end(b: [u8]) -> Option<u64> {
+    for i in 1..b.len() { if b[i - 1] == '\r' && b[i] == '\n' { return .Some(i + 1) } }
+    .None
+}
+
+pub fn Conn.close(move c: Conn) needs { std.os.Libc } {
+    let Conn { fd, .. } = move c
+    let _done: Option<()> = try std.os.close(move fd)
+}
+
+pub fn Conn.raw_fd(c: Conn) -> i32 { c.fd.borrow().raw_fd() }
+
+priv fn deadline(timeout_ms: u64) -> engine.time.Instant { engine.time.Instant.now().plus(timeout_ms * 1_000_000) }
+
+priv fn lost(e: std.os.Errno) -> app.platform.Error {
+    app.platform.err("the session bus went away: ${engine.config.io_text(std.sys.io_of(e.code, ""))}")
+}
+
+priv fn Conn.send_all(mut c: Conn, bytes: [u8]) needs { Sys } fails { app.platform.Error } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = Sys.send(c.raw_fd(), bytes[at..]) catch {
+            std.os.Errno { code } if code == std.os.EINTR => continue,
+            e => fail lost(e),
+        }
+        at += n.to_u64()
+    }
+}
+
+/// Waits until `until` for more bytes and reads them.
+priv fn Conn.fill(mut c: Conn, until: engine.time.Instant) needs { std.os.Libc } fails { app.platform.Error } {
+    let left = until.since(engine.time.Instant.now()) / 1_000_000
+    if left == 0 { fail app.platform.err("the session bus did not answer") }
+    let fds = std.os.poll_batch(c.raw_fd(), std.os.POLLIN)
+    let ready = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), left.to_i32()) catch {
+        std.os.Errno { code } if code == std.os.EINTR => return,
+        e => fail lost(e),
+    }
+    if ready > 0 { c.read_some()? }
+}
+
+/// Reads what is there: call it when `raw_fd` is readable. Fails when the bus hung up.
+pub fn Conn.read_some(mut c: Conn) needs { std.os.Libc } fails { app.platform.Error } {
+    let n = c.input.read_from_fd_upto(c.fd, 64 * 1024) catch {
+        std.os.Errno { code } if code == std.os.EINTR => return,
+        e => fail lost(e),
+    }
+    if n == 0 { fail app.platform.err("the session bus hung up") }
+}
+
+/// The next message read so far, oldest first.
+pub fn Conn.take(mut c: Conn) -> Option<Message> fails { app.platform.Error } {
+    if !c.waiting.is_empty() { return c.waiting.try_remove(0) }
+    c.parse()?
+}
+
+priv fn Conn.parse(mut c: Conn) -> Option<Message> fails { app.platform.Error } {
+    let .Some(len) = frame_len(c.input)? else { return .None }
+    if c.input.len() < len { return .None }
+    let m = decode(c.input.view_of()[..len])?
+    c.input.drop_front(len)
+    .Some(m)
+}
+
+/// Calls a method and waits for its answer's body. An error answer fails with its name first.
+pub fn Conn.call(mut c: Conn, to: Target, member: str, signature: str, body: [u8], timeout_ms: u64) -> Message
+    needs { Sys, std.os.Libc }
+    fails { app.platform.Error }
+{
+    c.serial += 1
+    let serial = c.serial
+    let bytes = encode_call(serial, to, member, signature, body)
+    c.send_all(bytes)?
+    let until = deadline(timeout_ms)
+    loop {
+        while c.parse()? is .Some(m) {
+            if m.reply_to != serial { c.waiting.push(m); continue }
+            if m.kind != .Error { return m }
+            let said: Option<str> = if m.signature.starts_with("s") { try m.body.str() } else { .None }
+            fail app.platform.err("${m.error}: ${said ?? ""}")
+        }
+        c.fill(until)?
+    }
+}
+
+/// Asks the bus for the messages that match `rule`.
+pub fn Conn.add_match(mut c: Conn, rule: str, timeout_ms: u64) needs { Sys, std.os.Libc } fails { app.platform.Error } {
+    let w = Writer {}
+    w.str(rule)
+    let _ = c.call(BUS, "AddMatch", "s", w.out, timeout_ms)?
+}
+
+test "a call is laid out as the bus reads it" {
+    let w = Writer {}
+    w.str("hi")
+    let bytes = encode_call(7, BUS, "AddMatch", "s", w.out)
+    assert frame_len(bytes)? == .Some(bytes.len()) && bytes.len() % 8 == 7
+    let m = decode(bytes)?
+    assert m.kind == .Call && m.serial == 7 && m.member == "AddMatch" && m.path == BUS.path && m.signature == "s"
+    assert m.interface == BUS.interface && m.body.str()? == "hi"
+}
+
+test "a big endian answer reads the same" {
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(b"B\x02\x00\x01\x00\x00\x00\x0c\x00\x00\x00\x05\x00\x00\x00\x10")
+    bytes.push_bytes(b"\x05\x01u\x00\x00\x00\x00\x09\x08\x01g\x00\x02au\x00")
+    bytes.push_bytes(b"\x00\x00\x00\x08\x00\x00\x00\x01\x00\x00\x00\x02")
+    let m = decode(bytes)?
+    assert m.kind == .Return && m.serial == 5 && m.reply_to == 9 && m.signature == "au"
+    assert m.body.u32()? == 8 && m.body.u32()? == 1 && m.body.u32()? == 2 && (try m.body.u32()) is .Err(_)
+}
+
+test "broken messages are refused" {
+    assert (try frame_len(b"HTTP/1.1 400 Bad")) is .Err(_)
+    assert (try frame_len(b"l\x01\x00\x01\xff\xff\xff\x7f\x01\x00\x00\x00\x00\x00\x00\x00")) is .Err(_)
+    // A header field longer than the message.
+    assert (try decode(b"l\x04\x00\x01\x00\x00\x00\x00\x01\x00\x00\x00\x08\x00\x00\x00\x03\x01s\x00\xff\x00\x00\x00")) is .Err(_)
+}
+
+test "addresses name paths and abstract sockets" {
+    assert addresses("unix:path=/run/user/1000/bus,guid=1f") == [("/run/user/1000/bus", false)]
+    assert addresses("tcp:host=x,port=1;unix:abstract=/tmp/dbus-A%2bb+c,guid=2") == [("/tmp/dbus-A+b+c", true)]
+    assert addresses("unix:tmpdir=/tmp").is_empty()
+}

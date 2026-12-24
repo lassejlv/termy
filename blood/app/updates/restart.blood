@@ -1,0 +1,224 @@
+/// "Restart to Update": starts the version in place once this process ends, and hands it the
+/// sessions that were on screen.
+namespace app.updates.restart
+
+const PREFIX: str = "--termy-resume="
+
+@derive(Copy, Eq, Show)
+struct Session { id: u32, tab: u32, attached: bool }
+
+priv fn sessions() -> Vec<Session> needs { app.tx.Sys } fails { app.platform.Error } {
+    let reply = server.cli.session_list_json() catch { server.output.Failure { message, .. } => fail app.platform.err(message) }
+    read_sessions(reply)?
+}
+
+priv fn read_sessions(reply: str) -> Vec<Session> fails { app.platform.Error } {
+    let doc = app.updates.json.parse(reply)?
+    let .Some(entries) = doc.get("result") else { fail app.platform.err("no sessions in server reply") }
+    let out: Vec<Session> = []
+    if entries.array() is .Some(items) {
+        for i in 0..items.len() {
+            let .Some(id) = numbered(items[i], "id", "s") else { fail app.platform.err("invalid session") }
+            let .Some(tab) = numbered(items[i], "tab", "t") else { fail app.platform.err("invalid tab") }
+            let attached: Option<bool> = if items[i].get("attached") is .Some(a) { a.bool() } else { .None }
+            let .Some(on) = attached else { fail app.platform.err("invalid attachment") }
+            out.push(Session { id, tab, attached: on })
+        }
+    }
+    out
+}
+
+/// The number behind `prefix` in the text at `name`: `s12`.
+priv fn numbered(entry: app.updates.json.Json, name: str, prefix: str) -> Option<u32> {
+    let .Some(text) = entry.get_text(name) else { return .None }
+    if !text.starts_with(prefix) { return .None }
+    let digits = text[prefix.len()..].clone()
+    session_id(digits)
+}
+
+priv fn session_id(s: str) -> Option<u32> {
+    let n = std.num.parse_u64(s) ?? std.u64.MAX
+    if n <= std.u32.MAX.to_u64() { .Some(n.to_u32()) } else { .None }
+}
+
+/// The argument that tells the new process which sessions to show again.
+priv fn handoff(system: app.platform.System) -> str needs { app.tx.Sys } fails { app.platform.Error } {
+    let open = system.with { mut s => !s.windows.is_empty() } ?? false
+    if !open { return PREFIX.clone() }
+    let ids = ["${s.id}" for s in sessions()? if s.attached]
+    "$PREFIX${std.text.join(ids, ",")}"
+}
+
+pub shareable extern service Symbols {
+    @c_symbol("termy_app_restart_thread") fn thread() -> std.ffi.CFn<fn(u64) -> ()>;
+}
+
+struct Restart { system: app.platform.System, install: app.updates.Install }
+
+/// Asks the server for the sessions on a thread of its own, then has a window start the new
+/// process and quit. Once at a time.
+pub fn start(system: app.platform.System, install: app.updates.Install) needs { app.tx.Sys } fails { app.platform.Error } {
+    let already = system.with { mut s => std.mem.replace(mut s.restarting, true) } ?? false
+    if already { return }
+    match move engine.thread.spawn(Symbols.thread(), Restart { system: system.share(), install: install.clone() }) {
+        .Ok(thread) => thread.detach(),
+        .Err(r) => {
+            r.system.close()
+            stopped(system)
+            fail app.platform.err("the thread did not start")
+        }
+    }
+}
+
+priv fn stopped(system: app.platform.System) { let _ = system.with { mut s => s.restarting = false } }
+
+@c_fn("termy_app_restart_thread")
+pub fn restart_thread(state: u64) {
+    provide { app.tx.Sys } {
+        engine.thread.set_name(c"termy-restart")
+        let Restart { system, install } = std.hot.box_into_inner<Restart>(state)
+        let resume = try handoff(system)
+        if !app.updates.reach(system, .Updates { msg: .Launch { install, resume } }) { stopped(system) }
+        system.close()
+    }
+}
+
+/// In the window: starts the new process and quits, or says why not.
+pub fn launched(mut s: app.app.Term, install: app.updates.Install, resume: Result<str, app.platform.Error>, mut tx: app.tx.Tx)
+    needs { app.tx.Sys }
+{
+    let done = try launch_with(install, resume)
+    match done {
+        .Ok(_) => tx.quit_app(),
+        .Err(e) => {
+            stopped(s.system)
+            s.update_found(.Failed(e.why.clone()), true, mut tx)
+        }
+    }
+}
+
+priv fn launch_with(install: app.updates.Install, resume: Result<str, app.platform.Error>) needs { app.tx.Sys } fails { app.platform.Error } {
+    match resume {
+        .Ok(arg) => launch(install, arg)?,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+/// `open` waits behind a shell that reads our end of a pipe, which closes when this process ends:
+/// Launch Services would bring this process forward instead of starting the new one.
+priv fn bundle_command(open: str, bundle: str, after: str, resume: str) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = [
+        "-c", "read -r _; exec \"$$@\"", "termy-restart",
+        open.clone(), bundle.clone(), "--env", "RUNE_RELAUNCH_AFTER=$after",
+    ]
+    if std.sys.Env.var("TERMY_RUNTIME_DIR") is .Some(dir) { cmd.args.push("--env"); cmd.args.push("TERMY_RUNTIME_DIR=$dir") }
+    cmd.args.push("--args")
+    cmd.args.push(resume.clone())
+    cmd
+}
+
+/// This process's environment without `gone`, with `RUNE_RELAUNCH_AFTER` set to `after`.
+priv fn environment(gone: [str], after: str) -> Vec<str> needs { std.sys.Env } {
+    let out = ["RUNE_RELAUNCH_AFTER=$after"]
+    for v in std.sys.Env.vars() {
+        if v.0 != "RUNE_RELAUNCH_AFTER" && !contains(gone, v.0) { out.push("${v.0}=${v.1}") }
+    }
+    out
+}
+
+priv fn contains(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+/// A child that lives on after this process; with `piped`, its input stays open until then.
+priv fn options(piped: bool) -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions { stdin: if piped { .Pipe } else { .Null }, stdout: .Null, stderr: .Null, own_group: piped, reset_sigpipe: true }
+}
+
+priv fn launch(install: app.updates.Install, resume: str) needs { std.sys.Env, std.sys.Process } fails { app.platform.Error } {
+    let after = "${std.sys.Process.pid()}"
+    match install {
+        .Bundle(bundle) => {
+            let relay = std.sys.spawn_io(bundle_command("/usr/bin/open", bundle, after, resume), options(true)) catch { e => fail failed(e) }
+            // Never closed: its end of the pipe goes when this process does.
+            match move std.hot.try_box_new_shared(move relay) {
+                .Ok(_) => {}
+                .Err(relay) => { let _ = relay.abort() }
+            }
+        }
+        .AppImage(image) => {
+            let cmd = std.sys.command(image)
+            cmd.args = [resume.clone()]
+            cmd.env = .Some(environment(["APPDIR", "APPIMAGE", "ARGV0", "OWD"], after))
+            cmd.cwd = std.sys.Env.var("HOME") ?? ""
+            let child = std.sys.spawn_io(cmd, options(false)) catch { e => fail failed(e) }
+            if move child.detach() is .Err(e) {
+                let std.sys.IoDetachError { child, .. } = move e
+                child.abort()
+            }
+        }
+        .System | .Other => fail app.platform.err("no update to start"),
+    }
+}
+
+priv fn failed(e: std.sys.IoError) -> app.platform.Error { app.platform.err("couldn't restart Termy: ${engine.config.io_text(e)}") }
+
+/// The ids in the argument of a restart; none for any other command line.
+priv fn wanted(args: [str]) -> Vec<u32> {
+    if args.len() != 1 || !args[0].starts_with(PREFIX) { return [] }
+    let ids: Vec<u32> = []
+    for part in args[0][PREFIX.len()..].clone().split(",") { if session_id(part) is .Some(id) { ids.push(id) } }
+    ids
+}
+
+/// The sessions a restart left, each to open in a window: those that wait and were on screen.
+pub fn resume(args: [str]) -> Vec<server.desktop.Launch> needs { app.tx.Sys } {
+    let ids = wanted(args)
+    if ids.is_empty() { return [] }
+    let live: Option<Vec<Session>> = try sessions()
+    let out: Vec<server.desktop.Launch> = []
+    for s in live ?? [] {
+        if s.attached || !ids.contains(s.id) { continue }
+        out.push(server.desktop.Launch { pin: if std.os.macos() { .Some(.Tab(s.tab)) } else { .None } })
+    }
+    out
+}
+
+test "a bundle restart waits for exit then opens the installed app once" {
+    provide { std.sys.Host } {
+        let path = "/Applications/Termy's $$app.app"
+        let cmd = bundle_command("/bin/echo", path, "123", "--termy-resume=2,9")
+        let relay = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdout: .Capture, ..options(true) })?
+        let early = try relay.wait_within(50_000_000)
+        let out = relay.close()?
+        assert early == .Ok(.None)
+        assert out.status == (.Code { code: 0 })
+        assert out.stdout.starts_with("$path --env RUNE_RELAUNCH_AFTER=123 ")
+        assert out.stdout.ends_with("--args --termy-resume=2,9\n")
+        assert out.stdout.lines().len() == 1
+    }
+}
+
+test "the sessions of a restart are the ones on screen" {
+    let list = read_sessions(r#"{"result":[{"id":"s2","tab":"t5","attached":true},{"id":"s9","tab":"t6","attached":false}]}"#)?
+    assert list == [Session { id: 2, tab: 5, attached: true }, Session { id: 9, tab: 6, attached: false }]
+    assert (try read_sessions("{}")) == .Err(app.platform.err("no sessions in server reply"))
+    assert (try read_sessions(r#"{"result":[{"id":"2","tab":"t5","attached":true}]}"#)) == .Err(app.platform.err("invalid session"))
+    assert (try read_sessions(r#"{"result":[{"id":"s2","tab":"t5"}]}"#)) == .Err(app.platform.err("invalid attachment"))
+    assert wanted(["--termy-resume=2,x,9"]) == [2, 9]
+    assert wanted(["--termy-resume="]).is_empty() && wanted(["--new-tab"]).is_empty()
+    assert wanted(["--termy-resume=2", "x"]).is_empty()
+}
+
+test "an appimage restarts without the variables of its mount" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("APPIMAGE", "/a/Termy.AppImage")
+        std.sys.Env.Test.set("OWD", "/a")
+        std.sys.Env.Test.set("LANG", "da_DK")
+        std.sys.Env.Test.set("RUNE_RELAUNCH_AFTER", "1")
+        let env = environment(["APPDIR", "APPIMAGE", "ARGV0", "OWD"], "42")
+        assert env.contains("RUNE_RELAUNCH_AFTER=42") && env.contains("LANG=da_DK") && env.len() == 2
+    }
+}

@@ -90,6 +90,8 @@ pub enum Then {
     Nothing,
     /// "Termy CLI installed", with a button that copies the PATH command.
     CliInstalled,
+    /// "Run a command from a link?"
+    RunLink,
     /// "Quit Termy?"
     Quit,
 }
@@ -161,6 +163,7 @@ pub fn Term.ask(mut s: Term, move dialog: app.dialog.MessageDialog, unsupported:
 pub fn Term.answered(mut s: Term, move then: app.dialog.Then, choice: Option<u64>, mut tx: app.tx.Tx) needs { app.tx.Sys } {
     match then {
         .Nothing => {}
+        .RunLink => s.link_answered(choice, mut tx),
         .CliInstalled => app.platform.cli.answered(choice, mut tx),
         .Quit => if choice == .Some(1) { tx.quit_app() }
     }

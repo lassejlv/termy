@@ -39,6 +39,9 @@ priv fn number(s: str) -> Option<u64> {
     n
 }
 
+/// Below every version.
+pub const Version.NONE: Version = Version { core: [0, 0, 0], pre: [] }
+
 pub fn Version.is_prerelease(v: Version) -> bool { !v.pre.is_empty() }
 
 pub fn Version.to_string(v: Version) -> str {

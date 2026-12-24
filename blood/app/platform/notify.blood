@@ -1,0 +1,330 @@
+/// Posting system notifications and hearing their clicks, in place of Rune's `rune-notify`: the
+/// freedesktop notification server over D-Bus on Linux, on a thread that starts with the first
+/// notification; the Notification Center on macOS, through the window host.
+///
+/// Rune also speaks to the portal inside a Flatpak, which Termy isn't packaged as: left out here.
+namespace app.platform.notify
+
+/// A notification to post. Posting another with the same id replaces it.
+@derive(Eq, Show)
+pub struct Notification {
+    id: str
+    title: str
+    body: str = ""
+    /// What a click brings back.
+    info: Vec<(str, str)> = []
+    /// Buttons: what each is called when it is clicked, and its label.
+    actions: Vec<(str, str)> = []
+    /// Silent unless set.
+    sound: bool = false
+}
+
+pub fn Notification.new(id: str, title: str) -> Notification { Notification { id: id.clone(), title: title.clone() } }
+
+pub fn Notification.info(mut n: Notification, key: str, value: str) { n.info.push((key.clone(), value.clone())) }
+
+pub fn Notification.action(mut n: Notification, id: str, label: str) { n.actions.push((id.clone(), label.clone())) }
+
+/// A click on a notification or one of its buttons.
+@derive(Eq, Show)
+pub struct Click {
+    id: str
+    info: Vec<(str, str)>
+    /// The button clicked; none for the notification itself.
+    action: Option<str> = .None
+}
+
+pub fn Click.get(c: Click, key: str) -> Option<str> { app.platform.lookup(c.info, key) }
+
+/// A posted notification: its own id, the server's, and what its click brings back.
+struct Entry { id: str, server: u32, info: Vec<(str, str)> }
+
+/// How many posted notifications are remembered: a server that never says one closed can't grow
+/// this without end.
+const KEEP: u64 = 256
+
+pub struct Shown { entries: Vec<Entry> = [] }
+
+/// The server's number for `id`, to replace it; 0 when it isn't there.
+priv fn Shown.replaces(s: Shown, id: str) -> u32 {
+    for e in s.entries { if e.id == id { return e.server } }
+    0
+}
+
+priv fn Shown.record(mut s: Shown, n: Notification, server: u32) {
+    s.entries.retain { e => e.id != n.id && (server == 0 || e.server != server) }
+    if s.entries.len() >= KEEP { s.entries.drop_front(s.entries.len() - KEEP + 1) }
+    s.entries.push(Entry { id: n.id.clone(), server, info: n.info.clone() })
+}
+
+priv fn Shown.closed(mut s: Shown, server: u32) { s.entries.retain { e => e.server != server } }
+
+priv fn Shown.click(s: Shown, server: u32, key: str) -> Option<Click> {
+    for e in s.entries { if e.server == server { return .Some(click_of(e, key)) } }
+    .None
+}
+
+/// The click a host reports by the notification's own id (macOS).
+pub fn Shown.click_by_id(s: Shown, id: str, key: str) -> Option<Click> {
+    for e in s.entries { if e.id == id { return .Some(click_of(e, key)) } }
+    .None
+}
+
+priv fn click_of(e: Entry, key: str) -> Click {
+    Click { id: e.id.clone(), info: e.info.clone(), action: if key.is_empty() || key == DEFAULT { .None } else { .Some(key.clone()) } }
+}
+
+/// What the process's state keeps for notifications.
+pub struct Posts {
+    queue: Vec<Notification> = []
+    /// The socket that wakes the posting thread; -1 before it started.
+    waker: i32 = -1
+    /// Those the window host posted (macOS).
+    shown: Shown = Shown {}
+}
+
+/// The name a click on the notification itself goes by.
+const DEFAULT: str = "default"
+const FDO: app.platform.dbus.Target = app.platform.dbus.Target {
+    name: "org.freedesktop.Notifications", path: "/org/freedesktop/Notifications", interface: "org.freedesktop.Notifications"
+}
+/// How long the server has to answer when it is looked for and when it posts, in milliseconds.
+const PROBE_MS: u64 = 2000
+const POST_MS: u64 = 5000
+/// How long to wait before the bus is tried again, at first and at most, in milliseconds.
+const RETRY_MS: u64 = 2000
+const RETRY_MAX_MS: u64 = 60_000
+
+pub shareable extern service Symbols {
+    @c_symbol("termy_app_notify_thread") fn thread() -> std.ffi.CFn<fn(u64) -> ()>;
+}
+
+/// What the posting thread owns: a share of the process's state and the end it is woken at.
+struct Worker { system: app.platform.System, wake: i32 }
+
+/// Posts `n`. Never waits: the posting thread, or on macOS the window host, does the work.
+pub fn post(system: app.platform.System, move n: Notification) needs { app.tx.Sys } {
+    let first = system.with { mut s =>
+        s.posts.queue.push(move n)
+        s.posts.waker < 0
+    }
+    if std.os.macos() { return }
+    if first == .Some(true) { start(system) }
+    let waker = system.with { mut s => s.posts.waker } ?? -1
+    if waker >= 0 { let _sent: Option<i64> = try std.os.Libc.write(waker, [1]) }
+}
+
+priv fn start(system: app.platform.System) needs { app.tx.Sys } {
+    let (waker, wake) = wake_pair() catch {
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("termy: no notifications: ${engine.config.io_text(std.sys.io_of(code, ""))}")
+            return
+        }
+    }
+    let worker = Worker { system: system.share(), wake }
+    match move engine.thread.spawn(Symbols.thread(), move worker) {
+        .Ok(thread) => {
+            thread.detach()
+            let _ = system.with { mut s => s.posts.waker = waker }
+        }
+        .Err(worker) => {
+            shut(waker)
+            shut(worker.wake)
+            worker.system.close()
+            std.sys.Stdio.eprintln("termy: no notifications: the thread did not start")
+        }
+    }
+}
+
+priv fn wake_pair() -> (i32, i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let (ours, theirs) = std.os.unix_pair_nonblocking()?
+    (std.os.into_raw(move ours), std.os.into_raw(move theirs))
+}
+
+priv fn shut(raw: i32) needs { std.os.Libc } { let _done: Option<()> = try std.os.close(std.os.from_raw(raw)) }
+
+/// `termy-notify`: asleep on the bus and its wake-up socket for as long as the process runs.
+@c_fn("termy_app_notify_thread")
+pub fn notify_thread(state: u64) {
+    provide { app.tx.Sys } {
+        engine.thread.set_name(c"termy-notify")
+        let worker = std.hot.box_into_inner<Worker>(state)
+        work(worker.system, worker.wake)
+        worker.system.close()
+    }
+}
+
+priv fn work(system: app.platform.System, wake: i32) needs { app.tx.Sys } {
+    let delay = RETRY_MS
+    loop {
+        let opened = try app.platform.dbus.Conn.open(PROBE_MS)
+        match move opened {
+            .Ok(conn) => {
+                delay = RETRY_MS
+                let _over: Option<()> = try session(system, wake, mut conn)
+                conn.close()
+            }
+            .Err(_) => {}
+        }
+        // What came while there is no bus isn't shown late.
+        if !sleep(system, wake, delay) { return }
+        delay = std.num.min(delay * 2, RETRY_MAX_MS)
+    }
+}
+
+/// Waits `ms`, throwing away what is posted meanwhile. False when the socket is gone.
+priv fn sleep(system: app.platform.System, wake: i32, ms: u64) -> bool needs { std.os.Libc } {
+    let until = engine.time.Instant.now().plus(ms * 1_000_000)
+    loop {
+        let _ = take(system)
+        let left = until.since(engine.time.Instant.now()) / 1_000_000
+        if left == 0 { return true }
+        let fds = std.os.poll_batch(wake, std.os.POLLIN)
+        let _ready: Option<i32> = try std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), left.to_i32())
+        if fds.items[0].revents != 0 && !drain(wake) { return false }
+    }
+}
+
+/// Reads the wake-ups. False when the other end is gone.
+priv fn drain(wake: i32) -> bool needs { std.os.Libc } {
+    let buf: [u8; 64] = [0; 64]
+    let n = std.os.Libc.read(wake, mut buf) catch { std.os.Errno { .. } => return true }
+    n > 0
+}
+
+priv fn take(system: app.platform.System) -> Vec<Notification> {
+    system.with { mut s => std.mem.take(mut s.posts.queue) } ?? []
+}
+
+/// The notification server as last seen.
+struct Server {
+    /// Its own name on the bus: only its signals count.
+    owner: str = ""
+    /// It hears clicks and buttons.
+    actions: bool = false
+    /// It reads the body as markup.
+    markup: bool = false
+    shown: Shown = Shown {}
+}
+
+/// Posts and hears clicks until the bus goes away.
+priv fn session(system: app.platform.System, wake: i32, mut c: app.platform.dbus.Conn) needs { app.tx.Sys } fails { app.platform.Error } {
+    c.add_match("type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='${FDO.name}'", PROBE_MS)?
+    c.add_match("type='signal',sender='${FDO.name}',interface='${FDO.interface}',path='${FDO.path}'", PROBE_MS)?
+    let server = Server {}
+    probe(mut server, mut c)
+    loop {
+        while c.take()? is .Some(m) { hear(system, mut server, mut c, m) }
+        for n in take(system) { if !server.owner.is_empty() { notify(mut server, mut c, n) } }
+        // A call may have read messages ahead of `poll`.
+        if !c.waiting.is_empty() { continue }
+        let fds = std.os.poll_batch(c.raw_fd(), std.os.POLLIN)
+        fds.items[1] = std.os.PollFd { fd: wake, events: std.os.POLLIN, revents: 0 }
+        let _ready: Option<i32> = try std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(2), -1)
+        if fds.items[1].revents != 0 && !drain(wake) { return }
+        if fds.items[0].revents != 0 { c.read_some()? }
+    }
+}
+
+/// Finds the notification server, which the bus may start for it, and what it can do.
+priv fn probe(mut server: Server, mut c: app.platform.dbus.Conn) needs { app.tx.Sys } {
+    server = Server {}
+    let found: Option<Server> = try find(mut c)
+    if move found is .Some(s) { server = s }
+}
+
+priv fn find(mut c: app.platform.dbus.Conn) -> Server needs { app.tx.Sys } fails { app.platform.Error } {
+    let able = c.call(FDO, "GetCapabilities", "", [], PROBE_MS)?
+    let caps = able.body.strs()?
+    let w = app.platform.dbus.Writer {}
+    w.str(FDO.name)
+    let held = c.call(app.platform.dbus.BUS, "GetNameOwner", "s", w.out, PROBE_MS)?
+    let owner = held.body.str()?
+    Server { owner, actions: caps.contains("actions"), markup: caps.contains("body-markup") }
+}
+
+priv fn hear(system: app.platform.System, mut server: Server, mut c: app.platform.dbus.Conn, move m: app.platform.dbus.Message)
+    needs { app.tx.Sys }
+{
+    if m.kind != .Signal { return }
+    if m.sender == app.platform.dbus.BUS.name && m.member == "NameOwnerChanged" {
+        if (m.body.str() ?? "") == FDO.name {
+            // The old server's numbers mean nothing to a new one.
+            let _old = m.body.str() ?? ""
+            if (m.body.str() ?? "").is_empty() { server = Server {} } else { probe(mut server, mut c) }
+        }
+        return
+    }
+    if server.owner.is_empty() || m.sender != server.owner || m.interface != FDO.interface { return }
+    let number = m.body.u32() ?? 0
+    match m.member {
+        "ActionInvoked" => {
+            let key = m.body.str() ?? DEFAULT
+            if server.shown.click(number, key) is .Some(click) { app.platform.system_notify.clicked(system, click) }
+        }
+        "NotificationClosed" => server.shown.closed(number),
+        _ => {}
+    }
+}
+
+/// The body of a `Notify` call.
+priv fn notify_body(server: Server, n: Notification) -> Vec<u8> {
+    let w = app.platform.dbus.Writer {}
+    w.str("Termy")
+    w.u32(server.shown.replaces(n.id))
+    // The icon: the desktop entry's.
+    w.str("")
+    w.str(n.title)
+    w.str(if server.markup { escape(n.body) } else { n.body.clone() })
+    let actions = w.array(4)
+    if server.actions {
+        w.str(DEFAULT)
+        w.str("")
+        for a in n.actions { w.str(a.0); w.str(a.1) }
+    }
+    w.end(actions)
+    let hints = w.array(8)
+    w.str(if n.sound { "sound-name" } else { "suppress-sound" })
+    if n.sound { w.sig("s"); w.str("message-new-instant") } else { w.sig("b"); w.u32(1) }
+    w.align(8)
+    w.str("desktop-entry")
+    w.sig("s")
+    w.str(app.platform.APP_ID)
+    w.end(hints)
+    // How long it shows: the server's choice.
+    w.u32(std.u32.MAX)
+    w.out
+}
+
+priv fn notify(mut server: Server, mut c: app.platform.dbus.Conn, n: Notification) needs { app.tx.Sys } {
+    let answer = c.call(FDO, "Notify", "susssasa{sv}i", notify_body(server, n), POST_MS) catch {
+        app.platform.Error { .. } => return
+    }
+    let number: Option<u32> = try answer.body.u32()
+    if number is .Some(id) { server.shown.record(n, id) }
+}
+
+/// The text of a body where the server would take it for markup.
+priv fn escape(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+test "a click brings back what was posted with the button" {
+    let n = Notification { id: "main/1/2", title: "Done", info: [("window", "main"), ("pane", "1")] }
+    let shown = Shown {}
+    shown.record(n, 7)
+    assert shown.replaces("main/1/2") == 7 && shown.replaces("other") == 0
+    assert shown.click(7, DEFAULT) is .Some(c) && c.get("pane") == .Some("1") && c.action is .None
+    assert shown.click(7, "2") is .Some(c) && c.action == .Some("2") && c.id == "main/1/2"
+    assert shown.click(8, "2") is .None
+    shown.record(n, 9)
+    assert shown.click(7, DEFAULT) is .None && shown.click(9, DEFAULT) is .Some(_)
+    shown.closed(9)
+    assert shown.click(9, DEFAULT) is .None
+}
+
+test "only the newest notifications are remembered" {
+    let shown = Shown {}
+    for i in 1..KEEP + 11 { shown.record(Notification.new("n$i", "t"), i.to_u32()) }
+    assert shown.entries.len() == KEEP && shown.replaces("n10") == 0 && shown.replaces("n11") == 11
+}
+
+test "markup in a body is text" { assert escape("a <b> & c") == "a &lt;b&gt; &amp; c" }

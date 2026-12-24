@@ -1,0 +1,118 @@
+/// What the whole process shares, in place of Rust's statics: the update's phase and mode, the
+/// windows that can be reached, the placement slots and the notifications waiting to post.
+namespace app.platform
+
+pub struct State {
+    phase: app.updates.Phase = .Idle
+    /// `[general] auto_update` as the windows last saw it, for the checking thread.
+    mode: engine.config.AutoUpdate = .Install
+    /// The first window, reached when no window is open (macOS keeps the app running).
+    first: Option<app.handle.Handle> = .None
+    /// The automatic checks were started.
+    checking: bool = false
+    /// A restart into an update is under way.
+    restarting: bool = false
+    /// Each open window's key and a way to reach it from other threads.
+    windows: Vec<(str, app.handle.Handle)> = []
+    slots: app.platform.placement.Slots = app.platform.placement.Slots {}
+    posts: app.platform.notify.Posts = app.platform.notify.Posts {}
+}
+
+struct Inner {
+    /// Holds the state, except while someone has it: whoever takes it out has it alone.
+    state: std.sync.Channel<State>
+    /// Full for as long as a check for updates runs: one at a time.
+    busy: std.sync.Channel<()>
+}
+
+/// A share of the process's state. Only one thread may use it: give another thread a `share` of
+/// its own, which it closes when it ends. `System {}` is none at all, as in the tests that need
+/// none: it remembers nothing.
+@derive(Default)
+pub struct System { inner: u64 = 0 }
+
+priv fn release(move s: std.sync.Shared<Inner>) {
+    std.sync.Shared.release_with<Inner>(move s) { move i =>
+        let Inner { state, busy } = move i
+        for left in move std.sync.Channel.into_vec(move state) {
+            for w in move left.windows { w.1.close() }
+            if move left.first is .Some(h) { h.close() }
+        }
+        std.sync.Channel.release(move busy)
+    }
+}
+
+priv fn boxed(move s: std.sync.Shared<Inner>) -> System {
+    match move std.hot.try_box_new_shared(move s) {
+        .Ok(inner) => System { inner },
+        .Err(s) => { release(move s); System {} }
+    }
+}
+
+pub fn System.new() -> System {
+    let state = std.sync.Channel.new<State>(1)
+    let _ = state.try_send(State {})
+    boxed(std.sync.Shared.new(Inner { state: move state, busy: std.sync.Channel.new(1) }))
+}
+
+pub fn System.share(s: System) -> System {
+    if s.inner == 0 { return System {} }
+    std.hot.with_box<std.sync.Shared<Inner>, System>(s.inner) { i => boxed(i.share()) }
+}
+
+pub fn System.close(move s: System) {
+    if s.inner != 0 { release(move std.hot.box_into_inner<std.sync.Shared<Inner>>(s.inner)) }
+}
+
+priv fn System.shared(s: System) -> std.sync.Shared<Inner> {
+    std.hot.with_box<std.sync.Shared<Inner>, std.sync.Shared<Inner>>(s.inner) { i => i.share() }
+}
+
+/// Whether no terminal window is open (macOS, where the app outlives its last window).
+pub fn System.windowless(s: System) -> bool { s.with { mut st => st.windows.is_empty() } ?? true }
+
+/// Waits until no other thread checks for updates.
+pub fn System.wait_turn(s: System) {
+    if s.inner == 0 { return }
+    let shared = s.shared()
+    shared.with { i => { let _ = i.busy.send(()) } }
+    release(move shared)
+}
+
+pub fn System.end_turn(s: System) {
+    if s.inner == 0 { return }
+    let shared = s.shared()
+    shared.with { i => { let _ = try i.busy.recv() } }
+    release(move shared)
+}
+
+priv fn System.lock(s: System) -> Option<State> {
+    if s.inner == 0 { return .None }
+    let shared = s.shared()
+    let state = shared.with { i => (try i.state.recv()).ok() }
+    release(move shared)
+    state
+}
+
+priv fn put_back(i: Inner, mut back: Option<State>) {
+    let taken = back.take()
+    if move taken is .Some(state) { let _ = i.state.try_send(move state) }
+}
+
+priv fn System.unlock(s: System, move state: State) {
+    let shared = s.shared()
+    let back: Option<State> = .Some(move state)
+    shared.with { i => put_back(i, mut back) }
+    release(move shared)
+}
+
+/// Runs `f` with the state to itself. Never call back into the system from `f`, and never wait in
+/// it: every window waits with you.
+@inline
+pub fn System.with<R>(s: System, f: |mut State| -> R) -> Option<R> {
+    let taken = s.lock()
+    let .Some(state) = move taken else { return .None }
+    let out = f(mut state)
+    s.unlock(move state)
+    .Some(out)
+}

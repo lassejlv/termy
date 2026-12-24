@@ -29,6 +29,10 @@ pub enum Msg {
     Wake
     /// A wake asked for with `Tx.wake_after` came due, in every window whose time it is.
     Due
+    /// The updater, or an answer to its notification.
+    Updates { msg: app.updates.Msg }
+    /// A click on a system notification.
+    Notified { msg: app.platform.system_notify.Msg }
     /// The window's close button, or the system, asked it to close.
     Close
     /// The pointer on the tab row or the find panel.
@@ -130,6 +134,8 @@ pub struct Term {
     out: Vec<u8> = []
     /// The chrome's icons, rendered between turns in the theme's text colour.
     icons: app.icons.Icons = app.icons.Icons {}
+    /// What the whole process shares: the updater's phase, the open windows, the placements.
+    system: app.platform.System = app.platform.System {}
     /// The platform features' state: notifications, placement, updates, overlays.
     extras: app.extras.Extras = app.extras.Extras {}
 }
@@ -344,6 +350,8 @@ pub fn on(mut s: Term, move msg: Msg, mut tx: app.tx.Tx) needs { app.tx.Sys } {
         .HostWarning { text } => s.app_notice(text, true, tx),
         .Field { press } => s.field_press(press),
         .Answered { then, choice } => s.answered(move then, choice, mut tx),
+        .Notified { msg } => app.platform.system_notify.on(mut s, move msg, mut tx),
+        .Updates { msg } => app.updates.on(mut s, move msg, mut tx),
         .Close => {
             s.closed = true
             tx.close_window()

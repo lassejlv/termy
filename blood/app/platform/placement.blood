@@ -13,33 +13,6 @@ const VISIBLE: i64 = 64
 /// How long after the last move the placements are written, in nanoseconds.
 const SETTLE: u64 = 1_000_000_000
 
-/// A screen, in physical desktop pixels.
-@derive(Copy, Eq, Show)
-pub struct Display {
-    position: (i32, i32)
-    size: (u32, u32)
-    scale: f64
-    primary: bool
-}
-
-const ORIGIN: (i32, i32) = (0, 0)
-const NO_SIZE: (u32, u32) = (0, 0)
-
-/// Where a window is, as the host reports and takes it, in physical desktop pixels.
-@derive(Copy, Eq, Show)
-pub struct WindowPlacement {
-    /// The frame's top-left.
-    position: (i32, i32) = ORIGIN
-    content_position: (i32, i32) = ORIGIN
-    content_size: (u32, u32) = NO_SIZE
-    scale: f64 = 1.0
-    maximized: bool = false
-    full_screen: bool = false
-    minimized: bool = false
-    /// The position and content size a maximized window goes back to.
-    restore: Option<((i32, i32), (u32, u32))> = .None
-}
-
 /// A window's place as saved.
 @derive(Copy, Eq, Show)
 pub struct Saved {
@@ -52,7 +25,7 @@ pub struct Saved {
     full_screen: bool
 }
 
-pub fn Saved.from_placement(p: WindowPlacement) -> Saved {
+pub fn Saved.from_placement(p: ui.WindowPlacement) -> Saved {
     let (position, size) = match p.restore {
         .Some(frame) if p.maximized => frame,
         _ => (p.position, p.content_size),
@@ -60,8 +33,8 @@ pub fn Saved.from_placement(p: WindowPlacement) -> Saved {
     Saved { position, size, scale: p.scale, maximized: p.maximized, full_screen: p.full_screen }
 }
 
-pub fn Saved.placement(s: Saved) -> WindowPlacement {
-    WindowPlacement {
+pub fn Saved.placement(s: Saved) -> ui.WindowPlacement {
+    ui.WindowPlacement {
         position: s.position,
         content_position: s.position,
         content_size: s.size,
@@ -109,7 +82,7 @@ priv fn read_line(line: str) -> Saved fails { std.Malformed, std.Overflow, std.N
 }
 
 /// How much of the frame shows on `d`, in pixels, where at least `VISIBLE` each way does.
-priv fn Saved.overlap(s: Saved, d: Display) -> Option<i64> {
+priv fn Saved.overlap(s: Saved, d: ui.DisplayInfo) -> Option<i64> {
     let (x, y) = (s.position.0.to_i64(), s.position.1.to_i64())
     let (w, h) = (s.size.0.to_i64(), s.size.1.to_i64())
     let (dx, dy) = (d.position.0.to_i64(), d.position.1.to_i64())
@@ -120,30 +93,31 @@ priv fn Saved.overlap(s: Saved, d: Display) -> Option<i64> {
 }
 
 /// The display with the most of the frame on it, the last of equals.
-priv fn Saved.shown_on(s: Saved, displays: [Display]) -> Option<Display> {
-    let best: Option<Display> = .None
+priv fn Saved.shown_on(s: Saved, displays: [ui.DisplayInfo]) -> Option<u64> {
+    let best: Option<u64> = .None
     let area: i64 = 0
-    for d in displays {
-        if s.overlap(d) is .Some(a) && a >= area { best = .Some(d); area = a }
+    for i in 0..displays.len() {
+        if s.overlap(displays[i]) is .Some(a) && a >= area { best = .Some(i); area = a }
     }
     best
 }
 
-priv fn primary(displays: [Display]) -> Option<Display> {
-    for d in displays { if d.primary { return .Some(d) } }
-    if displays.is_empty() { .None } else { .Some(displays[0]) }
+priv fn primary(displays: [ui.DisplayInfo]) -> Option<u64> {
+    for i in 0..displays.len() { if displays[i].primary { return .Some(i) } }
+    if displays.is_empty() { .None } else { .Some(0) }
 }
 
 /// This placement on `displays` as they are now: kept where at least `VISIBLE` pixels of
 /// it each way are on a display, else centred on the primary one; never larger than the
 /// display it ends up on. Unchanged when no display is known.
-pub fn Saved.fit(s: Saved, displays: [Display]) -> Saved {
+pub fn Saved.fit(s: Saved, displays: [ui.DisplayInfo]) -> Saved {
     let on = s.shown_on(displays)
     let chosen = if on.is_some() { on } else { primary(displays) }
-    let .Some(display) = chosen else { return s }
-    let size = (std.num.min(s.size.0, display.size.0), std.num.min(s.size.1, display.size.1))
+    let .Some(at) = chosen else { return s }
+    let (corner, room) = (displays[at].position, displays[at].size)
+    let size = (std.num.min(s.size.0, room.0), std.num.min(s.size.1, room.1))
     let position = if on.is_some() { s.position } else {
-        (centre(display.position.0, display.size.0, size.0), centre(display.position.1, display.size.1, size.1))
+        (centre(corner.0, room.0, size.0), centre(corner.1, room.1, size.1))
     }
     Saved { position, size, ..s }
 }
@@ -203,7 +177,7 @@ priv fn Slots.slot_of(s: Slots, key: str) -> Option<u64> {
 
 /// Gives window `key` the lowest free slot; the placement saved there, fitted to the displays
 /// there are now, if any.
-pub fn Slots.claim(mut s: Slots, key: str, displays: [Display]) -> Option<WindowPlacement> needs { std.sys.Env, std.sys.Fs } {
+pub fn Slots.claim(mut s: Slots, key: str, displays: [ui.DisplayInfo]) -> Option<ui.WindowPlacement> needs { std.sys.Env, std.sys.Fs } {
     s.load()
     let slot: u64 = 0
     while slot < s.holders.len() && s.holders[slot].is_some() { slot += 1 }
@@ -215,7 +189,7 @@ pub fn Slots.claim(mut s: Slots, key: str, displays: [Display]) -> Option<Window
 }
 
 /// Window `key` is now at `placement`. Returns whether that changed what is saved.
-pub fn Slots.moved(mut s: Slots, key: str, placement: WindowPlacement) -> bool needs { std.sys.Env, std.sys.Fs } {
+pub fn Slots.moved(mut s: Slots, key: str, placement: ui.WindowPlacement) -> bool needs { std.sys.Env, std.sys.Fs } {
     if placement.minimized || placement.content_size.0 == 0 || placement.content_size.1 == 0 { return false }
     s.load()
     let .Some(slot) = s.slot_of(key) else { return false }
@@ -247,7 +221,35 @@ pub fn Slots.flush(mut s: Slots) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio 
     }
 }
 
-priv fn display(position: (i32, i32), size: (u32, u32), primary: bool) -> Display { Display { position, size, scale: 2.0, primary } }
+/// Gives window `key` its slot and where it was, on the displays there are now.
+pub fn claim(system: app.platform.System, key: str) -> Option<ui.WindowPlacement> needs { app.tx.Sys } {
+    let displays = ui.displays()
+    let placed = system.with { mut s => s.slots.claim(key, displays) }
+    placed ?? .None
+}
+
+/// Window `key` is now at `placement`. Returns whether that changed what is saved: then
+/// [`flush_settled`] is due in a second.
+pub fn moved(system: app.platform.System, key: str, placement: ui.WindowPlacement) -> bool needs { app.tx.Sys } {
+    system.with { mut s => s.slots.moved(key, placement) } ?? false
+}
+
+/// Window `key` closed.
+pub fn release(system: app.platform.System, key: str) needs { app.tx.Sys } {
+    let _ = system.with { mut s =>
+        s.slots.flush()
+        s.slots.release(key)
+    }
+}
+
+pub fn flush_settled(system: app.platform.System) needs { app.tx.Sys } { let _ = system.with { mut s => s.slots.flush_settled() } }
+
+/// Writes what changed, before the app quits.
+pub fn flush(system: app.platform.System) needs { app.tx.Sys } { let _ = system.with { mut s => s.slots.flush() } }
+
+priv fn display(position: (i32, i32), size: (u32, u32), primary: bool) -> ui.DisplayInfo {
+    ui.DisplayInfo { position, size, scale: 2.0, primary }
+}
 
 priv fn saved(position: (i32, i32), size: (u32, u32)) -> Saved {
     Saved { position, size, scale: 2.0, maximized: false, full_screen: false }
@@ -291,7 +293,7 @@ test "a placement larger than its display shrinks" {
 }
 
 test "a maximized window saves the frame it restores to" {
-    let p = WindowPlacement { content_size: (2560, 1400), maximized: true, restore: .Some(((100, 80), (1200, 800))) }
+    let p = ui.WindowPlacement { content_size: (2560, 1400), maximized: true, restore: .Some(((100, 80), (1200, 800))) }
     let s = Saved.from_placement(p)
     assert s.position == (100, 80) && s.size == (1200, 800) && s.maximized
     let back = s.placement()
@@ -306,9 +308,9 @@ test "windows take the lowest free slot and the file keeps their places" {
         std.sys.Env.Test.set("XDG_STATE_HOME", dir.join("state")?)
         let s = Slots {}
         assert s.claim("main", []) is .None && s.claim("termy-2", []) is .None
-        let at = WindowPlacement { position: (5, 6), content_size: (700, 500), scale: 2.0 }
+        let at = ui.WindowPlacement { position: (5, 6), content_size: (700, 500), scale: 2.0 }
         assert s.moved("termy-2", at) && !s.moved("termy-2", at) && !s.moved("termy-9", at)
-        assert !s.moved("main", WindowPlacement { minimized: true, ..at })
+        assert !s.moved("main", ui.WindowPlacement { minimized: true, ..at })
         s.flush_settled()
         assert s.dirty is .Some(_)
         s.flush()
