@@ -1024,7 +1024,7 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     uint32_t ev_mask = XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_PROPERTY_CHANGE;
     if (!s->no_key) ev_mask |= XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_KEY_RELEASE | XCB_EVENT_MASK_FOCUS_CHANGE;
     if (!s->ignores_mouse) {
-        ev_mask |= XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION | XCB_EVENT_MASK_LEAVE_WINDOW;
+        ev_mask |= XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION | XCB_EVENT_MASK_ENTER_WINDOW | XCB_EVENT_MASK_LEAVE_WINDOW;
     }
     bool override_redirect = s->no_key || s->is_overlay;
     // XCB value list entries must match ascending numeric order of XCB_CW_* bitmasks: BACK_PIXEL
@@ -1224,6 +1224,10 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                 const xcb_motion_notify_event_t *mn = (const xcb_motion_notify_event_t *)ev;
                 push_point(s, EV_MOVE, x11_mod_bits(mn->state), mn->event_x / effective_scale(s), mn->event_y / effective_scale(s));
             }
+        } else if (type == XCB_ENTER_NOTIFY) {
+            // Termy: a window that opens under a still pointer hears of it, so its wheel works at once.
+            const xcb_enter_notify_event_t *en = (const xcb_enter_notify_event_t *)ev;
+            if (!s->ignores_mouse) push_point(s, EV_MOVE, x11_mod_bits(en->state), en->event_x / effective_scale(s), en->event_y / effective_scale(s));
         } else if (type == XCB_LEAVE_NOTIFY) {
             // Termy: outside the window, as the Mac host reports it, so nothing stays hovered. A
             // drag keeps the pointer, and a grab is not a move.
