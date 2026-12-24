@@ -1,0 +1,164 @@
+/// Cold scrollback: history rows packed into one small allocation each. A row keeps its
+/// styles as runs and every cell's character and flags as a code of one, two or four bytes:
+/// a byte a character for ASCII and Latin-1 text, two for the rest of the BMP, four for wide
+/// characters, emoji, clusters and links. A row whose cells don't fit a code keeps its raw
+/// cells.
+///
+/// Rust decodes a packed row once into a `OnceLock` that the next compaction drops. Blood has no
+/// cell that can be filled through a shared borrow, so a read decodes for itself: [`Cold.cells`].
+namespace engine.grid
+
+/// The kind of a row that keeps raw cells; other rows' kind is the bytes of a code.
+const CELLS: u8 = 8
+/// Code bits that hold the content; the flags sit above them.
+const CONTENT_BITS: u32 = 21
+
+@derive(Default)
+pub struct Cold {
+    meta: RowMeta,
+    /// Nothing for a row with no written cells. Otherwise the kind, then the run count (u16),
+    /// runs of (end column u16, style id u32) and the codes; or the raw cells.
+    data: Vec<u8>,
+}
+
+/// A cell without its style: content (a scalar value, or a cluster id below 2^21) and the
+/// flags above it, when they fit 32 bits.
+@inline
+priv fn fits(cell: engine.cell.Cell) -> bool {
+    cell.content() >> CONTENT_BITS == 0 && cell.flags().bits.to_u32() >> (32 - CONTENT_BITS) == 0
+}
+
+@inline
+priv fn code(cell: engine.cell.Cell) -> u32 { cell.content() | cell.flags().bits.to_u32() << CONTENT_BITS }
+
+@inline
+priv fn coded(code: u32, style: engine.style.StyleId) -> engine.cell.Cell {
+    let flags = engine.cell.CellFlags { bits: (code >> CONTENT_BITS).to_u16() }
+    engine.cell.Cell.new(code & (1u32 << CONTENT_BITS) - 1, style, flags)
+}
+
+priv fn kind_of(cells: [engine.cell.Cell]) -> u8 {
+    if cells.is_empty() { return 0 }
+    let max: u32 = 0
+    for c in cells {
+        if !fits(c) { return CELLS }
+        max |= code(c)
+    }
+    if max <= 0xff { 1 } else if max <= 0xffff { 2 } else { 4 }
+}
+
+/// Packs the written `cells` of a row.
+pub fn Cold.pack(cells: [engine.cell.Cell], meta: RowMeta) -> Cold {
+    let kind = kind_of(cells)
+    if kind == 0 { return Cold { meta, data: [] } }
+    if kind == CELLS {
+        let data: Vec<u8> = Vec.with_capacity(1 + cells.len() * 8)
+        data.push(kind)
+        for c in cells { data.push_u64_le(c.bits()) }
+        return Cold { meta, data }
+    }
+    let runs: u64 = 1
+    for x in 1..cells.len() { if cells[x].style() != cells[x - 1].style() { runs += 1 } }
+    let data: Vec<u8> = Vec.with_capacity(3 + runs * 6 + cells.len() * kind.to_u64())
+    data.push(kind)
+    data.push_u16_le(runs.to_u16())
+    for x in 1..cells.len() + 1 {
+        if x == cells.len() || cells[x].style() != cells[x - 1].style() {
+            data.push_u16_le(x.to_u16())
+            data.push_u32_le(cells[x - 1].style().id)
+        }
+    }
+    match kind {
+        1 => for c in cells { data.push(code(c).to_u8()) },
+        2 => for c in cells { data.push_u16_le(code(c).to_u16()) },
+        _ => for c in cells { data.push_u32_le(code(c)) },
+    }
+    Cold { meta, data }
+}
+
+/// Calls `f` with every written cell, without decoding the row.
+pub fn Cold.for_each_cell(line: Cold, f: (engine.cell.Cell) -> ()) {
+    if line.data.is_empty() { return }
+    let data = line.data.view_of()
+    let kind = data[0]
+    if kind == CELLS {
+        let at: u64 = 1
+        while at < data.len() {
+            f(engine.cell.Cell.from_bits(std.bytes.load_u64_le(data, at)))
+            at += 8
+        }
+        return
+    }
+    let runs = std.bytes.load_u16_le(data, 1).to_u64()
+    let codes = 3 + runs * 6
+    let x: u64 = 0
+    for run in 0..runs {
+        let end = std.bytes.load_u16_le(data, 3 + run * 6).to_u64()
+        let style = engine.style.StyleId { id: std.bytes.load_u32_le(data, 5 + run * 6) }
+        match kind {
+            1 => for i in x..end { f(coded(data[codes + i].to_u32(), style)) },
+            2 => for i in x..end { f(coded(std.bytes.load_u16_le(data, codes + i * 2).to_u32(), style)) },
+            _ => for i in x..end { f(coded(std.bytes.load_u32_le(data, codes + i * 4), style)) },
+        }
+        x = end
+    }
+}
+
+/// The row's written cells.
+pub fn Cold.cells(line: Cold) -> Vec<engine.cell.Cell> {
+    let cells: Vec<engine.cell.Cell> = Vec.with_capacity(line.meta.len.to_u64())
+    line.for_each_cell { c => cells.push(c) }
+    cells
+}
+
+/// Rewrites every cell with `f`, repacking the row if any changed.
+pub fn Cold.map(mut line: Cold, f: (mut engine.cell.Cell) -> ()) {
+    let cells = line.cells()
+    let changed = false
+    for i in 0..cells.len() {
+        let old = cells[i]
+        f(mut cells[i])
+        if cells[i] != old { changed = true }
+    }
+    if changed { line = Cold.pack(cells, line.meta) }
+}
+
+priv fn repacked(cells: [engine.cell.Cell]) -> Vec<engine.cell.Cell> {
+    Cold.pack(cells, RowMeta { len: cells.len().to_u16() }).cells()
+}
+
+priv fn styled(c: u32, style: u32, flags: engine.cell.CellFlags) -> engine.cell.Cell {
+    engine.cell.Cell.new(c, engine.style.StyleId { id: style }, flags)
+}
+
+test "every kind round trips" {
+    let none = engine.cell.CellFlags.EMPTY
+    let plain: Vec<engine.cell.Cell> = []
+    for c in "héllo wörld".chars() { plain.push(styled(c, plain.len().to_u32() / 4, none)) }
+    assert repacked(plain) == plain
+    assert Cold.pack(plain, RowMeta {}).data[0] == 1
+    let wide: Vec<engine.cell.Cell> = [styled(c, 1 << 17, none) for c in [0x2500u32, 0x253c, 0x436]]
+    assert repacked(wide) == wide
+    assert Cold.pack(wide, RowMeta {}).data[0] == 2
+    let mixed = plain.clone()
+    mixed.push(styled(0x4e2d, 3, engine.cell.CellFlags.WIDE))
+    mixed.push(styled(0, 3, engine.cell.CellFlags.WIDE_SPACER))
+    mixed.push(styled(0x1f600, 0, none))
+    mixed.push(styled('x', 9, engine.cell.CellFlags.HYPERLINK.union(engine.cell.CellFlags.PROTECTED)))
+    mixed.push(styled(7, 9, engine.cell.CellFlags.GRAPHEME))
+    assert repacked(mixed) == mixed
+    assert Cold.pack(mixed, RowMeta {}).data[0] == 4
+    let raw = mixed.clone()
+    raw.push(styled(1 << 21, 2, engine.cell.CellFlags.GRAPHEME))
+    assert repacked(raw) == raw
+    assert Cold.pack(raw, RowMeta {}).data[0] == CELLS
+    assert repacked([]).is_empty()
+    let blanks: Vec<engine.cell.Cell> = [engine.cell.Cell.BLANK, engine.cell.Cell.BLANK]
+    assert repacked(blanks) == blanks
+}
+
+test "plain text packs to a byte a character" {
+    let cells: Vec<engine.cell.Cell> = [styled('a' + i % 26, 0, engine.cell.CellFlags.EMPTY) for i in 0..80u32]
+    assert Cold.pack(cells, RowMeta {}).data.len() == 1 + 2 + 6 + 80
+    assert Cold.pack([], RowMeta {}).data.is_empty()
+}

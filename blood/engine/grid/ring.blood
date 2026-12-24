@@ -1,0 +1,121 @@
+/// The parts of Rust's `VecDeque` the grid uses and `std.VecDeque` lacks: changing an item in
+/// place, inserting and removing in the middle, and a capacity the owner decides.
+namespace engine.grid
+
+/// `count` items from `head` on, around the end of `slots`. Free slots hold the default value.
+pub struct Ring<T> { slots: Vec<T>, head: u64, count: u64 }
+
+pub fn Ring.with_capacity<T: std.Default + std.Storable>(n: u64) -> Ring<T> {
+    let slots: Vec<T> = Vec.with_capacity(n)
+    for _ in 0..n { slots.push(std.Default.default()) }
+    Ring { slots, head: 0, count: 0 }
+}
+
+@inline
+pub fn Ring.len<T>(r: Ring<T>) -> u64 { r.count }
+
+@inline
+pub fn Ring.capacity<T>(r: Ring<T>) -> u64 { r.slots.len() }
+
+/// Where item `i` is in `slots`: `r.slots[r.at(i)]` reads or changes it.
+@inline
+pub fn Ring.at<T>(r: Ring<T>, i: u64) -> u64 {
+    assert i < r.count
+    let at = r.head + i
+    if at >= r.slots.len() { at - r.slots.len() } else { at }
+}
+
+/// Room for exactly `spare` more items, unless there is room already.
+pub fn Ring.reserve_exact<T: std.Default + std.Storable>(mut r: Ring<T>, spare: u64) {
+    if r.slots.len() - r.count >= spare { return }
+    let slots: Vec<T> = Vec.with_capacity(r.count + spare)
+    for i in 0..r.count {
+        let at = r.at(i)
+        slots.push(std.mem.take(mut r.slots[at]))
+    }
+    for _ in 0..spare { slots.push(std.Default.default()) }
+    r.slots = move slots
+    r.head = 0
+}
+
+priv fn Ring.grow<T: std.Default + std.Storable>(mut r: Ring<T>) { r.reserve_exact(std.num.max(r.count, 4)) }
+
+@inline
+pub fn Ring.push_back<T: std.Default + std.Storable>(mut r: Ring<T>, move x: T) {
+    if r.count == r.slots.len() { r.grow() }
+    r.count += 1
+    let at = r.at(r.count - 1)
+    r.slots[at] = move x
+}
+
+pub fn Ring.push_front<T: std.Default + std.Storable>(mut r: Ring<T>, move x: T) {
+    if r.count == r.slots.len() { r.grow() }
+    r.head = if r.head == 0 { r.slots.len() - 1 } else { r.head - 1 }
+    r.count += 1
+    let at = r.head
+    r.slots[at] = move x
+}
+
+@inline
+pub fn Ring.pop_front<T: std.Default + std.Storable>(mut r: Ring<T>) -> Option<T> {
+    if r.count == 0 { return .None }
+    let at = r.head
+    r.head = if at + 1 == r.slots.len() { 0 } else { at + 1 }
+    r.count -= 1
+    .Some(std.mem.take(mut r.slots[at]))
+}
+
+pub fn Ring.pop_back<T: std.Default + std.Storable>(mut r: Ring<T>) -> Option<T> {
+    if r.count == 0 { return .None }
+    let at = r.at(r.count - 1)
+    r.count -= 1
+    .Some(std.mem.take(mut r.slots[at]))
+}
+
+/// Moves item `from` to `to`, shifting the ones between: Rust's `remove(from)` and then `insert(to)`.
+@inline
+pub fn Ring.shift(mut r: Ring<u32>, from: u64, to: u64) {
+    let item = r.slots[r.at(from)]
+    let i = from
+    while i < to {
+        let (dst, src) = (r.at(i), r.at(i + 1))
+        r.slots[dst] = r.slots[src]
+        i += 1
+    }
+    while i > to {
+        let (dst, src) = (r.at(i), r.at(i - 1))
+        r.slots[dst] = r.slots[src]
+        i -= 1
+    }
+    let at = r.at(to)
+    r.slots[at] = item
+}
+
+test "a ring works like a list" {
+    let rng: u64 = 0x9e37_79b9_7f4a_7c15
+    let ring: Ring<u32> = Ring.with_capacity(0)
+    let list: Vec<u32> = []
+    for step in 0..4000u32 {
+        rng = (rng ^ rng << 13) & std.u64.MAX
+        rng ^= rng >> 7
+        rng ^= rng << 17
+        match rng % 7 {
+            0 | 1 => { ring.push_back(step); list.push(step) }
+            2 => { ring.push_front(step); list.insert(0, step)? }
+            3 => {
+                let expected: Option<u32> = list.try_remove(0)
+                assert ring.pop_front() == expected
+            }
+            4 => assert ring.pop_back() == list.try_pop(),
+            5 => if !list.is_empty() {
+                let (from, to) = ((rng >> 8) % list.len(), (rng >> 24) % list.len())
+                ring.shift(from, to)
+                let item = list.remove(from)?
+                list.insert(to, item)?
+            }
+            _ => ring.reserve_exact((rng >> 8) % 9),
+        }
+        assert ring.len() == list.len() && ring.capacity() >= ring.len()
+        for i in 0..list.len() { assert ring.slots[ring.at(i)] == list[i] }
+    }
+}

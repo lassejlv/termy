@@ -1,0 +1,401 @@
+/// Row access. A row stores how many leading cells are initialized; the
+/// cells past that length are blank whatever the slab holds, so clearing or
+/// recycling a row is O(1).
+namespace engine.grid
+
+@derive(Copy, Eq, Show, Default)
+pub struct RowMeta {
+    /// Initialized cells; the rest of the row is blank.
+    len: u16 = 0,
+    /// `WRAPPED` and the row's [`ShellMarks`].
+    flags: u16 = 0,
+    /// Exit status recorded with [`ShellMarks.DONE`] (with `HAS_EXIT`).
+    exit: u8 = 0,
+    size: LineSize = .Single,
+}
+
+impl engine.snapshot.Wire for RowMeta {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.len, mut w)
+        engine.snapshot.Wire.write(x.flags, mut w)
+        engine.snapshot.Wire.write(x.exit, mut w)
+        engine.snapshot.Wire.write(x.size, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        RowMeta {
+            len: engine.snapshot.Wire.read(mut r)?,
+            flags: engine.snapshot.Wire.read(mut r)?,
+            exit: engine.snapshot.Wire.read(mut r)?,
+            size: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+/// Has shell marks, BiDi modes or a line size, which [`RowMut.copy_attrs`] copies.
+pub fn RowMeta.has_attrs(m: RowMeta) -> bool { m.flags & MARK_BITS != 0 || m.size.is_double() }
+
+@inline
+pub fn RowMeta.wrapped(m: RowMeta) -> bool { m.flags & WRAPPED != 0 }
+
+pub fn RowMeta.marks(m: RowMeta) -> ShellMarks { ShellMarks { bits: m.flags & ShellMarks.ALL } }
+
+pub fn RowMeta.exit_status(m: RowMeta) -> Option<u8> { if m.flags & HAS_EXIT != 0 { .Some(m.exit) } else { .None } }
+
+/// How a row is drawn: VT100 double-width and double-height lines (DECDWL,
+/// DECDHL). A double row holds `cols / 2` columns, which renderers draw two
+/// cells wide (and, for double height, two rows tall: this row shows the top
+/// or the bottom half).
+@derive(Copy, Eq, Show, Default)
+pub enum LineSize {
+    @std.Default(default) Single,
+    DoubleWidth,
+    DoubleHeightTop,
+    DoubleHeightBottom,
+}
+
+impl engine.snapshot.Wire for LineSize {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        w.tag(match x { .Single => 0, .DoubleWidth => 1, .DoubleHeightTop => 2, .DoubleHeightBottom => 3 })
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        match r.tag()? {
+            0 => .Single,
+            1 => .DoubleWidth,
+            2 => .DoubleHeightTop,
+            3 => .DoubleHeightBottom,
+            _ => fail .Invalid,
+        }
+    }
+}
+
+@inline
+pub fn LineSize.is_double(s: LineSize) -> bool { !(s is .Single) }
+
+/// The line continues on the next row (soft wrap).
+const WRAPPED: u16 = 1
+/// `RowMeta.exit` holds an exit status.
+const HAS_EXIT: u16 = 1 << 6
+/// The BiDi modes the paragraph starting on the row was written under (`terminal/bidi.blood`).
+const BIDI_SHIFT: u16 = 9
+const BIDI_BITS: u16 = 0b1111 << 9
+/// The bits [`RowMut.copy_attrs`] copies.
+const MARK_BITS: u16 = 0b1_1011_1110 | 1 << 6 | 0b1111 << 9
+
+/// Shell integration marks on a row (OSC 133), set where the cursor was.
+@derive(Copy, Eq, Show, Default)
+pub struct ShellMarks { bits: u16 }
+
+pub const ShellMarks.NONE: ShellMarks = ShellMarks { bits: 0 }
+/// A prompt starts (OSC 133;A).
+pub const ShellMarks.PROMPT: ShellMarks = ShellMarks { bits: 1 << 1 }
+/// The command line starts (OSC 133;B).
+pub const ShellMarks.INPUT: ShellMarks = ShellMarks { bits: 1 << 2 }
+/// Command output starts (OSC 133;C).
+pub const ShellMarks.OUTPUT: ShellMarks = ShellMarks { bits: 1 << 3 }
+/// A command finished (OSC 133;D).
+pub const ShellMarks.DONE: ShellMarks = ShellMarks { bits: 1 << 4 }
+/// The command finished at the start of the row, after its last line of output.
+pub const ShellMarks.DONE_AT_START: ShellMarks = ShellMarks { bits: 1 << 5 }
+/// A secondary prompt starts (OSC 133;A or P with k=s or k=c: PS2, continuation lines).
+pub const ShellMarks.CONTINUATION: ShellMarks = ShellMarks { bits: 1 << 7 }
+/// A mark the program set (OSC 1337 SetMark), for jumping back to.
+pub const ShellMarks.BOOKMARK: ShellMarks = ShellMarks { bits: 1 << 8 }
+const ShellMarks.ALL: u16 = 0b1_1011_1110
+
+@inline
+pub fn ShellMarks.contains(m: ShellMarks, other: ShellMarks) -> bool { m.bits & other.bits == other.bits }
+
+@inline
+pub fn ShellMarks.union(m: ShellMarks, other: ShellMarks) -> ShellMarks { ShellMarks { bits: m.bits | other.bits } }
+
+pub fn ShellMarks.is_empty(m: ShellMarks) -> bool { m.bits == 0 }
+
+/// Read-only view of one row. A double row shows its first `cols / 2` cells;
+/// the ones past them stay stored and come back when it is single again.
+///
+/// A packed scrollback row was decoded into `own`, so [`RowView.cells`] borrows from the view:
+/// keep it in a local as long as its cells.
+pub struct RowView { stored: [engine.cell.Cell], own: Vec<engine.cell.Cell>, len: u64, cols: u16, meta: RowMeta }
+
+/// The cells a row of `cols` columns shows of its written `cells`.
+@inline
+priv fn shown(cells: [engine.cell.Cell], cols: u16, meta: RowMeta) -> u64 {
+    if !meta.size.is_double() { return meta.len.to_u64() }
+    let len = std.num.min(meta.len.to_u64(), std.num.max(cols.to_u64() / 2, 1))
+    // A wide character across the middle (after a resize) is hidden whole.
+    if len < meta.len && cells[len - 1].flags().contains(engine.cell.CellFlags.WIDE) { len - 1 } else { len }
+}
+
+/// A row of `cols` columns; `cells` holds at least its `meta.len` written ones.
+@inline
+pub fn RowView.new(cells: [engine.cell.Cell], cols: u16, meta: RowMeta) -> RowView {
+    RowView { stored: cells, own: [], len: shown(cells, cols, meta), cols, meta }
+}
+
+/// The same with the cells of a packed row; `empty` is any empty slice.
+pub fn RowView.owned(empty: [engine.cell.Cell], move cells: Vec<engine.cell.Cell>, cols: u16, meta: RowMeta) -> RowView {
+    let len = shown(cells, cols, meta)
+    RowView { stored: empty, own: move cells, len, cols, meta }
+}
+
+/// The initialized cells. Columns from `cells().len()` up to `cols()` are [`Cell.BLANK`].
+@inline
+pub fn RowView.cells(r: RowView) -> [engine.cell.Cell] {
+    let all = if r.own.is_empty() { r.stored } else { r.own.view_of() }
+    all[..r.len]
+}
+
+@inline
+pub fn RowView.cell(r: RowView, x: u16) -> engine.cell.Cell {
+    let x = x.to_u64()
+    if x >= r.len { return engine.cell.Cell.BLANK }
+    if r.own.is_empty() { r.stored[x] } else { r.own[x] }
+}
+
+@inline
+pub fn RowView.cols(r: RowView) -> u16 { r.cols }
+
+/// The line continues on the next row (it was soft-wrapped).
+@inline
+pub fn RowView.wrapped(r: RowView) -> bool { r.meta.wrapped() }
+
+/// Shell integration marks on this row.
+pub fn RowView.marks(r: RowView) -> ShellMarks { r.meta.marks() }
+
+/// The exit status of the command that finished on this row (OSC 133;D
+/// with a status; 255 stands for 255 and above, and for negative ones).
+pub fn RowView.exit_status(r: RowView) -> Option<u8> { r.meta.exit_status() }
+
+/// DECDWL/DECDHL: double rows use only their first `cols / 2` cells.
+pub fn RowView.line_size(r: RowView) -> LineSize { r.meta.size }
+
+/// The BiDi modes of the paragraph that starts on this row, as `terminal/bidi.blood` packs them.
+pub fn RowView.bidi(r: RowView) -> u8 { ((r.meta.flags & BIDI_BITS) >> BIDI_SHIFT).to_u8() }
+
+pub fn RowView.meta(r: RowView) -> RowMeta { r.meta }
+
+pub fn RowView.is_blank(r: RowView) -> bool {
+    for c in r.cells() { if c != engine.cell.Cell.BLANK { return false } }
+    true
+}
+
+/// Mutable access to one row: its cells, and a slice of just its [`RowMeta`]. Bind it to a local
+/// (`let row = grid.row_mut(y)`) before calling a method that changes it.
+pub struct RowMut { cells: [engine.cell.Cell], meta: [RowMeta] }
+
+@inline
+pub fn RowMut.len(r: RowMut) -> u64 { r.meta[0].len.to_u64() }
+
+pub fn RowMut.set_wrapped(mut r: RowMut, wrapped: bool) {
+    r.meta[0].flags = r.meta[0].flags & ~WRAPPED | (if wrapped { WRAPPED } else { 0 })
+}
+
+/// Adds shell integration marks; `exit` goes with [`ShellMarks.DONE`].
+pub fn RowMut.add_marks(mut r: RowMut, marks: ShellMarks, exit: Option<u8>) {
+    r.meta[0].flags |= marks.bits
+    if marks.contains(ShellMarks.DONE) {
+        r.meta[0].flags &= ~HAS_EXIT
+        if exit is .Some(status) {
+            r.meta[0].flags |= HAS_EXIT
+            r.meta[0].exit = status
+        }
+    }
+}
+
+/// Copies the shell integration marks, exit status and line size of `meta`.
+pub fn RowMut.copy_attrs(mut r: RowMut, meta: RowMeta) {
+    r.meta[0].flags = r.meta[0].flags & ~MARK_BITS | meta.flags & MARK_BITS
+    r.meta[0].exit = meta.exit
+    r.meta[0].size = meta.size
+}
+
+/// Clears the shell marks and makes the row single width.
+pub fn RowMut.clear_attrs(mut r: RowMut) {
+    r.meta[0].flags &= ~MARK_BITS
+    r.meta[0].size = .Single
+}
+
+pub fn RowMut.set_line_size(mut r: RowMut, size: LineSize) { r.meta[0].size = size }
+
+pub fn RowMut.set_bidi(mut r: RowMut, modes: u8) {
+    r.meta[0].flags = r.meta[0].flags & ~BIDI_BITS | modes.to_u16() << BIDI_SHIFT & BIDI_BITS
+}
+
+/// Fills cells `from..to`; nothing when `from >= to`.
+@inline
+priv fn fill_cells(mut cells: [engine.cell.Cell], from: u64, to: u64, x: engine.cell.Cell) {
+    for i in from..to { cells[i] = x }
+}
+
+/// Cells `..end`, materializing blanks past the initialized length.
+@inline
+pub fn RowMut.cells_mut(mut r: RowMut, end: u64) -> [engine.cell.Cell] {
+    let len = r.meta[0].len.to_u64()
+    if end > len {
+        fill_cells(mut r.cells, len, end, engine.cell.Cell.BLANK)
+        r.meta[0].len = end.to_u16()
+    }
+    r.cells[..end]
+}
+
+/// Cells `start..end` for the caller to overwrite entirely; only the gap
+/// between the initialized length and `start` is blanked.
+@inline
+pub fn RowMut.cells_for_write(mut r: RowMut, start: u64, end: u64) -> [engine.cell.Cell] {
+    let len = r.meta[0].len.to_u64()
+    if start > len { fill_cells(mut r.cells, len, start, engine.cell.Cell.BLANK) }
+    if end > len { r.meta[0].len = end.to_u16() }
+    r.cells[start..end]
+}
+
+/// The cells from `start` to the end of the row, for the caller to overwrite a
+/// prefix of and then report with [`RowMut.wrote`]. Blanks the gap between
+/// the initialized length and `start`.
+@inline
+pub fn RowMut.tail_from(mut r: RowMut, start: u64) -> [engine.cell.Cell] {
+    let len = r.meta[0].len.to_u64()
+    if start > len {
+        fill_cells(mut r.cells, len, start, engine.cell.Cell.BLANK)
+        r.meta[0].len = start.to_u16()
+    }
+    r.cells[start..]
+}
+
+/// Records that the cells before `end` hold written content.
+@inline
+pub fn RowMut.wrote(mut r: RowMut, end: u64) { if end > r.meta[0].len { r.meta[0].len = end.to_u16() } }
+
+/// The cell at `x` with its content cleared, keeping its style.
+@inline
+priv fn RowMut.empty_cell(mut r: RowMut, x: u64) {
+    r.cells[x] = engine.cell.Cell.new(0, r.cells[x].style(), engine.cell.CellFlags.EMPTY)
+}
+
+/// After overwriting the cells before `x`, blanks a wide-character spacer
+/// at `x` whose first half was overwritten.
+@inline
+pub fn RowMut.clear_orphan_spacer(mut r: RowMut, x: u64) {
+    if x < r.len() && r.cells[x].flags().contains(engine.cell.CellFlags.WIDE_SPACER) { r.empty_cell(x) }
+}
+
+/// Blanks the whole row and clears its wrap flag, marks and line size.
+pub fn RowMut.clear(mut r: RowMut, blank: engine.cell.Cell) {
+    r.meta[0].flags = 0
+    r.meta[0].size = .Single
+    if blank == engine.cell.Cell.BLANK {
+        r.meta[0].len = 0
+    } else {
+        let end = r.cells.len()
+        fill_cells(mut r.cells, 0, end, blank)
+        r.meta[0].len = end.to_u16()
+    }
+}
+
+/// Fills `start..end` with `blank`.
+pub fn RowMut.erase(mut r: RowMut, start: u64, end: u64, blank: engine.cell.Cell) {
+    if start >= end { return }
+    r.split_wide(start)
+    r.split_wide(end)
+    if blank == engine.cell.Cell.BLANK && end >= r.len() {
+        r.meta[0].len = std.num.min(r.meta[0].len, start.to_u16())
+    } else {
+        let _ = r.cells_mut(end)
+        fill_cells(mut r.cells, start, end, blank)
+    }
+}
+
+/// Fills the cells of `start..end` that are not protected (DECSEL/DECSED).
+pub fn RowMut.erase_unprotected(mut r: RowMut, start: u64, end: u64, blank: engine.cell.Cell) {
+    for x in start..std.num.min(end, r.len()) {
+        if !r.cells[x].flags().contains(engine.cell.CellFlags.PROTECTED) {
+            r.split_wide(x)
+            r.split_wide(x + 1)
+            r.cells[x] = blank
+        }
+    }
+}
+
+/// Makes column `x` a character boundary: when it holds the second half of a
+/// wide character, both halves are cleared (keeping their style).
+@inline
+pub fn RowMut.split_wide(mut r: RowMut, x: u64) {
+    if x > 0 && x < r.len() && r.cells[x].flags().contains(engine.cell.CellFlags.WIDE_SPACER) {
+        r.empty_cell(x - 1)
+        r.empty_cell(x)
+    }
+}
+
+/// ICH: shifts `x..end` right by `n`, dropping cells pushed past `end`, and fills the gap with `blank`.
+pub fn RowMut.insert_blanks(mut r: RowMut, x: u64, n: u64, end: u64, blank: engine.cell.Cell) {
+    let n = std.num.min(n, end - x)
+    r.split_wide(x)
+    r.split_wide(end - n)
+    let _ = r.cells_mut(end)
+    std.slice.copy_within(mut r.cells, x + n, x, end - n - x)
+    fill_cells(mut r.cells, x, x + n, blank)
+}
+
+/// DCH: removes `n` cells at `x`, shifting `x + n..end` left and filling the tail with `blank`.
+pub fn RowMut.delete_cells(mut r: RowMut, x: u64, n: u64, end: u64, blank: engine.cell.Cell) {
+    let n = std.num.min(n, end - x)
+    r.split_wide(x)
+    r.split_wide(x + n)
+    let _ = r.cells_mut(end)
+    std.slice.copy_within(mut r.cells, x, x + n, end - x - n)
+    fill_cells(mut r.cells, end - n, end, blank)
+}
+
+priv fn ch(c: u32) -> engine.cell.Cell {
+    engine.cell.Cell.new(c, engine.style.StyleId.DEFAULT, engine.cell.CellFlags.EMPTY)
+}
+
+priv fn row_text(cells: [engine.cell.Cell], meta: RowMeta) -> str {
+    let view = RowView.new(cells, cells.len().to_u16(), meta)
+    let s = ""
+    for x in 0..view.cols() { std.text.push_scalar(mut s, view.cell(x).char() ?? '.') }
+    s
+}
+
+test "erase to end truncates without writing" {
+    let cells: Vec<engine.cell.Cell> = Vec.filled(6, ch('x'))
+    let meta: Vec<RowMeta> = [RowMeta { len: 6 }]
+    let row = RowMut { cells: cells.slice_mut(0, 6), meta: meta.slice_mut(0, 1) }
+    row.erase(2, 6, engine.cell.Cell.BLANK)
+    assert row.len() == 2
+    assert cells[3] == ch('x')
+    assert row_text(cells, meta[0]) == "xx...."
+}
+
+test "materializes blanks before writing" {
+    let cells: Vec<engine.cell.Cell> = Vec.filled(6, ch('x'))
+    let meta: Vec<RowMeta> = [RowMeta {}]
+    let row = RowMut { cells: cells.slice_mut(0, 6), meta: meta.slice_mut(0, 1) }
+    let written = row.cells_mut(4)
+    written[3] = ch('a')
+    assert row_text(cells, meta[0]) == "...a.."
+}
+
+test "insert and delete" {
+    let cells: Vec<engine.cell.Cell> = Vec.filled(6, engine.cell.Cell.BLANK)
+    let meta: Vec<RowMeta> = [RowMeta {}]
+    let row = RowMut { cells: cells.slice_mut(0, 6), meta: meta.slice_mut(0, 1) }
+    for i in 0..6u64 {
+        let written = row.cells_mut(i + 1)
+        written[i] = ch('a' + i.to_u32())
+    }
+    row.insert_blanks(1, 2, 5, engine.cell.Cell.BLANK)
+    row.delete_cells(0, 1, 6, engine.cell.Cell.BLANK)
+    assert row_text(cells, meta[0]) == "..bcf."
+}
+
+test "splitting a wide char clears both halves" {
+    let style = engine.style.StyleId { id: 3 }
+    let cells: Vec<engine.cell.Cell> = Vec.filled(4, ch('a'))
+    cells[1] = engine.cell.Cell.new(0x4e2d, style, engine.cell.CellFlags.WIDE)
+    cells[2] = engine.cell.Cell.new(0, style, engine.cell.CellFlags.WIDE_SPACER)
+    let meta: Vec<RowMeta> = [RowMeta { len: 4 }]
+    let row = RowMut { cells: cells.slice_mut(0, 4), meta: meta.slice_mut(0, 1) }
+    row.erase(2, 3, engine.cell.Cell.BLANK)
+    assert cells[1] == engine.cell.Cell.new(0, style, engine.cell.CellFlags.EMPTY)
+    assert row_text(cells, meta[0]) == "a..a"
+}

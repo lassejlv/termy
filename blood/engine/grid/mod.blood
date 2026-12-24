@@ -1,0 +1,385 @@
+/// Screen and scrollback storage.
+///
+/// Every line (scrollback first, oldest at the front, then the screen rows)
+/// lives in a slot of one cell slab; a ring of slot indices orders them.
+/// Scrolling the whole screen moves one slot index, a region scroll rotates
+/// the slot indices of the region, and no cell is copied either way.
+///
+/// Compaction (off the feed path: [`Grid.compact`]) packs the oldest history
+/// into cold rows of a byte or two a character (`cold.blood`), in front of the
+/// slab's lines; reading one decodes it for that read.
+namespace engine.grid
+
+/// History lines nearest the screen stay in the slab: reading, scrolling and
+/// search over recent output never decode. Tests lower `Grid.hot_history`, to pack often.
+pub const HOT_HISTORY: u64 = 512
+
+pub struct Grid {
+    cols: u16,
+    rows: u16,
+    max_history: u64,
+    /// `HOT_HISTORY`, or fewer lines in tests.
+    hot_history: u64,
+    /// The oldest history lines, packed.
+    cold: Ring<Cold>,
+    /// Slot of every other line: hot history first, then `rows` screen rows.
+    lines: Ring<u32>,
+    /// `cols` cells per slot.
+    cells: Vec<engine.cell.Cell>,
+    meta: Vec<RowMeta>,
+    free: Vec<u32>,
+    /// Absolute number of the oldest line (cold or not): how many lines have left the front of
+    /// scrollback, so line numbers stay stable while history is evicted.
+    first_line: u64,
+}
+
+impl std.Default for Grid { fn default() -> Self { Grid.unallocated() } }
+
+/// An absent alternate screen. Empty collections allocate no slab.
+pub fn Grid.unallocated() -> Grid { Grid.empty(0, 0, 0) }
+
+pub fn Grid.prepare_resize(mut g: Grid, cols: u16, limit: u64) {
+    // The reflow writer needs the new cap before it allocates rows.
+    if cols != g.cols { g.max_history = limit }
+}
+
+pub fn Grid.new(cols: u16, rows: u16, max_history: u64) -> Grid {
+    let grid = Grid.empty(cols, rows, max_history)
+    for _ in 0..rows {
+        let slot = grid.alloc_slot()
+        grid.lines.push_back(slot)
+    }
+    grid
+}
+
+/// Public for `resize.blood` and `checkpoint.blood`.
+pub fn Grid.empty(cols: u16, rows: u16, max_history: u64) -> Grid {
+    Grid {
+        cols,
+        rows,
+        max_history,
+        hot_history: HOT_HISTORY,
+        cold: Ring.with_capacity(0),
+        lines: Ring.with_capacity(rows.to_u64()),
+        cells: Vec.with_capacity(cols.to_u64() * rows.to_u64()),
+        meta: Vec.with_capacity(rows.to_u64()),
+        free: [],
+        first_line: 0,
+    }
+}
+
+@inline
+pub fn Grid.cols(g: Grid) -> u16 { g.cols }
+
+@inline
+pub fn Grid.rows(g: Grid) -> u16 { g.rows }
+
+@inline
+pub fn Grid.history_len(g: Grid) -> u64 { g.cold.len() + g.lines.len() - g.rows.to_u64() }
+
+/// Index in `lines` of screen row 0.
+@inline
+pub fn Grid.screen_start(g: Grid) -> u64 { g.lines.len() - g.rows.to_u64() }
+
+pub fn Grid.max_history(g: Grid) -> u64 { g.max_history }
+
+pub fn Grid.total_lines(g: Grid) -> u64 { g.cold.len() + g.lines.len() }
+
+/// Absolute number of the oldest line (see `Grid.first_line`).
+pub fn Grid.first_line(g: Grid) -> u64 { g.first_line }
+
+/// Line `index` counting from the oldest scrollback line. A packed line is decoded into the view;
+/// [`Grid.line_in`] reuses one buffer.
+pub fn Grid.line(g: Grid, index: u64) -> RowView {
+    let cold = g.cold.len()
+    if index >= cold { return g.hot_line(index - cold) }
+    let at = g.cold.at(index)
+    RowView.owned(g.cells.view_of()[0..0], g.cold.slots[at].cells(), g.cols, g.cold.slots[at].meta)
+}
+
+/// Line `index` of the slab's lines.
+@inline
+priv fn Grid.hot_line(g: Grid, index: u64) -> RowView {
+    let slot = g.lines.slots[g.lines.at(index)].to_u64()
+    let cols = g.cols.to_u64()
+    RowView.new(g.cells.view_of()[slot * cols..(slot + 1) * cols], g.cols, g.meta[slot])
+}
+
+/// Line `index` of [`Grid.line`], decoding a cold line into `scratch`: for passes over every line.
+pub fn Grid.line_in(g: Grid, index: u64, mut scratch: Vec<engine.cell.Cell>) -> RowView {
+    if index >= g.cold.len() { return g.line(index) }
+    let at = g.cold.at(index)
+    scratch.clear()
+    g.cold.slots[at].for_each_cell { c => scratch.push(c) }
+    RowView.new(scratch.view_of(), g.cols, g.cold.slots[at].meta)
+}
+
+/// The length, wrap flag and shell marks of line `index`, without its cells.
+pub fn Grid.meta(g: Grid, index: u64) -> RowMeta {
+    let cold = g.cold.len()
+    if index < cold { g.cold.slots[g.cold.at(index)].meta } else { g.meta[g.lines.slots[g.lines.at(index - cold)].to_u64()] }
+}
+
+/// Screen row `y`.
+@inline
+pub fn Grid.row(g: Grid, y: u16) -> RowView { g.hot_line(g.screen_start() + y.to_u64()) }
+
+@inline
+pub fn Grid.row_mut(mut g: Grid, y: u16) -> RowMut {
+    let slot = g.lines.slots[g.lines.at(g.screen_start() + y.to_u64())]
+    g.slot_mut(slot)
+}
+
+@inline
+pub fn Grid.slot_mut(mut g: Grid, slot: u32) -> RowMut {
+    let cols = g.cols.to_u64()
+    let slot = slot.to_u64()
+    RowMut { cells: g.cells.slice_mut(slot * cols, (slot + 1) * cols), meta: g.meta.slice_mut(slot, slot + 1) }
+}
+
+pub fn Grid.alloc_slot(mut g: Grid) -> u32 {
+    if g.free.try_pop() is .Some(slot) {
+        g.meta[slot.to_u64()] = RowMeta {}
+        return slot
+    }
+    let cols = g.cols.to_u64()
+    if g.cells.cap() - g.cells.len() < cols {
+        // Grow geometrically, but never past what the line limit can use.
+        let max = g.rows.to_u64().saturating_add(g.max_history).saturating_mul(cols)
+        let want = std.num.min(std.num.max(g.cells.cap() * 2, 64 * cols), std.num.max(max, g.cells.len() + cols))
+        g.cells.reserve(want - g.cells.len())
+    }
+    push_blanks(mut g.cells, cols)
+    g.meta.push(RowMeta {})
+    (g.meta.len() - 1).to_u32()
+}
+
+const BLANKS: [engine.cell.Cell; 256] = [engine.cell.Cell.BLANK; 256]
+
+/// Appends `n` blank cells in block copies.
+priv fn push_blanks(mut cells: Vec<engine.cell.Cell>, n: u64) {
+    let left = n
+    while left > 0 {
+        let step = std.num.min(left, 256)
+        cells.reserve(step)
+        cells.items.copy_from_slice(cells.len(), BLANKS, 0, step)
+        left -= step
+    }
+}
+
+@inline
+priv fn Grid.reset_slot(mut g: Grid, slot: u32, blank: engine.cell.Cell) {
+    if blank == engine.cell.Cell.BLANK {
+        // A row's cells past its length are blank: only its metadata changes.
+        g.meta[slot.to_u64()] = RowMeta {}
+    } else {
+        let row = g.slot_mut(slot)
+        row.clear(blank)
+    }
+}
+
+/// Scrolls screen rows `top..=bottom` up by `n`, filling the bottom with `blank`
+/// rows. With `to_history` and `top == 0`, the rows leaving the region become
+/// scrollback. Returns the number of lines added to scrollback.
+pub fn Grid.scroll_up(mut g: Grid, top: u16, bottom: u16, n: u16, blank: engine.cell.Cell, to_history: bool) -> u64 {
+    let n = std.num.min(n, bottom - top + 1).to_u64()
+    if to_history && top == 0 && g.max_history > 0 {
+        for _ in 0..n {
+            let slot = if g.history_len() < g.max_history {
+                g.alloc_slot()
+            } else if g.cold.len() == 0 {
+                g.first_line += 1
+                take_line(g.lines.pop_front())
+            } else {
+                g.evict_cold()
+            }
+            g.reset_slot(slot, blank)
+            g.insert_line(g.screen_start() + bottom.to_u64() + 1, slot)
+        }
+        return n
+    }
+    let h = g.screen_start()
+    for _ in 0..n {
+        let slot = g.lines.slots[g.lines.at(h + top.to_u64())]
+        g.reset_slot(slot, blank)
+        g.lines.shift(h + top.to_u64(), h + bottom.to_u64())
+    }
+    0
+}
+
+/// A line that is there: Rust's `expect`.
+@inline
+pub fn take_line(slot: Option<u32>) -> u32 {
+    assert slot is .Some(_)
+    slot ?? 0
+}
+
+/// Drops the oldest line, a packed one, for a new line's slot.
+@cold
+priv fn Grid.evict_cold(mut g: Grid) -> u32 {
+    let _ = g.cold.pop_front()
+    g.first_line += 1
+    g.alloc_slot()
+}
+
+@inline
+priv fn Grid.insert_line(mut g: Grid, at: u64, slot: u32) {
+    g.lines.push_back(slot)
+    let last = g.lines.len() - 1
+    if at != last { g.lines.shift(last, at) }
+}
+
+/// Scrolls screen rows `top..=bottom` down by `n`, filling the top with `blank` rows.
+pub fn Grid.scroll_down(mut g: Grid, top: u16, bottom: u16, n: u16, blank: engine.cell.Cell) {
+    let h = g.screen_start()
+    for _ in 0..std.num.min(n, bottom - top + 1) {
+        let slot = g.lines.slots[g.lines.at(h + bottom.to_u64())]
+        g.reset_slot(slot, blank)
+        g.lines.shift(h + bottom.to_u64(), h + top.to_u64())
+    }
+}
+
+/// Copies `x..end` of screen row `src` onto screen row `dst`.
+pub fn Grid.copy_cells(mut g: Grid, src: u16, dst: u16, x: u64, end: u64) {
+    let h = g.screen_start()
+    let s = g.lines.slots[g.lines.at(h + src.to_u64())]
+    let d = g.lines.slots[g.lines.at(h + dst.to_u64())]
+    let from = g.slot_mut(s)
+    let _ = from.cells_mut(end)
+    let to = g.slot_mut(d)
+    let _ = to.cells_mut(end)
+    let cols = g.cols.to_u64()
+    g.cells.copy_within(d.to_u64() * cols + x, s.to_u64() * cols + x, end - x)
+}
+
+/// Drops all scrollback and releases its memory.
+pub fn Grid.clear_history(mut g: Grid) {
+    if g.history_len() == 0 { return }
+    g.keep_from(g.history_len())
+}
+
+/// Keeps at most `max` lines of scrollback from now on, dropping the oldest beyond it and
+/// releasing their memory. Returns whether lines went.
+pub fn Grid.set_max_history(mut g: Grid, max: u64) -> bool {
+    g.max_history = max
+    let dropped = g.history_len().saturating_sub(max)
+    if dropped == 0 { return false }
+    g.keep_from(dropped)
+    true
+}
+
+/// Moves the lines from `first` on into a grid of just their size.
+priv fn Grid.keep_from(mut g: Grid, first: u64) {
+    let fresh = Grid.empty(g.cols, g.rows, g.max_history)
+    fresh.hot_history = g.hot_history
+    let scratch: Vec<engine.cell.Cell> = []
+    for i in first..g.total_lines() {
+        let row = g.line_in(i, mut scratch)
+        fresh.push_line(row)
+    }
+    fresh.first_line = g.first_line + first
+    g = move fresh
+}
+
+/// Appends a copy of `row` (same width) as the newest line.
+priv fn Grid.push_line(mut g: Grid, row: RowView) {
+    let slot = g.alloc_slot()
+    let dst = g.slot_mut(slot)
+    let cells = row.cells()
+    let to = dst.cells_mut(cells.len())
+    let _ = to.copy_from(cells)
+    dst.set_wrapped(row.wrapped())
+    dst.copy_attrs(row.meta())
+    g.lines.push_back(slot)
+}
+
+/// Every initialized cell of every line, for garbage collection of side tables.
+pub fn Grid.for_each_cell(g: Grid, f: (engine.cell.Cell) -> ()) { g.for_each_cell_in(0, g.total_lines(), f) }
+
+/// Every initialized cell of lines `from..to` (indices, oldest first).
+pub fn Grid.for_each_cell_in(g: Grid, from: u64, to: u64, f: (engine.cell.Cell) -> ()) {
+    let cold = g.cold.len()
+    for i in std.num.min(from, cold)..std.num.min(to, cold) { g.cold.slots[g.cold.at(i)].for_each_cell(f) }
+    let cols = g.cols.to_u64()
+    for i in std.num.max(from, cold) - cold..std.num.max(to, cold) - cold {
+        let slot = g.lines.slots[g.lines.at(i)].to_u64()
+        for c in g.cells.view_of()[slot * cols..slot * cols + g.meta[slot].len.to_u64()] { f(c) }
+    }
+}
+
+/// Changes every initialized cell of lines `from..to` in place.
+pub fn Grid.map_cells_in(mut g: Grid, from: u64, to: u64, f: (mut engine.cell.Cell) -> ()) {
+    let cold = g.cold.len()
+    for i in std.num.min(from, cold)..std.num.min(to, cold) {
+        let at = g.cold.at(i)
+        g.cold.slots[at].map(f)
+    }
+    let cols = g.cols.to_u64()
+    for i in std.num.max(from, cold) - cold..std.num.max(to, cold) - cold {
+        let slot = g.lines.slots[g.lines.at(i)].to_u64()
+        for x in slot * cols..slot * cols + g.meta[slot].len.to_u64() { f(mut g.cells[x]) }
+    }
+}
+
+pub fn Grid.cold_lines(g: Grid) -> u64 { g.cold.len() }
+
+/// Whether [`Grid.compact`] has work: history to pack or slab memory to return.
+pub fn Grid.needs_compaction(g: Grid) -> bool { g.screen_start() > g.hot_history || g.slab_mostly_free() }
+
+priv fn Grid.slab_mostly_free(g: Grid) -> bool { g.free.len() > 256 && g.free.len() * 2 > g.meta.len() }
+
+/// Packs up to `budget` history lines older than the newest `hot_history`, and returns the
+/// slab's memory once most of it is free. Returns whether work remains.
+pub fn Grid.compact(mut g: Grid, budget: u64) -> bool {
+    let cols = g.cols.to_u64()
+    let n = std.num.min(g.screen_start().saturating_sub(g.hot_history), budget)
+    if g.cold.capacity() - g.cold.len() < n {
+        // Grow by an eighth at a time: the row headers are most of a packed history.
+        let room = g.max_history - g.cold.len()
+        g.cold.reserve_exact(std.num.min(std.num.max(n, g.cold.len() / 8), room))
+    }
+    for _ in 0..n {
+        let slot = take_line(g.lines.pop_front())
+        let meta = g.meta[slot.to_u64()]
+        let start = slot.to_u64() * cols
+        g.cold.push_back(Cold.pack(g.cells.view_of()[start..start + meta.len.to_u64()], meta))
+        g.free.push(slot)
+    }
+    if g.slab_mostly_free() { g.repack_slab() }
+    g.needs_compaction()
+}
+
+/// Moves the slab's lines into a dense slab of just their size.
+priv fn Grid.repack_slab(mut g: Grid) {
+    let cols = g.cols.to_u64()
+    let count = g.lines.len()
+    let cells: Vec<engine.cell.Cell> = Vec.with_capacity(count * cols)
+    let meta: Vec<RowMeta> = Vec.with_capacity(count)
+    for i in 0..count {
+        let at = g.lines.at(i)
+        let old = g.lines.slots[at].to_u64()
+        cells.reserve(cols)
+        cells.items.copy_from_slice(cells.len(), g.cells, old * cols, cols)
+        meta.push(g.meta[old])
+        g.lines.slots[at] = i.to_u32()
+    }
+    g.cells = move cells
+    g.meta = move meta
+    g.free = []
+}
+
+/// Brings the newest `n` cold lines back into the slab (a taller screen takes them in).
+pub fn Grid.warm(mut g: Grid, n: u64) {
+    let cols = g.cols.to_u64()
+    for _ in 0..std.num.min(n, g.cold.len()) {
+        let .Some(line) = g.cold.pop_back() else { return }
+        let slot = g.alloc_slot()
+        let x = slot.to_u64() * cols
+        line.for_each_cell { c =>
+            g.cells[x] = c
+            x += 1
+        }
+        g.meta[slot.to_u64()] = line.meta
+        g.lines.push_front(slot)
+    }
+}

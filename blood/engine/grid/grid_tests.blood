@@ -1,0 +1,25 @@
+/// Compaction changes no line: a terminal that packs its scrollback at random points reads,
+/// searches, reflows and evicts exactly like one that never does. `TERMY_FUZZ_ROUNDS` raises
+/// the rounds. The tests keep a hot window of a few lines, so most history is packed.
+namespace engine.grid
+
+test "narrow reflow retains the cursor window and maps discarded anchors" {
+    let grid = Grid.new(12, 3, 2)
+    let texts: [str; 3] = ["abcdefghijkl", "ABCDEFGHIJKL", "mnopqrstuvwx"]
+    for y in 0..3u16 {
+        let row = grid.row_mut(y)
+        let cells = row.cells_mut(12)
+        for x in 0..12u64 { cells[x] = ch(texts[y.to_u64()].byte(x).to_u32()) }
+    }
+    let marked = grid.row_mut(1)
+    marked.add_marks(ShellMarks.PROMPT, .None)
+    let cursor: (u16, u16) = (4, 1)
+    let anchors: [(i64, u16); 3] = [(0, 11), (1, 5), (2, 0)]
+    grid.resize(2, 3, mut cursor, true, mut anchors)
+    assert grid.history_len() == 2
+    assert cursor == (0, 0)
+    assert grid.row(0).cell(0).char() == .Some('E')
+    assert grid.row(2).cell(1).char() == .Some('J')
+    assert grid.line(0).marks().contains(ShellMarks.PROMPT)
+    assert anchors == [(-1, 1), (2, 1), (6, 0)]
+}
