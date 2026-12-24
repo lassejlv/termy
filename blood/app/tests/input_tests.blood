@@ -350,3 +350,17 @@ test "other platforms keep xterm alt and super keys" {
         assert rt.typed() == "\x1b[1;3D\x7f"
     }
 }
+
+test "the cells are measured again for the display's scale" {
+    provide { app.tx.Sys } {
+        let rt = runtime("$$ ")
+        let (w, h) = rt.state.term.size
+        for scale in [1.0f32, 1.5, 2.0] {
+            rt.update { mut s, mut tx => app.app.on(mut s, .Window { info: ui.WindowInfo { w, h, scale, focused: true } }, mut tx) }
+            let m = rt.state.term.pane().metrics
+            assert rt.state.term.scale == scale && m.scale == scale
+            // A cell is whole pixels of that display: 14 points at 1.4 lines is 20, 29 and 39 pixels.
+            assert (m.cell_h * scale - (19.6 * scale).round()).abs() < 0.001
+        }
+    }
+}

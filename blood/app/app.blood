@@ -465,6 +465,7 @@ pub fn poll(mut s: Term, now: f64, mut tx: app.tx.Tx) -> bool needs { app.tx.Sys
 priv fn on_window(mut s: Term, info: ui.WindowInfo, mut tx: app.tx.Tx) needs { app.tx.Sys } {
     tx.scale = info.scale
     s.size = (info.w, info.h)
+    if tx.scale != s.scale { s.remeasure(tx.scale) }
     if info.focused != s.focused { on_focus(mut s, info.focused, mut tx) }
     s.fit()
 }
