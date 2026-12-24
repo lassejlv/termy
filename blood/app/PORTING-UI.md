@@ -54,6 +54,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 - **One row for the system.** Every `Term` method that reaches it says `needs { app.tx.Sys }`; tests and threads `provide { app.tx.Sys }`. View code needs nothing.
 - **A window is a `Term`**, as in Rust, and `app.app.App` holds them all. A handler gets the `Term` its message came from, so no message names a window. `impl Term` in any file is `pub fn Term.x(mut s: Term, ..)` under `namespace app.app`.
 - **`Msg` has one arm per file that takes clicks**, `File { press: app.file.Press }`, handled by that file's own `on`. Add the arm in the push that adds the handler.
+- **Rust's statics** that the whole process shares (the update's phase, the open windows, placements, waiting notifications) are fields of `app.platform.State`, reached with `s.system.with { mut st => .. }`. `System {}` in a test is none at all.
 - **Keep linear values out of `Term`.** A `Shared`, `Mutex` or `Channel` in a field makes `Term` and every test that builds one linear. Box it and hold the `u64`, as `app.handle.Handle` does.
 - **Function pointers can be stored** in a field (`Then` in `dialog/mod`, `Scene` in `scenes`) when the function needs no service. They cannot sit in a `const` table: write a `match` on the name.
 - **`draw` may run several times a frame** and for input probes: it must not change anything. It cannot reach the host either; do that between turns with `r.with_window(id) { mut sh => .. }`.
@@ -71,7 +72,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 
 **Dialogs.** `MessageDialog` becomes plain data. Linux: `dialog/gtk` opens GTK 3 with `dlopen`; keep that as a C file of the app package behind one function. macOS: `ui.alert` (modal) and `sh.alert_sheet`, answered by `Note.Alert`.
 
-**System notifications.** macOS: `ui.desktop.notify`, without action buttons or a sound choice, which Termy uses. Linux: `ui.desktop` is a stub, so a small D-Bus client over `std.sys.Unix` for `org.freedesktop.Notifications`.
+**System notifications.** macOS: `ui.desktop.notify`, without action buttons or a sound choice, which Termy uses. Linux: `platform/notify` over the small D-Bus client in `platform/dbus`, tested against dunst. Both sides are behind `app.platform.notify.post`.
 
 **Dock and taskbar progress.** macOS: `sh.set_taskbar`, the bar and the summed badge on the Dock icon. Linux: the LauncherEntry signal, on the same D-Bus client. The Rust app has no tray icon.
 
