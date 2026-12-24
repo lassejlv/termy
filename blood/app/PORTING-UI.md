@@ -71,7 +71,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU. 
 
 **Tabs and titlebar.** The tab row is ordinary view code. On X11 the window manager draws the frame, as in the Rust app. Where a Wayland compositor draws none (GNOME, Weston), `sh.state().frame` says so and `app/caption.blood` draws Rune's: caption buttons in the band and strips that resize the window (`RUNE_LINUX_FRAME=1` forces it on Wayland, `0` prevents it; Rune honours `1` on X11 too, which the port does not). macOS native tabs: `sh.join_tabs`, `select_tab`, `move_tab` and `tabs_in_titlebar`; the + button is `Note.NewTab`. `tabbed: true` gives a window the chrome of `hooks`: a clear titlebar, the traffic lights in the band, and `sh.start_drag` to move it.
 
-**Menus.** Context menus: `menus/fallback` is already the Linux path and ports as view code; `ui.kit.menu_with` exists if wanted. The macOS menu bar is `ui.set_menu(items)`, by Rune's rules, and a pick is `Note.Menu`. Every chord of a `keys_first` item and of a standard Edit or Window item reaches the app as a key and nowhere else, so the app itself minimizes on Cmd+M and closes on Cmd+W when no binding takes them. Picks and Dock clicks also come while no window is open: `take_note` with host 0 has those.
+**Menus.** Context menus: `menus/fallback` is already the Linux path and ports as view code; on macOS `sh.popup_menu(items, x, y)` opens a native one with its top left at that point, `Note.PopupMenu { picked }` says what was picked (`None` when dismissed), and the window draws nothing new while it is open, where Rune's does; `ui.kit.menu_with` exists if wanted. The macOS menu bar is `ui.set_menu(items)`, by Rune's rules, and a pick is `Note.Menu`. Every chord of a `keys_first` item and of a standard Edit or Window item reaches the app as a key and nowhere else, so the app itself minimizes on Cmd+M and closes on Cmd+W when no binding takes them. Picks and Dock clicks also come while no window is open: `take_note` with host 0 has those.
 
 **Dialogs.** `MessageDialog` becomes plain data. Linux: `dialog/gtk` opens GTK 3 with `dlopen`; keep that as a C file of the app package behind one function. macOS: `ui.alert` (modal) and `sh.alert_sheet`, answered by `Note.Alert`.
 
@@ -80,6 +80,8 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU. 
 **Dock and taskbar progress.** macOS: `sh.set_taskbar`, the bar and the summed badge on the Dock icon. Linux: the LauncherEntry signal, on the same D-Bus client. The Rust app has no tray icon.
 
 **Appearance.** `ui.system_dark()` is the system's light or dark setting, and `Note.Appearance` tells of a change. `sh.set_transparent` lets the desktop through. `sh.set_backdrop(.Blur)` puts Rune's Popover material behind the whole window on macOS, unless the person asks for less transparency (`ui.reduced_transparency()`), and asks the compositor for a blur on Wayland.
+
+**Pixels.** Boxes, clips and borders are drawn on whole device pixels, as Rune's: a size of 2.5 points is 2 or 3 pixels wide at scale 1, and a border never under one pixel. Give Rune's sizes and leave the rounding to the renderer.
 
 **Mouse pointer.** `ui.Style { cursor: .Some(ui.PointerCursor.ResizeEW) }` on a node, as Rune's `.cursor(..)`: the topmost node under the pointer decides, or the nearest container around it that names one, and the window shows the arrow where nothing does. A held press keeps the shape of what it went down on.
 
@@ -629,7 +631,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU. 
 | `Tx` | ok | `app.tx.Tx`, carried out by `app.app.run` |
 | `is_headless` | own | a field of the state, set by `--headless-render` and the tests |
 | `key_equivalent` | own | own `Shortcut` value and its text |
-| `enabled` | own | keep the menu in the state and draw `menus/fallback`; macOS native menus: host (`NSMenu popUpMenuPositioningItem:`) |
+| `enabled` | own | keep the menu in the state and draw `menus/fallback`; on macOS `sh.popup_menu(items, x, y)`, answered by `Note.PopupMenu` |
 | `MenuItem`, `set_menu`, `keys_first`, `standard_menus`, `after`, `menu`, `replaces` | host | the macOS menu bar is fixed in `shell_mac.m`; it needs items from the app and a command event. No menu bar on Linux |
 
 ### `menus/context.rs`
@@ -639,7 +641,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU. 
 | `PointerPress`, `point` | ok | `InputKind.Down { button, clicks }`, all five buttons; a Control click is a right click on macOS |
 | `Tx` | ok | `app.tx.Tx`, carried out by `app.app.run` |
 | `copy` | ok | `Tx.copy_text`; `sh.clipboard_read()` answers at once |
-| `PopupItem`, `PopupMenu`, `PopupEntry`, `is_enabled`, `popup_menu`, `enabled`, `entries`, `item` | own | keep the menu in the state and draw `menus/fallback`; macOS native menus: host (`NSMenu popUpMenuPositioningItem:`) |
+| `PopupItem`, `PopupMenu`, `PopupEntry`, `is_enabled`, `popup_menu`, `enabled`, `entries`, `item` | own | keep the menu in the state and draw `menus/fallback`; on macOS `sh.popup_menu(items, x, y)`, answered by `Note.PopupMenu` |
 | `key_equivalent`, `key_equivalent_shortcut` | own | own `Shortcut` value and its text |
 | `instant` | own | drop it: nothing animates unless a style says so, and unchanged rows do not rebuild |
 
@@ -665,7 +667,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU. 
 | `key` | ok | the node's key argument |
 | `label` | ok | `v.describe(flags, value)` |
 | `size` | ok | `Box.align`/`justify`, `Style.pad` in a `v.stack` for a position, `Sizing` |
-| `PopupEntry`, `PopupItem`, `is_open`, `is_enabled`, `entries` | own | keep the menu in the state and draw `menus/fallback`; macOS native menus: host (`NSMenu popUpMenuPositioningItem:`) |
+| `PopupEntry`, `PopupItem`, `is_open`, `is_enabled`, `entries` | own | keep the menu in the state and draw `menus/fallback`; on macOS `sh.popup_menu(items, x, y)`, answered by `Note.PopupMenu` |
 | `PopupMenuRequest`, `resolve_popup_menu` | own | not needed: the menu is ours, the pick is a message |
 | `menu_keycaps`, `key_equivalent_shortcut` | own | own `Shortcut` value and its text |
 | `instant` | own | drop it: nothing animates unless a style says so, and unchanged rows do not rebuild |
@@ -860,8 +862,8 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU. 
 |---|---|---|
 | `clipboard::memory`, `use_clipboard`, `resolve_popup` | ok | read `Tx` and the state: `tx.copied`, `tx.title` |
 | `frame` | ok | `app.tests.Runtime` |
-| `PopupEntry`, `popup_menu`, `entries` | own | keep the menu in the state and draw `menus/fallback`; macOS native menus: host (`NSMenu popUpMenuPositioningItem:`) |
-| `popup_menu_supported` | own | always false: the menu is ours |
+| `PopupEntry`, `popup_menu`, `entries` | own | keep the menu in the state and draw `menus/fallback`; on macOS `sh.popup_menu(items, x, y)`, answered by `Note.PopupMenu` |
+| `popup_menu_supported` | ok | what `sh.popup_menu` answers: false on Linux, where the menu is ours |
 
 ### `tests/mod.rs`
 

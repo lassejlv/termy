@@ -49,6 +49,8 @@ pub enum Note {
     NotificationClick { id: str, action: str }
     /// The answer to `alert_sheet`: the button's place.
     Alert { button: Option<u64> }
+    /// The answer to `popup_menu`: the item's id, `None` when the menu was dismissed.
+    PopupMenu { picked: Option<str> }
     /// A screen reader sets the text of the field `key`, or selects characters `from..to` of it, the
     /// caret at `to`.
     Access { key: str, text: Option<str>, from: u64, to: u64 }
@@ -397,8 +399,8 @@ priv fn put_string(mut out: Vec<u8>, s: str) {
     out.push(0u8)
 }
 
-/// macOS: the app's items in the menu bar, beside the standard Edit and Window ones.
-pub fn set_menu(items: [ui.MenuItem]) -> bool needs { ui.WindowHost } {
+/// The items of a menu, eight strings each.
+priv fn menu_strings(items: [ui.MenuItem]) -> Vec<u8> {
     let out: Vec<u8> = []
     for m in items {
         let flags: u64 = (if m.enabled { 1u64 } else { 0u64 }) | (if m.separator { 2u64 } else { 0u64 })
@@ -412,7 +414,22 @@ pub fn set_menu(items: [ui.MenuItem]) -> bool needs { ui.WindowHost } {
         put_string(mut out, "${ui.engine.mac_mod_bits(m.mods)}")
         put_string(mut out, "$flags")
     }
-    ui.WindowHost.set_menu(out.view_of()) == 1u64
+    out
+}
+
+/// macOS: the app's items in the menu bar, beside the standard Edit and Window ones.
+pub fn set_menu(items: [ui.MenuItem]) -> bool needs { ui.WindowHost } {
+    let strings = menu_strings(items)
+    ui.WindowHost.set_menu(strings.view_of()) == 1u64
+}
+
+/// macOS: opens a native menu with its top left at `x`, `y` in the window once the handlers are done;
+/// `Note.PopupMenu` answers it. Items use `id`, `title`, `key`, `mods`, `enabled` and `separator`.
+/// The window draws nothing new while the menu is open. False where there are no native menus: the
+/// app draws its own.
+pub fn Window.popup_menu(sh: ui.Window, items: [ui.MenuItem], x: f32, y: f32) -> bool needs { ui.WindowHost } {
+    let strings = menu_strings(items)
+    ok(sh) && ui.WindowHost.popup_menu(sh.core.host_handle(), x, y, strings.view_of()) == 1u64
 }
 
 /// macOS: what an alert says. `kind` is 0 information, 1 warning, 2 error; a button's label comes
@@ -495,6 +512,7 @@ priv fn note_of(b: [u8]) -> Option<ui.Note> {
         9u32 => .Some(.OpenFiles { paths: move all }),
         10u32 => .Some(.NotificationClick { id: move first, action: move second }),
         12u32 => .Some(.Access { key: move first, text: if all.len() < 2u64 { .None } else { .Some(move second) }, from: count(x), to: count(y) }),
+        13u32 => .Some(.PopupMenu { picked: if all.is_empty() { .None } else { .Some(move first) } }),
         11u32 => .Some(.Alert { button: if x < 0i32 { .None } else { .Some(x.to_u64()) } }),
         _ => .None,
     }
@@ -513,4 +531,8 @@ test "a note reads back" {
     assert note_of(bytes.view_of()) == .Some(.Drop { paths: ["/a b", "/c"], x: 18.0, y: 0.5 })
     let alert: Vec<u8> = [11, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]
     assert note_of(alert.view_of()) == .Some(.Alert { button: .None })
+    let picked: Vec<u8> = [13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert note_of(picked.view_of()) == .Some(.PopupMenu { picked: .None })
+    picked.push_bytes(b"copy\0")
+    assert note_of(picked.view_of()) == .Some(.PopupMenu { picked: .Some("copy") })
 }

@@ -195,6 +195,7 @@ uint64_t blood_ui_set_option_as_alt(uint64_t host, uint64_t mode) { (void)host; 
 uint64_t blood_ui_window_tab(uint64_t host, uint64_t op, int64_t arg) { (void)host; (void)op; (void)arg; return 0u; }
 uint64_t blood_ui_tabs_in_titlebar(uint64_t host, uint64_t rgba) { (void)host; (void)rgba; return 0u; }
 uint64_t blood_ui_set_menu(const uint8_t *items, uint64_t len) { (void)items; (void)len; return 0u; }
+uint64_t blood_ui_popup_menu(uint64_t host, float x, float y, const uint8_t *items, uint64_t len) { (void)host; (void)x; (void)y; (void)items; (void)len; return 0u; }
 uint64_t blood_ui_alert(uint64_t host, const uint8_t *strings, uint64_t len) { (void)host; (void)strings; (void)len; return 0u; }
 
 // Sleeps until a window has something to say, or 'wait_ms' passed: one wait for all of them, so

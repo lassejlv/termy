@@ -215,6 +215,7 @@ extern uint64_t blood_ui_window_tab(uint64_t host, uint64_t op, int64_t arg);
 extern uint64_t blood_ui_tabs_in_titlebar(uint64_t host, uint64_t rgba);
 extern uint64_t blood_ui_set_menu(const uint8_t *items_ptr, uint64_t items_len);
 extern uint64_t blood_ui_alert(uint64_t host, const uint8_t *strings_ptr, uint64_t strings_len);
+extern uint64_t blood_ui_popup_menu(uint64_t host, float x, float y, const uint8_t *items_ptr, uint64_t items_len);
 
 #ifdef __cplusplus
 }

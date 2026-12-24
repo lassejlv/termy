@@ -241,6 +241,7 @@
 #define UI_NOTE_CLICK      10u  // a notification: its id, the action's id (empty for the body)
 #define UI_NOTE_ACCESS     12u  // a screen reader edits a field: its id, then the text to set, or none to select a..b
 #define UI_NOTE_ALERT      11u  // a: the button's place, -1 when dismissed
+#define UI_NOTE_POPUP      13u  // the picked item's id, no string when dismissed
 
 // Prototype contracts for ui_host_abi_gen.h (59 WindowHost functions + Blood-side callback
 // blood_ui_live_relayout_cb of type UiLiveEventFn; capability-gated fns return 0 cleanly when

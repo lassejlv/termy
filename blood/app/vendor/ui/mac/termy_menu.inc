@@ -4,6 +4,8 @@
 //
 // A chord belongs to the window first. The poll loop asks menu_bar_perform_key, which leaves every
 // chord of an item marked keys_first, and of a standard item, to the app as a key.
+//
+// Then the menus that open at a point of a window (blood_ui_popup_menu), as Rune's popup_menu/macos.rs.
 
 enum { MENU_ITEM_FIELDS = 8 };
 enum { MENU_ENABLED = 1, MENU_SEPARATOR = 2, MENU_ABOUT = 4, MENU_KEYS_FIRST = 8 };
@@ -294,6 +296,82 @@ uint64_t blood_ui_set_menu(const uint8_t *items, uint64_t len) {
         g_menu_items = strings;
         // Before the first window there is no bar yet; ensure_app_initialized makes it with these.
         if (g_menu_bar) place_app_items();
+    }
+    return 1u;
+}
+
+// --- Pop-up menus ------------------------------------------------------------------------------
+
+// Takes the pick of a pop-up menu: an item's tag is its place in the ids.
+@interface UiPopupTarget : NSObject {
+@public
+    NSMutableArray<NSString *> *_ids;
+    NSString *_picked;
+}
+- (void)termyPopupPick:(NSMenuItem *)sender;
+@end
+
+@implementation UiPopupTarget
+- (void)termyPopupPick:(NSMenuItem *)sender {
+    if (sender.tag >= 0 && (NSUInteger)sender.tag < _ids.count) _picked = _ids[(NSUInteger)sender.tag];
+}
+@end
+
+static NSMenu *make_popup(NSArray<NSString *> *strings, UiPopupTarget *target) {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
+    menu.autoenablesItems = NO;
+    menu.userInterfaceLayoutDirection = NSUserInterfaceLayoutDirectionLeftToRight;
+    for (NSUInteger i = 0u; i + MENU_ITEM_FIELDS <= strings.count; i += MENU_ITEM_FIELDS) {
+        NSInteger flags = strings[i + 7u].integerValue;
+        if (flags & MENU_SEPARATOR) {
+            [menu addItem:[NSMenuItem separatorItem]];
+            continue;
+        }
+        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:strings[i + 1u] action:@selector(termyPopupPick:) keyEquivalent:strings[i + 5u]];
+        item.keyEquivalentModifierMask = menu_mask(strings[i + 6u].integerValue);
+        item.target = target;
+        item.tag = (NSInteger)target->_ids.count;
+        item.enabled = (flags & MENU_ENABLED) != 0;
+        [target->_ids addObject:strings[i]];
+        [menu addItem:item];
+    }
+    return menu;
+}
+
+// A menu holds the main thread until it closes, so it opens from the run loop, inside the next poll,
+// where no window is borrowed and no handler of the app runs.
+uint64_t blood_ui_popup_menu(uint64_t host, float x, float y, const uint8_t *items, uint64_t len) {
+    if (!items || len == 0u || !isfinite(x) || !isfinite(y) || ![NSThread isMainThread]) return 0u;
+    @autoreleasepool {
+        NSArray<NSString *> *strings = mac_strings(items, len);
+        if (strings.count == 0u || strings.count % MENU_ITEM_FIELDS != 0u) return 0u;
+        NSView *view = nil;
+        NSPoint at = NSZeroPoint;
+        {
+            BORROW_SHELL(s, host);
+            if (!s || s->headless || !s->metal_view) return 0u;
+            CGFloat scale = s->ui_scale > 0.0f ? (CGFloat)s->ui_scale : 1.0;
+            // The view is flipped, so a point of the window is one of the view.
+            at = NSMakePoint((CGFloat)x * scale, (CGFloat)y * scale);
+            view = s->metal_view;
+        }
+        UiPopupTarget *target = [[UiPopupTarget alloc] init];
+        target->_ids = [NSMutableArray array];
+        NSMenu *menu = make_popup(strings, target);
+        CFRunLoopRef loop = CFRunLoopGetMain();
+        CFRunLoopPerformBlock(loop, kCFRunLoopDefaultMode, ^{
+            @autoreleasepool {
+                // One whose window closed or hid by now is dismissed.
+                if (view.window.isVisible) (void)[menu popUpMenuPositioningItem:nil atLocation:at inView:view];
+                // AppKit may keep the items a while longer than their target.
+                for (NSMenuItem *item in menu.itemArray) {
+                    item.target = nil;
+                    item.action = NULL;
+                }
+                mac_note_to(host, UI_NOTE_POPUP, 0, 0, target->_picked ? @[ target->_picked ] : nil);
+            }
+        });
+        CFRunLoopWakeUp(loop);
     }
     return 1u;
 }

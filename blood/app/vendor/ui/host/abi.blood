@@ -606,6 +606,9 @@ pub extern service WindowHost {
     /// button's place plus one). The strings: kind, default button, title, message, detail, then
     /// each button's label.
     fn alert(host: u64, strings: [u8]) -> u64 = "blood_ui_alert"
+    /// macOS: a menu of the `set_menu` strings with its top left at a point of the window. It opens
+    /// after this returns, and a note says what was picked.
+    fn popup_menu(host: u64, x: f32, y: f32, items: [u8]) -> u64 = "blood_ui_popup_menu"
 }
 
 /// Raw native-pointer binding for `Window.bind_external`. Kept separate from `WindowHost`
