@@ -261,6 +261,20 @@ pub fn Term.open_files(mut s: Term, files: [str], mut tx: app.tx.Tx) needs { app
     }
 }
 
+/// What the window host tells of links, files, the Dock and notifications: the hooks every window
+/// has. False when `note` is about something else.
+pub fn Term.platform_note(mut s: Term, note: ui.Note, mut tx: app.tx.Tx) -> bool needs { app.tx.Sys } {
+    match note {
+        .OpenUrls { urls } => for url in urls { s.open_link(url, mut tx) },
+        .OpenFiles { paths } => s.open_files(paths, mut tx),
+        // The Dock icon with no window open: the newest detached session comes back.
+        .Reopen { visible } => if !visible { reopen(.None, mut tx) },
+        .NotificationClick { id, action } => app.platform.notify.clicked_by_id(s.system, id, action),
+        _ => return false,
+    }
+    true
+}
+
 priv fn Term.open_with_input(mut s: Term, window: bool, dir: Option<str>, input: Option<str>, mut tx: app.tx.Tx) needs { app.tx.Sys } {
     if window || s.closed { open_new(dir, [], input, mut tx); return }
     s.new_tab_in(dir, [], input, mut tx)
@@ -441,5 +455,18 @@ test "later launches and opened files get windows" {
         s.open_files([folder.clone(), "$folder/run me"], mut tx)
         assert tx.open[2].cwd == .Some(folder.clone()) && tx.open[2].input is .None
         assert tx.open[3].cwd == .Some(folder.clone()) && tx.open[3].input == .Some("'$folder/run me'")
+    }
+}
+
+test "the host hands over links files and the dock" {
+    provide { app.tx.Sys } {
+        let s = window()
+        let tx = app.tx.Tx {}
+        assert s.platform_note(.OpenUrls { urls: ["termy://window?dir=/a", "termy://window?dir=/b"] }, mut tx)
+        assert tx.open.len() == 2 && tx.open[1].cwd == .Some("/b")
+        assert s.platform_note(.OpenFiles { paths: ["/"] }, mut tx) && tx.open[2].cwd == .Some("/")
+        assert s.platform_note(.Reopen { visible: true }, mut tx) && tx.open.len() == 3
+        assert s.platform_note(.Reopen { visible: false }, mut tx) && tx.open.len() == 4 && !tx.open[3].new_window
+        assert !s.platform_note(.Appearance { dark: true }, mut tx)
     }
 }
