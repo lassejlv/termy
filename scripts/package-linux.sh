@@ -5,12 +5,16 @@
 #   termy_VERSION_DEBARCH.deb         /usr/bin/termy and /usr/share, built with dpkg-deb
 #   Termy-VERSION-ARCH.AppImage       when appimagetool is available (--appimagetool or PATH)
 #
-#   scripts/package-linux.sh [--profile dist] [--no-build] [--out DIR] [--appimagetool PATH]
-#                            [--appimage-runtime PATH] [--no-appimage] [--no-deb]
+#   scripts/package-linux.sh [--blood] [--profile dist] [--no-build] [--out DIR]
+#                            [--appimagetool PATH] [--appimage-runtime PATH] [--no-appimage] [--no-deb]
 #
 # The binary comes from `cargo build --profile PROFILE -p termy` (default `dist`: fat LTO, one
 # codegen unit, stripped). Everything lands in target/package unless --out says otherwise.
 # Needs: cargo, tic (ncurses-bin), tar, gzip; dpkg-deb for the .deb.
+#
+# --blood packages the Blood app (blood/app) instead, under the same names and layout plus
+# lib/termy/, the libraries a machine may lack; into blood/.out/package. Needs blood/tools/setup.sh
+# and patchelf in place of cargo, and dpkg-dev for the .deb.
 set -euo pipefail
 
 die() { echo "package-linux: $*" >&2; exit 1; }
@@ -18,8 +22,9 @@ log() { echo "==> $*" >&2; }
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 profile=dist
+blood=0
 build=1
-out="$root/target/package"
+out=""
 appimagetool="${APPIMAGETOOL:-}"
 appimage_runtime="${APPIMAGE_RUNTIME:-}"
 want_appimage=1
@@ -27,21 +32,35 @@ want_deb=1
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --profile) [[ $# -ge 2 ]] || die "--profile needs a value"; profile="$2"; shift 2 ;;
+    --blood) blood=1; shift ;;
     --no-build) build=0; shift ;;
     --out) [[ $# -ge 2 ]] || die "--out needs a value"; out="$2"; shift 2 ;;
     --appimagetool) [[ $# -ge 2 ]] || die "--appimagetool needs a value"; appimagetool="$2"; shift 2 ;;
     --appimage-runtime) [[ $# -ge 2 ]] || die "--appimage-runtime needs a value"; appimage_runtime="$2"; shift 2 ;;
     --no-appimage) want_appimage=0; shift ;;
     --no-deb) want_deb=0; shift ;;
-    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
 done
 
-for cmd in cargo tic tar gzip; do command -v "$cmd" >/dev/null || die "$cmd is required"; done
+if [[ "$blood" -eq 1 ]]; then
+  export PATH="$HOME/.blood/bin:$PATH"
+  tools="blood patchelf strip ldd"
+  out="${out:-$root/blood/.out/package}"
+else
+  tools=cargo
+  out="${out:-$root/target/package}"
+fi
+for cmd in $tools tic tar gzip; do command -v "$cmd" >/dev/null || die "$cmd is required"; done
 
-version="$(cargo pkgid --manifest-path "$root/Cargo.toml" -p termy)"
-version="${version##*@}"
+if [[ "$blood" -eq 1 ]]; then
+  version="$(sed -n 's/^ *version: "\(.*\)"$/\1/p' "$root/blood/app/package.blood")"
+  [[ -n "$version" ]] || die "no version in blood/app/package.blood"
+else
+  version="$(cargo pkgid --manifest-path "$root/Cargo.toml" -p termy)"
+  version="${version##*@}"
+fi
 arch="$(uname -m)"
 case "$arch" in
   x86_64) deb_arch=amd64 ;;
@@ -49,21 +68,42 @@ case "$arch" in
   *) die "unsupported architecture $arch" ;;
 esac
 
-if [[ "$build" -eq 1 ]]; then
-  log "Building termy $version ($profile)"
-  cargo build --manifest-path "$root/Cargo.toml" --profile "$profile" -p termy --locked
+if [[ "$blood" -eq 1 ]]; then
+  bin="$root/blood/.out/dist/termy"
+  if [[ "$build" -eq 1 ]]; then
+    log "Building termy $version (Blood)"
+    mkdir -p "$(dirname "$bin")"
+    # Blood builds for AVX2 unless told otherwise; the packages run wherever the Rust ones do.
+    (cd "$root/blood" && blood pkg fetch >&2 &&
+      BLOOD_CC="${BLOOD_CC:-clang-19}" BLOOD_CPU=generic blood build app.main -o "$bin" >&2)
+  fi
+else
+  if [[ "$build" -eq 1 ]]; then
+    log "Building termy $version ($profile)"
+    cargo build --manifest-path "$root/Cargo.toml" --profile "$profile" -p termy --locked
+  fi
+  bin="${CARGO_TARGET_DIR:-$root/target}/$profile/termy"
 fi
-target_dir="${CARGO_TARGET_DIR:-$root/target}"
-bin="$target_dir/$profile/termy"
 [[ -x "$bin" ]] || die "no binary at $bin"
 
-# The binary links only libc, libm and libgcc_s; it opens the display, GPU and font libraries
-# with dlopen. A new DT_NEEDED entry means the .deb Depends below must learn about it.
+# Libraries the packages carry in lib/termy. The .deb carries only the GPU library, which Debian
+# doesn't package; its Depends name the X11 ones, which few desktops outside Debian install.
+gpu_lib=libwgpu_native.so
+x11_libs="libxcb-imdkit.so.1 libxcb-cursor.so.0 libxcb-util.so.1 libxcb-image.so.0 libxcb-render-util.so.0"
+
+# The Rust binary links only libc, libm and libgcc_s; it opens the display, GPU and font libraries
+# with dlopen. A new DT_NEEDED entry means the .deb Depends below must learn about it. The Blood
+# binary links them, and a new one means deciding whether every desktop has it or lib/termy must.
+desktop_libs=""
+if [[ "$blood" -eq 1 ]]; then
+  desktop_libs="$gpu_lib $x11_libs libxcb.so.1 libxcb-randr.so.0 libwayland-client.so.0 libwayland-cursor.so.0
+    libxkbcommon.so.0 libharfbuzz.so.0 libfontconfig.so.1 libfreetype.so.6 libdbus-1.so.3"
+fi
 needed="$(LC_ALL=C objdump -p "$bin" | awk '/NEEDED/ {print $2}' | sort | tr '\n' ' ')"
 for lib in $needed; do
   case "$lib" in
     libc.so.6|libm.so.6|libgcc_s.so.1|ld-linux-*.so.*) ;;
-    *) die "unexpected shared library dependency $lib: update the .deb Depends" ;;
+    *) grep -qw -- "$lib" <<<"$desktop_libs" || die "unexpected shared library dependency $lib: update the .deb Depends" ;;
   esac
 done
 # The newest glibc symbol version it needs, ignoring weak symbols (std probes pidfd_spawnp).
@@ -73,6 +113,17 @@ glibc="$(LC_ALL=C objdump -T "$bin" | awk '$2 != "w" && /GLIBC_[0-9]/ {match($0,
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$out"
+
+# Copies a library the binary links into lib/termy, found the way the loader finds it here.
+bundle() {
+  local lib="$1" dir="$2" path
+  path="$(ldd "$bin" | awk -v lib="$lib" '$1 == lib && $3 ~ /^\// {print $3}')"
+  [[ -n "$path" ]] || die "$lib isn't installed here"
+  install -Dm644 "$path" "$dir/$lib"
+  strip --strip-unneeded "$dir/$lib"
+  # shellcheck disable=SC2016 # the loader expands $ORIGIN
+  patchelf --set-rpath '$ORIGIN' "$dir/$lib"
+}
 
 # One staged tree (prefix layout) that every package is cut from. The desktop entry is named
 # after the app id the window reports (rune::set_app_id in crates/app/src/main.rs).
@@ -97,6 +148,23 @@ install_tree() {
     "$prefix/share/doc/termy/SymbolsNerdFontMono-LICENSE.txt"
   install -Dm644 "$root/crates/engine/src/config/themes/collection-LICENSE" \
     "$prefix/share/doc/termy/themes-LICENSE"
+  [[ "$blood" -eq 1 ]] || return 0
+  # shellcheck disable=SC2016 # the loader expands $ORIGIN
+  patchelf --set-rpath '$ORIGIN/../lib/termy' "$prefix/bin/termy"
+  bundle "$gpu_lib" "$prefix/lib/termy"
+  install -Dm644 "$root/packaging/linux/wgpu-native-LICENSE" "$prefix/share/doc/termy/wgpu-native-LICENSE"
+  install -Dm644 "$root/blood/app/vendor/LICENSE" "$prefix/share/doc/termy/blood-LICENSE"
+  local lib package
+  for lib in $x11_libs; do
+    bundle "$lib" "$prefix/lib/termy"
+    # The package's name is the library's: libxcb-util.so.1 is in libxcb-util1.
+    package="${lib/.so./}"
+    if [[ -f "/usr/share/doc/$package/copyright" ]]; then
+      install -Dm644 "/usr/share/doc/$package/copyright" "$prefix/share/doc/termy/$package-LICENSE"
+    else
+      die "no license for $lib in /usr/share/doc/$package"
+    fi
+  done
 }
 install_tree "$stage"
 
@@ -115,6 +183,9 @@ if [[ "$want_deb" -eq 1 ]]; then
   deb_root="$work/deb"
   mkdir -p "$deb_root/usr"
   cp -a "$stage/." "$deb_root/usr/"
+  if [[ "$blood" -eq 1 ]]; then
+    for lib in $x11_libs; do rm "$deb_root/usr/lib/termy/$lib" "$deb_root/usr/share/doc/termy/${lib/.so./}-LICENSE"; done
+  fi
   # Debian keeps licenses in copyright, not next to the docs.
   rm "$deb_root/usr/share/doc/termy/LICENSE"
   {
@@ -137,14 +208,28 @@ if [[ "$want_deb" -eq 1 ]]; then
   # Depends: what the binary links (glibc, libgcc) plus what it always dlopens (fontconfig,
   # xkbcommon, a Vulkan loader or EGL). Recommends: the X11 libraries (Wayland needs only
   # libwayland-client), Wayland's EGL glue, and a Vulkan driver for machines without one.
+  depends="libc6 (>= $glibc), libgcc-s1, libfontconfig1, libxkbcommon0, libvulkan1 | libegl1, libwayland-client0 | libx11-xcb1"
+  recommends="libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libwayland-egl1, mesa-vulkan-drivers"
+  if [[ "$blood" -eq 1 ]]; then
+    # What the binary and the GPU library link, with the versions they need, from the packages
+    # installed here. The Vulkan loader is opened with dlopen.
+    command -v dpkg-shlibdeps >/dev/null || die "dpkg-shlibdeps (dpkg-dev) is required for the .deb"
+    mkdir -p "$work/shlibs/debian"
+    printf 'Source: termy\n\nPackage: termy\nArchitecture: any\n' > "$work/shlibs/debian/control"
+    depends="$(cd "$work/shlibs" && dpkg-shlibdeps -O --ignore-missing-info -l"$deb_root/usr/lib/termy" \
+      "$deb_root/usr/bin/termy" "$deb_root/usr/lib/termy/$gpu_lib" 2>"$work/shlibs.log" | sed -n 's/^shlibs:Depends=//p')"
+    [[ -n "$depends" ]] || { cat "$work/shlibs.log" >&2; die "dpkg-shlibdeps found no dependencies"; }
+    depends="$depends, libvulkan1"
+    recommends="mesa-vulkan-drivers"
+  fi
   cat > "$deb_root/DEBIAN/control" <<EOF
 Package: termy
 Version: $deb_version
 Architecture: $deb_arch
 Maintainer: Lasse Vestergaard <77295879+lassejlv@users.noreply.github.com>
 Installed-Size: $installed_kb
-Depends: libc6 (>= $glibc), libgcc-s1, libfontconfig1, libxkbcommon0, libvulkan1 | libegl1, libwayland-client0 | libx11-xcb1
-Recommends: libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libwayland-egl1, mesa-vulkan-drivers
+Depends: $depends
+Recommends: $recommends
 Section: x11
 Priority: optional
 Homepage: https://github.com/lassejlv/termy

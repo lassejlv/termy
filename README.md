@@ -30,6 +30,17 @@ several, each later launch reattaches the next one, and `termy ctl ls` lists the
 end when the server stops or your computer restarts. To reopen the last layout and local
 folders with fresh shells, [enable workspace recovery](docs/CONTROL.md#recover-the-last-workspace).
 
+### The Blood build
+
+This branch also holds Termy ported to [Blood](https://blood-lang.org), in `blood/`. On Ubuntu 24.04:
+
+```sh
+blood/tools/setup.sh     # Blood 0.0.19, clang 19 and the libraries the app links
+just blood-run           # builds blood/.out/termy and opens it
+```
+
+`just` lists the other `blood-` commands. On a Mac, follow [The Blood app on a Mac](docs/MACOS-BLOOD.md).
+
 For session, tab, and pane commands, run `cargo run -p termy -- ctl --help`
 or read the [CLI guide](docs/CONTROL.md).
 

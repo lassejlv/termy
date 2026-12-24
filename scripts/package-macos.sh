@@ -12,6 +12,10 @@
 # target/<triple>/P/termy), --out DIR (default target/package). The identity can also come from
 # TERMY_SIGN_IDENTITY. CARGO picks the cargo binary (default: cargo on PATH).
 #
+# --blood packages the Blood app (blood/app) instead, into blood/.out/package: the same bundle,
+# signature and files, for arm64 only (Blood has no Intel Mac target) and macOS 15 or newer. Needs
+# blood/tools/setup.sh in place of cargo and the Rust targets; docs/MACOS-BLOOD.md has the steps.
+#
 # Notarization credentials, one of:
 #   TERMY_NOTARY_PROFILE                                    a `notarytool store-credentials` profile
 #   TERMY_NOTARY_KEY, TERMY_NOTARY_KEY_ID, TERMY_NOTARY_ISSUER   an App Store Connect API key (.p8)
@@ -29,15 +33,17 @@ log() { echo "==> $*" >&2; }
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 profile=dist
+blood=0
 build=1
 sign=1
 notarize=1
-out="$root/target/package"
-arch=universal
+out=""
+arch=""
 cargo="${CARGO:-cargo}"
 identity="${TERMY_SIGN_IDENTITY:-}"
 while [ $# -gt 0 ]; do
   case "$1" in
+    --blood) blood=1; shift ;;
     --no-sign) sign=0; notarize=0; shift ;;
     --no-notarize) notarize=0; shift ;;
     --arch) [ $# -ge 2 ] || die "--arch needs a value"; arch="$2"; shift 2 ;;
@@ -45,11 +51,21 @@ while [ $# -gt 0 ]; do
     --profile) [ $# -ge 2 ] || die "--profile needs a value"; profile="$2"; shift 2 ;;
     --no-build) build=0; shift ;;
     --out) [ $# -ge 2 ] || die "--out needs a value"; out="$2"; shift 2 ;;
-    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
 done
 
+if [ "$blood" -eq 1 ]; then
+  arch="${arch:-arm64}"
+  out="${out:-$root/blood/.out/package}"
+  [ "$arch" = arm64 ] || die "the Blood app builds for arm64 only, not: $arch"
+  min_macos=15.0
+else
+  arch="${arch:-universal}"
+  out="${out:-$root/target/package}"
+  min_macos=13.0
+fi
 case "$arch" in
   universal) targets="aarch64-apple-darwin x86_64-apple-darwin"; lipo_archs="arm64 x86_64" ;;
   arm64) targets=aarch64-apple-darwin; lipo_archs=arm64 ;;
@@ -58,7 +74,12 @@ case "$arch" in
 esac
 
 [ "$(uname -s)" = Darwin ] || die "this script runs on macOS"
-command -v "$cargo" >/dev/null || die "$cargo is required"
+if [ "$blood" -eq 1 ]; then
+  export PATH="$HOME/.blood/bin:$PATH"
+  command -v blood >/dev/null || die "blood is required: run blood/tools/setup.sh"
+else
+  command -v "$cargo" >/dev/null || die "$cargo is required"
+fi
 for cmd in lipo codesign hdiutil ditto shasum tic plutil; do
   command -v "$cmd" >/dev/null || die "$cmd is required"
 done
@@ -79,12 +100,29 @@ if [ "$notarize" -eq 1 ]; then
   fi
 fi
 
-version="$("$cargo" pkgid --manifest-path "$root/Cargo.toml" -p termy)"
-version="${version##*@}"
+if [ "$blood" -eq 1 ]; then
+  version="$(sed -n 's/^ *version: "\(.*\)"$/\1/p' "$root/blood/app/package.blood")"
+  [ -n "$version" ] || die "no version in blood/app/package.blood"
+else
+  version="$("$cargo" pkgid --manifest-path "$root/Cargo.toml" -p termy)"
+  version="${version##*@}"
+fi
 target_dir="${CARGO_TARGET_DIR:-$root/target}"
-export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-$min_macos}"
 
-if [ "$build" -eq 1 ]; then
+if [ "$blood" -eq 1 ]; then
+  # A stale shader library draws the same, but every launch then compiles the shaders.
+  if ! sh "$root/blood/app/vendor/ui/mac/build-metallib.sh" --check 2>/dev/null; then
+    fix="run sh blood/app/vendor/ui/mac/build-metallib.sh (needs Xcode) and commit what it writes"
+    [ "$sign" -eq 0 ] || die "shaders.metallib is older than the shaders: $fix"
+    log "shaders.metallib is older than the shaders, so each launch compiles them: $fix"
+  fi
+  if [ "$build" -eq 1 ]; then
+    log "Building termy $version (Blood)"
+    mkdir -p "$root/blood/.out/dist"
+    (cd "$root/blood" && blood pkg fetch >&2 && blood build app.main -o .out/dist/termy >&2)
+  fi
+elif [ "$build" -eq 1 ]; then
   installed="$(rustup target list --installed 2>/dev/null || true)"
   for t in $targets; do
     echo "$installed" | grep -x "$t" >/dev/null || die "missing Rust target $t: rustup target add $t"
@@ -106,6 +144,7 @@ log "Assembling Termy.app"
 slices=""
 for t in $targets; do
   slice="$target_dir/$t/$profile/termy"
+  [ "$blood" -eq 0 ] || slice="$root/blood/.out/dist/termy"
   [ -x "$slice" ] || die "no binary at $slice"
   slices="$slices $slice"
 done
@@ -118,7 +157,16 @@ fi
 for a in $lipo_archs; do
   lipo "$contents/MacOS/termy" -verify_arch "$a" || die "the binary lacks its $a slice"
 done
-sed -e "s/@VERSION@/$version/g" -e "s/@BUILD@/$version/g" \
+if [ "$blood" -eq 1 ]; then
+  # Everything the binary loads must be part of macOS: the bundle carries no libraries.
+  foreign="$(otool -L "$contents/MacOS/termy" | awk 'NR > 1 && $1 !~ /^\/(usr\/lib|System)\// {print $1}')"
+  [ -z "$foreign" ] || die "the binary loads a library macOS doesn't have: $foreign"
+  # A binary built for a newer macOS than the bundle names wouldn't start where Finder says it does.
+  minos="$(otool -l "$contents/MacOS/termy" | awk '$1 == "minos" {print $2; exit}')"
+  [ "$(printf '%s\n' "$minos" "$min_macos" | sort -t. -k1,1n -k2,2n | tail -n1)" = "$min_macos" ] \
+    || die "the binary needs macOS $minos, newer than the bundle's $min_macos"
+fi
+sed -e "s/@VERSION@/$version/g" -e "s/@BUILD@/$version/g" -e "s/@MIN_MACOS@/$min_macos/g" \
   "$root/packaging/macos/Info.plist" > "$contents/Info.plist"
 plutil -lint "$contents/Info.plist" >/dev/null || die "invalid Info.plist"
 printf 'APPL????' > "$contents/PkgInfo"

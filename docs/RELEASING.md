@@ -172,6 +172,28 @@ environment (deployments from the `main` branch and `v*` and `next-v*` tags): `A
 `APPLE_CERTIFICATE_PASSWORD`, `APPLE_NOTARY_KEY_P8_BASE64`, `APPLE_NOTARY_KEY_ID`,
 `APPLE_NOTARY_ISSUER_ID`, and the `APPLE_TEAM_ID` variable.
 
+## The Blood build
+
+`--blood` makes the package scripts build the app in `blood/` instead. File names, desktop entry, icons, terminfo and install paths are the Rust build's; the output goes to `blood/.out/package`. The version is the one in `blood/app/package.blood`.
+
+```sh
+just blood-package-docker                    # Linux, built on Ubuntu 22.04 (packaging/linux/blood.Dockerfile)
+just blood-package                           # this machine's OS, against its own glibc
+scripts/package-macos.sh --blood --no-sign   # on an Apple silicon Mac; docs/MACOS-BLOOD.md
+```
+
+The Docker build needs glibc 2.34 or newer, like Ubuntu 22.04, Debian 12 and Fedora 35. One made on Ubuntu 24.04 needs 2.38. For the AppImage, set `APPIMAGETOOL` and `APPIMAGE_RUNTIME` to the two files described under [Linux](#2-linux-x86_64-or-aarch64-built-on-that-architecture), somewhere inside the checkout so the container sees them.
+
+The .deb's `Depends` come from `dpkg-shlibdeps`, so they name the versions of the machine it was built on. The script fails when the binary links a library it doesn't know: decide then whether every desktop has it, or whether it belongs in `lib/termy`.
+
+The release workflow does not build this yet. It would need:
+
+- **Version**: read from `blood/app/package.blood`; today every job reads `Cargo.toml` or `cargo pkgid`.
+- **Linux**: clang 19 from apt.llvm.org, `blood/tools/setup.sh`, `patchelf` and `--blood`, or the Dockerfile above. For aarch64, `blood/tools/setup.sh` has to fetch wgpu-native's aarch64 archive, and nothing has been built there.
+- **macOS**: a runner with Xcode 16.3 or newer, `blood/tools/setup.sh`, and one arm64 build in place of the two slices and `lipo`. The checks that expect two DMGs and two ZIPs expect one of each, and the `local::macos` cargo test becomes `blood test server/local`. `shaders.metallib` must be current, or signing stops.
+- **Updates**: `scripts/update-manifest.sh` fails without a universal ZIP. Its `macos-x86_64` entry has to go, and Intel Macs then stay on the last Rust release.
+- **Paths**: the pull request trigger lists `crates/server/src/local/**`; add `blood/**`.
+
 ## The previous app (`legacy`)
 
 The previous Termy (1.0.0-rc.13 and older, and Termy Next's `next-v*` releases) is on the

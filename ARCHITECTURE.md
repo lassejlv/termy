@@ -739,3 +739,26 @@ The Linux binary links only libc (glibc 2.35+), libm and libgcc_s; Vulkan or EGL
 **Terminfo.** `termy` (alias `xterm-termy`) is xterm-256color plus what Termy implements beyond it: `Tc`/`setrgbf`/`setrgbb`, `Smulx` and `Setulc` (styled, colored underlines), `Ss`/`Se`, `Sync` (2026), `BE`/`BD`/`PS`/`PE`, `fe`/`fd`, `Ms` (OSC 52) and the title. It ships with every package but stays opt-in (`[shell] term = "termy"`): `TERM` defaults to `xterm-256color` as the old Termy's did, because hosts reached over ssh rarely have the entry and their programs would fall back to a dumb terminal.
 
 **Startup.** `TERMY_STARTUP=1` prints when the first frame was presented; `scripts/startup-bench.sh` launches a window N times (under Xvfb when there is no display) and reports the launch-to-first-frame median. On capy-box (Xvfb, lavapipe) it is 57 ms, about 50 ms of it after `main`. 22 ms of those are the first text measurement (`Metrics::measure`: fontconfig and the font files), which sizes the window and so runs before it opens; the config parse is 0.1–2 ms, and themes are read on demand (`Theme::named` parses only the matching line of the 818-theme table). A headless `--snap` (release with `tooling`) takes about 550 ms end to end, mostly lavapipe and the PNG.
+
+## The Blood tree
+
+`blood/` is the same Termy ported to Blood, file for file: `crates/engine/src/grid/row.rs` is `blood/engine/grid/row.blood`. The Rust sources stay the reference, so everything above describes both unless this section says otherwise. [blood/PORTING.md](blood/PORTING.md) has the rules of the port, [blood/app/PORTING-UI.md](blood/app/PORTING-UI.md) how Rune maps onto Blood's `ui`.
+
+| Package | Stands for |
+| --- | --- |
+| `blood/engine` | `crates/engine` |
+| `blood/ffi` | `crates/ffi`; the header stays `crates/ffi/include/termy.h` |
+| `blood/server` | `crates/server` |
+| `blood/app` | `crates/app`; `app/tooling` is its `tooling` feature, `app/proto` a benchmark of the grid |
+| `blood/app/vendor` | Blood's `ui` with Termy's changes, in Rune's place |
+| `blood/examples` | small programs the checks run, among them the server without a desktop (`control`) |
+
+`blood/workspace.blood` lists the packages and pins the compiler, `blood/package.lock` the few packages that come from Blood's repository. `blood/tools/setup.sh` installs what a build needs and `blood/tools/check.sh` (`just blood-check`) runs every check. The `blood-` recipes in the `justfile` build and run the app, the server and the C library. Everything built goes to `blood/.out`. The tests, the generated files (`blood/tools/embed.py`) and the package scripts read data from `crates/`, so those files stay even where the Rust code isn't built.
+
+What differs from the Rust build:
+
+- **Libraries.** The Linux app links the X11, Wayland, font and D-Bus libraries instead of opening them with `dlopen`, and draws through `libwgpu_native.so`, which no distribution packages. Vulkan is required; there is no OpenGL fallback. On macOS it links only what comes with the system.
+- **Machines.** Linux x86-64 and Apple silicon with macOS 15 or newer. There is no Intel Mac target.
+- **CPU.** A plain `blood build` needs AVX2. Packages are built with `BLOOD_CPU=generic`, which runs on any x86-64 processor.
+
+`scripts/package-linux.sh --blood` and `scripts/package-macos.sh --blood` build the same packages as for Rust, from the same staging code, into `blood/.out/package`. The Linux ones add `lib/termy/`, which the binary searches before the system's libraries: `libwgpu_native.so` in all three, and in the tarball and the AppImage also the five small X11 libraries that few desktops outside Debian install (`libxcb-imdkit`, `-cursor`, `-util`, `-image`, `-render-util`). The .deb depends on those instead. See [docs/RELEASING.md](docs/RELEASING.md#the-blood-build).
