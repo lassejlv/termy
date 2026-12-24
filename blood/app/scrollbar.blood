@@ -1,0 +1,78 @@
+/// The scrollbar (`[window] scrollbar_visibility`, `scrollbar_style`): an overlay thumb along a
+/// pane's right edge for where the view is in its history, drawn over the cells as macOS's
+/// overlay scrollers are. `on_scroll` (the default) shows it while the view scrolls and for a
+/// moment after, and while the pointer is over the pane's right edge, then fades it out;
+/// `always` shows it whenever there is history; never over a full-screen program. The thumb
+/// widens under the pointer. Dragging it scrolls the view with it; pressing the track beside it
+/// jumps there and drags on from the pointer.
+namespace app.scrollbar
+
+/// Space around the thumb, and its least length.
+const INSET: f32 = 3.0
+const MIN_THUMB: f32 = 24.0
+
+/// Which panes' thumbs show, under `on_scroll`.
+pub struct Showing { seen: Vec<Seen> = [] }
+
+@derive(Copy)
+pub struct Seen {
+    pane: u32
+    /// How far back the pane's view was when last looked at.
+    offset: u64
+    /// When the view last moved.
+    moved: f64 = std.f64.NEG_INFINITY
+    /// The pointer is over the strip, or drags the thumb.
+    held: bool = false
+    shown: bool = false
+}
+
+pub fn Showing.get(s: Showing, pane: u32) -> Option<Seen> {
+    for x in s.seen { if x.pane == pane { return .Some(x) } }
+    .None
+}
+
+/// Where `pane` is in the list, added at `offset` when it is new.
+pub fn Showing.at(mut s: Showing, pane: u32, offset: u64) -> u64 {
+    for i in 0..s.seen.len() { if s.seen[i].pane == pane { return i } }
+    s.seen.push(Seen { pane, offset })
+    s.seen.len() - 1
+}
+
+/// The track's length, then the thumb's top and length along it, for `history` lines of
+/// history scrolled back `offset` over `rows` rows, in a pane `h` points tall.
+priv fn thumb(history: u64, offset: u64, rows: u16, h: f32) -> (f32, f32, f32) {
+    let track = h - 2.0 * INSET
+    let total = std.num.max(history + rows.to_u64(), 1).to_f32()
+    let length = std.f32.clamp(rows.to_f32() / total * track, MIN_THUMB, track)
+    let first = history.saturating_sub(offset).to_f32()
+    let top = first / std.f32.max(total - rows.to_f32(), 1.0) * (track - length)
+    (track, std.f32.clamp(top, 0.0, track - length), length)
+}
+
+/// How far back the view goes with the thumb's top `top` points down a `track` long track.
+priv fn offset_for_top(top: f32, track: f32, length: f32, history: u64) -> u64 {
+    let room = std.f32.max(track - length, 1.0)
+    let first = std.f32.clamp(top / room, 0.0, 1.0) * history.to_f32()
+    history - std.num.min(std.f32.round(first).to_u64(), history)
+}
+
+test "the thumb shows the view in the history" {
+    let (track, top, length) = thumb(76, 0, 24, 406.0)
+    assert track == 400.0 && length == 96.0
+    // At the bottom, then at the top.
+    assert top == track - length
+    assert thumb(76, 76, 24, 406.0).1 == 0.0
+    assert thumb(100_000, 0, 24, 406.0).2 == MIN_THUMB
+}
+
+test "the thumb top maps back to the view" {
+    assert offset_for_top(0.0, 400.0, 96.0, 76) == 76
+    assert offset_for_top(-30.0, 400.0, 96.0, 76) == 76
+    assert offset_for_top(304.0, 400.0, 96.0, 76) == 0
+    assert offset_for_top(152.0, 400.0, 96.0, 76) == 38
+    let offsets: [u64; 5] = [0, 1, 37, 75, 76]
+    for offset in offsets {
+        let (track, top, length) = thumb(76, offset, 24, 406.0)
+        assert (offset, offset_for_top(top, track, length, 76)) == (offset, offset)
+    }
+}

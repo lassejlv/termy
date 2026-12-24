@@ -9,6 +9,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 step() { printf '== %s\n' "$*"; "$@"; }
 
 mkdir -p .out
+step blood pkg fetch
 step python3 tools/embed.py --check
 step blood check
 step blood test

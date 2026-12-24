@@ -1,0 +1,41 @@
+/// `[general] show_debug_overlay`: frames a second, frame time, CPU and memory in the window's
+/// top right corner, sampled once a second. Off, nothing is measured: there is no meter to
+/// count frames in and no timer runs.
+namespace app.debug
+
+/// The last second's figures.
+@derive(Copy, Eq, Show, Default)
+pub struct Sample {
+    fps: f64 = 0.0
+    /// Mean and longest frame time, in milliseconds.
+    frame_ms: f64 = 0.0
+    worst_ms: f64 = 0.0
+    /// Percent of one core.
+    cpu: f64 = 0.0
+    memory: Option<u64> = .None
+}
+
+priv fn fixed(x: f64, decimals: u8) -> str {
+    let s = ""
+    s.push_f64_ties_even(x, decimals)
+    s
+}
+
+pub fn Sample.lines(s: Sample) -> [str; 4] {
+    let memory = match s.memory {
+        .Some(b) => "${fixed(b.to_f64() / 1_048_576.0, 0)} MB",
+        .None => "–",
+    }
+    [
+        "${fixed(s.fps, 0)} fps",
+        "Frame ${fixed(s.frame_ms, 1)} ms, max ${fixed(s.worst_ms, 1)}",
+        "CPU ${fixed(s.cpu, 1)}%",
+        "Memory $memory",
+    ]
+}
+
+test "a sample reads as four lines" {
+    let s = Sample { fps: 59.6, frame_ms: 1.234, worst_ms: 4.0, cpu: 3.25, memory: .Some(212 * 1_048_576) }
+    assert s.lines() == ["60 fps", "Frame 1.2 ms, max 4.0", "CPU 3.2%", "Memory 212 MB"]
+    assert Sample {}.lines()[3] == "Memory –"
+}

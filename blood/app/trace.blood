@@ -1,0 +1,147 @@
+/// Opt-in measurements of a live window, for profiling: with `TERMY_TRACE=FILE`, each window
+/// counts its frames, their CPU time (from the poll that starts a frame to the end of its
+/// draw) and the longest wait between frames that showed new output while it streamed (gaps
+/// over a second are idle time, not waiting), and times typed keys to the end of the draw of
+/// the first frame that shows the shell's answer. It appends a summary to FILE when the shell
+/// exits. Off, it costs one branch per frame.
+namespace app.trace
+
+const SECOND: u64 = 1_000_000_000
+
+pub struct Trace {
+    path: str
+    frames: u64 = 0
+    /// Nanoseconds, as every span here.
+    cpu: Vec<u64> = []
+    longest_gap: u64 = 0
+    /// When the last frame that showed new output was drawn.
+    last_update: Option<engine.time.Instant> = .None
+    /// This frame's poll changed the screen.
+    updated: bool = false
+    poll_at: Option<engine.time.Instant> = .None
+    /// A typed key waiting for the shell's answer to reach the screen.
+    key_at: Option<engine.time.Instant> = .None
+    /// The key whose answer the frame being drawn shows.
+    echo: Option<engine.time.Instant> = .None
+    latency: Vec<u64> = []
+}
+
+/// With `TERMY_STARTUP` set, reports the first frame on stderr: how long after `main` began, at
+/// `start`, it was presented. Startup benchmarks (`scripts/startup-bench.sh`) wait for this line.
+pub fn first_frame(start: engine.time.Instant) needs { std.sys.Env, std.sys.Stdio } {
+    if std.sys.Env.var("TERMY_STARTUP") is .None { return }
+    let line = "termy: first frame "
+    line.push_f64_ties_even(engine.time.Instant.now().since(start).to_f64() / 1.0e6, 1)
+    line.push(" ms after main")
+    std.sys.Stdio.eprintln(line)
+}
+
+/// A trace for a new window, when `TERMY_TRACE` asks for one.
+pub fn new() -> Option<Trace> needs { std.sys.Env } {
+    let .Some(path) = std.sys.Env.var("TERMY_TRACE") else { return .None }
+    .Some(Trace { path: move path })
+}
+
+/// A frame's poll starts.
+pub fn Trace.poll(mut t: Trace) { t.poll_at = .Some(engine.time.Instant.now()) }
+
+pub fn Trace.key(mut t: Trace) { if t.key_at is .None { t.key_at = .Some(engine.time.Instant.now()) } }
+
+/// The screen changed in this frame's poll.
+pub fn Trace.changed(mut t: Trace) {
+    t.updated = true
+    if t.key_at is .Some(key) {
+        t.echo = .Some(key)
+        t.key_at = .None
+    }
+}
+
+/// The frame was drawn. The run loop calls this after each drawn frame.
+pub fn Trace.drawn(mut t: Trace) { t.drawn_at(engine.time.Instant.now()) }
+
+priv fn Trace.drawn_at(mut t: Trace, now: engine.time.Instant) {
+    t.frames += 1
+    if t.poll_at is .Some(start) { t.cpu.push(now.since(start)) }
+    t.poll_at = .None
+    if t.updated {
+        if t.last_update is .Some(last) && now.since(last) < SECOND {
+            t.longest_gap = std.num.max(t.longest_gap, now.since(last))
+        }
+        t.last_update = .Some(now)
+    }
+    t.updated = false
+    if t.echo is .Some(key) { t.latency.push(now.since(key)) }
+    t.echo = .None
+}
+
+priv fn push_ms(mut out: str, ns: u64) {
+    out.push_f64_ties_even(ns.to_f64() / 1.0e6, 2)
+    out.push(" ms")
+}
+
+priv fn push_stats(mut out: str, mut v: Vec<u64>) {
+    v.sort()
+    let n = v.len()
+    out.push("n $n")
+    if n == 0 { return }
+    out.push(" p50 ")
+    push_ms(mut out, v[n / 2])
+    out.push(" p95 ")
+    push_ms(mut out, v[n * 95 / 100])
+    out.push(" max ")
+    push_ms(mut out, v[n - 1])
+}
+
+priv fn Trace.summary(mut t: Trace) -> str {
+    let out = "frames ${t.frames} longest_update_gap "
+    push_ms(mut out, t.longest_gap)
+    out.push(" frame_cpu ")
+    push_stats(mut out, mut t.cpu)
+    out.push(" key_to_frame ")
+    push_stats(mut out, mut t.latency)
+    out.push("\n")
+    out
+}
+
+/// Appends the summary to the trace file.
+pub fn Trace.write(mut t: Trace) needs { std.sys.Fs } {
+    let line = t.summary()
+    let _ = try append(t.path, line)
+}
+
+priv fn append(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, line.bytes())?
+}
+
+priv fn ms(n: u64) -> engine.time.Instant { engine.time.Instant { ns: n * 1_000_000 } }
+
+test "a trace counts frames, gaps under a second and the answer to a key" {
+    let t = Trace { path: "" }
+    assert t.summary() == "frames 0 longest_update_gap 0.00 ms frame_cpu n 0 key_to_frame n 0\n"
+    t.poll_at = .Some(ms(10))
+    t.key_at = .Some(ms(4))
+    t.changed()
+    t.drawn_at(ms(12))
+    // A frame that showed nothing new, then one 250 ms after the first, then one after idling.
+    t.drawn_at(ms(100))
+    t.changed()
+    t.drawn_at(ms(262))
+    t.changed()
+    t.drawn_at(ms(5000))
+    assert t.summary() == "frames 4 longest_update_gap 250.00 ms frame_cpu n 1 p50 2.00 ms p95 2.00 ms max 2.00 ms key_to_frame n 1 p50 8.00 ms p95 8.00 ms max 8.00 ms\n"
+}
+
+test "the summary is appended to the trace file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let t = Trace { path: "${dir.path()}/trace" }
+        t.write()
+        t.drawn_at(ms(1))
+        t.write()
+        let text = std.sys.Fs.read_text(t.path)?
+        assert text.starts_with("frames 0 ") && text.contains("\nframes 1 ")
+    }
+}
