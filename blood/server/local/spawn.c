@@ -1,7 +1,6 @@
 /* Starts the detached host: a new session, stdin and stderr on /dev/null, stdout on a pipe. */
-#ifdef __linux__
 #define _GNU_SOURCE
-#endif
+#define _DARWIN_C_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
