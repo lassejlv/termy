@@ -10,7 +10,9 @@ INSTALLER_SHA256=2e2c0e901fda87443130bc45e69678974c581a466e645b441b3dc0d0dfe44ab
 
 if [ "$(uname -s)" = Linux ]; then
     missing=""
-    command -v clang >/dev/null 2>&1 || missing="$missing clang"
+    # Clang 19: the C of the app and of its ui package is C23 with #embed. check.sh sets BLOOD_CC.
+    command -v clang-19 >/dev/null 2>&1 || missing="$missing clang-19"
+    command -v ld.lld-19 >/dev/null 2>&1 || missing="$missing lld-19"
     # GNU ld cannot link `blood test` on 0.0.19 (anomalyco/blood#59).
     command -v ld.lld >/dev/null 2>&1 || missing="$missing lld"
     if [ -n "$missing" ]; then

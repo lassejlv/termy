@@ -1,0 +1,149 @@
+/// Regression cases for the text, cursor, sync and image contracts.
+namespace engine.tests.parity
+
+priv fn term(cols: u16) -> engine.terminal.Terminal {
+    engine.terminal.Terminal.new(engine.terminal.TerminalOptions { cols, rows: 4, sip: engine.intern.fixed_key() })
+}
+
+priv fn split_check(input: [u8], cols: u16, expected: str) {
+    for split in 0..=input.len() {
+        let t = term(cols)
+        t.feed(input[..split])
+        t.feed(input[split..])
+        assert t.text() == expected
+    }
+}
+
+test "widening in insert mode preserves existing text" {
+    split_check("abcd\r\x1b[4h❤️X", 10, "❤️Xabcd")
+}
+
+test "widening at margin wraps the whole cluster" {
+    split_check("abc❤️X", 4, "abc\n❤️X")
+    let t = term(4)
+    t.feed("abc❤️X")
+    assert t.viewport_row(0).cell(3).flags().contains(engine.cell.CellFlags.WRAP_SPACER)
+    assert t.viewport_row(1).cell(0).flags().contains(engine.cell.CellFlags.WIDE)
+}
+
+test "selector after color change keeps cluster" {
+    split_check("❤\x1b[31m\u{fe0f}X", 10, "❤️X")
+}
+
+test "control already wide glyph" {
+    split_check("abcd\r\x1b[4h界X", 10, "界Xabcd")
+    split_check("abc界X", 4, "abc\n界X")
+}
+
+priv fn alternate(mode: u16) -> str {
+    let t = term(8)
+    t.feed("abcdef\x1b[?${mode}h")
+    t.resize(4, 4)
+    t.feed("\x1b[?${mode}lX")
+    t.text()
+}
+
+test "mode 47 primary cursor after resize" { assert alternate(47) == "abcd\nefX" }
+
+test "mode 1047 primary cursor after resize" { assert alternate(1047) == "abcd\nefX" }
+
+test "control mode 1049 primary cursor after resize" { assert alternate(1049) == "abcd\nefX" }
+
+test "mode 1049 releases alternate rows" {
+    let t = term(20)
+    t.feed(b"\x1b[?1049hTEST\x1b[?1049l\x1b[?47h")
+    assert t.text() == ""
+}
+
+test "closed links stay closed after restore" {
+    for (save, restore) in [("\x1b7", "\x1b8"), ("\x1b[?1049h", "\x1b[?1049l")] {
+        let t = term(10)
+        t.feed("\x1b]8;;https://old.example\x1b\\$save\x1b]8;;\x1b\\${restore}x")
+        assert t.hyperlink(t.viewport_row(0).cell(0)) is .None
+    }
+}
+
+test "mixed color form" {
+    let t = term(10)
+    t.feed(b"\x1b[38;2:1:2:3;1mX")
+    let style = t.style(t.viewport_row(0).cell(0).style())
+    assert (style.fg, style.attrs.contains(engine.style.Attrs.BOLD)) == (engine.style.Color.Rgb(1, 2, 3), true)
+}
+
+test "unsupported subparameters leave style alone" {
+    let t = term(10)
+    t.feed(b"\x1b[32;4:3mA\x1b[1:2mB")
+    let row = t.viewport_row(0)
+    assert t.style(row.cell(0).style()) == t.style(row.cell(1).style())
+}
+
+test "restoring disabled sync commits immediately" {
+    let ending = b"\x1b[?2026rEND"
+    let stuck: u64 = 0
+    for split in 0..=ending.len() {
+        let t = term(16)
+        t.feed(b"old\x1b[?2026s\x1b[?2026h\r")
+        t.feed(ending[..split])
+        t.feed(ending[split..])
+        if t.sync_deadline() is .Some(_) || t.text() != "END" { stuck += 1 }
+        let _ = t.flush_sync()
+        assert t.text() == "END"
+    }
+    assert stuck == 0
+}
+
+/// engine/image/mod.blood promises unique ids for the lifetime of a terminal.
+test "reset cannot reuse live renderer texture key" {
+    let t = term(20)
+    t.set_cell_pixel_size(10, 20)
+    let keys: Vec<u64> = []
+    for (color, red, green) in [("/wAA", 255u8, 0u8), ("AP8A", 0, 255)] {
+        t.feed("\x1bc\x1b_Ga=T,f=24,s=1,v=1,i=1,q=2;$color\x1b\\")
+        let places: Vec<engine.image.ImagePlacement> = []
+        t.image_placements(mut places)
+        assert t.image(places[0].image) is .Some(image) && image.rgba == [red, green, 0, 255]
+        keys.push(places[0].image.get())
+    }
+    assert keys[0] != keys[1]
+}
+
+test "reset invalidates content generation" {
+    let t = term(20)
+    t.feed(b"\x1bcred")
+    let before = t.content_generation()
+    t.feed(b"\x1bcnew")
+    assert t.text() == "new"
+    assert t.content_generation() != before
+}
+
+test "inactive screen and byte cap survive resize and reset" {
+    let t = engine.terminal.Terminal.new(engine.terminal.TerminalOptions {
+        cols: 8, rows: 2, scrollback_bytes: 256, sip: engine.intern.fixed_key(),
+    })
+    t.feed(b"a\r\nb\r\nc\r\nd\r\ne")
+    assert t.history_len() == 2
+    t.feed(b"\x1b[?47h")
+    t.set_scrollback_bytes(128)
+    t.feed(b"\x1b[?47l")
+    assert t.history_len() == 1
+    t.resize(16, 2)
+    assert t.history_len() == 0
+    t.resize(8, 2)
+    t.feed(b"\x1bca\r\nb\r\nc\r\nd\r\ne")
+    assert t.history_len() == 1
+    assert engine.terminal.Terminal.bounded_size(4096, 4096) == (4096, 256)
+}
+
+test "color omissions are distinct from zero in both parsers" {
+    for rendition in ["38:2::1::3", "38:5:3:4", "38;2;0;;0", "4:99", "0:2", "4:2:3"] {
+        let bytes: Vec<u8> = []
+        bytes.push_str("\x1b[32;4:3mA\x1b[${rendition}mB")
+        for i in 0..=bytes.len() {
+            let t = term(8)
+            t.feed(bytes.view_of()[..i])
+            t.feed(bytes.view_of()[i..])
+            let row = t.viewport_row(0)
+            assert row.cell(0).style() == row.cell(1).style()
+        }
+    }
+}

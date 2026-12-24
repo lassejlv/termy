@@ -1,0 +1,389 @@
+/// Arbitrary input never traps and keeps the screen model consistent.
+namespace engine.tests.robustness
+
+test "full margin scroll, unicode colors and large screen repeat" {
+    let t = engine.tests.common.term(256, 256)
+    t.feed(b"a\x1b[3b")
+    assert t.cursor().x == 4
+    t.feed("\x1b]4;1;#éa\x07\x1b]1337;SetColors=fg=éa\x07")
+    t.feed(b"\x1b[?69h\x1b[2;4s\x1b[256S")
+    assert engine.tests.common.cell(t, 0, 0).char() == .Some('a')
+    assert engine.tests.common.cell(t, 1, 0).is_empty()
+}
+
+test "growing pulls from history above u16 max" {
+    let t = engine.terminal.Terminal.new(engine.terminal.TerminalOptions {
+        cols: 10, rows: 5, scrollback_lines: 65536, sip: engine.intern.fixed_key(),
+    })
+    let input: Vec<u8> = []
+    for _ in 0..65540u64 { input.push_bytes(b"a\r\n") }
+    t.feed(input)
+    assert t.history_len() == 65536
+    t.resize(10, 10)
+    assert t.history_len() == 65531
+    assert t.cursor().y == 9
+}
+
+priv fn check_invariants(t: engine.terminal.Terminal) {
+    let c = t.cursor()
+    assert c.x < t.cols() && c.y < t.rows()
+    assert t.display_offset() <= t.history_len()
+    if t.display_offset() == 0 && t.viewport_row(c.y).line_size().is_double() {
+        assert c.x < std.num.max(t.cols() / 2, 1)
+    }
+    for y in 0..t.rows() {
+        let row = t.viewport_row(y)
+        assert row.cols() == t.cols()
+        let cells = row.cells()
+        assert cells.len() <= t.cols().to_u64()
+        for x in 0..cells.len() {
+            let cell = cells[x]
+            let flags = cell.flags()
+            if flags.contains(engine.cell.CellFlags.WIDE) {
+                let next = row.cell(x.to_u16() + 1)
+                assert next.flags().contains(engine.cell.CellFlags.WIDE_SPACER)
+            }
+            if flags.contains(engine.cell.CellFlags.WIDE_SPACER) {
+                assert x > 0 && cells[x - 1].flags().contains(engine.cell.CellFlags.WIDE)
+            }
+            if flags.contains(engine.cell.CellFlags.GRAPHEME) {
+                assert t.grapheme(cell) is .Some(g) && !g.is_empty()
+            }
+            let _ = t.style(cell.style())
+            let _ = t.hyperlink(cell) is .Some(_)
+        }
+    }
+    let _ = t.text()
+    let placements: Vec<engine.image.ImagePlacement> = []
+    t.image_placements(mut placements)
+    for i in 1..placements.len() { assert placements[i - 1].z <= placements[i].z }
+    for i in 0..placements.len() {
+        assert t.image(placements[i].image) is .Some(img) && img.rgba.len() == img.width.to_u64() * img.height.to_u64() * 4
+    }
+}
+
+/// Empty where the bytes are not UTF-8: a constant table cannot hold those, `noise` writes them.
+const NOISE: [str; 111] = [
+    "\x1b[", "\x1b]", "\x1bP", "\x1b", "\x1b(0", "\x1b#8", "\x1b#6", "\x1b#3", "\x1b#5", "\x1b[?40h",
+    "\x1b[?3h", "\x1b[?3l", "\x1b[8;5;7t", "\x1b[132$$|", "\x1b7", "\x1b8", "\x1bM", "\x1bD", "\x1bc", ";", ":",
+    "?", ">", "$$", " ", "\"", "!", "0", "1", "2", "4", "7", "9", "38", "48", "69", "1049", "2004", "m", "H",
+    "J", "K", "L", "M", "P", "@", "X", "r", "s", "h", "l", "q", "u", "t", "b", "\x07", "\x08", "\t", "\r", "\n",
+    "\x0e", "\x0f", "\x18", "\x1b\\", "中", "e\u{301}", "👨\u{200d}👩\u{200d}👧", "❤\u{fe0f}", "\u{1f1e9}", "", "",
+    "abc", "xyz ", "8;;http://x", "52;c;aGk=", "4;1;?", "\x1b[?2l", "\x1bY", "\x1b<", "\x1b_G",
+    "a=T,f=24,s=2,v=2,i=1;", "a=T,f=24,s=2,v=2,c=3,r=2,U=1,i=2;", "a=p,i=1,p=2,P=1,Q=0,H=1,V=-1,z=-1",
+    "a=d,d=A", "a=f,i=1,f=24,s=2,v=2,z=40;", "a=a,i=1,s=3,v=1", "m=1;", "/wAAAP8AAAD/AAAA", "\x1bPq",
+    "\x1bP0;1q", "#1;2;100;0;0#1!20~-", "\"1;1;30;30", "\u{10eeee}\u{305}\u{30d}", "\x1b[38;5;2m", "\x1b[?80h",
+    "\x1b]1337;File=inline=1;width=3:", "\x1b]1337;MultipartFile=inline=1", "\x1b]1337;FilePart=R0lGODlh",
+    "\x1b]1337;FileEnd", "\x1b]66;w=2;", "\x1b]66;w=1;", "\x1b]66;s=2:w=5;", "\x1b]66;w=2:c=1;", "\x1b[?45h",
+    "\x1b[?1045h", "\x1b9", "\x1b6", "\x1bP1$$t3;9;1;@;@;H;0;0;@;BBBB", "\x1b[1'z", "\x1b[2$$w",
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+P+/HgAFhAJ/wlseKgAAAABJRU5ErkJggg==",
+]
+
+/// Bytes drawn mostly from control-sequence building blocks.
+priv fn noise(mut rng: engine.benches.streams.Rng, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len + 16)
+    while out.len() < len {
+        if rng.below(8) == 0 {
+            out.push(rng.next().to_u8())
+        } else {
+            match rng.below(NOISE.len()) {
+                69 => out.push(0xff),
+                70 => out.push_bytes(b"\xe4\xb8"),
+                i => out.push_str(NOISE[i]),
+            }
+        }
+    }
+    out
+}
+
+/// Rounds of random input; raise with `TERMY_FUZZ_ROUNDS` for longer local runs.
+priv fn rounds() -> u64 needs { std.sys.Env } {
+    std.num.parse_u64(std.sys.Env.var("TERMY_FUZZ_ROUNDS") ?? "") ?? 300
+}
+
+test "random input keeps invariants" {
+    provide { std.sys.Host } {
+        let rounds = rounds()
+        let rng = engine.benches.streams.Rng { state: 0x2545_f491_4f6c_dd1d ^ rounds }
+        for _ in 0..rounds {
+            let cols = 1 + rng.below(30).to_u16()
+            let rows = 1 + rng.below(12).to_u16()
+            let t = engine.tests.common.term(cols, rows)
+            for _ in 0..8u64 {
+                let len = rng.below(600)
+                t.feed(noise(mut rng, len))
+                check_invariants(t)
+                match rng.below(8) {
+                    0 => {
+                        let cols = 1 + rng.below(30).to_u16()
+                        let rows = 1 + rng.below(12).to_u16()
+                        t.resize(cols, rows)
+                    }
+                    1 => t.scroll_display(rng.below(20).to_i64() - 10),
+                    2 => {
+                        let width = 1 + rng.below(20).to_u16()
+                        let height = 1 + rng.below(40).to_u16()
+                        t.set_cell_pixel_size(width, height)
+                    }
+                    3 => { let _ = t.animate_images(rng.below(100_000)) }
+                    4 => t.set_utf8(rng.below(4) != 0),
+                    _ => {}
+                }
+                check_invariants(t)
+                let _ = t.take_output()
+                let _ = t.drain_events()
+            }
+        }
+    }
+}
+
+/// Feeds `input` in random pieces of 1 to `most` bytes.
+priv fn feed_split(mut t: engine.terminal.Terminal, mut rng: engine.benches.streams.Rng, input: [u8], most: u64) {
+    let at: u64 = 0
+    while at < input.len() {
+        let to = std.num.min(at + 1 + rng.below(most), input.len())
+        t.feed(input[at..to])
+        at = to
+    }
+}
+
+/// The same screen text and cursor; shows the input when they differ.
+priv fn assert_same(a: engine.terminal.Terminal, b: engine.terminal.Terminal, input: [u8]) {
+    let (left, right) = (engine.tests.common.grid(a), engine.tests.common.grid(b))
+    if left != right || engine.tests.common.pos(a) != engine.tests.common.pos(b) { dbg(std.text.from_utf8_lossy(input)) }
+    assert left == right
+    assert engine.tests.common.pos(a) == engine.tests.common.pos(b)
+}
+
+priv fn assert_same_flags(a: engine.terminal.Terminal, b: engine.terminal.Terminal, input: [u8]) {
+    for y in 0..a.rows() {
+        for x in 0..a.cols() {
+            let left = engine.tests.common.cell(a, x, y).flags()
+            let right = engine.tests.common.cell(b, x, y).flags()
+            if left != right { dbg(std.text.from_utf8_lossy(input)) }
+            assert (x, y, left) == (x, y, right)
+        }
+    }
+}
+
+test "eight bit controls split anywhere" {
+    // Without UTF-8, C1 bytes act as ESC sequences wherever a feed splits them.
+    provide { std.sys.Host } {
+        let rng = engine.benches.streams.Rng { state: 0x7f4a_7c15_9e37_79b9 }
+        for _ in 0..rounds() / 4 {
+            let cols = 2 + rng.below(20).to_u16()
+            let rows = 1 + rng.below(6).to_u16()
+            let len = rng.below(300)
+            let input = noise(mut rng, len)
+            for i in 0..input.len() {
+                if rng.below(8) == 0 { input[i] = 0x80 + rng.below(0x80).to_u8() }
+            }
+            let whole = engine.terminal.Terminal.new(engine.terminal.TerminalOptions {
+                cols, rows, utf8: false, sip: engine.intern.fixed_key(),
+            })
+            whole.feed(input)
+            let split = engine.terminal.Terminal.new(engine.terminal.TerminalOptions {
+                cols, rows, utf8: false, sip: engine.intern.fixed_key(),
+            })
+            feed_split(mut split, mut rng, input, 8)
+            check_invariants(whole)
+            assert_same(whole, split, input)
+            assert whole.take_output() == split.take_output()
+        }
+    }
+}
+
+test "uniform random bytes never trap" {
+    let rng = engine.benches.streams.Rng { state: 0x9e37_79b9_7f4a_7c15 }
+    let t = engine.tests.common.term(40, 10)
+    for _ in 0..200u64 {
+        let input: Vec<u8> = []
+        for _ in 0..rng.below(4096) { input.push(rng.next().to_u8()) }
+        t.feed(input)
+        check_invariants(t)
+    }
+}
+
+priv fn replay(stream: [u8]) {
+    let t = engine.tests.common.term(80, 24)
+    let at: u64 = 0
+    while at < stream.len() {
+        let to = std.num.min(at + 4093, stream.len())
+        t.feed(stream[at..to])
+        at = to
+    }
+    check_invariants(t)
+    for (cols, rows) in [(33u16, 10u16), (120, 40), (7, 3), (80, 24)] {
+        t.resize(cols, rows)
+        check_invariants(t)
+    }
+    t.scroll_display(50)
+    check_invariants(t)
+}
+
+test "realistic streams replay cleanly" {
+    replay(engine.benches.streams.ascii(200_000, 1))
+    replay(engine.benches.streams.sgr_heavy(200_000, 2))
+    replay(engine.benches.streams.unicode(200_000, 3))
+    replay(engine.benches.streams.cursor_heavy(200_000, 4, 80, 24))
+}
+
+test "reflow round trip preserves text" {
+    let t = engine.terminal.Terminal.new(engine.terminal.TerminalOptions {
+        cols: 50, rows: 10, scrollback_lines: 10_000, sip: engine.intern.fixed_key(),
+    })
+    t.feed(engine.benches.streams.unicode(20_000, 7))
+    let before = full_text(mut t)
+    for cols in [13u16, 7, 31, 80, 50] {
+        t.resize(cols, 10)
+        check_invariants(t)
+    }
+    assert full_text(mut t) == before
+    assert t.history_len() > 0
+}
+
+/// All history plus the screen with soft wraps joined.
+priv fn full_text(mut t: engine.terminal.Terminal) -> str {
+    let n = t.history_len()
+    t.scroll_display(n.to_i64())
+    let out: Vec<u8> = []
+    let y: u16 = 0
+    loop {
+        push_row(t, y, mut out)
+        if y + 1 < t.rows() {
+            y += 1
+        } else if t.display_offset() > 0 {
+            t.scroll_display(-1)
+        } else {
+            break
+        }
+    }
+    let end = out.len()
+    while end > 0 && out[end - 1] == '\n' { end -= 1 }
+    std.text.from_utf8_lossy(out.view_of()[..end])
+}
+
+priv fn push_row(t: engine.terminal.Terminal, y: u16, mut out: Vec<u8>) {
+    let row = t.viewport_row(y)
+    let spacers = engine.cell.CellFlags.WIDE_SPACER.union(engine.cell.CellFlags.WRAP_SPACER)
+    for cell in row.cells() {
+        if cell.flags().intersects(spacers) { continue }
+        if t.grapheme(cell) is .Some(g) { out.push_str(g) } else { let _ = out.push_scalar(cell.char() ?? ' ') }
+    }
+    if row.wrapped() { return }
+    let end = out.len()
+    while end > 0 && out[end - 1] == ' ' { end -= 1 }
+    out.truncate(end)
+    out.push('\n')
+}
+
+const TEXT: [str; 46] = [
+    "a", "bc ", "中", "文字", "e\u{301}", "\u{301}", "\u{200d}", "\u{1f468}", "\u{1f469}", "\u{fe0f}", "\u{fe0e}",
+    "\u{2764}", "\u{1f1e9}", "\u{1f1f0}", "\u{1f3fd}", "\u{261d}", "\u{1100}\u{1161}", "\u{1100}", "\u{ac00}",
+    "\u{11a8}", "\u{d4e}", "\u{600}", "\u{915}", "\u{94d}", "\u{93f}", "\u{200c}", "\u{e33}", "\u{ad}", "ｆ",
+    "\u{200b}", "\u{85}", "\r\n", "\x1b[3G", "\x1b[1;31m", "\x1b[m", "\x1b[4h", "\x1b[4l", "\x1b(0", "\x1b(B",
+    "\x1b[?7l", "\x1b[?7h", "\x1b#6", "\x1b#5", "\x1b[2M", "\t", "\x08",
+]
+
+test "bulk and bytewise feeding agree" {
+    // Whole feeds take the batched UTF-8 and ASCII paths; byte-at-a-time feeds
+    // decode one character at a time. Both must build the same screen.
+    provide { std.sys.Host } {
+        let rng = engine.benches.streams.Rng { state: 0x51_7cc1_b727_220a }
+        for _ in 0..rounds() {
+            let cols = 2 + rng.below(12).to_u16()
+            let rows = 1 + rng.below(4).to_u16()
+            let input = ""
+            for _ in 0..rng.below(60) { input.push(TEXT[rng.below(TEXT.len())]) }
+            let whole = engine.tests.common.term(cols, rows)
+            whole.feed(input)
+            let bytewise = engine.tests.common.term(cols, rows)
+            for i in 0..input.len() { bytewise.feed([input.byte(i)]) }
+            assert_same(whole, bytewise, input)
+            assert_same_flags(whole, bytewise, input)
+        }
+    }
+}
+
+const CLUSTERS: [str; 27] = [
+    "e\u{301}", "e\u{301}\u{302}", "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", "\u{1f468}\u{200d}\u{1f469}",
+    "\u{1f468}\u{200d}a", "\u{1f1e9}\u{1f1f0}", "\u{1f1e9}\u{1f1f0}\u{1f1f8}", "\u{2764}\u{fe0f}",
+    "\u{231a}\u{fe0e}", "a\u{fe0f}", "\u{261d}\u{1f3fd}", "1\u{fe0f}\u{20e3}", "\u{1100}\u{1161}\u{11a8}",
+    "\u{1100}\u{1100}\u{ac00}", "\u{915}\u{94d}\u{937}", "\u{915}\u{94d}\u{200d}\u{937}\u{94d}\u{92e}\u{93f}",
+    "\u{915}\u{94d}", "\u{915}\u{94d}\u{93c}\u{937}", "\u{d4e}\u{d15}", "\u{d4e}", "x\u{600}1",
+    "\u{e19}\u{e49}\u{e33}", "a\u{200b}\u{93f}", "中", "x", " ", "\r\n",
+]
+
+test "repeated clusters match bytewise feeding" {
+    // Repeats come from the cluster memo once seen; feeding in random chunks
+    // also cuts clusters at feed boundaries.
+    provide { std.sys.Host } {
+        let rng = engine.benches.streams.Rng { state: 0x2f6e_2b1a_9c4d_0e37 }
+        for _ in 0..rounds() / 100 + 1 {
+            let cols = 3 + rng.below(12).to_u16()
+            let input = ""
+            for _ in 0..400u64 { input.push(CLUSTERS[rng.below(CLUSTERS.len())]) }
+            let chunked = engine.tests.common.term(cols, 3)
+            feed_split(mut chunked, mut rng, input, 40)
+            let bytewise = engine.tests.common.term(cols, 3)
+            for i in 0..input.len() { bytewise.feed([input.byte(i)]) }
+            assert full_text(mut chunked) == full_text(mut bytewise)
+            assert engine.tests.common.pos(chunked) == engine.tests.common.pos(bytewise)
+            assert_same_flags(chunked, bytewise, input)
+        }
+    }
+}
+
+/// In each group of four 8-byte words, byte 7 is '!' in all four or 'a' in all four. Those
+/// strings have one FxHash for every multiplier, so with it each new link compared against all
+/// the others.
+priv fn crafted_link(v: u64) -> Vec<u8> {
+    let uri: Vec<u8> = []
+    for group in 0..12u8 {
+        for word in 0..4u8 {
+            let bytes: [u8; 8] = [0; 8]
+            bytes[0] = 'x'
+            bytes[1] = '0' + word
+            for i in 2..7u64 { bytes[i] = b"x/abcde!"[i] }
+            bytes[7] = if v >> group & 1 == 1 { 'a' } else { '!' }
+            uri.push_bytes(bytes)
+        }
+    }
+    uri
+}
+
+priv fn plain_link(v: u64) -> Vec<u8> {
+    let uri = crafted_link(0)
+    uri.truncate(uri.len() - 16)
+    let digits = "$v"
+    for _ in digits.len()..16 { uri.push('0') }
+    uri.push_str(digits)
+    uri
+}
+
+/// Nanoseconds to feed 4000 links; the best of three, so a busy machine doesn't decide it.
+priv fn time_links(crafted: bool) -> u64 {
+    let input: Vec<u8> = []
+    for v in 0..4000u64 {
+        input.push_bytes(b"\x1b]8;;")
+        input.push_bytes(if crafted { crafted_link(v) } else { plain_link(v) })
+        input.push_bytes(b"\x1b\\X")
+    }
+    let best = std.u64.MAX
+    for _ in 0..3u64 {
+        let t = engine.terminal.Terminal.new(engine.terminal.TerminalOptions {
+            cols: 200, rows: 50, scrollback_lines: 1000, sip: engine.intern.fixed_key(),
+        })
+        let start = std.perf.now_ns()
+        t.feed(input)
+        assert t.hyperlink(engine.tests.common.cell(t, 0, 0)) is .Some(_)
+        best = std.num.min(best, std.perf.now_ns() - start)
+    }
+    best
+}
+
+test "crafted hyperlinks do not collide" {
+    let plain = time_links(false)
+    let crafted = time_links(true)
+    assert crafted < plain * 5
+}

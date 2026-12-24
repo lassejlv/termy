@@ -1,0 +1,315 @@
+/// Real and minimized TUI output streams replayed into the engine, each checked against its committed
+/// text, attribute, cursor and mode snapshot. Streams live in the Rust crate's
+/// `tests/data/tui/<name>.txt`: `#` comment lines, then `size C R`, `cell W H` (pixels), `out <bytes>`
+/// (escapes \e \r \n \t \\ \xNN) and `resize C R` lines, then `--- snapshot` and the expected
+/// snapshot. The Rust test writes the snapshots (`TERMY_BLESS=1`); this one only reads them.
+namespace engine.tests.tui_corpus
+
+const MARKER: str = "\n--- snapshot\n"
+
+priv fn unescape(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] != '\\' {
+            out.push(s[i])
+            i += 1
+            continue
+        }
+        let c = s[i + 1]
+        i += 2
+        match c {
+            'e' => out.push(0x1b),
+            'r' => out.push('\r'),
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            '\\' => out.push('\\'),
+            _ => {
+                assert c == 'x' // the only escape left
+                out.push(hex(s[i]) << 4 | hex(s[i + 1]))
+                i += 2
+            }
+        }
+    }
+    out
+}
+
+priv fn hex(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    let low = b | 0x20
+    assert low >= 'a' && low <= 'f'
+    low - 'a' + 10
+}
+
+priv fn size(args: str) -> (u16, u16) fails { std.NotFound, std.Malformed, std.Overflow } {
+    let pair = std.text.split_once(args, " ")?
+    (std.num.parse_u64(pair.before)?.to_u16(), std.num.parse_u64(pair.after)?.to_u16())
+}
+
+/// Replays a stream and returns the terminal it leaves.
+priv fn replay(stream: str) -> engine.terminal.Terminal fails { std.NotFound, std.Malformed, std.Overflow } {
+    let t = engine.tests.common.term(1, 1)
+    let sized = false
+    for line in stream.split("\n") {
+        if line.is_empty() || line.starts_with("#") { continue }
+        let at = line.find(" ")?
+        let args: view str = line[at + 1..]
+        match line[..at] {
+            "size" => {
+                let (cols, rows) = size(args)?
+                t = engine.tests.common.term(cols, rows)
+                sized = true
+            }
+            "out" => {
+                assert sized
+                t.feed(unescape(args))
+            }
+            "cell" => {
+                assert sized
+                let (width, height) = size(args)?
+                t.set_cell_pixel_size(width, height)
+            }
+            other => {
+                assert sized && other == "resize"
+                let (cols, rows) = size(args)?
+                t.resize(cols, rows)
+            }
+        }
+    }
+    assert sized
+    t
+}
+
+priv fn push_color(mut d: str, name: str, c: engine.style.Color) {
+    match c {
+        .Default => {}
+        .Indexed(i) => d.push(" $name=$i"),
+        .Rgb(r, g, b) => {
+            d.push(" $name=#")
+            for v in [r, g, b] { d.push_hex_u64(v.to_u64(), 2) }
+        }
+    }
+}
+
+const ATTRS: [(engine.style.Attrs, str); 8] = [
+    (engine.style.Attrs.BOLD, "bold"),
+    (engine.style.Attrs.FAINT, "faint"),
+    (engine.style.Attrs.ITALIC, "italic"),
+    (engine.style.Attrs.BLINK, "blink"),
+    (engine.style.Attrs.INVERSE, "inverse"),
+    (engine.style.Attrs.INVISIBLE, "invisible"),
+    (engine.style.Attrs.STRIKE, "strike"),
+    (engine.style.Attrs.OVERLINE, "overline"),
+]
+
+priv fn describe(t: engine.terminal.Terminal, cell: engine.cell.Cell) -> str {
+    let style = t.style(cell.style())
+    let d = ""
+    push_color(mut d, "fg", style.fg)
+    push_color(mut d, "bg", style.bg)
+    push_color(mut d, "ul", style.underline_color)
+    for i in 0..ATTRS.len() {
+        if style.attrs.contains(ATTRS[i].0) {
+            d.push(" ")
+            d.push(ATTRS[i].1)
+        }
+    }
+    d.push(match style.attrs.underline() {
+        .None => "",
+        .Single => " underline",
+        .Double => " double-underline",
+        .Curly => " curly",
+        .Dotted => " dotted",
+        .Dashed => " dashed",
+    })
+    if t.hyperlink(cell) is .Some(link) {
+        d.push(" link=")
+        d.push(link.uri())
+    }
+    d
+}
+
+/// `str::trim_end`: Unicode white space.
+priv fn trim_end(s: str) -> str {
+    let to: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let c = s.decode_char(at)
+        at += c.len
+        if !std.text.is_whitespace(c.c) { to = at }
+    }
+    s[..to].clone()
+}
+
+struct Run { from: u16, to: u16, style: str }
+
+/// One row as `label|text` (wide characters once, trailing blanks trimmed; `~` after the label marks
+/// a soft-wrapped row), then a line of `@x0-x1 style` runs when any cell is styled or linked.
+priv fn push_row(t: engine.terminal.Terminal, label: str, row: engine.grid.RowView, mut out: str) {
+    let text = ""
+    let runs: Vec<Run> = []
+    for x in 0..row.cols() {
+        let cell = row.cell(x)
+        if !cell.flags().contains(engine.cell.CellFlags.WIDE_SPACER) {
+            if t.grapheme(cell) is .Some(g) { text.push(g) } else { text.push_scalar(cell.char() ?? ' ') }
+        }
+        let style = describe(t, cell)
+        let n = runs.len()
+        if n > 0 && runs[n - 1].style == style { runs[n - 1].to = x } else { runs.push(Run { from: x, to: x, style }) }
+    }
+    out.push(label)
+    out.push(if row.wrapped() { "~|" } else { " |" })
+    out.push(trim_end(text))
+    out.push(match row.line_size() {
+        .Single => "",
+        .DoubleWidth => " double-width",
+        .DoubleHeightTop => " double-height-top",
+        .DoubleHeightBottom => " double-height-bottom",
+    })
+    out.push("\n")
+    let first = true
+    for i in 0..runs.len() {
+        if runs[i].style.is_empty() { continue }
+        out.push(if first { "     " } else { ";" })
+        out.push("@${runs[i].from}-${runs[i].to}")
+        out.push(runs[i].style)
+        first = false
+    }
+    if !first { out.push("\n") }
+}
+
+priv fn flag(on: bool) -> u8 { if on { 1 } else { 0 } }
+
+priv fn snapshot(t: engine.terminal.Terminal) -> str {
+    let out = ""
+    let c = t.cursor()
+    let shape = match c.shape {
+        .Block => "block",
+        .Underline => "underline",
+        .Bar => "bar",
+    }
+    let visible = if c.visible { "visible" } else { "hidden" }
+    let blinking = if c.blinking { " blinking" } else { "" }
+    out.push("cursor ${c.x},${c.y} $visible $shape$blinking\n")
+    let m = t.input_modes()
+    let mouse = match m.mouse {
+        .None => "none",
+        .X10 => "x10",
+        .Normal => "normal",
+        .ButtonEvent => "button",
+        .AnyEvent => "any",
+    }
+    let encoding = match m.mouse_encoding {
+        .X10 => "x10",
+        .Sgr => "sgr",
+        .Urxvt => "urxvt",
+        .Utf8 => "utf8",
+        .SgrPixels => "sgr-pixels",
+    }
+    out.push("modes alt=${flag(t.is_alt_screen())} sync=${flag(t.synchronized_output())}")
+    out.push(" app-cursor=${flag(m.app_cursor)} app-keypad=${flag(m.app_keypad)}")
+    out.push(" paste=${flag(m.bracketed_paste)} focus=${flag(m.focus_events)}")
+    out.push(" mouse=$mouse/$encoding kitty=${m.kitty_flags}\n")
+    out.push("title ${quoted(t.title())}\n")
+    let (start, _) = t.lines()
+    let history = t.history_len()
+    out.push("history $history\n")
+    for i in 0..history {
+        let label = "h${two(history - i)}"
+        if t.line_row(start + i) is .Some(row) { push_row(t, label, row, mut out) }
+    }
+    out.push("screen ${t.cols()}x${t.rows()}\n")
+    for y in 0..t.rows() { push_row(t, "0${two(y.to_u64())}", t.viewport_row(y), mut out) }
+    push_images(t, mut out)
+    out
+}
+
+/// `{:02}`
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `{:?}` of a string.
+priv fn quoted(s: str) -> str {
+    let out = "\""
+    let at: u64 = 0
+    while at < s.len() {
+        let c = s.decode_char(at)
+        out.push(if c.c == '\'' { "'" } else { engine.config.toml.escape_debug(c.c) })
+        at += c.len
+    }
+    out.push("\"")
+    out
+}
+
+/// When the stream left images: each visible placement in draw order, with an FNV-1a hash of
+/// the pixels it shows.
+priv fn push_images(t: engine.terminal.Terminal, mut out: str) {
+    if t.image_count() == 0 { return }
+    let placements: Vec<engine.image.ImagePlacement> = []
+    t.image_placements(mut placements)
+    out.push("images ${t.image_count()} placements ${placements.len()}\n")
+    for i in 0..placements.len() {
+        let p = placements[i]
+        out.push("  ${p.id}/${p.placement} at ${p.x},${p.y} ${p.cols}x${p.rows} z=${p.z} dest=${numbers(p.dest)} src=${numbers(p.src)}")
+        assert t.image(p.image) is .Some(_)
+        if t.image(p.image) is .Some(img) {
+            out.push(" image=${img.width}x${img.height} ")
+            out.push_hex_u64(fnv(img.rgba), 16)
+        }
+        out.push("\n")
+    }
+}
+
+priv fn numbers(v: [f32; 4]) -> str {
+    let out = engine.config.toml.show_float32(v[0])
+    for i in 1..4u64 {
+        out.push(",")
+        out.push(engine.config.toml.show_float32(v[i]))
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn fnv(bytes: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for b in bytes { h = (h ^ b.to_u64()) * 0x100_0000_01b3 }
+    h
+}
+
+priv fn check(name: str) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound, std.Malformed, std.Overflow } {
+    let file = engine.tests.common.fixture_text("tests/data/tui/$name.txt")?
+    let parts = std.text.split_once(file, MARKER)?
+    // By line, so a failure shows the line rather than two whole screens.
+    let (actual, expected) = (snapshot(replay(parts.before)?).split("\n"), parts.after.split("\n"))
+    for i in 0..std.num.min(actual.len(), expected.len()) { assert actual[i] == expected[i] }
+    assert actual.len() == expected.len()
+}
+
+test "alt screen" { provide { std.sys.Host } { check("alt-screen")? } }
+test "bce" { provide { std.sys.Host } { check("bce")? } }
+test "claude code" { provide { std.sys.Host } { check("claude-code")? } }
+test "declrmm" { provide { std.sys.Host } { check("declrmm")? } }
+test "image chafa kitty" { provide { std.sys.Host } { check("image-chafa-kitty")? } }
+test "image chafa sixel" { provide { std.sys.Host } { check("image-chafa-sixel")? } }
+test "image icat anim" { provide { std.sys.Host } { check("image-icat-anim")? } }
+test "image icat place" { provide { std.sys.Host } { check("image-icat-place")? } }
+test "image icat png" { provide { std.sys.Host } { check("image-icat-png")? } }
+test "image icat unicode" { provide { std.sys.Host } { check("image-icat-unicode")? } }
+test "image icat zlib" { provide { std.sys.Host } { check("image-icat-zlib")? } }
+test "image imgcat gif" { provide { std.sys.Host } { check("image-imgcat-gif")? } }
+test "image imgcat jpeg" { provide { std.sys.Host } { check("image-imgcat-jpeg")? } }
+test "image imgcat multipart" { provide { std.sys.Host } { check("image-imgcat-multipart")? } }
+test "image img2sixel" { provide { std.sys.Host } { check("image-img2sixel")? } }
+test "image timg kitty" { provide { std.sys.Host } { check("image-timg-kitty")? } }
+test "image timg sixel" { provide { std.sys.Host } { check("image-timg-sixel")? } }
+test "ink" { provide { std.sys.Host } { check("ink")? } }
+test "kitty keyboard alt" { provide { std.sys.Host } { check("kitty-keyboard-alt")? } }
+test "kitty keyboard main" { provide { std.sys.Host } { check("kitty-keyboard-main")? } }
+test "pending wrap" { provide { std.sys.Host } { check("pending-wrap")? } }
+test "pending wrap resize" { provide { std.sys.Host } { check("pending-wrap-resize")? } }
+test "pending wrap resize alt" { provide { std.sys.Host } { check("pending-wrap-resize-alt")? } }
+test "reflow" { provide { std.sys.Host } { check("reflow")? } }
+test "regions" { provide { std.sys.Host } { check("regions")? } }
+test "rep" { provide { std.sys.Host } { check("rep")? } }
+test "sync 2026" { provide { std.sys.Host } { check("sync-2026")? } }
+test "tabs resize" { provide { std.sys.Host } { check("tabs-resize")? } }
+test "wide erase" { provide { std.sys.Host } { check("wide-erase")? } }

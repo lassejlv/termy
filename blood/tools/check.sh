@@ -8,8 +8,8 @@ export PATH="$HOME/.blood/bin:$PATH"
 
 step() { printf '== %s\n' "$*"; "$@"; }
 
-# The app's C embeds its font with C23's #embed. blood/app/setup.sh installs clang 19 and the
-# libraries the app's tests link.
+# The app's C embeds its font with C23's #embed, so it needs the clang 19 that tools/setup.sh
+# installs.
 if [ -z "${BLOOD_CC:-}" ] && command -v clang-19 >/dev/null; then export BLOOD_CC=clang-19; fi
 
 mkdir -p .out

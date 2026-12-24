@@ -6,7 +6,7 @@ Every `blood` block here is compiled and tested by `blood/tools/check.sh`, so co
 
 ```sh
 blood/tools/setup.sh && export PATH="$HOME/.blood/bin:$PATH"   # once per machine
-blood/app/setup.sh                                            # as well, for the app: clang 19 and its libraries
+blood/app/setup.sh                                            # as well, to open the app: a display and its libraries
 blood/tools/check.sh                                          # everything, before a push
 cd blood && blood check && blood test engine/grid             # while working
 ```
