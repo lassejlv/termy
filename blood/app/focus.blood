@@ -36,3 +36,49 @@ priv fn drained(c: engine.terminal.Rgb, amount: f32) -> engine.terminal.Rgb {
     let grey = std.f32.round(y).to_u8()
     app.colors.mix(c, engine.terminal.Rgb { r: grey, g: grey, b: grey }, amount)
 }
+
+/// A style's amounts at strength 1: text, backgrounds, colour drained.
+priv fn preset(effect: engine.config.PaneFocusEffect) -> Option<[f32; 3]> {
+    match effect {
+        .Off => .None,
+        .SoftSpotlight => .Some([0.36, 0.12, 0.0]),
+        .Cinematic => .Some([0.52, 0.18, 0.34]),
+        .Minimal => .Some([0.22, 0.08, 0.0]),
+    }
+}
+
+/// How a pane without the keyboard steps back; none when the effect is off or has no strength.
+pub fn fade(window: engine.config.WindowConfig) -> Option<Fade> {
+    let k = std.f32.clamp(window.pane_focus_strength, 0.0, 2.0)
+    let .Some(a) = preset(window.pane_focus_effect) else { return .None }
+    if k <= std.f32.EPSILON { return .None }
+    .Some(Fade { text: std.f32.min(a[0] * k, 1.0), background: std.f32.min(a[1] * k, 1.0), drain: std.f32.min(a[2] * k, 1.0) })
+}
+
+priv fn at(effect: engine.config.PaneFocusEffect, strength: f32) -> Option<Fade> {
+    fade(engine.config.WindowConfig { pane_focus_effect: effect, pane_focus_strength: strength, ..engine.config.WindowConfig {} })
+}
+
+test "the styles scale with the strength and off fades nothing" {
+    assert at(.Off, 1.0) == .None
+    assert at(.Minimal, 0.0) == .None
+    let .Some(soft) = at(.SoftSpotlight, 0.6) else { assert false; return }
+    assert (soft.text - 0.216).abs() < 0.000001 && soft.drain == 0.0
+    let .Some(cinema) = at(.Cinematic, 1.0) else { assert false; return }
+    assert cinema.text > soft.text && cinema.drain > 0.0
+    // The strength stops at 2 and the amounts at 1.
+    let .Some(strong) = at(.Cinematic, 5.0) else { assert false; return }
+    assert strong.text == 1.0
+}
+
+test "text moves towards the background and cinematic drains colour" {
+    let black = engine.terminal.Rgb.new(0, 0, 0)
+    let red = engine.terminal.Rgb.new(200, 0, 0)
+    let .Some(soft) = at(.SoftSpotlight, 1.0) else { assert false; return }
+    assert soft.text(red, black) == engine.terminal.Rgb.new(128, 0, 0)
+    // The pane's background stays.
+    assert soft.background(black, black) == black
+    let .Some(cinema) = at(.Cinematic, 1.0) else { assert false; return }
+    let drained = cinema.text(red, black)
+    assert drained.g > 0 && drained.r < 128
+}

@@ -34,8 +34,66 @@ pub fn Sample.lines(s: Sample) -> [str; 4] {
     ]
 }
 
+/// Frames drawn since the last sample: how many, and the nanoseconds from the start of each to
+/// its encoding.
+@derive(Copy)
+struct Frames { count: u64 = 0, busy: u64 = 0, worst: u64 = 0 }
+
+/// Samples taken once a second while the overlay shows. It counts its window's frames itself.
+pub struct Meter {
+    /// When the current second began, and the process's CPU time then.
+    since: Option<(f64, Option<u64>)> = .None
+    sample: Sample = Sample {}
+    frames: Frames = Frames {}
+}
+
+/// The run loop drew a frame of the window in `took` nanoseconds.
+pub fn Meter.frame(mut m: Meter, took: u64) {
+    m.frames.count += 1
+    m.frames.busy += took
+    m.frames.worst = std.num.max(m.frames.worst, took)
+}
+
+/// Takes a sample once a second has passed; returns whether it did, and when the next is due.
+pub fn Meter.tick(mut m: Meter, now: f64) -> (bool, f64) needs { app.platform.stats.Sys, std.sys.Fs } {
+    let cpu = app.platform.stats.cpu_time()
+    let .Some((start, cpu_then)) = m.since else {
+        m.frames = Frames {}
+        m.since = .Some((now, cpu))
+        return (false, 1.0)
+    }
+    let span = now - start
+    if span < 1.0 { return (false, 1.0 - span) }
+    let frames = m.frames
+    m.frames = Frames {}
+    let used: u64 = if cpu is .Some(a) && cpu_then is .Some(b) { a.saturating_sub(b) } else { 0 }
+    m.sample = Sample {
+        fps: frames.count.to_f64() / span
+        frame_ms: frames.busy.to_f64() / 1.0e6 / std.num.max(frames.count, 1).to_f64()
+        worst_ms: frames.worst.to_f64() / 1.0e6
+        cpu: used.to_f64() / 1.0e9 / span * 100.0
+        memory: app.platform.stats.memory()
+    }
+    m.since = .Some((now, cpu))
+    (true, 1.0)
+}
+
 test "a sample reads as four lines" {
     let s = Sample { fps: 59.6, frame_ms: 1.234, worst_ms: 4.0, cpu: 3.25, memory: .Some(212 * 1_048_576) }
     assert s.lines() == ["60 fps", "Frame 1.2 ms, max 4.0", "CPU 3.2%", "Memory 212 MB"]
     assert Sample {}.lines()[3] == "Memory –"
+}
+
+test "the meter samples once a second" {
+    provide { app.platform.stats.Sys, std.sys.Host } {
+        let m = Meter {}
+        // The first second starts.
+        assert m.tick(10.0) == (false, 1.0)
+        m.frame(2_000_000)
+        m.frame(4_000_000)
+        assert !m.tick(10.4).0
+        assert m.tick(11.0) == (true, 1.0)
+        assert m.sample.memory is .Some(_)
+        assert m.sample.fps == 2.0 && m.sample.frame_ms == 3.0 && m.sample.worst_ms == 4.0
+    }
 }
