@@ -10,7 +10,8 @@ UI_LINUX_DEP_LIB("wayland-client");
 
 #include <signal.h>
 
-#define WL_CLIP_MAX              (4u * 1024u * 1024u)
+// Termy: 64 MB; a terminal's clipboard holds whole logs.
+#define WL_CLIP_MAX              (64u * 1024u * 1024u)
 #define WL_CLIP_TIMEOUT_NS       100000000uLL
 #define WL_CLIP_HARD_TIMEOUT_NS  500000000uLL
 #define WL_CLIP_WRITE_TIMEOUT_NS 200000000uLL
@@ -22,6 +23,8 @@ typedef struct WlClipOffer {
     struct wl_data_offer *offer;
     char                  mime[WL_CLIP_MIME_CAP];
     int                   rank;
+    // Termy: it is a list of files.
+    bool                  files;
 } WlClipOffer;
 
 typedef struct WlClipState {
@@ -157,6 +160,7 @@ static void wl_clip_offer_ev(void *d, struct wl_data_offer *offer, const char *m
     if (!cs || !offer || !mime) return;
     for (uint32_t i = 0u; i < WL_CLIP_PENDING_CAP; i++) {
         if (cs->pending_offers[i].offer == offer) {
+            cs->pending_offers[i].files |= strcmp(mime, "text/uri-list") == 0;
             wl_clip_record_mime(cs->pending_offers[i].mime, WL_CLIP_MIME_CAP, &cs->pending_offers[i].rank, mime);
             return;
         }
@@ -204,16 +208,21 @@ static void wl_clip_dd_offer(void *d, struct wl_data_device *dev, struct wl_data
     wl_data_offer_add_listener(id, &wl_clip_offer_l, cs);
 }
 
+// Termy: a drag over the window (termy_wayland.c). Upstream refused every one.
+static void wl_dnd_enter(LinuxShell *s, struct wl_data_offer *offer, uint32_t serial, bool files, wl_fixed_t x, wl_fixed_t y);
+static void wl_dnd_at(LinuxShell *s, wl_fixed_t x, wl_fixed_t y);
+static void wl_dnd_drop(LinuxShell *s);
+
 static void wl_clip_dd_enter(void *d, struct wl_data_device *dev, uint32_t ser, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *id) {
-    (void)dev; (void)sf; (void)x; (void)y;
+    (void)dev; (void)sf;
     WlClipState *cs = (WlClipState *)d;
     if (!cs) { if (id) wl_data_offer_destroy(id); return; }
     if (cs->dnd_offer && cs->dnd_offer != id) wl_data_offer_destroy(cs->dnd_offer);
     cs->dnd_offer = id;
-    if (id) {
-        (void)wl_clip_take_pending(cs, id, NULL, NULL);
-        wl_data_offer_accept(id, ser, NULL);
-    }
+    bool files = false;
+    for (uint32_t i = 0u; i < WL_CLIP_PENDING_CAP; i++) files |= id && cs->pending_offers[i].offer == id && cs->pending_offers[i].files;
+    if (id) (void)wl_clip_take_pending(cs, id, NULL, NULL);
+    wl_dnd_enter((LinuxShell *)cs->owner, id, ser, files, x, y);
 }
 
 static void wl_clip_dd_leave(void *d, struct wl_data_device *dev) {
@@ -222,12 +231,20 @@ static void wl_clip_dd_leave(void *d, struct wl_data_device *dev) {
     if (cs && cs->dnd_offer) {
         wl_data_offer_destroy(cs->dnd_offer);
         cs->dnd_offer = NULL;
+        ((LinuxShell *)cs->owner)->w.dnd = NULL;
     }
 }
 static void wl_clip_dd_motion(void *d, struct wl_data_device *dev, uint32_t tm, wl_fixed_t x, wl_fixed_t y) {
-    (void)d; (void)dev; (void)tm; (void)x; (void)y;
+    (void)dev; (void)tm;
+    WlClipState *cs = (WlClipState *)d;
+    if (cs) wl_dnd_at((LinuxShell *)cs->owner, x, y);
 }
-static void wl_clip_dd_drop(void *d, struct wl_data_device *dev) { (void)d; (void)dev; }
+static void wl_clip_dd_drop(void *d, struct wl_data_device *dev) {
+    WlClipState *cs = (WlClipState *)d;
+    if (!cs) return;
+    wl_dnd_drop((LinuxShell *)cs->owner);
+    wl_clip_dd_leave(d, dev);
+}
 
 static void wl_clip_dd_selection(void *d, struct wl_data_device *dev, struct wl_data_offer *id) {
     (void)dev;
@@ -343,6 +360,8 @@ static void wl_clip_ensure_device(LinuxShell *s) {
     if (cs->dev) wl_data_device_add_listener(cs->dev, &wl_clip_dd_l, cs);
 }
 
+#include "termy_wayland.c"
+
 UI_LINUX_INTERNAL void sync_wayland_min_size(LinuxShell *s) {
     if (!s || s->kind != UI_SURFACE_WAYLAND || !s->xdg_top) return;
     float ui_sc = ui_scale_of(s);
@@ -446,13 +465,24 @@ static const struct wl_keyboard_listener kbd_l = {
 };
 
 static void ptr_enter(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y) {
-    (void)p; (void)ser; (void)sf;
+    (void)p; (void)sf;
     LinuxShell *s = d;
     double us = (double)ui_scale_of(s);
     s->ptr_x = wl_fixed_to_double(x) / us;
     s->ptr_y = wl_fixed_to_double(y) / us;
+    // Termy: the pointer takes our shape, and what it is over hears of it.
+    s->w.ptr_serial = ser;
+    s->w.ptr_inside = true;
+    (void)wl_apply_cursor(s);
+    push_point(s, EV_MOVE, s->xkb_st ? xkb_mods(s->xkb_st) : 0u, s->ptr_x, s->ptr_y);
 }
-static void ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf) { (void)d; (void)p; (void)ser; (void)sf; }
+// Termy: outside the window, as the Mac host reports it, so nothing stays hovered.
+static void ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf) {
+    (void)p; (void)ser; (void)sf;
+    LinuxShell *s = d;
+    s->w.ptr_inside = false;
+    push_point(s, EV_MOVE, 0u, -1.0, -1.0);
+}
 static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
     (void)p; (void)t;
     LinuxShell *s = d;
@@ -465,7 +495,10 @@ static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, 
 static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, uint32_t button, uint32_t state) {
     (void)p; (void)t;
     LinuxShell *s = d;
-    if (state == WL_POINTER_BUTTON_STATE_PRESSED) wl_clip_set_serial(s, ser);
+    if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+        wl_clip_set_serial(s, ser);
+        s->w.press_serial = ser;
+    }
     // Termy: every button Termy's mouse code knows (BTN_LEFT, RIGHT, MIDDLE, SIDE, EXTRA).
     uint32_t bits;
     switch (button) {
@@ -512,6 +545,7 @@ static void release_wl_keyboard(LinuxShell *s) {
 
 static void release_wl_pointer(LinuxShell *s) {
     if (!s->wl_ptr) return;
+    wl_termy_close_pointer(s);
     if (s->wl_seat_ver >= 3u) wl_pointer_release(s->wl_ptr);
     else wl_pointer_destroy(s->wl_ptr);
     s->wl_ptr = NULL;
@@ -575,6 +609,7 @@ static void wl_surf_enter(void *d, struct wl_surface *surf, struct wl_output *o)
         if (s->wl_out[i] == o) {
             s->active_out = i;
             s->has_active_out = true;
+            wl_output_scale_changed(s);
             break;
         }
     }
@@ -598,9 +633,11 @@ static void top_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h,
     s->pending_w = w;
     s->pending_h = h;
     s->pending_full = false;
+    s->w.pending_max = false;
     const uint32_t *st;
     wl_array_for_each(st, states) {
         if (*st == XDG_TOPLEVEL_STATE_FULLSCREEN) s->pending_full = true;
+        if (*st == XDG_TOPLEVEL_STATE_MAXIMIZED) s->w.pending_max = true;
     }
 }
 static void top_close(void *d, struct xdg_toplevel *t) {
@@ -612,7 +649,9 @@ static const struct xdg_toplevel_listener top_l = { .configure = top_configure, 
 static void surf_configure(void *d, struct xdg_surface *xs, uint32_t ser) {
     LinuxShell *s = d;
     xdg_surface_ack_configure(xs, ser);
+    if (s->fullscreen != s->pending_full || s->maximized != s->w.pending_max) termy_note(s, UI_NOTE_MOVED, 0, 0, NULL, 0u);
     s->fullscreen = s->pending_full;
+    s->maximized = s->w.pending_max;
     s->configured = true;
     if (s->pending_w > 0 && s->pending_h > 0) {
         float ui_sc = ui_scale_of(s);
@@ -719,6 +758,7 @@ static const struct zxdg_toplevel_decoration_v1_listener deco_l = { .configure =
 
 static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const char *iface, uint32_t ver) {
     LinuxShell *s = d;
+    if (wl_termy_global(s, reg, name, iface, ver)) return;
     if (strcmp(iface, wl_compositor_interface.name) == 0 && !s->wl_comp) {
         uint32_t bind_ver = ver < 4u ? ver : 4u;
         s->wl_comp = wl_registry_bind(reg, name, &wl_compositor_interface, bind_ver);
@@ -735,7 +775,7 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
     } else if (strcmp(iface, wl_data_device_manager_interface.name) == 0) {
         WlClipState *cs = wl_clip_find(s);
         if (cs && !cs->mgr) {
-            uint32_t bind_ver = ver < 2u ? ver : 2u;
+            uint32_t bind_ver = ver < 3u ? ver : 3u; // Termy: 3 is where a drop is told to be a copy
             cs->mgr = wl_registry_bind(reg, name, &wl_data_device_manager_interface, bind_ver);
             if (cs->mgr) {
                 cs->mgr_ver = bind_ver;
@@ -749,6 +789,7 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
             s->wl_seat_ver = bind_ver;
             wl_seat_add_listener(s->wl_seat, &seat_l, s);
             wl_clip_ensure_device(s);
+            wl_prim_ensure_device(s);
         }
     } else if (strcmp(iface, wl_output_interface.name) == 0 && s->out_n < MAX_OUTPUTS && ver >= 2u) {
         struct wl_output *out = wl_registry_bind(reg, name, &wl_output_interface, 2);
@@ -776,6 +817,7 @@ static void app_id_of(const char *title, char *out, size_t cap) {
 
 UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
     wl_clip_release(s);
+    wl_termy_close(s);
 #if UI_LINUX_HAS_TEXT_INPUT
     if (s->ti) { zwp_text_input_v3_destroy(s->ti); s->ti = NULL; }
     if (s->ti_mgr) { zwp_text_input_manager_v3_destroy(s->ti_mgr); s->ti_mgr = NULL; }
@@ -852,6 +894,7 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
     xdg_toplevel_add_listener(s->xdg_top, &top_l, s);
     char app_id[256];
     app_id_of(s->title, app_id, sizeof(app_id));
+    if (termy_app_id()) snprintf(app_id, sizeof(app_id), "%s", termy_app_id());
     xdg_toplevel_set_title(s->xdg_top, s->title);
     xdg_toplevel_set_app_id(s->xdg_top, app_id);
     if (s->deco_mgr) {
@@ -877,6 +920,7 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
             wl_region_destroy(empty);
         }
     }
+    wl_termy_open(s);
     wl_surface_commit(s->wl_surf);
     for (int i = 0; i < 50 && !s->configured; i++) {
         if (wl_display_roundtrip(s->wl_dpy) < 0) goto fail;
@@ -1035,6 +1079,7 @@ UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMe
         if (!found) return 0u;
     }
     float sc = s->out_scale[idx] > 0 ? (float)s->out_scale[idx] : 1.0f;
+    if (s->w.frac_120 > 0u) sc = s->scale; // Termy
     float w_pt = (float)s->out_w_px[idx] / sc;
     float h_pt = (float)s->out_h_px[idx] / sc;
     memset(out, 0, sizeof(*out));

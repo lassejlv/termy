@@ -698,15 +698,11 @@ priv fn slot_window_info<WinId, Msg>(r: ui.app.Runner<WinId, Msg>, ix: u64) -> u
     let w = r.live[ix].session.scene.slab.v.vw
     let h = r.live[ix].session.scene.slab.v.vh
     let fallback = if r.headless { backing_scale_f32(r.headless_scale) } else { 1.0 }
-    let scale = if r.live[ix].sh.is_open() {
-        match r.live[ix].sh.window_display() {
-            .Some(dm) => if dm.scale > 0.0 && std.f32.is_finite(dm.scale) { dm.scale } else { fallback }
-            .None => fallback
-        }
-    } else {
-        fallback
-    }
-    ui.WindowInfo { w, h, scale, focused: r.live[ix].focused }
+    // Termy: the host knows its scale; upstream asked for the whole display on every turn, which on
+    // X11 is a dozen round trips.
+    let state = r.live[ix].sh.state()
+    let scale = if state.scale > 0.0 && std.f32.is_finite(state.scale) { state.scale } else { fallback }
+    ui.WindowInfo { w, h, scale, focused: r.live[ix].focused, full_screen: state.full_screen, maximized: state.maximized, left: state.left, right: state.right, top: state.top }
 }
 
 @budget(max_heap_allocs: 0)
@@ -1196,7 +1192,8 @@ priv fn compute_wait_ms<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> u64 {
         r.idle_wait_ms
     }
     // Cap multi-window wait so secondary windows without a shared wake queue do not stall indefinitely.
-    if r.live.len() > 1u64 && cap > ui.app.ACTIVE_WAIT_MS {
+    // Termy: Linux waits for all windows at once.
+    if r.live.len() > 1u64 && !std.os.linux() && cap > ui.app.ACTIVE_WAIT_MS {
         cap = ui.app.ACTIVE_WAIT_MS
     }
     let best = ui.Wakeup.wait_ms(r.sh.wakeup(), r.now_ns(), cap)
@@ -2190,6 +2187,7 @@ pub fn Runner.poll_and_begin_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut
                 }
                 wi += 1u64
             }
+            if std.os.linux() && !r.headless { ui.WindowHost.wait(wait_ms); wait_ms = 0u64 }
             let has_parked = !r.live_parked.is_empty()
             let pool_id = r.live_pool.box_id()
             wi = 0u64

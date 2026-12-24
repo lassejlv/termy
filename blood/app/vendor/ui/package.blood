@@ -28,7 +28,7 @@ Package {
         linux: Link {
             c_sources: ["linux/shell_linux.c", "linux/wgpu_linux.c", "linux/text_linux.c", "linux/a11y_linux.c", "linux/protocols_linux.c"]
             include_dirs: ["linux", "linux/third_party", "mac"]
-            c_flags: ["-std=c23", "-I/usr/include/freetype2", "-I/usr/include/harfbuzz", "-I/usr/local/include"]
+            c_flags: ["-std=c23", "-I/usr/include/freetype2", "-I/usr/include/harfbuzz", "-I/usr/local/include", "-I/usr/include/dbus-1.0", "-I/usr/lib/x86_64-linux-gnu/dbus-1.0/include", "-I/usr/lib/aarch64-linux-gnu/dbus-1.0/include", "-I/usr/lib/dbus-1.0/include"]
             libs: [
                 "m",
                 "optional=wayland-client",
@@ -36,6 +36,8 @@ Package {
                 "optional=xcb",
                 "optional=xcb-randr",
                 "optional=xcb-imdkit",
+                "optional=xcb-cursor",
+                "optional=wayland-cursor",
                 "optional=wgpu_native",
                 "optional=harfbuzz",
                 "optional=fontconfig",

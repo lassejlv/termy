@@ -32,6 +32,13 @@ UI_LINUX_DEP_LIB("xcb-randr");
 #define UI_LINUX_SHELL_UNITY 1
 #endif
 #include "shell_linux.h"
+// Termy: themed pointer shapes.
+#if UI_LINUX_HAS_XCB_CURSOR
+UI_LINUX_DEP_LIB("xcb-cursor");
+#endif
+#if UI_LINUX_HAS_WL_CURSOR
+UI_LINUX_DEP_LIB("wayland-cursor");
+#endif
 
 _Static_assert(EV_TICK == UI_INBOX_EV_TICK, "EV_TICK must match UI_INBOX_EV_TICK");
 _Static_assert(EV_RESIZE == UI_INBOX_EV_RESIZE, "EV_RESIZE must match UI_INBOX_EV_RESIZE");
@@ -353,6 +360,15 @@ static void compute_wayland_gpu_dims(
 
 static void wayland_gpu_dims(LinuxShell *s, float es, uint32_t *gw_out, uint32_t *gh_out, float *es_out) {
     int32_t want_bs = 1;
+    if (s->w.viewport) {
+        // Termy: buffers in whole pixels at any scale; the viewport names the surface's size.
+        float us = ui_scale_of(s);
+        *gw_out = s->w_pt;
+        *gh_out = s->h_pt;
+        *es_out = es;
+        wp_viewport_set_destination(s->w.viewport, (int32_t)fmaxf(1.0f, roundf((float)s->w_pt * us)), (int32_t)fmaxf(1.0f, roundf((float)s->h_pt * us)));
+        return;
+    }
     compute_wayland_gpu_dims(s->w_pt, s->h_pt, es, s->wl_comp_ver, s->scale, gw_out, gh_out, es_out, &want_bs);
     if (s->wl_surf && s->wl_comp_ver >= 3u && s->wl_buffer_scale != want_bs) {
         wl_surface_set_buffer_scale(s->wl_surf, want_bs);
@@ -480,6 +496,13 @@ static int32_t named_key_code(xkb_keysym_t sym) {
         case XKB_KEY_End: case XKB_KEY_KP_End: return 0xF72B;
         case XKB_KEY_Page_Up: case XKB_KEY_KP_Page_Up: return 0xF72C;
         case XKB_KEY_Page_Down: case XKB_KEY_KP_Page_Down: return 0xF72D;
+        // Termy: AppKit's codes for the rest of the row, and two of our own for the lock keys.
+        case XKB_KEY_Print: case XKB_KEY_Sys_Req: return 0xF72E;
+        case XKB_KEY_Scroll_Lock: return 0xF72F;
+        case XKB_KEY_Pause: case XKB_KEY_Break: return 0xF730;
+        case XKB_KEY_Menu: return 0xF735;
+        case XKB_KEY_Caps_Lock: return 0xF7F0;
+        case XKB_KEY_Num_Lock: return 0xF7F1;
         default: return 0;
     }
 }
@@ -525,7 +548,7 @@ static uint32_t modifier_of(xkb_keysym_t sym, bool *is_modifier) {
         case XKB_KEY_Control_L: case XKB_KEY_Control_R: return MOD_PRIMARY;
         case XKB_KEY_Alt_L: case XKB_KEY_Alt_R: case XKB_KEY_Meta_L: case XKB_KEY_Meta_R: return MOD_ALT;
         case XKB_KEY_Super_L: case XKB_KEY_Super_R: return MOD_SUPER;
-        case XKB_KEY_Hyper_L: case XKB_KEY_Hyper_R: case XKB_KEY_Caps_Lock: case XKB_KEY_Num_Lock:
+        case XKB_KEY_Hyper_L: case XKB_KEY_Hyper_R:
         case XKB_KEY_ISO_Level3_Shift: case XKB_KEY_ISO_Level5_Shift: return 0u;
         default: *is_modifier = false; return 0u;
     }
@@ -646,9 +669,18 @@ UI_LINUX_INTERNAL void key_up(LinuxShell *s, uint32_t key) {
 }
 
 #ifdef UI_LINUX_SHELL_UNITY
+#include "termy_linux.c"
 #include "wayland_linux.c"
 #include "x11_linux.c"
 #include "x11_ime.c"
+static int ms_until(uint64_t when, uint64_t now) {
+    if (when <= now) return 0;
+    uint64_t ms = (when - now + 999999uLL) / 1000000uLL;
+    return ms > 2000u ? 2000 : (int)ms;
+}
+
+#include "termy_dbus.c"
+#include "termy_window.c"
 #endif
 
 // --- Shared dispatch -------------------------------------------------------------------------
@@ -765,6 +797,7 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
     }
     s->w_pt = w == 0uLL ? 800u : (w > 16384uLL ? 16384u : (uint32_t)w);
     s->h_pt = h == 0uLL ? 600u : (h > 16384uLL ? 16384u : (uint32_t)h);
+    termy_take_options(s);
     s->ui_scale = 1.0f;
     s->script_len = 240;
     s->rep_rate = 25;
@@ -796,6 +829,7 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
     } else {
         const char *wl = getenv("WAYLAND_DISPLAY");
         const char *x = getenv("DISPLAY");
+        prefs_begin();
         ok = (wl && wl[0] && open_wayland(s)) || (x && x[0] && open_x11(s));
         if (!ok) fprintf(stderr, "ui linux: no Wayland (WAYLAND_DISPLAY) or X11 (DISPLAY) display to open a window on\n");
     }
@@ -815,6 +849,7 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
         g_linux_shell_at[slot] = s;
         g_linux_resize_synthetic[slot] = false;
         pthread_mutex_unlock(&g_linux_slot_mu);
+        if (s->kind != UI_SURFACE_HEADLESS) prefs_catch_up(s);
     }
     return handle;
 }
@@ -839,12 +874,6 @@ static uint64_t headless_next_event(LinuxShell *s, HostEvent *ev_buf) {
     }
     ev_buf[0] = ev;
     return 1;
-}
-
-static int ms_until(uint64_t when, uint64_t now) {
-    if (when <= now) return 0;
-    uint64_t ms = (when - now + 999999uLL) / 1000000uLL;
-    return ms > 2000u ? 2000 : (int)ms;
 }
 
 static void sleep_or_wake(LinuxShell *s, int timeout) {
@@ -963,7 +992,8 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
     pthread_mutex_unlock(&s->mu);
     if (drive_ticks && s->next_tick_ns == 0uLL) s->next_tick_ns = now;
     if (empty && !ui_shell_core_is_closing(&s->core)) {
-        int timeout = wait_ms > 2000u ? 2000 : (int)wait_ms;
+        // Termy: an idle window sleeps as long as it was asked to; upstream woke every 2 s.
+        int timeout = wait_ms > 60000u ? 60000 : (int)wait_ms;
         if (drive_ticks) {
             int t = ms_until(s->next_tick_ns, now);
             if (t < timeout) timeout = t;
@@ -1210,6 +1240,7 @@ static void destroy_shell(LinuxShell *s, bool save_png) {
     ui_gpu_destroy(s->gpu);
     teardown_wayland(s);
     teardown_x11(s);
+    termy_free(s);
     if (s->compose) xkb_compose_state_unref(s->compose);
     if (s->compose_table) xkb_compose_table_unref(s->compose_table);
     if (s->xkb_ctx) xkb_context_unref(s->xkb_ctx);
@@ -1224,6 +1255,7 @@ static void destroy_shell(LinuxShell *s, bool save_png) {
         }
     }
     pthread_mutex_unlock(&g_linux_slot_mu);
+    if (s->bar_state != 0u || s->bar_count != 0u) launcher_update(); // Termy: without this window
     if (s->mu_init) pthread_mutex_destroy(&s->mu);
     free(s);
 }
@@ -1426,13 +1458,6 @@ uint64_t blood_ui_set_min_size(uint64_t host, float min_w_pt, float min_h_pt) {
     sync_wayland_min_size(s);
     sync_x11_min_size(s);
     return 1u;
-}
-
-uint64_t blood_ui_set_cursor(uint64_t host, uint32_t kind) {
-    if (kind > UI_CURSOR_RESIZE_NS) return 0u;
-    BORROW_SHELL(s, host);
-    if (!s || s->dead) return 0u;
-    return s->kind == UI_SURFACE_HEADLESS ? 1u : 0u;
 }
 
 uint64_t blood_ui_set_overlay_hits(uint64_t host, const ClipRect *rects, uint64_t rects_len, uint64_t blocking_len) {
@@ -1746,11 +1771,6 @@ uint64_t blood_ui_unwatch_fd(uint64_t watch) { (void)watch; return 0u; }
 uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *features, uint64_t features_len) {
     (void)host; (void)face; (void)features; (void)features_len; return 0uLL;
 }
-void blood_ui_wait(uint64_t wait_ms) {
-    if (wait_ms == 0uLL || tl_linux_in_live_cb) return;
-    int timeout = wait_ms > 2000uLL ? 2000 : (int)wait_ms;
-    (void)poll(NULL, 0, timeout);
-}
 
 #ifndef UI_LINUX_SHELL_UNITY
 UI_LINUX_INTERNAL uint64_t wayland_clipboard_read(LinuxShell *s, uint8_t *out, uint64_t cap);
@@ -1772,7 +1792,7 @@ uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out, uint64_t cap) {
 
 uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t len) {
     BORROW_SHELL(s, host);
-    if (!s || s->dead || (len > 0uLL && !text) || len > (4uLL * 1024uLL * 1024uLL)) return 0uLL;
+    if (!s || s->dead || (len > 0uLL && !text) || len > (64uLL * 1024uLL * 1024uLL)) return 0uLL;
     if (len > 0uLL && ui_utf8_clamp(text, (size_t)len, (size_t)len) != (size_t)len) return 0uLL;
     if (s->kind == UI_SURFACE_WAYLAND) return wayland_clipboard_write(s, text, (size_t)len);
     if (s->kind == UI_SURFACE_XCB) return x11_clipboard_write(s, text, (size_t)len);

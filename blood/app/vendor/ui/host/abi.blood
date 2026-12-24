@@ -558,8 +558,8 @@ pub extern service WindowHost {
     /// Brings the window forward with the keyboard.
     fn raise(host: u64) -> u64 = "blood_ui_raise"
     fn request_attention(host: u64, on: u64) -> u64 = "blood_ui_request_attention"
-    /// Fills `out` with the points the frame's own controls take at the left, right and top;
-    /// answers bit 0 for a window, bit 1 full screen, bit 2 maximized.
+    /// Fills `out` with the points the frame's own controls take at the left, right and top, and the
+    /// device pixels a point; answers bit 0 for a window, bit 1 full screen, bit 2 maximized.
     fn window_state(host: u64, mut out: [f32]) -> u64 = "blood_ui_window_state"
     /// 20 numbers in physical desktop pixels: frame x, y, content x, y, w, h, scale in millionths,
     /// bits (maximized, minimized, full screen, has restore, has display, has work area), then

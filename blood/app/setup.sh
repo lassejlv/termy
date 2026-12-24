@@ -15,7 +15,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 sudo apt-get update -qq
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
     clang-19 lld-19 lld \
-    libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libxcb-imdkit-dev \
+    libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libxcb-imdkit-dev libxcb-cursor-dev libdbus-1-dev \
     libfreetype-dev libharfbuzz-dev libfontconfig-dev \
     mesa-vulkan-drivers xvfb openbox xdotool xclip wmctrl imagemagick \
     fonts-dejavu-core fonts-noto-cjk fonts-noto-color-emoji >/dev/null

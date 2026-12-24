@@ -281,14 +281,16 @@ pub struct WindowState {
     left: f32 = 0.0
     right: f32 = 0.0
     top: f32 = 0.0
+    /// Device pixels a point; 0 when there is no window.
+    scale: f32 = 0.0
 }
 
 @budget(max_heap_allocs: 0)
 pub fn Window.state(sh: ui.Window) -> ui.WindowState needs { ui.WindowHost } {
     if !ok(sh) { return ui.WindowState {} }
-    let at: [f32; 3] = [0.0; 3]
+    let at: [f32; 4] = [0.0; 4]
     let bits = ui.WindowHost.window_state(sh.core.host_handle(), mut at)
-    ui.WindowState { full_screen: bits & 2u64 != 0u64, maximized: bits & 4u64 != 0u64, left: at[0u64], right: at[1u64], top: at[2u64] }
+    ui.WindowState { full_screen: bits & 2u64 != 0u64, maximized: bits & 4u64 != 0u64, left: at[0u64], right: at[1u64], top: at[2u64], scale: at[3u64] }
 }
 
 /// The screens there are now, the primary one marked. Empty when the desktop does not say.

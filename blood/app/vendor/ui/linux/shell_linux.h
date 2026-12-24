@@ -13,6 +13,15 @@
 #if UI_LINUX_HAS_TEXT_INPUT
 #include "third_party/text-input-unstable-v3-client-protocol.h"
 #endif
+// Termy.
+#include "third_party/cursor-shape-v1-client-protocol.h"
+#include "third_party/tablet-unstable-v2-client-protocol.h"
+#include "third_party/primary-selection-unstable-v1-client-protocol.h"
+#include "third_party/xdg-activation-v1-client-protocol.h"
+#include "third_party/fractional-scale-v1-client-protocol.h"
+#include "third_party/viewporter-client-protocol.h"
+#include "third_party/ext-background-effect-v1-client-protocol.h"
+#include "third_party/org-kde-kwin-blur-client-protocol.h"
 #include "../ui_host_table.h"
 #include "../ui_shell_core.h"
 #include <errno.h>
@@ -25,6 +34,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -33,6 +43,23 @@
 #include <wayland-client.h>
 #include <xcb/xcb.h>
 #include <xcb/xcbext.h>
+// Termy: themed pointer shapes.
+#if defined(__has_include)
+#  if __has_include(<xcb/xcb_cursor.h>)
+#    define UI_LINUX_HAS_XCB_CURSOR 1
+#    include <xcb/xcb_cursor.h>
+#  endif
+#  if __has_include(<wayland-cursor.h>)
+#    define UI_LINUX_HAS_WL_CURSOR 1
+#    include <wayland-cursor.h>
+#  endif
+#endif
+#ifndef UI_LINUX_HAS_XCB_CURSOR
+#  define UI_LINUX_HAS_XCB_CURSOR 0
+#endif
+#ifndef UI_LINUX_HAS_WL_CURSOR
+#  define UI_LINUX_HAS_WL_CURSOR 0
+#endif
 #if !defined(UI_LINUX_HAS_XRANDR) && defined(__has_include)
 #  if __has_include(<xcb/randr.h>)
 #    define UI_LINUX_HAS_XRANDR 1
@@ -250,6 +277,76 @@ typedef struct LinuxShell {
     UiImeCommitQueue ime_commits;
 #endif
 
+    // Termy: what the app has not been told yet (termy_linux.c), oldest first.
+    struct TermyNote *notes, *notes_last;
+    // Termy: the pointer's shape, and window states beside full screen.
+    uint32_t cursor;
+    bool     maximized, minimized;
+    // Termy: how the window opened (blood_ui_next_window).
+    bool     placed, inactive, transparent, open_maximized, open_full;
+    int32_t  place_x, place_y;
+    uint32_t place_w, place_h;
+    // Termy: the window's part of the launcher icon (termy_dbus.c).
+    uint32_t bar_state, bar_percent, bar_count;
+    // Termy: X11 (termy_x11.c).
+    struct {
+        xcb_atom_t max_h, max_v, hidden, moveresize, active, change_state, frame_extents, user_time;
+        xcb_atom_t dnd_enter, dnd_position, dnd_status, dnd_leave, dnd_drop, dnd_finished, dnd_types, dnd_copy, uri_list;
+        xcb_atom_t xsettings, xsettings_prop;
+        xcb_window_t xsettings_win;
+        xcb_cursor_t cursors[UI_CURSOR_LAST + 1u];
+#if UI_LINUX_HAS_XCB_CURSOR
+        xcb_cursor_context_t *cursor_ctx;
+#endif
+        // The session named a font size, so every display has one scale.
+        bool           one_scale;
+        xcb_colormap_t cmap;
+        xcb_visualid_t visual;
+        uint8_t        depth;
+        xcb_window_t   dnd_from;
+        uint32_t       dnd_version;
+        bool           dnd_files, dnd_dropped;
+        int32_t        dnd_x, dnd_y;
+    } x;
+    // Termy: Wayland (termy_wayland.c).
+    struct {
+        struct wp_cursor_shape_manager_v1 *shape_mgr;
+        struct wp_cursor_shape_device_v1  *shape_dev;
+#if UI_LINUX_HAS_WL_CURSOR
+        struct wl_shm           *shm;
+        struct wl_cursor_theme  *theme;
+        int32_t                  theme_scale;
+        struct wl_surface       *cursor_surf;
+#endif
+        uint32_t ptr_serial, press_serial;
+        bool     ptr_inside;
+        struct xdg_activation_v1 *activation;
+        bool     attention;
+        struct wp_fractional_scale_manager_v1 *frac_mgr;
+        struct wp_fractional_scale_v1         *frac;
+        struct wp_viewporter    *viewporter;
+        struct wp_viewport      *viewport;
+        uint32_t frac_120;
+        struct ext_background_effect_manager_v1 *effect_mgr;
+        struct ext_background_effect_surface_v1 *effect;
+        bool     effect_blurs;
+        struct org_kde_kwin_blur_manager *kwin_mgr;
+        struct org_kde_kwin_blur         *kwin_blur;
+        bool     blur;
+        struct zwp_primary_selection_device_manager_v1 *prim_mgr;
+        struct zwp_primary_selection_device_v1 *prim_dev;
+        struct zwp_primary_selection_source_v1 *prim_src;
+        struct zwp_primary_selection_offer_v1  *prim_offer;
+        char     prim_mime[64];
+        int      prim_rank;
+        uint8_t *prim_buf;
+        size_t   prim_len;
+        struct wl_data_offer *dnd;
+        bool     dnd_files;
+        double   dnd_x, dnd_y;
+        bool     pending_max;
+    } w;
+
     // Headless telemetry: frames by kind, and GPU submit samples (microseconds).
     uint32_t  paint_n, relayout_n, rebuild_n;
     uint64_t  gpu_us[BENCH_MAX];
@@ -335,5 +432,12 @@ UI_LINUX_INTERNAL uint64_t x11_set_window_level(LinuxShell *s, uint64_t level);
 UI_LINUX_INTERNAL uint64_t x11_toggle_fullscreen(LinuxShell *s);
 UI_LINUX_INTERNAL void     x11_set_title(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t fill_x11_display(LinuxShell *s, bool at_pointer, UiDisplayMetrics *out);
+
+// Termy (termy_linux.c, termy_x11.c, termy_wayland.c, termy_dbus.c).
+UI_LINUX_INTERNAL void     termy_note(LinuxShell *s, uint32_t kind, int32_t a, int32_t b, const char *strings, size_t len);
+UI_LINUX_INTERNAL void     termy_note_uris(LinuxShell *s, const uint8_t *list, size_t len, double x_pt, double y_pt);
+UI_LINUX_INTERNAL void     termy_free(LinuxShell *s);
+UI_LINUX_INTERNAL const char *termy_app_id(void);
+UI_LINUX_INTERNAL const char *const *termy_cursor_names(uint32_t kind);
 
 #endif // UI_LINUX_HAS_SHELL
