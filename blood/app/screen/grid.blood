@@ -35,17 +35,17 @@ pub struct GridRow {
 @derive(Copy)
 pub struct Scaling { x: f32 = 1.0, y: f32 = 1.0, dy: f32 = 0.0, dx: f32 = 0.0 }
 
-/// Paints the row's fills into the open group, the row's top left at the group's.
-pub fn GridRow.paint_fills<Msg>(r: GridRow, mut v: ui.View<Msg>, m: app.metrics.Metrics, k: Scaling) {
+/// Paints the row's fills, its top left at the block's.
+priv fn GridRow.paint_fills(r: GridRow, mut p: ui.BlockPaint, m: app.metrics.Metrics, k: Scaling) {
     for f in r.fills {
         let x = f.start.to_f32() * m.cell_w * k.x
         let w = (f.end - f.start).to_f32() * m.cell_w * k.x
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, k.dy, w, m.cell_h * k.y), fill: f.color })
+        p.rect(ui.PaintRect { at: ui.Rect.new(x, k.dy, w, m.cell_h * k.y), fill: f.color })
     }
 }
 
-/// Paints the row's line and pinned cells into the open group.
-pub fn GridRow.paint_text<Msg>(r: GridRow, mut v: ui.View<Msg>, m: app.metrics.Metrics, k: Scaling) {
+/// Paints what of the row's line and pinned cells reaches the first `width` points.
+priv fn GridRow.paint_text(r: GridRow, mut p: ui.BlockPaint, m: app.metrics.Metrics, k: Scaling, width: f32) {
     let cw = m.cell_w * k.x
     let h = m.cell_h * k.y
     // A double-width row's glyphs are twice as wide and no taller.
@@ -57,75 +57,58 @@ pub fn GridRow.paint_text<Msg>(r: GridRow, mut v: ui.View<Msg>, m: app.metrics.M
         let x = k.dx + s.col.to_f32() * cw
         // A slanted glyph leans out of its cell, so the run is a cell wider than its columns.
         let w = (s.end - s.start + 1).to_f32() * cw
-        let _ = v.paint_text(r.text[s.start..s.end], ui.PaintText {
+        if x >= width || x + w <= 0.0 { continue }
+        p.text(r.text[s.start..s.end], ui.PaintText {
             at: ui.Rect.new(x, k.dy, w, h), color: s.color, font: style.font(), cell_w: cw / stretch, stretch_x: stretch
         })
     }
     for c in r.cells {
+        let x = k.dx + c.col.to_f32() * cw
+        let w = (c.width + 1).to_f32() * cw
+        if x >= width || x + w <= 0.0 { continue }
         let style = app.metrics.TextStyle { size: c.style.size * k.y, ..c.style }
         // The host wraps text in a box taller than 2.2 lines, which a shrunk cell's would be: take
         // whole points off both ends, so the text stays centred where it was.
         let inset = std.f32.max(std.f32.ceil((h - 2.2 * style.size) / 2.0), 0.0)
-        let at = ui.Rect.new(k.dx + c.col.to_f32() * cw, k.dy + inset, (c.width + 1).to_f32() * cw, h - 2.0 * inset)
-        let _ = v.paint_text(r.pinned[c.start..c.end], ui.PaintText { at, color: c.color, font: style.font(), stretch_x: stretch })
+        let at = ui.Rect.new(x, k.dy + inset, w, h - 2.0 * inset)
+        p.text(r.pinned[c.start..c.end], ui.PaintText { at, color: c.color, font: style.font(), stretch_x: stretch })
     }
 }
 
-/// Strokes one canvas holds; a longer shape goes on in the next.
-const CANVAS_STROKES: u64 = 256
-
-/// Paints the row's shapes into the open group, over what lies under it.
-pub fn GridRow.paint_over<Msg>(r: GridRow, mut v: ui.View<Msg>, size: ui.Size, k: Scaling) {
-    let lines: u64 = 0
+/// Paints the row's shapes over what lies under them: boxes, then filled shapes, then strokes.
+priv fn GridRow.paint_over(r: GridRow, mut p: ui.BlockPaint, k: Scaling) {
     for op in r.over.ops {
-        match op {
-            .Rect { rect, radii, color } => {
-                let at = ui.Rect.new(rect[0] * k.x, k.dy + rect[1] * k.y, rect[2] * k.x, rect[3] * k.y)
-                let _ = v.paint_rect(ui.PaintRect { at, fill: color, radius: radii[0] * std.f32.min(k.x, k.y) })
-            }
-            .Fill { points, color } => paint_polygon(mut v, points, color, k),
-            .Stroke { points, .. } => lines += points.len().saturating_sub(1),
+        if op is .Rect { rect, radii, color } {
+            let at = ui.Rect.new(rect[0] * k.x, k.dy + rect[1] * k.y, rect[2] * k.x, rect[3] * k.y)
+            p.rect(ui.PaintRect { at, fill: color, radius: radii[0] * std.f32.min(k.x, k.y) })
         }
     }
-    let from: u64 = 0
-    while from < lines {
-        v.canvas_static("strokes-$from", size) { mut c => stroke_lines(mut c, r.over, from, k) }
-        from += CANVAS_STROKES
+    for op in r.over.ops { if op is .Fill { points, color } { paint_polygon(mut p, points, color, k) } }
+    for op in r.over.ops {
+        if op is .Stroke { points, width, color } {
+            for i in 1..std.num.max(points.len(), 1) {
+                let a = ui.canvas.Pt.new(points[i - 1][0] * k.x, k.dy + points[i - 1][1] * k.y)
+                let b = ui.canvas.Pt.new(points[i][0] * k.x, k.dy + points[i][1] * k.y)
+                p.line(a, b, ui.canvas.StrokeStyle { width: width * k.y, ink: color, caps: ui.CAP_ROUND })
+            }
+        }
     }
 }
 
 /// A convex polygon as a fan of triangles.
-priv fn paint_polygon<Msg>(mut v: ui.View<Msg>, points: Vec<[f32; 2]>, color: ui.Color, k: Scaling) {
+priv fn paint_polygon(mut p: ui.BlockPaint, points: Vec<[f32; 2]>, color: ui.Color, k: Scaling) {
     if points.len() < 3 { return }
-    let tris: Vec<ui.engine.TriInst> = []
     let last = points.len() - 1
-    let p = points[0]
+    let o = points[0]
     for i in 1..last {
         let a = points[i]
         let b = points[i + 1]
         // Edges two triangles share are sharp, so no seam shows between them.
         let flags = (if i > 1 { ui.engine.TRI_SHARP_AB } else { 0u32 }) | (if i + 1 < last { ui.engine.TRI_SHARP_CA } else { 0u32 })
-        tris.push(ui.engine.tri_solid(
-            p[0] * k.x, k.dy + p[1] * k.y, a[0] * k.x, k.dy + a[1] * k.y, b[0] * k.x, k.dy + b[1] * k.y,
+        p.tri(ui.engine.tri_solid(
+            o[0] * k.x, k.dy + o[1] * k.y, a[0] * k.x, k.dy + a[1] * k.y, b[0] * k.x, k.dy + b[1] * k.y,
             color, 1.0, ui.engine.NO_CLIP, flags,
         ))
-    }
-    v.tris(tris)
-}
-
-priv fn stroke_lines(mut c: ui.canvas.Ctx, shape: app.boxdraw.Shape, from: u64, k: Scaling) {
-    let n: u64 = 0
-    for op in shape.ops {
-        if op is .Stroke { points, width, color } {
-            for i in 1..std.num.max(points.len(), 1) {
-                if n >= from && n < from + CANVAS_STROKES {
-                    let a = ui.canvas.Pt.new(points[i - 1][0] * k.x, k.dy + points[i - 1][1] * k.y)
-                    let b = ui.canvas.Pt.new(points[i][0] * k.x, k.dy + points[i][1] * k.y)
-                    c.line(a, b, ui.canvas.StrokeStyle { width: width * k.y, ink: color, caps: ui.CAP_ROUND })
-                }
-                n += 1
-            }
-        }
     }
 }
 
@@ -182,16 +165,34 @@ pub fn GridRow.read(r: GridRow, mut out: ui.AccessText, line: u32, cols: u16, ce
     }
 }
 
-/// Draws the row as one cached node `w` points wide: built again only when its number changes.
-pub fn GridRow.draw<Msg: std.Clone>(r: GridRow, mut v: ui.View<Msg>, key: str, w: f32, m: app.metrics.Metrics, fills: bool, text: bool) {
-    let box = ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: m.cell_h } }
-    let k = Scaling {}
-    v.row_rev(key, r.id, box) { mut v =>
-        if fills { r.paint_fills(mut v, m, k) }
-        if text {
-            r.paint_text(mut v, m, k)
-            if !r.over.is_empty() { v.stack("over", box) { mut v => r.paint_over(mut v, ui.Size { w, h: m.cell_h }, k) } }
-        }
+/// Which of the row's paint a block holds.
+@derive(Copy, Eq)
+pub enum Part { All, Fills, Text }
+
+/// Draws the row under the ones before it in the open group. It is painted when its number is new;
+/// after that the toolkit keeps it.
+pub fn GridRow.draw<Msg>(r: GridRow, mut v: ui.View<Msg>, m: app.metrics.Metrics, part: Part) {
+    let fills = !(part is .Text) && !r.fills.is_empty()
+    let text = !(part is .Fills) && !(r.spans.is_empty() && r.cells.is_empty() && r.over.is_empty())
+    if !fills && !text { v.block_gap(m.cell_h); return }
+    v.block(r.id, m.cell_h) { mut p => r.paint(mut p, m, Scaling {}, fills, text, std.f32.MAX) }
+}
+
+/// Draws what of the row scaled by `k` reaches the first `w` points of the open group, `h` high.
+pub fn GridRow.draw_scaled<Msg>(r: GridRow, mut v: ui.View<Msg>, m: app.metrics.Metrics, k: Scaling, part: Part, w: f32, h: f32) {
+    let id = mix(mix(mix(r.id, bits(k.x, k.y)), bits(k.dx, k.dy)), bits(w, part_code(part)))
+    v.block(id, h) { mut p => r.paint(mut p, m, k, !(part is .Text), !(part is .Fills), w) }
+}
+
+priv fn bits(a: f32, b: f32) -> u64 { a.to_bits().to_u64() << 32 | b.to_bits().to_u64() }
+
+priv fn part_code(p: Part) -> f32 { match p { .All => 0.0, .Fills => 1.0, .Text => 2.0 } }
+
+priv fn GridRow.paint(r: GridRow, mut p: ui.BlockPaint, m: app.metrics.Metrics, k: Scaling, fills: bool, text: bool, w: f32) {
+    if fills { r.paint_fills(mut p, m, k) }
+    if text {
+        r.paint_text(mut p, m, k, w)
+        r.paint_over(mut p, k)
     }
 }
 

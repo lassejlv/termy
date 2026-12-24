@@ -280,6 +280,7 @@ pub fn ShellCore.encode(mut c: ui.engine.ShellCore, decl: ui.engine.Decl, shown:
     }
     c.fb.ensure_for(decl, shown)
     ui.engine.encode_gpu(decl, shown, c.theme, mut c.fb)
+    c.fb.fill_blocks(decl)
     ui.engine.grow_vec(mut c.last_runs, c.fb.runs.cap())
     c.runs_fresh = true
     c.loose_applied = false

@@ -92,8 +92,6 @@ pub struct Screen {
     /// Every built row, by slot, and the slots no row uses.
     store: Vec<GridRow> = [GridRow {}]
     free: Vec<u64> = []
-    /// The number the last built row got.
-    last_id: u64 = 0
     /// The slot each viewport row draws.
     grid: Vec<u64> = []
     doubles: Vec<Double> = []
@@ -145,10 +143,9 @@ pub fn Screen.blinking_text(s: Screen) -> bool {
 
 /// A free slot, its row emptied and numbered anew.
 priv fn Screen.slot(mut s: Screen) -> u64 {
-    s.last_id += 1
     let at = s.free.try_pop() ?? s.store.len()
     if at == s.store.len() { s.store.push(GridRow {}) }
-    s.store[at].id = s.last_id
+    s.store[at].id = std.sync.next_unique_id()
     at
 }
 

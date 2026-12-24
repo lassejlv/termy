@@ -466,6 +466,18 @@ pub fn tri_in_clip(t: ui.engine.TriInst, dx: f32, dy: f32, clip: ui.Rect) -> boo
         && hi_y.to_f64() > clip.y.to_f64()
         && lo_y.to_f64() < clip.y.to_f64() + clip.h.to_f64()
 }
+/// Termy: a straight stroke as `Ctx.line` emits it, `.None` when it draws nothing.
+@budget(max_heap_allocs: 0)
+fn line_inst(a: ui.canvas.Pt, b: ui.canvas.Pt, st: ui.canvas.StrokeStyle) -> Option<ui.engine.StrokeInst> {
+    if !ink_finite_half(st.ink, 1.0) || !pt_finite(a) || !pt_finite(b) { return .None }
+    let ctrl = ui.canvas.Pt.mid(a, b)
+    .Some(ui.engine.stroke_inst(
+        a.x, a.y, ctrl.x, ctrl.y, b.x, b.y, ui.nonneg_f32(st.width) * 0.5, ui.nonneg_f32(ui.canvas.Pt.dist(a, b)),
+        ui.clamp01(st.s0), ui.clamp01(st.s1), half_nonneg(st.tail_feather_px), half_nonneg(st.dash_period),
+        duty_q8(st.dash_duty), ui.engine.STROKE_LINE, st.caps, st.ink, 1.0, ui.engine.NO_CLIP,
+    ))
+}
+
 /// A straight stroke from `a` to `b`.
 @budget(max_heap_allocs: 0)
 pub fn Ctx.line(mut c: ui.canvas.Ctx, a: ui.canvas.Pt, b: ui.canvas.Pt, st: ui.canvas.StrokeStyle) {

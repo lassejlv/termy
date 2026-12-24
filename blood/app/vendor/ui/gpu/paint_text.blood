@@ -38,7 +38,7 @@ priv fn pin_from_code(code: u8) -> ui.Pin {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn PaintText.valid(p: ui.PaintText) -> bool {
+fn PaintText.valid(p: ui.PaintText) -> bool {
     let pt = p.font.effective_pt()
     paint_bounds_ok(p.at)
         && paint_color_ok(p.color, 1.0)

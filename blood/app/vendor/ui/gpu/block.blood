@@ -1,0 +1,480 @@
+/// Termy: retained blocks. A block is a strip of paint (a row of a terminal) an app draws once under
+/// a number and names again on later frames: its instances are encoded when it is first painted, in
+/// its own coordinates, and every frame after only says where it lies. Blocks stack down the group
+/// they belong to and take no part in layout, picking or accessibility.
+///
+/// A host that keeps blocks itself (`FrameBuffers.keeps_blocks`) gets the list of them and the
+/// contents of those it has not seen; for the others they are written into the frame's own buffers.
+namespace ui.engine
+
+/// The painted content of one block.
+struct Block {
+    /// The app's number for the content; 0 for a free slot.
+    id: u64 = 0
+    /// This content among all a process ever encoded, for the host.
+    serial: u64 = 0
+    /// The last draw that named it.
+    seen: u64 = 0
+    quads: Vec<ui.engine.QuadInst> = []
+    tris: Vec<ui.engine.TriInst> = []
+    strokes: Vec<ui.engine.StrokeInst> = []
+    /// Clips are `NO_CLIP`, the run's band, its stretch and where that starts from (0, the block's
+    /// left edge); `byte_off` counts from the block's text.
+    runs: Vec<ui.engine.TextRun> = []
+    /// Each run's luminance: which side of the backdrop it is on is known when it is placed.
+    inks: Vec<f32> = []
+    text: Vec<u8> = []
+    bands: LayerBand = LayerBand {}
+    /// What the paint covers, and whether any of it leaves the block above or below.
+    x0: f32 = 0.0
+    x1: f32 = 0.0
+    over_top: bool = false
+    over_bottom: bool = false
+}
+
+/// A block's place in a declaration: the next `h` points down its group. `serial` 0 leaves them empty.
+@derive(Copy)
+pub struct BlockAt { node: u32, slot: u32, serial: u64, h: f32 }
+
+/// The blocks of a scene. One of its two views holds them, as with the memo book.
+pub struct BlockBook {
+    blocks: Vec<Block> = []
+    free: Vec<u32> = []
+    index: Map<u64, u32> = Map.new()
+    draw: u64 = 0
+    /// The slots of the draw before, in order: most frames name the same blocks again.
+    last: Vec<u32> = []
+    next: Vec<u32> = []
+}
+
+/// Draws a block outlives the last one that named it: a declaration may wait behind the next.
+const BLOCK_DRAWS: u64 = 2
+
+/// Starts a draw: blocks nothing named lately are free, their buffers kept for the next.
+fn BlockBook.advance(mut b: BlockBook) {
+    b.draw += 1
+    std.mem.swap(mut b.last, mut b.next)
+    b.next.clear()
+    for i in 0..b.blocks.len() {
+        if b.blocks[i].id != 0 && b.blocks[i].seen + BLOCK_DRAWS < b.draw {
+            let _ = b.index.remove(b.blocks[i].id)
+            b.blocks[i].id = 0
+            b.free.push(i.to_u32())
+        }
+    }
+}
+
+/// Whether a scene draws blocks at all.
+fn BlockBook.is_used(b: BlockBook) -> bool { !b.blocks.is_empty() }
+
+fn BlockBook.find(b: BlockBook, id: u64) -> Option<u64> {
+    let k = b.next.len()
+    if k < b.last.len() {
+        let slot = b.last[k].to_u64()
+        if b.blocks[slot].id == id { return .Some(slot) }
+    }
+    let slot = b.index.get_cloned(id)?
+    .Some(slot.to_u64())
+}
+
+/// Whether the block is still what was declared.
+@inline
+fn BlockBook.has(b: BlockBook, at: BlockAt) -> bool {
+    at.serial != 0 && at.slot.to_u64() < b.blocks.len() && b.blocks[at.slot.to_u64()].serial == at.serial
+}
+
+/// This draw shows the block.
+fn BlockBook.name(mut b: BlockBook, slot: u64) {
+    b.blocks[slot].seen = b.draw
+    b.next.push(slot.to_u32())
+}
+
+/// An empty block for `id`.
+fn BlockBook.claim(mut b: BlockBook, id: u64) -> u64 {
+    let slot = if b.free.try_pop() is .Some(s) { s.to_u64() } else {
+        b.blocks.push(Block {})
+        // `advance` may free them all, and may not allocate.
+        b.free.reserve(b.blocks.len())
+        b.blocks.len() - 1
+    }
+    b.index.insert(id, slot.to_u32())
+    b.blocks[slot].id = id
+    b.blocks[slot].serial = std.sync.next_unique_id()
+    b.blocks[slot].quads.clear()
+    b.blocks[slot].tris.clear()
+    b.blocks[slot].strokes.clear()
+    b.blocks[slot].runs.clear()
+    b.blocks[slot].inks.clear()
+    b.blocks[slot].text.clear()
+    b.blocks[slot].bands = LayerBand {}
+    b.blocks[slot].x0 = 0.0
+    b.blocks[slot].x1 = 0.0
+    b.blocks[slot].over_top = false
+    b.blocks[slot].over_bottom = false
+    slot
+}
+
+/// The union of what is painted, kept to the block's height.
+priv fn Block.cover(mut b: Block, x0: f32, y0: f32, x1: f32, y1: f32, h: f32) {
+    if x0 < b.x0 { b.x0 = x0 }
+    if x1 > b.x1 { b.x1 = x1 }
+    if y0 < 0.0 { b.over_top = true }
+    if y1 > h { b.over_bottom = true }
+}
+
+/// One block of a frame as the host reads it: where it lies, and its content when the host has not
+/// got it, as ranges of the frame's block buffers.
+@repr(C, nopad) @derive(abi.C, Copy)
+pub struct BlockInst {
+    serial: u64
+    /// The block's top left in points.
+    x: f32
+    y: f32
+    /// A slot of the frame's clips, or `NO_CLIP`.
+    clip: u32
+    /// The band its own band 0 draws in, and how many follow.
+    band: u32
+    bands: u32
+    /// `BLOCK_OVERLAY` and `BLOCK_FRESH` bits.
+    flags: u32
+    quad_at: u32
+    quad_n: u32
+    tri_at: u32
+    tri_n: u32
+    stroke_at: u32
+    stroke_n: u32
+    run_at: u32
+    run_n: u32
+    text_at: u32
+    text_n: u32
+}
+
+pub const BLOCK_OVERLAY: u32 = 1u32
+/// The ranges hold the content; without it the host has it from the frame before.
+pub const BLOCK_FRESH: u32 = 2u32
+
+/// The blocks of a frame for a host that keeps them.
+pub struct BlockBuffers {
+    list: Vec<BlockInst> = []
+    /// Beside each, its slot in the book and the backdrop it lies on.
+    from: Vec<(u32, f32)> = []
+    quads: Vec<ui.engine.QuadInst> = []
+    tris: Vec<ui.engine.TriInst> = []
+    strokes: Vec<ui.engine.StrokeInst> = []
+    runs: Vec<ui.engine.TextRun> = []
+    text: Vec<u8> = []
+    /// The serials the host was last given, in their order.
+    held: Vec<u64> = []
+}
+
+fn BlockBuffers.clear(mut b: BlockBuffers) {
+    b.list.clear()
+    b.from.clear()
+    b.quads.clear()
+    b.tris.clear()
+    b.strokes.clear()
+    b.runs.clear()
+    b.text.clear()
+}
+
+/// The host has the blocks of the list, and no others.
+fn BlockBuffers.sent(mut b: BlockBuffers) {
+    b.held.clear()
+    for i in b.list { b.held.push(i.serial) }
+}
+
+/// Whether the host has block `k` of the list.
+priv fn BlockBuffers.holds(b: BlockBuffers, k: u64) -> bool {
+    let serial = b.list[k].serial
+    if k < b.held.len() && b.held[k] == serial { return true }
+    for s in b.held { if s == serial { return true } }
+    false
+}
+
+/// Emits every block attached to presented node `i`, the first of them `decl.blocks[from]`.
+/// Answers where the next node's begin.
+@budget(max_heap_allocs: 0)
+fn emit_blocks_at(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, from: u64, mut bands: DrawBands, mut fb: ui.engine.FrameBuffers) -> u64 {
+    let end = from
+    while end < decl.blocks.len() && decl.blocks[end].node.to_u64() == i { end += 1 }
+    let box = shown.presented[i]
+    if !(box.w > 0.0 && box.h > 0.0 && shown.alpha[i] > 0.0) || !ui.paint_bounds_ok(box) { return end }
+    let st = shown.style[i]
+    let base = safe_clip(shown.clip[i])
+    let base_r = shown.clip_radii_at(i)
+    let (clip, radii) = if st.clip_children {
+        let (inner, own_r) = ui.engine.inner_clip_box(st, box)
+        ui.engine.clip_rounded_to(base, base_r, inner, own_r)
+    } else { (base, base_r) }
+    if !ui.engine.is_no_clip(clip) && !(clip.w > 0.0 && clip.h > 0.0) { return end }
+    let overlay = st.overlay
+    let backdrop = resolve_backdrop_lin_y(decl, shown, theme, i, true)
+    // All of them start in one band, above whatever they cover: their rows do not meet.
+    let x0: f32 = 0.0
+    let x1: f32 = 0.0
+    let h: f32 = 0.0
+    for k in from..end {
+        let at = decl.blocks[k]
+        h += at.h
+        if decl.book.has(at) {
+            x0 = std.num.min(x0, decl.book.blocks[at.slot.to_u64()].x0)
+            x1 = std.num.max(x1, decl.book.blocks[at.slot.to_u64()].x1)
+        }
+    }
+    let area = ui.Rect.new(box.x + x0, box.y, x1 - x0, h)
+    let first = band_place_rect(mut bands, overlay, RANK_QUAD, area, clip)
+    let cix = if ui.engine.is_no_clip(clip) { ui.engine.NO_CLIP } else { intern_fb_clip(mut fb, clip, radii) }
+    if cix != ui.engine.NO_CLIP && cix.to_u64() >= ui.engine.MAX_CLIPS { return end }
+    let place = BlockPlace { x: box.x, y: box.y, clip, radii, cix, band: first, overlay, backdrop }
+    let top = first
+    // The bands of the block above, for one that reaches into it.
+    let before: u32 = first
+    let before_over = false
+    for k in from..end {
+        let at = decl.blocks[k]
+        let y = place.y
+        place.y = y + at.h
+        let slot = at.slot.to_u64()
+        if !decl.book.has(at) { before_over = false; continue }
+        let here = BlockPlace { y, ..place }
+        here.band = if before_over || (decl.book.blocks[slot].over_top && k > from) { before + 1 } else { first }
+        if here.band + decl.book.blocks[slot].bands.band > ui.engine.MAX_DRAW_BAND { here.band = ui.engine.MAX_DRAW_BAND - std.num.min(ui.engine.MAX_DRAW_BAND, decl.book.blocks[slot].bands.band) }
+        if fb.keeps_blocks { list_block(decl.book.blocks[slot], at.slot, here, mut fb.blocks) } else { flatten_block(decl.book.blocks[slot], here, mut fb) }
+        before = here.band + decl.book.blocks[slot].bands.band
+        before_over = decl.book.blocks[slot].over_bottom
+        top = std.num.max(top, before)
+    }
+    fb.glyph_layers |= if overlay { 2u8 } else { 1u8 }
+    raise_band(mut bands, overlay, top, area, clip)
+    end
+}
+
+/// Where a block goes, and what holds for all its paint.
+@derive(Copy)
+priv struct BlockPlace {
+    x: f32
+    y: f32
+    clip: ui.Rect
+    radii: [f32; 4]
+    cix: u32
+    band: u32
+    overlay: bool
+    backdrop: f32
+}
+
+/// The serial a host knows the block by: the same paint over another backdrop is another block to it.
+@overflow(wrap)
+priv fn host_serial(serial: u64, backdrop: f32) -> u64 { std.rand.splitmix_mix(serial + (backdrop.to_bits().to_u64() << 32)) }
+
+@inline
+priv fn side(ink: f32, backdrop: f32) -> u8 { if ink < backdrop { RUN_ON_LIGHT } else { RUN_ON_DARK } }
+
+/// What the blocks of a frame add to its own buffers when they are written there.
+@derive(Copy)
+struct BlockRoom { quads: u64 = 0, tris: u64 = 0, strokes: u64 = 0, runs: u64 = 0, text: u64 = 0, clips: u64 = 0 }
+
+/// The room the encoder needs for the blocks, which allocates nothing itself. A host that keeps
+/// them needs none but the list's, grown here.
+fn FrameBuffers.block_room(mut fb: ui.engine.FrameBuffers, decl: ui.engine.Decl) -> BlockRoom {
+    let n = BlockRoom { clips: decl.blocks.len() }
+    if fb.keeps_blocks {
+        grow_vec(mut fb.blocks.list, decl.blocks.len())
+        grow_vec(mut fb.blocks.from, decl.blocks.len())
+        return n
+    }
+    for at in decl.blocks {
+        if !decl.book.has(at) { continue }
+        let slot = at.slot.to_u64()
+        n.quads += decl.book.blocks[slot].quads.len()
+        n.tris += decl.book.blocks[slot].tris.len()
+        n.strokes += decl.book.blocks[slot].strokes.len()
+        n.runs += decl.book.blocks[slot].runs.len()
+        n.text += decl.book.blocks[slot].text.len()
+    }
+    n
+}
+
+/// Copies what the host has not got into the frame's block buffers, after the encoder listed them.
+fn FrameBuffers.fill_blocks(mut fb: ui.engine.FrameBuffers, decl: ui.engine.Decl) {
+    for i in 0..fb.blocks.list.len() {
+        let (slot, backdrop) = fb.blocks.from[i]
+        if fb.blocks.holds(i) { continue }
+        fb.blocks.fill(i, decl.book.blocks[slot.to_u64()], backdrop)
+    }
+}
+
+priv fn BlockBuffers.fill(mut out: BlockBuffers, i: u64, b: Block, backdrop: f32) {
+    let inst = out.list[i]
+    inst.flags |= BLOCK_FRESH
+    inst.quad_at = out.quads.len().to_u32()
+    inst.quad_n = b.quads.len().to_u32()
+    inst.tri_at = out.tris.len().to_u32()
+    inst.tri_n = b.tris.len().to_u32()
+    inst.stroke_at = out.strokes.len().to_u32()
+    inst.stroke_n = b.strokes.len().to_u32()
+    inst.run_at = out.runs.len().to_u32()
+    inst.run_n = b.runs.len().to_u32()
+    inst.text_at = out.text.len().to_u32()
+    inst.text_n = b.text.len().to_u32()
+    out.list[i] = inst
+    append_tail(b.quads, 0, mut out.quads)
+    append_tail(b.tris, 0, mut out.tris)
+    append_tail(b.strokes, 0, mut out.strokes)
+    append_tail(b.text, 0, mut out.text)
+    out.runs.reserve(b.runs.len())
+    for k in 0..b.runs.len() {
+        let r = b.runs[k]
+        out.runs.push(ui.engine.TextRun { align: r.align | side(b.inks[k], backdrop), ..r })
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn list_block(b: Block, slot: u32, at: BlockPlace, mut out: BlockBuffers) {
+    out.from.push((slot, at.backdrop))
+    out.list.push(BlockInst {
+        serial: host_serial(b.serial, at.backdrop), x: at.x, y: at.y, clip: at.cix, band: at.band, bands: b.bands.band + 1
+        flags: if at.overlay { BLOCK_OVERLAY } else { 0u32 }
+        quad_at: 0, quad_n: 0, tri_at: 0, tri_n: 0, stroke_at: 0, stroke_n: 0, run_at: 0, run_n: 0, text_at: 0, text_n: 0
+    })
+}
+
+/// Writes the block into the frame's own buffers, as if its group had painted it there.
+@budget(max_heap_allocs: 0)
+priv fn flatten_block(b: Block, at: BlockPlace, mut fb: ui.engine.FrameBuffers) {
+    let clip4 = std.simd.f32x4.from_array([at.clip.x, at.clip.y, at.clip.w, at.clip.h])
+    let ov: u32 = if at.overlay { QUAD_OVERLAY } else { 0u32 }
+    for q in b.quads {
+        let r = std.simd.f32x4.to_array(q.rect)
+        let band = at.band + ((q.flags & QUAD_DRAW_BAND_MASK) >> QUAD_DRAW_BAND_SHIFT)
+        let moved = QuadInst {
+            rect: std.simd.f32x4.from_array([r[0u64] + at.x, r[1u64] + at.y, r[2u64], r[3u64]]), clip: clip4
+            flags: (q.flags & ~QUAD_DRAW_BAND_MASK) | quad_flags_for_band(band, at.overlay) | ov, ..q
+        }
+        fb.quads.push(apply_quad_clip(moved, at.clip, at.radii, mut fb))
+    }
+    for t in b.tris {
+        let band = at.band + ((std.simd.u32x4.to_array(t.meta)[1u64] & TRI_BAND_MASK) >> TRI_BAND_SHIFT)
+        fb.tris.push(ui.canvas.tri_styled(ui.canvas.tri_shifted(t, at.x, at.y), at.cix, 1.0, at.overlay).with_band(band))
+    }
+    for s in b.strokes {
+        let band = at.band + ((std.simd.u32x4.to_array(s.meta)[2u64] & STROKE_BAND_MASK) >> STROKE_BAND_SHIFT)
+        fb.strokes.push(ui.canvas.styled(ui.canvas.shifted(s, at.x, at.y), at.cix, 1.0, at.overlay).with_band(band))
+    }
+    if b.runs.is_empty() { return }
+    let from = fb.text.len().to_u32()
+    append_tail(b.text, 0, mut fb.text)
+    for i in 0..b.runs.len() {
+        let r = b.runs[i]
+        let q = std.simd.f32x4.to_array(r.rect)
+        let lanes = std.simd.f32x4.to_array(r.clip)
+        let band = at.band + lanes[1u64].to_bits()
+        let run = ui.engine.TextRun {
+            rect: std.simd.f32x4.from_array([q[0u64] + at.x, q[1u64] + at.y, q[2u64], q[3u64]]), clip: clip4
+            align: (r.align & ~(RUN_CLIP_INDEX | RUN_BANDED)) | side(b.inks[i], at.backdrop) | (if at.overlay { 128u8 } else { 0u8 })
+            byte_off: from + r.byte_off, ..r
+        }
+        fb.runs.push(if lanes[2u64] > 1.0 { stretched_run(run, at.clip, at.radii, band, lanes[2u64], at.x, mut fb) }
+            else { apply_run_clip_and_band(run, at.clip, at.radii, band, mut fb) })
+    }
+}
+
+/// What the frame draws next goes above `top` where it meets `area`.
+priv fn raise_band(mut bands: DrawBands, overlay: bool, top: u32, area: ui.Rect, clip: ui.Rect) {
+    if overlay {
+        if top != bands.ov.band { bands.ov.band = top; bands.ov.count = 0 }
+    } else if top != bands.base.band { bands.base.band = top; bands.base.count = 0 }
+    let _ = band_place_rect(mut bands, overlay, RANK_GLYPH, area, clip)
+}
+
+namespace ui
+
+/// What a block's painter draws with, in points from the block's top left.
+pub struct BlockPaint { priv block: ui.engine.Block, priv h: f32 }
+
+/// A box, as `View.paint_rect` but without pins.
+pub fn BlockPaint.rect(mut p: BlockPaint, mark: ui.PaintRect) {
+    if !mark.valid() { return }
+    let (border_w, border) = normalized_border(mark)
+    if !(mark.fill.a > 0.0 || border_w > 0.0) || !(mark.at.w > 0.0 && mark.at.h > 0.0) { return }
+    let r = mark.at
+    let band = p.block.bands.place(ui.engine.RANK_QUAD, r.x, r.y, r.right(), r.bottom())
+    p.block.cover(r.x, r.y, r.right(), r.bottom(), p.h)
+    p.block.quads.push(ui.engine.quad(
+        r, Rect.zero(), ui.engine.QUAD_RECT, ui.engine.quad_flags_for_band(band, false), mark.radius, border_w, mark.fill, border, 0.0, 0.0, 0.0, 1.0,
+    ))
+}
+
+/// Text, as `View.paint_text` but without pins or shifts.
+pub fn BlockPaint.text(mut p: BlockPaint, text: str, mark: ui.PaintText) {
+    let size = mark.font.effective_pt()
+    if !mark.valid() || text.is_empty() || !(mark.color.a > 0.0 && size > 0.0 && mark.at.w > 0.0 && mark.at.h > 0.0) { return }
+    let alpha = ui.engine.alpha_u8(mark.color.a)
+    if alpha == 0u8 { return }
+    let r = mark.at
+    let band = p.block.bands.place(ui.engine.RANK_GLYPH, r.x, r.y, r.right(), r.bottom())
+    p.block.cover(r.x, r.y, r.right(), r.bottom(), p.h)
+    let face: u8 = if mark.font.explicit_face || mark.font.face != 0u8 { mark.font.face } else { FACE_REGULAR }
+    let align = text_align_code(mark.font.align) | (if mark.trim_cap { ui.engine.RUN_TRIM_CAP } else { 0u8 })
+        | ui.engine.RUN_CLIP_INDEX | ui.engine.RUN_BANDED
+    let run = ui.engine.text_run(
+        r, Rect.zero(), p.block.text.len().to_u32(), text.len().to_u32(), size, face, align
+        linear_to_srgb_u8(mark.color.r), linear_to_srgb_u8(mark.color.g), linear_to_srgb_u8(mark.color.b), alpha,
+    )
+    run.clip = std.simd.f32x4.from_array([std.f32.from_bits(ui.engine.NO_CLIP), std.f32.from_bits(band), if mark.stretch_x > 1.0 { mark.stretch_x } else { 0.0 }, 0.0])
+    run.fade_y = if mark.cell_w > 0.0 { 0.0 - mark.cell_w } else { mark.fade_y }
+    p.block.runs.push(run)
+    p.block.inks.push(ui.engine.lin_y(mark.color))
+    std.buf.push_str(mut p.block.text.items, text)
+}
+
+/// A filled triangle (`ui.engine.tri_solid`).
+pub fn BlockPaint.tri(mut p: BlockPaint, t: ui.engine.TriInst) {
+    let a = std.simd.f32x2.to_array(t.a)
+    let b = std.simd.f32x2.to_array(t.b)
+    let c = std.simd.f32x2.to_array(t.c)
+    let x0 = std.num.min<f32>(a[0u64], std.num.min<f32>(b[0u64], c[0u64]))
+    let y0 = std.num.min<f32>(a[1u64], std.num.min<f32>(b[1u64], c[1u64]))
+    let x1 = std.num.max<f32>(a[0u64], std.num.max<f32>(b[0u64], c[0u64]))
+    let y1 = std.num.max<f32>(a[1u64], std.num.max<f32>(b[1u64], c[1u64]))
+    let band = p.block.bands.place(ui.engine.RANK_TRI, x0, y0, x1, y1)
+    p.block.cover(x0, y0, x1, y1, p.h)
+    p.block.tris.push(t.with_band(band))
+}
+
+/// A straight stroke.
+pub fn BlockPaint.line(mut p: BlockPaint, a: ui.canvas.Pt, b: ui.canvas.Pt, style: ui.canvas.StrokeStyle) {
+    let .Some(s) = ui.canvas.line_inst(a, b, style) else { return }
+    let (x0, y0, x1, y1) = ui.canvas.stroke_bounds(s, 0.0, 0.0)
+    let band = p.block.bands.place(ui.engine.RANK_STROKE, x0, y0, x1, y1)
+    p.block.cover(x0, y0, x1, y1, p.h)
+    p.block.strokes.push(s.with_band(band))
+}
+
+/// Draws block `id` on the open group, over its background and below the blocks before it, `h`
+/// points high. `paint` runs when no recent frame drew that `id`, so one number must always name one
+/// content. A block does not fade with its group, and call this before the group's children.
+pub fn View.block<Msg>(mut v: ui.View<Msg>, id: u64, h: f32, paint: |mut ui.BlockPaint| -> ()) {
+    let .Some(node) = v.paint_group() else { return }
+    if v.is_probe { return }
+    v.memo_edit(node.to_u64())
+    let slot = match v.decl.book.find(id) {
+        .Some(slot) => slot
+        .None => {
+            let slot = v.decl.book.claim(id)
+            let p = BlockPaint { block: std.mem.replace(mut v.decl.book.blocks[slot], ui.engine.Block {}), h }
+            paint(mut p)
+            v.decl.book.blocks[slot] = move p.block
+            slot
+        }
+    }
+    v.decl.book.name(slot)
+    v.decl.blocks.push(ui.engine.BlockAt { node, slot: slot.to_u32(), serial: v.decl.book.blocks[slot].serial, h })
+}
+
+/// Leaves `h` points empty between two blocks.
+pub fn View.block_gap<Msg>(mut v: ui.View<Msg>, h: f32) {
+    let .Some(node) = v.paint_group() else { return }
+    if v.is_probe { return }
+    v.memo_edit(node.to_u64())
+    v.decl.blocks.push(ui.engine.BlockAt { node, slot: 0, serial: 0, h })
+}

@@ -123,23 +123,23 @@ priv fn pane_content(s: app.app.Term, p: app.pane.Pane, focused: bool, mut v: ui
     let split = !p.screen.backgrounds.is_empty()
     if split {
         at(mut v, "grid-bg", m.pad.0, m.pad.1) { mut v =>
-            v.col("rows", ui.Box { w: .Fixed { pt: width }, h: .Hug }) { mut v =>
+            v.stack("rows", sized(width, p.screen.backgrounds.len().to_f32() * m.cell_h, ui.StyleId.none())) { mut v =>
                 v.access_text("grid-bg", "", ui.AccessText { role: .Terminal })
-                for i in 0..p.screen.backgrounds.len() { p.screen.background(i).draw(mut v, "r$i", width, m, true, false) }
+                for i in 0..p.screen.backgrounds.len() { p.screen.background(i).draw(mut v, m, .Fills) }
             }
         }
         for d in p.screen.doubles {
-            if d.background is .Some(slot) { double_row(m, width, d, p.screen.stored(slot), true, false, "double-background-${d.row}", mut v) }
+            if d.background is .Some(slot) { double_row(m, width, d, p.screen.stored(slot), .Fills, "double-background-${d.row}", mut v) }
         }
         p.images.draw(mut v, .Under, m.pad, (m.cell_w, m.cell_h), s.scale, w, h)
     }
     at(mut v, "grid", m.pad.0, m.pad.1) { mut v =>
-        v.col("rows", ui.Box { w: .Fixed { pt: width }, h: .Hug }) { mut v =>
+        v.stack("rows", sized(width, p.screen.len().to_f32() * m.cell_h, ui.StyleId.none())) { mut v =>
             v.access_text("grid", "Terminal", if v.reads_text() { screen_text(p, focused) } else { ui.AccessText { role: .Terminal } })
-            for i in 0..p.screen.len() { p.screen.row(i).draw(mut v, "r$i", width, m, !split, true) }
+            for i in 0..p.screen.len() { p.screen.row(i).draw(mut v, m, if split { .Text } else { .All }) }
         }
     }
-    for d in p.screen.doubles { double_row(m, width, d, p.screen.stored(d.grid), !split, true, "double-${d.row}", mut v) }
+    for d in p.screen.doubles { double_row(m, width, d, p.screen.stored(d.grid), if split { .Text } else { .All }, "double-${d.row}", mut v) }
     p.images.draw(mut v, .Over, m.pad, (m.cell_w, m.cell_h), s.scale, w, h)
     if p.screen.caret is .Some(c) && (!focused || s.blink_on || !s.focused) { caret(m, c, focused && s.focused, p, mut v) }
     if focused && s.preedit is .Some(preedit) {
@@ -239,7 +239,7 @@ priv fn caret(m: app.metrics.Metrics, c: app.caret.Caret, keyboard: bool, p: app
                     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, m.cell_h), fill: ink })
                     if p.screen.block is .Some(slot) {
                         let k = app.screen.Scaling { dx: m.pad.0 - x, ..row_scaling(p, c.row) }
-                        p.screen.stored(slot).paint_text(mut v, m, k)
+                        p.screen.stored(slot).draw_scaled(mut v, m, k, .Text, w, m.cell_h)
                     }
                 } else {
                     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, m.cell_h), fill: ui.Color.clear(), border_w: thin, border_color: ink })
@@ -315,24 +315,20 @@ priv fn notice_box(s: app.app.Term, notice: app.reload.Notice, mut v: ui.View<ap
 /// A double-width or double-height row over the blank row the grid leaves for it: the row's
 /// grid scaled 2x across (and for DECDHL 2x down, showing its top or bottom half), clipped to
 /// the row.
-priv fn double_row(m: app.metrics.Metrics, w: f32, d: app.screen.Double, content: app.screen.GridRow, fills: bool, text: bool, key: str, mut v: ui.View<app.app.Msg>) {
+priv fn double_row(m: app.metrics.Metrics, w: f32, d: app.screen.Double, content: app.screen.GridRow, part: app.screen.Part, key: str, mut v: ui.View<app.app.Msg>) {
     at(mut v, key, m.pad.0, m.pad.1 + d.row.to_f32() * m.cell_h) { mut v =>
         let clip = v.style(ui.Style { clip_children: true, blocks_input: false })
         let k = scaling(d.size, m)
         v.stack("row", sized(w, m.cell_h, clip)) { mut v =>
             v.access(key, "")
+            content.draw_scaled(mut v, m, k, part, w, m.cell_h)
             // The row's text for a reader; the grid has a blank row here.
-            if text && v.reads_text() {
+            if !(part is .Fills) && v.reads_text() {
                 v.stack("text", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                     let said = ui.AccessText { role: .Terminal, line_h: m.cell_h }
                     content.read(mut said, 0, 0, m.cell_w * k.x, true, .None)
                     v.access_text("", "", said)
                 }
-            }
-            if fills { content.paint_fills(mut v, m, k) }
-            if text {
-                content.paint_text(mut v, m, k)
-                content.paint_over(mut v, ui.Size { w, h: m.cell_h }, k)
             }
         }
     }

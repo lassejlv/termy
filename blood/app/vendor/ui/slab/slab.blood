@@ -878,6 +878,9 @@ pub struct Decl {
     live_boxes: Vec<ui.engine.LiveAt> = []
     paints: Vec<ui.engine.PaintAt> = []
     paint_texts: Vec<ui.engine.PaintTextAt> = []
+    /// Termy: retained blocks (`gpu/block.blood`), and the book that holds their paint.
+    blocks: Vec<ui.engine.BlockAt> = []
+    book: ui.engine.BlockBook = ui.engine.BlockBook {}
     styles: Vec<ui.Style>
     /// Style deduplication index owned by `ui.engine`; private so external callers cannot swap it
     /// out from under `styles` or construct a `Decl` literal outside `ui.engine`.
@@ -1065,6 +1068,7 @@ pub fn Decl.clear(mut d: ui.engine.Decl) {
     d.live_boxes.clear()
     d.paints.clear()
     d.paint_texts.clear()
+    d.blocks.clear()
     d.styles.clear()
     d.palette.reset()
     d.canvases.clear()

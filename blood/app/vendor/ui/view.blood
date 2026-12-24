@@ -142,6 +142,7 @@ pub fn View.new<Msg>(cap: u64, vw: f32, vh: f32) -> ui.View<Msg> {
 @budget(max_heap_allocs: 0)
 pub fn View.begin<Msg>(mut v: ui.View<Msg>) {
     v.memo.advance()
+    v.decl.book.advance()
     if v.request is .Some(_) || v.drag_request is .Some(_) || v.input_request is .Some(_) || v.request_consumed || v.reply is .Some(_) || v.is_probe {
         v.simple_fields.armed = false
     }

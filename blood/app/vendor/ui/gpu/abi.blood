@@ -801,6 +801,9 @@ pub struct FrameBuffers {
     priv live_valid: bool = false
     /// `clips`' O(1) interner (`clip_index.blood`), sized by `ensure_for`.
     priv clip_index: ui.engine.ClipIndex = ui.engine.ClipIndex {}
+    /// Termy: the retained blocks of a host that keeps them (`gpu/block.blood`).
+    blocks: ui.engine.BlockBuffers = ui.engine.BlockBuffers {}
+    keeps_blocks: bool = false
 }
 
 pub fn FrameBuffers.new() -> ui.engine.FrameBuffers {
@@ -851,6 +854,7 @@ pub fn FrameBuffers.clear(mut fb: ui.engine.FrameBuffers) {
     fb.images.clear()
     fb.clips.clear()
     fb.text.clear()
+    fb.blocks.clear()
     fb.glass_layers = 0
     fb.glyph_layers = 0
 }

@@ -62,6 +62,7 @@ struct MemoStart {
     fields: u64 = 0
     canvases: u64 = 0
     strokes: u64 = 0
+    blocks: u64 = 0
     start_ord: u32 = 0u32
 }
 
@@ -150,7 +151,7 @@ fn memo_start<Msg>(v: ui.View<Msg>, start_ord: u32) -> MemoStart {
         surfaces: v.decl.surfaces.len(), tris: v.decl.tris.len()
         keys: v.decl.keys.len(), sprung: v.decl.sprung.len()
         fields: v.fields.len(), canvases: v.decl.canvases.len()
-        strokes: v.decl.strokes.len()
+        strokes: v.decl.strokes.len(), blocks: v.decl.blocks.len()
         start_ord
     }
 }
@@ -345,6 +346,7 @@ namespace ui
 /// A staged declaration may be replaced again before the next step.
 @budget(max_heap_allocs: 0)
 pub fn View.take_memo<Msg>(mut v: View<Msg>, mut other: View<Msg>) {
+    if other.decl.book.is_used() { std.mem.swap(mut v.decl.book, mut other.decl.book) }
     if other.memo.entries.len() == 0 { return }
     let old = move v.memo
     v.memo = move other.memo
@@ -591,7 +593,7 @@ fn append_extras(src: Decl, a: MemoStart, msgs: u64, mut dst: Decl) {
 /// captured and replayed with their strokes and rec indices shifted.
 @budget(max_heap_allocs: 0)
 fn memo_closed<Msg>(v: ui.View<Msg>, a: MemoStart) -> bool {
-    if v.fields.len() != a.fields { return false }
+    if v.fields.len() != a.fields || v.decl.blocks.len() != a.blocks { return false }
     let canvas_n = v.decl.canvases.len()
     let stroke_n = v.decl.strokes.len()
     if canvas_n < a.canvases || stroke_n < a.strokes { return false }
