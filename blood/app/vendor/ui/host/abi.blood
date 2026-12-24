@@ -564,6 +564,8 @@ pub extern service WindowHost {
     fn minimize(host: u64) -> u64 = "blood_ui_minimize"
     /// Brings the window forward with the keyboard.
     fn raise(host: u64) -> u64 = "blood_ui_raise"
+    /// The same for a launch, with the token its launcher gave it.
+    fn activate(host: u64, token: [u8]) -> u64 = "blood_ui_activate"
     fn request_attention(host: u64, on: u64) -> u64 = "blood_ui_request_attention"
     /// Fills `out` with the points the frame's own controls take at the left, right and top, and the
     /// device pixels a point; answers bit 0 for a window, bit 1 full screen, bit 2 maximized.

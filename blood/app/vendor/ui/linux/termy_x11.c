@@ -12,6 +12,8 @@ static void x11_termy_atoms(LinuxShell *s) {
     s->x.change_state = intern(s->xcb, "WM_CHANGE_STATE");
     s->x.frame_extents = intern(s->xcb, "_NET_FRAME_EXTENTS");
     s->x.user_time = intern(s->xcb, "_NET_WM_USER_TIME");
+    s->x.startup_begin = intern(s->xcb, "_NET_STARTUP_INFO_BEGIN");
+    s->x.startup_more = intern(s->xcb, "_NET_STARTUP_INFO");
     s->x.dnd_enter = intern(s->xcb, "XdndEnter");
     s->x.dnd_position = intern(s->xcb, "XdndPosition");
     s->x.dnd_status = intern(s->xcb, "XdndStatus");
@@ -326,6 +328,51 @@ static uint64_t x11_minimize(LinuxShell *s) {
 
 static uint64_t x11_raise(LinuxShell *s) {
     x11_message(s, s->xroot, s->xwin, s->x.active, (uint32_t[5]){ 1u, XCB_CURRENT_TIME, 0u, 0u, 0u });
+    return 1u;
+}
+
+// When the launch 'token' names was asked for, in the X server's time: the digits after its last
+// _TIME; 0 when it does not say.
+static uint32_t startup_time(const char *token) {
+    const char *at = NULL;
+    for (const char *p = strstr(token, "_TIME"); p; p = strstr(p + 1, "_TIME")) at = p + 5;
+    uint64_t t = 0u;
+    for (; at && *at; at++) {
+        if (*at < '0' || *at > '9' || (t = t * 10u + (uint64_t)(*at - '0')) > UINT32_MAX) return 0u;
+    }
+    return (uint32_t)t;
+}
+
+// As Rune's platform/x11/activation.rs: forward as of the time of the launch, then the startup
+// notification protocol's "remove: ID=", which ends the launcher's busy pointer, 20 bytes a message.
+static uint64_t x11_activate(LinuxShell *s, const char *token) {
+    x11_message(s, s->xroot, s->xwin, s->x.active, (uint32_t[5]){ 1u, startup_time(token), 0u, 0u, 0u });
+    static const char head[] = "remove: ID=";
+    size_t n = sizeof(head) - 1u;
+    char *text = calloc(1, n + 2u * strlen(token) + 23u);
+    if (!text) return 1u;
+    memcpy(text, head, n);
+    bool quoted = strpbrk(token, " \t\n\v\f\r\"\\") != NULL;
+    if (quoted) text[n++] = '"';
+    for (const char *p = token; *p; p++) {
+        if (*p == '"' || *p == '\\') text[n++] = '\\';
+        text[n++] = *p;
+    }
+    if (quoted) text[n++] = '"';
+    n++; // the zero that ends it
+    // Messages of one sender belong together, so this one has a window of its own, never shown.
+    xcb_window_t from = xcb_generate_id(s->xcb);
+    uint32_t yes = 1u;
+    xcb_create_window(s->xcb, XCB_COPY_FROM_PARENT, from, s->xroot, -100, -100, 1, 1, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT, XCB_COPY_FROM_PARENT, XCB_CW_OVERRIDE_REDIRECT, &yes);
+    xcb_client_message_event_t cm = { .response_type = XCB_CLIENT_MESSAGE, .format = 8, .window = from, .type = s->x.startup_begin };
+    for (size_t i = 0u; i < n; i += 20u) {
+        memcpy(cm.data.data8, text + i, 20u);
+        xcb_send_event(s->xcb, 0, s->xroot, XCB_EVENT_MASK_PROPERTY_CHANGE, (const char *)&cm);
+        cm.type = s->x.startup_more;
+    }
+    xcb_destroy_window(s->xcb, from);
+    xcb_flush(s->xcb);
+    free(text);
     return 1u;
 }
 

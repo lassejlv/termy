@@ -158,6 +158,13 @@ static uint64_t wl_activate(LinuxShell *s, bool with_input) {
     return 1u;
 }
 
+// Brings the window forward with a launch's own token; before its first frame too, as winit does.
+static uint64_t wl_activate_with(LinuxShell *s, const char *token) {
+    if (!s->w.activation || !s->wl_surf) return 0u;
+    xdg_activation_v1_activate(s->w.activation, token, s->wl_surf);
+    return 1u;
+}
+
 // --- Blur ----------------------------------------------------------------------------------------
 
 static void wl_effect_caps(void *d, struct ext_background_effect_manager_v1 *m, uint32_t flags) {

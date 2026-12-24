@@ -72,6 +72,19 @@ uint64_t blood_ui_raise(uint64_t host) {
     TERMY_DISPATCH(host, x11_raise(s), wl_activate(s, true));
 }
 
+static uint64_t activate_with(uint64_t host, const char *token) {
+    TERMY_DISPATCH(host, x11_activate(s, token), wl_activate_with(s, token));
+}
+
+uint64_t blood_ui_activate(uint64_t host, const uint8_t *bytes, uint64_t len) {
+    if (!bytes || len == 0u || len >= 4096u || memchr(bytes, 0, (size_t)len)) return 0u;
+    char *token = strndup((const char *)bytes, (size_t)len);
+    if (!token) return 0u;
+    uint64_t done = activate_with(host, token);
+    free(token);
+    return done;
+}
+
 uint64_t blood_ui_request_attention(uint64_t host, uint64_t on) {
     TERMY_DISPATCH(host, x11_request_attention(s, on != 0u), on != 0u ? wl_activate(s, false) : 1u);
 }

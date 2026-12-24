@@ -183,6 +183,14 @@ pub fn Window.raise(sh: ui.Window) -> bool needs { ui.WindowHost } {
     ok(sh) && ui.WindowHost.raise(sh.core.host_handle()) == 1u64
 }
 
+/// The same for a launch, with the token its launcher gave it (`XDG_ACTIVATION_TOKEN` on Wayland,
+/// `DESKTOP_STARTUP_ID` on X11): the desktop trusts it where it would refuse a plain `raise`. On X11
+/// it also ends the launcher's busy pointer. It may come before the window's first frame. False for
+/// an empty token, and on a compositor without xdg-activation. macOS has no tokens and just raises.
+pub fn Window.activate(sh: ui.Window, token: str) -> bool needs { ui.WindowHost } {
+    ok(sh) && ui.WindowHost.activate(sh.core.host_handle(), std.bytes.of_str(token)) == 1u64
+}
+
 /// Asks for the person's attention (a flashing taskbar button, a bouncing Dock icon), or stops.
 pub fn Window.request_attention(sh: ui.Window, on: bool) -> bool needs { ui.WindowHost } {
     ok(sh) && ui.WindowHost.request_attention(sh.core.host_handle(), ui.engine.shell_flag(on)) == 1u64

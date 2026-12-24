@@ -274,6 +274,11 @@ uint64_t blood_ui_raise(uint64_t host) {
     return 1u;
 }
 
+uint64_t blood_ui_activate(uint64_t host, const uint8_t *token, uint64_t len) {
+    (void)token; (void)len;
+    return blood_ui_raise(host);
+}
+
 // The Dock icon bounces once; it is the app's, so one request stands for every window.
 uint64_t blood_ui_request_attention(uint64_t host, uint64_t on) {
     static NSInteger request = 0;

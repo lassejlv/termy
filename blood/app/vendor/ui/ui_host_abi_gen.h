@@ -197,6 +197,7 @@ extern uint64_t blood_ui_window_menu(uint64_t host);
 extern uint64_t blood_ui_titlebar_double_click(uint64_t host);
 extern uint64_t blood_ui_minimize(uint64_t host);
 extern uint64_t blood_ui_raise(uint64_t host);
+extern uint64_t blood_ui_activate(uint64_t host, const uint8_t *token_ptr, uint64_t token_len);
 extern uint64_t blood_ui_request_attention(uint64_t host, uint64_t on);
 extern uint64_t blood_ui_window_state(uint64_t host, float *out_ptr, uint64_t out_len);
 extern uint64_t blood_ui_placement(uint64_t host, int64_t *out_ptr, uint64_t out_len);

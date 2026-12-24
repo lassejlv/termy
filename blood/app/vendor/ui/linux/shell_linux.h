@@ -288,7 +288,7 @@ typedef struct LinuxShell {
     uint32_t bar_state, bar_percent, bar_count;
     // Termy: X11 (termy_x11.c).
     struct {
-        xcb_atom_t max_h, max_v, hidden, moveresize, active, change_state, frame_extents, user_time;
+        xcb_atom_t max_h, max_v, hidden, moveresize, active, change_state, frame_extents, user_time, startup_begin, startup_more;
         xcb_atom_t dnd_enter, dnd_position, dnd_status, dnd_leave, dnd_drop, dnd_finished, dnd_types, dnd_copy, uri_list;
         xcb_atom_t xsettings, xsettings_prop;
         xcb_window_t xsettings_win;
