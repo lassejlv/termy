@@ -14,6 +14,7 @@ pub shareable extern service Sys {
     fn start(entry: std.ffi.CFn<fn(u64) -> ()>, arg: u64, mut id: u64) -> i32 = "termy_engine_thread_start";
     fn join_raw(id: u64) -> i32 = "termy_engine_thread_join";
     fn detach_raw(id: u64) -> i32 = "termy_engine_thread_detach";
+    fn set_name_raw(name: std.ffi.CStr) = "termy_engine_thread_set_name";
 }
 
 /// A running thread. Consume it with [`Thread.join`] or [`Thread.detach`].
@@ -41,3 +42,6 @@ pub fn Thread.detach(move t: Thread) needs { Sys } {
     let Thread { id } = move t
     let _ = Sys.detach_raw(id)
 }
+
+/// Names the calling thread for debuggers and `top`: a literal of at most 15 bytes.
+pub fn set_name(name: std.ffi.CStr) needs { Sys } { Sys.set_name_raw(name) }

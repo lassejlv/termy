@@ -1,6 +1,7 @@
 /* The C the engine cannot do without: calling a stored C function pointer, and starting a thread
  * that outlives the function that started it. */
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
+#define _DARWIN_C_SOURCE
 #include <errno.h>
 #include <pthread.h>
 #include <stddef.h>
@@ -38,3 +39,11 @@ int32_t termy_engine_thread_start(void (*entry)(uint64_t), uint64_t arg, uint64_
 
 int32_t termy_engine_thread_join(uint64_t id) { return pthread_join((pthread_t)(uintptr_t)id, NULL); }
 int32_t termy_engine_thread_detach(uint64_t id) { return pthread_detach((pthread_t)(uintptr_t)id); }
+
+void termy_engine_thread_set_name(const char *name) {
+#ifdef __APPLE__
+  pthread_setname_np(name);
+#else
+  pthread_setname_np(pthread_self(), name);
+#endif
+}

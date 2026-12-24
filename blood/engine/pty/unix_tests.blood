@@ -1,0 +1,197 @@
+namespace engine.pty
+
+/// Everything a pty needs. Tests in other namespaces provide it too.
+pub layer Live = { std.sys.Host, std.os.Libc, Sys, engine.thread.Sys }
+
+priv fn sh(script: str, cols: u16, rows: u16) -> PtyOptions {
+    PtyOptions { program: .Some("/bin/sh"), args: ["-c", script.clone()], cols, rows, ..PtyOptions {} }
+}
+
+priv fn read_to_end(pty: Pty) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let out: Vec<u8> = []
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    loop {
+        let n = pty.read(mut buf)?
+        if n == 0 { return std.text.from_utf8_lossy(out) }
+        out.push_bytes(buf.view_of()[..n])
+    }
+}
+
+priv fn read_until(pty: Pty, needle: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let out: Vec<u8> = []
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    while !std.text.from_utf8_lossy(out).contains(needle) {
+        let n = pty.read(mut buf)?
+        if n == 0 { fail std.os.Errno { code: std.os.EPIPE } }
+        out.push_bytes(buf.view_of()[..n])
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+test "echoes output and reports initial size" {
+    provide { Live } {
+        let pty = Pty.spawn(sh("echo hi; stty size", 100, 30))?
+        defer pty.close()
+        let out = read_to_end(pty)?
+        assert out.contains("hi\r\n") && out.contains("30 100")
+        assert pty.wait()?.code() == .Some(0)
+    }
+}
+
+test "resize reaches the child" {
+    provide { Live } {
+        let pty = Pty.spawn(sh("echo ready; read _; stty size", 80, 24))?
+        defer pty.close()
+        let _ = read_until(pty, "ready")?
+        pty.resize(132, 43, 0, 0)?
+        pty.write_all(b"\n")?
+        assert read_to_end(pty)?.contains("43 132")
+    }
+}
+
+test "sets terminal environment and cwd" {
+    provide { Live } {
+        let opts = sh("echo $$TERM $$COLORTERM $$TERMY $$EXTRA; pwd", 80, 24)
+        opts.env.push(("EXTRA", "x"))
+        opts.cwd = .Some("/")
+        let pty = Pty.spawn(opts)?
+        defer pty.close()
+        assert read_to_end(pty)?.contains("xterm-256color truecolor 1 x\r\n/\r\n")
+    }
+}
+
+test "child has a controlling terminal" {
+    provide { Live } {
+        let pty = Pty.spawn(sh("tty; ps -o tty= -p $$$$", 80, 24))?
+        defer pty.close()
+        let out = read_to_end(pty)?
+        assert out.contains("/dev/") && !out.contains("?")
+    }
+}
+
+test "exit status is reported" {
+    provide { Live } {
+        let pty = Pty.spawn(sh("exit 3", 80, 24))?
+        defer pty.close()
+        let _ = read_to_end(pty)?
+        assert pty.wait()?.code() == .Some(3)
+        assert pty.try_wait()? == .Some(ExitStatus.from_raw(3 << 8))
+    }
+}
+
+test "try wait is none while running and kill terminates" {
+    provide { Live } {
+        let pty = Pty.spawn(sh("echo up; sleep 30", 80, 24))?
+        defer pty.close()
+        let _ = read_until(pty, "up")?
+        assert pty.try_wait()? is .None
+        pty.kill()?
+        assert pty.wait()?.signal() == .Some(9)
+        pty.kill()?
+    }
+}
+
+priv fn spawn_error(opts: PtyOptions) -> i32 needs { Sys, std.os.Libc, engine.thread.Sys, std.sys.Env, std.sys.Fs } {
+    let pty = Pty.spawn(opts) catch { std.os.Errno { code } => return code }
+    pty.close()
+    0
+}
+
+test "spawn failure is an error" {
+    provide { Live } {
+        assert spawn_error(PtyOptions { program: .Some("/nonexistent/termy-test"), ..PtyOptions {} }) == std.os.ENOENT
+        assert spawn_error(PtyOptions { cwd: .Some("/nonexistent"), ..sh("true", 80, 24) }) == std.os.ENOENT
+        assert spawn_error(sh("true\0", 80, 24)) == std.os.EINVAL
+    }
+}
+
+test "default program is a login shell" {
+    provide { Live } {
+        let pty = Pty.spawn(PtyOptions { env: [("SHELL", "/bin/sh")], ..PtyOptions {} })?
+        defer pty.close()
+        // `$0` of a login shell starts with '-'.
+        pty.write_all(b"echo \"zero=$0\"; exit\n")?
+        assert read_to_end(pty)?.contains("zero=-")
+    }
+}
+
+/// Whether `pid` exists.
+priv fn exists(pid: i32) -> bool needs { Sys } { (try Sys.kill(pid, 0)).ok() is .Some(_) }
+
+test "close hangs up the child" {
+    provide { Live } {
+        let pty = Pty.spawn(sh("echo up; sleep 30", 80, 24))?
+        let up = try read_until(pty, "up")
+        let pid = pty.pid().to_i32()
+        pty.close()
+        assert up is .Ok(_)
+        // The reaper thread collects the child; the pid stops existing shortly after SIGHUP.
+        assert gone_within(pid, 5_000_000_000)
+    }
+}
+
+/// Whether `pid` and its process group are gone within `limit` nanoseconds.
+pub fn gone_within(pid: i32, limit: u64) -> bool needs { Sys, std.sys.Clock } {
+    let start = engine.time.Instant.now()
+    while exists(pid) || exists(-pid) {
+        if engine.time.Instant.now().since(start) > limit { return false }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    true
+}
+
+/// Closes a child that ignores SIGHUP: at once, and the child is gone after the grace period.
+priv fn close_kills_a_child_that_ignores_sighup(kernel_exit_fd: bool) -> (bool, bool, bool) needs { Sys, std.os.Libc, engine.thread.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.os.Errno } {
+    let pty = Pty.spawn_with(sh("trap '' HUP; echo ready; sleep 100", 80, 24), kernel_exit_fd)?
+    let ready = try read_until(pty, "ready")
+    let pid = pty.pid().to_i32()
+    let start = engine.time.Instant.now()
+    pty.close()
+    let quick = engine.time.Instant.now().since(start) < 200_000_000 && ready is .Ok(_)
+    std.sys.Clock.sleep(std.time.seconds(1))
+    let ignored = exists(pid)
+    (quick, ignored, gone_within(pid, 2_500_000_000))
+}
+
+test "close kills a child that ignores sighup" {
+    provide { Live } { assert close_kills_a_child_that_ignores_sighup(true)? == (true, true, true) }
+}
+
+test "close kills a child that ignores sighup without kernel exit fd" {
+    provide { Live } { assert close_kills_a_child_that_ignores_sighup(false)? == (true, true, true) }
+}
+
+test "helper exit fd reports status and kill" {
+    provide { Live } {
+        let pty = Pty.spawn_with(sh("exit 4", 80, 24), false)?
+        defer pty.close()
+        let _ = read_to_end(pty)?
+        assert pty.wait()?.code() == .Some(4)
+        assert pty.try_wait()? == .Some(ExitStatus.from_raw(4 << 8))
+
+        let sleeper = Pty.spawn_with(sh("echo up; sleep 30", 80, 24), false)?
+        defer sleeper.close()
+        let _ = read_until(sleeper, "up")?
+        assert sleeper.try_wait()? is .None
+        sleeper.kill()?
+        assert sleeper.wait()?.signal() == .Some(9)
+    }
+}
+
+test "process names come from the system" {
+    provide { Live } {
+        // Spawn returns once the child has exec'd, so it is already `sleep`.
+        let pty = Pty.spawn(PtyOptions { program: .Some("sleep"), args: ["5"], ..PtyOptions {} })?
+        defer pty.close()
+        assert process_name(pty.pid()) == .Some("sleep")
+        assert process_name(std.u32.MAX) is .None
+    }
+}
+
+test "wait for reapers covers a closed pty" {
+    provide { Live } {
+        let pty = Pty.spawn(sh("exec sleep 30", 80, 24))?
+        pty.close()
+        assert wait_for_reapers(5_000_000_000)
+    }
+}

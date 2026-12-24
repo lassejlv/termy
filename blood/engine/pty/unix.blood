@@ -1,0 +1,244 @@
+/// Unix pseudo-terminals.
+///
+/// [`Pty.spawn`] opens a master/slave pair with `posix_openpt`, starts the child with the
+/// slave as its controlling terminal and stdio, and keeps the master for I/O. Forking and
+/// exec are in `unix.c` (argv and envp are built before the fork, exec failures are reported
+/// back); between them it only makes async-signal-safe calls.
+namespace engine.pty
+
+/// A child process attached to a pseudo-terminal. All methods borrow it, so a `Pty` can be shared
+/// between a reader thread and a writer. [`Pty.close`] sends `SIGHUP`, closes the master and reaps
+/// the child (on a short-lived thread if it has not exited yet).
+pub struct Pty { master: std.os.Fd, pid: i32, exit: ExitWatch }
+
+pub fn Pty.spawn(opts: PtyOptions) -> Pty needs { Sys, std.os.Libc, engine.thread.Sys, std.sys.Env, std.sys.Fs } fails { std.os.Errno } {
+    Pty.spawn_with(opts, true)?
+}
+
+/// `kernel_exit_fd: false` takes the helper-thread exit fd, as on systems without pidfd or kqueue.
+pub fn Pty.spawn_with(opts: PtyOptions, kernel_exit_fd: bool) -> Pty needs { Sys, std.os.Libc, engine.thread.Sys, std.sys.Env, std.sys.Fs } fails { std.os.Errno } {
+    let command = Command.new(opts)?
+    let master = open_master()?
+    errdefer std.os.close_quiet(move master)
+    let pid = start(master, command, opts.cols, opts.rows)?
+    let exit = ExitWatch.open(pid, kernel_exit_fd) catch {
+        std.os.Errno { code } => {
+            let _ = try Sys.kill(pid, SIGKILL)
+            reap_owned(pid)
+            fail std.os.Errno { code }
+        }
+    }
+    Pty { master: move master, pid, exit: move exit }
+}
+
+/// Runs `command` on the slave side of `master`; returns its pid.
+priv fn start(master: std.os.Fd, command: Command, cols: u16, rows: u16) -> i32 needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let slave = open_slave(master)?
+    defer std.os.close_quiet(move slave)
+    let fd = slave.borrow().raw_fd()
+    set_winsize(fd, cols, rows, 0, 0)?
+    let pid = Sys.spawn(fd, command.argv, command.env, command.cwd)
+    if pid < 0 { fail std.os.Errno { code: -pid } }
+    pid
+}
+
+/// Reads child output. Returns 0 once the child side is closed (EIO on Linux).
+pub fn Pty.read(p: Pty, mut buf: [u8]) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    loop {
+        let n = std.os.Libc.read(p.raw_fd(), mut buf) catch {
+            std.os.Errno { code } if code == std.os.EINTR => continue,
+            std.os.Errno { code } if code == std.os.EIO => return 0,
+            _ => ?
+        }
+        return n.to_u64()
+    }
+}
+
+pub fn Pty.write(p: Pty, bytes: [u8]) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    loop {
+        let n = std.os.Libc.write(p.raw_fd(), bytes) catch { std.os.Errno { code } if code == std.os.EINTR => continue, _ => ? }
+        return n.to_u64()
+    }
+}
+
+/// Writes all of `bytes`, blocking as needed. Only for a blocking master.
+pub fn Pty.write_all(p: Pty, bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = p.write(bytes[at..])?
+        if n == 0 { fail std.os.Errno { code: std.os.EIO } }
+        at += n
+    }
+}
+
+/// Sets the window size; the kernel delivers `SIGWINCH` to the foreground process group.
+pub fn Pty.resize(p: Pty, cols: u16, rows: u16, px_w: u16, px_h: u16) needs { Sys } fails { std.os.Errno } {
+    set_winsize(p.raw_fd(), cols, rows, px_w, px_h)?
+}
+
+/// Switches the master between blocking and non-blocking I/O.
+pub fn Pty.set_nonblocking(p: Pty, nonblocking: bool) needs { std.os.Libc } fails { std.os.Errno } {
+    let flags = std.os.Libc.fcntl(p.raw_fd(), std.os.F_GETFL, 0)?
+    let _ = std.os.Libc.fcntl(p.raw_fd(), std.os.F_SETFL, if nonblocking { flags | std.os.O_NONBLOCK } else { flags & ~std.os.O_NONBLOCK })?
+}
+
+/// Reaps the child if it has exited. Concurrent waiters share its status.
+pub fn Pty.try_wait(p: Pty) -> Option<ExitStatus> needs { Sys, std.os.Libc } fails { std.os.Errno } { p.exit.reap(p.pid, false)? }
+
+/// Blocks until the child exits.
+pub fn Pty.wait(p: Pty) -> ExitStatus needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let .Some(status) = p.exit.reap(p.pid, true)? else { fail std.os.Errno { code: std.os.EIO } }
+    status
+}
+
+/// Sends `SIGKILL` to the child unless it has already been reaped.
+pub fn Pty.kill(p: Pty) needs { Sys } fails { std.os.Errno } { p.exit.signal(p.pid, SIGKILL)? }
+
+pub fn Pty.pid(p: Pty) -> u32 { p.pid.to_u32() }
+
+/// The process group in the foreground of the terminal (`tcgetpgrp`): the shell's own
+/// while it waits at a prompt, a job's while one runs. `.None` when it can't be read.
+pub fn Pty.foreground_pid(p: Pty) -> Option<u32> needs { Sys } {
+    let pgrp = Sys.tcgetpgrp(p.raw_fd())
+    if pgrp > 0 { .Some(pgrp.to_u32()) } else { .None }
+}
+
+pub fn Pty.raw_fd(p: Pty) -> i32 { p.master.borrow().raw_fd() }
+
+/// An fd that becomes readable when the child exits, for use with `poll`: a pidfd on
+/// Linux, a kqueue with `EVFILT_PROC`/`NOTE_EXIT` on macOS, else a pipe closed by a helper
+/// thread that observes the exit without reaping the child.
+pub fn Pty.exit_fd(p: Pty) -> i32 { p.exit.raw_fd() }
+
+/// Sends `SIGHUP`; a detached reaper allows three seconds for exit before
+/// killing the process group. If spawning fails, cleanup is synchronous.
+pub fn Pty.close(move p: Pty) needs { Sys, std.os.Libc, engine.thread.Sys } {
+    let _ = try p.exit.signal(p.pid, SIGHUP)
+    let exited = (p.try_wait() ?? .None) is .Some(_)
+    let Pty { master, pid, exit } = move p
+    if exited { exit.close() } else { exit.reap_in_background(pid) }
+    std.os.close_quiet(move master)
+}
+
+/// What the child runs, as NUL-terminated strings back to back.
+struct Command {
+    /// The program, `argv[0]`, then the arguments.
+    argv: Vec<u8>,
+    env: Vec<u8>,
+    /// Empty for the current directory.
+    cwd: Vec<u8>,
+}
+
+priv fn Command.new(opts: PtyOptions) -> Command needs { Sys, std.sys.Env, std.sys.Fs } fails { std.os.Errno } {
+    let c = Command { argv: [], env: [], cwd: [] }
+    match opts.program {
+        .Some(program) => {
+            push_c_str(mut c.argv, program)?
+            push_c_str(mut c.argv, program)?
+        }
+        .None => {
+            let shell = default_shell()
+            push_c_str(mut c.argv, shell)?
+            push_c_str(mut c.argv, "-${file_name(shell)}")?
+        }
+    }
+    for arg in opts.args { push_c_str(mut c.argv, arg)? }
+
+    let set: Vec<(str, str)> = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERMY", "1")]
+    for e in opts.env { set.push(e.clone()) }
+    for e in std.sys.Env.vars_bytes() {
+        let key = e.key.view_of()
+        if key == b"LINES" || key == b"COLUMNS" || last_set(set, key) is .Some(_) { continue }
+        c.env.push_bytes(key)
+        c.env.push('=')
+        c.env.push_bytes(e.value.view_of())
+        c.env.push(0)
+    }
+    for i in 0..set.len() {
+        if last_set(set, set[i].0) != .Some(i) { continue }
+        push_c_str(mut c.env, "${set[i].0}=${set[i].1}")?
+    }
+
+    match opts.cwd {
+        .Some(cwd) => push_c_str(mut c.cwd, cwd)?,
+        .None => if std.sys.Env.var("HOME") is .Some(home) && is_dir(home) { push_c_str(mut c.cwd, home)? },
+    }
+    c
+}
+
+/// Where `key` was set last.
+priv fn last_set(set: [(str, str)], key: [u8]) -> Option<u64> {
+    let i = set.len()
+    while i > 0 {
+        i -= 1
+        if std.bytes.of_str(set[i].0) == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn push_c_str(mut out: Vec<u8>, s: str) fails { std.os.Errno } {
+    if s.contains("\0") { fail std.os.Errno { code: std.os.EINVAL } }
+    out.push_str(s)
+    out.push(0)
+}
+
+/// `Path::file_name`, or the whole path when it has none.
+priv fn file_name(path: str) -> str {
+    std.path.file_name(path) ?? path.clone()
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    stat.kind == .Dir
+}
+
+priv fn open_master() -> std.os.Fd needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    // macOS `posix_openpt` rejects O_CLOEXEC; it is set with `fcntl` right after instead.
+    let fd = Sys.posix_openpt(std.os.O_RDWR | O_NOCTTY | (if std.os.linux() { std.os.O_CLOEXEC } else { 0 }))?
+    let master = std.os.from_raw(fd)
+    errdefer std.os.close_quiet(move master)
+    let _ = std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC)?
+    let _ = Sys.grantpt(fd)?
+    let _ = Sys.unlockpt(fd)?
+    master
+}
+
+priv fn open_slave(master: std.os.Fd) -> std.os.Fd needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let fd = master.borrow().raw_fd()
+    // 128 bytes is what macOS writes.
+    let name: [u8; 128] = [0; 128]
+    match std.os.target() {
+        .Linux => {
+            let rc = Sys.ptsname_r(fd, mut name)
+            if rc != 0 { fail std.os.Errno { code: rc } }
+        }
+        .MacOs => { let _ = Sys.ioctl_name(fd, TIOCPTYGNAME, mut name)? }
+        _ => fail std.os.Errno { code: std.os.ENOSYS },
+    }
+    let end = std.bytes.find_byte(name, 0, name.len(), 0)
+    let path = std.text.from_utf8_slice(name[..end]) catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } }
+    std.os.from_raw(std.os.Libc.open(path, std.os.O_RDWR | O_NOCTTY | std.os.O_CLOEXEC, 0)?)
+}
+
+priv fn set_winsize(fd: i32, cols: u16, rows: u16, px_w: u16, px_h: u16) needs { Sys } fails { std.os.Errno } {
+    let ws = Winsize { ws_row: std.num.max(rows, 1), ws_col: std.num.max(cols, 1), ws_xpixel: px_w, ws_ypixel: px_h }
+    let _ = Sys.ioctl_winsize(fd, TIOCSWINSZ, ws)?
+}
+
+/// The name of process `pid`, as the system reports it: `/proc/<pid>/comm` on Linux,
+/// `proc_name` on macOS. `.None` when it can't be read.
+pub fn process_name(pid: u32) -> Option<str> needs { Sys, std.sys.Fs } {
+    let name = match std.os.target() {
+        .Linux => std.sys.Fs.read_text("/proc/$pid/comm") catch { std.sys.IoError { .. } => return .None, std.Malformed { .. } => return .None },
+        .MacOs => {
+            if pid > 0x7fff_ffff { return .None }
+            let buf: Vec<u8> = Vec.filled(256, 0)
+            let n = Sys.proc_name(pid.to_i32(), mut buf, 256)
+            if n < 0 { return .None }
+            std.text.from_utf8_lossy(buf.view_of()[..n.to_u64()])
+        }
+        _ => "",
+    }
+    let trimmed = name.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}

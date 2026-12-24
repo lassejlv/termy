@@ -1,0 +1,203 @@
+/// Child-exit notification and reaping for Unix ptys.
+///
+/// Every [`Pty`] gets a pollable fd that becomes readable when its child exits: a pidfd on
+/// Linux, a kqueue with `EVFILT_PROC`/`NOTE_EXIT` on macOS, or, where neither is available
+/// (pidfd blocked by a sandbox, a kernel before 5.3), a pipe closed by a helper thread blocked in
+/// `waitid` without reaping. Normally close delegates cleanup to a reaper: after `SIGHUP` the
+/// child gets [`GRACE`] to exit before its process group is killed.
+namespace engine.pty
+
+/// `std::process::ExitStatus`: the status word of `waitpid`.
+@derive(Copy, Eq, Show)
+pub struct ExitStatus { raw: i32 }
+
+pub fn ExitStatus.from_raw(raw: i32) -> ExitStatus { ExitStatus { raw } }
+
+/// The exit code, `.None` when a signal ended the process.
+pub fn ExitStatus.code(s: ExitStatus) -> Option<i32> { if s.raw & 0x7f == 0 { .Some(s.raw >> 8 & 0xff) } else { .None } }
+
+/// The signal that ended the process.
+pub fn ExitStatus.signal(s: ExitStatus) -> Option<i32> {
+    let sig = s.raw & 0x7f
+    if sig != 0 && sig != 0x7f { .Some(sig) } else { .None }
+}
+
+pub fn ExitStatus.success(s: ExitStatus) -> bool { s.raw == 0 }
+
+/// How long a closed pty's child may take to exit after `SIGHUP` before it is killed.
+const GRACE: u64 = 3_000_000_000
+
+/// Waits for cleanup scheduled by closed ptys before their host process exits.
+/// Returns false if cleanup did not finish within `timeout` nanoseconds.
+pub fn wait_for_reapers(timeout: u64) -> bool needs { Sys } { Sys.reapers_wait(timeout) != 0 }
+
+pub struct ExitWatch {
+    fd: std.os.Fd,
+    // Only the owner reaps. Hold this lock across the nonblocking waitpid
+    // and publication, never across a blocking wait for exit.
+    status: std.sync.Mutex<Option<ExitStatus>>,
+}
+
+struct Observer { pid: i32, writer: std.os.Fd }
+
+/// Watches `pid`: with the kernel's exit fd when `kernel` and it has one, else with a thread.
+pub fn ExitWatch.open(pid: i32, kernel: bool) -> ExitWatch needs { Sys, std.os.Libc, engine.thread.Sys } fails { std.os.Errno } {
+    if kernel {
+        match move kernel_exit_fd(pid) {
+            .Some(fd) => return ExitWatch { fd: move fd, status: std.sync.Mutex.new(.None) },
+            .None => {}
+        }
+    }
+    let (reader, writer) = pipe()?
+    match move engine.thread.spawn(Sys.wait_thread(), move Observer { pid, writer: move writer }) {
+        .Ok(thread) => {
+            thread.detach()
+            ExitWatch { fd: move reader, status: std.sync.Mutex.new(.None) }
+        }
+        .Err(observer) => {
+            let Observer { writer, .. } = move observer
+            std.os.close_quiet(move writer)
+            std.os.close_quiet(move reader)
+            fail std.os.Errno { code: std.os.EAGAIN }
+        }
+    }
+}
+
+@c_fn("termy_engine_pty_wait_thread")
+pub fn wait_thread(state: u64) {
+    let Observer { pid, writer } = std.hot.box_into_inner<Observer>(state)
+    provide { std.os.Libc, Sys, engine.thread.Sys } {
+        engine.thread.set_name(c"termy-wait")
+        observe_exit(pid)
+        std.os.close_quiet(move writer)
+    }
+}
+
+pub fn ExitWatch.raw_fd(w: ExitWatch) -> i32 { w.fd.borrow().raw_fd() }
+
+pub fn ExitWatch.close(move w: ExitWatch) needs { std.os.Libc } {
+    let ExitWatch { fd, status } = move w
+    let _ = std.sync.Mutex.into_inner(move status)
+    std.os.close_quiet(move fd)
+}
+
+pub fn ExitWatch.signal(w: ExitWatch, pid: i32, sig: i32) needs { Sys } fails { std.os.Errno } {
+    w.status.with_try { mut status => signal_unreaped(status, pid, sig)? }
+}
+
+/// No waitpid can retire this pid while the lock is held.
+priv fn signal_unreaped(status: Option<ExitStatus>, pid: i32, sig: i32) needs { Sys } fails { std.os.Errno } {
+    if status is .None { let _ = Sys.kill(pid, sig)? }
+}
+
+/// Reaps the child if it has exited, or blocks until it does when `block` is set.
+pub fn ExitWatch.reap(w: ExitWatch, pid: i32, block: bool) -> Option<ExitStatus> needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    if block {
+        let known = w.status.with { mut status => status }
+        if known is .Some(_) { return known }
+        let _ = wait_readable(w.raw_fd(), -1)?
+    }
+    w.status.with_try { mut status => reap_locked(mut status, pid)? }
+}
+
+priv fn reap_locked(mut status: Option<ExitStatus>, pid: i32) -> Option<ExitStatus> needs { Sys } fails { std.os.Errno } {
+    if status is .Some(_) { return status }
+    let raw: i32 = 0
+    loop {
+        let got = Sys.waitpid(pid, mut raw, WNOHANG) catch { std.os.Errno { code } if code == std.os.EINTR => continue, _ => ? }
+        if got == 0 { return .None }
+        status = .Some(ExitStatus { raw })
+        return status
+    }
+}
+
+struct Reaper { watch: ExitWatch, pid: i32 }
+
+/// For a child that got `SIGHUP` and has not exited: on a detached thread, wait up to
+/// [`GRACE`], then `SIGKILL` its process group (the child is a session leader, so the
+/// group id is its pid) and reap it.
+pub fn ExitWatch.reap_in_background(move w: ExitWatch, pid: i32) needs { Sys, std.os.Libc, engine.thread.Sys } {
+    Sys.reapers_add(1)
+    match move engine.thread.spawn(Sys.reaper_thread(), move Reaper { watch: move w, pid }) {
+        .Ok(thread) => thread.detach(),
+        .Err(reaper) => {
+            let Reaper { watch, .. } = move reaper
+            kill_group(pid)
+            reap_owned(pid)
+            watch.close()
+            Sys.reapers_add(-1)
+        }
+    }
+}
+
+@c_fn("termy_engine_pty_reaper_thread")
+pub fn reaper_thread(state: u64) {
+    let Reaper { watch, pid } = std.hot.box_into_inner<Reaper>(state)
+    provide { std.os.Libc, Sys, engine.thread.Sys } {
+        engine.thread.set_name(c"termy-reaper")
+        let exited = wait_readable(watch.raw_fd(), (GRACE / 1_000_000).to_i32()) ?? false
+        if !exited { kill_group(pid) }
+        reap_owned(pid)
+        watch.close()
+        Sys.reapers_add(-1)
+    }
+}
+
+/// `SIGKILL` to the child's process group and the child itself. The child is unreaped, so neither
+/// id can have been reused.
+priv fn kill_group(pid: i32) needs { Sys } {
+    let _ = try Sys.kill(-pid, SIGKILL)
+    let _ = try Sys.kill(pid, SIGKILL)
+}
+
+/// POSIX waitid(P_PID, ..., WEXITED | WNOWAIT) keeps the pid reserved.
+priv fn observe_exit(pid: i32) needs { Sys } {
+    let flags: i32 = if std.os.linux() { 4 | 0x0100_0000 } else { 4 | 0x20 }
+    // Larger than siginfo_t on macOS and Linux.
+    let info: [u64; 32] = [0; 32]
+    loop {
+        let _ = Sys.waitid(1, pid.to_u32(), mut info, flags) catch { std.os.Errno { code } if code == std.os.EINTR => continue, _ => return }
+        return
+    }
+}
+
+/// After close, the reaper exclusively owns this child.
+priv fn reap_owned(pid: i32) needs { Sys } {
+    let raw: i32 = 0
+    loop {
+        let _ = Sys.waitpid(pid, mut raw, 0) catch { std.os.Errno { code } if code == std.os.EINTR => continue, _ => return }
+        return
+    }
+}
+
+/// Waits until `fd` is readable (or hung up), at most `ms` milliseconds, -1 for ever. Returns
+/// whether it is.
+priv fn wait_readable(fd: i32, ms: i32) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let fds = std.os.poll_batch(fd, std.os.POLLIN)
+    loop {
+        let n = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), ms) catch { std.os.Errno { code } if code == std.os.EINTR => continue, _ => ? }
+        return n > 0
+    }
+}
+
+/// Linux: a pidfd, always close-on-exec. macOS: a kqueue watching the child for `NOTE_EXIT`. A
+/// kqueue fd is readable while it has pending events, so it works with `poll` like a pidfd.
+priv fn kernel_exit_fd(pid: i32) -> Option<std.os.Fd> needs { Sys, std.os.Libc } {
+    match std.os.target() {
+        .Linux => {
+            let fd = Sys.pidfd_open(SYS_PIDFD_OPEN, pid, 0) catch { std.os.Errno { .. } => return .None }
+            .Some(std.os.from_raw(fd.to_i32()))
+        }
+        .MacOs => {
+            let fd = Sys.kqueue() catch { std.os.Errno { .. } => return .None }
+            let kq = std.os.from_raw(fd)
+            let change = Kevent { ident: pid.to_u64(), filter: EVFILT_PROC, flags: EV_ADD, fflags: NOTE_EXIT }
+            let registered = (try Sys.kevent_change(fd, change, 1, .None, 0, .None)).ok() is .Some(_)
+            let cloexec = (try std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC)).ok() is .Some(_)
+            if registered && cloexec { return .Some(move kq) }
+            std.os.close_quiet(move kq)
+            .None
+        }
+        _ => .None,
+    }
+}

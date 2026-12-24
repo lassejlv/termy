@@ -4,11 +4,20 @@
 namespace engine.pty
 
 pub const O_NOCTTY: i32 = if std.os.linux() { 0x100 } else { 0x2_0000 }
+pub const TIOCSWINSZ: u64 = if std.os.linux() { 0x5414 } else { 0x8008_7467 }
+/// macOS
+pub const TIOCPTYGNAME: u64 = 0x4080_7453
+/// Linux
+pub const SYS_PIDFD_OPEN: i64 = 434
 pub const POLLHUP: i16 = 0x10
 pub const POLLERR: i16 = 0x8
 pub const WNOHANG: i32 = 1
 pub const SIGHUP: i32 = 1
 pub const SIGKILL: i32 = 9
+
+@repr(C)
+@derive(Copy)
+pub struct Winsize { ws_row: u16, ws_col: u16, ws_xpixel: u16, ws_ypixel: u16 }
 
 /// `struct kevent` (sys/event.h).
 @repr(C)
@@ -28,6 +37,32 @@ pub const EV_ADD: u16 = 0x0001
 pub const NOTE_EXIT: u32 = 0x8000_0000
 
 pub shareable extern service Sys {
+    fn posix_openpt(flags: i32) -> i32 fails { std.os.Errno } = "posix_openpt";
+    fn grantpt(fd: i32) -> i32 fails { std.os.Errno } = "grantpt";
+    fn unlockpt(fd: i32) -> i32 fails { std.os.Errno } = "unlockpt";
+    @target(os: "linux")
+    fn ptsname_r(fd: i32, mut name: [u8]) -> i32 = "ptsname_r";
+    @target(os: "macos")
+    fn ioctl_name(fd: i32, request: u64, ...@ptr mut name: [u8]) -> i32 fails { std.os.Errno } = "ioctl";
+    fn ioctl_winsize(fd: i32, request: u64, ...size: Winsize) -> i32 fails { std.os.Errno } = "ioctl";
+    fn tcgetpgrp(fd: i32) -> i32 = "tcgetpgrp";
+    @target(os: "macos")
+    fn proc_name(pid: i32, @ptr mut name: [u8], size: u32) -> i32 = "proc_name";
+    fn waitpid(pid: i32, mut status: i32, options: i32) -> i32 fails { std.os.Errno } = "waitpid";
+    fn waitid(kind: i32, id: u32, @ptr mut info: [u64], options: i32) -> i32 fails { std.os.Errno } = "waitid";
+    fn kill(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill";
+    @target(os: "linux")
+    fn pidfd_open(number: i64, ...pid: i32, flags: u32) -> i64 fails { std.os.Errno } = "syscall";
+    /// `unix.c`
+    fn pipe_raw(mut reader: i32, mut writer: i32) -> i32 = "termy_engine_pipe";
+    fn spawn(tty: i32, argv: [u8], env: [u8], cwd: [u8]) -> i32 = "termy_engine_pty_spawn";
+    fn passwd_shell(mut out: [u8]) -> u64 = "termy_engine_passwd_shell";
+    fn reapers_add(by: i32) = "termy_engine_reapers_add";
+    fn reapers_wait(timeout_ns: u64) -> i32 = "termy_engine_reapers_wait";
+    @c_symbol("termy_engine_pty_wait_thread")
+    fn wait_thread() -> std.ffi.CFn<fn(u64) -> ()>;
+    @c_symbol("termy_engine_pty_reaper_thread")
+    fn reaper_thread() -> std.ffi.CFn<fn(u64) -> ()>;
     @target(os: "macos")
     fn kqueue() -> i32 fails { std.os.Errno } = "kqueue";
     /// Registers one change: `nchanges` is 1, `nevents` 0.
@@ -36,4 +71,13 @@ pub shareable extern service Sys {
     /// Waits for up to four events: `nchanges` is 0, `nevents` 4.
     @target(os: "macos")
     fn kevent_wait(kq: i32, changes: Option<std.ffi.Ptr<Kevent>>, nchanges: i32, mut events: Kevents, nevents: i32, timeout: Option<std.os.Timespec>) -> i32 fails { std.os.Errno } = "kevent";
+}
+
+/// A close-on-exec pipe: the reading end, then the writing end.
+pub fn pipe() -> (std.os.Fd, std.os.Fd) needs { Sys } fails { std.os.Errno } {
+    let reader: i32 = -1
+    let writer: i32 = -1
+    let code = Sys.pipe_raw(mut reader, mut writer)
+    if code != 0 { fail std.os.Errno { code } }
+    (std.os.from_raw(reader), std.os.from_raw(writer))
 }

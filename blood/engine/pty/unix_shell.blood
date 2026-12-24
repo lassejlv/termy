@@ -1,0 +1,15 @@
+/// Resolution of the user's login shell.
+namespace engine.pty
+
+/// `$SHELL`, else the shell in the user's passwd entry, else `/bin/sh`.
+pub fn default_shell() -> str needs { Sys, std.sys.Env } {
+    if std.sys.Env.var("SHELL") is .Some(shell) && !shell.is_empty() { return shell.clone() }
+    passwd_shell() ?? "/bin/sh"
+}
+
+priv fn passwd_shell() -> Option<str> needs { Sys } {
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    let n = Sys.passwd_shell(mut buf)
+    if n == 0 { return .None }
+    (try std.text.from_utf8_slice(buf.view_of()[..n])).ok()
+}
