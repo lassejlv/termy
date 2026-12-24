@@ -1,0 +1,140 @@
+/// What Termy asks of the operating system besides its windows: where it keeps state and
+/// logs, the window placements it remembers, the crash log, launches and `termy://` links
+/// handed to the running instance, being the default terminal, system notifications and the
+/// process's own CPU and memory.
+namespace app.platform
+
+/// The app's reverse-DNS id: its bundle id on macOS, its desktop entry on Linux.
+pub const APP_ID: str = "com.lassevestergaard.termy"
+/// The running version, as tagged on GitHub without the `v`.
+pub const VERSION: str = "1.5.0-alpha.4"
+/// Where releases are published.
+pub const REPO: str = "lassejlv/termy"
+/// `std::env::consts::OS`.
+pub const OS: str = if std.os.macos() { "macos" } else { "linux" }
+
+pub shareable extern service Build {
+    fn is_arm64() -> i32 = "termy_app_is_arm64"
+}
+
+/// `std::env::consts::ARCH`: what this binary was built for.
+pub fn arch() -> str needs { Build } { if Build.is_arm64() == 1 { "aarch64" } else { "x86_64" } }
+
+/// Rust's `Result<_, String>`: why something didn't work, in words for a person.
+@derive(Eq, Show)
+pub struct Error { why: str }
+
+pub fn err(move why: str) -> Error { Error { why } }
+
+/// The folders Termy keeps its files in for `os`, given the environment.
+@derive(Eq, Show)
+pub struct Dirs {
+    /// What persists between launches: window placements, the update check.
+    state: str
+    /// Crash reports.
+    logs: str
+}
+
+/// macOS: `~/Library/Application Support/Termy` and `~/Library/Logs/Termy`. Windows:
+/// `%LOCALAPPDATA%\\Termy` and its `Logs`. Elsewhere `$XDG_STATE_HOME/termy` (else
+/// `~/.local/state/termy`), logs included, as the XDG spec has it.
+pub fn Dirs.for_os(os: str, var: (str) -> Option<str>) -> Option<Dirs> {
+    if os == "macos" {
+        let .Some(home) = filled(var("HOME")) else { return .None }
+        let library = std.path.join(home, "Library")
+        return .Some(Dirs { state: std.path.join(library, "Application Support/Termy"), logs: std.path.join(library, "Logs/Termy") })
+    }
+    let state = match filled(var("XDG_STATE_HOME")) {
+        .Some(dir) if std.path.is_abs(dir) => std.path.join(dir, "termy"),
+        _ => {
+            let .Some(home) = filled(var("HOME")) else { return .None }
+            std.path.join(home, ".local/state/termy")
+        }
+    }
+    .Some(Dirs { logs: state.clone(), state })
+}
+
+priv fn filled(move value: Option<str>) -> Option<str> {
+    match move value {
+        .Some(v) if !v.is_empty() => .Some(v),
+        _ => .None,
+    }
+}
+
+/// This system's folders; none without a home folder.
+pub fn Dirs.get() -> Option<Dirs> needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_STATE_HOME")
+    let home = std.sys.Env.var("HOME")
+    Dirs.for_os(OS) { name => if name == "HOME" { home.clone() } else { xdg.clone() } }
+}
+
+/// Writes `contents` to `path` whole or not at all (a temporary file renamed over it),
+/// creating its folder.
+pub fn write_atomic(path: str, contents: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(dir) && !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+    std.sys.Fs.write_atomic(path, contents)?
+}
+
+/// Seconds since the Unix epoch.
+pub fn unix_now() -> u64 needs { std.sys.Clock } {
+    std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000_000
+}
+
+/// `str::trim`: without the Unicode white space around it.
+pub fn trim(s: str) -> view str {
+    let from: u64 = 0
+    while from < s.len() {
+        let c = std.text.decode_char(s, from)
+        if !std.text.is_whitespace(c.c) { break }
+        from += c.len
+    }
+    let to = s.len()
+    while to > from {
+        let at = std.text.char_start_before(s, to)
+        if !std.text.is_whitespace(std.text.decode_char(s, at).c) { break }
+        to = at
+    }
+    s[from..to]
+}
+
+/// Whether `s` holds a control character, as `char::is_control` tells them.
+pub fn has_control(s: str) -> bool {
+    for c in s.chars() { if c < 0x20 || c >= 0x7f && c < 0xa0 { return true } }
+    false
+}
+
+/// The value of a hexadecimal digit.
+pub fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    let low = b | 0x20
+    if low >= 'a' && low <= 'f' { .Some(low - 'a' + 10) } else { .None }
+}
+
+priv fn lookup(vars: [(str, str)], name: str) -> Option<str> {
+    for v in vars { if v.0 == name { return .Some(v.1.clone()) } }
+    .None
+}
+
+priv fn dirs(os: str, vars: [(str, str)]) -> Dirs {
+    Dirs.for_os(os) { name => lookup(vars, name) } ?? Dirs { state: "none", logs: "none" }
+}
+
+test "folders follow each platform" {
+    let linux = dirs("linux", [("HOME", "/home/a")])
+    assert linux.state == "/home/a/.local/state/termy"
+    assert linux.logs == linux.state
+    assert dirs("linux", [("HOME", "/home/a"), ("XDG_STATE_HOME", "/s")]).state == "/s/termy"
+    // A relative XDG folder is ignored.
+    assert dirs("linux", [("HOME", "/home/a"), ("XDG_STATE_HOME", "s")]).state == "/home/a/.local/state/termy"
+    let mac = dirs("macos", [("HOME", "/Users/a")])
+    assert mac.state == "/Users/a/Library/Application Support/Termy"
+    assert mac.logs == "/Users/a/Library/Logs/Termy"
+    assert Dirs.for_os("linux", { name => lookup([], name) }) is .None
+}
+
+test "the architecture is one Termy is released for" {
+    provide { Build, std.sys.Host } {
+        let machine = std.sys.Process.run(std.sys.Command { args: ["-m"], ..std.sys.command("uname") })?.stdout.trim()
+        assert (if machine == "arm64" { "aarch64" } else { machine }) == arch()
+    }
+}

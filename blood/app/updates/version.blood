@@ -1,0 +1,130 @@
+/// Versions as Termy tags them, ordered by semver precedence.
+namespace app.updates
+
+/// A version as Termy tags them: `1.2.3` and an optional prerelease (`-beta.4`).
+@derive(Eq, Show)
+pub struct Version {
+    core: [u64; 3]
+    pre: Vec<str>
+}
+
+/// `v1.2.3-beta.4+build`; a leading `v` and build metadata are ignored, missing parts are
+/// zero.
+pub fn Version.parse(tag: str) -> Option<Version> {
+    let text: view str = app.platform.trim(tag)
+    if text.starts_with("v") || text.starts_with("V") { text = text[1..] }
+    let plus = text.find("+") ?? text.len()
+    text = text[..plus]
+    let dash = text.find("-") ?? text.len()
+    let pre: Vec<str> = []
+    if dash < text.len() {
+        let after = text[dash + 1..].clone()
+        pre = after.split(".")
+    }
+    let before = text[..dash].clone()
+    let parts = before.split(".")
+    if parts.len() > 3 { return .None }
+    let core: [u64; 3] = [0; 3]
+    for i in 0..parts.len() {
+        let .Some(n) = number(parts[i]) else { return .None }
+        core[i] = n
+    }
+    .Some(Version { core, pre })
+}
+
+/// `str::parse::<u64>`: decimal digits with an optional `+`, none when there are other
+/// characters or it doesn't fit.
+priv fn number(s: str) -> Option<u64> {
+    let n: Option<u64> = try std.num.parse_u64(s)
+    n
+}
+
+pub fn Version.is_prerelease(v: Version) -> bool { !v.pre.is_empty() }
+
+pub fn Version.to_string(v: Version) -> str {
+    let s = "${v.core[0]}.${v.core[1]}.${v.core[2]}"
+    if !v.pre.is_empty() { s.push("-"); s.push(std.text.join(v.pre, ".")) }
+    s
+}
+
+impl std.Ord for Version {
+    /// Semver precedence: the numbers, then a release above its prereleases, which compare
+    /// part by part (numbers numerically, below words).
+    fn cmp(a: Self, b: Self) -> std.Ordering {
+        for i in 0..3u64 { if a.core[i] != b.core[i] { return a.core[i].cmp(b.core[i]) } }
+        match (a.pre.is_empty(), b.pre.is_empty()) {
+            (true, true) => return .Equal,
+            (true, false) => return .Greater,
+            (false, true) => return .Less,
+            (false, false) => {}
+        }
+        for i in 0..std.num.min(a.pre.len(), b.pre.len()) {
+            let order = cmp_part(a.pre[i], b.pre[i])
+            if order != .Equal { return order }
+        }
+        a.pre.len().cmp(b.pre.len())
+    }
+    fn unordered(_v: Self) -> bool { false }
+}
+
+priv fn cmp_part(a: str, b: str) -> std.Ordering {
+    match (number(a), number(b)) {
+        (.Some(a), .Some(b)) => a.cmp(b),
+        (.Some(_), .None) => .Less,
+        (.None, .Some(_)) => .Greater,
+        (.None, .None) => std.text.cmp(a, b),
+    }
+}
+
+/// A version the tests know to be one.
+priv fn v(s: str) -> Version { Version.parse(s) ?? Version { core: [0; 3], pre: ["not a version"] } }
+
+test "versions order as semver" {
+    assert v("v0.2.0") > v("0.1.9")
+    assert v("1.10.0") > v("1.9.3")
+    assert v("1.0.0") > v("1.0.0-beta.9")
+    assert v("1.0.0-beta.10") > v("1.0.0-beta.9")
+    assert v("1.0.0-beta") > v("1.0.0-alpha.3")
+    assert v("1.0.0-beta.1") > v("1.0.0-beta")
+    assert v("1.0.0-rc.1") > v("1.0.0-beta.2")
+    // Words above numbers.
+    assert v("1.0.0-alpha.beta") > v("1.0.0-alpha.1")
+    assert v("v1.2") == v("1.2.0")
+    assert v("1.2.3+build.7") == v("1.2.3")
+    assert Version.parse("1.2.x") is .None
+    assert Version.parse("1.2.3.4") is .None
+    assert Version.parse("nightly") is .None
+    assert Version.parse(app.platform.VERSION) is .Some(_)
+}
+
+/// What `str::parse`, `trim` and `split` do to odd tags in Rust.
+test "odd tags read as in Rust" {
+    assert v("\u{a0}V1.2.3\u{2003}") == v("1.2.3")
+    assert Version.parse("") is .None && Version.parse("1..3") is .None && Version.parse("-1") is .None
+    assert Version.parse("18446744073709551616") is .None
+    assert v("1.0.0-").is_prerelease() && v("1.0.0-").to_string() == "1.0.0-"
+    // A part too large for a number is a word.
+    assert v("1.0.0-18446744073709551616") > v("1.0.0-18446744073709551615")
+    assert v("1.0.0-007").cmp(v("1.0.0-7")) == .Equal && v("1.0.0-007") != v("1.0.0-7")
+}
+
+test "the rewrite line orders above the old app" {
+    let line = [
+        "1.0.0-rc.12",
+        "1.0.0-rc.13",
+        "1.5.0-alpha.1",
+        "1.5.0-alpha.2",
+        "1.5.0-alpha.10",
+        "1.5.0-beta.1",
+        "1.5.0-rc.1",
+        "1.5.0",
+        "1.5.1-alpha.1",
+    ]
+    for i in 1..line.len() { assert (i, v(line[i - 1]) < v(line[i])) == (i, true) }
+}
+
+test "prints as tagged without the v" {
+    assert v("v1.5.0-alpha.2").to_string() == "1.5.0-alpha.2"
+    assert v("1.5.0").to_string() == "1.5.0"
+    assert v(app.platform.VERSION).to_string() == app.platform.VERSION
+}

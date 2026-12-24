@@ -1,0 +1,417 @@
+/// The update feed: GitHub's list of Termy's published releases, and the manifest each of the
+/// rewrite's releases carries (`termy-update.json`, written by the release workflow) naming the
+/// package to install on each platform with its size and SHA-256.
+///
+/// Channels: a release build is offered releases, a prerelease build prereleases too, and only
+/// versions above its own. A release without a manifest isn't offered at all, so the old app's
+/// releases (1.0.0-rc.13 and before) never are, whatever their version. Drafts never reach the
+/// list: GitHub leaves them out for anyone not signed in, and they are dropped here too.
+namespace app.updates
+
+/// The manifest's file name among a release's files.
+pub const MANIFEST: str = "termy-update.json"
+/// The largest package a manifest may name.
+const MAX_PACKAGE: u64 = 1 << 30
+
+/// A published release.
+@derive(Eq, Show)
+pub struct Release {
+    tag: str
+    version: app.updates.Version
+    /// Its page on GitHub, with the release notes.
+    page: str
+    /// The download for this platform, when one of its files is.
+    download: Option<str>
+    /// Where its update manifest is; only the rewrite's releases have one.
+    manifest: Option<str>
+    /// Its files: name and download address.
+    files: Vec<(str, str)>
+}
+
+/// The address of its file `name`.
+pub fn Release.file(r: Release, name: str) -> Option<view str> {
+    for i in 0..r.files.len() { if r.files[i].0 == name { return .Some(r.files[i].1) } }
+    .None
+}
+
+/// The releases in GitHub's list (drafts left out), each with the file for `os` and `arch`.
+pub fn parse_releases(text: str, os: str, arch: str) -> Vec<Release> fails { app.platform.Error } {
+    let list = app.updates.json.parse(text)?
+    if list.get_text("message") is .Some(message) { fail app.platform.err("GitHub said: $message") }
+    let out: Vec<Release> = []
+    if list.array() is .Some(entries) {
+        for i in 0..entries.len() { if release(entries[i], os, arch) is .Some(r) { out.push(r) } }
+    }
+    out
+}
+
+/// One entry of the list; none for a draft, a tag that isn't a version or a missing page.
+priv fn release(r: app.updates.json.Json, os: str, arch: str) -> Option<Release> {
+    if flag(r, "draft") { return .None }
+    let .Some(tag) = r.get_text("tag_name") else { return .None }
+    let .Some(version) = app.updates.Version.parse(tag) else { return .None }
+    if flag(r, "prerelease") && version.pre.is_empty() { version.pre.push("pre") }
+    let .Some(page) = r.get_text("html_url") else { return .None }
+    let files: Vec<(str, str)> = []
+    let download: Option<str> = .None
+    if r.get("assets") is .Some(assets) {
+        download = asset(assets, os, arch)
+        files = named_files(assets)
+    }
+    let manifest: Option<str> = .None
+    for f in files { if f.0 == MANIFEST { manifest = .Some(f.1.clone()); break } }
+    .Some(Release { tag, version, page, download, manifest, files })
+}
+
+priv fn flag(r: app.updates.json.Json, key: str) -> bool {
+    match r.get(key) {
+        .Some(v) => v.bool() ?? false,
+        .None => false,
+    }
+}
+
+priv fn named_files(assets: app.updates.json.Json) -> Vec<(str, str)> {
+    let files: Vec<(str, str)> = []
+    let .Some(items) = assets.array() else { return files }
+    for i in 0..items.len() {
+        let .Some(name) = items[i].get_text("name") else { continue }
+        let .Some(url) = items[i].get_text("browser_download_url") else { continue }
+        files.push((name, url))
+    }
+    files
+}
+
+const OTHERS: [str; 8] = ["aarch64", "arm64", "x86_64", "x64", "amd64", "intel", "i686", "armv7"]
+
+priv fn is_mine(name: str, arch: str) -> bool {
+    if arch == "aarch64" { return name.contains("aarch64") || name.contains("arm64") }
+    if arch == "x86_64" {
+        return name.contains("x86_64") || name.contains("x64") || name.contains("amd64") || name.contains("intel")
+    }
+    name.contains(arch)
+}
+
+/// Which of the kinds of file `os` takes `name` is, best first; none when it is no package.
+priv fn kind_of(name: str, os: str) -> Option<u64> {
+    if os == "macos" { return if name.ends_with(".dmg") { .Some(0) } else { .None } }
+    if os == "windows" {
+        if name.ends_with(".exe") { return .Some(0) }
+        return if name.ends_with(".msi") { .Some(1) } else { .None }
+    }
+    if os == "linux" {
+        if name.ends_with(".appimage") { return .Some(0) }
+        return if name.ends_with(".tar.gz") { .Some(1) } else { .None }
+    }
+    .None
+}
+
+/// The file among a release's `assets` for `os` on `arch`: a disk image on macOS, an
+/// installer on Windows, an AppImage (else a tarball) on Linux; for this architecture or for
+/// all of them, never another one's.
+priv fn asset(assets: app.updates.json.Json, os: str, arch: str) -> Option<str> {
+    let .Some(items) = assets.array() else { return .None }
+    let best: Option<str> = .None
+    let best_rank: u64 = std.u64.MAX
+    for i in 0..items.len() {
+        let .Some(rank) = rank_of(items[i], os, arch) else { continue }
+        if rank >= best_rank { continue }
+        best_rank = rank
+        best = items[i].get_text("browser_download_url")
+    }
+    best
+}
+
+/// How well an asset suits `os` on `arch`, lowest best; none when it doesn't.
+priv fn rank_of(a: app.updates.json.Json, os: str, arch: str) -> Option<u64> {
+    let .Some(named) = a.get_text("name") else { return .None }
+    if a.get_text("browser_download_url") is .None { return .None }
+    let name = std.text.ascii_lower_str(named)
+    let .Some(kind) = kind_of(name, os) else { return .None }
+    let ours = is_mine(name, arch)
+    if !ours && names_an_arch(name) { return .None }
+    if os == "linux" && kind > 0 && !name.contains("linux") { return .None }
+    .Some(kind * 2 + if ours { 0u64 } else { 1 })
+}
+
+priv fn names_an_arch(name: str) -> bool {
+    for o in OTHERS { if name.contains(o) { return true } }
+    false
+}
+
+/// The newest of `releases` above `current` that its channel offers: a release build gets
+/// releases, a prerelease build prereleases too; only releases with a manifest.
+pub fn newest(releases: [Release], current: app.updates.Version) -> Option<view Release> {
+    let best: Option<u64> = .None
+    for i in 0..releases.len() {
+        if !offered(releases[i], current) { continue }
+        // The last of equals, as `max_by` takes.
+        if best is .Some(b) && releases[i].version < releases[b].version { continue }
+        best = .Some(i)
+    }
+    match best {
+        .Some(i) => .Some(releases[i]),
+        .None => .None,
+    }
+}
+
+priv fn offered(r: Release, current: app.updates.Version) -> bool {
+    r.manifest.is_some() && (current.is_prerelease() || !r.version.is_prerelease()) && r.version > current
+}
+
+/// What a release's manifest says.
+@derive(Eq, Show)
+pub struct Manifest {
+    version: app.updates.Version
+    /// The package for each platform, by `<os>-<arch>` (`macos-aarch64`, `linux-x86_64`).
+    packages: Vec<(str, Package)>
+}
+
+/// One file to download and install.
+@derive(Eq, Show)
+pub struct Package {
+    /// Its name among the release's files.
+    name: str
+    size: u64
+    /// 64 lowercase hex digits.
+    sha256: str
+}
+
+pub fn Manifest.parse(text: str) -> Manifest fails { app.platform.Error } {
+    let doc = app.updates.json.parse(text)?
+    let schema = match doc.get("schema") {
+        .Some(s) => s.number() ?? 0.0,
+        .None => 0.0,
+    }
+    if schema != 1.0 { fail app.platform.err("the update manifest's schema isn't 1") }
+    let tag = doc.get_text("version") ?? ""
+    let .Some(version) = app.updates.Version.parse(tag) else { fail app.platform.err("the update manifest has no version") }
+    let .Some(entries) = doc.get("packages") else { fail app.platform.err("the update manifest has no packages") }
+    let app.updates.json.Json.Object(fields) = entries else { fail app.platform.err("the update manifest has no packages") }
+    let packages: Vec<(str, Package)> = []
+    for i in 0..fields.len() {
+        let .Some(p) = package_of(fields[i].1) else {
+            fail app.platform.err("the update manifest's ${fields[i].0} package is malformed")
+        }
+        packages.push((fields[i].0.clone(), p))
+    }
+    Manifest { version, packages }
+}
+
+/// A package whose name is a plain file name, whose size is a whole number of bytes within
+/// `MAX_PACKAGE` and whose digest is 64 lowercase hex digits; none otherwise.
+priv fn package_of(p: app.updates.json.Json) -> Option<Package> {
+    let .Some(name) = p.get_text("name") else { return .None }
+    let .Some(sha256) = p.get_text("sha256") else { return .None }
+    let size = match p.get("size") {
+        .Some(n) => n.number() ?? 0.0,
+        .None => 0.0,
+    }
+    // Written so that a NaN, which compares with nothing, is refused.
+    let whole = size >= 1.0 && size <= MAX_PACKAGE.to_f64() && size.fract() == 0.0
+    if !is_plain(name) || !is_digest(sha256) || !whole { return .None }
+    .Some(Package { name, size: size.to_u64(), sha256 })
+}
+
+/// A file name alone: no folder, not hidden, no control characters.
+priv fn is_plain(name: str) -> bool {
+    if name.is_empty() || name.starts_with(".") || name.contains("/") || name.contains("\\") { return false }
+    !app.platform.has_control(name)
+}
+
+priv fn is_digest(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..64u64 {
+        let b = s.byte(i)
+        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+/// The package for `os` on `arch`.
+pub fn Manifest.package(m: Manifest, os: str, arch: str) -> Option<view Package> {
+    let target = "$os-$arch"
+    for i in 0..m.packages.len() { if m.packages[i].0 == target { return .Some(m.packages[i].1) } }
+    .None
+}
+
+const LIST: str = r#"[
+      {"tag_name": "v0.3.0-beta.1", "prerelease": true, "draft": false,
+       "html_url": "https://github.com/lassejlv/termy/releases/tag/v0.3.0-beta.1",
+       "assets": [{"name": "termy-update.json", "browser_download_url": "https://d/b1.json"}]},
+      {"tag_name": "v0.4.0", "prerelease": false, "draft": true,
+       "html_url": "https://github.com/lassejlv/termy/releases/tag/v0.4.0",
+       "assets": [{"name": "termy-update.json", "browser_download_url": "https://d/040.json"}]},
+      {"tag_name": "v0.2.0", "prerelease": false, "draft": false,
+       "author": {"html_url": "https://github.com/lassejlv"},
+       "html_url": "https://github.com/lassejlv/termy/releases/tag/v0.2.0",
+       "assets": [
+         {"name": "Termy-0.2.0-x86_64.dmg", "browser_download_url": "https://d/x86.dmg"},
+         {"name": "Termy-0.2.0-arm64.dmg", "browser_download_url": "https://d/arm.dmg"},
+         {"name": "termy-0.2.0-linux-x86_64.tar.gz", "browser_download_url": "https://d/x86.tgz"},
+         {"name": "Termy-0.2.0-x86_64.AppImage", "browser_download_url": "https://d/x86.AppImage"},
+         {"name": "termy_0.2.0_amd64.deb", "browser_download_url": "https://d/amd64.deb"},
+         {"name": "Termy-Setup-0.2.0-x64.exe", "browser_download_url": "https://d/x64.exe"},
+         {"name": "checksums.txt", "browser_download_url": "https://d/sums"},
+         {"name": "termy-update.json", "browser_download_url": "https://d/020.json"}
+       ]},
+      {"tag_name": "v0.1.0", "prerelease": false, "draft": false,
+       "html_url": "https://github.com/lassejlv/termy/releases/tag/v0.1.0", "assets": []}
+    ]"#
+
+priv fn tag_of(r: Option<view Release>) -> str {
+    match r {
+        .Some(r) => r.tag.clone(),
+        .None => "none",
+    }
+}
+
+priv fn tags(releases: [Release]) -> str {
+    let s = ""
+    for r in releases { s.push(r.tag); s.push(" ") }
+    s
+}
+
+priv fn download(os: str, arch: str) -> str fails { app.platform.Error } {
+    let releases = parse_releases(LIST, os, arch)?
+    releases[1].download.clone() ?? "none"
+}
+
+test "the list gives each release its page and download" {
+    let releases = parse_releases(LIST, "macos", "aarch64")?
+    // Drafts are left out.
+    assert tags(releases) == "v0.3.0-beta.1 v0.2.0 v0.1.0 "
+    assert releases[1].page == "https://github.com/lassejlv/termy/releases/tag/v0.2.0"
+    assert releases[1].download == .Some("https://d/arm.dmg")
+    assert releases[1].manifest == .Some("https://d/020.json")
+    assert releases[1].file("termy_0.2.0_amd64.deb") is .Some(url) && url == "https://d/amd64.deb"
+    assert releases[2].manifest is .None
+    assert download("macos", "x86_64")? == "https://d/x86.dmg"
+    assert download("linux", "x86_64")? == "https://d/x86.AppImage"
+    // Never another architecture's.
+    assert download("linux", "aarch64")? == "none"
+    assert download("windows", "x86_64")? == "https://d/x64.exe"
+    assert (try parse_releases("{\"message\": \"API rate limit exceeded\"}", "linux", "x86_64"))
+        == .Err(app.platform.err("GitHub said: API rate limit exceeded"))
+    assert (try parse_releases("not json", "linux", "x86_64")) is .Err(_)
+}
+
+test "each channel is offered its own releases" {
+    let releases = parse_releases(LIST, "linux", "x86_64")?
+    // A release build skips the beta.
+    assert tag_of(newest(releases, v("0.1.0"))) == "v0.2.0"
+    assert tag_of(newest(releases, v("0.2.0"))) == "none"
+    // A beta build gets betas.
+    assert tag_of(newest(releases, v("0.2.0-beta.3"))) == "v0.3.0-beta.1"
+    assert tag_of(newest(releases, v("0.3.0"))) == "none"
+    assert tag_of(newest(releases, v("0.0.1-alpha.1"))) == "v0.3.0-beta.1"
+}
+
+test "the rewrite is never offered the old app" {
+    let list = r#"[
+      {"tag_name": "next-v0.6.4", "prerelease": true, "draft": false,
+       "html_url": "https://github.com/lassejlv/termy/releases/tag/next-v0.6.4", "assets": []},
+      {"tag_name": "v1.0.0-rc.13", "prerelease": false, "draft": false,
+       "html_url": "https://github.com/lassejlv/termy/releases/tag/v1.0.0-rc.13", "assets": []},
+      {"tag_name": "v1.0.0-rc.12", "prerelease": true, "draft": false,
+       "html_url": "https://github.com/lassejlv/termy/releases/tag/v1.0.0-rc.12", "assets": []}
+    ]"#
+    let releases = parse_releases(list, "macos", "aarch64")?
+    // Termy Next's tags aren't Termy's.
+    assert tags(releases) == "v1.0.0-rc.13 v1.0.0-rc.12 "
+    assert tag_of(newest(releases, v(app.platform.VERSION))) == "none"
+    assert tag_of(newest(releases, v("1.5.0-alpha.1"))) == "none"
+    // Not even a build below it: the old app's releases have no manifest.
+    assert tag_of(newest(releases, v("0.9.0"))) == "none"
+}
+
+/// A release as GitHub lists it: `rewrite` ones carry a manifest.
+priv fn entry(tag: str, prerelease: bool, draft: bool, rewrite: bool) -> str {
+    let at = "https://github.com/lassejlv/termy/releases"
+    let file = "{\"name\": \"termy-update.json\", \"browser_download_url\": \"$at/download/$tag/termy-update.json\"}"
+    let assets = if rewrite { "[$file]" } else { "[]" }
+    "{\"tag_name\": \"$tag\", \"prerelease\": $prerelease, \"draft\": $draft, \"html_url\": \"$at/tag/$tag\", \"assets\": $assets}"
+}
+
+/// What a build of version `current` is offered from `extra` and the old app's releases.
+priv fn offer(current: str, extra: [str]) -> str fails { app.platform.Error } {
+    let list = "["
+    for e in extra { list.push(e); list.push(",") }
+    list.push(entry("v1.0.0-rc.13", false, false, false))
+    list.push(",")
+    list.push(entry("v1.0.0-rc.12", true, false, false))
+    list.push("]")
+    let releases = parse_releases(list, "macos", "aarch64")?
+    tag_of(newest(releases, v(current)))
+}
+
+test "a prerelease climbs its channel into stable and never back to the old app" {
+    let alpha1 = entry("v1.5.0-alpha.1", true, false, true)
+    let alpha2 = entry("v1.5.0-alpha.2", true, false, true)
+    let stable = entry("v1.5.0", false, false, true)
+
+    assert offer("1.5.0-alpha.1", [alpha1.clone()])? == "none"
+    assert offer("1.5.0-alpha.1", [alpha2.clone(), alpha1.clone()])? == "v1.5.0-alpha.2"
+    assert offer("1.5.0-alpha.2", [stable.clone(), alpha2.clone(), alpha1.clone()])? == "v1.5.0"
+    // Straight to the newest.
+    assert offer("1.5.0-alpha.1", [stable.clone(), alpha2.clone(), alpha1.clone()])? == "v1.5.0"
+    assert offer("1.5.0", [stable.clone(), alpha2.clone(), alpha1.clone()])? == "none"
+
+    // A draft isn't offered until it is published.
+    let draft = entry("v1.5.0-alpha.3", true, true, true)
+    assert offer("1.5.0-alpha.2", [draft, alpha2.clone()])? == "none"
+    // A stable build stays on stable.
+    let beta = entry("v1.6.0-beta.1", true, false, true)
+    assert offer("1.5.0", [beta.clone(), stable.clone()])? == "none"
+    assert offer("1.5.0-alpha.2", [beta.clone(), stable.clone()])? == "v1.6.0-beta.1"
+    for current in ["1.5.0-alpha.1", "1.5.0-alpha.2", "1.5.0", app.platform.VERSION] { assert offer(current, [])? == "none" }
+}
+
+const MANIFEST_TEXT: str = r#"{
+      "schema": 1,
+      "version": "1.5.0-alpha.2",
+      "packages": {
+        "macos-aarch64": {"name": "Termy-1.5.0-alpha.2-macos-arm64.zip", "size": 1234,
+          "sha256": "55e002e19cf43e563c79f37fef431e28c55b47dc6545736c99009cfd200be024"},
+        "linux-x86_64": {"name": "Termy-1.5.0-alpha.2-x86_64.AppImage", "size": 99,
+          "sha256": "3894cbfdfde5dd9eb81287bf55e258b1a6c510f63c90458b059f09b5d3ea6a7d"}
+      }
+    }"#
+
+test "the manifest names each platforms package" {
+    let m = Manifest.parse(MANIFEST_TEXT)?
+    assert m.version == v("1.5.0-alpha.2")
+    assert m.package("macos", "aarch64") is .Some(mac) && mac.name == "Termy-1.5.0-alpha.2-macos-arm64.zip" && mac.size == 1234
+    assert m.package("linux", "x86_64") is .Some(linux) && linux.size == 99
+    assert m.package("linux", "aarch64") is .None
+}
+
+/// Why the manifest is refused with its first `from` replaced by `to`.
+priv fn refusal(from: str, to: str) -> str {
+    let at = MANIFEST_TEXT.find(from) ?? 0
+    let text = "${MANIFEST_TEXT[..at]}$to${MANIFEST_TEXT[at + from.len()..]}"
+    let read = try Manifest.parse(text)
+    match read {
+        .Ok(_) => "accepted",
+        .Err(e) => e.why.clone(),
+    }
+}
+
+test "a malformed manifest is refused" {
+    let mac = "the update manifest's macos-aarch64 package is malformed"
+    assert refusal("\"schema\": 1", "\"schema\": 1") == "accepted"
+    assert refusal("\"schema\": 1", "\"schema\": 2") == "the update manifest's schema isn't 1"
+    assert refusal("1.5.0-alpha.2\"", "soon\"") == "the update manifest has no version"
+    assert refusal("Termy-1.5.0-alpha.2-macos", "../Termy") == mac
+    assert refusal("Termy-1.5.0-alpha.2-macos", ".Termy") == mac
+    assert refusal("Termy-1.5.0-alpha.2-macos", "a\\\\b") == mac
+    assert refusal("Termy-1.5.0-alpha.2-macos", "a\\u0085b") == mac
+    assert refusal("\"size\": 1234", "\"size\": 0") == mac
+    assert refusal("\"size\": 1234", "\"size\": 1.5") == mac
+    assert refusal("\"size\": 1234", "\"size\": nan") == mac
+    assert refusal("\"size\": 1234", "\"size\": inf") == mac
+    assert refusal("\"size\": 1234", "\"size\": 1073741824") == "accepted"
+    assert refusal("\"size\": 1234", "\"size\": 1073741825") == mac
+    assert refusal("55e002e1", "55E002E1") == mac
+    assert refusal("55e002e1", "55e002e") == mac
+    assert (try Manifest.parse("[]")) is .Err(_)
+}

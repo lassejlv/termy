@@ -1,0 +1,219 @@
+/// Just enough JSON to read GitHub's release list and the update manifest: values, with strings
+/// unescaped.
+namespace app.updates.json
+
+@derive(Eq, Show)
+pub enum Json {
+    Null,
+    Bool(bool),
+    Number(f64),
+    String(str),
+    Array(Vec<Json>),
+    Object(Vec<(str, Json)>),
+}
+
+pub fn Json.get(j: Json, key: str) -> Option<view Json> {
+    match j {
+        .Object(fields) => {
+            for i in 0..fields.len() { if fields[i].0 == key { return .Some(fields[i].1) } }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// The text at `key`, copied out: what is made from a view may not outlive the document.
+pub fn Json.get_text(j: Json, key: str) -> Option<str> {
+    let .Some(v) = j.get(key) else { return .None }
+    let .Some(s) = v.text() else { return .None }
+    .Some(s.to_owned())
+}
+
+/// `Json::str`.
+pub fn Json.text(j: Json) -> Option<view str> {
+    match j {
+        .String(s) => .Some(s),
+        _ => .None,
+    }
+}
+
+pub fn Json.number(j: Json) -> Option<f64> {
+    match j {
+        .Number(n) => .Some(n),
+        _ => .None,
+    }
+}
+
+pub fn Json.bool(j: Json) -> Option<bool> {
+    match j {
+        .Bool(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+/// The items of an array; none for anything else.
+pub fn Json.array(j: Json) -> Option<[Json]> {
+    match j {
+        .Array(items) => .Some(items.view_of()),
+        _ => .None,
+    }
+}
+
+/// Deepest nesting read before giving up, so a hostile document can't overflow the stack.
+const DEPTH: u64 = 64
+
+pub fn parse(text: str) -> Json fails { app.platform.Error } {
+    let p = Parser { bytes: text, at: 0 }
+    let value = p.value(0)?
+    p.space()
+    if p.at != p.bytes.len() { fail app.platform.err("unexpected text at byte ${p.at}") }
+    value
+}
+
+struct Parser { bytes: [u8], at: u64 }
+
+/// The byte at the cursor; 0 at the end, which no document holds outside a string.
+priv fn Parser.peek(p: Parser) -> Option<u8> { if p.at < p.bytes.len() { .Some(p.bytes[p.at]) } else { .None } }
+
+priv fn Parser.space(mut p: Parser) {
+    while p.at < p.bytes.len() && std.text.is_ascii_space(p.bytes[p.at]) { p.at += 1 }
+}
+
+priv fn Parser.eat(mut p: Parser, b: u8) -> bool {
+    p.space()
+    let found = p.at < p.bytes.len() && p.bytes[p.at] == b
+    if found { p.at += 1 }
+    found
+}
+
+priv fn Parser.expect(mut p: Parser, b: u8) fails { app.platform.Error } {
+    if !p.eat(b) { fail app.platform.err("expected '${std.text.from_scalar(b.to_u32())}' at byte ${p.at}") }
+}
+
+priv fn Parser.value(mut p: Parser, depth: u64) -> Json fails { app.platform.Error } {
+    if depth > DEPTH { fail app.platform.err("nested too deep") }
+    p.space()
+    let .Some(b) = p.peek() else { fail app.platform.err("unexpected end") }
+    if b == '{' {
+        p.at += 1
+        let fields: Vec<(str, Json)> = []
+        if p.eat('}') { return .Object(fields) }
+        loop {
+            p.space()
+            let key = p.string()?
+            p.expect(':')?
+            fields.push((key, p.value(depth + 1)?))
+            if p.eat('}') { return .Object(fields) }
+            p.expect(',')?
+        }
+    }
+    if b == '[' {
+        p.at += 1
+        let items: Vec<Json> = []
+        if p.eat(']') { return .Array(items) }
+        loop {
+            items.push(p.value(depth + 1)?)
+            if p.eat(']') { return .Array(items) }
+            p.expect(',')?
+        }
+    }
+    if b == '"' { return .String(p.string()?) }
+    p.word()?
+}
+
+priv fn is_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '-' || b == '+' || b == '.' }
+
+priv fn Parser.word(mut p: Parser) -> Json fails { app.platform.Error } {
+    let start = p.at
+    while p.at < p.bytes.len() && is_word(p.bytes[p.at]) { p.at += 1 }
+    let word = std.text.from_utf8_lossy(p.bytes[start..p.at])
+    if word == "null" { return .Null }
+    if word == "true" { return .Bool(true) }
+    if word == "false" { return .Bool(false) }
+    let n = std.num.parse_f64(word) catch { std.Malformed { .. } => fail app.platform.err("unexpected '$word' at byte $start") }
+    .Number(n)
+}
+
+priv fn Parser.next(mut p: Parser) -> u8 fails { app.platform.Error } {
+    let .Some(b) = p.peek() else { fail app.platform.err("unterminated string") }
+    p.at += 1
+    b
+}
+
+priv fn Parser.string(mut p: Parser) -> str fails { app.platform.Error } {
+    if !(p.peek() is .Some('"')) { fail app.platform.err("expected a string at byte ${p.at}") }
+    p.at += 1
+    let out: Vec<u8> = []
+    loop {
+        let b = p.next()?
+        if b == '"' { break }
+        if b != '\\' { out.push(b); continue }
+        let e = p.next()?
+        if e == 'n' { out.push('\n') }
+        else if e == 't' { out.push('\t') }
+        else if e == 'r' { out.push('\r') }
+        else if e == 'b' { out.push(8) }
+        else if e == 'f' { out.push(12) }
+        else if e == 'u' { p.escape(mut out)? }
+        else { out.push(e) }
+    }
+    out.into_str() catch { std.Malformed { .. } => fail app.platform.err("a string isn't UTF-8") }
+}
+
+/// The rest of a `\u` escape, with the low half after a high surrogate.
+priv fn Parser.escape(mut p: Parser, mut out: Vec<u8>) fails { app.platform.Error } {
+    let c = p.hex4()?
+    let n = p.bytes.len()
+    if c >= 0xd800 && c < 0xdc00 && p.at + 2 <= n && p.bytes[p.at] == '\\' && p.bytes[p.at + 1] == 'u' {
+        p.at += 2
+        let low = p.hex4()?
+        c = 0x10000 + ((c - 0xd800) << 10) + (low.wrapping_sub(0xdc00) & 0x3ff)
+    }
+    let _ = out.push_scalar(if engine.text.is_scalar(c) { c } else { 0xfffd })
+}
+
+/// `u32::from_str_radix(h, 16)` on four bytes, which lets a `+` stand first.
+priv fn Parser.hex4(mut p: Parser) -> u32 fails { app.platform.Error } {
+    if p.at + 4 > p.bytes.len() { fail app.platform.err("a bad \\u escape") }
+    let n: u32 = 0
+    for i in 0..4u64 {
+        let b = p.bytes[p.at + i]
+        if i == 0 && b == '+' { continue }
+        let .Some(d) = app.platform.hex_digit(b) else { fail app.platform.err("a bad \\u escape") }
+        n = n << 4 | d.to_u32()
+    }
+    p.at += 4
+    n
+}
+
+test "reads values and escapes" {
+    let v = parse(" {\"a\": [1, -2.5e3, true, null], \"b\": \"x\\\"\\n\\u00e6\\ud83d\\ude00\", \"c\": {}} ")?
+    let want: Json = .Array([.Number(1.0), .Number(-2500.0), .Bool(true), .Null])
+    assert v.get("a") is .Some(a) && a == want
+    assert v.get_text("b") is .Some(b) && b == "x\"\næ😀"
+    let empty: Json = .Object([])
+    assert v.get("c") is .Some(c) && c == empty
+}
+
+test "refuses broken and hostile documents" {
+    assert (try parse("{\"a\": }")) is .Err(_)
+    assert (try parse("[1, 2")) is .Err(_)
+    assert (try parse("\"open")) is .Err(_)
+    assert (try parse("[] []")) is .Err(_)
+    assert (try parse("[".repeat(10_000))) is .Err(_)
+}
+
+test "says where a document broke, as in Rust" {
+    assert (try parse("{\"a\" 1}")) == .Err(app.platform.err("expected ':' at byte 5"))
+    assert (try parse("[1 2]")) == .Err(app.platform.err("expected ',' at byte 3"))
+    assert (try parse("[] []")) == .Err(app.platform.err("unexpected text at byte 3"))
+    assert (try parse(" nope")) == .Err(app.platform.err("unexpected 'nope' at byte 1"))
+    assert (try parse("")) == .Err(app.platform.err("unexpected end"))
+    assert (try parse("{1: 2}")) == .Err(app.platform.err("expected a string at byte 1"))
+    assert (try parse("\"\\u12\"")) == .Err(app.platform.err("a bad \\u escape"))
+    // 64 levels are read, 65 are not.
+    assert (try parse("${"[".repeat(65)}${"]".repeat(65)}")) is .Ok(_)
+    assert (try parse("${"[".repeat(66)}${"]".repeat(66)}")) == .Err(app.platform.err("nested too deep"))
+    // A lone surrogate becomes the replacement character.
+    assert parse("\"\\ud800x\"")?.text() is .Some(s) && s == "\u{fffd}x"
+}

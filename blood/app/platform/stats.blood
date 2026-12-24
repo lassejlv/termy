@@ -1,0 +1,46 @@
+/// The process's own CPU time and memory, for the debug overlay. Read only while the overlay
+/// shows, once a second.
+namespace app.platform.stats
+
+pub shareable extern service Sys {
+    fn cpu_micros() -> i64 = "termy_app_cpu_micros"
+    fn memory_unit() -> u64 = "termy_app_memory_unit"
+}
+
+/// CPU time the process has used, user and system together, in nanoseconds.
+pub fn cpu_time() -> Option<u64> needs { Sys } {
+    let micros = Sys.cpu_micros()
+    if micros < 0 { return .None }
+    .Some(micros.to_u64() * 1000)
+}
+
+/// Memory the process holds: its physical footprint on macOS, resident set elsewhere, in bytes.
+pub fn memory() -> Option<u64> needs { Sys, std.sys.Fs } {
+    let unit = Sys.memory_unit()
+    if unit == 0 { return .None }
+    if std.os.macos() { return .Some(unit) }
+    let read: Option<str> = try std.sys.Fs.read_text("/proc/self/statm")
+    let .Some(statm) = read else { return .None }
+    let fields = std.text.split_whitespace(statm)
+    if fields.len() < 2 { return .None }
+    let pages: Option<u64> = try std.num.parse_u64(fields[1])
+    let .Some(n) = pages else { return .None }
+    .Some(n * unit)
+}
+
+@overflow(wrap)
+priv fn work(rounds: u64) -> u64 {
+    let x: u64 = 0
+    for i in 0..rounds { x = (x * 31 + i) ^ (x >> 7) }
+    x
+}
+
+test "the process reads its own cpu time and memory" {
+    provide { Sys, std.sys.Host } {
+        let before = cpu_time() ?? std.u64.MAX
+        assert work(20_000_000) != 0
+        assert (cpu_time() ?? 0) > before
+        let bytes = memory() ?? 0
+        assert bytes >= 1 << 20 && bytes < 1 << 40
+    }
+}

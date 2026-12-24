@@ -11,5 +11,8 @@ Package {
         Dep { name: "ui.tokens" }
         Dep { name: "svg", source: .Blood }
     ]
-    ffi: Ffi { symbols: ["blood_ui_post_event"] }
+    ffi: Ffi {
+        symbols: ["blood_ui_post_event", "termy_app_*"]
+        common: Link { c_sources: ["platform/platform.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"] }
+    }
 }
