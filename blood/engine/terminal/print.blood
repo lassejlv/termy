@@ -151,7 +151,9 @@ priv fn Terminal.prints_singly(t: Terminal) -> bool {
 /// Prints the run of printable ASCII that starts at `from`, at least one byte, and returns where it
 /// ends. Most runs start where what the row holds ends, and end before the right edge: those are
 /// scanned and written in one pass, in whole blocks over the end of the run.
-@inline(always)
+/// Out of line: the parser's loop calls it twice, and in a program where the loop grows past the
+/// compiler's limit, the small functions in here would become calls too.
+@inline(never)
 @overflow(wrap)
 pub fn Terminal.print_run(mut t: Terminal, bytes: [u8], from: u64) -> u64 {
     let x = t.cursor.x.to_u64()
