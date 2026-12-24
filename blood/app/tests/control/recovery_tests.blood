@@ -45,7 +45,10 @@ test "a live desktop reattaches but host shutdown recovers only the layout" {
         let right = rt.ok(["split", "right", "--cwd", rt.path("right")])
         let _ = rt.ok(["split", "below", "--cwd", rt.path("below")])
         let _ = rt.ok(["pane", "focus", "$right"])
-        let middle = display.until({ v => v.active == 1 && v.panes.len() == 5 }).tabs[1].id
+        // Rust does not wait for the focus, and fails one time in twenty: the server drops a request
+        // from a window that has not seen where the keyboard went.
+        let focused = app.tests.control.id(right)
+        let middle = display.until({ v => v.active == 1 && v.panes.len() == 5 && v.tabs[1].focus == focused }).tabs[1].id
         let _ = display.client.tab(.Ratios(middle, [0.625, 0.375]))
         let view = display.until { v => arranged(v) }
         let pane = view.tabs[1].focus
