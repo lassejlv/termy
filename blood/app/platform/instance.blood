@@ -38,6 +38,9 @@ const PATH_MAX: u64 = if std.os.macos() { 103 } else { 107 }
 
 const AFTER: str = "RUNE_RELAUNCH_AFTER"
 const HANDED: str = "RUNE_INSTANCE_HANDED"
+const TOKENS: [str; 2] = ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"]
+/// How long a launch's activation token is kept for a window; compositors let them lapse soon after.
+pub const TOKEN_FOR: u64 = 20_000_000_000
 
 /// A later launch, as the wire has it: paths and arguments need not be UTF-8.
 @derive(Eq, Show, Default)
@@ -124,6 +127,65 @@ pub fn sort(args: [str]) -> (Vec<str>, Vec<str>) {
     (links, files)
 }
 
+/// A later launch this process took. One that no window has served when the app ends starts it again.
+pub struct Waiting {
+    number: u64
+    /// When it came, on the system's clock.
+    at: u64
+    args: Vec<str>
+    cwd: Option<str>
+    token: Option<str>
+    /// A window acted on it.
+    taken: bool = false
+}
+
+/// A launch older than this when the app ends was served by a window that went later.
+const UNSERVED_FOR: u64 = 5_000_000_000
+
+/// Takes a launch in, unless the app is quitting. Its number, from 1.
+priv fn accept(system: app.platform.System, args: [str], cwd: Option<str>, token: Option<str>, now: u64) -> Option<u64> {
+    system.with { mut s => add(mut s, args, cwd, token, now) } ?? .None
+}
+
+priv fn add(mut s: app.platform.State, args: [str], cwd: Option<str>, token: Option<str>, now: u64) -> Option<u64> {
+    if s.quitting { return .None }
+    let number: u64 = 1
+    for w in s.launches { if w.number >= number { number = w.number + 1 } }
+    s.launches.push(Waiting { number, at: now, args: args.to_vec(), cwd: cwd.clone(), token: token.clone() })
+    .Some(number)
+}
+
+priv fn drop_launch(system: app.platform.System, number: u64) {
+    let _ = system.with { mut s =>
+        for i in 0..s.launches.len() { if s.launches[i].number == number { let _ = try s.launches.remove(i); break } }
+    }
+}
+
+/// A window acted on launch `number`.
+priv fn take(system: app.platform.System, number: u64) {
+    let _ = system.with { mut s => for i in 0..s.launches.len() { if s.launches[i].number == number { s.launches[i].taken = true } } }
+}
+
+/// The app goes on with its windows open: the launches acted on so far reached one.
+pub fn served(system: app.platform.System) {
+    let _ = system.with { mut s =>
+        let left: Vec<Waiting> = []
+        for w in move std.mem.take(mut s.launches) { if !w.taken { left.push(move w) } }
+        s.launches = move left
+    }
+}
+
+/// The app ends: no launch is taken any more. The recent ones no window served.
+priv fn unserved(system: app.platform.System, now: u64) -> Vec<Waiting> {
+    let left = system.with { mut s =>
+        s.quitting = true
+        std.mem.take(mut s.launches)
+    } ?? []
+    let out: Vec<Waiting> = []
+    for w in move left { if now - w.at < UNSERVED_FOR { out.push(move w) } }
+    out
+}
+
 /// The socket and what its listener thread holds.
 struct Listener { fd: std.os.Fd, system: app.platform.System }
 
@@ -133,6 +195,7 @@ pub struct Claim { path: str, id: (u64, u64) }
 
 pub shareable extern service Symbols {
     @c_symbol("termy_app_instance_thread") fn thread() -> std.ffi.CFn<fn(u64) -> ()>;
+    fn unsetenv(name: std.ffi.CStr) -> i32 = "unsetenv";
 }
 
 /// What a launch found.
@@ -251,10 +314,11 @@ priv fn inode(path: str) -> (u64, u64) needs { std.os.Libc } {
 }
 
 /// The app has closed its windows: launches from now on are told so, and claim the instance as
-/// soon as the socket is gone.
-pub fn release(c: Claim, system: app.platform.System) needs { std.os.Libc } {
-    let _ = system.with { mut s => s.quitting = true }
+/// soon as the socket is gone. The ones no window served start the app again.
+pub fn release(c: Claim, system: app.platform.System) needs { app.tx.Sys } {
+    let left = unserved(system, std.sys.Clock.now())
     if inode(c.path) == c.id { std.os.unlink_quiet(c.path) }
+    for w in left { start(w.args, w.cwd, HANDED, w.token) }
 }
 
 @c_fn("termy_app_instance_thread")
@@ -278,24 +342,34 @@ priv fn serve(stream: std.os.Fd, system: app.platform.System, mut acted: Vec<str
     // A client that connects and sends nothing doesn't hold the next launch up for long.
     let _ = try server.local.unix.timeout(stream, 1_000_000_000)
     let .Some(launch) = read(stream) else { return }
-    let quits = quitting(system)
-    // A sender that stopped waiting has closed its end, and its launch is its own.
-    server.wire.write_all(stream, [if quits { QUITTING } else { ACCEPTED }]) catch { _ => return }
-    if quits { return }
     if launch.id is .Some(id) {
-        for a in acted { if a == id { return } }
+        for a in acted {
+            if a == id {
+                let _ = try server.wire.write_all(stream, [ACCEPTED])
+                return
+            }
+        }
         acted.push(id.clone())
         if acted.len() > IDS_KEPT { let _ = try acted.remove(0) }
     }
     let args: Vec<str> = []
     for a in launch.args { args.push(std.text.from_utf8_lossy(a)) }
     let cwd: Option<str> = if launch.cwd is .Some(d) { .Some(std.text.from_utf8_lossy(d)) } else { .None }
-    // The first window may still be opening.
-    while !app.updates.reach(system, .Launched { args: args.clone(), cwd: cwd.clone() }) {
-        if quitting(system) {
-            start(args, cwd, HANDED)
+    // Taken in before it is told so: from here on it is served, or the app starts again for it.
+    let .Some(number) = accept(system, args, cwd, launch.token, std.sys.Clock.now()) else {
+        let _ = try server.wire.write_all(stream, [QUITTING])
+        return
+    }
+    // A sender that stopped waiting has closed its end, and its launch is its own.
+    server.wire.write_all(stream, [ACCEPTED]) catch {
+        _ => {
+            drop_launch(system, number)
             return
         }
+    }
+    // The first window may still be opening.
+    while !app.updates.reach(system, .Launched { number, args: args.clone(), cwd: cwd.clone(), token: launch.token.clone() }) {
+        if quitting(system) { return }
         server.local.unix.sleep(10)
     }
 }
@@ -315,12 +389,27 @@ priv fn read(stream: std.os.Fd) -> Option<Launch> needs { std.os.Libc } {
     if v3 { decode_v3(body) } else { decode_v2(body) }
 }
 
+/// The activation token the desktop started this launch with (Linux).
+priv fn own_token() -> Option<str> needs { std.sys.Env } {
+    if !std.os.linux() { return .None }
+    for name in TOKENS { if std.sys.Env.var_non_empty(name) is .Some(token) { return .Some(token) } }
+    .None
+}
+
+/// `own_token`, for the first window: the shells and programs started later must not have it.
+pub fn take_token() -> Option<str> needs { app.tx.Sys } {
+    let token = own_token()
+    if std.os.linux() {
+        let _ = Symbols.unsetenv(c"XDG_ACTIVATION_TOKEN")
+        let _ = Symbols.unsetenv(c"DESKTOP_STARTUP_ID")
+    }
+    token
+}
+
 /// This launch: its id, folder, arguments and the activation token the desktop started it with.
 priv fn own_launch() -> Launch needs { app.tx.Sys } {
     let l = Launch { id: .Some("${std.sys.Process.pid()}-${std.sys.Clock.now()}") }
-    for name in ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"] {
-        if std.os.linux() && l.token is .None { l.token = std.sys.Env.var_non_empty(name) }
-    }
+    l.token = own_token()
     if server.local.current_dir() is .Some(d) { l.cwd = .Some(owned(std.bytes.of_str(d))) }
     for a in std.os.args_bytes() { l.args.push(owned(a.view_of())) }
     l
@@ -355,10 +444,11 @@ priv fn wait_free(path: str) needs { app.tx.Sys } {
 }
 
 /// Starts this app again with its own arguments, to go on once this process has exited.
-pub fn relaunch() needs { app.tx.Sys } { start(std.os.args(), .None, AFTER) }
+pub fn relaunch() needs { app.tx.Sys } { start(std.os.args(), .None, AFTER, .None) }
 
 /// Starts this executable with `args`; `wait` names the variable that gives it this process's id.
-priv fn start(args: [str], cwd: Option<str>, wait: str) needs { app.tx.Sys } {
+/// Its first window takes the focus `token` gives.
+priv fn start(args: [str], cwd: Option<str>, wait: str, token: Option<str>) needs { app.tx.Sys } {
     let pid = "$wait=${std.sys.Process.pid()}"
     let .Some(exe) = (try std.sys.Process.self_path()).ok() else {
         std.sys.Stdio.eprintln("rune: couldn't start the app again: no path to it")
@@ -370,7 +460,10 @@ priv fn start(args: [str], cwd: Option<str>, wait: str) needs { app.tx.Sys } {
         cmd.args = ["-n", bundle.clone(), "--env", pid.clone(), "--args"]
     } else {
         let env: Vec<str> = [pid.clone()]
-        for v in std.sys.Env.vars() { if v.0 != AFTER && v.0 != HANDED { env.push("${v.0}=${v.1}") } }
+        for v in std.sys.Env.vars() {
+            if v.0 != AFTER && v.0 != HANDED && !(token is .Some(_) && (v.0 == TOKENS[0] || v.0 == TOKENS[1])) { env.push("${v.0}=${v.1}") }
+        }
+        if token is .Some(token) { env.push("${TOKENS[0]}=$token") }
         cmd.env = .Some(env)
     }
     for a in args { cmd.args.push(a.clone()) }
@@ -388,7 +481,8 @@ priv fn start(args: [str], cwd: Option<str>, wait: str) needs { app.tx.Sys } {
 }
 
 /// In the front window: what a later launch asks for.
-pub fn launched(mut s: app.app.Term, args: [str], cwd: Option<str>, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+pub fn launched(mut s: app.app.Term, number: u64, args: [str], cwd: Option<str>, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    take(s.system, number)
     s.open_args(args, cwd, mut tx)
     let (links, files) = sort(args)
     for url in links { s.open_link(url, mut tx) }
@@ -408,6 +502,25 @@ priv fn file_path(uri: str) -> Option<str> {
     let path = std.enc.percent_decode_bytes(bytes[..end]) catch { std.Malformed { .. } => return .None }
     for b in path { if b == 0 { return .None } }
     .Some(std.text.from_utf8_lossy(path))
+}
+
+test "a launch no window served is left when the app ends, and later ones are turned away" {
+    let system = app.platform.System.new()
+    let s: u64 = 1_000_000_000
+    assert accept(system, ["a"], .Some("/x"), .None, 10 * s) == .Some(1)
+    assert accept(system, ["b"], .None, .Some("t"), 10 * s) == .Some(2)
+    assert accept(system, ["gone"], .None, .None, 10 * s) == .Some(3)
+    drop_launch(system, 3)
+    // The app goes on: only what a window acted on is done with.
+    take(system, 1)
+    served(system)
+    assert accept(system, ["c"], .None, .None, 12 * s) == .Some(3)
+    // Acted on in the turn the app ends in, so its window never showed.
+    take(system, 3)
+    let left = unserved(system, 16 * s)
+    assert left.len() == 1 && left[0].args == ["c"]
+    assert accept(system, ["d"], .None, .None, 16 * s) is .None
+    system.close()
 }
 
 test "a launch survives the wire" {

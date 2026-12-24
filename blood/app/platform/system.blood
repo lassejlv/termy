@@ -14,6 +14,8 @@ pub struct State {
     restarting: bool = false
     /// The windows are closed: a later launch is told to start on its own.
     quitting: bool = false
+    /// Later launches this process took, until a window showed what they asked for.
+    launches: Vec<app.platform.instance.Waiting> = []
     /// Each open window's key and a way to reach it from other threads.
     windows: Vec<(str, app.handle.Handle)> = []
     slots: app.platform.placement.Slots = app.platform.placement.Slots {}

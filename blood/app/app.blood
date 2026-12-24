@@ -32,7 +32,7 @@ pub enum Msg {
     /// The updater, or an answer to its notification.
     Updates { msg: app.updates.Msg }
     /// A later launch of the app.
-    Launched { args: Vec<str>, cwd: Option<str> }
+    Launched { number: u64, args: Vec<str>, cwd: Option<str>, token: Option<str> }
     /// A click on a system notification.
     Notified { msg: app.platform.system_notify.Msg }
     /// The window's close button, or the system, asked it to close.
@@ -420,7 +420,7 @@ pub fn on(mut s: Term, move msg: Msg, mut tx: app.tx.Tx) needs { app.tx.Sys } {
         .Scrollbar { press } => s.scrollbar_press(press),
         .Answered { then, choice } => s.answered(move then, choice, mut tx),
         .Notified { msg } => app.platform.system_notify.on(mut s, move msg, mut tx),
-        .Launched { args, cwd } => app.platform.instance.launched(mut s, args, cwd, mut tx),
+        .Launched { number, args, cwd, .. } => app.platform.instance.launched(mut s, number, args, cwd, mut tx),
         .Updates { msg } => app.updates.on(mut s, move msg, mut tx),
         .Tabbar { press } => app.tabbar.on(mut s, press, mut tx),
         .Menus { press } => app.menus.on(mut s, press, mut tx),

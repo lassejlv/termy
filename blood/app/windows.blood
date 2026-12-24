@@ -39,6 +39,10 @@ pub struct App { windows: Vec<Open> = [], next: u32 = 1, started: u64 = 0, syste
     /// When this turn's first message came.
     turned: u64 = 0
     relaunch: bool = false
+    /// A later launch was acted on this turn.
+    launched: bool = false
+    /// The activation token of the last launch and when it came, for the window it brings forward.
+    token: Option<(u64, str)> = .None
     /// The first frame was drawn.
     drew: bool = false
     /// The app with no window open, which macOS keeps in the Dock: it hears the menu bar, the Dock
@@ -62,6 +66,12 @@ pub fn App.open(mut a: App, move term: Term) needs { app.tx.Sys } {
     t.watch = app.reload.watch(handle)
     t.handle = .Some(move handle)
     a.windows.push(Open { id, term: move t, tx: app.tx.Tx { window: id } })
+}
+
+/// Every window there is has opened.
+priv fn App.shown(a: App) -> bool {
+    for w in a.windows { if !w.ready { return false } }
+    !a.windows.is_empty()
 }
 
 priv fn App.place(a: App, id: u32) -> Option<u64> {
@@ -109,7 +119,12 @@ priv fn App.deliver(mut a: App, i: u64, move msg: Msg, now: u64) needs { app.tx.
     let queued: Vec<Msg> = if msg is .Wake && a.windows[i].term.handle is .Some(h) { h.take() } else { [] }
     on(mut a.windows[i].term, move msg, mut a.windows[i].tx)
     for m in move queued {
-        let to = if m is .Launched { .. } { a.place(a.front) ?? i } else { i }
+        let to = i
+        if m is .Launched { token, .. } {
+            to = a.place(a.front) ?? i
+            a.launched = true
+            if token is .Some(token) { a.token = .Some((now, token.clone())) }
+        }
         on(mut a.windows[to].term, move m, mut a.windows[to].tx)
     }
     a.windows[i].term.fit()
@@ -142,6 +157,7 @@ pub fn run(move config: engine.config.Config, move notice: Option<app.reload.Not
         term.notice = std.mem.take(mut notice)
         a.open(move term)
     }
+    if app.platform.instance.take_token() is .Some(token) { a.token = .Some((a.started, token)) }
     // The links and files this launch itself was given.
     let (urls, paths) = app.platform.instance.sort(std.os.args())
     if a.windows[0].term.handle is .Some(h) {
@@ -169,6 +185,10 @@ pub fn run(move config: engine.config.Config, move notice: Option<app.reload.Not
         if a.windows.is_empty() && !(std.os.macos() && a.windowless()) { r.request_quit() }
         a.place_next()
         a.turned = 0
+        if a.launched && !r.should_exit() && a.shown() {
+            a.launched = false
+            app.platform.instance.served(a.system)
+        }
     }
     while a.windows.try_pop() is .Some(w) {
         let Open { term, .. } = move w
@@ -201,6 +221,7 @@ priv fn App.begin(mut a: App, i: u64, mut r: ui.app.Runner<u32, Msg>) needs { ap
     if std.mem.take(mut a.scene) is .Some(name) { let _ = a.windows[i].term.scene(name, mut a.windows[i].tx) }
     a.windows[i].term.fit()
     a.windows[i].term.setup()
+    if a.take_token() is .Some(token) { let _ = r.with_window(id) { mut sh => let _ = sh.activate(token) } }
     r.invalidate(id)
 }
 
@@ -256,6 +277,13 @@ priv fn App.settle(mut a: App, i: u64, mut r: ui.app.Runner<u32, Msg>) -> bool n
     if quit || relaunch { r.request_quit() }
     if !close { return true }
     let Open { term, .. } = a.windows.remove(i) catch { std.NotFound {} => return true }
+    // Launches it was handed and never saw go to another window.
+    term.extras.closed(a.system)
+    if term.handle is .Some(h) {
+        for m in move h.take() {
+            if m is .Launched { .. } && !a.windows.is_empty() && a.windows[0].term.handle is .Some(other) { other.send(move m) }
+        }
+    }
     if std.os.macos() && !quit && !relaunch && a.windows.is_empty() {
         let rest = Term.new(term.config.clone(), term.metrics)
         rest.closed = true
@@ -288,6 +316,12 @@ priv fn App.windowless(mut a: App) -> bool needs { app.tx.Sys } {
         a.open(move term)
     }
     true
+}
+
+/// The activation token of the last launch, once, while it is fresh.
+priv fn App.take_token(mut a: App) -> Option<str> needs { app.tx.Sys } {
+    let .Some((at, token)) = std.mem.take(mut a.token) else { return .None }
+    if std.sys.Clock.now() - at < app.platform.instance.TOKEN_FOR { .Some(token.clone()) } else { .None }
 }
 
 /// Lets go of the app that waited without a window.
@@ -396,7 +430,10 @@ priv fn App.ask_host(mut a: App, i: u64, tx: app.tx.Tx, mut r: ui.app.Runner<u32
     let id = a.windows[i].id
     if tx.primary is .Some(text) { let _ = r.with_window(id) { mut sh => let _ = sh.primary_write(text) } }
     if tx.represented is .Some(path) { let _ = r.with_window(id) { mut sh => let _ = sh.set_represented_file(.Some(path.clone())) } }
-    if tx.raise { let _ = r.with_window(id) { mut sh => let _ = sh.raise() } }
+    if tx.raise {
+        let token = a.take_token()
+        let _ = r.with_window(id) { mut sh => let _ = if token is .Some(token) { sh.activate(token) } else { sh.raise() } }
+    }
     let option = a.windows[i].term.config.keyboard.option_as_alt
     if std.os.macos() && option != a.windows[i].option {
         a.windows[i].option = option

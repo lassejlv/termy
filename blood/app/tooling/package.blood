@@ -3,7 +3,7 @@
 Package {
     name: "app.tooling"
     entry: "app.tooling.main"
-    ffi: Ffi { symbols: ["blood_ui_post_event", "termy_app_*"] }
+    ffi: Ffi { symbols: ["blood_ui_post_event", "termy_app_*", "unsetenv"] }
     deps: [
         Dep { name: "app", allow_ffi: true }
         Dep { name: "engine", allow_ffi: true }

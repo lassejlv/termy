@@ -487,3 +487,17 @@ test "the grid reaches assistive technology as a terminal" {
         assert found
     }
 }
+
+/// Tests of a window on a real host, which run when TERMY_BIN names the program.
+namespace app.tests.exiting
+
+test "the shell exiting closes the window" {
+    provide { app.tests.control.Sys } {
+        let .Some(h) = app.tests.hosted.open("") else { return }
+        assert h.rt.take_asked() is .None
+        h.enter("exit")
+        h.until({ mut rt => rt.state.term.closed })
+        assert h.rt.take_asked() == .Some(.Close)
+        h.close()
+    }
+}
