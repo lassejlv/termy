@@ -1,0 +1,72 @@
+/// Agent keystrokes use the same application cursor, legacy and kitty modes as typing.
+namespace server.input
+
+@derive(Copy, Eq, Show)
+pub struct Stroke { key: engine.input.Key, mods: engine.input.Mods }
+
+pub const Stroke.ENTER: Stroke = Stroke { key: .Enter, mods: engine.input.Mods.NONE }
+
+pub fn Stroke.parse(word: str) -> Stroke fails { server.output.Failure } {
+    let rest = word.clone()
+    let mods = engine.input.Mods.NONE
+    loop {
+        let at = rest.find("+") ?? 0
+        if at == 0 { break }
+        let modifier = rest[..at].clone()
+        mods = mods.or(match std.text.ascii_lower_str(modifier) {
+            "ctrl" | "control" => engine.input.Mods.CTRL,
+            "alt" | "meta" => engine.input.Mods.ALT,
+            "shift" => engine.input.Mods.SHIFT,
+            _ => fail server.output.Failure.invalid("unknown key modifier ${server.output.debug(modifier)}"),
+        })
+        rest = rest[at + 1..].clone()
+    }
+    if std.text.char_count(rest) == 1 {
+        let ch: u32 = std.text.decode_char(rest, 0).c
+        if ch >= 'A' && ch <= 'Z' {
+            if mods.is_empty() { mods = engine.input.Mods.SHIFT }
+            ch += 32
+        }
+        return Stroke { key: .Char(ch), mods }
+    }
+    let name = std.text.ascii_lower_str(rest)
+    let key: engine.input.Key = match name {
+        "enter" | "return" => .Enter,
+        "space" => .Char(' '),
+        "tab" => .Tab,
+        "esc" | "escape" => .Escape,
+        "backspace" => .Backspace,
+        "up" => .Up,
+        "down" => .Down,
+        "left" => .Left,
+        "right" => .Right,
+        "home" => .Home,
+        "end" => .End,
+        "pageup" => .PageUp,
+        "pagedown" => .PageDown,
+        "insert" => .Insert,
+        "delete" | "del" => .Delete,
+        _ => .F(function(name) ?? fail server.output.Failure.invalid("unknown key ${server.output.debug(word)}")),
+    }
+    Stroke { key, mods }
+}
+
+/// The number of `f1` to `f35`.
+priv fn function(name: str) -> Option<u8> {
+    if !name.starts_with("f") { return .None }
+    let n = server.command.whole(name[1..], 35) ?? 0
+    if n == 0 { .None } else { .Some(n.to_u8()) }
+}
+
+test "keys are named as people write them" {
+    let ctrl = engine.input.Mods.CTRL
+    assert Stroke.parse("ctrl+c")? == Stroke { key: .Char('c'), mods: ctrl }
+    assert Stroke.parse("A")? == Stroke { key: .Char('a'), mods: engine.input.Mods.SHIFT }
+    assert Stroke.parse("ctrl+A")? == Stroke { key: .Char('a'), mods: ctrl }
+    assert Stroke.parse("Ctrl++")? == Stroke { key: .Char('+'), mods: ctrl }
+    assert Stroke.parse("alt+shift+F4")? == Stroke { key: .F(4), mods: engine.input.Mods.ALT.or(engine.input.Mods.SHIFT) }
+    assert Stroke.parse("return")? == Stroke.ENTER
+    assert (try Stroke.parse("f36")) == .Err(server.output.Failure.invalid("unknown key \"f36\""))
+    assert (try Stroke.parse("hyper+a")) == .Err(server.output.Failure.invalid("unknown key modifier \"hyper\""))
+    assert (try Stroke.parse("ctrl+")) is .Err(_)
+}

@@ -1,0 +1,158 @@
+/// The server is the installed executable in a non-windowed mode. Never start a
+/// replacement for a listener that responded with a different protocol or a timeout.
+namespace server.local
+
+/// What finding, starting and talking to the local server needs.
+pub bundle Host = {
+    std.os.Libc,
+    std.sys.SystemFs,
+    std.sys.SystemEnv,
+    std.sys.SystemProcess,
+    engine.thread.Sys,
+    server.local.private.Sys,
+    server.local.unix.Sys,
+    Symbols,
+}
+
+pub const SERVER_ARG: str = "--termy-server"
+pub const PERSISTENT_ARG: str = "--persistent"
+pub const TIMEOUT: u64 = 10_000_000_000
+pub const READY: [u8; 6] = b"ready\n"
+pub const START_TIMEOUT: u64 = 5_000_000_000
+
+pub fn state_name(stem: str, extension: str) -> str needs { std.sys.Env } {
+    let .Some(runtime) = std.sys.Env.var_bytes("TERMY_RUNTIME_DIR") else { return "$stem.$extension" }
+    let hash = std.text.fmt_hex_u64(default_hash(runtime), 16)
+    "$stem-$hash.$extension"
+}
+
+/// What `DefaultHasher` makes of an `OsStr`: SipHash-1-3 without a key over the length and the
+/// bytes. The names of the files of an isolated server depend on it.
+priv fn default_hash(bytes: [u8]) -> u64 {
+    let data: Vec<u8> = []
+    data.push_u64_le(bytes.len())
+    data.push_bytes(bytes)
+    std.crypto.SipKey.from_bytes([0; 16]).hash13(data)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Automatic, Persistent }
+
+@derive(Copy, Eq)
+pub enum Access { Inspect, Create }
+
+pub fn Mode.as_str(m: Mode) -> str {
+    match m {
+        .Automatic => "auto",
+        .Persistent => "kept",
+    }
+}
+
+pub fn absent(err: server.wire.Error) -> bool { err.kind() is .NotFound | .ConnectionRefused }
+
+pub fn resource_limit(err: server.wire.Error) -> bool {
+    if err.kind() is .OutOfMemory | .WouldBlock { return true }
+    err is .Os { code } && (code == 23 || code == 24)
+}
+
+pub fn retired(error: server.wire.Error) -> bool {
+    absent(error) || error.kind() is .BrokenPipe | .ConnectionAborted | .ConnectionReset | .UnexpectedEof
+}
+
+pub fn connect(start: Option<Mode>) -> std.os.Fd needs { Host } fails { server.wire.Error } {
+    open(start) catch { e => if start.is_some() && retired(e) { open(start)? } else { fail e } }
+}
+
+priv fn open(start: Option<Mode>) -> std.os.Fd needs { Host } fails { server.wire.Error } {
+    let stream = server.local.unix.connect() catch {
+        e => if start is .Some(mode) && absent(e) { launch(mode)? } else { fail e }
+    }
+    errdefer std.os.close_quiet(move stream)
+    server.local.unix.timeout(stream, TIMEOUT)?
+    check_version(stream)?
+    server.wire.write_all(stream, server.wire.MAGIC) catch { e => fail server.wire.Error.other(std.text.show(e)) }
+    move stream
+}
+
+extern service Symbols {
+    @c_symbol("termy_server_reap") fn reap() -> std.ffi.CFn<fn(u64) -> ()>;
+}
+
+/// Waits for a host this process started, so that it does not stay behind as a zombie.
+@c_fn("termy_server_reap")
+pub fn reap_thread(state: u64) {
+    let pid = std.hot.box_into_inner<i32>(state)
+    provide { server.local.unix.Sys } { let _ = server.local.unix.exited_cleanly(pid) }
+}
+
+priv fn launch(mode: Mode) -> std.os.Fd needs { Host } fails { server.wire.Error } {
+    let args: Vec<str> = [SERVER_ARG]
+    if mode == .Persistent { args.push(PERSISTENT_ARG.clone()) }
+    let (pipe, pid) = start(args)?
+    let bound = acknowledged(pipe)
+    std.os.close_quiet(move pipe)
+    let started = if bound is .Some(bound) { bound || server.local.unix.exited_cleanly(pid) } else { false }
+    if bound != .Some(false) {
+        match move engine.thread.spawn(Symbols.reap(), pid) {
+            .Ok(thread) => thread.detach(),
+            .Err(_) => {}
+        }
+    }
+    if !started { fail server.wire.Error.other("could not start local server") }
+    server.local.unix.connect()?
+}
+
+/// Whether the child confirmed its bind (`.Some(true)`), ended without (`.Some(false)`), or did
+/// neither in time.
+priv fn acknowledged(pipe: std.os.Fd) -> Option<bool> needs { std.os.Libc } {
+    let deadline = engine.time.Instant.now().plus(START_TIMEOUT)
+    let ack: Vec<u8> = []
+    while ack.len() < READY.len() {
+        let left = deadline.since(engine.time.Instant.now())
+        if left == 0 { return .None }
+        let fds = std.os.poll_batch(pipe.borrow().raw_fd(), std.os.POLLIN)
+        let ms = (left / 1_000_000 + 1).to_i32()
+        let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), ms) catch { std.os.Errno { .. } => continue }
+        if fds.items[0].revents == 0 { continue }
+        let n = ack.read_from_fd_upto(pipe, READY.len() - ack.len()) catch { std.os.Errno { .. } => return .Some(false) }
+        if n == 0 { return .Some(false) }
+    }
+    .Some(ack == READY)
+}
+
+/// Starts the detached host. Its stdout and pid.
+priv fn start(args: [str]) -> (std.os.Fd, i32) needs { std.os.Libc, server.local.unix.Sys } fails { server.wire.Error } {
+    if std.os.macos() { return server.local.macos.start(args)? }
+    let exe = std.os.self_path() catch { std.os.Errno { code } => fail .Os { code } }
+    server.local.unix.spawn(exe, args, false)?
+}
+
+pub fn report_bound() needs { std.sys.Stdio } fails { server.wire.Error } {
+    std.sys.Stdio.write_out(READY) catch { std.sys.IoError { kind, .. } => fail server.wire.Error.io(kind) }
+}
+
+pub fn accept(stream: std.os.Fd) needs { std.os.Libc, server.local.unix.Sys } fails { server.wire.Error } {
+    server.local.unix.timeout(stream, TIMEOUT)?
+    server.wire.write_all(stream, server.wire.MAGIC)?
+    check_version(stream)?
+}
+
+priv fn check_version(stream: std.os.Fd) needs { std.os.Libc } fails { server.wire.Error } {
+    let first: [u8; 1] = [0]
+    server.wire.read_exact(stream, mut first)?
+    let rest: [u8; 5] = [0; 5]
+    server.wire.read_exact(stream, mut rest) catch {
+        e => fail server.wire.Error.other("incomplete Termy server greeting: ${std.text.show(e)}")
+    }
+    let same = first[0] == server.wire.MAGIC[0]
+    for i in 0..rest.len() { if rest[i] != server.wire.MAGIC[i + 1] { same = false } }
+    if !same { fail server.wire.Error.other("incompatible Termy server protocol") }
+}
+
+pub fn streaming(stream: std.os.Fd) needs { server.local.unix.Sys } fails { server.wire.Error } { server.local.unix.timeout(stream, 0)? }
+
+pub fn disconnect(stream: std.os.Fd) needs { std.os.Libc } { server.local.unix.disconnect(stream) }
+
+pub fn wake_listener(guard: server.local.unix.Guard) needs { std.os.Libc, server.local.private.Sys } fails { server.wire.Error } {
+    server.local.unix.wake_listener(guard)?
+}

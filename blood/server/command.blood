@@ -1,0 +1,417 @@
+/// The same argument grammar runs before starting a server and at its trust boundary.
+namespace server.command
+
+pub const INPUT_LIMIT: u64 = 1 << 20
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Session, Tab, Pane }
+
+pub fn Kind.prefix(k: Kind) -> str {
+    match k {
+        .Session => "s",
+        .Tab => "t",
+        .Pane => "p",
+    }
+}
+
+pub fn Kind.target(k: Kind, value: str) -> Target fails { server.output.Failure } {
+    let id: u64 = if value.starts_with(k.prefix()) { whole(value[1..], 0xffff_ffff) ?? 0 } else { 0 }
+    if id == 0 {
+        fail server.output.Failure.invalid("expected a ${k.name()} ID like ${k.prefix()}1, got ${server.output.debug(value)}")
+    }
+    Target { kind: k, id: id.to_u32() }
+}
+
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        .Session => "session",
+        .Tab => "tab",
+        .Pane => "pane",
+    }
+}
+
+/// `str::parse` of an unsigned type that holds up to `max`.
+pub fn whole(text: str, max: u64) -> Option<u64> {
+    let at: u64 = if text.starts_with("+") { 1 } else { 0 }
+    if at == text.len() { return .None }
+    let n: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b < '0' || b > '9' { return .None }
+        n = n.checked_mul(10) catch { std.Overflow {} => return .None }
+        n = n.checked_add((b - '0').to_u64()) catch { std.Overflow {} => return .None }
+        if n > max { return .None }
+        at += 1
+    }
+    .Some(n)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Target { kind: Kind, id: u32 }
+
+@derive(Eq, Show)
+pub struct Request { source: Option<u32>, target: Option<Target>, op: Op, json: bool }
+
+@derive(Eq, Show)
+pub enum Op {
+    Status,
+    Start,
+    Shutdown,
+    List(Option<Kind>),
+    Whoami,
+    Create(Kind, Open),
+    Switch(Kind, Step),
+    Rename(Kind, str),
+    Close(Kind),
+    Resize(Option<server.layout.Axis>, u8),
+    Send { text: Option<str>, enter: bool },
+    Key(Vec<server.input.Stroke>),
+    Capture(u64),
+    /// The text, and the nanoseconds to wait for it.
+    Wait(str, u64),
+}
+
+@derive(Copy, Eq, Show)
+pub enum Step { Exact, Next, Previous, Toward(engine.config.Side) }
+
+@derive(Eq, Show)
+pub struct Open {
+    name: Option<str> = .None,
+    cwd: Option<str> = .None,
+    grid: Option<(u16, u16)> = .None,
+    command: Vec<str> = [],
+    search_path: Option<str> = .None,
+    select: bool = true,
+    side: engine.config.Side = .Right,
+    percent: u8 = 50,
+    keep: bool = false,
+    wait: bool = false,
+}
+
+priv fn side(word: str) -> engine.config.Side fails { server.output.Failure } {
+    match word {
+        "left" => .Left,
+        "right" => .Right,
+        "above" | "up" => .Up,
+        "below" | "down" => .Down,
+        _ => fail server.output.Failure.invalid("direction must be left, right, above or below"),
+    }
+}
+
+priv fn percent(word: str) -> u8 fails { server.output.Failure } {
+    let n = whole(word, 99) ?? 0
+    if n == 0 { fail server.output.Failure.invalid("percent must be between 1 and 99") }
+    n.to_u8()
+}
+
+pub fn name(word: str) -> str fails { server.output.Failure } {
+    let blank = true
+    let control = false
+    for c in word.chars() {
+        if !is_whitespace(c) { blank = false }
+        if server.output.is_control(c) { control = true }
+    }
+    if blank || word.len() > 256 || control {
+        fail server.output.Failure.invalid("name must be 1\u{2013}256 bytes with no control characters")
+    }
+    word.clone()
+}
+
+/// `char::is_whitespace`
+priv fn is_whitespace(c: u32) -> bool {
+    c >= 9 && c <= 13 || c is 0x20 | 0x85 | 0xa0 | 0x1680 | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x3000 || c >= 0x2000 && c <= 0x200a
+}
+
+struct Args { options: Vec<(str, str)>, words: Vec<str>, tail: Vec<str> }
+
+priv fn Args.new(args: [str]) -> Args fails { server.output.Failure } {
+    let options: Vec<(str, str)> = []
+    let words: Vec<str> = []
+    let tail: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if arg == "--" { break }
+        if !arg.starts_with("-") || arg == "-" {
+            words.push(arg)
+            continue
+        }
+        let at = arg.find("=") ?? arg.len()
+        let given = at < arg.len()
+        let key = long(arg[..at].clone())
+        let value = ""
+        if is_flag(key) && !given {}
+        else if takes_value(key) {
+            if given { value = arg[at + 1..].clone() }
+            else if i < args.len() {
+                value = args[i].clone()
+                i += 1
+            }
+            if value.is_empty() { fail server.output.Failure.invalid("$key needs a value") }
+        } else {
+            fail server.output.Failure.invalid("unknown option ${server.output.debug(arg)} (put literal arguments after --)")
+        }
+        if options.any({ o => o.0 == key }) { fail server.output.Failure.invalid("duplicate option $key") }
+        options.push((key, value))
+    }
+    while i < args.len() { tail.push(args[i].clone()); i += 1 }
+    Args { options, words, tail }
+}
+
+priv fn long(key: str) -> str {
+    match key {
+        "-s" => "--session",
+        "-t" => "--tab",
+        "-p" => "--pane",
+        "-c" => "--cwd",
+        _ => key.clone(),
+    }
+}
+
+priv fn is_flag(key: str) -> bool {
+    key is "--json" | "--no-focus" | "--enter" | "--stdin" | "--wait" | "--current"
+}
+
+priv fn takes_value(key: str) -> bool {
+    key is "--session" | "--tab" | "--pane" | "--cwd" | "--history" | "--timeout-ms" | "--percent" | "--split" | "--axis"
+}
+
+priv fn Args.take(mut a: Args, key: str) -> Option<str> {
+    let .Some(at) = a.options.find_index({ o => o.0 == key }) else { return .None }
+    let (_, value) = a.options.swap_remove(at) catch { std.NotFound {} => return .None }
+    .Some(value)
+}
+
+/// Whether `key` was given.
+priv fn Args.flag(mut a: Args, key: str) -> bool { a.take(key).is_some() }
+
+priv fn Args.word(mut a: Args) -> Option<str> {
+    if a.words.is_empty() { .None } else { a.words.try_remove(0) }
+}
+
+priv fn Args.required(mut a: Args, what: str) -> str fails { server.output.Failure } {
+    let .Some(word) = a.word() else { fail server.output.Failure.invalid("expected $what") }
+    word
+}
+
+/// The one argument after `--`, if there is exactly one.
+priv fn Args.literal(mut a: Args) -> Option<str> { if a.tail.len() == 1 { a.tail.try_pop() } else { .None } }
+
+priv fn Args.target(mut a: Args) -> Option<Target> fails { server.output.Failure } {
+    if a.take("--session") is .Some(value) { return .Some(Kind.Session.target(value)?) }
+    if a.take("--tab") is .Some(value) { return .Some(Kind.Tab.target(value)?) }
+    if a.take("--pane") is .Some(value) { return .Some(Kind.Pane.target(value)?) }
+    .None
+}
+
+priv fn Args.finish(a: Args) fails { server.output.Failure } {
+    if !a.options.is_empty() { fail server.output.Failure.invalid("${a.options[0].0} is not valid here") }
+    if !a.words.is_empty() { fail server.output.Failure.invalid("unexpected argument ${server.output.debug(a.words[0])}") }
+    if !a.tail.is_empty() { fail server.output.Failure.invalid("unexpected arguments after --") }
+}
+
+pub fn Request.waits(r: Request) -> bool {
+    match r.op {
+        .Wait(_, _) => true,
+        .Create(_, open) => open.wait,
+        _ => false,
+    }
+}
+
+pub fn Request.parse(args: [str], cwd: str, source: Option<u32>) -> Request fails { server.output.Failure } {
+    let a = Args.new(args)?
+    let json = a.flag("--json")
+    let source: Option<u32> = if a.flag("--current") { .None } else { source }
+    let group: Option<Kind> = if a.words.is_empty() { .None } else {
+        match a.words[0] {
+            "session" => .Some(.Session),
+            "tab" => .Some(.Tab),
+            "pane" => .Some(.Pane),
+            _ => .None,
+        }
+    }
+    if group.is_some() { let _ = a.word() }
+    let verb = a.required("a command; see termy ctl --help")?
+    let target: Option<Target> = .None
+    let op = parse_op(mut a, group, verb, cwd, mut target)?
+    a.finish()?
+    Request { source, target, op, json }
+}
+
+/// Whether a verb means something for these kinds: on its own, or after its kind.
+priv fn alone_or(group: Option<Kind>, kind: Kind) -> bool { group is .Some(k) && k == kind || group.is_none() }
+
+priv fn parse_op(mut a: Args, group: Option<Kind>, verb: str, cwd: str, mut target: Option<Target>) -> Op fails { server.output.Failure } {
+    let tabbed = group is .Some(.Session) | .Some(.Tab)
+    match verb {
+        "status" if group.is_none() => .Status,
+        "start" if group.is_none() => .Start,
+        "shutdown" if group.is_none() => .Shutdown,
+        "list" | "ls" => {
+            if group is .Some(.Tab) | .Some(.Pane) { target = a.target()? }
+            .List(group)
+        }
+        "whoami" if group.is_none() => {
+            target = a.target()?
+            .Whoami
+        }
+        "new" if group.is_none() || tabbed => create(mut a, group, verb, cwd, mut target)?,
+        "split" if alone_or(group, .Pane) => create(mut a, group, verb, cwd, mut target)?,
+        "run" if group.is_none() => create(mut a, group, verb, cwd, mut target)?,
+        "switch" if tabbed => switch(mut a, group ?? .Pane, mut target)?,
+        "focus" if alone_or(group, .Pane) => switch(mut a, group ?? .Pane, mut target)?,
+        "rename" if tabbed => {
+            let kind = group ?? .Pane
+            target = if a.words.len() > 1 { .Some(kind.target(a.required("an ID")?)?) } else { a.target()? }
+            .Rename(kind, name(a.required("a new name")?)?)
+        }
+        "close" => {
+            let kind = group ?? .Pane
+            target = if a.words.is_empty() { a.target()? } else { .Some(kind.target(a.required("an ID")?)?) }
+            .Close(kind)
+        }
+        "resize" if alone_or(group, .Pane) => {
+            target = a.target()?
+            let axis: Option<server.layout.Axis> = match a.take("--axis") {
+                .Some("horizontal") => .Some(.Row),
+                .Some("vertical") => .Some(.Column),
+                .None => .None,
+                _ => fail server.output.Failure.invalid("--axis must be horizontal or vertical"),
+            }
+            .Resize(axis, percent(a.required("a percentage")?)?)
+        }
+        "send" if alone_or(group, .Pane) => {
+            target = a.target()?
+            let text: Option<str> = .None
+            if !a.flag("--stdin") {
+                text = a.literal()
+                if text.is_none() { text = .Some(a.required("text or --stdin")?) }
+            }
+            .Send { text, enter: a.flag("--enter") }
+        }
+        "key" | "send-key" if alone_or(group, .Pane) => {
+            target = a.target()?
+            if a.words.is_empty() { fail server.output.Failure.invalid("expected at least one key") }
+            let strokes: Vec<server.input.Stroke> = []
+            for word in a.words { strokes.push(server.input.Stroke.parse(word)?) }
+            a.words.clear()
+            .Key(strokes)
+        }
+        "capture" if alone_or(group, .Pane) => {
+            target = a.target()?
+            let .Some(n) = whole(a.take("--history") ?? "0", 100_000) else {
+                fail server.output.Failure.invalid("--history must be 0\u{2013}100000")
+            }
+            .Capture(n)
+        }
+        "wait" if alone_or(group, .Pane) => {
+            target = a.target()?
+            let text = if a.tail.len() == 1 { a.literal() ?? "" } else { a.required("text to wait for")? }
+            if text.is_empty() { fail server.output.Failure.invalid("wait text must not be empty") }
+            let ms = whole(a.take("--timeout-ms") ?? "5000", 3_600_000) ?? 0
+            if ms == 0 { fail server.output.Failure.invalid("--timeout-ms must be 1\u{2013}3600000") }
+            .Wait(text, ms * 1_000_000)
+        }
+        _ => fail server.output.Failure.invalid("unknown command ${server.output.debug(verb)}; see termy ctl --help"),
+    }
+}
+
+priv fn create(mut a: Args, group: Option<Kind>, verb: str, cwd: str, mut target: Option<Target>) -> Op fails { server.output.Failure } {
+    let split: Option<str> = match verb {
+        "split" => .Some(a.word() ?? "right"),
+        "run" => a.take("--split"),
+        _ => .None,
+    }
+    let kind: Kind = if split.is_some() { .Pane } else if verb == "run" { .Tab } else { group ?? .Session }
+    if kind != .Session { target = a.target()? }
+    let open = Open { select: !a.flag("--no-focus") }
+    if a.take("--cwd") is .Some(dir) { open.cwd = .Some(std.path.join(cwd, dir)) }
+    if verb == "new" {
+        if a.word() is .Some(word) { open.name = .Some(name(word)?) }
+    }
+    if split is .Some(word) {
+        open.side = side(word)?
+        if a.take("--percent") is .Some(value) { open.percent = percent(value)? }
+    }
+    if verb == "run" {
+        open.wait = a.flag("--wait")
+        open.keep = true
+        if a.tail.is_empty() { fail server.output.Failure.invalid("run needs -- PROGRAM [ARG ...]") }
+    }
+    if !a.tail.is_empty() && a.tail[0].is_empty() { fail server.output.Failure.invalid("program must not be empty") }
+    open.command = std.mem.take(mut a.tail)
+    if kind == .Session && open.cwd.is_none() { open.cwd = .Some(cwd.clone()) }
+    .Create(kind, open)
+}
+
+priv fn switch(mut a: Args, kind: Kind, mut target: Option<Target>) -> Op fails { server.output.Failure } {
+    let step: Step = .Exact
+    if a.word() is .Some(word) {
+        if word == "next" { step = .Next }
+        else if word == "prev" { step = .Previous }
+        else if kind == .Pane && !word.starts_with("p") { step = .Toward(side(word)?) }
+        else { target = .Some(kind.target(word)?) }
+    }
+    if target.is_none() {
+        target = a.target()?
+        let right = target is .Some(t) && t.kind == kind
+        if step == .Exact && !right {
+            fail server.output.Failure.invalid("expected a ${kind.name()} ID, next or prev")
+        }
+    }
+    .Switch(kind, step)
+}
+
+/// The request of a line of words, without quoting.
+priv fn parsed(line: str) -> Request fails { server.output.Failure } { Request.parse(line.split(" "), "/work", .Some(9))? }
+
+priv fn refusal(line: str) -> str {
+    match (try parsed(line)) {
+        .Ok(_) => "accepted",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+test "verbs work alone or after their kind" {
+    assert parsed("ls --json")? == Request { source: .Some(9), target: .None, op: .List(.None), json: true }
+    assert parsed("--current pane ls -t t3")? == Request { source: .None, target: .Some(Target { kind: .Tab, id: 3 }), op: .List(.Some(.Pane)), json: false }
+    assert parsed("tab switch next")?.op == Op.Switch(.Tab, .Next)
+    assert parsed("focus left")?.op == Op.Switch(.Pane, .Toward(.Left))
+    assert parsed("focus p4")?.target == .Some(Target { kind: .Pane, id: 4 })
+    assert parsed("close")?.op == Op.Close(.Pane)
+    assert parsed("session rename s2 work")? == Request { source: .Some(9), target: .Some(Target { kind: .Session, id: 2 }), op: .Rename(.Session, "work"), json: false }
+    assert parsed("resize 40 --axis=vertical")?.op == Op.Resize(.Some(.Column), 40)
+    assert parsed("send --enter -- -h")?.op == Op.Send { text: .Some("-h"), enter: true }
+    assert parsed("send --stdin")?.op == Op.Send { text: .None, enter: false }
+    assert parsed("capture --history 10")?.op == Op.Capture(10)
+    assert parsed("wait ready --timeout-ms 20")?.op == Op.Wait("ready", 20_000_000)
+}
+
+test "creating takes its place, folder and program" {
+    assert parsed("new")?.op == Op.Create(.Session, Open { cwd: .Some("/work") })
+    assert parsed("split above --percent 30 --cwd sub --no-focus")?.op == Op.Create(.Pane, Open { cwd: .Some("/work/sub"), side: .Up, percent: 30, select: false })
+    let run = parsed("run --split right --wait -- make -j 4")?
+    assert run.op == Op.Create(.Pane, Open { command: ["make", "-j", "4"], keep: true, wait: true }) && run.waits()
+    assert parsed("tab new logs")?.op == Op.Create(.Tab, Open { name: .Some("logs") })
+}
+
+test "mistakes are named" {
+    assert refusal("dance") == "unknown command \"dance\"; see termy ctl --help"
+    assert refusal("ls --bad") == "unknown option \"--bad\" (put literal arguments after --)"
+    assert refusal("ls --json=1") == "unknown option \"--json=1\" (put literal arguments after --)"
+    assert refusal("ls --json --json") == "duplicate option --json"
+    assert refusal("ls --tab=") == "--tab needs a value"
+    assert refusal("ls --tab t1") == "--tab is not valid here"
+    assert refusal("tab ls --tab p1") == "expected a tab ID like t1, got \"p1\""
+    assert refusal("tab ls --tab t0") == "expected a tab ID like t1, got \"t0\""
+    assert refusal("status now") == "unexpected argument \"now\""
+    assert refusal("status -- x") == "unexpected arguments after --"
+    assert refusal("run") == "run needs -- PROGRAM [ARG ...]"
+    assert refusal("focus") == "expected a pane ID, next or prev"
+    assert refusal("split over") == "direction must be left, right, above or below"
+    assert refusal("split --percent 100") == "percent must be between 1 and 99"
+    assert refusal("capture --history 100001") == "--history must be 0\u{2013}100000"
+    assert refusal("wait x --timeout-ms 0") == "--timeout-ms must be 1\u{2013}3600000"
+    assert (try name("a\u{7}")) is .Err(_) && (try name(" \u{3000}")) is .Err(_) && name("two words")? == "two words"
+}

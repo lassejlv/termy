@@ -1,0 +1,107 @@
+/// The endpoint end to end, in a runtime directory of its own.
+namespace server.local
+
+priv fn env(runtime: str) -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.from([("TERMY_RUNTIME_DIR", runtime.clone())])? }
+
+test "an isolated server names its files after its directory" {
+    provide { std.sys.Env.Fixed(move env("/tmp/termy-x")?) } { assert state_name("server", "log") == "server-f1eb26dab5c72365.log" }
+    provide { std.sys.Env.Empty } { assert state_name("server", "log") == "server.log" }
+}
+
+priv fn no_server() -> bool needs { Host } {
+    match move (try connect(.None)) {
+        .Ok(found) => { std.os.close_quiet(move found); false }
+        .Err(e) => absent(e),
+    }
+}
+
+priv fn second_bind() -> Option<server.wire.Error> needs { Host } {
+    match move (try server.local.unix.Listener.bind()) {
+        .Ok(both) => {
+            let (listener, guard) = move both
+            listener.close()
+            guard.close()
+            .None
+        }
+        .Err(e) => .Some(e),
+    }
+}
+
+test "a client and a listener greet each other" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("termy-local-")?
+        defer root.close_quiet()
+        let dir = std.path.join(root.path(), "run")
+        provide { std.sys.Env.Fixed(move env(dir)?), std.os.Libc, engine.thread.Sys, server.local.private.Sys, server.local.unix.Sys, Symbols } {
+            assert no_server()
+            let (listener, guard) = server.local.unix.Listener.bind()?
+            defer listener.close()
+            defer guard.close()
+
+            let client = server.local.unix.connect()?
+            defer std.os.close_quiet(move client)
+            let host = listener.accept()?
+            defer std.os.close_quiet(move host)
+            server.wire.write_all(client, server.wire.MAGIC)?
+            accept(host)?
+            check_version(client)?
+
+            wake_listener(guard)?
+            let woken = listener.accept()?
+            std.os.close_quiet(move woken)
+            assert second_bind() == .Some(.Kind(.AddrInUse))
+        }
+        assert std.sys.Fs.exists(std.path.join(dir, "server.sock"))? == false
+        assert std.sys.Fs.exists(std.path.join(dir, "server.lock"))?
+    }
+}
+
+test "directories others can write are refused" {
+    provide { std.sys.Host, std.os.Libc, server.local.private.Sys } {
+        let root = std.r#test.TempDir.with_prefix("termy-private-")?
+        defer root.close_quiet()
+        let dir = std.path.join(root.path(), "a/./b")
+        assert (try server.local.private.directory(dir, .Inspect)) is .Err(e) && e.kind() == .NotFound
+        let made = server.local.private.directory(dir, .Create)?
+        assert made == std.path.join(root.path(), "a/b")
+        server.local.private.set_mode(made, 0o755)?
+        assert (try server.local.private.directory(dir, .Create)) is .Err(e) && e == server.local.private.denied(made)
+        server.local.private.set_mode(std.path.join(root.path(), "a"), 0o777)?
+        assert (try server.local.private.directory(dir, .Create)) is .Err(e) && e.kind() == .PermissionDenied
+        assert (try server.local.private.directory("relative", .Create)) is .Err(e) && e.kind() == .PermissionDenied
+        assert (try server.local.private.directory(std.path.join(root.path(), "x/../y"), .Create)) is .Err(_)
+
+        let file = std.path.join(root.path(), "f")
+        std.os.close_quiet(move server.local.private.file(file, .Create)?)
+        assert server.local.private.symlink_metadata(file)?.mode & 0o777 == 0o600
+        assert (try server.local.private.symlink_metadata(file)) is .Ok(m) && m.nlink == 1 && m.uid == server.local.private.uid()
+        std.os.link(file, std.path.join(root.path(), "g"))?
+        assert (try closed(file)) is .Err(e) && e == server.local.private.denied(file)
+    }
+}
+
+priv fn closed(file: str) needs { std.os.Libc, server.local.private.Sys } fails { server.wire.Error } {
+    std.os.close_quiet(move server.local.private.file(file, .Read)?)
+}
+
+test "a detached child reports on its pipe and by its status" {
+    provide { std.os.Libc, server.local.unix.Sys } {
+        let (out, pid) = server.local.unix.spawn("/bin/sh", ["-c", "echo ready; ps -o sid= -p $$$$ | tr -d ' '; echo $$$$"], false)?
+        defer std.os.close_quiet(move out)
+        assert acknowledged(out) == .Some(true)
+        let text: Vec<u8> = []
+        while text.read_from_fd(out, 4096)? > 0 {}
+        assert server.local.unix.exited_cleanly(pid)
+        assert text == std.bytes.of_str("$pid\n$pid\n")
+
+        let (silent, failed) = server.local.unix.spawn("/bin/sh", ["-c", "exit 3"], false)?
+        defer std.os.close_quiet(move silent)
+        assert acknowledged(silent) == .Some(false) && !server.local.unix.exited_cleanly(failed)
+        assert (try lost()) is .Err(e) && e.kind() == .NotFound
+    }
+}
+
+priv fn lost() needs { std.os.Libc, server.local.unix.Sys } fails { server.wire.Error } {
+    let (out, _) = server.local.unix.spawn("/nowhere/termy", [], false)?
+    std.os.close_quiet(move out)
+}

@@ -1,0 +1,74 @@
+namespace server.recovery.store
+
+const LIMIT: u64 = 1 << 20
+
+priv fn path(access: server.local.Access) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Env, server.local.private.Sys } fails { server.wire.Error } {
+    std.path.join(server.local.private.state(access)?, server.local.state_name("workspace", "bin"))
+}
+
+/// `path.with_extension("next")`: the name always ends in `.bin`.
+priv fn next_to(path: str) -> str { "${path[..path.len() - 3]}next" }
+
+pub fn clear() needs { std.os.Libc, std.sys.Fs, std.sys.Env, server.local.private.Sys } {
+    let path = path(.Inspect) catch { _ => return }
+    std.os.unlink_quiet(next_to(path))
+    std.os.unlink_quiet(path)
+}
+
+pub fn load() -> Vec<u8> needs { std.os.Libc, std.sys.Fs, std.sys.Env, server.local.private.Sys } fails { server.wire.Error } {
+    let file = server.local.private.file(path(.Inspect)?, .Read)?
+    defer std.os.close_quiet(move file)
+    let bytes: Vec<u8> = []
+    while bytes.len() <= LIMIT {
+        let n = bytes.read_from_fd_upto(file, LIMIT + 1 - bytes.len()) catch { std.os.Errno { code } => fail .Os { code } }
+        if n == 0 { break }
+    }
+    if bytes.len() > LIMIT { fail .Kind(.InvalidData) }
+    bytes
+}
+
+pub fn write(bytes: [u8]) needs { std.os.Libc, std.sys.Fs, std.sys.Env, server.local.private.Sys } fails { server.wire.Error } {
+    let path = path(.Create)?
+    let next = next_to(path)
+    std.os.unlink_quiet(next)
+    if bytes.len() > server.local.private.file_size_limit()? { fail .Kind(.FileTooLarge) }
+    let file = server.local.private.file(next, .CreateNew)?
+    let saved = try save(file, bytes)
+    std.os.close_quiet(move file)
+    if saved is .Err(e) {
+        std.os.unlink_quiet(next)
+        fail e
+    }
+    std.os.rename(next, path) catch {
+        std.os.Errno { code } => {
+            std.os.unlink_quiet(next)
+            fail .Os { code }
+        }
+    }
+}
+
+priv fn save(file: std.os.Fd, bytes: [u8]) needs { std.os.Libc } fails { server.wire.Error } {
+    server.wire.write_all(file, bytes)?
+    std.os.sync_as(file, .Stable) catch { std.os.Errno { code } => fail .Os { code } }
+}
+
+test "a layout is stored privately, replaced whole and cleared" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("termy-store-")?
+        defer root.close_quiet()
+        let env = std.sys.EnvMap.from([("XDG_STATE_HOME", root.path().clone())])?
+        provide { std.sys.Env.Fixed(move env), std.os.Libc, server.local.private.Sys } {
+            assert (try load()) is .Err(e) && e.kind() == .NotFound
+            write(b"one")?
+            write(b"two")?
+            assert load()? == b"two"
+            let file = std.path.join(root.path(), "termy/workspace.bin")
+            assert server.local.private.symlink_metadata(file)?.mode & 0o777 == 0o600
+            assert std.sys.Fs.list(std.path.join(root.path(), "termy"))?.len() == 1
+            write(Vec.filled(LIMIT + 1, 7u8))?
+            assert (try load()) is .Err(e) && e.kind() == .InvalidData
+            clear()
+            assert (try load()) is .Err(e) && e.kind() == .NotFound
+        }
+    }
+}

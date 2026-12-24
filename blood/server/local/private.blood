@@ -1,0 +1,215 @@
+/// The private directories and files of the server. Every path is checked before it is used.
+namespace server.local.private
+
+pub shareable extern service Sys {
+    fn geteuid() -> u32 = "geteuid";
+    /// sys/resource.h on the supported 64-bit targets uses two u64 rlim_t values.
+    fn getrlimit(resource: i32, mut limits: Limits) -> i32 fails { std.os.Errno } = "getrlimit";
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Limits { soft: u64, hard: u64 }
+
+const RLIMIT_FSIZE: i32 = 1
+const S_IFMT: u32 = 0o170000
+const S_IFDIR: u32 = 0o040000
+const S_IFREG: u32 = 0o100000
+const S_IFSOCK: u32 = 0o140000
+
+pub fn file_size_limit() -> u64 needs { Sys } fails { server.wire.Error } {
+    let limits = Limits { soft: 0, hard: 0 }
+    let _ = Sys.getrlimit(RLIMIT_FSIZE, mut limits) catch { std.os.Errno { code } => fail .Os { code } }
+    limits.soft
+}
+
+pub fn uid() -> u32 needs { Sys } { Sys.geteuid() }
+
+pub fn denied(path: str) -> server.wire.Error {
+    .Message { kind: .PermissionDenied, text: "unsafe Termy path: $path" }
+}
+
+/// The variable when it holds an absolute path.
+pub fn absolute(name: str) -> Option<str> needs { std.sys.Env } fails { server.wire.Error } {
+    let .Some(path) = path_var(name)? else { return .None }
+    if std.path.is_abs(path) { .Some(path) } else { .None }
+}
+
+/// A variable that holds a path. Paths are `str` here, so one that is not UTF-8 is an error: to
+/// treat it as unset would pick another directory.
+pub fn path_var(name: str) -> Option<str> needs { std.sys.Env } fails { server.wire.Error } {
+    let .Some(bytes) = std.sys.Env.var_bytes(name) else { return .None }
+    .Some(bytes.to_str() catch { std.Malformed { .. } => fail server.wire.Error.other("$name is not valid UTF-8") })
+}
+
+/// The part of `fs::Metadata` the checks read.
+@derive(Copy)
+pub struct Meta { mode: u32, uid: u32, nlink: u64, dev: u64, ino: u64, len: u64 }
+
+pub fn Meta.is_dir(m: Meta) -> bool { m.mode & S_IFMT == S_IFDIR }
+pub fn Meta.is_file(m: Meta) -> bool { m.mode & S_IFMT == S_IFREG }
+pub fn Meta.is_socket(m: Meta) -> bool { m.mode & S_IFMT == S_IFSOCK }
+
+priv fn meta(st: std.sys.CStat) -> Meta {
+    let id = std.stat_number(st)
+    let at = std.sys.stat_layout()
+    Meta {
+        mode: std.sys.stat_mode(st).to_u32(),
+        uid: std.sys.stat_uid(st),
+        nlink: st.words[at.nlink_at].to_u64() >> at.nlink_shift & at.nlink_mask,
+        dev: id.dev,
+        ino: id.low,
+        len: std.sys.stat_size(st).to_u64(),
+    }
+}
+
+/// `path.metadata()`, which follows links.
+pub fn metadata(path: str) -> Meta needs { std.os.Libc } fails { server.wire.Error } {
+    meta(std.os.stat_bytes(path) catch { std.os.Errno { code } => fail .Os { code } })
+}
+
+pub fn symlink_metadata(path: str) -> Meta needs { std.os.Libc } fails { server.wire.Error } {
+    meta(std.os.lstat(path) catch { std.os.Errno { code } => fail .Os { code } })
+}
+
+pub fn file_metadata(file: std.os.Fd) -> Meta needs { std.os.Libc } fails { server.wire.Error } {
+    meta(file.fstat() catch { std.os.Errno { code } => fail .Os { code } })
+}
+
+/// `path.try_exists()`
+pub fn exists(path: str) -> bool needs { std.os.Libc } fails { server.wire.Error } {
+    try { let _ = metadata(path)?; true } catch { e => if e.kind() == .NotFound { false } else { fail e } }
+}
+
+pub fn is_dir(path: str) -> bool needs { std.os.Libc } {
+    (try metadata(path)) is .Ok(m) && m.is_dir()
+}
+
+pub fn set_mode(path: str, mode: u32) needs { Sys } fails { server.wire.Error } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail .Kind(.InvalidInput) }
+        let _ = Sys.chmod(name, mode) catch { std.os.Errno { code } => fail .Os { code } }
+    }
+}
+
+priv fn mkdir(path: str) needs { std.os.Libc } fails { server.wire.Error } {
+    std.os.mkdir(path, 0o700) catch {
+        std.os.Errno { code } => if code != std.os.EEXIST { fail .Os { code } }
+    }
+}
+
+/// `Path::components` of an absolute path, without the root: empty parts and `.` don't count.
+priv fn components(path: str) -> Vec<str> {
+    [part.clone() for part in path.split("/") if !part.is_empty() && part != "."]
+}
+
+priv fn joined(parts: [str]) -> str {
+    if parts.is_empty() { return "/" }
+    let out = ""
+    for part in parts { out.push("/"); out.push(part) }
+    out
+}
+
+priv fn parent(parts: [str], access: server.local.Access) -> str needs { std.os.Libc, std.sys.Fs, Sys } fails { server.wire.Error } {
+    let path = joined(parts)
+    let base = parts.len()
+    while !exists(joined(parts[..base]))? {
+        if base == 0 { fail denied(path) }
+        base -= 1
+    }
+    let parent = std.sys.Fs.resolve(joined(parts[..base])) catch { std.sys.IoError { kind, .. } => fail server.wire.Error.io(kind) }
+    let user = uid()
+    let above = components(parent)
+    for i in 0..above.len() + 1 {
+        let ancestor = joined(above.view_of()[..above.len() - i])
+        let meta = metadata(ancestor)?
+        if !meta.is_dir() || meta.uid != user && meta.uid != 0 || meta.mode & 0o022 != 0 && meta.mode & 0o1000 == 0 {
+            fail denied(ancestor)
+        }
+    }
+    if access == .Inspect && base != parts.len() { fail .Kind(.NotFound) }
+    for i in base..parts.len() {
+        if parts[i] == ".." { fail denied(path) }
+        parent = std.path.join(parent, parts[i])
+        mkdir(parent)?
+        let meta = symlink_metadata(parent)?
+        if !meta.is_dir() || meta.uid != user || meta.mode & 0o077 != 0 { fail denied(parent) }
+    }
+    parent
+}
+
+priv fn owned(path: str, access: server.local.Access) -> (str, u32) needs { std.os.Libc, std.sys.Fs, Sys } fails { server.wire.Error } {
+    if !std.path.is_abs(path) { fail denied(path) }
+    let parts = components(path)
+    let name = parts.pop() catch { std.NotFound {} => fail denied(path) }
+    let parent = parent(parts, access)?
+    if name == ".." { fail denied(path) }
+    let path = std.path.join(parent, name)
+    if access == .Create { mkdir(path)? }
+    let meta = symlink_metadata(path)?
+    if !meta.is_dir() || meta.uid != uid() || meta.mode & 0o022 != 0 { fail denied(path) }
+    (path, meta.mode & 0o777)
+}
+
+pub fn directory(path: str, access: server.local.Access) -> str needs { std.os.Libc, std.sys.Fs, Sys } fails { server.wire.Error } {
+    let (path, mode) = owned(path, access)?
+    if mode != 0o700 { fail denied(path) }
+    path
+}
+
+pub fn state(access: server.local.Access) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Env, Sys } fails { server.wire.Error } {
+    let base = absolute("XDG_STATE_HOME")? ?? ""
+    if base.is_empty() {
+        let .Some(home) = absolute("HOME")? else {
+            if access == .Inspect { fail .Kind(.NotFound) }
+            fail server.wire.Error.other("set HOME or XDG_STATE_HOME to an absolute path")
+        }
+        base = std.path.join(home, ".local/state")
+    }
+    let (path, mode) = owned(std.path.join(base, "termy"), access)?
+    if mode & 0o700 != 0o700 { fail denied(path) }
+    if access == .Create && mode != 0o700 { set_mode(path, 0o700)? }
+    path
+}
+
+/// How `file` opens: the `OpenOptions` of its callers.
+@derive(Copy, Eq)
+pub enum Open { Read, Write, Create, CreateNew }
+
+priv fn Open.flags(how: Open) -> i32 {
+    match how {
+        .Read => std.os.O_RDONLY,
+        .Write => std.os.O_WRONLY,
+        .Create => std.os.O_WRONLY | std.os.O_CREAT,
+        .CreateNew => std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL,
+    }
+}
+
+pub fn file(path: str, how: Open) -> std.os.Fd needs { std.os.Libc, Sys } fails { server.wire.Error } {
+    checked_file(path, how, 0o077)?
+}
+
+pub fn runtime_lock(path: str) -> std.os.Fd needs { std.os.Libc, Sys } fails { server.wire.Error } {
+    checked_file(path, .Create, 0o022)?
+}
+
+priv fn checked_file(path: str, how: Open, forbidden: u32) -> std.os.Fd needs { std.os.Libc, Sys } fails { server.wire.Error } {
+    for _ in 0..2 {
+        try { check(path, symlink_metadata(path)?, forbidden)? } catch { e => if e.kind() != .NotFound { fail e } }
+        let file = std.os.open(path, how.flags(), 0o600) catch { std.os.Errno { code } => fail .Os { code } }
+        errdefer std.os.close_quiet(move file)
+        let meta = file_metadata(file)?
+        if meta.nlink == 0 {
+            std.os.close_quiet(move file)
+            continue
+        }
+        check(path, meta, forbidden)?
+        return move file
+    }
+    fail denied(path)
+}
+
+priv fn check(path: str, meta: Meta, forbidden: u32) needs { Sys } fails { server.wire.Error } {
+    if !meta.is_file() || meta.uid != uid() || meta.nlink != 1 || meta.mode & forbidden != 0 { fail denied(path) }
+}

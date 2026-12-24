@@ -1,0 +1,329 @@
+/// The endpoint on Unix: a socket in a private directory, the locks that elect one host, and the
+/// registration that lets clients of another runtime directory find it. A `Stream` is a
+/// `std.os.Fd`.
+namespace server.local.unix
+
+/// `struct timeval`: `tv_usec` is narrower on macOS, with zero padding after it.
+@repr(C)
+@derive(Copy)
+pub struct Timeval { sec: i64, usec: i64 }
+
+pub shareable extern service Sys {
+    fn setsockopt(fd: i32, level: i32, name: i32, value: Timeval, len: u32) -> i32 fails { std.os.Errno } = "setsockopt";
+    fn waitpid(pid: i32, mut status: i32, options: i32) -> i32 fails { std.os.Errno } = "waitpid";
+    fn spawn(argv: [u8], disclaim: i32, mut pid: i32, mut out: i32) -> i32 = "termy_server_spawn";
+}
+
+const SO_RCVTIMEO: i32 = if std.os.linux() { 20 } else { 0x1006 }
+const SO_SNDTIMEO: i32 = if std.os.linux() { 21 } else { 0x1005 }
+const SHUT_RDWR: i32 = 2
+const F_DUPFD_CLOEXEC: i32 = if std.os.linux() { 1030 } else { 67 }
+
+priv fn isolated() -> bool needs { std.sys.Env } { std.sys.Env.var_bytes("TERMY_RUNTIME_DIR").is_some() }
+
+priv fn directory(access: server.local.Access) -> str needs { server.local.Host } fails { server.wire.Error } {
+    let path = ""
+    if server.local.private.path_var("TERMY_RUNTIME_DIR")? is .Some(dir) {
+        path = dir.clone()
+    } else {
+        if server.local.private.absolute("XDG_RUNTIME_DIR")? is .Some(base) {
+            if server.local.private.exists(base)? { path = std.path.join(base, "termy") }
+        }
+        if path.is_empty() { path = std.path.join(server.local.private.state(access)?, "run") }
+    }
+    server.local.private.directory(path, access)?
+}
+
+priv fn existing_socket(path: str) -> bool needs { server.local.Host } fails { server.wire.Error } {
+    let meta = server.local.private.symlink_metadata(path) catch {
+        e => if e.kind() == .NotFound { return false } else { fail e }
+    }
+    if !meta.is_socket() || meta.uid != server.local.private.uid() { fail server.local.private.denied(path) }
+    true
+}
+
+/// Whether another process holds the file's lock.
+priv fn held(file: std.os.Fd) -> bool needs { std.os.Libc } fails { server.wire.Error } {
+    std.os.flock(file, .SharedNonBlocking) catch {
+        std.os.Errno { code } => if code == std.os.EAGAIN { return true } else { fail .Os { code } }
+    }
+    false
+}
+
+priv fn stream(path: str) -> std.os.Fd needs { std.os.Libc } fails { server.wire.Error } {
+    std.os.unix_connect(path) catch { std.os.Errno { code } => fail .Os { code } }
+}
+
+priv fn registered() -> std.os.Fd needs { server.local.Host } fails { server.wire.Error } {
+    let path = std.path.join(server.local.private.state(.Inspect)?, "server.endpoint")
+    let record = server.local.private.file(path, .Read)?
+    defer std.os.close_quiet(move record)
+    if !held(record)? { fail .Kind(.NotFound) }
+    let bytes: Vec<u8> = []
+    while bytes.len() < 4096 {
+        let n = bytes.read_from_fd_upto(record, 4096 - bytes.len()) catch { std.os.Errno { code } => fail .Os { code } }
+        if n == 0 { break }
+    }
+    if bytes.len() < 20 { fail .Message { kind: .UnexpectedEof, text: "failed to fill whole buffer" } }
+    let pid = std.bytes.load_u32_le(bytes, 0)
+    let id = SocketId { dev: std.bytes.load_u64_le(bytes, 4), ino: std.bytes.load_u64_le(bytes, 12) }
+    let dir = std.text.from_utf8_slice(bytes.view_of()[20..]) catch { std.Malformed { .. } => fail .Kind(.InvalidData) }
+    let found = match move (try connect_in(dir, id)) {
+        .Ok(found) => move found,
+        .Err(e) => {
+            if !held(record)? { fail .Kind(.ConnectionAborted) }
+            if e.kind() != .NotFound { fail e }
+            fail server.wire.Error.other("Termy server (pid $pid) lost its private socket; refusing to use a replacement")
+        }
+    }
+    errdefer std.os.close_quiet(move found)
+    if !held(record)? { fail .Kind(.ConnectionAborted) }
+    move found
+}
+
+priv fn connect_in(dir: str, id: SocketId) -> std.os.Fd needs { server.local.Host } fails { server.wire.Error } {
+    let dir = server.local.private.directory(dir, .Inspect)?
+    connect_bound(std.path.join(dir, "server.sock"), id)?
+}
+
+/// A directory this process may not trust holds no host for it.
+priv fn skip_untrusted(e: server.wire.Error) -> server.wire.Error {
+    if e.kind() is .PermissionDenied | .NotADirectory { .Kind(.NotFound) } else { e.clone() }
+}
+
+priv fn legacy_in(dir: str) -> std.os.Fd needs { server.local.Host } fails { server.wire.Error } {
+    let dir = server.local.private.directory(dir, .Inspect) catch { e => fail skip_untrusted(e) }
+    let lock = server.local.private.file(std.path.join(dir, "server.lock"), .Read) catch { e => fail skip_untrusted(e) }
+    defer std.os.close_quiet(move lock)
+    if !held(lock)? { fail .Kind(.NotFound) }
+    let path = std.path.join(dir, "server.sock")
+    let meta = server.local.private.symlink_metadata(path)?
+    if !meta.is_socket() || meta.uid != server.local.private.uid() || meta.mode & 0o777 != 0o600 { fail .Kind(.NotFound) }
+    connect_bound(path, socket_id(meta))?
+}
+
+priv fn legacy() -> std.os.Fd needs { server.local.Host } fails { server.wire.Error } {
+    let uid = server.local.private.uid()
+    if std.os.linux() {
+        match move (try legacy_in("/run/user/$uid/termy")) {
+            .Ok(found) => return move found,
+            .Err(e) => if !server.local.absent(e) { fail e },
+        }
+    }
+    legacy_in("/tmp/termy-$uid")?
+}
+
+priv fn primary() -> std.os.Fd needs { server.local.Host } fails { server.wire.Error } {
+    let socket = std.path.join(directory(.Inspect)?, "server.sock")
+    let _ = existing_socket(socket)?
+    stream(socket)?
+}
+
+pub fn connect() -> std.os.Fd needs { server.local.Host } fails { server.wire.Error } {
+    let isolated = isolated()
+    if !isolated {
+        match move (try registered()) {
+            .Ok(found) => return move found,
+            .Err(e) => if e.kind() != .NotFound { fail e },
+        }
+    }
+    primary() catch { e => if !isolated && server.local.absent(e) { legacy()? } else { fail e } }
+}
+
+/// Starts `exe ARGS` in a new session with stdin and stderr on /dev/null. Its stdout and pid.
+pub fn spawn(exe: str, args: [str], disclaim: bool) -> (std.os.Fd, i32) needs { Sys } fails { server.wire.Error } {
+    let argv: Vec<u8> = []
+    argv.push_bytes(exe)
+    argv.push(0)
+    for arg in args { argv.push_bytes(arg); argv.push(0) }
+    let pid: i32 = 0
+    let out: i32 = -1
+    let code = Sys.spawn(argv, if disclaim { 1 } else { 0 }, mut pid, mut out)
+    if code != 0 { fail .Os { code } }
+    (std.os.from_raw(out), pid)
+}
+
+/// Waits for a child. Whether it exited with status 0.
+pub fn exited_cleanly(pid: i32) -> bool needs { Sys } {
+    let status: i32 = 0
+    loop {
+        let got = Sys.waitpid(pid, mut status, 0) catch {
+            std.os.Errno { code } => if code == std.os.EINTR { continue } else { return false }
+        }
+        if got == pid { return status & 0x7f == 0 && status >> 8 & 0xff == 0 }
+    }
+}
+
+/// A read and write limit in nanoseconds; 0 for none.
+pub fn timeout(stream: std.os.Fd, ns: u64) needs { Sys } fails { server.wire.Error } {
+    let value = Timeval { sec: (ns / 1_000_000_000).to_i64(), usec: (ns % 1_000_000_000 / 1000).to_i64() }
+    let fd = stream.borrow().raw_fd()
+    let _ = Sys.setsockopt(fd, std.os.SOL_SOCKET, SO_RCVTIMEO, value, 16) catch { std.os.Errno { code } => fail .Os { code } }
+    let _ = Sys.setsockopt(fd, std.os.SOL_SOCKET, SO_SNDTIMEO, value, 16) catch { std.os.Errno { code } => fail .Os { code } }
+}
+
+pub fn disconnect(stream: std.os.Fd) needs { std.os.Libc } {
+    let _ = std.os.Libc.shutdown(stream.borrow().raw_fd(), SHUT_RDWR) catch { std.os.Errno { .. } => return }
+}
+
+/// `stream.try_clone()`
+pub fn duplicate(stream: std.os.Fd) -> std.os.Fd needs { std.os.Libc } fails { server.wire.Error } {
+    let raw = std.os.Libc.fcntl(stream.borrow().raw_fd(), F_DUPFD_CLOEXEC, 0) catch { std.os.Errno { code } => fail .Os { code } }
+    std.os.from_raw(raw)
+}
+
+/// Accepts clients. Close it with `Listener.close`.
+pub linear struct Listener { priv fd: std.os.Fd }
+
+/// Holds the endpoint: its locks, its registration and its socket.
+pub linear struct Guard {
+    priv lock: std.os.Fd,
+    priv active: Option<std.os.Fd>,
+    priv election: Option<std.os.Fd>,
+    priv path: str,
+    priv id: SocketId,
+}
+
+@derive(Copy, Eq)
+struct SocketId { dev: u64, ino: u64 }
+
+priv fn socket_id(meta: server.local.private.Meta) -> SocketId { SocketId { dev: meta.dev, ino: meta.ino } }
+
+priv fn still_bound(path: str, id: SocketId) -> bool needs { std.os.Libc, server.local.private.Sys } {
+    (try server.local.private.symlink_metadata(path)) is .Ok(m) && m.is_socket() && m.uid == server.local.private.uid() && socket_id(m) == id
+}
+
+priv fn connect_bound(path: str, id: SocketId) -> std.os.Fd needs { std.os.Libc, server.local.private.Sys } fails { server.wire.Error } {
+    if !still_bound(path, id) { fail .Kind(.NotFound) }
+    let stream = stream(path)?
+    if !still_bound(path, id) {
+        std.os.close_quiet(move stream)
+        fail .Kind(.NotFound)
+    }
+    move stream
+}
+
+/// Serializes launches across runtime directories. None for an isolated server.
+priv fn elect() -> Option<std.os.Fd> needs { server.local.Host } fails { server.wire.Error } {
+    if isolated() { return .None }
+    let state = server.local.private.state(.Create)?
+    let election = std.os.open(state, std.os.O_RDONLY, 0) catch { std.os.Errno { code } => fail .Os { code } }
+    errdefer std.os.close_quiet(move election)
+    acquire(election)?
+    match move (try legacy()) {
+        .Ok(found) => {
+            std.os.close_quiet(move found)
+            fail .Kind(.AddrInUse)
+        }
+        .Err(e) => if !server.local.absent(e) { fail e },
+    }
+    .Some(move election)
+}
+
+priv fn publish(dir: str, id: SocketId) -> std.os.Fd needs { server.local.Host } fails { server.wire.Error } {
+    let record: Vec<u8> = []
+    record.push_u32_le(std.os.current_pid())
+    record.push_u64_le(id.dev)
+    record.push_u64_le(id.ino)
+    record.push_bytes(dir)
+    if record.len() > server.local.private.file_size_limit()? { fail .Kind(.FileTooLarge) }
+    let state = server.local.private.state(.Inspect)?
+    let pending = std.path.join(state, "server.endpoint.next")
+    let active = server.local.private.file(pending, .Create)?
+    errdefer std.os.close_quiet(move active)
+    acquire(active)?
+    std.os.ftruncate(mut active, 0) catch { std.os.Errno { code } => fail .Os { code } }
+    server.wire.write_all(active, record)?
+    std.os.rename(pending, std.path.join(state, "server.endpoint")) catch { std.os.Errno { code } => fail .Os { code } }
+    move active
+}
+
+priv fn close_file(move file: Option<std.os.Fd>) needs { std.os.Libc } {
+    if move file is .Some(fd) { std.os.close_quiet(move fd) }
+}
+
+/// Gives the endpoint up: the registration first, then the socket, then the locks.
+pub fn Guard.close(move g: Guard) needs { std.os.Libc, server.local.private.Sys } {
+    let Guard { lock, active, election, path, id } = move g
+    close_file(move active)
+    if still_bound(path, id) { std.os.unlink_quiet(path) }
+    std.os.close_quiet(move lock)
+    close_file(move election)
+}
+
+/// Connects to the own socket, so that a blocked `accept` returns.
+pub fn wake_listener(guard: Guard) needs { std.os.Libc, server.local.private.Sys } fails { server.wire.Error } {
+    std.os.close_quiet(move connect_bound(guard.path, guard.id)?)
+}
+
+priv fn acquire(lock: std.os.Fd) needs { server.local.Host } fails { server.wire.Error } {
+    let deadline = engine.time.Instant.now().plus(server.local.START_TIMEOUT)
+    let delay: i32 = 2
+    loop {
+        std.os.flock(lock, .ExclusiveNonBlocking) catch {
+            std.os.Errno { code } => {
+                if code != std.os.EAGAIN { fail .Os { code } }
+                if engine.time.Instant.now() >= deadline || !nobody_answers() { fail .Kind(.AddrInUse) }
+                sleep(delay)
+                delay = std.num.min(delay * 2, 50)
+                continue
+            }
+        }
+        return
+    }
+}
+
+priv fn nobody_answers() -> bool needs { server.local.Host } {
+    match move (try connect()) {
+        .Ok(found) => { std.os.close_quiet(move found); false }
+        .Err(e) => server.local.absent(e),
+    }
+}
+
+/// `thread::sleep` in milliseconds.
+pub fn sleep(ms: i32) needs { std.os.Libc } {
+    let none = std.os.poll_batch(-1, 0)
+    let _ = std.os.Libc.poll(mut none, std.ffi.CNfds.from_u64(0), ms) catch { std.os.Errno { .. } => return }
+}
+
+pub fn Listener.bind() -> (Listener, Guard) needs { server.local.Host } fails { server.wire.Error } {
+    let dir = directory(.Create)?
+    let election = elect()?
+    errdefer close_file(move election)
+    let lock = server.local.private.runtime_lock(std.path.join(dir, "server.lock"))?
+    errdefer std.os.close_quiet(move lock)
+    acquire(lock)?
+    let path = std.path.join(dir, "server.sock")
+    if existing_socket(path)? {
+        match move (try stream(path)) {
+            .Ok(found) => {
+                std.os.close_quiet(move found)
+                fail .Kind(.AddrInUse)
+            }
+            .Err(e) => {
+                if !server.local.absent(e) { fail e }
+                std.os.unlink(path) catch { std.os.Errno { code } => fail .Os { code } }
+            }
+        }
+    }
+    let listener = std.os.unix_listen(path, 128) catch { std.os.Errno { code } => fail .Os { code } }
+    errdefer std.os.close_quiet(move listener)
+    let id = socket_id(server.local.private.symlink_metadata(path)?)
+    errdefer unbind(path, id)
+    server.local.private.set_mode(path, 0o600)?
+    let active: Option<std.os.Fd> = if election.is_some() { .Some(publish(dir, id)?) } else { .None }
+    (Listener { fd: move listener }, Guard { lock: move lock, active: move active, election: move election, path, id })
+}
+
+priv fn unbind(path: str, id: SocketId) needs { std.os.Libc, server.local.private.Sys } {
+    if still_bound(path, id) { std.os.unlink_quiet(path) }
+}
+
+pub fn Listener.accept(l: Listener) -> std.os.Fd needs { std.os.Libc } fails { server.wire.Error } {
+    std.os.unix_accept(l.fd) catch { std.os.Errno { code } => fail .Os { code } }
+}
+
+pub fn Listener.close(move l: Listener) needs { std.os.Libc } {
+    let Listener { fd } = move l
+    std.os.close_quiet(move fd)
+}

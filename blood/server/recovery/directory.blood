@@ -1,0 +1,58 @@
+namespace server.recovery.directory
+
+pub shareable extern service Sys {
+    @target(os: "macos")
+    fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, @ptr mut buffer: [u8], size: i32) -> i32 = "proc_pidinfo";
+}
+
+pub fn available(path: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let current = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return false }
+    current == path && server.local.private.is_dir(path)
+}
+
+pub fn valid(path: str) -> bool { std.path.is_abs(path) && path.len() <= 4096 && !path.contains("\0") }
+
+/// The working directory of a live process.
+pub fn process_directory(pid: u32) -> Option<str> needs { std.sys.Fs, Sys } {
+    let path = match std.os.target() {
+        .Linux => {
+            let path = std.sys.Fs.read_link("/proc/$pid/cwd") catch { std.sys.IoError { .. } => return .None }
+            if path.ends_with(" (deleted)") { return .None }
+            path
+        }
+        .MacOs => vnode_directory(pid)?,
+        _ => return .None,
+    }
+    if valid(path) { .Some(path) } else { .None }
+}
+
+const PROC_PIDVNODEPATHINFO: i32 = 9
+
+/// proc_vnodepathinfo contains the current and root vnode_info_path, each a 152-byte vnode_info
+/// followed by MAXPATHLEN bytes.
+priv fn vnode_directory(pid: u32) -> Option<str> needs { Sys } {
+    if pid > 0x7fff_ffff { return .None }
+    let paths: [u8; 2352] = [0; 2352]
+    match std.os.target() {
+        .MacOs => if Sys.proc_pidinfo(pid.to_i32(), PROC_PIDVNODEPATHINFO, 0, mut paths, 2352) != 2352 { return .None },
+        _ => return .None,
+    }
+    let end = std.bytes.find_byte(paths, 152, 152 + 1024, 0)
+    if end == 152 + 1024 { return .None }
+    (try std.text.from_utf8_slice(paths[152..end])).ok()
+}
+
+test "only a clean, present directory is available" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let root = std.r#test.TempDir.with_prefix("termy-directory-")?
+        defer root.close_quiet()
+        assert available(root.path())
+        assert !available(std.path.join(root.path(), "../"))
+        assert !available(std.path.join(root.path(), "gone"))
+        std.sys.Fs.symlink(root.path(), std.path.join(root.path(), "link"))?
+        assert !available(std.path.join(root.path(), "link"))
+        assert process_directory(std.os.current_pid()) is .Some(here) && available(here)
+        assert process_directory(0x7fff_ffff).is_none()
+        assert valid("/a") && !valid("a") && !valid("/\0")
+    }
+}

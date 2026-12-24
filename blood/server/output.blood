@@ -1,0 +1,122 @@
+/// Plain or JSON results, and why a request failed.
+namespace server.output
+
+pub fn quote(value: str) -> str {
+    let s = std.text.with_capacity(value.len() + 2)
+    s.push("\"")
+    for c in value.chars() {
+        match c {
+            '"' => s.push("\\\""),
+            '\\' => s.push("\\\\"),
+            '\n' => s.push("\\n"),
+            '\r' => s.push("\\r"),
+            '\t' => s.push("\\t"),
+            _ => if is_control(c) {
+                s.push("\\u")
+                s.push_hex_u64(c.to_u64(), 4)
+            } else { std.text.push_scalar(mut s, c) },
+        }
+    }
+    s.push("\"")
+    s
+}
+
+/// `char::is_control`
+pub fn is_control(c: u32) -> bool { c < 0x20 || c >= 0x7f && c < 0xa0 }
+
+/// What `{:?}` writes for a `str`.
+pub fn debug(value: str) -> str {
+    let s = "\""
+    for c in value.chars() { s.push(if c == '\'' { "'" } else { engine.config.toml.escape_debug(c) }) }
+    s.push("\"")
+    s
+}
+
+/// `str::escape_debug`: a combining mark is only written as a number when it comes first.
+pub fn escape_debug(value: str) -> str {
+    let s = ""
+    for c in value.chars() {
+        if !s.is_empty() && combining(c) { std.text.push_scalar(mut s, c) } else { s.push(engine.config.toml.escape_debug(c)) }
+    }
+    s
+}
+
+/// The marks Rust shows inside a text: `Grapheme_Extend` without the format characters.
+priv fn combining(c: u32) -> bool {
+    engine.width.props(c).class() is .Extend | .Linker && !(c >= 0xe0020 && c <= 0xe007f)
+}
+
+@derive(Eq, Show)
+pub struct Failure { code: str, message: str }
+
+pub fn Failure.new(code: str, message: str) -> Failure { Failure { code: code.clone(), message: message.clone() } }
+
+pub fn Failure.invalid(message: str) -> Failure { Failure.new("invalid_argument", message) }
+
+pub fn Failure.missing(message: str) -> Failure { Failure.new("not_found", message) }
+
+/// `From<io::Error>`
+pub fn Failure.io(err: server.wire.Error) -> Failure { Failure.new("server_unavailable", std.text.show(err)) }
+
+pub struct Output { plain: str, json: str, exit: u8 = 0 }
+
+pub fn Output.new(plain: str, json: str) -> Output { Output { plain: plain.clone(), json: json.clone() } }
+
+pub fn Output.status(running: bool) -> Output needs { server.identity.Sys, std.os.Libc } {
+    if !running {
+        return Output.new("stopped", r#"{"running":false,"pid":null,"snapshot_version":null,"version":null,"build":null}"#)
+    }
+    let version = quote(server.identity.VERSION)
+    let build = if server.identity.build() is .Some(build) { quote(build) } else { "null" }
+    Output.new(
+        "running",
+        "{\"running\":true,\"pid\":${std.os.current_pid()},\"snapshot_version\":${engine.snapshot.SNAPSHOT_VERSION},\"version\":$version,\"build\":$build}",
+    )
+}
+
+pub fn Output.done() -> Output { Output.new("ok", "{}") }
+
+pub struct Reply { failed: bool, exit: u8, text: str }
+
+pub fn Reply.render(result: Result<Output, Failure>, json: bool) -> Reply {
+    let reply = match result {
+        .Ok(output) => Reply {
+            failed: false,
+            exit: output.exit,
+            text: if json { "{\"schema_version\":1,\"ok\":true,\"result\":${output.json}}" } else { output.plain.clone() },
+        },
+        .Err(e) => Reply {
+            failed: true,
+            exit: match e.code {
+                "invalid_argument" => 2,
+                "server_unavailable" => 3,
+                "not_found" => 4,
+                "timeout" => 5,
+                "exited" => 6,
+                _ => 1,
+            },
+            text: if json {
+                "{\"schema_version\":1,\"ok\":false,\"error\":{\"code\":\"${e.code}\",\"message\":${quote(e.message)}}}"
+            } else { "termy: ${e.message}" },
+        },
+    }
+    if reply.text.len() > server.wire.REPLY_LIMIT {
+        return Reply.render(.Err(Failure.new("too_large", "output exceeds 32 MiB; request less history")), json)
+    }
+    reply
+}
+
+test "text is quoted for json and for people" {
+    assert quote("a\"b\\c\n\t\r\u{1}\u{7f}\u{9b}\u{e9}") == "\"a\\\"b\\\\c\\n\\t\\r\\u0001\\u007f\\u009b\u{e9}\""
+    assert debug("it's \"x\"\0\u{301}") == "\"it's \\\"x\\\"\\0\\u{301}\""
+    assert escape_debug("\u{301}'e\u{301}\u{200b}") == "\\u{301}\\'e\u{301}\\u{200b}"
+}
+
+test "replies carry the exit status of their code" {
+    let ok = Reply.render(.Ok(Output.new("ok", "{}")), true)
+    assert ok.text == r#"{"schema_version":1,"ok":true,"result":{}}"# && ok.exit == 0 && !ok.failed
+    let e = Failure.missing("no such pane: p42")
+    let failed = Reply.render(.Err(e.clone()), true)
+    assert failed.text == r#"{"schema_version":1,"ok":false,"error":{"code":"not_found","message":"no such pane: p42"}}"#
+    assert failed.exit == 4 && failed.failed && Reply.render(.Err(e), false).text == "termy: no such pane: p42"
+}

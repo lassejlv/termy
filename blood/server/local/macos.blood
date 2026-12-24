@@ -1,0 +1,43 @@
+/// The host's launch on macOS. TCC, which runs the privacy prompts and keeps their grants, charges
+/// a process's requests to its responsible process. A child inherits that from its parent unless
+/// its spawn disclaims it. Every pane is forked from the host, so the host must be responsible for
+/// itself. Otherwise programs in Termy get the permissions of whatever started the host (another
+/// terminal running `termy ctl`) or of an app process that has since quit or restarted to update.
+/// When disclaimed, the host is Termy.app's own executable, so TCC names Termy, shows its usage
+/// strings and applies its grants, Full Disk Access included, to every pane. Outside a bundle (a
+/// development build) the host keeps its parent's responsibility, as before.
+///
+/// The `posix_spawn` itself is in spawn.c, which Linux shares.
+namespace server.local.macos
+
+/// Starts `termy ARGS` in a new session with stdin and stderr on /dev/null. Its stdout and pid.
+pub fn start(args: [str]) -> (std.os.Fd, i32) needs { std.os.Libc, server.local.unix.Sys } fails { server.wire.Error } {
+    // Already resolved, so the CLI linked at ~/.local/bin/termy starts the host from inside the
+    // bundle.
+    let exe = std.os.self_path() catch { std.os.Errno { code } => fail .Os { code } }
+    server.local.unix.spawn(exe, args, bundled(exe))?
+}
+
+/// Whether `exe` is a bundle's executable: `X.app/Contents/MacOS/exe` beside its Info.plist.
+pub fn bundled(exe: str) -> bool needs { std.os.Libc } {
+    let dir = std.path.parent(exe) ?? ""
+    if (std.path.file_name(dir) ?? "") != "MacOS" { return false }
+    let contents = std.path.parent(dir) ?? ""
+    if (std.path.file_name(contents) ?? "") != "Contents" { return false }
+    (try server.local.private.metadata(std.path.join(contents, "Info.plist"))) is .Ok(m) && m.is_file()
+}
+
+test "only a bundle executable is bundled" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = std.r#test.TempDir.with_prefix("termy-bundled-")?
+        defer root.close_quiet()
+        let macos = std.path.join(root.path(), "Termy.app/Contents/MacOS")
+        std.sys.Fs.make_dir_all(macos)?
+        let exe = std.path.join(macos, "termy")
+        assert !bundled(exe)
+        std.sys.write_text(std.path.join(root.path(), "Termy.app/Contents/Info.plist"), "")?
+        assert bundled(exe)
+        assert !bundled(std.path.join(root.path(), "Termy.app/Contents/termy"))
+        assert !bundled("/usr/local/bin/termy")
+    }
+}
