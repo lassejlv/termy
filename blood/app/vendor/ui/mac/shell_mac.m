@@ -27,6 +27,7 @@
 #import <QuartzCore/CADisplayLink.h>
 #import <QuartzCore/CATransaction.h>
 #import <objc/message.h>
+#import <objc/runtime.h>
 #include <crt_externs.h>
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
@@ -77,6 +78,7 @@ static OSType mac_next_hotkey_signature(void) {
 
 @class UiAppDelegate;
 @class UiWinDelegate;
+@class UiFrameWatch;
 
 // One registered hotkey; a headless host keeps the id with no Carbon ref.
 typedef struct HotkeySlot {
@@ -206,6 +208,18 @@ typedef struct MacShell {
     uint32_t           option_as_alt;
     // Termy: a Control click is a right click until its release, as in Rune.
     bool               control_click;
+    // Termy: the left press still held, which moving the window needs, and whether the app has had
+    // its release already.
+    NSEvent           *press_event;
+    bool               drag_released;
+    // Termy: what the app has not been told yet, oldest first (termy_notes.inc).
+    NSMutableArray<NSData *> *notes;
+    // Termy: tells of every move and change of state (termy_window.inc).
+    UiFrameWatch      *frame_watch;
+    // Termy: how the window opened (blood_ui_next_window).
+    bool               open_inactive;
+    bool               open_maximized;
+    bool               open_full_screen;
 
     // Headless telemetry: frames by kind, and Metal submit samples (microseconds).
     uint32_t           paint_n;
@@ -230,6 +244,9 @@ static bool            g_close_menu_desired = false;
 static bool            g_close_menu_syncing = false;
 static void sync_close_menu_item(bool tabbed);
 static void sync_close_menu_for_key_window(NSWindow *ignoring);
+static void mac_note_app(uint32_t kind, int32_t a, int32_t b, NSArray<NSString *> *strings);
+static void mac_watch_appearance(void);
+static void mac_detach(MacShell *s);
 static bool            g_app_inited = false;
 static int32_t         g_launch_prev_pid = 0;
 static UiShellWake     g_wake_pending = UI_SHELL_WAKE_INIT;
@@ -1445,6 +1462,14 @@ static void push_drag_event(MacShell *s, NSEvent *e);
 - (BOOL)wantsUpdateLayer { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)e { (void)e; return YES; }
+// Termy: a tabbed window's band is the app's, which moves the window with blood_ui_start_drag.
+- (BOOL)mouseDownCanMoveWindow {
+    {
+        BORROW_SHELL(s, self.shellHandle);
+        if (s && s->tabbed) return NO;
+    }
+    return [super mouseDownCanMoveWindow];
+}
 #ifdef UI_METAL_TEST
 - (void)interpretKeyEvents:(NSArray<NSEvent *> *)eventArray {
     if (tl_test_ime_skip_interpret) {
@@ -1994,7 +2019,24 @@ static bool visit_pick_reopen_shell(void *ptr, void *ctx_ptr) {
         }
         if (woke) post_wakeup_event();
     }
+    // Termy: ui.app drops EV_REOPEN; the app takes the note.
+    mac_note_app(UI_NOTE_REOPEN, flag ? 1 : 0, 0, nil);
     return YES;
+}
+// Termy: links and files the system opens with the app, at launch too.
+- (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)urls {
+    (void)application;
+    NSMutableArray<NSString *> *links = [NSMutableArray array];
+    NSMutableArray<NSString *> *files = [NSMutableArray array];
+    for (NSURL *url in urls) {
+        if (url.isFileURL) {
+            if (url.path) [files addObject:url.path];
+        } else if (url.absoluteString) {
+            [links addObject:url.absoluteString];
+        }
+    }
+    if (links.count > 0u) mac_note_app(UI_NOTE_OPEN_URLS, 0, 0, links);
+    if (files.count > 0u) mac_note_app(UI_NOTE_OPEN_FILES, 0, 0, files);
 }
 @end
 
@@ -2153,6 +2195,7 @@ static void detach_appkit(MacShell *s) {
     if (s->a11y) ui_mac_a11y_detach(s->a11y);
     pthread_mutex_unlock(&s->a11y_mu);
     if (s->delegate) s->delegate.shellHandle = 0uLL;
+    mac_detach(s);
     if ([s->metal_view isKindOfClass:[UiMetalView class]]) ((UiMetalView *)s->metal_view).shellHandle = 0uLL;
     if ([s->overlay_metal_view isKindOfClass:[UiOverlayMetalView class]]) ((UiOverlayMetalView *)s->overlay_metal_view).shellHandle = 0uLL;
     if (s->window) {
@@ -2299,6 +2342,9 @@ static bool menu_bar_perform_key(NSEvent *e, bool skip_close_key) {
 
 static void ensure_app_initialized(NSString *title) {
     if (g_app_inited) return;
+    // Termy: AppKit cannot restore these windows, and while it looks for saved ones it holds the
+    // first window back, so it is told not to. The person's own setting still wins.
+    [[NSUserDefaults standardUserDefaults] registerDefaults:@{ @"ApplePersistenceIgnoreState" : @YES }];
     [NSApplication sharedApplication];
     NSWindow.allowsAutomaticWindowTabbing = NO;
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
@@ -2313,6 +2359,7 @@ static void ensure_app_initialized(NSString *title) {
         g_launch_prev_pid = (int32_t)front.processIdentifier;
     }
     g_app_inited = true;
+    mac_watch_appearance();
 }
 
 static NSWindowLevel ns_window_level(uint64_t level) {
@@ -2339,6 +2386,9 @@ static void print_percentiles(const char *label, uint64_t *arr, uint32_t n) {
     uint64_t mx  = arr[n - 1];
     printf("%s: n=%u min=%llu us p50=%llu us p99=%llu us max=%llu us\n", label, n, mn, p50, p99, mx);
 }
+
+#include "termy_notes.inc"
+#include "termy_window.inc"
 
 uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
     MacShell *s = calloc(1, sizeof(MacShell));
@@ -2443,6 +2493,9 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         del.shellHandle = handle;
         s->delegate = del;
 
+        // Termy: blood_ui_next_window's size stands in for the one asked for.
+        uint32_t asked_w = s->w_pt, asked_h = s->h_pt;
+        if (!s->is_panel) next_window_size(&s->w_pt, &s->h_pt);
         NSRect rect = NSMakeRect(0, 0, (CGFloat)s->w_pt, (CGFloat)s->h_pt);
         NSWindow *win;
         if (s->is_panel) {
@@ -2476,7 +2529,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
             win.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
             win.titlebarAppearsTransparent = YES;
             win.titleVisibility = NSWindowTitleHidden;
-            if (unified_toolbar) {
+            if (unified_toolbar && !s->tabbed) { // Termy: a tabbed window has its tabs up there
                 NSToolbar *toolbar = [[NSToolbar alloc] initWithIdentifier:@"blood.unified"];
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -2508,7 +2561,17 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         win.appearance = [NSAppearance appearanceNamed:start_light ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua];
         win.ignoresMouseEvents = s->ignores_mouse ? YES : NO;
         win.delegate = del;
-        [win center];
+        if (s->is_panel) {
+            [win center];
+        } else {
+            next_window_place(win);
+            if (g_next_window.set) {
+                s->open_inactive = g_next_window.inactive;
+                s->open_maximized = g_next_window.maximized;
+                s->open_full_screen = g_next_window.full_screen;
+                g_next_window = (MacNextWindow){ 0 };
+            }
+        }
 
         NSView *root = [[NSView alloc] initWithFrame:rect];
         root.wantsLayer = YES;
@@ -2572,6 +2635,19 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         ui_metal_set_icon_ready_cb(s->metal, on_icon_ready, s);
         ui_metal_set_shader_ready_cb(s->metal, on_shader_ready, s);
 
+        // Termy: the chrome of crate::app::hooks: lights in the band, and the app told of moves.
+        if (s->tabbed) {
+            hold_lights(win);
+            s->frame_watch = [[UiFrameWatch alloc] initWithWindow:win shell:handle];
+            [mv registerForDraggedTypes:mac_dragged_types()];
+        }
+        if (s->w_pt != asked_w || s->h_pt != asked_h) {
+            s->ev_w_16 = (int32_t)(s->w_pt * 16u);
+            s->ev_h_16 = (int32_t)(s->h_pt * 16u);
+            inbox_push(s, (HostEvent){ .kind = UI_INBOX_EV_RESIZE, .a = s->ev_w_16, .b = s->ev_h_16, .t_ns = shell_now_ns(s) });
+        }
+        mac_take_early_notes(s);
+
         if (@available(macOS 14.0, *)) {
             if ([win respondsToSelector:@selector(displayLinkWithTarget:selector:)]) {
                 CADisplayLink *dl = [win displayLinkWithTarget:del selector:@selector(onDisplayLink:)];
@@ -2616,10 +2692,15 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
         } else if (s->is_panel && !s->activating) {
             [s->window orderFrontRegardless];
             [s->window makeKeyWindow];
+        } else if (s->open_inactive) {
+            // Termy: the first time only (ui.OpenOptions.inactive).
+            s->open_inactive = false;
+            [s->window orderFront:nil];
         } else {
             [s->window makeKeyAndOrderFront:nil];
             [NSApp activateIgnoringOtherApps:YES];
         }
+        if (visible) mac_first_show(s);
         if (visible && !s->no_key && s->metal_view) [s->window makeFirstResponder:s->metal_view];
     }
     return 1;
@@ -2777,6 +2858,13 @@ static void push_button_event(MacShell *s, NSEvent *e, uint32_t kind) {
     if (number < 0 || number > 4) return;
     uint32_t button = (uint32_t)number;
     if (number == 0) {
+        s->press_event = kind == UI_INBOX_EV_DOWN ? e : nil;
+        if (kind == UI_INBOX_EV_UP && s->drag_released) {
+            s->drag_released = false;
+            s->control_click = false;
+            return;
+        }
+        s->drag_released = false;
         if (kind == UI_INBOX_EV_DOWN) s->control_click = (e.modifierFlags & NSEventModifierFlagControl) != 0u;
         if (s->control_click) button = 1u;
         if (kind == UI_INBOX_EV_UP) s->control_click = false;
@@ -3513,7 +3601,7 @@ void blood_ui_wait(uint64_t wait_ms) {
                     tl_live_poll.in_appkit_send = false;
                 }
                 if (tl_live_poll.in_callback || any_live_windowed_shell() || any_live_inbox_pending() || any_scripted_headless() ||
-                    any_headless_inbox_pending()) {
+                    any_headless_inbox_pending() || g_early_notes.count > 0u) {
                     break;
                 }
             }
