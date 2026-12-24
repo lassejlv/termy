@@ -1,0 +1,86 @@
+/// Measurements, passed over by default: run them in release.
+namespace app.tests.timings
+
+/// The text of rows `first..end` of a 200x50 screen.
+priv fn screen(dense: bool, seed: u64, first: u64, end: u64) -> str {
+    let out = ""
+    for y in first..end {
+        out.push("\x1b[${y + 1};1H")
+        for x: u64 in 0..200 {
+            let c = (33 + (x * 31 + y * 17 + seed * 7) % 94).to_u32()
+            if dense {
+                let n = (x * 7 + y * 13 + seed) % 256
+                out.push("\x1b[38;5;$n")
+                if (x + seed) % 7 == 0 { out.push(";1") }
+                if (x / 13 + y + seed) % 5 == 0 { out.push(";48;5;${(n + 100) % 256}") }
+                out.push("m")
+                out.push_scalar(c)
+            } else if x % 6 == 0 {
+                out.push(if (x / 6 + seed) % 5 == 0 { "\x1b[0;1;3" } else { "\x1b[0;3" })
+                out.push("${(x / 6 + y + seed) % 8}m ")
+            } else { out.push_scalar(c) }
+        }
+        out.push("\x1b[0m")
+    }
+    out
+}
+
+priv fn feed_only(mut rt: app.tests.Runtime, bytes: str) needs { app.tx.Sys } {
+    let _ = rt.with_terminal { mut t => t.feed(std.bytes.of_str(bytes)) }
+}
+
+/// Nanoseconds of the frame that shows `bytes`.
+priv fn time(mut rt: app.tests.Runtime, bytes: str) -> u64 needs { app.tx.Sys } {
+    feed_only(mut rt, bytes)
+    let from = engine.time.Instant.now()
+    rt.frame(app.tests.FRAME)
+    engine.time.Instant.now().since(from)
+}
+
+priv fn median(mut v: Vec<u64>) -> str {
+    v.sort()
+    let s = ""
+    s.push_f64_ties_even(v[v.len() / 2].to_f64() / 1.0e6, 3)
+    s
+}
+
+/// Frame cost on a 200x50 screen, with `TERMY_TIMINGS` set:
+/// `TERMY_TIMINGS=1 blood test app.tests.timings --release --show-output`. Each sample is one
+/// `Runtime.frame`: the poll that reads the terminal into rows, the view, layout and the encoded
+/// frame (no fonts, GPU upload or present). Two screens: worst-case SGR (every cell its own colour,
+/// every 7th bold, background runs) and syntax-highlighting-like output (a colour per word, some
+/// bold). `TERMY_PROFILE_FULL=dense` (or `word`) only draws 400 new screens, for a profiler.
+test "frame timings" {
+    provide { app.tx.Sys } {
+        if std.sys.Env.var("TERMY_TIMINGS") is .None { return }
+        let rt = app.tests.runtime("")
+        let (w, h) = rt.state.term.metrics.window_size(200, 50)
+        rt.update({ mut s, mut tx => app.app.on(mut s, .Window { info: ui.WindowInfo { w, h, scale: 2.0, focused: true } }, mut tx) })
+        rt.frame(app.tests.FRAME)
+        rt.frame(app.tests.FRAME)
+        assert rt.state.term.pane().size == (200, 50)
+        if std.sys.Env.var("TERMY_PROFILE_FULL") is .Some(which) {
+            for seed: u64 in 0..400 { let _ = time(mut rt, screen(which.starts_with("d"), seed, 0, 50)) }
+            return
+        }
+        for dense in [true, false] {
+            for seed: u64 in 0..5 { let _ = time(mut rt, screen(dense, seed, 0, 50)) }
+            let full = [time(mut rt, screen(dense, seed, 0, 50)) for seed in 10u64..40]
+            let row = [time(mut rt, screen(dense, seed, 24, 25)) for seed in 40u64..100]
+            let scroll = [time(mut rt, "\x1b[50;1H\r\n${screen(dense, seed, 49, 50)}") for seed in 100u64..160]
+            let idle = [time(mut rt, "") for _ in 0u64..60]
+            let (a, b) = (screen(dense, 1000, 0, 50), screen(dense, 2000, 0, 50))
+            let _ = time(mut rt, a)
+            let flip = [time(mut rt, if i % 2 == 0 { b } else { a }) for i in 0u64..30]
+            let rows: Vec<u64> = []
+            for seed: u64 in 160..190 {
+                feed_only(mut rt, screen(dense, seed, 0, 50))
+                let from = engine.time.Instant.now()
+                let _ = rt.state.term.refresh(.Keep, false)
+                rows.push(engine.time.Instant.now().since(from))
+                rt.frame(app.tests.FRAME)
+            }
+            std.sys.Stdio.eprintln("200x50 ${if dense { "dense SGR" } else { "word-coloured" }} frame p50: full screen ${median(mut full)} ms (rows read and built ${median(mut rows)} ms), back to the screen before ${median(mut flip)} ms, one row changed ${median(mut row)} ms, one-line scroll ${median(mut scroll)} ms, nothing changed ${median(mut idle)} ms")
+        }
+    }
+}

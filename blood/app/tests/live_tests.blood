@@ -1,0 +1,316 @@
+/// Keybindings, the font size, and config changes applied to a running window.
+namespace app.tests.live
+
+priv const CTRL_SHIFT: app.keys.Mods = app.keys.Mods { shift: true, ..app.tests.OPEN }
+
+priv fn background(mut rt: app.tests.Runtime) -> engine.terminal.Rgb needs { app.tx.Sys } {
+    rt.with_terminal({ mut t => t.palette().background }) ?? engine.terminal.Rgb {}
+}
+
+priv fn grid(mut rt: app.tests.Runtime) -> (u16, u16) needs { app.tx.Sys } { rt.with_terminal({ mut t => (t.cols(), t.rows()) }) ?? (0, 0) }
+
+priv fn offset(mut rt: app.tests.Runtime) -> u64 needs { app.tx.Sys } { rt.with_terminal({ mut t => t.display_offset() }) ?? 99_999 }
+
+priv fn history(mut rt: app.tests.Runtime) -> u64 needs { app.tx.Sys } { rt.with_terminal({ mut t => t.history_len() }) ?? 99_999 }
+
+/// Applies the config `src` spells, as a reload does.
+priv fn configure(mut rt: app.tests.Runtime, src: str) needs { app.tx.Sys } fails { engine.config.ConfigError } {
+    let (config, _) = engine.config.Config.from_toml_str(src)?
+    rt.state.term.apply_config(move config, 2.0)
+    rt.frame(app.tests.FRAME)
+}
+
+/// The system turns dark or light.
+priv fn appearance(mut rt: app.tests.Runtime, dark: bool) needs { app.tx.Sys } {
+    rt.update({ mut s, mut tx => app.app.on(mut s, .Note { note: .Appearance { dark } }, mut tx) })
+    rt.frame(app.tests.FRAME)
+}
+
+priv fn reload(mut rt: app.tests.Runtime, path: str) needs { app.tx.Sys } {
+    rt.state.term.reload_from(path, rt.state.tx)
+    rt.frame(app.tests.FRAME)
+}
+
+/// Sets the window's size or focus, as the host reports them.
+priv fn window(mut rt: app.tests.Runtime, w: f32, h: f32, focused: bool) needs { app.tx.Sys } {
+    rt.update({ mut s, mut tx => app.app.on(mut s, .Window { info: ui.WindowInfo { w, h, scale: 2.0, focused } }, mut tx) })
+    rt.frame(app.tests.FRAME)
+    rt.frame(app.tests.FRAME)
+}
+
+test "font size chords change the grid and keep the window" {
+    provide { app.tx.Sys } {
+        let rt = app.tests.runtime("$ ")
+        let (cols, rows) = rt.state.term.pane().size
+        let area = rt.state.term.area
+        rt.press(.Command('='), app.tests.OPEN)
+        assert rt.state.term.font_size() == 15.0
+        let (wider, taller) = rt.state.term.pane().size
+        assert wider < cols && taller <= rows
+        assert grid(mut rt) == (wider, taller)
+        // Ctrl+Shift+= types `+`, which `ctrl+plus` binds.
+        rt.press(.Command('+'), CTRL_SHIFT)
+        assert rt.state.term.font_size() == 16.0
+        for _ in 0..3 { rt.press(.Command('-'), app.tests.OPEN) }
+        assert rt.state.term.font_size() == 13.0
+        assert rt.state.term.pane().size.0 > cols
+        rt.press(.Command('0'), app.tests.OPEN)
+        assert rt.state.term.font_size() == 14.0
+        assert rt.state.term.pane().size == (cols, rows)
+        // The window keeps its size, and bound chords don't reach the shell.
+        assert rt.state.term.area == area
+        assert rt.sent().is_empty()
+    }
+}
+
+test "an unbound chord reaches the shell and a rebound one runs its action" {
+    provide { app.tx.Sys } {
+        let rt = app.tests.runtime("$ ")
+        configure(mut rt, "[keybindings]\n\"ctrl+=\" = \"none\"\n\"alt+c\" = \"clear_scrollback\"\n")?
+        rt.press(.Command('='), app.tests.CTRL)
+        assert rt.state.term.font_size() == 14.0
+        // The chord is the application's again.
+        assert !rt.sent().is_empty()
+        rt.feed("line\r\n".repeat(40))
+        assert history(mut rt) > 0
+        rt.press(.Text("c"), app.keys.Mods { alt: true })
+        assert history(mut rt) == 0
+        assert rt.sent().is_empty()
+    }
+}
+
+test "history chords scroll the main screen and pass through on the alternate one" {
+    provide { app.tx.Sys } {
+        let rt = app.tests.runtime("line\r\n".repeat(100))
+        rt.press(.Home, app.tests.SHORTCUT)
+        assert offset(mut rt) == history(mut rt) && offset(mut rt) > 0
+        rt.press(.End, app.tests.SHORTCUT)
+        assert offset(mut rt) == 0
+        assert rt.sent().is_empty()
+        rt.feed("\x1b[?1049h")
+        rt.press(.Home, app.tests.SHORTCUT)
+        assert offset(mut rt) == 0
+        // The full-screen application gets the key.
+        assert !rt.sent().is_empty()
+    }
+}
+
+test "a new config applies its theme, font, cursor and padding live" {
+    provide { app.tx.Sys } {
+        let rt = app.tests.runtime("$ ")
+        let .Some(nord) = engine.config.Theme.named("nord") else { assert false; return }
+        let (cols, _) = rt.state.term.pane().size
+        let src = "[theme]\nname = \"nord\"\n[font]\nsize = 20\n[cursor]\nstyle = \"bar\"\n[window]\npadding = { x = 30, y = 30 }\n"
+        assert engine.config.Config.from_toml_str(src)?.1.is_empty()
+        configure(mut rt, src)?
+        assert background(mut rt) == nord.background
+        assert rt.state.term.pane().screen.window_bg == nord.background
+        assert rt.state.term.font_size() == 20.0
+        assert rt.state.term.pane().size.0 < cols
+        assert rt.state.term.metrics.pad == (30.0, 30.0)
+        assert rt.with_terminal({ mut t => t.cursor().shape }) == .Some(engine.terminal.CursorShape.Bar)
+    }
+}
+
+test "a broken config file keeps the config and raises an alert" {
+    provide { app.tx.Sys } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = "${dir.path()}/config.toml"
+        let rt = app.tests.runtime("$ ")
+        std.sys.Fs.write(path, std.bytes.of_str("[theme]\nname = \"gruvbox-dark\"\n"))?
+        reload(mut rt, path)
+        let .Some(gruvbox) = engine.config.Theme.named("gruvbox-dark") else { assert false; return }
+        assert background(mut rt) == gruvbox.background
+        assert rt.state.term.notice is .None
+        std.sys.Fs.write(path, std.bytes.of_str("[theme\nname = \"nord\"\n"))?
+        reload(mut rt, path)
+        // The old config stays, a native alert says why, and nothing is drawn in the window for it.
+        assert background(mut rt) == gruvbox.background
+        let .Some(asked) = rt.state.term.extras.asking else { assert false; return }
+        assert asked.detail.contains("config.toml:")
+        assert rt.state.term.notice is .None
+        rt.answer(.Some(1))
+        // A key the config doesn't know is a warning: a notice that takes no input and times out.
+        std.sys.Fs.write(path, std.bytes.of_str("[theme]\nname = \"gruvbox-dark\"\nfrobnicate = 1\n"))?
+        reload(mut rt, path)
+        assert rt.find("notice-layer/notice") is .Some(_)
+        rt.drag((0, 0), (1, 0))
+        assert rt.state.term.selection() is .Some(_)
+        rt.frame(app.reload.NOTICE + 0.1)
+        rt.frame(app.tests.FRAME)
+        assert rt.state.term.notice is .None
+    }
+}
+
+test "a light and dark theme follow the system appearance" {
+    provide { app.tx.Sys } {
+        let rt = app.tests.runtime("$ ")
+        configure(mut rt, "[theme]\nname = { light = \"solarized-light\", dark = \"one-dark\" }\n")?
+        let .Some(light) = engine.config.Theme.named("solarized-light") else { assert false; return }
+        let .Some(dark) = engine.config.Theme.named("one-dark") else { assert false; return }
+        appearance(mut rt, false)
+        assert background(mut rt) == light.background
+        appearance(mut rt, true)
+        assert background(mut rt) == dark.background
+    }
+}
+
+/// What the drawn rows show, without spaces.
+priv fn glyphs(rt: app.tests.Runtime) -> u64 {
+    let p = rt.state.term.pane()
+    let n: u64 = 0
+    for y in 0..p.screen.len() { for c in p.screen.row(y).text.chars() { if c != ' ' { n += 1 } } }
+    n
+}
+
+test "blinking text hides and shows while the window is focused" {
+    provide { app.tx.Sys } {
+        let rt = app.tests.runtime("\x1b[5mblink\x1b[0m steady")
+        let shown = glyphs(rt)
+        assert shown == 11
+        let seen_off = false
+        for _ in 0..120 {
+            rt.frame(app.tests.FRAME)
+            if rt.state.term.text_blink_off { seen_off = true; break }
+        }
+        // The blinking word's glyphs are hidden.
+        assert seen_off && glyphs(rt) == 6
+        let (w, h) = rt.state.term.size
+        window(mut rt, w, h, false)
+        // An unfocused window shows blinking text as first drawn.
+        assert !rt.state.term.text_blink_off && glyphs(rt) == shown
+    }
+}
+
+/// Three commands the way a shell with OSC 133 integration prints them.
+priv fn marked_commands() -> str {
+    let out = ""
+    for cmd: u32 in 1..4 {
+        out.push("\x1b]133;A\x07$ \x1b]133;B\x07cmd$cmd\r\n\x1b]133;C\x07")
+        for line: u32 in 0..30 { out.push("out$cmd $line\r\n") }
+        out.push("\x1b]133;D;0\x07")
+    }
+    out.push("\x1b]133;A\x07$ \x1b]133;B\x07")
+    out
+}
+
+priv fn top_row(mut rt: app.tests.Runtime) -> str needs { app.tx.Sys } {
+    let text = rt.with_terminal { mut t =>
+        let s = ""
+        for cell in t.viewport_row(0).cells() { if cell.char() is .Some(c) { s.push_scalar(c) } }
+        s
+    }
+    std.text.trim_end(text ?? "").clone()
+}
+
+test "prompt chords jump between marked prompts" {
+    provide { app.tx.Sys } {
+        let rt = app.tests.runtime(marked_commands())
+        let up: app.keys.Key = if std.os.macos() { .Up } else { .Command('z') }
+        let down: app.keys.Key = if std.os.macos() { .Down } else { .Command('x') }
+        rt.press(up.clone(), app.tests.SHORTCUT)
+        assert top_row(mut rt) == "$ cmd3"
+        rt.press(up.clone(), app.tests.SHORTCUT)
+        assert top_row(mut rt) == "$ cmd2"
+        rt.press(down.clone(), app.tests.SHORTCUT)
+        assert top_row(mut rt) == "$ cmd3"
+        rt.press(down.clone(), app.tests.SHORTCUT)
+        // Past the last, the bottom.
+        assert offset(mut rt) == 0
+        assert rt.sent().is_empty()
+    }
+}
+
+test "the last command's output is selected" {
+    provide { app.tx.Sys } {
+        let rt = app.tests.runtime(marked_commands())
+        rt.press(.Command(if std.os.macos() { 'a' } else { 'g' }), CTRL_SHIFT)
+        let text = rt.state.term.selected_text()
+        let lines = std.text.split(std.text.trim_end(text), "\n")
+        assert lines.len() == 30 && lines[0] == "out3 0" && lines[29] == "out3 29"
+    }
+}
+
+test "notifications mark their tab and never show in the window" {
+    provide { app.tx.Sys } {
+        let rt = app.tests.runtime("$ ")
+        rt.state.term.focused = true
+        rt.feed("\x1b]777;notify;Build;finished in 3s\x07")
+        // The tab being looked at isn't marked.
+        assert rt.state.term.notice is .None && !rt.state.term.tab().attention
+        rt.state.term.focused = false
+        rt.feed("\x1b]9;Claude is waiting for your input\x07")
+        assert rt.state.term.notice is .None && rt.find("notice-layer/notice") is .None
+        // In the background it is, until the window is focused.
+        assert rt.state.term.tab().attention
+        rt.update({ mut s, mut tx => app.app.on_focus(mut s, true, mut tx) })
+        assert !rt.state.term.tab().attention
+    }
+}
+
+test "XTWINOPS reports the cell size in pixels" {
+    provide { app.tx.Sys } {
+        let rt = app.tests.runtime("$ ")
+        let m = rt.state.term.metrics
+        let reply = rt.with_terminal { mut t =>
+            t.feed(b"\x1b[16t")
+            t.take_output() ?? []
+        }
+        let (w, h) = ((m.cell_w * 2.0).round().to_u32(), (m.cell_h * 2.0).round().to_u32())
+        assert std.text.from_utf8_lossy(reply ?? []) == "\x1b[6;$h;${w}t"
+    }
+}
+
+test "double-width and double-height rows draw scaled over a blank grid row" {
+    provide { app.tx.Sys } {
+        let rt = app.tests.runtime("\x1b#6wide\r\n\x1b#3TALL\r\n\x1b#4TALL\r\nplain")
+        for key in ["double-0", "double-1", "double-2"] { assert rt.in_pane(key) is .Some(_) }
+        assert rt.in_pane("double-3") is .None
+        assert rt.state.term.pane().screen.doubles.len() == 3
+        // Cells of a double row are two columns wide: dragging over screen columns 0-7 selects
+        // the four cells under them.
+        rt.drag((0, 0), (7, 0))
+        assert rt.state.term.selected_text() == "wide"
+        rt.feed("\x1b[H\x1b#5")
+        // Back to a single row.
+        assert rt.in_pane("double-0") is .None
+    }
+}
+
+test "a program's resize moves the window when it fits and is undone when not" {
+    provide { app.tx.Sys } {
+        let rt = app.tests.runtime("$ ")
+        let before = rt.state.term.pane().size
+        // Headless, no display is known: the request is undone.
+        rt.feed("\x1b[?40h\x1b[8;12;50t")
+        rt.frame(app.tests.FRAME)
+        assert rt.state.term.pane().size == before && grid(mut rt) == before
+        // A display it fits on: the window follows, and the grid with it.
+        rt.state.tx.displays = [(3840.0, 2160.0, 2.0)]
+        let _ = rt.with_terminal { mut t => t.resize(50, 12) }
+        rt.state.term.program_resize(50, 12, mut rt.state.tx)
+        let (w, h) = rt.state.term.metrics.window_size(50, 12)
+        assert rt.state.tx.resize == .Some((w, h + rt.state.term.area_top))
+        rt.frame(app.tests.FRAME)
+        // Kept while the window is asked to resize.
+        assert grid(mut rt) == (50, 12)
+        // The host resizes the window as asked.
+        window(mut rt, w, h + rt.state.term.area_top, true)
+        assert rt.state.term.pane().size == (50, 12)
+        // Too big for it: undone.
+        let _ = rt.with_terminal { mut t => t.resize(1000, 1000) }
+        rt.update({ mut s, mut tx => s.program_resize(1000, 1000, mut tx) })
+        rt.frame(app.tests.FRAME)
+        assert grid(mut rt) == (50, 12)
+    }
+}
+
+test "programs hear when the theme turns light" {
+    provide { app.tx.Sys } {
+        let rt = app.tests.runtime("\x1b[?2031h")
+        configure(mut rt, "[theme]\nname = \"catppuccin-latte\"\n")?
+        let sent = std.text.from_utf8_lossy(rt.sent())
+        assert sent.ends_with("\x1b[?997;2n")
+    }
+}

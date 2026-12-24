@@ -1,0 +1,30 @@
+/// Right-to-left rows in the window: clicks, selection and the cursor follow the cells as
+/// displayed.
+namespace app.tests.bidi
+
+test "a double click selects the word drawn under the pointer" {
+    provide { app.tx.Sys } {
+        // "ab שלום עולם": logical columns 3-6 hold שלום, 8-11 עולם; displayed, עולם takes
+        // columns 3-6 and שלום 8-11.
+        let rt = app.tests.runtime("ab \u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e2}\u{5d5}\u{5dc}\u{5dd}")
+        rt.click((4, 0), 2)
+        assert rt.state.term.selected_text() == "\u{5e2}\u{5d5}\u{5dc}\u{5dd}"
+        rt.click((10, 0), 2)
+        assert rt.state.term.selected_text() == "\u{5e9}\u{5dc}\u{5d5}\u{5dd}"
+        rt.click((1, 0), 2)
+        assert rt.state.term.selected_text() == "ab"
+    }
+}
+
+test "the cursor sits on its cell as displayed" {
+    provide { app.tx.Sys } {
+        // A right-to-left paragraph: the cursor after "אב" (logical column 2) shows left of them,
+        // an I-beam on the right side of its cell when the cell reads right to left.
+        let rt = app.tests.runtime("\x1b[2 k\u{5d0}\u{5d1}\x1b[D")
+        let .Some(caret) = rt.state.term.pane().screen.caret else { assert false; return }
+        assert caret.col == rt.state.term.pane().size.0 - 2 && caret.rtl
+        let rt = app.tests.runtime("plain")
+        let .Some(caret) = rt.state.term.pane().screen.caret else { assert false; return }
+        assert (caret.col, caret.rtl) == (5, false)
+    }
+}
