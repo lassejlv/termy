@@ -1,0 +1,17 @@
+/// `ui_host_abi_gen.h` is what the C and Objective-C hosts are compiled against.
+namespace ui
+
+priv const HEADER: str = "app/vendor/ui/ui_host_abi_gen.h"
+
+/// After a change to `WindowHost`: `UI_HOST_ABI_WRITE=1 blood test app/vendor/ui -k header`.
+test "the checked-in host header matches WindowHost" {
+    provide { std.sys.Host } {
+        let want = host_abi_c_header()
+        if std.sys.Env.var("UI_HOST_ABI_WRITE") is .Some(_) {
+            let bytes: Vec<u8> = []
+            bytes.push_bytes(std.bytes.of_str(want).view_of())
+            std.sys.Fs.write(HEADER, bytes)?
+        }
+        assert std.sys.Fs.read_text(HEADER)? == want
+    }
+}

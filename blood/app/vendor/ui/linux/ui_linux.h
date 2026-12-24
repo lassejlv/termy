@@ -180,6 +180,9 @@ const uint8_t *ui_text_atlas(const UiText *t);
 #define UI_COLOR_ATLAS_DIM 1024u
 const uint8_t *ui_text_take_color(UiText *t, uint32_t *y0, uint32_t *y1);
 float          ui_text_measure(UiText *t, float scale, const uint8_t *text, uint64_t text_len, float size_pt, uint32_t weight, const uint8_t *family, uint64_t family_len);
+// Termy: a line's advance and the bounds of its ink, with the faces it is drawn from.
+float          ui_text_width(UiText *t, const uint8_t *text, uint64_t len, float size_pt, uint32_t face);
+bool           ui_text_ink(UiText *t, const uint8_t *text, uint64_t len, float size_pt, uint32_t face, float line_h, float out[4]);
 // out[0..4] = ascent, descent (positive), leading, cap height in points.
 bool           ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4]);
 

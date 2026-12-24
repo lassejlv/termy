@@ -21,7 +21,6 @@
 #endif
 
 #if UI_LINUX_HAS_WGPU && UI_LINUX_MEASURE_DIRECT_HB
-static void ui_measure_note_face(const UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight, bool registered);
 static void ui_measure_forget_text(const UiText *t);
 #endif
 
@@ -583,11 +582,7 @@ void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale)
 
 bool ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight) {
     if (!g) return false;
-    bool ok = ui_text_register_face(g->text, face, spec, spec_len, weight);
-#if UI_LINUX_MEASURE_DIRECT_HB
-    ui_measure_note_face(g->text, face, spec, spec_len, weight, ok);
-#endif
-    return ok;
+    return ui_text_register_face(g->text, face, spec, spec_len, weight);
 }
 
 static void drop_image(Image *im) {
@@ -1657,7 +1652,6 @@ UI_LINUX_DEP_LIB("freetype");
 
 #define MEASURE_PATH_CAP  1024u
 #define MEASURE_FONT_CAP  64u
-#define MEASURE_REG_CAP   256u
 
 typedef struct {
     char     path[MEASURE_PATH_CAP];
@@ -1665,13 +1659,6 @@ typedef struct {
     int      face_ix;
     bool     set;
 } MeasureFaceFile;
-
-typedef struct {
-    const UiText   *owner;
-    uint8_t         face;
-    bool            used;
-    MeasureFaceFile file;
-} MeasureRegFace;
 
 typedef struct {
     char       path[MEASURE_PATH_CAP];
@@ -1691,7 +1678,6 @@ typedef struct {
     hb_buffer_t      *buf;
     MeasureFaceFile   sys_faces[UI_FACE_USER];
     MeasureFaceFile   fallback;
-    MeasureRegFace    reg_faces[MEASURE_REG_CAP];
     MeasureSizedFont  fonts[MEASURE_FONT_CAP];
     uint64_t          clock;
     MeasureWidthEntry widths[MEASURE_WIDTH_CAP];
@@ -1861,53 +1847,10 @@ static void ui_measure_clear_widths_for_locked(const UiText *t) {
     }
 }
 
-static void ui_measure_note_face(const UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight, bool registered) {
-    if (!t || face < UI_FACE_USER || face >= UI_FACE_SLOTS) return;
-    pthread_mutex_lock(&g_measure_mu);
-    ui_measure_clear_widths_for_locked(t);
-    uint32_t slot = MEASURE_REG_CAP;
-    uint32_t free_ix = MEASURE_REG_CAP;
-    for (uint32_t i = 0; i < MEASURE_REG_CAP; i++) {
-        if (g_measure.reg_faces[i].used && g_measure.reg_faces[i].owner == t && g_measure.reg_faces[i].face == (uint8_t)face) {
-            slot = i;
-            break;
-        }
-        if (!g_measure.reg_faces[i].used && free_ix == MEASURE_REG_CAP) free_ix = i;
-    }
-    if (!registered || !spec || spec_len == 0 || spec_len >= MEASURE_PATH_CAP || memchr(spec, 0, (size_t)spec_len) != NULL) {
-        if (slot < MEASURE_REG_CAP) memset(&g_measure.reg_faces[slot], 0, sizeof(g_measure.reg_faces[slot]));
-        pthread_mutex_unlock(&g_measure_mu);
-        return;
-    }
-    if (ui_measure_ensure_init_locked()) {
-        char name[MEASURE_PATH_CAP];
-        memcpy(name, spec, (size_t)spec_len);
-        name[spec_len] = '\0';
-        MeasureFaceFile ff;
-        if (ui_measure_resolve_spec(g_measure.ft, name, (size_t)spec_len, weight, false, &ff)) {
-            uint32_t dst_ix = slot < MEASURE_REG_CAP ? slot : free_ix;
-            if (dst_ix < MEASURE_REG_CAP) {
-                g_measure.reg_faces[dst_ix].owner = t;
-                g_measure.reg_faces[dst_ix].face = (uint8_t)face;
-                g_measure.reg_faces[dst_ix].used = true;
-                g_measure.reg_faces[dst_ix].file = ff;
-            }
-        } else if (slot < MEASURE_REG_CAP) {
-            memset(&g_measure.reg_faces[slot], 0, sizeof(g_measure.reg_faces[slot]));
-        }
-    }
-    pthread_mutex_unlock(&g_measure_mu);
-}
-
 static void ui_measure_forget_text(const UiText *t) {
     if (!t) return;
     pthread_mutex_lock(&g_measure_mu);
     ui_measure_clear_widths_for_locked(t);
-    for (uint32_t i = 0; i < MEASURE_REG_CAP; i++) {
-        if (g_measure.reg_faces[i].used && g_measure.reg_faces[i].owner == t) {
-            memset(&g_measure.reg_faces[i], 0, sizeof(g_measure.reg_faces[i]));
-        }
-    }
     pthread_mutex_unlock(&g_measure_mu);
 }
 #endif
@@ -1972,14 +1915,8 @@ float ui_text_measure(
         }
     }
     if (!ff) {
-        if (face >= UI_FACE_USER) {
-            for (uint32_t i = 0; i < MEASURE_REG_CAP; i++) {
-                if (g_measure.reg_faces[i].used && g_measure.reg_faces[i].owner == t && g_measure.reg_faces[i].face == face) {
-                    ff = &g_measure.reg_faces[i].file;
-                    break;
-                }
-            }
-        } else if (g_measure.sys_faces[face].set) {
+        // Termy: only a family named outright gets here; a face slot is measured by ui_text_width.
+        if (face < UI_FACE_USER && g_measure.sys_faces[face].set) {
             ff = &g_measure.sys_faces[face];
         }
         if (!ff) ff = &g_measure.sys_faces[0];

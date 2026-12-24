@@ -1,0 +1,16 @@
+/// What Termy added to the window: the host calls a terminal needs and upstream lacks.
+namespace ui
+
+/// Added to the weight of `Window.font`, asks for the italic. A family without one is slanted.
+pub const FONT_ITALIC: u8 = 4u8
+
+/// Where the ink of one line of `text` sits, in points: `x` from the pen's start, `y` from the top
+/// of a line `line_h` high. Measured with the faces its characters are drawn from, fallbacks
+/// included. `None` when nothing is drawn, as for spaces.
+pub fn Window.text_ink(sh: ui.Window, text: str, size_pt: f32, face: u8, line_h: f32) -> Option<ui.Rect> needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 || text.is_empty() { return .None }
+    let at: [f32; 4] = [0.0; 4]
+    let bytes = ui.engine.shell_bytes(text)
+    if ui.WindowHost.text_ink(sh.core.host_handle(), bytes.view_of(), size_pt, face.to_u64(), line_h, mut at) != 4u64 { return .None }
+    .Some(ui.Rect { x: at[0], y: at[1], w: at[2], h: at[3] })
+}

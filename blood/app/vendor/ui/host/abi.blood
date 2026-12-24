@@ -467,6 +467,10 @@ pub extern service WindowHost {
     /// Fills `out` with `ui.FONT_METRICS_LEN` points (ascent, descent, leading, cap height) of
     /// slot `face` at `size_pt`; returns how many it wrote, zero when the host has no metrics.
     fn font_metrics(host: u64, size_pt: f32, face: u64, mut out: [f32]) -> u64 = "blood_ui_font_metrics"
+    /// Termy: fills `out` with the bounds (x, y, w, h) of the ink of one line, in points, `x` from
+    /// the pen's start and `y` from the top of a line `line_h` high; returns 4, or 0 when nothing
+    /// is drawn.
+    fn text_ink(host: u64, text: [u8], size_pt: f32, face: u64, line_h: f32, mut out: [f32]) -> u64 = "blood_ui_text_ink"
     fn image(host: u64, id: u64, rgba: [u8], w: u64, h: u64) -> u64 = "blood_ui_image"
     fn release_image(host: u64, id: u64) -> u64 = "blood_ui_image_release"
     fn screenshot(host: u64, path: [u8]) -> u64 = "blood_ui_screenshot"

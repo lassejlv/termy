@@ -1125,7 +1125,7 @@ uint64_t blood_linux_toggle_fullscreen(uint64_t host) {
 uint64_t blood_linux_font(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t spec_len, uint64_t weight) {
     BORROW_SHELL(s, host);
     if (!s || !s->gpu || face > 255u) return 0;
-    return ui_gpu_register_face(s->gpu, (uint32_t)face, spec, spec_len, (uint32_t)(weight > 3u ? 3u : weight)) ? 1u : 0u;
+    return ui_gpu_register_face(s->gpu, (uint32_t)face, spec, spec_len, (uint32_t)(weight & 7u)) ? 1u : 0u;
 }
 
 uint64_t blood_linux_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint64_t rgba_len, uint64_t w, uint64_t h) {
@@ -1540,6 +1540,8 @@ float blood_ui_measure_text(
 ) {
     BORROW_SHELL(s, host);
     if (!s || !s->gpu) return 0.0f;
+    // Termy: a face is measured as it is drawn, fallback faces included.
+    if (family_len == 0u) return ui_text_width(ui_gpu_text(s->gpu), text, text_len, size_pt, (uint32_t)(weight < UI_FACE_SLOTS ? weight : 0u));
     return ui_text_measure(
         ui_gpu_text(s->gpu), effective_scale(s), text, text_len, size_pt,
         (uint32_t)(weight < UI_FACE_SLOTS ? weight : 0u), family, family_len
@@ -1554,6 +1556,11 @@ uint64_t blood_ui_font_metrics(uint64_t host, float size_pt, uint64_t face, floa
     if (!ui_text_font_metrics(t, size_pt, (uint32_t)face, m)) return 0uLL;
     memcpy(out, m, sizeof m);
     return 4uLL;
+}
+uint64_t blood_ui_text_ink(uint64_t host, const uint8_t *text, uint64_t text_len, float size_pt, uint64_t face, float line_h, float *out, uint64_t out_cap) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->gpu || !out || out_cap < 4uLL || face > 255uLL) return 0uLL;
+    return ui_text_ink(ui_gpu_text(s->gpu), text, text_len, size_pt, (uint32_t)face, line_h, out) ? 4uLL : 0uLL;
 }
 uint64_t blood_ui_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint64_t rgba_len, uint64_t w, uint64_t h) {
     return blood_linux_image(host, image, rgba, rgba_len, w, h);
@@ -1953,6 +1960,10 @@ uint64_t blood_ui_font_metrics(uint64_t host, float size_pt, uint64_t face, floa
     (void)host; (void)size_pt; (void)face; (void)out; (void)out_cap;
     errno = ENOSYS;
     return 0;
+}
+uint64_t blood_ui_text_ink(uint64_t host, const uint8_t *text, uint64_t text_len, float size_pt, uint64_t face, float line_h, float *out, uint64_t out_cap) {
+    (void)host; (void)text; (void)text_len; (void)size_pt; (void)face; (void)line_h; (void)out; (void)out_cap;
+    return 0uLL;
 }
 uint64_t blood_ui_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint64_t rgba_len, uint64_t w, uint64_t h) {
     return blood_linux_image(host, image, rgba, rgba_len, w, h);

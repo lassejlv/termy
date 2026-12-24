@@ -1,0 +1,28 @@
+/// The window host against an offscreen window. It needs a Vulkan driver (`blood/app/setup.sh`
+/// installs a software one); without one these tests pass without checking anything.
+namespace app.tests.host
+
+priv const FACE: u8 = 16u8
+
+priv fn offscreen() -> Option<ui.Window> needs { ui.WindowHost } {
+    let sh = ui.Window.open(400.0, 300.0, "host", .Dark, .Headless { scale: .Scale1x, min_w_pt: 0.0, min_h_pt: 0.0 })
+    if sh.is_open() { .Some(move sh) } else { .None }
+}
+
+test "scratch" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let .Some(sh) = move offscreen() else { return }
+        for list in ["\"DejaVu Sans Mono\", ui-monospace", "\"Nope\", ui-monospace"] {
+            assert sh.font(FACE, list, 0u8)
+            for size in [13.0f32, 14.0, 16.5] {
+                let lh = std.f32.round(size * 1.4)
+                for t in ["H", "x", "0000000000000000", "g", "한", "★", "\u{1f600}", "漢字", "é"] {
+                    let adv = sh.measure_text(t, size, FACE, "")
+                    if sh.text_ink(t, size, FACE, lh) is .Some(r) { std.sys.Stdio.eprintln("$list $size $t adv=$adv ink=${r.x} ${r.y} ${r.w} ${r.h}") }
+                    else { std.sys.Stdio.eprintln("$list $size $t adv=$adv none") }
+                }
+            }
+        }
+        sh.close()
+    }
+}

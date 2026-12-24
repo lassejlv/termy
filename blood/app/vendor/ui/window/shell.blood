@@ -872,6 +872,9 @@ pub fn LiveRelayoutPool.unpark_last<Msg>(mut p: ui.LiveRelayoutPool, mut sh: ui.
 }
 
 /// Registers face slot `face` (`ui.FACE_USER` or above) with family or font path `spec`.
+/// Termy: `spec` may be a CSS family list, `"JetBrains Mono", ui-monospace, "Symbols Nerd Font
+/// Mono"`. The first family there is becomes the face; the others draw the characters it lacks.
+/// `weight` is 0 to 3 (regular, medium, semibold, bold), plus `ui.FONT_ITALIC`.
 pub fn Window.font(mut sh: ui.Window, face: u8, spec: str, weight: u8) -> bool needs { ui.WindowHost } {
     if sh.core.host_handle() == 0u64 { return false }
     let bytes = ui.engine.shell_bytes(spec)
