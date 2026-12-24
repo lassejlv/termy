@@ -507,11 +507,12 @@ static void serve_until_the_session_ends(DBusConnection *session) {
     }
 }
 
+DBusConnection *ui_linux_session_bus(void); // termy_dbus.c
+
 static void *a11y_run(void *arg) {
     (void)arg;
-    DBusConnection *session = dbus_threads_init_default() ? dbus_bus_get_private(DBUS_BUS_SESSION, NULL) : NULL;
+    DBusConnection *session = ui_linux_session_bus();
     if (session) {
-        dbus_connection_set_exit_on_disconnect(session, FALSE);
         serve_until_the_session_ends(session);
         bus_close();
         dbus_connection_close(session);

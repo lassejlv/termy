@@ -438,8 +438,28 @@ static PrefRead portal_read(DBusConnection *bus, const char *space, const char *
     return missing ? READ_NO_PORTAL : READ_FAILED;
 }
 
-static DBusConnection *session_bus(void) {
-    DBusConnection *bus = dbus_threads_init_default() ? dbus_bus_get_private(DBUS_BUS_SESSION, NULL) : NULL;
+// The session's bus, or NULL. Where the environment names none it is the one in the user's runtime
+// folder, as for zbus: libdbus would start a bus of its own there.
+DBusConnection *ui_linux_session_bus(void) {
+    const char *named = getenv("DBUS_SESSION_BUS_ADDRESS"), *run = getenv("XDG_RUNTIME_DIR");
+    char path[4096], address[4 * sizeof(path)];
+    if (!dbus_threads_init_default()) return NULL;
+    DBusConnection *bus = NULL;
+    if (named && named[0]) {
+        bus = dbus_bus_get_private(DBUS_BUS_SESSION, NULL);
+    } else {
+        int n = run && run[0] ? snprintf(path, sizeof(path), "%s/bus", run) : snprintf(path, sizeof(path), "/run/user/%u/bus", (unsigned)getuid());
+        char *escaped = n > 0 && (size_t)n < sizeof(path) && access(path, F_OK) == 0 ? dbus_address_escape_value(path) : NULL;
+        if (!escaped) return NULL;
+        snprintf(address, sizeof(address), "unix:path=%s", escaped);
+        dbus_free(escaped);
+        bus = dbus_connection_open_private(address, NULL);
+        if (bus && !dbus_bus_register(bus, NULL)) {
+            dbus_connection_close(bus);
+            dbus_connection_unref(bus);
+            bus = NULL;
+        }
+    }
     if (bus) dbus_connection_set_exit_on_disconnect(bus, FALSE);
     return bus;
 }
@@ -484,7 +504,7 @@ static void *prefs_run(void *arg) {
     bool opaque = false, has_opaque = false, placed = false, has_layout = false;
     ButtonLayout layout;
 #if UI_LINUX_HAS_DBUS
-    DBusConnection *bus = session_bus();
+    DBusConnection *bus = ui_linux_session_bus();
     if (bus) {
         // Asked for first, so a change between the read and the match is not lost.
         dbus_bus_add_match(bus, "type='signal',interface='" PORTAL_SETTINGS "',member='SettingChanged',path='" PORTAL_PATH "'", NULL);
@@ -641,7 +661,7 @@ static void launcher_tell(DBusConnection *bus, const char *id, Launcher l) {
 
 static void *launcher_run(void *arg) {
     (void)arg;
-    DBusConnection *bus = session_bus();
+    DBusConnection *bus = ui_linux_session_bus();
     if (!bus) return NULL; // 'started' stays set: without a session bus nobody listens
     for (;;) {
         pthread_mutex_lock(&g_launcher.mu);
