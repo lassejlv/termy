@@ -1,0 +1,103 @@
+/// Decoding of complete UTF-8 sequences, shared by the parser and printers.
+namespace engine.parser
+
+/// The character at the start of `bytes` as a scalar value and its length, when
+/// it is printable ASCII or a complete, well-formed multi-byte sequence.
+///
+/// Each multi-byte form assembles the code point first and then validates it
+/// with one combined test (continuation bytes, overlong forms, surrogates and
+/// the U+10FFFF limit), so the only branches are on the lead byte.
+@inline
+pub fn decode_utf8(bytes: [u8]) -> Option<(u32, u64)> {
+    let left = bytes.len()
+    if left == 0 { return .None }
+    let b0 = bytes[0]
+    if b0 < 0x80 { return if b0 >= 0x20 && b0 <= 0x7e { .Some((b0.to_u32(), 1)) } else { .None } }
+    if b0 >= 0xe0 && b0 <= 0xef && left >= 3 {
+        let b1 = bytes[1]
+        let b2 = bytes[2]
+        let cp = (b0.to_u32() & 0x0f) << 12 | low(b1) << 6 | low(b2)
+        let valid = cont(b1) && cont(b2) && cp >= 0x800 && cp & 0xf800 != 0xd800
+        return if valid { .Some((cp, 3)) } else { .None }
+    }
+    if b0 >= 0xc2 && b0 <= 0xdf && left >= 2 {
+        let b1 = bytes[1]
+        return if cont(b1) { .Some(((b0.to_u32() & 0x1f) << 6 | low(b1), 2)) } else { .None }
+    }
+    if b0 >= 0xf0 && b0 <= 0xf4 && left >= 4 {
+        let b1 = bytes[1]
+        let b2 = bytes[2]
+        let b3 = bytes[3]
+        let cp = (b0.to_u32() & 0x07) << 18 | low(b1) << 12 | low(b2) << 6 | low(b3)
+        let valid = cont(b1) && cont(b2) && cont(b3) && cp >= 0x1_0000 && cp <= 0x10_ffff
+        return if valid { .Some((cp, 4)) } else { .None }
+    }
+    .None
+}
+
+@inline
+priv fn cont(b: u8) -> bool { b & 0xc0 == 0x80 }
+
+@inline
+priv fn low(b: u8) -> u32 { (b & 0x3f).to_u32() }
+
+priv fn first_scalar(s: str) -> Option<u32> {
+    for c in s.chars() { return .Some(c) }
+    .None
+}
+
+/// The first character of `bytes` as `decode_utf8` must report it, from std.
+priv fn reference(bytes: [u8]) -> Option<(u32, u64)> {
+    let n: u64 = if bytes[0] < 0x80 { 1 } else if bytes[0] < 0xe0 { 2 } else if bytes[0] < 0xf0 { 3 } else { 4 }
+    if n > bytes.len() { return .None }
+    let text = std.text.from_utf8_slice(bytes[..n]) catch { std.Malformed { .. } => return .None }
+    let .Some(c) = first_scalar(text) else { return .None }
+    if n > 1 || c >= ' ' && c <= '~' { .Some((c, n)) } else { .None }
+}
+
+test "matches std for every scalar and rejects the rest" {
+    let wrong: u64 = 0
+    for c in 0x20..0x11_0000u32 {
+        if c >= 0x7f && c < 0x80 || !engine.text.is_scalar(c) { continue }
+        let s: Vec<u8> = Vec.with_capacity(8)
+        let n = s.push_scalar(c)
+        if decode_utf8(s) != .Some((c, n)) { wrong += 1 }
+        s.push_bytes(b"xyz")
+        if decode_utf8(s) != .Some((c, n)) { wrong += 1 }
+        if n > 1 {
+            s.truncate(n - 1)
+            if decode_utf8(s) != .None { wrong += 1 }
+            s.push_bytes(b"xyz")
+            if decode_utf8(s) != .None { wrong += 1 }
+        }
+    }
+    assert wrong == 0
+    for b in 0..0x100u32 {
+        let expected: Option<(u32, u64)> = if b >= 0x20 && b <= 0x7e { .Some((b, 1)) } else { .None }
+        assert decode_utf8([b.to_u8(), 'a', 'a', 'a']) == expected
+    }
+    let bad: Vec<Vec<u8>> = [
+        b"\x1b", b"\x7f", b"\xc0\x80xx", b"\xe0\x9f\xbfx", b"\xed\xa0\x80x", b"\xf0\x8f\xbf\xbf",
+        b"\xf4\x90\x80\x80x", b"\x80", b"\xc0\x80", b"\xc1\xbf", b"\xe0\x80\x80", b"\xed\xa0\x80",
+        b"\xf0\x80\x80\x80", b"\xf4\x90\x80\x80", b"\xf5\x80\x80\x80", b"\xe4\xb8\x41", b"",
+    ]
+    for b in bad { assert decode_utf8(b) == .None }
+}
+
+test "matches std for every two and three byte sequence" {
+    let tails: [u8; 9] = [0x41, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0xff]
+    let wrong: u64 = 0
+    for b0 in 0x80..0x100u32 {
+        let every = b0 >= 0xe0 && b0 <= 0xef
+        for b1 in 0..0x100u32 {
+            for i in 0..(if every { 256u64 } else { tails.len() }) {
+                let b2 = if every { i.to_u8() } else { tails[i] }
+                for b3 in tails {
+                    let buf: [u8; 4] = [b0.to_u8(), b1.to_u8(), b2, b3]
+                    if decode_utf8(buf) != reference(buf) { wrong += 1 }
+                }
+            }
+        }
+    }
+    assert wrong == 0
+}

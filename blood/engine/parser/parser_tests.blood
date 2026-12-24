@@ -1,0 +1,283 @@
+namespace engine.parser
+
+/// Records actions as strings; adjacent prints merge so any input split logs the same.
+struct Log { events: Vec<str> = [], text: str = "", dcs: Vec<u8> = [] }
+
+priv fn Log.flush(mut l: Log) {
+    if !l.text.is_empty() {
+        l.events.push("print \"${escaped(l.text)}\"")
+        l.text = ""
+    }
+}
+
+priv fn Log.record(mut l: Log, move event: str) {
+    l.flush()
+    l.events.push(event)
+}
+
+/// `{:?}` of a string, as far as these tests need it.
+priv fn escaped(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else { std.text.push_scalar(mut out, c) }
+    }
+    out
+}
+
+priv fn lossy(bytes: [u8]) -> str { escaped(std.text.from_utf8_lossy(bytes)) }
+
+priv fn letter(b: u8) -> str { std.text.from_utf8_lossy([b]) }
+
+priv fn flag(ignore: bool) -> str { if ignore { " ignore" } else { "" } }
+
+impl Perform for Log {
+    fn print(mut p: Self, c: u32) { std.text.push_scalar(mut p.text, c) }
+
+    fn print_ascii(mut p: Self, bytes: [u8]) {
+        for b in bytes { assert b >= 0x20 && b <= 0x7e }
+        p.text.push(std.text.from_utf8_lossy(bytes))
+    }
+
+    fn execute(mut p: Self, byte: u8) {
+        let event = "exec 0x"
+        event.push_hex_u64(byte.to_u64(), 2)
+        p.record(move event)
+    }
+
+    fn csi_dispatch(mut p: Self, params: Params, intermediates: [u8], ignore: bool, action: u8) {
+        p.record("csi $params \"${lossy(intermediates)}\" ${letter(action)}${flag(ignore)}")
+    }
+
+    fn esc_dispatch(mut p: Self, intermediates: [u8], ignore: bool, byte: u8) {
+        p.record("esc \"${lossy(intermediates)}\" ${letter(byte)}${flag(ignore)}")
+    }
+
+    fn osc_dispatch(mut p: Self, data: [u8], bell_terminated: bool) {
+        p.record("osc \"${lossy(data)}\" bel=$bell_terminated")
+    }
+
+    fn apc_dispatch(mut p: Self, data: [u8]) { p.record("apc \"${lossy(data)}\"") }
+
+    fn hook(mut p: Self, params: Params, intermediates: [u8], ignore: bool, action: u8) {
+        p.record("hook $params \"${lossy(intermediates)}\" ${letter(action)}${flag(ignore)}")
+    }
+
+    fn put(mut p: Self, byte: u8) { p.dcs.push(byte) }
+
+    fn unhook(mut p: Self) {
+        let data = std.mem.take(mut p.dcs)
+        p.record("unhook \"${lossy(data)}\"")
+    }
+}
+
+/// `bytes` cut after every offset in `cuts`.
+priv fn parse_cut(bytes: [u8], cuts: [u64]) -> Vec<str> {
+    let parser = Parser.new()
+    let log = Log {}
+    let from: u64 = 0
+    for cut in cuts {
+        let _ = parser.advance(mut log, bytes[from..cut])
+        from = cut
+    }
+    let _ = parser.advance(mut log, bytes[from..])
+    log.flush()
+    log.events
+}
+
+priv fn parse(bytes: [u8]) -> Vec<str> { parse_cut(bytes, []) }
+
+priv fn parse_bytewise(bytes: [u8]) -> Vec<str> {
+    let cuts = [i for i in 1..bytes.len()]
+    parse_cut(bytes, cuts)
+}
+
+priv fn check(input: [u8], expected: [str]) {
+    let got = parse(input)
+    assert (lossy(input), std.text.join(got, " | ")) == (lossy(input), std.text.join(std.slice.to_vec(expected), " | "))
+}
+
+test "text and controls" {
+    check(b"ab\r\ncd\x07", ["print \"ab\"", "exec 0x0d", "exec 0x0a", "print \"cd\"", "exec 0x07"])
+    check(b"a\x7fb", ["print \"ab\""])
+}
+
+test "escape sequences" {
+    check(b"\x1b7\x1b(0\x1b#8", ["esc \"\" 7", "esc \"(\" 0", "esc \"#\" 8"])
+    check(b"\x1b\x1bD", ["esc \"\" D"])
+    check(b"\x1b\nD", ["exec 0x0a", "esc \"\" D"])
+    check(b"\x1b(((B", ["esc \"((\" B ignore"])
+    check(b"\x1b\x7fM", ["esc \"\" M"])
+}
+
+test "csi params" {
+    check(b"\x1b[1;2H", ["csi [[1], [2]] \"\" H"])
+    check(b"\x1b[m", ["csi [] \"\" m"])
+    check(b"\x1b[0m", ["csi [[0]] \"\" m"])
+    check(b"\x1b[;5H", ["csi [[0], [5]] \"\" H"])
+    check(b"\x1b[5;H", ["csi [[5], [0]] \"\" H"])
+    check(b"\x1b[99999999m", ["csi [[65535]] \"\" m"])
+    check(b"\x1b[?1049h", ["csi [[1049]] \"?\" h"])
+    check(b"\x1b[>4;2m", ["csi [[4], [2]] \">\" m"])
+    check(b"\x1b[1 q", ["csi [[1]] \" \" q"])
+    check(b"\x1b[?2026$p", ["csi [[2026]] \"?$$\" p"])
+    check(b"\x1b[1!!!q", ["csi [[1]] \"!!\" q ignore"])
+}
+
+test "csi subparams" {
+    check(b"\x1b[38:2::255:0:10m", ["csi [[38, 2, 0, 255, 0, 10]] \"\" m"])
+    check(b"\x1b[4:3;58:5:196m", ["csi [[4, 3], [58, 5, 196]] \"\" m"])
+    check(b"\x1b[:1m", ["csi [[0, 1]] \"\" m"])
+}
+
+test "colon forms match the state machine" {
+    // Whole sequences take the fast path, byte-at-a-time feeds the state machine.
+    check(b"\x1b[1:m", ["csi [[1, 0]] \"\" m"])
+    let inputs: Vec<Vec<u8>> = [
+        b"\x1b[4:3;58:2::255:0:0mx",
+        b"\x1b[1:m\x1b[:m\x1b[;:;m\x1b[38:5:196;1m",
+        b"\x1b[1:2:3:4:5:6:7:8:9:10:11:12:13:14:15:16:17:18:19:20:21:22:23:24:25:26:27:28:29:30:31:32:33m",
+    ]
+    for input in inputs { assert parse(input) == parse_bytewise(input) }
+}
+
+test "csi param overflow sets ignore" {
+    let seq: Vec<u8> = b"\x1b["
+    for _ in 0..MAX_PARAMS { seq.push_bytes(b"1;") }
+    seq.push_bytes(b"1m")
+    let events = parse(seq)
+    assert events.len() == 1
+    assert events[0].ends_with("m ignore")
+}
+
+test "csi ignore and aborts" {
+    check(b"\x1b[1?2hX", ["print \"X\""])
+    check(b"\x1b[1\n2H", ["exec 0x0a", "csi [[12]] \"\" H"])
+    check(b"\x1b[1\x18mX", ["exec 0x18", "print \"mX\""])
+    check(b"\x1b[1\x1amX", ["exec 0x1a", "print \"mX\""])
+    check(b"\x1b[1\x1b[2m", ["csi [[2]] \"\" m"])
+    check(b"\x1b[1\x7f2m", ["csi [[12]] \"\" m"])
+    check(b"\x1b[1\xc3m", ["csi [[1]] \"\" m"])
+    check(b"\x1b[1 2m", [])
+}
+
+test "osc strings" {
+    check(b"\x1b]0;title\x07", ["osc \"0;title\" bel=true"])
+    check(b"\x1b]2;t\x1b\\", ["osc \"2;t\" bel=false", "esc \"\" \\"])
+    check("\x1b]0;h\u{e9}llo \u{1f600}\x07", ["osc \"0;h\u{e9}llo \u{1f600}\" bel=true"])
+    check(b"\x1b]0;a\x01b\x07", ["osc \"0;ab\" bel=true"])
+    check(b"\x1b]0;a\x18b", ["exec 0x18", "print \"b\""])
+    check(b"\x1b]8;;http://x;y\x07", ["osc \"8;;http://x;y\" bel=true"])
+}
+
+test "osc overflow is dropped and buffer released" {
+    let seq: Vec<u8> = b"\x1b]52;c;"
+    seq.resize_u8(MAX_OSC_LEN + 16, 'A')
+    seq.push_bytes(b"\x07ok\x1b]0;t\x07")
+    check(seq, ["print \"ok\"", "osc \"0;t\" bel=true"])
+}
+
+test "dcs strings" {
+    check(b"\x1bP1$qm\x1b\\", ["hook [[1]] \"$$\" q", "unhook \"m\"", "esc \"\" \\"])
+    check(b"\x1bP+q544e\x1b\\", ["hook [] \"+\" q", "unhook \"544e\"", "esc \"\" \\"])
+    check(b"\x1bPq#0\n\x18X", ["hook [] \"\" q", "unhook \"#0\\n\"", "exec 0x18", "print \"X\""])
+    check(b"\x1bP1?2qdata\x1b\\X", ["esc \"\" \\", "print \"X\""])
+}
+
+test "sos pm are ignored and apc dispatches" {
+    check(b"\x1b_Gf=24;AAAA\x1b\\x", ["apc \"Gf=24;AAAA\"", "esc \"\" \\", "print \"x\""])
+    check(b"\x1b_G\x07a\x18y", ["exec 0x18", "print \"y\""])
+    check(b"\x1b^pm\x07\x1b\\", ["esc \"\" \\"])
+    check(b"\x1bXsos\x18y", ["exec 0x18", "print \"y\""])
+}
+
+test "utf8 decoding" {
+    check("é中😀", ["print \"é中😀\""])
+    check(b"a\x80b", ["print \"a\u{fffd}b\""])
+    check(b"\xc0\x80", ["print \"\u{fffd}\u{fffd}\""])
+    check(b"\xe0\x80\x80", ["print \"\u{fffd}\u{fffd}\u{fffd}\""])
+    check(b"\xed\xa0\x80", ["print \"\u{fffd}\u{fffd}\u{fffd}\""])
+    check(b"\xf4\x90\x80\x80", ["print \"\u{fffd}\u{fffd}\u{fffd}\u{fffd}\""])
+    check(b"\xf5\xff", ["print \"\u{fffd}\u{fffd}\""])
+    check(b"\xf0\x9f\x98A", ["print \"\u{fffd}A\""])
+    check(b"\xe4\xb8\x1b[m", ["print \"\u{fffd}\"", "csi [] \"\" m"])
+    check(b"\xe4\xb8\n", ["print \"\u{fffd}\"", "exec 0x0a"])
+    check(b"\xc3\xc3\xa9", ["print \"\u{fffd}é\""])
+}
+
+priv fn corpus() -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_str("plain ascii text, ünïcödé 中文 😀👍🏽 \u{1f468}\u{200d}\u{1f469}\r\n")
+    v.push_bytes(b"\x1b[1;31mred\x1b[0m \x1b[38:2::1:2:3mrgb\x1b[38;5;196m\x1b[m\x1b[?1049h\x1b[?25l")
+    v.push_bytes(b"\x1b]0;title \xe2\x9c\x93\x07\x1b]8;id=1;http://a\x1b\\link\x1b]8;;\x1b\\")
+    v.push_bytes(b"\x1bP1$qm\x1b\\\x1b_apc\x1b\\\x1b(0lqk\x1b(B\x1b7\x1b8\x1b#8")
+    v.push_bytes(b"\xe4\xb8\x1b[2J\xf0\x9f\x98\x80\x80\xff\x1b[1\n2H\x1b[1\x18m\x07\x08\t")
+    v.push_bytes(b"long run of printable ascii that spans many eight byte words!\r\n")
+    v
+}
+
+test "every two way split matches unsplit" {
+    let input = corpus()
+    let whole = parse(input)
+    for at in 0..input.len() + 1 { assert (at, parse_cut(input, [at]) == whole) == (at, true) }
+}
+
+test "byte at a time matches unsplit" {
+    let input = corpus()
+    assert parse_bytewise(input) == parse(input)
+}
+
+struct Xorshift { state: u64 }
+
+priv fn Xorshift.next(mut r: Xorshift) -> u64 {
+    r.state ^= r.state << 13
+    r.state ^= r.state >> 7
+    r.state ^= r.state << 17
+    r.state
+}
+
+test "random bytes random splits match unsplit" {
+    let rng = Xorshift { state: 0x9e37_79b9_7f4a_7c15 }
+    let alphabet = b"\x1b[];:?>0123456789mHq\x07\x18\\P_ ab\xc3\xa9\xe4\xb8\xad\xf0\x9f\x98\x80\x80\n"
+    for _ in 0..200u64 {
+        let len = rng.next() % 512
+        let input: Vec<u8> = []
+        for _ in 0..len {
+            let r = rng.next()
+            input.push(if r % 4 == 0 { r.to_u8() } else { alphabet[(r >> 8) % alphabet.len()] })
+        }
+        let whole = parse(input)
+        let cuts: Vec<u64> = []
+        let at: u64 = 0
+        while at < input.len() {
+            at += std.num.min(rng.next() % 9, input.len() - at)
+            cuts.push(at)
+        }
+        assert parse_cut(input, cuts) == whole
+    }
+}
+
+test "feeding allocates nothing" {
+    let parser = Parser.new()
+    let quiet = Quiet {}
+    let input = corpus()
+    let _ = parser.advance(mut quiet, input)
+    let before = std.perf.heap_allocs()
+    let _ = parser.advance(mut quiet, input)
+    assert std.perf.heap_allocs() == before && quiet.n > 0
+}
+
+/// A performer that only counts.
+struct Quiet { n: u64 = 0 }
+
+impl Perform for Quiet {
+    fn print(mut p: Self, c: u32) { p.n += 1 }
+    fn execute(mut p: Self, byte: u8) { p.n += 1 }
+    fn csi_dispatch(mut p: Self, params: Params, intermediates: [u8], ignore: bool, action: u8) { p.n += params.len() }
+    fn esc_dispatch(mut p: Self, intermediates: [u8], ignore: bool, byte: u8) { p.n += 1 }
+    fn osc_dispatch(mut p: Self, data: [u8], bell_terminated: bool) { p.n += data.len() }
+}

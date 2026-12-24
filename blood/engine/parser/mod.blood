@@ -1,0 +1,663 @@
+/// VT500-series parser after Paul Williams' DEC ANSI parser
+/// (<https://vt100.net/emu/dec_ansi_parser>), with UTF-8 decoding in the
+/// ground state and colon sub-parameters.
+///
+/// The parser is a byte-at-a-time state machine, so input split at any point
+/// produces the same characters as the unsplit input. In the ground state, runs
+/// of printable ASCII go to `print_ascii` and UTF-8 text to `print_utf8`,
+/// which decodes and places it in one pass; only malformed or split sequences
+/// go through the byte-wise UTF-8 decoder.
+///
+/// Deviations from the DEC diagram, all for a UTF-8 environment:
+/// - 8-bit C1 controls are not recognized unless UTF-8 is off
+///   ([`Parser.set_utf8`], as xterm). Bytes >= 0x80 are UTF-8 in the
+///   ground state, string data in OSC/DCS/SOS/PM/APC strings, and ignored
+///   inside escape and control sequence headers.
+/// - `:` separates sub-parameters instead of sending the sequence to ignore.
+/// - OSC strings also end at BEL, as in xterm.
+/// - APC strings are dispatched (the kitty graphics protocol), not ignored;
+///   SOS and PM strings still are.
+namespace engine.parser
+
+/// Maximum number of intermediate bytes (including a private marker) kept per sequence.
+pub const MAX_INTERMEDIATES: u64 = 2
+/// Longest OSC or APC payload accepted; longer strings are dropped without dispatch.
+pub const MAX_OSC_LEN: u64 = 1 << 22
+/// OSC buffers above this capacity are released after dispatch.
+const OSC_KEEP_CAPACITY: u64 = 1 << 16
+
+/// U+FFFD, `char::REPLACEMENT_CHARACTER`.
+const REPLACEMENT: u32 = 0xfffd
+
+/// Receives the actions recognized by [`Parser.advance`].
+pub trait Perform {
+    /// A printable character (not ASCII printables when `print_ascii` is overridden).
+    fn print(mut p: Self, c: u32)
+
+    /// A run of printable ASCII (0x20..=0x7e).
+    fn print_ascii(mut p: Self, bytes: [u8]) { for b in bytes { Perform.print(mut p, b.to_u32()) } }
+
+    /// Text starting with a non-ASCII byte. Prints the longest prefix of complete,
+    /// well-formed characters without C0 controls or DEL (see [`decode_utf8`]) and
+    /// returns its length; the parser handles what follows. Returning 0 sends the
+    /// first byte through the parser's own decoder.
+    fn print_utf8(mut p: Self, bytes: [u8]) -> u64 {
+        let i: u64 = 0
+        while decode_utf8(bytes[i..]) is .Some(decoded) {
+            Perform.print(mut p, decoded.0)
+            i += decoded.1
+        }
+        i
+    }
+
+    /// A C0 control.
+    fn execute(mut p: Self, byte: u8)
+
+    /// A control sequence. `intermediates` includes a leading private marker (`?`, `>`, `<`, `=`).
+    /// `ignore` is set when parameters or intermediates overflowed.
+    fn csi_dispatch(mut p: Self, params: Params, intermediates: [u8], ignore: bool, action: u8)
+
+    /// An escape sequence.
+    fn esc_dispatch(mut p: Self, intermediates: [u8], ignore: bool, byte: u8)
+
+    /// An operating system command: the raw payload between `ESC ]` and the terminator.
+    fn osc_dispatch(mut p: Self, data: [u8], bell_terminated: bool)
+
+    /// Start of a device control string; data follows through `put`, then `unhook`.
+    fn hook(mut p: Self, params: Params, intermediates: [u8], ignore: bool, action: u8) {}
+
+    fn put(mut p: Self, byte: u8) {}
+
+    /// A run of device control string data (sixel images are megabytes of it).
+    fn put_bytes(mut p: Self, bytes: [u8]) { for b in bytes { Perform.put(mut p, b) } }
+
+    fn unhook(mut p: Self) {}
+
+    /// An application program command: the raw payload between `ESC _` and `ESC \`.
+    fn apc_dispatch(mut p: Self, data: [u8]) {}
+
+    /// Asked after every escape sequence, BEL-terminated OSC and control sequence the state
+    /// machine dispatches (not the plain `CSI digits final` fast path): true stops
+    /// [`Parser.advance`] right there.
+    fn paused(mut p: Self) -> bool { false }
+}
+
+@derive(Copy, Eq, Show, Default, std.arena.Ordinal)
+pub enum State {
+    @std.Default(default) Ground,
+    Escape,
+    EscapeIntermediate,
+    CsiEntry,
+    CsiParam,
+    CsiIntermediate,
+    CsiIgnore,
+    DcsEntry,
+    DcsParam,
+    DcsIntermediate,
+    DcsPassthrough,
+    DcsIgnore,
+    OscString,
+    ApcString,
+    SosPmString,
+}
+
+/// The tag is the position in the enum.
+impl engine.snapshot.Wire for State {
+    fn write(x: Self, mut w: engine.snapshot.Writer) { w.tag(std.arena.Ordinal.index(x).to_u8()) }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        let tag = r.tag()?
+        if tag > 14 { fail .Invalid }
+        std.arena.Ordinal.of(tag.to_u64())
+    }
+}
+
+/// Incremental UTF-8 decoder state.
+@derive(Copy, Default)
+pub struct Utf8 {
+    codepoint: u32 = 0,
+    /// Continuation bytes still expected.
+    needed: u8 = 0,
+    /// Valid range for the next continuation byte.
+    lower: u8 = 0,
+    upper: u8 = 0,
+}
+
+impl engine.snapshot.Wire for Utf8 {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.codepoint, mut w)
+        engine.snapshot.Wire.write(x.needed, mut w)
+        engine.snapshot.Wire.write(x.lower, mut w)
+        engine.snapshot.Wire.write(x.upper, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Utf8 {
+            codepoint: engine.snapshot.Wire.read(mut r)?,
+            needed: engine.snapshot.Wire.read(mut r)?,
+            lower: engine.snapshot.Wire.read(mut r)?,
+            upper: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+/// Escape sequence parser. Fixed-size parameter storage; the OSC buffer is reused across sequences.
+pub struct Parser {
+    state: State = .Ground,
+    params: Params = Params {},
+    param: u16 = 0,
+    /// A parameter is open: digits or a separator were seen since the sequence started.
+    param_open: bool = false,
+    param_digits: bool = false,
+    /// The open parameter follows a `:`.
+    param_sub: bool = false,
+    intermediates: [u8; 2] = [0; 2],
+    intermediate_len: u8 = 0,
+    /// Parameters or intermediates overflowed.
+    ignoring: bool = false,
+    osc: Vec<u8> = [],
+    osc_overflow: bool = false,
+    utf8: Utf8 = Utf8 {},
+    /// Not UTF-8: bytes 0x80-0x9f are C1 controls and 0xa0-0xff Latin-1 characters.
+    eight_bit: bool = false,
+    /// The performer asked to stop ([`Perform.paused`]).
+    stop: bool = false,
+}
+
+impl std.Default for Parser { fn default() -> Self { Parser {} } }
+
+impl std.Show for Parser { fn show(x: Self, mut s: str) { s.push("Parser { state: ${x.state}, .. }") } }
+
+impl engine.snapshot.Wire for Parser {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.state, mut w)
+        engine.snapshot.Wire.write(x.params, mut w)
+        engine.snapshot.Wire.write(x.param, mut w)
+        engine.snapshot.Wire.write(x.param_open, mut w)
+        engine.snapshot.Wire.write(x.param_digits, mut w)
+        engine.snapshot.Wire.write(x.param_sub, mut w)
+        for b in x.intermediates { w.tag(b) }
+        engine.snapshot.Wire.write(x.intermediate_len, mut w)
+        engine.snapshot.Wire.write(x.ignoring, mut w)
+        w.bytes(x.osc)
+        engine.snapshot.Wire.write(x.osc_overflow, mut w)
+        engine.snapshot.Wire.write(x.utf8, mut w)
+        engine.snapshot.Wire.write(x.eight_bit, mut w)
+        engine.snapshot.Wire.write(x.stop, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        let state: State = engine.snapshot.Wire.read(mut r)?
+        let params: Params = engine.snapshot.Wire.read(mut r)?
+        let param: u16 = engine.snapshot.Wire.read(mut r)?
+        let param_open: bool = engine.snapshot.Wire.read(mut r)?
+        let param_digits: bool = engine.snapshot.Wire.read(mut r)?
+        let param_sub: bool = engine.snapshot.Wire.read(mut r)?
+        r.charge(MAX_INTERMEDIATES, 1)?
+        let intermediates: [u8; 2] = [r.tag()?, r.tag()?]
+        let intermediate_len: u8 = engine.snapshot.Wire.read(mut r)?
+        let ignoring: bool = engine.snapshot.Wire.read(mut r)?
+        let osc = std.slice.to_vec(r.bytes()?)
+        let osc_overflow: bool = engine.snapshot.Wire.read(mut r)?
+        let utf8: Utf8 = engine.snapshot.Wire.read(mut r)?
+        let eight_bit: bool = engine.snapshot.Wire.read(mut r)?
+        let stop: bool = engine.snapshot.Wire.read(mut r)?
+        Parser {
+            state, params, param, param_open, param_digits, param_sub, intermediates, intermediate_len,
+            ignoring, osc, osc_overflow, utf8, eight_bit, stop,
+        }
+    }
+}
+
+pub fn Parser.new() -> Parser { Parser {} }
+
+/// UTF-8 input (the default), or 8-bit input as xterm without UTF-8 reads it: bytes
+/// 0x80-0x9f are C1 controls (0x9b CSI, 0x9d OSC, 0x90 DCS, 0x9c ST, 0x84 IND, ...), each
+/// acting as ESC and the byte minus 0x40, and 0xa0-0xff are Latin-1 characters.
+pub fn Parser.set_utf8(mut s: Parser, utf8: bool) {
+    s.eight_bit = !utf8
+    s.utf8 = Utf8 {}
+}
+
+/// Parses `bytes`, calling `performer` for every recognized action. Returns how many
+/// bytes it took: all of them, unless the performer paused it ([`Perform.paused`]).
+pub fn Parser.advance<P: Perform>(mut s: Parser, mut performer: P, bytes: [u8]) -> u64 {
+    s.stop = false
+    if s.eight_bit { return s.advance_eight_bit(mut performer, bytes) }
+    s.advance_utf8(mut performer, bytes)
+}
+
+@cold
+priv fn Parser.advance_eight_bit<P: Perform>(mut s: Parser, mut p: P, bytes: [u8]) -> u64 {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = at
+        while end < bytes.len() && bytes[end] < 0x80 { end += 1 }
+        let taken = s.advance_utf8(mut p, bytes[at..end])
+        if s.stop { return at + taken }
+        if end == bytes.len() { return end }
+        let b = bytes[end]
+        if b <= 0x9f {
+            s.step(mut p, 0x1b)
+            s.step(mut p, b - 0x40)
+        } else if s.state is .Ground {
+            Perform.print(mut p, b.to_u32())
+        } else if s.state is .OscString {
+            // OSC text is Latin-1 here, kept as UTF-8.
+            let utf8: [u8; 2] = [0xc0 | b >> 6, 0x80 | b & 0x3f]
+            let _ = s.advance_utf8(mut p, utf8)
+        } else {
+            // String data; ignored inside sequence headers.
+            let _ = s.advance_utf8(mut p, bytes[end..end + 1])
+        }
+        at = end + 1
+        if s.stop { break }
+    }
+    at
+}
+
+priv fn Parser.advance_utf8<P: Perform>(mut s: Parser, mut performer: P, bytes: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < bytes.len() && !s.stop {
+        i = match s.state {
+            .Ground => s.ground(mut performer, bytes, i),
+            .CsiEntry | .CsiParam => s.csi_params(mut performer, bytes, i),
+            .OscString | .ApcString => s.osc_string(mut performer, bytes, i),
+            .DcsPassthrough => s.dcs_string(mut performer, bytes, i),
+            _ => {
+                s.step(mut performer, bytes[i])
+                i + 1
+            }
+        }
+    }
+    i
+}
+
+priv fn Parser.ground<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], from: u64) -> u64 {
+    let i = from
+    while i < bytes.len() {
+        let b = bytes[i]
+        if s.utf8.needed > 0 {
+            if s.utf8_continue(mut p, b) { i += 1 }
+            continue
+        }
+        if b >= 0x20 && b <= 0x7e {
+            let n = printable_run(bytes[i..])
+            Perform.print_ascii(mut p, bytes[i..i + n])
+            i += n
+        } else if b == 0x1b {
+            if i + 1 >= bytes.len() || bytes[i + 1] != '[' {
+                s.enter_escape()
+                return i + 1
+            }
+            if s.csi_complete(mut p, bytes, i + 2) is .Some(end) {
+                if Perform.paused(mut p) {
+                    s.stop = true
+                    return end
+                }
+                i = end
+                // Colored output: text usually follows the sequence directly.
+                if i < bytes.len() && bytes[i] >= 0x20 && bytes[i] <= 0x7e {
+                    let n = printable_run(bytes[i..])
+                    Perform.print_ascii(mut p, bytes[i..i + n])
+                    i += n
+                }
+                continue
+            }
+            // Complete control sequences are handled without leaving the ground loop.
+            s.enter_params(.CsiEntry)
+            i = s.csi_params(mut p, bytes, i + 2)
+            if !(s.state is .Ground) || s.stop { return i }
+        } else if b < 0x20 {
+            Perform.execute(mut p, b)
+            i += 1
+        } else if b == 0x7f {
+            i += 1
+        } else {
+            let n = Perform.print_utf8(mut p, bytes[i..])
+            if n == 0 {
+                s.utf8_start(mut p, b)
+                i += 1
+            } else {
+                i += n
+            }
+        }
+    }
+    i
+}
+
+priv fn Parser.utf8_start<P: Perform>(mut s: Parser, mut p: P, b: u8) {
+    s.utf8 = if b >= 0xc2 && b <= 0xdf {
+        Utf8 { codepoint: (b & 0x1f).to_u32(), needed: 1, lower: 0x80, upper: 0xbf }
+    } else if b == 0xe0 {
+        Utf8 { codepoint: 0, needed: 2, lower: 0xa0, upper: 0xbf }
+    } else if b == 0xed {
+        Utf8 { codepoint: 0x0d, needed: 2, lower: 0x80, upper: 0x9f }
+    } else if b >= 0xe1 && b <= 0xef {
+        Utf8 { codepoint: (b & 0x0f).to_u32(), needed: 2, lower: 0x80, upper: 0xbf }
+    } else if b == 0xf0 {
+        Utf8 { codepoint: 0, needed: 3, lower: 0x90, upper: 0xbf }
+    } else if b >= 0xf1 && b <= 0xf3 {
+        Utf8 { codepoint: (b & 0x07).to_u32(), needed: 3, lower: 0x80, upper: 0xbf }
+    } else if b == 0xf4 {
+        Utf8 { codepoint: 4, needed: 3, lower: 0x80, upper: 0x8f }
+    } else {
+        Perform.print(mut p, REPLACEMENT)
+        return
+    }
+}
+
+/// Feeds a byte to a pending UTF-8 sequence. Returns false when the byte
+/// does not continue it: U+FFFD is printed and the byte must be reprocessed.
+priv fn Parser.utf8_continue<P: Perform>(mut s: Parser, mut p: P, b: u8) -> bool {
+    if b < s.utf8.lower || b > s.utf8.upper {
+        s.utf8.needed = 0
+        Perform.print(mut p, REPLACEMENT)
+        return false
+    }
+    s.utf8.codepoint = s.utf8.codepoint << 6 | (b & 0x3f).to_u32()
+    s.utf8.lower = 0x80
+    s.utf8.upper = 0xbf
+    s.utf8.needed -= 1
+    if s.utf8.needed == 0 {
+        // The lead and range checks above only admit scalar values.
+        let c = s.utf8.codepoint
+        Perform.print(mut p, if engine.text.is_scalar(c) { c } else { REPLACEMENT })
+    }
+    true
+}
+
+/// Parses and dispatches a CSI sequence that is complete in `bytes` from
+/// `from` and has only digits, `;` and `:` before its final byte, without the
+/// state machine. `.None` leaves the sequence to `csi_params`.
+@inline
+priv fn Parser.csi_complete<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], from: u64) -> Option<u64> {
+    s.params.clear()
+    let i = from
+    let param: u32 = 0
+    let digits = false
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b >= '0' && b <= '9' {
+            param = std.num.min(param * 10 + (b - '0').to_u32(), 0xffff)
+            digits = true
+        } else if b == ';' || b == ':' {
+            if !digits { s.params.omit() }
+            if !s.params.push(param.to_u16(), false) { return .None }
+            if b == ':' { s.params.next_is_sub() }
+            param = 0
+            digits = false
+        } else if b >= 0x40 && b <= 0x7e {
+            if digits || !s.params.is_empty() {
+                if !digits { s.params.omit() }
+                if !s.params.push(param.to_u16(), false) { return .None }
+            }
+            Perform.csi_dispatch(mut p, s.params, [], false, b)
+            return .Some(i + 1)
+        } else {
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Streaming fallback for incomplete and private CSI sequences.
+priv fn Parser.csi_params<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], from: u64) -> u64 {
+    // The open parameter lives in a register here; it saturates at 65535.
+    let param = s.param.to_u32()
+    let i = from
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b >= '0' && b <= '9' {
+            s.param_digits = true
+            param = std.num.min(param * 10 + (b - '0').to_u32(), 0xffff)
+        } else if b == ';' {
+            s.param = param.to_u16()
+            s.finish_param(false)
+            param = 0
+        } else {
+            break
+        }
+        i += 1
+    }
+    s.param = param.to_u16()
+    if i > from {
+        // Digits or separators were seen: a parameter is open.
+        s.param_open = true
+        s.state = .CsiParam
+    }
+    if i == bytes.len() { return i }
+    let b = bytes[i]
+    if b >= 0x40 && b <= 0x7e { s.dispatch_csi(mut p, b) } else { s.step(mut p, b) }
+    i + 1
+}
+
+priv fn Parser.osc_string<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], from: u64) -> u64 {
+    let end = from
+    while end < bytes.len() && bytes[end] >= 0x20 { end += 1 }
+    if s.osc.len() + (end - from) > MAX_OSC_LEN {
+        s.osc_overflow = true
+    } else {
+        s.osc.push_bytes(bytes[from..end])
+    }
+    if end == bytes.len() { return end }
+    s.step(mut p, bytes[end])
+    end + 1
+}
+
+/// Device control string data up to the next byte that ends or cancels it, in one call.
+priv fn Parser.dcs_string<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], from: u64) -> u64 {
+    let end = from
+    while end < bytes.len() && !ends_dcs(bytes[end]) { end += 1 }
+    if end > from { Perform.put_bytes(mut p, bytes[from..end]) }
+    if end == bytes.len() { return end }
+    s.step(mut p, bytes[end])
+    end + 1
+}
+
+@inline
+priv fn ends_dcs(b: u8) -> bool { b == 0x18 || b == 0x1a || b == 0x1b || b == 0x7f }
+
+/// One transition for every state except ground.
+priv fn Parser.step<P: Perform>(mut s: Parser, mut p: P, b: u8) {
+    if b == 0x18 || b == 0x1a {
+        if s.state is .DcsPassthrough { Perform.unhook(mut p) }
+        else if s.state is .OscString | .ApcString { s.release_string() }
+        Perform.execute(mut p, b)
+        s.state = .Ground
+        return
+    }
+    if b == 0x1b {
+        match s.state {
+            .DcsPassthrough => Perform.unhook(mut p),
+            .OscString => s.dispatch_osc(mut p, false),
+            .ApcString => s.dispatch_apc(mut p),
+            _ => {}
+        }
+        s.enter_escape()
+        return
+    }
+    let c0 = b < 0x20
+    match s.state {
+        .Ground => assert false, // ground is handled by Parser.ground
+        .Escape => {
+            if c0 { Perform.execute(mut p, b) }
+            else if b <= 0x2f {
+                s.collect(b)
+                s.state = .EscapeIntermediate
+            }
+            else if b == 'P' { s.enter_params(.DcsEntry) }
+            else if b == '[' { s.enter_params(.CsiEntry) }
+            else if b == ']' || b == '_' {
+                s.osc.clear()
+                s.osc_overflow = false
+                s.state = if b == ']' { .OscString } else { .ApcString }
+            }
+            else if b == 'X' || b == '^' { s.state = .SosPmString }
+            else if b <= 0x7e { s.dispatch_esc(mut p, b) }
+        }
+        .EscapeIntermediate => {
+            if c0 { Perform.execute(mut p, b) }
+            else if b <= 0x2f { s.collect(b) }
+            else if b <= 0x7e { s.dispatch_esc(mut p, b) }
+        }
+        .CsiEntry | .CsiParam => {
+            if c0 { Perform.execute(mut p, b) }
+            else if b <= 0x2f {
+                s.collect(b)
+                s.state = .CsiIntermediate
+            }
+            else if b <= 0x3b {
+                s.param_byte(b)
+                s.state = .CsiParam
+            }
+            else if b <= 0x3f {
+                if s.state is .CsiEntry {
+                    s.collect(b)
+                    s.state = .CsiParam
+                } else { s.state = .CsiIgnore }
+            }
+            else if b <= 0x7e { s.dispatch_csi(mut p, b) }
+        }
+        .CsiIntermediate => {
+            if c0 { Perform.execute(mut p, b) }
+            else if b <= 0x2f { s.collect(b) }
+            else if b <= 0x3f { s.state = .CsiIgnore }
+            else if b <= 0x7e { s.dispatch_csi(mut p, b) }
+        }
+        .CsiIgnore => {
+            if c0 { Perform.execute(mut p, b) }
+            else if b >= 0x40 && b <= 0x7e { s.state = .Ground }
+        }
+        .DcsEntry | .DcsParam => {
+            if c0 {}
+            else if b <= 0x2f {
+                s.collect(b)
+                s.state = .DcsIntermediate
+            }
+            else if b <= 0x3b {
+                s.param_byte(b)
+                s.state = .DcsParam
+            }
+            else if b <= 0x3f {
+                if s.state is .DcsEntry {
+                    s.collect(b)
+                    s.state = .DcsParam
+                } else { s.state = .DcsIgnore }
+            }
+            else if b <= 0x7e { s.dispatch_hook(mut p, b) }
+        }
+        .DcsIntermediate => {
+            if c0 {}
+            else if b <= 0x2f { s.collect(b) }
+            else if b <= 0x3f { s.state = .DcsIgnore }
+            else if b <= 0x7e { s.dispatch_hook(mut p, b) }
+        }
+        .DcsPassthrough => { if b != 0x7f { Perform.put(mut p, b) } }
+        // Bytes >= 0x20 never get here: `osc_string` copies them in bulk.
+        .OscString => {
+            if b == 0x07 {
+                s.dispatch_osc(mut p, true)
+                s.state = .Ground
+                s.stop = Perform.paused(mut p)
+            }
+        }
+        .ApcString | .DcsIgnore | .SosPmString => {}
+    }
+}
+
+priv fn Parser.enter_escape(mut s: Parser) {
+    s.state = .Escape
+    s.intermediate_len = 0
+    s.ignoring = false
+}
+
+priv fn Parser.enter_params(mut s: Parser, state: State) {
+    s.state = state
+    s.params.clear()
+    s.param = 0
+    s.param_open = false
+    s.param_digits = false
+    s.param_sub = false
+    s.intermediate_len = 0
+    s.ignoring = false
+}
+
+priv fn Parser.collect(mut s: Parser, b: u8) {
+    let n = s.intermediate_len.to_u64()
+    if n >= MAX_INTERMEDIATES {
+        s.ignoring = true
+    } else {
+        s.intermediates[n] = b
+        s.intermediate_len += 1
+    }
+}
+
+priv fn Parser.intermediates(s: Parser) -> [u8] {
+    s.intermediates[..std.num.min(s.intermediate_len.to_u64(), MAX_INTERMEDIATES)]
+}
+
+priv fn Parser.param_byte(mut s: Parser, b: u8) {
+    if b == ';' { s.finish_param(false) }
+    else if b == ':' { s.finish_param(true) }
+    else {
+        s.param_digits = true
+        s.param = s.param.saturating_mul(10).saturating_add((b - '0').to_u16())
+        s.param_open = true
+    }
+}
+
+/// Closes the open parameter at a separator; `next_sub` when the separator was `:`.
+priv fn Parser.finish_param(mut s: Parser, next_sub: bool) {
+    if !s.param_digits { s.params.omit() }
+    s.param_digits = false
+    if !s.params.push(s.param, s.param_sub) { s.ignoring = true }
+    s.param = 0
+    s.param_sub = next_sub
+    s.param_open = true
+}
+
+priv fn Parser.close_params(mut s: Parser) {
+    if !s.param_open { return }
+    if !s.param_digits { s.params.omit() }
+    if !s.params.push(s.param, s.param_sub) { s.ignoring = true }
+}
+
+priv fn Parser.dispatch_csi<P: Perform>(mut s: Parser, mut p: P, action: u8) {
+    s.close_params()
+    Perform.csi_dispatch(mut p, s.params, s.intermediates(), s.ignoring, action)
+    s.state = .Ground
+    s.stop = Perform.paused(mut p)
+}
+
+priv fn Parser.dispatch_esc<P: Perform>(mut s: Parser, mut p: P, byte: u8) {
+    Perform.esc_dispatch(mut p, s.intermediates(), s.ignoring, byte)
+    s.state = .Ground
+    s.stop = Perform.paused(mut p)
+}
+
+/// `Parser::hook` in Rust, which would make `p.hook(..)` ambiguous here.
+priv fn Parser.dispatch_hook<P: Perform>(mut s: Parser, mut p: P, action: u8) {
+    s.close_params()
+    Perform.hook(mut p, s.params, s.intermediates(), s.ignoring, action)
+    s.state = .DcsPassthrough
+}
+
+// A checkpoint must not retain completed or cancelled clipboard payloads.
+priv fn Parser.release_string(mut s: Parser) {
+    if s.osc.cap() > OSC_KEEP_CAPACITY { s.osc = [] } else { s.osc.clear() }
+}
+
+priv fn Parser.dispatch_apc<P: Perform>(mut s: Parser, mut p: P) {
+    if !s.osc_overflow {
+        Perform.apc_dispatch(mut p, s.osc)
+        s.stop = Perform.paused(mut p)
+    }
+    s.release_string()
+}
+
+priv fn Parser.dispatch_osc<P: Perform>(mut s: Parser, mut p: P, bell_terminated: bool) {
+    if !s.osc_overflow {
+        Perform.osc_dispatch(mut p, s.osc, bell_terminated)
+        s.stop = Perform.paused(mut p)
+    }
+    s.release_string()
+}

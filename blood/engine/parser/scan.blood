@@ -1,0 +1,40 @@
+/// Scan for runs of printable ASCII, 16 bytes at a time.
+namespace engine.parser
+
+/// Length of the run of printable ASCII (`0x20..=0x7e`) at the start of `bytes`.
+@inline
+pub fn printable_run(bytes: [u8]) -> u64 {
+    let at: u64 = 0
+    while bytes.len() - at >= 16 {
+        let v = std.simd.u8x16.load(bytes, at)
+        let run = std.simd.boolx16.bitmask(std.simd.u8x16.in_range(v, 0x20, 0x7e))
+        if run != 0xffff { return at + (~run).trailing_zeros().to_u64() }
+        at += 16
+    }
+    while at < bytes.len() && bytes[at] >= 0x20 && bytes[at] <= 0x7e { at += 1 }
+    at
+}
+
+test "matches bytewise scan for every byte and position" {
+    let wrong: u64 = 0
+    for bad in 0..0x100u32 {
+        if bad >= 0x20 && bad < 0x7f { continue }
+        for pos in 0..40u64 {
+            let buf: Vec<u8> = Vec.filled(40, 'a')
+            buf[pos] = bad.to_u8()
+            if printable_run(buf) != pos { wrong += 1 }
+            // Bytes after the first stop must not change the result.
+            for after in [0x00u8, 0x1f, 0x20, 0x7f, 0x80, 0xff] {
+                let b2 = buf.clone()
+                for i in pos + 1..40 { b2[i] = after }
+                if printable_run(b2) != pos { wrong += 1 }
+            }
+        }
+    }
+    assert wrong == 0
+    for good in 0x20..0x7fu8 {
+        let run: Vec<u8> = Vec.filled(37, good)
+        assert printable_run(run) == 37
+    }
+    assert printable_run([]) == 0
+}

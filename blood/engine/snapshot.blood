@@ -66,9 +66,14 @@ pub fn Reader.tag(mut r: Reader) -> u8 fails { SnapshotError } { r.take(1)?[0] }
 /// A length, checked against the bytes left (every element takes at least one) and the budget.
 pub fn Reader.length(mut r: Reader, size: u64) -> u64 fails { SnapshotError } {
     let n: u64 = Wire.read(mut r)?
+    r.charge(n, size)?
+    n
+}
+
+/// Room for `n` elements of `size` bytes, checked against the bytes left and the budget.
+pub fn Reader.charge(mut r: Reader, n: u64, size: u64) fails { SnapshotError } {
     if n > r.left() { fail .Invalid }
     r.reserve(n.saturating_mul(size))?
-    n
 }
 
 pub fn Reader.reserve(mut r: Reader, bytes: u64) fails { SnapshotError } {
