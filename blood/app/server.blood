@@ -27,6 +27,10 @@ pub fn Term.share_handle(s: Term) -> Option<app.handle.Handle> {
     if s.handle is .Some(h) { .Some(h.share()) } else { .None }
 }
 
+pub fn Term.configure_server(s: Term) needs { app.tx.Sys } {
+    if s.client is .Some(client) { client.configure(s.dark, s.color_scheme()) }
+}
+
 priv fn present(tabs: [server.model.Tab], id: u32) -> bool {
     for t in tabs { if t.id == id { return true } }
     false
@@ -41,4 +45,27 @@ priv fn same_tree(old: [app.tabs.Tab], new: [server.model.Tab], id: u32) -> bool
 priv fn take_tab(mut tabs: Vec<app.tabs.Tab>, id: u32) -> Option<app.tabs.Tab> {
     for i in 0..tabs.len() { if tabs[i].id == id { return try tabs.remove(i) } }
     .None
+}
+
+/// What a pane shows of its terminal beside the grid.
+struct Looks {
+    size: (u16, u16) = NO_SIZE
+    badge: str = ""
+    pointer_shape: Option<engine.terminal.PointerShape> = .None
+    tab_color: Option<engine.terminal.Rgb> = .None
+    title: str = ""
+    cwd: Option<str> = .None
+}
+
+const NO_SIZE: (u16, u16) = (0, 0)
+
+/// Sets this window's policies on a terminal it starts to show, and reads how it looks.
+priv fn look_over(mut t: engine.terminal.Terminal, config: engine.config.Config, scheme: engine.terminal.ColorScheme) -> Looks {
+    t.set_clipboard_policy(config.clipboard)
+    t.set_security_policy(config.security)
+    t.set_color_scheme(scheme)
+    Looks {
+        size: (t.cols(), t.rows()), badge: t.badge().to_owned(), pointer_shape: t.pointer_shape(), tab_color: t.tab_color()
+        title: t.title().to_owned(), cwd: if t.cwd() is .Some(cwd) { .Some(cwd.to_owned()) } else { .None }
+    }
 }

@@ -61,6 +61,22 @@ pub fn config_changed(data: Option<std.ffi.Ptr<u8>>) {
 
 namespace app.app
 
+/// Gives every terminal the theme's colors, and tells programs that asked (mode 2031)
+/// whether it is dark or light.
+pub fn Term.apply_theme(mut s: Term) needs { app.tx.Sys } {
+    let palette = s.theme().terminal_palette()
+    let scheme = s.color_scheme()
+    for t in 0..s.tabs.len() {
+        for p in 0..s.tabs[t].panes.len() {
+            let _ = s.tabs[t].panes[p].backend.with_terminal { mut t =>
+                t.set_palette(palette.clone())
+                t.set_color_scheme(scheme)
+            }
+            s.tabs[t].panes[p].screen = app.screen.Screen {}
+        }
+    }
+}
+
 /// Whether the theme in use is dark or light.
 pub fn Term.color_scheme(s: Term) -> engine.terminal.ColorScheme { if app.backdrop.dark(s.theme()) { .Dark } else { .Light } }
 

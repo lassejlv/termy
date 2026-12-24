@@ -382,6 +382,13 @@ priv fn named(key: ui.KeyIn, mods: Mods, input: Input) -> Option<Key> {
     })
 }
 
+/// Whether the window may take a bound chord now: an old server manages its panes itself, and the
+/// find panel's chords are its own only while it is open.
+priv fn allowed(s: app.app.Term, action: engine.config.Action, searching: bool) -> bool {
+    if s.client is .Some(client) && client.legacy() && manages_panes(action, s.tab().panes.len()) { return false }
+    searching || !action.needs_search()
+}
+
 /// Shows or hides the tabs' numbers, and finds the link under the pointer again, when a modifier
 /// was pressed or released. Returns whether either changed.
 priv fn follow_modifier(mut s: app.app.Term, ev: KeyEvent) -> bool needs { app.tx.Sys } {

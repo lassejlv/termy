@@ -21,6 +21,18 @@ pub bundle Sys = {
     app.platform.default_terminal.Sys,
     app.reload.Symbols,
     app.server.Symbols,
+    engine.session.Sys,
+    server.cli.Symbols,
+    server.desktop.Symbols,
+    server.host.Symbols,
+    server.identity.Sys,
+    server.local.Symbols,
+    server.local.private.Sys,
+    server.local.unix.Sys,
+    server.logs.Symbols,
+    server.logs.Sys,
+    server.pane.Symbols,
+    server.recovery.directory.Sys,
 }
 
 pub struct Tx {
