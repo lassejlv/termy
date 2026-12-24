@@ -64,15 +64,15 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 
 ## Missing, by area
 
-**Tabs and titlebar.** The tab row is ordinary view code. On X11 the window manager draws the frame, as in the Rust app. Missing in the host: moving the window from our band, a frame on Wayland compositors without server decorations (GNOME), full-screen state, minimize, attention, the traffic lights' position. macOS native tabs open grouped (`tabbed: true`), but selecting, moving and the + button need `NSWindowTabGroup` calls.
+**Tabs and titlebar.** The tab row is ordinary view code. On X11 the window manager draws the frame, as in the Rust app. Missing in the host: moving the window from our band, a frame on Wayland compositors without server decorations (GNOME), full-screen state, minimize, attention, the traffic lights' position. macOS native tabs: `sh.join_tabs`, `select_tab`, `move_tab` and `tabs_in_titlebar`; the + button is `Note.NewTab`. `tabbed: true` gives a window the chrome of `hooks`: a clear titlebar, the traffic lights in the band, and `sh.start_drag` to move it.
 
-**Menus.** Context menus: `menus/fallback` is already the Linux path and ports as view code; `ui.kit.menu_with` exists if wanted. The macOS menu bar is fixed in `shell_mac.m` (it also owns Cmd+Q, Cmd+W, Cmd+M): the host must take items from the app and post a command event.
+**Menus.** Context menus: `menus/fallback` is already the Linux path and ports as view code; `ui.kit.menu_with` exists if wanted. The macOS menu bar is `ui.set_menu(items)`, by Rune's rules, and a pick is `Note.Menu`. Every chord of a `keys_first` item and of a standard Edit or Window item reaches the app as a key and nowhere else, so the app itself minimizes on Cmd+M and closes on Cmd+W when no binding takes them. Picks and Dock clicks also come while no window is open: `take_note` with host 0 has those.
 
-**Dialogs.** `MessageDialog` becomes plain data. Linux: `dialog/gtk` opens GTK 3 with `dlopen`; keep that as a C file of the app package behind one function. macOS: `NSAlert`, as a sheet, in the host.
+**Dialogs.** `MessageDialog` becomes plain data. Linux: `dialog/gtk` opens GTK 3 with `dlopen`; keep that as a C file of the app package behind one function. macOS: `ui.alert` (modal) and `sh.alert_sheet`, answered by `Note.Alert`.
 
 **System notifications.** macOS: `ui.desktop.notify`, without action buttons or a sound choice, which Termy uses. Linux: `ui.desktop` is a stub, so a small D-Bus client over `std.sys.Unix` for `org.freedesktop.Notifications`.
 
-**Dock and taskbar progress.** macOS: only a text badge; the bar needs a Dock tile view. Linux: the LauncherEntry signal, on the same D-Bus client. The Rust app has no tray icon.
+**Dock and taskbar progress.** macOS: `sh.set_taskbar`, the bar and the summed badge on the Dock icon. Linux: the LauncherEntry signal, on the same D-Bus client. The Rust app has no tray icon.
 
 **Appearance.** The system's light or dark setting is not reported: `effectiveAppearance` on macOS, the settings portal over the same D-Bus client on Linux. Window transparency and blur are missing on both.
 

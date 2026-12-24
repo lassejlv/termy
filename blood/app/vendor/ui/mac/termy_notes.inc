@@ -3,6 +3,19 @@
 // of shell_mac.m, which includes it before blood_ui_open; the .inc suffix keeps it in the native
 // object cache key. Main thread only, as AppKit is.
 
+// Strings from Blood, each ended by a zero byte.
+static NSArray<NSString *> *mac_strings(const uint8_t *bytes, uint64_t len) {
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    uint64_t from = 0u;
+    for (uint64_t i = 0u; i < len; i++) {
+        if (bytes[i] != 0u) continue;
+        NSString *string = [[NSString alloc] initWithBytes:bytes + from length:(NSUInteger)(i - from) encoding:NSUTF8StringEncoding];
+        [out addObject:string ?: @""];
+        from = i + 1u;
+    }
+    return out;
+}
+
 // --- Notes -----------------------------------------------------------------------------------
 
 // Notes for a window that is not open yet: a launch by a link or a file comes before the first one.

@@ -449,14 +449,6 @@ static void mac_first_show(MacShell *s) {
     if (full && (s->window.styleMask & NSWindowStyleMaskFullScreen) == 0u) [s->window toggleFullScreen:nil];
 }
 
-// As the window closes: detach_appkit drops what ARC keeps in a MacShell.
-static void mac_detach(MacShell *s) {
-    [s->frame_watch stop];
-    s->frame_watch = nil;
-    s->press_event = nil;
-    s->notes = nil;
-}
-
 // The app's bundle names it to the desktop; this is what its tab groups go by.
 static NSString *g_app_id = nil;
 

@@ -7,8 +7,7 @@
 //   later, found at run time so any SDK builds it, a behind-window NSVisualEffectView before, and a
 //   frosted NSVisualEffectView under it
 // - External texture slots an app binds live textures to (blood_mac_set_external_texture)
-// - Real NSMenu named for the app: App (Quit), Edit (Undo/Redo/Cut/Copy/Paste/Select All),
-//   View (Enter Full Screen), and Window (Minimize/Zoom/Close)
+// - Termy: a menu bar with the app's items beside the standard Edit and Window ones (termy_menu.inc)
 // - inLiveResize synchronous presentsWithTransaction = YES (steady state async)
 // - CADisplayLink paused automatically when any_active == false (0 wakeups idle!)
 // - Headless offscreen Metal mode (--headless-render <png> [--frames N]); silent/inbox-only by
@@ -79,6 +78,7 @@ static OSType mac_next_hotkey_signature(void) {
 @class UiAppDelegate;
 @class UiWinDelegate;
 @class UiFrameWatch;
+@class UiTabBarWatch;
 
 // One registered hotkey; a headless host keeps the id with no Carbon ref.
 typedef struct HotkeySlot {
@@ -216,6 +216,16 @@ typedef struct MacShell {
     NSMutableArray<NSData *> *notes;
     // Termy: tells of every move and change of state (termy_window.inc).
     UiFrameWatch      *frame_watch;
+    // Termy: see-through, and the material behind it all (termy_app.inc).
+    bool               transparent;
+    bool               backdrop;
+    NSVisualEffectView *backdrop_view;
+    // Termy: keeps the native tab bar in the titlebar.
+    UiTabBarWatch     *tab_bar_watch;
+    // Termy: this window's part of the Dock tile: 0 no bar, 1 at a percent, 2 busy, 3 paused, 4 failed.
+    uint64_t           dock_state;
+    uint64_t           dock_percent;
+    uint64_t           dock_count;
     // Termy: how the window opened (blood_ui_next_window).
     bool               open_inactive;
     bool               open_maximized;
@@ -237,16 +247,10 @@ typedef struct MacShell {
 
 static UiHostTable     g_shells = UI_HOST_TABLE_INIT;
 static UiAppDelegate  *g_app_delegate = nil;
-static NSMenu         *g_edit_menu = nil;
-static NSMenuItem     *g_close_menu_item = nil;
-static bool            g_close_menu_tabbed = false;
-static bool            g_close_menu_desired = false;
-static bool            g_close_menu_syncing = false;
-static void sync_close_menu_item(bool tabbed);
-static void sync_close_menu_for_key_window(NSWindow *ignoring);
 static void mac_note_app(uint32_t kind, int32_t a, int32_t b, NSArray<NSString *> *strings);
 static void mac_watch_appearance(void);
 static void mac_detach(MacShell *s);
+static void build_native_menus(void);
 static bool            g_app_inited = false;
 static int32_t         g_launch_prev_pid = 0;
 static UiShellWake     g_wake_pending = UI_SHELL_WAKE_INIT;
@@ -2084,8 +2088,6 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
 }
 - (void)windowDidResignKey:(NSNotification *)n {
     (void)n;
-    NSWindow *win = nil;
-    bool resync = false;
     {
         BORROW_SHELL(s, self.shellHandle);
         if (s) {
@@ -2094,28 +2096,20 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
             s->pointer_on_sibling = false;
             s->control_click = false;
             memset(s->keys_down, 0, sizeof(s->keys_down));
-            win = s->window;
-            resync = s->tabbed || g_close_menu_tabbed || g_close_menu_desired;
             inbox_push(s, (HostEvent){ .kind = UI_EV_BLUR, .t_ns = shell_now_ns(s) });
             post_wakeup_event();
         }
     }
-    if (resync) sync_close_menu_for_key_window(win);
 }
 - (void)windowDidBecomeKey:(NSNotification *)n {
     (void)n;
-    bool have = false;
-    bool tabbed = false;
     {
         BORROW_SHELL(s, self.shellHandle);
         if (s) {
-            have = true;
-            tabbed = s->tabbed;
             inbox_push(s, (HostEvent){ .kind = UI_EV_FOCUS, .t_ns = shell_now_ns(s) });
             post_wakeup_event();
         }
     }
-    if (have) sync_close_menu_item(tabbed);
 }
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     (void)sender;
@@ -2136,18 +2130,13 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
 // Fallback if AppKit closes a window without consulting windowShouldClose: (e.g. direct close).
 - (void)windowWillClose:(NSNotification *)n {
     (void)n;
-    NSWindow *win = nil;
-    bool resync = false;
     {
         BORROW_SHELL(s, self.shellHandle);
         if (s) {
-            win = s->window;
-            resync = s->tabbed || g_close_menu_tabbed || g_close_menu_desired;
             inbox_push_quit(s);
             post_wakeup_event();
         }
     }
-    if (resync) sync_close_menu_for_key_window(win);
 }
 - (void)onDisplayLink:(id)link {
     BORROW_SHELL(s, self.shellHandle);
@@ -2199,7 +2188,6 @@ static void detach_appkit(MacShell *s) {
     if ([s->metal_view isKindOfClass:[UiMetalView class]]) ((UiMetalView *)s->metal_view).shellHandle = 0uLL;
     if ([s->overlay_metal_view isKindOfClass:[UiOverlayMetalView class]]) ((UiOverlayMetalView *)s->overlay_metal_view).shellHandle = 0uLL;
     if (s->window) {
-        if (s->tabbed || g_close_menu_tabbed || g_close_menu_desired) sync_close_menu_for_key_window(s->window);
         s->window.delegate = nil;
         [s->window orderOut:nil];
         [s->window close];
@@ -2218,139 +2206,16 @@ static void detach_appkit(MacShell *s) {
     s->frost_view = nil;
 }
 
-// Installs standard macOS App, Edit, View, and Window menus. Edit items target the first responder
-// (target = nil) so embedded native subviews (e.g. WKWebView, NSTextView) and auxiliary NSWindows
-// receive standard Cmd+Z/X/C/V/A shortcuts through [NSApp sendEvent:].
-static void build_native_menus(UiAppDelegate *del, NSString *title) {
-    NSMenu *menubar = [[NSMenu alloc] init];
-    [NSApp setMainMenu:menubar];
-
-    NSMenuItem *appItem = [[NSMenuItem alloc] init];
-    [menubar addItem:appItem];
-    NSMenu *appMenu = [[NSMenu alloc] initWithTitle:title];
-    [appMenu addItemWithTitle:[@"Hide " stringByAppendingString:title] action:@selector(hide:) keyEquivalent:@"h"];
-    NSMenuItem *hideOthers = [appMenu addItemWithTitle:@"Hide Others" action:@selector(hideOtherApplications:) keyEquivalent:@"h"];
-    hideOthers.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
-    [appMenu addItemWithTitle:@"Show All" action:@selector(unhideAllApplications:) keyEquivalent:@""];
-    [appMenu addItem:[NSMenuItem separatorItem]];
-    [appMenu addItemWithTitle:[@"Quit " stringByAppendingString:title] action:@selector(cmdQuit:) keyEquivalent:@"q"].target = del;
-    [appItem setSubmenu:appMenu];
-
-    NSMenuItem *editItem = [[NSMenuItem alloc] init];
-    [menubar addItem:editItem];
-    NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
-    [editMenu addItemWithTitle:@"Undo" action:@selector(undo:) keyEquivalent:@"z"];
-    NSMenuItem *redo = [editMenu addItemWithTitle:@"Redo" action:@selector(redo:) keyEquivalent:@"z"];
-    redo.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
-    [editMenu addItem:[NSMenuItem separatorItem]];
-    [editMenu addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
-    [editMenu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
-    [editMenu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
-    [editMenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
-    [editItem setSubmenu:editMenu];
-    g_edit_menu = editMenu;
-
-    NSMenuItem *viewItem = [[NSMenuItem alloc] init];
-    [menubar addItem:viewItem];
-    NSMenu *viewMenu = [[NSMenu alloc] initWithTitle:@"View"];
-    NSMenuItem *full = [viewMenu addItemWithTitle:@"Enter Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"];
-    full.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagControl;
-    [viewItem setSubmenu:viewMenu];
-
-    NSMenuItem *winItem = [[NSMenuItem alloc] init];
-    [menubar addItem:winItem];
-    NSMenu *winMenu = [[NSMenu alloc] initWithTitle:@"Window"];
-    [winMenu addItemWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
-    [winMenu addItemWithTitle:@"Zoom" action:@selector(performZoom:) keyEquivalent:@""];
-    g_close_menu_item = [winMenu addItemWithTitle:@"Close" action:@selector(performClose:) keyEquivalent:@"w"];
-    g_close_menu_tabbed = false;
-    g_close_menu_desired = false;
-    [winItem setSubmenu:winMenu];
-    [NSApp setWindowsMenu:winMenu];
-}
-
-// Keeps Window -> Close in sync with the key window's `tabbed` flag: when true, moves it to
-// Close Window (Cmd+Shift+W) so Cmd+W reaches the app as EV_KEY to close a tab. Only writes on
-// transitions so apps without `tabbed` windows that customize the menu item keep their binding.
-// Loops under `g_close_menu_syncing` so synchronous NSMenuDidChangeItemNotification observers
-// that re-enter `sync_close_menu_item` converge on the latest requested state.
-static void sync_close_menu_item(bool tabbed) {
-    if (!g_close_menu_item) return;
-    g_close_menu_desired = tabbed;
-    if (g_close_menu_syncing || g_close_menu_tabbed == g_close_menu_desired) return;
-    g_close_menu_syncing = true;
-    while (g_close_menu_tabbed != g_close_menu_desired) {
-        bool want = g_close_menu_desired;
-        g_close_menu_tabbed = want;
-        g_close_menu_item.title = want ? @"Close Window" : @"Close";
-        // Uppercase @"W" with Command|Shift matches both CGEvent-backed and synthetic
-        // [NSEvent keyEventWithType:] events; lowercase @"w" + Command|Shift inverts synthetic matching.
-        g_close_menu_item.keyEquivalent = want ? @"W" : @"w";
-        g_close_menu_item.keyEquivalentModifierMask = want
-            ? (NSEventModifierFlagCommand | NSEventModifierFlagShift)
-            : NSEventModifierFlagCommand;
-    }
-    g_close_menu_syncing = false;
-}
-
-static void sync_close_menu_for_key_window(NSWindow *ignoring) {
-    NSWindow *kw = [NSApp keyWindow];
-    if (!kw || kw == ignoring) {
-        sync_close_menu_item(false);
-        return;
-    }
-    bool tabbed = false;
-    {
-        uint64_t kh = 0uLL;
-        MacShell *ks __attribute__((cleanup(shell_borrow_cleanup))) = borrow_shell_for_nswindow(kw, &kh);
-        tabbed = (ks != NULL && ks->tabbed);
-    }
-    sync_close_menu_item(tabbed);
-}
-
-static bool event_is_close_key(NSEvent *e) {
-    NSString *ign = e.charactersIgnoringModifiers;
-    if (ign.length > 0) {
-        unichar c = [ign characterAtIndex:0];
-        if (c == 'w' || c == 'W') return true;
-    }
-    NSString *base = [e charactersByApplyingModifiers:0];
-    if (base.length > 0) {
-        unichar c = [base characterAtIndex:0];
-        if (c == 'w' || c == 'W') return true;
-    }
-    return e.keyCode == 13; // kVK_ANSI_W: covers non-Latin layouts where AppKit falls back to ANSI keyCode.
-}
-
-// Dispatches a Cmd key equivalent through the main menu bar, skipping the Edit submenu when a
-// Blood view (or an active Blood overlay) owns the key so Cmd+Z/X/C/V/A stay routed to Blood
-// fields rather than being swallowed by AppKit or an obscured hosted sibling view. When
-// `skip_close_key` is true (a Cmd chord addressed to a non-key tabbed window), skips the Window
-// submenu on W/keyCode 13 without mutating `g_close_menu_item` or closing the key window.
-static bool menu_bar_perform_key(NSEvent *e, bool skip_close_key) {
-    NSMenu *bar = [NSApp mainMenu];
-    if (!bar || !e || e.type != NSEventTypeKeyDown) return false;
-    NSMenu *skip_menu = (skip_close_key && g_close_menu_item && event_is_close_key(e))
-        ? g_close_menu_item.menu : nil;
-    for (NSMenuItem *top in bar.itemArray) {
-        NSMenu *sub = top.submenu;
-        if (!sub || sub == g_edit_menu || sub == skip_menu) continue;
-        if ([sub performKeyEquivalent:e]) return true;
-    }
-    return false;
-}
-
-static void ensure_app_initialized(NSString *title) {
+static void ensure_app_initialized(void) {
     if (g_app_inited) return;
     // Termy: AppKit cannot restore these windows, and while it looks for saved ones it holds the
     // first window back, so it is told not to. The person's own setting still wins.
     [[NSUserDefaults standardUserDefaults] registerDefaults:@{ @"ApplePersistenceIgnoreState" : @YES }];
     [NSApplication sharedApplication];
-    NSWindow.allowsAutomaticWindowTabbing = NO;
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     g_app_delegate = [[UiAppDelegate alloc] init];
     [NSApp setDelegate:g_app_delegate];
-    build_native_menus(g_app_delegate, title);
+    build_native_menus(); // Termy: termy_menu.inc
     [NSApp finishLaunching];
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
     pid_t self_pid = getpid();
@@ -2389,6 +2254,8 @@ static void print_percentiles(const char *label, uint64_t *arr, uint32_t n) {
 
 #include "termy_notes.inc"
 #include "termy_window.inc"
+#include "termy_menu.inc"
+#include "termy_app.inc"
 
 uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
     MacShell *s = calloc(1, sizeof(MacShell));
@@ -2486,7 +2353,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
             : nil;
         // A title that is not UTF-8 still names the window: the process's own name stands in.
         if (!tstr || tstr.length == 0) tstr = [[NSProcessInfo processInfo] processName];
-        ensure_app_initialized(tstr);
+        ensure_app_initialized();
         s->launch_prev_pid = g_launch_prev_pid;
 
         UiWinDelegate *del = [[UiWinDelegate alloc] init];
@@ -2525,7 +2392,11 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
             NSWindowStyleMask mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                      NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable |
                                      NSWindowStyleMaskFullSizeContentView;
-            win = [[NSWindow alloc] initWithContentRect:rect styleMask:mask backing:NSBackingStoreBuffered defer:NO];
+            // Termy: a tabbed window groups with the app's others and has a + in its tab bar.
+            Class made = s->tabbed ? [UiTabWindow class] : [NSWindow class];
+            win = [[made alloc] initWithContentRect:rect styleMask:mask backing:NSBackingStoreBuffered defer:NO];
+            if (s->tabbed) win.tabbingIdentifier = g_app_id ?: ([NSBundle mainBundle].bundleIdentifier ?: app_name());
+            else win.tabbingMode = NSWindowTabbingModeDisallowed;
             win.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
             win.titlebarAppearsTransparent = YES;
             win.titleVisibility = NSWindowTitleHidden;
@@ -2566,6 +2437,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         } else {
             next_window_place(win);
             if (g_next_window.set) {
+                s->transparent = g_next_window.transparent;
                 s->open_inactive = g_next_window.inactive;
                 s->open_maximized = g_next_window.maximized;
                 s->open_full_screen = g_next_window.full_screen;
@@ -2641,6 +2513,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
             s->frame_watch = [[UiFrameWatch alloc] initWithWindow:win shell:handle];
             [mv registerForDraggedTypes:mac_dragged_types()];
         }
+        if (s->transparent) apply_backdrop(s);
         if (s->w_pt != asked_w || s->h_pt != asked_h) {
             s->ev_w_16 = (int32_t)(s->w_pt * 16u);
             s->ev_h_16 = (int32_t)(s->h_pt * 16u);
@@ -3415,18 +3288,11 @@ static uint64_t blood_ui_poll_impl(
                             tl_live_poll.in_appkit_send = false;
                         }
                     } else if (t == NSEventTypeKeyDown && shell_key_goes_to_sibling(dst, has_sibling, overlay_active)) {
-                        bool pass_close = dst->tabbed;
-                        bool is_key = (e.window == [NSApp keyWindow]);
-                        bool suppress_nonkey_close = !is_key && pass_close
-                            && (translate_mods(e.modifierFlags) & 1u) != 0 && event_is_close_key(e);
                         end_shell_borrow(dst);
                         dst = NULL;
-                        if (is_key) sync_close_menu_item(pass_close);
-                        if (!suppress_nonkey_close) {
-                            tl_live_poll.in_appkit_send = true;
-                            [NSApp sendEvent:e];
-                            tl_live_poll.in_appkit_send = false;
-                        }
+                        tl_live_poll.in_appkit_send = true;
+                        [NSApp sendEvent:e];
+                        tl_live_poll.in_appkit_send = false;
                     } else if (t == NSEventTypeKeyDown) {
                         uint32_t mods = translate_mods(e.modifierFlags);
                         uint32_t key_mods = key_event_mods(e.modifierFlags) | (e.isARepeat ? UI_MOD_REPEAT : 0u);
@@ -3434,18 +3300,15 @@ static uint64_t blood_ui_poll_impl(
                         int32_t hw_kc = key_bits(e);
                         // Termy: an Option key acting as Alt makes a chord, and composes nothing.
                         bool alt_chord = option_is_alt(dst, e.modifierFlags);
-                        // A Cmd chord the menu bar owns (Quit, Enter Full Screen, Minimize, Close) runs there
-                        // and nowhere else; Edit chords stay with Blood fields when no hosted sibling owns focus.
+                        // Termy: a Cmd chord of the menu bar that is not the app's to see first (Hide, Enter
+                        // Full Screen) runs there and nowhere else; every other one is the app's.
                         // Release borrow before menu dispatch and re-borrow afterward in case the window closed.
                         bool by_menu = false;
                         if ((mods & 1u) != 0) {
-                            bool pass_close = dst->tabbed;
-                            bool is_key = (e.window == [NSApp keyWindow]);
                             end_shell_borrow(dst);
                             dst = NULL;
-                            if (is_key) sync_close_menu_item(pass_close);
                             tl_live_poll.in_appkit_send = true;
-                            by_menu = menu_bar_perform_key(e, !is_key && pass_close);
+                            by_menu = menu_bar_perform_key(e);
                             tl_live_poll.in_appkit_send = false;
                             if (!by_menu) dst = borrow_shell(dst_handle);
                         }
