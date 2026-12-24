@@ -230,6 +230,11 @@ uint64_t ui_gpu_render_scene(
     const ClipRect *clips, uint32_t clip_count,
     float sidebar_w_pt
 );
+// Termy: draw on nothing instead of the opaque backing, for a compositor to show what is behind the
+// window. Takes effect with the next frame; only where the surface can (an X11 window needs a visual
+// with alpha), and always offscreen.
+void     ui_gpu_set_transparent(UiGpu *g, bool on);
+bool     ui_gpu_can_be_transparent(const UiGpu *g);
 bool     ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
 uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h);
 void     ui_gpu_release_image(UiGpu *g, uint32_t image);

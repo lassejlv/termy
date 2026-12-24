@@ -102,6 +102,9 @@ struct UiGpu {
     WGPUTextureFormat   surface_fmt;
     WGPUTextureFormat   view_fmt;
     WGPUCompositeAlphaMode alpha_mode;
+    // Termy: the surface can be composited by its alpha, and the window asked for that.
+    bool                premultiplied;
+    bool                transparent;
     bool                surface_ok;
     bool                surface_configured;
     bool                headless;
@@ -274,8 +277,8 @@ static WGPUTextureFormat unorm_of(WGPUTextureFormat f) {
 }
 
 // Termy: picks the swapchain format (a plain 8-bit one, or an sRGB one drawn through a plain view of
-// it, so blending happens in encoded sRGB as in Rune) and
-// an opaque alpha mode, before any pipeline is made for that format.
+// it, so blending happens in encoded sRGB as in Rune) and an opaque alpha mode, before any pipeline
+// is made for that format.
 static void choose_surface_format(UiGpu *g) {
     WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT;
     if (wgpuSurfaceGetCapabilities(g->surface, g->adapter, &caps) != WGPUStatus_Success) return;
@@ -293,9 +296,24 @@ static void choose_surface_format(UiGpu *g) {
     }
     g->alpha_mode = WGPUCompositeAlphaMode_Auto;
     for (size_t i = 0; i < caps.alphaModeCount; i++) {
-        if (caps.alphaModes[i] == WGPUCompositeAlphaMode_Opaque) { g->alpha_mode = WGPUCompositeAlphaMode_Opaque; break; }
+        if (caps.alphaModes[i] == WGPUCompositeAlphaMode_Opaque) g->alpha_mode = WGPUCompositeAlphaMode_Opaque;
+        if (caps.alphaModes[i] == WGPUCompositeAlphaMode_Premultiplied) g->premultiplied = true;
     }
     wgpuSurfaceCapabilitiesFreeMembers(caps);
+}
+
+bool ui_gpu_can_be_transparent(const UiGpu *g) {
+    return g && (g->headless || g->premultiplied);
+}
+
+// Where the surface cannot be, the window stays opaque.
+void ui_gpu_set_transparent(UiGpu *g, bool on) {
+    if (!g) return;
+    on = on && ui_gpu_can_be_transparent(g);
+    if (g->transparent == on) return;
+    g->transparent = on;
+    // The next frame configures the swapchain again, for the other alpha mode.
+    g->surface_ok = false;
 }
 
 // Like present, set/cancel on the owner thread. No hook survives a successful draw.
@@ -333,7 +351,7 @@ static bool configure_targets(UiGpu *g) {
     cfg.height = ph;
     cfg.viewFormatCount = g->view_fmt != g->surface_fmt ? 1 : 0;
     cfg.viewFormats = &g->view_fmt;
-    cfg.alphaMode = g->alpha_mode;
+    cfg.alphaMode = g->transparent ? WGPUCompositeAlphaMode_Premultiplied : g->alpha_mode;
     cfg.presentMode = WGPUPresentMode_Fifo;
     wgpuSurfaceConfigure(g->surface, &cfg);
     g->px_w = pw; g->px_h = ph;
@@ -1040,7 +1058,7 @@ uint64_t ui_gpu_render_scene(
     ca.view = view;
     ca.loadOp = WGPULoadOp_Clear;
     ca.storeOp = WGPUStoreOp_Store;
-    ca.clearValue = g->post_next ? (WGPUColor){0} : (WGPUColor){ 22.0 / 255.0, 22.0 / 255.0, 24.0 / 255.0, 1.0 };
+    ca.clearValue = g->post_next || g->transparent ? (WGPUColor){0} : (WGPUColor){ 22.0 / 255.0, 22.0 / 255.0, 24.0 / 255.0, 1.0 };
     WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
     rpd.colorAttachmentCount = 1;
     rpd.colorAttachments = &ca;
@@ -1550,6 +1568,13 @@ bool ui_gpu_save_png(UiGpu *g, const char *path) {
 bool ui_gpu_post_next(UiGpu *g, UiLinuxPostPass fn, void *ctx) {
     (void)g; (void)fn; (void)ctx;
     return false;
+}
+bool ui_gpu_can_be_transparent(const UiGpu *g) {
+    (void)g;
+    return false;
+}
+void ui_gpu_set_transparent(UiGpu *g, bool on) {
+    (void)g; (void)on;
 }
 uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap) {
     (void)g; (void)dst; (void)dst_cap;
