@@ -140,7 +140,8 @@ priv fn update_notice(s: app.app.Term, notice: app.updates.Notice, blur: app.bac
             v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                 v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                     // Rune draws a title wider than the notice past its column rather than cut it.
-                    app.el.text(mut v, "title", title, title_style, fg)
+                    let long = ui.Sizing.fixed(app.el.advance(mut v, title, title_style).ceil())
+                    app.el.text_in(mut v, "title", title, title_style, fg, long)
                     if !detail.is_empty() {
                         v.col("detail", ui.Box { w: .Fill, h: .Hug }) { mut v =>
                             for i in 0..detail.len() { app.el.text_in(mut v, "line-$i", detail[i], meta, muted, .Fill) }
