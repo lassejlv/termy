@@ -152,43 +152,82 @@ priv fn Event.payload(e: Event) -> u64 {
 /// one supersedes is dropped, else the oldest event.
 @derive(Default)
 pub struct Events {
-    queue: Vec<Event> = [],
+    /// The queued events, in any order: `order` has theirs. Rust shifts its `VecDeque` on every
+    /// drop, which costs Blood four times as much, so a full queue moves two events instead.
+    slots: Vec<Event> = [],
+    /// One entry per event, oldest first: `SUPERSEDED`, the supersede key or `NO_KEY`, the slot.
+    order: Vec<u32> = [],
     mirrored: bool = false,
     image_file: bool = false,
-    /// Payload bytes in `queue`.
+    /// Payload bytes in `slots`.
     bytes: u64 = 0,
 }
+
+/// A later event has the same key.
+const SUPERSEDED: u32 = 1 << 31
+const SLOT_BITS: u32 = 8
+const SLOT_MASK: u32 = 0xff
+/// Above every [`Event.supersede_key`].
+const NO_KEY: u32 = 0xffff
 
 pub fn Events.push(mut e: Events, move event: Event) { if !e.mirrored { e.deliver(move event) } }
 
 pub fn Events.deliver(mut e: Events, move event: Event) {
     e.bytes += event.payload()
-    e.queue.push(move event)
-    while e.queue.len() > MAX_EVENTS || e.bytes > MAX_EVENT_BYTES {
-        let i = e.oldest_superseded() ?? 0
-        let .Some(dropped) = e.queue.try_remove(i) else { return }
-        e.bytes -= dropped.payload()
-    }
+    let key = if event.supersede_key() is .Some(key) { key.to_u32() } else { NO_KEY }
+    if key != NO_KEY { e.supersede(key) }
+    e.order.push(key << SLOT_BITS | e.slots.len().to_u32())
+    e.slots.push(move event)
+    while e.slots.len() > MAX_EVENTS || e.bytes > MAX_EVENT_BYTES { e.drop_oldest() }
 }
 
 pub fn Events.drain(mut e: Events) -> Vec<Event> {
     e.bytes = 0
-    std.mem.take(mut e.queue)
+    let order = std.mem.take(mut e.order)
+    let slots = std.mem.take(mut e.slots)
+    let sorted = true
+    for i in 0..order.len() { if (order[i] & SLOT_MASK).to_u64() != i { sorted = false } }
+    if sorted { return slots }
+    let out: Vec<Event> = Vec.with_capacity(slots.len())
+    for entry in order { out.push(std.mem.replace(mut slots[(entry & SLOT_MASK).to_u64()], .Bell)) }
+    out
 }
 
-priv fn Events.oldest_superseded(e: Events) -> Option<u64> {
-    let seen: [u64; 12] = [0; 12]
-    let oldest: Option<u64> = .None
-    let i = e.queue.len()
+/// Marks the latest event with `key`; the ones before it are marked already.
+priv fn Events.supersede(mut e: Events, key: u32) {
+    let i = e.order.len()
     while i > 0 {
         i -= 1
-        if e.queue[i].supersede_key() is .Some(key) {
-            let bit = 1u64 << (key % 64)
-            if seen[key / 64] & bit != 0 { oldest = .Some(i) }
-            seen[key / 64] |= bit
+        if e.order[i] >> SLOT_BITS == key {
+            e.order[i] |= SUPERSEDED
+            return
         }
     }
-    oldest
+}
+
+/// Drops the oldest superseded event, else the oldest.
+priv fn Events.drop_oldest(mut e: Events) {
+    let n = e.order.len()
+    let at: u64 = 0
+    while at < n && e.order[at] & SUPERSEDED == 0 { at += 1 }
+    if at == n { at = 0 }
+    let slot = e.order[at] & SLOT_MASK
+    e.order.copy_within(at, at + 1, n - at - 1)
+    e.order.truncate(n - 1)
+    // The last slot's event moves into the free one.
+    let last = (n - 1).to_u32()
+    if slot != last {
+        let i = n - 1
+        while i > 0 {
+            i -= 1
+            if e.order[i] & SLOT_MASK == last {
+                e.order[i] = e.order[i] & ~SLOT_MASK | slot
+                break
+            }
+        }
+    }
+    let .Ok(dropped) = try e.slots.swap_remove(slot.to_u64()) else { return }
+    e.bytes -= dropped.payload()
 }
 
 /// Marks this terminal as a display mirror. Only the owner may open program-

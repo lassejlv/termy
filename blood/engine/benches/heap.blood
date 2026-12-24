@@ -1,0 +1,19 @@
+/// Memory in use. Blood's runtime keeps small blocks in pages it maps itself and leaves large ones
+/// to the C allocator, and `std.perf.heap_bytes` only grows, so this asks the system. Rust's tests
+/// count in a global allocator instead.
+namespace engine.benches.heap
+
+/// Resident bytes once freed memory went back to the system.
+pub fn live() -> u64 {
+    let _ = std.mem.trim_heap()
+    std.perf.rss_bytes() ?? 0
+}
+
+test "memory in use grows and shrinks" {
+    let before = live()
+    let block: Vec<u8> = Vec.filled(64 << 20, 1)
+    let held = live()
+    assert held - before >= 60 << 20 && block[5] == 1
+    let _ = move block
+    assert held - live() >= 60 << 20
+}

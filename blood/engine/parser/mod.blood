@@ -285,6 +285,10 @@ priv fn Parser.ground<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], from: u6
         } else if b == 0x1b {
             if i + 1 >= bytes.len() || bytes[i + 1] != '[' {
                 s.enter_escape()
+                if i + 1 < bytes.len() && bytes[i + 1] == ']' {
+                    s.enter_string(.OscString)
+                    return i + 2
+                }
                 return i + 1
             }
             if s.csi_complete(mut p, bytes, i + 2) is .Some(end) {
@@ -486,11 +490,7 @@ priv fn Parser.step<P: Perform>(mut s: Parser, mut p: P, b: u8) {
             }
             else if b == 'P' { s.enter_params(.DcsEntry) }
             else if b == '[' { s.enter_params(.CsiEntry) }
-            else if b == ']' || b == '_' {
-                s.osc.clear()
-                s.osc_overflow = false
-                s.state = if b == ']' { .OscString } else { .ApcString }
-            }
+            else if b == ']' || b == '_' { s.enter_string(if b == ']' { .OscString } else { .ApcString }) }
             else if b == 'X' || b == '^' { s.state = .SosPmString }
             else if b <= 0x7e { s.dispatch_esc(mut p, b) }
         }
@@ -568,6 +568,12 @@ priv fn Parser.enter_escape(mut s: Parser) {
     s.state = .Escape
     s.intermediate_len = 0
     s.ignoring = false
+}
+
+priv fn Parser.enter_string(mut s: Parser, state: State) {
+    s.osc.clear()
+    s.osc_overflow = false
+    s.state = state
 }
 
 priv fn Parser.enter_params(mut s: Parser, state: State) {

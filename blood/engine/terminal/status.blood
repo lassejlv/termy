@@ -269,14 +269,30 @@ pub fn Terminal.drop_running_status(mut t: Terminal) {
     if t.status.drop_running() { t.events.push(.ProgramStatus) }
 }
 
-priv fn status_value_byte(b: u8) -> bool {
-    std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == ',' || b == '+' || b == '/' || b == '=' || b == '-'
+const KEY_BYTE: u8 = 1
+const ID_BYTE: u8 = 2
+const VALUE_BYTE: u8 = 4
+
+/// Which of the three classes above each byte is in.
+const STATUS_CLASS: [u8; 256] = status_classes()
+
+priv fn status_classes() -> [u8; 256] {
+    let t: [u8; 256] = [0; 256]
+    for i in 0..t.len() {
+        let b = i.to_u8()
+        let id = std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '+' || b == '-'
+        if std.text.is_ascii_lower(b) { t[i] |= KEY_BYTE }
+        if id { t[i] |= ID_BYTE }
+        if id || b == ',' || b == '/' || b == '=' { t[i] |= VALUE_BYTE }
+    }
+    t
 }
 
 @inline
-priv fn all_bytes(s: [u8], ok: (u8) -> bool) -> bool {
-    for b in s { if !ok(b) { return false } }
-    true
+priv fn all_bytes(s: [u8], class: u8) -> bool {
+    let common = class
+    for b in s { common &= STATUS_CLASS[b.to_u64()] }
+    common != 0
 }
 
 /// The report in `body`, or `.None` when it must be ignored whole.
@@ -297,19 +313,16 @@ priv fn parse_report(body: [u8]) -> Option<StatusReport> {
         let .Some(eq) = std.bytes.find_byte_opt(pair, '=') else { continue }
         let key = trim_ascii(pair[..eq])
         let value = trim_ascii(pair[eq + 1..])
-        if key.is_empty() || !all_bytes(key, std.text.is_ascii_lower) { continue }
+        if key.is_empty() || !all_bytes(key, KEY_BYTE) { continue }
         if key.len() > STATUS_MAX_KEY { return .None }
-        if !all_bytes(value, status_value_byte) { continue }
-        match utf8(key) ?? "" {
-            "state" => state = .Some(value),
-            "id" => id = .Some(value),
-            "kind" => kind = value,
-            "progress" => progress = value,
-            "app" => app = value,
-            "title" => title = .Some(value),
-            "msg" => msg = .Some(value),
-            _ => {}
-        }
+        if !all_bytes(value, VALUE_BYTE) { continue }
+        if key == b"state" { state = .Some(value) }
+        else if key == b"id" { id = .Some(value) }
+        else if key == b"kind" { kind = value }
+        else if key == b"progress" { progress = value }
+        else if key == b"app" { app = value }
+        else if key == b"title" { title = .Some(value) }
+        else if key == b"msg" { msg = .Some(value) }
     }
     let .Some(state) = state else { return .None }
     let parsed: Option<StatusState> = match utf8(state) ?? "" {
@@ -326,7 +339,7 @@ priv fn parse_report(body: [u8]) -> Option<StatusReport> {
     let .Some(state) = parsed else { return .Some(.Clear(id)) }
     if app.len() > MAX_APP { return .None }
     let record = StatusRecord { id, state }
-    if !app.is_empty() && all_bytes(app, id_byte) { record.app = utf8(app) }
+    if !app.is_empty() && all_bytes(app, ID_BYTE) { record.app = utf8(app) }
     if state is .Blocked {
         record.kind = if kind == b"permission" { .Some(.Permission) }
             else if kind == b"question" { .Some(.Question) }
@@ -352,8 +365,6 @@ priv fn percentage(digits: [u8]) -> Option<u8> {
     if n <= 100 { .Some(n.to_u8()) } else { .None }
 }
 
-priv fn id_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '+' || b == '-' }
-
 /// An id matching the grammar and limits, or `.None` (the report is ignored).
 priv fn valid_id(id: [u8]) -> Option<str> {
     if id.len() > STATUS_MAX_ID { return .None }
@@ -361,7 +372,7 @@ priv fn valid_id(id: [u8]) -> Option<str> {
     let segments = Fields.new(id, '/')
     while segments.next() is .Some(segment) {
         depth += 1
-        if segment.is_empty() || segment.len() > MAX_SEGMENT || depth > MAX_DEPTH || !all_bytes(segment, id_byte) { return .None }
+        if segment.is_empty() || segment.len() > MAX_SEGMENT || depth > MAX_DEPTH || !all_bytes(segment, ID_BYTE) { return .None }
     }
     utf8(id)
 }

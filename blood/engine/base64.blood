@@ -3,34 +3,51 @@ namespace engine.base64
 
 const ALPHABET: [u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
-priv fn value(b: u8) -> Option<u8> {
-    if b >= 'A' && b <= 'Z' { return .Some(b - 'A') }
-    if b >= 'a' && b <= 'z' { return .Some(b - 'a' + 26) }
-    if b >= '0' && b <= '9' { return .Some(b - '0' + 52) }
-    match b {
-        '+' => .Some(62),
-        '/' => .Some(63),
-        _ => .None,
-    }
+/// What each byte stands for; `BAD` for the ones outside the alphabet.
+const VALUES: [u8; 256] = values()
+const BAD: u8 = 0xff
+
+priv fn values() -> [u8; 256] {
+    let t: [u8; 256] = [BAD; 256]
+    for i in 0..ALPHABET.len() { t[ALPHABET[i].to_u64()] = i.to_u8() }
+    t
 }
 
 /// Decodes padded or unpadded base64; `.None` on any invalid byte.
 pub fn decode(input: [u8]) -> Option<Vec<u8>> {
     let end = input.len()
     if input.ends_with(b"==") { end -= 2 } else if input.ends_with(b"=") { end -= 1 }
-    let out: Vec<u8> = Vec.with_capacity(end * 3 / 4)
+    let out: Vec<u8> = Vec.filled(end * 3 / 4, 0)
+    let seen: u8 = 0
+    let at: u64 = 0
+    let to: u64 = 0
+    while at + 4 <= end {
+        let w = input[at..at + 4]
+        let (a, b) = (VALUES[w[0].to_u64()], VALUES[w[1].to_u64()])
+        let (c, d) = (VALUES[w[2].to_u64()], VALUES[w[3].to_u64()])
+        seen |= a | b | c | d
+        let n = a.to_u32() << 18 | b.to_u32() << 12 | c.to_u32() << 6 | d.to_u32()
+        out[to] = (n >> 16).to_u8()
+        out[to + 1] = (n >> 8).to_u8()
+        out[to + 2] = n.to_u8()
+        at += 4
+        to += 3
+    }
     let acc: u32 = 0
     let bits: u32 = 0
-    for i in 0..end {
-        let .Some(v) = value(input[i]) else { return .None }
+    while at < end {
+        let v = VALUES[input[at].to_u64()]
+        seen |= v
         acc = acc << 6 | v.to_u32()
         bits += 6
         if bits >= 8 {
             bits -= 8
-            out.push((acc >> bits).to_u8())
+            out[to] = (acc >> bits).to_u8()
+            to += 1
         }
+        at += 1
     }
-    .Some(out)
+    if seen > 63 { .None } else { .Some(out) }
 }
 
 /// Appends the padded base64 encoding of `data` to `out`.
@@ -59,4 +76,24 @@ test "round trip" {
     assert enc.to_str()? == "Zm9vYmFy"
     assert decode(b"Zm9vYg") == .Some(b"foob")
     assert decode(b"Zm9v!") is .None
+}
+
+test "every length and every invalid byte" {
+    let data: Vec<u8> = [(i * 37 + 11).to_u8() for i: u64 in 0..70]
+    for n in 0..data.len() {
+        let enc: Vec<u8> = []
+        encode(data.view_of()[..n], mut enc)
+        assert decode(enc) is .Some(out) && out == data.view_of()[..n]
+        while enc.len() > 0 && enc[enc.len() - 1] == '=' { enc.truncate(enc.len() - 1) }
+        assert decode(enc) is .Some(out) && out == data.view_of()[..n]
+    }
+    for b in 0..256u64 {
+        let good = std.text.is_ascii_alnum(b.to_u8()) || b == '+' || b == '/'
+        for at in 0..7u64 {
+            let enc: Vec<u8> = Vec.filled(7, 'A')
+            enc[at] = b.to_u8()
+            // One `=` at the end is padding.
+            assert decode(enc).is_some() == (good || b == '=' && at == 6)
+        }
+    }
 }

@@ -1,0 +1,277 @@
+/// Feed throughput and memory, printed as Rust's `cargo bench -p termy-engine` prints them:
+/// `cd blood && blood run engine.benches.throughput.main --release`.
+///
+/// Each workload is at least 32 MB fed through `Terminal.feed` in 64 KiB
+/// chunks (the I/O thread's read size) at 120x40 with 10 000 lines of
+/// scrollback; the best of three runs is reported.
+namespace engine.benches.throughput
+
+const SIZE: u64 = 32 << 20
+const CHUNK: u64 = 64 << 10
+const RUNS: u64 = 3
+
+priv fn terminal(cols: u16, rows: u16, scrollback_lines: u64) -> engine.terminal.Terminal {
+    engine.terminal.Terminal.new(engine.terminal.TerminalOptions {
+        cols, rows, scrollback_lines, sip: engine.intern.fixed_key(),
+    })
+}
+
+/// The shortest of [`RUNS`] runs, in nanoseconds.
+priv fn best(run: () -> u64) -> u64 {
+    let least = std.u64.MAX
+    for _ in 0..RUNS { least = std.num.min(least, run()) }
+    least
+}
+
+priv fn fixed(x: f64, digits: u64) -> str { std.text.fmt_f64_fixed(x, digits) }
+
+/// `{:<width}`
+priv fn left(text: str, width: u64) -> str {
+    let out = text.clone()
+    for _ in text.len()..width { out.push(" ") }
+    out
+}
+
+/// `{:>width}`
+priv fn right(text: str, width: u64) -> str {
+    let out = ""
+    for _ in text.len()..width { out.push(" ") }
+    out.push(text)
+    out
+}
+
+/// `{:.1?}` of a duration.
+priv fn duration(ns: u64) -> str {
+    let n = ns.to_f64()
+    if ns < 1000 { "${ns}ns" }
+    else if ns < 1_000_000 { "${fixed(n / 1e3, 1)}us" }
+    else if ns < 1_000_000_000 { "${fixed(n / 1e6, 1)}ms" }
+    else { "${fixed(n / 1e9, 1)}s" }
+}
+
+priv fn print(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+priv fn report(name: str, bytes: u64, ns: u64) needs { std.sys.Stdio } {
+    let n = bytes.to_f64()
+    let rate = n / ns.to_f64() * 1e3
+    print("${left(name, 28)} ${right(fixed(n / 1e6, 1), 7)} MB  ${right(fixed(ns.to_f64() / 1e6, 1), 8)} ms  ${right(fixed(rate, 1), 8)} MB/s")
+}
+
+priv fn feed(data: [u8]) -> u64 {
+    let t = terminal(120, 40, 10_000)
+    // Warm up: fill the scrollback so the run measures steady state.
+    t.feed(data[..std.num.min(data.len(), 4 << 20)])
+    let start = std.perf.now_ns()
+    let at: u64 = 0
+    while at < data.len() {
+        let to = std.num.min(at + CHUNK, data.len())
+        t.feed(data[at..to])
+        at = to
+    }
+    let elapsed = std.perf.now_ns() - start
+    let _ = t.history_len().black_box()
+    elapsed
+}
+
+/// Parser cost alone: a performer that only counts.
+priv fn parse(data: [u8]) -> u64 {
+    let parser = engine.parser.Parser.new()
+    let count = engine.benches.parser.Count {}
+    let start = std.perf.now_ns()
+    let at: u64 = 0
+    while at < data.len() {
+        let to = std.num.min(at + CHUNK, data.len())
+        let _ = parser.advance(mut count, data[at..to])
+        at = to
+    }
+    let elapsed = std.perf.now_ns() - start
+    let _ = count.n.black_box()
+    elapsed
+}
+
+priv fn memory() needs { std.sys.Stdio } {
+    let before = engine.benches.heap.live()
+    let t = terminal(200, 50, 10_000)
+    let empty = engine.benches.heap.live() - before
+    let line: Vec<u8> = Vec.filled(200, 'x')
+    line.push_str("\r\n")
+    for _ in 0..10_100u64 { t.feed(line) }
+    let full = (engine.benches.heap.live() - before).to_f64()
+    let lines = t.history_len()
+    let cells = (200 * (50 + lines)).to_f64()
+    print("memory 200x50 + $lines lines: ${fixed(full / 1e6, 2)} MB heap (${fixed(full / cells, 2)} bytes/cell incl. overhead; empty terminal ${fixed(empty.to_f64() / 1e3, 1)} KB; Cell = 8 bytes)")
+    let start = std.perf.now_ns()
+    while t.compact(1024) {}
+    let packing = std.perf.now_ns() - start
+    let packed = (engine.benches.heap.live() - before).to_f64()
+    // The terminal lives until here: a value is dropped after its last use.
+    let _ = t.history_len().black_box()
+    print("  scrollback packed in ${duration(packing)}: ${fixed(packed / 1e6, 2)} MB heap (${fixed(packed / cells, 2)} bytes/cell)")
+}
+
+/// Finds every match of `query`; the count, and the best time.
+priv fn search_time(t: engine.terminal.Terminal, query: engine.search.Query) -> (u64, u64) {
+    let count = t.search_all(query).len()
+    let ns = best() {
+        let start = std.perf.now_ns()
+        let _ = t.search_all(query).len().black_box()
+        std.perf.now_ns() - start
+    }
+    (count, ns)
+}
+
+/// Search over 100 000 lines of ASCII scrollback: a needle that never occurs
+/// (every cell is scanned) and a common word, case-sensitive and not.
+priv fn search() needs { std.sys.Stdio } {
+    let t = terminal(120, 40, 100_000)
+    let data = engine.benches.streams.ascii(16 << 20, 5)
+    t.feed(data)
+    let (start, end) = t.lines()
+    // Text kept: the stream's text bytes in proportion to the lines kept.
+    let fed: u64 = 0
+    for b in data { if b == '\n' { fed += 1 } }
+    let bytes = (data.len() - 2 * fed) * (end - start) / fed
+    print("Terminal.search_all over ${end - start} lines (${fixed(bytes.to_f64() / 1e6, 1)} MB of text), best of $RUNS:")
+    let plain: [(str, str, engine.search.Case); 3] = [
+        ("absent", "zebra!", .Sensitive),
+        ("absent, any case", "zebra!", .Insensitive),
+        ("common word", "cursor", .Sensitive),
+    ]
+    for i in 0..plain.len() {
+        let .Some(query) = engine.search.Query.new(plain[i].1, plain[i].2) else { continue }
+        let (count, ns) = search_time(t, query)
+        report("${plain[i].0} ($count)", bytes, ns)
+    }
+    while t.compact(std.u64.MAX) {}
+    print("the same lines packed, unpacked by each search:")
+    for i in [0u64, 2] {
+        let .Some(query) = engine.search.Query.new(plain[i].1, .Sensitive) else { continue }
+        let (count, ns) = search_time(t, query)
+        report("${plain[i].0} ($count)", bytes, ns)
+    }
+    print("regex, the same lines:")
+    let patterns: [(str, str, engine.search.Case); 8] = [
+        ("literal, absent", "zebra!", .Sensitive),
+        ("prefix, absent", "zebra\\d+", .Sensitive),
+        ("prefix, any case", "zebra\\d+", .Insensitive),
+        ("prefix, common", "cursor\\s+\\w+", .Sensitive),
+        ("word boundary", "\\bcursor\\b", .Sensitive),
+        ("no prefix, absent", "\\d{4}-\\d\\d", .Sensitive),
+        ("no prefix, class", "[A-Z]{3,}", .Sensitive),
+        ("alternation", "error|warn(ing)?", .Smart),
+    ]
+    for i in 0..patterns.len() {
+        let query = engine.search.Query.regex(patterns[i].1, patterns[i].2) catch { e => { print("${patterns[i].0}: ${std.text.show(e)}"); continue } }
+        let (count, ns) = search_time(t, query)
+        report("${patterns[i].0} ($count)", bytes, ns)
+    }
+}
+
+/// Link detection on a 120x40 screen: realistic compiler and log output, and the worst case
+/// of a screen-long soft-wrapped line with nothing to find.
+priv fn detect() needs { std.sys.Stdio } {
+    let lines = [
+        "error[E0425]: cannot find value `x` in this scope",
+        "  --> crates/engine/src/terminal/print.rs:118:17",
+        "src/index.ts(12,5): error TS2322: Type 'string' is not assignable to type 'number'.",
+        "2026-12-11 09:12:00 INFO listening on http://127.0.0.1:8080/ (see https://termy.dev/docs)",
+        "\tmodified:   crates/app/src/view.rs",
+        "-rw-r--r--  1 lasse staff  1310 Dec 11 09:12 Cargo.toml",
+        "    at Object.<anonymous> (/srv/app/index.js:3:9)",
+        "plain words without anything to find in them at all, just text and more text",
+    ]
+    let screen = ""
+    for i in 0..40u64 {
+        screen.push(lines[i % lines.len()])
+        screen.push("\r\n")
+    }
+    let wrapped = ""
+    for _ in 0..960u64 { wrapped.push("word ") }
+    detect_in("compiler/log output", screen)
+    detect_in("one wrapped line, no links", wrapped)
+}
+
+priv fn detect_in(name: str, text: str) needs { std.sys.Stdio } {
+    let calls: u64 = 2_000
+    let t = terminal(120, 40, 10_000)
+    t.feed(text)
+    let options = engine.detect.DetectOptions {}
+    let found = t.detect_viewport(options).len()
+    let viewport = best() {
+        let start = std.perf.now_ns()
+        for _ in 0..calls { let _ = t.detect_viewport(options).len().black_box() }
+        (std.perf.now_ns() - start) / calls
+    }
+    let at = engine.search.Point { line: t.viewport_line(20), col: 60 }
+    let hover = best() {
+        let start = std.perf.now_ns()
+        for _ in 0..calls { let _ = (t.detect_at(at, options) is .Some(_)).black_box() }
+        (std.perf.now_ns() - start) / calls
+    }
+    print("  ${left(name, 28)} viewport ($found links) ${right(duration(viewport), 9)}  at a cell ${right(duration(hover), 9)}")
+}
+
+priv fn bidi_screen(line: str) -> engine.terminal.Terminal {
+    let t = terminal(120, 40, 10_000)
+    for _ in 0..40u64 { t.feed(line) }
+    t
+}
+
+/// Lays out every row; how many are reordered.
+priv fn bidi_pass(mut t: engine.terminal.Terminal) -> u64 {
+    let n: u64 = 0
+    for y in 0..40u16 { if t.visual_row(y) is .Some(_) { n += 1 } }
+    n
+}
+
+/// `Terminal.visual_row` over a 120x40 screen: left-to-right text (the scan only), and
+/// Hebrew and Arabic mixed with English laid out fresh and from the cache.
+priv fn bidi() needs { std.sys.Stdio } {
+    let passes: u64 = 2_000
+    let ascii = "cargo build --release && ./target/release/termy --config ~/.config/termy.toml\r\n"
+    let mixed = "commit 3f2a: \u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e2}\u{5d5}\u{5dc}\u{5dd} (hello) \u{645}\u{631}\u{62d}\u{628}\u{627} \u{628}\u{627}\u{644}\u{639}\u{627}\u{644}\u{645} 2026-12-11 v1.2\r\n"
+    for i in 0..2u64 {
+        let name = if i == 0 { "left-to-right text" } else { "mixed RTL, cached" }
+        let t = bidi_screen(if i == 0 { ascii } else { mixed })
+        let reordered: u64 = 0
+        let least = std.u64.MAX
+        for _ in 0..RUNS {
+            let start = std.perf.now_ns()
+            for _ in 0..passes { reordered = bidi_pass(mut t) }
+            least = std.num.min(least, (std.perf.now_ns() - start) / passes)
+        }
+        print("  ${left(name, 28)} 40 rows ($reordered reordered) ${right(duration(least), 9)}")
+    }
+    let fresh = best() {
+        let total: u64 = 0
+        for _ in 0..50u64 {
+            let t = bidi_screen(mixed)
+            let start = std.perf.now_ns()
+            let _ = bidi_pass(mut t).black_box()
+            total += std.perf.now_ns() - start
+        }
+        total / 50
+    }
+    print("  ${left("mixed RTL, laid out fresh", 28)} 40 rows ${right(duration(fresh), 9)}")
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let names = ["ascii", "sgr (ls/git colored)", "utf-8 / cjk / emoji", "cursor (vim-like)"]
+    let data = [
+        engine.benches.streams.ascii(SIZE, 1),
+        engine.benches.streams.sgr_heavy(SIZE, 2),
+        engine.benches.streams.unicode(SIZE, 3),
+        engine.benches.streams.cursor_heavy(SIZE, 4, 120, 40),
+    ]
+    print("Terminal.feed at 120x40, 10k scrollback, best of $RUNS:")
+    for i in 0..data.len() { report(names[i], data[i].len(), best({ => feed(data[i]) })) }
+    print("Parser.advance only:")
+    for i in 0..data.len() { report(names[i], data[i].len(), best({ => parse(data[i]) })) }
+    memory()
+    search()
+    print("Link detection, best of $RUNS:")
+    detect()
+    print("BiDi layout (Terminal.visual_row), best of $RUNS:")
+    bidi()
+    0
+}

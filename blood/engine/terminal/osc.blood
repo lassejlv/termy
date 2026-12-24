@@ -199,8 +199,17 @@ test "splitting, numbers and percent escapes" {
 }
 
 pub fn Terminal.osc(mut t: Terminal, data: [u8], bell_terminated: bool) {
-    let (command, rest) = split_once(data, ';')
-    let .Some(command) = number(command) else { return }
+    // `number` of what is before the first `;`, in one pass.
+    let n: u32 = 0
+    let at: u64 = 0
+    while at < data.len() && data[at] != ';' {
+        if at == 5 || !std.text.is_ascii_digit(data[at]) { return }
+        n = n * 10 + (data[at] - '0').to_u32()
+        at += 1
+    }
+    if at == 0 || n > 0xffff { return }
+    let command = n.to_u16()
+    let rest = data[std.num.min(at + 1, data.len())..]
     let st = if bell_terminated { "\x07" } else { "\x1b\\" }
     match command {
         0 | 1 | 2 => {
