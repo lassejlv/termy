@@ -772,7 +772,7 @@ static void draw_layer(
         draw_quads(g, rp, q_start, q_count);
         if (t_count) {
             wgpuRenderPassEncoderSetPipeline(rp, g->tri_pso);
-            wgpuRenderPassEncoderDraw(rp, 3, t_count, 0, t_start);
+            wgpuRenderPassEncoderDraw(rp, 6, t_count, 0, t_start);
         }
         draw_images(g, rp, i_start, i_count);
         draw(rp, g->stroke_pso, s_start, s_count);
@@ -793,7 +793,7 @@ static void draw_layer(
             uint32_t t_end = ui_tri_band_end(g->tris, ti, te, b);
             if (t_end > ti) {
                 wgpuRenderPassEncoderSetPipeline(rp, g->tri_pso);
-                wgpuRenderPassEncoderDraw(rp, 3, t_end - ti, 0, ti);
+                wgpuRenderPassEncoderDraw(rp, 6, t_end - ti, 0, ti);
             }
             ti = t_end;
         }

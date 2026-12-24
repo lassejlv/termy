@@ -798,29 +798,76 @@ fn image_fs(in: ImageVOut) -> @location(0) vec4<f32> {
     return out_col;
 }
 
-// Premultiplied linear corner colors. Fixed-function rasterization owns shared
-// edges; a diagonal never double blends when a gradient spans two triangles.
+// Termy: triangles as Rune's shader draws them. An edge is antialiased unless its TRI_SHARP_*
+// flag is set: a sharp edge is shared with a neighbour, and exactly one of the two owns each pixel.
 @group(0) @binding(8) var<storage, read> triangles: array<TriInst>;
-struct TriVOut {
-    @builtin(position) pos: vec4f,
-    @location(0) pt: vec2f,
-    @location(1) color: vec4f,
-    @location(2) @interpolate(flat) clip_ix: u32,
+
+// Signed distance from p to the edge a->b, positive on the side c lies on.
+fn tri_edge(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, c: vec2<f32>) -> f32 {
+    let e = b - a;
+    let n = vec2<f32>(-e.y, e.x) / max(length(e), 1e-6);
+    return dot(p - a, n) * select(-1.0, 1.0, dot(c - a, n) >= 0.0);
 }
+
+// Whether p is on c's side of a-b. The endpoints go in a fixed order, so both triangles on the
+// edge compute the same number with opposite signs.
+fn tri_owns(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, c: vec2<f32>) -> bool {
+    let swap = a.x > b.x || (a.x == b.x && a.y > b.y);
+    let lo = select(a, b, swap);
+    let e = select(b, a, swap) - lo;
+    let side = e.x * (c.y - lo.y) - e.y * (c.x - lo.x);
+    let v = e.x * (p.y - lo.y) - e.y * (p.x - lo.x);
+    if (side > 0.0) { return v >= 0.0; }
+    return v < 0.0;
+}
+
+// Past its ends the edge cuts hard, so a neighbour's pixels are not shaded through.
+fn tri_edge_cov(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, c: vec2<f32>, sharp: bool) -> f32 {
+    if (sharp) { return select(0.0, 1.0, tri_owns(p, a, b, c)); }
+    let d = tri_edge(p, a, b, c);
+    let e = b - a;
+    let t = dot(p - a, e) / max(dot(e, e), 1e-6);
+    if (t < 0.0 || t > 1.0) { return select(0.0, 1.0, d >= 0.0); }
+    return clamp(d + 0.5, 0.0, 1.0);
+}
+
+// The triangle's bounding box and a point and a half around it, for the soft half of each edge.
 @vertex
-fn tri_vs(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> TriVOut {
-    let t = triangles[i];
-    let pt = array<vec2f,3>(t.a,t.b,t.c)[v];
-    let color = array<vec2u,3>(t.ink_a,t.ink_b,t.ink_c)[v];
-    return TriVOut(to_ndc(pt),pt,f16x4(color),t.info.x);
+fn tri_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> QuadVOut {
+    let t = triangles[iid];
+    let lo = min(t.a, min(t.b, t.c)) - vec2<f32>(1.5);
+    let hi = max(t.a, max(t.b, t.c)) + vec2<f32>(1.5);
+    var out: QuadVOut;
+    out.pt = mix(lo, hi, unit_quad(vid));
+    out.pos = to_ndc(out.pt);
+    out.iid = iid;
+    return out;
 }
+
 @fragment
-fn tri_fs(in: TriVOut) -> @location(0) vec4f {
-    let slot = in.clip_ix & 0xffffu;
+fn tri_fs(in: QuadVOut) -> @location(0) vec4<f32> {
+    let t = triangles[in.iid];
     var clip_cov = 1.0;
-    if (in.clip_ix != 0xffffffffu && slot < arrayLength(&clips)) {
+    let slot = t.info.x & 0xffffu;
+    if (t.info.x != 0xffffffffu && slot < arrayLength(&clips)) {
         clip_cov = clip_coverage(clips[slot], in.pt, 0.5 / max(u.scale, 1.0));
         if (clip_cov <= 0.0005) { discard; }
     }
-    return in.color * clip_cov;
+    let p = in.pos.xy;
+    let a = t.a * u.scale;
+    let b = t.b * u.scale;
+    let c = t.c * u.scale;
+    let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    if (abs(area) < 1e-5) { discard; }
+    let flags = t.info.y;
+    let cov = tri_edge_cov(p, a, b, c, (flags & 8u) != 0u)
+        * tri_edge_cov(p, b, c, a, (flags & 16u) != 0u)
+        * tri_edge_cov(p, c, a, b, (flags & 32u) != 0u) * clip_cov;
+    if (cov <= 0.0005) { discard; }
+    // Barycentric weights, held inside the triangle for the soft pixels just outside it.
+    let wa = ((c.x - b.x) * (p.y - b.y) - (c.y - b.y) * (p.x - b.x)) / area;
+    let wc = ((b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)) / area;
+    var w = max(vec3<f32>(wa, 1.0 - wa - wc, wc), vec3<f32>(0.0));
+    w = w / max(w.x + w.y + w.z, 1e-6);
+    return (f16x4(t.ink_a) * w.x + f16x4(t.ink_b) * w.y + f16x4(t.ink_c) * w.z) * cov;
 }

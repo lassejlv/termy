@@ -36,3 +36,48 @@ priv fn near(sh: ui.Window, text: str, want: ui.Rect) -> str needs { ui.WindowHo
     let off = std.num.max((got.x - want.x).abs(), std.num.max((got.y - want.y).abs(), std.num.max((got.w - want.w).abs(), (got.h - want.h).abs())))
     if off <= 0.25 { "" } else { "${got.x} ${got.y} ${got.w} ${got.h}" }
 }
+
+/// Draws one offscreen frame of `draw` and reads it back: B, G, R, A a pixel, 400 a row. `None`
+/// without a driver.
+priv fn pixels(draw: |(), mut ui.View<()>| -> () from { draw }) -> Option<Vec<u8>> needs { ui.WindowHost } {
+    let .Some(sh) = move offscreen() else { return .None }
+    let scene = ui.Scene.open<()>(256u64, 400.0, 300.0)
+    let kind = scene.step_with((), mut sh, ui.OutlineText {}, draw)
+    let _ = sh.present(mut scene, kind, false)
+    let out = std.Vec.filled<u8>(400 * 300 * 4, 0u8)
+    let into = out.slice_mut(0u64, out.len())
+    let n = sh.read_pixels(mut into)
+    sh.close()
+    if n == out.len() { .Some(move out) } else { .None }
+}
+
+/// The color at a pixel, as R, G, B.
+priv fn at(px: Vec<u8>, x: u64, y: u64) -> (u8, u8, u8) {
+    let i = (y * 400 + x) * 4
+    (px[i + 2], px[i + 1], px[i])
+}
+
+priv const WHITE: ui.Color = ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+
+/// A square of two triangles that share its diagonal, and a slope of its own.
+priv fn triangles(_s: (), mut v: ui.View<()>) {
+    v.stack("root", ui.Box.fill()) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 400.0, 300.0), fill: ui.Color.srgb(0u8, 0u8, 0u8, 1.0) })
+        v.tris([
+            ui.engine.tri_solid(20.0, 20.0, 60.0, 20.0, 60.0, 60.0, WHITE, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_CA)
+            ui.engine.tri_solid(20.0, 20.0, 60.0, 60.0, 20.0, 60.0, WHITE, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_AB)
+            ui.engine.tri_solid(100.0, 20.0, 140.0, 30.0, 100.0, 40.0, WHITE, 1.0, ui.engine.NO_CLIP, 0u32)
+        ])
+    }
+}
+
+test "a triangle's edges are soft and a shared one leaves no seam" {
+    provide { ui.WindowHost } {
+        let .Some(px) = pixels(triangles) else { return }
+        for i in 20u64..60 { assert at(px, i, i) == (255, 255, 255) }
+        assert at(px, 19, 40) == (0, 0, 0) && at(px, 60, 40) == (0, 0, 0)
+        let soft: u64 = 0
+        for x in 100u64..140 { for y in 18u64..42 { if at(px, x, y).0 > 0 && at(px, x, y).0 < 255 { soft += 1 } } }
+        assert soft > 40
+    }
+}
