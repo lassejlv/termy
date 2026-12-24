@@ -78,7 +78,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 
 **SVG icons.** Done: `app.icons`. `Icons.sync` renders each icon between turns with Blood's `svg` package and uploads it; `app.icons.view(mut v, icons, .X, 12.0, alpha)` draws it. `svg` (with `color` and `xml`, all from Blood's own repository, pinned in `package.lock`) is the app's one dependency beside `ui`, in place of Rune's `svg` feature: strokes on a canvas darken where they cross at the chrome's half-clear ink. A new icon goes into `blood/tools/embed.py` and `USED`. `system_symbol` is macOS only.
 
-**Fonts.** `r.font(slot, spec)` takes a family, a PostScript name or a path. Slots 16 and up are ours: one per family, weight and slant. Fonts in memory are missing, so the bundled Symbols Nerd Font must be a file beside the binary or be embedded in the host's C (`#embed` works with Clang 19). Fallback after that is Fontconfig's or CoreText's choice. Ink bounds of a glyph are missing, which `Metrics::measure` and `Builder::fit_pins` need.
+**Fonts.** `r.font(slot, spec, weight)` takes Rune's CSS family list as it is: `"JetBrains Mono", ui-monospace, "Symbols Nerd Font Mono"`. The first family there is becomes the face and the others draw the characters it lacks, before Fontconfig or CoreText is asked. `weight` is 0 to 3, plus `ui.FONT_ITALIC`. A PostScript name or a path works too. Slots 16 and up are ours: one per family list, weight and slant. `app.fonts.register()` puts the bundled symbol font in every window; call it before the first one opens. `sh.text_ink(text, size, slot, line_h)` is `rune::text::ink(..).bounds`. Hinting, baseline and pen positions follow Rune on Linux.
 
 **Pointer.** Cursor shapes do nothing on Linux. Primary selection and file drops are missing everywhere they apply. macOS reports no right or middle button.
 
@@ -199,7 +199,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 | Rune | | Blood |
 |---|---|---|
 | `El` | ok | nothing: the view draws into `ui.View`, there is no element value |
-| `TextStyle` | ok | `ui.Font`: a face slot per family, weight and slant, registered with `r.font(slot, spec)`; the generic fallback list is the host's |
+| `TextStyle` | ok | `ui.Font`: a face slot per family, weight and slant, registered with `r.font(slot, list, weight)` |
 | `col`, `row`, `spacer` | ok | `v.stack`/`v.col`/`v.row`/`v.spacer` with `ui.Box` |
 | `text` | ok | `v.text_box(key, s, w, h, style)`; too long ends in an ellipsis by itself |
 | `Tx` | ok | `app.tx.Tx`, carried out by `app.app.run` |
@@ -312,9 +312,9 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 
 | Rune | | Blood |
 |---|---|---|
-| `Family`, `TextStyle` | ok | `ui.Font`: a face slot per family, weight and slant, registered with `r.font(slot, spec)`; the generic fallback list is the host's |
+| `Family`, `TextStyle` | ok | `ui.Font`: a face slot per family list, weight and slant, registered with `r.font(slot, list, weight)` |
 | `text::advance` | ok | `sh.measure_text` and `v.measure_text` |
-| `text::ink` | host | missing: ink bounds of a glyph. `sh.font_metrics` has the ascent, descent and cap height; the rest needs `FT_Load_Glyph` and `CTLineGetBoundsWithOptions` |
+| `text::ink` | ok | `sh.text_ink(text, size, slot, line_h)`, the bounds in points |
 
 ### `mouse.rs`
 
@@ -357,7 +357,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 | Rune | | Blood |
 |---|---|---|
 | `El` | ok | nothing: the view draws into `ui.View`, there is no element value |
-| `TextStyle` | ok | `ui.Font`: a face slot per family, weight and slant, registered with `r.font(slot, spec)`; the generic fallback list is the host's |
+| `TextStyle` | ok | `ui.Font`: a face slot per family, weight and slant, registered with `r.font(slot, list, weight)` |
 | `Tx` | ok | `app.tx.Tx`, carried out by `app.app.run` |
 | `col`, `el`, `row`, `spacer` | ok | `v.stack`/`v.col`/`v.row`/`v.spacer` with `ui.Box` |
 | `text` | ok | `v.text_box(key, s, w, h, style)`; too long ends in an ellipsis by itself |
@@ -400,7 +400,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 | `El` | ok | nothing: the view draws into `ui.View`, there is no element value |
 | `Key`, `KeyEvent` | ok | `InputKind.Key`/`KeyUp`/`Text`, `ui.KeyIn`; Insert and F13-F24 arrive as `Char` at AppKit's private codes |
 | `TextEdit`, `text_input`, `single_line`, `on_edit_opt`, `caret` | ok | `ui.TextField` with `v.text_field` and `v.key(.Enter, ..)` |
-| `TextStyle` | ok | `ui.Font`: a face slot per family, weight and slant, registered with `r.font(slot, spec)`; the generic fallback list is the host's |
+| `TextStyle` | ok | `ui.Font`: a face slot per family, weight and slant, registered with `r.font(slot, list, weight)` |
 | `Tx` | ok | `app.tx.Tx`, carried out by `app.app.run` |
 | `on_focus_lost` | ok | `InputKind.Blur`, or the field losing `cmds.focus` |
 | `alpha` | ok | `ui.Color { a, ..c }` |
@@ -445,7 +445,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 | Rune | | Blood |
 |---|---|---|
 | `El` | ok | nothing: the view draws into `ui.View`, there is no element value |
-| `TextStyle` | ok | `ui.Font`: a face slot per family, weight and slant, registered with `r.font(slot, spec)`; the generic fallback list is the host's |
+| `TextStyle` | ok | `ui.Font`: a face slot per family, weight and slant, registered with `r.font(slot, list, weight)` |
 | `Tx` | ok | `app.tx.Tx`, carried out by `app.app.run` |
 | `el`, `row`, `spacer` | ok | `v.stack`/`v.col`/`v.row`/`v.spacer` with `ui.Box` |
 | `text` | ok | `v.text_box(key, s, w, h, style)`; too long ends in an ellipsis by itself |
@@ -499,7 +499,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 | Rune | | Blood |
 |---|---|---|
 | `El` | ok | nothing: the view draws into `ui.View`, there is no element value |
-| `TextStyle` | ok | `ui.Font`: a face slot per family, weight and slant, registered with `r.font(slot, spec)`; the generic fallback list is the host's |
+| `TextStyle` | ok | `ui.Font`: a face slot per family, weight and slant, registered with `r.font(slot, list, weight)` |
 | `Tx` | ok | `app.tx.Tx`, carried out by `app.app.run` |
 | `col`, `el`, `row` | ok | `v.stack`/`v.col`/`v.row`/`v.spacer` with `ui.Box` |
 | `text` | ok | `v.text_box(key, s, w, h, style)`; too long ends in an ellipsis by itself |
@@ -534,7 +534,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 |---|---|---|
 | `El` | ok | nothing: the view draws into `ui.View`, there is no element value |
 | `Key`, `KeyEvent` | ok | `InputKind.Key`/`KeyUp`/`Text`, `ui.KeyIn`; Insert and F13-F24 arrive as `Char` at AppKit's private codes |
-| `TextStyle` | ok | `ui.Font`: a face slot per family, weight and slant, registered with `r.font(slot, spec)`; the generic fallback list is the host's |
+| `TextStyle` | ok | `ui.Font`: a face slot per family, weight and slant, registered with `r.font(slot, list, weight)` |
 | `Tx` | ok | `app.tx.Tx`, carried out by `app.app.run` |
 | `col`, `el`, `row`, `spacer` | ok | `v.stack`/`v.col`/`v.row`/`v.spacer` with `ui.Box` |
 | `text` | ok | `v.text_box(key, s, w, h, style)`; too long ends in an ellipsis by itself |
@@ -565,7 +565,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 | `El` | ok | nothing: the view draws into `ui.View`, there is no element value |
 | `ImePurpose`, `ime_cursor`, `ime_purpose` | ok | `InputKind.Composing` and `Text`; `sh.set_ime_cursor(ImeCursor.at(rect, ..))` after a turn |
 | `PointerButton`, `pointer_buttons`, `on_secondary_press` | ok | `InputKind.Down { button, clicks }`; macOS reports only the left button: host |
-| `TextStyle` | ok | `ui.Font`: a face slot per family, weight and slant, registered with `r.font(slot, spec)`; the generic fallback list is the host's |
+| `TextStyle` | ok | `ui.Font`: a face slot per family, weight and slant, registered with `r.font(slot, list, weight)` |
 | `Tx` | ok | `app.tx.Tx`, carried out by `app.app.run` |
 | `col`, `el`, `row`, `spacer` | ok | `v.stack`/`v.col`/`v.row`/`v.spacer` with `ui.Box` |
 | `text` | ok | `v.text_box(key, s, w, h, style)`; too long ends in an ellipsis by itself |
@@ -643,7 +643,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 | `Color` | ok | `ui.Color` (linear); `Color.srgb(r, g, b, a)` |
 | `El` | ok | nothing: the view draws into `ui.View`, there is no element value |
 | `Key`, `KeyEvent` | ok | `InputKind.Key`/`KeyUp`/`Text`, `ui.KeyIn`; Insert and F13-F24 arrive as `Char` at AppKit's private codes |
-| `TextStyle` | ok | `ui.Font`: a face slot per family, weight and slant, registered with `r.font(slot, spec)`; the generic fallback list is the host's |
+| `TextStyle` | ok | `ui.Font`: a face slot per family, weight and slant, registered with `r.font(slot, list, weight)` |
 | `Tx` | ok | `app.tx.Tx`, carried out by `app.app.run` |
 | `el`, `row`, `spacer`, `col` | ok | `v.stack`/`v.col`/`v.row`/`v.spacer` with `ui.Box` |
 | `text` | ok | `v.text_box(key, s, w, h, style)`; too long ends in an ellipsis by itself |
@@ -750,7 +750,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 | Rune | | Blood |
 |---|---|---|
 | `Color` | ok | `ui.Color` (linear); `Color.srgb(r, g, b, a)` |
-| `TextStyle`, `italic`, `weight`, `wraps` | ok | `ui.Font`: a face slot per family, weight and slant, registered with `r.font(slot, spec)`; the generic fallback list is the host's |
+| `TextStyle`, `italic`, `weight`, `wraps` | ok | `ui.Font`: a face slot per family, weight and slant, registered with `r.font(slot, list, weight)` |
 | `text::advance` | ok | `sh.measure_text` and `v.measure_text` |
 | `alpha` | ok | `ui.Color { a, ..c }` |
 | `color` | ok | `Style.color`, `Style.font` |
@@ -759,7 +759,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 | `GridRow` | own | a `v.row_rev` per row with `paint_rect` and `paint_text { cell_w }`, as `proto/draw.blood` |
 | `Span` | own | one `v.paint_text` per span |
 | `underline` | own | `paint_rect` under the text |
-| `text::ink` | host | missing: ink bounds of a glyph. `sh.font_metrics` has the ascent, descent and cap height; the rest needs `FT_Load_Glyph` and `CTLineGetBoundsWithOptions` |
+| `text::ink` | ok | `sh.text_ink(text, size, slot, line_h)`, the bounds in points |
 
 ### `updates/mod.rs`
 

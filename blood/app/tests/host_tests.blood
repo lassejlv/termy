@@ -9,20 +9,30 @@ priv fn offscreen() -> Option<ui.Window> needs { ui.WindowHost } {
     if sh.is_open() { .Some(move sh) } else { .None }
 }
 
-test "scratch" {
-    provide { ui.WindowHost, std.sys.Host } {
+/// Rune's numbers for the same call: `rune::text::ink(text, style).bounds` and `advance`, at 14
+/// points in a line of 20, DejaVu Sans Mono. A quarter point apart at most, as both round to an
+/// eighth.
+test "ink bounds and advances are Rune's" {
+    provide { ui.WindowHost, app.fonts.Fonts } {
+        let _ = app.fonts.register()
         let .Some(sh) = move offscreen() else { return }
-        for list in ["\"DejaVu Sans Mono\", ui-monospace", "\"Nope\", ui-monospace"] {
-            assert sh.font(FACE, list, 0u8)
-            for size in [13.0f32, 14.0, 16.5] {
-                let lh = std.f32.round(size * 1.4)
-                for t in ["H", "x", "0000000000000000", "g", "한", "★", "\u{1f600}", "漢字", "é"] {
-                    let adv = sh.measure_text(t, size, FACE, "")
-                    if sh.text_ink(t, size, FACE, lh) is .Some(r) { std.sys.Stdio.eprintln("$list $size $t adv=$adv ink=${r.x} ${r.y} ${r.w} ${r.h}") }
-                    else { std.sys.Stdio.eprintln("$list $size $t adv=$adv none") }
-                }
-            }
-        }
+        if !sh.font(FACE, "\"DejaVu Sans Mono\"", 0u8) { sh.close(); return }
+        assert sh.font(FACE, "\"No Such Font\", \"DejaVu Sans Mono\", \"Symbols Nerd Font Mono\"", 0u8)
+        assert near(sh, "H", ui.Rect { x: 0.875, y: 4.625, w: 6.625, h: 10.25 }) == ""
+        assert near(sh, "x", ui.Rect { x: 0.5, y: 7.125, w: 7.5, h: 7.75 }) == ""
+        assert near(sh, "g", ui.Rect { x: 0.75, y: 7.0, w: 6.375, h: 11.0 }) == ""
+        assert near(sh, "é", ui.Rect { x: 0.75, y: 3.625, w: 6.875, h: 11.5 }) == ""
+        assert (sh.measure_text("0000000000000000", 14.0, FACE, "") - 134.859).abs() < 0.01
+        assert sh.text_ink("  ", 14.0, FACE, 20.0) is .None
+        // The bundled font has the icon and DejaVu does not.
+        let .Some(icon) = sh.text_ink("\u{e0b0}", 14.0, FACE, 20.0) else { assert false; return }
+        assert icon.w > 4.0 && icon.h > 10.0
         sh.close()
     }
+}
+
+priv fn near(sh: ui.Window, text: str, want: ui.Rect) -> str needs { ui.WindowHost } {
+    let .Some(got) = sh.text_ink(text, 14.0, FACE, 20.0) else { return "nothing drawn" }
+    let off = std.num.max((got.x - want.x).abs(), std.num.max((got.y - want.y).abs(), std.num.max((got.w - want.w).abs(), (got.h - want.h).abs())))
+    if off <= 0.25 { "" } else { "${got.x} ${got.y} ${got.w} ${got.h}" }
 }

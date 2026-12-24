@@ -3549,7 +3549,7 @@ uint64_t blood_ui_font(uint64_t host, uint64_t face, const uint8_t *spec, uint64
     if (!s || !s->metal || face > 255u) return 0;
     bool ok;
     @autoreleasepool {
-        ok = ui_metal_register_face(s->metal, (uint32_t)face, spec, spec_len, (uint32_t)(weight > 3u ? 3u : weight));
+        ok = ui_metal_register_face(s->metal, (uint32_t)face, spec, spec_len, (uint32_t)(weight & 7u));
     }
     return ok ? 1u : 0u;
 }
@@ -3671,6 +3671,17 @@ uint64_t blood_ui_font_metrics(uint64_t host, float size_pt, uint64_t face, floa
     if (!ui_metal_font_metrics(s->metal, size_pt, (uint32_t)face, m)) return 0;
     memcpy(out, m, sizeof m);
     return 4;
+}
+
+// Termy.
+uint64_t blood_ui_text_ink(uint64_t host, const uint8_t *text, uint64_t text_len, float size_pt, uint64_t face, float line_h, float *out, uint64_t out_cap) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->metal || !out || out_cap < 4u || face > 255u) return 0;
+    bool ok;
+    @autoreleasepool {
+        ok = ui_metal_text_ink(s->metal, text, text_len, size_pt, (uint32_t)face, line_h, out);
+    }
+    return ok ? 4u : 0u;
 }
 
 uint64_t blood_ui_haptic(uint64_t host, uint64_t kind) {

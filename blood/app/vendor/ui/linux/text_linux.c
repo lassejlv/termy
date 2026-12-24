@@ -26,6 +26,7 @@ UI_LINUX_DEP_LIB("freetype");
 #include FT_OUTLINE_H
 #include <hb.h>
 #include <hb-ft.h>
+#include <hb-ot.h>
 
 #define FONT_CACHE   96u
 // The glyph map is open-addressed; GLYPH_BITS sizes it, a power of two.
@@ -87,6 +88,8 @@ typedef struct {
     // Termy: how its glyphs load, as Rune hints on Linux (load_flags_for), and its slant.
     int32_t    load;
     bool       skew;
+    // Termy: pixels in one unit of a shaped position.
+    float      unit;
 } SizedFont;
 
 typedef struct {
@@ -498,6 +501,15 @@ static SizedFont *get_font(UiText *t, uint32_t slot, uint32_t px_q4) {
     f->load = load_flags_for(face, (float)px_q4 / 4.0f);
     f->skew = ff->skew;
     if (FT_HAS_COLOR(face)) hb_ft_font_set_load_flags(hb, FT_LOAD_DEFAULT | FT_LOAD_COLOR);
+    f->unit = strike / 64.0f;
+    if (FT_IS_SFNT(face)) {
+        // Termy: advances straight from the font's tables, a 65536th of a pixel fine; FreeType's
+        // are rounded to a 64th, which adds up over a line of cells.
+        int fine = (int)(px_q4 * 16384u);
+        hb_font_set_scale(hb, fine, fine);
+        hb_ot_font_set_funcs(hb);
+        f->unit = 1.0f / 65536.0f;
+    }
     for (uint32_t c = 32u; c < 127u; c++) f->ascii[c] = FT_Get_Char_Index(face, c);
     f->ascent_px = (float)face->size->metrics.ascender / 64.0f;
     f->descent_px = -(float)face->size->metrics.descender / 64.0f;
@@ -727,7 +739,7 @@ static uint32_t shape_into(UiText *t, SizedFont *f, hb_buffer_t *buf, const uint
     unsigned int count = 0;
     const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(buf, &count);
     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(buf, &count);
-    float k = f->strike / 64.0f;
+    float k = f->unit;
     for (unsigned int i = 0; i < count && n < SHAPE_CAP; i++) {
         t->shaped[n++] = (Shaped){
             .gid = info[i].codepoint, .cluster = info[i].cluster + from, .adv = (float)pos[i].x_advance * k,

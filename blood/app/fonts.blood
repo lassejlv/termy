@@ -1,0 +1,10 @@
+/// The font the app bundles. Rune takes it from `AppSpec::fonts`; here the host keeps fonts from
+/// memory for the whole process, so one call before the first window opens is enough.
+namespace app.fonts
+
+pub extern service Fonts {
+    fn add_symbols() -> u64 = "termy_app_add_symbols"
+}
+
+/// Makes `app.metrics.SYMBOLS_FAMILY` a family every window finds.
+pub fn register() -> bool needs { Fonts } { Fonts.add_symbols() == 1 }

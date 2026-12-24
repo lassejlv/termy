@@ -1102,23 +1102,108 @@ static CTFontDescriptorRef file_desc(const uint8_t *path, uint64_t len) {
     return first;
 }
 
+// Termy: `desc` slanted, for a weight with FONT_ITALIC (4): the family's own italic, or a 14 degree
+// shear when it has none, as Rune draws it. Consumes desc. Not compiled or run on a Mac.
+static CTFontDescriptorRef italic_desc(CTFontDescriptorRef desc) {
+    CTFontDescriptorRef own = CTFontDescriptorCreateCopyWithSymbolicTraits(desc, kCTFontTraitItalic, kCTFontTraitItalic);
+    if (own) {
+        CTFontRef font = CTFontCreateWithFontDescriptor(own, 12.0, NULL);
+        bool slanted = font && (CTFontGetSymbolicTraits(font) & kCTFontTraitItalic) != 0;
+        if (font) CFRelease(font);
+        if (slanted) { CFRelease(desc); return own; }
+        CFRelease(own);
+    }
+    CGAffineTransform lean = CGAffineTransformMake(1.0, 0.0, tan(14.0 * M_PI / 180.0), 1.0, 0.0, 0.0);
+    CFDataRef matrix = CFDataCreate(NULL, (const UInt8 *)&lean, sizeof(lean));
+    const void *keys[1] = { kCTFontMatrixAttribute };
+    const void *vals[1] = { matrix };
+    CFDictionaryRef attrs = matrix ? CFDictionaryCreate(NULL, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
+    CTFontDescriptorRef sheared = attrs ? CTFontDescriptorCreateCopyWithAttributes(desc, attrs) : NULL;
+    if (attrs) CFRelease(attrs);
+    if (matrix) CFRelease(matrix);
+    if (!sheared) return desc;
+    CFRelease(desc);
+    return sheared;
+}
+
+// Termy: one name of a family list. The generic names are the system's own faces: SF Mono for
+// ui-monospace, as Rune takes it.
+static CTFontDescriptorRef listed_desc(const char *name, size_t len, bool quoted, uint32_t weight) {
+    uint8_t w = (uint8_t)(weight & 3u);
+    bool italic = (weight & 4u) != 0u;
+    CTFontDescriptorRef desc = NULL;
+    if (memchr(name, '/', len)) return file_desc((const uint8_t *)name, len);
+    bool mono = !quoted && (strcasecmp(name, "ui-monospace") == 0 || strcasecmp(name, "monospace") == 0);
+    bool sans = !quoted && (strcasecmp(name, "system-ui") == 0 || strcasecmp(name, "sans-serif") == 0);
+    if (mono || sans) {
+        NSFont *font = mono ? [NSFont monospacedSystemFontOfSize:12.0 weight:weight_trait(w)] : [NSFont systemFontOfSize:12.0 weight:weight_trait(w)];
+        if (font) desc = CTFontCopyFontDescriptor((__bridge CTFontRef)font);
+    } else {
+        CFStringRef family = CFStringCreateWithBytes(NULL, (const UInt8 *)name, (CFIndex)len, kCFStringEncodingUTF8, false);
+        if (family) {
+            desc = family_desc(family, w);
+            CFRelease(family);
+        }
+    }
+    return desc && italic ? italic_desc(desc) : desc;
+}
+
+// Termy: `spec` is a CSS family list. The first family there is becomes the face, and the others
+// its cascade, where CoreText looks for the characters it lacks.
 bool ui_metal_register_face(UiMetal *m, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight) {
     if (!m || face < FACE_USER || face >= FACE_SLOTS || !spec || spec_len == 0 || spec_len > 4096) return false;
     if (memchr(spec, 0, (size_t)spec_len) != NULL) return false;
-    // A spec with a slash is a font file; any other is a family or PostScript name.
-    bool is_path = memchr(spec, '/', (size_t)spec_len) != NULL;
     CTFontDescriptorRef desc = NULL;
-    if (is_path) {
-        desc = file_desc(spec, spec_len);
-    } else {
-        CFStringRef name = CFStringCreateWithBytes(NULL, spec, (CFIndex)spec_len, kCFStringEncodingUTF8, false);
-        if (name) {
-            desc = family_desc(name, (uint8_t)(weight > 3 ? 3 : weight));
-            CFRelease(name);
+    CFMutableArrayRef cascade = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+    for (uint64_t at = 0; at < spec_len;) {
+        char name[4097];
+        size_t n = 0;
+        uint8_t quote = 0;
+        bool quoted = false;
+        for (; at < spec_len && (quote || spec[at] != ','); at++) {
+            uint8_t c = spec[at];
+            if (quote ? c == quote : (c == '"' || c == '\'')) { quoted = true; quote = quote ? 0 : c; continue; }
+            if (n == 0 && c == ' ' && !quote) continue;
+            name[n++] = (char)c;
         }
+        at++;
+        while (n > 0 && name[n - 1] == ' ') n--;
+        name[n] = 0;
+        CTFontDescriptorRef one = n > 0 ? listed_desc(name, n, quoted, weight) : NULL;
+        if (!one) continue;
+        if (!desc) { desc = one; continue; }
+        if (cascade) CFArrayAppendValue(cascade, one);
+        CFRelease(one);
     }
+    if (desc && cascade && CFArrayGetCount(cascade) > 0) {
+        const void *keys[1] = { kCTFontCascadeListAttribute };
+        const void *vals[1] = { cascade };
+        CFDictionaryRef attrs = CFDictionaryCreate(NULL, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        CTFontDescriptorRef with = attrs ? CTFontDescriptorCreateCopyWithAttributes(desc, attrs) : NULL;
+        if (attrs) CFRelease(attrs);
+        if (with) { CFRelease(desc); desc = with; }
+    }
+    if (cascade) CFRelease(cascade);
     replace_face(m, (uint8_t)face, desc);
     return desc != NULL;
+}
+
+// Termy: makes the font in `data` known by its family name to the whole process. The bytes are
+// used in place, so they stay valid for the life of the process. Not compiled or run on a Mac.
+uint64_t blood_ui_add_font(const uint8_t *data, uint64_t len) {
+    if (!data || len == 0u) return 0u;
+    CGDataProviderRef bytes = CGDataProviderCreateWithData(NULL, data, (size_t)len, NULL);
+    CGFontRef font = bytes ? CGFontCreateWithDataProvider(bytes) : NULL;
+    if (bytes) CGDataProviderRelease(bytes);
+    if (!font) return 0u;
+    CFErrorRef err = NULL;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    bool ok = CTFontManagerRegisterGraphicsFont(font, &err);
+#pragma clang diagnostic pop
+    if (err) CFRelease(err);
+    CGFontRelease(font);
+    return ok ? 1u : 0u;
 }
 
 static inline bool is_feature_ws(uint8_t b) {
@@ -1231,6 +1316,62 @@ bool ui_metal_font_metrics(UiMetal *m, float size_pt, uint32_t face, float out[4
     out[3] = (float)CTFontGetCapHeight(font);
     CFRelease(font);
     return true;
+}
+
+// Termy: how far under the top of a line `h` pixels high its baseline sits, as Rune's layout puts
+// it: ascent and descent in whole pixels, the space above them rounded down.
+static float baseline_in(float asc_px, float desc_px, float h_px) {
+    float a = roundf(asc_px), d = roundf(desc_px);
+    return a + floorf((h_px - (a + d)) * 0.5f);
+}
+
+// Termy: where a line's ink sits, as rune::text::ink measures it, at eight times the size: in
+// points, x from the pen's start and y from the top of a line `line_h` high. Colour glyphs count
+// with their bitmap's box. Not compiled or run on a Mac.
+bool ui_metal_text_ink(UiMetal *m, const uint8_t *text, uint64_t len, float size_pt, uint32_t face, float line_h, float out[4]) {
+    if (!m || !text || len == 0u || len > 4096u || !(size_pt > 0.0f) || !isfinite(size_pt) || !isfinite(line_h)) return false;
+    const float over = 8.0f;
+    CTFontRef font = copy_font(m, txb_size_milli(size_pt * over), face < FACE_SLOTS ? (uint8_t)face : 0u);
+    CFStringRef str = font ? CFStringCreateWithBytes(NULL, text, (CFIndex)len, kCFStringEncodingUTF8, false) : NULL;
+    const void *keys[1] = { kCTFontAttributeName };
+    const void *vals[1] = { font };
+    CFDictionaryRef attrs = str ? CFDictionaryCreate(NULL, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
+    CFAttributedStringRef astr = attrs ? CFAttributedStringCreate(NULL, str, attrs) : NULL;
+    CTLineRef line = astr ? CTLineCreateWithAttributedString(astr) : NULL;
+    bool any = false;
+    if (line) {
+        CGRect ink = CTLineGetBoundsWithOptions(line, kCTLineBoundsUseGlyphPathBounds);
+        if (CGRectIsNull(ink) || ink.size.width <= 0.0 || ink.size.height <= 0.0) {
+            // A colour glyph has no path; its image's box comes from the font.
+            CFArrayRef runs = CTLineGetGlyphRuns(line);
+            ink = CGRectNull;
+            for (CFIndex i = 0; i < CFArrayGetCount(runs); i++) {
+                CTRunRef run = (CTRunRef)CFArrayGetValueAtIndex(runs, i);
+                CTFontRef rf = (CTFontRef)CFDictionaryGetValue(CTRunGetAttributes(run), kCTFontAttributeName);
+                for (CFIndex g = 0; rf && g < CTRunGetGlyphCount(run); g++) {
+                    CGGlyph glyph = 0;
+                    CGPoint at = CGPointZero;
+                    CTRunGetGlyphs(run, CFRangeMake(g, 1), &glyph);
+                    CTRunGetPositions(run, CFRangeMake(g, 1), &at);
+                    CGRect box = CTFontGetBoundingRectsForGlyphs(rf, kCTFontOrientationDefault, &glyph, NULL, 1);
+                    if (box.size.width > 0.0 && box.size.height > 0.0) ink = CGRectUnion(ink, CGRectOffset(box, at.x, at.y));
+                }
+            }
+        }
+        if (!CGRectIsNull(ink) && ink.size.width > 0.0 && ink.size.height > 0.0) {
+            float base = baseline_in((float)CTFontGetAscent(font), (float)CTFontGetDescent(font), line_h * over);
+            float x0 = floorf((float)CGRectGetMinX(ink)), x1 = ceilf((float)CGRectGetMaxX(ink));
+            float y0 = base - ceilf((float)CGRectGetMaxY(ink)), y1 = base - floorf((float)CGRectGetMinY(ink));
+            out[0] = x0 / over; out[1] = y0 / over; out[2] = (x1 - x0) / over; out[3] = (y1 - y0) / over;
+            any = true;
+        }
+        CFRelease(line);
+    }
+    if (astr) CFRelease(astr);
+    if (attrs) CFRelease(attrs);
+    if (str) CFRelease(str);
+    if (font) CFRelease(font);
+    return any;
 }
 
 static inline uint64_t fnv1a_bytes(const uint8_t *bytes, uint32_t len) {
@@ -3190,7 +3331,7 @@ static bool emit_cells(
 ) {
     float sc = m->scale;
     float inv_atlas = 1.0f / (float)ATLAS_SIZE;
-    float by = roundf((tr->rect[1] + (tr->rect[3] + asc - desc) * 0.5f) * sc);
+    float by = roundf(tr->rect[1] * sc + baseline_in(asc * sc, desc * sc, tr->rect[3] * sc));
     uint32_t col_ix = 0u;
     for (uint32_t i = 0u; i < tr->byte_len; col_ix++) {
         uint32_t cp = ui_utf8_scalar_at(text, tr->byte_len, i);
