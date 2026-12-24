@@ -157,7 +157,7 @@ test "an emoji is drawn inside its line" {
             let colored: u64 = 0
             for y in top..(top + 20) { for x in 10u64..30u64 {
                 let (r, _, b) = at(px, x, y)
-                if r > b + 40u8 || b > r + 40u8 { colored += 1 }
+                if (r.to_i32() - b.to_i32()).abs() > 40i32 { colored += 1 }
             } }
             assert colored > 20
         }
