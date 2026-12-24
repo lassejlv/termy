@@ -1014,6 +1014,10 @@ priv fn clone_input_event(ev: ui.InputEvent) -> ui.InputEvent {
         rect: ev.rect
         mods: ev.mods
         time_ns: ev.time_ns
+        code: ev.code
+        base: ev.base
+        caps_lock: ev.caps_lock
+        num_lock: ev.num_lock
     }
 }
 
@@ -1514,6 +1518,9 @@ pub enum Button {
     Left
     Right
     Middle
+    /// Termy: the thumb buttons.
+    Back
+    Forward
 }
 
 /// Reply returned by `View.on_input`.
@@ -1570,6 +1577,14 @@ pub struct InputEvent {
     pub rect: ui.Rect
     pub mods: ui.Mods
     pub time_ns: u64
+    /// Termy: the hardware key of `Key`, `KeyUp`, `Mods` and single-character `Text` events (an
+    /// xkb keycode on Linux, a virtual key code on macOS), or 0.
+    pub code: u32 = 0u32
+    /// Termy: the character that key types with no modifiers held, or 0.
+    pub base: u32 = 0u32
+    /// Termy: whether Caps Lock and Num Lock were on.
+    pub caps_lock: bool = false
+    pub num_lock: bool = false
 }
 
 /// Attaches a raw input handler to the node just closed in the current `View.scope`, containers

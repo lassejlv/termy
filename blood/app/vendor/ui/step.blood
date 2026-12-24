@@ -1577,6 +1577,9 @@ pub struct InputMeta {
     text_scalar: u32 = 0u32
     repeat: bool = false
     from_text: bool = false
+    /// Termy: the packed hardware key (`InputEvent.code` in bits 0..10, `base` above) and lock bits.
+    key: u32 = 0u32
+    locks: u32 = 0u32
 }
 
 priv fn default_input_meta(ev: ui.Input, now_ns: u64) -> InputMeta {
@@ -1894,6 +1897,10 @@ priv fn focused_input_target<Msg>(w: ui.Scene<Msg>) -> Option<(InputTarget, ui.R
 priv fn start_probe<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, key: u64, role: ProbeRole, move event: ui.InputEvent) -> Pump<Msg> from {} {
     d.probe_role = role
     d.phase = .AfterInputProbe
+    event.code = d.input_meta.key & 2047u32
+    event.base = d.input_meta.key >> 11u32
+    event.caps_lock = d.input_meta.locks & MOD_CAPS_LOCK != 0u32
+    event.num_lock = d.input_meta.locks & MOD_NUM_LOCK != 0u32
     ui.begin_input_request(mut w, key, move event)
     .Draw
 }
@@ -2744,10 +2751,10 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
     }
 }
 
-fn InputDriver.begin_key_up<Msg>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mods, time_ns: u64) -> (InputDriver, Pump<Msg>) {
+fn InputDriver.begin_key_up<Msg>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mods, time_ns: u64, hw: u32 = 0u32, locks: u32 = 0u32) -> (InputDriver, Pump<Msg>) {
     let cur = focused_input_target(w)
     if cur is .Some((tgt, rect)) {
-        let d = InputDriver { floor: w.cmd_pending.len(), input_meta: InputMeta { mods, time_ns } }
+        let d = InputDriver { floor: w.cmd_pending.len(), input_meta: InputMeta { mods, time_ns, key: hw, locks } }
         if w.eph.input_focused != .Some(tgt) {
             match try_sync_input_focus(mut d, mut w) {
                 .Some(p) => {
@@ -2761,7 +2768,7 @@ fn InputDriver.begin_key_up<Msg>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.M
         return (move d, move p)
     }
     if w.eph.input_focused is .Some(_) {
-        let d = InputDriver { floor: w.cmd_pending.len(), input_meta: InputMeta { mods, time_ns } }
+        let d = InputDriver { floor: w.cmd_pending.len(), input_meta: InputMeta { mods, time_ns, key: hw, locks } }
         if try_sync_input_focus(mut d, mut w) is .Some(p) {
             return (move d, move p)
         }
@@ -2769,10 +2776,10 @@ fn InputDriver.begin_key_up<Msg>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.M
     (InputDriver {}, .Done)
 }
 
-fn InputDriver.begin_mods<Msg>(mut w: ui.Scene<Msg>, mods: ui.Mods, time_ns: u64) -> (InputDriver, Pump<Msg>) {
+fn InputDriver.begin_mods<Msg>(mut w: ui.Scene<Msg>, mods: ui.Mods, time_ns: u64, hw: u32 = 0u32, locks: u32 = 0u32) -> (InputDriver, Pump<Msg>) {
     let cur = focused_input_target(w)
     if cur is .Some((tgt, rect)) {
-        let d = InputDriver { floor: w.cmd_pending.len(), input_meta: InputMeta { mods, time_ns } }
+        let d = InputDriver { floor: w.cmd_pending.len(), input_meta: InputMeta { mods, time_ns, key: hw, locks } }
         if w.eph.input_focused != .Some(tgt) {
             match try_sync_input_focus(mut d, mut w) {
                 .Some(p) => {
@@ -2786,7 +2793,7 @@ fn InputDriver.begin_mods<Msg>(mut w: ui.Scene<Msg>, mods: ui.Mods, time_ns: u64
         return (move d, move p)
     }
     if w.eph.input_focused is .Some(_) {
-        let d = InputDriver { floor: w.cmd_pending.len(), input_meta: InputMeta { mods, time_ns } }
+        let d = InputDriver { floor: w.cmd_pending.len(), input_meta: InputMeta { mods, time_ns, key: hw, locks } }
         if try_sync_input_focus(mut d, mut w) is .Some(p) {
             return (move d, move p)
         }

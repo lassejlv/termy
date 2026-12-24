@@ -415,8 +415,9 @@ static void kbd_key(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t t, ui
             s->rep_key = kc;
             s->rep_next_ns = mono_ns() + (uint64_t)s->rep_delay_ms * 1000000uLL;
         }
-    } else if (s->rep_active && s->rep_key == kc) {
-        s->rep_active = false;
+    } else {
+        if (s->rep_active && s->rep_key == kc) s->rep_active = false;
+        key_up(s, kc);
     }
 }
 static void kbd_mods(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t grp) {
@@ -458,22 +459,36 @@ static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, 
     double us = (double)ui_scale_of(s);
     s->ptr_x = wl_fixed_to_double(x) / us;
     s->ptr_y = wl_fixed_to_double(y) / us;
-    push_point(s, EV_MOVE, s->ptr_x, s->ptr_y);
+    push_point(s, EV_MOVE, s->xkb_st ? xkb_mods(s->xkb_st) : 0u, s->ptr_x, s->ptr_y);
 }
 // A press and a release carry the point they happened at, so the host can tell a click from a drag.
 static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, uint32_t button, uint32_t state) {
     (void)p; (void)t;
     LinuxShell *s = d;
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) wl_clip_set_serial(s, ser);
-    if (button == 0x110u) push_point(s, state == WL_POINTER_BUTTON_STATE_PRESSED ? EV_DOWN : EV_UP, s->ptr_x, s->ptr_y);
+    // Termy: every button Termy's mouse code knows (BTN_LEFT, RIGHT, MIDDLE, SIDE, EXTRA).
+    uint32_t bits;
+    switch (button) {
+        case 0x110u: bits = 0u; break;
+        case 0x111u: bits = BUTTON_RIGHT; break;
+        case 0x112u: bits = BUTTON_MIDDLE; break;
+        case 0x113u: case 0x116u: bits = BUTTON_BACK; break;
+        case 0x114u: case 0x115u: bits = BUTTON_FORWARD; break;
+        default: return;
+    }
+    if (s->xkb_st) bits |= xkb_mods(s->xkb_st);
+    push_point(s, state == WL_POINTER_BUTTON_STATE_PRESSED ? EV_DOWN : EV_UP, bits, s->ptr_x, s->ptr_y);
 }
 // Wayland scrolls down by positive points; the Mac's deltas run the other way, a wheel notch at 24.
 static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
     (void)p; (void)t;
     LinuxShell *s = d;
-    if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
-    double dy = -wl_fixed_to_double(v) * (s->axis_fine ? 1.0 : 2.4);
-    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .b = clamp_fp16(dy), .t_ns = mono_ns() });
+    double d1 = -wl_fixed_to_double(v) * (s->axis_fine ? 1.0 : 2.4);
+    // Termy: the horizontal axis, the modifiers and touchpad precision.
+    HostEvent ev = { .kind = EV_SCROLL, .mods = (s->xkb_st ? xkb_mods(s->xkb_st) : 0u) | (s->axis_fine ? UI_WHEEL_PRECISE : 0u), .t_ns = mono_ns() };
+    if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) ev.b = clamp_fp16(d1);
+    else ev.a = clamp_fp16(d1);
+    ui_linux_push(s, ev);
 }
 static void ptr_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
 static void ptr_source(void *d, struct wl_pointer *p, uint32_t source) {

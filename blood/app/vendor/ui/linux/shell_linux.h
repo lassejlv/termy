@@ -43,6 +43,7 @@
 #  define UI_LINUX_HAS_XRANDR 0
 #endif
 #include <xkbcommon/xkbcommon.h>
+#include <xkbcommon/xkbcommon-compose.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
 #ifndef UI_LINUX_A11Y_ENABLED
@@ -83,6 +84,13 @@
 #define MOD_ALT     4u
 #define MOD_SUPER   8u
 #define MOD_REPEAT  16u
+// Termy: lock state on key events, and the pointer button of EV_DOWN and EV_UP.
+#define MOD_CAPS_LOCK 32u
+#define MOD_NUM_LOCK  64u
+#define BUTTON_RIGHT   (1u << 16)
+#define BUTTON_MIDDLE  (2u << 16)
+#define BUTTON_BACK    (3u << 16)
+#define BUTTON_FORWARD (4u << 16)
 _Static_assert(MOD_REPEAT == UI_MOD_REPEAT, "MOD_REPEAT must match UI_MOD_REPEAT");
 
 typedef struct LinuxShell {
@@ -166,6 +174,17 @@ typedef struct LinuxShell {
     struct xkb_context   *xkb_ctx;
     struct xkb_keymap    *xkb_map;
     struct xkb_state     *xkb_st;
+    // Termy: dead keys and Compose, and the keycode of the key event in hand.
+    struct xkb_compose_table *compose_table;
+    struct xkb_compose_state *compose;
+    uint32_t              cur_kc;
+    // Termy: the X11 input method connection and context, and the modifiers last reported.
+    void                 *xim;
+    uint16_t              xic;
+    bool                  xic_ready;
+    bool                  ime_on;
+    int16_t               ime_x, ime_y;
+    uint32_t              x11_mods;
     int32_t               rep_rate;
     int32_t               rep_delay_ms;
     bool                  rep_active;
@@ -175,6 +194,8 @@ typedef struct LinuxShell {
     // X11
     xcb_connection_t *xcb;
     xcb_window_t      xwin;
+    // Termy: an event read ahead to tell an auto-repeat's release from the last one.
+    xcb_generic_event_t *x11_ahead;
     xcb_window_t      xroot;
     uint16_t          xscr_w, xscr_h;
     xcb_atom_t        wm_protocols, wm_delete, net_state, net_full, net_above, net_workarea;
@@ -250,7 +271,8 @@ UI_LINUX_INTERNAL void     ui_linux_request_repaint(LinuxShell *s);
 UI_LINUX_INTERNAL void     drain_wake(LinuxShell *s);
 UI_LINUX_INTERNAL void     set_focus(LinuxShell *s, bool on);
 UI_LINUX_INTERNAL int32_t  clamp_fp16(double v);
-UI_LINUX_INTERNAL void     push_point(LinuxShell *s, uint32_t kind, double x_pt, double y_pt);
+UI_LINUX_INTERNAL void     push_point(LinuxShell *s, uint32_t kind, uint32_t mods, double x_pt, double y_pt);
+UI_LINUX_INTERNAL void     key_up(LinuxShell *s, uint32_t key);
 UI_LINUX_INTERNAL float    ui_scale_of(const LinuxShell *s);
 UI_LINUX_INTERNAL float    effective_scale(const LinuxShell *s);
 UI_LINUX_INTERNAL void     ui_linux_wayland_gpu_dims(LinuxShell *s, float es, uint32_t *gw_out, uint32_t *gh_out, float *es_out);
@@ -281,6 +303,23 @@ UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMe
 #if UI_LINUX_HAS_TEXT_INPUT
 UI_LINUX_INTERNAL uint64_t wayland_sync_ime_cursor(LinuxShell *s, UiImeCursor next);
 #endif
+
+// Termy: input methods over XIM (x11_ime.c).
+#if defined(__has_include) && UI_LINUX_HAS_TEXT_INPUT
+#  if __has_include(<xcb-imdkit/imclient.h>)
+#    define UI_LINUX_HAS_XIM 1
+#  endif
+#endif
+#ifndef UI_LINUX_HAS_XIM
+#  define UI_LINUX_HAS_XIM 0
+#endif
+UI_LINUX_INTERNAL void     x11_ime_open(LinuxShell *s, int screen);
+UI_LINUX_INTERNAL void     x11_ime_close(LinuxShell *s);
+UI_LINUX_INTERNAL bool     x11_ime_filter(LinuxShell *s, xcb_generic_event_t *ev);
+UI_LINUX_INTERNAL bool     x11_ime_forward(LinuxShell *s, xcb_key_press_event_t *ev);
+UI_LINUX_INTERNAL void     x11_ime_focus(LinuxShell *s, bool on);
+UI_LINUX_INTERNAL uint64_t x11_ime_set_cursor(LinuxShell *s, UiImeCursor cursor);
+UI_LINUX_INTERNAL void     x11_key_event(LinuxShell *s, const xcb_key_press_event_t *kp, bool synthetic);
 
 // X11/XCB backend (x11_linux.c).
 UI_LINUX_INTERNAL void     configure_x11_window_size(LinuxShell *s);

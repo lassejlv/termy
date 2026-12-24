@@ -7,7 +7,9 @@ pub enum Msg {
     Drag { x: f32, y: f32 }
     Up { x: f32, y: f32 }
     Wheel { dx: f32, dy: f32, precise: bool }
-    Key { key: ui.KeyIn, mods: ui.Mods, repeat: bool }
+    Key { key: ui.KeyIn, mods: ui.Mods, repeat: bool, code: u32, base: u32 }
+    KeyUp { key: ui.KeyIn }
+    Mods { mods: ui.Mods, code: u32 }
     Text { text: str }
     Composing { text: str }
     Focus { on: bool }
@@ -154,8 +156,10 @@ fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             a.log("up cell=${at.0},${at.1}")
         }
         .Wheel { dx, dy, precise } => a.log("wheel dx=${dx.to_i64()} dy=${dy.to_i64()} precise=$precise"),
-        .Key { key, mods, repeat } => {
-            a.log("key ${mods_text(mods)}${std.text.show(key)}${if repeat { " repeat" } else { "" }}")
+        .KeyUp { key } => a.log("key up ${std.text.show(key)}"),
+        .Mods { mods, code } => a.log("mods ${mods_text(mods)} code=$code"),
+        .Key { key, mods, repeat, code, base } => {
+            a.log("key ${mods_text(mods)}${std.text.show(key)}${if repeat { " repeat" } else { "" }} code=$code base=${std.text.from_scalar(base)}")
             if mods.cmd && mods.shift {
                 if key is .Char { ch } && (ch == 'c' || ch == 'C') { a.want = .Some(.Copy) }
                 if key is .Char { ch } && (ch == 'v' || ch == 'V') { a.want = .Some(.Paste) }
@@ -192,7 +196,9 @@ priv fn reply(e: ui.InputEvent) -> ui.Reply<Msg> {
         .Move => .Send(Msg.Drag { x: e.x, y: e.y }),
         .Up { .. } => .Send(Msg.Up { x: e.x, y: e.y }),
         .Wheel { dx, dy, precise } => .Send(Msg.Wheel { dx, dy, precise }),
-        .Key { key, repeat } => .Send(Msg.Key { key, mods: e.mods, repeat }),
+        .Key { key, repeat } => .Send(Msg.Key { key, mods: e.mods, repeat, code: e.code, base: e.base }),
+        .KeyUp { key } => .Send(Msg.KeyUp { key }),
+        .Mods => .Send(Msg.Mods { mods: e.mods, code: e.code }),
         .Text { text } => .Send(Msg.Text { text: text.clone() }),
         .Composing { text, .. } => .Send(Msg.Composing { text: text.clone() }),
         .Focus => .Send(Msg.Focus { on: true }),
@@ -204,9 +210,21 @@ priv fn reply(e: ui.InputEvent) -> ui.Reply<Msg> {
 fn draw(a: App, mut v: ui.View<Msg>) {
     let root = v.style(ui.Style { bg: .Some(rgb(BG)), clip_children: true, pad: ui.Insets.all(a.m.pad) })
     v.key(.Hotkey { id: WAKE_ID }, ui.Mods {}, Msg.Woken)
-    v.col("grid", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
-        for r in 0..a.grid.rows {
-            v.row_rev("r$r", a.grid.revs[r], ui.Box { w: .Fill, h: .Fixed { pt: a.m.ch } }) { mut v => row(mut v, a.grid, r, a.m) }
+    v.stack("root", ui.Box.fill()) { mut v =>
+        v.col("grid", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+            for r in 0..a.grid.rows {
+                v.row_rev("r$r", a.grid.revs[r], ui.Box { w: .Fill, h: .Fixed { pt: a.m.ch } }) { mut v => row(mut v, a.grid, r, a.m) }
+            }
+        }
+        if !a.preedit.is_empty() {
+            // Composition at the caret, underlined, over the cells it covers.
+            let at = ui.Insets { left: a.m.pad + a.caret.0.to_f32() * a.m.cw, top: a.m.pad + a.caret.1.to_f32() * a.m.ch, right: 0.0, bottom: 0.0 }
+            let place = v.style(ui.Style { pad: at, overlay: true, blocks_input: false })
+            let ink = v.style(ui.Style {
+                bg: .Some(rgb(0x27272Au32)), color: .Some(rgb(0xFDE68Au32)), border: .Some(rgb(0xFDE68Au32)), border_w: 1.0
+                font: ui.Font { size_pt: a.m.pt, face: REGULAR, explicit_face: true, align: .Left, scale: 1.0 }
+            })
+            v.col("preedit", ui.Box { w: .Fill, h: .Fill, style: place }) { mut v => v.text_box("t", a.preedit, .Hug, .Fixed { pt: a.m.ch }, ink) }
         }
     }
     v.on_input() { move e => reply(e) }
@@ -287,6 +305,7 @@ priv fn run(opts: Args) -> u8 needs { ui.WindowHost, Wake, std.sys.Clock, std.sy
     scope {
         let task = fork { waker(host, stop) }
         let n: u64 = 0u64
+        let ime_at = (0u64, 0u64)
         loop {
             if opts.bench > 0u64 && n > 5u64 {
                 if n > opts.bench + 5u64 { r.request_quit() } else { a.churn(n, opts.spread); r.invalidate_all() }
@@ -309,6 +328,12 @@ priv fn run(opts: Args) -> u8 needs { ui.WindowHost, Wake, std.sys.Clock, std.sy
             n += 1u64
             if !more { break }
             if opts.bench == 0u64 { host.store(r.window_handle(ui.app.MAIN), .Release) }
+            // The input method composes at the caret and puts its candidates under it.
+            if a.caret != ime_at {
+                ime_at = a.caret
+                let rect = ui.Rect.new(a.m.pad + a.caret.0.to_f32() * a.m.cw, a.m.pad + a.caret.1.to_f32() * a.m.ch, a.m.cw, a.m.ch)
+                let _ = r.with_window(ui.app.MAIN) { mut sh => let _ = sh.set_ime_cursor(ui.ImeCursor.at(rect, 0u32, 0u32)) }
+            }
             if a.want is .Some(want) {
                 clipboard(mut a, mut r, want)
                 a.want = .None

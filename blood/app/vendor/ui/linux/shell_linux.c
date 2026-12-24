@@ -286,8 +286,8 @@ UI_LINUX_INTERNAL int32_t clamp_fp16(double v) {
     return (int32_t)llround(scaled);
 }
 
-UI_LINUX_INTERNAL void push_point(LinuxShell *s, uint32_t kind, double x_pt, double y_pt) {
-    push(s, (HostEvent){ .kind = kind, .a = clamp_fp16(x_pt), .b = clamp_fp16(y_pt), .t_ns = mono_ns() });
+UI_LINUX_INTERNAL void push_point(LinuxShell *s, uint32_t kind, uint32_t mods, double x_pt, double y_pt) {
+    push(s, (HostEvent){ .kind = kind, .mods = mods, .a = clamp_fp16(x_pt), .b = clamp_fp16(y_pt), .t_ns = mono_ns() });
 }
 
 UI_LINUX_INTERNAL float ui_scale_of(const LinuxShell *s) {
@@ -464,6 +464,16 @@ static int32_t named_key_code(xkb_keysym_t sym) {
         case XKB_KEY_F10: return UI_KEY_F10;
         case XKB_KEY_F11: return UI_KEY_F11;
         case XKB_KEY_F12: return UI_KEY_F12;
+        // Termy: Insert and F13..F24 at AppKit's codes for them.
+        case XKB_KEY_Insert: case XKB_KEY_KP_Insert: return 0xF727;
+        case XKB_KEY_F13: case XKB_KEY_F14: case XKB_KEY_F15: case XKB_KEY_F16:
+        case XKB_KEY_F17: case XKB_KEY_F18: case XKB_KEY_F19: case XKB_KEY_F20:
+        case XKB_KEY_F21: case XKB_KEY_F22: case XKB_KEY_F23: case XKB_KEY_F24:
+            return 0xF710 + (int32_t)(sym - XKB_KEY_F13);
+        case XKB_KEY_KP_Up: return 0xF700;
+        case XKB_KEY_KP_Down: return 0xF701;
+        case XKB_KEY_KP_Left: return 0xF702;
+        case XKB_KEY_KP_Right: return 0xF703;
         case XKB_KEY_Delete: case XKB_KEY_KP_Delete: return 0xF728;
         case XKB_KEY_Home: case XKB_KEY_KP_Home: return 0xF729;
         case XKB_KEY_End: case XKB_KEY_KP_End: return 0xF72B;
@@ -482,6 +492,80 @@ UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st) {
     return m;
 }
 
+// Termy: Caps Lock and Num Lock as key event bits.
+static uint32_t lock_bits(struct xkb_state *st) {
+    uint32_t m = 0;
+    if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_CAPS, XKB_STATE_MODS_EFFECTIVE) > 0) m |= MOD_CAPS_LOCK;
+    if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_NUM, XKB_STATE_MODS_EFFECTIVE) > 0) m |= MOD_NUM_LOCK;
+    return m;
+}
+
+// Termy: a key event's hardware half: the xkb keycode in bits 0..10, and above it the character
+// the key types on the active layout with no modifiers held.
+static int32_t key_bits(LinuxShell *s) {
+    uint32_t kc = s->cur_kc & 2047u;
+    uint32_t base = 0u;
+    if (kc != 0u && s->xkb_map) {
+        const xkb_keysym_t *syms = NULL;
+        xkb_layout_index_t layout = xkb_state_key_get_layout(s->xkb_st, kc);
+        if (layout != XKB_LAYOUT_INVALID && xkb_keymap_key_get_syms_by_level(s->xkb_map, kc, layout, 0, &syms) == 1) {
+            base = xkb_keysym_to_utf32(syms[0]);
+            if (base < 32u || base == 127u) base = 0u;
+        }
+    }
+    return (int32_t)(kc | (base << 11u));
+}
+
+// Termy: the modifier bit a modifier key holds, or 0 for any other key.
+static uint32_t modifier_of(xkb_keysym_t sym, bool *is_modifier) {
+    *is_modifier = true;
+    switch (sym) {
+        case XKB_KEY_Shift_L: case XKB_KEY_Shift_R: return MOD_SHIFT;
+        case XKB_KEY_Control_L: case XKB_KEY_Control_R: return MOD_PRIMARY;
+        case XKB_KEY_Alt_L: case XKB_KEY_Alt_R: case XKB_KEY_Meta_L: case XKB_KEY_Meta_R: return MOD_ALT;
+        case XKB_KEY_Super_L: case XKB_KEY_Super_R: return MOD_SUPER;
+        case XKB_KEY_Hyper_L: case XKB_KEY_Hyper_R: case XKB_KEY_Caps_Lock: case XKB_KEY_Num_Lock:
+        case XKB_KEY_ISO_Level3_Shift: case XKB_KEY_ISO_Level5_Shift: return 0u;
+        default: *is_modifier = false; return 0u;
+    }
+}
+
+// Termy: feeds a pressed key to the locale's Compose table. True when it swallowed the key (a dead
+// key, or the end of a sequence, whose text it commits).
+static bool compose_key(LinuxShell *s, xkb_keysym_t sym) {
+#if UI_LINUX_HAS_TEXT_INPUT
+    if (!s->compose_table && s->xkb_ctx) {
+        const char *loc = getenv("LC_ALL");
+        if (!loc || !loc[0]) loc = getenv("LC_CTYPE");
+        if (!loc || !loc[0]) loc = getenv("LANG");
+        if (!loc || !loc[0] || strcmp(loc, "C") == 0 || strcmp(loc, "POSIX") == 0) loc = "en_US.UTF-8";
+        s->compose_table = xkb_compose_table_new_from_locale(s->xkb_ctx, loc, XKB_COMPOSE_COMPILE_NO_FLAGS);
+        if (!s->compose_table) s->compose_table = xkb_compose_table_new_from_locale(s->xkb_ctx, "en_US.UTF-8", XKB_COMPOSE_COMPILE_NO_FLAGS);
+        if (s->compose_table) s->compose = xkb_compose_state_new(s->compose_table, XKB_COMPOSE_STATE_NO_FLAGS);
+    }
+    if (!s->compose || xkb_compose_state_feed(s->compose, sym) != XKB_COMPOSE_FEED_ACCEPTED) return false;
+    switch (xkb_compose_state_get_status(s->compose)) {
+        case XKB_COMPOSE_COMPOSING: return true;
+        case XKB_COMPOSE_CANCELLED: xkb_compose_state_reset(s->compose); return true;
+        case XKB_COMPOSE_COMPOSED: {
+            char out[64];
+            int n = xkb_compose_state_get_utf8(s->compose, out, sizeof(out));
+            xkb_compose_state_reset(s->compose);
+            if (n > 0 && (size_t)n < sizeof(out)) {
+                pthread_mutex_lock(&s->mu);
+                ui_linux_ime_queue_commit_locked(s, (const uint8_t *)out, (uint32_t)n, true, mono_ns());
+                pthread_mutex_unlock(&s->mu);
+            }
+            return true;
+        }
+        case XKB_COMPOSE_NOTHING: default: return false;
+    }
+#else
+    (void)s; (void)sym;
+    return false;
+#endif
+}
+
 static uint64_t toggle_fullscreen(LinuxShell *s);
 
 static inline uint32_t linux_key_event_mods(uint32_t mods, bool is_repeat) {
@@ -492,28 +576,30 @@ static inline uint32_t linux_key_event_mods(uint32_t mods, bool is_repeat) {
 UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint32_t text_ch, bool is_repeat) {
     if (!s->xkb_st) return;
     uint32_t mods = xkb_mods(s->xkb_st);
-    uint32_t ev_mods = linux_key_event_mods(mods, is_repeat);
+    uint32_t ev_mods = linux_key_event_mods(mods, is_repeat) | lock_bits(s->xkb_st);
     uint64_t ts = mono_ns();
     int32_t named = named_key_code(sym);
-    // The chords the shell owns, as the Mac's menu bar owns Quit and Enter Full Screen, run here
-    // and nowhere else.
-    bool primary = (mods & MOD_PRIMARY) != 0;
-    if (primary && (mods & MOD_SUPER) == 0 && (sym == XKB_KEY_q || sym == XKB_KEY_Q)) {
-        push(s, (HostEvent){ .kind = EV_QUIT, .t_ns = ts });
-    } else if ((sym == XKB_KEY_F11 && mods == 0u) || ((mods & (MOD_PRIMARY | MOD_SUPER)) == (MOD_PRIMARY | MOD_SUPER) && (sym == XKB_KEY_f || sym == XKB_KEY_F))) {
-        (void)toggle_fullscreen(s);
+    int32_t hw = key_bits(s);
+    bool is_modifier = false;
+    uint32_t bit = modifier_of(sym, &is_modifier);
+    // Termy: no chord belongs to the shell here. Upstream quit on Ctrl+Q and went full screen on
+    // F11, and a terminal's programs need both.
+    if (is_modifier) {
+        push(s, (HostEvent){ .kind = EV_MODS, .mods = ev_mods | bit, .b = hw, .t_ns = ts });
+    } else if ((mods & (MOD_PRIMARY | MOD_SUPER)) == 0 && compose_key(s, sym)) {
+        // a dead key, or the text a sequence made, already on its way
     } else if (named != 0) {
-        push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = named, .t_ns = ts });
+        push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = named, .b = hw, .t_ns = ts });
     } else if ((mods & (MOD_PRIMARY | MOD_SUPER)) != 0) {
         // Ctrl or Super chords name the key as pressed, lowercase, so Ctrl+K is 'k' with or without Shift.
         uint32_t ch = xkb_keysym_to_utf32(sym);
         if (ch >= 'A' && ch <= 'Z') ch += 32u;
-        if (ch >= 32u && ch < 0xF700u) push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = (int32_t)ch, .t_ns = ts });
+        if (ch >= 32u && ch < 0xF700u) push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = (int32_t)ch, .b = hw, .t_ns = ts });
     } else {
         // Typed text: the character with Shift and Alt applied; a key that types nothing is not text.
         uint32_t ch = text_ch;
         if (ch >= 32u && ch != 127u && (ch < 0xD800u || ch > 0xDFFFu) && (ch < 0xF700u || ch > 0xF8FFu) && ch <= 0x10FFFFu) {
-            push(s, (HostEvent){ .kind = EV_TEXT, .mods = ev_mods, .b = (int32_t)ch, .t_ns = ts });
+            push(s, (HostEvent){ .kind = EV_TEXT, .mods = ev_mods, .a = hw, .b = (int32_t)ch, .t_ns = ts });
         }
     }
 }
@@ -521,6 +607,7 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
 // One pressed key (an xkb keycode) as the HostEvent the Mac host would send for it.
 UI_LINUX_INTERNAL void key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat) {
     if (!s->xkb_st) return;
+    s->cur_kc = key;
     xkb_keysym_t sym = xkb_state_key_get_one_sym(s->xkb_st, key);
     key_down_sym_repeat(s, sym, xkb_state_key_get_utf32(s->xkb_st, key), is_repeat);
 }
@@ -529,9 +616,32 @@ UI_LINUX_INTERNAL void key_down(LinuxShell *s, uint32_t key) {
     key_down_repeat(s, key, false);
 }
 
+// Termy: a released key, which upstream never reported on Linux.
+UI_LINUX_INTERNAL void key_up(LinuxShell *s, uint32_t key) {
+    if (!s->xkb_st) return;
+    s->cur_kc = key;
+    xkb_keysym_t sym = xkb_state_key_get_one_sym(s->xkb_st, key);
+    uint32_t mods = xkb_mods(s->xkb_st) | lock_bits(s->xkb_st);
+    int32_t hw = key_bits(s);
+    bool is_modifier = false;
+    uint32_t bit = modifier_of(sym, &is_modifier);
+    if (is_modifier) {
+        push(s, (HostEvent){ .kind = EV_MODS, .mods = mods & ~bit, .b = hw, .t_ns = mono_ns() });
+        return;
+    }
+    int32_t a = named_key_code(sym);
+    if (a == 0) {
+        uint32_t ch = xkb_keysym_to_utf32(sym);
+        if (ch >= 'A' && ch <= 'Z') ch += 32u;
+        if (ch >= 32u && ch != 127u && (ch < 0xF700u || ch > 0xF8FFu)) a = (int32_t)ch;
+    }
+    if (a > 0) push(s, (HostEvent){ .kind = UI_EV_KEY_UP, .mods = mods, .a = a, .b = hw, .t_ns = mono_ns() });
+}
+
 #ifdef UI_LINUX_SHELL_UNITY
 #include "wayland_linux.c"
 #include "x11_linux.c"
+#include "x11_ime.c"
 #endif
 
 // --- Shared dispatch -------------------------------------------------------------------------
@@ -1093,6 +1203,8 @@ static void destroy_shell(LinuxShell *s, bool save_png) {
     ui_gpu_destroy(s->gpu);
     teardown_wayland(s);
     teardown_x11(s);
+    if (s->compose) xkb_compose_state_unref(s->compose);
+    if (s->compose_table) xkb_compose_table_unref(s->compose_table);
     if (s->xkb_ctx) xkb_context_unref(s->xkb_ctx);
     if (s->wake_fds[0] >= 0) close(s->wake_fds[0]);
     if (s->wake_fds[1] >= 0) close(s->wake_fds[1]);
@@ -1569,6 +1681,7 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
         pthread_mutex_unlock(&s->mu);
     }
     if (s->kind == UI_SURFACE_WAYLAND) return wayland_sync_ime_cursor(s, next);
+    if (s->kind == UI_SURFACE_XCB) return x11_ime_set_cursor(s, next);
     return 0u;
 #endif
 #if !UI_LINUX_HAS_TEXT_INPUT

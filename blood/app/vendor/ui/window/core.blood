@@ -52,9 +52,12 @@ pub const WHEEL_PHASE_MASK: u32 = 0x00070000u32
 pub const WHEEL_MOMENTUM_MASK: u32 = 0x00380000u32
 pub const WHEEL_PRECISE: u32 = 0x00400000u32
 
-/// `EV_DOWN` / `EV_UP` `mods` packing (bits 16..17; `0` = Left, `1` = Right, `2` = Middle).
+/// `EV_DOWN` / `EV_UP` `mods` packing (bits 16..18; `0` = Left, `1` = Right, `2` = Middle; Termy: `3` = Back, `4` = Forward).
 pub const BUTTON_SHIFT: u32 = 16u32
-pub const BUTTON_MASK: u32 = 0x00030000u32
+pub const BUTTON_MASK: u32 = 0x00070000u32
+/// Termy: lock state on key events, beside `MOD_REPEAT`.
+pub const MOD_CAPS_LOCK: u32 = 32u32
+pub const MOD_NUM_LOCK: u32 = 64u32
 
 /// Decodes the pointer button from `EV_DOWN` / `EV_UP` `HostEvent.mods`.
 @budget(max_heap_allocs: 0)
@@ -62,6 +65,8 @@ pub fn button_from_mods(bits: u32) -> ui.Button {
     match (bits & BUTTON_MASK) >> BUTTON_SHIFT {
         1u32 => ui.Button.Right
         2u32 => ui.Button.Middle
+        3u32 => ui.Button.Back
+        4u32 => ui.Button.Forward
         _ => ui.Button.Left
     }
 }
@@ -74,10 +79,10 @@ priv fn input_meta_from_host(ev: HostEvent, now_ns: u64) -> InputMeta {
     } else if ev.kind == EV_MOVE || ev.kind == EV_SCROLL {
         InputMeta { mods: mac_mods(ev.mods), time_ns }
     } else if ev.kind == EV_KEY {
-        InputMeta { mods: mac_mods(ev.mods), time_ns, repeat: (ev.mods & MOD_REPEAT) != 0u32 }
+        InputMeta { mods: mac_mods(ev.mods), time_ns, repeat: (ev.mods & MOD_REPEAT) != 0u32, key: ev.b.to_u32(), locks: ev.mods }
     } else if ev.kind == EV_TEXT {
         let scalar: u32 = if ev.b > 0 { ev.b.to_u32() } else { 0u32 }
-        InputMeta { mods: mac_mods(ev.mods), time_ns, text_scalar: scalar, repeat: (ev.mods & MOD_REPEAT) != 0u32, from_text: true }
+        InputMeta { mods: mac_mods(ev.mods), time_ns, text_scalar: scalar, repeat: (ev.mods & MOD_REPEAT) != 0u32, from_text: true, key: ev.a.to_u32(), locks: ev.mods }
     } else {
         // Note: EV_PREEDIT, EV_COMMIT, and EV_A11Y_ACTION repurpose `ev.mods` (not modifier keys).
         InputMeta { time_ns }
@@ -649,7 +654,7 @@ priv fn route_start_dispatch<Msg: std.Clone>(move d: RouteDriver, sh: ui.Window,
     sync_field_clipboard_in(mut w, sh.core.host_handle(), d.ev)
     if d.ev.kind == EV_KEY_UP && d.ev.a > 0 {
         let time_ns = if d.ev.t_ns != 0u64 { d.ev.t_ns } else { w.now_ns }
-        let (idrv, pump) = InputDriver.begin_key_up(mut w, mac_key(d.ev.a), mac_mods(d.ev.mods), time_ns)
+        let (idrv, pump) = InputDriver.begin_key_up(mut w, mac_key(d.ev.a), mac_mods(d.ev.mods), time_ns, d.ev.b.to_u32(), d.ev.mods)
         if !(pump is .Done) {
             d.input = move idrv
             d.stage = .DispatchInput
@@ -661,7 +666,7 @@ priv fn route_start_dispatch<Msg: std.Clone>(move d: RouteDriver, sh: ui.Window,
     }
     if d.ev.kind == EV_MODS {
         let time_ns = if d.ev.t_ns != 0u64 { d.ev.t_ns } else { w.now_ns }
-        let (idrv, pump) = InputDriver.begin_mods(mut w, mac_mods(d.ev.mods), time_ns)
+        let (idrv, pump) = InputDriver.begin_mods(mut w, mac_mods(d.ev.mods), time_ns, d.ev.b.to_u32(), d.ev.mods)
         if !(pump is .Done) {
             d.input = move idrv
             d.stage = .DispatchInput

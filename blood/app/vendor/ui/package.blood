@@ -35,6 +35,7 @@ Package {
                 "optional=xkbcommon",
                 "optional=xcb",
                 "optional=xcb-randr",
+                "optional=xcb-imdkit",
                 "optional=wgpu_native",
                 "optional=harfbuzz",
                 "optional=fontconfig",

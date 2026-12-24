@@ -1066,7 +1066,77 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     UiSurface sd = { .kind = UI_SURFACE_XCB, .display = s->xcb, .xcb_window = s->xwin };
     s->gpu = ui_gpu_create(&sd, s->w_pt, s->h_pt, s->scale);
     s->kind = UI_SURFACE_XCB;
+    if (s->gpu && !s->no_key) x11_ime_open(s, screen_num);
     return s->gpu != NULL;
+}
+
+// Termy: brings the xkb state to an event's modifier mask.
+static void x11_sync_state(LinuxShell *s, uint16_t state) {
+    uint32_t eff_group = x11_effective_group(state, s->x11_has_xkb, s->x11_mod_mode_switch);
+    uint8_t xkb_in_mods = (uint8_t)(state & 0xFFu);
+    if (s->x11_mods_valid && s->xkb_map) {
+        const uint8_t live_m[3] = { s->x11_mod_num_lock, s->x11_mod_level3, s->x11_mod_level5 };
+        const uint8_t xkb_m[3] = { s->x11_xkb_mod_num, s->x11_xkb_mod_level3, s->x11_xkb_mod_level5 };
+        uint8_t eff_lock = x11_effective_lock_mode(s->x11_mods_valid, s->x11_lock_mode, s->x11_has_xkb, s->x11_lock_map_empty, s->x11_xkb_shifted_caps_only);
+        xkb_in_mods = x11_translate_xkb_mods(xkb_in_mods, live_m, xkb_m, s->x11_mod_preserve, eff_lock);
+    }
+    xkb_state_update_mask(s->xkb_st, xkb_in_mods, 0, 0, 0, 0, eff_group);
+}
+
+// Termy: one key press or release, from the server or handed back by the input method.
+UI_LINUX_INTERNAL void x11_key_event(LinuxShell *s, const xcb_key_press_event_t *kp, bool synthetic) {
+    if ((kp->response_type & 0x7Fu) == XCB_KEY_RELEASE) {
+        x11_repeat_record_release(
+            &s->x11_has_rel, &s->x11_last_rel_detail, &s->x11_last_rel_time,
+            s->no_key, synthetic, (uint8_t)kp->detail, (uint32_t)kp->time, (uint32_t)XCB_CURRENT_TIME);
+        // An auto-repeat is a release and a press with one timestamp: only the last release counts.
+        xcb_generic_event_t *next = s->x11_ahead ? s->x11_ahead : xcb_poll_for_queued_event(s->xcb);
+        s->x11_ahead = next;
+        if (next && (next->response_type & 0x7Fu) == XCB_KEY_PRESS) {
+            const xcb_key_press_event_t *np = (const xcb_key_press_event_t *)next;
+            if (np->detail == kp->detail && np->time == kp->time) return;
+        }
+        if (!s->no_key && s->xkb_st) {
+            x11_sync_state(s, kp->state);
+            key_up(s, kp->detail);
+        }
+        return;
+    }
+    bool is_rep = x11_repeat_consume_press(
+        &s->x11_has_rel, s->x11_last_rel_detail, s->x11_last_rel_time,
+        synthetic, (uint8_t)kp->detail, (uint32_t)kp->time, (uint32_t)XCB_CURRENT_TIME);
+    if (!s->no_key && s->xkb_st) {
+        x11_sync_state(s, kp->state);
+        s->cur_kc = kp->detail;
+        xkb_keysym_t xkb_sym = xkb_state_key_get_one_sym(s->xkb_st, kp->detail);
+        bool core_override = false;
+        xkb_keysym_t core_sym = x11_lookup_core_keysym(s, kp->detail, kp->state, xkb_sym, &core_override);
+        if (core_override) {
+            if (core_sym != XKB_KEY_NoSymbol) {
+                key_down_sym_repeat(s, core_sym, xkb_keysym_to_utf32(core_sym), is_rep);
+            }
+        } else {
+            key_down_repeat(s, kp->detail, is_rep);
+        }
+    }
+}
+
+// Termy: an event's core modifier mask as HostEvent.mods.
+static uint32_t x11_mod_bits(uint16_t state) {
+    return ((state & 4u) ? MOD_PRIMARY : 0u) | ((state & 1u) ? MOD_SHIFT : 0u)
+        | ((state & 8u) ? MOD_ALT : 0u) | ((state & 64u) ? MOD_SUPER : 0u);
+}
+
+// Termy: Xlib's Button1..Button9 as BUTTON_* bits, UINT32_MAX for the wheel and anything else.
+static uint32_t x11_button_bits(uint8_t detail) {
+    switch (detail) {
+        case 1: return 0u;
+        case 2: return BUTTON_MIDDLE;
+        case 3: return BUTTON_RIGHT;
+        case 8: return BUTTON_BACK;
+        case 9: return BUTTON_FORWARD;
+        default: return UINT32_MAX;
+    }
 }
 
 // X11's core modifier mask: Shift 1, Control 4, Mod1 (Alt) 8, Mod4 (Super) 64.
@@ -1074,7 +1144,12 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
     X11ClipState *cs = x11_clip_find(s);
     xcb_generic_event_t *ev;
     bool exposed = false;
-    while ((ev = xcb_poll_for_event(s->xcb)) != NULL) {
+    while ((ev = s->x11_ahead ? s->x11_ahead : xcb_poll_for_event(s->xcb)) != NULL) {
+        s->x11_ahead = NULL;
+        if (x11_ime_filter(s, ev)) {
+            free(ev);
+            continue;
+        }
         uint8_t type = ev->response_type & 0x7Fu;
         bool synthetic = (ev->response_type & 0x80u) != 0u;
         if (type == XCB_CLIENT_MESSAGE) {
@@ -1091,56 +1166,35 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
             if (x11_configure_size_pt(cn->width, cn->height, effective_scale(s), &nw, &nh)) {
                 set_size(s, nw, nh);
             }
-        } else if (type == XCB_KEY_PRESS) {
-            const xcb_key_press_event_t *kp = (const xcb_key_press_event_t *)ev;
-            bool is_rep = x11_repeat_consume_press(
-                &s->x11_has_rel, s->x11_last_rel_detail, s->x11_last_rel_time,
-                synthetic, (uint8_t)kp->detail, (uint32_t)kp->time, (uint32_t)XCB_CURRENT_TIME);
-            if (!s->no_key && s->xkb_st) {
-                uint32_t eff_group = x11_effective_group(kp->state, s->x11_has_xkb, s->x11_mod_mode_switch);
-                uint8_t xkb_in_mods = (uint8_t)(kp->state & 0xFFu);
-                if (s->x11_mods_valid && s->xkb_map) {
-                    const uint8_t live_m[3] = { s->x11_mod_num_lock, s->x11_mod_level3, s->x11_mod_level5 };
-                    const uint8_t xkb_m[3] = { s->x11_xkb_mod_num, s->x11_xkb_mod_level3, s->x11_xkb_mod_level5 };
-                    uint8_t eff_lock = x11_effective_lock_mode(s->x11_mods_valid, s->x11_lock_mode, s->x11_has_xkb, s->x11_lock_map_empty, s->x11_xkb_shifted_caps_only);
-                    xkb_in_mods = x11_translate_xkb_mods(xkb_in_mods, live_m, xkb_m, s->x11_mod_preserve, eff_lock);
-                }
-                xkb_state_update_mask(s->xkb_st, xkb_in_mods, 0, 0, 0, 0, eff_group);
-                xkb_keysym_t xkb_sym = xkb_state_key_get_one_sym(s->xkb_st, kp->detail);
-                bool core_override = false;
-                xkb_keysym_t core_sym = x11_lookup_core_keysym(s, kp->detail, kp->state, xkb_sym, &core_override);
-                if (core_override) {
-                    if (core_sym != XKB_KEY_NoSymbol) {
-                        key_down_sym_repeat(s, core_sym, xkb_keysym_to_utf32(core_sym), is_rep);
-                    }
-                } else {
-                    key_down_repeat(s, kp->detail, is_rep);
-                }
-            }
-        } else if (type == XCB_KEY_RELEASE) {
-            const xcb_key_release_event_t *kr = (const xcb_key_release_event_t *)ev;
-            x11_repeat_record_release(
-                &s->x11_has_rel, &s->x11_last_rel_detail, &s->x11_last_rel_time,
-                s->no_key, synthetic, (uint8_t)kr->detail, (uint32_t)kr->time, (uint32_t)XCB_CURRENT_TIME);
+        } else if (type == XCB_KEY_PRESS || type == XCB_KEY_RELEASE) {
+            // Termy: the input method sees a key first and hands back what it does not use.
+            xcb_key_press_event_t *ke = (xcb_key_press_event_t *)ev;
+            if (synthetic || !x11_ime_forward(s, ke)) x11_key_event(s, ke, synthetic);
         } else if (type == XCB_FOCUS_IN || type == XCB_FOCUS_OUT) {
             s->x11_has_rel = false;
             // A keyboard grab (a menu, a WM drag) or the pointer's own focus moves no window focus.
             const xcb_focus_in_event_t *fe = (const xcb_focus_in_event_t *)ev;
             if (!s->no_key && fe->mode == XCB_NOTIFY_MODE_NORMAL && fe->detail != XCB_NOTIFY_DETAIL_POINTER) {
                 set_focus(s, type == XCB_FOCUS_IN);
+                x11_ime_focus(s, type == XCB_FOCUS_IN);
             }
         } else if (type == XCB_MOTION_NOTIFY) {
             if (!s->ignores_mouse) {
                 const xcb_motion_notify_event_t *mn = (const xcb_motion_notify_event_t *)ev;
-                push_point(s, EV_MOVE, mn->event_x / effective_scale(s), mn->event_y / effective_scale(s));
+                push_point(s, EV_MOVE, x11_mod_bits(mn->state), mn->event_x / effective_scale(s), mn->event_y / effective_scale(s));
             }
         } else if (type == XCB_BUTTON_PRESS || type == XCB_BUTTON_RELEASE) {
             if (!s->ignores_mouse) {
                 const xcb_button_press_event_t *bp = (const xcb_button_press_event_t *)ev;
-                if (bp->detail == 1) {
-                    push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));
-                } else if (type == XCB_BUTTON_PRESS && (bp->detail == 4 || bp->detail == 5)) {
-                    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .b = (bp->detail == 4 ? 24 : -24) * 16, .t_ns = mono_ns() });
+                uint32_t mods = x11_mod_bits(bp->state);
+                uint32_t button = x11_button_bits(bp->detail);
+                if (button != UINT32_MAX) {
+                    push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, mods | button, bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));
+                } else if (type == XCB_BUTTON_PRESS && bp->detail >= 4 && bp->detail <= 7) {
+                    int32_t notch = (bp->detail == 4 || bp->detail == 6) ? 24 * 16 : -24 * 16;
+                    HostEvent sc = { .kind = EV_SCROLL, .mods = mods, .t_ns = mono_ns() };
+                    if (bp->detail <= 5) sc.b = notch; else sc.a = notch;
+                    ui_linux_push(s, sc);
                 }
             }
         } else if (type == XCB_SELECTION_CLEAR) {
@@ -1378,6 +1432,9 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint6
 }
 
 UI_LINUX_INTERNAL void teardown_x11(LinuxShell *s) {
+    x11_ime_close(s);
+    free(s->x11_ahead);
+    s->x11_ahead = NULL;
     x11_clip_release(s);
     free(s->x11_syms);
     s->x11_syms = NULL;
