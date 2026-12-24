@@ -90,9 +90,18 @@ pub fn view(s: app.app.Term, meter: Meter, top: f32, mut v: ui.View<app.app.Msg>
             pad: ui.Insets.all(8.0), radius: 8.0, shadow_dy: 4.0, shadow_blur: 14.0, shadow_alpha: 0.22, blocks_input: false
         })
         v.col("debug-overlay", ui.Box { w: .Hug, h: .Hug, style: panel }) { mut v =>
-            let ink = v.style(ui.Style { color: .Some(app.view.alpha(app.colors.color(theme.foreground), 0.82)), font: style.font() })
             let lines = meter.sample.lines()
-            for i in 0..lines.len() { v.text_box("line-$i", lines[i], .Hug, .Fixed { pt: 15.0 }, ink) }
+            // The cell font's advance at this size, tracked as the cells are.
+            let step = (s.metrics.cell_w - style.tracking) / s.metrics.style.size * style.size + style.tracking
+            let longest: u64 = 0
+            for line in lines { longest = std.num.max(longest, std.text.char_count(line)) }
+            let w = longest.to_f32() * step
+            let color = app.view.alpha(app.colors.color(theme.foreground), 0.82)
+            v.stack("lines", app.view.sized(w, 15.0 * lines.len().to_f32(), v.style(ui.Style {}))) { mut v =>
+                for i in 0..lines.len() {
+                    let _ = v.paint_text(lines[i], ui.PaintText { at: ui.Rect.new(0.0, 15.0 * i.to_f32(), w, 15.0), color, font: style.font(), cell_w: step })
+                }
+            }
         }
         v.describe(0u8, "Debug overlay")
     }
