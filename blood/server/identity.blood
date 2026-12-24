@@ -1,0 +1,133 @@
+/// which termy a process runs, so a client can tell when its host is another one
+///
+/// updating termy leaves the running host alone, sessions and all, so a host can keep an
+/// older engine long after the app was replaced
+namespace server.identity
+
+pub const VERSION: str = engine.VERSION
+
+/// The `OnceLock`: Blood has no globals, so the value lives in shim.c.
+pub shareable extern service Sys {
+    /// Keeps the first value it is given.
+    fn keep(build: [u8]) = "termy_server_build_keep";
+    /// The length of the kept value, or -1 before `keep`.
+    fn kept(mut out: [u8]) -> i64 = "termy_server_build_kept";
+}
+
+/// this executable's size and modification time, read on first use
+///
+/// [`server.dispatch`] reads it as the process starts, so an update written over the
+/// executable later still tells a running host apart
+pub fn build() -> Option<str> needs { Sys, std.os.Libc } {
+    let out: [u8; 64] = [0; 64]
+    if Sys.kept(mut out) < 0 { Sys.keep(read_build() ?? "") }
+    let len = Sys.kept(mut out)
+    if len <= 0 { return .None }
+    (try std.text.from_utf8_slice(out[..len.to_u64()])).ok()
+}
+
+priv fn read_build() -> Option<str> needs { std.os.Libc } {
+    let path = std.os.self_path() catch { std.os.Errno { .. } => return .None }
+    let meta = std.os.stat_bytes(path) catch { std.os.Errno { .. } => return .None }
+    let modified = std.sys.stat_mtime(meta)
+    if modified.sec < 0 { return .None }
+    let nanos = modified.sec.to_u64() * 1_000_000_000 + modified.nsec.to_u64()
+    let text = std.text.fmt_hex_u64(std.sys.stat_size(meta).to_u64(), 0)
+    text.push("-")
+    text.push_hex_u64(nanos, 0)
+    .Some(text)
+}
+
+/// how a host differs from this process
+@derive(Eq, Show)
+pub enum Mismatch {
+    /// the host predates version reports, so it is older than this process
+    Older,
+    /// the host runs another release
+    Version(str),
+    /// the same release from another executable (reinstalled or rebuilt)
+    Build,
+}
+
+/// what to tell the person, with the host's pid
+pub fn Mismatch.message(m: Mismatch, pid: str) -> str {
+    let runs = match m {
+        .Older => "an older Termy",
+        .Version(version) => "Termy $version, not $VERSION",
+        .Build => "another build of Termy $VERSION",
+    }
+    "Session host (pid $pid) runs $runs. Save your work, then run termy server stop --yes and reopen Termy."
+}
+
+/// compare a running host's status json with this process
+///
+/// `status` is the host's `server status --json` reply, `version` and `build` are this
+/// process's. How the host differs, none when it runs this termy or no host runs.
+pub fn compare(status: str, version: str, build: Option<str>) -> Option<Mismatch> {
+    if field(status, "running") != .Some("true") { return .None }
+    let .Some(theirs) = field(status, "version") else { return .Some(.Older) }
+    if theirs != version { return .Some(.Version(theirs)) }
+    if field(status, "build") is .Some(theirs) && build is .Some(ours) && theirs != ours { return .Some(.Build) }
+    .None
+}
+
+/// read a scalar field from the status json
+///
+/// the host writes every value it reports without escapes, so the first match is the field.
+/// The value without quotes, none when missing or null.
+pub fn field(json: str, name: str) -> Option<str> {
+    let key = "\"$name\":"
+    let from = json.find(key) catch { std.NotFound {} => return .None }
+    let rest: view str = json[from + key.len()..]
+    let value = if rest.starts_with("\"") {
+        let end = rest.find_from("\"", 1) catch { std.NotFound {} => return .None }
+        rest[1..end].clone()
+    } else {
+        let end: u64 = 0
+        while end < rest.len() && rest.byte(end) != ',' && rest.byte(end) != '}' { end += 1 }
+        rest[..end].clone()
+    }
+    if value == "null" { .None } else { .Some(value) }
+}
+
+const HOST: str = r#"{"schema_version":1,"ok":true,"result":{"running":true,"pid":7021,"snapshot_version":2,"version":"1.5.0","build":"a-b","mode":"auto"}}"#
+
+test "a host like this process matches" {
+    assert compare(HOST, "1.5.0", .Some("a-b")) == .None
+    assert compare(HOST, "1.5.0", .None) == .None
+}
+
+test "another release or build is a mismatch" {
+    assert compare(HOST, "1.6.0", .Some("a-b")) == .Some(.Version("1.5.0"))
+    assert compare(HOST, "1.5.0", .Some("c-d")) == .Some(.Build)
+}
+
+test "a host without a version is older" {
+    let old = r#"{"schema_version":1,"ok":true,"result":{"running":true,"pid":7021,"snapshot_version":2,"mode":"auto"}}"#
+    assert compare(old, "1.5.0", .Some("a-b")) == .Some(.Older)
+}
+
+test "no host is no mismatch" {
+    let cold = r#"{"running":false,"pid":null,"snapshot_version":null,"version":null}"#
+    assert compare(cold, "1.5.0", .None) == .None
+}
+
+test "fields skip longer names and nulls" {
+    assert field(HOST, "version") == .Some("1.5.0")
+    assert field(HOST, "pid") == .Some("7021")
+    assert field(r#"{"build":null}"#, "build") == .None
+}
+
+test "the message names the pid and the way out" {
+    let text = Mismatch.Older.message("7021")
+    assert text.contains("pid 7021") && text.contains("termy server stop --yes")
+}
+
+test "the build is read once" {
+    provide { Sys, std.os.Libc } {
+        let first = build()
+        assert first is .Some(text) && text.contains("-") && build() == first
+        Sys.keep(b"other")
+        assert build() == first
+    }
+}

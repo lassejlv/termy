@@ -1,0 +1,78 @@
+/// A window subscribes to one session. Its own engine terminals are display mirrors:
+/// selection, scrolling and search stay local; only the server answers PTY queries.
+namespace server.desktop
+
+/// A normal launch reattaches the detached session that most recently lost its windows. An
+/// explicit program, directory or new window starts fresh.
+@derive(Default)
+pub struct Launch {
+    cwd: Option<str> = .None,
+    /// Where the launch came from (this process's folder when none): a new session starts there
+    /// under `working_dir_fallback = "process"`, a reattached one is left as it is.
+    caller: Option<str> = .None,
+    command: Vec<str> = [],
+    new_tab: bool = false,
+    new_window: bool = false,
+    input: Option<str> = .None,
+    grid: Option<(u16, u16)> = .None,
+    /// Dark, and the scheme.
+    appearance: Option<(bool, engine.terminal.ColorScheme)> = .None,
+    /// The window is a native tab's (macOS), showing one tab of its session.
+    pin: Option<Pin> = .None,
+}
+
+/// Which tab a native tab's window shows.
+@derive(Copy, Eq, Show)
+pub enum Pin {
+    /// The attached session's selected tab; the host asks for windows for its other tabs.
+    Selected,
+    /// Tab `id`, which the host asked a window for.
+    Tab(u32),
+    /// A new tab after tab `id`, in that tab's session.
+    After(u32),
+}
+
+/// A complete selection and split tree with one terminal per leaf.
+pub struct View {
+    session: u32,
+    active: u64,
+    tabs: Vec<server.model.Tab>,
+    /// By pane ID. Each one is the receiver's to `close`.
+    panes: std.BTreeMap<u32, RemotePane>,
+    confirm_close: Option<(u32, str)> = .None,
+    raise: bool = false,
+    /// Raising also activates the app and takes the keyboard.
+    focus: bool = false,
+    tab_target: Option<u32> = .None,
+    tab_controls: bool = false,
+    /// A native tab's window: `tabs` holds its one tab.
+    native: bool = false,
+    /// Tabs, by session and tab ID, to open native tab windows for.
+    windows: Vec<(u32, u32)> = [],
+}
+
+pub enum DisplayEvent {
+    Layout(View),
+    Type(u32, str),
+    Error(str),
+    Disconnected(str),
+    Closed,
+}
+
+/// Window-scoped stream. `Client.close` detaches without terminating the session. It is a
+/// `std.hot` handle, so that structs that hold one stay ordinary; nothing closes it by itself.
+pub struct Client { handle: u64 }
+
+/// A live, addressable terminal. Writes always target this ID, never a mutable index. A
+/// `std.hot` handle like `Client`, to be closed with `RemotePane.close`.
+pub struct RemotePane {
+    id: u32,
+    handle: u64,
+    /// Tells mirrors apart: the same for every `RemotePane` of one terminal.
+    mirror: u64,
+    cwd: Option<str> = .None,
+}
+
+pub fn RemotePane.same_terminal(p: RemotePane, other: RemotePane) -> bool { p.mirror == other.mirror }
+
+pub fn RemotePane.cwd(p: RemotePane) -> Option<str> { p.cwd.clone() }

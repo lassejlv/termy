@@ -1,0 +1,23 @@
+/// Window-scoped tab requests.
+namespace server.tabs
+
+/// What a window asks of its session's tabs and the panes in them, by ID.
+@derive(Eq, Show)
+pub enum TabAction {
+    Select(u32),
+    Move(u32, u32),
+    Rename(u32, str),
+    Close(u32),
+    CloseSingle(u32),
+    ConfirmClose(u32),
+    /// Split pane `id`, the new pane (focused, half its place) on this side of it.
+    Split(u32, engine.config.Side),
+    /// Give pane `id` the keyboard.
+    Focus(u32),
+    /// Every split of tab `id`, depth first, at these ratios (a divider moved or evened out).
+    Ratios(u32, Vec<f32>),
+    /// Close pane `id`, asking first while a program other than the shell runs in it.
+    ClosePane(u32),
+    /// Close pane `id` after the user confirmed it.
+    ConfirmClosePane(u32),
+}

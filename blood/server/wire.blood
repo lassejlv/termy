@@ -1,0 +1,281 @@
+/// Length-framed local messages. Check sizes before allocating or interpreting a payload.
+namespace server.wire
+
+pub const MAGIC: [u8; 6] = b"TERMY\x01"
+pub const CONTROL: u8 = 1
+pub const ATTACH: u8 = 2
+pub const NEW_TAB: u8 = 3
+pub const SERVER_STATUS: u8 = 4
+pub const STOP_IF_EMPTY: u8 = 5
+pub const REQUEST_LIMIT: u64 = 2 << 20
+pub const REPLY_LIMIT: u64 = 32 << 20
+pub const SNAPSHOT_LIMIT: u64 = 512 << 20
+pub const DELTA_LIMIT: u64 = 4 << 20
+pub const COMPACT: u32 = 0xffff_ffff
+pub const HISTORY: u32 = 0xffff_fffe
+
+/// The part of `io::ErrorKind` the server tells apart.
+@derive(Copy, Eq)
+pub enum ErrorKind {
+    NotFound,
+    PermissionDenied,
+    ConnectionRefused,
+    ConnectionReset,
+    ConnectionAborted,
+    AddrInUse,
+    BrokenPipe,
+    AlreadyExists,
+    WouldBlock,
+    NotADirectory,
+    InvalidInput,
+    InvalidData,
+    TimedOut,
+    Interrupted,
+    UnexpectedEof,
+    OutOfMemory,
+    FileTooLarge,
+    Other,
+}
+
+/// `io::Error`: an errno, a bare kind, or a kind with its own message.
+@derive(Eq)
+pub enum Error { Os { code: i32 }, Kind(ErrorKind), Message { kind: ErrorKind, text: str } }
+
+pub fn Error.os(e: std.os.Errno) -> Error { .Os { code: e.code } }
+
+pub fn Error.other(text: str) -> Error { .Message { kind: .Other, text: text.clone() } }
+
+/// An error of `std.sys.Fs` or `std.sys.Process`.
+pub fn Error.io(kind: std.sys.IoKind) -> Error {
+    match kind {
+        .NotFound => .Os { code: std.os.ENOENT },
+        .Denied => .Os { code: std.os.EACCES },
+        .Exists => .Os { code: std.os.EEXIST },
+        .NotDir => .Os { code: std.os.ENOTDIR },
+        .IsDir => .Os { code: std.os.EISDIR },
+        .Invalid => .Os { code: std.os.EINVAL },
+        .NotEmpty => .Os { code: std.os.ENOTEMPTY },
+        .TimedOut => .Os { code: std.os.ETIMEDOUT },
+        .BrokenPipe => .Os { code: std.os.EPIPE },
+        .WouldBlock => .Os { code: std.os.EAGAIN },
+        .UnexpectedEof => .Kind(.UnexpectedEof),
+        .Other { code } => .Os { code },
+    }
+}
+
+pub fn Error.kind(e: Error) -> ErrorKind {
+    match e {
+        .Kind(kind) => kind,
+        .Message { kind, .. } => kind,
+        .Os { code } => {
+            if code == std.os.ENOENT { .NotFound }
+            else if code == std.os.EACCES || code == std.os.EPERM { .PermissionDenied }
+            else if code == std.os.ECONNREFUSED { .ConnectionRefused }
+            else if code == std.os.ECONNRESET { .ConnectionReset }
+            else if code == std.os.ECONNABORTED { .ConnectionAborted }
+            else if code == std.os.EADDRINUSE { .AddrInUse }
+            else if code == std.os.EPIPE { .BrokenPipe }
+            else if code == std.os.EEXIST { .AlreadyExists }
+            else if code == std.os.EAGAIN { .WouldBlock }
+            else if code == std.os.ENOTDIR { .NotADirectory }
+            else if code == std.os.EINVAL { .InvalidInput }
+            else if code == std.os.ETIMEDOUT { .TimedOut }
+            else if code == std.os.EINTR { .Interrupted }
+            else if code == std.os.ENOMEM { .OutOfMemory }
+            else if code == std.os.EFBIG { .FileTooLarge }
+            else { .Other }
+        }
+    }
+}
+
+/// What Rust prints for the same `io::Error`.
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Os { code } => {
+                let e = std.os.Errno { code }
+                s.push("${e.message()} (os error $code)")
+            }
+            .Message { text, .. } => s.push(text),
+            .Kind(kind) => s.push(match kind {
+                .NotFound => "entity not found",
+                .PermissionDenied => "permission denied",
+                .ConnectionRefused => "connection refused",
+                .ConnectionReset => "connection reset",
+                .ConnectionAborted => "connection aborted",
+                .AddrInUse => "address in use",
+                .BrokenPipe => "broken pipe",
+                .AlreadyExists => "entity already exists",
+                .WouldBlock => "operation would block",
+                .NotADirectory => "not a directory",
+                .InvalidInput => "invalid input parameter",
+                .InvalidData => "invalid data",
+                .TimedOut => "timed out",
+                .Interrupted => "operation interrupted",
+                .UnexpectedEof => "unexpected end of file",
+                .OutOfMemory => "out of memory",
+                .FileTooLarge => "file too large",
+                .Other => "other error",
+            }),
+        }
+    }
+}
+
+pub fn invalid() -> Error { .Message { kind: .InvalidData, text: "invalid local server message" } }
+
+pub fn write_all(fd: std.os.Fd, bytes: [u8]) needs { std.os.Libc } fails { Error } {
+    std.os.write_all(fd, bytes) catch { std.os.Errno { code } => fail .Os { code } }
+}
+
+/// `read_exact` into a buffer of the wanted size.
+pub fn read_exact(fd: std.os.Fd, mut buf: [u8]) needs { std.os.Libc } fails { Error } {
+    let at: u64 = 0
+    let want = buf.len()
+    if want == 0 { return }
+    // The first read usually takes it all. What is left goes through a second buffer, because a
+    // writable slice cannot be cut.
+    at = std.os.read(fd, mut buf) catch { std.os.Errno { code } => fail .Os { code } }
+    if at == 0 { fail .Message { kind: .UnexpectedEof, text: "failed to fill whole buffer" } }
+    if at == want { return }
+    let rest: Vec<u8> = Vec.filled(std.num.min(want - at, 64 << 10), 0)
+    while at < want {
+        if rest.len() > want - at { rest.truncate(want - at) }
+        let n = std.os.read(fd, mut rest) catch { std.os.Errno { code } => fail .Os { code } }
+        if n == 0 { fail .Message { kind: .UnexpectedEof, text: "failed to fill whole buffer" } }
+        for i in 0..n { buf[at + i] = rest[i] }
+        at += n
+    }
+}
+
+/// The next `N` bytes of a reply too short to be framed.
+pub fn read_byte(fd: std.os.Fd) -> u8 needs { std.os.Libc } fails { Error } {
+    let one: [u8; 1] = [0]
+    read_exact(fd, mut one)?
+    one[0]
+}
+
+pub fn send(fd: std.os.Fd, bytes: [u8]) needs { std.os.Libc } fails { Error } {
+    if bytes.len() > 0xffff_ffff { fail invalid() }
+    let size: Vec<u8> = []
+    size.push_u32_le(bytes.len().to_u32())
+    write_all(fd, size)?
+    write_all(fd, bytes)?
+}
+
+pub fn receive(fd: std.os.Fd, mut buf: Vec<u8>, max: u64) needs { std.os.Libc } fails { Error } {
+    let len: [u8; 4] = [0; 4]
+    read_exact(fd, mut len)?
+    let size = std.bytes.load_u32_le(len, 0).to_u64()
+    if size > max { fail invalid() }
+    buf.clear()
+    buf.reserve(size)
+    while buf.len() < size {
+        let n = buf.read_from_fd_upto(fd, size - buf.len()) catch { std.os.Errno { code } => fail .Os { code } }
+        if n == 0 { fail .Message { kind: .UnexpectedEof, text: "failed to fill whole buffer" } }
+    }
+}
+
+pub fn number(mut buf: Vec<u8>, n: u32) { buf.push_u32_le(n) }
+
+pub fn text(mut buf: Vec<u8>, s: str) {
+    number(mut buf, s.len().to_u32())
+    buf.push_bytes(s)
+}
+
+pub fn args(mut buf: Vec<u8>, values: [str]) {
+    number(mut buf, values.len().to_u32())
+    for value in values { text(mut buf, value) }
+}
+
+pub fn command_path(mut buf: Vec<u8>, command: [str]) needs { std.sys.Env } {
+    if !command.is_empty() && std.sys.Env.var("PATH") is .Some(path) { text(mut buf, path) }
+}
+
+/// Owns the bytes: a local that holds a view cannot be the `mut r` of these calls.
+pub struct Reader { data: Vec<u8>, at: u64 = 0 }
+
+/// Bytes not read yet.
+@inline
+pub fn Reader.left(r: Reader) -> u64 { r.data.len() - r.at }
+
+pub fn Reader.rest(r: Reader) -> [u8] { r.data.view_of()[r.at..] }
+
+pub fn Reader.take(mut r: Reader, count: u64) -> [u8] fails { Error } {
+    if count > r.left() { fail invalid() }
+    let from = r.at
+    r.at += count
+    r.data[from..from + count]
+}
+
+pub fn Reader.byte(mut r: Reader) -> u8 fails { Error } { r.take(1)?[0] }
+
+/// Two bytes, little-endian.
+pub fn Reader.short(mut r: Reader) -> u16 fails { Error } { std.bytes.load_u16_le(r.take(2)?, 0) }
+
+pub fn Reader.number(mut r: Reader) -> u32 fails { Error } { std.bytes.load_u32_le(r.take(4)?, 0) }
+
+pub fn Reader.text(mut r: Reader) -> str fails { Error } {
+    let size = r.number()?.to_u64()
+    let bytes = r.take(size)?
+    std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail invalid() }
+}
+
+pub fn Reader.args(mut r: Reader) -> Vec<str> fails { Error } {
+    let count = r.number()?
+    if count > 4096 { fail invalid() }
+    let out: Vec<str> = []
+    for _ in 0..count { out.push(r.text()?) }
+    out
+}
+
+pub fn Reader.command_path(mut r: Reader, command: [str]) -> Option<str> fails { Error } {
+    if command.is_empty() || r.left() == 0 { return .None }
+    .Some(r.text()?)
+}
+
+pub fn Reader.end(r: Reader) fails { Error } { if r.left() != 0 { fail invalid() } }
+
+test "messages round trip and refuse what is short, long or not text" {
+    let buf: Vec<u8> = [7]
+    number(mut buf, 0x0102_0304)
+    text(mut buf, "h\u{e9}")
+    args(mut buf, ["a", ""])
+    assert buf == b"\x07\x04\x03\x02\x01\x03\0\0\0h\xc3\xa9\x02\0\0\0\x01\0\0\0a\0\0\0\0"
+    let r = Reader { data: buf.clone() }
+    assert r.byte()? == 7 && r.number()? == 0x0102_0304 && r.text()? == "h\u{e9}"
+    assert (try r.end()) is .Err(e) && e == invalid()
+    assert r.args()? == ["a", ""]
+    r.end()?
+    assert (try r.byte()) == .Err(invalid())
+    let bad = Reader { data: b"\x01\0\0\0\xff" }
+    assert (try bad.text()) == .Err(invalid())
+    let many = Reader { data: b"\x01\x10\0\0" }
+    assert (try many.args()) == .Err(invalid())
+}
+
+test "frames pass a socket and respect the limit" {
+    provide { std.os.Libc } {
+        let (a, b) = std.os.unix_pair()?
+        defer std.os.close_quiet(move a)
+        defer std.os.close_quiet(move b)
+        let buf: Vec<u8> = []
+        send(a, b"hello")?
+        receive(b, mut buf, 5)?
+        assert buf == b"hello"
+        send(a, b"")?
+        receive(b, mut buf, 0)?
+        assert buf.is_empty()
+        send(a, b"hello")?
+        assert (try receive(b, mut buf, 4)) is .Err(e) && e == invalid()
+        std.os.shutdown_write(a)?
+        let left: [u8; 9] = [0; 9]
+        let short = try read_exact(b, mut left)
+        assert short is .Err(e) && e.kind() == .UnexpectedEof && std.text.show(e) == "failed to fill whole buffer"
+    }
+}
+
+test "errors read as they do in Rust" {
+    assert std.text.show(Error.Os { code: std.os.ENOENT }) == "No such file or directory (os error ${std.os.ENOENT})"
+    assert std.text.show(Error.Kind(.AddrInUse)) == "address in use"
+    assert Error.Os { code: std.os.EPERM }.kind() == .PermissionDenied
+}

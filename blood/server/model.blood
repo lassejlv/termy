@@ -1,0 +1,13 @@
+/// The server is the sole writer of the layout. IDs never depend on a vector position.
+namespace server.model
+
+pub const MAX_PER_TAB: u64 = 64
+
+@derive(Eq, Show)
+pub struct Tab { id: u32, name: Option<str> = .None, root: server.layout.Node, focus: u32 }
+
+pub fn Tab.panes(t: Tab) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    t.root.panes(mut ids)
+    ids
+}
