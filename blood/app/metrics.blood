@@ -1,0 +1,39 @@
+/// The cell grid's geometry, measured from the configured font: a cell is one advance of the
+/// font wide and `font.size` x `font.line_height` tall, both snapped to whole device pixels, the
+/// padding too, so every row and column starts on a pixel.
+namespace app.metrics
+
+/// How text is set: a group of face slots (one a weight and slant), a size and a line height.
+@derive(Copy, Eq, Show)
+pub struct TextStyle {
+    family: u8 = 0
+    size: f32 = 13.0
+    line_height: f32 = 18.0
+    weight: f32 = 400.0
+    italic: bool = false
+    tracking: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Metrics {
+    /// The text style of every cell: family, size and a line height of one cell.
+    style: TextStyle
+    /// The family of the window's own text (tabs, prompts, notices): `[font] ui_family`, then
+    /// the cell font.
+    ui: TextStyle
+    /// The style of Nerd Font icons (the Private Use Area): the cell style with the bundled
+    /// symbol font after the cell's own families, when `font.builtin_symbols` is on.
+    icons: TextStyle
+    cell_w: f32
+    cell_h: f32
+    /// Space between the window's edges and the grid, in points.
+    pad: (f32, f32)
+    /// Decoration geometry from the top of a cell: the underline's, strikethrough's and
+    /// overline's top edges, and the thickness of all three.
+    underline: f32
+    strike: f32
+    overline: f32
+    stroke: f32
+    /// The device pixels a point the cells were snapped for.
+    scale: f32
+}

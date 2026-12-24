@@ -1,0 +1,83 @@
+/// Keys from the window to the terminal: chords bound in `[keybindings]` first, then every other
+/// key encoded for the application (legacy xterm or kitty, as the terminal's modes say).
+namespace app.keys
+
+/// A key as Rune names it: what it types, or its name.
+@derive(Eq, Show)
+pub enum Key {
+    /// Typed text.
+    Text(str)
+    /// A character with a modifier that keeps it from typing (Ctrl, Super), as the key's
+    /// character on a US layout when the active one types no ASCII.
+    Command(u32)
+    Enter, Tab, Backspace, Escape, Delete, Insert, Up, Down, Left, Right, Home, End, PageUp, PageDown
+    Function(u8)
+    CapsLock, NumLock, ScrollLock, PrintScreen, Pause, ContextMenu
+    Modifier { modifier: Modifier, pressed: bool }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Modifier { ShiftLeft, ShiftRight, ControlLeft, ControlRight, AltLeft, AltRight, SuperLeft, SuperRight }
+
+@derive(Copy, Eq, Show)
+pub struct Mods { shift: bool = false, ctrl: bool = false, alt: bool = false, logo: bool = false }
+
+@derive(Eq, Show)
+pub struct KeyEvent { key: Key, mods: Mods = Mods {}, repeat: bool = false, input: Input = Input {} }
+
+/// Where a key sits, as the character it has on a US layout or its place on the keypad.
+@derive(Copy, Eq, Show)
+pub enum Physical {
+    Char(u32)
+    Pad(engine.input.Keypad)
+    /// Any other key, by its code.
+    Other(u32)
+}
+
+/// What the window knows about a key beyond its `Key`.
+@derive(Copy, Eq, Show)
+pub struct Input {
+    physical: Option<Physical> = .None
+    /// The character the key types with no modifiers on the current layout.
+    base: Option<u32> = .None
+    caps_lock: bool = false
+    num_lock: bool = false
+    mac: bool = false
+}
+
+/// Keys held down whose press a keybinding or the search bar took: their releases stay with
+/// the window too.
+pub struct Taken { keys: Vec<(Option<Physical>, Key)> = [] }
+
+pub fn Taken.add(mut t: Taken, physical: Option<Physical>, key: Key) {
+    if place(t, physical, key) is .None { t.keys.push((physical, key.clone())) }
+}
+
+/// Whether this release ends a taken press, which it forgets.
+pub fn Taken.release(mut t: Taken, physical: Option<Physical>, key: Key) -> bool {
+    let .Some(i) = place(t, physical, key) else { return false }
+    let _ = t.keys.swap_remove(i) ?? (.None, .Enter)
+    true
+}
+
+/// The window lost the keyboard: no release will come.
+pub fn Taken.clear(mut t: Taken) { t.keys.clear() }
+
+/// Where the same key is taken: by where it sits when both events say, else by what it is.
+priv fn place(t: Taken, physical: Option<Physical>, key: Key) -> Option<u64> {
+    for i in 0..t.keys.len() {
+        let same = if t.keys[i].0 is .Some(a) && physical is .Some(b) { a == b } else { t.keys[i].1 == key }
+        if same { return .Some(i) }
+    }
+    .None
+}
+
+test "a taken key is forgotten by its release, wherever its character went" {
+    let t = Taken {}
+    let at: Option<Physical> = .Some(.Char('c'))
+    t.add(at, .Command('c'))
+    t.add(at, .Command('c'))
+    assert t.keys.len() == 1
+    assert !t.release(.Some(.Char('d')), .Command('c'))
+    assert t.release(at, .Text("C")) && !t.release(at, .Command('c'))
+}

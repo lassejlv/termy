@@ -5,5 +5,11 @@
 namespace app
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, app.handle.Wake, std.tasks.PoolTasks } { app.app.run() }
+    provide { app.tx.Sys, ui.WindowHost } { app.app.run(app.app.Term.new(PLAIN)) }
+}
+
+/// The cells before a font is measured.
+const PLAIN: app.metrics.Metrics = app.metrics.Metrics {
+    style: app.metrics.TextStyle {}, ui: app.metrics.TextStyle {}, icons: app.metrics.TextStyle {}
+    cell_w: 9.0, cell_h: 19.0, pad: (10.0, 8.0), underline: 16.0, strike: 10.0, overline: 2.0, stroke: 1.0, scale: 1.0
 }

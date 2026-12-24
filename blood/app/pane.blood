@@ -1,0 +1,54 @@
+/// One terminal in a tab: its shell (or a terminal the app feeds), the rows the window draws of
+/// it, where it sits, and what input to it needs (modes, the hovered link, the pointer, a search).
+namespace app.pane
+
+const GRID: (u16, u16) = (80, 24)
+const UNTOLD: (u16, u16) = (0, 0)
+const BOTTOM: (u64, u64) = (0, 0)
+
+pub struct Pane {
+    id: u32
+    /// Columns and rows of the grid.
+    size: (u16, u16) = GRID
+    /// The pane's cells: the window's, or its own at a zoomed font size.
+    metrics: app.metrics.Metrics
+    /// Points the pane's font is zoomed by from the configured size (the font size actions);
+    /// a config change of the size keeps the difference.
+    zoom: f32 = 0.0
+    /// The cell size in device pixels the program was last told.
+    cell_px: (u16, u16) = UNTOLD
+    /// Where the pane sits in the window, `x, y, w, h` in points, at the last layout.
+    rect: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    /// The terminal's input modes at the last refresh.
+    modes: engine.input.InputModes = engine.input.InputModes {}
+    /// The OSC 8 link under the pointer, underlined and opened by Ctrl/Cmd+click.
+    hover: Option<engine.terminal.Hyperlink> = .None
+    /// The plain-text URL or path under the pointer while the open modifier is held.
+    links: app.links.Hover = app.links.Hover {}
+    /// The shell's working directory (OSC 7): new tabs and panes start there.
+    cwd: Option<str> = .None
+    /// The title the program set (OSC 0/2).
+    title: str = ""
+    /// The tab title an OSC 0/2 title with `tab_title_explicit_prefix` set.
+    explicit: Option<str> = .None
+    /// Under OSC 133 marks: whether a command runs (else the shell is at its prompt).
+    command_running: Option<bool> = .None
+    at_prompt: bool = false
+    /// The command line the shell sent with OSC 133;C (kitty's `cmdline`).
+    command_line: Option<str> = .None
+    /// The pointer shape the program asked for (OSC 22).
+    pointer_shape: Option<engine.terminal.PointerShape> = .None
+    /// Lines of history, and how far back the view is, at the last refresh.
+    scroll: (u64, u64) = BOTTOM
+    pointer: app.mouse.Pointer = app.mouse.Pointer {}
+    /// The font family a program chose for the pane (OSC 50); `zoom` holds its size.
+    family: Option<str> = .None
+    /// The badge a program set (OSC 1337 SetBadgeFormat), shown large in the top right corner.
+    badge: str = ""
+    /// The colour a program gave its tab (iTerm2's OSC 6).
+    tab_color: Option<engine.terminal.Rgb> = .None
+}
+
+pub fn Pane.new(id: u32, cwd: Option<str>, metrics: app.metrics.Metrics) -> Pane {
+    Pane { id, metrics, cwd: cwd.clone() }
+}

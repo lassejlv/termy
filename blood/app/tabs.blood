@@ -1,0 +1,91 @@
+/// Tabs and the panes in them: opening, switching, moving and closing tabs; splitting,
+/// focusing, resizing, evening out, zooming and closing panes; asking before closing a pane
+/// a program other than the shell runs in; and laying the current tab's panes out.
+namespace app.tabs
+
+pub struct Tab {
+    /// The founding pane's unique ID, retained even after that pane exits.
+    id: u32
+    panes: Vec<app.pane.Pane>
+    focus: u32
+    /// The focused pane fills the tab; the others wait off screen.
+    zoomed: bool = false
+    /// It has been the current tab: under `tab_width_mode = "active_grow_sticky"` it keeps the
+    /// width it grew to.
+    grown: bool = false
+    /// A program in it asked for attention (a notification, the bell) while it wasn't being
+    /// viewed: its tab is marked until it is.
+    attention: bool = false
+    /// The name it was given (`rename_tab`), and the field while it is being given one.
+    name: Option<str> = .None
+    rename: Option<ui.TextField> = .None
+}
+
+pub fn Tab.new(move pane: app.pane.Pane) -> Tab {
+    let id = pane.id
+    Tab { id, focus: id, panes: [move pane] }
+}
+
+/// Where pane `id` is among the tab's panes.
+pub fn Tab.place(t: Tab, id: u32) -> Option<u64> {
+    for i in 0..t.panes.len() { if t.panes[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Tab.pane(t: Tab, id: u32) -> Option<view app.pane.Pane> {
+    for i in 0..t.panes.len() { if t.panes[i].id == id { return .Some(t.panes[i]) } }
+    .None
+}
+
+pub fn Tab.focused(t: Tab) -> view app.pane.Pane { t.pane_or_first(t.focus) }
+
+/// Pane `id`, or the first when the tab no longer has it.
+pub fn Tab.pane_or_first(t: Tab, id: u32) -> view app.pane.Pane {
+    for i in 0..t.panes.len() { if t.panes[i].id == id { return t.panes[i] } }
+    t.panes[0]
+}
+
+/// Whether the tab shows the focused pane alone.
+pub fn Tab.is_zoomed(t: Tab) -> bool { t.zoomed && t.panes.len() > 1 }
+
+/// Whether pane `id` is on screen while the tab is: the focused one alone while zoomed.
+pub fn Tab.shows(t: Tab, id: u32) -> bool { !t.is_zoomed() || id == t.focus }
+
+/// How far a press on a tab moves before it is a drag, in points.
+pub const DRAG_SLOP: f32 = 4.0
+/// Space between tabs in the tab row, in points.
+pub const TAB_GAP: f32 = 2.0
+
+/// A tab being dragged along the tab row.
+@derive(Copy, Eq, Show)
+pub struct TabDrag {
+    id: u32
+    /// It moved past the slop: it follows the pointer.
+    moved: bool = false
+}
+
+/// What a close waits for the user to confirm.
+@derive(Copy, Eq, Show)
+pub enum Closing { Pane(u32), Tab(u32), Window }
+
+/// What the user is asked before it happens.
+@derive(Eq, Show)
+pub enum Confirm {
+    /// A close, while a program other than the shell (named) runs in what it closes, or of the
+    /// window under `[general] warn_on_quit`.
+    Close(Closing, Option<str>)
+    /// A program in a pane asks to read a clipboard (OSC 52, `[clipboard] read = "ask"`).
+    ClipboardRead(u32, u8)
+}
+
+test "a zoomed tab shows its focused pane alone" {
+    let m = app.metrics.Metrics {
+        style: app.metrics.TextStyle {}, ui: app.metrics.TextStyle {}, icons: app.metrics.TextStyle {}
+        cell_w: 8.0, cell_h: 18.0, pad: (8.0, 8.0), underline: 15.0, strike: 9.0, overline: 2.0, stroke: 1.0, scale: 1.0
+    }
+    let t = Tab.new(app.pane.Pane.new(1, .None, m))
+    t.zoomed = true
+    assert t.shows(1) && !t.is_zoomed()
+    t.panes.push(app.pane.Pane.new(2, .None, m))
+    assert t.shows(1) && !t.shows(2) && t.focused().id == 1
+}

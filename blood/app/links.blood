@@ -1,0 +1,25 @@
+/// Links in plain text under the pointer: found while the open modifier is held, underlined, and
+/// opened by a click.
+namespace app.links
+
+/// What the pointer is over while the open modifier is held.
+pub struct Hover {
+    /// Underlined, and opened by a click with the modifier.
+    link: Option<Link> = .None
+    /// The open modifier is held with the pointer over the pane.
+    held: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Link {
+    /// First and last cell, inclusive.
+    start: engine.search.Point
+    end: engine.search.Point
+    target: Target
+}
+
+@derive(Eq, Show)
+pub enum Target {
+    Url(str)
+    Path { path: str, dir: bool, line: Option<u32>, column: Option<u32> }
+}

@@ -1,88 +1,296 @@
-/// The app's state and how it meets `ui.app`: the window, its events, and what handlers ask for.
+/// The app's state and how it meets `ui.app`: windows of tabs, each a tree of panes with a
+/// terminal in each; the poll that brings the panes on screen up to date with their terminals on
+/// each wake, window focus, the input method, paste and copy.
 namespace app.app
 
-/// What reaches the state. Every handler is a message: Blood stores no closures.
+/// What reaches a window's state. Every handler is a message: Blood stores no closures. A file
+/// whose view takes clicks adds one arm, `File { press: app.file.Press }`, handled by its own `on`.
 pub enum Msg {
     Input { event: ui.InputEvent }
     Window { info: ui.WindowInfo }
     Paste { text: str }
-    /// Another thread asked for a poll.
+    /// Another thread left messages (`app.handle.Handle.send`), or asks for a poll.
     Wake
-    /// A wake asked for with `Tx.wake_after` came due.
+    /// A wake asked for with `Tx.wake_after` came due, in every window whose time it is.
     Due
+    /// The window's close button, or the system, asked it to close.
+    Close
 }
 
+/// One window.
 pub struct Term {
-    pub title: str
-    pub background: (u8, u8, u8)
+    /// The system appearance as the view last saw it; picks the light theme when there is one.
+    dark: bool = true
+    /// A config reload's problem, shown until it is fixed or times out.
+    notice: Option<app.reload.Notice> = .None
+    /// Reaches this window from other threads; none headless.
+    handle: Option<app.handle.Handle> = .None
+    tabs: Vec<app.tabs.Tab> = []
+    /// The tab on screen.
+    active: u64 = 0
     /// The window has the keyboard.
-    pub focused: bool
-    /// The window's size in points.
-    pub size: (f32, f32)
-    pub scale: f32
+    focused: bool = true
+    /// The blinking cursor's phase: shown or not.
+    blink_on: bool = true
+    /// Blinking text is in its hidden phase.
+    text_blink_off: bool = false
+    /// Clock time of the last key, click or focus change: blinking restarts from it.
+    last_input: f64 = 0.0
+    /// What the input method is composing, drawn at the focused pane's cursor.
+    preedit: Option<str> = .None
+    /// Keys whose press the window kept for itself, so their releases aren't reported.
+    taken: app.keys.Taken = app.keys.Taken {}
+    /// When the visual bell started, while it shows.
+    bell: Option<f64> = .None
+    /// A close waiting for the user to confirm it.
+    confirm: Option<app.tabs.Confirm> = .None
+    /// The tab under the pointer in the tab bar.
+    tab_hover: Option<u32> = .None
+    /// The tabs show their numbers: the tab switch modifier is held.
+    tab_hints: bool = false
+    /// The tab bar shown or hidden by `toggle_tab_bar_visibility`, over `[window] tab_bar`.
+    tab_bar_shown: Option<bool> = .None
+    /// The tab being dragged along the tab row, and how far it is off its place.
+    tab_drag: Option<app.tabs.TabDrag> = .None
+    tab_offset: (f32, f32) = STILL
+    /// The panes' area at the last layout, `x, y, w, h` from its own top left, in points.
+    area: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    /// Where the panes' area starts down the window: below the band.
+    area_top: f32 = 0.0
+    /// The window's size, in points.
+    size: (f32, f32) = SIZE
+    /// The window is a native tab's (macOS), showing one of its session's tabs.
+    native: bool = false
+    /// The native tab bar shows in the titlebar row (two tabs or more in the group).
+    native_bar: bool = false
+    /// Device pixels a point at the last layout.
+    scale: f32 = 1.0
+    /// The window is closing: nothing more to do.
+    closed: bool = false
+    /// The pane input goes to for the event being handled, when not the focused one (the
+    /// pane under the pointer).
+    target: Option<u32> = .None
+    next_id: u32 = 2
+    /// The window title last set.
+    title: str = ""
+    /// What handlers ask of the native window; none headless.
+    window: Option<app.handle.Window> = .None
+    /// Scratch for encoded input.
+    out: Vec<u8> = []
+    /// The platform features' state: notifications, placement, updates, overlays.
+    extras: app.extras.Extras = app.extras.Extras {}
+}
+
+/// How a refresh moves the view through history.
+@derive(Copy, Eq, Show)
+pub enum View {
+    Keep
+    /// The oldest line of history.
+    Top
+    /// Absolute line (the engine's numbering) at the top of the screen, as near as it goes.
+    Line(u64)
+    /// Lines towards older output (negative: towards the bottom).
+    By(i64)
+    Bottom
 }
 
 /// The window's size, in points, before the font is measured: 80 x 24 cells.
-const SIZE: (f32, f32) = (740.0, 472.0)
+pub const SIZE: (f32, f32) = (740.0, 472.0)
+const STILL: (f32, f32) = (0.0, 0.0)
 
-pub fn Term.new() -> Term {
-    Term { title: "Termy", background: (0x0Bu8, 0x10u8, 0x20u8), focused: false, size: SIZE, scale: 1.0 }
+pub fn Term.new(metrics: app.metrics.Metrics) -> Term {
+    Term { tabs: [app.tabs.Tab.new(app.pane.Pane.new(1, .None, metrics))], scale: metrics.scale }
 }
 
-pub fn on(mut s: Term, move msg: Msg, mut tx: app.tx.Tx) {
+pub fn Term.tab(s: Term) -> view app.tabs.Tab { s.tabs[s.active] }
+
+/// The pane input goes to: the one an event is for, else the current tab's focused pane.
+pub fn Term.current(s: Term) -> u32 { s.target ?? s.tabs[s.active].focus }
+
+pub fn Term.pane(s: Term) -> view app.pane.Pane {
+    s.tabs[s.active].pane_or_first(s.current())
+}
+
+/// Runs `f` with pane `id` taking the input.
+@inline
+pub fn Term.on_pane<R>(mut s: Term, id: u32, f: |mut Term| -> R) -> R {
+    let before = s.target
+    s.target = .Some(id)
+    let out = f(mut s)
+    s.target = before
+    out
+}
+
+/// Restarts the cursor's blink, shown.
+pub fn Term.touch(mut s: Term, tx: app.tx.Tx) {
+    s.last_input = tx.clock
+    s.blink_on = true
+}
+
+/// Handles one message for a window.
+pub fn on(mut s: Term, move msg: Msg, mut tx: app.tx.Tx) needs { app.tx.Sys } {
     match move msg {
         .Window { info } => {
             s.size = (info.w, info.h)
             s.scale = info.scale
-            s.focused = info.focused
+            tx.scale = info.scale
         }
         .Input { event } => {
             match event.kind {
-                .Focus => s.focused = true,
-                .Blur => s.focused = false,
+                .Focus => on_focus(mut s, true, mut tx),
+                .Blur => on_focus(mut s, false, mut tx),
                 _ => {}
             }
         }
+        .Close => {
+            s.closed = true
+            tx.close_window()
+        }
         .Paste { .. } | .Wake | .Due => {}
     }
-    tx.scale = s.scale
+    if !s.closed { poll(mut s, tx.clock, mut tx) }
 }
 
-/// Runs the window until it closes. Status 2 when the machine has no display or Vulkan driver.
-pub fn run() -> u8 needs { ui.WindowHost, app.handle.Wake, std.sys.Clock, std.sys.Stdio } {
-    let r = ui.app.Runner.open<ui.app.Main, Msg>()
-    defer r.close()
-    let s = Term.new()
-    let started = std.sys.Clock.now()
-    let tx = app.tx.Tx {}
-    let opened = false
-    while r.next(mut s, { s, mut sh =>
-        sh.window(ui.app.MAIN, s.title, SIZE.0, SIZE.1)
+priv fn poll(mut s: Term, now: f64, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let _ = s.notice_done(now, mut tx)
+}
+
+pub fn on_focus(mut s: Term, focused: bool, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    s.focused = focused
+    if focused { s.tabs[s.active].attention = false }
+    else {
+        s.taken.clear()
+        s.tab_hints = false
+    }
+    s.touch(tx)
+    if focused && s.window is .Some(_) { s.window = .Some(app.handle.Window { flash: .Some(false) }) }
+}
+
+/// A window as the app holds it: its state, what its handlers asked for, and its timer.
+struct Open {
+    id: u32
+    term: Term
+    tx: app.tx.Tx
+    /// The host window was seen; it has the keyboard's focus and its handle.
+    ready: bool = false
+    /// When `Tx.wake_after` comes due, on the host's clock.
+    due: Option<u64> = .None
+}
+
+/// Every window of the process.
+pub struct App { windows: Vec<Open> = [], started: u64 = 0 }
+
+pub fn App.open(mut a: App, id: u32, move term: Term) {
+    let t = move term
+    t.window = .Some(app.handle.Window {})
+    t.handle = .Some(app.handle.Handle.new())
+    a.windows.push(Open { id, term: move t, tx: app.tx.Tx { window: id } })
+}
+
+priv fn App.place(a: App, id: u32) -> Option<u64> {
+    for i in 0..a.windows.len() { if a.windows[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The windows there are, and the one timer each asked for.
+priv fn shell(a: App, mut sh: ui.app.Shell<u32, Msg>) {
+    for w in a.windows {
+        sh.window(w.id, w.term.title, SIZE.0, SIZE.1)
         sh.on_change({ info => Msg.Window { info } })
-    }, { _, s, mut v => app.view.view(s, mut v) }, { mut s, move msg, mut cmds =>
-        let first = msg is .Window { .. } && !opened
-        tx.clock = (std.sys.Clock.now() - started).to_f64() / 1.0e9
-        on(mut s, move msg, mut tx)
-        if first { opened = true; cmds.focus(ui.key(app.view.ROOT)) }
-        if tx.wake is .Some(after) { cmds.after(std.time.millis((after * 1000.0).to_i64()), Msg.Due) }
-        if tx.quit { cmds.quit() }
-        tx.wake = .None
-    }) {
-        if !r.is_open(ui.app.MAIN) {
-            std.sys.Stdio.eprintln("termy: no window: is there a display and a Vulkan driver?")
-            return 2u8
+        sh.on_close(Msg.Close)
+    }
+    for w in a.windows { if w.due is .Some(at) { sh.at("due-${w.id}", at, Msg.Due) } }
+}
+
+/// Hands `msg` to the window it came from; a timer belongs to none, so it goes where one is due.
+priv fn turn(mut a: App, from: Option<u32>, move msg: Msg, now: u64, mut cmds: ui.Cmds<Msg>) needs { app.tx.Sys } {
+    if from is .Some(id) {
+        if a.place(id) is .Some(i) {
+            if msg is .Window { .. } && !a.windows[i].ready { cmds.focus(ui.key(app.view.ROOT)) }
+            a.deliver(i, move msg, now)
+            if a.windows[i].tx.full_screen { cmds.fullscreen(); a.windows[i].tx.full_screen = false }
         }
-        if tx.title is .Some(title) { s.title = title.clone(); tx.title = .None }
-        if tx.copied is .Some(text) {
-            let _ = r.with_window(ui.app.MAIN) { mut sh => let _ = sh.clipboard_write(text) }
-            tx.copied = .None
-        }
-        if tx.paste {
-            tx.paste = false
-            let text = ""
-            let _ = r.with_window(ui.app.MAIN) { mut sh => text = sh.clipboard_read() ?? "" }
-            if !text.is_empty() { on(mut s, .Paste { text: move text }, mut tx); r.invalidate_all() }
+        return
+    }
+    for i in 0..a.windows.len() {
+        if a.windows[i].due is .Some(at) && at <= now {
+            a.windows[i].due = .None
+            a.deliver(i, .Due, now)
         }
     }
+}
+
+priv fn App.deliver(mut a: App, i: u64, move msg: Msg, now: u64) needs { app.tx.Sys } {
+    a.windows[i].tx.clock = (now - a.started).to_f64() / 1.0e9
+    let queued: Vec<Msg> = if msg is .Wake && a.windows[i].term.handle is .Some(h) { h.take() } else { [] }
+    on(mut a.windows[i].term, move msg, mut a.windows[i].tx)
+    for m in move queued { on(mut a.windows[i].term, move m, mut a.windows[i].tx) }
+    if a.windows[i].tx.wake is .Some(after) {
+        a.windows[i].tx.wake = .None
+        let at = now + (after * 1.0e9).to_u64()
+        a.windows[i].due = if a.windows[i].due is .Some(due) && due > now && due < at { .Some(due) } else { .Some(at) }
+    }
+}
+
+/// Runs the windows until the last one closes. Status 2 when the machine has no display or Vulkan
+/// driver.
+pub fn run(move first: Term) -> u8 needs { ui.WindowHost, app.tx.Sys } {
+    let r = ui.app.Runner.open<u32, Msg>()
+    defer r.close()
+    let a = App { started: std.sys.Clock.now() }
+    a.open(1, move first)
+    while r.next(mut a, { a, mut sh => shell(a, mut sh) }, { id, a, mut v =>
+        if a.place(id) is .Some(i) { app.view.view(a.windows[i].term, mut v) }
+    }, { mut a, from, move msg, mut cmds => turn(mut a, from, move msg, std.sys.Clock.now(), mut cmds) }) {
+        let i: u64 = 0
+        while i < a.windows.len() {
+            if !r.is_open(a.windows[i].id) {
+                std.sys.Stdio.eprintln("termy: no window: is there a display and a Vulkan driver?")
+                return 2u8
+            }
+            if a.settle(i, mut r) { i += 1 }
+        }
+        if a.windows.is_empty() { r.request_quit() }
+    }
     0u8
+}
+
+/// Carries out what a window's handlers asked for. False when the window is gone.
+priv fn App.settle(mut a: App, i: u64, mut r: ui.app.Runner<u32, Msg>) -> bool needs { ui.WindowHost, app.tx.Sys } {
+    let id = a.windows[i].id
+    if !a.windows[i].ready {
+        a.windows[i].ready = true
+        if a.windows[i].term.handle is .Some(h) { h.attach(r.window_handle(id)) }
+    }
+    if a.windows[i].tx.title is .Some(title) { a.windows[i].term.title = title.clone(); a.windows[i].tx.title = .None }
+    if a.windows[i].tx.copied is .Some(text) {
+        let _ = r.with_window(id) { mut sh => let _ = sh.clipboard_write(text) }
+        a.windows[i].tx.copied = .None
+    }
+    if a.windows[i].tx.resize is .Some((w, h)) {
+        let _ = r.with_window(id) { mut sh => let _ = sh.set_logical_size(w.round().to_u32(), h.round().to_u32()) }
+        a.windows[i].tx.resize = .None
+    }
+    if a.windows[i].tx.paste {
+        a.windows[i].tx.paste = false
+        let text = ""
+        let _ = r.with_window(id) { mut sh => text = sh.clipboard_read() ?? "" }
+        if !text.is_empty() {
+            a.deliver(i, .Paste { text: move text }, std.sys.Clock.now())
+            r.invalidate(id)
+        }
+    }
+    if a.windows[i].tx.quit { r.request_quit() }
+    if !a.windows[i].tx.close { return true }
+    let Open { term, .. } = a.windows.remove(i) catch { std.NotFound {} => return true }
+    term.close()
+    false
+}
+
+/// Lets go of what a closed window held.
+pub fn Term.close(move s: Term) needs { app.tx.Sys } {
+    if move s.handle is .Some(h) {
+        h.attach(0)
+        h.close()
+    }
 }

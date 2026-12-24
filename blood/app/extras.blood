@@ -1,0 +1,27 @@
+/// What a window keeps for the platform features around the terminal, and the part of each
+/// poll that runs them: the window's key (reaching it from other threads), input waiting for a
+/// shell to start, the remembered placement's write, the debug overlay, the update check and
+/// notice, the theme picker and the scrollbars' showing.
+namespace app.extras
+
+/// How long queued input waits for a shell that marks no prompt, in seconds.
+pub const PROMPT_WAIT: f64 = 2.0
+
+pub struct Extras {
+    /// The window's key (`main` for the first), known from its first poll.
+    key: Option<str> = .None
+    /// Reachable for clicked notifications.
+    registered: bool = false
+    /// System notifications posted so far, numbering the next.
+    notes: u64 = 0
+    /// Text to type into a pane's shell once it shows its prompt (a link's command, a script
+    /// to run), and since when it waits.
+    typing: Vec<(u32, str, Option<f64>)> = []
+    /// The automatic update checks were started (from the first window) or passed over.
+    update_started: bool = false
+    /// The request the native dialog is answering, even if its pane has since exited.
+    confirm_shown: Option<app.tabs.Confirm> = .None
+}
+
+/// Types `text` and Enter into pane `pane`'s shell once it has started.
+pub fn Extras.type_later(mut e: Extras, pane: u32, text: str) { e.typing.push((pane, text.clone(), .None)) }

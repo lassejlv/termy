@@ -1,0 +1,30 @@
+/// The live config: reloading the file when it changes and applying what changed (font,
+/// padding, theme, cursor, word separators, keybindings), the light or dark theme the system
+/// appearance picks, and the notice a bad file leaves on screen.
+namespace app.reload
+
+/// How long a notice stays on screen, in seconds.
+pub const NOTICE: f64 = 8.0
+
+/// A line along the bottom of the window for a few seconds: a problem with the config file
+/// (`alert`) or a notification the application sent (OSC 9/777).
+pub struct Notice { text: str, since: f64, alert: bool }
+
+namespace app.app
+
+/// Clears a notice whose time is up, or asks to wake when it will be. Returns whether it
+/// cleared one.
+pub fn Term.notice_done(mut s: Term, now: f64, mut tx: app.tx.Tx) -> bool {
+    let .Some(since) = s.notice_since() else { return false }
+    let left = app.reload.NOTICE - (now - since)
+    if left > 0.0 {
+        tx.wake_after(left)
+        return false
+    }
+    s.notice = .None
+    true
+}
+
+priv fn Term.notice_since(s: Term) -> Option<f64> {
+    if s.notice is .Some(n) { .Some(n.since) } else { .None }
+}

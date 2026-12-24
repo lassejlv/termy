@@ -3,24 +3,55 @@
 /// carries it out after the handler returns.
 namespace app.tx
 
+/// What `Term`'s methods and handlers may reach. One row for all of them: `needs { app.tx.Sys }`,
+/// and `provide { app.tx.Sys }` in a test, `main` and a thread.
+pub bundle Sys = { std.sys.Host, std.os.Libc, app.handle.Wake, engine.callback.Sys, engine.thread.Sys }
+
 pub struct Tx {
-    /// Seconds since the window opened, as `Tx::clock`.
+    /// The window the handler runs for; 1 is the first (Rune's `main`).
+    pub window: u32 = 1
+    /// Seconds since the app started, as `Tx::clock`.
     pub clock: f64 = 0.0
     /// Device pixels a point.
     pub scale: f32 = 1.0
+    /// The text field with the keyboard, by its key; empty when the terminal has it.
+    pub focused: str = ""
     pub title: Option<str> = .None
+    /// The folder the title bar stands for (macOS).
+    pub represented: Option<str> = .None
     /// Text for the clipboard.
     pub copied: Option<str> = .None
-    /// Asks for the clipboard's text, which arrives as `Input.Paste`.
+    /// Text for the primary selection, where the platform has one.
+    pub primary: Option<str> = .None
+    /// Asks for the clipboard's text, which arrives as `Msg.Paste`.
     pub paste: bool = false
     /// Seconds until the state wants to be polled again.
     pub wake: Option<f64> = .None
+    /// The size the window should take, in points.
+    pub resize: Option<(f32, f32)> = .None
+    /// Links to open, in order.
+    pub urls: Vec<str> = []
+    /// Brings this window forward.
+    pub raise: bool = false
+    pub minimize: bool = false
+    pub full_screen: bool = false
+    /// Closes this window.
+    pub close: bool = false
     pub quit: bool = false
+    /// Quits and starts again.
+    pub relaunch: bool = false
 }
+
+/// The window's name in saved state, as Rune's `window_key`: `main`, then `termy-2` and on.
+pub fn window_key(window: u32) -> str { if window == 1 { "main" } else { "termy-$window" } }
 
 pub fn Tx.set_title(mut tx: Tx, title: str) { tx.title = .Some(title.clone()) }
 
+pub fn Tx.set_represented_file(mut tx: Tx, path: str) { tx.represented = .Some(path.clone()) }
+
 pub fn Tx.copy_text(mut tx: Tx, text: str) { tx.copied = .Some(text.clone()) }
+
+pub fn Tx.offer_primary_selection(mut tx: Tx, text: str) { tx.primary = .Some(text.clone()) }
 
 pub fn Tx.request_paste(mut tx: Tx) { tx.paste = true }
 
@@ -30,7 +61,21 @@ pub fn Tx.wake_after(mut tx: Tx, seconds: f64) {
     tx.wake = .Some(seconds)
 }
 
+pub fn Tx.resize_window(mut tx: Tx, w: f32, h: f32) { tx.resize = .Some((w, h)) }
+
+pub fn Tx.open_url(mut tx: Tx, url: str) { tx.urls.push(url.clone()) }
+
+pub fn Tx.focus_window(mut tx: Tx) { tx.raise = true }
+
+pub fn Tx.minimize_window(mut tx: Tx) { tx.minimize = true }
+
+pub fn Tx.toggle_full_screen(mut tx: Tx) { tx.full_screen = true }
+
+pub fn Tx.close_window(mut tx: Tx) { tx.close = true }
+
 pub fn Tx.quit_app(mut tx: Tx) { tx.quit = true }
+
+pub fn Tx.relaunch_app(mut tx: Tx) { tx.relaunch = true }
 
 test "the soonest wake wins" {
     let tx = Tx {}

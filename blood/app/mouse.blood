@@ -1,0 +1,19 @@
+/// The mouse: selection, links, the reports a program asked for, and the wheel.
+namespace app.mouse
+
+pub struct Pointer {
+    hidden: bool = false
+    report: Vec<u8> = []
+    /// The button whose press the application was sent.
+    reported: Option<engine.input.MouseButton> = .None
+    /// Drops motion reports that stay in the cell (or pixel) last reported.
+    tracker: engine.input.MouseTracker = engine.input.MouseTracker {}
+    /// Wheel travel short of a whole line or column, in lines and columns.
+    wheel: f32 = 0.0
+    wheel_x: f32 = 0.0
+    /// The cell under the pointer while no button is held.
+    hovered: Option<(u16, u16)> = .None
+    /// The cell a right-click the application didn't take went down on: its release opens
+    /// the context menu.
+    menu: Option<(u16, u16)> = .None
+}

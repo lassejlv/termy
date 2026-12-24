@@ -15,17 +15,22 @@ pub struct Runtime {
     now_ns: u64 = 1_000_000_000u64
 }
 
+pub const METRICS: app.metrics.Metrics = app.metrics.Metrics {
+    style: app.metrics.TextStyle {}, ui: app.metrics.TextStyle {}, icons: app.metrics.TextStyle {}
+    cell_w: 8.0, cell_h: 18.0, pad: (8.0, 8.0), underline: 15.0, strike: 9.0, overline: 2.0, stroke: 1.0, scale: 1.0
+}
+
 pub const FRAME: f64 = 1.0 / 60.0
 
 priv fn draw(s: Driven, mut v: ui.View<app.app.Msg>) { app.view.view(s.term, mut v) }
 
-priv fn on(mut s: Driven, move msg: app.app.Msg, move cmds: ui.Cmds<app.app.Msg>) -> ui.Cmds<app.app.Msg> {
+priv fn on(mut s: Driven, move msg: app.app.Msg, move cmds: ui.Cmds<app.app.Msg>) -> ui.Cmds<app.app.Msg> needs { app.tx.Sys } {
     app.app.on(mut s.term, move msg, mut s.tx)
     cmds
 }
 
-pub fn runtime(w: f32, h: f32) -> Runtime needs { ui.WindowHost } {
-    let rt = Runtime { sh: ui.Window.headless(.Dark), scene: ui.Scene.open<app.app.Msg>(256u64, w, h), state: Driven { term: app.app.Term.new() } }
+pub fn runtime(w: f32, h: f32) -> Runtime needs { ui.WindowHost, app.tx.Sys } {
+    let rt = Runtime { sh: ui.Window.headless(.Dark), scene: ui.Scene.open<app.app.Msg>(256u64, w, h), state: Driven { term: app.app.Term.new(METRICS) } }
     rt.scene.prefer(.Instant)
     rt.frame(0.0)
     rt.frame(FRAME)
@@ -33,29 +38,29 @@ pub fn runtime(w: f32, h: f32) -> Runtime needs { ui.WindowHost } {
 }
 
 /// Draws a frame `seconds` later.
-pub fn Runtime.frame(mut rt: Runtime, seconds: f64) needs { ui.WindowHost } {
+pub fn Runtime.frame(mut rt: Runtime, seconds: f64) needs { ui.WindowHost, app.tx.Sys } {
     rt.now_ns += (seconds * 1.0e9).to_u64()
     rt.event(ui.engine.EV_TICK, 0u32, 0i32, 0i32)
 }
 
-pub fn Runtime.event(mut rt: Runtime, kind: u32, mods: u32, a: i32, b: i32) needs { ui.WindowHost } {
+pub fn Runtime.event(mut rt: Runtime, kind: u32, mods: u32, a: i32, b: i32) needs { ui.WindowHost, app.tx.Sys } {
     let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: rt.now_ns }
     let _ = rt.sh.route_event_with(ev, mut rt.scene, mut rt.state, draw, on)
     let _ = rt.scene.step_with(rt.state, mut rt.sh, ui.OutlineText {}, draw)
 }
 
-pub fn Runtime.pointer_down(mut rt: Runtime, x: f32, y: f32) needs { ui.WindowHost } {
+pub fn Runtime.pointer_down(mut rt: Runtime, x: f32, y: f32) needs { ui.WindowHost, app.tx.Sys } {
     rt.event(ui.engine.EV_DOWN, 0u32, (x * 16.0).to_i32(), (y * 16.0).to_i32())
 }
 
-pub fn Runtime.pointer_up(mut rt: Runtime, x: f32, y: f32) needs { ui.WindowHost } {
+pub fn Runtime.pointer_up(mut rt: Runtime, x: f32, y: f32) needs { ui.WindowHost, app.tx.Sys } {
     rt.event(ui.engine.EV_UP, 0u32, (x * 16.0).to_i32(), (y * 16.0).to_i32())
 }
 
 test "a click gives the window's content the keyboard" {
-    provide { ui.WindowHost } {
+    provide { ui.WindowHost, app.tx.Sys } {
         let rt = runtime(740.0, 472.0)
-        assert !rt.state.term.focused
+        rt.state.term.focused = false
         rt.pointer_down(100.0, 100.0)
         rt.pointer_up(100.0, 100.0)
         assert rt.state.term.focused
@@ -63,7 +68,7 @@ test "a click gives the window's content the keyboard" {
 }
 
 test "the view fills the window with the theme's background" {
-    provide { ui.WindowHost } {
+    provide { ui.WindowHost, app.tx.Sys } {
         let rt = runtime(740.0, 472.0)
         let .Some(at) = rt.scene.slab.shown.find(ui.key(app.view.ROOT)) else { assert false; return }
         assert rt.scene.slab.shown.presented[at] == ui.Rect.new(0.0, 0.0, 740.0, 472.0)

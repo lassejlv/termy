@@ -2644,13 +2644,15 @@ pub fn Runner.send<WinId: std.Copy + std.Eq + std.Storable, S: std.Storable, Msg
 /// Advances one full desktop turn (shell -> reconcile windows -> pre-shell messages -> step &
 /// present -> wake/timer/fd dispatch -> poll -> route -> post-route shell). Returns `false` when
 /// the app should exit. Accepts inline closures or bare named functions for all callbacks.
+/// Termy: `update` is told which window the message came from; `.None` for one that belongs to no
+/// window (`Shell.on_quit`, a timer or a descriptor of the shell).
 @inline
 pub fn Runner.next<WinId: std.Copy + std.Eq + std.Storable, S: std.Storable, Msg: std.Clone + std.Storable>(
     mut r: ui.app.Runner<WinId, Msg>,
     mut state: S,
     shell: |S, mut ui.app.Shell<WinId, Msg>| -> (),
     draw: |WinId, S, mut ui.View<Msg>| -> (),
-    update: |mut S, move Msg, mut ui.Cmds<Msg>| -> (),
+    update: |mut S, Option<WinId>, move Msg, mut ui.Cmds<Msg>| -> (),
 ) -> bool from {} needs { ui.WindowHost } {
     if r.should_exit() { return false }
     let clean = false
@@ -2715,8 +2717,9 @@ pub fn Runner.next<WinId: std.Copy + std.Eq + std.Storable, S: std.Storable, Msg
                 pump = r.after_draw()
             }
             .On { slot, msg } => {
+                let from: Option<WinId> = if slot is .Some(ix) { .Some(r.slot_id(ix)) } else { .None }
                 let sink = r.begin_on_any(slot)
-                update(mut state, move msg, mut sink)
+                update(mut state, from, move msg, mut sink)
                 pump = r.end_on_any(slot, move sink)
             }
             .ShellChange { slot, info } => {

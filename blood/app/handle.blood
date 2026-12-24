@@ -1,5 +1,5 @@
-/// Reaches the window from other threads, in place of Rune's `AppHandle` and `Waker`: a wake is
-/// one host event, and what it is about waits in the state the threads share.
+/// Reaches a window from other threads, in place of Rune's `AppHandle`, and what handlers ask of
+/// the native window itself, in place of `WindowHandle`.
 namespace app.handle
 
 /// The hotkey id a wake arrives as. The toolkit delivers hotkeys without focus or a key press.
@@ -10,9 +10,83 @@ pub shareable extern service Wake {
     fn post(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
 }
 
-@derive(Copy)
-pub struct Handle { host: u64 }
+/// What waits for a window: messages from other threads, and the host window they wake.
+struct Inbox { host: u64, queue: Vec<app.app.Msg>, closed: bool }
 
+/// Delivers messages to one window. `update(|s, tx| ..)` in Rust is `send(msg)`, with the closure's
+/// body in the arm that handles `msg`. Only one thread may use a handle: give another thread a
+/// `share` of its own, which it closes when it ends.
+pub struct Handle { inbox: u64 }
+
+priv fn boxed(move s: std.sync.Shared<std.sync.Mutex<Inbox>>) -> Handle {
+    match move std.hot.try_box_new_shared(move s) {
+        .Ok(inbox) => Handle { inbox },
+        .Err(s) => { std.sync.Shared.release_mutex(move s); Handle { inbox: 0 } }
+    }
+}
+
+pub fn Handle.new() -> Handle {
+    boxed(std.sync.Shared.new_mutex(Inbox { host: 0, queue: [], closed: false }))
+}
+
+pub fn Handle.share(h: Handle) -> Handle {
+    if h.inbox == 0 { return Handle { inbox: 0 } }
+    std.hot.with_box<std.sync.Shared<std.sync.Mutex<Inbox>>, Handle>(h.inbox) { s => boxed(s.share()) }
+}
+
+pub fn Handle.close(move h: Handle) {
+    if h.inbox == 0 { return }
+    std.sync.Shared.release_mutex(move std.hot.box_into_inner<std.sync.Shared<std.sync.Mutex<Inbox>>>(h.inbox))
+}
+
+/// Queues `msg` for the window and wakes it. Nothing happens once the window has closed.
+pub fn Handle.send(h: Handle, move msg: app.app.Msg) needs { Wake } {
+    if h.inbox == 0 { return }
+    std.hot.with_box<std.sync.Shared<std.sync.Mutex<Inbox>>, ()>(h.inbox) { s =>
+        std.sync.Shared.with_mutex(s) { mut inbox =>
+            if !inbox.closed {
+                inbox.queue.push(move msg)
+                post(inbox.host)
+            }
+        }
+    }
+}
+
+/// Wakes the window to poll its state, with nothing to say.
 pub fn Handle.wake(h: Handle) needs { Wake } {
-    let _ = Wake.post(h.host, ui.engine.EV_HOTKEY.to_u64(), 0u64, WAKE.to_i64(), 0i64)
+    if h.inbox == 0 { return }
+    std.hot.with_box<std.sync.Shared<std.sync.Mutex<Inbox>>, ()>(h.inbox) { s =>
+        std.sync.Shared.with_mutex(s) { mut inbox => if !inbox.closed { post(inbox.host) } }
+    }
+}
+
+priv fn post(host: u64) needs { Wake } {
+    if host != 0 { let _ = Wake.post(host, ui.engine.EV_HOTKEY.to_u64(), 0u64, WAKE.to_i64(), 0i64) }
+}
+
+/// The window opened as `host`, or closed (0): what waited before it opened wakes it now.
+pub fn Handle.attach(h: Handle, host: u64) needs { Wake } {
+    if h.inbox == 0 { return }
+    std.hot.with_box<std.sync.Shared<std.sync.Mutex<Inbox>>, ()>(h.inbox) { s =>
+        std.sync.Shared.with_mutex(s) { mut inbox =>
+            inbox.host = host
+            inbox.closed = host == 0
+            if !inbox.queue.is_empty() { post(host) }
+        }
+    }
+}
+
+/// Takes the messages that wait, oldest first.
+pub fn Handle.take(h: Handle) -> Vec<app.app.Msg> {
+    if h.inbox == 0 { return [] }
+    std.hot.with_box<std.sync.Shared<std.sync.Mutex<Inbox>>, Vec<app.app.Msg>>(h.inbox) { s =>
+        std.sync.Shared.with_mutex(s) { mut inbox => std.mem.take(mut inbox.queue) }
+    }
+}
+
+/// What handlers ask of the native window outside a `Tx`: `app.app.run` carries it out after the
+/// turn. None headless, as `Term.window`.
+pub struct Window {
+    /// Asks for the person's attention, or stops asking.
+    pub flash: Option<bool> = .None
 }

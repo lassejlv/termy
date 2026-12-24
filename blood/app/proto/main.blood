@@ -325,7 +325,7 @@ priv fn run(opts: Args) -> u8 needs { ui.WindowHost, Wake, std.sys.Clock, std.sy
                 let d0 = std.sys.Clock.now()
                 draw(s, mut v)
                 d += std.sys.Clock.now() - d0
-            }, on)
+            }, { mut s, _, move msg, mut cmds => on(mut s, move msg, mut cmds) })
             if opts.bench > 0u64 && n > 5u64 && n <= opts.bench + 5u64 {
                 turns.push(std.sys.Clock.now() - t0)
                 draws.push(d)
