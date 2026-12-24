@@ -634,24 +634,47 @@ static void top_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h,
     s->pending_h = h;
     s->pending_full = false;
     s->w.pending_max = false;
+    s->w.pending_tiled = 0u;
     const uint32_t *st;
     wl_array_for_each(st, states) {
         if (*st == XDG_TOPLEVEL_STATE_FULLSCREEN) s->pending_full = true;
         if (*st == XDG_TOPLEVEL_STATE_MAXIMIZED) s->w.pending_max = true;
+        if (*st == XDG_TOPLEVEL_STATE_TILED_TOP) s->w.pending_tiled |= 1u;
+        if (*st == XDG_TOPLEVEL_STATE_TILED_RIGHT) s->w.pending_tiled |= 2u;
+        if (*st == XDG_TOPLEVEL_STATE_TILED_BOTTOM) s->w.pending_tiled |= 4u;
+        if (*st == XDG_TOPLEVEL_STATE_TILED_LEFT) s->w.pending_tiled |= 8u;
     }
 }
 static void top_close(void *d, struct xdg_toplevel *t) {
     (void)t;
     ui_linux_push((LinuxShell *)d, (HostEvent){ .kind = EV_QUIT, .t_ns = mono_ns() });
 }
-static const struct xdg_toplevel_listener top_l = { .configure = top_configure, .close = top_close };
+// Termy: what the compositor lets a window do; one that says nothing lets it do everything.
+static void top_bounds(void *d, struct xdg_toplevel *t, int32_t w, int32_t h) { (void)d; (void)t; (void)w; (void)h; }
+static void top_capabilities(void *d, struct xdg_toplevel *t, struct wl_array *caps) {
+    (void)t;
+    LinuxShell *s = d;
+    s->w.no_minimize = s->w.no_maximize = true;
+    const uint32_t *c;
+    wl_array_for_each(c, caps) {
+        if (*c == XDG_TOPLEVEL_WM_CAPABILITIES_MINIMIZE) s->w.no_minimize = false;
+        if (*c == XDG_TOPLEVEL_WM_CAPABILITIES_MAXIMIZE) s->w.no_maximize = false;
+    }
+}
+static const struct xdg_toplevel_listener top_l = {
+    .configure = top_configure, .close = top_close, .configure_bounds = top_bounds, .wm_capabilities = top_capabilities,
+};
 
 static void surf_configure(void *d, struct xdg_surface *xs, uint32_t ser) {
     LinuxShell *s = d;
     xdg_surface_ack_configure(xs, ser);
-    if (s->fullscreen != s->pending_full || s->maximized != s->w.pending_max) termy_note(s, UI_NOTE_MOVED, 0, 0, NULL, 0u);
+    if (s->fullscreen != s->pending_full || s->maximized != s->w.pending_max || s->w.tiled != s->w.pending_tiled) termy_note(s, UI_NOTE_MOVED, 0, 0, NULL, 0u);
+    bool fills = s->fullscreen || s->maximized || s->w.tiled != 0u;
+    bool will_fill = s->pending_full || s->w.pending_max || s->w.pending_tiled != 0u;
+    if (!fills) { s->w.float_w = s->w_pt; s->w.float_h = s->h_pt; }
     s->fullscreen = s->pending_full;
     s->maximized = s->w.pending_max;
+    s->w.tiled = s->w.pending_tiled;
     s->configured = true;
     if (s->pending_w > 0 && s->pending_h > 0) {
         float ui_sc = ui_scale_of(s);
@@ -660,6 +683,9 @@ static void surf_configure(void *d, struct xdg_surface *xs, uint32_t ser) {
         uint32_t w_pt = rw < 1L ? 1u : (rw > 16384L ? 16384u : (uint32_t)rw);
         uint32_t h_pt = rh < 1L ? 1u : (rh > 16384L ? 16384u : (uint32_t)rh);
         set_size(s, w_pt, h_pt);
+    } else if (fills && !will_fill && s->w.float_w > 0u) {
+        // Termy: a compositor that names no size leaves it to the window, which goes back to its own.
+        set_size(s, s->w.float_w, s->w.float_h);
     }
 }
 static const struct xdg_surface_listener surf_l = { .configure = surf_configure };
@@ -764,7 +790,7 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
         s->wl_comp = wl_registry_bind(reg, name, &wl_compositor_interface, bind_ver);
         if (s->wl_comp) s->wl_comp_ver = bind_ver;
     } else if (strcmp(iface, xdg_wm_base_interface.name) == 0 && !s->xdg_base) {
-        s->xdg_base = wl_registry_bind(reg, name, &xdg_wm_base_interface, ver < 2u ? ver : 2u);
+        s->xdg_base = wl_registry_bind(reg, name, &xdg_wm_base_interface, ver < 5u ? ver : 5u); // Termy: 5 is where it says what a window may do
         if (s->xdg_base) xdg_wm_base_add_listener(s->xdg_base, &wm_l, s);
     } else if (strcmp(iface, zxdg_decoration_manager_v1_interface.name) == 0 && !s->deco_mgr) {
         s->deco_mgr = wl_registry_bind(reg, name, &zxdg_decoration_manager_v1_interface, 1);
@@ -897,11 +923,12 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
     if (termy_app_id()) snprintf(app_id, sizeof(app_id), "%s", termy_app_id());
     xdg_toplevel_set_title(s->xdg_top, s->title);
     xdg_toplevel_set_app_id(s->xdg_top, app_id);
+    s->w.own_frame = !s->is_panel && wl_wants_own_frame(s->deco_mgr != NULL);
     if (s->deco_mgr) {
         s->deco = zxdg_decoration_manager_v1_get_toplevel_decoration(s->deco_mgr, s->xdg_top);
         if (s->deco) {
             zxdg_toplevel_decoration_v1_add_listener(s->deco, &deco_l, s);
-            uint32_t mode = s->is_panel
+            uint32_t mode = s->is_panel || s->w.own_frame
                 ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE
                 : ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE;
             zxdg_toplevel_decoration_v1_set_mode(s->deco, mode);

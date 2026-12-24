@@ -192,6 +192,8 @@ extern uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8
 extern uint64_t blood_ui_primary_read(uint64_t host, uint8_t *out_ptr, uint64_t out_len);
 extern uint64_t blood_ui_primary_write(uint64_t host, const uint8_t *text_ptr, uint64_t text_len);
 extern uint64_t blood_ui_start_drag(uint64_t host);
+extern uint64_t blood_ui_start_resize(uint64_t host, uint64_t edge);
+extern uint64_t blood_ui_window_menu(uint64_t host);
 extern uint64_t blood_ui_titlebar_double_click(uint64_t host);
 extern uint64_t blood_ui_minimize(uint64_t host);
 extern uint64_t blood_ui_raise(uint64_t host);

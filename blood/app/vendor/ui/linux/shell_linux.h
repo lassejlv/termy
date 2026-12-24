@@ -345,6 +345,13 @@ typedef struct LinuxShell {
         bool     dnd_files;
         double   dnd_x, dnd_y;
         bool     pending_max;
+        // The compositor draws no frame, so the app does; the sides it is tiled at (top, right,
+        // bottom, left: bits 0..3), and whether it may minimize and maximize.
+        bool     own_frame;
+        uint8_t  tiled, pending_tiled;
+        bool     no_minimize, no_maximize;
+        // The size in points it last had as a window of its own, not filling the screen or a tile.
+        uint32_t float_w, float_h;
     } w;
 
     // Headless telemetry: frames by kind, and GPU submit samples (microseconds).

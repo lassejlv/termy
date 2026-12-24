@@ -48,6 +48,7 @@ pub fn view(s: app.app.Term, mut v: ui.View<app.app.Msg>) {
             v.stack("bell", ui.Box { w: .Fill, h: .Fill, style: tint }) { mut v => v.access("bell", "") }
         }
         app.overlay.view(s, band.bottom(), blur, mut v)
+        if s.caption is .Some(c) { app.caption.view(s, c, mut v) }
     }
     v.on_input() { move e => root_input(move e) }
 }
@@ -95,7 +96,7 @@ priv fn pane_view(s: app.app.Term, p: app.pane.Pane, focused: bool, many: bool, 
     // Before the first layout the focused pane fills the area, so the first frame shows it.
     let placed = w > 0.0 && h > 0.0
     let own = many && p.screen.window_bg != s.tab().focused().screen.window_bg
-    let style = ui.Style { bg: .Some(alpha(app.colors.color(p.screen.window_bg), if own { see } else { 0.0 })), clip_children: true }
+    let style = ui.Style { bg: .Some(alpha(app.colors.color(p.screen.window_bg), if own { see } else { 0.0 })), clip_children: true, cursor: .Some(pointer(p)) }
     at(mut v, "place-$id", if placed { x } else { 0.0 }, if placed { y } else { 0.0 }) { mut v =>
         let ground = v.style(style)
         v.stack("pane-$id", if placed { sized(w, h, ground) } else { ui.Box { w: .Fill, h: .Fill, style: ground } }) { mut v =>
@@ -183,7 +184,7 @@ priv fn divider(s: app.app.Term, d: server.layout.Divider, mut v: ui.View<app.ap
     let (gx, gy, gw, gh) = if across { (x - out, y, GRAB, h) } else { (x, y - out, w, GRAB) }
     let (split, axis, span) = (d.split, d.axis, d.span)
     at(mut v, "place-divider-$split", gx, gy) { mut v =>
-        let grab = v.style(ui.Style {})
+        let grab = v.style(ui.Style { cursor: .Some(if across { ui.PointerCursor.ResizeEW } else { ui.PointerCursor.ResizeNS }) })
         v.stack("divider-$split", sized(gw, gh, grab)) { mut v =>
             v.access("divider-$split", "")
             let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - gx, y - gy, w, h), fill: line })
@@ -329,9 +330,8 @@ priv fn double_row(m: app.metrics.Metrics, w: f32, d: app.screen.Double, content
     }
 }
 
-/// The host's cursor for what the pointer is over.
-pub fn pointer(s: app.app.Term) -> ui.PointerCursor {
-    let p = s.pane()
+/// The pointer's shape over a pane.
+priv fn pointer(p: app.pane.Pane) -> ui.PointerCursor {
     if p.pointer.hidden { return .Hidden }
     if p.hover is .Some(_) || p.links.link is .Some(_) { return .Pointer }
     if p.pointer_shape is .Some(shape) { cursor(shape) } else { .Text }

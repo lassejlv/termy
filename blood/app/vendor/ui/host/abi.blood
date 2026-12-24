@@ -554,6 +554,11 @@ pub extern service WindowHost {
     fn primary_write(host: u64, text: [u8]) -> u64 = "blood_ui_primary_write"
     /// Moves the window with the pointer, from the press being handled.
     fn start_drag(host: u64) -> u64 = "blood_ui_start_drag"
+    /// Linux: resizes the window with the pointer from an edge: 1 top, 2 bottom, 4 left, 8 right, or
+    /// a corner's two.
+    fn start_resize(host: u64, edge: u64) -> u64 = "blood_ui_start_resize"
+    /// Linux: shows the desktop's menu for the window at the pointer.
+    fn window_menu(host: u64) -> u64 = "blood_ui_window_menu"
     /// What a double click on a titlebar does here: zoom or minimize.
     fn titlebar_double_click(host: u64) -> u64 = "blood_ui_titlebar_double_click"
     fn minimize(host: u64) -> u64 = "blood_ui_minimize"

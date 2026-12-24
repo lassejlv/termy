@@ -275,6 +275,36 @@ priv fn placement_of(n: [i64]) -> ui.WindowPlacement {
     }
 }
 
+priv const NO_BUTTONS: (u8, u8, u8) = (0u8, 0u8, 0u8)
+
+/// The frame the app draws where the desktop draws none (GNOME on Wayland).
+@derive(Copy, Eq, Show, Default)
+pub struct WindowFrame {
+    /// The caption buttons from the titlebar's middle outward, as the desktop orders them: 1
+    /// minimize, 2 maximize, 3 close, 0 none. None in full screen.
+    buttons: (u8, u8, u8) = NO_BUTTONS
+    /// At the window's left.
+    leading: bool = false
+    /// The sides that resize the window: `EDGE_*` bits.
+    edges: u8 = 0u8
+}
+
+/// Sides of a window, as `Window.start_resize` takes them; a corner is both of its sides.
+pub const EDGE_TOP: u8 = 1u8
+pub const EDGE_BOTTOM: u8 = 2u8
+pub const EDGE_LEFT: u8 = 4u8
+pub const EDGE_RIGHT: u8 = 8u8
+
+/// Resizes the window from `edge` with the pointer, from the press being handled until its release.
+pub fn Window.start_resize(sh: ui.Window, edge: u8) -> bool needs { ui.WindowHost } {
+    ok(sh) && ui.WindowHost.start_resize(sh.core.host_handle(), edge.to_u64()) == 1u64
+}
+
+/// Shows the desktop's menu for the window at the pointer.
+pub fn Window.show_menu(sh: ui.Window) -> bool needs { ui.WindowHost } {
+    ok(sh) && ui.WindowHost.window_menu(sh.core.host_handle()) == 1u64
+}
+
 /// The window's own state beside its size: full screen, maximized, and the points its frame's
 /// controls take from the content at the left, right and top.
 @derive(Copy, Eq, Show, Default)
@@ -286,6 +316,20 @@ pub struct WindowState {
     top: f32 = 0.0
     /// Device pixels a point; 0 when there is no window.
     scale: f32 = 0.0
+    /// What to draw where the desktop draws no frame.
+    frame: Option<ui.WindowFrame> = .None
+}
+
+/// `window_state`'s bits from 3 on.
+priv fn frame_from(bits: u64) -> Option<ui.WindowFrame> {
+    if bits & 8u64 == 0u64 { return .None }
+    let sides = bits >> 11u64
+    .Some(ui.WindowFrame {
+        buttons: ((bits >> 4u64 & 3u64).to_u8(), (bits >> 6u64 & 3u64).to_u8(), (bits >> 8u64 & 3u64).to_u8())
+        leading: bits & 1024u64 != 0u64
+        edges: (if sides & 1u64 != 0u64 { ui.EDGE_TOP } else { 0u8 }) | (if sides & 2u64 != 0u64 { ui.EDGE_RIGHT } else { 0u8 })
+            | (if sides & 4u64 != 0u64 { ui.EDGE_BOTTOM } else { 0u8 }) | (if sides & 8u64 != 0u64 { ui.EDGE_LEFT } else { 0u8 })
+    })
 }
 
 @budget(max_heap_allocs: 0)
@@ -293,7 +337,7 @@ pub fn Window.state(sh: ui.Window) -> ui.WindowState needs { ui.WindowHost } {
     if !ok(sh) { return ui.WindowState {} }
     let at: [f32; 4] = [0.0; 4]
     let bits = ui.WindowHost.window_state(sh.core.host_handle(), mut at)
-    ui.WindowState { full_screen: bits & 2u64 != 0u64, maximized: bits & 4u64 != 0u64, left: at[0u64], right: at[1u64], top: at[2u64], scale: at[3u64] }
+    ui.WindowState { full_screen: bits & 2u64 != 0u64, maximized: bits & 4u64 != 0u64, left: at[0u64], right: at[1u64], top: at[2u64], scale: at[3u64], frame: frame_from(bits) }
 }
 
 /// The screens there are now, the primary one marked. Empty when the desktop does not say.
@@ -454,6 +498,13 @@ priv fn note_of(b: [u8]) -> Option<ui.Note> {
         11u32 => .Some(.Alert { button: if x < 0i32 { .None } else { .Some(x.to_u64()) } }),
         _ => .None,
     }
+}
+
+test "a frame reads back" {
+    assert frame_from(7u64) == .None
+    // Close alone at the right, tiled at the left.
+    assert frame_from(8u64 | 3u64 << 4u64 | 7u64 << 11u64)
+        == .Some(ui.WindowFrame { buttons: (3u8, 0u8, 0u8), edges: ui.EDGE_TOP | ui.EDGE_RIGHT | ui.EDGE_BOTTOM })
 }
 
 test "a note reads back" {

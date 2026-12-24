@@ -97,7 +97,7 @@ pub fn scrollbar(s: app.app.Term, p: app.pane.Pane, mut v: ui.View<app.app.Msg>)
     }
     let id = p.id
     app.view.at(mut v, "scrollbar-place", w - STRIP, 0.0) { mut v =>
-        let strip = v.style(ui.Style {})
+        let strip = v.style(ui.Style { cursor: .Some(ui.PointerCursor.Default) })
         v.stack("scrollbar-strip", app.view.sized(STRIP, h, strip)) { mut v =>
             v.access("scrollbar-strip", "")
             if shown {

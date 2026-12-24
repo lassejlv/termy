@@ -256,6 +256,7 @@ priv fn App.ask_window(mut a: App, i: u64, mut r: ui.app.Runner<u32, Msg>) needs
     let _ = r.with_window(id) { mut sh =>
         if asked.flash is .Some(on) { let _ = sh.request_attention(on) }
         if asked.band is .Some(clicks) { let _ = if clicks > 1 { sh.titlebar_double_click() } else { sh.start_drag() } }
+        if asked.frame is .Some(press) { app.caption.ask(sh, press) }
         if asked.group is .Some(ask) { let _ = app.native_tabs.ask(sh, ask) }
         if asked.taskbar is .Some(shown) { let _ = sh.set_taskbar(app.status.host_taskbar(shown)) }
         for alert in asked.sheets { if !sh.alert_sheet(alert) { unshown += 1 } }
@@ -278,7 +279,7 @@ priv fn App.tell(mut a: App, i: u64, move msg: Msg, mut r: ui.app.Runner<u32, Ms
 /// The mouse cursor for what the pointer is over, and the input method's place at the text cursor.
 priv fn App.show_pointer(mut a: App, i: u64, mut r: ui.app.Runner<u32, Msg>) needs { app.tx.Sys } {
     let id = a.windows[i].id
-    let cursor = app.view.pointer(a.windows[i].term)
+    let cursor = if a.windows[i].term.pane().pointer.hidden { ui.PointerCursor.Hidden } else { r.pointer(id) ?? ui.PointerCursor.Default }
     if cursor != a.windows[i].cursor {
         a.windows[i].cursor = cursor
         let _ = r.with_window(id) { mut sh => let _ = sh.set_cursor(cursor) }

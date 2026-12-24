@@ -1,0 +1,36 @@
+/// Termy: the pointer's shape where it is, from `Style.cursor`.
+namespace ui
+
+/// The shape of the nearest of the topmost node under the pointer and the containers around it that
+/// names one. While a press holds the pointer, the node it went down on decides. `None` where
+/// nothing does.
+@budget(max_heap_allocs: 0)
+pub fn Scene.pointer_cursor<Msg>(w: ui.Scene<Msg>) -> Option<ui.PointerCursor> {
+    let decl = w.slab.v.decl
+    let shown = w.slab.shown
+    let n = std.num.min(decl.len(), shown.presented.len())
+    let at: Option<u64> = .None
+    if w.eph.input_grip is .Some(grip) {
+        for i in 0u64..n { if shown.id[i].bits == grip.owner.key { at = .Some(i); break } }
+    } else {
+        let (x, y) = (w.eph.pointer_x, w.eph.pointer_y)
+        let over = false
+        for i in 0u64..n {
+            let st = shown.style[i]
+            // The overlay lies above the rest; within each, later nodes above earlier ones.
+            if (over && !st.overlay) || !st.blocks_input { continue }
+            let r = shown.presented[i]
+            let c = shown.clip[i]
+            let inside = x >= r.x && y >= r.y && x < r.right() && y < r.bottom()
+            if !inside || (c.w > 0.0 && !(x >= c.x && y >= c.y && x < c.right() && y < c.bottom())) { continue }
+            at = .Some(i)
+            over = st.overlay
+        }
+    }
+    while at is .Some(i) {
+        if shown.style[i].cursor is .Some(cursor) { return .Some(cursor) }
+        let up = decl.parent[i].to_u64()
+        at = if up < i { .Some(up) } else { .None }
+    }
+    .None
+}

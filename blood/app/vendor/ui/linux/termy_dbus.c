@@ -156,9 +156,9 @@ static bool is_kde(void) {
     return false;
 }
 
-// A string of org.gnome.desktop.interface through libgio, when that is installed; g_free ends it.
+// A string setting through libgio, when that is installed; g_free ends it.
 // The schema is looked up first: GLib aborts on settings without one.
-static char *gnome_string(void *gio, const char *key) {
+static char *gnome_string(void *gio, const char *schema_id, const char *key) {
     void *(*source_default)(void) = (void *(*)(void))dlsym(gio, "g_settings_schema_source_get_default");
     void *(*lookup)(void *, const char *, int) = (void *(*)(void *, const char *, int))dlsym(gio, "g_settings_schema_source_lookup");
     int (*has_key)(void *, const char *) = (int (*)(void *, const char *))dlsym(gio, "g_settings_schema_has_key");
@@ -168,7 +168,7 @@ static char *gnome_string(void *gio, const char *key) {
     void (*unref)(void *) = (void (*)(void *))dlsym(gio, "g_object_unref");
     if (!source_default || !lookup || !has_key || !new_full || !schema_unref || !get || !unref) return NULL;
     void *source = source_default();
-    void *schema = source ? lookup(source, "org.gnome.desktop.interface", 1) : NULL;
+    void *schema = source ? lookup(source, schema_id, 1) : NULL;
     if (!schema) return NULL;
     void *settings = has_key(schema, key) ? new_full(schema, NULL, NULL) : NULL;
     schema_unref(schema);
@@ -183,7 +183,7 @@ static Scheme gnome_scheme(void) {
     void *gio = dlopen("libgio-2.0.so.0", RTLD_NOW | RTLD_LOCAL);
     void (*release)(void *) = gio ? (void (*)(void *))dlsym(gio, "g_free") : NULL;
     if (!release) return SCHEME_UNKNOWN;
-    char *scheme = gnome_string(gio, "color-scheme"), *theme = gnome_string(gio, "gtk-theme");
+    char *scheme = gnome_string(gio, "org.gnome.desktop.interface", "color-scheme"), *theme = gnome_string(gio, "org.gnome.desktop.interface", "gtk-theme");
     Scheme found = gsettings_scheme(scheme, theme);
     release(scheme);
     release(theme);
@@ -213,6 +213,102 @@ static bool fallback_opaque(void) {
     return off;
 }
 
+// --- Where the desktop puts a window's buttons ---------------------------------------------------
+
+// As linux.rs of Rune's titlebar: the buttons from the titlebar's middle outward (1 minimize,
+// 2 maximize, 3 close, 0 none), all at one side, the one that has close.
+typedef struct { uint8_t buttons[3]; bool leading; } ButtonLayout;
+typedef struct { uint8_t at[2][3]; uint8_t n[2]; } ButtonSides;
+
+static void add_button(ButtonSides *b, int side, uint8_t button) {
+    for (int k = 0; k < 2; k++) for (uint8_t i = 0u; i < b->n[k]; i++) if (b->at[k][i] == button) return;
+    if (button != 0u) b->at[side][b->n[side]++] = button;
+}
+
+static uint8_t button_named(const char *s, size_t n) {
+    trim(&s, &n, "'\"");
+    if (n == 8u && memcmp(s, "minimize", 8u) == 0) return 1u;
+    if (n == 8u && memcmp(s, "maximize", 8u) == 0) return 2u;
+    return n == 5u && memcmp(s, "close", 5u) == 0 ? 3u : 0u;
+}
+
+static ButtonLayout layout_of(const ButtonSides *b) {
+    bool close[2] = { false, false };
+    for (int k = 0; k < 2; k++) for (uint8_t i = 0u; i < b->n[k]; i++) close[k] |= b->at[k][i] == 3u;
+    ButtonLayout out = { .leading = close[0] || (!close[1] && b->n[0] > b->n[1]) };
+    int side = out.leading ? 0 : 1;
+    // The left side reads from the window's edge inward.
+    for (uint8_t i = 0u; i < b->n[side]; i++) out.buttons[i] = b->at[side][out.leading ? b->n[side] - 1u - i : i];
+    return out;
+}
+
+// GTK's list: the left side's names, a colon, the right side's ("appmenu:close").
+static ButtonLayout parse_layout(const char *s, size_t len) {
+    ButtonSides b = { 0 };
+    int side = 0;
+    for (size_t at = 0u, i = 0u; i <= len; i++) {
+        if (i < len && s[i] != ',' && s[i] != ':') continue;
+        add_button(&b, side, button_named(s + at, i - at));
+        if (i < len && s[i] == ':') side = 1;
+        at = i + 1u;
+    }
+    return layout_of(&b);
+}
+
+static bool gtk_ini_layout(const char *text, ButtonLayout *out) {
+    bool found = false;
+    for (Ini f = ini_of(text); ini_next(&f);) {
+        if (!span_is(f.section, f.section_n, "Settings") || !span_is(f.key, f.key_n, "gtk-decoration-layout")) continue;
+        *out = parse_layout(f.value, f.value_n);
+        found = true;
+    }
+    return found;
+}
+
+// KWin's letters: I minimize, A maximize, X close. A key at its default is left out.
+static bool kwin_layout(const char *text, ButtonLayout *out) {
+    const char *side[2] = { "", "HIAX" };
+    size_t n[2] = { 0u, 4u };
+    bool found = false;
+    for (Ini f = ini_of(text); ini_next(&f);) {
+        if (!span_is(f.section, f.section_n, "org.kde.kdecoration2")) continue;
+        int k = span_is(f.key, f.key_n, "ButtonsOnLeft") ? 0 : (span_is(f.key, f.key_n, "ButtonsOnRight") ? 1 : -1);
+        if (k < 0) continue;
+        side[k] = f.value;
+        n[k] = f.value_n;
+        found = true;
+    }
+    ButtonSides b = { 0 };
+    for (int k = 0; k < 2; k++) for (size_t i = 0u; i < n[k]; i++) {
+        add_button(&b, k, side[k][i] == 'I' ? 1u : (side[k][i] == 'A' ? 2u : (side[k][i] == 'X' ? 3u : 0u)));
+    }
+    if (found) *out = layout_of(&b);
+    return found;
+}
+
+static bool config_layout(bool (*parse)(const char *, ButtonLayout *), const char *name, ButtonLayout *out) {
+    char *text = read_config(name);
+    bool found = text && parse(text, out);
+    free(text);
+    return found;
+}
+
+static bool gnome_layout(ButtonLayout *out) {
+    void *gio = dlopen("libgio-2.0.so.0", RTLD_NOW | RTLD_LOCAL);
+    void (*release)(void *) = gio ? (void (*)(void *))dlsym(gio, "g_free") : NULL;
+    char *value = release ? gnome_string(gio, "org.gnome.desktop.wm.preferences", "button-layout") : NULL;
+    if (!value) return false;
+    *out = parse_layout(value, strlen(value));
+    release(value);
+    return true;
+}
+
+static bool fallback_layout(ButtonLayout *out) {
+    bool kde = is_kde();
+    return (kde ? config_layout(kwin_layout, "kwinrc", out) : gnome_layout(out)) || config_layout(gtk_ini_layout, "gtk-4.0/settings.ini", out) ||
+           config_layout(gtk_ini_layout, "gtk-3.0/settings.ini", out) || (!kde && config_layout(kwin_layout, "kwinrc", out));
+}
+
 // --- The desktop's preferences -------------------------------------------------------------------
 
 static struct {
@@ -222,7 +318,35 @@ static struct {
     uint64_t start_ns;
     Scheme   scheme, told;
     bool     opaque;
-} g_prefs = { .mu = PTHREAD_MUTEX_INITIALIZER, .answered = PTHREAD_COND_INITIALIZER };
+    ButtonLayout layout;
+} g_prefs = { .mu = PTHREAD_MUTEX_INITIALIZER, .answered = PTHREAD_COND_INITIALIZER, .layout = { .buttons = { 1u, 2u, 3u } } };
+
+static ButtonLayout prefs_buttons(void) {
+    pthread_mutex_lock(&g_prefs.mu);
+    ButtonLayout layout = g_prefs.layout;
+    pthread_mutex_unlock(&g_prefs.mu);
+    return layout;
+}
+
+static void tell_windows(uint32_t kind, int32_t a) {
+    uint64_t hosts[UI_MAX_WINDOWS];
+    pthread_mutex_lock(&g_linux_slot_mu);
+    memcpy(hosts, g_linux_slot_handle, sizeof(hosts));
+    pthread_mutex_unlock(&g_linux_slot_mu);
+    for (uint32_t i = 0u; i < UI_MAX_WINDOWS; i++) {
+        BORROW_SHELL(s, hosts[i]);
+        if (s && !s->dead) termy_note(s, kind, a, 0, NULL, 0u);
+    }
+}
+
+// The window asks for its state again when it hears it moved.
+static void prefs_store_layout(ButtonLayout layout) {
+    pthread_mutex_lock(&g_prefs.mu);
+    bool changed = memcmp(g_prefs.layout.buttons, layout.buttons, 3u) != 0 || g_prefs.layout.leading != layout.leading;
+    g_prefs.layout = layout;
+    pthread_mutex_unlock(&g_prefs.mu);
+    if (changed) tell_windows(UI_NOTE_MOVED, 0);
+}
 
 // Keeps what is known now, and tells every window when it is not what it was.
 static void prefs_store(Scheme scheme, bool opaque) {
@@ -231,15 +355,7 @@ static void prefs_store(Scheme scheme, bool opaque) {
     g_prefs.scheme = scheme;
     g_prefs.opaque = opaque;
     pthread_mutex_unlock(&g_prefs.mu);
-    if (!changed) return;
-    uint64_t hosts[UI_MAX_WINDOWS];
-    pthread_mutex_lock(&g_linux_slot_mu);
-    memcpy(hosts, g_linux_slot_handle, sizeof(hosts));
-    pthread_mutex_unlock(&g_linux_slot_mu);
-    for (uint32_t i = 0u; i < UI_MAX_WINDOWS; i++) {
-        BORROW_SHELL(s, hosts[i]);
-        if (s && !s->dead) termy_note(s, UI_NOTE_APPEARANCE, scheme != SCHEME_LIGHT, 0, NULL, 0u);
-    }
+    if (changed) tell_windows(UI_NOTE_APPEARANCE, scheme != SCHEME_LIGHT);
 }
 
 #if UI_LINUX_HAS_DBUS
@@ -248,15 +364,45 @@ static void prefs_store(Scheme scheme, bool opaque) {
 #define PORTAL_PATH "/org/freedesktop/portal/desktop"
 #define PORTAL_SETTINGS "org.freedesktop.portal.Settings"
 #define APPEARANCE "org.freedesktop.appearance"
+#define WM_PREFERENCES "org.gnome.desktop.wm.preferences"
 
-// A u32 inside a variant, or inside a variant of a variant, which is how the older Read answers.
-static bool variant_u32(DBusMessageIter *it, uint32_t *out) {
-    DBusMessageIter at = *it;
+// What is inside a variant, or inside a variant of a variant, which is how the older Read answers.
+static DBusMessageIter unwrapped(DBusMessageIter at) {
     while (dbus_message_iter_get_arg_type(&at) == DBUS_TYPE_VARIANT) {
         DBusMessageIter in;
         dbus_message_iter_recurse(&at, &in);
         at = in;
     }
+    return at;
+}
+
+// GNOME's button-layout, a string, or the portal's own button-placement, two lists of names.
+static bool variant_layout(DBusMessageIter *it, ButtonLayout *out) {
+    DBusMessageIter at = unwrapped(*it), lists;
+    if (dbus_message_iter_get_arg_type(&at) == DBUS_TYPE_STRING) {
+        const char *text = NULL;
+        dbus_message_iter_get_basic(&at, &text);
+        *out = parse_layout(text, strlen(text));
+        return true;
+    }
+    if (dbus_message_iter_get_arg_type(&at) != DBUS_TYPE_STRUCT) return false;
+    dbus_message_iter_recurse(&at, &lists);
+    ButtonSides b = { 0 };
+    for (int side = 0; side < 2; side++, dbus_message_iter_next(&lists)) {
+        if (dbus_message_iter_get_arg_type(&lists) != DBUS_TYPE_ARRAY || dbus_message_iter_get_element_type(&lists) != DBUS_TYPE_STRING) return false;
+        DBusMessageIter names;
+        for (dbus_message_iter_recurse(&lists, &names); dbus_message_iter_get_arg_type(&names) == DBUS_TYPE_STRING; dbus_message_iter_next(&names)) {
+            const char *name = NULL;
+            dbus_message_iter_get_basic(&names, &name);
+            add_button(&b, side, button_named(name, strlen(name)));
+        }
+    }
+    *out = layout_of(&b);
+    return true;
+}
+
+static bool variant_u32(DBusMessageIter *it, uint32_t *out) {
+    DBusMessageIter at = unwrapped(*it);
     if (dbus_message_iter_get_arg_type(&at) != DBUS_TYPE_UINT32) return false;
     dbus_uint32_t v = 0u;
     dbus_message_iter_get_basic(&at, &v);
@@ -266,9 +412,9 @@ static bool variant_u32(DBusMessageIter *it, uint32_t *out) {
 
 typedef enum { READ_VALUE, READ_FAILED, READ_NO_PORTAL } PrefRead;
 
-static PrefRead portal_read(DBusConnection *bus, const char *key, uint32_t *out) {
+// Reads a u32, or a layout when 'layout' is given.
+static PrefRead portal_read(DBusConnection *bus, const char *space, const char *key, uint32_t *out, ButtonLayout *layout) {
     static const char *const ways[2] = { "ReadOne", "Read" };
-    const char *space = APPEARANCE;
     bool missing = true;
     for (int i = 0; i < 2; i++) {
         DBusMessage *ask = dbus_message_new_method_call(PORTAL, PORTAL_PATH, PORTAL_SETTINGS, ways[i]);
@@ -280,7 +426,7 @@ static PrefRead portal_read(DBusConnection *bus, const char *key, uint32_t *out)
         dbus_message_unref(ask);
         if (reply) {
             DBusMessageIter it;
-            bool got = dbus_message_iter_init(reply, &it) && variant_u32(&it, out);
+            bool got = dbus_message_iter_init(reply, &it) && (layout ? variant_layout(&it, layout) : variant_u32(&it, out));
             dbus_message_unref(reply);
             return got ? READ_VALUE : READ_FAILED;
         }
@@ -303,7 +449,7 @@ static void close_bus(DBusConnection *bus) {
     dbus_connection_unref(bus);
 }
 
-static void prefs_follow(DBusConnection *bus) {
+static void prefs_follow(DBusConnection *bus, bool placed) {
     while (dbus_connection_read_write(bus, -1)) {
         for (DBusMessage *m; (m = dbus_connection_pop_message(bus)) != NULL; dbus_message_unref(m)) {
             DBusMessageIter it;
@@ -314,6 +460,14 @@ static void prefs_follow(DBusConnection *bus) {
             dbus_message_iter_next(&it);
             dbus_message_iter_get_basic(&it, &key);
             dbus_message_iter_next(&it);
+            // The portal's own key for the buttons outranks GNOME's.
+            bool own = strcmp(space, APPEARANCE) == 0 && strcmp(key, "button-placement") == 0;
+            ButtonLayout layout;
+            if ((own || (!placed && strcmp(space, WM_PREFERENCES) == 0 && strcmp(key, "button-layout") == 0)) && variant_layout(&it, &layout)) {
+                placed |= own;
+                prefs_store_layout(layout);
+                continue;
+            }
             if (strcmp(space, APPEARANCE) != 0 || !variant_u32(&it, &v)) continue;
             // Only this thread writes them.
             if (strcmp(key, "color-scheme") == 0) prefs_store(v == 1u ? SCHEME_DARK : SCHEME_LIGHT, g_prefs.opaque);
@@ -327,34 +481,38 @@ static void prefs_follow(DBusConnection *bus) {
 static void *prefs_run(void *arg) {
     (void)arg;
     Scheme scheme = SCHEME_UNKNOWN;
-    bool opaque = false, has_opaque = false;
+    bool opaque = false, has_opaque = false, placed = false, has_layout = false;
+    ButtonLayout layout;
 #if UI_LINUX_HAS_DBUS
     DBusConnection *bus = session_bus();
     if (bus) {
         // Asked for first, so a change between the read and the match is not lost.
         dbus_bus_add_match(bus, "type='signal',interface='" PORTAL_SETTINGS "',member='SettingChanged',path='" PORTAL_PATH "'", NULL);
         uint32_t v = 0u;
-        PrefRead first = portal_read(bus, "color-scheme", &v);
+        PrefRead first = portal_read(bus, APPEARANCE, "color-scheme", &v, NULL);
         if (first == READ_VALUE) scheme = v == 1u ? SCHEME_DARK : SCHEME_LIGHT;
         if (first == READ_NO_PORTAL) {
             close_bus(bus);
             bus = NULL;
-        } else if (portal_read(bus, "reduced-transparency", &v) == READ_VALUE) {
-            opaque = v == 1u;
-            has_opaque = true;
+        } else {
+            has_opaque = portal_read(bus, APPEARANCE, "reduced-transparency", &v, NULL) == READ_VALUE;
+            opaque = has_opaque && v == 1u;
+            placed = portal_read(bus, APPEARANCE, "button-placement", NULL, &layout) == READ_VALUE;
+            has_layout = placed || portal_read(bus, WM_PREFERENCES, "button-layout", NULL, &layout) == READ_VALUE;
         }
     }
 #endif
     if (scheme == SCHEME_UNKNOWN) scheme = fallback_scheme();
     if (!has_opaque) opaque = fallback_opaque();
     prefs_store(scheme, opaque);
+    if (has_layout || fallback_layout(&layout)) prefs_store_layout(layout);
     pthread_mutex_lock(&g_prefs.mu);
     g_prefs.answer = true;
     pthread_cond_broadcast(&g_prefs.answered);
     pthread_mutex_unlock(&g_prefs.mu);
 #if UI_LINUX_HAS_DBUS
     if (bus) {
-        prefs_follow(bus);
+        prefs_follow(bus, placed);
         close_bus(bus);
     }
 #endif

@@ -97,6 +97,30 @@ static uint64_t wl_start_drag(LinuxShell *s) {
     return 1u;
 }
 
+// GNOME draws no frame around a window and offers no zxdg_decoration_manager_v1. RUNE_LINUX_FRAME, as
+// in the Rust app: 0 never draws one, 1 always does.
+static bool wl_wants_own_frame(bool server_draws) {
+    const char *forced = getenv("RUNE_LINUX_FRAME");
+    if (forced && strcmp(forced, "0") == 0) return false;
+    if (forced && strcmp(forced, "1") == 0) return true;
+    return !server_draws;
+}
+
+// 'edge' is xdg_toplevel's: 1 top, 2 bottom, 4 left, 8 right, a corner both of its sides.
+static uint64_t wl_start_resize(LinuxShell *s, uint32_t edge) {
+    if (!s->xdg_top || !s->wl_seat || s->w.press_serial == 0u) return 0u;
+    xdg_toplevel_resize(s->xdg_top, s->wl_seat, s->w.press_serial, edge);
+    return 1u;
+}
+
+// The compositor's own menu for the window, at the pointer.
+static uint64_t wl_window_menu(LinuxShell *s) {
+    if (!s->xdg_top || !s->wl_seat || s->w.press_serial == 0u) return 0u;
+    double us = (double)ui_scale_of(s);
+    xdg_toplevel_show_window_menu(s->xdg_top, s->wl_seat, s->w.press_serial, (int32_t)lround(s->ptr_x * us), (int32_t)lround(s->ptr_y * us));
+    return 1u;
+}
+
 static uint64_t wl_toggle_maximized(LinuxShell *s) {
     if (!s->xdg_top) return 0u;
     if (s->maximized) xdg_toplevel_unset_maximized(s->xdg_top);

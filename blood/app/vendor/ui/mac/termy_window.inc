@@ -226,6 +226,10 @@ uint64_t blood_ui_window_state(uint64_t host, float *out, uint64_t out_len) {
 
 // --- Moving, minimizing, raising -------------------------------------------------------------
 
+// AppKit draws every window's frame and resizes it.
+uint64_t blood_ui_start_resize(uint64_t host, uint64_t edge) { (void)host; (void)edge; return 0u; }
+uint64_t blood_ui_window_menu(uint64_t host) { (void)host; return 0u; }
+
 uint64_t blood_ui_start_drag(uint64_t host) {
     BORROW_SHELL(s, host);
     if (!s || s->headless || !s->window || !s->press_event || ([NSEvent pressedMouseButtons] & 1u) == 0u) return 0u;

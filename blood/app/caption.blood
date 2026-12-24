@@ -1,0 +1,247 @@
+/// The window's own frame where the desktop draws none (GNOME on Wayland): round caption buttons
+/// over the band, and a strip inside the window's edges that resizes it. Rune's
+/// `titlebar/caption.rs`, which draws it around the Rust app's view.
+namespace app.caption
+
+/// What a press on the frame does.
+@derive(Copy, Eq, Show)
+pub enum Press { Minimize, Maximize, Close, Resize { edge: u8 }, Menu }
+
+/// A round button's circle, the room it takes of the row, the space between two and before the
+/// window's edge: libadwaita's window controls.
+priv const CIRCLE: f32 = 24.0
+priv const CELL: f32 = 34.0
+priv const GAP: f32 = 3.0
+priv const PAD: f32 = 7.0
+/// A button's wash at rest, under the pointer and pressed, of the symbol's colour.
+priv const WASH: (f32, f32, f32) = (0.1, 0.15, 0.3)
+
+/// How deep the strip along an edge is, and how far a corner reaches along both of its sides.
+priv const EDGE: f32 = 5.0
+priv const CORNER: f32 = 16.0
+
+/// The frame as the view needs it: the host's, with the window's scale and whether it is maximized.
+@derive(Copy, Eq, Show)
+pub struct Caption { frame: ui.WindowFrame, scale: f32, maximized: bool }
+
+/// A whole number of pixels, at least one.
+priv fn snap(pt: f32, scale: f32) -> f32 { std.num.max((pt * scale).round(), 1.0) / scale }
+
+priv fn button(c: Caption, i: u64) -> u8 {
+    match i { 0 => c.frame.buttons.0, 1 => c.frame.buttons.1, _ => c.frame.buttons.2 }
+}
+
+priv fn count(c: Caption) -> u64 {
+    let n: u64 = 0
+    while n < 3 && button(c, n) != 0u8 { n += 1 }
+    n
+}
+
+/// What the buttons take from the window's edge.
+priv fn width(c: Caption) -> f32 {
+    let n = count(c)
+    if n == 0 { return 0.0 }
+    snap(PAD, c.scale) + snap(CELL, c.scale) * n.to_f32() + snap(GAP, c.scale) * (n - 1).to_f32()
+}
+
+/// What the frame's controls take at the left, the right and the top, as Rune's chrome insets.
+pub fn insets(c: Caption) -> (f32, f32, f32) {
+    if count(c) == 0 { return (0.0, 0.0, 0.0) }
+    if c.frame.leading { (width(c), 0.0, app.chrome.BAND) } else { (0.0, width(c), app.chrome.BAND) }
+}
+
+/// The frame over the view, edges under the buttons.
+pub fn view(s: app.app.Term, c: Caption, mut v: ui.View<app.app.Msg>) {
+    edges(s, c.frame.edges, mut v)
+    let n = count(c)
+    if n == 0 { return }
+    // Black on a light window and white on a dark one, whatever the theme's colours.
+    let light = match app.backdrop.scheme(s.config) { .Light => true, .Dark => false, .System => !s.dark }
+    let ink = if light { ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } } else { ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } }
+    app.view.at(mut v, "caption-layer", if c.frame.leading { 0.0 } else { std.num.max(s.size.0 - width(c), 0.0) }, 0.0) { mut v =>
+        let pad = if c.frame.leading { ui.Insets { left: snap(PAD, c.scale), top: 0.0, right: 0.0, bottom: 0.0 } } else { ui.Insets { left: 0.0, top: 0.0, right: snap(PAD, c.scale), bottom: 0.0 } }
+        let row = v.style(ui.Style { blocks_input: false })
+        v.row("caption", ui.Box { w: ui.Sizing.fixed(width(c)), h: ui.Sizing.fixed(app.chrome.BAND), gap: snap(GAP, c.scale), pad, style: row }) { mut v =>
+            for i in 0..n {
+                // At the left the row reads from the window's edge inward.
+                round_button(c, button(c, if c.frame.leading { n - 1 - i } else { i }), ink, mut v)
+            }
+        }
+    }
+}
+
+priv fn round_button(c: Caption, button: u8, ink: ui.Color, mut v: ui.View<app.app.Msg>) {
+    let d = snap(CIRCLE, c.scale)
+    let (key, name, press) = match button {
+        1u8 => ("caption-minimize", "Minimize", Press.Minimize),
+        2u8 => ("caption-maximize", if c.maximized { "Restore" } else { "Maximize" }, Press.Maximize),
+        _ => ("caption-close", "Close", Press.Close),
+    }
+    let cell = v.style(ui.Style { blocks_input: false })
+    v.row("$key-cell", ui.Box { w: ui.Sizing.fixed(snap(CELL, c.scale)), h: ui.Sizing.fixed(app.chrome.BAND), align: .Center, justify: .Center, style: cell }) { mut v =>
+        let look = v.style(ui.Style {
+            bg: .Some(app.view.alpha(ink, WASH.0)), hover_bg: .Some(app.view.alpha(ink, WASH.1)), pressed_bg: .Some(app.view.alpha(ink, WASH.2)), radius: d / 2.0
+            cursor: .Some(ui.PointerCursor.Default)
+        })
+        v.stack(key, ui.Box { w: ui.Sizing.fixed(d), h: ui.Sizing.fixed(d), style: look }) { mut v =>
+            v.on_click(app.app.Msg.Caption { press })
+            if button == 2u8 { square(c, d, ink, mut v) }
+            v.canvas_static("symbol", ui.Size { w: d, h: d }) { mut x => symbol(mut x, button, c, d, ink) }
+        }
+        v.describe(0u8, name)
+    }
+}
+
+/// Where the symbol's pixels are in its button.
+@derive(Copy)
+struct Grid { from: f32, scale: f32 }
+
+priv fn Grid.pt(g: Grid, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x: (g.from + x) / g.scale, y: (g.from + y) / g.scale } }
+
+/// The square of the maximize symbol, or the front one of the two of restore.
+priv fn square(c: Caption, d: f32, ink: ui.Color, mut v: ui.View<app.app.Msg>) {
+    let g = (10.0 * c.scale).round()
+    let s = std.num.max(c.scale.round(), 1.0)
+    let at = Grid { from: (((d * c.scale).round() - g) / 2.0).floor(), scale: c.scale }
+    let sep = if c.maximized { 2.0 * c.scale } else { 0.0 }
+    outline(at, [s / 2.0, sep + s / 2.0, g - sep - s / 2.0, g - s / 2.0], (1.5 * c.scale).floor(), s, ink, mut v)
+}
+
+/// The rest of the symbol, ten points wide, laid out in device pixels so its strokes land on whole ones.
+priv fn symbol(mut x: ui.canvas.Ctx, button: u8, c: Caption, d: f32, ink: ui.Color) {
+    let g = (10.0 * c.scale).round()
+    let s = std.num.max(c.scale.round(), 1.0)
+    let at = Grid { from: (((d * c.scale).round() - g) / 2.0).floor(), scale: c.scale }
+    let stroke = ui.canvas.StrokeStyle { width: s / c.scale, ink }
+    match button {
+        1u8 => {
+            let y = (g / 2.0).floor() + s / 2.0
+            x.line(at.pt(0.0, y), at.pt(g, y), stroke)
+        }
+        2u8 => {
+            // Of the square behind, the top and the right, as far as they clear the front one.
+            if !c.maximized { return }
+            let (r, half, sep) = ((1.5 * c.scale).floor(), s / 2.0, 2.0 * c.scale)
+            x.line(at.pt(sep + half + r, half), at.pt(g - half - r, half), stroke)
+            x.quad_bezier(at.pt(g - half - r, half), at.pt(g - half, half), at.pt(g - half, half + r), stroke)
+            x.line(at.pt(g - half, half + r), at.pt(g - half, g - sep - half), stroke)
+        }
+        _ => {
+            let thin = ui.canvas.StrokeStyle { width: s / c.scale * 1.05, ink }
+            x.line(at.pt(0.0, 0.0), at.pt(g, g), thin)
+            x.line(at.pt(g, 0.0), at.pt(0.0, g), thin)
+        }
+    }
+}
+
+/// The outline of a rounded square, `left, top, right, bottom` in the symbol's pixels along the
+/// middle of its stroke.
+priv fn outline(at: Grid, sides: [f32; 4], r: f32, s: f32, ink: ui.Color, mut v: ui.View<app.app.Msg>) {
+    let (from, to) = (at.pt(sides[0] - s / 2.0, sides[1] - s / 2.0), at.pt(sides[2] + s / 2.0, sides[3] + s / 2.0))
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect.new(from.x, from.y, to.x - from.x, to.y - from.y), fill: ui.Color.clear(), radius: (r + s / 2.0) / at.scale
+        border_w: s / at.scale, border_color: ink
+    })
+}
+
+/// A strip that resizes the window: where it is, and from which edge.
+@derive(Copy, Eq, Show)
+struct Strip { edge: u8, x: f32, y: f32, w: f32, h: f32 }
+
+priv fn has(sides: u8, edge: u8) -> bool { sides & edge == edge }
+
+/// How far a side's strip stops short of `corner`.
+priv fn inset(sides: u8, corner: u8) -> f32 { if has(sides, corner) { CORNER } else { 0.0 } }
+
+/// The strips of a window `w` by `h` that resizes from `sides`. A corner between two of them is an
+/// arm along each; a side alone runs to the window's corners.
+priv fn strips(sides: u8, w: f32, h: f32) -> Vec<Strip> {
+    let out: Vec<Strip> = []
+    let (t, b, l, r) = (ui.EDGE_TOP, ui.EDGE_BOTTOM, ui.EDGE_LEFT, ui.EDGE_RIGHT)
+    if has(sides, t) { out.push(Strip { edge: t, x: inset(sides, t | l), y: 0.0, w: w - inset(sides, t | l) - inset(sides, t | r), h: EDGE }) }
+    if has(sides, b) { out.push(Strip { edge: b, x: inset(sides, b | l), y: h - EDGE, w: w - inset(sides, b | l) - inset(sides, b | r), h: EDGE }) }
+    if has(sides, l) { out.push(Strip { edge: l, x: 0.0, y: inset(sides, t | l), w: EDGE, h: h - inset(sides, t | l) - inset(sides, b | l) }) }
+    if has(sides, r) { out.push(Strip { edge: r, x: w - EDGE, y: inset(sides, t | r), w: EDGE, h: h - inset(sides, t | r) - inset(sides, b | r) }) }
+    for corner in [t | l, t | r, b | l, b | r] {
+        if !has(sides, corner) { continue }
+        let (right, low) = (corner & r != 0u8, corner & b != 0u8)
+        out.push(Strip { edge: corner, x: if right { w - CORNER } else { 0.0 }, y: if low { h - EDGE } else { 0.0 }, w: CORNER, h: EDGE })
+        out.push(Strip { edge: corner, x: if right { w - EDGE } else { 0.0 }, y: if low { h - CORNER } else { 0.0 }, w: EDGE, h: CORNER })
+    }
+    out
+}
+
+priv fn cursor(edge: u8) -> ui.PointerCursor {
+    let (t, b, l, r) = (ui.EDGE_TOP, ui.EDGE_BOTTOM, ui.EDGE_LEFT, ui.EDGE_RIGHT)
+    if edge == t { .ResizeN } else if edge == b { .ResizeS } else if edge == l { .ResizeW } else if edge == r { .ResizeE }
+    else if edge == t | l || edge == b | r { .ResizeNWSE } else { .ResizeNESW }
+}
+
+priv fn edges(s: app.app.Term, sides: u8, mut v: ui.View<app.app.Msg>) {
+    let i: u64 = 0
+    for strip in strips(sides, s.size.0, s.size.1) {
+        let Strip { edge, x, y, w, h } = strip
+        i += 1
+        if w <= 0.0 || h <= 0.0 { continue }
+        app.view.at(mut v, "frame-edge-$i", x, y) { mut v =>
+            let look = v.style(ui.Style { cursor: .Some(cursor(edge)) })
+            v.stack("grab", app.view.sized(w, h, look)) { mut v => {} }
+            v.on_input() { move e => match e.kind {
+                .Down { button: .Left, .. } => .Send(app.app.Msg.Caption { press: .Resize { edge } })
+                .Down { .. } => .Take
+                _ => .Pass
+            } }
+        }
+    }
+}
+
+namespace app.app
+
+/// A press on the frame: closing asks as the window's close button does, the rest is the host's.
+pub fn Term.caption_press(mut s: Term, press: app.caption.Press, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    if press is .Close {
+        if on_close_request(mut s, mut tx) { s.closed = true; tx.close_window() }
+        return
+    }
+    if move s.window.take() is .Some(window) {
+        let window = move window
+        window.frame = .Some(press)
+        s.window = .Some(move window)
+    }
+}
+
+namespace app.caption
+
+/// Carries out what `Term.caption_press` asked.
+pub fn ask(sh: ui.Window, press: Press) needs { ui.WindowHost } {
+    let _ = match press {
+        .Minimize => sh.minimize(),
+        .Maximize => sh.titlebar_double_click(),
+        .Resize { edge } => sh.start_resize(edge),
+        .Menu => sh.show_menu(),
+        .Close => false,
+    }
+}
+
+priv const GNOME: Caption = Caption { frame: ui.WindowFrame { buttons: (3u8, 0u8, 0u8), leading: false, edges: 15u8 }, scale: 1.0, maximized: false }
+
+test "the buttons take room at their side of the band" {
+    // GNOME shows close alone: the pad and one cell.
+    assert insets(GNOME) == (0.0, 41.0, app.chrome.BAND)
+    let three = Caption { frame: ui.WindowFrame { buttons: (1u8, 2u8, 3u8), leading: true, edges: 0u8 }, ..GNOME }
+    assert insets(three) == (7.0 + 3.0 * 34.0 + 2.0 * 3.0, 0.0, app.chrome.BAND)
+    // Each part is a whole number of pixels.
+    assert insets(Caption { scale: 1.5, ..GNOME }).1 == (11.0 + 51.0) / 1.5
+    let full = Caption { frame: ui.WindowFrame { buttons: (0u8, 0u8, 0u8), leading: false, edges: 0u8 }, ..GNOME }
+    assert insets(full) == (0.0, 0.0, 0.0)
+}
+
+test "edges stop short of the corners, and a tiled side has none" {
+    let all = strips(15u8, 400.0, 300.0)
+    assert all.len() == 12
+    assert all[0] == Strip { edge: ui.EDGE_TOP, x: 16.0, y: 0.0, w: 368.0, h: 5.0 }
+    let tiled = strips(ui.EDGE_TOP | ui.EDGE_RIGHT | ui.EDGE_BOTTOM, 400.0, 300.0)
+    assert tiled.len() == 7
+    assert tiled[0] == Strip { edge: ui.EDGE_TOP, x: 0.0, y: 0.0, w: 384.0, h: 5.0 }
+    assert strips(0u8, 400.0, 300.0).is_empty()
+}

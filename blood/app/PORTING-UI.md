@@ -68,7 +68,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU. 
 
 ## Missing, by area
 
-**Tabs and titlebar.** The tab row is ordinary view code. On X11 the window manager draws the frame, as in the Rust app. Missing in the host: moving the window from our band, a frame on Wayland compositors without server decorations (GNOME), full-screen state, minimize, attention, the traffic lights' position. macOS native tabs: `sh.join_tabs`, `select_tab`, `move_tab` and `tabs_in_titlebar`; the + button is `Note.NewTab`. `tabbed: true` gives a window the chrome of `hooks`: a clear titlebar, the traffic lights in the band, and `sh.start_drag` to move it.
+**Tabs and titlebar.** The tab row is ordinary view code. On X11 the window manager draws the frame, as in the Rust app. Where a Wayland compositor draws none (GNOME, Weston), `sh.state().frame` says so and `app/caption.blood` draws Rune's: caption buttons in the band and strips that resize the window (`RUNE_LINUX_FRAME=1` forces it on Wayland, `0` prevents it; Rune honours `1` on X11 too, which the port does not). macOS native tabs: `sh.join_tabs`, `select_tab`, `move_tab` and `tabs_in_titlebar`; the + button is `Note.NewTab`. `tabbed: true` gives a window the chrome of `hooks`: a clear titlebar, the traffic lights in the band, and `sh.start_drag` to move it.
 
 **Menus.** Context menus: `menus/fallback` is already the Linux path and ports as view code; `ui.kit.menu_with` exists if wanted. The macOS menu bar is `ui.set_menu(items)`, by Rune's rules, and a pick is `Note.Menu`. Every chord of a `keys_first` item and of a standard Edit or Window item reaches the app as a key and nowhere else, so the app itself minimizes on Cmd+M and closes on Cmd+W when no binding takes them. Picks and Dock clicks also come while no window is open: `take_note` with host 0 has those.
 
@@ -79,6 +79,8 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU. 
 **Dock and taskbar progress.** macOS: `sh.set_taskbar`, the bar and the summed badge on the Dock icon. Linux: the LauncherEntry signal, on the same D-Bus client. The Rust app has no tray icon.
 
 **Appearance.** `ui.system_dark()` is the system's light or dark setting, and `Note.Appearance` tells of a change. `sh.set_transparent` lets the desktop through. `sh.set_backdrop(.Blur)` puts Rune's Popover material behind the whole window on macOS, unless the person asks for less transparency (`ui.reduced_transparency()`), and asks the compositor for a blur on Wayland.
+
+**Mouse pointer.** `ui.Style { cursor: .Some(ui.PointerCursor.ResizeEW) }` on a node, as Rune's `.cursor(..)`: the topmost node under the pointer decides, or the nearest container around it that names one, and the window shows the arrow where nothing does. A held press keeps the shape of what it went down on.
 
 **SVG icons.** Done: `app.icons`. `Icons.sync` renders each icon between turns with Blood's `svg` package and uploads it; `app.icons.view(mut v, icons, .X, 12.0, alpha)` draws it. `svg` (with `color` and `xml`, all from Blood's own repository, pinned in `package.lock`) is the app's one dependency beside `ui`, in place of Rune's `svg` feature: strokes on a canvas darken where they cross at the chrome's half-clear ink. A new icon goes into `blood/tools/embed.py` and `USED`. `system_symbol` is macOS only.
 
@@ -147,8 +149,8 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU. 
 | `color_scheme` | host | the theme of a window is `sh.set_theme` (macOS; Linux ignores it); the system's light or dark is `ui.system_dark()`, and `Note.Appearance` when it changes |
 | `window_backdrop` | host | `sh.set_transparent`, `sh.set_backdrop`, `ui.reduced_transparency()` |
 | `tabbing_identifier`, `on_new_tab` | host | `WindowKind.Standard { tabbed: true }` groups windows into macOS tabs; choosing, moving and the + button need `NSWindowTabGroup` calls |
-| `flash` | host | missing: `_NET_WM_STATE_DEMANDS_ATTENTION`, `requestUserAttention:` |
-| `transparent` | host | missing: the swapchain is opaque and clears to a solid colour; needs a premultiplied alpha mode and a 32-bit X visual |
+| `flash` | host | `sh.request_attention(on)` |
+| `transparent` | host | `sh.set_transparent(on)`; on X11 a window can only when it opened that way (`ui.next_window`), as in winit |
 
 ### `app_actions.rs`
 
@@ -159,7 +161,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU. 
 | `clock` | ok | `Tx.clock` |
 | `quit` | ok | `Tx.quit_app` |
 | `AboutPanel`, `credits`, `version` | own | our own dialog; macOS `orderFrontStandardAboutPanelWithOptions:` in the host |
-| `minimize` | host | missing: `XIconifyWindow`'s message, `xdg_toplevel_set_minimized`, `miniaturize:` |
+| `minimize` | host | `sh.minimize()` |
 | `MessageButton`, `MessageDialog`, `button`, `detail`, `show` | sys | plain data in Blood; shown by GTK 3 on Linux (`dialog/gtk.c`, else zenity or kdialog) and `NSAlert` on macOS. `ui.kit` dialogs are the fallback |
 | `open_url` | sys | macOS `ui.desktop.open_url`/`reveal_file`; Linux `xdg-open` with `std.sys.Process` |
 | `relaunch` | sys | start the new process, then `Tx.quit_app` |
@@ -172,7 +174,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU. 
 | `is_headless` | own | a field of the state, set by `--headless-render` and the tests |
 | `ColorScheme`, `set_color_scheme` | host | the theme of a window is `sh.set_theme` (macOS; Linux ignores it); the system's light or dark is `ui.system_dark()`, and `Note.Appearance` when it changes |
 | `WindowBackdrop`, `system_reduced_transparency`, `set_window_backdrop`, `window_backdrop` | host | `sh.set_transparent`, `sh.set_backdrop`, `ui.reduced_transparency()` |
-| `set_transparent` | host | missing: the swapchain is opaque and clears to a solid colour; needs a premultiplied alpha mode and a 32-bit X visual |
+| `set_transparent` | host | `sh.set_transparent(on)`; on X11 a window can only when it opened that way (`ui.next_window`), as in winit |
 
 ### `boxdraw.rs`
 
@@ -247,7 +249,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU. 
 | `scale` | ok | `Tx.scale`; X11 always reports 1.0: host |
 | `displays`, `Display` | host | `sh.window_display()` is the window's display, `ui.displays()` all of them |
 | `set_represented_file` | host | macOS title icon: `representedURL`; nothing on Linux, as in Rune |
-| `flash` | host | missing: `_NET_WM_STATE_DEMANDS_ATTENTION`, `requestUserAttention:` |
+| `flash` | host | `sh.request_attention(on)` |
 
 ### `extras.rs`
 
@@ -348,13 +350,13 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU. 
 | `update` | ok | put the work in state the threads share (`std.sync.Mutex`), then `app.handle.Handle.wake` |
 | `quitting` | own | a flag in the state |
 | `toggle_tab_bar`, `select_tab`, `tabs_in_titlebar`, `select_previous_tab`, `select_next_tab`, `select_tab_at`, `move_tab` | host | `WindowKind.Standard { tabbed: true }` groups windows into macOS tabs; choosing, moving and the + button need `NSWindowTabGroup` calls |
-| `focus_window` | host | missing: `_NET_ACTIVE_WINDOW`, xdg-activation, `makeKeyAndOrderFront:` |
+| `focus_window` | host | `sh.raise()` |
 
 ### `notify.rs`
 
 | Rune | | Blood |
 |---|---|---|
-| `flash` | host | missing: `_NET_WM_STATE_DEMANDS_ATTENTION`, `requestUserAttention:` |
+| `flash` | host | `sh.request_attention(on)` |
 
 ### `overlay.rs`
 
@@ -485,7 +487,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU. 
 |---|---|---|
 | `Tx` | ok | `app.tx.Tx`, carried out by `app.app.run` |
 | `wake_after` | ok | `Tx.wake_after`, on a timer of the window |
-| `flash` | host | missing: `_NET_WM_STATE_DEMANDS_ATTENTION`, `requestUserAttention:` |
+| `flash` | host | `sh.request_attention(on)` |
 | `Taskbar`, `TaskbarProgress`, `set_taskbar`, `progress` | sys | `sh.set_taskbar`: a bar and a badge on the Dock icon, the LauncherEntry signal on Linux |
 | `badge` | sys | with `set_taskbar` |
 
@@ -519,7 +521,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU. 
 | `key` | ok | the node's key argument |
 | `Icon`, `icon` | own | `svg.render(doc, px, px)` once per icon, size and ink, then `sh.upload_image` and `v.image` |
 | `instant` | own | drop it: nothing animates unless a style says so, and unchanged rows do not rebuild |
-| `window_drag` | host | missing: `_NET_WM_MOVERESIZE`, `xdg_toplevel_move`, `performWindowDragWithEvent:` |
+| `window_drag` | host | `sh.start_drag()` in the press |
 
 ### `tabs.rs`
 
@@ -714,7 +716,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU. 
 | `on_close` | own | what the last window does on exit, after the loop in `app.app.run` |
 | `on_frame_encoded` | own | time around `r.next`; the host's part with `UI_FRAME_TRACE=1` |
 | `window_placement`, `on_placement` | host | `sh.placement()` to read and `ui.next_window` to open there; on Linux X11 only, as Wayland forbids it |
-| `focus_window` | host | missing: `_NET_ACTIVE_WINDOW`, xdg-activation, `makeKeyAndOrderFront:` |
+| `focus_window` | host | `sh.raise()` |
 | `set_menu` | host | the macOS menu bar is fixed in `shell_mac.m`; it needs items from the app and a command event. No menu bar on Linux |
 | `open_inactive` | host | `WindowKind.Standard` has no such flag |
 | `on_reopen` | host | macOS: the host posts `EV_REOPEN`; `ui.app` drops it |
@@ -738,7 +740,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU. 
 | `update` | ok | put the work in state the threads share (`std.sync.Mutex`), then `app.handle.Handle.wake` |
 | `is_headless` | own | a field of the state, set by `--headless-render` and the tests |
 | `instant` | own | drop it: nothing animates unless a style says so, and unchanged rows do not rebuild |
-| `focus_window` | host | missing: `_NET_ACTIVE_WINDOW`, xdg-activation, `makeKeyAndOrderFront:` |
+| `focus_window` | host | `sh.raise()` |
 | `Click`, `Notification`, `rune_notify::on_click`, `rune_notify::post`, `action`, `body`, `info`, `sound`, `title` | sys | macOS `ui.desktop.notify` with `actions` and `sound`; the click is `Note.NotificationClick`, and `poll_notification_click` has one that launched the app; Linux `org.freedesktop.Notifications` over D-Bus, ours |
 
 ### `screen/mod.rs`

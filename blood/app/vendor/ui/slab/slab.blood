@@ -409,6 +409,8 @@ pub struct Style {
     /// Draw keyboard focus around this shape instead of the larger action box.
     focus_for: ui.Id = ui.NO_KEY
     enter_dy: f32 = 0.0
+    /// Termy: the pointer's shape over the node and what is in it (`Runner.pointer`).
+    cursor: Option<ui.PointerCursor> = Option.None
     vibrancy: bool = false
     /// Clips descendants, local group marks, canvas strokes, and attached triangles to the
     /// presented bounds inset inward by `nonneg_f32(border_w)` with concentric radii.

@@ -46,6 +46,20 @@ uint64_t blood_ui_start_drag(uint64_t host) {
     return done;
 }
 
+// As start_drag, for the edges of a window that draws its own frame.
+uint64_t blood_ui_start_resize(uint64_t host, uint64_t edge) {
+    BORROW_SHELL(s, host);
+    if (!s || s->dead || s->kind != UI_SURFACE_WAYLAND || edge == 0u || edge > 10u) return 0u;
+    uint64_t done = wl_start_resize(s, (uint32_t)edge);
+    (void)wl_display_flush(s->wl_dpy);
+    if (done != 0u) push_point(s, EV_UP, 0u, -4096.0, -4096.0);
+    return done;
+}
+
+uint64_t blood_ui_window_menu(uint64_t host) {
+    TERMY_DISPATCH(host, 0u, wl_window_menu(s));
+}
+
 uint64_t blood_ui_titlebar_double_click(uint64_t host) {
     TERMY_DISPATCH(host, x11_toggle_maximized(s), wl_toggle_maximized(s));
 }
@@ -62,6 +76,25 @@ uint64_t blood_ui_request_attention(uint64_t host, uint64_t on) {
     TERMY_DISPATCH(host, x11_request_attention(s, on != 0u), on != 0u ? wl_activate(s, false) : 1u);
 }
 
+// The frame the app draws, as window_state says it: bit 3 that there is one; three buttons of 2 bits
+// from bit 4 (1 minimize, 2 maximize, 3 close), from the titlebar's middle outward, without those
+// the compositor refuses; bit 10 that they sit at the left; bits 11..14 the top, right, bottom and
+// left sides that resize it. In full screen it has neither.
+static uint64_t own_frame_bits(const LinuxShell *s) {
+    uint64_t bits = 8u;
+    if (s->fullscreen) return bits;
+    ButtonLayout layout = prefs_buttons();
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < 3u; i++) {
+        uint8_t b = layout.buttons[i];
+        if (b == 0u || (b == 1u && s->w.no_minimize) || (b == 2u && s->w.no_maximize)) continue;
+        bits |= (uint64_t)b << (4u + 2u * n++);
+    }
+    if (layout.leading) bits |= 1u << 10;
+    if (!s->maximized) bits |= (uint64_t)(~s->w.tiled & 15u) << 11;
+    return bits;
+}
+
 uint64_t blood_ui_window_state(uint64_t host, float *out, uint64_t cap) {
     BORROW_SHELL(s, host);
     if (!s || !out || cap < 4u) return 0u;
@@ -70,7 +103,7 @@ uint64_t blood_ui_window_state(uint64_t host, float *out, uint64_t cap) {
     out[1] = 0.0f;
     out[2] = 0.0f;
     out[3] = s->scale;
-    return 1u | (s->fullscreen ? 2u : 0u) | (s->maximized ? 4u : 0u);
+    return 1u | (s->fullscreen ? 2u : 0u) | (s->maximized ? 4u : 0u) | (s->kind == UI_SURFACE_WAYLAND && s->w.own_frame ? own_frame_bits(s) : 0u);
 }
 
 uint64_t blood_ui_placement(uint64_t host, int64_t *out, uint64_t cap) {

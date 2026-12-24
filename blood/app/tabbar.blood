@@ -48,6 +48,7 @@ pub fn tab_row(s: app.app.Term, band: app.chrome.Band, mut v: ui.View<app.app.Ms
     let fg = app.colors.color(s.theme().foreground)
     let quiet = app.view.quiet(s)
     let style = app.el.sized(s.metrics.ui, LABEL, app.view.CONTROL, 400.0)
+    let framed = s.caption is .Some(_)
     v.col("band", ui.Box { w: .Fill, h: ui.Sizing.fixed(band.bottom()) }) { mut v =>
         v.access("band", "")
         v.spacer("top", .Fill, ui.Sizing.fixed(band.top))
@@ -80,6 +81,7 @@ pub fn tab_row(s: app.app.Term, band: app.chrome.Band, mut v: ui.View<app.app.Ms
         }
         v.on_input() { move e => match e.kind {
             .Down { button: .Left, clicks } => .Send(app.app.Msg.Tabbar { press: .Band { clicks } })
+            .Down { button: .Right, .. } => if framed { .Send(app.app.Msg.Caption { press: .Menu }) } else { .Pass }
             _ => .Pass
         } }
     }

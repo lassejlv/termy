@@ -763,6 +763,15 @@ pub fn Runner.restore_slot<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix: u64
     if ix < tail { r.live.swap(ix, tail) }
 }
 
+/// Termy: the pointer's shape over window `id`, as its view names it with `Style.cursor`.
+@budget(max_heap_allocs: 0)
+pub fn Runner.pointer<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, id: WinId) -> Option<ui.PointerCursor> {
+    match find_live(r, id) {
+        .Some(ix) => r.live[ix].session.scene.pointer_cursor()
+        .None => .None
+    }
+}
+
 /// Invokes `body` with the mutable `ui.Window` for `id` (e.g. for GPU media cleanup or
 /// host-specific window knobs). Returns `false` if `id` is not open.
 @inline

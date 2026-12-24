@@ -40,6 +40,8 @@ pub enum Msg {
     /// The pointer on the tab row or the find panel.
     Tabbar { press: app.tabbar.Press }
     Searchbar { press: app.searchbar.Press }
+    /// A press on the window's own frame.
+    Caption { press: app.caption.Press }
     /// A press on a menu the window draws.
     Menus { press: app.menus.Press }
     /// A press on the update notice.
@@ -118,6 +120,8 @@ pub struct Term {
     /// screen, as the host reports them.
     insets: (f32, f32, f32) = NO_INSETS
     full_screen: bool = false
+    /// The frame the app draws where the desktop draws none.
+    caption: Option<app.caption.Caption> = .None
     /// What the view knows of the system's transparency.
     backdrop: app.backdrop.System = app.backdrop.System {}
     /// What the window shows once it is ready.
@@ -404,12 +408,14 @@ pub fn on(mut s: Term, move msg: Msg, mut tx: app.tx.Tx) needs { app.tx.Sys } {
         .Note { note } => on_note(mut s, move note, mut tx),
         .Frame { state } => {
             s.full_screen = state.full_screen
-            s.insets = (state.left, state.right, state.top)
+            s.caption = if state.frame is .Some(frame) { .Some(app.caption.Caption { frame, scale: state.scale, maximized: state.maximized }) } else { .None }
+            s.insets = if s.caption is .Some(c) { app.caption.insets(c) } else { (state.left, state.right, state.top) }
         }
         .Reload => s.reload(tx),
         .Probed { probe, link } => s.probed(move probe, move link),
         .HostWarning { text } => s.app_notice(text, true, tx),
         .Close => if on_close_request(mut s, mut tx) { s.closed = true; tx.close_window() },
+        .Caption { press } => s.caption_press(press, mut tx),
         .Field { press } => s.field_press(press),
         .Scrollbar { press } => s.scrollbar_press(press),
         .Answered { then, choice } => s.answered(move then, choice, mut tx),
