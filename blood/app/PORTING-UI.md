@@ -158,7 +158,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 | `quit` | ok | `Tx.quit_app` |
 | `AboutPanel`, `credits`, `version` | own | our own dialog; macOS `orderFrontStandardAboutPanelWithOptions:` in the host |
 | `minimize` | host | missing: `XIconifyWindow`'s message, `xdg_toplevel_set_minimized`, `miniaturize:` |
-| `MessageButton`, `MessageDialog`, `button`, `detail`, `show` | sys | plain data in Blood; shown by GTK 3 on Linux (the `dlopen` code in `dialog/gtk`, as a C file of the app) and `NSAlert` on macOS. `ui.kit` dialogs are the fallback |
+| `MessageButton`, `MessageDialog`, `button`, `detail`, `show` | sys | plain data in Blood; shown by GTK 3 on Linux (`dialog/gtk.c`, else zenity or kdialog) and `NSAlert` on macOS. `ui.kit` dialogs are the fallback |
 | `open_url` | sys | macOS `ui.desktop.open_url`/`reveal_file`; Linux `xdg-open` with `std.sys.Process` |
 | `relaunch` | sys | start the new process, then `Tx.quit_app` |
 
@@ -333,7 +333,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 | `drag_repeat_after` | own | `tx.wake_after` and the last drag point |
 | `read_primary_selection`, `offer_primary_selection` | host | `sh.primary_read`, `sh.primary_write`; macOS has none |
 | `open_url` | sys | macOS `ui.desktop.open_url`/`reveal_file`; Linux `xdg-open` with `std.sys.Process` |
-| `button` | sys | plain data in Blood; shown by GTK 3 on Linux (the `dlopen` code in `dialog/gtk`, as a C file of the app) and `NSAlert` on macOS. `ui.kit` dialogs are the fallback |
+| `button` | sys | plain data in Blood; shown by GTK 3 on Linux (`dialog/gtk.c`, else zenity or kdialog) and `NSAlert` on macOS. `ui.kit` dialogs are the fallback |
 
 ### `native_tabs.rs`
 
@@ -605,7 +605,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 
 | Rune | | Blood |
 |---|---|---|
-| `MessageButtonRole`, `MessageDialog`, `MessageKind`, `message_text`, `title_text`, `message_kind`, `effective_buttons`, `detail_text`, `default_button_index`, `role` | sys | plain data in Blood; shown by GTK 3 on Linux (the `dlopen` code in `dialog/gtk`, as a C file of the app) and `NSAlert` on macOS. `ui.kit` dialogs are the fallback |
+| `MessageButtonRole`, `MessageDialog`, `MessageKind`, `message_text`, `title_text`, `message_kind`, `effective_buttons`, `detail_text`, `default_button_index`, `role` | sys | plain data in Blood; shown by GTK 3 on Linux (`dialog/gtk.c`, else zenity or kdialog) and `NSAlert` on macOS. `ui.kit` dialogs are the fallback |
 
 ### `dialog/mod.rs`
 
@@ -614,7 +614,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 | `Tx` | ok | `app.tx.Tx`, carried out by `app.app.run` |
 | `update` | ok | put the work in state the threads share (`std.sync.Mutex`), then `app.handle.Handle.wake` |
 | `is_headless` | own | a field of the state, set by `--headless-render` and the tests |
-| `MessageButton`, `MessageDialog`, `MessageKind`, `MessageResult::Clicked`, `MessageResult::Dismissed`, `MessageResult::Unsupported`, `message_text`, `show_sheet`, `effective_buttons`, `detail_text`, `try_show`, `button`, `detail`, `kind` | sys | plain data in Blood; shown by GTK 3 on Linux (the `dlopen` code in `dialog/gtk`, as a C file of the app) and `NSAlert` on macOS. `ui.kit` dialogs are the fallback |
+| `MessageButton`, `MessageDialog`, `MessageKind`, `MessageResult::Clicked`, `MessageResult::Dismissed`, `MessageResult::Unsupported`, `message_text`, `show_sheet`, `effective_buttons`, `detail_text`, `try_show`, `button`, `detail`, `kind` | sys | plain data in Blood; shown by GTK 3 on Linux (`dialog/gtk.c`, else zenity or kdialog) and `NSAlert` on macOS. `ui.kit` dialogs are the fallback |
 
 ### `menus/bar.rs`
 
@@ -680,20 +680,20 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 |---|---|---|
 | `Tx` | ok | `app.tx.Tx`, carried out by `app.app.run` |
 | `copy` | ok | `Tx.copy_text`; `sh.clipboard_read()` answers at once |
-| `MessageButton`, `MessageDialog`, `button`, `detail`, `kind` | sys | plain data in Blood; shown by GTK 3 on Linux (the `dlopen` code in `dialog/gtk`, as a C file of the app) and `NSAlert` on macOS. `ui.kit` dialogs are the fallback |
+| `MessageButton`, `MessageDialog`, `button`, `detail`, `kind` | sys | plain data in Blood; shown by GTK 3 on Linux (`dialog/gtk.c`, else zenity or kdialog) and `NSAlert` on macOS. `ui.kit` dialogs are the fallback |
 
 ### `platform/crash.rs`
 
 | Rune | | Blood |
 |---|---|---|
-| `MessageButton`, `MessageDialog`, `MessageKind`, `button`, `detail`, `kind` | sys | plain data in Blood; shown by GTK 3 on Linux (the `dlopen` code in `dialog/gtk`, as a C file of the app) and `NSAlert` on macOS. `ui.kit` dialogs are the fallback |
+| `MessageButton`, `MessageDialog`, `MessageKind`, `button`, `detail`, `kind` | sys | plain data in Blood; shown by GTK 3 on Linux (`dialog/gtk.c`, else zenity or kdialog) and `NSAlert` on macOS. `ui.kit` dialogs are the fallback |
 | `open_path` | sys | macOS `ui.desktop.open_url`/`reveal_file`; Linux `xdg-open` with `std.sys.Process` |
 
 ### `platform/default_terminal.rs`
 
 | Rune | | Blood |
 |---|---|---|
-| `MessageButton`, `MessageDialog`, `button`, `detail`, `show` | sys | plain data in Blood; shown by GTK 3 on Linux (the `dlopen` code in `dialog/gtk`, as a C file of the app) and `NSAlert` on macOS. `ui.kit` dialogs are the fallback |
+| `MessageButton`, `MessageDialog`, `button`, `detail`, `show` | sys | plain data in Blood; shown by GTK 3 on Linux (`dialog/gtk.c`, else zenity or kdialog) and `NSAlert` on macOS. `ui.kit` dialogs are the fallback |
 
 ### `platform/launch.rs`
 
@@ -717,7 +717,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 | `open_inactive` | host | `WindowKind.Standard` has no such flag |
 | `on_reopen` | host | macOS: the host posts `EV_REOPEN`; `ui.app` drops it |
 | `on_created`, `add_tabbed_window` | host | `WindowKind.Standard { tabbed: true }` groups windows into macOS tabs; choosing, moving and the + button need `NSWindowTabGroup` calls |
-| `MessageButton`, `MessageDialog`, `MessageKind`, `button`, `detail`, `kind` | sys | plain data in Blood; shown by GTK 3 on Linux (the `dlopen` code in `dialog/gtk`, as a C file of the app) and `NSAlert` on macOS. `ui.kit` dialogs are the fallback |
+| `MessageButton`, `MessageDialog`, `MessageKind`, `button`, `detail`, `kind` | sys | plain data in Blood; shown by GTK 3 on Linux (`dialog/gtk.c`, else zenity or kdialog) and `NSAlert` on macOS. `ui.kit` dialogs are the fallback |
 | `on_open_url`, `on_open_files`, `open_files` | sys | Linux: the desktop entry starts `termy URL`, which the single instance forwards. macOS: `application:openURLs:` in the host |
 
 ### `platform/placement.rs`

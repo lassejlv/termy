@@ -1,0 +1,43 @@
+/// GTK 3's message dialog on Linux, loaded at run time and run on one thread of its own (gtk.c).
+/// `.None` when GTK isn't there or can't reach a display, for the next way to ask.
+namespace app.dialog.gtk
+
+pub extern service Gtk {
+    fn dialog(strings: [u8]) -> u64 = "termy_app_gtk_dialog"
+}
+
+/// Shows `dialog` and waits for its answer: the clicked button, `.None` when closed. The outer
+/// `.None` when GTK can't show it.
+pub fn show(dialog: app.dialog.MessageDialog) -> Option<Option<u64>> needs { app.tx.Sys } {
+    if std.sys.Env.var("DISPLAY") is .None && std.sys.Env.var("WAYLAND_DISPLAY") is .None { return .None }
+    let strings = packed(dialog)
+    match Gtk.dialog(strings.view_of()) {
+        0u64 => .None,
+        1u64 => .Some(Option<u64>.None),
+        n => .Some(Option<u64>.Some(n - 2)),
+    }
+}
+
+/// The dialog as gtk.c reads it: strings that each end with a zero byte.
+priv fn packed(dialog: app.dialog.MessageDialog) -> Vec<u8> {
+    let out: Vec<u8> = []
+    // GtkMessageType.
+    put(mut out, match dialog.kind { .Info => "0", .Warning => "1", .Error => "3" })
+    put(mut out, "${dialog.default_button_index()}")
+    put(mut out, if dialog.title.is_empty() { "Termy" } else { dialog.title.clone() })
+    put(mut out, dialog.message)
+    put(mut out, dialog.detail.clone() ?? "")
+    for b in dialog.effective_buttons() { put(mut out, "${if b.role is .Destructive { "d" } else { "-" }}${b.label}") }
+    out
+}
+
+priv fn put(mut out: Vec<u8>, s: str) {
+    for i in 0..s.len() { if s.byte(i) != 0u8 { out.push(s.byte(i)) } }
+    out.push(0u8)
+}
+
+test "a dialog is packed as gtk.c reads it" {
+    let d = app.dialog.MessageDialog.warning("Close 100%?").detail("a\0b")
+        .button(app.dialog.MessageButton.cancel("Cancel")).button(app.dialog.MessageButton.destructive("Close"))
+    assert std.text.from_utf8_lossy(packed(d).view_of()) == "1\00\0Termy\0Close 100%?\0ab\0-Cancel\0dClose\0"
+}

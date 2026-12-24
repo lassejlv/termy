@@ -143,8 +143,31 @@ pub fn show(dialog: MessageDialog, unsupported: Option<u64>) -> Option<u64> need
 
 priv fn try_show(dialog: MessageDialog) -> MessageResult needs { app.tx.Sys } {
     match std.os.target() {
-        .Linux => helper_show(dialog),
+        .Linux => match app.dialog.gtk.show(dialog) {
+            .Some(.Some(i)) => .Clicked(i),
+            .Some(.None) => .Dismissed,
+            .None => helper_show(dialog),
+        },
+        .MacOs => alert_show(dialog),
         _ => .Unsupported,
+    }
+}
+
+/// `NSAlert`, which only the main thread may show: before a window is up, or without one.
+priv fn alert_show(dialog: MessageDialog) -> MessageResult needs { app.tx.Sys } {
+    let kind: u8 = match dialog.kind { .Info => 0u8, .Warning => 1u8, .Error => 2u8 }
+    let buttons: Vec<(str, u8)> = []
+    for b in dialog.effective_buttons() {
+        buttons.push((b.label.clone(), match b.role { .Normal => 0u8, .Default => 1u8, .Cancel => 2u8, .Destructive => 3u8 }))
+    }
+    let spec = ui.AlertSpec {
+        kind, title: dialog.title.clone(), message: dialog.message.clone(), detail: dialog.detail.clone() ?? "", buttons: move buttons
+        default_button: dialog.default_button_index()
+    }
+    match ui.alert(spec) {
+        .None => .Unsupported,
+        .Some(.None) => .Dismissed,
+        .Some(.Some(i)) => .Clicked(i),
     }
 }
 
