@@ -18,6 +18,8 @@ struct Open {
     state: ui.WindowState = ui.WindowState {}
     /// `Fonts.registered`, as the toolkit was last told.
     fonts: u64 = 0
+    /// The host was asked for it.
+    asked: bool = false
     /// `Window.frames_shown`, as last seen.
     frames: u64 = 0
     /// The root was given the keyboard once it was there to take it.
@@ -138,9 +140,14 @@ pub fn run(move config: engine.config.Config, move notice: Option<app.reload.Not
         for i in 0..a.windows.len() { a.drawn(i, start, mut r) }
         let i: u64 = 0
         while i < a.windows.len() {
+            // One the last turn asked for already waits for the next.
+            if !a.windows[i].ready && !a.windows[i].asked { break }
             if !a.windows[i].ready && !r.is_open(a.windows[i].id) {
                 std.sys.Stdio.eprintln("termy: no window: is there a display and a Vulkan driver?")
-                return 2u8
+                if a.windows.len() == 1 { return 2u8 }
+                let Open { term, .. } = a.windows.remove(i) catch { std.NotFound {} => break }
+                term.close()
+                continue
             }
             if a.settle(i, mut r) { i += 1 }
         }
@@ -313,9 +320,11 @@ priv fn read_clipboard(sh: ui.Window, read: app.clipboard.Read) -> Option<str> n
 }
 
 /// Tells the host where the next window goes, before the turn that opens it.
-priv fn App.place_next(a: App) needs { app.tx.Sys } {
-    for w in a.windows {
-        if w.ready { continue }
+priv fn App.place_next(mut a: App) needs { app.tx.Sys } {
+    for i in 0..a.windows.len() {
+        if a.windows[i].ready { continue }
+        a.windows[i].asked = true
+        let w = a.windows[i]
         let placement: Option<ui.WindowPlacement> = if w.tab { .None } else { app.platform.placement.claim(a.system, app.tx.window_key(w.id)) }
         let _ = ui.next_window(ui.OpenOptions { placement, inactive: w.tab && !w.term.focused, transparent: app.backdrop.transparent(w.term.config.window, app.platform.OS) })
         return
