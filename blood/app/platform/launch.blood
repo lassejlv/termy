@@ -241,7 +241,7 @@ pub fn Term.open_link(mut s: Term, url: str, mut tx: app.tx.Tx) needs { app.tx.S
     }
     match link {
         .Activate => if s.closed && s.system.windowless() { reopen(.None, mut tx) } else { tx.focus_window() },
-        .OpenConfig => std.sys.Stdio.eprintln("termy: opening the config from a link is not ported yet"),
+        .OpenConfig => s.open_config(mut tx),
         .Open { window, dir, command } => {
             match command {
                 .None => s.open_with_input(window, dir.clone(), .None, mut tx),
