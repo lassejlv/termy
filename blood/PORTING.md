@@ -275,6 +275,10 @@ test "rows" {
 - A `mut x: [T]` parameter cannot be cut into a smaller writable slice (`split_at_mut` is missing). Pass the whole slice and offsets, or cut it from the `Vec`.
 - `let x = v[i]` of a `Copy` element is a copy: write through the place, `v[i].done = true`.
 - `v.get(i)`, `m.get(k)` and `v.filter(..)` clone. Use `v[i]`, `get_view` and loops on hot paths.
+- **A struct may hold several writable views**: `engine.grid.RowMut { cells: [Cell], meta: [RowMeta] }` is Rust's `RowMut<'a>`, with a slice of one element for `&mut RowMeta`. Writes through it reach the `Vec`s. Bind it first: `let row = grid.row_mut(y)`, then `row.erase(..)`; a call result cannot be the `mut` receiver.
+- **Nothing can be filled through a shared borrow**: no `OnceLock`, `OnceCell` or `RefCell` outside `std` (`std.sync.Atomic<T>` and `std.cell.Cell<T>` hold small `Copy` values only). `Grid.line` decodes a packed row into a `Vec` its `RowView` owns, so keep the row in a local while you use `row.cells()`.
+- `std.VecDeque` cannot change an item in place or insert in the middle. `engine.grid.Ring<T>` can.
+- An iterator is a struct with `next(mut it) -> Option<T>`, used as `while it.next() is .Some(x) { .. }`. `impl std.Iter` is refused when the items borrow.
 - A **local that holds a view** cannot be the `mut` argument of a function whose result could hold a view as well (a generic `T`, or a struct with owned fields). Let a cursor that must be `mut` own its bytes, as `engine.snapshot.Reader` does, or return a number or a `str`.
 - `.iter().enumerate()` and chains become index loops, or a comprehension: `[f(x) for x in xs if x.ok]`.
 
@@ -496,6 +500,7 @@ test "platform" { provide { Sys } { assert probe()? >= 0 && Sys.getppid() > 0 &&
 | `no impl of X for view T` | name the type: `put<T>(x.view(), mut w)` |
 | `no impl of Shareable for T0` | write `struct`, not `linear struct` |
 | `unbound_impl_param` | the trait goes on the key type |
+| `live_view` on a `T: std.Copy` you just read from a slot | inside a generic, `let x = v[i]` borrows; write the function for the concrete type |
 | `ambiguous dot call .hash` | a trait method somewhere shares the name; rename yours |
 | `field_default: a field or parameter default must be a closed value` for a tuple | name the tuple as a `const` and default to that |
 | `linear_not_consumed` at an `assert` or `?` | `defer` the release right after creating it |
@@ -521,7 +526,7 @@ test "platform" { provide { Sys } { assert probe()? >= 0 && Sys.getppid() > 0 &&
 | `match try f() {` does not parse | `match (try f()) {`: `try {` starts a block |
 | a value printed as `3.0` or `1e21` | Rust's `Display` writes `3` and all the digits: `engine.config.toml.show_float`, `show_float32` |
 
-Add a row when you lose time to something new. One broken file stops every package, so run `blood check` before each push.
+Add a row when you lose time to something new. One broken file stops every package, so run `blood check` before each push, and not as `blood check | tail`: the pipe hides its exit status.
 
 ## What the probes showed
 
