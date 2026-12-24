@@ -321,6 +321,11 @@ priv fn Haystack.ascii_matches(hay: Haystack, start: u64, end: u64, needle: [u8]
     let first = Candidate.new(needle[0], fold)
     let scratch: Vec<engine.cell.Cell> = []
     for index in start..end {
+        if needle[0] != ' ' {
+            if hay.grid.line_lacks(index, first.a.to_u8(), first.b.to_u8()) { continue }
+            let cells = hay.grid.hot_cells(index)
+            if !cells.is_empty() && !first.promising(cells, needle, fold) { continue }
+        }
         let row = hay.grid.line_in(index, mut scratch)
         let n = hay.text_len(index, row)
         let all = row.cells()
@@ -483,12 +488,39 @@ priv fn Candidate.matches(k: Candidate, cell: engine.cell.Cell) -> bool {
 
 /// Whether any of the cells matches.
 priv fn Candidate.any(k: Candidate, cells: [engine.cell.Cell]) -> bool {
-    for cell in cells { if k.matches(cell) { return true } }
+    let at: u64 = 0
+    while at + 16 <= cells.len() {
+        if k.any16(cells, at) { return true }
+        at += 16
+    }
+    while at < cells.len() {
+        if k.matches(cells[at]) { return true }
+        at += 1
+    }
+    false
+}
+
+/// Whether `needle` may start in one of the cells: they hold its first byte, and the cell after it
+/// is not plain text that differs from the second.
+priv fn Candidate.promising(k: Candidate, cells: [engine.cell.Cell], needle: [u8], fold: bool) -> bool {
+    let at: u64 = 0
+    while at < cells.len() {
+        let block = std.num.min(at + 16, cells.len())
+        if block < at + 16 || k.any16(cells, at) {
+            for x in at..block {
+                if !k.matches(cells[x]) { continue }
+                if needle.len() == 1 || x + 1 >= cells.len() { return true }
+                let next = ascii_byte(cells[x + 1], fold)
+                if next == 0xff || next == needle[1] { return true }
+            }
+        }
+        at = block
+    }
     false
 }
 
 /// Whether any of the 16 cells from `at` on matches. Without a branch, so the loop vectorizes.
-@inline
+@inline(always)
 priv fn Candidate.any16(k: Candidate, cells: [engine.cell.Cell], at: u64) -> bool {
     let window = cells[at..at + 16]
     let hits: u32 = 0
@@ -529,4 +561,44 @@ test "ascii scan agrees with the general path" {
             }
         }
     }
+}
+
+test "packed history gives the same matches" {
+    // One, two and four byte codes, clusters, links and wraps; the first characters of the queries
+    // are there and not there.
+    let pieces = [
+        "ab", "Ab", "a b", " ", "ba", "é", "┼x", "中", "e\u{301}", "\u{1f600}", "\r\n", "\r\n", "kK", "bb", "\x1b[1mb\x1b[m",
+        "\x1b]8;;http://x\x1b\\ab\x1b]8;;\x1b\\", "\u{212a}b", "\x1b[3C",
+    ]
+    let seed: u64 = 0x9e37_79b9_7f4a_7c15
+    for round in 0..150u64 {
+        let cols = 3 + random(mut seed, 24).to_u16()
+        let input = ""
+        for _ in 0..120u64 { input.push(pieces[random(mut seed, pieces.len())]) }
+        let hot = packed_screen(cols, input, false)
+        let cold = packed_screen(cols, input, true)
+        assert cold.cold_lines() > 0 || hot.history_len() < 3
+        for text in ["b", "ab", "bb", "ba", "kb", "z", "K", " b", "é", "b a", "x中"] {
+            for case in [Case.Sensitive, Case.Insensitive] {
+                let .Some(query) = Query.new(text, case) else { continue }
+                assert (round, text.len(), hot.search_all(query)) == (round, text.len(), cold.search_all(query))
+            }
+        }
+        for pattern in ["b+a", "k.", "z\\w", "ab|ba", "[A-Z]b", "b\\b"] {
+            for case in [Case.Sensitive, Case.Insensitive] {
+                let query = Query.regex(pattern, case)?
+                assert hot.search_all(query) == cold.search_all(query)
+            }
+        }
+    }
+}
+
+priv fn packed_screen(cols: u16, input: str, pack: bool) -> engine.terminal.Terminal {
+    let t = engine.terminal.Terminal.new(engine.terminal.TerminalOptions {
+        cols, rows: 3, scrollback_lines: 100, sip: engine.intern.fixed_key(),
+    })
+    t.grid.hot_history = 1
+    t.feed(input)
+    if pack { while t.compact(1024) {} }
+    t
 }

@@ -105,13 +105,31 @@ priv fn Grid.hot_line(g: Grid, index: u64) -> RowView {
     RowView.new(g.cells.view_of()[slot * cols..(slot + 1) * cols], g.cols, g.meta[slot])
 }
 
+/// The written cells of line `index` when it is not packed, else none. A `RowView` is a dozen words
+/// to copy and drop, which a scan over all of history notices.
+@inline
+pub fn Grid.hot_cells(g: Grid, index: u64) -> [engine.cell.Cell] {
+    let cold = g.cold.len()
+    if index < cold { return g.cells.view_of()[0..0] }
+    let slot = g.lines.slots[g.lines.at(index - cold)].to_u64()
+    let from = slot * g.cols.to_u64()
+    g.cells.view_of()[from..from + std.num.min(g.meta[slot].len, g.cols).to_u64()]
+}
+
 /// Line `index` of [`Grid.line`], decoding a cold line into `scratch`: for passes over every line.
 pub fn Grid.line_in(g: Grid, index: u64, mut scratch: Vec<engine.cell.Cell>) -> RowView {
     if index >= g.cold.len() { return g.line(index) }
     let at = g.cold.at(index)
-    scratch.clear()
-    g.cold.slots[at].for_each_cell { c => scratch.push(c) }
-    RowView.new(scratch.view_of(), g.cols, g.cold.slots[at].meta)
+    if scratch.len() < g.cols.to_u64() { scratch = Vec.filled(g.cols.to_u64(), engine.cell.Cell.BLANK) }
+    let n = g.cold.slots[at].decode(mut scratch)
+    RowView.new(scratch.view_of()[..n], g.cols, g.cold.slots[at].meta)
+}
+
+/// Whether line `index` is packed and holds neither `a` nor `b` (ASCII), told without decoding it.
+/// False only means that it has to be read.
+@inline
+pub fn Grid.line_lacks(g: Grid, index: u64, a: u8, b: u8) -> bool {
+    index < g.cold.len() && g.cold.slots[g.cold.at(index)].lacks(a, b)
 }
 
 /// The length, wrap flag and shell marks of line `index`, without its cells.

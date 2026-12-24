@@ -104,11 +104,64 @@ pub fn Cold.for_each_cell(line: Cold, f: (engine.cell.Cell) -> ()) {
     }
 }
 
+/// Decodes the row's written cells into the start of `out`, which must have room for them;
+/// returns how many there are. The loops vectorize: this is what a search over history costs.
+pub fn Cold.decode(line: Cold, mut out: Vec<engine.cell.Cell>) -> u64 {
+    if line.data.is_empty() { return 0 }
+    let data = line.data.view_of()
+    let kind = data[0]
+    if kind == CELLS {
+        let n = (data.len() - 1) / 8
+        for i in 0..n { out[i] = engine.cell.Cell.from_bits(std.bytes.load_u64_le(data, 1 + i * 8)) }
+        return n
+    }
+    let runs = std.bytes.load_u16_le(data, 1).to_u64()
+    let codes = data[3 + runs * 6..]
+    let x: u64 = 0
+    for run in 0..runs {
+        let end = std.bytes.load_u16_le(data, 3 + run * 6).to_u64()
+        let style = engine.style.StyleId { id: std.bytes.load_u32_le(data, 5 + run * 6) }
+        let pen = engine.cell.Cell.new(0, style, engine.cell.CellFlags.EMPTY).bits
+        let cells = out.slice_mut(x, end)
+        match kind {
+            1 => decode_bytes(mut cells, codes[x..end], pen),
+            2 => for i in 0..cells.len() { cells[i] = engine.cell.Cell { bits: pen | std.bytes.load_u16_le(codes, (x + i) * 2).to_u64() } },
+            _ => for i in 0..cells.len() { cells[i] = coded(std.bytes.load_u32_le(codes, (x + i) * 4), style) },
+        }
+        x = end
+    }
+    x
+}
+
+priv fn decode_bytes(mut cells: [engine.cell.Cell], codes: [u8], pen: u64) {
+    let n = std.num.min(cells.len(), codes.len())
+    for i in 0..n { cells[i] = engine.cell.Cell { bits: pen | codes[i].to_u64() } }
+}
+
 /// The row's written cells.
 pub fn Cold.cells(line: Cold) -> Vec<engine.cell.Cell> {
-    let cells: Vec<engine.cell.Cell> = Vec.with_capacity(line.meta.len.to_u64())
-    line.for_each_cell { c => cells.push(c) }
+    let cells: Vec<engine.cell.Cell> = Vec.filled(line.len(), engine.cell.Cell.BLANK)
+    let _ = line.decode(mut cells)
     cells
+}
+
+/// How many cells are written.
+priv fn Cold.len(line: Cold) -> u64 {
+    if line.data.is_empty() { return 0 }
+    let data = line.data.view_of()
+    if data[0] == CELLS { return (data.len() - 1) / 8 }
+    // The last run ends where the text does.
+    std.bytes.load_u16_le(data, std.bytes.load_u16_le(data, 1).to_u64() * 6 - 3).to_u64()
+}
+
+/// Whether the row can be told, without decoding it, to hold none of the two characters.
+pub fn Cold.lacks(line: Cold, a: u8, b: u8) -> bool {
+    if line.data.is_empty() { return true }
+    let data = line.data.view_of()
+    if data[0] != 1 { return false }
+    let from = 3 + std.bytes.load_u16_le(data, 1).to_u64() * 6
+    std.bytes.find_byte(data, from, data.len(), a) == data.len()
+        && (a == b || std.bytes.find_byte(data, from, data.len(), b) == data.len())
 }
 
 /// Rewrites every cell with `f`, repacking the row if any changed.
