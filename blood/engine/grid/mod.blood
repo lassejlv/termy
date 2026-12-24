@@ -383,3 +383,18 @@ pub fn Grid.warm(mut g: Grid, n: u64) {
         g.lines.push_front(slot)
     }
 }
+
+test "scrolling a full history allocates nothing" {
+    let g = Grid.new(80, 24, 100)
+    for _ in 0..200u64 { let _ = g.scroll_up(0, 23, 1, engine.cell.Cell.BLANK, true) }
+    assert (g.history_len(), g.first_line()) == (100, 100)
+    let before = std.perf.heap_allocs()
+    for _ in 0..200u64 {
+        let _ = g.scroll_up(0, 23, 1, engine.cell.Cell.BLANK, true)
+        let _ = g.scroll_up(2, 20, 3, engine.cell.Cell.BLANK, false)
+        g.scroll_down(1, 22, 2, engine.cell.Cell.BLANK)
+        let row = g.row_mut(5)
+        let _ = row.cells_mut(80)
+    }
+    assert std.perf.heap_allocs() == before
+}
