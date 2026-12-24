@@ -1,0 +1,19 @@
+/// Requests a program makes of the application around the terminal: OSC 50 font changes and
+/// queries, OSC 46 and DEC mode 46 output logging, and foot's OSC 176 application id. The
+/// engine reports them as events; the security policy decides which are allowed.
+namespace engine.terminal
+
+const MAX_FAMILY: u64 = 256
+const HOST_MAX_PATH: u64 = 4096
+const MAX_APP_ID: u64 = 256
+
+/// What OSC 50 asks of the font.
+@derive(Eq, Show)
+pub enum FontRequest {
+    /// Use `family`, at `size` points when given (`Family:size=12`, `xft:Family-12`).
+    Set { family: str, size: Option<f32> },
+    /// xterm's `#+n` / `#-n`: `n` sizes larger or smaller (`#+` alone is one).
+    Step(i32),
+    /// xterm's `#0`: back to the configured font.
+    Reset,
+}

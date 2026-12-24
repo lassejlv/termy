@@ -1,0 +1,41 @@
+/// iTerm2's OSC 1337 commands, except inline images (`File=`, in graphics.blood): marks,
+/// scrollback clearing, the directory and host, user variables, cell size reports, cursor
+/// shape, attention requests, badges, clipboard copies, rich notifications and colors.
+/// Commands that move or raise the window become `Event.WindowOp`; those that would let a
+/// program reach files, the network or iTerm2's own UI are not supported (docs/PROTOCOLS.md).
+namespace engine.terminal
+
+/// Most user variables kept; setting another drops the oldest.
+const MAX_USER_VARS: u64 = 64
+const MAX_VAR_NAME: u64 = 128
+const MAX_VAR_VALUE: u64 = 4096
+const MAX_BADGE: u64 = 1024
+const MAX_HOST: u64 = 512
+const ITERM_MAX_PATH: u64 = 4096
+const ITERM_MAX_NOTIFICATION: u64 = 4096
+
+/// What OSC 1337 RequestAttention asks for: on macOS, bouncing the Dock icon.
+@derive(Copy, Eq, Show)
+pub enum Attention {
+    /// `once` (and `fireworks`): one bounce, an informational request.
+    Once,
+    /// `yes`: until the user comes back, a critical request.
+    Continuous,
+    /// `no`: cancel an earlier request.
+    Stop,
+}
+
+/// User variables (`SetUserVar`), oldest first.
+@derive(Eq, Show, Default)
+pub struct UserVars { vars: Vec<(str, str)> = [] }
+
+impl engine.snapshot.Wire for UserVars {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.vars, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        UserVars {
+            vars: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}

@@ -1,0 +1,84 @@
+/// Semantic prompts beyond the row marks: OSC 133 as Per Bothner's proposal describes it, with
+/// kitty's and Ghostty's extensions. Fresh lines, secondary prompts, clearing the prompt the
+/// shell redraws after a resize, click-to-move in the command line, and the command line sent
+/// with OSC 133;C.
+namespace engine.terminal
+
+/// Longest command line kept from OSC 133;C, in bytes.
+const MAX_COMMAND_LINE: u64 = 4096
+/// Most arrow keys one click sends.
+const MAX_CLICK_MOVES: u64 = 4096
+
+/// How the shell takes clicks in its command line (OSC 133;A `click_events`, `cl`).
+@derive(Copy, Eq, Show, Default, std.arena.Ordinal)
+pub enum Click {
+    @std.Default(default) Off,
+    /// kitty's `click_events=1`: an SGR left-button press at the screen position.
+    Events,
+    /// `click_events=2`: the same with y counted from the top line of the current prompt.
+    RelativeEvents,
+    /// `cl=line`: left and right arrows within one line.
+    Line,
+    /// `cl=m`, `v` and `w`: left and right arrows across the command's lines.
+    Lines,
+}
+
+impl engine.snapshot.Wire for Click {
+    fn write(x: Self, mut w: engine.snapshot.Writer) { w.tag(std.arena.Ordinal.index(x).to_u8()) }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        let tag = r.tag()?
+        if tag >= 5 { fail .Invalid }
+        std.arena.Ordinal.of(tag.to_u64())
+    }
+}
+
+/// What of its prompt the shell redraws after a resize (kitty's `redraw`, Ghostty's `last`).
+@derive(Copy, Eq, Show, Default, std.arena.Ordinal)
+pub enum Redraw {
+    @std.Default(default) All,
+    Last,
+    Never,
+}
+
+impl engine.snapshot.Wire for Redraw {
+    fn write(x: Self, mut w: engine.snapshot.Writer) { w.tag(std.arena.Ordinal.index(x).to_u8()) }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        let tag = r.tag()?
+        if tag >= 3 { fail .Invalid }
+        std.arena.Ordinal.of(tag.to_u64())
+    }
+}
+
+@derive(Eq, Show, Default)
+pub struct Prompt {
+    /// After A, N, P, B or I and before C or D: the cursor is in the prompt or command line.
+    active: bool = false,
+    /// OSC 133;I: the command line ends with the line that starts at this absolute line.
+    eol: Option<u64> = .None,
+    redraw: Redraw = .All,
+    click: Click = .Off,
+    /// kitty's `special_key=1`: `CSI 1 u` and `CSI 1;1 u` move instead of the arrow keys.
+    special_keys: bool = false,
+    command_line: Option<str> = .None,
+}
+
+impl engine.snapshot.Wire for Prompt {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.active, mut w)
+        engine.snapshot.Wire.write(x.eol, mut w)
+        engine.snapshot.Wire.write(x.redraw, mut w)
+        engine.snapshot.Wire.write(x.click, mut w)
+        engine.snapshot.Wire.write(x.special_keys, mut w)
+        engine.snapshot.Wire.write(x.command_line, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Prompt {
+            active: engine.snapshot.Wire.read(mut r)?,
+            eol: engine.snapshot.Wire.read(mut r)?,
+            redraw: engine.snapshot.Wire.read(mut r)?,
+            click: engine.snapshot.Wire.read(mut r)?,
+            special_keys: engine.snapshot.Wire.read(mut r)?,
+            command_line: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}

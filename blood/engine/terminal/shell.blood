@@ -1,0 +1,23 @@
+/// Shell integration: OSC 133 marks on rows, moving between prompts and
+/// finding the last command's output, and OSC 9 / OSC 777 notifications.
+namespace engine.terminal
+
+/// Longest notification title or body kept, in bytes.
+const SHELL_MAX_NOTIFICATION: u64 = 4096
+
+/// A command found through its OSC 133 marks, in absolute line numbers
+/// (see `Terminal.lines`).
+@derive(Copy, Eq, Show)
+pub struct Command {
+    /// The line its prompt starts on (OSC 133;A), if marked.
+    prompt: Option<u64>,
+    /// Its output, `output_start..output_end`: from the line OSC 133;C marked to the line
+    /// OSC 133;D marked (included when the output ended mid-line); through the cursor
+    /// line while it runs.
+    output_start: u64,
+    output_end: u64,
+    /// It finished (OSC 133;D).
+    finished: bool,
+    /// The exit status it finished with, if the shell sent one.
+    exit: Option<u8>,
+}

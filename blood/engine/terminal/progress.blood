@@ -1,0 +1,51 @@
+/// ConEmu's OSC 9 sub-commands (<https://ghostty.org/docs/vt/osc/conemu>): progress
+/// (9;4) and the working directory (9;9). The rest are ignored, never shown as
+/// notifications.
+namespace engine.terminal
+
+/// What OSC 9;4 last said about the program's progress.
+@derive(Copy, Eq, Hash, Show, Default, std.arena.Ordinal)
+pub enum ProgressState {
+    /// No progress to show.
+    @std.Default(default) None,
+    /// Running at `value` percent.
+    Normal,
+    /// Failed, at `value` percent.
+    Error,
+    /// Running, with no percentage.
+    Indeterminate,
+    /// Paused (or warning), at `value` percent.
+    Paused,
+}
+
+impl engine.snapshot.Wire for ProgressState {
+    fn write(x: Self, mut w: engine.snapshot.Writer) { w.tag(std.arena.Ordinal.index(x).to_u8()) }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        let tag = r.tag()?
+        if tag >= 5 { fail .Invalid }
+        std.arena.Ordinal.of(tag.to_u64())
+    }
+}
+
+/// OSC 9;4 progress. The protocol has no lifetime: a program killed mid-way leaves its
+/// progress behind, so embedders should let it lapse (Ghostty: about 15 s without an
+/// update).
+@derive(Copy, Eq, Hash, Show, Default)
+pub struct Progress {
+    state: ProgressState = .None,
+    /// 0-100.
+    value: u8 = 0,
+}
+
+impl engine.snapshot.Wire for Progress {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.state, mut w)
+        engine.snapshot.Wire.write(x.value, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Progress {
+            state: engine.snapshot.Wire.read(mut r)?,
+            value: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}

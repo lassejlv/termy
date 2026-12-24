@@ -1,0 +1,84 @@
+/// UAPI.15 OSC 3008 hierarchical context signalling, as systemd's run0, systemd-nspawn and
+/// systemd-vmspawn send it: `OSC 3008 ; start=id ; field=value ... ST` opens a context (or
+/// updates it, ending its subcontexts), `OSC 3008 ; end=id ... ST` closes it and its
+/// subcontexts. The innermost context is the active one: an embedder may tint the output
+/// under `elevate`, show a breadcrumb of hosts and containers, and so on.
+namespace engine.terminal
+
+/// Contexts kept; later ones are dropped, as the spec asks.
+const MAX_CONTEXTS: u64 = 32
+const CONTEXT_MAX_ID: u64 = 64
+const CONTEXT_MAX_FIELD: u64 = 1024
+
+/// What opened a context.
+@derive(Copy, Eq, Show, Default, std.arena.Ordinal)
+pub enum ContextKind {
+    /// No `type=` given, or one this spec version doesn't define.
+    @std.Default(default) Unknown,
+    Boot,
+    Container,
+    Vm,
+    /// Higher privileges (run0 to root).
+    Elevate,
+    /// Other privileges (run0 to another user).
+    Chpriv,
+    /// The same privileges (run0 to oneself).
+    Subcontext,
+    Remote,
+    Shell,
+    Command,
+    App,
+    Service,
+    Session,
+}
+
+impl engine.snapshot.Wire for ContextKind {
+    fn write(x: Self, mut w: engine.snapshot.Writer) { w.tag(std.arena.Ordinal.index(x).to_u8()) }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        let tag = r.tag()?
+        if tag >= 13 { fail .Invalid }
+        std.arena.Ordinal.of(tag.to_u64())
+    }
+}
+
+/// One OSC 3008 context; empty strings for fields its start sequence didn't give.
+@derive(Eq, Show, Default)
+pub struct Context {
+    id: str = "",
+    kind: ContextKind = .Unknown,
+    user: str = "",
+    hostname: str = "",
+    cwd: str = "",
+    cmdline: str = "",
+    target_user: str = "",
+    target_host: str = "",
+    /// The VM's or container's name.
+    name: str = "",
+}
+
+impl engine.snapshot.Wire for Context {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.id, mut w)
+        engine.snapshot.Wire.write(x.kind, mut w)
+        engine.snapshot.Wire.write(x.user, mut w)
+        engine.snapshot.Wire.write(x.hostname, mut w)
+        engine.snapshot.Wire.write(x.cwd, mut w)
+        engine.snapshot.Wire.write(x.cmdline, mut w)
+        engine.snapshot.Wire.write(x.target_user, mut w)
+        engine.snapshot.Wire.write(x.target_host, mut w)
+        engine.snapshot.Wire.write(x.name, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Context {
+            id: engine.snapshot.Wire.read(mut r)?,
+            kind: engine.snapshot.Wire.read(mut r)?,
+            user: engine.snapshot.Wire.read(mut r)?,
+            hostname: engine.snapshot.Wire.read(mut r)?,
+            cwd: engine.snapshot.Wire.read(mut r)?,
+            cmdline: engine.snapshot.Wire.read(mut r)?,
+            target_user: engine.snapshot.Wire.read(mut r)?,
+            target_host: engine.snapshot.Wire.read(mut r)?,
+            name: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}

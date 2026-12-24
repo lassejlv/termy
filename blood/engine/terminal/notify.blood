@@ -1,0 +1,139 @@
+/// kitty's desktop notification protocol, OSC 99
+/// (<https://sw.kovidgoyal.net/kitty/desktop-notifications/>): chunked title and body,
+/// identifiers, urgency, occasions, actions, buttons, icons by name, sounds, expiry, close
+/// requests and queries. Showing them is the embedder's; it answers activations, closes and
+/// `alive` queries through the `Terminal` methods here.
+namespace engine.terminal
+
+/// Most notifications assembled from chunks at once; the oldest is dropped past it.
+const MAX_PENDING: u64 = 8
+/// Longest title or body kept, in bytes.
+const NOTIFY_MAX_TEXT: u64 = 8192
+/// Most notification types, icon names or buttons kept.
+const MAX_LIST: u64 = 16
+/// Longest identifier, app name, type, icon name, sound or button, in bytes.
+const MAX_WORD: u64 = 256
+
+/// How urgent a notification is.
+@derive(Copy, Eq, Hash, Show, Default, std.arena.Ordinal)
+pub enum Urgency {
+    Low,
+    @std.Default(default) Normal,
+    Critical,
+}
+
+impl engine.snapshot.Wire for Urgency {
+    fn write(x: Self, mut w: engine.snapshot.Writer) { w.tag(std.arena.Ordinal.index(x).to_u8()) }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        let tag = r.tag()?
+        if tag >= 3 { fail .Invalid }
+        std.arena.Ordinal.of(tag.to_u64())
+    }
+}
+
+/// When a notification should be shown.
+@derive(Copy, Eq, Hash, Show, Default, std.arena.Ordinal)
+pub enum Occasion {
+    @std.Default(default) Always,
+    /// Only while the window doesn't have keyboard focus.
+    Unfocused,
+    /// Only while the window is not visible to the user.
+    Invisible,
+}
+
+impl engine.snapshot.Wire for Occasion {
+    fn write(x: Self, mut w: engine.snapshot.Writer) { w.tag(std.arena.Ordinal.index(x).to_u8()) }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        let tag = r.tag()?
+        if tag >= 3 { fail .Invalid }
+        std.arena.Ordinal.of(tag.to_u64())
+    }
+}
+
+/// A notification a program asked for with OSC 99. All text is plain text from the
+/// program: show it as such, and say which terminal it came from.
+@derive(Eq, Show, Default)
+pub struct DesktopNotification {
+    /// The program's identifier (`[A-Za-z0-9_+.-]`): a later notification with the same id
+    /// replaces this one. `.None` for an unidentified notification.
+    id: Option<str> = .None,
+    title: str = "",
+    body: str = "",
+    /// The application name, for filtering and finding an icon.
+    app_name: Option<str> = .None,
+    /// Notification types (freedesktop categories), for filtering.
+    types: Vec<str> = [],
+    /// Icon names to try in order (application ids or symbols like `error`, `info`).
+    icon_names: Vec<str> = [],
+    /// An icon data cache key (`g`); termy does not receive icon data itself.
+    icon_id: Option<str> = .None,
+    /// Button labels; a click on button `n` (1-based) is reported if `report` is set.
+    buttons: Vec<str> = [],
+    urgency: Urgency = .Normal,
+    occasion: Occasion = .Always,
+    /// Milliseconds until it closes itself: `.None` the system's policy, `.Some(0)` never.
+    expires_ms: Option<u32> = .None,
+    /// Sound name: `system`, `silent`, `error`, `warn`, `info`, `question`, or another
+    /// platform name; `.None` is `system`.
+    sound: Option<str> = .None,
+    /// Focus the terminal when the notification is activated (on unless `a=-focus`).
+    focus: bool = false,
+    /// Report activation with [`Terminal.notification_activated`].
+    report: bool = false,
+    /// Report closing with [`Terminal.notification_closed`].
+    report_close: bool = false,
+}
+
+impl engine.snapshot.Wire for DesktopNotification {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.id, mut w)
+        engine.snapshot.Wire.write(x.title, mut w)
+        engine.snapshot.Wire.write(x.body, mut w)
+        engine.snapshot.Wire.write(x.app_name, mut w)
+        engine.snapshot.Wire.write(x.types, mut w)
+        engine.snapshot.Wire.write(x.icon_names, mut w)
+        engine.snapshot.Wire.write(x.icon_id, mut w)
+        engine.snapshot.Wire.write(x.buttons, mut w)
+        engine.snapshot.Wire.write(x.urgency, mut w)
+        engine.snapshot.Wire.write(x.occasion, mut w)
+        engine.snapshot.Wire.write(x.expires_ms, mut w)
+        engine.snapshot.Wire.write(x.sound, mut w)
+        engine.snapshot.Wire.write(x.focus, mut w)
+        engine.snapshot.Wire.write(x.report, mut w)
+        engine.snapshot.Wire.write(x.report_close, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        DesktopNotification {
+            id: engine.snapshot.Wire.read(mut r)?,
+            title: engine.snapshot.Wire.read(mut r)?,
+            body: engine.snapshot.Wire.read(mut r)?,
+            app_name: engine.snapshot.Wire.read(mut r)?,
+            types: engine.snapshot.Wire.read(mut r)?,
+            icon_names: engine.snapshot.Wire.read(mut r)?,
+            icon_id: engine.snapshot.Wire.read(mut r)?,
+            buttons: engine.snapshot.Wire.read(mut r)?,
+            urgency: engine.snapshot.Wire.read(mut r)?,
+            occasion: engine.snapshot.Wire.read(mut r)?,
+            expires_ms: engine.snapshot.Wire.read(mut r)?,
+            sound: engine.snapshot.Wire.read(mut r)?,
+            focus: engine.snapshot.Wire.read(mut r)?,
+            report: engine.snapshot.Wire.read(mut r)?,
+            report_close: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+/// Notifications being assembled, by id (`""` for unidentified ones). `notify::Pending` in Rust.
+@derive(Default)
+pub struct PendingNotifications { list: std.VecDeque<(str, DesktopNotification)> = std.VecDeque.new() }
+
+impl engine.snapshot.Wire for PendingNotifications {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.list, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        PendingNotifications {
+            list: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}

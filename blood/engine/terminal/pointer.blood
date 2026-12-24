@@ -1,0 +1,119 @@
+/// OSC 22 pointer shapes, as kitty specifies them
+/// (<https://sw.kovidgoyal.net/kitty/pointer-shapes/>): CSS cursor names (and the common X11
+/// names as aliases), a stack per screen, and queries.
+namespace engine.terminal
+
+/// Deepest pointer shape stack per screen (the specification's minimum).
+const MAX_SHAPE_STACK: u64 = 16
+
+/// A mouse pointer shape: the CSS `cursor` keywords.
+@derive(Copy, Eq, Hash, Show, std.arena.Ordinal)
+pub enum PointerShape {
+    Alias,
+    Cell,
+    Copy,
+    Crosshair,
+    Default,
+    EResize,
+    EwResize,
+    Grab,
+    Grabbing,
+    Help,
+    Move,
+    NResize,
+    NeResize,
+    NeswResize,
+    NoDrop,
+    NotAllowed,
+    NsResize,
+    NwResize,
+    NwseResize,
+    Pointer,
+    Progress,
+    SResize,
+    SeResize,
+    SwResize,
+    Text,
+    VerticalText,
+    WResize,
+    Wait,
+    ZoomIn,
+    ZoomOut,
+}
+
+const POINTER_SHAPES: u64 = 30
+
+impl engine.snapshot.Wire for PointerShape {
+    fn write(x: Self, mut w: engine.snapshot.Writer) { w.tag(std.arena.Ordinal.index(x).to_u8()) }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        let tag = r.tag()?
+        if tag >= POINTER_SHAPES { fail .Invalid }
+        std.arena.Ordinal.of(tag.to_u64())
+    }
+}
+
+/// The CSS name.
+pub fn PointerShape.name(shape: PointerShape) -> str {
+    match shape {
+        .Alias => "alias",
+        .Cell => "cell",
+        .Copy => "copy",
+        .Crosshair => "crosshair",
+        .Default => "default",
+        .EResize => "e-resize",
+        .EwResize => "ew-resize",
+        .Grab => "grab",
+        .Grabbing => "grabbing",
+        .Help => "help",
+        .Move => "move",
+        .NResize => "n-resize",
+        .NeResize => "ne-resize",
+        .NeswResize => "nesw-resize",
+        .NoDrop => "no-drop",
+        .NotAllowed => "not-allowed",
+        .NsResize => "ns-resize",
+        .NwResize => "nw-resize",
+        .NwseResize => "nwse-resize",
+        .Pointer => "pointer",
+        .Progress => "progress",
+        .SResize => "s-resize",
+        .SeResize => "se-resize",
+        .SwResize => "sw-resize",
+        .Text => "text",
+        .VerticalText => "vertical-text",
+        .WResize => "w-resize",
+        .Wait => "wait",
+        .ZoomIn => "zoom-in",
+        .ZoomOut => "zoom-out",
+    }
+}
+
+/// The shape a CSS name or an X11 `cursorfont.h` name stands for.
+pub fn PointerShape.from_name(name: str) -> Option<PointerShape> {
+    for i in 0..POINTER_SHAPES {
+        let shape: PointerShape = std.arena.Ordinal.of(i)
+        if shape.name() == name { return .Some(shape) }
+    }
+    match name {
+        "left_ptr" | "arrow" | "top_left_arrow" => .Some(.Default),
+        "xterm" | "ibeam" => .Some(.Text),
+        "hand" | "hand1" | "hand2" | "pointing_hand" => .Some(.Pointer),
+        "watch" => .Some(.Wait),
+        "left_ptr_watch" => .Some(.Progress),
+        "question_arrow" => .Some(.Help),
+        "fleur" => .Some(.Move),
+        "cross" | "tcross" => .Some(.Crosshair),
+        "sb_h_double_arrow" => .Some(.EwResize),
+        "sb_v_double_arrow" => .Some(.NsResize),
+        "right_side" => .Some(.EResize),
+        "left_side" => .Some(.WResize),
+        "top_side" => .Some(.NResize),
+        "bottom_side" => .Some(.SResize),
+        "top_left_corner" => .Some(.NwResize),
+        "top_right_corner" => .Some(.NeResize),
+        "bottom_left_corner" => .Some(.SwResize),
+        "bottom_right_corner" => .Some(.SeResize),
+        "X_cursor" | "pirate" => .Some(.NotAllowed),
+        _ => .None,
+    }
+}

@@ -1,0 +1,50 @@
+/// OSC 52 clipboard access, under the embedder's policy: writes allowed or dropped; reads
+/// allowed (the embedder answers `Event.ClipboardLoad` at once), refused, or held for the
+/// user to decide (`Event.ClipboardReadRequest`, answered with
+/// [`Terminal.answer_clipboard_read`]).
+namespace engine.terminal
+
+/// What a program may do with the clipboard through OSC 52. Raw `Terminal`s pass reads and
+/// writes to the embedder, which decides.
+@derive(Copy, Eq, Show)
+pub struct ClipboardPolicy {
+    read: ClipboardRead = .Allow,
+    /// Writes reach the embedder as `Event.ClipboardStore`; otherwise they are dropped.
+    write: bool = true,
+}
+
+impl engine.snapshot.Wire for ClipboardPolicy {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.read, mut w)
+        engine.snapshot.Wire.write(x.write, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        ClipboardPolicy {
+            read: engine.snapshot.Wire.read(mut r)?,
+            write: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+impl std.Default for ClipboardPolicy { fn default() -> Self { ClipboardPolicy {} } }
+
+/// What happens when a program asks to read the clipboard.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum ClipboardRead {
+    /// `Event.ClipboardLoad`: the embedder answers with the clipboard.
+    Allow,
+    /// `Event.ClipboardReadRequest`: the embedder asks the user, then calls
+    /// [`Terminal.answer_clipboard_read`].
+    Ask,
+    /// Ignored.
+    Deny,
+}
+
+impl engine.snapshot.Wire for ClipboardRead {
+    fn write(x: Self, mut w: engine.snapshot.Writer) { w.tag(std.arena.Ordinal.index(x).to_u8()) }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        let tag = r.tag()?
+        if tag >= 3 { fail .Invalid }
+        std.arena.Ordinal.of(tag.to_u64())
+    }
+}

@@ -1,0 +1,175 @@
+/// Operating system commands: dispatch, title, working directory, hyperlinks, clipboard.
+namespace engine.terminal
+
+/// Longest window title kept, in bytes.
+const MAX_TITLE: u64 = 4096
+/// Longest hyperlink URI accepted, in bytes.
+const MAX_URI: u64 = 8192
+/// Longest hyperlink `id=` accepted, in bytes.
+const MAX_LINK_ID: u64 = 256
+
+/// An OSC 8 hyperlink.
+@derive(Eq, Hash, Show, Default)
+pub struct Hyperlink { id: str = "", uri: str = "" }
+
+impl engine.snapshot.Wire for Hyperlink {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.id, mut w)
+        engine.snapshot.Wire.write(x.uri, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Hyperlink {
+            id: engine.snapshot.Wire.read(mut r)?,
+            uri: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+pub fn Hyperlink.uri(link: Hyperlink) -> view str { link.uri }
+
+/// The `id=` parameter, which ties together cells of one link split by other output.
+pub fn Hyperlink.id(link: Hyperlink) -> Option<view str> { if link.id.is_empty() { .None } else { .Some(link.id) } }
+
+/// Appends the OSC 52 answer to a clipboard read (`Event.ClipboardLoad`) to `out`.
+pub fn encode_clipboard_reply(selection: u8, data: [u8], mut out: Vec<u8>) {
+    out.push_bytes(b"\x1b]52;")
+    out.push(selection)
+    out.push(';')
+    engine.base64.encode(data, mut out)
+    out.push_bytes(b"\x1b\\")
+}
+
+/// At most `max` bytes of `bytes` as text, cut at a character boundary.
+pub fn text_prefix(bytes: [u8], max: u64) -> str {
+    let end = std.num.min(bytes.len(), max)
+    while end < bytes.len() && end > 0 && bytes[end] & 0xc0 == 0x80 { end -= 1 }
+    std.text.from_utf8_lossy(bytes[..end])
+}
+
+/// Whether `text` holds a control character (`char::is_control`: C0, DEL and C1) other than
+/// the ASCII one in `except`.
+pub fn has_control(text: [u8], except: u8) -> bool {
+    for i in 0..text.len() {
+        let b = text[i]
+        if (b < 0x20 || b == 0x7f) && b != except { return true }
+        if b == 0xc2 && i + 1 < text.len() && text[i + 1] < 0xa0 { return true }
+    }
+    false
+}
+
+/// `bytes` as text when it is UTF-8 without control characters and at most `max` bytes.
+pub fn plain_text(bytes: [u8], max: u64) -> Option<str> {
+    if bytes.len() > max || has_control(bytes, NO_BYTE) { return .None }
+    utf8(bytes)
+}
+
+/// For [`has_control`]: no exception (not a control character itself).
+pub const NO_BYTE: u8 = 0xff
+
+/// `std::str::from_utf8(bytes).ok()`.
+pub fn utf8(bytes: [u8]) -> Option<str> { (try std.text.from_utf8_slice(bytes)).ok() }
+
+/// What `base64` holds, when that is UTF-8.
+pub fn utf8_from_base64(encoded: [u8]) -> Option<str> {
+    let .Some(data) = engine.base64.decode(encoded) else { return .None }
+    utf8(data)
+}
+
+/// `text` without its control characters.
+pub fn without_controls(text: str) -> str {
+    if !has_control(text, NO_BYTE) { return text.clone() }
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 0xc2 && text.byte(i + 1) < 0xa0 {
+            i += 2
+        } else {
+            if b >= 0x20 && b != 0x7f { out.push(b) }
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn split_once(data: [u8], sep: u8) -> ([u8], [u8]) {
+    match std.bytes.find_byte_opt(data, sep) {
+        .Some(i) => (data[..i], data[i + 1..]),
+        .None => (data, data[data.len()..]),
+    }
+}
+
+/// The value of the first `key=value` in `list`, whose pairs `sep` separates.
+pub fn field_value(list: [u8], sep: u8, key: [u8]) -> Option<[u8]> {
+    let from: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(list, from, list.len(), sep)
+        let eq = from + key.len()
+        if eq < end && list[from..eq] == key && list[eq] == '=' { return .Some(list[eq + 1..end]) }
+        if end == list.len() { return .None }
+        from = end + 1
+    }
+}
+
+/// `data.split(|&b| b == sep)`: at least one piece, empty ones included.
+pub struct Fields { data: [u8], sep: u8, at: u64 = 0, done: bool = false }
+
+pub fn Fields.new(data: [u8], sep: u8) -> Fields { Fields { data, sep } }
+
+pub fn Fields.next(mut f: Fields) -> Option<[u8]> {
+    if f.done { return .None }
+    let from = f.at
+    let end = std.bytes.find_byte(f.data, from, f.data.len(), f.sep)
+    if end == f.data.len() { f.done = true } else { f.at = end + 1 }
+    .Some(f.data[from..end])
+}
+
+pub fn all_digits(s: [u8]) -> bool {
+    for b in s { if !std.text.is_ascii_digit(b) { return false } }
+    true
+}
+
+/// A decimal number of up to five digits (OSC 30101 is the longest command).
+pub fn number(digits: [u8]) -> Option<u16> {
+    if digits.is_empty() || digits.len() > 5 || !all_digits(digits) { return .None }
+    let n: u32 = 0
+    for d in digits { n = n * 10 + (d - '0').to_u32() }
+    if n > 0xffff { .None } else { .Some(n.to_u16()) }
+}
+
+/// The byte two hex digits at `at` stand for. Like `u8::from_str_radix`, takes `+` and one digit.
+priv fn hex_byte(s: [u8], at: u64) -> Option<u8> {
+    if at + 2 > s.len() { return .None }
+    let .Some(low) = hex_digit(s[at + 1]) else { return .None }
+    if s[at] == '+' { return .Some(low) }
+    let .Some(high) = hex_digit(s[at]) else { return .None }
+    .Some(high << 4 | low)
+}
+
+pub fn percent_decode(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '%' && hex_byte(s, i + 1) is .Some(v) {
+            out.push(v)
+            i += 3
+        } else {
+            out.push(s[i])
+            i += 1
+        }
+    }
+    out
+}
+
+test "splitting, numbers and percent escapes" {
+    let parts = Fields.new(b"a;;b", ';')
+    assert parts.next() is .Some(x) && x == b"a"
+    assert parts.next() is .Some(x) && x.is_empty()
+    assert parts.next() is .Some(x) && x == b"b"
+    assert parts.next() is .None
+    assert number(b"65535") == .Some(65535) && number(b"65536") is .None && number(b"") is .None && number(b"+1") is .None
+    assert percent_decode(b"a%20b%zz%4") == b"a b%zz%4"
+    assert plain_text(b"caf\xc3\xa9", 5) == .Some("caf\u{e9}") && plain_text(b"\xc2\x85", 9) is .None && plain_text(b"\xc3", 9) is .None
+    assert text_prefix(b"ab\xc3\xa9", 3) == "ab"
+    assert field_value(b"i=1:p=body", ':', b"p") is .Some(x) && x == b"body"
+}
