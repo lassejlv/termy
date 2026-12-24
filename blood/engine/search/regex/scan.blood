@@ -304,21 +304,9 @@ pub fn Haystack.line_around(hay: Haystack, index: u64) -> (u64, u64) {
     (first, last)
 }
 
-/// Whether every row of the line is packed without the character all matches start with: where
-/// [`Cursor.skip`] would find nothing, told without decoding.
-priv fn Haystack.lacks_prefix(hay: Haystack, program: engine.search.regex.Program, line: (u64, u64)) -> bool {
-    if program.prefixes.len() != 1 { return false }
-    let a = program.prefixes[0][0]
-    if a == ' ' { return false }
-    let b = if program.prefix_fold { std.text.ascii_upper(a) } else { a }
-    for index in line.0..=line.1 { if !hay.grid.line_lacks(index, a, b) { return false } }
-    true
-}
-
 /// The matches on the logical line `line.0..=line.1`, in order, as long as `keep` says to
 /// go on; false when the search ran out of work.
 pub fn Haystack.regex_line(hay: Haystack, mut vm: engine.search.regex.Vm, line: (u64, u64), keep: (Match) -> bool) -> bool {
-    if hay.lacks_prefix(vm.program, line) { return !vm.spent() }
     let cursor = engine.search.regex.Cursor.new(hay, line.0, line.1)
     loop {
         let .Some(found) = vm.run(hay, mut cursor) else { return !vm.spent() }

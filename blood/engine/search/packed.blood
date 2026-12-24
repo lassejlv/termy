@@ -1,0 +1,177 @@
+/// Text search over packed scrollback ([`engine.grid.Cold`]). A block keeps the text of its rows
+/// back to back with a byte for every ASCII cell, so printable ASCII text is looked for in the bytes
+/// of up to 128 rows at once, 32 at a time, and a row is looked up only for what was found. Rows the
+/// bytes cannot answer for are read cell by cell ([`Haystack.row_matches`]), and so are the ends of
+/// rows whose line continues where the bytes do not.
+namespace engine.search
+
+/// A printable ASCII needle and the two of its bytes that are looked for first: rare ones, so that
+/// few places have to be compared whole. Each may be written in two ways (a letter in either case,
+/// a space also as an empty cell).
+struct Probe { at: u64, a: u8, b: u8 }
+
+priv fn Probe.new(needle: [u8], at: u64, fold: bool) -> Probe {
+    let a = needle[at]
+    Probe { at, a, b: if a == ' ' { 0 } else if fold && a >= 'a' && a <= 'z' { a - 32 } else { a } }
+}
+
+/// Text characters from common to rare; the others are rarer than all of these.
+const COMMON: str = " etaoinsrhldcumfpgwybv0k1x2-./_3=j5q4z"
+
+priv fn rarity(byte: u8) -> u64 {
+    let lower = std.text.ascii_lower(byte)
+    let rank: u64 = 0
+    while rank < COMMON.len() && COMMON.byte(rank) != lower { rank += 1 }
+    // Capitals are rarer than small letters.
+    if lower != byte { rank + 20 } else { rank }
+}
+
+/// Places of the rarest byte of `needle` and the next rarest, the same one when it has just one.
+priv fn rarest(needle: [u8]) -> (u64, u64) {
+    let first: u64 = 0
+    for i in 1..needle.len() { if rarity(needle[i]) > rarity(needle[first]) { first = i } }
+    let second = if needle.len() == 1 { 0 } else if first == 0 { 1 } else { 0 }
+    for i in 0..needle.len() { if i != first && rarity(needle[i]) > rarity(needle[second]) { second = i } }
+    (first, second)
+}
+
+/// The first place in `from..=to` where both probes hit, or `to + 1`; `to` leaves room for the
+/// needle in `text`.
+@inline
+priv fn probe(text: [u8], from: u64, to: u64, one: Probe, two: Probe) -> u64 {
+    let at = from
+    let (a1, b1) = (std.simd.u8x32.splat(one.a), std.simd.u8x32.splat(one.b))
+    let (a2, b2) = (std.simd.u8x32.splat(two.a), std.simd.u8x32.splat(two.b))
+    let reach = std.num.max(one.at, two.at) + 32
+    while at <= to && at + reach <= text.len() {
+        let v1 = std.simd.u8x32.load(text, at + one.at)
+        let v2 = std.simd.u8x32.load(text, at + two.at)
+        let hits = std.simd.boolx32.bitmask(((v1 == a1) | (v1 == b1)) & ((v2 == a2) | (v2 == b2)))
+        if hits != 0 { return std.num.min(at + hits.trailing_zeros().to_u64(), to + 1) }
+        at += 32
+    }
+    while at <= to {
+        let (x, y) = (text[at + one.at], text[at + two.at])
+        if (x == one.a || x == one.b) && (y == two.a || y == two.b) { return at }
+        at += 1
+    }
+    to + 1
+}
+
+/// Whether a packed byte reads as `want`.
+@inline(always)
+priv fn reads(byte: u8, want: u8, fold: bool) -> bool {
+    byte == want || byte == 0 && want == ' ' || fold && want >= 'a' && want <= 'z' && byte | 0x20 == want
+}
+
+/// Rows the bytes cannot answer for: cells that hide ASCII, and double rows, which show half.
+@inline(always)
+priv fn opaque(row: engine.grid.PackedRow) -> bool {
+    row.kind() == engine.grid.PACKED_RAW || row.meta().size.is_double()
+}
+
+/// The text of row `r` goes on in the bytes of the next one.
+priv fn joined(block: engine.grid.Block, r: u64, cols: u16) -> bool {
+    let row = block.rows[r]
+    row.wrapped() && row.len == cols && r + 1 < block.rows.len() && !opaque(row) && !opaque(block.rows[r + 1])
+        && block.text[block.end(r) - 1] != engine.grid.WRAP_BLANK
+}
+
+/// Where the text that starts at byte `at` of row `r` ends, a row and a byte, when it is `needle`.
+/// Between `r` and the row it ends on, a row that wraps has to be [`joined`] to the next.
+@inline
+priv fn found_at(block: engine.grid.Block, r: u64, at: u64, needle: [u8], fold: bool) -> Option<(u64, u64)> {
+    let text = block.text[at..at + needle.len()]
+    for i in 0..needle.len() { if !reads(text[i], needle[i], fold) { return .None } }
+    let last = at + needle.len() - 1
+    let r = r
+    while last >= block.end(r) {
+        if !block.rows[r].wrapped() { return .None }
+        r += 1
+    }
+    .Some((r, last))
+}
+
+/// The column of the ASCII cell at byte `at`, on row `r`.
+@inline
+priv fn column(block: engine.grid.Block, r: u64, at: u64) -> u64 {
+    let row = block.rows[r]
+    if row.kind() == engine.grid.PACKED_ASCII { return at - row.at() }
+    engine.grid.column_of(block.text, row.at(), at)
+}
+
+/// [`Haystack.ascii_matches`] on the packed lines among `start..end`; false when `keep` ended it.
+pub fn Haystack.packed_matches(hay: Haystack, start: u64, end: u64, needle: [u8], fold: bool, keep: (Match) -> bool) -> bool {
+    let cold = hay.grid.cold
+    let end = std.num.min(end, cold.len())
+    if start >= end { return true }
+    let k = needle.len()
+    let places = rarest(needle)
+    let one = Probe.new(needle, places.0, fold)
+    let two = Probe.new(needle, places.1, fold)
+    let (first, last) = (cold.find(start), cold.find(end - 1))
+    for b in first.0..=last.0 {
+        let block = cold.block(b)
+        let to = if b == last.0 { last.1 + 1 } else { block.rows.len() }
+        let r = if b == first.0 { first.1 } else { 0 }
+        // The index of the row at place 0, which may have left the history.
+        let index = b * engine.grid.BLOCK_ROWS
+        while r < to {
+            // Rows `r..stop`, whose bytes tell all. Of those that wrap, only the last may not be
+            // joined to the next row.
+            let stop = if block.mixed { r } else { to }
+            let open = false
+            while stop < to && !open && !opaque(block.rows[stop]) {
+                open = block.rows[stop].wrapped() && !(stop + 1 < to && joined(block, stop, hay.grid.cols()))
+                stop += 1
+            }
+            if stop > r {
+                let (from, until) = (block.rows[r].at(), block.end(stop - 1))
+                let at = from
+                while at + k <= until {
+                    at = probe(block.text, at, until - k, one, two)
+                    if at + k > until { break }
+                    while r + 1 < stop && block.rows[r + 1].at() <= at { r += 1 }
+                    if found_at(block, r, at, needle, fold) is .Some(end) {
+                        let m = Match {
+                            start: hay.point(index + r - cold.skip, column(block, r, at)),
+                            end: hay.point(index + end.0 - cold.skip, column(block, end.0, end.1)),
+                        }
+                        if !keep(m) { return false }
+                    }
+                    at += 1
+                }
+                if open {
+                    // Matches that go on past the bytes, by the cells.
+                    // The blank before a wrapped wide character takes a byte and reads as nothing.
+                    let blank: u64 = if until > from && block.text[until - 1] == engine.grid.WRAP_BLANK { 1 } else { 0 }
+                    for at in std.num.max(from, (until + 1).saturating_sub(k + blank))..until {
+                        while r + 1 < stop && block.rows[r + 1].at() <= at { r += 1 }
+                        if !reads(block.text[at], needle[0], fold) { continue }
+                        let line = index + r - cold.skip
+                        if hay.found_from(line, column(block, r, at), needle, fold) is .Some(m) { if !keep(m) { return false } }
+                    }
+                    if needle[0] == ' ' {
+                        let line = index + stop - 1 - cold.skip
+                        for x in block.rows[stop - 1].len..hay.grid.cols() {
+                            if hay.found_from(line, x.to_u64(), needle, fold) is .Some(m) { if !keep(m) { return false } }
+                        }
+                    }
+                }
+            }
+            if stop < to && !open {
+                if !hay.row_matches(index + stop - cold.skip, needle, fold, keep) { return false }
+                stop += 1
+            }
+            r = stop
+        }
+    }
+    true
+}
+
+/// The match that starts at column `x` of line `index`, read cell by cell.
+priv fn Haystack.found_from(hay: Haystack, index: u64, x: u64, needle: [u8], fold: bool) -> Option<Match> {
+    let row = hay.row_cells(index)
+    let last = hay.ascii_rest(index, row.view, row.n, x, needle, fold)
+    if last is .Some(end) { .Some(Match { start: hay.point(index, x), end: hay.point(end.0, end.1) }) } else { .None }
+}

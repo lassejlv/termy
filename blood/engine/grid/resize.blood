@@ -35,7 +35,7 @@ priv fn Grid.set_rows(mut g: Grid, rows: u16, mut cursor: (u16, u16)) {
         cursor.1 -= from_top
         for _ in from_top..excess { g.pop_bottom() }
         while g.history_len() > g.max_history {
-            if g.cold.pop_front() is .None {
+            if !g.cold.pop_front() {
                 let slot = take_line(g.lines.pop_front())
                 g.free.push(slot)
             }

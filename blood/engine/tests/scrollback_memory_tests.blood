@@ -1,10 +1,10 @@
-/// Compact scrollback: the memory a full scrollback takes before and after packing. The 100k-line
-/// table is skipped by default:
+/// Compact scrollback: the memory a full scrollback takes while output streams and once it is quiet,
+/// against the 8 bytes a cell of Rust's unpacked one. The 100k-line table is skipped by default:
 /// `TERMY_SLOW_TESTS=1 blood test --release --show-output -k "scrollback memory at 100k lines"`.
 namespace engine.tests.scrollback_memory
 
-/// Memory of a `cols` x 24 terminal whose `lines` of scrollback are full of `stream`, before
-/// and after packing.
+/// Memory of a `cols` x 24 terminal whose `lines` of scrollback are full of `stream`, right after
+/// the output and after packing what it left.
 priv fn measure(lines: u64, cols: u16, stream: [u8]) -> (u64, u64) {
     let start = engine.benches.heap.live()
     let t = engine.terminal.Terminal.new(engine.terminal.TerminalOptions {
@@ -17,25 +17,26 @@ priv fn measure(lines: u64, cols: u16, stream: [u8]) -> (u64, u64) {
         t.feed(stream[at..to])
         at = to
     }
-    let unpacked = engine.benches.heap.live() - start
+    let streamed = engine.benches.heap.live() - start
     while t.compact(1024) {}
     let packed = engine.benches.heap.live() - start
     assert t.history_len() == lines
-    (unpacked, packed)
+    (streamed, packed)
 }
 
 priv fn mib(bytes: u64) -> str { std.text.fmt_f64_fixed(bytes.to_f64() / 1_048_576.0, 2) }
 
-/// Prints one kind of output; returns the ratio.
-priv fn row(lines: u64, cols: u16, name: str, stream: [u8]) -> f64 needs { std.sys.Stdio } {
-    let (unpacked, packed) = measure(lines, cols, stream)
-    let ratio = unpacked.to_f64() / packed.to_f64()
-    std.sys.Stdio.eprintln("$lines lines x $cols cols, $name: ${mib(unpacked)} MiB -> ${mib(packed)} MiB, ${unpacked / lines} -> ${packed / lines} B/line, ${std.text.fmt_f64_fixed(ratio, 1)}x")
-    ratio
+/// Prints one kind of output; returns how many times smaller than cells it is, both times.
+priv fn row(lines: u64, cols: u16, name: str, stream: [u8]) -> (f64, f64) needs { std.sys.Stdio } {
+    let (streamed, packed) = measure(lines, cols, stream)
+    let cells = lines * cols.to_u64() * 8
+    let ratios = (cells.to_f64() / streamed.to_f64(), cells.to_f64() / packed.to_f64())
+    std.sys.Stdio.eprintln("$lines lines x $cols cols, $name: ${mib(cells)} MiB of cells, ${mib(streamed)} MiB -> ${mib(packed)} MiB, ${streamed / lines} -> ${packed / lines} B/line, ${std.text.fmt_f64_fixed(ratios.0, 1)}x -> ${std.text.fmt_f64_fixed(ratios.1, 1)}x")
+    ratios
 }
 
 /// Measures each kind of output; returns the ratios.
-priv fn table(lines: u64, cols: u16) -> [f64; 3] needs { std.sys.Stdio } {
+priv fn table(lines: u64, cols: u16) -> [(f64, f64); 3] needs { std.sys.Stdio } {
     let bytes = lines * 160
     // Code and tables are resident from their first use on: not the scrollback's.
     let _ = measure(1000, cols, engine.benches.streams.unicode(200_000, 3))
@@ -48,9 +49,7 @@ priv fn table(lines: u64, cols: u16) -> [f64; 3] needs { std.sys.Stdio } {
 
 test "packed scrollback takes under half the memory" {
     provide { std.sys.Host } {
-        let ratios = table(10_000, 80)
-        assert ratios[0] >= 2.0
-        assert ratios[1] >= 2.0
+        for ratio in table(10_000, 80) { assert ratio.0 >= 3.0 && ratio.1 >= 3.0 }
     }
 }
 
@@ -58,8 +57,7 @@ test "scrollback memory at 100k lines" {
     provide { std.sys.Host } {
         if (std.sys.Env.var("TERMY_SLOW_TESTS") ?? "") == "1" {
             for cols in [80u16, 200] {
-                let ratios = table(100_000, cols)
-                assert ratios[0] >= 2.0
+                for ratio in table(100_000, cols) { assert ratio.0 >= 5.0 && ratio.1 >= 5.0 }
             }
         }
     }

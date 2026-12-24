@@ -5,14 +5,17 @@
 /// Scrolling the whole screen moves one slot index, a region scroll rotates
 /// the slot indices of the region, and no cell is copied either way.
 ///
-/// Compaction (off the feed path: [`Grid.compact`]) packs the oldest history
-/// into cold rows of a byte or two a character (`cold.blood`), in front of the
-/// slab's lines; reading one decodes it for that read.
+/// History older than the newest lines is packed to a byte a character (`cold.blood`), in front
+/// of the slab's lines: a batch at a time while output scrolls, so the slab stays small and in the
+/// cache, and the rest when output is quiet ([`Grid.compact`]). Reading a packed line decodes it
+/// for that read.
 namespace engine.grid
 
 /// History lines nearest the screen stay in the slab: reading, scrolling and
 /// search over recent output never decode. Tests lower `Grid.hot_history`, to pack often.
 pub const HOT_HISTORY: u64 = 512
+/// Lines above `Grid.hot_history` that scrolling lets gather before it packs them.
+const PACK_BATCH: u64 = BLOCK_ROWS
 
 pub struct Grid {
     cols: u16,
@@ -21,7 +24,7 @@ pub struct Grid {
     /// `HOT_HISTORY`, or fewer lines in tests.
     hot_history: u64,
     /// The oldest history lines, packed.
-    cold: Ring<Cold>,
+    cold: Cold,
     /// Slot of every other line: hot history first, then `rows` screen rows.
     lines: Ring<u32>,
     /// `cols` cells per slot.
@@ -59,7 +62,7 @@ pub fn Grid.empty(cols: u16, rows: u16, max_history: u64) -> Grid {
         rows,
         max_history,
         hot_history: HOT_HISTORY,
-        cold: Ring.with_capacity(0),
+        cold: Cold.new(),
         lines: Ring.with_capacity(rows.to_u64()),
         cells: Vec.with_capacity(cols.to_u64() * rows.to_u64()),
         meta: Vec.with_capacity(rows.to_u64()),
@@ -93,8 +96,7 @@ pub fn Grid.first_line(g: Grid) -> u64 { g.first_line }
 pub fn Grid.line(g: Grid, index: u64) -> RowView {
     let cold = g.cold.len()
     if index >= cold { return g.hot_line(index - cold) }
-    let at = g.cold.at(index)
-    RowView.owned(g.cells.view_of()[0..0], g.cold.slots[at].cells(), g.cols, g.cold.slots[at].meta)
+    RowView.owned(g.cells.view_of()[0..0], g.cold.cells(index), g.cols, g.cold.meta(index))
 }
 
 /// Line `index` of the slab's lines.
@@ -105,38 +107,18 @@ priv fn Grid.hot_line(g: Grid, index: u64) -> RowView {
     RowView.new(g.cells.view_of()[slot * cols..(slot + 1) * cols], g.cols, g.meta[slot])
 }
 
-/// [`RowView.cells`] of line `index` when it is not packed, else none. A `RowView` is a dozen words
-/// to copy and drop, which a scan over all of history notices.
-@inline
-pub fn Grid.hot_cells(g: Grid, index: u64) -> [engine.cell.Cell] {
-    let cold = g.cold.len()
-    if index < cold { return g.cells.view_of()[0..0] }
-    let slot = g.lines.slots[g.lines.at(index - cold)].to_u64()
-    let cols = g.cols.to_u64()
-    let cells = g.cells.view_of()[slot * cols..(slot + 1) * cols]
-    cells[..shown(cells, g.cols, g.meta[slot])]
-}
-
 /// Line `index` of [`Grid.line`], decoding a cold line into `scratch`: for passes over every line.
 pub fn Grid.line_in(g: Grid, index: u64, mut scratch: Vec<engine.cell.Cell>) -> RowView {
     if index >= g.cold.len() { return g.line(index) }
-    let at = g.cold.at(index)
     if scratch.len() < g.cols.to_u64() { scratch = Vec.filled(g.cols.to_u64(), engine.cell.Cell.BLANK) }
-    let n = g.cold.slots[at].decode(mut scratch)
-    RowView.new(scratch.view_of()[..n], g.cols, g.cold.slots[at].meta)
-}
-
-/// Whether line `index` is packed and holds neither `a` nor `b` (ASCII), told without decoding it.
-/// False only means that it has to be read.
-@inline
-pub fn Grid.line_lacks(g: Grid, index: u64, a: u8, b: u8) -> bool {
-    index < g.cold.len() && g.cold.slots[g.cold.at(index)].lacks(a, b)
+    let n = g.cold.decode(index, mut scratch)
+    RowView.new(scratch.view_of()[..n], g.cols, g.cold.meta(index))
 }
 
 /// The length, wrap flag and shell marks of line `index`, without its cells.
 pub fn Grid.meta(g: Grid, index: u64) -> RowMeta {
     let cold = g.cold.len()
-    if index < cold { g.cold.slots[g.cold.at(index)].meta } else { g.meta[g.lines.slots[g.lines.at(index - cold)].to_u64()] }
+    if index < cold { g.cold.meta(index) } else { g.meta[g.lines.slots[g.lines.at(index - cold)].to_u64()] }
 }
 
 /// The slot of screen row `y`, below `rows`.
@@ -203,15 +185,24 @@ priv fn Grid.split_at(mut g: Grid, slot: u32, x: u16) {
     row.split_wide(x.to_u64())
 }
 
+/// A blank row's slot.
+@inline(always)
 pub fn Grid.alloc_slot(mut g: Grid) -> u32 {
-    if g.free.try_pop() is .Some(slot) {
-        g.meta[slot.to_u64()] = RowMeta {}
-        return slot
-    }
+    if g.free.is_empty() { return g.new_slot() }
+    let last = g.free.len() - 1
+    let slot = g.free[last]
+    g.free.truncate(last)
+    g.meta[slot.to_u64()] = RowMeta {}
+    slot
+}
+
+@cold
+priv fn Grid.new_slot(mut g: Grid) -> u32 {
     let cols = g.cols.to_u64()
     if g.cells.cap() - g.cells.len() < cols {
         // Grow geometrically, but never past what the line limit can use.
-        let max = g.rows.to_u64().saturating_add(g.max_history).saturating_mul(cols)
+        let kept = std.num.min(g.max_history, g.hot_history.saturating_add(PACK_BATCH + 1))
+        let max = g.rows.to_u64().saturating_add(kept).saturating_mul(cols)
         let want = std.num.min(std.num.max(g.cells.cap() * 2, 64 * cols), std.num.max(max, g.cells.len() + cols))
         g.cells.reserve(want - g.cells.len())
     }
@@ -289,14 +280,16 @@ priv fn Grid.is_whole(g: Grid, top: u16, bottom: u16) -> bool {
 /// Scrolls screen rows `0..=bottom` up by one, into the history there is room for.
 @inline(always)
 pub fn Grid.scroll_line(mut g: Grid, bottom: u16, blank: engine.cell.Cell) {
-    if g.history_len() >= g.max_history && g.cold.len() == 0 {
-        g.first_line += 1
+    let full = g.history_len() >= g.max_history
+    if full { g.first_line += 1 }
+    if full && !g.cold.pop_front() {
         let slot = g.lines.turn()
         g.reset_slot(slot, blank)
     } else {
-        let slot = if g.history_len() < g.max_history { g.alloc_slot() } else { g.evict_cold() }
-        g.reset_slot(slot, blank)
+        let slot = g.alloc_slot()
+        if !blank.is_default() { g.reset_slot(slot, blank) }
         g.lines.push_back(slot)
+        if g.screen_start() >= g.hot_history.saturating_add(PACK_BATCH) { g.pack(PACK_BATCH) }
     }
     if bottom + 1 != g.rows {
         let last = g.lines.len() - 1
@@ -310,14 +303,6 @@ pub fn Grid.scroll_line(mut g: Grid, bottom: u16, blank: engine.cell.Cell) {
 pub fn take_line(slot: Option<u32>) -> u32 {
     assert slot is .Some(_)
     slot ?? 0
-}
-
-/// Drops the oldest line, a packed one, for a new line's slot.
-@cold
-priv fn Grid.evict_cold(mut g: Grid) -> u32 {
-    let _ = g.cold.pop_front()
-    g.first_line += 1
-    g.alloc_slot()
 }
 
 /// Scrolls screen rows `top..=bottom` down by `n`, filling the top with `blank` rows.
@@ -397,7 +382,11 @@ pub fn Grid.for_each_cell(g: Grid, f: (engine.cell.Cell) -> ()) { g.for_each_cel
 /// Every initialized cell of lines `from..to` (indices, oldest first).
 pub fn Grid.for_each_cell_in(g: Grid, from: u64, to: u64, f: (engine.cell.Cell) -> ()) {
     let cold = g.cold.len()
-    for i in std.num.min(from, cold)..std.num.min(to, cold) { g.cold.slots[g.cold.at(i)].for_each_cell(f) }
+    let cells: Vec<engine.cell.Cell> = []
+    for i in std.num.min(from, cold)..std.num.min(to, cold) {
+        let row = g.line_in(i, mut cells)
+        for c in row.stored[..row.meta.len.to_u64()] { f(c) }
+    }
     let cols = g.cols.to_u64()
     for i in std.num.max(from, cold) - cold..std.num.max(to, cold) - cold {
         let slot = g.lines.slots[g.lines.at(i)].to_u64()
@@ -405,13 +394,27 @@ pub fn Grid.for_each_cell_in(g: Grid, from: u64, to: u64, f: (engine.cell.Cell) 
     }
 }
 
+/// A cell of every run of cells in one style, and every cluster, of lines `from..to`: what
+/// [`Grid.for_each_cell_in`] shows of styles and clusters, in the same order, for less.
+pub fn Grid.for_each_run_in(g: Grid, from: u64, to: u64, f: (engine.cell.Cell) -> ()) {
+    let cold = g.cold.len()
+    for i in std.num.min(from, cold)..std.num.min(to, cold) { g.cold.for_each_run(i, f) }
+    let cols = g.cols.to_u64()
+    for i in std.num.max(from, cold) - cold..std.num.max(to, cold) - cold {
+        let slot = g.lines.slots[g.lines.at(i)].to_u64()
+        let last: Option<engine.cell.Cell> = .None
+        for c in g.cells.view_of()[slot * cols..slot * cols + g.meta[slot].len.to_u64()] {
+            if last is .Some(l) && same_run(l, c) && !c.flags().contains(engine.cell.CellFlags.GRAPHEME) { continue }
+            f(c)
+            last = .Some(c)
+        }
+    }
+}
+
 /// Changes every initialized cell of lines `from..to` in place.
 pub fn Grid.map_cells_in(mut g: Grid, from: u64, to: u64, f: (mut engine.cell.Cell) -> ()) {
     let cold = g.cold.len()
-    for i in std.num.min(from, cold)..std.num.min(to, cold) {
-        let at = g.cold.at(i)
-        g.cold.slots[at].map(f)
-    }
+    g.cold.map(std.num.min(from, cold), std.num.min(to, cold), f)
     let cols = g.cols.to_u64()
     for i in std.num.max(from, cold) - cold..std.num.max(to, cold) - cold {
         let slot = g.lines.slots[g.lines.at(i)].to_u64()
@@ -429,22 +432,23 @@ priv fn Grid.slab_mostly_free(g: Grid) -> bool { g.free.len() > 256 && g.free.le
 /// Packs up to `budget` history lines older than the newest `hot_history`, and returns the
 /// slab's memory once most of it is free. Returns whether work remains.
 pub fn Grid.compact(mut g: Grid, budget: u64) -> bool {
-    let cols = g.cols.to_u64()
-    let n = std.num.min(g.screen_start().saturating_sub(g.hot_history), budget)
-    if g.cold.capacity() - g.cold.len() < n {
-        // Grow by an eighth at a time: the row headers are most of a packed history.
-        let room = g.max_history - g.cold.len()
-        g.cold.reserve_exact(std.num.min(std.num.max(n, g.cold.len() / 8), room))
-    }
-    for _ in 0..n {
-        let slot = take_line(g.lines.pop_front())
-        let meta = g.meta[slot.to_u64()]
-        let start = slot.to_u64() * cols
-        g.cold.push_back(Cold.pack(g.cells.view_of()[start..start + meta.len.to_u64()], meta))
-        g.free.push(slot)
-    }
+    g.pack(std.num.min(g.screen_start().saturating_sub(g.hot_history), budget))
     if g.slab_mostly_free() { g.repack_slab() }
     g.needs_compaction()
+}
+
+/// Packs the oldest `n` lines of the slab.
+pub fn Grid.pack(mut g: Grid, n: u64) {
+    let cols = g.cols.to_u64()
+    for i in 0..n {
+        let slot = g.lines.slots[g.lines.at(i)].to_u64()
+        let meta = g.meta[slot]
+        g.cold.push(g.cells.view_of()[slot * cols..slot * cols + meta.len.to_u64()], meta)
+    }
+    // The first line's slot is the next to be used: new lines then go through the slab in order,
+    // which the processor's prefetching follows.
+    for i in 0..n { g.free.push(g.lines.slots[g.lines.at(n - 1 - i)]) }
+    g.lines.drop_front(n)
 }
 
 /// Moves the slab's lines into a dense slab of just their size.
@@ -470,14 +474,13 @@ priv fn Grid.repack_slab(mut g: Grid) {
 pub fn Grid.warm(mut g: Grid, n: u64) {
     let cols = g.cols.to_u64()
     for _ in 0..std.num.min(n, g.cold.len()) {
-        let .Some(line) = g.cold.pop_back() else { return }
         let slot = g.alloc_slot()
-        let x = slot.to_u64() * cols
-        line.for_each_cell { c =>
-            g.cells[x] = c
-            x += 1
-        }
-        g.meta[slot.to_u64()] = line.meta
+        let from = slot.to_u64() * cols
+        let last = g.cold.len() - 1
+        let cells = g.cells.slice_mut(from, from + cols)
+        let _ = g.cold.decode(last, mut cells)
+        g.meta[slot.to_u64()] = g.cold.meta(last)
+        g.cold.pop_back()
         g.lines.push_front(slot)
     }
 }

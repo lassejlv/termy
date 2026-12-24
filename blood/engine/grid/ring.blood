@@ -65,6 +65,13 @@ pub fn Ring.pop_front<T: std.Default + std.Storable>(mut r: Ring<T>) -> Option<T
     .Some(std.mem.take(mut r.slots[at]))
 }
 
+/// Drops the first `n` items.
+pub fn Ring.drop_front(mut r: Ring<u32>, n: u64) {
+    assert n <= r.count
+    r.count -= n
+    r.head = if r.count == 0 { 0 } else { (r.head + n) % r.slots.len() }
+}
+
 pub fn Ring.pop_back<T: std.Default + std.Storable>(mut r: Ring<T>) -> Option<T> {
     if r.count == 0 { return .None }
     let at = r.at(r.count - 1)
@@ -157,7 +164,11 @@ test "a ring works like a list" {
                 list.insert(0, item)?
                 assert ring.turn_back() == item
             }
-            _ => ring.reserve_exact((rng >> 8) % 9),
+            _ => if rng >> 8 & 1 == 0 { ring.reserve_exact((rng >> 9) % 9) } else {
+                let n = std.num.min((rng >> 9) % 3, list.len())
+                ring.drop_front(n)
+                list.drop_front(n)
+            }
         }
         assert ring.len() == list.len() && ring.capacity() >= ring.len()
         for i in 0..list.len() { assert ring.slots[ring.at(i)] == list[i] }

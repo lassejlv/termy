@@ -347,7 +347,8 @@ test "compacted scrollback reads the same" {
         let lines = ""
         for i in 0..2000u64 { lines.push("line $i\r\n") }
         feed(t, lines)
-        assert C.terminal_compact(t, 100)
+        // Output packs most of them on its way.
+        assert C.terminal_compact(t, 1)
         while C.terminal_compact(t, 100) {}
         assert C.terminal_scroll_display(t, 2000) == ffi.TERMY_OK
         assert screen(t) == "line 0\nline 1\nline 2"

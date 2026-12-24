@@ -172,9 +172,11 @@ priv fn line_text(t: engine.terminal.Terminal, line: u64) -> str {
 test "compaction packs all but the hot window" {
     let t = terminal(20, 4, 1000, engine.terminal.DEFAULT_LINK_BUDGET)
     for i in 0..200u64 { t.feed("line $i\r\n") }
+    // Scrolling packed one block on its way, which Rust leaves to `compact`.
+    assert t.cold_lines() == BLOCK_ROWS
     assert t.needs_compaction()
     assert t.compact(50)
-    assert t.cold_lines() == 50
+    assert t.cold_lines() == BLOCK_ROWS + 50
     assert !t.compact(std.u64.MAX)
     assert !t.needs_compaction()
     assert t.cold_lines() == t.history_len() - HOT_IN_TESTS

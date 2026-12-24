@@ -316,48 +316,47 @@ priv fn Haystack.literal_matches(hay: Haystack, start: u64, end: u64, query: Que
     }
 }
 
-/// Printable ASCII text, matched cell by cell straight from the grid.
+/// Printable ASCII text.
 priv fn Haystack.ascii_matches(hay: Haystack, start: u64, end: u64, needle: [u8], fold: bool, keep: (Match) -> bool) {
+    if !hay.packed_matches(start, end, needle, fold, keep) { return }
+    for index in std.num.max(start, hay.grid.cold_lines())..end { if !hay.row_matches(index, needle, fold, keep) { return } }
+}
+
+/// The matches that start on line `index`, cell by cell; false when `keep` ended it.
+pub fn Haystack.row_matches(hay: Haystack, index: u64, needle: [u8], fold: bool, keep: (Match) -> bool) -> bool {
     let first = Candidate.new(needle[0], fold)
-    let scratch: Vec<engine.cell.Cell> = []
-    for index in start..end {
-        if needle[0] != ' ' {
-            if hay.grid.line_lacks(index, first.a.to_u8(), first.b.to_u8()) { continue }
-            let cells = hay.grid.hot_cells(index)
-            if !cells.is_empty() && !first.promising(cells, needle, fold) { continue }
-        }
-        let row = hay.grid.line_in(index, mut scratch)
-        let n = hay.text_len(index, row)
-        let all = row.cells()
-        let cells = all[..std.num.min(n, all.len())]
-        // Blocks of 16 cells; the last one overlaps the one before it
-        // instead of leaving a tail, and cells already scanned are skipped.
-        let from: u64 = 0
-        while from < cells.len() {
-            let block = std.num.min(from + 16, cells.len())
-            if (if block >= 16 { first.any16(cells, block - 16) } else { first.any(cells) }) {
-                for x in from..block {
-                    if first.matches(cells[x]) && hay.ascii_rest(index, row, n, x, needle, fold) is .Some(last) {
-                        if !keep(Match { start: hay.point(index, x), end: hay.point(last.0, last.1) }) { return }
-                    }
+    let row = hay.grid.line(index)
+    let n = hay.text_len(index, row)
+    let all = row.cells()
+    let cells = all[..std.num.min(n, all.len())]
+    // Blocks of 16 cells; the last one overlaps the one before it
+    // instead of leaving a tail, and cells already scanned are skipped.
+    let from: u64 = 0
+    while from < cells.len() {
+        let block = std.num.min(from + 16, cells.len())
+        if (if block >= 16 { first.any16(cells, block - 16) } else { first.any(cells) }) {
+            for x in from..block {
+                if first.matches(cells[x]) && hay.ascii_rest(index, row, n, x, needle, fold) is .Some(last) {
+                    if !keep(Match { start: hay.point(index, x), end: hay.point(last.0, last.1) }) { return false }
                 }
             }
-            from = block
         }
-        // Columns past the written part are blank: spaces.
-        if needle[0] == ' ' {
-            for x in cells.len()..n {
-                if hay.ascii_rest(index, row, n, x, needle, fold) is .Some(last) {
-                    if !keep(Match { start: hay.point(index, x), end: hay.point(last.0, last.1) }) { return }
-                }
+        from = block
+    }
+    // Columns past the written part are blank: spaces.
+    if needle[0] == ' ' {
+        for x in cells.len()..n {
+            if hay.ascii_rest(index, row, n, x, needle, fold) is .Some(last) {
+                if !keep(Match { start: hay.point(index, x), end: hay.point(last.0, last.1) }) { return false }
             }
         }
     }
+    true
 }
 
 /// Where `needle` ends (row index and column of its last cell) when it
 /// starts at column `x` of a row (its index, view and text length).
-priv fn Haystack.ascii_rest(hay: Haystack, index: u64, row: engine.grid.RowView, n: u64, x: u64, needle: [u8], fold: bool) -> Option<(u64, u64)> {
+pub fn Haystack.ascii_rest(hay: Haystack, index: u64, row: engine.grid.RowView, n: u64, x: u64, needle: [u8], fold: bool) -> Option<(u64, u64)> {
     // A spacer reads as nothing, so no match starts on one.
     if ascii_byte(row.cell(x.to_u16()), fold) != needle[0] { return .None }
     if needle.len() == 1 { return .Some((index, x)) }
@@ -488,34 +487,7 @@ priv fn Candidate.matches(k: Candidate, cell: engine.cell.Cell) -> bool {
 
 /// Whether any of the cells matches.
 priv fn Candidate.any(k: Candidate, cells: [engine.cell.Cell]) -> bool {
-    let at: u64 = 0
-    while at + 16 <= cells.len() {
-        if k.any16(cells, at) { return true }
-        at += 16
-    }
-    while at < cells.len() {
-        if k.matches(cells[at]) { return true }
-        at += 1
-    }
-    false
-}
-
-/// Whether `needle` may start in one of the cells: they hold its first byte, and the cell after it
-/// is not plain text that differs from the second.
-priv fn Candidate.promising(k: Candidate, cells: [engine.cell.Cell], needle: [u8], fold: bool) -> bool {
-    let at: u64 = 0
-    while at < cells.len() {
-        let block = std.num.min(at + 16, cells.len())
-        if block < at + 16 || k.any16(cells, at) {
-            for x in at..block {
-                if !k.matches(cells[x]) { continue }
-                if needle.len() == 1 || x + 1 >= cells.len() { return true }
-                let next = ascii_byte(cells[x + 1], fold)
-                if next == 0xff || next == needle[1] { return true }
-            }
-        }
-        at = block
-    }
+    for cell in cells { if k.matches(cell) { return true } }
     false
 }
 
@@ -609,6 +581,16 @@ test "the hidden half of a double width row is not searched" {
     t.feed(b"abcdefghi\x1b[1;1H\x1b#6wxyb")
     assert t.viewport_row(0).wrapped() && t.viewport_row(0).cells().len() == 4
     assert (count(t, "b "), count(t, "be"), count(t, "efgh"), count(t, "i")) == (1, 0, 0, 1)
+}
+
+test "a match runs over the blank before a wrapped wide character" {
+    // "ab中" at 3 columns leaves a blank after "ab"; "cd" then takes the wide character's place.
+    let t = engine.terminal.Terminal.new(engine.terminal.TerminalOptions { cols: 3, rows: 2, sip: engine.intern.fixed_key() })
+    t.feed("ab中\rcd\r\n\n\n")
+    t.grid.hot_history = 0
+    while t.compact(1024) {}
+    assert t.cold_lines() == t.history_len() && t.cold_lines() > 1
+    assert (count(t, "abcd"), count(t, "bc"), count(t, "ab"), count(t, "cd")) == (1, 1, 1, 1)
 }
 
 test "an empty row after a wrapped one holds no text" {

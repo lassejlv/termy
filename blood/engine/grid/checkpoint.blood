@@ -10,10 +10,11 @@ impl engine.snapshot.Wire for Grid {
         engine.snapshot.Wire.write(x.first_line, mut w)
         engine.snapshot.Wire.write(x.cold.len(), mut w)
         engine.snapshot.Wire.write(x.lines.len(), mut w)
+        let scratch: Vec<engine.cell.Cell> = []
         for i in 0..x.cold.len() {
-            let at = x.cold.at(i)
-            engine.snapshot.Wire.write(x.cold.slots[at].meta, mut w)
-            x.cold.slots[at].for_each_cell { c => engine.snapshot.Wire.write(c, mut w) }
+            let row = x.line_in(i, mut scratch)
+            engine.snapshot.Wire.write(row.meta, mut w)
+            for c in row.stored[..row.meta.len.to_u64()] { engine.snapshot.Wire.write(c, mut w) }
         }
         for i in 0..x.lines.len() {
             let slot = x.lines.slots[x.lines.at(i)].to_u64()
@@ -51,7 +52,7 @@ impl engine.snapshot.Wire for Grid {
             if index < cold {
                 scratch.clear()
                 for _ in 0..n { scratch.push(engine.snapshot.Wire.read(mut r)?) }
-                grid.cold.push_back(Cold.pack(scratch, meta))
+                grid.cold.push(scratch, meta)
             } else {
                 let slot = grid.alloc_slot()
                 grid.lines.push_back(slot)

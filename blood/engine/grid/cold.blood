@@ -1,183 +1,560 @@
-/// Cold scrollback: history rows packed into one small allocation each. A row keeps its
-/// styles as runs and every cell's character and flags as a code of one, two or four bytes:
-/// a byte a character for ASCII and Latin-1 text, two for the rest of the BMP, four for wide
-/// characters, emoji, clusters and links. A row whose cells don't fit a code keeps its raw
-/// cells.
+/// Cold scrollback: history rows packed into blocks of [`BLOCK_ROWS`]. A block keeps the text of
+/// its rows back to back, a byte for an ASCII cell, and the styles apart from it as runs. So a
+/// search scans bytes (`search/packed.blood`), a sweep for styles reads runs instead of cells, and
+/// a row costs its text and 12 bytes.
 ///
-/// Rust decodes a packed row once into a `OnceLock` that the next compaction drops. Blood has no
-/// cell that can be filled through a shared borrow, so a read decodes for itself: [`Cold.cells`].
+/// Every byte of a cell that is not plain ASCII has its top bit set, so an ASCII byte in the text is
+/// always a cell of its own:
+///
+/// | First byte | Bytes | Cells |
+/// |---|---|---|
+/// | `00..7f` | 1 | the character (0: an empty cell) |
+/// | `80..9f` | 2 | a character below 2^12 |
+/// | `a0..af` | 3 | a character below 2^18 |
+/// | `b0..bf` | 3 | a wide character that is not ASCII, and its spacer |
+/// | `c0..cf` | 3 | a cluster |
+/// | `d0..df` | 3 | a wide cluster and its spacer |
+/// | `fe` | 1 | the blank left where a wide character wrapped |
+/// | `ff` | 8 | any cell: content and flags |
+///
+/// Rust packs each row on its own and keeps the decoded cells of the rows that were read. Here a
+/// read decodes for itself.
 namespace engine.grid
 
-/// The kind of a row that keeps raw cells; other rows' kind is the bytes of a code.
-const CELLS: u8 = 8
-/// Code bits that hold the content; the flags sit above them.
-const CONTENT_BITS: u32 = 21
+/// Rows of a full block: what is packed at once, and freed at once when history drops its oldest.
+pub const BLOCK_ROWS: u64 = 128
+
+/// What the text of a row holds.
+pub const PACKED_ASCII: u32 = 0
+/// Cells that take several bytes, and no cell that takes [`RAW`].
+pub const PACKED_CODED: u32 = 1
+/// Cells that take [`RAW`], which may read as ASCII.
+pub const PACKED_RAW: u32 = 2
+
+const NARROW2: u8 = 0x80
+const NARROW3: u8 = 0xa0
+const WIDE3: u8 = 0xb0
+const CLUSTER3: u8 = 0xc0
+const WIDE_CLUSTER3: u8 = 0xd0
+/// A [`CellFlags.WRAP_SPACER`] without content.
+pub const WRAP_BLANK: u8 = 0xfe
+const RAW: u8 = 0xff
+/// The most bytes a cell takes.
+const CELL_BYTES: u64 = 8
+
+/// The bits of a cell a run keeps: its style, HYPERLINK and PROTECTED.
+const RUN_BITS: u64 = 0xc030_ffff_0000_0000
+const RUN_CELLS: u64 = 1 << 12
+
+@inline(always)
+pub fn same_run(a: engine.cell.Cell, b: engine.cell.Cell) -> bool { (a.bits ^ b.bits) & RUN_BITS == 0 }
+
+/// A packed row: where its text and its runs start in the block, and its [`RowMeta`]. 128 rows of
+/// 65535 cells stay below 2^26 bytes and 2^24 runs.
+@derive(Copy, Default)
+pub struct PackedRow {
+    /// 26 bits of offset, 2 of `PACKED_*`, 2 of [`LineSize`].
+    text: u32,
+    /// 24 bits of index, 8 of exit status. A row all in the default style has no runs.
+    runs: u32,
+    len: u16,
+    flags: u16,
+}
+
+@inline(always)
+pub fn PackedRow.at(r: PackedRow) -> u64 { (r.text & 0x3ff_ffff).to_u64() }
+
+@inline(always)
+pub fn PackedRow.kind(r: PackedRow) -> u32 { r.text >> 26 & 3 }
+
+@inline(always)
+pub fn PackedRow.wrapped(r: PackedRow) -> bool { r.flags & WRAPPED != 0 }
+
+@inline(always)
+priv fn PackedRow.run_at(r: PackedRow) -> u64 { (r.runs & 0xff_ffff).to_u64() }
+
+const SIZES: [LineSize; 4] = [.Single, .DoubleWidth, .DoubleHeightTop, .DoubleHeightBottom]
+
+@inline
+pub fn PackedRow.meta(r: PackedRow) -> RowMeta {
+    RowMeta { len: r.len, flags: r.flags, exit: (r.runs >> 24).to_u8(), size: SIZES[(r.text >> 28 & 3).to_u64()] }
+}
+
+priv fn size_bits(size: LineSize) -> u32 {
+    match size { .Single => 0, .DoubleWidth => 1, .DoubleHeightTop => 2, .DoubleHeightBottom => 3 }
+}
 
 @derive(Default)
+pub struct Block {
+    rows: Vec<PackedRow> = [],
+    /// The text is its first `used` bytes; the block that fills has room behind them.
+    text: Vec<u8> = [],
+    used: u64 = 0,
+    /// Style in bits 0 to 17, HYPERLINK, PROTECTED, and the cells less one in the top 12 bits.
+    runs: Vec<u32> = [],
+    /// Some row is more than ASCII, continues on the next row or is double.
+    mixed: bool = false,
+}
+
+/// Where the text of row `r` ends.
+@inline(always)
+pub fn Block.end(b: Block, r: u64) -> u64 { if r + 1 < b.rows.len() { b.rows[r + 1].at() } else { b.used } }
+
+@inline
+priv fn Block.runs_of(b: Block, r: u64) -> [u32] {
+    let end = if r + 1 < b.rows.len() { b.rows[r + 1].run_at() } else { b.runs.len() }
+    b.runs.view_of()[b.rows[r].run_at()..end]
+}
+
+@inline(always)
+priv fn run_of(cell: u64, cells: u64) -> u32 {
+    ((cell >> 32) & 0xffff | (cell >> 62) << 16 | (cell >> 52 & 3) << 18 | (cells - 1) << 20).to_u32()
+}
+
+/// A run's part of its cells.
+@inline(always)
+priv fn run_pen(run: u32) -> u64 {
+    let r = run.to_u64()
+    (r & 0xffff) << 32 | (r >> 16 & 3) << 62 | (r >> 18 & 3) << 52
+}
+
+@inline(always)
+priv fn run_cells(run: u32) -> u64 { (run >> 20).to_u64() + 1 }
+
+/// The packed rows, oldest first. All blocks but the last are full.
 pub struct Cold {
-    meta: RowMeta,
-    /// Nothing for a row with no written cells. Otherwise the kind, then the run count (u16),
-    /// runs of (end column u16, style id u32) and the codes; or the raw cells.
-    data: Vec<u8>,
+    blocks: Ring<Block>,
+    /// Rows of the first block that have left the history.
+    skip: u64,
+    count: u64,
+    /// The block that fills, in buffers that stay for the next one; empty when all are full.
+    open: Block,
 }
 
-/// A cell without its style: content (a scalar value, or a cluster id below 2^21) and the
-/// flags above it, when they fit 32 bits.
+pub fn Cold.new() -> Cold { Cold { blocks: Ring.with_capacity(0), skip: 0, count: 0, open: Block {} } }
+
+@inline(always)
+pub fn Cold.len(c: Cold) -> u64 { c.count }
+
+/// The blocks, the one that fills included.
 @inline
-priv fn fits(cell: engine.cell.Cell) -> bool {
-    cell.content() >> CONTENT_BITS == 0 && cell.flags().bits.to_u32() >> (32 - CONTENT_BITS) == 0
+pub fn Cold.block_count(c: Cold) -> u64 { c.blocks.len() + (if c.open.rows.is_empty() { 0 } else { 1 }) }
+
+@inline(always)
+pub fn Cold.block(c: Cold, i: u64) -> view Block { if i < c.blocks.len() { c.blocks.slots[c.blocks.at(i)] } else { c.open } }
+
+/// The block of row `index`, and the row's place in it.
+@inline(always)
+pub fn Cold.find(c: Cold, index: u64) -> (u64, u64) {
+    assert index < c.count
+    ((c.skip + index) / BLOCK_ROWS, (c.skip + index) % BLOCK_ROWS)
 }
 
 @inline
-priv fn code(cell: engine.cell.Cell) -> u32 { cell.content() | cell.flags().bits.to_u32() << CONTENT_BITS }
-
-@inline
-priv fn coded(code: u32, style: engine.style.StyleId) -> engine.cell.Cell {
-    let flags = engine.cell.CellFlags { bits: (code >> CONTENT_BITS).to_u16() }
-    engine.cell.Cell.new(code & (1u32 << CONTENT_BITS) - 1, style, flags)
+pub fn Cold.meta(c: Cold, index: u64) -> RowMeta {
+    let (b, r) = c.find(index)
+    c.block(b).rows[r].meta()
 }
 
-priv fn kind_of(cells: [engine.cell.Cell]) -> u8 {
-    if cells.is_empty() { return 0 }
-    let max: u32 = 0
-    for c in cells {
-        if !fits(c) { return CELLS }
-        max |= code(c)
+/// Packs the written `cells` of a row behind the others.
+@inline
+pub fn Cold.push(mut c: Cold, cells: [engine.cell.Cell], meta: RowMeta) {
+    c.open.push(cells, meta)
+    c.count += 1
+    if c.open.rows.len() == BLOCK_ROWS { c.seal() }
+}
+
+/// Moves the full block into memory of just its size.
+@cold
+priv fn Cold.seal(mut c: Cold) {
+    c.blocks.push_back(Block { rows: exact(c.open.rows), text: exact_bytes(c.open), used: c.open.used, runs: exact(c.open.runs), mixed: c.open.mixed })
+    c.open.clear()
+}
+
+priv fn exact<T: std.Copy + std.Default>(from: Vec<T>) -> Vec<T> {
+    let to: Vec<T> = Vec.filled(from.len(), std.Default.default())
+    let _ = std.slice.copy_from(mut to, from)
+    to
+}
+
+priv fn exact_bytes(b: Block) -> Vec<u8> {
+    let to = Vec.zeroed_u8(b.used)
+    to.copy_from_slice(0, b.text, 0, b.used)
+    to
+}
+
+priv fn Block.clear(mut b: Block) {
+    b.rows.clear()
+    b.used = 0
+    b.runs.clear()
+    b.mixed = false
+}
+
+/// Drops the oldest row. Its memory goes with its block.
+@inline(always)
+pub fn Cold.pop_front(mut c: Cold) -> bool {
+    if c.count == 0 { return false }
+    c.count -= 1
+    c.skip += 1
+    if c.count == 0 || c.skip == BLOCK_ROWS { c.drop_block() }
+    true
+}
+
+@cold
+priv fn Cold.drop_block(mut c: Cold) {
+    let _ = c.blocks.pop_front()
+    if c.count == 0 { c.open.clear() }
+    c.skip = 0
+}
+
+/// Drops the newest row.
+pub fn Cold.pop_back(mut c: Cold) {
+    assert c.count > 0
+    if c.open.rows.is_empty() && c.blocks.pop_back() is .Some(last) { c.open = last }
+    c.count -= 1
+    let last = c.open.rows.len() - 1
+    let row = c.open.rows[last]
+    c.open.used = row.at()
+    c.open.runs.truncate(row.run_at())
+    c.open.rows.truncate(last)
+    if c.count == 0 {
+        c.open.clear()
+        c.skip = 0
     }
-    if max <= 0xff { 1 } else if max <= 0xffff { 2 } else { 4 }
 }
 
-/// Packs the written `cells` of a row.
-pub fn Cold.pack(cells: [engine.cell.Cell], meta: RowMeta) -> Cold {
-    let kind = kind_of(cells)
-    if kind == 0 { return Cold { meta, data: [] } }
-    if kind == CELLS {
-        let data: Vec<u8> = Vec.with_capacity(1 + cells.len() * 8)
-        data.push(kind)
-        for c in cells { data.push_u64_le(c.bits()) }
-        return Cold { meta, data }
+@inline(always)
+priv fn Block.push(mut b: Block, cells: [engine.cell.Cell], meta: RowMeta) {
+    let at = b.used
+    let run = b.runs.len()
+    let n = cells.len()
+    if b.text.len() - at < n * CELL_BYTES { b.make_room(n) }
+    let kind = PACKED_ASCII
+    if n > 0 {
+        let text = b.text.slice_mut(at, at + n)
+        let pen = cells[0].bits & RUN_BITS
+        let differs = narrow(mut text, cells, pen)
+        if differs & ~RUN_BITS < 0x80 { b.used = at + n } else { kind = b.encode(cells) }
+        if differs & RUN_BITS != 0 { b.push_runs(cells) } else if pen != 0 { b.push_run(pen, n) }
     }
-    let runs: u64 = 1
-    for x in 1..cells.len() { if cells[x].style() != cells[x - 1].style() { runs += 1 } }
-    let data: Vec<u8> = Vec.with_capacity(3 + runs * 6 + cells.len() * kind.to_u64())
-    data.push(kind)
-    data.push_u16_le(runs.to_u16())
-    for x in 1..cells.len() + 1 {
-        if x == cells.len() || cells[x].style() != cells[x - 1].style() {
-            data.push_u16_le(x.to_u16())
-            data.push_u32_le(cells[x - 1].style().id)
+    if kind != PACKED_ASCII || meta.wrapped() || meta.size.is_double() { b.mixed = true }
+    b.rows.push(PackedRow {
+        text: at.to_u32() | kind << 26 | size_bits(meta.size) << 28,
+        runs: run.to_u32() | meta.exit.to_u32() << 24,
+        len: meta.len, flags: meta.flags,
+    })
+}
+
+@cold
+priv fn Block.make_room(mut b: Block, cells: u64) {
+    let want = b.used + cells * CELL_BYTES
+    b.text.resize_u8(std.num.max(want, b.text.len() * 2), 0)
+}
+
+/// Writes the low byte of every cell; the bits in which some cell differs from `pen`.
+@inline(always)
+priv fn narrow(mut text: [u8], cells: [engine.cell.Cell], pen: u64) -> u64 {
+    let n = cells.len()
+    assert text.len() == n
+    let differs: u64 = 0
+    if n < 16 {
+        for i in 0..n {
+            differs |= cells[i].bits ^ pen
+            text[i] = cells[i].bits.to_u8()
         }
+        return differs
     }
-    match kind {
-        1 => for c in cells { data.push(code(c).to_u8()) },
-        2 => for c in cells { data.push_u16_le(code(c).to_u16()) },
-        _ => for c in cells { data.push_u32_le(code(c)) },
-    }
-    Cold { meta, data }
-}
-
-/// Calls `f` with every written cell, without decoding the row.
-pub fn Cold.for_each_cell(line: Cold, f: (engine.cell.Cell) -> ()) {
-    if line.data.is_empty() { return }
-    let data = line.data.view_of()
-    let kind = data[0]
-    if kind == CELLS {
-        let at: u64 = 1
-        while at < data.len() {
-            f(engine.cell.Cell.from_bits(std.bytes.load_u64_le(data, at)))
-            at += 8
-        }
-        return
-    }
-    let runs = std.bytes.load_u16_le(data, 1).to_u64()
-    let codes = 3 + runs * 6
+    // Blocks of 16; the last one overlaps the one before it, so that no loop has a tail.
     let x: u64 = 0
-    for run in 0..runs {
-        let end = std.bytes.load_u16_le(data, 3 + run * 6).to_u64()
-        let style = engine.style.StyleId { id: std.bytes.load_u32_le(data, 5 + run * 6) }
-        match kind {
-            1 => for i in x..end { f(coded(data[codes + i].to_u32(), style)) },
-            2 => for i in x..end { f(coded(std.bytes.load_u16_le(data, codes + i * 2).to_u32(), style)) },
-            _ => for i in x..end { f(coded(std.bytes.load_u32_le(data, codes + i * 4), style)) },
+    while x < n {
+        let at = if x + 16 <= n { x } else { n - 16 }
+        let from = cells[at..at + 16]
+        let bytes: [u8; 16] = [0; 16]
+        for i in 0..16u64 {
+            differs |= from[i].bits ^ pen
+            bytes[i] = (from[i].bits & 0xff).to_u8()
         }
-        x = end
+        std.simd.u8x16.store(std.simd.u8x16.from_array(bytes), mut text, at)
+        x += 16
     }
+    differs
 }
 
-/// Decodes the row's written cells into the start of `out`, which must have room for them;
-/// returns how many there are. The loops vectorize: this is what a search over history costs.
-pub fn Cold.decode(line: Cold, mut out: Vec<engine.cell.Cell>) -> u64 {
-    if line.data.is_empty() { return 0 }
-    let data = line.data.view_of()
-    let kind = data[0]
-    if kind == CELLS {
-        let n = (data.len() - 1) / 8
-        for i in 0..n { out[i] = engine.cell.Cell.from_bits(std.bytes.load_u64_le(data, 1 + i * 8)) }
-        return n
-    }
-    let runs = std.bytes.load_u16_le(data, 1).to_u64()
-    let codes = data[3 + runs * 6..]
-    let x: u64 = 0
-    for run in 0..runs {
-        let end = std.bytes.load_u16_le(data, 3 + run * 6).to_u64()
-        let style = engine.style.StyleId { id: std.bytes.load_u32_le(data, 5 + run * 6) }
-        let pen = engine.cell.Cell.new(0, style, engine.cell.CellFlags.EMPTY).bits
-        let cells = out.slice_mut(x, end)
-        match kind {
-            1 => decode_bytes(mut cells, codes[x..end], pen),
-            2 => for i in 0..cells.len() { cells[i] = engine.cell.Cell { bits: pen | std.bytes.load_u16_le(codes, (x + i) * 2).to_u64() } },
-            _ => for i in 0..cells.len() { cells[i] = coded(std.bytes.load_u32_le(codes, (x + i) * 4), style) },
+/// The runs of a row that has several.
+priv fn Block.push_runs(mut b: Block, cells: [engine.cell.Cell]) {
+    let n = cells.len()
+    let from: u64 = 0
+    let x: u64 = 1
+    while x + 16 <= n {
+        // Which of 16 cells starts a run, a bit each.
+        let before = cells[x - 1..x + 15]
+        let here = cells[x..x + 16]
+        let starts: [u8; 16] = [0; 16]
+        for i in 0..16u64 { starts[i] = if (here[i].bits ^ before[i].bits) & RUN_BITS != 0 { 255 } else { 0 } }
+        let mask = std.simd.boolx16.bitmask(std.simd.u8x16.in_range(std.simd.u8x16.from_array(starts), 255, 255))
+        while mask != 0 {
+            let at = x + mask.trailing_zeros().to_u64()
+            b.push_run(cells[from].bits, at - from)
+            from = at
+            mask &= mask - 1
         }
-        x = end
+        x += 16
+    }
+    while x < n {
+        if !same_run(cells[x], cells[x - 1]) {
+            b.push_run(cells[from].bits, x - from)
+            from = x
+        }
+        x += 1
+    }
+    b.push_run(cells[from].bits, n - from)
+}
+
+@inline
+priv fn Block.push_run(mut b: Block, pen: u64, cells: u64) {
+    let left = cells
+    while left > RUN_CELLS {
+        b.runs.push(run_of(pen, RUN_CELLS))
+        left -= RUN_CELLS
+    }
+    b.runs.push(run_of(pen, left))
+}
+
+/// Writes the codes of cells that are not all ASCII; what the text holds. Text of one
+/// script goes through one short loop at a time.
+priv fn Block.encode(mut b: Block, cells: [engine.cell.Cell]) -> u32 {
+    let n = cells.len()
+    let kind = PACKED_CODED
+    let room = b.text.len()
+    let text = b.text.slice_mut(b.used, room)
+    let at: u64 = 0
+    let x: u64 = 0
+    let pen = cells[0].bits & RUN_BITS
+    while x < n {
+        while x < n && cells[x].bits ^ pen < 0x80 {
+            text[at] = cells[x].bits.to_u8()
+            at += 1
+            x += 1
+        }
+        while x + 1 < n && (cells[x].bits ^ pen ^ WIDE_BIT).wrapping_sub(0x80) < (1 << 18) - 0x80 && cells[x + 1].bits == pen | SPACER_BIT {
+            put3(mut text, at, WIDE3, cells[x].bits.to_u32())
+            at += 3
+            x += 2
+        }
+        while x < n && (cells[x].bits ^ pen).wrapping_sub(0x80) < (1 << 12) - 0x80 {
+            put2(mut text, at, cells[x].bits.to_u32())
+            at += 2
+            x += 1
+        }
+        if x == n { break }
+        let cell = cells[x].bits ^ pen
+        if cell & RUN_BITS != 0 {
+            pen = cells[x].bits & RUN_BITS
+        } else if cell >> 18 == 0 {
+            if cell >= 1 << 12 {
+                put3(mut text, at, NARROW3, cell.to_u32())
+                at += 3
+                x += 1
+            }
+        } else if cell >> 18 == (WIDE_BIT | GRAPHEME_BIT) >> 18 && x + 1 < n && cells[x + 1].bits == pen | SPACER_BIT {
+            put3(mut text, at, WIDE_CLUSTER3, cell.to_u32() & 0x3_ffff)
+            at += 3
+            x += 2
+        } else if cell >> 18 == GRAPHEME_BIT >> 18 {
+            put3(mut text, at, CLUSTER3, cell.to_u32() & 0x3_ffff)
+            at += 3
+            x += 1
+        } else if cell == WRAP_BIT {
+            text[at] = WRAP_BLANK
+            at += 1
+            x += 1
+        } else if !(cell >> 18 == WIDE_BIT >> 18 && cell >= WIDE_BIT + 0x80 && x + 1 < n && cells[x + 1].bits == pen | SPACER_BIT) {
+            kind = PACKED_RAW
+            text[at] = RAW
+            let bits = cell & 0xffff_ffff | cell >> 48 << 32
+            for i in 0..7u64 { text[at + 1 + i] = (bits >> (i * 7)).to_u8() | 0x80 }
+            at += CELL_BYTES
+            x += 1
+        }
+    }
+    b.used += at
+    kind
+}
+
+@inline(always)
+priv fn put2(mut text: [u8], at: u64, content: u32) {
+    text[at + 1] = content.to_u8() | 0x80
+    text[at] = NARROW2 | (content >> 7).to_u8()
+}
+
+@inline(always)
+priv fn put3(mut text: [u8], at: u64, lead: u8, content: u32) {
+    text[at + 2] = content.to_u8() | 0x80
+    text[at + 1] = (content >> 7).to_u8() | 0x80
+    text[at] = lead | (content >> 14).to_u8()
+}
+
+const WIDE_BIT: u64 = 1 << 48
+const SPACER_BIT: u64 = 1 << 49
+const WRAP_BIT: u64 = 1 << 50
+const GRAPHEME_BIT: u64 = 1 << 51
+
+/// The cells of the code at `text[at]` without their run's part, how many they are, and how many
+/// bytes the code takes. The second of two is a spacer.
+@inline
+priv fn decode_at(text: [u8], at: u64) -> (u64, u64, u64) {
+    let lead = text[at]
+    if lead < 0x80 { return (lead.to_u64(), 1, 1) }
+    if lead < NARROW3 { return ((lead & 0x1f).to_u64() << 7 | (text[at + 1] & 0x7f).to_u64(), 1, 2) }
+    if lead < 0xe0 {
+        let content = (lead & 0xf).to_u64() << 14 | (text[at + 1] & 0x7f).to_u64() << 7 | (text[at + 2] & 0x7f).to_u64()
+        if lead < WIDE3 { return (content, 1, 3) }
+        if lead < CLUSTER3 { return (content | WIDE_BIT, 2, 3) }
+        if lead < WIDE_CLUSTER3 { return (content | GRAPHEME_BIT, 1, 3) }
+        return (content | WIDE_BIT | GRAPHEME_BIT, 2, 3)
+    }
+    if lead == WRAP_BLANK { return (WRAP_BIT, 1, 1) }
+    let bits: u64 = 0
+    for i in 0..7u64 { bits |= (text[at + 1 + i] & 0x7f).to_u64() << (i * 7) }
+    (bits & 0xffff_ffff | bits >> 32 << 48, 1, CELL_BYTES)
+}
+
+/// The column of the cell whose code is at byte `to` of a row whose text starts at `from`.
+pub fn column_of(text: [u8], from: u64, to: u64) -> u64 {
+    let x: u64 = 0
+    let at = from
+    while at < to {
+        let code = decode_at(text, at)
+        x += code.1
+        at += code.2
     }
     x
 }
 
-priv fn decode_bytes(mut cells: [engine.cell.Cell], codes: [u8], pen: u64) {
-    let n = std.num.min(cells.len(), codes.len())
-    for i in 0..n { cells[i] = engine.cell.Cell { bits: pen | codes[i].to_u64() } }
+/// Decodes the written cells of row `index` into the start of `out`, which must have room for
+/// them; returns how many there are.
+pub fn Cold.decode(c: Cold, index: u64, mut out: [engine.cell.Cell]) -> u64 {
+    let (b, r) = c.find(index)
+    c.block(b).decode(r, mut out)
 }
 
-/// The row's written cells.
-pub fn Cold.cells(line: Cold) -> Vec<engine.cell.Cell> {
-    let cells: Vec<engine.cell.Cell> = Vec.filled(line.len(), engine.cell.Cell.BLANK)
-    let _ = line.decode(mut cells)
+priv fn Block.decode(b: Block, r: u64, mut out: [engine.cell.Cell]) -> u64 {
+    let row = b.rows[r]
+    let n = row.len.to_u64()
+    let text = b.text.view_of()[row.at()..b.end(r)]
+    let runs = b.runs_of(r)
+    if row.kind() != PACKED_ASCII {
+        decode_coded(mut out, text, runs, n)
+    } else if runs.is_empty() {
+        decode_ascii(mut out, text, 0, n, 0)
+    } else {
+        let x: u64 = 0
+        for run in runs {
+            let end = x + run_cells(run)
+            decode_ascii(mut out, text, x, end, run_pen(run))
+            x = end
+        }
+    }
+    n
+}
+
+@inline
+priv fn decode_ascii(mut out: [engine.cell.Cell], text: [u8], from: u64, to: u64, pen: u64) {
+    assert from <= to && to <= out.len() && to <= text.len()
+    for x in from..to { out[x] = engine.cell.Cell { bits: pen | text[x].to_u64() } }
+}
+
+priv fn decode_coded(mut out: [engine.cell.Cell], text: [u8], runs: [u32], n: u64) {
+    let x: u64 = 0
+    let at: u64 = 0
+    let run: u64 = 0
+    let end = n
+    let pen: u64 = 0
+    if !runs.is_empty() {
+        end = run_cells(runs[0])
+        pen = run_pen(runs[0])
+    }
+    while x < n {
+        while x >= end {
+            run += 1
+            end += run_cells(runs[run])
+            pen = run_pen(runs[run])
+        }
+        let code = decode_at(text, at)
+        at += code.2
+        out[x] = engine.cell.Cell { bits: code.0 | pen }
+        x += 1
+        if code.1 == 2 {
+            out[x] = engine.cell.Cell { bits: SPACER_BIT | pen }
+            x += 1
+        }
+    }
+}
+
+/// The written cells of row `index`.
+pub fn Cold.cells(c: Cold, index: u64) -> Vec<engine.cell.Cell> {
+    let (b, r) = c.find(index)
+    let cells: Vec<engine.cell.Cell> = Vec.filled(c.block(b).rows[r].len.to_u64(), engine.cell.Cell.BLANK)
+    let _ = c.block(b).decode(r, mut cells)
     cells
 }
 
-/// How many cells are written.
-priv fn Cold.len(line: Cold) -> u64 {
-    if line.data.is_empty() { return 0 }
-    let data = line.data.view_of()
-    if data[0] == CELLS { return (data.len() - 1) / 8 }
-    // The last run ends where the text does.
-    std.bytes.load_u16_le(data, std.bytes.load_u16_le(data, 1).to_u64() * 6 - 3).to_u64()
-}
-
-/// Whether the row can be told, without decoding it, to hold none of the two characters.
-pub fn Cold.lacks(line: Cold, a: u8, b: u8) -> bool {
-    if line.data.is_empty() { return true }
-    let data = line.data.view_of()
-    if data[0] != 1 { return false }
-    let from = 3 + std.bytes.load_u16_le(data, 1).to_u64() * 6
-    std.bytes.find_byte(data, from, data.len(), a) == data.len()
-        && (a == b || std.bytes.find_byte(data, from, data.len(), b) == data.len())
-}
-
-/// Rewrites every cell with `f`, repacking the row if any changed.
-pub fn Cold.map(mut line: Cold, f: (mut engine.cell.Cell) -> ()) {
-    let cells = line.cells()
-    let changed = false
-    for i in 0..cells.len() {
-        let old = cells[i]
-        f(mut cells[i])
-        if cells[i] != old { changed = true }
+/// Calls `f` with a cell of every run of row `index` that shares a style, and with every cluster:
+/// all that a sweep of the side tables looks at.
+pub fn Cold.for_each_run(c: Cold, index: u64, f: (engine.cell.Cell) -> ()) {
+    let (b, r) = c.find(index)
+    let block = c.block(b)
+    let row = block.rows[r]
+    if row.len == 0 { return }
+    let runs = block.runs_of(r)
+    if runs.is_empty() { f(engine.cell.Cell.BLANK) }
+    for run in runs { f(engine.cell.Cell { bits: run_pen(run) }) }
+    if row.kind() == PACKED_ASCII { return }
+    let text = block.text.view_of()
+    let at = row.at()
+    let end = block.end(r)
+    while at < end {
+        let code = decode_at(text, at)
+        if code.0 & GRAPHEME_BIT != 0 { f(engine.cell.Cell { bits: code.0 }) }
+        at += code.2
     }
-    if changed { line = Cold.pack(cells, line.meta) }
+}
+
+/// Rewrites every cell of rows `from..to` with `f`.
+pub fn Cold.map(mut c: Cold, from: u64, to: u64, f: (mut engine.cell.Cell) -> ()) {
+    if from >= to { return }
+    let first = c.find(from)
+    let last = c.find(to - 1)
+    for b in first.0..last.0 + 1 {
+        let start = if b == first.0 { first.1 } else { 0 }
+        let end = if b == last.0 { last.1 + 1 } else { BLOCK_ROWS }
+        let packed = Block {}
+        for r in 0..c.block(b).rows.len() {
+            let meta = c.block(b).rows[r].meta()
+            let cells = Vec.filled(meta.len.to_u64(), engine.cell.Cell.BLANK)
+            let _ = c.block(b).decode(r, mut cells)
+            if r >= start && r < end { for x in 0..cells.len() { f(mut cells[x]) } }
+            packed.push(cells, meta)
+        }
+        if b < c.blocks.len() {
+            let at = c.blocks.at(b)
+            c.blocks.slots[at] = Block { rows: exact(packed.rows), text: exact_bytes(packed), used: packed.used, runs: exact(packed.runs), mixed: packed.mixed }
+        } else {
+            c.open = move packed
+        }
+    }
 }
 
 priv fn repacked(cells: [engine.cell.Cell]) -> Vec<engine.cell.Cell> {
-    Cold.pack(cells, RowMeta { len: cells.len().to_u16() }).cells()
+    let c = Cold.new()
+    c.push(cells, RowMeta { len: cells.len().to_u16() })
+    c.cells(0)
+}
+
+priv fn kind_of(cells: [engine.cell.Cell]) -> u32 {
+    let c = Cold.new()
+    c.push(cells, RowMeta { len: cells.len().to_u16() })
+    c.open.rows[0].kind()
 }
 
 priv fn styled(c: u32, style: u32, flags: engine.cell.CellFlags) -> engine.cell.Cell {
@@ -186,32 +563,94 @@ priv fn styled(c: u32, style: u32, flags: engine.cell.CellFlags) -> engine.cell.
 
 test "every kind round trips" {
     let none = engine.cell.CellFlags.EMPTY
-    let plain: Vec<engine.cell.Cell> = []
-    for c in "héllo wörld".chars() { plain.push(styled(c, plain.len().to_u32() / 4, none)) }
-    assert repacked(plain) == plain
-    assert Cold.pack(plain, RowMeta {}).data[0] == 1
-    let wide: Vec<engine.cell.Cell> = [styled(c, 1 << 17, none) for c in [0x2500u32, 0x253c, 0x436]]
-    assert repacked(wide) == wide
-    assert Cold.pack(wide, RowMeta {}).data[0] == 2
-    let mixed = plain.clone()
-    mixed.push(styled(0x4e2d, 3, engine.cell.CellFlags.WIDE))
-    mixed.push(styled(0, 3, engine.cell.CellFlags.WIDE_SPACER))
-    mixed.push(styled(0x1f600, 0, none))
-    mixed.push(styled('x', 9, engine.cell.CellFlags.HYPERLINK.union(engine.cell.CellFlags.PROTECTED)))
-    mixed.push(styled(7, 9, engine.cell.CellFlags.GRAPHEME))
-    assert repacked(mixed) == mixed
-    assert Cold.pack(mixed, RowMeta {}).data[0] == 4
-    let raw = mixed.clone()
-    raw.push(styled(1 << 21, 2, engine.cell.CellFlags.GRAPHEME))
-    assert repacked(raw) == raw
-    assert Cold.pack(raw, RowMeta {}).data[0] == CELLS
+    let wide = engine.cell.CellFlags.WIDE
+    let spacer = engine.cell.CellFlags.WIDE_SPACER
+    let cluster = engine.cell.CellFlags.GRAPHEME
+    let link = engine.cell.CellFlags.HYPERLINK
+    let plain: Vec<engine.cell.Cell> = [styled('a' + i % 26, i / 21 << 15, if i > 30 { link } else { none }) for i in 0..90u32]
+    assert repacked(plain) == plain && kind_of(plain) == PACKED_ASCII
+    let coded: Vec<engine.cell.Cell> = [
+        styled('a', 7, none), styled(0, 7, none), styled(0xe9, 7, none), styled(0xfff, 7, none), styled(0x2500, 7, link),
+        styled(0x3ffff, 1 << 17, none), styled(0x4e2d, 3, wide), styled(0, 3, spacer),
+        styled(0x1f600, 3, wide.union(link)), styled(0, 3, spacer.union(link)),
+        styled(5, 3, cluster), styled(0, 3, cluster.union(wide)), styled(0, 3, spacer),
+        styled(0, 0, engine.cell.CellFlags.WRAP_SPACER),
+    ]
+    assert repacked(coded) == coded && kind_of(coded) == PACKED_CODED
+    // Two halves in two styles, halves alone, wide ASCII, and content past 18 bits.
+    let raw: Vec<engine.cell.Cell> = [
+        styled(0x4e2d, 3, wide), styled(0, 4, spacer), styled(0, 4, spacer), styled('w', 4, wide), styled(0, 4, spacer),
+        styled(1 << 21, 2, cluster), styled(0x10_ffff, 2, engine.cell.CellFlags.PROTECTED), styled(0x4e2d, 3, wide),
+    ]
+    assert repacked(raw) == raw && kind_of(raw) == PACKED_RAW
+    for cell in raw { assert repacked([cell]) == [cell] }
+    for cell in coded { assert repacked([cell]) == [cell] }
     assert repacked([]).is_empty()
     let blanks: Vec<engine.cell.Cell> = [engine.cell.Cell.BLANK, engine.cell.Cell.BLANK]
     assert repacked(blanks) == blanks
+    // A run longer than one entry holds, with a wide character across its end.
+    let long: Vec<engine.cell.Cell> = Vec.filled(4095, styled('x', 9, none))
+    for _ in 0..3000u64 {
+        long.push(styled(0x4e2d, 9, wide))
+        long.push(styled(0, 9, spacer))
+    }
+    assert repacked(long) == long
 }
 
 test "plain text packs to a byte a character" {
     let cells: Vec<engine.cell.Cell> = [styled('a' + i % 26, 0, engine.cell.CellFlags.EMPTY) for i in 0..80u32]
-    assert Cold.pack(cells, RowMeta {}).data.len() == 1 + 2 + 6 + 80
-    assert Cold.pack([], RowMeta {}).data.is_empty()
+    let c = Cold.new()
+    for _ in 0..BLOCK_ROWS { c.push(cells, RowMeta { len: 80 }) }
+    let block = c.block(0)
+    assert (block.rows.len(), block.used, block.runs.len(), block.mixed) == (BLOCK_ROWS, 80 * BLOCK_ROWS, 0, false)
+    assert std.mem.size_of<PackedRow>() == 12
+}
+
+test "packed rows keep their place at both ends" {
+    let c = Cold.new()
+    let kept: Vec<u64> = []
+    let seed: u64 = 0x9e37_79b9_7f4a_7c15
+    let next: u64 = 0
+    for step in 0..6000u64 {
+        seed ^= seed << 13 & std.u64.MAX
+        seed ^= seed >> 7
+        seed ^= seed << 17 & std.u64.MAX
+        // Grows, then shrinks, then grows again.
+        let push = if step / 1500 % 2 == 0 { 6 } else { 2 }
+        if seed % 9 < push {
+            let n = next % 11
+            c.push(numbered(next, n), RowMeta { len: n.to_u16(), flags: (next % 2).to_u16(), exit: next.to_u8(), size: SIZES[next % 4] })
+            kept.push(next)
+            next += 1
+        } else if seed % 9 == 8 {
+            assert c.pop_front() == !kept.is_empty()
+            let _ = kept.try_remove(0)
+        } else if !kept.is_empty() {
+            c.pop_back()
+            let _ = kept.try_pop()
+        }
+        assert c.len() == kept.len()
+        if step % 97 == 0 {
+            for i in 0..kept.len() {
+                let id = kept[i]
+                assert c.cells(i) == numbered(id, id % 11)
+                assert c.meta(i) == RowMeta { len: (id % 11).to_u16(), flags: (id % 2).to_u16(), exit: id.to_u8(), size: SIZES[id % 4] }
+            }
+        }
+    }
+    let n = c.len()
+    let before: Vec<Vec<engine.cell.Cell>> = [c.cells(i) for i in 0..n]
+    c.map(0, n / 2) { mut cell => cell.set_style(engine.style.StyleId { id: 5 }) }
+    for i in 0..n {
+        let after = c.cells(i)
+        for x in 0..after.len() {
+            assert after[x].content() == before[i][x].content()
+            assert after[x].style().id == (if i < n / 2 { 5 } else { before[i][x].style().id })
+        }
+    }
+}
+
+/// A row that tells which it is.
+priv fn numbered(id: u64, n: u64) -> Vec<engine.cell.Cell> {
+    [styled(id.to_u32() * 37 % 5000, (id / 3 + x / 4).to_u32(), engine.cell.CellFlags.EMPTY) for x in 0..n]
 }
