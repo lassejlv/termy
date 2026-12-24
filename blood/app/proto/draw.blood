@@ -1,0 +1,105 @@
+/// Draws the grid: one memoized node per row, its fills and glyph runs as flat paint marks.
+namespace gridproto
+
+pub const REGULAR: u8 = ui.FACE_USER
+pub const BOLD_FACE: u8 = 17u8
+pub const ITALIC_FACE: u8 = 18u8
+pub const BOLD_ITALIC_FACE: u8 = 19u8
+
+@derive(Copy)
+pub struct Metrics {
+    pub cw: f32 = 9.0
+    pub ch: f32 = 18.0
+    pub pt: f32 = 14.0
+    pub pad: f32 = 8.0
+}
+
+pub fn rgb(c: u32) -> ui.Color {
+    ui.Color.srgb((c >> 16u32 & 255u32).to_u8(), (c >> 8u32 & 255u32).to_u8(), (c & 255u32).to_u8(), 1.0)
+}
+
+priv fn face(attrs: u32) -> u8 {
+    let bold = attrs & BOLD != 0u32
+    let italic = attrs & ITALIC != 0u32
+    if bold && italic { BOLD_ITALIC_FACE } else if bold { BOLD_FACE } else if italic { ITALIC_FACE } else { REGULAR }
+}
+
+priv fn fill(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, c: u32) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill: rgb(c) })
+}
+
+/// Which arms a light box-drawing character has: 1 left, 2 right, 4 up, 8 down.
+priv fn arms(cp: u32) -> u32 {
+    match cp {
+        0x2500u32 => 3u32, 0x2502u32 => 12u32, 0x250Cu32 => 10u32, 0x2510u32 => 9u32,
+        0x2514u32 => 6u32, 0x2518u32 => 5u32, 0x251Cu32 => 14u32, 0x2524u32 => 13u32,
+        0x252Cu32 => 11u32, 0x2534u32 => 7u32, 0x253Cu32 => 15u32, _ => 0u32,
+    }
+}
+
+/// Draws a box-drawing or block character edge to edge. Answers whether it was one.
+priv fn art(mut v: ui.View<Msg>, cp: u32, x: f32, m: Metrics, c: u32) -> bool {
+    if cp == 0x2588u32 { fill(mut v, x, 0.0, m.cw, m.ch, c); return true }
+    if cp >= 0x2581u32 && cp <= 0x2587u32 {
+        let h = m.ch * (cp - 0x2580u32).to_f32() / 8.0
+        fill(mut v, x, m.ch - h, m.cw, h, c)
+        return true
+    }
+    let a = arms(cp)
+    if a == 0u32 { return false }
+    let mx = x + ui.snapped_edge(m.cw / 2.0).to_f32()
+    let my = ui.snapped_edge(m.ch / 2.0).to_f32()
+    if a & 1u32 != 0u32 { fill(mut v, x, my, mx - x + 1.0, 1.0, c) }
+    if a & 2u32 != 0u32 { fill(mut v, mx, my, x + m.cw - mx, 1.0, c) }
+    if a & 4u32 != 0u32 { fill(mut v, mx, 0.0, 1.0, my + 1.0, c) }
+    if a & 8u32 != 0u32 { fill(mut v, mx, my, 1.0, m.ch - my, c) }
+    true
+}
+
+priv fn text(mut v: ui.View<Msg>, s: str, col: u64, cells: u64, cell: Cell, m: Metrics) {
+    let _ = v.paint_text(s, ui.PaintText {
+        at: ui.Rect.new(col.to_f32() * m.cw, 0.0, cells.to_f32() * m.cw + m.cw, m.ch)
+        color: rgb(cell.fg)
+        font: ui.Font { size_pt: m.pt, face: face(cell.attrs), align: .Left, explicit_face: true, scale: 1.0 }
+    })
+}
+
+pub fn row(mut v: ui.View<Msg>, g: Grid, r: u64, m: Metrics) {
+    let at = r * g.cols
+    let from: u64 = 0u64
+    while from < g.cols {
+        let bg = g.cells[at + from].bg
+        let to = from + 1u64
+        while to < g.cols && g.cells[at + to].bg == bg { to += 1u64 }
+        if bg != BG { fill(mut v, from.to_f32() * m.cw, 0.0, (to - from).to_f32() * m.cw, m.ch, bg) }
+        from = to
+    }
+    let buf = std.text.with_capacity(256u64)
+    let c: u64 = 0u64
+    while c < g.cols {
+        let cell = g.cells[at + c]
+        if cell.cp == 32u32 && cell.attrs & UNDERLINE == 0u32 { c += 1u64; continue }
+        if cell.attrs & WIDE != 0u32 {
+            buf.clear()
+            buf.push_scalar(cell.cp)
+            text(mut v, buf, c, 2u64, cell, m)
+            c += 2u64
+            continue
+        }
+        if art(mut v, cell.cp, c.to_f32() * m.cw, m, cell.fg) { c += 1u64; continue }
+        // A run of narrow glyphs that share a look.
+        let start = c
+        buf.clear()
+        while c < g.cols {
+            let next = g.cells[at + c]
+            if next.fg != cell.fg || next.attrs != cell.attrs || arms(next.cp) != 0u32
+                || (next.cp >= 0x2581u32 && next.cp <= 0x2588u32) { break }
+            buf.push_scalar(next.cp)
+            c += 1u64
+        }
+        text(mut v, buf, start, c - start, cell, m)
+        if cell.attrs & UNDERLINE != 0u32 {
+            fill(mut v, start.to_f32() * m.cw, m.ch - 3.0, (c - start).to_f32() * m.cw, 1.0, cell.fg)
+        }
+    }
+}

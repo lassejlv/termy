@@ -1,0 +1,12 @@
+/// Prototype of the terminal grid in a `ui.app` window: what `blood/app` needs from `ui`, proven.
+Package {
+    name: "gridproto"
+    version: "0.1.0"
+    entry: "gridproto.main"
+    ffi: Ffi { symbols: ["blood_ui_post_event"] }
+    deps: [
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+        Dep { name: "ui.tokens" }
+    ]
+}

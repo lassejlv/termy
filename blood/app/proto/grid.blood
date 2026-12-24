@@ -1,0 +1,94 @@
+/// The cell grid: a flat vector of cells with a revision per row, so only changed rows rebuild.
+namespace gridproto
+
+pub const BOLD: u32 = 1u32
+pub const ITALIC: u32 = 2u32
+pub const WIDE: u32 = 4u32
+pub const SPACER: u32 = 8u32
+pub const UNDERLINE: u32 = 16u32
+
+pub const FG: u32 = 0xD4D4D8u32
+pub const BG: u32 = 0x101014u32
+
+@derive(Copy, Eq)
+pub struct Cell {
+    pub cp: u32 = 32u32
+    pub fg: u32 = FG
+    pub bg: u32 = BG
+    pub attrs: u32 = 0u32
+}
+
+pub struct Grid {
+    pub cols: u64
+    pub rows: u64
+    pub cells: Vec<Cell>
+    pub revs: Vec<u64>
+    pub rev: u64 = 1u64
+}
+
+pub fn Grid.new(cols: u64, rows: u64) -> Grid {
+    Grid { cols, rows, cells: Vec.filled(cols * rows, Cell {}), revs: Vec.filled(rows, 1u64) }
+}
+
+pub fn Grid.touch(mut g: Grid, row: u64) {
+    if row >= g.rows { return }
+    g.rev += 1u64
+    g.revs[row] = g.rev
+}
+
+pub fn Grid.touch_all(mut g: Grid) {
+    g.rev += 1u64
+    for r in 0..g.rows { g.revs[r] = g.rev }
+}
+
+pub fn Grid.put(mut g: Grid, row: u64, col: u64, cell: Cell) {
+    if row >= g.rows || col >= g.cols { return }
+    let at = row * g.cols + col
+    if g.cells[at] == cell { return }
+    g.cells[at] = cell
+    g.touch(row)
+}
+
+/// Writes `s` from (`row`, `col`) and answers the column after it. Wide characters take two cells.
+pub fn Grid.write(mut g: Grid, row: u64, col: u64, s: str, fg: u32, bg: u32, attrs: u32) -> u64 {
+    let at = col
+    for ch in s.chars() {
+        let cp: u32 = ch
+        let wide = is_wide(cp)
+        if at + (if wide { 2u64 } else { 1u64 }) > g.cols { return at }
+        g.put(row, at, Cell { cp, fg, bg, attrs: if wide { attrs | WIDE } else { attrs } })
+        at += 1u64
+        if wide {
+            g.put(row, at, Cell { cp: 32u32, fg, bg, attrs: attrs | SPACER })
+            at += 1u64
+        }
+    }
+    at
+}
+
+pub fn Grid.clear_row(mut g: Grid, row: u64) {
+    for c in 0..g.cols { g.put(row, c, Cell {}) }
+}
+
+/// A new size that keeps what fits.
+pub fn Grid.resize(mut g: Grid, cols: u64, rows: u64) {
+    if cols == g.cols && rows == g.rows { return }
+    let next = Grid.new(cols, rows)
+    next.rev = g.rev + 1u64
+    for r in 0..rows {
+        next.revs[r] = next.rev
+        if r < g.rows {
+            for c in 0..cols {
+                if c < g.cols { next.cells[r * cols + c] = g.cells[r * g.cols + c] }
+            }
+        }
+    }
+    g = move next
+}
+
+pub fn is_wide(cp: u32) -> bool {
+    (cp >= 0x1100u32 && cp <= 0x115Fu32) || (cp >= 0x2E80u32 && cp <= 0xA4CFu32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7A3u32) || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+        || (cp >= 0xFE30u32 && cp <= 0xFE6Fu32) || (cp >= 0xFF00u32 && cp <= 0xFF60u32)
+        || (cp >= 0x1F300u32 && cp <= 0x1FAFFu32) || (cp >= 0x20000u32 && cp <= 0x3FFFDu32)
+}

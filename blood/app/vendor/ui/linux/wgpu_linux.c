@@ -40,10 +40,11 @@ UI_LINUX_DEP_LIB("wgpu_native");
 #include "shaders_wgsl.h"
 #include "../ui_clips.h"
 
-#define MAX_QUADS       4096u
+// Termy: a 400x100 grid with a fill behind every cell (upstream 4096).
+#define MAX_QUADS       40960u
 #define MAX_TRIS        4096u
 #define MAX_STROKES     4096u
-#define MAX_GLYPHS      32768u
+#define MAX_GLYPHS      65536u
 #define MAX_CLIPS       16384u
 _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLIP_CAP");
 #define MAX_IMAGE_INSTS 1024u
@@ -837,6 +838,13 @@ static uint64_t present_elapsed_us(bool presented, uint64_t t0, uint64_t t1) {
     return us > 0uLL ? us : 1uLL;
 }
 
+// Termy: UI_FRAME_TRACE=1 prints what each frame spent shaping, waiting for the swapchain and submitting.
+static bool frame_trace(void) {
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("UI_FRAME_TRACE"); on = v && v[0] == '1'; }
+    return on == 1;
+}
+
 uint64_t ui_gpu_render_scene(
     UiGpu *g,
     const TriInst *tris, uint32_t tri_count,
@@ -849,6 +857,7 @@ uint64_t ui_gpu_render_scene(
     float sidebar_w_pt
 ) {
     if (!g || !g->device || !configure_targets(g)) return 0;
+    uint64_t trace0 = frame_trace() ? now_ns() : 0uLL;
     ui_text_begin_frame(g->text);
 
     uint32_t base_mask[UI_BAND_MASK_WORDS] = { 0 };
@@ -978,6 +987,7 @@ uint64_t ui_gpu_render_scene(
     uint64_t t0 = now_ns();
     WGPUTexture frame_tex = NULL;
     WGPUTextureView view = acquire(g, &frame_tex);
+    uint64_t trace1 = trace0 ? now_ns() : 0uLL;
     if (!view) {
         if (frame_tex) wgpuTextureRelease(frame_tex);
         return 0;
@@ -1063,6 +1073,11 @@ uint64_t ui_gpu_render_scene(
     }
     uint64_t t1 = now_ns();
     wgpuDevicePoll(g->device, g->headless, NULL);
+    if (trace0) {
+        fprintf(stderr, "ui frame: shape_us=%llu acquire_us=%llu submit_us=%llu quads=%u runs=%u glyphs=%u\n",
+            (unsigned long long)((t0 - trace0) / 1000u), (unsigned long long)((trace1 - t0) / 1000u),
+            (unsigned long long)((t1 - trace1) / 1000u), qn, run_count, base_g + ov_g);
+    }
     return present_elapsed_us(presented, t0, t1);
 }
 

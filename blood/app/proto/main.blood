@@ -1,0 +1,327 @@
+/// `gridproto [--bench N] [--colors N]`: a `ui.app` window with a terminal grid that shows every
+/// input it gets, and a full-grid redraw benchmark.
+namespace gridproto
+
+pub enum Msg {
+    Down { x: f32, y: f32, button: ui.Button, clicks: u32 }
+    Drag { x: f32, y: f32 }
+    Up { x: f32, y: f32 }
+    Wheel { dx: f32, dy: f32, precise: bool }
+    Key { key: ui.KeyIn, mods: ui.Mods, repeat: bool }
+    Text { text: str }
+    Composing { text: str }
+    Focus { on: bool }
+    Info { info: ui.WindowInfo }
+    Woken
+}
+
+/// The one host call that is safe from any thread: it queues an event and wakes the window's poll.
+priv shareable extern service Wake {
+    fn post(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+}
+
+/// The hotkey id a wake from another thread arrives as.
+const WAKE_ID: u32 = 7001u32
+const LOG_ROWS: u64 = 12u64
+
+@derive(Copy)
+pub enum Want { Copy, Paste }
+
+pub struct App {
+    grid: Grid
+    m: Metrics
+    log_row: u64 = 0u64
+    preedit: str = ""
+    caret: (u64, u64)
+    drag_from: Option<(u64, u64)> = .None
+    drag_to: (u64, u64)
+    wakes: u64 = 0u64
+    want: Option<Want> = .None
+    resized: bool = false
+    draws: u64 = 0u64
+}
+
+priv fn cell_index(v: f32, size: f32, n: u64) -> u64 {
+    if !(v > 0.0) { return 0u64 }
+    let at = (v / size).to_u64()
+    if at < n { at } else { n - 1u64 }
+}
+
+fn App.cell_at(a: App, x: f32, y: f32) -> (u64, u64) {
+    (cell_index(x, a.m.cw, a.grid.cols), cell_index(y, a.m.ch, a.grid.rows))
+}
+
+fn App.log(mut a: App, line: str) {
+    let top = a.grid.rows - LOG_ROWS
+    let r = top + a.log_row
+    a.grid.clear_row(r)
+    let _ = a.grid.write(r, 1u64, line, 0x7DD3FCu32, BG, 0u32)
+    a.log_row = (a.log_row + 1u64) % LOG_ROWS
+    a.grid.clear_row(top + a.log_row)
+}
+
+/// The screen everything is shown on: styles, colors, wide text, lines and boxes.
+fn App.demo(mut a: App) {
+    let bg = BG
+    let fg = FG
+    let _ = a.grid.write(0u64, 1u64, "termy blood prototype", 0xFAFAFAu32, bg, BOLD)
+    let c = a.grid.write(2u64, 1u64, "regular ", fg, bg, 0u32)
+    c = a.grid.write(2u64, c, "bold ", fg, bg, BOLD)
+    c = a.grid.write(2u64, c, "italic ", fg, bg, ITALIC)
+    c = a.grid.write(2u64, c, "bold italic ", fg, bg, BOLD | ITALIC)
+    c = a.grid.write(2u64, c, "underline", fg, bg, UNDERLINE)
+    let _ = a.grid.write(2u64, c + 1u64, " -> != => fi ffi", fg, bg, 0u32)
+    c = a.grid.write(3u64, 1u64, "wide: 日本語 中文 한국어 |end| ", 0xFDE68Au32, bg, 0u32)
+    let _ = a.grid.write(3u64, c, "accents: åäöæøé ñ ẞ λ Ж", 0xA7F3D0u32, bg, 0u32)
+    let _ = a.grid.write(5u64, 1u64, "┌──────────┬──────────┐ ▁▂▃▄▅▆▇█", 0x93C5FDu32, bg, 0u32)
+    let _ = a.grid.write(6u64, 1u64, "│ box      │ drawing  │", 0x93C5FDu32, bg, 0u32)
+    let _ = a.grid.write(7u64, 1u64, "├──────────┼──────────┤", 0x93C5FDu32, bg, 0u32)
+    let _ = a.grid.write(8u64, 1u64, "│ joins    │ cleanly  │", 0x93C5FDu32, bg, 0u32)
+    let _ = a.grid.write(9u64, 1u64, "└──────────┴──────────┘", 0x93C5FDu32, bg, 0u32)
+    for r in 0u64..6u64 {
+        for i in 0u64..(a.grid.cols - 2u64) {
+            let t = (i * 255u64 / a.grid.cols).to_u32()
+            let s = (r * 40u64).to_u32()
+            let ch = 33u32 + ((i * 7u64 + r * 13u64) % 94u64).to_u32()
+            a.grid.put(11u64 + r, i + 1u64, Cell {
+                cp: ch, fg: 0xFFFFFFu32 - (t << 8u32), bg: (t << 16u32) | (s << 8u32) | (255u32 - t)
+                attrs: if r % 3u64 == 1u64 { BOLD } else if r % 3u64 == 2u64 { ITALIC } else { 0u32 }
+            })
+        }
+    }
+    let _ = a.grid.write(18u64, 1u64, "ctrl+shift+c copies the first line, ctrl+shift+v pastes here", 0x71717Au32, bg, 0u32)
+}
+
+/// Every cell a new glyph and new colors: the worst full redraw a program can ask for.
+fn App.churn(mut a: App, n: u64, spread: u64) {
+    for r in 0..a.grid.rows {
+        for c in 0..a.grid.cols {
+            let k = (c / spread) * 37u64 + r * 101u64 + n * 17u64
+            a.grid.cells[r * a.grid.cols + c] = Cell {
+                cp: 33u32 + ((c + r + n) % 94u64).to_u32()
+                fg: 0x808080u32 | (k * 2654435761u64 % 16777216u64).to_u32()
+                bg: (k * 40503u64 % 4194304u64).to_u32() & 0x3F3F3Fu32
+                attrs: (k % 4u64).to_u32()
+            }
+        }
+    }
+    a.grid.touch_all()
+}
+
+priv fn mods_text(m: ui.Mods) -> str {
+    let s = ""
+    if m.cmd { s.push("ctrl+") }
+    if m.shift { s.push("shift+") }
+    if m.opt { s.push("alt+") }
+    if m.ctrl { s.push("super+") }
+    s
+}
+
+fn App.drag_mark(mut a: App, on: bool) {
+    let .Some((c0, r0)) = a.drag_from else { return }
+    let (c1, r1) = a.drag_to
+    let (top, bottom) = if r0 < r1 { (r0, r1) } else { (r1, r0) }
+    let (left, right) = if c0 < c1 { (c0, c1) } else { (c1, c0) }
+    for r in top..bottom + 1u64 {
+        for c in left..right + 1u64 {
+            let cell = a.grid.cells[r * a.grid.cols + c]
+            if cell.bg == BG && on { cell.bg = 0x3B4B73u32 }
+            else if cell.bg == 0x3B4B73u32 && !on { cell.bg = BG }
+            a.grid.put(r, c, cell)
+        }
+    }
+}
+
+fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Down { x, y, button, clicks } => {
+            a.drag_mark(false)
+            let at = a.cell_at(x, y)
+            a.drag_from = .Some(at)
+            a.drag_to = at
+            a.log("down ${std.text.show(button)} clicks=$clicks cell=${at.0},${at.1}")
+        }
+        .Drag { x, y } => {
+            let at = a.cell_at(x, y)
+            if a.drag_from is .Some(_) && at != a.drag_to {
+                a.drag_mark(false)
+                a.drag_to = at
+                a.drag_mark(true)
+            }
+        }
+        .Up { x, y } => {
+            let at = a.cell_at(x, y)
+            a.log("up cell=${at.0},${at.1}")
+        }
+        .Wheel { dx, dy, precise } => a.log("wheel dx=${dx.to_i64()} dy=${dy.to_i64()} precise=$precise"),
+        .Key { key, mods, repeat } => {
+            a.log("key ${mods_text(mods)}${std.text.show(key)}${if repeat { " repeat" } else { "" }}")
+            if mods.cmd && mods.shift {
+                if key is .Char { ch } && (ch == 'c' || ch == 'C') { a.want = .Some(.Copy) }
+                if key is .Char { ch } && (ch == 'v' || ch == 'V') { a.want = .Some(.Paste) }
+            }
+        }
+        .Text { text } => {
+            a.log("text \"$text\"")
+            let c = a.grid.write(a.caret.1, a.caret.0, text, 0xFAFAFAu32, BG, 0u32)
+            a.caret = (c, a.caret.1)
+        }
+        .Composing { text } => {
+            a.log("composing \"$text\"")
+            a.preedit = move text
+        }
+        .Focus { on } => a.log("focus $on"),
+        .Info { info } => {
+            let cols = ((info.w - 2.0 * a.m.pad) / a.m.cw).to_u64()
+            let rows = ((info.h - 2.0 * a.m.pad) / a.m.ch).to_u64()
+            if cols >= 40u64 && rows >= 34u64 && (cols != a.grid.cols || rows != a.grid.rows) {
+                a.grid.resize(cols, rows)
+                a.log("resize ${cols}x$rows")
+            }
+        }
+        .Woken => {
+            a.wakes += 1u64
+            let _ = a.grid.write(0u64, 30u64, "woken by a thread: ${a.wakes}  ", 0xFCA5A5u32, BG, 0u32)
+        }
+    }
+}
+
+priv fn reply(e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Down { button, clicks } => .Send(Msg.Down { x: e.x, y: e.y, button, clicks }),
+        .Move => .Send(Msg.Drag { x: e.x, y: e.y }),
+        .Up { .. } => .Send(Msg.Up { x: e.x, y: e.y }),
+        .Wheel { dx, dy, precise } => .Send(Msg.Wheel { dx, dy, precise }),
+        .Key { key, repeat } => .Send(Msg.Key { key, mods: e.mods, repeat }),
+        .Text { text } => .Send(Msg.Text { text: text.clone() }),
+        .Composing { text, .. } => .Send(Msg.Composing { text: text.clone() }),
+        .Focus => .Send(Msg.Focus { on: true }),
+        .Blur => .Send(Msg.Focus { on: false }),
+        _ => .Pass,
+    }
+}
+
+fn draw(a: App, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(rgb(BG)), clip_children: true, pad: ui.Insets.all(a.m.pad) })
+    v.key(.Hotkey { id: WAKE_ID }, ui.Mods {}, Msg.Woken)
+    v.col("grid", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        for r in 0..a.grid.rows {
+            v.row_rev("r$r", a.grid.revs[r], ui.Box { w: .Fill, h: .Fixed { pt: a.m.ch } }) { mut v => row(mut v, a.grid, r, a.m) }
+        }
+    }
+    v.on_input() { move e => reply(e) }
+}
+
+priv struct Args { bench: u64, spread: u64 }
+
+priv fn args() -> Args needs { std.sys.Env } {
+    let out = Args { bench: 0u64, spread: 1u64 }
+    let words = std.os.args()
+    let i: u64 = 0u64
+    while i + 1u64 < words.len() {
+        let n = std.num.parse_u64(words[i + 1u64]) ?? 0u64
+        if words[i] == "--bench" { out.bench = n }
+        if words[i] == "--spread" && n > 0u64 { out.spread = n }
+        i += 1u64
+    }
+    out
+}
+
+/// Posts a wake a second from its own thread until told to stop.
+priv fn waker(host: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>) needs { Wake, std.sys.Clock } {
+    while !stop.load(.Acquire) {
+        std.sys.Clock.sleep(std.time.millis(1000))
+        let _ = Wake.post(host.load(.Acquire), ui.engine.EV_HOTKEY.to_u64(), 0u64, WAKE_ID.to_i64(), 0i64)
+    }
+}
+
+priv fn report(name: str, move ns: Vec<u64>) needs { std.sys.Stdio } {
+    ns.sort()
+    let n = ns.len()
+    if n == 0u64 { return }
+    let sum: u64 = 0u64
+    for x in ns { sum += x }
+    std.sys.Stdio.eprintln("$name: frames=$n mean=${sum / n / 1000u64}us p50=${ns[n / 2u64] / 1000u64}us p95=${ns[n * 95u64 / 100u64] / 1000u64}us max=${ns[n - 1u64] / 1000u64}us")
+}
+
+/// Copies the first line, or pastes at the caret.
+priv fn clipboard(mut a: App, mut r: ui.app.Runner<ui.app.Main, Msg>, want: Want) needs { ui.WindowHost } {
+    let note = ""
+    let pasted = ""
+    let _ = r.with_window(ui.app.MAIN) { mut sh =>
+        match want {
+            .Copy => {
+                let line = ""
+                for c in 0..a.grid.cols { line.push_scalar(a.grid.cells[c].cp) }
+                note = "copied: ${sh.clipboard_write(line.trim_end().clone())}"
+            }
+            .Paste => {
+                pasted = sh.clipboard_read() ?? ""
+                note = "pasted ${pasted.len()} bytes"
+            }
+        }
+    }
+    if !pasted.is_empty() {
+        let c = a.grid.write(a.caret.1, a.caret.0, pasted, 0xFAFAFAu32, BG, 0u32)
+        a.caret = (c, a.caret.1)
+    }
+    a.log(note)
+    r.invalidate_all()
+}
+
+priv fn run(opts: Args) -> u8 needs { ui.WindowHost, Wake, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let a = App { grid: Grid.new(200u64, 50u64), m: Metrics {}, caret: (2u64, 20u64), drag_to: (0u64, 0u64) }
+    a.demo()
+    let w = 200.0 * a.m.cw + 2.0 * a.m.pad
+    let h = 50.0 * a.m.ch + 2.0 * a.m.pad
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    r.font(REGULAR, "DejaVuSansMono")
+    r.font(BOLD_FACE, "DejaVuSansMono-Bold")
+    r.font(ITALIC_FACE, "DejaVuSansMono-Oblique")
+    r.font(BOLD_ITALIC_FACE, "DejaVuSansMono-BoldOblique")
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let host: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let turns: Vec<u64> = []
+    let draws: Vec<u64> = []
+    scope {
+        let task = fork { waker(host, stop) }
+        let n: u64 = 0u64
+        loop {
+            if opts.bench > 0u64 && n > 5u64 {
+                if n > opts.bench + 5u64 { r.request_quit() } else { a.churn(n, opts.spread); r.invalidate_all() }
+            }
+            let t0 = std.sys.Clock.now()
+            let d: u64 = 0u64
+            let more = r.next(mut a, { s, mut sh =>
+                sh.window(ui.app.MAIN, "gridproto", w, h)
+                sh.on_change({ info => Msg.Info { info } })
+                if opts.bench > 0u64 { sh.frame() }
+            }, { _, s, mut v =>
+                let d0 = std.sys.Clock.now()
+                draw(s, mut v)
+                d += std.sys.Clock.now() - d0
+            }, on)
+            if opts.bench > 0u64 && n > 5u64 && n <= opts.bench + 5u64 {
+                turns.push(std.sys.Clock.now() - t0)
+                draws.push(d)
+            }
+            n += 1u64
+            if !more { break }
+            if opts.bench == 0u64 { host.store(r.window_handle(ui.app.MAIN), .Release) }
+            if a.want is .Some(want) {
+                clipboard(mut a, mut r, want)
+                a.want = .None
+            }
+        }
+        stop.store(true, .Release)
+        std.tasks.Task.join_ok(move task)
+    }
+    report("turn (draw + layout + encode + present)", move turns)
+    report("draw closure", move draws)
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, Wake, std.tasks.PoolTasks } { run(args()) }
+}
