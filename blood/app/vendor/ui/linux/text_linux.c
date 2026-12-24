@@ -159,6 +159,8 @@ struct UiText {
     uint32_t     dirty_y0, dirty_y1;
     // Set when a glyph did not fit: the next frame starts the atlas over before it shapes.
     bool         atlas_full;
+    // Termy: how often the atlases started over.
+    uint64_t     epoch;
     hb_buffer_t *buf;
     Shaped       shaped[SHAPE_CAP];
 };
@@ -318,9 +320,12 @@ uint64_t blood_ui_add_font(const uint8_t *data, uint64_t len) {
 
 static void forget_glyphs(UiText *t) {
     memset(t->glyphs, 0, sizeof(t->glyphs));
-    memset(t->atlas, 0, (size_t)UI_ATLAS_DIM * UI_ATLAS_DIM);
+    // Termy: only the rows in use, so the rest of the atlas never takes memory.
+    uint32_t used = t->shelf_y + t->shelf_h < UI_ATLAS_DIM ? t->shelf_y + t->shelf_h : UI_ATLAS_DIM;
+    memset(t->atlas, 0, (size_t)used * UI_ATLAS_DIM);
     t->shelf_x = 1; t->shelf_y = 1; t->shelf_h = 0;
-    t->dirty_y0 = 0; t->dirty_y1 = UI_ATLAS_DIM;
+    t->dirty_y0 = 0; t->dirty_y1 = used;
+    t->epoch++;
     t->color_x = 1; t->color_y = 1; t->color_h = 0;
     t->atlas_full = false;
 }
@@ -1401,6 +1406,20 @@ const uint8_t *ui_text_atlas(const UiText *t) {
     return t ? t->atlas : NULL;
 }
 
+uint64_t ui_text_epoch(const UiText *t) { return t ? t->epoch : 0u; }
+
+void ui_text_retake(UiText *t) {
+    if (!t) return;
+    uint32_t used = t->shelf_y + t->shelf_h, color = t->color_y + t->color_h;
+    t->dirty_y0 = 0;
+    t->dirty_y1 = used < UI_ATLAS_DIM ? used : UI_ATLAS_DIM;
+    if (!t->color_atlas) return;
+    t->color_dirty_y0 = 0;
+    t->color_dirty_y1 = color < UI_COLOR_ATLAS_DIM ? color : UI_COLOR_ATLAS_DIM;
+}
+
+const uint8_t *ui_text_color_atlas(const UiText *t) { return t ? t->color_atlas : NULL; }
+
 // Termy: the rows of the colour atlas written since the last call, and its pixels.
 const uint8_t *ui_text_take_color(UiText *t, uint32_t *y0, uint32_t *y1) {
     if (!t || !t->color_atlas || t->color_dirty_y1 <= t->color_dirty_y0) return NULL;
@@ -1592,6 +1611,10 @@ bool ui_text_take_dirty(UiText *t, uint32_t *y0, uint32_t *y1) {
     errno = ENOSYS;
     return false;
 }
+
+uint64_t ui_text_epoch(const UiText *t) { (void)t; return 0u; }
+void ui_text_retake(UiText *t) { (void)t; }
+const uint8_t *ui_text_color_atlas(const UiText *t) { (void)t; return NULL; }
 
 const uint8_t *ui_text_atlas(const UiText *t) {
     (void)t;

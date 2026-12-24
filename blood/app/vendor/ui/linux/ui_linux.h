@@ -159,6 +159,11 @@ void           ui_text_destroy(UiText *t);
 void           ui_text_set_scale(UiText *t, float scale);
 // Starts the atlas over when the last frame filled it; call before a frame's first shape.
 void           ui_text_begin_frame(UiText *t);
+// Termy: changes each time the atlases start over, and every glyph moves.
+uint64_t       ui_text_epoch(const UiText *t);
+// Termy: both atlases are to be taken whole again, by a renderer that has neither.
+void           ui_text_retake(UiText *t);
+const uint8_t *ui_text_color_atlas(const UiText *t);
 bool           ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
 // Shapes the runs of one layer into glyphs from out[start], each glyph clipped by a rect this
 // appends to clips; answers how many glyphs it wrote.
@@ -201,6 +206,7 @@ typedef struct {
     void         *display;    // struct wl_display * or xcb_connection_t *
     void         *wl_surface; // struct wl_surface *
     uint32_t      xcb_window;
+    void         *wl_shm;     // Termy: struct wl_shm *, for pixels drawn on the CPU
 } UiSurface;
 
 // GPU (wgpu_linux.c, for shell_linux.c): instanced quads, glyphs, strokes and images through the
@@ -214,6 +220,16 @@ bool ui_gpu_post_next(UiGpu *g, UiLinuxPostPass fn, void *ctx);
 uint64_t blood_linux_post_next(uint64_t host, UiLinuxPostPass fn, void *ctx);
 
 UiGpu   *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale);
+// Termy: a window's first frames are drawn on the CPU while a thread makes the GPU, which draws from
+// the frame after it is there. Without a hardware GPU the CPU draws for good. UI_RENDERER overrides:
+// "gpu" waits for the GPU, a software one too; "cpu" never makes one; "handover" hands over to any.
+// 'wake' is called on that thread; ui_gpu_ready then answers true once, and the window wants a frame.
+void     ui_gpu_on_ready(UiGpu *g, void (*wake)(void *ctx), void *ctx);
+bool     ui_gpu_ready(UiGpu *g);
+// Termy: the display lost the window's pixels: the next frame sends all of them.
+void     ui_gpu_lost_pixels(UiGpu *g);
+// Termy: false when the last frame was the same as the one before it, and nothing went to the display.
+bool     ui_gpu_sent(const UiGpu *g);
 void     ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale);
 // Every slice is copied inside the call; answers the encode and submit time in microseconds.
 uint64_t ui_gpu_render(
