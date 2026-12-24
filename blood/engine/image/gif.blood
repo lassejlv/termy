@@ -1,0 +1,270 @@
+/// GIF decoding (87a and 89a): LZW, global and local color tables, interlacing, transparency
+/// and every disposal method, composed into full RGBA frames with their delays. Bounded by a
+/// side limit and a byte budget across all frames; frames past the budget are dropped.
+namespace engine.image.gif
+
+/// A decoded GIF: composed frames of `width` x `height` RGBA, each with its delay in ms.
+pub struct Gif {
+    width: u32,
+    height: u32,
+    frames: Vec<(Vec<u8>, u32)>,
+    /// Times to play (0: forever): once without a NETSCAPE2.0 extension, else its repeat
+    /// count plus the first play, as browsers do.
+    loops: u32,
+}
+
+@derive(Eq, Show)
+pub struct GifError { why: str }
+
+/// Browsers show frames that ask for 0-10 ms for 100 ms; so does this.
+const MIN_DELAY_MS: u32 = 20
+const DEFAULT_DELAY_MS: u32 = 100
+
+struct Reader { data: [u8], at: u64 = 0 }
+
+/// Steps over `n` bytes and returns where they start.
+priv fn Reader.bytes(mut r: Reader, n: u64) -> u64 fails { GifError } {
+    let from = r.at
+    if n > r.data.len() - from { fail GifError { why: "truncated" } }
+    r.at += n
+    from
+}
+
+priv fn Reader.u8(mut r: Reader) -> u8 fails { GifError } {
+    let at = r.bytes(1)?
+    r.data[at]
+}
+
+priv fn Reader.u16(mut r: Reader) -> u16 fails { GifError } {
+    let at = r.bytes(2)?
+    std.bytes.load_u16_le(r.data, at)
+}
+
+/// The data sub-blocks that follow, concatenated.
+priv fn Reader.sub_blocks(mut r: Reader, mut out: Vec<u8>, limit: u64) fails { GifError } {
+    loop {
+        let n = r.u8()?.to_u64()
+        if n == 0 { return }
+        let from = r.bytes(n)?
+        let take = std.num.min(n, limit.saturating_sub(out.len()))
+        if take > 0 {
+            if out.len() + take > out.cap() {
+                let capacity = std.num.min(std.num.max(out.cap().saturating_mul(2), out.len() + take), limit)
+                let grown: Vec<u8> = Vec.filled(capacity, 0)
+                grown.clear()
+                grown.push_bytes(out)
+                out = move grown
+            }
+            out.push_bytes(r.data[from..from + take])
+        }
+    }
+}
+
+/// The RGB triples of a color table, empty when `flags` says there is none.
+priv fn color_table(mut r: Reader, flags: u8) -> Vec<u8> fails { GifError } {
+    let table: Vec<u8> = []
+    if flags & 0x80 != 0 {
+        let n = 3 * (2u64 << (flags & 7).to_u32())
+        let from = r.bytes(n)?
+        table.push_bytes(r.data[from..from + n])
+    }
+    table
+}
+
+/// LZW-decodes `data` into at most `out.len()` color indices; returns how many were written.
+priv fn lzw(data: [u8], min_size: u8, mut out: [u8]) -> u64 fails { GifError } {
+    if min_size < 1 || min_size > 11 { fail GifError { why: "bad LZW code size" } }
+    let clear = 1u64 << min_size.to_u32()
+    let end = clear + 1
+    let prefix: [u16; 4096] = [0; 4096]
+    let suffix: [u8; 4096] = [0; 4096]
+    let first: [u8; 4096] = [0; 4096]
+    for i in 0..clear {
+        suffix[i] = i.to_u8()
+        first[i] = i.to_u8()
+    }
+    let stack: Vec<u8> = Vec.with_capacity(4096)
+    let size = min_size.to_u32() + 1
+    let next = end + 1
+    let prev: Option<u64> = .None
+    let acc: u32 = 0
+    let bits: u32 = 0
+    let at: u64 = 0
+    let written: u64 = 0
+    while written < out.len() {
+        while bits < size {
+            if at >= data.len() { return written }
+            acc |= data[at].to_u32() << bits
+            bits += 8
+            at += 1
+        }
+        let code = (acc & ((1u32 << size) - 1)).to_u64()
+        acc >>= size
+        bits -= size
+        if code == clear {
+            size = min_size.to_u32() + 1
+            next = end + 1
+            prev = .None
+            continue
+        }
+        if code == end { break }
+        let .Some(p) = prev else {
+            if code >= clear { fail GifError { why: "bad first LZW code" } }
+            out[written] = code.to_u8()
+            written += 1
+            prev = .Some(code)
+            continue
+        }
+        let known = code < next
+        if !known && code != next { fail GifError { why: "bad LZW code" } }
+        let head = if known { code } else { p }
+        stack.clear()
+        if !known { stack.push(first[p]) }
+        let c = head
+        while c >= clear {
+            stack.push(suffix[c])
+            c = prefix[c].to_u64()
+        }
+        stack.push(c.to_u8())
+        if next < 4096 {
+            prefix[next] = p.to_u16()
+            suffix[next] = first[head]
+            first[next] = first[p]
+            next += 1
+            if next == 1u64 << size && size < 12 { size += 1 }
+        }
+        let count = std.num.min(stack.len(), out.len() - written)
+        for i in 0..count { out[written + i] = stack[stack.len() - 1 - i] }
+        written += count
+        prev = .Some(code)
+    }
+    written
+}
+
+/// Graphic control extension state for the next image.
+@derive(Copy)
+struct Control { disposal: u8 = 0, transparent: Option<u8> = .None, delay_ms: u32 = 0 }
+
+/// Where a frame lies on the canvas.
+@derive(Copy)
+struct Area { left: u64, top: u64, w: u64, h: u64 }
+
+pub fn decode(data: [u8], max_side: u32, max_bytes: u64) -> Gif fails { GifError } {
+    let r = Reader { data }
+    let magic = r.bytes(6)?
+    if !data[magic..].starts_with(b"GIF87a") && !data[magic..].starts_with(b"GIF89a") { fail GifError { why: "not a GIF" } }
+    let width = r.u16()?.to_u32()
+    let height = r.u16()?.to_u32()
+    if width == 0 || height == 0 || width > max_side || height > max_side { fail GifError { why: "bad size" } }
+    let size = width.to_u64() * height.to_u64() * 4
+    if size > max_bytes { fail GifError { why: "too large" } }
+    let table_flags = r.u8()?
+    let _ = r.bytes(2)?
+    let global = color_table(mut r, table_flags)?
+    let canvas: Vec<u8> = Vec.filled(size, 0)
+    let frames: Vec<(Vec<u8>, u32)> = []
+    let loops: u32 = 1
+    let control = Control {}
+    let indices: Vec<u8> = []
+    let lzw_data: Vec<u8> = []
+    loop {
+        let introducer = r.u8() catch { GifError { .. } => break }
+        if introducer == 0x21 {
+            let label = r.u8()?
+            let block: Vec<u8> = []
+            r.sub_blocks(mut block, 64)?
+            if label == 0xf9 && block.len() >= 4 {
+                let delay = std.bytes.load_u16_le(block, 1).to_u32() * 10
+                control = Control {
+                    disposal: block[0] >> 2 & 7,
+                    transparent: if block[0] & 1 != 0 { .Some(block[3]) } else { .None },
+                    delay_ms: if delay < MIN_DELAY_MS { DEFAULT_DELAY_MS } else { delay },
+                }
+            } else if label == 0xff && block.view_of().starts_with(b"NETSCAPE2.0") && block.len() >= 14 {
+                let repeats = std.bytes.load_u16_le(block, 12).to_u32()
+                loops = if repeats == 0 { 0 } else { repeats + 1 }
+            }
+            continue
+        }
+        if introducer != 0x2c { break }
+        let left = r.u16()?.to_u64()
+        let top = r.u16()?.to_u64()
+        let w = r.u16()?.to_u64()
+        let h = r.u16()?.to_u64()
+        if w == 0 || h == 0 || left + w > width.to_u64() || top + h > height.to_u64() {
+            fail GifError { why: "bad frame rectangle" }
+        }
+        let area = Area { left, top, w, h }
+        let pixels = w * h
+        let frame_cost = size.saturating_add(std.mem.size_of<engine.image.store.Frame>())
+        // Include the working canvas, disposal backup and index buffer.
+        let scratch = size.saturating_mul(if control.disposal == 3 { 2 } else { 1 })
+            .saturating_add(std.num.max(pixels, indices.cap()))
+        if frames.len() >= engine.image.store.MAX_FRAMES || frames.len() + 1 > max_bytes.saturating_sub(scratch) / frame_cost {
+            break
+        }
+        let flags = r.u8()?
+        let local = color_table(mut r, flags)?
+        let min_size = r.u8()?
+        lzw_data.clear()
+        let available = max_bytes - scratch - (frames.len() + 1) * frame_cost
+        if lzw_data.cap() > available { lzw_data = [] }
+        r.sub_blocks(mut lzw_data, available.saturating_add(1))?
+        if lzw_data.len() > available { break }
+        if indices.cap() < pixels {
+            indices = Vec.filled(pixels, 0)
+        } else {
+            indices.clear()
+            indices.resize_u8(pixels, 0)
+        }
+        let into = indices.view_of_mut()
+        let n = lzw(lzw_data, min_size, mut into)?
+        for i in n..pixels { indices[i] = control.transparent ?? 0 }
+        let saved: Option<Vec<u8>> = if control.disposal == 3 { .Some(copy(canvas)) } else { .None }
+        if local.is_empty() {
+            paint(mut canvas, width.to_u64(), indices, area, global, control.transparent, flags & 0x40 != 0)
+        } else {
+            paint(mut canvas, width.to_u64(), indices, area, local, control.transparent, flags & 0x40 != 0)
+        }
+        frames.push((copy(canvas), control.delay_ms))
+        if control.disposal == 2 {
+            for y in top..top + h {
+                for i in 4 * (y * width.to_u64() + left)..4 * (y * width.to_u64() + left + w) { canvas[i] = 0 }
+            }
+        }
+        if move saved is .Some(before) { canvas = move before }
+        control = Control {}
+    }
+    if frames.is_empty() { fail GifError { why: "no image" } }
+    Gif { width, height, frames, loops }
+}
+
+/// `.clone()` and `with_capacity` round the capacity up to a power of two; the budget counts it.
+priv fn copy(canvas: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(canvas.len(), 0)
+    out.copy_from_slice(0, canvas, 0, canvas.len())
+    out
+}
+
+/// Draws the frame `indices` over the canvas, which holds all of `area`.
+priv fn paint(mut canvas: Vec<u8>, width: u64, indices: Vec<u8>, area: Area, table: Vec<u8>, transparent: Option<u8>, interlaced: bool) {
+    // Rows in the order the image stores them: (first, step) of each pass.
+    let passes: [(u64, u64); 4] = if interlaced { [(0, 8), (4, 8), (2, 4), (1, 2)] } else { [(0, 1), (area.h, 1), (area.h, 1), (area.h, 1)] }
+    // Packed RGBA; indices past the table are black.
+    let colors: [u32; 256] = [0xff00_0000; 256]
+    for i in 0..table.len() / 3 { colors[i] |= std.bytes.load_u24_le(table, 3 * i) }
+    let from: u64 = 0
+    for pass in passes {
+        let y = pass.0
+        while y < area.h {
+            let at = 4 * ((area.top + y) * width + area.left)
+            for x in 0..area.w {
+                let index = indices[from + x]
+                if transparent is .Some(t) && t == index { continue }
+                canvas.put_u32_le(at + 4 * x, colors[index.to_u64()])
+            }
+            from += area.w
+            y += pass.1
+        }
+    }
+}

@@ -148,10 +148,10 @@ priv fn frame(seg: [u8], progressive: bool, max_side: u32, max_bytes: u64) -> Fr
     for c in comps { blocks += mcux * c.h * mcuy * c.v }
     // Coefficients take 128 bytes a block, about twice the pixels' RGBA for 4:4:4 images.
     if blocks * 128 > max_bytes.saturating_mul(2).saturating_add(1 << 20) { fail JpegError { why: "too large" } }
-    for i in 0..comps.len() {
-        comps[i].bw = mcux * comps[i].h
-        comps[i].bh = mcuy * comps[i].v
-        comps[i].coefs = Vec.filled(comps[i].bw * comps[i].bh, [0; 64])
+    for c in mut comps {
+        c.bw = mcux * c.h
+        c.bh = mcuy * c.v
+        c.coefs = Vec.filled(c.bw * c.bh, [0; 64])
     }
     Frame { visits_left: std.num.min(blocks * 32, 64 << 20), width, height, progressive, comps, hmax, vmax, mcux, mcuy }
 }

@@ -1,0 +1,126 @@
+/// JPEG and GIF decoding against what PIL (libjpeg-turbo, its GIF composer) makes of the same
+/// files: every sampling, grayscale, progressive, optimized tables, Adobe CMYK, EXIF
+/// orientation; still, interlaced and animated GIFs with each disposal and local tables.
+namespace engine.image.tests.codecs
+
+pub struct Case { name: str, data: Vec<u8>, size: (u32, u32), frames: Vec<(Vec<u8>, u32)> }
+
+/// A fixture file being read.
+pub struct Blob { data: Vec<u8>, at: u64 = 0 }
+
+pub fn Blob.left(b: Blob) -> u64 { b.data.len() - b.at }
+
+pub fn Blob.take(mut b: Blob, n: u64) -> Vec<u8> {
+    b.at += n
+    b.data.slice(b.at - n, b.at)
+}
+
+pub fn Blob.number(mut b: Blob) -> u32 {
+    b.at += 4
+    std.bytes.load_u32_le(b.data, b.at - 4)
+}
+
+pub fn cases() -> Vec<Case> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let blob = Blob { data: engine.tests.common.fixture("tests/data/images/codec-fixtures.bin")? }
+    let out: Vec<Case> = []
+    while blob.left() > 0 {
+        let n = blob.take(1)[0].to_u64()
+        let name = blob.take(n).to_str()?
+        let len = blob.number().to_u64()
+        let width = blob.number()
+        let height = blob.number()
+        let data = blob.take(len)
+        let frames: Vec<(Vec<u8>, u32)> = []
+        for _ in 0..blob.number() {
+            let delay = blob.number()
+            let size = blob.number().to_u64()
+            frames.push((blob.take(size), delay))
+        }
+        out.push(Case { name, data, size: (width, height), frames })
+    }
+    out
+}
+
+/// The largest channel difference and how many channel values differ by more than 1.
+priv fn compare(a: [u8], b: [u8]) -> (u8, u64) {
+    assert a.len() == b.len()
+    let worst: u8 = 0
+    let off: u64 = 0
+    for i in 0..a.len() {
+        let d = std.num.max(a[i], b[i]) - std.num.min(a[i], b[i])
+        worst = std.num.max(worst, d)
+        if d > 1 { off += 1 }
+    }
+    (worst, off)
+}
+
+test "jpegs decode like libjpeg" {
+    provide { std.sys.Host } {
+        let seen: u64 = 0
+        for case in cases()? {
+            if !case.name.starts_with("jpeg:") { continue }
+            let img = engine.image.jpeg.decode(case.data, 10_000, 1 << 26)?
+            assert (img.width, img.height) == case.size
+            let (worst, off) = compare(img.rgba, case.frames[0].0)
+            std.sys.Stdio.eprintln("${case.name}: worst $worst, $off values off by more than 1")
+            assert worst <= 3 && off * 100 <= img.rgba.len()
+            seen += 1
+        }
+        assert seen >= 12
+    }
+}
+
+test "gifs compose like pil" {
+    provide { std.sys.Host } {
+        let seen: u64 = 0
+        for case in cases()? {
+            if !case.name.starts_with("gif:") { continue }
+            std.sys.Stdio.eprintln(case.name)
+            let img = engine.image.gif.decode(case.data, 10_000, 1 << 26)?
+            assert (img.width, img.height) == case.size
+            assert img.frames.len() == case.frames.len()
+            for i in 0..img.frames.len() {
+                assert img.frames[i].0 == case.frames[i].0
+                if case.frames.len() > 1 {
+                    assert (i, img.frames[i].1) == (i, std.num.max(case.frames[i].1, 20))
+                }
+            }
+            seen += 1
+        }
+        assert seen == 5
+    }
+}
+
+priv fn jpeg_error(data: [u8], max_side: u32, max_bytes: u64) -> str {
+    let _ = engine.image.jpeg.decode(data, max_side, max_bytes) catch {
+        engine.image.jpeg.JpegError { why } => return why
+    }
+    ""
+}
+
+priv fn gif_error(data: [u8], max_side: u32, max_bytes: u64) -> str {
+    let _ = engine.image.gif.decode(data, max_side, max_bytes) catch {
+        engine.image.gif.GifError { why } => return why
+    }
+    ""
+}
+
+test "hostile sizes are refused" {
+    provide { std.sys.Host } {
+        let tiny = b"GIF89a\x01\0\x01\0\0\0\0\x2c\0\0\0\0\xff\xff\xff\xff\0\x02\0\x3b"
+        assert gif_error(tiny, 10_000, 1 << 20) == "bad frame rectangle"
+        let all = cases()?
+        let .Some(found) = all.find_index({ c => c.name == "jpeg:444" }) else { assert false; return }
+        let data = all[found].data.clone()
+        assert jpeg_error(data, 16, 1 << 20) != ""
+        assert jpeg_error(data, 100, 100) != ""
+        assert jpeg_error(data[..data.len() / 2], 100, 1 << 20) == ""
+        let marker = std.bytes.find(data, 0, data.len(), [0xff, 0xc0])
+        let length = std.bytes.load_u16_be(data, marker + 2).to_u64()
+        let duplicate = data.slice(0, marker)
+        duplicate.push_bytes(data[marker..marker + 2 + length])
+        duplicate.push_bytes(data[marker..])
+        assert jpeg_error(duplicate, 100, 1 << 20) == "duplicate frame"
+        assert jpeg_error(b"\xff\xd8\xff\xd9", 100, 1 << 20) != ""
+    }
+}

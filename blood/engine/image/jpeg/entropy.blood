@@ -209,7 +209,7 @@ pub fn ac_first(mut bits: Bits, mut block: [i16; 64], ac: Huffman, mut scan: Sca
     }
 }
 
-/// One more bit of a coefficient that is not zero yet has bits left.
+/// Reads the correction bit of a coefficient that is already set.
 @inline
 priv fn refine(mut bits: Bits, mut block: [i16; 64], at: u64, p1: i32) {
     let coef = block[at].to_i32()
