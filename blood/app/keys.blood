@@ -382,6 +382,19 @@ priv fn named(key: ui.KeyIn, mods: Mods, input: Input) -> Option<Key> {
     })
 }
 
+/// Shows or hides the tabs' numbers, and finds the link under the pointer again, when a modifier
+/// was pressed or released. Returns whether either changed.
+priv fn follow_modifier(mut s: app.app.Term, ev: KeyEvent) -> bool needs { app.tx.Sys } {
+    let .Modifier { modifier, pressed } = ev.key else { return false }
+    let hints = tab_hints(s.config, ev.mods, modifier, pressed)
+    let hinted = hints != s.tab_hints
+    s.tab_hints = hints
+    let held = app.links.held(s.config.links.open_modifier, ev.mods, .Some((modifier, pressed)))
+    let cell = s.pane().pointer.hovered
+    let relinked = s.detect_hover(cell, held)
+    hinted || relinked
+}
+
 test "a taken key is forgotten by its release, wherever its character went" {
     let t = Taken {}
     let at: Option<Physical> = .Some(.Char('c'))

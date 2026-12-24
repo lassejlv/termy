@@ -97,6 +97,36 @@ pub fn open(uri: str, mut tx: app.tx.Tx) needs { app.tx.Sys } {
     tx.open_url(uri)
 }
 
+/// Pointer motion with no button held: the link under it, and reports in any-event mode
+/// (1003). Only a change of hovered link redraws anything.
+pub fn on_move(mut s: app.app.Term, x: f32, y: f32, held: app.keys.Mods, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let at = s.here()
+    let revealed = s.tabs[s.active].panes[at].pointer.hidden
+    s.tabs[s.active].panes[at].pointer.hidden = false
+    let _ = s.report(.Motion, .None, x, y, mods(held))
+    let cell = s.cell_at(x, y)
+    if !revealed && s.pane().pointer.hovered == .Some(cell) { return }
+    s.tabs[s.active].panes[at].pointer.hovered = .Some(cell)
+    let _ = s.detect_hover(.Some(cell), app.links.held(s.config.links.open_modifier, held, .None))
+    let link = s.link_at(cell)
+    if link == s.pane().hover { return }
+    s.tabs[s.active].panes[at].hover = move link
+    let _ = s.refresh(.Keep, true)
+}
+
+/// The pointer left the terminal: nothing is hovered.
+pub fn on_leave(mut s: app.app.Term) needs { app.tx.Sys } {
+    let _ = s.detect_hover(.None, false)
+    let at = s.here()
+    if s.tabs[s.active].panes[at].pointer.hidden && s.with_terminal({ mut t => t.pointer_mode() }) != .Some(.Hidden) {
+        s.tabs[s.active].panes[at].pointer.hidden = false
+    }
+    if s.pane().hover is .None && s.pane().pointer.hovered is .None { return }
+    s.tabs[s.active].panes[at].pointer.hovered = .None
+    s.tabs[s.active].panes[at].hover = .None
+    let _ = s.refresh(.Keep, true)
+}
+
 /// A turn of the wheel (`dy` below zero is up, in lines of the wheel) or travel on a trackpad
 /// (`precise`, in points).
 @derive(Copy)
@@ -106,6 +136,39 @@ pub struct Wheel { x: f32, y: f32, dx: f32, dy: f32, precise: bool, mods: app.ke
 const NOTCH: f32 = 24.0
 /// Points a notch is worth sideways, as in Rune.
 const NOTCH_SIDEWAYS: f32 = if std.os.macos() { 40.0 } else { 120.0 }
+
+/// The wheel: reports to an application that asked for the mouse (Shift scrolls instead,
+/// unless it asked for Shift too), cursor keys on the alternate screen under alternate scroll
+/// (1007), history otherwise. A notch moves `[mouse] scroll_multiplier` lines, or one report; a
+/// trackpad one line, or one report, per cell of travel. Sideways travel is reported only.
+pub fn on_wheel(mut s: app.app.Term, ev: Wheel) needs { app.tx.Sys } {
+    let modes = s.pane().modes
+    let m = s.pane().metrics
+    let reporting = modes.mouse != .None && !s.shift_selects(ev.mods.shift)
+    // The host's sign follows the viewport; ours the content: up, into history, is positive.
+    let ticks = -ev.dy / NOTCH
+    let lines = if ev.precise { -ev.dy / m.cell_h } else if reporting { ticks } else { ticks * s.config.mouse.scroll_multiplier }
+    // Shift turns a notched wheel sideways, off macOS.
+    let turned = ev.mods.shift && !ev.mods.ctrl && !ev.precise && ev.dx == 0.0 && !std.os.macos()
+    let dx = if turned { ev.dy } else { ev.dx }
+    let across = if ev.precise { -dx } else { -dx / NOTCH * NOTCH_SIDEWAYS }
+    let columns: f32 = if reporting { across / m.cell_w } else { 0.0 }
+    let at = s.here()
+    let down = s.tabs[s.active].panes[at].pointer.wheel + lines
+    let over = s.tabs[s.active].panes[at].pointer.wheel_x + columns
+    let n = down.trunc().to_i64()
+    let sideways = over.trunc().to_i64()
+    s.tabs[s.active].panes[at].pointer.wheel = down - down.trunc()
+    s.tabs[s.active].panes[at].pointer.wheel_x = over - over.trunc()
+    if n == 0 && sideways == 0 { return }
+    if reporting {
+        for _i in 0..n.unsigned_abs() { let _ = s.report(.Press, .Some(if n > 0 { .WheelUp } else { .WheelDown }), ev.x, ev.y, mods(ev.mods)) }
+        for _i in 0..sideways.unsigned_abs() { let _ = s.report(.Press, .Some(if sideways > 0 { .WheelLeft } else { .WheelRight }), ev.x, ev.y, mods(ev.mods)) }
+        return
+    }
+    let sent = s.send_with { modes, mut out => { let _ = engine.input.encode_scroll(n.to_i32(), modes, mut out) } }
+    if !sent { let _ = s.refresh(.By(n), false) }
+}
 
 test "only links with a known scheme and something after it open" {
     assert openable("https://x.dev") && openable("FILE:///tmp") && openable("mailto:a")
@@ -176,6 +239,32 @@ pub fn Term.autoscroll(mut s: Term, y: f32) -> i64 needs { app.tx.Sys } {
     if lines > 0.0 && offset < history || lines < 0.0 && offset > 0 {
         std.num.clamp(lines, -app.mouse.AUTOSCROLL_MAX, app.mouse.AUTOSCROLL_MAX).to_i64()
     } else { 0 }
+}
+
+/// Sends a mouse report for the point `(x, y)` if the application asked for this kind;
+/// false otherwise. Motion within the cell (or pixel, under 1016) last reported is dropped.
+pub fn Term.report(mut s: Term, action: engine.input.MouseAction, button: Option<engine.input.MouseButton>, x: f32, y: f32, mods: engine.input.Mods) -> bool needs { app.tx.Sys } {
+    let (col, row) = s.cell_at(x, y)
+    let pad = s.pane().metrics.pad
+    let ev = engine.input.MouseEvent {
+        action, button, col, row, mods
+        pixel: .Some((((x - pad.0) * s.scale).floor().to_i32(), ((y - pad.1) * s.scale).floor().to_i32()))
+    }
+    let at = s.here()
+    let out = std.mem.take(mut s.tabs[s.active].panes[at].pointer.report)
+    out.clear()
+    let tracker = s.tabs[s.active].panes[at].pointer.tracker
+    let changed = false
+    let sent = s.with_terminal { mut t =>
+        if t.locator_event(ev) { true }
+        else if t.mouse_highlight(ev) { changed = true; true }
+        else { tracker.encode(ev, t.input_modes(), mut out) }
+    }
+    s.tabs[s.active].panes[at].pointer.tracker = tracker
+    if !out.is_empty() { s.tabs[s.active].panes[at].backend.write(out) }
+    s.tabs[s.active].panes[at].pointer.report = move out
+    if changed { let _ = s.refresh(.Keep, false) }
+    sent == .Some(true)
 }
 
 /// Shift selects instead of reporting, unless the application asked for Shift+mouse

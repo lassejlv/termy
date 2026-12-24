@@ -7,6 +7,42 @@ namespace app.app
 const FONT_SIZE_MIN: f32 = 4.0
 const FONT_SIZE_MAX: f32 = 200.0
 
+/// Scrolls the view by `pages` screens; positive goes back in history.
+priv fn Term.page(mut s: Term, pages: i64) needs { app.tx.Sys } {
+    let rows = s.pane().size.1.to_i64()
+    let _ = s.refresh(.By(pages * std.num.max(rows - 1, 1)), false)
+}
+
+/// Puts the previous or next prompt (OSC 133) at the top of the screen; past the newest
+/// one, the view goes back to the bottom.
+priv fn Term.jump_prompt(mut s: Term, direction: engine.search.Direction) needs { app.tx.Sys } {
+    let found = s.with_terminal({ mut t => t.prompt_line(.Some(t.viewport_line(0)), direction) }) ?? .None
+    let view: View = if found is .Some(line) { .Line(line) } else if direction is .Forward { .Bottom } else { .Keep }
+    let _ = s.refresh(view, false)
+}
+
+/// Selects every line of the scrollback and the screen, offered as the primary selection.
+priv fn Term.select_all(mut s: Term, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let selected = s.with_terminal { mut t =>
+        let (first, end) = t.lines()
+        if first < end {
+            t.select(engine.search.Point { line: first, col: 0 }, .Line)
+            t.select_to(engine.search.Point { line: end - 1, col: 0 })
+        }
+        first < end
+    }
+    if selected != .Some(true) { return }
+    let _ = s.refresh(.Keep, true)
+    tx.offer_primary_selection(s.selected_text())
+}
+
+/// Selects the output of the newest command the shell marked (OSC 133), whole lines, and
+/// brings its first line into view.
+priv fn Term.select_last_output(mut s: Term) needs { app.tx.Sys } {
+    let found: Option<View> = s.with_terminal({ mut t => select_output(mut t) }) ?? .None
+    if found is .Some(view) { let _ = s.refresh(view, false) }
+}
+
 priv fn select_output(mut t: engine.terminal.Terminal) -> Option<View> {
     let .Some(command) = t.last_command() else { return .None }
     let (first, end) = (command.output_start, command.output_end)

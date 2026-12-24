@@ -49,6 +49,63 @@ priv fn command_running(t: engine.terminal.Terminal, before: Option<bool>) -> Op
     if t.prompt_line(.None, .Backward) is .Some(_) { .Some(false) } else { .None }
 }
 
+/// Reads pane `p` of tab `t`.
+priv fn read(mut s: app.app.Term, t: u64, p: u64, alone: bool, mut asked: Asked, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let id = s.tabs[t].panes[p].id
+    let before = s.tabs[t].panes[p].command_running
+    let .Some(seen) = s.tabs[t].panes[p].backend.with_terminal({ mut t => look(mut t, before) }) else { return }
+    let Seen { rings, events, line, at_prompt, running } = move seen
+    let moved = false
+    let request: Option<(u16, u16)> = .None
+    for event in move events {
+        match move event {
+            .Bell => if rings { asked.bells.push(id) }
+            .Badge(text) => { s.tabs[t].panes[p].badge = move text; asked.restyled = true }
+            .TabColor(color) => { s.tabs[t].panes[p].tab_color = color; asked.restyled = true }
+            .FontChange(font) => asked.fonts.push((id, move font))
+            .Attention(a) => asked.attention.push((id, a))
+            .Cwd(path) => {
+                if t == s.active && id == s.tabs[t].focus { tx.set_represented_file(path) }
+                s.tabs[t].panes[p].cwd = .Some(move path)
+                asked.titled = true
+                moved = true
+            }
+            .Title(text) => {
+                app.title.set(mut s.tabs[t].panes[p], text, s.config.tabs)
+                asked.titled = true
+                moved = true
+            }
+            .ClipboardStore { selection, data } => if selection == 'c' && s.config.clipboard.write { asked.copied = .Some(std.text.from_utf8_lossy(data)) }
+            .ClipboardLoad { selection } => if s.config.clipboard.read is .Allow { asked.reads.push((id, selection, false)) }
+            .ClipboardReadRequest { selection } => if s.config.clipboard.read is .Ask { asked.reads.push((id, selection, true)) }
+            .Progress(p) => asked.progress.push((id, p))
+            .DesktopNotification(n) => asked.notes.push((id, .Show(n.get())))
+            .CloseNotification { .. } => asked.notes.push((id, .Close))
+            .NotificationsAliveQuery { id: query } => asked.notes.push((id, .Alive(move query)))
+            .ProgramStatus => if asked.statuses.is_empty() || asked.statuses[asked.statuses.len() - 1] != id { asked.statuses.push(id) }
+            .PointerShape(shape) => { s.tabs[t].panes[p].pointer_shape = shape; asked.shaped = true }
+            .ResizeRequest { cols, rows } => request = .Some((cols, rows))
+            .Notification { title, body } => { asked.notified.push(id); asked.messages.push((id, move title, move body)) }
+            .WindowOp(_) | .UserVar { .. } | .RemoteHost(_) | .LogFile(_) | .Logging(_) | .AppId(_) | .ClipboardWrite
+                | .ClipboardMimeRead | .FileDownload { .. } | .Contexts => {}
+        }
+    }
+    if moved || line != s.tabs[t].panes[p].command_line || at_prompt != s.tabs[t].panes[p].at_prompt {
+        if running != before || line != s.tabs[t].panes[p].command_line { asked.titled = true }
+        s.tabs[t].panes[p].command_running = running
+        s.tabs[t].panes[p].command_line = move line
+        s.tabs[t].panes[p].at_prompt = at_prompt
+    }
+    // Only a window showing one pane follows a program's resize; elsewhere the screen goes back
+    // to the pane's grid.
+    if request is .Some(size) {
+        if alone { asked.resize = .Some(size) } else {
+            let metrics = s.tabs[t].panes[p].metrics
+            s.tabs[t].panes[p].send_size(metrics, s.scale, true)
+        }
+    }
+}
+
 namespace app.app
 
 /// Whether pane `id` is in the current tab and shown.
@@ -60,6 +117,26 @@ pub fn Term.flash(mut s: Term, on: bool) {
         w.flash = .Some(on)
         s.window = .Some(move w)
     }
+}
+
+/// A program resized the screen to `cols` x `rows` (DECCOLM, DECSCPP or XTWINOPS 8, which
+/// the engine allows only under DEC mode 40). The window follows when a window that size fits
+/// on one of the displays at the current font size, and the next layout resizes the pty to
+/// match; otherwise (or with no display known) the screen goes back to the pane's grid.
+pub fn Term.program_resize(mut s: Term, cols: u16, rows: u16, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let (w, h) = s.pane().metrics.window_size(cols, rows)
+    let h = h + s.area_top
+    let fits = false
+    for (dw, dh, dscale) in tx.displays {
+        let scale = std.num.max(dscale, 1.0)
+        if w <= dw / scale && h <= dh / scale { fits = true }
+    }
+    if fits { tx.resize_window(w, h) } else {
+        let at = s.here()
+        let metrics = s.pane().metrics
+        s.tabs[s.active].panes[at].send_size(metrics, s.scale, true)
+    }
+    let _ = s.refresh(.Keep, true)
 }
 
 /// Ends the visual bell once its time is up.

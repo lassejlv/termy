@@ -174,6 +174,20 @@ pub fn Term.find_pane(s: Term, id: u32) -> Option<(u64, u64)> {
     .None
 }
 
+/// Brings the input pane's screen up to date with its terminal, moving the view first.
+/// Returns whether anything drawn changed.
+pub fn Term.refresh(mut s: Term, view: View, full: bool) -> bool needs { app.tx.Sys } {
+    let at = s.here()
+    let id = s.tabs[s.active].panes[at].id
+    let several = s.tabs[s.active].panes.len() > 1 && !s.tabs[s.active].is_zoomed()
+    let with = app.pane.Drawing {
+        theme: s.theme().to_owned(), blink_off: s.text_blink_off
+        cell_alpha: if s.config.window.opacity_cells { std.num.clamp(s.config.window.opacity, 0.0, 1.0) } else { 1.0 }
+        fade: if id != s.tabs[s.active].focus && several { app.focus.fade(s.config.window) } else { Option<app.focus.Fade>.None }
+    }
+    s.tabs[s.active].panes[at].refresh(s.fonts, with, view, full)
+}
+
 /// Encodes with `f`, under the terminal's current input modes, into the scratch buffer and
 /// writes the result to the input pane's shell. Returns whether there was anything to write.
 pub fn Term.send_with(mut s: Term, f: |engine.input.InputModes, mut Vec<u8>| -> ()) -> bool needs { app.tx.Sys } {
@@ -186,6 +200,38 @@ pub fn Term.send_with(mut s: Term, f: |engine.input.InputModes, mut Vec<u8>| -> 
     if sent { s.tabs[s.active].panes[at].backend.write(out) }
     s.out = move out
     sent
+}
+
+/// [`Term.send_with`] for typed input (a key, a paste, an input method's text), which
+/// brings the view back to the bottom as in other terminals. Reports (focus, mouse) leave
+/// a scrolled-back view where it is.
+pub fn Term.type_with(mut s: Term, f: |engine.input.InputModes, mut Vec<u8>| -> ()) needs { app.tx.Sys } {
+    if s.send_with(f) { let _ = s.refresh(.Bottom, false) }
+}
+
+/// Writes `key` to the input pane's shell as its terminal encodes it (its modes, and the
+/// strings a program defined for it with DECUDK), bringing the view back to the bottom.
+pub fn Term.type_key(mut s: Term, key: engine.input.KeyEvent) needs { app.tx.Sys } {
+    let out = std.mem.take(mut s.out)
+    out.clear()
+    let at = s.here()
+    let hides = key.action != .Release && !(key.key is .Modifier(_))
+    let seen = s.tabs[s.active].panes[at].backend.with_terminal { mut t =>
+        t.encode_key(key, mut out)
+        (t.input_modes(), t.pointer_mode())
+    }
+    if seen is .Some((modes, pointer)) {
+        s.tabs[s.active].panes[at].modes = modes
+        if !out.is_empty() && hides {
+            s.tabs[s.active].panes[at].pointer.hidden = match pointer {
+                .Never => false, .UnlessTracking => modes.mouse == .None, .Always | .Hidden => true
+            }
+        }
+    } else { engine.input.encode_key(key, s.tabs[s.active].panes[at].modes, mut out) }
+    let sent = !out.is_empty()
+    if sent { s.tabs[s.active].panes[at].backend.write(out) }
+    s.out = move out
+    if sent { let _ = s.refresh(.Bottom, false) }
 }
 
 /// Restarts the cursor's blink, shown.
@@ -222,6 +268,16 @@ pub fn Term.selection(mut s: Term) -> Option<engine.selection.Selection> needs {
 /// The absolute point of viewport cell `(col, row)`.
 pub fn Term.point(mut s: Term, col: u16, row: u16) -> Option<engine.search.Point> needs { app.tx.Sys } {
     s.with_terminal { mut t => engine.search.Point { line: t.viewport_line(row), col } }
+}
+
+pub fn Term.select_start(mut s: Term, at: engine.search.Point, mode: engine.selection.SelectionMode) needs { app.tx.Sys } {
+    let _ = s.with_terminal { mut t => t.select(at, mode) }
+    let _ = s.refresh(.Keep, false)
+}
+
+pub fn Term.select_extend(mut s: Term, to: engine.search.Point) needs { app.tx.Sys } {
+    let _ = s.with_terminal { mut t => t.select_to(to) }
+    let _ = s.refresh(.Keep, false)
 }
 
 /// Half a blink cycle, in seconds.

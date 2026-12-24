@@ -206,6 +206,30 @@ test "home expands" {
 
 namespace app.app
 
+/// Detects the link at viewport cell `cell` while `held`, else drops it. Returns whether
+/// the underlined link (then the rows are refreshed) or the held state changed.
+pub fn Term.detect_hover(mut s: Term, cell: Option<(u16, u16)>, held: bool) -> bool needs { app.tx.Sys } {
+    let options = s.detect_options()
+    let found: Option<engine.detect.Detected> = .None
+    if cell is .Some((col, row)) && held && (options.urls || options.paths) { found = s.detect(col, row, options) }
+    let at = s.here()
+    let held = held && cell is .Some(_)
+    let toggled = s.tabs[s.active].panes[at].links.held != held
+    s.tabs[s.active].panes[at].links.held = held
+    if found == s.tabs[s.active].panes[at].links.detected { return toggled }
+    let changed = s.tabs[s.active].panes[at].links.link is .Some(_)
+    s.tabs[s.active].panes[at].links.link = .None
+    s.tabs[s.active].panes[at].links.detected = found.clone()
+    if move found is .Some(d) {
+        if d.kind is .Url {
+            s.tabs[s.active].panes[at].links.link = .Some(app.links.Link { start: d.start, end: d.end, target: .Url(d.target.clone()) })
+            changed = true
+        } else if cell is .Some(cell) { s.probe(move d, cell, options) }
+    }
+    if changed { let _ = s.refresh(.Keep, true) }
+    changed || toggled
+}
+
 priv fn Term.detect_options(s: Term) -> engine.detect.DetectOptions {
     engine.detect.DetectOptions { urls: s.config.links.detect_urls, paths: s.config.links.detect_paths }
 }
@@ -232,6 +256,24 @@ priv fn Term.probe(mut s: Term, move d: engine.detect.Detected, cell: (u16, u16)
             std.sys.Stdio.eprintln("termy: could not check a path: the thread did not start")
         }
     }
+}
+
+/// A path was looked for: its link shows when the pointer is still on it and the text the same.
+pub fn Term.probed(mut s: Term, move probe: app.links.Probe, move link: Option<app.links.Link>) needs { app.tx.Sys } {
+    let .Some(at) = s.tabs[s.active].place(probe.pane) else { return }
+    if s.tabs[s.active].panes[at].links.detected != .Some(probe.detected.clone()) { return }
+    if link is .None {
+        // A later hover can find a file created after this probe.
+        if s.tabs[s.active].panes[at].links.link is .None { s.tabs[s.active].panes[at].links.detected = .None }
+        return
+    }
+    let now = s.on_pane(probe.pane, { mut s => s.detect(probe.cell.0, probe.cell.1, probe.options) })
+    if now != .Some(probe.detected.clone()) {
+        s.tabs[s.active].panes[at].links.detected = .None
+        return
+    }
+    s.tabs[s.active].panes[at].links.link = move link
+    let _ = s.on_pane(probe.pane, { mut s => s.refresh(.Keep, true) })
 }
 
 /// Opens `url` with the system's opener, as Rune's `open_url`.
