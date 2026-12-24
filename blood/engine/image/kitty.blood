@@ -67,7 +67,8 @@ priv fn Graphics.put_command(mut g: Graphics, cmd: engine.image.command.Command,
 priv fn Graphics.transmit(mut g: Graphics, cmd: engine.image.command.Command, move payload: Vec<u8>, s: ScreenInfo) -> Effect {
     let query = cmd.action == 'q'
     if query && cmd.id == 0 { return Effect {} }
-    if cmd.medium == 'd' && g.upload is .Some(u) && u.frame == 0 { return g.continue_image(cmd, payload, s) }
+    let continuing = cmd.medium == 'd' && g.upload is .Some(u) && u.frame == 0
+    if continuing { return g.continue_image(cmd, payload, s) }
     // A query answers under its own id and quiet level only, and never stores the image.
     let own = engine.image.command.Command { action: 'q', id: cmd.id, quiet: cmd.quiet }
     g.upload = .None

@@ -101,3 +101,38 @@ pub fn Ready.take_inline(mut r: Ready, data: [u8]) -> Option<Option<engine.image
     let .Some((bytes, image)) = r.inline.pop_front() else { return .None }
     if bytes == data { .Some(image) } else { .None }
 }
+
+/// A one-pixel transmission, whole or as one of its chunks.
+priv fn pixel(keys: str, data: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str("G$keys;$data")
+    out
+}
+
+test "a preloaded transfer is used once, and only for the same bytes" {
+    let info = ScreenInfo { index: 0, top: 0, cursor_x: 0, cursor_line: 0, cell: CellSize { width: 10, height: 20 } }
+    let queue = Preload {}
+    queue.apc(pixel("a=t,f=32,s=1,v=1,i=1,m=1", "AQ=="))
+    assert queue.is_empty()
+    queue.apc(pixel("m=0", "AgME"))
+    // A file is left to the parser, and a delete is no transfer.
+    queue.apc(pixel("a=t,t=f,i=2", "L3RtcC94"))
+    queue.apc(b"Ga=d")
+    queue.osc(b"1337;File=inline=1:AAAA")
+    queue.osc(b"1337;File=:AAAA")
+    queue.osc(b"1337;MultipartFile=inline=1")
+    queue.osc(b"1337;FilePart=AAAA")
+    queue.osc(b"1337;FileEnd")
+    assert queue.jobs.len() == 3
+    provide { engine.image.file.Sys } {
+        let g = Graphics.new(1000)
+        let _ = g.commit(Decode.batch(move queue, 1000).prepare(), info, (80, 24))
+        // Once pixels are held, the first transfer that does not decode ends the batch.
+        assert g.ready.kitty.len() == 1 && g.ready.inline.is_empty()
+        g.defer = true
+        assert g.kitty(pixel("a=t,f=32,s=1,v=1,i=1", "AQIDBA=="), info).reply is .Some(r) && r == b"\x1b_Gi=1;OK\x1b\\"
+        assert g.pending is .None && g.ready.kitty.is_empty() && g.image_count() == 1
+        assert g.kitty(pixel("a=t,f=32,s=1,v=1,i=2", "AQIDBA=="), info).reply is .None
+        assert g.pending is .Some(_)
+    }
+}

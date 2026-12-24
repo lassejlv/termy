@@ -67,9 +67,8 @@ pub fn Graphics.animation(mut g: Graphics, cmd: engine.image.command.Command, mo
 }
 
 priv fn Graphics.load_frame(mut g: Graphics, cmd: engine.image.command.Command, move payload: Vec<u8>, image: ImageId, s: ScreenInfo) -> Effect {
-    if cmd.medium == 'd' && g.upload is .Some(u) && u.frame != 0 && u.target == .Some(image) {
-        return g.continue_frame(cmd, payload, image, s)
-    }
+    let continuing = cmd.medium == 'd' && g.upload is .Some(u) && u.frame != 0 && u.target == .Some(image)
+    if continuing { return g.continue_frame(cmd, payload, image, s) }
     g.upload = .None
     let count: u32 = if g.store.get(image) is .Some(i) { i.frames.len().to_u32() } else { 0 }
     let frame = if cmd.rows == 0 || cmd.rows > count + 1 { count + 1 } else { cmd.rows }

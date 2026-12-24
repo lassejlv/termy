@@ -474,7 +474,7 @@ priv fn clear_cells(mut img: engine.image.store.Image, src: engine.image.placeme
     let y = y0.to_u64()
     while y < y1 {
         let row_pixels = img.frames[0].rgba.slice_mut((y * width + xa) * 4, (y * width + xb) * 4)
-        for i in 0..row_pixels.len() { row_pixels[i] = 0 }
+        for b in mut row_pixels { b = 0 }
         y += 1
     }
     img.version = img.version.wrapping_add(1)

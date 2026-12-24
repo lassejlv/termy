@@ -358,6 +358,7 @@ A function that touches the system says so: `needs { std.os.Libc }` after the re
 - The engine core (parser, grid, terminal, image, search, config parsing) must not need anything. Only `pty`, `session`, `config/file`, `config/watch` and `shell_integration` do.
 - `Instant` is `engine.time.Instant`: `Instant.now()` needs no service. A `Duration` is a `u64` of nanoseconds.
 - `RandomState` has no counterpart without a service. Tables keyed by program output take a `std.crypto.SipKey` from their owner: `Interner.new(reserved, capacity, sip)`, `SecureMap.with_key(sip)`, `snapshot.Reader.new(.., sip)`. The terminal keeps the key in its options; `Session` and `ffi` draw it with `std.crypto.SipKey.random()?`, tests pass `engine.intern.fixed_key()`.
+- The terminal reads one thing: images a program names by file or shared memory (kitty's `t=f`, `t=t`, `t=s`). `Graphics.kitty` leaves the read as a pending `engine.image.Decode`, parsing stops at that byte, and `Terminal.read_image_files(mut t)` or `feed_part` with `Decode.prepare` (both under `engine.image.file.Sys`) goes on from there. Call it after `feed`, `flush_sync` and `commit_sync_if_due` in every host.
 - Environment, files, clock: `std.sys.Env`, `std.sys.Fs`, `std.sys.Clock`, all in `std.sys.Host`.
 - `std.sys.Fs` is not `std::fs`: `stat` and `exists` look at a symlink itself (`engine.config.exists` and `follow` go through it), and `write` creates files only their owner can read (`open_mode_os(path, .Truncate, 0o666)` for the usual mode).
 - An `io::Error` in a message: `engine.config.io_text(e)` gives Rust's text, `No such file or directory (os error 2)`.
@@ -497,6 +498,8 @@ test "platform" { provide { Sys } { assert probe()? >= 0 && Sys.getppid() > 0 &&
 | You see | Do |
 |---|---|
 | `cannot mutate local r through an immutable borrow` | `r` holds a view and the result might too: [views](#views-rows-and-mutation) |
+| a `Vec`'s `cap()` above what was asked for | allocations up to 4096 bytes round up, and growth goes to the next power of two: budget by `len()` |
+| `"Type.Variant"` where Rust's `{e:?}` gives `Variant` | derived `Show` names the type; write the names out where a program reads them |
 | `no impl of X for view T` | name the type: `put<T>(x.view(), mut w)` |
 | `no impl of Shareable for T0` | write `struct`, not `linear struct` |
 | `unbound_impl_param` | the trait goes on the key type |
