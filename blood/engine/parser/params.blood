@@ -63,6 +63,7 @@ pub fn Params.iter(p: Params) -> ParamsIter { ParamsIter { params: p, pos: 0 } }
 
 /// The parameters as one nonzero integer (bits 0-47) when there are at most
 /// 5 values, all below 256.
+@inline(always)
 pub fn Params.packed(p: Params) -> Option<u64> {
     let n = p.count.to_u64()
     if n > 5 || p.omitted != 0 { return .None }

@@ -64,7 +64,7 @@ pub fn ClusterMemo.put(mut m: ClusterMemo, bytes: [u8], start: u64, placed: Plac
 /// known up to `from` (`armed` when the character there is armed). `.None`
 /// when it is longer than `MEMO_KEY_BYTES` or runs to the end of
 /// `bytes` (later input could still join it).
-@inline
+@inline(always)
 priv fn memo_key(bytes: [u8], start: u64, from: u64, armed: bool) -> Option<ClusterKey> {
     let armed = armed
     let end = from

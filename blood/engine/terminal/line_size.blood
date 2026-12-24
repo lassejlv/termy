@@ -29,13 +29,14 @@ pub fn Terminal.line_end(t: Terminal, y: u16) -> u16 {
 }
 
 /// Moves the cursor back inside a double row it landed on.
-@inline
-pub fn Terminal.fit_cursor(mut t: Terminal) {
-    if t.double_rows {
-        let end = t.line_end(t.cursor.y)
-        if t.cursor.x > end {
-            t.cursor.x = end
-            t.cursor.pending_wrap = false
-        }
+@inline(always)
+pub fn Terminal.fit_cursor(mut t: Terminal) { if t.double_rows { t.fit_double_row() } }
+
+@cold
+priv fn Terminal.fit_double_row(mut t: Terminal) {
+    let end = t.line_end(t.cursor.y)
+    if t.cursor.x > end {
+        t.cursor.x = end
+        t.cursor.pending_wrap = false
     }
 }

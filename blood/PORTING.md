@@ -367,6 +367,8 @@ A function that touches the system says so: `needs { std.os.Libc }` after the re
 - An `io::Error` in a message: `engine.config.io_text(e)` gives Rust's text, `No such file or directory (os error 2)`.
 - `s.trim()` and `split_whitespace` know ASCII spaces only; `engine.config.trim` is `str::trim`.
 
+- **Image files.** `Terminal.feed` needs no service, so it cannot read the file a kitty command names (t=f, t=t, t=s). It stops there and keeps the output behind it: `t.wants_image_files()` is true, and `t.read_image_files()`, under `engine.image.file.Sys`, reads and goes on. Whoever calls `feed`, `commit_sync_if_due` or `flush_sync` calls it next, before taking a snapshot.
+
 ## Threads and locks
 
 `fork` lives inside a `scope`, so a thread that outlives its caller starts with `engine.thread.spawn(entry, move state)`. `entry` is the address of a `@c_fn(u64)`, taken with `@c_symbol`; the state arrives as a `std.hot` handle. The whole pattern, with a pty, a `poll` without a timer and one wake per look: `examples/session/io.blood`.
@@ -496,9 +498,12 @@ test "platform" { provide { Sys } { assert probe()? >= 0 && Sys.getppid() > 0 &&
 | scan for the first non-printable byte, 16 at a time | 8.1 to 8.6 GB/s | 7.5 to 11.6 GB/s |
 | `width::char_width`, 1000 mixed code points | 2.1 to 2.2 µs | 1.5 µs |
 | interner lookup | 10 ns (`HashMap`, SipHash) | 12 ns |
+| `Terminal.feed`, 120x40, cycles a byte: ASCII, colored, UTF-8 with emoji, vim-like | 13.0, 23.2, 24.3, 15.7 | 13.4, 22.8, 27.2, 15.8 |
 
 - Write the plain loop first; it vectorizes when the length check comes before it. `std.simd.u8x16.load(d, i)`, `.in_range(v, lo, hi)` and `std.simd.boolx16.bitmask(m)` replace the SSE2 scan.
 - A scan for "any of these 16 cells" vectorizes over a slice cut to a constant length, `let w = cells[at..at + 16]`, with the hits collected in a `u32` (`engine/search/mod.blood`). There is no prefetch: loading the lines ahead by hand was slower.
+- A rare branch in a hot function costs every call: what it needs on the stack is reserved and saved at the top. Move it into an `@cold` function, and mark the small test in front of it `@inline(always)` (`Terminal.fit_cursor`, `ring_bell`); that took ASCII output from 21 to 13 cycles a byte. `@inline` alone is a hint the compiler often declines.
+- Compare with `perf stat -e cycles:u`, not MB/s: these machines vary by a third between runs. `blood build X.main --symbols` keeps the names `perf report` needs.
 - Pin a hot path: `let before = std.perf.heap_allocs()`, run it, assert the count did not move.
 
 ## Compiler traps met so far

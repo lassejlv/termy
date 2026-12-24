@@ -111,7 +111,7 @@ priv fn listed(sorted: [u32], c: u32) -> bool {
     lo < sorted.len() && sorted[lo] == c
 }
 
-@inline
+@inline(always)
 pub fn props(cp: u32) -> Props {
     if cp < 0x1_0000 { return Props { bits: BMP[cp.to_u64()] } }
     let i = cp.wrapping_sub(EMOJI_START)

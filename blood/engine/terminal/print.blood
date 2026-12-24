@@ -21,7 +21,7 @@ pub enum Join {
 pub struct NextChar { cp: u32, len: u64, props: engine.width.Props }
 
 /// The printable character at `at` in `bytes`; `.None` at the end, a control or malformed input.
-@inline
+@inline(always)
 pub fn next_char(bytes: [u8], at: u64) -> Option<NextChar> {
     if at >= bytes.len() { return .None }
     let b = bytes[at]
@@ -56,10 +56,9 @@ priv fn write_run(
     let col = x
     let pos = used
     let prev = last
-    let next = next_char(bytes, pos)
     let check: Option<NextChar> = .None
-    loop {
-        let .Some(c) = next else { break }
+    let next = next_char(bytes, pos)
+    while next is .Some(c) {
         let w = c.props.width().to_u64()
         if col + w > limit { break }
         if w == 1 {

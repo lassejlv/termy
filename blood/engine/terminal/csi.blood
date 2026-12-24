@@ -8,17 +8,19 @@ priv fn csi_arg(params: engine.parser.Params, i: u64, default: u16) -> u16 {
     if v == 0 { default } else { v }
 }
 
+@inline
 pub fn Terminal.csi(mut t: Terminal, params: engine.parser.Params, intermediates: [u8], action: u8) {
-    if intermediates.is_empty() { t.csi_plain(params, action) } else { t.csi_marked(params, intermediates, action) }
+    if !intermediates.is_empty() {
+        t.csi_marked(params, intermediates, action)
+    } else if action == 'm' {
+        t.sgr(params)
+    } else {
+        t.csi_plain(params, action)
+    }
 }
 
-/// Control sequences without intermediates: one jump on the final byte.
-@inline
+/// Control sequences without intermediates but SGR: one jump on the final byte.
 priv fn Terminal.csi_plain(mut t: Terminal, params: engine.parser.Params, action: u8) {
-    if action == 'm' {
-        t.sgr(params)
-        return
-    }
     let raw = params.get(0) ?? 0
     let n = if raw == 0 { 1 } else { raw }
     match action {

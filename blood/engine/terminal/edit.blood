@@ -33,18 +33,23 @@ priv fn Terminal.scroll_region_up(mut t: Terminal, top: u16, n: u16, linefeed: b
         }
         to_history = pushed > 0
     } else {
-        let n = std.num.min(n, bottom - top + 1)
-        let l = t.margins.left.to_u64()
-        let r = t.margins.right.to_u64() + 1
-        t.split_region(top, bottom, l, r)
-        for y in top..bottom + 1 - n { t.grid.copy_cells(y + n, y, l, r) }
-        for y in bottom + 1 - n..bottom + 1 {
-            let row = t.grid.row_mut(y)
-            row.erase(l, r, blank)
-        }
+        t.scroll_columns_up(top, bottom, std.num.min(n, bottom - top + 1), blank)
     }
     t.mark_scrolled(top, bottom, n.to_i32())
     to_history
+}
+
+/// Moves the cells between the left and right margins up by `n` rows.
+@cold
+priv fn Terminal.scroll_columns_up(mut t: Terminal, top: u16, bottom: u16, n: u16, blank: engine.cell.Cell) {
+    let l = t.margins.left.to_u64()
+    let r = t.margins.right.to_u64() + 1
+    t.split_region(top, bottom, l, r)
+    for y in top..bottom + 1 - n { t.grid.copy_cells(y + n, y, l, r) }
+    for y in bottom + 1 - n..bottom + 1 {
+        let row = t.grid.row_mut(y)
+        row.erase(l, r, blank)
+    }
 }
 
 /// Scrolls rows `top..=bottom margin` within the left/right margins down by `n`.
@@ -82,7 +87,7 @@ priv fn Terminal.split_region(mut t: Terminal, top: u16, bottom: u16, l: u64, r:
 
 /// Damage for rows `top..=bottom` moved up by `delta` (down when negative):
 /// nothing more once everything is to be redrawn.
-@inline
+@inline(always)
 priv fn Terminal.mark_scrolled(mut t: Terminal, top: u16, bottom: u16, delta: i32) {
     if !t.damage.is_all() { t.mark_moved(top, bottom, delta) }
 }

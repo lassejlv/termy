@@ -199,3 +199,14 @@ test "split feeds match whole feed" {
         assert (at, engine.tests.common.pos(t)) == (at, engine.tests.common.pos(whole))
     }
 }
+
+/// Once the scrollback is full and the styles and clusters are known, output allocates nothing.
+test "printing scrolling and styling allocate nothing" {
+    let t = engine.tests.common.term(80, 24)
+    let chunk = "plain text that wraps around the edge of the screen, twice, 0123456789 0123456789 0123456789\r\n\x1b[1;38;5;208mstyled\x1b[m \x1b[4:3;58:2::9:8:7mcurly\x1b[0m\r\n中文 e\u{301} 👨\u{200d}👩\u{200d}👧 🇩🇰 ❤\u{fe0f} é\r\n\x1b[5;10r\x1b[10;1H\n\x1bM\x1b[r\x1b[H\x1b[2L\x1b[K\x1b[24;1H\n"
+    for _ in 0..50u64 { t.feed(chunk) }
+    t.clear_damage()
+    let before = std.perf.heap_allocs()
+    for _ in 0..50u64 { t.feed(chunk) }
+    assert std.perf.heap_allocs() == before
+}

@@ -8,7 +8,7 @@ pub fn sub_u16(a: u16, b: u16) -> u16 { if a > b { a - b } else { 0 } }
 @inline
 pub fn Terminal.execute(mut t: Terminal, byte: u8) {
     match byte {
-        0x07 => t.events.push(.Bell),
+        0x07 => t.ring_bell(),
         0x08 => t.cursor_back(1),
         0x09 => t.tab_forward(1),
         0x0a | 0x0b | 0x0c => {
@@ -22,6 +22,11 @@ pub fn Terminal.execute(mut t: Terminal, byte: u8) {
     }
 }
 
+/// Out of line: the event would take room on the stack of every control.
+@cold
+priv fn Terminal.ring_bell(mut t: Terminal) { t.events.push(.Bell) }
+
+@inline(always)
 pub fn Terminal.carriage_return(mut t: Terminal) {
     t.cursor.pending_wrap = false
     t.cursor.x = if t.cursor.x >= t.margins.left { t.margins.left } else { 0 }

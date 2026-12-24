@@ -78,7 +78,7 @@ pub fn Grid.rows(g: Grid) -> u16 { g.rows }
 pub fn Grid.history_len(g: Grid) -> u64 { g.cold.len() + g.lines.len() - g.rows.to_u64() }
 
 /// Index in `lines` of screen row 0.
-@inline
+@inline(always)
 pub fn Grid.screen_start(g: Grid) -> u64 { g.lines.len() - g.rows.to_u64() }
 
 pub fn Grid.max_history(g: Grid) -> u64 { g.max_history }
@@ -124,13 +124,13 @@ pub fn Grid.meta(g: Grid, index: u64) -> RowMeta {
 @inline
 pub fn Grid.row(g: Grid, y: u16) -> RowView { g.hot_line(g.screen_start() + y.to_u64()) }
 
-@inline
+@inline(always)
 pub fn Grid.row_mut(mut g: Grid, y: u16) -> RowMut {
     let slot = g.lines.slots[g.lines.at(g.screen_start() + y.to_u64())]
     g.slot_mut(slot)
 }
 
-@inline
+@inline(always)
 pub fn Grid.slot_mut(mut g: Grid, slot: u32) -> RowMut {
     let cols = g.cols.to_u64()
     let slot = slot.to_u64()

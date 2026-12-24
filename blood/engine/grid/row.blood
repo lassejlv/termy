@@ -183,7 +183,7 @@ pub fn RowView.is_blank(r: RowView) -> bool {
 /// (`let row = grid.row_mut(y)`) before calling a method that changes it.
 pub struct RowMut { cells: [engine.cell.Cell], meta: [RowMeta] }
 
-@inline
+@inline(always)
 pub fn RowMut.len(r: RowMut) -> u64 { r.meta[0].len.to_u64() }
 
 pub fn RowMut.set_wrapped(mut r: RowMut, wrapped: bool) {
@@ -240,7 +240,7 @@ pub fn RowMut.cells_mut(mut r: RowMut, end: u64) -> [engine.cell.Cell] {
 
 /// Cells `start..end` for the caller to overwrite entirely; only the gap
 /// between the initialized length and `start` is blanked.
-@inline
+@inline(always)
 pub fn RowMut.cells_for_write(mut r: RowMut, start: u64, end: u64) -> [engine.cell.Cell] {
     let len = r.meta[0].len.to_u64()
     if start > len { fill_cells(mut r.cells, len, start, engine.cell.Cell.BLANK) }
@@ -317,7 +317,7 @@ pub fn RowMut.erase_unprotected(mut r: RowMut, start: u64, end: u64, blank: engi
 
 /// Makes column `x` a character boundary: when it holds the second half of a
 /// wide character, both halves are cleared (keeping their style).
-@inline
+@inline(always)
 pub fn RowMut.split_wide(mut r: RowMut, x: u64) {
     if x > 0 && x < r.len() && r.cells[x].flags().contains(engine.cell.CellFlags.WIDE_SPACER) {
         r.empty_cell(x - 1)
