@@ -65,9 +65,13 @@ pub trait Perform {
     /// unless `n` is.
     fn sgr_raw(mut p: Self, bytes: [u8], at: u64, n: u64, lo: u64, hi: u64) {
         let params = Params {}
-        params.fill(bytes[at..at + n])
+        let _ = params.fill(bytes[at..at + n])
         Perform.csi_dispatch(mut p, params, [], false, 'm')
     }
+
+    /// SGR with the 17 to 48 parameter bytes `bytes[at..at + n]`; there are 48 bytes from `at` on.
+    /// False leaves it to `csi_dispatch`.
+    fn sgr_long(mut p: Self, bytes: [u8], at: u64, n: u64) -> bool { false }
 
     /// A control sequence of at most two plain numbers and no intermediates; missing ones are 0 and
     /// `count` says how many there are. False leaves it to `csi_dispatch`, which is also where a
@@ -462,6 +466,7 @@ priv fn Parser.csi_complete<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], fr
         return from + n + 1
     }
     if action < 0x40 || action > 0x7e {
+        if n == 16 { return long_sgr(mut p, bytes, from) }
         return if n == 0 && action == '?' { private_mode(mut p, bytes, from + 1) } else { 0 }
     }
     if n > 8 || !short_csi(mut p, std.bytes.load_u64_le(bytes, from), n, action) {
@@ -470,11 +475,27 @@ priv fn Parser.csi_complete<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], fr
     from + n + 1
 }
 
+/// Dispatches SGR with more than 16 parameter bytes, which are all there from `from` on: a text and
+/// a background color together. Returns where it ends, or 0 when it is something else.
+@inline(never)
+@overflow(wrap)
+priv fn long_sgr<P: Perform>(mut p: P, bytes: [u8], from: u64) -> u64 {
+    if bytes.len() - from <= 48 { return 0 }
+    let n: u64 = 16
+    while n < 48 {
+        let v = std.simd.u8x16.load(bytes, from + n)
+        let run = std.simd.boolx16.bitmask(std.simd.u8x16.in_range(v, '0', ';'))
+        n += (~run).trailing_zeros().to_u64()
+        if run != 0xffff { break }
+    }
+    if bytes[from + n] == 'm' && Perform.sgr_long(mut p, bytes, from, n) { from + n + 1 } else { 0 }
+}
+
 /// Dispatches a sequence whose parameters `csi_short` does not take.
 @inline(never)
 priv fn Parser.csi_params_of<P: Perform>(mut s: Parser, mut p: P, text: [u8], action: u8) {
     s.params.clear()
-    s.params.fill(text)
+    let _ = s.params.fill(text)
     Perform.csi_dispatch(mut p, s.params, [], false, action)
     s.stop = Perform.paused(mut p)
 }

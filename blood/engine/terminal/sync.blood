@@ -172,6 +172,7 @@ impl engine.parser.Perform for Marker {
     fn execute(mut p: Self, byte: u8) {}
 
     fn sgr_raw(mut p: Self, bytes: [u8], at: u64, n: u64, lo: u64, hi: u64) {}
+    fn sgr_long(mut p: Self, bytes: [u8], at: u64, n: u64) -> bool { true }
     // Only a query or mode 2026 matters, and stops the scan: `csi_dispatch` takes those.
     fn csi_short(mut p: Self, action: u8, count: u64, a: u16, b: u16) -> bool { !csi_queries(0, 0, action, a) }
     fn private_mode(mut p: Self, mode: u16, on: bool) -> bool { mode != 2026 }

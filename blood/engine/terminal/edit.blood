@@ -161,8 +161,7 @@ pub fn Terminal.insert_chars(mut t: Terminal, n: u16) {
         let blank = t.blank()
         let x = t.cursor.x.to_u64()
         let y = t.cursor.y
-        let row = t.grid.row_mut(y)
-        row.insert_blanks(x, n.to_u64(), end, blank)
+        t.grid.insert_blanks(y, x, n.to_u64(), end, blank)
         t.mark_cells(y, x, end)
     }
     t.cursor.pending_wrap = false
@@ -175,8 +174,7 @@ pub fn Terminal.delete_chars(mut t: Terminal, n: u16) {
         let blank = t.blank()
         let x = t.cursor.x.to_u64()
         let y = t.cursor.y
-        let row = t.grid.row_mut(y)
-        row.delete_cells(x, n.to_u64(), end, blank)
+        t.grid.delete_cells(y, x, n.to_u64(), end, blank)
         t.mark_cells(y, x, end)
     }
     t.cursor.pending_wrap = false

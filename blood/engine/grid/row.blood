@@ -333,26 +333,6 @@ pub fn RowMut.split_wide(mut r: RowMut, x: u64) {
     }
 }
 
-/// ICH: shifts `x..end` right by `n`, dropping cells pushed past `end`, and fills the gap with `blank`.
-pub fn RowMut.insert_blanks(mut r: RowMut, x: u64, n: u64, end: u64, blank: engine.cell.Cell) {
-    let n = std.num.min(n, end - x)
-    r.split_wide(x)
-    r.split_wide(end - n)
-    let _ = r.cells_mut(end)
-    std.slice.copy_within(mut r.cells, x + n, x, end - n - x)
-    fill_cells(mut r.cells, x, x + n, blank)
-}
-
-/// DCH: removes `n` cells at `x`, shifting `x + n..end` left and filling the tail with `blank`.
-pub fn RowMut.delete_cells(mut r: RowMut, x: u64, n: u64, end: u64, blank: engine.cell.Cell) {
-    let n = std.num.min(n, end - x)
-    r.split_wide(x)
-    r.split_wide(x + n)
-    let _ = r.cells_mut(end)
-    std.slice.copy_within(mut r.cells, x, x + n, end - x - n)
-    fill_cells(mut r.cells, end - n, end, blank)
-}
-
 priv fn ch(c: u32) -> engine.cell.Cell {
     engine.cell.Cell.new(c, engine.style.StyleId.DEFAULT, engine.cell.CellFlags.EMPTY)
 }
@@ -381,19 +361,6 @@ test "materializes blanks before writing" {
     let written = row.cells_mut(4)
     written[3] = ch('a')
     assert row_text(cells, meta[0]) == "...a.."
-}
-
-test "insert and delete" {
-    let cells: Vec<engine.cell.Cell> = Vec.filled(6, engine.cell.Cell.BLANK)
-    let meta: Vec<RowMeta> = [RowMeta {}]
-    let row = RowMut { cells: cells.slice_mut(0, 6), meta: meta.slice_mut(0, 1) }
-    for i in 0..6u64 {
-        let written = row.cells_mut(i + 1)
-        written[i] = ch('a' + i.to_u32())
-    }
-    row.insert_blanks(1, 2, 5, engine.cell.Cell.BLANK)
-    row.delete_cells(0, 1, 6, engine.cell.Cell.BLANK)
-    assert row_text(cells, meta[0]) == "..bcf."
 }
 
 test "splitting a wide char clears both halves" {

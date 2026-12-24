@@ -360,11 +360,11 @@ pub fn Terminal.widen_cluster(mut t: Terminal, x: u64) {
         right = t.right_edge().to_u64()
         let y = t.cursor.y
         let blank = t.blank()
-        let row = t.grid.row_mut(y)
         if t.modes.insert {
-            row.insert_blanks(x, std.num.min(2, right + 1 - x), right + 1, blank)
+            t.grid.insert_blanks(y, x, std.num.min(2, right + 1 - x), right + 1, blank)
             inserted = true
         }
+        let row = t.grid.row_mut(y)
         row.split_wide(x)
         let cells = row.cells_mut(x + 1)
         cells[x] = base
@@ -379,8 +379,7 @@ pub fn Terminal.widen_cluster(mut t: Terminal, x: u64) {
     let y = t.cluster.y
     if t.modes.insert && !inserted {
         let blank = t.blank()
-        let row = t.grid.row_mut(y)
-        row.insert_blanks(x + 1, 1, right + 1, blank)
+        t.grid.insert_blanks(y, x + 1, 1, right + 1, blank)
     }
     t.images_covered(y, x + 1, x + 2)
     t.cluster.set_wide(true)

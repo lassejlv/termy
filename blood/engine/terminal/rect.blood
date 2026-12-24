@@ -207,11 +207,10 @@ priv fn Terminal.shift_columns(mut t: Terminal, x: u16, n: u16, insert: bool) {
     let blank = t.blank()
     let end = m.right.to_u64() + 1
     for y in m.top..m.bottom + 1 {
-        let row = t.grid.row_mut(y)
         if insert {
-            row.insert_blanks(x.to_u64(), n.to_u64(), end, blank)
+            t.grid.insert_blanks(y, x.to_u64(), n.to_u64(), end, blank)
         } else {
-            row.delete_cells(x.to_u64(), n.to_u64(), end, blank)
+            t.grid.delete_cells(y, x.to_u64(), n.to_u64(), end, blank)
         }
         t.mark_row(y)
     }

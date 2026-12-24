@@ -84,26 +84,26 @@ pub fn Params.omit(mut p: Params) { if p.count < 32 { p.omitted |= 1u32 << p.cou
 
 pub fn Params.plain_reset(p: Params) -> bool { p.count == 0 || p.count == 1 && p.values[0] == 0 }
 
-/// Adds the parameters written in `text`: at most 16 digits, `;` and `:`, so they fit.
+/// Adds the parameters written in `text`: digits, `;` and `:`. False when there are too many.
 @overflow(wrap)
-pub fn Params.fill(mut p: Params, text: [u8]) {
-    if text.is_empty() { return }
-    let value: u64 = 0
+pub fn Params.fill(mut p: Params, text: [u8]) -> bool {
+    if text.is_empty() { return true }
+    let value: u32 = 0
     let digits = false
     for b in text {
         if b <= '9' {
-            value = value * 10 + (b - '0').to_u64()
+            value = std.num.min(value * 10 + (b - '0').to_u32(), 0xffff)
             digits = true
             continue
         }
         if !digits { p.omit() }
-        let _ = p.push(std.num.min(value, 0xffff).to_u16(), false)
+        if !p.push(value.to_u16(), false) { return false }
         if b == ':' { p.next_is_sub() }
         value = 0
         digits = false
     }
     if !digits { p.omit() }
-    let _ = p.push(std.num.min(value, 0xffff).to_u16(), false)
+    p.push(value.to_u16(), false)
 }
 
 /// Marks the value pushed next as a sub-parameter (it follows a `:`), so a

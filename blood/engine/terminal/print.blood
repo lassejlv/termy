@@ -429,8 +429,8 @@ pub fn Terminal.put_char(mut t: Terminal, c: u32, props: engine.width.Props) {
     let x = t.cursor.x.to_u64()
     let y = t.cursor.y
     let w = width.to_u64()
+    if insert { t.grid.insert_blanks(y, x, w, right.to_u64() + 1, blank) }
     let row = t.grid.row_mut(y)
-    if insert { row.insert_blanks(x, w, right.to_u64() + 1, blank) }
     row.split_wide(x)
     row.split_wide(x + w)
     let cells = row.cells_mut(x + w)

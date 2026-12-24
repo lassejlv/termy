@@ -130,6 +130,7 @@ pub struct Terminal {
     charsets: Charsets = Charsets {},
     styles: engine.intern.Interner<StyleKey>,
     sgr_cache: SgrCache = SgrCache {},
+    sgr_effects: SgrEffects = SgrEffects {},
     graphemes: engine.intern.Interner<str>,
     cluster_cache: ClusterCache = ClusterCache {},
     cluster_memo: ClusterMemo = ClusterMemo {},

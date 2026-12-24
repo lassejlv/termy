@@ -62,20 +62,98 @@ priv fn Terminal.reset_pen(mut t: Terminal) {
 /// Applies a sequence the cache does not have, and puts it there.
 priv fn Terminal.sgr_miss(mut t: Terminal, text: [u8], lo: u64, hi: u64, slot: u64) {
     let params = engine.parser.Params {}
-    params.fill(text)
-    let old = StyleKey { style: t.cursor.pen.style, link: t.cursor.pen.link }
-    let before = t.pen_cell()
+    let _ = params.fill(text)
+    t.sgr_cache.slots[slot].lo = lo
+    t.sgr_cache.slots[slot].hi = hi
+    t.sgr_cache.slots[slot].before = t.pen_cell().bits() & ~PEN_FLAGS
     t.sgr(params)
-    // Interning can collect ids: the one before may be another style's by now.
-    let kept = t.styles.try_get(before.style().id) is .Some(key) && key == old
-    if !kept { return }
-    let after = t.cursor.pen.id
-    t.sgr_cache.slots[slot] = SgrSlot {
-        lo,
-        hi,
-        before: before.bits() & ~PEN_FLAGS,
-        after: if after == PenCell.NONE { after.bits } else { after.bits & ~PEN_FLAGS },
-        style: t.cursor.pen.style,
+    // Interning the style can collect ids, which empties the cache: the id before may be another
+    // style's by now.
+    if t.sgr_cache.slots[slot].lo != lo || t.sgr_cache.slots[slot].hi != hi { return }
+    let after = t.cursor.pen.id.bits
+    t.sgr_cache.slots[slot].after = if after == PenCell.NONE.bits { after } else { after & ~PEN_FLAGS }
+    t.sgr_cache.slots[slot].style = t.cursor.pen.style
+}
+
+/// What recent SGR sequences of 17 to 48 bytes do to any style, by their bytes. Programs in 24-bit
+/// colors send both colors at once and repeat a few dozen pairs. The first time only a sequence's
+/// hash is kept, the second time its effect: output where every color is new pays for little.
+/// 11 KB, allocated when a program sends the first such sequence.
+@derive(Default)
+pub struct SgrEffects { slots: Vec<SgrEffect> = [] }
+
+const EFFECT_SLOTS: u64 = 128
+
+@derive(Copy)
+pub struct SgrEffect {
+    hash: u64 = 0,
+    /// The bytes, zeros behind them; all 0 until the effect is known.
+    text: [u64; 6] = [0; 6],
+    /// The results of the sequence on an empty style and on [`FULL_STYLE`]. Where they agree it
+    /// sets a color, where they differ it keeps the one before.
+    empty: engine.style.Style = engine.style.Style {},
+    full: engine.style.Style = FULL_STYLE,
+}
+
+/// Differs from the default style in every part.
+const FULL_STYLE: engine.style.Style = engine.style.Style {
+    fg: .Indexed(0),
+    bg: .Indexed(0),
+    underline_color: .Indexed(0),
+    attrs: engine.style.Attrs { bits: 0xffff },
+}
+
+/// SGR from its 17 to 48 parameter bytes, see [`engine.parser.Perform.sgr_long`]. False when it has
+/// more parameters than count.
+@overflow(wrap)
+pub fn Terminal.sgr_long(mut t: Terminal, bytes: [u8], at: u64, n: u64) -> bool {
+    let text: [u64; 6] = [0; 6]
+    let hash: u64 = 0
+    let i: u64 = 0
+    while i * 8 < n {
+        let word = std.bytes.load_u64_le(bytes, at + i * 8)
+        // The last word: moved up, so that the bytes behind the sequence fall out.
+        if n - i * 8 < 8 { word <<= (64 - 8 * (n - i * 8)).to_u8() }
+        text[i] = word
+        hash = (hash ^ word) * 0x9e37_79b9_7f4a_7c15
+        hash ^= hash >> 32
+        i += 1
+    }
+    if t.sgr_effects.slots.is_empty() { t.sgr_effects.slots = Vec.filled(EFFECT_SLOTS, SgrEffect {}) }
+    let slot = hash >> 7 & EFFECT_SLOTS - 1
+    let seen = t.sgr_effects.slots[slot].hash == hash
+    if seen && t.sgr_effects.slots[slot].text == text {
+        // As in `sgr`: the style before gets its id first.
+        let _ = t.pen_cell()
+        let old = t.cursor.pen.style
+        let style = t.sgr_effects.slots[slot].apply(old)
+        t.cursor.pen.style = style
+        if style != old { t.cursor.pen.id = PenCell.NONE }
+        return true
+    }
+    let params = engine.parser.Params {}
+    if !params.fill(bytes[at..at + n]) { return false }
+    t.sgr(params)
+    if !seen {
+        t.sgr_effects.slots[slot].hash = hash
+        t.sgr_effects.slots[slot].text[0] = 0
+    } else if !params.cacheable() {
+        t.sgr_effects.slots[slot].text = text
+        t.sgr_effects.slots[slot].empty = engine.style.Style {}
+        t.sgr_effects.slots[slot].full = FULL_STYLE
+        apply_sgr(mut t.sgr_effects.slots[slot].empty, params)
+        apply_sgr(mut t.sgr_effects.slots[slot].full, params)
+    }
+    true
+}
+
+@inline(always)
+priv fn SgrEffect.apply(e: SgrEffect, old: engine.style.Style) -> engine.style.Style {
+    engine.style.Style {
+        fg: if e.empty.fg == e.full.fg { e.empty.fg } else { old.fg },
+        bg: if e.empty.bg == e.full.bg { e.empty.bg } else { old.bg },
+        underline_color: if e.empty.underline_color == e.full.underline_color { e.empty.underline_color } else { old.underline_color },
+        attrs: engine.style.Attrs { bits: old.attrs.bits & e.full.attrs.bits | e.empty.attrs.bits },
     }
 }
 
@@ -85,12 +163,17 @@ pub fn Terminal.sgr(mut t: Terminal, params: engine.parser.Params) {
         return
     }
     let before = t.pen_style()
+    // Rust interns the style here when its own cache can hold the sequence, else on first use: which
+    // one gets the lower id shows in checkpoints.
+    if before.id <= 0xffff && params.cacheable() {
+        apply_sgr(mut t.cursor.pen.style, params)
+        t.cursor.pen.id = PenCell.NONE
+        let _ = t.pen_style()
+        return
+    }
     let style = t.cursor.pen.style
     apply_sgr(mut t.cursor.pen.style, params)
     if t.cursor.pen.style != style { t.cursor.pen.id = PenCell.NONE }
-    // Rust interns the style here when its own cache can hold the sequence, else on first use: which
-    // one gets the lower id shows in checkpoints.
-    if before.id <= 0xffff && params.cacheable() { let _ = t.pen_style() }
 }
 
 /// Applies SGR parameters to `style`.
@@ -238,4 +321,36 @@ priv fn push_color(mut out: str, color: engine.style.Color, base: u16, bright: u
         }
         .Rgb(r, g, b) => out.push(";$extended:2::$r:$g:$b"),
     }
+}
+
+test "a remembered effect equals applying the sequence" {
+    let rng = engine.benches.streams.Rng { state: 0x51f1_9cf5_7093_2bd1 }
+    let parts: Vec<str> = [
+        "0", "1", "2", "3", "4", "4:3", "4:0", "21", "22", "24", "7", "27", "53", "55", "39", "49", "59", "", "31", "0100", "38;5;300",
+        "38;2;1;2;3", "48;2;200;100;0", "58;2;9;9;9", "38:2::4:5:6", "48;5;0", "38;5;0", "91", "107",
+    ]
+    let wrong: u64 = 0
+    for _ in 0..3000u64 {
+        let text = parts[rng.below(parts.len())].clone()
+        while text.len() < 17 || text.len() < 40 && rng.below(3) > 0 {
+            text.push(";")
+            text.push(parts[rng.below(parts.len())])
+        }
+        if text.len() > 48 { continue }
+        let params = engine.parser.Params {}
+        if !params.fill(text) { continue }
+        let effect = SgrEffect {}
+        apply_sgr(mut effect.empty, params)
+        apply_sgr(mut effect.full, params)
+        let old = engine.style.Style {}
+        for _ in 0..rng.below(4) {
+            let before = engine.parser.Params {}
+            let _ = before.fill(parts[rng.below(parts.len())])
+            apply_sgr(mut old, before)
+        }
+        let expected = old
+        apply_sgr(mut expected, params)
+        if effect.apply(old) != expected { wrong += 1 }
+    }
+    assert wrong == 0
 }

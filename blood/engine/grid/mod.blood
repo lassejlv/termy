@@ -335,6 +335,35 @@ pub fn Grid.copy_cells(mut g: Grid, src: u16, dst: u16, x: u64, end: u64) {
     g.cells.copy_within(d.to_u64() * cols + x, s.to_u64() * cols + x, end - x)
 }
 
+/// ICH in screen row `y`: shifts `x..end` right by `n`, dropping cells pushed past `end`, and fills
+/// the gap with `blank`.
+pub fn Grid.insert_blanks(mut g: Grid, y: u16, x: u64, n: u64, end: u64, blank: engine.cell.Cell) {
+    let n = std.num.min(n, end - x)
+    let row = g.row_mut(y)
+    row.split_wide(x)
+    row.split_wide(end - n)
+    let _ = row.cells_mut(end)
+    // Through the `Vec`, whose copy is a memmove; the one for slices moves two cells at a time.
+    let start = g.slot_of(y) * g.cols.to_u64()
+    g.cells.copy_within(start + x + n, start + x, end - n - x)
+    let gap = g.cells.slice_mut(start + x, start + x + n)
+    fill_cells(mut gap, 0, n, blank)
+}
+
+/// DCH in screen row `y`: removes `n` cells at `x`, shifting `x + n..end` left and filling the tail
+/// with `blank`.
+pub fn Grid.delete_cells(mut g: Grid, y: u16, x: u64, n: u64, end: u64, blank: engine.cell.Cell) {
+    let n = std.num.min(n, end - x)
+    let row = g.row_mut(y)
+    row.split_wide(x)
+    row.split_wide(x + n)
+    let _ = row.cells_mut(end)
+    let start = g.slot_of(y) * g.cols.to_u64()
+    g.cells.copy_within(start + x, start + x + n, end - x - n)
+    let tail = g.cells.slice_mut(start + end - n, start + end)
+    fill_cells(mut tail, 0, n, blank)
+}
+
 /// Drops all scrollback and releases its memory.
 pub fn Grid.clear_history(mut g: Grid) {
     if g.history_len() == 0 { return }
@@ -498,4 +527,16 @@ test "scrolling a full history allocates nothing" {
         let _ = row.cells_mut(80)
     }
     assert std.perf.heap_allocs() == before
+}
+
+test "insert and delete" {
+    let g = Grid.new(6, 1, 0)
+    for i in 0..6u64 {
+        let row = g.row_mut(0)
+        let written = row.cells_mut(i + 1)
+        written[i] = ch('a' + i.to_u32())
+    }
+    g.insert_blanks(0, 1, 2, 5, engine.cell.Cell.BLANK)
+    g.delete_cells(0, 0, 1, 6, engine.cell.Cell.BLANK)
+    assert row_text(g.cells, g.meta[0]) == "..bcf."
 }
