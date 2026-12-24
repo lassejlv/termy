@@ -6,6 +6,40 @@ namespace app.app
 /// The running version's release page.
 pub fn release_notes_url() -> str { "https://github.com/${app.platform.REPO}/releases/tag/v${app.platform.VERSION}" }
 
+/// Runs `action` if it is one of the app-wide ones.
+pub fn Term.run_app_action(mut s: Term, action: engine.config.Action, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    match action {
+        .Quit => s.quit(mut tx),
+        .MinimizeWindow => tx.minimize_window(),
+        .ToggleFullScreen => tx.toggle_full_screen(),
+        .RestartApp => if app.updates.phase(s.system) is .Ready { .. } { s.restart_to_update(mut tx) } else { tx.relaunch_app() },
+        .SwitchTheme => s.switch_theme(),
+        .PrettifyConfig => s.prettify_config(tx),
+        .AppInfo => s.app_info(),
+        .CheckForUpdates => s.check_for_updates(),
+        .ViewReleaseNotes => tx.open_url(release_notes_url()),
+        .BrowseReleaseNotes => tx.open_url("https://github.com/${app.platform.REPO}/releases"),
+        .SetDefaultTerminal => app.platform.default_terminal.set_with_dialog(mut s),
+        _ => {}
+    }
+}
+
+/// Quits, asking first in a native dialog when a program other than a shell runs in this
+/// window or `[general] warn_on_quit` says to.
+priv fn Term.quit(mut s: Term, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let running = s.running()
+    if !s.config.general.warn_on_quit && running is .None {
+        tx.quit_app()
+        return
+    }
+    let detail = if running is .Some(program) { "$program is still running. Quitting ends it." }
+        else if s.client is .Some(_) { "Windows will close. Sessions keep running." }
+        else { "Every window and the programs in them will close." }
+    let dialog = app.dialog.MessageDialog.warning("Quit Termy?").detail(detail)
+        .button(app.dialog.MessageButton.cancel("Cancel")).button(app.dialog.MessageButton.destructive("Quit"))
+    s.ask(move dialog, .Some(1), .Quit)
+}
+
 /// Rewrites the config file canonically formatted (`engine.config.prettify`); a file that doesn't
 /// parse is left as it is and the notice says why.
 priv fn Term.prettify_config(mut s: Term, tx: app.tx.Tx) needs { app.tx.Sys } {

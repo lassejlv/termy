@@ -53,3 +53,19 @@ test "posix paths are quoted only when needed" {
 test "several paths are typed with spaces" { assert typed(["/a b", "/c"]) == "'/a b' /c " }
 
 namespace app.app
+
+/// Types `paths` into the pane at `(x, y)` in the window, which takes the keyboard.
+pub fn Term.dropped(mut s: Term, paths: [str], x: f32, y: f32, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let y = y - s.area_top
+    let pane = s.tab().focus
+    for p in s.tab().panes {
+        let r = ui.Rect.new(p.rect[0], p.rect[1], p.rect[2], p.rect[3])
+        if s.tab().shows(p.id) && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h { pane = p.id; break }
+    }
+    s.set_focus(pane, mut tx)
+    let text = app.drop.typed(paths)
+    s.on_pane(pane) { mut s =>
+        s.touch(tx)
+        s.type_with { modes, mut out => engine.input.encode_paste(text, modes, mut out) }
+    }
+}

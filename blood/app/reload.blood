@@ -61,6 +61,65 @@ pub fn config_changed(data: Option<std.ffi.Ptr<u8>>) {
 
 namespace app.app
 
+/// Reads the config file again. A file that no longer parses keeps the config in use; a
+/// removed file gives the defaults.
+pub fn Term.reload(mut s: Term, tx: app.tx.Tx) needs { app.tx.Sys } {
+    if engine.config.Config.default_path() is .Some(path) { s.reload_from(path, tx) }
+}
+
+pub fn Term.reload_from(mut s: Term, path: str, tx: app.tx.Tx) needs { app.tx.Sys } {
+    let name = std.path.file_name(path) ?? path
+    let (config, warnings) = engine.config.Config.from_path(path) catch {
+        engine.config.ConfigError.Io(e) if e.kind is .NotFound => (engine.config.Config.default(), Vec<engine.config.ConfigWarning>.new()),
+        e => {
+            s.config_unreadable("$name: $e")
+            s.notice = .None
+            return
+        }
+    }
+    s.notice = .None
+    if !warnings.is_empty() { s.app_notice("$name:${warnings[0]}", true, tx) }
+    s.apply_config(move config, tx.scale)
+}
+
+/// Switches to `config`, redoing only what it changes. A new configured font size replaces
+/// a size the font size actions chose.
+pub fn Term.apply_config(mut s: Term, move config: engine.config.Config, scale: f32) needs { app.tx.Sys } {
+    let old = std.mem.replace(mut s.config, move config)
+    s.configure_server()
+    if s.config.window.tab_bar != old.window.tab_bar { s.tab_bar_shown = .None }
+    let history = s.config.scrollback != old.scrollback
+    let theme = s.config.theme != old.theme || s.config.light_theme != old.light_theme
+    let backdrop = theme || s.config.window.translucent != old.window.translucent || s.config.window.blur != old.window.blur
+        || s.config.window.opacity != old.window.opacity
+    app.updates.set_mode(s.system, s.config.general.auto_update)
+    let cursor = s.config.cursor != old.cursor
+    let cells = s.config.font != old.font || s.config.window.padding != old.window.padding
+    let separators = s.config.selection != old.selection
+    let clipboard = s.config.clipboard != old.clipboard
+    let security = s.config.security != old.security
+    let utf8 = s.config.terminal.utf8 != old.terminal.utf8
+    for t in 0..s.tabs.len() {
+        for p in 0..s.tabs[t].panes.len() {
+            let c = s.config
+            let _ = s.tabs[t].panes[p].backend.with_terminal { mut t =>
+                if cursor { t.set_default_cursor(c.cursor.shape, c.cursor.blink) }
+                if separators { t.set_word_separators(c.selection.word_separators) }
+                if clipboard { t.set_clipboard_policy(c.clipboard) }
+                if security { t.set_security_policy(c.security) }
+                if utf8 { t.set_utf8(c.terminal.utf8) }
+            }
+        }
+    }
+    if theme { s.apply_theme() }
+    if backdrop { s.apply_backdrop() }
+    if history { s.fit_history() }
+    if cells { s.remeasure(scale) } else {
+        let _ = s.lay_out()
+        let _ = s.refresh_visible(true)
+    }
+}
+
 /// Gives every terminal the theme's colors, and tells programs that asked (mode 2031)
 /// whether it is dark or light.
 pub fn Term.apply_theme(mut s: Term) needs { app.tx.Sys } {
@@ -80,6 +139,18 @@ pub fn Term.apply_theme(mut s: Term) needs { app.tx.Sys } {
 
 /// Whether the theme in use is dark or light.
 pub fn Term.color_scheme(s: Term) -> engine.terminal.ColorScheme { if app.backdrop.dark(s.theme()) { .Dark } else { .Light } }
+
+/// The system appearance changed (or was first seen): the theme follows it when the config
+/// gives a light and a dark one.
+pub fn Term.set_dark(mut s: Term, dark: bool) needs { app.tx.Sys } {
+    if dark == s.dark { return }
+    s.dark = dark
+    if s.config.light_theme is .Some(_) {
+        s.configure_server()
+        s.apply_theme()
+        let _ = s.refresh_visible(true)
+    }
+}
 
 
 /// Clears a notice whose time is up, or asks to wake when it will be. Returns whether it

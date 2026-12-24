@@ -97,6 +97,118 @@ pub fn open(uri: str, mut tx: app.tx.Tx) needs { app.tx.Sys } {
     tx.open_url(uri)
 }
 
+/// Everything the pointer does over pane `id`: presses, drags, motion, the wheel and leaving.
+pub fn on_input(mut s: app.app.Term, id: u32, e: ui.InputEvent, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let held = app.keys.held(e.mods, std.os.macos())
+    if next(s.drag, e) is .Some(d) {
+        drag(mut s, id, d, held, mut tx)
+        return
+    }
+    match e.kind {
+        .Move => { let _ = s.on_pane(id, { mut s => on_move(mut s, e.x, e.y, held, mut tx) }) }
+        .Leave => { let _ = s.on_pane(id, { mut s => on_leave(mut s) }) }
+        .Wheel { dx, dy, precise } => { let _ = s.on_pane(id, { mut s => on_wheel(mut s, Wheel { x: e.x, y: e.y, dx, dy, precise, mods: held }) }) }
+        _ => {}
+    }
+}
+
+/// Hands `d` to pane `id` and keeps it until its release.
+priv fn drag(mut s: app.app.Term, id: u32, d: Drag, held: app.keys.Mods, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let d = Drag { pane: .Some(id), ..d }
+    s.drag = if d.phase is .Up { .None } else { .Some(d) }
+    let again = s.on_pane(id, { mut s => on_drag(mut s, d, mut tx) })
+    if again && s.drag is .Some(d) {
+        s.drag = .Some(Drag { again: .Some(tx.clock + AUTOSCROLL_EVERY), ..d })
+        tx.wake_after(AUTOSCROLL_EVERY)
+    }
+}
+
+/// Handles the last move again when its time came. Returns whether it did.
+pub fn repeat_drag(mut s: app.app.Term, now: f64, mut tx: app.tx.Tx) -> bool needs { app.tx.Sys } {
+    let .Some(d) = s.drag else { return false }
+    let (.Some(at), .Some(id)) = (d.again, d.pane) else { return false }
+    if now < at {
+        tx.wake_after(at - now)
+        return false
+    }
+    drag(mut s, id, Drag { again: .None, ..d }, d.mods, mut tx)
+    true
+}
+
+/// A press, a move with it held, or its release. Returns whether to handle the move again soon.
+pub fn on_drag(mut s: app.app.Term, d: Drag, mut tx: app.tx.Tx) -> bool needs { app.tx.Sys } {
+    let button: engine.input.MouseButton = match d.button {
+        .Left => .Left, .Middle => .Middle, .Right => .Right, .Back => .Back, .Forward => .Forward
+    }
+    let cell = s.cell_at(d.x, d.y)
+    let held = d.mods
+    let m = mods(held)
+    match d.phase {
+        .Down => press(mut s, d, button, cell, m, mut tx),
+        .Move => {
+            if s.pane().pointer.reported is .Some(b) {
+                let _ = s.report(.Motion, .Some(b), d.x, d.y, m)
+                return false
+            }
+            if button != .Left || s.selection() is .None { return false }
+            let lines = s.autoscroll(d.y)
+            if lines != 0 { let _ = s.refresh(.By(lines), false) }
+            if s.point(cell.0, cell.1) is .Some(at) { s.select_extend(at) }
+            return lines != 0
+        }
+        .Up => {
+            let at = s.here()
+            if s.tabs[s.active].panes[at].pointer.reported is .Some(b) {
+                s.tabs[s.active].panes[at].pointer.reported = .None
+                let _ = s.report(.Release, .Some(b), d.x, d.y, m)
+                return false
+            }
+            if button != .Left { return false }
+            let plain = !(held.shift || held.alt || held.ctrl || held.logo)
+            if plain && !d.cancelled && d.clicks <= 1 && s.cell_at(d.start_x, d.start_y) == cell && s.click_prompt(cell) {
+                let _ = s.refresh(.Keep, true)
+                return false
+            }
+            if s.selection() is .Some(sel) && sel.range() is .Some(_) {
+                let text = s.selected_text()
+                if s.config.selection.copy_on_select { tx.copy_text(text) }
+                tx.offer_primary_selection(text)
+            }
+        }
+    }
+    false
+}
+
+priv fn press(mut s: app.app.Term, d: Drag, button: engine.input.MouseButton, cell: (u16, u16), m: engine.input.Mods, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    s.touch(tx)
+    let id = s.pane().id
+    s.set_focus(id, mut tx)
+    let at = s.here()
+    s.tabs[s.active].panes[at].pointer.hidden = false
+    s.tabs[s.active].panes[at].pointer.reported = .None
+    s.tabs[s.active].panes[at].pointer.menu = .None
+    if button == .Left && app.links.held(s.config.links.open_modifier, d.mods, .None) {
+        if s.link_at(cell) is .Some(link) {
+            open(link.uri, mut tx)
+            return
+        }
+        if s.open_link_at(cell, mut tx) { return }
+    }
+    if !s.shift_selects(d.mods.shift) && s.report(.Press, .Some(button), d.x, d.y, m) {
+        s.tabs[s.active].panes[at].pointer.reported = .Some(button)
+        return
+    }
+    match button {
+        .Left => {
+            let mode: engine.selection.SelectionMode = if d.clicks <= 1 { if d.mods.alt { .Block } else { .Simple } } else if d.clicks == 2 { .Word } else { .Line }
+            if s.point(cell.0, cell.1) is .Some(p) { s.select_start(p, mode) }
+        }
+        .Right => s.tabs[s.active].panes[at].pointer.menu = .Some(cell),
+        .Middle => tx.read_clipboard(.Paste { pane: id }),
+        _ => {}
+    }
+}
+
 /// Pointer motion with no button held: the link under it, and reports in any-event mode
 /// (1003). Only a change of hovered link redraws anything.
 pub fn on_move(mut s: app.app.Term, x: f32, y: f32, held: app.keys.Mods, mut tx: app.tx.Tx) needs { app.tx.Sys } {

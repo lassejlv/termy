@@ -11,6 +11,7 @@ pub bundle Sys = {
     ui.desktop.DesktopSys, ui.desktop.Host.Live,
     std.os.Libc,
     app.platform.Build,
+    app.platform.crash.Sys,
     app.platform.dbus.Sys,
     app.platform.notify.Symbols,
     app.updates.Symbols,

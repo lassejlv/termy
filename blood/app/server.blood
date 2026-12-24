@@ -15,6 +15,18 @@ pub shareable extern service Symbols {
     @c_symbol("termy_app_client_wake") fn client_wake() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
 }
 
+/// `termy-host-check`: asks once per process, off the UI thread, whether the host runs another
+/// Termy. An update leaves the running host alone, so the app can attach to an older engine.
+@c_fn("termy_app_host_check")
+pub fn host_check(state: u64) {
+    let handle = std.hot.box_into_inner<app.handle.Handle>(state)
+    provide { app.tx.Sys } {
+        engine.thread.set_name(c"termy-host-check")
+        if server.cli.stale_host() is .Some(warning) { handle.send(.HostWarning { text: warning }) }
+        handle.close()
+    }
+}
+
 /// The client has something for the window: `data` is a boxed `Handle` only its thread uses.
 @c_fn("termy_app_client_wake")
 pub fn client_wake(data: Option<std.ffi.Ptr<u8>>) {
@@ -23,12 +35,157 @@ pub fn client_wake(data: Option<std.ffi.Ptr<u8>>) {
 
 namespace app.app
 
+/// Attaches the window to a session of the local server, which it starts when none runs.
+pub fn Term.connect(mut s: Term, move launch: server.desktop.Launch) needs { app.tx.Sys } {
+    let launch = move launch
+    launch.grid = .Some(if s.area[2] > 0.0 && s.area[3] > 0.0 { s.pane().size }
+        else { s.metrics.grid_size(s.config.window.width, s.config.window.height) })
+    launch.appearance = .Some((s.dark, s.color_scheme()))
+    if app.native_tabs.NATIVE && launch.pin is .None { launch.pin = .Some(.Selected) }
+    let .Some(shared) = s.share_handle() else { return }
+    s.waker = std.hot.box_new_shared<app.handle.Handle>(move shared)
+    let wake = engine.callback.Callback { f: app.server.Symbols.client_wake(), data: s.waker }
+    let client = server.desktop.Client.attach(move launch, wake) catch {
+        e => {
+            s.server_error(std.text.show(e))
+            return
+        }
+    }
+    if !s.focused { client.set_focused(false) }
+    s.client = .Some(move client)
+    s.tab_input.waiting = true
+    if !s.host_checked && s.share_handle() is .Some(h) {
+        s.host_checked = true
+        match move engine.thread.spawn(app.server.Symbols.host_check(), move h) {
+            .Ok(thread) => thread.detach(),
+            .Err(h) => h.close(),
+        }
+    }
+}
+
 pub fn Term.share_handle(s: Term) -> Option<app.handle.Handle> {
     if s.handle is .Some(h) { .Some(h.share()) } else { .None }
 }
 
+/// Lets go of the server: its programs keep running.
+pub fn Term.disconnect(mut s: Term) needs { app.tx.Sys } {
+    for t in 0..s.tabs.len() { for p in 0..s.tabs[t].panes.len() { s.tabs[t].panes[p].backend.close() } }
+    if move std.mem.take(mut s.client) is .Some(client) { client.close() }
+    if s.waker != 0 {
+        let h = std.hot.box_into_inner<app.handle.Handle>(s.waker)
+        h.close()
+        s.waker = 0
+    }
+}
+
 pub fn Term.configure_server(s: Term) needs { app.tx.Sys } {
     if s.client is .Some(client) { client.configure(s.dark, s.color_scheme()) }
+}
+
+pub fn Term.server_error(mut s: Term, message: str) needs { app.tx.Sys } {
+    s.tab_input = app.tab_input.TabInput {}
+    std.sys.Stdio.eprintln("termy: $message")
+    s.show(std.bytes.of_str("\u{1b}[31mtermy: ${server.output.escape_debug(message)}\u{1b}[0m\r\n"))
+}
+
+pub fn Term.poll_server(mut s: Term, mut tx: app.tx.Tx) -> bool needs { app.tx.Sys } {
+    let events: Vec<server.desktop.DisplayEvent> = if s.client is .Some(client) { client.poll() } else { return false }
+    let changed = !events.is_empty()
+    let target: Option<u32> = .None
+    for event in move events {
+        match move event {
+            .Layout(view) => {
+                if s.pane().backend.is_pending() { target = .Some(view.tabs[view.active].focus) }
+                if view.tab_target is .Some(id) { target = .Some(id) }
+                s.install(move view, mut tx)
+            }
+            .Type(id, text) => s.extras.type_later(id, text),
+            .Closed => {
+                s.closed = true
+                tx.close_window()
+            }
+            .Disconnected(e) => {
+                if s.pane().backend.is_pending() { s.server_error(e) } else {
+                    std.sys.Stdio.eprintln("termy: lost server connection: $e")
+                    s.closed = true
+                    tx.close_window()
+                }
+            }
+            .Error(e) => {
+                if s.client is .Some(client) && client.legacy() { s.tab_input = app.tab_input.TabInput {} }
+                if s.pane().backend.is_pending() { s.server_error(e) } else { s.app_notice(e, true, tx) }
+            }
+        }
+    }
+    changed
+}
+
+/// Shows the session as the server has it: panes that stay keep their screen, selection and
+/// search; the others are let go.
+priv fn Term.install(mut s: Term, move view: server.desktop.View, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let server.desktop.View { session, active, tabs, panes, confirm_close, raise, focus, native, windows, tab_controls, .. } = move view
+    s.native = native
+    if raise { s.raise_window(focus, mut tx) }
+    let here = s.here()
+    let pending = s.tabs[s.active].panes[here].backend.take_pending()
+    let now = tabs[active].focus
+    let before = s.tab().focus
+    let moved = before != now
+    if moved {
+        if panes.contains(before) { s.report_focus(false) }
+        s.preedit = .None
+        s.touch(tx)
+    }
+    if s.tab().id != tabs[active].id && s.tab().rename is .Some(_) { s.end_rename(present(tabs, s.tab().id), mut tx) }
+    if s.confirm is .Some(.ClipboardRead(id, _)) && !panes.contains(id) { s.confirm = .None }
+    if s.confirm is .Some(.Close(.Pane(id), _)) && !panes.contains(id) { s.confirm = .None }
+    if s.confirm is .Some(.Close(.Tab(id), _)) && (!present(tabs, id) || !tab_controls && !same_tree(s.tabs, tabs, id)) { s.confirm = .None }
+    if confirm_close is .Some((id, program)) && s.confirm is .None {
+        if present(tabs, id) { s.confirm = .Some(.Close(.Tab(id), .Some(program.clone()))) }
+        else if panes.contains(id) { s.confirm = .Some(.Close(.Pane(id), .Some(program.clone()))) }
+    }
+    if s.tab_drag is .Some(d) && !present(tabs, d.id) {
+        s.tab_drag = .None
+        s.tab_offset = (0.0, 0.0)
+    }
+    if s.tab_hover is .Some(id) && !present(tabs, id) { s.tab_hover = .None }
+    let previous = std.mem.take(mut s.tabs)
+    let left = move panes
+    for index in 0..tabs.len() {
+        let tab: view server.model.Tab = tabs[index]
+        let old: Option<app.tabs.Tab> = take_tab(mut previous, tab.id)
+        let kept: Vec<app.pane.Pane> = []
+        let next = app.tabs.Tab { id: tab.id, root: tab.root.clone(), focus: tab.focus, name: tab.name.clone(), panes: [], grown: index == active }
+        if move old is .Some(old) {
+            let app.tabs.Tab { panes, zoomed, grown, attention, rename, .. } = move old
+            kept = move panes
+            next.zoomed = zoomed
+            next.grown = next.grown || grown
+            next.attention = attention && !(index == active && s.focused)
+            next.rename = move rename
+        }
+        for id in tab.panes() {
+            let .Some(remote) = left.remove(id) else { continue }
+            let same: Option<app.pane.Pane> = take_pane(mut kept, id, remote)
+            if move same is .Some(pane) {
+                remote.close()
+                next.panes.push(move pane)
+            } else { next.panes.push(s.remote_pane(id, move remote)) }
+        }
+        for i in 0..kept.len() { kept[i].backend.close() }
+        s.tabs.push(move next)
+    }
+    for t in 0..previous.len() { for p in 0..previous[t].panes.len() { previous[t].panes[p].backend.close() } }
+    while left.pop_first() is .Some((_, remote)) { remote.close() }
+    s.active = active
+    if !pending.is_empty() {
+        let here = s.here()
+        s.tabs[s.active].panes[here].backend.write(pending)
+    }
+    if moved { s.report_focus(true) }
+    let _ = s.lay_out()
+    let _ = s.refresh_visible(true)
+    s.update_title(mut tx)
 }
 
 priv fn present(tabs: [server.model.Tab], id: u32) -> bool {
@@ -45,6 +202,28 @@ priv fn same_tree(old: [app.tabs.Tab], new: [server.model.Tab], id: u32) -> bool
 priv fn take_tab(mut tabs: Vec<app.tabs.Tab>, id: u32) -> Option<app.tabs.Tab> {
     for i in 0..tabs.len() { if tabs[i].id == id { return try tabs.remove(i) } }
     .None
+}
+
+/// Takes pane `id` out of `kept` when it still shows `remote`'s terminal.
+priv fn take_pane(mut kept: Vec<app.pane.Pane>, id: u32, remote: server.desktop.RemotePane) -> Option<app.pane.Pane> {
+    for i in 0..kept.len() { if kept[i].id == id && kept[i].backend.shows(remote) { return try kept.swap_remove(i) } }
+    .None
+}
+
+priv fn Term.remote_pane(s: Term, id: u32, move remote: server.desktop.RemotePane) -> app.pane.Pane needs { app.tx.Sys } {
+    let pane = app.pane.Pane.new(id, remote.cwd(), s.metrics)
+    let scheme = s.color_scheme()
+    let looks = Looks {}
+    remote.with_terminal { mut t => looks = look_over(mut t, s.config, scheme) }
+    let Looks { size, badge, pointer_shape, tab_color, title, cwd } = move looks
+    pane.size = size
+    pane.badge = move badge
+    pane.pointer_shape = pointer_shape
+    pane.tab_color = tab_color
+    if cwd is .Some(_) { pane.cwd = move cwd }
+    app.title.set(mut pane, title, s.config.tabs)
+    pane.backend = app.backend.Backend.remote(move remote)
+    pane
 }
 
 /// What a pane shows of its terminal beside the grid.

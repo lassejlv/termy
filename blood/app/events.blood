@@ -108,6 +108,54 @@ priv fn read(mut s: app.app.Term, t: u64, p: u64, alone: bool, mut asked: Asked,
 
 namespace app.app
 
+/// Hands every pane's terminal events to the window: titles (the tab's label, and the
+/// window's for the current tab), clipboard writes and reads (OSC 52), the working
+/// directory (OSC 7), what programs report (progress, status, pointer shapes), and
+/// requests for attention (the bell at the volume DECSWBV left it, OSC 9/777/99
+/// notifications, OSC 1337 RequestAttention), which mark their tab (notify) or, for a
+/// bell in the pane being looked at, tint the window; and how a pane looks (OSC 50 fonts,
+/// OSC 1337 badges, OSC 6 tab colours). Returns whether anything drawn changed.
+pub fn Term.events(mut s: Term, now: f64, mut tx: app.tx.Tx) -> bool needs { app.tx.Sys } {
+    let asked = app.events.Asked {}
+    let alone = s.tabs.len() == 1 && s.tabs[0].panes.len() == 1
+    for t in 0..s.tabs.len() {
+        for p in 0..s.tabs[t].panes.len() { app.events.read(mut s, t, p, alone, mut asked, mut tx) }
+    }
+    let app.events.Asked { bells, notified, messages, reads, progress, statuses, notes, fonts, attention, resize, copied, titled, shaped, restyled } = move asked
+    if copied is .Some(text) { tx.copy_text(text) }
+    if titled { s.update_title(mut tx) }
+    let noticed = titled || shaped || restyled || !notified.is_empty() || !bells.is_empty() || resize is .Some(_) || !reads.is_empty()
+        || !progress.is_empty() || !statuses.is_empty() || !notes.is_empty() || !fonts.is_empty() || !attention.is_empty()
+    for (id, selection, ask) in reads { s.clipboard_read(id, selection, ask, mut tx) }
+    for (id, p) in progress { s.progress_reported(id, p, now) }
+    for (id, note) in move notes {
+        match move note {
+            .Show(n) => s.desktop_notification(id, n),
+            .Close => s.close_notification(id),
+            .Alive(query) => s.notifications_alive(id, query),
+        }
+    }
+    for id in statuses { s.status_changed(id, now) }
+    if resize is .Some((cols, rows)) { s.program_resize(cols, rows, mut tx) }
+    for (id, request) in fonts { s.program_font(id, request, tx.scale) }
+    for (id, request) in attention {
+        if request is .Stop { s.flash(false) } else { s.program_notified(id) }
+    }
+    for id in notified { s.program_notified(id) }
+    let here = false
+    for id in bells {
+        if s.focused && s.on_screen(id) { here = true } else { s.program_notified(id) }
+    }
+    for (id, title, body) in messages { s.system_notify(id, app.platform.system_notify.Note.message(title, body), false) }
+
+    // A bell in a pane on screen tints the window for a moment: one wake to end it, at
+    // most one bell per tint.
+    if !here || s.bell is .Some(_) { return noticed }
+    s.bell = .Some(now)
+    tx.wake_after(app.events.BELL)
+    true
+}
+
 /// Whether pane `id` is in the current tab and shown.
 pub fn Term.on_screen(s: Term, id: u32) -> bool { s.tabs[s.active].place(id) is .Some(_) && s.tabs[s.active].shows(id) }
 

@@ -34,10 +34,35 @@ pub struct Extras {
     confirm_shown: Option<app.tabs.Confirm> = .None
 }
 
+/// The window closed: nothing reaches it any more.
+pub fn Extras.closed(e: Extras, system: app.platform.System) {
+    if e.key is .Some(key) { app.platform.system_notify.unregister(system, key) }
+}
+
 /// Types `text` and Enter into pane `pane`'s shell once it has started.
 pub fn Extras.type_later(mut e: Extras, pane: u32, text: str) { e.typing.push((pane, text.clone(), .None)) }
 
 namespace app.app
+
+/// The platform features' share of a poll. Returns whether anything drawn changed.
+pub fn Term.poll_extras(mut s: Term, now: f64, mut tx: app.tx.Tx) -> bool needs { app.tx.Sys } {
+    if s.extras.key is .None { s.extras.key = .Some(app.tx.window_key(tx.window)) }
+    if !s.extras.registered && s.handle is .Some(handle) && s.extras.key is .Some(key) {
+        app.platform.system_notify.register(s.system, key, handle)
+        s.extras.registered = true
+    }
+    if !s.extras.typing.is_empty() { s.type_waiting(now, mut tx) }
+    s.present_confirm()
+    app.platform.placement.flush_settled(s.system)
+    if !s.extras.update_started && s.handle is .Some(_) {
+        s.extras.update_started = true
+        if tx.window == 1 { s.start_updates() }
+    }
+    let scrolled = s.track_scrollbars(now, mut tx)
+    let overlay = s.debug_overlay(now, mut tx)
+    let lapsed = s.update_lapsed(now)
+    scrolled || overlay || lapsed
+}
 
 /// Types what waits for panes whose shell shows its prompt (OSC 133), or has run for
 /// `PROMPT_WAIT` without marking one.

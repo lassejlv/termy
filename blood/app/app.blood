@@ -197,6 +197,7 @@ pub fn Term.find_pane(s: Term, id: u32) -> Option<(u64, u64)> {
 pub fn Term.show(mut s: Term, bytes: [u8]) needs { app.tx.Sys } {
     let at = s.here()
     let (cols, rows) = s.pane().size
+    s.tabs[s.active].panes[at].backend.close()
     s.tabs[s.active].panes[at].backend = app.backend.Backend.local(s.config, cols, rows, bytes)
     s.apply_theme()
     let _ = s.refresh(.Keep, true)
@@ -335,41 +336,114 @@ priv fn Term.blink(mut s: Term, now: f64, mut tx: app.tx.Tx) -> bool {
     changed
 }
 
+/// Steps blinking text (SGR 5) on the clock, asking for a wake at the next phase. It blinks
+/// only while some is on screen and the window is focused; otherwise it shows.
+priv fn Term.text_blink(mut s: Term, now: f64, mut tx: app.tx.Tx) -> bool needs { app.tx.Sys } {
+    let blinking = false
+    for p in s.tabs[s.active].panes { if s.tabs[s.active].shows(p.id) && p.screen.blinking_text() { blinking = true } }
+    let off = false
+    if s.focused && blinking {
+        let phase = (now / TEXT_BLINK).floor()
+        tx.wake_after((phase + 1.0) * TEXT_BLINK - now)
+        off = phase.to_u64() % 2 != 0
+    }
+    if off == s.text_blink_off { return false }
+    s.text_blink_off = off
+    let _ = s.refresh_visible(true)
+    true
+}
+
 /// Titles the window after the current tab.
 pub fn Term.update_title(mut s: Term, mut tx: app.tx.Tx) {
     let label = app.title.tab(s.tab(), s.config.tabs, s.home)
-    if s.config.window.show_termy_in_titlebar && !std.os.macos() { label.push(" — Termy") }
+    if s.config.window.show_termy_in_titlebar && !app.native_tabs.NATIVE { label.push(" — Termy") }
     if label != s.title {
         tx.set_title(label)
         s.title = move label
     }
 }
 
-/// Handles one message for a window. The messages whose handlers have not landed go nowhere yet.
+/// Closes panes whose shell has exited (and their tab with the last, the window with the
+/// last tab). Returns whether any closed.
+priv fn Term.reap(mut s: Term, mut tx: app.tx.Tx) -> bool needs { app.tx.Sys } {
+    let exited: Vec<u32> = []
+    for t in 0..s.tabs.len() { for p in 0..s.tabs[t].panes.len() { if s.tabs[t].panes[p].backend.exited() { exited.push(s.tabs[t].panes[p].id) } } }
+    let any = !exited.is_empty()
+    while exited.try_pop() is .Some(id) {
+        if s.closed { break }
+        if s.find_pane(id) is .Some((t, _)) { s.remove_pane(t, id, mut tx) }
+    }
+    any
+}
+
+/// Gives the first pane its terminal: the session `launch` asks for, or none headless.
+pub fn Term.setup(mut s: Term) needs { app.tx.Sys } {
+    if !s.pane().backend.is_pending() { return }
+    let launch = std.mem.take(mut s.launch)
+    if move launch is .Some(launch) { s.connect(move launch) } else { s.start(s.tab().focus) }
+}
+
+/// Handles one message for a window, then brings the window up to date with its terminals.
 pub fn on(mut s: Term, move msg: Msg, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    tx.focused = s.focused_field()
     match move msg {
         .Window { info } => on_window(mut s, info, mut tx),
+        .Input { event } => on_input(mut s, event, mut tx),
+        .Pane { id, event } => {
+            if event.kind is .Down { .. } { s.leave_field(mut tx) }
+            app.mouse.on_input(mut s, id, event, mut tx)
+        }
+        .Divider { split, axis, span, event } => app.view.on_divider(mut s, split, axis, span, event, mut tx),
+        .Paste { text } => on_paste(mut s, text, mut tx),
+        .Clipboard { read, text } => app.clipboard.on(mut s, read, text, mut tx),
+        .Note { note } => on_note(mut s, move note, mut tx),
         .Frame { state } => {
             s.full_screen = state.full_screen
             s.insets = (state.left, state.right, state.top)
         }
+        .Reload => s.reload(tx),
+        .Probed { probe, link } => s.probed(move probe, move link),
         .HostWarning { text } => s.app_notice(text, true, tx),
+        .Close => if on_close_request(mut s, mut tx) { s.closed = true; tx.close_window() },
         .Field { press } => s.field_press(press),
         .Scrollbar { press } => s.scrollbar_press(press),
         .Answered { then, choice } => s.answered(move then, choice, mut tx),
         .Notified { msg } => app.platform.system_notify.on(mut s, move msg, mut tx),
         .Updates { msg } => app.updates.on(mut s, move msg, mut tx),
-        .Close => {
-            s.closed = true
-            tx.close_window()
-        }
         .Tabbar { press } => app.tabbar.on(mut s, press, mut tx),
         .Overlay { press } => app.overlay.on(mut s, press, mut tx),
         .Unopened { path } => s.edit_in_vi(path, mut tx),
         .Searchbar { press } => app.searchbar.on(mut s, press),
-        .Input { .. } | .Pane { .. } | .Divider { .. } | .Paste { .. } | .Clipboard { .. } | .Note { .. } | .Reload | .Probed { .. } | .Wake | .Due => {}
+        .Wake | .Due => {}
     }
-    if !s.closed { let _ = s.notice_done(tx.clock, mut tx) }
+    let _ = poll(mut s, tx.clock, mut tx)
+}
+
+pub fn poll(mut s: Term, now: f64, mut tx: app.tx.Tx) -> bool needs { app.tx.Sys } {
+    if s.closed { return false }
+    if move std.mem.take(mut s.trace) is .Some(t) { t.poll(); s.trace = .Some(move t) }
+    let reaped = if s.client is .Some(_) { s.poll_server(mut tx) } else { s.reap(mut tx) }
+    if s.closed { return false }
+    let dragged = app.mouse.repeat_drag(mut s, now, mut tx)
+    let events = s.events(now, mut tx)
+    let bell = s.bell_done(now)
+    let notice = s.notice_done(now, mut tx)
+    let progress = s.progress_done(now, mut tx)
+    let search = s.sync_search()
+    let changed = reaped || dragged || events || bell || notice || progress || search
+    s.animate_images(now, mut tx)
+    for i in 0..s.tabs[s.active].panes.len() {
+        let id = s.tabs[s.active].panes[i].id
+        if !s.tabs[s.active].shows(id) { continue }
+        if s.tabs[s.active].panes[i].backend.commit_due_sync() is .Some(due) { tx.wake_after(due.to_f64() / 1.0e9) }
+        if s.on_pane(id, { mut s => s.refresh(.Keep, false) }) { changed = true }
+    }
+    if s.poll_extras(now, mut tx) { changed = true }
+    if changed && move std.mem.take(mut s.trace) is .Some(t) { t.changed(); s.trace = .Some(move t) }
+    if s.bell is .Some(since) { tx.wake_after(app.events.BELL - (now - since)) }
+    let text = s.text_blink(now, mut tx)
+    let cursor = s.blink(now, mut tx)
+    changed || text || cursor
 }
 
 /// The window's size, scale or focus changed.
@@ -377,10 +451,68 @@ priv fn on_window(mut s: Term, info: ui.WindowInfo, mut tx: app.tx.Tx) needs { a
     tx.scale = info.scale
     s.size = (info.w, info.h)
     if info.focused != s.focused { on_focus(mut s, info.focused, mut tx) }
+    s.fit()
+}
+
+/// The panes' area follows the window and the band across its top: fit every pane on screen to it.
+/// Rune's `on_layout_tx` on the panes; here every message that can move the band is followed by it.
+pub fn Term.fit(mut s: Term) needs { app.tx.Sys } {
+    let top = app.chrome.band(s.tab_bar(), s.tabs.len(), app.view.frame(s)).bottom()
+    on_area(mut s, top, s.size.0, std.num.max(s.size.1 - top, 0.0))
+}
+
+/// The panes' area was laid out: fit every pane on screen to it.
+priv fn on_area(mut s: Term, top: f32, w: f32, h: f32) needs { app.tx.Sys } {
+    if s.area == [0.0, 0.0, w, h] && s.area_top == top { return }
+    s.area = [0.0, 0.0, w, h]
+    s.area_top = top
+    if s.lay_out() { let _ = s.refresh_visible(true) }
+}
+
+/// What the host says beyond input.
+priv fn on_note(mut s: Term, move note: ui.Note, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    if s.platform_note(note, mut tx) { return }
+    match move note {
+        .Drop { paths, x, y } => s.dropped(paths, x, y, mut tx),
+        .Appearance { dark } => s.set_dark(dark),
+        .NewTab => s.new_tab(mut tx),
+        .TabShown { shown } => s.native_bar = shown,
+        _ => {}
+    }
+}
+
+/// The keyboard: keys, an input method's composition and its text.
+priv fn on_input(mut s: Term, move event: ui.InputEvent, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let mac = std.os.macos()
+    let key = app.keys.event(event, mac)
+    if key is .Some(ev) {
+        let _ = if event.kind is .KeyUp { .. } { app.keys.on_key_up(mut s, ev, mut tx) } else { app.keys.on_key(mut s, ev, mut tx) }
+        return
+    }
+    match event.kind {
+        .Text { text } => on_commit(mut s, text, mut tx),
+        .Composing { text, .. } => s.preedit = if text.is_empty() { .None } else { .Some(text.clone()) },
+        _ => {}
+    }
+}
+
+pub fn on_paste(mut s: Term, text: str, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    if s.paste_name(text) { return }
+    if s.waiting_for_tab() && s.target is .None {
+        s.tab_input(.Paste(text.clone()), mut tx)
+        return
+    }
+    if s.pane().search is .Some(_) {
+        s.search_type(text)
+        return
+    }
+    s.touch(tx)
+    s.type_with { modes, mut out => engine.input.encode_paste(text, modes, mut out) }
 }
 
 pub fn on_focus(mut s: Term, focused: bool, mut tx: app.tx.Tx) needs { app.tx.Sys } {
     s.focused = focused
+    if s.client is .Some(client) { client.set_focused(focused) }
     if focused { s.tabs[s.active].attention = false } else {
         s.taken.clear()
         s.tab_hints = false
@@ -390,9 +522,41 @@ pub fn on_focus(mut s: Term, focused: bool, mut tx: app.tx.Tx) needs { app.tx.Sy
     let _ = s.send_with { modes, mut out => engine.input.encode_focus(focused, modes, mut out) }
 }
 
+/// The window's close button or the system asked to close: first ask when a program other
+/// than a shell runs in a pane, or always under `[general] warn_on_quit`. Returns whether to close
+/// now.
+pub fn on_close_request(mut s: Term, mut tx: app.tx.Tx) -> bool needs { app.tx.Sys } {
+    if s.closed { return true }
+    if s.confirm is .Some(_) || s.close_native_tab(mut tx) { return false }
+    let running = s.running()
+    if running is .None && !s.config.general.warn_on_quit { return true }
+    s.confirm = .Some(.Close(.Window, move running))
+    false
+}
+
+/// An input method finished `text`.
+priv fn on_commit(mut s: Term, text: str, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    if s.waiting_for_tab() {
+        s.preedit = .None
+        s.tab_input(.Commit(text.clone()), mut tx)
+        return
+    }
+    if s.pane().search is .Some(_) {
+        s.search_type(text)
+        return
+    }
+    s.preedit = .None
+    s.touch(tx)
+    s.type_with { _, mut out => out.push_bytes(std.bytes.of_str(text)) }
+}
+
 /// Lets go of what a closed window held: its session and the threads that reach it.
 pub fn Term.close(move s: Term) needs { app.tx.Sys } {
     let s = move s
+    s.disconnect()
+    s.extras.closed(s.system)
+    if s.extras.key is .Some(key) { app.platform.placement.release(s.system, key) }
+    std.mem.take(mut s.system).close()
     if move std.mem.take(mut s.watch) is .Some(w) { w.close() }
     if s.trace is .Some(t) { t.write() }
     if move std.mem.take(mut s.handle) is .Some(h) {

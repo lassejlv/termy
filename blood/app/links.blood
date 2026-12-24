@@ -276,6 +276,33 @@ pub fn Term.probed(mut s: Term, move probe: app.links.Probe, move link: Option<a
     let _ = s.on_pane(probe.pane, { mut s => s.refresh(.Keep, true) })
 }
 
+/// Only open the target the user saw. If output replaced it, refresh the
+/// underline and consume the stale click without opening either target.
+pub fn Term.open_link_at(mut s: Term, cell: (u16, u16), mut tx: app.tx.Tx) -> bool needs { app.tx.Sys } {
+    let current = s.detect(cell.0, cell.1, s.detect_options())
+    if current != s.pane().links.detected {
+        let stale = s.pane().links.link is .Some(_)
+        let _ = s.detect_hover(.Some(cell), true)
+        return stale
+    }
+    let link = s.pane().links.link.clone()
+    let .Some(link) = link else { return false }
+    s.open_target(link.target, mut tx)
+    true
+}
+
+/// Opens a detected URL or a path found on disk as `[links]` says.
+pub fn Term.open_target(mut s: Term, target: app.links.Target, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    match app.links.launch(target, s.config.links, std.os.target(), std.sys.Env.var("VISUAL"), std.sys.Env.var("EDITOR")) {
+        .Url(url) => tx.open_url(url),
+        .Tab(command) => {
+            s.open_tab(command, mut tx)
+            s.update_title(mut tx)
+        }
+        .Run(command) => run_apart(command),
+    }
+}
+
 /// Opens `url` with the system's opener, as Rune's `open_url`.
 pub fn open_with_system(url: str) needs { app.tx.Sys } { run_apart([if std.os.macos() { "open" } else { "xdg-open" }, url.clone()]) }
 

@@ -1,74 +1,436 @@
-/// Runtime tests: the real view and handlers driven through host events, with no window, display
-/// or GPU. `Runtime` stands in for Rune's headless runtime.
+/// Runtime tests: the real view and handlers driven through input, on a terminal with no
+/// shell whose output the tests write and whose input they read back. No window, display or GPU.
+/// `Runtime` stands in for Rune's headless runtime, and for the part of `windows.blood` that
+/// carries out what handlers ask for.
 namespace app.tests
 
+pub const FRAME: f64 = 1.0 / 60.0
+
+/// Cells for tests that need no particular ones.
+pub const METRICS: app.metrics.Metrics = app.metrics.PLAIN
+
 /// The state under test, with what its handlers asked for.
-pub struct Driven {
-    term: app.app.Term
-    tx: app.tx.Tx = app.tx.Tx {}
-}
+pub struct Driven { term: app.app.Term, tx: app.tx.Tx = app.tx.Tx { scale: 2.0 } }
 
 pub struct Runtime {
     sh: ui.Window
     scene: ui.Scene<app.app.Msg>
     state: Driven
     now_ns: u64 = 1_000_000_000u64
+    /// The modifiers held with the pointer.
+    mods: app.keys.Mods = app.keys.Mods {}
+    /// Keys are a Mac's.
+    mac: bool = false
+    clipboard: Option<str> = .None
+    primary: Option<str> = .None
+    /// Links opened, and what was asked of the app, since last taken.
+    urls: Vec<str> = []
+    asked: Option<Asked> = .None
 }
 
-pub const METRICS: app.metrics.Metrics = app.metrics.PLAIN
-
-pub const FRAME: f64 = 1.0 / 60.0
+@derive(Copy, Eq, Show)
+pub enum Asked { Close, Quit, Relaunch }
 
 priv fn draw(s: Driven, mut v: ui.View<app.app.Msg>) { app.view.view(s.term, mut v) }
 
 priv fn on(mut s: Driven, move msg: app.app.Msg, move cmds: ui.Cmds<app.app.Msg>) -> ui.Cmds<app.app.Msg> needs { app.tx.Sys } {
     app.app.on(mut s.term, move msg, mut s.tx)
-    cmds
+    s.term.fit()
+    let sink = move cmds
+    sink.focus(ui.key(app.view.ROOT))
+    sink
 }
 
-pub fn runtime(w: f32, h: f32) -> Runtime needs { app.tx.Sys } {
-    let rt = Runtime { sh: ui.Window.headless(.Dark), scene: ui.Scene.open<app.app.Msg>(256u64, w, h), state: Driven { term: app.app.Term.new(engine.config.Config.default(), METRICS) } }
+pub fn runtime(output: str) -> Runtime needs { app.tx.Sys } { runtime_with(output, { mut s => {} }) }
+
+/// A window on `output`, after `prepare` changed its state.
+pub fn runtime_with(output: str, prepare: |mut app.app.Term| -> ()) -> Runtime needs { app.tx.Sys } {
+    let config = engine.config.Config.default()
+    let fonts = app.metrics.Fonts {}
+    let metrics = app.metrics.Metrics.measure(config, 2.0, mut fonts)
+    let (w, h) = metrics.window_size(80, 24)
+    let term = app.app.Term.new(move config, metrics)
+    term.size = (w, h)
+    term.home = "/home/tester"
+    term.fit()
+    term.show(std.bytes.of_str(output))
+    prepare(mut term)
+    let rt = Runtime { sh: ui.Window.headless(.Dark), scene: ui.Scene.open<app.app.Msg>(256u64, w, h), state: Driven { term: move term } }
     rt.scene.prefer(.Instant)
     rt.frame(0.0)
     rt.frame(FRAME)
+    // Any message gives the root the keyboard.
+    rt.event(ui.engine.EV_HOTKEY, 0u32, app.handle.WAKE.to_i32(), 0i32)
+    let _ = rt.sent()
     rt
 }
 
-/// Draws a frame `seconds` later.
+/// Polls the window and draws a frame `seconds` later.
 pub fn Runtime.frame(mut rt: Runtime, seconds: f64) needs { app.tx.Sys } {
     rt.now_ns += (seconds * 1.0e9).to_u64()
+    rt.state.tx.clock += seconds
+    let queued: Vec<app.app.Msg> = if rt.state.term.handle is .Some(h) { h.take() } else { [] }
+    for msg in move queued { app.app.on(mut rt.state.term, move msg, mut rt.state.tx) }
+    app.app.on(mut rt.state.term, .Wake, mut rt.state.tx)
+    rt.state.term.fit()
+    rt.settle()
+    rt.scene.invalidate()
     rt.event(ui.engine.EV_TICK, 0u32, 0i32, 0i32)
 }
 
+/// One host event, through the view.
 pub fn Runtime.event(mut rt: Runtime, kind: u32, mods: u32, a: i32, b: i32) needs { app.tx.Sys } {
     let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: rt.now_ns }
     let _ = rt.sh.route_event_with(ev, mut rt.scene, mut rt.state, draw, on)
+    rt.settle()
     let _ = rt.scene.step_with(rt.state, mut rt.sh, ui.OutlineText {}, draw)
 }
 
-pub fn Runtime.pointer_down(mut rt: Runtime, x: f32, y: f32) needs { app.tx.Sys } {
-    rt.event(ui.engine.EV_DOWN, 0u32, (x * 16.0).to_i32(), (y * 16.0).to_i32())
+/// Answers what handlers asked for, as the window loop does.
+priv fn Runtime.settle(mut rt: Runtime) needs { app.tx.Sys } {
+    loop {
+        let old = std.mem.replace(mut rt.state.tx, app.tx.Tx { scale: rt.state.tx.scale, clock: rt.state.tx.clock, displays: rt.state.tx.displays.clone() })
+        let again = old.paste || !old.reads.is_empty()
+        if old.copied is .Some(text) { rt.clipboard = .Some(text.clone()) }
+        if old.primary is .Some(text) { rt.primary = .Some(text.clone()) }
+        for url in old.urls { rt.urls.push(url.clone()) }
+        if old.close { rt.asked = .Some(.Close) }
+        if old.quit { rt.asked = .Some(.Quit) }
+        if old.relaunch { rt.asked = .Some(.Relaunch) }
+        if old.paste && rt.clipboard is .Some(text) { app.app.on(mut rt.state.term, .Paste { text: text.clone() }, mut rt.state.tx) }
+        for read in old.reads {
+            let text = if read.primary() { rt.primary.clone() } else { rt.clipboard.clone() }
+            app.app.on(mut rt.state.term, .Clipboard { read, text: move text }, mut rt.state.tx)
+        }
+        if !again { return }
+    }
 }
 
-pub fn Runtime.pointer_up(mut rt: Runtime, x: f32, y: f32) needs { app.tx.Sys } {
-    rt.event(ui.engine.EV_UP, 0u32, (x * 16.0).to_i32(), (y * 16.0).to_i32())
+/// Runs a handler and draws what it changed: Rune's `rt.update`.
+pub fn Runtime.update(mut rt: Runtime, f: |mut app.app.Term, mut app.tx.Tx| -> ()) needs { app.tx.Sys } {
+    f(mut rt.state.term, mut rt.state.tx)
+    rt.state.term.fit()
+    rt.settle()
+}
+
+/// The links opened since the last call.
+pub fn Runtime.take_urls(mut rt: Runtime) -> Vec<str> { std.mem.take(mut rt.urls) }
+
+/// What was asked of the app since the last call.
+pub fn Runtime.take_asked(mut rt: Runtime) -> Option<Asked> { std.mem.take(mut rt.asked) }
+
+/// What the app wrote to the terminal since the last call.
+pub fn Runtime.sent(mut rt: Runtime) -> Vec<u8> {
+    let at = rt.state.term.here()
+    let tab = rt.state.term.active
+    assert !rt.state.term.tabs[tab].panes[at].backend.local.is_empty()
+    std.mem.take(mut rt.state.term.tabs[tab].panes[at].backend.local[0].sent)
+}
+
+/// `sent`, as text: a mismatch shows what it was.
+pub fn Runtime.typed(mut rt: Runtime) -> str { std.text.from_utf8_lossy(rt.sent()) }
+
+pub fn Runtime.feed(mut rt: Runtime, output: str) needs { app.tx.Sys } {
+    let _ = rt.state.term.with_terminal { mut t => t.feed(std.bytes.of_str(output)) }
+    rt.frame(FRAME)
+}
+
+/// Runs `f` on the terminal of the focused pane.
+pub fn Runtime.with_terminal<R>(mut rt: Runtime, f: |mut engine.terminal.Terminal| -> R) -> Option<R> needs { app.tx.Sys } { rt.state.term.with_terminal(f) }
+
+/// Answers the dialog up (headless, it waits in `Extras.asking`) with button `choice`.
+pub fn Runtime.answer(mut rt: Runtime, choice: Option<u64>) needs { app.tx.Sys } {
+    assert rt.state.term.extras.asking is .Some(_)
+    rt.update { mut s, mut tx => s.answer_asked(choice, mut tx) }
+    rt.frame(FRAME)
+}
+
+/// One key event, as the root's `on_input` hands it on.
+pub fn Runtime.key(mut rt: Runtime, ev: app.keys.KeyEvent, pressed: bool) needs { app.tx.Sys } {
+    let ev = ev.clone()
+    ev.input.mac = rt.mac
+    rt.update { mut s, mut tx =>
+        tx.focused = s.focused_field()
+        let _ = if pressed { app.keys.on_key(mut s, ev, mut tx) } else { app.keys.on_key_up(mut s, ev, mut tx) }
+    }
+    rt.frame(FRAME)
+}
+
+pub fn Runtime.press(mut rt: Runtime, key: app.keys.Key, mods: app.keys.Mods) needs { app.tx.Sys } {
+    rt.key(app.keys.KeyEvent { key: key.clone(), mods }, true)
+}
+
+pub fn text(t: str) -> app.keys.Key { .Text(t.clone()) }
+
+pub const NONE: app.keys.Mods = app.keys.Mods {}
+pub const SHIFT: app.keys.Mods = app.keys.Mods { shift: true }
+pub const CTRL: app.keys.Mods = app.keys.Mods { ctrl: true }
+/// Cmd on macOS, Ctrl+Shift on Linux.
+pub const SHORTCUT: app.keys.Mods = if std.os.macos() { app.keys.Mods { logo: true } } else { app.keys.Mods { ctrl: true, shift: true } }
+/// The default `[links] open_modifier`: Cmd on macOS, Ctrl elsewhere.
+pub const OPEN: app.keys.Mods = if std.os.macos() { app.keys.Mods { logo: true } } else { app.keys.Mods { ctrl: true } }
+
+/// The centre of viewport cell `(col, row)` in window points.
+pub fn Runtime.cell(rt: Runtime, col: u16, row: u16) -> (f32, f32) {
+    let m = rt.state.term.metrics
+    (m.pad.0 + (col.to_f32() + 0.5) * m.cell_w, rt.state.term.area_top + m.pad.1 + (row.to_f32() + 0.5) * m.cell_h)
+}
+
+/// The held modifiers as the host's event bits.
+priv fn Runtime.held(rt: Runtime) -> u32 {
+    let m = rt.mods
+    if std.os.macos() { ui.engine.mac_mod_bits(ui.Mods { cmd: m.logo, shift: m.shift, opt: m.alt, ctrl: m.ctrl }) }
+    else { ui.engine.mac_mod_bits(ui.Mods { cmd: m.ctrl, shift: m.shift, opt: m.alt, ctrl: m.logo }) }
+}
+
+priv fn Runtime.pointer(mut rt: Runtime, kind: u32, button: u32, x: f32, y: f32) needs { app.tx.Sys } {
+    rt.event(kind, rt.held() | button << 16u32, (x * 16.0).to_i32(), (y * 16.0).to_i32())
+}
+
+pub fn Runtime.pointer_down(mut rt: Runtime, x: f32, y: f32) needs { app.tx.Sys } { rt.pointer(ui.engine.EV_DOWN, 0u32, x, y) }
+pub fn Runtime.pointer_up(mut rt: Runtime, x: f32, y: f32) needs { app.tx.Sys } { rt.pointer(ui.engine.EV_UP, 0u32, x, y) }
+pub fn Runtime.pointer_move(mut rt: Runtime, x: f32, y: f32) needs { app.tx.Sys } { rt.pointer(ui.engine.EV_MOVE, 0u32, x, y) }
+
+/// Presses and releases another button: 1 right, 2 middle.
+pub fn Runtime.button(mut rt: Runtime, button: u32, x: f32, y: f32) needs { app.tx.Sys } {
+    rt.pointer(ui.engine.EV_DOWN, button, x, y)
+    rt.frame(FRAME)
+    rt.pointer(ui.engine.EV_UP, button, x, y)
+    rt.frame(FRAME)
+}
+
+/// Turns the wheel at a point: `dx` and `dy` in points the content moves, up and left positive, or
+/// whole notches.
+pub fn Runtime.wheel(mut rt: Runtime, dx: f32, dy: f32, notches: bool, x: f32, y: f32) needs { app.tx.Sys } {
+    rt.pointer_move(x, y)
+    let k: f32 = if notches { 24.0 * 16.0 } else { 16.0 }
+    let precise: u32 = if notches { 0u32 } else { ui.engine.WHEEL_PRECISE }
+    rt.event(ui.engine.EV_SCROLL, rt.held() | precise, (dx * k).round().to_i32(), (dy * k).round().to_i32())
+    rt.frame(FRAME)
+}
+
+pub fn Runtime.drag(mut rt: Runtime, from: (u16, u16), to: (u16, u16)) needs { app.tx.Sys } {
+    let a = rt.cell(from.0, from.1)
+    let b = rt.cell(to.0, to.1)
+    rt.pointer_down(a.0, a.1)
+    rt.frame(FRAME)
+    rt.pointer_move((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0)
+    rt.frame(FRAME)
+    rt.pointer_move(b.0, b.1)
+    rt.frame(FRAME)
+    rt.pointer_up(b.0, b.1)
+    rt.frame(FRAME)
+}
+
+pub fn Runtime.click(mut rt: Runtime, at: (u16, u16), times: u32) needs { app.tx.Sys } {
+    let (x, y) = rt.cell(at.0, at.1)
+    for _i in 0u32..times {
+        rt.pointer_down(x, y)
+        rt.frame(0.02)
+        rt.pointer_up(x, y)
+        rt.frame(0.02)
+    }
+}
+
+/// Where the node at a path of keys from the root is shown, or none.
+pub fn Runtime.find(rt: Runtime, path: str) -> Option<ui.Rect> {
+    let id = ui.key(app.view.ROOT)
+    for key in path.split("/") { id = id.child(key) }
+    if rt.scene.slab.shown.find(id) is .Some(at) { .Some(rt.scene.slab.shown.presented[at]) } else { .None }
+}
+
+/// `find` for a node of pane 1.
+pub fn Runtime.in_pane(rt: Runtime, path: str) -> Option<ui.Rect> { rt.find("rows/panes/place-1/pane-1/$path") }
+
+/// `line 0` to `line n-1`, each on a line of its own.
+pub fn lines(n: u64) -> str {
+    let out = ""
+    for i in 0..n { out.push("line $i\r\n") }
+    out
 }
 
 test "the keyboard follows the window's focus, not a press inside it" {
     provide { app.tx.Sys } {
-        let rt = runtime(740.0, 472.0)
-        rt.pointer_down(100.0, 100.0)
-        rt.pointer_up(100.0, 100.0)
+        let rt = runtime("")
+        rt.click((3, 3), 1)
         assert rt.state.term.focused
-        app.app.on(mut rt.state.term, .Window { info: ui.WindowInfo { w: 740.0, h: 472.0, focused: false } }, mut rt.state.tx)
+        let (w, h) = rt.state.term.size
+        rt.update { mut s, mut tx => app.app.on(mut s, .Window { info: ui.WindowInfo { w, h, scale: 2.0, focused: false } }, mut tx) }
         assert !rt.state.term.focused
     }
 }
 
 test "the view fills the window with the theme's background" {
     provide { app.tx.Sys } {
-        let rt = runtime(740.0, 472.0)
+        let rt = runtime("")
+        let (w, h) = rt.state.term.size
         let .Some(at) = rt.scene.slab.shown.find(ui.key(app.view.ROOT)) else { assert false; return }
-        assert rt.scene.slab.shown.presented[at] == ui.Rect.new(0.0, 0.0, 740.0, 472.0)
+        assert rt.scene.slab.shown.presented[at] == ui.Rect.new(0.0, 0.0, w, h)
+    }
+}
+
+/// The host's own key events reach the shell through the root node.
+test "keys typed into the window reach the shell" {
+    provide { app.tx.Sys } {
+        let rt = runtime("$$ ")
+        rt.event(ui.engine.EV_TEXT, 0u32, if std.os.macos() { 0x400 } else { 38 }, 'a')
+        rt.event(ui.engine.EV_KEY, 1u32, 'c', if std.os.macos() { 0x408 } else { 54 })
+        rt.event(ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_ENTER, 36)
+        assert rt.typed() == if std.os.macos() { "a\r" } else { "a\u{3}\r" }
+    }
+}
+
+test "resizing the window resizes the grid" {
+    provide { app.tx.Sys } {
+        let rt = runtime("hello")
+        let m = rt.state.term.metrics
+        assert rt.state.term.pane().size == (80, 24)
+        let (w, h) = m.window_size(100, 30)
+        rt.update { mut s, mut tx => app.app.on(mut s, .Window { info: ui.WindowInfo { w, h: h + s.area_top, scale: 2.0, focused: true } }, mut tx) }
+        rt.frame(FRAME)
+        assert rt.state.term.pane().size == (100, 30)
+        assert rt.with_terminal({ mut t => (t.cols(), t.rows()) }) == .Some((100, 30))
+        assert rt.state.term.pane().screen.len() == 30
+        let (w, h) = (w - m.cell_w * 10.5, h - m.cell_h * 3.5)
+        rt.update { mut s, mut tx => app.app.on(mut s, .Window { info: ui.WindowInfo { w, h: h + s.area_top, scale: 2.0, focused: true } }, mut tx) }
+        assert rt.state.term.pane().size == (89, 26)
+    }
+}
+
+test "synchronized output holds the frame until it ends" {
+    provide { app.tx.Sys } {
+        let rt = runtime("$$ ")
+        let before = rt.state.term.pane().screen.caret
+        rt.feed("\u{1b}[?2026habc")
+        assert rt.state.term.pane().screen.caret == before
+        rt.feed("\u{1b}[?2026l")
+        assert rt.state.term.pane().screen.caret != before
+        rt.feed("\u{1b}[?2026hdef")
+        let held = rt.state.term.pane().screen.caret
+        rt.frame(FRAME)
+        assert rt.state.term.pane().screen.caret == held
+        std.sys.Clock.sleep(std.time.millis(160))
+        rt.frame(FRAME)
+        assert rt.state.term.pane().screen.caret != held
+    }
+}
+
+/// The numbers of the rows on screen: a row that keeps its number was not built again.
+priv fn rows(rt: Runtime) -> Vec<u64> {
+    let s: view app.screen.Screen = rt.state.term.pane().screen
+    [s.row(i).id for i in 0..s.len()]
+}
+
+test "leaving a full screen program reuses the rows it covered" {
+    provide { app.tx.Sys } {
+        let output = ""
+        for i in 0u64..30 { output.push("\u{1b}[3${i % 8}mline $i\u{1b}[0m\r\n") }
+        let rt = runtime(output)
+        let before = rows(rt)
+        rt.feed("\u{1b}[?1049h\u{1b}[2J\u{1b}[Hvim")
+        rt.feed("\u{1b}[?1049l")
+        let after = rows(rt)
+        let reused: u64 = 0
+        for i in 0..before.len() { if before[i] == after[i] { reused += 1 } }
+        assert reused >= 23
+    }
+}
+
+test "unchanged rows are not rebuilt" {
+    provide { app.tx.Sys } {
+        let output = ""
+        for i in 0u64..30 { output.push("\u{1b}[3${i % 8}mline $i\u{1b}[0m\r\n") }
+        let rt = runtime(output)
+        let before = rows(rt)
+        rt.feed("x")
+        let after = rows(rt)
+        let same: u64 = 0
+        for i in 0..before.len() { if before[i] == after[i] { same += 1 } }
+        // Only the cursor's row changed.
+        assert same == 23
+        rt.feed("\r\n\r\n")
+        let reused: u64 = 0
+        for id in rows(rt) { if before.contains(id) { reused += 1 } }
+        assert reused >= 21
+    }
+}
+
+test "image layers split only while an image is between fills and text" {
+    provide { app.tx.Sys } {
+        let rt = runtime("\u{1b}[44mabc\u{1b}[H")
+        assert rt.in_pane("grid-bg") is .None
+        rt.feed("\u{1b}_Ga=T,f=24,s=1,v=1,i=1,z=-1,q=2;/wAA\u{1b}\\")
+        assert rt.in_pane("grid-bg") is .Some(_)
+        assert rt.state.term.pane().screen.backgrounds.len() == rt.state.term.pane().screen.len()
+        rt.feed("\u{1b}_Ga=d,d=A\u{1b}\\")
+        assert rt.in_pane("grid-bg") is .None
+        rt.feed("\u{1b}_Ga=T,f=24,s=1,v=1,i=1,z=-1073741825,q=2;/wAA\u{1b}\\")
+        assert rt.in_pane("grid-bg") is .None
+    }
+}
+
+test "a double width row splits its background only for middle layer images" {
+    provide { app.tx.Sys } {
+        let rt = runtime("\u{1b}#6\u{1b}[44mwide\r")
+        assert rt.in_pane("double-0") is .Some(_) && rt.in_pane("double-background-0") is .None
+        // Replace the same image on the same row, changing only its z-index.
+        let cases: [(i64, bool); 4] = [(-1, true), (0, false), (-1_073_741_824, true), (-1_073_741_825, false)]
+        for (z, split) in cases {
+            rt.feed("\u{1b}_Ga=T,f=24,s=1,v=1,i=1,C=1,z=$z,q=2;/wAA\u{1b}\\")
+            assert (z, rt.in_pane("double-0") is .Some(_)) == (z, true)
+            assert (z, rt.in_pane("double-background-0") is .Some(_)) == (z, split)
+            assert (z, rt.in_pane("grid-bg") is .Some(_)) == (z, split)
+        }
+    }
+}
+
+/// The number of the row a block cursor shows its glyph from.
+priv fn block(rt: Runtime) -> Option<u64> {
+    let s: view app.screen.Screen = rt.state.term.pane().screen
+    if s.block is .Some(slot) { .Some(s.stored(slot).id) } else { .None }
+}
+
+test "the block cursor reuses the rendered row until its ink changes" {
+    provide { app.tx.Sys } {
+        let rt = runtime("\u{1b}[2 q╭\r")
+        let before = block(rt)
+        assert before is .Some(_)
+        rt.feed("\u{1b}[2;1Hsecond\u{1b}[H")
+        assert block(rt) == before
+        rt.feed("╰\r")
+        assert block(rt) is .Some(_) && block(rt) != before
+        rt.feed("\u{1b}[2K")
+        assert block(rt) is .None
+    }
+}
+
+test "the cursor follows the terminal" {
+    provide { app.tx.Sys } {
+        let rt = runtime("$$ ")
+        assert rt.in_pane("caret") is .Some(_)
+        rt.feed("\u{1b}[6 q")
+        assert rt.state.term.pane().screen.caret is .Some(c) && c.shape == .Bar
+        rt.feed("\u{1b}[?25l")
+        assert rt.state.term.pane().screen.caret is .None && rt.in_pane("caret") is .None
+        rt.feed("\u{1b}[?25h")
+        assert rt.in_pane("caret") is .Some(_)
+    }
+}
+
+test "the bell tints a focused window for a moment" {
+    provide { app.tx.Sys } {
+        let rt = runtime("$$ ")
+        rt.feed("\u{7}")
+        assert rt.find("bell") is .Some(_)
+        for _i in 0u64..12 { rt.frame(FRAME) }
+        assert rt.find("bell") is .None
+    }
+}
+
+test "the working directory follows osc 7" {
+    provide { app.tx.Sys } {
+        let rt = runtime("\u{1b}]7;file://capy-box/home/lasse/my%20src\u{7}")
+        rt.frame(FRAME)
+        assert rt.state.term.pane().cwd == .Some("/home/lasse/my src")
     }
 }

@@ -143,6 +143,7 @@ priv fn pane_content(s: app.app.Term, p: app.pane.Pane, focused: bool, mut v: ui
         composing(s, p, cx, cy, preedit, mut v)
     }
     if !p.badge.is_empty() { badge(s, p, mut v) }
+    app.scrollbar.scrollbar(s, p, mut v)
 }
 
 /// The badge a program set, large in the pane's top right corner.
@@ -176,6 +177,22 @@ priv fn divider(s: app.app.Term, d: server.layout.Divider, mut v: ui.View<app.ap
             if e.kind is .Down { .. } | .Move | .Up { .. } | .Cancel { .Send(app.app.Msg.Divider { split, axis, span, event: move e }) } else { .Pass }
         }
     }
+}
+
+/// Moves divider `split` with the pointer.
+pub fn on_divider(mut s: app.app.Term, split: u64, axis: server.layout.Axis, span: (f32, f32), e: ui.InputEvent, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let .Some(d) = app.mouse.next(s.drag, e) else { return }
+    let d = d
+    // The node moves with the divider: measure in the window, from where the press went down.
+    let along = if axis is .Row { e.x + e.rect.x } else { e.y + e.rect.y }
+    if d.phase is .Down {
+        d.data = s.tab().root.ratio(split) ?? 0.5
+        d.start_x = along
+    }
+    s.drag = if d.phase is .Up { .None } else { .Some(d) }
+    if d.phase is .Down || d.cancelled { return }
+    let ratio = d.data + (along - d.start_x) / std.num.max(span.1 - server.layout.DIVIDER, 1.0)
+    s.set_ratio(split, server.layout.clamp_ratio(ratio, span.1), d.phase is .Up, mut tx)
 }
 
 priv fn cell_origin(m: app.metrics.Metrics, c: app.caret.Caret) -> (f32, f32) {

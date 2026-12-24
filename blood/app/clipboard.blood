@@ -22,6 +22,30 @@ pub fn Read.primary(r: Read) -> bool {
     match r { .Paste { .. } => true, .Reply { selection, .. } | .Answer { selection, .. } => selection == 'p' }
 }
 
+/// The clipboard read `read` asked for holds `text`.
+pub fn on(mut s: app.app.Term, read: Read, text: Option<str>, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    match read {
+        .Paste { pane } => {
+            let .Some(text) = text else { return }
+            let i = s.tabs[s.active].place(pane) ?? return
+            if s.tabs[s.active].shows(s.tabs[s.active].panes[i].id) { s.on_pane(pane, { mut s => app.app.on_paste(mut s, text, mut tx) }) }
+        }
+        .Reply { pane, selection } => {
+            if s.config.clipboard.read != .Allow { return }
+            let .Some((t, p)) = s.find_pane(pane) else { return }
+            let reply: Vec<u8> = []
+            engine.terminal.encode_clipboard_reply(selection, std.bytes.of_str(text ?? ""), mut reply)
+            s.tabs[t].panes[p].backend.write(reply)
+        }
+        .Answer { pane, selection } => {
+            if s.config.clipboard.read != .Ask { return }
+            let .Some((t, p)) = s.find_pane(pane) else { return }
+            let text = text ?? ""
+            s.tabs[t].panes[p].backend.answer_clipboard(selection, .Some(std.bytes.of_str(text).view_of()))
+        }
+    }
+}
+
 namespace app.app
 
 /// Pane `id` asked to read clipboard `selection`: answered now, or once the user says (`ask`).

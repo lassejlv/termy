@@ -382,11 +382,83 @@ priv fn named(key: ui.KeyIn, mods: Mods, input: Input) -> Option<Key> {
     })
 }
 
+/// Every key the window gets, before the view sees any (so Tab reaches the shell), lone modifiers
+/// too. Returns whether the window or the shell took it.
+pub fn on_key(mut s: app.app.Term, ev: KeyEvent, mut tx: app.tx.Tx) -> bool needs { app.tx.Sys } {
+    let hinted = follow_modifier(mut s, ev)
+    let at = ev.input.physical
+    // Escape puts a dragged tab back.
+    if ev.key is .Escape && s.cancel_tab_drag() { s.taken.add(at, ev.key); return true }
+    // Its native dialog takes the answer; the terminal gets no keys meanwhile.
+    if s.confirm is .Some(_) { s.taken.add(at, ev.key); return true }
+    if s.extras.picker is .Some(_) {
+        s.taken.add(at, ev.key)
+        app.themes.on_key(mut s, ev)
+        return true
+    }
+    let alt_screen = s.pane().modes.alt_screen
+    let renaming = tx.focused == app.rename.FIELD
+    let searching = s.pane().search is .Some(_) && !renaming && !s.waiting_for_tab()
+    let field = renaming || searching && tx.focused == app.searchbar.FIELD
+    if binding(s.config.keybindings, ev, ev.input.base, alt_screen) is .Some(action) && allowed(s, action, searching) {
+        if field && !window_level(action) && !action.needs_search() {
+            if !edit_field(mut s, action, mut tx) { return type_in_field(mut s, ev, mut tx) }
+            s.taken.add(at, ev.key)
+            return true
+        }
+        s.taken.add(at, ev.key)
+        s.touch(tx)
+        s.run(action, mut tx)
+        return true
+    }
+    if renaming {
+        if !s.rename_key(ev, mut tx) { return type_in_field(mut s, ev, mut tx) }
+        s.taken.add(at, ev.key)
+        return true
+    }
+    if searching {
+        if field && !(ev.key is .Escape | .Enter | .Up | .Down) { return type_in_field(mut s, ev, mut tx) }
+        s.taken.add(at, ev.key)
+        s.search_key(ev, mut tx)
+        return true
+    }
+    // Lone modifier presses and releases reach the application only with kitty's "report all
+    // keys"; otherwise they stay with the window (an Alt tap, a held modifier for a click).
+    if ev.key is .Modifier { .. } && s.pane().modes.kitty_flags & engine.input.KittyFlags.REPORT_ALL_KEYS == 0 { return hinted }
+    send(mut s, ev, if ev.repeat { .Repeat } else { .Press }, mut tx)
+}
+
 /// Whether the window may take a bound chord now: an old server manages its panes itself, and the
 /// find panel's chords are its own only while it is open.
 priv fn allowed(s: app.app.Term, action: engine.config.Action, searching: bool) -> bool {
     if s.client is .Some(client) && client.legacy() && manages_panes(action, s.tab().panes.len()) { return false }
     searching || !action.needs_search()
+}
+
+/// Gives the key to the text field with the keyboard, as Rune's fields take what `on_key` leaves.
+priv fn type_in_field(mut s: app.app.Term, ev: KeyEvent, mut tx: app.tx.Tx) -> bool needs { app.tx.Sys } {
+    s.taken.add(ev.input.physical, ev.key)
+    s.field_key(ev, mut tx)
+}
+
+/// A menu's Copy, Paste or Select All while the tab's name or the find panel has the keyboard:
+/// it acts on that field, as its chord would. False when no field has it.
+pub fn edit_focused_field(mut s: app.app.Term, action: engine.config.Action, mut tx: app.tx.Tx) -> bool {
+    (tx.focused == app.rename.FIELD || tx.focused == app.searchbar.FIELD) && edit_field(mut s, action, mut tx)
+}
+
+/// Select all, copy and paste on the field with the keyboard: the tab's name or the find panel's.
+priv fn edit_field(mut s: app.app.Term, action: engine.config.Action, mut tx: app.tx.Tx) -> bool {
+    match action {
+        .SelectAll => s.select_field(),
+        .Copy => {
+            let text = s.field_selection()
+            if !text.is_empty() { tx.copy_text(text) }
+        }
+        .Paste => tx.request_paste(),
+        _ => return false,
+    }
+    true
 }
 
 /// Shows or hides the tabs' numbers, and finds the link under the pointer again, when a modifier
@@ -400,6 +472,29 @@ priv fn follow_modifier(mut s: app.app.Term, ev: KeyEvent) -> bool needs { app.t
     let cell = s.pane().pointer.hovered
     let relinked = s.detect_hover(cell, held)
     hinted || relinked
+}
+
+/// Key releases, which only the kitty protocol's event types report, and only for keys whose
+/// press the application got.
+pub fn on_key_up(mut s: app.app.Term, ev: KeyEvent, mut tx: app.tx.Tx) -> bool needs { app.tx.Sys } {
+    let hinted = follow_modifier(mut s, ev)
+    if s.taken.release(ev.input.physical, ev.key) { return true }
+    if tx.focused == app.rename.FIELD || s.pane().search is .Some(_) { return hinted }
+    if s.pane().modes.kitty_flags & engine.input.KittyFlags.REPORT_EVENT_TYPES == 0 { return hinted }
+    send(mut s, ev, .Release, mut tx)
+}
+
+priv fn send(mut s: app.app.Term, ev: KeyEvent, action: engine.input.KeyAction, mut tx: app.tx.Tx) -> bool needs { app.tx.Sys } {
+    let .Some(key) = engine_key(ev, ev.input, action) else { return false }
+    if key.action != .Release && !(key.key is .Modifier(_)) {
+        s.touch(tx)
+        if move std.mem.take(mut s.trace) is .Some(t) {
+            t.key()
+            s.trace = .Some(move t)
+        }
+    }
+    if s.waiting_for_tab() { s.tab_input(.Key(ev.clone(), action), mut tx) } else { s.type_key(key) }
+    true
 }
 
 test "a taken key is forgotten by its release, wherever its character went" {

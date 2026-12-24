@@ -7,6 +7,78 @@ namespace app.app
 const FONT_SIZE_MIN: f32 = 4.0
 const FONT_SIZE_MAX: f32 = 200.0
 
+pub fn Term.run(mut s: Term, action: engine.config.Action, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    if s.waiting_for_tab() && action != .Paste {
+        s.tab_input(.Action(action), mut tx)
+        return
+    }
+    match action {
+        .Copy => s.copy_selection(mut tx)
+        .Paste => tx.request_paste()
+        .NewWindow => s.new_window(mut tx)
+        .FontSizeUp => s.set_font_size(s.font_size() + 1.0, tx)
+        .FontSizeDown => s.set_font_size(s.font_size() - 1.0, tx)
+        .FontSizeReset => s.set_font_size(s.config.font.size, tx)
+        .ScrollPageUp => s.page(1)
+        .ScrollPageDown => s.page(-1)
+        .ScrollToTop => { let _ = s.refresh(.Top, false) }
+        .ScrollToBottom => { let _ = s.refresh(.Bottom, false) }
+        .ClearScreen => {
+            let at = s.here()
+            s.tabs[s.active].panes[at].backend.clear_screen()
+            let _ = s.with_terminal { mut t => t.clear_keeping_cursor_line() }
+            let _ = s.refresh(.Bottom, true)
+        }
+        .ClearScrollback => {
+            let at = s.here()
+            s.tabs[s.active].panes[at].backend.clear_history()
+            let _ = s.with_terminal { mut t => t.clear_history() }
+            let _ = s.refresh(.Keep, true)
+        }
+        .Search => s.toggle_search()
+        .ScrollToPromptPrev => s.jump_prompt(.Backward)
+        .ScrollToPromptNext => s.jump_prompt(.Forward)
+        .SelectLastOutput => s.select_last_output()
+        .SelectAll => s.select_all(mut tx)
+        .SearchNext => s.search_step(.Backward)
+        .SearchPrevious => s.search_step(.Forward)
+        .ToggleSearchCaseSensitive => s.toggle_search_case()
+        .ToggleSearchRegex => s.toggle_search_regex()
+        .CloseSearch => if s.pane().search is .Some(_) { s.toggle_search() }
+        .NewTab => s.new_tab(mut tx)
+        .CloseTab => s.close_tab(s.active, mut tx)
+        .NextTab => s.step_tab(1, mut tx)
+        .PrevTab => s.step_tab(-1, mut tx)
+        .MoveTabLeft => if !s.move_native_tab(-1) { s.move_tab(-1, mut tx) }
+        .MoveTabRight => if !s.move_native_tab(1) { s.move_tab(1, mut tx) }
+        .SelectTab(n) => {
+            let index = std.num.max(n, 1).to_u64() - 1
+            let last = n >= 9
+            if !s.select_native_tab(if last { .None } else { .Some(index) }) {
+                s.select_tab(if last { s.tabs.len() - 1 } else { index }, mut tx)
+            }
+        }
+        .SplitRight => s.split(.Row, mut tx)
+        .SplitDown => s.split(.Column, mut tx)
+        .FocusPane(side) => s.focus_side(side, mut tx)
+        .FocusPaneAt(place) => s.focus_pane_at(place, mut tx)
+        .FocusPaneNext => s.step_pane(1, mut tx)
+        .FocusPanePrevious => s.step_pane(-1, mut tx)
+        .ResizePane(side) => s.resize_pane(side, mut tx)
+        .EqualizePanes => s.equalize(mut tx)
+        .ClosePane => s.close_pane(s.tab().focus, mut tx)
+        .ZoomPane => s.toggle_zoom()
+        .OpenConfig => s.open_config(mut tx)
+        .RenameTab => s.begin_rename(s.active, mut tx)
+        .ToggleTabBar => if !s.toggle_native_tab_bar() {
+            s.tab_bar_shown = .Some(!app.chrome.shows_tabs(s.tab_bar(), s.tabs.len()))
+        }
+        .Quit | .MinimizeWindow | .ToggleFullScreen | .RestartApp | .SwitchTheme | .PrettifyConfig | .AppInfo | .CheckForUpdates
+            | .ViewReleaseNotes | .BrowseReleaseNotes | .SetDefaultTerminal => s.run_app_action(action, mut tx)
+    }
+    if !s.closed { s.update_title(mut tx) }
+}
+
 /// Scrolls the view by `pages` screens; positive goes back in history.
 priv fn Term.page(mut s: Term, pages: i64) needs { app.tx.Sys } {
     let rows = s.pane().size.1.to_i64()
@@ -54,6 +126,73 @@ priv fn select_output(mut t: engine.terminal.Terminal) -> Option<View> {
 
 /// The focused pane's font size in points.
 pub fn Term.font_size(s: Term) -> f32 { s.config.font.size + s.pane().zoom }
+
+/// Draws the focused pane's grid at `size` points: its pane keeps its place, its grid gains
+/// or loses columns and rows and its terminal reflows. Other panes keep theirs.
+pub fn Term.set_font_size(mut s: Term, size: f32, tx: app.tx.Tx) needs { app.tx.Sys } {
+    let size = std.num.clamp(size, FONT_SIZE_MIN, FONT_SIZE_MAX)
+    if size == s.font_size() { return }
+    let id = s.pane().id
+    let family = s.pane().family.clone()
+    s.set_pane_font(id, family, size - s.config.font.size, tx.scale)
+}
+
+/// A program in pane `id` asked for another font (OSC 50, allowed by `[security]
+/// allow_font_change`): its pane alone draws in it, as a zoom does, and `#0` goes back to
+/// the configured font.
+pub fn Term.program_font(mut s: Term, id: u32, request: engine.terminal.FontRequest, scale: f32) needs { app.tx.Sys } {
+    let .Some((t, p)) = s.find_pane(id) else { return }
+    let now = s.tabs[t].panes[p].zoom
+    let family: Option<str> = .None
+    let zoom: f32 = 0.0
+    match request {
+        .Set { family: name, size } => {
+            family = .Some(name.clone())
+            zoom = if size is .Some(size) { size - s.config.font.size } else { now }
+        }
+        .Step(n) => { family = s.tabs[t].panes[p].family.clone(); zoom = now + n.to_f32() }
+        .Reset => {}
+    }
+    s.set_pane_font(id, family, zoom, scale)
+}
+
+/// Draws pane `id` in `family` (the configured one when none) at `zoom` points over the
+/// configured size, refitting its grid.
+priv fn Term.set_pane_font(mut s: Term, id: u32, family: Option<str>, zoom: f32, scale: f32) needs { app.tx.Sys } {
+    let zoom = std.num.clamp(s.config.font.size + zoom, FONT_SIZE_MIN, FONT_SIZE_MAX) - s.config.font.size
+    let metrics = s.pane_metrics(family, zoom, scale)
+    let .Some((t, p)) = s.find_pane(id) else { return }
+    let named = family ?? s.config.font.family
+    s.tabs[t].panes[p].backend.set_font(named, metrics.style.size)
+    s.tabs[t].panes[p].family = family.clone()
+    s.tabs[t].panes[p].zoom = zoom
+    s.tabs[t].panes[p].metrics = metrics
+    s.tabs[t].panes[p].screen = app.screen.Screen {}
+    if t == s.active && s.tabs[t].shows(id) {
+        let _ = s.lay_out()
+        let _ = s.on_pane(id, { mut s => s.refresh(.Keep, true) })
+    }
+}
+
+/// Measures the cells again (a new font, size or padding, or another scale) and fits every
+/// grid on screen to them: the window's cells, and each pane's own at its size and font.
+/// Panes in other tabs fit theirs when their tab shows.
+pub fn Term.remeasure(mut s: Term, scale: f32) needs { app.tx.Sys } {
+    s.metrics = app.metrics.Metrics.measure(s.config, scale, mut s.fonts)
+    s.scale = scale
+    for t in 0..s.tabs.len() {
+        for p in 0..s.tabs[t].panes.len() {
+            let family = s.tabs[t].panes[p].family.clone()
+            let metrics = s.pane_metrics(family, s.tabs[t].panes[p].zoom, scale)
+            s.tabs[t].panes[p].metrics = metrics
+            s.tabs[t].panes[p].screen = app.screen.Screen {}
+            s.tabs[t].panes[p].zoom = metrics.style.size - s.config.font.size
+            s.tabs[t].panes[p].backend.set_font(family ?? s.config.font.family, metrics.style.size)
+        }
+    }
+    let _ = s.lay_out()
+    let _ = s.refresh_visible(true)
+}
 
 /// Opens another window, its shell in this one's working directory (OSC 7).
 pub fn Term.new_window(s: Term, mut tx: app.tx.Tx) {
