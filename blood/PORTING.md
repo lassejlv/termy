@@ -29,6 +29,7 @@ Contents: [layout](#layout) · [names](#names) · [quick table](#quick-table) ·
 - Three packages, `engine`, `ffi` and `server`, plus `app/` (owned by the desktop threads). `ffi` and `server` depend on `engine`. A new package goes into `workspace.blood`.
 - Only a file named `*_tests.blood` stays out of builds, helpers included.
 - **One namespace per top-level Rust module**: every file in `engine/terminal/` says `namespace engine.terminal`. A nested module that Rust code calls by its path keeps it: `config/toml.rs` is `namespace engine.config.toml`. `lib.rs` is `namespace engine`.
+- `impl Terminal` in a file of another module (`selection.rs`, `snapshot.rs`): a file may change namespace halfway. Write `namespace engine.terminal` before those functions.
 - Files that share a namespace see each other's functions, `priv` ones too, and cannot declare the same name twice. When two private helpers clash, prefix the later one with its file: `cold_len`.
 
 ## Names
@@ -313,6 +314,16 @@ pub fn Cells.map(mut c: Cells, f: (mut u64) -> ()) { for i in 0..c.cells.len() {
 pub struct Step { name: str, run: fn(u64) -> u64 }
 priv fn double(x: u64) -> u64 { x * 2 }
 
+/// `Box<dyn Fn(Update<'_>)>` that only changes memory: a function pointer and a handle.
+@derive(Copy)
+pub enum Update { Output([u8]), Flush }
+pub struct Observer { f: fn(u64, Update) -> (), data: u64 }
+pub fn Observer.see(o: Observer, u: Update) { let f = o.f; f(o.data, u) }
+priv fn count(data: u64, u: Update) {
+    match u { .Output(bytes) => add(data, bytes.len()), .Flush => add(data, 100) }
+}
+priv fn add(data: u64, by: u64) { std.hot.with_box_mut<u64, ()>(data) { mut n => n += by } }
+
 test "closures" {
     let c = Cells { cells: [1, 2, 3] }
     c.map { mut x => x += 1 }
@@ -322,13 +333,18 @@ test "closures" {
     let s = Step { name: "double", run: double }
     let run = s.run
     assert run(4) == 8
+    let seen = std.hot.box_new_shared<u64>(0)
+    let o = Observer { f: count, data: seen }
+    o.see(.Output(b"abc"))
+    o.see(.Flush)
+    assert std.hot.box_into_inner<u64>(seen) == 103
 }
 ```
 
 - A closure cannot be called inside another closure: move the inner call into a named function.
 - In an `if`, `while` or `for` header a closure goes in parentheses.
 - **`Box<dyn Fn()>` kept in a struct** (`Session`'s wake and output tap, the config watch, `desktop.rs`'s wake) is `engine.callback.Callback`: a C function pointer and a `u64`. The body is a `@c_fn`; what the Rust closure captured goes into a `std.hot` box whose handle is the `u64`. `cb.fire()` needs `engine.callback.Sys`. A C caller's `void (*)(void *)` and its `userdata` fit the same struct. Worked example: `engine/thread_tests.blood`.
-- When the callback does no I/O, `fn(u64, Update) -> ()` beside a `u64` handle is enough: a plain function pointer cannot say `needs`.
+- When the callback does no I/O (`Session`'s observer), a plain function pointer and a handle are enough, as `Observer` above. Its type cannot say `needs`.
 
 ## Services, time and randomness
 
@@ -479,6 +495,7 @@ test "platform" { provide { Sys } { assert probe()? >= 0 && Sys.getppid() > 0 &&
 | `ambiguous dot call .hash` | a trait method somewhere shares the name; rename yours |
 | `linear_not_consumed` at an `assert` or `?` | `defer` the release right after creating it |
 | `a trailing brace closure ... in a condition` | bind the result to a `let` first |
+| `LenderKilled` | a view of a temporary crosses a call inside `if x is ..`; move the call into a small function |
 | `foreign symbol 'x' is @target(..) and reachable` | `match std.os.target()`, not `std.os.linux()` |
 | `requires_violation in std.hot.hot_check` at run time | wrong thread (`box_new`), or the box is already open |
 
