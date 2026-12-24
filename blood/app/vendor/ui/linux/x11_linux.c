@@ -1169,7 +1169,11 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     }
     x11_set_identity(s);
     x11_termy_open(s);
-    UiSurface sd = { .kind = UI_SURFACE_XCB, .display = s->xcb, .xcb_window = s->xwin };
+    // The server has made the window before another connection names it.
+    free(xcb_get_input_focus_reply(s->xcb, xcb_get_input_focus(s->xcb), NULL));
+    s->xcb_gpu = xcb_connect(NULL, NULL);
+    if (!s->xcb_gpu || xcb_connection_has_error(s->xcb_gpu)) return false;
+    UiSurface sd = { .kind = UI_SURFACE_XCB, .display = s->xcb_gpu, .xcb_window = s->xwin };
     s->gpu = ui_gpu_create(&sd, s->w_pt, s->h_pt, s->scale);
     // Termy: shown once there is a GPU to draw it, so it is never seen empty.
     if (s->gpu && ui_shell_core_is_visible(&s->core)) xcb_map_window(s->xcb, s->xwin);
@@ -1614,6 +1618,10 @@ UI_LINUX_INTERNAL void teardown_x11(LinuxShell *s) {
     s->x11_xkb_names_len = 0u;
     if (s->xkb_st) { xkb_state_unref(s->xkb_st); s->xkb_st = NULL; }
     if (s->xkb_map) { xkb_keymap_unref(s->xkb_map); s->xkb_map = NULL; }
+    if (s->xcb_gpu) {
+        xcb_disconnect(s->xcb_gpu);
+        s->xcb_gpu = NULL;
+    }
     if (s->xcb) {
         if (s->xwin) { xcb_destroy_window(s->xcb, s->xwin); s->xwin = 0; }
         xcb_disconnect(s->xcb);

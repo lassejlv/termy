@@ -221,6 +221,9 @@ typedef struct LinuxShell {
 
     // X11
     xcb_connection_t *xcb;
+    // Termy: Vulkan presents over a connection of its own. Its threads read what comes in, and an
+    // event of the window's they read would wait in memory while the window sleeps on the socket.
+    xcb_connection_t *xcb_gpu;
     xcb_window_t      xwin;
     // Termy: an event read ahead to tell an auto-repeat's release from the last one.
     xcb_generic_event_t *x11_ahead;
