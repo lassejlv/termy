@@ -45,6 +45,8 @@ Keep Rust's names: types, functions, fields, constants, test names (`fn round_tr
 |---|---|
 | `usize`, `u64` | `u64`; indexing takes `u64` only |
 | `char`, `char::from_u32(c)` | `u32`, `engine.text.is_scalar(c)` |
+| `c.to_lowercase()`, `to_uppercase()` when one code point, `is_uppercase()` | `engine.text.lower(c)`, `upper(c)` (an `Option`), `is_uppercase(c)` |
+| `c.is_alphanumeric()`, `is_alphabetic()`, `is_whitespace()` | `std.text.is_alphanumeric(std.text.Char(c))` and so on: Unicode 18, where Rust 1.99 has 17 |
 | `&[T]`, `&mut [T]`, `&str` | `[T]`, `mut x: [T]`, `view str` (a `str` parameter also borrows) |
 | `String`, `Vec<T>`, `Box<[T]>` | `str`, `Vec<T>`, `Vec<T>` |
 | `Option<&T>` | `Option<view T>` |
@@ -492,6 +494,7 @@ test "platform" { provide { Sys } { assert probe()? >= 0 && Sys.getppid() > 0 &&
 | interner lookup | 10 ns (`HashMap`, SipHash) | 12 ns |
 
 - Write the plain loop first; it vectorizes when the length check comes before it. `std.simd.u8x16.load(d, i)`, `.in_range(v, lo, hi)` and `std.simd.boolx16.bitmask(m)` replace the SSE2 scan.
+- A scan for "any of these 16 cells" vectorizes over a slice cut to a constant length, `let w = cells[at..at + 16]`, with the hits collected in a `u32` (`engine/search/mod.blood`). There is no prefetch: loading the lines ahead by hand was slower.
 - Pin a hot path: `let before = std.perf.heap_allocs()`, run it, assert the count did not move.
 
 ## Compiler traps met so far
@@ -509,6 +512,11 @@ test "platform" { provide { Sys } { assert probe()? >= 0 && Sys.getppid() > 0 &&
 | `field_default: a field or parameter default must be a closed value` for a tuple | name the tuple as a `const` and default to that |
 | `linear_not_consumed` at an `assert` or `?` | `defer` the release right after creating it |
 | `a trailing brace closure ... in a condition` | bind the result to a `let` first |
+| `LenderKilled` at `c.row = c.grid.line(i)` | a view read through a field of `c` counts as borrowed from `c`, so `c` cannot keep it. Take the lender as a parameter: `f(mut c, grid)`, `c.row = grid.line(i)` |
+| `BorrowedReturn` from `std.Option.get` | the option holds a view: `x is .Some(v)` instead of `x.get()?` |
+| `x?` returns the empty variant early, on an `Option` in a test | `x.get()?` |
+| `invalid_operator: found bool` at `a \| b` | `bool` has no `\|`: `\|\|`, or count in a `u32` where the loop must not branch |
+| an inline test cannot find a helper when `ffi` is built | the helper is in a `*_tests.blood` file: write a `priv fn` beside the test |
 | `LenderKilled` | a view of a temporary crosses a call inside `if x is ..`; move the call into a small function |
 | `foreign symbol 'x' is @target(..) and reachable` | `match std.os.target()`, not `std.os.linux()` |
 | `construct: malformed` at `'ø'` | a character literal is ASCII only: write `0xf8` |
