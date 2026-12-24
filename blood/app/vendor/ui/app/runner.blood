@@ -774,7 +774,6 @@ pub fn Runner.pointer<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, id: WinI
 
 /// Invokes `body` with the mutable `ui.Window` for `id` (e.g. for GPU media cleanup or
 /// host-specific window knobs). Returns `false` if `id` is not open.
-@inline
 pub fn Runner.with_window<WinId: std.Eq, Msg>(
     mut r: ui.app.Runner<WinId, Msg>,
     id: WinId,
@@ -784,14 +783,9 @@ pub fn Runner.with_window<WinId: std.Eq, Msg>(
         .Some(v) => v
         .None => return false
     }
-    let leased = r.take_slot(ix)
-    if move leased is .Some(lw) {
-        defer r.restore_slot(ix, move lw)
-        body(mut lw.sh)
-        true
-    } else {
-        false
-    }
+    // Termy: lent in its place; a slot is 30 KB, and the app asks several times a turn.
+    body(mut r.live[ix].sh)
+    true
 }
 
 @budget(max_heap_allocs: 0)
