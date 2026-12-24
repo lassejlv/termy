@@ -321,6 +321,14 @@ priv fn double_row(m: app.metrics.Metrics, w: f32, d: app.screen.Double, content
         let k = scaling(d.size, m)
         v.stack("row", sized(w, m.cell_h, clip)) { mut v =>
             v.access(key, "")
+            // The row's text for a reader; the grid has a blank row here.
+            if text && v.reads_text() {
+                v.stack("text", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    let said = ui.AccessText { role: .Terminal, line_h: m.cell_h }
+                    content.read(mut said, 0, 0, m.cell_w * k.x, true, .None)
+                    v.access_text("", "", said)
+                }
+            }
             if fills { content.paint_fills(mut v, m, k) }
             if text {
                 content.paint_text(mut v, m, k)

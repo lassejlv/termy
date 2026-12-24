@@ -130,17 +130,24 @@ uint64_t blood_linux_window_display(uint64_t host, UiDisplayMetrics *out, uint64
 #define UI_ATLAS_DIM    2048u
 #define UI_NO_CLIP      0xFFFFFFFFu
 
-// Optional AT-SPI D-Bus accessibility bridge (a11y_linux.c -> shell_linux.c).
+// Accessibility over AT-SPI2 (a11y_linux.c -> shell_linux.c), when D-Bus' headers are there.
 typedef struct UiLinuxA11y UiLinuxA11y;
-UiLinuxA11y *ui_linux_a11y_create(const char *title);
-bool         ui_linux_a11y_update(
-    UiLinuxA11y *a,
-    const UiA11yNode *nodes, uint64_t node_count,
-    const uint64_t *removed, uint64_t removed_count,
-    const uint8_t *text_bytes, uint64_t text_len,
-    uint64_t focus_id, bool focus_changed
-);
-bool         ui_linux_a11y_announce(UiLinuxA11y *a, const uint8_t *text, uint64_t text_len, bool polite);
+// What a screen reader asks of the app. Called on the bus's thread.
+typedef struct {
+    void (*wake)(void);                                   // ui_linux_a11y_wanted has a new answer
+    void (*press)(uint64_t host, uint64_t id);
+    void (*click)(uint64_t host, double x_pt, double y_pt);
+    // The field 'key' gets 'text', or with none its characters from..to selected and the keyboard.
+    void (*edit)(uint64_t host, const char *key, const char *text, int32_t from, int32_t to);
+} UiLinuxA11yHooks;
+void         ui_linux_a11y_start(UiLinuxA11yHooks hooks); // once, as the first window opens
+uint32_t     ui_linux_a11y_wanted(void);                  // UI_A11Y_WANTED_*
+UiLinuxA11y *ui_linux_a11y_create(uint64_t host);
+// The window: its size and place on the screen in device pixels, 'px' of them a point.
+void         ui_linux_a11y_frame(UiLinuxA11y *a, const char *title, bool focused, const double size[2], const double at[2], double px);
+// The whole tree, in drawing order.
+bool         ui_linux_a11y_update(UiLinuxA11y *a, const UiA11yNode *nodes, uint64_t count, const uint8_t *bytes, uint64_t total);
+bool         ui_linux_a11y_announce(UiLinuxA11y *a, const uint8_t *text, uint64_t len, bool polite);
 void         ui_linux_a11y_destroy(UiLinuxA11y *a);
 
 // Text (text_linux.c, for wgpu_linux.c): an R8 2048x2048 glyph atlas in 4 subpixel bins, rasterized

@@ -271,12 +271,14 @@ pub fn view(s: app.app.Term, picker: Picker, top: f32, blur: app.backdrop.Blur, 
                 v.row("themes-query", ui.Box { w: .Fill, h: ui.Sizing.fixed(BAR), align: .Center }) { mut v =>
                     if picker.query.is_empty() {
                         app.el.fill(mut v, "themes-caret", ui.Sizing.fixed(1.5), ui.Sizing.fixed(20.0), 0.0, fg)
+                        v.access("themes-caret", "")
                         app.el.text(mut v, "query", "Search themes", big, muted)
                     } else {
                         let room = width - 32.0 - 26.0 - 1.5
                         let wide = std.num.min(app.el.advance(mut v, picker.query, big), room)
                         app.el.text_in(mut v, "query", picker.query, big, fg, ui.Sizing.fixed(wide))
                         app.el.fill(mut v, "themes-caret", ui.Sizing.fixed(1.5), ui.Sizing.fixed(20.0), 0.0, fg)
+                        v.access("themes-caret", "")
                     }
                 }
             }

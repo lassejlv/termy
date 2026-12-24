@@ -67,6 +67,7 @@ pub fn view(s: app.app.Term, c: Caption, mut v: ui.View<app.app.Msg>) {
                 round_button(c, button(c, if c.frame.leading { n - 1 - i } else { i }), ink, mut v)
             }
         }
+        v.access("rune-caption", "")
     }
 }
 
@@ -88,7 +89,8 @@ priv fn round_button(c: Caption, button: u8, ink: ui.Color, mut v: ui.View<app.a
             if button == 2u8 { square(c, d, ink, mut v) }
             v.canvas_static("symbol", ui.Size { w: d, h: d }) { mut x => symbol(mut x, button, c, d, ink) }
         }
-        v.describe(0u8, name)
+        // Rune's key; a reader gets nothing of the strips that resize the window.
+        v.access("rune-$key", name)
     }
 }
 

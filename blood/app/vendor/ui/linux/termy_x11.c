@@ -364,6 +364,7 @@ static void x11_read_state(LinuxShell *s) {
 
 static void x11_moved(LinuxShell *s) {
     if (!s->x.one_scale) x11_rescale(s);
+    a11y_tell_frame(s, true);
     termy_note(s, UI_NOTE_MOVED, 0, 0, NULL, 0u);
 }
 

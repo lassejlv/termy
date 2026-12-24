@@ -22,9 +22,6 @@ UI_LINUX_DEP_LIB("xcb-randr");
 #ifndef UI_LINUX_HAS_XRANDR
 #  define UI_LINUX_HAS_XRANDR 0
 #endif
-#ifndef UI_LINUX_A11Y_ENABLED
-#define UI_LINUX_A11Y_ENABLED 0
-#endif
 #include "../ui_host_table.h"
 #include "../ui_shell_core.h"
 
@@ -63,7 +60,7 @@ static pthread_mutex_t g_linux_slot_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_linux_slot_handle[UI_MAX_WINDOWS];
 static LinuxShell *g_linux_shell_at[UI_MAX_WINDOWS];
 static bool g_linux_resize_synthetic[UI_MAX_WINDOWS];
-#if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
+#if UI_LINUX_HAS_ATSPI
 static pthread_mutex_t g_linux_a11y_mu = PTHREAD_MUTEX_INITIALIZER;
 #endif
 
@@ -278,10 +275,14 @@ UI_LINUX_INTERNAL void drain_wake(LinuxShell *s) {
     ui_shell_wake_clear(&s->core.wake);
 }
 
+static void a11y_tell_frame(LinuxShell *s, bool moved);
+static void a11y_begin(void);
+
 // Keyboard focus reaching or leaving the window, sent once per change as the Mac's key-window events.
 UI_LINUX_INTERNAL void set_focus(LinuxShell *s, bool on) {
     if (s->focused == on) return;
     s->focused = on;
+    a11y_tell_frame(s, false);
     if (!on) memset(s->down, 0, sizeof(s->down));
     push(s, (HostEvent){ .kind = on ? EV_FOCUS : EV_BLUR, .t_ns = mono_ns() });
 }
@@ -681,6 +682,7 @@ static int ms_until(uint64_t when, uint64_t now) {
 
 #include "termy_dbus.c"
 #include "termy_window.c"
+#include "termy_a11y.c"
 #endif
 
 // --- Shared dispatch -------------------------------------------------------------------------
@@ -832,6 +834,7 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
         prefs_begin();
         ok = (wl && wl[0] && open_wayland(s)) || (x && x[0] && open_x11(s));
         if (ok) (void)apply_transparent(s); // Termy: what blood_ui_next_window asked for
+        if (ok) a11y_begin();
         if (!ok) fprintf(stderr, "ui linux: no Wayland (WAYLAND_DISPLAY) or X11 (DISPLAY) display to open a window on\n");
     }
     if (!ok) {
@@ -1232,7 +1235,7 @@ static void destroy_shell(LinuxShell *s, bool save_png) {
         }
     }
     // The renderer goes first: its swapchain presents to the surface torn down below.
-#if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
+#if UI_LINUX_HAS_ATSPI
     pthread_mutex_lock(&g_linux_a11y_mu);
     ui_linux_a11y_destroy(s->a11y);
     s->a11y = NULL;
@@ -1277,9 +1280,7 @@ uint64_t blood_ui_capabilities(void) {
 #endif
 #if UI_LINUX_HAS_WGPU
     uint64_t caps = UI_CAP_UI_SCALE;
-    // UI_CAP_A11Y stays gated off until a real org.a11y.Bus AT-SPI2 adapter with object
-    // registration and siiva{sv} signals is wired (UI_LINUX_A11Y_ENABLED == 0).
-#if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
+#if UI_LINUX_HAS_ATSPI
     caps |= UI_CAP_A11Y;
 #endif
 #if UI_LINUX_HAS_TEXT_INPUT
@@ -1313,7 +1314,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
     BORROW_SHELL(s, host);
     if (!s || atomic_load_explicit(&s->dead, memory_order_acquire) || ui_shell_core_is_closing(&s->core)) return 0uLL;
     if (linux_live_is_active(host, s)) return 0uLL;
-#if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
+#if UI_LINUX_HAS_ATSPI
     UiLinuxA11y *old_a11y = NULL;
     pthread_mutex_lock(&g_linux_a11y_mu);
 #endif
@@ -1322,13 +1323,13 @@ uint64_t blood_ui_adopt(uint64_t host) {
         ui_shell_core_is_closing(&s->core) ||
         linux_live_is_active(host, s)) {
         pthread_mutex_unlock(&s->mu);
-#if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
+#if UI_LINUX_HAS_ATSPI
         pthread_mutex_unlock(&g_linux_a11y_mu);
 #endif
         return 0uLL;
     }
     bool focused = s->kind == UI_SURFACE_HEADLESS ? true : s->focused;
-#if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
+#if UI_LINUX_HAS_ATSPI
     old_a11y = s->a11y;
     s->a11y = NULL;
 #endif
@@ -1378,7 +1379,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
         .t_ns = ts,
     });
     pthread_mutex_unlock(&s->mu);
-#if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
+#if UI_LINUX_HAS_ATSPI
     pthread_mutex_unlock(&g_linux_a11y_mu);
     if (old_a11y) ui_linux_a11y_destroy(old_a11y);
 #endif
@@ -1404,6 +1405,7 @@ uint64_t blood_ui_set_title(uint64_t host, const uint8_t *title, uint64_t title_
     s->title[tl] = '\0';
     if (s->kind == UI_SURFACE_WAYLAND) wayland_set_title(s);
     else if (s->kind == UI_SURFACE_XCB) x11_set_title(s);
+    a11y_tell_frame(s, false);
     return s->dead ? 0u : 1u;
 }
 
@@ -1662,55 +1664,6 @@ uint64_t blood_ui_reload_shaders(uint64_t host, const uint8_t *msl_src, uint64_t
 uint64_t blood_ui_shader_reload_status(uint64_t host, uint8_t *msg_out, uint64_t msg_cap) {
     (void)host; (void)msg_out; (void)msg_cap; return 0u;
 }
-uint64_t blood_ui_a11y_update(
-    uint64_t host,
-    const UiA11yNode *nodes, uint64_t node_count,
-    const uint64_t *removed, uint64_t removed_count,
-    const uint8_t *text_bytes, uint64_t text_len,
-    uint64_t focus_id, uint64_t focus_changed
-) {
-#if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
-    BORROW_SHELL(s, host);
-    if (!s || s->dead) return 0u;
-    pthread_mutex_lock(&g_linux_a11y_mu);
-    if (!s->a11y) s->a11y = ui_linux_a11y_create(s->title);
-    uint64_t ok = 0u;
-    if (s->a11y) {
-        ok = ui_linux_a11y_update(
-            s->a11y, nodes, node_count, removed, removed_count, text_bytes, text_len,
-            focus_id, focus_changed != 0uLL
-        ) ? 1u : 0u;
-    }
-    pthread_mutex_unlock(&g_linux_a11y_mu);
-    return ok;
-#endif
-#if !(UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED)
-    (void)host; (void)nodes; (void)node_count; (void)removed; (void)removed_count;
-    (void)text_bytes; (void)text_len; (void)focus_id; (void)focus_changed;
-    errno = ENOSYS;
-    return 0u;
-#endif
-}
-// Termy: until the adapter is written nobody is served, so no tree is built.
-uint64_t blood_ui_a11y_wanted(void) { return UI_A11Y_WANTED_NONE; }
-uint64_t blood_ui_a11y_announce(uint64_t host, const uint8_t *text, uint64_t text_len, uint64_t polite) {
-#if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
-    BORROW_SHELL(s, host);
-    if (!s || s->dead || !text || text_len == 0u) return 0u;
-    pthread_mutex_lock(&g_linux_a11y_mu);
-    if (!s->a11y) s->a11y = ui_linux_a11y_create(s->title);
-    uint64_t ok = 0u;
-    if (s->a11y) ok = ui_linux_a11y_announce(s->a11y, text, text_len, polite != 0uLL) ? 1u : 0u;
-    pthread_mutex_unlock(&g_linux_a11y_mu);
-    return ok;
-#endif
-#if !(UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED)
-    (void)host; (void)text; (void)text_len; (void)polite;
-    errno = ENOSYS;
-    return 0u;
-#endif
-}
-
 uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint64_t count) {
     BORROW_SHELL(s, host);
     if (!s || s->dead || !cursor || count == 0u) return 0u;

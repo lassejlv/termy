@@ -132,6 +132,12 @@ pub fn view(mut v: ui.View<app.app.Msg>, f: ui.TextField, which: Which, key: str
     let stops = stops(mut v, f.value, font)
     let clip = v.style(ui.Style { clip_children: true })
     v.stack(key, ui.Box { w: ui.Sizing.fixed(look.width), h: ui.Sizing.fixed(h), style: clip }) { mut v =>
+        if v.is_read() {
+            v.access_text(key, "", ui.AccessText {
+                role: .TextField, text: f.value.clone(), places: if v.reads_text() { places(f.value, stops, left) } else { [] }, line_h: h
+                caret: .Some(chars_to(f.value, f.selection.caret)), anchor: .Some(chars_to(f.value, f.selection.anchor)), focused: look.keyboard, placeholder: placeholder.clone()
+            })
+        }
         if lo != hi {
             let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(from, 0.0, to - from, h), fill: ui.Color { a: 0.25, ..look.ink } })
         }
@@ -146,10 +152,6 @@ pub fn view(mut v: ui.View<app.app.Msg>, f: ui.TextField, which: Which, key: str
                 v.rect("ink", ui.Box { w: ui.Sizing.fixed(CARET), h: ui.Sizing.fixed(tall), style: v.style(ui.Style { bg: .Some(look.ink) }) })
             }
         }
-        v.access_text(key, "", ui.AccessText {
-            role: .TextField, text: f.value.clone(), places: if v.reads_text() { places(f.value, stops, left) } else { [] }, line_h: h
-            caret: .Some(chars_to(f.value, f.selection.caret)), anchor: .Some(chars_to(f.value, f.selection.anchor)), focused: look.keyboard
-        })
     }
     v.on_input() { move e =>
         let at = hit(f.value, stops, e.x - left)

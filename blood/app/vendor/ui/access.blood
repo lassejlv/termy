@@ -23,6 +23,8 @@ pub struct AccessText {
     caret: Option<u64> = .None
     anchor: Option<u64> = .None
     focused: bool = false
+    /// What an empty field says it is for.
+    placeholder: str = ""
 }
 
 namespace ui.engine
@@ -40,6 +42,8 @@ pub struct AccessMark {
     caret: i32 = -1i32
     anchor: i32 = -1i32
     line_h: f32 = 0.0
+    hint_at: u32 = 0u32
+    hint_len: u32 = 0u32
     /// Hash of the text's places, caret and selection, which the diff compares.
     sig: u64 = 0u64
 }
@@ -86,6 +90,10 @@ pub fn next_char(text: str, at: u64) -> u64 {
     if next > text.len() { text.len() } else { next }
 }
 
+/// Whether anybody reads the tree.
+@inline
+pub fn View.is_read<Msg>(v: ui.View<Msg>) -> bool { v.reading != ui.engine.READING_NONE }
+
 /// Whether a reader wants the text on screen, which costs time to gather.
 @inline
 pub fn View.reads_text<Msg>(v: ui.View<Msg>) -> bool { v.reading == ui.engine.READING_TEXT }
@@ -97,6 +105,14 @@ pub fn View.access<Msg>(mut v: ui.View<Msg>, key: str, name: str) {
     let k = put_str(mut v, key)
     let n = put_str(mut v, name)
     push_access(mut v, node, 0u8, (0u32, 0u32), ui.engine.AccessMark { key_at: k.0, key_len: k.1, name_at: n.0, name_len: n.1 })
+}
+
+/// Tells the reader of a text the node declared last paints, where no text node says it.
+pub fn View.access_label<Msg>(mut v: ui.View<Msg>, text: str) {
+    if v.reading == ui.engine.READING_NONE { return }
+    let .Some(node) = last_scoped_node(v) else { return }
+    let n = put_str(mut v, text)
+    push_access(mut v, node, 0u8, (0u32, 0u32), ui.engine.AccessMark { key_at: 0u32, key_len: 0u32, name_at: n.0, name_len: n.1, role: .Some(ui.engine.Role.Label) })
 }
 
 /// `View.access` for a button made with `on_input` rather than `on_click`.
@@ -117,6 +133,7 @@ pub fn View.access_text<Msg>(mut v: ui.View<Msg>, key: str, name: str, t: Access
     let k = put_str(mut v, key)
     let n = put_str(mut v, name)
     let value = put_str(mut v, t.text)
+    let hint = if t.text.is_empty() { put_str(mut v, t.placeholder) } else { (0u32, 0u32) }
     let places_at = v.decl.bytes.len()
     for p in t.places { ui.engine.put_place(mut v.decl.bytes, p) }
     let places_len = v.decl.bytes.len() - places_at
@@ -127,7 +144,7 @@ pub fn View.access_text<Msg>(mut v: ui.View<Msg>, key: str, name: str, t: Access
     sig = (sig ^ (anchor + 1i32).to_u64()).wrapping_mul(std.hash.FNV_PRIME)
     push_access(mut v, node, if t.focused { ui.FOCUSED } else { 0u8 }, value, ui.engine.AccessMark {
         key_at: k.0, key_len: k.1, name_at: n.0, name_len: n.1, role: .Some(t.role)
-        places_at: places_at.to_u32(), places_len: places_len.to_u32(), caret, anchor, line_h: t.line_h, sig
+        places_at: places_at.to_u32(), places_len: places_len.to_u32(), caret, anchor, line_h: t.line_h, hint_at: hint.0, hint_len: hint.1, sig
     })
 }
 

@@ -115,7 +115,7 @@ pub fn TextField.describe(f: TextField, mut sh: ui.Window, id: u64, label: str, 
         id, parent: 0, x: r.x, y: r.y, w: r.w, h: r.h,
         label_at: at.to_u32(), label_len: label.len.to_u32(), value_at: (at + label.len).to_u32(),
         value_len: f.value.len.to_u32(), pos_in_set: 0, set_size: 0,
-        role: ui.engine.Role.TextField.raw(), flags: 0, reserved: 0, pad: 0,
+        role: ui.engine.Role.TextField.raw(), flags: 0, reserved: 0, hint_at: 0,
     })
     if focused { sh.a11y_focus = id; sh.a11y_focus_changed = true }
     sh.a11y_dirty = true

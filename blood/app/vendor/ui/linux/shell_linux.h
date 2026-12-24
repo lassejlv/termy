@@ -73,9 +73,6 @@
 #include <xkbcommon/xkbcommon-compose.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
-#ifndef UI_LINUX_A11Y_ENABLED
-#define UI_LINUX_A11Y_ENABLED 0
-#endif
 
 // When shell_linux.c unity-includes wayland_linux.c and x11_linux.c (default so package.blood
 // requires no extra c_sources), internal helpers stay translation-unit static. Compiling each .c
@@ -268,8 +265,9 @@ typedef struct LinuxShell {
     bool      quit_pending;
     uint32_t  quit_pending_mods;
     uint64_t  quit_pending_ns;
-#if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
+#if UI_LINUX_HAS_ATSPI
     UiLinuxA11y *a11y;
+    double       a11y_at[2]; // the window's place on the screen, as a reader was told it
 #endif
 #if UI_LINUX_HAS_TEXT_INPUT
     char         ime_preedit[UI_IME_BUF_CAP];

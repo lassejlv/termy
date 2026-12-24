@@ -524,7 +524,8 @@ fn append_extras(src: Decl, a: MemoStart, msgs: u64, mut dst: Decl) {
         let value_at = if m.is_switch || m.is_dialog || m.decorative || m.draggable || m.input_handler { 0u32 } else { shifted_index(m.value_at, a.bytes, bytes) }
         let access: Option<AccessMark> = if m.access is .Some(x) { .Some(AccessMark {
             key_at: shifted_index(x.key_at, a.bytes, bytes), name_at: shifted_index(x.name_at, a.bytes, bytes)
-            places_at: if x.places_len == 0u32 { 0u32 } else { shifted_index(x.places_at, a.bytes, bytes) }, ..x
+            places_at: if x.places_len == 0u32 { 0u32 } else { shifted_index(x.places_at, a.bytes, bytes) }
+            hint_at: if x.hint_len == 0u32 { 0u32 } else { shifted_index(x.hint_at, a.bytes, bytes) }, ..x
         }) } else { .None }
         dst.marks.push(Mark { node: shifted_index(m.node, a.nodes, base), value_at, access, ..m })
     }

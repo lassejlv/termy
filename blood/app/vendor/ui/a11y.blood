@@ -71,7 +71,8 @@ pub struct A11yNode {
     role: u8
     flags: u8
     reserved: u16
-    pad: u32
+    /// Termy: an empty field's placeholder.
+    hint_at: u32
     key_at: u32 = 0u32
     key_len: u32 = 0u32
     places_at: u32 = 0u32
@@ -79,7 +80,7 @@ pub struct A11yNode {
     caret: i32 = -1i32
     anchor: i32 = -1i32
     line_h: f32 = 0.0
-    pad2: u32 = 0u32
+    hint_len: u32 = 0u32
 }
 
 @budget(max_heap_allocs: 0)
@@ -137,7 +138,8 @@ priv fn access_sig(s: ui.engine.Sem) -> u64 { if s.access is .Some(a) { a.sig } 
 priv fn put_access(mut t: ui.engine.SemTree, from: Vec<u8>, a: ui.engine.AccessMark) -> ui.engine.AccessMark {
     let (key_at, key_len) = put_text(mut t, from, a.key_at, a.key_len)
     let (places_at, places_len) = put_text(mut t, from, a.places_at, a.places_len)
-    ui.engine.AccessMark { key_at, key_len, places_at, places_len, ..a }
+    let (hint_at, hint_len) = put_text(mut t, from, a.hint_at, a.hint_len)
+    ui.engine.AccessMark { key_at, key_len, places_at, places_len, hint_at, hint_len, ..a }
 }
 
 /// FNV-1a over `len` bytes of `bytes` from `at`: what the diff compares labels and values by.
@@ -1057,7 +1059,7 @@ pub fn Sem.to_abi(s: ui.engine.Sem, label_at: u32, value_at: u32) -> ui.engine.A
         role: s.role.raw()
         flags: s.flags
         reserved: 0u16
-        pad: 0u32
+        hint_at: 0u32
     }
 }
 
@@ -1089,7 +1091,8 @@ priv fn pack_slice(src_nodes: Vec<ui.engine.Sem>, src_bytes: Vec<u8>, mut nodes:
         if s.access is .Some(a) {
             let (key_at, key_len) = pack_bytes(mut bytes, src_bytes, a.key_at, a.key_len)
             let (places_at, places_len) = pack_bytes(mut bytes, src_bytes, a.places_at, a.places_len)
-            node = ui.engine.A11yNode { key_at, key_len, places_at, places_len, caret: a.caret, anchor: a.anchor, line_h: a.line_h, ..node }
+            let (hint_at, hint_len) = pack_bytes(mut bytes, src_bytes, a.hint_at, a.hint_len)
+            node = ui.engine.A11yNode { hint_at, hint_len, key_at, key_len, places_at, places_len, caret: a.caret, anchor: a.anchor, line_h: a.line_h, ..node }
         }
         nodes.push(node)
     }

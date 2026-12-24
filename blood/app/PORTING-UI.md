@@ -93,7 +93,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU. 
 
 **Scale.** X11 is always 1.0; read `Xft.dpi`. Wayland uses the output's whole-number scale.
 
-**Accessibility.** The view describes itself (`v.describe`, `v.describe_dialog`), and the macOS host has the code to publish it. On Linux the AT-SPI adapter is off upstream (`UI_LINUX_A11Y_ENABLED 0`), so screen readers get nothing. The Rust app has it through AccessKit.
+**Accessibility.** The view names its elements with `v.access(key, name)` (`vendor/ui/access.blood`), with the Rust app's element keys and labels, and nothing the Rust app leaves unnamed gets a name here. `v.access_text` gives a text with a caret (the grid, the fields), `v.access_button` a button made with `on_input`. All of it does nothing until the host's `blood_ui_a11y_wanted` says somebody reads. On Linux `vendor/ui/linux/a11y_linux.c` serves the tree over AT-SPI2 on a thread of its own, with AccessKit's rules (`a11y_tree.c`, `a11y_serve.c`); the thread sleeps until the desktop turns accessibility on. A reader's press or edit comes back as a click, or as `Note.Access` to `Term.field_access`. On macOS the host answers "tree only", so the terminal's text is not in the tree there.
 
 **Headless tests.** `app.tests.Runtime` drives the real view and handlers with host events, and needs no display. `rt.scene.slab.shown.presented` has every node's rectangle, `rt.scene.a11y` the accessibility tree. `termy --headless-render out.png --frames 16` replaces `--snap` and needs the Vulkan driver; `--scene`, `--tree` and `--script` are ours to add.
 

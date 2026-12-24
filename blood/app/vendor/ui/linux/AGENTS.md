@@ -13,6 +13,6 @@ on the translation units in `linux_c()` (`shell_linux.c` includes the Wayland an
 ## Traps
 - Termy: like `../mac/shaders.metal.inc`, the WGSL blends in encoded sRGB on a plain `Unorm` target, with Rune's edges, borders, shadows and text gamma. `ink()` is the one place a linear color is encoded.
 - `shaders_wgsl.h` embeds `shaders.wgsl.inc` directly with C23 `#embed`. Keep the `.inc` suffix: the native object cache tracks it as a header dependency.
-- `third_party/` is `wayland-scanner` 1.22 output for xdg-shell and xdg-decoration-unstable-v1; regenerate, never hand-edit. The optional text-input-v3 bindings are absent. AT-SPI stays off by default (`UI_LINUX_A11Y_ENABLED = 0`).
+- `third_party/` is `wayland-scanner` 1.22 output for xdg-shell and xdg-decoration-unstable-v1; regenerate, never hand-edit. The optional text-input-v3 bindings are absent. Termy: AT-SPI is on when D-Bus' headers are there (`a11y_linux.c`), and asleep until the desktop turns accessibility on.
 - WGSL storage carries no f16: each `f16x4` is `vec2<u32>` read by `unpack2x16float`; `meta` is `info` (reserved word).
 - App-specific desktop host pieces (icons, SVG, dictionary, media, notifications, tabs, file watching, daemon socket) stay in each app's own host layer.
