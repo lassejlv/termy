@@ -497,6 +497,9 @@ test "platform" { provide { Sys } { assert probe()? >= 0 && Sys.getppid() > 0 &&
 | `a trailing brace closure ... in a condition` | bind the result to a `let` first |
 | `LenderKilled` | a view of a temporary crosses a call inside `if x is ..`; move the call into a small function |
 | `foreign symbol 'x' is @target(..) and reachable` | `match std.os.target()`, not `std.os.linux()` |
+| `construct: malformed` at `'ø'` | a character literal is ASCII only: write `0xf8` |
+| `invalid_bir (rule 34)` in a constructor | a `view str` field cannot have a default; name it in every literal |
+| `field_default: .. must be a closed value` | a tuple default goes into a `const` |
 | `requires_violation in std.hot.hot_check` at run time | wrong thread (`box_new`), or the box is already open |
 
 Add a row when you lose time to something new. One broken file stops every package, so run `blood check` before each push.

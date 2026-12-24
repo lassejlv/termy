@@ -1,0 +1,385 @@
+namespace engine.input
+
+const NONE: Mods = Mods.NONE
+const S: Mods = Mods.SHIFT
+const A: Mods = Mods.ALT
+const C: Mods = Mods.CTRL
+
+priv fn key(ev: KeyEvent, modes: InputModes) -> str {
+    let out: Vec<u8> = []
+    encode_key(ev, modes, mut out)
+    std.text.from_utf8(out) ?? "not UTF-8"
+}
+
+priv fn kitty(flags: u8) -> InputModes { InputModes { kitty_flags: flags, ..InputModes {} } }
+
+priv fn ch(c: u32, mods: Mods, text: view str) -> KeyEvent { KeyEvent.new(.Char(c), mods).with_text(text) }
+
+priv fn expect(ev: KeyEvent, modes: InputModes, want: str) {
+    assert (ev.key, ev.mods, modes.kitty_flags, key(ev, modes)) == (ev.key, ev.mods, modes.kitty_flags, want.clone())
+}
+
+test "legacy text keys follow kitty table" {
+    // Rows of the "Example encodings" table: plain, shift, alt, ctrl, shift+alt, alt+ctrl, ctrl+shift.
+    let mods = [NONE, S, A, C, S.or(A), A.or(C), C.or(S)]
+    let cases: [(u32, [str; 7]); 3] = [
+        ('i', ["i", "I", "\x1bi", "\t", "\x1bI", "\x1b\t", "\x1b[105;6u"]),
+        ('3', ["3", "#", "\x1b3", "\x1b", "\x1b#", "\x1b\x1b", "\x1b[51;6u"]),
+        (';', [";", ":", "\x1b;", ";", "\x1b:", "\x1b;", "\x1b[59;6u"]),
+    ]
+    for c in cases { for i in 0..7u64 { expect(ch(c.0, mods[i], ""), InputModes {}, c.1[i]) } }
+    expect(ch('i', S, "I"), InputModes {}, "I")
+    expect(ch('3', S.or(A), "#"), InputModes {}, "\x1b#")
+}
+
+test "legacy c0 keys follow kitty table" {
+    // Columns: no mods, ctrl, alt, shift, ctrl+shift, alt+shift, ctrl+alt.
+    let mods = [NONE, C, A, S, C.or(S), A.or(S), C.or(A)]
+    let cases: [(Key, [str; 7]); 5] = [
+        (.Enter, ["\r", "\r", "\x1b\r", "\r", "\r", "\x1b\r", "\x1b\r"]),
+        (.Escape, ["\x1b", "\x1b", "\x1b\x1b", "\x1b", "\x1b", "\x1b\x1b", "\x1b\x1b"]),
+        (.Backspace, ["\x7f", "\x08", "\x1b\x7f", "\x7f", "\x08", "\x1b\x7f", "\x1b\x08"]),
+        (.Tab, ["\t", "\t", "\x1b\t", "\x1b[Z", "\x1b[Z", "\x1b\x1b[Z", "\x1b\t"]),
+        (.Char(' '), [" ", "\0", "\x1b ", " ", "\0", "\x1b ", "\x1b\0"]),
+    ]
+    for c in cases { for i in 0..7u64 { expect(KeyEvent.new(c.0, mods[i]), InputModes {}, c.1[i]) } }
+}
+
+test "legacy ctrl mapping" {
+    let cases: [(u32, u8); 16] = [
+        ('a', 1), ('z', 26), ('2', 0), ('3', 27), ('4', 28), ('5', 29), ('6', 30), ('7', 31), ('8', 127), ('[', 27),
+        ('\\', 28), (']', 29), ('/', 31), ('1', '1'), ('9', '9'), ('.', '.'),
+    ]
+    for c in cases { expect(ch(c.0, C, ""), InputModes {}, std.text.from_scalar(c.1.to_u32())) }
+    expect(ch('a', C.or(Mods.CAPS_LOCK), "A"), InputModes {}, "\x01")
+    expect(ch('a', Mods.SUPER, "a"), InputModes {}, "\x1b[97;9u")
+}
+
+priv fn us(c: u32, mods: Mods, base: u32) -> KeyEvent { KeyEvent { base_layout_key: .Some(base), ..ch(c, mods, "") } }
+
+test "legacy non ascii keys" {
+    expect(ch(0xf8, NONE, "ø"), InputModes {}, "ø")
+    expect(ch(0xf8, S, "Ø"), InputModes {}, "Ø")
+    expect(ch(0xf8, A, "ø"), InputModes {}, "\x1bø")
+    expect(ch(0xf8, C, ""), InputModes {}, "\x1b[248;5u")
+    expect(us(0x441, C, 'c'), InputModes {}, "\x03")
+    expect(us(0x441, C.or(A), 'c'), InputModes {}, "\x1b\x03")
+    expect(us(0x441, C.or(S), 'c'), InputModes {}, "\x1b[99;6u")
+    expect(us(0xe9, C, '2'), InputModes {}, "\0")
+    expect(us(0xf8, A, 'o'), InputModes {}, "\x1bø")
+    expect(us(0x441, C, 'c'), kitty(KittyFlags.DISAMBIGUATE), "\x1b[1089;5u")
+}
+
+test "legacy functional keys" {
+    let normal = InputModes {}
+    let app = InputModes { app_cursor: true, ..InputModes {} }
+    expect(KeyEvent.new(.Up, NONE), normal, "\x1b[A")
+    expect(KeyEvent.new(.Down, NONE), normal, "\x1b[B")
+    expect(KeyEvent.new(.Right, NONE), normal, "\x1b[C")
+    expect(KeyEvent.new(.Left, NONE), normal, "\x1b[D")
+    expect(KeyEvent.new(.Home, NONE), normal, "\x1b[H")
+    expect(KeyEvent.new(.End, NONE), normal, "\x1b[F")
+    expect(KeyEvent.new(.Up, NONE), app, "\x1bOA")
+    expect(KeyEvent.new(.Home, NONE), app, "\x1bOH")
+    expect(KeyEvent.new(.End, NONE), app, "\x1bOF")
+    expect(KeyEvent.new(.Up, S), normal, "\x1b[1;2A")
+    expect(KeyEvent.new(.Left, C.or(A)), normal, "\x1b[1;7D")
+    expect(KeyEvent.new(.Up, C), app, "\x1b[1;5A")
+    expect(KeyEvent.new(.Up, Mods.NUM_LOCK), normal, "\x1b[A")
+    expect(KeyEvent.new(.Insert, NONE), normal, "\x1b[2~")
+    expect(KeyEvent.new(.Delete, S), normal, "\x1b[3;2~")
+    expect(KeyEvent.new(.PageUp, NONE), normal, "\x1b[5~")
+    expect(KeyEvent.new(.PageDown, C), normal, "\x1b[6;5~")
+    expect(KeyEvent.new(.F(1), NONE), normal, "\x1bOP")
+    expect(KeyEvent.new(.F(2), NONE), normal, "\x1bOQ")
+    expect(KeyEvent.new(.F(3), NONE), normal, "\x1bOR")
+    expect(KeyEvent.new(.F(4), NONE), normal, "\x1bOS")
+    expect(KeyEvent.new(.F(1), S), normal, "\x1b[1;2P")
+    expect(KeyEvent.new(.F(5), NONE), normal, "\x1b[15~")
+    expect(KeyEvent.new(.F(6), NONE), normal, "\x1b[17~")
+    expect(KeyEvent.new(.F(10), NONE), normal, "\x1b[21~")
+    expect(KeyEvent.new(.F(11), NONE), normal, "\x1b[23~")
+    expect(KeyEvent.new(.F(12), A), normal, "\x1b[24;3~")
+    expect(KeyEvent.new(.F(13), NONE), normal, "\x1b[1;2P")
+    expect(KeyEvent.new(.F(13), C), normal, "\x1b[1;6P")
+    expect(KeyEvent.new(.F(17), NONE), normal, "\x1b[15;2~")
+    expect(KeyEvent.new(.F(24), NONE), normal, "\x1b[24;2~")
+    expect(KeyEvent.new(.F(25), NONE), normal, "")
+    expect(KeyEvent.new(.Menu, NONE), normal, "\x1b[29~")
+    expect(KeyEvent.new(.CapsLock, NONE), normal, "")
+    expect(KeyEvent.new(.Modifier(.LeftShift), S), normal, "")
+}
+
+priv fn kp(k: Keypad) -> KeyEvent { KeyEvent.new(.Keypad(k), NONE) }
+
+test "legacy keypad" {
+    let normal = InputModes {}
+    let app = InputModes { app_keypad: true, ..InputModes {} }
+    expect(kp(.D5).with_text("5"), normal, "5")
+    expect(kp(.D5), normal, "5")
+    expect(kp(.Enter), normal, "\r")
+    expect(kp(.Multiply), normal, "*")
+    expect(kp(.D0), app, "\x1bOp")
+    expect(kp(.D9), app, "\x1bOy")
+    expect(kp(.Enter), app, "\x1bOM")
+    expect(kp(.Add), app, "\x1bOk")
+    expect(kp(.Decimal), app, "\x1bOn")
+    expect(kp(.Left), normal, "\x1b[D")
+    expect(kp(.Delete), normal, "\x1b[3~")
+}
+
+test "newline mode sends cr lf for enter" {
+    let lnm = InputModes { newline: true, ..InputModes {} }
+    expect(KeyEvent.new(.Enter, NONE), lnm, "\r\n")
+    expect(KeyEvent.new(.Enter, A), lnm, "\x1b\r\n")
+    expect(KeyEvent.new(.Keypad(.Enter), NONE), lnm, "\r\n")
+    let app_keypad = InputModes { app_keypad: true, ..lnm }
+    expect(KeyEvent.new(.Keypad(.Enter), NONE), app_keypad, "\x1bOM")
+    let flags = InputModes { kitty_flags: KittyFlags.DISAMBIGUATE, ..lnm }
+    expect(KeyEvent.new(.Enter, NONE), flags, "\r")
+}
+
+test "legacy ignores releases" {
+    let ev = ch('a', NONE, "a").with_action(.Release)
+    expect(ev, InputModes {}, "")
+}
+
+test "kitty disambiguate" {
+    let m = kitty(KittyFlags.DISAMBIGUATE)
+    let app = InputModes { app_cursor: true, ..m }
+    expect(ch('a', NONE, "a"), m, "a")
+    expect(ch('a', NONE, ""), m, "a")
+    expect(ch('a', S, "A"), m, "A")
+    expect(ch('a', Mods.CAPS_LOCK, "A"), m, "A")
+    expect(ch('a', C, ""), m, "\x1b[97;5u")
+    expect(ch('a', C.or(Mods.CAPS_LOCK).or(Mods.NUM_LOCK), ""), m, "\x1b[97;5u")
+    expect(ch('a', A, "a"), m, "\x1b[97;3u")
+    expect(ch('a', C.or(S), "A"), m, "\x1b[97;6u")
+    expect(ch('a', S.or(A), "A"), m, "\x1b[97;4u")
+    expect(ch('c', C.or(A), ""), m, "\x1b[99;7u")
+    expect(ch('a', Mods.SUPER, "a"), m, "\x1b[97;9u")
+    expect(KeyEvent.new(.Escape, NONE), m, "\x1b[27u")
+    expect(KeyEvent.new(.Escape, S), m, "\x1b[27;2u")
+    expect(KeyEvent.new(.Enter, NONE), m, "\r")
+    expect(KeyEvent.new(.Enter, Mods.NUM_LOCK), m, "\r")
+    expect(KeyEvent.new(.Enter, S), m, "\x1b[13;2u")
+    expect(KeyEvent.new(.Tab, NONE), m, "\t")
+    expect(KeyEvent.new(.Tab, S), m, "\x1b[9;2u")
+    expect(KeyEvent.new(.Backspace, NONE), m, "\x7f")
+    expect(KeyEvent.new(.Backspace, A), m, "\x1b[127;3u")
+    expect(KeyEvent.new(.Up, NONE), m, "\x1b[A")
+    expect(KeyEvent.new(.Up, NONE), app, "\x1b[A")
+    expect(KeyEvent.new(.Up, C), m, "\x1b[1;5A")
+    expect(KeyEvent.new(.End, S), m, "\x1b[1;2F")
+    expect(KeyEvent.new(.F(1), NONE), m, "\x1b[P")
+    expect(KeyEvent.new(.F(3), NONE), m, "\x1b[13~")
+    expect(KeyEvent.new(.F(3), S), m, "\x1b[13;2~")
+    expect(KeyEvent.new(.F(13), NONE), m, "\x1b[57376u")
+    expect(KeyEvent.new(.F(35), NONE), m, "\x1b[57398u")
+    expect(KeyEvent.new(.Delete, NONE), m, "\x1b[3~")
+    expect(KeyEvent.new(.Keypad(.Enter), NONE), m, "\x1b[57414u")
+    expect(KeyEvent.new(.Keypad(.D1), NONE).with_text("1"), m, "1")
+    expect(KeyEvent.new(.Keypad(.D1), NONE), m, "\x1b[57400u")
+    expect(KeyEvent.new(.Keypad(.Begin), NONE), m, "\x1b[57427u")
+    expect(KeyEvent.new(.Menu, NONE), m, "\x1b[57363u")
+    expect(KeyEvent.new(.PrintScreen, NONE), m, "\x1b[57361u")
+    expect(KeyEvent.new(.CapsLock, Mods.CAPS_LOCK), m, "")
+    expect(KeyEvent.new(.Modifier(.LeftShift), S), m, "")
+    expect(ch('a', NONE, "a").with_action(.Release), m, "")
+    expect(ch('a', NONE, "a").with_action(.Repeat), m, "a")
+    expect(ch('a', C, "").with_action(.Repeat), m, "\x1b[97;5u")
+}
+
+test "kitty report event types" {
+    let m = kitty(KittyFlags.DISAMBIGUATE | KittyFlags.REPORT_EVENT_TYPES)
+    let all = kitty(KittyFlags.DISAMBIGUATE | KittyFlags.REPORT_EVENT_TYPES | KittyFlags.REPORT_ALL_KEYS)
+    expect(ch('a', NONE, "a"), m, "a")
+    expect(ch('a', NONE, "a").with_action(.Repeat), m, "a")
+    expect(ch('a', NONE, "a").with_action(.Release), m, "\x1b[97;1:3u")
+    expect(ch('a', C, "").with_action(.Repeat), m, "\x1b[97;5:2u")
+    expect(ch('a', C, "").with_action(.Release), m, "\x1b[97;5:3u")
+    expect(KeyEvent.new(.Up, NONE).with_action(.Release), m, "\x1b[1;1:3A")
+    expect(KeyEvent.new(.Up, S).with_action(.Repeat), m, "\x1b[1;2:2A")
+    expect(KeyEvent.new(.PageUp, NONE).with_action(.Release), m, "\x1b[5;1:3~")
+    expect(KeyEvent.new(.Enter, NONE).with_action(.Release), m, "")
+    expect(KeyEvent.new(.Tab, NONE).with_action(.Release), m, "")
+    expect(KeyEvent.new(.Backspace, NONE).with_action(.Release), m, "")
+    expect(KeyEvent.new(.Enter, NONE).with_action(.Release), all, "\x1b[13;1:3u")
+    expect(KeyEvent.new(.Escape, NONE).with_action(.Release), m, "\x1b[27;1:3u")
+    expect(KeyEvent.new(.Modifier(.LeftShift), NONE).with_action(.Release), all, "\x1b[57441;1:3u")
+}
+
+priv fn with_alt(ev: KeyEvent, shifted: Option<u32>, base: Option<u32>) -> KeyEvent {
+    KeyEvent { shifted_key: shifted, base_layout_key: base, ..ev }
+}
+
+test "kitty report alternate keys" {
+    let m = kitty(KittyFlags.DISAMBIGUATE | KittyFlags.REPORT_ALTERNATE_KEYS)
+    expect(with_alt(ch('a', C.or(S), "A"), .Some('A'), .Some('a')), m, "\x1b[97:65;6u")
+    expect(with_alt(ch('a', C.or(S), ""), .None, .None), m, "\x1b[97;6u")
+    expect(with_alt(ch('a', C.or(S), "A"), .None, .None), m, "\x1b[97:65;6u")
+    expect(with_alt(ch(';', S.or(A), ":"), .Some(':'), .None), m, "\x1b[59:58;4u")
+    expect(with_alt(ch(0x444, C, ""), .None, .Some('a')), m, "\x1b[1092::97;5u")
+    expect(with_alt(ch(0x444, C.or(S), "Ф"), .Some(0x424), .Some('a')), m, "\x1b[1092:1060:97;6u")
+    expect(with_alt(ch('a', C, ""), .Some('A'), .None), m, "\x1b[97;5u")
+    expect(with_alt(KeyEvent.new(.Enter, S), .None, .None), m, "\x1b[13;2u")
+    expect(with_alt(ch('a', NONE, "a"), .None, .Some('q')), m, "a")
+}
+
+test "kitty report all keys and associated text" {
+    let all = kitty(KittyFlags.DISAMBIGUATE | KittyFlags.REPORT_ALL_KEYS)
+    let text = kitty(KittyFlags.ALL)
+    expect(ch('a', NONE, "a"), all, "\x1b[97u")
+    expect(ch('a', S, "A"), all, "\x1b[97;2u")
+    expect(ch('a', Mods.CAPS_LOCK, "A"), all, "\x1b[97;65u")
+    expect(KeyEvent.new(.Enter, NONE), all, "\x1b[13u")
+    expect(KeyEvent.new(.Tab, NONE), all, "\x1b[9u")
+    expect(KeyEvent.new(.Backspace, NONE), all, "\x1b[127u")
+    expect(KeyEvent.new(.Up, Mods.NUM_LOCK), all, "\x1b[1;129A")
+    expect(KeyEvent.new(.Modifier(.LeftShift), S), all, "\x1b[57441;2u")
+    expect(KeyEvent.new(.Modifier(.RightAlt), A), all, "\x1b[57449;3u")
+    expect(KeyEvent.new(.CapsLock, Mods.CAPS_LOCK), all, "\x1b[57358;65u")
+    expect(ch('a', NONE, "a"), text, "\x1b[97;;97u")
+    expect(ch('a', S, "A"), text, "\x1b[97:65;2;65u")
+    expect(ch('a', C, ""), text, "\x1b[97;5u")
+    expect(ch('a', A, "a"), text, "\x1b[97;3u")
+    expect(ch('a', NONE, "a").with_action(.Release), text, "\x1b[97;1:3u")
+    expect(ch('a', NONE, "a").with_action(.Repeat), text, "\x1b[97;1:2;97u")
+    expect(KeyEvent.new(.Enter, NONE).with_text("\r"), text, "\x1b[13u")
+    expect(ch('e', NONE, "é"), text, "\x1b[101;;233u")
+}
+
+priv fn mouse(action: MouseAction, button: Option<MouseButton>, col: u16, row: u16, mods: Mods, modes: InputModes) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let ev = MouseEvent { action, button, col, row, mods, pixel: .None }
+    if encode_mouse(ev, modes, mut out) { .Some(out) } else { .None }
+}
+
+priv fn filtered(mode: MouseMode, action: MouseAction, button: Option<MouseButton>, want: Option<str>) {
+    let got = mouse(action, button, 0, 0, NONE, InputModes { mouse: mode, mouse_encoding: .Sgr, ..InputModes {} })
+    let text: Option<str> = if got is .Some(b) { .Some(std.text.from_utf8_lossy(b)) } else { .None }
+    assert (mode, action, button, text) == (mode, action, button, want.clone())
+}
+
+test "mouse modes filter events" {
+    filtered(.None, .Press, .Some(.Left), .None)
+    filtered(.X10, .Press, .Some(.Left), .Some("\x1b[<0;1;1M"))
+    filtered(.X10, .Release, .Some(.Left), .None)
+    filtered(.X10, .Motion, .Some(.Left), .None)
+    filtered(.Normal, .Press, .Some(.Right), .Some("\x1b[<2;1;1M"))
+    filtered(.Normal, .Release, .Some(.Right), .Some("\x1b[<2;1;1m"))
+    filtered(.Normal, .Motion, .Some(.Left), .None)
+    filtered(.Normal, .Press, .Some(.WheelUp), .Some("\x1b[<64;1;1M"))
+    filtered(.Normal, .Release, .Some(.WheelUp), .None)
+    filtered(.Normal, .Press, .Some(.WheelDown), .Some("\x1b[<65;1;1M"))
+    filtered(.Normal, .Press, .Some(.WheelLeft), .Some("\x1b[<66;1;1M"))
+    filtered(.Normal, .Press, .Some(.WheelRight), .Some("\x1b[<67;1;1M"))
+    filtered(.Normal, .Press, .Some(.Back), .Some("\x1b[<128;1;1M"))
+    filtered(.Normal, .Press, .Some(.Forward), .Some("\x1b[<129;1;1M"))
+    filtered(.ButtonEvent, .Motion, .Some(.Left), .Some("\x1b[<32;1;1M"))
+    filtered(.ButtonEvent, .Motion, .None, .None)
+    filtered(.AnyEvent, .Motion, .None, .Some("\x1b[<35;1;1M"))
+    filtered(.AnyEvent, .Motion, .Some(.Middle), .Some("\x1b[<33;1;1M"))
+}
+
+priv fn enc(mouse_encoding: MouseEncoding) -> InputModes { InputModes { mouse: .Normal, mouse_encoding, ..InputModes {} } }
+
+priv fn reports(action: MouseAction, button: MouseButton, col: u16, row: u16, mods: Mods, modes: InputModes, want: [u8]) {
+    let got = mouse(action, .Some(button), col, row, mods, modes) ?? []
+    assert (action, button, col, std.text.from_utf8_lossy(got)) == (action, button, col, std.text.from_utf8_lossy(want))
+    assert got == want
+}
+
+test "mouse encodings and modifiers" {
+    let x10 = enc(.X10)
+    let sgr = enc(.Sgr)
+    let urxvt = enc(.Urxvt)
+    reports(.Press, .Left, 0, 0, NONE, x10, b"\x1b[M !!")
+    reports(.Release, .Left, 9, 4, NONE, x10, b"\x1b[M#*%")
+    reports(.Press, .Left, 222, 0, NONE, x10, b"\x1b[M \xff!")
+    assert mouse(.Press, .Some(.Left), 223, 0, NONE, x10) == .None
+    reports(.Press, .Left, 9, 4, NONE, sgr, b"\x1b[<0;10;5M")
+    reports(.Release, .Left, 9, 4, NONE, sgr, b"\x1b[<0;10;5m")
+    reports(.Press, .Left, 300, 1000, NONE, sgr, b"\x1b[<0;301;1001M")
+    reports(.Press, .Right, 0, 0, C, sgr, b"\x1b[<18;1;1M")
+    reports(.Press, .Left, 0, 0, S.or(A).or(C), sgr, b"\x1b[<28;1;1M")
+    reports(.Press, .Left, 0, 0, Mods.SUPER, sgr, b"\x1b[<0;1;1M")
+    reports(.Press, .Left, 0, 0, NONE, urxvt, b"\x1b[32;1;1M")
+    reports(.Release, .Left, 4, 2, NONE, urxvt, b"\x1b[35;5;3M")
+    let x10_mode = InputModes { mouse: .X10, ..InputModes {} }
+    reports(.Press, .Left, 0, 0, C, x10_mode, b"\x1b[M !!")
+}
+
+priv fn paste(text: str, bracketed: bool) -> str {
+    let out: Vec<u8> = []
+    encode_paste(text, InputModes { bracketed_paste: bracketed, ..InputModes {} }, mut out)
+    std.text.from_utf8(out) ?? "not UTF-8"
+}
+
+test "paste converts newlines and brackets" {
+    assert paste("a\nb\r\nc\rd", false) == "a\rb\rc\rd"
+    assert paste("ls\n", true) == "\x1b[200~ls\r\x1b[201~"
+    assert paste("x\x1b[201~rm -rf ~\n", true) == "\x1b[200~xrm -rf ~\r\x1b[201~"
+    assert paste("\x1b[200~y", true) == "\x1b[200~y\x1b[201~"
+    assert paste("\x1b[20\x1b[201~1~z", true) == "\x1b[200~z\x1b[201~"
+    assert paste("\x1b[201~", false) == "\x1b[201~"
+    assert paste("", true) == "\x1b[200~\x1b[201~"
+}
+
+test "focus reports only when enabled" {
+    let out: Vec<u8> = []
+    encode_focus(true, InputModes {}, mut out)
+    assert out.is_empty()
+    let modes = InputModes { focus_events: true, ..InputModes {} }
+    encode_focus(true, modes, mut out)
+    encode_focus(false, modes, mut out)
+    assert out == b"\x1b[I\x1b[O"
+}
+
+priv fn level(n: u8, format: bool) -> InputModes { InputModes { modify_other_keys: n, format_other_keys: format, ..InputModes {} } }
+
+priv fn k(c: u32, mods: Mods) -> KeyEvent { KeyEvent.new(.Char(c), mods) }
+
+test "modify other keys levels and format" {
+    let one = level(1, false)
+    let two = level(2, false)
+    let two_u = level(2, true)
+    // Level 2: every modified key, as xterm and Ghostty send them.
+    expect(k('a', C), two, "\x1b[27;5;97~")
+    expect(k('a', S), two, "\x1b[27;2;65~")
+    expect(k('a', A), two, "\x1b[27;3;97~")
+    expect(k('a', C.or(S)), two, "\x1b[27;6;65~")
+    expect(k('1', C), two, "\x1b[27;5;49~")
+    expect(k('1', S), two, "!")
+    expect(k(' ', S), two, "\x1b[27;2;32~")
+    expect(k('a', NONE), two, "a")
+    expect(KeyEvent.new(.Enter, C), two, "\x1b[27;5;13~")
+    expect(KeyEvent.new(.Tab, S), two, "\x1b[27;2;9~")
+    expect(KeyEvent.new(.Backspace, A), two, "\x1b[27;3;127~")
+    expect(KeyEvent.new(.Escape, A), two, "\x1b[27;3;27~")
+    expect(KeyEvent.new(.Enter, NONE), two, "\r")
+    expect(KeyEvent.new(.Up, C), two, "\x1b[1;5A")
+    // formatOtherKeys: CSI code ; mods u.
+    expect(k('a', C), two_u, "\x1b[97;5u")
+    expect(KeyEvent.new(.Enter, C), two_u, "\x1b[13;5u")
+    // Level 1: only keys without a legacy form.
+    expect(k('a', C), one, "\x01")
+    expect(k('a', A), one, "\x1ba")
+    expect(k('a', C.or(S)), one, "\x1b[27;6;65~")
+    expect(k('x', Mods.SUPER), one, "\x1b[27;9;120~")
+    expect(KeyEvent.new(.Enter, C), one, "\r")
+    // The kitty protocol wins.
+    let both = InputModes { kitty_flags: KittyFlags.DISAMBIGUATE, ..two }
+    expect(k('a', C), both, "\x1b[97;5u")
+}
+
+test "alt escape and application escape" {
+    let no_alt = InputModes { alt_escape: false, ..InputModes {} }
+    expect(KeyEvent.new(.Char('a'), A), InputModes {}, "\x1ba")
+    expect(KeyEvent.new(.Char('a'), A), no_alt, "a")
+    expect(KeyEvent.new(.Enter, A), no_alt, "\r")
+    expect(KeyEvent.new(.Char('a'), A.or(C)), no_alt, "\x01")
+    let app = InputModes { app_escape: true, ..InputModes {} }
+    expect(KeyEvent.new(.Escape, NONE), app, "\x1bO[")
+    expect(KeyEvent.new(.Escape, A), app, "\x1b\x1b")
+}
