@@ -41,6 +41,40 @@ pub fn transparent(window: engine.config.WindowConfig, os: str) -> bool {
     window.opacity < 1.0 || (translucent(window) && os == "macos")
 }
 
+/// What a window's backdrop, transparency and appearance should be. `transparent` is `.None`
+/// where the compositor's answer to the backdrop decides it.
+@derive(Copy, Eq, Show)
+pub struct Request { scheme: ColorScheme, backdrop: WindowBackdrop, transparent: Option<bool> }
+
+pub fn request(config: engine.config.Config, os: str) -> Request {
+    let backdrop = requested(config.window, os)
+    let see = transparent(config.window, os)
+    Request { scheme: scheme(config), backdrop, transparent: if see || backdrop == .None { .Some(see) } else { .None } }
+}
+
+/// Asks the host window for `want`. Returns whether the compositor blurs behind it.
+pub fn ask(mut sh: ui.Window, want: Request) -> bool needs { ui.WindowHost } {
+    let light = match want.scheme { .Light => true, .Dark => false, .System => ui.system_dark() == .Some(false) }
+    let _ = sh.set_theme(if light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark })
+    let blurs = sh.set_backdrop(if want.backdrop == .Blur { ui.Backdrop.Blur } else { ui.Backdrop.None })
+    // The Linux host has no `set_transparent` yet: calling it there does not link.
+    if std.os.macos() { if want.transparent is .Some(on) { let _ = sh.set_transparent(on) } }
+    want.backdrop == .Blur && blurs
+}
+
+namespace app.app
+
+/// Brings the window's backdrop, transparency and appearance in line with the config.
+pub fn Term.apply_backdrop(mut s: Term) {
+    if move s.window.take() is .Some(window) {
+        let window = move window
+        window.backdrop = .Some(app.backdrop.request(s.config, app.platform.OS))
+        s.window = .Some(move window)
+    }
+}
+
+namespace app.backdrop
+
 /// What the view knows of the system when it looks for a blur.
 @derive(Copy, Eq, Show)
 pub struct System {

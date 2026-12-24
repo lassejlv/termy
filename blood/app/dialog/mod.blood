@@ -94,6 +94,10 @@ pub enum Then {
     RunLink,
     /// "Quit Termy?"
     Quit,
+    /// `Term.confirm`: a close, or a program reading the clipboard.
+    Confirm,
+    /// "The config file has an error", with a button that opens it.
+    OpenConfig,
 }
 
 /// A question waiting for its answer (headless: tests answer it).
@@ -159,6 +163,46 @@ pub fn Term.ask(mut s: Term, move dialog: app.dialog.MessageDialog, unsupported:
     }
 }
 
+/// A close or clipboard read to confirm (`Term.confirm`) gets its dialog once.
+pub fn Term.present_confirm(mut s: Term) needs { app.tx.Sys } {
+    let .Some(confirm) = s.confirm.clone() else { return }
+    if s.extras.confirm_shown is .Some(_) { return }
+    s.extras.confirm_shown = .Some(confirm.clone())
+    let dialog = match confirm {
+        .Close(closing, program) => {
+            let what = match closing {
+                .Pane(_) => "Close this pane?",
+                .Tab(_) => "Close this tab?",
+                .Window => "Close this window?",
+            }
+            let window = closing is .Window
+            let why = if program is .Some(name) { "$name is still running. Closing ends it." }
+                else if s.client is .Some(_) && window { "The session will keep running." }
+                else if s.client is .Some(_) { "Closing ends this tab's shell and any running programs." }
+                else if s.tabs.len() > 1 && window { "Its ${s.tabs.len()} tabs close with it." }
+                else { "Its shell closes with it." }
+            app.dialog.MessageDialog.warning(what).detail(why)
+                .button(app.dialog.MessageButton.cancel("Cancel"))
+                .button(app.dialog.MessageButton.destructive("Close"))
+        }
+        .ClipboardRead(id, _) => app.dialog.MessageDialog.warning("Allow reading the clipboard?")
+            .detail("A program in ${s.where_pane(id)} wants to read what you copied.")
+            .button(app.dialog.MessageButton.cancel("Deny"))
+            .button(app.dialog.MessageButton.default_action("Allow")),
+    }
+    s.ask(move dialog, .Some(0), .Confirm)
+}
+
+/// The config file changed and no longer parses: an alert that says where, with a button
+/// that opens the file. The window keeps the settings it had.
+pub fn Term.config_unreadable(mut s: Term, problem: str) needs { app.tx.Sys } {
+    let dialog = app.dialog.MessageDialog.error("The config file has an error")
+        .detail("$problem\n\nTermy keeps using the settings it had.")
+        .button(app.dialog.MessageButton.new("Open config"))
+        .button(app.dialog.MessageButton.default_action("OK"))
+    s.ask(move dialog, .None, .OpenConfig)
+}
+
 /// A dialog was answered.
 pub fn Term.answered(mut s: Term, move then: app.dialog.Then, choice: Option<u64>, mut tx: app.tx.Tx) needs { app.tx.Sys } {
     match then {
@@ -166,6 +210,11 @@ pub fn Term.answered(mut s: Term, move then: app.dialog.Then, choice: Option<u64
         .RunLink => s.link_answered(choice, mut tx),
         .CliInstalled => app.platform.cli.answered(choice, mut tx),
         .Quit => if choice == .Some(1) { tx.quit_app() }
+        .Confirm => {
+            let shown = std.mem.take(mut s.extras.confirm_shown)
+            if shown == s.confirm { s.answer(choice == .Some(1), mut tx) }
+        }
+        .OpenConfig => if choice == .Some(0) { s.open_config(mut tx) }
     }
 }
 

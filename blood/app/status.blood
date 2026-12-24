@@ -56,6 +56,18 @@ priv fn taskbar_progress(p: engine.terminal.Progress) -> TaskbarProgress {
     }
 }
 
+/// `shown` as the host window takes it.
+pub fn host_taskbar(shown: Taskbar) -> ui.Taskbar {
+    let progress: ui.TaskbarProgress = match shown.progress {
+        .None => .None,
+        .Normal(percent) => .Normal(percent),
+        .Busy => .Busy,
+        .Paused => .Paused,
+        .Error => .Error,
+    }
+    ui.Taskbar { progress, count: shown.badge, description: shown.description.clone() }
+}
+
 /// How pressing a progress is: a failure first, then by percent.
 priv fn pressing(p: TaskbarProgress) -> u32 {
     match p {
@@ -83,6 +95,21 @@ pub fn taskbar(tabs: [app.tabs.Tab], progress: bool) -> Taskbar {
     }
     let description = if blocked == 1 { "1 program needs you" } else { "$blocked programs need you" }
     Taskbar { progress: most, badge: blocked, description }
+}
+
+/// The most urgent record's state, how many are blocked, and that record's colours.
+pub fn summary(t: engine.terminal.Terminal) -> (Option<engine.terminal.StatusState>, u32, Option<engine.terminal.Rgb>, Option<engine.terminal.Rgb>) {
+    let state: Option<engine.terminal.StatusState> = .None
+    let (indicator, title): (Option<engine.terminal.Rgb>, Option<engine.terminal.Rgb>) = (.None, .None)
+    let blocked: u32 = 0
+    for r in t.program_status().records() {
+        if r.state() == .Blocked { blocked += 1 }
+        if state is .Some(best) && urgency(r.state()) < urgency(best) { continue }
+        state = .Some(r.state())
+        indicator = r.indicator()
+        title = r.title_color()
+    }
+    (state, blocked, indicator, title)
 }
 
 namespace app.app
@@ -114,6 +141,28 @@ pub fn Term.progress_done(mut s: Term, now: f64, mut tx: app.tx.Tx) -> bool {
     }
     if lapsed { s.update_taskbar() }
     lapsed
+}
+
+/// Pane `id`'s program status changed: its tab's mark and the badge, and in the background
+/// an attention request for a program that newly needs the person or failed.
+pub fn Term.status_changed(mut s: Term, id: u32, now: f64) needs { app.tx.Sys } {
+    let .Some((t, p)) = s.find_pane(id) else { return }
+    let read = s.tabs[t].panes[p].backend.with_terminal({ mut t => app.status.summary(t) })
+    let .Some((state, blocked, indicator, title_color)) = read else { return }
+    let was = s.tabs[t].panes[p].work.status
+    s.tabs[t].panes[p].work.status = state
+    s.tabs[t].panes[p].work.indicator = indicator
+    s.tabs[t].panes[p].work.title_color = title_color
+    s.tabs[t].panes[p].work.blocked = blocked
+    let urgent = state is .Some(.Blocked | .Error)
+    let quiet = if s.tabs[t].panes[p].work.notified is .Some(at) { now - at < app.status.NOTIFY_EVERY } else { false }
+    let speak = !s.focused && urgent && was != state && !quiet
+    if speak {
+        s.tabs[t].panes[p].work.notified = .Some(now)
+        s.flash(true)
+    }
+    s.update_taskbar()
+    if speak { s.post_status(id) }
 }
 
 /// The window's taskbar button (the Dock icon on macOS).

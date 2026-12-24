@@ -20,6 +20,18 @@ pub enum Group {
     ToggleBar,
 }
 
+/// Carries out `ask` on the host window. Returns whether the group did it.
+pub fn ask(sh: ui.Window, ask: Group) -> bool needs { ui.WindowHost } {
+    match ask {
+        .Select => sh.select_tab(),
+        .Previous => sh.select_previous_tab(),
+        .Next => sh.select_next_tab(),
+        .At(index) => sh.select_tab_at(index),
+        .Move(by) => sh.move_tab(by),
+        .ToggleBar => sh.toggle_tab_bar(),
+    }
+}
+
 namespace app.app
 
 /// Asks the window's tab group for `ask`. False when the window shows the host's tabs itself.
@@ -41,6 +53,19 @@ pub fn Term.open_native_tab(mut s: Term, move launch: server.desktop.Launch, mut
     launch.pin = .Some(.After(s.tab().id))
     tx.open.push(move launch)
     .None
+}
+
+/// Puts the group's tab bar in this window's titlebar row, its selected tab tinted like the
+/// tab bar Termy draws elsewhere; `Note.TabShown` keeps `native_bar` saying whether it shows.
+pub fn Term.native_titlebar(mut s: Term) {
+    if !app.native_tabs.NATIVE { return }
+    let contrast: f32 = if s.config.window.chrome_contrast { 1.6 } else { 1.0 }
+    let tint = app.view.alpha(app.colors.color(s.theme().foreground), 0.10 * contrast)
+    if move s.window.take() is .Some(window) {
+        let window = move window
+        window.titlebar = .Some(tint)
+        s.window = .Some(move window)
+    }
 }
 
 /// Shows the tab `by` places on in the window's group, wrapping around. False when the

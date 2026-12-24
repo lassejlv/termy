@@ -95,4 +95,8 @@ pub struct Window {
     pub group: Option<app.native_tabs.Group> = .None
     /// The taskbar button's progress and badge.
     pub taskbar: Option<app.status.Taskbar> = .None
+    /// The blur, transparency and appearance the config asks for.
+    pub backdrop: Option<app.backdrop.Request> = .None
+    /// The tint of the selected tab in a titlebar tab bar (macOS).
+    pub titlebar: Option<ui.Color> = .None
 }

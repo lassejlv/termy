@@ -36,14 +36,17 @@ pub fn view(s: app.app.Term, mut v: ui.View<app.app.Msg>) {
     let ground = v.style(ui.Style { bg: .Some(alpha(bg, see)), vibrancy: blur is .Tinted })
     v.stack(ROOT, ui.Box { w: .Fill, h: .Fill, style: ground }) { mut v =>
         v.col("rows", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            v.spacer("band", .Fill, .Fixed { pt: band.bottom() })
+            if band.height > 0.0 { app.tabbar.tab_row(s, band, mut v) } else { v.spacer("band", .Fill, .Fixed { pt: band.bottom() }) }
             v.stack("panes", ui.Box { w: .Fill, h: .Fill }) { mut v => panes(s, see, mut v) }
         }
+        let pane = s.tab().focused()
+        if pane.search is .Some(search) { app.searchbar.find_panel(s, pane, band.bottom(), search, blur, mut v) }
         if s.notice is .Some(notice) { notice_box(s, notice, mut v) }
         if s.bell is .Some(_) {
             let tint = v.style(ui.Style { bg: .Some(alpha(app.colors.color(s.theme().foreground), 0.08)), overlay: true, blocks_input: false })
             v.stack("bell", ui.Box { w: .Fill, h: .Fill, style: tint }) { mut v => {} }
         }
+        app.overlay.view(s, band.bottom(), blur, mut v)
     }
     v.on_input() { move e => root_input(move e) }
 }

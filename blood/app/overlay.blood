@@ -16,3 +16,185 @@ pub fn raised(s: app.app.Term, blur: app.backdrop.Blur, radius: f32, lift: f32) 
 
 /// How far the picker, menus and notices are lifted; the find panel a little less.
 pub const LIFT: f32 = 0.07
+
+/// A press on the update notice.
+@derive(Copy, Eq, Show)
+pub enum Press { Dismiss, Notes, Download, Restart }
+
+/// Everything this file draws, last over the window. The drop target is the host's: files
+/// dropped on the window arrive as `Note.Drop`.
+pub fn view(s: app.app.Term, top: f32, blur: app.backdrop.Blur, mut v: ui.View<app.app.Msg>) {
+    let tab = s.tab()
+    for p in tab.panes { if tab.shows(p.id) { link_preview(s, p, top, blur, mut v) } }
+    if s.extras.meter is .Some(meter) { app.debug.view(s, meter, top, mut v) }
+    if s.extras.update is .Some(notice) { update_notice(s, notice, blur, mut v) }
+    if s.extras.picker is .Some(picker) { app.themes.view(s, picker, top, blur, mut v) }
+}
+
+namespace app.pane
+
+/// What the link preview shows while the open modifier is held over a link: the OSC 8
+/// link's target, else the detected URL or the path found on disk (with its line and
+/// column); and the hovered cell.
+pub fn Pane.link_preview(p: Pane) -> Option<(str, (u16, u16))> {
+    if !p.links.held { return .None }
+    let .Some(cell) = p.pointer.hovered else { return .None }
+    if p.hover is .Some(osc8) { return .Some((osc8.uri.clone(), cell)) }
+    let .Some(link) = p.links.link else { return .None }
+    let text = match link.target {
+        .Url(url) => url.clone(),
+        .Path { path, line, column, .. } => match (line, column) {
+            (.Some(l), .Some(c)) => "$path:$l:$c",
+            (.Some(l), .None) => "$path:$l",
+            _ => path.clone(),
+        },
+    }
+    .Some((text, cell))
+}
+
+namespace app.overlay
+
+/// Height of the link preview, in points.
+const TIP: f32 = 22.0
+
+/// Where the preview `width` wide goes in a pane `w` x `h`, for the cell whose top left is
+/// `(x, y)`: under the cell, over it on the bottom rows, inside the pane.
+priv fn tip_place(x: f32, y: f32, cell_h: f32, width: f32, w: f32, h: f32) -> (f32, f32) {
+    let below = y + cell_h + 4.0
+    let top = if below + TIP <= h { below } else { std.num.max(y - 4.0 - TIP, 0.0) }
+    (std.num.max(std.num.min(x, w - 8.0 - width), 8.0), top)
+}
+
+/// The link preview: a small tooltip by the hovered cell, the text cut at the pane's edge.
+priv fn link_preview(s: app.app.Term, p: app.pane.Pane, top: f32, blur: app.backdrop.Blur, mut v: ui.View<app.app.Msg>) {
+    let .Some((target, (col, row))) = p.link_preview() else { return }
+    let m = s.metrics
+    let (w, h) = (p.rect[2], p.rect[3])
+    if w <= 16.0 || h <= TIP { return }
+    let style = app.el.sized(m.ui, 12.0, TIP, 400.0)
+    let width = std.num.min(app.el.advance(mut v, target, style) + 17.0, w - 16.0)
+    let (x, y) = tip_place(m.pad.0 + col.to_f32() * m.cell_w, m.pad.1 + row.to_f32() * m.cell_h, m.cell_h, width, w, h)
+    app.view.at(mut v, "link-preview-${p.id}", p.rect[0] + x, top + p.rect[1] + y) { mut v =>
+        let look = v.style(ui.Style { blocks_input: false, ..raised(s, blur, 6.0, LIFT) })
+        v.row("link-preview", ui.Box { w: ui.Sizing.fixed(width), h: ui.Sizing.fixed(TIP), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: look }) { mut v =>
+            v.describe(0u8, "Link")
+            app.el.text_in(mut v, "text", target, style, app.colors.color(s.theme().foreground), .Fill)
+        }
+    }
+}
+
+/// Width of the update notice and the padding in it, in points.
+const NOTICE_W: f32 = 300.0
+const NOTICE_PAD: f32 = 12.0
+/// Lines the notice's detail takes at most.
+const DETAIL_LINES: u64 = 3
+
+/// What the notice says: its title, and the line under it.
+priv fn words(found: app.updates.Found) -> (str, str) {
+    let have = "You have ${app.platform.VERSION}."
+    match found {
+        .Newer(r) => ("Termy ${r.version.to_string()} is available", have),
+        .Downloading(r) => ("Downloading Termy ${r.version.to_string()}…", have),
+        .Ready(r) => ("Termy ${r.version.to_string()} is ready", "Restart to update. Your sessions keep running."),
+        .Latest => ("Termy ${app.platform.VERSION} is up to date", ""),
+        .Failed(err) => ("Couldn't check for updates", err.clone()),
+    }
+}
+
+/// `text` broken between words into lines at most `width` wide, the rest of it on the last of
+/// `most` lines.
+priv fn lines(text: str, width: f32, most: u64, measure: |str| -> f32) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    for word in text.split_whitespace() {
+        let longer = if line.is_empty() { word.clone() } else { "$line $word" }
+        if line.is_empty() || out.len() + 1 >= most || measure(longer) <= width { line = move longer; continue }
+        out.push(move line)
+        line = word.clone()
+    }
+    if !line.is_empty() { out.push(move line) }
+    out
+}
+
+/// The update notice in the bottom right corner: a newer release with its release notes and
+/// download, or the answer to `check_for_updates`.
+priv fn update_notice(s: app.app.Term, notice: app.updates.Notice, blur: app.backdrop.Blur, mut v: ui.View<app.app.Msg>) {
+    let fg = app.colors.color(s.theme().foreground)
+    let quiet = app.view.quiet(s)
+    let muted = app.view.alpha(fg, quiet)
+    let title_style = app.el.sized(s.metrics.ui, 13.0, 18.0, 500.0)
+    let meta = app.el.sized(s.metrics.ui, 12.0, 16.0, 400.0)
+    let (title, detail) = words(notice.found)
+    let detail = lines(detail, NOTICE_W - 2.0 * NOTICE_PAD - 8.0 - 22.0, DETAIL_LINES, { t => app.el.advance(mut v, t, meta) })
+    let m = s.metrics
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets {
+        left: 0.0, top: 0.0, right: std.num.max(m.pad.0, 12.0), bottom: std.num.max(m.pad.1, 12.0)
+    } })
+    v.col("update-layer", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, style: layer }) { mut v =>
+        let look = v.style(raised(s, blur, 14.0, LIFT))
+        v.col("update", ui.Box { w: ui.Sizing.fixed(NOTICE_W), h: .Hug, gap: 10.0, pad: ui.Insets.all(NOTICE_PAD), style: look }) { mut v =>
+            v.describe(0u8, "Update")
+            v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    app.el.text_in(mut v, "title", title, title_style, fg, .Fill)
+                    if !detail.is_empty() {
+                        v.col("detail", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                            for i in 0..detail.len() { app.el.text_in(mut v, "line-$i", detail[i], meta, muted, .Fill) }
+                        }
+                    }
+                }
+                let hover = v.style(ui.Style { bg: .Some(app.view.alpha(fg, 0.0)), hover_bg: .Some(app.view.alpha(fg, 0.06)), radius: 7.0 })
+                v.row("update-close", ui.Box { w: ui.Sizing.fixed(22.0), h: ui.Sizing.fixed(22.0), align: .Center, justify: .Center, style: hover }) { mut v =>
+                    v.describe(0u8, "Close")
+                    v.on_click(app.app.Msg.Overlay { press: .Dismiss })
+                    app.icons.view(mut v, s.icons, .X, 13.0, quiet)
+                }
+            }
+            if notice.found is .Newer(_) | .Ready(_) {
+                v.row("buttons", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                    button(mut v, s, "update-notes", "Release notes", false, .Notes)
+                    if notice.found is .Newer(_) { button(mut v, s, "update-download", "Download", true, .Download) }
+                    else { button(mut v, s, "update-restart", "Restart", true, .Restart) }
+                }
+            }
+        }
+    }
+}
+
+/// A text button one control high: the primary action in the text colour, or a quiet one.
+priv fn button(mut v: ui.View<app.app.Msg>, s: app.app.Term, key: str, label: str, primary: bool, press: Press) {
+    let fg = app.colors.color(s.theme().foreground)
+    let (fill, hover, ink) = if primary { (fg, app.view.alpha(fg, 0.88), app.colors.color(s.theme().background)) }
+        else { (app.view.alpha(fg, 0.08), app.view.alpha(fg, 0.13), fg) }
+    let look = v.style(ui.Style { bg: .Some(fill), hover_bg: .Some(hover), radius: 8.0 })
+    v.row(key, ui.Box { w: .Hug, h: ui.Sizing.fixed(app.view.CONTROL), align: .Center, justify: .Center, pad: ui.Insets.xy(12.0, 0.0), style: look }) { mut v =>
+        v.describe(0u8, label)
+        v.on_click(app.app.Msg.Overlay { press })
+        app.el.text(mut v, "label", label, app.el.sized(s.metrics.ui, 12.0, app.view.CONTROL, 500.0), ink)
+    }
+}
+
+pub fn on(mut s: app.app.Term, press: Press, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    match press {
+        .Dismiss => s.dismiss_update(),
+        .Restart => s.restart_to_update(mut tx),
+        .Notes | .Download => {
+            let .Some(notice) = s.extras.update else { return }
+            let (.Newer(r) | .Ready(r)) = notice.found else { return }
+            tx.open_url(if press == .Download { r.download ?? r.page } else { r.page })
+        }
+    }
+}
+
+test "a preview goes under the cell, over it at the bottom, and stays inside the pane" {
+    assert tip_place(100.0, 50.0, 18.0, 120.0, 740.0, 472.0) == (100.0, 72.0)
+    assert tip_place(100.0, 440.0, 18.0, 120.0, 740.0, 472.0) == (100.0, 414.0)
+    assert tip_place(700.0, 50.0, 18.0, 120.0, 740.0, 472.0) == (612.0, 72.0)
+    assert tip_place(2.0, 0.0, 18.0, 120.0, 740.0, 30.0) == (8.0, 0.0)
+}
+
+test "a long detail breaks between words and stops at the last line" {
+    assert lines("", 10.0, 3, { t => t.len().to_f32() }) == []
+    assert lines("one two three", 7.0, 3, { t => t.len().to_f32() }) == ["one two", "three"]
+    assert lines("one two three four", 5.0, 2, { t => t.len().to_f32() }) == ["one", "two three four"]
+}

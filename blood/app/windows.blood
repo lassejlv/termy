@@ -123,6 +123,9 @@ priv fn App.begin(mut a: App, i: u64, mut r: ui.app.Runner<u32, Msg>) needs { ap
     let host = r.window_handle(id)
     if a.windows[i].term.handle is .Some(h) { h.attach(host) }
     a.windows[i].term.fonts.attach(host)
+    a.windows[i].term.backdrop.reduced_transparency = ui.reduced_transparency()
+    a.windows[i].term.apply_backdrop()
+    a.windows[i].term.native_titlebar()
     r.invalidate(id)
 }
 
@@ -145,6 +148,8 @@ priv fn App.settle(mut a: App, i: u64, mut r: ui.app.Runner<u32, Msg>) -> bool n
         let _ = r.with_window(id) { mut sh => text = sh.clipboard_read() }
         a.tell(i, .Clipboard { read, text: move text }, mut r)
     }
+    if tx.raise { let _ = r.with_window(id) { mut sh => let _ = sh.raise() } }
+    a.ask_window(i, mut r)
     a.show_pointer(i, mut r)
     let app.tx.Tx { quit, close, open, .. } = move tx
     for launch in move open {
@@ -157,6 +162,28 @@ priv fn App.settle(mut a: App, i: u64, mut r: ui.app.Runner<u32, Msg>) -> bool n
     let Open { term, .. } = a.windows.remove(i) catch { std.NotFound {} => return true }
     term.close()
     false
+}
+
+/// Carries out what a window's handlers asked of the native window, and draws its icons again
+/// when the theme's text colour or the scale changed.
+priv fn App.ask_window(mut a: App, i: u64, mut r: ui.app.Runner<u32, Msg>) needs { app.tx.Sys } {
+    let id = a.windows[i].id
+    let asked = move a.windows[i].term.window.take() ?? app.handle.Window {}
+    a.windows[i].term.window = .Some(app.handle.Window {})
+    let ink = a.windows[i].term.theme().foreground
+    let granted: Option<bool> = .None
+    let drawn = false
+    let _ = r.with_window(id) { mut sh =>
+        if asked.flash is .Some(on) { let _ = sh.request_attention(on) }
+        if asked.band is .Some(clicks) { let _ = if clicks > 1 { sh.titlebar_double_click() } else { sh.start_drag() } }
+        if asked.group is .Some(ask) { let _ = app.native_tabs.ask(sh, ask) }
+        if asked.taskbar is .Some(shown) { let _ = sh.set_taskbar(app.status.host_taskbar(shown)) }
+        if asked.titlebar is .Some(tint) { let _ = sh.tabs_in_titlebar(.Some(tint)) }
+        if asked.backdrop is .Some(want) { granted = .Some(app.backdrop.ask(mut sh, want)) }
+        drawn = a.windows[i].term.icons.sync(ink.r.to_u32() << 16 | ink.g.to_u32() << 8 | ink.b.to_u32(), a.windows[i].tx.scale, mut sh)
+    }
+    if granted is .Some(blurs) { a.windows[i].term.backdrop.granted = if blurs { .Blur } else { .None } }
+    if drawn || granted is .Some(_) { r.invalidate(id) }
 }
 
 /// Delivers what the host answered between turns.

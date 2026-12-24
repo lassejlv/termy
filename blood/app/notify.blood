@@ -1,0 +1,37 @@
+/// Programs asking for the person's attention: OSC 9 and OSC 777 notifications, kitty's OSC 99
+/// desktop notifications and the bell. Nothing shows in the window for them: the tab they came
+/// from is marked until it is viewed (never the tab being looked at in a focused window), and a
+/// window in the background asks the system for attention. System notifications for a background
+/// window are `app.platform.system_notify`'s.
+namespace app.app
+
+/// A program in pane `pane` wants the person: marks its tab unless it is the tab being
+/// viewed in a focused window, and asks for attention while the window is in the background.
+pub fn Term.program_notified(mut s: Term, pane: u32) {
+    let .Some((tab, _)) = s.find_pane(pane) else { return }
+    if tab != s.active || !s.focused { s.tabs[tab].attention = true }
+    if !s.focused { s.flash(true) }
+}
+
+/// Pane `pane` asked for OSC 99 notification `n`: shown (by its tab) when its occasion
+/// allows, always or only while the window is in the background.
+pub fn Term.desktop_notification(mut s: Term, pane: u32, n: engine.terminal.DesktopNotification) needs { app.tx.Sys } {
+    if n.occasion != .Always && s.focused { return }
+    s.post_desktop_notification(pane, n)
+    s.program_notified(pane)
+}
+
+/// Pane `pane`'s program closes its notification: its tab's mark goes.
+pub fn Term.close_notification(mut s: Term, pane: u32) {
+    if s.find_pane(pane) is .Some((tab, _)) { s.tabs[tab].attention = false }
+}
+
+/// Pane `pane`'s program asks which of its notifications still show: none shows in the
+/// window.
+pub fn Term.notifications_alive(mut s: Term, pane: u32, query: str) needs { app.tx.Sys } {
+    let .Some((t, p)) = s.find_pane(pane) else { return }
+    let _ = s.tabs[t].panes[p].backend.with_reply { mut t =>
+        t.answer_notifications_alive(query, [])
+        true
+    }
+}

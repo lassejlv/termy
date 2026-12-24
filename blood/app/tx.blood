@@ -21,6 +21,7 @@ pub bundle Sys = {
     engine.pty.Sys,
     engine.thread.Sys,
     app.dialog.Symbols,
+    app.editor.Symbols,
     app.handle.Wake,
     app.links.Symbols,
     app.platform.default_terminal.Sys,

@@ -60,6 +60,77 @@ pub fn tab_editor(visual: Option<str>, editor: Option<str>, path: str) -> Vec<st
     ["/bin/sh", "-c", move script, move editor, path.clone()]
 }
 
+/// What the thread that runs the system's opener owns.
+struct Opening { command: Vec<str>, path: str, handle: Option<app.handle.Handle> }
+
+pub shareable extern service Symbols {
+    @c_symbol("termy_app_open_config") fn open_config() -> std.ffi.CFn<fn(u64) -> ()>;
+}
+
+/// `termy-open-config`: runs the opener; when it fails the window opens the file itself.
+@c_fn("termy_app_open_config")
+pub fn open_config(state: u64) {
+    let Opening { command, path, handle } = std.hot.box_into_inner<Opening>(state)
+    provide { app.tx.Sys } {
+        engine.thread.set_name(c"termy-open-config")
+        let args = [a.clone() for a in command[1..]]
+        let ran = std.sys.Process.run_status(std.sys.Command { program: command[0].clone(), args: move args, cwd: "", stdout: .Inherit, stderr: .Inherit, timeout_ns: 0 }) catch {
+            _ => std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
+        }
+        let opened = ran.status is .Code { code } && code == 0
+        if move handle is .Some(h) {
+            if !opened { h.send(.Unopened { path: move path }) }
+            h.close()
+        }
+    }
+}
+
+namespace app.app
+
+/// Opens the config file in a text editor, creating it first.
+pub fn Term.open_config(mut s: Term, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let .Some(path) = engine.config.Config.default_path() else {
+        s.app_notice("termy: no config path: HOME is not set", true, tx)
+        return
+    }
+    let made = app.editor.ensure(path) catch {
+        e => {
+            s.app_notice("termy: $path: ${engine.config.io_text(e)}", true, tx)
+            return
+        }
+    }
+    if made && s.watch is .None {
+        let watch: Option<app.reload.Watching> = if s.handle is .Some(h) { app.reload.watch(h) } else { .None }
+        s.watch = move watch
+    }
+    match move app.editor.opener(std.os.target(), std.sys.Env.var("VISUAL"), std.sys.Env.var("EDITOR"), path) {
+        .Tab(command) => s.edit_in_tab(move command, mut tx),
+        .System(command) => {
+            let handle: Option<app.handle.Handle> = if s.handle is .Some(h) { .Some(h.share()) } else { .None }
+            match move engine.thread.spawn(app.editor.Symbols.open_config(), app.editor.Opening { command: move command, path, handle: move handle }) {
+                .Ok(thread) => thread.detach(),
+                .Err(opening) => {
+                    if move opening.handle is .Some(h) { h.close() }
+                    s.app_notice("termy: could not open the config: the thread did not start", true, tx)
+                }
+            }
+        }
+    }
+}
+
+/// The system's opener failed: edits `path` in a new tab with `vi`.
+pub fn Term.edit_in_vi(mut s: Term, path: str, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    s.edit_in_tab(app.editor.tab_editor(.None, .None, path), mut tx)
+}
+
+/// Runs `command`, an editor, in a new tab.
+priv fn Term.edit_in_tab(mut s: Term, move command: Vec<str>, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    s.open_tab(move command, mut tx)
+    s.update_title(mut tx)
+}
+
+namespace app.editor
+
 test "openers follow the platform" {
     let file = "/home/me/.config/termy/config.toml"
     assert opener(.MacOs, .None, .None, file) == .System(["open", "-t", file.clone()])

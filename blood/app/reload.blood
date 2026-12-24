@@ -75,6 +75,7 @@ pub fn Term.apply_theme(mut s: Term) needs { app.tx.Sys } {
             s.tabs[t].panes[p].screen = app.screen.Screen {}
         }
     }
+    s.native_titlebar()
 }
 
 /// Whether the theme in use is dark or light.

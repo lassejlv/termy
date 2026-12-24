@@ -38,6 +38,10 @@ pub enum Msg {
     /// The pointer on the tab row or the find panel.
     Tabbar { press: app.tabbar.Press }
     Searchbar { press: app.searchbar.Press }
+    /// A press on the update notice.
+    Overlay { press: app.overlay.Press }
+    /// The system could not open the config file at `path`.
+    Unopened { path: str }
     /// A press in a text field.
     Field { press: app.field.Press }
     /// The pointer on a pane's scrollbar.
@@ -360,6 +364,8 @@ pub fn on(mut s: Term, move msg: Msg, mut tx: app.tx.Tx) needs { app.tx.Sys } {
             tx.close_window()
         }
         .Tabbar { press } => app.tabbar.on(mut s, press, mut tx),
+        .Overlay { press } => app.overlay.on(mut s, press, mut tx),
+        .Unopened { path } => s.edit_in_vi(path, mut tx),
         .Searchbar { press } => app.searchbar.on(mut s, press),
         .Input { .. } | .Pane { .. } | .Divider { .. } | .Paste { .. } | .Clipboard { .. } | .Note { .. } | .Reload | .Probed { .. } | .Wake | .Due => {}
     }
