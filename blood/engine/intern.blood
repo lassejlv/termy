@@ -21,12 +21,13 @@ pub fn FxHasher.finish(h: FxHasher) -> u64 { h.state.rotate_left(26) }
 /// How a key hashes, `S: BuildHasher` in Rust. Text that comes from program output takes the
 /// table's random SipHash key: with a fixed or multiplicative hash, crafted output can make
 /// every key collide. A key of short numbers (the style table's) can use [`FxHasher`] instead.
+/// (Not named `hash`: a dot call finds the methods of every trait in the workspace.)
 pub trait Key {
-    fn hash(x: Self, sip: std.crypto.SipKey) -> u64
+    fn key_hash(x: Self, sip: std.crypto.SipKey) -> u64
 }
 
-impl Key for str { @inline fn hash(x: Self, sip: std.crypto.SipKey) -> u64 { std.SipHash.sip_hash(x, sip) } }
-impl Key for u32 { @inline fn hash(x: Self, sip: std.crypto.SipKey) -> u64 { std.SipHash.sip_hash(x, sip) } }
+impl Key for str { @inline fn key_hash(x: Self, sip: std.crypto.SipKey) -> u64 { std.SipHash.sip_hash(x, sip) } }
+impl Key for u32 { @inline fn key_hash(x: Self, sip: std.crypto.SipKey) -> u64 { std.SipHash.sip_hash(x, sip) } }
 
 /// A key that is the same in every run, for tests.
 pub fn fixed_key() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes(b"termy test key 0") }
@@ -128,7 +129,7 @@ pub fn Interner.try_get<K>(t: Interner<K>, id: u32) -> Option<view K> { t.items.
 pub fn Interner.lookup<K: Eq + Key>(t: Interner<K>, key: K) -> Option<u32> {
     if t.slots.is_empty() { return .None }
     let mask = t.slots.len() - 1
-    let at = Key.hash(key, t.sip) & mask
+    let at = Key.key_hash(key, t.sip) & mask
     loop {
         let slot = t.slots[at]
         if slot == 0 { return .None }
@@ -182,7 +183,7 @@ priv fn Interner.insert_within<K: Eq + Key>(mut t: Interner<K>, move key: K, lim
 /// Points the first free slot of the id's key at it.
 priv fn Interner.link<K: Eq + Key>(mut t: Interner<K>, id: u32) {
     let mask = t.slots.len() - 1
-    let at = Key.hash(t.items[id.to_u64()], t.sip) & mask
+    let at = Key.key_hash(t.items[id.to_u64()], t.sip) & mask
     while t.slots[at] != 0 { at = at + 1 & mask }
     t.slots[at] = id + 1
 }
