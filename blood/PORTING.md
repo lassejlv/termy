@@ -510,7 +510,11 @@ test "platform" { provide { Sys } { assert probe()? >= 0 && Sys.getppid() > 0 &&
 | `missing or invalid package provenance receipt` | someone added a package: `cd blood && blood pkg fetch` |
 | `pattern bindings cannot be marked mut` (`if let Some(x) = &mut t.x`) | a pattern binds a copy: `let .Some(x) = std.mem.take(mut t.x) else { return }`, change `x`, `t.x = .Some(move x)` |
 | `no method .bytes on str` | a `str` is accepted where `[u8]` is asked for; loop with `s.byte(i)`, compare as text |
-| `` `x?` returns the empty or error variant early `` in a test | `?` fails a test on a failure, not on `.None`: a small helper that asserts `is .Some(_)` |
+| `` `x?` returns the empty or error variant early `` in a test | `?` fails a test on a failure, not on `.None`: `x.get()?`, or `let .Some(v) = x else { fail std.NotFound {} }` when `v` holds a view |
+| `match bytes { b"ab" => .. }` does not parse | no byte patterns: `match utf8(bytes) ?? "" { "ab" => .. }` (`engine.terminal.utf8`) or `if bytes == b"ab"` |
+| `let b = parts.next()` is refused while the last piece is in use | a cursor's result borrows the cursor. Return both pieces from one call, as `engine.terminal.Fields.next_pair` does, or return offsets |
+| `(r.name, r.n) == ("x", 1)` is refused in an `assert` | a tuple takes its fields by value and `str` does not copy: `r.name == "x" && r.n == 1` |
+| `s.trim()` leaves a U+00A0 or U+2028 | it trims ASCII only. Rust's `trim` is `trim_whitespace` in `engine/terminal/host.blood`; `std.text.is_whitespace` matches Rust's `char::is_whitespace` |
 | `1 << i` is refused with `i: u64` | the count may only be narrower: `1u8 << i.to_u8()` |
 | `requires_violation in std.hot.hot_check` at run time | wrong thread (`box_new`), or the box is already open |
 | ``pattern bindings cannot be marked `mut` `` | a payload cannot be changed in its place: take it out with `std.mem.replace`, change it, put it back (`engine/config/toml.blood`, `descend`) |
