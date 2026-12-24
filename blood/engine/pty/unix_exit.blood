@@ -156,7 +156,7 @@ priv fn observe_exit(pid: i32) needs { Sys } {
     // Larger than siginfo_t on macOS and Linux.
     let info: [u64; 32] = [0; 32]
     loop {
-        let _ = Sys.waitid(1, pid.to_u32(), mut info, flags) catch { std.os.Errno { code } if code == std.os.EINTR => continue, _ => return }
+        let _ = Sys.waitid(1, pid.to_u32(), mut info, flags) catch { std.os.Errno { code } if code == std.os.EINTR => continue, std.os.Errno { .. } => return }
         return
     }
 }
@@ -165,7 +165,7 @@ priv fn observe_exit(pid: i32) needs { Sys } {
 priv fn reap_owned(pid: i32) needs { Sys } {
     let raw: i32 = 0
     loop {
-        let _ = Sys.waitpid(pid, mut raw, 0) catch { std.os.Errno { code } if code == std.os.EINTR => continue, _ => return }
+        let _ = Sys.waitpid(pid, mut raw, 0) catch { std.os.Errno { code } if code == std.os.EINTR => continue, std.os.Errno { .. } => return }
         return
     }
 }

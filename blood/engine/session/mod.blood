@@ -443,6 +443,11 @@ priv fn Shared.commit_upload(s: Shared, move decoded: engine.image.Decoded) {
     s.screen.with { mut screen =>
         screen.terminal.commit_upload(std.hot.box_into_inner<engine.image.Decoded>(handle))
         screen.resync = true
+        // What a caller of `with_terminal` fed behind the image comes before what the child writes.
+        if !screen.terminal.wants_image_files() && !screen.terminal.unread.is_empty() {
+            let rest = std.mem.take(mut screen.terminal.unread)
+            screen.terminal.feed(rest)
+        }
     }
 }
 

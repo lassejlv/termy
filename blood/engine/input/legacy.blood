@@ -109,7 +109,8 @@ priv fn encode_char(ev: KeyEvent, typed: u32, mods: Mods, mut out: Vec<u8>) {
         alt_prefixed(alt, if ctrl { b"\0" } else { b" " }, mut out)
         return
     }
-    if has_no_legacy_form(c, mods) {
+    let legacy_ctrl = ctrl && !mods.contains(Mods.SHIFT) && is_legacy_text_key(c)
+    if mods.contains(Mods.SUPER) || (ctrl && !legacy_ctrl) {
         csi_u(c, mods, mut out)
         return
     }

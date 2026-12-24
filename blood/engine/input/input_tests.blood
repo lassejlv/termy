@@ -53,6 +53,7 @@ test "legacy ctrl mapping" {
     for c in cases { expect(ch(c.0, C, ""), InputModes {}, std.text.from_scalar(c.1.to_u32())) }
     expect(ch('a', C.or(Mods.CAPS_LOCK), "A"), InputModes {}, "\x01")
     expect(ch('a', Mods.SUPER, "a"), InputModes {}, "\x1b[97;9u")
+    expect(ch(' ', Mods.SUPER, " "), InputModes {}, "\x1b[32;9u")
 }
 
 priv fn us(c: u32, mods: Mods, base: u32) -> KeyEvent { KeyEvent { base_layout_key: .Some(base), ..ch(c, mods, "") } }

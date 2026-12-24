@@ -481,3 +481,50 @@ test "an observer sees every change in order" {
         assert resized is .Ok(_) && !alive && text.starts_with("<resize 50 6>") && text.contains("hi") && text.ends_with("<checkpoint>")
     }
 }
+
+/// A 1x1 RGB image file and the kitty command that shows it.
+priv fn image_command(dir: std.r#test.TempDir) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${std.sys.Fs.resolve(dir.path())?}/pixel.rgb"
+    std.sys.Fs.write(path, [1, 2, 3])?
+    let payload: Vec<u8> = []
+    engine.base64.encode(path, mut payload)
+    "_Ga=T,f=24,s=1,v=1,t=f,q=2;${std.text.from_utf8_lossy(payload)}"
+}
+
+/// No Rust counterpart: there `feed` reads the file itself, here the IO thread does.
+test "an image file is read between the output around it" {
+    provide { Live } {
+        let dir = std.r#test.TempDir.with_prefix("termy-session-image")?
+        defer dir.close_quiet()
+        let command = image_command(dir)?
+        for held in [false, true] {
+            let seen = Seen.new()
+            defer seen.close()
+            let wakes = Wakes.new()
+            defer wakes.close()
+            let (begin, end) = if held { ("\\033[?2026h", "\\033[?2026l") } else { ("", "") }
+            let opts = sh_options("printf '${begin}before\\033$command\\033\\\\after$end'", 40, 5)
+            let session = Session.spawn_observed(move opts, wakes.callback(), Observer { f: TestSys.observe_fn(), data: seen.handle })?
+            while session.is_alive() && wakes.next(TIMEOUT) { session.with_terminal { mut _t => () } }
+            let (text, images) = session.with_terminal { mut t => (t.text(), t.image_count()) }
+            session.close()
+            let log = seen.text()
+            assert text.contains("before") && text.contains("after") && images == 1
+            // The observer never gets the command itself, only a checkpoint.
+            assert !log.contains("Ga=T") && log.contains("<checkpoint>") && log.ends_with("<checkpoint>")
+        }
+    }
+}
+
+test "an image file fed inside with terminal is read by the io thread" {
+    provide { Live } {
+        let dir = std.r#test.TempDir.with_prefix("termy-session-image")?
+        defer dir.close_quiet()
+        let command = "\x1b${image_command(dir)?}\x1b\\tail"
+        let r = sh("sleep 30", 40, 5)?
+        defer r.close()
+        r.session.with_terminal { mut t => t.feed(command) }
+        assert r.wait_for("tail").contains("tail")
+        assert r.session.with_terminal { mut t => t.image_count() } == 1
+    }
+}

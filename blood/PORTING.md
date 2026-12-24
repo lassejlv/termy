@@ -352,7 +352,7 @@ test "closures" {
 - A closure cannot be called inside another closure: move the inner call into a named function.
 - In an `if`, `while` or `for` header a closure goes in parentheses.
 - **`Box<dyn Fn()>` kept in a struct** (`Session`'s wake and output tap, the config watch, `desktop.rs`'s wake) is `engine.callback.Callback`: a C function pointer and a `u64`. The body is a `@c_fn`; what the Rust closure captured goes into a `std.hot` box whose handle is the `u64`. `cb.fire()` needs `engine.callback.Sys`. A C caller's `void (*)(void *)` and its `userdata` fit the same struct. Worked example: `engine/thread_tests.blood`.
-- When the callback does no I/O (`Session`'s observer), a plain function pointer and a handle are enough, as `Observer` above. Its type cannot say `needs`.
+- When the callback does no I/O and stays on one thread, a plain function pointer and a handle are enough, as `Observer` above. Its type cannot say `needs`, and the pointer is neither `Portable` nor `Shareable`: a callback that runs on another thread (`engine.session.Observer`, `OutputTap`) is a C function pointer and a `u64`, and an enum argument travels as its parts (`engine.session.Update.from_parts`).
 
 ## Services, time and randomness
 
@@ -533,6 +533,10 @@ test "platform" { provide { Sys } { assert probe()? >= 0 && Sys.getppid() > 0 &&
 | `(r.name, r.n) == ("x", 1)` is refused in an `assert` | a tuple takes its fields by value and `str` does not copy: `r.name == "x" && r.n == 1` |
 | `s.trim()` leaves a U+00A0 or U+2028 | it trims ASCII only. Rust's `trim` is `trim_whitespace` in `engine/terminal/host.blood`; `std.text.is_whitespace` matches Rust's `char::is_whitespace` |
 | `1 << i` is refused with `i: u64` | the count may only be narrower: `1u8 << i.to_u8()` |
+| `block_expand: a block that changes the caller's locals is blocked` | a closure for `Mutex.with` cannot move or change a local: return the value, or box it with `std.hot.box_new` and open it inside |
+| `moved_read_param` at `m.with { .. f(..) }` with a generic result | the closure captured something beside the locked value: put what it needs under the lock (`engine.session.Screen`) |
+| `E is not bound`, `a closure type forwards fails E` | a wrapper that does work after the closure cannot forward its failures: let the closure return `try ..` |
+| `signal 13` in a test | nothing ignores SIGPIPE: keep the other end of a wake-up socket open until the last write, as `engine.session.Io` does |
 | `requires_violation in std.hot.hot_check` at run time | wrong thread (`box_new`), or the box is already open |
 | ``pattern bindings cannot be marked `mut` `` | a payload cannot be changed in its place: take it out with `std.mem.replace`, change it, put it back (`engine/config/toml.blood`, `descend`) |
 | `match try f() {` does not parse | `match (try f()) {`: `try {` starts a block |
