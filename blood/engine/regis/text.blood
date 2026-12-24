@@ -1,0 +1,159 @@
+/// ReGIS text: strings in the built-in or a loaded alphabet, Text options and Load.
+namespace engine.regis
+
+pub fn Regis.string(mut r: Regis, s: [u8]) {
+    match r.command {
+        'T' => r.text_string(s),
+        'L' => {
+            r.store_glyph()
+            r.load_char = if s.is_empty() { .None } else { .Some(s[0]) }
+        }
+        _ => {}
+    }
+}
+
+pub fn Regis.store_glyph(mut r: Regis) {
+    let .Some(c) = std.mem.take(mut r.load_char) else { return }
+    let rows: [u8; 16] = [0; 16]
+    for i in 0..std.num.min(r.load_rows.len(), 16) { rows[i] = r.load_rows[i].reverse_bits() }
+    r.load_rows.clear()
+    let set = r.load_alphabet - 1
+    if r.alphabets[set].find_index({ g => g.ch == c }) is .Some(at) { let _ = r.alphabets[set].try_remove(at) }
+    if r.alphabets[set].len() < 96 { r.alphabets[set].push(Glyph { ch: c, rows }) }
+}
+
+pub fn Regis.text_string(mut r: Regis, s: [u8]) {
+    let w = r.style()
+    let t = r.text
+    let cw = t.cell.0
+    let angle = to_radians(t.direction.to_f64())
+    let sin = angle.sin()
+    let cos = angle.cos()
+    let advance = t.spacing ?? (
+        (cw.to_f64() * cos).round().to_i32_sat(),
+        (-(cw.to_f64() * sin).round()).to_i32_sat(),
+    )
+    let glyph_rows: u64 = if t.alphabet == 0 { 8 } else { 16 }
+    let sx = std.num.max(cw / 9, 1)
+    let sy = std.num.max(t.cell.1 / glyph_rows.to_i32(), 1)
+    let solid = Write { pattern: 0xff, ..w }
+    let hollow = Write { negate: true, ..solid }
+    for c in s {
+        let rows = r.glyph(c, t.alphabet)
+        for row in 0..glyph_rows {
+            let slant = to_radians(t.italic.to_f64()).tan() * (glyph_rows - row).to_f64() * sy.to_f64()
+            for col in 0..8i32 {
+                let on = rows[row] >> col.to_u8() & 1 == 1
+                if on || w.mode is .Replace {
+                    let style = if on { solid } else { hollow }
+                    for dy in 0..sy {
+                        for dx in 0..sx {
+                            let lx = (col * sx).to_f64() + dx.to_f64() + slant
+                            let ly = (row.to_i32() * sy + dy).to_f64()
+                            let rx = (lx * cos + ly * sin).round().to_i32_sat()
+                            let ry = (-lx * sin + ly * cos).round().to_i32_sat()
+                            let p = r.pixel((r.pos.0.saturating_add(rx), r.pos.1.saturating_add(ry)))
+                            r.canvas.plot(p.0, p.1, style)
+                            if r.canvas.budget == 0 {
+                                r.dirty = true
+                                return
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        r.pos = (r.pos.0.saturating_add(advance.0), r.pos.1.saturating_add(advance.1))
+    }
+    r.dirty = true
+}
+
+/// `f64::to_radians`
+priv fn to_radians(degrees: f64) -> f64 { degrees * (std.f64.PI / 180.0) }
+
+pub fn Regis.glyph(r: Regis, c: u8, alphabet: u64) -> [u8; 16] {
+    if alphabet > 0 {
+        for g in r.alphabets[alphabet - 1] { if g.ch == c { return g.rows } }
+    }
+    let rows: [u8; 16] = [0; 16]
+    if c >= 0x20 && c < 0x7f {
+        for i in 0..8u64 { rows[i] = GLYPHS[(c - 0x20).to_u64()][i] }
+    }
+    rows
+}
+
+/// A component of a size, or `missing`.
+priv fn size_part(v: Option<(i32, bool)>, missing: i32, most: i32) -> i32 {
+    if v is .Some(n) { std.num.clamp(n.0, 1, most) } else { missing }
+}
+
+pub fn Regis.text_options(mut r: Regis, items: [Item]) {
+    let i: u64 = 0
+    while i < items.len() {
+        let next = i + 1
+        i = next
+        if items[next - 1] is .Letter(letter) {
+            let number = number_at(items, next)
+            match letter {
+                'S' => {
+                    if number is .Some(n) {
+                        let n = std.num.clamp(n, 0, 16)
+                        r.text.cell = match n {
+                            0 => (9, 10),
+                            1 => (9, 20),
+                            _ => (9 * n, 15 * n),
+                        }
+                        i = next + 1
+                    } else if coord_at(items, next) is .Some(c) {
+                        r.text.cell = (size_part(c.x, 9, 400), size_part(c.y, 20, 400))
+                        i = next + 1
+                    }
+                }
+                'M' => if coord_at(items, next) is .Some(c) {
+                    r.text.cell = (9 * size_part(c.x, 1, 16), 10 * size_part(c.y, 1, 16))
+                    i = next + 1
+                },
+                'H' => if number is .Some(n) {
+                    r.text.cell.1 = 10 * std.num.clamp(n, 1, 16)
+                    i = next + 1
+                },
+                'D' => if number is .Some(n) {
+                    r.text.direction = rem_euclid(n, 360)
+                    i = next + 1
+                },
+                'I' => if number is .Some(n) {
+                    r.text.italic = std.num.clamp(n, -45, 45)
+                    i = next + 1
+                },
+                'A' => if number is .Some(n) {
+                    r.text.alphabet = std.num.clamp(n, 0, 3).to_u64()
+                    i = next + 1
+                },
+                'B' => r.saved_text = .Some(r.text),
+                'E' => if std.mem.take(mut r.saved_text) is .Some(t) { r.text = t },
+                'W' => if r.temp_write(items, next) { i = next + 1 },
+                _ => {}
+            }
+        }
+    }
+}
+
+pub fn Regis.load_options(mut r: Regis, items: [Item]) {
+    let i: u64 = 0
+    while i < items.len() {
+        let is_name = items[i] == Item.Letter('A')
+        i += 1
+        if is_name {
+            if number_at(items, i) is .Some(n) {
+                r.load_alphabet = std.num.clamp(n, 1, 3).to_u64()
+                i += 1
+            }
+            if i < items.len() && items[i] is .Str(bytes) {
+                let name: str = ""
+                for b in bytes { if name.len() < 16 && b >= ' ' && b <= '~' { name.push_byte(b) } }
+                r.alphabet_names[r.load_alphabet - 1] = move name
+                i += 1
+            }
+        }
+    }
+}

@@ -1,0 +1,436 @@
+/// ReGIS lexing: commands, option groups, coordinates, strings, pixel vectors and
+/// macrographs, from a byte stream that may stop anywhere.
+namespace engine.regis
+
+/// Longest option group, coordinate or string; longer ones are dropped.
+const MAX_TOKEN: u64 = 16 << 10
+
+/// Each component is a value, and whether it is relative (`+n` / `-n`).
+@derive(Copy, Eq, Show, Default)
+pub struct Coord { x: Option<(i32, bool)> = .None, y: Option<(i32, bool)> = .None }
+
+impl engine.snapshot.Wire for Coord {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.x, mut w)
+        engine.snapshot.Wire.write(x.y, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Coord { x: engine.snapshot.Wire.read(mut r)?, y: engine.snapshot.Wire.read(mut r)? }
+    }
+}
+
+/// One element of an option group.
+@derive(Eq, Show)
+pub enum Item {
+    Letter(u8),
+    Number(i32),
+    Group(Vec<Item>),
+    Coord(Coord),
+    Str(Vec<u8>),
+}
+
+impl engine.snapshot.Wire for Item {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        match x {
+            .Letter(a) => { w.tag(0); w.tag(a) }
+            .Number(a) => { w.tag(1); engine.snapshot.Wire.write(a, mut w) }
+            .Group(a) => { w.tag(2); engine.snapshot.put<Vec<Item>>(a, mut w) }
+            .Coord(a) => { w.tag(3); engine.snapshot.Wire.write(a, mut w) }
+            .Str(a) => { w.tag(4); w.bytes(a) }
+        }
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        match r.tag()? {
+            0 => .Letter(r.tag()?),
+            1 => .Number(engine.snapshot.Wire.read(mut r)?),
+            2 => .Group(engine.snapshot.Wire.read(mut r)?),
+            3 => .Coord(engine.snapshot.Wire.read(mut r)?),
+            4 => .Str(std.slice.to_vec(r.bytes()?)),
+            _ => fail .Invalid,
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub enum Token {
+    /// A command letter, upper case.
+    Command(u8),
+    /// An option group: its items and its raw text (F runs it as commands).
+    Options(Vec<Item>, Vec<u8>),
+    Coord(Coord),
+    Str(Vec<u8>),
+    /// A pixel vector direction, 0-7.
+    Digit(u8),
+    /// After a string in a Load command: one row of a character's bitmap.
+    Hex(u8),
+    /// `;`: ends the command.
+    End,
+    /// `@X`: run macrograph X.
+    Invoke(u8),
+    /// `@.`: forget every macrograph.
+    ClearMacros,
+}
+
+impl engine.snapshot.Wire for Token {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        match x {
+            .Command(a) => { w.tag(0); w.tag(a) }
+            .Options(a, b) => { w.tag(1); engine.snapshot.put<Vec<Item>>(a, mut w); w.bytes(b) }
+            .Coord(a) => { w.tag(2); engine.snapshot.Wire.write(a, mut w) }
+            .Str(a) => { w.tag(3); w.bytes(a) }
+            .Digit(a) => { w.tag(4); w.tag(a) }
+            .Hex(a) => { w.tag(5); w.tag(a) }
+            .End => w.tag(6),
+            .Invoke(a) => { w.tag(7); w.tag(a) }
+            .ClearMacros => w.tag(8),
+        }
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        match r.tag()? {
+            0 => .Command(r.tag()?),
+            1 => {
+                let items: Vec<Item> = engine.snapshot.Wire.read(mut r)?
+                .Options(items, std.slice.to_vec(r.bytes()?))
+            }
+            2 => .Coord(engine.snapshot.Wire.read(mut r)?),
+            3 => .Str(std.slice.to_vec(r.bytes()?)),
+            4 => .Digit(r.tag()?),
+            5 => .Hex(r.tag()?),
+            6 => .End,
+            7 => .Invoke(r.tag()?),
+            8 => .ClearMacros,
+            _ => fail .Invalid,
+        }
+    }
+}
+
+@derive(Copy, Eq, Show, Default)
+pub enum State {
+    @std.Default(default) Top,
+    /// Inside `( ... )`: nesting depth, the quote a string inside uses.
+    Group { depth: u32, quote: Option<u8>, bracket: bool },
+    Bracket,
+    Str(u8),
+    /// A quote closed a string: the same quote again is a literal one.
+    StrQuote(u8),
+    At,
+    /// `@:`: the macrograph letter comes next.
+    DefineName,
+    /// Inside a definition, `@` was seen: `;` ends it.
+    Define(u8, bool),
+    /// After a Load string: hex digits, pairs of them a row.
+    Hex(Option<u8>),
+}
+
+impl engine.snapshot.Wire for State {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        match x {
+            .Top => w.tag(0),
+            .Group { depth, quote, bracket } => {
+                w.tag(1)
+                engine.snapshot.Wire.write(depth, mut w)
+                engine.snapshot.Wire.write(quote, mut w)
+                engine.snapshot.Wire.write(bracket, mut w)
+            }
+            .Bracket => w.tag(2),
+            .Str(a) => { w.tag(3); w.tag(a) }
+            .StrQuote(a) => { w.tag(4); w.tag(a) }
+            .At => w.tag(5),
+            .DefineName => w.tag(6),
+            .Define(a, b) => { w.tag(7); w.tag(a); engine.snapshot.Wire.write(b, mut w) }
+            .Hex(a) => { w.tag(8); engine.snapshot.Wire.write(a, mut w) }
+        }
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        match r.tag()? {
+            0 => .Top,
+            1 => .Group {
+                depth: engine.snapshot.Wire.read(mut r)?,
+                quote: engine.snapshot.Wire.read(mut r)?,
+                bracket: engine.snapshot.Wire.read(mut r)?,
+            },
+            2 => .Bracket,
+            3 => .Str(r.tag()?),
+            4 => .StrQuote(r.tag()?),
+            5 => .At,
+            6 => .DefineName,
+            7 => .Define(r.tag()?, engine.snapshot.Wire.read(mut r)?),
+            8 => .Hex(engine.snapshot.Wire.read(mut r)?),
+            _ => fail .Invalid,
+        }
+    }
+}
+
+@derive(Default)
+pub struct Lexer {
+    state: State = .Top,
+    buf: Vec<u8> = [],
+    overflow: bool = false,
+    /// The current command, for Load's hex data.
+    command: u8 = 0,
+    /// Finished macrograph definitions, for the interpreter to store.
+    defined: Vec<(u8, Vec<u8>)> = [],
+}
+
+impl engine.snapshot.Wire for Lexer {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.state, mut w)
+        w.bytes(x.buf)
+        engine.snapshot.Wire.write(x.overflow, mut w)
+        engine.snapshot.Wire.write(x.command, mut w)
+        engine.snapshot.Wire.write(x.defined, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Lexer {
+            state: engine.snapshot.Wire.read(mut r)?,
+            buf: std.slice.to_vec(r.bytes()?),
+            overflow: engine.snapshot.Wire.read(mut r)?,
+            command: engine.snapshot.Wire.read(mut r)?,
+            defined: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+pub fn Lexer.push(mut l: Lexer, b: u8, mut out: Vec<Token>) {
+    let state = l.state
+    l.state = .Top
+    match state {
+        .Top => l.top(b, mut out),
+        .Group { depth, quote, bracket } => l.group(b, depth, quote, bracket, mut out),
+        .Bracket => {
+            if b == ']' {
+                let raw = std.mem.take(mut l.buf)
+                if !std.mem.take(mut l.overflow) { out.push(.Coord(coord(raw))) }
+            } else {
+                l.keep(b)
+                l.state = .Bracket
+            }
+        }
+        .Str(q) => {
+            if b == q {
+                l.state = .StrQuote(q)
+            } else {
+                l.keep(b)
+                l.state = .Str(q)
+            }
+        }
+        .StrQuote(q) => {
+            if b == q {
+                l.keep(b)
+                l.state = .Str(q)
+            } else {
+                let s = std.mem.take(mut l.buf)
+                if !std.mem.take(mut l.overflow) { out.push(.Str(move s)) }
+                if l.command == 'L' { l.state = .Hex(.None) }
+                l.push(b, mut out)
+            }
+        }
+        .At => {
+            if b == ':' {
+                l.state = .DefineName
+            } else if b == '.' {
+                out.push(.ClearMacros)
+            } else if std.text.is_ascii_alpha(b) {
+                out.push(.Invoke(std.text.ascii_upper(b)))
+            }
+        }
+        .DefineName => if std.text.is_ascii_alpha(b) {
+            l.buf.clear()
+            l.state = .Define(std.text.ascii_upper(b), false)
+        },
+        .Define(name, at) => {
+            if at && b == ';' {
+                let body = std.mem.take(mut l.buf)
+                if !std.mem.take(mut l.overflow) { l.defined.push((name, move body)) }
+            } else if at {
+                l.keep('@')
+                l.keep(b)
+                l.state = .Define(name, b == '@')
+            } else if b == '@' {
+                l.state = .Define(name, true)
+            } else {
+                l.keep(b)
+                l.state = .Define(name, false)
+            }
+        }
+        .Hex(high) => {
+            if hex_digit(b) is .Some(d) {
+                if high is .Some(h) {
+                    out.push(.Hex(h << 4 | d))
+                    l.state = .Hex(.None)
+                } else {
+                    l.state = .Hex(.Some(d))
+                }
+            } else if b == ',' || b == ' ' || b == '\r' || b == '\n' {
+                l.state = .Hex(.None)
+            } else {
+                l.top(b, mut out)
+            }
+        }
+    }
+}
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    let lower = b | 0x20
+    if lower >= 'a' && lower <= 'f' { .Some(lower - 'a' + 10) } else { .None }
+}
+
+priv fn Lexer.group(mut l: Lexer, b: u8, depth: u32, quote: Option<u8>, bracket: bool, mut out: Vec<Token>) {
+    let next = depth
+    let open = quote
+    let inside = bracket
+    if quote is .Some(q) {
+        if b == q { open = .None }
+    } else if b == '\'' || b == '"' {
+        open = .Some(b)
+    } else if b == '[' {
+        inside = true
+    } else if b == ']' {
+        inside = false
+    } else if b == '(' && !bracket {
+        next = depth.wrapping_add(1)
+    } else if b == ')' && !bracket {
+        next = depth.wrapping_sub(1)
+    }
+    if next == 0 {
+        let raw = std.mem.take(mut l.buf)
+        if !std.mem.take(mut l.overflow) {
+            let parsed = items(raw)
+            out.push(.Options(move parsed, move raw))
+        }
+        return
+    }
+    l.keep(b)
+    l.state = .Group { depth: next, quote: open, bracket: inside }
+}
+
+priv fn Lexer.top(mut l: Lexer, b: u8, mut out: Vec<Token>) {
+    l.buf.clear()
+    l.overflow = false
+    match b {
+        '(' => l.state = .Group { depth: 1, quote: .None, bracket: false },
+        '[' => l.state = .Bracket,
+        '\'' | '"' => l.state = .Str(b),
+        ';' => out.push(.End),
+        '@' => l.state = .At,
+        _ => {
+            if b >= '0' && b <= '7' {
+                out.push(.Digit(b - '0'))
+            } else if std.text.is_ascii_alpha(b) {
+                l.command = std.text.ascii_upper(b)
+                out.push(.Command(l.command))
+            }
+        }
+    }
+}
+
+priv fn Lexer.keep(mut l: Lexer, b: u8) {
+    if l.buf.len() < MAX_TOKEN { l.buf.push(b) } else { l.overflow = true }
+}
+
+/// The index of `c` in `raw[from..]`, or the end.
+priv fn position(raw: [u8], from: u64, c: u8) -> u64 {
+    let i = from
+    while i < raw.len() && raw[i] != c { i += 1 }
+    i
+}
+
+/// `x,y` with either part empty, signed for relative.
+priv fn coord(raw: [u8]) -> Coord {
+    let comma = position(raw, 0, ',')
+    if comma == raw.len() { return Coord { x: component(raw) } }
+    let rest = raw[comma + 1..]
+    Coord { x: component(raw[..comma]), y: component(rest[..position(rest, 0, ',')]) }
+}
+
+priv fn component(raw: [u8]) -> Option<(i32, bool)> {
+    let part: Vec<u8> = []
+    for b in raw { if !(b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0c) { part.push(b) } }
+    let .Some(value) = parse_number(part) else { return .None }
+    .Some((value, part[0] == '+' || part[0] == '-'))
+}
+
+/// `str::parse::<i64>`, clamped to a million either way.
+priv fn parse_number(text: [u8]) -> Option<i32> {
+    if text.is_empty() { return .None }
+    let negative = text[0] == '-'
+    let from: u64 = if negative || text[0] == '+' { 1 } else { 0 }
+    if from == text.len() { return .None }
+    let limit: u64 = if negative { 1 << 63 } else { (1 << 63) - 1 }
+    let value: u64 = 0
+    for i in from..text.len() {
+        if text[i] < '0' || text[i] > '9' { return .None }
+        value = value.saturating_mul(10).saturating_add((text[i] - '0').to_u64())
+        if value > limit { return .None }
+    }
+    let n = std.num.min(value, 1_000_000).to_i32()
+    .Some(if negative { -n } else { n })
+}
+
+/// The items of an option group's text.
+pub fn items(raw: [u8]) -> Vec<Item> { nested_items(raw, 0) }
+
+priv fn nested_items(raw: [u8], depth: u64) -> Vec<Item> {
+    let out: Vec<Item> = []
+    if depth >= 16 { return out }
+    let i: u64 = 0
+    while i < raw.len() && out.len() < 1024 {
+        let b = raw[i]
+        if b == '(' {
+            let end = matching(raw, i, '(', ')')
+            out.push(.Group(nested_items(raw[i + 1..end], depth + 1)))
+            i = end + 1
+        } else if b == '[' {
+            let end = position(raw, i, ']')
+            out.push(.Coord(coord(raw[i + 1..end])))
+            i = end + 1
+        } else if b == '\'' || b == '"' {
+            let s: Vec<u8> = []
+            let j = i + 1
+            while j < raw.len() {
+                if raw[j] == b {
+                    if j + 1 >= raw.len() || raw[j + 1] != b { break }
+                    j += 1
+                }
+                s.push(raw[j])
+                j += 1
+            }
+            out.push(.Str(move s))
+            i = j + 1
+        } else if b == '+' || b == '-' || is_digit(b) {
+            let start = i
+            i = digits_end(raw, i + 1)
+            if parse_number(raw[start..i]) is .Some(n) { out.push(.Number(n)) }
+            // A fraction (H120.5) is cut to its integer part.
+            if i < raw.len() && raw[i] == '.' { i = digits_end(raw, i + 1) }
+        } else {
+            if std.text.is_ascii_alpha(b) { out.push(.Letter(std.text.ascii_upper(b))) }
+            i += 1
+        }
+    }
+    out
+}
+
+@inline
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn digits_end(raw: [u8], from: u64) -> u64 {
+    let i = from
+    while i < raw.len() && is_digit(raw[i]) { i += 1 }
+    i
+}
+
+/// The index of the bracket closing the one at `open`, or the end.
+priv fn matching(raw: [u8], open: u64, l: u8, r: u8) -> u64 {
+    let depth: u64 = 0
+    for i in open..raw.len() {
+        if raw[i] == l {
+            depth += 1
+        } else if raw[i] == r {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+    }
+    raw.len()
+}

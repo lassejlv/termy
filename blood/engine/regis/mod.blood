@@ -1,0 +1,672 @@
+/// ReGIS, DEC's Remote Graphic Instruction Set (VT330/VT340, as xterm supports it): `DCS Pm p
+/// ... ST` draws on an 800 x 480 bitmap that the terminal lays over its text area. Covered:
+/// Position (absolute, relative, pixel vectors, saved positions), Vector (lines, dots, open
+/// and closed figures), Curve (circles both ways, arcs, open and closed curves through points),
+/// Fill, Text (sizes, multipliers, direction, italics, loaded alphabets), Write controls
+/// (color, overlay / replace / erase / complement, patterns, multiplier, negate), Screen
+/// (erase, background, addressing, color map in index, letter, HLS and RGB form, scrolling),
+/// Load, Report (position, error, alphabet) and macrographs. Every string is bounded and
+/// drawing stops after a pixel budget, so no input runs unbounded.
+namespace engine.regis
+
+/// The bitmap's size in pixels.
+pub const REGIS_WIDTH: u64 = WIDTH
+pub const REGIS_HEIGHT: u64 = HEIGHT
+
+/// Pixel writes one ReGIS string may make (about 80 full screens).
+const PIXEL_BUDGET: u64 = 32 << 20
+/// Deepest macrograph nesting, and the bytes macrographs may expand to per string.
+const MAX_MACRO_DEPTH: u32 = 8
+const MAX_EXPANSION: u64 = 1 << 20
+const MAX_MACRO: u64 = 4096
+/// Most saved positions and points of a figure.
+const MAX_STACK: u64 = 16
+const MAX_POINTS: u64 = 4096
+
+/// Where a string starts: the character cell, the position and the bitmap's corners.
+const CELL: (i32, i32) = (9, 20)
+const ORIGIN: (i32, i32) = (0, 0)
+const CORNERS: (i32, i32, i32, i32) = (0, 0, 799, 479)
+
+@derive(Copy, Eq, Show, Default)
+pub struct Text {
+    /// Character cell in pixels.
+    cell: (i32, i32) = CELL,
+    /// Direction in degrees, counterclockwise from the right.
+    direction: i32 = 0,
+    /// Slant in degrees.
+    italic: i32 = 0,
+    /// 0 is the built-in font, 1-3 the loaded ones.
+    alphabet: u64 = 0,
+    /// Extra advance per character, beyond the cell, in pixels.
+    spacing: Option<(i32, i32)> = .None,
+}
+
+impl engine.snapshot.Wire for Text {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.cell, mut w)
+        engine.snapshot.Wire.write(x.direction, mut w)
+        engine.snapshot.Wire.write(x.italic, mut w)
+        engine.snapshot.Wire.write(x.alphabet, mut w)
+        engine.snapshot.Wire.write(x.spacing, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Text {
+            cell: engine.snapshot.Wire.read(mut r)?,
+            direction: engine.snapshot.Wire.read(mut r)?,
+            italic: engine.snapshot.Wire.read(mut r)?,
+            alphabet: engine.snapshot.Wire.read(mut r)?,
+            spacing: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+/// A figure being drawn: (B) closed or (S) open, its points.
+@derive(Show)
+pub struct Figure { closed: bool, points: Vec<(i32, i32)> }
+
+impl engine.snapshot.Wire for Figure {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.closed, mut w)
+        engine.snapshot.Wire.write(x.points, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Figure { closed: engine.snapshot.Wire.read(mut r)?, points: engine.snapshot.Wire.read(mut r)? }
+    }
+}
+
+/// A loaded character: a row a byte, its leftmost pixel in bit 0. `(u8, [u8; 16])` in Rust.
+@derive(Copy, Eq, Show)
+pub struct Glyph { ch: u8, rows: [u8; 16] }
+
+impl engine.snapshot.Wire for Glyph {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        w.tag(x.ch)
+        w.data.push_bytes(x.rows)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        let g = Glyph { ch: r.tag()?, rows: [0; 16] }
+        for i in 0..16u64 { g.rows[i] = r.tag()? }
+        g
+    }
+}
+
+pub struct Regis {
+    reports: bool = false,
+    lexer: Lexer = Lexer {},
+    tokens: Vec<Token> = [],
+    command: u8 = 0,
+    canvas: Canvas,
+    colors: [(u8, u8, u8); 16] = VT340_COLORS,
+    /// Current position, logical coordinates.
+    pos: (i32, i32) = ORIGIN,
+    write: Write = Write {},
+    /// W(...) inside another command: for that command only.
+    temp: Option<Write> = .None,
+    text: Text = Text {},
+    saved_text: Option<Text> = .None,
+    /// Logical coordinates of the bitmap's corners (S(A)).
+    address: (i32, i32, i32, i32) = CORNERS,
+    multiplier: i32 = 1,
+    positions: Vec<(i32, i32)> = [],
+    figure: Option<Figure> = .None,
+    /// C(C): the next coordinate is a circle's center; C(A n): an arc of n degrees.
+    center_mode: bool = false,
+    arc: Option<i32> = .None,
+    /// F(...): figures fill instead of draw.
+    filling: Option<Vec<(i32, i32)>> = .None,
+    /// 26, by letter.
+    macros: Vec<Option<Vec<u8>>>,
+    /// 3 sets of loaded characters and their names.
+    alphabets: Vec<Vec<Glyph>>,
+    alphabet_names: Vec<str>,
+    load_alphabet: u64 = 1,
+    load_char: Option<u8> = .None,
+    load_rows: Vec<u8> = [],
+    expansion: u64 = 0,
+    depth: u32 = 0,
+    /// Something was drawn since the last `take_dirty`.
+    dirty: bool = false,
+}
+
+impl engine.snapshot.Wire for Regis {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.reports, mut w)
+        engine.snapshot.Wire.write(x.lexer, mut w)
+        engine.snapshot.Wire.write(x.tokens, mut w)
+        engine.snapshot.Wire.write(x.command, mut w)
+        engine.snapshot.Wire.write(x.canvas, mut w)
+        engine.snapshot.write_items(x.colors, mut w)
+        engine.snapshot.Wire.write(x.pos, mut w)
+        engine.snapshot.Wire.write(x.write, mut w)
+        engine.snapshot.Wire.write(x.temp, mut w)
+        engine.snapshot.Wire.write(x.text, mut w)
+        engine.snapshot.Wire.write(x.saved_text, mut w)
+        engine.snapshot.Wire.write(x.address, mut w)
+        engine.snapshot.Wire.write(x.multiplier, mut w)
+        engine.snapshot.Wire.write(x.positions, mut w)
+        engine.snapshot.Wire.write(x.figure, mut w)
+        engine.snapshot.Wire.write(x.center_mode, mut w)
+        engine.snapshot.Wire.write(x.arc, mut w)
+        engine.snapshot.Wire.write(x.filling, mut w)
+        engine.snapshot.write_items(x.macros, mut w)
+        engine.snapshot.write_items(x.alphabets, mut w)
+        engine.snapshot.write_items(x.alphabet_names, mut w)
+        engine.snapshot.Wire.write(x.load_alphabet, mut w)
+        engine.snapshot.Wire.write(x.load_char, mut w)
+        engine.snapshot.Wire.write(x.load_rows, mut w)
+        engine.snapshot.Wire.write(x.expansion, mut w)
+        engine.snapshot.Wire.write(x.depth, mut w)
+        engine.snapshot.Wire.write(x.dirty, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Regis {
+            reports: engine.snapshot.Wire.read(mut r)?,
+            lexer: engine.snapshot.Wire.read(mut r)?,
+            tokens: engine.snapshot.Wire.read(mut r)?,
+            command: engine.snapshot.Wire.read(mut r)?,
+            canvas: engine.snapshot.Wire.read(mut r)?,
+            colors: read_colors(mut r)?,
+            pos: engine.snapshot.Wire.read(mut r)?,
+            write: engine.snapshot.Wire.read(mut r)?,
+            temp: engine.snapshot.Wire.read(mut r)?,
+            text: engine.snapshot.Wire.read(mut r)?,
+            saved_text: engine.snapshot.Wire.read(mut r)?,
+            address: engine.snapshot.Wire.read(mut r)?,
+            multiplier: engine.snapshot.Wire.read(mut r)?,
+            positions: engine.snapshot.Wire.read(mut r)?,
+            figure: engine.snapshot.Wire.read(mut r)?,
+            center_mode: engine.snapshot.Wire.read(mut r)?,
+            arc: engine.snapshot.Wire.read(mut r)?,
+            filling: engine.snapshot.Wire.read(mut r)?,
+            macros: engine.snapshot.read_items(mut r, 26)?,
+            alphabets: engine.snapshot.read_items(mut r, 3)?,
+            alphabet_names: engine.snapshot.read_items(mut r, 3)?,
+            load_alphabet: engine.snapshot.Wire.read(mut r)?,
+            load_char: engine.snapshot.Wire.read(mut r)?,
+            load_rows: engine.snapshot.Wire.read(mut r)?,
+            expansion: engine.snapshot.Wire.read(mut r)?,
+            depth: engine.snapshot.Wire.read(mut r)?,
+            dirty: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+priv fn read_colors(mut r: engine.snapshot.Reader) -> [(u8, u8, u8); 16] fails { engine.snapshot.SnapshotError } {
+    let colors = VT340_COLORS
+    for i in 0..colors.len() { colors[i] = (r.tag()?, r.tag()?, r.tag()?) }
+    colors
+}
+
+priv fn no_macros() -> Vec<Option<Vec<u8>>> { [.None for _ in 0..26u64] }
+
+pub fn Regis.new() -> Regis {
+    Regis { canvas: Canvas.new(), macros: no_macros(), alphabets: [[], [], []], alphabet_names: ["", "", ""] }
+}
+
+/// `DCS Pm p`: a new ReGIS string; Pm 1 and 3 reset the state (not the bitmap).
+pub fn Regis.start(mut r: Regis, reset: bool) {
+    if reset {
+        r = Regis {
+            canvas: std.mem.replace(mut r.canvas, Canvas { pixels: [] }),
+            macros: std.mem.take(mut r.macros),
+            alphabets: std.mem.take(mut r.alphabets),
+            alphabet_names: ["", "", ""],
+        }
+    }
+    r.lexer = Lexer {}
+    r.command = 0
+    r.canvas.budget = PIXEL_BUDGET
+    r.expansion = 0
+}
+
+/// Runs ReGIS bytes; replies (Report) go to `reply`.
+pub fn Regis.put(mut r: Regis, bytes: [u8], mut reply: Vec<u8>) {
+    for b in bytes {
+        r.lexer.push(b, mut r.tokens)
+        r.drain(mut reply)
+    }
+}
+
+/// The string ended.
+pub fn Regis.finish(mut r: Regis, mut reply: Vec<u8>) {
+    // Ends whatever is open (a string waits for the byte after its quote).
+    r.lexer.push(';', mut r.tokens)
+    r.drain(mut reply)
+}
+
+/// Whether the bitmap changed since the last call.
+pub fn Regis.take_dirty(mut r: Regis) -> bool { std.mem.take(mut r.dirty) }
+
+/// The bitmap as RGBA, unset pixels transparent.
+pub fn Regis.rgba(r: Regis) -> Vec<u8> {
+    let table: [u32; 16] = [0; 16]
+    for i in 0..table.len() {
+        let c = r.colors[i]
+        table[i] = pct(c.0).to_u32() | pct(c.1).to_u32() << 8 | pct(c.2).to_u32() << 16 | 0xff00_0000
+    }
+    let out: Vec<u8> = Vec.with_capacity(WIDTH * HEIGHT * 4)
+    for p in r.canvas.pixels { out.push_u32_le(if p == UNSET { 0 } else { table[(p & 0xf).to_u64()] }) }
+    out
+}
+
+priv fn Regis.drain(mut r: Regis, mut reply: Vec<u8>) {
+    if !r.lexer.defined.is_empty() {
+        for d in move std.mem.take(mut r.lexer.defined) {
+            let (name, body) = move d
+            if body.len() <= MAX_MACRO { r.macros[(name - 'A').to_u64()] = .Some(move body) }
+        }
+    }
+    if r.tokens.is_empty() { return }
+    let tokens = std.mem.take(mut r.tokens)
+    for token in tokens { r.token(token, mut reply) }
+    tokens.clear()
+    if r.tokens.is_empty() { r.tokens = move tokens }
+}
+
+priv fn Regis.token(mut r: Regis, token: Token, mut reply: Vec<u8>) {
+    if r.canvas.budget == 0 { return }
+    match token {
+        .Command(c) => {
+            r.end_command()
+            r.command = c
+            if c == 'L' { r.load_char = .None }
+        }
+        .End => r.end_command(),
+        .Invoke(name) => r.invoke(name, mut reply),
+        .ClearMacros => r.macros = no_macros(),
+        .Options(items, raw) => r.options(items, raw, mut reply),
+        .Coord(c) => r.coord(c),
+        .Digit(d) => r.pixel_vector(d),
+        .Str(s) => r.string(s),
+        .Hex(row) => if r.load_char is .Some(_) && r.load_rows.len() < 16 { r.load_rows.push(row) },
+    }
+}
+
+priv fn Regis.end_command(mut r: Regis) {
+    r.store_glyph()
+    r.temp = .None
+    r.center_mode = false
+    r.arc = .None
+}
+
+priv fn Regis.invoke(mut r: Regis, name: u8, mut reply: Vec<u8>) {
+    let .Some(body) = r.macros[(name - 'A').to_u64()].clone() else { return }
+    r.expansion += body.len()
+    if r.depth >= MAX_MACRO_DEPTH || r.expansion > MAX_EXPANSION { return }
+    r.depth += 1
+    let outer = std.mem.take(mut r.lexer)
+    r.put(body, mut reply)
+    r.lexer = move outer
+    r.depth -= 1
+}
+
+pub fn Regis.style(r: Regis) -> Write { r.temp ?? r.write }
+
+/// Logical coordinates to bitmap pixels.
+pub fn Regis.pixel(r: Regis, p: (i32, i32)) -> (i32, i32) {
+    (scale(p.0, r.address.0, r.address.2, WIDTH), scale(p.1, r.address.1, r.address.3, HEIGHT))
+}
+
+priv fn scale(v: i32, a: i32, b: i32, size: u64) -> i32 {
+    let span = b.to_i64() - a.to_i64()
+    span += if span < 0 { -1 } else { 1 }
+    std.num.clamp((v.to_i64() - a.to_i64()) * size.to_i64() / span, -(1 << 20), 1 << 20).to_i32()
+}
+
+priv fn resolve(v: Option<(i32, bool)>, current: i32) -> i32 {
+    let .Some(n) = v else { return current }
+    if n.1 { current.saturating_add(n.0) } else { n.0 }
+}
+
+/// A component's value, relative or not.
+priv fn value_or(v: Option<(i32, bool)>, missing: i32) -> i32 { if v is .Some(n) { n.0 } else { missing } }
+
+priv fn Regis.coord(mut r: Regis, c: Coord) {
+    let to = (resolve(c.x, r.pos.0), resolve(c.y, r.pos.1))
+    match r.command {
+        'P' => r.move_to(to),
+        'V' => if c.x is .None && c.y is .None { r.dot() } else { r.vector_to(to) },
+        'C' => r.curve(to),
+        'T' => r.text.spacing = .Some((value_or(c.x, 0), value_or(c.y, 0))),
+        'S' => {
+            let origin = (r.address.0, r.address.1)
+            let p = r.pixel((origin.0 + value_or(c.x, 0), origin.1 + value_or(c.y, 0)))
+            let o = r.pixel(origin)
+            r.canvas.scroll(o.0 - p.0, o.1 - p.1)
+            r.dirty = true
+        }
+        _ => {}
+    }
+}
+
+/// Adds a corner to the area being filled, if one is.
+priv fn Regis.fill_point(mut r: Regis, p: (i32, i32)) -> bool {
+    let .Some(points) = std.mem.take(mut r.filling) else { return false }
+    if points.len() < MAX_POINTS { points.push(p) }
+    r.filling = .Some(move points)
+    true
+}
+
+priv fn Regis.move_to(mut r: Regis, to: (i32, i32)) {
+    r.pos = to
+    let _ = r.fill_point(to)
+}
+
+/// Adds a point to the open figure, if one is.
+priv fn Regis.figure_point(mut r: Regis, p: (i32, i32)) -> bool {
+    let .Some(figure) = std.mem.take(mut r.figure) else { return false }
+    if figure.points.len() < MAX_POINTS { figure.points.push(p) }
+    r.figure = .Some(move figure)
+    true
+}
+
+priv fn Regis.vector_to(mut r: Regis, to: (i32, i32)) {
+    let from = r.pos
+    r.pos = to
+    let _ = r.figure_point(to)
+    if r.fill_point(to) { return }
+    let w = r.style()
+    r.canvas.restart_pattern()
+    let a = r.pixel(from)
+    let b = r.pixel(to)
+    r.canvas.line(a, b, w)
+    r.dirty = true
+}
+
+priv fn Regis.dot(mut r: Regis) {
+    let w = r.style()
+    let p = r.pixel(r.pos)
+    r.canvas.restart_pattern()
+    r.canvas.plot(p.0, p.1, w)
+    r.dirty = true
+}
+
+const DIRS: [(i32, i32); 8] = [(1, 0), (1, -1), (0, -1), (-1, -1), (-1, 0), (-1, 1), (0, 1), (1, 1)]
+
+/// Pixel vector d (0 right, counterclockwise in 45 degree steps), scaled by the multiplier.
+priv fn Regis.pixel_vector(mut r: Regis, d: u8) {
+    let dir = DIRS[d.to_u64()]
+    let m = r.multiplier
+    let to = (r.pos.0.saturating_add(dir.0 * m), r.pos.1.saturating_add(dir.1 * m))
+    match r.command {
+        'P' => r.move_to(to),
+        'V' => r.vector_to(to),
+        _ => {}
+    }
+}
+
+priv fn Regis.curve(mut r: Regis, to: (i32, i32)) {
+    if r.figure_point(to) { return }
+    let center = if r.center_mode { to } else { r.pos }
+    let edge = if r.center_mode { r.pos } else { to }
+    let dx = edge.0.to_f64() - center.0.to_f64()
+    let dy = center.1.to_f64() - edge.1.to_f64()
+    let radius = std.f64.hypot(dx, dy)
+    let start = std.f64.atan2(dy, dx) * (180.0 / std.f64.PI)
+    let sweep = std.num.clamp(r.arc ?? 360, -360, 360)
+    let steps = std.f64.clamp(radius * std.f64.TAU * sweep.abs().to_f64() / 360.0 / 2.0, 8.0, 4096.0).to_u64()
+    if !r.canvas.charge(steps) { return }
+    let points: Vec<(i32, i32)> = Vec.with_capacity(steps + 1)
+    for i in 0..steps + 1 {
+        let a = to_radians(start + sweep.to_f64() * i.to_f64() / steps.to_f64())
+        points.push((
+            (center.0.to_f64() + radius * a.cos()).round().to_i32_sat(),
+            (center.1.to_f64() - radius * a.sin()).round().to_i32_sat(),
+        ))
+    }
+    if !r.fill_points(points) { r.polyline(points) }
+}
+
+/// Adds points to the area being filled, if one is, until it is full.
+priv fn Regis.fill_points(mut r: Regis, points: [(i32, i32)]) -> bool {
+    if r.filling is .None { return false }
+    for p in points { let _ = r.fill_point(p) }
+    true
+}
+
+priv fn Regis.polyline(mut r: Regis, points: [(i32, i32)]) {
+    let w = r.style()
+    r.canvas.restart_pattern()
+    for i in 1..std.num.max(points.len(), 1) {
+        let a = r.pixel(points[i - 1])
+        let b = r.pixel(points[i])
+        r.canvas.line(a, b, w)
+    }
+    r.dirty = true
+}
+
+/// The end of a (B) or (S) figure.
+priv fn Regis.end_figure(mut r: Regis) {
+    let .Some(figure) = std.mem.take(mut r.figure) else { return }
+    let Figure { closed, points } = move figure
+    if r.command == 'C' {
+        if closed && !points.is_empty() { points.push(points[0]) }
+        let smooth = spline(points)
+        if !r.fill_points(smooth) { r.polyline(smooth) }
+        if !points.is_empty() { r.pos = points[points.len() - 1] }
+    } else if closed && !points.is_empty() {
+        r.vector_to(points[0])
+    }
+}
+
+priv fn Regis.options(mut r: Regis, items: [Item], raw: [u8], mut reply: Vec<u8>) {
+    match r.command {
+        'W' => write_options(mut r.write, items, r.colors),
+        'S' => r.screen_options(items),
+        'T' => r.text_options(items),
+        'L' => r.load_options(items),
+        'R' => r.report(items, mut reply),
+        'F' => r.fill(raw, mut reply),
+        'P' | 'V' | 'C' => r.figure_options(items),
+        _ => {}
+    }
+}
+
+/// W(...) inside another command, with its options at `i`. False without them.
+pub fn Regis.temp_write(mut r: Regis, items: [Item], i: u64) -> bool {
+    if i >= items.len() { return false }
+    match items[i] {
+        .Group(g) => {
+            let w = r.write
+            write_options(mut w, g, r.colors)
+            r.temp = .Some(w)
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn Regis.figure_options(mut r: Regis, items: [Item]) {
+    let i: u64 = 0
+    while i < items.len() {
+        let next = i + 1
+        i = next
+        if items[next - 1] is .Letter(letter) {
+            let number = number_at(items, next)
+            match letter {
+                'B' | 'S' => {
+                    if r.command != 'P' {
+                        r.figure = .Some(Figure { closed: letter == 'B', points: [r.pos] })
+                    } else if r.positions.len() < MAX_STACK {
+                        r.positions.push(r.pos)
+                    }
+                }
+                'E' => {
+                    if r.command != 'P' {
+                        r.end_figure()
+                    } else if r.positions.try_pop() is .Some(p) {
+                        r.pos = p
+                    }
+                }
+                'C' => if r.command == 'C' { r.center_mode = true },
+                'A' => if r.command == 'C' && number is .Some(_) {
+                    r.arc = number
+                    i = next + 1
+                },
+                'W' => if r.temp_write(items, next) { i = next + 1 },
+                'P' => if number is .Some(n) {
+                    r.multiplier = std.num.clamp(n, 0, 1000)
+                    i = next + 1
+                },
+                _ => {}
+            }
+        }
+    }
+}
+
+priv fn Regis.fill(mut r: Regis, raw: [u8], mut reply: Vec<u8>) {
+    if r.filling is .Some(_) || r.depth >= MAX_MACRO_DEPTH { return }
+    let command = r.command
+    r.filling = .Some([r.pos])
+    r.depth += 1
+    let outer = std.mem.take(mut r.lexer)
+    r.put(raw, mut reply)
+    r.finish(mut reply)
+    r.lexer = move outer
+    r.depth -= 1
+    r.command = command
+    let corners = std.mem.take(mut r.filling) ?? []
+    let points = [r.pixel(p) for p in corners]
+    let w = r.style()
+    r.canvas.restart_pattern()
+    r.canvas.fill(points, w)
+    r.dirty = true
+}
+
+priv fn Regis.screen_options(mut r: Regis, items: [Item]) {
+    let i: u64 = 0
+    while i < items.len() {
+        let next = i + 1
+        i = next
+        if items[next - 1] is .Letter(letter) {
+            match letter {
+                'E' => {
+                    r.canvas.erase()
+                    r.dirty = true
+                }
+                'I' => if next < items.len() {
+                    if color_index(items[next], r.colors) is .Some(c) { r.canvas.background = c }
+                    i = next + 1
+                },
+                'A' => {
+                    if coord_at(items, next) is .Some(a) {
+                        if coord_at(items, next + 1) is .Some(b) {
+                            let old = r.address
+                            r.address = (
+                                value_or(a.x, old.0),
+                                value_or(a.y, old.1),
+                                value_or(b.x, old.2),
+                                value_or(b.y, old.3),
+                            )
+                        }
+                    }
+                    i = next + 2
+                }
+                'M' => {
+                    // M n(spec) n(spec) ...
+                    while number_at(items, i) is .Some(n) {
+                        if i + 1 < items.len() { r.set_color(n, items[i + 1]) }
+                        i += 2
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+priv fn Regis.set_color(mut r: Regis, n: i32, spec: Item) {
+    if n < 0 || n >= 16 { return }
+    match spec {
+        .Group(g) => if color_spec(g) is .Some(rgb) {
+            r.colors[n.to_u64()] = rgb
+            r.dirty = true
+        },
+        _ => {}
+    }
+}
+
+priv fn Regis.report(mut r: Regis, items: [Item], mut reply: Vec<u8>) {
+    if !r.reports { return }
+    for item in items {
+        if reply.len() > (1 << 20) - 32 { break }
+        if item is .Letter(letter) {
+            match letter {
+                'P' => reply.push_str("[${r.pos.0},${r.pos.1}]\r"),
+                'E' => reply.push_str("\"0,0\"\r"),
+                'L' => {
+                    let name: view str = r.alphabet_names[r.load_alphabet - 1]
+                    if plain_name(name) { reply.push_str("A${r.load_alphabet}\"$name\"\r") }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+priv fn plain_name(name: str) -> bool {
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == ' ' || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
+/// A Catmull-Rom curve through the points, a few segments between each pair.
+priv fn spline(points: [(i32, i32)]) -> Vec<(i32, i32)> {
+    let n = points.len()
+    if n < 3 { return std.slice.to_vec(points) }
+    let out: Vec<(i32, i32)> = Vec.with_capacity((n - 1) * 8 + 1)
+    for i in 0..n - 1 {
+        let p0 = points[i.saturating_sub(1)]
+        let p1 = points[i]
+        let p2 = points[i + 1]
+        let p3 = points[std.num.min(i + 2, n - 1)]
+        for s in 0..8u64 {
+            let t = s.to_f64() / 8.0
+            out.push((catmull_rom(p0.0, p1.0, p2.0, p3.0, t), catmull_rom(p0.1, p1.1, p2.1, p3.1, t)))
+        }
+    }
+    out.push(points[n - 1])
+    out
+}
+
+priv fn catmull_rom(a: i32, b: i32, c: i32, d: i32, t: f64) -> i32 {
+    let a = a.to_f64()
+    let b = b.to_f64()
+    let c = c.to_f64()
+    let d = d.to_f64()
+    (0.5 * (2.0 * b
+        + (c - a) * t
+        + (2.0 * a - 5.0 * b + 4.0 * c - d) * t * t
+        + (3.0 * b - a - 3.0 * c + d) * t * t * t)).round().to_i32_sat()
+}
+
+/// Bitmap, replies and checkpoint of a string that uses most commands, as the Rust version makes them.
+test "matches the Rust one" {
+    let r = Regis.new()
+    let reply: Vec<u8> = []
+    r.start(true)
+    r.reports = true
+    r.put(b"S(M2(H120L50S100))W(I2)P[10,10]V[90,10](B)[+50][,+50](E)C[+20]C(A90)[200,240];W(I(G),P4)T(S2,D30,I10)'Hi'", mut reply)
+    r.put(b"C(S)[150,350][200,400][250,350](E)F(V[300,300][320,300][320,320])@:AV[+10]77@;@A@AL(A1\"MINE\")\"a\"FF,18;T(A1)'a'R(PEL)", mut reply)
+    r.finish(mut reply)
+    assert reply == b"[360,315]\r\"0,0\"\rA1\"MINE\"\r"
+    assert r.take_dirty() && fnv(r.rgba()) == 0x9574138c6b14eeb6
+    let w = engine.snapshot.Writer.new(engine.time.Instant { ns: 0 })
+    engine.snapshot.Wire.write(r, mut w)
+    assert fnv(w.data) == 0x5d64fc7c17426251
+    let from = engine.snapshot.Reader.new(2, w.data.clone(), engine.time.Instant { ns: 0 }, engine.intern.fixed_key())
+    let back: Regis = engine.snapshot.Wire.read(mut from)?
+    let again = engine.snapshot.Writer.new(engine.time.Instant { ns: 0 })
+    engine.snapshot.Wire.write(back, mut again)
+    assert from.left() == 0 && again.data == w.data
+}
+
+@overflow(wrap)
+priv fn fnv(d: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for b in d { h = (h ^ b.to_u64()) * 0x100_0000_01b3 }
+    h
+}

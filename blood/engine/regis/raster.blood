@@ -1,0 +1,203 @@
+/// The ReGIS bitmap: VT340's 800 x 480 pixels of color map indices, and the drawing
+/// primitives under the write controls (pattern, mode, negation).
+namespace engine.regis
+
+/// The bitmap's size: VT340's ReGIS screen.
+const WIDTH: u64 = 800
+const HEIGHT: u64 = 480
+/// A pixel nothing was drawn on (or that was erased): transparent, the text shows.
+const UNSET: u8 = 0xff
+
+/// How a pattern bit becomes a pixel.
+@derive(Copy, Eq, Show, Default)
+pub enum Mode {
+    /// On bits paint the foreground; off bits leave the pixel.
+    @std.Default(default) Overlay,
+    /// On bits paint the foreground, off bits the background.
+    Replace,
+    /// Every pixel is erased.
+    Erase,
+    /// On bits invert the pixel's color index.
+    Complement,
+}
+
+impl engine.snapshot.Wire for Mode {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        w.tag(match x {
+            .Overlay => 0,
+            .Replace => 1,
+            .Erase => 2,
+            .Complement => 3,
+        })
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        match r.tag()? {
+            0 => .Overlay,
+            1 => .Replace,
+            2 => .Erase,
+            3 => .Complement,
+            _ => fail .Invalid,
+        }
+    }
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct Write {
+    color: u8 = 7,
+    mode: Mode = .Overlay,
+    /// Eight pattern bits, the first in bit 7.
+    pattern: u8 = 0xff,
+    /// How many pixels each pattern bit covers.
+    multiplier: u16 = 2,
+    negate: bool = false,
+}
+
+impl engine.snapshot.Wire for Write {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.color, mut w)
+        engine.snapshot.Wire.write(x.mode, mut w)
+        engine.snapshot.Wire.write(x.pattern, mut w)
+        engine.snapshot.Wire.write(x.multiplier, mut w)
+        engine.snapshot.Wire.write(x.negate, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Write {
+            color: engine.snapshot.Wire.read(mut r)?,
+            mode: engine.snapshot.Wire.read(mut r)?,
+            pattern: engine.snapshot.Wire.read(mut r)?,
+            multiplier: engine.snapshot.Wire.read(mut r)?,
+            negate: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+pub struct Canvas {
+    pixels: Vec<u8>,
+    background: u8 = 0,
+    /// Where in the pattern the next plotted pixel falls.
+    step: u32 = 0,
+    /// Pixel writes left before drawing stops, so no ReGIS string runs unbounded.
+    budget: u64 = 0,
+}
+
+impl engine.snapshot.Wire for Canvas {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        w.bytes(x.pixels)
+        engine.snapshot.Wire.write(x.background, mut w)
+        engine.snapshot.Wire.write(x.step, mut w)
+        engine.snapshot.Wire.write(x.budget, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Canvas {
+            pixels: std.slice.to_vec(r.bytes()?),
+            background: engine.snapshot.Wire.read(mut r)?,
+            step: engine.snapshot.Wire.read(mut r)?,
+            budget: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+pub fn Canvas.new() -> Canvas { Canvas { pixels: Vec.filled(WIDTH * HEIGHT, UNSET) } }
+
+pub fn Canvas.charge(mut c: Canvas, units: u64) -> bool {
+    let ok = c.budget >= units
+    c.budget = c.budget.saturating_sub(units)
+    ok
+}
+
+pub fn Canvas.erase(mut c: Canvas) {
+    if !c.charge(WIDTH * HEIGHT) { return }
+    for i in 0..c.pixels.len() { c.pixels[i] = UNSET }
+}
+
+/// Restarts the pattern (each vector, circle and fill starts at its first bit).
+pub fn Canvas.restart_pattern(mut c: Canvas) { c.step = 0 }
+
+/// One pixel under `w`; outside the bitmap it is clipped.
+pub fn Canvas.plot(mut c: Canvas, x: i32, y: i32, w: Write) {
+    let bit = (c.step / std.num.max(w.multiplier, 1).to_u32() % 8).to_u8()
+    c.step = c.step.wrapping_add(1)
+    if !c.charge(1) || x < 0 || y < 0 || x.to_u64() >= WIDTH || y.to_u64() >= HEIGHT { return }
+    let on = (w.pattern >> (7 - bit) & 1 == 1) != w.negate
+    let at = y.to_u64() * WIDTH + x.to_u64()
+    match w.mode {
+        .Erase => c.pixels[at] = UNSET,
+        .Overlay => if on { c.pixels[at] = w.color },
+        .Replace => c.pixels[at] = if on { w.color } else { c.background },
+        .Complement => if on {
+            let p = c.pixels[at]
+            c.pixels[at] = 0xf ^ (if p == UNSET { c.background } else { p })
+        },
+    }
+}
+
+/// Bresenham's line, both ends included.
+pub fn Canvas.line(mut c: Canvas, from: (i32, i32), to: (i32, i32), w: Write) {
+    let dx = (to.0 - from.0).abs()
+    let dy = -(to.1 - from.1).abs()
+    let sx: i32 = if from.0 < to.0 { 1 } else { -1 }
+    let sy: i32 = if from.1 < to.1 { 1 } else { -1 }
+    let x = from.0
+    let y = from.1
+    let err = dx + dy
+    // Lines far outside the bitmap are clipped by length, not walked.
+    let limit = (WIDTH + HEIGHT) * 4
+    for _ in 0..std.num.min((dx - dy).to_u64(), limit) + 1 {
+        c.plot(x, y, w)
+        if c.budget == 0 || (x == to.0 && y == to.1) { break }
+        let e2 = 2 * err
+        if e2 >= dy {
+            err += dy
+            x += sx
+        }
+        if e2 <= dx {
+            err += dx
+            y += sy
+        }
+    }
+}
+
+/// Fills a polygon (even-odd) with `w`, scan line by scan line.
+pub fn Canvas.fill(mut c: Canvas, points: [(i32, i32)], w: Write) {
+    if points.len() < 2 { return }
+    let top = points[0].1
+    let bottom = top
+    for p in points {
+        top = std.num.min(top, p.1)
+        bottom = std.num.max(bottom, p.1)
+    }
+    let xs: Vec<i32> = []
+    for y in std.num.max(top, 0)..std.num.min(bottom, HEIGHT.to_i32() - 1) + 1 {
+        if !c.charge(points.len()) { return }
+        xs.clear()
+        for i in 0..points.len() {
+            let a = points[i]
+            let b = points[(i + 1) % points.len()]
+            if (a.1 <= y) != (b.1 <= y) {
+                let t = (y - a.1).to_f64() / (b.1 - a.1).to_f64()
+                xs.push((a.0.to_f64() + t * (b.0 - a.0).to_f64()).round().to_i32_sat())
+            }
+        }
+        xs.sort_unstable()
+        let k: u64 = 0
+        while k + 1 < xs.len() {
+            for x in std.num.max(xs[k], 0)..std.num.min(xs[k + 1], WIDTH.to_i32() - 1) + 1 { c.plot(x, y, w) }
+            k += 2
+        }
+    }
+}
+
+/// Moves the bitmap by (dx, dy); what comes in is unset.
+pub fn Canvas.scroll(mut c: Canvas, dx: i32, dy: i32) {
+    if !c.charge(WIDTH * HEIGHT) { return }
+    let old = std.mem.replace(mut c.pixels, Vec.filled(WIDTH * HEIGHT, UNSET))
+    for y in 0..HEIGHT {
+        let sy = y.to_i32() - dy
+        if sy >= 0 && sy.to_u64() < HEIGHT {
+            for x in 0..WIDTH {
+                let sx = x.to_i32() - dx
+                if sx >= 0 && sx.to_u64() < WIDTH { c.pixels[y * WIDTH + x] = old[sy.to_u64() * WIDTH + sx.to_u64()] }
+            }
+        }
+    }
+}

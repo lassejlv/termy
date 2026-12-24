@@ -62,6 +62,7 @@ Keep Rust's names: types, functions, fields, constants, test names (`fn round_tr
 | `matches!(x, A \| B)` | `x is .A \| .B` |
 | `'outer: for .. continue 'outer` | the inner loop in its own function (no labels) |
 | `format!("{x} {:04x}", y)` | `"$x"`, then `s.push_hex_u64(y, 4)` |
+| `if let Some(x) = self.f.as_mut()` | a pattern never binds in place: `let .Some(x) = std.mem.take(mut s.f) else { .. }`, change `x`, `s.f = .Some(move x)` |
 | `Default::default()` | field defaults and `T {}`, or `std.Default.default()` |
 | `impl Drop` | `close(move x)`, see [threads](#threads-and-locks) |
 | `#[inline]`, `#[cold]` | `@inline`, `@cold` |
@@ -227,7 +228,7 @@ test "a terminal performs its own parser" {
 
 - A dot call sees the methods of **every trait in the workspace**: a trait method named `hash` made `name.hash()` ambiguous in another package. Give trait methods names of their own.
 - An impl cannot take a parameter that appears only in the trait (`impl<K: X> Hashing<K> for Fx` is refused as `unbound_impl_param`). Put the trait on the key instead: `engine.intern.Key`.
-- `checkpoint!` and `checkpoint_enum!` become `impl engine.snapshot.Wire for T` beside the type, fields in the Rust order: see `engine/style.blood`.
+- `checkpoint!` and `checkpoint_enum!` become `impl engine.snapshot.Wire for T` beside the type, fields in the Rust order: see `engine/style.blood`. An array has no length on the wire: `engine.snapshot.write_items` and `read_items`.
 - `Box<dyn Trait>` has no counterpart. Use a generic, or an enum of the cases.
 
 ## Views, rows and mutation
@@ -493,6 +494,7 @@ test "platform" { provide { Sys } { assert probe()? >= 0 && Sys.getppid() > 0 &&
 | `no impl of Shareable for T0` | write `struct`, not `linear struct` |
 | `unbound_impl_param` | the trait goes on the key type |
 | `ambiguous dot call .hash` | a trait method somewhere shares the name; rename yours |
+| `field_default: a field or parameter default must be a closed value` for a tuple | name the tuple as a `const` and default to that |
 | `linear_not_consumed` at an `assert` or `?` | `defer` the release right after creating it |
 | `a trailing brace closure ... in a condition` | bind the result to a `let` first |
 | `LenderKilled` | a view of a temporary crosses a call inside `if x is ..`; move the call into a small function |

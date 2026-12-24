@@ -1,0 +1,201 @@
+/// Write controls and colors: W(...) options, color specs (index, letter, HLS, RGB) and
+/// VT340's color map.
+namespace engine.regis
+
+/// VT340's color map, in percent.
+const VT340_COLORS: [(u8, u8, u8); 16] = [
+    (0, 0, 0),
+    (20, 20, 80),
+    (80, 13, 13),
+    (20, 80, 20),
+    (80, 20, 80),
+    (20, 80, 80),
+    (80, 80, 20),
+    (53, 53, 53),
+    (26, 26, 26),
+    (33, 33, 60),
+    (60, 26, 26),
+    (33, 60, 33),
+    (60, 33, 60),
+    (33, 60, 60),
+    (60, 60, 33),
+    (80, 80, 80),
+]
+
+const PATTERNS: [u8; 10] = [0x00, 0xff, 0xf0, 0xe4, 0xaa, 0xea, 0x88, 0x84, 0xc8, 0xfa]
+
+/// The number at `i`, if that is what is there.
+priv fn number_at(items: [Item], i: u64) -> Option<i32> {
+    if i < items.len() && items[i] is .Number(n) { .Some(n) } else { .None }
+}
+
+/// The coordinate at `i`, if that is what is there.
+priv fn coord_at(items: [Item], i: u64) -> Option<Coord> {
+    if i < items.len() && items[i] is .Coord(c) { .Some(c) } else { .None }
+}
+
+/// W(...) options: I color, V R E C modes, N negate, P pattern, M multiplier.
+pub fn write_options(mut w: Write, items: [Item], colors: [(u8, u8, u8)]) {
+    let i: u64 = 0
+    while i < items.len() {
+        let next = i + 1
+        i = next
+        if items[next - 1] is .Letter(letter) {
+            match letter {
+                'I' => if next < items.len() {
+                    if color_index(items[next], colors) is .Some(c) { w.color = c }
+                    i = next + 1
+                },
+                'V' => w.mode = .Overlay,
+                'R' => w.mode = .Replace,
+                'E' => w.mode = .Erase,
+                'C' => w.mode = .Complement,
+                'N' => if number_at(items, next) is .Some(n) {
+                    w.negate = n != 0
+                    i = next + 1
+                },
+                'P' => if next < items.len() && write_pattern(mut w, items[next]) { i = next + 1 },
+                'M' => if number_at(items, next) is .Some(m) {
+                    w.multiplier = std.num.clamp(m, 1, 16).to_u16()
+                    i = next + 1
+                },
+                _ => {}
+            }
+        }
+    }
+}
+
+/// What follows P: a pattern's number, its bits, or (M n). False for anything else.
+priv fn write_pattern(mut w: Write, item: Item) -> bool {
+    match item {
+        .Number(n) => {
+            w.pattern = if n >= 0 && n < 10 { PATTERNS[n.to_u64()] } else {
+                // Binary digits written as a number: P11110000.
+                binary("$n")
+            }
+            true
+        }
+        .Str(bits) => {
+            w.pattern = binary(bits)
+            true
+        }
+        .Group(g) => {
+            if g.len() == 2 && g[0] == Item.Letter('M') && number_at(g, 1) is .Some(m) {
+                w.multiplier = std.num.clamp(m, 1, 16).to_u16()
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Up to eight 0/1 digits, repeated to fill eight bits.
+priv fn binary(bits: [u8]) -> u8 {
+    let kept: [u8; 8] = [0; 8]
+    let n: u64 = 0
+    for b in bits {
+        if n < 8 && (b == '0' || b == '1') {
+            kept[n] = b - '0'
+            n += 1
+        }
+    }
+    if n == 0 { return 0xff }
+    let out: u8 = 0
+    for i in 0..8u64 { out = out << 1 | kept[i % n] }
+    out
+}
+
+/// A color: an index (I3), or a spec group I(R), I(H120L50S100), I(R50G20B10), mapped to the
+/// nearest color map entry as a VT340 does.
+pub fn color_index(item: Item, colors: [(u8, u8, u8)]) -> Option<u8> {
+    match item {
+        .Number(n) => .Some(rem_euclid(n, 16).to_u8()),
+        .Group(spec) => {
+            let .Some(rgb) = color_spec(spec) else { return .None }
+            let best: u64 = 0
+            for i in 1..16u64 { if color_distance(colors[i], rgb) < color_distance(colors[best], rgb) { best = i } }
+            .Some(best.to_u8())
+        }
+        _ => .None,
+    }
+}
+
+priv fn color_distance(a: (u8, u8, u8), b: (u8, u8, u8)) -> i32 {
+    squared(a.0, b.0) + squared(a.1, b.1) + squared(a.2, b.2)
+}
+
+priv fn squared(a: u8, b: u8) -> i32 {
+    let d = a.to_i32() - b.to_i32()
+    d * d
+}
+
+priv fn rem_euclid(n: i32, m: i32) -> i32 {
+    let r = n % m
+    if r < 0 { r + m } else { r }
+}
+
+/// A color spec in percent: a letter (D R G B C Y M W), H L S (DEC hue: 0 blue, 120 red,
+/// 240 green), or R G B.
+pub fn color_spec(spec: [Item]) -> Option<(u8, u8, u8)> {
+    let values: [Option<i32>; 6] = [.None; 6]
+    let letter_only: u8 = 0
+    let i: u64 = 0
+    while i < spec.len() {
+        if spec[i] is .Letter(l) {
+            let slot = position("HLSRGB", 0, l)
+            let value = number_at(spec, i + 1)
+            if slot < 6 && value is .Some(_) {
+                values[slot] = value
+                i += 1
+            } else {
+                letter_only = l
+            }
+        }
+        i += 1
+    }
+    if values[0] is .Some(h) {
+        return .Some(hls(
+            rem_euclid(h, 360).to_f64(),
+            std.num.clamp(values[1] ?? 50, 0, 100).to_f64() / 100.0,
+            std.num.clamp(values[2] ?? 100, 0, 100).to_f64() / 100.0,
+        ))
+    }
+    if values[3] is .Some(_) || values[4] is .Some(_) || values[5] is .Some(_) {
+        return .Some((percent(values[3]), percent(values[4]), percent(values[5])))
+    }
+    match letter_only {
+        'D' => .Some((0, 0, 0)),
+        'R' => .Some((100, 0, 0)),
+        'G' => .Some((0, 100, 0)),
+        'B' => .Some((0, 0, 100)),
+        'C' => .Some((0, 100, 100)),
+        'Y' => .Some((100, 100, 0)),
+        'M' => .Some((100, 0, 100)),
+        'W' => .Some((100, 100, 100)),
+        _ => .None,
+    }
+}
+
+priv fn percent(v: Option<i32>) -> u8 { std.num.clamp(v ?? 0, 0, 100).to_u8() }
+
+/// DEC HLS (hue 0 is blue) to RGB in percent.
+priv fn hls(h: f64, l: f64, s: f64) -> (u8, u8, u8) {
+    // DEC hue 0 is blue; the usual 0 is red, 120 degrees around.
+    let h = (h + 240.0) % 360.0
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s
+    let x = c * (1.0 - (h / 60.0 % 2.0 - 1.0).abs())
+    let m = l - c / 2.0
+    let rgb: (f64, f64, f64) = match h.to_u32() / 60 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    }
+    (hls_part(rgb.0 + m), hls_part(rgb.1 + m), hls_part(rgb.2 + m))
+}
+
+priv fn hls_part(v: f64) -> u8 { std.f64.clamp((v * 100.0).round(), 0.0, 100.0).to_u8() }
+
+priv fn pct(v: u8) -> u8 { (v.to_u32() * 255 / 100).to_u8() }

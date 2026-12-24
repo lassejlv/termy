@@ -94,6 +94,21 @@ pub fn Reader.scalar(mut r: Reader) -> u32 fails { SnapshotError } {
     c
 }
 
+/// `[T; N]` in Rust: the items without a length.
+pub fn write_items<T: Wire>(items: [T], mut w: Writer) { for item in items { Wire.write(item, mut w) } }
+
+/// The `n` items `write_items` wrote.
+pub fn read_items<T: Wire>(mut r: Reader, n: u64) -> Vec<T> fails { SnapshotError } {
+    if n > r.left() { fail .Invalid }
+    r.reserve(n.saturating_mul(std.mem.size_of<T>()))?
+    if r.depth >= 64 { fail .Limit }
+    r.depth += 1
+    let items: Vec<T> = Vec.with_capacity(n)
+    for _ in 0..n { items.push(Wire.read(mut r)?) }
+    r.depth -= 1
+    items
+}
+
 /// `Wire.write` behind a `view`, which has no impl of its own.
 pub fn put<T: Wire>(x: T, mut w: Writer) { Wire.write(x, mut w) }
 
