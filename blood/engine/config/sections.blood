@@ -1,0 +1,419 @@
+/// The config sections the app (rather than the engine) acts on, carried over from Termy's
+/// previous config: `[general]`, `[tabs]`, `[mouse]` (and the new `[links]`) and the window, font, selection, scrollback
+/// and shell keys that came with it. Every enum lists its config spellings in `NAMES`, old
+/// aliases included; the first spelling of each value is the one written back.
+namespace engine.config
+
+/// The canonical config spelling of `x`: the first one listed.
+priv fn name_of<T: Eq>(names: [(str, T)], x: T) -> str {
+    for i in 0..names.len() { if names[i].1 == x { return names[i].0.clone() } }
+    ""
+}
+
+/// `[general]`: app behavior.
+@derive(Copy, Eq, Show, Default)
+pub struct GeneralConfig {
+    /// Ask before quitting, always.
+    warn_on_quit: bool = false,
+    /// Ask before quitting while a tab runs a program other than its shell.
+    warn_on_quit_with_running_process: bool = true,
+    /// FPS, CPU and memory in a corner of the window.
+    show_debug_overlay: bool = false,
+    /// Look for newer releases, and download and install them or only tell.
+    auto_update: AutoUpdate = .Install,
+    /// Recover the last desktop layout with fresh shells after a host restart.
+    restore_workspace: bool = false,
+}
+
+/// `[tabs]`: the tab bar and tab titles.
+@derive(Eq, Show, Default)
+pub struct TabsConfig {
+    /// Where a tab's title comes from, first match wins; empty: the mode's own order.
+    tab_title_priority: Vec<TabTitleSource> = [],
+    tab_title_mode: TabTitleMode = .Smart,
+    /// The title when no source has one.
+    tab_title_fallback: str = "Terminal",
+    /// OSC 0/2 titles starting with this set the tab title explicitly.
+    tab_title_explicit_prefix: str = "termy:tab:",
+    /// Shell integration may set the title from the prompt and the running command.
+    tab_title_shell_integration: bool = true,
+    /// The title at the prompt; `{cwd}` is the working directory.
+    tab_title_prompt_format: str = "{cwd}",
+    /// The title while a command runs; `{command}` is the command.
+    tab_title_command_format: str = "{command}",
+    tab_close_visibility: TabCloseVisibility = .Hover,
+    tab_width_mode: TabWidthMode = .Uniform,
+    tab_bar_position: TabBarPosition = .Top,
+    tab_style: TabStyle = .Native,
+    /// Number badges on the first nine tabs while the tab-switch modifier is held.
+    tab_switch_modifier_hints: bool = true,
+    /// The workspace sidebar to the left of the tabs.
+    sidebar_enabled: bool = false,
+    /// Its width in logical pixels, 120–420.
+    sidebar_width: f32 = 200.0,
+}
+
+/// `tab_title_priority`, or the order `tab_title_mode` implies.
+pub fn TabsConfig.title_sources(t: TabsConfig) -> Vec<TabTitleSource> {
+    if !t.tab_title_priority.is_empty() { return t.tab_title_priority.clone() }
+    match t.tab_title_mode {
+        .Smart => [.Manual, .Explicit, .Shell, .Fallback],
+        .Shell => [.Manual, .Shell, .Fallback],
+        .Explicit => [.Manual, .Explicit, .Fallback],
+        .Static => [.Manual, .Fallback],
+    }
+}
+
+/// `[general] auto_update`: `true`, `"notify"` or `false` (`true` and `false` are TOML
+/// booleans; the strings are accepted too).
+@derive(Copy, Eq, Show, Default)
+pub enum AutoUpdate {
+    /// Check at launch and every few hours, download a newer release in the background and
+    /// offer to restart into it, where Termy can update itself (a macOS app, an AppImage).
+    @std.Default(default) Install,
+    /// Check the same way, but only tell about a newer release.
+    Notify,
+    /// Never check on its own; `check_for_updates` still does.
+    Off,
+}
+
+pub const AutoUpdate.NAMES: [(str, AutoUpdate); 5] = [
+    ("true", .Install),
+    ("install", .Install),
+    ("notify", .Notify),
+    ("false", .Off),
+    ("off", .Off),
+]
+
+pub fn AutoUpdate.name(x: AutoUpdate) -> str { name_of(AutoUpdate.NAMES, x) }
+
+/// A source of tab titles.
+@derive(Copy, Eq, Show, Default)
+pub enum TabTitleSource {
+    /// Renamed by the user.
+    Manual,
+    /// OSC 0/2 with `tab_title_explicit_prefix`.
+    Explicit,
+    /// The shell or program's own title.
+    @std.Default(default) Shell,
+    /// `tab_title_fallback`.
+    Fallback,
+}
+
+pub const TabTitleSource.NAMES: [(str, TabTitleSource); 7] = [
+    ("manual", .Manual),
+    ("explicit", .Explicit),
+    ("shell", .Shell),
+    ("app", .Shell),
+    ("terminal", .Shell),
+    ("fallback", .Fallback),
+    ("default", .Fallback),
+]
+
+pub fn TabTitleSource.name(x: TabTitleSource) -> str { name_of(TabTitleSource.NAMES, x) }
+
+@derive(Copy, Eq, Show, Default)
+pub enum TabTitleMode {
+    @std.Default(default) Smart,
+    Shell,
+    Explicit,
+    Static,
+}
+
+pub const TabTitleMode.NAMES: [(str, TabTitleMode); 4] = [
+    ("smart", .Smart),
+    ("shell", .Shell),
+    ("explicit", .Explicit),
+    ("static", .Static),
+]
+
+pub fn TabTitleMode.name(x: TabTitleMode) -> str { name_of(TabTitleMode.NAMES, x) }
+
+/// When tabs show their close button.
+@derive(Copy, Eq, Show, Default)
+pub enum TabCloseVisibility {
+    ActiveHover,
+    @std.Default(default) Hover,
+    Always,
+}
+
+pub const TabCloseVisibility.NAMES: [(str, TabCloseVisibility); 5] = [
+    ("active_hover", .ActiveHover),
+    ("activehover", .ActiveHover),
+    ("active+hover", .ActiveHover),
+    ("hover", .Hover),
+    ("always", .Always),
+]
+
+pub fn TabCloseVisibility.name(x: TabCloseVisibility) -> str { name_of(TabCloseVisibility.NAMES, x) }
+
+@derive(Copy, Eq, Show, Default)
+pub enum TabWidthMode {
+    Stable,
+    ActiveGrow,
+    @std.Default(default) Uniform,
+    ActiveGrowSticky,
+}
+
+pub const TabWidthMode.NAMES: [(str, TabWidthMode); 10] = [
+    ("stable", .Stable),
+    ("active_grow", .ActiveGrow),
+    ("activegrow", .ActiveGrow),
+    ("active-grow", .ActiveGrow),
+    ("uniform", .Uniform),
+    ("fixed", .Uniform),
+    ("equal", .Uniform),
+    ("active_grow_sticky", .ActiveGrowSticky),
+    ("activegrowsticky", .ActiveGrowSticky),
+    ("active-grow-sticky", .ActiveGrowSticky),
+]
+
+pub fn TabWidthMode.name(x: TabWidthMode) -> str { name_of(TabWidthMode.NAMES, x) }
+
+@derive(Copy, Eq, Show, Default)
+pub enum TabBarPosition {
+    @std.Default(default) Top,
+    /// A sidebar on the right.
+    Right,
+}
+
+pub const TabBarPosition.NAMES: [(str, TabBarPosition); 2] = [
+    ("top", .Top),
+    ("right", .Right),
+]
+
+pub fn TabBarPosition.name(x: TabBarPosition) -> str { name_of(TabBarPosition.NAMES, x) }
+
+/// Native: macOS window tabs (the WinUI tab strip on Windows); custom: Termy's own strip.
+@derive(Copy, Eq, Show, Default)
+pub enum TabStyle {
+    @std.Default(default) Native,
+    Custom,
+}
+
+pub const TabStyle.NAMES: [(str, TabStyle); 2] = [
+    ("native", .Native),
+    ("custom", .Custom),
+]
+
+pub fn TabStyle.name(x: TabStyle) -> str { name_of(TabStyle.NAMES, x) }
+
+/// How the panes without focus step back: their text fades towards the background, their
+/// own backgrounds a little, and with `cinematic` their colour drains; the focused pane gets
+/// a faint ring.
+@derive(Copy, Eq, Show, Default)
+pub enum PaneFocusEffect {
+    Off,
+    @std.Default(default) SoftSpotlight,
+    Cinematic,
+    Minimal,
+}
+
+pub const PaneFocusEffect.NAMES: [(str, PaneFocusEffect); 8] = [
+    ("off", .Off),
+    ("none", .Off),
+    ("soft_spotlight", .SoftSpotlight),
+    ("softspotlight", .SoftSpotlight),
+    ("soft-spotlight", .SoftSpotlight),
+    ("spotlight", .SoftSpotlight),
+    ("cinematic", .Cinematic),
+    ("minimal", .Minimal),
+]
+
+pub fn PaneFocusEffect.name(x: PaneFocusEffect) -> str { name_of(PaneFocusEffect.NAMES, x) }
+
+@derive(Copy, Eq, Show, Default)
+pub enum ScrollbarVisibility {
+    Off,
+    Always,
+    @std.Default(default) OnScroll,
+}
+
+pub const ScrollbarVisibility.NAMES: [(str, ScrollbarVisibility); 4] = [
+    ("off", .Off),
+    ("always", .Always),
+    ("on_scroll", .OnScroll),
+    ("onscroll", .OnScroll),
+]
+
+pub fn ScrollbarVisibility.name(x: ScrollbarVisibility) -> str { name_of(ScrollbarVisibility.NAMES, x) }
+
+@derive(Copy, Eq, Show, Default)
+pub enum ScrollbarStyle {
+    @std.Default(default) Neutral,
+    MutedTheme,
+    Theme,
+}
+
+pub const ScrollbarStyle.NAMES: [(str, ScrollbarStyle); 4] = [
+    ("neutral", .Neutral),
+    ("muted_theme", .MutedTheme),
+    ("mutedtheme", .MutedTheme),
+    ("theme", .Theme),
+]
+
+pub fn ScrollbarStyle.name(x: ScrollbarStyle) -> str { name_of(ScrollbarStyle.NAMES, x) }
+
+/// The directory a session starts in when `working_dir` is unset and no window gave one.
+@derive(Copy, Eq, Show, Default)
+pub enum WorkingDirFallback {
+    Home,
+    /// Termy's own working directory.
+    @std.Default(default) Process,
+}
+
+pub const WorkingDirFallback.NAMES: [(str, WorkingDirFallback); 4] = [
+    ("home", .Home),
+    ("user", .Home),
+    ("process", .Process),
+    ("cwd", .Process),
+]
+
+pub fn WorkingDirFallback.name(x: WorkingDirFallback) -> str { name_of(WorkingDirFallback.NAMES, x) }
+
+/// Termy has always started in the home directory on macOS and Windows, and where it was
+/// started from on Linux.
+pub const DEFAULT_WORKING_DIR_FALLBACK: WorkingDirFallback = if std.os.macos() { .Home } else { .Process }
+
+/// The shell new sessions run on Windows when `program` is unset.
+@derive(Copy, Eq, Show, Default)
+pub enum WindowsShell {
+    /// `%COMSPEC%`.
+    @std.Default(default) Auto,
+    Cmd,
+    PowerShell,
+    PowerShellCore,
+    GitBash,
+}
+
+pub const WindowsShell.NAMES: [(str, WindowsShell); 21] = [
+    ("auto", .Auto),
+    ("automatic", .Auto),
+    ("cmd", .Cmd),
+    ("command_prompt", .Cmd),
+    ("commandprompt", .Cmd),
+    ("powershell", .PowerShell),
+    ("power_shell", .PowerShell),
+    ("windows_powershell", .PowerShell),
+    ("ps", .PowerShell),
+    ("pwsh", .PowerShellCore),
+    ("powershell_core", .PowerShellCore),
+    ("powershellcore", .PowerShellCore),
+    ("powershell_7", .PowerShellCore),
+    ("powershell-7", .PowerShellCore),
+    ("powershell7", .PowerShellCore),
+    ("power_shell_7", .PowerShellCore),
+    ("power_shell_core", .PowerShellCore),
+    ("git_bash", .GitBash),
+    ("gitbash", .GitBash),
+    ("git-bash", .GitBash),
+    ("bash", .GitBash),
+]
+
+pub fn WindowsShell.name(x: WindowsShell) -> str { name_of(WindowsShell.NAMES, x) }
+
+/// The program this preset runs; `.None` for `Auto`.
+pub fn WindowsShell.program(s: WindowsShell) -> Option<str> {
+    match s {
+        .Auto => .None,
+        .Cmd => .Some("cmd.exe"),
+        .PowerShell => .Some("powershell.exe"),
+        .PowerShellCore => .Some("pwsh.exe"),
+        .GitBash => .Some("C:\\Program Files\\Git\\bin\\bash.exe"),
+    }
+}
+
+/// `TERM_PROGRAM`: `ghostty` turns on features programs reserve for Ghostty (Claude Code's
+/// progress bar); `termy` names Termy (neofetch and the like).
+@derive(Copy, Eq, Show, Default)
+pub enum TermProgram {
+    Termy,
+    @std.Default(default) Ghostty,
+}
+
+pub const TermProgram.NAMES: [(str, TermProgram); 2] = [
+    ("termy", .Termy),
+    ("ghostty", .Ghostty),
+]
+
+pub fn TermProgram.name(x: TermProgram) -> str { name_of(TermProgram.NAMES, x) }
+
+/// `[mouse]`.
+@derive(Copy, Eq, Show, Default)
+pub struct MouseConfig {
+    /// Lines per wheel notch, 0.1–1000.
+    scroll_multiplier: f32 = 3.0,
+}
+
+/// Keys from Termy's previous config that parse but do nothing yet, by section. Setting one
+/// warns once.
+pub const NOT_SUPPORTED: [(str, str); 14] = [
+    ("general", "multiplexer_enabled"),
+    ("general", "tmux_enabled"),
+    ("general", "tmux_persistence"),
+    ("general", "tmux_exclusive"),
+    ("general", "tmux_binary"),
+    ("general", "tmux_command_prefix"),
+    ("general", "tmux_show_active_pane_border"),
+    ("general", "native_tab_persistence"),
+    ("general", "native_layout_autosave"),
+    ("general", "native_buffer_persistence"),
+    ("general", "onboarding_complete"),
+    ("general", "command_palette_show_keybinds"),
+    ("general", "inspector_height"),
+    ("general", "app_icon"),
+]
+
+/// `[links]`: URLs and file paths found in plain text, underlined while the open modifier is
+/// held and opened by clicking them with it.
+@derive(Eq, Show, Default)
+pub struct LinksConfig {
+    detect_urls: bool = true,
+    /// Only paths that exist are underlined.
+    detect_paths: bool = true,
+    /// Also opens OSC 8 hyperlinks.
+    open_modifier: OpenModifier = DEFAULT_OPEN_MODIFIER,
+    file_opener: FileOpener = .Default,
+    /// The editor command for `file_opener = "editor"`, `{path}`, `{line}` and `{col}`
+    /// replaced in individual arguments (`code -g {path}:{line}:{col}`). Quotes group
+    /// arguments; no shell expansion. Empty: `$VISUAL` or `$EDITOR` in a new tab.
+    editor: str = "",
+}
+
+/// The modifier that underlines links and opens them on click.
+@derive(Copy, Eq, Show, Default)
+pub enum OpenModifier {
+    /// ⌘ on macOS, the Super (Windows) key elsewhere.
+    Cmd,
+    @std.Default(default) Ctrl,
+    Alt,
+}
+
+pub const OpenModifier.NAMES: [(str, OpenModifier); 7] = [
+    ("cmd", .Cmd),
+    ("command", .Cmd),
+    ("super", .Cmd),
+    ("ctrl", .Ctrl),
+    ("control", .Ctrl),
+    ("alt", .Alt),
+    ("option", .Alt),
+]
+
+pub fn OpenModifier.name(x: OpenModifier) -> str { name_of(OpenModifier.NAMES, x) }
+
+pub const DEFAULT_OPEN_MODIFIER: OpenModifier = if std.os.macos() { .Cmd } else { .Ctrl }
+
+/// What opens a file path: the system's app for it, or `[links] editor` at the line.
+@derive(Copy, Eq, Show, Default)
+pub enum FileOpener {
+    @std.Default(default) Default,
+    Editor,
+}
+
+pub const FileOpener.NAMES: [(str, FileOpener); 3] = [
+    ("default", .Default),
+    ("system", .Default),
+    ("editor", .Editor),
+]
+
+pub fn FileOpener.name(x: FileOpener) -> str { name_of(FileOpener.NAMES, x) }

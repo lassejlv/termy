@@ -1,0 +1,497 @@
+/// `[keybindings]`: chords the window handles itself instead of sending them to the terminal,
+/// written `"ctrl+shift+c" = "copy"`. `"none"` unbinds a default chord so the application gets it.
+namespace engine.config
+
+/// What a bound chord does.
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Copy,
+    Paste,
+    NewWindow,
+    FontSizeUp,
+    FontSizeDown,
+    FontSizeReset,
+    Search,
+    ScrollPageUp,
+    ScrollPageDown,
+    ScrollToTop,
+    ScrollToBottom,
+    ScrollToPromptPrev,
+    ScrollToPromptNext,
+    SelectLastOutput,
+    /// Select all of the scrollback and the screen.
+    SelectAll,
+    /// With the find panel open: the next older match, the next newer one, case sensitivity
+    /// on or off, and closing it. Their chords reach the terminal while it is closed.
+    SearchNext,
+    SearchPrevious,
+    ToggleSearchCaseSensitive,
+    ToggleSearchRegex,
+    CloseSearch,
+    ClearScrollback,
+    /// Clear the scrollback and the screen but for the cursor's line (at a prompt, the
+    /// prompt), which moves to the top.
+    ClearScreen,
+    NewTab,
+    CloseTab,
+    NextTab,
+    PrevTab,
+    MoveTabLeft,
+    MoveTabRight,
+    /// The tab at this place, 1–9 (9 is the last tab).
+    SelectTab(u8),
+    SplitRight,
+    SplitDown,
+    /// Focus the pane next to the focused one on this side.
+    FocusPane(Side),
+    /// Focus the pane at this place in the tab, 1–9 in layout order (9 is the last pane).
+    FocusPaneAt(u8),
+    /// Focus the next pane in layout order, or the previous one, wrapping round.
+    FocusPaneNext,
+    FocusPanePrevious,
+    /// Move the edge of the focused pane's split towards this side.
+    ResizePane(Side),
+    EqualizePanes,
+    /// Close the focused pane; its tab with the last pane, the window with the last tab.
+    ClosePane,
+    /// Show the focused pane alone in its tab, or all of them again.
+    ZoomPane,
+    /// Open the config file in the system's text editor.
+    OpenConfig,
+    /// Edit the current tab's name in its place in the tab row; an empty name gives the tab
+    /// its automatic title back.
+    RenameTab,
+    /// Show the tab bar or hide it, whatever `[window] tab_bar` says, until toggled again.
+    ToggleTabBar,
+    /// Fill the screen with the window, or put it back.
+    ToggleFullScreen,
+    Quit,
+    MinimizeWindow,
+    RestartApp,
+    SwitchTheme,
+    PrettifyConfig,
+    AppInfo,
+    CheckForUpdates,
+    ViewReleaseNotes,
+    BrowseReleaseNotes,
+    SetDefaultTerminal,
+}
+
+/// A direction from a pane.
+@derive(Copy, Eq, Hash, Show)
+pub enum Side {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// Action names as written in the config.
+pub const ACTIONS: [(str, Action); 75] = [
+    ("copy", .Copy),
+    ("paste", .Paste),
+    ("new_window", .NewWindow),
+    ("font_size_up", .FontSizeUp),
+    ("font_size_down", .FontSizeDown),
+    ("font_size_reset", .FontSizeReset),
+    ("search", .Search),
+    ("scroll_page_up", .ScrollPageUp),
+    ("scroll_page_down", .ScrollPageDown),
+    ("scroll_to_top", .ScrollToTop),
+    ("scroll_to_bottom", .ScrollToBottom),
+    ("scroll_to_prompt_prev", .ScrollToPromptPrev),
+    ("scroll_to_prompt_next", .ScrollToPromptNext),
+    ("select_last_output", .SelectLastOutput),
+    ("select_all", .SelectAll),
+    ("search_next", .SearchNext),
+    ("search_previous", .SearchPrevious),
+    ("toggle_search_case_sensitive", .ToggleSearchCaseSensitive),
+    ("toggle_search_regex", .ToggleSearchRegex),
+    ("close_search", .CloseSearch),
+    ("clear_scrollback", .ClearScrollback),
+    ("clear_screen", .ClearScreen),
+    ("new_tab", .NewTab),
+    ("close_tab", .CloseTab),
+    ("next_tab", .NextTab),
+    ("prev_tab", .PrevTab),
+    ("move_tab_left", .MoveTabLeft),
+    ("move_tab_right", .MoveTabRight),
+    ("select_tab_1", .SelectTab(1)),
+    ("select_tab_2", .SelectTab(2)),
+    ("select_tab_3", .SelectTab(3)),
+    ("select_tab_4", .SelectTab(4)),
+    ("select_tab_5", .SelectTab(5)),
+    ("select_tab_6", .SelectTab(6)),
+    ("select_tab_7", .SelectTab(7)),
+    ("select_tab_8", .SelectTab(8)),
+    ("select_tab_9", .SelectTab(9)),
+    ("split_right", .SplitRight),
+    ("split_down", .SplitDown),
+    ("focus_pane_left", .FocusPane(.Left)),
+    ("focus_pane_right", .FocusPane(.Right)),
+    ("focus_pane_up", .FocusPane(.Up)),
+    ("focus_pane_down", .FocusPane(.Down)),
+    ("focus_pane_1", .FocusPaneAt(1)),
+    ("focus_pane_2", .FocusPaneAt(2)),
+    ("focus_pane_3", .FocusPaneAt(3)),
+    ("focus_pane_4", .FocusPaneAt(4)),
+    ("focus_pane_5", .FocusPaneAt(5)),
+    ("focus_pane_6", .FocusPaneAt(6)),
+    ("focus_pane_7", .FocusPaneAt(7)),
+    ("focus_pane_8", .FocusPaneAt(8)),
+    ("focus_pane_9", .FocusPaneAt(9)),
+    ("focus_pane_next", .FocusPaneNext),
+    ("focus_pane_previous", .FocusPanePrevious),
+    ("resize_pane_left", .ResizePane(.Left)),
+    ("resize_pane_right", .ResizePane(.Right)),
+    ("resize_pane_up", .ResizePane(.Up)),
+    ("resize_pane_down", .ResizePane(.Down)),
+    ("equalize_panes", .EqualizePanes),
+    ("close_pane", .ClosePane),
+    ("zoom_pane", .ZoomPane),
+    ("open_config", .OpenConfig),
+    ("rename_tab", .RenameTab),
+    ("toggle_tab_bar_visibility", .ToggleTabBar),
+    ("toggle_fullscreen", .ToggleFullScreen),
+    // Quit the app: every window, asking first where a program runs.
+    ("quit", .Quit),
+    ("minimize_window", .MinimizeWindow),
+    // Start the app again: the same binary, a fresh process.
+    ("restart_app", .RestartApp),
+    // Pick a theme from a searchable list; the pick is written to the config file.
+    ("switch_theme", .SwitchTheme),
+    // Rewrite the config file canonically formatted, keeping its comments.
+    ("prettify_config", .PrettifyConfig),
+    // The app's version and build: the About panel on macOS, a dialog elsewhere.
+    ("app_info", .AppInfo),
+    // Ask GitHub for a newer release now, whatever `general.auto_update` says.
+    ("check_for_updates", .CheckForUpdates),
+    // The running version's release notes, in the browser.
+    ("view_release_notes", .ViewReleaseNotes),
+    // Every release's notes, in the browser.
+    ("browse_release_notes", .BrowseReleaseNotes),
+    // Make Termy the system's default terminal where the system has one.
+    ("set_default_terminal", .SetDefaultTerminal),
+]
+
+/// Whether the action only acts while the find panel is open: its chord reaches the
+/// terminal otherwise (Escape above all).
+pub fn Action.needs_search(a: Action) -> bool {
+    a is .SearchNext | .SearchPrevious | .ToggleSearchCaseSensitive | .ToggleSearchRegex | .CloseSearch
+}
+
+pub fn Action.from_name(name: str) -> Option<Action> {
+    for i in 0..ACTIONS.len() { if ACTIONS[i].0 == name { return .Some(ACTIONS[i].1) } }
+    .None
+}
+
+pub fn Action.name(a: Action) -> str { name_of(ACTIONS, a) }
+
+/// The modifiers a chord holds.
+@derive(Copy, Eq, Hash, Show, Default)
+pub struct ChordMods { bits: u8 }
+
+pub const ChordMods.NONE: ChordMods = ChordMods { bits: 0 }
+pub const ChordMods.CTRL: ChordMods = ChordMods { bits: 1 }
+pub const ChordMods.SHIFT: ChordMods = ChordMods { bits: 2 }
+pub const ChordMods.ALT: ChordMods = ChordMods { bits: 4 }
+/// Cmd on macOS, the Windows or Super key elsewhere.
+pub const ChordMods.SUPER: ChordMods = ChordMods { bits: 8 }
+/// Cmd on macOS, Ctrl elsewhere: the platform's command modifier.
+pub const ChordMods.SECONDARY: ChordMods = if std.os.macos() { ChordMods { bits: 8 } } else { ChordMods { bits: 1 } }
+
+pub fn ChordMods.contains(m: ChordMods, other: ChordMods) -> bool { m.bits & other.bits == other.bits }
+
+pub fn ChordMods.without(m: ChordMods, other: ChordMods) -> ChordMods { ChordMods { bits: m.bits & ~other.bits } }
+
+/// `BitOr`: operators cannot be overloaded.
+pub fn ChordMods.with(m: ChordMods, other: ChordMods) -> ChordMods { ChordMods { bits: m.bits | other.bits } }
+
+/// The key of a chord: a character (lowercase) or a named key.
+@derive(Copy, Eq, Hash, Show)
+pub enum ChordKey {
+    Char(u32),
+    Enter,
+    Tab,
+    Escape,
+    Space,
+    Backspace,
+    Delete,
+    Insert,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Up,
+    Down,
+    Left,
+    Right,
+    /// F1–F24.
+    F(u8),
+}
+
+const NAMED: [(str, ChordKey); 20] = [
+    ("enter", .Enter),
+    ("return", .Enter),
+    ("tab", .Tab),
+    ("escape", .Escape),
+    ("esc", .Escape),
+    ("space", .Space),
+    ("backspace", .Backspace),
+    ("delete", .Delete),
+    ("insert", .Insert),
+    ("home", .Home),
+    ("end", .End),
+    ("page_up", .PageUp),
+    ("page_down", .PageDown),
+    ("up", .Up),
+    ("down", .Down),
+    ("left", .Left),
+    ("right", .Right),
+    ("plus", .Char('+')),
+    ("minus", .Char('-')),
+    ("equal", .Char('=')),
+]
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Chord { mods: ChordMods, key: ChordKey }
+
+/// Parses `mod+mod+key`: modifiers `ctrl`, `shift`, `alt` (or `option`), `super`
+/// (or `cmd`) and `secondary` (Cmd on macOS, Ctrl elsewhere), then one character or a key
+/// name (`enter`, `page_up`, `f5`, `plus`, ...). Case doesn't matter.
+pub fn Chord.parse(s: str) -> Option<Chord> {
+    let s = std.text.ascii_lower_str(trim(s))
+    let mods = ""
+    let key = s.clone()
+    if s.ends_with("++") {
+        mods = s[..s.len() - 2].clone()
+        key = "+"
+    } else if (try s.rfind("+")).ok() is .Some(at) {
+        mods = s[..at].clone()
+        key = s[at + 1..].clone()
+    }
+    let held = ChordMods.NONE
+    for m in mods.split("+") {
+        if m.is_empty() { continue }
+        held = held.with(match trim(m) {
+            "ctrl" | "control" => ChordMods.CTRL,
+            "shift" => ChordMods.SHIFT,
+            "alt" | "option" | "opt" => ChordMods.ALT,
+            "super" | "cmd" | "command" | "logo" => ChordMods.SUPER,
+            "secondary" => ChordMods.SECONDARY,
+            _ => return .None,
+        })
+    }
+    .Some(Chord { mods: held, key: ChordKey.parse(trim(key))? })
+}
+
+priv fn ChordKey.parse(key: str) -> Option<ChordKey> {
+    if std.text.char_count(key) == 1 { return .Some(.Char(std.text.scalar_at(key, 0))) }
+    for i in 0..NAMED.len() { if NAMED[i].0 == key { return .Some(NAMED[i].1) } }
+    if !key.starts_with("f") { return .None }
+    for i in 1..key.len() { if !std.text.is_ascii_digit(key.byte(i)) { return .None } }
+    let n = std.num.parse_u64(key[1..]) ?? 0
+    if n >= 1 && n <= 24 { .Some(.F(n.to_u8())) } else { .None }
+}
+
+/// The chords the window handles, each with its action.
+@derive(Eq, Show)
+pub struct Keybindings { bindings: Vec<(Chord, Action)> }
+
+/// Removes every binding so far, defaults included (`clear = true`).
+pub fn Keybindings.clear(mut k: Keybindings) { k.bindings.clear() }
+
+pub fn Keybindings.iter(k: Keybindings) -> [(Chord, Action)] { k.bindings.view_of() }
+
+/// Binds `chord` to `action`, replacing what it was bound to; `None` unbinds it.
+pub fn Keybindings.bind(mut k: Keybindings, chord: Chord, action: Option<Action>) {
+    k.bindings = [b for b in k.bindings if b.0 != chord]
+    if action is .Some(a) { k.bindings.push((chord, a)) }
+}
+
+/// The chords bound to `action`, in binding order.
+pub fn Keybindings.chords(k: Keybindings, action: Action) -> Vec<Chord> {
+    [b.0 for b in k.bindings if b.1 == action]
+}
+
+/// macOS uses Cmd; elsewhere Ctrl+Shift for what would clash with control characters, and
+/// plain Ctrl for the font size, as most terminals do.
+const DEFAULTS_MACOS: [(str, Action); 70] = [
+    ("cmd+c", .Copy),
+    ("cmd+v", .Paste),
+    ("cmd+n", .NewWindow),
+    ("cmd+=", .FontSizeUp),
+    ("cmd+plus", .FontSizeUp),
+    ("cmd+-", .FontSizeDown),
+    ("cmd+0", .FontSizeReset),
+    ("cmd+f", .Search),
+    ("shift+page_up", .ScrollPageUp),
+    ("shift+page_down", .ScrollPageDown),
+    ("cmd+home", .ScrollToTop),
+    ("cmd+end", .ScrollToBottom),
+    ("cmd+up", .ScrollToPromptPrev),
+    ("cmd+down", .ScrollToPromptNext),
+    ("cmd+shift+a", .SelectLastOutput),
+    ("cmd+a", .SelectAll),
+    ("cmd+g", .SearchNext),
+    ("cmd+shift+g", .SearchPrevious),
+    ("cmd+alt+c", .ToggleSearchCaseSensitive),
+    ("cmd+alt+r", .ToggleSearchRegex),
+    ("escape", .CloseSearch),
+    ("cmd+k", .ClearScreen),
+    ("cmd+alt+k", .ClearScrollback),
+    ("cmd+t", .NewTab),
+    ("cmd+alt+w", .CloseTab),
+    ("cmd+shift+]", .NextTab),
+    ("cmd+shift+[", .PrevTab),
+    ("ctrl+tab", .NextTab),
+    ("ctrl+shift+tab", .PrevTab),
+    ("cmd+shift+left", .MoveTabLeft),
+    ("cmd+shift+right", .MoveTabRight),
+    ("cmd+1", .SelectTab(1)),
+    ("cmd+2", .SelectTab(2)),
+    ("cmd+3", .SelectTab(3)),
+    ("cmd+4", .SelectTab(4)),
+    ("cmd+5", .SelectTab(5)),
+    ("cmd+6", .SelectTab(6)),
+    ("cmd+7", .SelectTab(7)),
+    ("cmd+8", .SelectTab(8)),
+    ("cmd+9", .SelectTab(9)),
+    ("cmd+d", .SplitRight),
+    ("cmd+shift+d", .SplitDown),
+    ("cmd+alt+left", .FocusPane(.Left)),
+    ("cmd+alt+right", .FocusPane(.Right)),
+    ("cmd+alt+up", .FocusPane(.Up)),
+    ("cmd+alt+down", .FocusPane(.Down)),
+    ("cmd+]", .FocusPaneNext),
+    ("cmd+[", .FocusPanePrevious),
+    ("cmd+alt+1", .FocusPaneAt(1)),
+    ("cmd+alt+2", .FocusPaneAt(2)),
+    ("cmd+alt+3", .FocusPaneAt(3)),
+    ("cmd+alt+4", .FocusPaneAt(4)),
+    ("cmd+alt+5", .FocusPaneAt(5)),
+    ("cmd+alt+6", .FocusPaneAt(6)),
+    ("cmd+alt+7", .FocusPaneAt(7)),
+    ("cmd+alt+8", .FocusPaneAt(8)),
+    ("cmd+alt+9", .FocusPaneAt(9)),
+    ("cmd+ctrl+left", .ResizePane(.Left)),
+    ("cmd+ctrl+right", .ResizePane(.Right)),
+    ("cmd+ctrl+up", .ResizePane(.Up)),
+    ("cmd+ctrl+down", .ResizePane(.Down)),
+    ("cmd+ctrl+=", .EqualizePanes),
+    ("cmd+w", .ClosePane),
+    ("cmd+shift+enter", .ZoomPane),
+    ("cmd+,", .OpenConfig),
+    ("cmd+shift+i", .RenameTab),
+    ("cmd+shift+t", .ToggleTabBar),
+    ("cmd+ctrl+f", .ToggleFullScreen),
+    ("cmd+q", .Quit),
+    ("cmd+m", .MinimizeWindow),
+]
+
+const DEFAULTS: [(str, Action); 72] = [
+    ("ctrl+shift+c", .Copy),
+    ("ctrl+shift+v", .Paste),
+    ("shift+insert", .Paste),
+    ("ctrl+shift+n", .NewWindow),
+    ("ctrl+=", .FontSizeUp),
+    ("ctrl+plus", .FontSizeUp),
+    ("ctrl+-", .FontSizeDown),
+    ("ctrl+0", .FontSizeReset),
+    ("ctrl+shift+f", .Search),
+    ("shift+page_up", .ScrollPageUp),
+    ("shift+page_down", .ScrollPageDown),
+    ("ctrl+shift+home", .ScrollToTop),
+    ("ctrl+shift+end", .ScrollToBottom),
+    ("ctrl+shift+z", .ScrollToPromptPrev),
+    ("ctrl+shift+x", .ScrollToPromptNext),
+    ("ctrl+shift+g", .SelectLastOutput),
+    ("ctrl+shift+a", .SelectAll),
+    ("f3", .SearchNext),
+    ("shift+f3", .SearchPrevious),
+    ("ctrl+shift+alt+c", .ToggleSearchCaseSensitive),
+    ("ctrl+shift+alt+r", .ToggleSearchRegex),
+    ("escape", .CloseSearch),
+    ("ctrl+shift+k", .ClearScreen),
+    ("ctrl+shift+alt+k", .ClearScrollback),
+    ("ctrl+shift+t", .NewTab),
+    ("ctrl+shift+alt+w", .CloseTab),
+    ("ctrl+tab", .NextTab),
+    ("ctrl+shift+tab", .PrevTab),
+    ("ctrl+page_down", .NextTab),
+    ("ctrl+page_up", .PrevTab),
+    ("ctrl+shift+page_up", .MoveTabLeft),
+    ("ctrl+shift+page_down", .MoveTabRight),
+    ("alt+1", .SelectTab(1)),
+    ("alt+2", .SelectTab(2)),
+    ("alt+3", .SelectTab(3)),
+    ("alt+4", .SelectTab(4)),
+    ("alt+5", .SelectTab(5)),
+    ("alt+6", .SelectTab(6)),
+    ("alt+7", .SelectTab(7)),
+    ("alt+8", .SelectTab(8)),
+    ("alt+9", .SelectTab(9)),
+    ("ctrl+shift+d", .SplitRight),
+    ("ctrl+shift+o", .SplitRight),
+    ("ctrl+shift+e", .SplitDown),
+    ("ctrl+shift+alt+d", .SplitDown),
+    ("ctrl+alt+left", .FocusPane(.Left)),
+    ("ctrl+alt+right", .FocusPane(.Right)),
+    ("ctrl+alt+up", .FocusPane(.Up)),
+    ("ctrl+alt+down", .FocusPane(.Down)),
+    ("ctrl+shift+]", .FocusPaneNext),
+    ("ctrl+shift+[", .FocusPanePrevious),
+    ("ctrl+shift+1", .FocusPaneAt(1)),
+    ("ctrl+shift+2", .FocusPaneAt(2)),
+    ("ctrl+shift+3", .FocusPaneAt(3)),
+    ("ctrl+shift+4", .FocusPaneAt(4)),
+    ("ctrl+shift+5", .FocusPaneAt(5)),
+    ("ctrl+shift+6", .FocusPaneAt(6)),
+    ("ctrl+shift+7", .FocusPaneAt(7)),
+    ("ctrl+shift+8", .FocusPaneAt(8)),
+    ("ctrl+shift+9", .FocusPaneAt(9)),
+    ("ctrl+shift+alt+left", .ResizePane(.Left)),
+    ("ctrl+shift+alt+right", .ResizePane(.Right)),
+    ("ctrl+shift+alt+up", .ResizePane(.Up)),
+    ("ctrl+shift+alt+down", .ResizePane(.Down)),
+    ("ctrl+shift+alt+=", .EqualizePanes),
+    ("ctrl+shift+w", .ClosePane),
+    ("ctrl+shift+enter", .ZoomPane),
+    ("ctrl+,", .OpenConfig),
+    ("ctrl+shift+alt+i", .RenameTab),
+    ("ctrl+shift+alt+t", .ToggleTabBar),
+    ("f11", .ToggleFullScreen),
+    ("ctrl+shift+q", .Quit),
+]
+
+impl std.Default for Keybindings {
+    fn default() -> Self {
+        if std.os.macos() { keybindings_of(DEFAULTS_MACOS) } else { keybindings_of(DEFAULTS) }
+    }
+}
+
+priv fn keybindings_of(defaults: [(str, Action)]) -> Keybindings {
+    let bindings: Vec<(Chord, Action)> = []
+    for i in 0..defaults.len() {
+        if Chord.parse(defaults[i].0) is .Some(chord) { bindings.push((chord, defaults[i].1)) }
+    }
+    Keybindings { bindings }
+}
+
+/// `str::trim`: Unicode white space.
+priv fn trim(s: str) -> str {
+    let from: u64 = 0
+    let to = s.len()
+    while from < to && std.text.is_whitespace(std.text.decode_char(s, from).c) { from += std.text.decode_char(s, from).len }
+    while to > from {
+        let start = std.text.char_start_before(s, to)
+        if !std.text.is_whitespace(std.text.decode_char(s, start).c) { break }
+        to = start
+    }
+    s[from..to].clone()
+}
+
+test "every default chord parses, on both platforms" {
+    assert keybindings_of(DEFAULTS).bindings.len() == DEFAULTS.len()
+    assert keybindings_of(DEFAULTS_MACOS).bindings.len() == DEFAULTS_MACOS.len()
+}

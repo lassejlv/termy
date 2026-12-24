@@ -1,0 +1,654 @@
+/// A TOML subset: comments, bare/quoted/dotted keys, `[tables]`, basic and literal strings,
+/// integers (decimal, hex, octal, binary), floats, booleans, arrays (multi-line, trailing
+/// comma) and inline tables. Multi-line strings, dates and arrays of tables are rejected
+/// with an error. Every key and value keeps its line and column for diagnostics.
+namespace engine.config.toml
+
+/// 1-based line and column (in characters) of a key or value.
+@derive(Copy, Eq, Default)
+pub struct Pos { line: u32, col: u32 }
+
+impl std.Show for Pos {
+    fn show(x: Self, mut s: str) { s.push("${x.line}:${x.col}") }
+}
+
+@derive(Eq, Show)
+pub enum Value {
+    String(str),
+    Integer(i64),
+    Float(f64),
+    Boolean(bool),
+    Array(Vec<Item>),
+    Table(Table),
+}
+
+pub fn Value.type_name(v: Value) -> str {
+    match v {
+        .String(_) => "a string",
+        .Integer(_) => "an integer",
+        .Float(_) => "a float",
+        .Boolean(_) => "a boolean",
+        .Array(_) => "an array",
+        .Table(_) => "a table",
+    }
+}
+
+/// A value and where it starts.
+@derive(Eq, Show)
+pub struct Item { value: Value, pos: Pos }
+
+@derive(Eq, Show, Default)
+pub struct Table {
+    /// Entries in source order: key, key position, value.
+    entries: Vec<(str, Pos, Item)> = [],
+    /// Defined by a `[header]`; a second header for it is an error.
+    header: bool = false,
+    /// An inline table, which cannot be extended afterwards.
+    inline: bool = false,
+}
+
+pub fn Table.get(t: Table, key: str) -> Option<view Item> {
+    for i in 0..t.entries.len() {
+        if t.entries[i].0 == key { return .Some(t.entries[i].2) }
+    }
+    .None
+}
+
+priv fn Table.index_of(t: Table, key: str) -> Option<u64> {
+    for i in 0..t.entries.len() {
+        if t.entries[i].0 == key { return .Some(i) }
+    }
+    .None
+}
+
+@derive(Eq)
+pub struct ParseError { pos: Pos, message: str }
+
+impl std.Show for ParseError {
+    fn show(x: Self, mut s: str) { s.push("${x.pos}: ${x.message}") }
+}
+
+/// Deepest nesting of tables and arrays, each part of a dotted key counting as
+/// a level, so that no file can overflow the stack while parsing or dropping it.
+const MAX_DEPTH: u64 = 64
+/// Most keys in one table: keys are looked up by a linear scan.
+const MAX_KEYS: u64 = 1024
+
+pub fn parse(src: str) -> Table fails { ParseError } {
+    let p = Parser { src: src.clone(), counted: (0, 1) }
+    let root = Table {}
+    let current: Vec<str> = []
+    loop {
+        p.skip_trivia()?
+        let .Some(c) = p.peek() else { break }
+        if c == '[' {
+            current = p.header(mut root)?
+        } else {
+            let pos = p.pos()
+            let keys = p.key()?
+            p.skip_ws()
+            p.expect('=')?
+            p.skip_ws()
+            let item = p.value()?
+            insert_under(mut root, current, 0, pos, keys, move item)?
+        }
+        p.end_of_line()?
+    }
+    root
+}
+
+/// [`insert`] into the table a `[header]` named, `path[at..]` below `table`, which must still
+/// exist as a table.
+priv fn insert_under(mut table: Table, path: [str], at: u64, pos: Pos, keys: [(str, Pos)], move item: Item) fails { ParseError } {
+    if at == path.len() { return insert(mut table, keys, 0, move item)? }
+    let sub: Option<Table> = match table.index_of(path[at]) {
+        .Some(i) => take_table(mut table, i),
+        .None => .None,
+    }
+    let .Some(sub) = move sub else { fail ParseError { pos, message: "`${path[at]}` is not a table" } }
+    insert_under(mut sub, path, at + 1, pos, keys, move item)?
+    put_table(mut table, path[at], move sub)
+}
+
+/// Inserts `keys[at..] = item` into `table`, creating implicit tables for dotted keys.
+priv fn insert(mut table: Table, keys: [(str, Pos)], at: u64, move item: Item) fails { ParseError } {
+    let pos = keys[at].1
+    if at + 1 == keys.len() {
+        if table.get(keys[at].0) is .Some(_) { fail ParseError { pos, message: "duplicate key `${keys[at].0}`" } }
+        push(mut table, keys[at].0, pos, move item)?
+        return
+    }
+    let sub = descend(mut table, keys[at].0, pos)?
+    insert(mut sub, keys, at + 1, move item)?
+    put_table(mut table, keys[at].0, move sub)
+}
+
+/// Marks the table `keys[at..]` names as defined by a header, creating it and its parents.
+priv fn define(mut table: Table, keys: [(str, Pos)], at: u64, start: Pos) fails { ParseError } {
+    if at == keys.len() {
+        if table.header {
+            let path: Vec<str> = [k.0.clone() for k in keys]
+            fail ParseError { pos: start, message: "table `[${std.text.join(path, ".")}]` defined twice" }
+        }
+        table.header = true
+        return
+    }
+    let sub = descend(mut table, keys[at].0, keys[at].1)?
+    define(mut sub, keys, at + 1, start)?
+    put_table(mut table, keys[at].0, move sub)
+}
+
+/// The sub-table `key` of `table`, created if missing; fails if `key` holds a non-table
+/// or a closed inline table. A payload cannot be changed in its place, so the table is taken
+/// out: [`put_table`] returns it.
+priv fn descend(mut table: Table, key: str, pos: Pos) -> Table fails { ParseError } {
+    if table.index_of(key) is .None { push(mut table, key, pos, Item { value: .Table(Table {}), pos })? }
+    let i = table.index_of(key) ?? 0
+    if table.entries[i].2.value is .Table(t) && !t.inline {
+        if take_table(mut table, i) is .Some(t) { return t }
+    }
+    fail ParseError { pos, message: "`$key` is already defined as a value" }
+}
+
+priv fn take_table(mut table: Table, i: u64) -> Option<Table> {
+    if !(table.entries[i].2.value is .Table(_)) { return .None }
+    match move std.mem.replace(mut table.entries[i].2.value, .Boolean(false)) {
+        .Table(t) => .Some(t),
+        _ => .None,
+    }
+}
+
+priv fn put_table(mut table: Table, key: str, move sub: Table) {
+    if table.index_of(key) is .Some(i) { table.entries[i].2.value = .Table(move sub) }
+}
+
+priv fn push(mut table: Table, key: str, pos: Pos, move item: Item) fails { ParseError } {
+    if table.entries.len() == MAX_KEYS {
+        fail ParseError { pos, message: "more than $MAX_KEYS keys in one table" }
+    }
+    table.entries.push((key.clone(), pos, move item))
+}
+
+/// Owns its source: a parser that only borrowed it could not be changed by functions that
+/// return a value.
+struct Parser {
+    src: str,
+    i: u64 = 0,
+    line: u32 = 1,
+    line_start: u64 = 0,
+    /// The last position whose column was counted, and that column.
+    counted: (u64, u32),
+    /// Arrays and inline tables open around the current position.
+    depth: u64 = 0,
+}
+
+/// Line and column of the current position. Columns are counted on from the
+/// last position asked for on the same line, so long lines cost linear time.
+priv fn Parser.pos(mut p: Parser) -> Pos {
+    let (at, col) = p.counted
+    if at < p.line_start || at > p.i {
+        at = p.line_start
+        col = 1
+    }
+    col += std.text.char_count(p.src[at..p.i]).to_u32()
+    p.counted = (p.i, col)
+    Pos { line: p.line, col }
+}
+
+priv fn Parser.error(mut p: Parser, message: str) -> ParseError { ParseError { pos: p.pos(), message: message.clone() } }
+
+priv fn Parser.peek(p: Parser) -> Option<u32> {
+    if p.i == p.src.len() { return .None }
+    let b = p.src.byte(p.i)
+    if b < 0x80 { return .Some(b.to_u32()) }
+    let c: u32 = std.text.decode_char(p.src, p.i).c
+    .Some(c)
+}
+
+priv fn Parser.rest_starts_with(p: Parser, s: str) -> bool { std.text.matches_at(p.src, p.i, s) }
+
+priv fn Parser.bump(mut p: Parser) -> Option<u32> {
+    let .Some(c) = p.peek() else { return .None }
+    p.i += utf8_len(c)
+    if c == '\n' {
+        p.line += 1
+        p.line_start = p.i
+    }
+    .Some(c)
+}
+
+priv fn utf8_len(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x1_0000 { 3 } else { 4 } }
+
+priv fn Parser.eat(mut p: Parser, c: u32) -> bool {
+    let found = p.peek() == .Some(c)
+    if found { let _ = p.bump() }
+    found
+}
+
+priv fn Parser.expect(mut p: Parser, c: u32) fails { ParseError } {
+    if p.eat(c) { return }
+    let want = std.text.from_scalar(c)
+    match p.peek() {
+        .Some(found) => fail p.error("expected `$want`, found `${escape_debug(found)}`"),
+        .None => fail p.error("expected `$want`, found end of file"),
+    }
+}
+
+priv fn Parser.skip_ws(mut p: Parser) {
+    while p.i < p.src.len() && (p.src.byte(p.i) == ' ' || p.src.byte(p.i) == '\t') { p.i += 1 }
+}
+
+priv fn Parser.skip_comment(mut p: Parser) fails { ParseError } {
+    if p.peek() != .Some('#') { return }
+    while p.peek() is .Some(c) {
+        if c == '\n' || p.at_crlf() { break }
+        if is_control(c) && c != '\t' { fail p.error("control character in comment") }
+        let _ = p.bump()
+    }
+}
+
+priv fn Parser.at_crlf(p: Parser) -> bool { p.rest_starts_with("\r\n") }
+
+/// Steps over the line break here, if there is one.
+priv fn Parser.eat_newline(mut p: Parser) -> bool {
+    if p.at_crlf() { let _ = p.bump() }
+    p.eat('\n')
+}
+
+/// Whitespace, newlines and comments.
+priv fn Parser.skip_trivia(mut p: Parser) fails { ParseError } {
+    loop {
+        p.skip_ws()
+        p.skip_comment()?
+        if !p.eat_newline() { return }
+    }
+}
+
+priv fn Parser.end_of_line(mut p: Parser) fails { ParseError } {
+    p.skip_ws()
+    p.skip_comment()?
+    if p.eat_newline() { return }
+    if p.peek() is .Some(c) { fail p.error("expected end of line, found `${escape_debug(c)}`") }
+}
+
+/// `[a.b]`: creates the table (and implicit parents) and returns its path.
+priv fn Parser.header(mut p: Parser, mut root: Table) -> Vec<str> fails { ParseError } {
+    let start = p.pos()
+    let _ = p.bump()
+    if p.peek() == .Some('[') { fail p.error("arrays of tables (`[[...]]`) are not supported") }
+    p.skip_ws()
+    let keys = p.key()?
+    p.skip_ws()
+    p.expect(']')?
+    define(mut root, keys, 0, start)?
+    [k.0.clone() for k in keys]
+}
+
+/// A possibly dotted key: `a`, `"quoted key"`, `a.'b'.c`.
+priv fn Parser.key(mut p: Parser) -> Vec<(str, Pos)> fails { ParseError } {
+    let keys: Vec<(str, Pos)> = []
+    loop {
+        let pos = p.pos()
+        let key = match p.peek() {
+            .Some('"') => p.basic_string()?,
+            .Some('\'') => p.literal_string()?,
+            _ => p.bare_key()?,
+        }
+        keys.push((move key, pos))
+        if p.depth + keys.len() > MAX_DEPTH { fail p.error("nested too deeply") }
+        p.skip_ws()
+        if !p.eat('.') { return keys }
+        p.skip_ws()
+    }
+}
+
+priv fn Parser.bare_key(mut p: Parser) -> str fails { ParseError } {
+    let start = p.i
+    while p.i < p.src.len() && is_bare(p.src.byte(p.i)) { p.i += 1 }
+    if p.i == start {
+        match p.peek() {
+            .Some(c) => fail p.error("expected a key, found `${escape_debug(c)}`"),
+            .None => fail p.error("expected a key, found end of file"),
+        }
+    }
+    p.src[start..p.i].clone()
+}
+
+/// A byte of a bare key.
+pub fn is_bare(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '-' }
+
+priv fn Parser.value(mut p: Parser) -> Item fails { ParseError } {
+    let pos = p.pos()
+    let .Some(c) = p.peek() else { fail p.error("expected a value, found end of file") }
+    if (c == '[' || c == '{') && p.depth == MAX_DEPTH { fail p.error("nested too deeply") }
+    let value: Value = if c == '"' {
+        .String(p.basic_string()?)
+    } else if c == '\'' {
+        .String(p.literal_string()?)
+    } else if c == '[' {
+        .Array(p.array()?)
+    } else if c == '{' {
+        .Table(p.inline_table()?)
+    } else if p.rest_starts_with("true") {
+        p.i += 4
+        .Boolean(true)
+    } else if p.rest_starts_with("false") {
+        p.i += 5
+        .Boolean(false)
+    } else if c >= '0' && c <= '9' || c == '+' || c == '-' || c == 'i' || c == 'n' {
+        p.number()?
+    } else {
+        fail p.error("expected a value, found `${escape_debug(c)}`")
+    }
+    Item { value, pos }
+}
+
+priv fn Parser.basic_string(mut p: Parser) -> str fails { ParseError } {
+    if p.rest_starts_with("\"\"\"") { fail p.error("multi-line strings are not supported") }
+    let _ = p.bump()
+    let out = ""
+    loop {
+        let .Some(c) = p.peek() else { fail p.error("unterminated string") }
+        if c == '"' {
+            let _ = p.bump()
+            return out
+        }
+        if c == '\\' {
+            let _ = p.bump()
+            std.text.push_scalar(mut out, p.escape()?)
+        } else if c == '\n' || c == '\r' {
+            fail p.error("unterminated string")
+        } else if is_control(c) && c != '\t' {
+            fail p.error("control character in string")
+        } else {
+            let _ = p.bump()
+            std.text.push_scalar(mut out, c)
+        }
+    }
+}
+
+priv fn Parser.escape(mut p: Parser) -> u32 fails { ParseError } {
+    match p.bump() {
+        .Some('b') => 0x8,
+        .Some('t') => '\t',
+        .Some('n') => '\n',
+        .Some('f') => 0xc,
+        .Some('r') => '\r',
+        .Some('e') => 0x1b,
+        .Some('"') => '"',
+        .Some('\\') => '\\',
+        .Some('u') => p.unicode_escape(4)?,
+        .Some('U') => p.unicode_escape(8)?,
+        .Some(c) => fail p.error("invalid escape `\\${escape_debug(c)}`"),
+        .None => fail p.error("unterminated string"),
+    }
+}
+
+priv fn Parser.unicode_escape(mut p: Parser, digits: u64) -> u32 fails { ParseError } {
+    let code: u32 = 0
+    for k in 0..digits {
+        let d: Option<u8> = if p.i + k < p.src.len() { digit(p.src.byte(p.i + k), 16) } else { .None }
+        let .Some(d) = d else { fail p.error("expected $digits hex digits in unicode escape") }
+        code = code << 4 | d.to_u32()
+    }
+    if !engine.text.is_scalar(code) {
+        fail p.error("U+${std.text.fmt_hex_u64_upper(code.to_u64(), 0)} is not a unicode scalar value")
+    }
+    p.i += digits
+    code
+}
+
+priv fn Parser.literal_string(mut p: Parser) -> str fails { ParseError } {
+    if p.rest_starts_with("'''") { fail p.error("multi-line strings are not supported") }
+    let _ = p.bump()
+    let start = p.i
+    let end = start
+    while end < p.src.len() && p.src.byte(end) != '\'' && p.src.byte(end) != '\n' && p.src.byte(end) != '\r' { end += 1 }
+    if end == p.src.len() || p.src.byte(end) != '\'' {
+        p.i = end
+        fail p.error("unterminated string")
+    }
+    while p.i < end {
+        let .Some(c) = p.peek() else { break }
+        if is_control(c) && c != '\t' { fail p.error("control character in string") }
+        p.i += utf8_len(c)
+    }
+    p.i = end + 1
+    p.src[start..end].clone()
+}
+
+priv fn Parser.number(mut p: Parser) -> Value fails { ParseError } {
+    let end = p.i
+    while end < p.src.len() && is_number(p.src.byte(end)) { end += 1 }
+    let token: str = p.src[p.i..end].clone()
+    if parse_number(token) is .Some(value) {
+        p.i = end
+        return value
+    }
+    let dashed = token[1..].contains("-") && !token.contains("e") && !token.contains("E")
+    if token.contains(":") || dashed { fail p.error("dates and times are not supported") }
+    fail p.error("invalid number `$token`")
+}
+
+priv fn is_number(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '+' || b == '-' || b == '.' || b == ':'
+}
+
+/// Parses an array one level deeper. After a failure nobody reads `depth` again.
+priv fn Parser.array(mut p: Parser) -> Vec<Item> fails { ParseError } {
+    p.depth += 1
+    let _ = p.bump()
+    let items: Vec<Item> = []
+    loop {
+        p.skip_trivia()?
+        if p.eat(']') { break }
+        items.push(p.value()?)
+        p.skip_trivia()?
+        if !p.eat(',') {
+            p.expect(']')?
+            break
+        }
+    }
+    p.depth -= 1
+    items
+}
+
+/// Parses an inline table one level deeper.
+priv fn Parser.inline_table(mut p: Parser) -> Table fails { ParseError } {
+    p.depth += 1
+    let _ = p.bump()
+    let table = Table {}
+    loop {
+        p.skip_trivia()?
+        if p.eat('}') { break }
+        let keys = p.key()?
+        p.skip_ws()
+        p.expect('=')?
+        p.skip_ws()
+        let item = p.value()?
+        insert(mut table, keys, 0, move item)?
+        p.skip_trivia()?
+        if !p.eat(',') {
+            p.expect('}')?
+            break
+        }
+    }
+    table.inline = true
+    p.depth -= 1
+    table
+}
+
+priv fn parse_number(token: str) -> Option<Value> {
+    let signed = token.starts_with("+") || token.starts_with("-")
+    let negative = token.starts_with("-")
+    let from: u64 = if signed { 1 } else { 0 }
+    let digits: str = token[from..].clone()
+    if digits == "inf" { return .Some(.Float(if negative { std.f64.NEG_INFINITY } else { std.f64.INFINITY })) }
+    if digits == "nan" { return .Some(.Float(std.f64.NAN)) }
+    for (prefix, radix) in [("0x", 16u32), ("0o", 8), ("0b", 2)] {
+        if digits.starts_with(prefix) {
+            if signed { return .None }
+            let .Some(rest) = strip_underscores(digits[2..].clone(), radix) else { return .None }
+            return if from_radix(rest, radix) is .Some(n) { .Some(.Integer(n)) } else { .None }
+        }
+    }
+    let .Some(clean) = strip_underscores(digits, 10) else { return .None }
+    if clean.len() > 1 && clean.byte(0) == '0' && std.text.is_ascii_digit(clean.byte(1)) { return .None }
+    if negative { clean = "-$clean" }
+    if is_float(clean) {
+        let f = std.num.parse_f64(clean) catch { std.Malformed { .. } => return .None }
+        return .Some(.Float(f))
+    }
+    let start: u64 = if negative { 1 } else { 0 }
+    for i in start..clean.len() { if !std.text.is_ascii_digit(clean.byte(i)) { return .None } }
+    let n = std.num.parse_i64(clean) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(.Integer(n))
+}
+
+/// `[-]digits[.digits][(e|E)[+|-]digits]` with a fraction or an exponent.
+priv fn is_float(s: str) -> bool {
+    let at = skip_digits(s, if s.starts_with("-") { 1 } else { 0 })
+    let .Some(at) = at else { return false }
+    if at == s.len() { return false }
+    if s.byte(at) == '.' {
+        let .Some(end) = skip_digits(s, at + 1) else { return false }
+        at = end
+    }
+    if at == s.len() { return true }
+    if s.byte(at) != 'e' && s.byte(at) != 'E' { return false }
+    at += 1
+    if at < s.len() && (s.byte(at) == '+' || s.byte(at) == '-') { at += 1 }
+    skip_digits(s, at) == .Some(s.len())
+}
+
+/// The end of the digits at `at`; `.None` without one.
+priv fn skip_digits(s: str, at: u64) -> Option<u64> {
+    let end = at
+    while end < s.len() && std.text.is_ascii_digit(s.byte(end)) { end += 1 }
+    if end == at { .None } else { .Some(end) }
+}
+
+/// `i64::from_str_radix`, which takes a sign of its own.
+priv fn from_radix(s: str, radix: u32) -> Option<i64> {
+    let negative = s.starts_with("-")
+    let at: u64 = if negative || s.starts_with("+") { 1 } else { 0 }
+    if at == s.len() { return .None }
+    let n: i64 = 0
+    while at < s.len() {
+        let .Some(d) = digit(s.byte(at), radix) else { return .None }
+        let .Some(shifted) = (try n.checked_mul(radix.to_i64())).ok() else { return .None }
+        let next = if negative { try shifted.checked_sub(d.to_i64()) } else { try shifted.checked_add(d.to_i64()) }
+        let .Some(next) = next.ok() else { return .None }
+        n = next
+        at += 1
+    }
+    .Some(n)
+}
+
+/// `char::to_digit`.
+priv fn digit(b: u8, radix: u32) -> Option<u8> {
+    let d: u8 = if b >= '0' && b <= '9' { b - '0' }
+        else if b >= 'a' && b <= 'z' { b - 'a' + 10 }
+        else if b >= 'A' && b <= 'Z' { b - 'A' + 10 }
+        else { return .None }
+    if d.to_u32() < radix { .Some(d) } else { .None }
+}
+
+/// Removes `_` separators, which must sit between two digits of `radix`.
+priv fn strip_underscores(s: str, radix: u32) -> Option<str> {
+    for i in 0..s.len() {
+        if s.byte(i) == '_' {
+            if i == 0 || i + 1 == s.len() { return .None }
+            if digit(s.byte(i - 1), radix) is .None || digit(s.byte(i + 1), radix) is .None { return .None }
+        }
+    }
+    if s.is_empty() { .None } else { .Some(s.replace("_", "")) }
+}
+
+/// `char::is_control`.
+priv fn is_control(c: u32) -> bool { c < 0x20 || c >= 0x7f && c < 0xa0 }
+
+/// `char::escape_debug`.
+pub fn escape_debug(c: u32) -> str {
+    match c {
+        0 => "\\0",
+        '\t' => "\\t",
+        '\r' => "\\r",
+        '\n' => "\\n",
+        '\'' => "\\'",
+        '"' => "\\\"",
+        '\\' => "\\\\",
+        _ => if is_hidden(c) { "\\u{${std.text.fmt_hex_u64(c.to_u64(), 0)}}" } else { std.text.from_scalar(c) },
+    }
+}
+
+priv fn is_hidden(c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = HIDDEN.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if HIDDEN[mid].1 < c { lo = mid + 1 } else { hi = mid }
+    }
+    lo < HIDDEN.len() && HIDDEN[lo].0 <= c
+}
+
+/// A float as Rust's `Display` writes it: the shortest digits that read back, never an exponent.
+pub fn show_float(f: f64) -> str {
+    if std.f64.is_nan(f) { return "NaN" }
+    let s = ""
+    std.text.push_f64_shortest(mut s, f)
+    expand(s)
+}
+
+pub fn show_float32(f: f32) -> str {
+    let s = ""
+    std.text.push_f32_shortest(mut s, f)
+    expand(s)
+}
+
+/// `-1.5e-3` as `-0.0015`, `3.0` as `3`.
+priv fn expand(s: str) -> str {
+    let e = s.find("e") catch { std.NotFound {} => s.len() }
+    let exponent: i64 = if e < s.len() { std.num.parse_i64(s[e + 1..]) ?? 0 } else { 0 }
+    let negative = s.starts_with("-")
+    let from: u64 = if negative { 1 } else { 0 }
+    let mantissa: str = s[from..e].clone()
+    if !std.text.is_ascii_digit(mantissa.byte(0)) { return s.clone() }
+    let dot = mantissa.find(".") catch { std.NotFound {} => mantissa.len() }
+    let digits = mantissa.replace(".", "")
+    let point = dot.to_i64() + exponent
+    let whole = ""
+    let fraction = ""
+    for i in point..0 { fraction.push("0") }
+    for i in 0..digits.len() {
+        let d = std.text.from_scalar(digits.byte(i).to_u32())
+        if i.to_i64() < point { whole.push(d) } else { fraction.push(d) }
+    }
+    for i in digits.len().to_i64()..point { whole.push("0") }
+    while fraction.ends_with("0") { fraction = fraction[..fraction.len() - 1].clone() }
+    let out = if negative { "-" } else { "" }
+    out.push(if whole.is_empty() { "0" } else { whole })
+    if !fraction.is_empty() { out.push(".$fraction") }
+    out
+}
+
+test "floats print as Rust prints them" {
+    let cases = [
+        (3.0f64, "3"), (0.1, "0.1"), (-0.0025, "-0.0025"), (1e21, "1000000000000000000000"), (1e-7, "0.0000001"),
+        (123456.75, "123456.75"), (-0.0, "-0"), (0.0, "0"), (6.02e23, "602000000000000000000000"), (20000.0, "20000"),
+    ]
+    for (f, want) in cases { assert show_float(f) == want }
+    assert show_float(std.f64.INFINITY) == "inf" && show_float(std.f64.NEG_INFINITY) == "-inf"
+    assert show_float(std.f64.NAN) == "NaN" && show_float32(0.1) == "0.1" && show_float32(200.0) == "200"
+}
+
+test "characters in messages are escaped as Rust escapes them" {
+    let cases = [
+        (0u32, "\\0"), ('\'', "\\'"), ('"', "\\\""), ('\\', "\\\\"), ('\n', "\\n"), ('a', "a"), (0x301, "\\u{301}"),
+        (0xe9, "\u{e9}"), (0x7f, "\\u{7f}"), (0xad, "\\u{ad}"), (0x1f600, "\u{1f600}"), (0x10ffff, "\\u{10ffff}"),
+    ]
+    for (c, want) in cases { assert escape_debug(c) == want }
+}
