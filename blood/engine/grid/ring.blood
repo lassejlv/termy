@@ -75,20 +75,27 @@ pub fn Ring.pop_back<T: std.Default + std.Storable>(mut r: Ring<T>) -> Option<T>
 /// Moves item `from` to `to`, shifting the ones between: Rust's `remove(from)` and then `insert(to)`.
 @inline
 pub fn Ring.shift(mut r: Ring<u32>, from: u64, to: u64) {
-    let item = r.slots[r.at(from)]
+    let (a, b) = (r.at(from), r.at(to))
+    let item = r.slots[a]
+    if from <= to && a <= b {
+        r.slots.copy_within(a, a + 1, b - a)
+    } else if from > to && b < a {
+        r.slots.copy_within(b + 1, b, a - b)
+    } else {
+        r.shift_around_end(from, to)
+    }
+    r.slots[b] = item
+}
+
+/// [`Ring.shift`] over the end of `slots`.
+priv fn Ring.shift_around_end(mut r: Ring<u32>, from: u64, to: u64) {
     let i = from
-    while i < to {
-        let (dst, src) = (r.at(i), r.at(i + 1))
+    while i != to {
+        let next = if from < to { i + 1 } else { i - 1 }
+        let (dst, src) = (r.at(i), r.at(next))
         r.slots[dst] = r.slots[src]
-        i += 1
+        i = next
     }
-    while i > to {
-        let (dst, src) = (r.at(i), r.at(i - 1))
-        r.slots[dst] = r.slots[src]
-        i -= 1
-    }
-    let at = r.at(to)
-    r.slots[at] = item
 }
 
 test "a ring works like a list" {

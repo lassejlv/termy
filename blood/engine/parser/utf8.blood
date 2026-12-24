@@ -7,36 +7,33 @@ namespace engine.parser
 /// Each multi-byte form assembles the code point first and then validates it
 /// with one combined test (continuation bytes, overlong forms, surrogates and
 /// the U+10FFFF limit), so the only branches are on the lead byte.
-@inline
+@inline(always)
 pub fn decode_utf8(bytes: [u8]) -> Option<(u32, u64)> {
     let left = bytes.len()
     if left == 0 { return .None }
     let b0 = bytes[0]
-    if b0 < 0x80 { return if b0 >= 0x20 && b0 <= 0x7e { .Some((b0.to_u32(), 1)) } else { .None } }
-    if b0 >= 0xe0 && b0 <= 0xef && left >= 3 {
+    if b0 < 0x80 { return if b0 >= 0x20 && b0 != 0x7f { .Some((b0.to_u32(), 1)) } else { .None } }
+    if b0 < 0xe0 {
+        if b0 < 0xc2 || left < 2 { return .None }
+        let b1 = bytes[1]
+        return if (b1 ^ 0x80) < 0x40 { .Some(((b0.to_u32() & 0x1f) << 6 | low(b1), 2)) } else { .None }
+    }
+    if b0 < 0xf0 {
+        if left < 3 { return .None }
         let b1 = bytes[1]
         let b2 = bytes[2]
         let cp = (b0.to_u32() & 0x0f) << 12 | low(b1) << 6 | low(b2)
-        let valid = cont(b1) && cont(b2) && cp >= 0x800 && cp & 0xf800 != 0xd800
+        let valid = (b1 ^ 0x80 | b2 ^ 0x80) < 0x40 && cp >= 0x800 && cp & 0xf800 != 0xd800
         return if valid { .Some((cp, 3)) } else { .None }
     }
-    if b0 >= 0xc2 && b0 <= 0xdf && left >= 2 {
-        let b1 = bytes[1]
-        return if cont(b1) { .Some(((b0.to_u32() & 0x1f) << 6 | low(b1), 2)) } else { .None }
-    }
-    if b0 >= 0xf0 && b0 <= 0xf4 && left >= 4 {
-        let b1 = bytes[1]
-        let b2 = bytes[2]
-        let b3 = bytes[3]
-        let cp = (b0.to_u32() & 0x07) << 18 | low(b1) << 12 | low(b2) << 6 | low(b3)
-        let valid = cont(b1) && cont(b2) && cont(b3) && cp >= 0x1_0000 && cp <= 0x10_ffff
-        return if valid { .Some((cp, 4)) } else { .None }
-    }
-    .None
+    if b0 > 0xf4 || left < 4 { return .None }
+    let b1 = bytes[1]
+    let b2 = bytes[2]
+    let b3 = bytes[3]
+    let cp = (b0.to_u32() & 0x07) << 18 | low(b1) << 12 | low(b2) << 6 | low(b3)
+    let valid = (b1 ^ 0x80 | b2 ^ 0x80 | b3 ^ 0x80) < 0x40 && cp >= 0x1_0000 && cp <= 0x10_ffff
+    if valid { .Some((cp, 4)) } else { .None }
 }
-
-@inline
-priv fn cont(b: u8) -> bool { b & 0xc0 == 0x80 }
 
 @inline
 priv fn low(b: u8) -> u32 { (b & 0x3f).to_u32() }

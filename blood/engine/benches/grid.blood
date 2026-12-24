@@ -1,0 +1,68 @@
+/// Row storage: scrolling, writing rows, packing and unpacking history, at 120x40.
+namespace engine.benches.grid
+
+const BLANK: engine.cell.Cell = engine.cell.Cell.BLANK
+
+priv fn write_row(mut g: engine.grid.Grid, y: u16, src: [u8]) {
+    let row = g.row_mut(y)
+    let dst = row.cells_for_write(0, src.len())
+    engine.cell.fill_ascii(mut dst, src, BLANK)
+}
+
+priv fn full(history: u64) -> engine.grid.Grid {
+    let g = engine.grid.Grid.new(120, 40, history)
+    let src: Vec<u8> = Vec.filled(120, 'x')
+    for _ in 0..history + 40 {
+        let _ = g.scroll_up(0, 39, 1, BLANK, true)
+        write_row(mut g, 39, src)
+    }
+    g
+}
+
+/// A full line onto a full 10 000 line scrollback.
+pub fn bench_line_into_history(mut b: std.perf.Bencher) -> u64 {
+    let g = full(10_000)
+    let src: Vec<u8> = Vec.filled(120, 'y')
+    while b.step() {
+        let _ = g.scroll_up(0, 39, 1, BLANK, true)
+        write_row(mut g, 39, src)
+    }
+    g.first_line().black_box()
+}
+
+pub fn bench_scroll_history_only(mut b: std.perf.Bencher) -> u64 {
+    let g = full(10_000)
+    while b.step() { let _ = g.scroll_up(0, 39, 1, BLANK, true) }
+    g.first_line().black_box()
+}
+
+pub fn bench_scroll_region(mut b: std.perf.Bencher) -> u64 {
+    let g = full(10_000)
+    while b.step() { let _ = g.scroll_up(1, 38, 1, BLANK, true) }
+    g.row(3).cell(0).bits().black_box()
+}
+
+/// Packs 10 000 full lines.
+pub fn bench_fill_and_pack_10000(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 0
+    while b.step() {
+        let g = full(10_000)
+        while g.compact(1024) {}
+        n += g.cold_lines()
+    }
+    n.black_box()
+}
+
+pub fn bench_read_10000_packed(mut b: std.perf.Bencher) -> u64 {
+    let g = full(10_000)
+    while g.compact(1024) {}
+    let scratch: Vec<engine.cell.Cell> = []
+    let n: u64 = 0
+    while b.step() {
+        for i in 0..g.total_lines() {
+            let row = g.line_in(i, mut scratch)
+            n = n.wrapping_add(row.cells()[7].bits())
+        }
+    }
+    n.black_box()
+}

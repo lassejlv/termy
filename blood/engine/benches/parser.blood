@@ -1,0 +1,38 @@
+/// `Parser.advance` alone, with a performer that only counts: 1 MiB of each stream in 64 KiB
+/// chunks, so 1 ms is 1.05 GB/s. `Parser::advance only` in Rust's benches/throughput.rs.
+namespace engine.benches.parser
+
+const SIZE: u64 = 1 << 20
+const CHUNK: u64 = 64 << 10
+
+struct Count { n: u64 = 0 }
+
+impl engine.parser.Perform for Count {
+    fn print(mut p: Self, c: u32) { p.n += 1 }
+    fn print_ascii(mut p: Self, bytes: [u8]) { p.n += bytes.len() }
+    fn execute(mut p: Self, byte: u8) { p.n += 1 }
+    fn csi_dispatch(mut p: Self, params: engine.parser.Params, intermediates: [u8], ignore: bool, action: u8) { p.n += 1 }
+    fn esc_dispatch(mut p: Self, intermediates: [u8], ignore: bool, byte: u8) { p.n += 1 }
+    fn osc_dispatch(mut p: Self, data: [u8], bell_terminated: bool) { p.n += 1 }
+}
+
+priv fn parse(mut b: std.perf.Bencher, data: [u8]) -> u64 {
+    let parser = engine.parser.Parser.new()
+    let count = Count {}
+    while b.step() {
+        let at: u64 = 0
+        while at < data.len() {
+            let end = std.num.min(at + CHUNK, data.len())
+            let _ = parser.advance(mut count, data[at..end])
+            at = end
+        }
+    }
+    count.n.black_box()
+}
+
+pub fn bench_parse_ascii(mut b: std.perf.Bencher) -> u64 { parse(mut b, engine.benches.streams.ascii(SIZE, 1)) }
+pub fn bench_parse_sgr(mut b: std.perf.Bencher) -> u64 { parse(mut b, engine.benches.streams.sgr_heavy(SIZE, 2)) }
+pub fn bench_parse_unicode(mut b: std.perf.Bencher) -> u64 { parse(mut b, engine.benches.streams.unicode(SIZE, 3)) }
+pub fn bench_parse_cursor(mut b: std.perf.Bencher) -> u64 {
+    parse(mut b, engine.benches.streams.cursor_heavy(SIZE, 4, 120, 40))
+}

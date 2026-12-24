@@ -1,0 +1,144 @@
+/// Deterministic synthetic terminal output: `tests/common/streams.rs`, here because a build leaves
+/// `*_tests.blood` files out. Same seeds, same bytes as Rust.
+namespace engine.benches.streams
+
+pub struct Rng { state: u64 }
+
+pub fn Rng.next(mut r: Rng) -> u64 {
+    r.state ^= r.state << 13
+    r.state ^= r.state >> 7
+    r.state ^= r.state << 17
+    r.state
+}
+
+pub fn Rng.below(mut r: Rng, n: u64) -> u64 { r.next() % n }
+
+const WORDS: [str; 26] = [
+    "the", "quick", "brown", "fox", "jumps", "over", "lazy", "dog", "terminal", "render", "buffer", "scroll",
+    "cursor", "commit", "src/main.rs", "error:", "warning:", "fn", "let", "mut", "impl", "struct", "0x7f3a",
+    "42", "|", "->",
+]
+
+const COLORS: [str; 8] = [
+    "\x1b[01;34m", "\x1b[01;32m", "\x1b[33m", "\x1b[1;31m", "\x1b[38;5;208m", "\x1b[38;2;120;200;80m",
+    "\x1b[4:3;58:2::255:0:0m", "\x1b[7m",
+]
+
+const PIECES: [str; 17] = [
+    "中文字符", "日本語のテキスト", "한국어", "héllo wörld", "naïve café", "e\u{301}", "😀", "👍🏽", "👨‍👩‍👧", "🇩🇰", "❤️",
+    "Ελληνικά", "русский", "عربى", "→ ✓ ✗ …", "ascii text ", "ｆｕｌｌ",
+]
+
+/// Lines of plain ASCII words, 20-120 columns long.
+pub fn ascii(len: u64, seed: u64) -> Vec<u8> {
+    let rng = Rng { state: seed }
+    let out: Vec<u8> = Vec.with_capacity(len + 128)
+    while out.len() < len {
+        let width = 20 + rng.below(100)
+        let start = out.len()
+        while out.len() - start < width {
+            out.push_str(WORDS[rng.below(WORDS.len())])
+            out.push(' ')
+        }
+        out.push_str("\r\n")
+    }
+    out
+}
+
+/// `ls --color -la` / `git log --color` style output: SGR on every few words.
+pub fn sgr_heavy(len: u64, seed: u64) -> Vec<u8> {
+    let rng = Rng { state: seed }
+    let out: Vec<u8> = Vec.with_capacity(len + 256)
+    while out.len() < len {
+        out.push_str("\x1b[33mcommit ")
+        for _ in 0..10u64 { out.push_hex(rng.below(0x1_0000), 4, .Lower) }
+        out.push_str("\x1b[m\r\n")
+        for _ in 0..rng.below(6) + 2 {
+            out.push_str("-rw-r--r--  1 user staff  ")
+            padded(mut out, rng.below(1_000_000), 8)
+            out.push(' ')
+            for _ in 0..rng.below(5) + 1 {
+                out.push_str(COLORS[rng.below(COLORS.len())])
+                out.push_str(WORDS[rng.below(WORDS.len())])
+                out.push_str("\x1b[0m ")
+            }
+            out.push_str("\r\n")
+        }
+    }
+    out
+}
+
+/// Mixed scripts: CJK, accented Latin, combining marks, emoji and ZWJ sequences.
+pub fn unicode(len: u64, seed: u64) -> Vec<u8> {
+    let rng = Rng { state: seed }
+    let out: Vec<u8> = Vec.with_capacity(len + 128)
+    while out.len() < len {
+        for _ in 0..rng.below(8) + 2 {
+            out.push_str(PIECES[rng.below(PIECES.len())])
+            out.push(' ')
+        }
+        out.push_str("\r\n")
+    }
+    out
+}
+
+/// Full-screen editor traffic: absolute positioning, line erases, scroll
+/// regions, insert/delete line and short styled runs, as vim or htop emit.
+pub fn cursor_heavy(len: u64, seed: u64, cols: u64, rows: u64) -> Vec<u8> {
+    let rng = Rng { state: seed }
+    let out: Vec<u8> = Vec.with_capacity(len + 256)
+    out.push_str("\x1b[?1049h\x1b[?25l")
+    while out.len() < len {
+        match rng.below(10) {
+            0 => out.push_str("\x1b[1;${rows - 1}r\x1b[${rows - 1};1H\n\x1b[r"),
+            1 => out.push_str("\x1b[${rng.below(rows) + 1}H\x1b[2L"),
+            2 => out.push_str("\x1b[${rng.below(rows) + 1}H\x1b[M"),
+            _ => editor_row(mut out, mut rng, cols, rows),
+        }
+    }
+    out.push_str("\x1b[?25h\x1b[?1049l")
+    out
+}
+
+priv fn editor_row(mut out: Vec<u8>, mut rng: Rng, cols: u64, rows: u64) {
+    let row = rng.below(rows) + 1
+    out.push_str("\x1b[$row;1H\x1b[38;5;${100 + row}m")
+    padded(mut out, row, 4)
+    out.push_str(" \x1b[m")
+    for _ in 0..rng.below(8) + 2 {
+        if rng.below(4) == 0 {
+            out.push_str("\x1b[1;35m")
+            out.push_str(WORDS[rng.below(WORDS.len())])
+            out.push_str("\x1b[m")
+        } else {
+            out.push_str(WORDS[rng.below(WORDS.len())])
+        }
+        out.push(' ')
+    }
+    out.push_str("\x1b[K")
+    if rng.below(3) == 0 {
+        let y = rng.below(rows) + 1
+        let x = rng.below(cols) + 1
+        out.push_str("\x1b[$y;${x}H")
+    }
+}
+
+/// `{:>width}`
+priv fn padded(mut out: Vec<u8>, n: u64, width: u64) {
+    let digits = "$n"
+    for _ in digits.len()..width { out.push(' ') }
+    out.push_str(digits)
+}
+
+test "the streams are the bytes Rust makes" {
+    assert (sum(ascii(100_000, 1)), sum(sgr_heavy(100_000, 2))) == (2_307_268_584, 679_070_994)
+    assert (sum(unicode(100_000, 3)), sum(cursor_heavy(100_000, 4, 120, 40))) == (224_656_079, 1_069_699_344)
+}
+
+/// FNV-1a
+@overflow(wrap)
+priv fn sum(bytes: [u8]) -> u32 {
+    let h: u32 = 0x811c_9dc5
+    for b in bytes { h = (h ^ b.to_u32()) * 0x0100_0193 }
+    h
+}
