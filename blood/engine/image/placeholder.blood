@@ -49,6 +49,15 @@ pub fn rowcolumn(c: u32) -> u32 {
     0
 }
 
+/// [`rowcolumn`], quicker when the number is `last` or the one after it.
+@inline
+pub fn rowcolumn_near(c: u32, last: u32) -> u32 {
+    let at = last.to_u64()
+    if at < DIACRITICS.len() && DIACRITICS[at] == c { return last + 1 }
+    if at > 0 && at <= DIACRITICS.len() && DIACRITICS[at - 1] == c { return last }
+    rowcolumn(c)
+}
+
 /// What one cell says, as kitty reads it.
 @derive(Copy, Eq, Show, Default)
 pub struct Cell {
@@ -193,6 +202,13 @@ pub fn slice(image: (u32, u32), box_cells: (u32, u32), cell: (u32, u32), at: (u3
     }
     s.src = [src_x, src_y, src_w, src_h]
     .Some(s)
+}
+
+test "a near number is the number" {
+    for last in 0..300u32 {
+        for i in 0..DIACRITICS.len() { assert rowcolumn_near(DIACRITICS[i], last) == i.to_u32() + 1 }
+        assert rowcolumn_near('a', last) == 0
+    }
 }
 
 test "diacritics are sorted and count from 1" {

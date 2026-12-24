@@ -123,6 +123,7 @@ pub fn Graphics.rank(g: Graphics, id: ImageId) -> u64 { if g.store.get(id) is .S
 pub fn Graphics.visible(g: Graphics, view_: Viewport, runs: [(u16, engine.image.placeholder.Run)], mut out: Vec<ImagePlacement>) {
     out.clear()
     let screen = view_.screen
+    if g.is_empty(screen) { return }
     let cell = view_.cell
     let list = g.placements[screen].view()
     let virtuals = g.virtuals_for(screen, runs)
@@ -134,7 +135,10 @@ pub fn Graphics.visible(g: Graphics, view_: Viewport, runs: [(u16, engine.image.
         let at = anchors.get_cloned(list[v].serial) ?? (line, col)
         anchors.insert(list[v].serial, (std.num.min(at.0, line), std.num.min(at.1, col)))
     }
-    let order: Vec<(i32, u64, u64, ImagePlacement)> = []
+    // z, draw order of the image and serial of each one in `out`. The list comes in serial order, so
+    // usually nothing is left to sort.
+    let order: Vec<(i32, u64, u64, u64)> = []
+    let sorted = true
     let ch = cell.height.to_f64()
     for p in list {
         if p.is_virtual { continue }
@@ -143,8 +147,9 @@ pub fn Graphics.visible(g: Graphics, view_: Viewport, runs: [(u16, engine.image.
         // Like kitty, what decides is the drawn rectangle, not the cells the placement claims.
         let top = (at.0 - view_.top).to_f64() * ch + dest[1].to_f64()
         if !(top < view_.rows.to_f64() * ch && top + dest[3].to_f64() > 0.0) { continue }
-        let id: u32 = if g.store.get(p.image) is .Some(i) { i.client_id } else { 0 }
-        order.push((p.z, g.rank(p.image), p.serial, ImagePlacement {
+        let (id, rank): (u32, u64) = if g.store.get(p.image) is .Some(i) { (i.client_id, i.order) } else { (0, 0) }
+        sorted = enter(mut order, p.z, rank, p.serial) && sorted
+        out.push(ImagePlacement {
             image: p.image,
             id,
             placement: p.client_id,
@@ -155,7 +160,7 @@ pub fn Graphics.visible(g: Graphics, view_: Viewport, runs: [(u16, engine.image.
             dest,
             src: [p.src.x.to_f32(), p.src.y, p.src.w.to_f32(), p.src.h],
             z: p.z,
-        }))
+        })
     }
     for i in 0..runs.len() {
         let .Some(v) = virtuals[i] else { continue }
@@ -165,7 +170,8 @@ pub fn Graphics.visible(g: Graphics, view_: Viewport, runs: [(u16, engine.image.
         let .Some(s) = engine.image.placeholder.slice(
             (image.width, image.height), (virt.req_cols, virt.req_rows), (cell.width, cell.height),
             (run.img_col, run.img_row), (run.len, 1)) else { continue }
-        order.push((-1, image.order, std.u64.MAX, ImagePlacement {
+        sorted = enter(mut order, -1, image.order, std.u64.MAX) && sorted
+        out.push(ImagePlacement {
             image: virt.image,
             id: image.client_id,
             placement: virt.client_id,
@@ -177,10 +183,21 @@ pub fn Graphics.visible(g: Graphics, view_: Viewport, runs: [(u16, engine.image.
                 (s.cols * cell.width - s.cell_x).to_f32(), (s.rows * cell.height - s.cell_y).to_f32()],
             src: s.src,
             z: -1,
-        }))
+        })
     }
-    order.sort_by { a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)).then(a.2.cmp(b.2)) }
-    for o in order { out.push(o.3) }
+    if sorted { return }
+    order.sort_unstable()
+    let list: Vec<ImagePlacement> = [out[o.3] for o in order]
+    out = move list
+}
+
+/// Adds the place in the draw order of the next one in `out`; false when it goes before the last.
+priv fn enter(mut order: Vec<(i32, u64, u64, u64)>, z: i32, rank: u64, serial: u64) -> bool {
+    let n = order.len()
+    order.push((z, rank, serial, n))
+    if n == 0 { return true }
+    let last = order[n - 1]
+    last.0 < z || last.0 == z && (last.1 < rank || last.1 == rank && last.2 <= serial)
 }
 
 /// Images on `screen` with a placement in the viewport, for animation: sorted, each once.

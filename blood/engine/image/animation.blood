@@ -28,6 +28,45 @@ priv fn blend(mut dst: [u8], d: u64, src: [u8], s: u64) {
     }
 }
 
+/// [`blend`] for eight pixels side by side. Every step is done for all of them, whichever pixels
+/// need it, so that it is one for the vector unit.
+priv fn blend_eight(mut dst: [u8], d: u64, src: [u8], s: u64) {
+    let from = std.simd.u32x8.load(src, s)
+    let clear = std.simd.boolx8.bitmask(from < 0x100_0000)
+    if clear == 0xff { return }
+    if std.simd.boolx8.bitmask(from >= 0xff00_0000) == 0xff {
+        std.simd.u32x8.store(from, mut dst, d)
+        return
+    }
+    let over = std.simd.u32x8.to_array(from)
+    let under = std.simd.u32x8.to_array(std.simd.u32x8.load(dst, d))
+    let (sa, da, alpha): ([f32; 8], [f32; 8], [f32; 8]) = ([0.0; 8], [0.0; 8], [0.0; 8])
+    let out: [u32; 8] = [0; 8]
+    for i in 0..8u64 {
+        sa[i] = (over[i] >> 24).to_f32() / 255.0
+        da[i] = (under[i] >> 24).to_f32() / 255.0
+        alpha[i] = sa[i] + da[i] * (1.0 - sa[i])
+        out[i] = std.num.min((255.0 * alpha[i]).to_u32(), 255)
+    }
+    for channel in 0..3u32 {
+        let shift = channel * 8
+        for i in 0..8u64 {
+            let a = (over[i] >> shift & 255).to_f32() * sa[i]
+            let b = (under[i] >> shift & 255).to_f32()
+            // Over an opaque pixel kitty does not divide.
+            let plain = a + b * (1.0 - sa[i])
+            let divided = (a + b * da[i] * (1.0 - sa[i])) / alpha[i]
+            let v = if under[i] >= 0xff00_0000 { plain } else { divided }
+            out[i] = (if channel == 0 { out[i] << 24 } else { out[i] }) | std.num.min(v.to_u32(), 255) << shift
+        }
+    }
+    for i in 0..8u64 {
+        let v = if under[i] >= 0xff00_0000 { out[i] | 0xff00_0000 } else if out[i] < 0x100_0000 { 0 } else { out[i] }
+        out[i] = if over[i] < 0x100_0000 { under[i] } else { v }
+    }
+    std.simd.u32x8.store(std.simd.u32x8.from_array(out), mut dst, d)
+}
+
 /// Composes a `size.0` x `size.1` rectangle of `src` (row stride `src_w`) at `from` onto `dst`
 /// (`canvas.0` x `canvas.1`) at `to`, clipped to `dst`, blending unless `replace`.
 priv fn compose(
@@ -43,7 +82,15 @@ priv fn compose(
             dst.copy_from_slice(d, src, s, w * 4)
         } else {
             let row = dst.slice_mut(d, d + w * 4)
-            for x in 0..w { blend(mut row, x * 4, src, s + x * 4) }
+            let x: u64 = 0
+            while x + 8 <= w {
+                blend_eight(mut row, x * 4, src, s + x * 4)
+                x += 8
+            }
+            while x < w {
+                blend(mut row, x * 4, src, s + x * 4)
+                x += 1
+            }
         }
     }
 }
@@ -272,6 +319,9 @@ priv fn remove_frame(mut img: engine.image.store.Image, index: u64) {
     img.version = img.version.wrapping_add(1)
 }
 
+/// Whether any image has frames to show in turn.
+pub fn Graphics.has_films(g: Graphics) -> bool { g.store.films != 0 }
+
 /// Advances the frames of running animations among the images `visible` (sorted), on the
 /// host's millisecond clock `now`. Returns how long until the next frame is due, or `.None`
 /// when nothing visible animates (so the host needn't wake).
@@ -318,4 +368,28 @@ priv fn advance(mut img: engine.image.store.Image, now: u64) -> Step {
     img.version = img.version.wrapping_add(1)
     img.shown_at = .Some(now)
     Step { moved: true, wait: .Some(img.frames[current].gap.to_u64()) }
+}
+
+test "eight pixels blend as one by one" {
+    let values: [u8; 9] = [0, 1, 2, 77, 127, 128, 200, 254, 255]
+    let wrong: u64 = 0
+    for sa in 0..256u64 {
+        let over: Vec<u8> = []
+        let one: Vec<u8> = []
+        for da in 0..256u64 {
+            for i in 0..3u64 {
+                over.push(values[(sa + da * 2 + i * 4) % 9])
+                one.push(values[(da + sa / 9 + i * 7) % 9])
+            }
+            over.push(sa.to_u8())
+            one.push(da.to_u8())
+        }
+        let eight = one.clone()
+        let a = one.view_of_mut()
+        let b = eight.view_of_mut()
+        for i in 0..256u64 { blend(mut a, i * 4, over, i * 4) }
+        for i in 0..32u64 { blend_eight(mut b, i * 32, over, i * 32) }
+        if one != eight { wrong += 1 }
+    }
+    assert wrong == 0
 }

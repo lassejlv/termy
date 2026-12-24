@@ -6,7 +6,13 @@ namespace app.images
 
 /// An image as the window holds it.
 @derive(Copy)
-struct Texture { version: u32, image: ui.ImageId, size: (u32, u32) }
+struct Texture {
+    version: u32,
+    image: ui.ImageId,
+    size: (u32, u32),
+    /// The last `Images.pass` that showed it.
+    pass: u64,
+}
 
 /// What the placements were read at.
 @derive(Copy, Eq, Default)
@@ -22,6 +28,8 @@ pub struct Images {
     spare: Vec<engine.image.ImagePlacement> = []
     /// Textures by image.
     textures: Map<u64, Texture> = Map.new()
+    /// Counts the times the textures were gone through.
+    pass: u64 = 0
 }
 
 /// Where a placement draws relative to the text.
@@ -37,19 +45,27 @@ pub fn Images.split_background(i: Images) -> bool {
 }
 
 /// Re-reads the placements when the terminal's images changed, its viewport moved (output
-/// or the view scrolled it), its screen switched or resized, or `screen_changed` (Unicode
-/// placeholders are text), keeping the textures of the images they show. Returns whether
-/// what the images draw changed. `host` is the window's (`Fonts.host`), 0 headless.
+/// or the view scrolled it), its screen switched or resized, or `screen_changed` while images
+/// follow the text (Unicode placeholders), keeping the textures of the images they show. Returns
+/// whether what the images draw changed. `host` is the window's (`Fonts.host`), 0 headless.
 pub fn Images.sync(mut i: Images, t: engine.terminal.Terminal, screen_changed: bool, host: u64) -> bool needs { ui.WindowHost } {
     let read_at = ReadAt { generation: t.images_generation(), top: t.viewport_line(0), alt: t.is_alt_screen(), cols: t.cols(), rows: t.rows() }
-    if read_at == i.read_at && !screen_changed { return false }
+    if read_at == i.read_at && !(screen_changed && t.images_follow_text()) { return false }
     let images_changed = read_at.generation != i.read_at.generation
     i.read_at = read_at
     t.image_placements(mut i.spare)
     let moved = i.spare != i.placements
     std.mem.swap(mut i.spare, mut i.placements)
     if !images_changed && !moved { return false }
-    let gone: Vec<u64> = [id for id in i.textures.keys() if !i.shows(id)]
+    // What nothing shows any more goes first: its textures make room for the new ones.
+    i.pass += 1
+    let pass = i.pass
+    for at in 0..i.placements.len() {
+        let id = i.placements[at].image.get()
+        let _ = i.textures.modify(id) { mut held => held.pass = pass }
+    }
+    let gone: Vec<u64> = []
+    i.textures.for_each { id, held => if held.pass != i.pass { gone.push(id) } }
     for id in gone { i.drop_texture(id, host) }
     for at in 0..i.placements.len() {
         let id = i.placements[at].image
@@ -59,15 +75,10 @@ pub fn Images.sync(mut i: Images, t: engine.terminal.Terminal, screen_changed: b
         let raw: u64 = if held is .Some(h) { h.image.raw.to_u64() } else { 0 }
         if host != 0 { raw = ui.WindowHost.image(host, raw, image.rgba, image.width.to_u64(), image.height.to_u64()) }
         i.textures.insert(id.get(), Texture {
-            version: image.version, image: ui.ImageId { raw: raw.to_u32() }, size: (image.width, image.height)
+            version: image.version, image: ui.ImageId { raw: raw.to_u32() }, size: (image.width, image.height), pass: i.pass
         })
     }
     true
-}
-
-pub fn Images.shows(i: Images, id: u64) -> bool {
-    for p in i.placements { if p.image.get() == id { return true } }
-    false
 }
 
 pub fn Images.drop_texture(mut i: Images, id: u64, host: u64) needs { ui.WindowHost } {

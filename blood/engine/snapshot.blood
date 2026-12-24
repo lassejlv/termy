@@ -85,6 +85,13 @@ pub fn Reader.bytes(mut r: Reader) -> [u8] fails { SnapshotError } {
     r.take(n)?
 }
 
+/// A copy of `bytes`; `to_vec` clones one by one.
+pub fn copied(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    out.push_bytes(bytes)
+    out
+}
+
 /// A `char`: a `u32` that must be a scalar value.
 pub fn Reader.scalar(mut r: Reader) -> u32 fails { SnapshotError } {
     let c: u32 = Wire.read(mut r)?
@@ -240,6 +247,8 @@ namespace engine.terminal
 /// transient events and replies first if the host needs them.
 pub fn Terminal.encode_snapshot(t: Terminal) -> Vec<u8> {
     let w = engine.snapshot.Writer.new(engine.time.Instant.now())
+    // Pixels are most of a checkpoint that has any.
+    w.data.reserve_u8(t.graphics.store.used)
     w.data.push_bytes(engine.snapshot.MAGIC)
     w.data.push_u32_le(engine.snapshot.SNAPSHOT_VERSION)
     engine.snapshot.Wire.write(t, mut w)
@@ -259,7 +268,7 @@ pub fn Terminal.decode_snapshot(bytes: [u8], sip: std.crypto.SipKey) -> Terminal
     let version = std.bytes.load_u32_le(bytes, 8)
     if version < 1 || version > engine.snapshot.SNAPSHOT_VERSION { fail .Version }
     if engine.image.png.crc32(bytes[..end]) != std.bytes.load_u32_le(bytes, end) { fail .Corrupt }
-    let r = engine.snapshot.Reader.new(version, bytes[12..end].to_vec(), engine.time.Instant.now(), sip)
+    let r = engine.snapshot.Reader.new(version, engine.snapshot.copied(bytes[12..end]), engine.time.Instant.now(), sip)
     let t: Terminal = engine.snapshot.Wire.read(mut r)?
     if r.left() != 0 || !t.valid_checkpoint() { fail .Invalid }
     t

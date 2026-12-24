@@ -22,10 +22,7 @@ impl engine.snapshot.Wire for Frame {
     }
     fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
         let gap: u32 = engine.snapshot.Wire.read(mut r)?
-        let bytes = r.bytes()?
-        let rgba: Vec<u8> = Vec.with_capacity(bytes.len())
-        rgba.push_bytes(bytes)
-        Frame { gap, rgba }
+        Frame { gap, rgba: engine.snapshot.copied(r.bytes()?) }
     }
 }
 
@@ -162,6 +159,8 @@ pub struct Store {
     limit: u64,
     /// Every client id below this is in use, per screen.
     free_from: [u32; 2] = [1, 1],
+    /// Images with more than one frame.
+    films: u64 = 0,
 }
 
 impl engine.snapshot.Wire for Store {
@@ -191,6 +190,7 @@ impl engine.snapshot.Wire for Store {
             if !image.valid(id, next) || s.images.contains(id) { fail .Invalid }
             s.link(id, image.screen, image.client_id)
             s.used += image.cost()
+            s.films += film(image)
             s.images.insert(id, move image)
         }
         s
@@ -204,6 +204,9 @@ pub fn Store.new(limit: u64) -> Store {
         next: 1, clock: 0, used: 0, limit,
     }
 }
+
+/// 1 for an image with more than one frame.
+priv fn film(i: Image) -> u64 { if i.frames.len() > 1 { 1 } else { 0 } }
 
 /// Files `id` under its client id, or among the loose images.
 priv fn Store.link(mut s: Store, id: u64, screen: u64, client_id: u32) {
@@ -244,8 +247,10 @@ pub fn Store.update<R>(mut s: Store, id: engine.image.ImageId, f: (mut Image) ->
     let .Some(i) = s.images.index_of_opt(id.id) else { return .None }
     let images = s.images.values_view_mut()
     let before = images[i].cost()
+    let films = film(images[i])
     let result = f(mut images[i])
     s.used = s.used - before + images[i].cost()
+    s.films = s.films - films + film(images[i])
     .Some(result)
 }
 
@@ -303,6 +308,7 @@ pub fn Store.insert(mut s: Store, move image: Image) -> engine.image.ImageId {
     s.next += 1
     if image.order == 0 { image.order = id }
     s.used += image.cost()
+    s.films += film(image)
     s.link(id, image.screen, image.client_id)
     s.images.insert(id, move image)
     engine.image.ImageId { id }
@@ -311,6 +317,7 @@ pub fn Store.insert(mut s: Store, move image: Image) -> engine.image.ImageId {
 pub fn Store.remove(mut s: Store, id: engine.image.ImageId) {
     let .Some(image) = s.images.remove(id.id) else { return }
     s.used -= image.cost()
+    s.films -= film(image)
     if image.client_id != 0 && s.by_client[image.screen].get_cloned(image.client_id) == .Some(id.id) {
         let _ = s.by_client[image.screen].remove(image.client_id)
         s.free_from[image.screen] = std.num.min(s.free_from[image.screen], image.client_id)

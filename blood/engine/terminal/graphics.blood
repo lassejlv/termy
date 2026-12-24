@@ -254,10 +254,12 @@ priv fn Terminal.placeholder_runs(t: Terminal) -> Vec<(u16, engine.image.placeho
     if !t.graphics.wants_placeholders(t.screen_index()) { return out }
     let runs: Vec<engine.image.placeholder.Run> = []
     let cells: Vec<engine.image.placeholder.Cell> = []
+    let last = LastPlaceholder {}
     for y in 0..t.rows() {
-        cells.clear()
         let row = t.viewport_row(y)
-        for x in 0..row.cols() { cells.push(t.placeholder_cell(row.cell(x))) }
+        if !has_placeholder(row.cells()) { continue }
+        cells.clear()
+        for x in 0..row.cols() { cells.push(t.placeholder_cell(row.cell(x), mut last)) }
         runs.clear()
         engine.image.placeholder.runs(cells, mut runs)
         for r in runs { out.push((y, r)) }
@@ -265,29 +267,71 @@ priv fn Terminal.placeholder_runs(t: Terminal) -> Vec<(u16, engine.image.placeho
     out
 }
 
-priv fn Terminal.placeholder_cell(t: Terminal, cell: engine.cell.Cell) -> engine.image.placeholder.Cell {
-    // The placeholder, then up to three diacritics.
-    let chars: [u32; 4] = [cell.char() ?? 0, 0, 0, 0]
-    if t.grapheme(cell) is .Some(text) {
-        let n: u64 = 0
-        for c in text.chars() {
-            if n == 4 { break }
-            let cp: u32 = c
-            chars[n] = cp
-            n += 1
-        }
+/// Whether a row can show part of a virtual placement: a placeholder without diacritics is a plain
+/// character, one with them a cluster.
+priv fn has_placeholder(cells: [engine.cell.Cell]) -> bool {
+    for c in cells {
+        if c.flags().contains(engine.cell.CellFlags.GRAPHEME) || c.content() == engine.image.placeholder.PLACEHOLDER { return true }
     }
-    if chars[0] != engine.image.placeholder.PLACEHOLDER { return engine.image.placeholder.Cell {} }
-    let style = t.style(cell.style())
+    false
+}
+
+/// What the placeholder before said. The next one usually has the same style and row, and the
+/// column after its.
+priv struct LastPlaceholder {
+    style: Option<engine.style.StyleId> = .None,
+    id_low: u32 = 0,
+    placement: u32 = 0,
+    /// The numbers of its diacritics.
+    marks: [u32; 3] = [0, 0, 0],
+}
+
+@inline(always)
+priv fn Terminal.placeholder_cell(t: Terminal, cell: engine.cell.Cell, mut last: LastPlaceholder) -> engine.image.placeholder.Cell {
+    // The placeholder, then up to three diacritics.
+    let marks: [u32; 3] = [0, 0, 0]
+    if t.grapheme(cell) is .Some(text) {
+        let b: [u8] = text
+        // The placeholder, U+10EEEE.
+        if b.len() < 4 || std.bytes.load_u32_le(b, 0) != 0xaebb_8ef4 { return engine.image.placeholder.Cell {} }
+        let at: u64 = 4
+        for n in 0..3u64 {
+            if at >= b.len() { break }
+            let c = 0u32
+            if b[at] >= 0xc0 && b[at] < 0xe0 && at + 2 <= b.len() {
+                // Most diacritics take two bytes.
+                c = (b[at] & 0x1f).to_u32() << 6 | (b[at + 1] & 0x3f).to_u32()
+                at += 2
+            } else {
+                let next = std.text.decode_char(text, at)
+                let cp: u32 = next.c
+                c = cp
+                at += next.len
+            }
+            marks[n] = engine.image.placeholder.rowcolumn_near(c, last.marks[n])
+        }
+        last.marks = marks
+    } else if cell.char() != .Some(engine.image.placeholder.PLACEHOLDER) {
+        return engine.image.placeholder.Cell {}
+    }
+    if last.style != .Some(cell.style()) {
+        let style = t.style(cell.style())
+        last.style = .Some(cell.style())
+        last.id_low = color_id(style.fg)
+        last.placement = color_id(style.underline_color)
+    }
     engine.image.placeholder.Cell {
         placeholder: true,
-        id_low: color_id(style.fg),
-        placement: color_id(style.underline_color),
-        row: engine.image.placeholder.rowcolumn(chars[1]),
-        col: engine.image.placeholder.rowcolumn(chars[2]),
-        high: engine.image.placeholder.rowcolumn(chars[3]),
+        id_low: last.id_low,
+        placement: last.placement,
+        row: marks[0],
+        col: marks[1],
+        high: marks[2],
     }
 }
+
+/// Whether text decides where images show: some are placed by Unicode placeholders.
+pub fn Terminal.images_follow_text(t: Terminal) -> bool { t.graphics.wants_placeholders(t.screen_index()) }
 
 priv fn Terminal.viewport(t: Terminal) -> engine.image.Viewport {
     engine.image.Viewport {
@@ -317,6 +361,7 @@ pub fn Terminal.images_generation(t: Terminal) -> u64 { t.graphics.generation() 
 /// millisecond clock). Returns the milliseconds until the next frame is due, or none when
 /// nothing visible animates: the host only needs to wake (and call this again) then.
 pub fn Terminal.animate_images(mut t: Terminal, now_ms: u64) -> Option<u64> {
+    if !t.graphics.has_films() { return .None }
     let runs = t.placeholder_runs()
     let shown = t.graphics.shown(t.viewport(), runs)
     let before = t.graphics.generation()
