@@ -15,10 +15,7 @@ pub struct Runtime {
     now_ns: u64 = 1_000_000_000u64
 }
 
-pub const METRICS: app.metrics.Metrics = app.metrics.Metrics {
-    style: app.metrics.TextStyle {}, ui: app.metrics.TextStyle {}, icons: app.metrics.TextStyle {}
-    cell_w: 8.0, cell_h: 18.0, pad: (8.0, 8.0), underline: 15.0, strike: 9.0, overline: 2.0, stroke: 1.0, scale: 1.0
-}
+pub const METRICS: app.metrics.Metrics = app.metrics.PLAIN
 
 pub const FRAME: f64 = 1.0 / 60.0
 

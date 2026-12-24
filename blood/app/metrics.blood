@@ -42,6 +42,13 @@ pub struct Metrics {
     scale: f32
 }
 
+/// Cells no font was measured for, for tests of what does not depend on them. Here and not in the
+/// tests' own files, because a build leaves those out and still reads the `test` blocks' helpers.
+pub const PLAIN: Metrics = Metrics {
+    style: TextStyle {}, ui: TextStyle {}, icons: TextStyle {}
+    cell_w: 8.0, cell_h: 18.0, pad: (8.0, 8.0), underline: 15.0, strike: 9.0, overline: 2.0, stroke: 1.0, scale: 1.0
+}
+
 /// The family of the symbol font the app bundles: Nerd Font icons.
 pub const SYMBOLS_FAMILY: str = "Symbols Nerd Font Mono"
 

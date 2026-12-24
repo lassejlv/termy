@@ -394,7 +394,7 @@ test "percent decoding" {
     assert (try decode("%ff")) == .Err(app.platform.err("the link isn't UTF-8"))
 }
 
-priv fn window() -> app.app.Term { app.app.Term.new(engine.config.Config.default(), app.tests.METRICS) }
+priv fn window() -> app.app.Term { app.app.Term.new(engine.config.Config.default(), app.metrics.PLAIN) }
 
 test "a links command runs only when the person agrees" {
     provide { app.tx.Sys } {

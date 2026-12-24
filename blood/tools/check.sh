@@ -18,6 +18,8 @@ step python3 tools/embed.py --check
 step blood check
 step blood test
 step python3 tools/check_guide.py
+# A build leaves the test files out, so it finds names that only they have. Needs blood/app/setup.sh.
+if [ -n "${BLOOD_CC:-}" ]; then step blood build app.main -o .out/termy; fi
 step blood build ffi --emit cdylib -o .out/libtermy.so
 step blood build ffi --emit staticlib -o .out/libtermy.a
 step ffi/tests/run.sh

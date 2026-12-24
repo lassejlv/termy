@@ -564,7 +564,7 @@ test "a notice of an answer lapses and one of a release stays" {
         defer dir.close_quiet()
         std.sys.Env.Test.set("HOME", dir.join("home")?)
         std.sys.Env.Test.set("XDG_STATE_HOME", dir.join("state")?)
-        let s = app.app.Term.new(engine.config.Config.default(), app.tests.METRICS)
+        let s = app.app.Term.new(engine.config.Config.default(), app.metrics.PLAIN)
         let tx = app.tx.Tx { clock: 10.0 }
         s.update_found(.Latest, true, mut tx)
         assert tx.wake == .Some(LAPSE) && !s.update_lapsed(17.0) && s.update_lapsed(18.0) && s.extras.update is .None
