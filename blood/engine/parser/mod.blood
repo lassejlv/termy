@@ -37,6 +37,9 @@ pub trait Perform {
     /// A run of printable ASCII (0x20..=0x7e).
     fn print_ascii(mut p: Self, bytes: [u8]) { for b in bytes { Perform.print(mut p, b.to_u32()) } }
 
+    /// The run of printable ASCII `bytes[from..to]`, with the input around it.
+    fn print_run(mut p: Self, bytes: [u8], from: u64, to: u64) { Perform.print_ascii(mut p, bytes[from..to]) }
+
     /// Text starting with a non-ASCII byte. Prints the longest prefix of complete,
     /// well-formed characters without C0 controls or DEL (see [`decode_utf8`]) and
     /// returns its length; the parser handles what follows. Returning 0 sends the
@@ -292,16 +295,13 @@ priv fn Parser.advance_utf8<P: Perform>(mut s: Parser, mut performer: P, bytes: 
 
 priv fn Parser.ground<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], from: u64) -> u64 {
     let i = from
+    while s.utf8.needed > 0 && i < bytes.len() { if s.utf8_continue(mut p, bytes[i]) { i += 1 } }
     while i < bytes.len() {
         let b = bytes[i]
-        if s.utf8.needed > 0 {
-            if s.utf8_continue(mut p, b) { i += 1 }
-            continue
-        }
         if b >= 0x20 && b <= 0x7e {
-            let n = printable_run(bytes[i..])
-            Perform.print_ascii(mut p, bytes[i..i + n])
-            i += n
+            let end = printable_end(bytes, i)
+            Perform.print_run(mut p, bytes, i, end)
+            i = end
         } else if b == 0x1b {
             if i + 1 >= bytes.len() || bytes[i + 1] != '[' {
                 i = s.escape(mut p, bytes, i + 1)
@@ -314,9 +314,9 @@ priv fn Parser.ground<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], from: u6
                 i = end
                 // Colored output: text usually follows the sequence directly.
                 if i < bytes.len() && bytes[i] >= 0x20 && bytes[i] <= 0x7e {
-                    let n = printable_run(bytes[i..])
-                    Perform.print_ascii(mut p, bytes[i..i + n])
-                    i += n
+                    let end = printable_end(bytes, i)
+                    Perform.print_run(mut p, bytes, i, end)
+                    i = end
                 }
                 continue
             }
@@ -331,11 +331,11 @@ priv fn Parser.ground<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], from: u6
             i += 1
         } else {
             let n = Perform.print_utf8(mut p, bytes[i..])
+            i += n
             if n == 0 {
                 s.utf8_start(mut p, b)
                 i += 1
-            } else {
-                i += n
+                while s.utf8.needed > 0 && i < bytes.len() { if s.utf8_continue(mut p, bytes[i]) { i += 1 } }
             }
         }
     }

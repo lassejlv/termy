@@ -289,7 +289,7 @@ pub fn Terminal.extend_cluster(mut t: Terminal, c: u32, props: engine.width.Prop
     }
 }
 
-/// A cluster that was placed from the memo gets its text back, so that what joins it now is added
+/// A cluster that is in its cell already gets its text back, so that what joins it now is added
 /// to all of it and not to its base alone.
 @cold
 priv fn Terminal.reopen_cluster(mut t: Terminal) {
@@ -302,7 +302,7 @@ priv fn Terminal.reopen_cluster(mut t: Terminal) {
 }
 
 /// Stores the cluster printed last into its cell. It stays open, so input
-/// fed later can still extend it.
+/// fed later can still extend it, with its text from the cell.
 pub fn Terminal.flush_cluster(mut t: Terminal) {
     if !t.cluster.extended() { return }
     let id = t.intern_grapheme()
@@ -313,6 +313,7 @@ pub fn Terminal.flush_cluster(mut t: Terminal) {
     cells[x].set_content(id)
     cells[x].set_flags(cells[x].flags().union(engine.cell.CellFlags.GRAPHEME))
     t.mark_cells(y, x, x + 1)
+    t.cluster.state &= ~CLUSTER_EXTENDED
 }
 
 /// Stores and ends the cluster printed last. Runs before anything but

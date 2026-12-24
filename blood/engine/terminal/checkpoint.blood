@@ -67,7 +67,7 @@ impl engine.snapshot.Wire for Terminal {
         engine.snapshot.Wire.write(x.cluster, mut w)
         engine.snapshot.Wire.write(x.dcs, mut w)
         engine.snapshot.Wire.write(x.graphics, mut w)
-        engine.snapshot.Wire.write(x.cluster_text, mut w)
+        engine.snapshot.Wire.write(if x.cluster.extended() { x.cluster_text } else { ClusterText {} }, mut w)
         engine.snapshot.Wire.write(x.selection, mut w)
         engine.snapshot.Wire.write(x.clipboard, mut w)
         engine.snapshot.Wire.write(x.clipboard_pending, mut w)

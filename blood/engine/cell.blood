@@ -76,13 +76,43 @@ pub fn Cell.set_flags(mut c: Cell, flags: CellFlags) {
     c.bits = c.bits & keep | flags.bits.to_u64() << 48
 }
 
-/// Fills `dst` with the printable ASCII bytes of `src`, with the style and flags of `pen`.
-/// The loop vectorizes to the wide stores the Rust version writes by hand.
+/// Fills `dst` with the printable ASCII bytes of `src`, with the style and flags of `pen`: in
+/// blocks of eight, or of four when it is shorter. The last block overlaps the one before it.
 @inline(always)
+@overflow(wrap)
 pub fn fill_ascii(mut dst: [Cell], src: [u8], pen: Cell) {
-    assert dst.len() == src.len()
-    let attrs = pen.bits
-    for i in 0..src.len() { dst[i] = Cell { bits: attrs | src[i].to_u64() } }
+    let n = src.len()
+    assert dst.len() == n
+    if n >= 8 {
+        let at: u64 = 0
+        while at + 8 < n {
+            fill_block(mut dst, at, src, at, pen)
+            at += 8
+        }
+        fill_block(mut dst, n - 8, src, n - 8, pen)
+    } else if n >= 4 {
+        for i in 0..4u64 { dst[i] = Cell { bits: pen.bits | src[i].to_u64() } }
+        for i in 0..4u64 { dst[n - 4 + i] = Cell { bits: pen.bits | src[n - 4 + i].to_u64() } }
+    } else {
+        for i in 0..n { dst[i] = Cell { bits: pen.bits | src[i].to_u64() } }
+    }
+}
+
+/// Eight cells from `x` on with the bytes from `at` on.
+@inline(always)
+@overflow(wrap)
+pub fn fill_block(mut dst: [Cell], x: u64, src: [u8], at: u64, pen: Cell) {
+    assert x < dst.len() && dst.len() - x >= 8 && at < src.len() && src.len() - at >= 8
+    for i in 0..8u64 { dst[x + i] = Cell { bits: pen.bits | src[at + i].to_u64() } }
+}
+
+/// Sixteen cells from `x` on with the ASCII bytes from `at` on.
+@inline(always)
+@overflow(wrap)
+pub fn write_block(mut cells: [Cell], x: u64, src: [u8], at: u64, pen: Cell) {
+    let from = std.simd.u8x16.load(src, at).to_array()
+    assert x < cells.len() && cells.len() - x >= 16
+    for i in 0..16u64 { cells[x + i] = Cell { bits: pen.bits | from[i].to_u64() } }
 }
 
 /// Per-cell flags.
@@ -128,6 +158,15 @@ test "fill_ascii matches Cell.new" {
     let style = engine.style.StyleId { id: 0x3beef }
     fill_ascii(mut dst, src, Cell.new(0, style, flags))
     for i in 0..src.len() { assert dst[i] == Cell.new(src[i].to_u32(), style, flags) }
+    for n in 0..40u64 {
+        for i in 0..53u64 { dst[i] = Cell.BLANK }
+        let part = dst.slice_mut(3, 3 + n)
+        fill_ascii(mut part, src.view_of()[5..5 + n], Cell.new(0, style, flags))
+        for i in 0..53u64 {
+            let want = if i >= 3 && i < 3 + n { Cell.new(src[i + 2].to_u32(), style, flags) } else { Cell.BLANK }
+            assert (n, i, dst[i]) == (n, i, want)
+        }
+    }
 }
 
 test "style ids use 18 bits beside the flags" {

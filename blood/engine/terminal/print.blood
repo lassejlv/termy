@@ -148,6 +148,42 @@ priv fn Terminal.prints_singly(t: Terminal) -> bool {
     t.modes.insert || t.charsets.active() || t.modes.vt52_address is .Some(_)
 }
 
+/// Prints the printable ASCII `bytes[from..to]`. Most runs end on the cursor row before its right
+/// edge, and many are short and start where what the row holds ends: there one block is written,
+/// over the end of the run.
+@inline(always)
+@overflow(wrap)
+pub fn Terminal.print_run(mut t: Terminal, bytes: [u8], from: u64, to: u64) {
+    let x = t.cursor.x.to_u64()
+    let n = to - from
+    let end = x + n
+    if t.prints_singly() || t.cluster.extended() || t.cursor.pending_wrap || end > t.right_edge().to_u64() || from >= to {
+        t.print_ascii(bytes[from..to])
+        return
+    }
+    let pen = t.pen_cell()
+    let y = t.cursor.y
+    let slot = t.grid.slot_of(y)
+    let cols = t.grid.cols().to_u64()
+    let first = slot * cols + x
+    if n <= 16 && t.grid.meta[slot].len.to_u64() == x && x + 16 <= cols && bytes.len() - from >= 16 {
+        engine.cell.write_block(mut t.grid.cells, first, bytes, from, pen)
+        t.grid.meta[slot].len = end.to_u16()
+    } else {
+        let row = t.grid.slot_mut(slot.to_u32())
+        row.split_wide(x)
+        row.split_wide(end)
+        let dst = row.cells_for_write(x, end)
+        engine.cell.fill_ascii(mut dst, bytes[from..to], pen)
+    }
+    t.cursor.x = end.to_u16()
+    t.mark_cells(y, x, end)
+    t.images_covered(y, x, end)
+    t.cluster = Cluster.ascii((end - 1).to_u16(), y, bytes[to - 1].to_u32())
+}
+
+/// `print_run` for text that is not at hand in its input, or takes more than one row.
+@inline(never)
 pub fn Terminal.print_ascii(mut t: Terminal, bytes: [u8]) {
     if t.prints_singly() {
         for b in bytes { t.print(b.to_u32()) }
@@ -156,24 +192,7 @@ pub fn Terminal.print_ascii(mut t: Terminal, bytes: [u8]) {
     if t.cluster.extended() { t.flush_cluster() }
     if bytes.is_empty() { return }
     let pen = t.pen_cell()
-    let last = bytes[bytes.len() - 1].to_u32()
-    // Most runs end on the cursor row before its right edge.
-    let x = t.cursor.x.to_u64()
-    let y = t.cursor.y
-    let end = x + bytes.len()
-    if !t.cursor.pending_wrap && end <= t.right_edge().to_u64() {
-        let row = t.grid.row_mut(y)
-        row.split_wide(x)
-        row.split_wide(end)
-        let dst = row.cells_for_write(x, end)
-        engine.cell.fill_ascii(mut dst, bytes, pen)
-        t.cursor.x = end.to_u16()
-        t.mark_cells(y, x, end)
-        t.images_covered(y, x, end)
-        t.cluster = Cluster.ascii((end - 1).to_u16(), y, last)
-        return
-    }
-    t.print_ascii_wrapping(bytes, pen, last)
+    t.print_ascii_wrapping(bytes, pen, bytes[bytes.len() - 1].to_u32())
 }
 
 /// The rest of `print_ascii`: text that reaches the right edge.

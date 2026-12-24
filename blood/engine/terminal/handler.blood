@@ -12,11 +12,17 @@ impl engine.parser.Perform for Terminal {
     fn print_ascii(mut p: Self, bytes: [u8]) { p.print_ascii(bytes) }
 
     @inline(always)
+    fn print_run(mut p: Self, bytes: [u8], from: u64, to: u64) { p.print_run(bytes, from, to) }
+
+    @inline(always)
     fn print_utf8(mut p: Self, bytes: [u8]) -> u64 { p.print_utf8(bytes) }
 
+    @inline(always)
     fn execute(mut p: Self, byte: u8) {
         p.finish_cluster()
-        p.execute(byte)
+        if byte == '\r' { p.carriage_return() }
+        else if byte == '\n' && !p.modes.newline { p.index() }
+        else { p.execute(byte) }
     }
 
     // SGR changes the next pen without moving the base of an open grapheme.
