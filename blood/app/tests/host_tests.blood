@@ -118,3 +118,20 @@ test "translucent colors, borders and shadows are Rune's bytes" {
         assert at(px, 45, 238) == (236, 236, 232) && at(px, 45, 250) == (90, 150, 255)
     }
 }
+
+/// Fonts for what the text's own lacks: the colour font for emoji, whole sequences at once, and
+/// words that run right to left with all their letters.
+test "emoji sequences and right-to-left words draw whole" {
+    provide { ui.WindowHost } {
+        let .Some(sh) = move offscreen() else { return }
+        if !sh.font(FACE, "\"Noto Color Emoji\"", 0u8) || !sh.font(FACE, "\"DejaVu Sans Mono\"", 0u8) { sh.close(); return }
+        let one = sh.measure_text("🚀", 14.0, FACE, "")
+        assert one > 14.0
+        for text in ["✅", "👨\u{200d}👩\u{200d}👧", "👍🏽", "🇩🇰", "❤\u{fe0f}", "⚡"] { assert sh.measure_text(text, 14.0, FACE, "") == one }
+        assert sh.measure_text("❤", 14.0, FACE, "") < one
+        let .Some(letter) = sh.text_ink("ש", 14.0, FACE, 20.0) else { assert false; return }
+        let .Some(word) = sh.text_ink("ששש", 14.0, FACE, 20.0) else { assert false; return }
+        assert word.w > letter.w * 2.5
+        sh.close()
+    }
+}

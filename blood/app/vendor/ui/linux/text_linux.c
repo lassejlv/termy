@@ -27,6 +27,7 @@ UI_LINUX_DEP_LIB("freetype");
 #include <hb.h>
 #include <hb-ft.h>
 #include <hb-ot.h>
+#include "text_data.h"
 
 #define FONT_CACHE   96u
 // The glyph map is open-addressed; GLYPH_BITS sizes it, a power of two.
@@ -36,12 +37,16 @@ UI_LINUX_DEP_LIB("freetype");
 #define MAX_LINES    64u
 #define PATH_CAP     1024u
 #define GLYPH_MAX_PX 256u
-// The fallback face takes the slot after the last registrable one.
-#define FALLBACK_SLOT UI_FACE_SLOTS
-// Termy: more fallback faces follow it, one per font file that had a character no other face had.
+// Termy: fallback faces take the slots after the last registrable one, one per font file that had a
+// character no other face had.
+#define MORE_SLOT      UI_FACE_SLOTS
 #define MORE_FALLBACKS 160u
 // Termy: the families after the first of a face's list, and fonts registered from memory.
-#define CHAIN_MAX      6u
+#define CHAIN_MAX      12u
+// Termy: the families looked in after a face's own list (COMMON_FAMILIES), and "not looked for yet".
+#define COMMON_MAX     11u
+#define COMMON_MATH    7u
+#define NO_SLOT        0xFFFFu
 #define MEM_FONTS      8u
 #define FACE_ITALIC    4u
 #define FALLBACK_MAP   4096u
@@ -100,12 +105,18 @@ typedef struct {
     bool     color;
 } GlyphEntry;
 
-// Termy: which fallback slot has a character; slot 0 when none does.
+// Termy: which slot draws a character a face lacks.
 typedef struct {
-    uint32_t cp;
+    uint64_t key;
     uint16_t slot;
     bool     used;
 } FallbackEntry;
+
+// Termy: a stretch of text drawn from one face.
+typedef struct {
+    uint32_t from, to;
+    uint32_t slot;
+} FaceItem;
 
 // One shaped glyph: its id in its face (fallback slot fb, or the run's own face when 0), its advance and offsets in pixels.
 typedef struct {
@@ -119,17 +130,24 @@ struct UiText {
     FT_Library   ft;
     float        scale;
     FaceFile     faces[UI_FACE_SLOTS];
-    FaceFile     fallback;
     FaceFile     more[MORE_FALLBACKS];
     uint32_t     more_n;
     // Termy: per face slot, the rest of its family list, as slots of 'more'.
     uint16_t     chain[UI_FACE_SLOTS][CHAIN_MAX];
+    // Termy: the weight and slant (weight | FACE_ITALIC) each slot was registered with, and per such
+    // style the slots of COMMON_FAMILIES, found the first time a character needs them.
+    uint8_t      face_style[UI_FACE_SLOTS];
+    uint16_t     common[8][COMMON_MAX];
+    bool         common_ready[8];
+    uint16_t     emoji_slot;
+    FaceItem     items[SHAPE_CAP];
+    // Termy: the emoji and math fonts the shaped line asked for by name, 0 for none (line_baseline).
+    uint32_t     routed[2];
     FallbackEntry fallback_map[FALLBACK_MAP];
     // Termy: colour glyphs, straight-alpha sRGB, in their own atlas.
     uint8_t     *color_atlas;
     uint32_t     color_x, color_y, color_h;
     uint32_t     color_dirty_y0, color_dirty_y1;
-    hb_buffer_t *fb_buf;
     SizedFont    fonts[FONT_CACHE];
     uint64_t     clock;
     GlyphEntry   glyphs[GLYPH_CAP];
@@ -285,21 +303,20 @@ UiText *ui_text_create(float scale) {
     if (!t) return NULL;
     t->atlas = calloc((size_t)UI_ATLAS_DIM * UI_ATLAS_DIM, 1);
     t->buf = hb_buffer_create();
-    t->fb_buf = hb_buffer_create();
     t->color_dirty_y0 = UI_COLOR_ATLAS_DIM;
-    if (!t->atlas || !hb_buffer_allocation_successful(t->fb_buf) || !hb_buffer_allocation_successful(t->buf) || FT_Init_FreeType(&t->ft) != 0 || !FcInit()) {
+    t->emoji_slot = NO_SLOT;
+    if (!t->atlas || !hb_buffer_allocation_successful(t->buf) || FT_Init_FreeType(&t->ft) != 0 || !FcInit()) {
         ui_text_destroy(t);
         return NULL;
     }
     t->scale = (isfinite(scale) && scale >= 0.25f) ? scale : 1.0f;
-    for (uint32_t w = 0; w < 4; w++) fc_find(FC_FAMILY, "sans-serif", fc_weight(w), false, false, &t->faces[w]);
+    for (uint32_t w = 0; w < 4; w++) {
+        fc_find(FC_FAMILY, "sans-serif", fc_weight(w), false, false, &t->faces[w]);
+        t->face_style[w] = (uint8_t)w;
+    }
     fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, false, &t->faces[UI_FACE_MONO]);
     fc_find(FC_FAMILY, "sans-serif", FC_WEIGHT_LIGHT, false, false, &t->faces[UI_FACE_LIGHT]);
     fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, false, &t->faces[UI_FACE_TABULAR_MONO]);
-    if (!fc_find(FC_FAMILY, "DejaVu Sans", FC_WEIGHT_REGULAR, false, true, &t->fallback) &&
-        !fc_find(FC_FAMILY, "Noto Sans", FC_WEIGHT_REGULAR, false, true, &t->fallback)) {
-        t->fallback = t->faces[0];
-    }
     if (!t->faces[0].set) {
         fprintf(stderr, "ui text: Fontconfig found no sans-serif face\n");
         ui_text_destroy(t);
@@ -315,7 +332,6 @@ void ui_text_destroy(UiText *t) {
         if (t->fonts[i].used) drop_font(&t->fonts[i]);
     }
     if (t->buf) hb_buffer_destroy(t->buf);
-    if (t->fb_buf) hb_buffer_destroy(t->fb_buf);
     free(t->color_atlas);
     if (t->ft) FT_Done_FreeType(t->ft);
     free(t->atlas);
@@ -346,7 +362,7 @@ static uint16_t more_slot(UiText *t, const FaceFile *found) {
         t->more[i] = *found;
         t->more_n++;
     }
-    return (uint16_t)(FALLBACK_SLOT + 1u + i);
+    return (uint16_t)(MORE_SLOT + i);
 }
 
 // Termy: one name of a family list. CSS's generic names mean what Fontconfig makes of them.
@@ -395,10 +411,15 @@ bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64
         at++;
         while (n > 0 && name[n - 1] == ' ') n--;
         name[n] = 0;
-        FaceFile one = { .set = false };
-        if (n == 0 || !find_family(t, name, quoted, weight, italic, &one)) continue;
-        if (!found.set) found = one;
-        else if (chain_n < CHAIN_MAX && (chain[chain_n] = more_slot(t, &one)) != 0u) chain_n++;
+        // Rune's ui-monospace is Fontconfig's monospace, then these.
+        static const char *const monos[] = { "DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono", "Ubuntu Mono" };
+        bool ui_mono = !quoted && strcasecmp(name, "ui-monospace") == 0;
+        for (size_t i = 0; n > 0 && i < (ui_mono ? 5u : 1u); i++) {
+            FaceFile one = { .set = false };
+            if (!(i == 0 ? find_family(t, name, quoted, weight, italic, &one) : find_family(t, monos[i - 1u], true, weight, italic, &one))) continue;
+            if (!found.set) found = one;
+            else if (chain_n < CHAIN_MAX && (chain[chain_n] = more_slot(t, &one)) != 0u) chain_n++;
+        }
     }
     // Whatever the slot held before, no glyph or sized face made from it is used again.
     for (uint32_t i = 0; i < FONT_CACHE; i++) {
@@ -407,6 +428,8 @@ bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64
     t->atlas_full = true;
     t->faces[face] = found;
     memcpy(t->chain[face], chain, sizeof(chain));
+    t->face_style[face] = (uint8_t)(weight | (italic ? FACE_ITALIC : 0u));
+    memset(t->fallback_map, 0, sizeof(t->fallback_map));
     return found.set;
 }
 
@@ -453,10 +476,8 @@ static uint32_t px_of(const UiText *t, uint16_t size_milli) {
 static SizedFont *get_font(UiText *t, uint32_t slot, uint32_t px_q4) {
     if (!t || px_q4 == 0u) return NULL;
     const FaceFile *ff;
-    if (slot == FALLBACK_SLOT) {
-        ff = &t->fallback;
-    } else if (slot > FALLBACK_SLOT && slot - FALLBACK_SLOT - 1u < t->more_n) {
-        ff = &t->more[slot - FALLBACK_SLOT - 1u];
+    if (slot >= MORE_SLOT && slot - MORE_SLOT < t->more_n) {
+        ff = &t->more[slot - MORE_SLOT];
     } else {
         if (slot >= UI_FACE_SLOTS || !t->faces[slot].set) slot = 0;
         ff = &t->faces[slot];
@@ -670,70 +691,227 @@ static const GlyphEntry *raster(UiText *t, SizedFont *f, uint32_t gid, uint32_t 
     return e;
 }
 
-// Termy: whether Unicode shows 'cp' as an emoji without being asked, for the ranges terminals meet.
+// Termy: whether Unicode shows 'cp' as an emoji without being asked.
 static bool emoji_cp(uint32_t cp) {
-    return (cp >= 0x1F300u && cp <= 0x1FAFFu) || (cp >= 0x1F1E6u && cp <= 0x1F1FFu) || cp == 0x1F004u || cp == 0x1F0CFu;
+    if (cp < 0x231Au) return false;
+    size_t lo = 0, hi = sizeof(EMOJI_RANGES) / sizeof(EMOJI_RANGES[0]);
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2u;
+        if (cp > EMOJI_RANGES[mid][1]) lo = mid + 1u;
+        else if (cp < EMOJI_RANGES[mid][0]) hi = mid;
+        else return true;
+    }
+    return false;
 }
 
-// Termy: the fallback slot with a glyph for 'cp', asking Fontconfig the first time. Upstream had one
-// fallback face, so CJK and emoji drew as boxes.
-static uint32_t fallback_for(UiText *t, uint32_t cp) {
-    uint32_t home = (cp * 2654435761u) >> 20u;
+static bool has_cp(UiText *t, uint32_t slot, uint32_t px_q4, uint32_t cp) {
+    SizedFont *f = get_font(t, slot, px_q4);
+    return f && FT_Get_Char_Index(f->ft, cp) != 0u;
+}
+
+// Termy: the colour emoji font, 0 when there is none.
+static uint32_t emoji_slot(UiText *t) {
+    if (t->emoji_slot != NO_SLOT) return t->emoji_slot;
+    t->emoji_slot = 0u;
+    FaceFile found;
+    if (!fc_find(FC_FAMILY, "emoji", FC_WEIGHT_REGULAR, false, false, &found)) return 0u;
+    FT_Face face = open_face(t->ft, &found);
+    if (face && FT_HAS_COLOR(face)) t->emoji_slot = more_slot(t, &found);
+    if (face) FT_Done_Face(face);
+    return t->emoji_slot;
+}
+
+// Termy: Fontconfig's answer to a pattern of characters and a language, as fontique asks for Rune:
+// the family it names, in the style wanted. 'chars' ends with 0.
+static uint32_t ask_fontconfig(UiText *t, const char *family, const uint32_t *chars, const char *lang, uint32_t style) {
+    FcPattern *pat = FcPatternCreate();
+    FcCharSet *set = FcCharSetCreate();
+    FcLangSet *langs = lang ? FcLangSetCreate() : NULL;
+    uint32_t slot = 0u;
+    if (pat && set) {
+        for (const uint32_t *c = chars; *c; c++) FcCharSetAddChar(set, *c);
+        if (langs) {
+            FcLangSetAdd(langs, (const FcChar8 *)lang);
+            FcPatternAddLangSet(pat, FC_LANG, langs);
+        }
+        FcPatternAddCharSet(pat, FC_CHARSET, set);
+        if (family) FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)family);
+        FcConfigSubstitute(NULL, pat, FcMatchPattern);
+        if (family) FcDefaultSubstitute(pat);
+        FcResult res = FcResultNoMatch;
+        FcPattern *m = FcFontMatch(NULL, pat, &res);
+        FcChar8 *name = NULL;
+        FaceFile found;
+        if (m && FcPatternGetString(m, FC_FAMILY, 0, &name) == FcResultMatch && name &&
+            fc_find(FC_FAMILY, (const char *)name, fc_weight(style & 3u), (style & FACE_ITALIC) != 0u, true, &found)) slot = more_slot(t, &found);
+        if (m) FcPatternDestroy(m);
+    }
+    if (langs) FcLangSetDestroy(langs);
+    if (set) FcCharSetDestroy(set);
+    if (pat) FcPatternDestroy(pat);
+    return slot;
+}
+
+// Termy: where Rune looks after a style's own families: its default sans, LINUX_SYMBOL_FAMILIES,
+// and from COMMON_MATH on MATH_FAMILIES.
+static const uint16_t *common_slots(UiText *t, uint32_t style) {
+    static const char *const names[COMMON_MAX] = {
+        "Inter", "DejaVu Sans", "Noto Sans", "Noto Sans Symbols 2", "Noto Sans Symbols2", "Noto Sans Symbols", "DejaVu Sans Mono",
+        "Noto Sans Math", "STIX Two Math", "Noto Music", "Symbola",
+    };
+    style &= 7u;
+    if (!t->common_ready[style]) {
+        t->common_ready[style] = true;
+        for (uint32_t i = 0; i < COMMON_MAX; i++) {
+            FaceFile found;
+            bool have = fc_find(FC_FAMILY, names[i], fc_weight(style & 3u), (style & FACE_ITALIC) != 0u, true, &found);
+            t->common[style][i] = have ? more_slot(t, &found) : 0u;
+        }
+    }
+    return t->common[style];
+}
+
+// Termy: the languages that write Han differently, by what else is in the text; 0 is none.
+typedef enum { LANG_NONE, LANG_JA, LANG_KO, LANG_TW, LANG_CN } TextLang;
+
+static TextLang lang_of(const uint8_t *s, uint32_t len) {
+    bool han = false;
+    for (uint32_t i = 0; i < len; i++) {
+        if (s[i] < 0xE1u) continue;
+        uint32_t cp = ui_utf8_scalar_at(s, len, i);
+        if ((cp >= 0x3041u && cp <= 0x30FFu) || (cp >= 0x31F0u && cp <= 0x31FFu) || (cp >= 0xFF66u && cp <= 0xFF9Fu)) return LANG_JA;
+        if ((cp >= 0x1100u && cp <= 0x11FFu) || (cp >= 0x3130u && cp <= 0x318Fu) || (cp >= 0xA960u && cp <= 0xA97Fu) || (cp >= 0xAC00u && cp <= 0xD7FFu)) return LANG_KO;
+        if ((cp >= 0x3100u && cp <= 0x312Fu) || (cp >= 0x31A0u && cp <= 0x31BFu)) return LANG_TW;
+        han |= (cp >= 0x3400u && cp <= 0x4DBFu) || (cp >= 0x4E00u && cp <= 0x9FFFu) || (cp >= 0xF900u && cp <= 0xFAFFu) || (cp >= 0x20000u && cp <= 0x3FFFFu);
+    }
+    return han ? LANG_CN : LANG_NONE;
+}
+
+// Termy: the font Fontconfig has for the script of 'cp', else one that has just 'cp'.
+static uint32_t script_slot(UiText *t, uint32_t cp, uint32_t style, TextLang lang, uint32_t px_q4) {
+    static const char *const tags[] = { NULL, "ja", "ko", "zh-tw", "zh-cn" };
+    hb_script_t script = hb_unicode_script(hb_unicode_funcs_get_default(), cp);
+    char tag[5] = { 0 };
+    hb_tag_to_string(hb_script_to_iso15924_tag(script), tag);
+    for (size_t i = 0; i < sizeof(SCRIPT_SAMPLES) / sizeof(SCRIPT_SAMPLES[0]); i++) {
+        if (memcmp(SCRIPT_SAMPLES[i].tag, tag, 4u) != 0) continue;
+        uint32_t chars[33], n = 0u;
+        const uint8_t *sample = (const uint8_t *)SCRIPT_SAMPLES[i].chars;
+        uint32_t len = (uint32_t)strlen(SCRIPT_SAMPLES[i].chars);
+        for (uint32_t at = 0; at < len && n < 32u; at++) if ((sample[at] & 0xC0u) != 0x80u) chars[n++] = ui_utf8_scalar_at(sample, len, at);
+        chars[n] = 0u;
+        uint32_t slot = ask_fontconfig(t, NULL, chars, tags[lang], style);
+        if (slot != 0u && has_cp(t, slot, px_q4, cp)) return slot;
+        break;
+    }
+    uint32_t one[2] = { cp, 0u };
+    uint32_t slot = ask_fontconfig(t, "monospace", one, tags[lang], style);
+    return slot != 0u && has_cp(t, slot, px_q4, cp) ? slot : 0u;
+}
+
+// Termy: letters of formulas, which one math font draws together (is_math_alphanumeric).
+static bool math_cp(uint32_t cp) {
+    return (cp >= 0x1D400u && cp <= 0x1D7FFu) || cp == 0x2102u || (cp >= 0x210Au && cp <= 0x2113u) || cp == 0x2115u ||
+           (cp >= 0x2119u && cp <= 0x211Du) || cp == 0x2124u || cp == 0x2128u || cp == 0x212Cu || cp == 0x212Du ||
+           (cp >= 0x212Fu && cp <= 0x2131u) || cp == 0x2133u || cp == 0x2134u || (cp >= 0x2145u && cp <= 0x2149u);
+}
+
+// Termy: the slot 'cp' draws from in text of face slot 'own': that face, the rest of its family
+// list, the common families, then what Fontconfig has for the script. 'own' when nothing has it.
+static uint32_t slot_for(UiText *t, uint32_t own, uint32_t cp, TextLang lang, uint32_t px_q4) {
+    bool math = math_cp(cp);
+    if (!math && has_cp(t, own, px_q4, cp)) return own;
+    uint64_t key = (uint64_t)cp | (uint64_t)own << 24 | (uint64_t)lang << 44;
+    uint32_t home = (uint32_t)((key * 0x9E3779B97F4A7C15uLL) >> 52u);
     FallbackEntry *e = NULL;
     for (uint32_t probe = 0; probe < 16u; probe++) {
         FallbackEntry *c = &t->fallback_map[(home + probe) & (FALLBACK_MAP - 1u)];
-        if (c->used && c->cp == cp) return c->slot;
+        if (c->used && c->key == key) return c->slot;
         if (!c->used) { e = c; break; }
     }
     if (!e) e = &t->fallback_map[home & (FALLBACK_MAP - 1u)];
-    *e = (FallbackEntry){ .cp = cp, .slot = FALLBACK_SLOT, .used = true };
-    FcPattern *pat = FcPatternCreate();
-    FcCharSet *set = FcCharSetCreate();
-    if (pat && set) {
-        FcCharSetAddChar(set, cp);
-        FcPatternAddCharSet(pat, FC_CHARSET, set);
-        FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)(emoji_cp(cp) ? "emoji" : "monospace"));
-        FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
-        if (emoji_cp(cp)) FcPatternAddBool(pat, FC_COLOR, FcTrue);
-        FcConfigSubstitute(NULL, pat, FcMatchPattern);
-        FcDefaultSubstitute(pat);
-        FcResult res = FcResultNoMatch;
-        FcPattern *m = FcFontMatch(NULL, pat, &res);
-        FcCharSet *has = NULL;
-        FcChar8 *file = NULL;
-        int index = 0;
-        if (m && FcPatternGetCharSet(m, FC_CHARSET, 0, &has) == FcResultMatch && FcCharSetHasChar(has, cp) &&
-            FcPatternGetString(m, FC_FILE, 0, &file) == FcResultMatch && file) {
-            if (FcPatternGetInteger(m, FC_INDEX, 0, &index) != FcResultMatch) index = 0;
-            FaceFile found = { .index = index, .set = true };
-            snprintf(found.path, sizeof(found.path), "%s", (const char *)file);
-            uint16_t slot = more_slot(t, &found);
-            if (slot != 0u) e->slot = slot;
-        }
-        if (m) FcPatternDestroy(m);
+    uint32_t face = own < UI_FACE_SLOTS ? own : 0u, style = t->face_style[face], slot = 0u;
+    const uint16_t *common = common_slots(t, style);
+    for (uint32_t i = COMMON_MATH; math && slot == 0u && i < COMMON_MAX; i++) {
+        if (common[i] != 0u && has_cp(t, common[i], px_q4, cp)) slot = common[i];
     }
-    if (set) FcCharSetDestroy(set);
-    if (pat) FcPatternDestroy(pat);
+    if (slot == 0u && has_cp(t, own, px_q4, cp)) slot = own;
+    for (uint32_t i = 0; slot == 0u && i < CHAIN_MAX && t->chain[face][i] != 0u; i++) {
+        if (has_cp(t, t->chain[face][i], px_q4, cp)) slot = t->chain[face][i];
+    }
+    for (uint32_t i = 0; slot == 0u && i < COMMON_MAX; i++) {
+        if (common[i] != 0u && has_cp(t, common[i], px_q4, cp)) slot = common[i];
+    }
+    if (slot == 0u && emoji_slot(t) != 0u && has_cp(t, emoji_slot(t), px_q4, cp)) slot = emoji_slot(t);
+    if (slot == 0u) slot = script_slot(t, cp, style, lang, px_q4);
+    // Slot 0 is the sans face: nothing has the character, and the run's own face draws its box.
+    if (slot == 0u) slot = own;
+    *e = (FallbackEntry){ .key = key, .slot = (uint16_t)slot, .used = true };
     return e->slot;
 }
 
-// Termy: the slot 'cp' draws from when 'f', the run's own face, lacks it.
-static uint32_t fallback_slot(UiText *t, const SizedFont *f, uint32_t cp, uint32_t px_q4) {
-    if (!emoji_cp(cp)) {
-        uint32_t own = f->key >> 16;
-        for (uint32_t i = 0; own < UI_FACE_SLOTS && i < CHAIN_MAX && t->chain[own][i] != 0u; i++) {
-            SizedFont *next = get_font(t, t->chain[own][i], px_q4);
-            if (next && FT_Get_Char_Index(next->ft, cp) != 0u) return t->chain[own][i];
-        }
-        SizedFont *first = get_font(t, FALLBACK_SLOT, px_q4);
-        if (first && FT_Get_Char_Index(first->ft, cp) != 0u) return FALLBACK_SLOT;
-    }
-    return fallback_for(t, cp);
+// Termy: what of a cluster no font needs a glyph for: joiners, variation selectors, tags.
+static bool invisible_cp(uint32_t cp) {
+    return cp == 0x200Cu || cp == 0x200Du || (cp >= 0xFE00u && cp <= 0xFE0Fu) || (cp >= 0xE0020u && cp <= 0xE01EFu);
 }
 
-static uint32_t shape_into(UiText *t, SizedFont *f, hb_buffer_t *buf, const uint8_t *s, uint32_t from, uint32_t to, uint32_t n, uint16_t fb) {
+// Termy: cuts text into stretches of one face, never inside a character with its marks or an emoji
+// sequence, which draws from the colour font as a whole. Answers how many there are.
+static uint32_t face_items(UiText *t, uint32_t own, uint32_t px_q4, const uint8_t *s, uint32_t len) {
+    hb_unicode_funcs_t *uf = hb_unicode_funcs_get_default();
+    TextLang lang = lang_of(s, len);
+    uint32_t n = 0u;
+    for (uint32_t at = 0; at < len;) {
+        uint32_t cps[32], cn = 0u, end = at;
+        bool emoji = false, text_style = false;
+        while (end < len) {
+            uint32_t cp = ui_utf8_scalar_at(s, len, end);
+            bool flag = cp >= 0x1F1E6u && cp <= 0x1F1FFu, tone = cp >= 0x1F3FBu && cp <= 0x1F3FFu;
+            if (cn > 0u) {
+                hb_unicode_general_category_t gc = cp < 0x300u ? HB_UNICODE_GENERAL_CATEGORY_UNASSIGNED : hb_unicode_general_category(uf, cp);
+                bool mark = gc == HB_UNICODE_GENERAL_CATEGORY_NON_SPACING_MARK || gc == HB_UNICODE_GENERAL_CATEGORY_SPACING_MARK || gc == HB_UNICODE_GENERAL_CATEGORY_ENCLOSING_MARK;
+                bool joined = cps[cn - 1u] == 0x200Du && gc == HB_UNICODE_GENERAL_CATEGORY_OTHER_SYMBOL;
+                bool pair = flag && cn == 1u && cps[0] >= 0x1F1E6u && cps[0] <= 0x1F1FFu;
+                if (cn == 32u || !(mark || joined || pair || (tone && cps[0] >= 0x231Au) || invisible_cp(cp))) break;
+            }
+            emoji |= cp == 0xFE0Fu || cp == 0x20E3u || tone || flag || (cp >= 0xE0020u && cp <= 0xE007Fu) || (cn == 0u && emoji_cp(cp));
+            text_style |= cp == 0xFE0Eu;
+            cps[cn++] = cp;
+            end++;
+            while (end < len && (s[end] & 0xC0u) == 0x80u) end++;
+        }
+        uint32_t slot = own;
+        bool settled = false;
+        if (emoji && !text_style && emoji_slot(t) != 0u) {
+            settled = true;
+            for (uint32_t i = 0; settled && i < cn; i++) settled = invisible_cp(cps[i]) || has_cp(t, emoji_slot(t), px_q4, cps[i]);
+            if (settled) slot = t->routed[0] = emoji_slot(t);
+        }
+        if (!settled && (cn > 1u || cps[0] >= 128u)) {
+            // The font of the character itself, unless another one also has the marks on it.
+            slot = slot_for(t, own, cps[0], lang, px_q4);
+            if (math_cp(cps[0])) t->routed[1] = slot;
+            for (uint32_t i = 1; i < cn; i++) {
+                if (invisible_cp(cps[i]) || has_cp(t, slot, px_q4, cps[i])) continue;
+                uint32_t other = slot_for(t, own, cps[i], lang, px_q4);
+                bool all = true;
+                for (uint32_t k = 0; all && k < cn; k++) all = invisible_cp(cps[k]) || has_cp(t, other, px_q4, cps[k]);
+                if (all) slot = other;
+                break;
+            }
+        }
+        if (n > 0u && t->items[n - 1u].slot == slot) t->items[n - 1u].to = end;
+        else if (n < SHAPE_CAP) t->items[n++] = (FaceItem){ .from = at, .to = end, .slot = slot };
+        at = end;
+    }
+    return n;
+}
+
+static uint32_t shape_into(UiText *t, SizedFont *f, hb_buffer_t *buf, const uint8_t *s, uint32_t from, uint32_t to, uint32_t n, uint16_t fb, hb_direction_t dir) {
     hb_buffer_clear_contents(buf);
     hb_buffer_add_utf8(buf, (const char *)s + from, (int)(to - from), 0, (int)(to - from));
+    // Termy: the direction of the text it is part of, when that is known.
+    if (dir != HB_DIRECTION_INVALID) hb_buffer_set_direction(buf, dir);
     hb_buffer_guess_segment_properties(buf);
     hb_shape(f->hb, buf, NULL, 0);
     unsigned int count = 0;
@@ -749,35 +927,28 @@ static uint32_t shape_into(UiText *t, SizedFont *f, hb_buffer_t *buf, const uint
     return n;
 }
 
-// Shapes 'len' bytes into t->shaped. Termy: a stretch 'f' has no glyphs for is shaped again as a
-// whole with the fallback face that has its first character, so clusters and emoji sequences
-// stay together. Answers the glyph count and, through width_px, their whole advance.
+// Shapes 'len' bytes into t->shaped. Termy: each stretch with the face that has its characters, in
+// the order they are drawn. Answers the glyph count and, through width_px, their whole advance.
 static uint32_t shape(UiText *t, SizedFont *f, uint32_t px_q4, const uint8_t *s, uint32_t len, float *width_px) {
     // HarfBuzz's UTF-8 entry points take int lengths; a run longer than int can hold is cut there.
     if (len > 0x7FFFFFFFu) len = 0x7FFFFFFFu;
-    uint32_t n = shape_into(t, f, t->buf, s, 0, len, 0, 0);
-    uint32_t i = 0;
-    while (i < n && t->shaped[i].gid != 0u) i++;
-    if (i < n) {
-        static _Thread_local Shaped own[SHAPE_CAP];
-        uint32_t own_n = n;
-        memcpy(own, t->shaped, own_n * sizeof(Shaped));
-        n = i;
-        while (i < own_n && n < SHAPE_CAP) {
-            if (own[i].gid != 0u) { t->shaped[n++] = own[i++]; continue; }
-            uint32_t slot = fallback_slot(t, f, ui_utf8_scalar_at(s, len, own[i].cluster), px_q4);
-            uint32_t j = i + 1u;
-            while (j < own_n && own[j].gid == 0u) {
-                uint32_t cp = ui_utf8_scalar_at(s, len, own[j].cluster);
-                bool joins = cp == 0x200Du || (cp >= 0xFE00u && cp <= 0xFE0Fu) || (cp >= 0x1F3FBu && cp <= 0x1F3FFu);
-                if (!joins && fallback_slot(t, f, cp, px_q4) != slot) break;
-                j++;
-            }
-            uint32_t from = own[i].cluster, to = j < own_n ? own[j].cluster : len;
-            SizedFont *fb = get_font(t, slot, px_q4);
-            if (fb && from < to) n = shape_into(t, fb, t->fb_buf, s, from, to, n, (uint16_t)slot);
-            else t->shaped[n++] = own[i];
-            i = j;
+    uint32_t own = f->key >> 16, n = 0u, items = 1u;
+    bool ascii = true;
+    t->routed[0] = t->routed[1] = 0u;
+    for (uint32_t i = 0; ascii && i < len; i++) ascii = s[i] < 128u;
+    if (!ascii) items = face_items(t, own, px_q4, s, len);
+    if (items <= 1u && (ascii || items == 0u || t->items[0].slot == own)) {
+        n = shape_into(t, f, t->buf, s, 0, len, 0, 0, HB_DIRECTION_INVALID);
+    } else {
+        hb_buffer_clear_contents(t->buf);
+        hb_buffer_add_utf8(t->buf, (const char *)s, (int)len, 0, (int)len);
+        hb_buffer_guess_segment_properties(t->buf);
+        hb_direction_t dir = hb_buffer_get_direction(t->buf);
+        for (uint32_t i = 0; i < items; i++) {
+            const FaceItem it = t->items[dir == HB_DIRECTION_RTL ? items - 1u - i : i];
+            // Faces come and go in the cache, the run's own included.
+            SizedFont *face = get_font(t, it.slot, px_q4);
+            if (face) n = shape_into(t, face, t->buf, s, it.from, it.to, n, it.slot == own ? 0u : (uint16_t)it.slot, dir);
         }
     }
     float w = 0.0f;
@@ -842,6 +1013,17 @@ static float baseline_in(const SizedFont *f, float h) {
     return a + floorf((h - (a + d)) * 0.5f);
 }
 
+// Termy: the same for the line shaped last: an emoji or math font is measured beside the text's own,
+// and the lowest baseline holds for all.
+static float line_baseline(UiText *t, const SizedFont *f, uint32_t px_q4, float h) {
+    float base = baseline_in(f, h);
+    for (uint32_t i = 0; i < 2u; i++) {
+        const SizedFont *routed = t->routed[i] != 0u ? get_font(t, t->routed[i], px_q4) : NULL;
+        if (routed) base = fmaxf(base, baseline_in(routed, h));
+    }
+    return base;
+}
+
 static void emit_line(UiText *t, Emit *em, SizedFont *f, const uint8_t *s, uint32_t len, const TextRun *tr) {
     float sc = t->scale;
     float box_x = tr->rect[0] * sc, box_w = tr->rect[2] * sc;
@@ -865,7 +1047,7 @@ static void emit_line(UiText *t, Emit *em, SizedFont *f, const uint8_t *s, uint3
     else if (al == 2 && tw < box_w) ox += box_w - tw;
     float base = ((tr->align & UI_RUN_TRIM_CAP) != 0u && f->cap_px > 0.0f)
         ? (tr->rect[1] * sc + (tr->rect[3] * sc + f->cap_px) * 0.5f)
-        : (tr->rect[1] * sc + baseline_in(f, tr->rect[3] * sc));
+        : (tr->rect[1] * sc + line_baseline(t, f, px_of(t, tr->size_milli), tr->rect[3] * sc));
     emit_range(t, em, f, px_of(t, tr->size_milli), 0, keep, ox, base);
     if (keep < n && ell) {
         float pen = ox;
@@ -882,6 +1064,7 @@ static void emit_cells(UiText *t, Emit *em, SizedFont *f, const uint8_t *s, uint
     float base = roundf(tr->rect[1] * sc + baseline_in(f, tr->rect[3] * sc));
     float col = 0.0f;
     uint32_t px_q4 = px_of(t, tr->size_milli);
+    TextLang lang = lang_of(s, len);
     for (uint32_t i = 0; i < len; col += 1.0f) {
         uint32_t cp = s[i], gid;
         if (cp < 128u) {
@@ -895,12 +1078,15 @@ static void emit_cells(UiText *t, Emit *em, SizedFont *f, const uint8_t *s, uint
             gid = FT_Get_Char_Index(f->ft, cp);
         }
         SizedFont *own = f;
-        if (gid == 0u) {
-            SizedFont *fb = get_font(t, fallback_slot(t, f, cp, px_q4), px_q4);
+        bool emoji = emoji_cp(cp);
+        if (gid == 0u || emoji || math_cp(cp)) {
+            uint32_t slot = emoji && emoji_slot(t) != 0u && has_cp(t, emoji_slot(t), px_q4, cp) ? emoji_slot(t) : slot_for(t, f->key >> 16, cp, lang, px_q4);
+            SizedFont *fb = get_font(t, slot, px_q4);
             uint32_t fg = fb ? FT_Get_Char_Index(fb->ft, cp) : 0u;
             if (fg != 0u) { own = fb; gid = fg; }
         }
-        emit_glyph(t, em, own, gid, roundf(ox + col * cell_px), base, 0.0f);
+        float y = own != f && (emoji || math_cp(cp)) ? fmaxf(base, roundf(tr->rect[1] * sc + baseline_in(own, tr->rect[3] * sc))) : base;
+        emit_glyph(t, em, own, gid, roundf(ox + col * cell_px), y, 0.0f);
     }
 }
 
@@ -1087,7 +1273,7 @@ bool ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4])
     if (!t || !out) return false;
     uint16_t sm = ft_size_milli(size_pt);
     if (sm == 0u) return false;
-    // Clamp out-of-range face slots to 0 so face == UI_FACE_SLOTS never selects FALLBACK_SLOT.
+    // Clamp out-of-range face slots to 0 so face == UI_FACE_SLOTS never selects a fallback face.
     uint32_t slot = face < UI_FACE_SLOTS ? face : 0u;
     SizedFont *f = get_font(t, slot, px_of(t, sm));
     if (!f) return false;
@@ -1127,10 +1313,11 @@ bool ui_text_ink(UiText *t, const uint8_t *text, uint64_t len, float size_pt, ui
     SizedFont *f = get_font(t, face < UI_FACE_SLOTS ? face : 0u, q4 < 1.0f ? 1u : (q4 > 65535.0f ? 65535u : (uint32_t)q4));
     if (!f) return false;
     uint32_t px_q4 = f->key & 0xFFFFu;
-    float width = 0.0f, pen = 0.0f, base = baseline_in(f, line_h * over);
+    float width = 0.0f, pen = 0.0f;
     float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
     bool any = false;
     uint32_t n = shape(t, f, px_q4, text, (uint32_t)len, &width);
+    float base = line_baseline(t, f, px_q4, line_h * over);
     for (uint32_t i = 0; i < n; i++) {
         const Shaped g = t->shaped[i];
         SizedFont *own = g.fb ? get_font(t, g.fb, px_q4) : f;
