@@ -211,7 +211,9 @@ static bool fc_ask(const char *object, const char *name, int weight, bool italic
                 out->index = index & 0xFFFF;
             }
             (void)FcPatternGetInteger(m, FC_SLANT, 0, &slant);
-            out->skew = italic && slant == FC_SLANT_ROMAN;
+            // Where Fontconfig slants such a font itself (90-synthetic.conf) it says so with a matrix.
+            FcMatrix *leans = NULL;
+            out->skew = italic && (slant == FC_SLANT_ROMAN || (FcPatternGetMatrix(m, FC_MATRIX, 0, &leans) == FcResultMatch && leans && leans->xy != 0.0));
             ok = true;
         }
         FcPatternDestroy(m);
@@ -751,11 +753,11 @@ static void refine_glyph(FT_GlyphSlot gs) {
     free(big);
 }
 
-// Termy: renders a glyph into its face's slot, 'subbin' quarter pixels right, slanted 14 degrees
+// Termy: renders a glyph into its face's slot, 'subbin' quarter pixels right, slanted 12 degrees
 // for an italic the family lacks.
 static FT_Error load_glyph(SizedFont *f, uint32_t gid, uint32_t subbin, int32_t load) {
     FT_Vector delta = { (FT_Pos)(subbin * 16u), 0 };
-    FT_Matrix lean = { 0x10000, 0x3FD4, 0, 0x10000 };
+    FT_Matrix lean = { 0x10000, 0x366A, 0, 0x10000 };
     FT_Set_Transform(f->ft, f->skew ? &lean : NULL, &delta);
     FT_Error err = FT_Load_Glyph(f->ft, gid, load);
     if (!err) err = FT_Render_Glyph(f->ft->glyph, FT_RENDER_MODE_NORMAL);
@@ -1475,7 +1477,7 @@ bool ui_text_ink(UiText *t, const uint8_t *text, uint64_t len, float size_pt, ui
         if (!own) continue;
         bool color = FT_HAS_COLOR(own->ft);
         FT_Vector delta = { (FT_Pos)lroundf((gx - left) * 64.0f), 0 };
-        FT_Matrix lean = { 0x10000, 0x3FD4, 0, 0x10000 };
+        FT_Matrix lean = { 0x10000, 0x366A, 0, 0x10000 };
         FT_Set_Transform(own->ft, own->skew ? &lean : NULL, color ? NULL : &delta);
         FT_Error err = FT_Load_Glyph(own->ft, g.gid, color ? own->load : (FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP));
         if (!err) err = FT_Render_Glyph(own->ft->glyph, FT_RENDER_MODE_NORMAL);

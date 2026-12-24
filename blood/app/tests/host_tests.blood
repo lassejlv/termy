@@ -39,6 +39,19 @@ priv fn near(sh: ui.Window, text: str, want: ui.Rect) -> str needs { ui.WindowHo
     if off <= 0.25 { "" } else { "${got.x} ${got.y} ${got.w} ${got.h}" }
 }
 
+/// Fira Code has no italic, so Rune leans its letters by 12 degrees.
+test "a font without an italic is slanted" {
+    provide { ui.WindowHost } {
+        let .Some(sh) = move offscreen() else { return }
+        if sh.font(FACE, "\"Fira Code\"", 0u8) && sh.font(FACE + 1u8, "\"Fira Code\"", ui.FONT_ITALIC) {
+            let .Some(up) = sh.text_ink("|", 14.0, FACE, 20.0) else { assert false; return }
+            let .Some(leaning) = sh.text_ink("|", 14.0, FACE + 1u8, 20.0) else { assert false; return }
+            assert (leaning.w - up.w - up.h * 0.2126).abs() < 0.3
+        }
+        sh.close()
+    }
+}
+
 /// Draws one offscreen frame of `draw` and reads it back: B, G, R, A a pixel, 400 a row. `None`
 /// without a driver.
 priv fn pixels(draw: |(), mut ui.View<()>| -> () from { draw }) -> Option<Vec<u8>> needs { ui.WindowHost } {

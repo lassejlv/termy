@@ -1111,7 +1111,7 @@ static CTFontDescriptorRef file_desc(const uint8_t *path, uint64_t len) {
     return first;
 }
 
-// Termy: `desc` slanted, for a weight with FONT_ITALIC (4): the family's own italic, or a 14 degree
+// Termy: `desc` slanted, for a weight with FONT_ITALIC (4): the family's own italic, or a 12 degree
 // shear when it has none, as Rune draws it. Consumes desc. Not compiled or run on a Mac.
 static CTFontDescriptorRef italic_desc(CTFontDescriptorRef desc) {
     CTFontDescriptorRef own = CTFontDescriptorCreateCopyWithSymbolicTraits(desc, kCTFontTraitItalic, kCTFontTraitItalic);
@@ -1122,7 +1122,7 @@ static CTFontDescriptorRef italic_desc(CTFontDescriptorRef desc) {
         if (slanted) { CFRelease(desc); return own; }
         CFRelease(own);
     }
-    CGAffineTransform lean = CGAffineTransformMake(1.0, 0.0, tan(14.0 * M_PI / 180.0), 1.0, 0.0, 0.0);
+    CGAffineTransform lean = CGAffineTransformMake(1.0, 0.0, tan(12.0 * M_PI / 180.0), 1.0, 0.0, 0.0);
     CFDataRef matrix = CFDataCreate(NULL, (const UInt8 *)&lean, sizeof(lean));
     const void *keys[1] = { kCTFontMatrixAttribute };
     const void *vals[1] = { matrix };
