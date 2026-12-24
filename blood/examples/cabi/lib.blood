@@ -12,18 +12,14 @@ pub const ERR_NOT_FOUND: u32 = 4
 @derive(Copy)
 pub struct Row { cells: std.ffi.Ptr<u64>, len: u64, cols: u16, wrapped: bool }
 
-/// `void (*)(void *)`: a C function pointer, kept as data.
-pub struct Wake { f: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>, data: Option<std.ffi.Ptr<u8>> }
-
 /// What an `ex_term_t *` names. The pointer C holds is a `std.hot` handle, not an address;
 /// `box_new_shared` lets another thread use it (`box_new` traps there).
-struct Term { cells: Vec<u64>, title: str, wake: Option<Wake> }
+struct Term { cells: Vec<u64>, title: str, wake: Option<engine.callback.Callback> }
 
 extern service Shim {
     fn call(body: (std.ffi.Ctx) -> u32, ctx: std.ffi.Ctx) -> u32 = "shim_call";
     fn with_bytes(body: (std.ffi.Ctx, [u8]) -> u32, ctx: std.ffi.Ctx, p: Option<std.ffi.Ptr<u8>>, len: u64) -> u32 = "shim_with_bytes";
     fn with_cstr(body: (std.ffi.Ctx, [u8]) -> u32, ctx: std.ffi.Ctx, s: Option<std.ffi.Ptr<u8>>) -> u32 = "shim_with_cstr";
-    fn fire(f: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>, data: Option<std.ffi.Ptr<u8>>) = "shim_fire";
     fn ptr(cells: [u64]) -> Option<std.ffi.Ptr<u64>> = "shim_ptr";
     fn set_error(message: [u8]) = "shim_set_error";
     fn last_error() -> Option<std.ffi.Ptr<u8>> = "shim_last_error";
@@ -60,12 +56,12 @@ pub fn ex_term_free(t: u64) { if t != 0 { std.hot.box_drop<Term>(t) } }
 @export("ex_term_feed")
 pub fn ex_term_feed(t: u64, bytes: Option<std.ffi.Ptr<u8>>, len: u64) -> u32 {
     if bytes is .None && len != 0 { return ERR_NULL }
-    provide { Shim } {
+    provide { Shim, engine.callback.Sys } {
         Shim.with_bytes({ (_: std.ffi.Ctx, bytes: [u8]) -> u32 => status(try feed(t, bytes)) }, std.ffi.Ctx.null(), bytes, len)
     }
 }
 
-priv fn feed(t: u64, bytes: [u8]) needs { Shim } fails { Error } {
+priv fn feed(t: u64, bytes: [u8]) needs { engine.callback.Sys } fails { Error } {
     let t = handle(t)?
     let cols = std.hot.with_box<Term, u64>(t) { term => term.cells.len() }
     if bytes.len() > cols {
@@ -78,9 +74,9 @@ priv fn feed(t: u64, bytes: [u8]) needs { Shim } fails { Error } {
 }
 
 /// The box is free again while the callback runs, so it may call back in.
-priv fn wake(t: u64) needs { Shim } {
-    let wake = std.hot.with_box<Term, Option<Wake>>(t) { term => term.wake.clone() }
-    if wake is .Some(w) { Shim.fire(w.f, w.data) }
+priv fn wake(t: u64) needs { engine.callback.Sys } {
+    let wake = std.hot.with_box<Term, Option<engine.callback.Callback>>(t) { term => term.wake }
+    if wake is .Some(w) { w.fire() }
 }
 
 @export("ex_term_set_title")
@@ -116,7 +112,7 @@ priv fn row(t: u64, y: u16, out: Option<std.ffi.MutPtr<Row>>) needs { Shim, std.
 pub fn ex_term_set_wake(t: u64, f: Option<std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>>, data: Option<std.ffi.Ptr<u8>>) -> u32 {
     if t == 0 { return ERR_NULL }
     std.hot.with_box_mut<Term, ()>(t) { mut term =>
-        term.wake = match f { .Some(f) => .Some(Wake { f, data }), .None => .None }
+        term.wake = match f { .Some(f) => .Some(engine.callback.Callback { f, data: engine.callback.handle(data) }), .None => .None }
     }
     OK
 }

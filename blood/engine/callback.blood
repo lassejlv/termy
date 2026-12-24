@@ -1,0 +1,23 @@
+/// A callback kept in a field: a C function pointer and the word it is called with. Blood cannot
+/// store a closure, so where Rust boxes `Fn()` (a session's wake, a config watch) the state goes
+/// behind `data` and the code into a `@c_fn`, which may also provide the services it needs.
+namespace engine.callback
+
+/// `void (*)(void *data)` and the data: a pointer C gave us (`Ptr.raw`), or a `std.hot` handle of
+/// our own, which the `@c_fn` reads back with [`handle`].
+@derive(Copy)
+pub struct Callback { f: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>, data: u64 }
+
+pub shareable extern service Sys {
+    fn call(f: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>, data: u64) = "termy_engine_fire";
+}
+
+pub fn Callback.fire(c: Callback) needs { Sys } { Sys.call(c.f, c.data) }
+
+/// The `data` a callback was called with.
+pub fn handle(data: Option<std.ffi.Ptr<u8>>) -> u64 {
+    match data {
+        .Some(p) => p.raw(),
+        .None => 0,
+    }
+}

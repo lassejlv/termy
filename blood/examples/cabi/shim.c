@@ -1,5 +1,5 @@
-/* What Blood cannot say: thread-local state, calling a stored C function pointer, and turning a
- * (pointer, length) or NUL-terminated argument into a slice. Symbols here stay hidden in the
+/* What Blood cannot say: thread-local state, and turning a (pointer, length) or NUL-terminated
+ * argument into a slice. Symbols here stay hidden in the
  * shared library; only @export functions leave it. */
 #include <stddef.h>
 #include <stdint.h>
@@ -19,8 +19,6 @@ uint32_t shim_with_cstr(uint32_t (*body)(void *ctx, const uint8_t *p, size_t len
                         const uint8_t *s) {
   return body(ctx, s, strlen((const char *)s));
 }
-
-void shim_fire(void (*f)(void *), void *data) { f(data); }
 
 const void *shim_ptr(const uint64_t *p, size_t len) { return len ? p : NULL; }
 

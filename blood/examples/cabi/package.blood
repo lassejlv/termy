@@ -1,6 +1,7 @@
 /// Worked example for blood/ffi: a C library over an opaque handle. PORTING.md, "C ABI".
 Package {
     name: "cabi"
+    deps: [Dep { name: "engine", allow_ffi: true }]
     ffi: Ffi {
         symbols: ["ex_*", "shim_*"]
         common: Link { c_sources: ["shim.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"] }

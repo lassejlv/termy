@@ -1,0 +1,72 @@
+namespace engine.thread
+
+struct Work { jobs: std.sync.Shared<std.sync.Channel<u64>>, sum: std.sync.Shared<std.sync.Mutex<u64>>, done: engine.callback.Callback }
+
+extern service Symbols {
+    @c_symbol("termy_engine_test_worker") fn worker() -> std.ffi.CFn<fn(u64) -> ()>;
+    @c_symbol("termy_engine_test_done") fn done() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+}
+
+priv fn release_jobs(move jobs: std.sync.Shared<std.sync.Channel<u64>>) {
+    std.sync.Shared.release_with<std.sync.Channel<u64>>(move jobs) { move c => std.sync.Channel.release(move c) }
+}
+
+priv fn Work.release(move w: Work) {
+    let Work { jobs, sum, .. } = move w
+    release_jobs(move jobs)
+    std.sync.Shared.release_mutex(move sum)
+}
+
+@c_fn("termy_engine_test_worker")
+pub fn worker(state: u64) {
+    let work = std.hot.box_into_inner<Work>(state)
+    let done = work.done
+    drain(work.jobs, work.sum)
+    work.release()
+    provide { engine.callback.Sys } { done.fire() }
+}
+
+priv fn drain(jobs: std.sync.Shared<std.sync.Channel<u64>>, sum: std.sync.Shared<std.sync.Mutex<u64>>) {
+    while jobs.with({ c => (try c.recv()).ok() }) is .Some(n) { std.sync.Shared.with_mutex(sum) { mut s => s += n } }
+}
+
+@c_fn("termy_engine_test_done")
+pub fn done(data: Option<std.ffi.Ptr<u8>>) {
+    std.hot.with_box<std.sync.Shared<std.sync.WaitFlag>, ()>(engine.callback.handle(data)) { flag => notify(flag) }
+}
+
+priv fn notify(flag: std.sync.Shared<std.sync.WaitFlag>) { flag.with { f => f.notify_all() } }
+
+/// `try_box_new_shared` takes a linear value, and gives it back when it has no room.
+priv fn boxed(move flag: std.sync.Shared<std.sync.WaitFlag>) -> u64 {
+    match move std.hot.try_box_new_shared(move flag) {
+        .Ok(handle) => handle,
+        .Err(flag) => { std.sync.Shared.release(move flag); 0 }
+    }
+}
+
+test "a thread owns its state, drains a channel and fires a stored callback" {
+    if false { worker(0); done(.None) }
+    provide { Sys, Symbols } {
+        let jobs = std.sync.Shared.new(std.sync.Channel.new<u64>(4))
+        defer release_jobs(move jobs)
+        let sum = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move sum)
+        let flag = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer std.sync.Shared.release(move flag)
+        let handle = boxed(flag.share())
+        let work = Work { jobs: jobs.share(), sum: sum.share(), done: engine.callback.Callback { f: Symbols.done(), data: handle } }
+        let started = match move spawn(Symbols.worker(), move work) {
+            .Ok(thread) => {
+                for i in 1..101u64 { jobs.with { c => { let _ = c.send(i) } } }
+                jobs.with { c => std.sync.Channel.close(c) }
+                thread.join()
+                true
+            }
+            .Err(work) => { work.release(); false }
+        }
+        assert started && flag.with({ f => f.is_set() })
+        assert std.sync.Shared.with_mutex(sum, { mut s => s }) == 5050
+        std.sync.Shared.release(move std.hot.box_into_inner<std.sync.Shared<std.sync.WaitFlag>>(handle))
+    }
+}
