@@ -1,0 +1,273 @@
+/// The platform features: app actions, the theme picker, dropped files, the overlay
+/// scrollbar, the link preview, the update notice, the debug overlay and queued input.
+namespace app.tests
+
+priv fn Runtime.act(mut rt: Runtime, action: engine.config.Action) needs { app.tx.Sys } {
+    rt.update { mut s, mut tx => s.run(action, mut tx) }
+    rt.frame(FRAME)
+}
+
+const NOTICE: str = "update-layer/update"
+
+/// The message, detail and buttons of the dialog up.
+priv fn Runtime.dialog(rt: Runtime) -> (str, str, Vec<str>) {
+    let .Some(asked) = rt.state.term.extras.asking else { assert false; return ("", "", []) }
+    (asked.message.clone(), asked.detail.clone(), asked.buttons.clone())
+}
+
+priv fn Runtime.themed(rt: Runtime, name: str) -> bool {
+    let .Some(theme) = engine.config.Theme.named(name) else { return false }
+    rt.state.term.config.theme == theme
+}
+
+test "quit and restart ask the runtime" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        rt.act(.Quit)
+        assert rt.take_asked() == .Some(.Quit)
+        let rt = runtime("")
+        rt.act(.RestartApp)
+        assert rt.take_asked() == .Some(.Relaunch)
+        let rt = runtime("")
+        rt.act(.MinimizeWindow)
+        // Minimizing isn't quitting.
+        assert rt.take_asked() is .None
+    }
+}
+
+test "release notes open in the browser" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        rt.act(.ViewReleaseNotes)
+        rt.act(.BrowseReleaseNotes)
+        assert rt.take_urls() == [
+            "https://github.com/lassejlv/termy/releases/tag/v${app.platform.VERSION}",
+            "https://github.com/lassejlv/termy/releases"
+        ]
+    }
+}
+
+test "the theme picker previews and puts the theme back" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        let before = rt.state.term.config.theme.clone()
+        rt.act(.SwitchTheme)
+        assert rt.find("themes-layer/themes") is .Some(_)
+        assert rt.find("themes-layer/themes/themes-list/theme-termy") is .Some(_)
+        for c in ["d", "r", "a", "c", "u", "l"] { rt.press(text(c), NONE) }
+        assert rt.find("themes-layer/themes/themes-list/theme-dracula") is .Some(_)
+        assert rt.themed("dracula")
+        rt.press(.Down, NONE)
+        rt.press(.Up, NONE)
+        assert rt.themed("dracula")
+        assert rt.sent().is_empty()
+        rt.press(.Escape, NONE)
+        assert rt.find("themes-layer/themes") is .None
+        assert rt.state.term.config.theme == before
+    }
+}
+
+test "dropped paths are quoted into the pane as a paste" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        let (x, y) = rt.cell(3, 3)
+        rt.update { mut s, mut tx => s.dropped(["/tmp/a b", "/tmp/c"], x, y, mut tx) }
+        rt.frame(FRAME)
+        assert rt.typed() == "'/tmp/a b' /tmp/c "
+        rt.feed("\x1b[?2004h")
+        rt.update { mut s, mut tx => s.dropped(["/x"], x, y, mut tx) }
+        rt.frame(FRAME)
+        assert rt.typed() == "\x1b[200~/x \x1b[201~"
+    }
+}
+
+test "the overlay scrollbar shows while scrolling then fades" {
+    provide { app.tx.Sys } {
+        let rt = runtime(lines(200))
+        // There is history to scroll; the thumb is hidden at rest.
+        assert rt.strip() is .Some(_)
+        assert rt.scrollbar() is .None
+        let (x, y) = rt.cell(10, 10)
+        rt.wheel(0.0, rt.state.term.metrics.cell_h * 5.0, false, x, y)
+        rt.frame(2.0 * FRAME)
+        assert rt.scrollbar() is .Some(_)
+        rt.frame(3.0)
+        rt.frame(3.0 + FRAME)
+        assert rt.scrollbar() is .None
+        let .Some(strip) = rt.strip() else { assert false; return }
+        rt.pointer_move(strip.x + strip.w / 2.0, strip.y + strip.h / 2.0)
+        rt.frame(3.0 + 2.0 * FRAME)
+        assert rt.scrollbar() is .Some(_)
+    }
+}
+
+test "always shows the scrollbar and a click on the track jumps" {
+    provide { app.tx.Sys } {
+        let rt = runtime_with(lines(200), { mut s => s.config.window.scrollbar_visibility = .Always })
+        assert rt.scrollbar() is .Some(_)
+        let .Some(strip) = rt.strip() else { assert false; return }
+        let (x, y) = (strip.x + strip.w / 2.0, rt.state.term.area_top + 8.0)
+        rt.pointer_down(x, y)
+        rt.frame(FRAME)
+        rt.pointer_up(x, y)
+        rt.frame(FRAME)
+        // Near the top.
+        assert rt.offset() > rt.history() * 9 / 10
+    }
+}
+
+test "the link preview shows the target while the modifier is held" {
+    provide { app.tx.Sys } {
+        let rt = runtime("\x1b]8;;https://example.com/a/long/path\x1b\\link\x1b]8;;\x1b\\\r\n")
+        rt.hover(1, 0)
+        assert rt.find("link-preview-1/link-preview") is .None
+        rt.update { mut s, mut tx =>
+            let at = s.here()
+            s.tabs[s.active].panes[at].links.held = true
+        }
+        rt.frame(FRAME)
+        let .Some(tip) = rt.find("link-preview-1/link-preview") else { assert false; return }
+        assert tip.y > rt.cell(1, 0).1
+        let .Some((shown, _)) = rt.state.term.pane().link_preview() else { assert false; return }
+        assert shown == "https://example.com/a/long/path"
+    }
+}
+
+test "the update notice offers notes and download and goes when closed" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        let .Some(version) = app.updates.Version.parse("9.0.0") else { assert false; return }
+        rt.update { mut s, mut tx =>
+            s.extras.update = .Some(app.updates.Notice {
+                found: .Newer(app.updates.Release {
+                    tag: "v9.0.0", version: version.clone(), page: "https://github.com/lassejlv/termy/releases/tag/v9.0.0"
+                    download: .Some("https://example.com/termy.dmg"), manifest: .None, files: []
+                })
+                since: tx.clock
+            })
+        }
+        rt.frame(FRAME)
+        rt.tap(rt.find("$NOTICE/buttons/update-notes"))
+        rt.tap(rt.find("$NOTICE/buttons/update-download"))
+        assert rt.take_urls() == ["https://github.com/lassejlv/termy/releases/tag/v9.0.0", "https://example.com/termy.dmg"]
+        assert rt.find(NOTICE) is .Some(_)
+    }
+}
+
+test "a ready update offers a restart and stays" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        rt.update { mut s, mut tx => s.scene_update_ready() }
+        rt.frame(FRAME)
+        assert rt.find("$NOTICE/buttons/update-restart") is .Some(_)
+        assert rt.find("$NOTICE/buttons/update-download") is .None
+        rt.frame(60.0)
+        rt.frame(60.0 + FRAME)
+        assert rt.find(NOTICE) is .Some(_)
+        rt.tap(rt.find("$NOTICE/top/update-close"))
+        rt.frame(60.0 + 2.0 * FRAME)
+        assert rt.find(NOTICE) is .None
+    }
+}
+
+test "up to date lapses" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        rt.update { mut s, mut tx => s.extras.update = .Some(app.updates.Notice { found: .Latest, since: tx.clock }) }
+        rt.frame(FRAME)
+        assert rt.find(NOTICE) is .Some(_)
+        rt.frame(20.0)
+        rt.frame(20.0 + FRAME)
+        assert rt.find(NOTICE) is .None
+    }
+}
+
+test "the debug overlay shows figures once a second and costs nothing off" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        assert rt.find("debug-layer/debug-overlay") is .None
+        rt.update { mut s, mut tx => s.config.general.show_debug_overlay = true }
+        rt.frame(FRAME)
+        rt.frame(2.0)
+        rt.frame(2.0 + FRAME)
+        assert rt.find("debug-layer/debug-overlay") is .Some(_)
+        let .Some(meter) = rt.state.term.extras.meter else { assert false; return }
+        assert meter.sample.memory is .Some(m) && m > 0
+        rt.update { mut s, mut tx => s.config.general.show_debug_overlay = false }
+        rt.frame(3.0)
+        assert rt.find("debug-layer/debug-overlay") is .None
+        assert rt.state.term.extras.meter is .None
+    }
+}
+
+test "input waits for the shell then is typed with enter" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        rt.update { mut s, mut tx => s.extras.type_later(s.tab().focus, "git status") }
+        rt.frame(FRAME)
+        assert rt.sent().is_empty()
+        rt.feed("\x1b]133;A\x07$$ ")
+        assert rt.typed() == "git status\r"
+        rt.update { mut s, mut tx => s.extras.type_later(s.tab().focus, "ls") }
+        rt.frame(1.0)
+        rt.feed("\x1b[2J")
+        rt.frame(3.5)
+        // Typed anyway once the prompt is late.
+        assert rt.typed() == "ls\r"
+    }
+}
+
+test "quit asks in a native dialog under warn on quit" {
+    provide { app.tx.Sys } {
+        let rt = runtime_with("", { mut s => s.config.general.warn_on_quit = true })
+        rt.act(.Quit)
+        let (message, _, buttons) = rt.dialog()
+        assert message == "Quit Termy?" && buttons == ["Cancel", "Quit"]
+        assert rt.take_asked() is .None
+        rt.answer(.Some(1))
+        assert rt.take_asked() == .Some(.Quit)
+    }
+}
+
+test "a link runs its command only after the person agrees" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        rt.update { mut s, mut tx => s.open_link("termy://new?cmd=echo%20hi", mut tx) }
+        rt.frame(FRAME)
+        let (message, detail, _) = rt.dialog()
+        assert message == "Run a command from a link?" && detail.contains("echo hi")
+        assert rt.state.term.tabs.len() == 1
+        rt.answer(.Some(0))
+        assert rt.state.term.tabs.len() == 2
+        rt.frame(2.0 * FRAME)
+        assert rt.sent().is_empty()
+        rt.update { mut s, mut tx => s.open_link("termy://new?cmd=echo%20hi", mut tx) }
+        rt.frame(FRAME)
+        rt.answer(.Some(1))
+        rt.frame(3.0)
+        rt.frame(3.0 + FRAME)
+        assert rt.state.term.tabs.len() == 3
+        assert rt.typed() == "echo hi\r"
+    }
+}
+
+test "a config that stops parsing raises a native alert" {
+    provide { app.tx.Sys } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("termy-broken.toml")?
+        std.sys.write_text(path, "[font\nsize = 12\n")?
+        let rt = runtime("")
+        let before = rt.state.term.config.font.size
+        rt.update { mut s, mut tx => s.reload_from(path, tx) }
+        rt.frame(FRAME)
+        let (message, detail, buttons) = rt.dialog()
+        assert message == "The config file has an error"
+        assert detail.starts_with("termy-broken.toml: ")
+        assert buttons == ["Open config", "OK"]
+        assert rt.state.term.notice is .None
+        assert rt.state.term.config.font.size == before
+        rt.answer(.Some(1))
+        assert rt.state.term.extras.asking is .None
+    }
+}

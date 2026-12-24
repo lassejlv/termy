@@ -1,0 +1,352 @@
+/// Keys, pastes, the input method, focus and the wheel, as other terminals send them, on
+/// layouts and devices beyond a US keyboard and a notched mouse.
+namespace app.tests
+
+const OPTION: app.keys.Mods = app.keys.Mods { alt: true }
+const SUPER: app.keys.Mods = app.keys.Mods { logo: true }
+
+/// A key press as a native window delivers it: the key at `us` on a US keyboard, the logical key
+/// and the character the key types with no modifiers on the active layout.
+priv fn Runtime.physical(mut rt: Runtime, us: u32, key: app.keys.Key, mods: app.keys.Mods, base: u32, pressed: bool) needs { app.tx.Sys } {
+    rt.key(app.keys.KeyEvent { key: key.clone(), mods, input: app.keys.Input { physical: .Some(.Char(us)), base: .Some(base) } }, pressed)
+}
+
+/// Text the input method composes, then what it commits.
+priv fn Runtime.composing(mut rt: Runtime, text: str) needs { app.tx.Sys } {
+    let msg: app.app.Msg = .Input { event: ui.InputEvent { x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 0u64, kind: .Composing { text: text.clone(), caret: 0 } } }
+    app.app.on(mut rt.state.term, move msg, mut rt.state.tx)
+    rt.frame(FRAME)
+}
+
+priv fn Runtime.commits(mut rt: Runtime, text: str) needs { app.tx.Sys } {
+    let clear: app.app.Msg = .Input { event: ui.InputEvent { x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 0u64, kind: .Composing { text: "", caret: 0 } } }
+    app.app.on(mut rt.state.term, move clear, mut rt.state.tx)
+    let msg: app.app.Msg = .Input { event: ui.InputEvent { x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 0u64, kind: .Text { text: text.clone() } } }
+    app.app.on(mut rt.state.term, move msg, mut rt.state.tx)
+    rt.frame(FRAME)
+}
+
+/// The window gains or loses the keyboard.
+pub fn Runtime.window_focus(mut rt: Runtime, focused: bool) needs { app.tx.Sys } {
+    let (w, h) = rt.state.term.size
+    rt.update { mut s, mut tx => app.app.on(mut s, .Window { info: ui.WindowInfo { w, h, scale: 2.0, focused } }, mut tx) }
+    rt.frame(FRAME)
+}
+
+/// How far the view is scrolled back.
+pub fn Runtime.offset(mut rt: Runtime) -> u64 needs { app.tx.Sys } { rt.with_terminal({ mut t => t.display_offset() }) ?? 0 }
+pub fn Runtime.history(mut rt: Runtime) -> u64 needs { app.tx.Sys } { rt.with_terminal({ mut t => t.history_len() }) ?? 0 }
+
+test "control chords on a non latin layout send the us key" {
+    provide { app.tx.Sys } {
+        let rt = runtime("$$ ")
+        rt.physical('c', .Command('c'), CTRL, 0x441, true)
+        rt.physical('d', .Command('d'), CTRL, 0x432, true)
+        assert rt.typed() == "\u{3}\u{4}"
+    }
+}
+
+test "a wheel notch is one report to an application reading the mouse" {
+    provide { app.tx.Sys } {
+        let rt = runtime("\x1b[?1000h\x1b[?1006h")
+        let (x, y) = rt.cell(2, 1)
+        rt.wheel(0.0, 1.0, true, x, y)
+        rt.wheel(0.0, -2.0, true, x, y)
+        assert rt.typed() == "\x1b[<64;3;2M\x1b[<65;3;2M\x1b[<65;3;2M"
+    }
+}
+
+test "shift and a trackpad scroll history under mouse reporting" {
+    provide { app.tx.Sys } {
+        let rt = runtime("${lines(100)}\x1b[?1000h")
+        let (x, y) = rt.cell(10, 10)
+        rt.mods = SHIFT
+        rt.wheel(0.0, rt.state.term.metrics.cell_h * 4.0, false, x, y)
+        assert rt.sent().is_empty()
+        assert rt.offset() == 4
+    }
+}
+
+test "the input method stays on while the cursor is hidden or scrolled away" {
+    provide { app.tx.Sys } {
+        let rt = runtime("${lines(100)}$$ \x1b[?25l")
+        assert rt.state.term.pane().screen.caret is .None
+        rt.composing("ka")
+        assert rt.in_pane("preedit") is .Some(_)
+        rt.commits("か")
+        assert rt.typed() == "か"
+        rt.feed("\x1b[?25h")
+        let (x, y) = rt.cell(10, 10)
+        rt.wheel(0.0, rt.state.term.metrics.cell_h * 30.0, false, x, y)
+        assert rt.state.term.pane().screen.caret is .None
+        rt.composing("ka")
+        assert rt.in_pane("preedit") is .Some(_)
+    }
+}
+
+test "copy and paste chords work on a non latin layout" {
+    provide { app.tx.Sys } {
+        let rt = runtime("привет мир")
+        rt.drag((0, 0), (5, 0))
+        rt.physical('c', .Command('c'), SHORTCUT, 0x441, true)
+        assert rt.clipboard == .Some("привет")
+        rt.physical('v', .Command('v'), SHORTCUT, 0x43c, true)
+        rt.frame(FRAME)
+        assert rt.typed() == "привет"
+    }
+}
+
+test "releases of keys the window kept are not reported" {
+    provide { app.tx.Sys } {
+        let rt = runtime("\x1b[>3u")
+        rt.physical('c', .Command('c'), SHORTCUT, 'c', true)
+        rt.physical('c', .Command('c'), SHORTCUT, 'c', false)
+        assert rt.sent().is_empty()
+        rt.physical('a', text("a"), NONE, 'a', true)
+        rt.physical('a', text("a"), NONE, 'a', false)
+        assert rt.typed() == "a\x1b[97;1:3u"
+        rt.physical('f', .Command('f'), SHORTCUT, 'f', true)
+        rt.physical('a', text("a"), NONE, 'a', true)
+        rt.physical('f', .Command('f'), SHORTCUT, 'f', false)
+        rt.physical('a', text("a"), NONE, 'a', false)
+        assert rt.sent().is_empty()
+        let .Some(search) = rt.state.term.pane().search else { assert false; return }
+        assert search.text == "a"
+    }
+}
+
+test "focus and mouse reports leave a scrolled back view where it is" {
+    provide { app.tx.Sys } {
+        let rt = runtime("${lines(100)}\x1b[?1004h\x1b[?1000h\x1b[?1006h")
+        let (x, y) = rt.cell(2, 1)
+        rt.mods = SHIFT
+        rt.wheel(0.0, rt.state.term.metrics.cell_h * 5.0, false, x, y)
+        rt.mods = NONE
+        assert rt.offset() == 5
+        rt.window_focus(false)
+        rt.window_focus(true)
+        rt.pointer_down(x, y)
+        rt.frame(FRAME)
+        rt.pointer_up(x, y)
+        rt.frame(FRAME)
+        assert rt.typed() == "\x1b[O\x1b[I\x1b[<0;3;2M\x1b[<0;3;2m"
+        assert rt.offset() == 5
+        rt.press(text("x"), NONE)
+        assert rt.offset() == 0
+    }
+}
+
+test "typed keys reach the shell" {
+    provide { app.tx.Sys } {
+        let rt = runtime("$$ ")
+        rt.press(text("l"), NONE)
+        rt.press(text("S"), SHIFT)
+        rt.press(.Enter, NONE)
+        rt.press(.Tab, NONE)
+        rt.press(.Backspace, NONE)
+        assert rt.typed() == "lS\r\t\x7f"
+    }
+}
+
+test "control and alt chords encode as xterm does" {
+    provide { app.tx.Sys } {
+        let rt = runtime("$$ ")
+        rt.press(.Command('c'), CTRL)
+        rt.press(text("b"), OPTION)
+        rt.press(.Up, CTRL)
+        assert rt.typed() == "\u{3}\x1bb\x1b[1;5A"
+    }
+}
+
+test "cursor keys follow application cursor mode" {
+    provide { app.tx.Sys } {
+        let rt = runtime("$$ ")
+        rt.press(.Up, NONE)
+        rt.feed("\x1b[?1h")
+        rt.press(.Up, NONE)
+        assert rt.typed() == "\x1b[A\x1bOA"
+    }
+}
+
+test "the kitty keyboard protocol reports releases" {
+    provide { app.tx.Sys } {
+        let rt = runtime("\x1b[>3u")
+        rt.press(text("a"), NONE)
+        rt.key(app.keys.KeyEvent { key: text("a") }, false)
+        assert rt.typed() == "a\x1b[97;1:3u"
+    }
+}
+
+test "a paste is bracketed when the app asks" {
+    provide { app.tx.Sys } {
+        let rt = runtime("\x1b[?2004h")
+        rt.update { mut s, mut tx => app.app.on(mut s, .Paste { text: "echo one\necho two" }, mut tx) }
+        rt.frame(FRAME)
+        assert rt.typed() == "\x1b[200~echo one\recho two\x1b[201~"
+    }
+}
+
+test "the paste shortcut and middle click paste" {
+    provide { app.tx.Sys } {
+        let rt = runtime("$$ ")
+        rt.clipboard = .Some("make\n")
+        rt.press(.Command('v'), SHORTCUT)
+        rt.frame(FRAME)
+        assert rt.typed() == "make\r"
+        rt.primary = .Some("from primary")
+        let (x, y) = rt.cell(5, 5)
+        rt.button(2, x, y)
+        rt.frame(FRAME)
+        assert rt.typed() == if std.os.macos() { "" } else { "from primary" }
+    }
+}
+
+test "input method commits are typed" {
+    provide { app.tx.Sys } {
+        let rt = runtime("$$ ")
+        rt.composing("ka")
+        assert rt.state.term.preedit == .Some("ka")
+        assert rt.in_pane("preedit") is .Some(_)
+        rt.commits("か")
+        assert rt.typed() == "か"
+        assert rt.state.term.preedit is .None
+    }
+}
+
+test "focus changes are reported when asked" {
+    provide { app.tx.Sys } {
+        let rt = runtime("\x1b[?1004h")
+        rt.window_focus(false)
+        rt.window_focus(true)
+        assert rt.typed() == "\x1b[O\x1b[I"
+    }
+}
+
+test "the wheel scrolls history on the primary screen" {
+    provide { app.tx.Sys } {
+        let rt = runtime(lines(100))
+        let (x, y) = rt.cell(10, 10)
+        rt.wheel(0.0, rt.state.term.metrics.cell_h * 5.0, false, x, y)
+        assert rt.offset() == 5
+        rt.press(text("x"), NONE)
+        assert rt.offset() == 0
+    }
+}
+
+test "the wheel sends arrows on the alternate screen" {
+    provide { app.tx.Sys } {
+        let rt = runtime("\x1b[?1049h")
+        let (x, y) = rt.cell(10, 10)
+        rt.wheel(0.0, rt.state.term.metrics.cell_h * 2.0, false, x, y)
+        assert rt.typed() == "\x1b[A\x1b[A"
+    }
+}
+
+test "shift page up pages through history" {
+    provide { app.tx.Sys } {
+        let rt = runtime(lines(100))
+        rt.press(.PageUp, SHIFT)
+        assert rt.offset() == 23
+        assert rt.sent().is_empty()
+    }
+}
+
+test "lone modifiers reach kittys report all keys" {
+    provide { app.tx.Sys } {
+        let rt = runtime("$$ ")
+        let shift: app.keys.Key = .Modifier { modifier: .ShiftLeft, pressed: true }
+        rt.press(shift, SHIFT)
+        assert rt.sent().is_empty()
+        rt.feed("\x1b[>8u")
+        rt.press(shift, SHIFT)
+        assert rt.typed() == "\x1b[57441;2u"
+    }
+}
+
+test "clear screen keeps the prompt line at the top" {
+    provide { app.tx.Sys } {
+        let rt = runtime("${lines(100)}$$ make")
+        rt.press(.Command('k'), SHORTCUT)
+        assert rt.history() == 0
+        let top = rt.with_terminal({ mut t => t.text() }) ?? ""
+        assert top.starts_with("$$ make")
+        assert rt.sent().is_empty()
+    }
+}
+
+test "keys a program defined with decudk send its strings when allowed" {
+    provide { app.tx.Sys } {
+        let define = "\x1bP0;1|17/6C730D\x1b\\"
+        let rt = runtime(define)
+        let _ = rt.sent()
+        rt.press(.Function(6), SHIFT)
+        assert rt.typed() == "\x1b[17;2~"
+        rt.state.term.config.security.allow_udk = true
+        let policy = rt.state.term.config.security
+        let _ = rt.with_terminal { mut t => t.set_security_policy(policy) }
+        rt.feed(define)
+        rt.press(.Function(6), SHIFT)
+        assert rt.typed() == "ls\r"
+    }
+}
+
+priv fn mac(output: str) -> Runtime needs { app.tx.Sys } {
+    let rt = runtime(output)
+    rt.mac = true
+    rt
+}
+
+test "macos text editing chords send what a shell binds" {
+    provide { app.tx.Sys } {
+        let rt = mac("$$ ")
+        rt.press(.Left, OPTION)
+        rt.press(.Right, OPTION)
+        assert rt.typed() == "\x1bb\x1bf"
+        rt.press(.Backspace, SUPER)
+        assert rt.typed() == "\x15"
+        rt.press(.Left, SUPER)
+        rt.press(.Right, SUPER)
+        assert rt.typed() == "\u{1}\u{5}"
+        rt.press(.Backspace, OPTION)
+        assert rt.typed() == "\x1b\x7f"
+    }
+}
+
+test "macos text editing leaves other chords alone" {
+    provide { app.tx.Sys } {
+        let rt = mac("$$ ")
+        rt.press(.Left, app.keys.Mods { shift: true, alt: true })
+        rt.press(.Left, NONE)
+        rt.press(.Backspace, NONE)
+        rt.press(.Right, app.keys.Mods { alt: true, logo: true })
+        assert rt.typed() == "\x1b[1;4D\x1b[D\x7f\x1b[1;11C"
+    }
+}
+
+test "option still types the layouts characters on macos" {
+    provide { app.tx.Sys } {
+        let rt = mac("$$ ")
+        rt.physical('a', text("å"), OPTION, 'a', true)
+        assert rt.typed() == "å"
+        rt.physical('b', text("b"), OPTION, 'b', true)
+        assert rt.typed() == "\x1bb"
+    }
+}
+
+test "macos text editing chords reach kitty applications as the same chords" {
+    provide { app.tx.Sys } {
+        let rt = mac("\x1b[>1u")
+        rt.press(.Left, OPTION)
+        rt.press(.Backspace, SUPER)
+        assert rt.typed() == "\x1b[98;3u\x1b[117;5u"
+    }
+}
+
+test "other platforms keep xterm alt and super keys" {
+    provide { app.tx.Sys } {
+        let rt = runtime("$$ ")
+        rt.press(.Left, OPTION)
+        rt.press(.Backspace, SUPER)
+        assert rt.typed() == "\x1b[1;3D\x7f"
+    }
+}

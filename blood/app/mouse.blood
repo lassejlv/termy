@@ -107,7 +107,12 @@ pub fn on_input(mut s: app.app.Term, id: u32, e: ui.InputEvent, mut tx: app.tx.T
     match e.kind {
         .Move => { let _ = s.on_pane(id, { mut s => on_move(mut s, e.x, e.y, held, mut tx) }) }
         .Leave => { let _ = s.on_pane(id, { mut s => on_leave(mut s) }) }
-        .Wheel { dx, dy, precise } => { let _ = s.on_pane(id, { mut s => on_wheel(mut s, Wheel { x: e.x, y: e.y, dx, dy, precise, mods: held }) }) }
+        .Wheel { dx, dy, precise } => {
+            // Shift turns a notched wheel sideways too, off macOS, as Rune's events do.
+            let turned = held.shift && !held.ctrl && !precise && dx == 0.0 && !std.os.macos()
+            let dx = if turned { dy } else { dx }
+            let _ = s.on_pane(id, { mut s => on_wheel(mut s, Wheel { x: e.x, y: e.y, dx, dy, precise, mods: held }) })
+        }
         _ => {}
     }
 }
@@ -265,10 +270,7 @@ pub fn on_wheel(mut s: app.app.Term, ev: Wheel) needs { app.tx.Sys } {
     // The host's sign follows the viewport; ours the content: up, into history, is positive.
     let ticks = -ev.dy / NOTCH
     let lines = if ev.precise { -ev.dy / m.cell_h } else if reporting { ticks } else { ticks * s.config.mouse.scroll_multiplier }
-    // Shift turns a notched wheel sideways, off macOS.
-    let turned = ev.mods.shift && !ev.mods.ctrl && !ev.precise && ev.dx == 0.0 && !std.os.macos()
-    let dx = if turned { ev.dy } else { ev.dx }
-    let across = if ev.precise { -dx } else { -dx / NOTCH * NOTCH_SIDEWAYS }
+    let across = if ev.precise { -ev.dx } else { -ev.dx / NOTCH * NOTCH_SIDEWAYS }
     let columns: f32 = if reporting { across / m.cell_w } else { 0.0 }
     let at = s.here()
     let down = s.tabs[s.active].panes[at].pointer.wheel + lines

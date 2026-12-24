@@ -308,7 +308,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU. 
 | `extra_args` | own | `std.os.args()` |
 | `is_headless` | own | a field of the state, set by `--headless-render` and the tests |
 | `prewarm_gpu` | own | drop it: the device opens with the window |
-| `single_instance` | own | a Unix socket named after the instance; `std.sys.Unix`, watched by a thread |
+| `single_instance`, `Tx::relaunch` | ok | `app.platform.instance`: the same socket, lock and messages as Rune, watched by a thread; a later launch arrives as `Msg.Launched`. Not its D-Bus service (`org.freedesktop.Application`) |
 | `set_app_id` | host | WM_CLASS is the executable's name (`termy`) and the Wayland app_id is the title in lower case; needs a setting |
 | `display` | host | `sh.window_display()` is the window's display, `ui.displays()` all of them |
 | `url_schemes` | sys | Linux: the desktop entry starts `termy URL`, which the single instance forwards. macOS: `application:openURLs:` in the host |
@@ -712,7 +712,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU. 
 | `wake_after` | ok | `Tx.wake_after`, on a timer of the window |
 | `window_key` | ok | the `WinId` |
 | `update` | ok | put the work in state the threads share (`std.sync.Mutex`), then `app.handle.Handle.wake` |
-| `LaunchArgs`, `single_instance`, `on_open_args` | own | a Unix socket named after the instance; `std.sys.Unix`, watched by a thread |
+| `LaunchArgs`, `single_instance`, `on_open_args` | ok | `app.platform.instance` and `Msg.Launched` |
 | `on_close` | own | what the last window does on exit, after the loop in `app.app.run` |
 | `on_frame_encoded` | own | time around `r.next`; the host's part with `UI_FRAME_TRACE=1` |
 | `window_placement`, `on_placement` | host | `sh.placement()` to read and `ui.next_window` to open there; on Linux X11 only, as Wayland forbids it |

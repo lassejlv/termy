@@ -1,0 +1,218 @@
+/// The pointer: selection and copy (what is selected stays on its text, and the copied text
+/// matches what is drawn selected), mouse reports and links.
+namespace app.tests
+
+pub fn Runtime.selected(mut rt: Runtime) -> str needs { app.tx.Sys } { rt.state.term.selected_text() }
+
+priv fn wheel(mut rt: Runtime, lines: f32) needs { app.tx.Sys } {
+    let (x, y) = rt.cell(10, 10)
+    rt.wheel(0.0, rt.state.term.metrics.cell_h * lines, false, x, y)
+}
+
+priv fn repeated(text: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(text) }
+    out
+}
+
+test "a selection keeps its text while a full scrollback drops lines" {
+    provide { app.tx.Sys } {
+        let output = lines(60)
+        let rt = runtime_with("", { mut t => t.config.scrollback.lines = 20; t.show(std.bytes.of_str(output)) })
+        wheel(mut rt, 10.0)
+        rt.click((2, 0), 3)
+        assert rt.selected() == "line 27"
+        wheel(mut rt, -10.0)
+        rt.feed("more 1\r\nmore 2\r\nmore 3\r\n")
+        assert rt.selected() == "line 27"
+        rt.click((2, 20), 3)
+        assert rt.selected() == "more 1"
+        rt.feed("more 4\r\nmore 5\r\n")
+        assert rt.selected() == "more 1"
+        rt.feed(repeated("evict\r\n", 40))
+        assert rt.state.term.selection() is .None
+    }
+}
+
+test "a selection starting on half a wide character copies all of it" {
+    provide { app.tx.Sys } {
+        let rt = runtime("ab漢字cd")
+        rt.drag((3, 0), (6, 0))
+        assert rt.selected() == "漢字c"
+    }
+}
+
+test "copying a wrapped line keeps the spaces at the wrap" {
+    provide { app.tx.Sys } {
+        let line = "${repeated("x", 79)} world"
+        let rt = runtime(line)
+        rt.click((3, 0), 3)
+        assert rt.selected() == line
+        let rt = runtime("${repeated("x", 79)}漢字  \r\nnext")
+        rt.click((3, 0), 3)
+        // The blank a wide character left at the wrap is not text; a line's own end drops its blanks.
+        assert rt.selected() == "${repeated("x", 79)}漢字"
+    }
+}
+
+test "alt drag selects a block" {
+    provide { app.tx.Sys } {
+        let rt = runtime("abcdef\r\nghij\r\nklmnopqr")
+        rt.mods = app.keys.Mods { alt: true }
+        rt.drag((2, 0), (5, 2))
+        assert rt.selected() == "cdef\nij\nmnop"
+        let .Some(selection) = rt.state.term.selection() else { assert false; return }
+        assert selection.mode() is .Block
+    }
+}
+
+test "double click follows a wrapped word and the configured separators" {
+    provide { app.tx.Sys } {
+        let rt = runtime("${repeated("x", 74)} key=value")
+        rt.click((1, 1), 2)
+        assert rt.selected() == "key=value"
+        let config = rt.state.term.config.clone()
+        config.selection.word_separators = "="
+        rt.state.term.apply_config(move config, 2.0)
+        rt.frame(1.0)
+        rt.click((1, 1), 2)
+        assert rt.selected() == "value"
+        rt.frame(1.0)
+        rt.click((77, 0), 2)
+        assert rt.selected() == "key"
+    }
+}
+
+test "drag selects and the copy shortcut copies" {
+    provide { app.tx.Sys } {
+        let rt = runtime("first line\r\nsecond line\r\nthird")
+        rt.drag((6, 0), (5, 1))
+        assert rt.selected() == "line\nsecond"
+        rt.press(.Command('c'), SHORTCUT)
+        rt.frame(FRAME)
+        assert rt.clipboard == .Some("line\nsecond")
+        assert rt.sent().is_empty()
+    }
+}
+
+test "double click selects a word and triple click a line" {
+    provide { app.tx.Sys } {
+        let rt = runtime("cargo build --release && ok\r\nnext")
+        rt.click((8, 0), 2)
+        assert rt.selected() == "build"
+        rt.click((14, 0), 3)
+        assert rt.selected() == "cargo build --release && ok"
+    }
+}
+
+test "a click clears the selection" {
+    provide { app.tx.Sys } {
+        let rt = runtime("some text here")
+        rt.drag((0, 0), (3, 0))
+        assert rt.selected() == "some"
+        rt.click((8, 0), 1)
+        assert rt.selected() == ""
+    }
+}
+
+test "blinking does not clear a selection" {
+    provide { app.tx.Sys } {
+        let rt = runtime("\x1b[5mblink\x1b[0m")
+        rt.drag((0, 0), (4, 0))
+        assert rt.selected() == "blink"
+        for _ in 0..120 {
+            rt.frame(FRAME)
+            if rt.state.term.text_blink_off { break }
+        }
+        assert rt.state.term.text_blink_off
+        assert rt.selected() == "blink"
+    }
+}
+
+test "output over the selection clears it" {
+    provide { app.tx.Sys } {
+        let rt = runtime("keep\r\nchange")
+        rt.drag((0, 1), (5, 1))
+        assert rt.selected() == "change"
+        rt.feed("\x1b[1;1Hkept")
+        assert rt.selected() == "change"
+        rt.feed("\x1b[2;1Hother!")
+        assert rt.state.term.selection() is .None
+    }
+}
+
+test "mouse reports go to the app and shift forces selection" {
+    provide { app.tx.Sys } {
+        let rt = runtime("\x1b[?1000h\x1b[?1006hhello world")
+        let (x, y) = rt.cell(2, 1)
+        rt.pointer_down(x, y)
+        rt.frame(FRAME)
+        rt.pointer_up(x, y)
+        rt.frame(FRAME)
+        assert rt.typed() == "\x1b[<0;3;2M\x1b[<0;3;2m"
+        rt.mods = SHIFT
+        rt.drag((0, 0), (4, 0))
+        assert rt.sent().is_empty()
+        assert rt.selected() == "hello"
+    }
+}
+
+test "links underline under the pointer and open with ctrl click" {
+    provide { app.tx.Sys } {
+        let rt = runtime("\x1b]8;;https://example.com/docs\x1b\\the docs\x1b]8;;\x1b\\ and \x1b]8;;javascript:alert(1)\x1b\\bad\x1b]8;;\x1b\\")
+        let before = rows(rt)[0]
+        rt.hover(2, 0)
+        assert rt.hovered() == .Some("https://example.com/docs")
+        // The link's row is redrawn underlined.
+        assert rows(rt)[0] != before
+        rt.mods = OPEN
+        rt.tap_cell(2, 0)
+        assert rt.take_urls() == ["https://example.com/docs"]
+        assert rt.state.term.selection() is .None
+        rt.hover(14, 0)
+        rt.tap_cell(14, 0)
+        // Only web, mail, ftp and file links open.
+        assert rt.take_urls().is_empty()
+        rt.mods = NONE
+        rt.hover(30, 5)
+        assert rt.hovered() is .None
+    }
+}
+
+test "dragging a selection past the top scrolls history" {
+    provide { app.tx.Sys } {
+        let rt = runtime(lines(100))
+        let (x, y) = rt.cell(3, 5)
+        rt.pointer_down(x, y)
+        rt.frame(FRAME)
+        rt.pointer_move(x, y - 20.0)
+        rt.frame(FRAME)
+        rt.pointer_move(x, -15.0)
+        for _ in 0..10 { rt.frame(0.05) }
+        let scrolled = rt.offset()
+        assert scrolled >= 5
+        rt.pointer_move(x, y)
+        rt.frame(0.05)
+        for _ in 0..10 { rt.frame(0.05) }
+        assert rt.offset() == scrolled
+        rt.pointer_up(x, y)
+        rt.frame(FRAME)
+        // The selection reaches the lines scrolled in.
+        let reached = rt.selected()
+        let breaks: u64 = 0
+        for b in std.bytes.of_str(reached) { if b == '\n' { breaks += 1 } }
+        assert breaks >= 10
+    }
+}
+
+test "select all takes the scrollback and the screen and copies" {
+    provide { app.tx.Sys } {
+        let rt = runtime("${lines(100)}$$ ")
+        rt.press(.Command('a'), SHORTCUT)
+        let all = rt.selected()
+        assert all.starts_with("line 0\n") && all.contains("line 99\n")
+        assert std.text.trim_end(all).ends_with("$$")
+        rt.press(.Command('c'), SHORTCUT)
+        assert rt.clipboard == .Some(all)
+    }
+}

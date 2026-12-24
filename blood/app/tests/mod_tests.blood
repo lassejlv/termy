@@ -239,6 +239,41 @@ pub fn Runtime.find(rt: Runtime, path: str) -> Option<ui.Rect> {
     if rt.scene.slab.shown.find(id) is .Some(at) { .Some(rt.scene.slab.shown.presented[at]) } else { .None }
 }
 
+/// Presses and releases the middle of what `find` answered.
+pub fn Runtime.tap(mut rt: Runtime, at: Option<ui.Rect>) needs { app.tx.Sys } {
+    let .Some(at) = at else { assert false; return }
+    let (x, y) = (at.x + at.w / 2.0, at.y + at.h / 2.0)
+    rt.pointer_move(x, y)
+    rt.pointer_down(x, y)
+    rt.frame(FRAME)
+    rt.pointer_up(x, y)
+    rt.frame(FRAME)
+}
+
+/// Moves the pointer over a cell.
+pub fn Runtime.hover(mut rt: Runtime, col: u16, row: u16) needs { app.tx.Sys } {
+    let (x, y) = rt.cell(col, row)
+    rt.pointer_move(x, y)
+    rt.frame(FRAME)
+}
+
+pub fn Runtime.tap_cell(mut rt: Runtime, col: u16, row: u16) needs { app.tx.Sys } {
+    let (x, y) = rt.cell(col, row)
+    rt.pointer_down(x, y)
+    rt.frame(FRAME)
+    rt.pointer_up(x, y)
+    rt.frame(FRAME)
+}
+
+/// The address of the OSC 8 link under the pointer.
+pub fn Runtime.hovered(rt: Runtime) -> Option<str> {
+    if rt.state.term.pane().hover is .Some(link) { .Some(link.uri().to_owned()) } else { .None }
+}
+
+/// Pane 1's scrollbar: the strip it lives in, and its thumb while it shows.
+pub fn Runtime.strip(rt: Runtime) -> Option<ui.Rect> { rt.in_pane("scrollbar-place/scrollbar-strip") }
+pub fn Runtime.scrollbar(rt: Runtime) -> Option<ui.Rect> { rt.in_pane("scrollbar-place/scrollbar-strip/thumb-place/scrollbar") }
+
 /// `find` for a node of pane 1.
 pub fn Runtime.in_pane(rt: Runtime, path: str) -> Option<ui.Rect> { rt.find("rows/panes/place-1/pane-1/$path") }
 
@@ -432,5 +467,19 @@ test "the working directory follows osc 7" {
         let rt = runtime("\u{1b}]7;file://capy-box/home/lasse/my%20src\u{7}")
         rt.frame(FRAME)
         assert rt.state.term.pane().cwd == .Some("/home/lasse/my src")
+    }
+}
+
+/// Blood's toolkit has no terminal role, nor a caret for a reader: only the name gets there.
+test "the grid reaches assistive technology by its name" {
+    provide { app.tx.Sys } {
+        let rt = runtime("hello from termy")
+        let tree = rt.scene.a11y.curr
+        let named = false
+        for node in tree.nodes {
+            let at = node.label_at.to_u64()
+            if tree.bytes.view_of()[at..at + node.label_len.to_u64()] == std.bytes.of_str("Terminal") { named = true }
+        }
+        assert named
     }
 }

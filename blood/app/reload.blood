@@ -59,6 +59,28 @@ pub fn config_changed(data: Option<std.ffi.Ptr<u8>>) {
     provide { app.tx.Sys } { std.hot.with_box<app.handle.Handle, ()>(engine.callback.handle(data)) { h => h.send(.Reload) } }
 }
 
+test "a missing config directory is created and the new file seen" {
+    provide { app.tx.Sys } {
+        let root = std.test.TempDir.new()?
+        defer root.close_quiet()
+        let path = root.join("termy/config.toml")?
+        let handle = app.handle.Handle.new()
+        let data = std.hot.box_new_shared<app.handle.Handle>(handle.share())
+        let watch = watch_file(path, engine.callback.Callback { f: Symbols.config_changed(), data })?
+        assert server.local.private.is_dir(root.join("termy")?)
+        std.sys.write_text(path, "[font]\nsize = 20\n")?
+        let until = std.sys.Clock.now() + 5_000_000_000
+        let seen = false
+        while !seen && std.sys.Clock.now() < until {
+            for msg in handle.take() { if msg is .Reload { seen = true } }
+            server.local.unix.sleep(5)
+        }
+        Watching { watch, handle: data }.close()
+        handle.close()
+        assert seen
+    }
+}
+
 namespace app.app
 
 /// Reads the config file again. A file that no longer parses keeps the config in use; a

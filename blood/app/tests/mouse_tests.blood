@@ -1,0 +1,148 @@
+/// Mouse protocol details: pixel positions (1016), motion deduplication, the sideways wheel,
+/// alternate scroll (1007), Shift under XTSHIFTESCAPE, copy on select, the wheel's lines and
+/// clicks a shell prompt takes (OSC 133 click_events).
+namespace app.tests
+
+test "locator buttons replace selection and legacy reports" {
+    provide { app.tx.Sys } {
+        let rt = runtime("\x1b[?1000h\x1b[1'z\x1b[1;3'{")
+        rt.click((4, 2), 1)
+        assert rt.typed() == "\x1b[2;4;3;5;1&w\x1b[3;0;3;5;1&w"
+        assert rt.state.term.selection() is .None
+    }
+}
+
+test "a program can highlight the drag and get the end coordinates" {
+    provide { app.tx.Sys } {
+        let rt = runtime("text\x1b[?1001h")
+        let (x, y) = rt.cell(4, 2)
+        rt.pointer_down(x, y)
+        rt.frame(FRAME)
+        let _ = rt.sent()
+        rt.feed("\x1b[1;5;3;1;11T")
+        let (x, y) = rt.cell(6, 3)
+        rt.pointer_move(x, y)
+        rt.frame(FRAME)
+        assert rt.with_terminal({ mut t => t.mouse_highlight_range() }) == .Some(.Some(((4, 2), (6, 3))))
+        rt.pointer_up(x, y)
+        rt.frame(FRAME)
+        assert rt.typed() == "\x1b[T%#'$$'$$"
+        assert rt.with_terminal({ mut t => t.mouse_highlight_range() }) == .Some(.None)
+    }
+}
+
+test "sgr pixel reports give device pixels from the text area" {
+    provide { app.tx.Sys } {
+        let rt = runtime("\x1b[?1003h\x1b[?1016h")
+        let (x, y) = rt.cell(4, 2)
+        let m = rt.state.term.metrics
+        let scale = rt.state.term.scale
+        let top = rt.state.term.area_top
+        rt.pointer_move(x, y)
+        rt.frame(FRAME)
+        rt.pointer_move(x + 1.0, y)
+        rt.frame(FRAME)
+        let row = ((y - m.pad.1 - top) * scale).floor().to_i32()
+        let col = ((x - m.pad.0) * scale).floor().to_i32()
+        let next = ((x + 1.0 - m.pad.0) * scale).floor().to_i32()
+        assert rt.typed() == "\x1b[<35;$col;${row}M\x1b[<35;$next;${row}M"
+    }
+}
+
+test "motion within a cell is reported once" {
+    provide { app.tx.Sys } {
+        let rt = runtime("\x1b[?1003h\x1b[?1006h")
+        let (x, y) = rt.cell(4, 2)
+        for i in 0u32..3u32 {
+            rt.pointer_move(x + i.to_f32(), y)
+            rt.frame(FRAME)
+        }
+        assert rt.typed() == "\x1b[<35;5;3M"
+    }
+}
+
+test "the sideways wheel reports buttons 6 and 7" {
+    provide { app.tx.Sys } {
+        let rt = runtime("\x1b[?1000h\x1b[?1006h")
+        let (x, y) = rt.cell(2, 1)
+        let w = rt.state.term.metrics.cell_w
+        rt.wheel(w, 0.0, false, x, y)
+        rt.wheel(0.0 - w, 0.0, false, x, y)
+        assert rt.typed() == "\x1b[<66;3;2M\x1b[<67;3;2M"
+    }
+}
+
+test "alternate scroll off leaves the wheel to the window" {
+    provide { app.tx.Sys } {
+        let rt = runtime("\x1b[?1049h\x1b[?1007l")
+        let (x, y) = rt.cell(10, 10)
+        rt.wheel(0.0, rt.state.term.metrics.cell_h * 2.0, false, x, y)
+        assert rt.sent().is_empty()
+    }
+}
+
+test "shift reaches an application that asked for it" {
+    provide { app.tx.Sys } {
+        let rt = runtime("\x1b[?1000h\x1b[?1006h")
+        let (x, y) = rt.cell(2, 1)
+        // One notch up, as the pane gets it.
+        let notch = app.mouse.Wheel { x, y, dx: 0.0, dy: -24.0, precise: false, mods: SHIFT }
+        rt.update { mut s, mut tx => app.mouse.on_wheel(mut s, notch) }
+        assert rt.sent().is_empty()
+        rt.feed("\x1b[>1s")
+        rt.update { mut s, mut tx => app.mouse.on_wheel(mut s, notch) }
+        assert rt.typed() == "\x1b[<68;3;2M"
+    }
+}
+
+test "copy on select copies without a toast" {
+    provide { app.tx.Sys } {
+        let rt = runtime_with("hello world\r\n", { mut s => s.config.selection.copy_on_select = true })
+        rt.drag((0, 0), (4, 0))
+        assert rt.clipboard == .Some("hello")
+        assert rt.state.term.notice is .None
+    }
+}
+
+test "a notch scrolls the configured lines" {
+    provide { app.tx.Sys } {
+        let rt = runtime_with(lines(100), { mut s => s.config.mouse.scroll_multiplier = 5.0 })
+        let (x, y) = rt.cell(10, 10)
+        rt.wheel(0.0, 1.0, true, x, y)
+        assert rt.offset() == 5
+    }
+}
+
+test "the scrollbar shows while scrolled back and drags the view" {
+    provide { app.tx.Sys } {
+        let rt = runtime(lines(200))
+        assert rt.scrollbar() is .None
+        let (x, y) = rt.cell(10, 10)
+        rt.wheel(0.0, rt.state.term.metrics.cell_h * 5.0, false, x, y)
+        let .Some(bar) = rt.scrollbar() else { assert false; return }
+        let (bx, by) = (bar.x + bar.w / 2.0, bar.y + bar.h / 2.0)
+        rt.pointer_down(bx, by)
+        rt.frame(FRAME)
+        rt.pointer_move(bx, 2.0)
+        rt.frame(FRAME)
+        rt.pointer_up(bx, 2.0)
+        rt.frame(FRAME)
+        assert rt.offset() == rt.history()
+    }
+}
+
+test "a plain click at a prompt that takes clicks moves the shells cursor" {
+    provide { app.tx.Sys } {
+        let rt = runtime("\x1b]133;A;click_events=1\x07$$ echo hi")
+        let _ = rt.sent()
+        rt.click((3, 0), 1)
+        assert rt.typed() == "\x1b[<0;4;1M"
+        assert rt.state.term.selection() is .None
+        rt.click((3, 0), 2)
+        assert !rt.typed().contains("\x1b[<0;4;1M\x1b[<0;4;1M")
+        let rt = runtime("\x1b]133;A\x07$$ echo hi")
+        let _ = rt.sent()
+        rt.click((3, 0), 1)
+        assert rt.sent().is_empty()
+    }
+}

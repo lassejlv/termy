@@ -1,0 +1,136 @@
+/// Plain-text URLs and paths (`[links]`): underlined while the open modifier is held, opened
+/// by a click with it; paths only once found on disk.
+namespace app.tests
+
+priv fn Runtime.open_key(mut rt: Runtime, pressed: bool) needs { app.tx.Sys } {
+    let modifier: app.keys.Modifier = if std.os.macos() { .SuperLeft } else { .ControlLeft }
+    rt.mods = if pressed { OPEN } else { NONE }
+    rt.press(.Modifier { modifier, pressed }, rt.mods)
+}
+
+priv fn Runtime.link(rt: Runtime) -> Option<app.links.Link> { rt.state.term.pane().links.link.clone() }
+
+/// Frames until a link shows, for at most `ms` milliseconds.
+priv fn Runtime.links_within(mut rt: Runtime, ms: u64) -> bool needs { app.tx.Sys } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < until {
+        rt.frame(FRAME)
+        if rt.state.term.pane().links.link is .Some(_) { return true }
+        server.local.unix.sleep(5)
+    }
+    false
+}
+
+/// Gives the window a handle, so path checks come back.
+priv fn reachable(output: str, prepare: |mut app.app.Term| -> ()) -> Runtime needs { app.tx.Sys } {
+    let rt = runtime_with(output, prepare)
+    rt.state.term.handle = .Some(app.handle.Handle.new())
+    rt.frame(FRAME)
+    rt
+}
+
+test "replacing a url on the same cells never opens the old target" {
+    provide { app.tx.Sys } {
+        let rt = runtime("https://old.example")
+        rt.mods = OPEN
+        rt.hover(8, 0)
+        let .Some(old) = rt.link() else { assert false; return }
+        assert old.target == app.links.Target.Url("https://old.example")
+        rt.feed("\rhttps://new.example")
+        rt.tap_cell(8, 0)
+        // The target shown changed under the pointer.
+        assert rt.take_urls().is_empty()
+        let .Some(new) = rt.link() else { assert false; return }
+        assert new.target == app.links.Target.Url("https://new.example")
+        rt.tap_cell(8, 0)
+        assert rt.take_urls() == ["https://new.example"]
+    }
+}
+
+test "a url underlines while the modifier is held and opens on click" {
+    provide { app.tx.Sys } {
+        let rt = runtime("see https://example.com/docs, then go")
+        let before = rows(rt)[0]
+        rt.hover(8, 0)
+        assert rt.link() is .None
+        rt.open_key(true)
+        let .Some(l) = rt.link() else { assert false; return }
+        assert l.target == app.links.Target.Url("https://example.com/docs")
+        assert (l.start.col, l.end.col) == (4, 27)
+        assert rows(rt)[0] != before
+        rt.hover(20, 0)
+        rt.tap_cell(20, 0)
+        assert rt.take_urls() == ["https://example.com/docs"]
+        assert rt.state.term.selection() is .None
+        rt.hover(33, 0)
+        assert rt.link() is .None
+        rt.hover(10, 0)
+        assert rt.link() is .Some(_)
+        rt.open_key(false)
+        assert rt.link() is .None
+        assert !rt.state.term.pane().links.held
+        rt.tap_cell(10, 0)
+        assert rt.take_urls().is_empty()
+    }
+}
+
+test "a path shows once found and opens in the editor at its line" {
+    provide { app.tx.Sys } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let cwd = dir.join("links")?
+        std.sys.Fs.make_dir_all("$cwd/src")?
+        std.sys.write_text("$cwd/src/main.rs", "fn main() {}\n")?
+        let marker = "$cwd/opened"
+        let template = "/bin/sh -c 'printf \"%s %s:%s\" \"$$1\" \"$$2\" \"$$3\" > \"$$4\"' editor \"{path}\" {line} {col} \"$marker\""
+        let rt = reachable("\x1b]7;file://h$cwd\x07  --> src/main.rs:12:5\r\nsrc/missing.rs:1\r\n src/", { mut s =>
+            s.config.links.file_opener = .Editor
+            s.config.links.editor = template.clone()
+        })
+        rt.mods = OPEN
+        rt.hover(8, 0)
+        assert rt.links_within(2000)
+        let .Some(l) = rt.link() else { assert false; return }
+        assert l.target == app.links.Target.Path { path: "$cwd/src/main.rs", dir: false, line: .Some(12), column: .Some(5) }
+        assert (l.start.col, l.end.col) == (6, 21)
+        rt.hover(20, 0)
+        rt.tap_cell(20, 0)
+        assert rt.take_urls().is_empty()
+        let until = std.sys.Clock.now() + 2_000_000_000
+        while std.sys.Clock.now() < until && !(server.local.private.exists(marker) catch { _ => false }) { server.local.unix.sleep(5) }
+        server.local.unix.sleep(20)
+        assert std.sys.Fs.read_text(marker)? == "$cwd/src/main.rs 12:5"
+        // A missing file isn't a link.
+        rt.hover(3, 1)
+        assert !rt.links_within(200)
+        rt.hover(2, 2)
+        assert rt.links_within(2000)
+        let .Some(folder) = rt.link() else { assert false; return }
+        assert folder.target is .Path { dir: true, .. }
+    }
+}
+
+test "osc 8 links open with the modifier and win over detection" {
+    provide { app.tx.Sys } {
+        let rt = runtime("\x1b]8;;https://a.example\x1b\\https://b.example\x1b]8;;\x1b\\")
+        rt.mods = OPEN
+        rt.hover(3, 0)
+        assert rt.link() is .None
+        assert rt.state.term.pane().links.held
+        assert rt.hovered() == .Some("https://a.example")
+        rt.tap_cell(3, 0)
+        assert rt.take_urls() == ["https://a.example"]
+    }
+}
+
+test "links turn off in the config" {
+    provide { app.tx.Sys } {
+        let rt = reachable("https://example.com src/", { mut s =>
+            s.config.links.detect_urls = false
+            s.config.links.detect_paths = false
+        })
+        rt.mods = OPEN
+        rt.hover(3, 0)
+        assert rt.link() is .None
+    }
+}

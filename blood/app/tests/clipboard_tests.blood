@@ -1,0 +1,65 @@
+/// OSC 52 reads: asking first by default, answering at once under "allow", and nothing under
+/// "deny".
+namespace app.tests
+
+const READ: str = "\x1b]52;c;?\x07"
+/// "secret" in base64, as the reply carries it.
+const SECRET: str = "c2VjcmV0"
+
+/// A window whose terminal reads the clipboard under `read`, with "secret" copied.
+priv fn reading(read: engine.terminal.ClipboardRead) -> Runtime needs { app.tx.Sys } {
+    let rt = runtime_with("", { mut s =>
+        s.config.clipboard.read = read
+        let policy = s.config.clipboard
+        let _ = s.with_terminal { mut t => t.set_clipboard_policy(policy) }
+    })
+    rt.clipboard = .Some("secret")
+    rt
+}
+
+priv fn asking(rt: Runtime) -> bool { rt.state.term.confirm is .Some(.ClipboardRead(_, _)) }
+
+test "a read waits for the user to allow it" {
+    provide { app.tx.Sys } {
+        let rt = reading(.Ask)
+        rt.feed(READ)
+        assert asking(rt)
+        assert rt.sent().is_empty()
+        assert rt.state.term.where_pane(rt.state.term.tab().focus) == "this window"
+        let .Some(dialog) = rt.state.term.extras.asking else { assert false; return }
+        assert dialog.message == "Allow reading the clipboard?"
+        assert dialog.detail == "A program in this window wants to read what you copied."
+        assert dialog.buttons == ["Deny", "Allow"]
+        rt.answer(.Some(1))
+        assert rt.state.term.confirm is .None
+        let reply = rt.typed()
+        assert reply.starts_with("\x1b]52;c;") && reply.contains(SECRET)
+    }
+}
+
+test "a refused read sends nothing" {
+    provide { app.tx.Sys } {
+        let rt = reading(.Ask)
+        rt.feed(READ)
+        assert asking(rt)
+        rt.answer(.None)
+        assert rt.state.term.confirm is .None
+        assert rt.sent().is_empty()
+        assert rt.with_terminal({ mut t => t.pending_clipboard_read() }) == .Some(.None)
+    }
+}
+
+test "allow answers without asking and deny ignores" {
+    provide { app.tx.Sys } {
+        let rt = reading(.Allow)
+        rt.feed(READ)
+        rt.frame(FRAME)
+        assert rt.state.term.confirm is .None
+        assert rt.typed().contains(SECRET)
+        let rt = reading(.Deny)
+        rt.feed(READ)
+        rt.frame(FRAME)
+        assert rt.state.term.confirm is .None
+        assert rt.sent().is_empty()
+    }
+}
