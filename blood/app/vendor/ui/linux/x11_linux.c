@@ -1,6 +1,7 @@
 // X11/XCB fallback backend for the Linux ui host (pkg/ui/linux/x11_linux.c):
 // window creation, EWMH atoms & state messages, event pumping, and RandR display metrics.
 #include "shell_linux.h"
+#include <dlfcn.h>
 
 #if UI_LINUX_HAS_SHELL
 #ifndef UI_LINUX_SHELL_UNITY
@@ -333,11 +334,68 @@ static void x11_clip_handle_request(LinuxShell *s, X11ClipState *cs, const xcb_s
     xcb_flush(s->xcb);
 }
 
+// Termy: what a window asks for as it opens, asked at once: one wait for the server instead of one for
+// each. An atom is the same for every connection and as long as the server runs, which this process
+// does not outlive.
+static xcb_extension_t x11_xkb_id = { "XKEYBOARD", 0 };
+static struct { const char *const name; xcb_atom_t atom; } g_x11_atoms[] = {
+    { "_NET_WM_STATE_MAXIMIZED_HORZ", 0 }, { "_NET_WM_STATE_MAXIMIZED_VERT", 0 }, { "_NET_WM_STATE_HIDDEN", 0 },
+    { "_NET_WM_MOVERESIZE", 0 }, { "_NET_ACTIVE_WINDOW", 0 }, { "WM_CHANGE_STATE", 0 }, { "_NET_FRAME_EXTENTS", 0 },
+    { "_NET_WM_USER_TIME", 0 }, { "_NET_STARTUP_INFO_BEGIN", 0 }, { "_NET_STARTUP_INFO", 0 }, { "XdndAware", 0 },
+    { "XdndEnter", 0 }, { "XdndPosition", 0 }, { "XdndStatus", 0 }, { "XdndLeave", 0 }, { "XdndDrop", 0 },
+    { "XdndFinished", 0 }, { "XdndTypeList", 0 }, { "XdndActionCopy", 0 }, { "XdndSelection", 0 }, { "text/uri-list", 0 },
+    { "_XSETTINGS_S0", 0 }, { "_XSETTINGS_SETTINGS", 0 }, { "_XKB_RULES_NAMES", 0 }, { "_NET_WM_NAME", 0 }, { "UTF8_STRING", 0 },
+    { "WM_PROTOCOLS", 0 }, { "WM_DELETE_WINDOW", 0 }, { "_NET_WM_STATE", 0 }, { "_NET_WM_STATE_FULLSCREEN", 0 },
+    { "_NET_WM_STATE_ABOVE", 0 }, { "_NET_WORKAREA", 0 }, { "_NET_WM_PID", 0 }, { "CLIPBOARD", 0 }, { "PRIMARY", 0 },
+    { "BLOOD_UI_CLIPBOARD", 0 }, { "TERMY_PRIMARY", 0 }, { "TERMY_DND", 0 }, { "TARGETS", 0 }, { "text/plain;charset=utf-8", 0 },
+    { "text/plain", 0 }, { "INCR", 0 },
+};
+#define X11_ATOMS (sizeof(g_x11_atoms) / sizeof(g_x11_atoms[0]))
+
+static void x11_ask_ahead(xcb_connection_t *c) {
+    xcb_intern_atom_cookie_t asked[X11_ATOMS];
+    xcb_prefetch_extension_data(c, &x11_xkb_id);
+#if UI_LINUX_HAS_XRANDR
+    xcb_prefetch_extension_data(c, &xcb_randr_id);
+#endif
+    if (g_x11_atoms[0].atom != XCB_ATOM_NONE) return;
+    for (size_t i = 0u; i < X11_ATOMS; i++) asked[i] = xcb_intern_atom(c, 0, (uint16_t)strlen(g_x11_atoms[i].name), g_x11_atoms[i].name);
+    for (size_t i = 0u; i < X11_ATOMS; i++) {
+        xcb_intern_atom_reply_t *r = xcb_intern_atom_reply(c, asked[i], NULL);
+        if (r) g_x11_atoms[i].atom = r->atom;
+        free(r);
+    }
+}
+
 static xcb_atom_t intern(xcb_connection_t *c, const char *name) {
+    for (size_t i = 0u; i < X11_ATOMS; i++) {
+        if (g_x11_atoms[i].atom != XCB_ATOM_NONE && strcmp(g_x11_atoms[i].name, name) == 0) return g_x11_atoms[i].atom;
+    }
     xcb_intern_atom_reply_t *r = xcb_intern_atom_reply(c, xcb_intern_atom(c, 0, (uint16_t)strlen(name), name), NULL);
     xcb_atom_t a = r ? r->atom : XCB_ATOM_NONE;
     free(r);
     return a;
+}
+
+// Termy: the connection the displays were asked over waits here for the window that opens next.
+static xcb_connection_t *g_x11_spare;
+static int g_x11_spare_screen;
+
+static xcb_connection_t *x11_connect(int *screen) {
+    xcb_connection_t *c = g_x11_spare;
+    g_x11_spare = NULL;
+    *screen = g_x11_spare_screen;
+    if (c && !xcb_connection_has_error(c)) return c;
+    if (c) xcb_disconnect(c);
+    c = xcb_connect(NULL, screen);
+    if (c && !xcb_connection_has_error(c)) x11_ask_ahead(c);
+    return c;
+}
+
+static void x11_keep(xcb_connection_t *c, int screen) {
+    if (g_x11_spare) xcb_disconnect(g_x11_spare);
+    g_x11_spare = c;
+    g_x11_spare_screen = screen;
 }
 
 static void x11_set_identity(LinuxShell *s) {
@@ -661,13 +719,12 @@ enum {
 // of core compatibility modifiers, then select NewKeyboardNotify + MapNotify (KeySyms | ModMap)
 // because Xorg suppresses core MappingNotify for layout changes on XKB-aware clients.
 static void x11_init_xkb_ext(LinuxShell *s) {
-    static xcb_extension_t xkb_ext = { "XKEYBOARD", 0 };
     if (!s || !s->xcb) return;
-    const xcb_query_extension_reply_t *qr = xcb_get_extension_data(s->xcb, &xkb_ext);
+    const xcb_query_extension_reply_t *qr = xcb_get_extension_data(s->xcb, &x11_xkb_id);
     if (!qr || !qr->present) return;
     struct { uint8_t major, minor; uint16_t len, want_maj, want_min; } use_req = { qr->major_opcode, 0u, 2u, 1u, 0u };
     _Static_assert(sizeof(use_req) == 8u, "XkbUseExtension size");
-    const xcb_protocol_request_t umeta = { .count = 1u, .ext = &xkb_ext, .opcode = 0u, .isvoid = 0u };
+    const xcb_protocol_request_t umeta = { .count = 1u, .ext = &x11_xkb_id, .opcode = 0u, .isvoid = 0u };
     struct iovec up[3] = { { 0 }, { 0 }, { &use_req, sizeof(use_req) } };
     unsigned int useq = xcb_send_request(s->xcb, XCB_REQUEST_CHECKED, &up[2], &umeta);
     xcb_generic_error_t *uerr = NULL;
@@ -680,7 +737,7 @@ static void x11_init_xkb_ext(LinuxShell *s) {
     if (s->no_key) return;
     struct { uint8_t major, minor; uint16_t len, dev, pad; } st_req = { qr->major_opcode, 4u, 2u, 0x0100u, 0u };
     _Static_assert(sizeof(st_req) == 8u, "XkbGetState size");
-    const xcb_protocol_request_t stmeta = { .count = 1u, .ext = &xkb_ext, .opcode = 4u, .isvoid = 0u };
+    const xcb_protocol_request_t stmeta = { .count = 1u, .ext = &x11_xkb_id, .opcode = 4u, .isvoid = 0u };
     struct iovec stp[3] = { { 0 }, { 0 }, { &st_req, sizeof(st_req) } };
     xcb_generic_error_t *sterr = NULL;
     uint8_t *strep = (uint8_t *)xcb_wait_for_reply(s->xcb, xcb_send_request(s->xcb, XCB_REQUEST_CHECKED, &stp[2], &stmeta), &sterr);
@@ -693,7 +750,7 @@ static void x11_init_xkb_ext(LinuxShell *s) {
         qr->major_opcode, 1u, 4u, 0x0100u, 3u, 0u, 1u, map_mask, map_mask
     };
     _Static_assert(sizeof(sel_req) == 16u, "XkbSelectEvents size");
-    const xcb_protocol_request_t smeta = { .count = 1u, .ext = &xkb_ext, .opcode = 1u, .isvoid = 1u };
+    const xcb_protocol_request_t smeta = { .count = 1u, .ext = &x11_xkb_id, .opcode = 1u, .isvoid = 1u };
     struct iovec sp[3] = { { 0 }, { 0 }, { &sel_req, sizeof(sel_req) } };
     xcb_void_cookie_t sc = { xcb_send_request(s->xcb, XCB_REQUEST_CHECKED, &sp[2], &smeta) };
     xcb_generic_error_t *serr = xcb_request_check(s->xcb, sc);
@@ -751,6 +808,19 @@ static void x11_install_xkb_map(LinuxShell *s, struct xkb_keymap *map, struct xk
     s->x11_xkb_shifted_caps_only = has_shifted_caps && !has_base_caps;
 }
 
+// Termy: the keymap the server uses, as winit takes it, where libxkbcommon-x11 is installed: a
+// fourteenth of the work of compiling one from the files its names stand for. NULL otherwise.
+static struct xkb_keymap *x11_server_keymap(LinuxShell *s) {
+    static struct xkb_keymap *(*from_device)(struct xkb_context *, xcb_connection_t *, int32_t, enum xkb_keymap_compile_flags);
+    static bool looked;
+    if (!looked) {
+        looked = true;
+        void *lib = dlopen("libxkbcommon-x11.so.0", RTLD_NOW | RTLD_LOCAL);
+        if (lib) *(void **)&from_device = dlsym(lib, "xkb_x11_keymap_new_from_device");
+    }
+    return from_device && s->x11_xkb_core_dev != 0u ? from_device(s->xkb_ctx, s->xcb, s->x11_xkb_core_dev, XKB_KEYMAP_COMPILE_NO_FLAGS) : NULL;
+}
+
 static void x11_load_xkb_keymap(LinuxShell *s, bool initial) {
     if (!s || !s->xkb_ctx) return;
     if (s->xcb && s->xroot != XCB_WINDOW_NONE && s->xkb_rules_names != XCB_ATOM_NONE) {
@@ -771,7 +841,8 @@ static void x11_load_xkb_keymap(LinuxShell *s, bool initial) {
                             .rules = parts[0], .model = parts[1], .layout = parts[2],
                             .variant = parts[3], .options = parts[4],
                         };
-                        struct xkb_keymap *map = xkb_keymap_new_from_names(s->xkb_ctx, &rn, XKB_KEYMAP_COMPILE_NO_FLAGS);
+                        struct xkb_keymap *map = x11_server_keymap(s);
+                        if (!map) map = xkb_keymap_new_from_names(s->xkb_ctx, &rn, XKB_KEYMAP_COMPILE_NO_FLAGS);
                         struct xkb_state *nst = map ? xkb_state_new(map) : NULL;
                         if (map && nst) {
                             x11_install_xkb_map(s, map, nst);
@@ -993,7 +1064,7 @@ static xkb_keysym_t x11_lookup_core_keysym(const LinuxShell *s, xcb_keycode_t de
 
 UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     int screen_num = 0;
-    s->xcb = xcb_connect(NULL, &screen_num);
+    s->xcb = x11_connect(&screen_num);
     if (!s->xcb || xcb_connection_has_error(s->xcb)) return false;
     s->scale = 1.0f;
     const xcb_setup_t *setup = xcb_get_setup(s->xcb);
