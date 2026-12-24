@@ -154,6 +154,15 @@ pub fn Metrics.measure_family(config: engine.config.Config, family: str, size: f
     }
 }
 
+priv fn fit(len: f32, pad: f32, cell: f32) -> u16 {
+    std.f32.clamp(std.f32.floor((len - 2.0 * pad) / cell), 1.0, 65535.0).to_u16()
+}
+
+/// Columns and rows that fit a `w` x `h` point surface inside the padding.
+pub fn Metrics.grid_size(m: Metrics, w: f32, h: f32) -> (u16, u16) {
+    engine.terminal.Terminal.bounded_size(fit(w, m.pad.0, m.cell_w), fit(h, m.pad.1, m.cell_h))
+}
+
 /// The window size, in points, of a `cols` x `rows` grid.
 pub fn Metrics.window_size(m: Metrics, cols: u16, rows: u16) -> (f32, f32) {
     (std.f32.ceil(cols.to_f32() * m.cell_w + 2.0 * m.pad.0), std.f32.ceil(rows.to_f32() * m.cell_h + 2.0 * m.pad.1))

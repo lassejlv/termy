@@ -1,0 +1,57 @@
+/// The cursor as the view draws it: its cell, shape and colors, and the glyph under a block.
+namespace app.caret
+
+/// The cursor as drawn: its cell, shape and colours, and the glyph under it.
+@derive(Copy, Eq, Show)
+pub struct Caret {
+    col: u16
+    row: u16
+    wide: bool
+    /// On a double-width or double-height row: drawn twice as wide, at twice the column.
+    double: bool
+    shape: engine.terminal.CursorShape
+    blinking: bool
+    color: engine.terminal.Rgb
+    /// The glyph's colour on a filled block: the cell's background.
+    text_color: engine.terminal.Rgb
+    has_ink: bool
+    /// The cell reads right to left: an I-beam goes on its right side.
+    rtl: bool
+}
+
+/// Where an input method composes: the cursor's viewport cell, also while the cursor is hidden,
+/// and the bottom row while the view is scrolled back past it.
+pub fn input_cell(t: engine.terminal.Terminal) -> (u16, u16) {
+    let c = t.cursor()
+    let row = std.num.min(c.y.to_u64() + t.display_offset(), t.rows().to_u64() - 1)
+    (std.num.min(c.x, t.cols() - 1), row.to_u16())
+}
+
+/// The cursor as the renderer draws it; `.None` while hidden or scrolled out of view.
+pub fn caret(t: engine.terminal.Terminal) -> Option<Caret> {
+    let c = t.cursor()
+    let at = c.y.to_u64() + t.display_offset()
+    if !c.visible || at >= t.rows().to_u64() { return .None }
+    let row = at.to_u16()
+    let line = t.viewport_row(row)
+    let col = std.num.min(c.x, t.cols() - 1)
+    let cell = line.cell(col)
+    if cell.flags().contains(engine.cell.CellFlags.WIDE_SPACER) && col > 0 {
+        col -= 1
+        cell = line.cell(col)
+    }
+    let pal = t.palette()
+    let (fg, bg) = app.colors.resolve(t.style(cell.style()), pal, t.reverse_video())
+    .Some(Caret {
+        col
+        row
+        wide: cell.flags().contains(engine.cell.CellFlags.WIDE)
+        double: line.line_size().is_double()
+        shape: c.shape
+        blinking: c.blinking
+        color: pal.cursor ?? fg
+        text_color: pal.cursor_text ?? bg
+        rtl: false
+        has_ink: !cell.is_empty() && cell.char() != .Some(' ')
+    })
+}

@@ -1,0 +1,368 @@
+/// The grid the window draws, built from the terminal: one `GridRow` per viewport row. Only
+/// damaged rows are read again, and a row whose content matches one already built (same line one
+/// row up after output scrolled, the same history line after the view scrolled) reuses it, so the
+/// toolkit keeps its marks.
+///
+/// Built rows live in one store and are named by their slot in it, where Rust shares them by
+/// `Rc`: after each sync the slots nothing names any more are free, their buffers kept.
+namespace app.screen
+
+/// What a sync draws with besides the terminal.
+pub struct Look {
+    metrics: app.metrics.Metrics
+    selection: Option<engine.selection.Selection> = .None
+    selection_bg: engine.terminal.Rgb = engine.terminal.Rgb {}
+    /// The selected text's colour when the palette sets one (OSC 19), else its own.
+    selection_fg: Option<engine.terminal.Rgb> = .None
+    /// The link under the pointer: its cells are underlined.
+    hover: Option<engine.terminal.Hyperlink> = .None
+    /// The detected link under the pointer (`[links]`), first and last cell: underlined.
+    link: Option<(engine.search.Point, engine.search.Point)> = .None
+    /// Blinking text (SGR 5 and 6) is in its hidden phase.
+    blink_off: bool = false
+    /// Search matches to highlight.
+    search: Option<app.search.Found> = .None
+    /// The alpha of cells' own backgrounds: `[window] opacity` under `opacity_cells`, else 1.
+    cell_alpha: f32 = 1.0
+    /// How the pane steps back while another pane has the keyboard (`pane_focus_effect`).
+    fade: Option<app.focus.Fade> = .None
+}
+
+/// The columns of `line` the detected link covers, first and last.
+pub fn Look.link_columns(l: Look, line: u64, cols: u16) -> Option<(u16, u16)> {
+    let .Some((a, b)) = l.link else { return .None }
+    if line < a.line || line > b.line { return .None }
+    .Some((if line == a.line { a.col } else { 0 }, if line == b.line { b.col } else { cols - 1 }))
+}
+
+/// Whether `cell` belongs to the link under the pointer.
+pub fn Look.hovers(l: Look, t: engine.terminal.Terminal, cell: engine.cell.Cell) -> bool {
+    if l.hover is .Some(hover) && t.hyperlink(cell) is .Some(link) { link == hover } else { false }
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct Synced {
+    /// Anything the view draws changed.
+    changed: bool = false
+    /// A selected line's content changed, so the selection no longer holds what was selected.
+    selection_hit: bool = false
+    /// Rows built (shaped) fresh rather than reused.
+    built: u64 = 0
+}
+
+@derive(Copy)
+struct Row {
+    /// Hash of what the row shows apart from the selection.
+    content: u64
+    /// `content` with the selected columns.
+    key: u64
+    /// The row shows blinking text.
+    blinks: bool
+    /// Double-width or double-height rows draw scaled, over the grid.
+    size: engine.grid.LineSize
+    /// Slots of `Screen.store`.
+    grid: u64
+    background: Option<u64>
+    /// Joined paragraphs need a fresh ordering when their neighbors change.
+    standalone: bool
+}
+
+/// A double-width or double-height row (DECDWL, DECDHL): its cells drawn twice as wide (and
+/// for DECDHL twice as tall, the top or bottom half) over a blank row of the grid.
+@derive(Copy)
+pub struct Double {
+    row: u16
+    size: engine.grid.LineSize
+    grid: u64
+    background: Option<u64>
+}
+
+/// The slot of the row the grid shows in place of a double row.
+const BLANK: u64 = 0
+
+const ORIGIN: (u16, u16) = (0, 0)
+
+pub struct Screen {
+    rows: Vec<Row> = []
+    /// The rows of the previous sync, kept to reuse by content.
+    prev: Vec<Row> = []
+    /// Rows that recently left the screen, newest first, at most a screenful: a screen shown
+    /// again (leaving a full-screen program, paging back) reuses them instead of building.
+    recent: Vec<Row> = []
+    /// Every built row, by slot, and the slots no row uses.
+    store: Vec<GridRow> = [GridRow {}]
+    free: Vec<u64> = []
+    /// The number the last built row got.
+    last_id: u64 = 0
+    /// The slot each viewport row draws.
+    grid: Vec<u64> = []
+    doubles: Vec<Double> = []
+    split_background: bool = false
+    /// The slots of the rows' fills, when they are drawn on their own.
+    backgrounds: Vec<u64> = []
+    /// The cursor's row in the colour of text under a block cursor.
+    block: Option<u64> = .None
+    /// Per-sync indexes avoid scanning all cached rows on every miss.
+    previous_keys: Map<u64, u64> = Map.new()
+    shown: Set<u64> = Set.new()
+    ordinary: bool = false
+    cols: u16 = 0
+    /// Absolute line of viewport row 0 at the last sync.
+    top: u64 = 0
+    /// The selection the rows were built with.
+    selection: Option<engine.selection.Selection> = .None
+    /// The fade the rows were built with.
+    fade: Option<app.focus.Fade> = .None
+    window_bg: engine.terminal.Rgb = engine.terminal.Rgb {}
+    reverse: bool = false
+    caret: Option<app.caret.Caret> = .None
+    /// The cell an input method composes at: the cursor's, drawn or not.
+    input: (u16, u16) = ORIGIN
+    builder: Builder = Builder {}
+    /// The font epoch the rows were measured and built in.
+    font_epoch: u64 = 0
+    /// Scratch: the search matches on the row being synced.
+    hits: Vec<(u16, u16, bool)> = []
+}
+
+/// How many rows the window draws.
+pub fn Screen.len(s: Screen) -> u64 { s.grid.len() }
+
+/// The row drawn at viewport row `y`; blank under a double row.
+pub fn Screen.row(s: Screen, y: u64) -> view GridRow { s.store[s.grid[y]] }
+
+/// The fills of viewport row `y`, when `split_background`.
+pub fn Screen.background(s: Screen, y: u64) -> view GridRow { s.store[s.backgrounds[y]] }
+
+/// The built row a `Double` or `block` names.
+pub fn Screen.stored(s: Screen, slot: u64) -> view GridRow { s.store[slot] }
+
+/// Whether a row on screen shows blinking text.
+pub fn Screen.blinking_text(s: Screen) -> bool {
+    for r in s.rows { if r.blinks { return true } }
+    false
+}
+
+/// A free slot, its row emptied and numbered anew.
+priv fn Screen.slot(mut s: Screen) -> u64 {
+    s.last_id += 1
+    let at = s.free.try_pop() ?? s.store.len()
+    if at == s.store.len() { s.store.push(GridRow {}) }
+    s.store[at].id = s.last_id
+    at
+}
+
+/// Frees the slots no row, `recent` or the block cursor names.
+priv fn Screen.sweep(mut s: Screen) {
+    let used: Vec<bool> = Vec.filled(s.store.len(), false)
+    used[BLANK] = true
+    for r in s.rows { used[r.grid] = true; if r.background is .Some(b) { used[b] = true } }
+    for r in s.recent { used[r.grid] = true; if r.background is .Some(b) { used[b] = true } }
+    if s.block is .Some(b) { used[b] = true }
+    s.free.clear()
+    for i in 0..used.len() { if !used[i] { s.free.push(i) } }
+}
+
+/// The columns drawn as selected on viewport row `y`, `line` of the terminal, first and past the
+/// last: the selection's, else those a program marked with the mouse highlight.
+priv fn selected_columns(t: engine.terminal.Terminal, look: Look, line: u64, y: u16, cols: u16) -> Option<(u16, u16)> {
+    if look.selection is .Some(s) && s.columns(line, cols) is .Some(columns) { return .Some(columns) }
+    let .Some(((x0, y0), (x1, y1))) = t.mouse_highlight_range() else { return .None }
+    if y.to_u64() < t.display_offset() { return .None }
+    let row = (y.to_u64() - t.display_offset()).to_u16()
+    if row < y0 || row > y1 { return .None }
+    .Some((if row == y0 { x0 } else { 0 }, if row == y1 { x1 + 1 } else { cols }))
+}
+
+/// Brings the rows up to date with `t`: damaged rows (all of them with `full`) are read again
+/// and rebuilt unless their content matches a row already built. Leaves the damage for the
+/// caller to clear.
+pub fn Screen.sync(mut s: Screen, mut t: engine.terminal.Terminal, look: Look, fonts: app.metrics.Fonts, full: bool) -> Synced needs { ui.WindowHost } {
+    let cols = t.cols()
+    let rows = t.rows()
+    let reverse = t.reverse_video()
+    let window_bg = app.colors.window_bg(t.palette(), reverse)
+    // Fonts registered since (the window's, after a scene built its rows) change what draws a
+    // glyph and how big: measure again and build every row again.
+    let fonts_changed = fonts.epoch != s.font_epoch
+    if fonts_changed {
+        s.font_epoch = fonts.epoch
+        s.builder.forget_measures()
+        s.recent.clear()
+    }
+    let all = fonts_changed
+        || s.split_background == s.backgrounds.is_empty()
+        || full
+        || t.damage().is_all()
+        || cols != s.cols
+        || rows.to_u64() != s.rows.len()
+        || window_bg != s.window_bg
+        || reverse != s.reverse
+        || look.selection != s.selection
+        || look.fade != s.fade
+    let top = t.viewport_line(0)
+    std.mem.swap(mut s.rows, mut s.prev)
+    s.rows.clear()
+    if fonts_changed { s.prev.clear() }
+    let ordinary = look.selection is .None && look.hover is .None && look.link is .None && look.search is .None
+        && t.mouse_highlight_range() is .None
+    let reuse_moves = !all && s.ordinary && ordinary && !t.damage().scrolls().is_empty()
+    s.ordinary = ordinary
+    s.previous_keys.clear()
+    let out = Synced {}
+    let guess: i64 = 0
+    for y in 0..rows {
+        let yi = y.to_u64()
+        if !all && !t.damage().is_dirty(y) { s.rows.push(s.prev[yi]); continue }
+        if reuse_moves && t.damage().source_row(y) is .Some(from) {
+            let row = s.prev[from.to_u64()]
+            if row.standalone && !row.blinks && (y == 0 || !t.viewport_row(y - 1).wrapped()) {
+                if row.grid != s.prev[yi].grid { out.changed = true }
+                s.rows.push(row)
+                continue
+            }
+        }
+        let line = top + yi
+        let selected = selected_columns(t, look, line, y, cols)
+        let (content, effects, blinks) = fingerprint(t, y, look)
+        // A reordered row's look also depends on the rest of its paragraph.
+        let rendering = if s.builder.visual.read(mut t, y) is .Some(order) { mix(effects, order) } else { effects }
+        let key = mix(mix(content, rendering), if selected is .Some(c) { c.0.to_u64() << 16 | c.1.to_u64() } else { std.u64.MAX })
+        if s.split_background { key = mix(key, 1 << 53) }
+        s.hits.clear()
+        if look.search is .Some(found) { found.hits(line, cols, mut s.hits) }
+        if look.link_columns(line, cols) is .Some(c) { key = mix(key, c.0.to_u64() << 16 | c.1.to_u64() | 1 << 48) }
+        if look.fade is .Some(f) { key = mix(key, f.key()) }
+        for h in s.hits { key = mix(key, h.0.to_u64() << 32 | h.1.to_u64() << 1 | (if h.2 { 1u64 } else { 0u64 })) }
+        if line >= s.top && line - s.top < s.prev.len() && s.prev[line - s.top].content != content
+            && look.selection is .Some(sel) && sel.range() is .Some((a, b)) && a.line <= line && line <= b.line {
+            out.selection_hit = true
+        }
+        let row = match s.find(key, yi, mut guess) {
+            .Some(row) => row,
+            .None => {
+                out.built += 1
+                s.build(t, y, look, fonts, window_bg, selected, Row {
+                    content, key, blinks, size: t.viewport_row(y).line_size(), grid: BLANK, background: .None, standalone: false
+                })
+            }
+        }
+        if yi >= s.prev.len() || s.prev[yi].grid != row.grid { out.changed = true }
+        s.rows.push(row)
+    }
+    if s.rows.len() != s.prev.len() || window_bg != s.window_bg { out.changed = true }
+    let caret = app.caret.caret(t)
+    let block_dirty = false
+    if caret is .Some(found) {
+        let c = found
+        place(mut t, mut c)
+        caret = .Some(c)
+        let at = c.row.to_u64()
+        block_dirty = at >= s.prev.len() || s.prev[at].key != s.rows[at].key
+    }
+    if out.changed {
+        s.arrange()
+        s.keep_recent(cols != s.cols)
+    }
+    s.cols = cols
+    s.top = top
+    s.selection = look.selection
+    s.fade = look.fade
+    s.window_bg = window_bg
+    s.reverse = reverse
+    if caret != s.caret || block_dirty || fonts_changed {
+        s.block = .None
+        if caret is .Some(c) && c.has_ink && c.shape is .Block {
+            let _ = s.builder.visual.read(mut t, c.row)
+            s.builder.scan(t, c.row, look, fonts, window_bg, .None, [])
+            let slot = s.slot()
+            s.builder.block_row(mut s.store[slot], look.metrics, c.text_color)
+            s.block = .Some(slot)
+        }
+        s.caret = caret
+        out.changed = true
+    }
+    let input = app.caret.input_cell(t)
+    if input != s.input {
+        s.input = input
+        out.changed = true
+    }
+    if out.changed { s.sweep() }
+    out
+}
+
+/// Builds viewport row `y` fresh.
+priv fn Screen.build(
+    mut s: Screen, t: engine.terminal.Terminal, y: u16, look: Look, fonts: app.metrics.Fonts,
+    window_bg: engine.terminal.Rgb, selected: Option<(u16, u16)>, row: Row,
+) -> Row needs { ui.WindowHost } {
+    let wrapped = t.viewport_row(y).wrapped()
+    let out = row
+    s.builder.scan(t, y, look, fonts, window_bg, selected, s.hits)
+    if s.split_background {
+        let slot = s.slot()
+        s.builder.take_background(mut s.store[slot], look.cell_alpha)
+        out.background = .Some(slot)
+    }
+    out.grid = s.slot()
+    s.builder.grid_row(mut s.store[out.grid], look.metrics, wrapped, look.cell_alpha)
+    out.standalone = !wrapped && !s.builder.visual.is_on()
+    out
+}
+
+/// What each viewport row draws, from the rows just synced.
+priv fn Screen.arrange(mut s: Screen) {
+    s.grid.clear()
+    s.backgrounds.clear()
+    s.doubles.clear()
+    for y in 0..s.rows.len() {
+        let r = s.rows[y]
+        if r.size is .Single {
+            if r.background is .Some(b) { s.backgrounds.push(b) }
+            s.grid.push(r.grid)
+            continue
+        }
+        s.grid.push(BLANK)
+        if s.split_background { s.backgrounds.push(BLANK) }
+        s.doubles.push(Double { row: y.to_u16(), size: r.size, grid: r.grid, background: r.background })
+    }
+}
+
+/// Moves the previous rows that left the screen into `recent`, newest first, keeping at
+/// most a screenful; all of them go when the width changed (no row of the old width fits).
+priv fn Screen.keep_recent(mut s: Screen, resized: bool) {
+    if resized { s.recent.clear(); s.prev.clear(); return }
+    s.shown.clear()
+    for r in s.rows { s.shown.insert(r.key) }
+    for r in s.recent { s.shown.insert(r.key) }
+    let kept: Vec<Row> = Vec.with_capacity(s.rows.len())
+    for r in s.prev {
+        if kept.len() < s.rows.len() && !s.shown.contains(r.key) {
+            s.shown.insert(r.key)
+            kept.push(r)
+        }
+    }
+    for r in s.recent { if kept.len() < s.rows.len() { kept.push(r) } }
+    s.recent = move kept
+    s.prev.clear()
+}
+
+/// A row already built with `key`: a previous one, trying the displacement the last match had
+/// first, else one that left the screen.
+priv fn Screen.find(mut s: Screen, key: u64, y: u64, mut guess: i64) -> Option<Row> {
+    let at = y.to_i64() + guess
+    if at >= 0 && at.to_u64() < s.prev.len() && s.prev[at.to_u64()].key == key { return .Some(s.prev[at.to_u64()]) }
+    if s.previous_keys.is_empty() { for i in 0..s.prev.len() { s.previous_keys.insert(s.prev[i].key, i) } }
+    if s.previous_keys.get_cloned(key) is .Some(i) {
+        guess = i.to_i64() - y.to_i64()
+        return .Some(s.prev[i])
+    }
+    for i in 0..s.recent.len() {
+        if s.recent[i].key == key {
+            let row = s.recent[i]
+            let _ = try s.recent.remove_copy(i)
+            return .Some(row)
+        }
+    }
+    .None
+}

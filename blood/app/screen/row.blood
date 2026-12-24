@@ -1,0 +1,521 @@
+/// One row as the window draws it, read from the terminal's cells into reused buffers: a line of
+/// narrow glyphs with colour, weight and italic spans, background fills, cells pinned to their
+/// columns (wide characters, clusters, glyphs whose advance isn't one cell), and decorations and
+/// box drawing as vector shapes; and the fingerprint that finds a row already built.
+namespace app.screen
+
+/// Kitty's Unicode placeholder for images (shown by the image layer).
+const PLACEHOLDER: u32 = 0x10eeee
+
+/// A cell's look, resolved once per style change along a row.
+@derive(Copy)
+struct Pen {
+    fg: engine.terminal.Rgb
+    bg: engine.terminal.Rgb
+    underline: engine.terminal.Rgb
+    attrs: engine.style.Attrs
+}
+
+/// The look of cells with style `id`.
+priv fn pen_of(t: engine.terminal.Terminal, id: engine.style.StyleId) -> Pen {
+    let s = t.style(id)
+    let (fg, bg) = app.colors.resolve(s, t.palette(), t.reverse_video())
+    let underline = if s.underline_color is .Default { fg } else { app.colors.ink(t.palette(), s.underline_color, fg) }
+    Pen { fg, bg, underline, attrs: s.attrs }
+}
+
+/// `c`, at half its strength when the pen is faint.
+priv fn Pen.paint(p: Pen, c: engine.terminal.Rgb) -> ui.Color {
+    ui.Color { a: if p.attrs.contains(engine.style.Attrs.FAINT) { 0.5 } else { 1.0 }, ..app.colors.color(c) }
+}
+
+priv fn rgb_word(c: engine.terminal.Rgb) -> u64 { c.r.to_u64() << 16 | c.g.to_u64() << 8 | c.b.to_u64() }
+
+/// Identity of a span: glyphs that share it draw in one run.
+@derive(Copy, Eq)
+struct SpanKey { fg: engine.terminal.Rgb, faint: bool, bold: bool, italic: bool }
+
+@derive(Copy)
+struct Run { start: u64, end: u64, col: u16, key: SpanKey, color: ui.Color }
+
+@derive(Copy, Eq)
+enum Line { Under(engine.style.Underline), Strike, Over }
+
+@derive(Copy)
+struct Deco { kind: Line, start: u16, end: u16, color: ui.Color }
+
+@derive(Copy)
+struct Pin {
+    col: u16
+    width: u16
+    /// Bytes of `pin_text`.
+    start: u64
+    end: u64
+    /// The first character, which decides whether a neighbour joins it.
+    first: u32
+    /// A Nerd Font icon: drawn in `Metrics.icons`.
+    icon: bool
+    bold: bool
+    italic: bool
+    color: ui.Color
+    /// The font size that fits its ink in its cells.
+    size: f32 = 0.0
+}
+
+const CLOSED: [Option<Deco>; 3] = [.None; 3]
+
+/// Reusable buffers for one row, and what the font can draw in the shared line.
+pub struct Builder {
+    text: str = ""
+    spans: Vec<Span> = []
+    run: Option<Run> = .None
+    fills: Vec<(u16, u16, engine.terminal.Rgb)> = []
+    pins: Vec<Pin> = []
+    pin_text: str = ""
+    decos: Vec<Deco> = []
+    open: [Option<Deco>; 3] = CLOSED
+    boxes: Vec<(u16, u32, ui.Color)> = []
+    /// Non-ASCII characters by whether the font draws them one cell wide.
+    fits: Map<u32, bool> = Map.new()
+    /// Pinned text by its width in cells less one, then by the font size that fits its ink in
+    /// those cells (a symbol from a fallback font can be wider than the cells it covers).
+    sizes: Vec<Map<str, f32>> = []
+    size_bytes: u64 = 0
+    /// The display order of the row being built.
+    visual: Visual = Visual {}
+}
+
+/// Drops what was measured with the fonts in use until now.
+pub fn Builder.forget_measures(mut b: Builder) {
+    b.fits.clear()
+    b.sizes.clear()
+    b.size_bytes = 0
+}
+
+/// Reads viewport row `y` into the buffers.
+pub fn Builder.scan(
+    mut b: Builder, t: engine.terminal.Terminal, y: u16, look: Look, fonts: app.metrics.Fonts,
+    window_bg: engine.terminal.Rgb, selected: Option<(u16, u16)>, hits: [(u16, u16, bool)],
+) needs { ui.WindowHost } {
+    b.text.clear()
+    b.spans.clear()
+    b.run = .None
+    b.fills.clear()
+    b.pins.clear()
+    b.pin_text.clear()
+    b.decos.clear()
+    b.open = CLOSED
+    b.boxes.clear()
+    let row = t.viewport_row(y)
+    let cells = row.cells()
+    let cols = t.cols()
+    let link = look.link_columns(t.viewport_line(y), cols)
+    let style = engine.style.StyleId.DEFAULT
+    let base = pen_of(t, style)
+    // `vx` is the column drawn at, `x` the cell drawn there: the same but in right-to-left rows.
+    let vx: u16 = 0
+    while vx < cols {
+        let x = b.visual.logical(vx)
+        let cell = cell_at(cells, x)
+        let flags = cell.flags()
+        if style != cell.style() {
+            style = cell.style()
+            base = pen_of(t, style)
+        }
+        if flags.contains(engine.cell.CellFlags.WIDE_SPACER) { vx += 1; continue }
+        let width: u16 = if flags.contains(engine.cell.CellFlags.WIDE) { std.num.min(2, cols - vx) } else { 1 }
+        let sel = if selected is .Some(s) { x < s.1 && x + width > s.0 } else { false }
+        let hit = hit_at(hits, x, width)
+        let pen = base
+        let bg = base.bg
+        if hit is .Some(current) && look.search is .Some(f) {
+            if current { pen.fg = f.fg }
+            bg = if current { f.current_bg } else { f.bg }
+        } else if sel {
+            if look.selection_fg is .Some(fg) { pen.fg = fg }
+            bg = look.selection_bg
+        }
+        if look.fade is .Some(f) {
+            pen.fg = f.text(pen.fg, window_bg)
+            pen.underline = f.text(pen.underline, window_bg)
+            bg = f.background(bg, window_bg)
+        }
+        if bg != window_bg { b.fill(vx, width, bg) }
+        let hovered = (flags.contains(engine.cell.CellFlags.HYPERLINK) && look.hovers(t, cell))
+            || (if link is .Some(l) { l.0 <= x && x <= l.1 } else { false })
+        b.decorate(vx, width, pen, hovered)
+        b.glyph(t, cells, cell, x, vx, width, pen, look, fonts)
+        vx += width
+    }
+    b.close_run()
+    b.fit_pins(look.metrics, fonts)
+    for slot in 0..3u64 { if b.open[slot] is .Some(d) { b.decos.push(d) } }
+    b.open = CLOSED
+}
+
+@inline
+priv fn cell_at(cells: [engine.cell.Cell], x: u16) -> engine.cell.Cell {
+    if x.to_u64() < cells.len() { cells[x.to_u64()] } else { engine.cell.Cell.BLANK }
+}
+
+/// The first match on the cell: whether it is the current one.
+priv fn hit_at(hits: [(u16, u16, bool)], x: u16, width: u16) -> Option<bool> {
+    for h in hits { if x <= h.1 && x + width > h.0 { return .Some(h.2) } }
+    .None
+}
+
+priv fn Builder.fill(mut b: Builder, x: u16, width: u16, bg: engine.terminal.Rgb) {
+    let n = b.fills.len()
+    if n > 0 && b.fills[n - 1].1 == x && b.fills[n - 1].2 == bg { b.fills[n - 1].1 = x + width }
+    else { b.fills.push((x, x + width, bg)) }
+}
+
+/// Puts the cell's character in the line, among the boxes, or in a pin of its own.
+priv fn Builder.glyph(
+    mut b: Builder, t: engine.terminal.Terminal, cells: [engine.cell.Cell], cell: engine.cell.Cell, x: u16, vx: u16,
+    width: u16, pen: Pen, look: Look, fonts: app.metrics.Fonts,
+) needs { ui.WindowHost } {
+    let hidden = pen.attrs.contains(engine.style.Attrs.INVISIBLE)
+        || (look.blink_off && pen.attrs.contains(engine.style.Attrs.BLINK))
+    if t.grapheme(cell) is .Some(cluster) {
+        // Kitty's Unicode placeholders (U+10EEEE) show their image, never a glyph.
+        let first = first_char(cluster)
+        if !hidden && first != PLACEHOLDER { b.pin(vx, width, cluster, first, pen, false) }
+        b.spaces(width)
+        return
+    }
+    let .Some(raw) = cell.char() else { b.spaces(width); return }
+    if hidden || raw == ' ' || raw == PLACEHOLDER { b.spaces(width); return }
+    let c = b.visual.glyph(raw, x)
+    if width == 1 {
+        let shape = raw >= 128 && drawn(raw, cells, x)
+        if raw < 128 || (!shape && !shapes_across(raw) && !is_pua(raw) && !(b.visual.is_on() && is_rtl(raw)) && b.one_cell(raw, look.metrics, fonts)) {
+            let start = b.text.len()
+            b.text.push_scalar(c)
+            b.extend_run(start, vx, pen)
+            return
+        }
+        if shape {
+            b.boxes.push((vx, c, pen.paint(pen.fg)))
+            b.spaces(1)
+            return
+        }
+    }
+    // A Nerd Font icon followed by a blank cell draws over both, as in kitty and Ghostty: one
+    // cell fits it at little more than half an em.
+    let wide_icon = width == 1 && is_pua(raw) && x + 1 < t.cols() && blank(cell_at(cells, x + 1))
+    b.pin(vx, if wide_icon { 2 } else { width }, std.text.from_scalar(c), c, pen, is_pua(c))
+    b.spaces(width)
+}
+
+priv fn first_char(s: str) -> u32 {
+    for c in s.chars() { let cp: u32 = c; return cp }
+    0
+}
+
+priv fn Builder.spaces(mut b: Builder, n: u16) { for _ in 0..n { b.text.push(" ") } }
+
+priv fn Builder.pin(mut b: Builder, col: u16, width: u16, text: str, first: u32, pen: Pen, icon: bool) {
+    let bold = pen.attrs.contains(engine.style.Attrs.BOLD)
+    let italic = pen.attrs.contains(engine.style.Attrs.ITALIC)
+    let color = pen.paint(pen.fg)
+    let n = b.pins.len()
+    if n > 0 {
+        let last = b.pins[n - 1]
+        if last.col + last.width == col && last.bold == bold && last.italic == italic && last.color == color {
+            // In a reordered row a right-to-left word arrives last letter first: each joining
+            // letter goes before the pinned letters to its right, so the word is pinned in
+            // logical order.
+            if b.visual.is_on() && joins(first) && joins(last.first) {
+                b.pin_text = "${b.pin_text[..last.start]}$text${b.pin_text[last.start..]}"
+                b.pins[n - 1].first = first
+                b.pins[n - 1].end = b.pin_text.len()
+                b.pins[n - 1].width += width
+                return
+            }
+            // A letter of a script that shapes across cells joins the pinned letters before it,
+            // so a word shapes as one run over all its cells.
+            if shapes_across(first) && shapes_across(last.first) {
+                b.pin_text.push(text)
+                b.pins[n - 1].end = b.pin_text.len()
+                b.pins[n - 1].width += width
+                return
+            }
+        }
+    }
+    let start = b.pin_text.len()
+    b.pin_text.push(text)
+    b.pins.push(Pin { col, width, start, end: b.pin_text.len(), first, icon, bold, italic, color })
+}
+
+/// The most text the size cache holds, in bytes with 64 for each entry.
+const CACHE_LIMIT: u64 = 512 * 1024
+
+/// Gives each pin the font size that fits its ink in its cells. The ink, not the advance,
+/// decides: a symbol from a CJK font advances a whole em but inks one cell.
+priv fn Builder.fit_pins(mut b: Builder, m: app.metrics.Metrics, fonts: app.metrics.Fonts) needs { ui.WindowHost } {
+    for i in 0..b.pins.len() {
+        let p = b.pins[i]
+        let slot = std.num.max(p.width, 1).to_u64() - 1
+        let cost = p.end - p.start + 64
+        if b.size_bytes + cost > CACHE_LIMIT {
+            b.sizes.clear()
+            b.size_bytes = 0
+        }
+        while b.sizes.len() <= slot { b.sizes.push(Map.new()) }
+        let text = b.pin_text[p.start..p.end]
+        if b.sizes[slot].get_view_str(text) is .Some(size) { b.pins[i].size = size.to_owned(); continue }
+        let size = fitted(text, p.width.to_f32() * m.cell_w, m.style.size, if p.icon { m.icons } else { m.style }, fonts)
+        if cost <= CACHE_LIMIT {
+            b.size_bytes += cost
+            b.sizes[slot].insert_str_view(text, size)
+        }
+        b.pins[i].size = size
+    }
+}
+
+priv fn fitted(text: str, span: f32, size: f32, style: app.metrics.TextStyle, fonts: app.metrics.Fonts) -> f32 needs { ui.WindowHost } {
+    let right = if fonts.ink(text, style) is .Some(r) { r.x + r.w } else { fonts.advance(text, style) }
+    if right > span + 0.5 { size * span / right } else { size }
+}
+
+/// Extends the open span over the glyph just pushed at `start`, or opens a new one.
+priv fn Builder.extend_run(mut b: Builder, start: u64, col: u16, pen: Pen) {
+    let key = SpanKey {
+        fg: pen.fg
+        faint: pen.attrs.contains(engine.style.Attrs.FAINT)
+        bold: pen.attrs.contains(engine.style.Attrs.BOLD)
+        italic: pen.attrs.contains(engine.style.Attrs.ITALIC)
+    }
+    let end = b.text.len()
+    if b.run is .Some(run) && run.key == key { b.run = .Some(Run { end, ..run }); return }
+    b.close_run()
+    b.run = .Some(Run { start, end, col, key, color: pen.paint(pen.fg) })
+}
+
+priv fn Builder.close_run(mut b: Builder) {
+    let .Some(r) = b.run else { return }
+    b.run = .None
+    b.spans.push(Span { start: r.start, end: r.end, col: r.col, bold: r.key.bold, italic: r.key.italic, color: r.color })
+}
+
+/// Underline (also under a hovered link), strikethrough and overline runs over columns
+/// `x..x + width`.
+priv fn Builder.decorate(mut b: Builder, x: u16, width: u16, pen: Pen, hovered_link: bool) {
+    let under = pen.attrs.underline()
+    if under is .None && hovered_link { under = .Single }
+    b.deco(0, x, width, if under is .None { .None } else { .Some((Line.Under(under), pen.paint(pen.underline))) })
+    b.deco(1, x, width, if pen.attrs.contains(engine.style.Attrs.STRIKE) { .Some((Line.Strike, pen.paint(pen.fg))) } else { .None })
+    b.deco(2, x, width, if pen.attrs.contains(engine.style.Attrs.OVERLINE) { .Some((Line.Over, pen.paint(pen.fg))) } else { .None })
+}
+
+priv fn Builder.deco(mut b: Builder, slot: u64, x: u16, width: u16, want: Option<(Line, ui.Color)>) {
+    if b.open[slot] is .Some(d) {
+        if want is .Some(w) && d.kind == w.0 && d.color == w.1 && d.end == x {
+            b.open[slot] = .Some(Deco { end: x + width, ..d })
+            return
+        }
+        b.decos.push(d)
+    }
+    b.open[slot] = if want is .Some(w) { .Some(Deco { kind: w.0, start: x, end: x + width, color: w.1 }) } else { .None }
+}
+
+/// Whether the font draws `c` exactly one cell wide, so it can sit in the shared line.
+priv fn Builder.one_cell(mut b: Builder, c: u32, m: app.metrics.Metrics, fonts: app.metrics.Fonts) -> bool needs { ui.WindowHost } {
+    if b.fits.get_view(c) is .Some(fits) { return fits.to_owned() }
+    if b.fits.len() > 4096 { b.fits.clear() }
+    let fits = (fonts.advance(std.text.from_scalar(c), m.style) - m.cell_w).abs() < 0.01
+    b.fits.insert(c, fits)
+    fits
+}
+
+/// Extract fills only when an image sits between the fills and glyphs.
+pub fn Builder.take_background(mut b: Builder, mut out: GridRow, alpha: f32) {
+    out.clear()
+    for f in b.fills { out.fills.push(Fill { start: f.0, end: f.1, color: ui.Color { a: alpha, ..app.colors.color(f.2) } }) }
+    b.fills.clear()
+}
+
+/// Repaint the same shaped runs and geometry in the cursor's text color.
+/// The view clips this row to the block, keeping joined scripts intact.
+pub fn Builder.block_row(mut b: Builder, mut out: GridRow, m: app.metrics.Metrics, ink: engine.terminal.Rgb) {
+    let color = app.colors.color(ink)
+    b.fills.clear()
+    for i in 0..b.spans.len() { b.spans[i].color = color }
+    for i in 0..b.pins.len() { b.pins[i].color = color }
+    for i in 0..b.boxes.len() { b.boxes[i].2 = color }
+    for i in 0..b.decos.len() { b.decos[i].color = color }
+    b.grid_row(mut out, m, false, 1.0)
+}
+
+/// Writes the row the buffers hold into `out`, as the window draws it.
+pub fn Builder.grid_row(b: Builder, mut out: GridRow, m: app.metrics.Metrics, wrapped: bool, cell_alpha: f32) {
+    out.clear()
+    out.wraps = wrapped
+    out.text.push(b.text)
+    out.pinned.push(b.pin_text)
+    for s in b.spans { out.spans.push(s) }
+    for f in b.fills { out.fills.push(Fill { start: f.0, end: f.1, color: ui.Color { a: cell_alpha, ..app.colors.color(f.2) } }) }
+    for p in b.pins {
+        let base = if p.icon { m.icons } else { m.style }
+        let style = app.metrics.TextStyle {
+            size: p.size, weight: if p.bold { 700.0 } else { base.weight }, italic: p.italic, tracking: 0.0, ..base
+        }
+        out.cells.push(PinnedCell { start: p.start, end: p.end, col: p.col, width: p.width, style, color: p.color })
+    }
+    for x in b.boxes { app.boxdraw.draw(mut out.over, x.1, x.0.to_f32() * m.cell_w, m.cell_w, m.cell_h, m.stroke, x.2) }
+    for d in b.decos { decoration(mut out.over, d, m) }
+}
+
+/// Empties the row for another, keeping its buffers.
+pub fn GridRow.clear(mut r: GridRow) {
+    r.text.clear()
+    r.pinned.clear()
+    r.spans.clear()
+    r.fills.clear()
+    r.cells.clear()
+    r.over.ops.clear()
+    r.wraps = false
+}
+
+/// Whether `c` is a Private Use Area character: Nerd Font icons and other icon fonts.
+priv fn is_pua(c: u32) -> bool {
+    (c >= 0xe000 && c <= 0xf8ff) || (c >= 0xf0000 && c <= 0xffffd) || (c >= 0x100000 && c <= 0x10fffd)
+}
+
+/// Whether `cell` shows nothing: empty or a space, on its own.
+priv fn blank(cell: engine.cell.Cell) -> bool {
+    let shows = if cell.char() is .Some(c) { c != ' ' } else { false }
+    !shows && !cell.flags().intersects(engine.cell.CellFlags.GRAPHEME.union(engine.cell.CellFlags.WIDE))
+}
+
+/// Whether `c` belongs to a script whose words shape across their cells: the Brahmic scripts of
+/// South and Southeast Asia, where a vowel sign takes a cell of its own but draws on its
+/// consonant, and consonants join into conjuncts.
+priv fn shapes_across(c: u32) -> bool {
+    if c < 0x0900 { return false }
+    c <= 0x0dff // Devanagari to Sinhala
+        || (c >= 0x0e00 && c <= 0x0fff) // Thai, Lao, Tibetan
+        || (c >= 0x1000 && c <= 0x109f) // Myanmar
+        || (c >= 0x1780 && c <= 0x17ff) // Khmer
+        || (c >= 0x1900 && c <= 0x1aaf) // Limbu to Tai Tham
+        || (c >= 0x1b00 && c <= 0x1c4f) // Balinese to Lepcha
+        || (c >= 0xa800 && c <= 0xa82f) // Syloti Nagri
+        || (c >= 0xa840 && c <= 0xa8ff) // Phags-pa, Saurashtra, Devanagari Extended
+        || (c >= 0xa980 && c <= 0xaaff) // Javanese to Tai Viet
+        || (c >= 0xabc0 && c <= 0xabff) // Meetei Mayek
+        || (c >= 0x11000 && c <= 0x11fff) // Brahmi and the other historic Indic scripts
+}
+
+/// Draws one decoration run in row points.
+priv fn decoration(mut shape: app.boxdraw.Shape, d: Deco, m: app.metrics.Metrics) {
+    let x0 = d.start.to_f32() * m.cell_w
+    let x1 = d.end.to_f32() * m.cell_w
+    let t = m.stroke
+    let .Under(under) = d.kind else {
+        shape.rect(x0, if d.kind is .Strike { m.strike } else { m.overline }, x1 - x0, t, d.color)
+        return
+    }
+    match under {
+        .Double => {
+            let y = std.f32.min(m.underline, m.cell_h - 3.0 * t)
+            shape.rect(x0, y, x1 - x0, t, d.color)
+            shape.rect(x0, y + 2.0 * t, x1 - x0, t, d.color)
+        }
+        .Curly => {
+            let amp = t * 1.5
+            let y = std.f32.min(m.underline, m.cell_h - amp - t)
+            let step = std.f32.max(m.cell_w / 2.0, 1.0)
+            let n = std.f32.ceil((x1 - x0) / step).to_u64()
+            let points: Vec<[f32; 2]> = Vec.with_capacity(n + 1)
+            for i in 0..n + 1 { points.push([std.f32.min(x0 + i.to_f32() * step, x1), if i % 2 == 0 { y } else { y + amp }]) }
+            shape.stroke(move points, t, d.color)
+        }
+        .Dotted | .Dashed => {
+            let on = if under is .Dotted { t } else { m.cell_w * 0.5 }
+            let gap = if under is .Dotted { t } else { m.cell_w * 0.25 }
+            let x = x0
+            while x < x1 {
+                shape.rect(x, m.underline, std.f32.min(on, x1 - x), t, d.color)
+                x += on + gap
+            }
+        }
+        _ => shape.rect(x0, m.underline, x1 - x0, t, d.color),
+    }
+}
+
+/// Hash of what viewport row `y` shows apart from the selection: every cell, the resolved
+/// colours and attributes of its style, grapheme clusters, the hovered link's cells, whether
+/// the row wraps and, when it has blinking text, the blink's phase. Cheap next to building the
+/// row, so moved rows are found without building. Also says whether the row blinks.
+priv fn fingerprint(t: engine.terminal.Terminal, y: u16, look: Look) -> (u64, u64, bool) {
+    let row = t.viewport_row(y)
+    let cells = row.cells()
+    let cols = t.cols()
+    let wraps: u64 = if row.wrapped() { 1 } else { 0 }
+    let h = mix(SEED, wraps << 32 | cols.to_u64() | size_code(row.line_size()) << 40)
+    let effects = SEED
+    let style: Option<engine.style.StyleId> = .None
+    let blink = false
+    let blinks = false
+    for x in 0..cols {
+        let cell = cell_at(cells, x)
+        let flags = cell.flags()
+        h = mix(h, cell.content().to_u64() | flags.bits.to_u64() << 32 | cell.style().id.to_u64() << 46)
+        if style != .Some(cell.style()) {
+            style = .Some(cell.style())
+            let pen = pen_of(t, cell.style())
+            blink = pen.attrs.contains(engine.style.Attrs.BLINK) && !pen.attrs.contains(engine.style.Attrs.INVISIBLE)
+            h = mix(h, rgb_word(pen.fg) << 24 | rgb_word(pen.bg))
+            h = mix(h, rgb_word(pen.underline) << 16 | pen.attrs.bits().to_u64())
+        }
+        if blink && !cell.is_empty() { blinks = true }
+        if flags.contains(engine.cell.CellFlags.GRAPHEME) && t.grapheme(cell) is .Some(cluster) {
+            for i in 0..cluster.len() { h = mix(h, cluster.byte(i).to_u64()) }
+        }
+        if flags.contains(engine.cell.CellFlags.HYPERLINK) && look.hovers(t, cell) { effects = mix(effects, x.to_u64() | 1 << 40) }
+    }
+    if blinks { effects = mix(effects, (if look.blink_off { 1u64 } else { 0u64 }) | 1 << 41) }
+    (h, effects, blinks)
+}
+
+priv fn size_code(size: engine.grid.LineSize) -> u64 {
+    match size { .Single => 0, .DoubleWidth => 1, .DoubleHeightTop => 2, .DoubleHeightBottom => 3 }
+}
+
+/// Whether cell `x` (holding `c`) is drawn as shapes. Braille is, in a run of three cells or
+/// more (graphs, plots), so it joins across cells; a spinner of one or two cells keeps the
+/// font's dots.
+priv fn drawn(c: u32, cells: [engine.cell.Cell], x: u16) -> bool {
+    if !app.boxdraw.covers(c) { return false }
+    if !is_braille(c) { return true }
+    let x = x.to_u64()
+    let run: u64 = 1
+    let at = x
+    while at > 0 && x - at < 2 && braille_at(cells, at - 1) { at -= 1; run += 1 }
+    at = x + 1
+    while at < cells.len() && at - x <= 2 && braille_at(cells, at) { at += 1; run += 1 }
+    run >= 3
+}
+
+priv fn is_braille(c: u32) -> bool { c >= 0x2800 && c <= 0x28ff }
+
+priv fn braille_at(cells: [engine.cell.Cell], x: u64) -> bool { if cells[x].char() is .Some(c) { is_braille(c) } else { false } }
+
+/// Where the hash of a row's words starts.
+const SEED: u64 = 0x243f_6a88_85a3_08d3
+
+/// One step of a 64-bit hash (wyhash's folded multiply).
+@inline
+priv fn mix(a: u64, b: u64) -> u64 {
+    let x = a ^ 0xa076_1d64_78bd_642f
+    let y = b ^ 0xe703_7ed1_a0b4_28db
+    x.wrapping_mul(y) ^ x.mul_hi(y)
+}
+
+/// The shared line, and the pins as `column+width text;`, for tests.
+pub fn Builder.contents(b: Builder) -> (str, str) {
+    let pins = ""
+    for p in b.pins { pins.push("${p.col}+${p.width} ${b.pin_text[p.start..p.end]};") }
+    (b.text.clone(), pins)
+}

@@ -58,6 +58,35 @@ pub struct Visual {
     mirrored: Vec<bool> = []
 }
 
+/// Reads viewport row `y`'s order. Returns a hash of it when the row is reordered: its look
+/// depends on the rest of its paragraph, so the row's key includes it.
+pub fn Visual.read(mut v: Visual, mut t: engine.terminal.Terminal, y: u16) -> Option<u64> {
+    let cols = t.cols()
+    let .Some(row) = t.visual_row(y) else {
+        v.on = false
+        return .None
+    }
+    v.on = true
+    v.logical.clear()
+    v.mirrored.clear()
+    let key: u64 = 0x9e37_79b9_7f4a_7c15
+    for x in 0..cols {
+        let mirrored = row.is_mirrored(x)
+        v.logical.push(row.logical(x))
+        v.mirrored.push(mirrored)
+        key = (key ^ (row.logical(x).to_u64() | (if mirrored { 1u64 << 16 } else { 0u64 }))).wrapping_mul(0x0000_0100_0000_01b3)
+    }
+    .Some(key)
+}
+
+/// The cursor at its cell's visual column, its I-beam on the right side of a right-to-left cell.
+priv fn place(mut t: engine.terminal.Terminal, mut caret: app.caret.Caret) {
+    if t.visual_row(caret.row) is .Some(row) {
+        caret.rtl = row.is_rtl(caret.col)
+        caret.col = row.visual(caret.col)
+    }
+}
+
 pub fn Visual.is_on(v: Visual) -> bool { v.on }
 
 /// The logical column drawn at visual column `x`.
@@ -105,4 +134,55 @@ test "box drawing mirrors horizontally" {
 test "arabic letters join and hebrew letters stand alone" {
     assert joins(0x0633) && joins(0x07ca) && !joins(0x05e9) && !joins(0x0793) && !joins('a')
     assert is_rtl(0x05e9) && is_rtl(0x0661) && !is_rtl('1')
+}
+
+/// The shared line and pins of row 0 after `bytes`, on 12 columns.
+priv fn laid(bytes: str) -> (str, str) needs { ui.WindowHost } {
+    let t = engine.terminal.Terminal.new(engine.terminal.TerminalOptions { cols: 12, rows: 2, sip: engine.intern.fixed_key() })
+    t.feed(std.bytes.of_str(bytes))
+    let fonts = app.metrics.Fonts {}
+    let m = app.metrics.Metrics.measure(engine.config.Config.default(), 1.0, mut fonts)
+    let b = Builder {}
+    let _ = b.visual.read(mut t, 0)
+    b.scan(t, 0, Look { metrics: m }, fonts, engine.terminal.Rgb {}, .None, [])
+    b.contents()
+}
+
+test "left to right rows are untouched" {
+    provide { ui.WindowHost } { assert laid("hello (x)") == ("hello (x)   ", "") }
+}
+
+test "a right to left word is pinned in logical order where it shows" {
+    // "ab سلام!" in a left-to-right paragraph: the Arabic word shows reversed in columns 3-6,
+    // pinned whole and in logical order so it joins; "!" stays after it.
+    provide { ui.WindowHost } {
+        assert laid("ab \u{633}\u{644}\u{627}\u{645}!") == ("ab     !    ", "3+4 \u{633}\u{644}\u{627}\u{645};")
+    }
+}
+
+test "hebrew letters keep a cell each" {
+    provide { ui.WindowHost } {
+        assert laid("ab \u{5e9}\u{5dc}\u{5d5}\u{5dd}").1 == "3+1 \u{5dd};4+1 \u{5d5};5+1 \u{5dc};6+1 \u{5e9};"
+    }
+}
+
+test "hebrew with marks and mirrored brackets" {
+    // A right-to-left paragraph: "שָׁ(ל)" shows as ")ל(שָׁ" from the right edge, the brackets
+    // drawn mirrored.
+    provide { ui.WindowHost } {
+        assert laid("\x1b[2 k\u{5e9}\u{5b8}\u{5c1}(\u{5dc})") == ("        ( ) ", "9+1 \u{5dc};11+1 \u{5e9}\u{5b8}\u{5c1};")
+    }
+}
+
+test "arabic digits keep their order" {
+    // Arabic-Indic digits after an Arabic word read left to right; each is pinned.
+    provide { ui.WindowHost } { assert laid("\u{628} \u{661}\u{662}").1 == "0+1 \u{661};1+1 \u{662};3+1 \u{628};" }
+}
+
+test "box drawing mirrors under DECSET 2500" {
+    let t = engine.terminal.Terminal.new(engine.terminal.TerminalOptions { cols: 4, rows: 1, sip: engine.intern.fixed_key() })
+    t.feed(std.bytes.of_str("\x1b[?2500h\x1b[2 k\u{5d0}\u{250c}"))
+    let v = Visual {}
+    let _ = v.read(mut t, 0)
+    assert v.glyph(0x250c, 1) == 0x2510 && v.glyph('(', 1) == ')' && v.glyph('a', 0) == 'a'
 }
