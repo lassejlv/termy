@@ -56,6 +56,8 @@ pub struct Window {
     priv defer_encode: bool = false
     /// True when the latest onscreen `present_frame` carried bit 0 (`active`); unaffected by offscreen submits.
     priv last_onscreen_active: bool = false
+    /// Termy: how many frames went to the screen, for its frame timings.
+    frames_shown: u64 = 0
 }
 
 priv fn new_window_shell(move core: ui.engine.ShellCore, mode: ui.SurfaceMode, caps: ui.Capabilities) -> ui.Window {
@@ -1278,7 +1280,7 @@ priv fn flush_with_flags(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.Fr
     let icons = sh.core.fb.icons.len()
     let args = sh.core.present_args(eff_kind, active)
     sh.core.last_present_flags = args.flags | extra_flags
-    if onscreen { sh.last_onscreen_active = active }
+    if onscreen { sh.last_onscreen_active = active; sh.frames_shown += 1 }
     let prev = ui.WindowHost.gpu_fence(sh.core.host_handle(), 0)
     let frame_text: [u8] = if sh.core.fb.text.len() > 0u64 { sh.core.fb.text.view_of() } else { text_bytes }
     let us = ui.WindowHost.present_frame(

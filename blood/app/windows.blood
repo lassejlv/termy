@@ -18,6 +18,8 @@ struct Open {
     state: ui.WindowState = ui.WindowState {}
     /// `Fonts.registered`, as the toolkit was last told.
     fonts: u64 = 0
+    /// `Window.frames_shown`, as last seen.
+    frames: u64 = 0
     /// The root was given the keyboard once it was there to take it.
     keyboard: bool = false
     /// Where the input method composes, as last told.
@@ -27,7 +29,15 @@ struct Open {
 const NOWHERE: (f32, f32) = (-1.0, -1.0)
 
 /// Every window of the process.
-pub struct App { windows: Vec<Open> = [], next: u32 = 1, started: u64 = 0, system: app.platform.System = app.platform.System {} }
+pub struct App { windows: Vec<Open> = [], next: u32 = 1, started: u64 = 0, system: app.platform.System = app.platform.System {}
+    /// The window that last had the keyboard: later launches go to it.
+    front: u32 = 1
+    /// When this turn's first message came.
+    turned: u64 = 0
+    relaunch: bool = false
+    /// The first frame was drawn.
+    drew: bool = false
+}
 
 pub fn App.open(mut a: App, move term: Term) needs { app.tx.Sys } {
     let t = move term
@@ -75,7 +85,9 @@ priv fn turn(mut a: App, from: Option<u32>, move msg: Msg, now: u64, mut cmds: u
         let woken = msg is .Wake
         let typed = msg is .Input { .. } || (woken && a.windows[i].keyboard)
         if woken { a.windows[i].keyboard = true }
+        if a.turned == 0 { a.turned = now }
         a.deliver(i, move msg, now)
+        if a.windows[i].term.focused { a.front = id }
         if !typed { cmds.focus(ui.key(app.view.ROOT)) }
         if a.windows[i].tx.full_screen { cmds.fullscreen(); a.windows[i].tx.full_screen = false }
         return
@@ -87,7 +99,10 @@ priv fn App.deliver(mut a: App, i: u64, move msg: Msg, now: u64) needs { app.tx.
     a.windows[i].tx.clock = (now - a.started).to_f64() / 1.0e9
     let queued: Vec<Msg> = if msg is .Wake && a.windows[i].term.handle is .Some(h) { h.take() } else { [] }
     on(mut a.windows[i].term, move msg, mut a.windows[i].tx)
-    for m in move queued { on(mut a.windows[i].term, move m, mut a.windows[i].tx) }
+    for m in move queued {
+        let to = if m is .Launched { .. } { a.place(a.front) ?? i } else { i }
+        on(mut a.windows[to].term, move m, mut a.windows[to].tx)
+    }
     a.windows[i].term.fit()
     // Every message polls, and a poll asks again for each wake that still matters.
     a.windows[i].due = if a.windows[i].tx.wake is .Some(after) { .Some(now + (std.num.max(after, 0.0) * 1.0e9).to_u64()) } else { .None }
@@ -96,7 +111,7 @@ priv fn App.deliver(mut a: App, i: u64, move msg: Msg, now: u64) needs { app.tx.
 
 /// Runs the windows until the last one closes. Status 2 when the machine has no display or Vulkan
 /// driver.
-pub fn run(move config: engine.config.Config, move notice: Option<app.reload.Notice>, move launches: Vec<server.desktop.Launch>, move system: app.platform.System) -> u8
+pub fn run(move config: engine.config.Config, move notice: Option<app.reload.Notice>, move launches: Vec<server.desktop.Launch>, move system: app.platform.System, claim: Option<app.platform.instance.Claim>, start: engine.time.Instant) -> u8
     needs { app.tx.Sys }
 {
     let r = ui.app.Runner.open<u32, Msg>()
@@ -110,10 +125,17 @@ pub fn run(move config: engine.config.Config, move notice: Option<app.reload.Not
         term.notice = std.mem.take(mut notice)
         a.open(move term)
     }
+    // The links and files this launch itself was given.
+    let (urls, paths) = app.platform.instance.sort(std.os.args())
+    if a.windows[0].term.handle is .Some(h) {
+        if !urls.is_empty() { h.send(.Note { note: .OpenUrls { urls: move urls } }) }
+        if !paths.is_empty() { h.send(.Note { note: .OpenFiles { paths: move paths } }) }
+    }
     a.place_next()
     while r.next(mut a, { a, mut sh => shell(a, mut sh) }, { id, a, mut v =>
         if a.place(id) is .Some(i) { app.view.view(a.windows[i].term, mut v) }
     }, { mut a, from, move msg, mut cmds => turn(mut a, from, move msg, std.sys.Clock.now(), mut cmds) }) {
+        for i in 0..a.windows.len() { a.drawn(i, start, mut r) }
         let i: u64 = 0
         while i < a.windows.len() {
             if !a.windows[i].ready && !r.is_open(a.windows[i].id) {
@@ -124,12 +146,15 @@ pub fn run(move config: engine.config.Config, move notice: Option<app.reload.Not
         }
         if a.windows.is_empty() { r.request_quit() }
         a.place_next()
+        a.turned = 0
     }
     while a.windows.try_pop() is .Some(w) {
         let Open { term, .. } = move w
         term.close()
     }
     app.platform.placement.flush(a.system)
+    if claim is .Some(c) { app.platform.instance.release(c, a.system) }
+    if a.relaunch { app.platform.instance.relaunch() }
     std.mem.take(mut a.system).close()
     0u8
 }
@@ -184,7 +209,8 @@ priv fn App.settle(mut a: App, i: u64, mut r: ui.app.Runner<u32, Msg>) -> bool n
         let _ = r.with_window(id) { mut sh => sh.fontset_rev += 1 }
         r.invalidate(id)
     }
-    let app.tx.Tx { quit, close, open, tabs, .. } = move tx
+    let app.tx.Tx { quit, relaunch, close, open, tabs, .. } = move tx
+    if relaunch { a.relaunch = true }
     let apart: Option<u32> = .None
     for asked in move tabs {
         let app.native_tabs.Opening { launch, apart: away, focus } = move asked
@@ -203,7 +229,7 @@ priv fn App.settle(mut a: App, i: u64, mut r: ui.app.Runner<u32, Msg>) -> bool n
         term.launch = .Some(move launch)
         a.open(move term)
     }
-    if quit { r.request_quit() }
+    if quit || relaunch { r.request_quit() }
     if !close { return true }
     let Open { term, .. } = a.windows.remove(i) catch { std.NotFound {} => return true }
     term.close()
@@ -257,6 +283,27 @@ priv fn App.show_pointer(mut a: App, i: u64, mut r: ui.app.Runner<u32, Msg>) nee
         a.windows[i].ime = at
         let rect = ui.Rect.new(at.0, at.1, p.metrics.cell_w, p.metrics.cell_h)
         let _ = r.with_window(id) { mut sh => let _ = sh.set_ime_cursor(ui.ImeCursor.at(rect, 0u32, 0u32)) }
+    }
+}
+
+/// Counts the window's frame, when this turn drew one.
+priv fn App.drawn(mut a: App, i: u64, start: engine.time.Instant, mut r: ui.app.Runner<u32, Msg>) needs { app.tx.Sys } {
+    let frames = a.windows[i].frames
+    let _ = r.with_window(a.windows[i].id) { mut sh => frames = sh.frames_shown }
+    if frames == a.windows[i].frames { return }
+    a.windows[i].frames = frames
+    if !a.drew {
+        a.drew = true
+        app.trace.first_frame(start)
+    }
+    if move std.mem.take(mut a.windows[i].term.trace) is .Some(t) {
+        t.drawn()
+        a.windows[i].term.trace = .Some(move t)
+    }
+    if a.windows[i].term.extras.meter is .Some(meter) {
+        let meter = meter
+        meter.frame(if a.turned == 0 { 0 } else { std.sys.Clock.now() - a.turned })
+        a.windows[i].term.extras.meter = .Some(meter)
     }
 }
 

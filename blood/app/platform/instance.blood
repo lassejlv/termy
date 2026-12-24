@@ -1,0 +1,452 @@
+/// One running process per app (Rune's `single_instance`), and starting the app again
+/// (`Tx::relaunch`).
+///
+/// The first process binds a socket in the user's runtime folder
+/// (`$XDG_RUNTIME_DIR/rune-instance-<id>.sock`); a later one sends it its arguments and folder and
+/// exits. A socket left by a process that died, or held by one that doesn't answer, is taken over.
+/// Launches claim one at a time, under a lock beside the socket. The messages are Rune's, so a
+/// launch of either Termy reaches the other. macOS keeps one process per app bundle itself; one
+/// started outside a bundle claims the socket as Linux does.
+namespace app.platform.instance
+
+const MAGIC_V2: str = "rune-instance 2\0"
+const MAGIC_V3: str = "rune-instance 3\0"
+const MAGIC_LEN: u64 = 16
+const HEAD_LEN: u64 = 20
+const ID_ARG: str = "--rune-launch-id="
+const TOKEN_ARG: str = "--rune-activation-token="
+const TAG_ID: u8 = 1
+const TAG_TOKEN: u8 = 2
+const TAG_CWD: u8 = 3
+const TAG_ARG: u8 = 4
+
+/// The running process took the launch.
+const ACCEPTED: u8 = 'A'
+/// The running process quits: the launch claims the instance once it lets go.
+const QUITTING: u8 = 'Q'
+/// How long a launch waits for the running process to answer before it takes its place.
+const ANSWER_WITHIN: u64 = 50_000_000
+/// The most a launch's arguments may take.
+const MAX_MESSAGE: u64 = 1 << 20
+const REACH_FOR: u64 = 5_000_000_000
+/// How long a launch waits for a quitting process to let go of the name, or to exit.
+const HANDED_WAIT: u64 = 10_000_000_000
+/// How many acted-on launch ids the running process remembers.
+const IDS_KEPT: u64 = 64
+/// `sockaddr_un`'s path, without its NUL.
+const PATH_MAX: u64 = if std.os.macos() { 103 } else { 107 }
+
+const AFTER: str = "RUNE_RELAUNCH_AFTER"
+const HANDED: str = "RUNE_INSTANCE_HANDED"
+
+/// A later launch, as the wire has it: paths and arguments need not be UTF-8.
+@derive(Eq, Show, Default)
+pub struct Launch { id: Option<str> = .None, token: Option<str> = .None, cwd: Option<Vec<u8>> = .None, args: Vec<Vec<u8>> = [] }
+
+priv fn owned(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    out.push_bytes(bytes)
+    out
+}
+
+priv fn record(mut out: Vec<u8>, tag: u8, payload: [u8]) {
+    out.push(tag)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(payload)
+}
+
+pub fn encode(l: Launch) -> Vec<u8> {
+    let body: Vec<u8> = []
+    if l.id is .Some(id) && !id.is_empty() { record(mut body, TAG_ID, std.bytes.of_str(id)) }
+    if l.token is .Some(token) && !token.is_empty() { record(mut body, TAG_TOKEN, std.bytes.of_str(token)) }
+    if l.cwd is .Some(cwd) && !cwd.is_empty() { record(mut body, TAG_CWD, cwd) }
+    for arg in l.args { record(mut body, TAG_ARG, arg) }
+    let out: Vec<u8> = Vec.with_capacity(HEAD_LEN + body.len())
+    out.push_bytes(std.bytes.of_str(MAGIC_V3))
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body)
+    out
+}
+
+/// Reads a v3 body; none when it is cut short or its id or token is not UTF-8. Unknown tags are
+/// skipped.
+pub fn decode_v3(body: [u8]) -> Option<Launch> {
+    let l = Launch {}
+    let i: u64 = 0
+    while i < body.len() {
+        if body.len() - i < 5 { return .None }
+        let tag = body[i]
+        let len = std.bytes.load_u32_le(body, i + 1).to_u64()
+        let start = i + 5
+        if len > body.len() - start { return .None }
+        let payload = body[start..start + len]
+        if tag == TAG_ID || tag == TAG_TOKEN {
+            let text = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => return .None }
+            if !text.is_empty() {
+                if tag == TAG_ID && l.id is .None { l.id = .Some(text.clone()) }
+                if tag == TAG_TOKEN && l.token is .None { l.token = .Some(text.clone()) }
+            }
+        }
+        if tag == TAG_CWD && l.cwd is .None && len > 0 { l.cwd = .Some(owned(payload)) }
+        if tag == TAG_ARG { l.args.push(owned(payload)) }
+        i = start + len
+    }
+    .Some(l)
+}
+
+/// Reads a v2 body: UTF-8 strings with a NUL between them.
+pub fn decode_v2(body: [u8]) -> Option<Launch> {
+    let text = std.text.from_utf8_slice(body) catch { std.Malformed { .. } => return .None }
+    let l = Launch {}
+    for part in text.split("\0") {
+        if part.is_empty() { continue }
+        if part.starts_with(ID_ARG) {
+            if l.id is .None && part.len() > ID_ARG.len() { l.id = .Some(part[ID_ARG.len()..].clone()) }
+        } else if part.starts_with(TOKEN_ARG) {
+            if l.token is .None && part.len() > TOKEN_ARG.len() { l.token = .Some(part[TOKEN_ARG.len()..].clone()) }
+        } else { l.args.push(owned(std.bytes.of_str(part))) }
+    }
+    .Some(l)
+}
+
+/// Whether `arg` is a link of Termy's own: `termy://`, in any case.
+priv fn is_link(arg: str) -> bool { arg.len() >= 8 && std.text.eq_ignore_ascii_case(arg[..8], "termy://") }
+
+/// A launch's `termy://` links and its `file://` URIs as paths (what a desktop entry's `%U` passes
+/// for a file), in order. The rest stays an argument.
+pub fn sort(args: [str]) -> (Vec<str>, Vec<str>) {
+    let links: Vec<str> = []
+    let files: Vec<str> = []
+    for arg in args {
+        if is_link(arg) { links.push(arg.clone()) }
+        else if std.os.linux() && file_path(arg) is .Some(path) { files.push(path) }
+    }
+    (links, files)
+}
+
+/// The socket and what its listener thread holds.
+struct Listener { fd: std.os.Fd, system: app.platform.System }
+
+/// The claimed socket's path and inode: a launch that took it over binds its own there, which
+/// `release` leaves alone.
+pub struct Claim { path: str, id: (u64, u64) }
+
+pub shareable extern service Symbols {
+    @c_symbol("termy_app_instance_thread") fn thread() -> std.ffi.CFn<fn(u64) -> ()>;
+}
+
+/// What a launch found.
+pub enum Claimed {
+    /// This process is the first, and hears of the launches that follow.
+    First(Claim),
+    /// Another one took this launch.
+    Handed,
+    /// None can be told of others: run on its own.
+    Alone,
+}
+
+enum Sent { Delivered, Quitting, Gone, Refused, Nobody }
+
+priv fn pid_of(name: str) -> Option<u32> needs { std.sys.Env, std.sys.Process } {
+    let .Some(text) = std.sys.Env.var(name) else { return .None }
+    let pid = std.num.parse_u64(text) catch { _ => return .None }
+    if pid > std.u32.MAX.to_u64() || pid == std.sys.Process.pid().to_u64() { .None } else { .Some(pid.to_u32()) }
+}
+
+priv fn alive(pid: u32) -> bool needs { std.sys.Process } {
+    (try std.sys.Process.kill(pid.to_u64(), 0)) is .Ok(_)
+}
+
+/// Rune's `wait_for_previous`: a restarted process waits for the one before it to exit.
+priv fn wait_for_previous() needs { app.tx.Sys } {
+    let .Some(pid) = pid_of(AFTER) else { return }
+    let deadline = std.sys.Clock.now() + HANDED_WAIT
+    while alive(pid) && std.sys.Clock.now() < deadline { server.local.unix.sleep(25) }
+}
+
+/// Makes this process the app's only running one, before it opens a window. The launches that
+/// follow reach a window of `system`.
+pub fn claim(id: str, system: app.platform.System) -> Claimed needs { app.tx.Sys } {
+    wait_for_previous()
+    if app.updates.Install.detect() is .Bundle(_) { return .Alone }
+    // No runtime folder of the user's own: run unclaimed rather than not at all.
+    let .Some(path) = socket_path(id) else { return .Alone }
+    let handed = pid_of(HANDED)
+    let until = std.sys.Clock.now() + HANDED_WAIT
+    let lock_path = "${path[..path.len() - ".sock".len()]}.lock"
+    let lock = std.os.open(lock_path, std.os.O_WRONLY | std.os.O_CREAT, 0o600) catch { std.os.Errno { .. } => return .Alone }
+    defer std.os.close_quiet(move lock)
+    // One launch at a time decides: between finding the socket stale and binding its own, no other
+    // launch looks. The kernel lets go of a killed holder's lock.
+    std.os.flock(lock, .Exclusive) catch { std.os.Errno { .. } => return .Alone }
+    let deadline = std.sys.Clock.now() + REACH_FOR
+    loop {
+        match move (try std.os.unix_listen(path, 128)) {
+            .Ok(fd) => return listen(path, move fd, system),
+            .Err(e) => if e.code != std.os.EADDRINUSE { return .Alone }
+        }
+        // A launch a quitting process handed on waits for it to let go.
+        if handed is .Some(pid) && std.sys.Clock.now() < until && alive(pid) {
+            server.local.unix.sleep(1)
+            continue
+        }
+        match send(path) {
+            .Delivered => return .Handed,
+            .Quitting => wait_free(path),
+            // Its process is gone, or doesn't answer: the launches from now on are this one's.
+            .Refused | .Nobody => std.os.unlink_quiet(path),
+            .Gone => if std.sys.Clock.now() >= deadline { return .Alone }
+        }
+    }
+}
+
+/// The socket's path: in `$XDG_RUNTIME_DIR`, else in a folder of the user's own under the
+/// temporary folder. None when neither can be had, or the path is too long for a socket.
+priv fn socket_path(id: str) -> Option<str> needs { app.tx.Sys } {
+    let dir = ""
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(d) && std.path.is_abs(d) && server.local.private.is_dir(d) { dir = d.clone() }
+    if dir.is_empty() {
+        let .Some(own) = own_temp_dir() else { return .None }
+        dir = own
+    }
+    let path = "$dir/rune-instance-"
+    for c in std.bytes.of_str(id) {
+        let kept = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'
+        path.push(if kept { std.text.from_scalar(c.to_u32()) } else { "-" })
+    }
+    path.push(".sock")
+    if path.len() <= PATH_MAX { .Some(path) } else { .None }
+}
+
+/// `<temp>/rune-<uid>`, made 0700; none when it's someone else's or others may reach into it.
+priv fn own_temp_dir() -> Option<str> needs { app.tx.Sys } {
+    let uid = server.local.private.uid()
+    // macOS's temporary folder leaves too little of a socket's path for its name.
+    let dir = "${if std.os.macos() { "/tmp" } else { std.sys.temp_dir() }}/rune-$uid"
+    std.os.mkdir(dir, 0o700) catch { std.os.Errno { code } => if code != std.os.EEXIST { return .None } }
+    let meta = server.local.private.symlink_metadata(dir) catch { _ => return .None }
+    if meta.is_dir() && meta.uid == uid && meta.mode & 0o077 == 0 { .Some(dir) } else { .None }
+}
+
+priv fn listen(path: str, move fd: std.os.Fd, system: app.platform.System) -> Claimed needs { app.tx.Sys } {
+    let id = inode(path)
+    match move engine.thread.spawn(Symbols.thread(), Listener { fd: move fd, system: system.share() }) {
+        .Ok(thread) => {
+            thread.detach()
+            .First(Claim { path: path.clone(), id })
+        }
+        .Err(l) => {
+            let Listener { fd, system } = move l
+            std.os.close_quiet(move fd)
+            system.close()
+            std.os.unlink_quiet(path)
+            .Alone
+        }
+    }
+}
+
+priv fn inode(path: str) -> (u64, u64) needs { std.os.Libc } {
+    let meta = server.local.private.symlink_metadata(path) catch { _ => return (0, 0) }
+    (meta.dev, meta.ino)
+}
+
+/// The app has closed its windows: launches from now on are told so, and claim the instance as
+/// soon as the socket is gone.
+pub fn release(c: Claim, system: app.platform.System) needs { std.os.Libc } {
+    let _ = system.with { mut s => s.quitting = true }
+    if inode(c.path) == c.id { std.os.unlink_quiet(c.path) }
+}
+
+@c_fn("termy_app_instance_thread")
+pub fn instance_thread(state: u64) {
+    provide { app.tx.Sys } {
+        engine.thread.set_name(c"rune-instance")
+        let Listener { fd, system } = std.hot.box_into_inner<Listener>(state)
+        let acted: Vec<str> = []
+        loop {
+            let stream = std.os.unix_accept(fd) catch { std.os.Errno { code } => if code == std.os.EINTR || code == std.os.ECONNABORTED { continue } else { break } }
+            serve(stream, system, mut acted)
+            std.os.close_quiet(move stream)
+        }
+        std.os.close_quiet(move fd)
+        system.close()
+    }
+}
+
+/// One later launch: reads it, answers, and hands it to a window.
+priv fn serve(stream: std.os.Fd, system: app.platform.System, mut acted: Vec<str>) needs { app.tx.Sys } {
+    // A client that connects and sends nothing doesn't hold the next launch up for long.
+    let _ = try server.local.unix.timeout(stream, 1_000_000_000)
+    let .Some(launch) = read(stream) else { return }
+    let quits = quitting(system)
+    // A sender that stopped waiting has closed its end, and its launch is its own.
+    server.wire.write_all(stream, [if quits { QUITTING } else { ACCEPTED }]) catch { _ => return }
+    if quits { return }
+    if launch.id is .Some(id) {
+        for a in acted { if a == id { return } }
+        acted.push(id.clone())
+        if acted.len() > IDS_KEPT { let _ = try acted.remove(0) }
+    }
+    let args: Vec<str> = []
+    for a in launch.args { args.push(std.text.from_utf8_lossy(a)) }
+    let cwd: Option<str> = if launch.cwd is .Some(d) { .Some(std.text.from_utf8_lossy(d)) } else { .None }
+    // The first window may still be opening.
+    while !app.updates.reach(system, .Launched { args: args.clone(), cwd: cwd.clone() }) {
+        if quitting(system) {
+            start(args, cwd, HANDED)
+            return
+        }
+        server.local.unix.sleep(10)
+    }
+}
+
+priv fn quitting(system: app.platform.System) -> bool { system.with { mut s => s.quitting } ?? true }
+
+priv fn read(stream: std.os.Fd) -> Option<Launch> needs { std.os.Libc } {
+    let head: Vec<u8> = Vec.filled(HEAD_LEN, 0)
+    server.wire.read_exact(stream, mut head) catch { _ => return .None }
+    let magic = head.view_of()[..MAGIC_LEN]
+    let v3 = magic == std.bytes.of_str(MAGIC_V3)
+    if !v3 && magic != std.bytes.of_str(MAGIC_V2) { return .None }
+    let len = std.bytes.load_u32_le(head, MAGIC_LEN).to_u64()
+    if len > MAX_MESSAGE { return .None }
+    let body: Vec<u8> = Vec.filled(len, 0)
+    server.wire.read_exact(stream, mut body) catch { _ => return .None }
+    if v3 { decode_v3(body) } else { decode_v2(body) }
+}
+
+/// This launch: its id, folder, arguments and the activation token the desktop started it with.
+priv fn own_launch() -> Launch needs { app.tx.Sys } {
+    let l = Launch { id: .Some("${std.sys.Process.pid()}-${std.sys.Clock.now()}") }
+    for name in ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"] {
+        if std.os.linux() && l.token is .None { l.token = std.sys.Env.var_non_empty(name) }
+    }
+    if server.local.current_dir() is .Some(d) { l.cwd = .Some(owned(std.bytes.of_str(d))) }
+    for a in std.os.args_bytes() { l.args.push(owned(a.view_of())) }
+    l
+}
+
+/// Sends this launch to the process listening at `path` and waits for its answer.
+priv fn send(path: str) -> Sent needs { app.tx.Sys } {
+    match move (try std.os.unix_connect(path)) {
+        .Err(e) => if e.code == std.os.ECONNREFUSED { .Refused } else if e.code == std.os.ENOENT { .Gone } else { .Nobody },
+        .Ok(stream) => {
+            let answer = [0u8]
+            let _ = try server.local.unix.timeout(stream, ANSWER_WITHIN)
+            let answered = try { server.wire.write_all(stream, encode(own_launch()))?; server.wire.read_exact(stream, mut answer)? }
+            std.os.close_quiet(move stream)
+            if !(answered is .Ok(_)) { .Nobody } else if answer[0] == ACCEPTED { .Delivered } else if answer[0] == QUITTING { .Quitting } else { .Nobody }
+        }
+    }
+}
+
+/// Waits for a quitting process to remove its socket, or to die with it; one still there then is
+/// taken over.
+priv fn wait_free(path: str) needs { app.tx.Sys } {
+    let until = std.sys.Clock.now() + HANDED_WAIT
+    while std.sys.Clock.now() < until {
+        match move (try std.os.unix_connect(path)) {
+            .Ok(stream) => std.os.close_quiet(move stream),
+            .Err(e) => if e.code == std.os.ENOENT { return } else if e.code == std.os.ECONNREFUSED { break }
+        }
+        server.local.unix.sleep(1)
+    }
+    std.os.unlink_quiet(path)
+}
+
+/// Starts this app again with its own arguments, to go on once this process has exited.
+pub fn relaunch() needs { app.tx.Sys } { start(std.os.args(), .None, AFTER) }
+
+/// Starts this executable with `args`; `wait` names the variable that gives it this process's id.
+priv fn start(args: [str], cwd: Option<str>, wait: str) needs { app.tx.Sys } {
+    let pid = "$wait=${std.sys.Process.pid()}"
+    let .Some(exe) = (try std.sys.Process.self_path()).ok() else {
+        std.sys.Stdio.eprintln("rune: couldn't start the app again: no path to it")
+        return
+    }
+    let cmd = std.sys.command(exe)
+    if app.updates.Install.detect() is .Bundle(bundle) {
+        cmd = std.sys.command("/usr/bin/open")
+        cmd.args = ["-n", bundle.clone(), "--env", pid.clone(), "--args"]
+    } else {
+        let env: Vec<str> = [pid.clone()]
+        for v in std.sys.Env.vars() { if v.0 != AFTER && v.0 != HANDED { env.push("${v.0}=${v.1}") } }
+        cmd.env = .Some(env)
+    }
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = if cwd is .Some(dir) { dir.clone() } else { server.local.current_dir() ?? "" }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true }) catch {
+        e => {
+            std.sys.Stdio.eprintln("rune: couldn't start the app again: ${std.text.show(e)}")
+            return
+        }
+    }
+    if move child.detach() is .Err(e) {
+        let std.sys.IoDetachError { child, .. } = move e
+        child.abort()
+    }
+}
+
+/// In the front window: what a later launch asks for.
+pub fn launched(mut s: app.app.Term, args: [str], cwd: Option<str>, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    s.open_args(args, cwd, mut tx)
+    let (links, files) = sort(args)
+    for url in links { s.open_link(url, mut tx) }
+    if !files.is_empty() { s.open_files(files, mut tx) }
+}
+
+/// A `file://` URI's local path; none for another scheme, another host, a relative path, a bad
+/// escape or a NUL.
+priv fn file_path(uri: str) -> Option<str> {
+    if uri.len() < 7 || !std.text.eq_ignore_ascii_case(uri[..7], "file://") { return .None }
+    let rest = uri[7..].clone()
+    if rest.len() >= 9 && std.text.eq_ignore_ascii_case(rest[..9], "localhost") { rest = rest[9..].clone() }
+    if !rest.starts_with("/") { return .None }
+    let bytes = std.bytes.of_str(rest)
+    let end: u64 = 0
+    while end < bytes.len() && bytes[end] != '?' && bytes[end] != '#' { end += 1 }
+    let path = std.enc.percent_decode_bytes(bytes[..end]) catch { std.Malformed { .. } => return .None }
+    for b in path { if b == 0 { return .None } }
+    .Some(std.text.from_utf8_lossy(path))
+}
+
+test "a launch survives the wire" {
+    let l = Launch { id: .Some("launch-42"), token: .Some("xdg-token-1"), cwd: .Some(owned(b"/home/user/caf\xe9-\xff")), args: [
+        owned(b"--new-window"), owned(b"./notes-\xfe\xff\x80.txt"), [], owned(b"--rune-launch-id=user-value")
+    ] }
+    let wire = encode(l)
+    assert MAGIC_V3.len() == MAGIC_LEN && MAGIC_V2.len() == MAGIC_LEN
+    assert wire.view_of()[..MAGIC_LEN] == std.bytes.of_str(MAGIC_V3)
+    assert std.bytes.load_u32_le(wire, MAGIC_LEN).to_u64() == wire.len() - HEAD_LEN
+    assert decode_v3(wire.view_of()[HEAD_LEN..]) == .Some(l)
+}
+
+test "a cut or malformed launch is refused, an unknown tag skipped" {
+    assert decode_v3([1, 0, 0]) is .None
+    assert decode_v3([4, 10, 0, 0, 0, 97, 98]) is .None
+    assert decode_v3([4, 0xff, 0xff, 0xff, 0xff]) is .None
+    assert decode_v3([1, 1, 0, 0, 0, 0xff]) is .None
+    assert decode_v3([2, 1, 0, 0, 0, 0xfe]) is .None
+    assert decode_v3([99, 3, 0, 0, 0, 1, 2, 3, 4, 2, 0, 0, 0, 'o', 'k']) == .Some(Launch { args: [owned(b"ok")] })
+}
+
+test "a v2 launch keeps its id, token and arguments" {
+    let body = "--rune-launch-id=legacy-1\0--rune-activation-token=tok-2\0myapp://open\0--flag"
+    let l = Launch { id: .Some("legacy-1"), token: .Some("tok-2"), args: [owned(b"myapp://open"), owned(b"--flag")] }
+    assert decode_v2(std.bytes.of_str(body)) == .Some(l)
+    assert decode_v2([0xff]) is .None
+}
+
+test "file URIs become local paths" {
+    assert file_path("file:///home/me/a%20b.txt") == .Some("/home/me/a b.txt")
+    assert file_path("FILE://localhost/tmp/x") == .Some("/tmp/x")
+    assert file_path("file:///tmp/x?query#frag") == .Some("/tmp/x")
+    assert file_path("file://other-host/tmp/x") is .None && file_path("file:///tmp/%zz") is .None
+    assert file_path("file:///tmp/%00") is .None && file_path("myapp://open") is .None
+}
+
+test "only Termy's own links and file URIs leave the arguments" {
+    let (links, files) = sort(["TERMY://new", "file:///tmp/a.torrent", "file://elsewhere/b", "/tmp/plain", "--flag", "https://example.com/"])
+    assert links == ["TERMY://new"]
+    if std.os.linux() { assert files == ["/tmp/a.torrent"] }
+}

@@ -12,6 +12,7 @@ pub bundle Sys = {
     std.os.Libc,
     app.platform.Build,
     app.platform.crash.Sys,
+    app.platform.instance.Symbols,
     app.platform.dbus.Sys,
     app.platform.notify.Symbols,
     app.updates.Symbols,
