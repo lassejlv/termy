@@ -1,0 +1,17 @@
+/// Child processes on a pseudo-terminal: `posix_openpt` on Linux and macOS. The raw OS bindings
+/// are declared by hand in `unix_sys.blood`.
+namespace engine.pty
+
+/// What to run and how big the terminal is.
+@derive(Eq, Show, Default)
+pub struct PtyOptions {
+    /// Program to run; `.None` runs [`default_shell`] as a login shell.
+    program: Option<str> = .None,
+    args: Vec<str> = [],
+    /// Extra environment, applied after `TERM`, `COLORTERM` and `TERMY`.
+    env: Vec<(str, str)> = [],
+    /// Working directory; `.None` uses `$HOME` when it exists.
+    cwd: Option<str> = .None,
+    cols: u16 = 80,
+    rows: u16 = 24,
+}

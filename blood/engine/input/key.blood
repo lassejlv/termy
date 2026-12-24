@@ -1,0 +1,142 @@
+/// Key events and the dispatch between legacy and kitty encoding.
+namespace engine.input
+
+/// A key, independent of platform key codes. `Char` holds the key's unshifted character on
+/// the current layout (`'a'`, `'1'`, `';'`, `' '`); the produced text goes in `KeyEvent.text`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Key {
+    Char(u32),
+    Enter,
+    Tab,
+    Backspace,
+    Escape,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Insert,
+    Delete,
+    /// F1 through F35.
+    F(u8),
+    Keypad(Keypad),
+    CapsLock,
+    ScrollLock,
+    NumLock,
+    PrintScreen,
+    Pause,
+    Menu,
+    Modifier(ModifierKey),
+}
+
+/// Keypad keys, in kitty's code order (`KP_0` = 57399 .. `KP_BEGIN` = 57427).
+@derive(Copy, Eq, Hash, Show, std.arena.Ordinal)
+pub enum Keypad {
+    D0,
+    D1,
+    D2,
+    D3,
+    D4,
+    D5,
+    D6,
+    D7,
+    D8,
+    D9,
+    Decimal,
+    Divide,
+    Multiply,
+    Subtract,
+    Add,
+    Enter,
+    Equal,
+    Separator,
+    Left,
+    Right,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Insert,
+    Delete,
+    Begin,
+}
+
+/// Modifier keys themselves, reported only with kitty's "report all keys" flag.
+@derive(Copy, Eq, Hash, Show)
+pub enum ModifierKey {
+    LeftShift,
+    LeftControl,
+    LeftAlt,
+    LeftSuper,
+    RightShift,
+    RightControl,
+    RightAlt,
+    RightSuper,
+}
+
+@derive(Copy, Eq, Hash, Show, Default)
+pub enum KeyAction {
+    @std.Default(default) Press,
+    Repeat,
+    Release,
+}
+
+/// One key event as the platform delivered it.
+@derive(Copy)
+pub struct KeyEvent {
+    key: Key,
+    /// Modifiers held during the event. For a modifier key itself, the state after the event.
+    mods: Mods,
+    action: KeyAction = .Press,
+    /// Text the key produced with the current layout and modifiers (`"A"` for shift+a),
+    /// empty if none. Used as-is when no encoding rule applies to the key.
+    text: view str,
+    /// The key's character with shift applied, for kitty alternate-key reporting.
+    shifted_key: Option<u32> = .None,
+    /// The key at the same physical position on a US PC-101 layout.
+    base_layout_key: Option<u32> = .None,
+}
+
+/// A press with no text and no alternate keys.
+pub fn KeyEvent.new(key: Key, mods: Mods) -> KeyEvent { KeyEvent { key, mods, text: "" } }
+
+pub fn KeyEvent.with_text(ev: KeyEvent, text: view str) -> KeyEvent { KeyEvent { text, ..ev } }
+
+pub fn KeyEvent.with_action(ev: KeyEvent, action: KeyAction) -> KeyEvent { KeyEvent { action, ..ev } }
+
+/// Appends the bytes for `ev` to `out`: kitty keyboard protocol when the application enabled
+/// any of its flags, otherwise xterm-compatible legacy encoding. Appends nothing for events the
+/// active mode does not report (releases in legacy mode, lone modifier presses, ...).
+pub fn encode_key(ev: KeyEvent, modes: InputModes, mut out: Vec<u8>) {
+    if modes.kitty_flags == 0 { legacy_encode(ev, modes, mut out) } else { kitty_encode(ev, modes.kitty_flags, mut out) }
+}
+
+const SHIFTED: [u8; 42] = b"1!2@3#4$5%6^7&8*9(0)-_=+[{]}\\|;:'\",<.>/?`~"
+
+/// The character `c` with shift applied on a US layout, for when the platform gave no text.
+priv fn us_shifted(c: u32) -> u32 {
+    if c >= 'a' && c <= 'z' { return c - 32 }
+    let i: u64 = 0
+    while i < SHIFTED.len() {
+        if SHIFTED[i].to_u32() == c { return SHIFTED[i + 1].to_u32() }
+        i += 2
+    }
+    c
+}
+
+/// Appends the text a character key sends when no modifier other than shift applies.
+priv fn push_char_text(ev: KeyEvent, c: u32, mut out: Vec<u8>) {
+    if !ev.text.is_empty() {
+        out.push_str(ev.text)
+        return
+    }
+    let _ = out.push_scalar(if ev.mods.contains(Mods.SHIFT) { ev.shifted_key ?? us_shifted(c) } else { c })
+}
+
+/// Appends the decimal digits of `n`.
+priv fn push_num(mut out: Vec<u8>, n: u32) { out.push_u64(n.to_u64()) }

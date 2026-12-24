@@ -1,0 +1,39 @@
+/// Raw libc declarations for the pty, session and config watch modules, beyond what
+/// `std.os.Libc` already has (`open`, `fcntl`, `read`, `write`, `poll`). Only the symbols and
+/// constants we use are declared, per OS.
+namespace engine.pty
+
+pub const O_NOCTTY: i32 = if std.os.linux() { 0x100 } else { 0x2_0000 }
+pub const POLLHUP: i16 = 0x10
+pub const POLLERR: i16 = 0x8
+pub const WNOHANG: i32 = 1
+pub const SIGHUP: i32 = 1
+pub const SIGKILL: i32 = 9
+
+/// `struct kevent` (sys/event.h).
+@repr(C)
+@derive(Copy)
+pub struct Kevent { ident: u64 = 0, filter: i16 = 0, flags: u16 = 0, fflags: u32 = 0, data: i64 = 0, udata: u64 = 0 }
+
+/// Room for the events one `kevent` call returns.
+@repr(C)
+@derive(Copy)
+pub struct Kevents { items: [Kevent; 4] }
+
+/// `#define EVFILT_PROC (-5)` (sys/event.h)
+pub const EVFILT_PROC: i16 = -5
+/// `#define EV_ADD 0x0001` (sys/event.h)
+pub const EV_ADD: u16 = 0x0001
+/// `#define NOTE_EXIT 0x80000000` (sys/event.h)
+pub const NOTE_EXIT: u32 = 0x8000_0000
+
+pub shareable extern service Sys {
+    @target(os: "macos")
+    fn kqueue() -> i32 fails { std.os.Errno } = "kqueue";
+    /// Registers one change: `nchanges` is 1, `nevents` 0.
+    @target(os: "macos")
+    fn kevent_change(kq: i32, change: Kevent, nchanges: i32, events: Option<std.ffi.Ptr<Kevent>>, nevents: i32, timeout: Option<std.os.Timespec>) -> i32 fails { std.os.Errno } = "kevent";
+    /// Waits for up to four events: `nchanges` is 0, `nevents` 4.
+    @target(os: "macos")
+    fn kevent_wait(kq: i32, changes: Option<std.ffi.Ptr<Kevent>>, nchanges: i32, mut events: Kevents, nevents: i32, timeout: Option<std.os.Timespec>) -> i32 fails { std.os.Errno } = "kevent";
+}

@@ -1,0 +1,198 @@
+/// The kitty keyboard protocol (<https://sw.kovidgoyal.net/kitty/keyboard-protocol/>):
+/// `CSI code[:shifted[:base]] ; mods[:event] ; text u` and the `CSI 1 ; mods X` forms.
+namespace engine.input
+
+priv fn kitty_encode(ev: KeyEvent, flags: u8, mut out: Vec<u8>) {
+    let report_all = flags & KittyFlags.REPORT_ALL_KEYS != 0
+    let release = ev.action == .Release
+    if release
+        && (flags & KittyFlags.REPORT_EVENT_TYPES == 0
+            || (!report_all && ev.key is .Enter | .Tab | .Backspace)) {
+        return
+    }
+
+    let plain_mods = ev.mods.without_locks()
+    // Lock modifiers are only reported together with "report all keys", so that keys stay
+    // usable in programs that only asked for disambiguation.
+    let mods = if report_all { ev.mods } else { plain_mods }
+    let text_mods = plain_mods.without(Mods.SHIFT)
+
+    if !report_all && !release {
+        if plain_mods.is_empty() {
+            match ev.key {
+                .Enter => return out.push('\r'),
+                .Tab => return out.push('\t'),
+                .Backspace => return out.push(0x7f),
+                _ => {}
+            }
+        }
+        if text_mods.is_empty() && sends_text(ev) {
+            match ev.key {
+                .Char(c) => push_char_text(ev, c, mut out),
+                _ => out.push_str(ev.text),
+            }
+            return
+        }
+    }
+
+    let .Some((code, last)) = key_code(ev.key) else {
+        if !release { out.push_str(ev.text) }
+        return
+    }
+    if ev.key is .Modifier(_) | .CapsLock | .NumLock && !report_all { return }
+
+    let event: Option<u32> = if flags & KittyFlags.REPORT_EVENT_TYPES == 0 { .None } else {
+        match ev.action {
+            .Press => .None,
+            .Repeat => .Some(2),
+            .Release => .Some(3),
+        }
+    }
+
+    out.push_bytes(b"\x1b[")
+    let wrote_mods = event is .Some(_) || !mods.is_empty()
+    if last != 'u' && last != '~' {
+        if wrote_mods {
+            out.push('1')
+            push_mods_event(mut out, mods, event)
+        }
+        out.push(last)
+        return
+    }
+
+    push_num(mut out, code)
+    if flags & KittyFlags.REPORT_ALTERNATE_KEYS != 0 && !is_control(code) { push_alternates(ev, code, mut out) }
+    if wrote_mods { push_mods_event(mut out, mods, event) }
+    if flags & KittyFlags.REPORT_ASSOCIATED_TEXT != 0 && !release && text_mods.is_empty() {
+        push_text(ev, wrote_mods, mut out)
+    }
+    out.push(last)
+}
+
+/// Keys whose plain press produces printable text are sent as that text.
+priv fn sends_text(ev: KeyEvent) -> bool {
+    match ev.key {
+        .Char(_) => !has_control(ev.text),
+        .Keypad(_) => !ev.text.is_empty() && !has_control(ev.text),
+        _ => false,
+    }
+}
+
+/// Every control character is one ASCII byte.
+priv fn has_control(text: view str) -> bool {
+    for i in 0..text.len() { if is_control(text.byte(i).to_u32()) { return true } }
+    false
+}
+
+priv fn is_control(code: u32) -> bool { code < 0x20 || code == 0x7f }
+
+priv fn push_mods_event(mut out: Vec<u8>, mods: Mods, event: Option<u32>) {
+    out.push(';')
+    push_num(mut out, mods.param())
+    if event is .Some(event) {
+        out.push(':')
+        push_num(mut out, event)
+    }
+}
+
+priv fn push_alternates(ev: KeyEvent, code: u32, mut out: Vec<u8>) {
+    let shifted: Option<u32> = .None
+    if ev.mods.contains(Mods.SHIFT) {
+        shifted = other_than(if ev.shifted_key is .Some(_) { ev.shifted_key } else { single_char(ev.text) }, code)
+    }
+    if shifted is .Some(c) {
+        out.push(':')
+        push_num(mut out, c)
+    }
+    if other_than(ev.base_layout_key, code) is .Some(c) {
+        out.push_str(if shifted is .Some(_) { ":" } else { "::" })
+        push_num(mut out, c)
+    }
+}
+
+priv fn other_than(c: Option<u32>, code: u32) -> Option<u32> {
+    match c {
+        .Some(c) if c != code => .Some(c),
+        _ => .None,
+    }
+}
+
+priv fn single_char(text: view str) -> Option<u32> {
+    if text.is_empty() || std.text.scalar_len(text.byte(0)) != text.len() { return .None }
+    .Some(std.text.scalar_at(text, 0))
+}
+
+priv fn push_text(ev: KeyEvent, wrote_mods: bool, mut out: Vec<u8>) {
+    let first = true
+    let at: u64 = 0
+    while at < ev.text.len() {
+        let c = std.text.scalar_at(ev.text, at)
+        at += std.text.scalar_len(ev.text.byte(at))
+        if is_control(c) { continue }
+        if first {
+            out.push_str(if wrote_mods { ";" } else { ";;" })
+            first = false
+        } else {
+            out.push(':')
+        }
+        push_num(mut out, c)
+    }
+}
+
+/// The key's number and final byte from kitty's functional key table.
+priv fn key_code(key: Key) -> Option<(u32, u8)> {
+    .Some(match key {
+        .Char(c) => (lower(c), 'u'),
+        .Escape => (27, 'u'),
+        .Enter => (13, 'u'),
+        .Tab => (9, 'u'),
+        .Backspace => (127, 'u'),
+        .Insert => (2, '~'),
+        .Delete => (3, '~'),
+        .PageUp => (5, '~'),
+        .PageDown => (6, '~'),
+        .Up => (1, 'A'),
+        .Down => (1, 'B'),
+        .Right => (1, 'C'),
+        .Left => (1, 'D'),
+        .Home => (1, 'H'),
+        .End => (1, 'F'),
+        .F(1) => (1, 'P'),
+        .F(2) => (1, 'Q'),
+        .F(3) => (13, '~'),
+        .F(4) => (1, 'S'),
+        .F(5) => (15, '~'),
+        .F(6) => (17, '~'),
+        .F(7) => (18, '~'),
+        .F(8) => (19, '~'),
+        .F(9) => (20, '~'),
+        .F(10) => (21, '~'),
+        .F(11) => (23, '~'),
+        .F(12) => (24, '~'),
+        .F(n) if n >= 13 && n <= 35 => (57376 + (n - 13).to_u32(), 'u'),
+        .F(_) => return .None,
+        .Keypad(k) => (57399 + std.arena.Ordinal.index(k).to_u32(), 'u'),
+        .CapsLock => (57358, 'u'),
+        .ScrollLock => (57359, 'u'),
+        .NumLock => (57360, 'u'),
+        .PrintScreen => (57361, 'u'),
+        .Pause => (57362, 'u'),
+        .Menu => (57363, 'u'),
+        .Modifier(m) => (
+            match m {
+                .LeftShift => 57441,
+                .LeftControl => 57442,
+                .LeftAlt => 57443,
+                .LeftSuper => 57444,
+                .RightShift => 57447,
+                .RightControl => 57448,
+                .RightAlt => 57449,
+                .RightSuper => 57450,
+            },
+            'u',
+        ),
+    })
+}
+
+/// `char::to_lowercase().next()`
+priv fn lower(c: u32) -> u32 { std.text.lower_char(std.text.Char(c)) }

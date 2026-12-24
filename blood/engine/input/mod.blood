@@ -1,0 +1,203 @@
+/// Encoding of keyboard, mouse, paste and focus events into bytes for the pty.
+namespace engine.input
+
+/// Terminal modes that change how input is encoded. Produced by `Terminal.input_modes`.
+@derive(Copy, Eq, Show, Default)
+pub struct InputModes {
+    /// DECCKM (`CSI ? 1 h`): cursor keys send SS3 instead of CSI.
+    app_cursor: bool = false,
+    /// DECKPAM (`ESC =`): keypad keys send SS3 application sequences.
+    app_keypad: bool = false,
+    /// Mode 2004: wrap pasted text in `CSI 200 ~` / `CSI 201 ~`.
+    bracketed_paste: bool = false,
+    /// Mode 1004: report focus changes as `CSI I` / `CSI O`.
+    focus_events: bool = false,
+    mouse: MouseMode = .None,
+    mouse_encoding: MouseEncoding = .X10,
+    /// Active kitty keyboard protocol enhancement flags (`CSI > flags u`).
+    kitty_flags: u8 = 0,
+    alt_screen: bool = false,
+    /// LNM (`CSI 20 h`): Enter sends CR LF instead of CR (legacy encoding only).
+    newline: bool = false,
+    /// Mode 1007, on by default: on the alternate screen the wheel sends cursor keys when
+    /// the application reads no mouse reports ([`encode_scroll`]).
+    alternate_scroll: bool = true,
+    /// XTSHIFTESCAPE (`CSI > 1 s`): the application wants Shift+mouse reported rather than
+    /// used by the terminal (for selection). The embedder may still keep Shift.
+    mouse_shift: bool = false,
+    /// The cell size in pixels the embedder set (`Terminal.set_cell_pixel_size`), for
+    /// SGR-pixel reports without a pixel position; 0 until set.
+    cell_size: (u16, u16) = NO_SIZE,
+    /// metaSendsEscape / altSendsEscape (1036 / 1039; 1039 is on by default): Alt prefixes
+    /// ESC. Off, Alt adds nothing to legacy key encodings.
+    alt_escape: bool = true,
+    /// Mode 7727 (mintty): a lone Escape sends `ESC O [`, which can't begin another key.
+    app_escape: bool = false,
+    /// xterm's modifyOtherKeys level (`CSI > 4 ; Pv m`): 0 off, 1 keys without a legacy
+    /// form, 2 every modified key. Unused while kitty flags are active.
+    modify_other_keys: u8 = 0,
+    /// xterm's formatOtherKeys (`CSI > 4 ; 1 f`): modified keys as `CSI code ; mods u`
+    /// instead of `CSI 27 ; mods ; code ~`.
+    format_other_keys: bool = false,
+    /// Mode 5522: a paste is announced with the clipboard's types (`Terminal.paste_event`,
+    /// [`encode_paste_event`]) instead of sent as text.
+    paste_events: bool = false,
+    /// DECBKM (mode 67): Backspace sends BS (and Ctrl+Backspace DEL), legacy encoding only.
+    backarrow_bs: bool = false,
+}
+
+const NO_SIZE: (u16, u16) = (0, 0)
+
+/// Which mouse events the application asked for. Highlight tracking (1001) is not
+/// supported: it needs the application to answer every press, and nothing uses it.
+@derive(Copy, Eq, Show, Default)
+pub enum MouseMode {
+    @std.Default(default) None,
+    /// Mode 9: button presses only.
+    X10,
+    /// Mode 1000: presses and releases.
+    Normal,
+    /// Mode 1002: presses, releases and motion while a button is held.
+    ButtonEvent,
+    /// Mode 1003: presses, releases and all motion.
+    AnyEvent,
+}
+
+/// How mouse reports are encoded.
+@derive(Copy, Eq, Show, Default)
+pub enum MouseEncoding {
+    /// `CSI M Cb Cx Cy` with single bytes (coordinates up to 223).
+    @std.Default(default) X10,
+    /// Mode 1005: like X10, each value one UTF-8 character (coordinates up to 2015).
+    Utf8,
+    /// Mode 1006: `CSI < b ; x ; y M/m`.
+    Sgr,
+    /// Mode 1015: `CSI b ; x ; y M`.
+    Urxvt,
+    /// Mode 1016: SGR with pixel positions (`MouseEvent.pixel`).
+    SgrPixels,
+}
+
+/// Kitty keyboard protocol progressive enhancement flags, as stored in `InputModes.kitty_flags`.
+@derive(Copy, Show)
+pub struct KittyFlags {}
+
+pub const KittyFlags.DISAMBIGUATE: u8 = 0b1
+pub const KittyFlags.REPORT_EVENT_TYPES: u8 = 0b10
+pub const KittyFlags.REPORT_ALTERNATE_KEYS: u8 = 0b100
+pub const KittyFlags.REPORT_ALL_KEYS: u8 = 0b1000
+pub const KittyFlags.REPORT_ASSOCIATED_TEXT: u8 = 0b1_0000
+pub const KittyFlags.ALL: u8 = 0b1_1111
+
+/// Modifier state. Bit values match the kitty protocol, so `bits + 1` is the modifier
+/// parameter of both kitty and xterm sequences.
+@derive(Copy, Eq, Hash, Show, Default)
+pub struct Mods { bits: u8 }
+
+pub const Mods.NONE: Mods = Mods { bits: 0 }
+pub const Mods.SHIFT: Mods = Mods { bits: 1 }
+pub const Mods.ALT: Mods = Mods { bits: 2 }
+pub const Mods.CTRL: Mods = Mods { bits: 4 }
+pub const Mods.SUPER: Mods = Mods { bits: 8 }
+pub const Mods.CAPS_LOCK: Mods = Mods { bits: 64 }
+pub const Mods.NUM_LOCK: Mods = Mods { bits: 128 }
+
+pub fn Mods.from_bits(bits: u8) -> Mods { Mods { bits } }
+
+pub fn Mods.bits(m: Mods) -> u8 { m.bits }
+
+pub fn Mods.contains(m: Mods, other: Mods) -> bool { m.bits & other.bits == other.bits }
+
+pub fn Mods.is_empty(m: Mods) -> bool { m.bits == 0 }
+
+pub fn Mods.without(m: Mods, other: Mods) -> Mods { Mods { bits: m.bits & ~other.bits } }
+
+pub fn Mods.without_locks(m: Mods) -> Mods { m.without(Mods.CAPS_LOCK.or(Mods.NUM_LOCK)) }
+
+/// The `1 + bits` value sent in escape sequences.
+pub fn Mods.param(m: Mods) -> u32 { m.bits.to_u32() + 1 }
+
+/// `a | b`
+pub fn Mods.or(m: Mods, other: Mods) -> Mods { Mods { bits: m.bits | other.bits } }
+
+const PASTE_START: [u8; 6] = b"\x1b[200~"
+const PASTE_END: [u8; 6] = b"\x1b[201~"
+
+/// Appends pasted text. Newlines (`\n`, `\r\n`) become `\r` like typed Enter. With bracketed
+/// paste the text is wrapped in `CSI 200 ~` / `CSI 201 ~`, and bracket markers inside it are
+/// removed (including ones formed by removing others) so the paste cannot end early.
+pub fn encode_paste(text: str, modes: InputModes, mut out: Vec<u8>) {
+    if modes.bracketed_paste { out.push_bytes(PASTE_START) }
+    let start = out.len()
+    let prev: u8 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '\n' && prev == '\r' {
+            prev = b
+            continue
+        }
+        let byte = if b == '\n' { '\r' } else { b }
+        prev = b
+        out.push(byte)
+        if byte == '~' && modes.bracketed_paste && ends_in_marker(out.view_of()[start..]) {
+            out.truncate(out.len() - PASTE_END.len())
+        }
+    }
+    if modes.bracketed_paste { out.push_bytes(PASTE_END) }
+}
+
+priv fn ends_in_marker(tail: [u8]) -> bool { tail.ends_with(PASTE_END) || tail.ends_with(PASTE_START) }
+
+/// Which clipboard a paste or an OSC 5522 request is about.
+@derive(Copy, Eq, Hash, Show, Default)
+pub enum ClipboardLocation {
+    @std.Default(default) Clipboard,
+    /// The X11 / Wayland primary selection.
+    Primary,
+}
+
+impl engine.snapshot.Wire for ClipboardLocation {
+    fn write(x: Self, mut w: engine.snapshot.Writer) { w.tag(if x == .Clipboard { 0 } else { 1 }) }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        match r.tag()? {
+            0 => .Clipboard,
+            1 => .Primary,
+            _ => fail .Invalid,
+        }
+    }
+}
+
+/// Appends a paste event (mode 5522): the OSC 5522 listing of `types` on `location`, with
+/// `password` for reading them without a prompt, as kitty and the paste-events spec give it.
+pub fn encode_paste_event(location: ClipboardLocation, types: [str], password: str, mut out: Vec<u8>) {
+    let pw: Vec<u8> = []
+    pw.push_bytes(b":pw=")
+    engine.base64.encode(password, mut pw)
+    paste_packet(b"OK", mut out)
+    if location == .Primary { out.push_bytes(b":loc=primary") }
+    out.push_bytes(pw)
+    out.push_bytes(b"\x1b\\")
+    paste_packet(b"DATA:mime=Lg==", mut out)
+    out.push_bytes(pw)
+    out.push(';')
+    let list = ""
+    for i in 0..types.len() {
+        if i > 0 { list.push(" ") }
+        list.push(types[i])
+    }
+    engine.base64.encode(list, mut out)
+    out.push_bytes(b"\x1b\\")
+    paste_packet(b"DONE", mut out)
+    out.push_bytes(pw)
+    out.push_bytes(b"\x1b\\")
+}
+
+priv fn paste_packet(status: [u8], mut out: Vec<u8>) {
+    out.push_bytes(b"\x1b]5522;type=read:status=")
+    out.push_bytes(status)
+}
+
+/// Appends a focus report (`CSI I` / `CSI O`) if the application enabled mode 1004.
+pub fn encode_focus(focused: bool, modes: InputModes, mut out: Vec<u8>) {
+    if modes.focus_events { out.push_bytes(if focused { b"\x1b[I" } else { b"\x1b[O" }) }
+}

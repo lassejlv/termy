@@ -1,0 +1,181 @@
+/// Mouse reporting as xterm documents it (ctlseqs, "Mouse Tracking") and Ghostty encodes
+/// it: X10 (9), normal (1000), button-event (1002) and any-event (1003) tracking in the
+/// default, UTF-8 (1005), SGR (1006), URXVT (1015) and SGR-pixel (1016) encodings, wheels
+/// (buttons 4-7) and extra buttons 8-11, plus the wheel's alternate scroll (1007).
+namespace engine.input
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+    WheelUp,
+    WheelDown,
+    WheelLeft,
+    WheelRight,
+    /// Button 8.
+    Back,
+    /// Button 9.
+    Forward,
+    Button10,
+    Button11,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MouseAction {
+    Press,
+    Release,
+    /// The pointer moved; `button` is the held button, if any.
+    Motion,
+}
+
+/// A mouse event at a cell (0-based) of the screen.
+@derive(Copy, Eq, Show)
+pub struct MouseEvent {
+    action: MouseAction,
+    button: Option<MouseButton>,
+    col: u16,
+    row: u16,
+    mods: Mods,
+    /// Position in device pixels from the top-left corner of the text area (padding
+    /// excluded; negative or past the end outside it), for SGR-pixel reports (1016). `None`
+    /// reports the cell's top-left pixel from `InputModes.cell_size`.
+    pixel: Option<(i32, i32)>,
+}
+
+/// The position SGR-pixel reports give.
+pub fn MouseEvent.pixels(ev: MouseEvent, cell_size: (u16, u16)) -> (i32, i32) {
+    match ev.pixel {
+        .Some(p) => p,
+        .None => (
+            ev.col.to_i32().saturating_mul(cell_size.0.to_i32()),
+            ev.row.to_i32().saturating_mul(cell_size.1.to_i32()),
+        ),
+    }
+}
+
+/// Appends the report for `ev` if the active mouse mode wants it. Returns whether anything
+/// was written; `false` means the application did not ask for this event and the caller may
+/// handle it itself (selection, scrolling). Report motion when the cell changes, or use
+/// [`MouseTracker`], which also handles SGR-pixel motion.
+pub fn encode_mouse(ev: MouseEvent, modes: InputModes, mut out: Vec<u8>) -> bool {
+    if !wanted(ev, modes.mouse) { return false }
+
+    let sgr = modes.mouse_encoding is .Sgr | .SgrPixels
+    // Only SGR says which button was released.
+    let code: u32 = if ev.action == .Release && !sgr { 3 } else { button_code(ev.button) }
+    if ev.action == .Motion { code += 32 }
+    if modes.mouse != .X10 {
+        if ev.mods.contains(Mods.SHIFT) { code |= 4 }
+        if ev.mods.contains(Mods.ALT) { code |= 8 }
+        if ev.mods.contains(Mods.CTRL) { code |= 16 }
+    }
+    let x = ev.col.to_u32() + 1
+    let y = ev.row.to_u32() + 1
+    let final_byte: u8 = if ev.action == .Release { 'm' } else { 'M' }
+
+    match modes.mouse_encoding {
+        .X10 => {
+            if code + 32 > 255 || x + 32 > 255 || y + 32 > 255 { return false }
+            out.push_bytes(b"\x1b[M")
+            out.push((code + 32).to_u8())
+            out.push((x + 32).to_u8())
+            out.push((y + 32).to_u8())
+        }
+        .Utf8 => {
+            // Each value is one character of up to two bytes: positions up to 2015.
+            if code + 32 > 0x7ff || x + 32 > 0x7ff || y + 32 > 0x7ff { return false }
+            out.push_bytes(b"\x1b[M")
+            let _ = out.push_scalar(code + 32)
+            let _ = out.push_scalar(x + 32)
+            let _ = out.push_scalar(y + 32)
+        }
+        .Sgr => {
+            out.push_bytes(b"\x1b[<")
+            push_coords(mut out, code, x, y)
+            out.push(final_byte)
+        }
+        .SgrPixels => {
+            let (px, py) = ev.pixels(modes.cell_size)
+            out.push_bytes(b"\x1b[<")
+            push_num(mut out, code)
+            out.push(';')
+            out.push_i64(px.to_i64())
+            out.push(';')
+            out.push_i64(py.to_i64())
+            out.push(final_byte)
+        }
+        .Urxvt => {
+            out.push_bytes(b"\x1b[")
+            push_coords(mut out, code + 32, x, y)
+            out.push('M')
+        }
+    }
+    true
+}
+
+priv fn wanted(ev: MouseEvent, mode: MouseMode) -> bool {
+    let held = ev.button is .Some(_)
+    let wheel = ev.button is .Some(b) && b is .WheelUp | .WheelDown | .WheelLeft | .WheelRight
+    // Wheels have no release.
+    if ev.action == .Release && wheel { return false }
+    match mode {
+        .None => false,
+        .X10 => ev.action == .Press && ev.button is .Some(b) && b is .Left | .Middle | .Right,
+        .Normal => ev.action != .Motion && held,
+        .ButtonEvent => held,
+        .AnyEvent => ev.action == .Motion || held,
+    }
+}
+
+priv fn button_code(button: Option<MouseButton>) -> u32 {
+    let .Some(b) = button else { return 3 }
+    match b {
+        .Left => 0,
+        .Middle => 1,
+        .Right => 2,
+        .WheelUp => 64,
+        .WheelDown => 65,
+        .WheelLeft => 66,
+        .WheelRight => 67,
+        .Back => 128,
+        .Forward => 129,
+        .Button10 => 130,
+        .Button11 => 131,
+    }
+}
+
+/// [`encode_mouse`] with motion deduplicated: motion is reported only when it reaches
+/// another cell, or another pixel under SGR-pixel reporting (1016).
+@derive(Copy, Show, Default)
+pub struct MouseTracker {
+    /// The last position reported: its cell, or its pixel under SGR-pixel reporting.
+    last: Option<(i32, i32)> = .None,
+}
+
+pub fn MouseTracker.encode(mut t: MouseTracker, ev: MouseEvent, modes: InputModes, mut out: Vec<u8>) -> bool {
+    let at = if modes.mouse_encoding == .SgrPixels { ev.pixels(modes.cell_size) } else { (ev.col.to_i32(), ev.row.to_i32()) }
+    if ev.action == .Motion && t.last == .Some(at) { return false }
+    t.last = .Some(at)
+    encode_mouse(ev, modes, mut out)
+}
+
+/// The wheel when the application reads no mouse reports: under alternate scroll (1007, on
+/// by default) on the alternate screen, `lines` up (positive) or down become cursor keys.
+/// Returns false when the caller should scroll its own history instead.
+pub fn encode_scroll(lines: i32, modes: InputModes, mut out: Vec<u8>) -> bool {
+    if modes.mouse != .None || !modes.alt_screen || !modes.alternate_scroll { return false }
+    for _ in 0..lines.unsigned_abs() {
+        out.push_bytes(if modes.app_cursor { b"\x1bO" } else { b"\x1b[" })
+        out.push(if lines > 0 { 'A' } else { 'B' })
+    }
+    true
+}
+
+priv fn push_coords(mut out: Vec<u8>, code: u32, x: u32, y: u32) {
+    push_num(mut out, code)
+    out.push(';')
+    push_num(mut out, x)
+    out.push(';')
+    push_num(mut out, y)
+}

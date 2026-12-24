@@ -1,0 +1,17 @@
+/// Automatic shell integration: bash, zsh and fish learn to send OSC 133 prompt/command marks
+/// (with exit status), OSC 7 working directories and titles, without editing any dotfile.
+namespace engine.shell_integration
+
+/// Which optional parts of the integration run. The OSC 133 marks always do.
+@derive(Copy, Eq, Show, Default)
+pub struct Features {
+    /// OSC 7 on every prompt.
+    cwd: bool = true,
+    /// Window title: the directory at the prompt, the command while it runs (bash: directory only;
+    /// fish keeps its own `fish_title`).
+    title: bool = true,
+}
+
+/// A shell Termy knows how to integrate.
+@derive(Copy, Eq, Show)
+pub enum Shell { Bash, Zsh, Fish }
