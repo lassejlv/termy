@@ -41,6 +41,10 @@ priv fn near(sh: ui.Window, text: str, want: ui.Rect) -> str needs { ui.WindowHo
 /// without a driver.
 priv fn pixels(draw: |(), mut ui.View<()>| -> () from { draw }) -> Option<Vec<u8>> needs { ui.WindowHost } {
     let .Some(sh) = move offscreen() else { return .None }
+    drawn(move sh, draw)
+}
+
+priv fn drawn(move sh: ui.Window, draw: |(), mut ui.View<()>| -> () from { draw }) -> Option<Vec<u8>> needs { ui.WindowHost } {
     let scene = ui.Scene.open<()>(256u64, 400.0, 300.0)
     let kind = scene.step_with((), mut sh, ui.OutlineText {}, draw)
     let _ = sh.present(mut scene, kind, false)
@@ -160,6 +164,31 @@ test "an emoji is drawn inside its line" {
                 if (r.to_i32() - b.to_i32()).abs() > 40i32 { colored += 1 }
             } }
             assert colored > 20
+        }
+    }
+}
+
+priv fn letters(_s: (), mut v: ui.View<()>) {
+    v.stack("root", ui.Box.fill()) { mut v =>
+        let _ = v.paint_rect(box(0.0, 0.0, 400.0, 300.0, rgb(11u8, 16u8, 32u8, 1.0)))
+        let _ = v.paint_text("Ha", ui.PaintText { at: ui.Rect.new(8.0, 232.0, 200.0, 20.0), color: rgb(231u8, 236u8, 248u8, 1.0), font: ui.Font.sized(14.0, FACE) })
+    }
+}
+
+/// From Rune's window as well: 14 points in a line of 20, DejaVu Sans Mono. The stems of the H show
+/// the weight; the top of the a is a curve, where a rounding of its points is left.
+test "text has Rune's weight and curves" {
+    provide { ui.WindowHost, app.fonts.Fonts } {
+        let .Some(sh) = move offscreen() else { return }
+        let there = sh.font(FACE, "\"DejaVu Sans Mono\"", 0u8)
+        let .Some(px) = drawn(move sh, letters) else { return }
+        if !there { return }
+        assert at(px, 8, 237) == (32, 37, 53) && at(px, 9, 237) == (231, 236, 248) && at(px, 10, 237) == (97, 102, 116)
+        assert at(px, 14, 237) == (210, 216, 228) && at(px, 15, 237) == (134, 139, 153)
+        let rune: [u8; 6] = [100, 196, 229, 214, 140, 16]
+        for i in 0u64..6 {
+            let (r, _, _) = at(px, 18 + i, 239)
+            assert r <= rune[i] + 2 && r + 2 >= rune[i]
         }
     }
 }

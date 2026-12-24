@@ -31,7 +31,7 @@ macOS: the Blood code lowers for `macos-arm64` from here. The Objective-C is ups
 
 - **Text.** `PaintText.cell_w` pins character *i* to cell *i* with no shaping, kerning or ligatures; it replaces Rune's grid element. Fallback faces per stretch of text in Rune's order, color glyphs. 40,960 fills and 65,536 glyphs a frame instead of 4,096 and 32,768.
 - **Input.** `InputEvent.code`, `base`, `caps_lock`, `num_lock`; all five mouse buttons, both wheel axes, modifiers on pointer events, key releases; Compose and dead keys; input methods over XIM and text-input-v3. Ctrl+Q and F11 reach the app.
-- **Colors.** Translucent colors, soft edges, borders, shadows and lines blend in encoded sRGB by Rune's formulas and come out within 1 of 255 of its bytes, so keep the Rust alphas. Linux is measured against Rune's window; the Metal shaders only against its formulas on a CPU, never on a Mac. `ui.Color` stays linear.
+- **Colors.** Translucent colors, soft edges, borders, shadows and lines blend in encoded sRGB by Rune's formulas and come out within 1 of 255 of its bytes, text within 4, so keep the Rust alphas. Linux is measured against Rune's window; the Metal shaders only against its formulas on a CPU, never on a Mac. `ui.Color` stays linear.
 - **Measuring.** `UI_FRAME_TRACE=1` prints each frame's shaping, driver and app CPU time.
 
 ## Frame time
@@ -40,12 +40,12 @@ macOS: the Blood code lowers for `macos-arm64` from here. The Objective-C is ups
 
 | Redraw | App CPU mean | p95 | Whole frame, mean |
 |---|---|---|---|
-| full, a new look every 40 cells | 1.3 ms | 2.5 ms | 50 ms |
-| full, every 8 cells | 2.0 ms | 3.2 ms | 57 ms |
-| full, every cell | 6.9 ms | 8.3 ms | 67 ms |
-| one row of a screen with a look every 8 cells | 1.4 ms | 2.7 ms | 26 ms |
+| full, a new look every 40 cells | 0.7 ms | 0.9 ms | 35 ms |
+| full, every 8 cells | 1.0 ms | 1.2 ms | 47 ms |
+| full, every cell | 3.7 ms | 4.3 ms | 51 ms |
+| one row of a screen with a look every 8 cells | 0.7 ms | 0.8 ms | 16 ms |
 
-The rest of the frame is the software Vulkan driver painting pixels on the CPU (19 to 55 ms). No real GPU was measured. One changed row costs almost a full redraw because `ui` encodes the whole window each frame and only the row's own marks are kept. An idle window used 10 ms of CPU in 10 s and 161 MB of memory, driver included.
+The rest of the frame is the software Vulkan driver painting pixels on the CPU. No real GPU was measured. One changed row costs two thirds of a full redraw because `ui` encodes the whole window each frame: a kept row saves its block and its layout, but its fills and runs are copied, placed in draw order and shaped again, spread evenly over about twenty functions. An idle window used 10 ms of CPU in 10 s and 161 MB of memory, driver included.
 
 ## How app code is shaped
 

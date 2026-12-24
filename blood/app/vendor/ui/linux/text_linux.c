@@ -632,6 +632,36 @@ static const GlyphEntry *raster_color(UiText *t, SizedFont *f, GlyphEntry *e, ui
     return e;
 }
 
+// Termy: FreeType draws a curve as chords that stray up to a sixteenth of a pixel, which thins round
+// letters by up to 16 of 255 next to Rune's exact coverage. The slot's outline is drawn again
+// FINE times larger, where the error is as much smaller, and averaged into the slot's bitmap.
+#define FINE 8
+static void refine_glyph(FT_GlyphSlot gs) {
+    FT_Bitmap *bm = &gs->bitmap;
+    if (bm->pixel_mode != FT_PIXEL_MODE_GRAY || gs->outline.n_points <= 0 || bm->pitch < (int)bm->width) return;
+    uint32_t w = bm->width, h = bm->rows;
+    if (w == 0u || h == 0u || w > GLYPH_MAX_PX || h > GLYPH_MAX_PX) return;
+    uint8_t *big = calloc((size_t)w * h, FINE * FINE);
+    if (!big) return;
+    FT_Bitmap fine = { .rows = h * FINE, .width = w * FINE, .pitch = (int)(w * FINE), .buffer = big, .num_grays = 256, .pixel_mode = FT_PIXEL_MODE_GRAY };
+    FT_Matrix grow = { FINE * 0x10000, 0, 0, FINE * 0x10000 };
+    FT_Outline_Transform(&gs->outline, &grow);
+    FT_Outline_Translate(&gs->outline, -(FT_Pos)gs->bitmap_left * 64 * FINE, -((FT_Pos)gs->bitmap_top - (FT_Pos)h) * 64 * FINE);
+    if (FT_Outline_Get_Bitmap(gs->library, &gs->outline, &fine) == 0) {
+        for (uint32_t y = 0; y < h; y++) {
+            for (uint32_t x = 0; x < w; x++) {
+                uint32_t sum = 0u;
+                for (uint32_t r = 0; r < FINE; r++) {
+                    const uint8_t *px = big + ((size_t)(y * FINE + r) * w + x) * FINE;
+                    for (uint32_t c = 0; c < FINE; c++) sum += px[c];
+                }
+                bm->buffer[(size_t)y * (size_t)bm->pitch + x] = (uint8_t)((sum + FINE * FINE / 2u) / (FINE * FINE));
+            }
+        }
+    }
+    free(big);
+}
+
 // Termy: renders a glyph into its face's slot, 'subbin' quarter pixels right, slanted 14 degrees
 // for an italic the family lacks.
 static FT_Error load_glyph(SizedFont *f, uint32_t gid, uint32_t subbin, int32_t load) {
@@ -640,6 +670,7 @@ static FT_Error load_glyph(SizedFont *f, uint32_t gid, uint32_t subbin, int32_t 
     FT_Set_Transform(f->ft, f->skew ? &lean : NULL, &delta);
     FT_Error err = FT_Load_Glyph(f->ft, gid, load);
     if (!err) err = FT_Render_Glyph(f->ft->glyph, FT_RENDER_MODE_NORMAL);
+    if (!err) refine_glyph(f->ft->glyph);
     FT_Set_Transform(f->ft, NULL, NULL);
     return err;
 }
