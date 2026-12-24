@@ -3,7 +3,7 @@
 namespace engine.image
 
 /// A placement to draw, in viewport cells and pixels.
-@derive(Copy)
+@derive(Copy, Eq, Show)
 pub struct ImagePlacement {
     image: ImageId,
     /// The program's image id and placement id; 0 when it gave none (sixel images, anonymous

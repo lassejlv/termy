@@ -505,6 +505,10 @@ test "platform" { provide { Sys } { assert probe()? >= 0 && Sys.getppid() > 0 &&
 | `r.at += r.number()` loses the step `number` took | the left side is read first: bind `let n = r.number()`, then `r.at += n` |
 | `v.cap()` is larger than what you asked for | `with_capacity` and `.clone()` round up to a power of two. Where the capacity counts against a budget (images), `Vec.filled(n, 0)` is exact, and stays so after `clear()` |
 | `missing or invalid package provenance receipt` | someone added a package: `cd blood && blood pkg fetch` |
+| `pattern bindings cannot be marked mut` (`if let Some(x) = &mut t.x`) | a pattern binds a copy: `let .Some(x) = std.mem.take(mut t.x) else { return }`, change `x`, `t.x = .Some(move x)` |
+| `no method .bytes on str` | a `str` is accepted where `[u8]` is asked for; loop with `s.byte(i)`, compare as text |
+| `` `x?` returns the empty or error variant early `` in a test | `?` fails a test on a failure, not on `.None`: a small helper that asserts `is .Some(_)` |
+| `1 << i` is refused with `i: u64` | the count may only be narrower: `1u8 << i.to_u8()` |
 | `requires_violation in std.hot.hot_check` at run time | wrong thread (`box_new`), or the box is already open |
 
 Add a row when you lose time to something new. One broken file stops every package, so run `blood check` before each push.
