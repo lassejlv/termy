@@ -48,6 +48,8 @@ pub fn GridRow.paint_fills<Msg>(r: GridRow, mut v: ui.View<Msg>, m: app.metrics.
 pub fn GridRow.paint_text<Msg>(r: GridRow, mut v: ui.View<Msg>, m: app.metrics.Metrics, k: Scaling) {
     let cw = m.cell_w * k.x
     let h = m.cell_h * k.y
+    // A double-width row's glyphs are twice as wide and no taller.
+    let stretch = if k.y == 1.0 { k.x } else { 1.0 }
     for s in r.spans {
         let style = app.metrics.TextStyle {
             weight: if s.bold { 700.0 } else { m.style.weight }, italic: s.italic, size: m.style.size * k.y, ..m.style
@@ -56,7 +58,7 @@ pub fn GridRow.paint_text<Msg>(r: GridRow, mut v: ui.View<Msg>, m: app.metrics.M
         // A slanted glyph leans out of its cell, so the run is a cell wider than its columns.
         let w = (s.end - s.start + 1).to_f32() * cw
         let _ = v.paint_text(r.text[s.start..s.end], ui.PaintText {
-            at: ui.Rect.new(x, k.dy, w, h), color: s.color, font: style.font(), cell_w: cw
+            at: ui.Rect.new(x, k.dy, w, h), color: s.color, font: style.font(), cell_w: cw / stretch, stretch_x: stretch
         })
     }
     for c in r.cells {
@@ -65,7 +67,7 @@ pub fn GridRow.paint_text<Msg>(r: GridRow, mut v: ui.View<Msg>, m: app.metrics.M
         // whole points off both ends, so the text stays centred where it was.
         let inset = std.f32.max(std.f32.ceil((h - 2.2 * style.size) / 2.0), 0.0)
         let at = ui.Rect.new(k.dx + c.col.to_f32() * cw, k.dy + inset, (c.width + 1).to_f32() * cw, h - 2.0 * inset)
-        let _ = v.paint_text(r.pinned[c.start..c.end], ui.PaintText { at, color: c.color, font: style.font() })
+        let _ = v.paint_text(r.pinned[c.start..c.end], ui.PaintText { at, color: c.color, font: style.font(), stretch_x: stretch })
     }
 }
 
