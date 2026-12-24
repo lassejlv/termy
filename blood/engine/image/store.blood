@@ -22,8 +22,9 @@ impl engine.snapshot.Wire for Frame {
     }
     fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
         let gap: u32 = engine.snapshot.Wire.read(mut r)?
-        let rgba: Vec<u8> = []
-        rgba.push_bytes(r.bytes()?)
+        let bytes = r.bytes()?
+        let rgba: Vec<u8> = Vec.with_capacity(bytes.len())
+        rgba.push_bytes(bytes)
         Frame { gap, rgba }
     }
 }
@@ -332,4 +333,10 @@ test "a stored image holds no spare room" {
     assert grown.cap() > 10_000
     let image = Image.from_frame(0, 1, 0, 50, 50, move grown)
     assert image.frames[0].rgba.cap() == 10_000 && image.cost() == 10_000 + IMAGE_OVERHEAD
+
+    let w = engine.snapshot.Writer.new(engine.time.Instant { ns: 0 })
+    engine.snapshot.Wire.write(image, mut w)
+    let r = engine.snapshot.Reader.new(2, w.data.clone(), engine.time.Instant { ns: 0 }, engine.intern.fixed_key())
+    let back: Image = engine.snapshot.Wire.read(mut r)?
+    assert back.frames[0].rgba.cap() == 10_000 && back.pixels() == image.pixels()
 }
