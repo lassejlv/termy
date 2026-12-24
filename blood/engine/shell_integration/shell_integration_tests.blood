@@ -1,0 +1,187 @@
+/// Each shell found on this machine is started with the integration and driven like a user.
+namespace engine.shell_integration
+
+const TIMEOUT: u64 = 15_000_000_000
+
+/// A fresh HOME holding the user's startup files.
+priv fn make_home(dir: std.r#test.TempDir, files: [(str, str)]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let home = std.sys.Fs.resolve(dir.path())?
+    for file in files {
+        let path = "$home/${file.0}"
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? home.clone())?
+        std.sys.Fs.write(path, std.bytes.of_str(file.1))?
+    }
+    std.sys.Fs.make_dir_all("$home/dir with space é")?
+    home
+}
+
+priv fn installed(shell: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? ""
+    for dir in std.path.split_paths(path) { if is_file("$dir/$shell") { return true } }
+    false
+}
+
+priv fn options(program: str, args: [str], home: str, env: [(str, str)]) -> engine.pty.PtyOptions needs { engine.pty.Sys, std.sys.Env, std.sys.Fs } {
+    let opts = engine.pty.PtyOptions { program: .Some(program.clone()), args: args.to_vec(), env: env.to_vec(), cwd: .Some(home.clone()), ..engine.pty.PtyOptions {} }
+    opts.env.push(("HOME", home.clone()))
+    opts.env.push(("XDG_CONFIG_HOME", "$home/.config"))
+    opts.env.push(("skip_global_compinit", "1"))
+    assert apply(mut opts, Features {}) is .Some(_)
+    opts
+}
+
+/// Everything the child wrote.
+struct Output { bytes: Vec<u8> }
+
+/// Reads until the output after `from` contains `needle`; returns the end of the match.
+priv fn Output.wait(mut o: Output, pty: engine.pty.Pty, from: u64, needle: str) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let deadline = engine.time.Instant.now().plus(TIMEOUT)
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    loop {
+        let at = std.bytes.find(o.bytes, from, o.bytes.len(), needle)
+        if at < o.bytes.len() { return at + needle.len() }
+        let left = deadline.since(engine.time.Instant.now())
+        let fds = std.os.poll_batch(pty.raw_fd(), std.os.POLLIN)
+        let ready = left > 0 && std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), (left / 1_000_000).to_i32() + 1)? > 0
+        let n = if ready { pty.read(mut buf)? } else { 0 }
+        if n == 0 {
+            let shown = std.text.from_utf8_lossy(o.bytes.view_of()[from..])
+            assert (needle.clone(), shown) == (needle.clone(), "")
+            fail std.os.Errno { code: std.os.ETIMEDOUT }
+        }
+        o.bytes.push_bytes(buf.view_of()[..n])
+    }
+}
+
+/// Runs `false`, `true` and a `cd` into a directory whose name needs URL encoding, checking
+/// the raw marks the shell sends for each.
+/// `hook_marker` is printed by the user's own prompt hook, which must keep running and see
+/// the command's status.
+priv fn drive_raw(opts: engine.pty.PtyOptions, user_rc_marker: str, hook_marker: str) needs { engine.pty.Sys, std.os.Libc, engine.thread.Sys, std.sys.Env, std.sys.Fs } fails { std.os.Errno } {
+    let pty = engine.pty.Pty.spawn(opts)?
+    let code = try drive(pty, user_rc_marker, hook_marker)
+    pty.close()
+    assert code == .Ok(.Some(0))
+}
+
+priv fn drive(pty: engine.pty.Pty, user_rc_marker: str, hook_marker: str) -> Option<i32> needs { engine.pty.Sys, std.os.Libc } fails { std.os.Errno } {
+    let out = Output { bytes: [] }
+    let at = out.wait(pty, 0, user_rc_marker)?
+    at = out.wait(pty, at, "\x1b]133;A")?
+    at = out.wait(pty, at, "\x1b]133;B")?
+    pty.write_all(b"false\r")?
+    at = out.wait(pty, at, "\x1b]133;C")?
+    let done = out.wait(pty, at, "\x1b]133;D;1\x07")?
+    let hook = out.wait(pty, at, hook_marker)?
+    at = out.wait(pty, std.num.max(done, hook), "\x1b]133;B")?
+    pty.write_all(b"true\r")?
+    at = out.wait(pty, at, "\x1b]133;D;0\x07")?
+    pty.write_all("cd 'dir with space é'\r")?
+    let _ = out.wait(pty, at, "dir%20with%20space%20%C3%A9\x07")?
+    pty.write_all(b"exit\r")?
+    // The shell may still print: keep reading so it never blocks on a full pty.
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    while (pty.read(mut buf) ?? 0) > 0 {}
+    pty.wait()?.code()
+}
+
+test "zsh marks commands and keeps the users files" {
+    provide { engine.pty.Live } {
+        if !installed("zsh") { return }
+        let dir = std.r#test.TempDir.with_prefix("termy-si-zsh")?
+        defer dir.close_quiet()
+        let home = make_home(dir, [
+            (".zshenv", "export FROM_ZSHENV=env-ok\n"),
+            (".zshrc", "echo zsh-rc-$$FROM_ZSHENV\nPS1='%# '\nprecmd() { echo zsh-user-precmd-$$? }\n"),
+        ])?
+        drive_raw(options("zsh", [], home, []), "zsh-rc-env-ok", "zsh-user-precmd-1")?
+        // A login shell whose user set ZDOTDIR (here through `[shell] env`).
+        let zdir = std.r#test.TempDir.with_prefix("termy-si-zsh-zdotdir")?
+        defer zdir.close_quiet()
+        let zhome = make_home(zdir, [("zdot/.zprofile", "echo -n zdot-profile-\n"), ("zdot/.zshrc", "echo zdot-rc\n")])?
+        drive_raw(options("zsh", ["-l"], zhome, [("ZDOTDIR", "$zhome/zdot")]), "zdot-profile-zdot-rc", "\x1b]133;A")?
+    }
+}
+
+test "bash login and interactive run the users files" {
+    provide { engine.pty.Live } {
+        if !installed("bash") { return }
+        let dir = std.r#test.TempDir.with_prefix("termy-si-bash")?
+        defer dir.close_quiet()
+        let home = make_home(dir, [
+            (".bash_profile", "echo bash-profile-ran\nPROMPT_COMMAND='echo bash-user-pc-$$?;'\nPS1='\\$$ '\n"),
+            (".bashrc", "echo bash-rc-ran\nPROMPT_COMMAND=(\"echo bash-array-pc-\\$$?\")\nPS1='\\$$ '\n"),
+        ])?
+        // `/bin/bash` is bash 3.2 on macOS.
+        for bash in ["bash", "/bin/bash"] {
+            drive_raw(options(bash, ["-l"], home, []), "bash-profile-ran", "bash-user-pc-1")?
+            drive_raw(options(bash, [], home, []), "bash-rc-ran", "bash-array-pc-1")?
+        }
+        // The DEBUG-trap path bash before 4.4 takes.
+        drive_raw(options("bash", ["-l"], home, [("TERMY_BASH_PREEXEC", "debug")]), "bash-profile-ran", "bash-user-pc-1")?
+    }
+}
+
+test "fish marks commands and keeps the users config" {
+    provide { engine.pty.Live } {
+        if !installed("fish") { return }
+        let dir = std.r#test.TempDir.with_prefix("termy-si-fish")?
+        defer dir.close_quiet()
+        let home = make_home(dir, [(".config/fish/config.fish", "echo fish-config-ran\nfunction fish_prompt; echo -n fish-user-prompt'> '; end\n")])?
+        drive_raw(options("fish", [], home, []), "fish-config-ran", "fish-user-prompt> ")?
+    }
+}
+
+/// starship rebuilds the prompt (and in bash, PROMPT_COMMAND and preexec) on its own.
+test "starship prompts keep the marks" {
+    provide { engine.pty.Live } {
+        if !installed("starship") { return }
+        for shell in ["zsh", "bash"] {
+            if !installed(shell) { continue }
+            let dir = std.r#test.TempDir.with_prefix("termy-si-starship")?
+            defer dir.close_quiet()
+            let zsh = shell == "zsh"
+            let home = make_home(dir, [
+                (if zsh { ".zshrc" } else { ".bash_profile" }, "echo starship-$shell\neval \"$$(starship init $shell)\"\n"),
+                ("starship.toml", "add_newline = false\n"),
+            ])?
+            let login: Vec<str> = if zsh { [] } else { ["-l"] }
+            let opts = options(shell, login, home, [])
+            opts.env.push(("STARSHIP_CONFIG", "$home/starship.toml"))
+            drive_raw(opts, "starship-$shell", "\x1b]133;A")?
+        }
+    }
+}
+
+/// a cache cleaner wiping the scripts while termy runs
+test "removed scripts are written again" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("termy-si-rewrite")?
+        defer dir.close_quiet()
+        let scripts = "${dir.path()}/scripts"
+        write_files(scripts)?
+        std.sys.Fs.remove_tree(scripts)?
+        write_files(scripts)?
+        for file in FILES { assert std.sys.Fs.read_text("$scripts/${file.0}")? == file.1 }
+    }
+}
+
+test "unknown shells and bash with arguments are left alone" {
+    provide { engine.pty.Live } {
+        let opts = engine.pty.PtyOptions { program: .Some("/bin/sh"), ..engine.pty.PtyOptions {} }
+        let before = opts.clone()
+        assert apply(mut opts, Features {}) is .None && opts == before
+        let bash = engine.pty.PtyOptions { program: .Some("bash"), args: ["-c", "true"], ..engine.pty.PtyOptions {} }
+        let untouched = bash.clone()
+        assert apply(mut bash, Features {}) is .None && bash == untouched
+    }
+}
+
+test "features are passed to the scripts" {
+    provide { engine.pty.Live } {
+        let opts = engine.pty.PtyOptions { program: .Some("zsh"), ..engine.pty.PtyOptions {} }
+        let _ = apply(mut opts, Features { cwd: true, title: false })
+        let names = [e.1.clone() for e in opts.env if e.0 == "TERMY_SHELL_FEATURES"]
+        assert names == ["cwd"]
+    }
+}

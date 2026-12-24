@@ -1,5 +1,15 @@
 /// Automatic shell integration: bash, zsh and fish learn to send OSC 133 prompt/command marks
 /// (with exit status), OSC 7 working directories and titles, without editing any dotfile.
+///
+/// The scripts in `crates/engine/shell-integration/` are embedded and written to a per-user
+/// cache directory named after their content hash, again whenever a spawn finds one missing.
+/// [`apply`] then points the shell at them:
+/// - zsh: `ZDOTDIR` names a directory whose `.zshenv` restores the user's `ZDOTDIR`, runs their
+///   `.zshenv` and loads the hooks; zsh reads the rest of the user's files itself.
+/// - bash: `bash --rcfile` naming the script, which runs the
+///   startup files bash would have run (login or not) and adds the hooks.
+/// - fish: our directory first in `XDG_DATA_DIRS`, whose `fish/vendor_conf.d` script restores
+///   the variable and adds the hooks.
 namespace engine.shell_integration
 
 /// Which optional parts of the integration run. The OSC 133 marks always do.
@@ -15,3 +25,135 @@ pub struct Features {
 /// A shell Termy knows how to integrate.
 @derive(Copy, Eq, Show)
 pub enum Shell { Bash, Zsh, Fish }
+
+/// Embedded scripts: path below the integration directory, contents.
+const FILES: [(str, str); 4] = [
+    ("zsh/.zshenv", ZSHENV),
+    ("zsh/termy-integration.zsh", ZSH),
+    ("bash/termy.bash", BASH),
+    ("fish/vendor_conf.d/termy-shell-integration.fish", FISH),
+]
+
+/// Rewrites `opts` so the shell it runs loads the integration. Returns the shell, or `.None`
+/// (leaving `opts` alone) for an unknown shell, bash with arguments other than `-l`/`--login`,
+/// or when the scripts cannot be written.
+pub fn apply(mut opts: engine.pty.PtyOptions, features: Features) -> Option<Shell> needs { engine.pty.Sys, std.sys.Env, std.sys.Fs } {
+    let program = match opts.program {
+        .Some(p) => p.clone(),
+        .None => engine.pty.default_shell(),
+    }
+    let shell = shell_of(program)?
+    if shell == .Bash && opts.args.any({ a => a != "-l" && a != "--login" }) { return .None }
+    let dir = install()?
+
+    let env: Vec<(str, str)> = []
+    match shell {
+        .Zsh => {
+            if env_value(opts, "ZDOTDIR") is .Some(user) { env.push(("TERMY_ZDOTDIR", user.clone())) }
+            env.push(("ZDOTDIR", "$dir/zsh"))
+        }
+        .Bash => {
+            // `.None` is the login shell; `-l`/`--login` ask for one.
+            let login = opts.program is .None || !opts.args.is_empty()
+            env.push(("TERMY_BASH_INJECT", if login { "login" } else { "1" }))
+        }
+        .Fish => match env_value(opts, "XDG_DATA_DIRS") {
+            .Some(user) => {
+                env.push(("TERMY_XDG_DATA_DIRS", user.clone()))
+                env.push(("XDG_DATA_DIRS", "$dir:$user"))
+            }
+            .None => env.push(("XDG_DATA_DIRS", "$dir:/usr/local/share:/usr/share")),
+        },
+    }
+    let names: Vec<str> = []
+    if features.cwd { names.push("cwd") }
+    if features.title { names.push("title") }
+    env.push(("TERMY_SHELL_FEATURES", std.text.join(names, ",")))
+
+    if shell == .Bash {
+        opts.program = .Some(program)
+        opts.args = ["--rcfile", "$dir/bash/termy.bash"]
+    }
+    for e in env {
+        opts.env.retain { set => set.0 != e.0 }
+        opts.env.push(e.clone())
+    }
+    .Some(shell)
+}
+
+priv fn shell_of(program: str) -> Option<Shell> {
+    let name = std.path.file_name(program) catch { std.NotFound {} => return .None }
+    while name.starts_with("-") { name = name[1..].clone() }
+    match name {
+        "bash" => .Some(.Bash),
+        "zsh" => .Some(.Zsh),
+        "fish" => .Some(.Fish),
+        _ => .None,
+    }
+}
+
+/// `name` as the child will see it: `opts.env` first, then this process's environment.
+priv fn env_value(opts: engine.pty.PtyOptions, name: str) -> Option<str> needs { std.sys.Env } {
+    let i = opts.env.len()
+    while i > 0 {
+        i -= 1
+        if opts.env[i].0 == name { return .Some(opts.env[i].1.clone()) }
+    }
+    std.sys.Env.var(name)
+}
+
+/// Writes any missing script and returns their directory.
+///
+/// Runs on every spawn so scripts a cache cleaner removed while termy runs come back
+/// before the next shell points `ZDOTDIR` at them.
+priv fn install() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let name = "termy/shell-integration-"
+    name.push_hex_u64(CONTENT_HASH, 16)
+    let dir = std.path.join(cache_dir()?, name)
+    write_files(dir) catch { std.sys.IoError { .. } => return .None }
+    .Some(dir)
+}
+
+/// Writes every file that is missing, through a temporary name so a concurrent Termy never
+/// reads a half-written script.
+priv fn write_files(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for file in FILES {
+        let path = "$dir/${file.0}"
+        if is_file(path) { continue }
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? dir.clone())?
+        std.sys.Fs.write_atomic(path, file.1)?
+    }
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    stat.kind == .File
+}
+
+/// The user's cache directory: `$XDG_CACHE_HOME`, else `~/Library/Caches` on macOS and
+/// `~/.cache` elsewhere.
+priv fn cache_dir() -> Option<str> needs { std.sys.Env } {
+    if absolute("XDG_CACHE_HOME") is .Some(dir) { return .Some(dir.clone()) }
+    let home = absolute("HOME")?
+    .Some(std.path.join(home, if std.os.macos() { "Library/Caches" } else { ".cache" }))
+}
+
+priv fn absolute(name: str) -> Option<str> needs { std.sys.Env } {
+    let path = std.sys.Env.var(name)?
+    if path.starts_with("/") { .Some(path) } else { .None }
+}
+
+/// FNV-1a over every file name and body, so each version of the scripts gets its own directory.
+const CONTENT_HASH: u64 = content_hash()
+
+priv fn content_hash() -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for file in FILES { h = fnv(fnv(h, file.0), file.1) }
+    h
+}
+
+priv fn fnv(from: u64, bytes: [u8]) -> u64 {
+    let h = from
+    for b in bytes { h = (h ^ b.to_u64()).wrapping_mul(0x0100_0000_01b3) }
+    h
+}
