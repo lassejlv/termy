@@ -1,0 +1,320 @@
+/// Regular expressions over the haystack: a cursor that reads a logical line (soft-wrapped
+/// rows together) as code points with their cells, the leftmost-first, non-overlapping
+/// iteration of matches along a line, and the skip to the next cell where the pattern's
+/// literal prefix could start.
+namespace engine.search.regex
+
+/// One code point of a line and the cell it belongs to.
+@derive(Copy)
+pub struct Unit {
+    c: u32,
+    /// Row index and column of its cell.
+    at: (u64, u16),
+    /// It is the first code point of its cell: a match may start before it and end after
+    /// the one before it.
+    first: bool,
+}
+
+/// Where a cursor is, without the row it holds: what Rust copies a whole cursor for.
+@derive(Copy)
+pub struct Place {
+    index: u64,
+    x: u64,
+    /// Byte offset into the current cell's cluster.
+    sub: u64,
+    /// The code point before the position, `.None` at the line's start.
+    prev: Option<u32>,
+}
+
+/// A position in a logical line, read code point by code point. The haystack is an argument of
+/// every method: a row read through a field of the cursor could not be stored in the cursor.
+pub struct Cursor {
+    /// The line's first and last rows.
+    first_row: u64,
+    last_row: u64,
+    /// Row `at.index`; a packed one is decoded once, when the cursor gets there.
+    row: engine.search.Row,
+    at: Place,
+    /// The last skip found the whole prefix at the position, no cluster in it.
+    exact: bool = false,
+}
+
+/// At the start of the logical line whose rows are `first..=last`.
+pub fn Cursor.new(hay: engine.search.Haystack, first: u64, last: u64) -> Cursor {
+    Cursor {
+        first_row: first, last_row: last, row: hay.row_cells(first),
+        at: Place { index: first, x: 0, sub: 0, prev: .None },
+    }
+}
+
+pub fn Cursor.place(c: Cursor) -> Place { c.at }
+
+/// Back to a place the cursor was at.
+pub fn Cursor.resume(mut c: Cursor, hay: engine.search.Haystack, at: Place) {
+    c.to_row(hay, at.index)
+    c.at = at
+    c.exact = false
+}
+
+priv fn Cursor.to_row(mut c: Cursor, hay: engine.search.Haystack, index: u64) {
+    if index == c.at.index { return }
+    c.row = hay.row_cells(index)
+    c.at.index = index
+}
+
+/// At the start of cell `x` of the row it is on.
+priv fn Cursor.seek(mut c: Cursor, hay: engine.search.Haystack, x: u64) {
+    c.at.x = x
+    c.at.sub = 0
+    c.at.prev = c.char_before(hay)
+}
+
+@inline
+pub fn Cursor.prev(c: Cursor) -> Option<u32> { c.at.prev }
+
+/// The last skip landed on the program's whole prefix (every code point of it a cell).
+@inline
+pub fn Cursor.exact(c: Cursor) -> bool { c.exact }
+
+/// Moves past spacers and row ends to the next cell with text; false at the line's end.
+@inline
+priv fn Cursor.settle(mut c: Cursor, hay: engine.search.Haystack) -> bool {
+    loop {
+        if c.at.x == c.row.n {
+            if c.at.index == c.last_row { return false }
+            c.to_row(hay, c.at.index + 1)
+            c.at.x = 0
+            continue
+        }
+        if !engine.search.is_spacer(c.row.view.cell(c.at.x.to_u16())) { return true }
+        c.at.x += 1
+    }
+}
+
+pub fn Cursor.peek(mut c: Cursor, hay: engine.search.Haystack) -> Option<Unit> {
+    if !c.settle(hay) { return .None }
+    let cell = c.row.view.cell(c.at.x.to_u16())
+    let cp = match hay.cluster(cell) {
+        .Some(cluster) => if c.at.sub < cluster.len() { std.text.scalar_at(cluster, c.at.sub) } else { ' ' },
+        .None => cell.char() ?? ' ',
+    }
+    .Some(Unit { c: cp, at: (c.at.index, c.at.x.to_u16()), first: c.at.sub == 0 })
+}
+
+/// Steps past the code point `peek` returned.
+pub fn Cursor.advance(mut c: Cursor, hay: engine.search.Haystack, unit: Unit) {
+    c.at.prev = .Some(unit.c)
+    if hay.cluster(c.row.view.cell(c.at.x.to_u16())) is .Some(cluster) {
+        let sub = c.at.sub + utf8_len(unit.c)
+        if sub < cluster.len() {
+            c.at.sub = sub
+            return
+        }
+    }
+    c.at.sub = 0
+    c.at.x += 1
+}
+
+priv fn utf8_len(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x1_0000 { 3 } else { 4 } }
+
+/// The last code point before the start of the current cell, or `.None` at the line's
+/// start.
+priv fn Cursor.char_before(c: Cursor, hay: engine.search.Haystack) -> Option<u32> {
+    if c.last_char(hay, c.row, c.at.x) is .Some(cp) { return .Some(cp) }
+    let index = c.at.index
+    while index > c.first_row {
+        index -= 1
+        let row = hay.row_cells(index)
+        if c.last_char(hay, row, row.n) is .Some(cp) { return .Some(cp) }
+    }
+    .None
+}
+
+/// The last code point in the cells of `row` before `end`.
+priv fn Cursor.last_char(c: Cursor, hay: engine.search.Haystack, row: engine.search.Row, end: u64) -> Option<u32> {
+    let x = end
+    while x > 0 {
+        x -= 1
+        let cell = row.view.cell(x.to_u16())
+        if engine.search.is_spacer(cell) { continue }
+        return match hay.cluster(cell) {
+            .Some(cluster) => if cluster.is_empty() { .Some(' ') } else {
+                .Some(std.text.scalar_at(cluster, std.text.char_start_before(cluster, cluster.len())))
+            },
+            .None => .Some(cell.char() ?? ' '),
+        }
+    }
+    .None
+}
+
+/// Moves to the next cell (this one included, when at its start) where a match could
+/// start, by the program's literal prefixes or its first code points; false when the line
+/// has none. Stays when the program gives nothing to skip by.
+pub fn Cursor.skip(mut c: Cursor, hay: engine.search.Haystack, program: Program) -> bool {
+    c.exact = false
+    let one = program.prefixes.len() == 1
+    if !one && program.first is .None { return true }
+    if c.at.sub > 0 {
+        c.at.sub = 0
+        c.at.x += 1
+    }
+    // The position's `prev` is read from the cells once it lands.
+    let candidate = if one { Candidate.new(program.prefixes[0][0], program.prefix_fold) } else { Candidate { a: 0, b: 0, c: 0 } }
+    loop {
+        let hit = if one { c.skip_to(hay, program.prefixes[0], program.prefix_fold, candidate) } else { c.skip_by(hay, program) }
+        if hit is .Some((x, exact)) {
+            c.seek(hay, x)
+            c.exact = exact
+            return true
+        }
+        if c.at.index == c.last_row { return false }
+        c.to_row(hay, c.at.index + 1)
+        c.at.x = 0
+    }
+}
+
+/// The first cell of the row, from the position on, whose code point may start a match and
+/// where one of the prefixes (if any) could start.
+priv fn Cursor.skip_by(c: Cursor, hay: engine.search.Haystack, program: Program) -> Option<(u64, bool)> {
+    let cells = c.row.view.cells()
+    for x in c.at.x..c.row.n {
+        let cell = if x < cells.len() { cells[x] } else { engine.cell.Cell.BLANK }
+        let flags = cell.flags()
+        let hit = flags.contains(engine.cell.CellFlags.GRAPHEME)
+            || !engine.search.is_spacer(cell) && program.may_start_content(cell.content())
+        if hit && (program.prefixes.is_empty() || c.any_prefix(hay, program, x)) { return .Some((x, false)) }
+    }
+    .None
+}
+
+priv fn Cursor.any_prefix(c: Cursor, hay: engine.search.Haystack, program: Program, x: u64) -> bool {
+    for p in program.prefixes { if c.prefix_at(hay, x, p, program.prefix_fold) is .Some(_) { return true } }
+    false
+}
+
+/// The first cell of the row, from the position on, where `prefix` could start, and whether
+/// all of it is there. A cluster always could: the code points of the cell are left to the
+/// matcher.
+priv fn Cursor.skip_to(c: Cursor, hay: engine.search.Haystack, prefix: [u8], fold: bool, first: Candidate) -> Option<(u64, bool)> {
+    let n = c.row.n
+    let all = c.row.view.cells()
+    let cells = all[..std.num.min(n, all.len())]
+    let x = c.at.x
+    while x < cells.len() {
+        let block = std.num.min(x + 16, cells.len())
+        if (if x + 16 <= cells.len() { first.any16(cells, x) } else { first.any(cells[x..]) }) {
+            for col in x..block {
+                if first.matches(cells[col]) && c.prefix_at(hay, col, prefix, fold) is .Some(exact) { return .Some((col, exact)) }
+            }
+        }
+        x = block
+    }
+    if prefix[0] == ' ' {
+        // Columns past the written part of a row that continues are spaces.
+        for col in x..n { if c.prefix_at(hay, col, prefix, fold) is .Some(exact) { return .Some((col, exact)) } }
+    }
+    .None
+}
+
+/// Whether `prefix` could start at cell `x` of the row: `.None` on a mismatch, true when it
+/// is there, false when it reaches a cluster first (the matcher decides).
+priv fn Cursor.prefix_at(c: Cursor, hay: engine.search.Haystack, x: u64, prefix: [u8], fold: bool) -> Option<bool> {
+    let read: u64 = 0
+    let step = prefix_in(c.row, x, prefix, fold, mut read)
+    let index = c.at.index
+    while step is .RowEnd {
+        if index == c.last_row { return .None }
+        index += 1
+        step = prefix_in(hay.row_cells(index), 0, prefix, fold, mut read)
+    }
+    match step {
+        .Whole => .Some(true),
+        .Cluster => .Some(false),
+        .Mismatch | .RowEnd => .None,
+    }
+}
+
+@derive(Copy, Eq)
+enum Prefix { Whole, Cluster, Mismatch, RowEnd }
+
+/// Compares `prefix`, of which `read` bytes matched before, with the cells of `row` from `x` on.
+priv fn prefix_in(row: engine.search.Row, x: u64, prefix: [u8], fold: bool, mut read: u64) -> Prefix {
+    for x in x..row.n {
+        let cell = row.view.cell(x.to_u16())
+        if engine.search.is_spacer(cell) { continue }
+        if cell.flags().contains(engine.cell.CellFlags.GRAPHEME) { return .Cluster }
+        let c = cell.char() ?? ' '
+        if fold { c = engine.search.fold_char(c) }
+        if c != prefix[read].to_u32() { return .Mismatch }
+        read += 1
+        if read == prefix.len() { return .Whole }
+    }
+    .RowEnd
+}
+
+/// Cells that may start a match: the prefix's first byte (both cases when folded, and the
+/// Kelvin sign, which folds to `k`), or any cluster.
+@derive(Copy)
+struct Candidate { a: u32, b: u32, c: u32 }
+
+priv fn Candidate.new(byte: u8, fold: bool) -> Candidate {
+    let a = byte.to_u32()
+    if byte == ' ' { return Candidate { a, b: 0, c: 0 } }
+    if fold && byte == 'k' { return Candidate { a, b: 'K', c: 0x212a } }
+    if fold && byte >= 'a' && byte <= 'z' { return Candidate { a, b: a - 32, c: a - 32 } }
+    Candidate { a, b: a, c: a }
+}
+
+@inline
+priv fn Candidate.matches(k: Candidate, cell: engine.cell.Cell) -> bool {
+    let content = cell.content()
+    content == k.a || content == k.b || content == k.c || cell.flags().contains(engine.cell.CellFlags.GRAPHEME)
+}
+
+/// Whether any of the cells matches.
+priv fn Candidate.any(k: Candidate, cells: [engine.cell.Cell]) -> bool {
+    for cell in cells { if k.matches(cell) { return true } }
+    false
+}
+
+/// Whether any of the 16 cells from `at` on matches. Without a branch, so the loop vectorizes.
+@inline
+priv fn Candidate.any16(k: Candidate, cells: [engine.cell.Cell], at: u64) -> bool {
+    let window = cells[at..at + 16]
+    let hits: u32 = 0
+    for i in 0..16u64 { hits |= if k.matches(window[i]) { 1 } else { 0 } }
+    hits != 0
+}
+
+namespace engine.search
+
+/// The rows of the logical line around row `index`: its first and last.
+pub fn Haystack.line_around(hay: Haystack, index: u64) -> (u64, u64) {
+    let first = index
+    while first > 0 && hay.grid.meta(first - 1).wrapped() { first -= 1 }
+    let total = hay.grid.total_lines()
+    let last = index
+    while last + 1 < total && hay.grid.meta(last).wrapped() { last += 1 }
+    (first, last)
+}
+
+/// The matches on the logical line `line.0..=line.1`, in order, as long as `keep` says to
+/// go on; false when the search ran out of work.
+pub fn Haystack.regex_line(hay: Haystack, mut vm: engine.search.regex.Vm, line: (u64, u64), keep: (Match) -> bool) -> bool {
+    let cursor = engine.search.regex.Cursor.new(hay, line.0, line.1)
+    loop {
+        let .Some(found) = vm.run(hay, mut cursor) else { return !vm.spent() }
+        if found.matched(hay) is .Some(m) { if !keep(m) { return true } }
+        // Leftmost-first, non-overlapping: the next search starts where this one ended,
+        // or a cell later after an empty match.
+        cursor.resume(hay, found.resume)
+        if found.empty {
+            let .Some(unit) = cursor.peek(hay) else { return true }
+            cursor.advance(hay, unit)
+            while cursor.peek(hay) is .Some(unit) {
+                if unit.first { break }
+                cursor.advance(hay, unit)
+            }
+        }
+    }
+}
