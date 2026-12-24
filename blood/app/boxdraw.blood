@@ -1,0 +1,591 @@
+/// Box drawing (U+2500..U+257F, the diagonals ╱ ╲ ╳ corner to corner), block elements
+/// (U+2580..U+259F), braille (U+2800..U+28FF, in runs of three cells or more: see
+/// `screen/row`), sextants and eighth blocks (Symbols for Legacy Computing) and the powerline
+/// separators (U+E0B0..U+E0BF) drawn as vector shapes that fill the whole cell, so lines, graphs
+/// and status bars join across rows and columns whatever the line height. Font glyphs for these
+/// stop at the font's ascent and descent and leave gaps between rows, and most fonts lack the
+/// sextants.
+///
+/// Also the media symbols ⏴⏵⏶⏷⏸⏹⏺, ⧉ and ⎿, which TUIs such as Claude Code use as status
+/// marks in the text colour: the only font most Linux systems have for the media symbols is the
+/// colour emoji font, which ignores the colour and is twice too wide, and CJK fonts draw ⎿ an em
+/// wide, so it shrinks to a speck in one cell.
+namespace app.boxdraw
+
+/// One drawing step of a shape, in points: `rect` is x, y, width and height.
+pub enum Op {
+    Rect { rect: [f32; 4], radii: [f32; 4], color: ui.Color }
+    Fill { points: Vec<[f32; 2]>, color: ui.Color }
+    Stroke { points: Vec<[f32; 2]>, width: f32, color: ui.Color }
+}
+
+/// Vector drawing in paint order, in place of Rune's `Shape`.
+pub struct Shape { ops: Vec<Op> = [] }
+
+pub fn Shape.is_empty(s: Shape) -> bool { s.ops.is_empty() }
+
+pub fn Shape.rect(mut s: Shape, x: f32, y: f32, w: f32, h: f32, color: ui.Color) {
+    s.rounded_rect(x, y, w, h, 0.0, color)
+}
+
+pub fn Shape.rounded_rect(mut s: Shape, x: f32, y: f32, w: f32, h: f32, radius: f32, color: ui.Color) {
+    s.ops.push(Op.Rect { rect: [x, y, w, h], radii: [radius; 4], color })
+}
+
+pub fn Shape.fill(mut s: Shape, move points: Vec<[f32; 2]>, color: ui.Color) {
+    s.ops.push(Op.Fill { points: move points, color })
+}
+
+pub fn Shape.stroke(mut s: Shape, move points: Vec<[f32; 2]>, width: f32, color: ui.Color) {
+    s.ops.push(Op.Stroke { points: move points, width, color })
+}
+
+/// Whether `c` is drawn here rather than by the font.
+pub fn covers(c: u32) -> bool {
+    arms(c) is .Some(_) || block(c) is .Some(_) || (c >= 0x256d && c <= 0x2573)
+        || cells(c) is .Some(_) || powerline(c) is .Some(_) || pictograph(c) is .Some(_)
+}
+
+/// Adds `c` in a cell at `x` of a row `w` x `h` points to `shape`. `stroke` is a light line.
+pub fn draw(mut shape: Shape, c: u32, x: f32, w: f32, h: f32, stroke: f32, color: ui.Color) {
+    if block(c) is .Some(b) {
+        shape.rect(x + b[0] * w, b[1] * h, (b[2] - b[0]) * w, (b[3] - b[1]) * h, ui.Color { a: color.a * b[4], ..color })
+        return
+    }
+    if cells(c) is .Some(parts) { draw_cells(mut shape, parts, x, w, h, color); return }
+    if powerline(c) is .Some(glyph) { draw_powerline(mut shape, glyph, x, w, h, stroke, color); return }
+    if pictograph(c) is .Some(p) { draw_pictograph(mut shape, p, x, w, h, stroke, color); return }
+    if dashes(c) is .Some(d) { draw_dashes(mut shape, d, x, w, h, stroke, color); return }
+    if c >= 0x2571 && c <= 0x2573 {
+        // Corner to corner, so diagonals in neighbouring cells meet at their corners.
+        if c != 0x2572 { shape.stroke([[x, h], [x + w, 0.0]], stroke, color) }
+        if c != 0x2571 { shape.stroke([[x, 0.0], [x + w, h]], stroke, color) }
+        return
+    }
+    if rounded(c) is .Some(d) { draw_rounded(mut shape, d, x, w, h, stroke, color); return }
+    if arms(c) is .Some(a) { draw_arms(mut shape, a, x, w, h, stroke, color) }
+}
+
+/// A line of thickness `t` through `center` starts `floor(t / 2)` before it.
+priv fn lo(center: f32, t: f32) -> f32 { center - std.f32.floor(t / 2.0) }
+
+priv fn heavy_of(stroke: f32) -> f32 { std.f32.max(stroke * 2.0, stroke + 1.0) }
+
+priv fn draw_powerline(mut shape: Shape, glyph: Glyph, x: f32, w: f32, h: f32, stroke: f32, color: ui.Color) {
+    match glyph {
+        .Fill(p) => shape.fill([[x + q[0] * w, q[1] * h] for q in p], color),
+        .Line(p) => shape.stroke([[x + q[0] * w, q[1] * h] for q in p], stroke, color),
+        .Slash(p) => shape.stroke([[x + q[0] * w, q[1] * h] for q in p], stroke, color),
+        .Half { right, fill } => {
+            // Half an ellipse from the top to the bottom of the flat edge, through the middle
+            // of the other edge.
+            let arc: Vec<[f32; 2]> = []
+            for i: u32 in 0..17 {
+                let a = i.to_f32() / 16.0 * PI
+                let dx = std.f32.sin(a)
+                let px = if right { dx } else { 1.0 - dx }
+                arc.push([x + px * w, (0.5 - 0.5 * std.f32.cos(a)) * h])
+            }
+            if fill { shape.fill(move arc, color) } else { shape.stroke(move arc, stroke, color) }
+        }
+    }
+}
+
+priv fn draw_dashes(mut shape: Shape, d: (u32, bool, bool), x: f32, w: f32, h: f32, stroke: f32, color: ui.Color) {
+    let (n, vertical, heavy) = d
+    let t = if heavy { heavy_of(stroke) } else { stroke }
+    let len = if vertical { h } else { w }
+    let across = if vertical { x + std.f32.floor(w / 2.0) } else { std.f32.floor(h / 2.0) }
+    // Dashes of whole points from whole points of the cell, so every dash of a cell snaps to
+    // the same length however the cell sits on the pixel grid.
+    let slot = len / n.to_f32()
+    let dash = std.f32.max(std.f32.round(slot / 2.0), 1.0)
+    for i in 0..n {
+        let start = std.f32.round(i.to_f32() * slot + (slot - dash) / 2.0)
+        if vertical { shape.rect(lo(across, t), start, t, dash, color) }
+        else { shape.rect(x + start, lo(across, t), dash, t, color) }
+    }
+}
+
+priv fn draw_rounded(mut shape: Shape, d: (f32, f32), x: f32, w: f32, h: f32, t: f32, color: ui.Color) {
+    let (dx, dy) = d
+    let lx = lo(x + std.f32.floor(w / 2.0), t) + t / 2.0
+    let ly = lo(std.f32.floor(h / 2.0), t) + t / 2.0
+    let r = std.f32.max(std.f32.floor(std.f32.min(w, h) / 2.0), 1.0)
+    let cx = lx + dx * r
+    let cy = ly + dy * r
+    let arc: Vec<[f32; 2]> = []
+    for i: u32 in 0..13 {
+        let a = i.to_f32() / 12.0 * (PI / 2.0)
+        arc.push([cx - dx * r * std.f32.sin(a), cy - dy * r * std.f32.cos(a)])
+    }
+    let to_x = if dx > 0.0 { x + w } else { x }
+    let to_y = if dy > 0.0 { h } else { 0.0 }
+    shape.stroke(move arc, t, color)
+    shape.rect(std.f32.min(cx, to_x), ly - t / 2.0, (cx - to_x).abs(), t, color)
+    shape.rect(lx - t / 2.0, std.f32.min(cy, to_y), t, (cy - to_y).abs(), color)
+}
+
+/// The lines an arm of kind `k` draws across an axis centred on `c`: (start, thickness) of the
+/// first and the last.
+priv fn lines(k: u8, c: f32, stroke: f32) -> [(f32, f32); 2] {
+    if k == 3 { return [(lo(c, stroke) - stroke, stroke), (lo(c, stroke) + stroke, stroke)] }
+    let t = if k == 2 { heavy_of(stroke) } else { stroke }
+    [(lo(c, t), t); 2]
+}
+
+/// Where a line of an arm, `off` from the axis, meets the arms across it: the near line of
+/// the crossing arm on its own side, else the far line of the one on the other side, else
+/// the centre. `first` arms (left, up) end there; the others start there.
+priv fn reach(first: bool, off: f32, same: u8, other: u8, c: f32, t: f32, stroke: f32) -> f32 {
+    if same == 0 && other == 0 { return if first { lo(c, t) + t } else { lo(c, t) } }
+    if off == 0.0 {
+        let at = if first { std.f32.MIN } else { std.f32.MAX }
+        for k in [same, other] {
+            if k == 0 { continue }
+            let l = lines(k, c, stroke)
+            at = if first { std.f32.max(at, l[1].0 + l[1].1) } else { std.f32.min(at, l[0].0) }
+        }
+        return at
+    }
+    if same == 0 {
+        let l = lines(other, c, stroke)
+        return if first { l[1].0 + l[1].1 } else { l[0].0 }
+    }
+    let l = lines(same, c, stroke)
+    if first { l[0].0 + l[0].1 } else { l[1].0 }
+}
+
+priv fn draw_arms(mut shape: Shape, a: [u8; 4], x: f32, w: f32, h: f32, stroke: f32, color: ui.Color) {
+    let up = a[0]
+    let right = a[1]
+    let down = a[2]
+    let left = a[3]
+    let cx = x + std.f32.floor(w / 2.0)
+    let cy = std.f32.floor(h / 2.0)
+    let order: [(u8, bool, bool); 4] = [(left, true, true), (right, true, false), (up, false, true), (down, false, false)]
+    for arm in order {
+        let (k, horizontal, first) = arm
+        if k == 0 { continue }
+        let t = if k == 2 { heavy_of(stroke) } else { stroke }
+        let n: u64 = if k == 3 { 2 } else { 1 }
+        for i in 0..n {
+            let off = if k != 3 { 0.0 } else if i == 0 { 0.0 - stroke } else { stroke }
+            // The crossing arms on this line's side and across from it.
+            let before = if horizontal { up } else { left }
+            let after = if horizontal { down } else { right }
+            let same = if off > 0.0 { after } else { before }
+            let other = if off > 0.0 { before } else { after }
+            if horizontal {
+                let at = reach(first, off, same, other, cx, t, stroke)
+                let s = if first { x } else { at }
+                let e = if first { at } else { x + w }
+                shape.rect(s, lo(cy, t) + off, e - s, t, color)
+            } else {
+                let at = reach(first, off, same, other, cy, t, stroke)
+                let s = if first { 0.0 } else { at }
+                let e = if first { at } else { h }
+                shape.rect(lo(cx, t) + off, s, t, e - s, color)
+            }
+        }
+    }
+}
+
+const PI: f32 = 3.14159274
+
+/// Arms (up, right, down, left) of a line-drawing character: 1 light, 2 heavy, 3 double.
+priv fn arms(c: u32) -> Option<[u8; 4]> {
+    match c {
+        0x2500 => .Some([0, 1, 0, 1]), // ─
+        0x2501 => .Some([0, 2, 0, 2]), // ━
+        0x2502 => .Some([1, 0, 1, 0]), // │
+        0x2503 => .Some([2, 0, 2, 0]), // ┃
+        0x2504 | 0x2508 | 0x254c => .Some([0, 1, 0, 1]), // ┄┈╌
+        0x2505 | 0x2509 | 0x254d => .Some([0, 2, 0, 2]), // ┅┉╍
+        0x2506 | 0x250a | 0x254e => .Some([1, 0, 1, 0]), // ┆┊╎
+        0x2507 | 0x250b | 0x254f => .Some([2, 0, 2, 0]), // ┇┋╏
+        0x250c => .Some([0, 1, 1, 0]), // ┌
+        0x250d => .Some([0, 2, 1, 0]), // ┍
+        0x250e => .Some([0, 1, 2, 0]), // ┎
+        0x250f => .Some([0, 2, 2, 0]), // ┏
+        0x2510 => .Some([0, 0, 1, 1]), // ┐
+        0x2511 => .Some([0, 0, 1, 2]), // ┑
+        0x2512 => .Some([0, 0, 2, 1]), // ┒
+        0x2513 => .Some([0, 0, 2, 2]), // ┓
+        0x2514 => .Some([1, 1, 0, 0]), // └
+        0x2515 => .Some([1, 2, 0, 0]), // ┕
+        0x2516 => .Some([2, 1, 0, 0]), // ┖
+        0x2517 => .Some([2, 2, 0, 0]), // ┗
+        0x2518 => .Some([1, 0, 0, 1]), // ┘
+        0x2519 => .Some([1, 0, 0, 2]), // ┙
+        0x251a => .Some([2, 0, 0, 1]), // ┚
+        0x251b => .Some([2, 0, 0, 2]), // ┛
+        0x251c => .Some([1, 1, 1, 0]), // ├
+        0x251d => .Some([1, 2, 1, 0]), // ┝
+        0x2520 => .Some([2, 1, 2, 0]), // ┠
+        0x2523 => .Some([2, 2, 2, 0]), // ┣
+        0x2524 => .Some([1, 0, 1, 1]), // ┤
+        0x2525 => .Some([1, 0, 1, 2]), // ┥
+        0x2528 => .Some([2, 0, 2, 1]), // ┨
+        0x252b => .Some([2, 0, 2, 2]), // ┫
+        0x252c => .Some([0, 1, 1, 1]), // ┬
+        0x252f => .Some([0, 2, 1, 2]), // ┯
+        0x2530 => .Some([0, 1, 2, 1]), // ┰
+        0x2533 => .Some([0, 2, 2, 2]), // ┳
+        0x2534 => .Some([1, 1, 0, 1]), // ┴
+        0x2537 => .Some([1, 2, 0, 2]), // ┷
+        0x2538 => .Some([2, 1, 0, 1]), // ┸
+        0x253b => .Some([2, 2, 0, 2]), // ┻
+        0x253c => .Some([1, 1, 1, 1]), // ┼
+        0x253f => .Some([1, 2, 1, 2]), // ┿
+        0x2542 => .Some([2, 1, 2, 1]), // ╂
+        0x254b => .Some([2, 2, 2, 2]), // ╋
+        0x2550 => .Some([0, 3, 0, 3]), // ═
+        0x2551 => .Some([3, 0, 3, 0]), // ║
+        0x2554 => .Some([0, 3, 3, 0]), // ╔
+        0x2557 => .Some([0, 0, 3, 3]), // ╗
+        0x255a => .Some([3, 3, 0, 0]), // ╚
+        0x255d => .Some([3, 0, 0, 3]), // ╝
+        0x2560 => .Some([3, 3, 3, 0]), // ╠
+        0x2563 => .Some([3, 0, 3, 3]), // ╣
+        0x2566 => .Some([0, 3, 3, 3]), // ╦
+        0x2569 => .Some([3, 3, 0, 3]), // ╩
+        0x256c => .Some([3, 3, 3, 3]), // ╬
+        0x2552 => .Some([0, 3, 1, 0]), // ╒
+        0x2553 => .Some([0, 1, 3, 0]), // ╓
+        0x2555 => .Some([0, 0, 1, 3]), // ╕
+        0x2556 => .Some([0, 0, 3, 1]), // ╖
+        0x2558 => .Some([1, 3, 0, 0]), // ╘
+        0x2559 => .Some([3, 1, 0, 0]), // ╙
+        0x255b => .Some([1, 0, 0, 3]), // ╛
+        0x255c => .Some([3, 0, 0, 1]), // ╜
+        0x255e => .Some([1, 3, 1, 0]), // ╞
+        0x255f => .Some([3, 1, 3, 0]), // ╟
+        0x2561 => .Some([1, 0, 1, 3]), // ╡
+        0x2562 => .Some([3, 0, 3, 1]), // ╢
+        0x2564 => .Some([0, 3, 1, 3]), // ╤
+        0x2565 => .Some([0, 1, 3, 1]), // ╥
+        0x2567 => .Some([1, 3, 0, 3]), // ╧
+        0x2568 => .Some([3, 1, 0, 1]), // ╨
+        0x256a => .Some([1, 3, 1, 3]), // ╪
+        0x256b => .Some([3, 1, 3, 1]), // ╫
+        0x2574 => .Some([0, 0, 0, 1]), // ╴
+        0x2575 => .Some([1, 0, 0, 0]), // ╵
+        0x2576 => .Some([0, 1, 0, 0]), // ╶
+        0x2577 => .Some([0, 0, 1, 0]), // ╷
+        0x2578 => .Some([0, 0, 0, 2]), // ╸
+        0x2579 => .Some([2, 0, 0, 0]), // ╹
+        0x257a => .Some([0, 2, 0, 0]), // ╺
+        0x257b => .Some([0, 0, 2, 0]), // ╻
+        0x257c => .Some([0, 2, 0, 1]), // ╼
+        0x257d => .Some([1, 0, 2, 0]), // ╽
+        0x257e => .Some([0, 1, 0, 2]), // ╾
+        0x257f => .Some([2, 0, 1, 0]), // ╿
+        _ => .None,
+    }
+}
+
+/// Dashed lines: how many dashes a cell holds, whether the line is vertical, whether heavy.
+priv fn dashes(c: u32) -> Option<(u32, bool, bool)> {
+    match c {
+        0x254c => .Some((2, false, false)),
+        0x254d => .Some((2, false, true)),
+        0x254e => .Some((2, true, false)),
+        0x254f => .Some((2, true, true)),
+        0x2504 => .Some((3, false, false)),
+        0x2505 => .Some((3, false, true)),
+        0x2506 => .Some((3, true, false)),
+        0x2507 => .Some((3, true, true)),
+        0x2508 => .Some((4, false, false)),
+        0x2509 => .Some((4, false, true)),
+        0x250a => .Some((4, true, false)),
+        0x250b => .Some((4, true, true)),
+        _ => .None,
+    }
+}
+
+/// A character made of a grid of filled parts: columns, rows, which parts (row-major from the
+/// top left), and whether they are braille dots rather than whole parts. Quadrants are 2x2,
+/// sextants 2x3, braille 2x4.
+@derive(Copy)
+priv struct Parts { cols: u32, rows: u32, mask: u32, dots: bool }
+
+/// ▖▗▘▙▚▛▜▝▞▟ as bits upper left 1, upper right 2, lower left 4, lower right 8.
+const QUADRANTS: [u32; 10] = [4, 8, 1, 13, 9, 7, 11, 2, 6, 14]
+
+/// The part each braille dot fills: dots 1-2-3 down the left, 4-5-6 down the right, 7 and 8 at
+/// the bottom.
+const DOT_PARTS: [u32; 8] = [0, 2, 4, 1, 3, 5, 6, 7]
+
+priv fn cells(c: u32) -> Option<Parts> {
+    if c >= 0x2596 && c <= 0x259f {
+        return .Some(Parts { cols: 2, rows: 2, mask: QUADRANTS[(c - 0x2596).to_u64()], dots: false })
+    }
+    if c >= 0x1fb00 && c <= 0x1fb3b {
+        // The 60 sextants are the 2x3 patterns in order, without the empty, left half,
+        // right half and full ones (which are space, ▌, ▐ and █).
+        let mask = c - 0x1fb00 + 1
+        if mask >= 21 { mask += 1 }
+        if mask >= 42 { mask += 1 }
+        return .Some(Parts { cols: 2, rows: 3, mask, dots: false })
+    }
+    if c >= 0x2801 && c <= 0x28ff {
+        let bits = c - 0x2800
+        let mask: u32 = 0
+        for bit: u32 in 0..8 {
+            if bits & (1u32 << bit) != 0 { mask |= 1u32 << DOT_PARTS[bit.to_u64()] }
+        }
+        return .Some(Parts { cols: 2, rows: 4, mask, dots: true })
+    }
+    .None
+}
+
+/// Parts are unrounded: the renderer snaps every edge to the pixel grid, so parts and
+/// neighbouring cells share their edges exactly (rounding inside the cell left a pixel seam
+/// between cells a fractional advance wide). Dots sit on whole points, so the dots of every
+/// cell space alike.
+priv fn edge(len: f32, n: u32, i: u32, dots: bool) -> f32 {
+    let at = len * i.to_f32() / n.to_f32()
+    if dots { std.f32.round(at) } else { at }
+}
+
+priv fn draw_cells(mut shape: Shape, p: Parts, x: f32, w: f32, h: f32, color: ui.Color) {
+    let dot = std.f32.max(std.f32.round(std.f32.min(w / 4.0, h / 8.0)), 1.0)
+    for part in 0..p.cols * p.rows {
+        if p.mask & (1u32 << part) == 0 { continue }
+        let col = part % p.cols
+        let row = part / p.cols
+        let x0 = edge(w, p.cols, col, p.dots)
+        let x1 = edge(w, p.cols, col + 1, p.dots)
+        let y0 = edge(h, p.rows, row, p.dots)
+        let y1 = edge(h, p.rows, row + 1, p.dots)
+        if p.dots {
+            let cx = (x0 + x1) / 2.0
+            let cy = (y0 + y1) / 2.0
+            shape.rect(x + std.f32.round(cx - dot / 2.0), std.f32.round(cy - dot / 2.0), dot, dot, color)
+        } else {
+            shape.rect(x + x0, y0, x1 - x0, y1 - y0, color)
+        }
+    }
+}
+
+/// A powerline separator as a polygon in cell fractions, filled or stroked, a corner to corner
+/// line, or a half ellipse bulging right or left.
+@derive(Copy)
+priv enum Glyph {
+    Fill([[f32; 2]; 3]),
+    Line([[f32; 2]; 3]),
+    Slash([[f32; 2]; 2]),
+    Half { right: bool, fill: bool },
+}
+
+priv fn powerline(c: u32) -> Option<Glyph> {
+    match c {
+        0xe0b0 => .Some(Glyph.Fill([[0.0, 0.0], [1.0, 0.5], [0.0, 1.0]])),
+        0xe0b1 => .Some(Glyph.Line([[0.0, 0.0], [1.0, 0.5], [0.0, 1.0]])),
+        0xe0b2 => .Some(Glyph.Fill([[1.0, 0.0], [0.0, 0.5], [1.0, 1.0]])),
+        0xe0b3 => .Some(Glyph.Line([[1.0, 0.0], [0.0, 0.5], [1.0, 1.0]])),
+        0xe0b4 => .Some(Glyph.Half { right: true, fill: true }),
+        0xe0b5 => .Some(Glyph.Half { right: true, fill: false }),
+        0xe0b6 => .Some(Glyph.Half { right: false, fill: true }),
+        0xe0b7 => .Some(Glyph.Half { right: false, fill: false }),
+        0xe0b8 => .Some(Glyph.Fill([[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]])),
+        0xe0ba => .Some(Glyph.Fill([[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])),
+        0xe0bc => .Some(Glyph.Fill([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])),
+        0xe0be => .Some(Glyph.Fill([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]])),
+        0xe0b9 | 0xe0bf => .Some(Glyph.Slash([[0.0, 0.0], [1.0, 1.0]])),
+        0xe0bb | 0xe0bd => .Some(Glyph.Slash([[1.0, 0.0], [0.0, 1.0]])),
+        _ => .None,
+    }
+}
+
+/// A media symbol or ⧉, drawn in a square centred in the cell, or ⎿.
+@derive(Copy)
+priv enum Pictograph {
+    /// ⏴⏵⏶⏷: a filled triangle pointing along `(dx, dy)`.
+    Triangle(f32, f32),
+    Pause,
+    Stop,
+    Record,
+    JoinedSquares,
+    /// ⎿: a light line down from the cap height to the baseline, then on to the right edge.
+    Corner,
+}
+
+priv fn pictograph(c: u32) -> Option<Pictograph> {
+    match c {
+        0x23f4 => .Some(Pictograph.Triangle(-1.0, 0.0)),
+        0x23f5 => .Some(Pictograph.Triangle(1.0, 0.0)),
+        0x23f6 => .Some(Pictograph.Triangle(0.0, -1.0)),
+        0x23f7 => .Some(Pictograph.Triangle(0.0, 1.0)),
+        0x23f8 => .Some(Pictograph.Pause),
+        0x23f9 => .Some(Pictograph.Stop),
+        0x23fa => .Some(Pictograph.Record),
+        0x29c9 => .Some(Pictograph.JoinedSquares),
+        0x23bf => .Some(Pictograph.Corner),
+        _ => .None,
+    }
+}
+
+/// Draws `p` in a cell at `x` of a row `w` x `h` points.
+priv fn draw_pictograph(mut shape: Shape, p: Pictograph, x: f32, w: f32, h: f32, stroke: f32, color: ui.Color) {
+    let cx = x + w / 2.0
+    let cy = h / 2.0
+    let d = std.f32.min(w, h) * 0.85
+    let r = d / 2.0
+    match p {
+        .Corner => {
+            // A monospace font's cap height and baseline sit about 0.75 and 0.6 advances from
+            // the middle of a cell whatever the line height.
+            let vx = x + std.f32.floor(w * 0.25)
+            let top = std.f32.max(cy - 0.75 * w, 0.0)
+            let base = std.f32.min(cy + 0.6 * w, h - stroke)
+            shape.rect(vx, top, stroke, base + stroke - top, color)
+            shape.rect(vx, base, x + w - vx, stroke, color)
+        }
+        .Triangle(dx, dy) => {
+            // Tip at 0.45 of the square past the centre, base 0.4 before it.
+            let tip = 0.45 * d
+            let back = 0.0 - 0.4 * d
+            shape.fill([
+                [cx + dx * back + dy * r, cy + dy * back - dx * r],
+                [cx + dx * tip, cy + dy * tip],
+                [cx + dx * back - dy * r, cy + dy * back + dx * r],
+            ], color)
+        }
+        .Pause => {
+            let bar = 0.3 * d
+            shape.rect(cx - 0.4 * d, cy - r, bar, d, color)
+            shape.rect(cx + 0.1 * d, cy - r, bar, d, color)
+        }
+        .Stop => {
+            let s = 0.85 * d
+            shape.rect(cx - s / 2.0, cy - s / 2.0, s, s, color)
+        }
+        .Record => shape.rounded_rect(cx - r, cy - r, d, d, r, color),
+        .JoinedSquares => {
+            let s = 0.7 * d
+            square(mut shape, cx - r, cy - r, s, stroke, color)
+            square(mut shape, cx - r + d - s, cy - r + d - s, s, stroke, color)
+        }
+    }
+}
+
+priv fn square(mut shape: Shape, x: f32, y: f32, s: f32, stroke: f32, color: ui.Color) {
+    shape.rect(x, y, s, stroke, color)
+    shape.rect(x, y + s - stroke, s, stroke, color)
+    shape.rect(x, y, stroke, s, color)
+    shape.rect(x + s - stroke, y, stroke, s, color)
+}
+
+/// The arc's direction from the cell centre: (+1 right / -1 left, +1 down / -1 up).
+priv fn rounded(c: u32) -> Option<(f32, f32)> {
+    match c {
+        0x256d => .Some((1.0, 1.0)),
+        0x256e => .Some((-1.0, 1.0)),
+        0x256f => .Some((-1.0, -1.0)),
+        0x2570 => .Some((1.0, -1.0)),
+        _ => .None,
+    }
+}
+
+priv fn eighths(n: u32) -> f32 { n.to_f32() / 8.0 }
+
+/// A block element as a rectangle in cell fractions `[x0, y0, x1, y1]` and its coverage.
+priv fn block(c: u32) -> Option<[f32; 5]> {
+    if c >= 0x2581 && c <= 0x2587 { return .Some([0.0, 1.0 - eighths(c - 0x2580), 1.0, 1.0, 1.0]) }
+    if c >= 0x2589 && c <= 0x258f { return .Some([0.0, 0.0, eighths(0x2590 - c), 1.0, 1.0]) }
+    // Symbols for Legacy Computing: vertical and horizontal one-eighth bars, and the upper
+    // blocks between the eighths ▔ and ▀ leave out.
+    if c >= 0x1fb70 && c <= 0x1fb75 {
+        let i = eighths(c - 0x1fb6f)
+        return .Some([i, 0.0, i + eighths(1), 1.0, 1.0])
+    }
+    if c >= 0x1fb76 && c <= 0x1fb7b {
+        let i = eighths(c - 0x1fb75)
+        return .Some([0.0, i, 1.0, i + eighths(1), 1.0])
+    }
+    match c {
+        0x2580 => .Some([0.0, 0.0, 1.0, 0.5, 1.0]),
+        0x2588 => .Some([0.0, 0.0, 1.0, 1.0, 1.0]),
+        0x2590 => .Some([0.5, 0.0, 1.0, 1.0, 1.0]),
+        0x2591 => .Some([0.0, 0.0, 1.0, 1.0, 0.25]),
+        0x2592 => .Some([0.0, 0.0, 1.0, 1.0, 0.5]),
+        0x2593 => .Some([0.0, 0.0, 1.0, 1.0, 0.75]),
+        0x2594 => .Some([0.0, 0.0, 1.0, eighths(1), 1.0]),
+        0x2595 => .Some([eighths(7), 0.0, 1.0, 1.0, 1.0]),
+        0x1fb82 => .Some([0.0, 0.0, 1.0, eighths(2), 1.0]),
+        0x1fb83 => .Some([0.0, 0.0, 1.0, eighths(3), 1.0]),
+        0x1fb84 => .Some([0.0, 0.0, 1.0, eighths(5), 1.0]),
+        0x1fb85 => .Some([0.0, 0.0, 1.0, eighths(6), 1.0]),
+        0x1fb86 => .Some([0.0, 0.0, 1.0, eighths(7), 1.0]),
+        _ => .None,
+    }
+}
+
+priv fn drawn(c: u32, x: f32, h: f32, color: ui.Color) -> Shape {
+    let shape = Shape {}
+    draw(mut shape, c, x, 8.4, h, 1.0, color)
+    shape
+}
+
+priv fn rects(shape: Shape) -> Vec<[f32; 4]> {
+    let out: Vec<[f32; 4]> = []
+    for op in shape.ops { if op is .Rect { rect, .. } { out.push(rect) } }
+    out
+}
+
+priv fn strokes(c: u32) -> Vec<Vec<[f32; 2]>> {
+    let out: Vec<Vec<[f32; 2]>> = []
+    for op in drawn(c, 8.4, 19.5, WHITE).ops { if op is .Stroke { points, .. } { out.push(points.clone()) } }
+    out
+}
+
+const WHITE: ui.Color = ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+
+test "quadrants end where the next cell starts on a fractional advance" {
+    let w: f32 = 8.4
+    let right: f32 = std.f32.MIN
+    for r in rects(drawn(0x259b, w, 22.0, WHITE)) { right = std.f32.max(right, r[0] + r[2]) }
+    assert right == 2.0 * w
+}
+
+test "diagonals run corner to corner" {
+    assert covers(0x2571) && covers(0x2572) && covers(0x2573)
+    assert strokes(0x2571) == [[[8.4, 19.5], [16.8, 0.0]]]
+    assert strokes(0x2572) == [[[8.4, 0.0], [16.8, 19.5]]]
+    assert strokes(0x2573).len() == 2
+}
+
+test "dashes are whole points long on a fractional advance" {
+    let cases: [u32; 4] = [0x2504, 0x2508, 0x254c, 0x2505]
+    for c in cases {
+        let rs = rects(drawn(c, 12.6, 22.0, WHITE))
+        assert rs.len() >= 2
+        for r in rs {
+            assert r[2] == std.f32.round(r[2])
+            let off = r[0] - 12.6
+            assert (off - std.f32.trunc(off)).abs() < 0.0001
+        }
+    }
+}
+
+test "agent status marks and powerline caps are drawn here" {
+    let cases: [u32; 13] = [
+        0x23f4, 0x23f5, 0x23f6, 0x23f7, 0x23f8, 0x23f9, 0x23fa, 0x29c9, 0x23bf, 0xe0b4, 0xe0b5, 0xe0b6, 0xe0b7,
+    ]
+    for c in cases {
+        assert covers(c)
+        assert !drawn(c, 0.0, 22.0, WHITE).is_empty()
+    }
+}
+
+test "the record mark is a dot in the text colour inside its cell" {
+    let green = ui.Color.srgb(95, 215, 95, 1.0)
+    let shape = drawn(0x23fa, 8.4, 22.0, green)
+    assert shape.ops.len() == 1
+    let .Rect { rect, radii, color } = shape.ops[0] else { assert false; return }
+    assert color == green
+    assert rect[0] >= 8.4 && rect[0] + rect[2] <= 16.8
+    assert radii[0] == rect[2] / 2.0
+}

@@ -1,0 +1,36 @@
+/// Terminal colours as they are drawn: a cell's style through the palette and inverse video,
+/// then sRGB bytes to linear light.
+namespace app.colors
+
+/// `a` moved `t` of the way to `b`.
+pub fn mix(a: engine.terminal.Rgb, b: engine.terminal.Rgb, t: f32) -> engine.terminal.Rgb {
+    engine.terminal.Rgb { r: mix_byte(a.r, b.r, t), g: mix_byte(a.g, b.g, t), b: mix_byte(a.b, b.b, t) }
+}
+
+priv fn mix_byte(a: u8, b: u8, t: f32) -> u8 {
+    std.f32.round(a.to_f32() + (b.to_f32() - a.to_f32()) * t).to_u8()
+}
+
+@inline
+pub fn color(c: engine.terminal.Rgb) -> ui.Color { ui.Color.srgb(c.r, c.g, c.b, 1.0) }
+
+pub fn ink(pal: engine.terminal.Palette, c: engine.style.Color, default: engine.terminal.Rgb) -> engine.terminal.Rgb {
+    match c {
+        .Default => default,
+        .Indexed(i) => pal.colors[i.to_u64()],
+        .Rgb(r, g, b) => engine.terminal.Rgb { r, g, b },
+    }
+}
+
+/// The colour behind every cell that has no background of its own: the palette's background,
+/// or its foreground while the whole screen is in reverse video (DECSCNM).
+pub fn window_bg(pal: engine.terminal.Palette, reverse: bool) -> engine.terminal.Rgb {
+    if reverse { pal.foreground } else { pal.background }
+}
+
+/// A cell's foreground and background after the palette, SGR 7 and DECSCNM.
+pub fn resolve(style: engine.style.Style, pal: engine.terminal.Palette, reverse: bool) -> (engine.terminal.Rgb, engine.terminal.Rgb) {
+    let fg = ink(pal, style.fg, pal.foreground)
+    let bg = ink(pal, style.bg, pal.background)
+    if style.attrs.contains(engine.style.Attrs.INVERSE) != reverse { (bg, fg) } else { (fg, bg) }
+}

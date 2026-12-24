@@ -4,6 +4,7 @@ Package {
     version: "1.5.0-alpha.4"
     entry: "app.main"
     deps: [
+        Dep { name: "engine", allow_ffi: true }
         Dep { name: "ui", allow_ffi: true }
         Dep { name: "ui.app", allow_ffi: true }
         Dep { name: "ui.tokens" }
