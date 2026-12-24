@@ -1,0 +1,168 @@
+/// kitty's clipboard protocol, OSC 5522 (<https://sw.kovidgoyal.net/kitty/clipboard/>):
+/// reading and writing any MIME type, aliases, passwords, multiplexer ids, and paste events
+/// (DEC mode 5522, <https://rockorager.dev/misc/bracketed-paste-mime/>). The engine checks and
+/// assembles requests and encodes answers; the embedder talks to the system clipboard and
+/// asks the user, under the same policy as OSC 52.
+namespace engine.terminal
+
+/// Most decoded bytes one write may carry; the spec asks for at least 64 MiB.
+const MAX_WRITE: u64 = 64 << 20
+/// Largest chunk of data per DATA packet, before encoding.
+const CHUNK: u64 = 4096
+const MAX_MIMES: u64 = 64
+const MAX_MIME: u64 = 256
+const KITTY_CLIPBOARD_MAX_ID: u64 = 128
+const MAX_CREDENTIAL: u64 = 1024
+/// How long a paste event's password stays good: 30 s in nanoseconds.
+const PASTE_TOKEN_LIFETIME: u64 = 30_000_000_000
+
+/// Why a clipboard request failed, as OSC 5522 reports it.
+@derive(Copy, Eq, Show)
+pub enum ClipboardError {
+    /// `EPERM`: the user or the system refused.
+    Denied,
+    /// `ENOSYS`: no such clipboard here (the primary selection on macOS).
+    Unavailable,
+    /// `EBUSY`: try again later.
+    Busy,
+    /// `EIO`: the clipboard failed.
+    Io,
+}
+
+priv fn ClipboardError.status(e: ClipboardError) -> str {
+    match e {
+        .Denied => "EPERM",
+        .Unavailable => "ENOSYS",
+        .Busy => "EBUSY",
+        .Io => "EIO",
+    }
+}
+
+/// A password a program sent with a request, and the name it goes by. The embedder may let
+/// the user allow every later request with the same password.
+@derive(Eq, Show)
+pub struct ClipboardCredential { password: str, name: str }
+
+impl engine.snapshot.Wire for ClipboardCredential {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.password, mut w)
+        engine.snapshot.Wire.write(x.name, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        ClipboardCredential {
+            password: engine.snapshot.Wire.read(mut r)?,
+            name: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+/// A finished OSC 5522 write ([`Terminal.take_clipboard_write`]).
+@derive(Eq, Show, Default)
+pub struct ClipboardWrite {
+    location: engine.input.ClipboardLocation = .Clipboard,
+    /// Each MIME type and its data, in the order they came.
+    items: Vec<(str, Vec<u8>)> = [],
+    /// MIME types that offer the same data as a written one: (written type, aliases).
+    aliases: Vec<(str, Vec<str>)> = [],
+    credential: Option<ClipboardCredential> = .None,
+}
+
+impl engine.snapshot.Wire for ClipboardWrite {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.location, mut w)
+        engine.snapshot.Wire.write(x.items, mut w)
+        engine.snapshot.Wire.write(x.aliases, mut w)
+        engine.snapshot.Wire.write(x.credential, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        ClipboardWrite {
+            location: engine.snapshot.Wire.read(mut r)?,
+            items: engine.snapshot.Wire.read(mut r)?,
+            aliases: engine.snapshot.Wire.read(mut r)?,
+            credential: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+/// An OSC 5522 read waiting for the embedder ([`Terminal.pending_clipboard_mime_read`]).
+@derive(Eq, Show)
+pub struct ClipboardMimeRead {
+    location: engine.input.ClipboardLocation,
+    /// The MIME types wanted, or `.None` for the list of types on the clipboard (answer with
+    /// [`Terminal.answer_clipboard_types`], no permission needed).
+    mimes: Option<Vec<str>>,
+    credential: Option<ClipboardCredential>,
+    /// Ask the user first: the policy says ask, and no paste event password vouches for the
+    /// request (the embedder may still skip asking for a credential the user allowed).
+    ask: bool,
+    id: Option<str>,
+}
+
+impl engine.snapshot.Wire for ClipboardMimeRead {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.location, mut w)
+        engine.snapshot.Wire.write(x.mimes, mut w)
+        engine.snapshot.Wire.write(x.credential, mut w)
+        engine.snapshot.Wire.write(x.ask, mut w)
+        engine.snapshot.Wire.write(x.id, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        ClipboardMimeRead {
+            location: engine.snapshot.Wire.read(mut r)?,
+            mimes: engine.snapshot.Wire.read(mut r)?,
+            credential: engine.snapshot.Wire.read(mut r)?,
+            ask: engine.snapshot.Wire.read(mut r)?,
+            id: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+@derive(Default)
+pub struct KittyClipboard {
+    write: Option<Writing> = .None,
+    finished: Option<ClipboardWrite> = .None,
+    read: Option<ClipboardMimeRead> = .None,
+    paste_token: Option<(str, engine.input.ClipboardLocation, engine.time.Instant)> = .None,
+}
+
+impl engine.snapshot.Wire for KittyClipboard {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.write, mut w)
+        engine.snapshot.Wire.write(x.finished, mut w)
+        engine.snapshot.Wire.write(x.read, mut w)
+        engine.snapshot.Wire.write(x.paste_token, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        KittyClipboard {
+            write: engine.snapshot.Wire.read(mut r)?,
+            finished: engine.snapshot.Wire.read(mut r)?,
+            read: engine.snapshot.Wire.read(mut r)?,
+            paste_token: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+pub struct Writing {
+    id: Option<str>,
+    write: ClipboardWrite,
+    /// The base64 of each type, decoded at the end (chunks need not be whole quads).
+    encoded: Vec<(str, Vec<u8>)>,
+    size: u64,
+}
+
+impl engine.snapshot.Wire for Writing {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.id, mut w)
+        engine.snapshot.Wire.write(x.write, mut w)
+        engine.snapshot.Wire.write(x.encoded, mut w)
+        engine.snapshot.Wire.write(x.size, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Writing {
+            id: engine.snapshot.Wire.read(mut r)?,
+            write: engine.snapshot.Wire.read(mut r)?,
+            encoded: engine.snapshot.Wire.read(mut r)?,
+            size: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}

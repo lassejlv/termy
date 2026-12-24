@@ -1,0 +1,30 @@
+/// Programs setting, querying and resetting colors: xterm's OSC 4, 5, 10-19, 104, 105 and
+/// 110-119, kitty's OSC 21, and the color stack (XTPUSHCOLORS / XTPOPCOLORS /
+/// XTREPORTCOLORS, kitty's OSC 30001 / 30101).
+namespace engine.terminal
+
+/// Slots of the color stack (xterm's limit).
+const COLOR_STACK: u64 = 10
+
+/// Saved palettes: the stack is `slots[..depth]`; a slot may also be filled directly.
+pub struct ColorStack { slots: [Option<Box<Palette>>; 10], depth: u64 }
+
+impl std.Default for ColorStack {
+    fn default() -> Self {
+        ColorStack { slots: [.None, .None, .None, .None, .None, .None, .None, .None, .None, .None], depth: 0 }
+    }
+}
+
+impl engine.snapshot.Wire for ColorStack {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        for i in 0..COLOR_STACK { engine.snapshot.Wire.write(x.slots[i], mut w) }
+        engine.snapshot.Wire.write(x.depth, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        let stack = ColorStack.default()
+        for i in 0..COLOR_STACK { stack.slots[i] = engine.snapshot.Wire.read(mut r)? }
+        stack.depth = engine.snapshot.Wire.read(mut r)?
+        if stack.depth > COLOR_STACK { fail .Invalid }
+        stack
+    }
+}

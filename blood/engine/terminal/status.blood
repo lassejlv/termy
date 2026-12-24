@@ -1,0 +1,233 @@
+/// The Program Status Protocol, OSC 7501
+/// (<https://www.superlogical.com/rex/docs/build/program-status>, revision 0.4): programs
+/// report what they are doing as records the terminal keeps, one per id. Presentation is
+/// the embedder's: it reads the records after `Event.ProgramStatus`.
+namespace engine.terminal
+
+/// Most records kept; past it the least recently updated one is removed.
+const MAX_RECORDS: u64 = 256
+/// Longest whole sequence, OSC through ST, so the payload after `7501;` is shorter.
+const MAX_SEQUENCE: u64 = 4096
+const STATUS_MAX_KEY: u64 = 16
+const MAX_MSG_ENCODED: u64 = 2732
+pub const MAX_MSG: u64 = 2048
+const MAX_TITLE_ENCODED: u64 = 256
+pub const STATUS_MAX_TITLE: u64 = 192
+const MAX_APP: u64 = 32
+const STATUS_MAX_ID: u64 = 128
+const MAX_SEGMENT: u64 = 32
+const MAX_DEPTH: u64 = 8
+
+/// What a program reports it is doing.
+@derive(Copy, Eq, Hash, Show, std.arena.Ordinal)
+pub enum StatusState {
+    /// At rest, waiting for the user's next instruction.
+    Idle,
+    /// Running, perhaps with a progress percentage.
+    Working,
+    /// Finished; the user hasn't seen the result yet.
+    Done,
+    /// Can't continue until the user does something ([`BlockedKind`] says what).
+    Blocked,
+    /// Failed and stopped.
+    Error,
+}
+
+impl engine.snapshot.Wire for StatusState {
+    fn write(x: Self, mut w: engine.snapshot.Writer) { w.tag(std.arena.Ordinal.index(x).to_u8()) }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        let tag = r.tag()?
+        if tag >= 5 { fail .Invalid }
+        std.arena.Ordinal.of(tag.to_u64())
+    }
+}
+
+/// What a blocked program waits for.
+@derive(Copy, Eq, Hash, Show, std.arena.Ordinal)
+pub enum BlockedKind {
+    /// Approval to do something.
+    Permission,
+    /// The user must type an answer.
+    Question,
+    /// A login, token or credential.
+    Auth,
+}
+
+impl engine.snapshot.Wire for BlockedKind {
+    fn write(x: Self, mut w: engine.snapshot.Writer) { w.tag(std.arena.Ordinal.index(x).to_u8()) }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        let tag = r.tag()?
+        if tag >= 3 { fail .Invalid }
+        std.arena.Ordinal.of(tag.to_u64())
+    }
+}
+
+/// One program status record: exactly the keys of the last report for its id.
+@derive(Eq, Show)
+pub struct StatusRecord {
+    id: str,
+    state: StatusState,
+    kind: Option<BlockedKind> = .None,
+    progress: Option<u8> = .None,
+    app: Option<str> = .None,
+    title: Option<str> = .None,
+    msg: Option<str> = .None,
+    indicator: Option<Rgb> = .None,
+    title_color: Option<Rgb> = .None,
+}
+
+impl engine.snapshot.Wire for StatusRecord {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.id, mut w)
+        engine.snapshot.Wire.write(x.state, mut w)
+        engine.snapshot.Wire.write(x.kind, mut w)
+        engine.snapshot.Wire.write(x.progress, mut w)
+        engine.snapshot.Wire.write(x.app, mut w)
+        engine.snapshot.Wire.write(x.title, mut w)
+        engine.snapshot.Wire.write(x.msg, mut w)
+        engine.snapshot.Wire.write(x.indicator, mut w)
+        engine.snapshot.Wire.write(x.title_color, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        StatusRecord {
+            id: engine.snapshot.Wire.read(mut r)?,
+            state: engine.snapshot.Wire.read(mut r)?,
+            kind: engine.snapshot.Wire.read(mut r)?,
+            progress: engine.snapshot.Wire.read(mut r)?,
+            app: engine.snapshot.Wire.read(mut r)?,
+            title: engine.snapshot.Wire.read(mut r)?,
+            msg: engine.snapshot.Wire.read(mut r)?,
+            indicator: engine.snapshot.Wire.read(mut r)?,
+            title_color: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+/// The root record of an OSC 21337 session status: idle, with its colors.
+pub fn StatusRecord.session(
+    move title: Option<str>,
+    move msg: Option<str>,
+    indicator: Option<Rgb>,
+    title_color: Option<Rgb>,
+) -> StatusRecord {
+    StatusRecord { id: "", state: .Idle, title, msg, indicator, title_color }
+}
+
+/// `""` for the root record, else a `/`-separated path (`build/test` is a child of `build`).
+pub fn StatusRecord.id(r: StatusRecord) -> view str { r.id }
+
+pub fn StatusRecord.state(r: StatusRecord) -> StatusState { r.state }
+
+/// For `StatusState.Blocked` only.
+pub fn StatusRecord.kind(r: StatusRecord) -> Option<BlockedKind> { r.kind }
+
+/// 0-100 for working or blocked records; `.None` means indeterminate.
+pub fn StatusRecord.progress(r: StatusRecord) -> Option<u8> { r.progress }
+
+/// The record's own program identifier; [`ProgramStatus.app`] adds inheritance.
+pub fn StatusRecord.app(r: StatusRecord) -> Option<view str> { opt_view(r.app) }
+
+/// A short label (decoded from base64, no control characters).
+pub fn StatusRecord.title(r: StatusRecord) -> Option<view str> { opt_view(r.title) }
+
+/// One line on what the record is doing, waiting for or finished.
+pub fn StatusRecord.msg(r: StatusRecord) -> Option<view str> { opt_view(r.msg) }
+
+/// The color of the tab's dot (OSC 21337 `indicator`; 7501 records have none).
+pub fn StatusRecord.indicator(r: StatusRecord) -> Option<Rgb> { r.indicator }
+
+/// The title's color (OSC 21337 `status-color`).
+pub fn StatusRecord.title_color(r: StatusRecord) -> Option<Rgb> { r.title_color }
+
+/// The records of one terminal, least recently updated first.
+@derive(Eq, Show, Default)
+pub struct ProgramStatus {
+    records: Vec<StatusRecord> = [],
+    /// The program sent OSC 7501: OSC 21337 is ignored from then on.
+    native: bool = false,
+    /// The root record is an OSC 21337 session status.
+    session: bool = false,
+}
+
+impl engine.snapshot.Wire for ProgramStatus {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.records, mut w)
+        engine.snapshot.Wire.write(x.native, mut w)
+        engine.snapshot.Wire.write(x.session, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        ProgramStatus {
+            records: engine.snapshot.Wire.read(mut r)?,
+            native: engine.snapshot.Wire.read(mut r)?,
+            session: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+/// Every record, least recently updated first.
+pub fn ProgramStatus.records(s: ProgramStatus) -> [StatusRecord] { s.records.view_of() }
+
+pub fn ProgramStatus.get(s: ProgramStatus, id: str) -> Option<view StatusRecord> {
+    for i in 0..s.records.len() { if s.records[i].id == id { return .Some(s.records[i]) } }
+    .None
+}
+
+/// The record's program: its own `app`, else its nearest ancestor's.
+pub fn ProgramStatus.app(s: ProgramStatus, record: StatusRecord) -> Option<view str> {
+    let end = record.id.len()
+    loop {
+        for i in 0..s.records.len() {
+            let r: view StatusRecord = s.records[i]
+            if r.id.len() == end && record.id.starts_with(r.id) && r.app is .Some(app) { return .Some(app) }
+        }
+        if end == 0 { return .None }
+        while end > 0 && record.id.byte(end - 1) != '/' { end -= 1 }
+        end = end.saturating_sub(1)
+    }
+}
+
+pub fn ProgramStatus.is_empty(s: ProgramStatus) -> bool { s.records.is_empty() }
+
+pub fn ProgramStatus.is_native(s: ProgramStatus) -> bool { s.native }
+
+/// Replaces the root record with an OSC 21337 status, or removes it (`.None`).
+pub fn ProgramStatus.set_session(mut s: ProgramStatus, move record: Option<StatusRecord>) {
+    s.records.retain { r => !r.id.is_empty() }
+    s.session = record.is_some()
+    if move record is .Some(record) { s.set(move record) }
+}
+
+/// A 7501 report arrived: it takes over from OSC 21337.
+priv fn ProgramStatus.go_native(mut s: ProgramStatus) {
+    if !s.native {
+        s.native = true
+        if s.session { s.set_session(.None) }
+    }
+}
+
+priv fn ProgramStatus.set(mut s: ProgramStatus, move record: StatusRecord) {
+    s.records.retain { r => r.id != record.id }
+    if s.records.len() == MAX_RECORDS { let _ = s.records.try_remove(0) }
+    s.records.push(move record)
+}
+
+/// Removes `id` and every record beneath it; all records for the root.
+priv fn ProgramStatus.clear(mut s: ProgramStatus, id: str) {
+    s.records.retain { r => !(id.is_empty() || r.id == id || r.id.starts_with(id) && r.id.byte(id.len()) == '/') }
+}
+
+/// Drops working and blocked records: their program exited or a new prompt began.
+/// Returns whether any were dropped.
+priv fn ProgramStatus.drop_running(mut s: ProgramStatus) -> bool {
+    let before = s.records.len()
+    s.records.retain { r => !(r.state is .Working | .Blocked) }
+    s.records.len() != before
+}
+
+/// `Option::as_deref` on text.
+pub fn opt_view(s: Option<str>) -> Option<view str> {
+    match s {
+        .Some(text) => .Some(text),
+        .None => .None,
+    }
+}

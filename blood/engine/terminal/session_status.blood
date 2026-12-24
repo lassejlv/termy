@@ -1,0 +1,52 @@
+/// iTerm2's session status, OSC 21337: a dot color, a status line and its color, and a
+/// detail line. It is kept as the root OSC 7501 record (idle, with the colors) so the
+/// embedder reads one model; once a program sends OSC 7501, 21337 is ignored: 7501 wins.
+namespace engine.terminal
+
+/// Longest OSC 21337 payload taken.
+const MAX_REPORT: u64 = 8192
+
+@derive(Eq, Show, Default)
+pub struct SessionFields {
+    indicator: Option<Rgb> = .None,
+    status: Option<str> = .None,
+    status_color: Option<Rgb> = .None,
+    detail: Option<str> = .None,
+}
+
+impl engine.snapshot.Wire for SessionFields {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.indicator, mut w)
+        engine.snapshot.Wire.write(x.status, mut w)
+        engine.snapshot.Wire.write(x.status_color, mut w)
+        engine.snapshot.Wire.write(x.detail, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        SessionFields {
+            indicator: engine.snapshot.Wire.read(mut r)?,
+            status: engine.snapshot.Wire.read(mut r)?,
+            status_color: engine.snapshot.Wire.read(mut r)?,
+            detail: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+@derive(Eq, Show, Default)
+pub struct SessionStatus {
+    fields: SessionFields = SessionFields {},
+    /// `expires-on=progress-end`: the fields once the OSC 9;4 progress bar stops.
+    then: Option<SessionFields> = .None,
+}
+
+impl engine.snapshot.Wire for SessionStatus {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.fields, mut w)
+        engine.snapshot.Wire.write(x.then, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        SessionStatus {
+            fields: engine.snapshot.Wire.read(mut r)?,
+            then: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
