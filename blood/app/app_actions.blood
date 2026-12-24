@@ -1,0 +1,53 @@
+/// What the app-wide `[keybindings]` actions do: quit, minimize, full screen, restart, switch
+/// the theme, prettify the config file, the app's info, update checks and release notes, and
+/// being the default terminal.
+namespace app.app
+
+/// The running version's release page.
+pub fn release_notes_url() -> str { "https://github.com/${app.platform.REPO}/releases/tag/v${app.platform.VERSION}" }
+
+/// Rewrites the config file canonically formatted (`engine.config.prettify`); a file that doesn't
+/// parse is left as it is and the notice says why.
+priv fn Term.prettify_config(mut s: Term, tx: app.tx.Tx) needs { app.tx.Sys } {
+    let .Some(path) = engine.config.Config.default_path() else {
+        s.app_notice("no config path: HOME is not set", true, tx)
+        return
+    }
+    let src = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path: at } => {
+            s.app_notice("$path: ${engine.config.io_text(std.sys.IoError { kind, path: at })}", true, tx)
+            return
+        }
+        std.Malformed { .. } => {
+            s.app_notice("$path: ${engine.config.io_text(std.sys.IoError { kind: .Invalid, path: path.clone() })}", true, tx)
+            return
+        }
+    }
+    let pretty = engine.config.prettify(src) catch {
+        e => {
+            s.app_notice("config.toml:$e: not formatted", true, tx)
+            return
+        }
+    }
+    if pretty == src {
+        s.app_notice("config.toml is already tidy", false, tx)
+        return
+    }
+    app.platform.write_atomic(path, pretty) catch {
+        e => {
+            s.app_notice("$path: ${engine.config.io_text(e)}", true, tx)
+            return
+        }
+    }
+    s.app_notice("Formatted config.toml", false, tx)
+}
+
+pub fn Term.app_notice(mut s: Term, text: str, alert: bool, tx: app.tx.Tx) {
+    s.notice = .Some(app.reload.Notice { text: text.clone(), since: tx.clock, alert })
+}
+
+/// The app's name, version and build, in a native dialog.
+priv fn Term.app_info(mut s: Term) needs { app.tx.Sys } {
+    let detail = "Version ${app.platform.VERSION} (${app.platform.OS} ${app.platform.arch()})\nA fast terminal by Lasse Vestergaard.\ngithub.com/${app.platform.REPO}"
+    s.ask(app.dialog.MessageDialog.info("Termy").detail(detail).button(app.dialog.MessageButton.default_action("OK")), .None, .Nothing)
+}

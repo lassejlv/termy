@@ -1,0 +1,72 @@
+/// What programs tell the window, read from every pane's terminal on each wake: titles, the
+/// working directory, the clipboard (OSC 52), notifications and the bell, progress and status,
+/// pointer shapes and screen resizes.
+namespace app.events
+
+/// How long the visual bell tints the window, in seconds.
+pub const BELL: f64 = 0.12
+
+/// What the panes' events ask for, acted on once every terminal was read.
+struct Asked {
+    bells: Vec<u32> = []
+    notified: Vec<u32> = []
+    messages: Vec<(u32, str, str)> = []
+    reads: Vec<(u32, u8, bool)> = []
+    progress: Vec<(u32, engine.terminal.Progress)> = []
+    statuses: Vec<u32> = []
+    notes: Vec<(u32, Note)> = []
+    fonts: Vec<(u32, engine.terminal.FontRequest)> = []
+    attention: Vec<(u32, engine.terminal.Attention)> = []
+    resize: Option<(u16, u16)> = .None
+    copied: Option<str> = .None
+    titled: bool = false
+    shaped: bool = false
+    restyled: bool = false
+}
+
+/// A notification request from a pane, read with its other events and acted on after them.
+enum Note {
+    Show(engine.terminal.DesktopNotification)
+    Close
+    Alive(str)
+}
+
+/// What one look at a pane's terminal found.
+struct Seen { rings: bool, events: Vec<engine.terminal.Event>, line: Option<str>, at_prompt: bool, running: Option<bool> }
+
+priv fn look(mut t: engine.terminal.Terminal, before: Option<bool>) -> Seen {
+    let rings = t.bell_volume() > 1
+    let events = t.drain_events()
+    Seen { rings, events: move events, line: if t.command_line() is .Some(line) { .Some(line.to_owned()) } else { .None }, at_prompt: t.at_prompt(), running: command_running(t, before) }
+}
+
+/// Under OSC 133 marks, whether a command runs (output started, not finished); none without
+/// marks. The alternate screen has no marks of its own: a program there is a running command
+/// when the shell marked its commands `before`.
+priv fn command_running(t: engine.terminal.Terminal, before: Option<bool>) -> Option<bool> {
+    if t.is_alt_screen() { return if before is .Some(_) { .Some(true) } else { .None } }
+    if t.last_command() is .Some(command) { return .Some(!command.finished) }
+    if t.prompt_line(.None, .Backward) is .Some(_) { .Some(false) } else { .None }
+}
+
+namespace app.app
+
+/// Whether pane `id` is in the current tab and shown.
+pub fn Term.on_screen(s: Term, id: u32) -> bool { s.tabs[s.active].place(id) is .Some(_) && s.tabs[s.active].shows(id) }
+
+/// Asks for the person's attention, or stops asking; nothing headless.
+pub fn Term.flash(mut s: Term, on: bool) {
+    if move std.mem.take(mut s.window) is .Some(w) {
+        w.flash = .Some(on)
+        s.window = .Some(move w)
+    }
+}
+
+/// Ends the visual bell once its time is up.
+pub fn Term.bell_done(mut s: Term, now: f64) -> bool {
+    if s.bell is .Some(since) && now - since >= app.events.BELL {
+        s.bell = .None
+        return true
+    }
+    false
+}

@@ -29,7 +29,7 @@ priv fn on(mut s: Driven, move msg: app.app.Msg, move cmds: ui.Cmds<app.app.Msg>
     cmds
 }
 
-pub fn runtime(w: f32, h: f32) -> Runtime needs { ui.WindowHost, app.tx.Sys } {
+pub fn runtime(w: f32, h: f32) -> Runtime needs { app.tx.Sys } {
     let rt = Runtime { sh: ui.Window.headless(.Dark), scene: ui.Scene.open<app.app.Msg>(256u64, w, h), state: Driven { term: app.app.Term.new(engine.config.Config.default(), METRICS) } }
     rt.scene.prefer(.Instant)
     rt.frame(0.0)
@@ -38,32 +38,33 @@ pub fn runtime(w: f32, h: f32) -> Runtime needs { ui.WindowHost, app.tx.Sys } {
 }
 
 /// Draws a frame `seconds` later.
-pub fn Runtime.frame(mut rt: Runtime, seconds: f64) needs { ui.WindowHost, app.tx.Sys } {
+pub fn Runtime.frame(mut rt: Runtime, seconds: f64) needs { app.tx.Sys } {
     rt.now_ns += (seconds * 1.0e9).to_u64()
     rt.event(ui.engine.EV_TICK, 0u32, 0i32, 0i32)
 }
 
-pub fn Runtime.event(mut rt: Runtime, kind: u32, mods: u32, a: i32, b: i32) needs { ui.WindowHost, app.tx.Sys } {
+pub fn Runtime.event(mut rt: Runtime, kind: u32, mods: u32, a: i32, b: i32) needs { app.tx.Sys } {
     let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: rt.now_ns }
     let _ = rt.sh.route_event_with(ev, mut rt.scene, mut rt.state, draw, on)
     let _ = rt.scene.step_with(rt.state, mut rt.sh, ui.OutlineText {}, draw)
 }
 
-pub fn Runtime.pointer_down(mut rt: Runtime, x: f32, y: f32) needs { ui.WindowHost, app.tx.Sys } {
+pub fn Runtime.pointer_down(mut rt: Runtime, x: f32, y: f32) needs { app.tx.Sys } {
     rt.event(ui.engine.EV_DOWN, 0u32, (x * 16.0).to_i32(), (y * 16.0).to_i32())
 }
 
-pub fn Runtime.pointer_up(mut rt: Runtime, x: f32, y: f32) needs { ui.WindowHost, app.tx.Sys } {
+pub fn Runtime.pointer_up(mut rt: Runtime, x: f32, y: f32) needs { app.tx.Sys } {
     rt.event(ui.engine.EV_UP, 0u32, (x * 16.0).to_i32(), (y * 16.0).to_i32())
 }
 
-test "a click gives the window's content the keyboard" {
+test "the keyboard follows the window's focus, not a press inside it" {
     provide { app.tx.Sys } {
         let rt = runtime(740.0, 472.0)
-        rt.state.term.focused = false
         rt.pointer_down(100.0, 100.0)
         rt.pointer_up(100.0, 100.0)
         assert rt.state.term.focused
+        app.app.on(mut rt.state.term, .Window { info: ui.WindowInfo { w: 740.0, h: 472.0, focused: false } }, mut rt.state.tx)
+        assert !rt.state.term.focused
     }
 }
 

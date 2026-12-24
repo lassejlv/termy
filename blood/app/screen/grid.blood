@@ -30,9 +30,10 @@ pub struct GridRow {
     wraps: bool = false
 }
 
-/// How a row is scaled: double-width and double-height rows draw at twice the size.
+/// How a row is scaled: double-width and double-height rows draw at twice the size. `dx` and `dy`
+/// move it: a block cursor shows its own cell of the row.
 @derive(Copy)
-pub struct Scaling { x: f32 = 1.0, y: f32 = 1.0, dy: f32 = 0.0 }
+pub struct Scaling { x: f32 = 1.0, y: f32 = 1.0, dy: f32 = 0.0, dx: f32 = 0.0 }
 
 /// Paints the row's fills into the open group, the row's top left at the group's.
 pub fn GridRow.paint_fills<Msg>(r: GridRow, mut v: ui.View<Msg>, m: app.metrics.Metrics, k: Scaling) {
@@ -51,7 +52,7 @@ pub fn GridRow.paint_text<Msg>(r: GridRow, mut v: ui.View<Msg>, m: app.metrics.M
         let style = app.metrics.TextStyle {
             weight: if s.bold { 700.0 } else { m.style.weight }, italic: s.italic, size: m.style.size * k.y, ..m.style
         }
-        let x = s.col.to_f32() * cw
+        let x = k.dx + s.col.to_f32() * cw
         // A slanted glyph leans out of its cell, so the run is a cell wider than its columns.
         let w = (s.end - s.start + 1).to_f32() * cw
         let _ = v.paint_text(r.text[s.start..s.end], ui.PaintText {
@@ -63,7 +64,7 @@ pub fn GridRow.paint_text<Msg>(r: GridRow, mut v: ui.View<Msg>, m: app.metrics.M
         // The host wraps text in a box taller than 2.2 lines, which a shrunk cell's would be: take
         // whole points off both ends, so the text stays centred where it was.
         let inset = std.f32.max(std.f32.ceil((h - 2.2 * style.size) / 2.0), 0.0)
-        let at = ui.Rect.new(c.col.to_f32() * cw, k.dy + inset, (c.width + 1).to_f32() * cw, h - 2.0 * inset)
+        let at = ui.Rect.new(k.dx + c.col.to_f32() * cw, k.dy + inset, (c.width + 1).to_f32() * cw, h - 2.0 * inset)
         let _ = v.paint_text(r.pinned[c.start..c.end], ui.PaintText { at, color: c.color, font: style.font() })
     }
 }

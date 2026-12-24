@@ -90,6 +90,8 @@ pub enum Then {
     Nothing,
     /// "Termy CLI installed", with a button that copies the PATH command.
     CliInstalled,
+    /// "Quit Termy?"
+    Quit,
 }
 
 /// A question waiting for its answer (headless: tests answer it).
@@ -160,6 +162,7 @@ pub fn Term.answered(mut s: Term, move then: app.dialog.Then, choice: Option<u64
     match then {
         .Nothing => {}
         .CliInstalled => app.platform.cli.answered(choice, mut tx),
+        .Quit => if choice == .Some(1) { tx.quit_app() }
     }
 }
 

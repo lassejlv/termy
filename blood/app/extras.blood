@@ -27,3 +27,25 @@ pub struct Extras {
 
 /// Types `text` and Enter into pane `pane`'s shell once it has started.
 pub fn Extras.type_later(mut e: Extras, pane: u32, text: str) { e.typing.push((pane, text.clone(), .None)) }
+
+namespace app.app
+
+/// Types what waits for panes whose shell shows its prompt (OSC 133), or has run for
+/// `PROMPT_WAIT` without marking one.
+priv fn Term.type_waiting(mut s: Term, now: f64, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let typing = std.mem.take(mut s.extras.typing)
+    for (pane, text, since) in move typing {
+        let since = since ?? now
+        let .Some((t, p)) = s.find_pane(pane) else { continue }
+        let prompt = s.tabs[t].panes[p].backend.with_terminal({ mut t => t.prompt_line(.None, .Backward) is .Some(_) }) ?? false
+        if prompt || now - since >= app.extras.PROMPT_WAIT {
+            let bytes: Vec<u8> = []
+            bytes.push_bytes(std.bytes.of_str(text))
+            bytes.push('\r')
+            s.tabs[t].panes[p].backend.write(bytes)
+        } else {
+            tx.wake_after(app.extras.PROMPT_WAIT - (now - since))
+            s.extras.typing.push((pane, move text, .Some(since)))
+        }
+    }
+}

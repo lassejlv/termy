@@ -1,0 +1,35 @@
+/// What bound chords do (`[keybindings]`): copy and paste, a new window, the font size,
+/// search, scrolling through history and between prompts, selecting the last command's
+/// output, clearing the scrollback, and tabs and panes.
+namespace app.app
+
+/// Font sizes the font size actions stay within, in points.
+const FONT_SIZE_MIN: f32 = 4.0
+const FONT_SIZE_MAX: f32 = 200.0
+
+priv fn select_output(mut t: engine.terminal.Terminal) -> Option<View> {
+    let .Some(command) = t.last_command() else { return .None }
+    let (first, end) = (command.output_start, command.output_end)
+    if first >= end { return .None }
+    t.select(engine.search.Point { line: first, col: 0 }, .Line)
+    t.select_to(engine.search.Point { line: end - 1, col: 0 })
+    .Some(if t.line_viewport_row(first) is .Some(_) { .Keep } else { .Line(first) })
+}
+
+/// The focused pane's font size in points.
+pub fn Term.font_size(s: Term) -> f32 { s.config.font.size + s.pane().zoom }
+
+/// Opens another window, its shell in this one's working directory (OSC 7).
+pub fn Term.new_window(s: Term, mut tx: app.tx.Tx) {
+    tx.open_window(server.desktop.Launch { cwd: s.pane().cwd.clone(), new_window: true })
+}
+
+/// The cells of a pane drawn in `family` (the configured one when none) at `zoom` points over
+/// the configured size: the window's own cells when both are the configured ones.
+priv fn Term.pane_metrics(mut s: Term, family: Option<str>, zoom: f32, scale: f32) -> app.metrics.Metrics needs { app.tx.Sys } {
+    let size = std.num.clamp(s.config.font.size + zoom, FONT_SIZE_MIN, FONT_SIZE_MAX)
+    match family {
+        .None => if zoom == 0.0 { s.metrics } else { app.metrics.Metrics.measure_at(s.config, size, scale, mut s.fonts) },
+        .Some(family) => app.metrics.Metrics.measure_family(s.config, family, size, scale, mut s.fonts),
+    }
+}

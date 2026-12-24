@@ -1,5 +1,59 @@
-/// The mouse: selection, links, the reports a program asked for, and the wheel.
+/// The pointer over the terminal: selection with the mouse (click-drag, double-click words,
+/// triple-click lines, scrolling history while dragged past an edge), middle-click paste of the
+/// primary selection, OSC 8 links (underlined under the pointer, opened by a click with
+/// `[links] open_modifier`; plain-text URLs and paths in `links`), mouse
+/// reports when the application asks for them (cell or pixel positions; Shift forces selection
+/// unless the application asked for it too), copy on select, the wheel (both directions), and a
+/// right-click the application doesn't take opening the context menu (`menus`).
 namespace app.mouse
+
+/// How often a selection dragged past the top or bottom scrolls, in seconds, and its most lines a
+/// step.
+const AUTOSCROLL_EVERY: f64 = 0.05
+pub const AUTOSCROLL_MAX: f32 = 8.0
+/// Link schemes a Ctrl/Cmd+click hands to the platform's opener.
+const OPENABLE: [str; 5] = ["http://", "https://", "mailto:", "ftp://", "file://"]
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Down, Move, Up }
+
+/// A press held on one node of the view, as Rune's `Drag`: `app.app.Term.drag` keeps it from the
+/// press to the release.
+@derive(Copy, Eq, Show)
+pub struct Drag {
+    phase: Phase
+    button: ui.Button
+    /// The pointer in the node, and where the press went down.
+    x: f32
+    y: f32
+    start_x: f32
+    start_y: f32
+    clicks: u32
+    /// The modifiers held at the press.
+    mods: app.keys.Mods
+    /// The system took the pointer away; no release came.
+    cancelled: bool = false
+    /// What the handler keeps for the length of the drag.
+    data: f32 = 0.0
+    /// The pane the press went down on, and when to handle its last move again: a selection held
+    /// past an edge keeps scrolling with the pointer still.
+    pane: Option<u32> = .None
+    again: Option<f64> = .None
+}
+
+/// The drag `e` continues, for an `on_input` that takes presses: `held` is the one in progress.
+/// None for an event that is no part of one.
+pub fn next(held: Option<Drag>, e: ui.InputEvent) -> Option<Drag> {
+    match e.kind {
+        .Down { button, clicks } => .Some(Drag {
+            phase: .Down, button, x: e.x, y: e.y, start_x: e.x, start_y: e.y, clicks, mods: app.keys.held(e.mods, std.os.macos())
+        }),
+        .Move => if held is .Some(d) { .Some(Drag { phase: .Move, x: e.x, y: e.y, again: .None, ..d }) } else { .None },
+        .Up { button } => if held is .Some(d) && d.button == button { .Some(Drag { phase: .Up, x: e.x, y: e.y, again: .None, ..d }) } else { .None },
+        .Cancel => if held is .Some(d) { .Some(Drag { phase: .Up, cancelled: true, again: .None, ..d }) } else { .None },
+        _ => .None,
+    }
+}
 
 pub struct Pointer {
     hidden: bool = false
@@ -16,4 +70,127 @@ pub struct Pointer {
     /// The cell a right-click the application didn't take went down on: its release opens
     /// the context menu.
     menu: Option<(u16, u16)> = .None
+}
+
+pub fn mods(m: app.keys.Mods) -> engine.input.Mods {
+    let out = engine.input.Mods.NONE
+    if m.shift { out = out.or(engine.input.Mods.SHIFT) }
+    if m.alt { out = out.or(engine.input.Mods.ALT) }
+    if m.ctrl { out = out.or(engine.input.Mods.CTRL) }
+    if m.logo { out = out.or(engine.input.Mods.SUPER) }
+    out
+}
+
+/// Whether `uri` has one of the schemes in `OPENABLE`, and more than the scheme.
+pub fn openable(uri: str) -> bool {
+    let lower = std.text.ascii_lower_str(uri)
+    for scheme in OPENABLE { if lower.len() > scheme.len() && lower.starts_with(scheme) { return true } }
+    false
+}
+
+/// Opens an OSC 8 link with the platform's opener, for the schemes in `OPENABLE`.
+pub fn open(uri: str, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    if !openable(uri) {
+        std.sys.Stdio.eprintln("termy: not opening \"$uri\": unsupported link scheme")
+        return
+    }
+    tx.open_url(uri)
+}
+
+/// A turn of the wheel (`dy` below zero is up, in lines of the wheel) or travel on a trackpad
+/// (`precise`, in points).
+@derive(Copy)
+pub struct Wheel { x: f32, y: f32, dx: f32, dy: f32, precise: bool, mods: app.keys.Mods }
+
+/// Points a notch of the wheel arrives as from the host.
+const NOTCH: f32 = 24.0
+/// Points a notch is worth sideways, as in Rune.
+const NOTCH_SIDEWAYS: f32 = if std.os.macos() { 40.0 } else { 120.0 }
+
+test "only links with a known scheme and something after it open" {
+    assert openable("https://x.dev") && openable("FILE:///tmp") && openable("mailto:a")
+    assert !openable("https://") && !openable("javascript:alert(1)") && !openable("")
+}
+
+test "a drag keeps where it began until its own button comes up" {
+    let at = ui.InputEvent { kind: .Down { button: .Left, clicks: 2 }, x: 3.0, y: 4.0, rect: ui.Rect.new(0.0, 0.0, 9.0, 9.0), mods: ui.Mods {}, time_ns: 0 }
+    let held = next(.None, at)
+    assert held is .Some(d) && d.phase == .Down && d.clicks == 2
+    let moved = next(held, ui.InputEvent { kind: .Move, x: 8.0, ..at })
+    assert moved is .Some(d) && d.phase == .Move && d.x == 8.0 && d.start_x == 3.0
+    assert next(moved, ui.InputEvent { kind: .Up { button: .Right }, ..at }) is .None
+    assert next(moved, ui.InputEvent { kind: .Cancel, ..at }) is .Some(d) && d.cancelled && d.phase == .Up
+    assert next(.None, ui.InputEvent { kind: .Move, ..at }) is .None
+}
+
+namespace app.app
+
+/// Where the input pane is among the current tab's panes.
+pub fn Term.here(s: Term) -> u64 { s.tabs[s.active].place(s.current()) ?? 0 }
+
+/// Runs `f` on the input pane's terminal; none before it has one.
+pub fn Term.with_terminal<R>(mut s: Term, f: |mut engine.terminal.Terminal| -> R) -> Option<R> needs { app.tx.Sys } {
+    let at = s.here()
+    s.tabs[s.active].panes[at].backend.with_terminal(f)
+}
+
+/// The cell under a point; on a double-width or double-height row, the cell drawn there
+/// (every cell of such a row is two columns wide); in a row shown right to left, the logical
+/// cell drawn there.
+pub fn Term.cell_at(mut s: Term, x: f32, y: f32) -> (u16, u16) needs { app.tx.Sys } {
+    let (cols, rows) = s.pane().size
+    let (col, row) = s.pane().metrics.cell_at(x, y, cols, rows)
+    let mapped = s.with_terminal { mut t => logical(mut t, col, row) }
+    (mapped ?? col, row)
+}
+
+priv fn logical(mut t: engine.terminal.Terminal, col: u16, row: u16) -> u16 {
+    let double = if t.try_viewport_row(row) is .Some(r) { r.line_size() != .Single } else { false }
+    let col = if double { col / 2 } else { col }
+    if t.visual_row(row) is .Some(v) { v.logical(col) } else { col }
+}
+
+/// The OSC 8 link of a viewport cell.
+pub fn Term.link_at(mut s: Term, cell: (u16, u16)) -> Option<engine.terminal.Hyperlink> needs { app.tx.Sys } {
+    s.with_terminal({ mut t => link(t, cell.0, cell.1) }) ?? .None
+}
+
+priv fn link(t: engine.terminal.Terminal, col: u16, row: u16) -> Option<engine.terminal.Hyperlink> {
+    let .Some(r) = t.try_viewport_row(row) else { return .None }
+    let cell = r.cell(col)
+    if !cell.flags().contains(engine.cell.CellFlags.HYPERLINK) { return .None }
+    if t.hyperlink(cell) is .Some(link) { .Some(link.to_owned()) } else { .None }
+}
+
+/// Lines to scroll a selection dragged to `y`: positive above the grid (back in history),
+/// negative below it, more the further out; 0 inside or when there is nowhere to go.
+pub fn Term.autoscroll(mut s: Term, y: f32) -> i64 needs { app.tx.Sys } {
+    let m = s.pane().metrics
+    let top = m.pad.1
+    let bottom = top + s.pane().size.1.to_f32() * m.cell_h
+    let lines: f32 = 0.0
+    if y < top { lines = 1.0 + ((top - y) / m.cell_h).floor() }
+    else if y > bottom { lines = -(1.0 + ((y - bottom) / m.cell_h).floor()) }
+    else { return 0 }
+    let .Some((offset, history)) = s.with_terminal({ mut t => (t.display_offset(), t.history_len()) }) else { return 0 }
+    if lines > 0.0 && offset < history || lines < 0.0 && offset > 0 {
+        std.num.clamp(lines, -app.mouse.AUTOSCROLL_MAX, app.mouse.AUTOSCROLL_MAX).to_i64()
+    } else { 0 }
+}
+
+/// Shift selects instead of reporting, unless the application asked for Shift+mouse
+/// (XTSHIFTESCAPE).
+pub fn Term.shift_selects(s: Term, shift: bool) -> bool { shift && !s.pane().modes.mouse_shift }
+
+/// A plain click on `cell` at a shell prompt that takes clicks (OSC 133;A `click_events`):
+/// the shell moves its cursor there, and the click selects nothing. Returns whether it did.
+pub fn Term.click_prompt(mut s: Term, cell: (u16, u16)) -> bool needs { app.tx.Sys } {
+    let .Some(p) = s.point(cell.0, cell.1) else { return false }
+    let at = s.here()
+    let moved = s.tabs[s.active].panes[at].backend.with_reply { mut t =>
+        let moved = t.click_prompt(p.line, p.col)
+        if moved { t.clear_selection() }
+        moved
+    }
+    moved == .Some(true)
 }

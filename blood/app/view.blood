@@ -1,13 +1,313 @@
 /// The window: the band with the tab row across the top (the titlebar on macOS), the current
-/// tab's panes below it, the dividers between them, and what lies over them.
+/// tab's panes below it (each a grid on the terminal's background with its cursor, the panes
+/// without the keyboard veiled), the dividers between them, and what lies over them: the
+/// search bar, a notice, a close to confirm, the bell's tint.
 namespace app.view
 
 /// The id of the node that has the keyboard.
 pub const ROOT: str = "window"
+/// Height of a tab, the new-tab button and the confirm buttons, in points.
+pub const CONTROL: f32 = 26.0
+/// Width of a divider's grab area.
+const GRAB: f32 = 7.0
+
+/// The alpha of secondary text in the window's chrome; higher with `chrome_contrast`.
+pub fn quiet(s: app.app.Term) -> f32 { if s.config.window.chrome_contrast { 0.85 } else { 0.62 } }
+
+pub fn alpha(c: ui.Color, a: f32) -> ui.Color { ui.Color { a, ..c } }
+
+/// Rune's `absolute`: draws `body` with its top left at `(x, y)` of the stack it is called in, over
+/// what the stack already has. The place itself takes no pointer events.
+@inline
+pub fn at<Msg>(mut v: ui.View<Msg>, key: str, x: f32, y: f32, body: |mut ui.View<Msg>| -> ()) {
+    let place = v.style(ui.Style { pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }, overlay: true, blocks_input: false })
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: place }) { mut v => body(mut v) }
+}
+
+pub fn sized(w: f32, h: f32, style: ui.StyleId) -> ui.Box { ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style } }
 
 pub fn view(s: app.app.Term, mut v: ui.View<app.app.Msg>) {
     v.key(.Hotkey { id: app.handle.WAKE }, ui.Mods {}, app.app.Msg.Wake)
-    let ground = v.style(ui.Style { bg: .Some(ui.Color.srgb(0x0Bu8, 0x10u8, 0x20u8, 1.0)) })
-    v.stack(ROOT, ui.Box { w: .Fill, h: .Fill, style: ground }) { mut v => v.describe(0u8, "Terminal") }
-    v.on_input() { move e => .Send(app.app.Msg.Input { event: move e }) }
+    v.key(.Hotkey { id: ui.NOTE }, ui.Mods {}, app.app.Msg.Wake)
+    let band = app.chrome.band(s.tab_bar(), s.tabs.len(), frame(s))
+    let blur = app.backdrop.blur(s.config.window, s.backdrop)
+    let see = app.backdrop.alpha(blur, s.config.window.opacity)
+    let bg = app.colors.color(s.tab().focused().screen.window_bg)
+    let ground = v.style(ui.Style { bg: .Some(alpha(bg, see)), vibrancy: blur is .Tinted })
+    v.stack(ROOT, ui.Box { w: .Fill, h: .Fill, style: ground }) { mut v =>
+        v.col("rows", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.spacer("band", .Fill, .Fixed { pt: band.bottom() })
+            v.stack("panes", ui.Box { w: .Fill, h: .Fill }) { mut v => panes(s, see, mut v) }
+        }
+        if s.notice is .Some(notice) { notice_box(s, notice, mut v) }
+        if s.bell is .Some(_) {
+            let tint = v.style(ui.Style { bg: .Some(alpha(app.colors.color(s.theme().foreground), 0.08)), overlay: true, blocks_input: false })
+            v.stack("bell", ui.Box { w: .Fill, h: .Fill, style: tint }) { mut v => {} }
+        }
+    }
+    v.on_input() { move e => root_input(move e) }
+}
+
+/// The keyboard is the root's; the pointer reaches it only where nothing else took it.
+priv fn root_input(move e: ui.InputEvent) -> ui.Reply<app.app.Msg> {
+    match e.kind {
+        .Key { .. } | .KeyUp { .. } | .Mods | .Text { .. } | .Composing { .. } => .Send(app.app.Msg.Input { event: move e }),
+        _ => .Pass,
+    }
+}
+
+priv fn panes(s: app.app.Term, see: f32, mut v: ui.View<app.app.Msg>) {
+    let tab = s.tab()
+    let laid_out = s.area[2] > 0.0 && s.area[3] > 0.0
+    let many = laid_out && tab.panes.len() > 1 && !tab.is_zoomed()
+    for p in tab.panes {
+        if tab.shows(p.id) && (laid_out || p.id == tab.focus) { pane_view(s, p, p.id == tab.focus, many, see, mut v) }
+    }
+    if !tab.is_zoomed() { for d in tab.dividers { divider(s, d, mut v) } }
+}
+
+/// The window's frame as the host reports it. `TERMY_CHROME=mac` lays the window out as macOS
+/// would, for headless renders.
+pub fn frame(s: app.app.Term) -> app.chrome.Frame {
+    let (left, right, top) = s.insets
+    app.chrome.Frame {
+        own_titlebar: s.mac || top > 0.0
+        leading: if s.mac && !s.full_screen { std.num.max(left, MAC_LIGHTS) } else { left }
+        trailing: right
+        top: if s.full_screen { top } else { 0.0 }
+        full_screen: s.full_screen
+    }
+}
+
+/// What the traffic lights take at the leading end of the band: three buttons 23 points apart
+/// from `chrome.LIGHTS`.
+const MAC_LIGHTS: f32 = 76.0
+
+/// A pane at its place in the window: its grid on the terminal's background, double rows over
+/// it, the cursor and what an input method composes when it has the keyboard.
+priv fn pane_view(s: app.app.Term, p: app.pane.Pane, focused: bool, many: bool, see: f32, mut v: ui.View<app.app.Msg>) {
+    let id = p.id
+    let (x, y, w, h) = (p.rect[0], p.rect[1], p.rect[2], p.rect[3])
+    // Before the first layout the focused pane fills the area, so the first frame shows it.
+    let placed = w > 0.0 && h > 0.0
+    let own = many && p.screen.window_bg != s.tab().focused().screen.window_bg
+    let style = ui.Style { bg: .Some(alpha(app.colors.color(p.screen.window_bg), if own { see } else { 0.0 })), clip_children: true }
+    at(mut v, "place-$id", if placed { x } else { 0.0 }, if placed { y } else { 0.0 }) { mut v =>
+        let ground = v.style(style)
+        v.stack("pane-$id", if placed { sized(w, h, ground) } else { ui.Box { w: .Fill, h: .Fill, style: ground } }) { mut v =>
+            pane_content(s, p, focused, mut v)
+        }
+        v.on_input() { move e => pane_input(id, move e) }
+    }
+}
+
+priv fn pane_input(id: u32, move e: ui.InputEvent) -> ui.Reply<app.app.Msg> {
+    match e.kind {
+        .Down { .. } | .Move | .Up { .. } | .Cancel | .Leave | .Wheel { .. } => .Send(app.app.Msg.Pane { id, event: move e }),
+        _ => .Pass,
+    }
+}
+
+priv fn pane_content(s: app.app.Term, p: app.pane.Pane, focused: bool, mut v: ui.View<app.app.Msg>) {
+    let m = p.metrics
+    let cols = p.size.0
+    let width = cols.to_f32() * m.cell_w
+    let (w, h) = (p.rect[2], p.rect[3])
+    p.images.draw(mut v, .Behind, m.pad, (m.cell_w, m.cell_h), s.scale, w, h)
+    let split = !p.screen.backgrounds.is_empty()
+    if split {
+        at(mut v, "grid-bg", m.pad.0, m.pad.1) { mut v =>
+            v.col("rows", ui.Box { w: .Fixed { pt: width }, h: .Hug }) { mut v =>
+                for i in 0..p.screen.backgrounds.len() { p.screen.background(i).draw(mut v, "r$i", width, m, true, false) }
+            }
+        }
+        for d in p.screen.doubles {
+            if d.background is .Some(slot) { double_row(m, width, d, p.screen.stored(slot), true, false, "double-background-${d.row}", mut v) }
+        }
+        p.images.draw(mut v, .Under, m.pad, (m.cell_w, m.cell_h), s.scale, w, h)
+    }
+    at(mut v, "grid", m.pad.0, m.pad.1) { mut v =>
+        v.col("rows", ui.Box { w: .Fixed { pt: width }, h: .Hug }) { mut v =>
+            for i in 0..p.screen.len() { p.screen.row(i).draw(mut v, "r$i", width, m, !split, true) }
+        }
+        v.describe(0u8, "Terminal")
+    }
+    for d in p.screen.doubles { double_row(m, width, d, p.screen.stored(d.grid), !split, true, "double-${d.row}", mut v) }
+    p.images.draw(mut v, .Over, m.pad, (m.cell_w, m.cell_h), s.scale, w, h)
+    if p.screen.caret is .Some(c) && (!focused || s.blink_on || !s.focused) { caret(m, c, focused && s.focused, p, mut v) }
+    if focused && s.preedit is .Some(preedit) {
+        let (cx, cy) = input_at(p)
+        composing(s, p, cx, cy, preedit, mut v)
+    }
+    if !p.badge.is_empty() { badge(s, p, mut v) }
+}
+
+/// The badge a program set, large in the pane's top right corner.
+priv fn badge(s: app.app.Term, p: app.pane.Pane, mut v: ui.View<app.app.Msg>) {
+    let style = app.metrics.TextStyle { size: 22.0, line_height: 27.0, weight: 600.0, ..s.metrics.ui }
+    let place = v.style(ui.Style {
+        pad: ui.Insets { left: std.num.max(p.rect[2] * 0.5 - p.metrics.pad.0, 0.0), top: p.metrics.pad.1, right: p.metrics.pad.0, bottom: 0.0 }
+        overlay: true, blocks_input: false
+    })
+    let ink = v.style(ui.Style {
+        color: .Some(alpha(app.colors.color(s.theme().foreground), 0.22)), font: style.font(), text_align: .Some(.Right)
+    })
+    v.stack("pane-badge", ui.Box { w: .Fill, h: .Fill, style: place }) { mut v => v.text_box("text", p.badge, .Fill, .Fixed { pt: 27.0 }, ink) }
+}
+
+/// A divider between two panes: a hairline in the theme's text colour, and a wider band
+/// around it that moves it when dragged.
+priv fn divider(s: app.app.Term, d: server.layout.Divider, mut v: ui.View<app.app.Msg>) {
+    let line = alpha(app.colors.color(s.theme().foreground), 0.14)
+    let (x, y, w, h) = (d.rect[0], d.rect[1], d.rect[2], d.rect[3])
+    let out = (GRAB - server.layout.DIVIDER) / 2.0
+    let across = d.axis is .Row
+    let (gx, gy, gw, gh) = if across { (x - out, y, GRAB, h) } else { (x, y - out, w, GRAB) }
+    let (split, axis, span) = (d.split, d.axis, d.span)
+    at(mut v, "place-divider-$split", gx, gy) { mut v =>
+        let grab = v.style(ui.Style {})
+        v.stack("divider-$split", sized(gw, gh, grab)) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - gx, y - gy, w, h), fill: line })
+        }
+        v.on_input() { move e =>
+            if e.kind is .Down { .. } | .Move | .Up { .. } | .Cancel { .Send(app.app.Msg.Divider { split, axis, span, event: move e }) } else { .Pass }
+        }
+    }
+}
+
+priv fn cell_origin(m: app.metrics.Metrics, c: app.caret.Caret) -> (f32, f32) {
+    let k: f32 = if c.double { 2.0 } else { 1.0 }
+    (m.pad.0 + c.col.to_f32() * m.cell_w * k, m.pad.1 + c.row.to_f32() * m.cell_h)
+}
+
+/// Where text typed into the pane goes, in its own points: at the cursor, or where a hidden one is.
+pub fn input_at(p: app.pane.Pane) -> (f32, f32) {
+    if p.screen.caret is .Some(c) { return cell_origin(p.metrics, c) }
+    let (col, row) = p.screen.input
+    (p.metrics.pad.0 + col.to_f32() * p.metrics.cell_w, p.metrics.pad.1 + row.to_f32() * p.metrics.cell_h)
+}
+
+/// The cursor: a filled block with the glyph under it in the cell's background colour, a hollow
+/// block where the keyboard isn't, or a bar or underline.
+priv fn caret(m: app.metrics.Metrics, c: app.caret.Caret, keyboard: bool, p: app.pane.Pane, mut v: ui.View<app.app.Msg>) {
+    let (x, y) = cell_origin(m, c)
+    let w = m.cell_w * (if c.wide { 2.0 } else { 1.0 }) * (if c.double { 2.0 } else { 1.0 })
+    let ink = app.colors.color(c.color)
+    let thin = std.num.max((m.cell_w / 8.0).round(), 1.0)
+    at(mut v, "caret", x, y) { mut v =>
+        let clip = v.style(ui.Style { clip_children: true, blocks_input: false })
+        v.stack("shape", sized(w, m.cell_h, clip)) { mut v =>
+            match c.shape {
+                .Block => if keyboard {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, m.cell_h), fill: ink })
+                    if p.screen.block is .Some(slot) {
+                        let k = app.screen.Scaling { dx: m.pad.0 - x, ..row_scaling(p, c.row) }
+                        p.screen.stored(slot).paint_text(mut v, m, k)
+                    }
+                } else {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, m.cell_h), fill: ui.Color.clear(), border_w: thin, border_color: ink })
+                }
+                .Bar => { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(if c.rtl { w - thin } else { 0.0 }, 0.0, thin, m.cell_h), fill: ink }) }
+                .Underline => { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, m.cell_h - 2.0 * thin, w, 2.0 * thin), fill: ink }) }
+            }
+        }
+    }
+}
+
+/// How row `row` of the pane is scaled.
+priv fn row_scaling(p: app.pane.Pane, row: u16) -> app.screen.Scaling {
+    for d in p.screen.doubles { if d.row == row { return scaling(d.size, p.metrics) } }
+    app.screen.Scaling {}
+}
+
+priv fn scaling(size: engine.grid.LineSize, m: app.metrics.Metrics) -> app.screen.Scaling {
+    match size {
+        .Single => app.screen.Scaling {},
+        .DoubleWidth => app.screen.Scaling { x: 2.0 },
+        .DoubleHeightTop => app.screen.Scaling { x: 2.0, y: 2.0 },
+        .DoubleHeightBottom => app.screen.Scaling { x: 2.0, y: 2.0, dy: -m.cell_h },
+    }
+}
+
+/// Input-method composition at the cursor, underlined, over the cells it covers.
+priv fn composing(s: app.app.Term, p: app.pane.Pane, x: f32, y: f32, preedit: str, mut v: ui.View<app.app.Msg>) {
+    let fg = app.colors.color(s.theme().foreground)
+    let m = p.metrics
+    at(mut v, "preedit", x, y) { mut v =>
+        let ground = v.style(ui.Style { bg: .Some(app.colors.color(p.screen.window_bg)), color: .Some(fg), font: m.style.font(), blocks_input: false })
+        v.stack("text", ui.Box { w: .Hug, h: .Fixed { pt: m.cell_h }, style: ground }) { mut v =>
+            v.text_box("t", preedit, .Hug, .Fixed { pt: m.cell_h }, ground)
+            let under = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: m.underline, right: 0.0, bottom: 0.0 }, blocks_input: false })
+            v.stack("line", ui.Box { w: .Fill, h: .Fill, style: under }) { mut v =>
+                let ink = v.style(ui.Style { bg: .Some(fg) })
+                v.spacer_styled("ink", .Fill, .Fixed { pt: m.stroke }, ink)
+            }
+        }
+    }
+}
+
+/// A notice at the bottom of the window over the panes, for a problem with the config file
+/// (with a red dot) or what a setting asked to hear ("Copied"): one line on the theme's raised
+/// surface with a soft shadow and no border, cut to the window's width. Programs' notifications
+/// never show here; they mark their tab.
+priv fn notice_box(s: app.app.Term, notice: app.reload.Notice, mut v: ui.View<app.app.Msg>) {
+    let m = s.metrics
+    let theme = s.theme()
+    let style = app.metrics.TextStyle { size: 13.0, line_height: 18.0, ..m.ui }
+    let layer = v.style(ui.Style { pad: ui.Insets { left: m.pad.0, top: 0.0, right: m.pad.0, bottom: m.pad.1 + 4.0 }, overlay: true, blocks_input: false })
+    v.col("notice-layer", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, style: layer }) { mut v =>
+        let raised = v.style(ui.Style {
+            bg: .Some(app.colors.color(app.colors.mix(theme.background, theme.foreground, 0.06)))
+            pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0 }, radius: 12.0
+            shadow_dy: 6.0, shadow_blur: 20.0, shadow_alpha: 0.28
+        })
+        v.row("notice", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center, style: raised }) { mut v =>
+            if notice.alert {
+                let dot = v.style(ui.Style { bg: .Some(app.colors.color(theme.palette[1])), radius: 3.0 })
+                v.stack("dot", sized(6.0, 6.0, dot)) { mut v => {} }
+            }
+            let ink = v.style(ui.Style { color: .Some(app.colors.color(theme.foreground)), font: style.font() })
+            v.text_box("text", notice.text, .Hug, .Fixed { pt: 18.0 }, ink)
+        }
+    }
+}
+
+/// A double-width or double-height row over the blank row the grid leaves for it: the row's
+/// grid scaled 2x across (and for DECDHL 2x down, showing its top or bottom half), clipped to
+/// the row.
+priv fn double_row(m: app.metrics.Metrics, w: f32, d: app.screen.Double, content: app.screen.GridRow, fills: bool, text: bool, key: str, mut v: ui.View<app.app.Msg>) {
+    at(mut v, key, m.pad.0, m.pad.1 + d.row.to_f32() * m.cell_h) { mut v =>
+        let clip = v.style(ui.Style { clip_children: true, blocks_input: false })
+        let k = scaling(d.size, m)
+        v.stack("row", sized(w, m.cell_h, clip)) { mut v =>
+            if fills { content.paint_fills(mut v, m, k) }
+            if text {
+                content.paint_text(mut v, m, k)
+                content.paint_over(mut v, ui.Size { w, h: m.cell_h }, k)
+            }
+        }
+    }
+}
+
+/// The host's cursor for what the pointer is over.
+pub fn pointer(s: app.app.Term) -> ui.PointerCursor {
+    let p = s.pane()
+    if p.pointer.hidden { return .Hidden }
+    if p.hover is .Some(_) || p.links.link is .Some(_) { return .Pointer }
+    if p.pointer_shape is .Some(shape) { cursor(shape) } else { .Text }
+}
+
+/// The cursor for a pointer shape a program asked for (OSC 22).
+priv fn cursor(shape: engine.terminal.PointerShape) -> ui.PointerCursor {
+    match shape {
+        .Alias => .Alias, .Cell => .Cell, .Copy => .Copy, .Crosshair => .Crosshair, .Default => .Default
+        .EResize => .ResizeE, .WResize => .ResizeW, .NResize => .ResizeN, .SResize => .ResizeS
+        .EwResize => .ResizeEW, .NsResize => .ResizeNS
+        .NeResize | .SwResize | .NeswResize => .ResizeNESW
+        .NwResize | .SeResize | .NwseResize => .ResizeNWSE
+        .Grab => .Grab, .Grabbing => .Grabbing, .Help => .Help, .Move => .Move
+        .NoDrop | .NotAllowed => .NotAllowed
+        .Pointer => .Pointer, .Progress => .Progress, .Text | .VerticalText => .Text, .Wait => .Wait
+        .ZoomIn => .ZoomIn, .ZoomOut => .ZoomOut
+    }
 }

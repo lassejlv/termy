@@ -5,7 +5,23 @@ namespace app.tx
 
 /// What `Term`'s methods and handlers may reach. One row for all of them: `needs { app.tx.Sys }`,
 /// and `provide { app.tx.Sys }` in a test, `main` and a thread.
-pub bundle Sys = { std.sys.Host, ui.WindowHost, engine.image.file.Sys, std.os.Libc, app.handle.Wake, engine.callback.Sys, engine.thread.Sys, app.dialog.Symbols }
+pub bundle Sys = {
+    std.sys.Host,
+    ui.WindowHost,
+    std.os.Libc,
+    engine.callback.Sys,
+    engine.config.WatchSys,
+    engine.image.file.Sys,
+    engine.pty.Sys,
+    engine.thread.Sys,
+    app.dialog.Symbols,
+    app.handle.Wake,
+    app.links.Symbols,
+    app.platform.Build,
+    app.platform.default_terminal.Sys,
+    app.reload.Symbols,
+    app.server.Symbols,
+}
 
 pub struct Tx {
     /// The window the handler runs for; 1 is the first (Rune's `main`).
@@ -29,6 +45,12 @@ pub struct Tx {
     pub wake: Option<f64> = .None
     /// The size the window should take, in points.
     pub resize: Option<(f32, f32)> = .None
+    /// Clipboards to read, each answered by `Msg.Clipboard`.
+    pub reads: Vec<app.clipboard.Read> = []
+    /// Windows to open, each on what its launch asks for.
+    pub open: Vec<server.desktop.Launch> = []
+    /// The displays there are: width and height in device pixels, and the scale.
+    pub displays: Vec<(f32, f32, f32)> = []
     /// Links to open, in order.
     pub urls: Vec<str> = []
     /// Brings this window forward.
@@ -54,6 +76,11 @@ pub fn Tx.copy_text(mut tx: Tx, text: str) { tx.copied = .Some(text.clone()) }
 pub fn Tx.offer_primary_selection(mut tx: Tx, text: str) { tx.primary = .Some(text.clone()) }
 
 pub fn Tx.request_paste(mut tx: Tx) { tx.paste = true }
+
+/// Reads a clipboard; `app.clipboard.on` gets the text with `read`.
+pub fn Tx.read_clipboard(mut tx: Tx, read: app.clipboard.Read) { tx.reads.push(read) }
+
+pub fn Tx.open_window(mut tx: Tx, move launch: server.desktop.Launch) { tx.open.push(move launch) }
 
 /// Polls the state again in `seconds`; the soonest of several wins.
 pub fn Tx.wake_after(mut tx: Tx, seconds: f64) {

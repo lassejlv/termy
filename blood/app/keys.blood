@@ -7,7 +7,7 @@ namespace app.keys
 pub enum Key {
     /// Typed text.
     Text(str)
-    /// A character with a modifier that keeps it from typing (Ctrl, Super), as the key's
+    /// A character with the platform's command modifier (Cmd on macOS, Ctrl elsewhere), as the key's
     /// character on a US layout when the active one types no ASCII.
     Command(u32)
     Enter, Tab, Backspace, Escape, Delete, Insert, Up, Down, Left, Right, Home, End, PageUp, PageDown
@@ -355,12 +355,13 @@ pub fn event(e: ui.InputEvent, mac: bool) -> Option<KeyEvent> {
 }
 
 priv fn named(key: ui.KeyIn, mods: Mods, input: Input) -> Option<Key> {
-    let chord = mods.ctrl || mods.logo || input.mac && mods.alt
+    // Rune's `Mods::cmd`: Cmd on macOS, Ctrl elsewhere.
+    let chord = if input.mac { mods.logo } else { mods.ctrl }
     .Some(match key {
         .Tab => .Tab, .Enter => .Enter, .Escape => .Escape, .Backspace => .Backspace, .Delete => .Delete
         .Home => .Home, .End => .End, .PageUp => .PageUp, .PageDown => .PageDown
         .Left => .Left, .Right => .Right, .Up => .Up, .Down => .Down
-        .Space => if chord { .Command(' ') } else { .Text(" ") }
+        .Space => .Text(" ")
         .F { n } => .Function(n)
         .Char { ch } => match ch {
             0xF727 => .Insert, 0xF72E => .PrintScreen, 0xF72F => .ScrollLock, 0xF730 => .Pause
@@ -368,8 +369,12 @@ priv fn named(key: ui.KeyIn, mods: Mods, input: Input) -> Option<Key> {
             _ => {
                 if ch >= 0xF710 && ch <= 0xF71B { return .Some(.Function((ch - 0xF710 + 13).to_u8())) }
                 if ch >= 0xF700 && ch <= 0xF8FF { return .None }
-                if !chord { return .Some(.Text(std.text.from_scalar(ch))) }
-                if ch >= 0x80 && input.physical is .Some(.Char(us)) { return .Some(.Command(us)) }
+                if !chord {
+                    // The hosts name a chord's key without its Shift.
+                    let typed: u32 = if mods.shift && mods.logo { std.text.upper_char(std.text.Char(ch)) } else { ch }
+                    return .Some(.Text(std.text.from_scalar(typed)))
+                }
+                if ch >= 0x80 && !input.mac && input.physical is .Some(.Char(us)) { return .Some(.Command(us)) }
                 .Command(ch)
             }
         }

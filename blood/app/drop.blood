@@ -51,3 +51,5 @@ test "posix paths are quoted only when needed" {
 }
 
 test "several paths are typed with spaces" { assert typed(["/a b", "/c"]) == "'/a b' /c " }
+
+namespace app.app

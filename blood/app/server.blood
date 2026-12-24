@@ -1,0 +1,44 @@
+/// Matching the window's renderer and local selection/search state to the host's layout.
+namespace app.server
+
+/// The name of the running instance: one a runtime directory.
+pub fn instance_id() -> str needs { std.sys.Env } {
+    let id = app.platform.APP_ID
+    let .Some(runtime) = std.sys.Env.var("TERMY_RUNTIME_DIR") else { return id.clone() }
+    let name = "$id.runtime"
+    name.push_hex_u64(std.hash.fnv1a(std.bytes.of_str(runtime)), 1)
+    name
+}
+
+pub shareable extern service Symbols {
+    @c_symbol("termy_app_host_check") fn host_check() -> std.ffi.CFn<fn(u64) -> ()>;
+    @c_symbol("termy_app_client_wake") fn client_wake() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+}
+
+/// The client has something for the window: `data` is a boxed `Handle` only its thread uses.
+@c_fn("termy_app_client_wake")
+pub fn client_wake(data: Option<std.ffi.Ptr<u8>>) {
+    provide { app.tx.Sys } { std.hot.with_box<app.handle.Handle, ()>(engine.callback.handle(data)) { h => h.wake() } }
+}
+
+namespace app.app
+
+pub fn Term.share_handle(s: Term) -> Option<app.handle.Handle> {
+    if s.handle is .Some(h) { .Some(h.share()) } else { .None }
+}
+
+priv fn present(tabs: [server.model.Tab], id: u32) -> bool {
+    for t in tabs { if t.id == id { return true } }
+    false
+}
+
+/// Whether tab `id` has the same splits on both sides.
+priv fn same_tree(old: [app.tabs.Tab], new: [server.model.Tab], id: u32) -> bool {
+    for a in old { if a.id == id { for b in new { if b.id == id { return a.root == b.root } } } }
+    false
+}
+
+priv fn take_tab(mut tabs: Vec<app.tabs.Tab>, id: u32) -> Option<app.tabs.Tab> {
+    for i in 0..tabs.len() { if tabs[i].id == id { return try tabs.remove(i) } }
+    .None
+}

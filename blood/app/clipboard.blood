@@ -1,0 +1,49 @@
+/// OSC 52 reads (`[clipboard] read`): a program asking for the clipboard's contents gets them
+/// at once under `"allow"`, and under `"ask"` (the default) only after the user allows it in a
+/// prompt that names the tab it came from. The primary selection answers `p`; every other
+/// selection reads the clipboard.
+namespace app.clipboard
+
+/// What reads a clipboard, and what happens with the text. Where Rust hands a closure to
+/// `tx.read_clipboard`, `Tx.read_clipboard` takes one of these and `Msg.Clipboard` brings it back
+/// with the text.
+@derive(Copy, Eq, Show)
+pub enum Read {
+    /// The primary selection, pasted into a pane (a middle click).
+    Paste { pane: u32 }
+    /// A program's read under `"allow"`.
+    Reply { pane: u32, selection: u8 }
+    /// A program's read the user allowed.
+    Answer { pane: u32, selection: u8 }
+}
+
+/// Whether the read is of the primary selection.
+pub fn Read.primary(r: Read) -> bool {
+    match r { .Paste { .. } => true, .Reply { selection, .. } | .Answer { selection, .. } => selection == 'p' }
+}
+
+namespace app.app
+
+/// Pane `id` asked to read clipboard `selection`: answered now, or once the user says (`ask`).
+/// A request while another question is on screen is refused.
+pub fn Term.clipboard_read(mut s: Term, id: u32, selection: u8, ask: bool, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    if !ask {
+        tx.read_clipboard(.Reply { pane: id, selection })
+        return
+    }
+    if s.confirm is .None { s.confirm = .Some(.ClipboardRead(id, selection)) }
+    else if s.find_pane(id) is .Some((t, p)) { s.tabs[t].panes[p].backend.answer_clipboard(selection, .None) }
+}
+
+/// The user's answer to pane `id`'s read: the clipboard's contents, or a refusal.
+pub fn Term.answer_clipboard_read(mut s: Term, id: u32, selection: u8, yes: bool, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    if yes { tx.read_clipboard(.Answer { pane: id, selection }) }
+    else if s.find_pane(id) is .Some((t, p)) { s.tabs[t].panes[p].backend.answer_clipboard(selection, .None) }
+}
+
+/// Where pane `id` is, for a prompt: its tab by number. A program sets tab titles, so a
+/// prompt never trusts them.
+pub fn Term.where_pane(s: Term, id: u32) -> str {
+    let found = s.find_pane(id)
+    if s.tabs.len() == 1 { "this window" } else if found is .Some((t, _)) { "tab ${t + 1}" } else { "a closed tab" }
+}

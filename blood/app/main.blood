@@ -1,15 +1,46 @@
 /// Termy: a terminal window drawn by Blood's `ui` on top of the engine.
 ///
-///     blood build app.main -o termy && ./termy                 # the window
+///     blood build app.main -o termy && ./termy                 # the window, running your shell
 ///     ./termy --headless-render out.png --frames 16            # a PNG of it, no display
 namespace app
 
-pub fn main() -> u8 {
-    provide { app.tx.Sys } { app.app.run(app.app.Term.new(engine.config.Config.default(), PLAIN)) }
+const USAGE: str = "Usage: termy [--new-tab] [--working-directory DIR | DIR] [-e PROGRAM ARGS...]\n       termy server --help  Manage the local server\n       termy ctl --help     Control sessions, tabs and panes\n\n"
+
+pub fn main() -> u8 { provide { app.tx.Sys } { start() } }
+
+priv fn start() -> u8 needs { app.tx.Sys } {
+    let args = std.os.args()
+    if !args.is_empty() && (args[0] == "-h" || args[0] == "--help") {
+        let _: Option<()> = try std.sys.Stdio.write_out(USAGE)
+        return 0u8
+    }
+    let after = relaunched_after()
+    let asked = app.platform.launch.Launch.initial(args, .None, after) catch {
+        e => {
+            std.sys.Stdio.eprintln("termy: ${e.why}")
+            return 2u8
+        }
+    }
+    let app.platform.launch.Launch { dir, command, tab } = move asked
+    let launch = server.desktop.Launch { cwd: move dir, command: move command, new_tab: tab }
+    let (config, warnings) = engine.config.Config.load()
+    let path = engine.config.Config.default_path() ?? "config"
+    for warning in warnings { std.sys.Stdio.eprintln("termy: $path:$warning") }
+    app.app.run(move config, first_notice(warnings), [move launch])
 }
 
-/// The cells before a font is measured.
-const PLAIN: app.metrics.Metrics = app.metrics.Metrics {
-    style: app.metrics.TextStyle {}, ui: app.metrics.TextStyle {}, icons: app.metrics.TextStyle {}
-    cell_w: 9.0, cell_h: 19.0, pad: (10.0, 8.0), underline: 16.0, strike: 10.0, overline: 2.0, stroke: 1.0, scale: 1.0
+/// The process a restart waits for (`RUNE_RELAUNCH_AFTER`).
+priv fn relaunched_after() -> Option<u32> needs { std.sys.Env } {
+    let .Some(text) = std.sys.Env.var("RUNE_RELAUNCH_AFTER") else { return .None }
+    let pid = std.num.parse_u64(text) catch { _ => return .None }
+    if pid <= std.u32.MAX.to_u64() { .Some(pid.to_u32()) } else { .None }
+}
+
+/// What the window tells of the config file when it opens: its first problem, else that it was
+/// migrated.
+priv fn first_notice(warnings: [engine.config.ConfigWarning]) -> Option<app.reload.Notice> {
+    for w in warnings {
+        if !(w.pos is .None && w.message.starts_with("migrated ")) { return .Some(app.reload.Notice { text: "config.toml:$w", since: 0.0, alert: true }) }
+    }
+    if warnings.is_empty() { .None } else { .Some(app.reload.Notice { text: warnings[0].message.clone(), since: 0.0, alert: false }) }
 }

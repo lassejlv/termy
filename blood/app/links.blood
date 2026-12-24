@@ -9,6 +9,8 @@ namespace app.links
 pub struct Hover {
     /// Underlined, and opened by a click with the modifier.
     link: Option<Link> = .None
+    /// Full detection, including directory-dependent candidates, shown or being probed.
+    detected: Option<engine.detect.Detected> = .None
     /// The open modifier is held with the pointer over the pane.
     held: bool = false
 }
@@ -25,6 +27,56 @@ pub struct Link {
 pub enum Target {
     Url(str)
     Path { path: str, dir: bool, line: Option<u32>, column: Option<u32> }
+}
+
+/// A path to look for on disk: what was detected, and where the pointer was.
+@derive(Eq)
+pub struct Probe { pane: u32, detected: engine.detect.Detected, cell: (u16, u16), options: engine.detect.DetectOptions }
+
+/// What the thread that looks for a path owns.
+struct Probing { probe: Probe, home: Option<str>, handle: app.handle.Handle }
+
+pub shareable extern service Symbols {
+    @c_symbol("termy_app_link_probe") fn link_probe() -> std.ffi.CFn<fn(u64) -> ()>;
+    @c_symbol("termy_app_open_link") fn open_link() -> std.ffi.CFn<fn(u64) -> ()>;
+}
+
+/// `termy-link-probe`: the first candidate on disk becomes the hovered link.
+@c_fn("termy_app_link_probe")
+pub fn link_probe(state: u64) {
+    let Probing { probe, home, handle } = std.hot.box_into_inner<Probing>(state)
+    provide { app.tx.Sys } {
+        engine.thread.set_name(c"termy-link-probe")
+        let link = resolve(probe.detected, home)
+        handle.send(.Probed { probe: move probe, link: move link })
+        handle.close()
+    }
+}
+
+priv fn resolve(d: engine.detect.Detected, home: Option<str>) -> Option<Link> needs { app.tx.Sys } {
+    for candidate in d.candidates {
+        let path = expand(candidate, home)
+        let dir = app.platform.is_dir(path)
+        if !dir && !engine.config.exists(path) { continue }
+        return .Some(Link { start: d.start, end: d.end, target: .Path { path, dir, line: d.line, column: d.column } })
+    }
+    .None
+}
+
+priv fn rest(command: Vec<str>) -> Vec<str> { [a.clone() for a in command[1..]] }
+
+/// `termy-open-link`: runs a program to its end, off the UI thread.
+@c_fn("termy_app_open_link")
+pub fn open_link(state: u64) {
+    let command = std.hot.box_into_inner<Vec<str>>(state)
+    provide { app.tx.Sys } {
+        engine.thread.set_name(c"termy-open-link")
+        let ran = std.sys.Process.run_status(std.sys.Command { program: command[0].clone(), args: rest(command), cwd: "", stdout: .Inherit, stderr: .Inherit, timeout_ns: 0 }) catch {
+            _ => std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
+        }
+        let done = ran.status is .Code { code } && code == 0
+        if !done { std.sys.Stdio.eprintln("termy: \"${std.text.join(command, " ")}\" failed") }
+    }
 }
 
 /// How a link opens.
@@ -150,4 +202,44 @@ test "home expands" {
     assert expand("~/x", .Some("/h")) == "/h/x" && expand("~", .Some("/h")) == "/h"
     assert expand("~bob/x", .Some("/h")) == "~bob/x" && expand("~/x", .None) == "~/x"
     assert expand("/a", .Some("/h")) == "/a"
+}
+
+namespace app.app
+
+priv fn Term.detect_options(s: Term) -> engine.detect.DetectOptions {
+    engine.detect.DetectOptions { urls: s.config.links.detect_urls, paths: s.config.links.detect_paths }
+}
+
+/// The link in the input pane's text at a viewport cell; none past the screen's edge.
+priv fn Term.detect(mut s: Term, col: u16, row: u16, options: engine.detect.DetectOptions) -> Option<engine.detect.Detected> needs { app.tx.Sys } {
+    s.with_terminal({ mut t =>
+        if row >= t.rows() || col >= t.cols() { Option<engine.detect.Detected>.None } else { t.detect_at(engine.search.Point { line: t.viewport_line(row), col }, options) }
+    }) ?? .None
+}
+
+/// Looks for path `d` on disk on a thread; the first candidate there becomes the hovered
+/// link, unless the pointer moved on meanwhile.
+priv fn Term.probe(mut s: Term, move d: engine.detect.Detected, cell: (u16, u16), options: engine.detect.DetectOptions) needs { app.tx.Sys } {
+    let .Some(handle) = s.share_handle() else { return }
+    let probe = app.links.Probe { pane: s.pane().id, detected: move d, cell, options }
+    let probing = app.links.Probing { probe: move probe, home: std.sys.Env.var("HOME"), handle: move handle }
+    match move engine.thread.spawn(app.links.Symbols.link_probe(), move probing) {
+        .Ok(thread) => thread.detach(),
+        .Err(probing) => {
+            probing.handle.close()
+            let at = s.here()
+            s.tabs[s.active].panes[at].links.detected = .None
+            std.sys.Stdio.eprintln("termy: could not check a path: the thread did not start")
+        }
+    }
+}
+
+/// Opens `url` with the system's opener, as Rune's `open_url`.
+pub fn open_with_system(url: str) needs { app.tx.Sys } { run_apart([if std.os.macos() { "open" } else { "xdg-open" }, url.clone()]) }
+
+priv fn run_apart(command: Vec<str>) needs { app.tx.Sys } {
+    match move engine.thread.spawn(app.links.Symbols.open_link(), command.clone()) {
+        .Ok(thread) => thread.detach(),
+        .Err(_) => std.sys.Stdio.eprintln("termy: could not open a link: the thread did not start"),
+    }
 }
