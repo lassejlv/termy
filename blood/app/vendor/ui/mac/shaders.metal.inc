@@ -1,6 +1,6 @@
 // Owned Metal shaders for ui (libs/ui/mac/shaders.metal.inc):
 // - Instanced 80-byte QuadInst: continuous squircle corners, crisp 1px borders,
-//   Wallace analytical Gaussian box shadows (polynomial erf), rounded clip, Jimenez dither.
+//   Wallace Gaussian box shadows, rounded clip, Jimenez dither.
 // Termy: the target is plain BGRA8Unorm and holds sRGB-encoded colour, so blending happens in encoded
 // sRGB, as in Rune. Instances still carry linear premultiplied ink; `ink` encodes it before anything
 // is mixed, and everything after works on encoded values.
@@ -23,9 +23,19 @@
 #pragma METAL fp contract(off)
 
 struct QuadVOut {
-    float4 pos       [[position]];
+    float4 pos        [[position]];
     float2 pt;
-    uint   iid       [[flat]];
+    uint   iid        [[flat]];
+    float4 fill       [[flat]];
+    float4 second_ink [[flat]];
+};
+
+struct TriVOut {
+    float4 pos   [[position]];
+    uint   iid   [[flat]];
+    float4 ink_a [[flat]];
+    float4 ink_b [[flat]];
+    float4 ink_c [[flat]];
 };
 
 // Dual-source output for quad_fs: index(0) is premultiplied color, index(1).a is the
@@ -51,12 +61,34 @@ static inline float3 srgb_decode(float3 e) {
     return select(pow((max(c, float3(0.04045f)) + 0.055f) / 1.055f, float3(2.4f)), c / 12.92f, c <= 0.04045f);
 }
 
-// Termy: linear premultiplied colour as encoded premultiplied: encoded before the alpha goes in.
-static inline float4 ink(float4 c) {
-    float a = saturate(c.a);
-    return float4(srgb_encode(c.rgb / max(a, 1e-6f)) * a, a);
+// Termy: an 8-bit channel as Rune holds it: decoded to linear and encoded again in f32, which leaves
+// the values marked here a bit under or over v / 255. It decides which way half a step rounds: white
+// at 0.5 is 127, not 128. The tables are linux/shaders.wgsl.inc's.
+constant uint UNIT_UNDER[8] = { 0x81043800u, 0xffffffbfu, 0u, 0xfffc0002u, 0x10u, 0x08000000u, 0x00800000u, 0xaaaa0000u };
+constant uint UNIT_OVER[8] = { 0xc000u, 0x40u, 0x40u, 0x8000u, 0x20u, 0x10000001u, 0u, 0u };
+static inline float unit(float c) {
+    float level = round(c * 255.0f);
+    uint v = min(uint(level), 255u);
+    float r = level / 255.0f;
+    if (((UNIT_UNDER[v >> 5u] >> (v & 31u)) & 1u) != 0u) return r * 0.9999999f;
+    if (((UNIT_OVER[v >> 5u] >> (v & 31u)) & 1u) != 0u) return r * 1.0000001f;
+    return r;
 }
-static inline float4 ink(half4 c) { return ink(float4(c)); }
+
+// Termy: linear premultiplied colour as encoded premultiplied: encoded before the alpha goes in. The
+// binary16 channels are a hair off the colour asked for: it goes back to its 8-bit value, and an
+// alpha next to half an 8-bit step, such as 0.1, back onto it, so to_bytes rounds it as Rune does.
+static inline float4 ink(half4 v) {
+    float4 c = float4(v);
+    if (!(c.a > 0.0f)) return float4(0.0f);
+    float steps = c.a * 510.0f;
+    float a = abs(steps - round(steps)) < steps * 0.0005f ? round(steps) / 510.0f : c.a;
+    float3 e = srgb_encode(c.rgb / c.a);
+    return float4(float3(unit(e.r), unit(e.g), unit(e.b)) * a, a);
+}
+
+// Termy: Rune rounds a translucent fill and a glyph to the target's 8 bits before they blend.
+static inline float4 to_bytes(float4 c) { return round(saturate(c) * 255.0f) / 255.0f; }
 
 static inline float2 to_ndc_pt(float2 pt, float2 viewport_pt) {
     float2 vp = max(viewport_pt, float2(1.0f));
@@ -121,6 +153,7 @@ struct GlyphVOut {
     // How far right of and below the pixel grid the glyph sits, 0..1 pixels: zero for text at rest.
     float2 frac      [[flat]];
     float2 size      [[flat]];
+    float4 ink       [[flat]];
 };
 
 
@@ -128,6 +161,7 @@ struct StrokeVOut {
     float4 pos      [[position]];
     float2 pt;
     uint   iid      [[flat]];
+    float4 ink      [[flat]];
 };
 
 struct ImageVOut {
@@ -135,46 +169,39 @@ struct ImageVOut {
     float2 pt;
     float2 uv;
     uint   iid      [[flat]];
+    float4 tint     [[flat]];
 };
 
-// Abramowitz & Stegun 7.1.26 polynomial erf (max error < 1.5e-7) for Wallace analytical box shadows.
-static inline float poly_erf(float x) {
-    float s = sign(x);
-    float a = abs(x);
-    float t = 1.0f / (1.0f + 0.3275911f * a);
-    float y = 1.0f - (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t * exp(-a * a);
-    return s * y;
+// Termy: Rune's box shadow (Evan Wallace's): exact along x, four samples along y. In pixels.
+static inline float2 erf2(float2 x) {
+    float2 s = sign(x);
+    float2 a = abs(x);
+    float2 r = 1.0f + (0.278393f + (0.230389f + 0.078108f * (a * a)) * a) * a;
+    r = r * r;
+    return s - s / (r * r);
 }
 
-// Analytical Gaussian-convolved rounded box shadow. Straight edges stay flush with the box
-// (half-plane erf at signed distance d); rounded corners add a 3-point tangential Gauss-Hermite
-// curvature correction for the corner arc, smoothed into the straight-edge segments.
-static inline float shadow_rounded_box(float2 p, float2 half_size, float r, float sigma, bool sharp) {
-    float s = max(sigma * 0.5f, 0.5f);
-    float inv_s = 1.0f / (1.41421356f * s);
-    float2 qa = abs(p);
-    // Sharp rectangle: exact separable Wallace convolution across the entire quad.
-    if (sharp) {
-        float gx = 0.5f * (poly_erf((half_size.x - qa.x) * inv_s) + poly_erf((half_size.x + qa.x) * inv_s));
-        float gy = 0.5f * (poly_erf((half_size.y - qa.y) * inv_s) + poly_erf((half_size.y + qa.y) * inv_s));
-        return clamp(gx * gy, 0.0f, 1.0f);
+// Radii are top left, top right, bottom right, bottom left.
+static inline float shadow_row(float x, float y, float sigma, float4 radii, float2 half_size) {
+    float2 corner = y > 0.0f ? radii.wz : radii.xy;
+    float2 delta = min(half_size.y - corner - abs(y), float2(0.0f));
+    float2 curved = half_size.x - corner + sqrt(max(float2(0.0f), corner * corner - delta * delta));
+    float2 integral = 0.5f + 0.5f * erf2((x + float2(-curved.y, curved.x)) * (sqrt(0.5f) / sigma));
+    return integral.y - integral.x;
+}
+
+static inline float box_shadow(float2 p, float2 half_size, float sigma, float4 radii) {
+    float from = clamp(-3.0f * sigma, p.y - half_size.y, p.y + half_size.y);
+    float to = clamp(3.0f * sigma, p.y - half_size.y, p.y + half_size.y);
+    float dy = (to - from) / 4.0f;
+    float y = from + dy * 0.5f;
+    float v = 0.0f;
+    for (int i = 0; i < 4; i++) {
+        float g = exp(-(y * y) / (2.0f * sigma * sigma)) / (sqrt(2.0f * 3.14159265f) * sigma);
+        v += shadow_row(p.x, p.y - y, sigma, radii, half_size) * g * dy;
+        y += dy;
     }
-    float rad = clamp(r, 0.0f, min(half_size.x, half_size.y));
-    float2 q = qa - (half_size - float2(rad));
-    float2 qp = max(q, float2(0.0f));
-    float d = length(qp) + min(max(q.x, q.y), 0.0f) - rad;
-    float base = 0.5f * (1.0f - poly_erf(d * inv_s));
-    float delta = 3.0f * s * s / (2.0f * max(rad, 1e-3f));
-    float arc = 0.6666667f * base + 0.3333333f * (0.5f * (1.0f - poly_erf((d + delta) * inv_s)));
-    float corner_w = 0.0f;
-    if (q.x > 0.0f && q.y > 0.0f) {
-        corner_w = 1.0f;
-    } else if (q.y > 0.0f) {
-        corner_w = clamp(0.5f + q.x * (0.5f / s), 0.0f, 1.0f);
-    } else if (q.x > 0.0f) {
-        corner_w = clamp(0.5f + q.y * (0.5f / s), 0.0f, 1.0f);
-    }
-    return clamp(mix(base, arc, corner_w), 0.0f, 1.0f);
+    return v;
 }
 
 // Continuous Apple-style squircle SDF: gentle p=2.7 superellipse for cards/panes, blending
@@ -200,17 +227,6 @@ static inline float sdf_rrect(float2 p, float2 half_size, float r, bool squircle
 static inline float quad_corner_radius(float2 p, half4 radii) {
     half2 pair = (p.x > 0.0f) ? radii.yz : radii.xw;
     return max(float((p.y > 0.0f) ? pair.y : pair.x), 0.0f);
-}
-
-// Smoothly interpolates corner radii across the Gaussian blur scale so asymmetric shadows
-// remain C1-continuous across sp.x == 0 and sp.y == 0 (exact r when all four corners match).
-static inline float shadow_corner_radius(float2 sp, half4 radii, float sigma) {
-    float s = max(sigma * 0.5f, 0.5f);
-    float tx = smoothstep(-s, s, sp.x);
-    float ty = smoothstep(-s, s, sp.y);
-    float top_r = mix(max(float(radii.x), 0.0f), max(float(radii.y), 0.0f), tx);
-    float bot_r = mix(max(float(radii.w), 0.0f), max(float(radii.z), 0.0f), tx);
-    return mix(top_r, bot_r, ty);
 }
 
 // Jimenez interleaved gradient noise against 8-bit banding on color ramps.
@@ -251,6 +267,8 @@ vertex QuadVOut quad_vs(
     out.pos = float4(ndc, 0.0f, 1.0f);
     out.pt = pt;
     out.iid = iid;
+    out.fill = ink(q.fill);
+    out.second_ink = ink(q.second_ink);
     return out;
 }
 
@@ -297,7 +315,7 @@ fragment QuadFOut quad_fs(
     if (q.kind == 1u) {
         float vc = fill_cov * clip_cov;
         if (vc <= 0.0005f) discard_fragment();
-        return QuadFOut { ink(q.fill) * vc, float4(0.0f, 0.0f, 0.0f, vc) };
+        return QuadFOut { in.fill * vc, float4(0.0f, 0.0f, 0.0f, vc) };
     }
 
     // Radial Gaussian glow (kind 4): rect = center/half-extents, fill = peak premul linear sRGB, shadow.x = sigma.
@@ -310,7 +328,7 @@ fragment QuadFOut quad_fs(
         float k = 0.5f / (sigma * sigma);
         float edge = exp(-k);
         float fall = clamp((exp(-k * d2) - edge) / max(1.0f - edge, 1e-5f), 0.0f, 1.0f) * (1.0f - d2);
-        float4 out_col = ink(q.fill) * (fall * clip_cov);
+        float4 out_col = in.fill * (fall * clip_cov);
         if (out_col.a <= 0.0005f) discard_fragment();
         out_col.rgb = ign_dither_srgb(in.pos.xy, out_col);
         return quad_over(out_col);
@@ -341,14 +359,14 @@ fragment QuadFOut quad_fs(
 
         // The highlight takes the rim's hue at full brightness: white when the rim is neutral.
         float3 hi_tint = float3(1.0f);
-        if (float(q.second_ink.w) > 0.0005f) {
-            float3 unpre = clamp(ink(q.second_ink).rgb / max(float(q.second_ink.w), 0.0005f), float3(0.0f), float3(1.0f));
+        if (in.second_ink.a > 0.0005f) {
+            float3 unpre = clamp(in.second_ink.rgb / in.second_ink.a, float3(0.0f), float3(1.0f));
             float mx = max(max(unpre.r, unpre.g), max(unpre.b, 0.001f));
             hi_tint = unpre / mx;
         }
 
         float ny = clamp((pt.y - q.rect.y) / max(q.rect.w, 1.0f), 0.0f, 1.0f);
-        float4 out_col = ink(q.fill) * fill_cov;
+        float4 out_col = in.fill * fill_cov;
         if (wash > 0.0005f) {
             float sheen = exp(-ny * 5.2f) * wash * fill_cov;
             out_col.rgb += hi_tint * sheen;
@@ -365,11 +383,11 @@ fragment QuadFOut quad_fs(
         }
         float inner_cov = clamp(0.5f - (d + bw) / (2.0f * aa), 0.0f, 1.0f);
         float ring = clamp(fill_cov - inner_cov, 0.0f, 1.0f);
-        if (ring > 0.0005f && float(q.second_ink.w) > 0.0005f) {
+        if (ring > 0.0005f && in.second_ink.a > 0.0005f) {
             float rim_w = (q.kind == 3u)
                 ? (0.30f + 0.85f * top_light)
                 : (0.45f + 0.55f * top_light + 0.25f * bot_bounce + top_sheen * (0.35f * diag_tl + 0.22f * diag_br));
-            float4 bc = ink(q.second_ink) * (ring * rim_w);
+            float4 bc = in.second_ink * (ring * rim_w);
             // Optional chromatic prism dispersion packed in border.w when QUAD_FROST (bit 4) is unset.
             if ((q.flags & 16u) == 0u && float(q.border.w) > 0.0005f) {
                 float prism = float(q.border.w) * ring * (0.35f + 0.65f * (diag_tl + diag_br));
@@ -391,7 +409,7 @@ fragment QuadFOut quad_fs(
         float t = (float(q.shadow.x) > 0.5f)
             ? clamp((pt.y - q.rect.y) / max(q.rect.w, 1.0f), 0.0f, 1.0f)
             : clamp((pt.x - q.rect.x) / max(q.rect.z, 1.0f), 0.0f, 1.0f);
-        float4 grad = mix(ink(q.fill), ink(q.second_ink), t);
+        float4 grad = mix(in.fill, in.second_ink, t);
         float bw = float(q.border.x);
         float rim_a = float(q.shadow.y);
         float ra = 0.0f;
@@ -407,64 +425,84 @@ fragment QuadFOut quad_fs(
         return quad_over(out_col);
     }
 
-    // 1. Wallace analytical Gaussian box shadow (drawn outside/behind box).
-    float4 out_col = float4(0.0f);
-    float blur = float(q.shadow.x);
-    float sh_alpha = float(q.shadow.w);
-    bool has_shadow = blur > 0.01f && sh_alpha > 0.001f;
-    if (has_shadow) {
-        float2 sp = p - float2(0.0f, float(q.shadow.y));
-        float sh = shadow_rounded_box(sp, half_sz, shadow_corner_radius(sp, q.radii, blur), blur, max_rad <= 0.01f) * sh_alpha;
-        // Premultiplied black shadow.
-        out_col = float4(0.0f, 0.0f, 0.0f, sh);
+    // Termy: shadow, fill and border composite as in Rune. The blur is twice the Gaussian's sigma.
+    float under = 0.0f;
+    if (float(q.shadow.x) > 0.01f && float(q.shadow.w) > 0.001f) {
+        float2 sp = (p - float2(0.0f, float(q.shadow.y))) * u.scale;
+        float4 radii = clamp(float4(q.radii), float4(0.0f), float4(min(half_sz.x, half_sz.y))) * u.scale;
+        under = box_shadow(sp, half_sz * u.scale, max(float(q.shadow.x) * 0.5f * u.scale, 0.01f), radii) * float(q.shadow.w);
     }
-
-    // 2. Partition the shared outer SDF coverage between inner border ring and interior fill
-    //    so outer AA is never double-counted, then composite once over the shadow.
-    float4 bc = float4(0.0f);
     float bw = float(q.border.x);
-    if (bw > 0.01f && float(q.second_ink.w) > 0.001f) {
-        float inner_d = d + bw;
-        float inner_cov = clamp(0.5f - inner_d / (2.0f * aa), 0.0f, 1.0f);
-        float ring = clamp(fill_cov - inner_cov, 0.0f, 1.0f);
-        bc = ink(q.second_ink) * ring;
+    float4 edge = in.second_ink;
+    float4 over = in.fill * fill_cov;
+    if (bw > 0.01f && edge.a > 0.001f) {
+        // The fill runs under the border to the outer edge, but only halfway under an opaque one on
+        // a rounded box, so no fill fringes the soft outer edge.
+        float ring = max(fill_cov - clamp(0.5f - (d + bw) / (2.0f * aa), 0.0f, 1.0f), 0.0f);
+        bool shrink = max_rad > 0.01f && edge.a > 0.999f;
+        float fill_under = shrink ? clamp(0.5f - (d + bw * 0.5f) / (2.0f * aa), 0.0f, 1.0f) : fill_cov;
+        over = edge * ring + in.fill * (fill_under * (1.0f - edge.a * ring));
+    } else if (under == 0.0f && in.fill.a < 1.0f) {
+        over = to_bytes(over * clip_cov);
+        if (over.a <= 0.0f) discard_fragment();
+        return quad_over(over);
     }
-    float4 quad_col = bc + ink(q.fill) * max(fill_cov - bc.a, 0.0f);
-    out_col = quad_col + out_col * (1.0f - clamp(quad_col.a, 0.0f, 1.0f));
-
-    out_col *= clip_cov;
+    float4 out_col = (over + float4(0.0f, 0.0f, 0.0f, under * (1.0f - over.a))) * clip_cov;
     if (out_col.a <= 0.0005f) discard_fragment();
-    // A constant fill has no ramp to band; dither only where the shadow ramp is visible.
-    if (has_shadow && quad_col.a < 1.0f) {
-        out_col.rgb = ign_dither_srgb(in.pos.xy, out_col);
-    }
     return quad_over(out_col);
 }
 
 static inline float cross2(float2 a, float2 b) { return a.x * b.y - a.y * b.x; }
 
-static inline float tri_edge_cov(float d, float2 e, float sgn, float aa, bool sharp) {
-    if (!sharp) return clamp(0.5f + d / (2.0f * aa), 0.0f, 1.0f);
-    float2 dir = e * sgn;
-    bool tl = (dir.y < 0.0f) || (dir.y == 0.0f && dir.x > 0.0f);
-    return (d > 0.0f || (d == 0.0f && tl)) ? 1.0f : 0.0f;
+// Termy: Rune's triangle edges, in pixels. Signed distance from the line a-b, positive on c's side.
+static inline float tri_edge(float2 p, float2 a, float2 b, float2 c) {
+    float2 e = b - a;
+    float2 n = float2(-e.y, e.x) / max(length(e), 1e-6f);
+    return dot(p - a, n) * (dot(c - a, n) >= 0.0f ? 1.0f : -1.0f);
+}
+
+// Whether p is on c's side of a-b. The endpoints go in a fixed order, so both triangles on the
+// edge compute the same number with opposite signs.
+static inline bool tri_owns(float2 p, float2 a, float2 b, float2 c) {
+    bool swapped = a.x > b.x || (a.x == b.x && a.y > b.y);
+    float2 lo = swapped ? b : a;
+    float2 e = (swapped ? a : b) - lo;
+    float v = cross2(e, p - lo);
+    return cross2(e, c - lo) > 0.0f ? v >= 0.0f : v < 0.0f;
+}
+
+// Past its ends the edge cuts hard, so a neighbour's pixels are not shaded through.
+static inline float tri_edge_cov(float2 p, float2 a, float2 b, float2 c, bool sharp) {
+    if (sharp) return tri_owns(p, a, b, c) ? 1.0f : 0.0f;
+    float d = tri_edge(p, a, b, c);
+    float2 e = b - a;
+    float t = dot(p - a, e) / max(dot(e, e), 1e-6f);
+    if (t < 0.0f || t > 1.0f) return d >= 0.0f ? 1.0f : 0.0f;
+    return clamp(d + 0.5f, 0.0f, 1.0f);
 }
 
 // One 64-byte Gouraud-shaded triangle over its padded bounding quad for analytical edge AA.
-vertex QuadVOut tri_vs(
+vertex TriVOut tri_vs(
     uint vid [[vertex_id]], uint iid [[instance_id]],
     device const TriInst *tris [[buffer(0)]], constant FrameUniforms &u [[buffer(1)]]
 ) {
     device const TriInst &t = tris[iid];
     float2 lo = min(t.a, min(t.b, t.c)) - 1.5f, hi = max(t.a, max(t.b, t.c)) + 1.5f;
-    float2 c[6] = { { lo.x, lo.y }, { hi.x, lo.y }, { lo.x, hi.y }, { hi.x, lo.y }, { hi.x, hi.y }, { lo.x, hi.y } };
-    float2 pt = c[vid];
-    float2 ndc = to_ndc_pt(pt, u.viewport_pt);
-    return QuadVOut { float4(ndc, 0.0f, 1.0f), pt, iid };
+    float2 corners[6] = {
+        float2(lo.x, lo.y), float2(hi.x, lo.y), float2(lo.x, hi.y),
+        float2(hi.x, lo.y), float2(hi.x, hi.y), float2(lo.x, hi.y)
+    };
+    TriVOut out;
+    out.pos = float4(to_ndc_pt(corners[vid], u.viewport_pt), 0.0f, 1.0f);
+    out.iid = iid;
+    out.ink_a = ink(t.ink_a);
+    out.ink_b = ink(t.ink_b);
+    out.ink_c = ink(t.ink_c);
+    return out;
 }
 
 fragment float4 tri_fs(
-    QuadVOut in                  [[stage_in]],
+    TriVOut in                   [[stage_in]],
     device const TriInst *tris   [[buffer(0)]],
     constant FrameUniforms &u    [[buffer(1)]],
     device const ClipRect *clips [[buffer(2)]],
@@ -472,33 +510,25 @@ fragment float4 tri_fs(
 ) {
     device const TriInst &t = tris[in.iid];
     float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);
-    float aa = 0.5f / max(u.scale, 1.0f);
     float clip_cov = 1.0f;
     uint cix = t.meta.x;
     if (cix != 0xFFFFFFFFu && cix < 16384u) {
-        clip_cov = clip_coverage(clips[cix], pt, aa);
+        clip_cov = clip_coverage(clips[cix], pt, 0.5f / max(u.scale, 1.0f));
         if (clip_cov <= 0.0005f) discard_fragment();
     }
-    float2 e0 = t.b - t.a, e1 = t.c - t.b, e2 = t.a - t.c;
-    float area2 = cross2(e0, t.c - t.a);
-    if (abs(area2) < 1e-5f) discard_fragment();
-    float sgn = area2 >= 0.0f ? 1.0f : -1.0f;
+    float2 p = pt * u.scale, a = t.a * u.scale, b = t.b * u.scale, c = t.c * u.scale;
+    float area = cross2(b - a, c - a);
+    if (abs(area) < 1e-5f) discard_fragment();
     uint fl = t.meta.y;
-    float c0 = tri_edge_cov(sgn * cross2(e0, pt - t.a) / max(length(e0), 1e-5f), e0, sgn, aa, (fl & 8u) != 0u);
-    float c1 = tri_edge_cov(sgn * cross2(e1, pt - t.b) / max(length(e1), 1e-5f), e1, sgn, aa, (fl & 16u) != 0u);
-    float c2 = tri_edge_cov(sgn * cross2(e2, pt - t.c) / max(length(e2), 1e-5f), e2, sgn, aa, (fl & 32u) != 0u);
-    float cov = min(c0, min(c1, c2)) * clip_cov;
+    float cov = tri_edge_cov(p, a, b, c, (fl & 8u) != 0u) * tri_edge_cov(p, b, c, a, (fl & 16u) != 0u) *
+        tri_edge_cov(p, c, a, b, (fl & 32u) != 0u) * clip_cov;
     if (cov <= 0.0005f) discard_fragment();
-    float wa = cross2(e1, pt - t.b) / area2;
-    float wc = cross2(e0, pt - t.a) / area2;
+    // Barycentric weights, held inside the triangle for the soft pixels just outside it.
+    float wa = cross2(c - b, p - b) / area;
+    float wc = cross2(b - a, p - a) / area;
     float3 w = max(float3(wa, 1.0f - wa - wc, wc), float3(0.0f));
     w /= max(w.x + w.y + w.z, 1e-6f);
-    float4 col = (ink(t.ink_a) * w.x + ink(t.ink_b) * w.y + ink(t.ink_c) * w.z) * cov;
-    if (col.a <= 0.0005f) discard_fragment();
-    if (!(all(t.ink_a == t.ink_b) && all(t.ink_a == t.ink_c))) {
-        col.rgb = ign_dither_srgb(in.pos.xy, col);
-    }
-    return col;
+    return (in.ink_a * w.x + in.ink_b * w.y + in.ink_c * w.z) * cov;
 }
 
 vertex GlyphVOut glyph_vs(
@@ -532,6 +562,7 @@ vertex GlyphVOut glyph_vs(
     out.pt = pt;
     out.cell = o * sz + o * grow;
     out.color = g.color;
+    out.ink = ink(g.color);
     out.clip_ix = g.clip_ix;
     out.frac = frac;
     out.size = sz;
@@ -588,9 +619,7 @@ fragment float4 glyph_fs(
     if (cov <= 0.002f) discard_fragment();
     // Termy: CoreText's own coverage as it is. Its weight for the ink's lightness is in the mask
     // already (atlas_lookup_or_raster), and the target blends as CoreGraphics does.
-    float amount = cov * coverage_scale;
-    if (amount <= 0.002f) discard_fragment();
-    return ink(in.color) * amount;
+    return to_bytes(in.ink * (cov * coverage_scale));
 }
 
 // One icon instance from the BGRA8 icon atlas (sRGB-premultiplied, sampled unorm so bilinear
@@ -615,7 +644,7 @@ fragment float4 icon_fs(
     if (tex.a <= 0.002f) discard_fragment();
     float4 tint = float4(in.color);
     if (tint.a > 0.001f) {
-        return ink(tint) * (tex.a * clip_cov);
+        return in.ink * (tex.a * clip_cov);
     }
     float op = tint.a < -0.001f ? -tint.a : 1.0f;
     return tex * (op * clip_cov);
@@ -655,6 +684,7 @@ vertex StrokeVOut stroke_vs(
     out.pos = float4(ndc, 0.0f, 1.0f);
     out.pt = pt;
     out.iid = iid;
+    out.ink = ink(s.ink);
     return out;
 }
 
@@ -721,7 +751,9 @@ fragment float4 stroke_fs(
     constant float2 &target_px       [[buffer(4)]]
 ) {
     device const StrokeInst &s = strokes[in.iid];
-    float aa = 0.75f / max(u.scale, 1.0f);
+    // Termy: soft over one pixel, and a line thinner than a pixel is a fainter pixel, as in Rune.
+    float aa = 1.0f / max(u.scale, 1.0f);
+    float weight = min(2.0f * float(s.end_w.z) / aa, 1.0f);
     float clip_cov = 1.0f;
     uint cix = s.meta.x;
     float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);
@@ -729,7 +761,7 @@ fragment float4 stroke_fs(
         clip_cov = clip_coverage(clips[cix], pt, 0.5f / max(u.scale, 1.0f));
         if (clip_cov <= 0.0005f) discard_fragment();
     }
-    float hw = float(s.end_w.z);
+    float hw = max(float(s.end_w.z), 0.5f * aa);
     float len = float(s.end_w.w);
     float2 p = pt;
     float s0 = float(s.arc.x);
@@ -834,7 +866,7 @@ fragment float4 stroke_fs(
             }
         }
     }
-    float cov = clamp((hw + 0.5f * aa - d) / max(aa, 1e-4f), 0.0f, 1.0f) * clip_cov;
+    float cov = clamp((hw + 0.5f * aa - d) / aa, 0.0f, 1.0f) * weight * clip_cov;
     if (cov <= 0.002f) discard_fragment();
     float fade = 1.0f;
     if (feather > 0.01f) {
@@ -846,10 +878,9 @@ fragment float4 stroke_fs(
         float duty = float(s.meta.y) / 255.0f;
         if (fract(t * len / period) > duty) discard_fragment();
     }
-    float4 line = ink(s.ink);
-    float a = line.a * cov * fade;
+    float a = in.ink.a * cov * fade;
     if (a <= 0.0005f) discard_fragment();
-    float4 out_col = float4(line.rgb * cov * fade, a);
+    float4 out_col = float4(in.ink.rgb * cov * fade, a);
     if (feather > 0.01f) {
         out_col.rgb = ign_dither_srgb(in.pos.xy, out_col);
     }
@@ -876,12 +907,29 @@ vertex ImageVOut image_vs(
     out.pt = pt;
     out.uv = mix(m.uv.xy, m.uv.zw, o);
     out.iid = iid;
+    out.tint = ink(m.tint);
     return out;
 }
 
-// The texture holds sRGB texels the sampler reads back linear, straight alpha unless bit 0 of
-// `texels` says an external texture's are premultiplied already. Termy: filtered in linear light and
-// then encoded, as Rune does, before premultiplying and tinting.
+// The texture holds sRGB texels, which a read brings back linear, straight alpha unless `premul` (an
+// external texture's may be premultiplied already). Termy: each texel is encoded and premultiplied
+// before filtering, as Rune does, so scaled images match the shapes around them and a clear
+// neighbour does not darken an edge.
+static inline float4 image_texel(texture2d<float> tex, float2 at, bool premul) {
+    float2 hi = float2(tex.get_width(), tex.get_height()) - 1.0f;
+    float4 c = tex.read(uint2(clamp(at, float2(0.0f), hi)));
+    if (!(c.a > 0.0f)) return float4(0.0f);
+    return float4(srgb_encode(premul ? c.rgb / c.a : c.rgb) * c.a, c.a);
+}
+
+static inline float4 image_sample(texture2d<float> tex, float2 uv, bool premul) {
+    float2 p = uv * float2(tex.get_width(), tex.get_height()) - 0.5f;
+    float2 t = floor(p);
+    float2 f = p - t;
+    return mix(mix(image_texel(tex, t, premul), image_texel(tex, t + float2(1.0f, 0.0f), premul), f.x),
+               mix(image_texel(tex, t + float2(0.0f, 1.0f), premul), image_texel(tex, t + float2(1.0f, 1.0f), premul), f.x), f.y);
+}
+
 fragment float4 image_fs(
     ImageVOut in                   [[stage_in]],
     device const ImageInst *images [[buffer(0)]],
@@ -902,10 +950,7 @@ fragment float4 image_fs(
     } else if (clip_reject(m.clip, pt)) {
         discard_fragment();
     }
-    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-    float4 c = tex.sample(s, in.uv);
-    float4 pm = (texels & 1u) != 0u ? ink(c) : float4(srgb_encode(c.rgb) * c.a, c.a);
-    float4 out_col = pm * ink(m.tint) * clip_cov;
+    float4 out_col = image_sample(tex, in.uv, (texels & 1u) != 0u) * in.tint * clip_cov;
     if (out_col.a <= 0.0005f) discard_fragment();
     return out_col;
 }

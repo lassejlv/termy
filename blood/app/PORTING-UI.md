@@ -31,7 +31,7 @@ macOS: the Blood code lowers for `macos-arm64` from here. The Objective-C is ups
 
 - **Text.** `PaintText.cell_w` pins character *i* to cell *i* with no shaping, kerning or ligatures; it replaces Rune's grid element. A fallback face per character through Fontconfig, color glyphs. 40,960 fills and 65,536 glyphs a frame instead of 4,096 and 32,768.
 - **Input.** `InputEvent.code`, `base`, `caps_lock`, `num_lock`; all five mouse buttons, both wheel axes, modifiers on pointer events, key releases; Compose and dead keys; input methods over XIM and text-input-v3. Ctrl+Q and F11 reach the app.
-- **Colors on Linux.** Translucent colors, soft edges, borders, shadows and lines blend in encoded sRGB by Rune's formulas and come out within 1 of 255 of its bytes, so keep the Rust alphas. `ui.Color` stays linear.
+- **Colors.** Translucent colors, soft edges, borders, shadows and lines blend in encoded sRGB by Rune's formulas and come out within 1 of 255 of its bytes, so keep the Rust alphas. Linux is measured against Rune's window; the Metal shaders only against its formulas on a CPU, never on a Mac. `ui.Color` stays linear.
 - **Measuring.** `UI_FRAME_TRACE=1` prints each frame's shaping, driver and app CPU time.
 
 ## Frame time
