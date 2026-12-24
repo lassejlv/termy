@@ -518,6 +518,10 @@ test "platform" { provide { Sys } { assert probe()? >= 0 && Sys.getppid() > 0 &&
 - `@inline` is a hint that is often not taken, even for one line. A helper on a hot path needs `@inline(always)`: that alone took a fifth off the instructions for coloured output.
 - A loop over values that were just stored one by one becomes a wide load, which waits for all of those stores (`engine.parser.Params.packed`). Copying a struct of many fields does the same (`Grid.hot_cells`).
 - Seconds and cycles swing by 15% and more on the cloud machines; `perf stat -e instructions:u` does not.
+- A function that dispatches with one `match` pays at its top for the registers and the stack of its largest arm. Mark what the arms call `@inline(never)` (`Terminal.csi_short`): that took a quarter off an erase.
+- A derived `==` is a call, on a struct of one `u64` too. On a hot path compare the field in an `@inline(always)` helper (`Cell.is_default`).
+- `std.slice.copy_within` moves 16 bytes at a time and `Vec.copy_within` is a memmove: shift inside a slice through the `Vec` that owns it (`Grid.insert_blanks`).
+- Hand short input over in registers. Up to 8 bytes of digits read as one `u64` (`short_csi`), or a cache keyed by the raw bytes (`Terminal.sgr_raw`), cost less than parsing into an array and reading it back.
 - Pin a hot path: `let before = std.perf.heap_allocs()`, run it, assert the count did not move.
 
 ## Compiler traps met so far
