@@ -137,6 +137,7 @@ priv fn App.deliver(mut a: App, i: u64, move msg: Msg, now: u64) needs { app.tx.
 pub fn run(move config: engine.config.Config, move notice: Option<app.reload.Notice>, move launches: Vec<server.desktop.Launch>, move system: app.platform.System, claim: Option<app.platform.instance.Claim>, start: engine.time.Instant, scene: Option<str>) -> u8
     needs { app.tx.Sys }
 {
+    server.identity.Sys.give_memory_back()
     if config.font.builtin_symbols { let _ = app.fonts.register() }
     let r = ui.app.Runner.open<u32, Msg>()
     defer r.close()
