@@ -1,0 +1,207 @@
+/// Kitty graphics command parsing: `G<key>=<value>,...;<base64 payload>` as one APC string.
+namespace engine.image.command
+
+/// A parsed graphics command. Unset keys keep kitty's defaults (0, or `t`/`d` for the actions).
+@derive(Copy, Eq, Show, Default)
+pub struct Command {
+    action: u8 = 0,
+    delete: u8 = 0,
+    medium: u8 = 0,
+    compressed: bool = false,
+    format: u32 = 0,
+    more: bool = false,
+    id: u32 = 0,
+    number: u32 = 0,
+    placement: u32 = 0,
+    quiet: u32 = 0,
+    /// Source rectangle (`x`, `y`, `w`, `h`); `x`/`y` are also delete coordinates.
+    x: u32 = 0,
+    y: u32 = 0,
+    w: u32 = 0,
+    h: u32 = 0,
+    /// Pixel size of raw data (`s`, `v`), and the file size and offset to read (`S`, `O`).
+    width: u32 = 0,
+    height: u32 = 0,
+    size: u32 = 0,
+    offset: u32 = 0,
+    /// Cells to display over (`c`, `r`) and the offset into the first cell (`X`, `Y`).
+    cols: u32 = 0,
+    rows: u32 = 0,
+    cell_x: u32 = 0,
+    cell_y: u32 = 0,
+    z: i32 = 0,
+    /// `C`: cursor movement after a placement (1 keeps it), or the composition mode (nonzero
+    /// replaces instead of blending).
+    cursor: u32 = 0,
+    unicode: bool = false,
+    parent: u32 = 0,
+    parent_placement: u32 = 0,
+    parent_x: i32 = 0,
+    parent_y: i32 = 0,
+}
+
+impl engine.snapshot.Wire for Command {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.action, mut w)
+        engine.snapshot.Wire.write(x.delete, mut w)
+        engine.snapshot.Wire.write(x.medium, mut w)
+        engine.snapshot.Wire.write(x.compressed, mut w)
+        engine.snapshot.Wire.write(x.format, mut w)
+        engine.snapshot.Wire.write(x.more, mut w)
+        for v in [x.id, x.number, x.placement, x.quiet, x.x, x.y, x.w, x.h, x.width, x.height,
+            x.size, x.offset, x.cols, x.rows, x.cell_x, x.cell_y] { engine.snapshot.Wire.write(v, mut w) }
+        engine.snapshot.Wire.write(x.z, mut w)
+        engine.snapshot.Wire.write(x.cursor, mut w)
+        engine.snapshot.Wire.write(x.unicode, mut w)
+        engine.snapshot.Wire.write(x.parent, mut w)
+        engine.snapshot.Wire.write(x.parent_placement, mut w)
+        engine.snapshot.Wire.write(x.parent_x, mut w)
+        engine.snapshot.Wire.write(x.parent_y, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Command {
+            action: engine.snapshot.Wire.read(mut r)?,
+            delete: engine.snapshot.Wire.read(mut r)?,
+            medium: engine.snapshot.Wire.read(mut r)?,
+            compressed: engine.snapshot.Wire.read(mut r)?,
+            format: engine.snapshot.Wire.read(mut r)?,
+            more: engine.snapshot.Wire.read(mut r)?,
+            id: engine.snapshot.Wire.read(mut r)?,
+            number: engine.snapshot.Wire.read(mut r)?,
+            placement: engine.snapshot.Wire.read(mut r)?,
+            quiet: engine.snapshot.Wire.read(mut r)?,
+            x: engine.snapshot.Wire.read(mut r)?,
+            y: engine.snapshot.Wire.read(mut r)?,
+            w: engine.snapshot.Wire.read(mut r)?,
+            h: engine.snapshot.Wire.read(mut r)?,
+            width: engine.snapshot.Wire.read(mut r)?,
+            height: engine.snapshot.Wire.read(mut r)?,
+            size: engine.snapshot.Wire.read(mut r)?,
+            offset: engine.snapshot.Wire.read(mut r)?,
+            cols: engine.snapshot.Wire.read(mut r)?,
+            rows: engine.snapshot.Wire.read(mut r)?,
+            cell_x: engine.snapshot.Wire.read(mut r)?,
+            cell_y: engine.snapshot.Wire.read(mut r)?,
+            z: engine.snapshot.Wire.read(mut r)?,
+            cursor: engine.snapshot.Wire.read(mut r)?,
+            unicode: engine.snapshot.Wire.read(mut r)?,
+            parent: engine.snapshot.Wire.read(mut r)?,
+            parent_placement: engine.snapshot.Wire.read(mut r)?,
+            parent_x: engine.snapshot.Wire.read(mut r)?,
+            parent_y: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+/// Parses an APC body that starts with `G`; `.None` when it is malformed (kitty drops those
+/// silently). `pending` is the action of the transfer in progress. Returns the command and its
+/// decoded payload.
+pub fn parse(apc: [u8], pending: Option<u8>) -> Option<(Command, Vec<u8>)> {
+    if apc.is_empty() || apc[0] != 'G' { return .None }
+    let body: [u8] = apc[1..]
+    let end = find(body, 0, ';')
+    let c = Command {
+        action: if pending == .Some('f') { 'f' } else { 't' },
+        delete: 'a',
+        medium: 'd',
+        format: 32,
+    }
+    if end > 0 {
+        let at: u64 = 0
+        loop {
+            let to = std.num.min(find(body, at, ','), end)
+            if to - at < 2 || body[at + 1] != '=' || !apply(mut c, body[at], body[at + 2..to]) { return .None }
+            if to == end { break }
+            at = to + 1
+        }
+    }
+    let from = std.num.min(end + 1, body.len())
+    let .Some(payload) = engine.base64.decode(body[from..]) else { return .None }
+    .Some((c, payload))
+}
+
+/// Index of the first `b` from `at` on, or the length.
+priv fn find(bytes: [u8], at: u64, b: u8) -> u64 {
+    let i = at
+    while i < bytes.len() && bytes[i] != b { i += 1 }
+    i
+}
+
+/// Sets one key; false when the key or its value is malformed.
+priv fn apply(mut c: Command, key: u8, value: [u8]) -> bool {
+    match key {
+        'a' => return flag(mut c.action, value, b"tTqpdfac"),
+        'd' => return flag(mut c.delete, value, b"aAiInNcCfFpPqQrRxXyYzZ"),
+        't' => return flag(mut c.medium, value, b"dfts"),
+        'o' => { c.compressed = value.len() == 1 && value[0] == 'z'; return true }
+        'z' => return set_signed(mut c.z, value),
+        'H' => return set_signed(mut c.parent_x, value),
+        'V' => return set_signed(mut c.parent_y, value),
+        _ => {}
+    }
+    let .Some(v) = unsigned(value) else { return false }
+    match key {
+        'f' => c.format = v,
+        'm' => c.more = v != 0,
+        'i' => c.id = v,
+        'I' => c.number = v,
+        'p' => c.placement = v,
+        'q' => c.quiet = v,
+        'x' => c.x = v,
+        'y' => c.y = v,
+        'w' => c.w = v,
+        'h' => c.h = v,
+        's' => c.width = v,
+        'v' => c.height = v,
+        'S' => c.size = v,
+        'O' => c.offset = v,
+        'c' => c.cols = v,
+        'r' => c.rows = v,
+        'X' => c.cell_x = v,
+        'Y' => c.cell_y = v,
+        'C' => c.cursor = v,
+        'U' => c.unicode = v == 1,
+        'P' => c.parent = v,
+        'Q' => c.parent_placement = v,
+        _ => return false,
+    }
+    true
+}
+
+priv fn flag(mut out: u8, value: [u8], allowed: [u8]) -> bool {
+    if value.len() != 1 { return false }
+    for a in allowed { if a == value[0] { out = a; return true } }
+    false
+}
+
+priv fn unsigned(value: [u8]) -> Option<u32> {
+    if value.is_empty() || value.len() > 10 { return .None }
+    let v: u64 = 0
+    for d in value {
+        if d < '0' || d > '9' { return .None }
+        v = v * 10 + (d - '0').to_u64()
+    }
+    if v > std.u32.MAX.to_u64() { .None } else { .Some(v.to_u32()) }
+}
+
+priv fn set_signed(mut out: i32, value: [u8]) -> bool {
+    let negative = !value.is_empty() && value[0] == '-'
+    let digits: [u8] = if negative { value[1..] } else { value }
+    let .Some(n) = unsigned(digits) else { return false }
+    let v = if negative { -n.to_i64() } else { n.to_i64() }
+    if v < std.i32.MIN.to_i64() || v > std.i32.MAX.to_i64() { return false }
+    out = v.to_i32()
+    true
+}
+
+test "commands parse like kitty's" {
+    let .Some((c, data)) = parse(b"Ga=T,f=24,z=-5,o=z,U=1;YWJj", .None) else { assert false; return }
+    assert c.action == 'T' && c.format == 24 && c.z == -5 && c.compressed && c.unicode
+    assert data == b"abc" && c.medium == 'd' && c.delete == 'a'
+    assert parse(b"G", .Some('f')) is .Some(p) && p.0.action == 'f' && p.1.is_empty()
+    assert parse(b"Gm=1;", .None) is .Some(p) && p.0.more
+    assert parse(b"Gi=4294967295,z=-2147483648", .None) is .Some(p) && p.0.id == std.u32.MAX && p.0.z == std.i32.MIN
+    for bad in ["", "a=t", "Ga=t,", "G,a=t", "Ga=x", "Ga=tt", "Gi=", "Gi=-1", "Gi=4294967296", "Gz=2147483648", "Gk=1", "Gi", "Gi=1;!"] {
+        assert parse(bad, .None) is .None
+    }
+}

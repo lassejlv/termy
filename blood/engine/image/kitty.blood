@@ -1,0 +1,409 @@
+/// Kitty graphics commands: transmission (chunked, or from files and shared memory), queries,
+/// placements, deletion, and the replies kitty sends for them.
+namespace engine.image
+
+/// Deepest chain of relative placements.
+const PARENT_DEPTH: u64 = 8
+
+/// Kitty's reply: `ESC _ G i=..[,I=..][,p=..][,r=..] ; OK|CODE:message ESC \`, or nothing when
+/// the command named no image, or `q` silences it. `.Ok(false)` is a success without one.
+priv fn reply(cmd: engine.image.command.Command, id: u32, frame: u32, result: Result<bool, engine.image.load.Failure>) -> Option<Vec<u8>> {
+    let message: str = match result {
+        .Ok(answer) => { if !answer || cmd.quiet >= 1 { return .None }; "OK" }
+        .Err(f) => { if cmd.quiet >= 2 { return .None }; "${f.code}:${f.msg}" }
+    }
+    if id == 0 && cmd.number == 0 { return .None }
+    let out: Vec<u8> = b"\x1b_G"
+    if id != 0 { out.push_str("i=$id") }
+    if cmd.number != 0 { out.push_str(",I=${cmd.number}") }
+    if cmd.placement != 0 { out.push_str(",p=${cmd.placement}") }
+    if frame != 0 && (cmd.action == 'f' || cmd.action == 'a') { out.push_str(",r=$frame") }
+    out.push(';')
+    for i in 0..message.len() {
+        let b = message.byte(i)
+        if b >= ' ' && b <= '~' { out.push(b) }
+    }
+    out.push_bytes(b"\x1b\\")
+    .Some(out)
+}
+
+/// An effect that only answers `cmd` under its own id.
+priv fn answer(cmd: engine.image.command.Command, frame: u32, result: Result<bool, engine.image.load.Failure>) -> Effect {
+    Effect { reply: reply(cmd, cmd.id, frame, result) }
+}
+
+priv fn failed(cmd: engine.image.command.Command, frame: u32, code: str, msg: str) -> Effect {
+    answer(cmd, frame, .Err(engine.image.load.Failure { code: code.clone(), msg: msg.clone() }))
+}
+
+/// Runs the kitty graphics command in an APC string (`G...`).
+pub fn Graphics.kitty(mut g: Graphics, apc: [u8], s: ScreenInfo) -> Effect {
+    let pending: Option<u8> = if g.upload is .Some(u) { .Some(u.cmd.action) } else { .None }
+    let .Some((cmd, payload)) = engine.image.command.parse(apc, pending) else { return Effect {} }
+    if cmd.id != 0 && cmd.number != 0 {
+        return failed(cmd, 0, "EINVAL", "Must not specify both image id and image number")
+    }
+    let before = g.generation
+    let effect: Effect = match cmd.action {
+        't' | 'T' | 'q' => g.transmit(cmd, move payload, s),
+        'p' => if cmd.id == 0 && cmd.number == 0 { Effect {} } else { g.put_command(cmd, s) },
+        'd' => { g.delete(cmd, s); Effect {} }
+        _ => g.animation(cmd, move payload, s),
+    }
+    effect.changed = g.generation != before
+    effect
+}
+
+priv fn Graphics.put_command(mut g: Graphics, cmd: engine.image.command.Command, s: ScreenInfo) -> Effect {
+    match (try g.put(cmd, .None, s)) {
+        .Ok(put) => Effect { reply: reply(cmd, put.0, 0, .Ok(true)), cursor_move: put.1 },
+        .Err(e) => {
+            let id = g.unloaded_id(cmd, s.index) ?? cmd.id
+            Effect { reply: reply(cmd, id, 0, .Err(e)) }
+        }
+    }
+}
+
+priv fn Graphics.transmit(mut g: Graphics, cmd: engine.image.command.Command, move payload: Vec<u8>, s: ScreenInfo) -> Effect {
+    let query = cmd.action == 'q'
+    if query && cmd.id == 0 { return Effect {} }
+    if cmd.medium == 'd' && g.upload is .Some(u) && u.frame == 0 { return g.continue_image(cmd, payload, s) }
+    // A query answers under its own id and quiet level only, and never stores the image.
+    let own = engine.image.command.Command { action: 'q', id: cmd.id, quiet: cmd.quiet }
+    g.upload = .None
+    let start = cmd
+    if (try engine.image.load.check_size(start)) is .Err(e) { return answer(if query { own } else { start }, 0, .Err(e)) }
+    g.unloaded[s.index] = .None
+    // What the image this transmission replaces keeps in kitty: its draw order and number.
+    let order: (u64, u32) = (0, 0)
+    if !query {
+        if start.id == 0 && start.number != 0 { start.id = g.store.free_client_id(s.index) }
+        if start.id != 0 { order = g.replace_client(start, s.index) }
+    }
+    let who = if query { own } else { start }
+    if (try engine.image.load.check_start(start)) is .Err(e) { return answer(who, 0, .Err(e)) }
+    if start.medium != 'd' {
+        return g.read_kitty(start, move payload, .Image { order, answer: own, query })
+    }
+    if payload.len() > engine.image.load.direct_limit(start, g.store.limit) {
+        return failed(start, 0, "EFBIG", "Too much data")
+    }
+    if start.more {
+        g.upload = .Some(Upload { cmd: start, screen: s.index, data: payload, order })
+        return Effect {}
+    }
+    g.decode_kitty(start, move payload, .Image { order, answer: own, query }, s)
+}
+
+/// Kitty drops the image an id names (and its placements) as soon as a new
+/// transmission under that id starts, whether or not the new data loads. Returns its draw order
+/// and number.
+priv fn Graphics.replace_client(mut g: Graphics, start: engine.image.command.Command, screen: u64) -> (u64, u32) {
+    let order: (u64, u32) = (0, 0)
+    if g.store.by_client(screen, start.id) is .Some(old) {
+        if g.store.get(old) is .Some(i) { order = (i.order, i.client_number) }
+        g.retain_placements(screen, { p => p.image == old }, true)
+        g.store.remove(old)
+        g.changed()
+    }
+    // A retransmission keeps the image's place in kitty's order; a new one is newest.
+    g.unloaded[screen] = if order.0 != 0 { .Some((start.id, order.1, order.0)) }
+        else { .Some((start.id, start.number, std.u64.MAX)) }
+    order
+}
+
+/// Another chunk of the image in `upload`.
+priv fn Graphics.continue_image(mut g: Graphics, cmd: engine.image.command.Command, payload: [u8], s: ScreenInfo) -> Effect {
+    let .Some(up) = std.mem.take(mut g.upload) else { return Effect {} }
+    if cmd.quiet != 0 { up.cmd.quiet = cmd.quiet }
+    if up.data.len() + payload.len() > engine.image.load.direct_limit(up.cmd, g.store.limit) {
+        return failed(up.cmd, 0, "EFBIG", "Too much data")
+    }
+    up.data.push_bytes(payload)
+    if cmd.more {
+        g.upload = .Some(up)
+        return Effect {}
+    }
+    let Upload { cmd: start, data, order, .. } = move up
+    let own = engine.image.command.Command { action: 'q', id: cmd.id, quiet: cmd.quiet }
+    g.decode_kitty(start, move data, .Image { order, answer: own, query: cmd.action == 'q' }, s)
+}
+
+pub fn Graphics.finish_image(
+    mut g: Graphics, start: engine.image.command.Command, order: (u64, u32), own: engine.image.command.Command,
+    query: bool, move pixels: Result<engine.image.load.Pixels, engine.image.load.Failure>, s: ScreenInfo,
+) -> Effect {
+    let px = match move pixels {
+        .Ok(px) => move px,
+        .Err(e) => return answer(if start.action == 'q' { own } else { start }, 0, .Err(e)),
+    }
+    if start.action == 'q' { return answer(own, 0, .Ok(query)) }
+    let image = g.store_image(start, s.index, move px, order)
+    let effect = answer(start, 0, .Ok(true))
+    // Kitty answers OK for the transmission even when the placement then fails.
+    if start.action == 'T' {
+        if (try g.put(start, .Some(image), s)) is .Ok(put) { effect.cursor_move = put.1 }
+    }
+    g.trim(.Some(image), 0)
+    effect
+}
+
+/// Stores transmitted pixels as a new image, replacing (with its placements) one under the
+/// same client id.
+priv fn Graphics.store_image(mut g: Graphics, cmd: engine.image.command.Command, screen: u64, move pixels: engine.image.load.Pixels, order: (u64, u32)) -> ImageId {
+    if cmd.id != 0 {
+        if g.store.by_client(screen, cmd.id) is .Some(old) {
+            g.retain_placements(screen, { p => p.image == old }, true)
+            g.store.remove(old)
+        }
+    }
+    g.drop_unreachable(screen)
+    g.unloaded[screen] = .None
+    let image = engine.image.store.Image.new(screen, cmd.id, if order.0 != 0 { order.1 } else { cmd.number }, move pixels)
+    image.order = order.0
+    let id = g.store.insert(move image)
+    g.changed()
+    id
+}
+
+/// Kitty drops anonymous images nothing shows whenever another is added.
+pub fn Graphics.drop_unreachable(mut g: Graphics, screen: u64) {
+    if g.store.anonymous[screen].is_empty() { return }
+    let placed: std.BTreeSet<u64> = std.BTreeSet.new()
+    for p in g.placements[screen] { let _ = placed.insert(p.image.id) }
+    for id in g.store.anonymous[screen].to_vec_cloned() {
+        if !placed.contains(id) { g.store.remove(ImageId { id }) }
+    }
+}
+
+/// Evicts images until `room` more bytes fit the budget, then their placements.
+pub fn Graphics.trim(mut g: Graphics, keep: Option<ImageId>, room: u64) {
+    if g.store.used.saturating_add(room) <= g.store.limit { return }
+    let placed: std.BTreeSet<u64> = std.BTreeSet.new()
+    for screen in 0..2u64 {
+        for p in g.placements[screen] { let _ = placed.insert(p.image.id) }
+    }
+    let evicted = g.store.trim(placed, keep, room)
+    if evicted.is_empty() { return }
+    for screen in 0..2u64 { g.retain_placements(screen, { p => evicted.contains(p.image.id) }, false) }
+    g.changed()
+}
+
+/// The client id of the unloaded image a command names by id or number on `screen`.
+pub fn Graphics.unloaded_id(g: Graphics, cmd: engine.image.command.Command, screen: u64) -> Option<u32> {
+    let .Some((id, number, rank)) = g.unloaded[screen] else { return .None }
+    if cmd.id != 0 { return if cmd.id == id { .Some(id) } else { .None } }
+    if cmd.number == 0 || cmd.number != number { return .None }
+    let .Some(other) = g.store.by_number(screen, number) else { return .Some(id) }
+    if g.rank(other) > rank { .None } else { .Some(id) }
+}
+
+/// The image a command names by id or number on `screen`.
+pub fn Graphics.find(g: Graphics, cmd: engine.image.command.Command, screen: u64) -> Option<ImageId> {
+    if g.unloaded_id(cmd, screen) is .Some(_) { return .None }
+    if cmd.id != 0 { return g.store.by_client(screen, cmd.id) }
+    if cmd.number != 0 { return g.store.by_number(screen, cmd.number) }
+    .None
+}
+
+/// Kitty's put: places `image` (or the one the command names) at the cursor. Returns the
+/// image's client id for the reply and the cursor movement.
+priv fn Graphics.put(mut g: Graphics, cmd: engine.image.command.Command, image: Option<ImageId>, s: ScreenInfo) -> (u32, Option<(u32, u32)>)
+    fails { engine.image.load.Failure }
+{
+    let screen = s.index
+    if cmd.unicode && cmd.parent != 0 {
+        fail engine.image.load.Failure { code: "EINVAL", msg: "Put command creating a virtual placement cannot refer to a parent" }
+    }
+    if image is .None && g.unloaded_id(cmd, screen) is .Some(_) {
+        fail engine.image.load.Failure {
+            code: "ENOENT", msg: "Put command refers to image with id: ${cmd.id} that could not load its data",
+        }
+    }
+    let .Some(id) = (if image is .Some(_) { image } else { g.find(cmd, screen) }) else {
+        fail engine.image.load.Failure {
+            code: "ENOENT",
+            msg: "Put command refers to non-existent image with id: ${cmd.id} and number: ${cmd.number}",
+        }
+    }
+    let (client_id, width, height) = g.identity(id)
+    let parent = g.parent_of(cmd, screen)?
+    let existing: Option<u64> = .None
+    if cmd.placement != 0 && client_id != 0 {
+        existing = g.placements[screen].find_index { p => p.image == id && p.client_id == cmd.placement }
+    }
+    let serial = if existing is .Some(i) { g.placements[screen][i].serial } else { g.next_serial() }
+    if parent is .Some(up) {
+        if up.0 == id && up.1 == serial {
+            fail engine.image.load.Failure { code: "EINVAL", msg: "Put command refers to itself as its own parent" }
+        }
+        g.check_ancestry(screen, id, serial, up)?
+    }
+    let p = engine.image.placement.Placement {
+        image: id,
+        client_id: if client_id != 0 { cmd.placement } else { 0 },
+        serial,
+        line: if cmd.unicode { 0 } else { s.cursor_line },
+        col: if cmd.unicode { 0 } else { s.cursor_x.to_i32() },
+        req_cols: cmd.cols,
+        req_rows: cmd.rows,
+        cell_x: cmd.cell_x,
+        cell_y: cmd.cell_y,
+        // Like kitty, an origin past the image stays as given; the size is then 0.
+        src: engine.image.placement.Rect {
+            x: cmd.x,
+            y: cmd.y.to_f32(),
+            w: std.num.min(if cmd.w != 0 { cmd.w } else { width }, width.saturating_sub(cmd.x)),
+            h: std.num.min(if cmd.h != 0 { cmd.h } else { height }, height.saturating_sub(cmd.y)).to_f32(),
+        },
+        z: cmd.z,
+        is_virtual: cmd.unicode,
+        parent,
+        parent_offset: (cmd.parent_x, cmd.parent_y),
+    }
+    p.fit(s.cell)
+    if p.cols > MAX_SIDE || p.rows > MAX_SIDE {
+        fail engine.image.load.Failure { code: "EINVAL", msg: "Image placement too large" }
+    }
+    if existing is .Some(i) {
+        g.placements[screen][i] = p
+        g.recount(screen)
+        g.changed()
+    } else {
+        g.add_placement(screen, p)
+    }
+    g.store.touch(id)
+    let moves = parent is .None && cmd.cursor != 1 && !cmd.unicode
+    (client_id, if moves { .Some((p.cols, p.rows)) } else { .None })
+}
+
+/// Client id, width and height of a stored image.
+pub fn Graphics.identity(g: Graphics, id: ImageId) -> (u32, u32, u32) {
+    if g.store.get(id) is .Some(i) { (i.client_id, i.width, i.height) } else { (0, 0, 0) }
+}
+
+/// The placement `P` and `Q` name: without `Q`, the oldest of the parent image.
+priv fn Graphics.parent_of(g: Graphics, cmd: engine.image.command.Command, screen: u64) -> Option<(ImageId, u64)>
+    fails { engine.image.load.Failure }
+{
+    if cmd.parent == 0 { return .None }
+    let .Some(image) = g.store.by_client(screen, cmd.parent) else {
+        fail engine.image.load.Failure {
+            code: "ENOPARENT", msg: "Put command refers to a parent image with id: ${cmd.parent} that does not exist",
+        }
+    }
+    // The list is in serial order, so the first match is the oldest.
+    for p in g.placements[screen] {
+        if p.image == image && (cmd.parent_placement == 0 || p.client_id == cmd.parent_placement) {
+            return .Some((image, p.serial))
+        }
+    }
+    if cmd.parent_placement != 0 {
+        fail engine.image.load.Failure {
+            code: "ENOPARENT",
+            msg: "Put command refers to a parent image placement with id: ${cmd.parent} and placement id: ${cmd.parent_placement} that does not exist",
+        }
+    }
+    fail engine.image.load.Failure {
+        code: "ENOPARENT", msg: "Put command refers to a parent image with id: ${cmd.parent} that has no placements",
+    }
+}
+
+/// Rejects a parent that would make a cycle or a chain deeper than kitty allows.
+priv fn Graphics.check_ancestry(g: Graphics, screen: u64, image: ImageId, serial: u64, parent: (ImageId, u64))
+    fails { engine.image.load.Failure }
+{
+    let current: Option<(ImageId, u64)> = .Some(parent)
+    let depth: u64 = 0
+    while current is .Some(up) {
+        if up.0 == image && up.1 == serial {
+            fail engine.image.load.Failure { code: "ECYCLE", msg: "This parent reference creates a cycle" }
+        }
+        depth += 1
+        if depth > PARENT_DEPTH {
+            fail engine.image.load.Failure { code: "ETOODEEP", msg: "Too many levels of parent references" }
+        }
+        let .Some(i) = g.placements[screen].find_index({ p => p.image == up.0 && p.serial == up.1 }) else {
+            fail engine.image.load.Failure { code: "ENOENT", msg: "One of the ancestors of this ref was not found" }
+        }
+        current = g.placements[screen][i].parent
+    }
+}
+
+/// Removes `image` when `screen` shows it nowhere; false when it does.
+priv fn Graphics.free_unplaced(mut g: Graphics, screen: u64, image: ImageId) -> bool {
+    if g.is_placed(screen, image) { return false }
+    g.store.remove(image)
+    g.changed()
+    true
+}
+
+/// Kitty's delete (`a=d`): which placements go depends on `d`; the uppercase forms also free
+/// images left without placements.
+priv fn Graphics.delete(mut g: Graphics, cmd: engine.image.command.Command, s: ScreenInfo) {
+    g.upload = .None
+    let screen = s.index
+    let d = cmd.delete
+    let upper = d >= 'A' && d <= 'Z'
+    // An unloaded image has no placements; the uppercase forms free it, and either way the
+    // older images it shadows stay.
+    if (d == 'i' || d == 'I' || d == 'n' || d == 'N') && g.unloaded_id(cmd, screen) is .Some(_) {
+        if upper { g.unloaded[screen] = .None }
+        return
+    }
+    if cmd.placement == 0 {
+        let lone: Option<ImageId> = .None
+        if d == 'I' { lone = g.store.by_client(screen, cmd.id) }
+        else if d == 'N' { lone = g.store.by_number(screen, cmd.number) }
+        else if d == 'R' {
+            for image in g.store.on_screen(screen) {
+                let id = g.identity(image).0
+                if id != 0 && cmd.x <= id && id <= cmd.y { let _ = g.free_unplaced(screen, image) }
+            }
+        }
+        if lone is .Some(image) && g.free_unplaced(screen, image) { return }
+    }
+    if d == 'f' || d == 'F' {
+        g.delete_frames(cmd, screen)
+        return
+    }
+    let named: Option<ImageId> = if d == 'n' || d == 'N' { g.store.by_number(screen, cmd.number) } else { .None }
+    let matches: Vec<bool> = Vec.with_capacity(g.placements[screen].len())
+    for p in g.placements[screen] { matches.push(g.deletes(cmd, p, named, s)) }
+    let i: u64 = 0
+    g.retain_placements(screen, { _ => i += 1; matches[i - 1] }, upper)
+}
+
+/// Whether a delete command takes placement `p`; `named` is the image its number names.
+priv fn Graphics.deletes(g: Graphics, cmd: engine.image.command.Command, p: engine.image.placement.Placement, named: Option<ImageId>, s: ScreenInfo) -> bool {
+    let same = cmd.placement == 0 || p.client_id == cmd.placement
+    let line = s.top + cmd.y.to_i64() - 1
+    let col = cmd.x.wrapping_sub(1).to_i32()
+    match std.text.ascii_lower(cmd.delete) {
+        'i' => return cmd.id != 0 && g.identity(p.image).0 == cmd.id && same,
+        'r' => {
+            let id = g.identity(p.image).0
+            return id != 0 && cmd.x <= id && id <= cmd.y
+        }
+        'n' => return named == .Some(p.image) && same,
+        _ => {}
+    }
+    if p.is_virtual { return false }
+    match std.text.ascii_lower(cmd.delete) {
+        'a' => p.end_line() > s.top,
+        'p' => p.covers(col, line),
+        'q' => p.covers(col, line) && p.z == cmd.z,
+        'x' => p.covers_col(col),
+        'y' => p.covers_line(line),
+        'z' => p.z == cmd.z,
+        'c' => p.covers(s.cursor_x.to_i32(), s.cursor_line),
+        _ => false,
+    }
+}
+
+namespace engine.image.store
+
+pub fn Image.new(screen: u64, client_id: u32, client_number: u32, move pixels: engine.image.load.Pixels) -> Image {
+    let engine.image.load.Pixels { width, height, rgba, .. } = move pixels
+    Image.from_frame(screen, client_id, client_number, width, height, move rgba)
+}

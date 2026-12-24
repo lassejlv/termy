@@ -1,0 +1,91 @@
+/// Turning transmitted bytes into RGBA: zlib inflation, PNG decoding and raw RGB/RGBA checks,
+/// with kitty's error codes.
+namespace engine.image.load
+
+/// A failed command: kitty's error code and message, sent as `CODE:message`.
+@derive(Eq, Show)
+pub struct Failure { code: str, msg: str }
+
+/// Decoded pixels.
+pub struct Pixels {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    /// Sent as 24-bit RGB: frames copy it instead of blending.
+    opaque: bool,
+}
+
+/// Bytes a direct transmission may hold before kitty answers EFBIG: the raw size (plus room for
+/// a zlib header) for RGB/RGBA, the budget for PNG.
+pub fn direct_limit(cmd: engine.image.command.Command, budget: u64) -> u64 {
+    if cmd.format != 24 && cmd.format != 32 { return budget }
+    let raw = cmd.width.to_u64() * cmd.height.to_u64() * (cmd.format.to_u64() / 8)
+    std.num.min(raw, budget) + (if cmd.compressed { 1024 } else { 10 })
+}
+
+/// Checks the keys that must hold before any data is read.
+/// The one check kitty makes before a transmission replaces anything.
+pub fn check_size(cmd: engine.image.command.Command) fails { Failure } {
+    if cmd.width > engine.image.MAX_SIDE || cmd.height > engine.image.MAX_SIDE {
+        fail Failure { code: "EINVAL", msg: "Image too large" }
+    }
+}
+
+pub fn check_start(cmd: engine.image.command.Command) fails { Failure } {
+    check_size(cmd)?
+    let raw = cmd.format == 24 || cmd.format == 32
+    if raw && (cmd.width == 0 || cmd.height == 0) {
+        fail Failure { code: "EINVAL", msg: "Zero width/height not allowed" }
+    }
+    if !raw && cmd.format != 100 { fail Failure { code: "EINVAL", msg: "Unknown image format: ${cmd.format}" } }
+}
+
+/// Decodes `data` as the command's format describes it, within `budget` bytes of RGBA.
+pub fn decode(cmd: engine.image.command.Command, move data: Vec<u8>, budget: u64) -> Pixels fails { Failure } {
+    let bytes = if cmd.compressed { inflated(cmd, data, budget)? } else { move data }
+    if cmd.format == 100 { return png(bytes, budget)? }
+    let bpp = cmd.format.to_u64() / 8
+    let count = cmd.width.to_u64() * cmd.height.to_u64()
+    let needed = count * bpp
+    if bytes.len() < needed {
+        fail Failure { code: "ENODATA", msg: "Insufficient image data: ${bytes.len()} < $needed" }
+    }
+    if count * 4 > budget { fail Failure { code: "ENOSPC", msg: "Image larger than the image memory limit" } }
+    let opaque = bpp == 3
+    let rgba = if opaque { opaque_rgba(bytes, count) } else { bytes.truncate(needed); move bytes }
+    Pixels { width: cmd.width, height: cmd.height, rgba, opaque }
+}
+
+/// `count` RGB pixels as RGBA.
+priv fn opaque_rgba(rgb: [u8], count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(count * 4, 255)
+    let from: [u8] = rgb[..count * 3]
+    for i in 0..count {
+        out[i * 4] = from[i * 3]
+        out[i * 4 + 1] = from[i * 3 + 1]
+        out[i * 4 + 2] = from[i * 3 + 2]
+    }
+    out
+}
+
+priv fn inflated(cmd: engine.image.command.Command, data: [u8], budget: u64) -> Vec<u8> fails { Failure } {
+    let expected = if cmd.format != 100 {
+        cmd.width.to_u64() * cmd.height.to_u64() * (cmd.format.to_u64() / 8)
+    } else if cmd.size != 0 { cmd.size.to_u64() } else { budget }
+    let out = engine.image.inflate.zlib(data, std.num.min(expected, budget)) catch {
+        e => fail Failure { code: "EINVAL", msg: "Failed to inflate image data with error: ${std.text.show(e)}" }
+    }
+    if cmd.format != 100 && out.len() != expected {
+        fail Failure { code: "EINVAL", msg: "Image data size post inflation does not match expected size" }
+    }
+    out
+}
+
+priv fn png(data: [u8], budget: u64) -> Pixels fails { Failure } {
+    let img = engine.image.png.decode(data, engine.image.MAX_SIDE, budget) catch {
+        engine.image.png.PngError.TooLarge => fail Failure { code: "EINVAL", msg: "Image too large" },
+        e => fail Failure { code: "EBADPNG", msg: std.text.show(e) },
+    }
+    let engine.image.png.Png { width, height, rgba } = move img
+    Pixels { width, height, rgba, opaque: false }
+}

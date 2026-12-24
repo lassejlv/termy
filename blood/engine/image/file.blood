@@ -1,0 +1,187 @@
+/// Reading image data from a file, a temporary file or a POSIX shared memory object (`t=f`,
+/// `t=t`, `t=s`) with kitty's safety rules: only regular files, nothing under /proc, /sys or /dev
+/// (shared memory excepted), opened without blocking so a FIFO can't stall the terminal, a
+/// temporary file deleted only when its name says it is one and it lives in a temp directory,
+/// and sizes checked against the file before reading.
+namespace engine.image.file
+
+/// Longest file or shared memory name kitty accepts.
+const MAX_NAME: u64 = 2048
+/// Room for a resolved path.
+const MAX_PATH: u64 = 4096
+
+/// The C library calls of `file.c`. Paths and names end in a NUL.
+pub shareable extern service Sys {
+    fn realpath(@ptr path: [u8], mut out: [u8]) -> i64 fails { std.os.Errno } = "termy_engine_image_realpath"
+    fn open(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "termy_engine_image_open"
+    fn close(fd: i32) -> i32 = "termy_engine_image_close"
+    fn unlink(@ptr path: [u8]) -> i32 = "termy_engine_image_unlink"
+    fn shm_open(@ptr name: [u8]) -> i32 fails { std.os.Errno } = "termy_engine_image_shm_open"
+    fn shm_unlink(@ptr name: [u8]) -> i32 = "termy_engine_image_shm_unlink"
+    fn stat(fd: i32, mut regular: i32) -> i64 fails { std.os.Errno } = "termy_engine_image_stat"
+    fn read(fd: i32, mut out: [u8], offset: u64) -> i64 fails { std.os.Errno } = "termy_engine_image_read"
+    fn map(fd: i32, mut out: [u8], start: u64) -> i32 fails { std.os.Errno } = "termy_engine_image_map"
+    fn temp_dir(mut out: [u8]) -> i64 fails { std.os.Errno } = "termy_engine_image_temp_dir"
+    fn strerror(code: i32, mut out: [u8]) -> i64 fails { std.os.Errno } = "termy_engine_image_strerror"
+}
+
+/// The object a command names, and the `size` bytes (0: to the end) from `offset` it wants.
+pub struct Request { medium: u8, name: Vec<u8>, size: u32, offset: u32 }
+
+priv fn c_string(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len() + 1)
+    out.push_bytes(bytes)
+    out.push(0)
+    out
+}
+
+priv fn has_nul(bytes: [u8]) -> bool {
+    for b in bytes { if b == 0 { return true } }
+    false
+}
+
+/// How Rust prints an `io::Error` of the system.
+priv fn describe(e: std.os.Errno) -> str needs { Sys } {
+    let text: [u8; 256] = [0; 256]
+    let n = Sys.strerror(e.code, mut text) ?? 0
+    "${std.text.from_utf8_lossy(text[..n.to_u64()])} (os error ${e.code})"
+}
+
+/// Reads the bytes, at most `limit`.
+pub fn Request.read(r: Request, limit: u64) -> Vec<u8> needs { Sys } fails { engine.image.load.Failure } {
+    if r.name.len() > MAX_NAME { fail engine.image.load.Failure { code: "EINVAL", msg: "Filename too long" } }
+    if r.medium == 's' { return shm(r, limit)? }
+    let result = try read_regular(r, limit)
+    if r.medium == 't' && names_temporary(r.name) && in_temp_dir(r.name) { let _ = Sys.unlink(c_string(r.name)) }
+    match move result {
+        .Ok(data) => data,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn names_temporary(name: [u8]) -> bool {
+    let mark: [u8; 21] = b"tty-graphics-protocol"
+    let at: u64 = 0
+    while at + mark.len() <= name.len() {
+        if name[at..at + mark.len()] == mark { return true }
+        at += 1
+    }
+    false
+}
+
+/// `Path::canonicalize`: absolute, with every symlink resolved.
+priv fn canonical(path: [u8]) -> Vec<u8> needs { Sys } fails { std.os.Errno } {
+    let out: Vec<u8> = Vec.filled(MAX_PATH, 0)
+    let room = out.slice_mut(0, MAX_PATH)
+    let n = Sys.realpath(c_string(path), mut room)?
+    out.truncate(n.to_u64())
+    out
+}
+
+/// Whether reading `real` (symlinks resolved) is allowed at all.
+priv fn allowed(real: [u8]) -> bool {
+    if under(real, b"/proc") || under(real, b"/sys") { return false }
+    !under(real, b"/dev") || (under(real, b"/dev/shm") && real.len() > 9)
+}
+
+/// Whether `path` is `dir` or inside it (`Path::starts_with`).
+priv fn under(path: [u8], dir: [u8]) -> bool {
+    path.starts_with(dir) && (path.len() == dir.len() || dir.ends_with(b"/") || path[dir.len()] == '/')
+}
+
+priv fn in_temp_dir(path: [u8]) -> bool needs { Sys } {
+    if has_nul(path) { return false }
+    let found: Option<Vec<u8>> = try canonical(path)
+    let .Some(real) = move found else { return false }
+    let env: Vec<u8> = Vec.filled(MAX_PATH, 0)
+    let room = env.slice_mut(0, MAX_PATH)
+    let n = Sys.temp_dir(mut room) ?? 0
+    env.truncate(n.to_u64())
+    in_dir(real, b"/tmp") || in_dir(real, b"/dev/shm") || in_dir(real, env)
+}
+
+priv fn in_dir(real: [u8], dir: [u8]) -> bool needs { Sys } {
+    let found: Option<Vec<u8>> = try canonical(dir)
+    if found is .Some(d) { under(real, d) } else { false }
+}
+
+priv fn open_failure(why: str) -> engine.image.load.Failure {
+    engine.image.load.Failure { code: "EBADF", msg: "Failed to open file for graphics transmission with error: $why" }
+}
+
+priv fn read_regular(r: Request, limit: u64) -> Vec<u8> needs { Sys } fails { engine.image.load.Failure } {
+    if has_nul(r.name) { fail open_failure("file name contained an unexpected NUL byte") }
+    let real = canonical(r.name) catch { e => fail open_failure(describe(e)) }
+    if !allowed(real) { fail engine.image.load.Failure { code: "EPERM", msg: "Permission denied to read image file" } }
+    let fd = Sys.open(c_string(real)) catch { e => fail open_failure(describe(e)) }
+    defer { let _ = Sys.close(fd) }
+    read_object(fd, r.size, r.offset, limit)?
+}
+
+/// Start and length of the wanted range of an object of `len` bytes, checked against it and
+/// against `limit`.
+priv fn range(len: u64, size: u32, offset: u32, limit: u64) -> (u64, u64) fails { engine.image.load.Failure } {
+    let start = offset.to_u64()
+    let want = if size == 0 { len.saturating_sub(start) } else { size.to_u64() }
+    if start + want > len {
+        fail engine.image.load.Failure { code: "EBADF", msg: "Failed to map image file at offset: $start with size: $want" }
+    }
+    if want > limit { fail engine.image.load.Failure { code: "EFBIG", msg: "Too much data" } }
+    (start, want)
+}
+
+/// Length of an open object, and whether it is a regular file.
+priv fn stat(fd: i32) -> (u64, bool) needs { Sys } fails { engine.image.load.Failure } {
+    let regular: i32 = 0
+    let len = Sys.stat(fd, mut regular) catch {
+        e => fail engine.image.load.Failure { code: "EBADF", msg: "Failed to fstat() the file with error: ${describe(e)}" }
+    }
+    (len.to_u64(), regular != 0)
+}
+
+/// Reads the wanted range of an opened object after checking it is a regular file that holds it.
+priv fn read_object(fd: i32, size: u32, offset: u32, limit: u64) -> Vec<u8> needs { Sys } fails { engine.image.load.Failure } {
+    let (len, regular) = stat(fd)?
+    if !regular { fail engine.image.load.Failure { code: "EPERM", msg: "Permission denied to read image file" } }
+    let (start, want) = range(len, size, offset, limit)?
+    let data: Vec<u8> = Vec.filled(want, 0)
+    let room = data.slice_mut(0, want)
+    let got = Sys.read(fd, mut room, start) catch {
+        e => fail engine.image.load.Failure { code: "EBADF", msg: "Failed to read image file with error: ${describe(e)}" }
+    }
+    if got.to_u64() < want {
+        fail engine.image.load.Failure { code: "EBADF", msg: "Failed to read image file with error: failed to fill whole buffer" }
+    }
+    data
+}
+
+/// POSIX shared memory: `shm_open` the name, take the data, then `shm_unlink` it. Linux
+/// reads it like a file; macOS only maps it (its shared memory supports neither `read` nor
+/// a regular file type), and its objects can't shrink, so the mapping stays valid.
+priv fn shm(r: Request, limit: u64) -> Vec<u8> needs { Sys } fails { engine.image.load.Failure } {
+    if has_nul(r.name) {
+        fail engine.image.load.Failure { code: "EINVAL", msg: "Shared memory name holds a NUL byte" }
+    }
+    let name = c_string(r.name)
+    let fd = Sys.shm_open(name) catch { e => fail open_failure(describe(e)) }
+    let result = if std.os.macos() { try copy_mapped(fd, r.size, r.offset, limit) }
+        else { try read_object(fd, r.size, r.offset, limit) }
+    let _ = Sys.close(fd)
+    let _ = Sys.shm_unlink(name)
+    match move result {
+        .Ok(data) => data,
+        .Err(e) => fail e,
+    }
+}
+
+/// Copies the wanted range out of a read-only mapping of the object.
+priv fn copy_mapped(fd: i32, size: u32, offset: u32, limit: u64) -> Vec<u8> needs { Sys } fails { engine.image.load.Failure } {
+    let (start, want) = range(stat(fd)?.0, size, offset, limit)?
+    if want == 0 { return [] }
+    let data: Vec<u8> = Vec.filled(want, 0)
+    let room = data.slice_mut(0, want)
+    let _ = Sys.map(fd, mut room, start) catch {
+        e => fail engine.image.load.Failure { code: "EBADF", msg: "Failed to map image file with error: ${describe(e)}" }
+    }
+    data
+}

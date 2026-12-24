@@ -4,6 +4,6 @@ Package {
     version: "1.5.0-alpha.4"
     ffi: Ffi {
         symbols: ["termy_engine_*", "posix_openpt", "grantpt", "unlockpt", "ptsname_r", "ioctl", "tcgetpgrp", "proc_name", "waitpid", "waitid", "kill", "syscall", "kqueue", "kevent"]
-        common: Link { c_sources: ["shim.c", "pty/unix.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"] }
+        common: Link { c_sources: ["shim.c", "image/file.c", "pty/unix.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"] }
     }
 }

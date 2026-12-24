@@ -1,0 +1,103 @@
+/// During synchronized output the marker parser already sees complete
+/// uploads. Decode direct transfers outside the lock before the one atomic
+/// replay. Only reuse a result on an exact input match. File reads, validation,
+/// placement, replies and all other effects stay with the authoritative parser.
+namespace engine.image
+
+const MAX_JOBS: u64 = 32
+
+pub struct Preload {
+    kitty: Option<(engine.image.command.Command, Vec<u8>)> = .None,
+    inline: Option<Vec<u8>> = .None,
+    jobs: Vec<(Option<engine.image.command.Command>, Vec<u8>)> = [],
+}
+
+impl std.Default for Preload { fn default() -> Self { Preload {} } }
+
+pub fn Preload.is_empty(p: Preload) -> bool { p.jobs.is_empty() }
+
+pub fn Preload.apc(mut p: Preload, bytes: [u8]) {
+    if p.jobs.len() >= MAX_JOBS { return }
+    let pending: Option<u8> = if p.kitty is .Some(k) { .Some(k.0.action) } else { .None }
+    let .Some((cmd, payload)) = engine.image.command.parse(bytes, pending) else { return }
+    if !(cmd.action == 't' || cmd.action == 'T' || cmd.action == 'q' || cmd.action == 'f') || cmd.medium != 'd' { return }
+    let start = cmd
+    let data: Vec<u8> = []
+    match move std.mem.take(mut p.kitty) {
+        .Some((first, held)) => {
+            start = first
+            data = move held
+            data.push_bytes(payload)
+        }
+        .None => data = move payload,
+    }
+    if cmd.more { p.kitty = .Some((start, data)) }
+    else if (try engine.image.load.check_start(start)) is .Ok(_) { p.jobs.push((.Some(start), data)) }
+}
+
+pub fn Preload.osc(mut p: Preload, bytes: [u8]) {
+    if p.jobs.len() >= MAX_JOBS || !bytes.starts_with(b"1337;") { return }
+    let command: [u8] = bytes[5..]
+    if command.starts_with(b"File=") {
+        let value: [u8] = command[5..]
+        let colon: u64 = 0
+        while colon < value.len() && value[colon] != ':' { colon += 1 }
+        if colon == value.len() || !FileArgs.parse(value[..colon]).inline { return }
+        if engine.base64.decode(value[colon + 1..]) is .Some(data) { p.jobs.push((.None, data.clone())) }
+    } else if command.starts_with(b"MultipartFile=") {
+        p.inline = if FileArgs.parse(command[14..]).inline { .Some([]) } else { .None }
+    } else if command.starts_with(b"FilePart=") {
+        if p.inline is .None { return }
+        let .Some(data) = engine.base64.decode(command[9..]) else { return }
+        let .Some(buf) = std.mem.take(mut p.inline) else { return }
+        buf.push_bytes(data)
+        p.inline = .Some(buf)
+    } else if command == b"FileEnd" {
+        if std.mem.take(mut p.inline) is .Some(data) { p.jobs.push((.None, data.clone())) }
+    }
+}
+
+pub fn Preload.prepare(move p: Preload, limit: u64) -> Ready {
+    let ready = Ready {}
+    let remaining = limit
+    let Preload { jobs, .. } = move p
+    for job in move jobs {
+        if remaining == 0 { break }
+        let (command, data) = move job
+        if command is .Some(cmd) {
+            let pixels = try engine.image.load.decode(cmd, data.clone(), remaining)
+            if pixels is .Ok(px) { remaining = remaining.saturating_sub(px.rgba.cap()) }
+            else if remaining != limit { break }
+            ready.kitty.push_back((cmd, data, pixels))
+        } else {
+            let image = engine.image.iterm.decode(data, 0, remaining)
+            if image is .Some(img) { remaining = remaining.saturating_sub(img.cost()) }
+            else if remaining != limit { break }
+            ready.inline.push_back((data, image))
+        }
+    }
+    ready
+}
+
+pub struct Ready {
+    kitty: std.VecDeque<(engine.image.command.Command, Vec<u8>, Result<engine.image.load.Pixels, engine.image.load.Failure>)> = std.VecDeque.new(),
+    inline: std.VecDeque<(Vec<u8>, Option<engine.image.store.Image>)> = std.VecDeque.new(),
+}
+
+impl std.Default for Ready { fn default() -> Self { Ready {} } }
+
+pub fn Ready.take_kitty(mut r: Ready, cmd: engine.image.command.Command, data: [u8]) -> Option<Result<engine.image.load.Pixels, engine.image.load.Failure>> {
+    let .Some((start, bytes, px)) = r.kitty.pop_front() else { return .None }
+    let same = start.width == cmd.width
+        && start.height == cmd.height
+        && start.size == cmd.size
+        && start.compressed == cmd.compressed
+        && start.format == cmd.format
+        && bytes == data
+    if same { .Some(px) } else { .None }
+}
+
+pub fn Ready.take_inline(mut r: Ready, data: [u8]) -> Option<Option<engine.image.store.Image>> {
+    let .Some((bytes, image)) = r.inline.pop_front() else { return .None }
+    if bytes == data { .Some(image) } else { .None }
+}

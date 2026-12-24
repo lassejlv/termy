@@ -1,0 +1,481 @@
+/// Inline images: the kitty graphics protocol (every transmission medium and format, placements,
+/// relative and virtual placements with Unicode placeholders, deletion, animation) and sixel. All
+/// images are decoded to RGBA here, so a host only uploads pixels, and live in one store under a
+/// byte budget. Placements are anchored to absolute lines, so they scroll, reflow and leave with
+/// the text.
+///
+/// A file or shared memory transmission (`t=f`, `t=t`, `t=s`) needs a service to be read, which
+/// the terminal does not have. It becomes a pending [`Decode`]: whoever has the service prepares
+/// it and commits the result before any later byte is parsed.
+namespace engine.image
+
+/// Kitty's default image memory budget (`[images] memory_limit`).
+pub const DEFAULT_IMAGE_MEMORY: u64 = 320 << 20
+/// Longest side of an image in pixels (kitty's limit).
+pub const MAX_SIDE: u32 = 10_000
+/// Placements kept per screen; past it the oldest go.
+const MAX_PLACEMENTS: u64 = 10_000
+
+/// A stored image. Unique for the terminal's lifetime: retransmitting an image under the same
+/// client id gives a new `ImageId`, so renderers can cache textures by it.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ImageId { id: u64 }
+
+impl engine.snapshot.Wire for ImageId {
+    fn write(x: Self, mut w: engine.snapshot.Writer) { engine.snapshot.Wire.write(x.id, mut w) }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        ImageId { id: engine.snapshot.Wire.read(mut r)? }
+    }
+}
+
+pub fn ImageId.get(i: ImageId) -> u64 { i.id }
+
+/// The id `get` returned (for hosts that hand ids across an FFI boundary); one that names
+/// no image simply finds nothing.
+pub fn ImageId.from_raw(raw: u64) -> ImageId { ImageId { id: raw } }
+
+/// The active screen as the graphics layer sees it.
+@derive(Copy)
+pub struct ScreenInfo {
+    /// 0 for the primary screen, 1 for the alternate one.
+    index: u64,
+    /// Absolute line of screen row 0.
+    top: i64,
+    cursor_x: u16,
+    cursor_line: i64,
+    cell: CellSize,
+}
+
+/// What the terminal does after a graphics command.
+pub struct Effect {
+    /// A reply to send to the program.
+    reply: Option<Vec<u8>> = .None,
+    /// Kitty's cursor movement after a placement: right by `.0` columns, down by `.1 - 1` rows.
+    cursor_move: Option<(u32, u32)> = .None,
+    /// Placements or image data changed.
+    changed: bool = false,
+}
+
+/// A chunked kitty transmission in progress.
+priv struct Upload {
+    cmd: engine.image.command.Command,
+    screen: u64,
+    data: Vec<u8>,
+    /// Frame number being loaded (a=f), or 0 for an image.
+    frame: u32 = 0,
+    target: Option<ImageId> = .None,
+    /// Draw order and number of the image this transmission replaces (0 for none).
+    order: (u64, u32),
+}
+
+impl engine.snapshot.Wire for Upload {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.cmd, mut w)
+        engine.snapshot.Wire.write(x.screen, mut w)
+        w.bytes(x.data)
+        engine.snapshot.Wire.write(x.frame, mut w)
+        engine.snapshot.Wire.write(x.target, mut w)
+        engine.snapshot.Wire.write(x.order, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Upload {
+            cmd: engine.snapshot.Wire.read(mut r)?,
+            screen: engine.snapshot.Wire.read(mut r)?,
+            data: engine.snapshot.Wire.read(mut r)?,
+            frame: engine.snapshot.Wire.read(mut r)?,
+            target: engine.snapshot.Wire.read(mut r)?,
+            order: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+/// A sixel image being received, with the cell it started at.
+priv struct SixelUpload { decoder: engine.image.sixel.Sixel, line: i64, col: u16 }
+
+impl engine.snapshot.Wire for SixelUpload {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.decoder, mut w)
+        engine.snapshot.Wire.write(x.line, mut w)
+        engine.snapshot.Wire.write(x.col, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        SixelUpload {
+            decoder: engine.snapshot.Wire.read(mut r)?,
+            line: engine.snapshot.Wire.read(mut r)?,
+            col: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+/// Images and placements of both screens.
+pub struct Graphics {
+    /// Hand every decode out as `pending`, not only the ones that need a file.
+    defer: bool = false,
+    ready: Ready = Ready {},
+    /// Work to do before the next byte is parsed.
+    pending: Option<Box<Decode>> = .None,
+    store: engine.image.store.Store,
+    placements: [Vec<engine.image.placement.Placement>; 2] = [[], []],
+    upload: Option<Upload> = .None,
+    sixel: Option<SixelUpload> = .None,
+    serial: u64 = 0,
+    generation: u64 = 0,
+    /// Sixel placements per screen: when nonzero, text and erasures paint over images.
+    sixels: [u64; 2] = [0, 0],
+    /// Virtual placements per screen: when nonzero, rendering scans for placeholders.
+    virtuals: [u64; 2] = [0, 0],
+    /// Per screen, the client id, number and draw order of the image a transmission is loading
+    /// or failed to load: kitty keeps such an image without data until the next transmission
+    /// starts, and it answers to its id and shadows older images with its number.
+    unloaded: [Option<(u32, u32, u64)>; 2] = [.None, .None],
+    /// An iTerm2 multipart transfer in progress.
+    iterm: Option<engine.image.iterm.Upload> = .None,
+}
+
+impl engine.snapshot.Wire for Graphics {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.store, mut w)
+        engine.snapshot.Wire.write(x.placements[0], mut w)
+        engine.snapshot.Wire.write(x.placements[1], mut w)
+        engine.snapshot.Wire.write(x.upload, mut w)
+        engine.snapshot.Wire.write(x.sixel, mut w)
+        engine.snapshot.Wire.write(x.serial, mut w)
+        engine.snapshot.Wire.write(x.generation, mut w)
+        for n in x.sixels { engine.snapshot.Wire.write(n, mut w) }
+        for n in x.virtuals { engine.snapshot.Wire.write(n, mut w) }
+        for u in x.unloaded { engine.snapshot.Wire.write(u, mut w) }
+        engine.snapshot.Wire.write(x.iterm, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Graphics {
+            store: engine.snapshot.Wire.read(mut r)?,
+            placements: [engine.snapshot.Wire.read(mut r)?, engine.snapshot.Wire.read(mut r)?],
+            upload: engine.snapshot.Wire.read(mut r)?,
+            sixel: engine.snapshot.Wire.read(mut r)?,
+            serial: engine.snapshot.Wire.read(mut r)?,
+            generation: engine.snapshot.Wire.read(mut r)?,
+            sixels: [engine.snapshot.Wire.read(mut r)?, engine.snapshot.Wire.read(mut r)?],
+            virtuals: [engine.snapshot.Wire.read(mut r)?, engine.snapshot.Wire.read(mut r)?],
+            unloaded: [engine.snapshot.Wire.read(mut r)?, engine.snapshot.Wire.read(mut r)?],
+            iterm: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+pub fn Graphics.new(limit: u64) -> Graphics { Graphics { store: engine.image.store.Store.new(limit) } }
+
+/// Even a full reset must not alias a texture still held by a renderer.
+pub fn Graphics.continue_after_reset(mut g: Graphics, previous: Graphics) {
+    g.defer = previous.defer
+    g.store.next = previous.store.next
+    g.generation = previous.generation.wrapping_add(1)
+}
+
+pub fn Graphics.limit(g: Graphics) -> u64 { g.store.limit }
+
+pub fn Graphics.image_count(g: Graphics) -> u64 { g.store.count() }
+
+/// Bumped on every change to images or placements.
+pub fn Graphics.generation(g: Graphics) -> u64 { g.generation }
+
+@inline
+pub fn Graphics.has_sixels(g: Graphics, screen: u64) -> bool { g.sixels[screen] != 0 }
+
+@inline
+pub fn Graphics.is_empty(g: Graphics, screen: u64) -> bool { g.placements[screen].is_empty() }
+
+pub fn Graphics.changed(mut g: Graphics) { g.generation += 1 }
+
+pub fn Graphics.next_serial(mut g: Graphics) -> u64 {
+    g.serial += 1
+    g.serial
+}
+
+/// Recounts the sixel and virtual placements of `screen` after placements went.
+pub fn Graphics.recount(mut g: Graphics, screen: u64) {
+    let sixels: u64 = 0
+    let virtuals: u64 = 0
+    for p in g.placements[screen] {
+        if p.sixel { sixels += 1 }
+        if p.is_virtual { virtuals += 1 }
+    }
+    g.sixels[screen] = sixels
+    g.virtuals[screen] = virtuals
+}
+
+pub fn Graphics.add_placement(mut g: Graphics, screen: u64, p: engine.image.placement.Placement) {
+    if g.placements[screen].len() >= MAX_PLACEMENTS { let _ = g.placements[screen].try_remove(0) }
+    g.placements[screen].push(p)
+    g.recount(screen)
+    g.changed()
+}
+
+/// Whether `image` has a placement on `screen`.
+pub fn Graphics.is_placed(g: Graphics, screen: u64, image: ImageId) -> bool {
+    for p in g.placements[screen] { if p.image == image { return true } }
+    false
+}
+
+/// Keeps the placements whose entry in `gone` is false.
+priv fn sweep(mut list: Vec<engine.image.placement.Placement>, gone: [bool]) {
+    let i: u64 = 0
+    list.retain { _ => i += 1; !gone[i - 1] }
+}
+
+/// Whether `p` is a relative placement whose parent is not in `list`.
+priv fn orphan(list: [engine.image.placement.Placement], p: engine.image.placement.Placement) -> bool {
+    let .Some(parent) = p.parent else { return false }
+    for q in list { if q.image == parent.0 && q.serial == parent.1 { return false } }
+    true
+}
+
+/// Removes placements matching `remove`, then relative placements whose parent went, then
+/// images left without placements: anonymous ones always, others when `free`.
+pub fn Graphics.retain_placements(mut g: Graphics, screen: u64, remove: (engine.image.placement.Placement) -> bool, free: bool) {
+    let before = g.placements[screen].len()
+    let touched: Vec<ImageId> = []
+    let gone: Vec<bool> = Vec.with_capacity(before)
+    for p in g.placements[screen] {
+        let go = remove(p)
+        gone.push(go)
+        if go { touched.push(p.image) }
+    }
+    if !touched.is_empty() { sweep(mut g.placements[screen], gone) }
+    // Kitty drops a placement whose parent is gone when it next draws, and with it an image
+    // left without placements, whatever its id.
+    let orphaned: Vec<ImageId> = []
+    loop {
+        gone.clear()
+        let any = false
+        for p in g.placements[screen] {
+            let go = orphan(g.placements[screen], p)
+            gone.push(go)
+            if go { any = true; orphaned.push(p.image) }
+        }
+        if !any { break }
+        sweep(mut g.placements[screen], gone)
+    }
+    if g.placements[screen].len() != before {
+        g.recount(screen)
+        g.changed()
+    }
+    for image in orphaned { touched.push(image) }
+    touched.sort_unstable()
+    touched.dedup()
+    for image in touched {
+        if g.is_placed(screen, image) { continue }
+        let anonymous = g.store.get(image) is .Some(i) && i.client_id == 0
+        if anonymous || free || orphaned.contains(image) {
+            g.store.remove(image)
+            g.changed()
+        }
+    }
+}
+
+/// Drops every placement (and image) of `screen`, as when the alternate screen is entered.
+pub fn Graphics.clear_screen(mut g: Graphics, screen: u64) {
+    g.placements[screen].clear()
+    g.store.clear_screen(screen)
+    g.unloaded[screen] = .None
+    if g.upload is .Some(u) && u.screen == screen { g.upload = .None }
+    g.recount(screen)
+    g.changed()
+}
+
+/// ED 2 and 3: placements on the screen go (`all`: in scrollback too), and with them every
+/// image of the screen left without a placement, as kitty's clear does.
+pub fn Graphics.erase_display(mut g: Graphics, s: ScreenInfo, all: bool) {
+    g.retain_placements(s.index, { p => !p.is_virtual && (all || p.end_line() > s.top) }, true)
+    for image in g.store.on_screen(s.index) {
+        if !g.is_placed(s.index, image) {
+            g.store.remove(image)
+            g.changed()
+        }
+    }
+}
+
+/// Placements wholly above line `first`.
+pub fn Graphics.drop_lines_before(mut g: Graphics, screen: u64, first: i64) {
+    for p in g.placements[screen] {
+        if !p.is_virtual && p.end_line() <= first {
+            g.retain_placements(screen, { q => !q.is_virtual && q.end_line() <= first }, false)
+            return
+        }
+    }
+}
+
+/// Kitty's scroll of the region of screen rows `rows.0..=rows.1` by `delta` lines. Placements
+/// are taken to screen rows from screen-top line `base.0` and back from `base.1` (they differ by
+/// the lines that went to scrollback).
+pub fn Graphics.scroll_region(mut g: Graphics, screen: u64, base: (i64, i64), rows: (u16, u16), delta: i64, cell: CellSize) {
+    if g.placements[screen].is_empty() { return }
+    let keep: Vec<bool> = Vec.with_capacity(g.placements[screen].len())
+    for i in 0..g.placements[screen].len() {
+        if g.placements[screen][i].is_virtual { keep.push(true); continue }
+        g.placements[screen][i].line -= base.0
+        keep.push(engine.image.placement.scroll_in_region(
+            mut g.placements[screen][i], rows.0.to_i64(), rows.1.to_i64(), delta, cell))
+        g.placements[screen][i].line += base.1
+    }
+    let i: u64 = 0
+    g.retain_placements(screen, { _ => i += 1; !keep[i - 1] }, false)
+    g.changed()
+}
+
+/// Reverse scrolling inserts blank rows at `top` without pulling history back onto the screen.
+pub fn Graphics.scroll_all(mut g: Graphics, screen: u64, delta: i64, top: i64, limit: i64) {
+    for i in 0..g.placements[screen].len() {
+        let p = g.placements[screen][i]
+        if !p.is_virtual && (delta < 0 || p.end_line() > top) { g.placements[screen][i].line += delta }
+    }
+    g.retain_placements(screen, { p => !p.is_virtual && p.end_line() <= limit }, false)
+    g.changed()
+}
+
+/// Absolute anchors of the placements of `screen`, for a reflow to move.
+pub fn Graphics.anchors(g: Graphics, screen: u64) -> Vec<(i64, u16)> {
+    let out: Vec<(i64, u16)> = Vec.with_capacity(g.placements[screen].len())
+    for p in g.placements[screen] { out.push((p.line, std.num.clamp(p.col, 0, 0xffff).to_u16())) }
+    out
+}
+
+/// Takes the anchors back from a reflow, in the order `anchors` gave them.
+pub fn Graphics.set_anchors(mut g: Graphics, screen: u64, anchors: [(i64, u16)]) {
+    for i in 0..std.num.min(anchors.len(), g.placements[screen].len()) {
+        g.placements[screen][i].line = anchors[i].0
+        g.placements[screen][i].col = anchors[i].1.to_i32()
+    }
+    g.changed()
+}
+
+/// Recomputes every footprint for a new cell size, as kitty's rescale does.
+pub fn Graphics.rescale(mut g: Graphics, cell: CellSize) {
+    for screen in 0..2u64 {
+        for i in 0..g.placements[screen].len() {
+            if !g.placements[screen][i].is_virtual { g.placements[screen][i].fit(cell) }
+        }
+    }
+    g.changed()
+}
+
+/// Starts receiving a sixel image whose top-left cell is (`col`, `line`); `p2` is the DCS
+/// background parameter.
+pub fn Graphics.sixel_start(mut g: Graphics, p2: u16, line: i64, col: u16) {
+    let decoder = engine.image.sixel.Sixel.new(p2, MAX_SIDE, g.store.limit)
+    g.sixel = .Some(SixelUpload { decoder, line, col })
+}
+
+pub fn Graphics.sixel_data(mut g: Graphics, bytes: [u8]) {
+    let .Some(up) = std.mem.take(mut g.sixel) else { return }
+    up.decoder.feed(bytes)
+    g.sixel = .Some(up)
+}
+
+/// Finishes the sixel image as a placement on `screen`; returns the cells it covers.
+pub fn Graphics.sixel_finish(mut g: Graphics, screen: u64, cell: CellSize) -> Option<(u32, u32)> {
+    let .Some(up) = std.mem.take(mut g.sixel) else { return .None }
+    let SixelUpload { decoder, line, col } = move up
+    let .Some(image) = decoder.finish() else { return .None }
+    let engine.image.sixel.Decoded { width, height, rgba } = move image
+    let id = g.place_pixels(screen, (line, col), (width, height), move rgba, (0, 0), true, cell)
+    let i = g.placements[screen].len()
+    while i > 0 {
+        i -= 1
+        let p = g.placements[screen][i]
+        if p.image == id { return .Some((p.cols, p.rows)) }
+    }
+    .None
+}
+
+/// Redraws image `id`, placed on `screen`, with new pixels of the same size (ReGIS redraws
+/// its bitmap in place). False when it is gone (evicted, erased, scrolled away) or differs
+/// in size: place it again.
+pub fn Graphics.replace_pixels(mut g: Graphics, screen: u64, id: ImageId, rgba: [u8]) -> bool {
+    if !g.is_placed(screen, id) { return false }
+    let replaced = g.store.update(id) { mut img =>
+        if img.frames[0].rgba.len() != rgba.len() { false } else {
+            img.frames[0].rgba.copy_from_slice(0, rgba, 0, rgba.len())
+            img.version = img.version.wrapping_add(1)
+            true
+        }
+    }
+    if replaced != .Some(true) { return false }
+    g.changed()
+    true
+}
+
+/// Places RGBA pixels the terminal decoded or drew itself (sixel, ReGIS) with their top-left
+/// corner at absolute line `at.0`, column `at.1`, stretched over `cells` (columns, rows; 0 for
+/// the image's own size). With `paint_over`, text and erasures paint over them.
+pub fn Graphics.place_pixels(
+    mut g: Graphics, screen: u64, at: (i64, u16), size: (u32, u32), move rgba: Vec<u8>, cells: (u32, u32),
+    paint_over: bool, cell: CellSize,
+) -> ImageId {
+    let image = engine.image.store.Image.from_frame(screen, 0, 0, size.0, size.1, move rgba)
+    g.place_image(at, move image, cells, .None, paint_over, cell)
+}
+
+/// Stores `image` and places it like [`Graphics.place_pixels`], or at exactly `size`
+/// pixels when one is given.
+pub fn Graphics.place_image(
+    mut g: Graphics, at: (i64, u16), move image: engine.image.store.Image, cells: (u32, u32),
+    size: Option<(u32, u32)>, paint_over: bool, cell: CellSize,
+) -> ImageId {
+    let screen = image.screen
+    let src = engine.image.placement.Rect { x: 0, y: 0.0, w: image.width, h: image.height.to_f32() }
+    g.drop_unreachable(screen)
+    let id = g.store.insert(move image)
+    let p = engine.image.placement.Placement {
+        image: id,
+        client_id: 0,
+        serial: g.next_serial(),
+        line: at.0,
+        col: at.1.to_i32(),
+        req_cols: cells.0,
+        req_rows: cells.1,
+        src,
+        parent_offset: (0, 0),
+        sixel: paint_over,
+        size,
+    }
+    p.fit(cell)
+    g.add_placement(screen, p)
+    g.trim(.Some(id), 0)
+    id
+}
+
+/// Paints columns `x0..x1` of absolute line `line` transparent in the sixel images under
+/// them, as xterm does when text or an erasure covers part of an image.
+pub fn Graphics.erase_cells(mut g: Graphics, screen: u64, line: i64, x0: u16, x1: u16, cell: CellSize) {
+    let hit = false
+    for i in 0..g.placements[screen].len() {
+        let p = g.placements[screen][i]
+        if !p.sixel || !p.covers_line(line) { continue }
+        let c0 = std.num.max(x0.to_i32(), p.col)
+        let c1 = std.num.min(x1.to_i32(), p.col + p.cols.to_i32())
+        if c0 >= c1 { continue }
+        hit = true
+        let row = (line - p.line).to_u32()
+        let _ = g.store.update(p.image) { mut img =>
+            clear_cells(mut img, p.src, row, (c0 - p.col).to_u32(), (c1 - p.col).to_u32(), cell)
+        }
+    }
+    if hit { g.changed() }
+}
+
+/// Clears cells `c0..c1` of cell row `row` of the part `src` of an image.
+priv fn clear_cells(mut img: engine.image.store.Image, src: engine.image.placement.Rect, row: u32, c0: u32, c1: u32, cell: CellSize) {
+    let y0 = src.y.to_u32() + row * cell.height
+    let y1 = std.num.min(std.num.min(y0 + cell.height, (src.y + src.h).to_u32()), img.height)
+    let xa = std.num.min(src.x + c0 * cell.width, img.width).to_u64()
+    let xb = std.num.min(std.num.min(src.x + c1 * cell.width, src.x + src.w), img.width).to_u64()
+    if xa >= xb { return }
+    let width = img.width.to_u64()
+    let y = y0.to_u64()
+    while y < y1 {
+        let row_pixels = img.frames[0].rgba.slice_mut((y * width + xa) * 4, (y * width + xb) * 4)
+        for i in 0..row_pixels.len() { row_pixels[i] = 0 }
+        y += 1
+    }
+    img.version = img.version.wrapping_add(1)
+}

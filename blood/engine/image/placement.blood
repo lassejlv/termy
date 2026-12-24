@@ -1,0 +1,213 @@
+/// Placements: where an image shows, anchored to an absolute line so it scrolls and reflows with
+/// the text, and the cell footprint and pixel rectangles kitty derives for it.
+namespace engine.image
+
+/// Pixel size of a cell.
+@derive(Copy, Eq, Show)
+pub struct CellSize { width: u32, height: u32 }
+
+namespace engine.image.placement
+
+/// A source rectangle in image pixels.
+@derive(Copy, Eq, Show)
+pub struct Rect { x: u32 = 0, y: f32 = 0.0, w: u32 = 0, h: f32 = 0.0 }
+
+impl engine.snapshot.Wire for Rect {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.x, mut w)
+        engine.snapshot.Wire.write(x.y, mut w)
+        engine.snapshot.Wire.write(x.w, mut w)
+        engine.snapshot.Wire.write(x.h, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        let rect = Rect {}
+        if r.version == 1 {
+            let old: (u32, u32, u32, u32) = engine.snapshot.Wire.read(mut r)?
+            rect = Rect { x: old.0, y: old.1.to_f32(), w: old.2, h: old.3.to_f32() }
+        } else {
+            let new: (u32, f32, u32, f32) = engine.snapshot.Wire.read(mut r)?
+            rect = Rect { x: new.0, y: new.1, w: new.2, h: new.3 }
+        }
+        if !rect.y.is_finite() || !rect.h.is_finite() || rect.y < 0.0 || rect.h < 0.0 { fail .Invalid }
+        rect
+    }
+}
+
+@derive(Copy)
+pub struct Placement {
+    image: engine.image.ImageId,
+    /// The client's placement id (`p`); 0 when it gave none.
+    client_id: u32,
+    /// Creation order, unique: draws ties in order and names the placement for parents.
+    serial: u64,
+    /// Absolute line of the top row, and column of the left edge.
+    line: i64,
+    col: i32,
+    /// Requested size in cells (`c`, `r`); 0 lets the image's size decide.
+    req_cols: u32,
+    req_rows: u32,
+    /// The cells it covers, from the request and the cell size.
+    cols: u32 = 0,
+    rows: u32 = 0,
+    cell_x: u32 = 0,
+    cell_y: u32 = 0,
+    src: Rect,
+    z: i32 = 0,
+    /// A virtual placement for Unicode placeholders: never drawn itself.
+    is_virtual: bool = false,
+    /// The parent placement (image, serial) and the offset from its top-left cell.
+    parent: Option<(engine.image.ImageId, u64)> = .None,
+    parent_offset: (i32, i32),
+    /// A sixel image: text and erasures paint over it, as in xterm.
+    sixel: bool = false,
+    /// An exact size in pixels to draw at (iTerm2), instead of kitty's sizing from cells.
+    size: Option<(u32, u32)> = .None,
+}
+
+impl engine.snapshot.Wire for Placement {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.image, mut w)
+        engine.snapshot.Wire.write(x.client_id, mut w)
+        engine.snapshot.Wire.write(x.serial, mut w)
+        engine.snapshot.Wire.write(x.line, mut w)
+        engine.snapshot.Wire.write(x.col, mut w)
+        engine.snapshot.Wire.write(x.req_cols, mut w)
+        engine.snapshot.Wire.write(x.req_rows, mut w)
+        engine.snapshot.Wire.write(x.cols, mut w)
+        engine.snapshot.Wire.write(x.rows, mut w)
+        engine.snapshot.Wire.write(x.cell_x, mut w)
+        engine.snapshot.Wire.write(x.cell_y, mut w)
+        engine.snapshot.Wire.write(x.src, mut w)
+        engine.snapshot.Wire.write(x.z, mut w)
+        engine.snapshot.Wire.write(x.is_virtual, mut w)
+        engine.snapshot.Wire.write(x.parent, mut w)
+        engine.snapshot.Wire.write(x.parent_offset, mut w)
+        engine.snapshot.Wire.write(x.sixel, mut w)
+        engine.snapshot.Wire.write(x.size, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Placement {
+            image: engine.snapshot.Wire.read(mut r)?,
+            client_id: engine.snapshot.Wire.read(mut r)?,
+            serial: engine.snapshot.Wire.read(mut r)?,
+            line: engine.snapshot.Wire.read(mut r)?,
+            col: engine.snapshot.Wire.read(mut r)?,
+            req_cols: engine.snapshot.Wire.read(mut r)?,
+            req_rows: engine.snapshot.Wire.read(mut r)?,
+            cols: engine.snapshot.Wire.read(mut r)?,
+            rows: engine.snapshot.Wire.read(mut r)?,
+            cell_x: engine.snapshot.Wire.read(mut r)?,
+            cell_y: engine.snapshot.Wire.read(mut r)?,
+            src: engine.snapshot.Wire.read(mut r)?,
+            z: engine.snapshot.Wire.read(mut r)?,
+            is_virtual: engine.snapshot.Wire.read(mut r)?,
+            parent: engine.snapshot.Wire.read(mut r)?,
+            parent_offset: engine.snapshot.Wire.read(mut r)?,
+            sixel: engine.snapshot.Wire.read(mut r)?,
+            size: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+priv fn div_ceil(a: u32, b: u32) -> u32 { a / b + (if a % b == 0 { 0 } else { 1 }) }
+
+/// An empty source makes kitty's ratio infinite or NaN, which it turns into 0 cells.
+priv fn cells(v: f64) -> u32 { if v.is_finite() { v.ceil().to_u32() } else { 0 } }
+
+/// At native size each axis covers the image pixels and its cell offset. Only an explicit
+/// column or row count scales the other axis by the source aspect ratio.
+pub fn Placement.fit(mut p: Placement, cell: engine.image.CellSize) {
+    p.cell_x = std.num.min(p.cell_x, cell.width - 1)
+    p.cell_y = std.num.min(p.cell_y, cell.height - 1)
+    if p.size is .Some(size) {
+        p.cols = div_ceil(size.0.saturating_add(p.cell_x), cell.width)
+        p.rows = div_ceil(size.1.saturating_add(p.cell_y), cell.height)
+        return
+    }
+    let sw = p.src.w.to_f64()
+    let sh = p.src.h.to_f64()
+    let cw = cell.width.to_f64()
+    let ch = cell.height.to_f64()
+    let cols = p.req_cols
+    let rows = p.req_rows
+    if cols == 0 {
+        cols = if rows == 0 { div_ceil(p.src.w + p.cell_x, cell.width) } else {
+            let height = ch * rows.to_f64() + p.cell_y.to_f64()
+            cells(height * sw / sh / cw)
+        }
+    }
+    if rows == 0 {
+        rows = if p.req_cols == 0 { cells((sh + p.cell_y.to_f64()) / ch) } else {
+            let width = cw * cols.to_f64() + p.cell_x.to_f64()
+            cells(width * sh / sw / ch)
+        }
+    }
+    p.cols = cols
+    p.rows = rows
+}
+
+/// Pixel rectangle (left, top, width, height) the image is drawn into, relative to the top-
+/// left of its first cell: kitty stretches it to whole cells when `c`/`r` are given and keeps
+/// the aspect ratio when only one of them is.
+pub fn Placement.dest(p: Placement, cell: engine.image.CellSize) -> [f32; 4] {
+    let left = p.cell_x.to_f64()
+    let top = p.cell_y.to_f64()
+    let sw = p.src.w.to_f64()
+    let sh = p.src.h.to_f64()
+    let w = p.req_cols.to_f64() * cell.width.to_f64() - left
+    let h = p.req_rows.to_f64() * cell.height.to_f64() - top
+    if p.size is .Some(size) {
+        w = size.0.to_f64()
+        h = size.1.to_f64()
+    } else if p.req_cols == 0 && p.req_rows == 0 {
+        w = sw
+        h = sh
+    } else if p.req_rows == 0 {
+        h = w * sh / std.f64.max(sw, 1.0)
+    } else if p.req_cols == 0 {
+        w = if sh > 0.0 { h * sw / sh } else { 0.0 }
+    }
+    [left.to_f32(), top.to_f32(), w.to_f32(), h.to_f32()]
+}
+
+/// Whether the placement covers screen cell (`col`, `line`).
+pub fn Placement.covers(p: Placement, col: i32, line: i64) -> bool { p.covers_col(col) && p.covers_line(line) }
+
+pub fn Placement.covers_col(p: Placement, col: i32) -> bool {
+    p.col <= col && col.to_i64() < p.col.to_i64() + p.cols.to_i64()
+}
+
+pub fn Placement.covers_line(p: Placement, line: i64) -> bool { p.line <= line && line < p.end_line() }
+
+/// The last line it covers, plus one.
+pub fn Placement.end_line(p: Placement) -> i64 { p.line + p.rows.to_i64() }
+
+/// Kitty's scroll of a region `top..=bottom` (absolute lines) by `delta` lines (negative moves
+/// up): placements wholly inside move and are clipped at the region's edges; those that leave it
+/// entirely go. Returns whether to keep the placement.
+pub fn scroll_in_region(mut p: Placement, top: i64, bottom: i64, delta: i64, cell: engine.image.CellSize) -> bool {
+    if p.is_virtual || p.line < top || p.end_line() - 1 > bottom { return true }
+    p.line += delta
+    if p.end_line() <= top || p.line > bottom { return false }
+    let above = p.line < top
+    if !above && p.end_line() <= bottom + 1 { return true }
+    let clipped = (if above { top - p.line } else { p.end_line() - bottom - 1 }).to_u32()
+    let height = p.dest(cell)[3]
+    let visible = if above {
+        height - (clipped * cell.height - p.cell_y).to_f32()
+    } else {
+        std.f32.min(height, ((p.rows - clipped) * cell.height - p.cell_y).to_f32())
+    }
+    if visible <= 0.0 { return false }
+    let source_height = visible * (p.src.h / height)
+    if above {
+        p.src.y += p.src.h - source_height
+        p.cell_y = 0
+        p.line = top
+    }
+    p.src.h = source_height
+    p.rows -= clipped
+    p.req_rows = p.req_rows.saturating_sub(clipped)
+    if p.size is .Some(size) { p.size = .Some((size.0, visible.to_u32())) }
+    true
+}

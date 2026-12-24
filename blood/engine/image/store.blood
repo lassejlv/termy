@@ -1,0 +1,321 @@
+/// Decoded images under one byte budget. Every image belongs to a screen (kitty keeps the main
+/// and alternate screens' images apart, so ids from a full-screen program don't collide with the
+/// shell's) and is RGBA. Over budget, images without placements go first, then the least
+/// recently used.
+namespace engine.image.store
+
+/// Bytes counted for an image besides its pixels, so a flood of tiny images is bounded too.
+pub const IMAGE_OVERHEAD: u64 = 256
+pub const MAX_FRAMES: u64 = 4096
+
+/// An animation frame: its full RGBA pixels and how long it shows.
+pub struct Frame {
+    /// Milliseconds before the next frame; 0 skips the frame while animating.
+    gap: u32,
+    rgba: Vec<u8>,
+}
+
+impl engine.snapshot.Wire for Frame {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.gap, mut w)
+        w.bytes(x.rgba)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        let gap: u32 = engine.snapshot.Wire.read(mut r)?
+        let rgba: Vec<u8> = []
+        rgba.push_bytes(r.bytes()?)
+        Frame { gap, rgba }
+    }
+}
+
+/// Kitty's animation states (`a=a,s=`).
+@derive(Copy, Eq, Show, Default)
+pub enum Animation {
+    @std.Default(default) Stopped,
+    /// Runs, but waits at the last frame for more to arrive.
+    Loading,
+    Running,
+}
+
+impl engine.snapshot.Wire for Animation {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        w.tag(match x { .Stopped => 0, .Loading => 1, .Running => 2 })
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        match r.tag()? { 0 => .Stopped, 1 => .Loading, 2 => .Running, _ => fail .Invalid }
+    }
+}
+
+pub struct Image {
+    screen: u64,
+    client_id: u32,
+    client_number: u32,
+    width: u32,
+    height: u32,
+    /// The root frame first; every frame is fully composed.
+    frames: Vec<Frame>,
+    /// Index of the frame on display.
+    current: u64 = 0,
+    animation: Animation = .Stopped,
+    /// Loops to play before stopping (0: forever), and loops played.
+    max_loops: u32 = 0,
+    loops: u32 = 0,
+    /// When the current frame went up, on the host's animation clock.
+    shown_at: Option<u64> = .None,
+    /// Logical time of the last transmit or placement, for eviction.
+    used: u64 = 0,
+    /// Changes whenever the displayed pixels change.
+    version: u32 = 0,
+    /// Draw order among equal z: kitty's image id, which a retransmission keeps.
+    order: u64 = 0,
+}
+
+impl engine.snapshot.Wire for Image {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.screen, mut w)
+        engine.snapshot.Wire.write(x.client_id, mut w)
+        engine.snapshot.Wire.write(x.client_number, mut w)
+        engine.snapshot.Wire.write(x.width, mut w)
+        engine.snapshot.Wire.write(x.height, mut w)
+        engine.snapshot.Wire.write(x.frames, mut w)
+        engine.snapshot.Wire.write(x.current, mut w)
+        engine.snapshot.Wire.write(x.animation, mut w)
+        engine.snapshot.Wire.write(x.max_loops, mut w)
+        engine.snapshot.Wire.write(x.loops, mut w)
+        engine.snapshot.Wire.write(x.shown_at, mut w)
+        engine.snapshot.Wire.write(x.used, mut w)
+        engine.snapshot.Wire.write(x.version, mut w)
+        engine.snapshot.Wire.write(x.order, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Image {
+            screen: engine.snapshot.Wire.read(mut r)?,
+            client_id: engine.snapshot.Wire.read(mut r)?,
+            client_number: engine.snapshot.Wire.read(mut r)?,
+            width: engine.snapshot.Wire.read(mut r)?,
+            height: engine.snapshot.Wire.read(mut r)?,
+            frames: engine.snapshot.Wire.read(mut r)?,
+            current: engine.snapshot.Wire.read(mut r)?,
+            animation: engine.snapshot.Wire.read(mut r)?,
+            max_loops: engine.snapshot.Wire.read(mut r)?,
+            loops: engine.snapshot.Wire.read(mut r)?,
+            shown_at: engine.snapshot.Wire.read(mut r)?,
+            used: engine.snapshot.Wire.read(mut r)?,
+            version: engine.snapshot.Wire.read(mut r)?,
+            order: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+pub fn Image.from_frame(screen: u64, client_id: u32, client_number: u32, width: u32, height: u32, move rgba: Vec<u8>) -> Image {
+    let frames: Vec<Frame> = Vec.with_capacity(1)
+    frames.push(Frame { gap: 0, rgba })
+    Image { screen, client_id, client_number, width, height, frames }
+}
+
+pub fn Image.cost(i: Image) -> u64 {
+    // The root frame's metadata is included in IMAGE_OVERHEAD.
+    let n = IMAGE_OVERHEAD + i.frames.len().saturating_sub(1) * std.mem.size_of<Frame>()
+    for f in i.frames { n += held(f.rgba) }
+    n
+}
+
+/// Bytes a pixel buffer holds. Blood rounds small allocations up to a size class, which is
+/// not the image's doing: up to that size only the bytes in use count.
+priv fn held(rgba: Vec<u8>) -> u64 { if rgba.cap() <= 4096 { rgba.len() } else { rgba.cap() } }
+
+/// The pixels on display.
+pub fn Image.pixels(i: Image) -> [u8] { i.frames[std.num.min(i.current, i.frames.len() - 1)].rgba.view_of() }
+
+/// Whether an image read from a checkpoint under `id` can be one this store wrote.
+priv fn Image.valid(i: Image, id: u64, next: u64) -> bool {
+    if id == 0 || id >= next || i.screen > 1 || i.frames.is_empty() || i.frames.len() > MAX_FRAMES
+        || i.current >= i.frames.len() || i.width == 0 || i.width > engine.image.MAX_SIDE
+        || i.height == 0 || i.height > engine.image.MAX_SIDE { return false }
+    let size = i.width.to_u64() * i.height.to_u64() * 4
+    for f in i.frames { if f.rgba.len() != size { return false } }
+    true
+}
+
+pub struct Store {
+    /// Keyed by the store's own counter.
+    images: Map<u64, Image>,
+    anonymous: [std.BTreeSet<u64>; 2],
+    /// Client id to image, per screen. Programs choose the ids: a tree, so crafted ones cannot
+    /// collide.
+    by_client: [std.BTreeMap<u32, u64>; 2],
+    next: u64,
+    clock: u64,
+    used: u64,
+    limit: u64,
+}
+
+impl engine.snapshot.Wire for Store {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.next, mut w)
+        engine.snapshot.Wire.write(x.clock, mut w)
+        engine.snapshot.Wire.write(x.limit, mut w)
+        let keys = x.images.keys()
+        keys.sort_unstable()
+        engine.snapshot.Wire.write(keys.len(), mut w)
+        for id in keys {
+            engine.snapshot.Wire.write(id, mut w)
+            if x.images.get_view(id) is .Some(image) { engine.snapshot.put<Image>(image, mut w) }
+        }
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        let next: u64 = engine.snapshot.Wire.read(mut r)?
+        let clock: u64 = engine.snapshot.Wire.read(mut r)?
+        let limit: u64 = engine.snapshot.Wire.read(mut r)?
+        let s = Store.new(limit)
+        s.next = next
+        s.clock = clock
+        let n = r.length(std.mem.size_of<Image>())?
+        for _ in 0..n {
+            let id: u64 = engine.snapshot.Wire.read(mut r)?
+            let image: Image = engine.snapshot.Wire.read(mut r)?
+            if !image.valid(id, next) || s.images.contains(id) { fail .Invalid }
+            s.link(id, image.screen, image.client_id)
+            s.used += image.cost()
+            s.images.insert(id, move image)
+        }
+        s
+    }
+}
+
+pub fn Store.new(limit: u64) -> Store {
+    Store {
+        images: Map.new(),
+        anonymous: [std.BTreeSet.new(), std.BTreeSet.new()],
+        by_client: [std.BTreeMap.new(), std.BTreeMap.new()],
+        next: 1, clock: 0, used: 0, limit,
+    }
+}
+
+/// Files `id` under its client id, or among the anonymous images.
+priv fn Store.link(mut s: Store, id: u64, screen: u64, client_id: u32) {
+    if client_id == 0 { let _ = s.anonymous[screen].insert(id) } else { s.by_client[screen].insert(client_id, id) }
+}
+
+pub fn Store.count(s: Store) -> u64 { s.images.len() }
+
+pub fn Store.get(s: Store, id: engine.image.ImageId) -> Option<view Image> { s.images.get_view(id.id) }
+
+pub fn Store.contains(s: Store, id: engine.image.ImageId) -> bool { s.images.contains(id.id) }
+
+/// Changes an image in place, keeping the byte count in step with its frames.
+pub fn Store.update<R>(mut s: Store, id: engine.image.ImageId, f: (mut Image) -> R) -> Option<R> {
+    let .Some(i) = s.images.index_of_opt(id.id) else { return .None }
+    let images = s.images.values_view_mut()
+    let before = images[i].cost()
+    let result = f(mut images[i])
+    s.used = s.used - before + images[i].cost()
+    .Some(result)
+}
+
+/// Every image, for animation.
+pub fn Store.ids(s: Store) -> Vec<engine.image.ImageId> {
+    let out: Vec<engine.image.ImageId> = Vec.with_capacity(s.images.len())
+    for k in s.images.keys_view() { out.push(engine.image.ImageId { id: k }) }
+    out
+}
+
+pub fn Store.by_client(s: Store, screen: u64, client_id: u32) -> Option<engine.image.ImageId> {
+    match s.by_client[screen].get_cloned(client_id) {
+        .Some(k) => .Some(engine.image.ImageId { id: k }),
+        .None => .None,
+    }
+}
+
+/// The newest image with `number` on `screen` (by kitty's order, which a retransmission
+/// keeps).
+pub fn Store.by_number(s: Store, screen: u64, number: u32) -> Option<engine.image.ImageId> {
+    let best: Option<engine.image.ImageId> = .None
+    let order: u64 = 0
+    s.images.for_each { k, i =>
+        if i.screen == screen && i.client_number == number && i.order >= order {
+            best = .Some(engine.image.ImageId { id: k })
+            order = i.order
+        }
+    }
+    best
+}
+
+/// The smallest client id above every one in use on `screen` (kitty hands out ids so).
+pub fn Store.free_client_id(s: Store, screen: u64) -> u32 {
+    let candidate: u32 = 1
+    for id in s.by_client[screen].keys_cloned() {
+        if id == candidate { candidate = std.num.max(candidate.wrapping_add(1), 1) } else if id > candidate { break }
+    }
+    candidate
+}
+
+pub fn Store.touch(mut s: Store, id: engine.image.ImageId) {
+    s.clock += 1
+    let clock = s.clock
+    let _ = s.images.modify(id.id) { mut image => image.used = clock }
+}
+
+/// Stores an image, replacing the one with the same client id on its screen. The caller
+/// trims the store to its budget afterwards.
+pub fn Store.insert(mut s: Store, move image: Image) -> engine.image.ImageId {
+    if image.client_id != 0 {
+        if s.by_client(image.screen, image.client_id) is .Some(old) { s.remove(old) }
+    }
+    s.clock += 1
+    image.used = s.clock
+    let id = s.next
+    s.next += 1
+    if image.order == 0 { image.order = id }
+    s.used += image.cost()
+    s.link(id, image.screen, image.client_id)
+    s.images.insert(id, move image)
+    engine.image.ImageId { id }
+}
+
+pub fn Store.remove(mut s: Store, id: engine.image.ImageId) {
+    let .Some(image) = s.images.remove(id.id) else { return }
+    s.used -= image.cost()
+    if image.client_id == 0 {
+        let _ = s.anonymous[image.screen].remove(id.id)
+    } else if s.by_client[image.screen].get_cloned(image.client_id) == .Some(id.id) {
+        let _ = s.by_client[image.screen].remove(image.client_id)
+    }
+}
+
+/// Ids of the images on `screen`.
+pub fn Store.on_screen(s: Store, screen: u64) -> Vec<engine.image.ImageId> {
+    let out: Vec<engine.image.ImageId> = []
+    s.images.for_each { k, i => if i.screen == screen { out.push(engine.image.ImageId { id: k }) } }
+    out
+}
+
+/// Evicts until `room` more bytes fit the budget: first images not in `placed` (nothing shows
+/// them), then the least recently used. `keep` (the image being added to) never goes for `room`,
+/// only when it alone is over budget.
+pub fn Store.trim(mut s: Store, placed: std.BTreeSet<u64>, keep: Option<engine.image.ImageId>, room: u64) -> std.BTreeSet<u64> {
+    let evicted: std.BTreeSet<u64> = std.BTreeSet.new()
+    if s.used + room <= s.limit { return evicted }
+    let order: Vec<(bool, u64, u64)> = []
+    s.images.for_each { k, i =>
+        if keep != .Some(engine.image.ImageId { id: k }) { order.push((placed.contains(k), i.used, k)) }
+    }
+    order.sort_unstable()
+    for o in order {
+        if s.used + room <= s.limit { break }
+        s.remove(engine.image.ImageId { id: o.2 })
+        let _ = evicted.insert(o.2)
+    }
+    if s.used > s.limit {
+        if keep is .Some(k) {
+            s.remove(k)
+            let _ = evicted.insert(k.id)
+        }
+    }
+    evicted
+}
+
+/// Drops every image on `screen`.
+pub fn Store.clear_screen(mut s: Store, screen: u64) {
+    for id in s.on_screen(screen) { s.remove(id) }
+}

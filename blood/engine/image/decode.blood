@@ -1,0 +1,122 @@
+/// A completed upload can be decoded without borrowing the terminal. The
+/// reader commits its result in stream order, before parsing subsequent bytes.
+///
+/// Rust reads files while it parses. Here the read is part of the job, because only the caller of
+/// [`Decode.prepare`] has the service for it.
+namespace engine.image
+
+pub struct Decode { kind: DecodeKind, source: Source, limit: u64 }
+
+priv enum DecodeKind {
+    Batch(Preload),
+    Kitty(engine.image.command.Command, Target),
+    Inline(FileArgs),
+}
+
+/// Where the bytes to decode come from.
+priv enum Source { Data(Vec<u8>), File(engine.image.file.Request) }
+
+priv enum Target {
+    Image { order: (u64, u32), answer: engine.image.command.Command, query: bool },
+    Frame { image: ImageId, number: u32 },
+}
+
+pub struct Decoded { result: DecodedKind }
+
+priv enum DecodedKind {
+    Batch(Ready),
+    Kitty(engine.image.command.Command, Target, Result<engine.image.load.Pixels, engine.image.load.Failure>),
+    Inline(FileArgs, Option<engine.image.store.Image>),
+}
+
+pub fn Decoded.is_batch(d: Decoded) -> bool { d.result is .Batch(_) }
+
+pub fn Decode.batch(move queue: Preload, limit: u64) -> Decode {
+    Decode { kind: .Batch(queue), source: .Data([]), limit }
+}
+
+/// Whether the job reads a file or shared memory object.
+pub fn Decode.reads_file(d: Decode) -> bool { d.source is .File(_) }
+
+/// Reads what the job needs and decodes it.
+pub fn Decode.prepare(move d: Decode) -> Decoded needs { engine.image.file.Sys } {
+    let Decode { kind, source, limit } = move d
+    match move source {
+        .Data(data) => decoded(move kind, .Ok(data), limit),
+        .File(request) => decoded(move kind, try request.read(limit), limit),
+    }
+}
+
+priv fn decoded(move kind: DecodeKind, move data: Result<Vec<u8>, engine.image.load.Failure>, limit: u64) -> Decoded {
+    let result: DecodedKind = match move kind {
+        .Batch(queue) => .Batch(queue.prepare(limit)),
+        .Kitty(cmd, target) => .Kitty(cmd, move target, match move data {
+            .Ok(bytes) => try engine.image.load.decode(cmd, move bytes, limit),
+            .Err(e) => .Err(e),
+        }),
+        .Inline(args) => {
+            let image: Option<engine.image.store.Image> = match data {
+                .Ok(bytes) => engine.image.iterm.decode(bytes, 0, limit),
+                .Err(_) => .None,
+            }
+            .Inline(move args, move image)
+        }
+    }
+    Decoded { result }
+}
+
+/// Decodes transmitted bytes, now or as `pending` work.
+pub fn Graphics.decode_kitty(mut g: Graphics, cmd: engine.image.command.Command, move data: Vec<u8>, move target: Target, s: ScreenInfo) -> Effect {
+    if g.ready.take_kitty(cmd, data) is .Some(px) {
+        return g.commit(Decoded { result: .Kitty(cmd, target, px) }, s, (0, 0))
+    }
+    let kind: DecodeKind = .Kitty(cmd, target)
+    g.decode(move kind, move data, s, (0, 0))
+}
+
+/// Leaves the file or shared memory object a command names as `pending` work.
+pub fn Graphics.read_kitty(mut g: Graphics, cmd: engine.image.command.Command, move name: Vec<u8>, move target: Target) -> Effect {
+    let request = engine.image.file.Request { medium: cmd.medium, name, size: cmd.size, offset: cmd.offset }
+    g.pending = .Some(Box.new(Decode { kind: .Kitty(cmd, target), source: .File(request), limit: g.limit() }))
+    Effect {}
+}
+
+pub fn Graphics.decode_inline(mut g: Graphics, move args: FileArgs, move data: Vec<u8>, s: ScreenInfo, size: (u16, u16)) -> Effect {
+    if g.ready.take_inline(data) is .Some(image) {
+        return g.commit(Decoded { result: .Inline(args, image) }, s, size)
+    }
+    g.decode(.Inline(args), move data, s, size)
+}
+
+pub fn Graphics.decode(mut g: Graphics, move kind: DecodeKind, move data: Vec<u8>, s: ScreenInfo, size: (u16, u16)) -> Effect {
+    if g.defer {
+        g.pending = .Some(Box.new(Decode { kind, source: .Data(data), limit: g.limit() }))
+        return Effect {}
+    }
+    let done = decoded(move kind, .Ok(data), g.limit())
+    g.commit(move done, s, size)
+}
+
+pub fn Graphics.commit(mut g: Graphics, move decoded: Decoded, s: ScreenInfo, size: (u16, u16)) -> Effect {
+    let before = g.generation
+    let Decoded { result } = move decoded
+    let effect: Effect = match move result {
+        .Batch(ready) => { g.ready = move ready; Effect {} }
+        .Kitty(cmd, target, pixels) => match target {
+            .Image { order, answer, query } => g.finish_image(cmd, order, answer, query, move pixels, s),
+            .Frame { image, number } => g.finish_frame(cmd, image, number, move pixels),
+        },
+        .Inline(args, image) => g.commit_inline(args, move image, s, size),
+    }
+    effect.changed = g.generation != before
+    effect
+}
+
+pub fn Graphics.commit_inline(mut g: Graphics, args: FileArgs, move image: Option<engine.image.store.Image>, s: ScreenInfo, size: (u16, u16)) -> Effect {
+    let .Some(img) = move image else { return Effect {} }
+    img.screen = s.index
+    let .Some(extent) = g.iterm_image(args, move img, s, size) else { return Effect {} }
+    if !args.move_cursor { return Effect {} }
+    // iTerm2 uses the pending wrap as an extra column.
+    Effect { cursor_move: .Some((extent.0 + (if s.cursor_x == size.0 { 1 } else { 0 }), extent.1)) }
+}

@@ -1,0 +1,322 @@
+/// Kitty animation: frame transmission and editing (`a=f`), composition (`a=c`), control
+/// (`a=a`), frame deletion (`a=d,d=f`), and advancing frames on the host's clock. Every frame is
+/// stored fully composed, so showing one never recomputes it; frames count against the image
+/// budget like any pixels.
+namespace engine.image
+
+/// Gap of a new frame when `z` is not given, in milliseconds.
+const DEFAULT_GAP: u32 = 40
+
+/// Kitty's alpha blend of the pixel at `src[s]` over the one at `dst[d]` (straight alpha), with
+/// its float rounding.
+priv fn blend(mut dst: [u8], d: u64, src: [u8], s: u64) {
+    let sa = src[s + 3].to_f32() / 255.0
+    if dst[d + 3] == 255 {
+        for i in 0..3u64 { dst[d + i] = (src[s + i].to_f32() * sa + dst[d + i].to_f32() * (1.0 - sa)).to_u8() }
+        return
+    }
+    if src[s + 3] == 0 { return }
+    let da = dst[d + 3].to_f32() / 255.0
+    let alpha = sa + da * (1.0 - sa)
+    dst[d + 3] = (255.0 * alpha).to_u8()
+    if dst[d + 3] == 0 {
+        for i in 0..3u64 { dst[d + i] = 0 }
+        return
+    }
+    for i in 0..3u64 {
+        dst[d + i] = ((src[s + i].to_f32() * sa + dst[d + i].to_f32() * da * (1.0 - sa)) / alpha).to_u8()
+    }
+}
+
+/// Composes a `size.0` x `size.1` rectangle of `src` (row stride `src_w`) at `from` onto `dst`
+/// (`canvas.0` x `canvas.1`) at `to`, clipped to `dst`, blending unless `replace`.
+priv fn compose(
+    mut dst: Vec<u8>, canvas: (u32, u32), to: (u32, u32), src: [u8], src_w: u32, from: (u32, u32), size: (u32, u32),
+    replace: bool,
+) {
+    let w = std.num.min(size.0, canvas.0.saturating_sub(to.0)).to_u64()
+    if w == 0 { return }
+    for y in 0..std.num.min(size.1, canvas.1.saturating_sub(to.1)).to_u64() {
+        let d = ((to.1.to_u64() + y) * canvas.0.to_u64() + to.0.to_u64()) * 4
+        let s = ((from.1.to_u64() + y) * src_w.to_u64() + from.0.to_u64()) * 4
+        if replace {
+            dst.copy_from_slice(d, src, s, w * 4)
+        } else {
+            let row = dst.slice_mut(d, d + w * 4)
+            for x in 0..w { blend(mut row, x * 4, src, s + x * 4) }
+        }
+    }
+}
+
+/// `a=f`, `a=a` and `a=c`.
+pub fn Graphics.animation(mut g: Graphics, cmd: engine.image.command.Command, move payload: Vec<u8>, s: ScreenInfo) -> Effect {
+    let loading: Option<ImageId> = if g.upload is .Some(u) && u.frame != 0 { u.target } else { .None }
+    if cmd.id == 0 && cmd.number == 0 && (cmd.action == 'c' || loading is .None) { return Effect {} }
+    let found = if loading is .Some(_) && cmd.action != 'c' { loading } else { g.find(cmd, s.index) }
+    if found is .Some(image) && g.store.contains(image) {
+        return match cmd.action {
+            'f' => g.load_frame(cmd, move payload, image, s),
+            'a' => { g.control(cmd, image); Effect {} }
+            _ => match (try g.compose_frames(cmd, image)) {
+                .Ok(_) => answer(cmd, 0, .Ok(true)),
+                .Err(e) => answer(cmd, 0, .Err(e)),
+            },
+        }
+    }
+    failed(cmd, 0, "ENOENT", "Animation command refers to non-existent image with id: ${cmd.id} and number: ${cmd.number}")
+}
+
+priv fn Graphics.load_frame(mut g: Graphics, cmd: engine.image.command.Command, move payload: Vec<u8>, image: ImageId, s: ScreenInfo) -> Effect {
+    if cmd.medium == 'd' && g.upload is .Some(u) && u.frame != 0 && u.target == .Some(image) {
+        return g.continue_frame(cmd, payload, image, s)
+    }
+    g.upload = .None
+    let count: u32 = if g.store.get(image) is .Some(i) { i.frames.len().to_u32() } else { 0 }
+    let frame = if cmd.rows == 0 || cmd.rows > count + 1 { count + 1 } else { cmd.rows }
+    if (try engine.image.load.check_start(cmd)) is .Err(e) { return answer(cmd, frame, .Err(e)) }
+    if cmd.medium != 'd' { return g.read_kitty(cmd, move payload, .Frame { image, number: frame }) }
+    if cmd.more {
+        g.upload = .Some(Upload { cmd, screen: s.index, data: payload, frame, target: .Some(image), order: (0, 0) })
+        return Effect {}
+    }
+    g.decode_kitty(cmd, move payload, .Frame { image, number: frame }, s)
+}
+
+/// Another chunk of the frame in `upload`.
+priv fn Graphics.continue_frame(mut g: Graphics, cmd: engine.image.command.Command, payload: [u8], image: ImageId, s: ScreenInfo) -> Effect {
+    let .Some(up) = std.mem.take(mut g.upload) else { return Effect {} }
+    let too_large = up.data.len() + payload.len() > engine.image.load.direct_limit(up.cmd, g.store.limit)
+    if cmd.quiet != 0 && (!cmd.more || too_large) { up.cmd.quiet = cmd.quiet }
+    if too_large { return failed(up.cmd, up.frame, "EFBIG", "Too much data") }
+    up.data.push_bytes(payload)
+    if cmd.more {
+        g.upload = .Some(up)
+        return Effect {}
+    }
+    let Upload { cmd: start, data, frame, .. } = move up
+    g.decode_kitty(start, move data, .Frame { image, number: frame }, s)
+}
+
+pub fn Graphics.finish_frame(
+    mut g: Graphics, start: engine.image.command.Command, image: ImageId, frame: u32,
+    move pixels: Result<engine.image.load.Pixels, engine.image.load.Failure>,
+) -> Effect {
+    if !(g.store.get(image) is .Some(i) && frame.to_u64() <= i.frames.len() + 1) { return Effect {} }
+    let effect: Effect = match pixels {
+        .Ok(px) => match (try g.put_frame(start, image, frame, px)) {
+            .Ok(_) => answer(start, frame, .Ok(true)),
+            .Err(e) => answer(start, frame, .Err(e)),
+        },
+        .Err(e) => answer(start, frame, .Err(e)),
+    }
+    g.trim(.Some(image), 0)
+    effect
+}
+
+/// Composes transmitted pixels into frame `number` (1-based; one past the last adds a frame).
+priv fn Graphics.put_frame(mut g: Graphics, cmd: engine.image.command.Command, image: ImageId, number: u32, px: engine.image.load.Pixels)
+    fails { engine.image.load.Failure }
+{
+    let (_, width, height) = g.identity(image)
+    let count: u64 = if g.store.get(image) is .Some(i) { i.frames.len() } else { 0 }
+    if px.width > width {
+        fail engine.image.load.Failure { code: "EINVAL", msg: "Frame width ${px.width} larger than image width: $width" }
+    }
+    if px.height > height {
+        fail engine.image.load.Failure { code: "EINVAL", msg: "Frame height ${px.height} larger than image height: $height" }
+    }
+    let replace = cmd.cell_x == 1 || px.opaque
+    let gap = if cmd.z > 0 { cmd.z.to_u32() } else if cmd.z < 0 { 0 } else { DEFAULT_GAP }
+    let at = (cmd.x, cmd.y)
+    if number.to_u64() == count + 1 {
+        g.room_for_frame(image, count, width.to_u64() * height.to_u64() * 4 + std.mem.size_of<engine.image.store.Frame>())?
+        let canvas = g.canvas(cmd, image)?
+        compose(mut canvas, (width, height), at, px.rgba, px.width, (0, 0), (px.width, px.height), replace)
+        let _ = g.store.update(image) { mut img =>
+            img.frames.push(engine.image.store.Frame { gap, rgba: std.mem.take(mut canvas) })
+        }
+    } else {
+        let index = number.to_u64() - 1
+        let _ = g.store.update(image) { mut img =>
+            if cmd.z != 0 { img.frames[index].gap = gap }
+            compose(mut img.frames[index].rgba, (width, height), at, px.rgba, px.width, (0, 0), (px.width, px.height), replace)
+            if index == img.current { img.version = img.version.wrapping_add(1) }
+        }
+    }
+    g.changed()
+}
+
+/// Makes room for another frame of `size` bytes, or refuses it.
+priv fn Graphics.room_for_frame(mut g: Graphics, image: ImageId, count: u64, size: u64) fails { engine.image.load.Failure } {
+    if count >= engine.image.store.MAX_FRAMES {
+        fail engine.image.load.Failure { code: "ENOSPC", msg: "Too many frames" }
+    }
+    g.trim(.Some(image), size)
+    if g.store.used + size > g.store.limit {
+        fail engine.image.load.Failure { code: "ENOSPC", msg: "Cache size exceeded cannot add new frames" }
+    }
+}
+
+/// What a new frame is drawn on: frame `c`, or the color `Y`.
+priv fn Graphics.canvas(g: Graphics, cmd: engine.image.command.Command, image: ImageId) -> Vec<u8> fails { engine.image.load.Failure } {
+    let .Some(img) = g.store.get(image) else { return [] }
+    if cmd.cols != 0 {
+        let .Some(base) = img.frames.get_view(cmd.cols.to_u64() - 1) else {
+            fail engine.image.load.Failure { code: "EINVAL", msg: "No frame with number: ${cmd.cols} found" }
+        }
+        return base.rgba.clone()
+    }
+    let out: Vec<u8> = Vec.filled(img.width.to_u64() * img.height.to_u64() * 4, cmd.cell_y.to_u8())
+    if cmd.cell_y != cmd.cell_y.to_u8().to_u32() * 0x0101_0101 {
+        for i in 0..out.len() / 4 {
+            out[i * 4] = (cmd.cell_y >> 24).to_u8()
+            out[i * 4 + 1] = (cmd.cell_y >> 16).to_u8()
+            out[i * 4 + 2] = (cmd.cell_y >> 8).to_u8()
+        }
+    }
+    out
+}
+
+/// `a=a`: gaps, the current frame, the animation state and the loop count.
+priv fn Graphics.control(mut g: Graphics, cmd: engine.image.command.Command, image: ImageId) {
+    let _ = g.store.update(image) { mut img => control_image(mut img, cmd) }
+    g.changed()
+}
+
+priv fn control_image(mut img: engine.image.store.Image, cmd: engine.image.command.Command) {
+    if cmd.rows != 0 && cmd.z != 0 && cmd.rows.to_u64() <= img.frames.len() {
+        img.frames[cmd.rows.to_u64() - 1].gap = std.num.max(cmd.z, 0).to_u32()
+    }
+    if cmd.cols != 0 {
+        let index = cmd.cols.to_u64() - 1
+        if index != img.current && index < img.frames.len() {
+            img.current = index
+            img.version = img.version.wrapping_add(1)
+        }
+    }
+    if cmd.width != 0 {
+        let old = img.animation
+        img.animation = match cmd.width { 1 => .Stopped, 2 => .Loading, 3 => .Running, _ => old }
+        if old == .Stopped && img.animation != .Stopped { img.shown_at = .None }
+        img.loops = 0
+    }
+    if cmd.height != 0 { img.max_loops = cmd.height - 1 }
+}
+
+/// `a=c`: composes a rectangle of frame `r` (at `X`,`Y`) onto frame `c` (at `x`,`y`).
+priv fn Graphics.compose_frames(mut g: Graphics, cmd: engine.image.command.Command, image: ImageId) fails { engine.image.load.Failure } {
+    let (client_id, iw, ih) = g.identity(image)
+    let count: u64 = if g.store.get(image) is .Some(i) { i.frames.len() } else { 0 }
+    if cmd.rows == 0 || cmd.rows.to_u64() > count {
+        fail engine.image.load.Failure { code: "ENOENT", msg: "No source frame number ${cmd.rows} exists in image id: $client_id" }
+    }
+    if cmd.cols == 0 || cmd.cols.to_u64() > count {
+        fail engine.image.load.Failure { code: "ENOENT", msg: "No destination frame number ${cmd.cols} exists in image id: $client_id" }
+    }
+    let src = cmd.rows.to_u64() - 1
+    let dst = cmd.cols.to_u64() - 1
+    let w = if cmd.w != 0 { cmd.w } else { iw }
+    let h = if cmd.h != 0 { cmd.h } else { ih }
+    if !inside(cmd.x, w, iw) || !inside(cmd.y, h, ih) {
+        fail engine.image.load.Failure { code: "EINVAL", msg: "The destination rectangle is out of bounds" }
+    }
+    if !inside(cmd.cell_x, w, iw) || !inside(cmd.cell_y, h, ih) {
+        fail engine.image.load.Failure { code: "EINVAL", msg: "The source rectangle is out of bounds" }
+    }
+    if src == dst && overlap(cmd.x, cmd.cell_x, w) && overlap(cmd.y, cmd.cell_y, h) {
+        fail engine.image.load.Failure {
+            code: "EINVAL",
+            msg: "The source and destination rectangles overlap and the src and destination frames are the same",
+        }
+    }
+    let _ = g.store.update(image) { mut img =>
+        let source = img.frames[src].rgba.clone()
+        compose(mut img.frames[dst].rgba, (iw, ih), (cmd.x, cmd.y), source, iw, (cmd.cell_x, cmd.cell_y), (w, h), cmd.cursor != 0)
+        if dst == img.current { img.version = img.version.wrapping_add(1) }
+    }
+    g.changed()
+}
+
+/// Whether `len` from `at` stays within `size`.
+priv fn inside(at: u32, len: u32, size: u32) -> bool { at.to_u64() + len.to_u64() <= size.to_u64() }
+
+/// Whether two spans of `len` starting at `a` and `b` overlap.
+priv fn overlap(a: u32, b: u32, len: u32) -> bool { std.num.max(a, b) < std.num.min(a, b) + len }
+
+/// `a=d,d=f`: deletes frame `r` (default the first); `F` also deletes an image left with one.
+pub fn Graphics.delete_frames(mut g: Graphics, cmd: engine.image.command.Command, screen: u64) {
+    let .Some(image) = g.find(cmd, screen) else { return }
+    let count: u64 = if g.store.get(image) is .Some(i) { i.frames.len() } else { 0 }
+    if count <= 1 {
+        if cmd.delete == 'F' {
+            g.retain_placements(screen, { p => p.image == image }, true)
+            g.store.remove(image)
+            g.changed()
+        }
+        return
+    }
+    let index = std.num.min(std.num.max(cmd.rows, 1).to_u64(), count) - 1
+    let _ = g.store.update(image) { mut img => remove_frame(mut img, index) }
+    g.changed()
+}
+
+priv fn remove_frame(mut img: engine.image.store.Image, index: u64) {
+    let _ = img.frames.try_remove(index)
+    // Kitty compares the current frame with the removed frame's index among the frames
+    // after the root, so removing the frame on display shows the one before it.
+    let removed = index.saturating_sub(1)
+    if img.current >= img.frames.len() {
+        img.current = img.frames.len() - 1
+    } else if removed < img.current {
+        img.current -= 1
+    } else if removed > img.current { return }
+    img.version = img.version.wrapping_add(1)
+}
+
+/// Advances the frames of running animations among the images `visible` (sorted), on the
+/// host's millisecond clock `now`. Returns how long until the next frame is due, or `.None`
+/// when nothing visible animates (so the host needn't wake).
+pub fn Graphics.animate(mut g: Graphics, now: u64, visible: [ImageId]) -> Option<u64> {
+    let next: Option<u64> = .None
+    let changed = false
+    for id in visible {
+        let step = g.store.update(id) { mut img => advance(mut img, now) }
+        let .Some(step) = step else { continue }
+        changed = changed || step.moved
+        if step.wait is .Some(wait) { next = .Some(std.num.min(next ?? wait, wait)) }
+    }
+    if changed { g.changed() }
+    next
+}
+
+/// What the clock did to one image: whether it shows another frame, and when the next is due.
+@derive(Copy)
+priv struct Step { moved: bool = false, wait: Option<u64> = .None }
+
+priv fn advance(mut img: engine.image.store.Image, now: u64) -> Step {
+    let duration: u64 = 0
+    for f in img.frames { duration += f.gap.to_u64() }
+    let animatable = img.animation != .Stopped
+        && img.frames.len() > 1
+        && duration > 0
+        && (img.max_loops == 0 || img.loops < img.max_loops)
+    if !animatable { return Step {} }
+    let shown = img.shown_at ?? now
+    img.shown_at = .Some(shown)
+    let due = shown + img.frames[img.current].gap.to_u64()
+    if now < due { return Step { wait: .Some(due - now) } }
+    let current = img.current
+    loop {
+        current = (current + 1) % img.frames.len()
+        if current == 0 {
+            if img.animation == .Loading { return Step {} }
+            img.loops += 1
+            if img.max_loops != 0 && img.loops >= img.max_loops { return Step {} }
+        }
+        if img.frames[current].gap != 0 { break }
+    }
+    img.current = current
+    img.version = img.version.wrapping_add(1)
+    img.shown_at = .Some(now)
+    Step { moved: true, wait: .Some(img.frames[current].gap.to_u64()) }
+}
