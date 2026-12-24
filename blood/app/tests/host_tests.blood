@@ -81,3 +81,40 @@ test "a triangle's edges are soft and a shared one leaves no seam" {
         assert soft > 40
     }
 }
+
+priv fn rgb(r: u8, g: u8, b: u8, a: f32) -> ui.Color { ui.Color.srgb(r, g, b, a) }
+
+priv fn box(x: f32, y: f32, w: f32, h: f32, fill: ui.Color) -> ui.PaintRect { ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill } }
+
+/// The default theme's background with what lies over it in the app, and a light strip below.
+priv fn layers(_s: (), mut v: ui.View<()>) {
+    v.stack("root", ui.Box.fill()) { mut v =>
+        let _ = v.paint_rect(box(0.0, 0.0, 400.0, 300.0, rgb(11u8, 16u8, 32u8, 1.0)))
+        let _ = v.paint_rect(box(0.0, 200.0, 400.0, 100.0, rgb(250u8, 250u8, 245u8, 1.0)))
+        let _ = v.paint_rect(box(10.0, 10.0, 20.0, 20.0, rgb(231u8, 235u8, 245u8, 0.1)))
+        let _ = v.paint_rect(box(50.0, 10.0, 20.0, 20.0, rgb(1u8, 2u8, 3u8, 1.0)))
+        let _ = v.paint_rect(box(90.0, 10.0, 20.0, 20.0, rgb(255u8, 90u8, 80u8, 0.5)))
+        let _ = v.paint_rect(box(130.0, 10.0, 20.0, 20.0, rgb(231u8, 236u8, 248u8, 0.3)))
+        let _ = v.paint_rect(box(130.0, 10.0, 20.0, 20.0, rgb(255u8, 90u8, 80u8, 0.5)))
+        let _ = v.paint_rect(ui.PaintRect { border_w: 1.0, border_color: rgb(231u8, 236u8, 248u8, 1.0), ..box(170.0, 10.0, 20.0, 20.0, rgb(80u8, 200u8, 120u8, 0.1)) })
+        v.stack("shadow", ui.Box { pad: ui.Insets { left: 20.0, top: 240.0, right: 0.0, bottom: 0.0, specified: true }, ..ui.Box.fill() }) { mut v =>
+            let style = v.style(ui.Style { bg: .Some(rgb(90u8, 150u8, 255u8, 1.0)), radius: 6.0, shadow_blur: 8.0, shadow_dy: 2.0, shadow_alpha: 0.3 })
+            v.stack("box", ui.Box { style, ..ui.Box.fixed(50.0, 18.0) }) { mut v => v.describe(0u8, "box") }
+        }
+    }
+}
+
+/// Read from Rune's own window on X11: the same shapes, drawn by `rune` at the pinned commit.
+test "translucent colors, borders and shadows are Rune's bytes" {
+    provide { ui.WindowHost } {
+        let .Some(px) = pixels(layers) else { return }
+        assert at(px, 5, 5) == (11, 16, 32)
+        // The active tab: the text's color at 0.10.
+        assert at(px, 20, 20) == (33, 38, 53)
+        assert at(px, 60, 20) == (1, 2, 3)
+        assert at(px, 100, 20) == (132, 53, 56)
+        assert at(px, 140, 20) == (165, 86, 88)
+        assert at(px, 170, 20) == (231, 236, 248) && at(px, 180, 20) == (18, 34, 41)
+        assert at(px, 45, 238) == (236, 236, 232) && at(px, 45, 250) == (90, 150, 255)
+    }
+}

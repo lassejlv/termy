@@ -1,13 +1,15 @@
 // Owned WGSL shaders for ui on Linux (libs/ui/linux/shaders.wgsl.inc), the port of mac/shaders.metal.inc:
 // - Instanced 80-byte QuadInst: continuous squircle corners, crisp 1px borders,
-//   Wallace analytical Gaussian box shadows (polynomial erf), rounded clip, Jimenez dither.
-// - Instanced 32-byte GlyphInst: FreeType R8 4-subpixel-bin atlas with linear-premultiplied blend.
+//   Wallace Gaussian box shadows, rounded clip, Jimenez dither.
+// - Instanced 32-byte GlyphInst: FreeType R8 4-subpixel-bin atlas.
 // - Instanced 64-byte StrokeInst: quadratic Bezier and circle-arc distance fields, an arc-length
 //   window with a feathered tail, dashes, and round caps, so a canvas line is one instance.
 // - Instanced 64-byte ImageInst: an uploaded RGBA8 texture stretched over a rect, clipped and tinted.
 // The structs below are mac/ui_types.h (derived from libs/ui/gpu_abi.blood) byte for byte, with
 // each f16x4 read as two u32 halves and each f16x2 as one u32, since storage buffers here carry no
-// f16. Colours arrive linear and premultiplied; the sRGB target encodes them.
+// f16. Colours arrive linear and premultiplied.
+// Termy: ink() turns each into premultiplied encoded sRGB, and everything after it, blending on the
+// target included, happens in that encoding, as in Rune with srgb_blend.
 
 struct QuadInst {
     rect: vec4<f32>,
@@ -80,10 +82,45 @@ struct ClipRect {
 // Termy: colour glyphs, straight-alpha sRGB.
 @group(0) @binding(9) var color_atlas: texture_2d<f32>;
 @group(1) @binding(0) var image_tex: texture_2d<f32>;
-@group(1) @binding(1) var image_samp: sampler;
 
 fn f16x4(v: vec2<u32>) -> vec4<f32> {
     return vec4<f32>(unpack2x16float(v.x), unpack2x16float(v.y));
+}
+
+fn srgb_encode(x: vec3<f32>) -> vec3<f32> {
+    let v = clamp(x, vec3<f32>(0.0), vec3<f32>(1.0));
+    return select(1.055 * pow(v, vec3<f32>(1.0 / 2.4)) - 0.055, v * 12.92, v <= vec3<f32>(0.0031308));
+}
+
+// A premultiplied linear colour as premultiplied encoded sRGB. The binary16 channels are a hair off
+// the colour asked for: it goes back to its 8-bit value, and an alpha next to half an 8-bit step,
+// such as 0.1, back onto it, so to_bytes rounds it as Rune does.
+fn ink(v: vec2<u32>) -> vec4<f32> {
+    let c = f16x4(v);
+    if (!(c.a > 0.0)) { return vec4<f32>(0.0); }
+    let steps = c.a * 510.0;
+    let a = select(c.a, round(steps) / 510.0, abs(steps - round(steps)) < steps * 0.0005);
+    let rgb = vec3<u32>(round(srgb_encode(c.rgb / c.a) * 255.0));
+    return vec4<f32>(vec3<f32>(unit(rgb.x), unit(rgb.y), unit(rgb.z)) * a, a);
+}
+
+// An 8-bit channel as Rune holds it: decoded to linear and encoded again in f32, which leaves the
+// values marked here a bit under or over v / 255. It decides which way half a step rounds: white at
+// 0.5 is 127, not 128.
+const UNIT_UNDER = array<u32, 8>(0x81043800u, 0xffffffbfu, 0u, 0xfffc0002u, 0x10u, 0x08000000u, 0x00800000u, 0xaaaa0000u);
+const UNIT_OVER = array<u32, 8>(0xc000u, 0x40u, 0x40u, 0x8000u, 0x20u, 0x10000001u, 0u, 0u);
+fn unit(v: u32) -> f32 {
+    var under = UNIT_UNDER;
+    var over = UNIT_OVER;
+    let r = f32(v) / 255.0;
+    if (((under[v >> 5u] >> (v & 31u)) & 1u) != 0u) { return r * 0.9999999; }
+    if (((over[v >> 5u] >> (v & 31u)) & 1u) != 0u) { return r * 1.0000001; }
+    return r;
+}
+
+// Rune rounds a translucent fill and a glyph to the target's 8 bits before they blend.
+fn to_bytes(c: vec4<f32>) -> vec4<f32> {
+    return round(clamp(c, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0) / 255.0;
 }
 
 fn to_ndc(pt: vec2<f32>) -> vec4<f32> {
@@ -127,44 +164,36 @@ fn clip_coverage(cr: ClipRect, pt: vec2<f32>, aa: f32) -> f32 {
     return clamp(0.5 - d / (2.0 * aa), 0.0, 1.0);
 }
 
-// Abramowitz & Stegun 7.1.26 polynomial erf (max error < 1.5e-7) for Wallace analytical box shadows.
-fn poly_erf(x: f32) -> f32 {
+// Termy: Rune's box shadow (Evan Wallace's): exact along x, four samples along y. In pixels.
+fn erf2(x: vec2<f32>) -> vec2<f32> {
     let s = sign(x);
     let a = abs(x);
-    let t = 1.0 / (1.0 + 0.3275911 * a);
-    let y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-a * a);
-    return s * y;
+    var r = 1.0 + (0.278393 + (0.230389 + 0.078108 * (a * a)) * a) * a;
+    r = r * r;
+    return s - s / (r * r);
 }
 
-// Analytical Gaussian-convolved rounded box shadow. Straight edges stay flush with the box
-// (half-plane erf at signed distance d); rounded corners add a 3-point tangential Gauss-Hermite
-// curvature correction for the corner arc, smoothed into the straight-edge segments.
-fn shadow_rounded_box(p: vec2<f32>, half_size: vec2<f32>, r: f32, sigma: f32, sharp: bool) -> f32 {
-    let s = max(sigma * 0.5, 0.5);
-    let inv_s = 1.0 / (1.41421356 * s);
-    let qa = abs(p);
-    // Sharp rectangle: exact separable Wallace convolution across the entire quad.
-    if (sharp) {
-        let gx = 0.5 * (poly_erf((half_size.x - qa.x) * inv_s) + poly_erf((half_size.x + qa.x) * inv_s));
-        let gy = 0.5 * (poly_erf((half_size.y - qa.y) * inv_s) + poly_erf((half_size.y + qa.y) * inv_s));
-        return clamp(gx * gy, 0.0, 1.0);
+// Radii are top left, top right, bottom right, bottom left.
+fn shadow_row(x: f32, y: f32, sigma: f32, radii: vec4<f32>, half: vec2<f32>) -> f32 {
+    let corner = select(radii.xy, radii.wz, y > 0.0);
+    let delta = min(vec2<f32>(half.y) - corner - vec2<f32>(abs(y)), vec2<f32>(0.0));
+    let curved = vec2<f32>(half.x) - corner + sqrt(max(vec2<f32>(0.0), corner * corner - delta * delta));
+    let integral = 0.5 + 0.5 * erf2((x + vec2<f32>(-curved.y, curved.x)) * (sqrt(0.5) / sigma));
+    return integral.y - integral.x;
+}
+
+fn box_shadow(p: vec2<f32>, half: vec2<f32>, sigma: f32, radii: vec4<f32>) -> f32 {
+    let start = clamp(-3.0 * sigma, p.y - half.y, p.y + half.y);
+    let end = clamp(3.0 * sigma, p.y - half.y, p.y + half.y);
+    let step = (end - start) / 4.0;
+    var y = start + step * 0.5;
+    var v = 0.0;
+    for (var i = 0; i < 4; i = i + 1) {
+        let g = exp(-(y * y) / (2.0 * sigma * sigma)) / (sqrt(2.0 * 3.14159265) * sigma);
+        v = v + shadow_row(p.x, p.y - y, sigma, radii, half) * g * step;
+        y = y + step;
     }
-    let rad = clamp(r, 0.0, min(half_size.x, half_size.y));
-    let q = qa - (half_size - vec2<f32>(rad));
-    let qp = max(q, vec2<f32>(0.0));
-    let d = length(qp) + min(max(q.x, q.y), 0.0) - rad;
-    let base = 0.5 * (1.0 - poly_erf(d * inv_s));
-    let delta = 3.0 * s * s / (2.0 * max(rad, 1e-3));
-    let arc = 0.6666667 * base + 0.3333333 * (0.5 * (1.0 - poly_erf((d + delta) * inv_s)));
-    var corner_w = 0.0;
-    if (q.x > 0.0 && q.y > 0.0) {
-        corner_w = 1.0;
-    } else if (q.y > 0.0) {
-        corner_w = clamp(0.5 + q.x * (0.5 / s), 0.0, 1.0);
-    } else if (q.x > 0.0) {
-        corner_w = clamp(0.5 + q.y * (0.5 / s), 0.0, 1.0);
-    }
-    return clamp(mix(base, arc, corner_w), 0.0, 1.0);
+    return v;
 }
 
 // Continuous Apple-style squircle SDF: gentle p=2.7 superellipse for cards/panes, blending
@@ -192,35 +221,22 @@ fn quad_corner_radius(p: vec2<f32>, r: vec4<f32>) -> f32 {
     return max(select(pair.x, pair.y, p.y > 0.0), 0.0);
 }
 
-fn shadow_corner_radius(sp: vec2<f32>, r: vec4<f32>, sigma: f32) -> f32 {
-    let s = max(sigma * 0.5, 0.5);
-    let tx = smoothstep(-s, s, sp.x);
-    let ty = smoothstep(-s, s, sp.y);
-    let top_r = mix(max(r.x, 0.0), max(r.y, 0.0), tx);
-    let bot_r = mix(max(r.w, 0.0), max(r.z, 0.0), tx);
-    return mix(top_r, bot_r, ty);
-}
-
 // Jimenez interleaved gradient noise (sub-LSB triangular dither against 8-bit banding).
 fn ign_dither(pixel_pos: vec2<f32>) -> f32 {
     let n = fract(52.9829189 * fract(dot(pixel_pos, vec2<f32>(0.06711056, 0.00583715))));
     return (n - 0.5) / 255.0;
 }
 
-// Scale linear-space IGN dither by the local inverse sRGB OETF derivative (dL/dE) so noise
-// stays within +-0.5 sRGB LSB across the ramp instead of amplifying by 12.92x near black.
-fn ign_dither_srgb(pixel_pos: vec2<f32>, premul: vec4<f32>) -> vec3<f32> {
-    let d = ign_dither(pixel_pos);
-    let unpre = premul.rgb / max(premul.a, 1e-6);
-    let slope = clamp(2.27488 * pow(max(unpre, vec3<f32>(0.0031308)), vec3<f32>(7.0 / 12.0)),
-                      vec3<f32>(1.0 / 12.92), vec3<f32>(1.0));
-    return max(premul.rgb + d * slope * premul.a, vec3<f32>(0.0));
+fn dithered(pixel_pos: vec2<f32>, premul: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(max(premul.rgb + ign_dither(pixel_pos) * premul.a, vec3<f32>(0.0)), premul.a);
 }
 
 struct QuadVOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) pt: vec2<f32>,
     @location(1) @interpolate(flat) iid: u32,
+    @location(2) @interpolate(flat) fill: vec4<f32>,
+    @location(3) @interpolate(flat) second_ink: vec4<f32>,
 }
 
 @vertex
@@ -239,13 +255,15 @@ fn quad_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
     out.pt = corners[vid];
     out.pos = to_ndc(out.pt);
     out.iid = iid;
+    out.fill = ink(q.fill);
+    out.second_ink = ink(q.second_ink);
     return out;
 }
 
 @fragment
 fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
     let q = quads[in.iid];
-    let fill = f16x4(q.fill);
+    let fill = in.fill;
     let aa = 0.5 / max(u.scale, 1.0);
     var clip_cov = 1.0;
     if ((q.flags & 32u) != 0u) {
@@ -274,7 +292,7 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         if (vc <= 0.0005) { discard; }
         return fill * vc;
     }
-    // Radial Gaussian glow (kind 4): rect = center/half-extents, fill = peak premul linear sRGB, shadow.x = sigma.
+    // Radial Gaussian glow (kind 4): rect = center/half-extents, fill = peak premul sRGB, shadow.x = sigma.
     if (q.kind == 4u) {
         let ur = p / max(half_sz, vec2<f32>(1e-4));
         let d2 = dot(ur, ur);
@@ -286,7 +304,7 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         let fall = clamp((exp(-k * d2) - edge) / max(1.0 - edge, 1e-5), 0.0, 1.0) * (1.0 - d2);
         let out_col = fill * (fall * clip_cov);
         if (out_col.a <= 0.0005) { discard; }
-        return vec4<f32>(ign_dither_srgb(in.pos.xy, out_col), out_col.a);
+        return dithered(in.pos.xy, out_col);
     }
     // Glass (kind 2 a surface, kind 3 a pill), lit as mac/shaders.metal.inc lights it. border: rim width,
     // glow spread, glow strength; shadow: rim sheen, corner catch-light, top-down wash.
@@ -294,7 +312,7 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         if (fill_cov <= 0.0005) { discard; }
         let rim = f16x4(q.border);
         let lit = f16x4(q.shadow);
-        let rim_ink = f16x4(q.second_ink);
+        let rim_ink = in.second_ink;
         let pill = q.kind == 3u;
         // A C-infinity smooth two-sided outward normal inside the rounded rect (max_rad prevents midline steps on asymmetric radii).
         let k = min(vec2<f32>(max(max_rad * 1.25, 12.0)), max(half_sz * 0.85, vec2<f32>(2.0)));
@@ -338,7 +356,7 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         }
         col = col * clip_cov;
         if (col.a <= 0.0005) { discard; }
-        return vec4<f32>(ign_dither_srgb(in.pos.xy, col), col.a);
+        return dithered(in.pos.xy, col);
     }
     // Rounded 2-stop linear gradient (kind 5): fill -> second_ink, shadow.x > 0.5 vertical,
     // border.x + shadow.y optional inner rim.
@@ -349,7 +367,7 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         let tx = clamp((in.pt.x - q.rect.x) / max(q.rect.z, 1.0), 0.0, 1.0);
         let ty = clamp((in.pt.y - q.rect.y) / max(q.rect.w, 1.0), 0.0, 1.0);
         let t = select(tx, ty, gsh.x > 0.5);
-        let grad = mix(fill, f16x4(q.second_ink), t);
+        let grad = mix(fill, in.second_ink, t);
         var ra = 0.0;
         if (gb.x > 0.01 && gsh.y > 0.001) {
             let ring = clamp(fill_cov - clamp(0.5 - (d + gb.x) / (2.0 * aa), 0.0, 1.0), 0.0, 1.0);
@@ -357,33 +375,33 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         }
         let gcol = (vec4<f32>(ra, ra, ra, ra) + grad * max(fill_cov - ra, 0.0)) * clip_cov;
         if (gcol.a <= 0.0005) { discard; }
-        return vec4<f32>(ign_dither_srgb(in.pos.xy, gcol), gcol.a);
+        return dithered(in.pos.xy, gcol);
     }
-    // 1. Wallace analytical Gaussian box shadow (drawn outside and behind the box).
-    var out_col = vec4<f32>(0.0);
+    // Termy: shadow, fill and border composite as in Rune. The blur is twice the Gaussian's sigma.
     let shadow = f16x4(q.shadow);
-    let has_shadow = shadow.x > 0.01 && shadow.w > 0.001;
-    if (has_shadow) {
-        let sp = p - vec2<f32>(0.0, shadow.y);
-        out_col = vec4<f32>(0.0, 0.0, 0.0, shadow_rounded_box(sp, half_sz, shadow_corner_radius(sp, r4, shadow.x), shadow.x, max_rad <= 0.01) * shadow.w);
+    var under = 0.0;
+    if (shadow.x > 0.01 && shadow.w > 0.001) {
+        let sp = (p - vec2<f32>(0.0, shadow.y)) * u.scale;
+        let radii = min(max(r4, vec4<f32>(0.0)), vec4<f32>(min(half_sz.x, half_sz.y))) * u.scale;
+        under = box_shadow(sp, half_sz * u.scale, max(shadow.x * 0.5 * u.scale, 0.01), radii) * shadow.w;
     }
-    // 2. Partition the shared outer SDF coverage between inner border ring and interior fill
-    //    so outer AA is never double-counted, then composite once over the shadow.
-    var bc = vec4<f32>(0.0);
     let bw = f16x4(q.border).x;
-    let ink = f16x4(q.second_ink);
-    if (bw > 0.01 && ink.w > 0.001) {
-        let inner_cov = clamp(0.5 - (d + bw) / (2.0 * aa), 0.0, 1.0);
-        bc = ink * clamp(fill_cov - inner_cov, 0.0, 1.0);
+    let edge = in.second_ink;
+    var over = fill * fill_cov;
+    if (bw > 0.01 && edge.a > 0.001) {
+        // The fill runs under the border to the outer edge, but only halfway under an opaque one on
+        // a rounded box, so no fill fringes the soft outer edge.
+        let ring = max(fill_cov - clamp(0.5 - (d + bw) / (2.0 * aa), 0.0, 1.0), 0.0);
+        let shrink = max_rad > 0.01 && edge.a > 0.999;
+        let fill_under = select(fill_cov, clamp(0.5 - (d + bw * 0.5) / (2.0 * aa), 0.0, 1.0), shrink);
+        over = edge * ring + fill * (fill_under * (1.0 - edge.a * ring));
+    } else if (under == 0.0 && fill.a < 1.0) {
+        over = to_bytes(over * clip_cov);
+        if (over.a <= 0.0) { discard; }
+        return over;
     }
-    let quad_col = bc + fill * max(fill_cov - bc.a, 0.0);
-    out_col = quad_col + out_col * (1.0 - clamp(quad_col.a, 0.0, 1.0));
-    out_col = out_col * clip_cov;
+    let out_col = (over + vec4<f32>(0.0, 0.0, 0.0, under * (1.0 - over.a))) * clip_cov;
     if (out_col.a <= 0.0005) { discard; }
-    // A constant fill has no ramp to band; dither only where the shadow ramp is visible.
-    if (has_shadow && quad_col.a < 1.0) {
-        out_col = vec4<f32>(ign_dither_srgb(in.pos.xy, out_col), out_col.a);
-    }
     return out_col;
 }
 
@@ -428,6 +446,7 @@ struct GlyphVOut {
     // How far right of and below the pixel grid the glyph sits, 0..1 pixels: zero for text at rest.
     @location(5) @interpolate(flat) frac: vec2<f32>,
     @location(6) @interpolate(flat) size: vec2<f32>,
+    @location(7) @interpolate(flat) exponent: f32,
 }
 
 // Corner vid of the two triangles (0,0) (1,0) (0,1) and (1,0) (1,1) (0,1) covering a unit square.
@@ -452,39 +471,19 @@ fn glyph_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) 
     out.pt = (px0 + out.cell) / max(u.scale, 1e-4);
     out.pos = to_ndc(out.pt);
     out.uv = unpack2x16float(g.uv_pos) + o * uvs + o * grow * (uvs / max(sz, vec2<f32>(1.0)));
-    out.color = f16x4(g.color);
+    out.color = ink(g.color);
+    out.exponent = text_exponent(out.color);
     out.clip_ix = g.clip_ix;
     out.frac = frac;
     out.size = sz;
     return out;
 }
 
-fn txb_srgb_encode(l: f32) -> f32 {
-    return select(1.055 * pow(max(l, 0.0031308), 1.0 / 2.4) - 0.055, l * 12.92, l <= 0.0031308);
-}
-
-fn txb_srgb_decode(c: f32) -> f32 {
-    return select(pow(max(c + 0.055, 0.09545) / 1.055, 2.4), c / 12.92, c <= 0.04045);
-}
-
-fn txb_srgb_cov(a: f32, ink_lin: f32, ink_srgb: f32, bg_srgb: f32) -> f32 {
-    let bg_lin = txb_srgb_decode(bg_srgb);
-    let denom = ink_lin - bg_lin;
-    if (abs(denom) < 0.02) { return a; }
-    let target_lin = txb_srgb_decode(mix(bg_srgb, ink_srgb, a));
-    return clamp((target_lin - bg_lin) / denom, 0.0, 1.0);
-}
-
-// Linear-light *_sRGB coverage transfer (matches mac/shaders.metal.inc): analytical IEC 61966-2-1
-// sRGB-blend inverse across light backdrops (pol == 1) and dark backdrops (pol == 2).
-fn txb_text_coverage(cov: f32, luminance: f32, pol: u32) -> f32 {
-    let a = clamp(cov, 0.0, 1.0);
-    let ink_lin = clamp(luminance, 0.0, 1.0);
-    let ink_srgb = txb_srgb_encode(ink_lin);
-    if (pol == 1u) { return txb_srgb_cov(a, ink_lin, ink_srgb, 0.94); }
-    if (pol == 2u) { return txb_srgb_cov(a, ink_lin, ink_srgb, 0.06); }
-    let t = smoothstep(0.35, 0.65, ink_srgb);
-    return mix(txb_srgb_cov(a, ink_lin, ink_srgb, 0.94), txb_srgb_cov(a, ink_lin, ink_srgb, 0.06), t);
+// Rune's text gamma on Linux (coverage_exponent): coverage to a power that falls from 1.02 for black
+// text to 0.83 for white, by the luma of the encoded colour.
+fn text_exponent(c: vec4<f32>) -> f32 {
+    let luma = clamp(dot(c.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)) / max(c.a, 1e-6), 0.0, 1.0);
+    return mix(1.02, 0.83, luma);
 }
 
 @fragment
@@ -526,19 +525,14 @@ fn glyph_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
         cov = mix(mix(c00, c10, in.frac.x), mix(c01, c11, in.frac.x), in.frac.y);
     }
     if (cov <= 0.002) { discard; }
-    // Unpremultiply the linear run colour to judge polarity, then apply polarity-aware coverage.
-    let lin = in.color;
-    let alpha = max(lin.a, 1e-6);
-    let luminance = clamp(dot(lin.rgb / alpha, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-    let boosted = txb_text_coverage(cov, luminance, pol) * coverage_scale;
-    if (boosted <= 0.002) { discard; }
-    return lin * boosted;
+    return to_bytes(in.color * (pow(cov, in.exponent) * coverage_scale));
 }
 
 struct StrokeVOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) pt: vec2<f32>,
     @location(1) @interpolate(flat) iid: u32,
+    @location(2) @interpolate(flat) ink: vec4<f32>,
 }
 
 // One stroke instance covers its curve's bounding box plus a point of feather; the fragment shader
@@ -565,6 +559,7 @@ fn stroke_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32)
     out.pt = corners[vid];
     out.pos = to_ndc(out.pt);
     out.iid = iid;
+    out.ink = ink(s.ink);
     return out;
 }
 
@@ -629,9 +624,11 @@ fn bezier_t_for_s(a: vec2<f32>, b: vec2<f32>, total: f32, s_norm: f32) -> f32 {
 @fragment
 fn stroke_fs(in: StrokeVOut) -> @location(0) vec4<f32> {
     let s = strokes[in.iid];
-    let hw = s.end_w.z;
+    // Termy: soft over one pixel, and a line thinner than a pixel is a fainter pixel, as in Rune.
+    let aa = 1.0 / max(u.scale, 1.0);
+    let hw = max(s.end_w.z, 0.5 * aa);
+    let weight = min(2.0 * s.end_w.z / aa, 1.0);
     let len = s.end_w.w;
-    let aa = 0.75 / max(u.scale, 1.0);
     var clip_cov = 1.0;
     let cix = s.info.x;
     if (cix != 0xFFFFFFFFu && cix < arrayLength(&clips)) {
@@ -737,7 +734,7 @@ fn stroke_fs(in: StrokeVOut) -> @location(0) vec4<f32> {
             }
         }
     }
-    let cov = clamp((hw + 0.5 * aa - d) / max(aa, 1e-4), 0.0, 1.0) * clip_cov;
+    let cov = clamp((hw + 0.5 * aa - d) / aa, 0.0, 1.0) * weight * clip_cov;
     if (cov <= 0.002) { discard; }
     var fade = 1.0;
     if (feather > 0.01) {
@@ -749,12 +746,11 @@ fn stroke_fs(in: StrokeVOut) -> @location(0) vec4<f32> {
         let duty = f32(s.info.y) / 255.0;
         if (fract(t * len / period) > duty) { discard; }
     }
-    let ink = f16x4(s.ink);
-    let a = ink.a * cov * fade;
+    let a = in.ink.a * cov * fade;
     if (a <= 0.0005) { discard; }
-    var out_col = vec4<f32>(ink.rgb * cov * fade, a);
+    var out_col = vec4<f32>(in.ink.rgb * cov * fade, a);
     if (feather > 0.01) {
-        out_col = vec4<f32>(ign_dither_srgb(in.pos.xy, out_col), a);
+        out_col = dithered(in.pos.xy, out_col);
     }
     return out_col;
 }
@@ -764,6 +760,7 @@ struct ImageVOut {
     @location(0) pt: vec2<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) @interpolate(flat) iid: u32,
+    @location(3) @interpolate(flat) tint: vec4<f32>,
 }
 
 // One image instance is its rect as two triangles, its texture coordinates spread across it.
@@ -776,10 +773,26 @@ fn image_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) 
     out.pos = to_ndc(out.pt);
     out.uv = mix(m.uv.xy, m.uv.zw, o);
     out.iid = iid;
+    out.tint = ink(m.tint);
     return out;
 }
 
-// The texture holds straight-alpha sRGB texels the sampler reads back linear: premultiply, then tint.
+// The texture holds straight-alpha sRGB. Each texel is premultiplied before filtering, so a clear
+// neighbour does not darken an edge.
+fn image_texel(t: vec2<i32>) -> vec4<f32> {
+    let hi = vec2<i32>(textureDimensions(image_tex)) - vec2<i32>(1);
+    let c = textureLoad(image_tex, clamp(t, vec2<i32>(0), hi), 0);
+    return vec4<f32>(c.rgb * c.a, c.a);
+}
+
+fn image_sample(uv: vec2<f32>) -> vec4<f32> {
+    let p = uv * vec2<f32>(textureDimensions(image_tex)) - vec2<f32>(0.5);
+    let f = fract(p);
+    let t = vec2<i32>(floor(p));
+    return mix(mix(image_texel(t), image_texel(t + vec2<i32>(1, 0)), f.x),
+               mix(image_texel(t + vec2<i32>(0, 1)), image_texel(t + vec2<i32>(1, 1)), f.x), f.y);
+}
+
 @fragment
 fn image_fs(in: ImageVOut) -> @location(0) vec4<f32> {
     let m = images[in.iid];
@@ -792,8 +805,7 @@ fn image_fs(in: ImageVOut) -> @location(0) vec4<f32> {
     } else if (clipped(m.clip, in.pt)) {
         discard;
     }
-    let c = textureSampleLevel(image_tex, image_samp, in.uv, 0.0);
-    let out_col = vec4<f32>(c.rgb * c.a, c.a) * f16x4(m.tint) * clip_cov;
+    let out_col = image_sample(in.uv) * in.tint * clip_cov;
     if (out_col.a <= 0.0005) { discard; }
     return out_col;
 }
@@ -831,21 +843,33 @@ fn tri_edge_cov(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, c: vec2<f32>, sharp: b
     return clamp(d + 0.5, 0.0, 1.0);
 }
 
+struct TriVOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) pt: vec2<f32>,
+    @location(1) @interpolate(flat) iid: u32,
+    @location(2) @interpolate(flat) ink_a: vec4<f32>,
+    @location(3) @interpolate(flat) ink_b: vec4<f32>,
+    @location(4) @interpolate(flat) ink_c: vec4<f32>,
+}
+
 // The triangle's bounding box and a point and a half around it, for the soft half of each edge.
 @vertex
-fn tri_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> QuadVOut {
+fn tri_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> TriVOut {
     let t = triangles[iid];
     let lo = min(t.a, min(t.b, t.c)) - vec2<f32>(1.5);
     let hi = max(t.a, max(t.b, t.c)) + vec2<f32>(1.5);
-    var out: QuadVOut;
+    var out: TriVOut;
     out.pt = mix(lo, hi, unit_quad(vid));
     out.pos = to_ndc(out.pt);
     out.iid = iid;
+    out.ink_a = ink(t.ink_a);
+    out.ink_b = ink(t.ink_b);
+    out.ink_c = ink(t.ink_c);
     return out;
 }
 
 @fragment
-fn tri_fs(in: QuadVOut) -> @location(0) vec4<f32> {
+fn tri_fs(in: TriVOut) -> @location(0) vec4<f32> {
     let t = triangles[in.iid];
     var clip_cov = 1.0;
     let slot = t.info.x & 0xffffu;
@@ -869,5 +893,5 @@ fn tri_fs(in: QuadVOut) -> @location(0) vec4<f32> {
     let wc = ((b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)) / area;
     var w = max(vec3<f32>(wa, 1.0 - wa - wc, wc), vec3<f32>(0.0));
     w = w / max(w.x + w.y + w.z, 1e-6);
-    return (f16x4(t.ink_a) * w.x + f16x4(t.ink_b) * w.y + f16x4(t.ink_c) * w.z) * cov;
+    return (in.ink_a * w.x + in.ink_b * w.y + in.ink_c * w.z) * cov;
 }

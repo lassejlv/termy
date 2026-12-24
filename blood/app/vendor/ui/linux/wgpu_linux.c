@@ -91,7 +91,6 @@ struct UiGpu {
     WGPUTexture         color_tex;
     WGPUTextureView     color_view;
     WGPUSampler         nearest;
-    WGPUSampler         linear;
     WGPUBindGroup       frame_bg;
     Image               images[MAX_IMAGES + UI_MAX_EXTERNAL];
     // Headless: the offscreen target every frame draws into and save_png reads.
@@ -99,7 +98,7 @@ struct UiGpu {
     WGPUTextureView     target_view;
     WGPUBuffer          readback_buf;
     uint64_t            readback_cap;
-    // The swapchain's own format, and the sRGB format the pipelines draw through views of it.
+    // The swapchain's own format, and the plain one the pipelines draw through views of it.
     WGPUTextureFormat   surface_fmt;
     WGPUTextureFormat   view_fmt;
     WGPUCompositeAlphaMode alpha_mode;
@@ -139,15 +138,6 @@ static uint64_t now_ns(void) {
 static float srgb_to_lin(uint8_t c) {
     float s = (float)c / 255.0f;
     return s <= 0.04045f ? s / 12.92f : powf((s + 0.055f) / 1.055f, 2.4f);
-}
-
-static uint8_t lin_to_srgb_u8(float c) {
-    if (!(c > 0.0f)) return 0u;
-    if (c >= 1.0f) return 255u;
-    float s = c <= 0.0031308f ? c * 12.92f : 1.055f * powf(c, 1.0f / 2.4f) - 0.055f;
-    if (!(s > 0.0f)) return 0u;
-    if (s >= 1.0f) return 255u;
-    return (uint8_t)roundf(s * 255.0f);
 }
 
 // Heap-allocated 2-owner wait states (refs = 2: caller + callback) for AllowSpontaneous callbacks.
@@ -277,28 +267,29 @@ static WGPUBuffer make_buffer(UiGpu *g, WGPUBufferUsage usage, uint64_t size) {
     return wgpuDeviceCreateBuffer(g->device, &bd);
 }
 
-static WGPUTextureFormat srgb_of(WGPUTextureFormat f) {
-    if (f == WGPUTextureFormat_BGRA8Unorm) return WGPUTextureFormat_BGRA8UnormSrgb;
-    if (f == WGPUTextureFormat_RGBA8Unorm) return WGPUTextureFormat_RGBA8UnormSrgb;
+static WGPUTextureFormat unorm_of(WGPUTextureFormat f) {
+    if (f == WGPUTextureFormat_BGRA8UnormSrgb) return WGPUTextureFormat_BGRA8Unorm;
+    if (f == WGPUTextureFormat_RGBA8UnormSrgb) return WGPUTextureFormat_RGBA8Unorm;
     return f;
 }
 
-// Picks the swapchain format (an sRGB one, or an 8-bit one drawn through an sRGB view of it) and
+// Termy: picks the swapchain format (a plain 8-bit one, or an sRGB one drawn through a plain view of
+// it, so blending happens in encoded sRGB as in Rune) and
 // an opaque alpha mode, before any pipeline is made for that format.
 static void choose_surface_format(UiGpu *g) {
     WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT;
     if (wgpuSurfaceGetCapabilities(g->surface, g->adapter, &caps) != WGPUStatus_Success) return;
     WGPUTextureFormat pick = WGPUTextureFormat_Undefined;
     for (size_t i = 0; i < caps.formatCount && pick == WGPUTextureFormat_Undefined; i++) {
-        if (caps.formats[i] == WGPUTextureFormat_BGRA8UnormSrgb || caps.formats[i] == WGPUTextureFormat_RGBA8UnormSrgb) pick = caps.formats[i];
+        if (caps.formats[i] == WGPUTextureFormat_BGRA8Unorm || caps.formats[i] == WGPUTextureFormat_RGBA8Unorm) pick = caps.formats[i];
     }
     for (size_t i = 0; i < caps.formatCount && pick == WGPUTextureFormat_Undefined; i++) {
-        if (srgb_of(caps.formats[i]) != caps.formats[i]) pick = caps.formats[i];
+        if (unorm_of(caps.formats[i]) != caps.formats[i]) pick = caps.formats[i];
     }
     if (pick == WGPUTextureFormat_Undefined && caps.formatCount > 0) pick = caps.formats[0];
     if (pick != WGPUTextureFormat_Undefined) {
         g->surface_fmt = pick;
-        g->view_fmt = srgb_of(pick);
+        g->view_fmt = unorm_of(pick);
     }
     g->alpha_mode = WGPUCompositeAlphaMode_Auto;
     for (size_t i = 0; i < caps.alphaModeCount; i++) {
@@ -376,14 +367,13 @@ static bool make_pipelines(UiGpu *g) {
     fd.entryCount = 10; fd.entries = fe;
     g->frame_bgl = wgpuDeviceCreateBindGroupLayout(g->device, &fd);
 
-    // Group 1, images only: the image's texture and a linear sampler.
-    WGPUBindGroupLayoutEntry ie[2];
+    // Group 1, images only: the image's texture.
+    WGPUBindGroupLayoutEntry ie[1];
     memset(ie, 0, sizeof(ie));
     ie[0].binding = 0; ie[0].visibility = WGPUShaderStage_Fragment;
     ie[0].texture.sampleType = WGPUTextureSampleType_Float; ie[0].texture.viewDimension = WGPUTextureViewDimension_2D;
-    ie[1].binding = 1; ie[1].visibility = WGPUShaderStage_Fragment; ie[1].sampler.type = WGPUSamplerBindingType_Filtering;
     WGPUBindGroupLayoutDescriptor id = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    id.entryCount = 2; id.entries = ie;
+    id.entryCount = 1; id.entries = ie;
     g->image_bgl = wgpuDeviceCreateBindGroupLayout(g->device, &id);
     if (!g->frame_bgl || !g->image_bgl) return false;
 
@@ -426,7 +416,7 @@ static bool make_resources(UiGpu *g) {
     g->atlas_view = g->atlas_tex ? wgpuTextureCreateView(g->atlas_tex, NULL) : NULL;
 
     ad.size = (WGPUExtent3D){ UI_COLOR_ATLAS_DIM, UI_COLOR_ATLAS_DIM, 1 };
-    ad.format = WGPUTextureFormat_RGBA8UnormSrgb;
+    ad.format = WGPUTextureFormat_RGBA8Unorm;
     g->color_tex = wgpuDeviceCreateTexture(g->device, &ad);
     g->color_view = g->color_tex ? wgpuTextureCreateView(g->color_tex, NULL) : NULL;
     if (!g->color_view) return false;
@@ -436,9 +426,7 @@ static bool make_resources(UiGpu *g) {
     sd.addressModeV = WGPUAddressMode_ClampToEdge;
     sd.magFilter = WGPUFilterMode_Nearest; sd.minFilter = WGPUFilterMode_Nearest;
     g->nearest = wgpuDeviceCreateSampler(g->device, &sd);
-    sd.magFilter = WGPUFilterMode_Linear; sd.minFilter = WGPUFilterMode_Linear;
-    g->linear = wgpuDeviceCreateSampler(g->device, &sd);
-    if (!g->atlas_view || !g->nearest || !g->linear) return false;
+    if (!g->atlas_view || !g->nearest) return false;
 
     WGPUBindGroupEntry be[10];
     memset(be, 0, sizeof(be));
@@ -470,8 +458,8 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     g->height_pt = height_pt > 0 ? height_pt : 1u;
     g->scale = (isfinite(scale) && scale >= 0.25f) ? scale : 1.0f;
     g->headless = !surf || surf->kind == UI_SURFACE_HEADLESS;
-    g->surface_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
-    g->view_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
+    g->surface_fmt = WGPUTextureFormat_BGRA8Unorm;
+    g->view_fmt = WGPUTextureFormat_BGRA8Unorm;
 
     WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
     g->instance = wgpuCreateInstance(&idesc);
@@ -617,7 +605,7 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
     td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
     td.size = (WGPUExtent3D){ w, h, 1 };
-    td.format = WGPUTextureFormat_RGBA8UnormSrgb;
+    td.format = WGPUTextureFormat_RGBA8Unorm;
     Image im = { .tex = wgpuDeviceCreateTexture(g->device, &td) };
     if (!im.tex) return 0;
     WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
@@ -628,12 +616,11 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
     WGPUExtent3D ext = { w, h, 1 };
     wgpuQueueWriteTexture(g->queue, &dst, rgba, (size_t)w * h * 4u, &lay, &ext);
     im.view = wgpuTextureCreateView(im.tex, NULL);
-    WGPUBindGroupEntry be[2];
+    WGPUBindGroupEntry be[1];
     memset(be, 0, sizeof(be));
     be[0].binding = 0; be[0].textureView = im.view;
-    be[1].binding = 1; be[1].sampler = g->linear;
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = g->image_bgl; bgd.entryCount = 2; bgd.entries = be;
+    bgd.layout = g->image_bgl; bgd.entryCount = 1; bgd.entries = be;
     im.group = im.view ? wgpuDeviceCreateBindGroup(g->device, &bgd) : NULL;
     if (!im.group) { drop_image(&im); return 0; }
     drop_image(&g->images[slot]);
@@ -1053,7 +1040,7 @@ uint64_t ui_gpu_render_scene(
     ca.view = view;
     ca.loadOp = WGPULoadOp_Clear;
     ca.storeOp = WGPUStoreOp_Store;
-    ca.clearValue = g->post_next ? (WGPUColor){0} : (WGPUColor){ srgb_to_lin(22), srgb_to_lin(22), srgb_to_lin(24), 1.0 };
+    ca.clearValue = g->post_next ? (WGPUColor){0} : (WGPUColor){ 22.0 / 255.0, 22.0 / 255.0, 24.0 / 255.0, 1.0 };
     WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
     rpd.colorAttachmentCount = 1;
     rpd.colorAttachments = &ca;
@@ -1409,7 +1396,7 @@ uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap) {
         return 0uLL;
     }
 
-    bool bgra = g->view_fmt == WGPUTextureFormat_BGRA8UnormSrgb || g->view_fmt == WGPUTextureFormat_BGRA8Unorm;
+    bool bgra = g->view_fmt == WGPUTextureFormat_BGRA8Unorm;
     if (bgra && (uint64_t)bpr == tight_bpr) {
         memcpy(dst, mapped, (size_t)tight_total);
     } else if (bgra) {
@@ -1443,29 +1430,13 @@ bool ui_gpu_save_png(UiGpu *g, const char *path) {
         free(px);
         return false;
     }
-    // ui_gpu_read_pixels returns tight BGRA linear-premultiplied texels (sRGB-encoded when view_fmt
-    // is *_sRGB, or raw linear when unorm). Un-premultiply in linear space and encode to straight
-    // gamma-sRGB RGBA8 so translucent pixels are neither darkened nor blown out.
-    bool is_srgb = g->view_fmt == WGPUTextureFormat_BGRA8UnormSrgb ||
-                   g->view_fmt == WGPUTextureFormat_RGBA8UnormSrgb;
+    // Termy: BGRA, premultiplied in encoded sRGB, to the PNG's straight RGBA.
     for (size_t i = 0; i < (size_t)total; i += 4u) {
-        uint8_t bl = px[i + 0u];
-        uint8_t gr = px[i + 1u];
-        uint8_t r  = px[i + 2u];
-        uint8_t al = px[i + 3u];
-        if (al == 0u) {
-            px[i + 0u] = 0u; px[i + 1u] = 0u; px[i + 2u] = 0u; px[i + 3u] = 0u;
-        } else if (al == 255u && is_srgb) {
-            px[i + 0u] = r; px[i + 1u] = gr; px[i + 2u] = bl; px[i + 3u] = 255u;
-        } else {
-            float af = (float)al / 255.0f;
-            float rl = is_srgb ? srgb_to_lin(r)  : ((float)r  / 255.0f);
-            float gl = is_srgb ? srgb_to_lin(gr) : ((float)gr / 255.0f);
-            float bll = is_srgb ? srgb_to_lin(bl) : ((float)bl / 255.0f);
-            px[i + 0u] = lin_to_srgb_u8(rl / af);
-            px[i + 1u] = lin_to_srgb_u8(gl / af);
-            px[i + 2u] = lin_to_srgb_u8(bll / af);
-            px[i + 3u] = al;
+        uint32_t al = px[i + 3u];
+        uint8_t bgr[3] = { px[i], px[i + 1u], px[i + 2u] };
+        for (size_t c = 0; c < 3u; c++) {
+            uint32_t v = al ? (bgr[2u - c] * 255u + al / 2u) / al : 0u;
+            px[i + c] = (uint8_t)(v > 255u ? 255u : v);
         }
     }
     bool ok = write_png(path, px, g->px_w, g->px_h);
@@ -1493,7 +1464,6 @@ void ui_gpu_destroy(UiGpu *g) {
     if (g->target_view) wgpuTextureViewRelease(g->target_view);
     if (g->target_tex) wgpuTextureRelease(g->target_tex);
     if (g->frame_bg) wgpuBindGroupRelease(g->frame_bg);
-    if (g->linear) wgpuSamplerRelease(g->linear);
     if (g->nearest) wgpuSamplerRelease(g->nearest);
     if (g->color_view) wgpuTextureViewRelease(g->color_view);
     if (g->color_tex) wgpuTextureRelease(g->color_tex);
