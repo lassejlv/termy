@@ -33,7 +33,7 @@ pub fn termy_terminal_viewport_line(t: u64, y: u16) -> u64 {
 
 priv fn terminal_viewport_line(t: u64, y: u16) -> u64 needs { Shim } fails { Error } {
     let t = attached(t)?
-    std.hot.with_box<TermyTerminal, u64>(t, { h => if y < h.terminal.rows() { h.terminal.viewport_line(y) } else { 0 } })
+    std.hot.with_box<Vec<TermyTerminal>, u64>(t, { h => if y < h[0].terminal.rows() { h[0].terminal.viewport_line(y) } else { 0 } })
 }
 
 @export("termy_selection_start")
@@ -44,9 +44,9 @@ pub fn termy_selection_start(t: u64, line: u64, col: u16, selection_mode: u32) -
 priv fn selection_start(t: u64, line: u64, col: u16, selection_mode: u32) needs { Shim } fails { Error } {
     let mode = mode(selection_mode)?
     let t = attached(t)?
-    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
-        h.end_loans()
-        h.terminal.select(engine.search.Point { line, col }, mode)
+    std.hot.with_box_mut<Vec<TermyTerminal>, ()>(t) { mut h =>
+        h[0].end_loans()
+        h[0].terminal.select(engine.search.Point { line, col }, mode)
     }
 }
 
@@ -57,9 +57,9 @@ pub fn termy_selection_update(t: u64, line: u64, col: u16) -> u32 {
 
 priv fn selection_update(t: u64, line: u64, col: u16) needs { Shim } fails { Error } {
     let t = attached(t)?
-    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
-        h.end_loans()
-        h.terminal.select_to(engine.search.Point { line, col })
+    std.hot.with_box_mut<Vec<TermyTerminal>, ()>(t) { mut h =>
+        h[0].end_loans()
+        h[0].terminal.select_to(engine.search.Point { line, col })
     }
 }
 
@@ -70,16 +70,16 @@ pub fn termy_selection_clear(t: u64) -> u32 {
 
 priv fn selection_clear(t: u64) needs { Shim } fails { Error } {
     let t = attached(t)?
-    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
-        h.end_loans()
-        h.terminal.clear_selection()
+    std.hot.with_box_mut<Vec<TermyTerminal>, ()>(t) { mut h =>
+        h[0].end_loans()
+        h[0].terminal.clear_selection()
     }
 }
 
 @export("termy_selection_mode")
 pub fn termy_selection_mode(t: u64) -> u32 {
     let r: u32 = TERMY_SELECTION_NONE
-    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<TermyTerminal, u32>(t, { h => mode_of(h.terminal.selection()) }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
+    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<Vec<TermyTerminal>, u32>(t, { h => mode_of(h[0].terminal.selection()) }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
     r
 }
 
@@ -100,7 +100,7 @@ pub fn termy_selection_range(t: u64, start: Option<std.ffi.MutPtr<TermyPoint>>, 
 
 priv fn selection_range(t: u64, start: Option<std.ffi.MutPtr<TermyPoint>>, end: Option<std.ffi.MutPtr<TermyPoint>>) needs { std.Unsafe } fails { Error } {
     let t = attached(t)?
-    let .Some(selection) = std.hot.with_box<TermyTerminal, Option<engine.selection.Selection>>(t, { h => h.terminal.selection() }) else { fail Error.not_found() }
+    let .Some(selection) = std.hot.with_box<Vec<TermyTerminal>, Option<engine.selection.Selection>>(t, { h => h[0].terminal.selection() }) else { fail Error.not_found() }
     let (a, b) = selection.range() ?? fail Error.not_found()
     write(start, TermyPoint.of(a))?
     write(end, TermyPoint.of(b))?
@@ -115,7 +115,7 @@ pub fn termy_selection_contains(t: u64, line: u64, col: u16) -> bool {
 
 priv fn selection_contains(t: u64, line: u64, col: u16) -> bool needs { Shim } fails { Error } {
     let t = attached(t)?
-    let .Some(selection) = std.hot.with_box<TermyTerminal, Option<engine.selection.Selection>>(t, { h => h.terminal.selection() }) else { return false }
+    let .Some(selection) = std.hot.with_box<Vec<TermyTerminal>, Option<engine.selection.Selection>>(t, { h => h[0].terminal.selection() }) else { return false }
     selection.contains(engine.search.Point { line, col })
 }
 
@@ -126,7 +126,7 @@ pub fn termy_selection_text(t: u64, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, l
 
 priv fn selection_text(t: u64, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
     let t = attached(t)?
-    let text = std.hot.with_box<TermyTerminal, str>(t, { h => h.terminal.selection_text() })
+    let text = std.hot.with_box<Vec<TermyTerminal>, str>(t, { h => h[0].terminal.selection_text() })
     copy_out(text, buf, cap, len)?
 }
 
@@ -138,8 +138,8 @@ pub fn termy_selection_set_word_separators(t: u64, separators: Option<std.ffi.Pt
 priv fn selection_set_word_separators(t: u64, separators: Option<std.ffi.Ptr<u8>>, len: u64) needs { Shim } fails { Error } {
     let separators = utf8(separators, len)?
     let t = attached(t)?
-    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
-        h.end_loans()
-        h.terminal.set_word_separators(separators)
+    std.hot.with_box_mut<Vec<TermyTerminal>, ()>(t) { mut h =>
+        h[0].end_loans()
+        h[0].terminal.set_word_separators(separators)
     }
 }

@@ -379,44 +379,48 @@ priv fn key_event(event: Option<std.ffi.Ptr<TermyKeyEvent>>) -> KeyInput needs {
 
 priv fn KeyInput.event(k: KeyInput) -> engine.input.KeyEvent { k.ev.with_text(k.text) }
 
+/// Where an encoder writes, from outside `Shim.call`, with room for any key. Rust reuses one buffer
+/// a thread.
+priv fn scratch() -> Vec<u8> { Vec.with_capacity(128) }
+
 @export("termy_encode_key")
 pub fn termy_encode_key(event: Option<std.ffi.Ptr<TermyKeyEvent>>, modes: Option<std.ffi.Ptr<TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) -> u32 {
-    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try encode_key(event, modes, buf, cap, len)) }, std.ffi.Ctx.null()) }
+    let out = scratch()
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try encode_key(event, modes, buf, cap, len, mut out)) }, std.ffi.Ctx.null()) }
 }
 
-priv fn encode_key(event: Option<std.ffi.Ptr<TermyKeyEvent>>, modes: Option<std.ffi.Ptr<TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+priv fn encode_key(event: Option<std.ffi.Ptr<TermyKeyEvent>>, modes: Option<std.ffi.Ptr<TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>, mut out: Vec<u8>) needs { Shim, std.Unsafe } fails { Error } {
     let input = key_event(event)?
     let modes = read(modes)?.to_engine()?
-    let out: Vec<u8> = []
     engine.input.encode_key(input.event(), modes, mut out)
     copy_out(out, buf, cap, len)?
 }
 
 @export("termy_encode_mouse")
 pub fn termy_encode_mouse(event: Option<std.ffi.Ptr<TermyMouseEvent>>, modes: Option<std.ffi.Ptr<TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) -> u32 {
-    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try encode_mouse(event, modes, buf, cap, len)) }, std.ffi.Ctx.null()) }
+    let out = scratch()
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try encode_mouse(event, modes, buf, cap, len, mut out)) }, std.ffi.Ctx.null()) }
 }
 
-priv fn encode_mouse(event: Option<std.ffi.Ptr<TermyMouseEvent>>, modes: Option<std.ffi.Ptr<TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+priv fn encode_mouse(event: Option<std.ffi.Ptr<TermyMouseEvent>>, modes: Option<std.ffi.Ptr<TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>, mut out: Vec<u8>) needs { Shim, std.Unsafe } fails { Error } {
     let event = read(event)?.to_engine()?
     let modes = read(modes)?.to_engine()?
-    let out: Vec<u8> = []
     let _ = engine.input.encode_mouse(event, modes, mut out)
     copy_out(out, buf, cap, len)?
 }
 
 @export("termy_encode_mouse_tracked")
 pub fn termy_encode_mouse_tracked(tracker: Option<std.ffi.MutPtr<TermyMouseTracker>>, event: Option<std.ffi.Ptr<TermyMouseEvent>>, modes: Option<std.ffi.Ptr<TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) -> u32 {
-    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try encode_mouse_tracked(tracker, event, modes, buf, cap, len)) }, std.ffi.Ctx.null()) }
+    let out = scratch()
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try encode_mouse_tracked(tracker, event, modes, buf, cap, len, mut out)) }, std.ffi.Ctx.null()) }
 }
 
-priv fn encode_mouse_tracked(tracker: Option<std.ffi.MutPtr<TermyMouseTracker>>, event: Option<std.ffi.Ptr<TermyMouseEvent>>, modes: Option<std.ffi.Ptr<TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+priv fn encode_mouse_tracked(tracker: Option<std.ffi.MutPtr<TermyMouseTracker>>, event: Option<std.ffi.Ptr<TermyMouseEvent>>, modes: Option<std.ffi.Ptr<TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>, mut out: Vec<u8>) needs { Shim, std.Unsafe } fails { Error } {
     let .Some(tracker) = tracker else { fail Error.null() }
     let state = tracker.read()
     let event = read(event)?.to_engine()?
     let modes = read(modes)?.to_engine()?
     let next = engine.input.MouseTracker { last: if state.valid { .Some((state.x, state.y)) } else { .None } }
-    let out: Vec<u8> = []
     let _ = next.encode(event, modes, mut out)
     copy_out(out, buf, cap, len)?
     if next.last is .Some((x, y)) { tracker.write(TermyMouseTracker { valid: true, x, y }) }
@@ -424,51 +428,51 @@ priv fn encode_mouse_tracked(tracker: Option<std.ffi.MutPtr<TermyMouseTracker>>,
 
 @export("termy_encode_scroll")
 pub fn termy_encode_scroll(lines: i32, modes: Option<std.ffi.Ptr<TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) -> u32 {
-    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try encode_scroll(lines, modes, buf, cap, len)) }, std.ffi.Ctx.null()) }
+    let out = scratch()
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try encode_scroll(lines, modes, buf, cap, len, mut out)) }, std.ffi.Ctx.null()) }
 }
 
-priv fn encode_scroll(lines: i32, modes: Option<std.ffi.Ptr<TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+priv fn encode_scroll(lines: i32, modes: Option<std.ffi.Ptr<TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>, mut out: Vec<u8>) needs { Shim, std.Unsafe } fails { Error } {
     let modes = read(modes)?.to_engine()?
-    let out: Vec<u8> = []
     let _ = engine.input.encode_scroll(lines, modes, mut out)
     copy_out(out, buf, cap, len)?
 }
 
 @export("termy_encode_paste")
 pub fn termy_encode_paste(text: Option<std.ffi.Ptr<u8>>, text_len: u64, modes: Option<std.ffi.Ptr<TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) -> u32 {
-    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try encode_paste(text, text_len, modes, buf, cap, len)) }, std.ffi.Ctx.null()) }
+    let out = scratch()
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try encode_paste(text, text_len, modes, buf, cap, len, mut out)) }, std.ffi.Ctx.null()) }
 }
 
-priv fn encode_paste(text: Option<std.ffi.Ptr<u8>>, text_len: u64, modes: Option<std.ffi.Ptr<TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+priv fn encode_paste(text: Option<std.ffi.Ptr<u8>>, text_len: u64, modes: Option<std.ffi.Ptr<TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>, mut out: Vec<u8>) needs { Shim, std.Unsafe } fails { Error } {
     let text = utf8(text, text_len)?
     let modes = read(modes)?.to_engine()?
-    let out: Vec<u8> = []
     engine.input.encode_paste(text, modes, mut out)
     copy_out(out, buf, cap, len)?
 }
 
 @export("termy_encode_focus")
 pub fn termy_encode_focus(focused: bool, modes: Option<std.ffi.Ptr<TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) -> u32 {
-    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try encode_focus(focused, modes, buf, cap, len)) }, std.ffi.Ctx.null()) }
+    let out = scratch()
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try encode_focus(focused, modes, buf, cap, len, mut out)) }, std.ffi.Ctx.null()) }
 }
 
-priv fn encode_focus(focused: bool, modes: Option<std.ffi.Ptr<TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+priv fn encode_focus(focused: bool, modes: Option<std.ffi.Ptr<TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>, mut out: Vec<u8>) needs { Shim, std.Unsafe } fails { Error } {
     let modes = read(modes)?.to_engine()?
-    let out: Vec<u8> = []
     engine.input.encode_focus(focused, modes, mut out)
     copy_out(out, buf, cap, len)?
 }
 
 @export("termy_terminal_encode_key")
 pub fn termy_terminal_encode_key(t: u64, event: Option<std.ffi.Ptr<TermyKeyEvent>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) -> u32 {
-    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_encode_key(t, event, buf, cap, len)) }, std.ffi.Ctx.null()) }
+    let out = scratch()
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_encode_key(t, event, buf, cap, len, mut out)) }, std.ffi.Ctx.null()) }
 }
 
-priv fn terminal_encode_key(t: u64, event: Option<std.ffi.Ptr<TermyKeyEvent>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+priv fn terminal_encode_key(t: u64, event: Option<std.ffi.Ptr<TermyKeyEvent>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>, mut out: Vec<u8>) needs { Shim, std.Unsafe } fails { Error } {
     let input = key_event(event)?
     let t = attached(t)?
-    let out: Vec<u8> = []
-    std.hot.with_box<TermyTerminal, ()>(t) { h => h.terminal.encode_key(input.event(), mut out) }
+    std.hot.with_box<Vec<TermyTerminal>, ()>(t) { h => h[0].terminal.encode_key(input.event(), mut out) }
     copy_out(out, buf, cap, len)?
 }
 
@@ -479,20 +483,20 @@ pub fn termy_terminal_unlock_user_defined_keys(t: u64, clear: bool) -> u32 {
 
 priv fn terminal_unlock_user_defined_keys(t: u64, clear: bool) needs { Shim } fails { Error } {
     let t = attached(t)?
-    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
-        h.end_loans()
-        h.terminal.unlock_user_defined_keys(clear)
+    std.hot.with_box_mut<Vec<TermyTerminal>, ()>(t) { mut h =>
+        h[0].end_loans()
+        h[0].terminal.unlock_user_defined_keys(clear)
     }
 }
 
 @export("termy_encode_clipboard_reply")
 pub fn termy_encode_clipboard_reply(selection: u8, data: Option<std.ffi.Ptr<u8>>, data_len: u64, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) -> u32 {
-    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try encode_clipboard_reply(selection, data, data_len, buf, cap, len)) }, std.ffi.Ctx.null()) }
+    let out = scratch()
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try encode_clipboard_reply(selection, data, data_len, buf, cap, len, mut out)) }, std.ffi.Ctx.null()) }
 }
 
-priv fn encode_clipboard_reply(selection: u8, data: Option<std.ffi.Ptr<u8>>, data_len: u64, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+priv fn encode_clipboard_reply(selection: u8, data: Option<std.ffi.Ptr<u8>>, data_len: u64, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>, mut out: Vec<u8>) needs { Shim, std.Unsafe } fails { Error } {
     let data = bytes(data, data_len)?
-    let out: Vec<u8> = []
     engine.terminal.encode_clipboard_reply(selection, data, mut out)
     copy_out(out, buf, cap, len)?
 }
@@ -507,9 +511,9 @@ pub fn termy_terminal_mouse_highlight(t: u64, ev: Option<std.ffi.Ptr<TermyMouseE
 priv fn terminal_mouse_highlight(t: u64, ev: Option<std.ffi.Ptr<TermyMouseEvent>>) -> bool needs { Shim, std.Unsafe } fails { Error } {
     let ev = read(ev)?.to_engine()?
     let t = attached(t)?
-    std.hot.with_box_mut<TermyTerminal, bool>(t) { mut h =>
-        h.end_loans()
-        h.terminal.mouse_highlight(ev)
+    std.hot.with_box_mut<Vec<TermyTerminal>, bool>(t) { mut h =>
+        h[0].end_loans()
+        h[0].terminal.mouse_highlight(ev)
     }
 }
 
@@ -523,9 +527,9 @@ pub fn termy_terminal_locator_event(t: u64, ev: Option<std.ffi.Ptr<TermyMouseEve
 priv fn terminal_locator_event(t: u64, ev: Option<std.ffi.Ptr<TermyMouseEvent>>) -> bool needs { Shim, std.Unsafe } fails { Error } {
     let ev = read(ev)?.to_engine()?
     let t = attached(t)?
-    std.hot.with_box_mut<TermyTerminal, bool>(t) { mut h =>
-        h.end_loans()
-        h.terminal.locator_event(ev)
+    std.hot.with_box_mut<Vec<TermyTerminal>, bool>(t) { mut h =>
+        h[0].end_loans()
+        h[0].terminal.locator_event(ev)
     }
 }
 
@@ -536,7 +540,7 @@ pub fn termy_terminal_mouse_highlight_range(t: u64, start_x: Option<std.ffi.MutP
 
 priv fn terminal_mouse_highlight_range(t: u64, start_x: Option<std.ffi.MutPtr<u16>>, start_y: Option<std.ffi.MutPtr<u16>>, end_x: Option<std.ffi.MutPtr<u16>>, end_y: Option<std.ffi.MutPtr<u16>>) needs { std.Unsafe } fails { Error } {
     let t = attached(t)?
-    let range = std.hot.with_box<TermyTerminal, Option<((u16, u16), (u16, u16))>>(t, { h => h.terminal.mouse_highlight_range() })
+    let range = std.hot.with_box<Vec<TermyTerminal>, Option<((u16, u16), (u16, u16))>>(t, { h => h[0].terminal.mouse_highlight_range() })
     let (start, end) = range ?? fail Error.not_found()
     write(start_x, start.0)?
     write(start_y, start.1)?

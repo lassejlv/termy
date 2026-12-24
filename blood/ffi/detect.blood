@@ -38,7 +38,7 @@ pub fn termy_detect_at(t: u64, line: u64, col: u16, what: u32, out: Option<std.f
 priv fn detect_at(t: u64, line: u64, col: u16, what: u32, out: Option<std.ffi.MutPtr<TermyDetected>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
     let options = options(what)?
     let t = attached(t)?
-    let found = std.hot.with_box<TermyTerminal, Option<engine.detect.Detected>>(t, { h => h.terminal.detect_at(engine.search.Point { line, col }, options) })
+    let found = std.hot.with_box<Vec<TermyTerminal>, Option<engine.detect.Detected>>(t, { h => h[0].terminal.detect_at(engine.search.Point { line, col }, options) })
     let .Some(d) = found else { fail Error.not_found() }
     write(out, TermyDetected.of(d))?
     let text: Vec<u8> = Vec.with_capacity(d.target.len() + 1)
@@ -59,7 +59,7 @@ pub fn termy_detect_viewport(t: u64, what: u32, out: Option<std.ffi.MutPtr<Termy
 priv fn detect_viewport(t: u64, what: u32, out: Option<std.ffi.MutPtr<TermyDetected>>, cap: u64, count: Option<std.ffi.MutPtr<u64>>) needs { std.Unsafe } fails { Error } {
     let options = options(what)?
     let t = attached(t)?
-    let found = std.hot.with_box<TermyTerminal, Vec<engine.detect.Detected>>(t, { h => h.terminal.detect_viewport(options) })
+    let found = std.hot.with_box<Vec<TermyTerminal>, Vec<engine.detect.Detected>>(t, { h => h[0].terminal.detect_viewport(options) })
     write(count, found.len())?
     if check_slice(out is .None, cap, 48)? && out is .Some(out) {
         for i in 0..std.num.min(found.len(), cap) { out.write_at(i, TermyDetected.of(found[i])) }
@@ -74,6 +74,6 @@ pub fn termy_terminal_cwd(t: u64, ptr: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, 
 
 priv fn terminal_cwd(t: u64, ptr: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
     let t = attached(t)?
-    let r = std.hot.with_box_mut<TermyTerminal, Result<(), Error>>(t) { mut h => try write_str(h.lent.opt(h.terminal.cwd()), ptr, len) }
+    let r = std.hot.with_box_mut<Vec<TermyTerminal>, Result<(), Error>>(t) { mut h => try write_str(h[0].lent.opt(h[0].terminal.cwd()), ptr, len) }
     r?
 }

@@ -9,9 +9,9 @@ pub fn termy_terminal_set_regis_reports(t: u64, enabled: bool) -> u32 {
 
 priv fn terminal_set_regis_reports(t: u64, enabled: bool) needs { Shim } fails { Error } {
     let t = attached(t)?
-    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
-        h.end_loans()
-        h.terminal.set_regis_reports(enabled)
+    std.hot.with_box_mut<Vec<TermyTerminal>, ()>(t) { mut h =>
+        h[0].end_loans()
+        h[0].terminal.set_regis_reports(enabled)
     }
 }
 
@@ -74,7 +74,7 @@ priv fn image_placements(t: u64, out: Option<std.ffi.MutPtr<TermyPlacement>>, ca
     let t = attached(t)?
     let _ = check_slice(out is .None, cap, 72)?
     let placements: Vec<engine.image.ImagePlacement> = []
-    std.hot.with_box<TermyTerminal, ()>(t) { h => h.terminal.image_placements(mut placements) }
+    std.hot.with_box<Vec<TermyTerminal>, ()>(t) { h => h[0].terminal.image_placements(mut placements) }
     if out is .Some(out) {
         for i in 0..std.num.min(placements.len(), cap) { out.write_at(i, TermyPlacement.of(placements[i])) }
     }
@@ -88,21 +88,21 @@ pub fn termy_image_get(t: u64, id: u64, out: Option<std.ffi.MutPtr<TermyImage>>)
 
 priv fn image_get(t: u64, id: u64, out: Option<std.ffi.MutPtr<TermyImage>>) needs { Shim, std.Unsafe } fails { Error } {
     let t = attached(t)?
-    let image = std.hot.with_box<TermyTerminal, Option<TermyImage>>(t, { h => image_of(h.terminal, id) })
+    let image = std.hot.with_box<Vec<TermyTerminal>, Option<TermyImage>>(t, { h => image_of(h[0].terminal, id) })
     write(out, image ?? fail Error.not_found())?
 }
 
 @export("termy_image_count")
 pub fn termy_image_count(t: u64) -> u64 {
     let r: u64 = 0
-    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<TermyTerminal, u64>(t, { h => h.terminal.image_count() }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
+    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<Vec<TermyTerminal>, u64>(t, { h => h[0].terminal.image_count() }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
     r
 }
 
 @export("termy_image_generation")
 pub fn termy_image_generation(t: u64) -> u64 {
     let r: u64 = 0
-    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<TermyTerminal, u64>(t, { h => h.terminal.images_generation() }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
+    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<Vec<TermyTerminal>, u64>(t, { h => h[0].terminal.images_generation() }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
     r
 }
 
@@ -115,9 +115,9 @@ pub fn termy_image_animate(t: u64, now_ms: u64, wake_after_ms: Option<std.ffi.Mu
 
 priv fn image_animate(t: u64, now_ms: u64, wake_after_ms: Option<std.ffi.MutPtr<u64>>) -> bool needs { Shim, std.Unsafe } fails { Error } {
     let t = attached(t)?
-    let next = std.hot.with_box_mut<TermyTerminal, Option<u64>>(t) { mut h =>
-        h.end_loans()
-        h.terminal.animate_images(now_ms)
+    let next = std.hot.with_box_mut<Vec<TermyTerminal>, Option<u64>>(t) { mut h =>
+        h[0].end_loans()
+        h[0].terminal.animate_images(now_ms)
     }
     let .Some(ms) = next else { return false }
     write(wake_after_ms, ms)?

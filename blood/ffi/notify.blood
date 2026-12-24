@@ -50,7 +50,7 @@ pub fn termy_terminal_event_notification(t: u64, out: Option<std.ffi.MutPtr<Term
 
 priv fn terminal_event_notification(t: u64, out: Option<std.ffi.MutPtr<TermyDesktopNotification>>) needs { Shim, std.Unsafe } fails { Error } {
     let t = handle(t)?
-    let found = std.hot.with_box_mut<TermyTerminal, Option<TermyDesktopNotification>>(t) { mut h => h.notification() }
+    let found = std.hot.with_box_mut<Vec<TermyTerminal>, Option<TermyDesktopNotification>>(t) { mut h => h[0].notification() }
     write(out, found ?? fail Error.not_found())?
 }
 
@@ -94,9 +94,9 @@ priv fn terminal_notification_activated(t: u64, id: Option<std.ffi.Ptr<u8>>, id_
     let id = utf8(id, id_len)?
     let button: Option<u16> = if button > 0 && button <= 0xffff { .Some(button.to_u16()) } else { .None }
     let t = attached(t)?
-    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
-        h.end_loans()
-        h.terminal.notification_activated(id, button)
+    std.hot.with_box_mut<Vec<TermyTerminal>, ()>(t) { mut h =>
+        h[0].end_loans()
+        h[0].terminal.notification_activated(id, button)
     }
 }
 
@@ -108,9 +108,9 @@ pub fn termy_terminal_notification_closed(t: u64, id: Option<std.ffi.Ptr<u8>>, i
 priv fn terminal_notification_closed(t: u64, id: Option<std.ffi.Ptr<u8>>, id_len: u64, untracked: bool) needs { Shim } fails { Error } {
     let id = utf8(id, id_len)?
     let t = attached(t)?
-    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
-        h.end_loans()
-        h.terminal.notification_closed(id, untracked)
+    std.hot.with_box_mut<Vec<TermyTerminal>, ()>(t) { mut h =>
+        h[0].end_loans()
+        h[0].terminal.notification_closed(id, untracked)
     }
 }
 
@@ -125,8 +125,8 @@ priv fn terminal_answer_notifications_alive(t: u64, query_id: Option<std.ffi.Ptr
     let ids: Vec<str> = []
     for id in move alive.split(",") { if !id.is_empty() { ids.push(move id) } }
     let t = attached(t)?
-    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
-        h.end_loans()
-        h.terminal.answer_notifications_alive(query_id, ids)
+    std.hot.with_box_mut<Vec<TermyTerminal>, ()>(t) { mut h =>
+        h[0].end_loans()
+        h[0].terminal.answer_notifications_alive(query_id, ids)
     }
 }

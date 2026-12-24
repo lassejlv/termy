@@ -31,7 +31,7 @@ pub fn termy_terminal_line_marks(t: u64, line: u64, marks: Option<std.ffi.MutPtr
 
 priv fn terminal_line_marks(t: u64, line: u64, marks: Option<std.ffi.MutPtr<u8>>, exit: Option<std.ffi.MutPtr<i32>>) needs { std.Unsafe } fails { Error } {
     let t = attached(t)?
-    let found = std.hot.with_box<TermyTerminal, Option<(u8, i32)>>(t, { h => line_marks(h.terminal, line) })
+    let found = std.hot.with_box<Vec<TermyTerminal>, Option<(u8, i32)>>(t, { h => line_marks(h[0].terminal, line) })
     let (value, status) = found ?? fail Error.not_found()
     write(marks, value)?
     write(exit, status)?
@@ -55,7 +55,7 @@ priv fn terminal_prompt_line(t: u64, from: i64, forward: bool, out: Option<std.f
     let t = attached(t)?
     let direction: engine.search.Direction = if forward { .Forward } else { .Backward }
     let from: Option<u64> = if from >= 0 { .Some(from.to_u64()) } else { .None }
-    let line = std.hot.with_box<TermyTerminal, Option<u64>>(t, { h => h.terminal.prompt_line(from, direction) })
+    let line = std.hot.with_box<Vec<TermyTerminal>, Option<u64>>(t, { h => h[0].terminal.prompt_line(from, direction) })
     write(out, line ?? fail Error.not_found())?
 }
 
@@ -66,7 +66,7 @@ pub fn termy_terminal_last_command(t: u64, out: Option<std.ffi.MutPtr<TermyComma
 
 priv fn terminal_last_command(t: u64, out: Option<std.ffi.MutPtr<TermyCommand>>) needs { std.Unsafe } fails { Error } {
     let t = attached(t)?
-    let c = std.hot.with_box<TermyTerminal, Option<engine.terminal.Command>>(t, { h => h.terminal.last_command() }) ?? fail Error.not_found()
+    let c = std.hot.with_box<Vec<TermyTerminal>, Option<engine.terminal.Command>>(t, { h => h[0].terminal.last_command() }) ?? fail Error.not_found()
     write(out, TermyCommand {
         prompt: if c.prompt is .Some(line) { line.to_i64() } else { -1 },
         output_start: c.output_start,
@@ -79,7 +79,7 @@ priv fn terminal_last_command(t: u64, out: Option<std.ffi.MutPtr<TermyCommand>>)
 @export("termy_terminal_at_prompt")
 pub fn termy_terminal_at_prompt(t: u64) -> bool {
     let r: bool = false
-    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<TermyTerminal, bool>(t, { h => h.terminal.at_prompt() }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
+    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<Vec<TermyTerminal>, bool>(t, { h => h[0].terminal.at_prompt() }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
     r
 }
 
@@ -90,7 +90,7 @@ pub fn termy_terminal_command_line(t: u64, text: Option<std.ffi.MutPtr<std.ffi.P
 
 priv fn terminal_command_line(t: u64, text: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
     let t = attached(t)?
-    let r = std.hot.with_box_mut<TermyTerminal, Result<(), Error>>(t) { mut h => try write_str(h.lent.opt(h.terminal.command_line()), text, len) }
+    let r = std.hot.with_box_mut<Vec<TermyTerminal>, Result<(), Error>>(t) { mut h => try write_str(h[0].lent.opt(h[0].terminal.command_line()), text, len) }
     r?
 }
 
@@ -103,9 +103,9 @@ pub fn termy_terminal_click_prompt(t: u64, line: u64, col: u16) -> bool {
 
 priv fn terminal_click_prompt(t: u64, line: u64, col: u16) -> bool needs { Shim, std.Unsafe } fails { Error } {
     let t = attached(t)?
-    std.hot.with_box_mut<TermyTerminal, bool>(t) { mut h =>
-        h.end_loans()
-        h.terminal.click_prompt(line, col)
+    std.hot.with_box_mut<Vec<TermyTerminal>, bool>(t) { mut h =>
+        h[0].end_loans()
+        h[0].terminal.click_prompt(line, col)
     }
 }
 
@@ -117,13 +117,13 @@ pub fn termy_terminal_user_var(t: u64, name: Option<std.ffi.Ptr<u8>>, name_len: 
 priv fn terminal_user_var(t: u64, name: Option<std.ffi.Ptr<u8>>, name_len: u64, value: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
     let name = utf8(name, name_len)?
     let t = attached(t)?
-    let r = std.hot.with_box_mut<TermyTerminal, Result<(), Error>>(t) { mut h => try user_var_out(h.terminal, mut h.lent, name, value, len) }
+    let r = std.hot.with_box_mut<Vec<TermyTerminal>, Result<(), Error>>(t) { mut h => try h[0].user_var_out(name, value, len) }
     r?
 }
 
-priv fn user_var_out(t: engine.terminal.Terminal, mut lent: Lent, name: str, value: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
-    let .Some(found) = t.user_var(name) else { fail Error.not_found() }
-    write_str(lent.text(found), value, len)?
+priv fn TermyTerminal.user_var_out(mut h: TermyTerminal, name: str, value: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+    let .Some(found) = h.terminal.user_var(name) else { fail Error.not_found() }
+    write_str(h.lent.text(found), value, len)?
 }
 
 @export("termy_terminal_badge")
@@ -133,7 +133,7 @@ pub fn termy_terminal_badge(t: u64, text: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>
 
 priv fn terminal_badge(t: u64, text: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
     let t = attached(t)?
-    let r = std.hot.with_box_mut<TermyTerminal, Result<(), Error>>(t) { mut h => try write_str(h.lent.some(h.terminal.badge()), text, len) }
+    let r = std.hot.with_box_mut<Vec<TermyTerminal>, Result<(), Error>>(t) { mut h => try write_str(h[0].lent.some(h[0].terminal.badge()), text, len) }
     r?
 }
 
@@ -169,7 +169,7 @@ pub struct TermyContext {
 @export("termy_terminal_context_count")
 pub fn termy_terminal_context_count(t: u64) -> u64 {
     let r: u64 = 0
-    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<TermyTerminal, u64>(t, { h => h.terminal.contexts().len() }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
+    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<Vec<TermyTerminal>, u64>(t, { h => h[0].terminal.contexts().len() }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
     r
 }
 
@@ -180,13 +180,13 @@ pub fn termy_terminal_context(t: u64, index: u64, out: Option<std.ffi.MutPtr<Ter
 
 priv fn terminal_context(t: u64, index: u64, out: Option<std.ffi.MutPtr<TermyContext>>) needs { Shim, std.Unsafe } fails { Error } {
     let t = attached(t)?
-    let context = std.hot.with_box_mut<TermyTerminal, Option<TermyContext>>(t) { mut h => context_of(h.terminal, mut h.lent, index) }
+    let context = std.hot.with_box_mut<Vec<TermyTerminal>, Option<TermyContext>>(t) { mut h => h[0].context(index) }
     write(out, context ?? fail Error.not_found())?
 }
 
-priv fn context_of(t: engine.terminal.Terminal, mut lent: Lent, index: u64) -> Option<TermyContext> needs { Shim, std.Unsafe } {
-    if index >= t.contexts().len() { return .None }
-    .Some(lend_context(t.contexts()[index], mut lent))
+priv fn TermyTerminal.context(mut h: TermyTerminal, index: u64) -> Option<TermyContext> needs { Shim, std.Unsafe } {
+    if index >= h.terminal.contexts().len() { return .None }
+    .Some(lend_context(h.terminal.contexts()[index], mut h.lent))
 }
 
 priv fn lend_context(c: engine.terminal.Context, mut lent: Lent) -> TermyContext needs { Shim, std.Unsafe } {

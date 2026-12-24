@@ -114,7 +114,7 @@ priv fn session_new(config: u64, options: Option<std.ffi.Ptr<TermySessionOptions
 /// a callback runs.
 priv fn detached() -> u64 {
     let opts = engine.terminal.TerminalOptions { cols: 1, rows: 1, scrollback_lines: 0, sip: engine.intern.fixed_key() }
-    std.hot.box_new_shared(TermyTerminal { terminal: engine.terminal.Terminal.new(opts), backing: .Detached })
+    std.hot.box_new_shared<Vec<TermyTerminal>>([TermyTerminal { terminal: engine.terminal.Terminal.new(opts), backing: .Detached }])
 }
 
 priv fn session_box(move s: TermySession) -> u64 needs { Callbacks, engine.pty.Sys, std.os.Libc, engine.thread.Sys } {
@@ -133,7 +133,7 @@ priv fn release_session(move s: std.sync.Shared<TermySession>) needs { Callbacks
 priv fn TermySession.close(move s: TermySession) needs { Callbacks, engine.pty.Sys, std.os.Libc, engine.thread.Sys } {
     let TermySession { session, lent, wake, tap, .. } = move s
     session.close()
-    std.hot.box_drop<TermyTerminal>(lent)
+    std.hot.box_drop<Vec<TermyTerminal>>(lent)
     Callbacks.io_free(wake)
     Callbacks.io_free(std.sync.Mutex.into_inner(move tap))
 }
@@ -187,10 +187,10 @@ priv fn lend(lent: u64, mut terminal: engine.terminal.Terminal, f: std.ffi.CFn<f
 }
 
 priv fn trade(lent: u64, mut terminal: engine.terminal.Terminal, backing: Backing) {
-    std.hot.with_box_mut<TermyTerminal, ()>(lent) { mut h =>
-        h.end_loans()
-        h.backing = backing
-        std.mem.swap(mut h.terminal, mut terminal)
+    std.hot.with_box_mut<Vec<TermyTerminal>, ()>(lent) { mut h =>
+        h[0].end_loans()
+        h[0].backing = backing
+        std.mem.swap(mut h[0].terminal, mut terminal)
     }
 }
 

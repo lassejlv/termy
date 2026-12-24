@@ -78,7 +78,7 @@ pub fn termy_terminal_take_clipboard_write(t: u64, out: Option<std.ffi.MutPtr<Te
 
 priv fn terminal_take_clipboard_write(t: u64, out: Option<std.ffi.MutPtr<TermyClipboardWrite>>) needs { Shim, std.Unsafe } fails { Error } {
     let t = attached(t)?
-    let taken = std.hot.with_box_mut<TermyTerminal, Option<TermyClipboardWrite>>(t) { mut h => h.take_write() }
+    let taken = std.hot.with_box_mut<Vec<TermyTerminal>, Option<TermyClipboardWrite>>(t) { mut h => h[0].take_write() }
     write(out, taken ?? fail Error.not_found())?
 }
 
@@ -106,7 +106,7 @@ pub fn termy_terminal_clipboard_write_item(t: u64, index: u64, out: Option<std.f
 
 priv fn terminal_clipboard_write_item(t: u64, index: u64, out: Option<std.ffi.MutPtr<TermyClipboardItem>>) needs { Shim, std.Unsafe } fails { Error } {
     let t = handle(t)?
-    let item = std.hot.with_box_mut<TermyTerminal, Option<TermyClipboardItem>>(t) { mut h => h.clipboard.item(index) }
+    let item = std.hot.with_box_mut<Vec<TermyTerminal>, Option<TermyClipboardItem>>(t) { mut h => h[0].clipboard.item(index) }
     write(out, item ?? fail Error.not_found())?
 }
 
@@ -127,7 +127,7 @@ pub fn termy_terminal_clipboard_write_alias(t: u64, index: u64, target: Option<s
 
 priv fn terminal_clipboard_write_alias(t: u64, index: u64, target: Option<std.ffi.MutPtr<TermyStr>>, aliases: Option<std.ffi.MutPtr<TermyStr>>) needs { Shim, std.Unsafe } fails { Error } {
     let t = handle(t)?
-    let alias = std.hot.with_box_mut<TermyTerminal, Option<(TermyStr, TermyStr)>>(t) { mut h => h.clipboard.alias(index) }
+    let alias = std.hot.with_box_mut<Vec<TermyTerminal>, Option<(TermyStr, TermyStr)>>(t) { mut h => h[0].clipboard.alias(index) }
     let (mime, joined) = alias ?? fail Error.not_found()
     write(target, mime)?
     write(aliases, joined)?
@@ -146,7 +146,7 @@ pub fn termy_terminal_pending_clipboard_mime_read(t: u64, out: Option<std.ffi.Mu
 
 priv fn terminal_pending_clipboard_mime_read(t: u64, out: Option<std.ffi.MutPtr<TermyClipboardMimeRead>>) needs { Shim, std.Unsafe } fails { Error } {
     let t = attached(t)?
-    let read = std.hot.with_box_mut<TermyTerminal, Option<TermyClipboardMimeRead>>(t) { mut h => h.pending_mime_read() }
+    let read = std.hot.with_box_mut<Vec<TermyTerminal>, Option<TermyClipboardMimeRead>>(t) { mut h => h[0].pending_mime_read() }
     write(out, read ?? fail Error.not_found())?
 }
 
@@ -186,10 +186,10 @@ pub fn termy_terminal_answer_clipboard_types(t: u64, types: Option<std.ffi.Ptr<T
 priv fn terminal_answer_clipboard_types(t: u64, types: Option<std.ffi.Ptr<TermyStr>>, count: u64) -> bool needs { Shim, std.Unsafe } fails { Error } {
     let types = strs(types, count)?
     let t = attached(t)?
-    std.hot.with_box_mut<TermyTerminal, bool>(t) { mut h =>
-        h.end_loans()
-        h.clipboard.read_lent.clear()
-        h.terminal.answer_clipboard_types(types)
+    std.hot.with_box_mut<Vec<TermyTerminal>, bool>(t) { mut h =>
+        h[0].end_loans()
+        h[0].clipboard.read_lent.clear()
+        h[0].terminal.answer_clipboard_types(types)
     }
 }
 
@@ -212,10 +212,10 @@ priv fn terminal_answer_clipboard_data(t: u64, items: Option<std.ffi.Ptr<TermyCl
     let pairs: Vec<(view str, [u8])> = []
     for i in 0..copies.len() { pairs.push(borrowed(copies[i])) }
     let t = attached(t)?
-    std.hot.with_box_mut<TermyTerminal, bool>(t) { mut h =>
-        h.end_loans()
-        h.clipboard.read_lent.clear()
-        h.terminal.answer_clipboard_data(pairs)
+    std.hot.with_box_mut<Vec<TermyTerminal>, bool>(t) { mut h =>
+        h[0].end_loans()
+        h[0].clipboard.read_lent.clear()
+        h[0].terminal.answer_clipboard_data(pairs)
     }
 }
 
@@ -235,10 +235,10 @@ priv fn terminal_refuse_clipboard_mime_read(t: u64, error: u32) -> bool needs { 
         else if error == TERMY_CLIPBOARD_IO { .Io }
         else { return false }
     let t = attached(t)?
-    std.hot.with_box_mut<TermyTerminal, bool>(t) { mut h =>
-        h.end_loans()
-        h.clipboard.read_lent.clear()
-        h.terminal.refuse_clipboard_mime_read(error)
+    std.hot.with_box_mut<Vec<TermyTerminal>, bool>(t) { mut h =>
+        h[0].end_loans()
+        h[0].clipboard.read_lent.clear()
+        h[0].terminal.refuse_clipboard_mime_read(error)
     }
 }
 
@@ -255,8 +255,8 @@ priv fn terminal_paste_event(t: u64, loc: u32, types: Option<std.ffi.Ptr<TermySt
         else { return false }
     let types = strs(types, count)?
     let t = attached(t)?
-    std.hot.with_box_mut<TermyTerminal, bool>(t) { mut h =>
-        h.end_loans()
-        h.terminal.paste_event(loc, types)
+    std.hot.with_box_mut<Vec<TermyTerminal>, bool>(t) { mut h =>
+        h[0].end_loans()
+        h[0].terminal.paste_event(loc, types)
     }
 }

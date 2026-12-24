@@ -4,6 +4,10 @@
 /// A handle is a `std.hot` box, opaque to C, 0 for `NULL`. An entry point runs its body inside
 /// `Shim.call`: a bug there ends the process with a message, as `panic=abort` does in the Rust
 /// release library.
+///
+/// The heap a body uses is mapped when it starts to allocate and unmapped when it ends, about 20 us:
+/// the calls a host makes for every row or key keep to memory that exists, or take a buffer from
+/// outside `Shim.call`.
 namespace ffi
 
 pub const TERMY_OK: u32 = 0
@@ -23,6 +27,7 @@ pub extern service Shim {
     fn with_bytes(body: (std.ffi.Ctx, [u8]) -> u32, ctx: std.ffi.Ctx, p: Option<std.ffi.Ptr<u8>>, len: u64) -> u32 = "termy_ffi_with_bytes";
     fn strlen(s: std.ffi.Ptr<u8>) -> u64 = "termy_ffi_strlen";
     fn copy_in(mut dst: [u8], src: std.ffi.Ptr<u8>) = "termy_ffi_copy_in";
+    fn copy_some(@ptr mut dst: [u8], src: std.ffi.Ptr<u8>, len: u64) = "termy_ffi_copy_some";
     fn copy_out(dst: std.ffi.MutPtr<u8>, src: [u8]) = "termy_ffi_copy_out";
     fn ptr(bytes: [u8]) -> u64 = "termy_ffi_ptr";
     fn cells(cells: [engine.cell.Cell]) -> u64 = "termy_ffi_cells_ptr";
@@ -93,8 +98,14 @@ pub fn text(bytes: [u8]) -> str fails { Error } {
     std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail Error.msg(TERMY_ERR_INVALID, "text is not UTF-8") }
 }
 
-/// A string argument, copied.
-pub fn utf8(p: Option<std.ffi.Ptr<u8>>, len: u64) -> str needs { Shim } fails { Error } { text(bytes(p, len)?)? }
+/// A string argument, copied; without the heap when it is as short as a key's text.
+pub fn utf8(p: Option<std.ffi.Ptr<u8>>, len: u64) -> str needs { Shim } fails { Error } {
+    if len == 0 || len > INLINE_STR || p is .None { return text(bytes(p, len)?)? }
+    let .Some(p) = p else { return "" }
+    let short: [u8; 23] = [0; 23]
+    Shim.copy_some(mut short, p, len)
+    text(short[..len])?
+}
 
 /// A NUL-terminated string as UTF-8, copied.
 pub fn c_str(p: Option<std.ffi.Ptr<u8>>) -> str needs { Shim } fails { Error } {

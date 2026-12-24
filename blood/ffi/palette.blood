@@ -48,7 +48,7 @@ pub fn termy_terminal_palette(t: u64, out: Option<std.ffi.MutPtr<TermyPalette>>)
 
 priv fn terminal_palette(t: u64, out: Option<std.ffi.MutPtr<TermyPalette>>) needs { std.Unsafe } fails { Error } {
     let t = attached(t)?
-    write(out, std.hot.with_box<TermyTerminal, TermyPalette>(t, { h => TermyPalette.of(h.terminal.palette()) }))?
+    write(out, std.hot.with_box<Vec<TermyTerminal>, TermyPalette>(t, { h => TermyPalette.of(h[0].terminal.palette()) }))?
 }
 
 @export("termy_terminal_set_palette")
@@ -60,9 +60,9 @@ priv fn terminal_set_palette(t: u64, palette: Option<std.ffi.Ptr<TermyPalette>>)
     let t = handle(t)?
     let palette = read(palette)?.to_engine()
     let t = attached(t)?
-    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
-        h.end_loans()
-        h.terminal.set_palette(palette)
+    std.hot.with_box_mut<Vec<TermyTerminal>, ()>(t) { mut h =>
+        h[0].end_loans()
+        h[0].terminal.set_palette(palette)
     }
 }
 
@@ -84,7 +84,7 @@ pub fn termy_terminal_color(t: u64, key: u32, out: Option<std.ffi.MutPtr<TermyRg
 priv fn terminal_color(t: u64, key: u32, out: Option<std.ffi.MutPtr<TermyRgb>>) needs { std.Unsafe } fails { Error } {
     let t = attached(t)?
     if key < TERMY_COLOR_CURSOR_TEXT || key > TERMY_COLOR_SPECIAL_ITALIC { fail Error.invalid() }
-    let color = std.hot.with_box<TermyTerminal, Option<engine.terminal.Rgb>>(t, { h => color_at(h.terminal.palette(), key) })
+    let color = std.hot.with_box<Vec<TermyTerminal>, Option<engine.terminal.Rgb>>(t, { h => color_at(h[0].terminal.palette(), key) })
     write(out, TermyRgb.of(color ?? fail Error.not_found()))?
 }
 
@@ -99,7 +99,7 @@ priv fn color_at(p: engine.terminal.Palette, key: u32) -> Option<engine.terminal
 @export("termy_terminal_special_color_modes")
 pub fn termy_terminal_special_color_modes(t: u64) -> u8 {
     let r: u8 = 0x1f
-    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<TermyTerminal, u8>(t, { h => h.terminal.palette().special_modes }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
+    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<Vec<TermyTerminal>, u8>(t, { h => h[0].terminal.palette().special_modes }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
     r
 }
 
@@ -110,6 +110,6 @@ pub fn termy_terminal_tab_color(t: u64, out: Option<std.ffi.MutPtr<TermyRgb>>) -
 
 priv fn terminal_tab_color(t: u64, out: Option<std.ffi.MutPtr<TermyRgb>>) needs { std.Unsafe } fails { Error } {
     let t = attached(t)?
-    let color = std.hot.with_box<TermyTerminal, Option<engine.terminal.Rgb>>(t, { h => h.terminal.tab_color() })
+    let color = std.hot.with_box<Vec<TermyTerminal>, Option<engine.terminal.Rgb>>(t, { h => h[0].terminal.tab_color() })
     write(out, TermyRgb.of(color ?? fail Error.not_found()))?
 }

@@ -55,7 +55,7 @@ pub fn termy_terminal_event_window_op(t: u64, out: Option<std.ffi.MutPtr<TermyWi
 
 priv fn terminal_event_window_op(t: u64, out: Option<std.ffi.MutPtr<TermyWindowOp>>) needs { std.Unsafe } fails { Error } {
     let t = handle(t)?
-    let op = std.hot.with_box<TermyTerminal, Option<TermyWindowOp>>(t) { h => window_op_of(h.event) }
+    let op = std.hot.with_box<Vec<TermyTerminal>, Option<TermyWindowOp>>(t) { h => window_op_of(h[0].event) }
     write(out, op ?? fail Error.not_found())?
 }
 
@@ -95,9 +95,9 @@ priv fn terminal_set_window_state(t: u64, state: Option<std.ffi.Ptr<TermyWindowS
         position: if s.has_position { .Some((s.x, s.y)) } else { .None },
         screen: if s.screen_width > 0 && s.screen_height > 0 { .Some((s.screen_width, s.screen_height)) } else { .None },
     }
-    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
-        h.end_loans()
-        h.terminal.set_window_state(state)
+    std.hot.with_box_mut<Vec<TermyTerminal>, ()>(t) { mut h =>
+        h[0].end_loans()
+        h[0].terminal.set_window_state(state)
     }
 }
 
@@ -110,7 +110,7 @@ pub fn termy_terminal_icon_name(t: u64, len: Option<std.ffi.MutPtr<u64>>) -> Opt
 
 priv fn terminal_icon_name(t: u64, len: Option<std.ffi.MutPtr<u64>>) -> Option<std.ffi.Ptr<u8>> needs { Shim, std.Unsafe } fails { Error } {
     let t = attached(t)?
-    std.hot.with_box_mut<TermyTerminal, Option<std.ffi.Ptr<u8>>>(t) { mut h => lent_str(h.lent.text(h.terminal.icon_name()), len) }
+    std.hot.with_box_mut<Vec<TermyTerminal>, Option<std.ffi.Ptr<u8>>>(t) { mut h => lent_str(h[0].lent.text(h[0].terminal.icon_name()), len) }
 }
 
 @export("termy_terminal_security_policy")
@@ -120,7 +120,7 @@ pub fn termy_terminal_security_policy(t: u64, out: Option<std.ffi.MutPtr<TermySe
 
 priv fn terminal_security_policy(t: u64, out: Option<std.ffi.MutPtr<TermySecurityPolicy>>) needs { std.Unsafe } fails { Error } {
     let t = attached(t)?
-    write(out, TermySecurityPolicy.of(std.hot.with_box<TermyTerminal, engine.terminal.SecurityPolicy>(t, { h => h.terminal.security_policy() })))?
+    write(out, TermySecurityPolicy.of(std.hot.with_box<Vec<TermyTerminal>, engine.terminal.SecurityPolicy>(t, { h => h[0].terminal.security_policy() })))?
 }
 
 @export("termy_terminal_set_security_policy")
@@ -137,9 +137,9 @@ priv fn terminal_set_security_policy(t: u64, policy: Option<std.ffi.Ptr<TermySec
         allow_font_change: p.allow_font_change,
         allow_log_file: p.allow_log_file,
     }
-    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
-        h.end_loans()
-        h.terminal.set_security_policy(policy)
+    std.hot.with_box_mut<Vec<TermyTerminal>, ()>(t) { mut h =>
+        h[0].end_loans()
+        h[0].terminal.set_security_policy(policy)
     }
 }
 
@@ -167,7 +167,7 @@ pub fn termy_terminal_event_font(t: u64, out: Option<std.ffi.MutPtr<TermyFontReq
 
 priv fn terminal_event_font(t: u64, out: Option<std.ffi.MutPtr<TermyFontRequest>>) needs { std.Unsafe } fails { Error } {
     let t = handle(t)?
-    let request = std.hot.with_box<TermyTerminal, Option<TermyFontRequest>>(t) { h => font_request_of(h.event) }
+    let request = std.hot.with_box<Vec<TermyTerminal>, Option<TermyFontRequest>>(t) { h => font_request_of(h[0].event) }
     write(out, request ?? fail Error.not_found())?
 }
 
@@ -188,9 +188,9 @@ pub fn termy_terminal_set_font(t: u64, family: Option<std.ffi.Ptr<u8>>, family_l
 priv fn terminal_set_font(t: u64, family: Option<std.ffi.Ptr<u8>>, family_len: u64, size: f32) needs { Shim } fails { Error } {
     let family = utf8(family, family_len)?
     let t = attached(t)?
-    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
-        h.end_loans()
-        h.terminal.set_font(family, size)
+    std.hot.with_box_mut<Vec<TermyTerminal>, ()>(t) { mut h =>
+        h[0].end_loans()
+        h[0].terminal.set_font(family, size)
     }
 }
 
@@ -201,16 +201,16 @@ pub fn termy_terminal_set_utf8(t: u64, utf8: bool) -> u32 {
 
 priv fn terminal_set_utf8(t: u64, utf8: bool) needs { Shim } fails { Error } {
     let t = attached(t)?
-    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
-        h.end_loans()
-        h.terminal.set_utf8(utf8)
+    std.hot.with_box_mut<Vec<TermyTerminal>, ()>(t) { mut h =>
+        h[0].end_loans()
+        h[0].terminal.set_utf8(utf8)
     }
 }
 
 @export("termy_terminal_sync_deadline_ms")
 pub fn termy_terminal_sync_deadline_ms(t: u64) -> i64 {
     let r: i64 = -1
-    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<TermyTerminal, i64>(t, { h => left_ms(h.terminal.sync_deadline()) }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
+    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<Vec<TermyTerminal>, i64>(t, { h => left_ms(h[0].terminal.sync_deadline()) }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
     r
 }
 
@@ -226,10 +226,10 @@ pub fn termy_terminal_flush_sync(t: u64) -> bool {
 }
 
 priv fn flush_sync(t: u64) -> bool needs { engine.image.file.Sys } {
-    ready(t) && std.hot.with_box_mut<TermyTerminal, bool>(t) { mut h =>
-        h.end_loans()
-        let r = h.terminal.flush_sync()
-        if h.terminal.wants_image_files() { h.terminal.read_image_files() }
+    ready(t) && std.hot.with_box_mut<Vec<TermyTerminal>, bool>(t) { mut h =>
+        h[0].end_loans()
+        let r = h[0].terminal.flush_sync()
+        if h[0].terminal.wants_image_files() { h[0].terminal.read_image_files() }
         r
     }
 }
@@ -242,10 +242,10 @@ pub fn termy_terminal_commit_sync_if_due(t: u64) -> bool {
 }
 
 priv fn commit_sync_if_due(t: u64) -> bool needs { engine.image.file.Sys } {
-    ready(t) && std.hot.with_box_mut<TermyTerminal, bool>(t) { mut h =>
-        h.end_loans()
-        let r = h.terminal.commit_sync_if_due(engine.time.Instant.now())
-        if h.terminal.wants_image_files() { h.terminal.read_image_files() }
+    ready(t) && std.hot.with_box_mut<Vec<TermyTerminal>, bool>(t) { mut h =>
+        h[0].end_loans()
+        let r = h[0].terminal.commit_sync_if_due(engine.time.Instant.now())
+        if h[0].terminal.wants_image_files() { h[0].terminal.read_image_files() }
         r
     }
 }

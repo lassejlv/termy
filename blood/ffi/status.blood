@@ -50,7 +50,7 @@ priv fn rgb_or_none(c: Option<engine.terminal.Rgb>) -> i32 {
 @export("termy_terminal_status_count")
 pub fn termy_terminal_status_count(t: u64) -> u64 {
     let r: u64 = 0
-    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<TermyTerminal, u64>(t, { h => h.terminal.program_status().records().len() }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
+    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<Vec<TermyTerminal>, u64>(t, { h => h[0].terminal.program_status().records().len() }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
     r
 }
 
@@ -61,7 +61,7 @@ pub fn termy_terminal_status_record(t: u64, index: u64, out: Option<std.ffi.MutP
 
 priv fn terminal_status_record(t: u64, index: u64, out: Option<std.ffi.MutPtr<TermyStatusRecord>>) needs { Shim, std.Unsafe } fails { Error } {
     let t = attached(t)?
-    let record = std.hot.with_box_mut<TermyTerminal, Option<TermyStatusRecord>>(t) { mut h => record_at(h.terminal.program_status(), mut h.lent, index) }
+    let record = std.hot.with_box_mut<Vec<TermyTerminal>, Option<TermyStatusRecord>>(t) { mut h => record_at(h[0].terminal.program_status(), mut h[0].lent, index) }
     write(out, record ?? fail Error.not_found())?
 }
 
@@ -110,9 +110,9 @@ pub fn termy_terminal_program_exited(t: u64) -> u32 {
 
 priv fn terminal_program_exited(t: u64) needs { Shim } fails { Error } {
     let t = attached(t)?
-    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
-        h.end_loans()
-        h.terminal.program_exited()
+    std.hot.with_box_mut<Vec<TermyTerminal>, ()>(t) { mut h =>
+        h[0].end_loans()
+        h[0].terminal.program_exited()
     }
 }
 
@@ -123,7 +123,7 @@ pub fn termy_terminal_progress(t: u64, state: Option<std.ffi.MutPtr<u32>>, value
 
 priv fn terminal_progress(t: u64, state: Option<std.ffi.MutPtr<u32>>, value: Option<std.ffi.MutPtr<u8>>) needs { std.Unsafe } fails { Error } {
     let t = attached(t)?
-    let progress = std.hot.with_box<TermyTerminal, engine.terminal.Progress>(t, { h => h.terminal.progress() })
+    let progress = std.hot.with_box<Vec<TermyTerminal>, engine.terminal.Progress>(t, { h => h[0].terminal.progress() })
     write(state, match progress.state {
         .None => TERMY_PROGRESS_NONE,
         .Normal => TERMY_PROGRESS_NORMAL,
@@ -141,9 +141,9 @@ pub fn termy_terminal_pointer_shape(t: u64, name: Option<std.ffi.MutPtr<std.ffi.
 
 priv fn terminal_pointer_shape(t: u64, name: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
     let t = attached(t)?
-    let shape = std.hot.with_box<TermyTerminal, Option<engine.terminal.PointerShape>>(t, { h => h.terminal.pointer_shape() })
-    let r = std.hot.with_box_mut<TermyTerminal, Result<(), Error>>(t) { mut h =>
-        try write_str(if shape is .Some(shape) { h.lent.text(shape.name()) } else { NO_STR }, name, len)
+    let shape = std.hot.with_box<Vec<TermyTerminal>, Option<engine.terminal.PointerShape>>(t, { h => h[0].terminal.pointer_shape() })
+    let r = std.hot.with_box_mut<Vec<TermyTerminal>, Result<(), Error>>(t) { mut h =>
+        try write_str(if shape is .Some(shape) { h[0].lent.text(shape.name()) } else { NO_STR }, name, len)
     }
     r?
 }
@@ -151,13 +151,13 @@ priv fn terminal_pointer_shape(t: u64, name: Option<std.ffi.MutPtr<std.ffi.Ptr<u
 @export("termy_terminal_pointer_hide")
 pub fn termy_terminal_pointer_hide(t: u64) -> u32 {
     let r: u32 = TERMY_POINTER_HIDE_UNLESS_TRACKING
-    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<TermyTerminal, u32>(t, { h => match h.terminal.pointer_mode() { .Never => TERMY_POINTER_HIDE_NEVER, .UnlessTracking => TERMY_POINTER_HIDE_UNLESS_TRACKING, .Always => TERMY_POINTER_HIDE_ALWAYS, .Hidden => TERMY_POINTER_HIDE_EVEN_OUTSIDE } }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
+    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<Vec<TermyTerminal>, u32>(t, { h => match h[0].terminal.pointer_mode() { .Never => TERMY_POINTER_HIDE_NEVER, .UnlessTracking => TERMY_POINTER_HIDE_UNLESS_TRACKING, .Always => TERMY_POINTER_HIDE_ALWAYS, .Hidden => TERMY_POINTER_HIDE_EVEN_OUTSIDE } }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
     r
 }
 
 @export("termy_terminal_bell_volume")
 pub fn termy_terminal_bell_volume(t: u64) -> u8 {
     let r: u8 = 8
-    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<TermyTerminal, u8>(t, { h => h.terminal.bell_volume() }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
+    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<Vec<TermyTerminal>, u8>(t, { h => h[0].terminal.bell_volume() }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
     r
 }

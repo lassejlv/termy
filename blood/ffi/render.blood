@@ -73,7 +73,7 @@ pub fn termy_terminal_row(t: u64, y: u16, out: Option<std.ffi.MutPtr<TermyRow>>)
 
 priv fn terminal_row(t: u64, y: u16, out: Option<std.ffi.MutPtr<TermyRow>>) needs { Shim, std.Unsafe } fails { Error } {
     let t = attached(t)?
-    let row = std.hot.with_box_mut<TermyTerminal, Option<TermyRow>>(t) { mut h => h.lend_row(y) }
+    let row = std.hot.with_box_mut<Vec<TermyTerminal>, Option<TermyRow>>(t) { mut h => h[0].lend_row(y) }
     write(out, row ?? fail Error.invalid())?
 }
 
@@ -138,7 +138,7 @@ pub fn termy_terminal_style(t: u64, id: u32, out: Option<std.ffi.MutPtr<TermySty
 
 priv fn terminal_style(t: u64, id: u32, out: Option<std.ffi.MutPtr<TermyStyle>>) needs { std.Unsafe } fails { Error } {
     let t = attached(t)?
-    write(out, std.hot.with_box<TermyTerminal, TermyStyle>(t, { h => style_of(h.terminal, id) }))?
+    write(out, std.hot.with_box<Vec<TermyTerminal>, TermyStyle>(t, { h => style_of(h[0].terminal, id) }))?
 }
 
 priv fn style_of(t: engine.terminal.Terminal, id: u32) -> TermyStyle {
@@ -161,13 +161,13 @@ pub fn termy_terminal_grapheme(t: u64, cell: u64, ptr: Option<std.ffi.MutPtr<std
 
 priv fn terminal_grapheme(t: u64, cell: u64, ptr: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
     let t = attached(t)?
-    let r = std.hot.with_box_mut<TermyTerminal, Result<(), Error>>(t) { mut h => try grapheme_out(h.terminal, mut h.lent, engine.cell.Cell.from_bits(cell), ptr, len) }
+    let r = std.hot.with_box_mut<Vec<TermyTerminal>, Result<(), Error>>(t) { mut h => try h[0].grapheme_out(engine.cell.Cell.from_bits(cell), ptr, len) }
     r?
 }
 
-priv fn grapheme_out(t: engine.terminal.Terminal, mut lent: Lent, cell: engine.cell.Cell, ptr: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
-    let .Some(cluster) = t.grapheme(cell) else { fail Error.not_found() }
-    write_str(lent.text(cluster), ptr, len)?
+priv fn TermyTerminal.grapheme_out(mut h: TermyTerminal, cell: engine.cell.Cell, ptr: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+    let .Some(cluster) = h.terminal.grapheme(cell) else { fail Error.not_found() }
+    write_str(h.lent.text(cluster), ptr, len)?
 }
 
 @export("termy_terminal_hyperlink")
@@ -177,32 +177,48 @@ pub fn termy_terminal_hyperlink(t: u64, cell: u64, uri: Option<std.ffi.MutPtr<st
 
 priv fn terminal_hyperlink(t: u64, cell: u64, uri: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, uri_len: Option<std.ffi.MutPtr<u64>>, id: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, id_len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
     let t = attached(t)?
-    let r = std.hot.with_box_mut<TermyTerminal, Result<(), Error>>(t) { mut h => try hyperlink_out(h.terminal, mut h.lent, engine.cell.Cell.from_bits(cell), uri, uri_len, id, id_len) }
+    let r = std.hot.with_box_mut<Vec<TermyTerminal>, Result<(), Error>>(t) { mut h => try h[0].hyperlink_out(engine.cell.Cell.from_bits(cell), uri, uri_len, id, id_len) }
     r?
 }
 
-priv fn hyperlink_out(t: engine.terminal.Terminal, mut lent: Lent, cell: engine.cell.Cell, uri: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, uri_len: Option<std.ffi.MutPtr<u64>>, id: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, id_len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
-    let .Some(link) = t.hyperlink(cell) else { fail Error.not_found() }
-    write_str(lent.text(link.uri()), uri, uri_len)?
-    write_str(lent.opt(link.id()), id, id_len)?
+priv fn TermyTerminal.hyperlink_out(mut h: TermyTerminal, cell: engine.cell.Cell, uri: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, uri_len: Option<std.ffi.MutPtr<u64>>, id: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, id_len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+    let .Some(link) = h.terminal.hyperlink(cell) else { fail Error.not_found() }
+    write_str(h.lent.text(link.uri()), uri, uri_len)?
+    write_str(h.lent.opt(link.id()), id, id_len)?
 }
 
 /// Collects a row as style runs, writing what fits and counting what is needed.
 priv struct Runs {
     runs: Option<std.ffi.MutPtr<TermyRun>>,
     runs_cap: u64,
+    text: Option<std.ffi.MutPtr<u8>>,
     text_cap: u64,
     n_runs: u64 = 0,
     n_text: u64 = 0,
     /// The run being built.
     run: TermyRun = TermyRun {},
-    /// The text that fits, in whole clusters.
-    text: Vec<u8> = [],
 }
 
-priv fn Runs.push_text(mut r: Runs, s: [u8]) {
-    if r.n_text + s.len() <= r.text_cap { r.text.push_bytes(s) }
+priv fn Runs.push_text(mut r: Runs, s: [u8]) needs { std.Unsafe } {
+    if r.n_text + s.len() <= r.text_cap && r.text is .Some(text) {
+        for i in 0..s.len() { text.write_at(r.n_text + i, s[i]) }
+    }
     r.n_text += s.len()
+}
+
+/// `c` as UTF-8.
+priv fn Runs.push_char(mut r: Runs, c: u32) needs { std.Unsafe } {
+    let len: u64 = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x1_0000 { 3 } else { 4 }
+    if r.n_text + len <= r.text_cap && r.text is .Some(text) {
+        let lead: u32 = match len { 1 => 0, 2 => 0xc0, 3 => 0xe0, _ => 0xf0 }
+        let rest = c
+        for i in 1..len {
+            text.write_at(r.n_text + len - i, (0x80 | rest & 0x3f).to_u8())
+            rest = rest >> 6
+        }
+        text.write_at(r.n_text, (lead | rest).to_u8())
+    }
+    r.n_text += len
 }
 
 priv fn Runs.start(mut r: Runs, col: u16, style: u32) needs { std.Unsafe } {
@@ -223,7 +239,6 @@ priv fn Runs.finish(r: Runs) needs { std.Unsafe } {
 priv fn row_runs(t: engine.terminal.Terminal, row: engine.grid.RowView, mut out: Runs) needs { std.Unsafe } {
     let current: Option<u32> = .None
     let cells = row.cells()
-    let char: Vec<u8> = []
     for x in 0..cells.len() {
         let cell = cells[x]
         if cell.flags().contains(engine.cell.CellFlags.WIDE_SPACER) && current is .Some(_) {
@@ -238,9 +253,7 @@ priv fn row_runs(t: engine.terminal.Terminal, row: engine.grid.RowView, mut out:
         if t.grapheme(cell) is .Some(cluster) {
             out.push_text(cluster)
         } else {
-            char.clear()
-            let _ = char.push_scalar(cell.char() ?? ' ')
-            out.push_text(char)
+            out.push_char(cell.char() ?? ' ')
         }
         out.extend(1)
     }
@@ -254,13 +267,12 @@ pub fn termy_terminal_row_runs(t: u64, y: u16, runs: Option<std.ffi.MutPtr<Termy
 
 priv fn terminal_row_runs(t: u64, y: u16, runs: Option<std.ffi.MutPtr<TermyRun>>, runs_cap: u64, runs_len: Option<std.ffi.MutPtr<u64>>, text: Option<std.ffi.MutPtr<u8>>, text_cap: u64, text_len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
     let t = attached(t)?
-    if y >= std.hot.with_box<TermyTerminal, u16>(t, { h => h.terminal.rows() }) { fail Error.invalid() }
+    if y >= std.hot.with_box<Vec<TermyTerminal>, u16>(t, { h => h[0].terminal.rows() }) { fail Error.invalid() }
     if runs_len is .None || text_len is .None { fail Error.null() }
     let _ = check_slice(runs is .None, runs_cap, 16)?
     let _ = check_slice(text is .None, text_cap, 1)?
-    let out = Runs { runs, runs_cap, text_cap }
-    std.hot.with_box<TermyTerminal, ()>(t) { h => runs_of(h.terminal, y, mut out) }
-    if text is .Some(text) { Shim.copy_out(text, out.text) }
+    let out = Runs { runs, runs_cap, text, text_cap }
+    std.hot.with_box<Vec<TermyTerminal>, ()>(t) { h => runs_of(h[0].terminal, y, mut out) }
     write(runs_len, out.n_runs)?
     write(text_len, out.n_text)?
     if out.n_runs > runs_cap || out.n_text > text_cap { fail Error.too_small() }
@@ -273,7 +285,7 @@ priv fn runs_of(t: engine.terminal.Terminal, y: u16, mut out: Runs) needs { std.
 @export("termy_terminal_damage_all")
 pub fn termy_terminal_damage_all(t: u64) -> bool {
     let r: bool = false
-    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<TermyTerminal, bool>(t, { h => h.terminal.damage().is_all() }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
+    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<Vec<TermyTerminal>, bool>(t, { h => h[0].terminal.damage().is_all() }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
     r
 }
 
@@ -286,7 +298,7 @@ pub fn termy_terminal_row_dirty(t: u64, y: u16) -> bool {
 
 priv fn terminal_row_dirty(t: u64, y: u16) -> bool needs { Shim } fails { Error } {
     let t = attached(t)?
-    std.hot.with_box<TermyTerminal, bool>(t, { h => y < h.terminal.rows() && h.terminal.damage().is_dirty(y) })
+    std.hot.with_box<Vec<TermyTerminal>, bool>(t, { h => y < h[0].terminal.rows() && h[0].terminal.damage().is_dirty(y) })
 }
 
 @export("termy_terminal_dirty_rows")
@@ -299,9 +311,17 @@ pub fn termy_terminal_dirty_rows(t: u64, rows: Option<std.ffi.MutPtr<u16>>, cap:
 priv fn terminal_dirty_rows(t: u64, rows: Option<std.ffi.MutPtr<u16>>, cap: u64) -> u64 needs { std.Unsafe } fails { Error } {
     let t = attached(t)?
     let _ = check_slice(rows is .None, cap, 2)?
-    let dirty = std.hot.with_box<TermyTerminal, Vec<u16>>(t, { h => h.terminal.damage().rows() })
-    if rows is .Some(rows) { for i in 0..std.num.min(dirty.len(), cap) { rows.write_at(i, dirty[i]) } }
-    dirty.len()
+    std.hot.with_box<Vec<TermyTerminal>, u64>(t) { h => dirty_rows(h[0].terminal, rows, cap) }
+}
+
+priv fn dirty_rows(t: engine.terminal.Terminal, rows: Option<std.ffi.MutPtr<u16>>, cap: u64) -> u64 needs { std.Unsafe } {
+    let n: u64 = 0
+    for y: u16 in 0..t.rows() {
+        if !t.damage().is_dirty(y) { continue }
+        if n < cap && rows is .Some(rows) { rows.write_at(n, y) }
+        n += 1
+    }
+    n
 }
 
 @export("termy_terminal_clear_damage")
@@ -311,8 +331,8 @@ pub fn termy_terminal_clear_damage(t: u64) -> u32 {
 
 priv fn terminal_clear_damage(t: u64) needs { Shim } fails { Error } {
     let t = attached(t)?
-    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
-        h.end_loans()
-        h.terminal.clear_damage()
+    std.hot.with_box_mut<Vec<TermyTerminal>, ()>(t) { mut h =>
+        h[0].end_loans()
+        h[0].terminal.clear_damage()
     }
 }

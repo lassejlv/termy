@@ -23,6 +23,8 @@ void termy_ffi_copy_in(uint8_t *dst, size_t len, const uint8_t *src) {
   if (len) memcpy(dst, src, len);
 }
 
+void termy_ffi_copy_some(uint8_t *dst, const uint8_t *src, uint64_t len) { memcpy(dst, src, len); }
+
 void termy_ffi_copy_out(uint8_t *dst, const uint8_t *src, size_t len) {
   if (len) memcpy(dst, src, len);
 }

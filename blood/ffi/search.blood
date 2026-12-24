@@ -73,11 +73,11 @@ priv fn search_next(t: u64, q: u64, from: Option<std.ffi.Ptr<TermyPoint>>, direc
 }
 
 priv fn find_next(t: u64, q: engine.search.Query, from: Option<engine.search.Point>, direction: engine.search.Direction) -> Option<engine.search.Match> {
-    std.hot.with_box<TermyTerminal, Option<engine.search.Match>>(t, { h => h.terminal.search(q, from, direction) })
+    std.hot.with_box<Vec<TermyTerminal>, Option<engine.search.Match>>(t, { h => h[0].terminal.search(q, from, direction) })
 }
 
 priv fn find_all(t: u64, q: engine.search.Query) -> Vec<engine.search.Match> {
-    std.hot.with_box<TermyTerminal, Vec<engine.search.Match>>(t, { h => h.terminal.search_all(q) })
+    std.hot.with_box<Vec<TermyTerminal>, Vec<engine.search.Match>>(t, { h => h[0].terminal.search_all(q) })
 }
 
 @export("termy_search_all")
@@ -106,7 +106,7 @@ pub fn termy_terminal_lines(t: u64, first: Option<std.ffi.MutPtr<u64>>, end: Opt
 
 priv fn terminal_lines(t: u64, first: Option<std.ffi.MutPtr<u64>>, end: Option<std.ffi.MutPtr<u64>>) needs { std.Unsafe } fails { Error } {
     let t = attached(t)?
-    let lines = std.hot.with_box<TermyTerminal, (u64, u64)>(t, { h => h.terminal.lines() })
+    let lines = std.hot.with_box<Vec<TermyTerminal>, (u64, u64)>(t, { h => h[0].terminal.lines() })
     write(first, lines.0)?
     write(end, lines.1)?
 }

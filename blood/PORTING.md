@@ -479,6 +479,9 @@ test "platform" { provide { Sys } { assert probe()? >= 0 && Sys.getppid() > 0 &&
 - **Handles for several threads** (`termy_config_t`, `termy_query_t`, `termy_session_t`): `with_box` traps when two threads open one box. The box holds a `Shared`, and `ffi.shared(h)?` takes a second owner of it under a short lock; release that with a `defer`.
 - A session lends its terminal by trading it with a placeholder in the handle (`std.mem.swap`) for the length of the callback: see `trade` in `ffi/session.blood`.
 - Release the box before calling back into C: read the `Callback` out with `with_box`, then `fire()`.
+- **Short strings.** A `str` of up to 23 bytes lives inside the value, so a pointer to it dies with the frame that held it. Lend C the bytes through `Lent` in `ffi/abi.blood`, which keeps them on the heap until the next change.
+- **Large handles.** Opening a `std.hot` box moves the value out and back: 15 KB of terminal cost 3.7 us a call. Box a one-element `Vec` of it, as the terminal handle does, and only the `Vec` moves.
+- **The heap inside a callback.** Blood code that C calls maps its heap when it first allocates and unmaps it on return, about 20 us. A call a host makes for every key or row allocates nothing inside `Shim.call`: it writes through the caller's pointers, or fills a buffer made in the `@export` before it (`scratch` in `ffi/input.blood`).
 - `blood build ffi --emit cdylib -o libtermy.so`, and `--emit staticlib`.
 
 ## Tests
