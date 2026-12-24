@@ -1,0 +1,176 @@
+/// OSC 7501, the Program Status Protocol.
+namespace engine.tests.status
+
+priv fn b64(s: [u8]) -> str {
+    let out: Vec<u8> = []
+    engine.base64.encode(s, mut out)
+    while out.len() > 0 && out[out.len() - 1] == '=' { let _ = out.try_pop() }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn report(mut t: engine.terminal.Terminal, body: str) {
+    t.feed("\x1b]7501;${body}\x1b\\")
+}
+
+priv fn states(t: engine.terminal.Terminal) -> Vec<(str, engine.terminal.StatusState)> {
+    [(r.id.clone(), r.state) for r in t.program_status().records()]
+
+}
+
+test "a report sets the root record" {
+    let t = engine.tests.common.term(20, 3)
+    // The example from the specification.
+    t.feed(b"\x1b]7501;state=blocked:kind=permission:app=terraform:msg=QXBwbHkgMyB0byBhZGQsIDEgdG8gY2hhbmdlLCAwIHRvIGRlc3Ryb3k/\x1b\\")
+    let status = t.program_status()
+    let root = status.get("").get()?
+    assert root.state() == engine.terminal.StatusState.Blocked
+    assert root.kind() == .Some(engine.terminal.BlockedKind.Permission)
+    assert root.app() == .Some("terraform")
+    assert root.msg() == .Some("Apply 3 to add, 1 to change, 0 to destroy?")
+    assert root.progress() == .None
+    assert t.drain_events() == [engine.terminal.Event.ProgramStatus]
+    assert t.text() == "" // nothing reaches the screen
+
+    // A report replaces its record completely.
+    report(mut t, "state=working:progress=40")
+    let root = t.program_status().get("").get()?
+    assert (root.state(), root.progress(), root.kind()) == (engine.terminal.StatusState.Working, .Some(40), .None)
+    assert root.app() is .None && root.msg() is .None
+}
+
+test "ids make a tree that clears by subtree" {
+    let t = engine.tests.common.term(20, 3)
+    report(
+        mut t,
+        "state=working:app=deploy:msg=${b64("Deploying v2.4.1")}",
+    )
+    report(
+        mut t,
+        "state=working:id=us-east:title=${b64("US East")}:progress=40",
+    )
+    report(mut t, "state=blocked:kind=question:id=us-east/db")
+    report(mut t, "state=done:id=eu-west")
+    report(mut t, "state=idle:id=us-eastern")
+    let status = t.program_status()
+    let db = status.get("us-east/db").get()?
+    assert status.app(db) == .Some("deploy") // inherited from the root
+    assert status.get("us-east").get()?.title() == .Some("US East")
+    report(mut t, "state=clear:id=us-east")
+    assert states(t) == [
+            ("", engine.terminal.StatusState.Working),
+            ("eu-west", engine.terminal.StatusState.Done),
+            ("us-eastern", engine.terminal.StatusState.Idle),
+        ]
+    report(mut t, "state=clear")
+    assert t.program_status().is_empty()
+}
+
+test "pairs are parsed leniently and reports rejected whole" {
+    let t = engine.tests.common.term(20, 3)
+    // Whitespace, a pair without '=', an unknown key, a bad value, a repeated key.
+    report(
+        mut t,
+        " state = idle : junk : future=1 : app=a b : app = cargo : progress=5",
+    )
+    let root = t.program_status().get("").get()?
+    assert (root.state(), root.app(), root.progress()) == (engine.terminal.StatusState.Idle, .Some("cargo"), .None)
+    let _ = t.drain_events()
+
+    let ignored: Vec<str> = [
+        "app=cargo",                                // no state
+        "state=sleeping",                               // unknown state
+        "state=done:msg=!!!!",                          // value outside the set: skipped,
+        "state=done:id=a//b",                           // empty id segment
+        "state=done:id=${"a/".repeat(8)}a",     // 9 levels
+        "state=done:id=${"x".repeat(33)}",           // segment too long
+        "state=done:msg=${b64("two\nlines")}",       // control character
+        "state=done:msg=${b64("\u{85}")}",           // C1 control
+        "state=done:msg=Zm9v!",                         // value outside the set: skipped
+        "state=done:app=${"a".repeat(33)}",          // app over its limit
+        "state=done:title=${b64("t".repeat(193))}", // title over its limit
+        "state=done:msg=${b64("m".repeat(2049))}",  // msg over its limit
+        "state=done:${"k".repeat(17)}=1",            // key over its limit
+        "state=done:pad=${"p".repeat(4100)}",        // sequence over 4096 bytes
+    ]
+    for body in ignored.view_of()[..2] {
+        report(mut t, body)
+        assert t.program_status().get("").get()?.state() == engine.terminal.StatusState.Idle
+    }
+    for body in ignored.view_of()[2..] {
+        report(mut t, "state=idle")
+        report(mut t, body)
+        let root = t.program_status().get("").get()?
+        let skipped_pair = body.contains("!!") || body.ends_with("Zm9v!")
+        assert root.state() == if skipped_pair { engine.terminal.StatusState.Done } else { engine.terminal.StatusState.Idle }
+    }
+    // kind only with blocked, progress only with working and blocked, both within range.
+    report(mut t, "state=done:kind=auth:progress=50")
+    let root = t.program_status().get("").get()?
+    assert (root.kind(), root.progress()) == (.None, .None)
+    report(mut t, "state=blocked:kind=login:progress=101")
+    let root = t.program_status().get("").get()?
+    assert (root.kind(), root.progress()) == (.None, .None)
+    report(mut t, "state=blocked:kind=auth:progress=100:app=a+b.c_d-e")
+    let root = t.program_status().get("").get()?
+    assert (root.kind(), root.progress(), root.app()) == (.Some(engine.terminal.BlockedKind.Auth), .Some(100), .Some("a+b.c_d-e"))
+    report(mut t, "state=idle:app=caf\u{e9}")
+    assert t.program_status().get("").get()?.app() == .None
+}
+
+test "records are capped by least recent update" {
+    let t = engine.tests.common.term(20, 3)
+    for i in 0..300 {
+        report(mut t, "state=working:id=job${i}")
+    }
+    report(mut t, "state=done:id=job100")
+    let status = t.program_status()
+    assert status.records().len() == 256
+    assert status.get("job43").is_none() && status.get("job44").is_some()
+    assert status.records()[255].id == "job100"
+}
+
+test "prompts and exits drop running records" {
+    let t = engine.tests.common.term(20, 3)
+    for pair in [
+        ("a", "idle"),
+        ("b", "working"),
+        ("c", "done"),
+        ("d", "blocked"),
+        ("e", "error"),
+    ] {
+        let (id, state) = pair
+        report(mut t, "state=${state}:id=${id}")
+    }
+    let _ = t.drain_events()
+    t.feed(b"\x1b]133;A\x07$ ")
+    assert states(t) == [
+            ("a", engine.terminal.StatusState.Idle),
+            ("c", engine.terminal.StatusState.Done),
+            ("e", engine.terminal.StatusState.Error),
+        ]
+    assert t.drain_events() == [engine.terminal.Event.ProgramStatus]
+    t.feed(b"\x1b]133;A\x07")
+    assert t.drain_events().len() == 0 // nothing to drop, no event
+
+    report(mut t, "state=working:id=f")
+    t.program_exited()
+    assert t.program_status().get("f").is_none()
+    assert t.program_status().records().len() == 3
+
+    // Screens and soft resets keep records; a full reset removes them.
+    t.feed(b"\x1b[?1049h\x1b[!p\x1b[?1049l")
+    assert t.program_status().records().len() == 3
+    let _ = t.drain_events()
+    t.feed(b"\x1bc")
+    assert t.program_status().is_empty()
+    assert t.drain_events() == [engine.terminal.Event.ProgramStatus]
+}
+
+test "feature detection is answered in kind" {
+    let t = engine.tests.common.term(20, 3)
+    t.feed(b"\x1b]7501;?\x1b\\")
+    assert engine.tests.common.reply(mut t) == "\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\"
+    t.feed(b"\x1b]7501;?\x07")
+    assert engine.tests.common.reply(mut t).ends_with("auth\x07")
+    assert t.program_status().is_empty()
+}

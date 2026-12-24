@@ -1,0 +1,160 @@
+/// iTerm2's OSC 1337 commands and OSC 21337 session status.
+namespace engine.tests.iterm
+
+priv fn osc(body: str) -> str {
+    "\x1b]1337;${body}\x07"
+}
+
+priv fn b64(s: [u8]) -> str {
+    let out: Vec<u8> = []
+    engine.base64.encode(s, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn events(mut t: engine.terminal.Terminal) -> Vec<engine.terminal.Event> {
+    t.drain_events()
+}
+
+test "marks and scrollback" {
+    let t = engine.tests.common.term(10, 3)
+    t.feed("a\r\nb${osc("SetMark")}\r\nc\r\nd\r\ne")
+    let .Some(row) = t.line_row(1) else { fail std.NotFound {} }
+    assert row.marks().contains(engine.grid.ShellMarks.BOOKMARK)
+    assert t.prompt_line(.None, engine.search.Direction.Backward) == .Some(1) // marks are jump targets
+    assert t.history_len() == 2
+    t.feed(osc("ClearScrollback"))
+    assert t.history_len() == 0 && engine.tests.common.grid(t)[2] == "e........."
+}
+
+test "directory host attention focus and badge" {
+    let t = engine.tests.common.term(10, 3)
+    t.feed(osc("CurrentDir=/home/me/src"))
+    t.feed(osc("RemoteHost=me@box.example"))
+    t.feed(osc("RequestAttention=yes"))
+    t.feed(osc("RequestAttention=fireworks"))
+    t.feed(osc("RequestAttention=no"))
+    t.feed(osc("StealFocus"))
+    t.feed(osc("SetBadgeFormat=${b64("build\nmain")}"))
+    t.feed(osc("SetBadgeFormat=${b64("bad\x1b[31m")}"))
+    assert events(mut t) == [
+            engine.terminal.Event.Cwd("/home/me/src"),
+            engine.terminal.Event.RemoteHost("me@box.example"),
+            engine.terminal.Event.Attention(engine.terminal.Attention.Continuous),
+            engine.terminal.Event.Attention(engine.terminal.Attention.Once),
+            engine.terminal.Event.Attention(engine.terminal.Attention.Stop),
+            engine.terminal.Event.WindowOp(engine.terminal.WindowOp.Raise),
+            engine.terminal.Event.Badge("build\nmain"),
+        ]
+    assert t.badge() == "build\nmain"
+    t.feed(osc("CurrentDir="))
+    t.feed(osc("RemoteHost=${"h".repeat(600)}"))
+    assert events(mut t) == []
+}
+
+test "user variables" {
+    let t = engine.tests.common.term(10, 3)
+    t.feed(osc("SetUserVar=git.branch=${b64("main")}"))
+    t.feed(osc("SetUserVar=bad name=${b64("x")}"))
+    t.feed(osc("SetUserVar=ctl=${b64("a\rb")}"))
+    assert t.user_var("git.branch") == .Some("main")
+    assert t.user_vars().len() == 1
+    assert events(mut t) == [engine.terminal.Event.UserVar { name: "git.branch" }]
+    t.feed(osc("ReportVariable=${b64("user.git.branch")}"))
+    t.feed(osc("ReportVariable=${b64("session.name")}"))
+    assert engine.tests.common.reply(mut t) == "\x1b]1337;ReportVariable=${b64("main")}\x07\x1b]1337;ReportVariable=\x07"
+    for i in 0..70 {
+        t.feed(osc("SetUserVar=v${i}=${b64("x")}"))
+    }
+    assert t.user_vars().len() == 64
+    assert t.user_vars()[0].0 == "v6" // the oldest go first
+    t.feed(b"\x1bc")
+    assert t.user_vars().len() == 0
+}
+
+test "cell size cursor shape and copy" {
+    let t = engine.tests.common.term(10, 3)
+    t.feed(osc("ReportCellSize"))
+    assert engine.tests.common.reply(mut t) == "" // unknown cell size
+    t.set_cell_pixel_size(8, 17)
+    t.feed(b"\x1b]1337;ReportCellSize\x1b\\")
+    assert engine.tests.common.reply(mut t) == "\x1b]1337;ReportCellSize=17.0;8.0;1.0\x1b\\"
+    t.feed(osc("CursorShape=1"))
+    assert t.cursor().shape == engine.terminal.CursorShape.Bar
+    t.feed(osc("CursorShape=2"))
+    assert t.cursor().shape == engine.terminal.CursorShape.Underline
+    t.feed(osc("Copy=:${b64("copied")}"))
+    assert events(mut t) == [engine.terminal.Event.ClipboardStore { selection: 'c', data: b"copied" }]
+}
+
+test "notifications and colors" {
+    let t = engine.tests.common.term(10, 3)
+    let n = "Notification=title=${b64("Build")};subtitle=${b64("main")};message=${b64("passed")}"
+    t.feed(osc(n))
+    t.feed(osc("Notification=message=${b64("only")}"))
+    assert events(mut t) == [
+            engine.terminal.Event.Notification {
+                title: "Build",
+                body: "main\npassed"
+            },
+            engine.terminal.Event.Notification {
+                title: "",
+                body: "only"
+            },
+        ]
+    t.feed(osc("SetColors=fg=f00"))
+    t.feed(osc("SetColors=bg=p3:102030"))
+    t.feed(osc("SetColors=br_blue=00ff00"))
+    t.feed(osc("SetColors=selbg=i:12"))
+    t.feed(osc("SetColors=curfg=zzz"))
+    let p = t.palette()
+    assert p.foreground == engine.terminal.Rgb.new(255, 0, 0)
+    assert p.background == engine.terminal.Rgb.new(0x10, 0x20, 0x30)
+    assert p.colors[12] == engine.terminal.Rgb.new(0, 255, 0)
+    assert p.selection_background == .Some(engine.terminal.Rgb.new(0, 255, 0))
+    assert p.cursor_text == .None
+}
+
+test "session status maps onto the root record" {
+    let t = engine.tests.common.term(10, 3)
+    t.feed(b"\x1b]21337;indicator=#ff8000;status=Thinking\\; hard;status-color=rgb:00/80/ff;detail=step 2\x07")
+    let root = t.program_status().get("").get()?.clone()
+    assert root.state() == engine.terminal.StatusState.Idle
+    assert (root.title(), root.msg()) == (.Some("Thinking; hard"), .Some("step 2"))
+    assert root.indicator() == .Some(engine.terminal.Rgb.new(255, 128, 0))
+    assert root.title_color() == .Some(engine.terminal.Rgb.new(0, 128, 255))
+
+    t.feed(b"\x1b]21337;detail=\x07")
+    let root = t.program_status().get("").get()?.clone()
+    assert (root.title(), root.msg()) == (.Some("Thinking; hard"), .None) // omitted stays, empty clears
+    t.feed(b"\x1b]21337;status=\xff\x07\x1b]21337;indicator=nope\x07")
+    assert t.program_status().get("").get()?.title() == .Some("Thinking; hard") // bad reports are dropped
+
+    // expires-on=progress-end: the then- fields once the progress bar stops.
+    t.feed(b"\x1b]9;4;1;50\x07\x1b]21337;status=Building;expires-on=progress-end;then-status=Built\x07")
+    assert t.program_status().get("").get()?.title() == .Some("Building")
+    t.feed(b"\x1b]9;4;0\x07")
+    let root = t.program_status().get("").get()?.clone()
+    assert (root.title(), root.indicator()) == (.Some("Built"), .None)
+    t.feed(b"\x1b]21337;status=x;expires-on=progress-end\x07\x1b]9;4;1;5\x07\x1b]9;4;0\x07")
+    assert t.program_status().is_empty() // no then- fields: cleared
+
+    // OSC 7501 wins.
+    t.feed(b"\x1b]21337;status=old\x07\x1b]7501;state=working:id=job\x07\x1b]21337;status=new\x07")
+    let ids = [r.id.clone() for r in t.program_status().records()]
+
+    assert ids == ["job"]
+    t.feed(b"\x1bc\x1b]21337;status=again\x07")
+    assert t.program_status().get("").get()?.title() == .Some("again") // until a reset
+    assert events(mut t).contains(engine.terminal.Event.ProgramStatus)
+}
+
+test "tab color" {
+    let t = engine.tests.common.term(20, 3)
+    t.feed(b"\x1b]6;1;bg;red;brightness;255\x07\x1b]6;1;bg;blue;brightness;300\x07")
+    assert t.tab_color() == .Some(engine.terminal.Rgb.new(255, 0, 255))
+    assert events(mut t)[1] == (engine.terminal.Event.TabColor(.Some(engine.terminal.Rgb.new(255, 0, 255))))
+    t.feed(b"\x1b]6;1;bg;teal;brightness;9\x07\x1b]6;1;bg;green;brightness\x07")
+    assert t.tab_color() == .Some(engine.terminal.Rgb.new(255, 0, 255)) // bad channels are ignored
+    t.feed(b"\x1b]6;1;bg;*;default\x07")
+    assert t.tab_color() is .None && events(mut t) == [engine.terminal.Event.TabColor(.None)]
+}

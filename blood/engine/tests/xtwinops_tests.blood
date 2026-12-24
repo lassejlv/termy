@@ -1,0 +1,102 @@
+/// XTWINOPS: window operations as events, reports from the embedder's window state, the
+/// title stack with icon labels, and title reports under the security policy.
+namespace engine.tests.xtwinops
+
+priv fn ops(mut t: engine.terminal.Terminal) -> Vec<engine.terminal.WindowOp> {
+    let out: Vec<engine.terminal.WindowOp> = []
+    for e in t.drain_events() { if e is .WindowOp(op) { out.push(op) } }
+    out
+
+}
+
+test "window operations are events" {
+    let t = engine.tests.common.term(20, 5)
+    t.feed(
+        b"\x1b[1t\x1b[2t\x1b[3;10;0t\x1b[5t\x1b[6t\x1b[9;1t\x1b[9;0t\x1b[9;2t\x1b[9;3t\x1b[9;7t",
+    )
+    t.feed(b"\x1b[10;1t\x1b[10;0t\x1b[10;2t\x1b[10;3t")
+    assert ops(mut t) == [
+            engine.terminal.WindowOp.Deiconify,
+            engine.terminal.WindowOp.Iconify,
+            engine.terminal.WindowOp.Move { x: 10, y: 0 },
+            engine.terminal.WindowOp.Raise,
+            engine.terminal.WindowOp.Lower,
+            engine.terminal.WindowOp.Maximize(engine.terminal.Maximize.Both),
+            engine.terminal.WindowOp.Maximize(engine.terminal.Maximize.Restore),
+            engine.terminal.WindowOp.Maximize(engine.terminal.Maximize.Vertically),
+            engine.terminal.WindowOp.Maximize(engine.terminal.Maximize.Horizontally),
+            engine.terminal.WindowOp.FullScreen(engine.terminal.FullScreen.Enter),
+            engine.terminal.WindowOp.FullScreen(engine.terminal.FullScreen.Exit),
+            engine.terminal.WindowOp.FullScreen(engine.terminal.FullScreen.Toggle),
+        ]
+    assert engine.tests.common.reply(mut t) == "" // nothing is answered
+}
+
+test "reports come from the window state" {
+    let t = engine.tests.common.term(20, 5)
+    t.feed(b"\x1b[11t\x1b[13t\x1b[15t\x1b[19t")
+    assert engine.tests.common.reply(mut t) == "\x1b[1t\x1b[9;5;20t" // position and screen unknown
+    t.set_cell_pixel_size(10, 20)
+    t.set_window_state(engine.terminal.WindowState {
+        iconified: true,
+        position: .Some((-5, 30)),
+        screen: .Some((1920, 1080)),
+    })
+    t.feed(b"\x1b[11t\x1b[13t\x1b[13;2t\x1b[15t\x1b[19t")
+    assert engine.tests.common.reply(mut t) == "\x1b[2t\x1b[3;-5;30t\x1b[3;-5;30t\x1b[5;1080;1920t\x1b[9;54;192t"
+}
+
+test "resizes follow mode 40" {
+    let t = engine.tests.common.term(20, 5)
+    t.set_cell_pixel_size(10, 20)
+    t.feed(b"\x1b[4;200;300t\x1b[30t")
+    assert (t.cols(), t.rows()) == (20, 5) // not without mode 40
+    t.feed(b"\x1b[?40h\x1b[4;200;300t")
+    assert (t.cols(), t.rows()) == (30, 10)
+    t.feed(b"\x1b[4;100t")
+    assert (t.cols(), t.rows()) == (30, 5) // an omitted width stays
+    t.feed(b"\x1b[4;0t")
+    assert (t.cols(), t.rows()) == (30, 5) // 0 needs the screen's size
+    t.set_window_state(engine.terminal.WindowState {
+        screen: .Some((400, 300)) })
+    t.feed(b"\x1b[4;0;0t")
+    assert (t.cols(), t.rows()) == (40, 15)
+    t.feed(b"\x1b[24t")
+    assert (t.cols(), t.rows()) == (40, 24) // DECSLPP
+    let resizes: u64 = 0
+    for e in t.drain_events() { if e is .ResizeRequest { .. } { resizes += 1 } }
+    assert resizes == 4
+}
+
+test "title reports need the policy" {
+    let t = engine.tests.common.term(20, 5)
+    t.feed(b"\x1b]0;both\x07\x1b]1;icon\x07\x1b]2;title\x07")
+    assert (t.icon_name(), t.title()) == ("icon", "title")
+    t.feed(b"\x1b[20t\x1b[21t")
+    assert engine.tests.common.reply(mut t) == "\x1b]L\x1b\\\x1b]l\x1b\\" // empty by default
+
+    let t = engine.terminal.Terminal.new(engine.terminal.TerminalOptions {
+        sip: engine.intern.fixed_key(),
+        cols: 20,
+        rows: 5,
+        security: engine.terminal.SecurityPolicy {
+            allow_title_report: true } })
+    t.feed("\x1b]1;my icon\x07\x1b]2;rm -rf ~\u{85}\r\x07\x1b[20t\x1b[21t")
+    assert engine.tests.common.reply(mut t) == "\x1b]Lmy icon\x1b\\\x1b]lrm -rf ~\x1b\\" // never control characters
+    t.set_security_policy(engine.terminal.SecurityPolicy.default())
+    t.feed(b"\x1b[21t")
+    assert engine.tests.common.reply(mut t) == "\x1b]l\x1b\\"
+}
+
+test "the title stack keeps icon labels" {
+    let t = engine.tests.common.term(20, 5)
+    t.feed(b"\x1b]1;i1\x07\x1b]2;t1\x07\x1b[22t\x1b]1;i2\x07\x1b]2;t2\x07")
+    t.feed(b"\x1b[22;1t\x1b]1;i3\x07\x1b[23;0t")
+    assert (t.icon_name(), t.title()) == ("i2", "t2") // 22;1 pushed only the icon
+    t.feed(b"\x1b[23;2t")
+    assert (t.icon_name(), t.title()) == ("i2", "t1") // 23;2 restores only the title
+    t.feed(b"\x1b[22;2t\x1b]2;t4\x07\x1b[23;1t")
+    assert (t.icon_name(), t.title()) == ("i2", "t4") // an entry without an icon
+    t.feed(b"\x1bc")
+    assert t.icon_name() == "i2" // RIS keeps the labels, as the title
+}

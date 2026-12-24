@@ -1,0 +1,189 @@
+/// kitty's clipboard protocol, OSC 5522, and paste events (DEC mode 5522).
+namespace engine.tests.kitty_clipboard
+
+priv fn b64(s: [u8]) -> str {
+    let out: Vec<u8> = []
+    engine.base64.encode(s, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn osc(meta: str, payload: str) -> str {
+    "\x1b]5522;${meta};${payload}\x1b\\"
+}
+
+priv fn with_read(read: engine.terminal.ClipboardRead) -> engine.terminal.Terminal {
+    engine.terminal.Terminal.new(engine.terminal.TerminalOptions {
+        sip: engine.intern.fixed_key(),
+        cols: 20,
+        rows: 4,
+        clipboard: engine.terminal.ClipboardPolicy { read, write: true } })
+}
+
+test "writes of several types in chunks" {
+    let t = engine.tests.common.term(20, 4)
+    let png = b64(b"\x89PNG....")
+    let a = png[..5].clone()
+    let b = png[5..].clone()
+    t.feed(osc("type=write:id=mux 1!", ""))
+    t.feed(
+        osc(
+            "type=wdata:mime=${b64(b"text/plain")}",
+            b64(b"hello"),
+        ),
+    )
+    t.feed(osc("type=wdata:mime=${b64(b"image/png")}", a))
+    t.feed(osc("type=wdata:mime=${b64(b"image/png")}", b))
+    t.feed(
+        osc(
+            "type=walias:mime=${b64(b"text/plain")}",
+            b64(b"UTF8_STRING text/x-x"),
+        ),
+    )
+    t.feed(b"\x1b]5522;type=wdata\x1b\\")
+    assert engine.tests.common.reply(mut t) == "\x1b]5522;type=write:status=DONE:id=mux1\x1b\\" // ids are sanitized
+    assert t.drain_events().contains(engine.terminal.Event.ClipboardWrite)
+    assert t.take_clipboard_write() == .Some(engine.terminal.ClipboardWrite {
+            location: engine.input.ClipboardLocation.Clipboard,
+            items: [("text/plain", b"hello"), ("image/png", b"\x89PNG....")],
+            aliases: [(
+                "text/plain",
+                ["UTF8_STRING", "text/x-x"]
+            )],
+            credential: .None,
+        })
+    assert t.take_clipboard_write() == .None
+}
+
+test "bad writes are refused" {
+    let t = engine.tests.common.term(20, 4)
+    let wdata = "type=wdata:mime=${b64(b"text/plain")}"
+    // Not padded as a whole.
+    t.feed(osc("type=write", ""))
+    t.feed(osc(wdata, "aGk"))
+    t.feed(b"\x1b]5522;type=wdata\x1b\\")
+    assert engine.tests.common.reply(mut t) == "\x1b]5522;type=write:status=EINVAL\x1b\\"
+    // Whitespace is not base64; later packets of the request are ignored.
+    t.feed(osc("type=write", ""))
+    t.feed(osc(wdata, "aGk h"))
+    t.feed(osc(wdata, "aGk="))
+    t.feed(b"\x1b]5522;type=wdata\x1b\\")
+    assert engine.tests.common.reply(mut t) == "\x1b]5522;type=write:status=EINVAL\x1b\\"
+    // Data without a type.
+    t.feed(osc("type=write", ""))
+    t.feed(osc("type=wdata", "aGk="))
+    assert engine.tests.common.reply(mut t) == "\x1b]5522;type=write:status=EINVAL\x1b\\"
+    // A new write replaces an unfinished one without a word.
+    t.feed(osc("type=write", ""))
+    t.feed(osc(wdata, b64(b"old")))
+    t.feed(osc("type=write:loc=primary", ""))
+    t.feed(osc(wdata, b64(b"new")))
+    t.feed(b"\x1b]5522;type=wdata\x1b\\")
+    assert engine.tests.common.reply(mut t) == "\x1b]5522;type=write:status=DONE\x1b\\"
+    let w = t.take_clipboard_write().get()?
+    assert (w.location, w.items) == ( engine.input.ClipboardLocation.Primary, [("text/plain", b"new")] )
+    // The policy.
+    t.set_clipboard_policy(engine.terminal.ClipboardPolicy {
+        read: engine.terminal.ClipboardRead.Ask,
+        write: false,
+    })
+    t.feed(osc("type=write", ""))
+    t.feed(osc(wdata, b64(b"x")))
+    t.feed(b"\x1b]5522;type=wdata\x1b\\")
+    assert engine.tests.common.reply(mut t) == "\x1b]5522;type=write:status=EPERM\x1b\\"
+    assert t.take_clipboard_write() == .None
+}
+
+test "reads and their answers" {
+    let t = with_read(engine.terminal.ClipboardRead.Ask)
+    t.feed(osc("type=read:id=a", b64(b".")))
+    let read = t.pending_clipboard_mime_read().get()?.clone()
+    assert read.mimes is .None && !read.ask // listing types needs no permission
+    assert !t.answer_clipboard_data([("x", b"y")]) // a listing wants types
+    assert t.answer_clipboard_types(["text/plain", "image/png"])
+    assert engine.tests.common.reply(mut t) == "\x1b]5522;type=read:status=OK:id=a\x1b\\\x1b]5522;type=read:status=DATA:mime=Lg==:id=a;${b64(b"text/plain image/png")}\x1b\\\x1b]5522;type=read:status=DONE:id=a\x1b\\"
+
+    let pw = "pw=${b64(b"secret")}:name=${b64(b"vim")}"
+    t.feed(
+        osc(
+            "type=read:loc=primary:${pw}",
+            b64(b"text/plain image/png"),
+        ),
+    )
+    let read = t.pending_clipboard_mime_read().get()?.clone()
+    assert read.location == engine.input.ClipboardLocation.Primary
+    assert read.mimes == .Some(["text/plain", "image/png"])
+    assert read.credential == .Some(engine.terminal.ClipboardCredential { password: "secret", name: "vim" })
+    assert read.ask
+    let big: Vec<u8> = Vec.filled(5000, 7)
+    assert t.answer_clipboard_data([("image/png", big)])
+    let out = engine.tests.common.reply(mut t)
+    let mime = b64(b"image/png")
+    assert out.count("status=DATA:mime=${mime};") == 2 // 4096-byte chunks
+    assert out.contains(b64(big.view_of()[..4096])) && out.ends_with("type=read:status=DONE\x1b\\")
+
+    t.feed(osc("type=read", b64(b"text/plain")))
+    assert t.refuse_clipboard_mime_read(engine.terminal.ClipboardError.Unavailable)
+    assert engine.tests.common.reply(mut t) == "\x1b]5522;type=read:status=ENOSYS\x1b\\"
+    t.feed(osc("type=read", b64(b"text/plain")))
+    assert t.answer_clipboard_data([])
+    assert engine.tests.common.reply(mut t) == "\x1b]5522;type=read:status=ENOSYS\x1b\\" // none of the types
+
+    // A newer read replaces a waiting one, which hears EBUSY.
+    t.feed(osc("type=read:id=1", b64(b"text/plain")))
+    t.feed(osc("type=read:id=2", b64(b"text/html")))
+    assert engine.tests.common.reply(mut t) == "\x1b]5522;type=read:status=EBUSY:id=1\x1b\\"
+
+    let t = with_read(engine.terminal.ClipboardRead.Deny)
+    t.feed(osc("type=read", b64(b"text/plain")))
+    assert engine.tests.common.reply(mut t) == "\x1b]5522;type=read:status=EPERM\x1b\\"
+    assert t.pending_clipboard_mime_read().is_none()
+    t.feed(osc("type=read", "dGV4dC9wbGFpbg"))
+    assert engine.tests.common.reply(mut t) == "" // unpadded: ignored
+}
+
+test "paste events" {
+    let t = with_read(engine.terminal.ClipboardRead.Ask)
+    assert !t.paste_event(engine.input.ClipboardLocation.Clipboard, ["text/plain"]) // mode off: paste as usual
+    t.feed(b"\x1b[?5522$p\x1b[?5522h\x1b[?5522$p")
+    assert engine.tests.common.reply(mut t) == "\x1b[?5522;2$$y\x1b[?5522;1$$y"
+    assert t.input_modes().paste_events
+    assert t.paste_event(engine.input.ClipboardLocation.Primary, ["text/plain", "text/html"])
+    let out = engine.tests.common.reply(mut t)
+    let from = out.find(":pw=")? + 4
+    let pw = out[from..out.find_from("\x1b", from)?].clone()
+    assert out == "\x1b]5522;type=read:status=OK:loc=primary:pw=${pw}\x1b\\\x1b]5522;type=read:status=DATA:mime=Lg==:pw=${pw};${b64(b"text/plain text/html")}\x1b\\\x1b]5522;type=read:status=DONE:pw=${pw}\x1b\\"
+    let name = b64(b"Paste event")
+    // The password is for the primary selection only, and for one read.
+    t.feed(
+        osc(
+            "type=read:pw=${pw}:name=${name}",
+            b64(b"text/plain"),
+        ),
+    )
+    assert t.pending_clipboard_mime_read().get()?.ask
+    t.feed(
+        osc(
+            "type=read:loc=primary:pw=${pw}",
+            b64(b"text/plain"),
+        ),
+    )
+    assert t.pending_clipboard_mime_read().get()?.ask // a password needs its name
+    t.feed(
+        osc(
+            "type=read:loc=primary:pw=${pw}:name=${name}",
+            b64(b"text/plain"),
+        ),
+    )
+    assert !t.pending_clipboard_mime_read().get()?.ask // vouched for
+    t.feed(
+        osc(
+            "type=read:loc=primary:pw=${pw}:name=${name}",
+            b64(b"text/plain"),
+        ),
+    )
+    assert t.pending_clipboard_mime_read().get()?.ask // used up
+
+    assert t.paste_event(engine.input.ClipboardLocation.Primary, ["text/plain"])
+    let other = engine.tests.common.reply(mut t)
+    assert !other.contains(pw) // a new password each time
+}

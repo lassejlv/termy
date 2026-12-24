@@ -1,0 +1,95 @@
+/// OSC 22 pointer shapes.
+namespace engine.tests.pointer
+
+priv fn osc22(mut t: engine.terminal.Terminal, body: str) {
+    t.feed("\x1b]22;${body}\x1b\\")
+}
+
+test "set push pop and reset" {
+    let t = engine.tests.common.term(20, 3)
+    assert t.pointer_shape() == .None
+    osc22(mut t, "pointer")
+    assert t.pointer_shape() == .Some(engine.terminal.PointerShape.Pointer)
+    osc22(mut t, "=text")
+    assert t.pointer_shape() == .Some(engine.terminal.PointerShape.Text) // a set replaces the top
+    osc22(mut t, ">wait,crosshair,no-such-shape")
+    assert t.pointer_shape() == .Some(engine.terminal.PointerShape.Crosshair)
+    osc22(mut t, "<")
+    assert t.pointer_shape() == .Some(engine.terminal.PointerShape.Wait)
+    osc22(mut t, "<ignored,names")
+    osc22(mut t, "<")
+    osc22(mut t, "<")
+    assert t.pointer_shape() == .None // pops past the bottom do nothing
+    osc22(mut t, "bogus")
+    assert t.pointer_shape() == .None // unknown names are ignored
+    osc22(mut t, "hand2")
+    assert t.pointer_shape() == .Some(engine.terminal.PointerShape.Pointer) // X11 names are aliases
+    osc22(mut t, "")
+    assert t.pointer_shape() == .None // an empty set resets
+    let events = t.drain_events()
+    assert events == [
+            engine.terminal.Event.PointerShape(.Some(engine.terminal.PointerShape.Pointer)),
+            engine.terminal.Event.PointerShape(.Some(engine.terminal.PointerShape.Text)),
+            engine.terminal.Event.PointerShape(.Some(engine.terminal.PointerShape.Crosshair)),
+            engine.terminal.Event.PointerShape(.Some(engine.terminal.PointerShape.Wait)),
+            engine.terminal.Event.PointerShape(.Some(engine.terminal.PointerShape.Text)),
+            engine.terminal.Event.PointerShape(.None),
+            engine.terminal.Event.PointerShape(.Some(engine.terminal.PointerShape.Pointer)),
+            engine.terminal.Event.PointerShape(.None),
+        ]
+}
+
+test "the stack is bounded and per screen" {
+    let t = engine.tests.common.term(20, 3)
+    for _ in 0..40 {
+        osc22(mut t, ">wait,help")
+    }
+    for _ in 0..15 {
+        osc22(mut t, "<")
+    }
+    assert t.pointer_shape() == .Some(engine.terminal.PointerShape.Wait)
+    osc22(mut t, "<")
+    assert t.pointer_shape() == .None // 16 deep: older entries were evicted
+
+    osc22(mut t, "move")
+    let _ = t.drain_events()
+    t.feed(b"\x1b[?1049h")
+    assert t.pointer_shape() == .None
+    osc22(mut t, "grab")
+    t.feed(b"\x1b[?1049l")
+    assert t.pointer_shape() == .Some(engine.terminal.PointerShape.Move)
+    t.feed(b"\x1b[?1049h")
+    assert t.pointer_shape() == .Some(engine.terminal.PointerShape.Grab)
+    t.feed(b"\x1bc")
+    assert t.pointer_shape() == .None
+    t.feed(b"\x1b[?1049h")
+    assert t.pointer_shape() == .None // RIS empties both stacks
+    assert t.drain_events() == [
+            engine.terminal.Event.PointerShape(.None),
+            engine.terminal.Event.PointerShape(.Some(engine.terminal.PointerShape.Grab)),
+            engine.terminal.Event.PointerShape(.Some(engine.terminal.PointerShape.Move)),
+            engine.terminal.Event.PointerShape(.Some(engine.terminal.PointerShape.Grab)),
+            engine.terminal.Event.PointerShape(.None),
+        ]
+}
+
+test "queries" {
+    let t = engine.tests.common.term(20, 3)
+    t.feed(b"\x1b]22;?__current__\x07")
+    assert engine.tests.common.reply(mut t) == "\x1b]22;0\x07"
+    osc22(mut t, "zoom-in")
+    osc22(
+        mut t,
+        "?__current__,pointer,crosshair,no-such-name,wait,__default__,__grabbed__",
+    )
+    assert engine.tests.common.reply(mut t) == "\x1b]22;zoom-in,1,1,0,1,default,default\x1b\\"
+    for shape in [
+        "alias",
+        "vertical-text",
+        "nwse-resize",
+        "zoom-out",
+        "not-allowed",
+    ] {
+        assert engine.terminal.PointerShape.from_name(shape) is .Some(s) && s.name() == shape
+    }
+}

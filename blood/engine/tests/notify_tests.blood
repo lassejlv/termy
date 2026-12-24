@@ -1,0 +1,124 @@
+/// kitty's OSC 99 desktop notifications.
+namespace engine.tests.notify
+
+priv fn osc99(mut t: engine.terminal.Terminal, meta: str, payload: str) {
+    t.feed("\x1b]99;${meta};${payload}\x1b\\")
+}
+
+priv fn notifications(mut t: engine.terminal.Terminal) -> Vec<engine.terminal.DesktopNotification> {
+    let out: Vec<engine.terminal.DesktopNotification> = []
+    for e in t.drain_events() { if e is .DesktopNotification(n) { out.push(n.clone()) } }
+    out
+
+}
+
+test "replay kitten notify 0 41 1" {
+    let capture = b"\x1b]99;i=build:d=0:f=a2l0dGVuLW5vdGlmeQ==:u=2:w=5000;\x1b\\\x1b]99;i=build:d=0:e=1;QnVpbGQgZmluaXNoZWQ=\x1b\\\x1b]99;i=build:d=0:e=1:p=body;RXhpdCBzdGF0dXMgMQ==\x1b\\\x1b]99;i=build;\x1b\\"
+    for chunk in [1u64, 13, capture.len()] {
+        let t = engine.tests.common.term(20, 3)
+        let from: u64 = 0
+        while from < capture.len() {
+            let to = std.num.min(from + chunk, capture.len())
+            t.feed(capture[from..to])
+            from = to
+        }
+        let records = notifications(mut t)
+        assert records.len() == 1
+        let n = records[0]
+        assert n.id == .Some("build")
+        assert n.app_name == .Some("kitten-notify")
+        assert n.title == "Build finished"
+        assert n.body == "Exit status 1"
+        assert (n.urgency, n.expires_ms) == (engine.terminal.Urgency.Critical, .Some(5000))
+    }
+}
+
+test "simple and chunked notifications" {
+    let t = engine.tests.common.term(20, 3)
+    osc99(mut t, "", "Hello world")
+    let n = notifications(mut t)
+    assert n.len() == 1
+    assert n[0].id is .None && n[0].title == "Hello world" && n[0].body.is_empty()
+    assert n[0].focus && !n[0].report && n[0].urgency == engine.terminal.Urgency.Normal
+
+    // The spec's title-then-body example, then chunks concatenated before display.
+    osc99(mut t, "i=1:d=0", "Hello world")
+    assert notifications(mut t).is_empty() // d=0 holds it
+    osc99(mut t, "i=1:p=body", "This is cool")
+    let n = notifications(mut t)
+    assert n[0].id == .Some("1") && n[0].title == "Hello world" && n[0].body == "This is cool"
+    osc99(mut t, "i=x:d=0:e=1", "SGVs")
+    osc99(mut t, "i=x:d=0:e=1", "bG8=")
+    osc99(
+        mut t,
+        "i=x:p=body:e=1:u=2:o=unfocused:w=5000:a=report,-focus:c=1",
+        "Qm9keQ",
+    )
+    let n = notifications(mut t)[0].clone()
+    assert (n.title, n.body) == ("Hello", "Body")
+    assert (n.urgency, n.occasion, n.expires_ms) == (engine.terminal.Urgency.Critical, engine.terminal.Occasion.Unfocused, .Some(5000))
+    assert n.report && !n.focus && n.report_close
+
+    // No title: the body is the title; neither: nothing.
+    osc99(mut t, "p=body", "only a body")
+    assert notifications(mut t)[0].title == "only a body"
+    osc99(mut t, "p=body", "")
+    assert notifications(mut t).is_empty()
+}
+
+test "metadata lists and unsafe text" {
+    let t = engine.tests.common.term(20, 3)
+    // f, t (twice), n, s are base64; g and i are identifiers with bad characters removed.
+    osc99(
+        mut t,
+        "i=id!1:f=a2l0dHk=:t=ZW1haWw=:t=aW0=:n=ZXJyb3I=:s=c2lsZW50:g=icon-9",
+        "T",
+    )
+    let events = t.drain_events()
+    let .DesktopNotification(n) = events[events.len() - 1] else { fail std.NotFound {} }
+    assert n.id == .Some("id1")
+    assert n.app_name == .Some("kitty")
+    assert n.types == ["email", "im"]
+    assert n.icon_names == ["error"] && n.sound == .Some("silent") && n.icon_id == .Some("icon-9")
+    // Buttons, separated by U+2028.
+    osc99(mut t, "i=b:p=buttons:d=0", "Yes\u{2028}No")
+    osc99(mut t, "i=b", "Proceed?")
+    assert notifications(mut t)[0].buttons == ["Yes", "No"]
+    // Control characters refuse the chunk; huge text is capped.
+    osc99(mut t, "e=1", "dGl0bGUKbmV3bGluZQ==")
+    assert notifications(mut t).is_empty()
+    osc99(mut t, "", "x".repeat(20_000))
+    assert notifications(mut t)[0].title.len() == 8192
+}
+
+test "close alive queries and answers" {
+    let t = engine.tests.common.term(20, 3)
+    osc99(mut t, "i=n1:p=close", "")
+    osc99(mut t, "p=close", "")
+    osc99(mut t, "i=q:p=alive", "")
+    assert t.drain_events() == [
+            engine.terminal.Event.CloseNotification { id: "n1" },
+            engine.terminal.Event.NotificationsAliveQuery { id: "q" },
+        ]
+    t.answer_notifications_alive("q", ["n1", "evil\x1b;id"])
+    assert engine.tests.common.reply(mut t) == "\x1b]99;i=q:p=alive;n1,evilid\x1b\\"
+    t.notification_activated("n1", .None)
+    t.notification_activated("", .Some(2))
+    t.notification_closed("n1", false)
+    t.notification_closed("n1", true)
+    assert engine.tests.common.reply(mut t) == "\x1b]99;i=n1;\x1b\\\x1b]99;i=0;2\x1b\\\x1b]99;i=n1:p=close;\x1b\\\x1b]99;i=n1:p=close;untracked\x1b\\"
+    t.feed(b"\x1b]99;i=abc:p=?;\x07")
+    let r = engine.tests.common.reply(mut t)
+    assert r.starts_with("\x1b]99;i=abc:p=?;a=focus,report:") && r.ends_with("\x07")
+}
+
+test "pending chunks are bounded" {
+    let t = engine.tests.common.term(20, 3)
+    for i in 0..20 {
+        osc99(mut t, "i=p${i}:d=0", "part")
+    }
+    osc99(mut t, "i=p0", " done")
+    assert notifications(mut t)[0].title == " done" // p0 was evicted
+    osc99(mut t, "i=p19", " done")
+    assert notifications(mut t)[0].title == "part done"
+}

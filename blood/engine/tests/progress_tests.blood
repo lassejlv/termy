@@ -1,0 +1,53 @@
+/// ConEmu's OSC 9 sub-commands: progress (9;4) and the working directory (9;9).
+namespace engine.tests.progress
+
+priv fn progress(state: engine.terminal.ProgressState, value: u8) -> engine.terminal.Progress {
+    engine.terminal.Progress { state, value }
+}
+
+test "progress follows conemu states" {
+    let t = engine.tests.common.term(20, 3)
+    let steps: [(str, engine.terminal.Progress); 9] = [
+        ("4;1;40", progress(engine.terminal.ProgressState.Normal, 40)),
+        ("4;2", progress(engine.terminal.ProgressState.Error, 40)),
+        ("4;3", progress(engine.terminal.ProgressState.Indeterminate, 40)),
+        ("4;4;70", progress(engine.terminal.ProgressState.Paused, 70)),
+        ("4;4", progress(engine.terminal.ProgressState.Paused, 70)),
+        ("4;1;250", progress(engine.terminal.ProgressState.Normal, 100)),
+        ("4;1", progress(engine.terminal.ProgressState.Normal, 0)),
+        ("4;2;5", progress(engine.terminal.ProgressState.Error, 5)),
+        ("4;0;99", engine.terminal.Progress {}),
+    ]
+    for step in steps {
+        let (args, want) = step
+        t.feed("\x1b]9;${args}\x1b\\")
+        assert t.progress() == want
+    }
+    let events = t.drain_events()
+    assert events.len() == 8 // the repeated paused report changed nothing
+    assert events[7] == engine.terminal.Event.Progress(engine.terminal.Progress {})
+    // Malformed states change nothing.
+    t.feed(b"\x1b]9;4;1;10\x07\x1b]9;4;9;50\x07\x1b]9;4;x\x07\x1b]9;4;\x07")
+    assert t.progress() == progress(engine.terminal.ProgressState.Normal, 10)
+    t.feed(b"\x1bc")
+    assert t.progress() == engine.terminal.Progress {} // RIS clears it
+    let events = t.drain_events()
+    assert events[events.len() - 1] == engine.terminal.Event.Progress(engine.terminal.Progress {})
+}
+
+priv fn note(body: str) -> engine.terminal.Event { engine.terminal.Event.Notification { title: "", body: body.clone() } }
+
+test "conemu commands are never notifications" {
+    let t = engine.tests.common.term(20, 3)
+    t.feed(b"\x1b]9;9;\"/home/me/src\"\x07\x1b]9;9;/tmp\x07")
+    t.feed(b"\x1b]9;1;500\x07\x1b]9;12\x07")
+    t.feed(b"\x1b]9;12;\x07\x1b]9;42\x07\x1b]9;13;x\x07\x1b]9;Build done\x07")
+    assert t.drain_events() == [
+            engine.terminal.Event.Cwd("/home/me/src"),
+            engine.terminal.Event.Cwd("/tmp"),
+            note("12"),
+            note("42"),
+            note("13;x"),
+            note("Build done"),
+        ]
+}

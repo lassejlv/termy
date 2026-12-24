@@ -1,0 +1,135 @@
+/// OSC 133 marks, prompts, commands and plain notifications.
+namespace engine.tests.shell
+
+const A: str = "\x1b]133;A\x07"
+const B: str = "\x1b]133;B\x07"
+const C: str = "\x1b]133;C\x07"
+
+priv fn done(status: str) -> str {
+    "\x1b]133;D;${status}\x07"
+}
+
+/// A shell session: prompt, command line, output lines, finish.
+priv fn session(mut t: engine.terminal.Terminal, command: str, output: [str], status: str) {
+    t.feed("${A}$ ${B}${command}\r\n${C}")
+    for line in output {
+        t.feed("${line}\r\n")
+    }
+    t.feed(done(status))
+}
+
+priv fn marks(t: engine.terminal.Terminal, line: u64) -> engine.grid.ShellMarks {
+    let y = t.line_viewport_row(line)
+    assert y.is_some()
+    t.viewport_row(y ?? 0).marks()
+}
+
+test "marks land on the cursor rows" {
+    let t = engine.tests.common.term(20, 8)
+    session(mut t, "ls", ["a", "b"], "0")
+    assert marks(t, 0).contains(engine.grid.ShellMarks.PROMPT.union(engine.grid.ShellMarks.INPUT))
+    assert marks(t, 1).contains(engine.grid.ShellMarks.OUTPUT)
+    assert marks(t, 3).contains(engine.grid.ShellMarks.DONE.union(engine.grid.ShellMarks.DONE_AT_START))
+    assert t.viewport_row(3).exit_status() == .Some(0)
+    assert marks(t, 2).is_empty()
+}
+
+test "moving between prompts" {
+    let t = engine.tests.common.term(20, 20)
+    session(mut t, "a", ["1"], "0")
+    session(mut t, "b", ["1", "2"], "0")
+    t.feed("${A}$ ")
+    // Each prompt starts on the row its predecessor finished on: lines 0, 2 and 5.
+    assert t.prompt_line(.None, engine.search.Direction.Backward) == .Some(5)
+    assert t.prompt_line(.Some(5), engine.search.Direction.Backward) == .Some(2)
+    assert t.prompt_line(.Some(2), engine.search.Direction.Backward) == .Some(0)
+    assert t.prompt_line(.Some(0), engine.search.Direction.Backward) == .None
+    assert t.prompt_line(.None, engine.search.Direction.Forward) == .Some(0)
+    assert t.prompt_line(.Some(0), engine.search.Direction.Forward) == .Some(2)
+    assert t.prompt_line(.Some(3), engine.search.Direction.Forward) == .Some(5)
+    assert t.prompt_line(.Some(5), engine.search.Direction.Forward) == .None
+}
+
+test "last command output and status" {
+    let t = engine.tests.common.term(20, 20)
+    session(mut t, "a", ["1"], "0")
+    session(mut t, "false", ["x", "y"], "1")
+    t.feed("${A}$ ")
+    assert t.last_command() == .Some(engine.terminal.Command { prompt: .Some(2), output_start: 3, output_end: 5, finished: true, exit: .Some(1), })
+    // Output without a final newline ends on the line D is on.
+    t.feed("${B}printf z\r\n${C}z${done("0")}")
+    let last = t.last_command().get()?
+    assert (last.output_start, last.output_end) == (6, 7)
+    // Running: through the cursor line. The prompt after "z" starts a fresh line.
+    t.feed("${A}$ ${B}sleep\r\n${C}tick\r\n")
+    let running = t.last_command().get()?
+    assert (running.output_start, running.output_end, running.finished, running.exit) == (8, 10, false, .None)
+}
+
+test "exit statuses" {
+    let t = engine.tests.common.term(20, 10)
+    for case in [
+        ("0", Option<u8>.Some(0)),
+        ("127", .Some(127)),
+        ("256", .Some(255)),
+        ("-1", .Some(255)),
+        ("x", .None),
+        ("", .None),
+    ] {
+        let (status, expected) = case
+        t.feed("${C}${done(status)}\r\n")
+        assert t.last_command().get()?.exit == expected
+    }
+}
+
+test "marks scroll into history and survive reflow" {
+    let t = engine.tests.common.term(10, 3)
+    session(mut t, "echo", ["long output line"], "0")
+    for _ in 0..5 {
+        t.feed(b"\r\n")
+    }
+    assert t.prompt_line(.None, engine.search.Direction.Backward) == .Some(0)
+    assert t.last_command().get()?.output_start == 1
+    t.resize(5, 3)
+    // The output line now wraps over more rows; the marks stay on the rows
+    // where their lines start.
+    let command = t.last_command().get()?
+    assert command.prompt == .Some(0)
+    // "$ echo" now takes two rows; the output line starts on the third.
+    assert command.output_start == 2
+    t.scroll_to_line(2)
+    let y = t.line_viewport_row(2).get()?
+    let text = ""
+    for x in 0..5u16 { if t.viewport_row(y).cell(x).char() is .Some(c) { text.push_scalar(c) } }
+    assert text == "long "
+}
+
+test "clearing the screen drops marks but erasing a line keeps them" {
+    let t = engine.tests.common.term(20, 5)
+    t.feed("${A}$ \r\x1b[K$ ")
+    assert t.prompt_line(.None, engine.search.Direction.Backward) == .Some(0)
+    t.feed(b"\x1b[2J")
+    assert t.prompt_line(.None, engine.search.Direction.Backward) == .None
+}
+
+test "notifications" {
+    let t = engine.tests.common.term(20, 5)
+    t.feed(b"\x1b]9;Build done\x07\x1b]9;4;1;50\x07\x1b]777;notify;Title;Body;more\x1b\\")
+    t.feed(b"\x1b]777;other;x\x07\x1b]9;\x07")
+    let events = t.drain_events()
+    assert events == [
+            engine.terminal.Event.Notification {
+                title: "",
+                body: "Build done"
+            },
+            // ConEmu's OSC 9;4 is progress, never a notification.
+            engine.terminal.Event.Progress(engine.terminal.Progress {
+                state: engine.terminal.ProgressState.Normal,
+                value: 50
+            }),
+            engine.terminal.Event.Notification {
+                title: "Title",
+                body: "Body;more"
+            },
+        ]
+}

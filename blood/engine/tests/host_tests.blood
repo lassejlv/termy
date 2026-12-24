@@ -1,0 +1,120 @@
+/// OSC 50 font, OSC 46 / mode 46 logging and OSC 176 app id, under the security policy.
+namespace engine.tests.host
+
+priv fn with_policy(policy: engine.terminal.SecurityPolicy) -> engine.terminal.Terminal {
+    engine.terminal.Terminal.new(engine.terminal.TerminalOptions {
+        sip: engine.intern.fixed_key(),
+        cols: 20,
+        rows: 4,
+        security: policy })
+}
+
+test "ris clears host state and stops logging" {
+    let t = with_policy(engine.terminal.SecurityPolicy {
+        allow_log_file: true })
+    t.feed(b"\x1b[?46h\x1b]6;1;bg;red;brightness;20\x07\x1b]3008;start=id\x07\x1b]1337;SetBadgeFormat=QQ==\x07")
+    let _ = t.drain_events()
+    t.feed(b"\x1bc")
+    let events = t.drain_events()
+    assert events.contains(engine.terminal.Event.TabColor(.None))
+    assert events.contains(engine.terminal.Event.Contexts)
+    assert events.contains(engine.terminal.Event.Badge(""))
+    assert events.contains(engine.terminal.Event.Logging(false))
+}
+
+test "revoking logging stops the host and clears mode 46" {
+    let enabled = engine.terminal.SecurityPolicy {
+        allow_log_file: true }
+    let t = with_policy(enabled)
+    t.feed(b"\x1b[?46h")
+    assert t.drain_events() == [engine.terminal.Event.Logging(true)]
+    t.set_security_policy(engine.terminal.SecurityPolicy.default())
+    assert t.drain_events() == [engine.terminal.Event.Logging(false)]
+    t.set_security_policy(enabled)
+    t.feed(b"\x1b[?46$p")
+    assert engine.tests.common.reply(mut t) == "\x1b[?46;2$$y"
+}
+
+priv fn fonts(mut t: engine.terminal.Terminal, specs: [str]) -> Vec<engine.terminal.FontRequest> {
+    for spec in specs {
+        t.feed("\x1b]50;${spec}\x07")
+    }
+    let out: Vec<engine.terminal.FontRequest> = []
+    for e in t.drain_events() { if e is .FontChange(f) { out.push(f.clone()) } }
+    out
+
+}
+
+priv fn set(family: str, size: Option<f32>) -> engine.terminal.FontRequest {
+    engine.terminal.FontRequest.Set {
+        family: family.clone(),
+        size,
+    }
+}
+
+test "font changes" {
+    let t = engine.tests.common.term(20, 4)
+    let got = fonts(
+        mut t,
+        [
+            "xft:DejaVu Sans Mono:size=12",
+            "Fira Code-14.5",
+            "Menlo",
+            "Menlo:style=Bold",
+            "#+",
+            "#-3",
+            "#0",
+            "#3 Hack-10",
+            "-misc-fixed-medium-r-normal--13-120-75-75-c-70-iso10646-1",
+            "#7",
+            "Huge:size=900",
+        ],
+    )
+    assert got == [
+            set("DejaVu Sans Mono", .Some(12.0)),
+            set("Fira Code", .Some(14.5)),
+            set("Menlo", .None),
+            set("Menlo", .None),
+            engine.terminal.FontRequest.Step(1),
+            engine.terminal.FontRequest.Step(-3),
+            engine.terminal.FontRequest.Reset,
+            set("Hack", .Some(10.0)),
+            set("Huge", .None),
+        ]
+    let t = with_policy(engine.terminal.SecurityPolicy {
+        allow_font_change: false })
+    assert fonts(mut t, ["Menlo"]) == []
+}
+
+test "font queries" {
+    let t = engine.tests.common.term(20, 4)
+    t.feed(b"\x1b]50;?\x07")
+    assert engine.tests.common.reply(mut t) == "" // nothing to answer before the embedder sets the font
+    t.set_font("Iosevka\x1b[31m", 13.0)
+    t.feed(b"\x1b]50;?\x07")
+    assert engine.tests.common.reply(mut t) == "\x1b]50;Iosevka[31m:size=13\x07"
+}
+
+test "logging needs the policy" {
+    let t = engine.tests.common.term(20, 4)
+    t.feed(b"\x1b]46;/etc/passwd\x07\x1b[?46h\x1b[?46$p")
+    assert t.drain_events().len() == 0
+    assert engine.tests.common.reply(mut t) == "\x1b[?46;4$$y"
+
+    let t = with_policy(engine.terminal.SecurityPolicy {
+        allow_log_file: true })
+    t.feed(b"\x1b]46;/tmp/termy.log\x07\x1b[?46h\x1b[?46h\x1b[?46$p\x1b]46;\x07\x1b[?46l")
+    assert t.drain_events() == [
+            engine.terminal.Event.LogFile(.Some("/tmp/termy.log")),
+            engine.terminal.Event.Logging(true),
+            engine.terminal.Event.LogFile(.None),
+            engine.terminal.Event.Logging(false),
+        ]
+    assert engine.tests.common.reply(mut t) == "\x1b[?46;1$$y"
+}
+
+test "app id" {
+    let t = engine.tests.common.term(20, 4)
+    t.feed(b"\x1b]176;org.example.editor\x07\x1b]176;\x07")
+    assert t.drain_events() == [ engine.terminal.Event.AppId("org.example.editor"), engine.terminal.Event.AppId("") ]
+}

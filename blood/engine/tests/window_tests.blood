@@ -1,0 +1,149 @@
+/// Programs resizing the screen: DECCOLM, DECSCPP and XTWINOPS 8, allowed by
+/// DEC private mode 40.
+namespace engine.tests.window
+
+priv fn events(mut t: engine.terminal.Terminal) -> Vec<engine.terminal.Event> {
+    t.drain_events()
+}
+
+priv fn size(t: engine.terminal.Terminal) -> (u16, u16) {
+    (t.cols(), t.rows())
+}
+
+test "deccolm clears and homes without resizing by default" {
+    let t = engine.tests.common.run(80, 5, "abc\x1b[3;4r\x1b[4;5H\x1b[?3h")
+    assert size(t) == (80, 5)
+    assert t.text() == ""
+    assert engine.tests.common.pos(t) == (0, 0)
+    assert events(mut t).is_empty()
+    // Margins are reset: a linefeed at row 4 scrolls the whole screen.
+    t.feed(b"\x1b[5;1Hx\n")
+    assert t.text() == "\n\n\nx"
+    t.feed(b"\x1b[?3$p")
+    assert engine.tests.common.reply(mut t) == "\x1b[?3;2$$y"
+}
+
+test "deccolm resizes when mode 40 allows" {
+    let t = engine.tests.common.run(80, 5, "\x1b[?40$$p\x1b[?40h\x1b[?40$$p")
+    assert engine.tests.common.reply(mut t) == "\x1b[?40;2$$y\x1b[?40;1$$y"
+    t.feed(b"abc\x1b[?3h\x1b[1;130Hx")
+    assert size(t) == (132, 5)
+    assert events(mut t) == [engine.terminal.Event.ResizeRequest { cols: 132, rows: 5 }]
+    // The output after the request lands at the new width, on a cleared screen.
+    assert t.text() == "${" ".repeat(129)}x"
+    t.feed(b"\x1b[?3$p")
+    assert engine.tests.common.reply(mut t) == "\x1b[?3;1$$y"
+    t.feed(b"\x1b[?3l")
+    assert size(t) == (80, 5)
+    assert events(mut t) == [engine.terminal.Event.ResizeRequest { cols: 80, rows: 5 }]
+    assert t.text() == ""
+    // Already 80 columns: cleared again, but nothing to resize.
+    t.feed(b"y\x1b[?3l")
+    assert events(mut t).is_empty()
+    assert t.text() == ""
+}
+
+test "decscpp selects 80 or 132 columns" {
+    let t = engine.tests.common.run(100, 4, "\x1b[132$|")
+    assert size(t) == (100, 4) // not without mode 40
+    t.feed(b"ab\x1b[?40h\x1b[132$|")
+    assert size(t) == (132, 4)
+    assert t.text() == "ab" // DECSCPP does not clear
+    t.feed(b"\x1b[100$|")
+    assert size(t) == (132, 4) // only 80 and 132
+    t.feed(b"\x1b[$|")
+    assert size(t) == (80, 4)
+    assert events(mut t) == [ engine.terminal.Event.ResizeRequest { cols: 132, rows: 4 }, engine.terminal.Event.ResizeRequest { cols: 80, rows: 4 } ]
+}
+
+test "xtwinops 8 resizes the text area" {
+    let t = engine.tests.common.run(80, 24, "\x1b[8;30;100t")
+    assert size(t) == (80, 24) // not without mode 40
+    t.feed(b"\x1b[?40h\x1b[8;30;100t")
+    assert size(t) == (100, 30)
+    // Omitted or zero dimensions keep their size; huge ones are capped.
+    t.feed(b"\x1b[8;;120t")
+    assert size(t) == (120, 30)
+    t.feed(b"\x1b[8;0;0t\x1b[8t")
+    assert size(t) == (120, 30)
+    t.feed(b"\x1b[8;65535;65535t")
+    assert size(t) == (1000, 1000)
+    assert events(mut t) == [
+            engine.terminal.Event.ResizeRequest {
+                cols: 100,
+                rows: 30
+            },
+            engine.terminal.Event.ResizeRequest {
+                cols: 120,
+                rows: 30
+            },
+            engine.terminal.Event.ResizeRequest {
+                cols: 1000,
+                rows: 1000
+            }
+        ]
+    t.feed(b"\x1b[18t")
+    assert engine.tests.common.reply(mut t) == "\x1b[8;1000;1000t"
+}
+
+test "reset forgets mode 40" {
+    let t = engine.tests.common.run(80, 4, "\x1b[?40h\x1bc\x1b[?3h")
+    assert size(t) == (80, 4)
+    assert events(mut t).is_empty()
+}
+
+test "embedder sizes are clamped to 4096" {
+    let t = engine.terminal.Terminal.new(engine.terminal.TerminalOptions {
+        sip: engine.intern.fixed_key(),
+        cols: 0xffff,
+        rows: 2,
+        scrollback_lines: 0 })
+    assert size(t) == (engine.terminal.Terminal.MAX_SIZE, 2)
+    t.resize(5000, 3)
+    assert size(t) == (4096, 3)
+    t.resize(4, 0xffff)
+    assert size(t) == (4, 4096)
+}
+
+test "in band size reports" {
+    let t = engine.tests.common.term(80, 24)
+    t.feed(b"\x1b[?2048$p")
+    assert engine.tests.common.reply(mut t) == "\x1b[?2048;2$$y"
+    t.feed(b"\x1b[?2048h")
+    assert engine.tests.common.reply(mut t) == "\x1b[48;24;80;0;0t" // a report as it is enabled
+    t.set_cell_pixel_size(9, 18)
+    assert engine.tests.common.reply(mut t) == "\x1b[48;24;80;432;720t"
+    t.set_cell_pixel_size(9, 18)
+    t.resize(80, 24)
+    assert t.take_output() == .None // nothing changed
+    t.resize(100, 30)
+    assert engine.tests.common.reply(mut t) == "\x1b[48;30;100;540;900t"
+    t.feed(b"\x1b[?2048h")
+    assert engine.tests.common.reply(mut t) == "\x1b[48;30;100;540;900t" // enabling again reports
+    t.feed(b"\x1b[?2048l")
+    t.resize(80, 24)
+    assert t.take_output() == .None
+    t.feed(b"\x1bc\x1b[?2048h")
+    assert engine.tests.common.reply(mut t) == "\x1b[48;24;80;432;720t" // RIS keeps the cell size
+}
+
+test "color scheme queries and updates" {
+    let t = engine.tests.common.term(10, 3)
+    t.feed(b"\x1b[?996n")
+    assert engine.tests.common.reply(mut t) == "\x1b[?997;1n" // dark from the default background
+    let light = engine.terminal.Palette { background: engine.terminal.Rgb.new(0xfa, 0xf4, 0xe8), ..engine.terminal.Palette.default() }
+    t.set_palette(light.clone())
+    assert t.take_output() == .None // no updates until mode 2031
+    assert t.color_scheme() == engine.terminal.ColorScheme.Light
+    t.feed(b"\x1b[?2031h")
+    t.set_color_scheme(engine.terminal.ColorScheme.Dark)
+    assert engine.tests.common.reply(mut t) == "\x1b[?997;1n"
+    t.set_color_scheme(engine.terminal.ColorScheme.Dark)
+    assert t.take_output() == .None // no change, no report
+    t.set_palette(light)
+    assert engine.tests.common.reply(mut t) == "\x1b[?997;1n" // a palette change reports the set scheme
+    t.feed(b"\x1b[?2031$p\x1bc\x1b[?996n")
+    assert engine.tests.common.reply(mut t) == "\x1b[?2031;1$$y\x1b[?997;1n" // RIS keeps the scheme
+    t.feed(b"\x1b[?2031$p")
+    assert engine.tests.common.reply(mut t) == "\x1b[?2031;2$$y"
+}

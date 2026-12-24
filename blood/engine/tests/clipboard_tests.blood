@@ -1,0 +1,58 @@
+/// OSC 52 under each clipboard policy.
+namespace engine.tests.clipboard
+
+priv fn events(mut t: engine.terminal.Terminal) -> Vec<engine.terminal.Event> { t.drain_events() }
+
+test "osc52 follows the clipboard policy" {
+    let read = b"\x1b]52;c;?\x07"
+    let write = b"\x1b]52;c;aGk=\x07"
+    let t = engine.terminal.Terminal.new(engine.terminal.TerminalOptions { sip: engine.intern.fixed_key() })
+    t.set_clipboard_policy(engine.terminal.ClipboardPolicy {
+        read: engine.terminal.ClipboardRead.Ask,
+        write: false,
+    })
+    t.feed(write)
+    t.feed(b"\x1b]52;p;?\x07")
+    t.feed(read)
+    // Only the newest request waits; the embedder sees each.
+    assert events(mut t) == [ engine.terminal.Event.ClipboardReadRequest { selection: 'p' }, engine.terminal.Event.ClipboardReadRequest { selection: 'c' } ]
+    assert t.pending_clipboard_read() == .Some('c')
+    assert t.answer_clipboard_read(.Some(b"hi"))
+    assert t.take_output().get()? == b"\x1b]52;c;aGk=\x1b\\"
+    assert t.pending_clipboard_read() == .None
+    assert !t.answer_clipboard_read(.Some(b"again"))
+
+    t.feed(read)
+    assert t.answer_clipboard_read(.None)
+    assert t.take_output() == .None
+
+    t.feed(read)
+    t.set_clipboard_policy(engine.terminal.ClipboardPolicy {
+        read: engine.terminal.ClipboardRead.Deny,
+        write: true,
+    })
+    assert t.pending_clipboard_read() == .None
+    let _ = events(mut t)
+    t.feed(read)
+    t.feed(write)
+    assert events(mut t) == [engine.terminal.Event.ClipboardStore { selection: 'c', data: b"hi" }]
+
+    t.set_clipboard_policy(engine.terminal.ClipboardPolicy {
+        read: engine.terminal.ClipboardRead.Allow,
+        write: true,
+    })
+    t.feed(read)
+    assert events(mut t) == [engine.terminal.Event.ClipboardLoad { selection: 'c' }]
+    assert t.clipboard_policy().read == engine.terminal.ClipboardRead.Allow
+
+    let options = engine.terminal.TerminalOptions {
+        sip: engine.intern.fixed_key(),
+        clipboard: engine.terminal.ClipboardPolicy {
+            read: engine.terminal.ClipboardRead.Ask,
+            write: true,
+        } }
+    let t = engine.terminal.Terminal.new(options)
+    t.feed(b"\x1bc")
+    t.feed(read)
+    assert t.pending_clipboard_read() == .Some('c') // RIS keeps the policy
+}
