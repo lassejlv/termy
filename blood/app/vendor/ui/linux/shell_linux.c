@@ -239,9 +239,6 @@ static void signal_wake(LinuxShell *s) {
     }
 }
 
-// Termy: the window's GPU is there (ui_gpu_ready), on the thread that made it.
-static void gpu_there(void *s) { signal_wake(s); }
-
 static void wake_shell_for_close(void *ptr) {
     LinuxShell *s = (LinuxShell *)ptr;
     if (!s) return;
@@ -838,10 +835,9 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
         const char *x = getenv("DISPLAY");
         prefs_begin();
         ok = (wl && wl[0] && open_wayland(s)) || (x && x[0] && open_x11(s));
-        if (ok) ui_gpu_on_ready(s->gpu, gpu_there, s);
         if (ok) (void)apply_transparent(s); // Termy: what blood_ui_next_window asked for
         if (ok) a11y_begin();
-        if (!ok) fprintf(stderr, "ui linux: no Wayland (WAYLAND_DISPLAY) or X11 (DISPLAY) display to open a window on\n");
+        if (!ok && termy_app_gpu_missing() == UI_GPU_HERE) fprintf(stderr, "ui linux: no Wayland (WAYLAND_DISPLAY) or X11 (DISPLAY) display to open a window on\n");
     }
     if (!ok) {
         destroy_shell(s, false);
@@ -992,8 +988,6 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
         pump_x11(s);
         if (xcb_connection_has_error(s->xcb)) shell_die(s);
     }
-
-    if (ui_gpu_ready(s->gpu)) ui_linux_request_repaint(s);
 
     uint64_t now = mono_ns();
     pthread_mutex_lock(&s->mu);

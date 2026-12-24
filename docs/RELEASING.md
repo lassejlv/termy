@@ -184,7 +184,7 @@ scripts/package-macos.sh --blood --no-sign   # on an Apple silicon Mac; docs/MAC
 
 The Docker build needs glibc 2.34 or newer, like Ubuntu 22.04, Debian 12 and Fedora 35. One made on Ubuntu 24.04 needs 2.38. For the AppImage, set `APPIMAGETOOL` and `APPIMAGE_RUNTIME` to the two files described under [Linux](#2-linux-x86_64-or-aarch64-built-on-that-architecture), somewhere inside the checkout so the container sees them.
 
-The .deb's `Depends` come from `dpkg-shlibdeps`, so they name the versions of the machine it was built on. The script fails when the binary links a library it doesn't know: decide then whether every desktop has it, or whether it belongs in `lib/termy`.
+The .deb's `Depends` come from `dpkg-shlibdeps`, so they name the versions of the machine it was built on, plus the Vulkan loader and a driver (`mesa-vulkan-drivers | vulkan-icd`). The tarball and the AppImage carry neither: Termy exits and says what to install when they are missing. The script fails when the binary links a library it doesn't know: decide then whether every desktop has it, or whether it belongs in `lib/termy`.
 
 The release workflow does not build this yet. It would need:
 

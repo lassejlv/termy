@@ -26,15 +26,13 @@ static void ui_measure_forget_text(const UiText *t);
 
 #if UI_LINUX_HAS_WGPU
 UI_LINUX_DEP_LIB("wgpu_native");
-#include <dirent.h>
+#include <dlfcn.h>
 #include <math.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <unistd.h>
 #include <webgpu/webgpu.h>
 #include <webgpu/wgpu.h>
 
@@ -61,14 +59,6 @@ typedef struct {
     WGPUTextureView view;
     WGPUBindGroup   group;
 } Image;
-
-// Termy: where the GPU a thread makes for a window is (gpu_boot).
-typedef enum {
-    BOOT_NONE,    // not begun
-    BOOT_RUNNING,
-    BOOT_READY,   // the next frame is the GPU's
-    BOOT_NEVER,   // there is none, or only a software one: the CPU draws for good
-} Boot;
 
 struct UiGpu {
     UiLinuxPostPass     post_next;
@@ -113,8 +103,9 @@ struct UiGpu {
     WGPUTextureFormat   surface_fmt;
     WGPUTextureFormat   view_fmt;
     WGPUCompositeAlphaMode alpha_mode;
-    // Termy: the surface can be composited by its alpha, and the window asked for that.
-    bool                premultiplied;
+    // Termy: how the surface is composited by its alpha, Auto where it cannot be, and whether the
+    // window asked for that.
+    WGPUCompositeAlphaMode clear_mode;
     bool                transparent;
     bool                surface_ok;
     bool                surface_configured;
@@ -144,25 +135,23 @@ struct UiGpu {
     // Whether the swapchain takes copies: wgpu-native leaves that out of the usages it lists, so the
     // first configuration tries it ('trying'), and an error clears it. 'kept': it is the last frame.
     bool                can_keep, trying, kept;
-    // Termy: the CPU draws ('cpu'), into 'shm' or, offscreen, 'target'; pixels it draws images from.
-    bool                cpu;
-    UiCpu              *painter;
-    UiShm              *shm;
-    uint32_t           *target;
-    UiPixels            pixels[MAX_IMAGES + UI_MAX_EXTERNAL];
+    // Termy: names each upload, so a frame whose image changed is not taken for the last one.
+    uint64_t            serials[MAX_IMAGES + UI_MAX_EXTERNAL];
     uint64_t            uploads;
-    UiSurface           surf;
-    // Termy: the thread that makes the GPU meanwhile.
-    pthread_t           boot;
-    bool                boot_joinable, boot_any, boot_told;
-    atomic_int          boot_state;
-    atomic_bool         boot_cancel;
-    void              (*boot_wake)(void *);
-    void               *boot_ctx;
 };
+
+// Termy: why the last window got no GPU (termy_app_gpu_missing).
+static atomic_uint g_missing;
 
 static WGPUStringView sv(const char *s) {
     return (WGPUStringView){ .data = s, .length = s ? strlen(s) : 0 };
+}
+
+// Termy: UI_FRAME_TRACE=1 prints what each frame spent shaping, waiting for the swapchain and submitting.
+static bool frame_trace(void) {
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("UI_FRAME_TRACE"); on = v && v[0] == '1'; }
+    return on == 1;
 }
 
 // Termy: this thread's own CPU time, for UI_FRAME_TRACE.
@@ -207,7 +196,8 @@ static void on_adapter(WGPURequestAdapterStatus st, WGPUAdapter a, WGPUStringVie
         w->adapter = a;
     } else {
         if (a) wgpuAdapterRelease(a);
-        fprintf(stderr, "ui wgpu: no adapter (%d): %.*s\n", (int)st, (int)msg.length, msg.data ? msg.data : "");
+        // Termy: whoever wanted the window says it in words (termy_app_gpu_missing).
+        if (frame_trace()) fprintf(stderr, "ui wgpu: no adapter (%d): %.*s\n", (int)st, (int)msg.length, msg.data ? msg.data : "");
     }
     atomic_store_explicit(&w->done, true, memory_order_release);
     adapter_wait_release(w);
@@ -339,13 +329,15 @@ static void choose_surface_format(UiGpu *g) {
     g->alpha_mode = WGPUCompositeAlphaMode_Auto;
     for (size_t i = 0; i < caps.alphaModeCount; i++) {
         if (caps.alphaModes[i] == WGPUCompositeAlphaMode_Opaque) g->alpha_mode = WGPUCompositeAlphaMode_Opaque;
-        if (caps.alphaModes[i] == WGPUCompositeAlphaMode_Premultiplied) g->premultiplied = true;
+        if (caps.alphaModes[i] == WGPUCompositeAlphaMode_Premultiplied) g->clear_mode = WGPUCompositeAlphaMode_Premultiplied;
+        // Up to the window system, which takes an X11 window's alpha for premultiplied.
+        if (caps.alphaModes[i] == WGPUCompositeAlphaMode_Inherit && g->clear_mode == WGPUCompositeAlphaMode_Auto) g->clear_mode = WGPUCompositeAlphaMode_Inherit;
     }
     wgpuSurfaceCapabilitiesFreeMembers(caps);
 }
 
 bool ui_gpu_can_be_transparent(const UiGpu *g) {
-    return g && (g->headless || g->cpu || g->premultiplied);
+    return g && (g->headless || g->clear_mode != WGPUCompositeAlphaMode_Auto);
 }
 
 // Where the surface cannot be, the window stays opaque.
@@ -361,24 +353,30 @@ void ui_gpu_set_transparent(UiGpu *g, bool on) {
 
 // Like present, set/cancel on the owner thread. No hook survives a successful draw.
 bool ui_gpu_post_next(UiGpu *g, UiLinuxPostPass fn, void *ctx) {
-    if (!g || !g->headless || g->cpu) return false;
+    if (!g || !g->headless) return false;
     g->post_next = fn;
     g->post_ctx = fn ? ctx : NULL;
     return true;
 }
 
-// Termy: the kept frame, as large as the swapchain.
-static bool make_keep(UiGpu *g) {
+// Termy: the kept frame, as large as the target.
+static void drop_keep(UiGpu *g) {
     if (g->keep_view) wgpuTextureViewRelease(g->keep_view);
     if (g->keep_tex) wgpuTextureRelease(g->keep_tex);
     g->keep_view = NULL;
+    g->keep_tex = NULL;
+    g->kept = false;
+}
+
+static bool make_keep(UiGpu *g) {
+    if (g->keep_view) return true;
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
     td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc;
     td.size = (WGPUExtent3D){ g->px_w, g->px_h, 1 };
     td.format = g->view_fmt;
     g->keep_tex = wgpuDeviceCreateTexture(g->device, &td);
     g->keep_view = g->keep_tex ? wgpuTextureCreateView(g->keep_tex, NULL) : NULL;
-    g->kept = false;
+    if (!g->keep_view) drop_keep(g);
     return g->keep_view != NULL;
 }
 
@@ -387,14 +385,6 @@ static bool configure_targets(UiGpu *g) {
     float fw = roundf((float)g->width_pt * g->scale), fh = roundf((float)g->height_pt * g->scale);
     uint32_t pw = !(fw >= 1.0f) ? 1u : (fw > (float)MAX_IMAGE_DIM ? MAX_IMAGE_DIM : (uint32_t)fw);
     uint32_t ph = !(fh >= 1.0f) ? 1u : (fh > (float)MAX_IMAGE_DIM ? MAX_IMAGE_DIM : (uint32_t)fh);
-    if (g->cpu) {
-        if (g->headless && (!g->target || g->px_w != pw || g->px_h != ph)) {
-            free(g->target);
-            g->target = malloc((size_t)pw * ph * 4u);
-        }
-        g->px_w = pw; g->px_h = ph;
-        return !g->headless || g->target;
-    }
     if (g->headless) {
         if (g->target_tex && g->px_w == pw && g->px_h == ph) return true;
         if (g->target_view) wgpuTextureViewRelease(g->target_view);
@@ -406,6 +396,8 @@ static bool configure_targets(UiGpu *g) {
         g->target_tex = wgpuDeviceCreateTexture(g->device, &td);
         g->target_view = g->target_tex ? wgpuTextureCreateView(g->target_tex, NULL) : NULL;
         g->px_w = pw; g->px_h = ph;
+        drop_keep(g);
+        ui_damage_forget(&g->damage);
         return g->target_view != NULL;
     }
     if (g->surface_ok && g->px_w == pw && g->px_h == ph) return true;
@@ -417,7 +409,7 @@ static bool configure_targets(UiGpu *g) {
     cfg.height = ph;
     cfg.viewFormatCount = g->view_fmt != g->surface_fmt ? 1 : 0;
     cfg.viewFormats = &g->view_fmt;
-    cfg.alphaMode = g->transparent ? WGPUCompositeAlphaMode_Premultiplied : g->alpha_mode;
+    cfg.alphaMode = g->transparent ? g->clear_mode : g->alpha_mode;
     cfg.presentMode = WGPUPresentMode_Fifo;
     g->trying = g->can_keep;
     wgpuSurfaceConfigure(g->surface, &cfg);
@@ -427,9 +419,11 @@ static bool configure_targets(UiGpu *g) {
         wgpuSurfaceConfigure(g->surface, &cfg);
     }
     g->trying = false;
-    bool resized = g->px_w != pw || g->px_h != ph || !g->keep_tex;
+    if (g->px_w != pw || g->px_h != ph) {
+        drop_keep(g);
+        ui_damage_forget(&g->damage);
+    }
     g->px_w = pw; g->px_h = ph;
-    if (g->can_keep && resized && !make_keep(g)) return false;
     g->surface_ok = true;
     g->surface_configured = true;
     return true;
@@ -548,27 +542,38 @@ static void drop_image(Image *im) {
     memset(im, 0, sizeof(*im));
 }
 
-// Termy: everything of the GPU up to a swapchain. False when some of it is missing, or, with
-// 'hardware', when the only GPU is a software one; close_gpu then lets go of the rest. Touches only
-// what it makes, so a thread can run it while the CPU draws.
-static bool open_gpu(UiGpu *g, bool hardware) {
+// Everything of the GPU up to a swapchain. False when some of it is missing.
+static bool open_gpu(UiGpu *g, const UiSurface *surf) {
+    atomic_store(&g_missing, UI_GPU_NO_DRIVER);
+    void *loader = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!loader) {
+        atomic_store(&g_missing, UI_GPU_NO_LOADER);
+        return false;
+    }
+    dlclose(loader);
+    // Termy: Vulkan alone, so no OpenGL driver is loaded beside it.
+    WGPUInstanceExtras extras = { .chain = { .sType = (WGPUSType)WGPUSType_InstanceExtras }, .backends = WGPUInstanceBackend_Vulkan };
     WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
+    idesc.nextInChain = &extras.chain;
     g->instance = wgpuCreateInstance(&idesc);
     if (!g->instance) return false;
+    // wgpu-native ends the process when a surface is asked of an instance with no driver.
+    WGPUInstanceEnumerateAdapterOptions every = { .backends = WGPUInstanceBackend_Vulkan };
+    if (wgpuInstanceEnumerateAdapters(g->instance, &every, NULL) == 0u) return false;
     if (!g->headless) {
         WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
         WGPUSurfaceSourceWaylandSurface wl = WGPU_SURFACE_SOURCE_WAYLAND_SURFACE_INIT;
         WGPUSurfaceSourceXCBWindow xcb = WGPU_SURFACE_SOURCE_XCB_WINDOW_INIT;
-        if (g->surf.kind == UI_SURFACE_WAYLAND && g->surf.display && g->surf.wl_surface) {
-            wl.display = g->surf.display;
-            wl.surface = g->surf.wl_surface;
+        if (surf->kind == UI_SURFACE_WAYLAND && surf->display && surf->wl_surface) {
+            wl.display = surf->display;
+            wl.surface = surf->wl_surface;
             sd.nextInChain = &wl.chain;
-        } else if (g->surf.kind == UI_SURFACE_XCB && g->surf.display && g->surf.xcb_window != 0u) {
-            xcb.connection = g->surf.display;
-            xcb.window = g->surf.xcb_window;
+        } else if (surf->kind == UI_SURFACE_XCB && surf->display && surf->xcb_window != 0u) {
+            xcb.connection = surf->display;
+            xcb.window = surf->xcb_window;
             sd.nextInChain = &xcb.chain;
         } else {
-            fprintf(stderr, "ui wgpu: invalid surface descriptor (kind=%d)\n", (int)g->surf.kind);
+            fprintf(stderr, "ui wgpu: invalid surface descriptor (kind=%d)\n", (int)surf->kind);
             return false;
         }
         g->surface = wgpuInstanceCreateSurface(g->instance, &sd);
@@ -603,12 +608,7 @@ static bool open_gpu(UiGpu *g, bool hardware) {
     }
     adapter_wait_release(aw);
     if (!g->adapter) return false;
-    if (hardware) {
-        WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
-        bool software = wgpuAdapterGetInfo(g->adapter, &info) == WGPUStatus_Success && info.adapterType == WGPUAdapterType_CPU;
-        wgpuAdapterInfoFreeMembers(info);
-        if (software || atomic_load_explicit(&g->boot_cancel, memory_order_relaxed)) return false;
-    }
+    atomic_store(&g_missing, UI_GPU_BROKEN);
 
     WGPUDeviceDescriptor ddesc = WGPU_DEVICE_DESCRIPTOR_INIT;
     ddesc.uncapturedErrorCallbackInfo.callback = on_error;
@@ -638,12 +638,13 @@ static bool open_gpu(UiGpu *g, bool hardware) {
     g->queue = wgpuDeviceGetQueue(g->device);
 
     if (!g->headless) choose_surface_format(g);
-    if (atomic_load_explicit(&g->boot_cancel, memory_order_relaxed)) return false;
-    if (g->queue && make_pipelines(g) && make_resources(g)) return true;
+    if (g->queue && make_pipelines(g) && make_resources(g)) {
+        atomic_store(&g_missing, UI_GPU_HERE);
+        return true;
+    }
     fprintf(stderr, "ui wgpu: could not build the renderer\n");
     return false;
 }
-
 
 static void close_gpu(UiGpu *g) {
     // Let every submitted frame finish before its buffers and textures go away.
@@ -691,100 +692,9 @@ static void close_gpu(UiGpu *g) {
 #undef DROP
 }
 
-// Termy: whether the machine has a device a hardware Vulkan driver could drive. Without one the
-// drivers are not even loaded, which takes tens of megabytes and as many milliseconds.
-static bool has_gpu_device(void) {
-    static const char *const files[] = { "/dev/nvidiactl", "/dev/dxg", "/dev/kgsl-3d0", "/dev/mali0" };
-    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) if (access(files[i], F_OK) == 0) return true;
-    DIR *d = opendir("/dev/dri");
-    if (!d) return false;
-    bool found = false;
-    for (struct dirent *e; !found && (e = readdir(d)) != NULL;) found = strncmp(e->d_name, "render", 6) == 0;
-    closedir(d);
-    return found;
-}
-
-// Termy: UI_RENDERER, see ui_linux.h.
-typedef enum { RENDER_AUTO, RENDER_GPU, RENDER_CPU, RENDER_HANDOVER } Renderer;
-static Renderer renderer_asked(void) {
-    const char *v = getenv("UI_RENDERER");
-    if (v && strcmp(v, "gpu") == 0) return RENDER_GPU;
-    if (v && strcmp(v, "cpu") == 0) return RENDER_CPU;
-    if (v && strcmp(v, "handover") == 0) return RENDER_HANDOVER;
-    return RENDER_AUTO;
-}
-
-// Set once a thread found no hardware GPU, so the next window does not look again.
-static atomic_bool g_no_hardware;
-
-static void *gpu_boot(void *arg) {
-    UiGpu *g = arg;
-    bool ok = open_gpu(g, !g->boot_any);
-    if (!ok) {
-        close_gpu(g);
-        if (!g->boot_any && !atomic_load_explicit(&g->boot_cancel, memory_order_relaxed)) atomic_store(&g_no_hardware, true);
-    }
-    atomic_store_explicit(&g->boot_state, ok ? BOOT_READY : BOOT_NEVER, memory_order_release);
-    if (ok && g->boot_wake) g->boot_wake(g->boot_ctx);
-    return NULL;
-}
-
-static void boot_join(UiGpu *g) {
-    if (g->boot_joinable) pthread_join(g->boot, NULL);
-    g->boot_joinable = false;
-}
-
-// After the first frame, so that nothing of the GPU's is in its way.
-static void boot_begin(UiGpu *g) {
-    if (atomic_load_explicit(&g->boot_state, memory_order_relaxed) != BOOT_NONE) return;
-    if (!g->boot_any && (atomic_load(&g_no_hardware) || !has_gpu_device())) {
-        atomic_store(&g->boot_state, BOOT_NEVER);
-        return;
-    }
-    atomic_store(&g->boot_state, BOOT_RUNNING);
-    g->boot_joinable = pthread_create(&g->boot, NULL, gpu_boot, g) == 0;
-    if (!g->boot_joinable) atomic_store(&g->boot_state, BOOT_NEVER);
-}
-
-void ui_gpu_on_ready(UiGpu *g, void (*wake)(void *), void *ctx) {
-    if (!g) return;
-    g->boot_wake = wake;
-    g->boot_ctx = ctx;
-}
-
-bool ui_gpu_ready(UiGpu *g) {
-    if (!g || g->boot_told || atomic_load_explicit(&g->boot_state, memory_order_acquire) != BOOT_READY) return false;
-    g->boot_told = true;
-    return true;
-}
-
+uint64_t termy_app_gpu_missing(void) { return atomic_load(&g_missing); }
 void ui_gpu_lost_pixels(UiGpu *g) { if (g) atomic_store(&g->lost_pixels, true); }
 bool ui_gpu_sent(const UiGpu *g) { return g && g->sent; }
-
-static uint32_t upload_texture(UiGpu *g, uint32_t slot, const uint8_t *rgba, uint32_t w, uint32_t h);
-
-// The window becomes the GPU's: nothing drawn on the CPU is sent after this.
-static bool take_over(UiGpu *g) {
-    boot_join(g);
-    if (g->transparent && !g->premultiplied) {
-        close_gpu(g);
-        atomic_store(&g->boot_state, BOOT_NEVER);
-        return true;
-    }
-    g->cpu = false;
-    for (uint32_t i = 0; i < MAX_IMAGES + UI_MAX_EXTERNAL; i++) {
-        UiPixels *p = &g->pixels[i];
-        if (!p->rgba) continue;
-        (void)upload_texture(g, i, p->rgba, p->w, p->h);
-        free((void *)p->rgba);
-        p->rgba = NULL;
-    }
-    ui_text_retake(g->text);
-    ui_damage_forget(&g->damage);
-    ui_cpu_destroy(g->painter);
-    g->painter = NULL;
-    return configure_targets(g);
-}
 
 UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale) {
     UiGpu *g = calloc(1, sizeof(UiGpu));
@@ -793,7 +703,6 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     g->height_pt = height_pt > 0 ? height_pt : 1u;
     g->scale = (isfinite(scale) && scale >= 0.25f) ? scale : 1.0f;
     g->headless = !surf || surf->kind == UI_SURFACE_HEADLESS;
-    if (surf) g->surf = *surf;
     g->surface_fmt = WGPUTextureFormat_BGRA8Unorm;
     g->view_fmt = WGPUTextureFormat_BGRA8Unorm;
     g->can_keep = true;
@@ -804,13 +713,7 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     g->imgs = calloc(MAX_IMAGE_INSTS, sizeof(ImageInst));
     g->text = ui_text_create(g->scale);
     if (!g->quads || !g->glyphs || !g->clips || !g->imgs || !g->text) { ui_gpu_destroy(g); return NULL; }
-    Renderer asked = renderer_asked();
-    g->boot_any = asked == RENDER_HANDOVER;
-    if (g->headless) g->cpu = asked == RENDER_CPU;
-    else if (asked != RENDER_GPU) g->cpu = (g->shm = ui_shm_create(surf)) != NULL;
-    if (g->cpu && !(g->painter = ui_cpu_create())) g->cpu = false;
-    if (g->headless || !g->cpu || asked == RENDER_CPU) atomic_store(&g->boot_state, BOOT_NEVER);
-    if ((!g->cpu && !open_gpu(g, false)) || !configure_targets(g)) { ui_gpu_destroy(g); return NULL; }
+    if (!open_gpu(g, surf) || !configure_targets(g)) { ui_gpu_destroy(g); return NULL; }
     return g;
 }
 
@@ -851,29 +754,13 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
     if (image == 0) {
         slot = MAX_IMAGES;
         for (uint32_t i = 0; i < MAX_IMAGES; i++) {
-            if (!g->images[i].tex && !g->pixels[i].rgba) { slot = i; break; }
+            if (!g->images[i].tex) { slot = i; break; }
         }
         if (slot == MAX_IMAGES) return 0;
     } else {
         slot = ui_image_index(image);
         if (slot == UINT32_MAX) return 0;
     }
-    UiPixels *p = &g->pixels[slot];
-    if (g->cpu) {
-        size_t bytes = (size_t)w * h * 4u;
-        uint8_t *copy = malloc(bytes);
-        if (!copy) return 0;
-        memcpy(copy, rgba, bytes);
-        free((void *)p->rgba);
-        p->rgba = copy;
-    } else if (!upload_texture(g, slot, rgba, w, h)) return 0;
-    p->w = w;
-    p->h = h;
-    p->serial = ++g->uploads;
-    return image ? image : slot + 1;
-}
-
-static uint32_t upload_texture(UiGpu *g, uint32_t slot, const uint8_t *rgba, uint32_t w, uint32_t h) {
     // A new texture every upload: the one a submitted frame still reads is never written.
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
     td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
@@ -898,16 +785,16 @@ static uint32_t upload_texture(UiGpu *g, uint32_t slot, const uint8_t *rgba, uin
     if (!im.group) { drop_image(&im); return 0; }
     drop_image(&g->images[slot]);
     g->images[slot] = im;
-    return slot + 1;
+    g->serials[slot] = ++g->uploads;
+    return image ? image : slot + 1;
 }
 
 void ui_gpu_release_image(UiGpu *g, uint32_t image) {
     uint32_t slot = ui_image_index(image);
     if (!g || slot == UINT32_MAX) return;
     drop_image(&g->images[slot]);
-    free((void *)g->pixels[slot].rgba);
     // A new serial, so what showed the image is drawn again without it.
-    g->pixels[slot] = (UiPixels){ .serial = ++g->uploads };
+    g->serials[slot] = ++g->uploads;
 }
 
 // Draws 'count' image instances from 'first', one draw per run of instances naming the same image;
@@ -1154,44 +1041,6 @@ static uint64_t present_elapsed_us(bool presented, uint64_t t0, uint64_t t1) {
     return us > 0uLL ? us : 1uLL;
 }
 
-// Termy: UI_FRAME_TRACE=1 prints what each frame spent shaping, waiting for the swapchain and submitting.
-static bool frame_trace(void) {
-    static int on = -1;
-    if (on < 0) { const char *v = getenv("UI_FRAME_TRACE"); on = v && v[0] == '1'; }
-    return on == 1;
-}
-
-// Termy: draws and sends what changed, without the GPU.
-static uint64_t paint_on_cpu(UiGpu *g, UiFrame *f, uint64_t trace0, uint32_t run_count) {
-    uint64_t cpu0 = trace0 ? cpu_ns() : 0uLL, t0 = now_ns();
-    bool fresh = false;
-    uint32_t *px = g->headless ? g->target : ui_shm_begin(g->shm, g->px_w, g->px_h, g->transparent, &fresh);
-    if (!px) {
-        ui_damage_forget(&g->damage);
-        return 0;
-    }
-    if (fresh || g->headless) ui_damage_forget(&g->damage);
-    UiRect rects[UI_MAX_RECTS], all = { 0, 0, (int32_t)g->px_w, (int32_t)g->px_h };
-    uint32_t changed = ui_damage_step(&g->damage, f, rects);
-    if (changed == UI_NO_MEMORY) return 0;
-    bool lost = atomic_exchange(&g->lost_pixels, false);
-    if (changed) ui_cpu_paint(g->painter, f, px, g->px_w, rects, changed);
-    if (!g->headless && (changed || lost)) {
-        g->sent = lost ? ui_shm_end(g->shm, &all, 1u) : ui_shm_end(g->shm, rects, changed);
-        if (!g->sent) return 0;
-        boot_begin(g);
-    }
-    uint64_t t1 = now_ns();
-    if (trace0) {
-        static uint64_t last_cpu = 0uLL;
-        uint64_t app = last_cpu ? cpu0 - last_cpu : 0uLL;
-        last_cpu = cpu_ns();
-        fprintf(stderr, "ui frame: shape_us=%llu paint_us=%llu runs=%u app_us=%llu rects=%u cpu\n", (unsigned long long)((t0 - trace0) / 1000u),
-            (unsigned long long)((t1 - t0) / 1000u), run_count, (unsigned long long)(app / 1000u), changed);
-    }
-    return present_elapsed_us(true, t0, t1);
-}
-
 uint64_t ui_gpu_render_scene(
     UiGpu *g,
     const TriInst *tris, uint32_t tri_count,
@@ -1204,7 +1053,6 @@ uint64_t ui_gpu_render_scene(
     float sidebar_w_pt
 ) {
     if (!g) return 0;
-    if (g->cpu && atomic_load_explicit(&g->boot_state, memory_order_acquire) == BOOT_READY && !take_over(g)) return 0;
     if (!configure_targets(g)) return 0;
     g->sent = false;
     uint64_t trace0 = frame_trace() ? now_ns() : 0uLL;
@@ -1341,12 +1189,11 @@ uint64_t ui_gpu_render_scene(
     // Termy: what changed since the last frame. Nothing may have, and then nothing is drawn or sent.
     UiFrame frame = {
         .quads = g->quads, .tris = g->tris, .images = g->imgs, .strokes = s_src, .glyphs = g->glyphs, .clips = g->clips,
-        .clip_count = cn, .draws = g->draws, .draw_count = g->draw_n, .pixels = g->pixels, .pixel_count = MAX_IMAGES + UI_MAX_EXTERNAL,
-        .atlas = ui_text_atlas(g->text), .color_atlas = ui_text_color_atlas(g->text), .scale = g->scale,
-        .px_w = g->px_w, .px_h = g->px_h, .transparent = g->transparent,
+        .clip_count = cn, .draws = g->draws, .draw_count = g->draw_n, .image_serials = g->serials, .image_count = MAX_IMAGES + UI_MAX_EXTERNAL,
+        .scale = g->scale, .px_w = g->px_w, .px_h = g->px_h,
     };
-    if (g->cpu) return paint_on_cpu(g, &frame, trace0, run_count);
-    if (g->headless) ui_damage_forget(&g->damage);
+    // A hook draws over the whole target, which is then no longer the last frame.
+    if (g->post_next) ui_damage_forget(&g->damage);
     UiRect rects[UI_MAX_RECTS], all = { 0, 0, (int32_t)g->px_w, (int32_t)g->px_h };
     uint32_t changed = ui_damage_step(&g->damage, &frame, rects);
     if (changed == UI_NO_MEMORY) changed = 1u, rects[0] = all;
@@ -1357,7 +1204,7 @@ uint64_t ui_gpu_render_scene(
     // A frame that changed most of the window is drawn straight into the swapchain, and the kept one
     // falls behind: the next small change draws all of it once.
     bool most = area * 5u > (uint64_t)g->px_w * g->px_h * 3u;
-    bool keep = !g->headless && g->keep_view && !most && (changed != 0u || g->kept);
+    bool keep = g->can_keep && !g->post_next && !most && (changed != 0u || g->kept) && make_keep(g);
     bool whole = !keep || !g->kept;
     g->kept = keep;
     if (whole) changed = 1u, rects[0] = all;
@@ -1469,7 +1316,7 @@ uint64_t ui_gpu_render_scene(
     if (keep) {
         WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT, to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
         from.texture = g->keep_tex;
-        to.texture = frame_tex;
+        to.texture = g->headless ? g->target_tex : frame_tex;
         WGPUExtent3D ext = { g->px_w, g->px_h, 1 };
         wgpuCommandEncoderCopyTextureToTexture(enc, &from, &to, &ext);
     }
@@ -1479,6 +1326,7 @@ uint64_t ui_gpu_render_scene(
         g->post_next = NULL;
         g->post_ctx = NULL;
         fn(ctx, g->device, enc, g->target_tex, g->px_w, g->px_h);
+        ui_damage_forget(&g->damage);
     }
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, NULL);
     wgpuCommandEncoderRelease(enc);
@@ -1493,9 +1341,6 @@ uint64_t ui_gpu_render_scene(
         presented = wgpuSurfacePresent(g->surface) == WGPUStatus_Success;
         if (!presented) g->surface_ok = false;
         g->sent = presented;
-        // The display has the GPU's frame: the CPU's pixels can go.
-        ui_shm_destroy(g->shm);
-        g->shm = NULL;
         wgpuTextureViewRelease(view);
         wgpuTextureRelease(frame_tex);
     }
@@ -1734,7 +1579,7 @@ static void drop_readback_buf(UiGpu *g) {
 }
 
 uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap) {
-    if (!g || !g->headless || !(g->target_tex || g->target) || g->px_w == 0 || g->px_h == 0) return 0uLL;
+    if (!g || !g->headless || !g->target_tex || g->px_w == 0 || g->px_h == 0) return 0uLL;
     if (dst_cap == 0uLL) {
         return ((uint64_t)g->px_w << 32) | (uint64_t)g->px_h;
     }
@@ -1743,10 +1588,6 @@ uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap) {
     if ((uint64_t)g->px_h > UINT64_MAX / tight_bpr) return 0uLL;
     uint64_t tight_total = tight_bpr * (uint64_t)g->px_h;
     if (dst_cap < tight_total || tight_total > (uint64_t)SIZE_MAX) return 0uLL;
-    if (g->cpu) {
-        memcpy(dst, g->target, (size_t)tight_total);
-        return tight_total;
-    }
 
     uint32_t bpr = ((g->px_w * 4u + 255u) / 256u) * 256u;
     uint64_t stage_total = (uint64_t)bpr * (uint64_t)g->px_h;
@@ -1840,7 +1681,7 @@ uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap) {
 }
 
 bool ui_gpu_save_png(UiGpu *g, const char *path) {
-    if (!g || !g->headless || !(g->target_tex || g->target) || !path || g->px_w == 0 || g->px_h == 0) return false;
+    if (!g || !g->headless || !g->target_tex || !path || g->px_w == 0 || g->px_h == 0) return false;
     uint64_t tight_bpr = (uint64_t)g->px_w * 4uLL;
     if ((uint64_t)g->px_h > UINT64_MAX / tight_bpr) return false;
     uint64_t total = tight_bpr * (uint64_t)g->px_h;
@@ -1867,18 +1708,12 @@ bool ui_gpu_save_png(UiGpu *g, const char *path) {
 
 void ui_gpu_destroy(UiGpu *g) {
     if (!g) return;
-    atomic_store(&g->boot_cancel, true);
-    boot_join(g);
     close_gpu(g);
 #if UI_LINUX_MEASURE_DIRECT_HB
     ui_measure_forget_text(g->text);
 #endif
     ui_text_destroy(g->text);
-    ui_shm_destroy(g->shm);
-    ui_cpu_destroy(g->painter);
     ui_damage_free(&g->damage);
-    for (uint32_t i = 0; i < MAX_IMAGES + UI_MAX_EXTERNAL; i++) free((void *)g->pixels[i].rgba);
-    free(g->target);
     free(g->quads); free(g->glyphs); free(g->clips); free(g->tris); free(g->strokes); free(g->imgs);
     free(g);
 }
@@ -1894,8 +1729,7 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     return NULL;
 }
 
-void ui_gpu_on_ready(UiGpu *g, void (*wake)(void *), void *ctx) { (void)g; (void)wake; (void)ctx; }
-bool ui_gpu_ready(UiGpu *g) { (void)g; return false; }
+uint64_t termy_app_gpu_missing(void) { return UI_GPU_BROKEN; }
 void ui_gpu_lost_pixels(UiGpu *g) { (void)g; }
 bool ui_gpu_sent(const UiGpu *g) { (void)g; return false; }
 

@@ -1,18 +1,13 @@
-// The CPU renderer and what it leaves alone (vendor/ui/linux/termy_damage.c, termy_cpu.c), without a
-// display: over thousands of random frames, drawing only what changed gives the picture that drawing
-// everything gives, to the byte. run.sh builds and runs it.
-#define _POSIX_C_SOURCE 200809L
-#include "termy_render.h"
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+// What a frame redraws (vendor/ui/linux/termy_damage.c, termy_bounds.c, wgpu_linux.c), on the GPU
+// without a display: over random frames, drawing only what changed gives the picture that drawing
+// everything gives, to the byte. run.sh builds and runs it. A software Vulkan driver will do.
+#include "wgpu_linux.c"
 
 #define W 240
 #define H 180
 #define N 40u
+#define RUNS 24u
 #define FRAMES 1200u
-
-uint32_t ui_image_index(uint32_t id) { return id - 1u; }
 
 static uint32_t seed = 1u;
 static uint32_t rnd32(void) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; }
@@ -27,36 +22,43 @@ static blood_f16x4 colour(void) {
 }
 static blood_f32x4 box(void) { return (blood_f32x4){ place(-20, 200), place(-20, 150), place(0, 120), place(0, 90) }; }
 
-static QuadInst    quads[N];
-static GlyphInst   glyphs[N * 4u];
-static ImageInst   images[4];
-static StrokeInst  strokes[8];
-static TriInst     tris[8];
-static ClipRect    clips[8];
-static uint8_t     atlas[UI_ATLAS_DIM * UI_ATLAS_DIM], colours[UI_COLOR_ATLAS_DIM * UI_COLOR_ATLAS_DIM * 4u], picture[32 * 24 * 4];
-static UiPixels    pixels[2] = { { picture, 32, 24, 1 }, { picture, 24, 32, 2 } };
+// One frame's worth of everything the window draws.
+typedef struct {
+    QuadInst   quads[N];
+    TextRun    runs[RUNS];
+    ImageInst  images[4];
+    StrokeInst strokes[8];
+    TriInst    tris[8];
+    ClipRect   clips[8];
+} Scene;
+static Scene now, whole_now;
+
+static const char *const WORDS[] = { "Termy", "=> fi", "0123456789", "\u2500\u2502\u250c\u2510", "\u4f60\u597d", "\U0001F600 e\u0301", "W", "gjpqy|" };
+static char     text[256];
+static uint32_t word_at[8], word_len[8], text_len;
+
+// Some of everything is on the overlay layer, or in a draw band of its own.
+static uint32_t layer(void) { return (below(4u) ? 0u : UI_FLAG_OVERLAY) | (below(6u) ? 0u : below(4u) << UI_FLAG_DRAW_BAND_SHIFT); }
 
 static void new_quad(QuadInst *q) {
     float r = below(2u) ? 0.0f : real(0, 30);
     *q = (QuadInst){ .rect = box(), .kind = below(3u) ? 0u : below(6u), .fill = colour(), .second_ink = colour() };
-    q->flags = (below(2u) ? UI_FLAG_CLIP_INDEX | below(8u) << 16u : 0u) | (below(2u) ? 1u : 0u);
+    q->flags = (below(2u) ? UI_FLAG_CLIP_INDEX | below(8u) << 16u : 0u) | (below(2u) ? 1u : 0u) | layer();
     if (!(q->flags & UI_FLAG_CLIP_INDEX) && below(4u) == 0u) q->clip = box();
     q->radii = (blood_f16x4){ (_Float16)r, (_Float16)(below(3u) ? r : 0.0f), (_Float16)r, (_Float16)r };
     if (below(2u)) q->border = (blood_f16x4){ (_Float16)real(0, 4), 6, 0.4f16, 0.3f16 };
     if (below(3u) == 0u) q->shadow = (blood_f16x4){ (_Float16)real(0, 16), (_Float16)real(-4, 8), 0.3f16, (_Float16)real(0, 1) };
 }
-static void new_glyph(GlyphInst *g) {
-    float w = (float)(1u + below(20u)), h = (float)(1u + below(24u)), wide = below(8u) ? 1.0f : 2.0f;
-    bool color = below(6u) == 0u;
-    float dim = color ? (float)UI_COLOR_ATLAS_DIM : (float)UI_ATLAS_DIM;
-    *g = (GlyphInst){
-        .pos = { below(5u) ? (float)(int)real(-10, W) : real(-10, W), below(5u) ? (float)(int)real(-10, H) : real(-10, H) }, .color = colour(),
-        .size = { (_Float16)(w * wide), (_Float16)h }, .uv_pos = { (_Float16)((float)below(256u) / dim), (_Float16)((float)below(256u) / dim) },
-        .uv_size = { (_Float16)(w / dim), (_Float16)(h / dim) }, .clip_ix = below(8u) | (color ? 3u << 30u : 0u) | (below(8u) ? 0u : 64u << 16u),
-    };
+static void new_run(TextRun *t) {
+    uint32_t w = below(8u);
+    *t = (TextRun){ .rect = { place(-20, 200), place(-10, 160), place(20, 120), place(10, 40) }, .byte_off = word_at[w], .byte_len = word_len[w],
+        .size_milli = (uint16_t)(16u * (8u + below(20u))), .face = (uint8_t)below(4u), .align = (uint8_t)(below(3u) | (below(4u) ? 0u : UI_RUN_OVERLAY)),
+        .rgba = { (uint8_t)rnd32(), (uint8_t)rnd32(), (uint8_t)rnd32(), below(3u) ? 255u : (uint8_t)rnd32() }, .loose = 1.0f };
+    if (below(3u) == 0u) t->clip = box();
+    if (below(4u) == 0u) t->shift = (blood_f32x2){ real(-3, 3), real(-3, 3) };
 }
 static void new_image(ImageInst *m) {
-    *m = (ImageInst){ .rect = box(), .uv = { 0, 0, 1, 1 }, .tint = colour(), .image = 1u + below(3u), .flags = below(2u) ? UI_FLAG_CLIP_INDEX | below(8u) << 16u : 0u };
+    *m = (ImageInst){ .rect = box(), .uv = { 0, 0, 1, 1 }, .tint = colour(), .image = 1u + below(3u), .flags = (below(2u) ? UI_FLAG_CLIP_INDEX | below(8u) << 16u : 0u) | layer() };
 }
 static void new_stroke(StrokeInst *s) {
     *s = (StrokeInst){ .ctrl = { real(0, 200), real(0, 150), real(0, 200), real(0, 150) }, .end_w = { real(0, 200), real(0, 150), real(0.2f, 5), 100 },
@@ -73,7 +75,14 @@ static void new_clip(ClipRect *c) {
     if (below(4u) == 0u) *c = (ClipRect){ 0 };
 }
 
-static uint32_t kept[W * H], whole[W * H];
+static uint8_t picture[32 * 24 * 4];
+static void new_picture(UiGpu *a, UiGpu *b, uint32_t id) {
+    for (size_t i = 0; i < sizeof(picture); i++) picture[i] = (uint8_t)rnd32();
+    uint32_t w = id == 1u ? 32u : 24u;
+    (void)ui_gpu_upload_image(a, id, picture, sizeof(picture), w, 768u / w);
+    (void)ui_gpu_upload_image(b, id, picture, sizeof(picture), w, 768u / w);
+}
+
 static int failed;
 static void check(bool ok, const char *what, uint32_t at) {
     if (ok) return;
@@ -81,83 +90,100 @@ static void check(bool ok, const char *what, uint32_t at) {
     failed = 1;
 }
 
+static uint64_t draw_scene(UiGpu *g, Scene *s) {
+    return ui_gpu_render_scene(g, s->tris, 8u, s->quads, N, s->runs, RUNS, (const uint8_t *)text, text_len, s->strokes, 8u, s->images, 4u, s->clips, 8u, 0.0f);
+}
+
+static uint32_t kept[W * H * 4u], whole[W * H * 4u];
+static uint32_t read_into(UiGpu *g, uint32_t *px) { return (uint32_t)(ui_gpu_read_pixels(g, (uint8_t *)px, sizeof(kept)) / 4u); }
+
+// The damage of one quad, whose size is known.
+static void check_small(UiGpu *g) {
+    ClipRect more[2] = { { .rect = { 0, 0, 9, 9 } }, { .rect = { 10, 10, 50, 50 } } };
+    QuadInst quads[2] = { { .rect = { 5, 5, 30, 30 }, .flags = UI_FLAG_CLIP_INDEX, .fill = { 0.2158605f16, 0, 0, 1 } } };
+    ui_damage_forget(&g->damage);
+    (void)ui_gpu_render_scene(g, NULL, 0u, quads, 1u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, more + 1, 1u, 0.0f);
+    (void)read_into(g, kept);
+    // sRGB 128 on the backing, inside the clip and the box only.
+    check(kept[10 * W + 10] == 0xFF800000u && kept[34 * W + 34] == 0xFF800000u, "a red box", kept[10 * W + 10]);
+    check(kept[9 * W + 10] == 0xFF161618u && kept[35 * W + 34] == 0xFF161618u, "the backing around it", kept[9 * W + 10]);
+
+    // A clip more, before the others: every slot moves and the picture stays.
+    quads[0].flags |= 1u << 16u;
+    uint32_t drawn_frames = g->frame_ix;
+    (void)ui_gpu_render_scene(g, NULL, 0u, quads, 1u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, more, 2u, 0.0f);
+    check(g->frame_ix == drawn_frames, "a clip's new slot changed something", 0u);
+
+    // Half white over the red box, by Rune's rounding: 127 of alpha, not 128.
+    quads[1] = (QuadInst){ .rect = { 10, 10, 4, 4 }, .fill = { 0.5f16, 0.5f16, 0.5f16, 0.5f16 } };
+    (void)ui_gpu_render_scene(g, NULL, 0u, quads, 2u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, more, 2u, 0.0f);
+    check(g->kept, "one small box, drawn in part", 0u);
+    (void)read_into(g, kept);
+    check(kept[11 * W + 11] == 0xFFBF7F7Fu, "half white over red", kept[11 * W + 11]);
+}
+
 int main(void) {
-    for (size_t i = 0; i < sizeof(atlas); i++) atlas[i] = below(3u) ? (uint8_t)rnd32() : (uint8_t)(below(2u) * 255u);
-    for (size_t i = 0; i < sizeof(colours); i++) colours[i] = (uint8_t)rnd32();
-    for (size_t i = 0; i < sizeof(picture); i++) picture[i] = (uint8_t)rnd32();
-    for (uint32_t i = 0; i < 8u; i++) { new_clip(&clips[i]); new_stroke(&strokes[i]); new_tri(&tris[i]); }
-    for (uint32_t i = 0; i < N; i++) new_quad(&quads[i]);
-    for (uint32_t i = 0; i < 4u * N; i++) new_glyph(&glyphs[i]);
-    for (uint32_t i = 0; i < 4u; i++) new_image(&images[i]);
-    UiCpu *cpu = ui_cpu_create();
-    UiDamage damage = { 0 };
-    UiRect all = { 0, 0, W, H }, rects[UI_MAX_RECTS];
-    uint32_t partial = 0u;
+    for (uint32_t i = 0u; i < 8u; i++) {
+        word_at[i] = text_len;
+        word_len[i] = (uint32_t)strlen(WORDS[i]);
+        memcpy(text + text_len, WORDS[i], word_len[i]);
+        text_len += word_len[i];
+    }
+    for (uint32_t i = 0; i < 8u; i++) { new_clip(&now.clips[i]); new_stroke(&now.strokes[i]); new_tri(&now.tris[i]); }
+    for (uint32_t i = 0; i < N; i++) new_quad(&now.quads[i]);
+    for (uint32_t i = 0; i < RUNS; i++) new_run(&now.runs[i]);
+    for (uint32_t i = 0; i < 4u; i++) new_image(&now.images[i]);
+
+    // 'a' draws what changed, 'b' everything.
+    UiGpu *a = ui_gpu_create(NULL, W, H, 1.0f), *b = ui_gpu_create(NULL, W, H, 1.0f);
+    if (!a || !b) {
+        printf("render: no GPU to draw on; blood/app/setup.sh installs a software Vulkan driver\n");
+        return 1;
+    }
+    check_small(a);
+    new_picture(a, b, 1u);
+    new_picture(a, b, 2u);
+    uint32_t partial = 0u, still = 0u;
     for (uint32_t frame = 0; frame < FRAMES; frame++) {
         uint32_t changes = frame % 7u == 0u ? 0u : 1u + below(3u);
         for (uint32_t i = 0; i < changes; i++) {
             switch (below(12u)) {
-                case 0u: case 1u: case 2u: new_quad(&quads[below(N)]); break;
-                case 3u: new_image(&images[below(4u)]); break;
-                case 4u: new_stroke(&strokes[below(8u)]); break;
-                case 5u: new_tri(&tris[below(8u)]); break;
-                case 6u: if (below(8u) == 0u) new_clip(&clips[below(8u)]); break;
-                case 7u: { uint32_t a = below(N), b = below(N); QuadInst q = quads[a]; quads[a] = quads[b]; quads[b] = q; break; }
-                default: new_glyph(&glyphs[below(4u * N)]); break;
+                case 0u: case 1u: case 2u: new_quad(&now.quads[below(N)]); break;
+                case 3u: new_image(&now.images[below(4u)]); break;
+                case 4u: new_stroke(&now.strokes[below(8u)]); break;
+                case 5u: new_tri(&now.tris[below(8u)]); break;
+                case 6u: if (below(8u) == 0u) new_clip(&now.clips[below(8u)]); else if (below(8u) == 0u) new_picture(a, b, 1u + below(2u)); break;
+                case 7u: { uint32_t x = below(N), y = below(N); QuadInst q = now.quads[x]; now.quads[x] = now.quads[y]; now.quads[y] = q; break; }
+                default: new_run(&now.runs[below(RUNS)]); break;
             }
         }
         float scale = (float[]){ 1.0f, 1.5f, 2.0f }[frame * 3u / FRAMES];
-        if (frame % (FRAMES / 3u) == 0u) ui_damage_forget(&damage);
-        // Two layers of quads around everything else.
-        uint32_t under = 10u + frame / 100u % 20u;
-        UiDraw draws[] = { { UI_DRAW_QUADS, 0u, under }, { UI_DRAW_TRIS, 0u, 8u }, { UI_DRAW_IMAGES, 0u, 4u }, { UI_DRAW_STROKES, 0u, 8u },
-                           { UI_DRAW_GLYPHS, 0u, 2u * N }, { UI_DRAW_QUADS, under, N - under }, { UI_DRAW_GLYPHS, 2u * N, 2u * N } };
-        UiFrame f = { .quads = quads, .tris = tris, .images = images, .strokes = strokes, .glyphs = glyphs, .clips = clips, .clip_count = 8u,
-                      .draws = draws, .draw_count = sizeof(draws) / sizeof(draws[0]), .pixels = pixels, .pixel_count = 2u, .atlas = atlas, .color_atlas = colours,
-                      .scale = scale, .px_w = W, .px_h = H, .transparent = frame / 500u % 2u == 1u };
-        if (frame % 500u == 0u) ui_damage_forget(&damage);
-        uint32_t count = ui_damage_step(&damage, &f, rects);
-        if (changes == 0u && frame % 500u != 0u && frame % 100u != 0u) check(count == 0u, "a frame like the last one changed something", frame);
-        for (uint32_t i = 0; i < count; i++) for (uint32_t j = i + 1u; j < count; j++) check(ui_rect_empty(ui_rect_and(rects[i], rects[j])), "rectangles overlap", frame);
-        partial += count && !(count == 1u && rects[0].x1 - rects[0].x0 == W && rects[0].y1 - rects[0].y0 == H);
-        if (count) ui_cpu_paint(cpu, &f, kept, W, rects, count);
-        ui_cpu_paint(cpu, &f, whole, W, &all, 1u);
-        if (memcmp(kept, whole, sizeof(kept)) != 0) {
-            uint32_t i = 0u;
+        bool clear = frame / 100u % 2u == 1u;
+        ui_gpu_resize(a, W, H, scale);
+        ui_gpu_resize(b, W, H, scale);
+        ui_gpu_set_transparent(a, clear);
+        ui_gpu_set_transparent(b, clear);
+        ui_damage_forget(&b->damage);
+        b->kept = false;
+        uint32_t before = a->frame_ix;
+        whole_now = now;
+        if (!draw_scene(a, &now) || !draw_scene(b, &whole_now)) { printf("render: frame %u was not drawn\n", frame); return 1; }
+        partial += a->kept && a->frame_ix != before;
+        still += a->frame_ix == before;
+        uint32_t n = read_into(a, kept);
+        if (n == 0u || read_into(b, whole) != n) { printf("render: frame %u could not be read\n", frame); return 1; }
+        if (memcmp(kept, whole, (size_t)n * 4u) != 0) {
+            uint32_t i = 0u, w = a->px_w;
             while (kept[i] == whole[i]) i++;
-            printf("render: frame %u: pixel %u,%u is %08x, drawn whole %08x\n", frame, i % W, i / W, kept[i], whole[i]);
+            printf("render: frame %u at scale %.1f: pixel %u,%u is %08x, drawn whole %08x\n", frame, (double)scale, i % w, i / w, kept[i], whole[i]);
             return 1;
         }
     }
-    check(partial > FRAMES / 2u, "few frames were drawn in part", partial);
+    check(partial > FRAMES / 3u, "few frames were drawn in part", partial);
+    check(still >= FRAMES / 7u - 20u, "frames like the last one were drawn again", still);
 
-    // A clip more, before the others: every slot moves and the picture stays.
-    ClipRect more[2] = { { .rect = { 0, 0, 9, 9 } }, { .rect = { 10, 10, 50, 50 } } };
-    QuadInst one = { .rect = { 5, 5, 30, 30 }, .flags = UI_FLAG_CLIP_INDEX, .fill = { 0.2158605f16, 0, 0, 1 } };
-    UiDraw draw = { UI_DRAW_QUADS, 0u, 1u };
-    UiFrame f = { .quads = &one, .clips = more + 1, .clip_count = 1u, .draws = &draw, .draw_count = 1u, .atlas = atlas, .scale = 1.0f, .px_w = W, .px_h = H };
-    ui_damage_forget(&damage);
-    (void)ui_damage_step(&damage, &f, rects);
-    ui_cpu_paint(cpu, &f, kept, W, &all, 1u);
-    // sRGB 128 on the backing, inside the clip and the box only.
-    check(kept[10 * W + 10] == 0xFF800000u && kept[34 * W + 34] == 0xFF800000u, "a red box", kept[10 * W + 10]);
-    check(kept[9 * W + 10] == 0xFF161618u && kept[35 * W + 34] == 0xFF161618u, "the backing around it", kept[9 * W + 10]);
-    f.clips = more;
-    f.clip_count = 2u;
-    one.flags |= 1u << 16u;
-    check(ui_damage_step(&damage, &f, rects) == 0u, "a clip's new slot changed something", 0u);
-
-    // Half white over the red box, by Rune's rounding: 127 of alpha, not 128.
-    QuadInst two[2] = { one, { .rect = { 10, 10, 4, 4 }, .fill = { 0.5f16, 0.5f16, 0.5f16, 0.5f16 } } };
-    f.quads = two;
-    draw.count = 2u;
-    uint32_t count = ui_damage_step(&damage, &f, rects);
-    check(count == 1u && rects[0].x1 <= 64 && rects[0].y1 <= 16, "one small box, one small rectangle", count);
-    ui_cpu_paint(cpu, &f, kept, W, rects, count);
-    check(kept[11 * W + 11] == 0xFFBF7F7Fu, "half white over red", kept[11 * W + 11]);
-
-    ui_damage_free(&damage);
-    ui_cpu_destroy(cpu);
-    if (!failed) printf("render: %u of %u random frames drawn in part, all as if drawn whole\n", partial, FRAMES);
+    ui_gpu_destroy(a);
+    ui_gpu_destroy(b);
+    if (!failed) printf("render: %u random frames, %u drawn in part and %u not at all, each as if drawn whole\n", FRAMES, partial, still);
     return failed;
 }

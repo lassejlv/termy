@@ -96,7 +96,7 @@ x11_libs="libxcb-imdkit.so.1 libxcb-cursor.so.0 libxcb-util.so.1 libxcb-image.so
 # binary links them, and a new one means deciding whether every desktop has it or lib/termy must.
 desktop_libs=""
 if [[ "$blood" -eq 1 ]]; then
-  desktop_libs="$gpu_lib $x11_libs libxcb.so.1 libxcb-randr.so.0 libxcb-shm.so.0 libwayland-client.so.0 libwayland-cursor.so.0
+  desktop_libs="$gpu_lib $x11_libs libxcb.so.1 libxcb-randr.so.0 libwayland-client.so.0 libwayland-cursor.so.0
     libxkbcommon.so.0 libharfbuzz.so.0 libfontconfig.so.1 libfreetype.so.6 libdbus-1.so.3"
 fi
 needed="$(LC_ALL=C objdump -p "$bin" | awk '/NEEDED/ {print $2}' | sort | tr '\n' ' ')"
@@ -212,15 +212,16 @@ if [[ "$want_deb" -eq 1 ]]; then
   recommends="libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libwayland-egl1, mesa-vulkan-drivers"
   if [[ "$blood" -eq 1 ]]; then
     # What the binary and the GPU library link, with the versions they need, from the packages
-    # installed here. The Vulkan loader is opened with dlopen.
+    # installed here. The Vulkan loader is opened with dlopen, and a driver by the loader: Mesa's,
+    # which can draw without a GPU, or the one that came with the machine's. Nothing else draws.
     command -v dpkg-shlibdeps >/dev/null || die "dpkg-shlibdeps (dpkg-dev) is required for the .deb"
     mkdir -p "$work/shlibs/debian"
     printf 'Source: termy\n\nPackage: termy\nArchitecture: any\n' > "$work/shlibs/debian/control"
     depends="$(cd "$work/shlibs" && dpkg-shlibdeps -O --ignore-missing-info -l"$deb_root/usr/lib/termy" \
       "$deb_root/usr/bin/termy" "$deb_root/usr/lib/termy/$gpu_lib" 2>"$work/shlibs.log" | sed -n 's/^shlibs:Depends=//p')"
     [[ -n "$depends" ]] || { cat "$work/shlibs.log" >&2; die "dpkg-shlibdeps found no dependencies"; }
-    depends="$depends, libvulkan1"
-    recommends="mesa-vulkan-drivers"
+    depends="$depends, libvulkan1, mesa-vulkan-drivers | vulkan-icd"
+    recommends=""
   fi
   cat > "$deb_root/DEBIAN/control" <<EOF
 Package: termy
@@ -229,8 +230,8 @@ Architecture: $deb_arch
 Maintainer: Lasse Vestergaard <77295879+lassejlv@users.noreply.github.com>
 Installed-Size: $installed_kb
 Depends: $depends
-Recommends: $recommends
-Section: x11
+${recommends:+Recommends: $recommends
+}Section: x11
 Priority: optional
 Homepage: https://github.com/lassejlv/termy
 Description: fast, minimal terminal emulator

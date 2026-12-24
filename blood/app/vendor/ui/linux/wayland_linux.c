@@ -971,7 +971,7 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
     float es = effective_scale(s);
     uint32_t gw = s->w_pt, gh = s->h_pt;
     ui_linux_wayland_gpu_dims(s, es, &gw, &gh, &es);
-    UiSurface sd = { .kind = UI_SURFACE_WAYLAND, .display = s->wl_dpy, .wl_surface = s->wl_surf, .wl_shm = s->w.shm };
+    UiSurface sd = { .kind = UI_SURFACE_WAYLAND, .display = s->wl_dpy, .wl_surface = s->wl_surf };
     s->gpu = ui_gpu_create(&sd, gw, gh, es);
     if (!s->gpu) goto fail;
     s->kind = UI_SURFACE_WAYLAND;

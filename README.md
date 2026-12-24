@@ -46,7 +46,7 @@ export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC=clang-19
 cd blood && mkdir -p .out && blood pkg fetch && blood build app.main -o .out/termy && .out/termy
 ```
 
-The window draws with Vulkan when it finds a hardware driver, and on the CPU otherwise.
+The window needs a Vulkan driver; on a machine with no GPU, install `mesa-vulkan-drivers`, which has a software one.
 
 `just` lists the other `blood-` commands. On a Mac, follow [The Blood app on a Mac](docs/MACOS-BLOOD.md).
 

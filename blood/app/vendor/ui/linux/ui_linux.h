@@ -161,9 +161,6 @@ void           ui_text_set_scale(UiText *t, float scale);
 void           ui_text_begin_frame(UiText *t);
 // Termy: changes each time the atlases start over, and every glyph moves.
 uint64_t       ui_text_epoch(const UiText *t);
-// Termy: both atlases are to be taken whole again, by a renderer that has neither.
-void           ui_text_retake(UiText *t);
-const uint8_t *ui_text_color_atlas(const UiText *t);
 bool           ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
 // Shapes the runs of one layer into glyphs from out[start], each glyph clipped by a rect this
 // appends to clips; answers how many glyphs it wrote.
@@ -206,7 +203,6 @@ typedef struct {
     void         *display;    // struct wl_display * or xcb_connection_t *
     void         *wl_surface; // struct wl_surface *
     uint32_t      xcb_window;
-    void         *wl_shm;     // Termy: struct wl_shm *, for pixels drawn on the CPU
 } UiSurface;
 
 // GPU (wgpu_linux.c, for shell_linux.c): instanced quads, glyphs, strokes and images through the
@@ -219,13 +215,10 @@ typedef void (*UiLinuxPostPass)(void *ctx, void *device, void *encoder, void *ta
 bool ui_gpu_post_next(UiGpu *g, UiLinuxPostPass fn, void *ctx);
 uint64_t blood_linux_post_next(uint64_t host, UiLinuxPostPass fn, void *ctx);
 
+// Termy: NULL when there is no GPU to draw with; termy_app_gpu_missing then says what is missing.
 UiGpu   *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale);
-// Termy: a window's first frames are drawn on the CPU while a thread makes the GPU, which draws from
-// the frame after it is there. Without a hardware GPU the CPU draws for good. UI_RENDERER overrides:
-// "gpu" waits for the GPU, a software one too; "cpu" never makes one; "handover" hands over to any.
-// 'wake' is called on that thread; ui_gpu_ready then answers true once, and the window wants a frame.
-void     ui_gpu_on_ready(UiGpu *g, void (*wake)(void *ctx), void *ctx);
-bool     ui_gpu_ready(UiGpu *g);
+enum { UI_GPU_HERE = 0, UI_GPU_NO_LOADER = 1, UI_GPU_NO_DRIVER = 2, UI_GPU_BROKEN = 3 };
+uint64_t termy_app_gpu_missing(void);
 // Termy: the display lost the window's pixels: the next frame sends all of them.
 void     ui_gpu_lost_pixels(UiGpu *g);
 // Termy: false when the last frame was the same as the one before it, and nothing went to the display.

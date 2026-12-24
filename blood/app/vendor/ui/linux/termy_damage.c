@@ -46,7 +46,7 @@ static uint64_t hash_instance(const UiDamage *d, const UiFrame *f, uint32_t kind
             uint32_t flags = m.flags;
             if ((flags & UI_FLAG_CLIP_INDEX) != 0u) { h = hash_clip(d, f, h, flags >> 16u); m.flags = flags & 0xFFFFu; }
             uint32_t slot = ui_image_index(m.image);
-            h = mix(h, slot < f->pixel_count ? f->pixels[slot].serial : 0u);
+            h = mix(h, slot < f->image_count ? f->image_serials[slot] : 0u);
             return hash_words(h, &m, sizeof(m));
         }
         case UI_DRAW_TRIS: {

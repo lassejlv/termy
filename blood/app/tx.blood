@@ -28,6 +28,7 @@ pub bundle Sys = {
     app.editor.Symbols,
     app.handle.Wake,
     app.links.Symbols,
+    app.no_gpu.Sys,
     app.platform.default_terminal.Sys,
     app.reload.Symbols,
     app.server.Symbols,

@@ -1,0 +1,46 @@
+/// What to tell someone whose machine has no Vulkan to draw with. The window is drawn on the GPU
+/// alone, by a software Vulkan driver where there is no hardware, so without a driver there is none.
+/// Linux only: Metal comes with macOS.
+namespace app.no_gpu
+
+pub shareable extern service Sys {
+    @target(os: "linux") fn missing() -> u64 = "termy_app_gpu_missing";
+    fn isatty(fd: i32) -> i32 = "isatty";
+}
+
+const INSTALL: str = "Debian and Ubuntu: sudo apt install libvulkan1 mesa-vulkan-drivers\nFedora: sudo dnf install vulkan-loader mesa-vulkan-drivers\nArch: sudo pacman -S vulkan-icd-loader, and vulkan-radeon, vulkan-intel or nvidia-utils for your GPU, or vulkan-swrast without one"
+
+/// What is missing and what to install, when the last window could not open for want of a GPU.
+pub fn why() -> Option<(str, str)> needs { Sys } {
+    match std.os.target() {
+        .Linux => told(Sys.missing()),
+        _ => .None,
+    }
+}
+
+/// `missing` is ui_linux.h's `UI_GPU_` number.
+priv fn told(missing: u64) -> Option<(str, str)> {
+    match missing {
+        0u64 => .None,
+        1u64 => .Some(("Termy draws with Vulkan, and the Vulkan loader (libvulkan.so.1) is not installed.", INSTALL.clone())),
+        2u64 => .Some(("Termy draws with Vulkan, and this machine has no Vulkan driver that works.", INSTALL.clone())),
+        _ => .Some(("The Vulkan driver of this machine could not start.", "Update it, or install Mesa's.\n$INSTALL")),
+    }
+}
+
+/// Says so on stderr, and in a dialog when Termy was not started from a terminal. False when a GPU
+/// is not what was missing.
+pub fn tell() -> bool needs { app.tx.Sys } {
+    let .Some((what, install)) = why() else { return false }
+    std.sys.Stdio.eprintln("termy: $what\n$install")
+    if Sys.isatty(2) == 0 { let _ = app.dialog.show(app.dialog.MessageDialog.error(what).detail(install), .None) }
+    true
+}
+
+test "each thing that can be missing says what to install" {
+    assert told(0) is .None
+    for missing in [1u64, 2u64, 3u64] {
+        let .Some((what, install)) = told(missing) else { assert false; return }
+        assert what.contains("Vulkan") && install.contains("mesa-vulkan-drivers") && install.contains("vulkan-swrast")
+    }
+}

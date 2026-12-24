@@ -132,7 +132,8 @@ priv fn snap(move config: engine.config.Config, move notice: Option<app.reload.N
         scale: if flags.scale == 1.0 { .Scale1x } else { .Retina2x }, min_w_pt: 0.0, min_h_pt: 0.0
     })
     if !sh.is_open() {
-        std.sys.Stdio.eprintln("termy: nothing to draw with: is there a Vulkan driver?")
+        let (what, install) = app.no_gpu.why() ?? ("no window", "")
+        std.sys.Stdio.eprintln("termy: $what\n$install")
         return 2u8
     }
     let fonts = app.metrics.Fonts {}

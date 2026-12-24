@@ -1408,18 +1408,6 @@ const uint8_t *ui_text_atlas(const UiText *t) {
 
 uint64_t ui_text_epoch(const UiText *t) { return t ? t->epoch : 0u; }
 
-void ui_text_retake(UiText *t) {
-    if (!t) return;
-    uint32_t used = t->shelf_y + t->shelf_h, color = t->color_y + t->color_h;
-    t->dirty_y0 = 0;
-    t->dirty_y1 = used < UI_ATLAS_DIM ? used : UI_ATLAS_DIM;
-    if (!t->color_atlas) return;
-    t->color_dirty_y0 = 0;
-    t->color_dirty_y1 = color < UI_COLOR_ATLAS_DIM ? color : UI_COLOR_ATLAS_DIM;
-}
-
-const uint8_t *ui_text_color_atlas(const UiText *t) { return t ? t->color_atlas : NULL; }
-
 // Termy: the rows of the colour atlas written since the last call, and its pixels.
 const uint8_t *ui_text_take_color(UiText *t, uint32_t *y0, uint32_t *y1) {
     if (!t || !t->color_atlas || t->color_dirty_y1 <= t->color_dirty_y0) return NULL;
@@ -1613,8 +1601,6 @@ bool ui_text_take_dirty(UiText *t, uint32_t *y0, uint32_t *y1) {
 }
 
 uint64_t ui_text_epoch(const UiText *t) { (void)t; return 0u; }
-void ui_text_retake(UiText *t) { (void)t; }
-const uint8_t *ui_text_color_atlas(const UiText *t) { (void)t; return NULL; }
 
 const uint8_t *ui_text_atlas(const UiText *t) {
     (void)t;

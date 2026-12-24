@@ -1195,6 +1195,8 @@ pub fn Runner.reconcile_wakes<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) need
 
 priv fn compute_wait_ms<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> u64 {
     if r.wake_now_flag || (r.sh.wakeup() is .Now) { return 0u64 }
+    // Termy: with no window to wait for, the app hears at once that its own could not open.
+    if r.live.is_empty() && !r.open_errs.is_empty() { return 0u64 }
     let cap = if r.degraded_fd && ui.app.DEGRADED_FD_WAIT_MS < r.idle_wait_ms {
         ui.app.DEGRADED_FD_WAIT_MS
     } else {

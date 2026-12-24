@@ -1098,10 +1098,11 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     }
     x11_set_identity(s);
     x11_termy_open(s);
-    if (ui_shell_core_is_visible(&s->core)) xcb_map_window(s->xcb, s->xwin);
-    xcb_flush(s->xcb);
     UiSurface sd = { .kind = UI_SURFACE_XCB, .display = s->xcb, .xcb_window = s->xwin };
     s->gpu = ui_gpu_create(&sd, s->w_pt, s->h_pt, s->scale);
+    // Termy: shown once there is a GPU to draw it, so it is never seen empty.
+    if (s->gpu && ui_shell_core_is_visible(&s->core)) xcb_map_window(s->xcb, s->xwin);
+    xcb_flush(s->xcb);
     s->kind = UI_SURFACE_XCB;
     if (s->gpu && !s->no_key) x11_ime_open(s, screen_num);
     return s->gpu != NULL;

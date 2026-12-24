@@ -1,6 +1,6 @@
 // Termy: what wgpu_linux.c shares with the two files beside it. A frame is sorted and shaped once
-// into a UiFrame. termy_damage.c finds what changed since the last one, and either the GPU or
-// termy_cpu.c redraws only that. termy_shm.c sends the CPU's pixels to the display.
+// into a UiFrame. termy_damage.c finds what changed since the last one, from what termy_bounds.c says
+// each instance can touch, and the GPU redraws only that.
 #pragma once
 #include "ui_linux.h"
 #include "../ui_clips.h"
@@ -10,13 +10,6 @@ typedef enum { UI_DRAW_QUADS, UI_DRAW_TRIS, UI_DRAW_IMAGES, UI_DRAW_STROKES, UI_
 typedef struct { uint32_t kind, first, count; } UiDraw;
 // Both layers, every band, every kind.
 #define UI_MAX_DRAWS (2u * (UI_MAX_DRAW_BAND + 1u) * 5u)
-
-// An uploaded image's pixels while the CPU draws, straight-alpha sRGB. 'serial' names one upload.
-typedef struct {
-    const uint8_t *rgba;
-    uint32_t       w, h;
-    uint64_t       serial;
-} UiPixels;
 
 // Device pixels, x1 and y1 past the end.
 typedef struct { int32_t x0, y0, x1, y1; } UiRect;
@@ -34,16 +27,14 @@ typedef struct {
     uint32_t          draw_count;
     // The pixels each instance can touch, in painting order (ui_damage_step).
     const UiRect     *bounds;
-    // By ui_image_index; rgba is NULL once the GPU holds the image.
-    const UiPixels   *pixels;
-    uint32_t          pixel_count;
-    const uint8_t    *atlas, *color_atlas;
+    // By ui_image_index: names one upload.
+    const uint64_t   *image_serials;
+    uint32_t          image_count;
     float             scale;
     uint32_t          px_w, px_h;
-    bool              transparent;
 } UiFrame;
 
-// The place of an image in 'pixels', past its end for an id that names none.
+// The place of an image in 'image_serials', past its end for an id that names none.
 uint32_t ui_image_index(uint32_t id);
 
 #define UI_MAX_RECTS 12u
@@ -58,7 +49,7 @@ static inline UiRect ui_rect_or(UiRect a, UiRect b) {
 }
 static inline bool ui_rect_empty(UiRect r) { return r.x0 >= r.x1 || r.y0 >= r.y1; }
 
-// The pixels a clip lets through (termy_cpu.c).
+// The pixels a clip lets through (termy_bounds.c).
 UiRect ui_clip_bounds(const UiFrame *f, uint32_t slot);
 // Every pixel an instance can touch, given what each clip lets through.
 UiRect ui_bounds(const UiFrame *f, const UiRect *clips, uint32_t kind, uint32_t i);
@@ -81,21 +72,3 @@ typedef struct {
 uint32_t ui_damage_step(UiDamage *d, UiFrame *f, UiRect out[UI_MAX_RECTS]);
 void     ui_damage_forget(UiDamage *d);
 void     ui_damage_free(UiDamage *d);
-
-// Draws the frame on the CPU, the same pictures as shaders.wgsl.inc (termy_cpu.c). Colours met before
-// are kept in 'c'.
-typedef struct UiCpu UiCpu;
-UiCpu *ui_cpu_create(void);
-void   ui_cpu_destroy(UiCpu *c);
-// Draws the rectangles, which do not overlap, afresh: BGRA, premultiplied, 'stride' pixels a row.
-void   ui_cpu_paint(UiCpu *c, const UiFrame *f, uint32_t *px, uint32_t stride, const UiRect *rects, uint32_t count);
-
-// The window's pixels in memory the display server reads (termy_shm.c).
-typedef struct UiShm UiShm;
-// NULL where the display takes no 32-bit BGRA pixels from memory.
-UiShm    *ui_shm_create(const UiSurface *surf);
-// Pixels of w by h to draw into, holding the last frame sent unless '*fresh' says they hold nothing.
-uint32_t *ui_shm_begin(UiShm *m, uint32_t w, uint32_t h, bool alpha, bool *fresh);
-// Sends what was drawn.
-bool      ui_shm_end(UiShm *m, const UiRect *rects, uint32_t count);
-void      ui_shm_destroy(UiShm *m);

@@ -757,7 +757,7 @@ The Linux binary links only libc (glibc 2.35+), libm and libgcc_s; Vulkan or EGL
 
 What differs from the Rust build:
 
-- **Libraries.** The Linux app links the X11, Wayland, font and D-Bus libraries instead of opening them with `dlopen`, and draws through `libwgpu_native.so`, which no distribution packages. There is no OpenGL fallback: without a hardware Vulkan driver the window is drawn on the CPU, as Rune's is. On macOS it links only what comes with the system.
+- **Libraries.** The Linux app links the X11, Wayland, font and D-Bus libraries instead of opening them with `dlopen`, and draws through `libwgpu_native.so`, which no distribution packages. The GPU draws every frame through Vulkan, from the first one; there is no OpenGL fallback and, unlike Rune's, no CPU renderer. A machine without a GPU needs a software Vulkan driver such as Mesa's lavapipe, and without any driver the app says what to install and exits. On macOS it links only what comes with the system.
 - **Machines.** Linux x86-64 and Apple silicon with macOS 15 or newer. There is no Intel Mac target.
 - **CPU.** A plain `blood build` needs AVX2. Packages are built with `BLOOD_CPU=generic`, which runs on any x86-64 processor.
 

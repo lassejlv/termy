@@ -312,8 +312,8 @@ typedef struct LinuxShell {
     struct {
         struct wp_cursor_shape_manager_v1 *shape_mgr;
         struct wp_cursor_shape_device_v1  *shape_dev;
-        struct wl_shm           *shm;
 #if UI_LINUX_HAS_WL_CURSOR
+        struct wl_shm           *shm;
         struct wl_cursor_theme  *theme;
         int32_t                  theme_scale;
         struct wl_surface       *cursor_surf;

@@ -386,7 +386,9 @@ static bool wl_termy_global(LinuxShell *s, struct wl_registry *reg, uint32_t nam
     TERMY_BIND(s->w.frac_mgr, wp_fractional_scale_manager_v1, 1u)
     TERMY_BIND(s->w.viewporter, wp_viewporter, 1u)
     TERMY_BIND(s->w.kwin_mgr, org_kde_kwin_blur_manager, 1u)
+#if UI_LINUX_HAS_WL_CURSOR
     TERMY_BIND(s->w.shm, wl_shm, 1u)
+#endif
     if (strcmp(iface, ext_background_effect_manager_v1_interface.name) == 0 && !s->w.effect_mgr) {
         s->w.effect_mgr = wl_registry_bind(reg, name, &ext_background_effect_manager_v1_interface, 1u);
         if (s->w.effect_mgr) ext_background_effect_manager_v1_add_listener(s->w.effect_mgr, &wl_effect_l, s);
@@ -444,8 +446,8 @@ static void wl_termy_close(LinuxShell *s) {
 #if UI_LINUX_HAS_WL_CURSOR
     TERMY_DROP(s->w.cursor_surf, wl_surface_destroy)
     TERMY_DROP(s->w.theme, wl_cursor_theme_destroy)
-#endif
     TERMY_DROP(s->w.shm, wl_shm_destroy)
+#endif
 #undef TERMY_DROP
     s->w.frac_120 = 0u;
 }

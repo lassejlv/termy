@@ -133,7 +133,7 @@ priv fn App.deliver(mut a: App, i: u64, move msg: Msg, now: u64) needs { app.tx.
     a.windows[i].tx.wake = .None
 }
 
-/// Runs the windows until the last one closes: one for each launch, or one on `scene`. Status 2 when the machine has no display.
+/// Runs the windows until the last one closes: one for each launch, or one on `scene`. Status 2 when the machine has no display or no Vulkan driver.
 pub fn run(move config: engine.config.Config, move notice: Option<app.reload.Notice>, move launches: Vec<server.desktop.Launch>, move system: app.platform.System, claim: Option<app.platform.instance.Claim>, start: engine.time.Instant, scene: Option<str>) -> u8
     needs { app.tx.Sys }
 {
@@ -174,7 +174,7 @@ pub fn run(move config: engine.config.Config, move notice: Option<app.reload.Not
             // One the last turn asked for already waits for the next.
             if !a.windows[i].ready && !a.windows[i].asked { break }
             if !a.windows[i].ready && !r.is_open(a.windows[i].id) {
-                std.sys.Stdio.eprintln("termy: no window: is there a display?")
+                if !app.no_gpu.tell() { std.sys.Stdio.eprintln("termy: no window: is there a display?") }
                 if a.windows.len() == 1 { return 2u8 }
                 let Open { term, .. } = a.windows.remove(i) catch { std.NotFound {} => break }
                 term.close()
