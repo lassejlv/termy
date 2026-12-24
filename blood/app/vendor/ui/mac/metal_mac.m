@@ -34,6 +34,7 @@
 #include <dispatch/dispatch.h>
 #include "ui_abi.h"
 #include "../ui_clips.h"
+#include "../ui_ime.h" // Termy: ui_utf8_scalar_at for emit_cells
 
 // C23 embeds the guarded types followed by the shaders as one NUL-terminated MSL string.
 #include "shaders_msl.h"
@@ -3178,6 +3179,47 @@ static CTLineRef copy_label(UiMetal *m, CTFontRef font, const TextRun *run,
     return line;
 }
 
+// Termy: a run pinned to terminal cells (PaintText.cell_w): character i starts i cells from the
+// run's left edge on a whole pixel. A character the face lacks, or one CoreText must shape, goes
+// through a one-character line. Written from reading this file: not compiled or run on a Mac.
+static bool emit_cells(
+    UiMetal *m, const TextRun *tr, const uint8_t *text, float cell_pt,
+    CTFontRef font, uint32_t font_id, bool has_color, float asc, float desc,
+    const float shift_px[2], float loose, const _Float16 col[4],
+    InstanceBuffer *out_glyphs, uint32_t *out_glyph_count
+) {
+    float sc = m->scale;
+    float inv_atlas = 1.0f / (float)ATLAS_SIZE;
+    float by = roundf((tr->rect[1] + (tr->rect[3] + asc - desc) * 0.5f) * sc);
+    uint32_t col_ix = 0u;
+    for (uint32_t i = 0u; i < tr->byte_len; col_ix++) {
+        uint32_t cp = ui_utf8_scalar_at(text, tr->byte_len, i);
+        uint32_t from = i++;
+        while (i < tr->byte_len && (text[i] & 0xC0u) == 0x80u) i++;
+        if (cp <= 32u) continue;
+        float gx = roundf((tr->rect[0] + (float)col_ix * cell_pt) * sc);
+        CpGlyphEntry entry;
+        CTFontRef rf = NULL;
+        if (font_id != 0u && is_simple_single_cp(cp) &&
+            cp_glyph_lookup(m, font, font_id, has_color, tr->face >= FACE_USER, cp, &entry, &rf)) {
+            if (!emit_glyph_inst(m, rf, entry.res_font_id, entry.single_bin != 0u, entry.glyph, gx, by,
+                                 shift_px, loose, col, 0u, inv_atlas, out_glyphs, out_glyph_count)) return false;
+            continue;
+        }
+        TextRun one = *tr;
+        one.byte_len = i - from;
+        double w = 0.0;
+        Label *slot = NULL;
+        CTLineRef line = copy_label(m, font, &one, text + from, &w, &slot);
+        if (!line) continue;
+        bool ok = emit_ct_line_glyphs(m, line, tr->size_milli, tr->face, gx / sc, by / sc, shift_px, loose, col, 0u,
+                                      out_glyphs, out_glyph_count);
+        CFRelease(line);
+        if (!ok) return false;
+    }
+    return true;
+}
+
 // `line` cut with a trailing "…" to `max_w` points: an owned line, or NULL to draw it whole. A
 // cached slot keeps the cut for its last width, so a static label never re-truncates.
 static CTLineRef copy_truncated(UiMetal *m, Label *slot, CTLineRef line, CTFontRef font,
@@ -3470,7 +3512,10 @@ static bool shape_runs_to_glyphs(
         float size_pt = (float)tr->size_milli / 16.0f;
         bool ok = true;
         bool trim_cap = (tr->align & UI_RUN_TRIM_CAP) != 0u;
-        if (!trim_cap && tr->rect[3] > size_pt * 2.2f) {
+        if (isfinite(tr->fade_y) && tr->fade_y < 0.0f) {
+            ok = emit_cells(m, tr, text_bytes + tr->byte_off, -tr->fade_y, font, cur_font_id, cur_has_color,
+                            cur_asc, cur_desc, shift_px, loose, col, out_glyphs, out_glyph_count);
+        } else if (!trim_cap && tr->rect[3] > size_pt * 2.2f) {
             const uint8_t *run_text = text_bytes + tr->byte_off;
             uint32_t run_len = tr->byte_len;
             double w_milli_d = round((double)tr->rect[2] * 1000.0);

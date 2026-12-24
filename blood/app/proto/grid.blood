@@ -36,11 +36,6 @@ pub fn Grid.touch(mut g: Grid, row: u64) {
     g.revs[row] = g.rev
 }
 
-pub fn Grid.touch_all(mut g: Grid) {
-    g.rev += 1u64
-    for r in 0..g.rows { g.revs[r] = g.rev }
-}
-
 pub fn Grid.put(mut g: Grid, row: u64, col: u64, cell: Cell) {
     if row >= g.rows || col >= g.cols { return }
     let at = row * g.cols + col

@@ -3193,7 +3193,8 @@ static uint64_t blood_ui_poll_impl(
                         }
                     } else if (t == NSEventTypeFlagsChanged) {
                         uint32_t mods = translate_mods(e.modifierFlags);
-                        inbox_push(dst, (HostEvent){ .kind = UI_EV_MODS, .mods = mods, .a = 0, .b = 0, .t_ns = ts });
+                        // Termy: with the modifier key itself, so left and right can be told apart.
+                        inbox_push(dst, (HostEvent){ .kind = UI_EV_MODS, .mods = mods, .a = 0, .b = (int32_t)e.keyCode, .t_ns = ts });
                     } else {
                         end_shell_borrow(dst);
                         dst = NULL;

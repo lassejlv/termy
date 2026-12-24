@@ -1,5 +1,6 @@
-/// `gridproto [--bench N] [--colors N]`: a `ui.app` window with a terminal grid that shows every
-/// input it gets, and a full-grid redraw benchmark.
+/// `gridproto`: a `ui.app` window with a terminal grid that shows every input it gets.
+/// `gridproto --bench FRAMES [--spread CELLS] [--rows ROWS]` measures redraws: every cell of ROWS
+/// rows (all by default) gets a new glyph each frame, and a new look every CELLS cells.
 namespace gridproto
 
 pub enum Msg {
@@ -95,8 +96,8 @@ fn App.demo(mut a: App) {
 }
 
 /// Every cell a new glyph and new colors: the worst full redraw a program can ask for.
-fn App.churn(mut a: App, n: u64, spread: u64) {
-    for r in 0..a.grid.rows {
+fn App.churn(mut a: App, n: u64, spread: u64, rows: u64) {
+    for r in 0..std.num.min<u64>(rows, a.grid.rows) {
         for c in 0..a.grid.cols {
             let k = (c / spread) * 37u64 + r * 101u64 + n * 17u64
             a.grid.cells[r * a.grid.cols + c] = Cell {
@@ -106,8 +107,8 @@ fn App.churn(mut a: App, n: u64, spread: u64) {
                 attrs: (k % 4u64).to_u32()
             }
         }
+        a.grid.touch(r)
     }
-    a.grid.touch_all()
 }
 
 priv fn mods_text(m: ui.Mods) -> str {
@@ -232,15 +233,16 @@ fn draw(a: App, mut v: ui.View<Msg>) {
     v.on_input() { move e => reply(e) }
 }
 
-priv struct Args { bench: u64, spread: u64 }
+priv struct Args { bench: u64, spread: u64, rows: u64 }
 
 priv fn args() -> Args needs { std.sys.Env } {
-    let out = Args { bench: 0u64, spread: 1u64 }
+    let out = Args { bench: 0u64, spread: 1u64, rows: std.u64.MAX }
     let words = std.os.args()
     let i: u64 = 0u64
     while i + 1u64 < words.len() {
         let n = std.num.parse_u64(words[i + 1u64]) ?? 0u64
         if words[i] == "--bench" { out.bench = n }
+        if words[i] == "--rows" { out.rows = n }
         if words[i] == "--spread" && n > 0u64 { out.spread = n }
         i += 1u64
     }
@@ -310,7 +312,7 @@ priv fn run(opts: Args) -> u8 needs { ui.WindowHost, Wake, std.sys.Clock, std.sy
         let ime_at = (0u64, 0u64)
         loop {
             if opts.bench > 0u64 && n > 5u64 {
-                if n > opts.bench + 5u64 { r.request_quit() } else { a.churn(n, opts.spread); r.invalidate_all() }
+                if n > opts.bench + 5u64 { r.request_quit() } else { a.churn(n, opts.spread, opts.rows); r.invalidate_all() }
             }
             let t0 = std.sys.Clock.now()
             let d: u64 = 0u64
