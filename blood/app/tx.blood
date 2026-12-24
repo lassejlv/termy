@@ -24,6 +24,7 @@ pub bundle Sys = {
     engine.thread.Sys,
     app.dialog.Symbols,
     app.dialog.gtk.Gtk,
+    app.fonts.Fonts,
     app.editor.Symbols,
     app.handle.Wake,
     app.links.Symbols,

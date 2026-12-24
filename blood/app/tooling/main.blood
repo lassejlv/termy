@@ -85,9 +85,9 @@ priv fn parse(args: [str]) -> Flags fails { Wrong } {
     f
 }
 
-pub fn main() -> u8 { provide { app.tx.Sys, app.fonts.Fonts } { start() } }
+pub fn main() -> u8 { provide { app.tx.Sys } { start() } }
 
-priv fn start() -> u8 needs { app.tx.Sys, app.fonts.Fonts } {
+priv fn start() -> u8 needs { app.tx.Sys } {
     let args = std.os.args()
     if !args.is_empty() && (args[0] == "-h" || args[0] == "--help") {
         let status = app.start()
@@ -125,9 +125,9 @@ struct Shot { term: app.app.Term, tx: app.tx.Tx }
 
 /// Draws the scene in an offscreen window and writes it to `path`. The picture shows the window
 /// laid out, icons and titles included; Rune's first frame comes before the layout.
-priv fn snap(move config: engine.config.Config, move notice: Option<app.reload.Notice>, flags: Flags, path: str) -> u8 needs { app.tx.Sys, app.fonts.Fonts } {
+priv fn snap(move config: engine.config.Config, move notice: Option<app.reload.Notice>, flags: Flags, path: str) -> u8 needs { app.tx.Sys } {
     let (w, h) = flags.size ?? (config.window.width, config.window.height)
-    let _ = app.fonts.register()
+    if config.font.builtin_symbols { let _ = app.fonts.register() }
     let sh = ui.Window.open(w, h, "Termy", if flags.dark { .Dark } else { .Light }, .Headless {
         scale: if flags.scale == 1.0 { .Scale1x } else { .Retina2x }, min_w_pt: 0.0, min_h_pt: 0.0
     })

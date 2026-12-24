@@ -629,12 +629,63 @@ static SizedFont *get_font(UiText *t, uint32_t slot, uint32_t px_q4) {
     return f;
 }
 
-// Termy: a colour glyph, its bitmap strike averaged down to the size asked for.
+// Termy: a pixel of FreeType's premultiplied BGRA as straight red, green, blue (0..255) and alpha.
+static void color_texel(const FT_Bitmap *bm, uint32_t x, uint32_t y, float out[4]) {
+    const uint8_t *px = bm->buffer + (size_t)y * (size_t)bm->pitch + (size_t)x * 4u;
+    uint32_t a = px[3];
+    for (uint32_t c = 0; c < 3u; c++) out[c] = a ? fminf(roundf((float)px[2u - c] * 255.0f / (float)a), 255.0f) : 0.0f;
+    out[3] = (float)a;
+}
+
+static uint8_t lin_to_srgb8(float v) {
+    v = v <= 0.0031308f ? v * 12.92f : 1.055f * powf(v, 1.0f / 2.4f) - 0.055f;
+    return (uint8_t)lroundf(fminf(fmaxf(v, 0.0f), 1.0f) * 255.0f);
+}
+
+// Termy: the bitmap's pixels under one of 'w' by 'h' smaller ones, averaged by area in linear light,
+// as Rune shrinks a colour glyph (rune-image downsample_area).
+static void shrink_texel(const FT_Bitmap *bm, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint8_t *dst) {
+    static float linear[256];
+    if (linear[255] == 0.0f) for (uint32_t i = 0; i < 256u; i++) linear[i] = srgb_to_lin((uint8_t)i);
+    float x0 = (float)x * (float)bm->width / (float)w, x1 = (float)(x + 1u) * (float)bm->width / (float)w;
+    float y0 = (float)y * (float)bm->rows / (float)h, y1 = (float)(y + 1u) * (float)bm->rows / (float)h;
+    float sum[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (uint32_t sy = (uint32_t)y0; sy < bm->rows && (float)sy < y1; sy++) {
+        float wy = fminf((float)(sy + 1u), y1) - fmaxf((float)sy, y0);
+        for (uint32_t sx = (uint32_t)x0; sx < bm->width && (float)sx < x1; sx++) {
+            float px[4];
+            color_texel(bm, sx, sy, px);
+            float k = (fminf((float)(sx + 1u), x1) - fmaxf((float)sx, x0)) * wy * px[3];
+            for (uint32_t c = 0; c < 3u; c++) sum[c] += linear[(uint32_t)px[c]] * k;
+            sum[3] += k;
+        }
+    }
+    dst[3] = (uint8_t)lroundf(fminf(sum[3] / ((x1 - x0) * (y1 - y0)), 255.0f));
+    for (uint32_t c = 0; c < 3u; c++) dst[c] = dst[3] ? lin_to_srgb8(sum[c] / sum[3]) : 0u;
+}
+
+// Termy: and as it enlarges one (raster/bitmap.rs bilinear_rgba).
+static void grow_texel(const FT_Bitmap *bm, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint8_t *dst) {
+    float fx = fminf(fmaxf(((float)x + 0.5f) * (float)bm->width / (float)w - 0.5f, 0.0f), (float)(bm->width - 1u));
+    float fy = fminf(fmaxf(((float)y + 0.5f) * (float)bm->rows / (float)h - 0.5f, 0.0f), (float)(bm->rows - 1u));
+    uint32_t x0 = (uint32_t)fx, y0 = (uint32_t)fy;
+    float sum[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (uint32_t i = 0; i < 4u; i++) {
+        float px[4], kx = fx - (float)x0, ky = fy - (float)y0;
+        color_texel(bm, x0 + (i & 1u) < bm->width ? x0 + (i & 1u) : x0, y0 + (i >> 1u) < bm->rows ? y0 + (i >> 1u) : y0, px);
+        float k = ((i & 1u) ? kx : 1.0f - kx) * ((i >> 1u) ? ky : 1.0f - ky);
+        for (uint32_t c = 0; c < 4u; c++) sum[c] += px[c] * k;
+    }
+    for (uint32_t c = 0; c < 4u; c++) dst[c] = (uint8_t)(fminf(sum[c], 255.0f) + 0.5f);
+}
+
+// Termy: a colour glyph, its bitmap strike brought to the size asked for. Rune cuts the size and the
+// place of it down to whole pixels.
 static const GlyphEntry *raster_color(UiText *t, SizedFont *f, GlyphEntry *e, uint64_t key) {
     const FT_GlyphSlot gs = f->ft->glyph;
     const FT_Bitmap *bm = &gs->bitmap;
     float k = f->strike;
-    uint32_t gw = (uint32_t)lroundf((float)bm->width * k), gh = (uint32_t)lroundf((float)bm->rows * k);
+    uint32_t gw = (uint32_t)((float)bm->width * k), gh = (uint32_t)((float)bm->rows * k);
     if (!t->color_atlas) t->color_atlas = calloc((size_t)UI_COLOR_ATLAS_DIM * UI_COLOR_ATLAS_DIM, 4u);
     if (!t->color_atlas || gw == 0u || gh == 0u || gw > GLYPH_MAX_PX || gh > GLYPH_MAX_PX || bm->pitch < 0) {
         *e = (GlyphEntry){ .key = key, .used = true };
@@ -649,36 +700,18 @@ static const GlyphEntry *raster_color(UiText *t, SizedFont *f, GlyphEntry *e, ui
         t->atlas_full = true;
         return NULL;
     }
-    float step_x = (float)bm->width / (float)gw, step_y = (float)bm->rows / (float)gh;
+    bool shrinks = gw <= bm->width && gh <= bm->rows;
     for (uint32_t y = 0; y < gh; y++) {
-        uint32_t y0 = (uint32_t)((float)y * step_y), y1 = (uint32_t)((float)(y + 1u) * step_y);
-        if (y1 <= y0) y1 = y0 + 1u;
-        if (y1 > bm->rows) y1 = bm->rows;
         for (uint32_t x = 0; x < gw; x++) {
-            uint32_t x0 = (uint32_t)((float)x * step_x), x1 = (uint32_t)((float)(x + 1u) * step_x);
-            if (x1 <= x0) x1 = x0 + 1u;
-            if (x1 > bm->width) x1 = bm->width;
-            uint32_t sum[4] = { 0u, 0u, 0u, 0u }, n = 0u;
-            for (uint32_t sy = y0; sy < y1; sy++) {
-                const uint8_t *px = bm->buffer + (size_t)sy * (size_t)bm->pitch + (size_t)x0 * 4u;
-                for (uint32_t sx = x0; sx < x1; sx++, px += 4, n++) {
-                    for (uint32_t c = 0; c < 4u; c++) sum[c] += px[c];
-                }
-            }
-            // FreeType's BGRA is premultiplied; the atlas holds straight RGBA.
             uint8_t *dst = t->color_atlas + ((size_t)(t->color_y + y) * UI_COLOR_ATLAS_DIM + t->color_x + x) * 4u;
-            uint32_t a = n ? sum[3] : 0u;
-            for (uint32_t c = 0; c < 3u; c++) {
-                uint32_t v = a ? (sum[2u - c] * 255u + a / 2u) / a : 0u;
-                dst[c] = (uint8_t)(v > 255u ? 255u : v);
-            }
-            dst[3] = (uint8_t)(n ? a / n : 0u);
+            if (shrinks) shrink_texel(bm, x, y, gw, gh, dst);
+            else grow_texel(bm, x, y, gw, gh, dst);
         }
     }
     *e = (GlyphEntry){
         .key = key,
         .x = (uint16_t)t->color_x, .y = (uint16_t)t->color_y, .w = (uint16_t)gw, .h = (uint16_t)gh,
-        .bx = (int16_t)lroundf((float)gs->bitmap_left * k), .by = (int16_t)lroundf((float)gs->bitmap_top * k),
+        .bx = (int16_t)((float)gs->bitmap_left * k), .by = (int16_t)((float)gs->bitmap_top * k),
         .used = true, .color = true,
     };
     if (t->color_y < t->color_dirty_y0) t->color_dirty_y0 = t->color_y;
@@ -1450,11 +1483,18 @@ bool ui_text_ink(UiText *t, const uint8_t *text, uint64_t len, float size_pt, ui
         const FT_Bitmap *bm = &own->ft->glyph->bitmap;
         bool bgra = bm->pixel_mode == FT_PIXEL_MODE_BGRA;
         if (err || !bm->buffer || bm->pitch < 0 || (!bgra && bm->pixel_mode != FT_PIXEL_MODE_GRAY)) continue;
-        uint32_t bx0 = bm->width, by0 = bm->rows, bx1 = 0u, by1 = 0u;
-        for (uint32_t y = 0; y < bm->rows; y++) {
-            const uint8_t *row = bm->buffer + (size_t)y * (size_t)bm->pitch;
-            for (uint32_t x = 0; x < bm->width; x++) {
-                if ((bgra ? row[x * 4u + 3u] : row[x]) == 0u) continue;
+        // A colour glyph as raster_color draws it: scaled, on whole pixels.
+        float k = own->strike;
+        uint32_t w = (uint32_t)((float)bm->width * k), h = (uint32_t)((float)bm->rows * k);
+        bool shrinks = w <= bm->width && h <= bm->rows;
+        uint32_t bx0 = w, by0 = h, bx1 = 0u, by1 = 0u;
+        for (uint32_t y = 0; y < h; y++) {
+            for (uint32_t x = 0; x < w; x++) {
+                uint8_t px[4] = { 0u };
+                if (!bgra) px[3] = bm->buffer[(size_t)y * (size_t)bm->pitch + x];
+                else if (shrinks) shrink_texel(bm, x, y, w, h, px);
+                else grow_texel(bm, x, y, w, h, px);
+                if (px[3] == 0u) continue;
                 if (x < bx0) bx0 = x;
                 if (x + 1u > bx1) bx1 = x + 1u;
                 if (y < by0) by0 = y;
@@ -1462,8 +1502,8 @@ bool ui_text_ink(UiText *t, const uint8_t *text, uint64_t len, float size_pt, ui
             }
         }
         if (bx1 <= bx0) continue;
-        float k = own->strike, gl = left + (float)own->ft->glyph->bitmap_left * k, gt = top - (float)own->ft->glyph->bitmap_top * k;
-        float a0 = gl + (float)bx0 * k, b0 = gt + (float)by0 * k, a1 = gl + (float)bx1 * k, b1 = gt + (float)by1 * k;
+        float gl = left + truncf((float)own->ft->glyph->bitmap_left * k), gt = top - truncf((float)own->ft->glyph->bitmap_top * k);
+        float a0 = gl + (float)bx0, b0 = gt + (float)by0, a1 = gl + (float)bx1, b1 = gt + (float)by1;
         if (!any || a0 < x0) x0 = a0;
         if (!any || b0 < y0) y0 = b0;
         if (!any || a1 > x1) x1 = a1;

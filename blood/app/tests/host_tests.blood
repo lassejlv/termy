@@ -24,6 +24,8 @@ test "ink bounds and advances are Rune's" {
         assert near(sh, "é", ui.Rect { x: 0.75, y: 3.625, w: 6.875, h: 11.5 }) == ""
         assert (sh.measure_text("0000000000000000", 14.0, FACE, "") - 134.859).abs() < 0.01
         assert sh.text_ink("  ", 14.0, FACE, 20.0) is .None
+        // Half a point past two 8 point cells is where the app starts to shrink it: exact.
+        if sh.text_ink("✅", 14.0, FACE, 20.0) is .Some(emoji) && emoji.h > 15.0 { assert emoji.x + emoji.w == 16.5 }
         // The bundled font has the icon and DejaVu does not.
         let .Some(icon) = sh.text_ink("\u{e0b0}", 14.0, FACE, 20.0) else { assert false; return }
         assert icon.w > 4.0 && icon.h > 10.0
