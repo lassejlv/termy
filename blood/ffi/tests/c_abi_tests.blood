@@ -7,7 +7,7 @@ test "c smoke test passes" {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let exe = dir.join("smoke")?
-        compile("cc", "-std=c11", "${root()?}crates/ffi/tests/c/smoke.c", exe, true, dir.path())?
+        compile("cc", "-std=c11", "${root()?}crates/ffi/tests/c/smoke.c", exe, true)?
         assert run(exe, [])?.ends_with("smoke: ok\n")
     }
 }
@@ -19,12 +19,12 @@ test "header compiles as strict C and C++" {
         let c = dir.join("header.c")?
         std.sys.Fs.write(c, b"#include \"termy.h\"\nint main(void) { return termy_abi_version() == TERMY_ABI_VERSION ? 0 : 1; }\n")?
         let exe = dir.join("header-c")?
-        compile("cc", "-std=c11", c, exe, true, dir.path())?
+        compile("cc", "-std=c11", c, exe, true)?
         let _ = run(exe, [])?
         if has("c++") {
             let cpp = dir.join("header.cpp")?
             std.sys.Fs.write(cpp, b"#include \"termy.h\"\nint main() { termy_cell_t cell{}; return static_cast<int>(cell.content); }\n")?
-            compile("c++", "-std=c++17", cpp, dir.join("header-cpp")?, true, dir.path())?
+            compile("c++", "-std=c++17", cpp, dir.join("header-cpp")?, true)?
         }
     }
 }

@@ -79,7 +79,7 @@ test "every function is declared, exported and linkable" {
         let src = dir.join("fns.c")?
         std.sys.Fs.write(src, std.bytes.of_str(c))?
         let exe = dir.join("fns")?
-        compile("cc", "-std=c11", src, exe, true, dir.path())?
+        compile("cc", "-std=c11", src, exe, true)?
         let _ = run(exe, [])?
     }
 }
@@ -768,7 +768,7 @@ test "layouts match" {
         let src = dir.join("layout.c")?
         std.sys.Fs.write(src, std.bytes.of_str(c))?
         let exe = dir.join("layout")?
-        compile("cc", "-std=c11", src, exe, false, dir.path())?
+        compile("cc", "-std=c11", src, exe, false)?
         assert run(exe, [])? == want
     }
 }

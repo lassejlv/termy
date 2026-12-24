@@ -1,4 +1,4 @@
-/// Compiling C against `include/termy.h` and the static library built for these tests.
+/// Compiling C against `include/termy.h` and the static library.
 /// `common/mod.rs` in Rust.
 namespace ffi.tests
 
@@ -30,11 +30,12 @@ pub fn run(program: str, args: [str]) -> str needs { std.sys.Process } fails { s
 @derive(Eq, Show)
 pub struct Failed { what: str }
 
-/// Builds `libtermy.a` from the current sources into `dir` and returns its path.
-priv fn staticlib(dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, Failed } {
-    let lib = "$dir/libtermy.a"
-    let blood = "${std.sys.Env.var("HOME") ?? ""}/.blood/bin/blood"
-    let _ = run("sh", ["-c", "cd \"$$1\" && exec \"$$2\" build ffi --emit staticlib -o \"$$3\"", "sh", "${root()?}blood", blood, lib.clone()])?
+/// `libtermy.a` in `blood/.out`. A test case may take 30 seconds, which a build can pass, so
+/// check.sh builds the library before the tests; alone, build it first:
+/// `blood build ffi --emit staticlib -o .out/libtermy.a`.
+priv fn staticlib() -> str needs { std.sys.Fs } fails { std.sys.IoError, Failed } {
+    let lib = "${root()?}blood/.out/libtermy.a"
+    if !std.sys.Fs.exists(lib)? { fail Failed { what: "$lib is missing: blood build ffi --emit staticlib -o .out/libtermy.a" } }
     lib
 }
 
@@ -49,10 +50,10 @@ pub fn has(compiler: str) -> bool needs { std.sys.Process } {
 }
 
 /// Runs `compiler` with strict warnings over `src`, linking the library when `link` says so.
-pub fn compile(compiler: str, std_flag: str, src: str, out: str, link: bool, dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, Failed } {
+pub fn compile(compiler: str, std_flag: str, src: str, out: str, link: bool) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Failed } {
     let args: Vec<str> = ["-Wall", "-Wextra", "-Werror", "-pedantic", std_flag.clone(), "-I", "${root()?}crates/ffi/include", src.clone(), "-o", out.clone()]
     if link {
-        args.push(staticlib(dir)?)
+        args.push(staticlib()?)
         for lib in native_libs() { args.push(lib.clone()) }
     }
     let _ = run(compiler, args)?
