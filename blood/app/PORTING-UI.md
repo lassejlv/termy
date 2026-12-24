@@ -50,11 +50,16 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 
 - **Handlers are messages.** Rune keeps closures on elements; Blood cannot store one. `on_press(move |s, tx| s.close_tab(i, tx))` becomes `v.on_click(Msg.CloseTab { id })` and an arm in `on`. The handler itself keeps its Rust name and arguments, `mut tx: app.tx.Tx` included.
 - **`Tx` records, the loop acts.** A handler sets `tx.copied`, `tx.title`, `tx.wake`; `app.app.run` carries it out, tests read it. Add a field there for each `Tx` method you port.
+- **One row for the system.** Every `Term` method that reaches it says `needs { app.tx.Sys }`; tests and threads `provide { app.tx.Sys }`. View code needs nothing.
+- **A window is a `Term`**, as in Rust, and `app.app.App` holds them all. A handler gets the `Term` its message came from, so no message names a window. `impl Term` in any file is `pub fn Term.x(mut s: Term, ..)` under `namespace app.app`.
+- **`Msg` has one arm per file that takes clicks**, `File { press: app.file.Press }`, handled by that file's own `on`. Add the arm in the push that adds the handler.
+- **Keep linear values out of `Term`.** A `Shared`, `Mutex` or `Channel` in a field makes `Term` and every test that builds one linear. Box it and hold the `u64`, as `app.handle.Handle` does.
 - **Function pointers can be stored** in a field (`Then` in `dialog/mod`, `Scene` in `scenes`) when the function needs no service. They cannot sit in a `const` table: write a `match` on the name.
 - **`draw` may run several times a frame** and for input probes: it must not change anything. It cannot reach the host either; do that between turns with `r.with_window(id) { mut sh => .. }`.
 - **`v.on_input` belongs to the node closed just before it**, so put it after the block. The node gets keys only once it has the focus: `cmds.focus(id)` at the start.
 - **Space, Enter, Tab and Backspace are `Key`, never `Text`.** `Text` is a typed character or what an input method committed.
-- **Other threads** change shared state and call `app.handle.Handle.wake`; the window gets `Msg.Wake`.
+- **Other threads** call `app.handle.Handle.send(msg)`, which is `handle.update(|s, tx| ..)`: the closure's body goes in the arm that handles `msg`. `wake()` asks for a poll alone. A handle belongs to one thread: `share()` one for each.
+- **Do not wrap rows in `v.scope`**: memos inside a scope never hold.
 - **Rows** are `v.row_rev(key, rev, ..)`: the block runs only when `rev` changes. Use the row fingerprint `screen/mod` already keeps.
 
 ## Missing, by area
@@ -92,7 +97,9 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 - `Shell.fd` polls every 4 ms on Linux: the host has no `watch_fd`. Wake from the thread that reads.
 - A run too wide for its rectangle gets an ellipsis, unless it has `cell_w`.
 - A run or a fill outside its row is still drawn; clip with `Style.clip_children`.
-- `Cmds.after` cannot be cancelled. Check in `Msg.Due` whether the reason still holds.
+- `Cmds.after` cannot be cancelled, so `Tx.wake_after` does not use it: a window has one timer (`Shell.at`), and the soonest wake asked for wins.
+- A field default cannot be a tuple: name a `const`.
+- `app.keys.KeyEvent` is Rune's `KeyEvent` with what `Tx` knew of the key (`input.physical`, `input.base`, `repeat`). Take that in `on_key` functions, not `ui.InputEvent`.
 
 ## By source file
 
@@ -121,7 +128,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 | `set_title` | ok | `Tx.set_title` |
 | `on_key_capture`, `on_focus`, `on_ime`, `on_key_up_capture`, `modifier_keys` | ok | the root's `v.on_input`; it needs `cmds.focus` once at the start |
 | `on_ready` | ok | the first turn where `r.is_open(id)` |
-| `wake_after` | ok | `Tx.wake_after`, on `cmds.after` |
+| `wake_after` | ok | `Tx.wake_after`, on a timer of the window |
 | `clock` | ok | `Tx.clock` |
 | `copy` | ok | `Tx.copy_text`; `sh.clipboard_read()` answers at once |
 | `focused` | ok | keep the focused field in the state; `cmds.focus(id)` moves the keyboard |
@@ -197,7 +204,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 | `text` | ok | `v.text_box(key, s, w, h, style)`; too long ends in an ellipsis by itself |
 | `Tx` | ok | `app.tx.Tx`, carried out by `app.app.run` |
 | `Color::BLACK` | ok | `ui.Color.srgb(0, 0, 0, 1.0)` |
-| `wake_after` | ok | `Tx.wake_after`, on `cmds.after` |
+| `wake_after` | ok | `Tx.wake_after`, on a timer of the window |
 | `alpha` | ok | `ui.Color { a, ..c }` |
 | `child` | ok | nesting in the block |
 | `color` | ok | `Style.color`, `Style.font` |
@@ -230,7 +237,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 | Rune | | Blood |
 |---|---|---|
 | `Tx` | ok | `app.tx.Tx`, carried out by `app.app.run` |
-| `wake_after` | ok | `Tx.wake_after`, on `cmds.after` |
+| `wake_after` | ok | `Tx.wake_after`, on a timer of the window |
 | `resize_window_instant` | ok | `sh.set_logical_size(w, h)` |
 | `copy` | ok | `Tx.copy_text`; `sh.clipboard_read()` answers at once |
 | `scale` | ok | `Tx.scale`; X11 always reports 1.0: host |
@@ -243,7 +250,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 | Rune | | Blood |
 |---|---|---|
 | `Tx` | ok | `app.tx.Tx`, carried out by `app.app.run` |
-| `wake_after` | ok | `Tx.wake_after`, on `cmds.after` |
+| `wake_after` | ok | `Tx.wake_after`, on a timer of the window |
 | `window_key` | ok | the `WinId` |
 | `animated` | ok | `Style.transition` or `Style.animate` |
 
@@ -255,7 +262,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 | `Pixels`, `PixelsWrap`, `pixels_wrap`, `rgba` | ok | `sh.upload_image` / `replace_image` / `release_image`, `v.image_styled`; the visible part by clipping a larger image (256 images a window) |
 | `Tx` | ok | `app.tx.Tx`, carried out by `app.app.run` |
 | `el` | ok | `v.stack`/`v.col`/`v.row`/`v.spacer` with `ui.Box` |
-| `wake_after` | ok | `Tx.wake_after`, on `cmds.after` |
+| `wake_after` | ok | `Tx.wake_after`, on a timer of the window |
 | `key` | ok | the node's key argument |
 | `size` | ok | `Box.align`/`justify`, `Style.pad` in a `v.stack` for a position, `Sizing` |
 
@@ -378,7 +385,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 |---|---|---|
 | `AppHandle` | ok | `ui.app.Runner` in `app.app.run`; state is one value, handlers are functions |
 | `Tx` | ok | `app.tx.Tx`, carried out by `app.app.run` |
-| `wake_after` | ok | `Tx.wake_after`, on `cmds.after` |
+| `wake_after` | ok | `Tx.wake_after`, on a timer of the window |
 | `clock` | ok | `Tx.clock` |
 | `scale` | ok | `Tx.scale`; X11 always reports 1.0: host |
 | `update` | ok | put the work in state the threads share (`std.sync.Mutex`), then `app.handle.Handle.wake` |
@@ -414,7 +421,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 | `Transition` | ok | `Style.transition` or `Style.animate` |
 | `Tx` | ok | `app.tx.Tx`, carried out by `app.app.run` |
 | `el` | ok | `v.stack`/`v.col`/`v.row`/`v.spacer` with `ui.Box` |
-| `wake_after` | ok | `Tx.wake_after`, on `cmds.after` |
+| `wake_after` | ok | `Tx.wake_after`, on a timer of the window |
 | `on_hover_change` | ok | `InputKind.Move` and `.Leave`, or `v.is_hovered(id)` |
 | `alpha` | ok | `ui.Color { a, ..c }` |
 | `child` | ok | nesting in the block |
@@ -473,7 +480,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 | Rune | | Blood |
 |---|---|---|
 | `Tx` | ok | `app.tx.Tx`, carried out by `app.app.run` |
-| `wake_after` | ok | `Tx.wake_after`, on `cmds.after` |
+| `wake_after` | ok | `Tx.wake_after`, on a timer of the window |
 | `flash` | host | missing: `_NET_WM_STATE_DEMANDS_ATTENTION`, `requestUserAttention:` |
 | `Taskbar`, `TaskbarProgress`, `set_taskbar`, `progress` | sys | missing: Unity's LauncherEntry signal over D-Bus; a Dock tile view on macOS (`ui.desktop.set_dock_badge` gives only the badge) |
 | `badge` | sys | with `set_taskbar` |
@@ -696,7 +703,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 | `AppHandle`, `App`, `handle` | ok | `ui.app.Runner` in `app.app.run`; state is one value, handlers are functions |
 | `on_quit` | ok | `sh.on_quit(msg)` |
 | `keep_running` | ok | `r.set_quit_policy(.Explicit)` |
-| `wake_after` | ok | `Tx.wake_after`, on `cmds.after` |
+| `wake_after` | ok | `Tx.wake_after`, on a timer of the window |
 | `window_key` | ok | the `WinId` |
 | `update` | ok | put the work in state the threads share (`std.sync.Mutex`), then `app.handle.Handle.wake` |
 | `LaunchArgs`, `single_instance`, `on_open_args` | own | a Unix socket named after the instance; `std.sys.Unix`, watched by a thread |
@@ -760,7 +767,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 |---|---|---|
 | `AppHandle` | ok | `ui.app.Runner` in `app.app.run`; state is one value, handlers are functions |
 | `Tx` | ok | `app.tx.Tx`, carried out by `app.app.run` |
-| `wake_after` | ok | `Tx.wake_after`, on `cmds.after` |
+| `wake_after` | ok | `Tx.wake_after`, on a timer of the window |
 | `clock` | ok | `Tx.clock` |
 | `update` | ok | put the work in state the threads share (`std.sync.Mutex`), then `app.handle.Handle.wake` |
 | `is_headless` | own | a field of the state, set by `--headless-render` and the tests |

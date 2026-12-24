@@ -59,6 +59,9 @@ pub struct Term {
     area_top: f32 = 0.0
     /// The window's size, in points.
     size: (f32, f32) = SIZE
+    client: Option<server.desktop.Client> = .None
+    /// What the window shows once it is ready.
+    launch: Option<server.desktop.Launch> = .None
     /// The window is a native tab's (macOS), showing one of its session's tabs.
     native: bool = false
     /// The native tab bar shows in the titlebar row (two tabs or more in the group).

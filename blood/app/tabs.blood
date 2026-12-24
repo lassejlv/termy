@@ -7,9 +7,12 @@ pub struct Tab {
     /// The founding pane's unique ID, retained even after that pane exits.
     id: u32
     panes: Vec<app.pane.Pane>
+    root: server.layout.Node
     focus: u32
     /// The focused pane fills the tab; the others wait off screen.
     zoomed: bool = false
+    /// The dividers between the panes on screen, at the last layout.
+    dividers: Vec<server.layout.Divider> = []
     /// It has been the current tab: under `tab_width_mode = "active_grow_sticky"` it keeps the
     /// width it grew to.
     grown: bool = false
@@ -23,7 +26,7 @@ pub struct Tab {
 
 pub fn Tab.new(move pane: app.pane.Pane) -> Tab {
     let id = pane.id
-    Tab { id, focus: id, panes: [move pane] }
+    Tab { id, focus: id, root: .Pane(id), panes: [move pane] }
 }
 
 /// Where pane `id` is among the tab's panes.
