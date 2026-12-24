@@ -65,7 +65,7 @@ priv fn Shown.click(s: Shown, server: u32, key: str) -> Option<Click> {
 }
 
 /// The click a host reports by the notification's own id (macOS).
-pub fn Shown.click_by_id(s: Shown, id: str, key: str) -> Option<Click> {
+priv fn Shown.click_by_id(s: Shown, id: str, key: str) -> Option<Click> {
     for e in s.entries { if e.id == id { return .Some(click_of(e, key)) } }
     .None
 }
@@ -104,14 +104,30 @@ struct Worker { system: app.platform.System, wake: i32 }
 
 /// Posts `n`. Never waits: the posting thread, or on macOS the window host, does the work.
 pub fn post(system: app.platform.System, move n: Notification) needs { app.tx.Sys } {
+    if std.os.macos() { post_mac(system, n); return }
     let first = system.with { mut s =>
         s.posts.queue.push(move n)
         s.posts.waker < 0
     }
-    if std.os.macos() { return }
     if first == .Some(true) { start(system) }
     let waker = system.with { mut s => s.posts.waker } ?? -1
     if waker >= 0 { let _sent: Option<i64> = try std.os.Libc.write(waker, [1]) }
+}
+
+/// Hands `n` to the Notification Center, from the UI thread. Without permission, or outside an app
+/// bundle, nothing shows.
+priv fn post_mac(system: app.platform.System, n: Notification) needs { app.tx.Sys } {
+    let _posted: Option<()> = try ui.desktop.notify(ui.desktop.Notification {
+        title: n.title.clone(), body: n.body.clone(), identifier: .Some(n.id.clone()), sound: n.sound, actions: n.actions.clone(),
+    })
+    let _ = system.with { mut s => s.posts.shown.record(n, 0) }
+}
+
+/// The window host says notification `id` was clicked, `action` empty for its body (macOS).
+pub fn clicked_by_id(system: app.platform.System, id: str, action: str) needs { app.tx.Sys } {
+    let found = system.with { mut s => s.posts.shown.click_by_id(id, action) }
+    let click: Option<Click> = found ?? .None
+    if click is .Some(c) { app.platform.system_notify.clicked(system, c) }
 }
 
 priv fn start(system: app.platform.System) needs { app.tx.Sys } {
@@ -317,6 +333,8 @@ test "a click brings back what was posted with the button" {
     assert shown.click(8, "2") is .None
     shown.record(n, 9)
     assert shown.click(7, DEFAULT) is .None && shown.click(9, DEFAULT) is .Some(_)
+    assert shown.click_by_id("main/1/2", "") is .Some(c) && c.action is .None
+    assert shown.click_by_id("main/1/2", "1") is .Some(c) && c.action == .Some("1")
     shown.closed(9)
     assert shown.click(9, DEFAULT) is .None
 }

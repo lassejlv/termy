@@ -8,6 +8,7 @@ namespace app.tx
 pub bundle Sys = {
     std.sys.Host,
     ui.WindowHost, app.platform.stats.Sys,
+    ui.desktop.DesktopSys, ui.desktop.Host.Live,
     std.os.Libc,
     app.platform.Build,
     app.platform.dbus.Sys,
