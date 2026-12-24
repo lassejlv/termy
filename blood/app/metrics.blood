@@ -108,7 +108,7 @@ pub fn Fonts.ink(f: Fonts, text: str, style: TextStyle) -> Option<ui.Rect> needs
     if f.host == 0 { return .None }
     let bytes = std.bytes.of_str(text)
     let r: [f32; 4] = [0.0; 4]
-    if ui.WindowHost.text_ink(f.host, bytes.view_of(), style.size, style.face().to_u64(), style.line_height, mut r) == 0 { return .None }
+    if ui.WindowHost.text_ink(f.host, bytes.view_of(), style.size, style.face().to_u64(), style.line_height, mut r) != 4 { return .None }
     .Some(ui.Rect.new(r[0], r[1], r[2], r[3]))
 }
 

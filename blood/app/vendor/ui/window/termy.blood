@@ -15,6 +15,14 @@ pub fn Window.text_ink(sh: ui.Window, text: str, size_pt: f32, face: u8, line_h:
     .Some(ui.Rect { x: at[0], y: at[1], w: at[2], h: at[3] })
 }
 
+/// `View.image` showing only a part of the image, `uv` being its left, top, right and bottom from
+/// 0 to 1. A cropped image can't be a clipped larger one: a node has no negative offset.
+pub fn View.image_part<Msg>(mut v: ui.View<Msg>, key: str, size: ui.Size, image: ui.ImageId, uv: [f32; 4]) {
+    v.image(key, size, image)
+    let n = v.decl.images.len()
+    if n > 0u64 { v.decl.images[n - 1u64].uv = uv }
+}
+
 /// The hotkey a note arrives as. Bind it in the view, then take the notes after the turn.
 pub const NOTE: u32 = 7002u32
 

@@ -1,0 +1,253 @@
+/// Inline images (kitty graphics, sixel, iTerm2): one texture of the window per engine image,
+/// uploaded again only when the image's version changes (an animation frame, text painted over a
+/// sixel), and each placement the engine reports drawn as a node of the pane, cropped to its
+/// source rectangle. Kitty has layers below backgrounds, below text and above text.
+namespace app.images
+
+/// An image as the window holds it.
+@derive(Copy)
+struct Texture { version: u32, image: ui.ImageId, size: (u32, u32) }
+
+/// What the placements were read at.
+@derive(Copy, Eq, Default)
+struct ReadAt { generation: u64 = 0, top: u64 = 0, alt: bool = false, cols: u16 = 0, rows: u16 = 0 }
+
+/// A pane's images as last read from its terminal.
+pub struct Images {
+    /// The terminal's image generation, the line at the top of its viewport, which screen is up
+    /// and the screen size.
+    read_at: ReadAt = ReadAt {}
+    placements: Vec<engine.image.ImagePlacement> = []
+    /// The placements read before, kept for their allocation.
+    spare: Vec<engine.image.ImagePlacement> = []
+    /// Textures by image.
+    textures: Map<u64, Texture> = Map.new()
+}
+
+/// Where a placement draws relative to the text.
+@derive(Copy, Eq, Show)
+pub enum Layer { Behind, Under, Over }
+
+/// The layer of a stacking order.
+pub fn layer_at(z: i32) -> Layer { if z < -1_073_741_824 { .Behind } else if z < 0 { .Under } else { .Over } }
+
+pub fn Images.split_background(i: Images) -> bool {
+    for p in i.placements { if layer_at(p.z) is .Under { return true } }
+    false
+}
+
+/// Re-reads the placements when the terminal's images changed, its viewport moved (output
+/// or the view scrolled it), its screen switched or resized, or `screen_changed` (Unicode
+/// placeholders are text), keeping the textures of the images they show. Returns whether
+/// what the images draw changed. `host` is the window's (`Fonts.host`), 0 headless.
+pub fn Images.sync(mut i: Images, t: engine.terminal.Terminal, screen_changed: bool, host: u64) -> bool needs { ui.WindowHost } {
+    let read_at = ReadAt { generation: t.images_generation(), top: t.viewport_line(0), alt: t.is_alt_screen(), cols: t.cols(), rows: t.rows() }
+    if read_at == i.read_at && !screen_changed { return false }
+    let images_changed = read_at.generation != i.read_at.generation
+    i.read_at = read_at
+    t.image_placements(mut i.spare)
+    let moved = i.spare != i.placements
+    std.mem.swap(mut i.spare, mut i.placements)
+    if !images_changed && !moved { return false }
+    let gone: Vec<u64> = [id for id in i.textures.keys() if !i.shows(id)]
+    for id in gone { i.drop_texture(id, host) }
+    for at in 0..i.placements.len() {
+        let id = i.placements[at].image
+        let held = i.textures.get_cloned(id.get())
+        let .Some(image) = t.image(id) else { continue }
+        if held is .Some(h) && h.version == image.version { continue }
+        let raw: u64 = if held is .Some(h) { h.image.raw.to_u64() } else { 0 }
+        if host != 0 { raw = ui.WindowHost.image(host, raw, image.rgba, image.width.to_u64(), image.height.to_u64()) }
+        i.textures.insert(id.get(), Texture {
+            version: image.version, image: ui.ImageId { raw: raw.to_u32() }, size: (image.width, image.height)
+        })
+    }
+    true
+}
+
+pub fn Images.shows(i: Images, id: u64) -> bool {
+    for p in i.placements { if p.image.get() == id { return true } }
+    false
+}
+
+pub fn Images.drop_texture(mut i: Images, id: u64, host: u64) needs { ui.WindowHost } {
+    if i.textures.get_cloned(id) is .Some(t) && host != 0 && !t.image.is_none() {
+        let _ = ui.WindowHost.release_image(host, t.image.raw.to_u64())
+    }
+    let _ = i.textures.remove(id)
+}
+
+/// Frees the pane's textures; its window calls this when the pane closes.
+pub fn Images.close(mut i: Images, host: u64) needs { ui.WindowHost } {
+    let all: Vec<u64> = [id for id in i.textures.keys()]
+    for id in all { i.drop_texture(id, host) }
+    i.placements.clear()
+}
+
+/// The part of a placement on the pane, in points from its top left, and of the image it shows.
+@derive(Copy, Eq, Show)
+pub struct Piece { id: u64, rect: [f32; 4], uv: [f32; 4] }
+
+/// The placements of `layer`, in draw order, as the parts to draw on a pane `w` x `h` points whose
+/// grid starts at `origin` with cells of `cell` points, at `scale` device pixels a point (the
+/// engine's pixels).
+pub fn Images.pieces(i: Images, layer: Layer, origin: (f32, f32), cell: (f32, f32), scale: f32, w: f32, h: f32) -> Vec<Piece> {
+    let scale = std.f32.max(scale, std.f32.EPSILON)
+    let out: Vec<Piece> = []
+    for p in i.placements {
+        if layer_at(p.z) != layer { continue }
+        let .Some(t) = i.textures.get_cloned(p.image.get()) else { continue }
+        if p.src[2] <= 0.0 || p.src[3] <= 0.0 || p.dest[2] <= 0.0 || p.dest[3] <= 0.0 { continue }
+        // Points a source pixel covers, and the part of the source inside the image: what lies
+        // past its edges is transparent.
+        let kx = p.dest[2] / p.src[2] / scale
+        let ky = p.dest[3] / p.src[3] / scale
+        let iw = t.size.0.to_f32()
+        let ih = t.size.1.to_f32()
+        let left = origin.0 + p.x.to_f32() * cell.0 + p.dest[0] / scale
+        let top = origin.1 + p.y.to_f32() * cell.1 + p.dest[1] / scale
+        let (x0, x1) = visible(p.src[0], p.src[2], iw, left, kx, w)
+        let (y0, y1) = visible(p.src[1], p.src[3], ih, top, ky, h)
+        if x1 <= x0 || y1 <= y0 { continue }
+        out.push(Piece {
+            id: p.image.get()
+            rect: [left + (x0 - p.src[0]) * kx, top + (y0 - p.src[1]) * ky, (x1 - x0) * kx, (y1 - y0) * ky]
+            uv: [x0 / iw, y0 / ih, x1 / iw, y1 / ih]
+        })
+    }
+    out
+}
+
+/// The source pixels along one axis that lie in the image and on the pane, first and past the last:
+/// `len` of them from `from` are drawn from `at` on, `k` points each, on `room` points.
+priv fn visible(from: f32, len: f32, size: f32, at: f32, k: f32, room: f32) -> (f32, f32) {
+    let first = std.f32.max(std.f32.max(from, 0.0), from - at / k)
+    let last = std.f32.min(std.f32.min(from + len, size), from + (room - at) / k)
+    (first, last)
+}
+
+/// Draws the images of `layer` into the open pane, each a node of its own at its place.
+pub fn Images.draw<Msg>(i: Images, mut v: ui.View<Msg>, layer: Layer, origin: (f32, f32), cell: (f32, f32), scale: f32, w: f32, h: f32) {
+    let pieces = i.pieces(layer, origin, cell, scale, w, h)
+    for n in 0..pieces.len() {
+        let p = pieces[n]
+        let .Some(t) = i.textures.get_cloned(p.id) else { continue }
+        let place = ui.Insets { left: p.rect[0], top: p.rect[1], right: 0.0, bottom: 0.0 }
+        v.stack("image-${p.id}-$layer-$n", ui.Box { w: .Fill, h: .Fill, pad: place }) { mut v =>
+            v.image_part("part", ui.Size { w: p.rect[2], h: p.rect[3] }, t.image, p.uv)
+        }
+    }
+}
+
+priv fn terminal() -> engine.terminal.Terminal {
+    let t = engine.terminal.Terminal.new(engine.terminal.TerminalOptions { cols: 20, rows: 5, sip: engine.intern.fixed_key() })
+    t.set_cell_pixel_size(10, 20)
+    t
+}
+
+test "sync uploads once per version and drops unused images" {
+    provide { ui.WindowHost } {
+        let t = terminal()
+        let i = Images {}
+        let _ = i.sync(t, true, 0)
+        assert !i.sync(t, false, 0)
+        // Two RGB pixels as image 1, placed twice.
+        t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=1,q=2;/wAAAP8A\x1b\\\x1b_Ga=p,i=1,p=2,q=2\x1b\\")
+        assert i.sync(t, true, 0)
+        assert (i.placements.len(), i.textures.len()) == (2, 1)
+        // Nothing changed; then text changed and the images did not.
+        assert !i.sync(t, false, 0)
+        assert !i.sync(t, true, 0)
+        t.feed(b"\x1b_Ga=d,d=A\x1b\\")
+        assert i.sync(t, true, 0)
+        assert i.textures.is_empty()
+    }
+}
+
+test "reset replaces cached pixels even without an intermediate frame" {
+    provide { ui.WindowHost } {
+        let t = terminal()
+        let i = Images {}
+        let cases: Vec<(str, Vec<u8>)> = [("/wAA", [255, 0, 0, 255]), ("AP8A", [0, 255, 0, 255])]
+        for c in cases {
+            // Same client ID, placement and dimensions. RIS and the upload arrive together, so
+            // the renderer never sees an empty screen.
+            t.feed(std.bytes.of_str("\x1bc\x1b_Ga=T,f=24,s=1,v=1,i=1,q=2;${c.0}\x1b\\"))
+            assert i.sync(t, false, 0)
+            assert (i.placements.len(), i.textures.len()) == (1, 1)
+            let id = i.placements[0].image
+            let .Some(image) = t.image(id) else { assert false; return }
+            let .Some(held) = i.textures.get_cloned(id.get()) else { assert false; return }
+            assert image.rgba == c.1.view_of() && held.version == image.version
+            assert !i.sync(t, false, 0)
+        }
+    }
+}
+
+test "scrolling alone brings history images back into view" {
+    provide { ui.WindowHost } {
+        let t = terminal()
+        let i = Images {}
+        t.feed(b"\x1b_Ga=T,f=24,s=1,v=1,i=1,q=2;/wAA\x1b\\\n\n\n\n\n\n")
+        let _ = i.sync(t, false, 0)
+        assert i.placements.is_empty()
+        t.scroll_display(2)
+        assert i.sync(t, false, 0)
+        assert i.placements[0].y == 0
+        t.scroll_display(-2)
+        assert i.sync(t, false, 0)
+        assert i.textures.is_empty()
+    }
+}
+
+test "placements follow scrolling and placeholder text" {
+    provide { ui.WindowHost } {
+        let t = terminal()
+        let i = Images {}
+        t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=1,r=2,q=2;/wAAAP8A\x1b\\")
+        let _ = i.sync(t, true, 0)
+        assert i.placements[0].y == 0
+        // Output scrolls the screen: the image moves up with its line.
+        t.feed(b"\r\n\n\n\n")
+        assert i.sync(t, false, 0)
+        assert i.placements[0].y == -1
+        // Viewing the scrollback brings it back.
+        t.scroll_display(1)
+        assert i.sync(t, false, 0)
+        assert i.placements[0].y == 0
+        t.scroll_display(-1)
+        // A virtual placement shows where its placeholder cells are, until text covers them.
+        t.feed(b"\x1b_Ga=T,U=1,f=24,s=2,v=1,i=2,c=1,r=1,q=2;/wAAAP8A\x1b\\")
+        t.feed(std.bytes.of_str("\x1b[3;1H\x1b[38;5;2m\u{10EEEE}\u{305}\u{305}"))
+        let _ = i.sync(t, true, 0)
+        assert [p.y for p in i.placements if p.id == 2] == [2]
+        t.feed(b"\x1b[3;1H ")
+        assert i.sync(t, true, 0)
+        assert [p.y for p in i.placements if p.id == 2].is_empty()
+    }
+}
+
+test "layers split on z and crop to the image" {
+    assert layer_at(-1_073_741_825) is .Behind
+    assert layer_at(-1_073_741_824) is .Under
+    assert layer_at(-1) is .Under
+    assert layer_at(0) is .Over
+    provide { ui.WindowHost } {
+        let t = terminal()
+        let i = Images {}
+        t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=1,z=-1,q=2;/wAAAP8A\x1b\\")
+        t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=2,q=2;/wAAAP8A\x1b\\")
+        let _ = i.sync(t, true, 0)
+        assert i.pieces(.Under, (4.0, 4.0), (5.0, 10.0), 2.0, 200.0, 100.0).len() == 1
+        let over = i.pieces(.Over, (4.0, 4.0), (5.0, 10.0), 2.0, 200.0, 100.0)
+        assert over.len() == 1 && over[0].uv == [0.0, 0.0, 1.0, 1.0]
+    }
+}
+
+test "a placement partly off the pane shows the rest of its image" {
+    // Ten source pixels at two points each: half scrolled off the start, then cut at the end.
+    assert visible(0.0, 10.0, 10.0, -10.0, 2.0, 100.0) == (5.0, 10.0)
+    assert visible(0.0, 10.0, 10.0, 90.0, 2.0, 100.0) == (0.0, 5.0)
+    // A slice past the image's edges is cut to the image.
+    assert visible(-3.0, 20.0, 10.0, 6.0, 2.0, 100.0) == (0.0, 10.0)
+}

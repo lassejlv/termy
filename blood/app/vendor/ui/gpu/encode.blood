@@ -862,6 +862,7 @@ priv fn emit_images_before(decl: ui.engine.Decl, shown: ui.engine.Shown, limit_n
                 let flags: u32 = (if overlay { ui.engine.QUAD_OVERLAY } else { 0u32 })
                     | (band << ui.engine.IMAGE_DRAW_BAND_SHIFT)
                 let inst = ui.engine.image_inst(at, clip, im.image, flags, alpha)
+                inst.uv = std.simd.f32x4.from_array(im.uv)
                 fb.images.push(apply_image_clip(inst, clip, shown.clip_radii_at(node), mut fb))
             }
         }
