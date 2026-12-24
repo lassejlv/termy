@@ -54,6 +54,17 @@ pub fn Pty.read(p: Pty, mut buf: [u8]) -> u64 needs { std.os.Libc } fails { std.
     }
 }
 
+/// [`Pty.read`] behind what `buf` holds, at most `max` bytes.
+pub fn Pty.read_more(p: Pty, mut buf: Vec<u8>, max: u64) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    loop {
+        return buf.read_from_borrowed_fd_upto(p.master.borrow(), max) catch {
+            std.os.Errno { code } if code == std.os.EINTR => continue,
+            std.os.Errno { code } if code == std.os.EIO => return 0,
+            _ => ?
+        }
+    }
+}
+
 pub fn Pty.write(p: Pty, bytes: [u8]) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
     loop {
         let n = std.os.Libc.write(p.raw_fd(), bytes) catch { std.os.Errno { code } if code == std.os.EINTR => continue, _ => ? }

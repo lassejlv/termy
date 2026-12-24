@@ -94,7 +94,8 @@ priv fn run_with(shared: Shared, st: IoState) needs { std.os.Libc, Sys, engine.p
 }
 
 priv fn run(shared: Shared, pty: engine.pty.Pty, wakee: i32, wake: engine.callback.Callback) needs { std.os.Libc, Sys, engine.pty.Sys, engine.callback.Sys, engine.image.file.Sys } {
-    let buf: Vec<u8> = Vec.filled(CHUNK, 0)
+    // Not filled in: only the pages that output reaches take memory.
+    let buf: Vec<u8> = Vec.with_capacity(CHUNK)
     let exit_fd = pty.exit_fd()
     let master_open = true
     let pace: Pace = .Wait
@@ -121,7 +122,7 @@ priv fn run(shared: Shared, pty: engine.pty.Pty, wakee: i32, wake: engine.callba
         if ready & (std.os.POLLIN | engine.pty.POLLHUP | engine.pty.POLLERR) != 0 {
             match read(pty, mut buf) {
                 .Bytes(n) => {
-                    feed_and_flush(shared, pty, buf.view_of()[..n], wake)
+                    feed_and_flush(shared, pty, buf, wake)
                     pace = pace.after(n)
                 }
                 .Nothing => pace = .Wait,
@@ -156,7 +157,7 @@ priv fn drain_after_exit(shared: Shared, pty: engine.pty.Pty, wakee: i32, mut bu
         }
         match read(pty, mut buf) {
             .Closed => return,
-            .Bytes(n) => feed_and_flush(shared, pty, buf.view_of()[..n], wake),
+            .Bytes(_) => feed_and_flush(shared, pty, buf, wake),
             .Nothing => {
                 let timeout: Option<u64> = .None
                 if deadline is .Some(at) {
@@ -194,19 +195,18 @@ priv fn Pace.after(p: Pace, n: u64) -> Pace {
 @derive(Copy)
 enum Read { Bytes(u64), Nothing, Closed }
 
-/// Reads what the master has now, as long as it fills whole reads; an error counts as its end.
+/// Reads what the master has now into `buf`, as long as it fills whole reads; an error counts as its
+/// end.
 priv fn read(pty: engine.pty.Pty, mut buf: Vec<u8>) -> Read needs { std.os.Libc } {
-    let at: u64 = 0
-    while at + FULL < buf.len() {
-        let rest = buf.slice_mut(at, buf.len())
-        let n = pty.read(mut rest) catch {
+    buf.clear()
+    while buf.len() + FULL < CHUNK {
+        let n = pty.read_more(mut buf, CHUNK - buf.len()) catch {
             // The next read finds the end again.
-            std.os.Errno { code } => return if at > 0 { .Bytes(at) } else if code == std.os.EAGAIN { .Nothing } else { .Closed },
+            std.os.Errno { code } => return if !buf.is_empty() { .Bytes(buf.len()) } else if code == std.os.EAGAIN { .Nothing } else { .Closed },
         }
-        at += n
         if n < FULL { break }
     }
-    if at == 0 { .Closed } else { .Bytes(at) }
+    if buf.is_empty() { .Closed } else { .Bytes(buf.len()) }
 }
 
 priv fn feed_and_flush(shared: Shared, pty: engine.pty.Pty, bytes: [u8], wake: engine.callback.Callback) needs { std.os.Libc, Sys, engine.callback.Sys, engine.image.file.Sys } {
