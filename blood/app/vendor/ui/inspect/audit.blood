@@ -1,0 +1,436 @@
+/// Generic pure-Blood layout auditor over encoded GPU frame buffers (`ui.engine.FrameBuffers`),
+/// optional external `IconRun` slices, pre-measured `TextRun` advances, and semantic hit-test
+/// items (`ui.AuditItem`). Zero host calls and zero heap allocations on clean frames.
+namespace ui
+
+/// Layout defect categories detected from emitted GPU instances and semantic control geometry.
+@derive(Eq, Show, Copy)
+pub enum AuditKind {
+    ClipViolation
+    UnscrolledTopFade
+    UnscrolledBottomFade
+    ZeroSizeDraw
+    TextOverflow
+    OffscreenSelection
+    SiblingOverlap
+    NonFiniteDraw
+    DuplicateRef
+}
+
+/// Canonical wire slug for `AuditKind`.
+@budget(max_heap_allocs: 0)
+pub fn AuditKind.slug(k: ui.AuditKind) -> str {
+    match k {
+        ui.AuditKind.ClipViolation => "clip_violation"
+        ui.AuditKind.UnscrolledTopFade => "unscrolled_top_fade"
+        ui.AuditKind.UnscrolledBottomFade => "unscrolled_bottom_fade"
+        ui.AuditKind.ZeroSizeDraw => "zero_size_draw"
+        ui.AuditKind.TextOverflow => "text_overflow"
+        ui.AuditKind.OffscreenSelection => "offscreen_selection"
+        ui.AuditKind.SiblingOverlap => "sibling_overlap"
+        ui.AuditKind.NonFiniteDraw => "non_finite_draw"
+        ui.AuditKind.DuplicateRef => "duplicate_ref"
+    }
+}
+
+/// One detected layout warning naming the offending element or draw buffer entry and its bounds.
+@derive(Eq)
+pub struct AuditWarning {
+    kind: ui.AuditKind
+    ref_id: str
+    detail: str
+    rect: ui.Rect
+    limit_rect: ui.Rect
+}
+
+/// Semantic element descriptor passed alongside GPU buffers for selection and overlap checks.
+pub struct AuditItem {
+    ref_id: str
+    parent_ref: str = ""
+    rect: ui.Rect
+    layer: u8 = 0
+    interactive: bool = true
+    selected: bool = false
+}
+
+/// Viewport and tolerance parameters for `ui.audit_frame_panes`.
+@derive(Eq, Copy)
+pub struct AuditConfig {
+    viewport: ui.Rect
+    clip_tol: f32 = 0.5
+    text_overflow_tol: f32 = 1.5
+    overlap_area_tol: f32 = 1.0
+    check_all_text_runs: bool = false
+}
+
+/// Sentinel owner index marking a draw or item as unowned chrome in `ui.audit_frame_panes`.
+pub const NO_AUDIT_PANE: i32 = -1i32
+
+/// One scrollable pane's presented bounds, offset, known scroll maximum, and feather bands
+/// bound to a single frame pose for `ui.audit_frame_panes`. Bottom-fade checks run only when
+/// `max_scroll_y` is `.Some(max)` and `scroll_y >= max`.
+@derive(Eq, Copy)
+pub struct AuditPane {
+    id: u64 = 0u64
+    layer: u8 = 0u8
+    clip: ui.Rect
+    crisp: ui.Rect = ui.Rect.zero()
+    scroll_y: f32 = 0.0
+    max_scroll_y: Option<f32> = Option.None
+    top_fade_h: f32 = 0.0
+    bottom_fade_h: f32 = 0.0
+}
+
+priv const ALIGN_MASK: u8 = 3u8
+priv const ALIGN_OVERLAY: u8 = 128u8
+priv const VISIBLE_ALPHA_EPS: f32 = 0.004
+priv const SHADOW_BLUR_EPS: f32 = 0.01
+priv const SHADOW_ALPHA_EPS: f32 = 0.001
+
+@budget(max_heap_allocs: 0)
+priv fn audit_rect4(v: simd<f32, 4>) -> ui.Rect {
+    let a = std.simd.f32x4.to_array(v)
+    ui.Rect.new(a[0u64], a[1u64], a[2u64], a[3u64])
+}
+
+/// Resolves an inline or clip-indexed rectangle against `clips`.
+/// Returns `.None` when `indexed` and `cix >= clips.len` (matching host fail-closed drop),
+/// never returning an all-zero rect (which `is_no_clip` treats as unclipped).
+@budget(max_heap_allocs: 0)
+priv fn audit_resolve_clip(raw: simd<f32, 4>, indexed: bool, cix: u64, clips: [ui.engine.ClipRect]) -> Option<ui.Rect> {
+    if !indexed { return .Some(audit_rect4(raw)) }
+    if cix < clips.len { .Some(audit_rect4(clips[cix].rect)) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn audit_clip_lane0_u64(raw: simd<f32, 4>) -> u64 {
+    std.simd.f32x4.to_array(raw)[0u64].to_bits().to_u64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn audit_clip_is_full(c: ui.Rect, vp: ui.Rect) -> bool {
+    ui.engine.is_no_clip(c) || ((c.x - vp.x).abs() <= 0.5 && (c.y - vp.y).abs() <= 0.5 && (c.w - vp.w).abs() <= 1.0 && (c.h - vp.h).abs() <= 1.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn audit_violates(r: ui.Rect, lim: ui.Rect, tol: f32) -> bool {
+    if !rect_finite(r) {
+        true
+    } else if lim.w <= 0.0 || lim.h <= 0.0 {
+        false
+    } else {
+        r.x < lim.x - tol || r.y < lim.y - tol || r.right() > lim.right() + tol || r.bottom() > lim.bottom() + tol
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn audit_owner_pane(ix: u64, owners: [i32], pane_len: u64) -> Option<u64> {
+    if ix >= owners.len { return .None }
+    let raw = owners[ix]
+    if raw < 0i32 { return .None }
+    let pi = raw.to_u64()
+    if pi < pane_len { .Some(pi) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+fn audit_span_in_bounds(byte_off: u32, byte_len: u32, text_len: u64) -> bool {
+    text_len == 0u64 || byte_off.to_u64() + byte_len.to_u64() <= text_len
+}
+
+/// True when `q` contributes visible pixels. Shadow-only `QUAD_RECT` instances match
+/// `mac/shaders.metal.inc` and require both shadow blur and shadow alpha above threshold.
+@budget(max_heap_allocs: 0)
+priv fn audit_quad_visible(q: ui.engine.QuadInst) -> bool {
+    let fill_a = std.simd.f16x4.to_array(q.fill)[3u64].to_f32()
+    let rim_a = std.simd.f16x4.to_array(q.second_ink)[3u64].to_f32()
+    let frost_a = std.simd.f16x4.to_array(q.border)[3u64].to_f32()
+    let sh = std.simd.f16x4.to_array(q.shadow)
+    let shadow_vis = q.kind == ui.engine.QUAD_RECT && sh[0u64].to_f32() > SHADOW_BLUR_EPS && sh[3u64].to_f32() > SHADOW_ALPHA_EPS
+    q.kind != ui.engine.QUAD_VIBRANCY && (fill_a > VISIBLE_ALPHA_EPS || rim_a > VISIBLE_ALPHA_EPS || ((q.flags & ui.engine.QUAD_FROST) != 0u32 && frost_a > VISIBLE_ALPHA_EPS) || shadow_vis)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn audit_stroke_finite(st: ui.engine.StrokeInst) -> bool {
+    let c = std.simd.f32x4.to_array(st.ctrl)
+    let e = std.simd.f32x4.to_array(st.end_w)
+    let a = std.simd.f16x4.to_array(st.arc)
+    let k = std.simd.f16x4.to_array(st.ink)
+    std.f32.is_finite(c[0u64]) && std.f32.is_finite(c[1u64]) && std.f32.is_finite(c[2u64]) && std.f32.is_finite(c[3u64])
+        && std.f32.is_finite(e[0u64]) && std.f32.is_finite(e[1u64]) && std.f32.is_finite(e[2u64]) && std.f32.is_finite(e[3u64])
+        && std.f32.is_finite(a[0u64].to_f32()) && std.f32.is_finite(a[1u64].to_f32()) && std.f32.is_finite(a[2u64].to_f32()) && std.f32.is_finite(a[3u64].to_f32())
+        && std.f32.is_finite(k[0u64].to_f32()) && std.f32.is_finite(k[1u64].to_f32()) && std.f32.is_finite(k[2u64].to_f32()) && std.f32.is_finite(k[3u64].to_f32())
+}
+
+/// True when `ancestor_id` is `parent_id` or a transitive ancestor within `items` (cycle-safe, 0 allocs).
+@budget(max_heap_allocs: 0)
+priv fn audit_is_ancestor(items: [ui.AuditItem], ancestor_id: str, start_parent: str) -> bool {
+    if ancestor_id.len == 0u64 || start_parent.len == 0u64 { return false }
+    loop (cur: str = start_parent, steps: u64 = 0u64) {
+        if cur.len == 0u64 || steps > items.len { break false }
+        if cur == ancestor_id { break true }
+        let next: str = loop (k: u64 = 0u64) {
+            if k >= items.len { break "" }
+            else if items[k].ref_id == cur { break items[k].parent_ref }
+            else { continue(k + 1u64) }
+        }
+        continue(next, steps + 1u64)
+    }
+}
+
+priv fn push_warn(mut out: Vec<ui.AuditWarning>, kind: ui.AuditKind, move ref_id: str, move detail: str, rect: ui.Rect, limit_rect: ui.Rect) {
+    out.push(ui.AuditWarning { kind, ref_id, detail, rect, limit_rect })
+}
+
+priv fn push_indexed_warn(mut out: Vec<ui.AuditWarning>, kind: ui.AuditKind, prefix: str, ix: u64, move detail: str, rect: ui.Rect, limit_rect: ui.Rect) {
+    out.push(ui.AuditWarning { kind, ref_id: "${prefix}:${ix}", detail, rect, limit_rect })
+}
+
+fn audit_check_fade(
+    r: ui.Rect,
+    vis: ui.Rect,
+    band: ui.Rect,
+    scroll_y: f32,
+    max_scroll_y: Option<f32>,
+    top_fade_h: f32,
+    bottom_fade_h: f32,
+    prefix: str,
+    ix: u64,
+    mut out: Vec<ui.AuditWarning>,
+) {
+    if !rect_finite(band) || !(band.w > 0.0 && band.h > 0.0) || !std.f32.is_finite(scroll_y) {
+        return
+    }
+    let pv = rect_intersect(vis, band)
+    if !(pv.w > 0.0 && pv.h > 0.0) { return }
+    if std.f32.is_finite(top_fade_h) && top_fade_h > 0.0 && scroll_y <= 0.0 {
+        if pv.bottom() > band.y + 0.5 && pv.y < band.y + top_fade_h - 0.5 {
+            let lim = ui.Rect.new(band.x, band.y + top_fade_h, band.w, ui.nonneg_f32(band.h - top_fade_h))
+            push_indexed_warn(mut out, ui.AuditKind.UnscrolledTopFade, prefix, ix, "top edge sits inside unscrolled top feather band", r, lim)
+        }
+    }
+    if std.f32.is_finite(bottom_fade_h) && bottom_fade_h > 0.0 {
+        if max_scroll_y is .Some(m) && std.f32.is_finite(m) {
+            let max_y = ui.nonneg_f32(m)
+            if scroll_y >= max_y && pv.y < band.bottom() - 0.5 && pv.bottom() > band.bottom() - bottom_fade_h + 0.5 {
+                let lim = ui.Rect.new(band.x, band.y, band.w, ui.nonneg_f32(band.h - bottom_fade_h))
+                push_indexed_warn(mut out, ui.AuditKind.UnscrolledBottomFade, prefix, ix, "bottom edge sits inside bottom feather band at scroll end", r, lim)
+            }
+        }
+    }
+}
+
+priv fn audit_icons(
+    icons: [ui.engine.IconRun],
+    clips: [ui.engine.ClipRect],
+    text_len: u64,
+    panes: [ui.AuditPane],
+    owners: [i32],
+    cfg: ui.AuditConfig,
+    mut out: Vec<ui.AuditWarning>,
+) {
+    for i in 0..icons.len {
+        let ic = icons[i]
+        if (ic.kind & ui.engine.ICON_KIND_MASK) != ui.engine.ICON_PREWARM && ic.byte_len > 0u32 && ic.rgba[3u64] > 0u8 && audit_span_in_bounds(ic.byte_off, ic.byte_len, text_len) {
+            let .Some(c) = audit_resolve_clip(ic.clip, (ic.kind & ui.engine.ICON_CLIP_INDEX) != 0u8, audit_clip_lane0_u64(ic.clip), clips) else { continue }
+            audit_check_box(audit_rect4(ic.rect), c, (ic.kind & ui.engine.ICON_OVERLAY) != 0u8, "icon", i, panes, audit_owner_pane(i, owners, panes.len), cfg, mut out)
+        }
+    }
+}
+
+priv fn audit_check_box(
+    r: ui.Rect,
+    c: ui.Rect,
+    overlay: bool,
+    prefix: str,
+    ix: u64,
+    panes: [ui.AuditPane],
+    owner: Option<u64>,
+    cfg: ui.AuditConfig,
+    mut out: Vec<ui.AuditWarning>,
+) {
+    if !rect_finite(r) || !rect_finite(c) {
+        push_indexed_warn(mut out, ui.AuditKind.NonFiniteDraw, prefix, ix, "non-finite draw or clip coordinate", r, cfg.viewport)
+        return
+    }
+    if !(r.w > 0.0 && r.h > 0.0) {
+        push_indexed_warn(mut out, ui.AuditKind.ZeroSizeDraw, prefix, ix, "degenerate zero-size draw instance", r, cfg.viewport)
+        return
+    }
+    let vis = if audit_clip_is_full(c, cfg.viewport) {
+        if audit_violates(r, cfg.viewport, cfg.clip_tol) {
+            push_indexed_warn(mut out, ui.AuditKind.ClipViolation, prefix, ix, "unclipped draw spills outside viewport", r, cfg.viewport)
+        }
+        if ui.engine.is_no_clip(c) { r } else { rect_intersect(r, c) }
+    } else if c.w > 0.0 && c.h > 0.0 {
+        let iv = rect_intersect(r, c)
+        if iv.w > 0.0 && iv.h > 0.0 && audit_violates(iv, cfg.viewport, cfg.clip_tol) {
+            push_indexed_warn(mut out, ui.AuditKind.ClipViolation, prefix, ix, "clipped draw escapes viewport bounds", iv, cfg.viewport)
+        }
+        iv
+    } else {
+        ui.Rect.zero()
+    }
+    if !(vis.w > 0.0 && vis.h > 0.0) { return }
+    let layer: u8 = if overlay { 1u8 } else { 0u8 }
+    if owner is .Some(pi) {
+        let pane = panes[pi]
+        if pane.layer == layer {
+            audit_check_fade(r, vis, pane.clip, pane.scroll_y, pane.max_scroll_y, pane.top_fade_h, pane.bottom_fade_h, prefix, ix, mut out)
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn audit_selection_limit(it: ui.AuditItem, idx: u64, panes: [ui.AuditPane], item_pane: [i32], cfg: ui.AuditConfig) -> ui.Rect {
+    match audit_owner_pane(idx, item_pane, panes.len) {
+        .Some(pi) => {
+            let pane = panes[pi]
+            if pane.layer != it.layer {
+                cfg.viewport
+            } else if pane.crisp.w > 0.0 && pane.crisp.h > 0.0 {
+                pane.crisp
+            } else if pane.clip.w > 0.0 && pane.clip.h > 0.0 {
+                pane.clip
+            } else {
+                cfg.viewport
+            }
+        }
+        .None => cfg.viewport
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn audit_item_visible(it: ui.AuditItem, idx: u64, panes: [ui.AuditPane], item_pane: [i32]) -> ui.Rect {
+    match audit_owner_pane(idx, item_pane, panes.len) {
+        .Some(pi) => {
+            let pane = panes[pi]
+            if pane.layer != it.layer || ui.engine.is_no_clip(pane.clip) {
+                it.rect
+            } else if pane.clip.w > 0.0 && pane.clip.h > 0.0 {
+                rect_intersect(it.rect, pane.clip)
+            } else {
+                ui.Rect.zero()
+            }
+        }
+        .None => it.rect
+    }
+}
+
+/// Audits `fb` (`quads`, `runs`, `icons`, `images`, `strokes`), `extra_icons`, `run_advances`
+/// (advance width in points per `fb.runs` entry, or empty to skip `TextOverflow`), and `items`
+/// in a single pass with explicit per-entry pane indices into `panes` (`NO_AUDIT_PANE` / `< 0`
+/// or out-of-range marks chrome/unowned). Preserves original buffer and `run_advances[ri]`
+/// indices without cloning `FrameBuffers`, and performs zero heap allocations on clean frames.
+pub fn audit_frame_panes(
+    fb: ui.engine.FrameBuffers,
+    extra_icons: [ui.engine.IconRun],
+    run_advances: [f32],
+    items: [ui.AuditItem],
+    panes: [ui.AuditPane],
+    quad_pane: [i32],
+    icon_pane: [i32],
+    extra_icon_pane: [i32],
+    image_pane: [i32],
+    run_pane: [i32],
+    item_pane: [i32],
+    cfg: ui.AuditConfig,
+    mut out: Vec<ui.AuditWarning>,
+) {
+    let clips = fb.clips.view_of()
+    let text_len = fb.text.len()
+    for qi in 0..fb.quads.len() {
+        let q = fb.quads[qi]
+        if audit_quad_visible(q) {
+            let .Some(c) = audit_resolve_clip(q.clip, (q.flags & ui.engine.QUAD_CLIP_INDEX) != 0u32, (q.flags >> 16u32).to_u64(), clips) else { continue }
+            audit_check_box(audit_rect4(q.rect), c, (q.flags & ui.engine.QUAD_OVERLAY) != 0u32, "quad", qi, panes, audit_owner_pane(qi, quad_pane, panes.len), cfg, mut out)
+        }
+    }
+    audit_icons(fb.icons.view_of(), clips, text_len, panes, icon_pane, cfg, mut out)
+    audit_icons(extra_icons, clips, 0u64, panes, extra_icon_pane, cfg, mut out)
+    for ii in 0..fb.images.len() {
+        let im = fb.images[ii]
+        if std.simd.f16x4.to_array(im.tint)[3u64].to_f32() > VISIBLE_ALPHA_EPS {
+            let .Some(c) = audit_resolve_clip(im.clip, (im.flags & ui.engine.IMAGE_CLIP_INDEX) != 0u32, (im.flags >> 16u32).to_u64(), clips) else { continue }
+            audit_check_box(audit_rect4(im.rect), c, (im.flags & ui.engine.QUAD_OVERLAY) != 0u32, "image", ii, panes, audit_owner_pane(ii, image_pane, panes.len), cfg, mut out)
+        }
+    }
+    for si in 0..fb.strokes.len() {
+        let st = fb.strokes[si]
+        if !audit_stroke_finite(st) {
+            push_indexed_warn(mut out, ui.AuditKind.NonFiniteDraw, "stroke", si, "non-finite stroke coordinate or ink", ui.Rect.zero(), cfg.viewport)
+        } else {
+            let ink_a = std.simd.f16x4.to_array(st.ink)[3u64].to_f32()
+            let hw = std.simd.f32x4.to_array(st.end_w)[2u64]
+            if ink_a > VISIBLE_ALPHA_EPS && !(hw > 0.0) {
+                let c = audit_rect4(st.ctrl)
+                push_indexed_warn(mut out, ui.AuditKind.ZeroSizeDraw, "stroke", si, "degenerate zero-width visible stroke", ui.Rect.new(c.x, c.y, 0.0, 0.0), cfg.viewport)
+            }
+        }
+    }
+    for ri in 0..fb.runs.len() {
+        let tr = fb.runs[ri]
+        if tr.byte_len > 0u32 && tr.rgba[3u64] > 0u8 && audit_span_in_bounds(tr.byte_off, tr.byte_len, text_len) {
+            let base = audit_rect4(tr.rect)
+            let sh = std.simd.f32x2.to_array(tr.shift)
+            let r = ui.Rect.new(base.x + sh[0u64], base.y + sh[1u64], base.w, base.h)
+            let indexed = (tr.align & ui.engine.RUN_CLIP_INDEX) != 0u8
+            let banded = indexed && (tr.align & ui.engine.RUN_BANDED) != 0u8
+            let cix = audit_clip_lane0_u64(tr.clip)
+            let .Some(c) = (if banded && cix == ui.engine.NO_CLIP.to_u64() {
+                Option<ui.Rect>.Some(ui.Rect.zero())
+            } else {
+                audit_resolve_clip(tr.clip, indexed, cix, clips)
+            }) else { continue }
+            let ov = (tr.align & ALIGN_OVERLAY) != 0u8
+            audit_check_box(r, c, ov, "run", ri, panes, audit_owner_pane(ri, run_pane, panes.len), cfg, mut out)
+            if rect_finite(r) && r.w > 0.0 && r.h > 0.0 && ri < run_advances.len {
+                let size_pt = tr.size_milli.to_f32() / 16.0
+                let single_line = (tr.align & ui.engine.RUN_TRIM_CAP) != 0u8 || r.h <= size_pt * 2.2
+                let align_base: u8 = tr.align & ALIGN_MASK
+                let hscroll_input = c.w > 0.0 && r.w > c.w + 4.0
+                let check_overflow = single_line && !hscroll_input && (cfg.check_all_text_runs || align_base != 0u8 || r.w <= 20.0)
+                let adv = run_advances[ri]
+                if !std.f32.is_finite(adv) {
+                    push_indexed_warn(mut out, ui.AuditKind.NonFiniteDraw, "run", ri, "non-finite text run advance", r, cfg.viewport)
+                } else if check_overflow && adv > r.w + cfg.text_overflow_tol {
+                    push_indexed_warn(mut out, ui.AuditKind.TextOverflow, "run", ri, "single-line text advance exceeds run width", ui.Rect.new(r.x, r.y, adv, r.h), r)
+                }
+            }
+        }
+    }
+    for si in 0..items.len {
+        let it = items[si]
+        if it.selected {
+            let vp = audit_selection_limit(it, si, panes, item_pane, cfg)
+            if audit_violates(it.rect, vp, cfg.clip_tol) {
+                push_warn(mut out, ui.AuditKind.OffscreenSelection, "${it.ref_id}", "selected item falls outside crisp viewport", it.rect, vp)
+            }
+        }
+    }
+    for i in 0..items.len {
+        let a = items[i]
+        let ar = audit_item_visible(a, i, panes, item_pane)
+        for j in (i + 1u64)..items.len {
+            let b = items[j]
+            if a.layer == b.layer && a.ref_id.len > 0u64 && a.ref_id == b.ref_id {
+                push_warn(mut out, ui.AuditKind.DuplicateRef, "${a.ref_id}", "duplicate semantic ref_id on same layer", a.rect, b.rect)
+            }
+            if a.interactive && b.interactive && a.layer == b.layer && ar.w > 0.0 && ar.h > 0.0 {
+                let br = audit_item_visible(b, j, panes, item_pane)
+                if br.w > 0.0 && br.h > 0.0
+                    && ar.x < br.right() && br.x < ar.right()
+                    && ar.y < br.bottom() && br.y < ar.bottom()
+                {
+                    let inter = rect_intersect(ar, br)
+                    if inter.w * inter.h > cfg.overlap_area_tol {
+                        let nested = audit_is_ancestor(items, b.ref_id, a.parent_ref)
+                            || audit_is_ancestor(items, a.ref_id, b.parent_ref)
+                        if !nested {
+                            push_warn(mut out, ui.AuditKind.SiblingOverlap, "${a.ref_id}", "interactive control overlaps ${b.ref_id}", inter, b.rect)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,54 @@
+/// Deterministic fractional-advance text metrics for headless `ui` layout tests.
+namespace ui
+
+/// Default fractional scalar advance (pt at 13 pt body) for sub-pixel layout tests.
+pub const FRACTIONAL_ADVANCE_PT: f32 = 7.375
+
+/// Default fractional line height (pt at 13 pt body) for sub-pixel layout tests.
+pub const FRACTIONAL_LINE_H_PT: f32 = 16.25
+
+/// Deterministic fractional-advance `ui.engine.TextSystem` backed by `ui.OutlineText`.
+/// Use `TestText.fractional` or `TestText.default_fractional` to catch sub-pixel rounding
+/// and wrapping drift in headless tests.
+@derive(Copy)
+pub struct TestText {
+    outline: ui.OutlineText = ui.OutlineText { advance: 7.375, line: 16.25, ascent: 12.1875, cap: 9.140625 }
+}
+
+@budget(max_heap_allocs: 0)
+fn test_text_pos_or(v: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(v) && v > 0.0 { std.num.min<f32>(v, ui.MAX_LAYOUT_F32) } else { fallback }
+}
+
+/// Constructs a deterministic fractional-advance `TestText`, substituting `FRACTIONAL_ADVANCE_PT`
+/// and `FRACTIONAL_LINE_H_PT` for non-finite or non-positive inputs.
+@budget(max_heap_allocs: 0)
+pub fn TestText.fractional(advance: f32, line_h: f32) -> ui.TestText {
+    let adv = test_text_pos_or(advance, ui.FRACTIONAL_ADVANCE_PT)
+    let lh = test_text_pos_or(line_h, ui.FRACTIONAL_LINE_H_PT)
+    ui.TestText {
+        outline: ui.OutlineText { advance: adv, line: lh, ascent: lh * 0.75, cap: lh * 0.5625 }
+    }
+}
+
+/// Returns a fractional-advance `TestText` with `advance: 7.375` pt and `line_h: 16.25` pt.
+@budget(max_heap_allocs: 0)
+pub fn TestText.default_fractional() -> ui.TestText {
+    ui.TestText.fractional(ui.FRACTIONAL_ADVANCE_PT, ui.FRACTIONAL_LINE_H_PT)
+}
+
+/// Returns the underlying `ui.OutlineText` metrics (for callers using `Scene.step_outline`).
+@budget(max_heap_allocs: 0)
+pub fn TestText.as_outline(t: ui.TestText) -> ui.OutlineText { t.outline }
+
+impl ui.engine.TextSystem for ui.TestText {
+    fn line(t: ui.TestText, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> ui.engine.GlyphMetrics {
+        ui.engine.TextSystem.line(t.outline, font, bytes, at, len)
+    }
+    fn wrap(t: ui.TestText, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> ui.engine.GlyphMetrics {
+        ui.engine.TextSystem.wrap(t.outline, font, bytes, at, len, width)
+    }
+    fn empty(t: ui.TestText, font: ui.Font) -> ui.engine.GlyphMetrics {
+        ui.engine.TextSystem.empty(t.outline, font)
+    }
+}

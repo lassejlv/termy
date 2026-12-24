@@ -1,0 +1,215 @@
+/// Flat text runs attached to a retained group. Like `ui.PaintRect`, a `PaintText` is not a
+/// widget: it allocates no retained `Decl` node, `Style`, layout row, animation track, or
+/// accessibility element, and emits directly into `FrameBuffers.runs` after the group's
+/// `paint_rect` marks and before its children.
+namespace ui
+
+/// `at` is in local points. For `Pin.Center` and `Pin.End`, `at` is an offset from the centered
+/// or trailing position within the presented group. Alignment is carried by `font.align`.
+@derive(Copy)
+pub struct PaintText {
+    pub at: ui.Rect
+    pub color: ui.Color
+    pub font: ui.Font
+    pub pin_x: ui.Pin = .Start
+    pub pin_y: ui.Pin = .Start
+    pub trim_cap: bool = false
+    pub shift_x: f32 = 0.0
+    pub shift_y: f32 = 0.0
+    pub fade_y: f32 = 0.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pin_code(p: ui.Pin) -> u8 {
+    match p { .Start => 0u8, .Center => 1u8, .End => 2u8 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pin_from_code(code: u8) -> ui.Pin {
+    if code == 1u8 { .Center } else if code == 2u8 { .End } else { .Start }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn PaintText.valid(p: ui.PaintText) -> bool {
+    let pt = p.font.effective_pt()
+    paint_bounds_ok(p.at)
+        && paint_color_ok(p.color, 1.0)
+        && std.f32.is_finite(p.font.size_pt) && p.font.size_pt >= 0.0
+        && std.f32.is_finite(p.font.scale) && p.font.scale >= 0.0
+        && std.f32.is_finite(pt) && pt >= 0.0
+        && std.f32.is_finite(p.shift_x) && std.f32.is_finite(p.shift_y)
+        && std.f32.is_finite(p.fade_y) && p.fade_y >= 0.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn text_align_code(a: ui.TextAlign) -> u8 {
+    match a {
+        ui.TextAlign.Left => 0u8
+        ui.TextAlign.Center => 1u8
+        ui.TextAlign.Right => 2u8
+    }
+}
+
+namespace ui.engine
+
+priv const PT_FLAG_TRIM_CAP: u8 = 16u8
+
+/// Compact retained-node-free text mark stored in `Decl.paint_texts` (60 bytes, `Copy`).
+@derive(Copy)
+pub struct PaintTextAt {
+    pub node: u32
+    pub byte_off: u32
+    pub byte_len: u32
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    shift_x: f32
+    shift_y: f32
+    fade_y: f32
+    size_pt: f32
+    color_a: f32
+    ink_lin: f32
+    rgb: [u8; 3]
+    face: u8
+    align: u8
+    flags: u8
+}
+
+/// Emits every consecutive `decl.paint_texts` entry attached to presented node `i`, computing
+/// the group's clip, radii, and backdrop luminance once for the whole batch.
+@budget(max_heap_allocs: 0)
+fn emit_paint_texts_at(
+    decl: ui.engine.Decl,
+    shown: ui.engine.Shown,
+    theme: ui.tokens.Theme,
+    i: u64,
+    from: u64,
+    mut bands: DrawBands,
+    mut fb: ui.engine.FrameBuffers,
+) -> u64 {
+    let total = decl.paint_texts.len()
+    let end = from
+    while end < total && decl.paint_texts[end].node.to_u64() == i { end += 1u64 }
+    if end == from { return end }
+
+    let box = shown.presented[i]
+    let alpha = shown.alpha[i]
+    if !(box.w > 0.0 && box.h > 0.0 && alpha > 0.0 && alpha <= 1.0) { return end }
+    if !ui.paint_bounds_ok(box) { return end }
+    let base_clip = safe_clip(shown.clip[i])
+    let base_r = shown.clip_radii_at(i)
+    let st = shown.style[i]
+    let (run_clip, run_r) = if st.clip_children {
+        let (inner, own_r) = ui.engine.inner_clip_box(st, box)
+        ui.engine.clip_rounded_to(base_clip, base_r, inner, own_r)
+    } else {
+        (base_clip, base_r)
+    }
+    let overlay = st.overlay
+    // Node `i` itself is the immediate surface underneath its local paint marks.
+    let bg_lin = resolve_backdrop_lin_y(decl, shown, theme, i, true)
+    let overlay_bit: u8 = if overlay { 128u8 } else { 0u8 }
+    let bytes_len = decl.bytes.len()
+
+    for idx in from..end {
+        let it = decl.paint_texts[idx]
+        if it.byte_len == 0u32 { continue }
+        let off = it.byte_off.to_u64()
+        let len = it.byte_len.to_u64()
+        if off > bytes_len || len > bytes_len - off { continue }
+        let a_u8 = alpha_u8(it.color_a * alpha)
+        if a_u8 == 0u8 { continue }
+        let px = ui.pin_from_code(it.flags & 3u8)
+        let py = ui.pin_from_code((it.flags >> 2u8) & 3u8)
+        let local = ui.Rect.new(it.x, it.y, it.w, it.h)
+        let run_tr = local.offset(box.x + px.offset(box.w - it.w), box.y + py.offset(box.h - it.h))
+        if !ui.paint_bounds_ok(run_tr) { continue }
+        let shifted_tr = ui.Rect.new(run_tr.x + it.shift_x, run_tr.y + it.shift_y, run_tr.w, run_tr.h)
+        if !ui.paint_bounds_ok(shifted_tr) { continue }
+        let pad = 16.0 * (it.size_pt / 13.0)
+        if !touches_clip(shifted_tr, run_clip, pad) { continue }
+
+        fb.glyph_layers |= if overlay { 2u8 } else { 1u8 }
+        let pol_bit: u8 = if it.ink_lin < bg_lin { ui.engine.RUN_ON_LIGHT } else { ui.engine.RUN_ON_DARK }
+        let trim_bit: u8 = if (it.flags & PT_FLAG_TRIM_CAP) != 0u8 { ui.engine.RUN_TRIM_CAP } else { 0u8 }
+        let align: u8 = (it.align & 3u8) | trim_bit | pol_bit | overlay_bit
+        let run = ui.engine.text_run(
+            run_tr, run_clip, it.byte_off, it.byte_len, it.size_pt, it.face, align,
+            it.rgb[0u64], it.rgb[1u64], it.rgb[2u64], a_u8,
+        )
+        if it.shift_x != 0.0 || it.shift_y != 0.0 {
+            run = run.shifted(it.shift_x, it.shift_y, 0.0)
+        }
+        if it.fade_y != 0.0 { run.fade_y = it.fade_y }
+        let run_band: u32 = if shifted_tr.w > 0.0 && shifted_tr.h > 0.0 {
+            band_place_rect(mut bands, overlay, RANK_GLYPH, shifted_tr, run_clip)
+        } else {
+            band_current(bands, overlay)
+        }
+        fb.runs.push(apply_run_clip_and_band(run, run_clip, run_r, run_band, mut fb))
+    }
+    end
+}
+
+namespace ui
+
+/// Draw `text` on the open row, column, or stack, over its background and `paint_rect` marks
+/// and before its children. Like `View.paint_rect`, must be called before emitting any child
+/// node of the enclosing group; the group owns picking, layout, and accessibility.
+pub fn View.paint_text<Msg>(mut v: ui.View<Msg>, text: str, mark: ui.PaintText) -> bool {
+    let .Some(node) = v.paint_group() else { return false }
+    if !mark.valid() { return false }
+    let tlen = text.len()
+    let max_u32 = std.u32.MAX.to_u64()
+    let cur_bytes = v.decl.bytes.len()
+    if tlen > 0u64 && (cur_bytes > max_u32 || tlen > max_u32 - cur_bytes) { return false }
+    // Even an empty, transparent, or zero-size mark edits the outer group (matching paint_rect).
+    v.memo_edit(node.to_u64())
+    let size_pt = mark.font.effective_pt()
+    if tlen > 0u64 && mark.color.a > 0.0 && size_pt > 0.0 && mark.at.w > 0.0 && mark.at.h > 0.0 {
+        let face: u8 = if mark.font.explicit_face || mark.font.face != 0u8 {
+            mark.font.face
+        } else {
+            ui.FACE_REGULAR
+        }
+        let flags: u8 = pin_code(mark.pin_x)
+            | (pin_code(mark.pin_y) << 2u8)
+            | (if mark.trim_cap { 16u8 } else { 0u8 })
+        let rgb: [u8; 3] = [
+            ui.linear_to_srgb_u8(mark.color.r),
+            ui.linear_to_srgb_u8(mark.color.g),
+            ui.linear_to_srgb_u8(mark.color.b),
+        ]
+        std.buf.push_str(mut v.decl.bytes.items, text)
+        v.decl.paint_texts.push(ui.engine.PaintTextAt {
+            node
+            byte_off: cur_bytes.to_u32()
+            byte_len: tlen.to_u32()
+            x: mark.at.x
+            y: mark.at.y
+            w: mark.at.w
+            h: mark.at.h
+            shift_x: mark.shift_x
+            shift_y: mark.shift_y
+            fade_y: mark.fade_y
+            size_pt
+            color_a: mark.color.a
+            ink_lin: ui.engine.lin_y(mark.color)
+            rgb
+            face
+            align: text_align_code(mark.font.align)
+            flags
+        })
+    }
+    true
+}
+
+/// Reserve `Decl.paint_texts` on both the active declaration and the draft buffer.
+pub fn Scene.reserve_paint_text<Msg>(mut w: ui.Scene<Msg>, count: u64) {
+    let a = w.slab.v.decl.paint_texts.len()
+    if count > a { w.slab.v.decl.paint_texts.reserve(count - a) }
+    let b = w.draft.decl.paint_texts.len()
+    if count > b { w.draft.decl.paint_texts.reserve(count - b) }
+    if count > w.sidecars.paint_texts { w.sidecars.paint_texts = count }
+}

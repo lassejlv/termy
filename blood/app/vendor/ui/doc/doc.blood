@@ -1,0 +1,331 @@
+namespace ui.doc
+
+/// One committed splice, kept for undo and redo: the forward delta plus the exact bytes it
+/// replaced and inserted. Replay uses those bytes, so a splice that fused clusters still
+/// restores the original seam.
+struct Change {
+    delta: EditDelta
+    removed: str
+    inserted: str
+}
+
+/// At most this many history slots are reserved at construction, whatever the limit asks for.
+const HISTORY_SLOTS: u64 = 64
+
+/// Bounded undo and redo stacks, owned by the one `Document` that may write them.
+///
+/// Invariant: `undo_bytes` and `redo_bytes` equal the exact sums of `deleted_len + inserted_len`
+/// across `undo` and `redo`, with `undo_bytes + redo_bytes <= limit.bytes <= std.u64.MAX` and
+/// `undo.len() + redo.len() <= limit.edits`. Maintained by `remember`, `shift_bytes` (paired with
+/// `undo_step`/`redo_step`'s stack transfer and `trim_evict` fallback when it returns `false`),
+/// and `trim_evict` (which recomputes counters newest-to-oldest and drops any overflowing or
+/// over-limit suffix, clearing `undo` whenever any `redo` entry is dropped). Same-namespace callers
+/// that mutate `undo`, `redo`, `undo_bytes`, `redo_bytes`, or `limit` directly must re-establish
+/// the invariant via `trim_evict` before calling fast-path helpers.
+pub struct History {
+    priv limit: HistoryLimit
+    priv undo: Vec<Change> = []
+    priv redo: Vec<Change> = []
+    /// Cached sum of `delta.deleted_len + delta.inserted_len` across `undo`.
+    priv undo_bytes: u64 = 0
+    /// Cached sum of `delta.deleted_len + delta.inserted_len` across `redo`.
+    priv redo_bytes: u64 = 0
+}
+
+pub fn History.new(limit: HistoryLimit) -> History {
+    let cap: u64 = if limit.edits < HISTORY_SLOTS { limit.edits } else { HISTORY_SLOTS }
+    History { limit, undo: Vec.with_capacity<Change>(cap), redo: Vec.with_capacity<Change>(cap) }
+}
+
+/// Number of undo entries currently retained in `h`.
+@inline
+pub fn History.undo_len(h: History) -> u64 { h.undo.len() }
+
+/// Number of redo entries currently retained in `h`.
+@inline
+pub fn History.redo_len(h: History) -> u64 { h.redo.len() }
+
+/// Refuse a stale base before touching the text, then commit one splice or replay one step.
+pub fn apply_edit(mut doc: Document, base_rev: u64, edit: Edit) -> Option<EditDelta> {
+    if base_rev != doc.rev { return .None }
+    match edit {
+        Edit.Replace { selection, text } => replace(mut doc, selection, text),
+        Edit.Undo => undo_step(mut doc),
+        Edit.Redo => redo_step(mut doc),
+    }
+}
+
+/// Updates `doc.newlines` for replacing `removed` with `inserted`, recounting on underflow
+/// (e.g. after a white-box `doc.text` overwrite in tests).
+@budget(max_heap_allocs: 0)
+priv fn shift_newlines(mut doc: Document, rem_nl: u64, ins_nl: u64) {
+    if rem_nl <= doc.newlines {
+        doc.newlines = doc.newlines - rem_nl + ins_nl
+    } else {
+        doc.newlines = std.bytes.count_byte(doc.text, 10u8)
+    }
+}
+
+/// Commit `text` over the cluster-expanded span of `sel`, or refuse a stale, out-of-bounds
+/// or byte-identical edit without a write.
+priv fn replace(mut doc: Document, sel: Selection, text: str) -> Option<EditDelta> {
+    let n: u64 = doc.text.len
+    if sel.anchor > n || sel.caret > n { return .None }
+    let lo0: u64 = if sel.anchor < sel.caret { sel.anchor } else { sel.caret }
+    let hi0: u64 = if sel.anchor < sel.caret { sel.caret } else { sel.anchor }
+    let lo: u64 = snap(doc.text, lo0, .Before)
+    let hi: u64 = if hi0 == lo0 { lo } else { snap(doc.text, hi0, .After) }
+    if doc.text[lo..hi] == text { return .None }
+    let deleted: u64 = hi - lo
+    let inserted: u64 = text.len
+    let removed: str = doc.text[lo..hi].clone()
+    let next: str = splice(doc.text, lo, hi, text)
+    let kept: str = text.clone()
+    let rev: u64 = doc.rev + 1
+    let delta: EditDelta = EditDelta { at: lo, deleted_len: deleted, inserted_len: inserted, rev }
+    let rem_nl: u64 = std.bytes.count_byte(removed, 10u8)
+    let ins_nl: u64 = std.bytes.count_byte(kept, 10u8)
+    doc.text = move next
+    shift_newlines(mut doc, rem_nl, ins_nl)
+    doc.rev = rev
+    doc.last_delta = .Some(delta)
+    remember(mut doc.history, Change { delta, removed: move removed, inserted: move kept })
+    return .Some(delta)
+}
+
+/// Replay the newest commit exactly: take back its inserted bytes and put its removed bytes
+/// back, then hand the same record to redo under a fresh revision.
+priv fn undo_step(mut doc: Document) -> Option<EditDelta> {
+    let counted: u64 = doc.history.undo.len()
+    if counted == 0 { return .None }
+    let d: EditDelta = doc.history.undo[counted - 1].delta
+    let n: u64 = doc.text.len
+    if d.at > n || d.inserted_len > n - d.at { return .None }
+    let change: Change = try { doc.history.undo.pop()? } catch {
+        NotFound { .. } => return .None,
+    }
+    let rem_nl: u64 = std.bytes.count_byte(doc.text[d.at..d.at + d.inserted_len], 10u8)
+    let ins_nl: u64 = std.bytes.count_byte(change.removed, 10u8)
+    let next: str = splice(doc.text, d.at, d.at + d.inserted_len, change.removed)
+    let rev: u64 = doc.rev + 1
+    let delta: EditDelta = EditDelta { at: d.at, deleted_len: d.inserted_len, inserted_len: d.deleted_len, rev }
+    doc.text = move next
+    shift_newlines(mut doc, rem_nl, ins_nl)
+    doc.rev = rev
+    doc.last_delta = .Some(delta)
+    doc.history.redo.push(move change)
+    if shift_bytes(mut doc.history, d, true) {
+        trim(mut doc.history)
+    } else {
+        trim_evict(mut doc.history)
+    }
+    return .Some(delta)
+}
+
+/// Reapply the newest undone record: its deleted bytes go and its inserted bytes return.
+priv fn redo_step(mut doc: Document) -> Option<EditDelta> {
+    let counted: u64 = doc.history.redo.len()
+    if counted == 0 { return .None }
+    let d: EditDelta = doc.history.redo[counted - 1].delta
+    let n: u64 = doc.text.len
+    if d.at > n || d.deleted_len > n - d.at { return .None }
+    let change: Change = try { doc.history.redo.pop()? } catch {
+        NotFound { .. } => return .None,
+    }
+    let rem_nl: u64 = std.bytes.count_byte(doc.text[d.at..d.at + d.deleted_len], 10u8)
+    let ins_nl: u64 = std.bytes.count_byte(change.inserted, 10u8)
+    let next: str = splice(doc.text, d.at, d.at + d.deleted_len, change.inserted)
+    let rev: u64 = doc.rev + 1
+    let delta: EditDelta = EditDelta { at: d.at, deleted_len: d.deleted_len, inserted_len: d.inserted_len, rev }
+    doc.text = move next
+    shift_newlines(mut doc, rem_nl, ins_nl)
+    doc.rev = rev
+    doc.last_delta = .Some(delta)
+    doc.history.undo.push(move change)
+    if shift_bytes(mut doc.history, d, false) {
+        trim(mut doc.history)
+    } else {
+        trim_evict(mut doc.history)
+    }
+    return .Some(delta)
+}
+
+/// Transfers `d`'s retained byte count between `undo_bytes` and `redo_bytes` without trapping.
+/// Returns `false` if `d`'s byte sum overflows `u64` or would underflow/overflow a counter (for
+/// example after a direct white-box stack push), signalling the caller to recompute via `trim_evict`.
+@budget(max_heap_allocs: 0)
+priv fn shift_bytes(mut h: History, d: EditDelta, to_redo: bool) -> bool {
+    if d.deleted_len > std.u64.MAX - d.inserted_len {
+        return false
+    }
+    let sz: u64 = d.deleted_len + d.inserted_len
+    if to_redo {
+        if sz > h.undo_bytes || sz > std.u64.MAX - h.redo_bytes { return false }
+        h.undo_bytes -= sz
+        h.redo_bytes += sz
+    } else {
+        if sz > h.redo_bytes || sz > std.u64.MAX - h.undo_bytes { return false }
+        h.redo_bytes -= sz
+        h.undo_bytes += sz
+    }
+    true
+}
+
+/// Record one committed change and drop redo, or forget the history when this change alone is
+/// past the byte cap or when the cap allows no entry at all.
+priv fn remember(mut h: History, move change: Change) {
+    let d: EditDelta = change.delta
+    h.redo.clear()
+    h.redo_bytes = 0
+    if h.limit.edits == 0 || d.deleted_len > h.limit.bytes || d.inserted_len > h.limit.bytes - d.deleted_len {
+        h.undo.clear()
+        h.undo_bytes = 0
+        return
+    }
+    let size: u64 = d.deleted_len + d.inserted_len
+    h.undo.push(move change)
+    if h.undo.len() <= h.limit.edits && h.undo_bytes <= h.limit.bytes && size <= h.limit.bytes - h.undo_bytes {
+        h.undo_bytes += size
+        return
+    }
+    trim_evict(mut h)
+}
+
+/// Evict the oldest entries until the count and the retained-byte cap both hold, returning in
+/// O(1) when the cached byte counters and lengths already fit within `h.limit`. The oldest undo
+/// entry goes first; a redo entry only goes when undo is already empty.
+priv fn trim(mut h: History) {
+    let ulen: u64 = h.undo.len()
+    let rlen: u64 = h.redo.len()
+    if ulen <= h.limit.edits && rlen <= h.limit.edits - ulen
+        && h.undo_bytes <= h.limit.bytes && h.redo_bytes <= h.limit.bytes - h.undo_bytes {
+        return
+    }
+    trim_evict(mut h)
+}
+
+/// Full-scan fallback for `trim`: drops the oldest entries past `h.limit` (undo before redo) and
+/// recomputes exact `undo_bytes` and `redo_bytes` from the surviving stacks.
+priv fn trim_evict(mut h: History) {
+    let ulen: u64 = h.undo.len()
+    let rem_edits: u64 = h.limit.edits
+    let rem_bytes: u64 = h.limit.bytes
+    let drop_redo: u64 = trim_drop_count(h.redo, mut rem_edits, mut rem_bytes)
+    h.redo_bytes = h.limit.bytes - rem_bytes
+    let drop_undo: u64 = if drop_redo > 0 {
+        h.undo_bytes = 0
+        ulen
+    } else {
+        let before_undo: u64 = rem_bytes
+        let du: u64 = trim_drop_count(h.undo, mut rem_edits, mut rem_bytes)
+        h.undo_bytes = before_undo - rem_bytes
+        du
+    }
+    if drop_undo > 0 { h.undo.drop_front(drop_undo) }
+    if drop_redo > 0 { h.redo.drop_front(drop_redo) }
+}
+
+/// Number of oldest entries to drop from `stack` so its trailing suffix fits inside `rem_edits`
+/// and `rem_bytes`, deducting each kept entry from both budgets without overflow.
+priv fn trim_drop_count(stack: Vec<Change>, mut rem_edits: u64, mut rem_bytes: u64) -> u64 {
+    let i: u64 = stack.len()
+    while i > 0 {
+        if rem_edits == 0 { return i }
+        let d: EditDelta = stack[i - 1].delta
+        if d.deleted_len > rem_bytes || d.inserted_len > rem_bytes - d.deleted_len {
+            return i
+        }
+        rem_edits -= 1
+        rem_bytes -= d.deleted_len + d.inserted_len
+        i -= 1
+    }
+    0
+}
+
+/// Clamp `at` to the document, then round it to an extended grapheme edge: `.Before` to the
+/// last edge at or before it, `.After` to the first edge at or after it.
+@budget(max_heap_allocs: 0)
+pub fn snap(text: str, at: u64, edge: Edge) -> u64 {
+    let n: u64 = text.len
+    let p: u64 = if at > n { n } else { at }
+    if p == 0 || p == n { return p }
+    let prev_b: u8 = text.byte(p - 1)
+    let cur_b: u8 = text.byte(p)
+    if prev_b < 128 && cur_b < 128 && !(prev_b == 13 && cur_b == 10) { return p }
+    let cb: u64 = p
+    while cb > 0 && !text.is_char_boundary(cb) { cb -= 1 }
+    let i: u64 = if cb == 0 { 0 } else { std.text.prev_grapheme(text, cb) }
+    while i < p {
+        let next: u64 = std.text.next_grapheme(text, i)
+        if next > p {
+            let round: u64 = match edge {
+                Edge.Before => i,
+                Edge.After => next,
+            }
+            return round
+        }
+        i = next
+    }
+    i
+}
+
+/// Bias-aware byte transform across one splice: offsets strictly before `delta.at` stay put,
+/// offsets in `[delta.at, delta.at + delta.deleted_len]` stick to `delta.at` for `.Before` or
+/// `delta.at + delta.inserted_len` for `.After`, and offsets strictly after shift by the signed
+/// length delta. Growth saturates at `std.u64.MAX`; callers clamp to the post-edit text.
+@budget(max_heap_allocs: 0)
+pub fn map_offset_biased(pos: u64, delta: EditDelta, edge: Edge) -> u64 {
+    if pos < delta.at {
+        pos
+    } else if pos - delta.at <= delta.deleted_len {
+        match edge {
+            Edge.Before => delta.at,
+            Edge.After => std.u64.saturating_add(delta.at, delta.inserted_len),
+        }
+    } else if delta.inserted_len >= delta.deleted_len {
+        std.u64.saturating_add(pos, delta.inserted_len - delta.deleted_len)
+    } else {
+        pos - (delta.deleted_len - delta.inserted_len)
+    }
+}
+
+/// Like `map_offset_biased`, returning `.None` when `pos` sits strictly inside the deleted span
+/// `(delta.at, delta.at + delta.deleted_len)` so point markers/widgets vanish with removed text.
+@budget(max_heap_allocs: 0)
+pub fn map_offset_tracked(pos: u64, delta: EditDelta, edge: Edge) -> Option<u64> {
+    if pos > delta.at && pos - delta.at < delta.deleted_len { return .None }
+    .Some(map_offset_biased(pos, delta, edge))
+}
+
+/// Right-biased byte transform (`map_offset_biased(pos, delta, .After)`).
+@budget(max_heap_allocs: 0)
+pub fn map_offset(pos: u64, delta: EditDelta) -> u64 {
+    map_offset_biased(pos, delta, .After)
+}
+
+/// Admit `delta` only when it matches the document's latest committed delta and is exactly the
+/// revision after the one the pane has seen, then remap once and snap both endpoints forward. Raw
+/// lengths cannot see a cluster that fused across the seam, so the new text decides the edges.
+@budget(max_heap_allocs: 0)
+pub fn reconcile(sel: Selection, seen: u64, doc: Document, delta: EditDelta) -> Option<Selection> {
+    if delta.rev == 0 || seen != delta.rev - 1 { return .None }
+    if delta.rev != doc.rev { return .None }
+    let .Some(last) = doc.last_delta else { return .None }
+    if last != delta { return .None }
+    if delta.at > doc.text.len || delta.inserted_len > doc.text.len - delta.at { return .None }
+    let moved: Selection = remap_selection(sel, delta)
+    return .Some(Selection {
+        anchor: snap(doc.text, moved.anchor, .After),
+        caret: snap(doc.text, moved.caret, .After),
+    })
+}
+
+/// The committed splice: the prefix, the insertion, then the suffix, in one reserved buffer.
+priv fn splice(s: str, lo: u64, hi: u64, insert: str) -> str {
+    let out: str = ""
+    std.text.reserve(mut out, s.len - (hi - lo) + insert.len)
+    out.push(s[0..lo])
+    out.push(insert)
+    out.push(s[hi..s.len])
+    out
+}

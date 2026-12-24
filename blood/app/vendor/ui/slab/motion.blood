@@ -1,0 +1,1217 @@
+/// Motion for the commit phase. Every moving value is a closed-form spring segment read at the
+/// frame's present time, so a pose never depends on how many frames came before it and a late
+/// frame lands where an on-time one would have. FLIP slides a node from where it was shown to
+/// where layout put it, an exit leaves a ghost fading at the tail of `Shown`, a shared tag hands
+/// its rect to the node that takes it, and `MotionPref` swaps what each kind of track does while
+/// keeping the edge where it ends.
+namespace ui
+
+/// How much a window moves: everything, only fade, scroll, and reveal channels (the system's
+/// reduce-motion setting), or nothing, snapping every animating curve (a terminal).
+@derive(Eq, Show, Copy)
+pub enum MotionPref {
+    Full
+    Reduced
+    Instant
+}
+
+/// What a track moves. `X` and `Y` are a node's offset from its layout target, `Alpha` its
+/// opacity, `Shared` how far a handed-over rect has come; `Scroll` is a scroll view's offset,
+/// which `Ephemera` keeps. Width/Height feed placement. OffsetW/H are
+/// presentation deltas for intrinsic lengths on an image change.
+@derive(Eq, Show, Copy)
+pub enum Prop {
+    X
+    Y
+    Alpha
+    Shared
+    Scroll
+    Width
+    Height
+    Radius
+    Border
+    Red
+    Green
+    Blue
+    FillAlpha
+    OffsetW
+    OffsetH
+}
+
+/// Where `p` rests with no track: on the layout target, opaque, any handoff done.
+@budget(max_heap_allocs: 0)
+pub fn Prop.rest(p: ui.Prop) -> f32 {
+    if p == ui.Prop.Alpha || p == ui.Prop.Shared { 1.0 } else { 0.0 }
+}
+
+namespace ui.engine
+
+/// How near its target a settled `p` is: 1/100 pt, or 1/1000 of full opacity or progress.
+@budget(max_heap_allocs: 0)
+fn eps_of(p: ui.Prop) -> f32 {
+    if p is .Alpha | .Shared | .Red | .Green | .Blue | .FillAlpha { 0.001 } else { 0.01 }
+}
+
+pub const NS_PER_S: f32 = 1000000000.0
+priv const MAX_TABLE_CAP: u64 = 1u64 << 61
+priv const MAX_TABLE_SIZE: u64 = 1u64 << 62
+const TRACKS_PER_NODE: u64 = 15u64
+/// Initial reserved track slot count, decoupled from node capacity.
+pub const INITIAL_TRACK_CAP: u64 = 64u64
+/// Props cleared by an explicit `Transition.Snap` (all but `Scroll`, which belongs to `Ephemera`).
+const SNAP_PROPS: [ui.Prop; 14] = [
+    ui.Prop.X, ui.Prop.Y, ui.Prop.Alpha, ui.Prop.Shared,
+    ui.Prop.Width, ui.Prop.Height, ui.Prop.Radius, ui.Prop.Border,
+    ui.Prop.Red, ui.Prop.Green, ui.Prop.Blue, ui.Prop.FillAlpha,
+    ui.Prop.OffsetW, ui.Prop.OffsetH
+]
+
+/// One sprung value: `seg` left at `start_ns` and sits exactly on its target from `end_ns`.
+@derive(Copy)
+pub struct Sprung { seg: ui.motion.Segment, start_ns: u64, end_ns: u64 }
+
+@budget(max_heap_allocs: 0)
+pub fn Sprung.rest(x: f32) -> ui.engine.Sprung {
+    let rx: f32 = if std.f32.is_finite(x) { x } else { 0.0 }
+    ui.engine.Sprung { seg: ui.motion.Segment { target: rx, x0: rx, v0: 0.0, form: ui.motion.Form.Rest }, start_ns: 0, end_ns: 0 }
+}
+
+/// Leaves `from` at `t_ns` for `to` on `spring`, settled once within `eps`; with no spring it is
+/// at `to` already. A spring whose envelope cannot settle before the bounded horizon falls back
+/// to a critically damped segment (clamped duration), so extreme bounce/damping still lands
+/// smoothly instead of spinning until the cap and popping.
+@budget(max_heap_allocs: 0)
+pub fn Sprung.from(spring: Option<ui.motion.Spring>, from: ui.motion.Pose, to: f32, t_ns: u64, eps: f32) -> ui.engine.Sprung {
+    match spring {
+        .Some(value) => {
+            let (use_seg, use_settle) = ui.motion.bounded_spring(value, from.x, from.v, to, eps)
+            let span: u64 = if use_settle > 0.0 { (use_settle * NS_PER_S).to_u64() } else { 0u64 }
+            let end_ns: u64 = ui.sat_add_u64(t_ns, span)
+            ui.engine.Sprung { seg: use_seg, start_ns: t_ns, end_ns }
+        }
+        .None => ui.engine.Sprung.rest(to)
+    }
+}
+
+/// The pose at `t_ns`: where it left until then, its target once settled.
+@budget(max_heap_allocs: 0)
+pub fn Sprung.at(s: ui.engine.Sprung, t_ns: u64) -> ui.motion.Pose {
+    if t_ns >= s.end_ns { ui.motion.Pose { x: s.seg.target, v: 0.0 } }
+    else if t_ns <= s.start_ns { ui.motion.Pose { x: s.seg.x0, v: s.seg.v0 } }
+    else { ui.motion.pose(s.seg, (t_ns - s.start_ns).to_f32() / NS_PER_S) }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Sprung.busy(s: ui.engine.Sprung, t_ns: u64) -> bool { t_ns < s.end_ns }
+
+/// Whether a track is an automatic layout/style transition (retired once settled) or an explicit
+/// `Effect.Animate` override (persisting across rebuilds/paints until the node leaves).
+/// `AutoPremul` marks automatic fill RGB lanes stored in premultiplied linear space paired with an
+/// unpinned `.Auto` `FillAlpha` track on the same `Id`.
+/// `AutoHold` marks a straight automatic fill RGB lane held after pinning `FillAlpha` mid-fade
+/// toward a transparent target (`a_target == 0`), so sweep and unchanged transparent rebuilds do
+/// not expose the transparent target's unpremultiplied RGB.
+@derive(Eq, Show, Copy)
+pub enum TrackPin {
+    Auto
+    AutoPremul
+    AutoHold { settled: bool = false }
+    Pinned { settled: bool = false }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+fn TrackPin.is_settled(p: ui.engine.TrackPin) -> bool {
+    p is .Pinned { settled: true } | .AutoHold { settled: true }
+}
+
+/// One moving `(Id, Prop)`.
+@derive(Copy)
+pub struct Moving {
+    id: ui.Id
+    prop: ui.Prop
+    s: ui.engine.Sprung
+    pin: ui.engine.TrackPin = ui.engine.TrackPin.Auto
+}
+
+/// The rect a shared tag's last holder was shown at, which node `id` grows out of.
+@derive(Eq, Copy)
+pub struct Handoff { id: ui.Id, from: ui.Rect }
+
+pub const NO_SLOT: u32 = 4294967295u32
+
+/// Each `Id`'s first index in a column of ids, by open addressing over a power-of-two table
+/// reserved at window open: an O(1) lookup that allocates nothing on a warm frame. `duplicates`
+/// records that the indexed column contained a repeated id, so callers can treat that key as
+/// ambiguous instead of correlating two nodes through one track or semantic id.
+pub struct IdIndex { slots: Vec<u32>, mask: u64, duplicates: bool = false }
+
+@budget(max_heap_allocs: 0)
+fn table_size(n: u64) -> u64 {
+    if n >= MAX_TABLE_CAP { return MAX_TABLE_SIZE }
+    let need = n * 2u64
+    loop (s: u64 = 16u64) { if s >= need { break s } else { continue(s * 2u64) } }
+}
+
+pub fn IdIndex.new(cap: u64) -> ui.engine.IdIndex {
+    let size = table_size(cap)
+    ui.engine.IdIndex { slots: Vec.filled(size, NO_SLOT), mask: size - 1 }
+}
+
+/// Indexes `ids` within the reserved table (`0` allocations when `ids.len() * 2 <= slots.len()`).
+pub fn IdIndex.fill(mut ix: ui.engine.IdIndex, ids: Vec<ui.Id>) {
+    let n = ids.len()
+    ix.duplicates = false
+    if n > ix.slots.len() / 2u64 {
+        let size = table_size(n)
+        ix.slots = Vec.filled(size, NO_SLOT)
+        ix.mask = size - 1
+    } else {
+        for k in 0..ix.slots.len() { ix.slots[k] = NO_SLOT }
+    }
+    for i in 0..n {
+        let k = loop (k: u64 = ids[i].bits & ix.mask) {
+            let at = ix.slots[k]
+            if at == NO_SLOT || ids[at.to_u64()] == ids[i] { break k } else { continue((k + 1) & ix.mask) }
+        }
+        if ix.slots[k] == NO_SLOT { ix.slots[k] = i.to_u32() } else { ix.duplicates = true }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn IdIndex.find(ix: ui.engine.IdIndex, ids: Vec<ui.Id>, id: ui.Id) -> Option<u64> {
+    loop (k: u64 = id.bits & ix.mask) {
+        let at = ix.slots[k]
+        if at == NO_SLOT { break Option<u64>.None }
+        else if ids[at.to_u64()] == id { break Option<u64>.Some { value: at.to_u64() } }
+        else { continue((k + 1) & ix.mask) }
+    }
+}
+
+/// A window's moving values keyed by `(Id, Prop)` and read at the frame's present time, the
+/// handoffs in flight, and the indexes FLIP matches one frame's nodes to the last's by.
+/// `keyed` holds each item's index by open addressing on its `(Id, Prop)`.
+pub struct Tracks {
+    pref: ui.MotionPref
+    items: Vec<ui.engine.Moving>
+    /// Sound lower bound (guaranteed minimum reservation / high-water length) on `items`
+    /// backing capacity; `std.Vec` exposes no allocator `capacity()`.
+    items_cap: u64 = 0u64
+    keyed: ui.engine.IdIndex
+    handoffs: Vec<ui.engine.Handoff>
+    was: ui.engine.IdIndex
+    now: ui.engine.IdIndex
+    dups: Vec<ui.Id>
+    sizing: bool = false
+    styling: bool = false
+    stretching: bool = false
+    morph: Morph
+}
+
+/// Starts with `INITIAL_TRACK_CAP` track slots independent of `cap` (0 when `cap == 0`);
+/// `ensure_track_capacity` grows `items` and `keyed` geometrically before animated frames.
+pub fn Tracks.new(cap: u64) -> ui.engine.Tracks {
+    let track_cap: u64 = if cap == 0u64 { 0u64 } else { INITIAL_TRACK_CAP }
+    let hand_cap: u64 = if cap == 0u64 { 0u64 } else { std.num.max<u64>(16u64, cap * 2u64) }
+    ui.engine.Tracks {
+        pref: ui.MotionPref.Full
+        items: Vec.with_capacity<ui.engine.Moving>(track_cap)
+        items_cap: track_cap
+        keyed: ui.engine.IdIndex.new(track_cap)
+        handoffs: Vec.with_capacity<ui.engine.Handoff>(hand_cap)
+        was: ui.engine.IdIndex.new(cap * 2u64)
+        now: ui.engine.IdIndex.new(cap)
+        dups: Vec.with_capacity<ui.Id>(cap)
+        morph: Morph.new(cap)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn prop_channel(prop: ui.Prop) -> ui.motion.Channel {
+    match prop {
+        .Alpha | .Red | .Green | .Blue | .FillAlpha => .Fade
+        .Scroll => .Scroll
+        .X | .Y | .Shared | .Width | .Height | .Radius | .Border | .OffsetW | .OffsetH => .Geometry
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn resolve_spring(pref: ui.MotionPref, prop: ui.Prop, custom: ui.Transition) -> Option<ui.motion.Spring> {
+    let channel = prop_channel(prop)
+    let fallback = if channel is .Fade { ui.motion.SWIFT.enter } else { ui.motion.REFLOW.enter }
+    let curve: ui.motion.Curve = match custom {
+        .Inherit => .Inherit
+        .Snap => .Snap
+        .Curve(s) => .Spring(s)
+    }
+    match ui.motion.Curve.resolve(curve, pref, channel, .Some(fallback)) { .Spring(s) => .Some(s), _ => .None }
+}
+
+/// The default spring `pref` gives `prop`, resolved via `ui.motion.Curve.resolve`
+/// (`Reduced` keeps fades and scroll animated and snaps geometry; `Instant` snaps everything).
+@budget(max_heap_allocs: 0)
+pub fn Tracks.spring(t: ui.engine.Tracks, prop: ui.Prop) -> Option<ui.motion.Spring> {
+    resolve_spring(t.pref, prop, .Inherit)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn prop_bits(p: ui.Prop) -> u64 {
+    match p {
+        .X => 0,
+        .Y => 1,
+        .Alpha => 2,
+        .Shared => 3,
+        .Scroll => 4,
+        .Width => 5,
+        .Height => 6,
+        .Radius => 7,
+        .Border => 8,
+        .Red => 9,
+        .Green => 10,
+        .Blue => 11,
+        .FillAlpha => 12,
+        .OffsetW => 13,
+        .OffsetH => 14
+    }
+}
+
+/// Where `(id, prop)` would sit with no collisions in `keyed`.
+@budget(max_heap_allocs: 0)
+fn home(id: ui.Id, prop: ui.Prop, mask: u64) -> u64 { (id.bits ^ prop_bits(prop).wrapping_mul(11400714819323198485)) & mask }
+
+/// Where `(id, prop)` sits in `keyed`, or the empty place it would take.
+@budget(max_heap_allocs: 0)
+priv fn track_probe(t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop) -> u64 {
+    loop (k: u64 = home(id, prop, t.keyed.mask)) {
+        let at = t.keyed.slots[k]
+        if at == NO_SLOT { break k }
+        else if t.items[at.to_u64()].id == id && t.items[at.to_u64()].prop == prop { break k }
+        else { continue((k + 1) & t.keyed.mask) }
+    }
+}
+
+/// The index of `(id, prop)`'s track in `items`, or `items.len()` when nothing moves it.
+@budget(max_heap_allocs: 0)
+fn slot(t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop) -> u64 {
+    let at = t.keyed.slots[track_probe(t, id, prop)]
+    if at == NO_SLOT { t.items.len() } else { at.to_u64() }
+}
+
+/// Rebuilds `keyed` in place without allocating (caller guarantees `items.len() * 2 <= slots.len()`).
+@budget(max_heap_allocs: 0)
+fn reindex_in_place(mut t: ui.engine.Tracks) {
+    for k in 0..t.keyed.slots.len() { t.keyed.slots[k] = NO_SLOT }
+    for i in 0..t.items.len() {
+        let k = track_probe(t, t.items[i].id, t.items[i].prop)
+        t.keyed.slots[k] = i.to_u32()
+    }
+}
+
+/// Indexes every item afresh, growing `keyed` only when the items outgrew it.
+priv fn reindex(mut t: ui.engine.Tracks) {
+    let n = t.items.len()
+    if n > t.keyed.slots.len() / 2u64 { t.keyed = ui.engine.IdIndex.new(n) }
+    reindex_in_place(mut t)
+}
+
+/// Empties place `k` of `keyed` and shifts each later entry of its run back into the hole when
+/// that keeps it reachable from its home, so a probe never stops short of an entry.
+@budget(max_heap_allocs: 0)
+priv fn unkey(mut t: ui.engine.Tracks, k: u64) {
+    let mask = t.keyed.mask
+    t.keyed.slots[k] = NO_SLOT
+    loop (j: u64 = (k + 1) & mask, hole: u64 = k) {
+        let at = t.keyed.slots[j]
+        if at == NO_SLOT { break () }
+        else if ((j + mask + 1 - home(t.items[at.to_u64()].id, t.items[at.to_u64()].prop, mask)) & mask) >= ((j + mask + 1 - hole) & mask) {
+            t.keyed.slots[hole] = at
+            t.keyed.slots[j] = NO_SLOT
+            continue((j + 1) & mask, j)
+        } else { continue((j + 1) & mask, hole) }
+    }
+}
+
+/// `prop` of `id` at `t_ns`; at rest when nothing moves it.
+@budget(max_heap_allocs: 0)
+pub fn Tracks.at(t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop, t_ns: u64) -> ui.motion.Pose {
+    t.value(id, prop, prop.rest(), t_ns)
+}
+
+/// Local opacity before multiplying by the parent's presentation. When its
+/// track settles, the declared value takes over without a final-frame jump.
+@budget(max_heap_allocs: 0)
+pub fn Tracks.opacity(t: ui.engine.Tracks, id: ui.Id, rest: f32, t_ns: u64) -> ui.motion.Pose {
+    t.value(id, .Alpha, ui.clamp01(rest), t_ns)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Tracks.has_track(t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop) -> bool {
+    slot(t, id, prop) < t.items.len()
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Tracks.is_pinned(t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop) -> bool {
+    let i = slot(t, id, prop)
+    i < t.items.len() && t.items[i].pin is .Pinned { .. }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Tracks.sizing_busy(t: ui.engine.Tracks, t_ns: u64) -> bool {
+    if !t.sizing { return false }
+    for it in t.items {
+        if (it.prop is .Width | .Height) && it.s.busy(t_ns) { return true }
+    }
+    false
+}
+
+/// Sends `prop` of `id` from `from` toward `to` at `t_ns`.
+pub fn Tracks.to(mut t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop, from: ui.motion.Pose, to: f32, t_ns: u64) {
+    t.transition(id, prop, from, to, t_ns, .Inherit)
+}
+
+fn Tracks.put_track(mut t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop, from: ui.motion.Pose, to: f32, t_ns: u64, custom: ui.Transition, pin: ui.engine.TrackPin) {
+    if custom is .Snap && !(pin is .Pinned { .. }) {
+        if !t.is_pinned(id, prop) { t.drop(id, prop) }
+        return
+    }
+    let spring = resolve_spring(t.pref, prop, custom)
+    t.note(prop)
+    let track = ui.engine.Moving { id, prop, s: ui.engine.Sprung.from(spring, from, to, t_ns, eps_of(prop)), pin }
+    let k = track_probe(t, id, prop)
+    let at = t.keyed.slots[k]
+    if at != NO_SLOT { t.items[at.to_u64()] = track }
+    else {
+        t.keyed.slots[k] = t.items.len().to_u32()
+        t.items.push(track)
+        if t.items.len() > t.items_cap { t.items_cap = t.items.len() }
+        if t.items.len() > t.keyed.slots.len() / 2u64 { reindex(mut t) }
+    }
+}
+
+fn Tracks.transition(mut t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop, from: ui.motion.Pose, to: f32, t_ns: u64, custom: ui.Transition) {
+    t.put_track(id, prop, from, to, t_ns, custom, .Auto)
+}
+
+/// Starts or retargets an explicit `Effect.Animate` track that persists across rebuilds and paints.
+/// Pinning `FillAlpha` first converts any active `.AutoPremul` RGB lanes for `id` back to straight
+/// `.Auto` using the pre-pin alpha so independent alpha motion never rescales their color.
+pub fn Tracks.animate(mut t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop, from: ui.motion.Pose, to: f32, t_ns: u64, custom: ui.Transition) {
+    if prop is .FillAlpha && t.styling { t.unpremul_rgb(id, t_ns) }
+    t.put_track(id, prop, from, to, t_ns, custom, .Pinned { settled: false })
+}
+
+/// Sends `prop` of `id` toward `to` from wherever and however fast it moves at `t_ns`.
+pub fn Tracks.retarget(mut t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop, to: f32, t_ns: u64) {
+    let p = t.at(id, prop, t_ns)
+    t.to(id, prop, p, to, t_ns)
+}
+
+/// Drops every track for an ambiguous duplicated id so two sibling nodes cannot share one
+/// transform. Reindexes in place; the table already has room after removals.
+@budget(max_heap_allocs: 0)
+priv fn drop_id(mut t: ui.engine.Tracks, id: ui.Id) {
+    let kept: u64 = 0
+    let removed = false
+    for i in 0..t.items.len() {
+        let it = t.items[i]
+        if it.id == id {
+            removed = true
+        } else {
+            t.items[kept] = it
+            kept = kept + 1u64
+        }
+    }
+    if removed {
+        t.items.truncate(kept)
+        reindex_in_place(mut t)
+        let held: u64 = 0
+        for k in 0..t.handoffs.len() {
+            let h = t.handoffs[k]
+            if h.id != id {
+                t.handoffs[held] = h
+                held = held + 1u64
+            }
+        }
+        t.handoffs.truncate(held)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn id_duplicated(t: ui.engine.Tracks, id: ui.Id) -> bool {
+    for d in t.dups { if d == id { return true } }
+    false
+}
+
+/// Indexes `ids` into `t.now`, records each repeated id in `t.dups`, and drops its tracks.
+@budget(max_heap_allocs: 0)
+fn refresh_dups(mut t: ui.engine.Tracks, ids: Vec<ui.Id>) {
+    t.now.fill(ids)
+    t.dups.clear()
+    if t.now.duplicates {
+        for i in 0..ids.len() {
+            let id = ids[i]
+            let is_first = match t.now.find(ids, id) {
+                .Some(value) => value == i
+                .None => false
+            }
+            if !is_first {
+                let known = false
+                for d in t.dups { if d == id { known = true } }
+                if !known { t.dups.push(id) }
+            }
+        }
+        for id in t.dups { drop_id(mut t, id) }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Tracks.drop(mut t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop) {
+    let k = track_probe(t, id, prop)
+    let at = t.keyed.slots[k]
+    if at != NO_SLOT {
+        let i = at.to_u64()
+        let n = t.items.len()
+        unkey(mut t, k)
+        if i + 1 < n {
+            let last = track_probe(t, t.items[n - 1].id, t.items[n - 1].prop)
+            t.keyed.slots[last] = at
+            t.items[i] = t.items[n - 1]
+        }
+        t.items.truncate(n - 1)
+        if n == 1 { t.sizing = false }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn Tracks.note(mut t: Tracks, p: ui.Prop) {
+    if p is .Width | .Height { t.sizing = true }
+    if p is .Radius | .Border | .Red | .Green | .Blue | .FillAlpha { t.styling = true }
+    if p is .OffsetW | .OffsetH { t.stretching = true }
+}
+
+/// Whether anything is still moving at `t_ns`.
+@budget(max_heap_allocs: 0)
+pub fn Tracks.busy(t: ui.engine.Tracks, t_ns: u64) -> bool {
+    loop (i: u64 = 0) {
+        if i >= t.items.len() { break false } else if t.items[i].s.busy(t_ns) { break true } else { continue(i + 1) }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn compact_handoffs(mut t: ui.engine.Tracks) {
+    let held: u64 = 0
+    for k in 0..t.handoffs.len() {
+        let h = t.handoffs[k]
+        if slot(t, h.id, ui.Prop.Shared) < t.items.len() {
+            t.handoffs[held] = h
+            held = held + 1
+        }
+    }
+    t.handoffs.truncate(held)
+}
+
+/// Drops every unpinned automatic track for `id` except `Scroll` so an explicit
+/// `Transition.Snap` lands immediately with zero active tracks.
+@budget(max_heap_allocs: 0)
+priv fn drop_snap_tracks(mut t: ui.engine.Tracks, id: ui.Id) {
+    if t.items.len() == 0 { return }
+    let dropped_shared = false
+    for p in SNAP_PROPS {
+        let ix = slot(t, id, p)
+        if ix >= t.items.len() || (t.items[ix].pin is .Pinned { .. }) { continue }
+        if p is .Shared { dropped_shared = true }
+        t.drop(id, p)
+        if t.items.len() == 0 { break }
+    }
+    if dropped_shared && t.handoffs.len() > 0 { compact_handoffs(mut t) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn has_busy_premul_rgb(t: ui.engine.Tracks, id: ui.Id, t_ns: u64) -> bool {
+    let n = t.items.len()
+    for k in 0..3u64 {
+        let ix = slot(t, id, FILL_LANES[k])
+        if ix < n && t.items[ix].pin is .AutoPremul && t.items[ix].s.busy(t_ns) { return true }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn has_busy_unpinned_alpha(t: ui.engine.Tracks, id: ui.Id, t_ns: u64) -> bool {
+    let ix = slot(t, id, .FillAlpha)
+    ix < t.items.len() && !(t.items[ix].pin is .Pinned { .. }) && t.items[ix].s.busy(t_ns)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn has_pinned_alpha(t: ui.engine.Tracks, id: ui.Id) -> bool {
+    let ix = slot(t, id, .FillAlpha)
+    ix < t.items.len() && t.items[ix].pin is .Pinned { .. }
+}
+
+/// Drops every automatic track settled by `t_ns` (retaining settled `Pinned` tracks at rest so
+/// later rebuilds/paints preserve explicit `Effect.Animate` targets while their nodes stay live,
+/// symmetrically retaining settled unpinned `FillAlpha` / `.AutoPremul` RGB lanes while a sibling
+/// in the pair is still busy, and retaining `.AutoHold` RGB lanes while a sibling `.Pinned`
+/// `FillAlpha` remains present) and stale handoffs.
+@budget(max_heap_allocs: 0)
+pub fn Tracks.sweep(mut t: ui.engine.Tracks, t_ns: u64) {
+    let n = t.items.len()
+    let kept: u64 = 0
+    let had_styling = t.styling
+    t.sizing = false
+    t.styling = false
+    t.stretching = false
+    if had_styling {
+        // Keep `t.keyed` synchronized with the live indices `0..kept` U `i..n` so sibling
+        // retention checks probe in O(1) without allocating or reading overwritten slots.
+        for i in 0..n {
+            let it = t.items[i]
+            let busy = it.s.busy(t_ns)
+            let keep_linked = !busy && (
+                (it.prop is .FillAlpha && !(it.pin is .Pinned { .. }) && has_busy_premul_rgb(t, it.id, t_ns))
+                || (it.pin is .AutoPremul && has_busy_unpinned_alpha(t, it.id, t_ns))
+                || (it.pin is .AutoHold { .. } && has_pinned_alpha(t, it.id))
+            )
+            if busy || it.pin is .Pinned { .. } || keep_linked {
+                if !busy {
+                    if it.pin is .Pinned { .. } {
+                        it.pin = .Pinned { settled: true }
+                    } else if it.pin is .AutoHold { .. } {
+                        it.pin = .AutoHold { settled: true }
+                    }
+                }
+                t.note(it.prop)
+                if kept != i {
+                    let k = track_probe(t, it.id, it.prop)
+                    t.items[kept] = it
+                    t.keyed.slots[k] = kept.to_u32()
+                } else {
+                    t.items[kept] = it
+                }
+                kept = kept + 1
+            } else {
+                let k = track_probe(t, it.id, it.prop)
+                if t.keyed.slots[k] != NO_SLOT { unkey(mut t, k) }
+            }
+        }
+        if kept < n { t.items.truncate(kept) }
+    } else {
+        for i in 0..n {
+            let it = t.items[i]
+            let busy = it.s.busy(t_ns)
+            if busy || it.pin is .Pinned { .. } {
+                if !busy && it.pin is .Pinned { .. } {
+                    it.pin = .Pinned { settled: true }
+                }
+                t.note(it.prop)
+                t.items[kept] = it
+                kept = kept + 1
+            }
+        }
+        if kept < n {
+            t.items.truncate(kept)
+            reindex_in_place(mut t)
+        }
+    }
+    compact_handoffs(mut t)
+}
+
+/// The tag node `node` declared with `View.shared`, if any.
+@budget(max_heap_allocs: 0)
+priv fn tag_of(shares: Vec<ui.engine.Share>, node: u64) -> ui.Id {
+    for s in shares { if s.node.to_u64() == node { break s.tag } } else { ui.Id.none() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn has_tag(shares: Vec<ui.engine.Share>, tag: ui.Id) -> bool {
+    for s in shares { if s.tag == tag { break true } } else { false }
+}
+
+/// Records or replaces `id`'s active handoff origin without creating stale duplicate entries.
+priv fn put_handoff(mut t: ui.engine.Tracks, id: ui.Id, from: ui.Rect) {
+    for k in 0..t.handoffs.len() {
+        if t.handoffs[k].id == id {
+            t.handoffs[k] = ui.engine.Handoff { id, from }
+            return
+        }
+    }
+    t.handoffs.push(ui.engine.Handoff { id, from })
+}
+
+/// Starts node `i`'s handoff when its shared tag was another node's last frame; true when it did.
+priv fn hand_from(decl: ui.engine.Decl, i: u64, to: ui.Rect, custom: ui.Transition, prev: ui.engine.Shown, mut t: ui.engine.Tracks, t_ns: u64) -> bool {
+    let tag = tag_of(decl.shares, i)
+    let id = decl.id[i]
+    let found = Option<u64>.None
+    if !tag.is_none() {
+        for s in prev.tags {
+            let j = s.node.to_u64()
+            if j < prev.id.len() && s.tag == tag && prev.id[j] != id {
+                found = Option<u64>.Some { value: j }
+                break
+            }
+        }
+    }
+    let .Some(j) = found else { return false }
+    if custom is .Snap { return true }
+    let from = prev.presented[j]
+    let prev_id = prev.id[j]
+    let vx = t.at(prev_id, ui.Prop.X, t_ns).v
+    let vy = t.at(prev_id, ui.Prop.Y, t_ns).v
+    for h in t.handoffs {
+        if h.id == prev_id {
+            let vp = t.at(prev_id, ui.Prop.Shared, t_ns).v
+            vx = vx + (prev.laid[j].x - h.from.x) * vp
+            vy = vy + (prev.laid[j].y - h.from.y) * vp
+            break
+        }
+    }
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    let len2 = dx * dx + dy * dy
+    let v_prog: f32 = if len2 > 1.0 {
+        let raw = (vx * dx + vy * dy) / len2
+        if !std.f32.is_finite(raw) { 0.0 } else if raw > 20.0 { 20.0 } else if raw < -20.0 { -20.0 } else { raw }
+    } else { 0.0 }
+    put_handoff(mut t, id, from)
+    t.transition(id, ui.Prop.Shared, ui.motion.Pose { x: 0.0, v: v_prog }, 1.0, t_ns, custom)
+    true
+}
+
+/// Computes the presented `(alpha, velocity)` of ancestor `node` at `t_ns` from `decl` and the
+/// already-updated tracks `t` (safe during pre-order `start_tracks`).
+@budget(max_heap_allocs: 0)
+priv fn ancestor_alpha_pose(decl: ui.engine.Decl, t: ui.engine.Tracks, node: u32, t_ns: u64) -> (f32, f32) {
+    let n = decl.len()
+    let a: f32 = 1.0
+    let v: f32 = 0.0
+    loop (cur: u32 = node, steps: u64 = 0u64) {
+        if cur == ui.NO_NODE || steps >= n { break (a, v) }
+        let p = cur.to_u64()
+        if p >= n { break (a, v) }
+        let st = decl.style_of(p)
+        let rest = ui.clamp01(st.opacity)
+        let pose = t.opacity(decl.id[p], rest, t_ns)
+        let (pa, pv) = st.opacity_window.apply_pose(pose.x, pose.v)
+        let next_a = a * pa
+        let next_v = v * pa + a * pv
+        a = next_a
+        v = if std.f32.is_finite(next_v) { next_v } else { 0.0 }
+        if !(a > 0.0001) { break (a, 0.0) }
+        continue(decl.parent[p], steps + 1u64)
+    }
+}
+
+/// The tracks a message's new layout starts at `t_ns`. FLIP: a node whose target moved leaves
+/// from where `prev` showed it with its velocity kept, translating only; a ghost that came back
+/// fades back in; a new node fades in, or grows out of its shared tag's last holder.
+@budget(max_heap_allocs: 0)
+pub fn start_tracks(decl: ui.engine.Decl, laid: ui.engine.Laid, prev: ui.engine.Shown, mut t: ui.engine.Tracks, t_ns: u64) {
+    t.was.fill(prev.id)
+    refresh_dups(mut t, decl.id)
+    if t.morph.pending { return }
+    let ghosts = prev.exiting_from.to_u64()
+    for i in 0..decl.len() {
+        let id = decl.id[i]
+        if t.dups.len() > 0 && id_duplicated(t, id) { continue }
+        let l = laid.target[i]
+        let p_node = decl.parent[i]
+        let style = decl.style_of(i)
+        let opacity = ui.clamp01(style.opacity)
+        if style.transition is .Snap { drop_snap_tracks(mut t, id) }
+        let prev_p = if p_node != ui.NO_NODE { t.was.find(prev.id, decl.id[p_node.to_u64()]) } else { Option<u64>.None }
+        match t.was.find(prev.id, id) {
+            .Some(value) => {
+                let was = prev.laid[value]
+                let dx_rel = match prev_p {
+                    .Some(pp) => (was.x - prev.laid[pp].x) - (l.x - laid.target[p_node.to_u64()].x)
+                    .None => was.x - l.x
+                }
+                let dy_rel = match prev_p {
+                    .Some(pp) => (was.y - prev.laid[pp].y) - (l.y - laid.target[p_node.to_u64()].y)
+                    .None => was.y - l.y
+                }
+                let snapped = (p_node != ui.NO_NODE && decl.snaps_children(p_node.to_u64())) || style.transition is .Snap
+                let opted = style.animate || style.transition is .Curve(_)
+                if snapped {
+                    if !t.is_pinned(id, ui.Prop.X) { t.drop(id, ui.Prop.X) }
+                    if !t.is_pinned(id, ui.Prop.Y) { t.drop(id, ui.Prop.Y) }
+                } else {
+                    if !opted && t.items.len() > 0 {
+                        let prev_opted = prev.style[value].animate || prev.style[value].transition is .Curve(_)
+                        if !t.is_pinned(id, ui.Prop.X) { t.drop(id, ui.Prop.X) }
+                        if !t.is_pinned(id, ui.Prop.Y) && (prev_opted || style.enter_dy == 0.0 || dy_rel != 0.0) {
+                            t.drop(id, ui.Prop.Y)
+                        }
+                    }
+                    if dx_rel != 0.0 && (opted || t.is_pinned(id, ui.Prop.X)) {
+                        let p = t.at(id, ui.Prop.X, t_ns)
+                        let ix = slot(t, id, ui.Prop.X)
+                        if ix < t.items.len() && t.items[ix].pin is .Pinned { .. } {
+                            let target = t.items[ix].s.seg.target
+                            t.animate(id, ui.Prop.X, ui.motion.Pose { x: dx_rel + p.x, v: p.v }, target, t_ns, style.transition)
+                        } else {
+                            t.transition(id, ui.Prop.X, ui.motion.Pose { x: dx_rel + p.x, v: p.v }, 0.0, t_ns, style.transition)
+                        }
+                    }
+                    if dy_rel != 0.0 && (opted || t.is_pinned(id, ui.Prop.Y)) {
+                        let p = t.at(id, ui.Prop.Y, t_ns)
+                        let iy = slot(t, id, ui.Prop.Y)
+                        if iy < t.items.len() && t.items[iy].pin is .Pinned { .. } {
+                            let target = t.items[iy].s.seg.target
+                            t.animate(id, ui.Prop.Y, ui.motion.Pose { x: dy_rel + p.x, v: p.v }, target, t_ns, style.transition)
+                        } else {
+                            t.transition(id, ui.Prop.Y, ui.motion.Pose { x: dy_rel + p.x, v: p.v }, 0.0, t_ns, style.transition)
+                        }
+                    }
+                }
+                let returning = value >= ghosts
+                // Exit ghost Alpha tracks store combined (presented) alpha, whereas live tracks
+                // store local raw presence opacity before applying `opacity_window` and multiplying
+                // by ancestors. Convert back to local raw space on re-entry to avoid a jump.
+                if returning && slot(t, id, ui.Prop.Alpha) < t.items.len() && !t.is_pinned(id, ui.Prop.Alpha) {
+                    let (p_a, p_v): (f32, f32) = if p_node != ui.NO_NODE { ancestor_alpha_pose(decl, t, p_node, t_ns) } else { (1.0, 0.0) }
+                    let ow = style.opacity_window.normalize()
+                    let has_window = ow.start != 0.0 || ow.end != 1.0
+                    if p_a != 1.0 || p_v != 0.0 || has_window {
+                        let g_pose = t.at(id, ui.Prop.Alpha, t_ns)
+                        let g_a = ui.clamp01(g_pose.x)
+                        let g_v = if std.f32.is_finite(g_pose.v) && g_pose.x >= 0.0 && g_pose.x <= 1.0 { g_pose.v } else { 0.0 }
+                        let (seed_x, seed_v): (f32, f32) = if p_a > 0.0001 {
+                            let raw_x = g_a / p_a
+                            let (local_a, local_v): (f32, f32) = if raw_x >= 1.0 {
+                                (1.0, 0.0)
+                            } else {
+                                let raw_v = (g_v - p_v * raw_x) / p_a
+                                (raw_x, if std.f32.is_finite(raw_v) { raw_v } else { 0.0 })
+                            }
+                            ow.invert_pose(local_a, local_v, opacity)
+                        } else {
+                            (opacity, 0.0)
+                        }
+                        // Overwrites the existing Alpha track slot in place (0 allocs); `style_change`
+                        // sees `target == opacity` and keeps this local-space transition intact.
+                        t.transition(id, ui.Prop.Alpha, ui.motion.Pose { x: seed_x, v: seed_v }, opacity, t_ns, style.transition)
+                    }
+                }
+                t.style_change(id, prev.style[value], style, returning, t_ns)
+            }
+            .None => {
+                let parent_new = p_node != ui.NO_NODE && prev_p is .None
+                if !hand_from(decl, i, l, style.transition, prev, mut t, t_ns) && !parent_new {
+                    if style.fade_enter && !t.is_pinned(id, ui.Prop.Alpha) {
+                        t.transition(id, ui.Prop.Alpha, ui.motion.Pose { x: 0.0, v: 0.0 }, opacity, t_ns, style.transition)
+                    }
+                    let enter_dy = style.enter_dy
+                    if enter_dy != 0.0 && !t.is_pinned(id, ui.Prop.Y) {
+                        t.transition(id, ui.Prop.Y, ui.motion.Pose { x: enter_dy, v: 0.0 }, 0.0, t_ns, style.transition)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Moves each node handed a shared rect from that rect toward where it is shown, by its `Shared`
+/// progress, carrying container descendants along with it and clamping width/height non-negative.
+@budget(max_heap_allocs: 0)
+pub fn hand_off(decl: ui.engine.Decl, t: ui.engine.Tracks, t_ns: u64, mut shown: ui.engine.Shown) {
+    for s in decl.shares {
+        let i = s.node.to_u64()
+        if i >= shown.presented.len() { continue }
+        for h in t.handoffs {
+            if h.id == decl.id[i] {
+                let p = t.at(h.id, ui.Prop.Shared, t_ns).x
+                let to = shown.presented[i]
+                let nx = h.from.x + (to.x - h.from.x) * p
+                let ny = h.from.y + (to.y - h.from.y) * p
+                let nw = ui.nonneg_f32(h.from.w + (to.w - h.from.w) * p)
+                let nh = ui.nonneg_f32(h.from.h + (to.h - h.from.h) * p)
+                let dx = nx - to.x
+                let dy = ny - to.y
+                shown.presented[i] = ui.Rect { x: nx, y: ny, w: nw, h: nh }
+                let end = decl.end[i].to_u64()
+                let limit = if end < shown.presented.len() { end } else { shown.presented.len() }
+                if (dx != 0.0 || dy != 0.0) && i + 1u64 < limit {
+                    for d in (i + 1u64)..limit {
+                        let dr = shown.presented[d]
+                        shown.presented[d] = ui.Rect { x: dr.x + dx, y: dr.y + dy, w: dr.w, h: dr.h }
+                    }
+                }
+                break
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn faintest_ghost(shown: ui.engine.Shown, from: u64) -> u64 {
+    let ix = from
+    let low = shown.alpha[from]
+    for k in (from + 1u64)..shown.id.len() {
+        if shown.alpha[k] < low { low = shown.alpha[k]; ix = k }
+    }
+    ix
+}
+
+@budget(max_heap_allocs: 0)
+priv fn find_field_slide(slides: Vec<ui.engine.TextSlide>, node: u64, mut cursor: u64) -> Option<ui.engine.TextSlide> {
+    let n = slides.len()
+    if n == 0u64 { return .None }
+    if cursor > 0u64 && (cursor >= n || slides[cursor].node.to_u64() > node) { cursor = 0u64 }
+    while cursor < n && slides[cursor].node.to_u64() < node { cursor += 1u64 }
+    if cursor < n && slides[cursor].node.to_u64() == node { .Some(slides[cursor]) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn copy_ghost_payload(
+    prev: ui.engine.Shown,
+    dst_node: u32,
+    src_text: u32,
+    src_icon: u32,
+    use_preedit: bool,
+    fslide: Option<ui.engine.TextSlide>,
+    mut shown: ui.engine.Shown,
+) -> u32 {
+    let has_ft = src_text != ui.NO_NODE && src_text.to_u64() < prev.fade_texts.len()
+    if has_ft || use_preedit {
+        let ft = if has_ft { prev.fade_texts[src_text.to_u64()] } else { FadeText { font: ui.Font.body(), flags: FADE_TEXT_FIELD } }
+        let (off, len) = if use_preedit {
+            let plen = prev.field_text.len()
+            let .Some(o) = shown.push_fade_bytes(prev.field_text.view_of(), 0u64, plen) else { return ui.NO_NODE }
+            ft.flags |= FADE_TEXT_FIELD
+            (o, plen.to_u32())
+        } else {
+            let .Some(o) = shown.push_fade_bytes(prev.fade_bytes.view_of(), ft.byte_off.to_u64(), ft.byte_len.to_u64()) else {
+                return ui.NO_NODE
+            }
+            (o, ft.byte_len)
+        }
+        if fslide is .Some(fs) {
+            ft.flags |= FADE_TEXT_FIELD
+            // `TextRun.shifted` replaces `shift`, matching `encode_rows`'s `field_slides` override.
+            ft.slide_dx = fs.dx
+            ft.slide_dy = fs.dy
+            if fs.fade_y != 0.0 { ft.slide_fade_y = fs.fade_y }
+            ft.min_w = fs.min_w
+        }
+        let ix = shown.fade_texts.len().to_u32()
+        shown.fade_texts.push(FadeText { node: dst_node, byte_off: off, byte_len: len, ..ft })
+        return ix
+    }
+    if src_icon != ui.NO_NODE && src_icon.to_u64() < prev.fade_icons.len() {
+        let fi = prev.fade_icons[src_icon.to_u64()]
+        let .Some(off) = shown.push_fade_bytes(prev.fade_bytes.view_of(), fi.byte_off.to_u64(), fi.byte_len.to_u64()) else {
+            return ui.NO_NODE
+        }
+        let ix = shown.fade_icons.len().to_u32()
+        shown.fade_icons.push(FadeIcon { node: dst_node, byte_off: off, ..fi })
+        return ix
+    }
+    ui.NO_NODE
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clear_ghost_payload(mut shown: ui.engine.Shown, victim: u64, live_now: u64) {
+    let slot = victim - live_now
+    if slot >= shown.ghost_payload.len() { return }
+    let old_p = shown.ghost_payload[slot]
+    if old_p == ui.NO_NODE { return }
+    let k = shown.kind[victim]
+    if k is .Text | .Button && old_p.to_u64() < shown.fade_texts.len() {
+        shown.fade_texts[old_p.to_u64()].node = ui.NO_NODE
+    } else if k is .Icon && old_p.to_u64() < shown.fade_icons.len() {
+        shown.fade_icons[old_p.to_u64()].node = ui.NO_NODE
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn find_live_fade_text(prev: ui.engine.Shown, node: u64, mut cursor: u64) -> u32 {
+    let limit = std.num.min<u64>(prev.ghost_texts_from.to_u64(), prev.fade_texts.len())
+    while cursor < limit && prev.fade_texts[cursor].node.to_u64() < node { cursor += 1u64 }
+    if cursor < limit && prev.fade_texts[cursor].node.to_u64() == node { cursor.to_u32() } else { ui.NO_NODE }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn find_live_fade_icon(prev: ui.engine.Shown, node: u64, mut cursor: u64) -> u32 {
+    let limit = std.num.min<u64>(prev.ghost_icons_from.to_u64(), prev.fade_icons.len())
+    while cursor < limit && prev.fade_icons[cursor].node.to_u64() < node { cursor += 1u64 }
+    if cursor < limit && prev.fade_icons[cursor].node.to_u64() == node { cursor.to_u32() } else { ui.NO_NODE }
+}
+
+/// Appends row `j` of `prev` as a ghost where it was last shown (preserving its unscrolled
+/// `prev.laid[j]` so re-entry inside a scrolled parent does not jump), bounded by `ghost_limit`
+/// so multi-wave churn at `cap` never reallocates `Shown` or `Tracks`.
+@budget(max_heap_allocs: 0)
+priv fn ghost(prev: ui.engine.Shown, j: u64, src_text: u32, src_icon: u32, use_preedit: bool, fslide: Option<ui.engine.TextSlide>, track_payload: bool, mut t: ui.engine.Tracks, t_ns: u64, live_now: u64, ghost_limit: u64, mut shown: ui.engine.Shown) {
+    let id = prev.id[j]
+    if ghost_alive(shown, live_now, id) { return }
+    let a = t.at(id, ui.Prop.Alpha, t_ns)
+    let alpha = ui.clamp01(a.x)
+    if !(alpha > 0.0) {
+        t.drop(id, ui.Prop.Alpha)
+        return
+    }
+    let cur_ghosts = shown.id.len() - live_now
+    if cur_ghosts < ghost_limit {
+        let dst = shown.id.len().to_u32()
+        shown.id.push(id)
+        shown.kind.push(prev.kind[j])
+        shown.laid.push(prev.laid[j])
+        shown.presented.push(prev.presented[j])
+        shown.clip.push(prev.clip[j])
+        shown.clip_radii.push(prev.clip_radii_at(j))
+        shown.alpha.push(alpha)
+        shown.state.push(0u8)
+        shown.style.push(prev.style[j])
+        if track_payload {
+            shown.ghost_payload.push(copy_ghost_payload(prev, dst, src_text, src_icon, use_preedit, fslide, mut shown))
+        }
+    } else if ghost_limit > 0u64 {
+        let victim = faintest_ghost(shown, live_now)
+        if alpha > shown.alpha[victim] {
+            t.drop(shown.id[victim], ui.Prop.Alpha)
+            if track_payload { clear_ghost_payload(mut shown, victim, live_now) }
+            shown.id[victim] = id
+            shown.kind[victim] = prev.kind[j]
+            shown.laid[victim] = prev.laid[j]
+            shown.presented[victim] = prev.presented[j]
+            shown.clip[victim] = prev.clip[j]
+            shown.clip_radii[victim] = prev.clip_radii_at(j)
+            shown.alpha[victim] = alpha
+            shown.state[victim] = 0u8
+            shown.style[victim] = prev.style[j]
+            if track_payload {
+                shown.ghost_payload[victim - live_now] = copy_ghost_payload(prev, victim.to_u32(), src_text, src_icon, use_preedit, fslide, mut shown)
+            }
+        } else {
+            t.drop(id, ui.Prop.Alpha)
+        }
+    } else {
+        t.drop(id, ui.Prop.Alpha)
+    }
+}
+
+/// Purges exit `Alpha -> 0` tracks for nodes that returned on a non-animating rebuild
+/// (`Viewport` / `Relayout`), so a stale ghost fade never holds a live row invisible.
+@budget(max_heap_allocs: 0)
+pub fn Tracks.revive_returning(mut t: ui.engine.Tracks, decl: ui.engine.Decl, prev: ui.engine.Shown) {
+    let prev_live = prev.exiting_from.to_u64()
+    if prev_live >= prev.id.len() { return }
+    let indexed = prev.id.len() - prev_live > 1u64
+    if indexed { t.now.fill(decl.id) }
+    for j in prev_live..prev.id.len() {
+        let id = prev.id[j]
+        let live = false
+        if indexed {
+            live = t.now.find(decl.id, id) is .Some(_)
+        } else {
+            for i in 0..decl.len() {
+                if decl.id[i] == id { live = true; break }
+            }
+        }
+        if live && !t.is_pinned(id, ui.Prop.Alpha) { t.drop(id, ui.Prop.Alpha) }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ghost_alive(shown: ui.engine.Shown, from: u64, id: ui.Id) -> bool {
+    for k in from..shown.id.len() { if shown.id[k] == id { return true } }
+    false
+}
+
+/// Retires every track (including `.Pinned` explicit animations) whose owner left `decl`,
+/// keeping only active `.Auto` ghost `Alpha` fades in `shown.id[live_now..]`.
+@budget(max_heap_allocs: 0)
+priv fn prune_dead_tracks(decl: ui.engine.Decl, shown: ui.engine.Shown, live_now: u64, mut t: ui.engine.Tracks) {
+    if t.items.len() == 0 { return }
+    let kept: u64 = 0
+    t.sizing = false
+    t.styling = false
+    t.stretching = false
+    for i in 0..t.items.len() {
+        let it = t.items[i]
+        let live = t.now.find(decl.id, it.id) is .Some(_)
+        if live || (it.prop is .Alpha && !(it.pin is .Pinned { .. }) && ghost_alive(shown, live_now, it.id)) {
+            t.note(it.prop)
+            t.items[kept] = it
+            kept += 1
+        }
+    }
+    if kept < t.items.len() {
+        t.items.truncate(kept)
+        reindex_in_place(mut t)
+        compact_handoffs(mut t)
+    }
+}
+
+/// Carries last frame's ghosts until their fades finish, spawns message-frame exit fades, and
+/// retires all tracks (including `.Pinned` explicit animations) for removed nodes.
+@budget(max_heap_allocs: 0)
+pub fn keep_ghosts(decl: ui.engine.Decl, prev: ui.engine.Shown, mut t: ui.engine.Tracks, animate: bool, t_ns: u64, mut shown: ui.engine.Shown) {
+    let live_now = decl.len()
+    shown.exiting_from = live_now.to_u32()
+    // Seal live snapshot boundaries before any early return (including Instant mode) so encode_gpu
+    // only treats entries appended below as exiting ghost content.
+    shown.ghost_texts_from = shown.fade_texts.len().to_u32()
+    shown.ghost_icons_from = shown.fade_icons.len().to_u32()
+    shown.ghost_bytes_from = shown.fade_bytes.len().to_u32()
+    if t.pref is .Instant {
+        if t.items.len() > 0 { t.now.fill(decl.id); prune_dead_tracks(decl, shown, live_now, mut t) }
+        return
+    }
+    let prev_live = prev.exiting_from.to_u64()
+    if !animate && (prev_live < prev.id.len() || t.items.len() > 0) { t.now.fill(decl.id) }
+    let ghost_limit = std.num.max<u64>(shown.ghost_cap, live_now)
+    let has_prev_ghost_payload = prev.ghost_texts_from.to_u64() < prev.fade_texts.len()
+        || prev.ghost_icons_from.to_u64() < prev.fade_icons.len()
+    let preedit_node = prev.field_preedit_node.to_u64()
+    let prev_preedit_live = prev.field_preedit_node != ui.NO_NODE
+        && preedit_node < prev_live
+        && preedit_node < prev.style.len()
+        && preedit_node < prev.kind.len()
+        && prev.style[preedit_node].fade_exit
+        && prev.kind[preedit_node] is .Text | .Button
+        && prev.field_text.len() > 0u64
+    let track_payload = has_prev_ghost_payload
+        || (animate && (prev.fade_texts.len() > 0u64 || prev.fade_icons.len() > 0u64 || prev_preedit_live))
+    for j in prev_live..prev.id.len() {
+        let back = t.now.find(decl.id, prev.id[j]) is .Some(_)
+        if !back && !t.morph.pending {
+            let slot = j - prev_live
+            let p = if slot < prev.ghost_payload.len() { prev.ghost_payload[slot] } else { ui.NO_NODE }
+            let pk = prev.kind[j]
+            let src_text = if pk is .Text | .Button { p } else { ui.NO_NODE }
+            let src_icon = if pk is .Icon { p } else { ui.NO_NODE }
+            ghost(prev, j, src_text, src_icon, false, .None, track_payload, mut t, t_ns, live_now, ghost_limit, mut shown)
+        }
+    }
+    if animate {
+        let prev_ti: u64 = 0u64
+        let prev_ii: u64 = 0u64
+        let prev_fsi: u64 = 0u64
+        for j in 0..prev_live {
+            if !prev.style[j].fade_exit { continue }
+            let k = prev.kind[j]
+            if !is_ghostable_kind(k) { continue }
+            let id = prev.id[j]
+            if t.now.find(decl.id, id) is .Some(_) { continue }
+            if ghost_alive(shown, live_now, id) { continue }
+            let is_text_like = k is .Text | .Button
+            let src_text = if is_text_like { find_live_fade_text(prev, j, mut prev_ti) } else { ui.NO_NODE }
+            let src_icon = if k is .Icon { find_live_fade_icon(prev, j, mut prev_ii) } else { ui.NO_NODE }
+            let use_preedit = is_text_like && prev_preedit_live && prev.field_preedit_node.to_u64() == j
+            let fslide: Option<ui.engine.TextSlide> = if is_text_like { find_field_slide(prev.field_slides, j, mut prev_fsi) } else { .None }
+            // Skip empty text leaves (without active preedit) and empty/prewarm icon leaves.
+            if (k is .Text && src_text == ui.NO_NODE && !use_preedit) || (k is .Icon && src_icon == ui.NO_NODE) { continue }
+            if !has_tag(decl.shares, tag_of(prev.tags, j)) {
+                let exit_transition = prev.style[j].transition
+                if exit_transition is .Snap { continue }
+                let cur = t.at(id, ui.Prop.Alpha, t_ns)
+                let (cur_a, cur_v) = prev.style[j].opacity_window.apply_pose(cur.x, cur.v)
+                let prev_a = ui.clamp01(prev.alpha[j])
+                let start_a = std.num.min<f32>(cur_a, prev_a)
+                let scaled_v: f32 = if prev_a < cur_a {
+                    if cur_a > 0.0001 {
+                        let sv = cur_v * (prev_a / cur_a)
+                        if std.f32.is_finite(sv) { sv } else { 0.0 }
+                    } else { 0.0 }
+                } else { cur_v }
+                let start_v = std.num.min<f32>(std.num.max<f32>(scaled_v, -64.0), 0.0)
+                t.transition(id, ui.Prop.Alpha, ui.motion.Pose { x: start_a, v: start_v }, 0.0, t_ns, exit_transition)
+                ghost(prev, j, src_text, src_icon, use_preedit, fslide, track_payload, mut t, t_ns, live_now, ghost_limit, mut shown)
+            }
+        }
+    }
+    prune_dead_tracks(decl, shown, live_now, mut t)
+}
+
+/// One value's path over presented frames: each frame's present time, and the value and its
+/// velocity (units a second) then.
+pub struct MotionTrace { t_ns: Vec<u64>, x: Vec<f32>, v: Vec<f32> }
+
+pub fn MotionTrace.new(cap: u64) -> ui.engine.MotionTrace {
+    ui.engine.MotionTrace {
+        t_ns: Vec.with_capacity<u64>(cap)
+        x: Vec.with_capacity<f32>(cap)
+        v: Vec.with_capacity<f32>(cap)
+    }
+}
+
+pub fn MotionTrace.push(mut tr: ui.engine.MotionTrace, t_ns: u64, p: ui.motion.Pose) {
+    tr.t_ns.push(t_ns)
+    tr.x.push(p.x)
+    tr.v.push(p.v)
+}
+
+/// What `assert_clean` / `assert_bouncy` found: steps longer than the frame's speed explains (or
+/// non-finite samples: `pops`), steps away from the target (`reversals`), two direction flips in
+/// three consecutive steps (`jiggles`), and whether the last frame sits on the target, still.
+@derive(Eq, Show, Copy)
+pub struct Clean { frames: u64, pops: u64, reversals: u64, landed: bool, jiggles: u64 = 0u64 }
+
+@budget(max_heap_allocs: 0)
+pub fn Clean.ok(c: ui.engine.Clean) -> bool { c.pops == 0 && c.reversals == 0 && c.jiggles == 0 && c.landed }
+
+@budget(max_heap_allocs: 0)
+priv fn trace_check(tr: ui.engine.MotionTrace, target: f32, eps: f32, bouncy: bool) -> ui.engine.Clean {
+    let n = tr.x.len()
+    let pops: u64 = 0
+    let reversals: u64 = 0
+    let jiggles: u64 = 0
+    if n == 1u64 && (!std.f32.is_finite(tr.x[0u64]) || !std.f32.is_finite(tr.v[0u64])) {
+        pops = 1u64
+    }
+    for k in 1..n {
+        let dt = if tr.t_ns[k] > tr.t_ns[k - 1] { (tr.t_ns[k] - tr.t_ns[k - 1]).to_f32() / NS_PER_S } else { 0.0 }
+        let dx = tr.x[k] - tr.x[k - 1]
+        let a = tr.v[k - 1].abs()
+        let b = tr.v[k].abs()
+        let speed = if a > b { a } else { b }
+        if !std.f32.is_finite(tr.x[k - 1]) || !std.f32.is_finite(tr.x[k]) || !std.f32.is_finite(tr.v[k - 1]) || !std.f32.is_finite(tr.v[k]) || !std.f32.is_finite(dx) || dx.abs() > 1.25 * speed * dt + eps { pops = pops + 1 }
+        if !bouncy && (target - tr.x[k - 1]) * dx < 0.0 && dx.abs() > eps { reversals = reversals + 1 }
+        if k >= 3u64 {
+            let s0 = tr.x[k - 2u64] - tr.x[k - 3u64]
+            let s1 = tr.x[k - 1u64] - tr.x[k - 2u64]
+            if std.f32.is_finite(s0) && std.f32.is_finite(s1) && std.f32.is_finite(dx)
+                && s0 * s1 < 0.0 && s1 * dx < 0.0
+                && (s1.abs() > eps || dx.abs() > eps) {
+                jiggles = jiggles + 1u64
+            }
+        }
+    }
+    let landed = if bouncy {
+        n > 0 && std.f32.is_finite(tr.x[n - 1]) && (tr.x[n - 1] - target).abs() <= eps && tr.v[n - 1] == 0.0
+    } else {
+        n > 0 && tr.x[n - 1] == target && tr.v[n - 1] == 0.0
+    }
+    ui.engine.Clean { frames: n, pops, reversals, landed, jiggles }
+}
+
+/// Checks `tr` heads for `target` cleanly: no step is longer than 1.25 times the faster end's
+/// speed over its frame plus `eps`, none moves away from `target` by more than `eps`, no
+/// three-step jiggle oscillates past `eps`, and the last frame sits on `target` at rest.
+@budget(max_heap_allocs: 0)
+pub fn MotionTrace.assert_clean(tr: ui.engine.MotionTrace, target: f32, eps: f32) -> ui.engine.Clean {
+    trace_check(tr, target, eps, false)
+}
+
+/// Like `assert_clean`, but allows intentional overshoot on bouncy springs (`reversals` stays `0`)
+/// while still catching pops, non-finite samples, rapid three-step jiggles, and unsettled endings.
+@budget(max_heap_allocs: 0)
+pub fn MotionTrace.assert_bouncy(tr: ui.engine.MotionTrace, target: f32, eps: f32) -> ui.engine.Clean {
+    trace_check(tr, target, eps, true)
+}
+
+/// Counts frames strictly after `settle_ns` that are non-finite or farther than `eps` from `target`.
+@budget(max_heap_allocs: 0)
+pub fn MotionTrace.late_frames(tr: ui.engine.MotionTrace, target: f32, eps: f32, settle_ns: u64) -> u64 {
+    let late: u64 = 0u64
+    for k in 0..tr.x.len() {
+        if tr.t_ns[k] > settle_ns {
+            let x = tr.x[k]
+            if !std.f32.is_finite(x) || (x - target).abs() > eps { late = late + 1u64 }
+        }
+    }
+    late
+}

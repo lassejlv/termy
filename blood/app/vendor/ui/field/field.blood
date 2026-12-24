@@ -1,0 +1,268 @@
+/// One single-line editor. Store the field, not a second copy of its text.
+/// Selection is directional, in UTF-8 bytes, and always lands between graphemes.
+/// Marked text lives outside the committed value until the IME commits it.
+namespace ui
+
+@derive(Eq, Show, Copy)
+pub enum FieldAction {
+    Pass
+    Handled
+    Changed
+    Copy
+    Cut
+    Paste
+}
+
+@derive(Copy)
+pub struct FieldSelection {
+    anchor: u64 = 0
+    caret: u64 = 0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn FieldSelection.start(s: FieldSelection) -> u64 {
+    if s.anchor < s.caret { s.anchor } else { s.caret }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn FieldSelection.end(s: FieldSelection) -> u64 {
+    if s.anchor > s.caret { s.anchor } else { s.caret }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn FieldSelection.empty(s: FieldSelection) -> bool { s.anchor == s.caret }
+
+@derive(Eq, Copy)
+enum FieldEdit { Separate, Typing, Backspace, Delete }
+
+struct FieldUndo {
+    value: str
+    selection: FieldSelection
+}
+
+struct FieldStack {
+    entries: std.VecDeque<FieldUndo> = std.VecDeque.new<FieldUndo>()
+    bytes: u64 = 0
+}
+
+pub struct TextField {
+    read_only: bool = false
+    // AppKit may send a preedit clear immediately before the commit.
+    ended_preedit: bool = false
+    value: str = ""
+    rev: u64 = 0
+    selection: FieldSelection = FieldSelection {}
+    /// Display-only replacement for the selected range, with its own IME clause.
+    marked_line: str = ""
+    marked: FieldSelection = FieldSelection {}
+    clause: FieldSelection = FieldSelection {}
+    undo_stack: FieldStack = FieldStack {}
+    redo_stack: FieldStack = FieldStack {}
+    group: FieldEdit = FieldEdit.Separate
+    last_edit_ns: u64 = 0
+    pointer: FieldPointer = FieldPointer {}
+    line: FieldLine = FieldLine {}
+}
+
+/// A single undo history cannot retain an unbounded number of large pastes.
+pub const FIELD_HISTORY_BYTES: u64 = 1_048_576
+const FIELD_HISTORY_COUNT: u64 = 64
+const FIELD_GROUP_NS: u64 = 750_000_000
+
+fn FieldStack.remember(mut stack: FieldStack, value: str, selection: FieldSelection) {
+    if value.len > FIELD_HISTORY_BYTES {
+        stack.entries.clear()
+        stack.bytes = 0
+        return
+    }
+    while stack.entries.len() >= FIELD_HISTORY_COUNT || stack.bytes + value.len > FIELD_HISTORY_BYTES {
+        let .Some(oldest) = stack.entries.pop_front() else { break }
+        stack.bytes -= oldest.value.len
+    }
+    stack.entries.push_back(FieldUndo { value: value.clone(), selection })
+    stack.bytes += value.len
+}
+
+fn FieldStack.take(mut stack: FieldStack) -> Option<FieldUndo> {
+    let .Some(item) = stack.entries.pop_back() else { return .None }
+    stack.bytes -= item.value.len
+    .Some(move item)
+}
+
+/// Newlines and tabs become spaces. CRLF is one break. Keep meaningful runs
+/// of spaces and Unicode format characters (notably ZWJ and variation selectors).
+pub fn field_single_line(text: str) -> str {
+    let out: str = ""
+    std.text.reserve(mut out, text.len)
+    let at: u64 = 0
+    let cr = false
+    while at < text.len {
+        let c = std.text.decode_char(text, at)
+        at += c.len
+        if c.c == '\n' && cr { cr = false; continue }
+        cr = c.c == '\r'
+        if cr || c.c == '\n' || c.c == '\t' || c.c == 0x2028 || c.c == 0x2029 || c.c == 0x85 {
+            out.push(" ")
+        } else if c.c >= 32 && (c.c < 127 || c.c >= 160) {
+            out.push_char(c.c)
+        }
+    }
+    out
+}
+
+/// Reset is a new document. The previous document cannot leak through Undo.
+pub fn TextField.set(mut f: TextField, text: str) {
+    f.rev += 1
+    f.value = field_single_line(text)
+    f.selection = FieldSelection { anchor: f.value.len, caret: f.value.len }
+    f.undo_stack = FieldStack {}
+    f.redo_stack = FieldStack {}
+    f.blur()
+    f.line = FieldLine {}
+}
+
+pub fn TextField.selected(f: TextField) -> str {
+    f.value[f.selection.start()..f.selection.end()].clone()
+}
+
+@budget(max_heap_allocs: 0)
+fn field_boundary(s: str, at: u64, forward: bool) -> u64 {
+    ui.doc.boundary(s, at, if forward { .After } else { .Before })
+}
+
+pub fn TextField.unmark(mut f: TextField) {
+    if f.marked_line.len == 0 { return }
+    f.marked_line = ""
+    f.marked = FieldSelection {}
+    f.clause = FieldSelection {}
+    f.line.dirty = true
+}
+
+pub fn TextField.blur(mut f: TextField) {
+    f.unmark()
+    f.group = .Separate
+    f.ended_preedit = false
+    f.pointer = FieldPointer {}
+}
+
+fn field_place(mut f: TextField, anchor: u64, caret: u64) {
+    f.unmark()
+    f.group = .Separate
+    f.ended_preedit = false
+    f.selection = FieldSelection { anchor, caret }
+}
+
+/// Arbitrary caller offsets, including those inside a surrogate's UTF-8
+/// encoding or an emoji sequence, snap down before any slice is taken.
+pub fn TextField.select(mut f: TextField, anchor: u64, caret: u64) {
+    let a = field_boundary(f.value, anchor, false)
+    let b = field_boundary(f.value, caret, false)
+    field_place(mut f, a, b)
+}
+
+pub fn TextField.select_all(mut f: TextField) {
+    let end = f.value.len
+    field_place(mut f, 0, end)
+}
+
+fn field_splice(s: str, lo: u64, hi: u64, text: str) -> str {
+    let out: str = ""
+    std.text.reserve(mut out, s.len - (hi - lo) + text.len)
+    out.push(s[0..lo])
+    out.push(text)
+    out.push(s[hi..s.len])
+    out
+}
+
+pub fn TextField.preedit(mut f: TextField, text: str, start: u64, end: u64) {
+    if f.read_only { return }
+    f.ended_preedit = f.marked_line.len > 0
+    f.unmark()
+    f.group = .Separate
+    let clean = field_single_line(text)
+    if clean.len == 0 { return }
+    let lo = f.selection.start()
+    f.marked_line = field_splice(f.value, lo, f.selection.end(), clean)
+    f.marked = FieldSelection { anchor: lo, caret: lo + clean.len }
+    f.clause = FieldSelection {
+        anchor: lo + field_boundary(clean, start, false),
+        caret: lo + field_boundary(clean, end, false),
+    }
+    f.line.dirty = true
+}
+
+fn field_edit(mut f: TextField, lo: u64, hi: u64, text: str, kind: FieldEdit, ns: u64) -> FieldAction {
+    if f.read_only { return .Handled }
+    f.unmark()
+    f.ended_preedit = false
+    if lo == hi && text.len == 0 { return .Handled }
+    if f.value[lo..hi] == text {
+        field_place(mut f, hi, hi)
+        return .Handled
+    }
+    let merge = kind != .Separate && f.group == kind && f.selection.empty()
+        && ns >= f.last_edit_ns && ns - f.last_edit_ns <= FIELD_GROUP_NS
+    if !merge { f.undo_stack.remember(f.value, f.selection) }
+    f.redo_stack = FieldStack {}
+    f.group = kind
+    f.last_edit_ns = ns
+    f.value = field_splice(f.value, lo, hi, text)
+    f.rev += 1
+    // A joiner or regional indicator can merge both sides of the edit.
+    let caret = field_boundary(f.value, lo + text.len, true)
+    f.selection = FieldSelection { anchor: caret, caret }
+    f.pointer = FieldPointer {}
+    f.line.dirty = true
+    .Changed
+}
+
+/// A paste is a single undo step, even if it contains only one character.
+/// An empty or rejected clipboard must never erase the selection.
+pub fn TextField.paste(mut f: TextField, text: str) -> FieldAction {
+    let clean = field_single_line(text)
+    if clean.len == 0 { return .Handled }
+    let s = f.selection
+    field_edit(mut f, s.start(), s.end(), clean, .Separate, 0)
+}
+
+/// Call only after the host successfully copies `selected()` to the clipboard.
+pub fn TextField.cut(mut f: TextField) -> FieldAction {
+    let s = f.selection
+    field_edit(mut f, s.start(), s.end(), "", .Separate, 0)
+}
+
+/// Insert typed text or a whole IME commit, never just its first scalar.
+pub fn TextField.commit(mut f: TextField, text: str, ns: u64) -> FieldAction {
+    if f.read_only { return .Handled }
+    let composed = f.marked_line.len > 0 || f.ended_preedit
+    f.ended_preedit = false
+    f.unmark()
+    let clean = field_single_line(text)
+    if clean.len == 0 { return .Handled }
+    let s = f.selection
+    let kind = if composed || clean.next_grapheme(0) < clean.len { FieldEdit.Separate } else { FieldEdit.Typing }
+    field_edit(mut f, s.start(), s.end(), clean, kind, ns)
+}
+
+/// Commit an IME replacement as its own undo step, even when it is a single
+/// grapheme or transient composition lived in window ephemera rather than `marked_line`.
+pub fn TextField.commit_ime(mut f: TextField, text: str, ns: u64) -> FieldAction {
+    if f.read_only { return .Handled }
+    f.group = .Separate
+    f.ended_preedit = true
+    f.commit(text, ns)
+}
+
+fn field_history(mut f: TextField, redo: bool) -> FieldAction {
+    if f.read_only { return .Handled }
+    f.blur()
+    let item = if redo { f.redo_stack.take() } else { f.undo_stack.take() }
+    let .Some(snapshot) = item else { return .Handled }
+    if redo { f.undo_stack.remember(f.value, f.selection) }
+    else { f.redo_stack.remember(f.value, f.selection) }
+    f.selection = snapshot.selection
+    f.value = move snapshot.value
+    f.rev += 1
+    f.line.dirty = true
+    .Changed
+}

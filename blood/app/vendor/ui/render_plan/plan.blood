@@ -1,0 +1,348 @@
+namespace ui.render_plan
+
+/// One slot's binding. A retired generation keeps its leases until the last fence lands.
+@derive(Copy)
+struct Binding { texture: Texture, retired: bool }
+
+/// One distinct (submission, texture) use, held until that submission's fence completes.
+@derive(Copy)
+struct Use { fence: Fence, texture: Texture }
+
+/// Reserved for every lease the tracker may hold at once: retiring generations, outstanding
+/// submissions and distinct (submission, texture) uses. Only construction allocates.
+pub struct Leases {
+    priv epoch: u64
+    priv bindings: Vec<Binding>
+    priv flights: Vec<Fence>
+    priv uses: Vec<Use>
+    priv texture_cap: u64
+    priv flight_cap: u64
+    priv use_cap: u64
+    priv next_gen: u64
+    priv next_serial: u64
+}
+
+pub fn Leases.new(textures: u64, flights: u64, uses: u64) -> Leases {
+    Leases {
+        epoch: std.sync.next_unique_id()
+        bindings: Vec.with_capacity(textures)
+        flights: Vec.with_capacity(flights)
+        uses: Vec.with_capacity(uses)
+        texture_cap: textures
+        flight_cap: flights
+        use_cap: uses
+        next_gen: 1
+        next_serial: 1
+    }
+}
+
+/// The index of the live (unretired) binding naming exactly this texture, if any.
+fn live_binding(bindings: Vec<Binding>, texture: Texture) -> Option<u64> {
+    for i in 0..bindings.len() {
+        let b = bindings[i]
+        if !b.retired && b.texture == texture { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether some live binding already owns this slot.
+fn slot_live(bindings: Vec<Binding>, slot: u32) -> bool {
+    for i in 0..bindings.len() {
+        let b = bindings[i]
+        if !b.retired && b.texture.slot == slot { return true }
+    }
+    false
+}
+
+/// Whether `uses[from..]` already records this texture.
+priv fn held_from(uses: Vec<Use>, from: u64, texture: Texture) -> bool {
+    for i in from..uses.len() {
+        if uses[i].texture == texture { return true }
+    }
+    false
+}
+
+/// Forget every use recorded under this fence, compacting in place.
+fn drop_uses(mut l: Leases, fence: Fence) {
+    let n = l.uses.len()
+    let k: u64 = 0
+    for i in 0..n {
+        if l.uses[i].fence != fence {
+            if k < i { l.uses.swap(k, i) }
+            k += 1
+        }
+    }
+    l.uses.truncate(k)
+}
+
+/// Bind a slot that no live binding owns. Generation and serial numbers are never reused.
+pub fn Leases.bind(mut l: Leases, slot: u32, device_gen: u64) -> Option<Texture> {
+    if l.bindings.len() >= l.texture_cap || l.next_gen == std.u64.MAX { return .None }
+    if slot_live(l.bindings, slot) { return .None }
+    let gen = l.next_gen
+    l.next_gen = gen + 1
+    let texture = Texture { slot, epoch: l.epoch, gen, device_gen }
+    l.bindings.push(Binding { texture, retired: false })
+    .Some(texture)
+}
+
+/// Retire the exact live generation once. Retiring anything else changes nothing.
+pub fn Leases.retire(mut l: Leases, texture: Texture) -> bool {
+    let found = live_binding(l.bindings, texture)
+    match found {
+        .Some(i) => {
+            l.bindings[i] = Binding { texture, retired: true }
+            true
+        }
+        .None => false
+    }
+}
+
+/// Take one retired, unreferenced generation exactly once, freeing its reservation.
+pub fn Leases.reclaim(mut l: Leases) -> Option<Texture> {
+    for i in 0..l.bindings.len() {
+        let b = l.bindings[i]
+        if b.retired {
+            let busy = held_from(l.uses, 0, b.texture)
+            if !busy {
+                let _ = try l.bindings.remove(i)
+                return .Some(b.texture)
+            }
+        }
+    }
+    .None
+}
+
+/// Consume one exact, outstanding (epoch, device_gen, serial). Stale and duplicate callbacks are inert.
+pub fn Leases.complete(mut l: Leases, fence: Fence) -> bool {
+    for i in 0..l.flights.len() {
+        if l.flights[i] == fence {
+            let _ = try l.flights.remove(i)
+            drop_uses(mut l, fence)
+            return true
+        }
+    }
+    false
+}
+
+/// Every dependency names an earlier pass. A pass reading itself is feedback, and reading a
+/// later pass is a forward read, so no multi-pass cycle can validate.
+fn check_edge(from: u64, to: u64, n: u64) fails { PlanError } {
+    if to >= n { fail PlanError.MissingPass }
+    if to == from { fail PlanError.Feedback }
+    if to > from { fail PlanError.ForwardRead }
+}
+
+/// A color input must name an earlier pass that already produced readable color. A
+/// multisampled scene that has not been resolved, and a pass with no color output, are not.
+fn require_color(passes: [Pass], index: u64) fails { PlanError } {
+    match passes[index] {
+        .Color => ()
+        .Glass { color: _, backdrop: _ } => ()
+        .Glyphs { color: _, atlas: _ } => ()
+        .External { color: _, texture: _ } => ()
+        .Composite { color: _, source: _ } => ()
+        .Resolve { scene: _ } => ()
+        .Scene { depth: _, samples } => {
+            if samples != 1 { fail PlanError.Unresolved }
+        }
+        .Atlas => fail PlanError.Unresolved
+        .Depth { samples: _ } => fail PlanError.Unresolved
+        .Backdrop { color: _ } => fail PlanError.Unresolved
+        .Present { color: _ } => fail PlanError.Unresolved
+    }
+}
+
+/// An external input names exactly one live binding minted on the plan's device.
+fn require_texture(leases: Leases, texture: Texture, device_gen: u64) fails { PlanError } {
+    if texture.device_gen != device_gen { fail PlanError.StaleTexture }
+    if live_binding(leases.bindings, texture) is .None { fail PlanError.StaleTexture }
+}
+
+/// Each Scene names an earlier Depth with the same positive sample count.
+fn check_scene(passes: [Pass], at: u64, depth: u64, samples: u32) fails { PlanError } {
+    check_edge(at, depth, passes.len())?
+    if samples == 0 { fail PlanError.DepthMismatch }
+    if passes[depth] is .Depth { samples: actual } {
+        if actual != samples { fail PlanError.DepthMismatch }
+    } else {
+        fail PlanError.DepthMismatch
+    }
+}
+
+/// A Resolve names an earlier multisampled Scene and resolves it exactly once.
+fn check_resolve(passes: [Pass], at: u64, scene: u64) fails { PlanError } {
+    check_edge(at, scene, passes.len())?
+    if passes[scene] is .Scene { depth: _, samples } {
+        if samples < 2 { fail PlanError.Unresolved }
+    } else {
+        fail PlanError.Unresolved
+    }
+    for k in 0..at {
+        if passes[k] is .Resolve { scene: earlier } {
+            if earlier.index.to_u64() == scene { fail PlanError.Unresolved }
+        }
+    }
+}
+
+/// A glass reads its exact color and a Backdrop that captured that same color, not a sibling.
+fn check_glass(passes: [Pass], at: u64, color: u64, backdrop: u64) fails { PlanError } {
+    check_edge(at, color, passes.len())?
+    check_edge(at, backdrop, passes.len())?
+    require_color(passes, color)?
+    if passes[backdrop] is .Backdrop { color: captured } {
+        if captured.index.to_u64() != color { fail PlanError.BadBackdrop }
+    } else {
+        fail PlanError.BadBackdrop
+    }
+}
+
+/// Glyphs read an earlier atlas.
+fn check_glyphs(passes: [Pass], at: u64, color: u64, atlas: u64) fails { PlanError } {
+    check_edge(at, color, passes.len())?
+    check_edge(at, atlas, passes.len())?
+    require_color(passes, color)?
+    if !(passes[atlas] is .Atlas) { fail PlanError.BadAtlas }
+}
+
+/// A composite reads two earlier resolved colors.
+fn check_composite(passes: [Pass], at: u64, color: u64, source: u64) fails { PlanError } {
+    check_edge(at, color, passes.len())?
+    check_edge(at, source, passes.len())?
+    require_color(passes, color)?
+    require_color(passes, source)?
+}
+
+/// Check one pass's own inputs, in declaration order, after the edges make the indices safe.
+fn check_pass(passes: [Pass], at: u64, device_gen: u64, leases: Leases) fails { PlanError } {
+    match passes[at] {
+        .Color => ()
+        .Atlas => ()
+        .Depth { samples } => {
+            if samples == 0 { fail PlanError.DepthMismatch }
+        }
+        .Scene { depth, samples } => check_scene(passes, at, depth.index.to_u64(), samples)?
+        .Resolve { scene } => check_resolve(passes, at, scene.index.to_u64())?
+        .Backdrop { color } => {
+            let input = color.index.to_u64()
+            check_edge(at, input, passes.len())?
+            require_color(passes, input)?
+        }
+        .Glass { color, backdrop } => {
+            check_glass(passes, at, color.index.to_u64(), backdrop.index.to_u64())?
+        }
+        .Glyphs { color, atlas } => {
+            check_glyphs(passes, at, color.index.to_u64(), atlas.index.to_u64())?
+        }
+        .External { color, texture } => {
+            let input = color.index.to_u64()
+            check_edge(at, input, passes.len())?
+            require_color(passes, input)?
+            require_texture(leases, texture, device_gen)?
+        }
+        .Composite { color, source } => {
+            check_composite(passes, at, color.index.to_u64(), source.index.to_u64())?
+        }
+        .Present { color } => {
+            let input = color.index.to_u64()
+            check_edge(at, input, passes.len())?
+            require_color(passes, input)?
+        }
+    }
+}
+
+/// Exactly one Present, at the end.
+fn check_present_shape(passes: [Pass], n: u64) fails { PlanError } {
+    if n == 0 { fail PlanError.BadPresent }
+    let count: u64 = 0
+    for i in 0..n {
+        if passes[i] is .Present { color: _ } { count += 1 }
+    }
+    if count != 1 { fail PlanError.BadPresent }
+    if !(passes[n - 1] is .Present { color: _ }) { fail PlanError.BadPresent }
+}
+
+/// Count later Scenes naming `depth`, stopping once a duplicate is seen (`check_edge`
+/// already ruled out indices `<= depth`).
+fn scenes_on(passes: [Pass], depth: u64) -> u64 {
+    let count: u64 = 0
+    let start = depth + 1
+    for i in start..passes.len() {
+        if passes[i] is .Scene { depth: target, samples: _ } {
+            if target.index.to_u64() == depth {
+                count += 1
+                if count > 1 { return count }
+            }
+        }
+    }
+    count
+}
+
+/// Return 1 once a later Resolve names `scene`, else 0 (`check_resolve` already ruled
+/// out indices `<= scene` and duplicate resolves).
+fn resolves_on(passes: [Pass], scene: u64) -> u64 {
+    let start = scene + 1
+    for i in start..passes.len() {
+        if passes[i] is .Resolve { scene: target } {
+            if target.index.to_u64() == scene { return 1 }
+        }
+    }
+    0
+}
+
+/// Pair every Depth with one Scene and resolve every multisampled Scene once. This runs after
+/// the specific edge errors so an invalid dependency is never reported as an unused producer.
+fn check_pairing(passes: [Pass], n: u64) fails { PlanError } {
+    for i in 0..n {
+        match passes[i] {
+            .Depth { samples: _ } => {
+                if scenes_on(passes, i) != 1 { fail PlanError.DepthMismatch }
+            }
+            .Scene { depth: _, samples } => {
+                if samples > 1 && resolves_on(passes, i) != 1 { fail PlanError.Unresolved }
+            }
+            .Color => ()
+            .Atlas => ()
+            .Resolve { scene: _ } => ()
+            .Backdrop { color: _ } => ()
+            .Glass { color: _, backdrop: _ } => ()
+            .Glyphs { color: _, atlas: _ } => ()
+            .External { color: _, texture: _ } => ()
+            .Composite { color: _, source: _ } => ()
+            .Present { color: _ } => ()
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn validate_passes(passes: [Pass], device_gen: u64, leases: Leases) fails { PlanError } {
+    let n: u64 = passes.len()
+    check_present_shape(passes, n)?
+    for i in 0..n { check_pass(passes, i, device_gen, leases)? }
+    check_pairing(passes, n)?
+}
+
+/// Preflight flight capacity, then record every distinct external dependency under a fresh
+/// fence. Truncates partial entries on use-table overflow so a failure leaves `uses`, `flights`,
+/// and `next_serial` untouched without allocating.
+@budget(max_heap_allocs: 0)
+pub fn record_submission(mut l: Leases, passes: [Pass], device_gen: u64) -> Fence fails { PlanError } {
+    if l.flights.len() >= l.flight_cap || l.next_serial == std.u64.MAX { fail .Capacity }
+    let serial = l.next_serial
+    let fence = Fence { epoch: l.epoch, device_gen, serial }
+    let base = l.uses.len()
+    for i in 0..passes.len() {
+        if passes[i] is .External { color: _, texture } {
+            if !held_from(l.uses, base, texture) {
+                if l.uses.len() >= l.use_cap {
+                    l.uses.truncate(base)
+                    fail .Capacity
+                }
+                l.uses.push(Use { fence, texture })
+            }
+        }
+    }
+    l.next_serial = serial + 1
+    l.flights.push(fence)
+    fence
+}

@@ -1,0 +1,249 @@
+/// Theme-aware horizontal range slider and pure value-mapping helpers over `ui.View`.
+namespace ui.kit
+
+priv const SLIDER_DEFAULT_WIDTH: f32 = 180.0
+priv const SLIDER_HEIGHT: f32 = 24.0
+priv const SLIDER_TRACK_H: f32 = 4.0
+priv const SLIDER_THUMB_SIZE: f32 = 16.0
+priv const SLIDER_DISABLED_OPACITY: f32 = 0.45
+priv const SLIDER_DEFAULT_STEP_FRAC: f64 = 0.01
+priv const SLIDER_PAGE_STEPS: i64 = 10
+
+/// Range, stepping, width, and enabled configuration for [[slider]] and its pure helpers.
+@derive(Eq, Show, Copy)
+pub struct SliderSpec {
+    pub min: f32 = 0.0
+    pub max: f32 = 1.0
+    pub step: f32 = 0.0
+    pub width: f32 = 180.0
+    pub disabled: bool = false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slider_norm_zero(value: f32) -> f32 {
+    if value == 0.0 { 0.0 } else { value }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slider_bounds(spec: SliderSpec) -> (f32, f32) {
+    let min_ok = std.f32.is_finite(spec.min)
+    let max_ok = std.f32.is_finite(spec.max)
+    if !min_ok && !max_ok { return (0.0, 0.0) }
+    if !min_ok {
+        let b = slider_norm_zero(spec.max)
+        return (b, b)
+    }
+    if !max_ok {
+        let b = slider_norm_zero(spec.min)
+        return (b, b)
+    }
+    let lo = slider_norm_zero(spec.min)
+    if spec.max <= spec.min { return (lo, lo) }
+    (lo, slider_norm_zero(spec.max))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slider_width(width: f32) -> f32 {
+    if !std.f32.is_finite(width) || width <= 0.0 {
+        SLIDER_DEFAULT_WIDTH
+    } else {
+        std.num.max<f32>(ui.nonneg_f32(width), SLIDER_THUMB_SIZE)
+    }
+}
+
+/// Clamps `value` into the finite range of `spec`.
+///
+/// `NaN` and `-inf` map to the lower bound; `+inf` maps to the upper bound.
+/// Degenerate ranges (`min >= max`) collapse to `min`; non-finite bounds collapse to
+/// the finite bound or `0.0`.
+@budget(max_heap_allocs: 0)
+pub fn slider_clamp(value: f32, spec: SliderSpec) -> f32 {
+    let (lo, hi) = slider_bounds(spec)
+    if !std.f32.is_finite(value) {
+        return if value > 0.0 { hi } else { lo }
+    }
+    if value <= lo { return lo }
+    if value >= hi { return hi }
+    slider_norm_zero(value)
+}
+
+/// Clamps `value` into `spec` and snaps it to the nearest multiple of `spec.step` from `spec.min`.
+///
+/// When `spec.step <= 0` or is non-finite, returns `slider_clamp(value, spec)` unchanged.
+@budget(max_heap_allocs: 0)
+pub fn slider_snap(value: f32, spec: SliderSpec) -> f32 {
+    let clamped = slider_clamp(value, spec)
+    let (lo, hi) = slider_bounds(spec)
+    if hi <= lo { return lo }
+    if !std.f32.is_finite(spec.step) || !(spec.step > 0.0) { return clamped }
+    let lo64 = lo.to_f64()
+    let step64 = spec.step.to_f64()
+    let ticks = std.f64.round((clamped.to_f64() - lo64) / step64)
+    let snapped = lo64 + ticks * step64
+    if !std.f64.is_finite(snapped) { return clamped }
+    slider_clamp(snapped.to_f32(), spec)
+}
+
+/// Maps `value` into `[0.0, 1.0]` across `spec`'s range.
+///
+/// Returns `0.0` when `min >= max`, on `NaN`, or when bounds are non-finite.
+@budget(max_heap_allocs: 0)
+pub fn slider_ratio(value: f32, spec: SliderSpec) -> f32 {
+    let (lo, hi) = slider_bounds(spec)
+    let span = hi.to_f64() - lo.to_f64()
+    if !(span > 0.0) || !std.f64.is_finite(span) { return 0.0 }
+    let clamped = slider_clamp(value, spec)
+    let ratio = ((clamped.to_f64() - lo.to_f64()) / span).to_f32()
+    ui.clamp01(ratio)
+}
+
+/// Maps a normalized `ratio` in `[0.0, 1.0]` back into `spec`'s range, clamping and snapping.
+@budget(max_heap_allocs: 0)
+pub fn slider_from_ratio(ratio: f32, spec: SliderSpec) -> f32 {
+    let (lo, hi) = slider_bounds(spec)
+    if hi <= lo { return lo }
+    let r = ui.clamp01(ratio)
+    let raw = (lo.to_f64() + (hi.to_f64() - lo.to_f64()) * r.to_f64()).to_f32()
+    slider_snap(raw, spec)
+}
+
+/// Advances `value` by `delta` steps (using `spec.step`, or 1% of the span when `spec.step <= 0`
+/// or non-finite), then snaps and clamps to `spec`.
+@budget(max_heap_allocs: 0)
+pub fn slider_step_by(value: f32, delta: i64, spec: SliderSpec) -> f32 {
+    let (lo, hi) = slider_bounds(spec)
+    let lo64 = lo.to_f64()
+    let hi64 = hi.to_f64()
+    let span = hi64 - lo64
+    if !(span > 0.0) || !std.f64.is_finite(span) { return lo }
+    let base = slider_clamp(value, spec)
+    if delta == 0 { return slider_snap(base, spec) }
+    let inc = if std.f32.is_finite(spec.step) && spec.step > 0.0 {
+        spec.step.to_f64()
+    } else {
+        span * SLIDER_DEFAULT_STEP_FRAC
+    }
+    let shifted = base.to_f64() + delta.to_f64() * inc
+    let bounded = if !std.f64.is_finite(shifted) {
+        if delta > 0 { hi64 } else { lo64 }
+    } else if shifted <= lo64 {
+        lo64
+    } else if shifted >= hi64 {
+        hi64
+    } else {
+        shifted
+    }
+    slider_snap(bounded.to_f32(), spec)
+}
+
+/// Renders a themed horizontal slider with a track, active fill, and circular thumb.
+///
+/// The caller owns `value`. Non-positive or non-finite `spec.width` defaults to `180.0` pt.
+/// When enabled, pointer press and drag continuously jump/scrub along the track (via `View.on_drag`,
+/// clamping outside the track bounds), and keyboard/accessibility activation of `key/action` steps
+/// forward by one increment. While enabled and `key/action` holds focus, `Left`/`Down` and
+/// `Right`/`Up` step by one increment, `PageDown`/`PageUp` step by ten, and `Home`/`End` jump
+/// to the bounds. When `spec.disabled` is true, renders at reduced opacity with `ui.DISABLED` and
+/// binds no message routes.
+pub fn slider<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    value: f32,
+    spec: SliderSpec,
+    theme: ui.tokens.Theme,
+    on_change: |f32| -> Msg,
+) {
+    let t = kit_theme(theme)
+    let width = slider_width(spec.width)
+    let ratio = slider_ratio(value, spec)
+    let travel = width - SLIDER_THUMB_SIZE
+    let thumb_x = travel * ratio
+    let fill_w = if ratio > 0.0 { thumb_x + SLIDER_THUMB_SIZE * 0.5 } else { 0.0 }
+    let pct = std.f32.round(ratio * 100.0).to_u64()
+    let track_color = t.subtle.with_alpha(0.32)
+    let fill_color = t.accent
+    let thumb_bg = if theme is .Dark { t.text } else { t.bg }
+    let thumb_border = t.subtle.with_alpha(0.40)
+    let root_st = v.style(ui.Style {
+        opacity: if spec.disabled { SLIDER_DISABLED_OPACITY } else { 1.0 }
+    })
+    v.stack(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: SLIDER_HEIGHT }, style: root_st }, |mut v| {
+        let focus_owner = if spec.disabled {
+            let dis_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+            v.col("action", ui.Box { w: .Fill, h: .Fill, style: dis_st }, |mut v| {
+                v.describe_u64(ui.DISABLED, pct)
+            })
+            ui.NO_KEY
+        } else {
+            let owner = v.scope_id().child("action")
+            let inc_msg = on_change(slider_step_by(value, 1, spec))
+            let dec_msg = on_change(slider_step_by(value, -1, spec))
+            let page_inc = on_change(slider_step_by(value, SLIDER_PAGE_STEPS, spec))
+            let page_dec = on_change(slider_step_by(value, -SLIDER_PAGE_STEPS, spec))
+            let min_msg = on_change(slider_from_ratio(0.0, spec))
+            let max_msg = on_change(slider_from_ratio(1.0, spec))
+            let action_st = v.style(ui.Style {
+                font: ui.Font.sized(0.0, 0u8)
+                bg: .Some(ui.Color.clear())
+                pad: ui.Insets.zero()
+            })
+            v.button_box("action", label, .Fill, .Fill, action_st, inc_msg.clone())
+            v.describe_u64(0u8, pct)
+            v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                if ev.kind is .Cancel { return .None }
+                let span = ev.rect.w - SLIDER_THUMB_SIZE
+                let r = if span > 0.0 {
+                    (ev.x - ev.rect.x - SLIDER_THUMB_SIZE * 0.5) / span
+                } else {
+                    0.0
+                }
+                let next = slider_from_ratio(r, spec)
+                if next == value { .None } else { .Some(on_change(next)) }
+            })
+            v.on_key(.Left, ui.Mods {}, dec_msg.clone())
+            v.on_key(.Down, ui.Mods {}, move dec_msg)
+            v.on_key(.Right, ui.Mods {}, inc_msg.clone())
+            v.on_key(.Up, ui.Mods {}, move inc_msg)
+            v.on_key(.PageDown, ui.Mods {}, move page_dec)
+            v.on_key(.PageUp, ui.Mods {}, move page_inc)
+            v.on_key(.Home, ui.Mods {}, move min_msg)
+            v.on_key(.End, ui.Mods {}, move max_msg)
+            owner
+        }
+        v.stack("visual", ui.Box.fill(), |mut v| {
+            v.decorative()
+            v.row("track_row", ui.Box { w: .Fill, h: .Fill, align: .Center }, |mut v| {
+                let track_st = v.style(ui.Style {
+                    corners: .Capsule
+                    bg: .Some(track_color)
+                    clip_children: true
+                })
+                v.row("track", ui.Box { w: .Fill, h: .Fixed { pt: SLIDER_TRACK_H }, style: track_st }, |mut v| {
+                    let fill_st = v.style(ui.Style {
+                        corners: .Capsule
+                        bg: .Some(fill_color)
+                        opacity: if ratio > 0.0 { 1.0 } else { 0.0 }
+                    })
+                    v.col("fill", ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fill_st }, |mut _v| {})
+                })
+            })
+            let thumb_row_st = v.style(ui.Style {
+                pad: ui.Insets { left: thumb_x, top: 0.0, right: travel - thumb_x, bottom: 0.0 }
+            })
+            v.row("thumb_row", ui.Box { w: .Fill, h: .Fill, align: .Center, style: thumb_row_st }, |mut v| {
+                let thumb_st = v.style(ui.Style {
+                    corners: .Circle
+                    bg: .Some(thumb_bg)
+                    border_w: 1.0
+                    border: .Some(thumb_border)
+                    shadow_blur: 2.0
+                    shadow_dy: 0.5
+                    shadow_alpha: 0.24
+                    focus_for: focus_owner
+                })
+                v.col("thumb", ui.Box { w: .Fixed { pt: SLIDER_THUMB_SIZE }, h: .Fixed { pt: SLIDER_THUMB_SIZE }, style: thumb_st }, |mut _v| {})
+            })
+        })
+    })
+}

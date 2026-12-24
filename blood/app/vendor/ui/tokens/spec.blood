@@ -1,0 +1,272 @@
+/// Value-type theme specification (`ThemeSpec`), built-in presets, flat spacing/radius/border
+/// design scales, and WCAG 2.1 relative-luminance / contrast helpers. Pure, zero-allocation,
+/// and independent of rendering or host capabilities.
+namespace ui.tokens
+
+priv const RGB_MASK: u32 = 0x00ff_ffffu32
+
+/// Runtime theme palette using packed `0xRRGGBB` sRGB entries.
+/// Non-`Copy` at 68 bytes (above the 64-byte `large_copy_struct` limit, matching `ui.Box`); parameters borrow by default.
+/// - `tones`: indexed by `Tone.slot()` (`0=Sunken, 1=Base, 2=Raised, 3=Overlay, 4=Selected`).
+/// - `inks`: indexed by `Ink.row()` (`0=Text, 1=Quiet, 2=Faint, 3=Accent, 4=Link, 5=Ok, 6=Warn, 7=Danger`).
+/// - `border_alpha`: border opacity in `0.0..=1.0`.
+pub struct ThemeSpec {
+    tones: [u32; 5],
+    inks: [u32; 8],
+    is_dark: bool,
+    border_rgb: u32,
+    border_alpha: f32,
+    focus_rgb: u32,
+}
+
+/// Spacing scale in logical points (or host-defined layout units).
+pub const SPACE_XS: f32 = 4.0
+pub const SPACE_SM: f32 = 8.0
+pub const SPACE_MD: f32 = 12.0
+pub const SPACE_LG: f32 = 16.0
+pub const SPACE_XL: f32 = 24.0
+pub const SPACE_2XL: f32 = 32.0
+
+/// Corner-radius scale in logical points.
+pub const RADIUS_NONE: f32 = 0.0
+pub const RADIUS_SM: f32 = 4.0
+pub const RADIUS_MD: f32 = 6.0
+pub const RADIUS_LG: f32 = 8.0
+pub const RADIUS_XL: f32 = 12.0
+
+/// Stroke-width scale for hairlines and keyboard focus rings, in logical points.
+pub const BORDER_HAIRLINE: f32 = 1.0
+pub const BORDER_FOCUS: f32 = 2.0
+
+@budget(max_heap_allocs: 0)
+priv fn theme_spec_from_rows(
+    tone_rows: [ToneRow; 5],
+    ink_rows: [InkRow; 8],
+    is_dark: bool,
+    border_rgb: u32,
+    border_alpha: f32,
+) -> ThemeSpec {
+    ThemeSpec {
+        tones: [
+            tone_rows[0].rgb,
+            tone_rows[1].rgb,
+            tone_rows[2].rgb,
+            tone_rows[3].rgb,
+            tone_rows[4].rgb,
+        ],
+        inks: [
+            ink_rows[0].rgb,
+            ink_rows[1].rgb,
+            ink_rows[2].rgb,
+            ink_rows[3].rgb,
+            ink_rows[4].rgb,
+            ink_rows[5].rgb,
+            ink_rows[6].rgb,
+            ink_rows[7].rgb,
+        ],
+        is_dark,
+        border_rgb,
+        border_alpha,
+        focus_rgb: ink_rows[3].rgb,
+    }
+}
+
+/// The default dark theme, reading every RGB directly from `DARK_TONES` and `DARK_INKS`.
+@budget(max_heap_allocs: 0)
+pub fn ThemeSpec.dark() -> ThemeSpec {
+    theme_spec_from_rows(DARK_TONES, DARK_INKS, true, 0xffffff, 0.12)
+}
+
+/// The default light theme, reading every RGB directly from `LIGHT_TONES` and `LIGHT_INKS`.
+@budget(max_heap_allocs: 0)
+pub fn ThemeSpec.light() -> ThemeSpec {
+    theme_spec_from_rows(LIGHT_TONES, LIGHT_INKS, false, 0x000000, 0.12)
+}
+
+/// Pure zero-chroma neutral charcoal ramp (`R == G == B` for all five surfaces and grey inks).
+/// Every non-`Faint` ink meets WCAG AA (`>= 4.5:1`) on `Base` and `Raised`; `Faint` meets AA
+/// large/UI (`>= 3.0:1`) on every surface.
+@budget(max_heap_allocs: 0)
+pub fn ThemeSpec.neutral_dark() -> ThemeSpec {
+    ThemeSpec {
+        tones: [0x0c0c0c, 0x111111, 0x161616, 0x1d1d1d, 0x262626],
+        inks: [
+            0xe7e7e7,
+            0xa0a0a0,
+            0x767676,
+            0xd46a64,
+            0x9cb8d4,
+            0x8fbe94,
+            0xd4b27a,
+            0xe0918b,
+        ],
+        is_dark: true,
+        border_rgb: 0xffffff,
+        border_alpha: 0.12,
+        focus_rgb: 0xd46a64,
+    }
+}
+
+/// High-contrast dark theme over deep black surfaces with stronger border opacity and inks
+/// that meet WCAG AAA (`>= 7.0:1`) on `Base` and `Raised`.
+@budget(max_heap_allocs: 0)
+pub fn ThemeSpec.high_contrast_dark() -> ThemeSpec {
+    ThemeSpec {
+        tones: [0x000000, 0x0a0a0a, 0x141414, 0x1f1f1f, 0x2b2b2b],
+        inks: [
+            0xffffff,
+            0xd4d4d4,
+            0xa6a6a6,
+            0xff7b72,
+            0x79c0ff,
+            0x56d364,
+            0xe3b341,
+            0xffa198,
+        ],
+        is_dark: true,
+        border_rgb: 0xffffff,
+        border_alpha: 0.50,
+        focus_rgb: 0xff7b72,
+    }
+}
+
+/// Returns the built-in `ThemeSpec` matching `t`.
+@budget(max_heap_allocs: 0)
+pub fn ThemeSpec.from_theme(t: Theme) -> ThemeSpec {
+    match t {
+        Theme.Dark => ThemeSpec.dark()
+        Theme.Light => ThemeSpec.light()
+    }
+}
+
+/// Returns the built-in `ThemeSpec` for `t`.
+@budget(max_heap_allocs: 0)
+pub fn Theme.spec(t: Theme) -> ThemeSpec {
+    ThemeSpec.from_theme(t)
+}
+
+/// Packed `0xRRGGBB` surface colour for `tone`. `Tone.Inherit` resolves to `Tone.Base`.
+@budget(max_heap_allocs: 0)
+pub fn ThemeSpec.tone_rgb(s: ThemeSpec, tone: Tone) -> u32 {
+    s.tones[tone.slot()]
+}
+
+/// Packed `0xRRGGBB` ink colour for `ink`. `Ink.Title` resolves to `Ink.Text`, and
+/// `Ink.Code { tok }` resolves to the ink returned by `Tok.ink`.
+@budget(max_heap_allocs: 0)
+pub fn ThemeSpec.ink_rgb(s: ThemeSpec, ink: Ink) -> u32 {
+    s.inks[ink.row()]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn theme_spec_copy(s: ThemeSpec) -> ThemeSpec {
+    ThemeSpec {
+        tones: s.tones,
+        inks: s.inks,
+        is_dark: s.is_dark,
+        border_rgb: s.border_rgb,
+        border_alpha: s.border_alpha,
+        focus_rgb: s.focus_rgb,
+    }
+}
+
+/// Returns a copy of `s` with `tone`'s slot set to `rgb` (`Tone.Inherit` updates `Tone.Base`;
+/// bits above bit 23 are ignored).
+@budget(max_heap_allocs: 0)
+pub fn ThemeSpec.with_tone(s: ThemeSpec, tone: Tone, rgb: u32) -> ThemeSpec {
+    let tones: [u32; 5] = s.tones
+    tones[tone.slot()] = rgb & RGB_MASK
+    ThemeSpec { tones, ..theme_spec_copy(s) }
+}
+
+/// Returns a copy of `s` with `ink`'s slot set to `rgb` (`Ink.Title` updates `Ink.Text`;
+/// `Ink.Code { tok }` updates `Tok.ink`; bits above bit 23 are ignored). Does not modify `focus_rgb`.
+@budget(max_heap_allocs: 0)
+pub fn ThemeSpec.with_ink(s: ThemeSpec, ink: Ink, rgb: u32) -> ThemeSpec {
+    let inks: [u32; 8] = s.inks
+    inks[ink.row()] = rgb & RGB_MASK
+    ThemeSpec { inks, ..theme_spec_copy(s) }
+}
+
+/// Returns a copy of `s` with both `Ink.Accent` and `focus_rgb` set to `rgb`
+/// (bits above bit 23 are ignored).
+@budget(max_heap_allocs: 0)
+pub fn ThemeSpec.with_accent(s: ThemeSpec, rgb: u32) -> ThemeSpec {
+    let masked: u32 = rgb & RGB_MASK
+    let next: ThemeSpec = ThemeSpec.with_ink(s, Ink.Accent, masked)
+    ThemeSpec { focus_rgb: masked, ..next }
+}
+
+/// Returns a copy of `s` with `focus_rgb` set to `rgb` (bits above bit 23 are ignored).
+@budget(max_heap_allocs: 0)
+pub fn ThemeSpec.with_focus(s: ThemeSpec, rgb: u32) -> ThemeSpec {
+    ThemeSpec { focus_rgb: rgb & RGB_MASK, ..theme_spec_copy(s) }
+}
+
+/// Returns a copy of `s` with `border_rgb` (bits above bit 23 ignored) and `border_alpha` updated
+/// (`alpha` is clamped NaN-safely to `0.0..=1.0`, mapping non-positive values and `NaN` to `0.0`).
+@budget(max_heap_allocs: 0)
+pub fn ThemeSpec.with_border(s: ThemeSpec, rgb: u32, alpha: f32) -> ThemeSpec {
+    let clamped: f32 = if !(alpha > 0.0) { 0.0 } else if alpha >= 1.0 { 1.0 } else { alpha }
+    ThemeSpec { border_rgb: rgb & RGB_MASK, border_alpha: clamped, ..theme_spec_copy(s) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn linearize_srgb_channel(rgb: u32, shift: u32) -> f64 {
+    let c: f64 = ((rgb >> shift) & 255u32).to_f64() / 255.0
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        std.f64.pow((c + 0.055) / 1.055, 2.4)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn relative_luminance_f64(rgb: u32) -> f64 {
+    0.2126 * linearize_srgb_channel(rgb, 16u32)
+        + 0.7152 * linearize_srgb_channel(rgb, 8u32)
+        + 0.0722 * linearize_srgb_channel(rgb, 0u32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn contrast_ratio_f64(a: u32, b: u32) -> f64 {
+    let la: f64 = relative_luminance_f64(a)
+    let lb: f64 = relative_luminance_f64(b)
+    if la >= lb {
+        (la + 0.05) / (lb + 0.05)
+    } else {
+        (lb + 0.05) / (la + 0.05)
+    }
+}
+
+/// WCAG 2.1 relative luminance of a packed `0xRRGGBB` sRGB colour in `0.0..=1.0`
+/// (bits above bit 23 are ignored).
+@budget(max_heap_allocs: 0)
+pub fn relative_luminance(rgb: u32) -> f32 {
+    relative_luminance_f64(rgb).to_f32()
+}
+
+/// WCAG 2.1 contrast ratio `(hi + 0.05) / (lo + 0.05)` between two packed `0xRRGGBB` colours,
+/// returning a value in `1.0..=21.0`. Symmetric in `a` and `b`.
+@budget(max_heap_allocs: 0)
+pub fn contrast_ratio(a: u32, b: u32) -> f32 {
+    contrast_ratio_f64(a, b).to_f32()
+}
+
+/// Whether `fg` and `bg` meet WCAG 2.1 AA normal-text contrast (`>= 4.5:1`, evaluated in `f64`).
+@budget(max_heap_allocs: 0)
+pub fn meets_aa(fg: u32, bg: u32) -> bool {
+    contrast_ratio_f64(fg, bg) >= 4.5
+}
+
+/// Whether `fg` and `bg` meet WCAG 2.1 AA large-text / UI-component contrast (`>= 3.0:1`, evaluated in `f64`).
+@budget(max_heap_allocs: 0)
+pub fn meets_aa_large(fg: u32, bg: u32) -> bool {
+    contrast_ratio_f64(fg, bg) >= 3.0
+}
+
+/// Whether `fg` and `bg` meet WCAG 2.1 AAA normal-text contrast (`>= 7.0:1`, evaluated in `f64`).
+@budget(max_heap_allocs: 0)
+pub fn meets_aaa(fg: u32, bg: u32) -> bool {
+    contrast_ratio_f64(fg, bg) >= 7.0
+}

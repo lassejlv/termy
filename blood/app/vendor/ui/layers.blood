@@ -1,0 +1,1408 @@
+/// Pure layering, modal hit-floor, dismiss stack, focus scope stack, exact integer anchor
+/// resolution, and per-frame interned layout-option side table for `pkg/ui`.
+///
+/// Every item in this file is pure (`needs {}`), deterministic, and operates in exact signed
+/// `i64` `Pt64` units (1/64 logical point, matching `ui.tokens.Pt64` and `fenwick.blood`) with
+/// zero floating-point epsilon. All `Copy` structs stay at or below the 64-byte ceiling; all
+/// per-frame containers retain capacity across `reset` for zero warm-frame heap allocations.
+namespace ui
+
+/// Sentinel layer index representing no layer or no parent (matches `ui.NO_NODE`).
+pub const NO_LAYER: u32 = std.u32.MAX
+
+/// Default initial layer capacity reserved by `LayerPlan.new` and `DismissStack.new`.
+pub const DEFAULT_LAYER_CAP: u64 = 32u64
+
+/// Maximum nesting depth of `FocusScopeStack` (stored inline for zero heap allocations).
+pub const MAX_FOCUS_SCOPE_DEPTH: u64 = 32u64
+
+/// Unbounded upper size constraint for `LayoutOptions.max_w` and `LayoutOptions.max_h` (`i64.MAX`).
+pub const LAYOUT_UNBOUNDED: i64 = std.i64.MAX
+
+priv const LAYER_MERGE_THRESHOLD: u64 = 32u64
+priv const LAYER_MERGE_RUN: u64 = 16u64
+priv const LAYOUT_OPTS_LINEAR_LIMIT: u64 = 16u64
+priv const LAYOUT_OPTS_INIT_SLOTS: u64 = 64u64
+
+// --- 1. Layer tiers, spans, and ordered layer plan ---
+
+/// Ordered stacking tier for paint layers (`Base` at the bottom through `Toast` on top).
+///
+/// `Popover` and `Tooltip` sort above `Modal` so menus and popovers opened inside a modal stay
+/// visible and reachable above the modal's hit floor.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum LayerTier {
+    Base
+    Sticky
+    Overlay
+    Modal
+    Popover
+    Tooltip
+    Toast
+}
+
+/// All seven `LayerTier` values ordered by ascending `LayerTier.rank()`.
+pub const ALL_LAYER_TIERS: [ui.LayerTier; 7] = [
+    ui.LayerTier.Base,
+    ui.LayerTier.Sticky,
+    ui.LayerTier.Overlay,
+    ui.LayerTier.Modal,
+    ui.LayerTier.Popover,
+    ui.LayerTier.Tooltip,
+    ui.LayerTier.Toast,
+]
+
+/// Numeric stacking rank (`0..=6`) of `tier`, lowest painted first.
+@budget(max_heap_allocs: 0)
+pub fn LayerTier.rank(tier: ui.LayerTier) -> u8 {
+    match tier {
+        .Base => 0u8
+        .Sticky => 1u8
+        .Overlay => 2u8
+        .Modal => 3u8
+        .Popover => 4u8
+        .Tooltip => 5u8
+        .Toast => 6u8
+    }
+}
+
+/// Converts a numeric rank (`0..=6`) back to its `LayerTier`, or `.None` if out of range.
+@budget(max_heap_allocs: 0)
+pub fn LayerTier.from_rank(rank: u8) -> Option<ui.LayerTier> {
+    let i = rank.to_u64()
+    if i < 7u64 { .Some(ui.ALL_LAYER_TIERS[i]) } else { .None }
+}
+
+/// One contiguous command-stream layer segment (32 bytes, `Copy`).
+///
+/// Fields are ordered by descending alignment to keep layout tight. `parent` is `ui.NO_LAYER`
+/// for top-level spans, and `order` is a strictly monotonic tree-order tie-breaker assigned on
+/// push.
+@derive(Copy, Eq, Show)
+pub struct LayerSpan {
+    pub id: u32
+    pub parent: u32
+    pub cmd_start: u32
+    pub cmd_end: u32
+    pub clip_id: u32
+    pub owner_node: u32
+    pub order: u32
+    pub z_bias: i16
+    pub tier: ui.LayerTier
+    pub hit_floor: bool
+}
+
+/// Per-frame layer span collector and stable emit-order planner.
+///
+/// `spans` keeps layers strictly in push (tree) order and is never reordered. `finalize` closes
+/// any still-open spans and stably sorts an auxiliary `order` index buffer by
+/// `(tier.rank(), z_bias, order)`. `reset` retains all backing buffers so warm frames perform
+/// zero heap allocations.
+pub struct LayerPlan {
+    priv spans: Vec<ui.LayerSpan>
+    priv stack: Vec<u32>
+    priv order: Vec<u32>
+    priv scratch: Vec<u32>
+    priv next_order: u32 = 0u32
+    priv finalized: bool = false
+}
+
+/// Creates a `LayerPlan` preallocated for `DEFAULT_LAYER_CAP` (32) layers.
+pub fn LayerPlan.new() -> ui.LayerPlan {
+    ui.LayerPlan.with_capacity(ui.DEFAULT_LAYER_CAP)
+}
+
+/// Creates a `LayerPlan` preallocated for `cap` layers.
+///
+/// When `cap` exceeds the insertion-sort threshold, the merge-sort reuse buffer is also
+/// preallocated so even the first `finalize` makes zero heap allocations.
+pub fn LayerPlan.with_capacity(cap: u64) -> ui.LayerPlan {
+    let scratch = if cap > LAYER_MERGE_THRESHOLD {
+        Vec.filled(cap, 0u32)
+    } else {
+        Vec.new<u32>()
+    }
+    ui.LayerPlan {
+        spans: Vec.with_capacity(cap),
+        stack: Vec.with_capacity(cap),
+        order: Vec.with_capacity(cap),
+        scratch,
+    }
+}
+
+/// Reserves capacity for at least `extra` additional layers before a warm zero-alloc frame.
+pub fn LayerPlan.reserve(mut p: ui.LayerPlan, extra: u64) {
+    p.spans.reserve(extra)
+    p.stack.reserve(extra)
+    p.order.reserve(extra)
+    let want = std.u64.saturating_add(p.spans.len(), extra)
+    if want > LAYER_MERGE_THRESHOLD && p.scratch.len() < want {
+        let need = want - p.scratch.len()
+        p.scratch.reserve(need)
+        for _ in 0u64..need {
+            p.scratch.push(0u32)
+        }
+    }
+}
+
+/// Clears all recorded spans and open-stack entries while retaining buffer capacity.
+@budget(max_heap_allocs: 0)
+pub fn LayerPlan.reset(mut p: ui.LayerPlan) {
+    p.spans.clear()
+    p.stack.clear()
+    p.order.clear()
+    p.next_order = 0u32
+    p.finalized = false
+}
+
+/// Opens a new layer span starting at command index `cmd_pos` and returns its span index.
+///
+/// Returns `ui.NO_LAYER` without modifying the plan if `u32.MAX` spans are already recorded.
+/// Performs zero heap allocations once the plan has been warmed or pre-reserved for the layer
+/// count.
+pub fn LayerPlan.push_layer(
+    mut p: ui.LayerPlan,
+    tier: ui.LayerTier,
+    z_bias: i16,
+    clip_id: u32,
+    owner_node: u32,
+    hit_floor: bool,
+    cmd_pos: u32,
+) -> u32 {
+    let cur_len = p.spans.len()
+    if cur_len >= std.u32.MAX.to_u64() { return ui.NO_LAYER }
+    let parent = if p.stack.len() == 0u64 {
+        ui.NO_LAYER
+    } else {
+        p.stack[p.stack.len() - 1u64]
+    }
+    let ix = cur_len.to_u32()
+    let ord = p.next_order
+    p.next_order = std.u32.saturating_add(p.next_order, 1u32)
+    p.spans.push(ui.LayerSpan {
+        id: ix,
+        parent,
+        cmd_start: cmd_pos,
+        cmd_end: cmd_pos,
+        clip_id,
+        owner_node,
+        order: ord,
+        z_bias,
+        tier,
+        hit_floor,
+    })
+    p.stack.push(ix)
+    p.order.push(ix)
+    let next_len = p.spans.len()
+    if next_len > LAYER_MERGE_THRESHOLD && p.scratch.len() < next_len {
+        let need = next_len - p.scratch.len()
+        p.scratch.reserve(need)
+        for _ in 0u64..need {
+            p.scratch.push(0u32)
+        }
+    }
+    p.finalized = false
+    ix
+}
+
+/// Closes the innermost open layer span at `cmd_pos` (clamped to `>= cmd_start`).
+///
+/// Returns `false` cleanly if the open-layer stack is empty.
+@budget(max_heap_allocs: 0)
+pub fn LayerPlan.pop_layer(mut p: ui.LayerPlan, cmd_pos: u32) -> bool {
+    let d = p.stack.len()
+    if d == 0u64 { return false }
+    let ix = p.stack[d - 1u64].to_u64()
+    p.stack.truncate(d - 1u64)
+    let s = p.spans[ix]
+    let end = if cmd_pos < s.cmd_start { s.cmd_start } else { cmd_pos }
+    p.spans[ix] = ui.LayerSpan { cmd_end: end, ..s }
+    p.finalized = false
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn layer_span_before(a: ui.LayerSpan, b: ui.LayerSpan) -> bool {
+    let ra = a.tier.rank()
+    let rb = b.tier.rank()
+    if ra != rb { return ra < rb }
+    if a.z_bias != b.z_bias { return a.z_bias < b.z_bias }
+    a.order < b.order
+}
+
+@budget(max_heap_allocs: 0)
+priv fn layer_insertion_sort(spans: Vec<ui.LayerSpan>, mut order: Vec<u32>, lo: u64, hi: u64) {
+    if hi <= lo + 1u64 { return }
+    for i in (lo + 1u64)..hi {
+        let key_ix = order[i]
+        let key = spans[key_ix.to_u64()]
+        let j = i
+        while j > lo && layer_span_before(key, spans[order[j - 1u64].to_u64()]) {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = key_ix
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn layer_merge_runs(
+    spans: Vec<ui.LayerSpan>,
+    src: Vec<u32>,
+    mut dst: Vec<u32>,
+    lo: u64,
+    mid: u64,
+    hi: u64,
+) {
+    let i = lo
+    let j = mid
+    let k = lo
+    while i < mid && j < hi {
+        let li = src[i]
+        let ri = src[j]
+        if layer_span_before(spans[ri.to_u64()], spans[li.to_u64()]) {
+            dst[k] = ri
+            j += 1u64
+        } else {
+            dst[k] = li
+            i += 1u64
+        }
+        k += 1u64
+    }
+    while i < mid {
+        dst[k] = src[i]
+        i += 1u64
+        k += 1u64
+    }
+    while j < hi {
+        dst[k] = src[j]
+        j += 1u64
+        k += 1u64
+    }
+}
+
+/// Closes any remaining open spans at `cmd_len` (including an unpopped root) and stably sorts
+/// the emit-order index buffer by `(tier.rank(), z_bias, order)`.
+///
+/// Tree order in `spans` is never modified. Uses in-place insertion sort up to 32 layers and
+/// bottom-up merge sort over the pre-sized reuse buffer beyond that, with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn LayerPlan.finalize(mut p: ui.LayerPlan, cmd_len: u32) {
+    while p.stack.len() > 0u64 {
+        let _ = p.pop_layer(cmd_len)
+    }
+    let n = p.spans.len()
+    for i in 0u64..n {
+        p.order[i] = i.to_u32()
+    }
+    if n <= 1u64 {
+        p.finalized = true
+        return
+    }
+    if n <= LAYER_MERGE_THRESHOLD || p.scratch.len() < n {
+        layer_insertion_sort(p.spans, mut p.order, 0u64, n)
+        p.finalized = true
+        return
+    }
+    let start: u64 = 0u64
+    while start < n {
+        let rem = n - start
+        let end = start + if rem < LAYER_MERGE_RUN { rem } else { LAYER_MERGE_RUN }
+        layer_insertion_sort(p.spans, mut p.order, start, end)
+        start = end
+    }
+    let width = LAYER_MERGE_RUN
+    let in_scratch = false
+    while width < n {
+        let lo: u64 = 0u64
+        while lo < n {
+            let rem = n - lo
+            let mid = lo + if rem < width { rem } else { width }
+            let rem_hi = n - mid
+            let hi = mid + if rem_hi < width { rem_hi } else { width }
+            if in_scratch {
+                layer_merge_runs(p.spans, p.scratch, mut p.order, lo, mid, hi)
+            } else {
+                layer_merge_runs(p.spans, p.order, mut p.scratch, lo, mid, hi)
+            }
+            lo = hi
+        }
+        in_scratch = !in_scratch
+        width = width * 2u64
+    }
+    if in_scratch {
+        for i in 0u64..n {
+            p.order[i] = p.scratch[i]
+        }
+    }
+    p.finalized = true
+}
+
+/// Total number of recorded spans in tree (push) order.
+@budget(max_heap_allocs: 0)
+pub fn LayerPlan.len(p: ui.LayerPlan) -> u64 { p.spans.len() }
+
+/// Returns `true` iff no layer spans have been pushed since creation or `reset`.
+@budget(max_heap_allocs: 0)
+pub fn LayerPlan.is_empty(p: ui.LayerPlan) -> bool { p.spans.len() == 0u64 }
+
+/// Number of currently unclosed (open) layer spans on the push/pop stack.
+@budget(max_heap_allocs: 0)
+pub fn LayerPlan.depth(p: ui.LayerPlan) -> u64 { p.stack.len() }
+
+/// Returns `true` iff `finalize` has run with no subsequent `push_layer` or `pop_layer`.
+@budget(max_heap_allocs: 0)
+pub fn LayerPlan.is_finalized(p: ui.LayerPlan) -> bool { p.finalized }
+
+/// Span index of the innermost currently open layer, or `.None` when the stack is empty.
+@budget(max_heap_allocs: 0)
+pub fn LayerPlan.active_layer(p: ui.LayerPlan) -> Option<u32> {
+    let d = p.stack.len()
+    if d == 0u64 { .None } else { .Some(p.stack[d - 1u64]) }
+}
+
+/// Returns the span at tree (push) index `ix`, or `.None` if out of bounds.
+@budget(max_heap_allocs: 0)
+pub fn LayerPlan.span(p: ui.LayerPlan, ix: u32) -> Option<ui.LayerSpan> {
+    let i = ix.to_u64()
+    if i < p.spans.len() { .Some(p.spans[i]) } else { .None }
+}
+
+/// Number of spans available in emit order (`0` until `finalize` has been called).
+@budget(max_heap_allocs: 0)
+pub fn LayerPlan.sorted_len(p: ui.LayerPlan) -> u64 {
+    if p.finalized { p.order.len() } else { 0u64 }
+}
+
+/// Returns the span at emit-order position `i`, or `.None` if unfinalized or out of bounds.
+@budget(max_heap_allocs: 0)
+pub fn LayerPlan.sorted_span(p: ui.LayerPlan, i: u64) -> Option<ui.LayerSpan> {
+    if !p.finalized || i >= p.order.len() { return .None }
+    .Some(p.spans[p.order[i].to_u64()])
+}
+
+/// Returns the tree-order span index at emit-order position `i`, or `.None` if unavailable.
+@budget(max_heap_allocs: 0)
+pub fn LayerPlan.sorted_index(p: ui.LayerPlan, i: u64) -> Option<u32> {
+    if !p.finalized || i >= p.order.len() { return .None }
+    .Some(p.order[i])
+}
+
+/// Committed pointer hit-testing barrier derived from a finalized `LayerPlan` (16 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct HitFloor {
+    pub emit_ix: u32
+    pub layer_id: u32
+    pub owner_node: u32
+    pub active: bool
+}
+
+/// An inactive `HitFloor` that blocks nothing.
+@budget(max_heap_allocs: 0)
+pub fn HitFloor.none() -> ui.HitFloor {
+    ui.HitFloor { emit_ix: 0u32, layer_id: ui.NO_LAYER, owner_node: ui.NO_NODE, active: false }
+}
+
+/// Computes the topmost emit-order `hit_floor` layer in a finalized `LayerPlan`.
+///
+/// Returns `HitFloor.none()` if the plan is not finalized or no span sets `hit_floor: true`.
+@budget(max_heap_allocs: 0)
+pub fn HitFloor.from_plan(p: ui.LayerPlan) -> ui.HitFloor {
+    if !p.finalized { return ui.HitFloor.none() }
+    let i = p.order.len()
+    while i > 0u64 {
+        i -= 1u64
+        let s = p.spans[p.order[i].to_u64()]
+        if s.hit_floor {
+            return ui.HitFloor {
+                emit_ix: i.to_u32(),
+                layer_id: s.id,
+                owner_node: s.owner_node,
+                active: true,
+            }
+        }
+    }
+    ui.HitFloor.none()
+}
+
+/// Returns `true` iff emit-order slot `emit_ix` lies strictly below the active hit floor.
+@budget(max_heap_allocs: 0)
+pub fn HitFloor.blocks_emit(f: ui.HitFloor, emit_ix: u32) -> bool {
+    f.active && emit_ix < f.emit_ix
+}
+
+/// Returns `true` iff any active hit floor is present (blocking content beneath the layer stack).
+@budget(max_heap_allocs: 0)
+pub fn HitFloor.blocks_base(f: ui.HitFloor) -> bool { f.active }
+
+// --- 2. Fixed-point rectangle, anchor placement, and collision ---
+
+/// Exact signed fixed-point rectangle in `Pt64` units (1/64 pt; 32 bytes, `Copy`).
+///
+/// Edge helpers saturate at `i64.MIN`/`i64.MAX` and clamp negative extents to zero so callers
+/// never overflow or trap on extreme coordinates.
+@derive(Copy, Eq, Hash, Show)
+pub struct PtRect {
+    pub x: i64
+    pub y: i64
+    pub w: i64
+    pub h: i64
+}
+
+/// Constructs a `PtRect` from raw `i64` 1/64-pt coordinates and extents.
+@budget(max_heap_allocs: 0)
+pub fn PtRect.new(x: i64, y: i64, w: i64, h: i64) -> ui.PtRect {
+    ui.PtRect { x, y, w, h }
+}
+
+/// Constructs a `PtRect` from typed `ui.tokens.Pt64` values.
+@budget(max_heap_allocs: 0)
+pub fn PtRect.from_pt(
+    x: ui.tokens.Pt64,
+    y: ui.tokens.Pt64,
+    w: ui.tokens.Pt64,
+    h: ui.tokens.Pt64,
+) -> ui.PtRect {
+    ui.PtRect { x: x.raw, y: y.raw, w: w.raw, h: h.raw }
+}
+
+/// Zero-sized `PtRect` at the origin.
+@budget(max_heap_allocs: 0)
+pub fn PtRect.zero() -> ui.PtRect {
+    ui.PtRect { x: 0, y: 0, w: 0, h: 0 }
+}
+
+/// Returns `true` iff `w <= 0` or `h <= 0`.
+@budget(max_heap_allocs: 0)
+pub fn PtRect.is_empty(r: ui.PtRect) -> bool {
+    r.w <= 0 || r.h <= 0
+}
+
+/// Saturating trailing X edge (`x + max(w, 0)`).
+@budget(max_heap_allocs: 0)
+pub fn PtRect.right(r: ui.PtRect) -> i64 {
+    if r.w <= 0 { r.x } else { std.i64.saturating_add(r.x, r.w) }
+}
+
+/// Saturating trailing Y edge (`y + max(h, 0)`).
+@budget(max_heap_allocs: 0)
+pub fn PtRect.bottom(r: ui.PtRect) -> i64 {
+    if r.h <= 0 { r.y } else { std.i64.saturating_add(r.y, r.h) }
+}
+
+/// Exact overflow-free containment check against the half-open box `[x, x + w) x [y, y + h)`.
+@budget(max_heap_allocs: 0)
+pub fn PtRect.contains(r: ui.PtRect, px: i64, py: i64) -> bool {
+    if r.w <= 0 || r.h <= 0 || px < r.x || py < r.y { return false }
+    let dx = std.u64.wrapping_sub(px.to_u64(), r.x.to_u64())
+    let dy = std.u64.wrapping_sub(py.to_u64(), r.y.to_u64())
+    dx < r.w.to_u64() && dy < r.h.to_u64()
+}
+
+/// Twelve standard popup anchor placements around an anchor rectangle.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Placement {
+    Top
+    TopStart
+    TopEnd
+    Bottom
+    BottomStart
+    BottomEnd
+    Left
+    LeftStart
+    LeftEnd
+    Right
+    RightStart
+    RightEnd
+}
+
+/// All twelve `Placement` values in declaration order.
+pub const ALL_PLACEMENTS: [ui.Placement; 12] = [
+    ui.Placement.Top,
+    ui.Placement.TopStart,
+    ui.Placement.TopEnd,
+    ui.Placement.Bottom,
+    ui.Placement.BottomStart,
+    ui.Placement.BottomEnd,
+    ui.Placement.Left,
+    ui.Placement.LeftStart,
+    ui.Placement.LeftEnd,
+    ui.Placement.Right,
+    ui.Placement.RightStart,
+    ui.Placement.RightEnd,
+]
+
+/// Returns the opposite-side placement while preserving cross-axis alignment.
+@budget(max_heap_allocs: 0)
+pub fn Placement.flipped(p: ui.Placement) -> ui.Placement {
+    match p {
+        .Top => .Bottom
+        .TopStart => .BottomStart
+        .TopEnd => .BottomEnd
+        .Bottom => .Top
+        .BottomStart => .TopStart
+        .BottomEnd => .TopEnd
+        .Left => .Right
+        .LeftStart => .RightStart
+        .LeftEnd => .RightEnd
+        .Right => .Left
+        .RightStart => .LeftStart
+        .RightEnd => .LeftEnd
+    }
+}
+
+/// Anchor positioning and viewport collision specification (64 bytes, `Copy`).
+///
+/// Fields are ordered by descending alignment (`anchor`, `offset_main`, `offset_cross`, `margin`,
+/// then `placement`, `flip`, `shift`) to stay within 64 bytes.
+@derive(Copy, Eq, Show)
+pub struct AnchorSpec {
+    pub anchor: ui.PtRect
+    pub offset_main: i64
+    pub offset_cross: i64
+    pub margin: i64
+    pub placement: ui.Placement
+    pub flip: bool
+    pub shift: bool
+}
+
+/// Resolved popup origin, available inset-viewport space on the chosen side, and collision outcome
+/// returned by `resolve_anchor` (40 bytes, `Copy`).
+///
+/// `available_w` / `available_h` give the chosen-side main-axis space and the full margin-inset
+/// cross-axis span (assuming `shift: true` along the cross axis), saturated to `std.i64.MAX`.
+/// Because `x` / `y` are computed for the requested `popup_w` / `popup_h`, callers that clamp an
+/// oversized popup (especially on `Top*` / `Left*` placements or when `shift: true`) should call
+/// `resolve_anchor` again with the clamped extents so the origin stays aligned.
+@derive(Copy, Eq, Show)
+pub struct AnchorResult {
+    pub x: i64
+    pub y: i64
+    pub available_w: i64
+    pub available_h: i64
+    pub placement: ui.Placement
+    pub flipped: bool
+    pub shifted: bool
+    pub fits: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn anchor_clamp_i64(v: u64) -> i64 {
+    let cap = std.i64.MAX.to_u64()
+    if v > cap { std.i64.MAX } else { v.to_i64() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn anchor_span_u64(lo: i64, hi: i64) -> u64 {
+    if hi <= lo { 0u64 } else { std.u64.wrapping_sub(hi.to_u64(), lo.to_u64()) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn anchor_fits_span(pos: i64, size: i64, lo: i64, hi: i64) -> bool {
+    if size < 0 || lo > hi || pos < lo { return false }
+    anchor_span_u64(pos, hi) >= size.to_u64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn anchor_clamp_span(pos: i64, size: i64, lo: i64, hi: i64) -> i64 {
+    if size < 0 || lo > hi || anchor_span_u64(lo, hi) <= size.to_u64() { return lo }
+    let max_pos = std.i64.saturating_sub(hi, size)
+    if pos < lo { lo } else if pos > max_pos { max_pos } else { pos }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn anchor_is_vertical(p: ui.Placement) -> bool {
+    match p {
+        .Top | .TopStart | .TopEnd | .Bottom | .BottomStart | .BottomEnd => true
+        .Left | .LeftStart | .LeftEnd | .Right | .RightStart | .RightEnd => false
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn anchor_main_pos(
+    p: ui.Placement,
+    ax0: i64,
+    ay0: i64,
+    ax1: i64,
+    ay1: i64,
+    pw: i64,
+    ph: i64,
+    offset_main: i64,
+) -> i64 {
+    match p {
+        .Top | .TopStart | .TopEnd => std.i64.saturating_sub(std.i64.saturating_sub(ay0, ph), offset_main)
+        .Bottom | .BottomStart | .BottomEnd => std.i64.saturating_add(ay1, offset_main)
+        .Left | .LeftStart | .LeftEnd => std.i64.saturating_sub(std.i64.saturating_sub(ax0, pw), offset_main)
+        .Right | .RightStart | .RightEnd => std.i64.saturating_add(ax1, offset_main)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn anchor_main_space(
+    p: ui.Placement,
+    ax0: i64,
+    ay0: i64,
+    ax1: i64,
+    ay1: i64,
+    min_x: i64,
+    max_x: i64,
+    min_y: i64,
+    max_y: i64,
+    offset_main: i64,
+) -> u64 {
+    match p {
+        .Top | .TopStart | .TopEnd => {
+            let edge = std.i64.saturating_sub(ay0, offset_main)
+            anchor_span_u64(min_y, if edge < max_y { edge } else { max_y })
+        }
+        .Bottom | .BottomStart | .BottomEnd => {
+            let edge = std.i64.saturating_add(ay1, offset_main)
+            anchor_span_u64(if edge > min_y { edge } else { min_y }, max_y)
+        }
+        .Left | .LeftStart | .LeftEnd => {
+            let edge = std.i64.saturating_sub(ax0, offset_main)
+            anchor_span_u64(min_x, if edge < max_x { edge } else { max_x })
+        }
+        .Right | .RightStart | .RightEnd => {
+            let edge = std.i64.saturating_add(ax1, offset_main)
+            anchor_span_u64(if edge > min_x { edge } else { min_x }, max_x)
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn anchor_cross_pos(
+    p: ui.Placement,
+    ax0: i64,
+    ay0: i64,
+    ax1: i64,
+    ay1: i64,
+    aw: i64,
+    ah: i64,
+    pw: i64,
+    ph: i64,
+    offset_cross: i64,
+) -> i64 {
+    // `aw`, `ah`, `pw`, and `ph` are clamped to `[0, i64.MAX]`, so pairwise differences cannot
+    // overflow `i64` or equal `i64.MIN`.
+    let base = match p {
+        .TopStart | .BottomStart => ax0
+        .Top | .Bottom => std.i64.saturating_add(ax0, (aw - pw) / 2)
+        .TopEnd | .BottomEnd => std.i64.saturating_sub(ax1, pw)
+        .LeftStart | .RightStart => ay0
+        .Left | .Right => std.i64.saturating_add(ay0, (ah - ph) / 2)
+        .LeftEnd | .RightEnd => std.i64.saturating_sub(ay1, ph)
+    }
+    std.i64.saturating_add(base, offset_cross)
+}
+
+/// Resolves a popup's exact `Pt64` position relative to `spec.anchor` inside `viewport`.
+///
+/// Negative popup, anchor, viewport extents, and margins are clamped to zero. When `spec.flip`
+/// is enabled and the requested side does not fit inside the inset viewport, the placement flips
+/// to the opposite side if it fits or has strictly more available space. When `spec.shift` is
+/// enabled, the popup shifts along the cross-axis to remain within the viewport margin, and any
+/// popup wider/taller than the inset viewport clamps cleanly to the inset origin
+/// (`viewport.x + margin` / `viewport.y + margin`) without underflow or overflow.
+@budget(max_heap_allocs: 0)
+pub fn resolve_anchor(
+    spec: ui.AnchorSpec,
+    popup_w: i64,
+    popup_h: i64,
+    viewport: ui.PtRect,
+) -> ui.AnchorResult {
+    let pw = if popup_w > 0 { popup_w } else { 0 }
+    let ph = if popup_h > 0 { popup_h } else { 0 }
+    let aw = if spec.anchor.w > 0 { spec.anchor.w } else { 0 }
+    let ah = if spec.anchor.h > 0 { spec.anchor.h } else { 0 }
+    let vw = if viewport.w > 0 { viewport.w } else { 0 }
+    let vh = if viewport.h > 0 { viewport.h } else { 0 }
+    let margin = if spec.margin > 0 { spec.margin } else { 0 }
+
+    let vp_right = std.i64.saturating_add(viewport.x, vw)
+    let vp_bottom = std.i64.saturating_add(viewport.y, vh)
+    let min_x = std.i64.saturating_add(viewport.x, margin)
+    let max_x = std.i64.saturating_sub(vp_right, margin)
+    let min_y = std.i64.saturating_add(viewport.y, margin)
+    let max_y = std.i64.saturating_sub(vp_bottom, margin)
+
+    let ax0 = spec.anchor.x
+    let ay0 = spec.anchor.y
+    let ax1 = std.i64.saturating_add(ax0, aw)
+    let ay1 = std.i64.saturating_add(ay0, ah)
+
+    let vertical = anchor_is_vertical(spec.placement)
+    let main_size = if vertical { ph } else { pw }
+    let main_lo = if vertical { min_y } else { min_x }
+    let main_hi = if vertical { max_y } else { max_x }
+    let cross_size = if vertical { pw } else { ph }
+    let cross_lo = if vertical { min_x } else { min_y }
+    let cross_hi = if vertical { max_x } else { max_y }
+
+    let chosen = spec.placement
+    let main_pos = anchor_main_pos(chosen, ax0, ay0, ax1, ay1, pw, ph, spec.offset_main)
+    let flipped = false
+
+    if spec.flip && !anchor_fits_span(main_pos, main_size, main_lo, main_hi) {
+        let opp = chosen.flipped()
+        let opp_pos = anchor_main_pos(opp, ax0, ay0, ax1, ay1, pw, ph, spec.offset_main)
+        let cur_space = anchor_main_space(chosen, ax0, ay0, ax1, ay1, min_x, max_x, min_y, max_y, spec.offset_main)
+        let opp_space = anchor_main_space(opp, ax0, ay0, ax1, ay1, min_x, max_x, min_y, max_y, spec.offset_main)
+        if anchor_fits_span(opp_pos, main_size, main_lo, main_hi) || opp_space > cur_space {
+            chosen = opp
+            main_pos = opp_pos
+            flipped = true
+        }
+    }
+
+    let raw_cross = anchor_cross_pos(chosen, ax0, ay0, ax1, ay1, aw, ah, pw, ph, spec.offset_cross)
+    let cross_pos = raw_cross
+    let final_main = main_pos
+    let shifted = false
+
+    if spec.shift {
+        cross_pos = anchor_clamp_span(raw_cross, cross_size, cross_lo, cross_hi)
+        if main_lo > main_hi || anchor_span_u64(main_lo, main_hi) < main_size.to_u64() {
+            final_main = main_lo
+        }
+        shifted = cross_pos != raw_cross || final_main != main_pos
+    }
+
+    let x = if vertical { cross_pos } else { final_main }
+    let y = if vertical { final_main } else { cross_pos }
+    let fits = anchor_fits_span(x, pw, min_x, max_x) && anchor_fits_span(y, ph, min_y, max_y)
+    let chosen_main_avail = anchor_clamp_i64(anchor_main_space(chosen, ax0, ay0, ax1, ay1, min_x, max_x, min_y, max_y, spec.offset_main))
+    let chosen_cross_avail = anchor_clamp_i64(anchor_span_u64(cross_lo, cross_hi))
+    let available_w = if vertical { chosen_cross_avail } else { chosen_main_avail }
+    let available_h = if vertical { chosen_main_avail } else { chosen_cross_avail }
+    ui.AnchorResult { x, y, available_w, available_h, placement: chosen, flipped, shifted, fits }
+}
+
+// --- 3. Dismiss stack and focus scope stack ---
+
+/// Reason an active overlay layer was requested to dismiss.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DismissKind {
+    Escape
+    OutsidePointer
+    Backdrop
+    Programmatic
+}
+
+/// One active dismissible/barrier overlay entry in `DismissStack` (56 bytes, `Copy`).
+///
+/// Set `parent_id` on a portaled branch (such as a submenu, tooltip, or picker owned by another
+/// overlay) so pointer presses inside the branch never dismiss its ancestors even when tree order
+/// places the branch below an ancestor. `parent_id` resolves to the topmost matching `id` at or
+/// above the topmost `modal` entry (matching `DismissStack.remove`); any `modal` entry above the
+/// branch (including a modal ancestor) acts as a hard barrier that blocks hits and link walks.
+@derive(Copy, Eq, Show)
+pub struct DismissEntry {
+    pub bounds: ui.PtRect
+    pub id: u32
+    pub node: u32
+    pub parent_id: Option<u32> = .None
+    pub tier: ui.LayerTier
+    pub modal: bool
+    pub dismiss_on_escape: bool
+    pub dismiss_on_outside: bool
+}
+
+/// The `DismissKind` triggered by an outside pointer press on `entry` (`Backdrop` for modals,
+/// `OutsidePointer` otherwise).
+@budget(max_heap_allocs: 0)
+pub fn DismissEntry.outside_kind(entry: ui.DismissEntry) -> ui.DismissKind {
+    if entry.modal { .Backdrop } else { .OutsidePointer }
+}
+
+/// Active overlay stack ordered from bottom (index `0`) to top (index `len - 1`).
+///
+/// Query methods (`hit_blocked_below`, `on_escape`, `on_escape_key`, `on_pointer_down`, `collect_pointer_dismiss`)
+/// treat the topmost `modal` entry as a hard barrier: pointer hits, Escape, and outside clicks
+/// cannot penetrate behind it.
+pub struct DismissStack {
+    priv entries: Vec<ui.DismissEntry>
+}
+
+/// Creates a `DismissStack` preallocated for `DEFAULT_LAYER_CAP` entries.
+pub fn DismissStack.new() -> ui.DismissStack {
+    ui.DismissStack { entries: Vec.with_capacity(ui.DEFAULT_LAYER_CAP) }
+}
+
+/// Creates a `DismissStack` preallocated for `cap` entries.
+pub fn DismissStack.with_capacity(cap: u64) -> ui.DismissStack {
+    ui.DismissStack { entries: Vec.with_capacity(cap) }
+}
+
+/// Clears all entries while retaining backing capacity.
+@budget(max_heap_allocs: 0)
+pub fn DismissStack.reset(mut s: ui.DismissStack) {
+    s.entries.clear()
+}
+
+/// Pushes an overlay entry onto the top of the stack.
+pub fn DismissStack.push(mut s: ui.DismissStack, entry: ui.DismissEntry) {
+    s.entries.push(entry)
+}
+
+/// Removes and returns the topmost overlay entry, or `.None` when empty.
+@budget(max_heap_allocs: 0)
+pub fn DismissStack.pop(mut s: ui.DismissStack) -> Option<ui.DismissEntry> {
+    let n = s.entries.len()
+    if n == 0u64 { return .None }
+    let top = s.entries[n - 1u64]
+    s.entries.truncate(n - 1u64)
+    .Some(top)
+}
+
+/// Removes the topmost entry matching `id` while preserving bottom-to-top order.
+///
+/// Returns `true` if a matching entry was removed.
+@budget(max_heap_allocs: 0)
+pub fn DismissStack.remove(mut s: ui.DismissStack, id: u32) -> bool {
+    let n = s.entries.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if s.entries[i].id == id {
+            let k = i
+            while k + 1u64 < n {
+                s.entries[k] = s.entries[k + 1u64]
+                k += 1u64
+            }
+            s.entries.truncate(n - 1u64)
+            return true
+        }
+    }
+    false
+}
+
+/// Number of active entries on the stack.
+@budget(max_heap_allocs: 0)
+pub fn DismissStack.len(s: ui.DismissStack) -> u64 { s.entries.len() }
+
+/// Returns `true` iff the stack is empty.
+@budget(max_heap_allocs: 0)
+pub fn DismissStack.is_empty(s: ui.DismissStack) -> bool { s.entries.len() == 0u64 }
+
+/// Returns the entry at bottom-to-top index `ix`, or `.None` if out of bounds.
+@budget(max_heap_allocs: 0)
+pub fn DismissStack.get(s: ui.DismissStack, ix: u64) -> Option<ui.DismissEntry> {
+    if ix < s.entries.len() { .Some(s.entries[ix]) } else { .None }
+}
+
+/// Returns the topmost entry without removing it, or `.None` when empty.
+@budget(max_heap_allocs: 0)
+pub fn DismissStack.top(s: ui.DismissStack) -> Option<ui.DismissEntry> {
+    let n = s.entries.len()
+    if n == 0u64 { .None } else { .Some(s.entries[n - 1u64]) }
+}
+
+/// Stack index of the topmost modal barrier, or `.None` if no modal entry is active.
+@budget(max_heap_allocs: 0)
+pub fn DismissStack.hit_floor_index(s: ui.DismissStack) -> Option<u64> {
+    let i = s.entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.entries[i].modal { return .Some(i) }
+    }
+    .None
+}
+
+/// Returns `true` iff a modal entry sits strictly above stack index `layer_ix`.
+///
+/// Use `blocks_base()` to check whether base document content below index `0` is blocked.
+@budget(max_heap_allocs: 0)
+pub fn DismissStack.hit_blocked_below(s: ui.DismissStack, layer_ix: u64) -> bool {
+    if s.hit_floor_index() is .Some(floor) { layer_ix < floor } else { false }
+}
+
+/// Returns `true` iff any modal entry is active (blocking hits beneath the overlay stack).
+@budget(max_heap_allocs: 0)
+pub fn DismissStack.blocks_base(s: ui.DismissStack) -> bool {
+    s.hit_floor_index() is .Some(_)
+}
+
+/// Returns the `id` of the topmost overlay dismissed by Escape, or `.None`.
+///
+/// Traversal stops at the first `modal` entry even when that modal has
+/// `dismiss_on_escape: false`, preventing Escape from leaking to overlays behind it.
+@budget(max_heap_allocs: 0)
+pub fn DismissStack.on_escape(s: ui.DismissStack) -> Option<u32> {
+    let i = s.entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        let e = s.entries[i]
+        if e.dismiss_on_escape { return .Some(e.id) }
+        if e.modal { return .None }
+    }
+    .None
+}
+
+/// Like `on_escape`, suppressing dismissal while an IME composition (`composing == true`) is
+/// active so Escape cancels preedit instead of closing the overlay.
+@budget(max_heap_allocs: 0)
+pub fn DismissStack.on_escape_key(s: ui.DismissStack, composing: bool) -> Option<u32> {
+    if composing { .None } else { s.on_escape() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn DismissStack.top_hit_index(s: ui.DismissStack, x: i64, y: i64) -> Option<u64> {
+    let i = s.entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        let e = s.entries[i]
+        if e.bounds.contains(x, y) { return .Some(i) }
+        if e.modal { return .None }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn DismissStack.find_top_id_unblocked(s: ui.DismissStack, id: u32) -> Option<u64> {
+    let i = s.entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        let e = s.entries[i]
+        if e.id == id { return .Some(i) }
+        if e.modal { return .None }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn DismissStack.is_branch_ancestor(s: ui.DismissStack, ancestor_id: u32, child_ix: u64) -> bool {
+    let limit = s.entries.len()
+    if child_ix >= limit { return false }
+    let prev_ix = child_ix
+    let cur = s.entries[child_ix].parent_id
+    let steps: u64 = 0u64
+    while steps < limit {
+        let .Some(pid) = cur else { return false }
+        if pid == ancestor_id { return true }
+        let .Some(next_ix) = s.find_top_id_unblocked(pid) else { return false }
+        if next_ix == prev_ix || next_ix == child_ix { return false }
+        prev_ix = next_ix
+        cur = s.entries[next_ix].parent_id
+        steps += 1u64
+    }
+    false
+}
+
+/// Returns the `id` of the topmost overlay dismissed by a pointer press at `(x, y)`, or `.None`.
+///
+/// Walks top-to-bottom down to the topmost hit overlay (at or above any modal barrier) or modal
+/// floor (whose own `dismiss_on_outside` is still honored), skipping any entry linked as a
+/// `parent_id` ancestor of the hit overlay.
+@budget(max_heap_allocs: 0)
+pub fn DismissStack.on_pointer_down(s: ui.DismissStack, x: i64, y: i64) -> Option<u32> {
+    let hit = s.top_hit_index(x, y)
+    let i = s.entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if hit is .Some(h) && i == h { return .None }
+        let e = s.entries[i]
+        if e.dismiss_on_outside {
+            let keep = if hit is .Some(h) { s.is_branch_ancestor(e.id, h) } else { false }
+            if !keep { return .Some(e.id) }
+        }
+        if e.modal { return .None }
+    }
+    .None
+}
+
+/// Collects into `out` (top-to-bottom, cleared first) every overlay `id` dismissed by a pointer
+/// press at `(x, y)` down to the topmost hit overlay or modal floor, skipping any entry linked as
+/// a `parent_id` ancestor of the hit overlay, and returns the count.
+///
+/// Performs zero heap allocations when `out` has capacity for at least `s.len()` entries.
+pub fn DismissStack.collect_pointer_dismiss(
+    s: ui.DismissStack,
+    x: i64,
+    y: i64,
+    mut out: Vec<u32>,
+) -> u64 {
+    out.clear()
+    let hit = s.top_hit_index(x, y)
+    let i = s.entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if hit is .Some(h) && i == h { break }
+        let e = s.entries[i]
+        if e.dismiss_on_outside {
+            let keep = if hit is .Some(h) { s.is_branch_ancestor(e.id, h) } else { false }
+            if !keep { out.push(e.id) }
+        }
+        if e.modal { break }
+    }
+    out.len()
+}
+
+/// Focus-ownership scope pushed by a modal, dialog, or transient container (32 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct FocusScope {
+    pub id: u32
+    pub restore_node: Option<u32>
+    pub initial_node: Option<u32>
+    pub active_node: Option<u32>
+    pub trap: bool
+}
+
+priv const EMPTY_FOCUS_SCOPE: ui.FocusScope = ui.FocusScope {
+    id: 0u32,
+    restore_node: .None,
+    initial_node: .None,
+    active_node: .None,
+    trap: false,
+}
+
+/// Bounded inline stack of active `FocusScope`s (max depth `MAX_FOCUS_SCOPE_DEPTH`, 32).
+///
+/// Non-`Copy` (1,028+ bytes inline storage). Every operation runs with zero heap allocations.
+@derive(Eq)
+pub struct FocusScopeStack {
+    priv scopes: [ui.FocusScope; 32] = [EMPTY_FOCUS_SCOPE; 32]
+    priv count: u8 = 0u8
+}
+
+/// Creates an empty `FocusScopeStack`.
+@budget(max_heap_allocs: 0)
+pub fn FocusScopeStack.new() -> ui.FocusScopeStack {
+    ui.FocusScopeStack {}
+}
+
+/// Pushes `scope` onto the stack. Returns `false` cleanly if `MAX_FOCUS_SCOPE_DEPTH` is reached.
+@budget(max_heap_allocs: 0)
+pub fn FocusScopeStack.push(mut s: ui.FocusScopeStack, scope: ui.FocusScope) -> bool {
+    let n = s.count.to_u64()
+    if n >= ui.MAX_FOCUS_SCOPE_DEPTH { return false }
+    s.scopes[n] = scope
+    s.count = (n + 1u64).to_u8()
+    true
+}
+
+/// Pops the active scope and returns its `restore_node` (or `.None` if empty or unset).
+@budget(max_heap_allocs: 0)
+pub fn FocusScopeStack.pop(mut s: ui.FocusScopeStack) -> Option<u32> {
+    let n = s.count.to_u64()
+    if n == 0u64 { return .None }
+    let top = n - 1u64
+    let restore = s.scopes[top].restore_node
+    s.scopes[top] = EMPTY_FOCUS_SCOPE
+    s.count = top.to_u8()
+    restore
+}
+
+/// Pops and returns the entire topmost `FocusScope`, or `.None` when empty.
+@budget(max_heap_allocs: 0)
+pub fn FocusScopeStack.pop_scope(mut s: ui.FocusScopeStack) -> Option<ui.FocusScope> {
+    let n = s.count.to_u64()
+    if n == 0u64 { return .None }
+    let top = n - 1u64
+    let sc = s.scopes[top]
+    s.scopes[top] = EMPTY_FOCUS_SCOPE
+    s.count = top.to_u8()
+    .Some(sc)
+}
+
+/// Returns the topmost active `FocusScope`, or `.None` when empty.
+@budget(max_heap_allocs: 0)
+pub fn FocusScopeStack.active_scope(s: ui.FocusScopeStack) -> Option<ui.FocusScope> {
+    let n = s.count.to_u64()
+    if n == 0u64 { .None } else { .Some(s.scopes[n - 1u64]) }
+}
+
+/// Returns the topmost scope on the stack with `trap == true`, or `.None`.
+@budget(max_heap_allocs: 0)
+pub fn FocusScopeStack.trapped_scope(s: ui.FocusScopeStack) -> Option<ui.FocusScope> {
+    let i = s.count.to_u64()
+    while i > 0u64 {
+        i -= 1u64
+        if s.scopes[i].trap { return .Some(s.scopes[i]) }
+    }
+    .None
+}
+
+/// Returns `true` iff any active scope on the stack traps focus (an enclosing modal's trap is not
+/// bypassed by pushing a non-trapped scope above it).
+@budget(max_heap_allocs: 0)
+pub fn FocusScopeStack.is_trapped(s: ui.FocusScopeStack) -> bool {
+    s.trapped_scope() is .Some(_)
+}
+
+/// Updates `active_node` on the topmost scope. Returns `false` if the stack is empty.
+@budget(max_heap_allocs: 0)
+pub fn FocusScopeStack.set_active_node(mut s: ui.FocusScopeStack, node: Option<u32>) -> bool {
+    let n = s.count.to_u64()
+    if n == 0u64 { return false }
+    let top = n - 1u64
+    let sc = s.scopes[top]
+    s.scopes[top] = ui.FocusScope { active_node: node, ..sc }
+    true
+}
+
+/// Number of scopes currently on the stack (`0..=MAX_FOCUS_SCOPE_DEPTH`).
+@budget(max_heap_allocs: 0)
+pub fn FocusScopeStack.depth(s: ui.FocusScopeStack) -> u64 { s.count.to_u64() }
+
+/// Returns `true` iff no scopes are active.
+@budget(max_heap_allocs: 0)
+pub fn FocusScopeStack.is_empty(s: ui.FocusScopeStack) -> bool { s.count == 0u8 }
+
+/// Returns `true` iff the stack has reached `MAX_FOCUS_SCOPE_DEPTH`.
+@budget(max_heap_allocs: 0)
+pub fn FocusScopeStack.is_full(s: ui.FocusScopeStack) -> bool {
+    s.count.to_u64() >= ui.MAX_FOCUS_SCOPE_DEPTH
+}
+
+/// Clears all scopes from the stack.
+@budget(max_heap_allocs: 0)
+pub fn FocusScopeStack.reset(mut s: ui.FocusScopeStack) {
+    for i in 0u64..s.count.to_u64() {
+        s.scopes[i] = EMPTY_FOCUS_SCOPE
+    }
+    s.count = 0u8
+}
+
+// --- 4. Interned LayoutOptions side table ---
+
+/// Compact 4-byte handle into a `LayoutOptionsTable` (`ix == 0` is always default unbounded opts).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct LayoutOptionsId {
+    pub ix: u32
+}
+
+/// The default unbounded `LayoutOptionsId` (slot `0`).
+@budget(max_heap_allocs: 0)
+pub fn LayoutOptionsId.default_id() -> ui.LayoutOptionsId {
+    ui.LayoutOptionsId { ix: 0u32 }
+}
+
+/// Returns `true` iff `id` refers to slot `0` (default unbounded options).
+@budget(max_heap_allocs: 0)
+pub fn LayoutOptionsId.is_default(id: ui.LayoutOptionsId) -> bool {
+    id.ix == 0u32
+}
+
+/// Flex/flow wrapping mode for `LayoutOptions`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum LayoutWrap {
+    NoWrap
+    Wrap
+}
+
+/// Sticky-edge mode for `LayoutOptions` (distinct from `ui.Sticky` in `fenwick.blood`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum LayoutSticky {
+    None
+    Top
+    Bottom
+    Left
+    Right
+}
+
+/// Rare layout constraints kept off `ui.Box` in a per-frame interned side table (48 bytes, `Copy`).
+///
+/// Dimensions are signed `i64` `Pt64` units (1/64 pt). `aspect_num` and `aspect_den` encode an
+/// exact integer aspect ratio; `0` in either field disables the aspect constraint.
+@derive(Copy, Eq, Show)
+pub struct LayoutOptions {
+    pub min_w: i64 = 0
+    pub max_w: i64 = ui.LAYOUT_UNBOUNDED
+    pub min_h: i64 = 0
+    pub max_h: i64 = ui.LAYOUT_UNBOUNDED
+    pub aspect_num: u32 = 0u32
+    pub aspect_den: u32 = 0u32
+    pub wrap: ui.LayoutWrap = .NoWrap
+    pub sticky: ui.LayoutSticky = .None
+    pub positioned: bool = false
+}
+
+impl std.Default for ui.LayoutOptions {
+    fn default() -> ui.LayoutOptions { ui.LayoutOptions.default_options() }
+}
+
+/// Returns the canonical default unbounded `LayoutOptions` (stored at table slot `0`).
+@budget(max_heap_allocs: 0)
+pub fn LayoutOptions.default_options() -> ui.LayoutOptions {
+    ui.LayoutOptions {}
+}
+
+/// Returns `true` iff `o` equals the canonical default unbounded `LayoutOptions`.
+@budget(max_heap_allocs: 0)
+pub fn LayoutOptions.is_default(o: ui.LayoutOptions) -> bool {
+    o.min_w == 0
+        && o.max_w == ui.LAYOUT_UNBOUNDED
+        && o.min_h == 0
+        && o.max_h == ui.LAYOUT_UNBOUNDED
+        && o.aspect_num == 0u32
+        && o.aspect_den == 0u32
+        && o.wrap == .NoWrap
+        && o.sticky == .None
+        && !o.positioned
+}
+
+/// Returns `true` iff both `aspect_num` and `aspect_den` are non-zero.
+@budget(max_heap_allocs: 0)
+pub fn LayoutOptions.has_aspect(o: ui.LayoutOptions) -> bool {
+    o.aspect_num != 0u32 && o.aspect_den != 0u32
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn layout_opts_hash(o: ui.LayoutOptions) -> u64 {
+    let wrap_b: u64 = match o.wrap {
+        .NoWrap => 0u64
+        .Wrap => 1u64
+    }
+    let sticky_b: u64 = match o.sticky {
+        .None => 0u64
+        .Top => 1u64
+        .Bottom => 2u64
+        .Left => 3u64
+        .Right => 4u64
+    }
+    let pos_b: u64 = if o.positioned { 1u64 } else { 0u64 }
+    let flags = wrap_b | (sticky_b << 2u64) | (pos_b << 6u64)
+    let aspect = (o.aspect_num.to_u64() << 32u64) | o.aspect_den.to_u64()
+    let h = std.hash.mix64(o.min_w.to_u64() ^ 0x9E37_79B9_7F4A_7C15u64)
+    h = std.hash.mix64(h ^ o.max_w.to_u64())
+    h = std.hash.mix64(h ^ o.min_h.to_u64())
+    h = std.hash.mix64(h ^ o.max_h.to_u64())
+    h = std.hash.mix64(h ^ aspect)
+    std.hash.mix64(h ^ flags)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn layout_opts_next_pow2(min_slots: u64) -> u64 {
+    let cap = LAYOUT_OPTS_INIT_SLOTS
+    while cap < min_slots && cap < (1u64 << 34u64) {
+        cap = cap * 2u64
+    }
+    cap
+}
+
+/// Per-frame interning side table for `LayoutOptions`.
+///
+/// Slot `0` is always the default unbounded `LayoutOptions` and `intern` returns `LayoutOptionsId { ix: 0 }`
+/// immediately without probing. Up to 16 entries are deduplicated with a linear scan; beyond 16,
+/// a generation-stamped open-addressed hash table activates (`load <= 0.5`). `reset` retains
+/// capacity and advances the slot generation for zero warm-frame heap allocations.
+pub struct LayoutOptionsTable {
+    priv entries: Vec<ui.LayoutOptions>
+    priv slots: Vec<u64>
+    priv gen: u32 = 1u32
+}
+
+/// Creates a `LayoutOptionsTable` containing only slot `0` (default unbounded opts).
+pub fn LayoutOptionsTable.new() -> ui.LayoutOptionsTable {
+    ui.LayoutOptionsTable.with_capacity(LAYOUT_OPTS_LINEAR_LIMIT - 1u64)
+}
+
+/// Creates a `LayoutOptionsTable` preallocated for `cap` non-default entries.
+pub fn LayoutOptionsTable.with_capacity(cap: u64) -> ui.LayoutOptionsTable {
+    let want = std.u64.saturating_add(cap, 1u64)
+    let entries = Vec.with_capacity<ui.LayoutOptions>(want)
+    entries.push(ui.LayoutOptions.default_options())
+    let slots = if want > LAYOUT_OPTS_LINEAR_LIMIT {
+        Vec.filled(layout_opts_next_pow2(std.u64.saturating_mul(want, 2u64)), 0u64)
+    } else {
+        Vec.new<u64>()
+    }
+    ui.LayoutOptionsTable { entries, slots, gen: 1u32 }
+}
+
+/// Resets the table back to slot `0` (default opts) while retaining backing capacity.
+@budget(max_heap_allocs: 0)
+pub fn LayoutOptionsTable.reset(mut t: ui.LayoutOptionsTable) {
+    if t.entries.len() > 1u64 {
+        t.entries.truncate(1u64)
+    }
+    if t.slots.len() > 0u64 {
+        if t.gen == std.u32.MAX {
+            for slot in mut t.slots {
+                slot = 0u64
+            }
+            t.gen = 1u32
+        } else {
+            t.gen = t.gen + 1u32
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn LayoutOptionsTable.probe(t: ui.LayoutOptionsTable, options: ui.LayoutOptions) -> (u64, Option<u32>) {
+    let mask = t.slots.len() - 1u64
+    let tag = t.gen.to_u64() << 32u64
+    loop (p: u64 = layout_opts_hash(options) & mask, steps: u64 = 0u64) {
+        let v = t.slots[p]
+        if (v & 0xFFFF_FFFF_0000_0000u64) != tag || steps > mask {
+            break (p, .None)
+        }
+        let at = v & 0xFFFF_FFFFu64
+        if at < t.entries.len() && t.entries[at] == options {
+            break (p, .Some(at.to_u32()))
+        }
+        continue((p + 1u64) & mask, steps + 1u64)
+    }
+}
+
+priv fn LayoutOptionsTable.rehash(mut t: ui.LayoutOptionsTable, new_cap: u64) {
+    t.slots = Vec.filled(new_cap, 0u64)
+    t.gen = 1u32
+    let tag = 1u64 << 32u64
+    for i in 1u64..t.entries.len() {
+        let (p, _) = t.probe(t.entries[i])
+        t.slots[p] = tag | i
+    }
+}
+
+/// Interns `options`, returning its deduplicated `LayoutOptionsId`.
+///
+/// Default unbounded options return `LayoutOptionsId { ix: 0 }` immediately without probing.
+/// Fails closed to slot `0` if `u32.MAX` entries are already stored. Zero heap allocations once
+/// warmed or pre-sized with `with_capacity`.
+pub fn LayoutOptionsTable.intern(mut t: ui.LayoutOptionsTable, options: ui.LayoutOptions) -> ui.LayoutOptionsId {
+    if options.is_default() { return ui.LayoutOptionsId.default_id() }
+    if t.slots.len() == 0u64 {
+        for i in 1u64..t.entries.len() {
+            if t.entries[i] == options { return ui.LayoutOptionsId { ix: i.to_u32() } }
+        }
+        let ix = t.entries.len()
+        if ix >= std.u32.MAX.to_u64() { return ui.LayoutOptionsId.default_id() }
+        t.entries.push(options)
+        if t.entries.len() > LAYOUT_OPTS_LINEAR_LIMIT {
+            t.rehash(LAYOUT_OPTS_INIT_SLOTS)
+        }
+        return ui.LayoutOptionsId { ix: ix.to_u32() }
+    }
+    let (p, found) = t.probe(options)
+    if found is .Some(at) { return ui.LayoutOptionsId { ix: at } }
+    let ix = t.entries.len()
+    if ix >= std.u32.MAX.to_u64() { return ui.LayoutOptionsId.default_id() }
+    let slot = if std.u64.saturating_mul(ix + 1u64, 2u64) > t.slots.len() {
+        t.rehash(layout_opts_next_pow2(std.u64.saturating_mul(ix + 1u64, 2u64)))
+        let (np, _) = t.probe(options)
+        np
+    } else {
+        p
+    }
+    t.entries.push(options)
+    t.slots[slot] = (t.gen.to_u64() << 32u64) | ix
+    ui.LayoutOptionsId { ix: ix.to_u32() }
+}
+
+/// Looks up `id`, failing closed to `LayoutOptions.default_options()` if out of bounds.
+@budget(max_heap_allocs: 0)
+pub fn LayoutOptionsTable.get(t: ui.LayoutOptionsTable, id: ui.LayoutOptionsId) -> ui.LayoutOptions {
+    let i = id.ix.to_u64()
+    if i < t.entries.len() { t.entries[i] } else { ui.LayoutOptions.default_options() }
+}
+
+/// Total number of stored entries including slot `0` (always `>= 1`).
+@budget(max_heap_allocs: 0)
+pub fn LayoutOptionsTable.len(t: ui.LayoutOptionsTable) -> u64 { t.entries.len() }
+
+/// Returns `true` iff the open-addressed hash index is active (past the linear threshold).
+@budget(max_heap_allocs: 0)
+pub fn LayoutOptionsTable.is_hashed(t: ui.LayoutOptionsTable) -> bool { t.slots.len() > 0u64 }

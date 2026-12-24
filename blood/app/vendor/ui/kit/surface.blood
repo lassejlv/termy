@@ -1,0 +1,73 @@
+/// Hairline dividers, section headings, and raised surface containers over `ui.View`.
+namespace ui.kit
+
+@budget(max_heap_allocs: 0)
+fn kit_theme(theme: ui.tokens.Theme) -> ui.Theme {
+    match theme {
+        ui.tokens.Theme.Dark => ui.Theme.dark()
+        ui.tokens.Theme.Light => ui.Theme.light()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn kit_status_color(theme: ui.tokens.Theme, kind: FeedbackTone) -> ui.Color {
+    let rgb: u32 = match theme {
+        ui.tokens.Theme.Dark => match kind {
+            FeedbackTone.Info => 0x93baedu32
+            FeedbackTone.Ok => 0x7ccd8eu32
+            FeedbackTone.Warn => 0xe0ae57u32
+            FeedbackTone.Danger => 0xfb9890u32
+        }
+        ui.tokens.Theme.Light => match kind {
+            FeedbackTone.Info => 0x215da5u32
+            FeedbackTone.Ok => 0x206b38u32
+            FeedbackTone.Warn => 0x7e4f04u32
+            FeedbackTone.Danger => 0x8e3e3au32
+        }
+    }
+    ui.Color.from_rgb(rgb, 1.0)
+}
+
+priv fn divider<Msg>(mut v: ui.View<Msg>, key: str, w: ui.Sizing, h: ui.Sizing, theme: ui.tokens.Theme) {
+    let line = kit_theme(theme).subtle.with_alpha(0.22)
+    let st = v.style(ui.Style.plain().with_bg(line).with_corners(.Sharp))
+    v.col(key, ui.Box { w, h, style: st }, |mut v| {
+        v.decorative()
+    })
+}
+
+/// Emits a decorative horizontal 1 pt hairline spanning its parent's width.
+pub fn divider_h<Msg>(mut v: ui.View<Msg>, key: str, theme: ui.tokens.Theme) {
+    divider(mut v, key, .Fill, .Fixed { pt: 1.0 }, theme)
+}
+
+/// Emits a decorative vertical 1 pt hairline spanning its parent's height.
+pub fn divider_v<Msg>(mut v: ui.View<Msg>, key: str, theme: ui.tokens.Theme) {
+    divider(mut v, key, .Fixed { pt: 1.0 }, .Fill, theme)
+}
+
+/// Emits a quiet 11.5 pt medium section heading using the muted theme text color.
+pub fn section_heading<Msg>(mut v: ui.View<Msg>, key: str, title: str, theme: ui.tokens.Theme) {
+    let st = v.style(ui.Style.plain().with_font(ui.Font.sized(11.5, ui.FACE_MEDIUM)).with_color(kit_theme(theme).muted))
+    v.text(key, title, st)
+}
+
+/// Emits a content-hugging raised vertical card with uniform padding and optional rounding.
+@inline
+pub fn card<Msg>(mut v: ui.View<Msg>, key: str, pad: f32, gap: f32, radius: f32, theme: ui.tokens.Theme, body: |mut ui.View<Msg>| -> ()) {
+    let r = ui.nonneg_f32(radius)
+    let corners: ui.CornerShape = if r > 0.0 { .Rounded } else { .Sharp }
+    let st = v.style(ui.Style.plain().with_bg(kit_theme(theme).surface).with_radius(r).with_corners(corners).with_pad_all(pad))
+    v.col(key, ui.Box { h: .Hug, gap, style: st }) { mut v =>
+        body(mut v)
+    }
+}
+
+/// Emits a height-filling flat raised vertical panel with sharp corners.
+@inline
+pub fn panel<Msg>(mut v: ui.View<Msg>, key: str, pad: f32, gap: f32, theme: ui.tokens.Theme, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style.plain().with_bg(kit_theme(theme).surface).with_corners(.Sharp).with_pad_all(pad))
+    v.col(key, ui.Box { h: .Fill, gap, style: st }) { mut v =>
+        body(mut v)
+    }
+}

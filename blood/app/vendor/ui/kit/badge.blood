@@ -1,0 +1,65 @@
+/// Compact status badges and keyboard shortcut chips over `ui.View`.
+namespace ui.kit
+
+/// Semantic tone for a badge chip.
+@derive(Eq, Show, Copy)
+pub enum BadgeTone { Neutral, Accent, Ok, Warn, Danger, Link }
+
+priv fn tinted_badge(c: ui.Color) -> (ui.Color, ui.Color) {
+    (c.with_alpha(0.14), c)
+}
+
+priv fn badge_colors(theme: ui.tokens.Theme, tone: BadgeTone) -> (ui.Color, ui.Color) {
+    let t = kit_theme(theme)
+    match tone {
+        BadgeTone.Neutral => (t.border, t.muted)
+        BadgeTone.Accent => {
+            let fg: u32 = match theme {
+                ui.tokens.Theme.Dark => 0xf87171u32
+                ui.tokens.Theme.Light => 0xb91c1cu32
+            }
+            (t.accent.with_alpha(0.14), ui.Color.from_rgb(fg, 1.0))
+        }
+        BadgeTone.Ok => tinted_badge(kit_status_color(theme, .Ok))
+        BadgeTone.Warn => tinted_badge(kit_status_color(theme, .Warn))
+        BadgeTone.Danger => tinted_badge(kit_status_color(theme, .Danger))
+        BadgeTone.Link => tinted_badge(kit_status_color(theme, .Info))
+    }
+}
+
+/// Emits a themed inline badge chip wrapping `label`.
+pub fn badge<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: BadgeTone, theme: ui.tokens.Theme) {
+    let (bg, fg) = badge_colors(theme, tone)
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        radius: 4.0
+        corners: .Rounded
+        pad: ui.Insets.xy(6.0, 2.0)
+    })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Hug, align: .Center }, |mut v| {
+        let text_st = v.style(ui.Style {
+            font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+            color: .Some(fg)
+        })
+        v.text("label", label, text_st)
+    })
+}
+
+/// Emits a compact monospace keyboard shortcut chip with a subtle sunken surface and hairline border.
+pub fn kbd<Msg>(mut v: ui.View<Msg>, key: str, keys: str, theme: ui.tokens.Theme) {
+    let t = kit_theme(theme)
+    let st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        border: .Some(t.subtle.with_alpha(0.30))
+        border_w: 1.0
+        radius: 4.0
+        pad: ui.Insets.xy(5.0, 2.0)
+    })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Hug, align: .Center }, |mut v| {
+        let text_st = v.style(ui.Style {
+            font: ui.Font.sized(11.0, ui.FACE_MONO)
+            color: .Some(t.muted)
+        })
+        v.text("keys", keys, text_st)
+    })
+}

@@ -1,0 +1,1164 @@
+/// GPU & native host ABI structs (`@repr(C, nopad) @derive(abi.C, abi.Metal)`), pre-reserved
+/// frame instance buffers, and zero-allocation encoding from `ui` into Metal instances.
+namespace ui
+
+/// Linear sRGB RGBA color (straight alpha on input; premultiplied when encoded to GPU).
+@derive(Hash, Copy)
+pub struct Color {
+    r: f32
+    g: f32
+    b: f32
+    a: f32
+}
+
+impl std.Eq for Color {
+    @inline(always)
+    fn eq(a: Color, b: Color) -> bool { a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a }
+}
+
+@inline(always)
+pub fn Color.clear() -> ui.Color { ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } }
+
+/// Bit-exact linear sRGB `f32` values for `0..=255`, matching the IEC 61966-2-1 transfer
+/// curve evaluated via `std.f32.pow` (`s / 12.92` when `s <= 0.04045`, else
+/// `std.f32.pow((s + 0.055) / 1.055, 2.4)`). Verified exhaustively in `gpu_abi_tests.blood`.
+priv const SRGB_U8_TO_LINEAR: [f32; 256] = [
+    0.0, 3.03527e-4, 6.07054e-4, 9.10581e-4, 0.001214108, 0.001517635, 0.001821162, 0.0021246888,
+    0.002428216, 0.002731743, 0.00303527, 0.0033465356, 0.003676507, 0.004024717, 0.004391442, 0.0047769533,
+    0.005181517, 0.0056053917, 0.0060488326, 0.006512091, 0.00699541, 0.0074990317, 0.008023192, 0.008568125,
+    0.009134057, 0.009721218, 0.010329823, 0.010960094, 0.011612245, 0.012286487, 0.012983031, 0.013702081,
+    0.014443844, 0.015208514, 0.015996292, 0.016807375, 0.017641952, 0.018500218, 0.019382361, 0.020288562,
+    0.02121901, 0.022173883, 0.023153365, 0.02415763, 0.025186857, 0.026241222, 0.027320892, 0.028426038,
+    0.029556833, 0.03071344, 0.03189603, 0.033104762, 0.034339808, 0.035601314, 0.036889445, 0.038204364,
+    0.039546236, 0.0409152, 0.04231141, 0.043735027, 0.045186203, 0.046665084, 0.048171822, 0.049706563,
+    0.051269468, 0.052860655, 0.05448028, 0.056128494, 0.057805434, 0.05951124, 0.06124607, 0.06301003,
+    0.06480328, 0.06662595, 0.06847818, 0.07036011, 0.07227186, 0.07421358, 0.07618539, 0.07818743,
+    0.08021983, 0.082282715, 0.084376216, 0.086500466, 0.088655606, 0.09084173, 0.09305898, 0.095307484,
+    0.09758736, 0.09989874, 0.10224175, 0.10461649, 0.10702311, 0.10946172, 0.111932434, 0.11443538,
+    0.11697067, 0.119538434, 0.1221388, 0.12477184, 0.1274377, 0.13013649, 0.13286833, 0.13563335,
+    0.13843162, 0.1412633, 0.14412849, 0.14702728, 0.1499598, 0.15292616, 0.15592647, 0.15896086,
+    0.1620294, 0.16513222, 0.1682694, 0.1714411, 0.17464739, 0.17788841, 0.18116423, 0.18447499,
+    0.18782076, 0.19120167, 0.19461781, 0.1980693, 0.20155624, 0.2050787, 0.20863685, 0.21223073,
+    0.21586053, 0.21952623, 0.22322798, 0.22696589, 0.23074007, 0.23455065, 0.23839766, 0.2422812,
+    0.2462014, 0.25015837, 0.25415218, 0.2581829, 0.26225072, 0.26635566, 0.27049786, 0.27467737,
+    0.27889434, 0.2831488, 0.2874409, 0.2917707, 0.29613832, 0.30054384, 0.30498737, 0.30946895,
+    0.31398875, 0.31854683, 0.32314324, 0.32777813, 0.33245158, 0.33716366, 0.34191445, 0.3467041,
+    0.3515327, 0.35640025, 0.36130688, 0.3662527, 0.37123778, 0.37626222, 0.3813261, 0.38642952,
+    0.39157256, 0.3967553, 0.40197787, 0.4072403, 0.4125427, 0.41788515, 0.42326775, 0.42869055,
+    0.4341537, 0.43965724, 0.44520125, 0.45078585, 0.45641106, 0.46207705, 0.46778384, 0.47353154,
+    0.47932023, 0.48514998, 0.4910209, 0.49693304, 0.5028866, 0.50888145, 0.5149178, 0.5209957,
+    0.5271152, 0.5332765, 0.5394796, 0.5457246, 0.5520115, 0.5583405, 0.56471163, 0.5711249,
+    0.5775805, 0.5840785, 0.5906189, 0.5972019, 0.6038274, 0.6104956, 0.61720663, 0.62396044,
+    0.6307572, 0.63759696, 0.64447975, 0.6514057, 0.65837485, 0.66538733, 0.6724432, 0.67954254,
+    0.68668544, 0.6938719, 0.701102, 0.70837593, 0.71569365, 0.72305524, 0.7304609, 0.73791057,
+    0.74540436, 0.7529423, 0.76052463, 0.7681513, 0.77582234, 0.7835379, 0.79129803, 0.79910284,
+    0.80695236, 0.8148467, 0.82278585, 0.83076996, 0.8387991, 0.8468733, 0.8549927, 0.8631573,
+    0.8713672, 0.87962234, 0.8879232, 0.8962694, 0.90466136, 0.9130987, 0.92158204, 0.9301109,
+    0.9386859, 0.9473066, 0.9559735, 0.9646863, 0.9734455, 0.9822506, 0.9911022, 1.0,
+]
+
+/// Convert sRGB 0..255 byte to linear float.
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn srgb_u8_to_linear(v: u8) -> f32 {
+    SRGB_U8_TO_LINEAR[v.to_u64()]
+}
+
+/// Convert linear float (0..1) to sRGB 0..255 byte, inverting `srgb_u8_to_linear`.
+@budget(max_heap_allocs: 0)
+pub fn linear_to_srgb_u8(v: f32) -> u8 {
+    let c: f32 = clamp01(v)
+    let s: f32 = if c <= 0.0031308 { c * 12.92 } else { 1.055 * std.f32.pow(c, 1.0 / 2.4) - 0.055 }
+    let k: f32 = clamp01(s)
+    (k * 255.0 + 0.5).to_u8()
+}
+
+/// Convenience sRGB constructor (0..255, alpha 0..1) storing linear sRGB floats.
+@budget(max_heap_allocs: 0)
+pub fn Color.srgb(r: u8, g: u8, b: u8, a: f32) -> ui.Color {
+    ui.Color {
+        r: SRGB_U8_TO_LINEAR[r.to_u64()],
+        g: SRGB_U8_TO_LINEAR[g.to_u64()],
+        b: SRGB_U8_TO_LINEAR[b.to_u64()],
+        a,
+    }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn rgb_bytes(rgb: u32) -> [u8; 3] {
+    [((rgb >> 16) & 255u32).to_u8(), ((rgb >> 8) & 255u32).to_u8(), (rgb & 255u32).to_u8()]
+}
+
+/// Converts a packed `0xRRGGBB` theme sRGB color and alpha into linear sRGB floats.
+@budget(max_heap_allocs: 0)
+pub fn Color.from_rgb(rgb: u32, a: f32) -> ui.Color {
+    ui.Color {
+        r: SRGB_U8_TO_LINEAR[((rgb >> 16) & 255u32).to_u64()],
+        g: SRGB_U8_TO_LINEAR[((rgb >> 8) & 255u32).to_u64()],
+        b: SRGB_U8_TO_LINEAR[(rgb & 255u32).to_u64()],
+        a,
+    }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn blend_srgb_channel(bg_lin: f32, fg_lin: f32, t: f32) -> u8 {
+    let inv: f32 = 1.0 - t
+    let mixed: f32 = linear_to_srgb_u8(bg_lin).to_f32() * inv + linear_to_srgb_u8(fg_lin).to_f32() * t
+    if mixed <= 0.0 { return 0u8 }
+    if mixed >= 255.0 { return 255u8 }
+    (mixed + 0.5).to_u8()
+}
+
+/// Blends `fg` over `bg` at `alpha` (clamped 0..1) in encoded sRGB with per-channel 255 rounding,
+/// preserving `bg.a` (matches CSS/desktop encoded-sRGB compositing without linear wash-out).
+@budget(max_heap_allocs: 0)
+pub fn Color.over_srgb(bg: ui.Color, fg: ui.Color, alpha: f32) -> ui.Color {
+    let t: f32 = clamp01(alpha)
+    ui.Color {
+        r: SRGB_U8_TO_LINEAR[blend_srgb_channel(bg.r, fg.r, t).to_u64()],
+        g: SRGB_U8_TO_LINEAR[blend_srgb_channel(bg.g, fg.g, t).to_u64()],
+        b: SRGB_U8_TO_LINEAR[blend_srgb_channel(bg.b, fg.b, t).to_u64()],
+        a: bg.a,
+    }
+}
+
+/// Interpolates `a` toward `b` at `t` (clamped 0..1) in encoded sRGB with per-channel 255 rounding
+/// and linear alpha interpolation.
+@budget(max_heap_allocs: 0)
+pub fn Color.mix_srgb(a: ui.Color, b: ui.Color, t: f32) -> ui.Color {
+    let u: f32 = clamp01(t)
+    let rgb = ui.Color.over_srgb(a, b, u)
+    ui.Color { r: rgb.r, g: rgb.g, b: rgb.b, a: a.a * (1.0 - u) + b.a * u }
+}
+
+/// Returns `c` with its alpha replaced by `a`, preserving linear RGB channels.
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn Color.with_alpha(c: ui.Color, a: f32) -> ui.Color {
+    ui.Color { a, ..c }
+}
+
+/// Returns `c` with its alpha scaled by `factor` clamped to `[0, 1]` (matching `ui.canvas.scale_alpha`).
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn Color.scale_alpha(c: ui.Color, factor: f32) -> ui.Color {
+    ui.Color { a: c.a * clamp01(factor), ..c }
+}
+
+/// Unpacks a baked linear premultiplied RGBA8 `0xRRGGBBAA` word (as emitted by
+/// `ui.tokens.ThemeTable` / `ui.tokens.pack_linear_premul_rgba8`) into straight linear sRGB.
+/// Returns `Color.clear()` when the alpha byte is `0`, and clamps un-premultiplied RGB to `[0, 1]`.
+@budget(max_heap_allocs: 0)
+pub fn Color.from_packed_linear_premul(word: u32) -> ui.Color {
+    let a_u8: u32 = word & 255u32
+    if a_u8 == 0u32 { return ui.Color.clear() }
+    let inv_a: f32 = 1.0 / a_u8.to_f32()
+    ui.Color {
+        r: clamp01(((word >> 24) & 255u32).to_f32() * inv_a),
+        g: clamp01(((word >> 16) & 255u32).to_f32() * inv_a),
+        b: clamp01(((word >> 8) & 255u32).to_f32() * inv_a),
+        a: a_u8.to_f32() / 255.0,
+    }
+}
+
+namespace ui.engine
+
+/// One instanced quad as `mac/shaders.metal.inc` reads it: 80 bytes, 16-aligned, no padding.
+@repr(C, nopad) @derive(abi.C, abi.Metal, Copy)
+pub struct QuadInst {
+    /// x, y, w, h in points.
+    rect: simd<f32, 4>
+    /// The clip rect in points: all-zero leaves the quad unclipped, one with no area hides it.
+    clip: simd<f32, 4>
+    /// `QUAD_RECT`, `QUAD_VIBRANCY`, `QUAD_GLASS`, `QUAD_GLASS_PILL` or `QUAD_GLOW`.
+    kind: u32
+    /// `QUAD_SQUIRCLE`, `QUAD_OVERLAY` and `QUAD_FROST` bits.
+    flags: u32
+    /// Corner radii top-left, top-right, bottom-right, bottom-left in points.
+    radii: simd<f16, 4>
+    /// The border (a glass quad's rim) width in points, a glass quad's glow spread in points and
+    /// glow strength, and the frosted backdrop's opacity under `QUAD_FROST`.
+    border: simd<f16, 4>
+    /// Linear-premultiplied sRGB rgba.
+    fill: simd<f16, 4>
+    /// The border's (a glass quad's rim's) linear-premultiplied sRGB rgba.
+    second_ink: simd<f16, 4>
+    /// Shadow blur sigma, dy, spread and alpha; on a glass quad its rim sheen, corner catch-light
+    /// and top-down wash.
+    shadow: simd<f16, 4>
+}
+
+/// `QuadInst.kind`: a rect, a vibrancy hole, a glass surface, a glass pill, or a radial Gaussian
+/// glow (`QUAD_GLOW`: `rect` is the bounding box centered at the glow with half-extents `(rx, ry)`,
+/// `fill` is the peak linear-premultiplied sRGB color, and `shadow.x` is normalized sigma in radius
+/// units, defaulting to `0.45` when `<= 0.01`).
+pub const QUAD_RECT: u32 = 0u32
+pub const QUAD_VIBRANCY: u32 = 1u32
+pub const QUAD_GLASS: u32 = 2u32
+pub const QUAD_GLASS_SURFACE: u32 = 2u32
+pub const QUAD_GLASS_PILL: u32 = 3u32
+pub const QUAD_GLOW: u32 = 4u32
+/// Rounded 2-stop linear gradient quad (`fill` -> `second_ink`, `shadow.x > 0.5` vertical, `border.x` + `shadow.y` optional inner rim).
+pub const QUAD_GRADIENT: u32 = 5u32
+/// Base `QuadInst.kind` for user-registered per-material fragment pipelines (`1..=MAX_MATERIALS`).
+pub const QUAD_MATERIAL_BASE: u32 = 64u32
+/// Maximum custom per-material fragment pipeline slots (`1..=8`).
+pub const MAX_MATERIALS: u32 = 8u32
+
+/// `QuadInst.flags`: continuous squircle corners, the modal overlay layer, and a frosted backdrop.
+/// An overlay quad flagged `QUAD_FROST` first lays a blur of what the base layer drew under it
+/// inside its rounded rect, at the opacity in `border.w`; a base-layer quad has nothing under it
+/// to blur, so the flag does nothing there.
+pub const QUAD_SQUIRCLE: u32 = 1u32
+pub const QUAD_OVERLAY: u32 = 4u32
+pub const QUAD_FROST: u32 = 16u32
+/// Bit 5 in `QuadInst.flags` and `ImageInst.flags`: bits 16..31 select `FrameBuffers.clips[slot]`
+/// (supporting per-corner rounded clipping); `clip` retains the inline AABB for CPU readers.
+pub const QUAD_CLIP_INDEX: u32 = 32u32
+pub const IMAGE_CLIP_INDEX: u32 = 32u32
+/// Maximum 8-bit ascending draw band (`0..=255`) honored independently on both base and overlay
+/// layers. Within each band, backends draw `quad, tri, image, stroke, icon, glyph` in order so
+/// overlapping higher-rank primitives never bleed above later lower-rank primitives. Ignored by
+/// all GPU shaders. Matches `UI_FLAG_DRAW_BAND_*` / `UI_MAX_DRAW_BAND` in `ui_clips.h`.
+pub const MAX_DRAW_BAND: u32 = 255u32
+pub const QUAD_DRAW_BAND_SHIFT: u32 = 8u32
+pub const QUAD_DRAW_BAND_MASK: u32 = 0xFF00u32
+pub const IMAGE_DRAW_BAND_SHIFT: u32 = 8u32
+pub const IMAGE_DRAW_BAND_MASK: u32 = 0xFF00u32
+/// Bits 8..15 in `TriInst.meta[1]` and `StrokeInst.meta[2]`: ascending draw band (`0..=255`).
+pub const TRI_BAND_SHIFT: u32 = 8u32
+pub const TRI_BAND_MASK: u32 = 0xFF00u32
+pub const STROKE_BAND_SHIFT: u32 = 8u32
+pub const STROKE_BAND_MASK: u32 = 0xFF00u32
+/// Legacy overlay-band names kept as integer literals for existing callers and `abi_check.js`.
+pub const QUAD_OVERLAY_BAND_SHIFT: u32 = 8u32
+pub const QUAD_OVERLAY_BAND_MASK: u32 = 65280u32
+pub const IMAGE_OVERLAY_BAND_SHIFT: u32 = 8u32
+pub const IMAGE_OVERLAY_BAND_MASK: u32 = 65280u32
+pub const MAX_OVERLAY_BAND: u32 = 255u32
+/// Bit 6 in `QuadInst.flags`: internal caret, selection, or IME preedit mark emitted from
+/// `Shown.field_paints` for the focused single-line text field. Ignored by GPU shaders; hosts
+/// rendering native text inputs (such as `pkg/ui_web`) suppress quads carrying this bit directly.
+pub const QUAD_FIELD_MARK: u32 = 64u32
+/// Bit 2 in `TextRun.align`: vertically center single-line text on its cap height (`text-box-trim` / `cap alphabetic`),
+/// and center short horizontally-centered runs on their inked glyph path bounds instead of em-box bearings.
+pub const RUN_TRIM_CAP: u8 = 4u8
+/// Bit 3 in `TextRun.align`: when set (always paired with `RUN_CLIP_INDEX`), `clip` lane 0 holds
+/// the bit-cast `u32` clip slot (`0..fb_cn`, or `NO_CLIP` when unclipped) and lane 1 holds the
+/// bit-cast `u32` draw band (`0..=255`). Matches `UI_RUN_BANDED` in `ui_clips.h`.
+pub const RUN_BANDED: u8 = 8u8
+/// Bit 6 in `TextRun.align` and `IconRun.kind`: lane 0 of `clip` carries a bit-cast `u32` slot in
+/// `FrameBuffers.clips[0..fb_cn]` (supporting per-corner rounded clipping; for `TextRun` with
+/// `RUN_BANDED`, `NO_CLIP` marks an unclipped run).
+pub const RUN_CLIP_INDEX: u8 = 64u8
+pub const ICON_CLIP_INDEX: u8 = 64u8
+
+namespace ui
+
+/// How a box's surface is shaded: flat, a glass surface, or a glass pill (`QUAD_GLASS*`).
+@derive(Show, Hash, Copy)
+pub enum Glass { Flat, Surface, Pill }
+
+impl std.Eq for Glass {
+    @inline(always)
+    fn eq(a: Glass, b: Glass) -> bool {
+        match a {
+            .Flat => b is .Flat
+            .Surface => b is .Surface
+            .Pill => b is .Pill
+        }
+    }
+}
+
+/// How a box's corners are shaped when encoded to GPU quads.
+@derive(Eq, Show, Hash, Copy)
+pub enum CornerShape {
+    /// Axis-aligned sharp corners (radius 0).
+    Sharp
+    /// Standard rounded corners using `Style.radius` (and `Style.squircle` if set).
+    Rounded
+    /// Continuous-curvature Apple squircle corners (`QUAD_SQUIRCLE`) of `Style.radius`.
+    Squircle
+    /// Full pill ends: radius = `min(w, h) * 0.5` with true circular caps.
+    Capsule
+    /// True circle: radius = `min(w, h) * 0.5` (exact disc on square boxes).
+    Circle
+}
+
+/// Horizontal text alignment inside a laid-out `TextRun` box.
+@derive(Eq, Show, Hash, Copy)
+pub enum TextAlign { Left, Center, Right }
+
+/// Vertical metric box used to center a single-line `TextRun` inside its rect.
+/// `Cap` trims ascent diacritic headroom and descent (like CSS `text-box-trim: trim-both; text-box-edge: cap alphabetic`).
+@derive(Eq, Show, Hash, Copy)
+pub enum TextTrim { None, Cap }
+
+/// Two-stop linear gradient quad specification (`QUAD_GRADIENT`).
+@derive(Eq, Hash, Copy)
+pub struct Gradient {
+    from: ui.Color
+    to: ui.Color
+    vertical: bool = false
+    rim_alpha: f32 = 0.0
+}
+
+/// The light a glass quad catches: its inner rim line's width in points, how far its Fresnel edge
+/// glow reaches in (points) and how bright it is, optional chromatic prism dispersion (packed in
+/// `border.w` when not frosted), the top sheen and corner catch-light on the rim, and the top-down
+/// wash over its fill.
+@derive(Eq, Hash, Copy)
+pub struct GlassRim {
+    width: f32 = 1.0
+    glow_spread: f32 = 14.0
+    glow: f32 = 0.08
+    prism: f32 = 0.0
+    sheen: f32 = 0.6
+    corner: f32 = 0.5
+    wash: f32 = 0.03
+}
+
+namespace ui.engine
+
+/// One frosted backdrop as `mac/metal_mac.m` hands `vs_frosted` and `fs_frosted`: 48 bytes.
+@repr(C, nopad) @derive(abi.C, abi.Metal, Copy)
+pub struct FrostUniforms {
+    /// x, y, w, h in points.
+    rect: simd<f32, 4>
+    viewport_pt: simd<f32, 2>
+    /// The corner radius in points.
+    radius: f32
+    /// How much of the blur replaces what is under it, 0..1.
+    alpha: f32
+    /// Physical pixels per point.
+    scale: f32
+    /// 1 for continuous squircle corners.
+    squircle: u32
+    /// Zeros, so the uniforms keep the 16-byte alignment of `rect` with no implicit padding.
+    pad: simd<f32, 2>
+}
+
+namespace ui
+
+/// The two looks of the native glass behind a window (`NSGlassEffectView.style`).
+@repr(u32) @derive(Eq, Show, abi.C, Copy)
+pub enum GlassStyle { Regular, Clear }
+
+/// Whether native glass and frost are drawn for dark or light content.
+@repr(u32) @derive(Eq, Show, abi.C, Copy)
+pub enum GlassAppearance { Dark, Light }
+
+/// The native backdrop behind a whole window, as `MacShell.set_glass` hands it to
+/// `blood_mac_set_glass`: 28 bytes. Glass is `NSGlassEffectView` on macOS 26 and later and a
+/// behind-window `NSVisualEffectView` before it; frost is a behind-window `NSVisualEffectView`
+/// under the glass. Either above 0 hides the window's opaque backing, so whatever Metal leaves
+/// clear shows the desktop through the glass.
+@repr(C, nopad) @derive(abi.C, Copy)
+pub struct GlassKnobs {
+    /// The glass view's opacity, 0 none.
+    glass_opacity: f32
+    /// The frost view's opacity, 0 none.
+    frost_opacity: f32
+    /// How strongly `tint_rgb` tints the glass, 0 untinted.
+    tint_alpha: f32
+    /// The corner radius of the window's content, its glass and its frost, in points.
+    corner_radius: f32
+    /// The tint as packed sRGB `0xRRGGBB`.
+    tint_rgb: u32
+    style: ui.GlassStyle
+    appearance: ui.GlassAppearance
+}
+
+/// No glass and no frost: the window's opaque backing shows again.
+pub fn GlassKnobs.off() -> ui.GlassKnobs {
+    ui.GlassKnobs { glass_opacity: 0.0, frost_opacity: 0.0, tint_alpha: 0.0, corner_radius: 0.0, tint_rgb: 0u32, style: ui.GlassStyle.Regular, appearance: ui.GlassAppearance.Dark }
+}
+
+/// Untinted dark glass of `style` at full opacity, its corners `radius` points.
+pub fn GlassKnobs.glass(style: ui.GlassStyle, radius: f32) -> ui.GlassKnobs {
+    ui.GlassKnobs { glass_opacity: 1.0, frost_opacity: 0.0, tint_alpha: 0.0, corner_radius: radius, tint_rgb: 0u32, style, appearance: ui.GlassAppearance.Dark }
+}
+
+namespace ui.engine
+
+/// One instanced glyph from the CoreText atlas as `mac/shaders.metal.inc` reads it: 32 bytes.
+@repr(C, nopad) @derive(abi.C, abi.Metal, Copy)
+pub struct GlyphInst {
+    /// x, y in physical pixels.
+    pos: simd<f32, 2>
+    /// Linear-premultiplied sRGB rgba.
+    color: simd<f16, 4>
+    /// w, h in physical pixels.
+    size: simd<f16, 2>
+    /// The atlas origin, normalized.
+    uv_pos: simd<f16, 2>
+    /// The atlas extent, normalized.
+    uv_size: simd<f16, 2>
+    /// Bits 0..15 clip slot (0xFFFF none), bits 16..29 vertical feather (1/64 pt), bits 30..31 polarity.
+    clip_ix: u32
+}
+
+/// One instanced vector stroke as `mac/shaders.metal.inc` reads it: exactly 64 bytes. A straight line
+/// puts the control point at its midpoint; a quadratic Bézier puts it at the shoulder; a circle's
+/// arc carries its length in `end_w.w` and its visible window in `arc.xy`.
+///
+/// The window and the feather are `f16` so the instance stays 64 bytes: at a 1024-point arc one
+/// step is half a point, which is under the feather of every tail it draws.
+@repr(C, nopad) @derive(abi.C, abi.Metal, Copy)
+pub struct StrokeInst {
+    /// p0.x, p0.y, then the control point x, y in points.
+    ctrl: simd<f32, 4>
+    /// p2.x, p2.y, the half width in points, and the total arc length in points.
+    end_w: simd<f32, 4>
+    /// The visible arc-length window [s0, s1], the tail feather in pixels, and the dash period in points.
+    arc: simd<f16, 4>
+    /// Linear-premultiplied sRGB rgba.
+    ink: simd<f16, 4>
+    /// The clip index or `0xFFFFFFFF` for none, the dash duty in q8, the cap bits, and the kind tag.
+    meta: simd<u32, 4>
+}
+
+/// A stroke is a line (`0`), a quadratic Bézier (`1`), or an arc of the circle through `ctrl` (`2`).
+pub const STROKE_LINE: u32 = 0u32
+pub const STROKE_BEZIER: u32 = 1u32
+pub const STROKE_ARC: u32 = 2u32
+
+namespace ui
+
+/// `meta.z`: round caps/joins (`CAP_ROUND`), and dashed strokes (`CAP_DASH`, matching `shaders.metal.inc`).
+pub const CAP_ROUND: u32 = 1u32
+pub const CAP_DASH: u32 = 16u32
+
+namespace ui.engine
+
+/// Sentinel clip-buffer index (`0xFFFFFFFF`) leaving a glyph, stroke or triangle unclipped.
+pub const NO_CLIP: u32 = 0xFFFFFFFFu32
+
+/// Slots in the GPU clip buffer (`MAX_CLIPS` in `metal_mac.m`, `wgpu_linux.c` and
+/// `d3d12_win.c`, and `UI_CLIP_CAP` in `ui_clips.h`). The frame's `FrameBuffers.clips` fill
+/// slots `0..clips.len()`; the host appends the clips it shapes text and icons with after them, so
+/// neither overwrites the other. A frame with more distinct clips than this uploads the first
+/// `MAX_CLIPS`; the hosts drop (never draw unclipped) any instance naming a slot past them.
+pub const MAX_CLIPS: u64 = 16_384u64
+
+/// One slot of the GPU clip buffer: `rect` (`x, y, w, h` in points) and per-corner radii
+/// `[tl, tr, br, bl]` in points. 32 bytes, 16-aligned, no padding. An all-zero `rect` clips nothing;
+/// `max(radii) <= 0.01` keeps the exact axis-aligned rectangle fast path.
+@repr(C, nopad) @derive(abi.C, abi.Metal, Copy)
+pub struct ClipRect {
+    rect: simd<f32, 4>
+    radii: simd<f32, 4>
+}
+
+@budget(max_heap_allocs: 0)
+pub fn clip_rect(r: ui.Rect) -> ui.engine.ClipRect {
+    ui.engine.ClipRect { rect: rect4(r), radii: std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0]) }
+}
+
+/// Builds a rounded `ClipRect` with per-corner radii `[tl, tr, br, bl]` in points.
+@budget(max_heap_allocs: 0)
+pub fn clip_rect_rounded(r: ui.Rect, tl: f32, tr: f32, br: f32, bl: f32) -> ui.engine.ClipRect {
+    ui.engine.ClipRect {
+        rect: rect4(r)
+        radii: std.simd.f32x4.from_array([ui.nonneg_f32(tl), ui.nonneg_f32(tr), ui.nonneg_f32(br), ui.nonneg_f32(bl)])
+    }
+}
+
+/// Builds a rounded `ClipRect` with uniform corner radius `radius` in points.
+@budget(max_heap_allocs: 0)
+pub fn clip_rect_uniform(r: ui.Rect, radius: f32) -> ui.engine.ClipRect {
+    let rad = ui.nonneg_f32(radius)
+    ui.engine.ClipRect { rect: rect4(r), radii: std.simd.f32x4.from_array([rad, rad, rad, rad]) }
+}
+
+namespace ui
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn has_clip_radii(r: [f32; 4]) -> bool {
+    max_clip_radius(r) > 0.01
+}
+
+/// Per-corner radii `[tl, tr, br, bl]` in points.
+@derive(Eq, Hash, Copy)
+pub struct CornerRadii {
+    tl: f32 = 0.0
+    tr: f32 = 0.0
+    br: f32 = 0.0
+    bl: f32 = 0.0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn CornerRadii.new(tl: f32, tr: f32, br: f32, bl: f32) -> ui.CornerRadii {
+    ui.CornerRadii { tl, tr, br, bl }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn CornerRadii.zero() -> ui.CornerRadii { ui.CornerRadii {} }
+
+@budget(max_heap_allocs: 0)
+pub fn CornerRadii.from_array(a: [f32; 4]) -> ui.CornerRadii {
+    ui.CornerRadii { tl: a[0u64], tr: a[1u64], br: a[2u64], bl: a[3u64] }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn CornerRadii.to_array(c: ui.CornerRadii) -> [f32; 4] { [c.tl, c.tr, c.br, c.bl] }
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn max_clip_radius(r: [f32; 4]) -> f32 {
+    let m0 = if r[0u64] > r[1u64] { r[0u64] } else { r[1u64] }
+    let m1 = if r[2u64] > r[3u64] { r[2u64] } else { r[3u64] }
+    if m0 > m1 { m0 } else { m1 }
+}
+
+/// Scales `[tl, tr, br, bl]` down proportionally so adjacent corner sums never exceed `w` or `h`.
+@budget(max_heap_allocs: 0)
+pub fn normalize_clip_radii(r: [f32; 4], w: f32, h: f32) -> [f32; 4] {
+    if !(w > 0.0 && h > 0.0) || !std.f32.is_finite(w) || !std.f32.is_finite(h) {
+        return [0.0, 0.0, 0.0, 0.0]
+    }
+    let tl = ui.nonneg_f32(r[0u64])
+    let tr = ui.nonneg_f32(r[1u64])
+    let br = ui.nonneg_f32(r[2u64])
+    let bl = ui.nonneg_f32(r[3u64])
+    let k: f32 = 1.0
+    if tl + tr > w {
+        let s = w / (tl + tr)
+        if s < k { k = s }
+    }
+    if bl + br > w {
+        let s = w / (bl + br)
+        if s < k { k = s }
+    }
+    if tl + bl > h {
+        let s = h / (tl + bl)
+        if s < k { k = s }
+    }
+    if tr + br > h {
+        let s = h / (tr + br)
+        if s < k { k = s }
+    }
+    [tl * k, tr * k, br * k, bl * k]
+}
+
+namespace ui.engine
+
+/// One instanced Gouraud-shaded triangle as `mac/shaders.metal.inc` reads it: 64 bytes, 16-aligned,
+/// no padding. Vertices are in points; per-vertex inks are linear-premultiplied sRGB.
+@repr(C, nopad) @derive(abi.C, abi.Metal, Copy)
+pub struct TriInst {
+    a: simd<f32, 2>
+    b: simd<f32, 2>
+    c: simd<f32, 2>
+    ink_a: simd<f16, 4>
+    ink_b: simd<f16, 4>
+    ink_c: simd<f16, 4>
+    /// `[clip_ix, flags, 0, 0]`: clip index (`NO_CLIP` for none), `QUAD_OVERLAY` / `TRI_SHARP_*` / `TRI_BAND_MASK`.
+    meta: simd<u32, 4>
+}
+
+/// `TriInst.meta[1]` sharp-edge bits: exact top-left coverage on shared edges `AB`, `BC`, `CA`.
+pub const TRI_SHARP_AB: u32 = 8u32
+pub const TRI_SHARP_BC: u32 = 16u32
+pub const TRI_SHARP_CA: u32 = 32u32
+
+/// One run of text the shell shapes (CoreText on the Mac, HarfBuzz on Linux): 64 bytes.
+@repr(C, nopad) @derive(abi.C, Copy)
+pub struct TextRun {
+    /// Where the run rests, in points. The shell puts a resting run's baseline on a whole device
+    /// pixel and each glyph on a quarter pixel, so the text is sharp.
+    rect: simd<f32, 4>
+    clip: simd<f32, 4>
+    /// The run's UTF-8 bytes in the frame's text.
+    byte_off: u32
+    byte_len: u32
+    /// The size in points times 16.
+    size_milli: u16
+    /// The face slot (`ui.FACE_*`): a built-in system face, or one the app registered.
+    face: u8
+    /// Bits 0..1 align (0..2); bit 2 RUN_TRIM_CAP; bit 3 RUN_BANDED; bits 4..5 RUN_ON_LIGHT / RUN_ON_DARK; bit 6 RUN_CLIP_INDEX; bit 7 overlay.
+    align: u8
+    /// sRGB rgba, 0..255.
+    rgba: [u8; 4]
+    /// How far from `rect` the run is drawn right now, in points (`TextRun.shifted`). The glyphs
+    /// are the ones the run rests with, moved by exactly this much, so a run on a spring travels
+    /// by fractions of a pixel. At zero the run is drawn as it rests, pixel for pixel.
+    shift: simd<f32, 2>
+    /// How much of the rest's pixel rounding a shifted run has let go of, 0..1: 0 keeps it, so
+    /// the run lands on its rest without a step; 1 draws the run exactly at `rect` plus `shift`.
+    loose: f32
+    /// Soft edge on the vertical clip in points (1/64 pt, 0..255.98). Zero preserves a sharp, stationary run.
+    fade_y: f32
+}
+
+namespace ui
+
+/// Built-in system UI/mono face slots and `FACE_USER` (app-registered faces via `Window.font`).
+pub const FACE_REGULAR: u8 = 0u8
+pub const FACE_MEDIUM: u8 = 1u8
+pub const FACE_SEMIBOLD: u8 = 2u8
+pub const FACE_BOLD: u8 = 3u8
+pub const FACE_MONO: u8 = 4u8
+pub const FACE_LIGHT: u8 = 5u8
+pub const FACE_TABULAR_MONO: u8 = 6u8
+pub const FACE_USER: u8 = 16u8
+
+namespace ui.engine
+
+/// `TextRun.align` backdrop polarity bits (bits 4..5; `0` = auto).
+pub const RUN_ON_LIGHT: u8 = 16u8
+pub const RUN_ON_DARK: u8 = 32u8
+
+/// One native icon (an SF Symbol, a file or bundle icon, a color emoji, or an atlas prewarm) the
+/// Mac shell rasterizes into its 2048x2048 BGRA8 icon atlas: 48 bytes, 16-aligned, no padding.
+@repr(C, nopad) @derive(abi.C, abi.Metal, Copy)
+pub struct IconRun {
+    /// x, y, w, h in points.
+    rect: simd<f32, 4>
+    /// The clip rect in points: all-zero leaves the icon unclipped, one with no area hides it.
+    clip: simd<f32, 4>
+    /// The symbol name, file/bundle path, extension or emoji UTF-8 bytes in the frame's text.
+    byte_off: u32
+    byte_len: u32
+    /// The symbol size in points times 16, or 0 to size from `rect`.
+    size_milli: u16
+    /// Bits 0..1 `ICON_*` kind (`ICON_KIND_MASK`); bits 2..5 draw band low nibble (`ICON_BAND_LO_MASK`); bit 6 `ICON_CLIP_INDEX`; bit 7 `ICON_OVERLAY`.
+    kind: u8
+    /// Bits 0..2 symbol weight (`ICON_WEIGHT_MASK`); bit 3 `ICON_MULTICOLOR`; bits 4..7 draw band high nibble (`ICON_BAND_HI_MASK`).
+    weight: u8
+    /// sRGB tint rgba (0..255) for monochrome `ICON_SYMBOL`; optional alpha (1..254) for full-color icons.
+    rgba: [u8; 4]
+}
+
+/// `IconRun.kind` values (`UI_ICON_*` in `ui_host_abi.h`).
+pub const ICON_SYMBOL: u8 = 0u8
+pub const ICON_FILE: u8 = 1u8
+pub const ICON_EMOJI: u8 = 2u8
+pub const ICON_PREWARM: u8 = 3u8
+pub const ICON_OVERLAY: u8 = 128u8
+pub const ICON_MULTICOLOR: u8 = 8u8
+/// Masks/shifts for `IconRun` kind, weight, and split 8-bit draw band (matches `UI_ICON_*` in `ui_clips.h`).
+pub const ICON_KIND_MASK: u8 = 0x03u8
+pub const ICON_BAND_LO_SHIFT: u8 = 2u8
+pub const ICON_BAND_LO_MASK: u8 = 0x3Cu8
+pub const ICON_WEIGHT_MASK: u8 = 0x07u8
+pub const ICON_BAND_HI_MASK: u8 = 0xF0u8
+
+namespace ui
+
+/// An image the renderer holds, uploaded with `MacShell.upload_image`, or an external texture slot
+/// (`ImageId.external`); `0` names none.
+@derive(Eq, Show, Copy)
+pub struct ImageId { raw: u32 }
+
+pub fn ImageId.none() -> ui.ImageId { ui.ImageId { raw: 0u32 } }
+
+pub fn ImageId.is_none(id: ui.ImageId) -> bool { id.raw == 0u32 }
+
+/// The bit an `ImageInst.image` sets to name external texture slot `image & 0x7FFFFFFF` rather
+/// than an uploaded image (`UI_IMAGE_EXTERNAL` in `ui_host_abi.h`).
+pub const IMAGE_EXTERNAL: u32 = 2147483648u32
+
+/// External texture slots are 1 through this (`UI_MAX_EXTERNAL` in `ui_host_abi.h`).
+pub const MAX_EXTERNAL: u32 = 64u32
+
+/// A numbered slot an app binds a live texture to: pixels it uploads every frame with
+/// `MacShell.upload_external`, or, from its own native code, an `id<MTLTexture>`, a
+/// `CVPixelBufferRef` or an `IOSurfaceRef` through `blood_mac_set_external_texture`. An image box
+/// shows it through `ImageId.external`; a slot nothing is bound to draws nothing.
+@derive(Eq, Show, Copy)
+pub struct ExternalSlot { raw: u32 }
+
+/// Slot `n` (1 through `MAX_EXTERNAL`), or none when `n` is out of range.
+pub fn ExternalSlot.new(n: u32) -> Option<ui.ExternalSlot> {
+    if n == 0u32 || n > ui.MAX_EXTERNAL { Option<ui.ExternalSlot>.None } else { Option<ui.ExternalSlot>.Some { value: ui.ExternalSlot { raw: n } } }
+}
+
+/// The image an image box names to sample external slot `slot`.
+pub fn ImageId.external(slot: ui.ExternalSlot) -> ui.ImageId { ui.ImageId { raw: ui.IMAGE_EXTERNAL | slot.raw } }
+
+pub fn ImageId.is_external(id: ui.ImageId) -> bool { (id.raw & ui.IMAGE_EXTERNAL) != 0u32 }
+
+/// What a native handle bound to an external slot is (`blood_mac_set_external_texture`'s `kind`).
+@repr(u32) @derive(Eq, Show, abi.C, Copy)
+pub enum ExternalSource { MetalTexture, PixelBuffer, Surface }
+
+/// The byte order of pixels uploaded to an external slot.
+@repr(u32) @derive(Eq, Show, abi.C, Copy)
+pub enum PixelOrder { Rgba8, Bgra8 }
+
+namespace ui.engine
+
+/// One instanced image quad as `mac/shaders.metal.inc` reads it: 64 bytes, 16-aligned, no padding.
+@repr(C, nopad) @derive(abi.C, abi.Metal, Copy)
+pub struct ImageInst {
+    /// x, y, w, h in points.
+    rect: simd<f32, 4>
+    /// The clip rect in points: all-zero leaves the image unclipped, one with no area hides it.
+    clip: simd<f32, 4>
+    /// The sampled part of the image: u0, v0, u1, v1, normalized.
+    uv: simd<f32, 4>
+    /// Linear-premultiplied rgba the texels are multiplied by.
+    tint: simd<f16, 4>
+    /// The `ImageId` the texels come from: an uploaded image, or `IMAGE_EXTERNAL` and a slot.
+    image: u32
+    /// Bit 2 the modal overlay layer.
+    flags: u32
+}
+
+/// One input event `MacHost.poll` hands back: 24 bytes.
+@repr(C, nopad) @derive(abi.C, Copy)
+pub struct HostEvent {
+    /// 1 tick, 2 resize, 3 move, 4 down, 5 up, 6 scroll, 7 key, 8 text, 9 menu, 10 quit.
+    kind: u32
+    /// Bit 0 Cmd, 1 Shift, 2 Alt, 3 Ctrl; EV_SCROLL packs WHEEL_* in bits 16..22.
+    mods: u32
+    /// x * 16, a key, a menu command or w * 16.
+    a: i32
+    /// y * 16, a code point or h * 16.
+    b: i32
+    /// Monotonic nanoseconds.
+    t_ns: u64
+}
+
+/// The per-frame constants `mac/metal_mac.m` hands both shaders: 16 bytes.
+@repr(C, nopad) @derive(abi.C, abi.Metal, Copy)
+pub struct FrameUniforms {
+    /// The viewport's width and height in points.
+    viewport_pt: simd<f32, 2>
+    /// Physical pixels per point.
+    scale: f32
+    frame_ix: u32
+}
+
+/// `mac/ui_types.h`, the C declarations of the types above with their layout asserts.
+pub fn abi_c_header() -> str {
+    let q: Option<ui.engine.QuadInst> = .None
+    let t: Option<ui.engine.TriInst> = .None
+    let g: Option<ui.engine.GlyphInst> = .None
+    let s: Option<ui.engine.StrokeInst> = .None
+    let i: Option<ui.engine.ImageInst> = .None
+    let r: Option<ui.engine.TextRun> = .None
+    let ic: Option<ui.engine.IconRun> = .None
+    let e: Option<ui.engine.HostEvent> = .None
+    let f: Option<ui.engine.FrameUniforms> = .None
+    let fr: Option<ui.engine.FrostUniforms> = .None
+    let cr: Option<ui.engine.ClipRect> = .None
+    let gs: Option<ui.GlassStyle> = .None
+    let ga: Option<ui.GlassAppearance> = .None
+    let gk: Option<ui.GlassKnobs> = .None
+    let xs: Option<ui.ExternalSource> = .None
+    let po: Option<ui.PixelOrder> = .None
+    abi.c_header("UI_TYPES_H", [
+        abi.C.c_decl(q), abi.C.c_decl(g), abi.C.c_decl(s), abi.C.c_decl(t), abi.C.c_decl(i), abi.C.c_decl(r), abi.C.c_decl(ic), abi.C.c_decl(e), abi.C.c_decl(f),
+        abi.C.c_decl(fr), abi.C.c_decl(cr), abi.C.c_decl(gs), abi.C.c_decl(ga), abi.C.c_decl(gk), abi.C.c_decl(xs), abi.C.c_decl(po),
+    ])
+}
+
+/// `mac/ui_types.metal.inc`, the same layouts in Metal, which `mac/shaders.metal.inc` includes.
+pub fn abi_metal_header() -> str {
+    let q: Option<ui.engine.QuadInst> = .None
+    let t: Option<ui.engine.TriInst> = .None
+    let g: Option<ui.engine.GlyphInst> = .None
+    let s: Option<ui.engine.StrokeInst> = .None
+    let i: Option<ui.engine.ImageInst> = .None
+    let ic: Option<ui.engine.IconRun> = .None
+    let f: Option<ui.engine.FrameUniforms> = .None
+    let fr: Option<ui.engine.FrostUniforms> = .None
+    let cr: Option<ui.engine.ClipRect> = .None
+    let out: str = "#ifndef UI_TYPES_METAL\n#define UI_TYPES_METAL\n"
+    out.push(abi.metal_header([
+        abi.Metal.metal_decl(q), abi.Metal.metal_decl(g), abi.Metal.metal_decl(s), abi.Metal.metal_decl(t), abi.Metal.metal_decl(i),
+        abi.Metal.metal_decl(ic), abi.Metal.metal_decl(f), abi.Metal.metal_decl(fr), abi.Metal.metal_decl(cr),
+    ]))
+    out.push("#endif\n")
+    out
+}
+
+/// The frame's GPU instances, reserved up front so a warm frame allocates nothing.
+pub struct FrameBuffers {
+    quads: Vec<ui.engine.QuadInst>
+    tris: Vec<ui.engine.TriInst>
+    icons: Vec<ui.engine.IconRun>
+    runs: Vec<ui.engine.TextRun>
+    glyphs: Vec<ui.engine.GlyphInst>
+    strokes: Vec<ui.engine.StrokeInst>
+    images: Vec<ui.engine.ImageInst>
+    /// `shown.clips`, the frame's clip table that stroke and triangle `meta[0]` index.
+    clips: Vec<ui.engine.ClipRect>
+    /// Spliced frame UTF-8 text when an active IME preedit extends `decl.bytes`; empty otherwise.
+    text: Vec<u8> = []
+    /// Bit 0: base, bit 1: overlay. Written alongside instances; no second quad scan.
+    glass_layers: u8 = 0
+    glyph_layers: u8 = 0
+    /// CPU-only bindings into this encoding, never part of the GPU ABI.
+    priv live_targets: Vec<ui.engine.LiveTarget> = []
+    priv live_valid: bool = false
+    /// `clips`' O(1) interner (`clip_index.blood`), sized by `ensure_for`.
+    priv clip_index: ui.engine.ClipIndex = ui.engine.ClipIndex {}
+}
+
+pub fn FrameBuffers.new() -> ui.engine.FrameBuffers {
+    ui.engine.FrameBuffers {
+        quads: Vec.with_capacity<ui.engine.QuadInst>(820u64)
+        tris: Vec.with_capacity<ui.engine.TriInst>(1024u64)
+        icons: Vec.with_capacity<ui.engine.IconRun>(256u64)
+        runs: Vec.with_capacity<ui.engine.TextRun>(680u64)
+        glyphs: Vec.with_capacity<ui.engine.GlyphInst>(4096u64)
+        strokes: Vec.with_capacity<ui.engine.StrokeInst>(2048u64)
+        images: Vec.with_capacity<ui.engine.ImageInst>(64u64)
+        clips: Vec.with_capacity<ui.engine.ClipRect>(ui.engine.MAX_CLIPS)
+        text: Vec.with_capacity<u8>(2048u64)
+    }
+}
+
+/// An empty frame with no reserved capacity and no live targets: every buffer starts empty,
+/// `ensure_for` grows only what the frame needs, and `encode_gpu` after it matches `new()`.
+@budget(max_heap_allocs: 0)
+pub fn FrameBuffers.empty() -> ui.engine.FrameBuffers {
+    ui.engine.FrameBuffers {
+        quads: Vec.with_capacity<ui.engine.QuadInst>(0u64)
+        tris: Vec.with_capacity<ui.engine.TriInst>(0u64)
+        icons: Vec.with_capacity<ui.engine.IconRun>(0u64)
+        runs: Vec.with_capacity<ui.engine.TextRun>(0u64)
+        glyphs: Vec.with_capacity<ui.engine.GlyphInst>(0u64)
+        strokes: Vec.with_capacity<ui.engine.StrokeInst>(0u64)
+        images: Vec.with_capacity<ui.engine.ImageInst>(0u64)
+        clips: Vec.with_capacity<ui.engine.ClipRect>(0u64)
+        text: Vec.with_capacity<u8>(0u64)
+        glass_layers: 0u8
+        glyph_layers: 0u8
+        live_targets: Vec.with_capacity<ui.engine.LiveTarget>(0u64)
+        live_valid: false
+        clip_index: ui.engine.ClipIndex {}
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn FrameBuffers.clear(mut fb: ui.engine.FrameBuffers) {
+    fb.retire_live()
+    fb.quads.clear()
+    fb.tris.clear()
+    fb.icons.clear()
+    fb.runs.clear()
+    fb.glyphs.clear()
+    fb.strokes.clear()
+    fb.images.clear()
+    fb.clips.clear()
+    fb.text.clear()
+    fb.glass_layers = 0
+    fb.glyph_layers = 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rect4(r: ui.Rect) -> simd<f32, 4> { std.simd.f32x4.from_array([r.x, r.y, r.w, r.h]) }
+
+@budget(max_heap_allocs: 0)
+priv fn half4(a: f32, b: f32, c: f32, d: f32) -> simd<f16, 4> {
+    std.simd.f16x4.from_array([a.to_f16(), b.to_f16(), c.to_f16(), d.to_f16()])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn half2(a: f32, b: f32) -> simd<f16, 2> {
+    std.simd.f16x2.from_array([a.to_f16(), b.to_f16()])
+}
+
+/// `c` premultiplied by its alpha times `alpha_mul`.
+@budget(max_heap_allocs: 0)
+priv fn premul(c: ui.Color, alpha_mul: f32) -> simd<f16, 4> {
+    let a: f32 = c.a * alpha_mul
+    half4(c.r * a, c.g * a, c.b * a, a)
+}
+
+namespace ui
+
+/// Clamps `x` to `[0.0, 1.0]`, mapping `NaN` and `-0.0` to `0.0`.
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn clamp01(x: f32) -> f32 { if !(x > 0.0) { 0.0 } else if x >= 1.0 { 1.0 } else { x } }
+
+namespace ui.engine
+
+/// Normalizes a border width for `f16` GPU encoding: negative, `NaN`, and `±Inf` become `0.0`
+/// (matching `inner_clip_box`), and large finite widths clamp at `ui.PAINT_HALF_MAX` instead of
+/// overflowing binary16 to `+Inf`.
+@inline(always)
+@budget(max_heap_allocs: 0)
+fn half_border_w(w: f32) -> f32 {
+    let v = ui.nonneg_f32(w)
+    if v > ui.PAINT_HALF_MAX { ui.PAINT_HALF_MAX } else { v }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn quad(
+    rect: ui.Rect,
+    clip: ui.Rect,
+    kind: u32,
+    flags: u32,
+    radius: f32,
+    border_w: f32,
+    fill: ui.Color,
+    border_col: ui.Color,
+    shadow_blur: f32,
+    shadow_dy: f32,
+    shadow_alpha: f32,
+    alpha_mul: f32,
+) -> ui.engine.QuadInst {
+    ui.engine.QuadInst {
+        rect: rect4(rect)
+        clip: rect4(clip)
+        kind
+        flags
+        radii: half4(radius, radius, radius, radius)
+        border: half4(half_border_w(border_w), 0.0, 0.0, 0.0)
+        fill: premul(fill, alpha_mul)
+        second_ink: premul(border_col, alpha_mul)
+        shadow: half4(shadow_blur, shadow_dy, 0.0, shadow_alpha * alpha_mul)
+    }
+}
+
+/// A glass quad (`QUAD_GLASS` or `QUAD_GLASS_PILL`): `fill`, the rim's ink, and the additive rim
+/// terms (`glow`, `prism`, `wash`) scaled by `alpha_mul` so fading a glass surface out does not
+/// leave Fresnel glow, wash, or dispersion at full brightness (`sheen` and `corner` modulate
+/// already-scaled `second_ink` and `glow` in the shader).
+@budget(max_heap_allocs: 0)
+pub fn glass_quad(rect: ui.Rect, clip: ui.Rect, kind: u32, flags: u32, radius: f32, fill: ui.Color, rim_ink: ui.Color, rim: ui.GlassRim, alpha_mul: f32) -> ui.engine.QuadInst {
+    ui.engine.QuadInst {
+        rect: rect4(rect)
+        clip: rect4(clip)
+        kind
+        flags
+        radii: half4(radius, radius, radius, radius)
+        border: half4(half_border_w(rim.width), rim.glow_spread, rim.glow * alpha_mul, rim.prism * alpha_mul)
+        fill: premul(fill, alpha_mul)
+        second_ink: premul(rim_ink, alpha_mul)
+        shadow: half4(rim.sheen, rim.corner, rim.wash * alpha_mul, 0.0)
+    }
+}
+
+/// Rounded 2-stop linear gradient quad (`QUAD_GRADIENT`): interpolates `from` -> `to` along X
+/// (or Y when `vertical` is true), with optional white inner rim (`border_w`, `rim_alpha`).
+@budget(max_heap_allocs: 0)
+pub fn gradient_quad(rect: ui.Rect, clip: ui.Rect, flags: u32, radius: f32, from: ui.Color, to: ui.Color, vertical: bool, border_w: f32, rim_alpha: f32, alpha_mul: f32) -> ui.engine.QuadInst {
+    ui.engine.QuadInst {
+        rect: rect4(rect)
+        clip: rect4(clip)
+        kind: ui.engine.QUAD_GRADIENT
+        flags
+        radii: half4(radius, radius, radius, radius)
+        border: half4(half_border_w(border_w), 0.0, 0.0, 0.0)
+        fill: premul(from, alpha_mul)
+        second_ink: premul(to, alpha_mul)
+        shadow: half4(if vertical { 1.0 } else { 0.0 }, rim_alpha * alpha_mul, 0.0, 0.0)
+    }
+}
+
+/// Radial Gaussian glow (`QUAD_GLOW`) centered at `(cx, cy)` with half-extents `(rx, ry)` in
+/// points, peak color `fill` scaled by `alpha_mul`, and normalized `sigma` (`<= 0.01` defaults to `0.45`).
+@budget(max_heap_allocs: 0)
+pub fn glow_quad(cx: f32, cy: f32, rx: f32, ry: f32, clip: ui.Rect, flags: u32, fill: ui.Color, sigma: f32, alpha_mul: f32) -> ui.engine.QuadInst {
+    ui.engine.quad(ui.Rect.new(cx - rx, cy - ry, rx * 2.0, ry * 2.0), clip, ui.engine.QUAD_GLOW, flags, 0.0, 0.0, fill, ui.Color.clear(), sigma, 0.0, 0.0, alpha_mul)
+}
+
+/// `q` over a frosted backdrop of opacity `frost` (0..1): `QUAD_FROST`, with the opacity in `border.w`.
+@budget(max_heap_allocs: 0)
+pub fn frosted(q: ui.engine.QuadInst, frost: f32) -> ui.engine.QuadInst {
+    let k: f32 = ui.clamp01(frost)
+    let b = std.simd.f16x4.to_array(q.border)
+    ui.engine.QuadInst { flags: q.flags | ui.engine.QUAD_FROST, border: std.simd.f16x4.from_array([b[0u64], b[1u64], b[2u64], k.to_f16()]), ..q }
+}
+
+/// Replaces `q.radii` with per-corner radii `[tl, tr, br, bl]` in points (`QUAD_FROST` blur uses `tl`).
+@budget(max_heap_allocs: 0)
+pub fn QuadInst.with_radii(q: ui.engine.QuadInst, tl: f32, tr: f32, br: f32, bl: f32) -> ui.engine.QuadInst {
+    ui.engine.QuadInst { radii: half4(tl, tr, br, bl), ..q }
+}
+
+/// Routes `q`'s clip through `FrameBuffers.clips[clip_ix]` (supporting rounded corners).
+/// `NO_CLIP` clears the index bit and leaves `q.clip` inline; out-of-range indices fail closed.
+@budget(max_heap_allocs: 0)
+pub fn QuadInst.with_clip_ix(q: ui.engine.QuadInst, clip_ix: u32) -> ui.engine.QuadInst {
+    let base = q.flags & 0xFFDFu32
+    if clip_ix == ui.engine.NO_CLIP {
+        ui.engine.QuadInst { flags: base, ..q }
+    } else if clip_ix.to_u64() < ui.engine.MAX_CLIPS {
+        ui.engine.QuadInst { flags: base | ui.engine.QUAD_CLIP_INDEX | (clip_ix << 16u32), ..q }
+    } else {
+        ui.engine.QuadInst { flags: base, clip: std.simd.f32x4.from_array([-1.0, -1.0, 0.0, 0.0]), ..q }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn glyph(px: f32, py: f32, w: f32, h: f32, u0: f32, v0: f32, du: f32, dv: f32, color: ui.Color, clip_ix: u32) -> ui.engine.GlyphInst {
+    ui.engine.GlyphInst {
+        pos: std.simd.f32x2.from_array([px, py])
+        color: premul(color, 1.0)
+        size: half2(w, h)
+        uv_pos: half2(u0, v0)
+        uv_size: half2(du, dv)
+        clip_ix
+    }
+}
+
+/// One 64-byte stroke: from `(x0, y0)` through the control point to `(x1, y1)`, its width and
+/// length, the visible window of that length, and its ink premultiplied by `alpha_mul`.
+/// A zeroed instance, for reserving buffers: nothing draws it.
+@budget(max_heap_allocs: 0)
+pub fn stroke_zero() -> ui.engine.StrokeInst {
+    ui.engine.stroke_inst(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0u32, ui.engine.STROKE_LINE, 0u32, ui.Color.clear(), 1.0, ui.engine.NO_CLIP)
+}
+
+/// One 64-byte Gouraud-shaded triangle with per-vertex linear-premultiplied inks.
+@budget(max_heap_allocs: 0)
+pub fn tri_inst(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, ink_a: ui.Color, ink_b: ui.Color, ink_c: ui.Color, alpha_mul: f32, clip_ix: u32, flags: u32) -> ui.engine.TriInst {
+    ui.engine.TriInst {
+        a: std.simd.f32x2.from_array([ax, ay])
+        b: std.simd.f32x2.from_array([bx, by])
+        c: std.simd.f32x2.from_array([cx, cy])
+        ink_a: premul(ink_a, alpha_mul)
+        ink_b: premul(ink_b, alpha_mul)
+        ink_c: premul(ink_c, alpha_mul)
+        meta: std.simd.u32x4.from_array([clip_ix, flags, 0u32, 0u32])
+    }
+}
+
+/// One flat-colored 64-byte triangle sharing `ink` across all three vertices.
+@budget(max_heap_allocs: 0)
+pub fn tri_solid(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, ink: ui.Color, alpha_mul: f32, clip_ix: u32, flags: u32) -> ui.engine.TriInst {
+    ui.engine.tri_inst(ax, ay, bx, by, cx, cy, ink, ink, ink, alpha_mul, clip_ix, flags)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn tri_zero() -> ui.engine.TriInst {
+    ui.engine.tri_solid(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, ui.Color.clear(), 1.0, ui.engine.NO_CLIP, 0u32)
+}
+
+/// Writes the 8-bit ascending draw band (`0..=255`) into `t.meta[1]` bits 8..15.
+@budget(max_heap_allocs: 0)
+pub fn TriInst.with_band(t: ui.engine.TriInst, band: u32) -> ui.engine.TriInst {
+    let m = std.simd.u32x4.to_array(t.meta)
+    let fl: u32 = (m[1u64] & (0xFFFF_FFFFu32 ^ ui.engine.TRI_BAND_MASK))
+        | ((band & ui.engine.MAX_DRAW_BAND) << ui.engine.TRI_BAND_SHIFT)
+    if fl == m[1u64] { t } else { ui.engine.TriInst { meta: std.simd.u32x4.from_array([m[0u64], fl, m[2u64], m[3u64]]), ..t } }
+}
+
+/// Writes the 8-bit ascending draw band (`0..=255`) into `s.meta[2]` bits 8..15.
+@budget(max_heap_allocs: 0)
+pub fn StrokeInst.with_band(s: ui.engine.StrokeInst, band: u32) -> ui.engine.StrokeInst {
+    let m = std.simd.u32x4.to_array(s.meta)
+    let caps: u32 = (m[2u64] & (0xFFFF_FFFFu32 ^ ui.engine.STROKE_BAND_MASK))
+        | ((band & ui.engine.MAX_DRAW_BAND) << ui.engine.STROKE_BAND_SHIFT)
+    if caps == m[2u64] { s } else { ui.engine.StrokeInst { meta: std.simd.u32x4.from_array([m[0u64], m[1u64], caps, m[3u64]]), ..s } }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn stroke_inst(
+    x0: f32, y0: f32, cx: f32, cy: f32, x1: f32, y1: f32,
+    half_w: f32, len_pt: f32, s0: f32, s1: f32, feather_px: f32, dash_period: f32,
+    dash_duty_q8: u32, kind: u32, caps: u32, ink: ui.Color, alpha_mul: f32, clip_ix: u32,
+) -> ui.engine.StrokeInst {
+    ui.engine.StrokeInst {
+        ctrl: std.simd.f32x4.from_array([x0, y0, cx, cy])
+        end_w: std.simd.f32x4.from_array([x1, y1, half_w, len_pt])
+        arc: half4(s0, s1, feather_px, dash_period)
+        ink: premul(ink, alpha_mul)
+        meta: std.simd.u32x4.from_array([clip_ix, dash_duty_q8, caps, kind])
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn size_pt_to_milli(size_pt: f32) -> u16 {
+    if !(size_pt > 0.0) { 0u16 }
+    else if size_pt >= 4095.9375 { 65535u16 }
+    else {
+        let q: f32 = std.f32.floor(size_pt * 16.0 + 0.5)
+        if q < 1.0 { 1u16 } else if q >= 65535.0 { 65535u16 } else { q.to_u16() }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn text_run(rect: ui.Rect, clip: ui.Rect, byte_off: u32, byte_len: u32, size_pt: f32, face: u8, align: u8, r: u8, g: u8, b: u8, a: u8) -> ui.engine.TextRun {
+    ui.engine.TextRun { rect: rect4(rect), clip: rect4(clip), byte_off, byte_len, size_milli: size_pt_to_milli(size_pt), face, align, rgba: [r, g, b, a], shift: std.simd.f32x2.from_array([0.0, 0.0]), loose: 0.0, fade_y: 0.0 }
+}
+
+/// The run drawn `dx`, `dy` points from where it rests, for text riding a spring: glyphs travel by
+/// subpixel fractions, softened only between pixels, and land pixel-exact at zero shift.
+///
+/// `loose` blends from 0 (rest pixel-grid rounding) to 1 (exact `rect + shift`) when crossing
+/// between two rests with different pixel roundings; single-rest runs pass 0.
+@budget(max_heap_allocs: 0)
+pub fn TextRun.shifted(r: ui.engine.TextRun, dx: f32, dy: f32, loose: f32) -> ui.engine.TextRun {
+    ui.engine.TextRun { shift: std.simd.f32x2.from_array([dx, dy]), loose: ui.clamp01(loose), ..r }
+}
+
+/// One 48-byte native icon run (`ICON_SYMBOL`, `ICON_FILE`, `ICON_EMOJI`, or `ICON_PREWARM`).
+@budget(max_heap_allocs: 0)
+pub fn icon_run(rect: ui.Rect, clip: ui.Rect, byte_off: u32, byte_len: u32, size_pt: f32, kind: u8, weight: u8, r: u8, g: u8, b: u8, a: u8) -> ui.engine.IconRun {
+    ui.engine.IconRun { rect: rect4(rect), clip: rect4(clip), byte_off, byte_len, size_milli: size_pt_to_milli(size_pt), kind, weight, rgba: [r, g, b, a] }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn icon_kind(base: u8, overlay: bool) -> u8 { base | (if overlay { ui.engine.ICON_OVERLAY } else { 0u8 }) }
+
+/// A monochrome or multicolor SF Symbol run; pass `weight | ICON_MULTICOLOR` for multicolor.
+@budget(max_heap_allocs: 0)
+pub fn icon_symbol(rect: ui.Rect, clip: ui.Rect, byte_off: u32, byte_len: u32, size_pt: f32, weight: u8, overlay: bool, r: u8, g: u8, b: u8, a: u8) -> ui.engine.IconRun {
+    ui.engine.icon_run(rect, clip, byte_off, byte_len, size_pt, icon_kind(ui.engine.ICON_SYMBOL, overlay), weight, r, g, b, a)
+}
+
+/// A file, folder, bundle or extension icon run drawn from the BGRA8 icon atlas.
+@budget(max_heap_allocs: 0)
+pub fn icon_file(rect: ui.Rect, clip: ui.Rect, byte_off: u32, byte_len: u32, overlay: bool, alpha: u8) -> ui.engine.IconRun {
+    ui.engine.icon_run(rect, clip, byte_off, byte_len, 0.0, icon_kind(ui.engine.ICON_FILE, overlay), 0u8, 0u8, 0u8, 0u8, alpha)
+}
+
+/// A full-color Retina emoji run drawn with `AppleColorEmoji` into the BGRA8 icon atlas.
+@budget(max_heap_allocs: 0)
+pub fn icon_emoji(rect: ui.Rect, clip: ui.Rect, byte_off: u32, byte_len: u32, overlay: bool, alpha: u8) -> ui.engine.IconRun {
+    ui.engine.icon_run(rect, clip, byte_off, byte_len, 0.0, icon_kind(ui.engine.ICON_EMOJI, overlay), 0u8, 0u8, 0u8, 0u8, alpha)
+}
+
+/// Prewarms the file/bundle icon at `byte_off..byte_off + byte_len` into the BGRA8 icon atlas.
+@budget(max_heap_allocs: 0)
+pub fn icon_prewarm(byte_off: u32, byte_len: u32) -> ui.engine.IconRun {
+    ui.engine.icon_run(ui.Rect.zero(), ui.Rect.zero(), byte_off, byte_len, 0.0, ui.engine.ICON_PREWARM, 0u8, 0u8, 0u8, 0u8, 0u8)
+}
+
+/// Packs the 8-bit draw band (`0..=255`) into `ir.kind` (bits 2..5) and `ir.weight` (bits 4..7).
+@budget(max_heap_allocs: 0)
+pub fn IconRun.with_band(ir: ui.engine.IconRun, band: u32) -> ui.engine.IconRun {
+    let b: u8 = (band & ui.engine.MAX_DRAW_BAND).to_u8()
+    let kind: u8 = (ir.kind & (0xFFu8 ^ ui.engine.ICON_BAND_LO_MASK)) | ((b & 0x0Fu8) << ui.engine.ICON_BAND_LO_SHIFT)
+    let weight: u8 = (ir.weight & (0xFFu8 ^ ui.engine.ICON_BAND_HI_MASK)) | (b & ui.engine.ICON_BAND_HI_MASK)
+    ui.engine.IconRun { kind, weight, ..ir }
+}
+
+/// The whole of image `image` stretched over `rect`, at opacity `alpha`.
+@budget(max_heap_allocs: 0)
+pub fn image_inst(rect: ui.Rect, clip: ui.Rect, image: ui.ImageId, flags: u32, alpha: f32) -> ui.engine.ImageInst {
+    ui.engine.ImageInst {
+        rect: rect4(rect)
+        clip: rect4(clip)
+        uv: std.simd.f32x4.from_array([0.0, 0.0, 1.0, 1.0])
+        tint: half4(alpha, alpha, alpha, alpha)
+        image: image.raw
+        flags
+    }
+}
+
+/// Routes `im`'s clip through `FrameBuffers.clips[clip_ix]` (supporting rounded corners).
+/// `NO_CLIP` clears the index bit and leaves `im.clip` inline; out-of-range indices fail closed.
+@budget(max_heap_allocs: 0)
+pub fn ImageInst.with_clip_ix(im: ui.engine.ImageInst, clip_ix: u32) -> ui.engine.ImageInst {
+    let base = im.flags & 0xFFDFu32
+    if clip_ix == ui.engine.NO_CLIP {
+        ui.engine.ImageInst { flags: base, ..im }
+    } else if clip_ix.to_u64() < ui.engine.MAX_CLIPS {
+        ui.engine.ImageInst { flags: base | ui.engine.IMAGE_CLIP_INDEX | (clip_ix << 16u32), ..im }
+    } else {
+        ui.engine.ImageInst { flags: base, clip: std.simd.f32x4.from_array([-1.0, -1.0, 0.0, 0.0]), ..im }
+    }
+}

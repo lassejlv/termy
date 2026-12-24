@@ -1,0 +1,4056 @@
+/// The app is a value and two functions, and `Window.step` is the one function holding a frame's
+/// phases: build (`App.draw` into `View`), layout (`place`), paint (`commit` and `project`) and
+/// present (`Shell.present`, then `Shell.access` when the a11y tree changed). Each phase reads the groups before it and writes only its own.
+namespace ui
+
+/// `draw` declares the current model, including its input eligibility; `on` is the only place
+/// app state changes, recording follow-up effects in `cmds`.
+pub trait App<Msg> {
+    fn draw(s: Self, mut v: ui.View<Msg>)
+    fn on(mut s: Self, msg: Msg, mut cmds: ui.Cmds<Msg>) from {}
+}
+
+namespace ui.engine
+
+/// Where a committed frame goes: a window and its GPU, a terminal, or `FakeShell`.
+pub trait Backend {
+    fn present(mut sh: Self, decl: ui.engine.Decl, shown: ui.engine.Shown, out: ui.engine.Projected, kind: ui.engine.FrameKind)
+    /// The frame's a11y tree, handed over only when `a.update` is not empty.
+    fn access(mut sh: Self, a: ui.engine.Access)
+    /// Takes the window into full screen or back out; a shell with no window ignores it.
+    fn fullscreen(mut sh: Self)
+    /// Whether `present` reads `Projected`'s `quads` and `runs`. A shell that encodes `shown` into
+    /// its own buffers answers `false`, so a frame builds only the hit targets it needs and no
+    /// second projection of the same nodes that `present` would throw away.
+    fn projects_paint() -> bool
+}
+
+namespace ui
+
+/// A key the shell delivers: the named keys, function keys `F { n }` (`n` in `1..=12`), every
+/// other character as `Char`, its Unicode scalar (with Shift already applied, lowercase under Cmd
+/// or Ctrl), and a system-wide hotkey as `Hotkey`, the id it was registered under
+/// (`MacShell.register_hotkey`), bound like any key.
+@derive(Eq, Show, Hash, Copy)
+pub enum KeyIn {
+    Tab
+    Enter
+    Escape
+    Backspace
+    Space
+    Delete
+    Home
+    End
+    PageUp
+    PageDown
+    Left
+    Right
+    Up
+    Down
+    F { n: u8 }
+    Char { ch: u32 }
+    Hotkey { id: u32 }
+}
+
+/// The modifiers held with a key.
+@derive(Eq, Show, Hash, Copy)
+pub struct Mods { cmd: bool = false, shift: bool = false, opt: bool = false, ctrl: bool = false }
+
+namespace ui.engine
+
+/// A binding declared by `View.key` (window/scope shortcut, `owner == Id.none()`) or
+/// `View.on_key` (focus-owned control key, `owner` = attached node's id).
+@derive(Eq, Show, Copy)
+pub struct KeyBind { key: ui.KeyIn, mods: ui.Mods, msg: u32, id: ui.Id, scope: ui.Id, owner: ui.Id = ui.Id.none() }
+
+namespace ui
+
+/// Lifecycle phase of a trackpad or momentum scroll gesture (`NSEventPhase` on macOS).
+/// Discrete mouse wheels and platforms without phase reporting emit `None`.
+@derive(Eq, Show, Hash, Copy)
+pub enum ScrollPhase {
+    None
+    MayBegin
+    Began
+    Changed
+    Stationary
+    Ended
+    Cancelled
+}
+
+/// One input from the shell, in the window's unit.
+pub enum Input {
+    Move { x: f32, y: f32 }
+    Down { x: f32, y: f32 }
+    Up { x: f32, y: f32 }
+    /// A wheel or trackpad scroll in viewport-offset points (`+dx` scrolls right, `+dy` scrolls
+    /// down toward `most`; `HostEvent.input` negates `EV_SCROLL`'s content-motion wire deltas).
+    /// `phase` reports the direct-touch gesture lifecycle, `momentum_phase`
+    /// reports post-release coasting, and `precise` is true for point-precise devices (such as
+    /// macOS trackpads) rather than discrete wheel detents.
+    Wheel {
+        x: f32
+        y: f32
+        dy: f32
+        dx: f32 = 0.0
+        phase: ui.ScrollPhase = ui.ScrollPhase.None
+        momentum_phase: ui.ScrollPhase = ui.ScrollPhase.None
+        precise: bool = false
+    }
+    /// A trackpad scroll: precise, rubber-banded past the ends, springing back.
+    Pan { x: f32, y: f32, dy: f32 }
+    Key { key: ui.KeyIn, mods: ui.Mods = ui.Mods {} }
+    /// Active IME preedit updated in the focused field; an empty `text` clears composition.
+    Preedit { text: str, cursor_start: u32 = 0u32, cursor_end: u32 = 0u32 }
+    /// Committed text for the focused field (`composed` is true when IME preedit preceded it).
+    Commit { text: str, composed: bool = false }
+    /// Drop pointer capture without committing a click (blur or pointer cancellation).
+    Cancel
+    /// Focus or activate an enabled control in the last presented frame by stable identity.
+    Focus { id: ui.Id }
+    Activate { id: ui.Id }
+    /// The VoiceOver cursor moved to `id`.
+    Voice { id: ui.Id }
+    Resize { width: f32, height: f32 }
+    Tick { now_ns: u64 }
+}
+
+namespace ui.engine
+
+/// A message `Cmds.after` asked for, due at `due_ns`.
+@derive(Copy)
+pub struct Later<Msg> { due_ns: u64, msg: Msg }
+
+/// Minimum concurrent `Cmds.after` timers pre-allocated at window open so warm ticks never grow `later`.
+pub const LATER_RESERVE: u64 = 32
+
+namespace ui
+
+/// Per-event `WindowHost` clipboard outcome so Cut never erases on write failure and Paste never uses stale cache.
+@derive(Eq, Copy)
+enum HostClip { Local, Wrote, Read, Rejected }
+
+/// One window: its slab, its `Ephemera`, its moving values, and the frame its inputs have
+/// asked for so far. `now_ns` is the next frame's present time; `shown_ns` the last painted one's.
+pub struct Scene<Msg> {
+    slab: ui.engine.Frame<Msg>
+    eph: ui.engine.Ephemera
+    motion: ui.engine.Tracks
+    /// Motion clock driven by `Input.Tick` and anchored by `Scene.rebase_clock` for app-owned
+    /// `ui.motion` tracks; `motion`, `Cmds.after` timers, and scroll still sample `now_ns`.
+    priv clock: ui.motion.Clock = ui.motion.Clock.new(0)
+    a11y: ui.engine.Access
+    authority: ui.authority.ControlRegistry
+    latch: ui.authority.DisplayedLatch
+    auto_confirm: bool = true
+    /// Last prepared route revision owned by the previous code image.
+    image_boundary: u64 = 0
+    routing: ui.engine.Routing
+    members: ui.engine.Membership
+    bindings: Vec<ui.engine.Bindings<Msg>>
+    draft: View<Msg>
+    staged: bool = false
+    pending: ui.engine.FrameKind
+    later: Vec<ui.engine.Later<Msg>>
+    priv cmd_buf: ui.Cmds<Msg>
+    priv cmd_pending: Vec<ui.Effect<Msg>>
+    now_ns: u64
+    shown_ns: u64
+    frames: u64
+    quit: bool
+    /// Set when an effect asked to enter or leave full screen; the next step hands it to the shell.
+    fullscreen: bool
+    /// Field clipboard last written by Cmd+C/Cmd+X and read by Cmd+V.
+    clipboard: str
+    /// True after a local copy/cut until the next sync_field_clipboard_out flush attempt (not retried on failure without a host change counter).
+    clipboard_dirty: bool = false
+    host_clip: HostClip = .Local
+    /// True iff the most recent painted step changed any `View.surface` placement; cleared on `Idle`.
+    surfaces_dirty: bool = false
+    /// Set when wheel or pan changed a scroll offset so the next paint re-picks hover against post-scroll hits.
+    scroll_moved: bool = false
+    /// At most one deferred `Effect.Focus` request waiting for a newly mounted route in this update.
+    pending_focus: Option<ui.authority.Target> = .None
+    /// Fingerprint of `members` after the latest live `Membership.sync`.
+    live_routes_hash: u64 = 0
+    /// Tracked reserved capacities for lazily-allocated `Decl` and rotating `Shown` sidecars.
+    sidecars: ui.engine.SidecarCaps = ui.engine.SidecarCaps {}
+    /// True iff the pending `.Paint` came solely from updating hover.
+    priv hover_only_paint: bool = false
+    /// Pose generation of `slab.shown` (`0` before the first commit or after an external step).
+    priv shown_pose_gen: u64 = 0u64
+    /// Pose generation of `slab.prev` rotated from `slab.shown`.
+    priv prev_pose_gen: u64 = 0u64
+    /// `eph.focus` recorded at the latest full commit.
+    priv last_commit_focus: ui.Id = ui.Id.none()
+    /// `eph.press` recorded at the latest full commit.
+    priv last_commit_press: ui.Id = ui.Id.none()
+    /// `eph.pointer_focus` recorded at the latest full commit.
+    priv last_commit_pointer_focus: bool = false
+    /// `Backend.projects_paint()` recorded at the latest full projection into `slab.out`.
+    priv last_projects_paint: bool = false
+    /// `auto_confirm` recorded at the latest full commit.
+    priv last_commit_auto_confirm: bool = true
+    /// `eph.scroll_clock` recorded at the latest full commit.
+    priv last_commit_scroll_clock: u64 = 0u64
+    /// `sidecars` recorded at the latest full commit (invalidates if `Scene.trim` resets `prev`).
+    priv last_commit_sidecars: ui.engine.SidecarCaps = ui.engine.SidecarCaps {}
+    /// `frames` at the end of the latest `step_finish_ops` (invalidates after synchronous live resize).
+    priv last_step_frames: u64 = 0u64
+    /// `slab.v.edit_gen` recorded at the latest full commit (catches `View.*` mutations).
+    priv last_commit_edit_gen: u64 = 0u64
+    /// `slab.v.decl.styles.len()` recorded at the latest full commit.
+    priv last_commit_styles_len: u64 = 0u64
+    /// `slab.v.decl.palette_gen` recorded at the latest full commit (catches direct `Decl.intern_style` tail reuse).
+    priv last_commit_palette_gen: u64 = 0u64
+    /// `decl_style_sig(slab.v.decl)` recorded at the latest full commit (catches direct `Decl` edits).
+    priv last_commit_style_sig: u64 = 0u64
+    /// True iff `motion.items` or `motion.handoffs` was non-empty before `sweep` at the latest full commit.
+    priv last_commit_had_tracks: bool = false
+    /// Wrapping counter incremented by `Scene.trim` (prevents `trim` + `reserve_paint` aliasing `sidecars`).
+    priv trim_gen: u64 = 0u64
+    /// `trim_gen` recorded at the latest full commit.
+    priv last_commit_trim_gen: u64 = 0u64
+    /// Count of quiescent hover-only `.Paint` frames served via `sync_hover_state` (skipping `commit`/`project`/`a11y.sync`).
+    hover_fast_hits: u64 = 0u64
+    input_stashed: Option<ui.Input> = .None
+    input_pending_msg: Vec<Msg> = []
+    input_pending_grip: Option<ui.engine.InputGrip> = .None
+    /// At most one `on_input` target whose control left the pointer (scroll/slide)
+    /// during `step_finish_ops` and still needs a `.Leave` probe on the next tick.
+    input_pending_leave: Option<ui.engine.InputTarget> = .None
+    priv probe_view: Option<View<Msg>> = .None
+    priv has_staged_backup: bool = false
+    priv staged_measure_dropped: bool = false
+}
+
+/// A window of `vw` by `vh` with room for `cap` live nodes (and `cap` simultaneous ghosts);
+/// its first frame rebuilds.
+pub fn Scene.open<Msg>(cap: u64, vw: f32, vh: f32) -> ui.Scene<Msg> {
+    Scene.open_in<Msg>(1, cap, vw, vh)
+}
+
+/// Supply a distinct stable window id when hosting more than one window.
+pub fn Scene.open_in<Msg>(window: u64, cap: u64, vw: f32, vh: f32) -> Scene<Msg> {
+    let later_cap: u64 = if cap == 0u64 { 0u64 } else { std.num.max<u64>(ui.engine.LATER_RESERVE, cap / 2u64) }
+    ui.Scene<Msg> {
+        slab: ui.engine.Frame.new<Msg>(cap, vw, vh)
+        eph: ui.engine.Ephemera.with_capacity(cap)
+        motion: ui.engine.Tracks.new(cap)
+        a11y: ui.engine.Access.new(cap)
+        authority: ui.authority.ControlRegistry.new(cap + std.num.max<u64>(32, cap), later_cap)
+        latch: ui.authority.DisplayedLatch.new(window, cap * 2, cap * 8)
+        routing: ui.engine.Routing.new(window, cap)
+        members: ui.engine.Membership.new(cap)
+        bindings: ui.engine.Bindings.reserve<Msg>(cap)
+        draft: View.new<Msg>(cap, vw, vh)
+        pending: ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open }
+        later: Vec.with_capacity(later_cap)
+        cmd_buf: ui.Cmds.new<Msg>()
+        cmd_pending: Vec.new<ui.Effect<Msg>>()
+        now_ns: 0
+        shown_ns: 0
+        frames: 0
+        quit: false
+        fullscreen: false
+        clipboard: ""
+        sidecars: ui.engine.SidecarCaps.for_cap(cap)
+    }
+}
+
+/// Sets how much the window moves from the next frame on.
+@budget(max_heap_allocs: 0)
+pub fn Scene.prefer<Msg>(mut w: ui.Scene<Msg>, pref: ui.MotionPref) {
+    w.hover_only_paint = false
+    if pref == w.motion.pref { return }
+    if w.motion.items.len() > 0 {
+        w.pending = w.pending.join(if w.motion.sizing { .Relayout } else { .Paint })
+    }
+    if springing(w) { w.pending = w.pending.join(.Rebuild { cause: .Motion }) }
+    if pref is .Instant && w.eph.scroll_busy(w.shown_ns) {
+        for i in 0..w.eph.scroll.len() {
+            w.eph.scroll[i].y = ui.engine.Sprung.rest(w.eph.scroll[i].y.seg.target)
+        }
+        w.pending = w.pending.join(.Paint)
+    }
+    w.motion.restrict(pref)
+}
+
+/// Returns a copy of the scene's motion clock, driven by `Input.Tick` and anchored by
+/// `Scene.rebase_clock` for app-owned `ui.motion` tracks. Internal `Tracks` (`w.motion`),
+/// `Cmds.after` timers, and scroll still sample `w.now_ns` until wired in a follow-up.
+@budget(max_heap_allocs: 0)
+pub fn Scene.clock<Msg>(w: ui.Scene<Msg>) -> ui.motion.Clock { w.clock }
+
+/// Pauses the scene's motion clock without jumping when resumed.
+/// Affects only `Scene.clock()` (driven by `Input.Tick` / `rebase_clock` for app-owned
+/// `ui.motion` tracks); internal `Tracks` (`w.motion`), `Cmds.after` timers, and scroll
+/// continue sampling `w.now_ns` until wired in a follow-up.
+@budget(max_heap_allocs: 0)
+pub fn Scene.pause_motion<Msg>(mut w: ui.Scene<Msg>) { w.clock.pause() }
+
+/// Resumes the scene's motion clock at its current scale.
+/// Affects only `Scene.clock()` (driven by `Input.Tick` / `rebase_clock` for app-owned
+/// `ui.motion` tracks); internal `Tracks` (`w.motion`), `Cmds.after` timers, and scroll
+/// continue sampling `w.now_ns` until wired in a follow-up.
+@budget(max_heap_allocs: 0)
+pub fn Scene.resume_motion<Msg>(mut w: ui.Scene<Msg>) { w.clock.resume() }
+
+/// Toggles the scene's motion clock between paused and running.
+/// Affects only `Scene.clock()` (driven by `Input.Tick` / `rebase_clock` for app-owned
+/// `ui.motion` tracks); internal `Tracks` (`w.motion`), `Cmds.after` timers, and scroll
+/// continue sampling `w.now_ns` until wired in a follow-up.
+@budget(max_heap_allocs: 0)
+pub fn Scene.toggle_motion<Msg>(mut w: ui.Scene<Msg>) { w.clock.toggle() }
+
+/// Sets the scene's motion clock speed in thousandths (`1000` = `1x`, `0` = halted), clamped to `100_000`.
+/// Affects only `Scene.clock()` (driven by `Input.Tick` / `rebase_clock` for app-owned
+/// `ui.motion` tracks); internal `Tracks` (`w.motion`), `Cmds.after` timers, and scroll
+/// continue sampling `w.now_ns` until wired in a follow-up.
+@budget(max_heap_allocs: 0)
+pub fn Scene.set_motion_scale<Msg>(mut w: ui.Scene<Msg>, scale_milli: u32) { w.clock.set_scale(scale_milli) }
+
+/// Explicitly steps the scene's motion clock by `dt_ns` (even while paused) and returns its new time.
+/// Affects only `Scene.clock()` (driven by `Input.Tick` / `rebase_clock` for app-owned
+/// `ui.motion` tracks); internal `Tracks` (`w.motion`), `Cmds.after` timers, and scroll
+/// continue sampling `w.now_ns` until wired in a follow-up.
+@budget(max_heap_allocs: 0)
+pub fn Scene.step_motion<Msg>(mut w: ui.Scene<Msg>, dt_ns: u64) -> u64 { w.clock.step(dt_ns) }
+
+/// Whether the shell must request the very next display refresh immediately: a frame is pending,
+/// a spring or scroll track is moving, or a canvas stroke drifts, or a deferred pointer-leave probe
+/// is queued. Unlike `wants_frame`, this stays
+/// false when only a future `Cmds.after` timer is queued, so hosts can wait until `next_deadline_ns`.
+@budget(max_heap_allocs: 0)
+pub fn Scene.wants_frame_now<Msg>(w: ui.Scene<Msg>) -> bool {
+    !(w.pending is ui.engine.FrameKind.Idle) || moving(w)
+        || (!w.quit && w.eph.input_grip is .None && w.eph.drag is .None && w.input_pending_leave is .Some(_))
+}
+
+/// Earliest `due_ns` among queued `Cmds.after` timers, or `.None` when no timer is pending.
+@budget(max_heap_allocs: 0)
+pub fn Scene.next_deadline_ns<Msg>(w: ui.Scene<Msg>) -> Option<u64> {
+    let n = w.later.len()
+    if n == 0u64 { return .None }
+    let best = w.later[0u64].due_ns
+    for i in 1u64..n {
+        let due = w.later[i].due_ns
+        if due < best { best = due }
+    }
+    .Some(best)
+}
+
+/// Whether the shell should keep its display link running: a frame is asked for, something
+/// shown in the last one is still moving, a canvas stroke drifts, or a `Cmds.after` is still to fire.
+@budget(max_heap_allocs: 0)
+pub fn Scene.wants_frame<Msg>(w: ui.Scene<Msg>) -> bool {
+    w.wants_frame_now() || w.later.len() > 0
+}
+
+/// Marks app state dirty after an external mutation outside `App.on` (such as draining async I/O),
+/// discarding any staged draft view and scheduling a `.Rebuild`.
+@budget(max_heap_allocs: 0)
+pub fn Scene.invalidate<Msg>(mut w: ui.Scene<Msg>) {
+    w.hover_only_paint = false
+    w.staged = false
+    w.pending = w.pending.join(.Rebuild { cause: .Msg })
+}
+
+/// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood):
+/// advances `trim_gen` when `Scene.trim` shrinks rotating sidecars.
+@budget(max_heap_allocs: 0)
+fn Scene.note_trim<Msg>(mut w: ui.Scene<Msg>) {
+    w.hover_only_paint = false
+    w.trim_gen = w.trim_gen.wrapping_add(1u64)
+}
+
+/// Interns `s` into the scene's current declaration palette (`w.slab.v`), returning a `StyleId`
+/// valid until the next `Rebuild` (`View.begin`). Inside `App.draw`, call `View.style`.
+pub fn Scene.intern_style<Msg>(mut w: ui.Scene<Msg>, s: ui.Style) -> ui.StyleId {
+    w.hover_only_paint = false
+    w.slab.v.style(s)
+}
+
+/// Looks up `id` in the scene's current declaration palette (`Style.plain()` when none or out of range).
+@budget(max_heap_allocs: 0)
+pub fn Scene.lookup_style<Msg>(w: ui.Scene<Msg>, id: ui.StyleId) -> ui.Style {
+    w.slab.v.lookup_style(id)
+}
+
+/// Returns the presented rectangle (in logical points) of the live node `id`, or `.None` when
+/// `id` is absent from the current declaration or has not yet been stepped into `shown`.
+@budget(max_heap_allocs: 0)
+pub fn Scene.rect_of<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> Option<ui.Rect> {
+    if id.is_none() { return .None }
+    let .Some(ix) = w.slab.v.decl.find(id) else { return .None }
+    let u = ix.to_u64()
+    if u >= w.slab.shown.presented.len() || u >= w.slab.shown.id.len() || w.slab.shown.id[u] != id {
+        return .None
+    }
+    .Some(w.slab.shown.presented[u])
+}
+
+/// Returns the target vertical scroll offset (in logical points) for `id`, or `0.0` if never scrolled.
+@budget(max_heap_allocs: 0)
+pub fn Scene.scroll_of<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> f32 {
+    w.eph.scroll_of(id)
+}
+
+/// Returns the scene's current viewport size in logical points.
+@budget(max_heap_allocs: 0)
+pub fn Scene.vp<Msg>(w: ui.Scene<Msg>) -> ui.Size {
+    ui.Size { w: w.slab.v.vw, h: w.slab.v.vh }
+}
+
+/// Returns the number of declared nodes in the current scene.
+@budget(max_heap_allocs: 0)
+pub fn Scene.node_count<Msg>(w: ui.Scene<Msg>) -> u64 {
+    w.slab.v.decl.len()
+}
+
+/// Returns the currently hovered control `Id`, or `Id.none()` when none is hovered.
+@budget(max_heap_allocs: 0)
+pub fn Scene.hovered<Msg>(w: ui.Scene<Msg>) -> ui.Id {
+    w.eph.hover
+}
+
+/// Returns the currently focused control `Id`, or `Id.none()` when none is focused.
+@budget(max_heap_allocs: 0)
+pub fn Scene.focused<Msg>(w: ui.Scene<Msg>) -> ui.Id {
+    w.eph.focus
+}
+
+/// Returns the currently pressed control `Id`, or `Id.none()` when none is pressed.
+@budget(max_heap_allocs: 0)
+pub fn Scene.pressed<Msg>(w: ui.Scene<Msg>) -> ui.Id {
+    w.eph.press
+}
+
+/// Whether pending route or focus changes require stepping `w` before the next
+/// dependent input so newly mounted controls or bindings can receive focus or activation.
+@budget(max_heap_allocs: 0)
+pub fn Scene.needs_routes_step<Msg>(w: ui.Scene<Msg>) -> bool {
+    let dirty = !(w.pending is ui.engine.FrameKind.Idle) || w.staged
+    if w.pending_focus is .Some(pf) && target_live_admitted(w.authority, pf) {
+        if dirty || w.now_ns > w.shown_ns { return true }
+    }
+    dirty && w.live_routes_hash != w.routing.routes_hash
+}
+
+@budget(max_heap_allocs: 0)
+fn target_live_admitted(a: ui.authority.ControlRegistry, t: ui.authority.Target) -> bool {
+    if a.right(t.owner.key) is .Some(r) { r.enabled && r.target == t } else { false }
+}
+
+@budget(max_heap_allocs: 0)
+fn clear_pending_focus<Msg>(mut w: Scene<Msg>) {
+    w.hover_only_paint = false
+    w.pending_focus = .None
+    w.routing.clear_provisional_focus()
+}
+
+@inline(always) fn clear_hover_only_paint<Msg>(mut w: ui.Scene<Msg>) { w.hover_only_paint = false }
+
+@budget(max_heap_allocs: 0)
+priv fn validate_pending_focus<Msg>(mut w: Scene<Msg>) {
+    w.hover_only_paint = false
+    if w.pending_focus is .Some(pf) && !target_live_admitted(w.authority, pf) {
+        w.pending_focus = .None
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn members_fingerprint(m: ui.engine.Membership, fields: [ui.engine.FieldBinding]) -> u64 {
+    let h: u64 = std.hash.mix64(m.live.len() ^ (m.shortcuts.len() << 32) ^ (fields.len << 48))
+    for item in m.live {
+        let flags: u64 = (if item.disabled { 1u64 } else { 0u64 }) | (if item.blocked { 2u64 } else { 0u64 }) | (if item.draggable { 4u64 } else { 0u64 }) | (if item.input_handler { 8u64 } else { 0u64 })
+        let pk: u64 = match item.parent { .Some(p) => p.key ^ (p.gen << 1), .None => 0u64 }
+        h = std.hash.mix64(h ^ item.owner.key)
+        h = std.hash.mix64(h ^ item.owner.gen ^ (item.action.to_u32().to_u64() << 48) ^ (flags << 60))
+        h = std.hash.mix64(h ^ pk)
+    }
+    for sc in m.shortcuts {
+        h = std.hash.mix64(h ^ sc.key ^ (sc.gen << 17))
+    }
+    for f in fields {
+        let fk: u64 = if f.kind is .SingleLine { 1u64 } else { 2u64 }
+        let fr: u64 = if f.read_only { 4u64 } else { 0u64 }
+        h = std.hash.mix64(h ^ f.id.bits ^ ((fk | fr) << 56))
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn alpha_entering(m: ui.engine.Tracks, id: ui.Id, now_ns: u64) -> bool {
+    if m.pref is .Instant { return false }
+    for it in m.items {
+        if it.id == id && it.prop is .Alpha && it.s.busy(now_ns) && it.s.seg.target > 0.0 {
+            return true
+        }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn focus_entering(d: ui.engine.Decl, m: ui.engine.Tracks, i: u64, now_ns: u64) -> bool {
+    loop (cur: u64 = i) {
+        if alpha_entering(m, d.id[cur], now_ns) { break true }
+        let p = d.parent[cur]
+        if p == ui.NO_NODE { break false } else { continue(p.to_u64()) }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn activate_confirmed_focus<Msg>(mut w: Scene<Msg>, target: ui.authority.Target) -> bool {
+    w.hover_only_paint = false
+    if !target_live_admitted(w.authority, target) { return false }
+    let id = ui.Id { bits: target.owner.key }
+    let .Some(pick) = w.control(id) else { return false }
+    if pick.target != target { return false }
+    if !w.eph.focus.is_none() && w.eph.focus != id { return false }
+    let moved = focus_button(mut w.eph, id)
+    w.eph.focus_owner = .Some(target.owner)
+    let field_moved = ui.engine.place_field_focus(mut w, id)
+    moved || field_moved
+}
+
+@budget(max_heap_allocs: 0)
+priv fn resolve_pending_focus<Msg>(mut w: Scene<Msg>) -> Option<ui.authority.Target> {
+    let candidate: Option<ui.authority.Target> = match w.pending_focus {
+        .Some(pf) => .Some(pf)
+        .None => if !w.auto_confirm { w.routing.staged.focus } else { .None }
+    }
+    w.pending_focus = .None
+    let .Some(target) = candidate else { return .None }
+    if !target_live_admitted(w.authority, target) { return .None }
+    let id = ui.Id { bits: target.owner.key }
+    if ui.engine.ring_visible(w.slab.v.decl, w.slab.shown, id) {
+        if w.auto_confirm {
+            if !w.eph.focus.is_none() && w.eph.focus != id { return .None }
+            let _ = focus_button(mut w.eph, id)
+            w.eph.focus_owner = .Some(target.owner)
+            let _ = ui.engine.place_field_focus(mut w, id)
+            ui.engine.sync_focus_shown(w.slab.v.decl, w.eph, mut w.slab.shown)
+            return .None
+        }
+        return .Some(target)
+    }
+    if ui.engine.focus_zero_alpha_node(w.slab.v.decl, w.slab.shown, id) is .Some(node)
+        && focus_entering(w.slab.v.decl, w.motion, node, w.now_ns) {
+        w.pending_focus = .Some(target)
+    }
+    .None
+}
+
+/// Number of semantic accessibility nodes committed in the window's latest frame.
+@budget(max_heap_allocs: 0)
+pub fn Scene.a11y_count<Msg>(w: ui.Scene<Msg>) -> u64 {
+    w.a11y.curr.nodes.len()
+}
+
+/// True when logical focus should render visible focus chrome (keyboard or programmatic
+/// focus, or a pointer-focused enabled editable field).
+@budget(max_heap_allocs: 0)
+pub fn Scene.focus_visible<Msg>(w: ui.Scene<Msg>) -> bool {
+    if w.staged { ui.engine.focus_is_visible(w.draft.decl, w.eph) }
+    else { ui.engine.focus_is_visible(w.slab.v.decl, w.eph) }
+}
+
+/// Internal to `pkg/ui`: whether the last draw left a `View.spring` moving, so `draw` has to run
+/// again. No clock comes into it: a frame shown without drawing must not make the spring look done.
+@budget(max_heap_allocs: 0)
+fn springing<Msg>(w: ui.Scene<Msg>) -> bool { w.slab.v.springs.moving || w.draft.springs.moving }
+
+/// Why `draw` has to run for a hover it has not seen. What the pointer does asks for `Msg` itself, so
+/// any other change right after a slide belongs to the slide, and must not start slides of its own.
+@budget(max_heap_allocs: 0)
+priv fn hover_cause<Msg>(w: ui.Scene<Msg>) -> ui.engine.Cause {
+    if w.slab.v.springs.slides() || w.draft.springs.slides() { .Motion } else { .Msg }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn moving<Msg>(w: ui.Scene<Msg>) -> bool {
+    springing(w) || w.motion.busy(w.shown_ns) || w.eph.scroll_busy(w.shown_ns) || w.eph.scroll_clock != w.last_commit_scroll_clock || w.slab.v.decl.drifting()
+}
+
+/// Internal to `pkg/ui`: swaps `w.slab.v` and `w.draft` so single-site inline pump loops always
+/// draw into `w.draft` without allocating.
+@budget(max_heap_allocs: 0)
+fn swap_draw_target<Msg>(mut w: Scene<Msg>) {
+    let old = move w.slab.v
+    w.slab.v = move w.draft
+    w.draft = move old
+}
+
+/// Idempotent no-op retained for callers that call `scene.close()` alongside `Window.close()`.
+/// `Scene` stores all buffers and `View.field*` state inline with no external `std.hot` slots.
+@budget(max_heap_allocs: 0)
+pub fn Scene.close<Msg>(mut w: Scene<Msg>) {
+    let _ = w.staged
+}
+
+/// Internal to `pkg/ui`: drops `View.field*` entries whose authority owner was retired or replaced.
+@budget(max_heap_allocs: 0)
+fn purge_retired_simple_fields<Msg>(mut w: Scene<Msg>) {
+    w.slab.v.purge_retired_simple_fields(w.authority, w.routing.window)
+    w.draft.purge_retired_simple_fields(w.authority, w.routing.window)
+}
+
+/// Reuses a matching staged draft declaration, or prepares `w.slab.v` for a fresh `draw` call
+/// (returning `true` when the caller must invoke `draw` then `step_end_draw`).
+priv fn prepare_build_view<Msg>(mut w: Scene<Msg>) -> bool {
+    let measure_dropped = w.staged_measure_dropped
+    w.staged_measure_dropped = false
+    if w.staged && !measure_dropped && w.draft.now_ns == w.now_ns && w.draft.vw == w.slab.v.vw && w.draft.vh == w.slab.v.vh
+        && (!w.draft.reads_hover || w.draft.hovered == w.eph.hover)
+        && !w.draft.measure_stale() && !(w.draft.springs.moving && w.draft.springs.pref != w.motion.pref) {
+        swap_draw_target(mut w)
+        w.staged = false
+        let need = w.slab.v.decl.len()
+        if need > w.slab.shown.ghost_cap { w.ensure_capacity(need) }
+        ui.engine.ensure_sidecars(mut w.slab.v.decl, mut w.draft.decl, mut w.slab.shown, mut w.slab.prev, mut w.sidecars)
+        w.members.apply_blocks(mut w.slab.v.decl)
+        w.bind_messages()
+        false
+    } else {
+        w.slab.v.take_memo(mut w.draft)
+        w.slab.v.take_simple_fields(mut w.draft)
+        w.slab.v.take_springs(mut w.draft)
+        w.slab.v.springs.pref = w.motion.pref
+        w.slab.v.take_measure(mut w.draft)
+        w.slab.v.advance_measure_frame()
+        w.slab.v.clear_simple_field_rollback()
+        w.slab.v.purge_retired_simple_fields(w.authority, w.routing.window)
+        w.slab.v.begin_with_hover(w.eph.hover)
+        w.slab.v.window = w.routing.window
+        w.slab.v.now_ns = w.now_ns
+        true
+    }
+}
+
+priv fn finalize_build_phase<Msg>(mut w: Scene<Msg>, kind: ui.engine.FrameKind) {
+    ui.engine.ensure_track_capacity(mut w.motion, w.slab.v.decl, w.slab.shown, kind)
+    w.motion.start_sizes(w.slab.v.decl, w.slab.shown, w.now_ns, kind, mut w.slab.sizes)
+    w.slab.ran.push(ui.engine.Phase.Build)
+}
+
+/// Internal to `pkg/ui`: finishes the build phase after an inline `draw(app, mut w.slab.v)` call.
+fn step_end_draw<Msg>(mut w: Scene<Msg>, kind: ui.engine.FrameKind) {
+    w.slab.v.finish_build()
+    w.slab.v.prune_simple_fields()
+    w.slab.v.springs.commit(w.slab.v.now_ns)
+    let need = w.slab.v.decl.len()
+    if need > w.slab.shown.ghost_cap { w.ensure_capacity(need) }
+    ui.engine.ensure_sidecars(mut w.slab.v.decl, mut w.draft.decl, mut w.slab.shown, mut w.slab.prev, mut w.sidecars)
+    w.members.sync(mut w.authority, w.routing.window, w.slab.v.decl, w.slab.v.fields)
+    w.slab.v.sync_simple_field_owners(w.authority, w.routing.window)
+    w.slab.v.clear_simple_field_rollback()
+    w.staged = false
+    w.staged_measure_dropped = false
+    let _ = w.release_unmounted()
+    if w.slab.v.reads_hover && w.eph.hover != w.slab.v.hovered {
+        w.pending = w.pending.join(ui.engine.FrameKind.Rebuild { cause: hover_cause(w) })
+    }
+    validate_pending_focus(mut w)
+    let _ = ui.engine.reconcile_field_selection(mut w)
+    w.live_routes_hash = members_fingerprint(w.members, w.slab.v.fields.view_of())
+    w.members.apply_blocks(mut w.slab.v.decl)
+    w.bind_messages()
+    finalize_build_phase(mut w, kind)
+}
+
+fn begin_draft<Msg>(mut w: Scene<Msg>) {
+    restore_staged_probe(mut w, false)
+    w.hover_only_paint = false
+    w.staged = false
+    w.staged_measure_dropped = false
+    w.draft.take_memo(mut w.slab.v)
+    w.draft.take_simple_fields(mut w.slab.v)
+    w.draft.take_springs(mut w.slab.v)
+    w.draft.springs.pref = w.motion.pref
+    w.draft.take_measure(mut w.slab.v)
+    w.draft.advance_measure_frame()
+    w.draft.purge_retired_simple_fields(w.authority, w.routing.window)
+    w.draft.begin()
+    w.draft.seed_hover(w.slab.v.decl, w.eph.hover)
+    w.draft.window = w.routing.window
+    w.draft.vw = w.slab.v.vw
+    w.draft.vh = w.slab.v.vh
+    w.draft.now_ns = w.now_ns
+}
+
+/// Internal to `pkg/ui`: restores a staged live `View` backed up around a scratch probe draw.
+/// When `restage` is `true`, moves `memo`, `simple_fields`, `springs` and `measure` back onto `w.draft`
+/// and restores `w.staged = true` so subsequent same-batch edits see the staged declaration.
+@budget(max_heap_allocs: 0)
+priv fn restore_staged_probe<Msg>(mut w: Scene<Msg>, restage: bool) {
+    w.slab.v.take_springs(mut w.draft)
+    if !w.has_staged_backup { return }
+    w.has_staged_backup = false
+    w.draft.is_probe = false
+    w.draft.msgs.clear()
+    let old = move w.draft
+    match move w.probe_view {
+        .Some(sv) => {
+            w.draft = move sv
+            w.probe_view = .Some(move old)
+        }
+        .None => {
+            w.draft = move old
+            w.probe_view = .None
+            w.staged_measure_dropped = false
+            return
+        }
+    }
+    if restage {
+        w.draft.take_memo(mut w.slab.v)
+        w.draft.take_simple_fields(mut w.slab.v)
+        w.draft.take_springs(mut w.slab.v)
+        w.draft.take_measure(mut w.slab.v)
+        w.staged = true
+    } else {
+        w.staged_measure_dropped = false
+    }
+}
+
+/// Internal to `pkg/ui`: discards any cached scratch probe `View` on hot-reload morph resume.
+@budget(max_heap_allocs: 0)
+fn Scene.clear_probe_backup<Msg>(mut w: Scene<Msg>) {
+    if w.has_staged_backup || w.draft.is_probe {
+        w.draft.rollback_simple_fields()
+        w.slab.v.rollback_simple_fields()
+        w.slab.v.take_simple_fields(mut w.draft)
+        w.draft.clear_pending_measure()
+        w.slab.v.take_measure(mut w.draft)
+        w.draft.is_probe = false
+        w.draft.request = .None
+        w.draft.drag_request = .None
+        w.draft.input_request = .None
+        w.draft.input_reply = ui.engine.INPUT_REPLY_NONE
+        w.draft.request_consumed = false
+        w.draft.reply = .None
+    }
+    restore_staged_probe(mut w, false)
+    w.staged_measure_dropped = false
+    w.input_stashed = .None
+    w.input_pending_msg.clear()
+    w.input_pending_grip = .None
+    w.probe_view = .None
+}
+
+priv fn begin_probe_draw<Msg>(mut w: Scene<Msg>) {
+    let was_staged = w.staged
+    w.hover_only_paint = false
+    w.staged = false
+    w.slab.v.take_memo(mut w.draft)
+    w.slab.v.take_simple_fields(mut w.draft)
+    w.slab.v.take_springs(mut w.draft)
+    if was_staged && !w.has_staged_backup && w.draft.has_pending_measure() { w.staged_measure_dropped = true }
+    w.slab.v.take_measure(mut w.draft)
+    if was_staged && !w.has_staged_backup {
+        let cap = std.num.max<u64>(32u64, w.slab.v.decl.len())
+        let scratch = match move w.probe_view {
+            .Some(pv) => move pv
+            .None => View.new<Msg>(cap, w.slab.v.vw, w.slab.v.vh)
+        }
+        w.probe_view = .Some(move w.draft)
+        w.draft = move scratch
+        w.has_staged_backup = true
+    }
+    w.draft.take_springs(mut w.slab.v)
+    w.draft.springs.probing = true
+    w.draft.begin()
+    w.draft.is_probe = true
+    w.draft.seed_hover(w.slab.v.decl, w.eph.hover)
+    w.draft.take_simple_fields(mut w.slab.v)
+    w.draft.take_measure_for_probe(mut w.slab.v)
+    w.draft.purge_retired_simple_fields(w.authority, w.routing.window)
+    w.draft.begin_simple_field_probe()
+    w.draft.window = w.routing.window
+    w.draft.vw = w.slab.v.vw
+    w.draft.vh = w.slab.v.vh
+    w.draft.now_ns = w.now_ns
+}
+
+/// Starts a scratch field request draw without advancing or disturbing the live memo book.
+fn begin_request<Msg>(mut w: Scene<Msg>, move req: ui.engine.FieldRequest) {
+    begin_probe_draw(mut w)
+    w.draft.request = .Some(move req)
+}
+
+/// Starts a scratch drag request draw without advancing or disturbing the live memo book.
+fn begin_drag_request<Msg>(mut w: Scene<Msg>, req: ui.engine.DragRequest) {
+    begin_probe_draw(mut w)
+    w.draft.drag_request = .Some(req)
+}
+
+/// Finishes a scratch drag probe draw and returns `(reply, consumed, unconsumed_key)`.
+fn finish_drag_draft<Msg>(mut w: Scene<Msg>) -> (Option<Msg>, bool, u64) {
+    w.draft.finish_build()
+    let consumed = w.draft.request_consumed
+    let req_key: u64 = match w.draft.drag_request {
+        .Some(r) => r.key
+        .None => 0u64
+    }
+    w.draft.request_consumed = false
+    w.draft.request = .None
+    w.draft.drag_request = .None
+    w.draft.is_probe = false
+    let reply = move w.draft.reply
+    w.draft.reply = .None
+    w.draft.disarm_simple_fields()
+    w.slab.v.take_simple_fields(mut w.draft)
+    w.slab.v.clear_simple_field_rollback()
+    w.draft.clear_pending_measure()
+    w.slab.v.take_measure(mut w.draft)
+    restore_staged_probe(mut w, true)
+    (move reply, consumed, req_key)
+}
+
+/// Starts a scratch `View.on_input` probe draw without advancing or disturbing the live memo book.
+fn begin_input_request<Msg>(mut w: Scene<Msg>, key: u64, move event: ui.InputEvent) {
+    begin_probe_draw(mut w)
+    w.draft.input_request = .Some(ui.engine.InputRequest { key, event: move event })
+}
+
+/// Finishes a scratch `View.on_input` probe draw and returns `(reply_msg, reply_kind)`.
+fn finish_input_draft<Msg>(mut w: Scene<Msg>) -> (Option<Msg>, u8) {
+    w.draft.finish_build()
+    let consumed = w.draft.request_consumed
+    let reply_kind: u8 = if consumed { w.draft.input_reply } else { ui.engine.INPUT_REPLY_NONE }
+    w.draft.input_request = .None
+    w.draft.input_reply = ui.engine.INPUT_REPLY_NONE
+    w.draft.is_probe = false
+    w.draft.request_consumed = false
+    w.draft.request = .None
+    w.draft.drag_request = .None
+    let reply = move w.draft.reply
+    w.draft.reply = .None
+    w.draft.disarm_simple_fields()
+    w.slab.v.take_simple_fields(mut w.draft)
+    w.slab.v.clear_simple_field_rollback()
+    w.draft.clear_pending_measure()
+    w.slab.v.take_measure(mut w.draft)
+    restore_staged_probe(mut w, true)
+    (move reply, reply_kind)
+}
+
+/// True while a `View.on_drag` pointer gesture is active on this scene.
+@budget(max_heap_allocs: 0)
+pub fn Scene.is_dragging<Msg>(w: Scene<Msg>) -> bool {
+    w.eph.drag is .Some(_)
+}
+
+/// Control `Id` currently capturing a `View.on_drag` gesture, or `ui.Id.none()` when idle.
+@budget(max_heap_allocs: 0)
+pub fn Scene.drag_id<Msg>(w: Scene<Msg>) -> ui.Id {
+    match w.eph.drag {
+        .Some(dg) => ui.Id { bits: dg.owner.key }
+        .None => ui.Id.none()
+    }
+}
+
+/// Internal to `pkg/ui`: finishes staging `w.draft` after `draw(app, mut w.draft)` during an
+/// update turn, without disturbing the visible frame's declaration, routes, or message data.
+/// When `w.draft` still has pending text measurements (e.g. a hostless `dispatch`/`input` or a
+/// host mismatch, unlike `RouteDriver`/`RunDriver` which retry first), stages the fallback
+/// declaration normally and marks `Rebuild` via `note_measure_stale()` for the next host `step`.
+fn finish_refresh_live<Msg>(mut w: Scene<Msg>) {
+    w.draft.finish_build()
+    w.draft.prune_simple_fields()
+    w.draft.springs.commit(w.draft.now_ns)
+    let need = w.draft.decl.len()
+    if need > w.slab.shown.ghost_cap {
+        ensure_membership_capacity(mut w.authority, mut w.members, w.slab.shown.ghost_cap, need)
+    }
+    ui.engine.ensure_sidecars(mut w.draft.decl, mut w.slab.v.decl, mut w.slab.shown, mut w.slab.prev, mut w.sidecars)
+    w.members.sync(mut w.authority, w.routing.window, w.draft.decl, w.draft.fields)
+    w.draft.sync_simple_field_owners(w.authority, w.routing.window)
+    w.draft.clear_simple_field_rollback()
+    w.staged = true
+    w.staged_measure_dropped = false
+    let _ = w.release_unmounted()
+    validate_pending_focus(mut w)
+    let _ = ui.engine.reconcile_field_selection(mut w)
+    w.live_routes_hash = members_fingerprint(w.members, w.draft.fields.view_of())
+    if w.draft.has_pending_measure() { w.note_measure_stale() }
+}
+
+/// Internal step state carried between `step_begin` and `step_finish*`.
+@derive(Copy)
+struct StepCtx {
+    kind: ui.engine.FrameKind = ui.engine.FrameKind.Idle
+    flags: u8 = 0u8
+}
+
+priv const STEP_FLAG_HOVER_ONLY: u8 = 1u8
+priv const STEP_FLAG_FULLSCREEN: u8 = 2u8
+const STEP_FLAG_NEED_DRAW: u8 = 4u8
+
+/// Internal to `pkg/ui`: runs the pre-draw prologue of a frame step.
+fn step_begin<Msg, S: ui.engine.Backend>(mut w: ui.Scene<Msg>, mut shell: S) -> StepCtx {
+    if !w.routing.preserve_pointer {
+        w.routing.pointer_frozen = false
+        w.routing.pointer_frame.block = .None
+    }
+    let external_step = w.frames != w.last_step_frames
+    if external_step {
+        w.shown_pose_gen = 0u64
+        w.prev_pose_gen = 0u64
+    }
+    let hover_only = w.hover_only_paint && !external_step
+    w.hover_only_paint = false
+    let kind = w.pending
+    w.pending = ui.engine.FrameKind.Idle
+    if w.pending_focus is .Some(pf) && target_live_admitted(w.authority, pf) && w.now_ns > w.shown_ns {
+        kind = kind.join(ui.engine.FrameKind.Paint)
+        hover_only = false
+    }
+    if w.eph.scroll_clock != w.last_commit_scroll_clock {
+        kind = kind.join(ui.engine.FrameKind.Paint)
+        hover_only = false
+        w.scroll_moved = true
+    }
+    let hover_stale = if w.staged {
+        w.draft.reads_hover && w.eph.hover != w.draft.hovered
+    } else {
+        w.slab.v.reads_hover && w.eph.hover != w.slab.v.hovered
+    }
+    if hover_stale {
+        kind = kind.join(ui.engine.FrameKind.Rebuild { cause: hover_cause(w) })
+        hover_only = false
+    }
+    w.slab.ran.clear()
+    w.a11y.begin()
+    let build = kind is ui.engine.FrameKind.Rebuild { cause: _ }
+    let did_fullscreen = w.fullscreen
+    if did_fullscreen {
+        ui.engine.Backend.fullscreen(mut shell)
+        w.fullscreen = false
+    }
+    let need_draw = false
+    if build {
+        if prepare_build_view(mut w) {
+            need_draw = true
+        } else {
+            finalize_build_phase(mut w, kind)
+        }
+    }
+    let flags: u8 = (if hover_only { STEP_FLAG_HOVER_ONLY } else { 0u8 })
+        | (if did_fullscreen { STEP_FLAG_FULLSCREEN } else { 0u8 })
+        | (if need_draw { STEP_FLAG_NEED_DRAW } else { 0u8 })
+    StepCtx { kind, flags }
+}
+
+/// Internal to `pkg/ui`: finishes layout, paint, and present under `NoHostText`.
+fn step_finish<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem>(
+    mut w: ui.Scene<Msg>,
+    mut shell: S,
+    text: T,
+    ctx: StepCtx,
+) -> ui.engine.FrameKind {
+    provide { ui.engine.NoHostText } { w.step_finish_ops(mut shell, text, ctx) }
+}
+
+/// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood):
+/// restores the draw target, rolls back partial `SimpleFieldBook` mutations, resets
+/// in-flight memo recording, discards any stale staged draft, and re-queues `kind` when
+/// an inline `draw` unwinds mid-step.
+@budget(max_heap_allocs: 0)
+fn step_abort_draw<Msg>(mut w: ui.Scene<Msg>, kind: ui.engine.FrameKind) {
+    swap_draw_target(mut w)
+    w.slab.v.abort_open_memo()
+    w.slab.v.rollback_simple_fields()
+    w.slab.v.springs.undo()
+    w.slab.v.begin()
+    w.slab.v.disarm_simple_fields()
+    w.slab.v.abort_open_memo()
+    w.staged = false
+    w.staged_measure_dropped = false
+    w.hover_only_paint = false
+    w.sidecars = ui.engine.SidecarCaps {}
+    w.pending = w.pending.join(kind)
+}
+
+/// Runs the frame the inputs asked for using `draw`, its phases in order, and returns it.
+@inline
+pub fn Scene.step_with<A, Msg: std.Storable, S: ui.engine.Backend, T: ui.engine.TextSystem>(
+    mut w: ui.Scene<Msg>,
+    app: A,
+    mut shell: S,
+    text: T,
+    draw: |A, mut ui.View<Msg>| -> () from { draw },
+) -> ui.engine.FrameKind {
+    prepare_headless_measure(mut w)
+    let ctx = step_begin(mut w, mut shell)
+    if (ctx.flags & STEP_FLAG_NEED_DRAW) != 0u8 {
+        let drawn = false
+        swap_draw_target(mut w)
+        defer { if !drawn { step_abort_draw(mut w, ctx.kind) } }
+        draw(app, mut w.draft)
+        swap_draw_target(mut w)
+        drawn = true
+        step_end_draw(mut w, ctx.kind)
+    }
+    step_finish(mut w, mut shell, text, ctx)
+}
+
+/// Runs the frame the inputs asked for, its phases in order, and returns it.
+pub fn Scene.step<A: ui.App<Msg>, Msg, S: ui.engine.Backend, T: ui.engine.TextSystem>(mut w: ui.Scene<Msg>, app: A, mut shell: S, text: T) -> ui.engine.FrameKind {
+    prepare_headless_measure(mut w)
+    let ctx = step_begin(mut w, mut shell)
+    if (ctx.flags & STEP_FLAG_NEED_DRAW) != 0u8 {
+        ui.App.draw(app, mut w.slab.v)
+        step_end_draw(mut w, ctx.kind)
+    }
+    step_finish(mut w, mut shell, text, ctx)
+}
+
+namespace ui.engine
+
+fn step_finish_host<Msg, S: ui.engine.Backend>(
+    mut w: ui.Scene<Msg>,
+    mut shell: S,
+    text: HostText,
+    ctx: ui.StepCtx,
+) -> FrameKind needs { ui.WindowHost } {
+    provide { LiveHostText(text) } { w.step_finish_ops(mut shell, NoText {}, ctx) }
+}
+
+namespace ui
+
+/// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood; do not call outside `pkg/ui`).
+fn Scene.step_host_text<A: ui.App<Msg>, Msg, S: ui.engine.Backend>(mut w: ui.Scene<Msg>, app: A, mut shell: S, text: ui.engine.HostText) -> ui.engine.FrameKind needs { ui.WindowHost } {
+    provide { ui.engine.LiveMeasureTextHost } { w.step_host_text_measured(app, mut shell, text) }
+}
+
+@inline
+fn Scene.step_host_text_with<A, Msg: std.Storable, S: ui.engine.Backend>(mut w: ui.Scene<Msg>, app: A, mut shell: S, text: ui.engine.HostText, draw: |A, mut ui.View<Msg>| -> () from { draw }) -> ui.engine.FrameKind needs { ui.WindowHost } {
+    provide { ui.engine.LiveMeasureTextHost } { w.step_host_text_measured_with(app, mut shell, text, draw) }
+}
+
+/// Internal to `pkg/ui`: closure form of `Scene.step_host_text`, parameterized over `MeasureTextHost`.
+@inline
+fn Scene.step_host_text_measured_with<A, Msg: std.Storable, S: ui.engine.Backend>(mut w: ui.Scene<Msg>, app: A, mut shell: S, text: ui.engine.HostText, draw: |A, mut ui.View<Msg>| -> () from { draw }) -> ui.engine.FrameKind needs { ui.WindowHost, ui.engine.MeasureTextHost } {
+    prepare_host_measure(mut w, text)
+    let ctx = step_begin(mut w, mut shell)
+    if (ctx.flags & STEP_FLAG_NEED_DRAW) != 0u8 {
+        let drawn = false
+        let pass: u8 = 0u8
+        swap_draw_target(mut w)
+        defer { if !drawn { step_abort_draw(mut w, ctx.kind) } }
+        loop {
+            draw(app, mut w.draft)
+            if !finish_or_retry_measure_draw(mut w.draft, pass) { break }
+            pass = pass + 1u8
+        }
+        swap_draw_target(mut w)
+        drawn = true
+        step_end_draw(mut w, ctx.kind)
+    }
+    ui.engine.step_finish_host(mut w, mut shell, text, ctx)
+}
+
+/// Internal to `pkg/ui`: `Scene.step_host_text` parameterized over `MeasureTextHost` for tests.
+fn Scene.step_host_text_measured<A: ui.App<Msg>, Msg, S: ui.engine.Backend>(mut w: ui.Scene<Msg>, app: A, mut shell: S, text: ui.engine.HostText) -> ui.engine.FrameKind needs { ui.WindowHost, ui.engine.MeasureTextHost } {
+    prepare_host_measure(mut w, text)
+    let ctx = step_begin(mut w, mut shell)
+    if (ctx.flags & STEP_FLAG_NEED_DRAW) != 0u8 {
+        let pass: u8 = 0u8
+        loop {
+            ui.App.draw(app, mut w.slab.v)
+            if !finish_or_retry_measure_draw(mut w.slab.v, pass) { break }
+            pass = pass + 1u8
+        }
+        step_end_draw(mut w, ctx.kind)
+    }
+    ui.engine.step_finish_host(mut w, mut shell, text, ctx)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn mix_decl(h: u64, x: u64) -> u64 {
+    std.rand.splitmix_mix((h ^ x).wrapping_add(std.rand.SPLITMIX_GAMMA))
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn justify_tag(j: ui.Justify) -> u64 {
+    match j {
+        ui.Justify.Start => 0u64
+        ui.Justify.Center => 1u64
+        ui.Justify.End => 2u64
+        ui.Justify.SpaceBetween => 3u64
+        ui.Justify.SpaceAround => 4u64
+        ui.Justify.SpaceEvenly => 5u64
+    }
+}
+
+/// Fingerprint of per-node style slots, `Box` layout columns, and `Decl` sidecar lengths.
+/// `Decl.styles` entries are treated as immutable outside `Decl.intern_style` / `View.style`
+/// (matching `Decl.has_routes` and `Decl.has_overlay`); same-length raw edits to other `Decl`
+/// columns are outside `pkg/ui`'s supported mutation boundary.
+@budget(max_heap_allocs: 0)
+priv fn decl_style_sig(d: ui.engine.Decl) -> u64 {
+    let n = d.len()
+    let h = mix_decl(std.hash.FNV_BASIS, n)
+    h = mix_decl(h, d.styles.len())
+    h = mix_decl(h, d.bytes.len())
+    h = mix_decl(h, d.shares.len() ^ (d.canvases.len() << 32u64))
+    h = mix_decl(h, d.strokes.len() ^ (d.surfaces.len() << 32u64))
+    h = mix_decl(h, d.tris.len() ^ (d.slides.len() << 32u64))
+    h = mix_decl(h, d.live_boxes.len() ^ (d.paints.len() << 32u64))
+    h = mix_decl(h, d.paint_texts.len())
+    h = mix_decl(h, d.images.len() ^ (d.icons.len() << 32u64))
+    if d.style.len() != n || d.justify.len() != n || d.snap.len() != n || d.pad.len() != n
+        || d.min_w.len() != n || d.max_w.len() != n || d.min_h.len() != n || d.max_h.len() != n {
+        h = mix_decl(h, d.style.len() ^ (d.justify.len() << 32u64))
+        h = mix_decl(h, d.snap.len() ^ (d.min_w.len() << 32u64))
+        h = mix_decl(h, d.max_w.len() ^ (d.min_h.len() << 32u64))
+        return mix_decl(h, d.max_h.len() ^ (d.pad.len() << 32u64))
+    }
+    for i in 0u64..n {
+        let p = d.pad[i]
+        let flags = justify_tag(d.justify[i]) | (if d.snap[i] { 8u64 } else { 0u64 }) | (if p.specified { 16u64 } else { 0u64 })
+        h = mix_decl(h, d.style[i].to_u64() | (flags << 32u64))
+        if p.specified {
+            let ph = p.left.to_bits().to_u64() | (p.right.to_bits().to_u64() << 32u64)
+            let pv = p.top.to_bits().to_u64() | (p.bottom.to_bits().to_u64() << 32u64)
+            h = mix_decl(mix_decl(h, ph), pv)
+        }
+        let bw = d.min_w[i].to_bits().to_u64() | (d.max_w[i].to_bits().to_u64() << 32u64)
+        let bh = d.min_h[i].to_bits().to_u64() | (d.max_h[i].to_bits().to_u64() << 32u64)
+        if bw != 0u64 || bh != 0u64 {
+            h = mix_decl(mix_decl(h, bw), bh)
+        }
+    }
+    h
+}
+
+/// True when a hover-only `.Paint` frame sees the exact same quiescent inputs as `slab.shown`.
+@budget(max_heap_allocs: 0)
+priv fn can_reuse_shown_pose<Msg>(
+    w: ui.Scene<Msg>,
+    kind: ui.engine.FrameKind,
+    build: bool,
+    layout: bool,
+    flushed_deferred_selection: bool,
+    did_fullscreen: bool,
+) -> bool {
+    let n = w.slab.v.decl.len()
+    w.shown_pose_gen != 0u64
+        && kind is ui.engine.FrameKind.Paint
+        && !build && !layout && !flushed_deferred_selection && !did_fullscreen
+        && n > 0u64
+        && w.slab.shown.id.len() == n
+        && w.slab.shown.exiting_from.to_u64() == n
+        && !w.slab.shown.cancel_ime
+        && !w.slab.shown.scrolling
+        && !w.slab.shown.moving
+        && !w.slab.shown.bounds_settled
+        && !w.slab.shown.has_hover_effects
+        && w.motion.pref is ui.MotionPref.Instant
+        && w.motion.items.len() == 0u64
+        && w.motion.handoffs.len() == 0u64
+        && !w.motion.morph.pending
+        && !w.motion.sizing && !w.motion.stretching && !w.motion.styling
+        && !w.scroll_moved
+        && !w.eph.scroll_busy(w.now_ns)
+        && w.eph.scroll_clock == w.last_commit_scroll_clock
+        && w.slab.v.fields.len() == 0u64
+        && w.pending_focus is .None
+        && (w.auto_confirm || w.routing.staged.focus is .None)
+        && w.auto_confirm == w.last_commit_auto_confirm
+        && w.eph.focus == w.last_commit_focus
+        && w.eph.press == w.last_commit_press
+        && w.eph.pointer_focus == w.last_commit_pointer_focus
+        && (!w.slab.v.reads_hover || w.eph.hover == w.slab.v.hovered)
+        && !w.eph.cancel_ime
+        && w.eph.caret is .None
+        && w.eph.selection is .None
+        && w.eph.preedit is .None
+        && (w.slab.v.decl.canvases.len() == 0u64 || !w.slab.v.decl.drifting())
+        && !w.last_commit_had_tracks
+        && w.trim_gen == w.last_commit_trim_gen
+        && w.sidecars == w.last_commit_sidecars
+        && w.slab.v.edit_gen == w.last_commit_edit_gen
+        && w.slab.v.decl.styles.len() == w.last_commit_styles_len
+        && w.slab.v.decl.palette_gen == w.last_commit_palette_gen
+        && w.a11y.diffs > 0u64
+        && decl_style_sig(w.slab.v.decl) == w.last_commit_style_sig
+        && ui.engine.mark_signature(w.slab.v.decl) == w.a11y.marks
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sync_scene_hover_sidecars<Msg>(mut w: ui.Scene<Msg>) {
+    ui.engine.refresh_hover_sidecars(w.slab.v.decl, w.now_ns, mut w.slab.shown)
+    if w.slab.v.decl.surfaces.len() > 0u64 {
+        w.surfaces_dirty = ui.engine.surfaces_differ(w.slab.prev.surfaces.view_of(), w.slab.shown.surfaces.view_of())
+    }
+}
+
+priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem>(
+    mut w: ui.Scene<Msg>,
+    mut shell: S,
+    text: T,
+    ctx: StepCtx,
+) -> ui.engine.FrameKind needs { ui.engine.HostTextOps } {
+    let kind = ctx.kind
+    let hover_only = (ctx.flags & STEP_FLAG_HOVER_ONLY) != 0u8
+    let did_fullscreen = (ctx.flags & STEP_FLAG_FULLSCREEN) != 0u8
+    let build = kind is ui.engine.FrameKind.Rebuild { cause: _ }
+    // Flush deferred selection after build_view (covers staged rebuilds where preedit cleared
+    // after dispatch, as well as non-rebuild steps when IME was canceled without a commit).
+    let flushed_deferred_selection = ui.engine.flush_deferred_selection(mut w)
+    if flushed_deferred_selection {
+        kind = kind.join(ui.engine.FrameKind.Paint)
+    }
+    let layout = build || kind is ui.engine.FrameKind.Relayout
+    let paint = !(kind is ui.engine.FrameKind.Idle)
+    if layout {
+        if !build || w.motion.sizing || !w.slab.v.place_regions_with(text, mut w.slab.laid) {
+            ui.engine.place_frame_with(w.slab.v.decl, w.slab.v.vw, w.slab.v.vh, text,
+                w.motion, w.now_ns, mut w.slab.sizes, mut w.slab.laid)
+        }
+        w.slab.ran.push(ui.engine.Phase.Layout)
+    }
+    w.surfaces_dirty = false
+    if paint {
+        let projects_paint = S.projects_paint()
+        let quiescent_same_pose = hover_only
+            && can_reuse_shown_pose(w, kind, build, layout, flushed_deferred_selection, did_fullscreen)
+        let fast_hover = quiescent_same_pose
+            && w.prev_pose_gen == w.shown_pose_gen
+            && w.slab.prev.id.len() == w.slab.shown.id.len()
+            && w.slab.prev.exiting_from.to_u64() == w.slab.prev.id.len()
+            && !w.slab.prev.scrolling
+            && !w.slab.prev.moving
+            && !w.slab.prev.bounds_settled
+            && !w.slab.prev.cancel_ime
+            && !w.slab.prev.has_hover_effects
+            && w.last_projects_paint == projects_paint
+            && w.eph.voice == w.a11y.voice
+            && w.eph.focus == w.a11y.focus
+            && w.a11y.scroll_clock == w.eph.scroll_clock
+            && !w.a11y.moving
+            && !w.a11y.scrolling
+        if fast_hover {
+            // `slab.prev` already shares the exact quiescent pose of `slab.shown`; rotate it into
+            // place in O(1) so `slab.prev` keeps the exact prior frame (including `state`), then
+            // rewrite only the hover bit on the rotated `slab.shown` and projected quads.
+            w.hover_fast_hits = w.hover_fast_hits.wrapping_add(1u64)
+            w.slab.swap_shown()
+            sync_hover_state(mut w.slab.shown, mut w.slab.out, projects_paint, w.eph.hover)
+            let _ = w.routing.prepare_at(mut w.latch, w.members, w.slab.v.decl, w.slab.laid, w.slab.shown,
+                w.slab.out.hits, w.slab.v.fields, w.slab.v.field_stops, false, w.eph.pointer_x, w.eph.pointer_y,
+                w.slab.v.vw, w.slab.v.vh, w.eph.focus, !w.staged && w.slab.v.decl.has_routes)
+            if w.routing.prepared is .Some(_) {
+                w.routing.routes_hash = w.live_routes_hash
+            }
+        } else {
+            let old_shown_gen = w.shown_pose_gen
+            if !build && w.motion.morph.pending {
+                ui.engine.ensure_track_capacity(mut w.motion, w.slab.v.decl, w.slab.shown, kind)
+            }
+            w.slab.swap_shown()
+            w.prev_pose_gen = old_shown_gen
+            ui.engine.commit(w.slab.v.decl, w.slab.laid, w.eph, w.slab.prev, mut w.motion, kind, w.now_ns, mut w.slab.shown)
+            w.surfaces_dirty = ui.engine.surfaces_differ(w.slab.prev.surfaces.view_of(), w.slab.shown.surfaces.view_of())
+            let focus_before = w.eph.focus
+            let vis_before = w.slab.shown.focus_visible
+            let released_occluded = w.auto_confirm && w.release_occluded()
+            if released_occluded {
+                ui.engine.sync_focus_shown(w.slab.v.decl, w.eph, mut w.slab.shown)
+            }
+            let staged_focus = resolve_pending_focus(mut w)
+            let focus_changed = released_occluded || w.eph.focus != focus_before || w.slab.shown.focus_visible != vis_before
+            if w.slab.shown.has_hover_effects && focus_changed {
+                sync_scene_hover_sidecars(mut w)
+            }
+            ui.engine.ensure_field_text(w.slab.v.fields.view_of(), w.eph, mut w.slab.shown)
+            ui.engine.refresh_field_chrome_with(w.slab.v.decl, w.slab.v.fields, w.slab.v.field_stops.view_of(), w.slab.laid, text, mut w.slab.shown, w.eph)
+            let scrolled = w.scroll_moved || w.slab.shown.scrolling || w.slab.prev.scrolling
+            w.scroll_moved = false
+            // Whatever moved on its own may have left the pointer, or come under it.
+            let slid = w.slab.v.springs.show() && w.eph.pointer is .Hovers
+            let repick = (scrolled || slid) && w.eph.pointer_x >= 0.0 && w.eph.pointer_y >= 0.0
+            ui.engine.project(w.slab.v.decl, w.slab.shown, projects_paint, mut w.slab.out)
+            let picked_hover = w.routing.prepare_at(mut w.latch, w.members, w.slab.v.decl, w.slab.laid, w.slab.shown,
+                w.slab.out.hits, w.slab.v.fields, w.slab.v.field_stops, repick, w.eph.pointer_x, w.eph.pointer_y,
+                w.slab.v.vw, w.slab.v.vh, w.eph.focus, !w.staged && w.slab.v.decl.has_routes)
+            if w.routing.prepared is .Some(_) {
+                w.routing.routes_hash = w.live_routes_hash
+                if staged_focus is .Some(sf) && w.routing.staged_has_tab(sf) {
+                    w.routing.staged.focus = .Some(sf)
+                }
+            }
+            if repick && w.routing.prepared is .Some(_) {
+                let next_hover = match picked_hover {
+                    .Some(p) => if ui.authority.admit(w.authority, p) is .Some(_) { ui.Id { bits: p.target.owner.key } } else { ui.Id.none() }
+                    .None => ui.Id.none()
+                }
+                if w.eph.hover_to(next_hover) {
+                    if w.slab.shown.has_hover_effects {
+                        ui.engine.sync_hover_effects(w.slab.v.decl, w.eph, mut w.slab.shown)
+                        sync_scene_hover_sidecars(mut w)
+                        ui.engine.project(w.slab.v.decl, w.slab.shown, projects_paint, mut w.slab.out)
+                        if w.auto_confirm && w.slab.v.decl.has_overlay && w.release_occluded() {
+                            ui.engine.sync_focus_shown(w.slab.v.decl, w.eph, mut w.slab.shown)
+                            sync_scene_hover_sidecars(mut w)
+                            ui.engine.refresh_field_chrome_with(w.slab.v.decl, w.slab.v.fields, w.slab.v.field_stops.view_of(), w.slab.laid, text, mut w.slab.shown, w.eph)
+                            ui.engine.project(w.slab.v.decl, w.slab.shown, projects_paint, mut w.slab.out)
+                        }
+                        picked_hover = w.routing.prepare_at(mut w.latch, w.members, w.slab.v.decl, w.slab.laid, w.slab.shown,
+                            w.slab.out.hits, w.slab.v.fields, w.slab.v.field_stops, true, w.eph.pointer_x, w.eph.pointer_y,
+                            w.slab.v.vw, w.slab.v.vh, w.eph.focus, !w.staged && w.slab.v.decl.has_routes)
+                        if w.routing.prepared is .Some(_) {
+                            w.routing.routes_hash = w.live_routes_hash
+                            if staged_focus is .Some(sf) && w.routing.staged_has_tab(sf) {
+                                w.routing.staged.focus = .Some(sf)
+                            }
+                        }
+                    } else {
+                        sync_hover_state(mut w.slab.shown, mut w.slab.out, projects_paint, next_hover)
+                    }
+                    if w.slab.v.reads_hover {
+                        w.pending = w.pending.join(ui.engine.FrameKind.Rebuild { cause: hover_cause(w) })
+                    }
+                }
+                if w.auto_confirm && w.routing.prepared is .Some(_) {
+                    w.sync_pending_input_leave(picked_hover)
+                }
+            }
+            w.a11y.sync(w.slab.v.decl, w.slab.shown, w.eph, layout)
+            let preserved_pose = quiescent_same_pose
+                && !w.surfaces_dirty
+                && !released_occluded
+                && staged_focus is .None
+                && !repick
+                && !w.slab.shown.moving
+                && !w.slab.shown.scrolling
+                && !w.slab.shown.bounds_settled
+                && !w.slab.shown.cancel_ime
+                && w.slab.shown.id.len() == w.slab.v.decl.len()
+                && w.slab.shown.exiting_from.to_u64() == w.slab.shown.id.len()
+                && w.slab.shown.id.len() > 0u64
+            w.shown_pose_gen = if preserved_pose {
+                old_shown_gen
+            } else {
+                let next = old_shown_gen.wrapping_add(1u64)
+                if next == 0u64 { 1u64 } else { next }
+            }
+            w.last_commit_focus = w.eph.focus
+            w.last_commit_press = w.eph.press
+            w.last_commit_pointer_focus = w.eph.pointer_focus
+            w.last_commit_auto_confirm = w.auto_confirm
+            w.last_commit_scroll_clock = w.eph.scroll_clock
+            w.last_commit_sidecars = w.sidecars
+            w.last_commit_edit_gen = w.slab.v.edit_gen
+            w.last_commit_styles_len = w.slab.v.decl.styles.len()
+            w.last_commit_palette_gen = w.slab.v.decl.palette_gen
+            w.last_commit_style_sig = decl_style_sig(w.slab.v.decl)
+            w.last_commit_had_tracks = w.motion.items.len() != 0u64 || w.motion.handoffs.len() != 0u64
+            w.last_commit_trim_gen = w.trim_gen
+            w.last_projects_paint = projects_paint
+        }
+        w.slab.ran.push(ui.engine.Phase.Paint)
+        ui.engine.Backend.present(mut shell, w.slab.v.decl, w.slab.shown, w.slab.out, kind)
+        w.eph.cancel_ime = false
+        if w.auto_confirm {
+            let prev_stamp = w.latch.routes().stamp
+            w.routing.publish(mut w.latch)
+            w.refresh_input_focused_rect(w.latch.routes().stamp != prev_stamp && !w.staged)
+            if !fast_hover && !w.eph.hover.is_none() && w.latch.routes().stamp != prev_stamp && w.control(w.eph.hover) is .None {
+                if w.eph.hover_to(ui.Id.none()) {
+                    let was_idle = w.pending is ui.engine.FrameKind.Idle
+                    w.pending = w.pending.join(ui.engine.FrameKind.Paint)
+                    if was_idle { w.hover_only_paint = true }
+                    w.note_hover_changed()
+                }
+            }
+        }
+        if w.input_pending_leave is .Some(pl) && (w.eph.input_hover != .Some(pl) || !ui.engine.input_owner_live(w.authority, w.members, pl)) {
+            w.input_pending_leave = .None
+        }
+        if !w.a11y.update.is_empty() { ui.engine.Backend.access(mut shell, w.a11y) }
+        w.slab.ran.push(ui.engine.Phase.Present)
+        w.motion.sweep(w.now_ns)
+        w.shown_ns = w.now_ns
+    }
+    w.frames = w.frames + 1
+    w.last_step_frames = w.frames
+    kind
+}
+
+@budget(max_heap_allocs: 0)
+fn paint_if(moved: bool) -> ui.engine.FrameKind {
+    if moved { ui.engine.FrameKind.Paint } else { ui.engine.FrameKind.Idle }
+}
+
+@budget(max_heap_allocs: 0)
+fn scene_reads_hover<Msg>(w: ui.Scene<Msg>) -> bool {
+    if w.staged { w.draft.reads_hover } else { w.slab.v.reads_hover }
+}
+
+/// Internal to `pkg/ui`: upgrades pending work to a rebuild when hover changed while active draw reads hover.
+@budget(max_heap_allocs: 0)
+fn Scene.note_hover_changed<Msg>(mut w: ui.Scene<Msg>) {
+    if scene_reads_hover(w) {
+        w.hover_only_paint = false
+        w.pending = w.pending.join(ui.engine.FrameKind.Rebuild { cause: hover_cause(w) })
+    }
+}
+
+/// Internal to `pkg/ui`: queues or clears `input_pending_leave` for an uncaptured
+/// `input_hover` target against `picked`.
+@budget(max_heap_allocs: 0)
+fn Scene.sync_pending_input_leave<Msg>(mut w: ui.Scene<Msg>, picked: Option<ui.authority.Pick>) {
+    if w.eph.input_grip is .Some(_) || w.eph.drag is .Some(_) { return }
+    let .Some(prev_ih) = w.eph.input_hover else {
+        w.input_pending_leave = .None
+        return
+    }
+    let still_ih = match picked {
+        .Some(p) => ui.authority.admit(w.authority, p) is .Some(_)
+            && p.target.owner == prev_ih.owner
+            && p.target.window == prev_ih.window
+            && p.target.epoch == prev_ih.epoch
+            && ui.engine.is_member_input_handler(w.members, prev_ih.owner)
+        .None => false
+    }
+    if !still_ih && ui.engine.input_owner_live(w.authority, w.members, prev_ih) {
+        w.input_pending_leave = .Some(prev_ih)
+    } else {
+        w.input_pending_leave = .None
+    }
+}
+
+/// Internal to `pkg/ui`: upgrades pending work to a rebuild when cached text measurements became stale.
+@budget(max_heap_allocs: 0)
+fn Scene.note_measure_stale<Msg>(mut w: ui.Scene<Msg>) {
+    w.hover_only_paint = false
+    w.pending = w.pending.join(ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg })
+}
+
+priv fn run_effect<Msg>(mut w: ui.Scene<Msg>, move effect: ui.Effect<Msg>) {
+    w.hover_only_paint = false
+    match effect {
+        ui.Effect.Send { .. } => ()
+        ui.Effect.After { delay_ns, msg } => {
+            let due_ns: u64 = sat_add_u64(w.now_ns, delay_ns)
+            w.later.push(ui.engine.Later<Msg> { due_ns, msg: move msg })
+        }
+        ui.Effect.Focus { key } => {
+            clear_pending_focus(mut w)
+            if key.is_none() {
+                if focus_button(mut w.eph, ui.Id.none()) { w.pending = w.pending.join(.Paint) }
+            } else if w.control(key) is .Some(pick) {
+                let moved = focus_button(mut w.eph, key)
+                w.eph.focus_owner = .Some(pick.target.owner)
+                let field_moved = ui.engine.place_field_focus(mut w, key)
+                if moved || field_moved { w.pending = w.pending.join(.Paint) }
+            } else {
+                let moved = focus_button(mut w.eph, ui.Id.none())
+                if w.authority.right(key.bits) is .Some(r) && r.enabled
+                    && r.target.window == w.routing.window
+                    && (r.target.action == ui.engine.Action.Press.to_u32() || r.target.action == ui.engine.Action.Field.to_u32()) {
+                    w.pending_focus = .Some(r.target)
+                    w.pending = w.pending.join(.Paint)
+                } else if moved {
+                    w.pending = w.pending.join(.Paint)
+                }
+            }
+        }
+        ui.Effect.Animate { key, prop, to, token } => {
+            let from = if w.motion.has_track(key, prop) { w.motion.at(key, prop, w.now_ns) }
+                else { shown_prop_pose(w.slab.shown, key, prop) }
+            w.motion.animate(key, prop, from, to, w.now_ns, .Curve(token.enter))
+            w.pending = w.pending.join(if prop is .Width | .Height { .Relayout } else { .Paint })
+        }
+        ui.Effect.Quit => { w.quit = true }
+        ui.Effect.Fullscreen => { w.fullscreen = !w.fullscreen }
+        ui.Effect.Authority(change) => {
+            if ui.engine.authorize(mut w, change) { w.live_routes_hash = std.hash.mix64(w.live_routes_hash ^ 1u64) }
+            validate_pending_focus(mut w)
+        }
+    }
+}
+
+priv fn drain_sink<Msg>(mut sink: ui.Cmds<Msg>, mut dst: Vec<ui.Effect<Msg>>) {
+    loop {
+        let .Some(eff) = sink.pop() else { break }
+        dst.push(move eff)
+    }
+}
+
+/// Internal to `pkg/ui`: marks a rebuild and takes the reusable `Cmds` sink before calling `on`.
+fn dispatch_prepare<Msg>(mut w: ui.Scene<Msg>) -> ui.Cmds<Msg> {
+    w.hover_only_paint = false
+    w.pending = w.pending.join(ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg })
+    let sink = move w.cmd_buf
+    w.cmd_buf = ui.Cmds.new<Msg>()
+    sink
+}
+
+/// Internal to `pkg/ui`: moves `sink`'s effects onto `w.cmd_pending`, returns `sink` to `w`,
+/// and prepares `w.draft` for `draw(app, mut w.draft)`.
+fn dispatch_commit<Msg>(mut w: ui.Scene<Msg>, move sink: ui.Cmds<Msg>) {
+    drain_sink(mut sink, mut w.cmd_pending)
+    w.cmd_buf = move sink
+    begin_draft(mut w)
+    w.draft.clear_simple_field_rollback()
+}
+
+/// Internal to `pkg/ui`: runs non-`Send` effects above `floor` and returns the next `Send` message.
+fn pop_next_send<Msg>(mut w: ui.Scene<Msg>, floor: u64) -> Option<Msg> {
+    loop {
+        if w.cmd_pending.len() <= floor { return .None }
+        let eff = try { w.cmd_pending.pop()? } catch { NotFound {} => { return .None } }
+        match move eff {
+            ui.Effect.Send { msg } => return .Some(move msg)
+            other => run_effect(mut w, move other)
+        }
+    }
+}
+
+fn pop_input_pending<Msg>(mut w: ui.Scene<Msg>) -> Option<Msg> {
+    let msg = try { w.input_pending_msg.pop()? } catch { NotFound {} => { return .None } }
+    .Some(move msg)
+}
+
+priv fn abort_dispatch_state<Msg>(mut w: ui.Scene<Msg>, floor: u64, clear_clip: bool, need: ui.engine.FrameKind) {
+    if w.cmd_pending.len() > floor {
+        w.cmd_pending.truncate(floor)
+    }
+    w.staged = false
+    w.staged_measure_dropped = false
+    w.hover_only_paint = false
+    w.draft.abort_open_memo()
+    w.draft.request = .None
+    w.draft.drag_request = .None
+    w.draft.input_request = .None
+    w.draft.input_reply = ui.engine.INPUT_REPLY_NONE
+    w.draft.is_probe = false
+    w.draft.request_consumed = false
+    w.draft.reply = .None
+    w.input_stashed = .None
+    w.input_pending_msg.clear()
+    w.input_pending_grip = .None
+    w.draft.rollback_simple_fields()
+    w.draft.springs.undo()
+    w.slab.v.rollback_simple_fields()
+    w.slab.v.take_simple_fields(mut w.draft)
+    w.draft.clear_pending_measure()
+    w.slab.v.take_measure(mut w.draft)
+    restore_staged_probe(mut w, false)
+    w.sidecars = ui.engine.SidecarCaps {}
+    if clear_clip {
+        w.host_clip = .Local
+    }
+    w.pending = w.pending.join(need)
+}
+
+/// Internal to `pkg/ui`: callback action yielded by `InputDriver`, `RouteDriver`, and `RunDriver`.
+/// Keeps every `@inline` `*_with` entrypoint to one `draw` call site and one `on` call site.
+namespace ui.engine
+
+@derive(Copy)
+enum Pump<Msg> {
+    Done
+    Draw
+    On { msg: Msg }
+}
+
+@derive(Copy)
+enum EditDraft<Msg> {
+    Ignored
+    Consumed
+    Reply { msg: Msg }
+}
+
+/// Side-channel host metadata for `View.on_input` without altering `pub enum ui.Input`.
+@derive(Copy, Eq)
+pub struct InputMeta {
+    button: ui.Button = ui.Button.Left
+    mods: ui.Mods = ui.Mods {}
+    time_ns: u64 = 0u64
+    text_scalar: u32 = 0u32
+    repeat: bool = false
+    from_text: bool = false
+}
+
+priv fn default_input_meta(ev: ui.Input, now_ns: u64) -> InputMeta {
+    match ev {
+        ui.Input.Key { mods, .. } => InputMeta { mods, time_ns: now_ns }
+        _ => InputMeta { time_ns: now_ns }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum InputPhase {
+    Done
+    AfterDraw
+    AfterEditDraw
+    AfterCommitDraw
+    AfterUpDraw
+    AfterTickDraw
+    AfterFieldEditDraw
+    AfterDragDraw
+    AfterInputProbe
+}
+
+@derive(Copy, Eq)
+priv enum ProbeRole {
+    None
+    CancelOldDown
+    DownLeft { grip: InputGrip, x: f32, y: f32 }
+    DownOther { grip: InputGrip, x: f32, y: f32 }
+    MoveCaptured
+    MoveLeave
+    MoveHover { target: InputTarget, x: f32, y: f32 }
+    UpCaptured { target: InputTarget, button: ui.Button, started_on_top: bool, x: f32, y: f32 }
+    CancelCaptured
+    Wheel { x: f32, y: f32 }
+    Key
+    Composing { key: u64, empty: bool }
+    CommitText { key: u64 }
+    NotifyOnly
+}
+
+@derive(Copy, Eq)
+priv enum PendingHostKey {
+    None
+    KeyUp { key: ui.KeyIn }
+    Mods
+}
+
+@derive(Copy, Eq)
+priv enum HoverUndo {
+    None
+    /// Standalone `MoveLeave` (probe or `.On` in flight): abort restores `prev` while `input_hover` is `.None`.
+    Leave { prev: InputTarget }
+    /// Standalone `MoveHover` `.Send` (`.On` in flight): abort restores `prev` while `input_hover == .Some(target)`.
+    Hover { target: InputTarget, prev: Option<InputTarget> }
+    /// Armed by `accept_input_down` returning `.Send`: while `leave_sent` is `false`, abort restores `prev`
+    /// (if live); once `Leave` finishes (`.None` reply or `INP_PROV_LEAVE_COMMIT` in `.AfterDraw`),
+    /// `leave_sent` becomes `true` so abort clears `expected` unless `prev == .Some(expected)`.
+    /// `.Take` sets `commit_grip_on_leave: true` so the grip commits when the queued `Leave` completes.
+    WithGrip { expected: InputTarget, prev: Option<InputTarget>, leave_sent: bool, commit_grip_on_leave: bool }
+}
+
+/// Zero-allocation state machine driving `dispatch_pick_with`, `edit_field_with`, `input_with`,
+/// and `input_serial_with` across `draw` and `on` turns.
+struct InputDriver {
+    phase: InputPhase = .Done
+    floor: u64 = 0u64
+    need: ui.engine.FrameKind = ui.engine.FrameKind.Idle
+    edit_field: ui.Id = ui.Id.none()
+    edit_op: ui.FieldOperation = ui.FieldOperation.Type
+    edit_owner: ui.authority.Owner = ui.authority.Owner { key: 0u64, gen: 0u64 }
+    edit_prev: Option<DeclaredSelection> = .None
+    tick_now: u64 = 0u64
+    tick_idx: u64 = 0u64
+    tick_rem: u64 = 0u64
+    next_drag: Option<DragGrip> = .None
+    flags: u8 = 0u8
+    probe_role: ProbeRole = .None
+    next_leave: Option<InputTarget> = .None
+    pending_extra: PendingHostKey = .None
+    prev_input_focused: Option<InputTarget> = .None
+    prev_input_focused_rect: ui.Rect = ui.Rect.zero()
+    hover_undo: HoverUndo = .None
+    input_serial: u64 = 0u64
+    input_meta: InputMeta = InputMeta {}
+    input_flags: u8 = 0u8
+    focus_sync_steps: u8 = 0u8
+}
+
+priv const DRV_SKIP: u8 = 1u8
+priv const DRV_RELEASED: u8 = 2u8
+priv const DRV_COMMIT_HAD: u8 = 4u8
+priv const DRV_EDITED: u8 = 8u8
+priv const DRV_MIRROR_SEL: u8 = 16u8
+priv const DRV_KEEP_EDIT: u8 = 32u8
+priv const DRV_DRAG_START: u8 = 64u8
+priv const INP_RESUME_STASHED: u8 = 1u8
+priv const INP_SYNC_BEFORE_RESUME: u8 = 2u8
+priv const INP_PROV_FOCUS_SET: u8 = 4u8
+priv const INP_PROV_FOCUS_COMMIT: u8 = 8u8
+priv const INP_PROV_GRIP: u8 = 16u8
+priv const INP_PROV_GRIP_COMMIT: u8 = 32u8
+priv const INP_PROV_LEAVE_COMMIT: u8 = 64u8
+priv const INP_DRAIN_LEAVE: u8 = 128u8
+priv const MAX_FOCUS_SYNC_STEPS: u8 = 6u8
+
+priv fn start_next_drag<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) -> Option<Pump<Msg>> {
+    let .Some(ng) = d.next_drag else { return .None }
+    d.next_drag = .None
+    if drag_grip_live(w.authority, w.members, ng)
+        && w.eph.grip is .Some(g) && g.target.owner == ng.owner
+        && g.target.window == ng.window && g.target.epoch == ng.epoch {
+        w.eph.drag = .Some(ng)
+        let drag_ev = ui.DragEvent {
+            kind: .Start, x: ng.start_x, y: ng.start_y,
+            start_x: ng.start_x, start_y: ng.start_y,
+            dx: 0.0, dy: 0.0, rect: ng.rect,
+        }
+        d.flags = d.flags | DRV_DRAG_START
+        d.phase = .AfterDragDraw
+        ui.begin_drag_request(mut w, DragRequest { key: ng.owner.key, event: drag_ev })
+        return .Some(.Draw)
+    }
+    .None
+}
+
+fn InputDriver.idle() -> InputDriver {
+    InputDriver {}
+}
+
+fn InputDriver.edited(d: InputDriver) -> bool {
+    (d.flags & DRV_EDITED) != 0u8
+}
+
+fn InputDriver.for_dispatch(floor: u64) -> InputDriver {
+    InputDriver { phase: .AfterDraw, floor, flags: DRV_SKIP }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+fn InputDriver.is_refresh_draw(d: InputDriver) -> bool {
+    d.phase is .AfterDraw || d.phase is .AfterUpDraw || d.phase is .AfterTickDraw
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+fn InputDriver.preserves_edit(d: InputDriver) -> bool {
+    (d.flags & DRV_KEEP_EDIT) != 0u8
+}
+
+priv fn restore_live_hover<Msg>(mut w: ui.Scene<Msg>, prev: Option<InputTarget>) {
+    match prev {
+        .Some(t) => if input_owner_live(w.authority, w.members, t) { w.eph.input_hover = .Some(t) } else { w.eph.input_hover = .None }
+        .None => { w.eph.input_hover = .None }
+    }
+}
+
+priv fn commit_pending_leave<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) {
+    match d.hover_undo {
+        .Leave { .. } => { d.hover_undo = .None }
+        .WithGrip { expected, prev, commit_grip_on_leave, .. } => {
+            if commit_grip_on_leave {
+                d.hover_undo = .None
+                d.input_flags = d.input_flags & (255u8 ^ (INP_PROV_GRIP | INP_PROV_GRIP_COMMIT))
+                w.input_pending_grip = .None
+            } else {
+                d.hover_undo = .WithGrip { expected, prev, leave_sent: true, commit_grip_on_leave: false }
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Internal to `pkg/ui`: rolls back queued effects above `d.floor`, discards any stale staged
+/// draft, clears transient field/clipboard state, and preserves pending rebuild/paint when an
+/// inline `draw` or `on` unwinds mid-dispatch.
+fn InputDriver.abort<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) {
+    let phase = d.phase
+    let was_drag_start = phase is .AfterDragDraw && (d.flags & DRV_DRAG_START) != 0u8
+    let pending_drag = if was_drag_start { w.eph.drag } else { d.next_drag }
+    let had_cancel_stashed = (d.input_flags & INP_RESUME_STASHED) != 0u8 && w.input_stashed is .Some(ui.Input.Cancel)
+    if (d.input_flags & INP_PROV_FOCUS_SET) != 0u8 {
+        w.eph.input_focused = d.prev_input_focused
+        w.eph.input_focused_rect = d.prev_input_focused_rect
+    }
+    if (d.input_flags & INP_PROV_GRIP) != 0u8 {
+        if w.input_pending_grip is .Some(pg) && w.eph.input_grip == .Some(pg) {
+            w.eph.input_grip = .None
+        }
+    }
+    match d.hover_undo {
+        .None => ()
+        .Leave { prev } => {
+            if w.eph.input_hover is .None {
+                restore_live_hover(mut w, .Some(prev))
+            }
+        }
+        .Hover { target, prev } => {
+            if w.eph.input_hover == .Some(target) {
+                restore_live_hover(mut w, prev)
+            }
+        }
+        .WithGrip { expected, prev, leave_sent, .. } => {
+            if w.eph.input_hover == .Some(expected) {
+                if !leave_sent {
+                    restore_live_hover(mut w, prev)
+                } else if prev != .Some(expected) {
+                    w.eph.input_hover = .None
+                }
+            } else if w.eph.input_hover is .None && !leave_sent {
+                restore_live_hover(mut w, prev)
+            }
+        }
+    }
+    d.next_drag = .None
+    d.flags = d.flags & (255u8 ^ (DRV_MIRROR_SEL | DRV_KEEP_EDIT | DRV_DRAG_START))
+    d.probe_role = .None
+    d.next_leave = .None
+    d.pending_extra = .None
+    d.prev_input_focused = .None
+    d.prev_input_focused_rect = ui.Rect.zero()
+    d.hover_undo = .None
+    d.input_serial = 0u64
+    d.input_meta = InputMeta {}
+    d.input_flags = 0u8
+    d.focus_sync_steps = 0u8
+    w.input_stashed = .None
+    w.input_pending_msg.clear()
+    w.input_pending_grip = .None
+    let cancel_need: ui.engine.FrameKind = if had_cancel_stashed {
+        w.eph.drag = .None
+        let released = w.eph.press_to(ui.Id.none())
+        let left = w.eph.hover_to(ui.Id.none())
+        let flushed = flush_deferred_selection(mut w)
+        w.eph.input_hover = .None
+        w.eph.input_clicks.reset()
+        if left && ui.scene_reads_hover(w) {
+            ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+        } else {
+            ui.paint_if(released || left || flushed)
+        }
+    } else {
+        ui.engine.FrameKind.Idle
+    }
+    if phase is .Done {
+        w.pending = w.pending.join(cancel_need)
+        return
+    }
+    d.phase = .Done
+    let need = match phase {
+        .AfterDraw | .AfterUpDraw | .AfterTickDraw => d.need.join(ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg })
+        .AfterCommitDraw => d.need.join(ui.input_finish_commit(mut w, false, (d.flags & DRV_COMMIT_HAD) != 0u8))
+        _ => d.need
+    }
+    if pending_drag is .Some(pg) && w.eph.grip is .Some(g)
+        && g.target.owner == pg.owner && g.target.window == pg.window && g.target.epoch == pg.epoch {
+        if w.eph.press_to(ui.Id.none()) { need = need.join(.Paint) }
+    }
+    if was_drag_start { w.eph.drag = .None }
+    ui.abort_dispatch_state(mut w, d.floor, (d.flags & DRV_SKIP) == 0u8, need.join(cancel_need))
+}
+
+priv fn clone_input(ev: ui.Input) -> ui.Input {
+    match ev {
+        ui.Input.Move { x, y } => ui.Input.Move { x, y }
+        ui.Input.Down { x, y } => ui.Input.Down { x, y }
+        ui.Input.Up { x, y } => ui.Input.Up { x, y }
+        ui.Input.Wheel { x, y, dy, dx, phase, momentum_phase, precise } => ui.Input.Wheel { x, y, dy, dx, phase, momentum_phase, precise }
+        ui.Input.Pan { x, y, dy } => ui.Input.Pan { x, y, dy }
+        ui.Input.Key { key, mods } => ui.Input.Key { key, mods }
+        ui.Input.Preedit { text, cursor_start, cursor_end } => ui.Input.Preedit { text: text.clone(), cursor_start, cursor_end }
+        ui.Input.Commit { text, composed } => ui.Input.Commit { text: text.clone(), composed }
+        ui.Input.Cancel => ui.Input.Cancel
+        ui.Input.Focus { id } => ui.Input.Focus { id }
+        ui.Input.Activate { id } => ui.Input.Activate { id }
+        ui.Input.Voice { id } => ui.Input.Voice { id }
+        ui.Input.Resize { width, height } => ui.Input.Resize { width, height }
+        ui.Input.Tick { now_ns } => ui.Input.Tick { now_ns }
+    }
+}
+
+priv fn local_pt(x: f32, y: f32, rect: ui.Rect) -> (f32, f32) {
+    if std.f32.is_finite(x) && std.f32.is_finite(y) && std.f32.is_finite(rect.x) && std.f32.is_finite(rect.y) {
+        (x - rect.x, y - rect.y)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+priv fn make_pos_ev(move kind: ui.InputKind, x: f32, y: f32, rect: ui.Rect, mods: ui.Mods, time_ns: u64) -> ui.InputEvent {
+    let (lx, ly) = local_pt(x, y, rect)
+    ui.InputEvent { kind: move kind, x: lx, y: ly, rect, mods, time_ns }
+}
+
+priv fn make_focus_ev(move kind: ui.InputKind, rect: ui.Rect, mods: ui.Mods, time_ns: u64) -> ui.InputEvent {
+    ui.InputEvent { kind: move kind, x: 0.0, y: 0.0, rect, mods, time_ns }
+}
+
+priv fn focused_input_target<Msg>(w: ui.Scene<Msg>) -> Option<(InputTarget, ui.Rect)> {
+    let id = w.eph.focus
+    if id.is_none() || w.routing.displayed.is_occluded(id) { return .None }
+    if w.control(id) is .Some(p) {
+        if !is_member_input_handler(w.members, p.target.owner) { return .None }
+        let .Some(rect) = w.displayed_input_rect_for(id.bits) else { return .None }
+        return .Some((InputTarget { owner: p.target.owner, window: p.target.window, epoch: p.target.epoch }, rect))
+    }
+    if w.routing.displayed.focused_input is .Some(fi) && fi.target.owner.key == id.bits {
+        let pick = ui.authority.Pick { stamp: w.latch.routes().stamp, target: fi.target }
+        if ui.authority.admit(w.authority, pick) is .Some(_) && is_member_input_handler(w.members, fi.target.owner) {
+            return .Some((InputTarget { owner: fi.target.owner, window: fi.target.window, epoch: fi.target.epoch }, fi.rect))
+        }
+    }
+    .None
+}
+
+priv fn start_probe<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, key: u64, role: ProbeRole, move event: ui.InputEvent) -> Pump<Msg> from {} {
+    d.probe_role = role
+    d.phase = .AfterInputProbe
+    ui.begin_input_request(mut w, key, move event)
+    .Draw
+}
+
+priv fn try_sync_input_focus<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) -> Option<Pump<Msg>> from {} {
+    if w.quit || d.focus_sync_steps >= MAX_FOCUS_SYNC_STEPS { return .None }
+    if w.eph.input_focused is .None && !w.has_input_handlers() && w.routing.displayed.inputs.is_empty() && w.routing.displayed.focused_input is .None { return .None }
+    let cur = focused_input_target(w)
+    if w.eph.input_focused is .Some(prev) {
+        match cur {
+            .Some((o, rect)) => {
+                if o == prev {
+                    w.eph.input_focused_rect = rect
+                    return .None
+                }
+            }
+            .None => ()
+        }
+        let old_foc = w.eph.input_focused
+        let old_rect = w.eph.input_focused_rect
+        w.eph.input_focused = .None
+        w.eph.input_focused_rect = ui.Rect.zero()
+        let prev_rect: Option<ui.Rect> = match w.displayed_input_rect_for(prev.owner.key) {
+            .Some(r) => .Some(r)
+            .None => if w.routing.displayed.focused_input is .Some(fi) && fi.target.owner == prev.owner && fi.target.window == prev.window && fi.target.epoch == prev.epoch {
+                .Some(fi.rect)
+            } else if std.f32.is_finite(old_rect.w) && std.f32.is_finite(old_rect.h) && old_rect.w > 0.0 && old_rect.h > 0.0 {
+                .Some(old_rect)
+            } else {
+                .None
+            }
+        }
+        if input_owner_live(w.authority, w.members, prev) && prev_rect is .Some(rect) {
+            d.prev_input_focused = old_foc
+            d.prev_input_focused_rect = old_rect
+            d.input_flags = d.input_flags | INP_PROV_FOCUS_SET
+            d.focus_sync_steps = d.focus_sync_steps + 1u8
+            let t = if d.input_meta.time_ns != 0u64 { d.input_meta.time_ns } else { w.now_ns }
+            let mods = d.input_meta.mods
+            return .Some(start_probe(mut d, mut w, prev.owner.key, .NotifyOnly, make_focus_ev(.Blur, rect, mods, t)))
+        }
+    }
+    if w.eph.input_focused is .None && cur is .Some((tgt, rect)) {
+        d.prev_input_focused = .None
+        d.prev_input_focused_rect = ui.Rect.zero()
+        d.input_flags = d.input_flags | INP_PROV_FOCUS_SET
+        w.eph.input_focused = .Some(tgt)
+        w.eph.input_focused_rect = rect
+        d.focus_sync_steps = d.focus_sync_steps + 1u8
+        let t = if d.input_meta.time_ns != 0u64 { d.input_meta.time_ns } else { w.now_ns }
+        let mods = d.input_meta.mods
+        return .Some(start_probe(mut d, mut w, tgt.owner.key, .NotifyOnly, make_focus_ev(.Focus, rect, mods, t)))
+    }
+    .None
+}
+
+priv fn finish_focus_or_pending<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) -> Option<Pump<Msg>> {
+    if w.quit {
+        w.input_stashed = .None
+        w.input_pending_msg.clear()
+        w.input_pending_grip = .None
+        w.input_pending_leave = .None
+        d.next_leave = .None
+        d.pending_extra = .None
+        d.input_flags = 0u8
+        d.hover_undo = .None
+        d.prev_input_focused = .None
+        d.prev_input_focused_rect = ui.Rect.zero()
+        return .None
+    }
+    match try_sync_input_focus(mut d, mut w) {
+        .Some(p) => return .Some(move p)
+        .None => ()
+    }
+    match ui.pop_input_pending(mut w) {
+        .Some(msg) => {
+            let pg = w.input_pending_grip
+            let still_ok = match pg {
+                .Some(grip) => input_grip_live(w.authority, w.members, grip) && w.eph.input_grip == .Some(grip)
+                .None => true
+            }
+            if still_ok {
+                d.input_flags = d.input_flags | INP_PROV_GRIP_COMMIT
+                d.phase = .AfterDraw
+                return .Some(.On { msg: move msg })
+            }
+            if d.hover_undo is .WithGrip { expected, prev, .. } {
+                if w.eph.input_hover == .Some(expected) && prev != .Some(expected) {
+                    w.eph.input_hover = .None
+                    w.input_pending_leave = .None
+                }
+                d.hover_undo = .None
+            }
+            w.input_pending_grip = .None
+            d.input_flags = d.input_flags & (255u8 ^ (INP_PROV_GRIP | INP_PROV_GRIP_COMMIT | INP_PROV_LEAVE_COMMIT))
+            .None
+        }
+        .None => .None
+    }
+}
+
+priv fn clear_pending_leave_for<Msg>(mut w: ui.Scene<Msg>, target: InputTarget) {
+    if w.input_pending_leave == .Some(target) {
+        w.input_pending_leave = .None
+    }
+}
+
+priv fn queue_input_leave<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, target: InputTarget) {
+    w.eph.input_hover = .None
+    clear_pending_leave_for(mut w, target)
+    if input_owner_live(w.authority, w.members, target) {
+        d.next_leave = .Some(target)
+        if d.hover_undo is .None {
+            d.hover_undo = .Leave { prev: target }
+        }
+    }
+}
+
+priv fn pick_published_control<Msg>(w: ui.Scene<Msg>, x: f32, y: f32) -> Option<ui.authority.Pick> {
+    let p = ui.authority.pick(w.latch.routes(), .Control, x, y)?
+    if ui.authority.admit(w.authority, p) is .Some(_) { .Some(p) } else { .None }
+}
+
+priv fn arm_leave_if_drag_cleared<Msg>(mut d: InputDriver, w: ui.Scene<Msg>, had_drag: bool) {
+    if had_drag && w.eph.drag is .None && w.input_pending_leave is .Some(_) {
+        d.input_flags = d.input_flags | INP_DRAIN_LEAVE
+    }
+}
+
+priv fn stage_deferred_input_leave<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) {
+    if w.eph.input_grip is .Some(_) || w.eph.drag is .Some(_) || w.routing.pointer_frozen { return }
+    // Intentionally consumed before probing so an unwinding .Leave handler cannot spin-loop via wants_frame_now().
+    let pending = std.mem.replace(mut w.input_pending_leave, .None)
+    let .Some(lo) = pending else { return }
+    if w.eph.input_hover != .Some(lo) {
+        return
+    }
+    let still_under = w.eph.pointer is .Hovers
+        && w.eph.pointer_x >= 0.0
+        && w.eph.pointer_y >= 0.0
+        && pick_published_control(w, w.eph.pointer_x, w.eph.pointer_y) is .Some(cp)
+        && cp.target.owner == lo.owner
+        && cp.target.window == lo.window
+        && cp.target.epoch == lo.epoch
+        && is_member_input_handler(w.members, lo.owner)
+    if !still_under {
+        queue_input_leave(mut d, mut w, lo)
+    }
+}
+
+priv fn start_next_leave_probe<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) -> Option<Pump<Msg>> {
+    if w.quit {
+        w.input_pending_leave = .None
+        d.next_leave = .None
+        d.input_flags = d.input_flags & (255u8 ^ INP_DRAIN_LEAVE)
+        d.hover_undo = .None
+        return .None
+    }
+    if d.next_leave is .None && (d.input_flags & INP_DRAIN_LEAVE) != 0u8 {
+        d.input_flags = d.input_flags & (255u8 ^ INP_DRAIN_LEAVE)
+        stage_deferred_input_leave(mut d, mut w)
+    }
+    if d.next_leave is .Some(lo) {
+        d.next_leave = .None
+        if input_owner_live(w.authority, w.members, lo) {
+            let rect = match w.input_rect_for(lo.owner.key) {
+                .Some(r) => r
+                .None => ui.Rect.zero()
+            }
+            let t = if d.input_meta.time_ns != 0u64 { d.input_meta.time_ns } else { w.now_ns }
+            let mods = d.input_meta.mods
+            let px = w.eph.pointer_x
+            let py = w.eph.pointer_y
+            if d.hover_undo is .None && w.eph.input_hover is .None { d.hover_undo = .Leave { prev: lo } }
+            return .Some(start_probe(mut d, mut w, lo.owner.key, .MoveLeave, make_pos_ev(.Leave, px, py, rect, mods, t)))
+        } else {
+            let skip = match d.hover_undo { .Leave { prev } => prev != lo, _ => false }
+            if !skip { commit_pending_leave(mut d, mut w) }
+        }
+    }
+    .None
+}
+
+priv fn finish_or_continue_input<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Msg>) -> Option<Pump<Msg>> {
+    if w.quit {
+        return finish_focus_or_pending(mut d, mut w)
+    }
+    if start_next_leave_probe(mut d, mut w) is .Some(p) {
+        return .Some(move p)
+    }
+    if (d.input_flags & INP_SYNC_BEFORE_RESUME) != 0u8 {
+        match try_sync_input_focus(mut d, mut w) {
+            .Some(p) => return .Some(move p)
+            .None => { d.input_flags = d.input_flags & (255u8 ^ INP_SYNC_BEFORE_RESUME) }
+        }
+    }
+    if (d.input_flags & INP_RESUME_STASHED) != 0u8 {
+        d.input_flags = d.input_flags & (255u8 ^ INP_RESUME_STASHED)
+        let st = std.mem.replace(mut w.input_stashed, .None)
+        if st is .Some(ev) {
+            let p = route_input_after_prefix(mut d, mut w, ev)
+            if !(p is .Done) { return .Some(move p) }
+        }
+    }
+    if !(d.pending_extra is .None) {
+        match try_sync_input_focus(mut d, mut w) {
+            .Some(p) => return .Some(move p)
+            .None => ()
+        }
+        let ex = d.pending_extra
+        d.pending_extra = .None
+        if focused_input_target(w) is .Some((tgt, rect)) {
+            match ex {
+                .KeyUp { key } => {
+                    let mods = d.input_meta.mods
+                    let time_ns = d.input_meta.time_ns
+                    return .Some(start_probe(mut d, mut w, tgt.owner.key, .NotifyOnly, make_focus_ev(.KeyUp { key }, rect, mods, time_ns)))
+                }
+                .Mods => {
+                    let mods = d.input_meta.mods
+                    let time_ns = d.input_meta.time_ns
+                    return .Some(start_probe(mut d, mut w, tgt.owner.key, .NotifyOnly, make_focus_ev(.Mods, rect, mods, time_ns)))
+                }
+                .None => ()
+            }
+        }
+    }
+    finish_focus_or_pending(mut d, mut w)
+}
+
+priv fn update_hover_for_input<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, x: f32, y: f32, owner: ui.authority.Owner) {
+    ui.clear_hover_only_paint(mut w)
+    w.eph.pointer_x = x
+    w.eph.pointer_y = y
+    let moved = w.eph.hover_to(ui.Id { bits: owner.key })
+    if moved {
+        d.need = d.need.join(if ui.scene_reads_hover(w) {
+            ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+        } else {
+            ui.engine.FrameKind.Paint
+        })
+    }
+}
+
+fn apply_input_plan<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, move plan: ui.InputPlan<Msg>) -> Pump<Msg> {
+    match move plan {
+        ui.InputPlan.Skip => {
+            d.flags = d.flags | DRV_SKIP
+            .Done
+        }
+        ui.InputPlan.Ready { need, action } => {
+            d.need = d.need.join(need)
+            match move action {
+                ui.InputAction.Done => {
+                    if w.quit {
+                        w.input_stashed = .None
+                        w.input_pending_msg.clear()
+                        w.input_pending_grip = .None
+                        w.input_pending_leave = .None
+                        d.next_leave = .None
+                        d.pending_extra = .None
+                        d.input_flags = 0u8
+                        d.hover_undo = .None
+                        d.prev_input_focused = .None
+                        d.prev_input_focused_rect = ui.Rect.zero()
+                    } else {
+                        match try_sync_input_focus(mut d, mut w) {
+                            .Some(p) => return move p
+                            .None => ()
+                        }
+                        if start_next_leave_probe(mut d, mut w) is .Some(p) {
+                            return move p
+                        }
+                    }
+                    d.phase = .Done
+                    ui.input_finish(mut w, d.need)
+                    .Done
+                }
+                ui.InputAction.Send { msg } => {
+                    d.phase = .AfterDraw
+                    .On { msg: move msg }
+                }
+                ui.InputAction.UpSend { msg, released } => {
+                    if released { d.flags = d.flags | DRV_RELEASED }
+                    d.phase = .AfterUpDraw
+                    .On { msg: move msg }
+                }
+                ui.InputAction.Edit { pending } => {
+                    let op = pending.change.operation
+                    let field = pending.field
+                    let owner = pending.owner_before
+                    let prev = pending.prev_decl
+                    if ui.begin_edit_field(mut w, field, pending.change) {
+                        d.phase = .AfterEditDraw
+                        d.edit_field = field
+                        d.edit_op = op
+                        d.edit_owner = owner
+                        d.edit_prev = prev
+                        .Draw
+                    } else {
+                        d.phase = .Done
+                        ui.input_finish(mut w, d.need)
+                        .Done
+                    }
+                }
+                ui.InputAction.Commit { pending, had } => {
+                    let op = pending.change.operation
+                    let field = pending.field
+                    let owner = pending.owner_before
+                    let prev = pending.prev_decl
+                    if had { d.flags = d.flags | DRV_COMMIT_HAD }
+                    if ui.begin_edit_field(mut w, field, pending.change) {
+                        d.phase = .AfterCommitDraw
+                        d.edit_field = field
+                        d.edit_op = op
+                        d.edit_owner = owner
+                        d.edit_prev = prev
+                        .Draw
+                    } else {
+                        let cn = ui.input_finish_commit(mut w, false, had)
+                        d.phase = .Done
+                        ui.input_finish(mut w, d.need.join(cn))
+                        .Done
+                    }
+                }
+                ui.InputAction.Drag { key, event, next } => {
+                    if event.kind is .Start { d.flags = d.flags | DRV_DRAG_START }
+                    ui.begin_drag_request(mut w, ui.engine.DragRequest { key, event })
+                    d.phase = .AfterDragDraw
+                    d.next_drag = next
+                    .Draw
+                }
+                ui.InputAction.Tick { now_ns, rem } => {
+                    let idx: u64 = 0u64
+                    let left: u64 = rem
+                    match ui.pop_due_timer(mut w, now_ns, mut idx, mut left) {
+                        .Some(msg) => {
+                            d.phase = .AfterTickDraw
+                            d.tick_now = now_ns
+                            d.tick_idx = idx
+                            d.tick_rem = left
+                            .On { msg: move msg }
+                        }
+                        .None => {
+                            d.need = d.need.join(ui.input_tick_need(w))
+                            match try_sync_input_focus(mut d, mut w) {
+                                .Some(p) => return move p
+                                .None => ()
+                            }
+                            if start_next_leave_probe(mut d, mut w) is .Some(p) {
+                                return move p
+                            }
+                            d.phase = .Done
+                            ui.input_finish(mut w, d.need)
+                            .Done
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn route_input_after_prefix<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Msg>, ev: ui.Input) -> Pump<Msg> {
+    match ev {
+        ui.Input.Down { x, y } => {
+            let meta = d.input_meta
+            if meta.button is .Left {
+                let picked = w.pick(.Control, x, y)
+                if picked is .Some(p) && is_member_input_handler(w.members, p.target.owner)
+                    && w.input_rect_for(p.target.owner.key) is .Some(rect) {
+                    let clicks = w.eph.input_clicks.record(p.target.owner, p.target.epoch, .Left, x, y, meta.time_ns)
+                    let grip = InputGrip { owner: p.target.owner, window: p.target.window, epoch: p.target.epoch, button: .Left, started_on_top: true, serial: d.input_serial, rect }
+                    w.input_stashed = .Some(clone_input(ev))
+                    return start_probe(mut d, mut w, p.target.owner.key, .DownLeft { grip, x, y }, make_pos_ev(.Down { button: .Left, clicks }, x, y, rect, meta.mods, meta.time_ns))
+                }
+                w.eph.input_clicks.reset()
+                let had_drag = w.eph.drag is .Some(_)
+                let plan = ui.input_begin(mut w, ev, d.input_serial)
+                arm_leave_if_drag_cleared(mut d, w, had_drag)
+                return apply_input_plan(mut d, mut w, move plan)
+            }
+            if w.pick_input_below(x, y, w.pointer_routes_len()) is .Some((p, rect, _)) {
+                let clicks = w.eph.input_clicks.record(p.target.owner, p.target.epoch, meta.button, x, y, meta.time_ns)
+                let p_tgt = InputTarget { owner: p.target.owner, window: p.target.window, epoch: p.target.epoch }
+                let started_on_top = (w.pick(.Control, x, y) is .Some(tp) && tp.target == p.target) || w.eph.input_hover == .Some(p_tgt)
+                let grip = InputGrip { owner: p.target.owner, window: p.target.window, epoch: p.target.epoch, button: meta.button, started_on_top, serial: d.input_serial, rect }
+                return start_probe(mut d, mut w, p.target.owner.key, .DownOther { grip, x, y }, make_pos_ev(.Down { button: meta.button, clicks }, x, y, rect, meta.mods, meta.time_ns))
+            }
+            w.eph.input_clicks.reset()
+            w.eph.pointer_x = x
+            w.eph.pointer_y = y
+            .Done
+        }
+        ui.Input.Move { x, y } => {
+            if w.eph.drag is .None && w.pick(.Control, x, y) is .Some(p)
+                && is_member_input_handler(w.members, p.target.owner)
+                && w.input_rect_for(p.target.owner.key) is .Some(rect) {
+                let target = InputTarget { owner: p.target.owner, window: p.target.window, epoch: p.target.epoch }
+                w.input_stashed = .Some(clone_input(ev))
+                let meta = d.input_meta
+                return start_probe(mut d, mut w, p.target.owner.key, .MoveHover { target, x, y }, make_pos_ev(.Move, x, y, rect, meta.mods, meta.time_ns))
+            }
+            let had_drag = w.eph.drag is .Some(_)
+            let plan = ui.input_begin(mut w, ev, d.input_serial)
+            arm_leave_if_drag_cleared(mut d, w, had_drag)
+            apply_input_plan(mut d, mut w, move plan)
+        }
+        ui.Input.Key { key, mods } => {
+            if !(key is ui.KeyIn.Hotkey { .. }) && ui.bound_owned_key_slot(w, key, mods) is .None {
+                if focused_input_target(w) is .Some((tgt, rect)) {
+                    w.input_stashed = .Some(clone_input(ev))
+                    let meta = d.input_meta
+                    let kind: ui.InputKind = if meta.from_text && meta.text_scalar != 0u32 {
+                        ui.InputKind.Text { text: std.text.from_scalar(meta.text_scalar) }
+                    } else {
+                        ui.InputKind.Key { key, repeat: meta.repeat }
+                    }
+                    return start_probe(mut d, mut w, tgt.owner.key, .Key, make_focus_ev(move kind, rect, mods, meta.time_ns))
+                }
+            }
+            let plan = ui.input_begin(mut w, ev, d.input_serial)
+            return apply_input_plan(mut d, mut w, move plan)
+        }
+        ui.Input.Preedit { text, cursor_end, .. } => {
+            if focused_input_target(w) is .Some((tgt, rect)) {
+                w.input_stashed = .Some(clone_input(ev))
+                let meta = d.input_meta
+                return start_probe(mut d, mut w, tgt.owner.key, .Composing { key: tgt.owner.key, empty: text.is_empty() }, make_focus_ev(.Composing { text: text.clone(), caret: cursor_end.to_u64() }, rect, meta.mods, meta.time_ns))
+            }
+            let plan = ui.input_begin(mut w, ev, d.input_serial)
+            return apply_input_plan(mut d, mut w, move plan)
+        }
+        ui.Input.Commit { text, .. } => {
+            if !text.is_empty() && focused_input_target(w) is .Some((tgt, rect)) {
+                w.input_stashed = .Some(clone_input(ev))
+                let meta = d.input_meta
+                return start_probe(mut d, mut w, tgt.owner.key, .CommitText { key: tgt.owner.key }, make_focus_ev(.Text { text: text.clone() }, rect, meta.mods, meta.time_ns))
+            }
+            let plan = ui.input_begin(mut w, ev, d.input_serial)
+            return apply_input_plan(mut d, mut w, move plan)
+        }
+        ui.Input.Cancel => {
+            let plan = ui.input_begin(mut w, ev, d.input_serial)
+            apply_input_plan(mut d, mut w, move plan)
+        }
+        _ => .Done
+    }
+}
+
+priv fn accept_input_down<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, grip: InputGrip, x: f32, y: f32, move reply: Option<Msg>) -> Pump<Msg> {
+    w.input_stashed = .None
+    w.eph.input_grip = .Some(grip)
+    let new_tgt = InputTarget { owner: grip.owner, window: grip.window, epoch: grip.epoch }
+    let prev_h_opt = w.eph.input_hover
+    if prev_h_opt is .Some(prev_h) && prev_h != new_tgt && input_owner_live(w.authority, w.members, prev_h) {
+        d.next_leave = .Some(prev_h)
+    }
+    w.eph.input_hover = .Some(new_tgt)
+    w.input_pending_leave = .None
+    let prev_drag = w.eph.drag
+    w.eph.drag = .None
+    let rel = w.eph.press_to(ui.Id.none())
+    ui.clear_pending_focus(mut w)
+    let gid = ui.Id { bits: grip.owner.key }
+    let foc = ui.focus_button(mut w.eph, gid)
+    w.eph.focus_owner = .Some(grip.owner)
+    let was_ptr = w.eph.pointer_focus
+    w.eph.pointer_focus = true
+    let fm = ui.engine.place_field_focus(mut w, gid)
+    d.need = d.need.join(ui.paint_if(rel || foc || !was_ptr || fm))
+    let prev_x = w.eph.pointer_x
+    let prev_y = w.eph.pointer_y
+    w.eph.pointer_x = x
+    w.eph.pointer_y = y
+    let leave_queued = d.next_leave is .Some(_)
+    match move reply {
+        .Some(msg) => {
+            w.input_pending_msg.clear()
+            w.input_pending_msg.push(move msg)
+            w.input_pending_grip = .Some(grip)
+            d.hover_undo = .WithGrip { expected: new_tgt, prev: prev_h_opt, leave_sent: !leave_queued, commit_grip_on_leave: false }
+            d.input_flags = d.input_flags | INP_PROV_GRIP
+        }
+        .None => if leave_queued {
+            w.input_pending_grip = .Some(grip)
+            d.hover_undo = .WithGrip { expected: new_tgt, prev: prev_h_opt, leave_sent: false, commit_grip_on_leave: true }
+            d.input_flags = d.input_flags | INP_PROV_GRIP
+        }
+    }
+    if prev_drag is .Some(pd) && drag_grip_live(w.authority, w.members, pd) {
+        let (px, py) = ui.finite_drag_pt(prev_x, prev_y, pd.start_x, pd.start_y, pd)
+        d.phase = .AfterDragDraw
+        ui.begin_drag_request(mut w, DragRequest { key: pd.owner.key, event: ui.DragEvent { kind: .Cancel, x: px, y: py, start_x: pd.start_x, start_y: pd.start_y, dx: px - pd.start_x, dy: py - pd.start_y, rect: pd.rect } })
+        return .Draw
+    }
+    .Done
+}
+
+fn InputDriver.begin_pick<Msg: std.Clone>(mut w: ui.Scene<Msg>, p: ui.authority.Pick) -> (InputDriver, Pump<Msg>) {
+    let floor = w.cmd_pending.len()
+    match ui.take_pick_msg(mut w, p) {
+        .Some(msg) => (InputDriver { phase: .AfterDraw, floor, flags: DRV_SKIP }, .On { msg: move msg })
+        .None => (InputDriver {}, .Done)
+    }
+}
+
+fn InputDriver.begin_edit<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, change: ui.FieldChange) -> (InputDriver, Pump<Msg>) {
+    let op = change.operation
+    let owner = field_owner(w, id)
+    let prev = w.eph.declared_selection
+    if !ui.begin_edit_field(mut w, id, change) {
+        return (InputDriver {}, .Done)
+    }
+    (InputDriver {
+        phase: .AfterFieldEditDraw
+        floor: w.cmd_pending.len()
+        edit_field: id
+        edit_op: op
+        edit_owner: owner
+        edit_prev: prev
+    }, .Draw)
+}
+
+fn InputDriver.begin_input<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: ui.Input, serial: u64) -> (InputDriver, Pump<Msg>) {
+    let now_ns = w.now_ns
+    InputDriver.begin_input_with_meta(mut w, ev, serial, default_input_meta(ev, now_ns))
+}
+
+fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: ui.Input, serial: u64, meta: InputMeta) -> (InputDriver, Pump<Msg>) {
+    w.input_stashed = .None
+    w.input_pending_msg.clear()
+    w.input_pending_grip = .None
+    let pointer_lifted = w.eph.follow_pointer(ev, serial)
+    if pointer_lifted && w.eph.hover_to(ui.Id.none()) {
+        ui.clear_hover_only_paint(mut w)
+        w.pending = w.pending.join(if ui.scene_reads_hover(w) { .Rebuild { cause: .Msg } } else { .Paint })
+    }
+    if w.input_pending_leave is .Some(pl) && (w.eph.input_hover != .Some(pl) || !input_owner_live(w.authority, w.members, pl)) {
+        w.input_pending_leave = .None
+    }
+    let d = InputDriver { floor: w.cmd_pending.len(), input_serial: serial, input_meta: meta }
+    let has_any = w.has_input_handlers() || w.eph.input_grip is .Some(_) || w.eph.input_hover is .Some(_)
+        || w.eph.input_focused is .Some(_) || !(w.routing.displayed.inputs.is_empty())
+        || w.routing.displayed.focused_input is .Some(_)
+    if !has_any {
+        if ev is ui.Input.Down { .. } | ui.Input.Cancel {
+            w.eph.input_clicks.reset()
+        }
+        if (ev is ui.Input.Down { .. } || ev is ui.Input.Up { .. }) && !(meta.button is .Left) {
+            if ev is ui.Input.Down { x, y } {
+                w.eph.pointer_x = x
+                w.eph.pointer_y = y
+            } else if ev is ui.Input.Up { x, y } {
+                if w.eph.grip is .None || serial == w.eph.grip_serial {
+                    w.eph.pointer_x = x
+                    w.eph.pointer_y = y
+                }
+            }
+            ui.input_finish(mut w, .Idle)
+            return (InputDriver {}, .Done)
+        }
+        let plan = ui.input_begin(mut w, ev, serial)
+        let p = apply_input_plan(mut d, mut w, move plan)
+        return (move d, move p)
+    }
+    match ev {
+        ui.Input.Down { x, y } => {
+            if w.eph.input_grip is .Some(old) {
+                w.eph.input_grip = .None
+                if input_grip_live(w.authority, w.members, old) {
+                    let rect = match w.input_rect_for(old.owner.key) {
+                        .Some(r) => r
+                        .None => old.rect
+                    }
+                    w.input_stashed = .Some(clone_input(ev))
+                    d.input_flags = d.input_flags | INP_RESUME_STASHED
+                    if w.eph.input_hover == .Some(InputTarget { owner: old.owner, window: old.window, epoch: old.epoch }) {
+                        w.eph.input_hover = .None
+                        w.input_pending_leave = .None
+                    }
+                    let px = w.eph.pointer_x
+                    let py = w.eph.pointer_y
+                    let p = start_probe(mut d, mut w, old.owner.key, .CancelOldDown, make_pos_ev(.Cancel, px, py, rect, meta.mods, meta.time_ns))
+                    return (move d, move p)
+                }
+            }
+            let p = route_input_after_prefix(mut d, mut w, ev)
+            if p is .Done && d.phase is .Done {
+                if try_sync_input_focus(mut d, mut w) is .Some(np) { return (move d, move np) }
+                if (d.flags & DRV_SKIP) == 0u8 { ui.input_finish(mut w, d.need) }
+            }
+            return (move d, move p)
+        }
+        ui.Input.Move { x, y } => {
+            if w.eph.input_grip is .Some(ig) {
+                if !std.f32.is_finite(x) || !std.f32.is_finite(y) {
+                    ui.input_finish(mut w, .Idle)
+                    return (InputDriver {}, .Done)
+                }
+                if input_grip_live(w.authority, w.members, ig) {
+                    w.eph.pointer_x = x
+                    w.eph.pointer_y = y
+                    let rect = match w.input_rect_for(ig.owner.key) {
+                        .Some(r) => r
+                        .None => ig.rect
+                    }
+                    let p = start_probe(mut d, mut w, ig.owner.key, .MoveCaptured, make_pos_ev(.Move, x, y, rect, meta.mods, meta.time_ns))
+                    return (move d, move p)
+                }
+                w.eph.input_grip = .None
+            }
+            if w.eph.drag is .None && w.eph.input_hover is .Some(prev) {
+                let cur_tgt: Option<InputTarget> = if w.pick(.Control, x, y) is .Some(cp)
+                    && is_member_input_handler(w.members, cp.target.owner) {
+                    .Some(InputTarget { owner: cp.target.owner, window: cp.target.window, epoch: cp.target.epoch })
+                } else {
+                    .None
+                }
+                let same = match cur_tgt {
+                    .Some(ct) => ct == prev
+                    .None => false
+                }
+                if !same {
+                    w.eph.input_hover = .None
+                    clear_pending_leave_for(mut w, prev)
+                    if input_owner_live(w.authority, w.members, prev) {
+                        let rect = match w.input_rect_for(prev.owner.key) {
+                            .Some(r) => r
+                            .None => ui.Rect.zero()
+                        }
+                        w.input_stashed = .Some(clone_input(ev))
+                        d.input_flags = d.input_flags | INP_RESUME_STASHED
+                        d.hover_undo = .Leave { prev }
+                        let p = start_probe(mut d, mut w, prev.owner.key, .MoveLeave, make_pos_ev(.Leave, x, y, rect, meta.mods, meta.time_ns))
+                        return (move d, move p)
+                    }
+                } else {
+                    if w.routing.pointer_frozen {
+                        w.sync_pending_input_leave(pick_published_control(w, x, y))
+                    } else {
+                        clear_pending_leave_for(mut w, prev)
+                    }
+                }
+            }
+            let p = route_input_after_prefix(mut d, mut w, ev)
+            if p is .Done && d.phase is .Done {
+                if try_sync_input_focus(mut d, mut w) is .Some(np) { return (move d, move np) }
+                if (d.flags & DRV_SKIP) == 0u8 { ui.input_finish(mut w, d.need) }
+            }
+            return (move d, move p)
+        }
+        ui.Input.Up { x, y } => {
+            if w.eph.input_grip is .Some(ig) {
+                if serial != ig.serial { return (InputDriver { flags: DRV_SKIP }, .Done) }
+                if meta.button != ig.button {
+                    ui.input_finish(mut w, .Idle)
+                    return (InputDriver {}, .Done)
+                }
+                w.eph.input_grip = .None
+                w.eph.pointer_x = x
+                w.eph.pointer_y = y
+                if input_grip_live(w.authority, w.members, ig) {
+                    let rect = match w.input_rect_for(ig.owner.key) {
+                        .Some(r) => r
+                        .None => ig.rect
+                    }
+                    let target = InputTarget { owner: ig.owner, window: ig.window, epoch: ig.epoch }
+                    let p = start_probe(mut d, mut w, ig.owner.key, .UpCaptured { target, button: meta.button, started_on_top: ig.started_on_top, x, y }, make_pos_ev(.Up { button: meta.button }, x, y, rect, meta.mods, meta.time_ns))
+                    return (move d, move p)
+                }
+                if pointer_lifted && w.eph.drag is .None && w.eph.input_hover is .Some(ih) {
+                    queue_input_leave(mut d, mut w, ih)
+                }
+                let moved = w.eph.hover_to(if w.eph.pointer is .Hovers && w.pick(.Control, x, y) is .Some(hp) { ui.Id { bits: hp.target.owner.key } } else { ui.Id.none() })
+                d.need = d.need.join(if moved && ui.scene_reads_hover(w) { .Rebuild { cause: .Msg } } else { .Paint })
+                if start_next_leave_probe(mut d, mut w) is .Some(lp) { return (move d, move lp) }
+                ui.input_finish(mut w, d.need)
+                return (InputDriver {}, .Done)
+            }
+            if !(meta.button is .Left) {
+                if w.eph.grip is .None || serial == w.eph.grip_serial {
+                    w.eph.pointer_x = x
+                    w.eph.pointer_y = y
+                }
+                if pointer_lifted && w.eph.drag is .None && w.eph.input_hover is .Some(ih) {
+                    queue_input_leave(mut d, mut w, ih)
+                    if start_next_leave_probe(mut d, mut w) is .Some(lp) { return (move d, move lp) }
+                }
+                ui.input_finish(mut w, .Idle)
+                return (InputDriver {}, .Done)
+            }
+            let had_drag = w.eph.drag is .Some(_)
+            let plan = ui.input_begin(mut w, ev, serial)
+            if pointer_lifted && w.eph.drag is .None && w.eph.input_hover is .Some(ih) {
+                if plan is .Skip {
+                    if !w.quit {
+                        queue_input_leave(mut d, mut w, ih)
+                        if start_next_leave_probe(mut d, mut w) is .Some(lp) {
+                            return (move d, move lp)
+                        }
+                    } else {
+                        w.input_pending_leave = .None
+                    }
+                    return (InputDriver {}, .Done)
+                }
+                queue_input_leave(mut d, mut w, ih)
+            } else {
+                arm_leave_if_drag_cleared(mut d, w, had_drag)
+            }
+            let p = apply_input_plan(mut d, mut w, move plan)
+            return (move d, move p)
+        }
+        ui.Input.Cancel => {
+            w.eph.input_clicks.reset()
+            if w.eph.input_grip is .Some(ig) {
+                w.eph.input_grip = .None
+                if input_grip_live(w.authority, w.members, ig) {
+                    if w.eph.input_hover is .Some(ih) {
+                        w.eph.input_hover = .None
+                        w.input_pending_leave = .None
+                        let ig_tgt = InputTarget { owner: ig.owner, window: ig.window, epoch: ig.epoch }
+                        if ih != ig_tgt {
+                            d.next_leave = .Some(ih)
+                        }
+                    }
+                    let rect = match w.input_rect_for(ig.owner.key) {
+                        .Some(r) => r
+                        .None => ig.rect
+                    }
+                    w.input_stashed = .Some(ui.Input.Cancel)
+                    d.input_flags = d.input_flags | INP_RESUME_STASHED
+                    let px = w.eph.pointer_x
+                    let py = w.eph.pointer_y
+                    let p = start_probe(mut d, mut w, ig.owner.key, .CancelCaptured, make_pos_ev(.Cancel, px, py, rect, meta.mods, meta.time_ns))
+                    return (move d, move p)
+                }
+            }
+            if w.eph.input_hover is .Some(ih) {
+                w.eph.input_hover = .None
+                w.input_pending_leave = .None
+                if input_owner_live(w.authority, w.members, ih) {
+                    let rect = match w.input_rect_for(ih.owner.key) {
+                        .Some(r) => r
+                        .None => ui.Rect.zero()
+                    }
+                    w.input_stashed = .Some(ui.Input.Cancel)
+                    d.input_flags = d.input_flags | INP_RESUME_STASHED
+                    let px = w.eph.pointer_x
+                    let py = w.eph.pointer_y
+                    let p = start_probe(mut d, mut w, ih.owner.key, .MoveLeave, make_pos_ev(.Leave, px, py, rect, meta.mods, meta.time_ns))
+                    return (move d, move p)
+                }
+            }
+            let plan = ui.input_begin(mut w, ev, serial)
+            let p = apply_input_plan(mut d, mut w, move plan)
+            return (move d, move p)
+        }
+        ui.Input.Wheel { x, y, dy, dx, precise, .. } => {
+            if w.pick_input_below(x, y, w.pointer_routes_len()) is .Some((p, rect, _)) {
+                w.input_stashed = .Some(clone_input(ev))
+                let pr = start_probe(mut d, mut w, p.target.owner.key, .Wheel { x, y }, make_pos_ev(.Wheel { dx, dy, precise }, x, y, rect, meta.mods, meta.time_ns))
+                return (move d, move pr)
+            }
+            let plan = ui.input_begin(mut w, ev, serial)
+            let p = apply_input_plan(mut d, mut w, move plan)
+            return (move d, move p)
+        }
+        ui.Input.Pan { x, y, dy } => {
+            if w.pick_input_below(x, y, w.pointer_routes_len()) is .Some((p, rect, _)) {
+                w.input_stashed = .Some(clone_input(ev))
+                let pr = start_probe(mut d, mut w, p.target.owner.key, .Wheel { x, y }, make_pos_ev(.Wheel { dx: 0.0, dy, precise: true }, x, y, rect, meta.mods, meta.time_ns))
+                return (move d, move pr)
+            }
+            let plan = ui.input_begin(mut w, ev, serial)
+            let p = apply_input_plan(mut d, mut w, move plan)
+            return (move d, move p)
+        }
+        ui.Input.Key { key, .. } => {
+            if !(key is ui.KeyIn.Hotkey { .. }) {
+                let needs_sync = match focused_input_target(w) {
+                    .Some((tgt, _)) => w.eph.input_focused != .Some(tgt)
+                    .None => w.eph.input_focused is .Some(_)
+                }
+                if needs_sync {
+                    match try_sync_input_focus(mut d, mut w) {
+                        .Some(p) => {
+                            w.input_stashed = .Some(clone_input(ev))
+                            d.input_flags = d.input_flags | INP_RESUME_STASHED | INP_SYNC_BEFORE_RESUME
+                            return (move d, move p)
+                        }
+                        .None => ()
+                    }
+                }
+            }
+            let p = route_input_after_prefix(mut d, mut w, ev)
+            return (move d, move p)
+        }
+        ui.Input.Preedit { .. } => {
+            let needs_sync = match focused_input_target(w) {
+                .Some((tgt, _)) => w.eph.input_focused != .Some(tgt)
+                .None => w.eph.input_focused is .Some(_)
+            }
+            if needs_sync {
+                match try_sync_input_focus(mut d, mut w) {
+                    .Some(p) => {
+                        w.input_stashed = .Some(clone_input(ev))
+                        d.input_flags = d.input_flags | INP_RESUME_STASHED | INP_SYNC_BEFORE_RESUME
+                        return (move d, move p)
+                    }
+                    .None => ()
+                }
+            }
+            let p = route_input_after_prefix(mut d, mut w, ev)
+            return (move d, move p)
+        }
+        ui.Input.Commit { .. } => {
+            let needs_sync = match focused_input_target(w) {
+                .Some((tgt, _)) => w.eph.input_focused != .Some(tgt)
+                .None => w.eph.input_focused is .Some(_)
+            }
+            if needs_sync {
+                match try_sync_input_focus(mut d, mut w) {
+                    .Some(p) => {
+                        w.input_stashed = .Some(clone_input(ev))
+                        d.input_flags = d.input_flags | INP_RESUME_STASHED | INP_SYNC_BEFORE_RESUME
+                        return (move d, move p)
+                    }
+                    .None => ()
+                }
+            }
+            let p = route_input_after_prefix(mut d, mut w, ev)
+            return (move d, move p)
+        }
+        ui.Input.Tick { .. } => {
+            if w.input_pending_leave is .Some(_) {
+                d.input_flags = d.input_flags | INP_DRAIN_LEAVE
+            }
+            let plan = ui.input_begin(mut w, ev, serial)
+            let p = apply_input_plan(mut d, mut w, move plan)
+            return (move d, move p)
+        }
+        _ => {
+            let plan = ui.input_begin(mut w, ev, serial)
+            let p = apply_input_plan(mut d, mut w, move plan)
+            return (move d, move p)
+        }
+    }
+}
+
+fn InputDriver.begin_key_up<Msg>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mods, time_ns: u64) -> (InputDriver, Pump<Msg>) {
+    let cur = focused_input_target(w)
+    if cur is .Some((tgt, rect)) {
+        let d = InputDriver { floor: w.cmd_pending.len(), input_meta: InputMeta { mods, time_ns } }
+        if w.eph.input_focused != .Some(tgt) {
+            match try_sync_input_focus(mut d, mut w) {
+                .Some(p) => {
+                    d.pending_extra = PendingHostKey.KeyUp { key }
+                    return (move d, move p)
+                }
+                .None => ()
+            }
+        }
+        let p = start_probe(mut d, mut w, tgt.owner.key, .NotifyOnly, make_focus_ev(.KeyUp { key }, rect, mods, time_ns))
+        return (move d, move p)
+    }
+    if w.eph.input_focused is .Some(_) {
+        let d = InputDriver { floor: w.cmd_pending.len(), input_meta: InputMeta { mods, time_ns } }
+        if try_sync_input_focus(mut d, mut w) is .Some(p) {
+            return (move d, move p)
+        }
+    }
+    (InputDriver {}, .Done)
+}
+
+fn InputDriver.begin_mods<Msg>(mut w: ui.Scene<Msg>, mods: ui.Mods, time_ns: u64) -> (InputDriver, Pump<Msg>) {
+    let cur = focused_input_target(w)
+    if cur is .Some((tgt, rect)) {
+        let d = InputDriver { floor: w.cmd_pending.len(), input_meta: InputMeta { mods, time_ns } }
+        if w.eph.input_focused != .Some(tgt) {
+            match try_sync_input_focus(mut d, mut w) {
+                .Some(p) => {
+                    d.pending_extra = PendingHostKey.Mods
+                    return (move d, move p)
+                }
+                .None => ()
+            }
+        }
+        let p = start_probe(mut d, mut w, tgt.owner.key, .NotifyOnly, make_focus_ev(.Mods, rect, mods, time_ns))
+        return (move d, move p)
+    }
+    if w.eph.input_focused is .Some(_) {
+        let d = InputDriver { floor: w.cmd_pending.len(), input_meta: InputMeta { mods, time_ns } }
+        if try_sync_input_focus(mut d, mut w) is .Some(p) {
+            return (move d, move p)
+        }
+    }
+    (InputDriver {}, .Done)
+}
+
+/// Advances `d` after the caller invoked `draw(app, mut w.draft)` (both for scratch field draws
+/// and for the `refresh_live` draw triggered immediately after `on` + `dispatch_commit`).
+fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Msg>) -> Pump<Msg> {
+    match d.phase {
+        .Done => .Done
+        .AfterFieldEditDraw => {
+            match ui.finish_edit_field_draft(mut w) {
+                .Reply { msg } => {
+                    d.flags = d.flags | DRV_EDITED | DRV_SKIP
+                    d.phase = .AfterDraw
+                    .On { msg: move msg }
+                }
+                .Consumed => {
+                    let mirror: u8 = if d.edit_op is ui.FieldOperation.Select { DRV_MIRROR_SEL } else { 0u8 }
+                    d.flags = d.flags | DRV_EDITED | DRV_SKIP | DRV_KEEP_EDIT | mirror
+                    d.phase = .AfterDraw
+                    ui.begin_edit_refresh(mut w)
+                    .Draw
+                }
+                .Ignored => { d.phase = .Done; .Done }
+            }
+        }
+        .AfterEditDraw => {
+            match ui.finish_edit_field_draft(mut w) {
+                .Reply { msg } => {
+                    d.flags = d.flags | DRV_EDITED
+                    d.phase = .AfterDraw
+                    .On { msg: move msg }
+                }
+                .Consumed => {
+                    d.flags = d.flags | DRV_EDITED | DRV_KEEP_EDIT
+                    d.phase = .AfterDraw
+                    ui.begin_edit_refresh(mut w)
+                    .Draw
+                }
+                .Ignored => {
+                    d.phase = .Done
+                    ui.input_finish(mut w, d.need)
+                    .Done
+                }
+            }
+        }
+        .AfterDragDraw => {
+            let (reply, consumed, req_key) = ui.finish_drag_draft(mut w)
+            let was_start = (d.flags & DRV_DRAG_START) != 0u8
+            d.flags = d.flags & (255u8 ^ DRV_DRAG_START)
+            let had_drag = w.eph.drag is .Some(_)
+            if !consumed && w.eph.drag is .Some(cur) && cur.owner.key == req_key {
+                if !was_start && w.eph.grip is .Some(g)
+                    && g.target.owner == cur.owner && g.target.window == cur.window && g.target.epoch == cur.epoch {
+                    if w.eph.press_to(ui.Id.none()) { d.need = d.need.join(.Paint) }
+                } else {
+                    w.eph.drag = .None
+                }
+            }
+            arm_leave_if_drag_cleared(mut d, w, had_drag)
+            match move reply {
+                .Some(msg) => {
+                    d.phase = .AfterDraw
+                    .On { msg: move msg }
+                }
+                .None => {
+                    if start_next_drag(mut d, mut w) is .Some(p) { return p }
+                    if finish_or_continue_input(mut d, mut w) is .Some(p) { return p }
+                    d.phase = .Done
+                    ui.input_finish(mut w, d.need)
+                    .Done
+                }
+            }
+        }
+        .AfterInputProbe => {
+            let role = d.probe_role
+            d.probe_role = .None
+            let (reply, reply_kind) = ui.finish_input_draft(mut w)
+            if (d.input_flags & INP_PROV_FOCUS_SET) != 0u8 {
+                if reply is .Some(_) {
+                    d.input_flags = d.input_flags | INP_PROV_FOCUS_COMMIT
+                } else {
+                    d.input_flags = d.input_flags & (255u8 ^ (INP_PROV_FOCUS_SET | INP_PROV_FOCUS_COMMIT))
+                    d.prev_input_focused = .None
+                    d.prev_input_focused_rect = ui.Rect.zero()
+                }
+            }
+            let handled = reply_kind == INPUT_REPLY_SEND || reply_kind == INPUT_REPLY_TAKE
+            match role {
+                .None | .CancelOldDown | .CancelCaptured | .NotifyOnly => {
+                    if reply is .Some(msg) {
+                        d.phase = .AfterDraw
+                        return .On { msg: move msg }
+                    }
+                }
+                .MoveLeave => {
+                    if reply is .Some(msg) {
+                        d.input_flags = d.input_flags | INP_PROV_LEAVE_COMMIT
+                        d.phase = .AfterDraw
+                        return .On { msg: move msg }
+                    }
+                    commit_pending_leave(mut d, mut w)
+                }
+                .DownLeft { grip, x, y } => {
+                    if handled {
+                        let p = accept_input_down(mut d, mut w, grip, x, y, move reply)
+                        if !(p is .Done) { return p }
+                    } else {
+                        let st = std.mem.replace(mut w.input_stashed, .None)
+                        if st is .Some(ev) {
+                            let had_drag = w.eph.drag is .Some(_)
+                            let plan = ui.input_begin(mut w, ev, d.input_serial)
+                            arm_leave_if_drag_cleared(mut d, w, had_drag)
+                            return apply_input_plan(mut d, mut w, move plan)
+                        }
+                    }
+                }
+                .DownOther { grip, x, y } => {
+                    w.input_stashed = .None
+                    if handled {
+                        let p = accept_input_down(mut d, mut w, grip, x, y, move reply)
+                        if !(p is .Done) { return p }
+                    } else {
+                        w.eph.pointer_x = x
+                        w.eph.pointer_y = y
+                    }
+                }
+                .MoveCaptured => {
+                    if reply_kind == INPUT_REPLY_NONE {
+                        w.eph.input_grip = .None
+                    }
+                    if reply is .Some(msg) {
+                        d.phase = .AfterDraw
+                        return .On { msg: move msg }
+                    }
+                }
+                .MoveHover { target, x, y } => {
+                    let prev_h = w.eph.input_hover
+                    if handled {
+                        w.input_stashed = .None
+                        w.eph.input_hover = .Some(target)
+                        if w.routing.pointer_frozen {
+                            w.sync_pending_input_leave(pick_published_control(w, x, y))
+                        } else {
+                            w.input_pending_leave = .None
+                        }
+                        update_hover_for_input(mut d, mut w, x, y, target.owner)
+                        if reply is .Some(msg) {
+                            d.hover_undo = .Hover { target, prev: prev_h }
+                            d.phase = .AfterDraw
+                            return .On { msg: move msg }
+                        }
+                    } else {
+                        if reply_kind != INPUT_REPLY_NONE {
+                            w.eph.input_hover = .Some(target)
+                            if w.routing.pointer_frozen {
+                                w.sync_pending_input_leave(pick_published_control(w, x, y))
+                            } else {
+                                w.input_pending_leave = .None
+                            }
+                        } else if w.eph.input_hover == .Some(target) {
+                            w.eph.input_hover = .None
+                            w.input_pending_leave = .None
+                        }
+                        let st = std.mem.replace(mut w.input_stashed, .None)
+                        if st is .Some(ev) {
+                            let plan = ui.input_begin(mut w, ev, d.input_serial)
+                            return apply_input_plan(mut d, mut w, move plan)
+                        }
+                    }
+                }
+                .UpCaptured { target, button, started_on_top, x, y } => {
+                    let top_pick = w.pick(.Control, x, y)
+                    let hover_id = if w.eph.pointer is .Hovers && top_pick is .Some(hp) { ui.Id { bits: hp.target.owner.key } } else { ui.Id.none() }
+                    if w.eph.hover_to(hover_id) {
+                        d.need = d.need.join(if ui.scene_reads_hover(w) {
+                            ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+                        } else {
+                            ui.engine.FrameKind.Paint
+                        })
+                    }
+                    let top_is_target = top_pick is .Some(hp)
+                        && hp.target.owner == target.owner
+                        && hp.target.window == target.window
+                        && hp.target.epoch == target.epoch
+                        && is_member_input_handler(w.members, target.owner)
+                    let still_over_now = if button is .Left || started_on_top {
+                        top_is_target
+                    } else {
+                        top_is_target || (w.pick_input_below(x, y, w.pointer_routes_len()) is .Some((hp, _, _))
+                            && hp.target.owner == target.owner
+                            && hp.target.window == target.window
+                            && hp.target.epoch == target.epoch)
+                    }
+                    let still_over = w.eph.pointer is .Hovers && still_over_now
+                    if w.eph.input_hover == .Some(target) {
+                        if !still_over {
+                            queue_input_leave(mut d, mut w, target)
+                        } else if !(button is .Left) && !started_on_top && !top_is_target {
+                            w.eph.input_hover = .None
+                            clear_pending_leave_for(mut w, target)
+                        } else if w.routing.pointer_frozen {
+                            w.sync_pending_input_leave(pick_published_control(w, x, y))
+                        }
+                    }
+                    if reply is .Some(msg) {
+                        d.phase = .AfterDraw
+                        return .On { msg: move msg }
+                    }
+                }
+                .Wheel { x, y } => {
+                    if handled {
+                        w.input_stashed = .None
+                        w.eph.pointer_x = x
+                        w.eph.pointer_y = y
+                        if reply is .Some(msg) {
+                            d.phase = .AfterDraw
+                            return .On { msg: move msg }
+                        }
+                    } else {
+                        let st = std.mem.replace(mut w.input_stashed, .None)
+                        if st is .Some(ev) {
+                            let plan = ui.input_begin(mut w, ev, d.input_serial)
+                            return apply_input_plan(mut d, mut w, move plan)
+                        }
+                    }
+                }
+                .Key => {
+                    if handled {
+                        w.input_stashed = .None
+                        let reveal = w.eph.pointer_focus
+                        w.eph.pointer_focus = false
+                        if reveal { d.need = d.need.join(ui.engine.FrameKind.Paint) }
+                        if reply is .Some(msg) {
+                            d.phase = .AfterDraw
+                            return .On { msg: move msg }
+                        }
+                    } else {
+                        let st = std.mem.replace(mut w.input_stashed, .None)
+                        if st is .Some(ev) {
+                            let plan = ui.input_begin(mut w, ev, d.input_serial)
+                            return apply_input_plan(mut d, mut w, move plan)
+                        }
+                    }
+                }
+                .Composing { key, empty } => {
+                    if handled {
+                        w.input_stashed = .None
+                        if empty && w.eph.preedit is .Some(pe) && pe.field.bits == key {
+                            let _ = w.eph.clear_preedit()
+                            let _ = flush_deferred_selection(mut w)
+                            d.need = d.need.join(ui.engine.FrameKind.Paint)
+                        }
+                        if reply is .Some(msg) {
+                            d.phase = .AfterDraw
+                            return .On { msg: move msg }
+                        }
+                    } else {
+                        let st = std.mem.replace(mut w.input_stashed, .None)
+                        if st is .Some(ev) {
+                            let plan = ui.input_begin(mut w, ev, d.input_serial)
+                            return apply_input_plan(mut d, mut w, move plan)
+                        }
+                    }
+                }
+                .CommitText { key } => {
+                    if handled {
+                        w.input_stashed = .None
+                        if w.eph.preedit is .Some(pe) && pe.field.bits == key {
+                            let _ = w.eph.clear_preedit()
+                            let _ = flush_deferred_selection(mut w)
+                            d.need = d.need.join(ui.engine.FrameKind.Paint)
+                        }
+                        if reply is .Some(msg) {
+                            d.phase = .AfterDraw
+                            return .On { msg: move msg }
+                        }
+                    } else {
+                        let st = std.mem.replace(mut w.input_stashed, .None)
+                        if st is .Some(ev) {
+                            let plan = ui.input_begin(mut w, ev, d.input_serial)
+                            return apply_input_plan(mut d, mut w, move plan)
+                        }
+                    }
+                }
+            }
+            if finish_or_continue_input(mut d, mut w) is .Some(p) { return p }
+            d.phase = .Done
+            if (d.flags & DRV_SKIP) == 0u8 { ui.input_finish(mut w, d.need) }
+            .Done
+        }
+        .AfterCommitDraw => {
+            match ui.finish_edit_field_draft(mut w) {
+                .Reply { msg } => {
+                    d.flags = d.flags | DRV_EDITED
+                    d.phase = .AfterDraw
+                    .On { msg: move msg }
+                }
+                .Consumed => {
+                    d.flags = d.flags | DRV_EDITED | DRV_KEEP_EDIT
+                    d.phase = .AfterDraw
+                    ui.begin_edit_refresh(mut w)
+                    .Draw
+                }
+                .Ignored => {
+                    d.phase = .Done
+                    let had = (d.flags & DRV_COMMIT_HAD) != 0u8
+                    let cn = ui.input_finish_commit(mut w, false, had)
+                    ui.input_finish(mut w, cn)
+                    .Done
+                }
+            }
+        }
+        .AfterDraw => {
+            d.flags = d.flags & (255u8 ^ DRV_KEEP_EDIT)
+            ui.finish_refresh_live(mut w)
+            if (d.input_flags & INP_PROV_FOCUS_COMMIT) != 0u8 {
+                d.input_flags = d.input_flags & (255u8 ^ (INP_PROV_FOCUS_SET | INP_PROV_FOCUS_COMMIT))
+                d.prev_input_focused = .None
+                d.prev_input_focused_rect = ui.Rect.zero()
+            }
+            if (d.input_flags & INP_PROV_LEAVE_COMMIT) != 0u8 {
+                d.input_flags = d.input_flags & (255u8 ^ INP_PROV_LEAVE_COMMIT)
+                commit_pending_leave(mut d, mut w)
+            }
+            if d.hover_undo is .Hover { .. } {
+                d.hover_undo = .None
+            }
+            if (d.input_flags & INP_PROV_GRIP_COMMIT) != 0u8 {
+                d.input_flags = d.input_flags & (255u8 ^ (INP_PROV_GRIP | INP_PROV_GRIP_COMMIT))
+                if d.hover_undo is .WithGrip { .. } { d.hover_undo = .None }
+                w.input_pending_grip = .None
+            }
+            if ui.pop_next_send(mut w, d.floor) is .Some(next) {
+                return .On { msg: move next }
+            }
+            if start_next_drag(mut d, mut w) is .Some(p) { return p }
+            let phase_done = d.flags
+            if (phase_done & DRV_SKIP) == 0u8 && (phase_done & DRV_EDITED) != 0u8 {
+                finish_field_change(mut w, d.edit_field, d.edit_op, d.edit_owner, d.edit_prev)
+                if (phase_done & DRV_COMMIT_HAD) != 0u8 {
+                    d.need = ui.input_finish_commit(mut w, true, true)
+                } else if d.edit_op is ui.FieldOperation.Commit {
+                    d.need = ui.input_finish_commit(mut w, true, false)
+                }
+                d.flags = d.flags & (255u8 ^ (DRV_EDITED | DRV_COMMIT_HAD))
+            } else if (phase_done & DRV_SKIP) != 0u8 && (phase_done & DRV_MIRROR_SEL) != 0u8 {
+                d.flags = d.flags & (255u8 ^ DRV_MIRROR_SEL)
+                mirror_direct_field_selection(mut w, d.edit_field, d.edit_owner)
+            }
+            if finish_or_continue_input(mut d, mut w) is .Some(p) { return p }
+            d.phase = .Done
+            if (d.flags & DRV_SKIP) == 0u8 {
+                ui.input_finish(mut w, d.need)
+            }
+            .Done
+        }
+        .AfterUpDraw => {
+            ui.finish_refresh_live(mut w)
+            if ui.pop_next_send(mut w, d.floor) is .Some(next) {
+                return .On { msg: move next }
+            }
+            let released = (d.flags & DRV_RELEASED) != 0u8
+            let un = ui.input_finish_up(mut w, released)
+            d.need = d.need.join(un)
+            if finish_or_continue_input(mut d, mut w) is .Some(p) { return p }
+            d.phase = .Done
+            ui.input_finish(mut w, d.need)
+            .Done
+        }
+        .AfterTickDraw => {
+            ui.finish_refresh_live(mut w)
+            if ui.pop_next_send(mut w, d.floor) is .Some(next) {
+                return .On { msg: move next }
+            }
+            let idx = d.tick_idx
+            let rem = d.tick_rem
+            match ui.pop_due_timer(mut w, d.tick_now, mut idx, mut rem) {
+                .Some(msg) => {
+                    d.tick_idx = idx
+                    d.tick_rem = rem
+                    .On { msg: move msg }
+                }
+                .None => {
+                    d.need = d.need.join(ui.input_tick_need(w))
+                    if try_sync_input_focus(mut d, mut w) is .Some(p) { return p }
+                    if start_next_leave_probe(mut d, mut w) is .Some(p) { return p }
+                    d.phase = .Done
+                    ui.input_finish(mut w, d.need)
+                    .Done
+                }
+            }
+        }
+    }
+}
+
+namespace ui
+
+/// Shared pump loop for `App<Msg>` entry points driving `InputDriver`.
+fn pump_input_app<A: ui.App<Msg>, Msg: std.Clone>(
+    mut w: ui.Scene<Msg>,
+    mut app: A,
+    mut drv: ui.engine.InputDriver,
+    move first: ui.engine.Pump<Msg>,
+) {
+    let pump = move first
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                ui.App.draw(app, mut w.draft)
+                pump = drv.after_draw(mut w)
+            }
+            .On { msg } => {
+                let sink = dispatch_prepare(mut w)
+                ui.App.on(mut app, msg, mut sink)
+                dispatch_commit(mut w, move sink)
+                pump = .Draw
+            }
+        }
+    }
+}
+
+/// Hands `msg` to `on`, refreshes the draft view via `draw`, and runs the effects recorded;
+/// nested `Cmds.send` calls run depth-first (FIFO within each frame) and the next frame rebuilds.
+@inline
+pub fn dispatch_with<A, Msg: std.Clone + std.Storable>(
+    mut w: ui.Scene<Msg>,
+    mut app: A,
+    move msg: Msg,
+    draw: |A, mut ui.View<Msg>| -> () from { draw },
+    on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, msg, on },
+) {
+    let drv = ui.engine.InputDriver.for_dispatch(w.cmd_pending.len())
+    let done = false
+    defer { if !done { drv.abort(mut w) } }
+    let pump: ui.engine.Pump<Msg> = .On { msg: move msg }
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                draw(app, mut w.draft)
+                pump = drv.after_draw(mut w)
+            }
+            .On { msg: cur } => {
+                let sink = dispatch_prepare(mut w)
+                let sink2 = on(mut app, move cur, move sink)
+                dispatch_commit(mut w, move sink2)
+                pump = .Draw
+            }
+        }
+    }
+    done = true
+}
+
+/// Hands `msg` to `App.on` and runs the effects it records; the next frame rebuilds.
+pub fn dispatch<A: ui.App<Msg>, Msg: std.Clone>(mut w: ui.Scene<Msg>, mut app: A, msg: Msg) {
+    let drv = ui.engine.InputDriver.for_dispatch(w.cmd_pending.len())
+    let sink = dispatch_prepare(mut w)
+    ui.App.on(mut app, msg, mut sink)
+    dispatch_commit(mut w, move sink)
+    pump_input_app(mut w, mut app, mut drv, .Draw)
+}
+
+/// Giving a button keyboard focus ends text editing, even when the previous
+/// pointer focus happened to name the same button.
+@budget(max_heap_allocs: 0)
+fn focus_button(mut eph: ui.engine.Ephemera, id: ui.Id) -> bool {
+    let editing = eph.caret is Option.Some || eph.selection is Option.Some
+    if editing {
+        eph.caret = .None
+        eph.selection = .None
+    }
+    let moved = eph.focus_to(id)
+    editing || moved
+}
+
+fn take_pick_msg<Msg: std.Clone>(mut w: Scene<Msg>, p: ui.authority.Pick) -> Option<Msg> {
+    w.hover_only_paint = false
+    let is_frozen = w.routing.pointer_frozen && w.routing.pointer_routes.stamp == p.stamp
+    if !is_frozen && w.latch.routes().stamp != p.stamp { return .None }
+    let .Some(t) = ui.authority.admit(w.authority, p) else { return .None }
+    let .Some(b) = (if is_frozen { w.routing.pointer_frame.block } else { w.routing.displayed.block }) else { return .None }
+    let slot = for action in w.bindings[b].actions {
+        if action.key == t.owner.key { break Option<u32>.Some(action.msg) }
+    } else { Option<u32>.None }
+    let .Some(i) = slot else { return .None }
+    let _ = w.eph.press_to(ui.Id.none())
+    .Some(w.bindings[b].msgs[i.to_u64()].clone())
+}
+
+/// Dispatch only a confirmed declaration's message, after live admission, using `draw` and `on`.
+/// No lookup ever interprets a displayed node in the current declaration.
+@inline
+pub fn Scene.dispatch_pick_with<A, Msg: std.Clone + std.Storable>(
+    mut w: Scene<Msg>,
+    mut app: A,
+    p: ui.authority.Pick,
+    draw: |A, mut ui.View<Msg>| -> () from { draw },
+    on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
+) {
+    let (drv, pump) = ui.engine.InputDriver.begin_pick(mut w, p)
+    let done = false
+    defer { if !done { drv.abort(mut w) } }
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                draw(app, mut w.draft)
+                pump = drv.after_draw(mut w)
+            }
+            .On { msg } => {
+                let sink = dispatch_prepare(mut w)
+                let sink2 = on(mut app, move msg, move sink)
+                dispatch_commit(mut w, move sink2)
+                pump = .Draw
+            }
+        }
+    }
+    done = true
+}
+
+/// Dispatch only a confirmed declaration's message, after live admission.
+/// No lookup ever interprets a displayed node in the current declaration.
+pub fn Scene.dispatch_pick<A: App<Msg>, Msg: std.Clone>(mut w: Scene<Msg>, mut app: A, p: ui.authority.Pick) {
+    let (drv, pump) = ui.engine.InputDriver.begin_pick(mut w, p)
+    pump_input_app(mut w, mut app, mut drv, move pump)
+}
+
+/// Internal to `pkg/ui`: starts a scratch single-line field edit request if `id` is admitted.
+fn begin_edit_field<Msg>(mut w: Scene<Msg>, id: ui.Id, change: ui.FieldChange) -> bool {
+    w.hover_only_paint = false
+    let .Some(route) = w.field_route(id) else { return false }
+    if !(route.kind is .SingleLine) { return false }
+    begin_request(mut w, ui.engine.FieldRequest { route, change: change.clone() })
+    true
+}
+
+/// Internal to `pkg/ui`: stages a live refresh after an engine-held field consumed an edit
+/// (such as a selection-only change) without emitting a message to `on`.
+fn begin_edit_refresh<Msg>(mut w: Scene<Msg>) {
+    let (rb, tx) = w.slab.v.take_simple_field_rollback()
+    w.pending = w.pending.join(ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg })
+    begin_draft(mut w)
+    w.draft.restore_simple_field_rollback(move rb, tx)
+}
+
+/// Internal to `pkg/ui`: finishes the scratch field draw and returns whether the request was
+/// ignored, consumed without emitting a message, or answered with a message.
+fn finish_edit_field_draft<Msg>(mut w: Scene<Msg>) -> ui.engine.EditDraft<Msg> {
+    w.draft.finish_build()
+    let consumed = w.draft.request_consumed
+    w.draft.request_consumed = false
+    w.draft.request = .None
+    w.draft.is_probe = false
+    let reply = move w.draft.reply
+    w.draft.reply = .None
+    w.draft.disarm_simple_fields()
+    w.slab.v.take_simple_fields(mut w.draft)
+    w.draft.clear_pending_measure()
+    w.slab.v.take_measure(mut w.draft)
+    match move reply {
+        .Some(msg) => {
+            restore_staged_probe(mut w, false)
+            .Reply { msg: move msg }
+        }
+        .None => if consumed {
+            restore_staged_probe(mut w, false)
+            .Consumed
+        } else {
+            w.slab.v.clear_simple_field_rollback()
+            restore_staged_probe(mut w, true)
+            .Ignored
+        }
+    }
+}
+
+/// Bridge a single-line field constructor using `draw` and `on`. The request
+/// is data only, already admitted by owner and epoch. Scratch owns its answer;
+/// it cannot change the frame's declaration, geometry, messages or focus.
+@inline
+pub fn Scene.edit_field_with<A, Msg: std.Clone + std.Storable>(
+    mut w: Scene<Msg>,
+    mut app: A,
+    id: ui.Id,
+    change: ui.FieldChange,
+    draw: |A, mut ui.View<Msg>| -> () from { draw },
+    on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
+) -> bool {
+    let (drv, pump) = ui.engine.InputDriver.begin_edit(mut w, id, change)
+    let done = false
+    defer { if !done { drv.abort(mut w) } }
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                draw(app, mut w.draft)
+                pump = drv.after_draw(mut w)
+            }
+            .On { msg } => {
+                let sink = dispatch_prepare(mut w)
+                let sink2 = on(mut app, move msg, move sink)
+                dispatch_commit(mut w, move sink2)
+                pump = .Draw
+            }
+        }
+    }
+    done = true
+    drv.edited()
+}
+
+/// Bridge a single-line field constructor in the current image. The request
+/// is data only, already admitted by owner and epoch. Scratch owns its answer;
+/// it cannot change the frame's declaration, geometry, messages or focus.
+pub fn Scene.edit_field<A: App<Msg>, Msg: std.Clone>(mut w: Scene<Msg>, mut app: A, id: ui.Id, change: ui.FieldChange) -> bool {
+    let (drv, pump) = ui.engine.InputDriver.begin_edit(mut w, id, change)
+    pump_input_app(mut w, mut app, mut drv, move pump)
+    drv.edited()
+}
+
+/// Cycle confirmed, still-admitted controls, wrapping in either direction.
+@budget(max_heap_allocs: 0)
+fn tab_focus<Msg>(w: Scene<Msg>, reverse: bool) -> ui.Id {
+    let table = w.latch.routes()
+    let n = w.routing.displayed.tabs.len()
+    let first = ui.Id.none()
+    let seen = w.eph.focus.is_none()
+    for k in 0..n {
+        let i = if reverse { n - k - 1 } else { k }
+        let target = w.routing.displayed.tabs[i]
+        let p = ui.authority.Pick { stamp: table.stamp, target }
+        if ui.authority.admit(w.authority, p) is .None { continue }
+        let id = ui.Id { bits: target.owner.key }
+        if first.is_none() { first = id }
+        if seen { return id }
+        if id == w.eph.focus { seen = true }
+    }
+    first
+}
+
+/// Initial pose for an `Effect.Animate` track that has no prior motion track yet: reads the
+/// node's current displayed value from `shown` so size/style springs leave from what is on screen.
+@budget(max_heap_allocs: 0)
+priv fn shown_prop_pose(shown: ui.engine.Shown, id: ui.Id, prop: ui.Prop) -> ui.motion.Pose {
+    let x: f32 = match shown.find(id) {
+        .Some(row) => match prop {
+            .Width => shown.presented[row].w
+            .Height => shown.presented[row].h
+            .Alpha => ui.clamp01(shown.style[row].opacity)
+            .Radius => ui.nonneg_f32(shown.style[row].radius)
+            .Border => ui.nonneg_f32(shown.style[row].border_w)
+            .Red => (shown.style[row].bg ?? ui.Color.clear()).r
+            .Green => (shown.style[row].bg ?? ui.Color.clear()).g
+            .Blue => (shown.style[row].bg ?? ui.Color.clear()).b
+            .FillAlpha => (shown.style[row].bg ?? ui.Color.clear()).a
+            _ => prop.rest()
+        }
+        .None => prop.rest()
+    }
+    ui.motion.Pose { x, v: 0.0 }
+}
+
+@budget(max_heap_allocs: 0)
+fn bound_owned_key_slot<Msg>(w: Scene<Msg>, key: KeyIn, mods: Mods) -> Option<(u64, u32)> {
+    let .Some(b) = w.routing.displayed.block else { return .None }
+    let top_modal = w.routing.displayed.top_modal
+    let layers = w.routing.displayed.keys
+    let entries = w.bindings[b].keys
+    if layers.len() != entries.len() { return .None }
+    let focus = w.eph.focus
+    let focus_occluded = !focus.is_none() && w.routing.displayed.is_occluded(focus)
+    let stamp = w.latch.routes().stamp
+    for i in 0..entries.len() {
+        let k = entries[i]
+        if k.binding.key != key || k.binding.mods != mods { continue }
+        // A disabled or later duplicate-id binding never shadows another binding or the default.
+        let .Some(target) = k.target else { continue }
+        let layer = layers[i]
+        let behind = match top_modal {
+            .None => false
+            .Some(m) => layer.node == ui.NO_NODE || !layer.overlay || layer.node < m
+        }
+        if k.binding.owner.is_none() { continue }
+        if k.binding.owner != focus || focus_occluded || layer.node == ui.NO_NODE || behind { continue }
+        let p = ui.authority.Pick { stamp, target }
+        if ui.authority.admit(w.authority, p) is .Some(_) { return .Some((b, k.binding.msg)) }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bound_scope_key_slot<Msg>(w: Scene<Msg>, key: KeyIn, mods: Mods) -> Option<(u64, u32)> {
+    let .Some(b) = w.routing.displayed.block else { return .None }
+    let top_modal = w.routing.displayed.top_modal
+    let layers = w.routing.displayed.keys
+    let entries = w.bindings[b].keys
+    if layers.len() != entries.len() { return .None }
+    let stamp = w.latch.routes().stamp
+    let best_ov: Option<(u32, u32)> = .None
+    let best_base: Option<u32> = .None
+    for i in 0..entries.len() {
+        let k = entries[i]
+        if k.binding.key != key || k.binding.mods != mods { continue }
+        // A disabled or later duplicate-id binding never shadows another binding or the default.
+        let .Some(target) = k.target else { continue }
+        let layer = layers[i]
+        let behind = match top_modal {
+            .None => false
+            .Some(m) => layer.node == ui.NO_NODE || !layer.overlay || layer.node < m
+        }
+        if !k.binding.owner.is_none() { continue }
+        if behind || layer.occluded { continue }
+        let p = ui.authority.Pick { stamp, target }
+        if ui.authority.admit(w.authority, p) is .None { continue }
+        if layer.overlay && layer.node != ui.NO_NODE {
+            let take = match best_ov {
+                .None => true
+                .Some((prev_ix, _)) => layer.node > prev_ix
+            }
+            if take { best_ov = .Some((layer.node, k.binding.msg)) }
+        } else if best_base is .None {
+            best_base = .Some(k.binding.msg)
+        }
+    }
+    match best_ov {
+        .Some((_, msg)) => return .Some((b, msg))
+        .None => ()
+    }
+    match best_base {
+        .Some(msg) => return .Some((b, msg))
+        .None => ()
+    }
+    .None
+}
+
+fn bound_key_slot<Msg>(w: Scene<Msg>, key: KeyIn, mods: Mods) -> Option<(u64, u32)> {
+    if bound_owned_key_slot(w, key, mods) is .Some(slot) { return .Some(slot) }
+    bound_scope_key_slot(w, key, mods)
+}
+
+enum InputAction<Msg> {
+    Done
+    Send { msg: Msg }
+    UpSend { msg: Msg, released: bool }
+    Edit { pending: ui.engine.PendingField }
+    Commit { pending: ui.engine.PendingField, had: bool }
+    Drag { key: u64, event: ui.DragEvent, next: Option<ui.engine.DragGrip> = .None }
+    Tick { now_ns: u64, rem: u64 }
+}
+
+@budget(max_heap_allocs: 0)
+fn finite_drag_pt(x: f32, y: f32, fb_x: f32, fb_y: f32, dg: ui.engine.DragGrip) -> (f32, f32) {
+    if std.f32.is_finite(x) && std.f32.is_finite(y) { (x, y) }
+    else if std.f32.is_finite(fb_x) && std.f32.is_finite(fb_y) { (fb_x, fb_y) }
+    else { (dg.start_x, dg.start_y) }
+}
+
+enum InputPlan<Msg> {
+    Skip
+    Ready { need: ui.engine.FrameKind, action: InputAction<Msg> }
+}
+
+priv fn field_action<Msg>(move pending: Option<ui.engine.PendingField>) -> InputAction<Msg> {
+    match move pending {
+        .Some(p) => InputAction.Edit { pending: move p }
+        .None => InputAction.Done
+    }
+}
+
+/// Editing chords decode once through `ui.edit_key`, the table `TextField.key` reads too: arrows
+/// step graphemes, Option (Control off macOS) words and Command line edges, Home/End jump to the
+/// edges, Shift extends, and Backspace/Delete remove the same units in the focused field.
+/// Tab / Shift+Tab cycle focus across visible enabled buttons, plain Enter or Space presses the
+/// focused one, Up/Down jump a single-line field to its edges on macOS, and Escape collapses a
+/// field's selection.
+priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mods) -> (ui.engine.FrameKind, InputAction<Msg>) {
+    let edit = ui.edit_key(key, mods)
+    if !(edit is .Pass) { return own_edit(mut w, edit) }
+    if mods.cmd || mods.ctrl || mods.opt { return (ui.engine.FrameKind.Idle, .Done) }
+    match key {
+        ui.KeyIn.Tab => {
+            clear_pending_focus(mut w)
+            let target = tab_focus(w, mods.shift)
+            let moved = focus_button(mut w.eph, target)
+            let field_moved = ui.engine.place_field_focus(mut w, target)
+            (paint_if(moved || field_moved), .Done)
+        }
+        ui.KeyIn.Enter | ui.KeyIn.Space => {
+            if key is ui.KeyIn.Space && ui.engine.focused_single_field(w) is .Some {
+                let field = w.eph.focus
+                return (.Idle, field_action(ui.engine.field_type(mut w, field, " ")))
+            }
+            if !mods.shift && !(key is ui.KeyIn.Space && w.eph.caret is Option.Some) {
+                if w.control(w.eph.focus) is .Some(p) {
+                    if take_pick_msg(mut w, p) is .Some(msg) {
+                        return (.Idle, .Send { msg: move msg })
+                    }
+                }
+            }
+            (ui.engine.FrameKind.Idle, .Done)
+        }
+        ui.KeyIn.Char { ch } => {
+            if ui.engine.focused_single_field(w) is .Some {
+                let field = w.eph.focus
+                let text = std.text.from_scalar(ch)
+                return (.Idle, field_action(ui.engine.field_type(mut w, field, move text)))
+            }
+            (ui.engine.FrameKind.Idle, .Done)
+        }
+        ui.KeyIn.Up | ui.KeyIn.Down => {
+            if !std.os.macos() || ui.engine.focused_single_field(w) is .None { return (.Idle, .Done) }
+            (ui.engine.step_caret_key(mut w, .Line, key is ui.KeyIn.Down, mods.shift), .Done)
+        }
+        ui.KeyIn.Escape => (ui.engine.collapse_field_selection(mut w), .Done)
+        _ => (ui.engine.FrameKind.Idle, .Done)
+    }
+}
+
+/// Applies one decoded editing chord to the focused single-line field. Clipboard, history and
+/// deletion need an editable field; caret moves also walk a read-only field's caret.
+priv fn own_edit<Msg>(mut w: ui.Scene<Msg>, edit: ui.EditKey) -> (ui.engine.FrameKind, InputAction<Msg>) {
+    if edit is ui.EditKey.Move { unit, right, extend } { return (ui.engine.step_caret_key(mut w, unit, right, extend), .Done) }
+    let .Some(f) = ui.engine.focused_single_field(w) else {
+        // Backspace with no editable field keeps its old meaning: step the caret left.
+        let back = match edit {
+            ui.EditKey.Delete { unit, right } => unit is .Grapheme && !right
+            _ => false
+        }
+        return (if back { ui.engine.step_caret_key(mut w, .Grapheme, false, false) } else { .Idle }, .Done)
+    }
+    let field = f.id
+    let pending: Option<ui.engine.PendingField> = match edit {
+        ui.EditKey.SelectAll => ui.engine.field_select_all(w, field)
+        ui.EditKey.Undo => ui.engine.field_undo(mut w, field, false)
+        ui.EditKey.Redo => ui.engine.field_undo(mut w, field, true)
+        ui.EditKey.Copy => { let _ = ui.engine.field_copy(mut w, field); .None }
+        ui.EditKey.Cut => ui.engine.field_cut(mut w, field)
+        ui.EditKey.Paste => ui.engine.field_paste(mut w, field)
+        ui.EditKey.Delete { unit, right } => ui.engine.delete_field(mut w, field, right, unit)
+        ui.EditKey.Pass | ui.EditKey.Move { .. } => .None
+    }
+    (ui.engine.FrameKind.Idle, field_action(move pending))
+}
+
+@budget(max_heap_allocs: 0)
+fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+/// Anchors timers and active springs started while `w.now_ns == 0` onto the first monotonic host
+/// timestamp `now_ns` so they run their full duration instead of firing or snapping on tick 1.
+@budget(max_heap_allocs: 0)
+pub fn Scene.rebase_clock<Msg>(mut w: ui.Scene<Msg>, now_ns: u64) {
+    w.hover_only_paint = false
+    if w.now_ns != 0u64 || now_ns == 0u64 { return }
+    for item in mut w.later { item.due_ns = sat_add_u64(item.due_ns, now_ns) }
+    for it in mut w.motion.items {
+        if it.s.start_ns == 0u64 && it.s.end_ns > 0u64 && !it.pin.is_settled() {
+            it.s.start_ns = now_ns
+            it.s.end_ns = sat_add_u64(it.s.end_ns, now_ns)
+        }
+    }
+    w.slab.v.springs.rebase(now_ns)
+    w.draft.springs.rebase(now_ns)
+    for sc in mut w.eph.scroll {
+        if sc.y.start_ns == 0u64 && sc.y.end_ns > 0u64 {
+            sc.y.start_ns = now_ns
+            sc.y.end_ns = sat_add_u64(sc.y.end_ns, now_ns)
+        }
+    }
+    w.now_ns = now_ns
+    let was_paused = w.clock.is_paused()
+    w.clock.pause()
+    let _ = w.clock.advance(now_ns)
+    if !was_paused { w.clock.resume() }
+    if w.shown_ns == 0u64 { w.shown_ns = now_ns }
+    if w.staged && w.draft.now_ns == 0u64 { w.draft.now_ns = now_ns }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sync_hover_state(mut shown: ui.engine.Shown, mut out: ui.engine.Projected, paint: bool, hover: ui.Id) {
+    let clear_hover: u8 = 255u8 ^ ui.engine.HOVER
+    let live_end = shown.exiting_from.to_u64()
+    let qi: u64 = 0u64
+    for i in 0..shown.id.len() {
+        let is_hover = !hover.is_none() && i < live_end && shown.id[i] == hover
+        let st = (shown.state[i] & clear_hover) | (if is_hover { ui.engine.HOVER } else { 0u8 })
+        shown.state[i] = st
+        if paint {
+            let k = shown.kind[i]
+            if !(k is ui.engine.Kind.Text | ui.engine.Kind.Spacer | ui.engine.Kind.Icon | ui.engine.Kind.Surface { slot: _ }) {
+                if qi < out.quads.len() { out.quads[qi].state = st }
+                qi += 1u64
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn on_wheel<Msg>(mut w: Scene<Msg>, x: f32, y: f32, dy: f32) -> ui.engine.FrameKind {
+    w.hover_only_paint = false
+    w.eph.pointer_x = x
+    w.eph.pointer_y = y
+    if !std.f32.is_finite(dy) || dy == 0.0 { return .Idle }
+    let cursor = w.pointer_routes_len()
+    let moved = false
+    loop {
+        let .Some((s, idx)) = w.scroll_range_below(x, y, cursor) else { break () }
+        if s.most > 0.0 && w.eph.scroll_by(ui.Id { bits: s.key }, dy, s.most, w.now_ns) {
+            moved = true
+            break ()
+        }
+        cursor = idx
+    }
+    if moved { w.scroll_moved = true }
+    paint_if(moved)
+}
+
+@budget(max_heap_allocs: 0)
+fn on_pan<Msg>(mut w: Scene<Msg>, x: f32, y: f32, dy: f32) -> ui.engine.FrameKind {
+    w.hover_only_paint = false
+    w.eph.pointer_x = x
+    w.eph.pointer_y = y
+    let .Some(s) = w.scroll_range(x, y) else { return .Idle }
+    let moved = w.eph.pan(ui.Id { bits: s.key }, dy, s.most, s.height, w.now_ns, w.motion.spring(.Scroll))
+    if moved { w.scroll_moved = true }
+    paint_if(moved)
+}
+
+/// Internal to `pkg/ui`: removes and returns the next `Cmds.after` message due by `now_ns` in
+/// FIFO order among the initial `rem` slots without cloning non-due or newly queued timers.
+fn pop_due_timer<Msg>(mut w: ui.Scene<Msg>, now_ns: u64, mut i: u64, mut rem: u64) -> Option<Msg> {
+    loop {
+        if i >= rem || i >= w.later.len() { return .None }
+        if w.later[i].due_ns <= now_ns {
+            let entry = try { w.later.remove(i)? } catch { NotFound {} => { return .None } }
+            rem = rem - 1u64
+            return .Some(move entry.msg)
+        }
+        i = i + 1u64
+    }
+}
+
+fn input_tick_need<Msg>(w: ui.Scene<Msg>) -> ui.engine.FrameKind {
+    if springing(w) { ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Motion } }
+    else if w.motion.sizing_busy(w.shown_ns) { ui.engine.FrameKind.Relayout }
+    else { paint_if(moving(w)) }
+}
+
+fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> InputPlan<Msg> {
+    let prev_hover_only = w.hover_only_paint
+    let was_idle = w.pending is ui.engine.FrameKind.Idle
+    w.hover_only_paint = false
+    let (need, action): (ui.engine.FrameKind, InputAction<Msg>) = match ev {
+        ui.Input.Up { x, y } => {
+            if serial != w.eph.grip_serial { return .Skip }
+            let prev_x = w.eph.pointer_x
+            let prev_y = w.eph.pointer_y
+            w.eph.pointer_x = x
+            w.eph.pointer_y = y
+            let held = w.eph.grip
+            let active_drag = w.eph.drag
+            w.eph.drag = .None
+            let released = w.eph.press_to(ui.Id.none())
+            if active_drag is .Some(dg) {
+                let flushed = ui.engine.flush_deferred_selection(mut w)
+                let up_need = paint_if(released || flushed)
+                if ui.engine.drag_grip_live(w.authority, w.members, dg) {
+                    let (px, py) = finite_drag_pt(x, y, prev_x, prev_y, dg)
+                    let drag_ev = ui.DragEvent {
+                        kind: .End, x: px, y: py,
+                        start_x: dg.start_x, start_y: dg.start_y,
+                        dx: px - dg.start_x, dy: py - dg.start_y,
+                        rect: dg.rect,
+                    }
+                    return .Ready { need: up_need, action: .Drag { key: dg.owner.key, event: drag_ev } }
+                }
+                return .Ready { need: up_need, action: .Done }
+            }
+            if held is .Some(down) && w.pick(.Control, x, y) is .Some(up) && down.target == up.target {
+                if take_pick_msg(mut w, up) is .Some(msg) {
+                    return .Ready { need: .Idle, action: .UpSend { msg: move msg, released } }
+                }
+            }
+            let flushed = ui.engine.flush_deferred_selection(mut w)
+            return .Ready { need: paint_if(released || flushed), action: .Done }
+        }
+        ui.Input.Activate { id } => {
+            let act: InputAction<Msg> = if w.control(id) is .Some(p) {
+                match take_pick_msg(mut w, p) {
+                    .Some(msg) => .Send { msg: move msg }
+                    .None => .Done
+                }
+            } else { .Done }
+            return .Ready { need: ui.engine.FrameKind.Idle, action: move act }
+        }
+        ui.Input.Move { x, y } => {
+            if w.eph.drag is .Some(_) && (!std.f32.is_finite(x) || !std.f32.is_finite(y)) {
+                return .Ready { need: .Idle, action: .Done }
+            }
+            w.eph.pointer_x = x
+            w.eph.pointer_y = y
+            let id = if w.pick(.Control, x, y) is .Some(p) { ui.Id { bits: p.target.owner.key } } else { ui.Id.none() }
+            let moved = w.eph.hover_to(id)
+            let hover_need = if moved && scene_reads_hover(w) {
+                ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+            } else {
+                let already_hover_paint = w.pending is ui.engine.FrameKind.Paint && prev_hover_only
+                if already_hover_paint || (moved && was_idle) {
+                    w.hover_only_paint = true
+                }
+                paint_if(moved)
+            }
+            if w.eph.drag is .Some(dg) {
+                if ui.engine.drag_grip_live(w.authority, w.members, dg) {
+                    let drag_ev = ui.DragEvent {
+                        kind: .Move, x, y,
+                        start_x: dg.start_x, start_y: dg.start_y,
+                        dx: x - dg.start_x, dy: y - dg.start_y,
+                        rect: dg.rect,
+                    }
+                    return .Ready { need: hover_need, action: .Drag { key: dg.owner.key, event: drag_ev } }
+                }
+                w.eph.drag = .None
+                let rel = w.eph.press_to(ui.Id.none())
+                if rel { w.hover_only_paint = false }
+                (hover_need.join(paint_if(rel)), .Done)
+            } else {
+                (hover_need, .Done)
+            }
+        }
+        ui.Input.Down { x, y } => {
+            clear_pending_focus(mut w)
+            let prev_drag = w.eph.drag
+            let prev_x = w.eph.pointer_x
+            let prev_y = w.eph.pointer_y
+            w.eph.pointer_x = x
+            w.eph.pointer_y = y
+            let picked = w.pick(.Control, x, y)
+            let id = if picked is .Some(p) { ui.Id { bits: p.target.owner.key } } else { ui.Id.none() }
+            let keep = ui.engine.prior_field_sel(w, id)
+            w.eph.grip = picked
+            w.eph.grip_serial = serial
+            let pressed = w.eph.press_to(id)
+            let was_ptr = w.eph.pointer_focus
+            let focused = focus_button(mut w.eph, id)
+            w.eph.pointer_focus = !id.is_none()
+            let modality = w.eph.pointer_focus != was_ptr
+            let placed = if id.is_none() { false } else { ui.engine.place_field_hit(mut w, id, x, keep) }
+            let down_need = paint_if(pressed || focused || modality || placed)
+            let next_grip: Option<ui.engine.DragGrip> = if picked is .Some(p)
+                && std.f32.is_finite(x) && std.f32.is_finite(y)
+                && w.drag_rect_for(id.bits) is .Some(rect) {
+                let cand = ui.engine.DragGrip {
+                    owner: p.target.owner, window: p.target.window, epoch: p.target.epoch,
+                    rect, start_x: x, start_y: y,
+                }
+                if ui.engine.drag_grip_live(w.authority, w.members, cand) { .Some(cand) } else { .None }
+            } else {
+                .None
+            }
+            if prev_drag is .Some(prev) && ui.engine.drag_grip_live(w.authority, w.members, prev) {
+                w.eph.drag = .None
+                let (px, py) = finite_drag_pt(prev_x, prev_y, prev.start_x, prev.start_y, prev)
+                let cancel_ev = ui.DragEvent {
+                    kind: .Cancel, x: px, y: py,
+                    start_x: prev.start_x, start_y: prev.start_y,
+                    dx: px - prev.start_x, dy: py - prev.start_y,
+                    rect: prev.rect,
+                }
+                return .Ready { need: down_need, action: .Drag { key: prev.owner.key, event: cancel_ev, next: next_grip } }
+            }
+            if next_grip is .Some(ng) {
+                w.eph.drag = .Some(ng)
+                let drag_ev = ui.DragEvent { kind: .Start, x, y, start_x: x, start_y: y, dx: 0.0, dy: 0.0, rect: ng.rect }
+                return .Ready { need: down_need, action: .Drag { key: ng.owner.key, event: drag_ev } }
+            }
+            w.eph.drag = .None
+            (down_need, .Done)
+        }
+        ui.Input.Cancel => {
+            let active_drag = w.eph.drag
+            w.eph.drag = .None
+            let released = w.eph.press_to(ui.Id.none())
+            let left = w.eph.hover_to(ui.Id.none())
+            let flushed = ui.engine.flush_deferred_selection(mut w)
+            let need = if left && scene_reads_hover(w) {
+                ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+            } else {
+                paint_if(released || left || flushed)
+            }
+            if active_drag is .Some(dg) && ui.engine.drag_grip_live(w.authority, w.members, dg) {
+                let (px, py) = finite_drag_pt(w.eph.pointer_x, w.eph.pointer_y, dg.start_x, dg.start_y, dg)
+                let drag_ev = ui.DragEvent {
+                    kind: .Cancel, x: px, y: py,
+                    start_x: dg.start_x, start_y: dg.start_y,
+                    dx: px - dg.start_x, dy: py - dg.start_y,
+                    rect: dg.rect,
+                }
+                return .Ready { need, action: .Drag { key: dg.owner.key, event: drag_ev } }
+            }
+            (need, .Done)
+        }
+        ui.Input.Wheel { x, y, dy } => (on_wheel(mut w, x, y, dy), .Done)
+        ui.Input.Pan { x, y, dy } => (on_pan(mut w, x, y, dy), .Done)
+        ui.Input.Key { key, mods } => {
+            let reveal = w.eph.pointer_focus
+            w.eph.pointer_focus = false
+            let (kn, act): (ui.engine.FrameKind, InputAction<Msg>) = if bound_key_slot(w, key, mods) is .Some((b, i)) {
+                (.Idle, .Send { msg: w.bindings[b].msgs[i.to_u64()].clone() })
+            } else {
+                own_key(mut w, key, mods)
+            }
+            (kn.join(paint_if(reveal)), move act)
+        }
+        ui.Input.Preedit { text, cursor_start, cursor_end } => {
+            (paint_if(ui.engine.field_preedit(mut w, text, cursor_start, cursor_end)), .Done)
+        }
+        ui.Input.Commit { text, composed } => {
+            let prep = ui.engine.field_commit(mut w, text, composed)
+            match move prep.pending {
+                .Some(p) => (ui.engine.FrameKind.Idle, .Commit { pending: move p, had: prep.had })
+                .None => (paint_if(prep.had), .Done)
+            }
+        }
+        ui.Input.Focus { id } => {
+            if id.is_none() {
+                clear_pending_focus(mut w)
+                (paint_if(focus_button(mut w.eph, ui.Id.none())), .Done)
+            } else if w.control(id) is .Some(pick) {
+                clear_pending_focus(mut w)
+                let moved = focus_button(mut w.eph, id)
+                w.eph.focus_owner = .Some(pick.target.owner)
+                let field_moved = ui.engine.place_field_focus(mut w, id)
+                (paint_if(moved || field_moved), .Done)
+            } else { (ui.engine.FrameKind.Idle, .Done) }
+        }
+        ui.Input.Voice { id } => (paint_if(w.eph.voice_to(id)), .Done)
+        ui.Input.Resize { width, height } => {
+            w.slab.v.vw = ui.nonneg_f32(width)
+            w.slab.v.vh = ui.nonneg_f32(height)
+            (if w.slab.v.reads_viewport { ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Viewport } } else { ui.engine.FrameKind.Relayout }, .Done)
+        }
+        ui.Input.Tick { now_ns } => {
+            w.now_ns = now_ns
+            let _ = w.clock.advance(now_ns)
+            let n = w.later.len()
+            let any_due = for i in 0..n {
+                if w.later[i].due_ns <= now_ns { break true }
+            } else { false }
+            if any_due {
+                (ui.engine.FrameKind.Idle, .Tick { now_ns, rem: n })
+            } else {
+                (input_tick_need(w), .Done)
+            }
+        }
+    }
+    .Ready { need, action: move action }
+}
+
+fn input_finish_up<Msg>(mut w: Scene<Msg>, released: bool) -> ui.engine.FrameKind {
+    let flushed = ui.engine.flush_deferred_selection(mut w)
+    paint_if(released || flushed)
+}
+
+priv fn input_finish_commit<Msg>(mut w: Scene<Msg>, changed: bool, had: bool) -> ui.engine.FrameKind {
+    if !changed {
+        let flushed = ui.engine.flush_deferred_selection(mut w)
+        paint_if(had || flushed)
+    } else {
+        paint_if(true)
+    }
+}
+
+fn input_finish<Msg>(mut w: Scene<Msg>, need: ui.engine.FrameKind) {
+    w.host_clip = .Local
+    w.draft.input_request = .None
+    w.draft.input_reply = ui.engine.INPUT_REPLY_NONE
+    w.draft.is_probe = false
+    w.input_stashed = .None
+    w.input_pending_msg.clear()
+    w.input_pending_grip = .None
+    w.pending = w.pending.join(need)
+}
+
+/// Routes one input from an ordered source using `draw` and `on`: `Ephemera` moves ask for a
+/// `Paint`, a resize for a `Relayout` (or a `Rebuild` when `draw` read the viewport), a message
+/// for a `Rebuild`, and a tick for a `Rebuild` for a moving `View.spring`, a `Relayout` for a live
+/// size spring or `Paint` for other motion.
+@inline
+pub fn Scene.input_with<A, Msg: std.Clone + std.Storable>(
+    mut w: ui.Scene<Msg>,
+    mut app: A,
+    ev: ui.Input,
+    draw: |A, mut ui.View<Msg>| -> () from { draw },
+    on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
+) {
+    let (drv, pump) = ui.engine.InputDriver.begin_input(mut w, ev, 0u64)
+    let done = false
+    defer { if !done { drv.abort(mut w) } }
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                draw(app, mut w.draft)
+                pump = drv.after_draw(mut w)
+            }
+            .On { msg } => {
+                let sink = dispatch_prepare(mut w)
+                let sink2 = on(mut app, move msg, move sink)
+                dispatch_commit(mut w, move sink2)
+                pump = .Draw
+            }
+        }
+    }
+    done = true
+}
+
+/// Routes one input from an ordered source: `Ephemera` moves ask for a `Paint`, a resize for a
+/// `Relayout` (or a `Rebuild` when `draw` read the viewport), a message for a `Rebuild`, and a tick for a
+/// `Rebuild` for a moving `View.spring`, a `Relayout` for a live size spring or `Paint` for other motion.
+pub fn Scene.input<A: ui.App<Msg>, Msg: std.Clone>(mut w: ui.Scene<Msg>, mut app: A, ev: ui.Input) {
+    w.input_serial(mut app, ev, 0)
+}
+
+/// Sources that can reorder releases supply the same nonzero serial on both
+/// sides of a press. An obsolete Up cannot consume a different capture.
+pub fn Scene.input_serial<A: App<Msg>, Msg: std.Clone>(mut w: Scene<Msg>, mut app: A, ev: Input, serial: u64) {
+    let (drv, pump) = ui.engine.InputDriver.begin_input(mut w, ev, serial)
+    pump_input_app(mut w, mut app, mut drv, move pump)
+}
+
+/// Sources that can reorder releases supply the same nonzero serial on both
+/// sides of a press, routing dispatched messages and field edits through `draw` and `on`.
+/// An obsolete Up cannot consume a different capture.
+@inline
+pub fn Scene.input_serial_with<A, Msg: std.Clone + std.Storable>(
+    mut w: Scene<Msg>,
+    mut app: A,
+    ev: Input,
+    serial: u64,
+    draw: |A, mut ui.View<Msg>| -> () from { draw },
+    on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
+) {
+    let (drv, pump) = ui.engine.InputDriver.begin_input(mut w, ev, serial)
+    let done = false
+    defer { if !done { drv.abort(mut w) } }
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                draw(app, mut w.draft)
+                pump = drv.after_draw(mut w)
+            }
+            .On { msg } => {
+                let sink = dispatch_prepare(mut w)
+                let sink2 = on(mut app, move msg, move sink)
+                dispatch_commit(mut w, move sink2)
+                pump = .Draw
+            }
+        }
+    }
+    done = true
+}

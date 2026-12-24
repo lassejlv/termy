@@ -1,0 +1,214 @@
+/// Reload is an explicit transaction. Only an accepted image invokes
+/// resume_morph. Until then the old window can keep accepting input.
+namespace ui.engine
+
+pub struct Morph {
+    pending: bool = false
+    priv samples: Vec<ui.handoff.MorphSnapshot>
+    priv rows: Vec<u32>
+}
+
+pub fn Morph.new(cap: u64) -> Morph {
+    Morph { samples: Vec.with_capacity(cap), rows: Vec.with_capacity(cap) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Morph.begin_resume(mut m: Morph) {
+    m.samples.clear()
+    m.rows.clear()
+    m.pending = true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Morph.push_sample(mut m: Morph, sample: ui.handoff.MorphSnapshot) {
+    m.samples.push(sample)
+}
+
+/// Match again against the incoming declaration. An id retired during the
+/// swap must not inherit the sample that was valid during decode.
+@budget(max_heap_allocs: 0)
+fn Morph.match_rows(mut m: Morph, d: Decl) {
+    m.rows.clear()
+    for i in 0..d.owner_gen.len() {
+        let found = for j in 0..m.samples.len() {
+            let key = m.samples[j].key
+            if key.id == d.id[i].bits && key.owner_gen == d.owner_gen[i] { break j.to_u32() }
+        } else { NO_SLOT }
+        m.rows.push(found)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn Morph.at(m: Morph, i: u64) -> Option<ui.handoff.MorphSnapshot> {
+    if i >= m.rows.len() || m.rows[i] == NO_SLOT { return .None }
+    let r = m.rows[i].to_u64()
+    if r >= m.samples.len() { return .None }
+    .Some(m.samples[r])
+}
+
+/// Accumulated translation, including scroll. Child offsets and velocities
+/// are local, whereas a MorphSnapshot's bounds are in window coordinates.
+@budget(max_heap_allocs: 0)
+fn inherited(t: Tracks, e: Ephemera, d: Decl, row: u64, now: u64) -> [f32; 4] {
+    let offset: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let parent = d.parent[row]
+    while parent != ui.NO_NODE {
+        let i = parent.to_u64()
+        let x = t.at(d.id[i], .X, now)
+        let y = t.at(d.id[i], .Y, now)
+        offset[0] += x.x
+        offset[1] += y.x
+        offset[2] += x.v
+        offset[3] += y.v
+        if d.kind[i] is .Scroll {
+            let scroll = e.scroll_at(d.id[i], now)
+            offset[1] -= scroll.x
+            offset[3] -= scroll.v
+        }
+        parent = d.parent[i]
+    }
+    offset
+}
+
+@budget(max_heap_allocs: 0)
+fn sample_owner(t: Tracks, eph: Ephemera, d: Decl, drawn: Shown, i: u64, window: u64,
+    last: u64, now: u64) -> ui.handoff.MorphSnapshot {
+    let id = d.id[i]
+    let key = ui.handoff.StyleKey { window, id: id.bits, owner_gen: d.owner_gen[i] }
+    let r = drawn.presented[i]
+    let x = t.at(id, .X, now)
+    let y = t.at(id, .Y, now)
+    let before = inherited(t, eph, d, i, last)
+    let parent = inherited(t, eph, d, i, now)
+    let dx = x.x - t.at(id, .X, last).x + (parent[0] - before[0])
+    let dy = y.x - t.at(id, .Y, last).x + (parent[1] - before[1])
+    let width = t.value(id, .Width, r.w, now)
+    let height = t.value(id, .Height, r.h, now)
+    let dw = t.at(id, .OffsetW, now)
+    let dh = t.at(id, .OffsetH, now)
+    let w = width.x + (dw.x - t.at(id, .OffsetW, last).x)
+    let h = height.x + (dh.x - t.at(id, .OffsetH, last).x)
+    let style = d.style_of(i)
+    style.opacity = t.opacity(id, style.opacity, now).x
+    t.surface_at(id, mut style, now)
+    let velocity = ui.handoff.StyleTarget {
+        radius: t.at(id, .Radius, now).v
+        border_w: t.at(id, .Border, now).v
+        fill_rgba: t.fill_velocity_at(id, style.bg ?? ui.Color.clear(), now)
+        alpha: t.at(id, .Alpha, now).v
+    }
+    ui.handoff.MorphSnapshot {
+        key, sampled_ns: now
+        bounds: [r.x + dx, r.y + dy, w, h]
+        bounds_velocity: [x.v + parent[2], y.v + parent[3], width.v + dw.v, height.v + dh.v]
+        style: style_target(style), style_velocity: velocity
+    }
+}
+
+namespace ui
+
+/// Reserve one sample per control or scope. Declaration ownership, rather
+/// than an id lookup in a later draft, identifies the frame being sampled.
+@budget(max_heap_allocs: 0)
+pub fn Scene.capture_morph<Msg>(w: Scene<Msg>, mut out: Vec<ui.handoff.MorphSnapshot>) {
+    out.clear()
+    for i in 0..w.slab.v.decl.owner_gen.len() {
+        if w.slab.v.decl.owner_gen[i] == 0 { continue }
+        out.push(ui.engine.sample_owner(w.motion, w.eph, w.slab.v.decl, w.slab.shown, i,
+            w.routing.window, w.shown_ns, w.now_ns))
+    }
+}
+
+namespace ui.engine
+
+/// Forget every moving value, handoff and pending sample, keeping only the
+/// preference: the motion a freshly opened window starts with. The FLIP
+/// indexes are refilled from the declarations on every frame.
+@budget(max_heap_allocs: 0)
+pub fn Tracks.clear(mut t: Tracks) {
+    t.items.clear()
+    for slot in mut t.keyed.slots { slot = NO_SLOT }
+    t.handoffs.clear()
+    t.dups.clear()
+    t.sizing = false
+    t.styling = false
+    t.stretching = false
+    t.morph.pending = false
+    t.morph.samples.clear()
+    t.morph.rows.clear()
+}
+
+namespace ui
+
+/// Drop the window's motion as if it were newly opened. A host swapping code
+/// images calls this before resume_morph, so only captured samples carry
+/// mid-flight geometry, style and velocity into the incoming image.
+@budget(max_heap_allocs: 0)
+pub fn Scene.reset_motion<Msg>(mut w: Scene<Msg>) {
+    w.motion.clear()
+}
+
+/// Commit the code generation, synchronously invalidating even a released
+/// pick in the still-displayed image. No old message, timer or scratch reply
+/// survives dlclose; owners, the confirmed geometry and editing seats do.
+@budget(max_heap_allocs: 0)
+pub fn Scene.resume_morph<Msg>(mut w: Scene<Msg>, samples: [ui.handoff.MorphSnapshot]) {
+    w.motion.sweep(std.u64.MAX)
+    w.motion.morph.begin_resume()
+    w.image_boundary = w.routing.revision
+    for member in w.members.live {
+        let owner = member.owner
+        if member.parent is .None { let _ = w.authority.revoke(owner) }
+        if owner.key == w.eph.focus.bits { w.eph.focus_owner = .Some(owner) }
+        let key = ui.handoff.StyleKey { window: w.routing.window, id: owner.key, owner_gen: owner.gen }
+        if ui.handoff.resume(samples, key) is .Some(sample) {
+            w.motion.morph.push_sample(sample)
+        }
+    }
+    for owner in w.members.shortcuts { let _ = w.authority.revoke(owner) }
+    let _ = w.eph.press_to(ui.Id.none())
+    let _ = w.eph.hover_to(ui.Id.none())
+    w.eph.clear_input_state()
+    w.clear_probe_backup()
+    w.staged = false
+    w.slab.v.reset_memo()
+    w.draft.reset_memo()
+    w.slab.v.take_simple_fields(mut w.draft)
+    w.draft.take_springs(mut w.slab.v)
+    w.draft.begin()
+    w.draft.disarm_simple_fields()
+    w.later.clear()
+    for binding in mut w.bindings {
+        binding.msgs.clear()
+        binding.actions.clear()
+        binding.keys.clear()
+    }
+    w.pending = w.pending.join(.Rebuild(.Msg))
+}
+
+namespace ui.engine
+
+/// Only a matched sample can seed the incoming image. The regular FLIP pass
+/// must never interpolate an unmatched incarnation using the previous id.
+@budget(max_heap_allocs: 0)
+fn Tracks.resume_row(mut t: Tracks, d: Decl, eph: Ephemera, i: u64,
+    r: ui.Rect, dx: f32, dy: f32, now: u64) {
+    let .Some(s) = t.morph.at(i) else { return }
+    let id = d.id[i]
+    if t.dups.len() > 0 && id_duplicated(t, id) { return }
+    let parent = inherited(t, eph, d, i, now)
+    let style = d.style_of(i)
+    let transition = style.transition
+    t.toward(id, .X, s.bounds[0] - (r.x + dx), s.bounds_velocity[0] - parent[2], 0.0, now, transition)
+    t.toward(id, .Y, s.bounds[1] - (r.y + dy), s.bounds_velocity[1] - parent[3], 0.0, now, transition)
+    // Fixed lengths were already sampled before placement. Intrinsic boxes
+    // retain their layout constraints and interpolate their visual extent.
+    if !(d.w[i] is .Fixed(_)) {
+        t.toward(id, .OffsetW, s.bounds[2] - r.w, s.bounds_velocity[2], 0.0, now, transition)
+    }
+    if !(d.h[i] is .Fixed(_)) {
+        t.toward(id, .OffsetH, s.bounds[3] - r.h, s.bounds_velocity[3], 0.0, now, transition)
+    }
+    t.toward(id, .Alpha, s.style.alpha, s.style_velocity.alpha, ui.clamp01(style.opacity), now, transition)
+    t.surface_to(id, s.style, s.style_velocity, style, now)
+}

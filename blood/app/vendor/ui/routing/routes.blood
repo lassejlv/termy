@@ -1,0 +1,843 @@
+/// The resident route projection. Input reads the confirmed stamp, never the
+/// slab currently being encoded. Supplemental data moves on the same receipt.
+namespace ui.engine
+
+@derive(Copy)
+struct ActionSlot { key: u64, msg: u32 }
+
+@derive(Copy)
+struct Shortcut { binding: KeyBind, target: Option<ui.authority.Target> }
+
+/// One declaration's message data. Paint-only frames share this block.
+/// A new declaration cannot reuse a displayed or submitted block.
+pub struct Bindings<Msg> {
+    msgs: Vec<Msg>
+    actions: Vec<ActionSlot>
+    keys: Vec<Shortcut>
+}
+
+pub fn Bindings.reserve<Msg>(cap: u64) -> Vec<Bindings<Msg>> {
+    let blocks = Vec.with_capacity<Bindings<Msg>>(4)
+    for i in 0..4u64 {
+        blocks.push(Bindings<Msg> {
+            msgs: Vec.with_capacity(cap)
+            actions: Vec.with_capacity(cap)
+            keys: Vec.with_capacity(std.num.max<u64>(32, cap))
+        })
+    }
+    blocks
+}
+
+fn capture_messages<Msg>(mut b: Bindings<Msg>, mut v: ui.View<Msg>, a: ui.authority.ControlRegistry, check_dups: bool) {
+    let old = move b.msgs
+    b.msgs = move v.msgs
+    v.msgs = move old
+    v.msgs.clear()
+    b.actions.clear()
+    b.keys.clear()
+    for i in 0..v.decl.msg.len() {
+        if v.decl.msg[i] is .Some(msg) {
+            b.actions.push(ActionSlot { key: v.decl.id[i].bits, msg })
+        }
+    }
+    for i in 0..v.decl.keys.len() {
+        let binding = v.decl.keys[i]
+        let dup = check_dups && first_key_slot(v.decl.keys, i, binding.id) is .Some(_)
+        let target = Option<ui.authority.Target>.None
+        if !dup && a.right(binding.id.bits) is .Some(r) && r.enabled && r.target.action == Action.Shortcut.to_u32() {
+            target = .Some(r.target)
+        }
+        b.keys.push(Shortcut { binding, target })
+    }
+}
+
+namespace ui
+pub fn Scene.bind_messages<Msg>(mut w: Scene<Msg>) {
+    if w.slab.v.msgs.len() == 0 {
+        w.routing.current = .None
+        return
+    }
+    for i in 0..w.bindings.len() {
+        if w.routing.displayed.block == .Some(i) || w.routing.submitted.block == .Some(i) || w.routing.pointer_frame.block == .Some(i) { continue }
+        ui.engine.capture_messages(mut w.bindings[i], mut w.slab.v, w.authority, w.members.has_key_dups)
+        w.routing.current = .Some(i)
+        return
+    }
+}
+
+namespace ui.engine
+
+@derive(Copy)
+pub struct ScrollRange { key: u64, height: f32, most: f32 }
+
+/// Unclipped presented bounds of one draggable control captured under a confirmed route stamp.
+@derive(Copy, Eq)
+pub struct DisplayedDrag { key: u64, rect: ui.Rect }
+
+/// Unclipped presented bounds of one `View.on_input` node captured under a confirmed route stamp.
+@derive(Copy, Eq)
+pub struct DisplayedInput { key: u64, rect: ui.Rect }
+
+/// Focused, enabled, non-occluded `View.on_input` node clipped out of the visible viewport.
+/// Kept separate from `RouteTable.rows` so offscreen nodes stay unpickable while keyboard and
+/// IME events continue to route through `View.on_input` with unclipped bounds.
+@derive(Copy, Eq)
+pub struct FocusedInputRoute { target: ui.authority.Target, rect: ui.Rect }
+
+/// The editor's lifetime belongs to its document, separate from the control
+/// that currently presents it in this window.
+@derive(Copy, Eq)
+pub struct EditorTarget { field: ui.Id, document: ui.authority.Owner, target: ui.authority.Target }
+
+/// Presented single-line field geometry captured alongside its `FieldRoute` stops,
+/// so deferred-presentation hit-testing never mixes confirmed stops with an
+/// unconfirmed or dropped frame's rect, alignment, or horizontal scroll.
+@derive(Copy)
+pub struct DisplayedField {
+    target: ui.authority.Target
+    text_rect: ui.Rect
+    align: ui.TextAlign
+    slide_dx: f32
+    wide_field: bool
+    line_w: f32
+    value_len: u32
+}
+
+/// Confirmed node index, resolved overlay flag, and modal-backdrop occlusion flag for one
+/// `KeyBind` slot captured alongside `FrameData`, so `bound_key_slot` never reads unconfirmed,
+/// resized, or aborted slab state. `occluded` is `true` for scoped `View.key` entries whose
+/// resolved scope node is fully covered by an active modal backdrop.
+@derive(Copy, Eq)
+pub struct DisplayedKey { node: u32, overlay: bool, occluded: bool = false }
+
+pub struct FrameData {
+    block: Option<u64> = .None
+    focus: Option<ui.authority.Target> = .None
+    /// Focused, enabled, non-occluded single-line field clipped out of the visible viewport.
+    /// Kept separate from `RouteTable.rows` so offscreen controls stay unpickable with no
+    /// displayed route (`Scene.control` stays `.None`) while typing and IME commits still route.
+    focused_field: Option<ui.authority.FieldRoute> = .None
+    focused_input: Option<FocusedInputRoute> = .None
+    top_modal: Option<u32> = .None
+    tabs: Vec<ui.authority.Target>
+    scrolls: Vec<ScrollRange>
+    editors: Vec<EditorTarget>
+    fields: Vec<DisplayedField>
+    drags: Vec<DisplayedDrag>
+    inputs: Vec<DisplayedInput> = []
+    keys: Vec<DisplayedKey>
+    occluded: Vec<ui.Id>
+}
+
+fn FrameData.new(cap: u64) -> FrameData {
+    FrameData {
+        tabs: Vec.with_capacity(cap)
+        scrolls: Vec.with_capacity(cap)
+        editors: Vec.with_capacity(cap)
+        fields: Vec.with_capacity(cap)
+        drags: []
+        keys: Vec.with_capacity(frame_keys_cap(cap))
+        occluded: Vec.with_capacity(cap)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn FrameData.is_occluded(f: FrameData, id: ui.Id) -> bool {
+    for oid in f.occluded {
+        if oid == id { return true }
+    }
+    false
+}
+
+pub struct Routing {
+    window: u64
+    revision: u64 = 0
+    routes_hash: u64 = 0
+    prepared: Option<ui.authority.Stamp> = .None
+    current: Option<u64> = .None
+    overlays: Vec<ui.authority.Region>
+    scratch: ui.authority.RouteTable
+    staged: FrameData
+    submitted: FrameData
+    displayed: FrameData
+    /// Last presented route geometry frozen across mid-batch route steps so queued pointer events
+    /// in a mixed batch (e.g. Delete -> Key -> Send) never hit an unsubmitted layout shift.
+    pointer_routes: ui.authority.RouteTable
+    pointer_frame: FrameData
+    pointer_frozen: bool = false
+    preserve_pointer: bool = false
+    backdrops: Vec<u32>
+}
+
+pub fn Routing.new(window: u64, cap: u64) -> Routing {
+    Routing {
+        window
+        overlays: Vec.with_capacity(cap * 2)
+        scratch: ui.authority.RouteTable {
+            stamp: ui.authority.Stamp { window, rev: 0 }
+            rows: Vec.with_capacity(cap * 2)
+            fields: Vec.with_capacity(cap)
+            stops: Vec.with_capacity(cap * 8)
+        }
+        pointer_routes: ui.authority.RouteTable {
+            stamp: ui.authority.Stamp { window, rev: 0 }
+            rows: []
+            fields: []
+            stops: []
+        }
+        pointer_frame: FrameData.new(0)
+        staged: FrameData.new(cap)
+        submitted: FrameData.new(cap)
+        displayed: FrameData.new(cap)
+        backdrops: Vec.with_capacity(routing_backdrops_cap(cap))
+    }
+}
+
+/// Snapshots `src` (rows, field routes, glyph stops) and the displayed `FrameData` (binding
+/// block, scroll ranges, displayed fields) once before the first mid-batch route step; later
+/// steps in the same batch keep the earliest presented geometry until a normal `Window.step`.
+pub fn Routing.freeze_pointer(mut r: Routing, src: ui.authority.RouteTable) {
+    if r.pointer_frozen { return }
+    r.pointer_routes.stamp = src.stamp
+    r.pointer_routes.rows.clear()
+    for row in src.rows { r.pointer_routes.rows.push(row) }
+    r.pointer_routes.fields.clear()
+    for fr in src.fields { r.pointer_routes.fields.push(fr) }
+    r.pointer_routes.stops.clear()
+    for gs in src.stops { r.pointer_routes.stops.push(gs) }
+    r.pointer_frame.block = r.displayed.block
+    r.pointer_frame.scrolls.clear()
+    for sc in r.displayed.scrolls { r.pointer_frame.scrolls.push(sc) }
+    r.pointer_frame.fields.clear()
+    for df in r.displayed.fields { r.pointer_frame.fields.push(df) }
+    r.pointer_frame.drags.clear()
+    for dd in r.displayed.drags { r.pointer_frame.drags.push(dd) }
+    r.pointer_frame.inputs.clear()
+    for di in r.displayed.inputs { r.pointer_frame.inputs.push(di) }
+    r.pointer_frozen = true
+}
+
+fn push_field(mut r: Routing, target: ui.authority.Target, decl: Decl, laid: Laid, shown: Shown,
+    fields: [FieldBinding], stops: [ui.authority.GlyphStop], mut slide: u64) {
+    for f in fields {
+        if f.id.bits != target.owner.key { continue }
+        if f.read_only { return }
+        let first_stop = r.scratch.stops.len().to_u32()
+        let first = f.first_stop.to_u64()
+        for k in first..first + f.stop_count.to_u64() { r.scratch.stops.push(stops[k]) }
+        r.scratch.fields.push(ui.authority.FieldRoute {
+            target, kind: f.kind, text_rev: f.text_rev, first_stop, stop_count: f.stop_count
+        })
+        if f.kind is .SingleLine {
+            let i = f.node.to_u64()
+            let at = if i < shown.presented.len() { shown.presented[i] } else { ui.Rect.zero() }
+            let st = if i < shown.style.len() { shown.style[i] } else { decl.style_of(i) }
+            let text_rect = button_text_rect_in(at, st.pad, laid.is_cell_medium())
+            let font = if i < decl.font.len() { decl.font[i] } else { ui.Font.body() }
+            let (slide_dx, slide_min_w) = field_slide_info(shown, i, mut slide)
+            r.staged.fields.push(DisplayedField {
+                target
+                text_rect
+                align: field_text_align(st, font)
+                slide_dx
+                wide_field: slide_min_w > text_rect.w
+                line_w: field_line_width(decl, laid, f, stops)
+                value_len: f.value_len
+            })
+        }
+        if f.editor is .Some(link) { r.staged.editors.push(link) }
+        return
+    }
+}
+
+/// Preserve declaration order for keyboard traversal. Only the point-pick
+/// projection is layered: collect overlay geometry in scratch and append it
+/// above the entire base, keeping each layer stable.
+@budget(max_heap_allocs: 0)
+fn add_region(mut r: Routing, overlay: bool, area: ui.authority.Region) {
+    if overlay { r.overlays.push(area) } else { r.scratch.rows.push(area) }
+}
+
+fn push_region(mut r: Routing, h: Hit, m: Membership, decl: Decl, laid: Laid, shown: Shown,
+    fields: [FieldBinding], stops: [ui.authority.GlyphStop], mut slide: u64) {
+    let rect = h.at
+    let area = if ui.has_clip_radii(h.clip_radii.to_array()) {
+        ui.authority.Region {
+            x: rect.x
+            y: rect.y
+            w: rect.w
+            h: rect.h
+            target: .None
+            clip_x: h.clip.x
+            clip_y: h.clip.y
+            clip_w: h.clip.w
+            clip_h: h.clip.h
+            r_tl: h.clip_radii.tl
+            r_tr: h.clip_radii.tr
+            r_br: h.clip_radii.br
+            r_bl: h.clip_radii.bl
+        }
+    } else {
+        ui.authority.Region { x: rect.x, y: rect.y, w: rect.w, h: rect.h, target: .None }
+    }
+    if h.blocks { add_region(mut r, h.overlay, area) }
+    if !(h.kind is .Button | .Scroll) { return }
+    let .Some(target) = m.projected(h) else { return }
+    if target.window != r.window { return }
+    let lane: ui.authority.Lane = if h.kind is .Scroll { .Scroll } else { .Control }
+    add_region(mut r, h.overlay, ui.authority.Region { lane, target: .Some(target), ..area })
+    if h.kind is .Button { r.staged.tabs.push(target) }
+    if h.kind is .Scroll {
+        let i = h.node.to_u64()
+        let height = scroll_viewport_h(decl, i, laid.target[i])
+        let extent = content_h_laid(decl, i, laid.target)
+        let most = if height > 0.0 { ui.nonneg_f32(extent - height) } else { 0.0 }
+        r.staged.scrolls.push(ScrollRange { key: h.id.bits, height, most })
+    } else if target.action == Action.Field.to_u32() {
+        push_field(mut r, target, decl, laid, shown, fields, stops, mut slide)
+    } else if is_draggable_node(decl, h.node.to_u64()) {
+        let i = h.node.to_u64()
+        let at = if i < shown.presented.len() { shown.presented[i] } else { h.at }
+        r.staged.drags.push(DisplayedDrag { key: target.owner.key, rect: at })
+    }
+    if !(h.kind is .Scroll) && is_input_handler_node(decl, h.node.to_u64()) {
+        let i = h.node.to_u64()
+        let at = if i < shown.presented.len() { shown.presented[i] } else { h.at }
+        r.staged.inputs.push(DisplayedInput { key: target.owner.key, rect: at })
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn node_in_disabled_subtree(d: Decl, node: u64) -> bool {
+    if !has_any_disabled(d) { return false }
+    for mk in d.marks {
+        let start = mk.node.to_u64()
+        if start > node { break }
+        if (mk.flags & ui.DISABLED) != 0 && node < d.end[start].to_u64() { return true }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn focused_offscreen_field(window: u64, m: Membership, d: Decl, shown: Shown,
+    fields: [FieldBinding]) -> Option<ui.authority.FieldRoute> {
+    let n = d.len()
+    for f in fields {
+        if !(f.kind is .SingleLine) || f.read_only { continue }
+        let i = f.node.to_u64()
+        if i >= n || i >= shown.state.len() || i >= shown.presented.len() || i >= shown.alpha.len() || i >= shown.clip.len() {
+            continue
+        }
+        if (shown.state[i] & FOCUS) == 0u8 { continue }
+        if !std.f32.is_finite(shown.alpha[i]) || !(shown.alpha[i] > 0.0) { return .None }
+        let at = shown.presented[i]
+        if !std.f32.is_finite(at.w) || !std.f32.is_finite(at.h) || !(at.w > 0.0 && at.h > 0.0) { return .None }
+        let clipped = clip_to(shown.clip[i], at)
+        if clipped.w > 0.0 && clipped.h > 0.0 { return .None }
+        if node_in_disabled_subtree(d, i) || focus_occluded(d, shown, f.id) { return .None }
+        let probe = Hit {
+            id: f.id, node: f.node, at: ui.Rect.zero(), kind: .Button,
+            overlay: false, blocks: false, clip: ui.Rect.zero(), clip_radii: ui.CornerRadii.zero()
+        }
+        if m.projected(probe) is .Some(target) && target.window == window && target.action == Action.Field.to_u32() {
+            return .Some(ui.authority.FieldRoute {
+                target, kind: f.kind, text_rev: f.text_rev, first_stop: 0u32, stop_count: 0u32
+            })
+        }
+        return .None
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn focused_offscreen_input(window: u64, m: Membership, d: Decl, shown: Shown,
+    focus: ui.Id, use_m_index: bool) -> Option<FocusedInputRoute> {
+    if focus.is_none() || !d.has_routes { return .None }
+    let n = d.len()
+    let .Some(ix) = find_decl_node(d, m, use_m_index, focus) else { return .None }
+    let i = ix.to_u64()
+    if i >= n || i >= shown.id.len() || i >= shown.presented.len() || i >= shown.alpha.len() || i >= shown.clip.len() {
+        return .None
+    }
+    if shown.id[i] != focus || d.kind[i] is .Scroll || !is_input_handler_node(d, i) { return .None }
+    if !std.f32.is_finite(shown.alpha[i]) || !(shown.alpha[i] > 0.0) { return .None }
+    let at = shown.presented[i]
+    if !std.f32.is_finite(at.w) || !std.f32.is_finite(at.h) || !(at.w > 0.0 && at.h > 0.0) { return .None }
+    let clipped = clip_to(shown.clip[i], at)
+    if clipped.w > 0.0 && clipped.h > 0.0 { return .None }
+    if node_in_disabled_subtree(d, i) || focus_occluded(d, shown, focus) { return .None }
+    let probe = Hit {
+        id: focus, node: ix, at: ui.Rect.zero(), kind: .Button,
+        overlay: false, blocks: false, clip: ui.Rect.zero(), clip_radii: ui.CornerRadii.zero()
+    }
+    if m.projected(probe) is .Some(target) && target.window == window
+        && (target.action == Action.Press.to_u32() || target.action == Action.Field.to_u32()) {
+        return .Some(FocusedInputRoute { target, rect: at })
+    }
+    .None
+}
+
+priv fn collect_modal_backdrops(d: Decl, s: Shown, vw: f32, vh: f32, mut out: Vec<u32>) -> Option<u32> {
+    out.clear()
+    if !d.has_overlay || d.len() == 0 || d.len() != s.exiting_from.to_u64() { return .None }
+    let has_vp = std.f32.is_finite(vw) && std.f32.is_finite(vh) && vw > 0.0 && vh > 0.0
+    let vp = if has_vp { ui.Rect.new(0.0, 0.0, vw, vh) } else { ui.Rect.new(0.0, 0.0, 0.0, 0.0) }
+    let n = d.len()
+    if s.id.len() < n { n = s.id.len() }
+    if s.alpha.len() < n { n = s.alpha.len() }
+    if s.presented.len() < n { n = s.presented.len() }
+    if s.clip.len() < n { n = s.clip.len() }
+    if s.style.len() < n { n = s.style.len() }
+    let top: Option<u32> = .None
+    for m in 0..n {
+        if s.id[m] != d.id[m] { continue }
+        let .Some(cover) = modal_backdrop_cover(d, s, m) else { continue }
+        out.push(m.to_u32())
+        if has_vp && clip_to(cover, vp) == vp { top = .Some(m.to_u32()) }
+    }
+    top
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_occlusion_target(d: Decl, i: u64, focus: ui.Id) -> bool {
+    d.kind[i] is .Button || d.msg[i] is .Some(_) || is_draggable_node(d, i) || is_input_handler_node(d, i) || (!focus.is_none() && d.id[i] == focus)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn find_decl_node(d: Decl, m: Membership, use_m_index: bool, id: ui.Id) -> Option<u32> {
+    if !(use_m_index && m.ids.len() == d.len() && !m.index.duplicates) { return d.find(id) }
+    match m.index.find(m.ids, id) {
+        .Some(ix) => {
+            if ix < d.len() && d.id[ix] == id { .Some(ix.to_u32()) } else { d.find(id) }
+        }
+        .None => .None
+    }
+}
+
+/// Stages the frame's routes, prepares the displayed latch, and returns the hover pick.
+fn Routing.prepare_at(mut r: Routing, mut latch: ui.authority.DisplayedLatch, m: Membership,
+    d: Decl, laid: Laid, shown: Shown, hits: [Hit], fields: [FieldBinding], stops: [ui.authority.GlyphStop],
+    pick_hover: bool, px: f32, py: f32, vw: f32, vh: f32, focus: ui.Id, use_m_index: bool) -> Option<ui.authority.Pick> {
+    r.revision += 1
+    let stamp = ui.authority.Stamp { window: r.window, rev: r.revision }
+    r.scratch.stamp = stamp
+    r.staged.block = r.current
+    r.staged.focus = .None
+    r.staged.focused_field = .None
+    r.staged.focused_input = .None
+    r.staged.top_modal = .None
+    r.staged.keys.clear()
+    r.staged.occluded.clear()
+    r.staged.scrolls.clear()
+    r.staged.editors.clear()
+    r.staged.fields.clear()
+    r.staged.drags.clear()
+    r.staged.inputs.clear()
+    r.staged.tabs.clear()
+    r.overlays.clear()
+    r.backdrops.clear()
+    let slide: u64 = 0u64
+    for h in hits { push_region(mut r, h, m, d, laid, shown, fields, stops, mut slide) }
+    r.staged.focused_field = focused_offscreen_field(r.window, m, d, shown, fields)
+    r.staged.focused_input = focused_offscreen_input(r.window, m, d, shown, focus, use_m_index)
+    let aligned = d.len() == shown.exiting_from.to_u64()
+    let top_modal = if aligned && d.has_overlay {
+        collect_modal_backdrops(d, shown, vw, vh, mut r.backdrops)
+    } else {
+        Option<u32>.None
+    }
+    if r.current is .Some(_) && d.keys.len() > 0 && aligned {
+        r.staged.top_modal = top_modal
+        for k in d.keys {
+            let is_owned = !k.owner.is_none()
+            let ref_id = if is_owned { k.owner } else { k.scope }
+            let node = ui.NO_NODE
+            let overlay = false
+            let occluded = false
+            if !ref_id.is_none() {
+                if find_decl_node(d, m, use_m_index, ref_id) is .Some(ix) {
+                    let u = ix.to_u64()
+                    if u < shown.id.len() && shown.id[u] == ref_id {
+                        let visible = !is_owned || (
+                            u < shown.alpha.len() && std.f32.is_finite(shown.alpha[u]) && shown.alpha[u] > 0.0
+                            && u < shown.presented.len()
+                            && std.f32.is_finite(shown.presented[u].w) && std.f32.is_finite(shown.presented[u].h)
+                            && shown.presented[u].w > 0.0 && shown.presented[u].h > 0.0
+                        )
+                        if visible {
+                            node = ix
+                            overlay = u < shown.style.len() && shown.style[u].overlay
+                            if !is_owned && r.backdrops.len() > 0
+                                && node_occluded_by(d, shown, u, r.backdrops.view_of()) {
+                                occluded = true
+                            }
+                        }
+                    }
+                }
+            }
+            r.staged.keys.push(DisplayedKey { node, overlay, occluded })
+        }
+    }
+    if aligned && r.backdrops.len() > 0 {
+        let bds = r.backdrops.view_of()
+        for i in 0..d.len() {
+            if i >= shown.id.len() || shown.id[i] != d.id[i] { continue }
+            if is_occlusion_target(d, i, focus) {
+                if node_occluded_by(d, shown, i, bds) {
+                    r.staged.occluded.push(d.id[i])
+                }
+            }
+        }
+        for k in d.keys {
+            if k.owner.is_none() { continue }
+            if find_decl_node(d, m, use_m_index, k.owner) is .Some(ix) {
+                let i = ix.to_u64()
+                if i < shown.id.len() && shown.id[i] == k.owner
+                    && !is_occlusion_target(d, i, focus)
+                    && node_occluded_by(d, shown, i, bds) {
+                    if !r.staged.is_occluded(k.owner) {
+                        r.staged.occluded.push(k.owner)
+                    }
+                }
+            }
+        }
+    }
+    for overlay in r.overlays { r.scratch.rows.push(overlay) }
+    let hover = if pick_hover { ui.authority.pick(r.scratch, .Control, px, py) } else { .None }
+    if !latch.prepare(mut r.scratch) {
+        r.scratch.rows.clear()
+        r.scratch.fields.clear()
+        r.scratch.stops.clear()
+        r.staged.focused_field = .None
+        r.staged.focused_input = .None
+        r.staged.top_modal = .None
+        r.staged.keys.clear()
+        r.staged.occluded.clear()
+        r.prepared = .None
+        return .None
+    }
+    r.prepared = .Some(stamp)
+    hover
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Routing.submit(mut r: Routing, mut latch: ui.authority.DisplayedLatch, receipt: ui.authority.Submission) -> bool {
+    if r.prepared != .Some(receipt.stamp) || !latch.submit(receipt) { return false }
+    let old = move r.submitted
+    r.submitted = move r.staged
+    r.staged = move old
+    r.staged.focus = .None
+    r.staged.focused_field = .None
+    r.staged.focused_input = .None
+    r.staged.top_modal = .None
+    r.staged.keys.clear()
+    r.staged.occluded.clear()
+    r.prepared = .None
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Routing.confirm(mut r: Routing, mut latch: ui.authority.DisplayedLatch,
+    receipt: ui.authority.Submission, result: ui.authority.Presentation) -> bool {
+    if !latch.confirm(receipt, result) { return false }
+    if result is .Displayed {
+        let old = move r.displayed
+        r.displayed = move r.submitted
+        r.submitted = move old
+    }
+    r.submitted.block = .None
+    r.submitted.focus = .None
+    r.submitted.focused_field = .None
+    r.submitted.focused_input = .None
+    r.submitted.top_modal = .None
+    r.submitted.keys.clear()
+    r.submitted.occluded.clear()
+    true
+}
+
+@budget(max_heap_allocs: 0)
+fn Routing.clear_provisional_focus(mut r: Routing) {
+    r.staged.focus = .None
+    r.submitted.focus = .None
+}
+
+@budget(max_heap_allocs: 0)
+fn Routing.staged_has_tab(r: Routing, target: ui.authority.Target) -> bool {
+    for t in r.staged.tabs { if t == target { return true } }
+    false
+}
+
+/// Auto mode publishes on return from Shell.present (encoding for Window).
+/// Deferred hosts submit and confirm independently using actual display receipts.
+@budget(max_heap_allocs: 0)
+pub fn Routing.publish(mut r: Routing, mut latch: ui.authority.DisplayedLatch) {
+    let .Some(stamp) = r.prepared else { return }
+    let receipt = ui.authority.Submission { stamp, device_gen: 0, fence: stamp.rev }
+    if r.submit(mut latch, receipt) { let _ = r.confirm(mut latch, receipt, .Displayed) }
+}
+
+namespace ui
+
+@budget(max_heap_allocs: 0)
+pub fn Scene.prepared_stamp<Msg>(w: Scene<Msg>) -> Option<ui.authority.Stamp> { w.routing.prepared }
+
+@budget(max_heap_allocs: 0)
+pub fn Scene.submit_present<Msg>(mut w: Scene<Msg>, receipt: ui.authority.Submission) -> bool {
+    w.routing.submit(mut w.latch, receipt)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Scene.release_displayed_occluded<Msg>(mut w: Scene<Msg>) -> bool {
+    let id = w.eph.focus
+    if id.is_none() || !w.routing.displayed.is_occluded(id) { return false }
+    ui.engine.clear_focus_state(mut w.eph)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Scene.confirm_present<Msg>(mut w: Scene<Msg>, receipt: ui.authority.Submission, result: ui.authority.Presentation) -> bool {
+    let ok = w.routing.confirm(mut w.latch, receipt, result)
+    if ok && result is .Displayed {
+        let proposed = w.routing.displayed.focus
+        w.routing.displayed.focus = .None
+        let hover_before = w.eph.hover
+        let dropped_unmounted = w.release_unmounted()
+        w.refresh_input_focused_rect(false)
+        let dropped_occluded = w.release_displayed_occluded()
+        if !w.auto_confirm && w.eph.input_hover is .Some(_) && w.eph.pointer is .Hovers
+            && w.eph.pointer_x >= 0.0 && w.eph.pointer_y >= 0.0 {
+            w.sync_pending_input_leave(ui.authority.pick(w.latch.routes(), .Control, w.eph.pointer_x, w.eph.pointer_y))
+        }
+        let activated = if proposed is .Some(target) {
+            activate_confirmed_focus(mut w, target)
+        } else { false }
+        if w.eph.hover != hover_before { w.note_hover_changed() }
+        if dropped_unmounted || dropped_occluded || activated { w.pending = w.pending.join(.Paint) }
+    }
+    ok
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Scene.control<Msg>(w: Scene<Msg>, id: ui.Id) -> Option<ui.authority.Pick> {
+    let p = ui.authority.lookup(w.latch.routes(), id.bits)?
+    if ui.authority.admit(w.authority, p) is .Some(_) { .Some(p) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Scene.pointer_routes_len<Msg>(w: Scene<Msg>) -> u64 {
+    if w.routing.pointer_frozen { w.routing.pointer_routes.rows.len() } else { w.latch.routes().rows.len() }
+}
+
+namespace ui.engine
+
+@budget(max_heap_allocs: 0)
+priv fn has_live_route(table: ui.authority.RouteTable, lane: ui.authority.Lane, target: ui.authority.Target) -> bool {
+    for row in table.rows {
+        if row.lane == lane && row.target == .Some(target) { return true }
+    }
+    false
+}
+
+namespace ui
+
+@budget(max_heap_allocs: 0)
+pub fn Scene.pick<Msg>(w: Scene<Msg>, lane: ui.authority.Lane, x: f32, y: f32) -> Option<ui.authority.Pick> {
+    if !w.routing.pointer_frozen {
+        let p = ui.authority.pick(w.latch.routes(), lane, x, y)?
+        return if ui.authority.admit(w.authority, p) is .Some(_) { .Some(p) } else { .None }
+    }
+    // Keep the frozen stamp intact so `dispatch_pick` reads the displayed binding block rather than
+    // a newly stepped one, while requiring live authority and a matching route in the same lane.
+    let p = ui.authority.pick(w.routing.pointer_routes, lane, x, y)?
+    if ui.authority.admit(w.authority, p) is .None { return .None }
+    if ui.engine.has_live_route(w.latch.routes(), lane, p.target) { .Some(p) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Scene.field_route<Msg>(w: Scene<Msg>, id: ui.Id) -> Option<ui.authority.FieldRoute> {
+    if id != w.eph.focus { return .None }
+    let table = w.latch.routes()
+    if ui.authority.lookup(table, id.bits) is .Some(p) {
+        if ui.authority.admit(w.authority, p) is .Some(_) {
+            return ui.authority.field_route(table, p)
+        }
+        return .None
+    }
+    let fr = w.routing.displayed.focused_field?
+    if fr.target.owner.key != id.bits { return .None }
+    if ui.authority.admit(w.authority, ui.authority.Pick { stamp: table.stamp, target: fr.target }) is .None {
+        return .None
+    }
+    .Some(fr)
+}
+
+@budget(max_heap_allocs: 0)
+fn Scene.pointer_field_route<Msg>(w: Scene<Msg>, id: ui.Id) -> Option<ui.authority.FieldRoute> {
+    if id != w.eph.focus { return .None }
+    if !w.routing.pointer_frozen {
+        let p = w.control(id)?
+        return ui.authority.field_route(w.latch.routes(), p)
+    }
+    let p = ui.authority.lookup(w.routing.pointer_routes, id.bits)?
+    if ui.authority.admit(w.authority, p) is .None { return .None }
+    ui.authority.field_route(w.routing.pointer_routes, p)
+}
+
+namespace ui.engine
+
+@budget(max_heap_allocs: 0)
+fn field_in_list(list: Vec<DisplayedField>, target: ui.authority.Target) -> Option<DisplayedField> {
+    for df in list {
+        if df.target == target { return .Some(df) }
+    }
+    .None
+}
+
+namespace ui
+
+@budget(max_heap_allocs: 0)
+fn Scene.pointer_displayed_field<Msg>(w: Scene<Msg>, target: ui.authority.Target) -> Option<ui.engine.DisplayedField> {
+    if w.routing.pointer_frozen { ui.engine.field_in_list(w.routing.pointer_frame.fields, target) }
+    else { ui.engine.field_in_list(w.routing.displayed.fields, target) }
+}
+
+namespace ui.engine
+
+@budget(max_heap_allocs: 0)
+fn scroll_in_list(list: Vec<ScrollRange>, key: u64) -> Option<ScrollRange> {
+    for s in list {
+        if s.key == key { return .Some(s) }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+fn drag_in_list(list: Vec<DisplayedDrag>, key: u64) -> Option<ui.Rect> {
+    for d in list {
+        if d.key == key { return .Some(d.rect) }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+fn input_in_list(list: Vec<DisplayedInput>, key: u64) -> Option<ui.Rect> {
+    for item in list {
+        if item.key == key { return .Some(item.rect) }
+    }
+    .None
+}
+
+namespace ui
+
+@budget(max_heap_allocs: 0)
+fn Scene.scroll_range_for<Msg>(w: Scene<Msg>, key: u64) -> Option<ui.engine.ScrollRange> {
+    if w.routing.pointer_frozen { ui.engine.scroll_in_list(w.routing.pointer_frame.scrolls, key) }
+    else { ui.engine.scroll_in_list(w.routing.displayed.scrolls, key) }
+}
+
+@budget(max_heap_allocs: 0)
+fn Scene.drag_rect_for<Msg>(w: Scene<Msg>, key: u64) -> Option<ui.Rect> {
+    if w.routing.pointer_frozen { ui.engine.drag_in_list(w.routing.pointer_frame.drags, key) }
+    else { ui.engine.drag_in_list(w.routing.displayed.drags, key) }
+}
+
+@budget(max_heap_allocs: 0)
+fn Scene.input_rect_for<Msg>(w: Scene<Msg>, key: u64) -> Option<ui.Rect> {
+    if w.routing.pointer_frozen { ui.engine.input_in_list(w.routing.pointer_frame.inputs, key) }
+    else { ui.engine.input_in_list(w.routing.displayed.inputs, key) }
+}
+
+@budget(max_heap_allocs: 0)
+fn Scene.displayed_input_rect_for<Msg>(w: Scene<Msg>, key: u64) -> Option<ui.Rect> {
+    ui.engine.input_in_list(w.routing.displayed.inputs, key)
+}
+
+@budget(max_heap_allocs: 0)
+fn Scene.refresh_input_focused_rect<Msg>(mut w: Scene<Msg>, allow_shown: bool) {
+    let .Some(cur) = w.eph.input_focused else { return }
+    if !ui.engine.input_owner_live(w.authority, w.members, cur) { return }
+    if w.control(ui.Id { bits: cur.owner.key }) is .Some(p)
+        && p.target.owner == cur.owner && p.target.window == cur.window && p.target.epoch == cur.epoch {
+        if w.displayed_input_rect_for(cur.owner.key) is .Some(r) {
+            w.eph.input_focused_rect = r
+            return
+        }
+    }
+    if w.routing.displayed.focused_input is .Some(fi)
+        && fi.target.owner == cur.owner && fi.target.window == cur.window && fi.target.epoch == cur.epoch {
+        w.eph.input_focused_rect = fi.rect
+        return
+    }
+    if allow_shown {
+        if w.slab.v.decl.find(ui.Id { bits: cur.owner.key }) is .Some(node) {
+            let i = node.to_u64()
+            if i < w.slab.shown.id.len() && i < w.slab.shown.presented.len()
+                && w.slab.shown.id[i].bits == cur.owner.key
+                && i < w.slab.v.decl.owner_gen.len() && w.slab.v.decl.owner_gen[i] == cur.owner.gen {
+                let at = w.slab.shown.presented[i]
+                if std.f32.is_finite(at.x) && std.f32.is_finite(at.y)
+                    && std.f32.is_finite(at.w) && std.f32.is_finite(at.h)
+                    && at.w > 0.0 && at.h > 0.0 {
+                    w.eph.input_focused_rect = at
+                }
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn Scene.has_input_handlers<Msg>(w: Scene<Msg>) -> bool {
+    if w.routing.displayed.focused_input is .Some(_) { return true }
+    if w.routing.pointer_frozen { !w.routing.pointer_frame.inputs.is_empty() }
+    else { !w.routing.displayed.inputs.is_empty() }
+}
+
+@budget(max_heap_allocs: 0)
+fn Scene.pick_input_below<Msg>(w: Scene<Msg>, x: f32, y: f32, before: u64) -> Option<(ui.authority.Pick, ui.Rect, u64)> {
+    let cursor = before
+    loop {
+        let hit = if w.routing.pointer_frozen {
+            ui.authority.pick_below(w.routing.pointer_routes, .Control, x, y, cursor)
+        } else {
+            ui.authority.pick_below(w.latch.routes(), .Control, x, y, cursor)
+        }
+        let .Some((picked, idx)) = hit else { return .None }
+        if ui.authority.admit(w.authority, picked) is .None { return .None }
+        if w.routing.pointer_frozen && !ui.engine.has_live_route(w.latch.routes(), .Control, picked.target) {
+            return .None
+        }
+        if ui.engine.is_member_input_handler(w.members, picked.target.owner) {
+            if w.input_rect_for(picked.target.owner.key) is .Some(rect) {
+                return .Some((picked, rect, idx))
+            }
+        }
+        cursor = idx
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Scene.scroll_range<Msg>(w: Scene<Msg>, x: f32, y: f32) -> Option<ui.engine.ScrollRange> {
+    let picked = w.pick(.Scroll, x, y)?
+    w.scroll_range_for(picked.target.owner.key)
+}
+
+/// Next enclosing admitted scroll range at `(x, y)` strictly below row `before` (stops on blockers).
+@budget(max_heap_allocs: 0)
+pub fn Scene.scroll_range_below<Msg>(w: Scene<Msg>, x: f32, y: f32, before: u64) -> Option<(ui.engine.ScrollRange, u64)> {
+    let cursor = before
+    loop {
+        let hit = if w.routing.pointer_frozen {
+            ui.authority.pick_below(w.routing.pointer_routes, .Scroll, x, y, cursor)
+        } else {
+            ui.authority.pick_below(w.latch.routes(), .Scroll, x, y, cursor)
+        }
+        let .Some((picked, idx)) = hit else { return .None }
+        if ui.authority.admit(w.authority, picked) is .None { return .None }
+        if w.routing.pointer_frozen && !ui.engine.has_live_route(w.latch.routes(), .Scroll, picked.target) {
+            cursor = idx
+            continue
+        }
+        if w.scroll_range_for(picked.target.owner.key) is .Some(s) { return .Some((s, idx)) }
+        cursor = idx
+    }
+}

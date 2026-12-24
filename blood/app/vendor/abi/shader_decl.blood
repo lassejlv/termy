@@ -1,0 +1,386 @@
+/// WGSL and HLSL declaration emitters and identifier checks, sharing `c_layout.blood`'s C/Blood
+/// `Placement` and `type_spell.blood`'s `Lane`/`Spelled` types rather than duplicating layout math.
+///
+/// - **WGSL (`storage` rules):** `u32`, `i32`, `f32`, `f16`, `vec2`/`vec3`/`vec4`, `array<T, N>`,
+///   `@repr(C)` structs (with `@align` / `@size` emitted only where needed to match Blood's offset,
+///   alignment, and size; `vec3<T>` has natural align `4 * sizeof(T)` and size `3 * sizeof(T)`),
+///   `@repr(transparent)` `alias`, and fieldless `@repr(u32)`/`@repr(i32)` enums. Note that WGSL
+///   `uniform` buffers additionally require 16-byte array strides and 16-byte alignment on nested
+///   struct members.
+/// - **HLSL (SM 6.x `StructuredBuffer` / scalar-packed rules):** `uint`, `int`, `float`, `double`,
+///   `float16_t`, `uint16_t`, `int16_t`, `uint64_t`, `int64_t`, 2..4-lane vectors, `T name[N]`,
+///   `@repr(C)` structs with explicit padding fields (`uint16_t` / `uint`) for every inter-field
+///   hole and tail pad so D3D12 `StructuredBuffer` and DXC `-fvk-use-scalar-layout` match Blood
+///   byte-for-byte (not `cbuffer` 16-byte packing), `@repr(transparent)` `typedef`, and fieldless
+///   `@repr(u16|i16|u32|i32|u64|i64)` enums.
+namespace abi
+
+/// WGSL keywords (W3C WGSL §15.2), reserved words (§15.3), and predeclared host-shareable /
+/// handle type names that cannot appear unescaped as a struct, field, alias, or constant name.
+priv fn is_wgsl_reserved(name: str) -> bool {
+    match name {
+        "alias" | "break" | "case" | "const" | "const_assert" | "continue" | "continuing"
+        | "default" | "diagnostic" | "discard" | "else" | "enable" | "false" | "fn" | "for"
+        | "if" | "let" | "loop" | "override" | "requires" | "return" | "struct" | "switch"
+        | "true" | "var" | "while"
+        | "NULL" | "Self" | "abstract" | "active" | "alignas" | "alignof" | "as" | "asm"
+        | "asm_fragment" | "async" | "attribute" | "auto" | "await" | "become" | "binding_array"
+        | "cast" | "catch" | "class" | "co_await" | "co_return" | "co_yield" | "coherent"
+        | "column_major" | "common" | "compile" | "compile_fragment" | "concept" | "const_cast"
+        | "consteval" | "constexpr" | "constinit" | "crate" | "debugger" | "decltype" | "delete"
+        | "demote" | "demote_to_helper" | "do" | "dynamic_cast" | "enum" | "explicit" | "export"
+        | "extends" | "extern" | "external" | "fallthrough" | "filter" | "final" | "finally"
+        | "friend" | "from" | "fxgroup" | "get" | "goto" | "groupshared" | "highp" | "impl"
+        | "implements" | "import" | "inline" | "instanceof" | "interface" | "layout" | "lowp"
+        | "macro" | "macro_rules" | "match" | "mediump" | "meta" | "mod" | "module" | "move"
+        | "mut" | "mutable" | "namespace" | "new" | "nil" | "noexcept" | "noinline"
+        | "nointerpolation" | "non_coherent" | "noncoherent" | "noperspective" | "null"
+        | "nullptr" | "of" | "operator" | "package" | "packoffset" | "partition" | "pass"
+        | "patch" | "pixelfragment" | "precise" | "precision" | "premerge" | "priv" | "protected"
+        | "pub" | "public" | "readonly" | "ref" | "regardless" | "register" | "reinterpret_cast"
+        | "require" | "resource" | "restrict" | "self" | "set" | "shared" | "sizeof" | "smooth"
+        | "snorm" | "static" | "static_assert" | "static_cast" | "std" | "subroutine" | "super"
+        | "target" | "template" | "this" | "thread_local" | "throw" | "trait" | "try" | "type"
+        | "typedef" | "typeid" | "typename" | "typeof" | "union" | "unless" | "unorm" | "unsafe"
+        | "unsized" | "use" | "using" | "varying" | "virtual" | "volatile" | "wgsl" | "where"
+        | "with" | "writeonly" | "yield"
+        | "array" | "atomic" | "bool" | "f16" | "f32" | "i32" | "ptr" | "sampler"
+        | "sampler_comparison"
+        | "texture_1d" | "texture_2d" | "texture_2d_array" | "texture_3d" | "texture_cube"
+        | "texture_cube_array" | "texture_multisampled_2d" | "texture_external"
+        | "texture_storage_1d" | "texture_storage_2d" | "texture_storage_2d_array"
+        | "texture_storage_3d" | "texture_depth_2d" | "texture_depth_2d_array"
+        | "texture_depth_cube" | "texture_depth_cube_array" | "texture_depth_multisampled_2d"
+        | "u32" | "vec2" | "vec2f" | "vec2h" | "vec2i" | "vec2u"
+        | "vec3" | "vec3f" | "vec3h" | "vec3i" | "vec3u" | "vec4" | "vec4f" | "vec4h"
+        | "vec4i" | "vec4u"
+        | "mat2x2" | "mat2x3" | "mat2x4" | "mat3x2" | "mat3x3" | "mat3x4"
+        | "mat4x2" | "mat4x3" | "mat4x4"
+        | "mat2x2f" | "mat2x3f" | "mat2x4f" | "mat3x2f" | "mat3x3f" | "mat3x4f"
+        | "mat4x2f" | "mat4x3f" | "mat4x4f"
+        | "mat2x2h" | "mat2x3h" | "mat2x4h" | "mat3x2h" | "mat3x3h" | "mat3x4h"
+        | "mat4x2h" | "mat4x3h" | "mat4x4h" => true
+        _ => false
+    }
+}
+
+/// HLSL keywords (Microsoft HLSL / DXC SM 6.x): language keywords and modifiers, resource and
+/// built-in types, and C++ keywords reserved conservatively for HLSL/DXC portability. C
+/// keywords are checked separately by `is_c_keyword`.
+priv fn is_hlsl_keyword(name: str) -> bool {
+    match name {
+        // HLSL language keywords and modifiers (excluding contextual names DXC re-lexes as fields).
+        "asm" | "asm_fragment" | "cbuffer" | "centroid" | "class" | "column_major" | "compile"
+        | "compile_fragment" | "CompileShader" | "discard" | "export" | "fxgroup"
+        | "globallycoherent" | "groupshared" | "in" | "inout" | "interface" | "line" | "lineadj"
+        | "linear" | "matrix" | "namespace" | "nointerpolation" | "noperspective" | "null" | "NULL"
+        | "out" | "packoffset" | "pass" | "pixelfragment" | "point" | "precise" | "row_major"
+        | "sample" | "sampler" | "sampler1D" | "sampler2D" | "sampler3D" | "samplerCUBE"
+        | "sampler_state" | "shared" | "snorm" | "stateblock" | "stateblock_state" | "string"
+        | "tbuffer" | "technique" | "Technique" | "technique10" | "technique11" | "template"
+        | "texture" | "triangle" | "triangleadj" | "uniform" | "unorm" | "vector"
+        | "vertexfragment"
+        // Resource, stream, state, packed, raytracing, and work-graph built-in types.
+        | "AppendStructuredBuffer" | "BlendState" | "Buffer" | "BuiltInTriangleIntersectionAttributes"
+        | "BuiltInTrianglePositions" | "ByteAddressBuffer" | "ComputeShader" | "ConstantBuffer"
+        | "ConsumeStructuredBuffer" | "DepthStencilState" | "DepthStencilView"
+        | "DispatchNodeInputRecord" | "DomainShader" | "EmptyNodeInput" | "EmptyNodeOutput"
+        | "EmptyNodeOutputArray" | "FeedbackTexture2D" | "FeedbackTexture2DArray"
+        | "GeometryShader" | "GlobalRootSignature" | "GroupNodeInputRecords"
+        | "GroupNodeOutputRecords" | "HullShader" | "InputPatch" | "int8_t4_packed"
+        | "LineStream" | "LocalRootSignature" | "NodeOutput" | "NodeOutputArray"
+        | "OutputPatch" | "PixelShader" | "PointStream"
+        | "ProceduralPrimitiveHitGroup" | "RasterizerOrderedBuffer"
+        | "RasterizerOrderedByteAddressBuffer" | "RasterizerOrderedStructuredBuffer"
+        | "RasterizerOrderedTexture1D" | "RasterizerOrderedTexture1DArray"
+        | "RasterizerOrderedTexture2D" | "RasterizerOrderedTexture2DArray"
+        | "RasterizerOrderedTexture3D" | "RasterizerState" | "RayDesc" | "RayQuery"
+        | "RaytracingAccelerationStructure" | "RaytracingPipelineConfig"
+        | "RaytracingPipelineConfig1" | "RaytracingShaderConfig" | "RenderTargetView"
+        | "RWBuffer" | "RWByteAddressBuffer" | "RWDispatchNodeInputRecord"
+        | "RWGroupNodeInputRecords" | "RWStructuredBuffer" | "RWTexture1D" | "RWTexture1DArray"
+        | "RWTexture2D" | "RWTexture2DArray" | "RWTexture2DMS" | "RWTexture2DMSArray"
+        | "RWTexture3D" | "RWThreadNodeInputRecord" | "SamplerComparisonState" | "SamplerState"
+        | "StateObjectConfig" | "StructuredBuffer" | "SubobjectToExportsAssociation"
+        | "Texture1D" | "Texture1DArray" | "Texture2D" | "Texture2DArray" | "Texture2DMS"
+        | "Texture2DMSArray" | "Texture3D" | "TextureBuffer" | "TextureCube" | "TextureCubeArray"
+        | "ThreadNodeInputRecord" | "ThreadNodeOutputRecords" | "TriangleHitGroup"
+        | "TriangleStream" | "uint8_t4_packed" | "VertexShader"
+        // C++ keywords reserved conservatively for HLSL/DXC compatibility.
+        | "and" | "and_eq" | "bitand" | "bitor" | "catch" | "char8_t" | "char16_t" | "char32_t"
+        | "co_await" | "co_return" | "co_yield" | "compl" | "concept" | "const_cast" | "consteval"
+        | "constinit" | "decltype" | "delete" | "dynamic_cast" | "explicit" | "friend" | "mutable"
+        | "new" | "noexcept" | "not" | "not_eq" | "operator" | "or" | "or_eq" | "private"
+        | "protected" | "public" | "reinterpret_cast" | "requires" | "static_cast" | "this"
+        | "throw" | "try" | "typeid" | "typename" | "using" | "virtual" | "wchar_t" | "xor"
+        | "xor_eq" => true,
+        _ => false
+    }
+}
+
+/// A vector width (`1`..`4`) or matrix shape (`1`..`4` `x` `1`..`4`).
+priv fn hlsl_shape_ok(shape: str) -> bool {
+    if shape.len() == 0 { return false }
+    let rows: u8 = shape.byte(0)
+    if rows < '1' || rows > '4' { return false }
+    if shape.len() == 1 { return true }
+    if shape.len() != 3 || shape.byte(1) != 'x' { return false }
+    let cols: u8 = shape.byte(2)
+    cols >= '1' && cols <= '4'
+}
+
+priv fn hlsl_match_base(name: str, base: str) -> bool {
+    if !name.starts_with(base) { return false }
+    let bl: u64 = base.len()
+    bl == name.len() || hlsl_shape_ok(name[bl..name.len()])
+}
+
+/// HLSL built-in scalar, vector (`float3`) and matrix (`float4x4`) type names: one of the
+/// scalar bases followed by no suffix, a 1..4-lane width, or a 1..4 by 1..4 matrix shape.
+priv fn is_hlsl_builtin_type(name: str) -> bool {
+    if name.len() == 0 { return false }
+    match name.byte(0) {
+        'b' => hlsl_match_base(name, "bool"),
+        'd' => hlsl_match_base(name, "double") || hlsl_match_base(name, "dword"),
+        'f' => hlsl_match_base(name, "float") || hlsl_match_base(name, "float16_t") || hlsl_match_base(name, "float32_t") || hlsl_match_base(name, "float64_t"),
+        'h' => hlsl_match_base(name, "half"),
+        'i' => hlsl_match_base(name, "int") || hlsl_match_base(name, "int16_t") || hlsl_match_base(name, "int32_t") || hlsl_match_base(name, "int64_t"),
+        'm' => hlsl_match_base(name, "min10float") || hlsl_match_base(name, "min12int") || hlsl_match_base(name, "min16float") || hlsl_match_base(name, "min16int") || hlsl_match_base(name, "min16uint"),
+        'u' => hlsl_match_base(name, "uint") || hlsl_match_base(name, "uint16_t") || hlsl_match_base(name, "uint32_t") || hlsl_match_base(name, "uint64_t"),
+        _ => false,
+    }
+}
+
+priv fn shader_check_ident(d: Dialect, name: str, what: str, field: str) fails { std.meta.Refused } {
+    match d {
+        Dialect.Wgsl => {
+            if !is_ascii_ident(name) || name == "_" || name.starts_with("__") || is_wgsl_reserved(name) {
+                fail refuse(field, "${what} `${name}` is not a legal non-reserved WGSL identifier")
+            }
+        }
+        Dialect.Hlsl => {
+            if !is_ascii_ident(name) || is_c_keyword(name) || is_hlsl_keyword(name) || is_hlsl_builtin_type(name) {
+                fail refuse(field, "${what} `${name}` is not a legal non-keyword HLSL identifier")
+            }
+        }
+        Dialect.C | Dialect.Metal => {
+            if !c_ident_ok(name) {
+                fail refuse(field, "${what} `${name}` is not a legal non-keyword C identifier")
+            }
+        }
+    }
+}
+
+priv fn wgsl_check_wrapper(name: str, e: Spelled, field: str) fails { std.meta.Refused } {
+    if e.target_size != e.size || e.target_align != e.align {
+        fail refuse(field, "transparent WGSL alias `${name} = ${e.base}` has WGSL size/align ${e.target_size}/${e.target_align}, but Blood has ${e.size}/${e.align}")
+    }
+}
+
+priv fn wgsl_wrapper_decl(name: str, e: Spelled, field: str) -> str fails { std.meta.Refused } {
+    wgsl_check_wrapper(name, e, field)?
+    "alias ${name} = ${e.base};\n"
+}
+
+/// Verified per-field effective `@align` and `@size` values for one WGSL struct.
+priv struct WgslPlan { priv eff_align: Vec<u64>, priv eff_size: Vec<u64> }
+
+/// Verify that a Blood/C `Placement` is representable as a WGSL `storage` struct (since WGSL
+/// `@align` and `@size` can only widen above a member's natural alignment and size, never shrink),
+/// and compute the minimal effective `@align` / `@size` per field so every offset, `AlignOf(S)`,
+/// and `SizeOf(S)` equals Blood's layout.
+priv fn wgsl_struct_plan(name: str, p: Placement) -> WgslPlan fails { std.meta.Refused } {
+    let n: u64 = p.fields.len()
+    if n == 0u64 { fail refuse("", "an empty struct has no WGSL layout") }
+    let eff_align: Vec<u64> = []
+    let eff_size: Vec<u64> = []
+    let natural_max: u64 = 1u64
+    for i in 0..n {
+        let off: u64 = p.fields[i].offset
+        let ta: u64 = p.fields[i].target_align
+        let ts: u64 = p.fields[i].target_size
+        if off % ta != 0u64 {
+            fail refuse(p.fields[i].name, "WGSL `${p.fields[i].base}` requires ${ta}-byte alignment, but Blood places `${name}.${p.fields[i].name}` at offset ${off}")
+        }
+        if ts > p.fields[i].size {
+            fail refuse(p.fields[i].name, "WGSL `${p.fields[i].base}` is ${ts} bytes, exceeding Blood's ${p.fields[i].size}-byte field `${name}.${p.fields[i].name}`")
+        }
+        natural_max = larger(natural_max, ta)
+        let ea: u64 = larger(ta, p.fields[i].align)
+        if off % ea != 0u64 {
+            fail refuse(p.fields[i].name, "WGSL alignment ${ea} does not divide offset ${off} of `${name}.${p.fields[i].name}`")
+        }
+        eff_align.push(ea)
+        eff_size.push(ts)
+    }
+    if natural_max > p.align {
+        fail refuse("", "WGSL requires ${natural_max}-byte alignment for struct `${name}`, exceeding Blood's ${p.align}-byte alignment; add `@align(${natural_max})` or use a 4-lane vector")
+    }
+    if p.fields[0u64].offset != 0u64 {
+        fail refuse(p.fields[0u64].name, "WGSL requires the first field of `${name}` at offset 0")
+    }
+    let prev_end: u64 = eff_size[0u64]
+    for i in 1..n {
+        let off: u64 = p.fields[i].offset
+        let aligned: u64 = round_up(prev_end, eff_align[i], p.fields[i].name)?
+        if aligned > off {
+            fail refuse(p.fields[i].name, "WGSL places `${name}.${p.fields[i].name}` at offset ${aligned}, past Blood's offset ${off}")
+        }
+        if aligned < off {
+            eff_size[i - 1u64] = off - p.fields[i - 1u64].offset
+        }
+        prev_end = add_u64(off, eff_size[i], p.fields[i].name)?
+    }
+    let wgsl_size: u64 = round_up(prev_end, p.align, "")?
+    if wgsl_size > p.size {
+        fail refuse("", "WGSL struct `${name}` is ${wgsl_size} bytes, exceeding Blood's ${p.size}-byte size")
+    }
+    if wgsl_size < p.size {
+        let last: u64 = n - 1u64
+        eff_size[last] = p.size - p.fields[last].offset
+    }
+    WgslPlan { eff_align, eff_size }
+}
+
+priv fn wgsl_struct_decl(name: str, p: Placement) -> str fails { std.meta.Refused } {
+    let wp = wgsl_struct_plan(name, p)?
+    let out: str = "// abi: size=${p.size} align=${p.align}\nstruct ${name} {\n"
+    for i in 0..p.fields.len() {
+        let ea: u64 = wp.eff_align[i]
+        let es: u64 = wp.eff_size[i]
+        out.push("    ")
+        if ea > p.fields[i].target_align { out.push("@align(${ea}) ") }
+        if es > p.fields[i].target_size { out.push("@size(${es}) ") }
+        out.push("${p.fields[i].name}: ${p.fields[i].base}, // offset ${p.fields[i].offset}\n")
+    }
+    out.push("};\n")
+    out
+}
+
+/// Emitted HLSL struct body lines and its effective scalar alignment (including any padding fields).
+priv struct HlslBody { priv lines: str, priv scalar_align: u64 }
+
+priv fn hlsl_next_pad(mut seen: std.Set<str>, mut pad_idx: u64) -> str {
+    loop {
+        let cand: str = "_pad_${pad_idx}"
+        pad_idx = pad_idx + 1u64
+        if seen.insert_str_view(cand) { break cand }
+    }
+}
+
+/// Emit explicit `uint16_t` / `uint` padding fields spanning `[from, to)` so D3D12
+/// `StructuredBuffer` and DXC `-fvk-use-scalar-layout` both match Blood's offsets with no
+/// implicit padding. Fails closed on odd-byte holes since HLSL has no 1-byte scalar type.
+priv fn hlsl_push_pad(mut lines: str, mut seen: std.Set<str>, mut pad_idx: u64, mut scalar_align: u64, from: u64, to: u64, field: str) fails { std.meta.Refused } {
+    let cur: u64 = from
+    if cur > to { fail refuse(field, "HLSL cursor ${cur} passed Blood offset ${to}") }
+    let rem: u64 = to - cur
+    if rem == 0u64 { return }
+    if rem % 2u64 != 0u64 || cur % 2u64 != 0u64 {
+        fail refuse(field, "HLSL cannot emit ${rem}-byte padding at offset ${cur}: minimum scalar alignment is 2 bytes")
+    }
+    if cur % 4u64 == 2u64 {
+        let pname: str = hlsl_next_pad(mut seen, mut pad_idx)
+        lines.push("    uint16_t ${pname}; // padding at ${cur}\n")
+        scalar_align = larger(scalar_align, 2u64)
+        cur = cur + 2u64
+        rem = rem - 2u64
+    }
+    let words: u64 = rem / 4u64
+    if words == 1u64 {
+        let pname: str = hlsl_next_pad(mut seen, mut pad_idx)
+        lines.push("    uint ${pname}; // padding at ${cur}\n")
+        scalar_align = larger(scalar_align, 4u64)
+        cur = cur + 4u64
+        rem = rem - 4u64
+    } else if words > 1u64 {
+        let pname: str = hlsl_next_pad(mut seen, mut pad_idx)
+        lines.push("    uint ${pname}[${words}]; // padding at ${cur}\n")
+        scalar_align = larger(scalar_align, 4u64)
+        cur = cur + words * 4u64
+        rem = rem - words * 4u64
+    }
+    if rem == 2u64 {
+        let pname: str = hlsl_next_pad(mut seen, mut pad_idx)
+        lines.push("    uint16_t ${pname}; // padding at ${cur}\n")
+        scalar_align = larger(scalar_align, 2u64)
+    }
+}
+
+priv fn hlsl_struct_body(name: str, p: Placement) -> HlslBody fails { std.meta.Refused } {
+    let n: u64 = p.fields.len()
+    if n == 0u64 { fail refuse("", "an empty struct has no HLSL layout") }
+    let seen = std.Set.new<str>()
+    for i in 0..n { let _ = seen.insert_str_view(p.fields[i].name) }
+    let lines: str = ""
+    let cursor: u64 = 0u64
+    let pad_idx: u64 = 0u64
+    let scalar_align: u64 = 1u64
+    for i in 0..n {
+        let off: u64 = p.fields[i].offset
+        let ta: u64 = p.fields[i].target_align
+        let ts: u64 = p.fields[i].target_size
+        if off % ta != 0u64 {
+            fail refuse(p.fields[i].name, "HLSL `${p.fields[i].base}` requires ${ta}-byte scalar alignment, but Blood places `${name}.${p.fields[i].name}` at offset ${off}")
+        }
+        if ts > p.fields[i].size {
+            fail refuse(p.fields[i].name, "HLSL `${p.fields[i].base}` is ${ts} bytes, exceeding Blood's ${p.fields[i].size}-byte field `${name}.${p.fields[i].name}`")
+        }
+        hlsl_push_pad(mut lines, mut seen, mut pad_idx, mut scalar_align, cursor, off, p.fields[i].name)?
+        lines.push("    ${p.fields[i].base} ${p.fields[i].name}${p.fields[i].suffix}; // offset ${off}\n")
+        scalar_align = larger(scalar_align, ta)
+        cursor = add_u64(off, ts, p.fields[i].name)?
+    }
+    hlsl_push_pad(mut lines, mut seen, mut pad_idx, mut scalar_align, cursor, p.size, "")?
+    HlslBody { lines, scalar_align }
+}
+
+priv fn hlsl_struct_decl(name: str, p: Placement) -> str fails { std.meta.Refused } {
+    let hb = hlsl_struct_body(name, p)?
+    "// abi: size=${p.size} align=${p.align}\nstruct ${name} {\n${hb.lines}};\n"
+}
+
+priv fn shader_enum_scalar(name: str, int: std.meta.Scalar, d: Dialect, field: str) -> str fails { std.meta.Refused } {
+    let l = lane(int)
+    match d {
+        Dialect.Wgsl => match int {
+            std.meta.Scalar.U32 => "u32"
+            std.meta.Scalar.I32 => "i32"
+            _ => fail refuse(field, "enum `${name}` has `@repr(${l.short})`, which is not a supported WGSL enum type (use `u32` or `i32`)")
+        }
+        Dialect.Hlsl => {
+            if l.hlsl == "" {
+                fail refuse(field, "enum `${name}` has `@repr(${l.short})`, which has no HLSL integer type (use `u16`, `i16`, `u32`, `i32`, `u64` or `i64`)")
+            }
+            l.hlsl.clone()
+        }
+        Dialect.C | Dialect.Metal => l.c.clone()
+    }
+}
+
+priv fn wgsl_enum_decl(name: str, variants: Vec<std.meta.Variant>, int: std.meta.Scalar) -> str fails { std.meta.Refused } {
+    let ty: str = shader_enum_scalar(name, int, Dialect.Wgsl, "")?
+    let lit_suffix: str = match int {
+        std.meta.Scalar.U32 => "u"
+        std.meta.Scalar.I32 => "i"
+        _ => ""
+    }
+    let out: str = "alias ${name} = ${ty};\n"
+    for i in 0..variants.len() {
+        let cname: str = "${name}_${variants[i].name}"
+        shader_check_ident(Dialect.Wgsl, cname, "enum constant", variants[i].name)?
+        out.push("const ${cname}: ${name} = ${i}${lit_suffix};\n")
+    }
+    out
+}
+
+priv fn hlsl_enum_decl(name: str, variants: Vec<std.meta.Variant>, int: std.meta.Scalar) -> str fails { std.meta.Refused } {
+    let ty: str = shader_enum_scalar(name, int, Dialect.Hlsl, "")?
+    let out: str = "typedef ${ty} ${name};\n"
+    for i in 0..variants.len() {
+        let cname: str = "${name}_${variants[i].name}"
+        shader_check_ident(Dialect.Hlsl, cname, "enum constant", variants[i].name)?
+        out.push("static const ${name} ${cname} = (${ty})${i};\n")
+    }
+    out
+}

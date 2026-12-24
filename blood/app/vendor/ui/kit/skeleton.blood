@@ -1,0 +1,118 @@
+/// Decorative loading placeholders and collapsible accordion over `ui.View`.
+namespace ui.kit
+
+const DEFAULT_SKELETON_LINE_PT: f32 = 12.0
+
+fn skeleton_fill(theme: ui.tokens.Theme) -> ui.Color {
+    kit_theme(theme).border.with_alpha(0.65)
+}
+
+/// Decorative placeholder box omitted from accessibility hit testing.
+pub fn skeleton<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    w: ui.Sizing,
+    h: ui.Sizing,
+    radius: f32,
+    theme: ui.tokens.Theme,
+) {
+    let fill = skeleton_fill(theme)
+    let r = ui.nonneg_f32(radius)
+    let st = v.style(ui.Style { radius: r, bg: .Some(fill) })
+    v.col(key, ui.Box { w, h, style: st }, |mut v| {
+        v.decorative()
+    })
+}
+
+/// `count` stacked decorative skeleton bars keyed via `col_ix`. When `count == 0`, does nothing.
+/// Non-positive or non-finite `line_h` defaults to `12.0` pt.
+pub fn skeleton_lines<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    count: u64,
+    line_h: f32,
+    gap: f32,
+    theme: ui.tokens.Theme,
+) {
+    if count == 0 { return }
+    let h = if !std.f32.is_finite(line_h) || line_h <= 0.0 { DEFAULT_SKELETON_LINE_PT } else { ui.nonneg_f32(line_h) }
+    let g = ui.nonneg_f32(gap)
+    let r = std.num.min<f32>(4.0, h * 0.5)
+    let fill = skeleton_fill(theme)
+    let st = v.style(ui.Style { radius: r, bg: .Some(fill) })
+    v.col(key, ui.Box { h: .Hug, gap: g }, |mut v| {
+        v.decorative()
+        for i in 0..count {
+            v.col_ix(i, ui.Box { h: .Fixed { pt: h }, style: st }, |mut _v| {})
+        }
+    })
+}
+
+/// Collapsible section whose header button at `key/header/action` dispatches `on_toggle`.
+/// Renders `body` inside a padded column at `key/body` only while `expanded` is true.
+/// Sets `ui.EXPANDED` when open (`pkg/ui` exposes no separate expandable flag).
+pub fn accordion<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    expanded: bool,
+    theme: ui.tokens.Theme,
+    move on_toggle: Msg,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    let t = kit_theme(theme)
+    let header_bg = t.surface
+    let body_bg = t.bg
+    let border = t.subtle.with_alpha(0.30)
+    let ink = t.text
+    let quiet = t.muted
+    let outer_st = v.style(ui.Style {
+        pad: ui.Insets.all(1.0)
+        radius: 6.0
+        border_w: 1.0
+        border: .Some(border)
+    })
+    v.col(key, ui.Box { h: .Hug, style: outer_st }, |mut v| {
+        v.stack("header", ui.Box { h: .Fixed { pt: 36.0 } }, |mut v| {
+            let action_id = v.scope_id().child("action")
+            let (hover_bg, pressed_bg) = kit_button_fill_states(header_bg, ink)
+            let action_st = v.style(ui.Style {
+                pad: ui.Insets { left: 12.0, top: 8.0, right: 32.0, bottom: 8.0 }
+                radii: .Some(if expanded { ui.CornerRadii.new(5.0, 5.0, 0.0, 0.0) } else { ui.CornerRadii.new(5.0, 5.0, 5.0, 5.0) })
+                bg: .Some(header_bg)
+                hover_bg
+                pressed_bg
+                color: .Some(ink)
+                font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+                focus_for: action_id
+            })
+            v.button_box("action", title, .Fill, .Fill, action_st, move on_toggle)
+            v.describe(if expanded { ui.EXPANDED } else { 0u8 }, "")
+            let ornament_st = v.style(ui.Style {
+                pad: ui.Insets { left: 0.0, top: 0.0, right: 10.0, bottom: 0.0 }
+            })
+            v.row("ornament", ui.Box { h: .Fill, align: .Center, style: ornament_st }, |mut v| {
+                v.decorative()
+                v.spacer("lead", .Fill, .Fill)
+                v.system_symbol(
+                    "chev",
+                    if expanded { "chevron.down" } else { "chevron.right" },
+                    14.0,
+                    11.0,
+                    1u8,
+                    .Color { color: quiet },
+                )
+            })
+        })
+        if expanded {
+            let body_st = v.style(ui.Style {
+                pad: ui.Insets.xy(12.0, 10.0)
+                radii: .Some(ui.CornerRadii.new(0.0, 0.0, 5.0, 5.0))
+                bg: .Some(body_bg)
+            })
+            v.col("body", ui.Box { h: .Hug, gap: 4.0, style: body_st }, |mut v| {
+                body(mut v)
+            })
+        }
+    })
+}

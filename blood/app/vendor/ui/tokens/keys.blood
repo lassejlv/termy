@@ -1,0 +1,77 @@
+/// The key vocabulary: `ui.tokens.Key`, the `KEY_*` and `MOD_*` tables, each key's name,
+/// and the `KEYS` round-trip. `pkg/ui_tokens` is the single owner of the shared `KEY_*` and
+/// `MOD_*` codes; `pkg/terminal/input.blood` aliases these constants directly.
+///
+/// Key and modifier codes, equal to `pkg/terminal`'s.
+/// Covers [[KEY_TAB]], [[KEY_ENTER]], [[KEY_ESCAPE]], [[KEY_BACKSPACE]], [[KEY_INSERT]],
+/// [[KEY_DELETE]], [[KEY_LEFT]], [[KEY_RIGHT]], [[KEY_UP]], [[KEY_DOWN]], [[KEY_PAGE_UP]],
+/// [[KEY_PAGE_DOWN]], [[KEY_HOME]], [[KEY_END]], [[KEY_F1]], [[MOD_SHIFT]], [[MOD_ALT]],
+/// [[MOD_CTRL]], [[MOD_SUPER]], [[Key.name]], [[KEYS]], [[Key.named_in]], [[Key.named]].
+namespace ui.tokens
+
+/// Navigation, activation, and editing keys delivered by the host (`Event.Press`).
+/// Printable character input arrives separately as `Event.Type { text }`.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, std.Enum, Copy)
+pub enum Key {
+    Tab,
+    Space,
+    Enter,
+    Backspace,
+    /// Forward delete.
+    Delete,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    @std.Name(text: "pageup")
+    PageUp,
+    @std.Name(text: "pagedown")
+    PageDown,
+    @std.Name(text: "esc")
+    Escape,
+}
+
+/// A key's code is a Unicode scalar or a `KEY_*` functional code (Kitty's private-use block).
+pub const KEY_TAB: u32 = 9
+pub const KEY_ENTER: u32 = 13
+pub const KEY_ESCAPE: u32 = 27
+pub const KEY_BACKSPACE: u32 = 127
+pub const KEY_INSERT: u32 = 57348
+pub const KEY_DELETE: u32 = 57349
+pub const KEY_LEFT: u32 = 57350
+pub const KEY_RIGHT: u32 = 57351
+pub const KEY_UP: u32 = 57352
+pub const KEY_DOWN: u32 = 57353
+pub const KEY_PAGE_UP: u32 = 57354
+pub const KEY_PAGE_DOWN: u32 = 57355
+pub const KEY_HOME: u32 = 57356
+pub const KEY_END: u32 = 57357
+/// F1; F2..F35 follow in order.
+pub const KEY_F1: u32 = 57364
+
+pub const MOD_SHIFT: u8 = 1
+pub const MOD_ALT: u8 = 2
+pub const MOD_CTRL: u8 = 4
+pub const MOD_SUPER: u8 = 8
+
+/// Every `Key`, for constant-table iteration. Verified 1:1 against the derived `std.Variants` count
+/// and variant list in `tokens_tests.blood`.
+pub const KEYS: [ui.tokens.Key; 14] = [ui.tokens.Key.Tab, ui.tokens.Key.Space, ui.tokens.Key.Enter, ui.tokens.Key.Backspace, ui.tokens.Key.Delete, ui.tokens.Key.Left, ui.tokens.Key.Right, ui.tokens.Key.Up, ui.tokens.Key.Down, ui.tokens.Key.Home, ui.tokens.Key.End, ui.tokens.Key.PageUp, ui.tokens.Key.PageDown, ui.tokens.Key.Escape]
+
+/// The `Key` whose name is bytes `a..b` of `s`, or `None`.
+pub fn Key.named_in(s: str, a: u64, b: u64) -> Option<ui.tokens.Key> {
+    let n: u64 = ui.tokens.Key.count()
+    loop (i: u64 = 0) {
+        if i >= n { break Option<ui.tokens.Key>.None }
+        let Option.Some(k) = ui.tokens.Key.at(i) else { break Option<ui.tokens.Key>.None }
+        let nm: str = k.name()
+        if b >= a && b - a == nm.len() && std.text.matches_at(s, a, nm) { break Option<ui.tokens.Key>.Some(k) }
+        continue(i + 1)
+    }
+}
+
+/// The `Key` named `name`, or `None`.
+pub fn Key.named(name: str) -> Option<ui.tokens.Key> { ui.tokens.Key.from_name(name) }
+

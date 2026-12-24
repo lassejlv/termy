@@ -1,0 +1,212 @@
+/// Inline and floating feedback widgets: callout, toast, empty state, and tooltip.
+namespace ui.kit
+
+/// Semantic severity tone shared by [[callout]] and [[toast]].
+@derive(Eq, Show, Copy)
+pub enum FeedbackTone {
+    Info
+    Ok
+    Warn
+    Danger
+}
+
+priv fn tone_symbol(tone: FeedbackTone) -> str {
+    match tone {
+        FeedbackTone.Info => "i"
+        FeedbackTone.Ok => "✓"
+        FeedbackTone.Warn => "!"
+        FeedbackTone.Danger => "×"
+    }
+}
+
+priv fn feedback_colors(theme: ui.tokens.Theme, tone: FeedbackTone) -> (ui.Color, ui.Color, ui.Color) {
+    let fg = kit_status_color(theme, tone)
+    let surface = kit_theme(theme).surface
+    (ui.Color.over_srgb(surface, fg, 0.14), fg.with_alpha(0.45), fg)
+}
+
+/// Renders a compact themed callout banner with an accent bar, symbol, optional title, and message.
+pub fn callout<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    tone: FeedbackTone,
+    title: str,
+    message: str,
+    theme: ui.tokens.Theme,
+) {
+    let t = kit_theme(theme)
+    let (bg, border, ink) = feedback_colors(theme, tone)
+    let root_st = v.style(ui.Style {
+        bg: .Some(bg)
+        border_w: 1.0
+        border: .Some(border)
+        radius: 6.0
+        pad: ui.Insets.xy(12.0, 10.0)
+    })
+    v.row(key, ui.Box { h: .Hug, gap: 10.0, align: .Center, style: root_st }, |mut v| {
+        let accent_st = v.style(ui.Style {
+            bg: .Some(ink)
+            corners: .Capsule
+        })
+        v.col("accent", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, style: accent_st }, |mut v| {
+            v.decorative()
+        })
+        let symbol_st = v.style(ui.Style {
+            font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+            color: .Some(ink)
+        })
+        v.text("symbol", tone_symbol(tone), symbol_st)
+        v.decorative()
+        v.col("content", ui.Box { h: .Hug, gap: 2.0 }, |mut v| {
+            if title != "" {
+                let title_st = v.style(ui.Style {
+                    font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+                    color: .Some(ink)
+                })
+                v.text("title", title, title_st)
+            }
+            let message_st = v.style(ui.Style { color: .Some(t.muted) })
+            v.text("message", message, message_st)
+        })
+    })
+}
+
+/// Renders a non-blocking floating toast banner on the overlay layer with an optional dismiss button.
+pub fn toast<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    tone: FeedbackTone,
+    message: str,
+    dismiss_label: str,
+    theme: ui.tokens.Theme,
+    move on_dismiss: Option<Msg>,
+) {
+    let t = kit_theme(theme)
+    let (bg, border, ink) = feedback_colors(theme, tone)
+    let pending = move on_dismiss
+    let root_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        bg: .Some(bg)
+        border_w: 1.0
+        border: .Some(border)
+        radius: 6.0
+        pad: ui.Insets.xy(14.0, 10.0)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 12.0, align: .Center, style: root_st }, |mut v| {
+        let symbol_st = v.style(ui.Style {
+            font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+            color: .Some(ink)
+        })
+        v.text("symbol", tone_symbol(tone), symbol_st)
+        v.decorative()
+        let message_st = v.style(ui.Style { color: .Some(t.text) })
+        v.text("message", message, message_st)
+        let dismiss = move pending
+        pending = .None
+        if dismiss is .Some(msg) {
+            let label = if dismiss_label != "" { dismiss_label } else { "Dismiss" }
+            let id = v.scope_id().child("dismiss")
+            let dismiss_st = v.style(ui.Style {
+                bg: .Some(ui.Color.clear())
+                color: .Some(ink)
+                pad: ui.Insets.xy(8.0, 4.0)
+                radius: 4.0
+                focus_for: id
+            })
+            v.button_styled("dismiss", label, dismiss_st, move msg)
+        }
+    })
+}
+
+/// Renders a centered empty-state placeholder with optional symbol, title, detail, and action button.
+pub fn empty_state<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    symbol: str,
+    title: str,
+    detail: str,
+    action_label: str,
+    theme: ui.tokens.Theme,
+    move on_action: Option<Msg>,
+) {
+    let t = kit_theme(theme)
+    let pending = move on_action
+    let root_st = v.style(ui.Style { pad: ui.Insets.all(24.0) })
+    v.col(key, ui.Box { h: .Fill, style: root_st }, |mut v| {
+        v.spacer("top", .Fixed { pt: 0.0 }, .Fill)
+        v.row("center", ui.Box { h: .Hug }, |mut v| {
+            v.spacer("left", .Fill, .Fixed { pt: 0.0 })
+            v.col("body", ui.Box { w: .Hug, h: .Hug, gap: 6.0 }, |mut v| {
+                if symbol != "" {
+                    let symbol_st = v.style(ui.Style {
+                        font: ui.Font.aligned(24.0, ui.FACE_REGULAR, .Center)
+                        color: .Some(t.subtle)
+                    })
+                    v.text_box("symbol", symbol, .Fill, .Hug, symbol_st)
+                    v.decorative()
+                }
+                if title != "" {
+                    let title_st = v.style(ui.Style {
+                        font: ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, .Center)
+                        color: .Some(t.text)
+                    })
+                    v.text_box("title", title, .Fill, .Hug, title_st)
+                }
+                if detail != "" {
+                    let detail_st = v.style(ui.Style {
+                        font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center)
+                        color: .Some(t.muted)
+                    })
+                    v.text_box("detail", detail, .Fill, .Hug, detail_st)
+                }
+                let action = move pending
+                pending = .None
+                if action is .Some(msg) {
+                    let row_st = v.style(ui.Style { pad: ui.Insets { top: 8.0 } })
+                    v.row("action_row", ui.Box { h: .Hug, style: row_st }, |mut v| {
+                        v.spacer("aleft", .Fill, .Fixed { pt: 0.0 })
+                        let (hover_bg, pressed_bg) = kit_button_fill_states(t.surface, t.text)
+                        let id = v.scope_id().child("action")
+                        let action_st = v.style(ui.Style {
+                            bg: .Some(t.surface)
+                            hover_bg
+                            pressed_bg
+                            color: .Some(t.text)
+                            radius: 6.0
+                            pad: ui.Insets.xy(14.0, 7.0)
+                            focus_for: id
+                        })
+                        v.button_styled("action", action_label, action_st, move msg)
+                        v.spacer("aright", .Fill, .Fixed { pt: 0.0 })
+                    })
+                }
+            })
+            v.spacer("right", .Fill, .Fixed { pt: 0.0 })
+        })
+        v.spacer("bottom", .Fixed { pt: 0.0 }, .Fill)
+    })
+}
+
+/// Renders a decorative, click-through overlay tooltip chip for `text`.
+pub fn tooltip<Msg>(mut v: ui.View<Msg>, key: str, text: str, theme: ui.tokens.Theme) {
+    let t = kit_theme(theme)
+    if text == "" { return }
+    let tip_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        bg: .Some(t.surface.with_alpha(0.96))
+        border_w: 1.0
+        border: .Some(t.subtle.with_alpha(0.35))
+        radius: 4.0
+        pad: ui.Insets.xy(8.0, 4.0)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, style: tip_st }, |mut v| {
+        v.decorative()
+        let label_st = v.style(ui.Style {
+            font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+            color: .Some(t.text)
+        })
+        v.text("label", text, label_st)
+    })
+}

@@ -1,0 +1,152 @@
+/// Edge-anchored modal drawer overlay with themed scrim and optional Escape dismissal.
+namespace ui.kit
+
+priv const DRAWER_DEFAULT_SIZE: f32 = 360.0
+priv const DRAWER_RADIUS: f32 = 10.0
+
+/// Viewport edge to which a [[drawer]] sheet is anchored.
+@derive(Eq, Show, Copy)
+pub enum DrawerEdge { Left, Right, Top, Bottom }
+
+/// Placement, thickness, and dismissal policy for [[drawer]].
+@derive(Eq, Show, Copy)
+pub struct DrawerSpec {
+    pub edge: DrawerEdge = .Right
+    pub size: f32 = 360.0
+    pub dismiss_on_scrim: bool = true
+    pub dismiss_on_escape: bool = true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn drawer_size(size: f32) -> f32 {
+    if !std.f32.is_finite(size) || size <= 0.0 {
+        DRAWER_DEFAULT_SIZE
+    } else {
+        ui.nonneg_f32(size)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn drawer_radii(edge: DrawerEdge) -> ui.CornerRadii {
+    let r = DRAWER_RADIUS
+    match edge {
+        DrawerEdge.Left => ui.CornerRadii.new(0.0, r, r, 0.0)
+        DrawerEdge.Right => ui.CornerRadii.new(r, 0.0, 0.0, r)
+        DrawerEdge.Top => ui.CornerRadii.new(0.0, 0.0, r, r)
+        DrawerEdge.Bottom => ui.CornerRadii.new(r, r, 0.0, 0.0)
+    }
+}
+
+priv fn drawer_panel<Msg>(
+    mut v: ui.View<Msg>,
+    title: str,
+    w: ui.Sizing,
+    h: ui.Sizing,
+    edge: DrawerEdge,
+    theme: ui.tokens.Theme,
+    move on_escape: Option<Msg>,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    let t = kit_theme(theme)
+    let border = t.subtle.with_alpha(0.35)
+    let panel_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(border)
+        radii: .Some(drawer_radii(edge))
+        pad: ui.Insets.all(20.0)
+        shadow_blur: 16.0
+        shadow_alpha: 0.24
+    })
+    v.col("panel", ui.Box { style: panel_st, w, h, gap: 14.0 }, |mut v| {
+        v.describe_dialog()
+        match move on_escape {
+            .Some(msg) => v.key(.Escape, ui.Mods {}, move msg)
+            .None => ()
+        }
+        if title != "" {
+            let title_st = v.style(ui.Style {
+                font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD)
+                color: .Some(t.text)
+            })
+            v.text("title", title, title_st)
+        }
+        body(mut v)
+    })
+}
+
+/// Renders an edge-anchored overlay sheet themed by `theme` when `open` is `true`.
+///
+/// Window-wide isolation of enclosing or unscoped `View.key` shortcuts requires the scrim to
+/// cover the full viewport; sub-viewport overlays still isolate covered non-enclosing scopes and
+/// covered focus-owned `View.on_key` bindings.
+///
+/// When `open` is `false`, returns immediately without declaring any nodes. The sheet
+/// lives at `key/anchor/panel` with `Role.Dialog`; the scrim matches [[dialog]]'s opacity
+/// (`0.56` dark, `0.36` light) using theme tokens with no literal colors.
+pub fn drawer<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    open: bool,
+    title: str,
+    theme: ui.tokens.Theme,
+    spec: DrawerSpec,
+    move on_close: Msg,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    if !open {
+        let _ = move on_close
+        return
+    }
+    let t = kit_theme(theme)
+    let scrim_alpha: f32 = if theme is .Dark { 0.56 } else { 0.36 }
+    let scrim_base = if theme is .Dark { t.bg } else { t.text }
+    let scrim = scrim_base.with_alpha(scrim_alpha)
+    let sheet_size = drawer_size(spec.size)
+    let stack_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(scrim)
+    })
+    v.stack(key, ui.Box { style: stack_st, w: .Fill, h: .Fill }, |mut v| {
+        let backdrop_st = v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            pad: ui.Insets.zero()
+        })
+        v.rect("backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
+        if spec.dismiss_on_scrim {
+            v.on_click(on_close.clone())
+        }
+        v.decorative()
+        let esc_msg: Option<Msg> = if spec.dismiss_on_escape { .Some(on_close.clone()) } else { .None }
+        match spec.edge {
+            DrawerEdge.Left => {
+                v.row("anchor", ui.Box.fill(), |mut v| {
+                    drawer_panel(mut v, title, .Fixed { pt: sheet_size }, .Fill, .Left, theme, move esc_msg, body)
+                    v.spacer("spacer", .Fill, .Fixed { pt: 0.0 })
+                })
+            }
+            DrawerEdge.Right => {
+                v.row("anchor", ui.Box.fill(), |mut v| {
+                    v.spacer("spacer", .Fill, .Fixed { pt: 0.0 })
+                    drawer_panel(mut v, title, .Fixed { pt: sheet_size }, .Fill, .Right, theme, move esc_msg, body)
+                })
+            }
+            DrawerEdge.Top => {
+                v.col("anchor", ui.Box.fill(), |mut v| {
+                    drawer_panel(mut v, title, .Fill, .Fixed { pt: sheet_size }, .Top, theme, move esc_msg, body)
+                    v.spacer("spacer", .Fixed { pt: 0.0 }, .Fill)
+                })
+            }
+            DrawerEdge.Bottom => {
+                v.col("anchor", ui.Box.fill(), |mut v| {
+                    v.spacer("spacer", .Fixed { pt: 0.0 }, .Fill)
+                    drawer_panel(mut v, title, .Fill, .Fixed { pt: sheet_size }, .Bottom, theme, move esc_msg, body)
+                })
+            }
+        }
+    })
+    let _ = move on_close
+}

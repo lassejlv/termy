@@ -1,0 +1,527 @@
+namespace ui.authority
+
+const NO_IDX: u32 = 0xffff_ffff
+priv const MAX_SLOTS: u64 = 0xffff_ffffu64
+priv const MAX_BUCKETS: u64 = 1u64 << 33
+
+/// These indices never escape the registry. A slot stays put until its whole
+/// subtree is gone. Only the key + generation is meaningful outside it.
+@derive(Copy)
+struct Member {
+    target: Target
+    parent: u32
+    enabled: bool = true
+    eligible: bool
+    first_job: u32 = NO_IDX
+}
+
+@derive(Copy)
+struct Job { ticket: Ticket, next: u32 }
+
+/// Reserve the maximum concurrent population once. Vacant member slots
+/// thread the free list through next_sib, vacant jobs through next.
+pub struct Registry {
+    priv members: Vec<Member>
+    priv buckets: Vec<u32>
+    priv first_child: Vec<u32>
+    priv prev_sib: Vec<u32>
+    priv next_sib: Vec<u32>
+    priv free: u32 = NO_IDX
+    priv jobs: Vec<Job>
+    priv free_job: u32 = NO_IDX
+    priv owner_cap: u64
+    priv job_cap: u64
+    priv next_gen: u64 = 0
+    priv next_epoch: u64 = 0
+    priv next_rev: u64 = 0
+}
+
+pub struct Pipeline {
+    priv prepared: RouteTable
+    priv submitted: RouteTable
+    priv receipt: Option<Submission> = .None
+}
+
+priv fn clamp_slot_cap(n: u64) -> u64 {
+    if n > MAX_SLOTS { MAX_SLOTS } else { n }
+}
+
+priv fn bucket_capacity(owners: u64, floor: u64) -> u64 {
+    let want = clamp_slot_cap(owners)
+    let size = std.num.max<u64>(16u64, floor)
+    let need = std.u64.saturating_mul(want, 10u64)
+    while size < MAX_BUCKETS && need > std.u64.saturating_mul(size, 7u64) {
+        size *= 2u64
+    }
+    size
+}
+
+pub fn Registry.new(owners: u64, jobs: u64) -> Registry {
+    let owner_cap = clamp_slot_cap(owners)
+    let job_cap = clamp_slot_cap(jobs)
+    let size = bucket_capacity(owner_cap, 16u64)
+    let buckets = Vec.with_capacity<u32>(size)
+    for _ in 0..16u64 { buckets.push(NO_IDX) }
+    Registry {
+        members: Vec.with_capacity(owner_cap)
+        buckets: move buckets
+        first_child: Vec.with_capacity(owner_cap)
+        prev_sib: Vec.with_capacity(owner_cap)
+        next_sib: Vec.with_capacity(owner_cap)
+        jobs: Vec.with_capacity(job_cap)
+        owner_cap
+        job_cap
+    }
+}
+
+/// Grow reserved owner, bucket and job tables in place without moving or
+/// invalidating live owners, free-list chains, slots or outstanding tickets.
+pub fn Registry.reserve(mut r: Registry, owners: u64, jobs: u64) {
+    let owner_cap = clamp_slot_cap(owners)
+    let job_cap = clamp_slot_cap(jobs)
+    if owner_cap > r.owner_cap {
+        let size = bucket_capacity(owner_cap, r.buckets.len())
+        grow_vec(mut r.members, owner_cap)
+        grow_vec(mut r.buckets, size)
+        grow_vec(mut r.first_child, owner_cap)
+        grow_vec(mut r.prev_sib, owner_cap)
+        grow_vec(mut r.next_sib, owner_cap)
+        r.owner_cap = owner_cap
+    }
+    if job_cap > r.job_cap {
+        grow_vec(mut r.jobs, job_cap)
+        r.job_cap = job_cap
+    }
+}
+
+/// Keys are registry-wide. Generations are checked only after finding a key.
+@budget(max_heap_allocs: 0)
+priv fn bucket(r: Registry, key: u64) -> u64 {
+    let mask = r.buckets.len() - 1
+    let b = std.hash.mix64(key) & mask
+    loop {
+        let at = r.buckets[b]
+        if at == NO_IDX || r.members[at.to_u64()].target.owner.key == key { return b }
+        b = (b + 1) & mask
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn member_index(r: Registry, key: u64) -> Option<u32> {
+    let i = r.buckets[bucket(r, key)]
+    if i == NO_IDX { .None } else { .Some(i) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn owner_index(r: Registry, owner: Owner) -> Option<u32> {
+    let i = member_index(r, owner.key)?
+    if r.members[i.to_u64()].target.owner == owner { .Some(i) } else { .None }
+}
+
+/// Called only with an empty free list: every slot is live. The reserved
+/// table doubles at 70% load without allocating or moving a member.
+@budget(max_heap_allocs: 0)
+priv fn grow_index(mut r: Registry) {
+    let n = r.buckets.len()
+    for b in 0..n {
+        r.buckets[b] = NO_IDX
+        r.buckets.push(NO_IDX)
+    }
+    for i in 0..r.members.len() {
+        let b = bucket(r, r.members[i].target.owner.key)
+        r.buckets[b] = i.to_u32()
+    }
+}
+
+/// Back-shift only entries whose probe sequence crosses the hole, even
+/// when the cluster wraps. Churn leaves no tombstones or long miss chains.
+@budget(max_heap_allocs: 0)
+priv fn remove_key(mut r: Registry, key: u64) {
+    let n = r.buckets.len()
+    let mask = n - 1
+    let hole = bucket(r, key)
+    let b = (hole + 1) & mask
+    while r.buckets[b] != NO_IDX {
+        let at = r.buckets[b]
+        let home = std.hash.mix64(r.members[at.to_u64()].target.owner.key) & mask
+        if ((hole + n - home) & mask) < ((b + n - home) & mask) {
+            r.buckets[hole] = at
+            hole = b
+        }
+        b = (b + 1) & mask
+    }
+    r.buckets[hole] = NO_IDX
+}
+
+@budget(max_heap_allocs: 0)
+priv fn link(mut r: Registry, child: u32, parent: u32) {
+    let i = child.to_u64()
+    r.members[i].parent = parent
+    r.prev_sib[i] = NO_IDX
+    r.next_sib[i] = NO_IDX
+    if parent == NO_IDX { return }
+    let first = r.first_child[parent.to_u64()]
+    r.next_sib[i] = first
+    if first != NO_IDX { r.prev_sib[first.to_u64()] = child }
+    r.first_child[parent.to_u64()] = child
+}
+
+@budget(max_heap_allocs: 0)
+priv fn unlink(mut r: Registry, i: u64) {
+    let parent = r.members[i].parent
+    if parent == NO_IDX { return }
+    let prev = r.prev_sib[i]
+    let next = r.next_sib[i]
+    if prev == NO_IDX { r.first_child[parent.to_u64()] = next }
+    else { r.next_sib[prev.to_u64()] = next }
+    if next != NO_IDX { r.prev_sib[next.to_u64()] = prev }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn parent_enabled(r: Registry, parent: u32) -> bool {
+    parent == NO_IDX || r.members[parent.to_u64()].eligible
+}
+
+/// Walk only the affected subtree, parent first, so inherited enablement
+/// stays current even between two draws. The links are also our return stack.
+@budget(max_heap_allocs: 0)
+priv fn rotate_subtree(mut r: Registry, root: u32, window: u64) {
+    let cur = root
+    loop {
+        let i = cur.to_u64()
+        let ok = r.members[i].enabled && parent_enabled(r, r.members[i].parent)
+        r.next_epoch += 1
+        r.members[i].target.epoch = r.next_epoch
+        r.members[i].target.window = window
+        r.members[i].eligible = ok
+        if r.first_child[i] != NO_IDX {
+            cur = r.first_child[i]
+            continue
+        }
+        while cur != root && r.next_sib[cur.to_u64()] == NO_IDX { cur = r.members[cur.to_u64()].parent }
+        if cur == root { return }
+        cur = r.next_sib[cur.to_u64()]
+    }
+}
+
+/// Attach issues a fresh incarnation; a live key is never replaced in place.
+@budget(max_heap_allocs: 0)
+pub fn Registry.attach(mut r: Registry, key: u64, at: Mount, action: u32) -> Option<Owner> {
+    let b = bucket(r, key)
+    if r.buckets[b] != NO_IDX { return .None }
+    let parent = NO_IDX
+    if at.parent is .Some(p) {
+        parent = owner_index(r, p)?
+        if r.members[parent.to_u64()].target.window != at.window { return .None }
+    }
+    let slot = r.free
+    if slot == NO_IDX {
+        if r.members.len() >= r.owner_cap { return .None }
+        if (r.members.len() + 1) * 10 > r.buckets.len() * 7 {
+            grow_index(mut r)
+            b = bucket(r, key)
+        }
+        slot = r.members.len().to_u32()
+    }
+    r.next_gen += 1
+    r.next_epoch += 1
+    let owner = Owner { key, gen: r.next_gen }
+    let entry = Member {
+        target: Target { owner, window: at.window, epoch: r.next_epoch, action }
+        parent, eligible: parent_enabled(r, parent)
+    }
+    if r.free == NO_IDX {
+        r.members.push(entry)
+        r.first_child.push(NO_IDX)
+        r.prev_sib.push(NO_IDX)
+        r.next_sib.push(NO_IDX)
+    } else {
+        r.free = r.next_sib[slot.to_u64()]
+        r.members[slot.to_u64()] = entry
+    }
+    r.buckets[b] = slot
+    link(mut r, slot, parent)
+    .Some(owner)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Registry.move_owner(mut r: Registry, owner: Owner, to: Mount) -> bool {
+    let .Some(root) = owner_index(r, owner) else { return false }
+    let parent = NO_IDX
+    if to.parent is .Some(p) {
+        let .Some(pi) = owner_index(r, p) else { return false }
+        if r.members[pi.to_u64()].target.window != to.window { return false }
+        parent = pi
+    }
+    let i = root.to_u64()
+    if r.members[i].target.window == to.window && r.members[i].parent == parent { return true }
+    let ancestor = parent
+    while ancestor != NO_IDX {
+        if ancestor == root { return false }
+        ancestor = r.members[ancestor.to_u64()].parent
+    }
+    unlink(mut r, i)
+    link(mut r, root, parent)
+    rotate_subtree(mut r, root, to.window)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn release_job(mut r: Registry, job: u32) -> u32 {
+    let next = r.jobs[job.to_u64()].next
+    r.jobs[job.to_u64()].next = r.free_job
+    r.free_job = job
+    next
+}
+
+/// Postorder by repeatedly removing the first child. Only these owners and
+/// their outstanding jobs are touched, with no recursion or compaction.
+@budget(max_heap_allocs: 0)
+pub fn Registry.retire(mut r: Registry, owner: Owner) -> bool {
+    let .Some(root) = owner_index(r, owner) else { return false }
+    let cur = root
+    loop {
+        let i = cur.to_u64()
+        if r.first_child[i] != NO_IDX {
+            cur = r.first_child[i]
+            continue
+        }
+        let parent = r.members[i].parent
+        let job = r.members[i].first_job
+        while job != NO_IDX { job = release_job(mut r, job) }
+        unlink(mut r, i)
+        let key = r.members[i].target.owner.key
+        remove_key(mut r, key)
+        r.next_sib[i] = r.free
+        r.free = cur
+        if cur == root { return true }
+        cur = parent
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Registry.set_enabled(mut r: Registry, owner: Owner, enabled: bool) -> bool {
+    let .Some(root) = owner_index(r, owner) else { return false }
+    let i = root.to_u64()
+    if r.members[i].enabled == enabled { return true }
+    r.members[i].enabled = enabled
+    let window = r.members[i].target.window
+    rotate_subtree(mut r, root, window)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Registry.revoke(mut r: Registry, owner: Owner) -> bool {
+    let .Some(root) = owner_index(r, owner) else { return false }
+    let window = r.members[root.to_u64()].target.window
+    rotate_subtree(mut r, root, window)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Registry.right(r: Registry, key: u64) -> Option<Right> {
+    let i = member_index(r, key)?.to_u64()
+    .Some(Right { target: r.members[i].target, enabled: r.members[i].eligible })
+}
+
+/// Supersede this owner's slot even at capacity. A ticket belongs to
+/// exactly one member list, so unrelated work never slows retirement.
+@budget(max_heap_allocs: 0)
+pub fn Registry.start(mut r: Registry, owner: Owner, slot: Slot) -> Option<Ticket> {
+    let i = owner_index(r, owner)?.to_u64()
+    let ticket = Ticket { owner, slot, rev: r.next_rev + 1 }
+    let pos = r.members[i].first_job
+    while pos != NO_IDX {
+        let k = pos.to_u64()
+        if r.jobs[k].ticket.slot.id == slot.id {
+            r.jobs[k].ticket = ticket
+            r.next_rev = ticket.rev
+            return .Some(ticket)
+        }
+        pos = r.jobs[k].next
+    }
+    let job = Job { ticket, next: r.members[i].first_job }
+    if r.free_job == NO_IDX {
+        if r.jobs.len() >= r.job_cap { return .None }
+        pos = r.jobs.len().to_u32()
+        r.jobs.push(job)
+    } else {
+        pos = r.free_job
+        r.free_job = r.jobs[pos.to_u64()].next
+        r.jobs[pos.to_u64()] = job
+    }
+    r.members[i].first_job = pos
+    r.next_rev = ticket.rev
+    .Some(ticket)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Registry.consume(mut r: Registry, ticket: Ticket) -> bool {
+    let .Some(slot) = owner_index(r, ticket.owner) else { return false }
+    let i = slot.to_u64()
+    let pos = r.members[i].first_job
+    let prev = NO_IDX
+    while pos != NO_IDX {
+        if r.jobs[pos.to_u64()].ticket == ticket {
+            let next = release_job(mut r, pos)
+            if prev == NO_IDX { r.members[i].first_job = next }
+            else { r.jobs[prev.to_u64()].next = next }
+            return true
+        }
+        prev = pos
+        pos = r.jobs[pos.to_u64()].next
+    }
+    false
+}
+
+fn empty_frame(window: u64, routes: u64, stops: u64) -> RouteTable {
+    RouteTable {
+        stamp: Stamp { window, rev: 0u64 }
+        rows: Vec.with_capacity(routes)
+        fields: Vec.with_capacity(routes)
+        stops: Vec.with_capacity(stops)
+    }
+}
+
+/// Keep the reserved blocks, forget the projection and its revision.
+@budget(max_heap_allocs: 0)
+fn release(mut f: RouteTable) {
+    let window = f.stamp.window
+    f.rows.clear()
+    f.fields.clear()
+    f.stops.clear()
+    f.stamp = Stamp { window, rev: 0u64 }
+}
+
+@budget(max_heap_allocs: 0)
+fn newest_rev(l: DisplayedLatch) -> u64 {
+    let newest: u64 = l.visible.stamp.rev
+    if l.queue.prepared.stamp.rev > newest { newest = l.queue.prepared.stamp.rev }
+    if l.queue.submitted.stamp.rev > newest { newest = l.queue.submitted.stamp.rev }
+    newest
+}
+
+@budget(max_heap_allocs: 0)
+fn field_projected(f: RouteTable, target: Target) -> bool {
+    let i: u64 = 0u64
+    while i < f.rows.len() {
+        let row = f.rows[i]
+        if row.lane is Lane.Control {
+            if row.target is .Some(found) {
+                if found == target { return true }
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Geometry, fields and stops are one frame: any inconsistent piece refuses the whole frame.
+@budget(max_heap_allocs: 0)
+fn frame_ok(f: RouteTable) -> bool {
+    let i: u64 = 0u64
+    while i < f.rows.len() {
+        let t = f.rows[i].target
+        if t is .Some(target) {
+            if target.window != f.stamp.window { return false }
+        }
+        i = i + 1u64
+    }
+    let row_cursor: u64 = 0u64
+    let nrows: u64 = f.rows.len()
+    let j: u64 = 0u64
+    while j < f.fields.len() {
+        let fd = f.fields[j]
+        if fd.target.window != f.stamp.window { return false }
+        let first = fd.first_stop.to_u64()
+        let count = fd.stop_count.to_u64()
+        if first > f.stops.len() { return false }
+        if count > f.stops.len() - first { return false }
+        let matched: bool = false
+        let k: u64 = row_cursor
+        while k < nrows {
+            let row = f.rows[k]
+            if row.lane is Lane.Control {
+                if row.target is .Some(found) && found == fd.target {
+                    row_cursor = k
+                    matched = true
+                    break
+                }
+            }
+            k = k + 1u64
+        }
+        if !matched && !field_projected(f, fd.target) { return false }
+        j = j + 1u64
+    }
+    true
+}
+
+fn grow_vec<T>(mut v: Vec<T>, cap: u64) {
+    let used = v.len()
+    if cap > used { v.reserve(cap - used) }
+}
+
+fn grow_route_table(mut f: RouteTable, routes: u64, stops: u64) {
+    grow_vec(mut f.rows, routes)
+    grow_vec(mut f.fields, routes)
+    grow_vec(mut f.stops, stops)
+}
+
+fn reserve_frames(window: u64, routes: u64, stops: u64) -> DisplayedLatch {
+    DisplayedLatch {
+        visible: empty_frame(window, routes, stops)
+        queue: Pipeline {
+            prepared: empty_frame(window, routes, stops)
+            submitted: empty_frame(window, routes, stops)
+        }
+    }
+}
+
+fn grow_frames(mut l: DisplayedLatch, routes: u64, stops: u64) {
+    grow_route_table(mut l.visible, routes, stops)
+    grow_route_table(mut l.queue.prepared, routes, stops)
+    grow_route_table(mut l.queue.submitted, routes, stops)
+}
+
+/// Stage a strictly newer revision of this window by swapping owners.
+@budget(max_heap_allocs: 0)
+fn prepare_frame(mut l: DisplayedLatch, mut frame: RouteTable) -> bool {
+    if frame.stamp.window != l.visible.stamp.window { return false }
+    if frame.stamp.rev == 0u64 { return false }
+    if frame.stamp.rev <= newest_rev(l) { return false }
+    if !frame_ok(frame) { return false }
+    let held = move l.queue.prepared
+    l.queue.prepared = move frame
+    frame = move held
+    release(mut frame)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+fn submit_frame(mut l: DisplayedLatch, receipt: Submission) -> bool {
+    if l.queue.receipt is .Some(_) { return false }
+    if receipt.stamp != l.queue.prepared.stamp { return false }
+    if receipt.stamp.window != l.visible.stamp.window { return false }
+    if receipt.stamp.rev == 0u64 { return false }
+    let staged = move l.queue.prepared
+    l.queue.prepared = move l.queue.submitted
+    l.queue.submitted = move staged
+    l.queue.receipt = .Some(receipt)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+fn confirm_frame(mut l: DisplayedLatch, receipt: Submission, result: Presentation) -> bool {
+    let .Some(held) = l.queue.receipt else { return false }
+    if held != receipt { return false }
+    l.queue.receipt = .None
+    if result is .Displayed {
+        let shown = move l.queue.submitted
+        l.queue.submitted = move l.visible
+        l.visible = move shown
+    }
+    let stale = move l.queue.submitted
+    release(mut stale)
+    l.queue.submitted = move stale
+    true
+}

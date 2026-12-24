@@ -1,0 +1,209 @@
+/// Positioned overlay popover surface with optional backdrop scrim and Escape dismissal.
+namespace ui.kit
+
+priv const POPOVER_MARGIN: f32 = 8.0
+priv const POPOVER_GAP: f32 = 8.0
+priv const POPOVER_SHADOW_BLUR: f32 = 14.0
+priv const POPOVER_SHADOW_DY: f32 = 6.0
+priv const POPOVER_SHADOW_ALPHA: f32 = 0.24
+priv const POPOVER_BORDER_ALPHA: f32 = 0.35
+priv const POPOVER_SCRIM_DARK_ALPHA: f32 = 0.22
+priv const POPOVER_SCRIM_LIGHT_ALPHA: f32 = 0.12
+
+/// Cross-axis alignment of a [[popover]] (and [[menu_with]]) panel along its chosen side.
+@derive(Copy, Eq, Hash, Show)
+pub enum PopoverAlign {
+    Start
+    Center
+    End
+}
+
+impl std.Default for ui.kit.PopoverAlign {
+    fn default() -> ui.kit.PopoverAlign { ui.kit.PopoverAlign.Start }
+}
+
+/// Edge preference for overlay placement in [[popover]], [[tooltip_with]], and [[menu_with]].
+@derive(Copy, Eq, Hash, Show)
+pub enum PopoverSide {
+    Top
+    Bottom
+    Left
+    Right
+}
+
+impl std.Default for ui.kit.PopoverSide {
+    fn default() -> ui.kit.PopoverSide { ui.kit.PopoverSide.Bottom }
+}
+
+/// Presentation and dismissal configuration for [[popover]].
+///
+/// Non-positive or non-finite `width` hugs content; non-positive or non-finite `max_height`
+/// leaves height unconstrained. Negative or non-finite `radius` and `pad` clamp to `0.0`.
+@derive(Copy, Eq, Show)
+pub struct PopoverConfig {
+    pub width: f32 = 280.0
+    pub max_height: f32 = 360.0
+    pub radius: f32 = 8.0
+    pub pad: f32 = 12.0
+    pub side: PopoverSide = .Bottom
+    pub align: PopoverAlign = .Start
+    pub dismiss_on_outside: bool = true
+    pub dismiss_on_escape: bool = true
+}
+
+/// Controlled open/closed state for a [[popover]].
+@derive(Copy, Eq, Hash, Show, std.Default)
+pub struct PopoverState {
+    pub open: bool = false
+}
+
+/// Creates a closed [[PopoverState]].
+pub fn popover_state() -> PopoverState {
+    PopoverState.new()
+}
+
+/// Creates a closed [[PopoverState]].
+pub fn PopoverState.new() -> PopoverState {
+    PopoverState { open: false }
+}
+
+/// Sets whether `s` is open.
+pub fn PopoverState.set_open(mut s: PopoverState, open: bool) {
+    s.open = open
+}
+
+/// Opens `s`.
+pub fn popover_open(mut s: PopoverState) {
+    s.set_open(true)
+}
+
+/// Closes `s`.
+pub fn popover_close(mut s: PopoverState) {
+    s.close()
+}
+
+/// Flips `s` between open and closed.
+pub fn popover_toggle(mut s: PopoverState) {
+    s.toggle()
+}
+
+/// Flips `s` between open and closed.
+pub fn PopoverState.toggle(mut s: PopoverState) {
+    s.open = !s.open
+}
+
+/// Closes `s`.
+pub fn PopoverState.close(mut s: PopoverState) {
+    s.open = false
+}
+
+/// Returns whether `(top, bottom, left, right)` flex spacers should be inserted for `(side, align)`.
+priv fn popover_spacers(side: PopoverSide, align: PopoverAlign) -> (bool, bool, bool, bool) {
+    let lead = align is .Center | .End
+    let trail = align is .Start | .Center
+    match side {
+        PopoverSide.Top => (false, true, lead, trail)
+        PopoverSide.Bottom => (true, false, lead, trail)
+        PopoverSide.Left => (lead, trail, false, true)
+        PopoverSide.Right => (lead, trail, true, false)
+    }
+}
+
+/// Renders a themed overlay popover panel when `open` is true.
+///
+/// Returns immediately without declaring any nodes when `open` is false. All colors derive from
+/// `kit_theme(theme)` and `Color.with_alpha(...)`. When `config.dismiss_on_outside` is true, a full-bleed
+/// decorative backdrop button emits `on_close.clone()` and blocks background hits; when false,
+/// hits outside the panel pass through.
+@inline
+pub fn popover<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    open: bool,
+    theme: ui.tokens.Theme,
+    config: PopoverConfig,
+    move on_close: Msg,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    if !open {
+        let _ = move on_close
+        return
+    }
+    let t = kit_theme(theme)
+    let border = t.subtle.with_alpha(POPOVER_BORDER_ALPHA)
+    let radius = ui.nonneg_f32(config.radius)
+    let pad = ui.nonneg_f32(config.pad)
+    let w_pt = ui.nonneg_f32(config.width)
+    let max_h_pt = ui.nonneg_f32(config.max_height)
+    let panel_w: ui.Sizing = if w_pt > 0.0 { .Fixed { pt: w_pt } } else { .Hug }
+    let has_max_h = max_h_pt > 0.0
+    let (pad_top, pad_bottom, pad_left, pad_right) = popover_spacers(config.side, config.align)
+
+    let scrim_alpha: f32 = if theme is .Dark { POPOVER_SCRIM_DARK_ALPHA } else { POPOVER_SCRIM_LIGHT_ALPHA }
+    let scrim_bg: Option<ui.Color> = if config.dismiss_on_outside {
+        .Some(kit_theme(.Dark).bg.with_alpha(scrim_alpha))
+    } else {
+        .None
+    }
+    let stack_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: config.dismiss_on_outside
+        bg: scrim_bg
+    })
+    v.stack(key, ui.Box { style: stack_st, w: .Fill, h: .Fill }, |mut v| {
+        if config.dismiss_on_escape {
+            v.key(.Escape, ui.Mods {}, on_close.clone())
+        }
+        if config.dismiss_on_outside {
+            let backdrop_st = v.style(ui.Style {
+                bg: .Some(ui.Color.clear())
+                pad: ui.Insets.zero()
+            })
+            v.rect("backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
+            v.on_click(on_close.clone())
+            v.decorative()
+        }
+        let frame_st = v.style(ui.Style { pad: ui.Insets.all(POPOVER_MARGIN) })
+        v.col("frame", ui.Box { w: .Fill, h: .Fill, style: frame_st }, |mut v| {
+            if pad_top {
+                v.spacer("top", .Fixed { pt: 0.0 }, .Fill)
+            }
+            v.row("middle", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                if pad_left {
+                    v.spacer("left", .Fill, .Fixed { pt: 0.0 })
+                }
+                let panel_st = v.style(ui.Style {
+                    overlay: true
+                    blocks_input: true
+                    bg: .Some(t.surface)
+                    border_w: 1.0
+                    border: .Some(border)
+                    radius
+                    corners: if radius > 0.0 { .Rounded } else { .Sharp }
+                    pad: ui.Insets.all(pad)
+                    shadow_blur: POPOVER_SHADOW_BLUR
+                    shadow_dy: POPOVER_SHADOW_DY
+                    shadow_alpha: POPOVER_SHADOW_ALPHA
+                    clip_children: has_max_h
+                })
+                let panel_box = ui.Box {
+                    style: panel_st
+                    w: panel_w
+                    h: .Hug
+                    max_h: max_h_pt
+                    gap: POPOVER_GAP
+                }
+                v.col("panel", panel_box, |mut v| {
+                    v.describe(ui.EXPANDED, "popover")
+                    body(mut v)
+                })
+                if pad_right {
+                    v.spacer("right", .Fill, .Fixed { pt: 0.0 })
+                }
+            })
+            if pad_bottom {
+                v.spacer("bottom", .Fixed { pt: 0.0 }, .Fill)
+            }
+        })
+    })
+}

@@ -1,0 +1,45 @@
+/// Portable scheduling hint returned by `ui.Session` and `ui.app.Shell` so desktop, web,
+/// iOS, and Android hosts share one sleep-duration contract without depending on `WindowHost`.
+namespace ui
+
+/// Earliest moment a host must wake to run the next UI step.
+@derive(Copy, Eq, Show)
+pub enum Wakeup {
+    /// No animation, transition, or scheduled timer is pending; sleep until an external event.
+    Idle
+    /// Wake no later than monotonic `deadline_ns` (nanoseconds on the scene's host clock).
+    At { pub deadline_ns: u64 }
+    /// Wake immediately for the next frame or pending redraw.
+    Now
+}
+
+/// Returns the earlier of two wakeups (`Now` < earlier `At` < later `At` < `Idle`).
+@budget(max_heap_allocs: 0)
+pub fn Wakeup.join(a: ui.Wakeup, b: ui.Wakeup) -> ui.Wakeup {
+    match a {
+        .Now => .Now
+        .At { deadline_ns: da } => match b {
+            .Now => .Now
+            .At { deadline_ns: db } => .At { deadline_ns: if da < db { da } else { db } }
+            .Idle => .At { deadline_ns: da }
+        }
+        .Idle => b
+    }
+}
+
+/// Converts a wakeup into a poll timeout in milliseconds (rounded up so deadlines never wake
+/// early and busy-spin), clamped to `idle_ms`.
+@budget(max_heap_allocs: 0)
+pub fn Wakeup.wait_ms(w: ui.Wakeup, now_ns: u64, idle_ms: u64) -> u64 {
+    match w {
+        .Now => 0u64
+        .Idle => idle_ms
+        .At { deadline_ns } => {
+            if deadline_ns <= now_ns { return 0u64 }
+            let rem = deadline_ns - now_ns
+            // Ceil division without overflowing `u64` near `u64.MAX`.
+            let ms = (rem - 1u64) / 1_000_000u64 + 1u64
+            if ms < idle_ms { ms } else { idle_ms }
+        }
+    }
+}

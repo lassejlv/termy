@@ -1,0 +1,140 @@
+/// Switch geometry and spring-pose primitives for Slab controls. The caller owns
+/// the setting; the pose only ever records where the thumb is on screen.
+namespace ui.kit
+
+@derive(Copy)
+pub struct SwitchSize { w: f32, h: f32, thumb_w: f32 }
+
+pub const REGULAR_SWITCH: SwitchSize = SwitchSize { w: 44.0, h: 20.0, thumb_w: 26.0 }
+pub const COMPACT_SWITCH: SwitchSize = SwitchSize { w: 36.0, h: 22.0, thumb_w: 18.0 }
+
+@budget(max_heap_allocs: 0)
+pub fn SwitchSize.track(size: SwitchSize, right: f32, cy: f32) -> ui.Rect {
+    ui.Rect.new(right - size.w, cy - size.h * 0.5, size.w, size.h)
+}
+
+/// Concentric ends. Stretch consumes travel, never the two-point inset.
+@budget(max_heap_allocs: 0)
+pub fn SwitchSize.thumb(size: SwitchSize, position: f32, stretch: f32) -> ui.Rect {
+    let available = size.w - 4.0
+    let w = std.num.min<f32>(available, size.thumb_w + ui.nonneg_f32(stretch))
+    ui.Rect.new(2.0 + ui.clamp01(position) * (available - w), 2.0, w, size.h - 4.0)
+}
+
+@derive(Copy)
+pub struct SwitchPose { x: f32 = 0.0, v: f32 = 0.0 }
+
+@budget(max_heap_allocs: 0)
+pub fn SwitchPose.rest(checked: bool) -> SwitchPose {
+    SwitchPose { x: if checked { 1.0 } else { 0.0 } }
+}
+
+/// Sample the same response as the Slab thumb. A reversal keeps velocity;
+/// once settled there is no more work for the display link.
+@budget(max_heap_allocs: 0)
+pub fn SwitchPose.step(mut p: SwitchPose, checked: bool, dt: f32) -> bool {
+    let goal: f32 = if checked { 1.0 } else { 0.0 }
+    if p.x == goal && p.v == 0.0 { return false }
+    let curve = ui.motion.segment(ui.motion.SNAP.enter, p.x, p.v, goal)
+    let next = ui.motion.pose(curve, ui.nonneg_f32(dt))
+    let moving = std.f32.abs(next.x - goal) >= 0.001 || std.f32.abs(next.v) >= 0.02
+    p.x = if moving { next.x } else { goal }
+    p.v = if moving { next.v } else { 0.0 }
+    moving
+}
+
+/// Advance once per presented frame, including frames with no switches.
+/// Reducing motion starts a new sequence so every switch snaps on that frame.
+@derive(Copy)
+pub struct SwitchClock { previous_ns: u64 = 0, now_ns: u64 = 0 }
+
+@budget(max_heap_allocs: 0)
+pub fn SwitchClock.advance(mut c: SwitchClock, now_ns: u64, snap: bool) {
+    c.previous_ns = if snap { 0 } else { c.now_ns }
+    c.now_ns = now_ns
+}
+
+/// Direct views with a frame clock keep one track per stable setting.
+/// Missing a frame means the control was hidden. A long idle interval
+/// before the first tap must not consume the first half of its animation.
+@derive(Copy)
+pub struct SwitchTrack {
+    pose: SwitchPose = SwitchPose {}
+    seen: u64 = 0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SwitchTrack.drive(mut t: SwitchTrack, checked: bool, clock: SwitchClock) -> bool {
+    let previous_ns = clock.previous_ns
+    let now_ns = clock.now_ns
+    let was_visible = t.seen != 0 && t.seen == previous_ns && now_ns >= previous_ns
+    t.seen = now_ns
+    if !was_visible {
+        t.pose = SwitchPose.rest(checked)
+        return false
+    }
+    let elapsed = now_ns - previous_ns
+    let dt: f32 = if elapsed > 50_000_000 && t.pose.v == 0.0 { 1.0 / 120.0 }
+        else { std.num.min<f32>(elapsed.to_f32() / 1_000_000_000.0, 0.05) }
+    t.pose.step(checked, dt)
+}
+
+/// One message target for the label and track. `checked` comes from the model: the tree, its
+/// keys and the button's id never depend on it. The thumb and track are paint only.
+pub fn switch<Msg>(mut v: ui.View<Msg>, key: str, label: str, checked: bool, move msg: Msg, theme: ui.tokens.Theme) {
+    switch_sized(mut v, key, label, checked, move msg, theme, REGULAR_SWITCH)
+}
+
+/// Like `switch`, using `COMPACT_SWITCH` track geometry.
+pub fn switch_compact<Msg>(mut v: ui.View<Msg>, key: str, label: str, checked: bool, move msg: Msg, theme: ui.tokens.Theme) {
+    switch_sized(mut v, key, label, checked, move msg, theme, COMPACT_SWITCH)
+}
+
+priv fn switch_sized<Msg>(mut v: ui.View<Msg>, key: str, label: str, checked: bool, move msg: Msg, theme: ui.tokens.Theme, size: SwitchSize) {
+    let t = kit_theme(theme)
+    let on_color = t.accent
+    let off_color = t.subtle.with_alpha(0.40)
+    let thumb_color = t.text
+    v.stack(key, ui.Box { h: .Fixed { pt: 42.0 } }, |mut v| {
+        let owner = v.scope_id().child("action")
+        let action_st = v.style(ui.Style {
+            pad: ui.Insets { left: 16.0, top: 12.0, right: size.w + 32.0, bottom: 12.0 }
+            bg: .Some(ui.Color.clear())
+        })
+        v.button_box("action", label, ui.Sizing.Fill, ui.Sizing.Fill, action_st, move msg)
+        v.describe_switch(checked)
+        let overlay_st = v.style(ui.Style {
+            pad: ui.Insets { left: 0.0, top: 0.0, right: 16.0, bottom: 0.0 }
+        })
+        v.row("overlay", ui.Box { h: .Fill, align: ui.Align.Center, style: overlay_st }, |mut v| {
+            v.decorative()
+            v.spacer("lead", ui.Sizing.Fill, ui.Sizing.Fill)
+            // The accent and knob share one response curve. Relayout of the parent
+            // still uses the regular reflow spring, independent of the switch.
+            let response = ui.motion.SNAP.enter
+            let track_st = v.style(ui.Style { corners: .Capsule, bg: .Some(off_color), focus_for: owner })
+            v.stack("track", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, style: track_st }, |mut v| {
+                let accent_st = v.style(ui.Style {
+                    corners: .Capsule
+                    bg: .Some(on_color)
+                    opacity: if checked { 1.0 } else { 0.0 }
+                    transition: .Curve(response)
+                })
+                v.col("accent", ui.Box { w: .Fill, h: .Fill, style: accent_st }, |mut _v| {})
+                let knob = size.thumb(if checked { 1.0 } else { 0.0 }, 0.0)
+                let rail_st = v.style(ui.Style { pad: ui.Insets { left: knob.x, top: knob.y, right: size.w - knob.w - knob.x, bottom: knob.y } })
+                v.col("rail", ui.Box { w: .Fill, h: .Fill, style: rail_st }, |mut v| {
+                    let thumb_st = v.style(ui.Style {
+                        corners: .Capsule
+                        bg: .Some(thumb_color)
+                        transition: .Curve(response)
+                        shadow_blur: 2.0
+                        shadow_dy: 0.5
+                        shadow_alpha: 0.24
+                    })
+                    v.col("thumb", ui.Box { w: .Fixed { pt: knob.w }, h: .Fixed { pt: knob.h }, style: thumb_st }, |mut _v| {})
+                })
+            })
+        })
+    })
+}

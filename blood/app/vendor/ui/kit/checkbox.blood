@@ -1,0 +1,56 @@
+/// Theme-aware checkbox control with unchecked, checked, and indeterminate states.
+/// The caller owns the state; the indicator box is decorative paint over one hit target.
+namespace ui.kit
+
+priv const CHECKBOX_SIZE: f32 = 16.0
+priv const CHECKBOX_ROW_H: f32 = 28.0
+priv const CHECKBOX_GAP: f32 = 8.0
+
+@derive(Eq, Show, Copy)
+pub enum CheckState { Unchecked, Checked, Indeterminate }
+
+/// Themed checkbox supporting unchecked, checked, and indeterminate states.
+/// The 16x16 indicator is decorative; the button owns the label, hit target, and a11y state.
+pub fn checkbox<Msg>(mut v: ui.View<Msg>, key: str, label: str, state: CheckState, move msg: Msg, theme: ui.tokens.Theme) {
+    let t = kit_theme(theme)
+    let box_on = t.accent
+    let box_off = t.bg
+    let border = t.subtle.with_alpha(0.80)
+    let mark = ui.Color.from_rgb(0xffffff, 1.0)
+    let active = !(state is .Unchecked)
+    let checked = state is .Checked
+    let mixed = state is .Indeterminate
+    v.stack(key, ui.Box { h: .Fixed { pt: CHECKBOX_ROW_H } }, |mut v| {
+        let action_id = v.scope_id().child("action")
+        let action_st = v.style(ui.Style {
+            pad: ui.Insets { left: CHECKBOX_SIZE + CHECKBOX_GAP, top: 6.0, right: 8.0, bottom: 6.0 }
+            bg: .Some(ui.Color.clear())
+        })
+        v.button_box("action", label, .Fill, .Fill, action_st, move msg)
+        v.describe_switch(checked)
+        if mixed { v.describe(0, "mixed") }
+        v.row("overlay", ui.Box { h: .Fill, align: .Center }, |mut v| {
+            v.decorative()
+            let box_st = v.style(ui.Style {
+                radius: 4.0
+                corners: .Rounded
+                border_w: if active { 0.0 } else { 1.5 }
+                bg: .Some(if active { box_on } else { box_off })
+                border: if active { .None } else { .Some(border) }
+                focus_for: action_id
+            })
+            v.stack("box", ui.Box { style: box_st, w: .Fixed { pt: CHECKBOX_SIZE }, h: .Fixed { pt: CHECKBOX_SIZE } }, |mut v| {
+                let mark_st = v.style(ui.Style { opacity: if checked { 1.0 } else { 0.0 } })
+                v.system_symbol_styled("mark", "checkmark", CHECKBOX_SIZE, 11.0, 2, .Color { color: mark }, mark_st)
+                let dash_row_st = v.style(ui.Style {
+                    pad: ui.Insets.xy(3.0, 0.0)
+                    opacity: if mixed { 1.0 } else { 0.0 }
+                })
+                v.row("dash_row", ui.Box { style: dash_row_st, h: .Fill, align: .Center }, |mut v| {
+                    let dash_st = v.style(ui.Style { corners: .Capsule, bg: .Some(mark) })
+                    v.rect("dash", ui.Box { style: dash_st, w: .Fill, h: .Fixed { pt: 2.0 } })
+                })
+            })
+        })
+    })
+}

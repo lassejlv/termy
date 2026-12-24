@@ -1,0 +1,203 @@
+/// A document and its views outlive any one native window. Presentation
+/// controls are window-local; jobs are keyed by durable document/pane owners.
+namespace ui
+
+const DOCUMENT: u32 = 4
+const PANE: u32 = 5
+priv const MAX_SHARED_PANES: u64 = (std.u32.MAX_U64 - 1u64) / 2u64
+
+pub struct SharedDocument {
+    priv doc: ui.doc.Document
+    owner: ui.authority.Owner
+    priv panes: Vec<ui.doc.EditorSession<ui.authority.Owner>>
+    lifetimes: ui.authority.ControlRegistry
+}
+
+pub fn SharedDocument.new(id: ui.Id, move text: str, limit: ui.doc.HistoryLimit, cap: u64) -> Option<SharedDocument> {
+    if cap > MAX_SHARED_PANES { return .None }
+    let lifetimes = ui.authority.ControlRegistry.new(cap + 1, cap * 2 + 1)
+    let owner = lifetimes.attach(id.bits, ui.authority.Mount { window: 0 }, DOCUMENT)?
+    .Some(SharedDocument {
+        doc: ui.doc.Document.new(move text, limit)
+        owner
+        panes: Vec.with_capacity(cap)
+        lifetimes: move lifetimes
+    })
+}
+
+/// Only the exact live pane incarnation under a live document owner owns a
+/// session slot. A retired pane's slot is dead even if its key is mounted again.
+@budget(max_heap_allocs: 0)
+pub fn SharedDocument.pane_live(s: SharedDocument, owner: ui.authority.Owner) -> bool {
+    let .Some(home) = s.lifetimes.right(s.owner.key) else { return false }
+    if home.target.owner != s.owner { return false }
+    s.lifetimes.right(owner.key) is .Some(r) && r.target.owner == owner && r.target.action == PANE
+}
+
+/// A pane has its own selection, scroll offset and search slot. It is not
+/// the parent of the document, so closing it cannot destroy a pending save.
+/// A retired pane's slot is reused, so close and remount never grow the vector.
+@budget(max_heap_allocs: 0)
+pub fn SharedDocument.mount(mut s: SharedDocument, key: ui.Id, window: u64) -> Option<ui.authority.Owner> {
+    let .Some(home) = s.lifetimes.right(s.owner.key) else { return .None }
+    if home.target.owner != s.owner { return .None }
+    let owner = s.lifetimes.attach(key.bits, ui.authority.Mount { window }, PANE)?
+    let fresh = ui.doc.EditorSession<ui.authority.Owner> { owner, rev: s.doc.rev }
+    for i in 0..s.panes.len() {
+        if !s.pane_live(s.panes[i].owner) {
+            s.panes[i] = fresh
+            return .Some(owner)
+        }
+    }
+    s.panes.push(fresh)
+    .Some(owner)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SharedDocument.session(s: SharedDocument, owner: ui.authority.Owner) -> Option<ui.doc.EditorSession<ui.authority.Owner>> {
+    if !s.pane_live(owner) { return .None }
+    for pane in s.panes { if pane.owner == owner { return .Some(pane) } }
+    .None
+}
+
+/// Offsets name bytes in revision `base_rev`; never reinterpret them in newer text.
+@budget(max_heap_allocs: 0)
+pub fn SharedDocument.position(mut s: SharedDocument, owner: ui.authority.Owner, base_rev: u64,
+    selection: ui.doc.Selection, scroll_y: f32) -> bool {
+    if !s.pane_live(owner) || base_rev != s.doc.rev { return false }
+    for pane in mut s.panes {
+        if pane.owner == owner {
+            pane.selection = ui.doc.Selection {
+                anchor: ui.doc.boundary(s.doc.text, selection.anchor, .Before)
+                caret: ui.doc.boundary(s.doc.text, selection.caret, .Before)
+            }
+            pane.scroll_y = ui.nonneg_f32(scroll_y)
+            return true
+        }
+    }
+    false
+}
+
+/// A rendered editor carries both the presentation identity and a second,
+/// portable identity. A late event from the window it left must pass both.
+/// Defaults to `.Fill` width and `.Hug` multiline content height.
+pub fn View.editor<Msg>(mut v: View<Msg>, key: str, label: str, s: SharedDocument,
+    owner: ui.authority.Owner) {
+    v.editor_in(key, label, .Fill, .Hug, Font.body(), s, owner)
+}
+
+/// Like `View.editor`, attaching `style` (and its `font`) upfront.
+pub fn View.editor_styled<Msg>(mut v: View<Msg>, key: str, label: str, s: SharedDocument,
+    owner: ui.authority.Owner, style: ui.StyleId) {
+    v.editor_in_styled(key, label, .Fill, .Hug, style, s, owner)
+}
+
+priv fn declare_editor_in<Msg>(mut v: View<Msg>, key: str, label: str, w: Sizing, h: Sizing,
+    font: Font, style_slot: u32, s: SharedDocument, owner: ui.authority.Owner) {
+    // Even an absent editor may become live without a change to app data.
+    v.memo.recording = .None
+    v.memo_poisoned = true
+    let .Some(right) = s.lifetimes.right(owner.key) else { return }
+    if right.target.owner != owner || right.target.window != v.window { return }
+    let .Some(pane) = s.session(owner) else { return }
+    let selection = ui.FieldSelection { anchor: pane.selection.anchor, caret: pane.selection.caret }
+    declare_field_styled(mut v, key, label, w, h, font, style_slot, s.doc.text, selection, s.doc.rev,
+        .MultiLine, !right.enabled || pane.rev != s.doc.rev)
+    if !right.enabled { v.describe(ui.DISABLED, "") }
+    let link = ui.engine.EditorTarget { field: v.last_id(), document: s.owner, target: right.target }
+    v.fields[v.fields.len() - 1].editor = .Some(link)
+}
+
+/// Multi-line shared-document editor with explicit box sizing (`.Hug`, `.Fill`, or `.Fixed`) and font.
+pub fn View.editor_in<Msg>(mut v: View<Msg>, key: str, label: str, w: Sizing, h: Sizing, font: Font,
+    s: SharedDocument, owner: ui.authority.Owner) {
+    declare_editor_in(mut v, key, label, w, h, font, 0u32, s, owner)
+}
+
+/// Like `View.editor_in`, attaching `style` (and reading `font` from it) upfront.
+pub fn View.editor_in_styled<Msg>(mut v: View<Msg>, key: str, label: str, w: Sizing, h: Sizing,
+    style: ui.StyleId, s: SharedDocument, owner: ui.authority.Owner) {
+    let slot = resolve_style_slot(v.decl, style)
+    let font = v.decl.styles[slot.to_u64()].font
+    declare_editor_in(mut v, key, label, w, h, font, slot, s, owner)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Scene.editor_target<Msg>(w: Scene<Msg>, s: SharedDocument, field: ui.Id) -> Option<ui.engine.EditorTarget> {
+    let picked = w.control(field)?
+    let route = ui.authority.field_route(w.latch.routes(), picked)?
+    if !(route.kind is .MultiLine) { return .None }
+    for link in w.routing.displayed.editors {
+        if link.field != field || link.document != s.owner { continue }
+        let p = ui.authority.Pick { stamp: picked.stamp, target: link.target }
+        if s.pane_live(link.target.owner) && ui.authority.admit(s.lifetimes, p) is .Some(_) { return .Some(link) }
+    }
+    .None
+}
+
+pub fn Scene.mark_document<Msg>(mut w: Scene<Msg>, s: SharedDocument, field: ui.Id,
+    utf8: [u8], cursor_start: u32, cursor_end: u32) -> bool {
+    let .Some(link) = w.editor_target(s, field) else { return false }
+    let .Some(pane) = s.session(link.target.owner) else { return false }
+    if pane.rev != s.doc.rev { return false }
+    // A continuing composition keeps its own reconciled range: the pane's
+    // right-biased selection may have grown over another pane's insertion.
+    let span = if w.eph.preedit_document == .Some(s.owner) && w.eph.preedit is .Some(mark)
+        && mark.field == field && mark.doc_rev == s.doc.rev {
+        ui.doc.Selection { anchor: mark.start, caret: mark.end }
+    } else { pane.selection }
+    if !w.eph.begin_preedit(field, s.doc, span, utf8, cursor_start, cursor_end) { return false }
+    if w.eph.preedit is .Some(_) { w.eph.preedit_document = .Some(s.owner) }
+    w.pending = w.pending.join(.Paint)
+    true
+}
+
+/// Also feed this same delta to other windows showing the document. No
+/// second write and no second session remap: only window-local IME state.
+@budget(max_heap_allocs: 0)
+pub fn Scene.reconcile_document<Msg>(mut w: Scene<Msg>, s: SharedDocument, delta: ui.doc.EditDelta) {
+    if w.eph.preedit_document == .Some(s.owner) && w.eph.preedit is .Some(mark) {
+        let _ = w.eph.reconcile_preedit(mark.field, s.doc, delta)
+    }
+    w.staged = false
+    w.pending = w.pending.join(.Rebuild(.Msg))
+}
+
+/// Sole writer for the committed text and the session vector. Only a
+/// successfully committed edit produces a delta for the pane projections.
+priv fn SharedDocument.commit(mut s: SharedDocument, writer: ui.authority.Owner,
+    base_rev: u64, edit: ui.doc.Edit) -> Option<ui.doc.EditDelta> {
+    let pane = s.session(writer)?
+    if pane.rev != base_rev { return .None }
+    let delta = s.doc.apply(base_rev, edit)?
+    for i in 0..s.panes.len() {
+        if s.pane_live(s.panes[i].owner) { let _ = s.panes[i].remap(s.doc, delta) }
+    }
+    .Some(delta)
+}
+
+/// An addressed edit (also usable by a nonfocused pane) carries the revision
+/// its offsets came from. Never reinterpret stale displayed glyph offsets as
+/// offsets in the newly committed text. Undo and redo take the same path.
+pub fn Scene.edit_document<Msg>(mut w: Scene<Msg>, mut s: SharedDocument, field: ui.Id,
+    base_rev: u64, edit: ui.doc.Edit) -> Option<ui.doc.EditDelta> {
+    let link = w.editor_target(s, field)?
+    let delta = s.commit(link.target.owner, base_rev, edit)?
+    w.reconcile_document(s, delta)
+    .Some(delta)
+}
+
+/// Moving rotates input epochs only. The document's history and all pending
+/// tickets stay in the shared lifetime registry; old local capture is retired.
+@budget(max_heap_allocs: 0)
+pub fn Scene.detach_editor<Msg, Other>(mut w: Scene<Msg>, mut dest: Scene<Other>,
+    mut s: SharedDocument, field: ui.Id) -> bool {
+    if w.routing.window == dest.routing.window { return false }
+    let .Some(link) = w.editor_target(s, field) else { return false }
+    let to = ui.authority.Mount { window: dest.routing.window }
+    if !s.lifetimes.move_owner(link.target.owner, to) { return false }
+    let _ = ui.engine.authorize(mut w, .Retire(field))
+    dest.staged = false
+    dest.pending = dest.pending.join(.Rebuild(.Msg))
+    true
+}

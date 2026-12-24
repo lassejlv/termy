@@ -1,0 +1,178 @@
+/// The one editing core every text field shares: grapheme, word and line caret steps, the word
+/// run a double-click selects, boundary snapping, UTF-16 offsets for the IME, and the keyboard
+/// shortcut table. Offsets are UTF-8 bytes relative to the span `bytes[base..base + len]`;
+/// `TextField` passes its whole value and `View.field` its span of `Decl.bytes`, so both
+/// editors step the same UAX #29 clusters with zero heap allocations.
+namespace ui
+
+/// How far one caret step or deletion reaches: one grapheme cluster, past the next word, or to
+/// the edge of the line.
+@derive(Eq, Show, Copy)
+pub enum CaretUnit { Grapheme, Word, Line }
+
+/// What a key chord asks of a focused text field, decoded once for every editor.
+@derive(Eq, Show, Copy)
+pub enum EditKey {
+    Pass
+    Move { unit: ui.CaretUnit, right: bool, extend: bool }
+    Delete { unit: ui.CaretUnit, right: bool }
+    SelectAll
+    Copy
+    Cut
+    Paste
+    Undo
+    Redo
+}
+
+/// The shortcut table both `TextField.key` and `View.field` read. `Mods.cmd` is Command on
+/// macOS and Control on Linux/Windows (`ui.mac_mods`); macOS adds the Emacs Control chords.
+/// Option (or Control off macOS) steps words and Command on macOS steps line edges.
+@budget(max_heap_allocs: 0)
+pub fn edit_key(key: ui.KeyIn, mods: ui.Mods) -> ui.EditKey {
+    edit_key_on(key, mods, std.os.macos())
+}
+
+/// `edit_key` with the platform spelled out, so one host's tests can pin another's chords.
+@budget(max_heap_allocs: 0)
+pub fn edit_key_on(key: ui.KeyIn, mods: ui.Mods, mac: bool) -> ui.EditKey {
+    let ch: u32 = match key {
+        ui.KeyIn.Char { ch } => if ch >= 'A' && ch <= 'Z' { ch + 32u32 } else { ch }
+        _ => 0u32
+    }
+    if mods.cmd && !mods.opt && !mods.ctrl && (!mods.shift || ch == 'z') {
+        if ch == 'a' { return .SelectAll }
+        if ch == 'c' { return .Copy }
+        if ch == 'x' { return .Cut }
+        if ch == 'v' { return .Paste }
+        if ch == 'z' { return if mods.shift { .Redo } else { .Undo } }
+        if ch == 'y' && !mac { return .Redo }
+    }
+    if mac && mods.ctrl && !mods.cmd && !mods.opt {
+        if ch == 'a' || ch == 'e' { return .Move { unit: .Line, right: ch == 'e', extend: mods.shift } }
+        if ch == 'b' || ch == 'f' { return .Move { unit: .Grapheme, right: ch == 'f', extend: mods.shift } }
+        if ch == 'd' || ch == 'h' { return .Delete { unit: .Grapheme, right: ch == 'd' } }
+        if ch == 'k' || ch == 'u' { return .Delete { unit: .Line, right: ch == 'k' } }
+    }
+    // Control on macOS (outside the Emacs chords above) and Super/Win elsewhere never edit text.
+    if mods.ctrl { return .Pass }
+    let unit: ui.CaretUnit = if mods.cmd && mac { .Line } else if mods.opt || mods.cmd { .Word } else { .Grapheme }
+    match key {
+        ui.KeyIn.Left => .Move { unit, right: false, extend: mods.shift }
+        ui.KeyIn.Right => .Move { unit, right: true, extend: mods.shift }
+        ui.KeyIn.Home => .Move { unit: .Line, right: false, extend: mods.shift }
+        ui.KeyIn.End => .Move { unit: .Line, right: true, extend: mods.shift }
+        ui.KeyIn.Backspace => .Delete { unit, right: false }
+        ui.KeyIn.Delete => .Delete { unit, right: true }
+        ui.KeyIn.Char { ch: 8u32 } => .Delete { unit, right: false }
+        _ => .Pass
+    }
+}
+
+@derive(Eq, Copy)
+enum EditClass { Word, Space, Symbol }
+
+@budget(max_heap_allocs: 0)
+fn edit_unit(bytes: [u8], at: u64, limit: u64) -> EditClass {
+    let (c, _) = ui.utf8_scalar(bytes, at, limit)
+    // `utf8_scalar` yields a valid scalar or U+FFFD, so the `Char` rule always holds.
+    if std.text.is_whitespace(std.text.Char(c)) { return .Space }
+    if c < 128u32 { return if std.text.is_ascii_alnum(c.to_u8()) || c == '_' { .Word } else { .Symbol } }
+    if (c >= 0x2000u32 && c <= 0x206fu32) || (c >= 0x2190u32 && c <= 0x2bffu32)
+        || (c >= 0x3000u32 && c <= 0x303fu32) || (c >= 0x1f000u32 && c <= 0x1faffu32) { return .Symbol }
+    .Word
+}
+
+/// An apostrophe between letters belongs to the word. Punctuation beside a word does not, so
+/// double-clicking "don't," leaves the comma behind.
+@budget(max_heap_allocs: 0)
+fn edit_class(bytes: [u8], base: u64, limit: u64, at: u64) -> EditClass {
+    let (cp, _) = ui.utf8_scalar(bytes, at, limit)
+    if at > base && (cp == 39u32 || cp == 0x2019u32) {
+        let next = ui.next_utf8_cluster(bytes, at, limit)
+        if next < limit && edit_unit(bytes, ui.prev_utf8_cluster(bytes, base, at), limit) is .Word
+            && edit_unit(bytes, next, limit) is .Word {
+            return .Word
+        }
+    }
+    edit_unit(bytes, at, limit)
+}
+
+@budget(max_heap_allocs: 0)
+fn edit_is_word(bytes: [u8], base: u64, limit: u64, at: u64) -> bool {
+    edit_class(bytes, base, limit, at) is .Word
+}
+
+/// The span's length clamped to `bytes`.
+@budget(max_heap_allocs: 0)
+fn edit_len(bytes: [u8], base: u64, len: u64) -> u64 {
+    if base >= bytes.len { 0u64 } else if len > bytes.len - base { bytes.len - base } else { len }
+}
+
+/// `pos` clamped into the span and moved down to a grapheme boundary.
+@budget(max_heap_allocs: 0)
+pub fn edit_snap(bytes: [u8], base: u64, len: u64, pos: u64) -> u64 {
+    let n = edit_len(bytes, base, len)
+    let at = if pos > n { n } else { pos }
+    ui.snap_utf8_cluster(bytes, base, base + n, base + at) - base
+}
+
+/// Where one caret step from `from` lands: the next (or previous) grapheme cluster, past the
+/// next word (skipping the spaces and symbols before it), or the line's edge. A caret inside a
+/// cluster steps to that cluster's end (right) or its start (left).
+@budget(max_heap_allocs: 0)
+pub fn edit_step(bytes: [u8], base: u64, len: u64, from: u64, right: bool, unit: ui.CaretUnit) -> u64 {
+    let n = edit_len(bytes, base, len)
+    if n == 0u64 { return 0u64 }
+    if unit is .Line { return if right { n } else { 0u64 } }
+    let limit = base + n
+    let p = base + edit_snap(bytes, base, n, from)
+    if right {
+        if unit is .Grapheme { return ui.next_utf8_cluster(bytes, p, limit) - base }
+        while p < limit && !edit_is_word(bytes, base, limit, p) { p = ui.next_utf8_cluster(bytes, p, limit) }
+        while p < limit && edit_is_word(bytes, base, limit, p) { p = ui.next_utf8_cluster(bytes, p, limit) }
+    } else {
+        if unit is .Grapheme {
+            let inside = (if from < n { from } else { n }) > p - base
+            return if inside { p - base } else { ui.prev_utf8_cluster(bytes, base, p) - base }
+        }
+        while p > base && !edit_is_word(bytes, base, limit, ui.prev_utf8_cluster(bytes, base, p)) { p = ui.prev_utf8_cluster(bytes, base, p) }
+        while p > base && edit_is_word(bytes, base, limit, ui.prev_utf8_cluster(bytes, base, p)) { p = ui.prev_utf8_cluster(bytes, base, p) }
+    }
+    p - base
+}
+
+/// The run of one class (word, spaces or symbols) around `at` that a double-click selects, as
+/// `(start, end)`; at the very end, the run before it.
+@budget(max_heap_allocs: 0)
+pub fn edit_run(bytes: [u8], base: u64, len: u64, at: u64) -> (u64, u64) {
+    let n = edit_len(bytes, base, len)
+    if n == 0u64 { return (0u64, 0u64) }
+    let limit = base + n
+    let snapped = base + edit_snap(bytes, base, n, at)
+    let start = if snapped == limit { ui.prev_utf8_cluster(bytes, base, snapped) } else { snapped }
+    let kind = edit_class(bytes, base, limit, start)
+    let lo = start
+    let hi = ui.next_utf8_cluster(bytes, start, limit)
+    while lo > base {
+        let prev = ui.prev_utf8_cluster(bytes, base, lo)
+        if edit_class(bytes, base, limit, prev) != kind { break }
+        lo = prev
+    }
+    while hi < limit && edit_class(bytes, base, limit, hi) == kind { hi = ui.next_utf8_cluster(bytes, hi, limit) }
+    (lo - base, hi - base)
+}
+
+/// UTF-16 code units in the span's first `upto` bytes, for the IME ranges AppKit and TSF read.
+@budget(max_heap_allocs: 0)
+pub fn edit_utf16(bytes: [u8], base: u64, len: u64, upto: u64) -> u32 {
+    let n = edit_len(bytes, base, len)
+    let limit = base + (if upto < n { upto } else { n })
+    let units: u32 = 0u32
+    let p = base
+    while p < limit {
+        let (cp, step) = ui.utf8_scalar(bytes, p, limit)
+        units += if cp >= 0x10000u32 { 2u32 } else { 1u32 }
+        p += step
+    }
+    units
+}

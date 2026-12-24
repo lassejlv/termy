@@ -1,0 +1,90 @@
+/// Tone-driven themed card containers with optional title and subtitle headers.
+namespace ui.kit
+
+priv const CARD_RADIUS: f32 = 8.0
+priv const CARD_PAD: f32 = 16.0
+priv const CARD_GAP: f32 = 10.0
+
+/// Visual surface tone for [[card_toned]] and [[card_titled]].
+@derive(Eq, Show, Copy)
+pub enum CardTone {
+    /// Standard surface background with a faint hairline border.
+    Default
+    /// Lifted surface with a drop shadow and hairline border.
+    Elevated
+    /// Transparent background framed by the theme border color.
+    Outlined
+    /// Soft translucent tinted background with no border.
+    Subtle
+}
+
+priv fn card_style<Msg>(mut v: ui.View<Msg>, tone: CardTone, theme: ui.tokens.Theme) -> ui.StyleId {
+    let t = kit_theme(theme)
+    let base = ui.Style.plain()
+        .with_radius(CARD_RADIUS)
+        .with_corners(.Rounded)
+        .with_pad_all(CARD_PAD)
+    match tone {
+        CardTone.Default => v.style(base.with_bg(t.surface).with_border(1.0, t.subtle.with_alpha(0.22)))
+        CardTone.Elevated => {
+            let bg = if theme is .Dark { ui.Color.mix_srgb(t.surface, t.border, 0.5) } else { t.bg }
+            let shadow_alpha: f32 = if theme is .Dark { 0.36 } else { 0.14 }
+            let framed = base.with_bg(bg).with_border(1.0, t.subtle.with_alpha(0.28))
+            v.style(ui.Style { shadow_blur: 12.0, shadow_dy: 4.0, shadow_alpha, ..framed })
+        }
+        CardTone.Outlined => v.style(base.with_bg(ui.Color.clear()).with_border(1.0, t.border))
+        CardTone.Subtle => v.style(base.with_bg(t.border.with_alpha(0.35)))
+    }
+}
+
+/// Emits a content-hugging themed card styled by `tone` using `kit_theme(theme)`.
+///
+/// Named `card_toned` so it coexists with the existing `ui.kit.card` helper in `surface.blood`
+/// without duplicating its symbol.
+@inline
+pub fn card_toned<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    tone: CardTone,
+    theme: ui.tokens.Theme,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    let st = card_style(mut v, tone, theme)
+    v.col(key, ui.Box { h: .Hug, gap: CARD_GAP, style: st }) { mut v =>
+        body(mut v)
+    }
+}
+
+priv fn card_header<Msg>(mut v: ui.View<Msg>, title: str, subtitle: str, theme: ui.tokens.Theme) {
+    if title == "" && subtitle == "" { return }
+    let t = kit_theme(theme)
+    v.col("header", ui.Box { h: .Hug, gap: 2.0 }, |mut v| {
+        if title != "" {
+            let title_st = v.style(ui.Style.plain().with_font(ui.Font.sized(14.0, ui.FACE_SEMIBOLD)).with_color(t.text))
+            v.text("title", title, title_st)
+        }
+        if subtitle != "" {
+            let sub_st = v.style(ui.Style.plain().with_font(ui.Font.sized(12.0, ui.FACE_REGULAR)).with_color(t.muted))
+            v.text("subtitle", subtitle, sub_st)
+        }
+    })
+}
+
+/// Emits a [[card_toned]] container with an optional `key/header` containing `title` and `subtitle`.
+///
+/// The header node is omitted when both `title` and `subtitle` are empty.
+@inline
+pub fn card_titled<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    subtitle: str,
+    tone: CardTone,
+    theme: ui.tokens.Theme,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    card_toned(mut v, key, tone, theme) { mut v =>
+        card_header(mut v, title, subtitle, theme)
+        body(mut v)
+    }
+}

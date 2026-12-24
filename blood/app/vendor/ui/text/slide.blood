@@ -1,0 +1,23 @@
+/// Sparse, paint-only text displacements. Neither layout nor the host text
+/// cache sees a new font while the same glyph moves by fractions of a pixel.
+namespace ui.engine
+
+@derive(Copy)
+pub struct TextSlide { node: u32, dx: f32, dy: f32, fade_y: f32, min_w: f32 = 0.0 }
+
+namespace ui
+
+/// Shift the last text inside an existing clip. On the native backends
+/// (Metal, Linux, and Windows), `fade_y` feathers the top and bottom of the
+/// stationary clip by that many points. Pass zero at rest for pixel-exact type.
+pub fn View.slide_text<Msg>(mut v: View<Msg>, dx: f32, dy: f32, fade_y: f32) -> bool {
+    if v.decl.len() == 0 { return false }
+    let i = v.decl.len() - 1
+    if !(v.decl.kind[i] is .Text) { return false }
+    if !(std.f32.is_finite(dx) && std.f32.is_finite(dy) && std.f32.is_finite(fade_y) && fade_y >= 0.0) { return false }
+    let count = v.decl.slides.len()
+    if count > 0 && v.decl.slides[count - 1].node.to_u64() == i { return false }
+    v.decl.slides.push(ui.engine.TextSlide { node: i.to_u32(), dx, dy, fade_y })
+    v.edit_gen = v.edit_gen.wrapping_add(1u64)
+    true
+}

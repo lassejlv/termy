@@ -1,0 +1,72 @@
+/// Centered modal dialog overlay with scrim dismissal and Escape handling.
+namespace ui.kit
+
+priv const DIALOG_WIDTH: f32 = 420.0
+priv const DIALOG_RADIUS: f32 = 8.0
+
+/// Renders a modal overlay dialog themed by `theme` when `open` is true.
+///
+/// Window-wide isolation of enclosing or unscoped `View.key` shortcuts requires the scrim to
+/// cover the full viewport; sub-viewport overlays still isolate covered non-enclosing scopes and
+/// covered focus-owned `View.on_key` bindings.
+///
+/// When `open` is false this returns immediately without declaring any nodes.
+pub fn dialog<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    open: bool,
+    title: str,
+    theme: ui.tokens.Theme,
+    move on_close: Msg,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    if !open { return }
+    let scrim_alpha: f32 = if theme is .Dark { 0.56 } else { 0.36 }
+    let scrim = ui.Color.srgb(0u8, 0u8, 0u8, scrim_alpha)
+    let t = kit_theme(theme)
+    let surface = t.surface
+    let border = t.subtle.with_alpha(0.35)
+    let stack_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(scrim)
+    })
+    v.stack(key, ui.Box { style: stack_st, w: .Fill, h: .Fill }, |mut v| {
+        let backdrop_st = v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            pad: ui.Insets.zero()
+        })
+        v.rect("backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
+        v.on_click(on_close.clone())
+        v.decorative()
+        v.col("center", ui.Box.fill(), |mut v| {
+            v.spacer("top", .Fixed { pt: 0.0 }, .Fill)
+            v.row("middle", ui.Box { h: .Hug }, |mut v| {
+                v.spacer("left", .Fill, .Fixed { pt: 0.0 })
+                let panel_st = v.style(ui.Style {
+                    overlay: true
+                    blocks_input: true
+                    bg: .Some(surface)
+                    border_w: 1.0
+                    border: .Some(border)
+                    radius: DIALOG_RADIUS
+                    pad: ui.Insets.all(20.0)
+                })
+                v.col("panel", ui.Box { style: panel_st, w: .Fixed { pt: DIALOG_WIDTH }, h: .Hug, gap: 14.0 }, |mut v| {
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, on_close.clone())
+                    if title != "" {
+                        let title_st = v.style(ui.Style {
+                            font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD)
+                            color: .Some(t.text)
+                        })
+                        v.text("title", title, title_st)
+                    }
+                    body(mut v)
+                })
+                v.spacer("right", .Fill, .Fixed { pt: 0.0 })
+            })
+            v.spacer("bottom", .Fixed { pt: 0.0 }, .Fill)
+        })
+    })
+}

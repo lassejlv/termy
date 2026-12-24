@@ -1,0 +1,186 @@
+/// `Effect<Msg>` and `Cmds<Msg>`: a reusable command sink passed to `ui.App.on`, the command
+/// vocabulary every UI app and engine (`ui.step`) shares.
+///
+/// Covers [[Effect]], [[Effect.map]], [[Cmds]], [[Cmds.new]], [[Cmds.len]], [[Cmds.is_empty]],
+/// [[Cmds.push]], [[Cmds.pop]], [[Cmds.send]], [[Cmds.after]], [[Cmds.focus]], [[Cmds.animate]],
+/// [[Cmds.quit]], [[Cmds.fullscreen]], [[Cmds.scope]], [[Cmds.set_enabled]], [[Cmds.revoke]],
+/// [[Cmds.retire]].
+namespace ui
+
+/// One effect requested by `update`.
+@derive(Copy)
+pub enum Effect<Msg> {
+    /// Immediately feed `msg` into `update` before rendering the frame.
+    Send { msg: Msg },
+    /// Deliver `msg` after `delay_ns` nanoseconds via a one-shot runner timer.
+    After { delay_ns: u64, msg: Msg },
+    /// Move keyboard focus to `key` (`NO_KEY` clears focus).
+    Focus { key: ui.Id },
+    Animate { key: ui.Id, prop: ui.Prop, to: f32, token: ui.motion.Token },
+    /// Exit the runner loop cleanly.
+    Quit,
+    /// Take the window into full screen, or back out of it.
+    Fullscreen,
+    Authority { change: ui.engine.AuthorityChange },
+}
+
+/// Transform the message carried by `Send` or `After` through `wrap`, preserving all other effects.
+@inline
+pub fn Effect.map<Msg, Out>(move e: ui.Effect<Msg>, wrap: |move Msg| -> Out) -> ui.Effect<Out> {
+    let (is_after, delay_ns, payload): (bool, u64, Msg) = match move e {
+        .Send { msg } => (false, 0u64, move msg)
+        .After { delay_ns, msg } => (true, delay_ns, move msg)
+        .Focus { key } => return .Focus { key }
+        .Animate { key, prop, to, token } => return .Animate { key, prop, to, token }
+        .Quit => return .Quit
+        .Fullscreen => return .Fullscreen
+        .Authority { change } => return .Authority { change }
+    }
+    let mapped = wrap(move payload)
+    if is_after { .After { delay_ns, msg: move mapped } } else { .Send { msg: move mapped } }
+}
+
+/// Reusable command sink passed to `ui.App.on(mut s, msg, mut cmds)`.
+/// Matches `draw(s, mut v)` symmetry, stays pure (`from {}`), and supports
+/// zero-allocation steady-state frames for single and multi-effect batches.
+pub struct Cmds<Msg> {
+    priv items: Vec<ui.Effect<Msg>> = []
+}
+
+/// Create an empty command sink without allocating.
+@budget(max_heap_allocs: 0)
+pub fn Cmds.new<Msg>() -> ui.Cmds<Msg> {
+    ui.Cmds<Msg> {}
+}
+
+/// Number of effects pushed in the current `App.on` frame.
+@budget(max_heap_allocs: 0)
+pub fn Cmds.len<Msg>(c: ui.Cmds<Msg>) -> u64 {
+    c.items.len()
+}
+
+/// Whether the current `App.on` frame has pushed no effects.
+@budget(max_heap_allocs: 0)
+pub fn Cmds.is_empty<Msg>(c: ui.Cmds<Msg>) -> bool {
+    c.items.is_empty()
+}
+
+/// Append `effect` to the current event turn.
+pub fn Cmds.push<Msg>(mut c: ui.Cmds<Msg>, move effect: ui.Effect<Msg>) {
+    c.items.push(move effect)
+}
+
+/// Remove and return the most recently pushed effect, or `.None` when empty.
+@budget(max_heap_allocs: 0)
+pub fn Cmds.pop<Msg>(mut c: ui.Cmds<Msg>) -> Option<ui.Effect<Msg>> {
+    try { .Some(c.items.pop()?) } catch { NotFound {} => .None }
+}
+
+/// Remove every queued effect and pass each to `visit` in exact FIFO push order.
+/// Reverses and pops in place so `c`'s backing buffer capacity is preserved across steady-state
+/// frames without allocating a temporary `Vec`. If `visit` unwinds via failure, remaining unvisited
+/// effects are cleared so `c` is never left partially reversed.
+@inline
+pub fn Cmds.drain<Msg>(mut c: ui.Cmds<Msg>, visit: |move ui.Effect<Msg>| -> ()) {
+    let n = c.items.len()
+    if n == 0u64 { return }
+    c.items.reverse()
+    defer { c.items.clear() }
+    for _i in 0..n {
+        let e = c.items.pop() catch { NotFound {} => break }
+        visit(move e)
+    }
+}
+
+/// Dispatch `msg` immediately in the current event turn.
+pub fn Cmds.send<Msg>(mut c: ui.Cmds<Msg>, move msg: Msg) {
+    c.items.push(ui.Effect<Msg>.Send { msg: move msg })
+}
+
+/// Schedule `msg` after `delay` (negative durations clamp to zero).
+pub fn Cmds.after<Msg>(mut c: ui.Cmds<Msg>, delay: std.time.Duration, move msg: Msg) {
+    let delay_ns: u64 = if delay.ns <= 0i64 { 0u64 } else { delay.ns.to_u64() }
+    c.items.push(ui.Effect<Msg>.After { delay_ns, msg: move msg })
+}
+
+/// Move keyboard focus to `key` (`ui.Id.none()` clears focus).
+pub fn Cmds.focus<Msg>(mut c: ui.Cmds<Msg>, key: ui.Id) {
+    c.items.push(ui.Effect<Msg>.Focus { key })
+}
+
+/// Send the animated property `prop` of `key` to `to` using `token`.
+pub fn Cmds.animate<Msg>(mut c: ui.Cmds<Msg>, key: ui.Id, prop: ui.Prop, to: f32, token: ui.motion.Token) {
+    c.items.push(ui.Effect<Msg>.Animate { key, prop, to, token })
+}
+
+/// Exit the runner loop cleanly.
+pub fn Cmds.quit<Msg>(mut c: ui.Cmds<Msg>) {
+    c.items.push(ui.Effect<Msg>.Quit)
+}
+
+/// Take the window into full screen, or back out of it.
+pub fn Cmds.fullscreen<Msg>(mut c: ui.Cmds<Msg>) {
+    c.items.push(ui.Effect<Msg>.Fullscreen)
+}
+
+/// Run `body` with a child command sink and append its effects to `c` in exact FIFO order,
+/// mapping `Send` and `After` payloads through `wrap`. Allocates nothing when `body` emits
+/// no commands. Returns whatever `body` returns (in non-tail positions without an expected type
+/// annotation, annotate `body` or bind `let _: () = ...`).
+@inline
+pub fn Cmds.scope<Msg, Child, R>(mut c: ui.Cmds<Msg>, wrap: |move Child| -> Msg, body: |mut ui.Cmds<Child>| -> R from { body }) -> R {
+    let child = ui.Cmds.new<Child>()
+    let out = body(mut child)
+    if !child.is_empty() {
+        let base_len = c.items.len()
+        let done = false
+        defer {
+            if !done && c.items.len() > base_len { c.items.truncate(base_len) }
+        }
+        c.items.reserve(child.items.len())
+        for e in move child.items {
+            let (is_after, delay_ns, payload): (bool, u64, Child) = match move e {
+                .Send { msg } => (false, 0u64, move msg)
+                .After { delay_ns, msg } => (true, delay_ns, move msg)
+                .Focus { key } => { c.items.push(.Focus { key }); continue }
+                .Animate { key, prop, to, token } => { c.items.push(.Animate { key, prop, to, token }); continue }
+                .Quit => { c.items.push(.Quit); continue }
+                .Fullscreen => { c.items.push(.Fullscreen); continue }
+                .Authority { change } => { c.items.push(.Authority { change }); continue }
+            }
+            let mapped = wrap(move payload)
+            if is_after { c.items.push(.After { delay_ns, msg: move mapped }) }
+            else { c.items.push(.Send { msg: move mapped }) }
+        }
+        done = true
+    }
+    out
+}
+
+namespace ui.engine
+
+/// Explicit lifetime changes take effect in the same update turn, before
+/// subsequent input. Enable cannot override an inherited disabled mark.
+@derive(Copy)
+pub enum AuthorityChange {
+    Enable { id: ui.Id, enabled: bool }
+    Revoke { id: ui.Id }
+    Retire { id: ui.Id }
+}
+
+namespace ui
+
+/// Enables or disables a control by stable identity in the current update turn.
+pub fn Cmds.set_enabled<Msg>(mut c: ui.Cmds<Msg>, id: ui.Id, enabled: bool) {
+    c.items.push(ui.Effect<Msg>.Authority { change: ui.engine.AuthorityChange.Enable { id, enabled } })
+}
+
+/// Revokes outstanding input routes for a control's subtree while preserving enablement.
+pub fn Cmds.revoke<Msg>(mut c: ui.Cmds<Msg>, id: ui.Id) {
+    c.items.push(ui.Effect<Msg>.Authority { change: ui.engine.AuthorityChange.Revoke { id } })
+}
+
+/// Retires a control's subtree and cancels its outstanding work in the current update turn.
+pub fn Cmds.retire<Msg>(mut c: ui.Cmds<Msg>, id: ui.Id) {
+    c.items.push(ui.Effect<Msg>.Authority { change: ui.engine.AuthorityChange.Retire { id } })
+}

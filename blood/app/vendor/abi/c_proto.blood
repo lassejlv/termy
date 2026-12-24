@@ -1,0 +1,828 @@
+/// C11 prototypes: an `extern service` op, an `@export` function or a C callback, spelled parameter by
+/// parameter (views, slices, `CFn`, handles, `Option`, out-sinks) and checked against `compiler/check/foreign.blood`.
+namespace abi
+
+/// Maximum `u8` callback and `ffi_ctx` parameter index mirrored from `compiler/check/foreign.blood`.
+priv const MAX_FOREIGN_INDEX: u64 = 255
+
+/// Emits a deduplicated compile-time guard refusing compilers without native `_Float16` (such as
+/// MSVC `cl.exe`) whenever a C prototype crosses `f16` or `simd<f16, N>` by value (scalar,
+/// `@repr(transparent)` wrapper, or `@repr(C)` aggregate / HFA). Memory-only structs, pointers,
+/// `mut f16`, and slices keep `typedef uint16_t blood_f16;` without emitting this guard.
+priv fn emit_f16_by_value_guard(mut pre: Prelude) {
+    if pre.seen.insert("blood_f16_abi_checked") {
+        pre.text.push("#ifndef blood_f16_abi_checked\n#define blood_f16_abi_checked 1\n#if !defined(__clang__) && !defined(__FLT16_MANT_DIG__)\n#error \"by-value blood_f16 prototypes require native _Float16 support (Clang or GCC 12+)\"\n#endif\n#endif\n")
+    }
+}
+
+priv fn f16_enqueue_ty(
+    s: std.meta.Schema, ty: std.meta.Ty, depth: u32,
+    memo: std.Map<u64, bool>, mut best: std.Map<u64, u32>, mut buckets: Vec<Vec<u64>>,
+) -> bool {
+    let cur = ty
+    let d = depth
+    loop {
+        if d >= SPELL_DEPTH { break false }
+        match std.meta.ty_node(s, cur) {
+            std.meta.TyNode.Scalar { kind: std.meta.Scalar.F16 } => break true
+            std.meta.TyNode.Simd { lane: std.meta.Scalar.F16, .. } => break true
+            std.meta.TyNode.Array { elem, .. } => {
+                cur = elem
+                d = d + 1u32
+            }
+            std.meta.TyNode.Named { def, args } => {
+                let nd = d + 1u32
+                if args.len() != 0 || nd + 1u32 >= SPELL_DEPTH { break false }
+                if !(memo.get_cloned(def.id) ?? true) { break false }
+                if (best.get_cloned(def.id) ?? SPELL_DEPTH) > nd {
+                    best.insert(def.id, nd)
+                    buckets[nd.to_u64()].push(def.id)
+                }
+                break false
+            }
+            _ => break false
+        }
+    }
+}
+
+priv fn f16_bfs(s: std.meta.Schema, start: std.meta.Def, start_dist: u32, memo: std.Map<u64, bool>) -> bool {
+    if start_dist + 1u32 >= SPELL_DEPTH { return false }
+    if !(memo.get_cloned(start.id) ?? true) { return false }
+    let buckets: Vec<Vec<u64>> = []
+    for _ in 0u32..SPELL_DEPTH { buckets.push([]) }
+    let best = std.Map.new<u64, u32>()
+    best.insert(start.id, start_dist)
+    buckets[start_dist.to_u64()].push(start.id)
+    let limit = SPELL_DEPTH - 1u32
+    for d in start_dist..limit {
+        let layer = std.mem.take(mut buckets[d.to_u64()])
+        for id in layer {
+            if (best.get_cloned(id) ?? SPELL_DEPTH) < d { continue }
+            let next_d = d + 1u32
+            let hit: bool = try {
+                match crossing(s, std.meta.Def { id }, "")? {
+                    Crossing.Wrapper { field: wf, .. } => f16_enqueue_ty(s, field_ty(wf), next_d, memo, mut best, mut buckets)
+                    Crossing.Struct { fields, .. } => {
+                        for f in fields {
+                            if f16_enqueue_ty(s, field_ty(f), next_d, memo, mut best, mut buckets) { break true }
+                        } else { false }
+                    }
+                    Crossing.Tagged { variants, .. } => {
+                        let found = false
+                        for v in variants {
+                            for f in v.fields {
+                                if f16_enqueue_ty(s, field_ty(f), next_d, memo, mut best, mut buckets) {
+                                    found = true
+                                    break
+                                }
+                            }
+                            if found { break }
+                        }
+                        found
+                    }
+                    Crossing.Int { .. } | Crossing.EnumHandle { .. } => false
+                }
+            } catch {
+                std.meta.Refused { .. } => false
+            }
+            if hit { return true }
+        }
+    }
+    false
+}
+
+priv fn def_contains_f16(s: std.meta.Schema, def: std.meta.Def, mut pre: Prelude) -> bool {
+    if pre.f16_memo.get_cloned(def.id) is .Some(found) { return found }
+    let found = f16_bfs(s, def, 0u32, pre.f16_memo)
+    pre.f16_memo.insert(def.id, found)
+    found
+}
+
+priv fn ty_contains_f16(s: std.meta.Schema, ty: std.meta.Ty, mut pre: Prelude) -> bool {
+    let cur = ty
+    let d: u32 = 0u32
+    loop {
+        if d >= SPELL_DEPTH { break false }
+        match std.meta.ty_node(s, cur) {
+            std.meta.TyNode.Scalar { kind: std.meta.Scalar.F16 } => break true
+            std.meta.TyNode.Simd { lane: std.meta.Scalar.F16, .. } => break true
+            std.meta.TyNode.Array { elem, .. } => {
+                cur = elem
+                d = d + 1u32
+            }
+            std.meta.TyNode.Named { def, args } => {
+                if args.len() != 0 { break false }
+                break f16_bfs(s, def, d + 1u32, pre.f16_memo)
+            }
+            _ => break false
+        }
+    }
+}
+
+priv fn spell_value_param(c_ty: str, name: str, conv: std.meta.Convention) -> str fails { std.meta.Refused } {
+    let sep: str = if c_ty.ends_with("*") { "" } else { " " }
+    match conv {
+        std.meta.Convention.Read => "${c_ty}${sep}${name}"
+        std.meta.Convention.Inout => "${c_ty}${sep}*${name}"
+        std.meta.Convention.Move => fail refuse(name, "`${c_ty}` crosses by view or `mut`, not `move`")
+    }
+}
+
+priv struct CDecl {
+    priv text: str
+    /// True when the outermost operator applied to `text` is a pointer `*` (possibly `const`).
+    /// Postfix `[N]` and `(P...)` bind tighter than prefix `*`, so appending one wraps in `(...)`.
+    priv is_ptr: bool
+}
+
+priv fn c_decl_ptr(d: CDecl, is_const: bool) -> CDecl {
+    let prefix: str = if is_const { "*const " } else { "*" }
+    CDecl { text: "${prefix}${d.text}", is_ptr: true }
+}
+
+priv fn c_decl_postfix(d: CDecl, suffix: str) -> CDecl {
+    if d.is_ptr {
+        CDecl { text: "(${d.text})${suffix}", is_ptr: false }
+    } else {
+        CDecl { text: "${d.text}${suffix}", is_ptr: false }
+    }
+}
+
+priv fn join_c_decl(base: str, decl: str) -> str {
+    if base.ends_with("*") { "${base}${decl}" } else { "${base} ${decl}" }
+}
+
+priv fn join_c_leaf(base: str, is_const: bool, decl: str) -> str {
+    if base.ends_with("*") {
+        if is_const { "${base}const ${decl}" } else { "${base}${decl}" }
+    } else {
+        if is_const { "const ${base} ${decl}" } else { "${base} ${decl}" }
+    }
+}
+
+priv fn spell_binder_param_at(s: std.meta.Schema, b: std.meta.Binder, idx: u64, mut pre: Prelude, depth: u32, mut active: AbiWalk) -> (str, bool) fails { std.meta.Refused } {
+    let (conv, ty) = match b {
+        std.meta.Binder.View { ty } => (std.meta.Convention.Read, ty)
+        std.meta.Binder.Mut { ty } => (std.meta.Convention.Inout, ty)
+        std.meta.Binder.Move { ty } => (std.meta.Convention.Move, ty)
+    }
+    let pname = "a${idx}"
+    if is_ctx_handle(s, ty) {
+        if !(conv is std.meta.Convention.Read) { fail refuse(pname, "callback context handle crosses only by view") }
+        let sp = spell_ty(s, ty, Dialect.C, pname, mut pre)?
+        return ("${sp.base} ${pname}", true)
+    }
+    let ps = std.meta.ParamSig { name: pname.clone(), ty, convention: conv, attrs: [], refined: Option.None }
+    let spelled = spell_param_at(s, ps, ProtoKind.Callback, mut pre, depth, mut active)?
+    (spelled, false)
+}
+
+priv fn spell_fn_params(
+    s: std.meta.Schema, params: Vec<std.meta.Binder>, field: str,
+    mut pre: Prelude, d: u32, mut active: AbiWalk,
+) -> str fails { std.meta.Refused } {
+    let plist: str = ""
+    let has_ctx = false
+    for i in 0..params.len() {
+        let (sp, is_ctx) = spell_binder_param_at(s, params[i], i, mut pre, d, mut active)?
+        if is_ctx {
+            if has_ctx { fail refuse(field, "callback may take at most one `ffi_ctx` handle") }
+            if i > MAX_FOREIGN_INDEX { fail refuse(field, "callback `ffi_ctx` handle parameter index ${i} exceeds the ${MAX_FOREIGN_INDEX} limit") }
+            has_ctx = true
+        }
+        if i > 0 { plist.push(", ") }
+        plist.push(sp)
+    }
+    if plist == "" { plist = "void" }
+    plist
+}
+
+/// Spell a function declarator `head(params...)` wrapped around its C11 return type so callbacks
+/// returning `CFn<fn(...)>` or nested pointer/array declarators keep their exact C11 type.
+priv fn spell_fn_decl(
+    s: std.meta.Schema, params: Vec<std.meta.Binder>, ret_ty: std.meta.Ty, head: CDecl,
+    field: str, mut pre: Prelude, depth: u32, mut active: AbiWalk,
+) -> str fails { std.meta.Refused } {
+    let d = next_depth(depth, field)?
+    let prev_cb = active.cb_depth
+    active.cb_depth = d
+    defer { active.cb_depth = prev_cb }
+    let plist = spell_fn_params(s, params, field, mut pre, d, mut active)?
+    spell_ret_decl(s, ret_ty, ProtoKind.Callback, c_decl_postfix(head, "(${plist})"), mut pre, d, mut active)?
+}
+
+/// Validate a retained `fn` or closure type inside a pointer/callback pointee with a scratch prelude
+/// so `blood_f16_abi_checked` / `blood_cfn_t` do not leak into enclosing struct layout checks.
+priv fn check_fn_c_names_seen(
+    s: std.meta.Schema, params: Vec<std.meta.Binder>, ret_ty: std.meta.Ty,
+    field: str, depth: u32, mut active: AbiWalk,
+) fails { std.meta.Refused } {
+    let scratch = prelude_new()
+    let _ = spell_fn_decl(s, params, ret_ty, CDecl { text: "_cb", is_ptr: false }, field, mut scratch, depth, mut active)?
+}
+
+/// Spell a `CFn<F>` parameter (typed `R (*name)(P...)` when `F` is `fn`/`closure`, or `blood_cfn_t`).
+priv fn spell_cfn_param(s: std.meta.Schema, arg: std.meta.Ty, name: str, conv: std.meta.Convention, mut pre: Prelude, depth: u32, mut active: AbiWalk) -> str fails { std.meta.Refused } {
+    match std.meta.ty_node(s, arg) {
+        std.meta.TyNode.Fn { ty } => {
+            let inner = CDecl { text: name.clone(), is_ptr: false }
+            let base = if conv is std.meta.Convention.Inout { c_decl_ptr(inner, false) } else { inner }
+            spell_fn_decl(s, ty.params, ty.ret, c_decl_ptr(base, false), name, mut pre, depth, mut active)?
+        }
+        std.meta.TyNode.Closure { ty } => {
+            let inner = CDecl { text: name.clone(), is_ptr: false }
+            let base = if conv is std.meta.Convention.Inout { c_decl_ptr(inner, false) } else { inner }
+            spell_fn_decl(s, ty.params, ty.ret, c_decl_ptr(base, false), name, mut pre, depth, mut active)?
+        }
+        _ => {
+            check_c_names_seen(s, arg, name, 0, mut active)?
+            emit_cfn_prelude(mut pre)
+            if conv is std.meta.Convention.Inout { "blood_cfn_t *${name}" } else { "blood_cfn_t ${name}" }
+        }
+    }
+}
+
+priv fn spell_handle_param(base: str, name: str, conv: std.meta.Convention, linear: bool, kind: ProtoKind) -> str fails { std.meta.Refused } {
+    let sep: str = if base.ends_with("*") { "" } else { " " }
+    if conv is std.meta.Convention.Inout {
+        if linear { fail refuse(name, "a linear handle crosses by view or `move`, not `mut`") }
+        if kind is ProtoKind.Callback { fail refuse(name, "a C callback cannot take a `mut` handle out-parameter") }
+        "${base}${sep}*${name}"
+    } else {
+        "${base}${sep}${name}"
+    }
+}
+
+priv fn spell_option_param(
+    s: std.meta.Schema, inner: std.meta.Ty, name: str,
+    conv: std.meta.Convention, kind: ProtoKind, mut pre: Prelude, depth: u32, mut active: AbiWalk,
+) -> str fails { std.meta.Refused } {
+    if kind is ProtoKind.Export && conv is std.meta.Convention.Inout {
+        fail refuse(name, "`@export` refuses nullable `mut Option<T>`")
+    }
+    let std.meta.TyNode.Named { def, args } = std.meta.ty_node(s, inner) else {
+        fail refuse(name, "`Option` parameter requires a handle, `CStr`, `CFn`, `Ptr`, or `@repr(C)` type")
+    }
+    let info = std.meta.def_info(s, def)
+    let p = info.path.clone()
+    let def_name = info.name.clone()
+    if args.len() == 1 && is_cfn_path(p) {
+        if conv is std.meta.Convention.Inout && kind is ProtoKind.Callback {
+            fail refuse(name, "a C callback cannot take a `mut` handle out-parameter")
+        }
+        return spell_cfn_param(s, args[0], name, conv, mut pre, depth, mut active)?
+    }
+    if args.len() == 1 && (is_ptr_path(p) || is_mut_ptr_path(p)) {
+        let sp = spell_generic_ptr_seen(s, p, args[0], Dialect.C, name, mut pre, depth, mut active)?
+        return spell_handle_param(sp.base, name, conv, false, kind)?
+    }
+    if args.len() != 0 { fail refuse(name, "`Option` parameter requires a concrete type") }
+    if is_cstr_path(p) {
+        return spell_handle_param("const char *", name, conv, false, kind)?
+    }
+    shader_check_ident(Dialect.C, def_name, "type name", name)?
+    match crossing(s, def, name)? {
+        Crossing.EnumHandle { linear } => {
+            let sp = spell_named(s, def, args, Dialect.C, name, mut pre)?
+            spell_handle_param(sp.base, name, conv, linear, kind)?
+        }
+        Crossing.Wrapper { linear, field: wf, .. } if is_handle_wrapper(s, wf) => {
+            let sp = spell_named(s, def, args, Dialect.C, name, mut pre)?
+            spell_handle_param(sp.base, name, conv, linear, kind)?
+        }
+        Crossing.Struct | Crossing.Tagged | Crossing.Wrapper => {
+            let fk = flat_nominal(s, def, param_flow(kind), name, 0, mut active)?
+            let sp = spell_named_checked(s, def, args, Dialect.C, name, mut pre)?
+            match conv {
+                std.meta.Convention.Read => "const ${c_ptr_base(s, inner, sp.base)?} *${name}"
+                std.meta.Convention.Inout => {
+                    check_writable_flat(fk, name, "`mut Option<${sp.base}>`")?
+                    "${c_ptr_base(s, inner, sp.base)?} *${name}"
+                }
+                std.meta.Convention.Move => fail refuse(name, "`Option<${sp.base}>` cannot cross by `move`")
+            }
+        }
+        Crossing.Int => fail refuse(name, "`Option` over an integer enum has no C nullable representation")
+    }
+}
+
+priv fn spell_named_param(
+    s: std.meta.Schema, def: std.meta.Def, args: Vec<std.meta.Ty>,
+    name: str, conv: std.meta.Convention, kind: ProtoKind, mut pre: Prelude, depth: u32, mut active: AbiWalk,
+) -> str fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, def)
+    let p = info.path.clone()
+    let def_name = info.name.clone()
+    if args.len() == 0 && is_cstr_path(p) {
+        if kind is ProtoKind.Export && conv is std.meta.Convention.Inout {
+            fail refuse(name, "`@export` refuses a mutable `CStr`")
+        }
+        return spell_handle_param("const char *", name, conv, false, kind)?
+    }
+    if args.len() == 0 && target_int_c_type(p) is .Some((cty, _)) {
+        if kind is ProtoKind.Callback { fail refuse(name, "target-sized C integer `${p}` cannot cross on C callbacks") }
+        if kind is ProtoKind.Export && conv is std.meta.Convention.Inout {
+            fail refuse(name, "`@export` refuses a mutable target-sized C integer `${p}`")
+        }
+        emit_target_int_prelude(mut pre, cty)
+        return if conv is std.meta.Convention.Inout { "${cty} *${name}" } else { "${cty} ${name}" }
+    }
+    if args.len() == 1 && is_cfn_path(p) {
+        if conv is std.meta.Convention.Inout && kind is ProtoKind.Callback {
+            fail refuse(name, "a C callback cannot take a `mut` handle out-parameter")
+        }
+        return spell_cfn_param(s, args[0], name, conv, mut pre, depth, mut active)?
+    }
+    if args.len() == 1 && (is_ptr_path(p) || is_mut_ptr_path(p)) {
+        let sp = spell_generic_ptr_seen(s, p, args[0], Dialect.C, name, mut pre, depth, mut active)?
+        return spell_handle_param(sp.base, name, conv, false, kind)?
+    }
+    if args.len() == 0 && is_bytes_path(p) {
+        if !(kind is ProtoKind.Extern) { fail refuse(name, "`mut Bytes` out-sink is only permitted on `extern service` ops, not `@export` or callbacks") }
+        if !(conv is std.meta.Convention.Inout) { fail refuse(name, "`Bytes` crosses as a `mut Bytes` out-sink; pass `[u8]` via `.view_of()` for input") }
+        emit_bytes_prelude(mut pre); return "blood_bytes_t *${name}"
+    }
+    if args.len() == 0 && is_strpool_path(p) {
+        if !(kind is ProtoKind.Extern) { fail refuse(name, "`mut StringPool` out-sink is only permitted on `extern service` ops, not `@export` or callbacks") }
+        if !(conv is std.meta.Convention.Inout) { fail refuse(name, "`StringPool` crosses only as a `mut StringPool` out-sink") }
+        emit_strpool_prelude(mut pre); return "blood_strpool_t *${name}"
+    }
+    if args.len() == 1 && p == "std.Vec" {
+        if !(kind is ProtoKind.Extern) { fail refuse(name, "`Vec<T>` is only permitted on `extern service` ops, not `@export` or callbacks") }
+        if std.meta.ty_node(s, args[0]) is std.meta.TyNode.Str {
+            if !(conv is std.meta.Convention.Read) { fail refuse(name, "`Vec<str>` crosses only by view as a `const char *const *` argv array") }
+            return "const char *const *${name}"
+        }
+        if !(conv is std.meta.Convention.Inout) { fail refuse(name, "`Vec<T>` crosses as a `mut Vec<T>` out-sink; pass `[T]` via `.view_of()` for input") }
+        let (elem, tag) = spell_vec_elem(s, args[0], name, mut pre)?
+        emit_vec_prelude(mut pre, elem, tag); return "blood_vec_${tag} *${name}"
+    }
+    if args.len() == 1 && p == "std.Option" { return spell_option_param(s, args[0], name, conv, kind, mut pre, depth, mut active)? }
+    if args.len() != 0 { fail refuse(name, "`${def_name}` is generic, and a C declaration needs a concrete type") }
+    shader_check_ident(Dialect.C, def_name.clone(), "type name", name)?
+    match crossing(s, def, name)? {
+        Crossing.EnumHandle { linear } => {
+            let sp = spell_named(s, def, args, Dialect.C, name, mut pre)?
+            if kind is ProtoKind.Export && conv is std.meta.Convention.Inout {
+                fail refuse(name, "`@export` refuses a mutable enum handle")
+            }
+            spell_handle_param(sp.base, name, conv, linear, kind)?
+        }
+        Crossing.Struct | Crossing.Tagged => {
+            let rec_fk = flat_nominal(s, def, param_flow(kind), name, 0, mut active)?
+            let sp = spell_named_checked(s, def, args, Dialect.C, name, mut pre)?
+            match conv {
+                std.meta.Convention.Read => "const ${c_ptr_named(s, def, sp.base)?} *${name}"
+                std.meta.Convention.Inout => {
+                    check_writable_flat(rec_fk, name, "`mut ${sp.base}`")?
+                    "${c_ptr_named(s, def, sp.base)?} *${name}"
+                }
+                std.meta.Convention.Move => {
+                    if def_contains_f16(s, def, mut pre) { emit_f16_by_value_guard(mut pre) }
+                    "${sp.base} ${name}"
+                }
+            }
+        }
+        Crossing.Wrapper { linear, field: wf, .. } => {
+            if wrapper_is_array(s, wf) { fail refuse(name, "array `@repr(transparent)` wrapper decays in C parameters; wrap it in a `@repr(C)` struct") }
+            if is_handle_wrapper(s, wf) {
+                let sp = spell_named(s, def, args, Dialect.C, name, mut pre)?
+                spell_handle_param(sp.base, name, conv, linear, kind)?
+            } else {
+                if linear { fail refuse(name, "linear wrapper `${def_name}` cannot cross C") }
+                let wfk = flat_nominal(s, def, param_flow(kind), name, 0, mut active)?
+                let sp = spell_named_checked(s, def, args, Dialect.C, name, mut pre)?
+                if conv is std.meta.Convention.Inout {
+                    check_writable_flat(wfk, name, "`mut ${sp.base}`")?
+                    "${sp.base} *${name}"
+                } else {
+                    if ty_contains_f16(s, field_ty(wf), mut pre) { emit_f16_by_value_guard(mut pre) }
+                    "${sp.base} ${name}"
+                }
+            }
+        }
+        Crossing.Int => {
+            let sp = spell_named(s, def, args, Dialect.C, name, mut pre)?
+            spell_value_param(sp.base, name, conv)?
+        }
+    }
+}
+
+priv fn is_byte_slice(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    match std.meta.ty_node(s, ty) {
+        std.meta.TyNode.Slice { elem } => std.meta.ty_node(s, elem) is std.meta.TyNode.Scalar { kind: std.meta.Scalar.U8 }
+        _ => false
+    }
+}
+
+priv fn spell_param_at(s: std.meta.Schema, p: std.meta.ParamSig, kind: ProtoKind, mut pre: Prelude, depth: u32, mut active: AbiWalk) -> str fails { std.meta.Refused } {
+    if !c_ident_ok(p.name) { fail refuse(p.name, "parameter name `${p.name}` is not a valid C identifier") }
+    let ty = match p.refined {
+        .Some(rf) => {
+            if !(kind is ProtoKind.Extern) {
+                fail refuse(p.name, "refined parameter `${p.name}` cannot cross from C on `@export` or callbacks")
+            }
+            if !(p.convention is std.meta.Convention.Read) {
+                fail refuse(p.name, "refined parameter `${p.name}` crosses only by view (not `mut` or `move`)")
+            }
+            rf.base
+        }
+        .None => p.ty
+    }
+    match std.meta.ty_node(s, ty) {
+        std.meta.TyNode.Bool => spell_value_param("bool", p.name, p.convention)?
+        std.meta.TyNode.Scalar { kind: k } => {
+            let sp = spell_scalar(k, Dialect.C, p.name, mut pre)?
+            if k is std.meta.Scalar.F16 && p.convention is std.meta.Convention.Read { emit_f16_by_value_guard(mut pre) }
+            spell_value_param(sp.base, p.name, p.convention)?
+        }
+        std.meta.TyNode.Simd => fail refuse(p.name, "a SIMD parameter needs a `@repr(C)` record or a slice")
+        std.meta.TyNode.Str | std.meta.TyNode.View { .. } => fail refuse(p.name, ABI_STR_GUIDANCE)
+        std.meta.TyNode.Slice { elem } => {
+            if p.convention is std.meta.Convention.Move { fail refuse(p.name, "slices cross by view or `mut`, not `move`") }
+            if kind is ProtoKind.Extern && is_byte_slice(s, elem) {
+                if p.convention is std.meta.Convention.Inout { fail refuse(p.name, "`[[u8]]` iovecs cross only by view") }
+                emit_iovec_prelude(mut pre)
+                return "const blood_iovec_t *${p.name}_ptr, int32_t ${p.name}_len"
+            }
+            if kind is ProtoKind.Extern && std.meta.ty_node(s, elem) is std.meta.TyNode.Str {
+                if p.convention is std.meta.Convention.Inout { fail refuse(p.name, "`[str]` argv crosses only by view") }
+                return "const char *const *${p.name}"
+            }
+            if std.meta.ty_node(s, elem) is std.meta.TyNode.Named { def, args } && args.len() == 0
+                && crossing(s, def, p.name)? is Crossing.Wrapper { field: wf, .. } && wrapper_is_array(s, wf) {
+                fail refuse(p.name, "slice element type cannot be a C array; wrap it in a `@repr(C)` struct")
+            }
+            let fk = flat_ty_seen(s, elem, param_flow(kind), p.name, 0, mut active)?
+            if p.convention is std.meta.Convention.Inout { check_writable_flat(fk, p.name, "writable slice `mut [T]`")? }
+            let sp = spell_ty_checked(s, elem, Dialect.C, p.name, mut pre)?
+            if sp.suffix != "" { fail refuse(p.name, "slice element type cannot be a C array; wrap it in a `@repr(C)` struct") }
+            let ptr_ty = spell_ptr_to(sp.base, !(p.convention is std.meta.Convention.Inout))
+            "${ptr_ty}${p.name}_ptr, size_t ${p.name}_len"
+        }
+        std.meta.TyNode.Fn { ty: fty } => {
+            if !(kind is ProtoKind.Extern) { fail refuse(p.name, "a C callback parameter is only permitted on `extern service` ops (no nested callbacks)") }
+            if !(p.convention is std.meta.Convention.Read) { fail refuse(p.name, "a C callback crosses only by view") }
+            let head = c_decl_ptr(CDecl { text: p.name.clone(), is_ptr: false }, false)
+            spell_fn_decl(s, fty.params, fty.ret, head, p.name, mut pre, depth, mut active)?
+        }
+        std.meta.TyNode.Closure { ty: cty } => {
+            if !(kind is ProtoKind.Extern) { fail refuse(p.name, "a C callback parameter is only permitted on `extern service` ops (no nested callbacks)") }
+            if !(p.convention is std.meta.Convention.Read) { fail refuse(p.name, "a C callback crosses only by view") }
+            let head = c_decl_ptr(CDecl { text: p.name.clone(), is_ptr: false }, false)
+            spell_fn_decl(s, cty.params, cty.ret, head, p.name, mut pre, depth, mut active)?
+        }
+        std.meta.TyNode.Named { def, args } => spell_named_param(s, def, args, p.name, p.convention, kind, mut pre, depth, mut active)?
+        _ => fail refuse(p.name, "parameter type has no C ABI crossing")
+    }
+}
+
+priv fn spell_ptr_ret_decl(
+    s: std.meta.Schema, p: str, arg: std.meta.Ty, decl: CDecl,
+    mut pre: Prelude, depth: u32, mut active: AbiWalk,
+) -> str fails { std.meta.Refused } {
+    if is_cfn_path(p) {
+        match std.meta.ty_node(s, arg) {
+            std.meta.TyNode.Fn { ty } => {
+                return spell_fn_decl(s, ty.params, ty.ret, c_decl_ptr(decl, false), "return", mut pre, depth, mut active)?
+            }
+            std.meta.TyNode.Closure { ty } => {
+                return spell_fn_decl(s, ty.params, ty.ret, c_decl_ptr(decl, false), "return", mut pre, depth, mut active)?
+            }
+            _ => {
+                check_c_names_seen(s, arg, "return", 0, mut active)?
+                emit_cfn_prelude(mut pre)
+                return join_c_decl("blood_cfn_t", decl.text)
+            }
+        }
+    }
+    spell_c_decl(s, arg, c_decl_ptr(decl, false), is_ptr_path(p), false, "return", mut pre, 0, mut active)?
+}
+
+priv fn spell_ret_decl(
+    s: std.meta.Schema, ty: std.meta.Ty, kind: ProtoKind, decl: CDecl,
+    mut pre: Prelude, depth: u32, mut active: AbiWalk,
+) -> str fails { std.meta.Refused } {
+    match std.meta.ty_node(s, ty) {
+        std.meta.TyNode.Unit => join_c_decl("void", decl.text)
+        std.meta.TyNode.Bool => join_c_decl("bool", decl.text)
+        std.meta.TyNode.Scalar { kind: k } => {
+            let sp = spell_scalar(k, Dialect.C, "return", mut pre)?
+            if k is std.meta.Scalar.F16 { emit_f16_by_value_guard(mut pre) }
+            join_c_decl(sp.base, decl.text)
+        }
+        std.meta.TyNode.Simd => fail refuse("return", "a SIMD result needs a `@repr(C)` record")
+        std.meta.TyNode.Named { def, args } => {
+            let p = std.meta.def_info(s, def).path
+            if args.len() == 0 && is_cstr_path(p) { return join_c_decl("const char *", decl.text) }
+            if args.len() == 0 && target_int_c_type(p) is .Some((cty, _)) {
+                if kind is ProtoKind.Callback { fail refuse("return", "target-sized C integer `${p}` cannot cross on C callbacks") }
+                emit_target_int_prelude(mut pre, cty)
+                return join_c_decl(cty, decl.text)
+            }
+            if args.len() == 1 && (is_cfn_path(p) || is_ptr_path(p) || is_mut_ptr_path(p)) {
+                return spell_ptr_ret_decl(s, p, args[0], decl, mut pre, depth, mut active)?
+            }
+            if args.len() == 1 && p == "std.Option" {
+                match std.meta.ty_node(s, args[0]) {
+                    std.meta.TyNode.Str => if kind is ProtoKind.Extern { join_c_decl("const char *", decl.text) }
+                        else { fail refuse("return", "`@export` cannot return `Option<str>`") }
+                    std.meta.TyNode.Named { def: inner, args: inner_args } => {
+                        let ip = std.meta.def_info(s, inner).path
+                        if inner_args.len() == 0 && is_cstr_path(ip) { return join_c_decl("const char *", decl.text) }
+                        if inner_args.len() == 1 && (is_cfn_path(ip) || is_ptr_path(ip) || is_mut_ptr_path(ip)) {
+                            return spell_ptr_ret_decl(s, ip, inner_args[0], decl, mut pre, depth, mut active)?
+                        }
+                        if inner_args.len() != 0 {
+                            fail refuse("return", "`Option` return requires a `@repr(transparent)` handle or `str`")
+                        }
+                        match crossing(s, inner, "return")? {
+                            Crossing.EnumHandle { .. } => join_c_decl(spell_named(s, inner, inner_args, Dialect.C, "return", mut pre)?.base, decl.text)
+                            Crossing.Wrapper { field: wf, .. } => {
+                                if !is_handle_wrapper(s, wf) {
+                                    fail refuse("return", "`Option` return requires a `u64` `@repr(transparent)` handle or `str`")
+                                }
+                                join_c_decl(spell_named(s, inner, inner_args, Dialect.C, "return", mut pre)?.base, decl.text)
+                            }
+                            _ => fail refuse("return", "`Option` return requires a `@repr(transparent)` handle or `str`")
+                        }
+                    }
+                    _ => fail refuse("return", "`Option` return requires a `@repr(transparent)` handle or `str`")
+                }
+            } else {
+                if args.len() == 0 {
+                    match crossing(s, def, "return")? {
+                        Crossing.EnumHandle { .. } => ()
+                        Crossing.Wrapper { field: wf, .. } => {
+                            if wrapper_is_array(s, wf) {
+                                fail refuse("return", "C cannot return an array `@repr(transparent)` wrapper; wrap it in a `@repr(C)` struct")
+                            }
+                            if !is_handle_wrapper(s, wf) { let _ = flat_nominal(s, def, ret_flow(kind), "return", 0, mut active)? }
+                        }
+                        _ => { let _ = flat_nominal(s, def, ret_flow(kind), "return", 0, mut active)? }
+                    }
+                    if def_contains_f16(s, def, mut pre) { emit_f16_by_value_guard(mut pre) }
+                }
+                join_c_decl(spell_named_checked(s, def, args, Dialect.C, "return", mut pre)?.base, decl.text)
+            }
+        }
+        std.meta.TyNode.Str | std.meta.TyNode.View { .. } => fail refuse("return", ABI_STR_GUIDANCE)
+        _ => fail refuse("return", "return type has no C ABI crossing; use a `mut` out-sink parameter for variable-length output")
+    }
+}
+
+priv fn check_fails(s: std.meta.Schema, fails: Vec<std.meta.Def>, ret: std.meta.Ty, kind: ProtoKind, sym: str, cb_forwards: bool) fails { std.meta.Refused } {
+    if cb_forwards {
+        if fails.len() == 0 { fail refuse(sym, "a failing C callback requires the op to declare a `fails` row") }
+        return
+    }
+    if fails.len() == 0 { return }
+    if !(kind is ProtoKind.Extern) { fail refuse(sym, "exported C functions cannot fail") }
+    if fails.len() != 1 { fail refuse(sym, "an extern C op may carry at most one errno error type") }
+    let signed_ret = match std.meta.ty_node(s, ret) {
+        std.meta.TyNode.Scalar { kind: std.meta.Scalar.I32 | std.meta.Scalar.I64 } => true
+        std.meta.TyNode.Named { def, args } if args.len() == 0 => match target_int_c_type(std.meta.def_info(s, def).path) {
+            .Some((_, signed)) => signed
+            .None => crossing(s, def, "return")? is Crossing.Int { int: std.meta.Scalar.I32 | std.meta.Scalar.I64, .. }
+        }
+        _ => false
+    }
+    if !signed_ret { fail refuse(sym, "a failing extern C op must return `i32` or `i64` for errno") }
+    let ok = match std.meta.def_info(s, fails[0]).shape {
+        std.meta.DefShape.Struct { linear: false, fields } =>
+            fields.len() == 1 && std.meta.ty_node(s, fields[0].ty) is std.meta.TyNode.Scalar { kind: std.meta.Scalar.I32 }
+        _ => false
+    }
+    if !ok { fail refuse(sym, "an extern C op's error type must be a struct with a single `i32` field") }
+}
+
+/// Whether `ty` reaches a bare function or closure through `Ptr`, `MutPtr`, or fixed-size
+/// array layers without passing through an explicit `CFn<F>`. Fails closed on synthetic cycles.
+priv fn c_data_ptr_has_bare_fn(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    let cur = ty
+    let seen = std.Set.new<u64>()
+    loop {
+        if !seen.insert(cur.id) { return true }
+        match std.meta.ty_node(s, cur) {
+            std.meta.TyNode.Fn { .. } | std.meta.TyNode.Closure { .. } => return true
+            std.meta.TyNode.Array { elem, .. } => { cur = elem }
+            std.meta.TyNode.Named { def, args } if args.len() == 1 => {
+                let p = std.meta.def_info(s, def).path
+                if is_ptr_path(p) || is_mut_ptr_path(p) { cur = args[0] }
+                else { return false }
+            }
+            _ => return false
+        }
+    }
+}
+
+/// Build and validate a C11 declaration inside-out around `head` for a `Ptr`/`MutPtr` pointee `ty`
+/// (qualified by `initial_const`), handling arbitrary interleavings of fixed arrays, `std.ffi.Ptr`,
+/// `std.ffi.MutPtr`, and typed `std.ffi.CFn`. Validation runs inline in the same pass as spelling
+/// so nested `Ptr<CFn<fn() -> ...>>` chains are spelled once rather than re-walked through
+/// `check_c_names_seen` at every level. When `top_unit_byte` is true, an unnested `()` leaf spells
+/// `uint8_t` (for `@c_symbol` `Ptr<()>` data globals); nested `()` spells `void`. Opaque
+/// `CFn<Marker>` markers are validated via `check_c_names_seen` and spell `blood_cfn_t`.
+priv fn spell_c_decl(
+    s: std.meta.Schema, ty: std.meta.Ty, head: CDecl, initial_const: bool, top_unit_byte: bool,
+    field: str, mut pre: Prelude, depth: u32, mut active: AbiWalk,
+) -> str fails { std.meta.Refused } {
+    let prev_ptr = active.ptr_gen
+    active.ptr_gen = prev_ptr + 1
+    let out = spell_c_decl_inner(s, ty, head, initial_const, top_unit_byte, field, mut pre, depth, mut active)?
+    active.ptr_gen = prev_ptr
+    out
+}
+
+priv fn spell_c_decl_inner(
+    s: std.meta.Schema, ty: std.meta.Ty, head: CDecl, initial_const: bool, top_unit_byte: bool,
+    field: str, mut pre: Prelude, depth: u32, mut active: AbiWalk,
+) -> str fails { std.meta.Refused } {
+    let cur = ty
+    let decl = CDecl { text: head.text.clone(), is_ptr: head.is_ptr }
+    let is_const = initial_const
+    let top_unit = top_unit_byte
+    let d = depth
+    let arr_count: u64 = 1u64
+    let has_array = false
+    loop {
+        match std.meta.ty_node(s, cur) {
+            std.meta.TyNode.Array { len, elem } => {
+                if len == 0 { fail refuse(field, "a zero-length array has no C layout") }
+                d = next_depth(d, field)?
+                arr_count = mul_u64(arr_count, len.to_u64(), field)?
+                has_array = true
+                decl = c_decl_postfix(decl, "[${len}]")
+                cur = elem
+                top_unit = false
+            }
+            std.meta.TyNode.Named { def, args } if args.len() == 1 => {
+                let p = std.meta.def_info(s, def).path
+                if is_ptr_path(p) || is_mut_ptr_path(p) {
+                    if has_array {
+                        let _ = mul_u64(arr_count, C_POINTER_BYTES, field)?
+                        arr_count = 1u64
+                        has_array = false
+                    }
+                    d = next_depth(d, field)?
+                    decl = c_decl_ptr(decl, is_const)
+                    is_const = is_ptr_path(p)
+                    cur = args[0]
+                    top_unit = false
+                } else if is_cfn_path(p) {
+                    if has_array { let _ = mul_u64(arr_count, C_POINTER_BYTES, field)? }
+                    let nd = next_depth(d, field)?
+                    match std.meta.ty_node(s, args[0]) {
+                        std.meta.TyNode.Fn { ty: fty } => {
+                            let cb_depth = active.cb_depth
+                            return spell_fn_decl(s, fty.params, fty.ret, c_decl_ptr(decl, is_const), field, mut pre, cb_depth, mut active)?
+                        }
+                        std.meta.TyNode.Closure { ty: cty } => {
+                            let cb_depth = active.cb_depth
+                            return spell_fn_decl(s, cty.params, cty.ret, c_decl_ptr(decl, is_const), field, mut pre, cb_depth, mut active)?
+                        }
+                        _ => {
+                            check_c_names_seen(s, args[0], field, nd, mut active)?
+                            emit_cfn_prelude(mut pre)
+                            return join_c_leaf("blood_cfn_t", is_const, decl.text)
+                        }
+                    }
+                } else {
+                    break
+                }
+            }
+            _ => break
+        }
+    }
+    if !has_array {
+        if std.meta.ty_node(s, cur) is std.meta.TyNode.Unit {
+            let base: str = if top_unit { "uint8_t" } else { "void" }
+            return join_c_leaf(base, is_const, decl.text)
+        }
+        refuse_bare_fn_pointee(s, cur, field)?
+        check_c_names_seen(s, cur, field, d, mut active)?
+    } else {
+        let _ = flat_ty_seen(s, cur, Flow.FromC, field, d, mut active)?
+    }
+    let (base, suffix) = spell_c_pointee_at(s, cur, field, mut pre, d)?
+    if has_array {
+        let scratch = prelude_new()
+        let leaf = spell_ty_at(s, cur, Dialect.C, field, mut scratch, d, false, PointeeCheck.Done)?
+        let _ = mul_u64(arr_count, leaf.size, field)?
+    }
+    if suffix != "" { decl = c_decl_postfix(decl, suffix) }
+    join_c_leaf(base, is_const, decl.text)
+}
+
+/// Emit the extern declaration for an `@c_symbol("sym")` address lookup (`foreign_symbol_address`).
+priv fn address_decl(s: std.meta.Schema, sig: std.meta.FnSig, sym: str, mut pre: Prelude) -> str fails { std.meta.Refused } {
+    if sig.params.len() != 0 || sig.fails.len() != 0 {
+        fail refuse(sig.name, "`@c_symbol(\"${sym}\")` takes no parameters and cannot declare `fails`")
+    }
+    let bad = "`@c_symbol(\"${sym}\")` must return a non-null `CFn<F>`, `Ptr<T>`, or `MutPtr<T>`"
+    let std.meta.TyNode.Named { def, args } = std.meta.ty_node(s, sig.return_type) else {
+        fail refuse(sig.name, bad)
+    }
+    let p = std.meta.def_info(s, def).path
+    let active = abi_walk()
+    if args.len() == 1 && is_cfn_path(p) {
+        let head = CDecl { text: sym.clone(), is_ptr: false }
+        match std.meta.ty_node(s, args[0]) {
+            std.meta.TyNode.Fn { ty } => {
+                return "extern ${spell_fn_decl(s, ty.params, ty.ret, head, sig.name, mut pre, 0, mut active)?};\n"
+            }
+            std.meta.TyNode.Closure { ty } => {
+                return "extern ${spell_fn_decl(s, ty.params, ty.ret, head, sig.name, mut pre, 0, mut active)?};\n"
+            }
+            _ => {
+                check_c_names_seen(s, args[0], sig.name, 0, mut active)?
+                return "extern void ${sym}(void);\n"
+            }
+        }
+    }
+    if args.len() == 1 && (is_ptr_path(p) || is_mut_ptr_path(p)) {
+        if c_data_ptr_has_bare_fn(s, args[0]) {
+            fail refuse(sig.name, "`@c_symbol(\"${sym}\")` binds a C data global when returning `Ptr<T>` or `MutPtr<T>`; use `CFn<F>` for a function symbol or `Ptr<CFn<F>>` / `MutPtr<CFn<F>>` for a function-pointer global")
+        }
+        let head = CDecl { text: sym.clone(), is_ptr: false }
+        return "extern ${spell_c_decl(s, args[0], head, is_ptr_path(p), true, sig.name, mut pre, 0, mut active)?};\n"
+    }
+    fail refuse(sig.name, bad)
+}
+
+priv fn expanded_param_names(s: std.meta.Schema, p: std.meta.ParamSig, kind: ProtoKind) -> Vec<str> {
+    let ty = match p.refined { .Some(rf) => rf.base, .None => p.ty }
+    match std.meta.ty_node(s, ty) {
+        std.meta.TyNode.View { .. } => ["${p.name}_ptr", "${p.name}_len"]
+        std.meta.TyNode.Slice { elem } => {
+            if kind is ProtoKind.Extern && std.meta.ty_node(s, elem) is std.meta.TyNode.Str { [p.name.clone()] }
+            else { ["${p.name}_ptr", "${p.name}_len"] }
+        }
+        _ => [p.name.clone()]
+    }
+}
+
+priv fn fn_decl(s: std.meta.Schema, sig: std.meta.FnSig, kind: ProtoKind, sym: str, mut pre: Prelude) -> str fails { std.meta.Refused } {
+    let cb_count: u64 = 0
+    let ctx_count: u64 = 0
+    let cb_forwards = false
+    let seen_params = std.Set.new<str>()
+    let active = abi_walk()
+    let params: str = ""
+    for i in 0..sig.params.len() {
+        let p = sig.params[i]
+        for cn in expanded_param_names(s, p, kind) {
+            if !seen_params.insert_str_view(cn) {
+                fail refuse(p.name, "duplicate expanded C parameter name `${cn}`")
+            }
+        }
+        if kind is ProtoKind.Extern {
+            if is_ctx_handle(s, p.ty) {
+                if !(p.convention is std.meta.Convention.Read) { fail refuse(p.name, "`ffi_ctx` handle crosses only by view") }
+                ctx_count = ctx_count + 1
+                if ctx_count > 1 { fail refuse(p.name, "an extern C op may carry at most one `ffi_ctx` handle") }
+                if i > MAX_FOREIGN_INDEX { fail refuse(p.name, "`ffi_ctx` handle parameter index ${i} exceeds the ${MAX_FOREIGN_INDEX} limit") }
+            } else {
+                match std.meta.ty_node(s, p.ty) {
+                    std.meta.TyNode.Fn { .. } => { cb_count = cb_count + 1 }
+                    std.meta.TyNode.Closure { ty } => {
+                        cb_count = cb_count + 1
+                        if ty.forwards_fails { cb_forwards = true }
+                    }
+                    _ => ()
+                }
+                if cb_count > MAX_FOREIGN_INDEX + 1 {
+                    fail refuse(p.name, "an extern C op may carry at most ${MAX_FOREIGN_INDEX + 1} callback parameters")
+                }
+            }
+        }
+        if i > 0 { params.push(", ") }
+        params.push(spell_param_at(s, p, kind, mut pre, 0, mut active)?)
+    }
+    if ctx_count > 0 && cb_count == 0 {
+        fail refuse(sym, "`ffi_ctx` handle requires a paired callback parameter")
+    }
+    check_fails(s, sig.fails, sig.return_type, kind, sym, cb_forwards)?
+    if params == "" { params = "void" }
+    let head = c_decl_postfix(CDecl { text: sym.clone(), is_ptr: false }, "(${params})")
+    "extern ${spell_ret_decl(s, sig.return_type, kind, head, mut pre, 0, mut active)?};\n"
+}
+
+priv fn service_decl(s: std.meta.Schema, name: str, ops: Vec<std.meta.OpSig>, mut pre: Prelude) -> str fails { std.meta.Refused } {
+    if ops.len() == 0 { fail refuse("", "`${name}` declares no operations") }
+    let seen_syms = std.Set.new<str>()
+    let out: str = ""
+    for op in ops {
+        match op_binding(s, op)? {
+            OpBinding.Plain { sym } => {
+                if !seen_syms.insert_str_view(sym) { fail refuse(op.sig.name, "duplicate C symbol `${sym}` in service `${name}`") }
+                out.push(fn_decl(s, op.sig, ProtoKind.Extern, sym, mut pre)?)
+            }
+            OpBinding.Address { sym } => {
+                if !seen_syms.insert_str_view(sym) { fail refuse(op.sig.name, "duplicate C symbol `${sym}` in service `${name}`") }
+                out.push(address_decl(s, op.sig, sym, mut pre)?)
+            }
+        }
+    }
+    out
+}

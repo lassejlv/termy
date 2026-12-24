@@ -1,0 +1,209 @@
+/// Resident input addresses, independent of declaration order and code images.
+namespace ui.authority
+
+@derive(Copy, Eq)
+pub struct Owner { key: u64, gen: u64 }
+
+@derive(Copy, Eq)
+pub struct Mount { window: u64, parent: Option<Owner> = .None }
+
+/// Action is a stable data tag. Neither a node index nor a code pointer is an address.
+@derive(Copy, Eq)
+pub struct Target { owner: Owner, window: u64, epoch: u64, action: u32 }
+
+@derive(Copy, Eq)
+pub struct Right { target: Target, enabled: bool }
+
+/// Only one request is current per (owner, id), even across schema changes.
+@derive(Copy, Eq)
+pub struct Slot { id: u32, schema_ver: u32 }
+
+@derive(Copy, Eq)
+pub struct Ticket { owner: Owner, slot: Slot, rev: u64 }
+
+/// One resident registry across windows. Mutate synchronously in the update turn,
+/// before the next input or reply, including between two draws.
+pub struct ControlRegistry { priv state: Registry }
+
+pub fn ControlRegistry.new(owners: u64, jobs: u64) -> ControlRegistry {
+    ControlRegistry { state: Registry.new(owners, jobs) }
+}
+
+/// Grow reserved owner and ticket tables in place while preserving all live
+/// owners, ancestry, slots and outstanding tickets.
+pub fn ControlRegistry.reserve(mut a: ControlRegistry, owners: u64, jobs: u64) {
+    a.state.reserve(owners, jobs)
+}
+
+/// Lifetimes. Attach issues a fresh incarnation. Move preserves work but revokes
+/// the subtree's old input. Retire removes the subtree and its outstanding work.
+@budget(max_heap_allocs: 0)
+pub fn ControlRegistry.attach(mut a: ControlRegistry, key: u64, at: Mount, action: u32) -> Option<Owner> {
+    a.state.attach(key, at, action)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ControlRegistry.move_owner(mut a: ControlRegistry, owner: Owner, to: Mount) -> bool {
+    a.state.move_owner(owner, to)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ControlRegistry.retire(mut a: ControlRegistry, owner: Owner) -> bool {
+    a.state.retire(owner)
+}
+
+/// Eligibility. Each actual enablement transition invalidates old subtree
+/// targets, even disable then re-enable before a frame. Revoke preserves enablement.
+@budget(max_heap_allocs: 0)
+pub fn ControlRegistry.set_enabled(mut a: ControlRegistry, owner: Owner, enabled: bool) -> bool {
+    a.state.set_enabled(owner, enabled)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ControlRegistry.revoke(mut a: ControlRegistry, owner: Owner) -> bool {
+    a.state.revoke(owner)
+}
+
+/// Enabled includes ancestry. A retired or unknown key has no right.
+@budget(max_heap_allocs: 0)
+pub fn ControlRegistry.right(a: ControlRegistry, key: u64) -> Option<Right> { a.state.right(key) }
+
+/// Services. Supersede only this slot. Consume removes the exact live ticket
+/// once (for delivery or cancellation), freeing its capacity and returning
+/// false if already consumed, superseded, or stale. Moving or disabling is not
+/// retirement.
+@budget(max_heap_allocs: 0)
+pub fn ControlRegistry.start(mut a: ControlRegistry, owner: Owner, slot: Slot) -> Option<Ticket> {
+    a.state.start(owner, slot)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ControlRegistry.consume(mut a: ControlRegistry, ticket: Ticket) -> bool { a.state.consume(ticket) }
+
+@derive(Copy, Eq)
+pub struct Stamp { window: u64, rev: u64 }
+
+@derive(Copy, Eq)
+pub struct Pick { stamp: Stamp, target: Target }
+
+@derive(Copy, Eq)
+pub enum Lane { Control, Scroll }
+
+/// Already clipped, back to front. None is a blocker in both lanes.
+@derive(Copy)
+pub struct Region {
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    lane: Lane = .Control
+    target: Option<Target>
+    /// Optional rounded ancestor clip box and per-corner radii `[tl, tr, br, bl]`.
+    /// When `max(r_*) <= 0.01`, picking uses the exact half-open AABB `(x, y, w, h)`.
+    /// When `clip_w > 0 && clip_h > 0`, radii are evaluated against `(clip_x, clip_y, clip_w, clip_h)`;
+    /// otherwise against `(x, y, w, h)`.
+    clip_x: f32 = 0.0
+    clip_y: f32 = 0.0
+    clip_w: f32 = 0.0
+    clip_h: f32 = 0.0
+    r_tl: f32 = 0.0
+    r_tr: f32 = 0.0
+    r_br: f32 = 0.0
+    r_bl: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+pub enum FieldKind { SingleLine, MultiLine }
+
+@derive(Copy)
+pub struct GlyphStop { byte: u64, x: f32 }
+
+/// The stop range belongs to this table only. Map offsets from text_rev
+/// through committed edits or ask for fresh selection; never replay draw.
+@derive(Copy, Eq)
+pub struct FieldRoute {
+    target: Target
+    kind: FieldKind
+    text_rev: u64
+    first_stop: u32 = 0
+    stop_count: u32 = 0
+}
+
+pub struct RouteTable {
+    stamp: Stamp
+    rows: Vec<Region> = []
+    fields: Vec<FieldRoute> = []
+    stops: Vec<GlyphStop> = []
+}
+
+@derive(Copy, Eq)
+pub struct Submission { stamp: Stamp, device_gen: u64, fence: u64 }
+
+@derive(Copy, Eq)
+pub enum Presentation { Displayed, Dropped }
+
+/// An empty rev 0 is visible until the first confirmation. Geometry, fields
+/// and stops change together. GPU completion alone is never a confirmation.
+pub struct DisplayedLatch { priv visible: RouteTable, priv queue: Pipeline }
+
+pub fn DisplayedLatch.new(window: u64, routes: u64, stops: u64) -> DisplayedLatch {
+    reserve_frames(window, routes, stops)
+}
+
+/// Grow reserved route and glyph-stop storage in place without dropping the
+/// confirmed projection or any prepared or submitted frame in flight.
+pub fn DisplayedLatch.reserve(mut l: DisplayedLatch, routes: u64, stops: u64) {
+    grow_frames(mut l, routes, stops)
+}
+
+/// Swap an owned projection for cleared, reserved storage. A newer preparation
+/// may coalesce an older preparation, never the submitted or displayed frame.
+@budget(max_heap_allocs: 0)
+pub fn DisplayedLatch.prepare(mut l: DisplayedLatch, mut frame: RouteTable) -> bool {
+    prepare_frame(mut l, mut frame)
+}
+
+/// One outstanding submission. Backpressure returns false without losing either frame.
+@budget(max_heap_allocs: 0)
+pub fn DisplayedLatch.submit(mut l: DisplayedLatch, receipt: Submission) -> bool {
+    submit_frame(mut l, receipt)
+}
+
+/// Accept only the exact receipt. A drop releases the submission, never the visible frame.
+@budget(max_heap_allocs: 0)
+pub fn DisplayedLatch.confirm(mut l: DisplayedLatch, receipt: Submission, result: Presentation) -> bool {
+    confirm_frame(mut l, receipt, result)
+}
+
+/// A borrow ends before the next publication. Never address a newer declaration with it.
+@budget(max_heap_allocs: 0)
+pub fn DisplayedLatch.routes(l: DisplayedLatch) -> view RouteTable from { l } { l.visible }
+
+/// Picking uses half-open geometry only. A rejected front hit never falls through.
+@budget(max_heap_allocs: 0)
+pub fn pick(routes: RouteTable, lane: Lane, x: f32, y: f32) -> Option<Pick> {
+    pick_region(routes.stamp, routes.rows, lane, x, y)
+}
+
+/// Continues a front-to-back pick strictly below `before`, returning the hit and its row index.
+@budget(max_heap_allocs: 0)
+pub fn pick_below(routes: RouteTable, lane: Lane, x: f32, y: f32, before: u64) -> Option<(Pick, u64)> {
+    pick_region_below(routes.stamp, routes.rows, lane, x, y, before)
+}
+
+/// Direct focus, keyboard and accessibility activation use the same control projection.
+@budget(max_heap_allocs: 0)
+pub fn lookup(routes: RouteTable, key: u64) -> Option<Pick> {
+    find_control(routes.stamp, routes.rows, key)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn field_route(routes: RouteTable, p: Pick) -> Option<FieldRoute> {
+    find_field(routes.stamp, routes.fields, p)
+}
+
+/// Re-read live authority at dispatch. No cached grant can outlive an update.
+@budget(max_heap_allocs: 0)
+pub fn admit(a: ControlRegistry, p: Pick) -> Option<Target> {
+    check_right(p, a.right(p.target.owner.key))
+}

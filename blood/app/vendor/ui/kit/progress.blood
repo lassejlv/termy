@@ -1,0 +1,102 @@
+/// Theme-aware progress bar, threshold-colored meter, and GPU-driven spinner.
+namespace ui.kit
+
+priv const PROGRESS_DEFAULT_H: f32 = 6.0
+priv const SPINNER_DEFAULT_SIZE: f32 = 16.0
+priv const SPINNER_RAD_PER_S: f32 = 5.5
+
+priv fn progress_bar_fill<Msg>(mut v: ui.View<Msg>, key: str, value: f32, width: f32, track: ui.Color, fill: ui.Color) {
+    let clamped = ui.clamp01(value)
+    let h = PROGRESS_DEFAULT_H
+    let fill_opacity: f32 = if clamped > 0.0 { 1.0 } else { 0.0 }
+    if std.f32.is_finite(width) && width > 0.0 {
+        let fill_w = width * clamped
+        let row_st = v.style(ui.Style {
+            corners: .Capsule
+            bg: .Some(track)
+            clip_children: true
+        })
+        v.row(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: h }, style: row_st }, |mut v| {
+            let fill_st = v.style(ui.Style {
+                corners: .Capsule
+                bg: .Some(fill)
+                opacity: fill_opacity
+            })
+            v.col("fill", ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fill_st }, |mut _v| {})
+        })
+        return
+    }
+    let rest = 1.0 - clamped
+    let cols: [ui.GridTrack; 2] = if clamped <= 0.0 {
+        [.Fixed { pt: 0.0 }, .Fr { n: 1.0 }]
+    } else if rest <= 0.0 {
+        [.Fr { n: 1.0 }, .Fixed { pt: 0.0 }]
+    } else {
+        [.Fr { n: clamped }, .Fr { n: rest }]
+    }
+    let grid_st = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(track)
+        clip_children: true
+    })
+    v.grid(key, ui.Box { w: .Fill, h: .Fixed { pt: h }, style: grid_st }, cols, |mut v| {
+        let fill_st = v.style(ui.Style {
+            corners: .Capsule
+            bg: .Some(fill)
+            opacity: fill_opacity
+        })
+        v.col("fill", ui.Box { w: .Fill, h: .Fixed { pt: h }, style: fill_st }, |mut _v| {})
+        v.spacer("rest", .Fill, .Fixed { pt: h })
+    })
+}
+
+/// Themed determinate progress bar. `value` is clamped to `[0, 1]` (`NaN` maps to `0`).
+/// Positive finite `width` uses a fixed width; `width <= 0` fills the parent via a 2-column grid.
+pub fn progress_bar<Msg>(mut v: ui.View<Msg>, key: str, value: f32, width: f32, theme: ui.tokens.Theme) {
+    let t = kit_theme(theme)
+    let track = t.subtle.with_alpha(0.30)
+    let fill = t.accent
+    progress_bar_fill(mut v, key, value, width, track, fill)
+}
+
+/// Threshold-colored progress meter selecting ok, warn, or danger status colors.
+pub fn meter<Msg>(mut v: ui.View<Msg>, key: str, value: f32, warn_at: f32, danger_at: f32, width: f32, theme: ui.tokens.Theme) {
+    let clamped = ui.clamp01(value)
+    let sev = if std.f32.is_finite(danger_at) && clamped >= danger_at {
+        FeedbackTone.Danger
+    } else if std.f32.is_finite(warn_at) && clamped >= warn_at {
+        FeedbackTone.Warn
+    } else {
+        FeedbackTone.Ok
+    }
+    let track = kit_theme(theme).subtle.with_alpha(0.30)
+    let fill = kit_status_color(theme, sev)
+    progress_bar_fill(mut v, key, clamped, width, track, fill)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn paint_spinner_arc(color: ui.Color, mut c: ui.canvas.Ctx) {
+    let side = std.num.min<f32>(c.bounds.w, c.bounds.h)
+    let stroke_w = std.num.max<f32>(1.5, side * 0.125)
+    let radius = std.num.max<f32>(0.5, (side - stroke_w) * 0.5)
+    let center = ui.canvas.Pt.new(c.bounds.w * 0.5, c.bounds.h * 0.5)
+    let st = ui.canvas.StrokeStyle {
+        width: stroke_w
+        ink: color
+        caps: ui.CAP_ROUND
+        drift: .Spin { rad_per_s: SPINNER_RAD_PER_S }
+    }
+    c.arc(center, radius, 0.0, ui.motion.TAU * 0.75, st)
+}
+
+/// Decorative spinning arc animated on GPU `Paint` frames with no `draw` calls.
+/// Non-positive or non-finite `size_pt` defaults to `16.0`.
+pub fn spinner<Msg>(mut v: ui.View<Msg>, key: str, size_pt: f32, color: ui.Color) {
+    let size = if std.f32.is_finite(size_pt) && size_pt > 0.0 {
+        size_pt
+    } else {
+        SPINNER_DEFAULT_SIZE
+    }
+    v.canvas(key, ui.Size { w: size, h: size }, |mut c, _| { paint_spinner_arc(color, mut c) })
+    v.decorative()
+}

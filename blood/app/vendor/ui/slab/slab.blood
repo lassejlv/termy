@@ -1,0 +1,1478 @@
+/// One window's frame as column groups that the phases own in turn: phase 1 (build) writes
+/// `Decl` through a `View`, phase 2 (layout) writes `Laid`, phase 3 (paint) writes `Shown` and
+/// `Projected`, and phase 4 (present) only reads. `Window.step` is the one place they run. Every
+/// group is cleared, never dropped, so once reserved a warm frame allocates nothing.
+namespace ui
+
+/// How a node sizes itself along one axis: a fixed length, a share of what its parent has left,
+/// or its content.
+@derive(Eq, Show, Copy)
+pub enum Sizing {
+    Fixed { pt: f32 }
+    Fill
+    Hug
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Sizing.fixed(pt: f32) -> ui.Sizing { ui.Sizing.Fixed { pt } }
+
+@budget(max_heap_allocs: 0)
+pub fn Sizing.fill() -> ui.Sizing { ui.Sizing.Fill }
+
+@budget(max_heap_allocs: 0)
+pub fn Sizing.hug() -> ui.Sizing { ui.Sizing.Hug }
+
+/// Where a row puts its children across: at its top, centred, at its bottom, or with their
+/// first baselines on one line.
+@derive(Eq, Show, Copy)
+pub enum Align {
+    Start
+    Center
+    End
+    Baseline
+}
+
+/// Where a row or column puts its children along its main axis when extra room remains.
+@derive(Eq, Show, Hash, Copy)
+pub enum Justify {
+    Start
+    Center
+    End
+    SpaceBetween
+    SpaceAround
+    SpaceEvenly
+}
+
+/// One column of a grid: a fixed width, a share of what the fixed and auto columns leave, or
+/// the widest of its cells.
+@derive(Eq, Show, Copy)
+pub enum GridTrack {
+    Fixed { pt: f32 }
+    Fr { n: f32 }
+    Auto
+}
+
+@budget(max_heap_allocs: 0)
+pub fn GridTrack.fixed(pt: f32) -> ui.GridTrack { ui.GridTrack.Fixed { pt } }
+
+@budget(max_heap_allocs: 0)
+pub fn GridTrack.fr(n: f32) -> ui.GridTrack { ui.GridTrack.Fr { n } }
+
+@budget(max_heap_allocs: 0)
+pub fn GridTrack.auto() -> ui.GridTrack { ui.GridTrack.Auto }
+
+namespace ui.engine
+
+/// What a declared node is. `Scroll` is a column whose content moves by its scroll offset;
+/// `Stack` lays its children over each other; a `Grid`'s columns are `cols` tracks of
+/// `Decl.tracks` from `at`, filled row by row; a `List` realizes a window of a `VList` whose
+/// placement is `Decl.lists[at]`.
+@derive(Eq, Show, Copy)
+pub enum Kind {
+    Row { align: ui.Align }
+    Col { align: ui.Align }
+    Stack
+    Grid { at: u32, cols: u32 }
+    Scroll
+    List { at: u32 }
+    Text
+    Button
+    Spacer
+    Icon
+    Surface { slot: u32 }
+}
+
+namespace ui
+
+/// What a `Kind.Icon` leaf renders into `FrameBuffers.icons`.
+@derive(Eq, Show, Copy)
+pub enum IconKind {
+    /// SF Symbol name (monochrome tinted or multicolor via `IconTint.Native`).
+    Symbol
+    /// File, folder, app bundle path, or extension icon (`ui.ICON_FILE`).
+    File
+    /// Full-color Retina emoji glyph (`ui.ICON_EMOJI`).
+    Emoji
+    /// Background atlas prewarm entry (`ui.ICON_PREWARM`).
+    Prewarm
+}
+
+/// How an `IconSpec` tints its icon: inherit the node's `Style` text color, apply an explicit
+/// `ui.Color` tint, or render full-color natively (multicolor SF Symbol, app/file icon, emoji).
+@derive(Eq, Copy)
+pub enum IconTint {
+    StyleInk
+    Color { color: ui.Color }
+    Native { alpha: f32 = 1.0 }
+}
+
+/// Per-node icon configuration stored in `Decl.icons`; UTF-8 symbol/path bytes live in `Decl.bytes`.
+@derive(Eq, Copy)
+pub struct IconSpec {
+    kind: ui.IconKind = ui.IconKind.Symbol
+    /// Symbol weight (0 Regular .. 3 Bold); `IconTint.Native` on `Symbol` adds `ui.ICON_MULTICOLOR`.
+    weight: u8 = 0u8
+    /// Explicit point size (`0.0` sizes from the laid-out rect).
+    pt_size: f32 = 0.0
+    tint: ui.IconTint = ui.IconTint.StyleInk
+    /// Draw on the modal overlay layer (`ui.ICON_OVERLAY`); also set when `Style.overlay` is true.
+    overlay: bool = false
+}
+
+namespace ui.engine
+
+/// Node `node` renders an icon described by `spec` from its bytes in `Decl.bytes`.
+@derive(Eq, Copy)
+pub struct IconAt { node: u32, spec: ui.IconSpec }
+
+/// The four phases of a frame, in the order `Window.step` runs them.
+@derive(Eq, Show, std.Name, Copy)
+pub enum Phase {
+    Build
+    Layout
+    Paint
+    Present
+}
+
+/// Why a frame runs `draw` again.
+@derive(Eq, Show, Copy)
+pub enum Cause {
+    Open
+    Msg
+    Viewport
+    Motion
+}
+
+/// How much of a frame runs. `Paint` re-commits the last layout (hover, press, focus, caret,
+/// scroll); `Relayout` places the last declaration at a new size; `Rebuild` runs `draw`.
+@derive(Eq, Show, Copy)
+pub enum FrameKind {
+    Idle
+    Paint
+    Relayout
+    Rebuild { cause: ui.engine.Cause }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kind_rank(k: ui.engine.FrameKind) -> u64 {
+    match k {
+        ui.engine.FrameKind.Idle => 0
+        ui.engine.FrameKind.Paint => 1
+        ui.engine.FrameKind.Relayout => 2
+        ui.engine.FrameKind.Rebuild { cause: _ } => 3
+    }
+}
+
+/// Of two rebuild causes, the one that decides more: `Open` (nothing to animate from) over `Msg`
+/// (animates) over `Viewport` (never animates) over `Motion` (a `View.spring` moved; it is the animation).
+@budget(max_heap_allocs: 0)
+priv fn cause_rank(c: ui.engine.Cause) -> u64 {
+    match c { ui.engine.Cause.Motion => 0, ui.engine.Cause.Viewport => 1, ui.engine.Cause.Msg => 2, ui.engine.Cause.Open => 3 }
+}
+
+/// The frame that does what both `a` and `b` need; of two rebuilds the higher cause stays, so a
+/// resize before a message in the same turn still animates the message.
+@budget(max_heap_allocs: 0)
+pub fn FrameKind.join(a: ui.engine.FrameKind, b: ui.engine.FrameKind) -> ui.engine.FrameKind {
+    match (a, b) {
+        (ui.engine.FrameKind.Rebuild { cause: x }, ui.engine.FrameKind.Rebuild { cause: y }) => if cause_rank(y) > cause_rank(x) { b } else { a }
+        _ => if kind_rank(b) > kind_rank(a) { b } else { a }
+    }
+}
+
+/// `idle`, `paint`, `relayout`, or `rebuild:open` / `rebuild:msg` / `rebuild:viewport` / `rebuild:motion`.
+pub fn FrameKind.push_text(k: ui.engine.FrameKind, mut out: str) {
+    out.push(match k {
+        ui.engine.FrameKind.Idle => "idle"
+        ui.engine.FrameKind.Paint => "paint"
+        ui.engine.FrameKind.Relayout => "relayout"
+        ui.engine.FrameKind.Rebuild { cause } => match cause {
+            ui.engine.Cause.Open => "rebuild:open"
+            ui.engine.Cause.Msg => "rebuild:msg"
+            ui.engine.Cause.Viewport => "rebuild:viewport"
+            ui.engine.Cause.Motion => "rebuild:motion"
+        }
+    })
+}
+
+namespace ui
+
+/// Padding inside a container's four edges, in points.
+@derive(Eq, Show, Hash, Copy)
+pub struct Insets {
+    left: f32 = 0.0
+    top: f32 = 0.0
+    right: f32 = 0.0
+    bottom: f32 = 0.0
+    /// An omitted `Box.pad` (`Insets.unset()`) falls back to `Style.pad`, and an omitted `Style.pad` leaves a control's own default padding in effect.
+    specified: bool = true
+}
+
+/// Sentinel omitted padding (`specified: false`) used as the default for `Style.pad` and `Box.pad`.
+@budget(max_heap_allocs: 0)
+pub fn Insets.unset() -> ui.Insets { ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, specified: false } }
+
+@budget(max_heap_allocs: 0)
+pub fn Insets.zero() -> ui.Insets { ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 } }
+
+@budget(max_heap_allocs: 0)
+pub fn Insets.all(pt: f32) -> ui.Insets { ui.Insets { left: pt, top: pt, right: pt, bottom: pt } }
+
+@budget(max_heap_allocs: 0)
+pub fn Insets.xy(x: f32, y: f32) -> ui.Insets { ui.Insets { left: x, top: y, right: x, bottom: y } }
+
+/// Maps a node's resolved `0..1` presence opacity onto `[0, 1]` over `[start, end]` at
+/// presentation time without feeding back into `Prop.Alpha` retargeting (for example
+/// `OpacityWindow { start: 0.45, end: 1.0 }` keeps a footer hidden until a rising bubble
+/// clears it).
+///
+/// Normalization (`OpacityWindow.normalize`) and edge cases:
+/// - Default `0.0..1.0` is the identity map.
+/// - Non-finite `start` or `end` (`NaN`, `±Inf`) normalize to `OpacityWindow.full()` (identity).
+/// - Bounds covering `[0, 1]` (`start <= 0.0 && end >= 1.0`) normalize to `OpacityWindow.full()`.
+/// - Other finite bounds clamp to `[0.0, 1.0]` (`-0.0` becomes `+0.0`), so `(0.45, 1.5)`
+///   clamps to `(0.45, 1.0)`, whereas `(0.45, +Inf)` falls back to identity.
+/// - Equal or inverted bounds (`end <= start`) collapse to `(s, s)`: a hard step at `s`
+///   (`t > 0.0` when `s == 0.0`, `t >= s` when `s > 0.0`). For example, `(1.2, 1.5)` clamps
+///   to `(1.0, 1.0)`, so only `t == 1.0` returns `1.0`.
+@derive(Eq, Show, Hash, Copy)
+pub struct OpacityWindow {
+    start: f32 = 0.0
+    end: f32 = 1.0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn OpacityWindow.full() -> ui.OpacityWindow { ui.OpacityWindow {} }
+
+@budget(max_heap_allocs: 0)
+pub fn OpacityWindow.new(start: f32, end: f32) -> ui.OpacityWindow { ui.OpacityWindow { start, end } }
+
+@budget(max_heap_allocs: 0)
+pub fn OpacityWindow.normalize(w: ui.OpacityWindow) -> ui.OpacityWindow {
+    if !std.f32.is_finite(w.start) || !std.f32.is_finite(w.end) { return ui.OpacityWindow.full() }
+    if w.start <= 0.0 && w.end >= 1.0 { return ui.OpacityWindow.full() }
+    let s = ui.clamp01(w.start)
+    let e = ui.clamp01(w.end)
+    if e <= s { ui.OpacityWindow { start: s, end: s } } else { ui.OpacityWindow { start: s, end: e } }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn OpacityWindow.apply(w: ui.OpacityWindow, op: f32) -> f32 {
+    let t = ui.clamp01(op)
+    if w.start == 0.0 && w.end == 1.0 { return t }
+    let n = w.normalize()
+    if n.start == 0.0 && n.end == 1.0 { return t }
+    if n.end <= n.start {
+        if n.start == 0.0 {
+            return if t > 0.0 { 1.0 } else { 0.0 }
+        }
+        return if t >= n.start { 1.0 } else { 0.0 }
+    }
+    ui.clamp01((t - n.start) / (n.end - n.start))
+}
+
+/// Maps raw presence `(opacity, velocity)` into windowed presented `(alpha, velocity)`.
+/// Internal to pkg/ui (bare Vis.Public only because priv is file-scoped in Blood; do not call outside pkg/ui).
+@budget(max_heap_allocs: 0)
+fn OpacityWindow.apply_pose(w: ui.OpacityWindow, x: f32, v: f32) -> (f32, f32) {
+    let cx = ui.clamp01(x)
+    let cv = if std.f32.is_finite(v) && x >= 0.0 && x <= 1.0 { v } else { 0.0 }
+    if w.start == 0.0 && w.end == 1.0 { return (cx, cv) }
+    let n = w.normalize()
+    if n.start == 0.0 && n.end == 1.0 { return (cx, cv) }
+    let span = n.end - n.start
+    if span <= 0.0 { return (n.apply(cx), 0.0) }
+    let a = ui.clamp01((cx - n.start) / span)
+    let inside = (x > n.start && x < n.end) || (x == n.start && cv > 0.0) || (x == n.end && cv < 0.0)
+    let av = if inside {
+        let sv = cv / span
+        if std.f32.is_finite(sv) { sv } else { 0.0 }
+    } else { 0.0 }
+    (a, av)
+}
+
+/// Maps desired local presented `(alpha, velocity)` back into raw presence space for `Prop.Alpha`.
+/// Internal to pkg/ui (bare Vis.Public only because priv is file-scoped in Blood; do not call outside pkg/ui).
+@budget(max_heap_allocs: 0)
+fn OpacityWindow.invert_pose(w: ui.OpacityWindow, a: f32, v: f32, target: f32) -> (f32, f32) {
+    let ca = ui.clamp01(a)
+    let cv = if std.f32.is_finite(v) { v } else { 0.0 }
+    if w.start == 0.0 && w.end == 1.0 { return (ca, cv) }
+    let n = w.normalize()
+    if n.start == 0.0 && n.end == 1.0 { return (ca, cv) }
+    let span = n.end - n.start
+    if span <= 0.0 {
+        let ct = ui.clamp01(target)
+        if n.start == 0.0 {
+            return if ca < 0.5 { (0.0, 0.0) } else if ct > 0.0 { (ct, 0.0) } else { (1.0, 0.0) }
+        }
+        return if ca >= 0.5 {
+            (if ct >= n.start { ct } else { n.start }, 0.0)
+        } else {
+            (if ct < n.start { ct } else { 0.0 }, 0.0)
+        }
+    }
+    let rx = ui.clamp01(n.start + ca * span)
+    let rv = if ca > 0.0 && ca < 1.0 {
+        let sv = cv * span
+        if std.f32.is_finite(sv) { sv } else { 0.0 }
+    } else { 0.0 }
+    (rx, rv)
+}
+
+/// How a node's transition overrides the ambient motion curve.
+@derive(Eq, Hash, Show, Copy)
+pub enum Transition {
+    /// Inherit the default motion curve for the property (or ancestor layout group).
+    Inherit
+    /// Snap immediately to the target on frame 0 with no active track (even if previously sprung).
+    Snap
+    /// Use an explicit motion spring curve.
+    Curve(ui.motion.Spring)
+}
+
+/// Visual, padding, clip, motion, and typography style of a declared node; `Decl.styles[0]` is `Style.plain()`.
+@derive(Eq, Hash, Copy)
+pub struct Style {
+    pad: ui.Insets = ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, specified: false }
+    radius: f32 = 0.0
+    /// Optional per-corner radii `[tl, tr, br, bl]` in points. When present, overrides `radius`.
+    radii: Option<ui.CornerRadii> = Option.None
+    squircle: bool = false
+    /// Corner geometry: `Rounded` (respects `radius` + `squircle`), `Squircle`, `Capsule`, `Circle`, or `Sharp`.
+    corners: ui.CornerShape = ui.CornerShape.Rounded
+    /// Inward border width in points. Non-positive and non-finite values normalize to `0.0`.
+    /// When `clip_children` is set (or on `Scroll`/`List`), positive finite `border_w` deliberately
+    /// reserves that inward strip regardless of whether a visible stroke paints (for example
+    /// `.Some(Color.clear())`, sub-threshold widths/alphas, `gradient` without `rim_alpha`,
+    /// `vibrancy`, opacity fades, or `Spacer`-backed `View.canvas` nodes) so clipping and scroll
+    /// bounds never jump with paint state.
+    border_w: f32 = 0.0
+    /// Optional direct fill color (e.g. translucent Liquid Glass tint); `.None` leaves containers clear and uses `ui.Theme` steps on buttons.
+    bg: Option<ui.Color> = Option.None
+    /// Optional explicit fill color used on the Paint-only path while hovered (and while pressed/focused when `pressed_bg` is `.None`).
+    hover_bg: Option<ui.Color> = Option.None
+    /// Optional explicit fill color used on the Paint-only path while pressed or keyboard-focused.
+    pressed_bg: Option<ui.Color> = Option.None
+    /// Optional direct border / glass rim color; falls back to `ui.Theme.border` (when `border_w > 0`) or the glass default.
+    border: Option<ui.Color> = Option.None
+    /// Optional explicit border / glass rim color used on the Paint-only path while hovered (and while pressed/focused when `pressed_border` is `.None`).
+    hover_border: Option<ui.Color> = Option.None
+    /// Optional explicit border / glass rim color used on the Paint-only path while pressed or keyboard-focused.
+    pressed_border: Option<ui.Color> = Option.None
+    /// Optional direct text / icon color; falls back to `ui.Theme.text`.
+    color: Option<ui.Color> = Option.None
+    /// Optional explicit text / icon ink color used on the Paint-only path while hovered (and while pressed/focused when `pressed_color` is `.None`).
+    hover_color: Option<ui.Color> = Option.None
+    /// Optional explicit text / icon ink color used on the Paint-only path while pressed or keyboard-focused.
+    pressed_color: Option<ui.Color> = Option.None
+    /// Optional direct caret / IME underline ink override; wins over `color` and backdrop contrast.
+    caret_ink: Option<ui.Color> = Option.None
+    /// Typography for `View.text`, `View.text_box`, `View.button_styled`, `View.button_box`,
+    /// `View.label_styled`, and `View.text_field_in_styled`. Defaults to `ui.Font.body()`.
+    font: ui.Font = ui.Font {}
+    /// Optional horizontal text alignment override; falls back to `Font.align`.
+    text_align: Option<ui.TextAlign> = Option.None
+    /// Optical vertical centering metric for single-line text (`Cap` = cap-height to baseline).
+    text_trim: ui.TextTrim = ui.TextTrim.None
+    /// Skip host text-width and wrap probing on `Fixed x Fixed` `Kind.Text` nodes (for pre-measured grids such as terminals).
+    skip_text_measure: bool = false
+    shadow_blur: f32 = 0.0
+    shadow_dy: f32 = 0.0
+    shadow_alpha: f32 = 0.0
+    /// Opacity of the subtree, multiplied through its ancestors.
+    opacity: f32 = 1.0
+    /// Optional explicit opacity (`0..=1`) used on the Paint-only path while hovered (and while
+    /// pressed or keyboard-focus-visible when `pressed_opacity` is `.None`), replacing `opacity`
+    /// before `opacity_window` and ancestor opacity multiplication. Sanitized via `clamp01` in `View.style`.
+    hover_opacity: Option<f32> = Option.None
+    /// Optional explicit opacity (`0..=1`) used on the Paint-only path while pressed or
+    /// keyboard-focus-visible, replacing `opacity` before `opacity_window` and ancestor opacity
+    /// multiplication. Sanitized via `clamp01` in `View.style`.
+    pressed_opacity: Option<f32> = Option.None
+    /// When true, ORs `HOVER` and `PRESS` into this node's paint state whenever the pointer hovers
+    /// or presses inside the nearest interactive ancestor's subtree (or direct parent's subtree if
+    /// no ancestor is interactive). `FOCUS` is never inherited.
+    inherit_hover: bool = false
+    /// Presentation-only opacity window over the resolved presence opacity.
+    opacity_window: ui.OpacityWindow = ui.OpacityWindow {}
+    /// Local transition override, resolved via `ui.motion.Curve.resolve` (`Reduced` keeps fade and scroll lanes animated and snaps geometry; `Instant` snaps all). `.Inherit` uses the property default, `.Snap` lands immediately (and suppresses the node's own exit ghost), and `.Curve(spring)` uses an explicit spring and opts into FLIP/style motion; that exit curve applies to the node itself and is not inherited into descendant `Style.transition`.
+    transition: ui.Transition = ui.Transition.Inherit
+    /// Opt this node into automatic FLIP X/Y layout springs and style-property transitions.
+    animate: bool = false
+    /// Opt this node into an automatic 0 -> opacity fade when mounted under an existing parent.
+    fade_enter: bool = false
+    /// Opt this node into leaving a fading exit ghost when unmounted. Propagates to descendants unless suppressed by `snap_children` or `transition: .Snap`.
+    fade_exit: bool = false
+    /// Place direct children at their new positions on the same frame and skip child exit ghosts.
+    snap_children: bool = false
+    /// Draw keyboard focus around this shape instead of the larger action box.
+    focus_for: ui.Id = ui.NO_KEY
+    enter_dy: f32 = 0.0
+    vibrancy: bool = false
+    /// Clips descendants, local group marks, canvas strokes, and attached triangles to the
+    /// presented bounds inset inward by `nonneg_f32(border_w)` with concentric radii.
+    clip_children: bool = false
+    overlay: bool = false
+    /// On an `overlay` container, whether it acts as a hit- and focus-blocking modal backdrop.
+    blocks_input: bool = true
+    /// On an `overlay` box on the Mac, the opacity (0..1) of a blur of what lies under it, laid
+    /// inside its rounded rect before it draws (`ui.QUAD_FROST`); 0 none, and none off the overlay.
+    frost: f32 = 0.0
+    /// Its surface on the Mac: flat, or lit glass (`ui.QUAD_GLASS`, `ui.QUAD_GLASS_PILL`) whose rim
+    /// is its border, or a faint white one.
+    glass: ui.Glass = ui.Glass.Flat
+    /// Optional per-quad Liquid Glass optics (rim width, glow spread/strength, prism, sheen, corner, wash).
+    glass_rim: Option<ui.GlassRim> = Option.None
+    /// Optional 2-stop linear gradient surface (`ui.QUAD_GRADIENT`).
+    gradient: Option<ui.Gradient> = Option.None
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Style.plain() -> ui.Style { ui.Style {} }
+
+@budget(max_heap_allocs: 0)
+pub fn Style.with_bg(s: ui.Style, bg: ui.Color) -> ui.Style { ui.Style { bg: .Some(bg), ..s } }
+
+@budget(max_heap_allocs: 0)
+pub fn Style.with_hover_bg(s: ui.Style, hover_bg: ui.Color) -> ui.Style { ui.Style { hover_bg: .Some(hover_bg), ..s } }
+
+@budget(max_heap_allocs: 0)
+pub fn Style.with_pressed_bg(s: ui.Style, pressed_bg: ui.Color) -> ui.Style { ui.Style { pressed_bg: .Some(pressed_bg), ..s } }
+
+@budget(max_heap_allocs: 0)
+pub fn Style.with_hover_border(s: ui.Style, hover_border: ui.Color) -> ui.Style { ui.Style { hover_border: .Some(hover_border), ..s } }
+
+@budget(max_heap_allocs: 0)
+pub fn Style.with_pressed_border(s: ui.Style, pressed_border: ui.Color) -> ui.Style { ui.Style { pressed_border: .Some(pressed_border), ..s } }
+
+@budget(max_heap_allocs: 0)
+pub fn Style.with_color(s: ui.Style, color: ui.Color) -> ui.Style { ui.Style { color: .Some(color), ..s } }
+
+@budget(max_heap_allocs: 0)
+pub fn Style.with_hover_color(s: ui.Style, hover_color: ui.Color) -> ui.Style { ui.Style { hover_color: .Some(hover_color), ..s } }
+
+@budget(max_heap_allocs: 0)
+pub fn Style.with_pressed_color(s: ui.Style, pressed_color: ui.Color) -> ui.Style { ui.Style { pressed_color: .Some(pressed_color), ..s } }
+
+@budget(max_heap_allocs: 0)
+pub fn Style.with_pad(s: ui.Style, pad: ui.Insets) -> ui.Style { ui.Style { pad, ..s } }
+
+@budget(max_heap_allocs: 0)
+pub fn Style.with_radius(s: ui.Style, radius: f32) -> ui.Style { ui.Style { radius, ..s } }
+
+@budget(max_heap_allocs: 0)
+pub fn Style.with_border(s: ui.Style, w: f32, c: ui.Color) -> ui.Style {
+    ui.Style { border_w: w, border: .Some(c), ..s }
+}
+
+/// Sets uniform padding on all four edges (`Insets.specified = true`).
+@budget(max_heap_allocs: 0)
+pub fn Style.with_pad_all(s: ui.Style, pt: f32) -> ui.Style {
+    ui.Style { pad: ui.Insets.all(pt), ..s }
+}
+
+/// Sets symmetric horizontal and vertical padding (`Insets.specified = true`).
+@budget(max_heap_allocs: 0)
+pub fn Style.with_pad_xy(s: ui.Style, x: f32, y: f32) -> ui.Style {
+    ui.Style { pad: ui.Insets.xy(x, y), ..s }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Style.with_font(s: ui.Style, font: ui.Font) -> ui.Style { ui.Style { font, ..s } }
+
+@budget(max_heap_allocs: 0)
+pub fn Style.with_corners(s: ui.Style, corners: ui.CornerShape) -> ui.Style {
+    ui.Style { corners, ..s }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Style.with_opacity(s: ui.Style, opacity: f32) -> ui.Style { ui.Style { opacity, ..s } }
+
+@budget(max_heap_allocs: 0)
+pub fn Style.with_hover_opacity(s: ui.Style, hover_opacity: f32) -> ui.Style { ui.Style { hover_opacity: .Some(hover_opacity), ..s } }
+
+@budget(max_heap_allocs: 0)
+pub fn Style.with_pressed_opacity(s: ui.Style, pressed_opacity: f32) -> ui.Style { ui.Style { pressed_opacity: .Some(pressed_opacity), ..s } }
+
+@budget(max_heap_allocs: 0)
+pub fn Style.with_inherit_hover(s: ui.Style, inherit_hover: bool) -> ui.Style { ui.Style { inherit_hover, ..s } }
+
+@budget(max_heap_allocs: 0)
+pub fn Style.with_opacity_window(s: ui.Style, window: ui.OpacityWindow) -> ui.Style {
+    ui.Style { opacity_window: window, ..s }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Style.with_focus_for(s: ui.Style, focus_for: ui.Id) -> ui.Style {
+    ui.Style { focus_for, ..s }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Style.with_transition(s: ui.Style, transition: ui.Transition) -> ui.Style {
+    ui.Style { transition, ..s }
+}
+
+/// Opaque 4-byte handle to a deduplicated `ui.Style` in the current frame's `Decl.styles` palette.
+/// `StyleId.none()` (`raw == 0`) refers to slot 0 (`Style.plain()`). Valid only for the frame
+/// whose `View` interned it via `View.style` (or `Scene.intern_style`).
+@derive(Copy, Eq, Hash)
+pub struct StyleId {
+    priv raw: u32 = 0u32
+}
+
+/// The absent style handle (slot 0, `Style.plain()`).
+@budget(max_heap_allocs: 0)
+pub fn StyleId.none() -> ui.StyleId { ui.StyleId { raw: 0u32 } }
+
+/// Whether `id` is `StyleId.none()`.
+@budget(max_heap_allocs: 0)
+pub fn StyleId.is_none(id: ui.StyleId) -> bool { id.raw == 0u32 }
+
+/// Whether `id` names a non-plain interned `Style`.
+@budget(max_heap_allocs: 0)
+pub fn StyleId.is_some(id: ui.StyleId) -> bool { id.raw != 0u32 }
+
+@budget(max_heap_allocs: 0)
+priv fn style_id_from_raw(raw: u32) -> ui.StyleId { ui.StyleId { raw } }
+
+@budget(max_heap_allocs: 0)
+priv fn style_id_raw(id: ui.StyleId) -> u32 { id.raw }
+
+/// Flat `Copy` layout descriptor (64 bytes, align 4) passed to
+/// `View.{row,col,stack,scroll,row_ix,col_ix,grid,list}`, `View.open_*`, and `View.rect`.
+///
+/// `Box` carries layout constraints, child-snap opt-out, optional per-node `pad: ui.Insets`
+/// (overriding `Style.pad` when specified; `Insets.unset()` leaves `Style.pad` in effect), and
+/// an optional 4-byte `style` handle interned via `View.style(ui.Style { ... })`. Visual
+/// properties (padding via `Style.pad` too, fill, border, radius, opacity, clipping, motion, and
+/// typography) otherwise live on `ui.Style`.
+@derive(Copy)
+pub struct Box {
+    style: ui.StyleId = ui.StyleId.none()
+    w: ui.Sizing = ui.Sizing.Fill
+    h: ui.Sizing = ui.Sizing.Hug
+    gap: f32 = 0.0
+    /// Minimum width in points. Non-positive or non-finite values are unconstrained; wins over `max_w`.
+    min_w: f32 = 0.0
+    /// Maximum width in points. Non-positive or non-finite values are unconstrained.
+    max_w: f32 = 0.0
+    /// Minimum height in points. Non-positive or non-finite values are unconstrained; wins over `max_h`.
+    min_h: f32 = 0.0
+    /// Maximum height in points. Non-positive or non-finite values are unconstrained.
+    max_h: f32 = 0.0
+    align: ui.Align = ui.Align.Start
+    /// Main-axis placement of children inside a `Row` or `Col` when extra space remains.
+    justify: ui.Justify = ui.Justify.Start
+    snap: bool = false
+    /// Per-node padding overriding `Style.pad` when `specified` is true; `Insets.unset()` leaves `Style.pad` in effect.
+    pad: ui.Insets = ui.Insets.unset()
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Box.fill() -> ui.Box { ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill } }
+
+@budget(max_heap_allocs: 0)
+pub fn Box.hug() -> ui.Box { ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug } }
+
+@budget(max_heap_allocs: 0)
+pub fn Box.fixed(w: f32, h: f32) -> ui.Box {
+    ui.Box { w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: h } }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Box.gap(gap: f32) -> ui.Box { ui.Box { gap } }
+
+@budget(max_heap_allocs: 0)
+pub fn Box.row(gap: f32) -> ui.Box { ui.Box { h: ui.Sizing.Hug, gap, align: ui.Align.Center } }
+
+@budget(max_heap_allocs: 0)
+pub fn Box.col(gap: f32) -> ui.Box { ui.Box { h: ui.Sizing.Hug, gap } }
+
+@budget(max_heap_allocs: 0)
+pub fn Box.with_size(b: ui.Box, w: ui.Sizing, h: ui.Sizing) -> ui.Box {
+    ui.Box {
+        style: b.style, w, h, gap: b.gap,
+        min_w: b.min_w, max_w: b.max_w, min_h: b.min_h, max_h: b.max_h,
+        align: b.align, justify: b.justify, snap: b.snap, pad: b.pad,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Box.with_w(b: ui.Box, w: ui.Sizing) -> ui.Box { ui.Box.with_size(b, w, b.h) }
+
+@budget(max_heap_allocs: 0)
+pub fn Box.with_h(b: ui.Box, h: ui.Sizing) -> ui.Box { ui.Box.with_size(b, b.w, h) }
+
+@budget(max_heap_allocs: 0)
+pub fn Box.with_gap(b: ui.Box, gap: f32) -> ui.Box {
+    ui.Box {
+        style: b.style, w: b.w, h: b.h, gap,
+        min_w: b.min_w, max_w: b.max_w, min_h: b.min_h, max_h: b.max_h,
+        align: b.align, justify: b.justify, snap: b.snap, pad: b.pad,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Box.with_align(b: ui.Box, a: ui.Align) -> ui.Box {
+    ui.Box {
+        style: b.style, w: b.w, h: b.h, gap: b.gap,
+        min_w: b.min_w, max_w: b.max_w, min_h: b.min_h, max_h: b.max_h,
+        align: a, justify: b.justify, snap: b.snap, pad: b.pad,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Box.with_justify(b: ui.Box, justify: ui.Justify) -> ui.Box {
+    ui.Box {
+        style: b.style, w: b.w, h: b.h, gap: b.gap,
+        min_w: b.min_w, max_w: b.max_w, min_h: b.min_h, max_h: b.max_h,
+        align: b.align, justify, snap: b.snap, pad: b.pad,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Box.with_min(b: ui.Box, w: f32, h: f32) -> ui.Box {
+    ui.Box {
+        style: b.style, w: b.w, h: b.h, gap: b.gap,
+        min_w: w, max_w: b.max_w, min_h: h, max_h: b.max_h,
+        align: b.align, justify: b.justify, snap: b.snap, pad: b.pad,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Box.with_max(b: ui.Box, w: f32, h: f32) -> ui.Box {
+    ui.Box {
+        style: b.style, w: b.w, h: b.h, gap: b.gap,
+        min_w: b.min_w, max_w: w, min_h: b.min_h, max_h: h,
+        align: b.align, justify: b.justify, snap: b.snap, pad: b.pad,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Box.with_style(b: ui.Box, s: ui.StyleId) -> ui.Box {
+    ui.Box {
+        style: s, w: b.w, h: b.h, gap: b.gap,
+        min_w: b.min_w, max_w: b.max_w, min_h: b.min_h, max_h: b.max_h,
+        align: b.align, justify: b.justify, snap: b.snap, pad: b.pad,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Box.with_pad(b: ui.Box, pad: ui.Insets) -> ui.Box {
+    ui.Box {
+        style: b.style, w: b.w, h: b.h, gap: b.gap,
+        min_w: b.min_w, max_w: b.max_w, min_h: b.min_h, max_h: b.max_h,
+        align: b.align, justify: b.justify, snap: b.snap, pad,
+    }
+}
+
+/// Sets uniform padding on all four edges (`Insets.specified = true`).
+@budget(max_heap_allocs: 0)
+pub fn Box.with_pad_all(b: ui.Box, pt: f32) -> ui.Box { ui.Box.with_pad(b, ui.Insets.all(pt)) }
+
+/// Sets symmetric horizontal and vertical padding (`Insets.specified = true`).
+@budget(max_heap_allocs: 0)
+pub fn Box.with_pad_xy(b: ui.Box, x: f32, y: f32) -> ui.Box { ui.Box.with_pad(b, ui.Insets.xy(x, y)) }
+
+namespace ui.engine
+
+/// Only the newest insertion can be edited in place: a chained call
+/// (style, pad, clip) may discard it until another node shares the slot.
+@derive(Copy)
+struct StyleBucket { gen: u32 = 0, slot: u32 = 0 }
+
+struct StyleIndex {
+    buckets: Vec<StyleBucket>
+    /// Active bucket generation; private so callers outside `ui.engine` cannot rewind it onto a stale slot.
+    priv gen: u32 = 0
+    tail_node: u32 = NO_SLOT
+    tail_bucket: u64 = 0
+}
+
+fn StyleIndex.new(cap: u64) -> StyleIndex {
+    let ix = StyleIndex { buckets: Vec.filled(table_size(cap), StyleBucket {}) }
+    ix.reset()
+    ix
+}
+
+/// Generation zero is vacant. The only bucket touched on a normal begin
+/// is the permanent plain style at slot zero.
+@budget(max_heap_allocs: 0)
+fn StyleIndex.reset(mut ix: StyleIndex) {
+    if ix.gen == std.u32.MAX {
+        for b in mut ix.buckets { b.gen = 0 }
+        ix.gen = 0
+    }
+    ix.gen += 1
+    ix.tail_node = NO_SLOT
+    ix.tail_bucket = 0u64
+    let home = std.hash.mix64(ui.Style.plain().hash()) & (ix.buckets.len() - 1)
+    ix.buckets[home] = StyleBucket { gen: ix.gen }
+}
+
+/// Hash all fields, including the exact color components, then verify
+/// equality. mix64 spreads the high bits of float hashes across the mask.
+@budget(max_heap_allocs: 0)
+fn StyleIndex.probe(ix: StyleIndex, styles: Vec<ui.Style>, s: ui.Style) -> u64 {
+    let mask = ix.buckets.len() - 1
+    let b = std.hash.mix64(s.hash()) & mask
+    loop {
+        let found = ix.buckets[b]
+        if found.gen != ix.gen || styles[found.slot.to_u64()] == s { return b }
+        b = (b + 1) & mask
+    }
+}
+
+/// Resizes `ix.buckets` to `bucket_count` (a non-zero power of two), resets tail state,
+/// and re-inserts every existing style slot (`0` via `reset`, `1..styles.len()` via `probe`).
+fn StyleIndex.reindex(mut ix: StyleIndex, bucket_count: u64, styles: Vec<ui.Style>) {
+    ix.buckets = Vec.filled(bucket_count, StyleBucket {})
+    ix.reset()
+    for i in 1..styles.len() {
+        let b = ix.probe(styles, styles[i])
+        ix.buckets[b] = StyleBucket { gen: ix.gen, slot: i.to_u32() }
+    }
+}
+
+fn StyleIndex.grow(mut ix: StyleIndex, styles: Vec<ui.Style>) {
+    ix.reindex(ix.buckets.len() * 2, styles)
+}
+
+/// Unpublish a private tail before replacing it. No later insertion can
+/// have probed past it, so this deletion never splits a collision chain.
+pub fn Decl.intern_style(mut d: Decl, node: u32, s: ui.Style) -> u32 {
+    if node != NO_SLOT && d.palette.tail_node == node && node.to_u64() + 1 == d.len() {
+        d.palette.buckets[d.palette.tail_bucket].gen = 0
+        d.palette.tail_node = NO_SLOT
+        d.styles.truncate(d.styles.len() - 1)
+        d.palette_gen = d.palette_gen.wrapping_add(1u64)
+    }
+    let b = d.palette.probe(d.styles, s)
+    let found = d.palette.buckets[b]
+    if found.gen == d.palette.gen {
+        // A hit can publish the newest slot to another node, including
+        // via a memo palette interned before its nodes are appended.
+        if b == d.palette.tail_bucket { d.palette.tail_node = NO_SLOT }
+        return found.slot
+    }
+    if d.styles.len() >= d.palette.buckets.len() / 2 {
+        d.palette.grow(d.styles)
+        b = d.palette.probe(d.styles, s)
+    }
+    let slot = d.styles.len().to_u32()
+    d.styles.push(s)
+    if s.overlay { d.has_overlay = true }
+    d.palette.buckets[b] = StyleBucket { gen: d.palette.gen, slot }
+    d.palette.tail_node = node
+    d.palette.tail_bucket = b
+    d.palette_gen = d.palette_gen.wrapping_add(1u64)
+    slot
+}
+
+namespace ui
+
+/// A width and height in the medium's unit (points in `pkg/ui`, cells in `pkg/terminal`).
+@derive(Eq, Show, Copy)
+pub struct Size { w: f32, h: f32 }
+
+namespace ui.engine
+
+/// Set text: its size, and how far its first baseline lies below its top.
+@derive(Eq, Show, Copy)
+pub struct GlyphMetrics { w: f32, h: f32, base: f32, cap: f32 = 0.0 }
+
+namespace ui
+
+/// Typography for a text node: either relative `scale` against 13 pt body or an explicit
+/// `size_pt` (e.g. 44 pt display numerals), a `ui.FACE_*` weight/family slot (`FACE_REGULAR`,
+/// `FACE_MEDIUM`, `FACE_SEMIBOLD`, `FACE_BOLD`, `FACE_MONO`, `FACE_LIGHT`, `FACE_TABULAR_MONO`,
+/// or a registered `FACE_USER`+ slot), and horizontal `align`.
+@derive(Eq, Show, Hash, Copy)
+pub struct Font {
+    scale: f32 = 1.0
+    face: u8 = 0u8
+    size_pt: f32 = 0.0
+    align: ui.TextAlign = ui.TextAlign.Left
+    explicit_face: bool = false
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn Font.body() -> ui.Font { ui.Font { scale: 1.0 } }
+
+/// Explicit point size (up to 48 pt+) and `ui.FACE_*` slot; sets `scale` proportionally so
+/// layout measurement and GPU emission stay in lockstep.
+@budget(max_heap_allocs: 0)
+pub fn Font.sized(size_pt: f32, face: u8) -> ui.Font {
+    ui.Font.aligned(size_pt, face, ui.TextAlign.Left)
+}
+
+/// Explicit point size, `ui.FACE_*` slot, and horizontal alignment inside the laid-out box.
+@budget(max_heap_allocs: 0)
+pub fn Font.aligned(size_pt: f32, face: u8, align: ui.TextAlign) -> ui.Font {
+    ui.Font { scale: ui.nonneg_f32(size_pt) / 13.0, face, size_pt, align, explicit_face: true }
+}
+
+/// Effective font size in points: explicit finite `size_pt` when positive, else `13.0 * scale`.
+@budget(max_heap_allocs: 0)
+pub fn Font.effective_pt(f: ui.Font) -> f32 {
+    let pt = ui.nonneg_f32(f.size_pt)
+    if pt > 0.0 { pt } else { 13.0 * ui.nonneg_f32(f.scale) }
+}
+
+/// Effective scale factor relative to 13 pt body text for layout metrics.
+@budget(max_heap_allocs: 0)
+pub fn Font.effective_scale(f: ui.Font) -> f32 {
+    let pt = ui.nonneg_f32(f.size_pt)
+    if pt > 0.0 { pt / 13.0 } else { ui.nonneg_f32(f.scale) }
+}
+
+namespace ui.engine
+
+/// Pure text metrics for layout. `OutlineText` is the deterministic arm tests use;
+/// host-backed measurement goes through `HostText`'s inherent methods and `*_host` entry points.
+pub trait TextSystem {
+    /// `len` bytes of `bytes` from `at` in `font`, set on one line.
+    fn line(t: Self, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> ui.engine.GlyphMetrics
+    /// The same text broken into lines no wider than `width`.
+    fn wrap(t: Self, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> ui.engine.GlyphMetrics
+    fn empty(t: Self, font: ui.Font) -> ui.engine.GlyphMetrics
+}
+
+/// Phase 1: what `draw` declared, in pre-order. `end[i]` is one past node `i`'s last descendant,
+/// so its children are `i + 1`, then the `end` of each child in turn. `msg[i]` indexes the
+/// `View`'s messages; a node's text is `text_len[i]` bytes of `bytes` from `text_at[i]` in
+/// `font[i]`. `tracks` and `lists` hold what grids and lists declared, indexed from their `Kind`;
+/// `shares` the nodes `View.shared` tagged, `marks` what `View.describe` told a screen reader.
+/// `drift` says how each of `strokes` moves with time, `images` are the boxes showing an
+/// uploaded image, and `keys` the key bindings `draw` declared, first match wins.
+pub struct Decl {
+    id: Vec<ui.Id>
+    kind: Vec<ui.engine.Kind>
+    w: Vec<ui.Sizing>
+    h: Vec<ui.Sizing>
+    gap: Vec<f32>
+    parent: Vec<u32>
+    end: Vec<u32>
+    style: Vec<u32>
+    justify: Vec<ui.Justify>
+    min_w: Vec<f32>
+    max_w: Vec<f32>
+    min_h: Vec<f32>
+    max_h: Vec<f32>
+    snap: Vec<bool>
+    pad: Vec<ui.Insets>
+    msg: Vec<Option<u32>>
+    text_at: Vec<u32>
+    text_len: Vec<u32>
+    font: Vec<ui.Font>
+    bytes: Vec<u8>
+    tracks: Vec<ui.GridTrack>
+    lists: Vec<ui.ListAt>
+    shares: Vec<ui.engine.Share>
+    marks: Vec<ui.engine.Mark>
+    slides: Vec<ui.engine.TextSlide>
+    live_boxes: Vec<ui.engine.LiveAt> = []
+    paints: Vec<ui.engine.PaintAt> = []
+    paint_texts: Vec<ui.engine.PaintTextAt> = []
+    styles: Vec<ui.Style>
+    /// Style deduplication index owned by `ui.engine`; private so external callers cannot swap it
+    /// out from under `styles` or construct a `Decl` literal outside `ui.engine`.
+    priv palette: StyleIndex = StyleIndex.new(0)
+    /// Monotonic wrapping counter incremented whenever `Decl.intern_style` mutates `styles`
+    /// (including private-tail truncation/reuse); intentionally never reset by `Decl.clear`.
+    palette_gen: u64 = 0u64
+    /// Each canvas box this frame declared, and the strokes its painter emitted.
+    canvases: Vec<ui.canvas.Rec>
+    strokes: Vec<ui.engine.StrokeInst>
+    /// Each stroke's local canvas clip rect, parallel to `strokes` (`Rect.zero()` for none).
+    canvas_clip: Vec<ui.Rect>
+    drift: Vec<ui.canvas.Drift>
+    images: Vec<ui.engine.ImageAt>
+    icons: Vec<ui.engine.IconAt>
+    surfaces: Vec<ui.engine.SurfaceAt> = []
+    tris: Vec<ui.engine.TriAt> = []
+    keys: Vec<ui.engine.KeyBind>
+    has_routes: bool = false
+    /// Conservative latch: `true` once any `Style` with `overlay == true` is interned since `clear`.
+    /// Private-tail truncation never clears it; `Decl.clear` resets it to `false`.
+    has_overlay: bool = false
+    /// Nodes whose fixed axes participate in placement springs, in declaration order.
+    sprung: Vec<u32>
+    /// Owner generation paired with this declaration; zero for unowned decoration.
+    /// Empty in trees with no controls.
+    owner_gen: Vec<u64>
+}
+
+/// Node `node` shows uploaded image `image`, stretched over its rect.
+@derive(Eq, Copy)
+pub struct ImageAt { node: u32, image: ui.ImageId }
+
+/// Node `node` carries shared tag `tag`: the node that takes the tag next grows out of its rect.
+@derive(Eq, Copy)
+pub struct Share { node: u32, tag: ui.Id }
+
+@budget(max_heap_allocs: 0)
+pub fn sub_cap(cap: u64, floor: u64, scaled: u64) -> u64 {
+    if cap == 0u64 { 0u64 } else { std.num.max<u64>(floor, scaled) }
+}
+
+pub fn Decl.new(cap: u64) -> ui.engine.Decl {
+    let styles_cap: u64 = if cap == 0u64 { 1u64 } else { std.num.max<u64>(64u64, cap + 1u64) }
+    let styles = Vec.with_capacity<ui.Style>(styles_cap)
+    styles.push(ui.Style.plain())
+    ui.engine.Decl {
+        id: Vec.with_capacity<ui.Id>(cap)
+        kind: Vec.with_capacity<ui.engine.Kind>(cap)
+        w: Vec.with_capacity<ui.Sizing>(cap)
+        h: Vec.with_capacity<ui.Sizing>(cap)
+        gap: Vec.with_capacity<f32>(cap)
+        parent: Vec.with_capacity<u32>(cap)
+        end: Vec.with_capacity<u32>(cap)
+        style: Vec.with_capacity<u32>(cap)
+        justify: Vec.with_capacity<ui.Justify>(cap)
+        min_w: Vec.with_capacity<f32>(cap)
+        max_w: Vec.with_capacity<f32>(cap)
+        min_h: Vec.with_capacity<f32>(cap)
+        max_h: Vec.with_capacity<f32>(cap)
+        snap: Vec.with_capacity<bool>(cap)
+        pad: Vec.with_capacity<ui.Insets>(cap)
+        msg: Vec.with_capacity<Option<u32>>(cap)
+        text_at: Vec.with_capacity<u32>(cap)
+        text_len: Vec.with_capacity<u32>(cap)
+        font: Vec.with_capacity<ui.Font>(cap)
+        bytes: Vec.with_capacity<u8>(sub_cap(cap, 256u64, cap * 32u64))
+        tracks: Vec.with_capacity<ui.GridTrack>(sub_cap(cap, 16u64, cap))
+        lists: Vec.with_capacity<ui.ListAt>(sub_cap(cap, 16u64, cap / 4u64))
+        shares: Vec.with_capacity<ui.engine.Share>(sub_cap(cap, 16u64, cap))
+        marks: Vec.with_capacity<ui.engine.Mark>(cap)
+        slides: Vec.new<ui.engine.TextSlide>()
+        live_boxes: Vec.with_capacity<ui.engine.LiveAt>(cap)
+        paints: Vec.new<ui.engine.PaintAt>()
+        paint_texts: Vec.new<ui.engine.PaintTextAt>()
+        canvases: Vec.new<ui.canvas.Rec>()
+        strokes: Vec.new<ui.engine.StrokeInst>()
+        canvas_clip: Vec.new<ui.Rect>()
+        drift: Vec.new<ui.canvas.Drift>()
+        images: Vec.with_capacity<ui.engine.ImageAt>(sub_cap(cap, 16u64, cap / 4u64))
+        icons: Vec.with_capacity<ui.engine.IconAt>(sub_cap(cap, 64u64, cap))
+        surfaces: Vec.with_capacity<ui.engine.SurfaceAt>(sub_cap(cap, 8u64, cap / 8u64))
+        tris: Vec.new<ui.engine.TriAt>()
+        keys: Vec.with_capacity<ui.engine.KeyBind>(sub_cap(cap, 32u64, cap))
+        sprung: Vec.with_capacity(cap)
+        owner_gen: Vec.with_capacity(cap)
+        palette: StyleIndex.new(styles_cap)
+        styles
+    }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn Decl.style_of(d: ui.engine.Decl, i: u64) -> ui.Style {
+    d.styles[d.style[i].to_u64()]
+}
+
+/// Appends node `i`'s `ui.Style` directly into `dst` (caller guarantees spare capacity for one item).
+@inline(always)
+priv fn push_style_reserved(d: ui.engine.Decl, i: u64, mut dst: Vec<ui.Style>) {
+    let slot = d.style[i].to_u64()
+    let at = dst.len()
+    std.buf.copy_from_slice(mut dst.items, at, d.styles, slot, 1u64)
+}
+
+/// Appends node `i`'s `ui.Style` directly into `dst`, reserving one slot first.
+@inline
+fn Decl.push_style_of(d: ui.engine.Decl, i: u64, mut dst: Vec<ui.Style>) {
+    dst.reserve(1u64)
+    push_style_reserved(d, i, mut dst)
+}
+
+/// Returns whether node `i` clips its children without materializing a full `ui.Style`.
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn Decl.clips_children(d: ui.engine.Decl, i: u64) -> bool {
+    d.styles[d.style[i].to_u64()].clip_children
+}
+
+/// Returns whether node `i` snaps its direct children (either via `Box.snap` or `Style.snap_children`).
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn Decl.snaps_children(d: ui.engine.Decl, i: u64) -> bool {
+    d.snap[i] || d.styles[d.style[i].to_u64()].snap_children
+}
+
+/// Returns the effective padding for node `i` (`Box.pad` when specified, else `Style.pad`).
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn Decl.pad_of(d: ui.engine.Decl, i: u64) -> ui.Insets {
+    let p = d.pad[i]
+    if p.specified { p } else { d.styles[d.style[i].to_u64()].pad }
+}
+
+/// Returns whether node `i` declares `Style.overlay` without materializing a full `ui.Style`.
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn Decl.is_overlay(d: ui.engine.Decl, i: u64) -> bool {
+    d.styles[d.style[i].to_u64()].overlay
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Decl.len(d: ui.engine.Decl) -> u64 { d.id.len() }
+
+/// Whether a canvas declared a stroke that moves with time, so every frame must paint.
+@budget(max_heap_allocs: 0)
+pub fn Decl.drifting(d: ui.engine.Decl) -> bool {
+    let any = false
+    for rec in d.canvases { if rec.drifts { any = true; break } }
+    any
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Decl.clear(mut d: ui.engine.Decl) {
+    d.id.clear()
+    d.kind.clear()
+    d.w.clear()
+    d.h.clear()
+    d.gap.clear()
+    d.parent.clear()
+    d.end.clear()
+    d.style.clear()
+    d.justify.clear()
+    d.min_w.clear()
+    d.max_w.clear()
+    d.min_h.clear()
+    d.max_h.clear()
+    d.snap.clear()
+    d.pad.clear()
+    d.msg.clear()
+    d.text_at.clear()
+    d.text_len.clear()
+    d.font.clear()
+    d.bytes.clear()
+    d.tracks.clear()
+    d.lists.clear()
+    d.shares.clear()
+    d.marks.clear()
+    d.slides.clear()
+    d.live_boxes.clear()
+    d.paints.clear()
+    d.paint_texts.clear()
+    d.styles.clear()
+    d.palette.reset()
+    d.canvases.clear()
+    d.strokes.clear()
+    d.canvas_clip.clear()
+    d.drift.clear()
+    d.images.clear()
+    d.icons.clear()
+    d.surfaces.clear()
+    d.tris.clear()
+    d.keys.clear()
+    d.has_routes = false
+    d.has_overlay = false
+    d.sprung.clear()
+    d.owner_gen.clear()
+    d.styles.push(ui.Style.plain())
+}
+
+/// Phase 2: each node's natural size, the rect layout gave it, and its first baseline below its
+/// top. `line` is a text's one-line width, `probes` how often layout called the text system for each node
+/// (never more than 2), and `track_w` each grid column's width, beside `Decl.tracks`.
+pub struct Laid {
+    nat: Vec<ui.Size>
+    target: Vec<ui.Rect>
+    base: Vec<f32>
+    line: Vec<f32>
+    probes: Vec<u8>
+    track_w: Vec<f32>
+    priv cap: Vec<f32>
+    priv line_h: Vec<f32>
+    priv memo: HostMemo
+    priv cell_medium: bool = false
+}
+
+pub fn Laid.new(cap: u64) -> ui.engine.Laid {
+    ui.engine.Laid {
+        memo: HostMemo.new(cap)
+        nat: Vec.with_capacity<ui.Size>(cap)
+        target: Vec.with_capacity<ui.Rect>(cap)
+        base: Vec.with_capacity<f32>(cap)
+        line: Vec.with_capacity<f32>(cap)
+        probes: Vec.with_capacity<u8>(cap)
+        cap: Vec.with_capacity<f32>(cap)
+        line_h: Vec.with_capacity<f32>(cap)
+        track_w: Vec.with_capacity<f32>(sub_cap(cap, 16u64, cap))
+        cell_medium: false
+    }
+}
+
+/// True when the layout's text system reports cell-based (terminal) metrics at body font size.
+@budget(max_heap_allocs: 0)
+pub fn Laid.is_cell_medium(l: ui.engine.Laid) -> bool {
+    l.cell_medium
+}
+
+/// The most times layout measured any one node.
+@budget(max_heap_allocs: 0)
+pub fn Laid.most_probes(l: ui.engine.Laid) -> u8 {
+    let most: u8 = 0u8
+    for p in l.probes { if p > most { most = p } }
+    most
+}
+
+/// Every measurement layout made.
+@budget(max_heap_allocs: 0)
+pub fn Laid.all_probes(l: ui.engine.Laid) -> u64 {
+    let total: u64 = 0
+    for p in l.probes { total = total + p.to_u64() }
+    total
+}
+
+/// Bits of `Shown.state`.
+pub const HOVER: u8 = 1u8
+pub const PRESS: u8 = 2u8
+pub const FOCUS: u8 = 4u8
+
+/// Bit flags on `FadeText.flags`.
+pub const FADE_TEXT_FIELD: u8 = 1u8
+pub const FADE_TEXT_MULTILINE: u8 = 2u8
+pub const FADE_TEXT_BACKDROP: u8 = 4u8
+
+/// True when a `fade_exit` node of kind `k` may spawn an exit ghost.
+/// `Spacer` renders nothing; `Surface` is a native subview slot whose `SurfacePlacement` carries
+/// no alpha channel and must not stay pinned after unmount or slot reuse.
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn is_ghostable_kind(k: ui.engine.Kind) -> bool {
+    !(k is ui.engine.Kind.Spacer | ui.engine.Kind.Surface { slot: _ })
+}
+
+/// Snapshotted text run payload carried by a live `fade_exit` row or exiting ghost row.
+/// UTF-8 bytes live in `Shown.fade_bytes[byte_off..byte_off + byte_len]`.
+@derive(Eq, Copy)
+pub struct FadeText {
+    node: u32 = ui.NO_NODE
+    byte_off: u32 = 0u32
+    byte_len: u32 = 0u32
+    font: ui.Font = ui.Font {}
+    flags: u8 = 0u8
+    backdrop_luma: f32 = 0.0
+    slide_dx: f32 = 0.0
+    slide_dy: f32 = 0.0
+    slide_fade_y: f32 = 0.0
+    min_w: f32 = 0.0
+}
+
+/// Snapshotted icon payload carried by a live `fade_exit` row or exiting ghost row.
+/// UTF-8 symbol/path bytes live in `Shown.fade_bytes[byte_off..byte_off + byte_len]`.
+@derive(Eq, Copy)
+pub struct FadeIcon {
+    node: u32 = ui.NO_NODE
+    byte_off: u32 = 0u32
+    byte_len: u32 = 0u32
+    spec: ui.IconSpec = ui.IconSpec {}
+}
+
+/// Phase 3: each node's id, kind and layout target, where it is shown (its target moved by its
+/// motion offsets and the scroll offsets above it), its opacity and hover/press/focus bits, and
+/// its sampled `Style`. Rows from `exiting_from` on are ghosts, nodes that left and are fading
+/// where they were last shown, drawing their kept `Style` plus any snapshotted text/icon payload
+/// in `fade_texts`/`fade_icons`/`fade_bytes`; `tags` are this frame's shared tags; `clips`
+/// deduplicates projection-time window-space active clip rectangles indexed by both
+/// `StrokeInst.meta[0]` and `TriInst.meta[0]` (see `clips` for post-projection semantics).
+/// `live` holds resolved canvas strokes (drifted to this frame's time, scaled by `shown.alpha`,
+/// clipped/culled against `shown.clip`, and tagged with `STROKE_OVERLAY`), in each box's own
+/// coordinates, ordered base-before-overlay with one `lives` record per canvas.
+pub struct Shown {
+    id: Vec<ui.Id>
+    kind: Vec<ui.engine.Kind>
+    laid: Vec<ui.Rect>
+    presented: Vec<ui.Rect>
+    clip: Vec<ui.Rect>
+    /// Accumulated per-corner clip radii `[tl, tr, br, bl]` in points, parallel to `clip`.
+    clip_radii: Vec<[f32; 4]> = []
+    alpha: Vec<f32>
+    state: Vec<u8>
+    /// Each row's sampled `Style`, the ghost's copy of the surface it fades.
+    style: Vec<ui.Style>
+    tags: Vec<ui.engine.Share>
+    /// Deduplicated projection-time window-space active clip rectangles indexed by both
+    /// `StrokeInst.meta[0]` and `TriInst.meta[0]`. Post-projection mutations to `shown.presented`
+    /// or `shown.clip` do not automatically shift interned `shown.clips` slots, revive primitives
+    /// already culled at projection time, or re-intern `NO_CLIP` GPU clip indices; `NO_CLIP` (and
+    /// out-of-range) entries perform whole-primitive culling against `shown.clip[node]`, while
+    /// surviving `NO_CLIP` primitives keep `meta[0] == NO_CLIP` and record conservative unclipped
+    /// bounds for draw-band placement and `layout_lint` so GPU rasterization matches painter order.
+    clips: Vec<ui.Rect>
+    /// Per-corner radii `[tl, tr, br, bl]` parallel to `clips`.
+    clip_slot_radii: Vec<[f32; 4]> = []
+    live: Vec<ui.engine.StrokeInst>
+    lives: Vec<ui.canvas.Rec>
+    surfaces: Vec<ui.engine.SurfacePlacement> = []
+    /// Resolved triangles in each owning node's local coordinates (base-before-overlay), shifted by
+    /// `shown.presented[node]` during `encode_gpu`.
+    tris: Vec<ui.engine.TriInst> = []
+    /// Owning `Decl` node indices parallel to `tris`, used by `encode_gpu` (and `layout_lint`) to
+    /// interleave draw bands, shift node-local `tris` via `shown.presented[node]`, and cull
+    /// `NO_CLIP` (or out-of-range) entries via `shown.clip[node]`; entries missing from
+    /// `tri_nodes` or pointing out of range are skipped rather than emitted unshifted.
+    tri_nodes: Vec<u32> = []
+    field_slides: Vec<ui.engine.TextSlide> = []
+    field_paints: Vec<ui.engine.PaintAt> = []
+    field_text: Vec<u8> = []
+    field_preedit_node: u32 = ui.NO_NODE
+    ime_cursor: ui.ImeCursor = ui.ImeCursor.inactive()
+    /// Lazy snapshots of `fade_exit` text/button payloads: `0..ghost_texts_from` for live rows,
+    /// `ghost_texts_from..` for exiting ghosts (evicted ghost slots set `node = ui.NO_NODE`).
+    fade_texts: Vec<ui.engine.FadeText> = []
+    /// Lazy snapshots of `fade_exit` non-prewarm icon payloads: `0..ghost_icons_from` for live
+    /// rows, `ghost_icons_from..` for exiting ghosts (evicted slots set `node = ui.NO_NODE`).
+    fade_icons: Vec<ui.engine.FadeIcon> = []
+    /// Lazy UTF-8 byte backing store for `fade_texts` and `fade_icons`; ghost slices start at
+    /// `ghost_bytes_from` so `encode_gpu` splices `fb.text` only when an exiting ghost has bytes.
+    fade_bytes: Vec<u8> = []
+    /// Per-ghost index into `fade_texts` (`Text`/`Button`) or `fade_icons` (`Icon`), parallel to
+    /// rows `exiting_from..` when any `fade_exit` text/icon payload existed; `ui.NO_NODE` for none.
+    ghost_payload: Vec<u32> = []
+    ghost_texts_from: u32 = 0u32
+    ghost_icons_from: u32 = 0u32
+    ghost_bytes_from: u32 = 0u32
+    fade_texts_cap: u64 = 0u64
+    fade_icons_cap: u64 = 0u64
+    fade_bytes_cap: u64 = 0u64
+    ghost_payload_cap: u64 = 0u64
+    exiting_from: u32
+    /// Count of live rows in `0..exiting_from` carrying `fade_exit` on ghost-eligible kinds.
+    fade_exit_count: u64 = 0u64
+    focus_anchor: u32 = ui.NO_NODE
+    /// True when logical focus should render visible focus chrome on this committed frame.
+    focus_visible: bool = false
+    /// True when any live node in this committed frame declares `hover_opacity`, `pressed_opacity`, or `inherit_hover`.
+    has_hover_effects: bool = false
+    cancel_ime: bool = false
+    moving: bool = false
+    /// A sprung scroll is still settling, whatever any other track is doing.
+    scrolling: bool = false
+    bounds_settled: bool = false
+    /// True when the committed layout used cell-based (terminal) metrics.
+    priv cell_medium: bool = false
+    /// Reserved simultaneous ghost capacity (`cap` live + `cap` ghosts = `2 * cap` rows).
+    ghost_cap: u64
+}
+
+pub fn Shown.new(cap: u64) -> ui.engine.Shown {
+    let rows_cap: u64 = cap * 2u64
+    ui.engine.Shown {
+        id: Vec.with_capacity<ui.Id>(rows_cap)
+        kind: Vec.with_capacity<ui.engine.Kind>(rows_cap)
+        laid: Vec.with_capacity<ui.Rect>(rows_cap)
+        presented: Vec.with_capacity<ui.Rect>(rows_cap)
+        clip: Vec.with_capacity<ui.Rect>(rows_cap)
+        clip_radii: Vec.with_capacity<[f32; 4]>(rows_cap)
+        alpha: Vec.with_capacity<f32>(rows_cap)
+        state: Vec.with_capacity<u8>(rows_cap)
+        style: Vec.with_capacity<ui.Style>(rows_cap)
+        tags: Vec.with_capacity<ui.engine.Share>(sub_cap(cap, 16u64, cap))
+        clips: Vec.with_capacity<ui.Rect>(sub_cap(cap, 64u64, cap))
+        clip_slot_radii: Vec.with_capacity<[f32; 4]>(sub_cap(cap, 64u64, cap))
+        live: Vec.new<ui.engine.StrokeInst>()
+        lives: Vec.new<ui.canvas.Rec>()
+        surfaces: Vec.with_capacity<ui.engine.SurfacePlacement>(sub_cap(cap, 8u64, cap / 8u64))
+        tris: Vec.new<ui.engine.TriInst>()
+        tri_nodes: Vec.new<u32>()
+        field_slides: Vec.with_capacity<ui.engine.TextSlide>(sub_cap(cap, 8u64, cap))
+        field_paints: Vec.with_capacity<ui.engine.PaintAt>(sub_cap(cap, 16u64, cap * 2u64))
+        field_text: Vec.with_capacity<u8>(sub_cap(cap, 512u64, cap * 16u64))
+        exiting_from: 0u32
+        ghost_cap: cap
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Shown.clear(mut s: ui.engine.Shown) {
+    s.id.clear()
+    s.kind.clear()
+    s.laid.clear()
+    s.presented.clear()
+    s.clip.clear()
+    s.clip_radii.clear()
+    s.alpha.clear()
+    s.state.clear()
+    s.style.clear()
+    s.tags.clear()
+    s.clips.clear()
+    s.clip_slot_radii.clear()
+    s.live.clear()
+    s.lives.clear()
+    s.surfaces.clear()
+    s.tris.clear()
+    s.tri_nodes.clear()
+    s.field_slides.clear()
+    s.field_paints.clear()
+    s.field_text.clear()
+    s.fade_texts.clear()
+    s.fade_icons.clear()
+    s.fade_bytes.clear()
+    s.ghost_payload.clear()
+    s.ghost_texts_from = 0u32
+    s.ghost_icons_from = 0u32
+    s.ghost_bytes_from = 0u32
+    s.field_preedit_node = ui.NO_NODE
+    s.ime_cursor = ui.ImeCursor.inactive()
+    s.focus_anchor = ui.NO_NODE
+    s.focus_visible = false
+    s.has_hover_effects = false
+    s.cancel_ime = false
+    s.moving = false
+    s.scrolling = false
+    s.bounds_settled = false
+    s.cell_medium = false
+    s.exiting_from = 0u32
+    s.fade_exit_count = 0u64
+}
+
+/// Appends `src[at..at + len]` to `s.fade_bytes` when in bounds and representable as `u32`,
+/// returning its starting offset in `s.fade_bytes`. Caller reserves capacity via `ensure_sidecars`.
+@budget(max_heap_allocs: 0)
+pub fn Shown.push_fade_bytes(mut s: ui.engine.Shown, src: [u8], at: u64, len: u64) -> Option<u32> {
+    if len == 0u64 || at > src.len || len > src.len - at { return .None }
+    let off = s.fade_bytes.len()
+    let max_u32 = std.u32.MAX.to_u64()
+    if off > max_u32 || len > max_u32 - off { return .None }
+    s.fade_bytes.push_bytes(src[at..at + len])
+    .Some(off.to_u32())
+}
+
+/// Returns row `i`'s accumulated per-corner clip radii, or zeros when omitted by a test fixture.
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn Shown.clip_radii_at(s: ui.engine.Shown, i: u64) -> [f32; 4] {
+    if i < s.clip_radii.len() { s.clip_radii[i] } else { [0.0, 0.0, 0.0, 0.0] }
+}
+
+/// Returns `s.clips[i]`'s per-corner radii, or zeros when omitted.
+@budget(max_heap_allocs: 0)
+pub fn Shown.clip_slot_radii_at(s: ui.engine.Shown, i: u64) -> [f32; 4] {
+    if i < s.clip_slot_radii.len() { s.clip_slot_radii[i] } else { [0.0, 0.0, 0.0, 0.0] }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn same_clip_slot(a_clip: ui.Rect, a_radii: [f32; 4], clip: ui.Rect, radii: [f32; 4]) -> bool {
+    ui.engine.same_rect_bits(a_clip, clip)
+        && a_radii[0u64].to_bits() == radii[0u64].to_bits()
+        && a_radii[1u64].to_bits() == radii[1u64].to_bits()
+        && a_radii[2u64].to_bits() == radii[2u64].to_bits()
+        && a_radii[3u64].to_bits() == radii[3u64].to_bits()
+}
+
+/// Interns `(clip, radii)` into `s.clips` and returns its index (`ui.NO_CLIP` when unclipped).
+@budget(max_heap_allocs: 0)
+pub fn Shown.push_rounded_clip(mut s: ui.engine.Shown, clip: ui.Rect, radii: [f32; 4]) -> u32 {
+    if ui.engine.is_no_clip(clip) { return ui.engine.NO_CLIP }
+    let n = s.clips.len()
+    if s.clip_slot_radii.len() > n {
+        s.clip_slot_radii.truncate(n)
+    }
+    while s.clip_slot_radii.len() < n {
+        s.clip_slot_radii.push([0.0, 0.0, 0.0, 0.0])
+    }
+    if n > 0u64 {
+        let last = n - 1u64
+        if same_clip_slot(s.clips[last], s.clip_slot_radii[last], clip, radii) {
+            return last.to_u32()
+        }
+        for i in 0..last {
+            if same_clip_slot(s.clips[i], s.clip_slot_radii[i], clip, radii) {
+                return i.to_u32()
+            }
+        }
+    }
+    let ix = n.to_u32()
+    s.clips.push(clip)
+    s.clip_slot_radii.push(radii)
+    ix
+}
+
+/// Interns `clip` into `s.clips` and returns its index (`ui.NO_CLIP` when unclipped).
+@budget(max_heap_allocs: 0)
+pub fn Shown.push_clip(mut s: ui.engine.Shown, clip: ui.Rect) -> u32 {
+    s.push_rounded_clip(clip, [0.0, 0.0, 0.0, 0.0])
+}
+
+/// The row showing `id`, live or a ghost.
+@budget(max_heap_allocs: 0)
+pub fn Shown.find(s: ui.engine.Shown, id: ui.Id) -> Option<u64> {
+    let found = Option<u64>.None
+    for i in 0..s.id.len() {
+        if s.id[i] == id { found = Option<u64>.Some { value: i }; break }
+    }
+    found
+}
+
+/// A pointer target: a button, a scroll view the wheel moves, or an overlay backdrop blocker.
+@derive(Eq, Copy)
+pub struct Hit {
+    id: ui.Id
+    node: u32
+    at: ui.Rect
+    kind: ui.engine.Kind
+    overlay: bool = false
+    blocks: bool = false
+    clip: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    clip_radii: ui.CornerRadii = ui.CornerRadii {}
+}
+
+/// A filled rect: a container's background or a button, with its clip, state bits and opacity.
+@derive(Eq, Copy)
+pub struct Quad { at: ui.Rect, clip: ui.Rect, state: u8, alpha: f32 }
+
+/// A run of text to set at `at`.
+@derive(Eq, Copy)
+pub struct Run { at: ui.Rect, clip: ui.Rect, text_at: u32, text_len: u32, alpha: f32 }
+
+/// Phase 3's projection of `Shown`: what the shell draws and what input hits, back to front. A shell
+/// that encodes `shown` itself (`ui.engine.Backend.projects_paint`) fills `hits` alone.
+pub struct Projected { hits: Vec<ui.engine.Hit>, quads: Vec<ui.engine.Quad>, runs: Vec<ui.engine.Run> }
+
+pub fn Projected.new(cap: u64) -> ui.engine.Projected {
+    ui.engine.Projected {
+        hits: Vec.with_capacity<ui.engine.Hit>(cap)
+        quads: Vec.with_capacity<ui.engine.Quad>(cap * 2u64)
+        runs: Vec.with_capacity<ui.engine.Run>(cap)
+    }
+}
+
+/// One window's four groups. `prev` is the last presented `Shown`, which paint compares against.
+pub struct Frame<Msg> {
+    v: ui.View<Msg>
+    laid: ui.engine.Laid
+    sizes: SizeInputs
+    shown: ui.engine.Shown
+    prev: ui.engine.Shown
+    out: ui.engine.Projected
+    /// The phases the last frame ran.
+    ran: Vec<ui.engine.Phase>
+}
+
+/// Swaps `prev` and `shown` in O(1) without copying any vectors, called at the start of phase 3 so
+/// `shown` always holds the just-presented frame when `Window.step` returns.
+@budget(max_heap_allocs: 0)
+pub fn Frame.swap_shown<Msg>(mut s: ui.engine.Frame<Msg>) {
+    let old = move s.prev
+    s.prev = move s.shown
+    s.shown = move old
+}
+
+/// A slab with room for `cap` live nodes (and `cap` simultaneous exiting ghosts), reserved at open.
+pub fn Frame.new<Msg>(cap: u64, vw: f32, vh: f32) -> ui.engine.Frame<Msg> {
+    ui.engine.Frame<Msg> {
+        v: ui.View.new<Msg>(cap, vw, vh)
+        laid: ui.engine.Laid.new(cap)
+        sizes: SizeInputs.new(cap)
+        shown: ui.engine.Shown.new(cap)
+        prev: ui.engine.Shown.new(cap)
+        out: ui.engine.Projected.new(cap)
+        ran: Vec.with_capacity<ui.engine.Phase>(if cap == 0u64 { 0u64 } else { 4u64 })
+    }
+}

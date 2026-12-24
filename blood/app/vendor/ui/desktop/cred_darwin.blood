@@ -1,0 +1,93 @@
+/// Native Darwin Keychain `CredentialHost` layer (`CredentialHost.Live`) backed by
+/// `darwin/keychain_darwin.h` (`Foundation` + `Security` only; zero AppKit/UIKit dependency).
+///
+/// On Darwin targets (macOS, iOS, simulators, Catalyst — covered by `@target(os: "macos")`),
+/// operations dispatch directly into `Security.framework` without an in-memory plaintext cache.
+/// On non-Darwin targets, valid calls fail with `CredentialError.Unsupported` after validating
+/// inputs, without linking `blood_ui_desktop_cred_*`.
+namespace ui.desktop
+
+priv const CRED_OK: i32 = 0i32
+priv const CRED_ERR_NOT_FOUND: i32 = -1i32
+priv const CRED_ERR_ACCESS_DENIED: i32 = -2i32
+priv const CRED_ERR_INVALID_KEY: i32 = -3i32
+priv const CRED_ERR_INVALID_SECRET: i32 = -4i32
+priv const CRED_ERR_BUFFER_TOO_SMALL: i32 = -5i32
+priv const CRED_ERR_FAILED: i32 = -6i32
+
+/// Low-level Darwin Keychain C ABI bindings backing `CredentialHost.Live`.
+/// `@target(os: "macos")` covers every Darwin target (`os_tag() == 1`: macOS, iOS, simulators, Catalyst).
+@target(os: "macos")
+pub extern service KeychainSys {
+    priv fn cred_get(
+        svc: [u8],
+        acct: [u8],
+        mut out: [u8],
+        mut out_len: u64,
+    ) -> i32 = "blood_ui_desktop_cred_get"
+
+    priv fn cred_set(
+        svc: [u8],
+        acct: [u8],
+        secret: [u8],
+    ) -> i32 = "blood_ui_desktop_cred_set"
+
+    priv fn cred_delete(
+        svc: [u8],
+        acct: [u8],
+    ) -> i32 = "blood_ui_desktop_cred_delete"
+}
+
+priv fn cred_status_to_error(code: i32) -> CredentialError {
+    if code == CRED_ERR_NOT_FOUND {
+        CredentialError.NotFound
+    } else if code == CRED_ERR_ACCESS_DENIED {
+        CredentialError.AccessDenied
+    } else if code == CRED_ERR_INVALID_KEY {
+        CredentialError.InvalidKey
+    } else if code == CRED_ERR_INVALID_SECRET {
+        CredentialError.InvalidSecret
+    } else if code == CRED_ERR_BUFFER_TOO_SMALL || code == CRED_ERR_FAILED {
+        CredentialError.Failed
+    } else {
+        CredentialError.Failed
+    }
+}
+
+/// Live platform provider for `CredentialHost`. Requires `KeychainSys`.
+/// Each operation guards directly with `!(std.os.target() is .MacOs)` so `Emit`'s
+/// intraprocedural `prune_target_blocks` strips `@target(os: "macos")` calls off Darwin.
+pub layer CredentialHost.Live: CredentialHost needs { KeychainSys } {
+    fn get(service_name: str, account: str) -> Vec<u8> fails { CredentialError } {
+        validate_credential_key(service_name, account)?
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        provide { std.mem.Arena } {
+            let buf: [u8] = std.slice.new<u8>(MAX_CREDENTIAL_SECRET_BYTES, 0u8)
+            defer std.mem.volatile_zero(mut buf)
+            let out_len: u64 = 0u64
+            let rc: i32 = KeychainSys.cred_get(service_name, account, mut buf, mut out_len)
+            if rc != CRED_OK { fail cred_status_to_error(rc) }
+            if out_len == 0u64 || out_len > MAX_CREDENTIAL_SECRET_BYTES {
+                fail .Failed
+            }
+            let out: Vec<u8> = Vec.with_capacity_u8(out_len)
+            out.push_bytes(buf[0u64..out_len])
+            out
+        }
+    }
+
+    fn set(service_name: str, account: str, secret: [u8]) fails { CredentialError } {
+        validate_credential_key(service_name, account)?
+        validate_credential_secret(secret)?
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc: i32 = KeychainSys.cred_set(service_name, account, secret)
+        if rc != CRED_OK { fail cred_status_to_error(rc) }
+    }
+
+    fn delete(service_name: str, account: str) fails { CredentialError } {
+        validate_credential_key(service_name, account)?
+        if !(std.os.target() is .MacOs) { fail .Unsupported }
+        let rc: i32 = KeychainSys.cred_delete(service_name, account)
+        if rc != CRED_OK { fail cred_status_to_error(rc) }
+    }
+}

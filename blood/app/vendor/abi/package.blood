@@ -1,0 +1,9 @@
+/// `abi`: `@derive(abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)` C11, Metal, WGSL and HLSL layout and prototype headers.
+/// Pure Blood: no capabilities and no C sources; `tests` holds its clang-verified tests, and the
+/// live `@export` test lives in nested `abi.export_tests` under `export_tests/` so `abi` stays pure
+/// (no `ffi` grant needed by consumers).
+Package {
+    name: "abi"
+    caps: []
+    test_caps: [.Fs, .Env, .Process]
+}

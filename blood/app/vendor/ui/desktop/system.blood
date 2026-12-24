@@ -1,0 +1,375 @@
+/// Native `Host` layer (`Host.Live`) backed by the narrow C ABI in `desktop_abi.h`.
+///
+/// On macOS, calls dispatch into `mac/desktop_mac.m` (AppKit panels, dock tile, NSWorkspace,
+/// UNUserNotificationCenter, NSPasteboard). On Linux and Windows, `desktop_stub.c` returns
+/// `Unsupported`. On WebAssembly targets, calls short-circuit to `Unsupported` without linking.
+namespace ui.desktop
+
+priv const DESKTOP_OK: i32 = 0i32
+priv const DESKTOP_CANCELLED: i32 = 1i32
+priv const DESKTOP_ERR_UNSUPPORTED: i32 = -1i32
+priv const DESKTOP_ERR_INVALID_URL: i32 = -2i32
+priv const DESKTOP_ERR_INVALID_ARG: i32 = -3i32
+priv const DESKTOP_ERR_FAILED: i32 = -4i32
+priv const DESKTOP_ERR_NO_APP: i32 = -5i32
+priv const DESKTOP_ERR_NO_BUNDLE: i32 = -6i32
+
+priv const OPEN_FLAG_FILES: u32 = 1u32
+priv const OPEN_FLAG_DIRS: u32 = 2u32
+priv const OPEN_FLAG_MULTI: u32 = 4u32
+
+priv const MAX_RESULT_BYTES: u64 = 16777216u64
+
+/// Low-level C ABI backing `Host.Live`.
+pub extern service DesktopSys {
+    @target(os = "macos", os = "linux", os = "windows")
+    fn open_files(
+        title: [u8],
+        prompt: [u8],
+        dir: [u8],
+        exts_nl: [u8],
+        flags: u32,
+        mut out_token: u64,
+        mut out_len: u64,
+    ) -> i32 = "blood_ui_desktop_open_files"
+
+    @target(os = "macos", os = "linux", os = "windows")
+    fn save_file(
+        title: [u8],
+        prompt: [u8],
+        dir: [u8],
+        default_name: [u8],
+        exts_nl: [u8],
+        mut out_token: u64,
+        mut out_len: u64,
+    ) -> i32 = "blood_ui_desktop_save_file"
+
+    @target(os = "macos", os = "linux", os = "windows")
+    fn result_copy(token: u64, mut out: [u8]) -> u64 = "blood_ui_desktop_result_copy"
+
+    @target(os = "macos", os = "linux", os = "windows")
+    fn result_free(token: u64) = "blood_ui_desktop_result_free"
+
+    @target(os = "macos", os = "linux", os = "windows")
+    fn set_dock_badge(has_label: u32, label: [u8]) -> i32 = "blood_ui_desktop_set_dock_badge"
+
+    @target(os = "macos", os = "linux", os = "windows")
+    fn open_url(url: [u8]) -> i32 = "blood_ui_desktop_open_url"
+
+    @target(os = "macos", os = "linux", os = "windows")
+    fn reveal_file(path: [u8]) -> i32 = "blood_ui_desktop_reveal_file"
+
+    @target(os = "macos", os = "linux", os = "windows")
+    fn notify(
+        title: [u8],
+        body: [u8],
+        has_subtitle: u32,
+        subtitle: [u8],
+        has_identifier: u32,
+        identifier: [u8],
+    ) -> i32 = "blood_ui_desktop_notify"
+
+    @target(os = "macos", os = "linux", os = "windows")
+    fn dismiss_notification(identifier: [u8]) -> i32 = "blood_ui_desktop_dismiss_notification"
+
+    @target(os = "macos", os = "linux", os = "windows")
+    fn poll_notification_click(mut out_token: u64, mut out_len: u64) -> i32 =
+        "blood_ui_desktop_poll_notification_click"
+
+    @target(os = "macos", os = "linux", os = "windows")
+    fn clipboard_read_files(mut out_token: u64, mut out_len: u64) -> i32 =
+        "blood_ui_desktop_clipboard_read_files"
+
+    @target(os = "macos", os = "linux", os = "windows")
+    fn clipboard_write_files(paths_nul: [u8]) -> i32 = "blood_ui_desktop_clipboard_write_files"
+
+    @target(os = "macos", os = "linux", os = "windows")
+    fn clipboard_read_png(mut out_token: u64, mut out_len: u64) -> i32 =
+        "blood_ui_desktop_clipboard_read_png"
+
+    @target(os = "macos", os = "linux", os = "windows")
+    fn clipboard_write_png(png: [u8]) -> i32 = "blood_ui_desktop_clipboard_write_png"
+}
+
+priv fn status_to_error(code: i32) -> Error {
+    if code == DESKTOP_ERR_UNSUPPORTED {
+        Error.Unsupported
+    } else if code == DESKTOP_ERR_INVALID_URL {
+        Error.InvalidUrl { message: "URL rejected by desktop host" }
+    } else if code == DESKTOP_ERR_INVALID_ARG {
+        Error.InvalidInput { message: "argument rejected by desktop host" }
+    } else if code == DESKTOP_ERR_NO_APP {
+        Error.Failed { message: "no active desktop application" }
+    } else if code == DESKTOP_ERR_NO_BUNDLE {
+        Error.Failed { message: "notifications require a bundled app with a bundle identifier" }
+    } else if code == DESKTOP_ERR_FAILED {
+        Error.Failed { message: "desktop host operation failed" }
+    } else {
+        Error.Failed { message: "unexpected desktop host status $code" }
+    }
+}
+
+priv fn opt_to_str_view(value: Option<str>) -> view str from { value } {
+    match value {
+        .Some(s) => s
+        .None => ""
+    }
+}
+
+fn encode_extensions(exts: Vec<str>) -> str fails { Error } {
+    let total: u64 = 0u64
+    for i in 0..exts.len() {
+        let sep: u64 = if i > 0u64 { 1u64 } else { 0u64 }
+        let elen: u64 = exts[i].len()
+        let rem: u64 = MAX_INPUT_BYTES - total
+        if sep > rem || elen > rem - sep {
+            fail .InvalidInput { message: "allowed_extensions exceeds maximum encoded length" }
+        }
+        total += sep + elen
+    }
+    if total == 0u64 {
+        return ""
+    }
+    let raw = std.bytes.Bytes.with_capacity(total)
+    for i in 0..exts.len() {
+        if i > 0u64 {
+            raw.push_byte('\n')
+        }
+        raw.push_str(exts[i])
+    }
+    try {
+        std.bytes.Bytes.into_str(move raw)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidInput { message: "allowed_extensions is not valid UTF-8" }
+    }
+}
+
+priv fn encode_nul_paths(paths: [str], total: u64) -> std.bytes.Bytes {
+    let raw = std.bytes.Bytes.with_capacity(total)
+    for i in 0..paths.len() {
+        if i > 0u64 {
+            raw.push_byte(0u8)
+        }
+        raw.push_str(paths[i])
+    }
+    raw
+}
+
+priv fn copy_result_bytes(token: u64, n: u64, max_len: u64, label: str) -> Vec<u8> needs { DesktopSys } fails { Error } {
+    if n > max_len {
+        fail .Failed { message: "$label exceeded size limit" }
+    }
+    let raw = std.bytes.Bytes.zeroed(n)
+    let dst: [u8] = raw.slice_mut(0u64, n)
+    let got: u64 = DesktopSys.result_copy(token, mut dst)
+    if got != n {
+        fail .Failed { message: "$label copy failed" }
+    }
+    raw.into_vec()
+}
+
+/// Decodes a NUL-separated UTF-8 path list returned by the desktop host (`open_files`,
+/// `clipboard_read_files`). Rejects empty segments (leading, trailing, or consecutive NUL bytes).
+pub fn decode_nul_paths(bytes: [u8]) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    if bytes.is_empty() {
+        return out
+    }
+    loop (start: u64 = 0u64) {
+        let end: u64 = std.bytes.find_byte(bytes, start, bytes.len(), 0u8)
+        if end == start {
+            fail .Failed { message: "desktop host returned empty path segment" }
+        }
+        let path: str = try {
+            std.bytes.to_str(bytes[start..end])?
+        } catch {
+            std.Malformed { .. } => fail .Failed { message: "desktop host returned invalid UTF-8 path" }
+        }
+        out.push(move path)
+        if end == bytes.len() {
+            break out
+        }
+        continue(end + 1u64)
+    }
+}
+
+/// Decodes a single non-empty UTF-8 string returned by the desktop host (`save_file`,
+/// `poll_notification_click`). Rejects empty slices, embedded NUL bytes, and invalid UTF-8.
+pub fn decode_single_utf8(bytes: [u8], label: str) -> str fails { Error } {
+    if bytes.is_empty() {
+        fail .Failed { message: "$label returned empty value" }
+    }
+    if std.bytes.find_byte_opt(bytes, 0u8) is .Some(_) {
+        fail .Failed { message: "$label contained embedded NUL byte" }
+    }
+    try {
+        std.bytes.to_str(bytes)?
+    } catch {
+        std.Malformed { .. } => fail .Failed { message: "$label returned invalid UTF-8" }
+    }
+}
+
+/// Live platform provider for `Host`. Requires `DesktopSys`.
+/// Each op guards directly with `std.os.target() is .Wasm` rather than a helper so `Emit`'s
+/// intraprocedural `prune_target_blocks` strips `@target`-gated `DesktopSys` calls on wasm32.
+pub layer Host.Live: Host needs { DesktopSys } {
+    fn open_files(opts: OpenFileOptions) -> Option<Vec<str>> fails { Error } {
+        validate_open_options(opts)?
+        let exts: str = encode_extensions(opts.allowed_extensions)?
+        if std.os.target() is .Wasm { fail .Unsupported }
+        let title: view str = opt_to_str_view(opts.title)
+        let prompt: view str = opt_to_str_view(opts.prompt)
+        let dir: view str = opt_to_str_view(opts.directory)
+        let flags: u32 = (if opts.can_choose_files { OPEN_FLAG_FILES } else { 0u32 })
+            | (if opts.can_choose_directories { OPEN_FLAG_DIRS } else { 0u32 })
+            | (if opts.allows_multiple { OPEN_FLAG_MULTI } else { 0u32 })
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let rc: i32 = DesktopSys.open_files(title, prompt, dir, exts, flags, mut token, mut n)
+        defer DesktopSys.result_free(token)
+        if rc == DESKTOP_CANCELLED { return .None }
+        if rc != DESKTOP_OK { fail status_to_error(rc) }
+        if n == 0u64 { return .Some([]) }
+        if n > MAX_RESULT_BYTES {
+            fail .Failed { message: "desktop dialog result exceeded size limit" }
+        }
+        provide { std.mem.Arena } {
+            let buf: [u8] = std.slice.new<u8>(n, 0u8)
+            let got: u64 = DesktopSys.result_copy(token, mut buf)
+            if got != n {
+                fail .Failed { message: "desktop dialog result copy failed" }
+            }
+            .Some(decode_nul_paths(buf)?)
+        }
+    }
+
+    fn save_file(opts: SaveFileOptions) -> Option<str> fails { Error } {
+        validate_save_options(opts)?
+        let exts: str = encode_extensions(opts.allowed_extensions)?
+        if std.os.target() is .Wasm { fail .Unsupported }
+        let title: view str = opt_to_str_view(opts.title)
+        let prompt: view str = opt_to_str_view(opts.prompt)
+        let dir: view str = opt_to_str_view(opts.directory)
+        let default_name: view str = opt_to_str_view(opts.default_name)
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let rc: i32 = DesktopSys.save_file(title, prompt, dir, default_name, exts, mut token, mut n)
+        defer DesktopSys.result_free(token)
+        if rc == DESKTOP_CANCELLED { return .None }
+        if rc != DESKTOP_OK { fail status_to_error(rc) }
+        if n == 0u64 {
+            fail .Failed { message: "desktop save dialog returned empty path" }
+        }
+        if n > MAX_RESULT_BYTES {
+            fail .Failed { message: "desktop dialog result exceeded size limit" }
+        }
+        provide { std.mem.Arena } {
+            let buf: [u8] = std.slice.new<u8>(n, 0u8)
+            let got: u64 = DesktopSys.result_copy(token, mut buf)
+            if got != n {
+                fail .Failed { message: "desktop dialog result copy failed" }
+            }
+            .Some(decode_single_utf8(buf, "desktop save dialog path")?)
+        }
+    }
+
+    fn set_dock_badge(label: Option<str>) fails { Error } {
+        validate_dock_badge(label)?
+        if std.os.target() is .Wasm { fail .Unsupported }
+        let has_label: u32 = if label is .Some(_) { 1u32 } else { 0u32 }
+        let text: view str = opt_to_str_view(label)
+        let rc: i32 = DesktopSys.set_dock_badge(has_label, text)
+        if rc != DESKTOP_OK { fail status_to_error(rc) }
+    }
+
+    fn open_url(url: str) fails { Error } {
+        validate_open_url(url)?
+        if std.os.target() is .Wasm { fail .Unsupported }
+        let rc: i32 = DesktopSys.open_url(url)
+        if rc != DESKTOP_OK { fail status_to_error(rc) }
+    }
+
+    fn reveal_file(path: str) fails { Error } {
+        validate_reveal_path(path)?
+        if std.os.target() is .Wasm { fail .Unsupported }
+        let rc: i32 = DesktopSys.reveal_file(path)
+        if rc != DESKTOP_OK { fail status_to_error(rc) }
+    }
+
+    fn notify(note: Notification) fails { Error } {
+        validate_notification(note)?
+        if std.os.target() is .Wasm { fail .Unsupported }
+        let has_sub: u32 = if note.subtitle is .Some(_) { 1u32 } else { 0u32 }
+        let sub: view str = opt_to_str_view(note.subtitle)
+        let has_id: u32 = if note.identifier is .Some(_) { 1u32 } else { 0u32 }
+        let ident: view str = opt_to_str_view(note.identifier)
+        let rc: i32 = DesktopSys.notify(note.title, note.body, has_sub, sub, has_id, ident)
+        if rc != DESKTOP_OK { fail status_to_error(rc) }
+    }
+
+    fn dismiss_notification(identifier: str) fails { Error } {
+        validate_notification_identifier(identifier)?
+        if std.os.target() is .Wasm { fail .Unsupported }
+        let rc: i32 = DesktopSys.dismiss_notification(identifier)
+        if rc != DESKTOP_OK { fail status_to_error(rc) }
+    }
+
+    fn poll_notification_click() -> Option<str> fails { Error } {
+        if std.os.target() is .Wasm { fail .Unsupported }
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let rc: i32 = DesktopSys.poll_notification_click(mut token, mut n)
+        defer DesktopSys.result_free(token)
+        if rc != DESKTOP_OK { fail status_to_error(rc) }
+        if n == 0u64 { return .None }
+        if n > MAX_INPUT_BYTES {
+            fail .Failed { message: "notification identifier exceeded size limit" }
+        }
+        provide { std.mem.Arena } {
+            let buf: [u8] = std.slice.new<u8>(n, 0u8)
+            let got: u64 = DesktopSys.result_copy(token, mut buf)
+            if got != n {
+                fail .Failed { message: "notification identifier copy failed" }
+            }
+            .Some(decode_single_utf8(buf, "notification identifier")?)
+        }
+    }
+
+    fn clipboard_read_files() -> Vec<str> fails { Error } {
+        if std.os.target() is .Wasm { fail .Unsupported }
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let rc: i32 = DesktopSys.clipboard_read_files(mut token, mut n)
+        defer DesktopSys.result_free(token)
+        if rc != DESKTOP_OK { fail status_to_error(rc) }
+        if n == 0u64 { return [] }
+        let buf: Vec<u8> = copy_result_bytes(token, n, MAX_CLIPBOARD_FILES_BYTES, "clipboard file list")?
+        decode_nul_paths(buf)?
+    }
+
+    fn clipboard_write_files(paths: [str]) fails { Error } {
+        let total: u64 = validate_clipboard_files(paths)?
+        if std.os.target() is .Wasm { fail .Unsupported }
+        let encoded = encode_nul_paths(paths, total)
+        let rc: i32 = DesktopSys.clipboard_write_files(encoded.view_of())
+        if rc != DESKTOP_OK { fail status_to_error(rc) }
+    }
+
+    fn clipboard_read_png() -> Option<Vec<u8>> fails { Error } {
+        if std.os.target() is .Wasm { fail .Unsupported }
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let rc: i32 = DesktopSys.clipboard_read_png(mut token, mut n)
+        defer DesktopSys.result_free(token)
+        if rc != DESKTOP_OK { fail status_to_error(rc) }
+        if n == 0u64 { return .None }
+        .Some(copy_result_bytes(token, n, MAX_CLIPBOARD_PNG_BYTES, "clipboard PNG")?)
+    }
+
+    fn clipboard_write_png(png: [u8]) fails { Error } {
+        validate_clipboard_png(png)?
+        if std.os.target() is .Wasm { fail .Unsupported }
+        let rc: i32 = DesktopSys.clipboard_write_png(png)
+        if rc != DESKTOP_OK { fail status_to_error(rc) }
+    }
+}

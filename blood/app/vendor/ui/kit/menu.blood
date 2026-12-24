@@ -1,0 +1,359 @@
+/// Structured overlay menu entries, pure keyboard-navigation state machine, and themed renderer.
+///
+/// Complements the lightweight flat-label `ui.kit.menu` helper in `select.blood` without duplicating
+/// its symbol: [[menu_with]] supports disabled and destructive actions, shortcut labels, separators,
+/// section headers, keyboard highlight state, and optional backdrop/Escape dismissal.
+namespace ui.kit
+
+priv const MENU_ROW_H: f32 = 28.0
+priv const MENU_PAD: f32 = 4.0
+priv const MENU_GAP: f32 = 2.0
+priv const MENU_DISABLED_OPACITY: f32 = 0.45
+priv const MENU_DESTRUCTIVE_BG_ALPHA: f32 = 0.14
+priv const MENU_SHORTCUT_RIGHT_PAD: f32 = 64.0
+priv const MENU_MAX_SCAN_U32: u64 = 4294967295u64
+priv const MENU_FONT_PT: f32 = 13.0
+
+/// One entry in a structured menu rendered by [[menu_with]].
+@derive(Eq, Show)
+pub enum MenuEntry {
+    Action {
+        id: str
+        label: str
+        shortcut: str = ""
+        disabled: bool = false
+        destructive: bool = false
+    }
+    Separator
+    SectionHeader { label: str }
+}
+
+/// Returns `true` when `entry` is an enabled [[MenuEntry.Action]].
+pub fn MenuEntry.is_selectable(entry: MenuEntry) -> bool {
+    match entry {
+        MenuEntry.Action { id: _, label: _, shortcut: _, disabled, destructive: _ } => !disabled
+        MenuEntry.Separator | MenuEntry.SectionHeader { label: _ } => false
+    }
+}
+
+/// Presentation and dismissal configuration for [[menu_with]].
+@derive(Copy, Eq, Show)
+pub struct MenuConfig {
+    pub width: f32 = 220.0
+    pub max_height: f32 = 320.0
+    pub radius: f32 = 6.0
+    pub side: PopoverSide = .Bottom
+    pub align: PopoverAlign = .Start
+    pub dismiss_on_outside: bool = false
+    pub dismiss_on_escape: bool = true
+}
+
+/// Pure headless keyboard-navigation state for [[menu_with]].
+///
+/// Kept `Copy` and compact (`<= 64` B) so callers can embed it directly in a `Copy` view model.
+@derive(Copy, Eq, Hash, Show, std.Default)
+pub struct MenuState {
+    pub open: bool = false
+    pub highlighted: Option<u32> = .None
+}
+
+/// Returns a closed [[MenuState]] with no highlighted entry.
+pub fn MenuState.new() -> MenuState {
+    MenuState { open: false, highlighted: .None }
+}
+
+/// Sets whether the menu is open, preserving any existing highlight when opening (call `clamp` or `move_first` if needed) and clearing it when closing.
+pub fn MenuState.set_open(mut s: MenuState, open: bool) {
+    s.open = open
+    if !open {
+        s.highlighted = .None
+    }
+}
+
+/// Closes the menu and clears `highlighted`.
+pub fn MenuState.close(mut s: MenuState) {
+    s.open = false
+    s.highlighted = .None
+}
+
+/// Resets the menu to closed with no highlighted entry.
+pub fn MenuState.reset(mut s: MenuState) {
+    s.close()
+}
+
+priv fn menu_scan_len(entries: [MenuEntry]) -> u64 {
+    let n = entries.len()
+    if n > MENU_MAX_SCAN_U32 { MENU_MAX_SCAN_U32 } else { n }
+}
+
+/// Clears `highlighted` if it is out of bounds or no longer points to a selectable entry.
+pub fn MenuState.clamp(mut s: MenuState, entries: [MenuEntry]) {
+    let n = menu_scan_len(entries)
+    if s.highlighted is .Some(ix) {
+        let i = ix.to_u64()
+        if i >= n || !entries[i].is_selectable() {
+            s.highlighted = .None
+        }
+    }
+}
+
+/// Highlights the first selectable entry in `entries`. Returns `false` and clears `highlighted`
+/// when `entries` is empty or has no enabled action.
+pub fn MenuState.move_first(mut s: MenuState, entries: [MenuEntry]) -> bool {
+    let n = menu_scan_len(entries)
+    for i in 0..n {
+        if entries[i].is_selectable() {
+            s.highlighted = .Some(i.to_u32())
+            return true
+        }
+    }
+    s.highlighted = .None
+    false
+}
+
+/// Highlights the last selectable entry in `entries`. Returns `false` and clears `highlighted`
+/// when `entries` is empty or has no enabled action.
+pub fn MenuState.move_last(mut s: MenuState, entries: [MenuEntry]) -> bool {
+    let n = menu_scan_len(entries)
+    for step in 0..n {
+        let i = n - 1u64 - step
+        if entries[i].is_selectable() {
+            s.highlighted = .Some(i.to_u32())
+            return true
+        }
+    }
+    s.highlighted = .None
+    false
+}
+
+/// Advances highlight to the next selectable entry, wrapping around from the end.
+///
+/// Terminates in at most `entries.len()` steps; returns `false` and clears `highlighted` when no
+/// entry is selectable.
+pub fn MenuState.move_next(mut s: MenuState, entries: [MenuEntry]) -> bool {
+    let n = menu_scan_len(entries)
+    if n == 0u64 {
+        s.highlighted = .None
+        return false
+    }
+    let start: u64 = match s.highlighted {
+        .Some(ix) => {
+            let cur = ix.to_u64()
+            if cur < n { (cur + 1u64) % n } else { 0u64 }
+        }
+        .None => 0u64
+    }
+    for step in 0..n {
+        let i = (start + step) % n
+        if entries[i].is_selectable() {
+            s.highlighted = .Some(i.to_u32())
+            return true
+        }
+    }
+    s.highlighted = .None
+    false
+}
+
+/// Moves highlight to the previous selectable entry, wrapping around from the start.
+///
+/// Terminates in at most `entries.len()` steps; returns `false` and clears `highlighted` when no
+/// entry is selectable.
+pub fn MenuState.move_prev(mut s: MenuState, entries: [MenuEntry]) -> bool {
+    let n = menu_scan_len(entries)
+    if n == 0u64 {
+        s.highlighted = .None
+        return false
+    }
+    let start: u64 = match s.highlighted {
+        .Some(ix) => {
+            let cur = ix.to_u64()
+            if cur < n { (cur + n - 1u64) % n } else { n - 1u64 }
+        }
+        .None => n - 1u64
+    }
+    for step in 0..n {
+        let i = (start + n - step) % n
+        if entries[i].is_selectable() {
+            s.highlighted = .Some(i.to_u32())
+            return true
+        }
+    }
+    s.highlighted = .None
+    false
+}
+
+/// Returns the highlighted entry index only when the menu is `open` and `highlighted` currently
+/// points to an in-bounds, selectable (enabled) action.
+pub fn MenuState.select_highlighted(s: MenuState, entries: [MenuEntry]) -> Option<u32> {
+    if !s.open { return .None }
+    let .Some(ix) = s.highlighted else { return .None }
+    let i = ix.to_u64()
+    let n = menu_scan_len(entries)
+    if i < n && entries[i].is_selectable() {
+        .Some(ix)
+    } else {
+        .None
+    }
+}
+
+priv fn starts_with_ignore_ascii_case(text: str, prefix: str) -> bool {
+    let plen = prefix.len()
+    if text.len() < plen { return false }
+    for k in 0..plen {
+        if std.text.ascii_lower(text.byte(k)) != std.text.ascii_lower(prefix.byte(k)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn entry_matches_query(entry: MenuEntry, query: str) -> bool {
+    match entry {
+        MenuEntry.Action { id: _, label, shortcut: _, disabled, destructive: _ } => {
+            !disabled && starts_with_ignore_ascii_case(label, query)
+        }
+        MenuEntry.Separator | MenuEntry.SectionHeader { label: _ } => false
+    }
+}
+
+/// Highlights the first selectable entry whose label starts with `query` (ASCII case-insensitive).
+///
+/// Single-byte queries advance starting after the current highlight so repeated presses cycle
+/// through matching entries; multi-byte queries start at the current highlight so refining a prefix
+/// stays put. Leaves `highlighted` unchanged and returns `false` on empty `query` or no match.
+pub fn MenuState.typeahead(mut s: MenuState, entries: [MenuEntry], query: str) -> bool {
+    let n = menu_scan_len(entries)
+    if n == 0u64 || query == "" { return false }
+    let cycle = query.len() == 1u64
+    let start: u64 = match s.highlighted {
+        .Some(ix) => {
+            let cur = ix.to_u64()
+            if cur >= n { 0u64 }
+            else if cycle { (cur + 1u64) % n }
+            else { cur }
+        }
+        .None => 0u64
+    }
+    for step in 0..n {
+        let i = (start + step) % n
+        if entry_matches_query(entries[i], query) {
+            s.highlighted = .Some(i.to_u32())
+            return true
+        }
+    }
+    false
+}
+
+/// Renders a structured overlay menu using [[popover]] for placement, shadow, border, Escape key,
+/// and optional outside-click scrim dismissal.
+///
+/// Returns immediately with 0 nodes when `!state.open` or `entries` is empty. Enabled rows live at
+/// `key/frame/middle/panel/<index>/box/item` and call `on_select(index)` on activation; disabled rows
+/// emit no button route and are marked `ui.DISABLED`.
+pub fn menu_with<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    state: MenuState,
+    entries: [MenuEntry],
+    theme: ui.tokens.Theme,
+    config: MenuConfig,
+    move on_close: Msg,
+    on_select: |u32| -> Msg,
+) {
+    let n = menu_scan_len(entries)
+    if !state.open || n == 0u64 {
+        let _ = move on_close
+        return
+    }
+    let t = kit_theme(theme)
+    let danger = kit_status_color(theme, .Danger)
+    let item_radius = ui.nonneg_f32(ui.nonneg_f32(config.radius) - 2.0)
+    let pop_cfg = PopoverConfig {
+        width: config.width
+        max_height: config.max_height
+        radius: config.radius
+        pad: MENU_PAD
+        side: config.side
+        align: config.align
+        dismiss_on_outside: config.dismiss_on_outside
+        dismiss_on_escape: config.dismiss_on_escape
+    }
+    popover(mut v, key, true, theme, pop_cfg, move on_close, |mut v| {
+        for i in 0..n {
+            match entries[i] {
+                MenuEntry.Separator => {
+                    let sep_st = v.style(ui.Style { pad: ui.Insets.xy(4.0, 3.0) })
+                    v.col_ix(i, ui.Box { h: .Hug, style: sep_st }, |mut v| {
+                        divider_h(mut v, "sep", theme)
+                    })
+                }
+                MenuEntry.SectionHeader { label } => {
+                    let hdr_st = v.style(ui.Style {
+                        pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 2.0 }
+                    })
+                    v.row_ix(i, ui.Box { h: .Hug, style: hdr_st }, |mut v| {
+                        section_heading(mut v, "heading", label, theme)
+                    })
+                }
+                MenuEntry.Action { id: _, label, shortcut, disabled, destructive } => {
+                    let is_hl = !disabled && (state.highlighted is .Some(h) && h.to_u64() == i)
+                    let fg = if destructive { danger } else if disabled { t.muted } else { t.text }
+                    let bg = if is_hl {
+                        if destructive { danger.with_alpha(MENU_DESTRUCTIVE_BG_ALPHA) } else { t.border }
+                    } else {
+                        ui.Color.clear()
+                    }
+                    let face = if is_hl { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }
+                    let has_shortcut = shortcut != ""
+                    let right_pad: f32 = if has_shortcut { MENU_SHORTCUT_RIGHT_PAD } else { 8.0 }
+                    if disabled {
+                        let row_st = v.style(ui.Style {
+                            pad: ui.Insets { left: 8.0, top: 5.0, right: right_pad, bottom: 5.0 }
+                            radius: item_radius
+                            bg: .Some(ui.Color.clear())
+                            opacity: MENU_DISABLED_OPACITY
+                        })
+                        v.row_ix(i, ui.Box { h: .Fixed { pt: MENU_ROW_H }, gap: MENU_GAP, align: .Center, style: row_st }, |mut v| {
+                            v.describe(ui.DISABLED, "")
+                            let lbl_st = v.style(ui.Style {
+                                font: ui.Font.sized(MENU_FONT_PT, ui.FACE_REGULAR)
+                                color: .Some(fg)
+                            })
+                            v.text("label", label, lbl_st)
+                        })
+                    } else {
+                        v.row_ix(i, ui.Box { h: .Fixed { pt: MENU_ROW_H } }, |mut v| {
+                            v.stack("box", ui.Box.fill(), |mut v| {
+                                let id = v.scope_id().child("item")
+                                let (hover_bg, pressed_bg) = kit_button_fill_states(bg, fg)
+                                let item_st = v.style(ui.Style {
+                                    font: ui.Font.sized(MENU_FONT_PT, face)
+                                    pad: ui.Insets { left: 8.0, top: 5.0, right: right_pad, bottom: 5.0 }
+                                    radius: item_radius
+                                    bg: .Some(bg)
+                                    hover_bg
+                                    pressed_bg
+                                    color: .Some(fg)
+                                    focus_for: id
+                                })
+                                v.button_box("item", label, .Fill, .Fill, item_st, on_select(i.to_u32()))
+                                let flags = if is_hl { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+                                v.describe(flags, shortcut)
+                                if has_shortcut {
+                                    let orn_st = v.style(ui.Style {
+                                        pad: ui.Insets { left: 0.0, top: 0.0, right: 8.0, bottom: 0.0 }
+                                    })
+                                    v.row("ornament", ui.Box { h: .Fill, align: .Center, style: orn_st }, |mut v| {
+                                        v.decorative()
+                                        v.spacer("lead", .Fill, .Fill)
+                                        kbd(mut v, "shortcut", shortcut, theme)
+                                    })
+                                }
+                            })
+                        })
+                    }
+                }
+            }
+        }
+    })
+}

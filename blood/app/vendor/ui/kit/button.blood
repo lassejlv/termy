@@ -1,0 +1,225 @@
+/// Themed push and icon buttons over `ui.View`.
+namespace ui.kit
+
+priv const DISABLED_OPACITY: f32 = 0.45
+priv const BUTTON_HOVER_ALPHA: f32 = 0.07
+priv const BUTTON_PRESSED_ALPHA: f32 = 0.14
+priv const BUTTON_AA_CONTRAST: f64 = 4.5
+
+/// Visual emphasis for a button.
+@derive(Eq, Show, Copy)
+pub enum ButtonKind { Primary, Secondary, Ghost, Danger }
+
+/// Height, padding, and glyph scale preset for a button or icon button.
+@derive(Eq, Show, Copy)
+pub enum ButtonSize { Sm, Md, Lg }
+
+@derive(Copy)
+pub struct ButtonMetrics {
+    font_pt: f32
+    pad: ui.Insets
+    h: f32
+    icon_box: f32
+    icon_pt: f32
+}
+
+/// Geometry and typography preset for `size`.
+@budget(max_heap_allocs: 0)
+pub fn ButtonSize.metrics(size: ButtonSize) -> ButtonMetrics {
+    match size {
+        ButtonSize.Sm => ButtonMetrics {
+            font_pt: 11.5
+            pad: ui.Insets.xy(8.0, 4.0)
+            h: 26.0
+            icon_box: 14.0
+            icon_pt: 12.0
+        }
+        ButtonSize.Md => ButtonMetrics {
+            font_pt: 13.0
+            pad: ui.Insets.xy(12.0, 6.0)
+            h: 32.0
+            icon_box: 16.0
+            icon_pt: 14.0
+        }
+        ButtonSize.Lg => ButtonMetrics {
+            font_pt: 14.0
+            pad: ui.Insets.xy(16.0, 9.0)
+            h: 40.0
+            icon_box: 20.0
+            icon_pt: 16.0
+        }
+    }
+}
+
+/// Configuration for `button`.
+@derive(Copy)
+pub struct ButtonStyle {
+    kind: ButtonKind = .Secondary
+    size: ButtonSize = .Md
+    radius: f32 = 6.0
+    disabled: bool = false
+    fill: bool = false
+}
+
+priv fn button_colors(theme: ui.tokens.Theme, kind: ButtonKind) -> (ui.Color, ui.Color, ui.Color, f32) {
+    let t = kit_theme(theme)
+    match kind {
+        ButtonKind.Primary => (
+            t.accent,
+            ui.Color.from_rgb(0xffffffu32, 1.0),
+            ui.Color.clear(),
+            0.0,
+        )
+        ButtonKind.Secondary => (
+            t.surface,
+            t.text,
+            t.subtle.with_alpha(0.25),
+            1.0,
+        )
+        ButtonKind.Ghost => (
+            ui.Color.clear(),
+            t.text,
+            ui.Color.clear(),
+            0.0,
+        )
+        ButtonKind.Danger => {
+            let c = kit_status_color(theme, .Danger)
+            (
+                ui.Color.over_srgb(t.surface, c, 0.14),
+                c,
+                c.with_alpha(0.35),
+                1.0,
+            )
+        }
+    }
+}
+
+/// Emits a themed push button that sends `msg` when activated.
+/// When `spec.disabled` is true, renders a non-interactive styled box marked `ui.DISABLED`
+/// with no message route.
+pub fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, spec: ButtonStyle, theme: ui.tokens.Theme, move msg: Msg) {
+    let (bg, fg, border, border_w) = button_colors(theme, spec.kind)
+    let m = spec.size.metrics()
+    let w: ui.Sizing = if spec.fill { .Fill } else { .Hug }
+    let font = ui.Font.aligned(m.font_pt, ui.FACE_MEDIUM, .Center)
+    if spec.disabled {
+        let _ = move msg
+        let st = v.style(ui.Style {
+            bg: .Some(bg)
+            border_w
+            border: .Some(border)
+            radius: spec.radius
+            pad: m.pad
+            opacity: DISABLED_OPACITY
+        })
+        v.row(key, ui.Box { style: st, w, h: .Fixed { pt: m.h }, align: .Center }, |mut v| {
+            v.describe(ui.DISABLED, "")
+            let label_st = v.style(ui.Style {
+                font
+                color: .Some(fg)
+            })
+            v.text_box("label", label, w, .Hug, label_st)
+        })
+        return
+    }
+    let (hover_bg, pressed_bg) = kit_button_fill_states(bg, fg)
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        font
+        bg: .Some(bg)
+        hover_bg
+        pressed_bg
+        color: .Some(fg)
+        border_w
+        border: .Some(border)
+        radius: spec.radius
+        pad: m.pad
+        focus_for: id
+    })
+    v.button_box(key, label, w, .Fixed { pt: m.h }, st, move msg)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn finite_rgb(c: ui.Color) -> bool {
+    std.f32.is_finite(c.r) && std.f32.is_finite(c.g) && std.f32.is_finite(c.b)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn color_contrast_f64(a: ui.Color, b: ui.Color) -> f64 {
+    let ra = ui.clamp01(a.r).to_f64()
+    let ga = ui.clamp01(a.g).to_f64()
+    let ba = ui.clamp01(a.b).to_f64()
+    let la = 0.2126 * ra + 0.7152 * ga + 0.0722 * ba
+    let rb = ui.clamp01(b.r).to_f64()
+    let gb = ui.clamp01(b.g).to_f64()
+    let bb = ui.clamp01(b.b).to_f64()
+    let lb = 0.2126 * rb + 0.7152 * gb + 0.0722 * bb
+    let hi = if la >= lb { la } else { lb }
+    let lo = if la >= lb { lb } else { la }
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Returns explicit `(hover_bg, pressed_bg)` contrast shifts for a non-clear button fill in sRGB
+/// (`(.None, .None)` when `bg.a <= 0.0`). Defaults to lightening dark fills (`lin_y < 0.25`) and
+/// darkening light fills, and flips to the opposite pole for opaque `(bg, fg)` pairs when the
+/// default tint falls below WCAG AA normal-text contrast (`4.5:1`) and the opposite pole gives
+/// higher minimum hover/pressed contrast.
+@budget(max_heap_allocs: 0)
+fn kit_button_fill_states(bg: ui.Color, fg: ui.Color) -> (Option<ui.Color>, Option<ui.Color>) {
+    if !(bg.a > 0.0) { return (.None, .None) }
+    let white = ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+    let black = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+    let prefer_light = ui.engine.lin_y(bg) < 0.25
+    let primary = if prefer_light { white } else { black }
+    let hover = ui.Color.over_srgb(bg, primary, BUTTON_HOVER_ALPHA)
+    let pressed = ui.Color.over_srgb(bg, primary, BUTTON_PRESSED_ALPHA)
+    if bg.a >= 0.999 && fg.a >= 0.999 && finite_rgb(bg) && finite_rgb(fg) {
+        let h_cr = color_contrast_f64(hover, fg)
+        let p_cr = color_contrast_f64(pressed, fg)
+        let cur_min = if h_cr <= p_cr { h_cr } else { p_cr }
+        if cur_min < BUTTON_AA_CONTRAST {
+            let alt = if prefer_light { black } else { white }
+            let alt_hover = ui.Color.over_srgb(bg, alt, BUTTON_HOVER_ALPHA)
+            let alt_pressed = ui.Color.over_srgb(bg, alt, BUTTON_PRESSED_ALPHA)
+            let ah_cr = color_contrast_f64(alt_hover, fg)
+            let ap_cr = color_contrast_f64(alt_pressed, fg)
+            let alt_min = if ah_cr <= ap_cr { ah_cr } else { ap_cr }
+            if alt_min > cur_min {
+                return (.Some(alt_hover), .Some(alt_pressed))
+            }
+        }
+    }
+    (.Some(hover), .Some(pressed))
+}
+
+/// Emits a square icon button (`26`, `32`, or `40` pt) whose `"action"` child owns the
+/// hit target, focus ring, and accessible `label`, with a centered decorative symbol overlay.
+pub fn icon_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, symbol: str, size: ButtonSize, kind: ButtonKind, theme: ui.tokens.Theme, move msg: Msg) {
+    let (bg, fg, border, border_w) = button_colors(theme, kind)
+    let (hover_bg, pressed_bg) = kit_button_fill_states(bg, fg)
+    let m = size.metrics()
+    let side = m.h
+    let inset = (side - m.icon_box) * 0.5
+    v.stack(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side } }) { mut v =>
+        let action_id = v.scope_id().child("action")
+        let action_st = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8)
+            bg: .Some(bg)
+            hover_bg
+            pressed_bg
+            border_w
+            border: .Some(border)
+            radius: 6.0
+            pad: ui.Insets.zero()
+            focus_for: action_id
+        })
+        v.button_box("action", label, .Fill, .Fill, action_st, move msg)
+        let overlay_st = v.style(ui.Style { pad: ui.Insets.all(inset) })
+        v.col("overlay", ui.Box { style: overlay_st, h: .Fill }) { mut v =>
+            v.decorative()
+            v.system_symbol("icon", symbol, m.icon_box, m.icon_pt, ui.FACE_MEDIUM, ui.IconTint.Color { color: fg })
+        }
+    }
+}

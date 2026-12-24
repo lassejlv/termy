@@ -1,0 +1,172 @@
+/// Paint-only backgrounds. Layout, children, hit testing and accessibility
+/// still refer to the declared group, never to its temporary fill.
+namespace ui.engine
+
+@derive(Eq, Copy)
+pub struct LiveAt { node: u32, slot: u32 }
+
+@budget(max_heap_allocs: 0)
+pub fn live_group(k: Kind) -> bool { k is .Row(_) | .Col(_) | .Stack }
+
+namespace ui
+
+/// Local paint belongs to the group currently open, before its first
+/// child. Opening and closing an empty child must not redirect a call.
+@budget(max_heap_allocs: 0)
+fn View.paint_group<Msg>(v: View<Msg>) -> Option<u32> {
+    let depth = v.open.len()
+    if depth == 0 { return .None }
+    let node = v.open[depth - 1]
+    let i = node.to_u64()
+    if i + 1 != v.decl.len() || !ui.engine.live_group(v.decl.kind[i]) { return .None }
+    .Some(node)
+}
+
+/// Bind the last group background to values[slot] in FrameBuffers.apply_live.
+/// A group has at most one binding; several groups can share a value.
+pub fn View.live_box<Msg>(mut v: View<Msg>, slot: u32) -> bool {
+    let .Some(node) = v.paint_group() else { return false }
+    let count = v.decl.live_boxes.len()
+    if count > 0 && v.decl.live_boxes[count - 1].node >= node { return false }
+    v.memo_edit(node.to_u64())
+    v.decl.live_boxes.push(ui.engine.LiveAt { node, slot })
+    true
+}
+
+
+@derive(Copy)
+pub struct LiveBox {
+    fill: Color
+    /// Local points inside the original group. None restores its full
+    /// rectangle; a zero extent hides the surface, including its shadow.
+    rect: Option<Rect> = .None
+}
+
+namespace ui.engine
+
+/// Only the current encoding knows the quad index. Remember the last
+/// instance written too: the public quad vector can be edited directly.
+@derive(Copy)
+pub struct LiveTarget {
+    slot: u32
+    quad: u32
+    at: ui.Rect
+    alpha: f32
+    clip: ui.Rect
+    flags: u32
+    capsule: bool
+    expected: QuadInst
+}
+
+/// Validate the final sampled styles, including changes made after live_box.
+/// Reject the whole binding set on an incompatible surface or a stale row.
+@budget(max_heap_allocs: 0)
+fn live_bindings_ok(d: ui.engine.Decl, s: ui.engine.Shown) -> bool {
+    let next: u64 = 0
+    for item in d.live_boxes {
+        let i = item.node.to_u64()
+        if i < next || i >= d.len() || i >= s.id.len() || item.node >= s.exiting_from { return false }
+        if d.id[i] != s.id[i] || d.kind[i] != s.kind[i] || !ui.engine.live_group(s.kind[i]) { return false }
+        let st = s.style[i]
+        if st.vibrancy || st.gradient is .Some(_) || st.glass != .Flat || st.glass_rim is .Some(_) || st.frost != 0.0 {
+            return false
+        }
+        if !ui.paint_bounds_ok(s.presented[i]) || !ui.paint_bounds_ok(s.clip[i]) || !(s.alpha[i] >= 0.0 && s.alpha[i] <= 1.0) {
+            return false
+        }
+        if ui.max_clip_radius(resolve_corners(st, s.presented[i]).0) > ui.PAINT_HALF_MAX { return false }
+        next = i + 1
+    }
+    true
+}
+
+/// The body follows any focus ring. Clipped rows never call this.
+@budget(max_heap_allocs: 0)
+priv fn record_live(mut fb: FrameBuffers, item: ui.engine.LiveAt, s: ui.engine.Shown) {
+    let i = item.node.to_u64()
+    let q = fb.quads.len() - 1
+    fb.live_targets.push(LiveTarget {
+        slot: item.slot, quad: q.to_u32(), at: s.presented[i], alpha: s.alpha[i], clip: s.clip[i]
+        flags: fb.quads[q].flags
+        capsule: s.style[i].corners is .Capsule | .Circle
+        expected: fb.quads[q]
+    })
+}
+
+/// Direct renderers can also retire the binding table before repurposing
+/// instance storage. Only a new encode can publish another table.
+@budget(max_heap_allocs: 0)
+pub fn FrameBuffers.retire_live(mut fb: FrameBuffers) {
+    fb.live_valid = false
+    fb.live_targets.clear()
+}
+
+@budget(max_heap_allocs: 0)
+fn same_instance(a: QuadInst, b: QuadInst) -> bool {
+    a.kind == QUAD_RECT && a.kind == b.kind && a.flags == b.flags
+        && std.simd.boolx4.all((a.rect == b.rect) & (a.clip == b.clip) & (a.radii == b.radii)
+            & (a.border == b.border) & (a.fill == b.fill) & (a.second_ink == b.second_ink) & (a.shadow == b.shadow))
+}
+
+/// Subtract the larger operand first. Adding a small overhang to an
+/// extent at the limit could round back to the limit in f32.
+@budget(max_heap_allocs: 0)
+fn fits_axis(offset: f32, size: f32, limit: f32) -> bool {
+    if !(offset >= 0.0 && size >= 0.0) { return false }
+    if offset > size { size <= limit - offset } else { offset <= limit - size }
+}
+
+@budget(max_heap_allocs: 0)
+fn accepts_live(t: LiveTarget, v: ui.LiveBox) -> bool {
+    if !ui.paint_color_ok(v.fill, t.alpha) { return false }
+    let .Some(r) = v.rect else { return true }
+    fits_axis(r.x, r.w, t.at.w) && fits_axis(r.y, r.h, t.at.h) && ui.paint_bounds_ok(r.offset(t.at.x, t.at.y))
+}
+
+@budget(max_heap_allocs: 0)
+fn live_quad(t: LiveTarget, v: ui.LiveBox) -> QuadInst {
+    let at = match v.rect {
+        .Some(r) => r.offset(t.at.x, t.at.y)
+        .None => t.at
+    }
+    let q = t.expected
+    q.rect = rect4(at)
+    let hidden = at.w == 0.0 || at.h == 0.0
+    q.clip = rect4(if hidden { ui.engine.empty_clip() } else { t.clip })
+    q.flags = if hidden { t.flags & 0xFFDFu32 } else { t.flags }
+    q.fill = premul(v.fill, t.alpha)
+    if t.capsule {
+        let r = capsule_radius(at)
+        q.radii = half4(r, r, r, r)
+    }
+    q
+}
+
+/// Apply after step and before flush, including on idle frames. Only
+/// encoded targets consume values. A bad sample is retryable; a missing
+/// or replaced instance retires the table until the next encode.
+@budget(max_heap_allocs: 0)
+pub fn FrameBuffers.apply_live(mut fb: FrameBuffers, values: [ui.LiveBox]) -> bool {
+    if !fb.live_valid { return false }
+    let n = fb.live_targets.len()
+    let valid = true
+    for i in 0..n {
+        let t = fb.live_targets[i]
+        let q = t.quad.to_u64()
+        if q >= fb.quads.len() || !same_instance(fb.quads[q], t.expected) {
+            fb.retire_live()
+            return false
+        }
+        let slot = t.slot.to_u64()
+        // A bad sample must not conceal a stale instance later in the batch.
+        if slot >= values.len() || !accepts_live(t, values[slot]) { valid = false }
+    }
+    if !valid { return false }
+    for i in 0..n {
+        let t = fb.live_targets[i]
+        let q = live_quad(t, values[t.slot.to_u64()])
+        fb.quads[t.quad.to_u64()] = q
+        fb.live_targets[i].expected = q
+    }
+    true
+}

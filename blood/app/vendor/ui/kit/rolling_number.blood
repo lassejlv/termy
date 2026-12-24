@@ -1,0 +1,287 @@
+/// Decimal wheels keyed by place. Travel is continuous even when several
+/// turns are requested between display ticks. x and v are measured in faces.
+namespace ui.kit
+
+priv const NUMERALS: [str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+
+@derive(Copy)
+struct Brake { from: f32, speed: f32, elapsed: f32, span: f32 }
+
+@derive(Copy)
+pub struct Wheel {
+    phase: ui.motion.Value
+    reveal: ui.motion.Value
+    delay: f32 = 0.0
+    brake: Option<Brake> = .None
+}
+
+/// `wheels[0]` is the units place, independent of how many columns are on
+/// screen. The value is also available as one accessibility string.
+pub struct Odometer {
+    wheels: Vec<Wheel>
+    target: u64
+    label: str
+    /// Stagger base in seconds used for newly revealed digit delays in `Odometer.set`.
+    duration: f32
+    spring: ui.motion.Spring
+}
+
+@budget(max_heap_allocs: 0)
+fn places(n: u64) -> u64 {
+    loop (q: u64 = n, count: u64 = 1) {
+        if q < 10 { break count }
+        continue(q / 10, count + 1)
+    }
+}
+
+pub fn Odometer.new(value: u64, columns: u64, duration: f32) -> Odometer
+    requires columns > 0 && columns <= 20 && duration >= 0.01 && duration <= 10.0 {
+    assert places(value) <= columns
+    let wheels = Vec.with_capacity<Wheel>(columns)
+    let q = value
+    for i in 0..columns {
+        let shown: f32 = if i == 0 || q > 0 { 1.0 } else { 0.0 }
+        wheels.push(Wheel { phase: ui.motion.rest((q % 10).to_f32()), reveal: ui.motion.rest(shown) })
+        q /= 10
+    }
+    // A u64 formats to at most 20 ASCII digits, which fits inline in the 23-byte SSO string.
+    let label: str = ""
+    label.push_u64(value)
+    Odometer {
+        wheels: move wheels, target: value, label: move label, duration
+        spring: ui.motion.Spring { duration: duration * 0.62831853, bounce: 0.0 }
+    }
+}
+
+/// Same wheels as `Odometer.new`, but advancing uses `spring` exactly.
+pub fn Odometer.with_spring(value: u64, columns: u64, spring: ui.motion.Spring) -> Odometer
+    requires columns > 0 && columns <= 20 && spring.duration >= 0.01 && spring.duration <= 10.0 {
+    let o = Odometer.new(value, columns, spring.duration)
+    Odometer { spring, ..o }
+}
+
+@budget(max_heap_allocs: 0)
+fn digit_at(place: i32) -> i32 { ((place % 10) + 10) % 10 }
+
+@budget(max_heap_allocs: 0)
+fn direct(from: i32, face: i32, trend: i32) -> i32 {
+    let travel = face - digit_at(from)
+    from + if trend > 0 && travel < 0 { travel + 10 } else if trend < 0 && travel > 0 { travel - 10 } else { travel }
+}
+
+@budget(max_heap_allocs: 0)
+fn brake(m: ui.motion.Value, span: f32) -> Brake {
+    let d = m.to - m.x
+    // A Hermite stop is monotone if v₀·duration ≤ 3·distance. Never
+    // invent a velocity or change the painted pose on a retarget.
+    let limit = if m.v * d > 0.0 { 3.0 * d / m.v } else { span }
+    Brake { from: m.x, speed: m.v, elapsed: 0.0, span: if span < limit { span } else { limit } }
+}
+
+@budget(max_heap_allocs: 0)
+fn Wheel.roll(mut w: Wheel, digit: i32, direction: i32, omega: f32) {
+    let old = w.phase.to.to_i32()
+    let target = direct(old, digit, direction)
+    if target == old { return }
+    let moved = (target - old).to_f32()
+    let here = w.phase.x.round().to_i32()
+    let ahead = target - here
+    let lag = w.phase.to - w.phase.x
+    let v = w.phase.v
+    let remaining = target.to_f32() - w.phase.x
+    // A producer burst never builds an ever-growing queue of revolutions.
+    // On reversal brake toward the closer face instead of racing through it.
+    let sign: i32 = if ahead < 0 { -1 } else { 1 }
+    if v * moved < 0.0 && v * remaining > 0.0 && remaining.abs() > 5.0 {
+        target -= 10 * sign
+    } else if ahead.abs() > 14 {
+        target = here + sign * (5 + (ahead.abs() - 5) % 10)
+    }
+    ui.motion.retarget(mut w.phase, target.to_f32())
+    let d = w.phase.to - w.phase.x
+    let cruise = std.num.max<f32>(36.0, 1.8 * omega)
+    w.brake = if v * d > 0.0 && moved * d > 0.0 && lag * d > 0.0 && lag.abs() >= 1.5 && d.abs() * omega > 2.0 * cruise {
+        .Some(brake(w.phase, 1.5 * d.abs() / cruise))
+    } else { .None }
+}
+
+/// Retarget without dropping either position or velocity. A carry starts
+/// all existing columns on the same tick. Only new places cascade in.
+@budget(max_heap_allocs: 0)
+pub fn Odometer.set(mut o: Odometer, value: u64, reduced: bool) -> bool {
+    if places(value) > o.wheels.len() { return false }
+    if value == o.target && !reduced { return true }
+    let old_count = places(o.target)
+    let direction: i32 = if value < o.target { -1 } else { 1 }
+    let q = value
+    for i in 0..o.wheels.len() {
+        let w = o.wheels[i]
+        let digit = (q % 10).to_i32()
+        let show: f32 = if i == 0 || q > 0 { 1.0 } else { 0.0 }
+        if reduced {
+            w = Wheel { phase: ui.motion.rest(digit.to_f32()), reveal: ui.motion.rest(show) }
+        } else if show == 0.0 {
+            w.delay = 0.0
+            ui.motion.retarget(mut w.reveal, 0.0)
+        } else if w.reveal.to == 0.0 && w.reveal.x == 0.0 {
+            let newly = if i > old_count { (i - old_count).to_f32() } else { 0.0 }
+            w.phase = ui.motion.rest(digit.to_f32())
+            w.brake = .None
+            w.delay = o.duration * std.num.min<f32>(0.30, 0.14 + 0.045 * newly)
+            ui.motion.retarget(mut w.reveal, 1.0)
+        } else {
+            ui.motion.retarget(mut w.reveal, 1.0)
+            w.roll(digit, direction, ui.motion.omega(o.spring))
+        }
+        o.wheels[i] = w
+        q /= 10
+    }
+    o.target = value
+    o.label.clear()
+    o.label.push_u64(value)
+    true
+}
+
+/// A final sample is special: a continuously updating producer has stopped.
+/// Drop unseen full laps and brake into the nearest forward copy in `span`
+/// seconds. Leave quiet, already-arrived wheels alone.
+@budget(max_heap_allocs: 0)
+pub fn Odometer.finish(mut o: Odometer, span: f32) {
+    if !(span > 0.0 && std.f32.is_finite(span)) { let _ = o.set(o.target, true); return }
+    for i in 0..o.wheels.len() {
+        let w = o.wheels[i]
+        let d = w.phase.to - w.phase.x
+        if d.abs() > 10.0 {
+            let laps = (d.abs() / 10.0).floor() * 10.0
+            w.phase.to += if d > 0.0 { -laps } else { laps }
+        }
+        if ui.motion.moving(w.phase) { w.brake = .Some(brake(w.phase, span)) }
+        w.delay = 0.0
+        o.wheels[i] = w
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn Wheel.tick(mut w: Wheel, spring: ui.motion.Spring, dt: f32) -> bool {
+    let left = std.num.max<f32>(0.0, dt - w.delay)
+    w.delay = std.num.max<f32>(0.0, w.delay - dt)
+    if left == 0.0 { return ui.motion.moving(w.phase) || ui.motion.moving(w.reveal) }
+    let pop = ui.motion.advance(mut w.reveal, spring, left, 0.0005)
+    if w.brake is .Some(b) {
+        let elapsed = b.elapsed + left
+        if elapsed >= b.span {
+            w.phase = ui.motion.rest(w.phase.to)
+            w.brake = .None
+        } else {
+            let u = elapsed / b.span
+            let inv = 1.0 - u
+            let dist = w.phase.to - b.from
+            w.phase.x = b.from + u * u * (3.0 - 2.0 * u) * dist + (u * inv * inv) * b.span * b.speed
+            w.phase.v = 6.0 * u * inv * dist / b.span + inv * (1.0 - 3.0 * u) * b.speed
+            w.brake = .Some(Brake { elapsed, ..b })
+        }
+    } else if ui.motion.moving(w.phase) {
+        let _ = ui.motion.advance(mut w.phase, spring, left, 0.0005)
+    }
+    // Keep fractional precision for long-running counters.
+    if w.phase.x.abs() > 512.0 {
+        let turns = (w.phase.x / 10.0).round() * 10.0
+        w.phase.x -= turns
+        w.phase.to -= turns
+        if w.brake is .Some(b) { w.brake = .Some(Brake { from: b.from - turns, ..b }) }
+    }
+    pop || ui.motion.moving(w.phase)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Odometer.advance(mut o: Odometer, dt: f32) -> bool {
+    let spring = o.spring
+    let active = false
+    let step = if dt > 0.0 && std.f32.is_finite(dt) { dt } else { 0.0 }
+    for i in 0..o.wheels.len() {
+        let w = o.wheels[i]
+        let more = w.tick(spring, step)
+        active = active || more
+        o.wheels[i] = w
+    }
+    active
+}
+
+/// Retarget to `value` and advance by `dt` seconds. Returns whether any wheel
+/// is still moving; with `reduced` set, wheels snap immediately.
+@budget(max_heap_allocs: 0)
+pub fn Odometer.update(mut o: Odometer, value: u64, dt: f32, reduced: bool) -> bool {
+    let _ = o.set(value, reduced)
+    o.advance(dt)
+}
+
+@derive(Copy)
+pub struct Faces { first: u64, second: u64, fraction: f32, reveal: f32 }
+
+/// The two adjacent glyphs that cover the window. Works to the left of zero.
+@budget(max_heap_allocs: 0)
+pub fn Wheel.faces(w: Wheel) -> Faces {
+    let x = w.phase.x.floor()
+    let a = digit_at(x.to_i32()).to_u64()
+    Faces { first: a, second: (a + 1) % 10, fraction: w.phase.x - x, reveal: ui.clamp01(w.reveal.x) }
+}
+
+@derive(Copy)
+pub struct NumberType {
+    column: f32
+    height: f32
+    size: f32
+    color: ui.Color
+    overlay: bool = false
+}
+
+/// Builds default display metrics for `size` in points using `theme`'s primary text ink.
+/// Negative or non-finite `size` clamps to `0.0`.
+pub fn NumberType.from_theme(theme: ui.tokens.Theme, size: f32) -> NumberType {
+    let sz = ui.nonneg_f32(size)
+    NumberType {
+        column: sz * 0.72
+        height: sz * 1.4
+        size: sz
+        color: kit_theme(theme).text
+    }
+}
+
+fn face<Msg>(mut v: ui.View<Msg>, key: str, digit: u64, offset: f32, f: NumberType) {
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(f.size, ui.FACE_TABULAR_MONO, .Center)
+        color: .Some(f.color)
+        overlay: f.overlay
+    })
+    v.text_box(key, NUMERALS[digit], .Fill, .Fill, st)
+    if offset != 0.0 {
+        let room = std.num.max<f32>(0.0, 0.5 * (f.height - 0.73 * f.size) - 0.5)
+        let fade = std.num.min<f32>(room, std.num.max<f32>(0.12 * f.size, 2.5))
+        let _ = v.slide_text(0.0, offset * f.height, fade)
+    }
+}
+
+/// A fixed, right-aligned counter. Accessibility sees the semantic value
+/// once, never a list of changing glyphs. Keep neighboring punctuation out.
+pub fn rolling_number<Msg>(mut v: ui.View<Msg>, key: str, o: Odometer, f: NumberType) {
+    v.col(key, ui.Box { w: .Fixed(f.column * o.wheels.len().to_f32()), h: .Fixed(f.height) }, |mut v| {
+        v.describe(0, o.label)
+        v.row("digits", ui.Box.fill(), |mut v| {
+            v.decorative()
+            for col in 0..o.wheels.len() {
+                let place = o.wheels.len() - col - 1
+                v.col_ix(place, ui.Box { w: .Fixed(f.column), h: .Fill }, |mut v| {
+                    let pos = o.wheels[place].faces()
+                    if pos.reveal > 0.0 {
+                        let window_st = v.style(ui.Style { clip_children: true, opacity: pos.reveal, snap_children: true })
+                        v.stack("window", ui.Box { w: .Fill, h: .Fill, style: window_st }, |mut v| {
+                            let y = 1.0 - pos.reveal - pos.fraction
+                            face(mut v, "first", pos.first, y, f)
+                            if pos.fraction > 0.0 { face(mut v, "second", pos.second, y + 1.0, f) }
+                        })
+                    }
+                })
+            }
+        })
+    })
+}

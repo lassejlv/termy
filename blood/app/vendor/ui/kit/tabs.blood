@@ -1,0 +1,73 @@
+/// Themed tab navigation strip with underline and pill variants.
+namespace ui.kit
+
+/// Visual presentation for the active tab in [[tabs]].
+@derive(Eq, Show, Copy)
+pub enum TabVariant {
+    Underline
+    Pill
+}
+
+/// Renders a horizontal row of selectable tabs themed by `theme`.
+///
+/// An empty `labels` slice emits nothing. Each tab is keyed by its index so
+/// duplicate labels remain distinct in hit testing and accessibility.
+pub fn tabs<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    labels: [str],
+    active: u64,
+    variant: TabVariant,
+    theme: ui.tokens.Theme,
+    pick: |u64| -> Msg,
+) {
+    if labels.len() == 0 { return }
+    let t = kit_theme(theme)
+    let active_ink = t.text
+    let idle_ink = t.muted
+    let indicator = t.accent
+    let active_bg = t.accent.with_alpha(0.14)
+    let border = t.subtle.with_alpha(0.25)
+    let underline = variant is .Underline
+    let outer_w: ui.Sizing = if underline { .Fill } else { .Hug }
+    v.col(key, ui.Box { w: outer_w, h: .Hug }, |mut v| {
+        let align: ui.Align = if underline { .End } else { .Center }
+        v.row("items", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align }, |mut v| {
+            for i in 0..labels.len() {
+                let selected = i == active
+                let ink = if selected { active_ink } else { idle_ink }
+                v.col_ix(i, ui.Box { w: .Hug, h: .Hug }, |mut v| {
+                    let owner = v.scope_id().child("tab")
+                    let bg = if !underline && selected { active_bg } else { ui.Color.clear() }
+                    let radius: f32 = if underline { 0.0 } else { 6.0 }
+                    let pad = if underline { ui.Insets.xy(12.0, 8.0) } else { ui.Insets.xy(12.0, 6.0) }
+                    let (hover_bg, pressed_bg) = kit_button_fill_states(bg, ink)
+                    let tab_st = v.style(ui.Style {
+                        pad
+                        radius
+                        bg: .Some(bg)
+                        hover_bg
+                        pressed_bg
+                        color: .Some(ink)
+                        focus_for: owner
+                    })
+                    v.button_styled("tab", labels[i], tab_st, pick(i))
+                    v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                    if underline {
+                        let bar = if selected { indicator } else { ui.Color.clear() }
+                        let indicator_st = v.style(ui.Style { bg: .Some(bar) })
+                        v.col("indicator", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: indicator_st }, |mut v| {
+                            v.decorative()
+                        })
+                    }
+                })
+            }
+        })
+        if underline {
+            let rule_st = v.style(ui.Style { bg: .Some(border) })
+            v.col("rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st }, |mut v| {
+                v.decorative()
+            })
+        }
+    })
+}

@@ -1,0 +1,599 @@
+/// Text wrapping and truncation: grapheme- and East-Asian-width-aware line breaks, the
+/// `LineBreak` a paragraph takes, and the cut a too-long string gives way to.
+namespace ui.tokens
+
+/// How terminal grapheme clusters map to cell columns (matches DEC mode 2027 and OpenTUI).
+/// - `Wcwidth`: sum each code point's standalone width (legacy terminals, tmux < 3.6, screen, Zellij).
+/// - `Unicode`: grapheme-cluster width with VS16, emoji modifiers/ZWJ, flags, spacing marks, and
+///   Devanagari/Vedic conjunct widening (kitty, foot, WezTerm, iTerm2, tmux >= 3.6).
+/// - `NoZwj`: grapheme-cluster width without collapsing across ZWJ (U+200D).
+/// - `UnicodeWide`: widens a multi-scalar cluster carrying a nonzero-width follower to at least 2
+///   cells (Ghostty >= 1.3, libghostty), except Fitzpatrick skin-tone modifiers (`U+1F3FB..=U+1F3FF`)
+///   and Devanagari RA (`U+0930`) after a virama/linker (which leave a width-1 base at 1), plus
+///   Hangul jungseong filler (`U+1160`) after a leading jamo.
+@derive(std.Eq, std.Show, Copy)
+pub enum WidthMethod {
+    Wcwidth,
+    Unicode,
+    NoZwj,
+    UnicodeWide,
+}
+
+/// Devanagari `InCB=Consonant` scalars matching `std/unicode.blood` (Unicode 18.0.0):
+/// `U+0915..=U+0939`, `U+0958..=U+095F`, `U+0978..=U+097F`, and Extended-A `U+11B0A`.
+priv fn is_devanagari_base(c: u32) -> bool {
+    (c >= 0x0915u32 && c <= 0x0939u32)
+        || (c >= 0x0958u32 && c <= 0x095Fu32)
+        || (c >= 0x0978u32 && c <= 0x097Fu32)
+        || c == 0x11B0Au32
+}
+
+priv fn is_devanagari_virama(c: u32) -> bool {
+    c == 0x094Du32 || c == 0x1CF5u32 || c == 0x1CF6u32
+}
+
+/// Unicode 18.0.0 `InCB=Linker` scalars (classes 6 and 18 in `std/unicode.blood`).
+priv fn is_conjunct_linker(c: u32) -> bool {
+    if c < 0x094Du32 || c > 0x11F42u32 { return false }
+    c == 0x094Du32 || c == 0x09CDu32 || c == 0x0ACDu32 || c == 0x0B4Du32
+        || c == 0x0C4Du32 || c == 0x0D4Du32 || c == 0x1039u32 || c == 0x17D2u32
+        || c == 0x1A60u32 || c == 0x1B44u32 || c == 0x1BABu32 || c == 0x1CF5u32
+        || c == 0x1CF6u32 || c == 0xA9C0u32 || c == 0xAAF6u32 || c == 0x10A3Fu32
+        || c == 0x11133u32 || c == 0x113D0u32 || c == 0x1193Eu32 || c == 0x11A3Au32
+        || c == 0x11A47u32 || c == 0x11A99u32 || c == 0x11F42u32
+}
+
+priv fn is_fitzpatrick(c: u32) -> bool {
+    c >= 0x1F3FBu32 && c <= 0x1F3FFu32
+}
+
+/// Standalone code-point width for terminal layout, preserving Hangul conjoining jamo fillers
+/// (`U+115F` and `U+1160`) as width 2/1 and lone regional indicators (`U+1F1E6..=U+1F1FF`)
+/// as width 1 per OpenTUI's width map.
+pub fn scalar_width(c: u32) -> u64 {
+    if c >= 32u32 && c < 127u32 { return 1u64 }
+    if c == 0x1160u32 || (c >= 0x1F1E6u32 && c <= 0x1F1FFu32) { return 1u64 }
+    std.text.char_width(std.text.Char(c))
+}
+
+priv fn is_hangul_lead(c: u32) -> bool {
+    (c >= 0x1100u32 && c <= 0x115Fu32) || (c >= 0xA960u32 && c <= 0xA97Cu32)
+}
+
+priv fn cluster_width_joined(s: str, at: u64, end_raw: u64, is_wide_mode: bool) -> u64 {
+    let end: u64 = if end_raw > s.len() { s.len() } else { end_raw }
+    if at >= end { return 0u64 }
+    let d0: std.text.Decoded = std.text.decode_char_bounded(s, at, end)
+    let c0: u32 = d0.c
+    let w0: u64 = scalar_width(c0)
+    if d0.len == 0u64 || at + d0.len >= end { return w0 }
+    let w: u64 = w0
+    let has_w: bool = w0 > 0u64
+    let is_ri0: bool = c0 >= 0x1F1E6u32 && c0 <= 0x1F1FFu32
+    let is_hangul_l: bool = is_hangul_lead(c0)
+    let has_linker: bool = is_conjunct_linker(c0)
+    let has_dev_linker: bool = is_devanagari_virama(c0)
+    let should_widen: bool = false
+    // Stop strictly at `end` (zero-alloc) so excluded trailing bytes never leak into `base_w`.
+    // Skip `base_w` when starting on a regional indicator: stdlib scores a lone RI as 2, whereas
+    // `scalar_width` scores it as 1; flag pairs and VS16 widen directly in the loop below.
+    let base_w: u64 = if is_wide_mode || is_ri0 { 0u64 } else { std.text.cluster_bounded(s, at, end).width }
+    let i: u64 = at + d0.len
+    while i < end {
+        let d: std.text.Decoded = std.text.decode_char_bounded(s, i, end)
+        if d.len == 0u64 { break }
+        let c: u32 = d.c
+        let cw: u64 = scalar_width(c)
+        if is_wide_mode && cw > 0u64 && !is_fitzpatrick(c)
+            && !(has_linker && c == 0x0930u32) && !(is_hangul_l && c == 0x1160u32) {
+            should_widen = true
+        }
+        if c == 0x200Du32 {
+            ()
+        } else if c == 0xFE0Fu32 {
+            if has_w && w == 1u64 { w = 2u64 }
+        } else if c == 0xFE0Eu32 {
+            // Keep standalone text presentation width (do not widen).
+            ()
+        } else if is_conjunct_linker(c) {
+            has_linker = true
+            has_dev_linker = is_devanagari_virama(c)
+            if !has_w && cw > 0u64 {
+                w = cw
+                has_w = true
+            }
+        } else if is_ri0 && c >= 0x1F1E6u32 && c <= 0x1F1FFu32 {
+            if w < 2u64 { w = 2u64 }
+            has_w = true
+            is_ri0 = false
+        } else if !has_w && cw > 0u64 {
+            w = cw
+            has_w = true
+            if has_linker && is_devanagari_base(c) {
+                has_linker = false
+                has_dev_linker = false
+            }
+        } else if is_fitzpatrick(c) {
+            if !is_wide_mode && base_w == 2u64 { w = 2u64 }
+        } else if has_linker && is_devanagari_base(c) && cw > 0u64 {
+            if has_dev_linker && c != 0x0930u32 { w += cw }
+            has_linker = false
+            has_dev_linker = false
+        }
+        i += d.len
+    }
+    if is_wide_mode && should_widen && w < 2u64 {
+        w = 2u64
+    }
+    if !is_wide_mode && base_w > w { base_w } else { w }
+}
+
+@inline
+priv fn ui_is_utf8_cont(b: u8) -> bool { (b & 0xc0u8) == 0x80u8 }
+
+/// Byte length (`2` or `3`) of a valid UTF-8 scalar at `s[i]` within `s[..min(lim, s.len())]`
+/// verified against `std/unicode.blood` (Unicode 18.0.0) to have grapheme break class `Other` (0)
+/// and standalone width `1` (never emoji/`Extended_Pictographic`, `Control`, `Extend`, `ZWJ`,
+/// `Prepend`, `SpacingMark`, `Regional_Indicator`, or Hangul; never joins adjacent ASCII,
+/// `plain_w1`, or `…`; width `1` under all 4 `WidthMethod`s when standalone), or `0` otherwise.
+///
+/// Covered ranges:
+/// - `U+00A0..=U+02FF` excluding `U+00A9` (©), `U+00AD` (SHY), `U+00AE` (®)
+/// - `U+0380..=U+047F`
+/// - `U+2010..=U+2027` (dashes, curly quotes, `•`, `…`, etc.) and `U+2039..=U+203A` (`‹`, `›`)
+/// - `U+22EF` (`⋯`)
+/// - `U+2500..=U+259F` (Box Drawing and Block Elements)
+/// - `U+2713` (`✓`), `U+2717` (`✗`)
+/// - `U+2800..=U+28FF` (Braille Patterns)
+@inline
+priv fn ui_plain_w1_len(s: str, i: u64, lim: u64) -> u64 {
+    let end: u64 = if lim > s.len() { s.len() } else { lim }
+    if i >= end { return 0u64 }
+    let b0: u8 = s.byte(i)
+    if b0 == 0xe2u8 {
+        if end - i >= 3u64 {
+            let b1: u8 = s.byte(i + 1u64)
+            let b2: u8 = s.byte(i + 2u64)
+            if ((b1 == 0x94u8 || b1 == 0x95u8 || (b1 >= 0xa0u8 && b1 <= 0xa3u8)) && ui_is_utf8_cont(b2))
+                || (b1 == 0x96u8 && b2 >= 0x80u8 && b2 <= 0x9fu8)
+                || (b1 == 0x80u8 && ((b2 >= 0x90u8 && b2 <= 0xa7u8) || b2 == 0xb9u8 || b2 == 0xbau8))
+                || (b1 == 0x8bu8 && b2 == 0xafu8)
+                || (b1 == 0x9cu8 && (b2 == 0x93u8 || b2 == 0x97u8)) {
+                3u64
+            } else { 0u64 }
+        } else { 0u64 }
+    } else if b0 >= 0xc3u8 && b0 <= 0xd1u8 {
+        if (b0 <= 0xcbu8 || b0 >= 0xceu8) && end - i >= 2u64 && ui_is_utf8_cont(s.byte(i + 1u64)) { 2u64 } else { 0u64 }
+    } else if b0 == 0xc2u8 {
+        if end - i >= 2u64 {
+            let b1: u8 = s.byte(i + 1u64)
+            if b1 >= 0xa0u8 && b1 <= 0xbfu8 && b1 != 0xa9u8 && b1 != 0xadu8 && b1 != 0xaeu8 { 2u64 } else { 0u64 }
+        } else { 0u64 }
+    } else {
+        0u64
+    }
+}
+
+/// Whether byte `next` (with `lim <= s.len()`) cannot extend a preceding standalone printable
+/// ASCII or `plain_w1` scalar under UAX #29.
+@inline
+priv fn ui_ends_plain_cluster(s: str, next: u64, lim: u64) -> bool {
+    next >= lim || s.byte(next) < 128u8 || ui_plain_w1_len(s, next, lim) != 0u64
+}
+
+/// Byte length (`1`, `2`, or `3`) of a standalone non-space printable ASCII or `plain_w1` cluster
+/// starting at `s[i]` (`b == s.byte(i)`, `i < limit <= s.len()`), or `0` to fall back to
+/// `std.text.cluster_bounded`.
+@inline
+priv fn ui_plain_nonspace_len(s: str, i: u64, limit: u64, b: u8) -> u64 {
+    if b > ' ' && b < 127u8 {
+        if ui_ends_plain_cluster(s, i + 1u64, limit) { 1u64 } else { 0u64 }
+    } else if b >= 128u8 {
+        let n: u64 = ui_plain_w1_len(s, i, limit)
+        if n != 0u64 && ui_ends_plain_cluster(s, i + n, limit) { n } else { 0u64 }
+    } else {
+        0u64
+    }
+}
+
+/// End index of the contiguous printable ASCII (`0x20..0x7f`) run starting at `bs[i]` within
+/// `bs[..min(lim, bs.len)]`, scanning 32 bytes per iteration via `std.simd.u8x32` with a scalar
+/// tail. Callers must still back up by one byte when `j < bound && bs[j] >= 128u8` and
+/// `ui_plain_w1_len(s, j, bound) == 0u64`.
+@inline
+@overflow(wrap)
+priv fn ui_ascii_run_end(bs: [u8], i: u64, lim: u64) -> u64 {
+    let end: u64 = if lim > bs.len { bs.len } else { lim }
+    if i >= end { return end }
+    let j: u64 = i
+    if end >= 32u64 && j <= end - 32u64 {
+        let vlo: simd<u8, 32> = std.simd.u8x32.splat(0x20u8)
+        let vhi: simd<u8, 32> = std.simd.u8x32.splat(0x7fu8)
+        let lim32: u64 = end - 32u64
+        while j <= lim32 {
+            let v: simd<u8, 32> = std.simd.u8x32.load(bs, j)
+            let bad: u32 = ((v < vlo) | (v >= vhi)).bitmask()
+            if bad != 0u32 {
+                return j + bad.to_u64().trailing_zeros()
+            }
+            j += 32u64
+        }
+    }
+    while j < end {
+        let b: u8 = bs[j]
+        if b >= 0x20u8 && b < 0x7fu8 { j += 1u64 } else { break }
+    }
+    j
+}
+
+/// Cell width of one grapheme cluster `s[at..end]` under `method`. `end_raw` is clamped to
+/// `s.len()`; ordinary callers pass whole-cluster UTF-8 scalar boundaries, while truncated prefixes
+/// decode lossily via `std.text.decode_char_bounded`.
+pub fn cluster_width_with(s: str, at: u64, end_raw: u64, method: WidthMethod) -> u64 {
+    let end: u64 = if end_raw > s.len() { s.len() } else { end_raw }
+    if at >= end { return 0u64 }
+    let span: u64 = end - at
+    if span == 1u64 {
+        let b: u8 = s.byte(at)
+        if b >= ' ' && b < 127u8 { return 1u64 }
+    } else if span <= 3u64 && ui_plain_w1_len(s, at, end) == span {
+        return 1u64
+    }
+    let d0: std.text.Decoded = std.text.decode_char_bounded(s, at, end)
+    let w0: u64 = scalar_width(d0.c)
+    if d0.len == 0u64 || at + d0.len >= end { return w0 }
+    if method is WidthMethod.Wcwidth {
+        let sum: u64 = w0
+        let i: u64 = at + d0.len
+        while i < end {
+            let d: std.text.Decoded = std.text.decode_char_bounded(s, i, end)
+            if d.len == 0u64 { break }
+            sum += scalar_width(d.c)
+            i += d.len
+        }
+        return sum
+    }
+    if method is WidthMethod.NoZwj {
+        let sum: u64 = 0u64
+        let p: u64 = at
+        while p < end {
+            let pe: u64 = p
+            while pe < end {
+                let d: std.text.Decoded = std.text.decode_char_bounded(s, pe, end)
+                if d.len == 0u64 || d.c == 0x200Du32 { break }
+                pe += d.len
+            }
+            if pe > p {
+                sum += cluster_width_joined(s, p, pe, false)
+            }
+            if pe < end {
+                let dz: std.text.Decoded = std.text.decode_char_bounded(s, pe, end)
+                if dz.len == 0u64 { break }
+                p = pe + dz.len
+            } else {
+                p = end
+            }
+        }
+        return sum
+    }
+    cluster_width_joined(s, at, end, method is WidthMethod.UnicodeWide)
+}
+
+/// Cell width of `s[from..to]` under `method` with each `'\t'` counting as `tab_width` cells.
+/// Totals exceeding `std.u64.MAX` saturate at `std.u64.MAX` instead of trapping.
+pub fn str_width_range_with(s: str, from: u64, to: u64, method: WidthMethod, tab_width: u64) -> u64 {
+    if from >= to || from >= s.len() { return 0u64 }
+    let lim: u64 = if to > s.len() { s.len() } else { to }
+    let bs: [u8] = s
+    let i: u64 = from
+    let total: u64 = 0u64
+    while i < lim {
+        let b: u8 = bs[i]
+        if b == '\t' {
+            total = std.u64.saturating_add(total, tab_width)
+            i += 1u64
+            continue
+        }
+        if b >= ' ' && b < 127u8 {
+            let j: u64 = ui_ascii_run_end(bs, i, lim)
+            if j < lim && bs[j] >= 128u8 && ui_plain_w1_len(s, j, lim) == 0u64 && j > i {
+                j -= 1u64
+            }
+            if j > i {
+                total = std.u64.saturating_add(total, j - i)
+                i = j
+                continue
+            }
+        }
+        if b >= 128u8 {
+            let n: u64 = ui_plain_w1_len(s, i, lim)
+            if n != 0u64 && ui_ends_plain_cluster(s, i + n, lim) {
+                total = std.u64.saturating_add(total, 1u64)
+                i += n
+                continue
+            }
+        }
+        let cl_end: u64 = std.text.cluster_bounded(s, i, lim).end
+        if cl_end <= i { break }
+        total = std.u64.saturating_add(total, cluster_width_with(s, i, cl_end, method))
+        i = cl_end
+    }
+    total
+}
+
+/// Cell width of `s` under `method` (tabs treated as 0 width, matching `std.text.str_width`).
+pub fn str_width_with(s: str, method: WidthMethod) -> u64 {
+    str_width_range_with(s, 0u64, s.len(), method, 0u64)
+}
+
+/// One wrapped line within `text`: byte slice `text[start..end]` and its terminal cell width `cols`.
+@derive(std.Eq, std.Default, std.Show, Copy)
+pub struct TextLine {
+    start: u64,
+    end: u64,
+    cols: u64,
+}
+
+priv fn finish_paragraph_cursor(text_len: u64, para_end: u64) -> u64 {
+    if para_end < text_len {
+        para_end + 1
+    } else {
+        text_len + 1
+    }
+}
+
+/// Whether a precomputed cluster `s[at..cluster_end]` is a standalone single-byte ASCII space
+/// (not a space base followed by combining marks or other grapheme extenders, and not a multi-byte
+/// cluster such as Prepend + space).
+@inline
+priv fn is_standalone_space_end(s: str, at: u64, cluster_end: u64) -> bool {
+    at < s.len() && cluster_end > at && cluster_end - at == 1u64 && s.byte(at) == ' '
+}
+
+/// Whether byte `at` is a standalone ASCII space cluster within `s[..limit]`.
+priv fn is_standalone_space(s: str, at: u64, limit: u64) -> bool {
+    let lim: u64 = if limit > s.len() { s.len() } else { limit }
+    if at >= lim || s.byte(at) != ' ' { return false }
+    if ui_ends_plain_cluster(s, at + 1u64, lim) { return true }
+    std.text.cluster_bounded(s, at, lim).end - at == 1u64
+}
+
+/// One past the run of standalone ASCII space clusters from byte `from` of `s`, up to `limit`.
+priv fn spaces_end(s: str, from: u64, limit: u64) -> u64 {
+    loop (i: u64 = from) {
+        if is_standalone_space(s, i, limit) { continue(i + 1) } else { break i }
+    }
+}
+
+/// Like `spaces_end`, stopping once more than `cap` standalone spaces have been observed while
+/// still probing against the full `limit` so combining marks at the cutoff are never split.
+priv fn spaces_end_capped(s: str, from: u64, limit: u64, cap: u64) -> u64 {
+    loop (i: u64 = from) {
+        if i - from > cap { break i }
+        if is_standalone_space(s, i, limit) { continue(i + 1) } else { break i }
+    }
+}
+
+/// Where one wrapped line ends: the line is the bytes from its start to `end` and takes `cols`
+/// cells, and the next line starts at `next` (the text's end when this line is the last).
+@derive(std.Eq, std.Show, Copy)
+pub struct LineBreak {
+    end: u64,
+    next: u64,
+    cols: u64,
+}
+
+/// **Where a line of wrapped text breaks**: the first line of `s[start..limit]` in at most
+/// `max_cols` cells. When `max_cols == 0` on non-empty input, yields an empty line while advancing
+/// past one leading space or grapheme cluster so callers always make forward progress.
+/// - It breaks at the last run of ASCII spaces that leaves it fitting: it ends before the run
+///   and the next line starts after it, so neither holds the spaces they broke at.
+/// - Spaces that end the text stay on its last line when they fit and are dropped when not.
+///   Spaces that start a line are kept, as many as fit; if the immediately following word alone
+///   fits within `max_cols`, it starts on the next line instead of being split mid-word.
+/// - A word wider than the line breaks after its last grapheme cluster that fits (UAX #29), and
+///   a cluster wider than the line takes a line to itself (dropping any immediately following run
+///   of standalone spaces so no spurious blank/space line is emitted).
+/// `limit` is clamped to `s.len()` and reversed ranges (`start >= limit`) yield an empty break at
+/// the clamped endpoint. Measures grapheme clusters with `method`.
+pub fn wrap_break_with(s: str, start: u64, limit: u64, max_cols: u64, method: WidthMethod) -> ui.tokens.LineBreak {
+    wrap_break_inner(s, start, limit, max_cols, method, false)
+}
+
+/// Whether `i` reaches `limit` or, when `stop_at_nl` is set, starts an LF or CRLF line break.
+priv fn at_wrap_end(s: str, i: u64, limit: u64, stop_at_nl: bool) -> bool {
+    if i >= limit {
+        true
+    } else if !stop_at_nl {
+        false
+    } else {
+        let b: u8 = s.byte(i)
+        b == '\n' || (b == '\r' && i + 1 < limit && s.byte(i + 1) == '\n')
+    }
+}
+
+/// Whether the remainder of the non-space word at `from` (with `start_w <= max_cols` cells already
+/// counted) fits within `max_cols` cells, stopping at the first standalone ASCII space, wrap end,
+/// or width overflow.
+priv fn word_fits_alone(s: str, from: u64, limit: u64, start_w: u64, max_cols: u64, method: WidthMethod, stop_at_nl: bool) -> bool {
+    let p: u64 = from
+    let w: u64 = start_w
+    while !at_wrap_end(s, p, limit, stop_at_nl) {
+        let b: u8 = s.byte(p)
+        if b == ' ' && is_standalone_space(s, p, limit) {
+            return true
+        }
+        let fast: u64 = ui_plain_nonspace_len(s, p, limit, b)
+        if fast != 0u64 {
+            if 1u64 > max_cols - w {
+                return false
+            }
+            w += 1u64
+            p += fast
+            continue
+        }
+        let cl_end: u64 = std.text.cluster_bounded(s, p, limit).end
+        if cl_end <= p { return true }
+        let cw: u64 = if cl_end - p == 1u64 && b >= ' ' && b < 127u8 {
+            1u64
+        } else {
+            cluster_width_with(s, p, cl_end, method)
+        }
+        if cw > max_cols - w {
+            return false
+        }
+        w += cw
+        p = cl_end
+    }
+    true
+}
+
+priv fn wrap_break_inner(s: str, start: u64, limit_raw: u64, max_cols: u64, method: WidthMethod, stop_at_nl: bool) -> ui.tokens.LineBreak {
+    let limit: u64 = if limit_raw > s.len() { s.len() } else { limit_raw }
+    if start >= limit {
+        return ui.tokens.LineBreak { end: limit, next: limit, cols: 0 }
+    }
+    if max_cols == 0 {
+        let next: u64 = std.text.cluster_bounded(s, start, limit).end
+        return ui.tokens.LineBreak { end: start, next, cols: 0 }
+    }
+    loop (
+        i: u64 = start,
+        col: u64 = 0,
+        has_break: bool = false,
+        break_end: u64 = start,
+        break_next: u64 = start,
+        break_col: u64 = 0,
+        indent_break: bool = false
+    ) {
+        if at_wrap_end(s, i, limit, stop_at_nl) {
+            break ui.tokens.LineBreak { end: i, next: i, cols: col }
+        } else if s.byte(i) == ' ' && is_standalone_space(s, i, limit) {
+            let sp_end: u64 = if col == 0 { spaces_end_capped(s, i, limit, max_cols) } else { spaces_end(s, i, limit) }
+            let fits: bool = (sp_end - i) <= max_cols - col
+            if fits && at_wrap_end(s, sp_end, limit, stop_at_nl) {
+                continue(sp_end, col + (sp_end - i), has_break, break_end, break_next, break_col, indent_break)
+            } else if fits && col == 0 {
+                let sp_w: u64 = sp_end - i
+                continue(sp_end, sp_w, true, sp_end, sp_end, sp_w, true)
+            } else if fits {
+                continue(sp_end, col + (sp_end - i), true, i, sp_end, col, false)
+            } else if col > 0 {
+                break ui.tokens.LineBreak { end: i, next: sp_end, cols: col }
+            } else {
+                break ui.tokens.LineBreak { end: i + max_cols, next: i + max_cols, cols: max_cols }
+            }
+        } else {
+            let b: u8 = s.byte(i)
+            let fast: u64 = ui_plain_nonspace_len(s, i, limit, b)
+            let cl_end: u64 = if fast != 0u64 {
+                i + fast
+            } else {
+                std.text.cluster_bounded(s, i, limit).end
+            }
+            let cw: u64 = if fast != 0u64 || (cl_end - i == 1u64 && b >= ' ' && b < 127u8) {
+                1u64
+            } else {
+                cluster_width_with(s, i, cl_end, method)
+            }
+            if cw <= max_cols - col {
+                continue(cl_end, col + cw, has_break, break_end, break_next, break_col, indent_break)
+            } else if has_break && !indent_break {
+                break ui.tokens.LineBreak { end: break_end, next: break_next, cols: break_col }
+            } else if has_break && cw <= max_cols - (col - break_col)
+                && word_fits_alone(s, cl_end, limit, (col - break_col) + cw, max_cols, method, stop_at_nl) {
+                break ui.tokens.LineBreak { end: break_end, next: break_next, cols: break_col }
+            } else if col == 0 {
+                let next: u64 = spaces_end(s, cl_end, limit)
+                break ui.tokens.LineBreak { end: cl_end, next, cols: cw }
+            } else {
+                break ui.tokens.LineBreak { end: i, next: i, cols: col }
+            }
+        }
+    }
+}
+
+/// Where the first wrapped line of `s[start..limit]` breaks within `max_cols` cells under
+/// `WidthMethod.Unicode`; see `wrap_break_with` for the full breaking and clamping contract.
+pub fn wrap_break(s: str, start: u64, limit: u64, max_cols: u64) -> ui.tokens.LineBreak {
+    wrap_break_with(s, start, limit, max_cols, WidthMethod.Unicode)
+}
+
+/// Steps one wrapped line of `text` starting at byte `at` (`0` initially), advancing `at` to the
+/// next line's start (or `text.len() + 1` once all lines have been yielded). A newline ends a
+/// paragraph (a CR before it is dropped), `max_cols == 0` yields each unwrapped paragraph, and
+/// when `max_cols > 0` a paragraph wider than it breaks as `wrap_break_with` says. Measures
+/// grapheme clusters with `method`.
+pub fn next_wrapped_line_with(text: str, max_cols: u64, mut at: u64, method: WidthMethod) -> ui.tokens.TextLine {
+    if at > text.len() {
+        ui.tokens.TextLine { start: text.len(), end: text.len(), cols: 0 }
+    } else if max_cols == 0 {
+        let line_start: u64 = at
+        let para_end: u64 = std.bytes.find_byte(text, line_start, text.len(), '\n')
+        let content_end: u64 = if para_end < text.len() && para_end > line_start && text.byte(para_end - 1) == '\r' {
+            para_end - 1
+        } else {
+            para_end
+        }
+        let cols: u64 = str_width_range_with(text, line_start, content_end, method, 0u64)
+        at = finish_paragraph_cursor(text.len(), para_end)
+        ui.tokens.TextLine { start: line_start, end: content_end, cols }
+    } else {
+        let line_start: u64 = at
+        // Stop at the first line break or width overflow so callers avoid scanning to the end of
+        // long paragraphs on every wrapped line. Under UAX #29 no cluster crosses CR or LF.
+        let b: ui.tokens.LineBreak = wrap_break_inner(text, line_start, text.len(), max_cols, method, true)
+        at = if b.next >= text.len() {
+            text.len() + 1
+        } else if text.byte(b.next) == '\n' {
+            b.next + 1
+        } else if text.byte(b.next) == '\r' && b.next + 1 < text.len() && text.byte(b.next + 1) == '\n' {
+            b.next + 2
+        } else {
+            b.next
+        }
+        ui.tokens.TextLine { start: line_start, end: b.end, cols: b.cols }
+    }
+}
+
+/// Steps one wrapped line of `text` from byte `at` under `WidthMethod.Unicode`; see
+/// `next_wrapped_line_with` for the full cursor, newline, and breaking contract.
+pub fn next_wrapped_line(text: str, max_cols: u64, mut at: u64) -> ui.tokens.TextLine {
+    next_wrapped_line_with(text, max_cols, mut at, WidthMethod.Unicode)
+}
+
+/// Which part of a too-long text gives way to `…` in `ui.tokens.fit`: the end (`Right`, for names and
+/// prose), the start (`Left`, for paths whose last segment matters) or the middle (`Middle`, for
+/// names that differ at both ends).
+@derive(std.Eq, std.Show, Copy)
+pub enum Cut {
+    Right,
+    Left,
+    Middle,
+}
+
+/// `s` in at most `w` cells: whole when it fits, else cut at grapheme cluster boundaries with one
+/// `…` where `ui.tokens.trim_with` says, so a cut never reads as a whole word. `w == 0` gives `""`; a wide
+/// cluster that would straddle the edge goes too, so the result may be a cell short of `w`.
+/// Measures grapheme clusters with `method`.
+pub fn fit_with(s: str, w: u64, cut: ui.tokens.Cut, method: WidthMethod) -> str {
+    let t: ui.tokens.Trim = ui.tokens.trim_with(s, 0, s.len(), w, cut, method)
+    if t.dots {
+        let cap: u64 = t.head + 3 + (s.len() - t.tail)
+        let out: str = std.text.with_capacity(cap)
+        if t.head > 0 { out.push(s[0..t.head]) }
+        out.push("…")
+        if t.tail < s.len() { out.push(s[t.tail..s.len()]) }
+        out
+    } else if t.head == s.len() {
+        s.clone()
+    } else {
+        ""
+    }
+}
+
+/// `s` fitted into at most `w` cells under `WidthMethod.Unicode`; see `fit_with` for the full
+/// truncation contract.
+pub fn fit(s: str, w: u64, cut: ui.tokens.Cut) -> str {
+    fit_with(s, w, cut, WidthMethod.Unicode)
+}

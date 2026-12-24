@@ -1,0 +1,2798 @@
+/// Explicit pull-yield multi-window desktop runner (`ui.app.Runner`) and single-window
+/// `ui.app.run` helper. Both accept inline closures or bare named functions with `mut ui.Cmds<Msg>`
+/// — zero `impl ui.App` or `impl ui.MultiApp` boilerplate.
+///
+/// Note: when zero windows are open (`QuitPolicy.Explicit` or `.Ask`), a non-headless
+/// `Runner.next` waits via `ui.WindowHost.wait(wait_ms)` (bounded by timers, `idle_wait_ms`, and
+/// `DEGRADED_FD_WAIT_MS`) instead of busy-spinning, while `Runner.open_headless` returns without waiting.
+namespace ui.app
+
+@derive(Copy, Eq)
+priv enum HostVisibility {
+    Hidden
+    Visible
+    /// Set after macOS `EV_QUIT` under `ClosePolicy.Ask`, where `windowWillClose:` orders the
+    /// window out while `applicationShouldTerminate:` leaves it visible; next diff reconciles both.
+    Unknown
+}
+
+/// Internal O(1) slot lease used by `@inline` `Runner` methods so `mut` borrows of `sh` and
+/// `session.scene.draft` project from a local variable without indexing `Vec`.
+pub struct WindowSlot<WinId, Msg> {
+    pub id: WinId
+    priv seq: u64
+    pub sh: ui.Window
+    pub session: ui.Session<Msg>
+    priv spec: ui.app.WindowSpec
+    priv title_bytes: Vec<u8> = []
+    priv pending_reveal: bool = false
+    priv host_vis: HostVisibility = .Hidden
+    priv opened_this_turn: bool = false
+    priv focused: bool = false
+    priv has_change: bool = false
+    priv last_info: Option<ui.WindowInfo> = .None
+    priv hidden_by_user: bool = false
+}
+
+priv struct LiveFd {
+    fd: i32
+    host_seq: u64 = 0u64
+    watch: Option<ui.FdWake> = .None
+    fired_last: bool = false
+}
+
+@derive(Copy, Eq)
+priv struct CarriedWake {
+    fd: i32
+}
+
+@derive(Copy, Eq)
+priv struct CarriedChange {
+    seq: u64
+    info: ui.WindowInfo
+}
+
+@derive(Copy)
+priv struct WindowlessLater<Msg> {
+    id: u64
+    due_ns: u64
+    msg: Msg
+}
+
+priv struct LiveEvery {
+    name: Vec<u8> = []
+    interval_ns: u64 = 1u64
+    next_due_ns: u64 = 0u64
+}
+
+priv struct LiveAt {
+    name: Vec<u8> = []
+    deadline_ns: u64 = 0u64
+    fired: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum ShellCommit {
+    None
+    Change { seq: u64, info: ui.WindowInfo }
+    Close { seq: u64 }
+    Quit
+    Every { idx: u64, new_due_ns: u64 }
+    At { idx: u64, deadline_ns: u64 }
+    Fd { fd: i32 }
+    WindowlessLater { id: u64 }
+}
+
+@derive(Copy)
+priv enum PendingShell<Msg> {
+    Change { seq: u64, info: ui.WindowInfo }
+    Msg { seq: u64, commit: ShellCommit, msg: Msg }
+}
+
+@derive(Copy, Eq)
+priv enum StepPhase {
+    Idle
+    Shell
+    ShellDraw
+    ShellProbe
+    Stepping
+    StepDraw
+    Routing
+    RouteEvent
+}
+
+/// Single-site closure yield returned by `Runner`'s non-`@inline` state-machine steps so
+/// `Runner.next` and `ui.app.run` splice `draw` and `on` at one call site each.
+@derive(Copy)
+pub enum TurnPump<Msg> {
+    Done
+    Draw { pub slot: u64 }
+    On { pub slot: Option<u64>, pub msg: Msg }
+    ShellChange { pub slot: u64, pub info: ui.WindowInfo }
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    let i: u64 = 0u64
+    while i < a.len {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn copy_bytes(src: [u8], mut dst: Vec<u8>) {
+    dst.clear()
+    let i: u64 = 0u64
+    while i < src.len {
+        dst.push(src[i])
+        i += 1u64
+    }
+}
+
+priv fn bytes_to_str(src: [u8]) -> str {
+    std.text.from_utf8_lossy(src)
+}
+
+priv fn close_watch(move opt: Option<ui.FdWake>) needs { ui.WindowHost } {
+    if move opt is .Some(w) { w.close() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn backing_scale_f32(s: ui.BackingScale) -> f32 {
+    match s {
+        .Retina2x => 2.0
+        .Scale1x => 1.0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vec_pop_opt<T>(mut v: Vec<T>) -> Option<T> {
+    try { Option<T>.Some(v.pop()?) } catch { std.NotFound {} => .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vec_remove_opt<T>(mut v: Vec<T>, ix: u64) -> Option<T> {
+    try { Option<T>.Some(v.remove(ix)?) } catch { std.NotFound {} => .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vec_swap_remove_opt<T>(mut v: Vec<T>, ix: u64) -> Option<T> {
+    try { Option<T>.Some(v.swap_remove(ix)?) } catch { std.NotFound {} => .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slot_wants_display_link<Msg>(session: ui.Session<Msg>) -> bool {
+    session.scene.wants_frame_now()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slot_needs_disarm<WinId, Msg>(lw: ui.app.WindowSlot<WinId, Msg>) -> bool {
+    lw.sh.needs_active_disarm(slot_wants_display_link(lw.session))
+}
+
+priv fn present_slot<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, kind: ui.engine.FrameKind) needs { ui.WindowHost } {
+    let active = slot_wants_display_link(lw.session)
+    if !(kind is ui.engine.FrameKind.Idle) || lw.sh.has_pending_submit() || lw.sh.needs_active_disarm(active) {
+        let bytes = lw.session.scene.slab.v.decl.bytes.view_of()
+        let sync = (!(kind is ui.engine.FrameKind.Idle) && lw.session.scene.surfaces_changed())
+            || (lw.sh.core.pending_onscreen.pending && lw.sh.core.pending_onscreen.sync_surfaces)
+        let flags = if sync { ui.PRESENT_SYNC_TX } else { 0u64 }
+        // `Cmds.after` timers wake via poll timeout + synthetic `EV_TICK`, not the display link.
+        let _ = lw.sh.flush_with_anim(bytes, kind, active, active, flags)
+    }
+    if lw.pending_reveal && kind_visible(lw.spec.kind) && !lw.sh.has_pending_submit() {
+        lw.sh.set_visible(true)
+        lw.pending_reveal = false
+        lw.host_vis = .Visible
+    }
+}
+
+priv fn apply_initial_props<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, fonts: ui.app.FontSet) needs { ui.WindowHost } {
+    lw.session.set_motion(lw.spec.motion)
+    lw.sh.core.sidebar_w = kind_sidebar_w(lw.spec.kind)
+    if lw.spec.screen_share_private {
+        let _ = lw.sh.set_screen_share_private(true)
+    }
+    if kind_level(lw.spec.kind) is .Some(lvl) {
+        let _ = lw.sh.set_window_level(lvl)
+    }
+    if kind_origin(lw.spec.kind) is .Some(pt) {
+        let _ = lw.sh.set_panel_origin(pt.x, pt.y)
+    }
+    let i: u64 = 0u64
+    while i < fonts.items.len() {
+        let f = fonts.items[i]
+        let _ = lw.sh.font(f.face, f.spec, f.weight)
+        i += 1u64
+    }
+}
+
+/// Syncs `Scene` viewport dimensions after a programmatic resize or min-size expansion
+/// (hosts suppress `EV_RESIZE` for programmatic `set_logical_size`), matching `Input.Resize`.
+priv fn apply_scene_viewport<Msg>(mut s: ui.Session<Msg>, w_pt: f32, h_pt: f32) {
+    let nw = ui.nonneg_f32(w_pt)
+    let nh = ui.nonneg_f32(h_pt)
+    if s.scene.slab.v.vw == nw && s.scene.slab.v.vh == nh { return }
+    s.scene.slab.v.vw = nw
+    s.scene.slab.v.vh = nh
+    if s.scene.slab.v.reads_viewport {
+        s.scene.staged = false
+        s.scene.pending = s.scene.pending.join(ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Viewport })
+    } else {
+        s.scene.pending = s.scene.pending.join(ui.engine.FrameKind.Relayout)
+    }
+    s.dirty = true
+}
+
+priv fn diff_window_props<WinId, Msg>(
+    mut lw: ui.app.WindowSlot<WinId, Msg>,
+    title: [u8],
+    spec: ui.app.WindowSpec,
+    on_macos: bool,
+    headless: bool,
+) needs { ui.WindowHost } {
+    if !bytes_eq(lw.title_bytes.view_of(), title) {
+        let h = lw.sh.host_handle()
+        if h != 0u64 { let _ = ui.WindowHost.set_title(h, title) }
+        copy_bytes(title, mut lw.title_bytes)
+    }
+    // Theme changes update core.theme and sync native chrome appearance through Window.set_theme
+    // (hosts without theme support return false without failing; headless shells update theme only).
+    if !ui.app.theme_eq(lw.spec.theme, spec.theme) {
+        let _ = lw.sh.set_theme(spec.theme)
+        lw.session.invalidate()
+    }
+    if !(lw.spec.motion == spec.motion) {
+        lw.session.set_motion(spec.motion)
+    }
+    let old_sb = kind_sidebar_w(lw.spec.kind)
+    let new_sb = kind_sidebar_w(spec.kind)
+    if old_sb != new_sb {
+        lw.sh.core.sidebar_w = new_sb
+        lw.session.invalidate()
+    }
+    // Apply visible -> false before mutating privacy/level/geometry; apply -> true after.
+    let new_vis = kind_visible(spec.kind)
+    if !new_vis {
+        lw.hidden_by_user = false
+        lw.pending_reveal = false
+        if !(lw.host_vis is .Hidden) {
+            lw.sh.set_visible(false)
+            lw.host_vis = .Hidden
+        }
+    }
+    // Snapshot viewport before applying min-size constraints so reactive panel resizing still
+    // calls set_logical_size and detects height_changed against the pre-min size.
+    let prev_vw = lw.session.scene.slab.v.vw
+    let prev_vh = lw.session.scene.slab.v.vh
+    let old_min = kind_min_size(lw.spec.kind)
+    let new_min = kind_min_size(spec.kind)
+    let min_changed = old_min.w != new_min.w || old_min.h != new_min.h
+    let min_ok = if min_changed { lw.sh.set_min_size(new_min.w, new_min.h) } else { false }
+    let min_w_pt = clamp_open_dim(0.0, new_min.w).to_f32()
+    let min_h_pt = clamp_open_dim(0.0, new_min.h).to_f32()
+    let on_linux = std.os.target_os() == OS_LINUX
+    if lw.spec.screen_share_private != spec.screen_share_private {
+        let _ = lw.sh.set_screen_share_private(spec.screen_share_private)
+    }
+    if kind_level(spec.kind) is .Some(nl) {
+        let changed = match kind_level(lw.spec.kind) {
+            .Some(ol) => !(ol == nl)
+            .None => true
+        }
+        if changed { let _ = lw.sh.set_window_level(nl) }
+    }
+    // Diff reactive size and origin for FloatingPanel and OverlayHud (Standard uses initial_*).
+    if spec.kind is .Standard {
+        // Linux set_min_size only stores constraints (no synchronous resize); macOS/Windows grow in place.
+        if min_ok && !on_linux {
+            let tw = if min_w_pt > prev_vw { min_w_pt } else { prev_vw }
+            let th = if min_h_pt > prev_vh { min_h_pt } else { prev_vh }
+            if tw != prev_vw || th != prev_vh {
+                apply_scene_viewport(mut lw.session, tw, th)
+            }
+        }
+    } else {
+        let old_sz = kind_initial_size(lw.spec.kind)
+        let new_sz = kind_initial_size(spec.kind)
+        let height_changed = false
+        if !(old_sz == new_sz) || min_changed {
+            let wp = clamp_logical_pt(new_sz.w, new_min.w)
+            let hp = clamp_logical_pt(new_sz.h, new_min.h)
+            if wp >= 10u32 && hp >= 10u32 {
+                let wf = wp.to_f32()
+                let hf = hp.to_f32()
+                if wf != prev_vw || hf != prev_vh {
+                    height_changed = hf != prev_vh
+                    lw.sh.set_logical_size(wp, hp)
+                    apply_scene_viewport(mut lw.session, wf, hf)
+                }
+            } else if min_ok && !on_linux {
+                let tw = if min_w_pt > prev_vw { min_w_pt } else { prev_vw }
+                let th = if min_h_pt > prev_vh { min_h_pt } else { prev_vh }
+                if tw != prev_vw || th != prev_vh {
+                    height_changed = th != prev_vh
+                    apply_scene_viewport(mut lw.session, tw, th)
+                }
+            }
+        }
+        // Re-apply origin when height changes too (macOS anchors top-Y during programmatic resize).
+        if kind_origin(spec.kind) is .Some(np) {
+            let changed = height_changed || match kind_origin(lw.spec.kind) {
+                .Some(op) => !(op == np)
+                .None => true
+            }
+            if changed { let _ = lw.sh.set_panel_origin(np.x, np.y) }
+        }
+    }
+    // Show after updating privacy/level/geometry, and always invalidate so Wayland/Windows receive
+    // a fresh buffer after showing (and macOS repaints + restarts a paused display link).
+    if new_vis && !(lw.host_vis is .Visible) && !lw.pending_reveal && !lw.hidden_by_user {
+        lw.session.invalidate()
+        if on_macos && !headless {
+            lw.pending_reveal = true
+        } else {
+            lw.sh.set_visible(true)
+            lw.host_vis = .Visible
+        }
+    }
+    lw.spec = spec
+}
+
+/// Single-threaded UI-thread desktop coordinator driving one or more `ui.Window` + `ui.Session`
+/// instances across explicit pull-yield turns. Always release via `defer runner.close()`.
+pub struct Runner<WinId, Msg> {
+    pub sh: ui.app.Shell<WinId, Msg>
+    priv live: Vec<ui.app.WindowSlot<WinId, Msg>>
+    priv fds: Vec<LiveFd>
+    priv fonts: ui.app.FontSet
+    priv fired_fds: Vec<i32> = []
+    priv everies: Vec<LiveEvery> = []
+    priv ats: Vec<LiveAt> = []
+    priv pending_shell: Vec<PendingShell<Msg>> = []
+    priv shell_eff_q: Vec<ui.Effect<Msg>> = []
+    priv shell_commit: ShellCommit = .None
+    priv shell_on_window: bool = false
+    priv quit_queued: bool = false
+    priv carried_closes: Vec<u64> = []
+    priv carried_quit_seq: u64 = 0u64
+    priv carried_changes: Vec<CarriedChange> = []
+    priv shell_probe_change: Option<CarriedChange> = .None
+    priv windowless_later: Vec<WindowlessLater<Msg>> = []
+    priv windowless_later_floor: u64 = 0u64
+    priv next_later_id: u64 = 1u64
+    priv route_ev_kind: u32 = 0u32
+    priv closed_by_user: Vec<WinId> = []
+    priv shell_cmd_buf: ui.Cmds<Msg>
+    priv shell_cmd_floor: u64 = 0u64
+    priv shell_input: ui.engine.InputDriver = ui.engine.InputDriver.idle()
+    priv shell_dirty: bool = false
+    priv post_route: bool = false
+    priv quit_fired: bool = false
+    priv shell_then_step: bool = false
+    priv open_errs: Vec<ui.app.OpenError<WinId>>
+    priv quit_policy: ui.app.QuitPolicy = .LastWindowClosed
+    priv idle_wait_ms: u64 = ui.app.DEFAULT_IDLE_WAIT_MS
+    priv next_win_seq: u64 = 1u64
+    priv last_now_ns: u64 = 0u64
+    priv host_clock_ns: u64 = 0u64
+    priv headless: bool = false
+    priv headless_scale: ui.BackingScale = ui.BackingScale.Retina2x
+    priv quit_flag: bool = false
+    priv quit_req: bool = false
+    priv wake_now_flag: bool = false
+    priv had_any_window: bool = false
+    priv degraded_fd: bool = false
+    // Turn driver state (reused across turns with zero steady-state allocations).
+    priv phase: StepPhase = .Idle
+    priv cur_slot: u64 = 0u64
+    priv step_ctx: ui.StepCtx = ui.StepCtx {}
+    priv step_text: ui.engine.HostText = ui.engine.HostText.headless()
+    priv measure_passes: u8 = 0u8
+    priv route: ui.engine.RouteDriver = ui.engine.RouteDriver.idle()
+    priv ev_buf: buf<ui.engine.HostEvent>
+    priv ev_win: Vec<u64>
+    priv carried_wakes: Vec<CarriedWake>
+    priv ev_i: u64 = 0u64
+    priv ev_n: u64 = 0u64
+    priv live_pool: ui.LiveRelayoutPool = ui.LiveRelayoutPool.empty()
+    priv live_handles: Vec<u64> = []
+    priv live_parked: Vec<u64> = []
+}
+
+priv fn new_runner<WinId, Msg>(headless: bool, scale: ui.BackingScale) -> ui.app.Runner<WinId, Msg> {
+    let z = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+    ui.app.Runner<WinId, Msg> {
+        sh: ui.app.Shell.new<WinId, Msg>()
+        live: []
+        fds: []
+        fonts: ui.app.FontSet.new()
+        shell_cmd_buf: ui.Cmds.new<Msg>()
+        open_errs: []
+        headless
+        headless_scale: scale
+        ev_buf: std.buf.filled<ui.engine.HostEvent>(PER_WINDOW_EVENT_CAP, z)
+        ev_win: []
+        carried_wakes: []
+    }
+}
+
+/// Creates a desktop `Runner` for native windows.
+pub fn Runner.open<WinId, Msg>() -> ui.app.Runner<WinId, Msg> {
+    new_runner<WinId, Msg>(false, ui.BackingScale.Retina2x)
+}
+
+/// Creates a headless `Runner` backed by `SurfaceMode.Headless` at `scale`.
+pub fn Runner.open_headless<WinId, Msg>(scale: ui.BackingScale = ui.BackingScale.Retina2x) -> ui.app.Runner<WinId, Msg> {
+    new_runner<WinId, Msg>(true, scale)
+}
+
+/// Closes any `FdWake` attached to `closed_seq` so it cannot stay orphaned on a destroyed host
+/// handle, keeping its `LiveFd` slot (`watch = .None`) for re-attachment on the next turn.
+priv fn detach_fds_for_seq<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, closed_seq: u64) needs { ui.WindowHost } {
+    if closed_seq == 0u64 { return }
+    let i: u64 = 0u64
+    while i < r.fds.len() {
+        if r.fds[i].host_seq == closed_seq {
+            let removed = vec_swap_remove_opt(mut r.fds, i)
+            if move removed is .Some(old) {
+                let fd = old.fd
+                let fired_last = old.fired_last
+                close_watch(move old.watch)
+                r.fds.push(LiveFd { fd, host_seq: 0u64, watch: .None, fired_last })
+            } else {
+                i += 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn close_live_slot<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix: u64) needs { ui.WindowHost } {
+    let sn = r.live[ix].session.now_ns()
+    if sn > r.last_now_ns { r.last_now_ns = sn }
+    let seq = r.live[ix].seq
+    detach_fds_for_seq(mut r, seq)
+    r.live[ix].sh.close()
+    let _ = vec_remove_opt(mut r.live, ix)
+}
+
+priv fn clear_carried_on_quit<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
+    r.carried_closes.clear()
+    r.carried_changes.clear()
+    r.windowless_later.clear()
+    r.carried_quit_seq = 0u64
+    r.windowless_later_floor = 0u64
+    r.shell_probe_change = .None
+}
+
+/// Closes all active FD watches and live windows. Idempotent.
+pub fn Runner.close<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    while !r.fds.is_empty() {
+        let popped = vec_pop_opt(mut r.fds)
+        if move popped is .Some(lf) {
+            close_watch(move lf.watch)
+        } else {
+            break
+        }
+    }
+    let wi: u64 = 0u64
+    while wi < r.live.len() {
+        r.live[wi].sh.close()
+        wi += 1u64
+    }
+    r.live.clear()
+    r.sh.clear()
+    r.carried_wakes.clear()
+    r.fired_fds.clear()
+    r.everies.clear()
+    r.ats.clear()
+    r.pending_shell.clear()
+    r.shell_eff_q.clear()
+    r.shell_commit = .None
+    r.shell_on_window = false
+    r.quit_queued = false
+    clear_carried_on_quit(mut r)
+    r.windowless_later_floor = 0u64
+    r.route_ev_kind = 0u32
+    r.closed_by_user.clear()
+    r.shell_cmd_buf = ui.Cmds.new<Msg>()
+    r.shell_input = ui.engine.InputDriver.idle()
+    r.shell_dirty = false
+    r.shell_then_step = false
+    r.post_route = false
+    r.quit_fired = false
+    r.ev_win.clear()
+    r.ev_i = 0u64
+    r.ev_n = 0u64
+    r.live_pool.close()
+    r.live_handles.clear()
+    r.live_parked.clear()
+    r.phase = .Idle
+    r.quit_flag = true
+}
+
+pub fn Runner.set_quit_policy<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, policy: ui.app.QuitPolicy) {
+    r.quit_policy = policy
+}
+
+pub fn Runner.set_idle_wait_ms<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ms: u64) {
+    r.idle_wait_ms = ms
+}
+
+/// Registers a font face on every live window and remembers it for windows opened later.
+pub fn Runner.font<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, face: u8, spec: str, weight: u8 = 0u8) needs { ui.WindowHost } {
+    r.fonts.add(face, spec, weight)
+    let wi: u64 = 0u64
+    while wi < r.live.len() {
+        if r.live[wi].sh.font(face, spec, weight) {
+            r.live[wi].session.invalidate()
+        }
+        wi += 1u64
+    }
+}
+
+/// Installs every font in `fonts` on every live window and remembers them for windows opened later.
+pub fn Runner.set_fonts<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, move fonts: ui.app.FontSet) needs { ui.WindowHost } {
+    r.fonts = move fonts
+    let wi: u64 = 0u64
+    while wi < r.live.len() {
+        let changed = false
+        let fi: u64 = 0u64
+        while fi < r.fonts.items.len() {
+            let f = r.fonts.items[fi]
+            if r.live[wi].sh.font(f.face, f.spec, f.weight) { changed = true }
+            fi += 1u64
+        }
+        if changed { r.live[wi].session.invalidate() }
+        wi += 1u64
+    }
+}
+
+/// Requests that the next `Runner.next` return without sleeping after presenting.
+@budget(max_heap_allocs: 0)
+pub fn Runner.wake_now<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) { r.wake_now_flag = true }
+
+/// Signals `Runner.next` to return `false` on its next exit check.
+@budget(max_heap_allocs: 0)
+pub fn Runner.request_quit<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) { r.quit_flag = true }
+
+@budget(max_heap_allocs: 0)
+pub fn Runner.quit_requested<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> bool { r.quit_req }
+
+@budget(max_heap_allocs: 0)
+priv fn has_open_host<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> bool {
+    let i: u64 = 0u64
+    while i < r.live.len() {
+        if r.live[i].sh.is_open() { return true }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn note_host_now<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, now_ns: u64) {
+    if now_ns == 0u64 { return }
+    if now_ns > r.host_clock_ns { r.host_clock_ns = now_ns }
+    if now_ns > r.last_now_ns { r.last_now_ns = now_ns }
+}
+
+priv fn sample_host_clock<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> u64 needs { ui.WindowHost } {
+    let now = ui.WindowHost.now_ns()
+    if now == 0u64 {
+        r.host_clock_ns = 0u64
+        return 0u64
+    }
+    note_host_now(mut r, now)
+    r.host_clock_ns
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sync_session_clocks<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, sync_ns: u64, include_hostless: bool) {
+    if sync_ns == 0u64 { return }
+    let i: u64 = 0u64
+    while i < r.live.len() {
+        // Skip staged drafts so prepare_build_view can reuse the draft built during routing
+        // (it requires w.draft.now_ns == w.now_ns).
+        if (include_hostless || r.live[i].sh.is_open()) && !r.live[i].session.scene.staged {
+            r.live[i].session.sync_clock(sync_ns)
+        }
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sync_open_clocks<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
+    sync_session_clocks(mut r, r.host_clock_ns, false)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slot_effective_now_ns(win_now: u64, host_clock_ns: u64, is_open: bool) -> u64 {
+    if is_open && host_clock_ns > win_now { host_clock_ns } else { win_now }
+}
+
+/// Latest monotonic timestamp (ns) observed across all live and previously closed windows.
+/// On live hosts `Runner.now_ns()` advances from `ui.WindowHost.now_ns()` across opens, polls
+/// (including empty timeouts), and `Runner.send`, without ever rewinding. `ui.WindowHost.now_ns()`
+/// returns `0` on stub hosts and while a scripted `--headless-render` shell is open, while routed
+/// host events (and any earlier host sample) still keep or advance `Runner.now_ns()`
+/// monotonically. It is still `0` before the first non-zero host sample or routed event.
+@budget(max_heap_allocs: 0)
+pub fn Runner.now_ns<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> u64 {
+    let best: u64 = r.last_now_ns
+    let i: u64 = 0u64
+    while i < r.live.len() {
+        let sn = r.live[i].session.now_ns()
+        if sn > best { best = sn }
+        i += 1u64
+    }
+    best
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Runner.open_count<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> u64 { r.live.len() }
+
+pub fn Runner.sample_clock<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    if has_open_host(r) || r.live.len() == 0u64 {
+        let _ = sample_host_clock(mut r)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Runner.open_error_count<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> u64 { r.open_errs.len() }
+
+@budget(max_heap_allocs: 0)
+priv fn find_live<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, id: WinId) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < r.live.len() {
+        if r.live[i].id == id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Runner.is_open<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, id: WinId) -> bool {
+    find_live(r, id) is .Some(_)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Runner.window_handle<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, id: WinId) -> u64 {
+    match find_live(r, id) {
+        .Some(ix) => r.live[ix].sh.host_handle()
+        .None => 0u64
+    }
+}
+
+pub fn Runner.window<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, id: WinId) -> Option<ui.WindowInfo> needs { ui.WindowHost } {
+    match find_live(r, id) {
+        .Some(ix) => .Some(slot_window_info(r, ix))
+        .None => .None
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn find_live_seq<WinId, Msg>(r: ui.app.Runner<WinId, Msg>, seq: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < r.live.len() {
+        if r.live[i].seq == seq { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn front_slot<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < r.live.len() {
+        if r.live[i].focused { return .Some(i) }
+        i += 1u64
+    }
+    if r.live.len() > 0u64 { .Some(0u64) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slot_window_info<WinId, Msg>(r: ui.app.Runner<WinId, Msg>, ix: u64) -> ui.WindowInfo needs { ui.WindowHost } {
+    let w = r.live[ix].session.scene.slab.v.vw
+    let h = r.live[ix].session.scene.slab.v.vh
+    let fallback = if r.headless { backing_scale_f32(r.headless_scale) } else { 1.0 }
+    let scale = if r.live[ix].sh.is_open() {
+        match r.live[ix].sh.window_display() {
+            .Some(dm) => if dm.scale > 0.0 && std.f32.is_finite(dm.scale) { dm.scale } else { fallback }
+            .None => fallback
+        }
+    } else {
+        fallback
+    }
+    ui.WindowInfo { w, h, scale, focused: r.live[ix].focused }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Runner.has_open_error<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, id: WinId) -> bool {
+    let i: u64 = 0u64
+    while i < r.open_errs.len() {
+        if r.open_errs[i].id == id { return true }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Runner.invalidate<WinId: std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>, id: WinId) {
+    if find_live(r, id) is .Some(ix) {
+        r.live[ix].session.invalidate()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Runner.invalidate_all<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
+    let i: u64 = 0u64
+    while i < r.live.len() {
+        r.live[i].session.invalidate()
+        i += 1u64
+    }
+}
+
+/// Internal to `@inline` `Runner` helpers: invalidates sibling windows other than `skip_slot`
+/// after `on` mutates shared state `S` (without disturbing `skip_slot`'s active draft).
+@budget(max_heap_allocs: 0)
+pub fn Runner.invalidate_others<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, skip_slot: u64) {
+    let i: u64 = 0u64
+    while i < r.live.len() {
+        if i != skip_slot { r.live[i].session.invalidate() }
+        i += 1u64
+    }
+}
+
+/// Internal to `@inline` `Runner` helpers: returns the live slot index for `id`.
+@budget(max_heap_allocs: 0)
+pub fn Runner.find_slot<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, id: WinId) -> Option<u64> {
+    find_live(r, id)
+}
+
+/// Internal to `@inline` `Runner` helpers: O(1) removes `ix` without allocating so a caller can
+/// pass `mut lw.sh` or `mut lw.session.scene.draft` without indexing; pair with `restore_slot`.
+@budget(max_heap_allocs: 0)
+pub fn Runner.take_slot<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix: u64) -> Option<ui.app.WindowSlot<WinId, Msg>> {
+    vec_swap_remove_opt(mut r.live, ix)
+}
+
+/// Internal to `@inline` `Runner` helpers: O(1) restores a slot taken by `take_slot(ix)`,
+/// preserving the original slot ordering.
+pub fn Runner.restore_slot<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix: u64, move lw: ui.app.WindowSlot<WinId, Msg>) {
+    let tail = r.live.len()
+    r.live.push(move lw)
+    if ix < tail { r.live.swap(ix, tail) }
+}
+
+/// Invokes `body` with the mutable `ui.Window` for `id` (e.g. for GPU media cleanup or
+/// host-specific window knobs). Returns `false` if `id` is not open.
+@inline
+pub fn Runner.with_window<WinId: std.Eq, Msg>(
+    mut r: ui.app.Runner<WinId, Msg>,
+    id: WinId,
+    body: |mut ui.Window| -> (),
+) -> bool {
+    let ix = match r.find_slot(id) {
+        .Some(v) => v
+        .None => return false
+    }
+    let leased = r.take_slot(ix)
+    if move leased is .Some(lw) {
+        defer r.restore_slot(ix, move lw)
+        body(mut lw.sh)
+        true
+    } else {
+        false
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Runner.slot_id<WinId: std.Copy, Msg>(r: ui.app.Runner<WinId, Msg>, slot: u64) -> WinId {
+    r.live[slot].id
+}
+
+/// Internal turn-machine step 1: checks quit flag.
+@budget(max_heap_allocs: 0)
+pub fn Runner.should_exit<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> bool { r.quit_flag }
+
+@budget(max_heap_allocs: 0)
+priv fn is_closed_by_user<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, id: WinId) -> bool {
+    let i: u64 = 0u64
+    while i < r.closed_by_user.len() {
+        if r.closed_by_user[i] == id { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn mark_closed_by_user<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>, id: WinId) {
+    if !is_closed_by_user(r, id) { r.closed_by_user.push(move id) }
+}
+
+priv fn clear_closed_by_user<WinId: std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>, id: WinId) {
+    let i: u64 = 0u64
+    while i < r.closed_by_user.len() {
+        if r.closed_by_user[i] == id {
+            let _ = vec_swap_remove_opt(mut r.closed_by_user, i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Internal turn-machine step 2: diffs `r.sh` against `r.live`, opening, updating, and closing windows.
+pub fn Runner.reconcile_windows<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    r.open_errs.clear()
+    let ci: u64 = 0u64
+    while ci < r.closed_by_user.len() {
+        let cid = r.closed_by_user[ci]
+        let keep = false
+        let di: u64 = 0u64
+        while di < r.sh.items.len() {
+            if r.sh.items[di].id == cid { keep = true; break }
+            di += 1u64
+        }
+        if !keep {
+            let _ = vec_swap_remove_opt(mut r.closed_by_user, ci)
+        } else {
+            ci += 1u64
+        }
+    }
+    let on_macos = std.os.target_os() == OS_MACOS
+    // Close live windows no longer declared (detaching any FD wakes owned by their handle).
+    let wi: u64 = 0u64
+    while wi < r.live.len() {
+        let keep = false
+        let di: u64 = 0u64
+        while di < r.sh.items.len() {
+            if r.sh.items[di].id == r.live[wi].id { keep = true; break }
+            di += 1u64
+        }
+        if !keep {
+            close_live_slot(mut r, wi)
+        } else {
+            r.live[wi].opened_this_turn = false
+            wi += 1u64
+        }
+    }
+    // Open newly declared windows and diff existing ones.
+    let di: u64 = 0u64
+    while di < r.sh.items.len() {
+        let decl_id: WinId = r.sh.items[di].id
+        let decl_spec: ui.app.WindowSpec = r.sh.items[di].spec
+        let decl_has_change = r.sh.items[di].has_change
+        match find_live(r, decl_id) {
+            .Some(ix) => {
+                clear_closed_by_user(mut r, decl_id)
+                diff_window_props(mut r.live[ix], shell_title_slice(r.sh, di), decl_spec, on_macos, r.headless)
+                r.live[ix].has_change = decl_has_change
+            }
+            .None => {
+                if is_closed_by_user(r, decl_id) { di += 1u64; continue }
+                let title_s = bytes_to_str(shell_title_slice(r.sh, di))
+                let sz = kind_initial_size(decl_spec.kind)
+                let mn = kind_min_size(decl_spec.kind)
+                let open_w = clamp_open_dim(sz.w, mn.w)
+                let open_h = clamp_open_dim(sz.h, mn.h)
+                let want_vis = kind_visible(decl_spec.kind)
+                let defer_reveal = on_macos && !r.headless && want_vis
+                let start_hidden = !want_vis || defer_reveal
+                let mode = if r.headless {
+                    decl_spec.kind.headless_mode(r.headless_scale)
+                } else {
+                    decl_spec.kind.surface_mode(start_hidden)
+                }
+                let sh = ui.Window.open(sz.w, sz.h, title_s, decl_spec.theme, mode)
+                if !sh.is_open() {
+                    r.open_errs.push(ui.app.OpenError<WinId> { id: decl_id })
+                } else {
+                    let seq = r.next_win_seq
+                    r.next_win_seq += 1u64
+                    let cap = if decl_spec.capacity == 0u64 { 256u64 } else { decl_spec.capacity }
+                    let lw = ui.app.WindowSlot<WinId, Msg> {
+                        id: decl_id
+                        seq
+                        sh: move sh
+                        session: ui.Session.open_in<Msg>(seq, cap, open_w.to_f32(), open_h.to_f32())
+                        spec: decl_spec
+                        pending_reveal: defer_reveal
+                        host_vis: if start_hidden { .Hidden } else { .Visible }
+                        opened_this_turn: true
+                        focused: false
+                        has_change: decl_has_change
+                        last_info: .None
+                    }
+                    copy_bytes(shell_title_slice(r.sh, di), mut lw.title_bytes)
+                    apply_initial_props(mut lw, r.fonts)
+                    let open_now = sample_host_clock(mut r)
+                    if open_now > 0u64 { lw.session.sync_clock(open_now) }
+                    r.live.push(move lw)
+                    r.had_any_window = true
+                    r.quit_fired = false
+                }
+            }
+        }
+        di += 1u64
+    }
+    if r.live.len() > 0u64 || (r.sh.quit_msg is .None) { r.quit_fired = false }
+}
+
+priv fn advance_step<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
+    while r.cur_slot < r.live.len() {
+        let ix = r.cur_slot
+        if !r.live[ix].session.has_work() && !r.live[ix].opened_this_turn && !r.live[ix].sh.has_pending_submit() {
+            if slot_needs_disarm(r.live[ix]) {
+                present_slot(mut r.live[ix], ui.engine.FrameKind.Idle)
+            }
+            r.cur_slot += 1u64
+            continue
+        }
+        ui.engine.sync_field_clipboard_out(mut r.live[ix].session.scene, r.live[ix].sh.host_handle())
+        let ht = r.live[ix].session.scene.slab.laid.begin_host(r.live[ix].sh)
+        ui.prepare_host_measure_window(mut r.live[ix].session.scene, ht)
+        let ctx = ui.step_begin(mut r.live[ix].session.scene, mut r.live[ix].sh)
+        if (ctx.flags & ui.STEP_FLAG_NEED_DRAW) != 0u8 {
+            ui.swap_draw_target(mut r.live[ix].session.scene)
+            r.step_text = ht
+            r.step_ctx = ctx
+            r.measure_passes = 0u8
+            r.phase = .StepDraw
+            return .Draw { slot: ix }
+        }
+        let kind = ui.engine.step_finish_host(mut r.live[ix].session.scene, mut r.live[ix].sh, ht, ctx)
+        r.live[ix].session.scene.slab.laid.end_host()
+        r.live[ix].session.dirty = false
+        r.live[ix].opened_this_turn = false
+        present_slot(mut r.live[ix], kind)
+        if r.live[ix].session.quit() { r.quit_flag = true }
+        r.cur_slot += 1u64
+    }
+    r.phase = .Idle
+    .Done
+}
+
+/// Internal turn-machine step 3a: begins stepping dirty/newly opened/pending live windows.
+pub fn Runner.begin_step<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
+    r.shell_then_step = false
+    r.cur_slot = 0u64
+    r.phase = .Stepping
+    advance_step(mut r)
+}
+
+/// Internal turn-machine step 3b: finishes the current window's `draw` and advances to the next.
+pub fn Runner.after_step_draw<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
+    if !(r.phase is .StepDraw) || r.cur_slot >= r.live.len() {
+        r.phase = .Idle
+        return .Done
+    }
+    let ix = r.cur_slot
+    if ui.finish_or_retry_measure_window(mut r.live[ix].session.scene.draft, r.measure_passes) {
+        r.measure_passes += 1u8
+        return .Draw { slot: ix }
+    }
+    r.measure_passes = 0u8
+    ui.swap_draw_target(mut r.live[ix].session.scene)
+    ui.step_end_draw(mut r.live[ix].session.scene, r.step_ctx.kind)
+    let kind = ui.engine.step_finish_host(mut r.live[ix].session.scene, mut r.live[ix].sh, r.step_text, r.step_ctx)
+    r.live[ix].session.scene.slab.laid.end_host()
+    r.live[ix].session.dirty = false
+    r.live[ix].opened_this_turn = false
+    present_slot(mut r.live[ix], kind)
+    if r.live[ix].session.quit() { r.quit_flag = true }
+    r.cur_slot += 1u64
+    r.phase = .Stepping
+    advance_step(mut r)
+}
+
+/// Internal turn-machine step 4: checks `Cmds.quit()` and `QuitPolicy` after stepping.
+@budget(max_heap_allocs: 0)
+pub fn Runner.check_quit_after_step<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> bool {
+    if r.quit_flag { return true }
+    if r.had_any_window && r.live.len() == 0u64 && (r.quit_policy is .LastWindowClosed) {
+        return r.sh.quit_msg is .None
+    }
+    false
+}
+
+fn reconcile_shell_timers<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
+    let now = r.now_ns()
+    // Prune every/at state no longer declared by the shell.
+    let i = r.everies.len()
+    while i > 0u64 {
+        i -= 1u64
+        let keep = false
+        let di: u64 = 0u64
+        while di < r.sh.everies.len() {
+            let d = r.sh.everies[di]
+            if bytes_eq(r.everies[i].name.view_of(), shell_name_slice(r.sh, d.name_off, d.name_len)) {
+                keep = true
+                break
+            }
+            di += 1u64
+        }
+        if !keep {
+            let _ = vec_swap_remove_opt(mut r.everies, i)
+        }
+    }
+    let di: u64 = 0u64
+    while di < r.sh.everies.len() {
+        let d = r.sh.everies[di]
+        let found: Option<u64> = .None
+        let j: u64 = 0u64
+        while j < r.everies.len() {
+            if bytes_eq(r.everies[j].name.view_of(), shell_name_slice(r.sh, d.name_off, d.name_len)) {
+                found = .Some(j)
+                break
+            }
+            j += 1u64
+        }
+        match found {
+            .Some(ix) => {
+                if r.everies[ix].interval_ns != d.interval_ns {
+                    r.everies[ix].interval_ns = d.interval_ns
+                    r.everies[ix].next_due_ns = std.u64.saturating_add(now, d.interval_ns)
+                }
+            }
+            .None => {
+                let name: Vec<u8> = []
+                copy_bytes(shell_name_slice(r.sh, d.name_off, d.name_len), mut name)
+                r.everies.push(LiveEvery { name, interval_ns: d.interval_ns, next_due_ns: std.u64.saturating_add(now, d.interval_ns) })
+            }
+        }
+        di += 1u64
+    }
+    let ai = r.ats.len()
+    while ai > 0u64 {
+        ai -= 1u64
+        let keep = false
+        let di: u64 = 0u64
+        while di < r.sh.ats.len() {
+            let d = r.sh.ats[di]
+            if bytes_eq(r.ats[ai].name.view_of(), shell_name_slice(r.sh, d.name_off, d.name_len)) {
+                keep = true
+                break
+            }
+            di += 1u64
+        }
+        if !keep {
+            let _ = vec_swap_remove_opt(mut r.ats, ai)
+        }
+    }
+    let di: u64 = 0u64
+    while di < r.sh.ats.len() {
+        let d = r.sh.ats[di]
+        let found: Option<u64> = .None
+        let j: u64 = 0u64
+        while j < r.ats.len() {
+            if bytes_eq(r.ats[j].name.view_of(), shell_name_slice(r.sh, d.name_off, d.name_len)) {
+                found = .Some(j)
+                break
+            }
+            j += 1u64
+        }
+        match found {
+            .Some(ix) => {
+                if r.ats[ix].deadline_ns != d.deadline_ns {
+                    r.ats[ix].deadline_ns = d.deadline_ns
+                    r.ats[ix].fired = false
+                }
+            }
+            .None => {
+                let name: Vec<u8> = []
+                copy_bytes(shell_name_slice(r.sh, d.name_off, d.name_len), mut name)
+                r.ats.push(LiveAt { name, deadline_ns: d.deadline_ns, fired: false })
+            }
+        }
+        di += 1u64
+    }
+    if r.sh.quit_msg is .None { r.quit_fired = false }
+}
+
+/// Internal turn-machine step 5: diffs declared `r.sh` FDs against active `ui.FdWake` handles,
+/// re-attaches detached watches after a primary-window close, and rearms fired handles.
+pub fn Runner.reconcile_wakes<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    if has_open_host(r) || r.live.len() == 0u64 {
+        let _ = sample_host_clock(mut r)
+    }
+    reconcile_shell_timers(mut r)
+    let degraded = false
+    // Close removed or fd-changed watches.
+    let fi: u64 = 0u64
+    while fi < r.fds.len() {
+        let keep = false
+        let di: u64 = 0u64
+        while di < r.sh.fds.len() {
+            if r.sh.fds[di].fd == r.fds[fi].fd {
+                keep = true
+                break
+            }
+            di += 1u64
+        }
+        if !keep {
+            let removed = vec_swap_remove_opt(mut r.fds, fi)
+            if move removed is .Some(old) {
+                close_watch(move old.watch)
+            } else {
+                fi += 1u64
+            }
+        } else {
+            let rearm_failed = false
+            if r.fds[fi].fired_last && !is_wake_carried(r, CarriedWake { fd: r.fds[fi].fd }) {
+                r.fds[fi].fired_last = false
+                if r.fds[fi].watch is .Some(w) {
+                    if !w.rearm() { rearm_failed = true }
+                }
+            }
+            if rearm_failed {
+                let removed = vec_swap_remove_opt(mut r.fds, fi)
+                if move removed is .Some(old) {
+                    let fd = old.fd
+                    close_watch(move old.watch)
+                    r.fds.push(LiveFd { fd, host_seq: 0u64, watch: .None, fired_last: false })
+                } else {
+                    fi += 1u64
+                }
+            } else {
+                fi += 1u64
+            }
+        }
+    }
+    // Add newly declared FDs (or retry detached/unattached ones when a live window exists).
+    let di: u64 = 0u64
+    while di < r.sh.fds.len() {
+        let decl = r.sh.fds[di]
+        let found: Option<u64> = .None
+        let j: u64 = 0u64
+        while j < r.fds.len() {
+            if r.fds[j].fd == decl.fd { found = .Some(j); break }
+            j += 1u64
+        }
+        match found {
+            .Some(ix) => {
+                if r.fds[ix].watch is .None {
+                    // Defer `watch_fd` re-attachment (and do not flag `degraded`) while the wake
+                    // is carried: `watch_fd` arms immediately on macOS, so re-attaching before
+                    // `queue_carried_wakes` delivers the wake on `.Done` and the caller drains
+                    // `fd` would cause a premature rearm and duplicate wake.
+                    if is_wake_carried(r, CarriedWake { fd: decl.fd }) {
+                        ()
+                    } else if r.live.len() > 0u64 {
+                        let w = r.live[0u64].sh.watch_fd(decl.fd, ui.app.FD_WAKE_EVENT_KIND)
+                        if w is .Some(_) {
+                            r.fds[ix].host_seq = r.live[0u64].seq
+                        } else {
+                            degraded = true
+                        }
+                        r.fds[ix].watch = move w
+                    } else {
+                        degraded = true
+                    }
+                }
+            }
+            .None => {
+                if r.live.len() > 0u64 {
+                    let w = r.live[0u64].sh.watch_fd(decl.fd, ui.app.FD_WAKE_EVENT_KIND)
+                    let hseq = if w is .Some(_) { r.live[0u64].seq } else { degraded = true; 0u64 }
+                    r.fds.push(LiveFd { fd: decl.fd, host_seq: hseq, watch: move w })
+                } else {
+                    degraded = true
+                    r.fds.push(LiveFd { fd: decl.fd, host_seq: 0u64, watch: .None })
+                }
+            }
+        }
+        di += 1u64
+    }
+    r.degraded_fd = degraded
+}
+
+priv fn compute_wait_ms<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> u64 {
+    if r.wake_now_flag || (r.sh.wakeup() is .Now) { return 0u64 }
+    let cap = if r.degraded_fd && ui.app.DEGRADED_FD_WAIT_MS < r.idle_wait_ms {
+        ui.app.DEGRADED_FD_WAIT_MS
+    } else {
+        r.idle_wait_ms
+    }
+    // Cap multi-window wait so secondary windows without a shared wake queue do not stall indefinitely.
+    if r.live.len() > 1u64 && cap > ui.app.ACTIVE_WAIT_MS {
+        cap = ui.app.ACTIVE_WAIT_MS
+    }
+    let best = ui.Wakeup.wait_ms(r.sh.wakeup(), r.now_ns(), cap)
+    let i: u64 = 0u64
+    while i < r.live.len() {
+        if r.live[i].session.has_work() || r.live[i].sh.has_pending_submit() {
+            return 0u64
+        }
+        // Active animations/scrolls/drift wait for the next host display-link EV_TICK; do not
+        // busy-spin with wait_ms = 0 when the session itself has no pending work.
+        if (r.live[i].session.scene.wants_frame_now() || slot_needs_disarm(r.live[i])) && ui.app.ACTIVE_WAIT_MS < best {
+            best = ui.app.ACTIVE_WAIT_MS
+        }
+        if r.live[i].session.scene.next_deadline_ns() is .Some(deadline_ns) {
+            let win_now = r.live[i].session.now_ns()
+            let eff_now = slot_effective_now_ns(win_now, r.host_clock_ns, r.live[i].sh.is_open())
+            let dw = ui.Wakeup.wait_ms(.At { deadline_ns }, eff_now, best)
+            if dw < best { best = dw }
+        }
+        i += 1u64
+    }
+    let ei: u64 = 0u64
+    while ei < r.everies.len() {
+        let dw = ui.Wakeup.wait_ms(.At { deadline_ns: r.everies[ei].next_due_ns }, r.now_ns(), best)
+        if dw < best { best = dw }
+        ei += 1u64
+    }
+    let ai: u64 = 0u64
+    while ai < r.ats.len() {
+        if !r.ats[ai].fired {
+            let deadline_ns = r.ats[ai].deadline_ns
+            if deadline_ns <= r.now_ns() { return 0u64 }
+            let dw = ui.Wakeup.wait_ms(.At { deadline_ns }, r.now_ns(), best)
+            if dw < best { best = dw }
+        }
+        ai += 1u64
+    }
+    let wli: u64 = 0u64
+    while wli < r.windowless_later.len() {
+        let due_ns = r.windowless_later[wli].due_ns
+        if due_ns <= r.now_ns() { return 0u64 }
+        let dw = ui.Wakeup.wait_ms(.At { deadline_ns: due_ns }, r.now_ns(), best)
+        if dw < best { best = dw }
+        wli += 1u64
+    }
+    best
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_wake_carried<WinId, Msg>(r: ui.app.Runner<WinId, Msg>, cw: CarriedWake) -> bool {
+    let ci: u64 = 0u64
+    while ci < r.carried_wakes.len() {
+        if r.carried_wakes[ci] == cw { return true }
+        ci += 1u64
+    }
+    false
+}
+
+priv fn carry_fd_wake<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, seq: u64, fd: i32) {
+    let fi: u64 = 0u64
+    while fi < r.fds.len() {
+        if r.fds[fi].fd == fd && (r.fds[fi].host_seq == 0u64 || r.fds[fi].host_seq == seq) {
+            // Both `advance_route` (already-routed FD wakes in the active batch) and
+            // `preserve_ev_tail` (unread tail FD wakes) stage wakes here with `fired_last`
+            // kept/cleared to `false` until `queue_carried_wakes` commits them on `.Done`; if the
+            // wake is removed by the next turn's `wakes`, `reconcile_wakes` closes its watch
+            // regardless.
+            r.fds[fi].fired_last = false
+            let cw = CarriedWake { fd }
+            if !is_wake_carried(r, cw) { r.carried_wakes.push(cw) }
+        }
+        fi += 1u64
+    }
+}
+
+priv fn preserve_ev_tail<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
+    let limit = if r.ev_n < r.ev_win.len() { r.ev_n } else { r.ev_win.len() }
+    let k = r.ev_i
+    let write: u64 = 0u64
+    while k < limit {
+        let ev = r.ev_buf.get(k)
+        let seq = r.ev_win[k]
+        if ev.kind == ui.app.FD_WAKE_EVENT_KIND {
+            carry_fd_wake(mut r, seq, ev.a)
+        } else {
+            if write != k {
+                r.ev_buf.set(write, ev)
+                r.ev_win[write] = seq
+            }
+            write += 1u64
+        }
+        k += 1u64
+    }
+    while r.ev_win.len() > write {
+        let _ = vec_pop_opt(mut r.ev_win)
+    }
+    r.ev_i = 0u64
+    r.ev_n = write
+}
+
+priv fn has_live_wake<WinId, Msg>(r: ui.app.Runner<WinId, Msg>, cw: CarriedWake) -> bool {
+    let fi: u64 = 0u64
+    while fi < r.fds.len() {
+        if r.fds[fi].fd == cw.fd { return true }
+        fi += 1u64
+    }
+    false
+}
+
+priv fn prune_carried_wakes<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> bool {
+    let write: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < r.carried_wakes.len() {
+        let cw = r.carried_wakes[ci]
+        if has_live_wake(r, cw) {
+            if write != ci { r.carried_wakes[write] = cw }
+            write += 1u64
+        }
+        ci += 1u64
+    }
+    while r.carried_wakes.len() > write {
+        let _ = vec_pop_opt(mut r.carried_wakes)
+    }
+    write > 0u64
+}
+
+/// Commits all carried FD wakes without queueing messages, used only when exiting
+/// immediately via `quit_flag = true`.
+priv fn commit_all_carried_wakes<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
+    if r.carried_wakes.len() == 0u64 { return }
+    let ci: u64 = 0u64
+    while ci < r.carried_wakes.len() {
+        let cw = r.carried_wakes[ci]
+        let fi: u64 = 0u64
+        while fi < r.fds.len() {
+            if r.fds[fi].fd == cw.fd {
+                r.fds[fi].fired_last = true
+                if !fd_fired(r, cw.fd) { r.fired_fds.push(cw.fd) }
+                break
+            }
+            fi += 1u64
+        }
+        ci += 1u64
+    }
+    r.carried_wakes.clear()
+}
+
+priv fn commit_fd_wake<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, fd: i32) {
+    let fi: u64 = 0u64
+    while fi < r.fds.len() {
+        if r.fds[fi].fd == fd {
+            r.fds[fi].fired_last = true
+            break
+        }
+        fi += 1u64
+    }
+    let write: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < r.carried_wakes.len() {
+        let cw = r.carried_wakes[ci]
+        if cw.fd != fd {
+            if write != ci { r.carried_wakes[write] = cw }
+            write += 1u64
+        }
+        ci += 1u64
+    }
+    while r.carried_wakes.len() > write {
+        let _ = vec_pop_opt(mut r.carried_wakes)
+    }
+    if !fd_fired(r, fd) {
+        r.fired_fds.push(fd)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fd_queued_or_inflight<WinId, Msg>(r: ui.app.Runner<WinId, Msg>, fd: i32) -> bool {
+    if fd_fired(r, fd) { return true }
+    if r.shell_commit is .Fd { fd: cf } {
+        if cf == fd { return true }
+    }
+    let i: u64 = 0u64
+    while i < r.pending_shell.len() {
+        if r.pending_shell[i] is .Msg { commit: .Fd { fd: pf }, .. } {
+            if pf == fd { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lookup_fd_msg_idx<WinId, Msg>(r: ui.app.Runner<WinId, Msg>, fd: i32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < r.sh.fds.len() {
+        if r.sh.fds[i].fd == fd { return .Some(r.sh.fds[i].msg_idx) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn queue_carried_wakes<WinId, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>) {
+    let ci: u64 = 0u64
+    while ci < r.carried_wakes.len() {
+        let cw = r.carried_wakes[ci]
+        let fd = cw.fd
+        if fd_fired(r, fd) {
+            commit_fd_wake(mut r, fd)
+            continue
+        }
+        let has_fd = false
+        let fi: u64 = 0u64
+        while fi < r.fds.len() {
+            if r.fds[fi].fd == fd { has_fd = true; break }
+            fi += 1u64
+        }
+        if !has_fd {
+            let _ = vec_swap_remove_opt(mut r.carried_wakes, ci)
+            continue
+        }
+        match lookup_fd_msg_idx(r, fd) {
+            .Some(midx) => {
+                if !fd_queued_or_inflight(r, fd) {
+                    let msg = r.sh.msgs[midx].clone()
+                    r.pending_shell.push(PendingShell<Msg>.Msg { seq: 0u64, commit: .Fd { fd }, msg: move msg })
+                }
+                ci += 1u64
+            }
+            .None => {
+                commit_fd_wake(mut r, fd)
+            }
+        }
+    }
+}
+
+priv fn surface_degraded_wakes<WinId, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>) {
+    if !r.degraded_fd { return }
+    let fi: u64 = 0u64
+    while fi < r.fds.len() {
+        if r.fds[fi].watch is .None && !is_wake_carried(r, CarriedWake { fd: r.fds[fi].fd }) {
+            let fd = r.fds[fi].fd
+            if !fd_queued_or_inflight(r, fd) {
+                match lookup_fd_msg_idx(r, fd) {
+                    .Some(midx) => {
+                        let msg = r.sh.msgs[midx].clone()
+                        r.pending_shell.push(PendingShell<Msg>.Msg { seq: 0u64, commit: .Fd { fd }, msg: move msg })
+                    }
+                    .None => commit_fd_wake(mut r, fd)
+                }
+            }
+        }
+        fi += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fd_fired<WinId, Msg>(r: ui.app.Runner<WinId, Msg>, fd: i32) -> bool {
+    let i: u64 = 0u64
+    while i < r.fired_fds.len() {
+        if r.fired_fds[i] == fd { return true }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn every_queued_or_inflight<WinId, Msg>(r: ui.app.Runner<WinId, Msg>, ti: u64) -> bool {
+    if r.shell_commit is .Every { idx: ci, .. } {
+        if ci == ti { return true }
+    }
+    let i: u64 = 0u64
+    while i < r.pending_shell.len() {
+        if r.pending_shell[i] is .Msg { commit: .Every { idx: pi, .. }, .. } {
+            if pi == ti { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn at_queued_or_inflight<WinId, Msg>(r: ui.app.Runner<WinId, Msg>, ti: u64) -> bool {
+    if r.shell_commit is .At { idx: ci, .. } {
+        if ci == ti { return true }
+    }
+    let i: u64 = 0u64
+    while i < r.pending_shell.len() {
+        if r.pending_shell[i] is .Msg { commit: .At { idx: pi, .. }, .. } {
+            if pi == ti { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn fire_due_shell_timers<WinId, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>, now: u64) {
+    let di: u64 = 0u64
+    while di < r.sh.everies.len() {
+        let d = r.sh.everies[di]
+        let found: Option<u64> = .None
+        let j: u64 = 0u64
+        while j < r.everies.len() {
+            if bytes_eq(r.everies[j].name.view_of(), shell_name_slice(r.sh, d.name_off, d.name_len)) {
+                found = .Some(j)
+                break
+            }
+            j += 1u64
+        }
+        match found {
+            .Some(t) => {
+                let due = r.everies[t].next_due_ns
+                if now >= due {
+                    let interval = r.everies[t].interval_ns
+                    let new_due_ns = due
+                    if interval > 0u64 {
+                        let elapsed = now - due
+                        let skips = (elapsed / interval) + 1u64
+                        let max_u64: u64 = 18446744073709551615u64
+                        let step = if skips > max_u64 / interval { max_u64 } else { skips * interval }
+                        new_due_ns = std.u64.saturating_add(due, step)
+                    }
+                    if !every_queued_or_inflight(r, t) {
+                        let msg = r.sh.msgs[d.msg_idx].clone()
+                        r.pending_shell.push(PendingShell<Msg>.Msg { seq: 0u64, commit: .Every { idx: t, new_due_ns }, msg: move msg })
+                    }
+                }
+            }
+            .None => ()
+        }
+        di += 1u64
+    }
+    let ai: u64 = 0u64
+    while ai < r.sh.ats.len() {
+        let d = r.sh.ats[ai]
+        let found: Option<u64> = .None
+        let j: u64 = 0u64
+        while j < r.ats.len() {
+            if bytes_eq(r.ats[j].name.view_of(), shell_name_slice(r.sh, d.name_off, d.name_len)) {
+                found = .Some(j)
+                break
+            }
+            j += 1u64
+        }
+        match found {
+            .Some(t) => {
+                if !r.ats[t].fired && now >= r.ats[t].deadline_ns {
+                    if !at_queued_or_inflight(r, t) {
+                        let msg = r.sh.msgs[d.msg_idx].clone()
+                        r.pending_shell.push(PendingShell<Msg>.Msg { seq: 0u64, commit: .At { idx: t, deadline_ns: d.deadline_ns }, msg: move msg })
+                    }
+                }
+            }
+            .None => ()
+        }
+        ai += 1u64
+    }
+}
+
+priv fn queue_window_change_for<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix: u64) needs { ui.WindowHost } {
+    if ix >= r.live.len() || !r.live[ix].has_change { return }
+    let seq = r.live[ix].seq
+    let info = slot_window_info(r, ix)
+    let prev: Option<ui.WindowInfo> = r.live[ix].last_info
+    let found_pending = false
+    let i = r.pending_shell.len()
+    while i > 0u64 {
+        i -= 1u64
+        if r.pending_shell[i] is .Change { seq: s, info: pi } {
+            if s == seq {
+                prev = .Some(pi)
+                found_pending = true
+                break
+            }
+        }
+    }
+    if !found_pending && (r.shell_commit is .Change { seq: cs, info: ci }) {
+        if cs == seq { prev = .Some(ci) }
+    }
+    if prev != .Some(info) {
+        r.pending_shell.push(PendingShell<Msg>.Change { seq, info })
+    }
+}
+
+priv fn carry_change<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, seq: u64, info: ui.WindowInfo) {
+    let i = r.carried_changes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if r.carried_changes[i].seq == seq {
+            if r.carried_changes[i].info == info { return }
+            break
+        }
+    }
+    r.carried_changes.push(CarriedChange { seq, info })
+}
+
+priv fn prune_carried_changes<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> bool {
+    let write: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < r.carried_changes.len() {
+        let cc = r.carried_changes[ci]
+        let keep = false
+        match find_live_seq(r, cc.seq) {
+            .Some(ix) => {
+                if r.live[ix].has_change { keep = true }
+            }
+            .None => ()
+        }
+        if keep {
+            if write != ci { r.carried_changes[write] = cc }
+            write += 1u64
+        }
+        ci += 1u64
+    }
+    while r.carried_changes.len() > write {
+        let _ = vec_pop_opt(mut r.carried_changes)
+    }
+    write > 0u64
+}
+
+priv fn push_pending_change_if_new<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, seq: u64, info: ui.WindowInfo) {
+    let prev: Option<ui.WindowInfo> = .None
+    let i = r.pending_shell.len()
+    while i > 0u64 {
+        i -= 1u64
+        if r.pending_shell[i] is .Change { seq: s, info: pi } {
+            if s == seq {
+                prev = .Some(pi)
+                break
+            }
+        }
+    }
+    if prev is .None && (r.shell_commit is .Change { seq: cs, info: ci }) {
+        if cs == seq { prev = .Some(ci) }
+    }
+    if prev != .Some(info) {
+        r.pending_shell.push(PendingShell<Msg>.Change { seq, info })
+    }
+}
+
+priv fn queue_carried_changes<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
+    let ci: u64 = 0u64
+    while ci < r.carried_changes.len() {
+        let cc = r.carried_changes[ci]
+        push_pending_change_if_new(mut r, cc.seq, cc.info)
+        ci += 1u64
+    }
+    r.carried_changes.clear()
+}
+
+priv fn queue_window_changes<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    let i: u64 = 0u64
+    while i < r.live.len() {
+        queue_window_change_for(mut r, i)
+        i += 1u64
+    }
+}
+
+priv fn clear_pending_shell<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
+    r.pending_shell.clear()
+}
+
+priv fn pop_pending_shell<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> Option<PendingShell<Msg>> {
+    try { Option<PendingShell<Msg>>.Some(r.pending_shell.remove(0u64)?) } catch { NotFound {} => .None }
+}
+
+priv fn carry_close_seq<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, seq: u64) {
+    let i: u64 = 0u64
+    while i < r.carried_closes.len() {
+        if r.carried_closes[i] == seq { return }
+        i += 1u64
+    }
+    r.carried_closes.push(seq)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn close_queued_or_inflight<WinId, Msg>(r: ui.app.Runner<WinId, Msg>, seq: u64) -> bool {
+    if r.shell_commit is .Close { seq: cs, .. } {
+        if cs == seq { return true }
+    }
+    let i: u64 = 0u64
+    while i < r.pending_shell.len() {
+        if r.pending_shell[i] is .Msg { commit: .Close { seq: ps, .. }, .. } {
+            if ps == seq { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn live_close_msg_idx<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, ix: u64) -> Option<u64> {
+    let di: u64 = 0u64
+    while di < r.sh.items.len() {
+        if r.sh.items[di].id == r.live[ix].id {
+            return r.sh.items[di].close_msg
+        }
+        di += 1u64
+    }
+    .None
+}
+
+priv fn prune_carried_closes<WinId: std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> bool {
+    let write: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < r.carried_closes.len() {
+        let seq = r.carried_closes[ci]
+        let keep = false
+        match find_live_seq(r, seq) {
+            .Some(ix) => {
+                if live_close_msg_idx(r, ix) is .Some(_) { keep = true }
+            }
+            .None => ()
+        }
+        if keep {
+            if write != ci { r.carried_closes[write] = seq }
+            write += 1u64
+        }
+        ci += 1u64
+    }
+    while r.carried_closes.len() > write {
+        let _ = vec_pop_opt(mut r.carried_closes)
+    }
+    write > 0u64
+}
+
+priv fn queue_carried_closes<WinId: std.Eq, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>) {
+    let ci: u64 = 0u64
+    while ci < r.carried_closes.len() {
+        let seq = r.carried_closes[ci]
+        match find_live_seq(r, seq) {
+            .Some(ix) => {
+                match live_close_msg_idx(r, ix) {
+                    .Some(midx) => {
+                        if !close_queued_or_inflight(r, seq) {
+                            let msg = r.sh.msgs[midx].clone()
+                            r.pending_shell.push(PendingShell<Msg>.Msg { seq, commit: .Close { seq }, msg: move msg })
+                        }
+                    }
+                    .None => ()
+                }
+            }
+            .None => ()
+        }
+        ci += 1u64
+    }
+    r.carried_closes.clear()
+}
+
+priv fn commit_inflight_shell<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
+    let c = r.shell_commit
+    r.shell_commit = .None
+    r.shell_on_window = false
+    match c {
+        .None => ()
+        .Change { seq, info } => {
+            match find_live_seq(r, seq) {
+                .Some(ix) => { r.live[ix].last_info = .Some(info) }
+                .None => ()
+            }
+        }
+        .Close { .. } => ()
+        .Quit => {
+            r.quit_queued = false
+            r.quit_fired = true
+            r.carried_quit_seq = 0u64
+        }
+        .Every { idx, new_due_ns } => {
+            if idx < r.everies.len() { r.everies[idx].next_due_ns = new_due_ns }
+        }
+        .At { idx, deadline_ns } => {
+            if idx < r.ats.len() && r.ats[idx].deadline_ns == deadline_ns { r.ats[idx].fired = true }
+        }
+        .Fd { fd } => { commit_fd_wake(mut r, fd) }
+        .WindowlessLater { id } => {
+            let wi: u64 = 0u64
+            while wi < r.windowless_later.len() {
+                if r.windowless_later[wi].id == id {
+                    let _ = vec_remove_opt(mut r.windowless_later, wi)
+                    break
+                }
+                wi += 1u64
+            }
+        }
+    }
+    r.windowless_later_floor = r.windowless_later.len()
+}
+
+priv fn queue_on_quit_once<WinId, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>) -> bool {
+    if r.quit_fired || r.quit_queued { return false }
+    if r.sh.quit_msg is .Some(qidx) {
+        r.quit_queued = true
+        r.pending_shell.push(PendingShell<Msg>.Msg { seq: 0u64, commit: .Quit, msg: r.sh.msgs[qidx].clone() })
+        return true
+    }
+    false
+}
+
+priv fn handle_quit_request<WinId, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>, allow_exit: bool) -> bool {
+    match r.quit_policy {
+        .Explicit => false
+        .LastWindowClosed => {
+            if r.sh.quit_msg is .Some(_) {
+                let _ = queue_on_quit_once(mut r)
+                false
+            } else if allow_exit {
+                r.quit_flag = true
+                true
+            } else {
+                false
+            }
+        }
+        .Ask => {
+            if r.sh.quit_msg is .Some(_) {
+                let _ = queue_on_quit_once(mut r)
+                false
+            } else {
+                r.quit_req = true
+                false
+            }
+        }
+    }
+}
+
+priv fn advance_shell<WinId: std.Copy, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
+    loop {
+        let item = pop_pending_shell(mut r)
+        match move item {
+            .None => {
+                if r.quit_flag {
+                    r.phase = .Idle
+                    return .Done
+                }
+                if r.shell_then_step && !r.shell_dirty {
+                    r.shell_then_step = false
+                    return r.begin_step()
+                }
+                r.phase = .Idle
+                return .Done
+            }
+            .Some(.Change { seq, info }) => {
+                match find_live_seq(r, seq) {
+                    .Some(ix) => {
+                        if r.live[ix].last_info == .Some(info) { continue }
+                        r.cur_slot = ix
+                        r.phase = .ShellProbe
+                        r.shell_probe_change = .Some(CarriedChange { seq, info })
+                        return .ShellChange { slot: ix, info }
+                    }
+                    .None => continue
+                }
+            }
+            .Some(.Msg { seq, commit, msg }) => {
+                if seq != 0u64 {
+                    match find_live_seq(r, seq) {
+                        .Some(ix) => {
+                            r.cur_slot = ix
+                            r.shell_on_window = true
+                            r.shell_cmd_floor = r.live[ix].session.cmd_floor()
+                            r.shell_commit = commit
+                            r.phase = .Shell
+                            return .On { slot: .Some(ix), msg: move msg }
+                        }
+                        .None => {
+                            if commit is .Quit { r.quit_queued = false }
+                            continue
+                        }
+                    }
+                } else {
+                    match front_slot(r) {
+                        .Some(ix) => {
+                            r.cur_slot = ix
+                            r.shell_on_window = true
+                            r.shell_cmd_floor = r.live[ix].session.cmd_floor()
+                            r.shell_commit = commit
+                            r.phase = .Shell
+                            return .On { slot: .Some(ix), msg: move msg }
+                        }
+                        .None => {
+                            r.shell_on_window = false
+                            r.shell_commit = commit
+                            r.phase = .Shell
+                            r.windowless_later_floor = r.windowless_later.len()
+                            return .On { slot: .None, msg: move msg }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn queue_due_windowless_later<WinId, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>, now: u64) {
+    let i: u64 = 0u64
+    while i < r.windowless_later.len() {
+        let id = r.windowless_later[i].id
+        let due_ns = r.windowless_later[i].due_ns
+        if now >= due_ns {
+            let queued = false
+            if r.shell_commit is .WindowlessLater { id: cid } {
+                if cid == id { queued = true }
+            }
+            let pi: u64 = 0u64
+            while pi < r.pending_shell.len() && !queued {
+                if r.pending_shell[pi] is .Msg { commit: .WindowlessLater { id: pid }, .. } {
+                    if pid == id { queued = true }
+                }
+                pi += 1u64
+            }
+            if !queued {
+                let msg = r.windowless_later[i].msg.clone()
+                r.pending_shell.push(PendingShell<Msg>.Msg { seq: 0u64, commit: .WindowlessLater { id }, msg: move msg })
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn finish_routing<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
+    sync_open_clocks(mut r)
+    queue_carried_closes(mut r)
+    queue_carried_wakes(mut r)
+    if r.carried_quit_seq != 0u64 {
+        r.carried_quit_seq = 0u64
+        let _ = queue_on_quit_once(mut r)
+    }
+    if !r.quit_flag {
+        let _ = prune_carried_changes(mut r)
+        queue_carried_changes(mut r)
+        queue_window_changes(mut r)
+        let now = r.now_ns()
+        queue_due_windowless_later(mut r, now)
+        fire_due_shell_timers(mut r, now)
+    }
+    r.shell_then_step = false
+    advance_shell(mut r)
+}
+
+priv fn pump_to_turn<Msg>(slot: u64, move p: ui.engine.Pump<Msg>) -> ui.app.TurnPump<Msg> {
+    match move p {
+        .Done => .Done
+        .Draw => .Draw { slot }
+        .On { msg } => .On { slot: .Some(slot), msg: move msg }
+    }
+}
+
+priv fn advance_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
+    while r.ev_i < r.ev_n {
+        let ev = r.ev_buf.get(r.ev_i)
+        let seq = r.ev_win[r.ev_i]
+        r.ev_i += 1u64
+        if ev.t_ns > r.last_now_ns { r.last_now_ns = ev.t_ns }
+        if ev.kind == ui.app.FD_WAKE_EVENT_KIND {
+            carry_fd_wake(mut r, seq, ev.a)
+            continue
+        }
+        // Match polled event by monotonic window sequence id (safe across removals mid-batch).
+        let slot_opt: Option<u64> = .None
+        let j: u64 = 0u64
+        while j < r.live.len() {
+            if r.live[j].seq == seq { slot_opt = .Some(j); break }
+            j += 1u64
+        }
+        let ix = match slot_opt {
+            .Some(v) => v
+            .None => continue
+        }
+        if ev.kind == ui.engine.EV_QUIT {
+            let wid = r.live[ix].id
+            let slot_seq = r.live[ix].seq
+            let close_idx = live_close_msg_idx(r, ix)
+            if close_idx is .Some(midx) {
+                if std.os.target_os() == OS_MACOS && !r.headless {
+                    r.live[ix].pending_reveal = false
+                    r.live[ix].host_vis = .Unknown
+                }
+                if !close_queued_or_inflight(r, slot_seq) {
+                    let msg = r.sh.msgs[midx].clone()
+                    r.pending_shell.push(PendingShell<Msg>.Msg { seq: slot_seq, commit: .Close { seq: slot_seq }, msg: move msg })
+                }
+                continue
+            }
+            match kind_close_policy(r.live[ix].spec.kind) {
+                .Close => {
+                    mark_closed_by_user(mut r, wid)
+                    close_live_slot(mut r, ix)
+                    if r.live.len() == 0u64 {
+                        if handle_quit_request(mut r, true) {
+                            commit_all_carried_wakes(mut r)
+                            clear_pending_shell(mut r)
+                            clear_carried_on_quit(mut r)
+                            r.phase = .Idle
+                            return .Done
+                        }
+                    }
+                }
+                .Hide => {
+                    r.live[ix].hidden_by_user = true
+                    r.live[ix].sh.set_visible(false)
+                    r.live[ix].pending_reveal = false
+                    r.live[ix].host_vis = .Hidden
+                }
+                .Ask => {
+                    if std.os.target_os() == OS_MACOS && !r.headless {
+                        // AppKit posts EV_QUIT from both windowWillClose: (ordered out) and
+                        // applicationShouldTerminate: (still visible); next diff reconciles both.
+                        r.live[ix].host_vis = .Unknown
+                        r.live[ix].pending_reveal = false
+                    }
+                    if r.live.len() == 1u64 && (r.quit_policy is .Ask) { let _ = handle_quit_request(mut r, false) }
+                }
+            }
+            continue
+        }
+        if ev.kind != ui.engine.EV_TICK && ev.t_ns == 0u64 && r.live[ix].sh.is_open() && r.host_clock_ns > 0u64 && !has_older_pending_tick(r, seq, r.host_clock_ns) {
+            ev = ui.engine.HostEvent { t_ns: r.host_clock_ns, ..ev }
+        }
+        if !r.live[ix].session.accepts_tick(ev) { continue }
+        if ev.kind == ui.engine.EV_FOCUS {
+            r.live[ix].focused = true
+            queue_window_change_for(mut r, ix)
+        } else if ev.kind == ui.engine.EV_BLUR {
+            r.live[ix].focused = false
+            queue_window_change_for(mut r, ix)
+        }
+        let (rd, pump) = ui.engine.RouteDriver.begin_step(mut r.live[ix].sh, ev, mut r.live[ix].session.scene)
+        if !(pump is .Done) {
+            r.route = move rd
+            r.cur_slot = ix
+            r.phase = .RouteEvent
+            r.route_ev_kind = ev.kind
+            return pump_to_turn(ix, move pump)
+        }
+        if !rd.alive() || r.live[ix].session.quit() {
+            commit_all_carried_wakes(mut r)
+            clear_pending_shell(mut r)
+            r.quit_queued = false
+            clear_carried_on_quit(mut r)
+            r.quit_flag = true
+            r.phase = .Idle
+            return .Done
+        }
+        if ev.kind == ui.engine.EV_RESIZE && r.live[ix].has_change {
+            queue_window_change_for(mut r, ix)
+        }
+    }
+    finish_routing(mut r)
+}
+
+priv fn ensure_ev_buf<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, win_count: u64) {
+    // Reserve 1 trailing slot per window for synthetic due-timer `EV_TICK`.
+    let want = win_count * (PER_WINDOW_EVENT_CAP + 1u64)
+    if want > r.ev_buf.len() {
+        let z = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+        r.ev_buf = std.buf.filled<ui.engine.HostEvent>(want, z)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn has_tick_covering<WinId, Msg>(r: ui.app.Runner<WinId, Msg>, seq: u64, limit: u64, min_ns: u64) -> bool {
+    let k: u64 = 0u64
+    while k < limit {
+        if r.ev_win[k] == seq {
+            let ev = r.ev_buf.get(k)
+            if ev.kind == ui.engine.EV_TICK && ev.t_ns >= min_ns { return true }
+        }
+        k += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn has_older_pending_tick<WinId, Msg>(r: ui.app.Runner<WinId, Msg>, seq: u64, bound_ns: u64) -> bool {
+    let k = r.ev_i
+    while k < r.ev_n {
+        if r.ev_win[k] == seq {
+            let ev = r.ev_buf.get(k)
+            if ev.kind == ui.engine.EV_TICK && ev.t_ns < bound_ns { return true }
+        }
+        k += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn latest_due_at_or_before<Msg>(later: Vec<ui.engine.Later<Msg>>, eff_now: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < later.len() {
+        let due = later[i].due_ns
+        if due <= eff_now {
+            best = match best {
+                .Some(prev) => if due > prev { .Some(due) } else { .Some(prev) }
+                .None => .Some(due)
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+priv fn queue_due_timer_ticks<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, host_now: u64, polled_n: u64, include_hostless: bool) {
+    note_host_now(mut r, host_now)
+    let wi: u64 = 0u64
+    while wi < r.live.len() {
+        if !include_hostless && !r.live[wi].sh.is_open() {
+            wi += 1u64
+            continue
+        }
+        let s_now = r.live[wi].session.now_ns()
+        let eff_now = if host_now > s_now { host_now } else { s_now }
+        if latest_due_at_or_before(r.live[wi].session.scene.later, eff_now) is .Some(max_due) {
+            let seq = r.live[wi].seq
+            let cover_ns = if s_now > max_due { s_now } else { max_due }
+            if !has_tick_covering(r, seq, polled_n, cover_ns) && r.ev_n < r.ev_buf.len() {
+                r.ev_buf.set(r.ev_n, ui.engine.HostEvent { kind: ui.engine.EV_TICK, mods: 0u32, a: 0i32, b: 0i32, t_ns: eff_now })
+                r.ev_win.push(seq)
+                r.ev_n += 1u64
+            }
+        }
+        wi += 1u64
+    }
+}
+
+/// Internal turn-machine step 6+7a: clears per-turn flags and prunes carried FD wakes whose
+/// `fd` no longer matches a live registration. If an earlier aborted turn left unread
+/// buffered events or live carried FD wakes, drains that preserved tail first without polling or
+/// clearing `wake_now_flag`; FD wakes staged during routing as well as unread tail FD wakes stay
+/// suspended with `fired_last = false` in `carried_wakes` until routing completes with `.Done`
+/// (`queue_carried_wakes`), so a second abort mid-drain preserves them, detached carried watches
+/// defer `watch_fd` re-attachment until after delivery on `.Done`, and `reconcile_wakes` rearms
+/// them only on the turn after delivery. Otherwise, with one window, polls via
+/// `Window.poll_window`; with multiple windows, parks each eligible window in a shared
+/// `LiveRelayoutPool` so synchronous live-resize callbacks dispatch by host handle to any
+/// parked window (not only window 0) while polling every live window the same way (primary
+/// blocking up to `wait_ms`, others non-blocking, each capped at `PER_WINDOW_EVENT_CAP` so no
+/// sibling starves), and begins routing queued events.
+pub fn Runner.poll_and_begin_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
+    r.fired_fds.clear()
+    r.quit_req = false
+    let use_host_clock = has_open_host(r) || r.live.len() == 0u64
+    if !(r.carried_quit_seq != 0u64 && r.live.len() == 1u64 && r.live[0u64].seq == r.carried_quit_seq && (r.quit_policy is .Ask) && (kind_close_policy(r.live[0u64].spec.kind) is .Ask) && (live_close_msg_idx(r, 0u64) is .None) && !(r.sh.quit_msg is .None)) {
+        r.carried_quit_seq = 0u64
+    }
+    let has_carried_wakes = prune_carried_wakes(mut r)
+    let has_carried_closes = prune_carried_closes(mut r)
+    let has_carried_changes = prune_carried_changes(mut r)
+    if r.ev_i < r.ev_n || has_carried_wakes || has_carried_closes || r.carried_quit_seq != 0u64 || has_carried_changes {
+        // Drain unread tail from an aborted turn before any new blocking poll. Keep
+        // wake_now_flag intact so a saturated prior poll still polls with wait_ms = 0 next.
+        if use_host_clock { let _ = sample_host_clock(mut r) }
+        surface_degraded_wakes(mut r)
+        if r.ev_i < r.ev_n {
+            r.phase = .Routing
+            if !r.quit_flag { queue_carried_changes(mut r) }
+            return advance_route(mut r)
+        }
+        r.ev_win.clear()
+        r.ev_i = 0u64
+        r.ev_n = 0u64
+        return finish_routing(mut r)
+    }
+    r.ev_win.clear()
+    r.ev_i = 0u64
+    r.ev_n = 0u64
+    if use_host_clock { let _ = sample_host_clock(mut r) }
+    let wait_ms = compute_wait_ms(r)
+    r.wake_now_flag = false
+    let wn = r.live.len()
+    if wn > 0u64 {
+        ensure_ev_buf(mut r, wn)
+        let text = ui.OutlineText {}
+        if wn == 1u64 {
+            let start = r.ev_n
+            let ni = {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut r.ev_buf, start, start + PER_WINDOW_EVENT_CAP)
+                r.live[0u64].sh.poll_window(wait_ms, mut into, mut r.live[0u64].session.scene, text, false)
+            }
+            if ni == PER_WINDOW_EVENT_CAP { r.wake_now_flag = true }
+            let seq = r.live[0u64].seq
+            let k: u64 = 0u64
+            while k < ni { r.ev_win.push(seq); k += 1u64 }
+            r.ev_n = start + ni
+        } else {
+            r.live_handles.clear()
+            r.live_parked.clear()
+            let wi: u64 = 0u64
+            while wi < wn {
+                let h = r.live[wi].sh.host_handle()
+                r.live_handles.push(h)
+                if h != 0u64 && r.live_pool.park(mut r.live[wi].sh, mut r.live[wi].session.scene, false, wn) {
+                    r.live_parked.push(wi)
+                }
+                wi += 1u64
+            }
+            let has_parked = !r.live_parked.is_empty()
+            let pool_id = r.live_pool.box_id()
+            wi = 0u64
+            while wi < wn {
+                let start = r.ev_n
+                let w_ms = if wi == 0u64 { wait_ms } else { 0u64 }
+                let h = r.live_handles[wi]
+                let ni = if h == 0u64 {
+                    0u64
+                } else {
+                    let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut r.ev_buf, start, start + PER_WINDOW_EVENT_CAP)
+                    if has_parked {
+                        ui.WindowHost.poll_live(h, w_ms, mut into, Option<std.ffi.CFn<ui.LiveEventCAbi>>.Some { value: ui.WindowHost.live_relayout_sym() }, pool_id)
+                    } else {
+                        ui.WindowHost.poll(h, w_ms, mut into)
+                    }
+                }
+                if ni == PER_WINDOW_EVENT_CAP { r.wake_now_flag = true }
+                let seq = r.live[wi].seq
+                let k: u64 = 0u64
+                while k < ni { r.ev_win.push(seq); k += 1u64 }
+                r.ev_n = start + ni
+                wi += 1u64
+            }
+            while !r.live_parked.is_empty() {
+                if vec_pop_opt(mut r.live_parked) is .Some(pi) {
+                    r.live_pool.unpark_last(mut r.live[pi].sh, mut r.live[pi].session.scene)
+                } else {
+                    break
+                }
+            }
+        }
+    } else if !r.headless && wait_ms > 0u64 {
+        ui.WindowHost.wait(wait_ms)
+    }
+    // On hosts without watch_fd (or before any window opens), surface unattached FD wakes so
+    // shell fd callbacks continue making progress.
+    surface_degraded_wakes(mut r)
+    if use_host_clock {
+        let polled_n = r.ev_n
+        let post_now = sample_host_clock(mut r)
+        queue_due_timer_ticks(mut r, post_now, polled_n, false)
+    }
+    r.phase = .Routing
+    advance_route(mut r)
+}
+
+/// Internal turn-machine step 7b: finishes the current routed event's `draw` or `on` and advances.
+pub fn Runner.after_route_draw<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
+    if !(r.phase is .RouteEvent) || r.cur_slot >= r.live.len() {
+        r.phase = .Idle
+        return .Done
+    }
+    let ix = r.cur_slot
+    let rd0 = move r.route
+    r.route = ui.engine.RouteDriver.idle()
+    let (rd, pump) = ui.engine.RouteDriver.after_step_draw(move rd0, mut r.live[ix].sh, mut r.live[ix].session.scene)
+    if !(pump is .Done) {
+        r.route = move rd
+        return pump_to_turn(ix, move pump)
+    }
+    let ev_kind = r.route_ev_kind
+    r.route_ev_kind = 0u32
+    if !rd.alive() || r.live[ix].session.quit() {
+        commit_all_carried_wakes(mut r)
+        clear_pending_shell(mut r)
+        r.quit_queued = false
+        clear_carried_on_quit(mut r)
+        r.quit_flag = true
+        r.phase = .Idle
+        return .Done
+    }
+    if ev_kind == ui.engine.EV_RESIZE && r.live[ix].has_change {
+        queue_window_change_for(mut r, ix)
+    }
+    r.phase = .Routing
+    advance_route(mut r)
+}
+
+/// Unwinds any active in-flight draw or route step (called automatically by `defer` in `next`/`run`).
+/// Unread buffered events (plus any in-flight `EV_COMMIT` that has not yet reached dispatch, and
+/// unread FD wakes matched to their original registrations) are preserved for the next turn.
+/// FD wakes staged during routing as well as unread tail FD wakes stay suspended with
+/// `fired_last = false` in `carried_wakes` until routing completes with `.Done`, so a second abort
+/// mid-drain preserves them and detached carried watches defer `watch_fd` re-attachment until after
+/// delivery on `.Done`; stale entries whose `fd` no longer matches a live registration are
+/// pruned at the start of `poll_and_begin_route`.
+pub fn Runner.abort_turn<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
+    let _ = r.sh.finish_probe()
+    if r.shell_commit is .Close { seq } {
+        carry_close_seq(mut r, seq)
+    }
+    let pi: u64 = 0u64
+    while pi < r.pending_shell.len() {
+        if r.pending_shell[pi] is .Msg { commit: .Close { seq }, .. } {
+            carry_close_seq(mut r, seq)
+        }
+        pi += 1u64
+    }
+    if r.live.len() == 1u64 && (r.quit_policy is .Ask) {
+        if r.shell_commit is .Quit { r.carried_quit_seq = r.live[0u64].seq }
+        let qi: u64 = 0u64
+        while qi < r.pending_shell.len() {
+            if r.pending_shell[qi] is .Msg { commit: .Quit, .. } {
+                r.carried_quit_seq = r.live[0u64].seq
+            }
+            qi += 1u64
+        }
+    }
+    if r.shell_commit is .Change { seq, info } {
+        carry_change(mut r, seq, info)
+    }
+    if r.phase is .ShellProbe {
+        if r.shell_probe_change is .Some(cc) {
+            carry_change(mut r, cc.seq, cc.info)
+        }
+    }
+    let ci: u64 = 0u64
+    while ci < r.pending_shell.len() {
+        if r.pending_shell[ci] is .Change { seq, info } {
+            carry_change(mut r, seq, info)
+        }
+        ci += 1u64
+    }
+    r.shell_probe_change = .None
+    match r.phase {
+        .Idle | .Stepping | .Routing => ()
+        .ShellDraw => {
+            if r.cur_slot < r.live.len() {
+                r.shell_input.abort(mut r.live[r.cur_slot].session.scene)
+                r.invalidate_others(r.cur_slot)
+            }
+        }
+        .Shell => {
+            if r.shell_on_window && r.cur_slot < r.live.len() {
+                r.live[r.cur_slot].session.abort_cmds(r.shell_cmd_floor)
+                r.live[r.cur_slot].session.invalidate()
+                r.invalidate_others(r.cur_slot)
+            }
+            if !r.shell_on_window {
+                while r.windowless_later.len() > r.windowless_later_floor {
+                    let _ = vec_pop_opt(mut r.windowless_later)
+                }
+            }
+        }
+        .ShellProbe => {
+            if r.cur_slot < r.live.len() {
+                r.invalidate_others(r.cur_slot)
+            }
+        }
+        .StepDraw => {
+            if r.cur_slot < r.live.len() {
+                ui.step_abort_draw(mut r.live[r.cur_slot].session.scene, r.step_ctx.kind)
+                r.live[r.cur_slot].session.scene.slab.laid.end_host()
+            }
+        }
+        .RouteEvent => {
+            if r.cur_slot < r.live.len() {
+                if r.route.before_dispatch() && r.ev_i > 0u64 && r.ev_buf.get(r.ev_i - 1u64).kind == ui.engine.EV_COMMIT {
+                    r.ev_i -= 1u64
+                }
+                r.route.abort(mut r.live[r.cur_slot].session.scene)
+                r.invalidate_others(r.cur_slot)
+            }
+            r.route_ev_kind = 0u32
+        }
+    }
+    preserve_ev_tail(mut r)
+    clear_pending_shell(mut r)
+    r.shell_commit = .None
+    r.shell_on_window = false
+    r.quit_queued = false
+    r.shell_eff_q.clear()
+    r.shell_input = ui.engine.InputDriver.idle()
+    r.shell_dirty = false
+    r.shell_then_step = false
+    r.post_route = false
+    r.phase = .Idle
+    r.measure_passes = 0u8
+    r.windowless_later_floor = r.windowless_later.len()
+}
+
+pub fn Runner.begin_pre_shell<WinId: std.Copy, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
+    r.post_route = false
+    r.shell_dirty = false
+    r.shell_then_step = true
+    let _ = prune_carried_changes(mut r)
+    queue_carried_changes(mut r)
+    queue_window_changes(mut r)
+    advance_shell(mut r)
+}
+
+pub fn Runner.maybe_queue_quit<WinId: std.Copy, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
+    if !r.quit_flag && r.had_any_window && r.live.len() == 0u64 && (r.quit_policy is .LastWindowClosed || r.quit_policy is .Ask) {
+        if queue_on_quit_once(mut r) {
+            r.shell_then_step = false
+            return advance_shell(mut r)
+        }
+    }
+    .Done
+}
+
+pub fn Runner.take_shell_dirty<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> bool {
+    let d = r.shell_dirty
+    r.shell_dirty = false
+    d
+}
+
+pub fn Runner.take_shell_then_step<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> bool {
+    let v = r.shell_then_step
+    r.shell_then_step = false
+    v
+}
+
+pub fn Runner.begin_post_route<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) { r.post_route = true }
+
+pub fn Runner.is_post_route<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> bool { r.post_route }
+
+pub fn Runner.finish_shell_change<WinId: std.Copy, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: u64, info: ui.WindowInfo) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
+    r.shell_probe_change = .None
+    let reply = r.sh.finish_probe()
+    if move reply is .Some(msg) {
+        if slot < r.live.len() {
+            r.cur_slot = slot
+            r.shell_on_window = true
+            r.shell_cmd_floor = r.live[slot].session.cmd_floor()
+            r.shell_commit = .Change { seq: r.live[slot].seq, info }
+            r.phase = .Shell
+            return .On { slot: .Some(slot), msg: move msg }
+        }
+    }
+    r.shell_on_window = false
+    r.phase = .Shell
+    advance_shell(mut r)
+}
+
+pub fn Runner.end_on_pump<WinId: std.Copy, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: u64, move sink: ui.Cmds<Msg>) -> ui.app.TurnPump<Msg> {
+    r.end_on(slot, move sink)
+    r.invalidate_others(slot)
+    if r.phase is .Shell {
+        r.shell_input = ui.engine.InputDriver.for_dispatch(r.shell_cmd_floor)
+        r.measure_passes = 0u8
+        r.cur_slot = slot
+        r.phase = .ShellDraw
+    }
+    .Draw { slot }
+}
+
+pub fn Runner.begin_on_any<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: Option<u64>) -> ui.Cmds<Msg> {
+    r.shell_dirty = true
+    match slot {
+        .Some(ix) => r.begin_on(ix)
+        .None => r.begin_windowless_on()
+    }
+}
+
+pub fn Runner.end_on_any<WinId: std.Copy, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: Option<u64>, move sink: ui.Cmds<Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
+    match slot {
+        .Some(ix) => r.end_on_pump(ix, move sink)
+        .None => r.end_windowless_on(move sink)
+    }
+}
+
+pub fn Runner.begin_windowless_on<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> ui.Cmds<Msg> {
+    if !(r.phase is .Shell) {
+        r.windowless_later_floor = r.windowless_later.len()
+    }
+    let sink = move r.shell_cmd_buf
+    r.shell_cmd_buf = ui.Cmds.new<Msg>()
+    move sink
+}
+
+pub fn Runner.end_windowless_on<WinId: std.Copy, Msg>(mut r: ui.app.Runner<WinId, Msg>, move sink: ui.Cmds<Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
+    let q = move sink
+    loop {
+        let .Some(eff) = q.pop() else { break }
+        r.shell_eff_q.push(move eff)
+    }
+    r.shell_cmd_buf = move q
+    loop {
+        let eff_opt = vec_pop_opt(mut r.shell_eff_q)
+        match move eff_opt {
+            .Some(ui.Effect.Send { msg }) => {
+                r.phase = .Shell
+                r.shell_on_window = false
+                return .On { slot: .None, msg: move msg }
+            }
+            .Some(ui.Effect.After { delay_ns, msg }) => {
+                let id = r.next_later_id
+                r.next_later_id += 1u64
+                r.windowless_later.push(WindowlessLater<Msg> { id, due_ns: std.u64.saturating_add(r.now_ns(), delay_ns), msg: move msg })
+            }
+            .Some(ui.Effect.Quit) => {
+                r.shell_eff_q.clear()
+                commit_inflight_shell(mut r)
+                clear_pending_shell(mut r)
+                clear_carried_on_quit(mut r)
+                r.quit_flag = true
+                r.shell_then_step = false
+                r.phase = .Idle
+                return .Done
+            }
+            .Some(_) => ()
+            .None => break
+        }
+    }
+    commit_inflight_shell(mut r)
+    advance_shell(mut r)
+}
+
+priv fn after_shell_draw<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
+    if r.cur_slot >= r.live.len() {
+        if r.shell_commit is .Quit { r.quit_queued = false }
+        r.shell_commit = .None
+        r.shell_on_window = false
+        r.shell_input = ui.engine.InputDriver.idle()
+        r.phase = .Shell
+        return advance_shell(mut r)
+    }
+    let ix = r.cur_slot
+    if r.shell_input.is_refresh_draw() && r.live[ix].session.scene.draft.has_pending_measure() {
+        let host_text = r.live[ix].sh.host_text()
+        if r.live[ix].session.scene.draft.measure_host_differs_self(host_text) {
+            r.measure_passes = 0u8
+        } else if ui.finish_or_retry_measure_window(mut r.live[ix].session.scene.draft, r.measure_passes) {
+            r.measure_passes += 1u8
+            return .Draw { slot: ix }
+        } else {
+            r.measure_passes = 0u8
+        }
+    } else {
+        r.measure_passes = 0u8
+    }
+    let pump = r.shell_input.after_draw(mut r.live[ix].session.scene)
+    if !(pump is .Done) {
+        return pump_to_turn(ix, move pump)
+    }
+    ui.engine.sync_field_clipboard_out(mut r.live[ix].session.scene, r.live[ix].sh.host_handle())
+    commit_inflight_shell(mut r)
+    if r.live[ix].session.quit() {
+        clear_pending_shell(mut r)
+        clear_carried_on_quit(mut r)
+        r.quit_flag = true
+        r.shell_then_step = false
+        r.phase = .Idle
+        return .Done
+    }
+    r.phase = .Shell
+    advance_shell(mut r)
+}
+
+pub fn Runner.after_draw<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
+    match r.phase {
+        .StepDraw => r.after_step_draw(),
+        .RouteEvent => r.after_route_draw(),
+        .ShellDraw => after_shell_draw(mut r),
+        _ => {
+            r.phase = .Idle
+            .Done
+        }
+    }
+}
+
+/// Takes the reusable `Cmds<Msg>` sink for `slot` right before invoking `on`.
+pub fn Runner.begin_on<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: u64) -> ui.Cmds<Msg> {
+    ui.dispatch_prepare(mut r.live[slot].session.scene)
+}
+
+/// Commits `sink` for `slot` right after invoking `on` (preparing `draft` for the follow-up draw).
+pub fn Runner.end_on<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: u64, move sink: ui.Cmds<Msg>) {
+    ui.dispatch_commit(mut r.live[slot].session.scene, move sink)
+}
+
+/// Internal to `@inline` `Runner.send`: returns `(slot, cmd_floor)` or `None` if closed.
+@budget(max_heap_allocs: 0)
+pub fn Runner.begin_send<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, id: WinId) -> Option<(u64, u64)> {
+    match find_live(r, id) {
+        .Some(ix) => .Some((ix, r.live[ix].session.cmd_floor()))
+        .None => .None
+    }
+}
+
+/// Internal to `@inline` `Runner.send`: takes the reusable `Cmds` sink for `slot`.
+pub fn Runner.take_slot_cmds<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: u64) -> ui.Cmds<Msg> {
+    r.live[slot].session.take_cmds()
+}
+
+/// Internal to `@inline` `Runner.send`: queues `sink` and returns the next `Send` above `floor`.
+pub fn Runner.advance_slot_send<WinId, Msg>(
+    mut r: ui.app.Runner<WinId, Msg>,
+    slot: u64,
+    floor: u64,
+    move sink: ui.Cmds<Msg>,
+) -> Option<Msg> {
+    r.live[slot].session.queue_cmds(move sink)
+    let next = r.live[slot].session.next_send(floor)
+    if r.live[slot].session.quit() { r.quit_flag = true }
+    next
+}
+
+/// Internal to `@inline` `Runner.send`: truncates stranded pending commands back to `floor`
+/// if a fallible `on` closure propagates an error mid-chain.
+pub fn Runner.abort_send<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: u64, floor: u64) {
+    if slot < r.live.len() {
+        r.live[slot].session.abort_cmds(floor)
+        r.invalidate_others(slot)
+    }
+}
+
+/// Internal to `@inline` `Runner.send`: refreshes `slot`'s session clock from
+/// `ui.WindowHost.now_ns()` once before a send chain (callers must clear any staged draft
+/// afterward via `Runner.take_slot_cmds` or `Runner.abort_send`).
+pub fn Runner.sync_slot_clock<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: u64) needs { ui.WindowHost } {
+    if slot >= r.live.len() || !r.live[slot].sh.is_open() { return }
+    let now = sample_host_clock(mut r)
+    if now == 0u64 { return }
+    r.live[slot].session.sync_clock(now)
+}
+
+/// Injects `msg` into window `id` from inside the caller's `while runner.next(...)` loop body,
+/// invoking `on` and synchronously draining any resulting `Cmds.send` chain (FIFO within each
+/// handler, depth-first for nested chains), then invalidates sibling windows reading shared `state`.
+/// Note: unlike `Runner.next`'s event routing, `send` does not run `draw` between chained messages,
+/// so `Cmds.focus` targeting a newly revealed control will not find it until the next turn's draw.
+/// Returns `false` if `id` is not open.
+@inline
+pub fn Runner.send<WinId: std.Copy + std.Eq + std.Storable, S: std.Storable, Msg: std.Storable>(
+    mut r: ui.app.Runner<WinId, Msg>,
+    mut state: S,
+    id: WinId,
+    move msg: Msg,
+    on: |mut S, move Msg, mut ui.Cmds<Msg>| -> (),
+) -> bool from {} needs { ui.WindowHost } {
+    let (ix, floor) = match r.begin_send(id) {
+        .Some(pair) => pair
+        .None => return false
+    }
+    r.sync_slot_clock(ix)
+    let send_done = false
+    defer { if !send_done { r.abort_send(ix, floor) } }
+    let next_opt: Option<Msg> = .Some(move msg)
+    while move next_opt is .Some(cur) {
+        let sink = r.take_slot_cmds(ix)
+        on(mut state, move cur, mut sink)
+        next_opt = r.advance_slot_send(ix, floor, move sink)
+    }
+    r.invalidate_others(ix)
+    send_done = true
+    true
+}
+
+/// Advances one full desktop turn (shell -> reconcile windows -> pre-shell messages -> step &
+/// present -> wake/timer/fd dispatch -> poll -> route -> post-route shell). Returns `false` when
+/// the app should exit. Accepts inline closures or bare named functions for all callbacks.
+@inline
+pub fn Runner.next<WinId: std.Copy + std.Eq + std.Storable, S: std.Storable, Msg: std.Clone + std.Storable>(
+    mut r: ui.app.Runner<WinId, Msg>,
+    mut state: S,
+    shell: |S, mut ui.app.Shell<WinId, Msg>| -> (),
+    draw: |WinId, S, mut ui.View<Msg>| -> (),
+    update: |mut S, move Msg, mut ui.Cmds<Msg>| -> (),
+) -> bool from {} needs { ui.WindowHost } {
+    if r.should_exit() { return false }
+    let clean = false
+    defer { if !clean { r.abort_turn() } }
+
+    let shell_retries: u8 = 0u8
+    let shell_mode: u8 = 1u8
+    let probe_slot: u64 = 0u64
+    let probe_info = ui.WindowInfo {}
+    let pump = ui.app.TurnPump<Msg>.Done
+    loop {
+        if shell_mode != 0u8 {
+            let mode = shell_mode
+            shell_mode = 0u8
+            if mode == 3u8 { r.sh.begin_change_probe(r.slot_id(probe_slot), probe_info) } else { r.sh.clear() }
+            shell(state, mut r.sh)
+            if mode == 1u8 {
+                r.reconcile_windows()
+                pump = r.begin_pre_shell()
+            } else if mode == 3u8 {
+                pump = r.finish_shell_change(probe_slot, probe_info)
+            }
+        }
+        match move pump {
+            .Done => {
+                if r.is_post_route() { break }
+                if r.should_exit() { clean = true; return false }
+                if r.take_shell_dirty() {
+                    if shell_retries < 4u8 {
+                        shell_retries += 1u8
+                        shell_mode = 1u8
+                        pump = .Done
+                        continue
+                    }
+                    r.wake_now()
+                }
+                if r.take_shell_then_step() {
+                    let sp = r.begin_step()
+                    if !(sp is .Done) {
+                        pump = move sp
+                        continue
+                    }
+                }
+                if r.check_quit_after_step() { clean = true; return false }
+                if r.open_count() == 0u64 { r.sample_clock() }
+                let qp = r.maybe_queue_quit()
+                if !(qp is .Done) {
+                    pump = move qp
+                    continue
+                }
+                r.reconcile_wakes()
+                r.begin_post_route()
+                pump = r.poll_and_begin_route()
+            }
+            .Draw { slot } => {
+                let wid = r.slot_id(slot)
+                let leased = r.take_slot(slot)
+                if move leased is .Some(lw) {
+                    defer r.restore_slot(slot, move lw)
+                    draw(wid, state, mut lw.session.scene.draft)
+                }
+                pump = r.after_draw()
+            }
+            .On { slot, msg } => {
+                let sink = r.begin_on_any(slot)
+                update(mut state, move msg, mut sink)
+                pump = r.end_on_any(slot, move sink)
+            }
+            .ShellChange { slot, info } => {
+                probe_slot = slot
+                probe_info = info
+                shell_mode = 3u8
+                pump = .Done
+            }
+        }
+    }
+    clean = true
+    !r.should_exit()
+}
+
+/// Runs a single dark standard desktop window until closed or `Cmds.quit()` fires.
+/// Returns `0` on clean exit, `2` if the window could not be opened.
+/// Accepts inline closures or bare named functions (`draw`, `on`).
+@inline
+pub fn run<S, Msg: std.Clone + std.Storable>(
+    title: str,
+    w: f32,
+    h: f32,
+    move state: S,
+    draw: |S, mut ui.View<Msg>| -> (),
+    on: |mut S, move Msg, mut ui.Cmds<Msg>| -> (),
+) -> u8 from {} needs { ui.WindowHost } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let s = move state
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        r.sh.window(ui.app.MAIN, title, w, h)
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
+            opened = true
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() { clean = true; return 0u8 }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw(s, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    on(mut s, move msg, mut sink)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { .. } => {
+                    pump = .Done
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
+}

@@ -1,0 +1,379 @@
+/// Style and placement share the same keyed closed-form segments as FLIP.
+/// Fill colors interpolate in premultiplied linear RGBA and un-premultiply on readback so
+/// transitions through transparent black keep their hue without darkening.
+namespace ui.engine
+
+const FILL_LANES: [ui.Prop; 4] = [ui.Prop.Red, ui.Prop.Green, ui.Prop.Blue, ui.Prop.FillAlpha]
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn finite_or_zero(x: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { 0.0 }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn clamped_vel(p: ui.motion.Pose) -> f32 {
+    if p.x >= 0.0 && p.x <= 1.0 { finite_or_zero(p.v) } else { 0.0 }
+}
+
+/// Straight linear RGBA converted to premultiplied linear RGBA. Clamps alpha to `[0, 1]` and
+/// maps non-finite RGB channels to `0` so `Inf * 0` never yields `NaN`.
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn premul_rgba(rgba: [f32; 4]) -> [f32; 4] {
+    let a = ui.clamp01(rgba[3u64])
+    if !(a > 0.0) { return [0.0, 0.0, 0.0, 0.0] }
+    [finite_or_zero(rgba[0u64]) * a, finite_or_zero(rgba[1u64]) * a, finite_or_zero(rgba[2u64]) * a, a]
+}
+
+/// Straight linear RGBA velocity converted to premultiplied velocity via `d(c*a)/dt = c'*a + c*a'`.
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn premul_velocity(from: [f32; 4], vel: [f32; 4]) -> [f32; 4] {
+    let a = ui.clamp01(from[3u64])
+    let da = finite_or_zero(vel[3u64])
+    let out: [f32; 4] = [0.0, 0.0, 0.0, da]
+    for k in 0..3u64 {
+        let c = finite_or_zero(from[k])
+        let dc = finite_or_zero(vel[k])
+        out[k] = finite_or_zero(dc * a + c * da)
+    }
+    out
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn unpremul_lane(t: Tracks, ix: u64, n: u64, ch: f32, ca: f32, a: f32, fa_unpinned: bool, now: u64) -> f32 {
+    if ix < n {
+        let it = t.items[ix]
+        let x = it.s.at(now).x
+        if !(it.pin is .AutoPremul) { return x }
+        return finite_or_zero(x / a)
+    }
+    if !fa_unpinned || a == ca { return ch }
+    finite_or_zero((ch * ca) / a)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn unpremul_pose(t: Tracks, id: ui.Id, pp: ui.motion.Pose, now: u64) -> ui.motion.Pose {
+    let sa = slot(t, id, .FillAlpha)
+    if sa >= t.items.len() || t.items[sa].pin is .Pinned { .. } { return pp }
+    let fp = t.items[sa].s.at(now)
+    let a = ui.clamp01(fp.x)
+    if !(a > 0.0) { return ui.motion.Pose { x: 0.0, v: 0.0 } }
+    let c = finite_or_zero(finite_or_zero(pp.x) / a)
+    let dc = finite_or_zero((finite_or_zero(pp.v) - c * clamped_vel(fp)) / a)
+    ui.motion.Pose { x: c, v: dc }
+}
+
+/// Converts active `.AutoPremul` RGB lanes for `id` back to straight `.Auto` (or `.AutoHold` when
+/// `a_target == 0` so sweep and unchanged transparent rebuilds keep the held hue) using the current
+/// unpinned `.FillAlpha` lane before `.FillAlpha` is pinned independently.
+@budget(max_heap_allocs: 0)
+fn Tracks.unpremul_rgb(mut t: Tracks, id: ui.Id, now: u64) {
+    let n = t.items.len()
+    let sa = slot(t, id, .FillAlpha)
+    if sa >= n || t.items[sa].pin is .Pinned { .. } { return }
+    let fa = t.items[sa]
+    let fp = fa.s.at(now)
+    let a_now = ui.clamp01(fp.x)
+    let da_now = clamped_vel(fp)
+    let a_target = ui.clamp01(fa.s.seg.target)
+    let next_pin: TrackPin = if a_target > 0.0 { .Auto } else { .AutoHold { settled: false } }
+    let unit_rest = a_now == 1.0 && da_now == 0.0 && a_target == 1.0 && !fa.s.busy(now)
+    for k in 0..3u64 {
+        let lane = FILL_LANES[k]
+        let ix = slot(t, id, lane)
+        if ix >= n { continue }
+        let it = t.items[ix]
+        if !(it.pin is .AutoPremul) { continue }
+        it.pin = next_pin
+        if !unit_rest {
+            let pp = it.s.at(now)
+            let c_now: f32 = if a_now > 0.0 { finite_or_zero(finite_or_zero(pp.x) / a_now) } else { 0.0 }
+            let dc_now: f32 = if a_now > 0.0 {
+                finite_or_zero((finite_or_zero(pp.v) - c_now * da_now) / a_now)
+            } else { 0.0 }
+            let c_target: f32 = if a_target > 0.0 { finite_or_zero(it.s.seg.target / a_target) } else { c_now }
+            it.s = Sprung.from(t.spring(lane), ui.motion.Pose { x: c_now, v: dc_now }, c_target, now, eps_of(lane))
+        }
+        t.items[ix] = it
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn Tracks.value(t: Tracks, id: ui.Id, p: ui.Prop, fallback: f32, now: u64) -> ui.motion.Pose {
+    let i = slot(t, id, p)
+    if i >= t.items.len() { return ui.motion.Pose { x: fallback, v: 0.0 } }
+    let it = t.items[i]
+    let pose = it.s.at(now)
+    if it.pin is .AutoPremul { return unpremul_pose(t, id, pose, now) }
+    pose
+}
+
+/// An intervening rebuild is not a retarget. Compare against the destination,
+/// never against last frame's sample, which differs throughout a transition.
+@budget(max_heap_allocs: 0)
+fn Tracks.toward(mut t: Tracks, id: ui.Id, p: ui.Prop, x: f32, v: f32, to: f32, now: u64,
+    transition: ui.Transition) {
+    if transition is .Snap {
+        if !t.is_pinned(id, p) { t.drop(id, p) }
+        return
+    }
+    let i = slot(t, id, p)
+    let from = ui.motion.Pose { x, v }
+    if i < t.items.len() {
+        if t.items[i].pin is .Pinned { .. } || t.items[i].s.seg.target == to { return }
+        from = t.items[i].s.at(now)
+    } else if x == to && v == 0.0 { return }
+    t.transition(id, p, from, to, now, transition)
+}
+
+/// Starts or retargets an unpinned fill RGB lane in `pin` space (`.Auto` straight or `.AutoPremul`
+/// premultiplied). Promotes an existing straight (`.Auto` or `.AutoHold`) lane into `.AutoPremul`
+/// using `(a_seed, da_seed)`. When `keep_hold` is true, an existing `.AutoHold` lane stays intact
+/// across unchanged transparent-target rebuilds.
+@budget(max_heap_allocs: 0)
+priv fn Tracks.toward_fill(mut t: Tracks, id: ui.Id, p: ui.Prop, x: f32, v: f32, to: f32,
+    to_straight: f32, keep_hold: bool, now: u64, transition: ui.Transition, pin: TrackPin,
+    a_seed: f32, da_seed: f32) {
+    if transition is .Snap {
+        if !t.is_pinned(id, p) { t.drop(id, p) }
+        return
+    }
+    let i = slot(t, id, p)
+    let from = ui.motion.Pose { x, v }
+    if i < t.items.len() {
+        let it = t.items[i]
+        if it.pin is .Pinned { .. } { return }
+        if keep_hold && it.pin is .AutoHold { .. } { return }
+        if it.pin == pin && it.s.seg.target == to { return }
+        let cur = it.s.at(now)
+        if pin is .AutoPremul && !(it.pin is .AutoPremul) {
+            let cx = finite_or_zero(cur.x)
+            let cv = finite_or_zero(cur.v)
+            from = ui.motion.Pose {
+                x: finite_or_zero(cx * a_seed)
+                v: finite_or_zero(cv * a_seed + cx * da_seed)
+            }
+        } else {
+            from = cur
+        }
+    } else if x == to && v == 0.0 && (!(pin is .AutoPremul) || (to == 0.0 && to_straight == 0.0)) {
+        return
+    }
+    t.put_track(id, p, from, to, now, transition, pin)
+}
+
+@budget(max_heap_allocs: 0)
+fn style_target(s: ui.Style) -> ui.handoff.StyleTarget {
+    let color = s.bg ?? ui.Color.clear()
+    ui.handoff.StyleTarget {
+        radius: ui.nonneg_f32(s.radius)
+        border_w: ui.nonneg_f32(s.border_w)
+        fill_rgba: [color.r, color.g, color.b, color.a]
+        alpha: ui.clamp01(s.opacity)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn Tracks.surface_to(mut t: Tracks, id: ui.Id, from: ui.handoff.StyleTarget,
+    velocity: ui.handoff.StyleTarget, style: ui.Style, now: u64) {
+    let to = style_target(style)
+    let custom = style.transition
+    t.toward(id, .Radius, from.radius, velocity.radius, to.radius, now, custom)
+    t.toward(id, .Border, from.border_w, velocity.border_w, to.border_w, now, custom)
+    // An unset `bg` has no definite RGBA until a shell chooses a theme.
+    if style.bg is .None {
+        if t.styling {
+            for lane in FILL_LANES {
+                if !t.is_pinned(id, lane) { t.drop(id, lane) }
+            }
+        }
+        return
+    }
+    let sa = slot(t, id, .FillAlpha)
+    let fa_pinned = sa < t.items.len() && t.items[sa].pin is .Pinned { .. }
+    let fa_active = sa < t.items.len() && !fa_pinned
+    let from_a = ui.clamp01(from.fill_rgba[3u64])
+    let to_a = ui.clamp01(to.fill_rgba[3u64])
+    let vel_a = finite_or_zero(velocity.fill_rgba[3u64])
+    if !fa_pinned && !fa_active && from_a == 0.0 && to_a == 0.0 && vel_a == 0.0 {
+        if t.styling {
+            for k in 0..3u64 {
+                if !t.is_pinned(id, FILL_LANES[k]) { t.drop(id, FILL_LANES[k]) }
+            }
+        }
+        return
+    }
+    if fa_pinned || (!fa_active && from_a == to_a && vel_a == 0.0) {
+        let keep_hold = fa_pinned && to_a == 0.0
+        for k in 0..3u64 {
+            let tc = finite_or_zero(to.fill_rgba[k])
+            t.toward_fill(id, FILL_LANES[k], finite_or_zero(from.fill_rgba[k]),
+                finite_or_zero(velocity.fill_rgba[k]), tc, tc, keep_hold,
+                now, custom, .Auto, 1.0, 0.0)
+        }
+        return
+    }
+    let from_pre = premul_rgba(from.fill_rgba)
+    let vel_pre = premul_velocity(from.fill_rgba, velocity.fill_rgba)
+    let to_pre = premul_rgba(to.fill_rgba)
+    let fa_seed = if fa_active { t.items[sa].s.at(now) } else { ui.motion.Pose { x: from_a, v: vel_a } }
+    let a_seed = if fa_active { ui.clamp01(fa_seed.x) } else { from_a }
+    let da_seed = if fa_active { clamped_vel(fa_seed) } else { vel_a }
+    for k in 0..3u64 {
+        t.toward_fill(id, FILL_LANES[k], from_pre[k], vel_pre[k], to_pre[k],
+            finite_or_zero(to.fill_rgba[k]), false, now, custom, .AutoPremul, a_seed, da_seed)
+    }
+    t.toward(id, .FillAlpha, from_a, vel_a, to_a, now, custom)
+}
+
+@budget(max_heap_allocs: 0)
+fn Tracks.style_change(mut t: Tracks, id: ui.Id, old: ui.Style, next: ui.Style, returning: bool, now: u64) {
+    let opted = returning || next.animate || next.transition is .Curve(_)
+    if !opted {
+        if t.items.len() == 0 { return }
+        let ai = slot(t, id, .Alpha)
+        let keep_enter = ai < t.items.len() && next.fade_enter
+            && !(old.animate || old.transition is .Curve(_))
+            && t.items[ai].s.seg.target == ui.clamp01(next.opacity)
+        if !t.is_pinned(id, .Alpha) && !keep_enter { t.drop(id, .Alpha) }
+        if t.styling {
+            if !t.is_pinned(id, .Radius) { t.drop(id, .Radius) }
+            if !t.is_pinned(id, .Border) { t.drop(id, .Border) }
+            for lane in FILL_LANES {
+                if !t.is_pinned(id, lane) { t.drop(id, lane) }
+            }
+        }
+        return
+    }
+    if returning || old.opacity != next.opacity || slot(t, id, .Alpha) < t.items.len() {
+        t.toward(id, .Alpha, ui.clamp01(old.opacity), 0.0, ui.clamp01(next.opacity), now, next.transition)
+    }
+    if t.styling || old.radius != next.radius || old.border_w != next.border_w || old.bg != next.bg {
+        let still = ui.handoff.StyleTarget { alpha: 0.0 }
+        t.surface_to(id, style_target(old), still, next, now)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn Tracks.surface_at(t: Tracks, id: ui.Id, mut style: ui.Style, now: u64) {
+    style.radius = ui.nonneg_f32(t.value(id, .Radius, style.radius, now).x)
+    style.border_w = ui.nonneg_f32(t.value(id, .Border, style.border_w, now).x)
+    if style.bg is .Some(c) {
+        let n = t.items.len()
+        let sr = slot(t, id, .Red)
+        let sg = slot(t, id, .Green)
+        let sb = slot(t, id, .Blue)
+        let sa = slot(t, id, .FillAlpha)
+        if sr >= n && sg >= n && sb >= n && sa >= n { return }
+        let ca = ui.clamp01(c.a)
+        let a = if sa < n { ui.clamp01(t.items[sa].s.at(now).x) } else { ca }
+        let fa_unpinned = sa < n && !(t.items[sa].pin is .Pinned { .. })
+        if !(a > 0.0) {
+            style.bg = .Some(ui.Color.clear())
+            return
+        }
+        style.bg = .Some(ui.Color {
+            r: unpremul_lane(t, sr, n, c.r, ca, a, fa_unpinned, now)
+            g: unpremul_lane(t, sg, n, c.g, ca, a, fa_unpinned, now)
+            b: unpremul_lane(t, sb, n, c.b, ca, a, fa_unpinned, now)
+            a
+        })
+    }
+}
+
+/// Straight linear RGBA velocity for `id` at `now`, matching `ui.handoff.StyleTarget`.
+@budget(max_heap_allocs: 0)
+fn Tracks.fill_velocity_at(t: Tracks, id: ui.Id, c: ui.Color, now: u64) -> [f32; 4] {
+    let n = t.items.len()
+    let fa_slot = slot(t, id, .FillAlpha)
+    let has_fa = fa_slot < n
+    let fa_unpinned = has_fa && !(t.items[fa_slot].pin is .Pinned { .. })
+    let fa_pose = if has_fa { t.items[fa_slot].s.at(now) } else { ui.motion.Pose { x: 0.0, v: 0.0 } }
+    let da_raw = finite_or_zero(fa_pose.v)
+    let da: f32 = if has_fa { clamped_vel(fa_pose) } else { 0.0 }
+    let a = ui.clamp01(c.a)
+    let straight: [f32; 3] = [finite_or_zero(c.r), finite_or_zero(c.g), finite_or_zero(c.b)]
+    let out: [f32; 4] = [0.0, 0.0, 0.0, da_raw]
+    for k in 0..3u64 {
+        let s_ix = slot(t, id, FILL_LANES[k])
+        if s_ix < n {
+            let it = t.items[s_ix]
+            let dp = finite_or_zero(it.s.at(now).v)
+            if !(it.pin is .AutoPremul) {
+                out[k] = dp
+            } else if a > 0.0 {
+                out[k] = finite_or_zero((dp - straight[k] * da) / a)
+            }
+        } else if fa_unpinned && da != 0.0 && a > 0.0 {
+            out[k] = finite_or_zero((0.0 - straight[k] * da) / a)
+        }
+    }
+    out
+}
+
+/// Leave a final sample for the normal layout/paint/sweep path. A preference
+/// change while in flight must not strand a half-sized box or an exit ghost.
+@budget(max_heap_allocs: 0)
+pub fn Tracks.restrict(mut t: Tracks, pref: ui.MotionPref) {
+    t.pref = pref
+    if pref is .Full { return }
+    for i in 0..t.items.len() {
+        if t.spring(t.items[i].prop) is .None {
+            t.items[i].s = Sprung.rest(t.items[i].s.seg.target)
+        }
+    }
+}
+
+/// How far content hangs past an end when the hand has pulled it `x` past: Apple's rubber band
+/// `(1 - 1 / (0.55 x / d + 1)) d` over the view's height `d`, which it never reaches.
+@budget(max_heap_allocs: 0)
+pub fn rubber(x: f32, d: f32) -> f32 {
+    if !std.f32.is_finite(x) || !(x > 0.0) || !(d > 0.0) { 0.0 }
+    else if !std.f32.is_finite(d) { RUBBER * x }
+    else { (1.0 - 1.0 / (RUBBER * x / d + 1.0)) * d }
+}
+
+/// The pull that hangs content `b` past an end: `rubber`'s inverse.
+@budget(max_heap_allocs: 0)
+pub fn unrubber(b: f32, d: f32) -> f32 {
+    if !std.f32.is_finite(b) || !(b > 0.0) || !(d > 0.0) { 0.0 }
+    else if !std.f32.is_finite(d) { b / RUBBER }
+    else {
+        let denom = 1.0 - b / d
+        if !(denom > 0.001) { b / RUBBER * 1000.0 } else { b / (RUBBER * denom) }
+    }
+}
+
+pub const RUBBER: f32 = 0.55
+
+/// A raw scroll offset as shown: itself within `0..most`, rubber-banded past either end.
+@budget(max_heap_allocs: 0)
+pub fn band(raw: f32, most: f32, d: f32) -> f32 {
+    let hi = ui.nonneg_f32(most)
+    if !std.f32.is_finite(raw) { 0.0 }
+    else if !(d > 0.0) { clamp(raw, hi) }
+    else if raw < 0.0 { 0.0 - rubber(0.0 - raw, d) }
+    else if raw > hi { hi + rubber(raw - hi, d) }
+    else { raw }
+}
+
+/// The raw offset that shows as `y`: `band`'s inverse.
+@budget(max_heap_allocs: 0)
+pub fn unband(y: f32, most: f32, d: f32) -> f32 {
+    let hi = ui.nonneg_f32(most)
+    if !std.f32.is_finite(y) { 0.0 }
+    else if !(d > 0.0) { clamp(y, hi) }
+    else if y < 0.0 { 0.0 - unrubber(0.0 - y, d) }
+    else if y > hi { hi + unrubber(y - hi, d) }
+    else { y }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn clamp(y: f32, most: f32) -> f32 {
+    let hi = ui.nonneg_f32(most)
+    if !(y > 0.0) { 0.0 } else if y > hi { hi } else { y }
+}

@@ -1,0 +1,42 @@
+/// Real vertical font metrics: the seam `HostText` reads from the host (`blood_ui_font_metrics`)
+/// and the deterministic fallback every headless `TextSystem` keeps.
+namespace ui
+
+/// How many `f32` slots `WindowHost.font_metrics` fills: ascent, descent, leading, cap height.
+pub const FONT_METRICS_LEN: u64 = 4u64
+
+/// One face at one size, in points: how far glyphs rise above the baseline (`ascent`) and fall
+/// below it (`descent`, positive), the gap a line adds (`leading`), and a capital's height.
+@derive(Eq, Show, Copy)
+pub struct FontMetrics { ascent: f32, descent: f32, leading: f32, cap_height: f32 }
+
+/// The ratios layout used before real metrics, scaled by `sc` (relative to 13 pt body): a 16 pt
+/// line with its baseline 12 pt below the top. `OutlineText` and headless `HostText` keep these.
+@budget(max_heap_allocs: 0)
+pub fn FontMetrics.fallback(sc: f32) -> ui.FontMetrics {
+    let s = ui.nonneg_f32(sc)
+    ui.FontMetrics { ascent: 12.0 * s, descent: 4.0 * s, leading: 0.0, cap_height: 9.0 * s }
+}
+
+/// Metrics a host reported are usable only when finite, `ascent > 0`, and the rest non-negative.
+@budget(max_heap_allocs: 0)
+pub fn FontMetrics.valid(m: ui.FontMetrics) -> bool {
+    std.f32.is_finite(m.ascent) && std.f32.is_finite(m.descent) && std.f32.is_finite(m.leading)
+        && std.f32.is_finite(m.cap_height) && m.ascent > 0.0 && m.descent >= 0.0
+        && m.leading >= 0.0 && m.cap_height >= 0.0
+}
+
+/// One line's box: ascent + descent + leading.
+@budget(max_heap_allocs: 0)
+pub fn FontMetrics.line_h(m: ui.FontMetrics) -> f32 { m.ascent + m.descent + m.leading }
+
+/// The first baseline below the line top: half the leading, then the ascent.
+@budget(max_heap_allocs: 0)
+pub fn FontMetrics.base(m: ui.FontMetrics) -> f32 { m.leading * 0.5 + m.ascent }
+
+/// Text `w` wide set on `lines` lines (at least one).
+@budget(max_heap_allocs: 0)
+pub fn FontMetrics.ink(m: ui.FontMetrics, w: f32, lines: u64) -> ui.engine.GlyphMetrics {
+    let n: u64 = if lines == 0u64 { 1u64 } else { lines }
+    ui.engine.GlyphMetrics { w, h: m.line_h() * n.to_f32(), base: m.base(), cap: m.cap_height }
+}

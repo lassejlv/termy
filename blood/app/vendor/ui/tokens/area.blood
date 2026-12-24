@@ -1,0 +1,86 @@
+/// A whole-cell integer rectangle (`x..x + w`, `y..y + h`) with origin at the top left.
+namespace ui.tokens
+
+@derive(std.Eq, std.Show, Copy)
+pub struct Area {
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+}
+
+/// Zero-sized rectangle at the origin.
+@inline
+pub fn Area.zero() -> Area { Area { x: 0u16, y: 0u16, w: 0u16, h: 0u16 } }
+
+/// Constructs a rectangle from whole-cell coordinates.
+@inline
+pub fn Area.new(x: u16, y: u16, w: u16, h: u16) -> Area { Area { x, y, w, h } }
+
+/// Whether the rectangle covers zero cells.
+@inline
+pub fn Area.is_empty(a: Area) -> bool { a.w == 0u16 || a.h == 0u16 }
+
+/// Right edge (exclusive), computed in `u64` to avoid `u16` overflow.
+@inline
+pub fn Area.right(a: Area) -> u64 { a.x.to_u64() + a.w.to_u64() }
+
+/// Bottom edge (exclusive), computed in `u64` to avoid `u16` overflow.
+@inline
+pub fn Area.bottom(a: Area) -> u64 { a.y.to_u64() + a.h.to_u64() }
+
+/// Whether cell `(col, row)` lies inside `a`.
+@inline
+pub fn Area.contains(a: Area, col: u64, row: u64) -> bool {
+    col >= a.x.to_u64() && row >= a.y.to_u64() && col < a.right() && row < a.bottom()
+}
+
+/// Returns `a` shrunk by `px` horizontally and `py` vertically on each side, clamping to empty.
+/// If the shifted origin cannot be represented in `u16`, the corresponding extent is clamped to 0.
+pub fn Area.inset(a: Area, px: u16, py: u16) -> Area {
+    let dx: u64 = px.to_u64() * 2u64
+    let dy: u64 = py.to_u64() * 2u64
+    let raw_nx: u64 = a.x.to_u64() + px.to_u64()
+    let raw_ny: u64 = a.y.to_u64() + py.to_u64()
+    let nw: u64 = if raw_nx <= 65535u64 && a.w.to_u64() > dx { a.w.to_u64() - dx } else { 0u64 }
+    let nh: u64 = if raw_ny <= 65535u64 && a.h.to_u64() > dy { a.h.to_u64() - dy } else { 0u64 }
+    let nx: u64 = std.num.min<u64>(raw_nx, 65535u64)
+    let ny: u64 = std.num.min<u64>(raw_ny, 65535u64)
+    Area { x: nx.to_u16(), y: ny.to_u16(), w: nw.to_u16(), h: nh.to_u16() }
+}
+
+/// Intersection of two whole-cell rectangles, or `Area.zero()` when disjoint.
+pub fn Area.intersect(a: Area, b: Area) -> Area {
+    let x0: u64 = std.num.max<u64>(a.x.to_u64(), b.x.to_u64())
+    let y0: u64 = std.num.max<u64>(a.y.to_u64(), b.y.to_u64())
+    let x1: u64 = std.num.min<u64>(a.right(), b.right())
+    let y1: u64 = std.num.min<u64>(a.bottom(), b.bottom())
+    if x1 <= x0 || y1 <= y0 { Area.zero() }
+    else { Area { x: x0.to_u16(), y: y0.to_u16(), w: (x1 - x0).to_u16(), h: (y1 - y0).to_u16() } }
+}
+
+/// Splits `a` horizontally into a left slice of width at most `left_w` and the remaining right slice
+/// after `gap` columns. If the right origin exceeds `u16::MAX`, the right slice is empty so the two
+/// slices stay disjoint.
+pub fn Area.split_left(a: Area, left_w: u16, gap: u16) -> (Area, Area) {
+    let aw: u64 = a.w.to_u64()
+    let lw: u64 = std.num.min<u64>(aw, left_w.to_u64())
+    let skip: u64 = std.num.min<u64>(aw, lw + gap.to_u64())
+    let raw_rx: u64 = a.x.to_u64() + skip
+    let rx: u64 = std.num.min<u64>(raw_rx, 65535u64)
+    let rw: u64 = if raw_rx <= 65535u64 { aw - skip } else { 0u64 }
+    (Area { x: a.x, y: a.y, w: lw.to_u16(), h: a.h }, Area { x: rx.to_u16(), y: a.y, w: rw.to_u16(), h: a.h })
+}
+
+/// Splits `a` vertically into a top slice of height at most `top_h` and the remaining bottom slice
+/// after `gap` rows. If the bottom origin exceeds `u16::MAX`, the bottom slice is empty so the two
+/// slices stay disjoint.
+pub fn Area.split_top(a: Area, top_h: u16, gap: u16) -> (Area, Area) {
+    let ah: u64 = a.h.to_u64()
+    let th: u64 = std.num.min<u64>(ah, top_h.to_u64())
+    let skip: u64 = std.num.min<u64>(ah, th + gap.to_u64())
+    let raw_ry: u64 = a.y.to_u64() + skip
+    let ry: u64 = std.num.min<u64>(raw_ry, 65535u64)
+    let rh: u64 = if raw_ry <= 65535u64 { ah - skip } else { 0u64 }
+    (Area { x: a.x, y: a.y, w: a.w, h: th.to_u16() }, Area { x: a.x, y: ry.to_u16(), w: a.w, h: rh.to_u16() })
+}

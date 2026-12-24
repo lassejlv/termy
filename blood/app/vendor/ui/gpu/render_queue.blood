@@ -1,0 +1,253 @@
+/// The resident resource ledger lives beside the frame buffers. An ImageId
+/// names a logical slot, never a physical allocation. Encoding pins its
+/// generation in the pass graph; submission rechecks the exact generation.
+namespace ui.engine
+
+const FLIGHTS: u64 = 8
+
+@derive(Copy)
+struct NativeFlight { fence: ui.render_plan.Fence, token: u64 }
+
+pub struct RenderQueue {
+    plan: ui.render_plan.RenderPlan
+    priv leases: ui.render_plan.LeaseTracker
+    priv slots: Vec<Option<ui.render_plan.Texture>>
+    priv native: Vec<NativeFlight>
+    error: Option<ui.render_plan.PlanError> = .None
+    /// Sticky failure from `plan_frame` so a partial built plan cannot be submitted until rebuilt.
+    priv build_error: Option<ui.render_plan.PlanError> = .None
+    /// The flush built this plan itself from FrameBuffers a renderer wrote directly. It is
+    /// dropped after the flush, so the next direct frame plans its own external textures.
+    priv auto_plan: bool = false
+}
+
+pub fn RenderQueue.new(device_gen: u64) -> RenderQueue {
+    let slots = ui.MAX_EXTERNAL.to_u64()
+    RenderQueue {
+        // Once per (layer, slot), plus color, atlas, two backdrops,
+        // two glass passes, two glyph batches and present.
+        plan: ui.render_plan.RenderPlan { device_gen, passes: Vec.with_capacity(2 * slots + 9) }
+        leases: ui.render_plan.LeaseTracker.new(slots * (FLIGHTS + 1), FLIGHTS, slots * FLIGHTS)
+        slots: Vec.filled(slots + 1, Option<ui.render_plan.Texture>.None)
+        native: Vec.with_capacity(FLIGHTS)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RenderQueue.bind_external(mut q: RenderQueue, slot: ui.ExternalSlot) -> Option<ui.render_plan.Texture> {
+    if ui.ExternalSlot.new(slot.raw) is .None { return .None }
+    let texture = q.leases.bind(slot.raw, q.plan.device_gen)?
+    q.slots[slot.raw.to_u64()] = .Some(texture)
+    .Some(texture)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RenderQueue.retire_external(mut q: RenderQueue, texture: ui.render_plan.Texture) -> bool {
+    if !q.leases.retire(texture) { return false }
+    q.slots[texture.slot.to_u64()] = .None
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RenderQueue.reclaim_external(mut q: RenderQueue) -> Option<ui.render_plan.Texture> {
+    q.leases.reclaim()
+}
+
+@budget(max_heap_allocs: 0)
+fn append_pass(mut q: RenderQueue, pass: ui.render_plan.Pass) -> ui.render_plan.PassId {
+    let index = q.plan.passes.len().to_u32()
+    q.plan.passes.push(pass)
+    ui.render_plan.PassId { index }
+}
+
+/// The base layer feeds the overlay's backdrop, including its text and
+/// external scenes. Imported textures are already single-sample colors.
+@budget(max_heap_allocs: 0)
+fn layer(mut q: RenderQueue, fb: FrameBuffers, bit: u8, input: ui.render_plan.PassId,
+    atlas: ui.render_plan.PassId) -> ui.render_plan.PassId fails { ui.render_plan.PlanError } {
+    let color = input
+    if (fb.glass_layers & bit) != 0 {
+        let backdrop = append_pass(mut q, .Backdrop(color))
+        color = append_pass(mut q, .Glass { color, backdrop })
+    }
+    let used: u64 = 0
+    for im in fb.images {
+        if ((im.flags & QUAD_OVERLAY) != 0) != (bit == 2) || (im.image & ui.IMAGE_EXTERNAL) == 0 { continue }
+        let raw = im.image ^ ui.IMAGE_EXTERNAL
+        if raw == 0 || raw > ui.MAX_EXTERNAL { fail ui.render_plan.PlanError.StaleTexture }
+        let mask = 1u64 << (raw.to_u64() - 1)
+        if (used & mask) != 0 { continue }
+        let .Some(texture) = q.slots[raw.to_u64()] else { fail ui.render_plan.PlanError.StaleTexture }
+        color = append_pass(mut q, .External { color, texture })
+        used |= mask
+    }
+    if (fb.glyph_layers & bit) != 0 {
+        color = append_pass(mut q, .Glyphs { color, atlas })
+    }
+    color
+}
+
+@budget(max_heap_allocs: 0)
+fn RenderQueue.build(mut q: RenderQueue, fb: FrameBuffers) fails { ui.render_plan.PlanError } {
+    q.plan.passes.clear()
+    let base = append_pass(mut q, .Color)
+    let atlas = if fb.glyph_layers == 0 { base } else { append_pass(mut q, .Atlas) }
+    let under = layer(mut q, fb, 1, base, atlas)?
+    let over = layer(mut q, fb, 2, under, atlas)?
+    let _ = append_pass(mut q, .Present(over))
+    ui.render_plan.validate(q.plan, q.leases)?
+}
+
+@budget(max_heap_allocs: 0)
+fn RenderQueue.plan_from(mut q: RenderQueue, fb: FrameBuffers) {
+    let err: Option<ui.render_plan.PlanError> = match (try q.build(fb)) {
+        .Ok(_) => .None
+        .Err(err) => .Some(err)
+    }
+    q.build_error = err
+    q.error = err
+}
+
+/// Also available to renderers writing FrameBuffers directly. Never rewrite
+/// the generation of an already encoded frame at flush time.
+@budget(max_heap_allocs: 0)
+pub fn ShellCore.plan_frame(mut c: ShellCore) {
+    c.gpu.plan_from(c.fb)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RenderQueue.submit(mut q: RenderQueue) -> ui.render_plan.Fence fails { ui.render_plan.PlanError } {
+    if q.build_error is .Some(err) {
+        q.error = .Some(err)
+        fail err
+    }
+    match (try ui.render_plan.submit(mut q.leases, q.plan)) {
+        .Ok(fence) => {
+            q.error = .None
+            fence
+        }
+        .Err(err) => {
+            q.error = .Some(err)
+            fail err
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RenderQueue.complete(mut q: RenderQueue, fence: ui.render_plan.Fence) -> bool {
+    ui.render_plan.complete(mut q.leases, fence)
+}
+
+/// The native submission carrying `token` finished: complete exactly its own fence. A
+/// later completion cannot release an earlier submission; unknown tokens are inert.
+@budget(max_heap_allocs: 0)
+pub fn RenderQueue.land(mut q: RenderQueue, token: u64) -> bool {
+    let n = q.native.len()
+    for i in 0..n {
+        if q.native[i].token == token {
+            let fence = q.native[i].fence
+            let k = i
+            while k + 1 < n {
+                q.native.swap(k, k + 1)
+                k += 1
+            }
+            q.native.truncate(n - 1)
+            return q.complete(fence)
+        }
+    }
+    false
+}
+
+/// The native renderer retains the sampled generation (Metal command
+/// buffer ownership, D3D12 fences). Check each token independently on the
+/// UI thread.
+@budget(max_heap_allocs: 0)
+priv fn RenderQueue.drain(mut q: RenderQueue, handle: u64) needs { ui.WindowHost } {
+    let i: u64 = 0
+    while i < q.native.len() {
+        let token = q.native[i].token
+        if ui.WindowHost.gpu_fence(handle, token) == 0 { let _ = q.land(token) } else { i += 1 }
+    }
+    while q.reclaim_external() is .Some(_) {}
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RenderQueue.retire_slot(mut q: RenderQueue, slot: ui.ExternalSlot) -> bool {
+    if ui.ExternalSlot.new(slot.raw) is .None { return false }
+    if q.slots[slot.raw.to_u64()] is .Some(old) {
+        return q.retire_external(old)
+    }
+    true
+}
+
+namespace ui
+
+/// Update metadata only after the host accepts the replacement. Draining
+/// leaves room for all live slots plus every in-flight older generation.
+@budget(max_heap_allocs: 0)
+fn Window.replace_slot(mut sh: Window, slot: ExternalSlot, bound: bool) -> bool needs { WindowHost } {
+    if ExternalSlot.new(slot.raw) is .None { return false }
+    if !sh.core.gpu.retire_slot(slot) { return false }
+    let handle = sh.core.host_handle()
+    sh.core.gpu.drain(handle)
+    !bound || sh.core.gpu.bind_external(slot) is .Some(_)
+}
+
+namespace ui.engine
+
+/// Submit the encoded plan, or plan FrameBuffers a renderer wrote directly. A failed
+/// auto-plan is dropped at once so it never wedges the next flush.
+@budget(max_heap_allocs: 0)
+pub fn ShellCore.begin_frame(mut c: ShellCore) -> Option<ui.render_plan.Fence> {
+    let own = c.gpu.plan.passes.len() == 0
+    if own { c.plan_frame() }
+    c.gpu.set_auto(own)
+    match (try c.gpu.submit()) {
+        .Ok(fence) => .Some(fence)
+        .Err(_) => {
+            if own { c.gpu.end_auto() }
+            .None
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn RenderQueue.set_auto(mut q: RenderQueue, own: bool) {
+    q.auto_plan = own
+}
+
+@budget(max_heap_allocs: 0)
+fn RenderQueue.end_auto(mut q: RenderQueue) {
+    if q.auto_plan {
+        q.plan.passes.clear()
+        q.build_error = .None
+    }
+    q.auto_plan = false
+}
+
+namespace ui
+
+@budget(max_heap_allocs: 0)
+fn Window.begin_gpu(mut sh: Window) -> Option<ui.render_plan.Fence> needs { WindowHost } {
+    let handle = sh.core.host_handle()
+    sh.core.gpu.drain(handle)
+    sh.core.begin_frame()
+}
+
+namespace ui.engine
+
+/// Settle a submission once the host presented it. `prev` is the host's latest token
+/// before `present_frame`: a dropped frame leaves it unchanged and owns no GPU work, so
+/// its fence completes now instead of aliasing (and outliving) an earlier submission.
+@budget(max_heap_allocs: 0)
+pub fn RenderQueue.settle(mut q: RenderQueue, fence: ui.render_plan.Fence, prev: u64, token: u64) {
+    if token == 0 || token == prev { let _ = q.complete(fence) }
+    else { q.native.push(NativeFlight { fence, token }) }
+    q.end_auto()
+}
+
+@budget(max_heap_allocs: 0)
+fn RenderQueue.finish(mut q: RenderQueue, handle: u64, fence: ui.render_plan.Fence, prev: u64) needs { ui.WindowHost } {
+    let token = ui.WindowHost.gpu_fence(handle, 0)
+    q.settle(fence, prev, token)
+}

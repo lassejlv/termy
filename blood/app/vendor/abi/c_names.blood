@@ -1,0 +1,148 @@
+/// The C half of a declaration's name: legal non-keyword identifiers, exported symbols, and the
+/// `extern service` op binding attributes (`@symbol`, `@extern`, `@c_symbol`) `compiler/check/foreign.blood` reads.
+namespace abi
+
+priv fn is_c_keyword(name: str) -> bool {
+    match name {
+        "alignas" | "alignof" | "asm" | "auto" | "bool" | "break" | "case" | "char" | "const"
+        | "constexpr" | "continue" | "default" | "do" | "double" | "else" | "enum"
+        | "extern" | "false" | "float" | "for" | "goto" | "if" | "inline" | "int"
+        | "long" | "nullptr" | "register" | "restrict" | "return" | "short" | "signed"
+        | "sizeof" | "static" | "static_assert" | "struct" | "switch" | "thread_local"
+        | "true" | "typedef" | "typeof" | "typeof_unqual" | "union" | "unsigned"
+        | "void" | "volatile" | "while"
+        | "_Alignas" | "_Alignof" | "_Atomic" | "_BitInt" | "_Bool" | "_Complex"
+        | "_Decimal128" | "_Decimal32" | "_Decimal64"
+        | "_Float16" | "_Float32" | "_Float64" | "_Float128" | "_Float32x" | "_Float64x"
+        | "_Generic" | "_Imaginary" | "_Noreturn" | "_Pragma" | "_Static_assert"
+        | "_Thread_local" => true
+        _ => false
+    }
+}
+
+/// Names the C standard headers every generated bridge includes already declare. A generated
+/// declaration that spelled one would collide with `<stddef.h>` / `<stdint.h>`: `NULL`,
+/// `offsetof`, `size_t`, `ptrdiff_t`, and the fixed/least/fast pointer and integer names.
+priv fn is_c_standard_name(name: str) -> bool {
+    match name {
+        "NULL" | "offsetof" | "size_t" | "ptrdiff_t" | "wchar_t" | "max_align_t" | "nullptr_t"
+        | "int8_t" | "int16_t" | "int32_t" | "int64_t"
+        | "uint8_t" | "uint16_t" | "uint32_t" | "uint64_t"
+        | "int_least8_t" | "int_least16_t" | "int_least32_t" | "int_least64_t"
+        | "uint_least8_t" | "uint_least16_t" | "uint_least32_t" | "uint_least64_t"
+        | "int_fast8_t" | "int_fast16_t" | "int_fast32_t" | "int_fast64_t"
+        | "uint_fast8_t" | "uint_fast16_t" | "uint_fast32_t" | "uint_fast64_t"
+        | "intptr_t" | "uintptr_t" | "intmax_t" | "uintmax_t"
+        | "INT8_MIN" | "INT8_MAX" | "UINT8_MAX" | "INT16_MIN" | "INT16_MAX" | "UINT16_MAX"
+        | "INT32_MIN" | "INT32_MAX" | "UINT32_MAX" | "INT64_MIN" | "INT64_MAX" | "UINT64_MAX"
+        | "INT_LEAST8_MIN" | "INT_LEAST8_MAX" | "UINT_LEAST8_MAX"
+        | "INT_LEAST16_MIN" | "INT_LEAST16_MAX" | "UINT_LEAST16_MAX"
+        | "INT_LEAST32_MIN" | "INT_LEAST32_MAX" | "UINT_LEAST32_MAX"
+        | "INT_LEAST64_MIN" | "INT_LEAST64_MAX" | "UINT_LEAST64_MAX"
+        | "INT_FAST8_MIN" | "INT_FAST8_MAX" | "UINT_FAST8_MAX"
+        | "INT_FAST16_MIN" | "INT_FAST16_MAX" | "UINT_FAST16_MAX"
+        | "INT_FAST32_MIN" | "INT_FAST32_MAX" | "UINT_FAST32_MAX"
+        | "INT_FAST64_MIN" | "INT_FAST64_MAX" | "UINT_FAST64_MAX"
+        | "INTPTR_MIN" | "INTPTR_MAX" | "UINTPTR_MAX" | "INTMAX_MIN" | "INTMAX_MAX" | "UINTMAX_MAX"
+        | "PTRDIFF_MIN" | "PTRDIFF_MAX" | "SIZE_MAX" | "SIG_ATOMIC_MIN" | "SIG_ATOMIC_MAX"
+        | "WCHAR_MIN" | "WCHAR_MAX" | "WINT_MIN" | "WINT_MAX"
+        | "INT8_C" | "INT16_C" | "INT32_C" | "INT64_C" | "INTMAX_C"
+        | "UINT8_C" | "UINT16_C" | "UINT32_C" | "UINT64_C" | "UINTMAX_C" => true
+        _ => false
+    }
+}
+
+priv fn is_ascii_ident(name: str) -> bool {
+    if name.len == 0 { return false }
+    let first = name.byte(0)
+    if !(std.text.is_ascii_alpha(first) || first == 95) { return false }
+    for i in 1..name.len {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == 95) { break false }
+    } else { true }
+}
+
+priv fn c_ident_ok(name: str) -> bool {
+    is_ascii_ident(name) && !is_c_keyword(name) && !is_c_standard_name(name)
+}
+
+/// Validate an exported C file-scope symbol name, rejecting invalid identifiers, C keywords and
+/// standard-header names, `main`, `environ`, and leading-underscore names reserved at file scope
+/// by ISO C §7.1.3 (including `__blood_*`).
+priv fn export_symbol(name: str) -> str fails { std.meta.Refused } {
+    if !c_ident_ok(name) || name == "main" || name == "environ" || name.starts_with("_") {
+        fail refuse(name, "exported symbol `${name}` is not a legal non-reserved C identifier")
+    }
+    name.clone()
+}
+
+priv enum OpBinding {
+    Plain { sym: str }
+    Address { sym: str }
+}
+
+@derive(Copy)
+priv enum BindingKind { Plain, Address }
+
+priv fn is_objc_attr(name: str) -> bool { name == "objc" || name == "objc_super" || name == "objc_class" }
+priv fn is_symbol_attr(s: std.meta.Schema, by: std.meta.Def) -> bool {
+    if by.id == s.trait_def.id { return true }
+    let info = std.meta.def_info(s, by)
+    info.name == "symbol" || info.name == "extern" || info.name == "c_symbol" || info.path == "abi.C"
+}
+
+/// Records one written C binding into `binding`, stripping `c_symbol:` / `objc:` / `indirect:`
+/// prefixes from `foreign.blood` and refusing a second, conflicting binding on the same op.
+priv fn record_op_binding(op_name: str, mut binding: Option<OpBinding>, written: str, default_kind: BindingKind) fails { std.meta.Refused } {
+    let next_sym: str = written.clone()
+    let kind: BindingKind = default_kind
+    if written.starts_with("c_symbol:") {
+        next_sym = written[9u64..written.len].clone()
+        kind = BindingKind.Address
+    } else if written.starts_with("objc:") || written.starts_with("objc_super:") || written.starts_with("objc_class:") {
+        fail refuse(op_name, "Objective-C binding `${written}` has no plain C11 extern prototype")
+    } else if written.starts_with("indirect:") {
+        fail refuse(op_name, "`@indirect` binding has no named C11 extern symbol")
+    }
+    if next_sym == "" { fail refuse(op_name, "C symbol attribute cannot be empty") }
+    if binding is .Some(_) { fail refuse(op_name, "conflicting C symbol attributes on `${op_name}`") }
+    binding = .Some(match kind {
+        BindingKind.Plain => OpBinding.Plain { sym: next_sym }
+        BindingKind.Address => OpBinding.Address { sym: next_sym }
+    })
+}
+
+/// Extract an `extern service` op's C symbol strictly from recognized binding attributes,
+/// ignoring unrelated string attributes (such as `@doc("...")` or `@deprecated("...")`), // kaizen:allow-compat
+/// rejecting `@objc*` and `@indirect`, and recognizing `@c_symbol("name")` address bindings.
+priv fn op_binding(s: std.meta.Schema, op: std.meta.OpSig) -> OpBinding fails { std.meta.Refused } {
+    let binding: Option<OpBinding> = Option.None
+    if op.symbol is .Some(written) {
+        record_op_binding(op.sig.name, mut binding, written, BindingKind.Plain)?
+    }
+    for a in op.attrs {
+        let aname = std.meta.def_info(s, a.by).name
+        if is_objc_attr(aname) {
+            fail refuse(op.sig.name, "`@${aname}` Objective-C bindings have no plain C11 extern prototype")
+        }
+        if aname == "indirect" {
+            fail refuse(op.sig.name, "`@indirect` function-pointer call has no named C11 extern symbol")
+        }
+        let is_c_symbol_attr = aname == "c_symbol"
+        if !is_c_symbol_attr && !is_symbol_attr(s, a.by) { continue }
+        let allow_unnamed = aname == "symbol" || aname == "extern" || is_c_symbol_attr
+        let default_kind = if is_c_symbol_attr { BindingKind.Address } else { BindingKind.Plain }
+        for arg in a.args {
+            if arg.key == "symbol" || (allow_unnamed && arg.key == "") {
+                let std.meta.AttrValue.Str { value } = arg.value else {
+                    fail refuse(op.sig.name, "C symbol attribute requires a string value")
+                }
+                record_op_binding(op.sig.name, mut binding, value, default_kind)?
+            }
+        }
+    }
+    let chosen: OpBinding = binding ?? OpBinding.Plain { sym: op.sig.name.clone() }
+    let sym: str = match chosen { OpBinding.Plain { sym } => sym, OpBinding.Address { sym } => sym }
+    if !c_ident_ok(sym) { fail refuse(op.sig.name, "C symbol `${sym}` is not a valid C identifier") }
+    chosen
+}

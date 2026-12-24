@@ -1,0 +1,40 @@
+/// Shared packed 16-byte terminal cell-lane constants (`a` = glyph | attr | width | flags,
+/// `b` = fg | bg), color tags, and SGR attribute bits. Single source of truth for `pkg/terminal`,
+/// `pkg/tui`, and `pkg/ui` `CellFrame`.
+namespace ui.tokens
+
+pub const CELL_GLYPH_MASK: u64 = 0xffff_ffff
+pub const CELL_POOLED: u32 = 0x8000_0000
+pub const CELL_ATTR_SHIFT: u64 = 32
+pub const CELL_ATTR_MASK: u64 = 0xffff_0000_0000
+pub const CELL_WIDTH_SHIFT: u64 = 48
+pub const CELL_WIDTH_MASK: u64 = 3
+pub const CELL_FLAGS_SHIFT: u64 = 50
+
+/// A blank cell in the default style: a space one column wide (`cell_a(32, 0, 1)`).
+pub const CELL_BLANK: u64 = 0x0001_0000_0000_0020
+
+/// Packed color tag bits in the high byte of each 32-bit `fg`/`bg` lane (`0` is terminal default).
+pub const COLOR_TAG_DEFAULT: u32 = 0
+pub const COLOR_TAG_ANSI: u32 = 1
+pub const COLOR_TAG_PALETTE: u32 = 2
+pub const COLOR_TAG_RGB: u32 = 3
+
+/// SGR attribute bitmask inside the 16-bit attribute lane.
+pub const ATTR_BOLD: u16 = 1
+pub const ATTR_DIM: u16 = 2
+pub const ATTR_ITALIC: u16 = 4
+pub const ATTR_UNDERLINE: u16 = 8
+pub const ATTR_BLINK: u16 = 16
+pub const ATTR_REVERSE: u16 = 32
+pub const ATTR_HIDDEN: u16 = 64
+pub const ATTR_STRIKE: u16 = 128
+pub const ATTR_UNDERCURL: u16 = 256
+pub const ATTR_OVERLINE: u16 = 512
+
+/// Packs lane `a` from a scalar (or pooled index), already-shifted `attr_bits`, and `width`,
+/// masking each input to its lane (`CELL_GLYPH_MASK`, `CELL_ATTR_MASK`, `CELL_WIDTH_MASK`).
+@inline
+pub fn cell_a(glyph: u64, attr_bits: u64, width: u64) -> u64 {
+    (glyph & CELL_GLYPH_MASK) | (attr_bits & CELL_ATTR_MASK) | ((width & CELL_WIDTH_MASK) << CELL_WIDTH_SHIFT)
+}

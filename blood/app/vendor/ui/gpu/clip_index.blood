@@ -1,0 +1,110 @@
+/// The frame's clip interner: an open-addressed index from a `ClipRect`'s exact bits to its first
+/// slot in `FrameBuffers.clips`, so `encode_gpu` dedupes thousands of rounded clips in O(1) each
+/// instead of rescanning the table. Slots carry the frame generation, so starting a frame costs one
+/// increment, never a sweep, and a warm frame allocates nothing.
+namespace ui.engine
+
+/// Index slots: a power of two at least twice `MAX_CLIPS`, so a full clip table still probes short.
+pub const CLIP_INDEX_SLOTS: u64 = 32_768u64
+
+/// Generation-stamped slots: `(gen << 32) | clip slot`; a slot from another generation is empty.
+pub struct ClipIndex {
+    slots: Vec<u64> = []
+    gen: u32 = 0u32
+}
+
+/// A sized, empty index (`CLIP_INDEX_SLOTS` slots, 256 KiB).
+pub fn ClipIndex.new() -> ui.engine.ClipIndex {
+    ui.engine.ClipIndex { slots: Vec.filled(ui.engine.CLIP_INDEX_SLOTS, 0u64), gen: 1u32 }
+}
+
+/// Size an unsized index before the zero-allocation encoder runs.
+pub fn ClipIndex.ensure(mut ix: ui.engine.ClipIndex) {
+    if ix.slots.len() >= ui.engine.CLIP_INDEX_SLOTS { return }
+    ix.slots = Vec.filled(ui.engine.CLIP_INDEX_SLOTS, 0u64)
+    ix.gen = 1u32
+}
+
+/// Starts a new frame: every slot of the previous generation reads as empty.
+@budget(max_heap_allocs: 0)
+pub fn ClipIndex.reset(mut ix: ui.engine.ClipIndex) {
+    if ix.gen == std.u32.MAX {
+        for slot in mut ix.slots { slot = 0u64 }
+        ix.gen = 1u32
+    } else {
+        ix.gen = ix.gen + 1u32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn same_f32x4_bits(a: simd<f32, 4>, b: simd<f32, 4>) -> bool {
+    let x = std.simd.f32x4.to_array(a)
+    let y = std.simd.f32x4.to_array(b)
+    x[0u64].to_bits() == y[0u64].to_bits()
+        && x[1u64].to_bits() == y[1u64].to_bits()
+        && x[2u64].to_bits() == y[2u64].to_bits()
+        && x[3u64].to_bits() == y[3u64].to_bits()
+}
+
+@budget(max_heap_allocs: 0)
+fn same_clip_bits(a: ui.engine.ClipRect, b: ui.engine.ClipRect) -> bool {
+    same_f32x4_bits(a.rect, b.rect) && same_f32x4_bits(a.radii, b.radii)
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+fn clip_hash(c: ui.engine.ClipRect) -> u64 {
+    let r = std.simd.f32x4.to_array(c.rect)
+    let q = std.simd.f32x4.to_array(c.radii)
+    let h: u64 = 0x9E37_79B9_7F4A_7C15u64
+    for i in 0u64..4u64 {
+        h = (h ^ r[i].to_bits().to_u64()) * 0xBF58_476D_1CE4_E5B9u64
+        h = (h ^ q[i].to_bits().to_u64()) * 0x94D0_49BB_1331_11EBu64
+    }
+    h ^ (h >> 31u64)
+}
+
+/// Where `c`'s probe ends: `(slot, Some(clip index))` when this frame already holds it, else the
+/// empty slot to claim. The index never fills (at most `MAX_CLIPS` live entries).
+@budget(max_heap_allocs: 0)
+priv fn ClipIndex.probe(ix: ui.engine.ClipIndex, clips: Vec<ui.engine.ClipRect>, c: ui.engine.ClipRect) -> (u64, Option<u32>) {
+    if ix.slots.len() == 0u64 { return (0u64, .None) }
+    let mask = ix.slots.len() - 1u64
+    let tag = ix.gen.to_u64() << 32u64
+    loop (p: u64 = clip_hash(c) & mask, steps: u64 = 0u64) {
+        let v = ix.slots[p]
+        if (v & 0xFFFF_FFFF_0000_0000u64) != tag || steps > mask { break (p, .None) }
+        let at = v & 0xFFFF_FFFFu64
+        if at < clips.len() && same_clip_bits(clips[at], c) { break (p, .Some(at.to_u32())) }
+        continue((p + 1u64) & mask, steps + 1u64)
+    }
+}
+
+/// Records `clips[at]` as the first slot holding its bits, unless an earlier slot already does.
+@budget(max_heap_allocs: 0)
+pub fn ClipIndex.seed(mut ix: ui.engine.ClipIndex, clips: Vec<ui.engine.ClipRect>, at: u64) {
+    if ix.slots.len() == 0u64 || at >= clips.len() { return }
+    let (p, found) = ix.probe(clips, clips[at])
+    if found is .None { ix.slots[p] = (ix.gen.to_u64() << 32u64) | at }
+}
+
+/// The slot of `c` in `clips`, appending it on first sight; `MAX_CLIPS` when the table is full
+/// (fail closed). An unsized index falls back to the linear scan with the same answers.
+@budget(max_heap_allocs: 0)
+pub fn ClipIndex.intern(mut ix: ui.engine.ClipIndex, mut clips: Vec<ui.engine.ClipRect>, c: ui.engine.ClipRect) -> u32 {
+    if ix.slots.len() == 0u64 {
+        for i in 0..clips.len() {
+            if same_clip_bits(clips[i], c) { return i.to_u32() }
+        }
+        if clips.len() >= ui.engine.MAX_CLIPS { return ui.engine.MAX_CLIPS.to_u32() }
+        clips.push(c)
+        return (clips.len() - 1u64).to_u32()
+    }
+    let (p, found) = ix.probe(clips, c)
+    if found is .Some(at) { return at }
+    if clips.len() >= ui.engine.MAX_CLIPS { return ui.engine.MAX_CLIPS.to_u32() }
+    let at = clips.len()
+    clips.push(c)
+    ix.slots[p] = (ix.gen.to_u64() << 32u64) | at
+    at.to_u32()
+}

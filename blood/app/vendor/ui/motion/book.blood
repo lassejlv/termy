@@ -1,0 +1,108 @@
+/// The springs `draw` asked for by name. `draw` cannot keep anything itself, so the book remembers
+/// where each number was and how fast it was moving, and travels with whichever `View` draws next.
+/// A draw that counts ends in `commit`, one that failed or runs again in `undo`, and what a probe did
+/// is undone when the next draw takes the book.
+namespace ui.engine
+
+struct NamedSpring {
+    id: ui.Id
+    track: ui.motion.Track
+    /// `track` before the last draw that asked, or `.None` if that draw made the spring.
+    before: Option<ui.motion.Track> = .None
+    /// The last draw that asked.
+    seen: u64 = 0
+}
+
+pub struct SpringBook {
+    items: Vec<ui.engine.NamedSpring> = []
+    pref: ui.MotionPref = ui.MotionPref.Full
+    /// This draw only looks for who answers an input: it retargets nothing, and nothing it adds stays.
+    probing: bool = false
+    /// Counts draws, so a spring the last one left out can be told apart, and the book in use from the others.
+    draw: u64 = 0
+    /// Where the next spring asked for should be: a draw mostly asks in the order the last one did.
+    next: u64 = 0
+    /// Whether the last committed draw left a spring short of its target, so `draw` has to run again.
+    moving: bool = false
+    /// Whether a spring moved since the last frame shown, and whether one moved in that frame.
+    moved: bool = false
+    slid: bool = false
+}
+
+@budget(max_heap_allocs: 0)
+fn SpringBook.begin(mut b: ui.engine.SpringBook) {
+    b.draw = b.draw.wrapping_add(1u64)
+    b.next = 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn SpringBook.find(b: ui.engine.SpringBook, id: ui.Id) -> Option<u64> {
+    if b.next < b.items.len() && b.items[b.next].id == id { return .Some(b.next) }
+    for i in 0..b.items.len() { if b.items[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The spring `id` at `now_ns`, on its way to `target`. A new one starts there. The first ask of
+/// a draw sets the target; a second one with the same name only reads it.
+fn SpringBook.at(mut b: ui.engine.SpringBook, id: ui.Id, target: f32, token: ui.motion.Token, now_ns: u64) -> f32 {
+    let i = match b.find(id) {
+        .Some(i) => i
+        .None => {
+            b.items.push(ui.engine.NamedSpring { id, track: ui.motion.Track.rest(target), seen: b.draw })
+            b.items.len() - 1
+        }
+    }
+    b.next = i + 1
+    if !b.probing && b.items[i].seen != b.draw {
+        b.items[i].seen = b.draw
+        b.items[i].before = .Some(b.items[i].track)
+        b.items[i].track.aim(target, token, b.pref, now_ns)
+    }
+    b.items[i].track.sample(now_ns).x
+}
+
+/// Keeps what the draw at `now_ns` asked for and drops the springs it left out.
+@budget(max_heap_allocs: 0)
+fn SpringBook.commit(mut b: ui.engine.SpringBook, now_ns: u64) {
+    let draw = b.draw
+    b.items.retain { s => s.seen == draw }
+    b.moved = b.moved || b.moving
+    b.moving = false
+    for s in b.items {
+        if s.track.is_active(now_ns) { b.moving = true }
+        // One that went straight there was never moving.
+        if s.before is .Some(track) && track.sample(now_ns).x != s.track.sample(now_ns).x { b.moved = true }
+    }
+    // Past undoing.
+    b.begin()
+}
+
+/// Tells whether the frame now being shown moved a spring.
+@budget(max_heap_allocs: 0)
+fn SpringBook.show(mut b: ui.engine.SpringBook) -> bool {
+    b.slid = b.moved
+    b.moved = false
+    b.slid
+}
+
+/// Whether a spring moved in the last frame shown, or has since.
+@budget(max_heap_allocs: 0)
+fn SpringBook.slides(b: ui.engine.SpringBook) -> bool { b.moved || b.slid }
+
+/// Puts the springs back as they were before a draw that was thrown away.
+@budget(max_heap_allocs: 0)
+fn SpringBook.undo(mut b: ui.engine.SpringBook) {
+    // Not the book in use, and counting a draw would make it look like it.
+    if b.draw == 0 { return }
+    let draw = b.draw
+    b.items.retain { s => s.seen != draw || s.before is .Some(_) }
+    for s in mut b.items { if s.seen == draw && s.before is .Some(track) { s.track = track } }
+    // Only once.
+    b.begin()
+}
+
+/// Moves springs started before the host's clock was known onto it.
+@budget(max_heap_allocs: 0)
+fn SpringBook.rebase(mut b: ui.engine.SpringBook, now_ns: u64) {
+    for s in mut b.items { s.track.rebase(now_ns) }
+}

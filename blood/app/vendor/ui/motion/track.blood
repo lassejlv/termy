@@ -1,0 +1,498 @@
+/// Pure, allocation-free 4-axis motion algebra over `ui.motion.{Spring, Token, Pose, Segment}`:
+/// curves (`Curve`, `Channel`, `Phase`, `Pair`), deterministic time (`Clock`), domain-separated
+/// handoff identity (`Scope`), space/stacking axes (`Space`, `Stacking`, `Motion`), scroll-driven
+/// sticky clamping (`StickyOptions`, `StickyPose`, `sticky_clamp`), monotonic stepping
+/// (`rate_step`), and closed-form scalar tracks (`Track`, `TrackState`). Stays strictly below
+/// `ui.engine` with zero ambient capabilities.
+namespace ui.motion
+
+priv const CLOCK_SCALE_ONE: u64 = 1000
+/// Upper bound on `Clock.scale_milli` (100x speed).
+pub const CLOCK_MAX_SCALE_MILLI: u32 = 100_000
+/// Default settle tolerance for `Track.retarget` and `Track.shift`.
+pub const DEFAULT_TOLERANCE: f32 = 0.001
+priv const SCOPE_SALT: str = "ui.motion.Scope.v1"
+priv const SCOPE_MIX: u64 = 0x9E3779B97F4A7C15u64
+priv const NS_PER_S_F32: f32 = 1_000_000_000.0
+priv const NS_PER_S_F64: f64 = 1_000_000_000.0
+priv const MAX_U64_F64: f64 = 1.844674407370955e19
+
+@budget(max_heap_allocs: 0)
+priv fn finite_or(v: f32, fallback: f32) -> f32 { if std.f32.is_finite(v) { v } else { fallback } }
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_scale(scale_milli: u32) -> u32 {
+    if scale_milli > CLOCK_MAX_SCALE_MILLI { CLOCK_MAX_SCALE_MILLI } else { scale_milli }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_range(v: f32, min: f32, max: f32) -> f32 {
+    let min_ok = std.f32.is_finite(min)
+    let max_ok = std.f32.is_finite(max)
+    if min_ok && max_ok {
+        let a = if min <= max { min } else { max }
+        let b = if min <= max { max } else { min }
+        if v < a { a } else if v > b { b } else { v }
+    } else if min_ok && v < min { min } else if max_ok && v > max { max } else { v }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fallback_curve(fallback: Option<Spring>) -> Curve {
+    match fallback { .Some(s) => .Spring(s), .None => .Snap }
+}
+
+/// Property family governing reduced-motion and `snap_over` policy.
+/// Under `MotionPref.Reduced`, `Fade`, `Scroll`, and `Reveal` keep their curve while `Geometry`
+/// snaps except for `.Clamp`. Only `Geometry` is subject to `Motion.snap_over`.
+@derive(Eq, Show, Copy)
+pub enum Channel {
+    /// Position, size, or transform geometry.
+    Geometry
+    /// Opacity and color cross-fades.
+    Fade
+    /// Scroll offset and inertia motion.
+    Scroll
+    /// Progressive clip or mask reveals (such as streaming text).
+    Reveal
+}
+
+/// Direction of a presence transition.
+@derive(Eq, Show, Copy)
+pub enum Phase {
+    /// Appearing or expanding.
+    Enter
+    /// Leaving or collapsing.
+    Exit
+}
+
+/// How a scalar moves toward its target.
+@derive(Eq, Show, Copy)
+pub enum Curve {
+    /// Inherit the ambient or scope default spring for this property.
+    Inherit
+    /// Land on the target immediately without falling back to an ambient spring.
+    Snap
+    /// Closed-form perceptual spring (`ui.motion.Spring`).
+    Spring(Spring)
+    /// Monotonic, velocity-less rate limit in units/second; non-finite or `<= 0.0` snaps.
+    Rate(f32)
+    /// Instant clamp to `[min, max]`.
+    Clamp { min: f32, max: f32 }
+}
+
+/// Resolves `c` against `pref`, `channel`, and optional ambient `fallback` spring. `Instant`
+/// snaps all animating curves while preserving `.Clamp` bounds. `Reduced` keeps `.Spring`,
+/// `.Rate`, `.Clamp`, and `fallback` for `Fade`, `Scroll`, and `Reveal` channels, snapping
+/// `Geometry` except `.Clamp`. `Full` resolves `.Inherit` to `fallback` (or `.Snap`).
+@budget(max_heap_allocs: 0)
+pub fn Curve.resolve(c: Curve, pref: ui.MotionPref, channel: Channel, fallback: Option<Spring>) -> Curve {
+    match pref {
+        ui.MotionPref.Instant => match c { .Clamp { min, max } => .Clamp { min, max }, _ => .Snap }
+        ui.MotionPref.Reduced => {
+            match channel {
+                .Fade | .Scroll | .Reveal => match c { .Inherit => fallback_curve(fallback), _ => c }
+                .Geometry => match c { .Clamp { min, max } => .Clamp { min, max }, _ => .Snap }
+            }
+        }
+        ui.MotionPref.Full => match c { .Inherit => fallback_curve(fallback), _ => c }
+    }
+}
+
+/// Separate enter and exit curves for presence transitions.
+@derive(Eq, Show, Copy)
+pub struct Pair { enter: Curve = .Inherit, exit: Curve = .Inherit }
+
+/// Uses `c` for both entering and exiting transitions.
+@budget(max_heap_allocs: 0)
+pub fn Pair.both(c: Curve) -> Pair { Pair { enter: c, exit: c } }
+
+/// Builds an enter/exit pair from a motion `Token`.
+@budget(max_heap_allocs: 0)
+pub fn Pair.from_token(t: Token) -> Pair { Pair { enter: .Spring(t.enter), exit: .Spring(t.exit) } }
+
+/// Selects the enter or exit curve for `phase`.
+@budget(max_heap_allocs: 0)
+pub fn Pair.curve(p: Pair, phase: Phase) -> Curve {
+    match phase { .Enter => p.enter, .Exit => p.exit }
+}
+
+/// Explicit deterministic time driver supporting pause, slow-mo/fast-forward, and single-frame
+/// stepping with zero global wall-clock state and an exact sub-nanosecond fractional remainder.
+@derive(Eq, Show, Copy)
+pub struct Clock {
+    priv now_ns: u64 = 0
+    priv paused: bool = false
+    priv scale_milli: u32 = 1000
+    priv raw_last_ns: u64 = 0
+    priv has_raw: bool = false
+    priv frac_rem: u64 = 0
+}
+
+/// Creates a running `1x` clock positioned at `now_ns`.
+@budget(max_heap_allocs: 0)
+pub fn Clock.new(now_ns: u64) -> Clock { Clock { now_ns } }
+
+@budget(max_heap_allocs: 0)
+priv fn clock_saturate(mut c: Clock) -> u64 { c.now_ns = std.u64.MAX; c.frac_rem = 0; c.now_ns }
+
+/// Feeds a monotonic raw host timestamp `raw_ns` and returns the updated `c.now_ns`.
+/// The first call anchors `raw_last_ns` without advancing; backward timestamps do not rewind;
+/// paused or zero-scale clocks track `raw_last_ns` without advancing `now_ns`.
+@budget(max_heap_allocs: 0)
+pub fn Clock.advance(mut c: Clock, raw_ns: u64) -> u64 {
+    if !c.has_raw { c.raw_last_ns = raw_ns; c.has_raw = true; return c.now_ns }
+    if raw_ns <= c.raw_last_ns { return c.now_ns }
+    let raw_dt: u64 = raw_ns - c.raw_last_ns
+    c.raw_last_ns = raw_ns
+    if c.paused || c.scale_milli == 0 { return c.now_ns }
+    let scale: u64 = clamp_scale(c.scale_milli).to_u64()
+    let q: u64 = raw_dt / CLOCK_SCALE_ONE
+    let r: u64 = raw_dt % CLOCK_SCALE_ONE
+    // `r <= 999`, `scale <= 100_000`, `frac_rem <= 999`, so `rem_num <= 99_900_999`.
+    let rem_num: u64 = r * scale + c.frac_rem
+    let carry: u64 = rem_num / CLOCK_SCALE_ONE
+    let next_rem: u64 = rem_num % CLOCK_SCALE_ONE
+    if q > std.u64.MAX / scale { return clock_saturate(mut c) }
+    let whole: u64 = q * scale
+    if whole > std.u64.MAX - carry { return clock_saturate(mut c) }
+    let scaled: u64 = whole + carry
+    if scaled > std.u64.MAX - c.now_ns { return clock_saturate(mut c) }
+    c.now_ns = c.now_ns + scaled
+    c.frac_rem = next_rem
+    c.now_ns
+}
+
+/// Explicitly advances `c.now_ns` by `dt_ns` (saturating at `u64.MAX`), even while paused.
+@budget(max_heap_allocs: 0)
+pub fn Clock.step(mut c: Clock, dt_ns: u64) -> u64 {
+    if dt_ns > std.u64.MAX - c.now_ns { return clock_saturate(mut c) }
+    c.now_ns = c.now_ns + dt_ns
+    c.now_ns
+}
+
+/// Pauses the clock; subsequent `advance` calls still track raw timestamps without jumping.
+@budget(max_heap_allocs: 0)
+pub fn Clock.pause(mut c: Clock) { c.paused = true }
+
+/// Resumes the clock at its current `scale_milli`.
+@budget(max_heap_allocs: 0)
+pub fn Clock.resume(mut c: Clock) { c.paused = false }
+
+/// Toggles between paused and running.
+@budget(max_heap_allocs: 0)
+pub fn Clock.toggle(mut c: Clock) { c.paused = !c.paused }
+
+/// Sets the playback speed in thousandths (`1000` = `1x`, `0` = halted), clamped to `100_000`.
+@budget(max_heap_allocs: 0)
+pub fn Clock.set_scale(mut c: Clock, scale_milli: u32) { c.scale_milli = clamp_scale(scale_milli) }
+
+/// Current scaled motion timestamp in nanoseconds.
+@budget(max_heap_allocs: 0)
+pub fn Clock.now_ns(c: Clock) -> u64 { c.now_ns }
+
+/// True while the clock is explicitly paused.
+@budget(max_heap_allocs: 0)
+pub fn Clock.is_paused(c: Clock) -> bool { c.paused }
+
+/// Playback speed in thousandths (`1000` = `1x`, `0` = halted).
+@budget(max_heap_allocs: 0)
+pub fn Clock.scale_milli(c: Clock) -> u32 { c.scale_milli }
+
+/// True when `advance` cannot progress (`paused` or `scale_milli == 0`).
+@budget(max_heap_allocs: 0)
+pub fn Clock.is_frozen(c: Clock) -> bool { c.paused || c.scale_milli == 0 }
+
+/// Domain-separated identity namespace preventing unrelated lists from colliding on shared IDs.
+@derive(Eq, Hash, Show, Copy)
+pub struct Scope { priv bits: u64 }
+
+/// Derives a top-level scope from `name` under the `ui.motion.Scope.v1` domain salt.
+@budget(max_heap_allocs: 0)
+pub fn Scope.new(name: str) -> Scope { Scope { bits: ui.key(SCOPE_SALT).child(name).bits } }
+
+/// Derives a nested child scope under `s`.
+@budget(max_heap_allocs: 0)
+pub fn Scope.child(s: Scope, name: str) -> Scope {
+    let base = if s.bits == 0 { ui.key(SCOPE_SALT) } else { ui.Id { bits: s.bits } }
+    Scope { bits: base.child(name).bits }
+}
+
+/// Maps `id` into scope `s`. Preserves `ui.NO_KEY`; otherwise returns a non-zero ID distinct from `id`.
+@budget(max_heap_allocs: 0)
+pub fn Scope.qualify(s: Scope, id: ui.Id) -> ui.Id {
+    if id == ui.NO_KEY { return ui.NO_KEY }
+    let mixed: u64 = std.rand.splitmix_mix(std.u64.rotate_left(s.bits, 17) ^ std.rand.splitmix_mix(id.bits ^ SCOPE_MIX))
+    let safe: u64 = if mixed == 0 { 1 } else { mixed }
+    let out: u64 = if safe == id.bits { if safe == std.u64.MAX { 1 } else { safe + 1 } } else { safe }
+    ui.Id { bits: out }
+}
+
+/// Derives a scoped `ui.Id` directly from `name` (equivalent to `s.qualify(ui.key(name))`).
+@budget(max_heap_allocs: 0)
+pub fn Scope.key(s: Scope, name: str) -> ui.Id { s.qualify(ui.key(name)) }
+
+/// Whether motion runs strictly at presentation time or animates layout box geometry.
+@derive(Eq, Show, Copy)
+pub enum Space {
+    /// Presentation-only (FLIP/GPU); layout does not re-run.
+    Paint
+    /// Animates layout box size, pushing siblings.
+    Flow
+}
+
+/// Stacking and scroll-pinning placement for a node.
+@derive(Eq, Show, Copy)
+pub enum Stacking {
+    /// Normal in-flow placement.
+    Local
+    /// Pinned at `top` once scrolled past, ramping shadow/fade opacity over `fade` points.
+    Sticky { top: f32, fade: f32 }
+    /// Floating overlay above local content.
+    Overlay
+}
+
+/// Composable motion description combining curve, presence, space, stacking, fade, and handoff axes.
+@derive(Copy)
+pub struct Motion {
+    curve: Curve = .Inherit
+    presence: Pair = Pair {}
+    space: Space = .Paint
+    stacking: Stacking = .Local
+    fade_enter: bool = false
+    fade_exit: bool = false
+    enter_offset_y: f32 = 0.0
+    shared: ui.Id = ui.NO_KEY
+    snap_over: f32 = 0.0
+}
+
+/// Resolves the effective curve for `m`, picking `m.presence` when non-`.Inherit` (else `m.curve`),
+/// snapping geometry transitions (other than `.Clamp`, which is already instant and bounds-preserving)
+/// whose `|delta|` exceeds a positive finite `m.snap_over`. `MotionPref.Instant` also preserves `.Clamp`.
+@budget(max_heap_allocs: 0)
+pub fn Motion.resolve(m: Motion, pref: ui.MotionPref, channel: Channel, phase: Phase, delta: f32, fallback: Option<Spring>) -> Curve {
+    let pc = m.presence.curve(phase)
+    let resolved = Curve.resolve(if pc is .Inherit { m.curve } else { pc }, pref, channel, fallback)
+    if resolved is .Clamp { min: _, max: _ } { return resolved }
+    if (channel is .Geometry) && std.f32.is_finite(m.snap_over) && m.snap_over > 0.0 && delta.abs() > m.snap_over {
+        return .Snap
+    }
+    resolved
+}
+
+/// Inputs to `sticky_clamp` for a section spanning `[top_y, bottom_y]` against `stack_top`.
+@derive(Eq, Show, Copy)
+pub struct StickyOptions {
+    top_y: f32 = 0.0
+    bottom_y: f32 = 0.0
+    stack_top: f32 = 0.0
+    header_height: f32 = 0.0
+    fade_distance: f32 = 0.0
+    min_remaining: f32 = 0.0
+}
+
+/// Output of `sticky_clamp` for a section header pinned inside a scroll viewport.
+@derive(Eq, Show, Copy)
+pub struct StickyPose { active: bool = false, offset_y: f32 = 0.0, shadow_alpha: f32 = 0.0 }
+
+/// Computes pinned sticky header geometry for `options`. Non-finite inputs return an inactive `StickyPose`.
+@budget(max_heap_allocs: 0)
+pub fn sticky_clamp(options: StickyOptions) -> StickyPose {
+    if !std.f32.is_finite(options.top_y) || !std.f32.is_finite(options.bottom_y) || !std.f32.is_finite(options.stack_top)
+        || !std.f32.is_finite(options.header_height) || !std.f32.is_finite(options.fade_distance) || !std.f32.is_finite(options.min_remaining) {
+        return StickyPose {}
+    }
+    let header_h = ui.nonneg_f32(options.header_height)
+    let min_rem = ui.nonneg_f32(options.min_remaining)
+    if !(options.top_y < options.stack_top && options.bottom_y - options.stack_top > min_rem) { return StickyPose {} }
+    let push: f32 = options.bottom_y - (options.stack_top + header_h)
+    let offset_y: f32 = if push < 0.0 && std.f32.is_finite(push) { push } else { 0.0 }
+    let shadow_alpha: f32 = if options.fade_distance > 0.0 { ui.clamp01((options.stack_top - options.top_y) / options.fade_distance) } else { 1.0 }
+    StickyPose { active: true, offset_y, shadow_alpha }
+}
+
+/// Advances `current` monotonically toward `target` at `rate_per_second` units/second over `dt_seconds`.
+/// Non-finite or `<= 0.0` `rate_per_second` snaps to `target`; `dt_seconds <= 0.0` (or `NaN`) returns `current`.
+@budget(max_heap_allocs: 0)
+pub fn rate_step(current: f32, target: f32, rate_per_second: f32, dt_seconds: f32) -> f32 {
+    if !std.f32.is_finite(target) { return finite_or(current, 0.0) }
+    if !std.f32.is_finite(current) || !std.f32.is_finite(rate_per_second) || !(rate_per_second > 0.0) { return target }
+    if !(dt_seconds > 0.0) { return current }
+    if !std.f32.is_finite(dt_seconds) { return target }
+    let diff: f64 = target.to_f64() - current.to_f64()
+    let step: f64 = rate_per_second.to_f64() * dt_seconds.to_f64()
+    if !std.f64.is_finite(step) || step >= diff.abs() { return target }
+    (if diff > 0.0 { current.to_f64() + step } else { current.to_f64() - step }).to_f32()
+}
+
+/// Active closed-form segment backing a `Track`.
+@derive(Copy)
+pub enum TrackState {
+    /// Settled at the stored finite value with zero velocity.
+    Rest(f32)
+    /// Closed-form spring segment active on `[start_ns, end_ns)`.
+    Sprung { seg: Segment, start_ns: u64, end_ns: u64 }
+    /// Constant-rate linear ramp active on `[start_ns, end_ns)` at `rate` units/second.
+    Linear { from: f32, to: f32, rate: f32, start_ns: u64, end_ns: u64 }
+}
+
+/// Standalone closed-form scalar driven by any `Curve` and sampled at `now_ns`.
+@derive(Copy)
+pub struct Track { priv state: TrackState = .Rest(0.0) }
+
+/// Builds a closed-form spring segment and settle time (seconds) bounded below `MAX_SETTLE`.
+/// Falls back to progressively shorter critically damped segments when the initial envelope does
+/// not settle before `MAX_SETTLE`; non-positive or non-finite `tolerance` uses `DEFAULT_TOLERANCE`.
+@budget(max_heap_allocs: 0)
+pub fn bounded_spring(s: Spring, from: f32, velocity: f32, target: f32, tolerance: f32) -> (Segment, f32) {
+    let safe_tol: f32 = if std.f32.is_finite(tolerance) && tolerance > 0.0 { tolerance } else { DEFAULT_TOLERANCE }
+    let seg = segment(s, from, velocity, target)
+    let settle = settle_after(seg, safe_tol)
+    if settle < MAX_SETTLE { return (seg, settle) }
+    let base: f32 = if std.f32.is_finite(s.duration) && s.duration > 0.01 {
+        if s.duration < 0.25 { s.duration } else { 0.25 }
+    } else { 0.25 }
+    loop (dur: f32 = base, tries: u64 = 0) {
+        let bseg = segment(Spring { duration: dur, bounce: 0.0 }, from, velocity, target)
+        let bsettle = settle_after(bseg, safe_tol)
+        if bsettle < MAX_SETTLE || tries >= 6 || dur <= 0.002 { break (bseg, bsettle) }
+        else { continue(dur * 0.5, tries + 1) }
+    }
+}
+
+/// Creates a track resting at `x` (non-finite `x` maps to `0.0`).
+@budget(max_heap_allocs: 0)
+pub fn Track.rest(x: f32) -> Track { Track { state: .Rest(finite_or(x, 0.0)) } }
+
+/// Immediately sets `t` to rest at `x`; ignores non-finite `x` without poisoning state.
+@budget(max_heap_allocs: 0)
+pub fn Track.snap(mut t: Track, x: f32) {
+    if std.f32.is_finite(x) { t.state = .Rest(x) }
+}
+
+/// Retargets `t` toward `target` using `curve`, preserving exact mid-flight `Pose` at `now_ns`.
+@budget(max_heap_allocs: 0)
+pub fn Track.retarget(mut t: Track, target: f32, curve: Curve, now_ns: u64, tolerance: f32 = DEFAULT_TOLERANCE) {
+    if !std.f32.is_finite(target) { return }
+    let cur = t.sample(now_ns)
+    t.start_from(cur, target, curve, now_ns, tolerance)
+}
+
+/// Displaces `t`'s position at `now_ns` by `delta` while preserving its velocity, returning
+/// toward `t.target()` using `curve`. Ignores non-finite `delta` (or overflow) without poisoning state.
+@budget(max_heap_allocs: 0)
+pub fn Track.shift(mut t: Track, delta: f32, curve: Curve, now_ns: u64, tolerance: f32 = DEFAULT_TOLERANCE) {
+    if !std.f32.is_finite(delta) { return }
+    let cur = t.sample(now_ns)
+    let shifted = cur.x + delta
+    if !std.f32.is_finite(shifted) { return }
+    t.start_from(Pose { x: shifted, v: cur.v }, t.target(), curve, now_ns, tolerance)
+}
+
+/// Starts `t` from `from` (`Pose { x, v }`) toward `target` using `curve` at `now_ns` (for flings/handoffs).
+/// Callers should resolve `.Inherit` via `Curve.resolve` first; unresolved `.Inherit` behaves as `.Snap`.
+@budget(max_heap_allocs: 0)
+pub fn Track.start_from(mut t: Track, from: Pose, target: f32, curve: Curve, now_ns: u64, tolerance: f32 = DEFAULT_TOLERANCE) {
+    if !std.f32.is_finite(target) { return }
+    let fx = finite_or(from.x, t.target())
+    let fv = finite_or(from.v, 0.0)
+    match curve {
+        .Inherit | .Snap => t.state = .Rest(target)
+        .Clamp { min, max } => t.state = .Rest(clamp_range(target, min, max))
+        .Rate(r) => {
+            if !std.f32.is_finite(r) || !(r > 0.0) || fx == target { t.state = .Rest(target); return }
+            let span_f: f64 = ((target.to_f64() - fx.to_f64()).abs() / r.to_f64()) * NS_PER_S_F64
+            let span_ns: u64 = if !std.f64.is_finite(span_f) || span_f >= MAX_U64_F64 { std.u64.MAX }
+                else if span_f <= 0.0 { 0 } else {
+                    let whole = span_f.to_u64()
+                    if whole.to_f64() < span_f && whole < std.u64.MAX { whole + 1 } else { whole }
+                }
+            let end_ns: u64 = ui.sat_add_u64(now_ns, span_ns)
+            t.state = if span_ns == 0 || end_ns <= now_ns { .Rest(target) } else { .Linear { from: fx, to: target, rate: r, start_ns: now_ns, end_ns } }
+        }
+        .Spring(s) => {
+            let (seg, settle) = bounded_spring(s, fx, fv, target, tolerance)
+            let span_ns: u64 = if settle > 0.0 && std.f32.is_finite(settle) { (settle.to_f64() * NS_PER_S_F64).to_u64() } else { 0 }
+            let end_ns: u64 = ui.sat_add_u64(now_ns, span_ns)
+            t.state = if span_ns == 0 || end_ns <= now_ns { .Rest(seg.target) } else { .Sprung { seg, start_ns: now_ns, end_ns } }
+        }
+    }
+}
+
+/// Points `t` at `target` as a number that belongs to no node: `token.enter` on the way up,
+/// `token.exit` on the way down, and straight there when `pref` snaps geometry. Asking for the
+/// target it already has, or for one that is not finite, changes nothing, unless `pref` now snaps it.
+@budget(max_heap_allocs: 0)
+fn Track.aim(mut t: Track, target: f32, token: Token, pref: ui.MotionPref, now_ns: u64) {
+    let goal = finite_or(target, t.target())
+    let rising = goal > t.target()
+    let curve = Curve.resolve(.Spring(if rising { token.enter } else { token.exit }), pref, .Geometry, .None)
+    if goal == t.target() && !(curve is .Snap && t.is_active(now_ns)) { return }
+    // As near as `eps_of` asks: 1/1000 of a fraction, 1/100 pt of a length.
+    let span = (goal - t.sample(now_ns).x).abs()
+    t.retarget(goal, curve, now_ns, (span * 0.001).min(0.01))
+}
+
+/// Starts `t` at `now_ns` if it started at time zero, before the host's clock was known.
+@budget(max_heap_allocs: 0)
+fn Track.rebase(mut t: Track, now_ns: u64) {
+    match t.state {
+        .Rest(_) => {}
+        .Sprung { seg, start_ns, end_ns } => {
+            if start_ns == 0 { t.state = .Sprung { seg, start_ns: now_ns, end_ns: ui.sat_add_u64(end_ns, now_ns) } }
+        }
+        .Linear { from, to, rate, start_ns, end_ns } => {
+            if start_ns == 0 { t.state = .Linear { from, to, rate, start_ns: now_ns, end_ns: ui.sat_add_u64(end_ns, now_ns) } }
+        }
+    }
+}
+
+/// Samples the exact closed-form `Pose` of `t` at `now_ns`.
+@budget(max_heap_allocs: 0)
+pub fn Track.sample(t: Track, now_ns: u64) -> Pose {
+    match t.state {
+        .Rest(x) => Pose { x, v: 0.0 }
+        .Sprung { seg, start_ns, end_ns } => {
+            if now_ns >= end_ns { Pose { x: seg.target, v: 0.0 } }
+            else if now_ns <= start_ns { Pose { x: seg.x0, v: seg.v0 } }
+            else { pose(seg, (now_ns - start_ns).to_f32() / NS_PER_S_F32) }
+        }
+        .Linear { from, to, rate, start_ns, end_ns } => {
+            if !std.f32.is_finite(rate) || !(rate > 0.0) { Pose { x: to, v: 0.0 } }
+            else if now_ns <= start_ns { Pose { x: from, v: 0.0 } }
+            else if end_ns < std.u64.MAX && now_ns >= end_ns { Pose { x: to, v: 0.0 } }
+            else {
+                let elapsed_s: f64 = (now_ns - start_ns).to_f64() / NS_PER_S_F64
+                let diff: f64 = to.to_f64() - from.to_f64()
+                let step: f64 = rate.to_f64() * elapsed_s
+                let x: f32 = if !std.f64.is_finite(step) || step >= diff.abs() { to }
+                    else { finite_or((if diff > 0.0 { from.to_f64() + step } else { from.to_f64() - step }).to_f32(), to) }
+                Pose { x, v: 0.0 }
+            }
+        }
+    }
+}
+
+/// True while `t` has not yet reached its settle timestamp at `now_ns`.
+/// Note: when `now_ns == end_ns == u64.MAX`, returns `false` even if a saturated `.Linear` ramp stays clamped at `elapsed_s * rate`.
+@budget(max_heap_allocs: 0)
+pub fn Track.is_active(t: Track, now_ns: u64) -> bool { now_ns < t.end_ns() }
+
+/// Target value `t` is moving toward or resting at.
+@budget(max_heap_allocs: 0)
+pub fn Track.target(t: Track) -> f32 {
+    match t.state {
+        .Rest(x) => x
+        .Sprung { seg, start_ns: _, end_ns: _ } => seg.target
+        .Linear { from: _, to, rate: _, start_ns: _, end_ns: _ } => to
+    }
+}
+
+/// Timestamp at which `t` settles, or `0` when already at rest.
+@budget(max_heap_allocs: 0)
+pub fn Track.end_ns(t: Track) -> u64 {
+    match t.state {
+        .Rest(_) => 0
+        .Sprung { seg: _, start_ns: _, end_ns } => end_ns
+        .Linear { from: _, to: _, rate: _, start_ns: _, end_ns } => end_ns
+    }
+}

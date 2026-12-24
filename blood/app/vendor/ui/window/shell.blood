@@ -1,0 +1,1384 @@
+/// In-process cross-platform `ui.engine.Backend` (`ui.Window`) over `ui.WindowHost`:
+/// capability-gated FFI wrappers, synchronous modal live-resize polling via `std.hot`,
+/// coalesced accessibility staging, and zero-alloc stack-array FFI arguments.
+namespace ui
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_min_pt(v: f32) -> f32 {
+    let pos = ui.nonneg_f32(v)
+    if pos > 16384.0 { 16384.0 } else { pos }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_open_dim(dim: f32, min_pt: f32) -> u64 {
+    let base = clamp_min_pt(dim)
+    let min_c = clamp_min_pt(min_pt)
+    let want = if min_c > base { min_c } else { base }
+    let floor_u = want.to_u64()
+    if floor_u.to_f32() < want { floor_u + 1u64 } else { floor_u }
+}
+
+/// Single cross-platform `ui.engine.Backend` targeting `ui.WindowHost`.
+pub struct Window {
+    core: ui.engine.ShellCore
+    mode: ui.SurfaceMode
+    caps: ui.Capabilities
+    last_gpu_us: u64
+    last_tris: u64
+    last_icons: u64
+    last_strokes: u64
+    a11y_nodes: Vec<ui.engine.A11yNode>
+    a11y_removed: Vec<u64>
+    a11y_bytes: Vec<u8>
+    a11y_focus: u64
+    a11y_focus_changed: bool
+    a11y_dirty: bool
+    /// Active pointer cursor shape applied to the native host (starts at `Default`).
+    cursor: ui.PointerCursor
+    /// Monotonic revision bumped whenever `Window.font` binds or rebinds a face slot,
+    /// keying `HostText` so `HostMemo` caches `FACE_USER` labels and invalidates on rebind.
+    fontset_rev: u64
+    /// Persistent hot-box slot for synchronous live-resize state: holds a `Vec<LiveRelayoutBox>`
+    /// (one entry for `poll_window`, or every parked window during multi-window live resize),
+    /// kept empty with retained capacity between calls so warm polls allocate nothing.
+    live_box: u64
+    /// Projected logical-point overlay hit rects staged for `WindowHost.set_overlay_hits`
+    /// (`0..overlay_hits_blocking` are `blocks_input: true` containers; the rest are interactive).
+    overlay_hits: Vec<ui.engine.ClipRect> = []
+    /// Prefix length of `overlay_hits` belonging to `blocks_input: true` containers.
+    overlay_hits_blocking: u64 = 0u64
+    /// Pending upload to `WindowHost.set_overlay_hits` on the next onscreen flush.
+    overlay_hits_dirty: bool = false
+    /// True once `WindowHost.set_overlay_hits` has succeeded (or been skipped during a dirty onscreen flush for hosts without `CAP_LAYER_OVERLAY`; stays false while staging is skipped).
+    overlay_hits_synced: bool = false
+    /// Internal to `pkg/ui`: skips `core.encode` in `Backend.present` while inside
+    /// `Scene.step_host_deferred` or `Scene.step_host_with_deferred`.
+    priv defer_encode: bool = false
+    /// True when the latest onscreen `present_frame` carried bit 0 (`active`); unaffected by offscreen submits.
+    priv last_onscreen_active: bool = false
+}
+
+priv fn new_window_shell(move core: ui.engine.ShellCore, mode: ui.SurfaceMode, caps: ui.Capabilities) -> ui.Window {
+    let handle = core.host_handle()
+    let live_box = if handle == 0u64 { 0u64 } else { std.hot.box_new<Vec<LiveRelayoutBox>>(Vec.with_capacity<LiveRelayoutBox>(1u64)) }
+    ui.Window {
+        core: move core
+        mode
+        caps
+        last_gpu_us: 0u64
+        last_tris: 0u64
+        last_icons: 0u64
+        last_strokes: 0u64
+        a11y_nodes: []
+        a11y_removed: []
+        a11y_bytes: []
+        a11y_focus: 0u64
+        a11y_focus_changed: false
+        a11y_dirty: false
+        cursor: ui.PointerCursor.Default
+        fontset_rev: 0u64
+        live_box
+    }
+}
+
+/// A windowless `Window` for headless tests: encodes frames into `core.fb` without calling `WindowHost`.
+pub fn Window.headless(theme: ui.tokens.Theme) -> ui.Window {
+    ui.Window.headless_with(theme, ui.SurfaceMode.Standard {}, ui.Capabilities.none())
+}
+
+/// A windowless `Window` with explicit `mode` and `caps` for multi-window, HUD, and capability tests.
+pub fn Window.headless_with(theme: ui.tokens.Theme, mode: ui.SurfaceMode, caps: ui.Capabilities) -> ui.Window {
+    new_window_shell(ui.engine.ShellCore.new(0u64, theme), mode, caps)
+}
+
+/// Opens a native or offscreen surface configured by `mode` (`!sh.is_open()` on failure / capacity full).
+pub fn Window.open(w: f32, h: f32, title: str, theme: ui.tokens.Theme, mode: ui.SurfaceMode) -> ui.Window needs { ui.WindowHost } {
+    let (raw_min_w, raw_min_h) = mode.min_size_pt()
+    let min_w = clamp_min_pt(raw_min_w)
+    let min_h = clamp_min_pt(raw_min_h)
+    let has_min = min_w > 0.0 || min_h > 0.0
+    let open_w = clamp_open_dim(w, min_w)
+    let open_h = clamp_open_dim(h, min_h)
+    let defer_show = has_min && !mode.starts_hidden() && !(mode is ui.SurfaceMode.Headless)
+    let raw_bits = mode.open_bits() | (if defer_show { ui.WINDOW_START_HIDDEN } else { 0u64 })
+    let bytes = ui.engine.shell_bytes(title)
+    let caps = ui.host_capabilities()
+    let core = ui.engine.ShellCore.open_host(open_w, open_h, bytes.view_of(), raw_bits, theme)
+    let handle = core.host_handle()
+    let sh = new_window_shell(move core, mode, caps)
+    if handle != 0u64 && has_min {
+        let _ = sh.set_min_size(min_w, min_h)
+    }
+    if handle != 0u64 && defer_show {
+        sh.set_visible(true)
+    }
+    sh
+}
+
+/// Adopts an existing live host handle into a fresh `Window` (`!sh.is_open()` when `handle == 0`
+/// or `WindowHost.adopt` rejects it). Reapplies `theme` and `mode`'s minimum size without
+/// reshowing or repositioning the surface; `fontset_rev` restarts at `0`, so callers rerun
+/// `Window.font` setup on adopt.
+pub fn Window.adopt(handle: u64, theme: ui.tokens.Theme, mode: ui.SurfaceMode) -> ui.Window needs { ui.WindowHost } {
+    let core = ui.engine.ShellCore.adopt_host(handle, theme)
+    let sh = new_window_shell(move core, mode, ui.host_capabilities())
+    if sh.is_open() {
+        let _ = sh.set_theme(theme)
+        let (raw_min_w, raw_min_h) = mode.min_size_pt()
+        let min_w = clamp_min_pt(raw_min_w)
+        let min_h = clamp_min_pt(raw_min_h)
+        let _ = sh.set_min_size(min_w, min_h)
+    }
+    sh
+}
+
+/// Retires in-flight live-frame bindings and drops the thread-pinned live-relayout box.
+@budget(max_heap_allocs: 0)
+priv fn retire_live_state(mut sh: ui.Window) {
+    sh.core.fb.retire_live()
+    if sh.live_box != 0u64 {
+        std.hot.box_drop<Vec<LiveRelayoutBox>>(sh.live_box)
+        sh.live_box = 0u64
+    }
+}
+
+/// Detaches this window from its live host without closing it, returning the handle for a later
+/// `Window.adopt` (or `0` when headless). Retires in-flight frame buffers and drops the
+/// live-relayout box; `fontset_rev` and per-window staging restart on adopt.
+@budget(max_heap_allocs: 0)
+pub fn Window.detach(move sh: ui.Window) -> u64 {
+    let s = move sh
+    retire_live_state(mut s)
+    s.core.detach_host()
+}
+
+/// Whether this shell holds a live non-zero native host handle.
+@budget(max_heap_allocs: 0)
+pub fn Window.is_open(sh: ui.Window) -> bool { sh.core.is_open() }
+
+/// Read-only view of the opaque generation-tagged host handle (`0` when headless or closed).
+@budget(max_heap_allocs: 0)
+pub fn Window.host_handle(sh: ui.Window) -> u64 { sh.core.host_handle() }
+
+/// Whether this shell's host advertises capability bit `bit` (`CAP_*`).
+@budget(max_heap_allocs: 0)
+pub fn Window.has_cap(sh: ui.Window, bit: u64) -> bool { sh.caps.has(bit) }
+
+/// Shows or hides the window.
+@budget(max_heap_allocs: 0)
+pub fn Window.set_visible(mut sh: ui.Window, visible: bool) needs { ui.WindowHost } {
+    if sh.core.host_handle() != 0u64 { let _ = ui.WindowHost.set_visible(sh.core.host_handle(), ui.engine.shell_flag(visible)) }
+}
+
+/// Updates the native window title (clamped to 255 UTF-8 bytes); false when closed or rejected.
+pub fn Window.set_title(sh: ui.Window, title: str) -> bool needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 { return false }
+    let bytes = ui.engine.shell_bytes(title)
+    ui.WindowHost.set_title(sh.core.host_handle(), bytes.view_of()) == 1u64
+}
+
+/// Updates the window's theme and syncs native chrome appearance; returns `true` when the native host applied it.
+@budget(max_heap_allocs: 0)
+pub fn Window.set_theme(mut sh: ui.Window, theme: ui.tokens.Theme) -> bool needs { ui.WindowHost } {
+    sh.core.theme = theme
+    let h = sh.core.host_handle()
+    if h == 0u64 { return false }
+    ui.WindowHost.set_theme(h, ui.engine.shell_flag(theme is ui.tokens.Theme.Light)) == 1u64
+}
+
+/// Sets the window stacking level (`WindowLevel`); false when closed or rejected.
+@budget(max_heap_allocs: 0)
+pub fn Window.set_window_level(mut sh: ui.Window, level: ui.WindowLevel) -> bool needs { ui.WindowHost } {
+    sh.core.host_handle() != 0u64 && ui.WindowHost.set_window_level(sh.core.host_handle(), level.bits()) == 1u64
+}
+
+/// Updates logical viewport size in points.
+@budget(max_heap_allocs: 0)
+pub fn Window.set_logical_size(mut sh: ui.Window, w_pt: u32, h_pt: u32) needs { ui.WindowHost } {
+    if sh.core.host_handle() != 0u64 && w_pt >= 10u32 && h_pt >= 10u32 {
+        ui.WindowHost.set_logical_size(sh.core.host_handle(), w_pt, h_pt)
+    }
+}
+
+/// Sets the window's minimum content size in logical points (`0.0` = unconstrained along that axis).
+@budget(max_heap_allocs: 0)
+pub fn Window.set_min_size(mut sh: ui.Window, min_w_pt: f32, min_h_pt: f32) -> bool needs { ui.WindowHost } {
+    sh.core.host_handle() != 0u64
+        && ui.WindowHost.set_min_size(sh.core.host_handle(), clamp_min_pt(min_w_pt), clamp_min_pt(min_h_pt)) == 1u64
+}
+
+/// Sets the window's pointer cursor shape (`PointerCursor`), skipping FFI when unchanged.
+/// Returns `true` when applied (or already active on an open window), `false` when closed
+/// or rejected by the host.
+@budget(max_heap_allocs: 0)
+pub fn Window.set_cursor(mut sh: ui.Window, cursor: ui.PointerCursor) -> bool needs { ui.WindowHost } {
+    let handle = sh.core.host_handle()
+    if handle == 0u64 { return false }
+    if sh.cursor == cursor { return true }
+    let ok = ui.WindowHost.set_cursor(handle, cursor.raw()) == 1u64
+    if ok { sh.cursor = cursor }
+    ok
+}
+
+/// Enqueues a `HostEvent` on this window's thread-safe inbox and wakes `poll`.
+@budget(max_heap_allocs: 0)
+pub fn Window.post_event(sh: ui.Window, kind: u32, mods: u32, a: i32, b: i32) -> bool needs { ui.WindowHost } {
+    sh.core.host_handle() != 0u64 && ui.WindowHost.post_event(sh.core.host_handle(), kind.to_u64(), mods.to_u64(), a.to_i64(), b.to_i64()) == 1u64
+}
+
+/// Owned one-shot read-readiness watcher for a POSIX file descriptor registered via `Window.watch_fd`.
+/// Not `Copy`, representing unique ownership; call `close` (idempotent) to cancel and release.
+pub struct FdWake { priv handle: u64 }
+
+/// Registers a one-shot read-readiness wake on `fd` (duplicated with `FD_CLOEXEC` by the host).
+/// When `fd` becomes readable, the watcher disarms itself until `FdWake.rearm` is called; if
+/// `event_kind != 0`, the host posts a `HostEvent` with `kind = event_kind` and `a = fd`,
+/// otherwise it wakes `poll` without enqueueing an event. Returns `None` on a closed or hostless
+/// `Window.headless()` shell (open native `SurfaceMode.Headless` shells on macOS are supported),
+/// when `fd < 0` or closed/invalid, when the per-process watch table (256) is full, or when the
+/// host does not support FD watches (e.g. Linux/Windows). `Window.close` does not cancel active
+/// watches; call `FdWake.close` explicitly (even after closing the window) to release the slot
+/// and duplicated descriptor.
+@budget(max_heap_allocs: 0)
+pub fn Window.watch_fd(sh: ui.Window, fd: i32, event_kind: u32 = 0u32) -> Option<ui.FdWake> needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 || fd < 0i32 { return Option<ui.FdWake>.None }
+    let handle = ui.WindowHost.watch_fd(sh.core.host_handle(), fd, event_kind)
+    if handle == 0u64 { Option<ui.FdWake>.None } else { Option<ui.FdWake>.Some { value: ui.FdWake { handle } } }
+}
+
+/// Re-arms a fired `FdWake` after draining its descriptor; idempotent if already armed.
+/// Returns `false` when closed or rejected by the host.
+@budget(max_heap_allocs: 0)
+pub fn FdWake.rearm(w: ui.FdWake) -> bool needs { ui.WindowHost } {
+    w.handle != 0u64 && ui.WindowHost.rearm_fd(w.handle) == 1u64
+}
+
+/// Cancels the underlying host FD watcher synchronously and closes its duplicated descriptor.
+/// Idempotent on an already-closed watcher.
+@budget(max_heap_allocs: 0)
+pub fn FdWake.close(mut w: ui.FdWake) needs { ui.WindowHost } {
+    if w.handle != 0u64 {
+        let _ = ui.WindowHost.unwatch_fd(w.handle)
+        w.handle = 0u64
+    }
+}
+
+/// Drains pending `HostEvent`s for this window into `ev`, waiting up to `wait_ms`.
+@budget(max_heap_allocs: 0)
+pub fn Window.poll(sh: ui.Window, wait_ms: u64, mut ev: [ui.engine.HostEvent]) -> u64 needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 || ev.len == 0u64 { 0u64 } else {
+        ui.WindowHost.poll(sh.core.host_handle(), wait_ms, mut ev)
+    }
+}
+
+/// Drains pending `HostEvent`s for `host` into `ev` while invoking `on_live(target_host, modal_ev, ctx)`
+/// synchronously during OS modal tracking (macOS `inLiveResize` `setFrameSize:` and modal
+/// `CADisplayLink` ticks) with re-entrancy protection. Takes `host: u64` (`sh.host_handle()`) so
+/// single- and multi-window loops (e.g. an `OverlayHud` polling while a companion `Standard`
+/// window is live-resized) can unbox and flush any `Window` inside `on_live`.
+pub fn poll_live(
+    host: u64,
+    wait_ms: u64,
+    mut ev: [ui.engine.HostEvent],
+    on_live: std.ffi.CFn<ui.LiveEventCAbi>,
+    ctx: u64,
+) -> u64 needs { ui.WindowHost } {
+    if host == 0u64 || ev.len == 0u64 { 0u64 } else {
+        let cb = if on_live.is_null() {
+            Option<std.ffi.CFn<ui.LiveEventCAbi>>.None
+        } else {
+            Option<std.ffi.CFn<ui.LiveEventCAbi>>.Some { value: on_live }
+        }
+        ui.WindowHost.poll_live(host, wait_ms, mut ev, cb, ctx)
+    }
+}
+
+/// Convenience method forwarding `sh.host_handle()` to `ui.poll_live`.
+pub fn Window.poll_live(
+    sh: ui.Window,
+    wait_ms: u64,
+    mut ev: [ui.engine.HostEvent],
+    on_live: std.ffi.CFn<ui.LiveEventCAbi>,
+    ctx: u64,
+) -> u64 needs { ui.WindowHost } {
+    ui.poll_live(sh.core.host_handle(), wait_ms, mut ev, on_live, ctx)
+}
+
+priv struct LiveRelayoutBox {
+    sh: ui.Window
+    decl: ui.engine.Decl
+    laid: ui.engine.Laid
+    sizes: ui.engine.SizeInputs
+    shown: ui.engine.Shown
+    prev: ui.engine.Shown
+    out: ui.engine.Projected
+    ran: Vec<ui.engine.Phase>
+    eph: ui.engine.Ephemera
+    motion: ui.engine.Tracks
+    a11y: ui.engine.Access
+    members: ui.engine.Membership
+    latch: ui.authority.DisplayedLatch
+    routing: ui.engine.Routing
+    fields: Vec<ui.engine.FieldBinding>
+    stops: Vec<ui.authority.GlyphStop>
+    text: ui.engine.HostText
+    vw: f32
+    vh: f32
+    now_ns: u64
+    shown_ns: u64
+    frames: u64
+    has_later: bool
+    wake_timers: bool
+    fullscreen: bool
+}
+
+/// Whether a synchronous live-resize frame should keep the host display link active.
+@budget(max_heap_allocs: 0)
+pub fn live_relayout_active(animating: bool, has_later: bool, wake_timers: bool) -> bool {
+    animating || (has_later && wake_timers)
+}
+
+/// `Frame.swap_shown` for the slab's rows while they are lent to the box: the frame last
+/// presented becomes `prev`, and `commit` rewrites the older one in place, copying nothing.
+@budget(max_heap_allocs: 0)
+priv fn swap_shown(mut st: LiveRelayoutBox) {
+    let old = move st.prev
+    st.prev = move st.shown
+    st.shown = move old
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pop_live_box(mut boxes: Vec<LiveRelayoutBox>) -> Option<LiveRelayoutBox> {
+    try { Option<LiveRelayoutBox>.Some(boxes.pop()?) } catch { std.NotFound {} => .None }
+}
+
+@c_fn("blood_ui_live_relayout_cb")
+pub fn live_relayout_cb(target_host: u64, modal_ev: ui.engine.HostEvent, box_id: u64) -> u64 needs { ui.WindowHost } {
+    live_relayout_dispatch(target_host, modal_ev, box_id)
+}
+
+/// Dispatches a modal `EV_RESIZE` or `EV_TICK` to the matching `target_host` inside `box_id`.
+/// Plain Blood counterpart to `@c_fn("blood_ui_live_relayout_cb")` so Blood callers and tests
+/// can pass `ui.WindowHost` explicitly without invoking the exported C root directly.
+pub fn live_relayout_dispatch(target_host: u64, modal_ev: ui.engine.HostEvent, box_id: u64) -> u64 needs { ui.WindowHost } {
+    if box_id == 0u64 || target_host == 0u64 || (modal_ev.kind != ui.engine.EV_RESIZE && modal_ev.kind != ui.engine.EV_TICK) {
+        return 0u64
+    }
+    let boxes: Vec<LiveRelayoutBox> = std.hot.box_take<Vec<LiveRelayoutBox>>(box_id)
+    let handled: u64 = 0u64
+    let i: u64 = 0u64
+    while i < boxes.len() {
+        if boxes[i].sh.core.host_handle() == target_host {
+            handled = live_relayout_apply(mut boxes[i], target_host, modal_ev)
+            break
+        }
+        i += 1u64
+    }
+    std.hot.box_put<Vec<LiveRelayoutBox>>(box_id, move boxes)
+    handled
+}
+
+priv fn live_relayout_apply(mut st: LiveRelayoutBox, target_host: u64, modal_ev: ui.engine.HostEvent) -> u64 needs { ui.WindowHost } {
+    if target_host != st.sh.core.host_handle() || target_host == 0u64 || st.decl.len() == 0u64 {
+        return 0u64
+    }
+    if modal_ev.t_ns > st.now_ns { st.now_ns = modal_ev.t_ns }
+    let kind: ui.engine.FrameKind = if modal_ev.kind == ui.engine.EV_RESIZE {
+        let rw = ui.nonneg_f32(modal_ev.a.to_f32() / 16.0)
+        let rh = ui.nonneg_f32(modal_ev.b.to_f32() / 16.0)
+        if rw == st.vw && rh == st.vh {
+            ui.engine.FrameKind.Paint
+        } else {
+            st.vw = rw
+            st.vh = rh
+            ui.engine.FrameKind.Relayout
+        }
+    } else {
+        let busy = st.motion.busy(st.shown_ns) || st.eph.scroll_busy(st.shown_ns) || st.decl.drifting()
+        if busy {
+            ui.engine.FrameKind.Paint
+        } else if st.has_later {
+            // Timers are pending: yield this tick to the host so the app loop can
+            // dispatch due Cmds.after messages instead of swallowing the tick forever.
+            if !st.wake_timers && st.sh.needs_active_disarm(false) {
+                let _ = st.sh.flush(st.decl.bytes.view_of(), ui.engine.FrameKind.Idle, false)
+            }
+            return 0u64
+        } else {
+            ui.engine.FrameKind.Idle
+        }
+    }
+    if st.motion.sizing_busy(st.shown_ns) { kind = .Relayout }
+    if kind is ui.engine.FrameKind.Idle {
+        // Turn a still-running display link off once nothing moves and no timer remains.
+        let _ = st.sh.flush(st.decl.bytes.view_of(), ui.engine.FrameKind.Idle, false)
+        return 1u64
+    }
+    st.ran.clear()
+    st.a11y.begin()
+    if st.fullscreen {
+        ui.engine.Backend.fullscreen(mut st.sh)
+        st.fullscreen = false
+    }
+    let layout = kind is ui.engine.FrameKind.Relayout
+    if layout {
+        if st.motion.sizing && st.sizes.active.len() > 0u64 {
+            ui.engine.place_frame_host(st.decl, st.vw, st.vh, st.sh, st.motion, st.now_ns, mut st.sizes, mut st.laid)
+        } else {
+            ui.engine.place_host(st.decl, st.vw, st.vh, st.sh, mut st.laid)
+        }
+        st.ran.push(ui.engine.Phase.Layout)
+    }
+    swap_shown(mut st)
+    ui.engine.commit(st.decl, st.laid, st.eph, st.prev, mut st.motion, kind, st.now_ns, mut st.shown)
+    if ui.engine.release_occluded_focus(st.decl, st.shown, mut st.eph) {
+        ui.engine.sync_focus_shown(st.decl, st.eph, mut st.shown)
+        if st.shown.has_hover_effects { ui.engine.refresh_hover_sidecars(st.decl, st.now_ns, mut st.shown) }
+    }
+    ui.engine.ensure_field_text(st.fields.view_of(), st.eph, mut st.shown)
+    ui.engine.refresh_field_chrome_host_text(st.decl, st.fields, st.stops.view_of(), st.laid, st.text, mut st.shown, st.eph)
+    ui.engine.project(st.decl, st.shown, false, mut st.out)
+    let _ = st.routing.prepare_at(mut st.latch, st.members, st.decl, st.laid, st.shown,
+        st.out.hits, st.fields, st.stops, false, 0.0, 0.0, st.vw, st.vh, st.eph.focus, false)
+    st.a11y.sync(st.decl, st.shown, st.eph, layout)
+    st.ran.push(ui.engine.Phase.Paint)
+    ui.engine.Backend.present(mut st.sh, st.decl, st.shown, st.out, kind)
+    if !st.a11y.update.is_empty() { ui.engine.Backend.access(mut st.sh, st.a11y) }
+    st.ran.push(ui.engine.Phase.Present)
+    st.motion.sweep(st.now_ns)
+    st.shown_ns = st.now_ns
+    st.frames = st.frames + 1u64
+    let animating = st.motion.busy(st.shown_ns) || st.eph.scroll_busy(st.shown_ns) || st.decl.drifting()
+    let active = live_relayout_active(animating, st.has_later, st.wake_timers)
+    let _ = flush_with_flags(mut st.sh, st.decl.bytes.view_of(), kind, active, animating, 0u64)
+    if st.sh.core.gpu.error is .None { st.routing.publish(mut st.latch) }
+    st.eph.cancel_ime = false
+    1u64
+}
+
+priv fn can_live_relayout<Msg>(sh: ui.Window, w: ui.Scene<Msg>) -> bool {
+    w.auto_confirm && !(w.pending is .Rebuild(_)) && !springing(w) && !w.needs_routes_step() && w.slab.v.decl.len() > 0u64
+        && !w.slab.v.reads_viewport && !w.measure_host_changed(sh.host_text())
+        && w.slab.v.decl.surfaces.len() == 0u64 && w.slab.shown.surfaces.len() == 0u64
+        && w.input_pending_leave is .None
+}
+
+/// Polls pending `HostEvent`s for `sh` into `ev` while synchronously running phases 2–4
+/// (`place` -> `commit` -> `project` -> `flush`) on modal `EV_RESIZE` and `EV_TICK` callbacks
+/// during OS live resize (`presentsWithTransaction = YES`) whenever `w` has an initial frame
+/// and `draw` did not depend on viewport dimensions or host any `View.surface` slots.
+/// Callers that manage `Cmds.after` through the poll timeout (such as `ui.app.Runner`) pass
+/// `wake_timers = false` so live resize does not re-arm the display link for future timers.
+pub fn Window.poll_window<Msg>(
+    mut sh: ui.Window,
+    wait_ms: u64,
+    mut ev: [ui.engine.HostEvent],
+    mut w: ui.Scene<Msg>,
+    text: ui.OutlineText,
+    wake_timers: bool = true,
+) -> u64 needs { ui.WindowHost } {
+    let handle = sh.core.host_handle()
+    if handle == 0u64 || ev.len == 0u64 { return 0u64 }
+    flush_ime(mut sh)
+    if false {
+        let _ = live_relayout_cb(0u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }, 0u64)
+    }
+    // A deferred host owns presentation. Never publish a stale declaration
+    // against new authority while an update is waiting to rebuild.
+    if !can_live_relayout(sh, w) {
+        return ui.WindowHost.poll(handle, wait_ms, mut ev)
+    }
+    let _ = text
+    let has_later = w.later.len() > 0u64
+    if sh.live_box == 0u64 {
+        sh.live_box = std.hot.box_new<Vec<LiveRelayoutBox>>(Vec.with_capacity<LiveRelayoutBox>(1u64))
+    }
+    let box_id = sh.live_box
+    if box_id == 0u64 { return ui.WindowHost.poll(handle, wait_ms, mut ev) }
+    // Lease then refill the persistent slot with this frame's state: no box allocation per poll.
+    let boxes: Vec<LiveRelayoutBox> = std.hot.box_take<Vec<LiveRelayoutBox>>(box_id)
+    boxes.clear()
+    let live_text = sh.host_text()
+    boxes.push(LiveRelayoutBox {
+        sh: move sh,
+        decl: move w.slab.v.decl,
+        laid: move w.slab.laid,
+        sizes: move w.slab.sizes,
+        shown: move w.slab.shown,
+        prev: move w.slab.prev,
+        out: move w.slab.out,
+        ran: move w.slab.ran,
+        eph: move w.eph,
+        motion: move w.motion,
+        a11y: move w.a11y,
+        members: move w.members,
+        latch: move w.latch,
+        routing: move w.routing,
+        fields: move w.slab.v.fields,
+        stops: move w.slab.v.field_stops,
+        text: live_text,
+        vw: w.slab.v.vw,
+        vh: w.slab.v.vh,
+        now_ns: w.now_ns,
+        shown_ns: w.shown_ns,
+        frames: w.frames,
+        has_later,
+        wake_timers,
+        fullscreen: w.fullscreen,
+    })
+    std.hot.box_put<Vec<LiveRelayoutBox>>(box_id, move boxes)
+
+    let n = ui.WindowHost.poll_live(
+        handle,
+        wait_ms,
+        mut ev,
+        Option<std.ffi.CFn<ui.LiveEventCAbi>>.Some { value: ui.WindowHost.live_relayout_sym() },
+        box_id,
+    )
+
+    let boxes: Vec<LiveRelayoutBox> = std.hot.box_take<Vec<LiveRelayoutBox>>(box_id)
+    let parked = pop_live_box(mut boxes)
+    std.hot.box_put<Vec<LiveRelayoutBox>>(box_id, move boxes)
+    if move parked is .Some(done) {
+        let LiveRelayoutBox {
+            sh: out_sh,
+            decl: out_decl,
+            laid: out_laid,
+            sizes: out_sizes,
+            shown: out_shown,
+            prev: out_prev,
+            out: out_proj,
+            ran: out_ran,
+            eph: out_eph,
+            motion: out_motion,
+            a11y: out_a11y,
+            members,
+            latch,
+            routing,
+            fields,
+            stops,
+            text: _,
+            vw: out_vw,
+            vh: out_vh,
+            now_ns: out_now,
+            shown_ns: out_shown_ns,
+            frames: out_frames,
+            has_later: _,
+            wake_timers: _,
+            fullscreen: out_fs,
+        } = move done
+        sh = move out_sh
+        w.slab.v.decl = move out_decl
+        w.slab.laid = move out_laid
+        w.slab.sizes = move out_sizes
+        w.slab.shown = move out_shown
+        w.slab.prev = move out_prev
+        w.slab.out = move out_proj
+        w.slab.ran = move out_ran
+        w.eph = move out_eph
+        w.motion = move out_motion
+        w.a11y = move out_a11y
+        w.members = move members
+        w.latch = move latch
+        w.routing = move routing
+        w.slab.v.fields = move fields
+        w.slab.v.field_stops = move stops
+        w.slab.v.vw = out_vw
+        w.slab.v.vh = out_vh
+        w.now_ns = out_now
+        w.shown_ns = out_shown_ns
+        w.frames = out_frames
+        w.fullscreen = out_fs
+    } else {
+        // The slot is always refilled before poll_live returns; this branch only satisfies
+        // the linear place check if a foreign callback consumed it.
+        sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        w = ui.Scene.open<Msg>(0u64, 0.0, 0.0)
+    }
+    n
+}
+
+/// Reusable hot-boxed pool of parked `LiveRelayoutBox` entries keyed by `Window.host_handle()`
+/// so `blood_ui_live_relayout_cb` can synchronously relayout any open window during a modal OS
+/// live-resize loop, not only window 0. Always release via `close()`.
+pub struct LiveRelayoutPool {
+    priv box_id: u64 = 0u64
+    priv spares: Vec<LiveRelayoutBox> = []
+}
+
+/// Returns an unallocated empty pool (allocates only on first `park` of an eligible window).
+@budget(max_heap_allocs: 0)
+pub fn LiveRelayoutPool.empty() -> ui.LiveRelayoutPool {
+    ui.LiveRelayoutPool { box_id: 0u64, spares: [] }
+}
+
+/// Opaque context handle passed to `WindowHost.poll_live` (`0` while empty/unallocated).
+@budget(max_heap_allocs: 0)
+pub fn LiveRelayoutPool.box_id(p: ui.LiveRelayoutPool) -> u64 { p.box_id }
+
+/// Drops the underlying hot box and cached spares. Idempotent. Callers must unpark every
+/// parked window via `unpark_last` before calling `close()`; closing a non-empty pool discards
+/// parked entries without calling `Window.close()` on their host handles.
+@budget(max_heap_allocs: 0)
+pub fn LiveRelayoutPool.close(mut p: ui.LiveRelayoutPool) {
+    p.spares.clear()
+    if p.box_id != 0u64 {
+        std.hot.box_drop<Vec<LiveRelayoutBox>>(p.box_id)
+        p.box_id = 0u64
+    }
+}
+
+/// Builds a cold placeholder box (headless window with an empty framebuffer and a zero-capacity
+/// scene) that `park` swaps into the caller's slot while the real state is parked. Spares are
+/// recycled by `unpark_last` so warm multi-window poll cycles allocate nothing.
+priv fn make_spare_live_box() -> LiveRelayoutBox {
+    let empty_sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    empty_sh.core.fb = ui.engine.FrameBuffers.empty()
+    let empty_w = ui.Scene.open<u64>(0u64, 0.0, 0.0)
+    LiveRelayoutBox {
+        sh: move empty_sh,
+        decl: move empty_w.slab.v.decl,
+        laid: move empty_w.slab.laid,
+        sizes: move empty_w.slab.sizes,
+        shown: move empty_w.slab.shown,
+        prev: move empty_w.slab.prev,
+        out: move empty_w.slab.out,
+        ran: move empty_w.slab.ran,
+        eph: move empty_w.eph,
+        motion: move empty_w.motion,
+        a11y: move empty_w.a11y,
+        members: move empty_w.members,
+        latch: move empty_w.latch,
+        routing: move empty_w.routing,
+        fields: move empty_w.slab.v.fields,
+        stops: move empty_w.slab.v.field_stops,
+        text: ui.engine.HostText.headless(),
+        vw: 0.0,
+        vh: 0.0,
+        now_ns: 0u64,
+        shown_ns: 0u64,
+        frames: 0u64,
+        has_later: false,
+        wake_timers: false,
+        fullscreen: false,
+    }
+}
+
+/// Flushes pending IME state on `sh` and, if `sh`/`w` are eligible for synchronous live
+/// relayout (and `sh.host_handle()` is not already parked in `p`), moves their slab state
+/// into `p` (replacing `sh`/`w` with empty placeholders until `unpark_last`) and returns `true`.
+pub fn LiveRelayoutPool.park<Msg>(
+    mut p: ui.LiveRelayoutPool,
+    mut sh: ui.Window,
+    mut w: ui.Scene<Msg>,
+    wake_timers: bool,
+    cap_hint: u64 = 2u64,
+) -> bool needs { ui.WindowHost } {
+    let handle = sh.core.host_handle()
+    if handle == 0u64 { return false }
+    flush_ime(mut sh)
+    if false {
+        let _ = live_relayout_cb(0u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }, 0u64)
+    }
+    if !can_live_relayout(sh, w) { return false }
+    let cap = if cap_hint < 2u64 { 2u64 } else { cap_hint }
+    if p.box_id == 0u64 {
+        p.box_id = std.hot.box_new<Vec<LiveRelayoutBox>>(Vec.with_capacity<LiveRelayoutBox>(cap))
+        if p.box_id == 0u64 { return false }
+        if p.spares.is_empty() && cap > 0u64 {
+            p.spares = Vec.with_capacity<LiveRelayoutBox>(cap)
+        }
+    }
+    let boxes: Vec<LiveRelayoutBox> = std.hot.box_take<Vec<LiveRelayoutBox>>(p.box_id)
+    let dup = false
+    let di: u64 = 0u64
+    while di < boxes.len() {
+        if boxes[di].sh.core.host_handle() == handle {
+            dup = true
+            break
+        }
+        di += 1u64
+    }
+    if dup {
+        std.hot.box_put<Vec<LiveRelayoutBox>>(p.box_id, move boxes)
+        return false
+    }
+    let has_later = w.later.len() > 0u64
+    let live_text = sh.host_text()
+    let spare = match pop_live_box(mut p.spares) {
+        .Some(sb) => sb
+        .None => make_spare_live_box()
+    }
+    let LiveRelayoutBox {
+        sh: sp_sh,
+        decl: sp_decl,
+        laid: sp_laid,
+        sizes: sp_sizes,
+        shown: sp_shown,
+        prev: sp_prev,
+        out: sp_proj,
+        ran: sp_ran,
+        eph: sp_eph,
+        motion: sp_motion,
+        a11y: sp_a11y,
+        members: sp_members,
+        latch: sp_latch,
+        routing: sp_routing,
+        fields: sp_fields,
+        stops: sp_stops,
+        text: _,
+        vw: _,
+        vh: _,
+        now_ns: _,
+        shown_ns: _,
+        frames: _,
+        has_later: _,
+        wake_timers: _,
+        fullscreen: _,
+    } = move spare
+    let entry = LiveRelayoutBox {
+        sh: move sh,
+        decl: move w.slab.v.decl,
+        laid: move w.slab.laid,
+        sizes: move w.slab.sizes,
+        shown: move w.slab.shown,
+        prev: move w.slab.prev,
+        out: move w.slab.out,
+        ran: move w.slab.ran,
+        eph: move w.eph,
+        motion: move w.motion,
+        a11y: move w.a11y,
+        members: move w.members,
+        latch: move w.latch,
+        routing: move w.routing,
+        fields: move w.slab.v.fields,
+        stops: move w.slab.v.field_stops,
+        text: live_text,
+        vw: w.slab.v.vw,
+        vh: w.slab.v.vh,
+        now_ns: w.now_ns,
+        shown_ns: w.shown_ns,
+        frames: w.frames,
+        has_later,
+        wake_timers,
+        fullscreen: w.fullscreen,
+    }
+    sh = move sp_sh
+    w.slab.v.decl = move sp_decl
+    w.slab.laid = move sp_laid
+    w.slab.sizes = move sp_sizes
+    w.slab.shown = move sp_shown
+    w.slab.prev = move sp_prev
+    w.slab.out = move sp_proj
+    w.slab.ran = move sp_ran
+    w.eph = move sp_eph
+    w.motion = move sp_motion
+    w.a11y = move sp_a11y
+    w.members = move sp_members
+    w.latch = move sp_latch
+    w.routing = move sp_routing
+    w.slab.v.fields = move sp_fields
+    w.slab.v.field_stops = move sp_stops
+    boxes.push(move entry)
+    std.hot.box_put<Vec<LiveRelayoutBox>>(p.box_id, move boxes)
+    true
+}
+
+/// Restores the most recently parked window back into `sh` and `w` (must be called in LIFO
+/// order matching `park`).
+pub fn LiveRelayoutPool.unpark_last<Msg>(mut p: ui.LiveRelayoutPool, mut sh: ui.Window, mut w: ui.Scene<Msg>) {
+    if p.box_id == 0u64 { return }
+    let boxes: Vec<LiveRelayoutBox> = std.hot.box_take<Vec<LiveRelayoutBox>>(p.box_id)
+    let parked = pop_live_box(mut boxes)
+    std.hot.box_put<Vec<LiveRelayoutBox>>(p.box_id, move boxes)
+    if move parked is .Some(done) {
+        p.spares.push(LiveRelayoutBox {
+            sh: move sh,
+            decl: move w.slab.v.decl,
+            laid: move w.slab.laid,
+            sizes: move w.slab.sizes,
+            shown: move w.slab.shown,
+            prev: move w.slab.prev,
+            out: move w.slab.out,
+            ran: move w.slab.ran,
+            eph: move w.eph,
+            motion: move w.motion,
+            a11y: move w.a11y,
+            members: move w.members,
+            latch: move w.latch,
+            routing: move w.routing,
+            fields: move w.slab.v.fields,
+            stops: move w.slab.v.field_stops,
+            text: ui.engine.HostText.headless(),
+            vw: 0.0,
+            vh: 0.0,
+            now_ns: 0u64,
+            shown_ns: 0u64,
+            frames: 0u64,
+            has_later: false,
+            wake_timers: false,
+            fullscreen: false,
+        })
+        let LiveRelayoutBox {
+            sh: out_sh,
+            decl: out_decl,
+            laid: out_laid,
+            sizes: out_sizes,
+            shown: out_shown,
+            prev: out_prev,
+            out: out_proj,
+            ran: out_ran,
+            eph: out_eph,
+            motion: out_motion,
+            a11y: out_a11y,
+            members,
+            latch,
+            routing,
+            fields,
+            stops,
+            text: _,
+            vw: out_vw,
+            vh: out_vh,
+            now_ns: out_now,
+            shown_ns: out_shown_ns,
+            frames: out_frames,
+            has_later: _,
+            wake_timers: _,
+            fullscreen: out_fs,
+        } = move done
+        sh = move out_sh
+        w.slab.v.decl = move out_decl
+        w.slab.laid = move out_laid
+        w.slab.sizes = move out_sizes
+        w.slab.shown = move out_shown
+        w.slab.prev = move out_prev
+        w.slab.out = move out_proj
+        w.slab.ran = move out_ran
+        w.eph = move out_eph
+        w.motion = move out_motion
+        w.a11y = move out_a11y
+        w.members = move members
+        w.latch = move latch
+        w.routing = move routing
+        w.slab.v.fields = move fields
+        w.slab.v.field_stops = move stops
+        w.slab.v.vw = out_vw
+        w.slab.v.vh = out_vh
+        w.now_ns = out_now
+        w.shown_ns = out_shown_ns
+        w.frames = out_frames
+        w.fullscreen = out_fs
+    }
+}
+
+/// Registers face slot `face` (`ui.FACE_USER` or above) with family or font path `spec`.
+pub fn Window.font(mut sh: ui.Window, face: u8, spec: str, weight: u8) -> bool needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 { return false }
+    let bytes = ui.engine.shell_bytes(spec)
+    sh.fontset_rev = sh.fontset_rev + 1u64
+    ui.WindowHost.font(sh.core.host_handle(), face.to_u64(), bytes.view_of(), weight.to_u64()) == 1u64
+}
+
+/// Configures comma-separated OpenType features (e.g. `calt,liga,-dlig,ss01=1`) on `face`;
+/// passing an empty string clears overrides. Features persist across successful `Window.font`
+/// rebinds of the same slot, are cleared when `Window.font` fails (resetting the slot to the
+/// system face), and persist across `Window.adopt` (pass `""` to clear). Returns `false` when
+/// unsupported or invalid.
+pub fn Window.font_features(mut sh: ui.Window, face: u8, features: str) -> bool needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 { return false }
+    let bytes = ui.engine.shell_bytes(features)
+    let ok = ui.WindowHost.font_features(sh.core.host_handle(), face.to_u64(), bytes.view_of()) == 1u64
+    if ok { sh.fontset_rev = sh.fontset_rev + 1u64 }
+    ok
+}
+
+/// Zero-allocation single-line advance measurement over UTF-8 byte slices.
+@budget(max_heap_allocs: 0)
+pub fn Window.measure_bytes(sh: ui.Window, text: [u8], size_pt: f32, weight: u8, family: [u8]) -> f32 needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 || text.len == 0u64 || !(size_pt > 0.0) { 0.0 } else {
+        ui.WindowHost.measure_text(sh.core.host_handle(), text, size_pt, weight.to_u64(), family)
+    }
+}
+
+/// Measures one line of UTF-8 `text` in points (`0.0` when closed or unsupported).
+pub fn Window.measure_text(sh: ui.Window, text: str, size_pt: f32, weight: u8, family: str) -> f32 needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 || text.len == 0u64 || !(size_pt > 0.0) { return 0.0 }
+    let tb = ui.engine.shell_bytes(text)
+    let fb = ui.engine.shell_bytes(family)
+    sh.measure_bytes(tb.view_of(), size_pt, weight, fb.view_of())
+}
+
+/// Uploads `w` by `h` straight-alpha sRGB RGBA8 texels as a new image.
+pub fn Window.upload_image(mut sh: ui.Window, rgba: [u8], w: u64, h: u64) -> ui.ImageId needs { ui.WindowHost } {
+    sh.replace_image(ui.ImageId.none(), rgba, w, h)
+}
+
+/// Replaces image `id` (or allocates a new one when `id.is_none()`).
+pub fn Window.replace_image(mut sh: ui.Window, id: ui.ImageId, rgba: [u8], w: u64, h: u64) -> ui.ImageId needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 { ui.ImageId.none() } else {
+        ui.ImageId { raw: ui.WindowHost.image(sh.core.host_handle(), id.raw.to_u64(), rgba, w, h).to_u32() }
+    }
+}
+
+/// Frees uploaded image `id`.
+@budget(max_heap_allocs: 0)
+pub fn Window.release_image(mut sh: ui.Window, id: ui.ImageId) needs { ui.WindowHost } {
+    if sh.core.host_handle() != 0u64 && !id.is_none() { let _ = ui.WindowHost.release_image(sh.core.host_handle(), id.raw.to_u64()) }
+}
+
+/// Captures the latest presented or offscreen-rendered frame to `path` as a PNG.
+pub fn Window.screenshot(sh: ui.Window, path: str) -> bool needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 || path.len == 0u64 { return false }
+    let pb = ui.engine.shell_bytes(path)
+    ui.WindowHost.screenshot(sh.core.host_handle(), pb.view_of()) == 1u64
+}
+
+/// Queries the backing target's physical pixel dimensions `(w, h)` with zero allocations
+/// (`PixelSize { w: 0, h: 0 }` when closed or headless without a GPU).
+@budget(max_heap_allocs: 0)
+pub fn Window.pixel_size(sh: ui.Window) -> ui.PixelSize needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 { return ui.PixelSize { w: 0u32, h: 0u32 } }
+    let empty_buf: buf<u8> = std.buf.new<u8>()
+    let empty: [u8] = std.buf.slice_u8_mut(mut empty_buf, 0u64, 0u64)
+    ui.PixelSize.unpack(ui.WindowHost.read_pixels(sh.core.host_handle(), mut empty))
+}
+
+/// Copies the latest offscreen-rendered frame into `dst` as tight `px_w * 4`-stride `BGRA8` sRGB
+/// bytes (`0` `malloc`s, `0` PNGs); returns bytes written (`0` when closed, empty, or undersized).
+@budget(max_heap_allocs: 0)
+pub fn Window.read_pixels(sh: ui.Window, mut dst: [u8]) -> u64 needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 || dst.len == 0u64 { 0u64 } else {
+        ui.WindowHost.read_pixels(sh.core.host_handle(), mut dst)
+    }
+}
+
+/// Display geometry currently under the global pointer, or `None` headless/unavailable.
+@budget(max_heap_allocs: 0)
+pub fn Window.display_at_pointer(sh: ui.Window) -> Option<ui.DisplayMetrics> needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 { return Option<ui.DisplayMetrics>.None }
+    let slot: [ui.DisplayMetrics; 1] = [ui.DisplayMetrics.zero()]
+    if ui.WindowHost.display_at_pointer(sh.core.host_handle(), mut slot) == 1u64 {
+        Option<ui.DisplayMetrics>.Some { value: slot[0u64] }
+    } else {
+        Option<ui.DisplayMetrics>.None
+    }
+}
+
+/// Display geometry currently holding this window, or `None` headless/unavailable.
+@budget(max_heap_allocs: 0)
+pub fn Window.window_display(sh: ui.Window) -> Option<ui.DisplayMetrics> needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 { return Option<ui.DisplayMetrics>.None }
+    let slot: [ui.DisplayMetrics; 1] = [ui.DisplayMetrics.zero()]
+    if ui.WindowHost.window_display(sh.core.host_handle(), mut slot) == 1u64 {
+        Option<ui.DisplayMetrics>.Some { value: slot[0u64] }
+    } else {
+        Option<ui.DisplayMetrics>.None
+    }
+}
+
+/// Sets logical-to-window UI scale in milli-units (`1000` = `1.0x`; clamped to `750..1600` on
+/// Linux, Windows, and macOS panels, and `750..2000` on macOS document windows).
+@budget(max_heap_allocs: 0)
+pub fn Window.set_ui_scale(mut sh: ui.Window, scale_milli: u64) -> bool needs { ui.WindowHost } {
+    let ok = sh.core.host_handle() != 0u64 && sh.caps.has(ui.CAP_UI_SCALE) && scale_milli != 0u64
+        && ui.WindowHost.set_ui_scale(sh.core.host_handle(), scale_milli) == 1u64
+    if ok { sh.fontset_rev = sh.fontset_rev + 1u64 }
+    ok
+}
+
+/// Current logical-to-window UI scale factor (`1.0` when closed or unsupported).
+@budget(max_heap_allocs: 0)
+pub fn Window.ui_scale(sh: ui.Window) -> f32 needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 || !sh.caps.has(ui.CAP_UI_SCALE) { 1.0 } else {
+        ui.WindowHost.ui_scale(sh.core.host_handle())
+    }
+}
+
+/// Registers system-wide hotkey `id` (`CAP_HOTKEYS`); false when unsupported or closed.
+@budget(max_heap_allocs: 0)
+pub fn Window.register_hotkey(mut sh: ui.Window, id: u32, key_code: u32, mods: ui.Mods) -> bool needs { ui.WindowHost } {
+    sh.core.host_handle() != 0u64 && sh.caps.has(ui.CAP_HOTKEYS)
+        && ui.WindowHost.register_hotkey(sh.core.host_handle(), id.to_u64(), key_code.to_u64(), ui.engine.mac_mod_bits(mods).to_u64()) == 1u64
+}
+
+/// Unregisters hotkey `id` (`CAP_HOTKEYS`); false when unsupported or not registered.
+@budget(max_heap_allocs: 0)
+pub fn Window.unregister_hotkey(mut sh: ui.Window, id: u32) -> bool needs { ui.WindowHost } {
+    sh.core.host_handle() != 0u64 && sh.caps.has(ui.CAP_HOTKEYS)
+        && ui.WindowHost.unregister_hotkey(sh.core.host_handle(), id.to_u64()) == 1u64
+}
+
+/// Sets behind-window native glass & frost (`CAP_GLASS`).
+@budget(max_heap_allocs: 0)
+pub fn Window.set_glass(mut sh: ui.Window, knobs: ui.GlassKnobs) -> bool needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 || !sh.caps.has(ui.CAP_GLASS) { return false }
+    let one: [ui.GlassKnobs; 1] = [knobs]
+    ui.WindowHost.set_glass(sh.core.host_handle(), one) == 1u64
+}
+
+/// Uploads `w` by `h` straight-alpha sRGB pixels to external slot `slot` (`CAP_EXTERNAL_TEX`).
+@budget(max_heap_allocs: 0)
+pub fn Window.upload_external(mut sh: ui.Window, slot: ui.ExternalSlot, pixels: [u8], w: u64, h: u64, order: ui.PixelOrder) -> bool needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 || !sh.caps.has(ui.CAP_EXTERNAL_TEX) || w == 0u64 || h == 0u64 || w > 16384u64 || h > 16384u64 {
+        return false
+    }
+    ui.WindowHost.upload_external(sh.core.host_handle(), slot.raw.to_u64(), pixels, w, h, w * 4u64, ui.pixel_order_raw(order)) == 1u64
+        && sh.replace_slot(slot, true)
+}
+
+/// Binds a raw native texture handle to external slot `slot` (`MacUnsafeHost`, costs `Cap.Unsafe`).
+@budget(max_heap_allocs: 0)
+pub fn Window.bind_external(mut sh: ui.Window, slot: ui.ExternalSlot, source: ui.ExternalSource, object: u64, premultiplied: bool) -> bool needs { ui.WindowHost, ui.MacUnsafeHost } {
+    if sh.core.host_handle() == 0u64 || !sh.caps.has(ui.CAP_EXTERNAL_TEX) { return false }
+    let kind: u64 = match source {
+        ui.ExternalSource.MetalTexture => 0u64
+        ui.ExternalSource.PixelBuffer => 1u64
+        ui.ExternalSource.Surface => 2u64
+    }
+    ui.MacUnsafeHost.set_external_texture(sh.core.host_handle(), slot.raw.to_u64(), kind, object, ui.engine.shell_flag(premultiplied)) == 1u64
+        && sh.replace_slot(slot, true)
+}
+
+/// Unbinds external slot `slot` (`CAP_EXTERNAL_TEX`).
+@budget(max_heap_allocs: 0)
+pub fn Window.clear_external(mut sh: ui.Window, slot: ui.ExternalSlot) needs { ui.WindowHost } {
+    if sh.core.host_handle() != 0u64 && sh.caps.has(ui.CAP_EXTERNAL_TEX) {
+        if ui.WindowHost.clear_external(sh.core.host_handle(), slot.raw.to_u64()) == 1u64 {
+            let _ = sh.replace_slot(slot, false)
+        }
+    }
+}
+
+priv fn clear_staged_a11y(mut sh: ui.Window) {
+    sh.a11y_nodes.clear()
+    sh.a11y_removed.clear()
+    sh.a11y_bytes.clear()
+    sh.a11y_focus_changed = false
+    sh.a11y_dirty = false
+}
+
+priv fn stage_a11y(mut sh: ui.Window, a: ui.engine.Access) {
+    let focus = if sh.a11y_dirty {
+        a.pack_coalesced(mut sh.a11y_nodes, mut sh.a11y_removed, mut sh.a11y_bytes)
+    } else {
+        a.pack_update(mut sh.a11y_nodes, mut sh.a11y_removed, mut sh.a11y_bytes)
+    }
+    match focus {
+        Option.Some { value } => { sh.a11y_focus = value.bits; sh.a11y_focus_changed = true }
+        Option.None => { sh.a11y_focus = 0u64; sh.a11y_focus_changed = false }
+    }
+    sh.a11y_dirty = true
+}
+
+/// Flushes any staged accessibility `TreeUpdate` to the native host (`CAP_A11Y`).
+/// Keeps staged updates dirty if the host rejects the push so the next flush retries cleanly.
+pub fn Window.flush_a11y(mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    if !sh.a11y_dirty { return false }
+    if sh.core.host_handle() == 0u64 || !sh.caps.has(ui.CAP_A11Y) {
+        clear_staged_a11y(mut sh)
+        return false
+    }
+    let ok = ui.WindowHost.a11y_update(
+        sh.core.host_handle(),
+        sh.a11y_nodes.view_of(),
+        sh.a11y_removed.view_of(),
+        sh.a11y_bytes.view_of(),
+        sh.a11y_focus,
+        ui.engine.shell_flag(sh.a11y_focus_changed),
+    ) == 1u64
+    if ok { clear_staged_a11y(mut sh) }
+    ok
+}
+
+/// Immediately packs and sends `a.update` to the native accessibility tree (`CAP_A11Y`).
+pub fn Window.push_a11y(mut sh: ui.Window, a: ui.engine.Access) -> bool needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 || !sh.caps.has(ui.CAP_A11Y) || a.update.is_empty() { return false }
+    stage_a11y(mut sh, a)
+    sh.flush_a11y()
+}
+
+/// Zero-allocation live screen-reader announcement over UTF-8 bytes (`CAP_A11Y`).
+/// Returns `true` only when the native host actually posts the announcement (false when detached,
+/// headless/windowless, empty, or no assistive-technology listener is active where gated).
+@budget(max_heap_allocs: 0)
+pub fn Window.a11y_announce_bytes(sh: ui.Window, text: [u8], polite: bool) -> bool needs { ui.WindowHost } {
+    sh.core.host_handle() != 0u64 && sh.caps.has(ui.CAP_A11Y) && text.len > 0u64
+        && ui.WindowHost.a11y_announce(sh.core.host_handle(), text, ui.engine.shell_flag(polite)) == 1u64
+}
+
+/// Posts a live screen-reader announcement (`CAP_A11Y`; `polite = false` uses high priority).
+/// Returns `true` only when the native host actually posts the announcement.
+pub fn Window.a11y_announce(sh: ui.Window, text: str, polite: bool) -> bool needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 || !sh.caps.has(ui.CAP_A11Y) || text.len == 0u64 { return false }
+    let tb = ui.engine.shell_bytes(text)
+    sh.a11y_announce_bytes(tb.view_of(), polite)
+}
+
+/// Updates the window's committed IME cursor & activation snapshot (`CAP_IME`).
+@budget(max_heap_allocs: 0)
+pub fn Window.set_ime_cursor(mut sh: ui.Window, cursor: ui.ImeCursor) -> bool needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 || !sh.caps.has(ui.CAP_IME) { return false }
+    let one: [ui.ImeCursor; 1] = [cursor]
+    ui.WindowHost.set_ime_cursor(sh.core.host_handle(), one) == 1u64
+}
+
+/// Copies the window's active UTF-8 IME preedit text into `out` (`CAP_IME`); returns bytes written.
+@budget(max_heap_allocs: 0)
+pub fn Window.ime_preedit(sh: ui.Window, mut out: [u8]) -> u64 needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 || !sh.caps.has(ui.CAP_IME) || out.len == 0u64 { 0u64 } else {
+        ui.WindowHost.ime_preedit(sh.core.host_handle(), mut out)
+    }
+}
+
+/// Drains the window's oldest queued committed UTF-8 IME text into `out` (`CAP_IME`); returns bytes written.
+@budget(max_heap_allocs: 0)
+pub fn Window.ime_commit(sh: ui.Window, mut out: [u8]) -> u64 needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 || !sh.caps.has(ui.CAP_IME) || out.len == 0u64 { 0u64 } else {
+        ui.WindowHost.ime_commit(sh.core.host_handle(), mut out)
+    }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn overlay_rect_valid(r: ui.Rect) -> bool {
+    std.f32.is_finite(r.x) && std.f32.is_finite(r.y)
+        && std.f32.is_finite(r.w) && std.f32.is_finite(r.h)
+        && r.w > 0.0 && r.h > 0.0
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn overlay_rect_covered(rects: Vec<ui.engine.ClipRect>, count: u64, r: ui.Rect) -> bool {
+    let rx2 = r.x.to_f64() + r.w.to_f64()
+    let ry2 = r.y.to_f64() + r.h.to_f64()
+    for i in 0u64..count {
+        let a = std.simd.f32x4.to_array(rects[i].rect)
+        if r.x >= a[0u64] && r.y >= a[1u64]
+            && rx2 <= a[0u64].to_f64() + a[2u64].to_f64()
+            && ry2 <= a[1u64].to_f64() + a[3u64].to_f64() {
+            return true
+        }
+    }
+    false
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn clip_rect_eq(a: ui.engine.ClipRect, b: ui.engine.ClipRect) -> bool {
+    let ar = std.simd.f32x4.to_array(a.rect)
+    let br = std.simd.f32x4.to_array(b.rect)
+    ar[0u64] == br[0u64] && ar[1u64] == br[1u64] && ar[2u64] == br[2u64] && ar[3u64] == br[3u64]
+}
+
+priv fn stage_overlay_hits(mut sh: ui.Window, has_overlay: bool, hits: [ui.engine.Hit]) {
+    if !sh.caps.has(ui.CAP_LAYER_OVERLAY) { return }
+    let prev_len = sh.overlay_hits.len()
+    let prev_blocking = sh.overlay_hits_blocking
+    let next_len: u64 = 0u64
+    let block_end: u64 = 0u64
+    let changed = false
+    if has_overlay {
+        // Pass 1: record blocking overlay containers (`blocks_input: true`).
+        for h in hits {
+            if !h.overlay || !h.blocks || !overlay_rect_valid(h.at) { continue }
+            if next_len >= ui.OVERLAY_HIT_CAP { break }
+            if next_len <= 64u64 && overlay_rect_covered(sh.overlay_hits, next_len, h.at) { continue }
+            let cr = ui.engine.clip_rect(h.at)
+            if next_len < prev_len {
+                if !clip_rect_eq(sh.overlay_hits[next_len], cr) {
+                    sh.overlay_hits[next_len] = cr
+                    changed = true
+                }
+            } else {
+                sh.overlay_hits.push(cr)
+                changed = true
+            }
+            next_len = next_len + 1u64
+        }
+        block_end = next_len
+        // Pass 2: record interactive overlay hits (`blocks_input: false`) not already covered by a backdrop.
+        for h in hits {
+            if !h.overlay || h.blocks || !overlay_rect_valid(h.at) { continue }
+            if next_len >= ui.OVERLAY_HIT_CAP { break }
+            if block_end > 0u64 && block_end <= 64u64 && overlay_rect_covered(sh.overlay_hits, block_end, h.at) {
+                continue
+            }
+            let cr = ui.engine.clip_rect(h.at)
+            if next_len < prev_len {
+                if !clip_rect_eq(sh.overlay_hits[next_len], cr) {
+                    sh.overlay_hits[next_len] = cr
+                    changed = true
+                }
+            } else {
+                sh.overlay_hits.push(cr)
+                changed = true
+            }
+            next_len = next_len + 1u64
+        }
+    }
+    if next_len < prev_len {
+        sh.overlay_hits.truncate(next_len)
+        changed = true
+    }
+    if block_end != prev_blocking {
+        sh.overlay_hits_blocking = block_end
+        changed = true
+    }
+    if changed || !sh.overlay_hits_synced {
+        sh.overlay_hits_dirty = true
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn flush_overlay_hits(mut sh: ui.Window) needs { ui.WindowHost } {
+    if !sh.overlay_hits_dirty { return }
+    let handle = sh.core.host_handle()
+    if handle == 0u64 { return }
+    if !sh.caps.has(ui.CAP_LAYER_OVERLAY) {
+        sh.overlay_hits_dirty = false
+        sh.overlay_hits_synced = true
+        return
+    }
+    if ui.WindowHost.set_overlay_hits(handle, sh.overlay_hits.view_of(), sh.overlay_hits_blocking) == 1u64 {
+        sh.overlay_hits_dirty = false
+        sh.overlay_hits_synced = true
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn flush_ime(mut sh: ui.Window) needs { ui.WindowHost } {
+    if sh.core.cancel_ime && sh.set_ime_cursor(ui.ImeCursor.inactive()) {
+        sh.core.cancel_ime = false
+        sh.core.ime_dirty = sh.core.ime_cursor.active != 0u32
+    }
+    if sh.core.ime_dirty && sh.set_ime_cursor(sh.core.ime_cursor) {
+        sh.core.ime_dirty = false
+    }
+}
+
+priv fn flush_with_flags(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.FrameKind, active: bool, animating: bool, req_flags: u64) -> u64 needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 { return 0u64 }
+    if sh.core.fullscreen {
+        let _ = ui.WindowHost.toggle_fullscreen(sh.core.host_handle())
+        sh.core.fullscreen = false
+    }
+    flush_ime(mut sh)
+    if sh.a11y_dirty && sh.caps.has(ui.CAP_A11Y) { let _ = sh.flush_a11y() }
+    let .Some(fence) = sh.begin_gpu() else { return 0 }
+    let onscreen = (req_flags & ui.PRESENT_OFFSCREEN) == 0u64
+    if onscreen {
+        flush_overlay_hits(mut sh)
+        sh.core.sync_moving_run_loose(animating)
+    }
+    let (eff_kind, extra_flags) = sh.core.resolve_submit(kind, req_flags)
+    let tris = sh.core.fb.tris.len()
+    let icons = sh.core.fb.icons.len()
+    let args = sh.core.present_args(eff_kind, active)
+    sh.core.last_present_flags = args.flags | extra_flags
+    if onscreen { sh.last_onscreen_active = active }
+    let prev = ui.WindowHost.gpu_fence(sh.core.host_handle(), 0)
+    let frame_text: [u8] = if sh.core.fb.text.len() > 0u64 { sh.core.fb.text.view_of() } else { text_bytes }
+    let us = ui.WindowHost.present_frame(
+        sh.core.host_handle(),
+        sh.core.fb.quads.view_of(),
+        sh.core.fb.tris.view_of(),
+        sh.core.fb.icons.view_of(),
+        sh.core.fb.runs.view_of(),
+        frame_text,
+        sh.core.fb.strokes.view_of(),
+        sh.core.fb.images.view_of(),
+        sh.core.fb.clips.view_of(),
+        args.flags | extra_flags,
+        args.sidebar_w_milli,
+    )
+    if onscreen { sh.core.restore_auto_loose() }
+    sh.core.clear_submit(req_flags)
+    let handle = sh.core.host_handle()
+    sh.core.gpu.finish(handle, fence, prev)
+    sh.last_tris = if sh.caps.has(ui.CAP_TRIS) { tris } else { 0u64 }
+    sh.last_icons = if sh.caps.has(ui.CAP_ICONS) { icons } else { 0u64 }
+    sh.last_strokes = sh.core.fb.strokes.len()
+    sh.last_gpu_us = us
+    us
+}
+
+/// Submits `sh.core.fb` and `text_bytes` to the active native host after any deferred full-screen toggle.
+/// Internal to `pkg/ui`: submits `sh.core.fb` with separate display-link `active` (which includes
+/// queued `Cmds.after` timers) and `animating` (which gates moving-text auto-loosening).
+fn Window.flush_with_anim(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.FrameKind, active: bool, animating: bool, req_flags: u64) -> u64 needs { ui.WindowHost } {
+    flush_with_flags(mut sh, text_bytes, kind, active, animating, req_flags)
+}
+
+pub fn Window.flush(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.FrameKind, active: bool) -> u64 needs { ui.WindowHost } {
+    flush_with_flags(mut sh, text_bytes, kind, active, active, 0u64)
+}
+
+/// Submits `sh.core.fb` offscreen (`PRESENT_OFFSCREEN`) without acquiring a swapchain drawable.
+pub fn Window.flush_offscreen(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.FrameKind, active: bool) -> u64 needs { ui.WindowHost } {
+    flush_with_flags(mut sh, text_bytes, kind, active, active, ui.PRESENT_OFFSCREEN)
+}
+
+/// Submits `sh.core.fb` with `PRESENT_SYNC_TX`: on macOS (main thread), commits the Metal drawable
+/// inside the active `CATransaction` in lockstep with hosted native subviews; on Linux, Windows, and
+/// iOS, performs an ordinary present.
+pub fn Window.flush_sync(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.FrameKind, active: bool) -> u64 needs { ui.WindowHost } {
+    flush_with_flags(mut sh, text_bytes, kind, active, active, ui.PRESENT_SYNC_TX)
+}
+
+/// Encodes `w`'s current declaration and shown slabs into `sh`'s GPU frame buffers without
+/// presenting. Pair with `Scene.step_host_deferred` or `Scene.step_host_with_deferred` when
+/// inspecting layout, running a second step pass, or patching `Shown` between stepping and encoding.
+pub fn Window.encode<Msg>(mut sh: ui.Window, w: ui.Scene<Msg>, kind: ui.engine.FrameKind) {
+    sh.core.encode(w.slab.v.decl, w.slab.shown, kind)
+    stage_overlay_hits(mut sh, w.slab.v.decl.has_overlay, w.slab.out.hits.view_of())
+}
+
+/// Internal to `pkg/ui`: updates the encode-deferral latch and returns its prior value.
+@inline(always)
+@budget(max_heap_allocs: 0)
+fn Window.swap_defer_encode(mut sh: ui.Window, deferred: bool) -> bool {
+    let prev = sh.defer_encode
+    sh.defer_encode = deferred
+    prev
+}
+
+/// Internal to `pkg/ui`: true when the host was last presented with `active` (bit 0)
+/// and `active` is now false, so a final `.Idle` present is needed to disarm the display link.
+@budget(max_heap_allocs: 0)
+fn Window.needs_active_disarm(sh: ui.Window, active: bool) -> bool {
+    sh.is_open() && sh.last_onscreen_active && !active
+}
+
+/// Closes the native window if open. When the host rejects close (for example
+/// `ui.engine.CLOSE_WRONG_THREAD`), `is_open()` remains `true` and live frame state,
+/// `live_box`, staged accessibility updates, overlay hits, and cursor stay intact for retry.
+@budget(max_heap_allocs: 0)
+pub fn Window.close(mut sh: ui.Window) needs { ui.WindowHost } {
+    if sh.core.close_host() || !sh.core.is_open() {
+        retire_live_state(mut sh)
+        sh.last_onscreen_active = false
+        clear_staged_a11y(mut sh)
+        sh.overlay_hits.clear()
+        sh.overlay_hits_blocking = 0u64
+        sh.overlay_hits_dirty = false
+        sh.overlay_hits_synced = false
+        sh.cursor = ui.PointerCursor.Default
+    }
+}
+
+impl ui.engine.Backend for ui.Window {
+    fn present(mut sh: ui.Window, decl: ui.engine.Decl, shown: ui.engine.Shown, out: ui.engine.Projected, kind: ui.engine.FrameKind) {
+        if !sh.defer_encode {
+            sh.core.encode(decl, shown, kind)
+            stage_overlay_hits(mut sh, decl.has_overlay, out.hits.view_of())
+        }
+    }
+    fn access(mut sh: ui.Window, a: ui.engine.Access) {
+        sh.core.note_access(a)
+        if sh.core.host_handle() != 0u64 && sh.caps.has(ui.CAP_A11Y) && !a.update.is_empty() {
+            stage_a11y(mut sh, a)
+        }
+    }
+    fn fullscreen(mut sh: ui.Window) { sh.core.toggle_fullscreen() }
+    fn projects_paint() -> bool { false }
+}

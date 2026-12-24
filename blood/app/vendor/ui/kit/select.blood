@@ -1,0 +1,123 @@
+/// Themed dropdown select and standalone action menu controls over `ui.View`.
+namespace ui.kit
+
+priv const SELECT_RADIUS: f32 = 6.0
+
+/// Themed dropdown select. Trigger lives at `key/trigger/action`; when `open`, each option
+/// lives at `key/menu/<index>/item` inside a non-blocking overlay column. Out-of-bounds
+/// `selected` falls back to `placeholder`.
+pub fn select<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    placeholder: str,
+    options: [str],
+    selected: Option<u64>,
+    open: bool,
+    theme: ui.tokens.Theme,
+    move on_toggle: Msg,
+    pick: |u64| -> Msg,
+) {
+    let t = kit_theme(theme)
+    let trigger_bg = t.bg
+    let border = t.subtle.with_alpha(0.35)
+    let ink = t.text
+    let quiet = t.muted
+    let has_sel = selected is .Some(ix) && ix < options.len()
+    v.col(key, ui.Box { h: .Hug, gap: 4.0 }, |mut v| {
+        v.stack("trigger", ui.Box { h: .Fixed { pt: 34.0 } }, |mut v| {
+            let action_id = v.scope_id().child("action")
+            let fg = if has_sel { ink } else { quiet }
+            let (hover_bg, pressed_bg) = kit_button_fill_states(trigger_bg, fg)
+            let action_st = v.style(ui.Style {
+                pad: ui.Insets { left: 10.0, top: 8.0, right: 28.0, bottom: 8.0 }
+                radius: SELECT_RADIUS
+                border_w: 1.0
+                bg: .Some(trigger_bg)
+                hover_bg
+                pressed_bg
+                border: .Some(border)
+                color: .Some(fg)
+                focus_for: action_id
+            })
+            // Branch around `button_box` so heap-backed strings (>23 bytes) stay borrowed.
+            if selected is .Some(ix) && ix < options.len() {
+                v.button_box("action", options[ix], .Fill, .Fill, action_st, move on_toggle)
+            } else {
+                v.button_box("action", placeholder, .Fill, .Fill, action_st, move on_toggle)
+            }
+            v.describe(if open && options.len() > 0u64 { ui.EXPANDED } else { 0u8 }, "")
+            let ornament_st = v.style(ui.Style {
+                pad: ui.Insets { left: 0.0, top: 0.0, right: 8.0, bottom: 0.0 }
+            })
+            v.row("ornament", ui.Box { h: .Fill, align: .Center, style: ornament_st }, |mut v| {
+                v.decorative()
+                v.spacer("lead", .Fill, .Fill)
+                v.system_symbol(
+                    "chev",
+                    if open && options.len() > 0u64 { "chevron.up" } else { "chevron.down" },
+                    14.0,
+                    11.0,
+                    1u8,
+                    .Color { color: quiet },
+                )
+            })
+        })
+        if open {
+            option_menu(mut v, "menu", options, selected, theme, pick)
+        }
+    })
+}
+
+/// Standalone non-blocking overlay action menu. Items live at `key/<index>/item` and carry
+/// `ui.SELECTABLE`. An empty `labels` slice is a no-op.
+pub fn menu<Msg>(mut v: ui.View<Msg>, key: str, labels: [str], theme: ui.tokens.Theme, pick: |u64| -> Msg) {
+    option_menu(mut v, key, labels, .None, theme, pick)
+}
+
+priv fn option_menu<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    labels: [str],
+    selected: Option<u64>,
+    theme: ui.tokens.Theme,
+    pick: |u64| -> Msg,
+) {
+    if labels.len() == 0 { return }
+    let t = kit_theme(theme)
+    let menu_bg = t.surface
+    let border = t.subtle.with_alpha(0.35)
+    let active_bg = t.border
+    let ink = t.text
+    let item_radius = SELECT_RADIUS - 2.0
+    let menu_st = v.style(ui.Style {
+        pad: ui.Insets.all(4.0)
+        radius: SELECT_RADIUS
+        border_w: 1.0
+        bg: .Some(menu_bg)
+        border: .Some(border)
+        shadow_blur: 10.0
+        shadow_dy: 4.0
+        shadow_alpha: 0.22
+        overlay: true
+        blocks_input: false
+    })
+    v.col(key, ui.Box { h: .Hug, gap: 2.0, style: menu_st }, |mut v| {
+        for i in 0..labels.len() {
+            let is_sel = selected is .Some(ix) && ix == i
+            let face = if is_sel { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }
+            v.row_ix(i, ui.Box { h: .Fixed { pt: 28.0 } }, |mut v| {
+                let id = v.scope_id().child("item")
+                let item_st = v.style(ui.Style {
+                    font: ui.Font.sized(13.0, face)
+                    pad: ui.Insets.xy(8.0, 5.0)
+                    radius: item_radius
+                    bg: .Some(if is_sel { active_bg } else { ui.Color.clear() })
+                    color: .Some(ink)
+                    focus_for: id
+                })
+                v.button_box("item", labels[i], .Fill, .Fill, item_st, pick(i))
+                v.describe(if is_sel { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+            })
+        }
+    })
+}

@@ -1,0 +1,281 @@
+/// Bounded headless toast queue and stacked non-blocking overlay renderer.
+///
+/// Complements the single-banner `ui.kit.toast` helper in `feedback.blood` by adding a FIFO
+/// queue with deterministic monotonic IDs, eviction at `MAX_TOASTS`, saturating TTL expiration,
+/// sticky toasts (`ttl_ms == 0`), hover pause/resume, and [[toast_stack]].
+namespace ui.kit
+
+/// Default maximum number of concurrent toasts retained by [[ToastQueue]].
+pub const MAX_TOASTS: u64 = 5u64
+/// Default auto-dismiss lifetime for a non-sticky toast, in milliseconds.
+pub const DEFAULT_TOAST_TTL_MS: u32 = 4000u32
+
+priv const TOAST_STACK_GAP: f32 = 8.0
+priv const TOAST_MAX_W: f32 = 380.0
+priv const TOAST_RADIUS: f32 = 6.0
+priv const TOAST_BG_ALPHA: f32 = 0.14
+priv const TOAST_BORDER_ALPHA: f32 = 0.45
+priv const TOAST_SHADOW_BLUR: f32 = 10.0
+priv const TOAST_SHADOW_DY: f32 = 4.0
+priv const TOAST_SHADOW_ALPHA: f32 = 0.20
+
+/// Semantic severity tone for a queued toast notification.
+@derive(Copy, Eq, Hash, Show)
+pub enum ToastTone {
+    Info
+    Success
+    Warning
+    Error
+}
+
+impl std.Default for ui.kit.ToastTone {
+    fn default() -> ui.kit.ToastTone { ui.kit.ToastTone.Info }
+}
+
+/// Maps `tone` onto the kit's shared [[FeedbackTone]] scale.
+pub fn ToastTone.to_feedback(tone: ToastTone) -> FeedbackTone {
+    match tone {
+        ToastTone.Info => FeedbackTone.Info
+        ToastTone.Success => FeedbackTone.Ok
+        ToastTone.Warning => FeedbackTone.Warn
+        ToastTone.Error => FeedbackTone.Danger
+    }
+}
+
+priv fn toast_glyph(tone: ToastTone) -> str {
+    match tone {
+        ToastTone.Info => "i"
+        ToastTone.Success => "✓"
+        ToastTone.Warning => "!"
+        ToastTone.Error => "×"
+    }
+}
+
+/// One notification entry stored in [[ToastQueue]].
+///
+/// A `ttl_ms` of `0` marks the toast as sticky so [[ToastQueue.tick]] never expires it.
+@derive(Eq, Show)
+pub struct ToastItem {
+    pub id: u64
+    pub title: str
+    pub detail: str
+    pub ttl_ms: u32
+    pub elapsed_ms: u32 = 0u32
+    pub tone: ToastTone = .Info
+    pub dismissible: bool = true
+}
+
+/// Returns `true` when `item` has `ttl_ms == 0` and must be dismissed explicitly.
+pub fn ToastItem.is_sticky(item: ToastItem) -> bool {
+    item.ttl_ms == 0u32
+}
+
+/// Returns `true` when `item` is non-sticky and `elapsed_ms >= ttl_ms`.
+pub fn ToastItem.is_expired(item: ToastItem) -> bool {
+    item.ttl_ms > 0u32 && item.elapsed_ms >= item.ttl_ms
+}
+
+/// Pure headless bounded FIFO queue of [[ToastItem]]s with monotonic IDs and pause support.
+pub struct ToastQueue {
+    priv items: Vec<ToastItem>
+    priv max_items: u64
+    priv next_id: u64
+    priv paused: bool
+}
+
+/// Creates an empty [[ToastQueue]] capped at [[MAX_TOASTS]].
+pub fn ToastQueue.new() -> ToastQueue {
+    ToastQueue.with_max(MAX_TOASTS)
+}
+
+/// Creates an empty [[ToastQueue]] capped at `max_items`.
+///
+/// When `max_items == 0`, [[ToastQueue.push]] rejects incoming items and returns `0`.
+pub fn ToastQueue.with_max(max_items: u64) -> ToastQueue {
+    ToastQueue { items: [], max_items, next_id: 1u64, paused: false }
+}
+
+/// Returns the number of live toasts currently queued.
+pub fn ToastQueue.len(q: ToastQueue) -> u64 {
+    q.items.len()
+}
+
+/// Returns `true` when no toasts are queued.
+pub fn ToastQueue.is_empty(q: ToastQueue) -> bool {
+    q.items.len() == 0u64
+}
+
+/// Returns the configured maximum number of queued toasts.
+pub fn ToastQueue.max_items(q: ToastQueue) -> u64 {
+    q.max_items
+}
+
+/// Returns `true` while auto-expiration is paused (for example while the stack is hovered).
+pub fn ToastQueue.is_paused(q: ToastQueue) -> bool {
+    q.paused
+}
+
+/// Borrows the queued toasts in oldest-to-newest order.
+pub fn ToastQueue.items(q: ToastQueue) -> [ToastItem] {
+    q.items.view_of()
+}
+
+/// Appends a toast, evicting the oldest entry if the queue is at `max_items`.
+///
+/// Returns the assigned monotonic ID (`>= 1`), or `0` if `max_items == 0`.
+pub fn ToastQueue.push(
+    mut q: ToastQueue,
+    tone: ToastTone,
+    move title: str,
+    move detail: str,
+    ttl_ms: u32,
+    dismissible: bool,
+) -> u64 {
+    if q.max_items == 0u64 {
+        let _ = move title
+        let _ = move detail
+        return 0u64
+    }
+    loop {
+        if q.items.len() < q.max_items { break }
+        q.items.drop_front(1u64)
+    }
+    let id = q.next_id
+    q.next_id = std.u64.saturating_add(q.next_id, 1u64)
+    q.items.push(ToastItem {
+        id
+        title: move title
+        detail: move detail
+        ttl_ms
+        elapsed_ms: 0u32
+        tone
+        dismissible
+    })
+    id
+}
+
+/// Removes the toast with identifier `id`, returning `true` if one was removed.
+pub fn ToastQueue.dismiss(mut q: ToastQueue, id: u64) -> bool {
+    for i in 0..q.items.len() {
+        if q.items[i].id == id {
+            let _ = q.items.try_remove(i)
+            return true
+        }
+    }
+    false
+}
+
+/// Removes every queued toast without resetting the monotonic ID sequence.
+pub fn ToastQueue.dismiss_all(mut q: ToastQueue) {
+    q.items.clear()
+}
+
+/// Pauses TTL progression during [[ToastQueue.tick]].
+pub fn ToastQueue.pause(mut q: ToastQueue) {
+    q.paused = true
+}
+
+/// Resumes TTL progression during [[ToastQueue.tick]].
+pub fn ToastQueue.resume(mut q: ToastQueue) {
+    q.paused = false
+}
+
+/// Advances elapsed time on all non-sticky toasts (`ttl_ms > 0`) by `dt_ms` using saturating
+/// addition and removes expired entries.
+///
+/// Does nothing and returns `0` while paused or empty. Returns the number of toasts removed.
+pub fn ToastQueue.tick(mut q: ToastQueue, dt_ms: u32) -> u64 {
+    if q.paused || q.items.len() == 0u64 { return 0u64 }
+    loop (i: u64 = 0u64, removed: u64 = 0u64) {
+        if i >= q.items.len() { break removed }
+        let ttl = q.items[i].ttl_ms
+        if ttl == 0u32 {
+            continue(i + 1u64, removed)
+        }
+        let next = std.u32.saturating_add(q.items[i].elapsed_ms, dt_ms)
+        if next >= ttl {
+            let _ = q.items.try_remove(i)
+            continue(i, removed + 1u64)
+        } else {
+            q.items[i].elapsed_ms = next
+            continue(i + 1u64, removed)
+        }
+    }
+}
+
+/// Renders a non-blocking vertical overlay stack of themed toasts.
+///
+/// Returns immediately with 0 nodes when `items` is empty. Each toast is keyed by its stable
+/// `item.id` (`key/<id>`) so dismissing an earlier entry never shifts identity; dismissible
+/// toasts expose a `"dismiss"` button calling `on_dismiss(item.id)`.
+pub fn toast_stack<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    items: [ToastItem],
+    theme: ui.tokens.Theme,
+    on_dismiss: |u64| -> Msg,
+) {
+    if items.len() == 0u64 { return }
+    let t = kit_theme(theme)
+    let stack_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+    })
+    v.col(key, ui.Box { w: .Hug, h: .Hug, max_w: TOAST_MAX_W, gap: TOAST_STACK_GAP, style: stack_st }, |mut v| {
+        for i in 0..items.len() {
+            let id = items[i].id
+            let tone = items[i].tone
+            let dismissible = items[i].dismissible
+            let ink = kit_status_color(theme, tone.to_feedback())
+            let bg = ui.Color.over_srgb(t.surface, ink, TOAST_BG_ALPHA)
+            let border = ink.with_alpha(TOAST_BORDER_ALPHA)
+            let card_st = v.style(ui.Style {
+                overlay: true
+                blocks_input: false
+                bg: .Some(bg)
+                border_w: 1.0
+                border: .Some(border)
+                radius: TOAST_RADIUS
+                pad: ui.Insets.xy(14.0, 10.0)
+                shadow_blur: TOAST_SHADOW_BLUR
+                shadow_dy: TOAST_SHADOW_DY
+                shadow_alpha: TOAST_SHADOW_ALPHA
+            })
+            v.row_ix(id, ui.Box { w: .Hug, h: .Hug, gap: 12.0, align: .Center, style: card_st }, |mut v| {
+                let sym_st = v.style(ui.Style {
+                    font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+                    color: .Some(ink)
+                })
+                v.text("symbol", toast_glyph(tone), sym_st)
+                v.decorative()
+                v.col("content", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }, |mut v| {
+                    if items[i].title != "" {
+                        let title_st = v.style(ui.Style {
+                            font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+                            color: .Some(t.text)
+                        })
+                        v.text("title", items[i].title, title_st)
+                    }
+                    if items[i].detail != "" {
+                        let detail_st = v.style(ui.Style {
+                            font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+                            color: .Some(t.muted)
+                        })
+                        v.text("detail", items[i].detail, detail_st)
+                    }
+                })
+                if dismissible {
+                    let btn_id = v.scope_id().child("dismiss")
+                    let btn_st = v.style(ui.Style {
+                        bg: .Some(ui.Color.clear())
+                        color: .Some(ink)
+                        pad: ui.Insets.xy(8.0, 4.0)
+                        radius: 4.0
+                        focus_for: btn_id
+                    })
+                    v.button_styled("dismiss", "Dismiss", btn_st, on_dismiss(id))
+                }
+            })
+        }
+    })
+}

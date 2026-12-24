@@ -1,0 +1,161 @@
+/// C's layout rules as Blood applies them: field placement and padding, tagged-union payloads,
+/// transparent wrappers, and the size/align/offset asserts that pin every declaration to Blood's layout.
+namespace abi
+
+/// C's layout: each field at the next multiple of its alignment (its `@align(N)` when larger), the struct
+/// aligned to its widest field or its own `@align(N)` and sized to a multiple of that. `nopad` refuses the
+/// first padding byte, naming the field it falls before. The struct's own `@align(N)` is spelled on its
+/// first field, which C11 and Metal both read as the struct's.
+priv fn place_at(s: std.meta.Schema, fields: Vec<std.meta.Field>, layout: std.meta.Layout, d: Dialect, mut pre: Prelude, depth: u32, check: PointeeCheck) -> Placement fails { std.meta.Refused } {
+    if fields.len() == 0 { fail refuse("", "an empty struct has no C layout") }
+    check_align(layout.align, "")?
+    let nopad = layout.repr is std.meta.Repr.C { nopad: true }
+    let out: Vec<Placed> = []; let seen = std.Set.new<str>(); let off: u64 = 0; let top: u64 = larger(1, layout.align.to_u64())
+    for i in 0..fields.len() {
+        let f = fields[i].clone()
+        shader_check_ident(d, f.name, "field name", f.name)?
+        if !seen.insert(f.name.clone()) { fail refuse(f.name, "duplicate field name `${f.name}`") }
+        let sp = spell_field_at(s, f, d, mut pre, depth, check)?
+        let own_u32: u32 = layout.fields.get(i) ?? 0
+        check_align(own_u32, f.name)?
+        let own: u64 = own_u32.to_u64()
+        let want = if i == 0 { larger(own, layout.align.to_u64()) } else { own }
+        let a = larger(sp.align, want); let at = round_up(off, a, f.name)?
+        if nopad && at != off { fail refuse(f.name, "`@repr(C, nopad)` leaves ${at - off} padding bytes before this field") }
+        let lead: str = if want > sp.align { align_spec(d, want) } else { "" }
+        let sep: str = if sp.base.ends_with("*") { "" } else { " " }
+        out.push(Placed { name: f.name.clone(), decl: "${lead}${sp.base}${sep}${f.name}${sp.suffix}", offset: at, base: sp.base.clone(), suffix: sp.suffix.clone(), align: a, size: sp.size, target_size: sp.target_size, target_align: sp.target_align })
+        off = add_u64(at, sp.size, f.name)?; top = larger(top, a)
+    }
+    let size = round_up(off, top, "")?
+    if nopad && size != off { fail refuse("", "`@repr(C, nopad)` leaves ${size - off} tail padding bytes") }
+    Placement { fields: out, size, align: top }
+}
+
+priv fn placed_offset(name: str, offset: u64) -> Placed {
+    Placed { name: name.clone(), decl: "", offset, base: "", suffix: "", align: 1u64, size: 0u64, target_size: 0u64, target_align: 1u64 }
+}
+
+/// A tagged union's member lines and where they sit.
+priv struct TaggedUnion { priv lines: str, priv at: Placement }
+
+/// A `@repr(C, uN)` enum with fields, as Blood lays it out: the tag, then at the next multiple of the
+/// widest variant's alignment a union of one struct per variant with fields, each placed by C's rules.
+/// Its `@align(N)` is spelled on the tag. A variant that holds its own enum is boxed in Blood, so it is refused.
+priv fn place_tagged_at(s: std.meta.Schema, def: std.meta.Def, int: std.meta.Scalar, variants: Vec<std.meta.Variant>, align: u32, d: Dialect, mut pre: Prelude, depth: u32, check: PointeeCheck) -> TaggedUnion fails { std.meta.Refused } {
+    let tag = spell_scalar(int, d, "tag", mut pre)?
+    let written = std.meta.layout(s, def).fields; let field_at: u64 = 0
+    let arms: str = ""; let inner: Vec<Placed> = []; let wide: u64 = 1; let most: u64 = 0
+    let seen_defs = Set.new<u64>(); let seen_tys = Set.new<u64>()
+    for v in variants { if v.fields.len() != 0 {
+        for f in v.fields { if reaches_nominal_with(s, field_ty(f), def, mut seen_defs, mut seen_tys) { fail refuse(f.name, "variant `${v.name}` holds its own enum, which Blood boxes, so it has no C layout") } }
+        let aligns: Vec<u32> = []
+        for f in v.fields { aligns.push(written.get(field_at) ?? 0); field_at = field_at + 1 }
+        let plain = std.meta.Layout { repr: std.meta.Repr.C { nopad: false }, align: 0, fields: aligns }
+        let p = place_at(s, v.fields, plain, d, mut pre, depth, check)?; let body: str = ""
+        for f in p.fields { body.push("            ${f.decl};\n"); inner.push(placed_offset("payload.${v.name}.${f.name}", f.offset)) }
+        arms.push("        struct {\n${body}        } ${v.name};\n")
+        wide = larger(wide, p.align); most = larger(most, p.size)
+    } }
+    let off = round_up(tag.size, wide, "payload")?; let top = larger(larger(tag.align, wide), align.to_u64())
+    let lead: str = if align.to_u64() > tag.align { align_spec(d, align.to_u64()) } else { "" }
+    let fields: Vec<Placed> = [placed_offset("tag", 0), placed_offset("payload", off)]
+    for x in inner { fields.push(placed_offset(x.name, add_u64(off, x.offset, x.name)?)) }
+    let total = round_up(add_u64(off, most, "payload")?, top, "")?
+    TaggedUnion { lines: "    ${lead}${tag.base} tag;\n    union {\n${arms}    } payload;\n", at: Placement { fields, size: total, align: top } }
+}
+
+/// The `Name_Variant = index` constants every C enum exposes, in declaration order: the one
+/// list a fieldless `@repr(uN)` enum and a `@repr(C, uN)` tagged union both emit.
+priv fn enum_cases(name: str, variants: Vec<std.meta.Variant>) -> str fails { std.meta.Refused } {
+    let cases: str = ""
+    for i in 0..variants.len() {
+        let cname: str = "${name}_${variants[i].name}"
+        if !c_ident_ok(cname) {
+            fail refuse(variants[i].name, "enum constant `${cname}` is not a legal non-keyword C identifier")
+        }
+        if i > 0 { cases.push(", ") }
+        cases.push("${cname} = ${i}")
+    }
+    cases
+}
+
+/// The tag constants a `@repr(C, uN)` tagged union exposes (`Name_Variant = index` for every
+/// variant, fieldless ones included), so C can switch on `tag` by name instead of a magic number.
+priv fn tagged_enum_decl(name: str, variants: Vec<std.meta.Variant>) -> str fails { std.meta.Refused } {
+    let cases: str = enum_cases(name, variants)?
+    "enum { ${cases} };\n"
+}
+
+/// `name`'s struct block from its member lines, then its asserts.
+priv fn struct_decl(name: str, lines: str, p: Placement, d: Dialect) -> str {
+    if d is Dialect.Wgsl || d is Dialect.Hlsl { return "" }
+    let block: str = match d { Dialect.C => "typedef struct ${name} {\n${lines}} ${name};\n", Dialect.Metal => "struct ${name} {\n${lines}};\n", Dialect.Wgsl | Dialect.Hlsl => "" }
+    "${block}${asserts(name, p.size, p.align, p.fields, d)}"
+}
+
+/// The size, alignment and per-field offset asserts that pin a declaration to Blood's layout.
+priv fn asserts(name: str, size: u64, align: u64, fields: Vec<Placed>, d: Dialect) -> str {
+    if d is Dialect.Wgsl || d is Dialect.Hlsl { return "" }
+    let (check, align_of, offset_of) = match d { Dialect.C => ("_Static_assert", "_Alignof", "offsetof"), Dialect.Metal => ("static_assert", "alignof", "__builtin_offsetof"), Dialect.Wgsl | Dialect.Hlsl => ("", "", "") }
+    let out: str = "${check}(sizeof(${name}) == ${size}, \"${name}: size\");\n${check}(${align_of}(${name}) == ${align}, \"${name}: align\");\n"
+    for f in fields { out.push("${check}(${offset_of}(${name}, ${f.name}) == ${f.offset}, \"${name}.${f.name}: offset\");\n") }
+    out
+}
+
+/// A `@repr(uN)` enum: C gets the integer typedef and `Name_Case` constants in declaration order, Metal a
+/// typed enum with the same constants. WGSL and HLSL use `shader_decl.blood`.
+priv fn enum_decl(name: str, variants: Vec<std.meta.Variant>, int: std.meta.Scalar, d: Dialect) -> str fails { std.meta.Refused } {
+    if d is Dialect.Wgsl || d is Dialect.Hlsl { return "" }
+    let l = lane(int); let cases: str = enum_cases(name, variants)?
+    let head: str = match d { Dialect.C => "typedef ${l.c} ${name};\nenum { ${cases} };\n", Dialect.Metal => "enum ${name} : ${l.metal} { ${cases} };\n", Dialect.Wgsl | Dialect.Hlsl => "" }
+    "${head}${asserts(name, l.size, l.size, [], d)}"
+}
+
+/// A transparent typedef must have exactly its field's layout, as the native backend requires.
+priv fn spell_wrapper_at(s: std.meta.Schema, f: std.meta.Field, layout: std.meta.Layout, d: Dialect, mut pre: Prelude, depth: u32, check: PointeeCheck) -> Spelled fails { std.meta.Refused } {
+    check_align(layout.align, f.name)?
+    let own: u64 = 0
+    for fa in layout.fields {
+        check_align(fa, f.name)?
+        own = larger(own, fa.to_u64())
+    }
+    let e = spell_field_at(s, f, d, mut pre, depth, check)?
+    let requested = larger(layout.align.to_u64(), own)
+    if requested > e.align { fail refuse(f.name, "transparent alignment exceeds its field's alignment") }
+    e
+}
+
+/// Follow inline storage before spelling it, so a mutually recursive cell cannot recurse forever.
+priv fn reaches_nominal_with(s: std.meta.Schema, ty: std.meta.Ty, target: std.meta.Def, mut seen_defs: Set<u64>, mut seen_tys: Set<u64>) -> bool {
+    if seen_tys.contains(ty.id) { return false }
+    let pending: Vec<std.meta.Ty> = [ty]
+    loop (i: u64 = 0) {
+        if i == pending.len() { break false }
+        let cur = pending[i]
+        if !seen_tys.insert(cur.id) { continue(i + 1) }
+        match std.meta.ty_node(s, cur) {
+            std.meta.TyNode.Named { def, args } => {
+                if args.len() == 0 {
+                    if def.id == target.id { break true }
+                    if seen_defs.insert(def.id) {
+                        match std.meta.def_info(s, def).shape {
+                            std.meta.DefShape.Struct { fields, .. } => for f in fields { pending.push(field_ty(f)) }
+                            std.meta.DefShape.Enum { variants, .. } => for v in variants { for f in v.fields { pending.push(field_ty(f)) } }
+                            _ => ()
+                        }
+                    }
+                }
+            }
+            std.meta.TyNode.Array { elem, .. } => pending.push(elem)
+            std.meta.TyNode.Tuple { items } => pending.append_move(move items)
+            _ => ()
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn reaches_nominal(s: std.meta.Schema, ty: std.meta.Ty, target: std.meta.Def) -> bool {
+    let seen_defs = Set.new<u64>(); let seen_tys = Set.new<u64>()
+    reaches_nominal_with(s, ty, target, mut seen_defs, mut seen_tys)
+}

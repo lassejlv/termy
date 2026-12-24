@@ -1,0 +1,327 @@
+/// How a Blood type is spelled in C11, Metal, WGSL and HLSL: scalar lanes, SIMD and array spelling, and the
+/// prelude typedefs (`blood_f16`, `blood_cfn_t`, vectors, `blood_bytes_t`, `blood_strpool_t`, `blood_vec_<T>`)
+/// each declaration needs, guarded so `c_header` emits each one once.
+namespace abi
+
+/// A scalar's spelling in each dialect, its short name and its size; a dialect field is empty where it has none.
+priv struct Lane { priv c: str, priv metal: str, priv wgsl: str, priv hlsl: str, priv short: str, priv size: u64 }
+
+/// The C ABI pointer width every native Blood target the C bridge is emitted for uses. The one
+/// place a 32-bit C target would change: every `Ptr`/`MutPtr`/`CFn`/`CStr` spelling and its layout
+/// asserts read it instead of an inline `8`.
+pub const C_POINTER_BYTES: u64 = 8u64
+
+priv fn lane(k: std.meta.Scalar) -> Lane {
+    match k {
+        std.meta.Scalar.U8 => Lane { c: "uint8_t", metal: "uchar", wgsl: "", hlsl: "", short: "u8", size: 1 }
+        std.meta.Scalar.U16 => Lane { c: "uint16_t", metal: "ushort", wgsl: "", hlsl: "uint16_t", short: "u16", size: 2 }
+        std.meta.Scalar.U32 => Lane { c: "uint32_t", metal: "uint", wgsl: "u32", hlsl: "uint", short: "u32", size: 4 }
+        std.meta.Scalar.U64 => Lane { c: "uint64_t", metal: "ulong", wgsl: "", hlsl: "uint64_t", short: "u64", size: 8 }
+        std.meta.Scalar.I8 => Lane { c: "int8_t", metal: "char", wgsl: "", hlsl: "", short: "i8", size: 1 }
+        std.meta.Scalar.I16 => Lane { c: "int16_t", metal: "short", wgsl: "", hlsl: "int16_t", short: "i16", size: 2 }
+        std.meta.Scalar.I32 => Lane { c: "int32_t", metal: "int", wgsl: "i32", hlsl: "int", short: "i32", size: 4 }
+        std.meta.Scalar.I64 => Lane { c: "int64_t", metal: "long", wgsl: "", hlsl: "int64_t", short: "i64", size: 8 }
+        std.meta.Scalar.F32 => Lane { c: "float", metal: "float", wgsl: "f32", hlsl: "float", short: "f32", size: 4 }
+        std.meta.Scalar.F64 => Lane { c: "double", metal: "", wgsl: "", hlsl: "double", short: "f64", size: 8 }
+        std.meta.Scalar.F16 => Lane { c: "blood_f16", metal: "half", wgsl: "f16", hlsl: "float16_t", short: "f16", size: 2 }
+        std.meta.Scalar.Bool => Lane { c: "bool", metal: "bool", wgsl: "", hlsl: "", short: "bool", size: 1 }
+    }
+}
+
+/// A field's type spelled: `base name suffix` declares it (`float uv[4]`); `size` and `align` are
+/// where Blood/C puts it, while `target_size` and `target_align` are the dialect's natural size and
+/// alignment (equal to `size`/`align` for C and Metal; distinct for e.g. WGSL `vec3<T>` or HLSL vectors).
+priv struct Spelled { priv base: str, priv suffix: str, priv size: u64, priv align: u64, priv target_size: u64, priv target_align: u64 }
+/// One field placed: its C/Metal declaration, its byte offset, and the spelled type and alignment metadata.
+priv struct Placed { priv name: str, priv decl: str, priv offset: u64, priv base: str, priv suffix: str, priv align: u64, priv size: u64, priv target_size: u64, priv target_align: u64 }
+/// A struct laid out by C's rules: its fields in order, its size and its alignment.
+priv struct Placement { priv fields: Vec<Placed>, priv size: u64, priv align: u64 }
+/// One proven-valid nominal (`@repr(C)` struct, non-linear `@repr(transparent)` wrapper, or
+/// `@repr(C, uN)` tagged union) cached per declaration with its deepest `spell_ty_at` offset
+/// (`height`) relative to entry depth and whether pointer pointees were validated (`checked`).
+priv struct SpellMemo { priv base: str, priv size: u64, priv align: u64, priv target_size: u64, priv target_align: u64, priv height: u32, priv checked: bool }
+/// The C prelude one declaration needs: `#ifndef`-guarded typedefs and inline sink extenders,
+/// each written once per declaration and deduplicated across `c_header`, plus per-declaration
+/// memoization state for nominal layout spelling, `f16` reachability, and pointer validation.
+priv struct Prelude {
+    priv seen: std.Set<str>,
+    priv text: str,
+    priv memo: std.Map<u64, SpellMemo>,
+    priv f16_memo: std.Map<u64, bool>,
+    priv ptr_walk: AbiWalk,
+    priv max_depth: u32,
+}
+
+priv fn prelude_new() -> Prelude {
+    Prelude {
+        seen: std.Set.new<str>(),
+        text: "",
+        memo: std.Map.new<u64, SpellMemo>(),
+        f16_memo: std.Map.new<u64, bool>(),
+        ptr_walk: abi_walk(),
+        max_depth: 0u32,
+    }
+}
+
+priv fn is_pow2(a: u64) -> bool { a != 0 && (a & (a - 1)) == 0 }
+priv fn check_align(a: u32, field: str) fails { std.meta.Refused } {
+    if a != 0 && !is_pow2(a.to_u64()) { fail refuse(field, "alignment ${a} is not a power of two") }
+}
+priv fn add_u64(a: u64, b: u64, field: str) -> u64 fails { std.meta.Refused } {
+    if b > std.u64.MAX - a { fail refuse(field, "type layout size overflows u64") }
+    a + b
+}
+priv fn mul_u64(a: u64, b: u64, field: str) -> u64 fails { std.meta.Refused } {
+    if a != 0 && b > std.u64.MAX / a { fail refuse(field, "type layout size overflows u64") }
+    a * b
+}
+priv fn round_up(n: u64, a: u64, field: str) -> u64 fails { std.meta.Refused } {
+    if !is_pow2(a) { fail refuse(field, "alignment ${a} is not a power of two") }
+    let mask = a - 1
+    add_u64(n, mask, field)? & (std.u64.MAX ^ mask)
+}
+priv fn larger(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+priv fn field_ty(f: std.meta.Field) -> std.meta.Ty {
+    match f.refined { .Some(rf) => rf.base, .None => f.ty }
+}
+priv fn align_spec(d: Dialect, n: u64) -> str { match d { Dialect.C => "_Alignas(${n}) ", Dialect.Metal => "alignas(${n}) ", Dialect.Wgsl | Dialect.Hlsl => "" } }
+
+/// Blood's in-memory SIMD alignment, matching `compiler/codegen/layout.blood`'s `simd_align`:
+/// 2/4/8/16 lanes align to their byte size capped at 16; other widths align to their lane.
+priv fn blood_simd_align(lane_size: u64, width: u32) -> u64 {
+    if width == 2 || width == 4 || width == 8 || width == 16 {
+        let s: u64 = lane_size * width.to_u64()
+        if s < 16u64 { s } else { 16u64 }
+    } else { lane_size }
+}
+
+priv fn emit_prelude(mut pre: Prelude, key: str, body: str) {
+    if pre.seen.insert(key.clone()) { pre.text.push("#ifndef ${key}\n#define ${key}\n${body}#endif\n") }
+}
+
+/// Portable scalar IEEE-754 binary16 typedef for Clang (`_Float16`), GCC 12+ (`__FLT16_MANT_DIG__`),
+/// and older GCC / generic ISO C11 (`uint16_t` storage with identical 2-byte size & alignment).
+priv fn emit_f16_prelude(mut pre: Prelude) {
+    emit_prelude(mut pre, "blood_f16_defined",
+        "#if defined(__clang__) || defined(__FLT16_MANT_DIG__)\ntypedef _Float16 blood_f16;\n#else\ntypedef uint16_t blood_f16;\n#endif\n")
+}
+
+priv fn emit_cfn_prelude(mut pre: Prelude) {
+    emit_prelude(mut pre, "blood_cfn_t_defined", "typedef void (*blood_cfn_t)(void);\n")
+}
+
+priv fn emit_iovec_prelude(mut pre: Prelude) {
+    emit_prelude(mut pre, "blood_iovec_t_defined", "typedef struct { const void *iov_base; size_t iov_len; } blood_iovec_t;\n")
+}
+
+priv fn emit_cnfds_prelude(mut pre: Prelude) {
+    emit_prelude(mut pre, "blood_cnfds_t_defined",
+        "#ifdef __linux__\ntypedef uint64_t blood_cnfds_t;\n#else\ntypedef uint32_t blood_cnfds_t;\n#endif\n")
+}
+
+priv fn emit_coff_prelude(mut pre: Prelude) {
+    emit_prelude(mut pre, "blood_coff_t_defined",
+        "#ifdef _WIN32\ntypedef int32_t blood_coff_t;\n#else\ntypedef int64_t blood_coff_t;\n#endif\n")
+}
+
+priv fn emit_target_int_prelude(mut pre: Prelude, cty: str) {
+    if cty == "blood_cnfds_t" { emit_cnfds_prelude(mut pre) }
+    else if cty == "blood_coff_t" { emit_coff_prelude(mut pre) }
+}
+
+priv fn spell_scalar(k: std.meta.Scalar, d: Dialect, field: str, mut pre: Prelude) -> Spelled fails { std.meta.Refused } {
+    let l = lane(k)
+    let base: str = match d {
+        Dialect.C => {
+            if k is std.meta.Scalar.F16 { emit_f16_prelude(mut pre) }
+            l.c.clone()
+        }
+        Dialect.Metal => l.metal.clone()
+        Dialect.Wgsl => l.wgsl.clone()
+        Dialect.Hlsl => l.hlsl.clone()
+    }
+    if base == "" { fail refuse(field, "`${l.short}` has no ${dialect_name(d)} type") }
+    Spelled { base, suffix: "", size: l.size, align: l.size, target_size: l.size, target_align: l.size }
+}
+
+/// Why a `simd<lane, width>` has no C layout: a lane count C and Blood align differently, a lane
+/// span wider than 16 bytes, or a `bool` lane. `spell_simd` and `flat_ty` both read this one rule.
+@derive(Copy)
+priv enum SimdRefusal { Lanes, Wide, Bool }
+
+/// The one C SIMD layout admission rule: a lane count of 2, 4, 8 or 16 spanning at most 16 bytes,
+/// never `bool`. Anything else is refused, and the C header, the Metal spelling and the flat
+/// crossing check cannot disagree about which vectors C admits.
+priv fn simd_layout_refusal(k: std.meta.Scalar, width: u32) -> Option<SimdRefusal> {
+    if width != 2 && width != 4 && width != 8 && width != 16 { Option.Some(SimdRefusal.Lanes) }
+    else if lane(k).size * width.to_u64() > 16u64 { Option.Some(SimdRefusal.Wide) }
+    else if k is std.meta.Scalar.Bool { Option.Some(SimdRefusal.Bool) }
+    else { Option.None }
+}
+
+/// The lanes-and-bytes half of the rule, which Metal shares: Metal has `bool2` but no lane count
+/// or lane span outside it.
+priv fn simd_shape_refusal(k: std.meta.Scalar, width: u32) -> Option<SimdRefusal> {
+    match simd_layout_refusal(k, width) {
+        .Some(SimdRefusal.Bool) => Option.None,
+        other => other,
+    }
+}
+
+/// The sentence one refusal earns, so both callers word the same rule identically.
+priv fn simd_refusal_text(k: std.meta.Scalar, width: u32, why: SimdRefusal) -> str {
+    let l = lane(k)
+    match why {
+        SimdRefusal.Lanes => "`simd<${l.short}, ${width}>` is aligned to its lane in Blood but padded to a power of two in C and Metal: use 2, 4, 8 or 16 lanes",
+        SimdRefusal.Wide => "`simd<${l.short}, ${width}>` is wider than 16 bytes, where C and Metal stop agreeing on its alignment",
+        SimdRefusal.Bool => "a `bool` vector has no C layout",
+    }
+}
+
+/// A vector of 2, 4, 8 or 16 lanes is aligned to its size, capped at 16 bytes in Blood; C and Metal agree only
+/// up to 16 bytes, so a wider one is refused. Any other width is aligned to its lane in Blood
+/// (`llvm_layout.blood`'s `simd_align`) but padded to the next power of two in C and Metal, so it is refused
+/// too. C spells a portable prelude supporting Clang (`ext_vector_type`), GCC (`vector_size`, with
+/// `_Float16` guarded by `__FLT16_MANT_DIG__`), and MSVC ARM64 (`<arm_neon.h>` `__n64`/`__n128`),
+/// failing closed with `#error` on compilers without matching vector ABI support.
+priv fn spell_simd(k: std.meta.Scalar, width: u32, d: Dialect, field: str, mut pre: Prelude) -> Spelled fails { std.meta.Refused } {
+    let l = lane(k); let size = l.size * width.to_u64()
+    match d {
+        Dialect.C => {
+            if simd_layout_refusal(k, width) is .Some(why) { fail refuse(field, simd_refusal_text(k, width, why)) }
+            let name: str = "blood_${l.short}x${width}"
+            let msvc_arm64: str = if size == 8 {
+                "#elif defined(_MSC_VER) && defined(_M_ARM64)\n#include <arm_neon.h>\ntypedef __n64 ${name};\n#else\n#error \"${name} requires Clang, GCC, or MSVC ARM64 vector ABI support\"\n"
+            } else if size == 16 {
+                "#elif defined(_MSC_VER) && defined(_M_ARM64)\n#include <arm_neon.h>\ntypedef __n128 ${name};\n#else\n#error \"${name} requires Clang, GCC, or MSVC ARM64 vector ABI support\"\n"
+            } else {
+                "#else\n#error \"${name} requires Clang or GCC vector ABI support\"\n"
+            }
+            let body: str = if k is std.meta.Scalar.F16 {
+                "#if defined(__clang__)\ntypedef _Float16 ${name} __attribute__((ext_vector_type(${width})));\n#elif defined(__GNUC__) && defined(__FLT16_MANT_DIG__)\ntypedef _Float16 ${name} __attribute__((vector_size(${size})));\n#elif defined(__GNUC__)\ntypedef uint16_t ${name} __attribute__((vector_size(${size})));\n${msvc_arm64}#endif\n"
+            } else {
+                "#if defined(__clang__)\ntypedef ${l.c} ${name} __attribute__((ext_vector_type(${width})));\n#elif defined(__GNUC__)\ntypedef ${l.c} ${name} __attribute__((vector_size(${size})));\n${msvc_arm64}#endif\n"
+            }
+            emit_prelude(mut pre, "${name}_defined", body)
+            Spelled { base: name, suffix: "", size, align: size, target_size: size, target_align: size }
+        }
+        Dialect.Metal => {
+            if simd_shape_refusal(k, width) is .Some(why) { fail refuse(field, simd_refusal_text(k, width, why)) }
+            if width > 4 || l.metal == "" { fail refuse(field, "`simd<${l.short}, ${width}>` has no Metal vector type") } else { Spelled { base: "${l.metal}${width}", suffix: "", size, align: size, target_size: size, target_align: size } }
+        }
+        Dialect.Wgsl => {
+            if width != 2 && width != 3 && width != 4 {
+                fail refuse(field, "`simd<${l.short}, ${width}>` has no WGSL vector type: use 2, 3 or 4 lanes")
+            }
+            if l.wgsl == "" {
+                fail refuse(field, "`simd<${l.short}, ${width}>` has no WGSL vector type: `${l.short}` is not a host-shareable WGSL scalar")
+            }
+            let c_align: u64 = blood_simd_align(l.size, width)
+            let w_align: u64 = if width == 3 { l.size * 4u64 } else { size }
+            Spelled { base: "vec${width}<${l.wgsl}>", suffix: "", size, align: c_align, target_size: size, target_align: w_align }
+        }
+        Dialect.Hlsl => {
+            if width != 2 && width != 3 && width != 4 {
+                fail refuse(field, "`simd<${l.short}, ${width}>` has no HLSL vector type: use 2, 3 or 4 lanes")
+            }
+            if l.hlsl == "" {
+                fail refuse(field, "`simd<${l.short}, ${width}>` has no HLSL vector type: `${l.short}` is not a supported HLSL scalar")
+            }
+            let c_align: u64 = blood_simd_align(l.size, width)
+            Spelled { base: "${l.hlsl}${width}", suffix: "", size, align: c_align, target_size: size, target_align: l.size }
+        }
+    }
+}
+
+priv fn spell_ptr_to(target: str, is_const: bool) -> str {
+    if target.ends_with("*") {
+        if is_const { "${target}const *" } else { "${target}*" }
+    } else {
+        if is_const { "const ${target} *" } else { "${target} *" }
+    }
+}
+
+priv fn spell_ty_at(s: std.meta.Schema, ty: std.meta.Ty, d: Dialect, field: str, mut pre: Prelude, depth: u32, in_record: bool, check: PointeeCheck) -> Spelled fails { std.meta.Refused } {
+    if depth >= SPELL_DEPTH { fail refuse(field, "type nests deeper than the ${SPELL_DEPTH}-level C layout limit") }
+    if depth > pre.max_depth { pre.max_depth = depth }
+    match std.meta.ty_node(s, ty) {
+        std.meta.TyNode.Bool => spell_scalar(std.meta.Scalar.Bool, d, field, mut pre)?
+        std.meta.TyNode.Scalar { kind } => spell_scalar(kind, d, field, mut pre)?
+        std.meta.TyNode.Simd { lane, width } => spell_simd(lane, width, d, field, mut pre)?
+        std.meta.TyNode.Array { len, elem } => {
+            if len == 0 { fail refuse(field, "a zero-length array has no C layout") }
+            let e = spell_ty_at(s, elem, d, field, mut pre, depth + 1, in_record, check)?
+            let total = mul_u64(e.size, len.to_u64(), field)?
+            match d {
+                Dialect.Wgsl => {
+                    let stride: u64 = round_up(e.target_size, e.target_align, field)?
+                    if stride != e.size || e.target_size != e.size {
+                        fail refuse(field, "WGSL `array<${e.base}, ${len}>` has element stride ${stride}, but Blood lays out element size ${e.size}")
+                    }
+                    Spelled { base: "array<${e.base}, ${len}>", suffix: "", size: total, align: e.align, target_size: total, target_align: e.target_align }
+                }
+                Dialect.Hlsl => {
+                    let stride: u64 = round_up(e.target_size, e.target_align, field)?
+                    if stride != e.size || e.target_size != e.size {
+                        fail refuse(field, "HLSL `${e.base}[${len}]` has element stride ${stride}, but Blood lays out element size ${e.size}")
+                    }
+                    Spelled { base: e.base.clone(), suffix: "[${len}]${e.suffix}", size: total, align: e.align, target_size: total, target_align: e.target_align }
+                }
+                Dialect.C | Dialect.Metal => Spelled { base: e.base.clone(), suffix: "[${len}]${e.suffix}", size: total, align: e.align, target_size: total, target_align: e.align }
+            }
+        }
+        std.meta.TyNode.Named { def, args } => spell_named_at(s, def, args, d, field, mut pre, depth + 1, in_record, check)?
+        _ => fail refuse(field, "its type has no C layout: only scalars, `bool`, `simd`, arrays and `@repr(C)` types cross")
+    }
+}
+
+priv fn spell_ty(s: std.meta.Schema, ty: std.meta.Ty, d: Dialect, field: str, mut pre: Prelude) -> Spelled fails { std.meta.Refused } {
+    spell_ty_at(s, ty, d, field, mut pre, 0, false, PointeeCheck.Needed)?
+}
+
+priv fn spell_ty_checked(s: std.meta.Schema, ty: std.meta.Ty, d: Dialect, field: str, mut pre: Prelude) -> Spelled fails { std.meta.Refused } {
+    spell_ty_at(s, ty, d, field, mut pre, 0, false, PointeeCheck.Done)?
+}
+
+priv fn emit_abi_intrinsics_prelude(mut pre: Prelude) {
+    emit_prelude(mut pre, "blood_abi_intrinsics_defined",
+        "#if defined(_MSC_VER) && !defined(__clang__)\n#include <intrin.h>\n#include <string.h>\n#define blood_abi_memcpy memcpy\n#define blood_abi_trap() __fastfail(7u)\n#elif defined(__clang__) || defined(__GNUC__)\n#define blood_abi_memcpy __builtin_memcpy\n#define blood_abi_trap() __builtin_trap()\n#else\n#include <stdlib.h>\n#include <string.h>\n#define blood_abi_memcpy memcpy\n#define blood_abi_trap() abort()\n#endif\n")
+}
+
+priv fn emit_bytes_prelude(mut pre: Prelude) {
+    emit_abi_intrinsics_prelude(mut pre)
+    emit_prelude(mut pre, "blood_bytes_t_defined",
+        "typedef struct blood_bytes_s blood_bytes_t;\nextern uint8_t *blood_bytes_extend(blood_bytes_t *out, size_t n);\nextern const uint8_t *blood_bytes_base(const blood_bytes_t *out);\nstatic inline void blood_bytes_push(blood_bytes_t *out, const void *src, size_t n) {\n    if (n == 0) { return; }\n    uint8_t *dst = blood_bytes_extend(out, n);\n    blood_abi_memcpy(dst, src, n);\n}\n")
+}
+
+priv fn emit_strpool_prelude(mut pre: Prelude) {
+    emit_bytes_prelude(mut pre)
+    emit_prelude(mut pre, "blood_strpool_t_defined",
+        "typedef struct blood_strpool_s blood_strpool_t;\ntypedef struct { uint32_t off; uint32_t len; } blood_span_t;\nstatic inline blood_span_t blood_strpool_push(blood_strpool_t *pool, const char *s, size_t n) {\n    if (n > UINT32_MAX) { blood_abi_trap(); }\n    uint8_t *dst = blood_bytes_extend((blood_bytes_t *)pool, n);\n    uintptr_t raw_off = (uintptr_t)dst - (uintptr_t)blood_bytes_base((const blood_bytes_t *)pool);\n    if (raw_off > (uintptr_t)(UINT32_MAX - (uint32_t)n)) { blood_abi_trap(); }\n    if (n != 0) { blood_abi_memcpy(dst, s, n); }\n    return (blood_span_t){ (uint32_t)raw_off, (uint32_t)n };\n}\n")
+}
+
+priv fn emit_vec_prelude(mut pre: Prelude, elem: str, tag: str) {
+    emit_prelude(mut pre, "blood_vec_extend_defined", "extern void *blood_vec_extend(void *vec_slot, size_t count, size_t elem_size, size_t elem_align);\n")
+    emit_prelude(mut pre, "blood_vec_${tag}_defined",
+        "typedef struct blood_vec_${tag}_s blood_vec_${tag};\nstatic inline ${elem} *blood_vec_${tag}_extend(blood_vec_${tag} *out, size_t count) {\n    return (${elem} *)blood_vec_extend((void *)out, count, sizeof(${elem}), _Alignof(${elem}));\n}\nstatic inline void blood_vec_${tag}_push(blood_vec_${tag} *out, ${elem} value) {\n    ${elem} *slot = blood_vec_${tag}_extend(out, 1);\n    *slot = value;\n}\n")
+}
+
+priv fn spell_vec_elem(s: std.meta.Schema, ty: std.meta.Ty, field: str, mut pre: Prelude) -> (str, str) fails { std.meta.Refused } {
+    match std.meta.ty_node(s, ty) {
+        std.meta.TyNode.Bool => ("bool", "bool")
+        std.meta.TyNode.Scalar { kind } => {
+            let sp = spell_scalar(kind, Dialect.C, field, mut pre)?
+            (sp.base, lane(kind).short.clone())
+        }
+        std.meta.TyNode.Simd { lane: k, width } => (spell_simd(k, width, Dialect.C, field, mut pre)?.base, "${lane(k).short}x${width}")
+        std.meta.TyNode.Named { def, args } => {
+            if args.len() == 0 && crossing(s, def, field)? is Crossing.Wrapper { field: wf, .. } && wrapper_is_array(s, wf) {
+                fail refuse(field, "out-sink element type cannot be an array typedef; wrap it in a `@repr(C)` struct")
+            }
+            let fk = flat_ty(s, ty, Flow.ToC, field)?
+            check_writable_flat(fk, field, "out-sink `mut Vec<T>` element")?
+            let sp = spell_named_checked(s, def, args, Dialect.C, field, mut pre)?; (sp.base.clone(), sp.base)
+        }
+        _ => fail refuse(field, "out-sink element type must be a scalar, `bool`, `simd`, or concrete `@repr(C)`/`@repr(transparent)`/`@repr(uN)` type")
+    }
+}

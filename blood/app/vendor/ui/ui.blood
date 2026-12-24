@@ -1,0 +1,286 @@
+/// Core UI geometry and hierarchical identity shared by `ui`, `pkg/terminal`, and UI tools:
+/// `Rect`, `Axis`, `NO_NODE`, `NO_KEY`, `ROOT_KEY`, and order-sensitive hierarchical `Id` keys
+/// (`rotl64(parent, 13) ^ avalanche(tag, local)`, where `gcd(13, 64) == 1` makes paths
+/// order-sensitive and non-cancelling).
+namespace ui
+
+/// Sentinel index for a node with no parent or no next sibling (`u32.MAX`).
+pub const NO_NODE: u32 = 4294967295;
+
+/// Unkeyed sentinel (`Id { bits: 0 }`).
+pub const NO_KEY: Id = Id { bits: 0 };
+
+/// Root basis for hierarchical component keys (FNV-1a 64-bit offset basis).
+pub const ROOT_KEY: Id = Id { bits: 14695981039346656037 };
+
+/// Computed layout rectangle of a node, filled by layout.
+@derive(std.Default, Copy)
+pub struct Rect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl std.Eq for Rect {
+    @inline(always)
+    fn eq(a: Rect, b: Rect) -> bool { a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h }
+}
+
+/// Largest finite layout magnitude `nonneg_f32` admits so pairwise sums/differences cannot overflow `f32`.
+pub const MAX_LAYOUT_F32: f32 = 1.0e30;
+
+/// Clamps negative, `-0.0`, `NaN`, and non-finite (`±Inf`) floats to `0.0`; caps finite values
+/// above `MAX_LAYOUT_F32` so downstream layout arithmetic never turns into `±Inf` or `NaN`.
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn nonneg_f32(v: f32) -> f32 {
+    if !std.f32.is_finite(v) || !(v > 0.0) { 0.0 }
+    else if v > MAX_LAYOUT_F32 { MAX_LAYOUT_F32 }
+    else { v }
+}
+
+/// Constructs a rectangle at `(x, y)` of size `(w, h)`.
+@budget(max_heap_allocs: 0)
+pub fn Rect.new(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect { x, y, w, h }
+}
+
+/// Zero-sized rectangle at the origin.
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn Rect.zero() -> Rect {
+    Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+/// Whether `(x, y)` lies inside the half-open box `[r.x, r.x + r.w) × [r.y, r.y + r.h)`.
+@budget(max_heap_allocs: 0)
+pub fn Rect.contains(r: Rect, x: f32, y: f32) -> bool {
+    std.f32.is_finite(r.x) && std.f32.is_finite(r.y) && std.f32.is_finite(r.w) && std.f32.is_finite(r.h)
+        && std.f32.is_finite(x) && std.f32.is_finite(y)
+        && r.w > 0.0 && r.h > 0.0
+        && x >= r.x && x.to_f64() < r.x.to_f64() + r.w.to_f64()
+        && y >= r.y && y.to_f64() < r.y.to_f64() + r.h.to_f64()
+}
+
+/// Trailing edge `r.x + r.w`.
+@budget(max_heap_allocs: 0)
+pub fn Rect.right(r: Rect) -> f32 {
+    r.x + r.w
+}
+
+/// Bottom edge `r.y + r.h`.
+@budget(max_heap_allocs: 0)
+pub fn Rect.bottom(r: Rect) -> f32 {
+    r.y + r.h
+}
+
+/// Translates `r` by `(dx, dy)` without changing its size.
+@budget(max_heap_allocs: 0)
+pub fn Rect.offset(r: Rect, dx: f32, dy: f32) -> Rect {
+    Rect { x: r.x + dx, y: r.y + dy, w: r.w, h: r.h }
+}
+
+/// Shrinks `r` by `px` horizontally and `py` vertically on both sides, clamping dimensions at 0.
+@budget(max_heap_allocs: 0)
+pub fn Rect.inset_xy(r: Rect, px: f32, py: f32) -> Rect {
+    let ix: f32 = if std.f32.is_finite(px) { px } else { 0.0 }
+    let iy: f32 = if std.f32.is_finite(py) { py } else { 0.0 }
+    let rw: f32 = nonneg_f32(r.w)
+    let rh: f32 = nonneg_f32(r.h)
+    let nx: f32 = r.x + ix
+    let ny: f32 = r.y + iy
+    Rect {
+        x: if std.f32.is_finite(nx) { nx } else { 0.0 },
+        y: if std.f32.is_finite(ny) { ny } else { 0.0 },
+        w: nonneg_f32(rw - 2.0 * ix),
+        h: nonneg_f32(rh - 2.0 * iy),
+    }
+}
+
+/// Shrinks `r` uniformly by `pad` on all four sides, clamping dimensions at 0.
+@budget(max_heap_allocs: 0)
+pub fn Rect.inset(r: Rect, pad: f32) -> Rect {
+    r.inset_xy(pad, pad)
+}
+
+/// Copy of `r` with width set to `w` (clamped at 0).
+@budget(max_heap_allocs: 0)
+pub fn Rect.with_w(r: Rect, w: f32) -> Rect {
+    Rect { x: r.x, y: r.y, w: nonneg_f32(w), h: r.h }
+}
+
+/// Copy of `r` with height set to `h` (clamped at 0).
+@budget(max_heap_allocs: 0)
+pub fn Rect.with_h(r: Rect, h: f32) -> Rect {
+    Rect { x: r.x, y: r.y, w: r.w, h: nonneg_f32(h) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn split_span(total: f32, want: f32, gap: f32) -> (f32, f32, f32) {
+    let span: f32 = nonneg_f32(total)
+    let head_raw: f32 = nonneg_f32(want)
+    let head: f32 = if head_raw > span { span } else { head_raw }
+    let used_raw: f32 = head + nonneg_f32(gap)
+    let used: f32 = if used_raw > span { span } else { used_raw };
+    (head, used, span - used)
+}
+
+/// Carves a leading strip of width `w` followed by `gap` from `r`, returning `(left, rest)`.
+@budget(max_heap_allocs: 0)
+pub fn Rect.split_left(r: Rect, w: f32, gap: f32) -> (Rect, Rect) {
+    let (lw, used, rest) = split_span(r.w, w, gap);
+    (Rect { w: lw, ..r }, Rect { x: r.x + used, w: rest, ..r })
+}
+
+/// Carves a top strip of height `h` followed by `gap` from `r`, returning `(top, rest)`.
+@budget(max_heap_allocs: 0)
+pub fn Rect.split_top(r: Rect, h: f32, gap: f32) -> (Rect, Rect) {
+    let (th, used, rest) = split_span(r.h, h, gap);
+    (Rect { h: th, ..r }, Rect { y: r.y + used, h: rest, ..r })
+}
+
+/// Whether all four coordinates of `r` (`x`, `y`, `w`, `h`) are finite.
+@budget(max_heap_allocs: 0)
+priv fn rect_finite(r: Rect) -> bool {
+    std.f32.is_finite(r.x) && std.f32.is_finite(r.y) && std.f32.is_finite(r.w) && std.f32.is_finite(r.h)
+}
+
+/// Axis-aligned intersection of `a` and `b`, clamping width and height at `0.0` when disjoint.
+@budget(max_heap_allocs: 0)
+priv fn rect_intersect(a: Rect, b: Rect) -> Rect {
+    let x0 = std.num.max<f32>(a.x, b.x)
+    let y0 = std.num.max<f32>(a.y, b.y)
+    let x1 = std.num.min<f32>(a.right(), b.right())
+    let y1 = std.num.min<f32>(a.bottom(), b.bottom())
+    Rect.new(x0, y0, std.num.max<f32>(x1 - x0, 0.0), std.num.max<f32>(y1 - y0, 0.0))
+}
+
+/// Nearest whole coordinate, with half units rounded away from zero: the one rule that puts an
+/// edge on a whole unit, for a box mid-move and for layout. The half is added in `f64`: in `f32`
+/// the sum is itself rounded, so 0.49999997 came out 1.
+pub fn snapped_edge(v: f32) -> i64 {
+    if !(v == v) { return 0 }
+    let d: f64 = if v < 0.0 { v.to_f64() - 0.5 } else { v.to_f64() + 0.5 }
+    if d <= -9.223372036854774e18 { -9223372036854774784 }
+    else if d >= 9.223372036854774e18 { 9223372036854774784 }
+    else { d.to_i64() }
+}
+
+/// Main axis for containers and linted layouts.
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum Axis {
+    Row,
+    Col,
+}
+
+/// Stable hierarchical identity of a node or stateful child, independent of `DefHash`.
+@derive(Ord, Hash, std.Default, Show, Copy)
+pub struct Id {
+    bits: u64,
+}
+
+impl std.Eq for Id {
+    @inline(always)
+    fn eq(a: Id, b: Id) -> bool { a.bits == b.bits }
+}
+
+@inline
+priv fn rotl64(x: u64, k: u64) -> u64 {
+    std.u64.rotate_left(x, k)
+}
+
+priv fn avalanche(tag: u64, h: u64) -> u64 {
+    let z0: u64 = (h ^ tag.wrapping_mul(11400714819323198485)).wrapping_add(11400714819323198485)
+    let z1: u64 = (z0 ^ z0 >> 30).wrapping_mul(13787848793156543929)
+    let z2: u64 = (z1 ^ z1 >> 27).wrapping_mul(10723151780598845931)
+    z2 ^ z2 >> 31
+}
+
+priv fn step_key(parent: Id, local_hash: u64) -> Id {
+    let bits: u64 = std.u64.rotate_left(parent.bits, 13) ^ local_hash
+    Id { bits: if bits == 0 { 1 } else { bits } }
+}
+
+/// The wyhash fold of [[ui_hash_bytes_slice]]: two words and the length into one value.
+@inline
+priv fn ui_wy_fold(a: u64, b: u64, n: u64) -> u64 {
+    let x: u64 = a ^ 0xa076_1d64_78bd_642fu64
+    let y: u64 = (b ^ n) ^ 0xa076_1d64_78bd_642fu64
+    x.mul_hi(y) ^ x.wrapping_mul(y)
+}
+
+/// A byte slice's hash, bit-for-bit identical to `std`'s `str.hash()` for identical UTF-8 bytes,
+/// with zero heap allocations. Mirrors `std/num.blood:hash_bytes` for every length.
+/// Kept local because `std.Hash for [T]` is deliberately unbudgeted (`std/num.blood`), while
+/// `Id.child_bytes` promises `@budget(max_heap_allocs: 0)`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ui_hash_bytes_slice(b: [u8]) -> u64 {
+    let n: u64 = b.len
+    if n >= 8 {
+        if n <= 16 {
+            return ui_wy_fold(std.bytes.load_u64_le(b, 0), std.bytes.load_u64_le(b, n - 8), n)
+        }
+        let h: u64 = ui_wy_fold(std.bytes.load_u64_le(b, 0), std.bytes.load_u64_le(b, 8), n)
+        let at: u64 = 16
+        // Equivalent to `at + 8 <= n` because `n > 16` here, without widening `at`.
+        while at <= n - 8 {
+            h = ui_wy_fold(h ^ std.bytes.load_u64_le(b, at), at, n)
+            at = at + 8
+        }
+        if at < n { h = ui_wy_fold(h ^ std.bytes.load_u64_le(b, n - 8), at, n) }
+        h
+    } else if n >= 4 {
+        let k0: u32 = std.bytes.load_u32_le(b, 0)
+        let k1: u32 = std.bytes.load_u32_le(b, n - 4)
+        let hi: u64 = k1.to_u64()
+        (hi << 32) ^ (k0.to_u64() + hi + n)
+    } else if n == 0 { 0u64 } else {
+        b[0].to_u64() | (b[n >> 1].to_u64() << 8) | (b[n - 1].to_u64() << 16) | (n << 24)
+    }
+}
+
+/// The root key basis (`ROOT_KEY`).
+pub fn Id.root() -> Id {
+    ROOT_KEY
+}
+
+/// The absent key (`NO_KEY`).
+pub fn Id.none() -> Id {
+    NO_KEY
+}
+
+/// Whether `k` is `NO_KEY`.
+pub fn Id.is_none(k: Id) -> bool {
+    k.bits == 0
+}
+
+/// Derives a named child key under `parent`.
+pub fn Id.child(parent: Id, name: str) -> Id {
+    step_key(parent, avalanche(1, name.hash()))
+}
+
+/// Derives a named child key under `parent` from a byte slice: the zero-copy byte-slice twin of
+/// [[Id.child]], yielding the identical `Id` for identical UTF-8 bytes and never `NO_KEY`.
+@budget(max_heap_allocs: 0)
+pub fn Id.child_bytes(parent: Id, name: [u8]) -> Id {
+    step_key(parent, avalanche(1, ui_hash_bytes_slice(name)))
+}
+
+/// Derives an indexed child key under `parent` (distinct domain from `Id.child`).
+pub fn Id.index(parent: Id, at: u64) -> Id {
+    step_key(parent, avalanche(2, at))
+}
+
+/// Shorthand for a top-level named key (`Id.root().child(name)`).
+pub fn key(name: str) -> Id {
+    ROOT_KEY.child(name)
+}
+
+/// True when `b` starts a UTF-8 scalar (not a continuation byte).
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn utf8_is_lead(b: u8) -> bool {
+    (b & 0xC0u8) != 0x80u8
+}

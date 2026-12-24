@@ -1,0 +1,60 @@
+/// Theme-aware radio option row and single-selection radio group.
+namespace ui.kit
+
+priv const RADIO_SIZE: f32 = 16.0
+priv const RADIO_DOT: f32 = 8.0
+priv const RADIO_ROW_H: f32 = 28.0
+priv const RADIO_GAP: f32 = 8.0
+priv const RADIO_GROUP_GAP: f32 = 4.0
+
+/// Single radio option sharing one accessible hit target across its indicator ring and label.
+pub fn radio_row<Msg>(mut v: ui.View<Msg>, key: str, label: str, selected: bool, move msg: Msg, theme: ui.tokens.Theme) {
+    let t = kit_theme(theme)
+    let ring = t.subtle.with_alpha(0.80)
+    let active = t.accent
+    let dot = ui.Color.from_rgb(0xffffff, 1.0)
+    let inset = (RADIO_SIZE - RADIO_DOT) * 0.5
+    v.stack(key, ui.Box { h: .Fixed { pt: RADIO_ROW_H } }, |mut v| {
+        let action_st = v.style(ui.Style {
+            pad: ui.Insets { left: RADIO_SIZE + RADIO_GAP, top: 6.0, right: 8.0, bottom: 6.0 }
+            bg: .Some(ui.Color.clear())
+        })
+        v.button_box("action", label, .Fill, .Fill, action_st, move msg)
+        let owner = v.last_id()
+        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        v.row("overlay", ui.Box { h: .Fill, align: .Center }, |mut v| {
+            v.decorative()
+            let ring_st = v.style(ui.Style {
+                corners: .Circle
+                border_w: if selected { 0.0 } else { 1.5 }
+                bg: .Some(if selected { active } else { ui.Color.clear() })
+                border: if selected { .None } else { .Some(ring) }
+                pad: ui.Insets.all(inset)
+                focus_for: owner
+            })
+            v.stack("ring", ui.Box { w: .Fixed { pt: RADIO_SIZE }, h: .Fixed { pt: RADIO_SIZE }, style: ring_st }, |mut v| {
+                let dot_st = v.style(ui.Style {
+                    corners: .Circle
+                    bg: .Some(dot)
+                    opacity: if selected { 1.0 } else { 0.0 }
+                })
+                v.col("dot", ui.Box { w: .Fixed { pt: RADIO_DOT }, h: .Fixed { pt: RADIO_DOT }, style: dot_st }, |mut _v| {})
+            })
+        })
+    })
+}
+
+/// Vertical radio group themed by `theme`. Empty `labels` is a no-op; indexed row keys
+/// prevent collisions when options share label text. `pick` runs inline per item during draw
+/// with no heap allocation.
+pub fn radio_group<Msg>(mut v: ui.View<Msg>, key: str, labels: [str], selected: u64, theme: ui.tokens.Theme, pick: |u64| -> Msg) {
+    if labels.len() == 0 { return }
+    v.col(key, ui.Box { gap: RADIO_GROUP_GAP, h: .Hug }, |mut v| {
+        for i in 0..labels.len() {
+            let is_selected = i == selected
+            v.row_ix(i, ui.Box { h: .Fixed { pt: RADIO_ROW_H } }, |mut v| {
+                radio_row(mut v, "option", labels[i], is_selected, pick(i), theme)
+            })
+        }
+    })
+}

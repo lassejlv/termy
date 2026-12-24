@@ -1,0 +1,308 @@
+/// Reusable per-turn declarative sink passed into `shell(state, mut sh)`.
+/// Backing buffers retain capacity across turns so steady-state frames allocate zero heap bytes.
+namespace ui.app
+
+@derive(Copy)
+struct WinDecl<WinId> {
+    id: WinId
+    title_off: u64
+    title_len: u64
+    spec: ui.app.WindowSpec
+    close_msg: Option<u64> = .None
+    has_change: bool = false
+}
+
+@derive(Copy, Eq)
+struct EveryDecl {
+    name_off: u64
+    name_len: u64
+    interval_ns: u64
+    msg_idx: u64
+}
+
+@derive(Copy, Eq)
+struct AtDecl {
+    name_off: u64
+    name_len: u64
+    deadline_ns: u64
+    msg_idx: u64
+}
+
+@derive(Copy, Eq)
+struct FdDecl {
+    fd: i32
+    msg_idx: u64
+}
+
+@derive(Copy, Eq)
+enum ShellProbe<WinId> {
+    None
+    Change { id: WinId, info: ui.WindowInfo }
+}
+
+/// Reusable per-turn declarative sink passed into `shell(state, mut sh)`.
+/// Backing buffers retain capacity across turns so steady-state frames allocate zero heap bytes.
+/// Methods prefixed with `on_` attach to the window declared just above (`window` / `window_with`).
+pub struct Shell<WinId, Msg> {
+    items: Vec<WinDecl<WinId>> = []
+    title_bytes: Vec<u8> = []
+    name_bytes: Vec<u8> = []
+    msgs: Vec<Msg> = []
+    quit_msg: Option<u64> = .None
+    everies: Vec<EveryDecl> = []
+    ats: Vec<AtDecl> = []
+    fds: Vec<FdDecl> = []
+    hint: ui.Wakeup = .Idle
+    priv last_win: Option<u64> = .None
+    priv probe: ShellProbe<WinId> = .None
+    priv probe_win: Option<WinId> = .None
+    priv probe_reply: Option<Msg> = .None
+}
+
+/// Creates an empty `Shell<WinId, Msg>` sink.
+pub fn Shell.new<WinId, Msg>() -> ui.app.Shell<WinId, Msg> { ui.app.Shell<WinId, Msg> {} }
+
+/// Clears all per-turn declarations while keeping backing capacity for the next turn.
+@budget(max_heap_allocs: 0)
+pub fn Shell.clear<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>) {
+    sh.items.clear()
+    sh.title_bytes.clear()
+    sh.name_bytes.clear()
+    sh.msgs.clear()
+    sh.quit_msg = .None
+    sh.everies.clear()
+    sh.ats.clear()
+    sh.fds.clear()
+    sh.hint = .Idle
+    sh.last_win = .None
+    sh.probe = .None
+    sh.probe_win = .None
+    sh.probe_reply = .None
+}
+
+/// Number of windows declared on the current turn.
+@budget(max_heap_allocs: 0)
+pub fn Shell.len<WinId, Msg>(sh: ui.app.Shell<WinId, Msg>) -> u64 { sh.items.len() }
+
+/// Retained byte capacity of the internal title buffer.
+@budget(max_heap_allocs: 0)
+pub fn Shell.title_cap<WinId, Msg>(sh: ui.app.Shell<WinId, Msg>) -> u64 { sh.title_bytes.cap() }
+
+/// `Wakeup` hint set by `Shell.frame()`: only `Shell.frame()` updates `sh.hint` to `.Now`.
+/// Named `every` and `at` timers are tracked by `Runner` and folded into its poll wait separately.
+@budget(max_heap_allocs: 0)
+pub fn Shell.wakeup<WinId, Msg>(sh: ui.app.Shell<WinId, Msg>) -> ui.Wakeup { sh.hint }
+
+/// Number of FD wakes declared on this turn.
+@budget(max_heap_allocs: 0)
+pub fn Shell.fd_len<WinId, Msg>(sh: ui.app.Shell<WinId, Msg>) -> u64 { sh.fds.len() }
+
+/// Starts a change probe for window `id` without clearing already-declared sinks.
+pub fn Shell.begin_change_probe<WinId: std.Copy, Msg>(mut sh: ui.app.Shell<WinId, Msg>, id: WinId, info: ui.WindowInfo) {
+    sh.probe = .Change { id, info }
+    sh.probe_win = .None
+    sh.probe_reply = .None
+}
+
+/// Ends the active change probe and returns the message produced by `on_change`, if any.
+pub fn Shell.finish_probe<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>) -> Option<Msg> {
+    sh.probe = .None
+    sh.probe_win = .None
+    let out = move sh.probe_reply
+    sh.probe_reply = .None
+    out
+}
+
+/// Appends every byte of `s` to `dst` and returns its `(offset, length)`.
+priv fn push_str_bytes(mut dst: Vec<u8>, s: str) -> (u64, u64) {
+    let off = dst.len()
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        dst.push(s.byte(i))
+        i += 1u64
+    }
+    (off, n)
+}
+
+/// Compares `s` against `len` bytes at `off` in `buf`.
+priv fn str_eq_slice(s: str, buf: Vec<u8>, off: u64, len: u64) -> bool {
+    if s.len() != len { return false }
+    let i: u64 = 0u64
+    while i < len {
+        if s.byte(i) != buf[off + i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Stores `msg` in the message table and returns its index.
+priv fn push_msg<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, move msg: Msg) -> u64 {
+    let idx = sh.msgs.len()
+    sh.msgs.push(move msg)
+    idx
+}
+
+/// Declares a window keyed by `id` with `title` and `spec`. Declaring the same `id` twice in
+/// one turn overwrites the earlier entry (last write wins).
+pub fn Shell.window_with<WinId: std.Copy + std.Eq, Msg>(mut sh: ui.app.Shell<WinId, Msg>, id: WinId, title: str, spec: ui.app.WindowSpec) {
+    if sh.probe is .Change { id: pid, .. } {
+        sh.probe_win = .Some(id)
+        if id == pid { sh.probe_reply = .None }
+        return
+    }
+    if !(sh.probe is .None) {
+        sh.probe_win = .Some(id)
+        return
+    }
+    let (off, n) = push_str_bytes(mut sh.title_bytes, title)
+    let j: u64 = 0u64
+    while j < sh.items.len() {
+        if sh.items[j].id == id {
+            sh.items[j].title_off = off
+            sh.items[j].title_len = n
+            sh.items[j].spec = spec
+            sh.items[j].close_msg = .None
+            sh.items[j].has_change = false
+            sh.last_win = .Some(j)
+            return
+        }
+        j += 1u64
+    }
+    sh.items.push(WinDecl<WinId> { id, title_off: off, title_len: n, spec })
+    sh.last_win = .Some(sh.items.len() - 1u64)
+}
+
+/// Shorthand declaring a standard dark window keyed by `id` with `title` and size `(w, h)`.
+pub fn Shell.window<WinId: std.Copy + std.Eq, Msg>(mut sh: ui.app.Shell<WinId, Msg>, id: WinId, title: str, w: f32, h: f32) {
+    sh.window_with(id, title, ui.app.WindowSpec.standard(w, h))
+}
+
+/// Attaches a close message to the window declared just above.
+pub fn Shell.on_close<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, move msg: Msg) {
+    if !(sh.probe is .None) { return }
+    if sh.last_win is .Some(ix) && ix < sh.items.len() {
+        let m = push_msg(mut sh, move msg)
+        sh.items[ix].close_msg = .Some(m)
+    }
+}
+
+/// Attaches a change callback to the window declared just above, or answers an active probe.
+pub fn Shell.on_change<WinId: std.Eq, Msg>(mut sh: ui.app.Shell<WinId, Msg>, send: |ui.WindowInfo| -> Msg) {
+    if sh.probe is .Change { id, info } {
+        if sh.probe_win is .Some(wid) && wid == id {
+            sh.probe_reply = .Some(send(info))
+        }
+        return
+    }
+    if !(sh.probe is .None) { return }
+    if sh.last_win is .Some(ix) && ix < sh.items.len() {
+        sh.items[ix].has_change = true
+    }
+}
+
+/// Declares the message sent when the app quits. Fires when the last window closes under
+/// `QuitPolicy.LastWindowClosed` or `QuitPolicy.Ask` (or when `ClosePolicy.Ask` intercepts
+/// closing the sole window under `QuitPolicy.Ask`); under `QuitPolicy.Explicit` closing
+/// windows does not fire `on_quit`. On macOS today `applicationShouldTerminate:` / `Cmd+Q` and
+/// `windowWillClose:` share `EV_QUIT` without a separate app-quit flag, so a window with
+/// `Shell.on_close` receives `EV_QUIT` first until the host event protocol distinguishes app
+/// termination from window close.
+pub fn Shell.on_quit<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, move msg: Msg) {
+    if !(sh.probe is .None) {
+        sh.probe_win = .None
+        return
+    }
+    sh.last_win = .None
+    let m = push_msg(mut sh, move msg)
+    sh.quit_msg = .Some(m)
+}
+
+/// Declares a repeating timer named `name` with `duration`, sending `msg` each time it fires.
+/// Declaring the same `name` twice in one turn keeps the latest interval and message.
+pub fn Shell.every<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, name: str, duration: std.time.Duration, move msg: Msg) {
+    if !(sh.probe is .None) {
+        sh.probe_win = .None
+        return
+    }
+    sh.last_win = .None
+    let interval_ns: u64 = if duration.ns <= 1i64 { 1u64 } else { duration.ns.to_u64() }
+    let m = push_msg(mut sh, move msg)
+    let j: u64 = 0u64
+    while j < sh.everies.len() {
+        let d = sh.everies[j]
+        if str_eq_slice(name, sh.name_bytes, d.name_off, d.name_len) {
+            sh.everies[j].interval_ns = interval_ns
+            sh.everies[j].msg_idx = m
+            return
+        }
+        j += 1u64
+    }
+    let (off, n) = push_str_bytes(mut sh.name_bytes, name)
+    sh.everies.push(EveryDecl { name_off: off, name_len: n, interval_ns, msg_idx: m })
+}
+
+/// Declares a one-shot timer named `name` due at monotonic `deadline_ns`, sending `msg`.
+/// Declaring the same `name` twice in one turn keeps the latest deadline and message.
+pub fn Shell.at<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, name: str, deadline_ns: u64, move msg: Msg) {
+    if !(sh.probe is .None) {
+        sh.probe_win = .None
+        return
+    }
+    sh.last_win = .None
+    let m = push_msg(mut sh, move msg)
+    let j: u64 = 0u64
+    while j < sh.ats.len() {
+        let d = sh.ats[j]
+        if str_eq_slice(name, sh.name_bytes, d.name_off, d.name_len) {
+            sh.ats[j].deadline_ns = deadline_ns
+            sh.ats[j].msg_idx = m
+            return
+        }
+        j += 1u64
+    }
+    let (off, n) = push_str_bytes(mut sh.name_bytes, name)
+    sh.ats.push(AtDecl { name_off: off, name_len: n, deadline_ns, msg_idx: m })
+}
+
+/// Declares a read-readiness wake on `fd`, sending `msg`. Declaring the same `fd` twice in one
+/// turn keeps the latest message.
+pub fn Shell.fd<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, fd: i32, move msg: Msg) {
+    if !(sh.probe is .None) {
+        sh.probe_win = .None
+        return
+    }
+    sh.last_win = .None
+    let m = push_msg(mut sh, move msg)
+    let j: u64 = 0u64
+    while j < sh.fds.len() {
+        if sh.fds[j].fd == fd {
+            sh.fds[j].msg_idx = m
+            return
+        }
+        j += 1u64
+    }
+    sh.fds.push(FdDecl { fd, msg_idx: m })
+}
+
+/// Requests an immediate wake on the next turn.
+@budget(max_heap_allocs: 0)
+pub fn Shell.frame<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>) {
+    if !(sh.probe is .None) {
+        sh.probe_win = .None
+        return
+    }
+    sh.last_win = .None
+    sh.hint = .Now
+}
+
+/// Slice view of the title bytes for declared window `idx`.
+fn shell_title_slice<WinId, Msg>(sh: ui.app.Shell<WinId, Msg>, idx: u64) -> [u8] {
+    let d = sh.items[idx]
+    sh.title_bytes.view_of()[d.title_off .. d.title_off + d.title_len]
+}
+
+/// Slice view of `len` name bytes at `off` in the name buffer.
+fn shell_name_slice<WinId, Msg>(sh: ui.app.Shell<WinId, Msg>, off: u64, len: u64) -> [u8] {
+    sh.name_bytes.view_of()[off .. off + len]
+}

@@ -1,0 +1,71 @@
+/// Segmented picker and single-line text field controls with standard kit chrome.
+namespace ui.kit
+
+/// One shared selection plate moves behind the actions. Labels and hit targets never
+/// travel with it. Each label must be unique within its row. Empty `labels`, non-finite
+/// widths, and `width <= 4.0` are ignored.
+fn segment_item<Msg>(mut v: ui.View<Msg>, lbl: str, width: f32, selected: bool, theme: ui.tokens.Theme, move msg: Msg) {
+    let t = kit_theme(theme)
+    let id = v.scope_id().child(lbl)
+    let item_st = v.style(ui.Style {
+        font: ui.Font.aligned(12.0, 0u8, .Center)
+        focus_for: id
+        radius: 7.0
+        bg: .Some(ui.Color.clear())
+        color: .Some(if selected { t.text } else { t.muted })
+    })
+    v.button_box(lbl, lbl, ui.Sizing.Fixed { pt: width }, .Fill, item_st, move msg)
+    v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+}
+
+@inline
+fn segments_shell<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    count: u64,
+    choice: u64,
+    width: f32,
+    theme: ui.tokens.Theme,
+    items: |mut ui.View<Msg>, f32| -> (),
+) {
+    if count == 0 || !std.f32.is_finite(width) || width <= 4.0 { return }
+    let t = kit_theme(theme)
+    let w = (width - 4.0) / count.to_f32()
+    let st = v.style(ui.Style { radius: 9.0, pad: ui.Insets.xy(2.0, 2.0), bg: .Some(t.bg) })
+    v.stack(key, ui.Box { style: st, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 30.0 } }) { mut v =>
+        v.row("rail", ui.Box.fill()) { mut v =>
+            v.decorative()
+            if choice < count {
+                v.spacer("left", .Fixed { pt: choice.to_f32() * w }, .Fill)
+                let choice_st = v.style(ui.Style { radius: 7.0, transition: .Curve(ui.motion.SNAP.enter), bg: .Some(t.border) })
+                v.rect("choice", ui.Box { style: choice_st, w: ui.Sizing.Fixed { pt: w }, h: .Fill })
+            }
+        }
+        v.row("items", ui.Box.fill()) { mut v =>
+            items(mut v, w)
+        }
+    }
+}
+
+pub fn segments<Msg>(mut v: ui.View<Msg>, key: str, labels: [str], choice: u64, width: f32, theme: ui.tokens.Theme, pick: |u64| -> Msg) {
+    segments_shell(mut v, key, labels.len(), choice, width, theme) { mut v, item_w =>
+        for i in 0..labels.len() {
+            segment_item(mut v, labels[i], item_w, i == choice, theme, pick(i))
+        }
+    }
+}
+
+/// Declares a single-line text field with standard kit chrome. Accepts bare `fn`
+/// pointers as well as inline and capturing closures.
+pub fn field<Msg>(mut v: ui.View<Msg>, key: str, label: str, f: ui.TextField, theme: ui.tokens.Theme, send: |move ui.FieldChange| -> Msg) {
+    let t = kit_theme(theme)
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 6.0), radius: 6.0, focus_for: id
+        bg: .Some(t.bg)
+        color: .Some(t.text)
+        border_w: 1.0
+        border: .Some(t.border)
+    })
+    v.text_field(key, label, f, .{ style: st }, |move c| send(move c))
+}

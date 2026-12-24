@@ -1,0 +1,1388 @@
+/// Design Tokens Community Group (DTCG) JSON parser, tiered alias resolver, exact OKLCH -> sRGB
+/// converter with chroma-bisection gamut mapping, and deterministic `.blood` constant generator.
+///
+/// Pure, zero-FFI, and free of host capabilities (`caps: []`). All parsed and converted colors are
+/// packed as straight sRGB `0xRRGGBBAA` (matching `ThemeDraft` in `theme_table.blood`), and all
+/// dimensions are quantized into `Pt64` (1/64 logical point).
+///
+/// Tier rules (UI architecture Pillar 1):
+/// - `primitive.*`: base ramps; flagged `is_private = true` and emitted as `priv const`.
+/// - `semantic.*`: alias-only; raw literals fail with `DtcgError.SemanticLiteral`.
+/// - `component.*`: component recipes; emitted as `pub const`.
+namespace ui.tokens
+
+/// Maximum allowed nesting depth of DTCG token groups/tokens (root object is depth `0`).
+pub const MAX_DTCG_DEPTH: u64 = 32
+
+/// Maximum alias hops resolved for a single token before reporting `DtcgError.AliasCycle`.
+pub const MAX_ALIAS_HOPS: u64 = 128
+
+priv const DTCG_JSON_DEPTH_SLACK: u64 = 8
+priv const OKLCH_MAX_SRGB_CHROMA: f64 = 0.5
+priv const OKLCH_BISECT_ITERS: u64 = 24
+priv const DTCG_REM_PT: f64 = 16.0
+priv const SRGB_ENCODE_KNEE: f64 = 0.0031308
+
+priv const DTCG_KEY_VALUE: str = r"$value"
+priv const DTCG_KEY_TYPE: str = r"$type"
+priv const DTCG_KEY_DESCRIPTION: str = r"$description"
+priv const DTCG_KEY_EXTENSIONS: str = r"$extensions"
+
+priv const DTCG_STATE_UNVISITED: u8 = 0
+priv const DTCG_STATE_VISITING: u8 = 1
+priv const DTCG_STATE_VISITED: u8 = 2
+
+/// Canonical DTCG token value category supported by this module.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DtcgType {
+    Color
+    Dimension
+    Number
+    FontFamily
+}
+
+/// Top-level token tier determined by the first `.`-delimited segment of a token's path.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DtcgTier {
+    Primitive
+    Semantic
+    Component
+    Other
+}
+
+/// Controls whether `resolve_dtcg_with` rejects tokens outside `primitive.*`, `semantic.*`, and
+/// `component.*`.
+@derive(Copy, Eq, Show)
+pub enum TierPolicy {
+    Strict
+    AllowOther
+}
+
+/// Parsed (unresolved) value of a single DTCG token.
+@derive(Eq, Show)
+pub enum DtcgValue {
+    /// Straight sRGB `0xRRGGBBAA`.
+    Color(u32)
+    /// Signed fixed-point 1/64 logical point.
+    Dimension(Pt64)
+    /// Finite IEEE-754 `f64`.
+    Number(f64)
+    /// Primary font family name (first entry when authored as a DTCG string array).
+    FontFamily(str)
+    /// Unresolved alias reference `{target}` without the enclosing braces.
+    Alias { target: str }
+}
+
+/// One token entry extracted from a DTCG JSON document.
+@derive(Eq, Show)
+pub struct DtcgToken {
+    pub path: str
+    pub declared_type: Option<DtcgType>
+    pub value: DtcgValue
+}
+
+/// Parsed DTCG JSON document prior to alias resolution and tier enforcement.
+@derive(Eq, Show)
+pub struct DtcgDoc {
+    pub tokens: Vec<DtcgToken>
+}
+
+/// Concrete (alias-resolved) value of a DTCG token.
+@derive(Eq, Show)
+pub enum ResolvedValue {
+    /// Straight sRGB `0xRRGGBBAA`.
+    Color(u32)
+    /// Signed fixed-point 1/64 logical point.
+    Dimension(Pt64)
+    /// Finite IEEE-754 `f64`.
+    Number(f64)
+    /// Primary font family name.
+    FontFamily(str)
+}
+
+/// One resolved token with its tier classification and visibility flag.
+@derive(Eq, Show)
+pub struct ResolvedToken {
+    pub path: str
+    pub tier: DtcgTier
+    pub is_private: bool
+    pub value: ResolvedValue
+}
+
+/// Resolved, lexicographically sorted token table with O(1) lookup by canonical path.
+pub struct ResolvedTokens {
+    priv tokens: Vec<ResolvedToken>
+    priv index: Map<str, u64>
+}
+
+/// Binding from a resolved color token path to a `TokColor` slot in `ThemeDraft`.
+@derive(Eq, Show)
+pub struct DtcgColorBinding {
+    pub path: str
+    pub tok: TokColor
+}
+
+/// Binding from a resolved dimension token path to a `TokDim` slot in `ThemeDraft`.
+@derive(Eq, Show)
+pub struct DtcgDimBinding {
+    pub path: str
+    pub tok: TokDim
+}
+
+/// Closed failure set returned by DTCG parsing, resolution, color conversion, and codegen.
+@derive(Eq, Show)
+pub enum DtcgError {
+    InvalidJson { offset: u64, detail: str }
+    RootNotObject
+    DepthExceeded { path: str, limit: u64 }
+    DuplicateToken { path: str }
+    InvalidKey { path: str, detail: str }
+    MixedGroupAndToken { path: str }
+    MissingType { path: str }
+    UnknownType { path: str, kind: str }
+    InvalidTypeField { path: str }
+    InvalidDescription { path: str }
+    InvalidValue { path: str, detail: str }
+    UnknownTier { path: str }
+    SemanticLiteral { path: str }
+    MissingAlias { from: str, target: str }
+    AliasTypeMismatch { from: str, target: str }
+    AliasCycle { path: str }
+    MissingToken { path: str }
+    InvalidColor { detail: str }
+    IdentCollision { ident: str, first: str, second: str }
+    InvalidNamespace { ns: str, detail: str }
+}
+
+@derive(Copy)
+priv struct DtcgLinearRgb {
+    priv r: f64
+    priv g: f64
+    priv b: f64
+}
+
+@derive(Copy)
+priv struct DtcgColorObjSeen {
+    priv has_space: bool
+    priv has_components: bool
+    priv has_alpha: bool
+    priv has_hex: bool
+}
+
+// --- Public accessors ---
+
+/// Classifies `path` by its leading `.`-delimited segment (`primitive`, `semantic`, `component`).
+pub fn DtcgTier.from_path(path: str) -> DtcgTier {
+    if path == "primitive" || path.starts_with("primitive.") { DtcgTier.Primitive }
+    else if path == "semantic" || path.starts_with("semantic.") { DtcgTier.Semantic }
+    else if path == "component" || path.starts_with("component.") { DtcgTier.Component }
+    else { DtcgTier.Other }
+}
+
+/// Whether `tier` is private (`primitive.*` only).
+@inline
+pub fn DtcgTier.is_private(tier: DtcgTier) -> bool {
+    tier is DtcgTier.Primitive
+}
+
+/// Returns the `DtcgType` of a resolved concrete value.
+@inline
+pub fn ResolvedValue.kind(v: ResolvedValue) -> DtcgType {
+    match v {
+        ResolvedValue.Color(_) => DtcgType.Color
+        ResolvedValue.Dimension(_) => DtcgType.Dimension
+        ResolvedValue.Number(_) => DtcgType.Number
+        ResolvedValue.FontFamily(_) => DtcgType.FontFamily
+    }
+}
+
+/// Number of tokens in `doc`.
+@inline
+pub fn DtcgDoc.len(doc: DtcgDoc) -> u64 {
+    doc.tokens.len()
+}
+
+/// Whether `doc` contains no tokens.
+@inline
+pub fn DtcgDoc.is_empty(doc: DtcgDoc) -> bool {
+    doc.tokens.len() == 0
+}
+
+/// Number of resolved tokens in `r`.
+@inline
+pub fn ResolvedTokens.len(r: ResolvedTokens) -> u64 {
+    r.tokens.len()
+}
+
+/// Whether `r` contains no resolved tokens.
+@inline
+pub fn ResolvedTokens.is_empty(r: ResolvedTokens) -> bool {
+    r.tokens.len() == 0
+}
+
+/// Borrows the resolved tokens slice (sorted lexicographically by canonical path).
+@inline
+pub fn ResolvedTokens.tokens(r: ResolvedTokens) -> [ResolvedToken] {
+    r.tokens
+}
+
+/// Borrows the resolved token at `path`, or `.None` if absent.
+@inline
+pub fn ResolvedTokens.get_view(r: ResolvedTokens, path: str) -> Option<view ResolvedToken> {
+    let .Some(ix) = r.index.lookup_str(path) else { return .None }
+    r.tokens.get_view(ix)
+}
+
+/// Looks up a resolved color token as straight sRGB `0xRRGGBBAA`, or `.None` if absent or another type.
+pub fn ResolvedTokens.color(r: ResolvedTokens, path: str) -> Option<u32> {
+    let .Some(ix) = r.index.lookup_str(path) else { return .None }
+    match r.tokens[ix].value {
+        ResolvedValue.Color(rgba) => .Some(rgba)
+        ResolvedValue.Dimension(_) | ResolvedValue.Number(_) | ResolvedValue.FontFamily(_) => .None
+    }
+}
+
+/// Looks up a resolved dimension token as `Pt64`, or `.None` if absent or another type.
+pub fn ResolvedTokens.dim(r: ResolvedTokens, path: str) -> Option<Pt64> {
+    let .Some(ix) = r.index.lookup_str(path) else { return .None }
+    match r.tokens[ix].value {
+        ResolvedValue.Dimension(pt) => .Some(pt)
+        ResolvedValue.Color(_) | ResolvedValue.Number(_) | ResolvedValue.FontFamily(_) => .None
+    }
+}
+
+/// Looks up a resolved finite `f64` number token, or `.None` if absent or another type.
+pub fn ResolvedTokens.number(r: ResolvedTokens, path: str) -> Option<f64> {
+    let .Some(ix) = r.index.lookup_str(path) else { return .None }
+    match r.tokens[ix].value {
+        ResolvedValue.Number(n) => .Some(n)
+        ResolvedValue.Color(_) | ResolvedValue.Dimension(_) | ResolvedValue.FontFamily(_) => .None
+    }
+}
+
+/// Borrows a resolved font-family string without cloning, or `.None` if absent or another type.
+pub fn ResolvedTokens.font_family(r: ResolvedTokens, path: str) -> Option<view str> {
+    let .Some(tok) = r.get_view(path) else { return .None }
+    match tok.value {
+        ResolvedValue.FontFamily(name) => .Some(name)
+        ResolvedValue.Color(_) | ResolvedValue.Dimension(_) | ResolvedValue.Number(_) => .None
+    }
+}
+
+/// Applies bound colors (straight sRGB `0xRRGGBBAA`) and dimensions (`Pt64`) from `r` into `draft`.
+/// Validates every binding before writing so `draft` stays unchanged on failure.
+pub fn ResolvedTokens.apply_to_draft(
+    r: ResolvedTokens,
+    mut draft: ThemeDraft,
+    colors: [DtcgColorBinding],
+    dims: [DtcgDimBinding],
+) -> Result<(), DtcgError> {
+    try { dtcg_apply_to_draft(r, mut draft, colors, dims)? }
+}
+
+priv fn dtcg_apply_to_draft(
+    r: ResolvedTokens,
+    mut draft: ThemeDraft,
+    colors: [DtcgColorBinding],
+    dims: [DtcgDimBinding],
+) fails { DtcgError } {
+    for i in 0..colors.len() {
+        let p = colors[i].path
+        let .Some(ix) = r.index.lookup_str(p) else { fail .MissingToken { path: p.clone() } }
+        if !(r.tokens[ix].value is ResolvedValue.Color(_)) {
+            fail .InvalidValue { path: p.clone(), detail: "expected color token for binding" }
+        }
+        if !colors[i].tok.is_valid() {
+            fail .InvalidValue { path: p.clone(), detail: "color token slot out of range" }
+        }
+    }
+    for i in 0..dims.len() {
+        let p = dims[i].path
+        let .Some(ix) = r.index.lookup_str(p) else { fail .MissingToken { path: p.clone() } }
+        match r.tokens[ix].value {
+            ResolvedValue.Dimension(pt) => {
+                if pt.to_i32_checked().is_none() {
+                    fail .InvalidValue { path: p.clone(), detail: "dimension overflows ThemeDraft i32 storage" }
+                }
+            }
+            ResolvedValue.Color(_) | ResolvedValue.Number(_) | ResolvedValue.FontFamily(_) => {
+                fail .InvalidValue { path: p.clone(), detail: "expected dimension token for binding" }
+            }
+        }
+        if !dims[i].tok.is_valid() {
+            fail .InvalidValue { path: p.clone(), detail: "dimension token slot out of range" }
+        }
+    }
+    for i in 0..colors.len() {
+        if r.color(colors[i].path) is .Some(rgba) {
+            let _ = draft.set_color_rgba(colors[i].tok, rgba)
+        }
+    }
+    for i in 0..dims.len() {
+        if r.dim(dims[i].path) is .Some(pt) {
+            let _ = draft.set_dim(dims[i].tok, pt)
+        }
+    }
+}
+
+// --- Public entrypoints ---
+
+/// Converts an OKLCH color (`l` in `0..=1`, `c >= 0`, `h_deg` in degrees, `alpha` in `0..=1`)
+/// to packed straight sRGB `0xRRGGBBAA` using Björn Ottosson's OKLab matrix, chroma-bisection
+/// gamut mapping at fixed `L` and `H`, and the IEC 61966-2-1 linear -> sRGB transfer curve
+/// rounded half-up to `0..=255`.
+pub fn oklch_to_srgba8(l: f64, c: f64, h_deg: f64, alpha: f64) -> Result<u32, DtcgError> {
+    try { dtcg_oklch_to_srgba8(l, c, h_deg, alpha)? }
+}
+
+/// Parses a DTCG JSON document, enforcing group/token nesting depth (`MAX_DTCG_DEPTH = 32`),
+/// `$type` inheritance from enclosing groups, and exact `{a.b.c}` alias syntax.
+pub fn parse_dtcg(json_text: str) -> Result<DtcgDoc, DtcgError> {
+    try { dtcg_parse_doc(json_text)? }
+}
+
+/// Resolves aliases and enforces strict tier rules (`primitive.*`, `semantic.*`, `component.*`;
+/// `semantic.*` must be aliases; `primitive.*` is flagged `is_private = true`).
+pub fn resolve_dtcg(doc: DtcgDoc) -> Result<ResolvedTokens, DtcgError> {
+    try { dtcg_resolve(doc, TierPolicy.Strict)? }
+}
+
+/// Resolves aliases using `policy` (`TierPolicy.Strict` rejects unknown top-level tiers;
+/// `TierPolicy.AllowOther` classifies them as `DtcgTier.Other`).
+pub fn resolve_dtcg_with(doc: DtcgDoc, policy: TierPolicy) -> Result<ResolvedTokens, DtcgError> {
+    try { dtcg_resolve(doc, policy)? }
+}
+
+/// Emits deterministic Blood source declaring `priv const` for `primitive.*` and `pub const` for
+/// all other tiers, sorted lexicographically by canonical path and sanitized to `UPPER_SNAKE_CASE`.
+/// Rejects invalid namespaces and generated identifier collisions.
+pub fn emit_tokens_blood(resolved: ResolvedTokens, ns: str) -> Result<str, DtcgError> {
+    try { dtcg_emit_blood(resolved, ns)? }
+}
+
+// --- OKLCH -> straight sRGB 0xRRGGBBAA ---
+
+@inline
+priv fn dtcg_oklab_to_linear_srgb(l: f64, a: f64, b: f64) -> DtcgLinearRgb {
+    let l1: f64 = l + 0.3963377774 * a + 0.2158037573 * b
+    let m1: f64 = l - 0.1055613458 * a - 0.0638541728 * b
+    let s1: f64 = l - 0.0894841775 * a - 1.2914855480 * b
+    let l3: f64 = l1 * l1 * l1
+    let m3: f64 = m1 * m1 * m1
+    let s3: f64 = s1 * s1 * s1
+    DtcgLinearRgb {
+        r: 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3,
+        g: -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3,
+        b: -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3,
+    }
+}
+
+@inline
+priv fn dtcg_in_srgb_gamut(rgb: DtcgLinearRgb) -> bool {
+    rgb.r >= 0.0 && rgb.r <= 1.0
+        && rgb.g >= 0.0 && rgb.g <= 1.0
+        && rgb.b >= 0.0 && rgb.b <= 1.0
+}
+
+@inline
+priv fn dtcg_linear_to_srgb(x: f64) -> f64 {
+    if !(x > 0.0) { 0.0 }
+    else if x >= 1.0 { 1.0 }
+    else if x <= SRGB_ENCODE_KNEE { 12.92 * x }
+    else { 1.055 * std.f64.pow(x, 1.0 / 2.4) - 0.055 }
+}
+
+priv fn dtcg_bisect_oklch_chroma(l: f64, c_hi: f64, cos_h: f64, sin_h: f64) -> DtcgLinearRgb {
+    let lo: f64 = 0.0
+    let hi: f64 = c_hi
+    let best: DtcgLinearRgb = dtcg_oklab_to_linear_srgb(l, 0.0, 0.0)
+    for _ in 0..OKLCH_BISECT_ITERS {
+        let mid: f64 = 0.5 * (lo + hi)
+        let cand: DtcgLinearRgb = dtcg_oklab_to_linear_srgb(l, mid * cos_h, mid * sin_h)
+        if dtcg_in_srgb_gamut(cand) {
+            lo = mid
+            best = cand
+        } else {
+            hi = mid
+        }
+    }
+    best
+}
+
+priv fn dtcg_oklch_to_srgba8(l: f64, c: f64, h_deg: f64, alpha: f64) -> u32 fails { DtcgError } {
+    if !std.f64.is_finite(l) || !std.f64.is_finite(c)
+        || !std.f64.is_finite(h_deg) || !std.f64.is_finite(alpha)
+    {
+        fail .InvalidColor { detail: "oklch components must be finite" }
+    }
+    if l < 0.0 || l > 1.0 {
+        fail .InvalidColor { detail: "oklch lightness must be in 0..=1" }
+    }
+    if c < 0.0 {
+        fail .InvalidColor { detail: "oklch chroma must be non-negative" }
+    }
+    if alpha < 0.0 || alpha > 1.0 {
+        fail .InvalidColor { detail: "oklch alpha must be in 0..=1" }
+    }
+    let a_byte: u32 = unit_f64_to_u8(alpha)
+    if l == 0.0 { return a_byte }
+    if l == 1.0 { return 0xffff_ff00u32 | a_byte }
+
+    let h_norm: f64 = std.f64.rem_euclid(h_deg, 360.0)
+    let rad: f64 = h_norm * (std.f64.PI / 180.0)
+    let (sin_h, cos_h): (f64, f64) = std.f64.sin_cos(rad)
+
+    let rgb: DtcgLinearRgb = if c == 0.0 {
+        dtcg_oklab_to_linear_srgb(l, 0.0, 0.0)
+    } else if c > OKLCH_MAX_SRGB_CHROMA {
+        dtcg_bisect_oklch_chroma(l, OKLCH_MAX_SRGB_CHROMA, cos_h, sin_h)
+    } else {
+        let raw: DtcgLinearRgb = dtcg_oklab_to_linear_srgb(l, c * cos_h, c * sin_h)
+        if dtcg_in_srgb_gamut(raw) { raw }
+        else { dtcg_bisect_oklch_chroma(l, c, cos_h, sin_h) }
+    }
+
+    let r_byte: u32 = unit_f64_to_u8(dtcg_linear_to_srgb(rgb.r))
+    let g_byte: u32 = unit_f64_to_u8(dtcg_linear_to_srgb(rgb.g))
+    let b_byte: u32 = unit_f64_to_u8(dtcg_linear_to_srgb(rgb.b))
+    (r_byte << 24) | (g_byte << 16) | (b_byte << 8) | a_byte
+}
+
+priv fn dtcg_oklch_for_token(path: str, l: f64, c: f64, h_deg: f64, alpha: f64) -> u32 fails { DtcgError } {
+    try { dtcg_oklch_to_srgba8(l, c, h_deg, alpha)? } catch {
+        err => match err {
+            DtcgError.InvalidColor { detail } => fail .InvalidValue { path: path.clone(), detail }
+            other => fail other
+        }
+    }
+}
+
+// --- Parsing helpers ---
+
+priv fn dtcg_join_path(prefix: str, seg: str) -> str {
+    if prefix.len() == 0 {
+        let out: str = ""
+        out.push(seg)
+        return out
+    }
+    let out: str = std.text.with_capacity(prefix.len() + 1 + seg.len())
+    out.push(prefix)
+    out.push(".")
+    out.push(seg)
+    out
+}
+
+priv fn dtcg_is_css_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12u8
+}
+
+priv fn dtcg_trim_ascii(s: str) -> view str {
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    let lo: u64 = 0
+    while lo < n && dtcg_is_css_ws(bytes[lo]) { lo += 1 }
+    let hi: u64 = n
+    while hi > lo && dtcg_is_css_ws(bytes[hi - 1]) { hi -= 1 }
+    s[lo..hi]
+}
+
+priv fn dtcg_parse_finite_f64(s: str, path: str, detail: str) -> f64 fails { DtcgError } {
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    if n == 0 || bytes[n - 1] == '.' {
+        fail .InvalidValue { path: path.clone(), detail: detail.clone() }
+    }
+    let v: f64 = try { std.num.parse_f64(s)? } catch {
+        std.Malformed { .. } => fail .InvalidValue { path: path.clone(), detail: detail.clone() }
+    }
+    if !std.f64.is_finite(v) {
+        fail .InvalidValue { path: path.clone(), detail: detail.clone() }
+    }
+    if v == 0.0 { 0.0 } else { v }
+}
+
+priv fn dtcg_hex_nibble(b: u8, path: str) -> u32 fails { DtcgError } {
+    let d: u8 = std.num.digit_value(b)
+    if d >= 16u8 {
+        fail .InvalidValue { path: path.clone(), detail: "invalid hex digit in color" }
+    }
+    d.to_u32()
+}
+
+priv fn dtcg_parse_hex_color(s: str, path: str) -> u32 fails { DtcgError } {
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    if n == 4 || n == 5 {
+        let r: u32 = dtcg_hex_nibble(bytes[1], path)? * 17u32
+        let g: u32 = dtcg_hex_nibble(bytes[2], path)? * 17u32
+        let b: u32 = dtcg_hex_nibble(bytes[3], path)? * 17u32
+        let a: u32 = if n == 5 { dtcg_hex_nibble(bytes[4], path)? * 17u32 } else { 255u32 }
+        return (r << 24) | (g << 16) | (b << 8) | a
+    }
+    if n == 7 || n == 9 {
+        let r: u32 = (dtcg_hex_nibble(bytes[1], path)? << 4) | dtcg_hex_nibble(bytes[2], path)?
+        let g: u32 = (dtcg_hex_nibble(bytes[3], path)? << 4) | dtcg_hex_nibble(bytes[4], path)?
+        let b: u32 = (dtcg_hex_nibble(bytes[5], path)? << 4) | dtcg_hex_nibble(bytes[6], path)?
+        let a: u32 = if n == 9 {
+            (dtcg_hex_nibble(bytes[7], path)? << 4) | dtcg_hex_nibble(bytes[8], path)?
+        } else {
+            255u32
+        }
+        return (r << 24) | (g << 16) | (b << 8) | a
+    }
+    fail .InvalidValue { path: path.clone(), detail: "hex color must be #RGB, #RGBA, #RRGGBB, or #RRGGBBAA" }
+}
+
+priv fn dtcg_parse_unit_or_pct(s: str, path: str, detail: str) -> f64 fails { DtcgError } {
+    if s.ends_with("%") {
+        let raw: f64 = dtcg_parse_finite_f64(s[0..s.len() - 1], path, detail)?
+        raw / 100.0
+    } else {
+        dtcg_parse_finite_f64(s, path, detail)?
+    }
+}
+
+priv fn dtcg_parse_oklch_hue(s: str, path: str) -> f64 fails { DtcgError } {
+    let n: u64 = s.len()
+    let deg: f64 = if n > 4 && std.text.eq_ignore_ascii_case(s[n - 4..n], "turn") {
+        dtcg_parse_finite_f64(s[0..n - 4], path, "invalid oklch hue")? * 360.0
+    } else if n > 3 && std.text.eq_ignore_ascii_case(s[n - 3..n], "deg") {
+        dtcg_parse_finite_f64(s[0..n - 3], path, "invalid oklch hue")?
+    } else if n > 3 && std.text.eq_ignore_ascii_case(s[n - 3..n], "rad") {
+        dtcg_parse_finite_f64(s[0..n - 3], path, "invalid oklch hue")? * (180.0 / std.f64.PI)
+    } else {
+        dtcg_parse_finite_f64(s, path, "invalid oklch hue")?
+    }
+    if !std.f64.is_finite(deg) {
+        fail .InvalidValue { path: path.clone(), detail: "oklch hue overflows finite degrees" }
+    }
+    deg
+}
+
+priv fn dtcg_parse_oklch_css(s: str, path: str) -> u32 fails { DtcgError } {
+    let inner = dtcg_trim_ascii(s[6..s.len() - 1])
+    let ib: [u8] = inner
+    let in_len: u64 = ib.len()
+    let slash_pos: Option<u64> = .None
+    for i in 0..in_len {
+        if ib[i] == '/' {
+            if slash_pos.is_some() {
+                fail .InvalidValue { path: path.clone(), detail: "oklch() allows at most one '/' alpha separator" }
+            }
+            slash_pos = .Some(i)
+        }
+    }
+    let lhs = match slash_pos {
+        .Some(pos) => dtcg_trim_ascii(inner[0..pos])
+        .None => inner
+    }
+    let alpha: f64 = match slash_pos {
+        .Some(pos) => {
+            let rhs = dtcg_trim_ascii(inner[pos + 1..in_len])
+            if rhs.len() == 0 {
+                fail .InvalidValue { path: path.clone(), detail: "oklch() missing alpha after '/'" }
+            }
+            dtcg_parse_unit_or_pct(rhs, path, "invalid oklch alpha")?
+        }
+        .None => 1.0
+    }
+
+    // Split lhs into exactly 3 ASCII-whitespace-separated slices (L, C, H).
+    let lb: [u8] = lhs
+    let ln: u64 = lb.len()
+    let starts: [u64; 3] = [0u64; 3]
+    let ends: [u64; 3] = [0u64; 3]
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos < ln {
+        while pos < ln && dtcg_is_css_ws(lb[pos]) { pos += 1 }
+        if pos >= ln { break }
+        if count >= 3 {
+            fail .InvalidValue { path: path.clone(), detail: "oklch() expects exactly three channels (L C H)" }
+        }
+        let st: u64 = pos
+        while pos < ln && !dtcg_is_css_ws(lb[pos]) { pos += 1 }
+        starts[count] = st
+        ends[count] = pos
+        count += 1
+    }
+    if count != 3 {
+        fail .InvalidValue { path: path.clone(), detail: "oklch() expects exactly three channels (L C H)" }
+    }
+
+    let l: f64 = dtcg_parse_unit_or_pct(lhs[starts[0]..ends[0]], path, "invalid oklch lightness")?
+    let c: f64 = dtcg_parse_finite_f64(lhs[starts[1]..ends[1]], path, "invalid oklch chroma")?
+    let h: f64 = dtcg_parse_oklch_hue(lhs[starts[2]..ends[2]], path)?
+    dtcg_oklch_for_token(path, l, c, h, alpha)?
+}
+
+priv fn dtcg_parse_color_components(v: std.json.Value, path: str) -> [f64; 3] fails { DtcgError } {
+    match v {
+        std.json.Value.List { items } => {
+            if items.len() != 3 {
+                fail .InvalidValue { path: path.clone(), detail: "color components must have length 3" }
+            }
+            let out: [f64; 3] = [0.0; 3]
+            for i in 0..3 {
+                let .Some(num) = items.get(i).as_f64() else {
+                    fail .InvalidValue { path: path.clone(), detail: "color component must be a finite number" }
+                }
+                if !std.f64.is_finite(num) {
+                    fail .InvalidValue { path: path.clone(), detail: "color component must be finite" }
+                }
+                out[i] = num
+            }
+            out
+        }
+        std.json.Value.Null | std.json.Value.Bool { .. } | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. } | std.json.Value.Object { .. } => {
+            fail .InvalidValue { path: path.clone(), detail: "color components must be an array of 3 numbers" }
+        }
+    }
+}
+
+priv fn dtcg_parse_color_object(keys: [str], values: [std.json.Value], path: str) -> u32 fails { DtcgError } {
+    let n: u64 = std.num.min<u64>(keys.len(), values.len())
+    let seen = DtcgColorObjSeen { has_space: false, has_components: false, has_alpha: false, has_hex: false }
+    let is_oklch: bool = false
+    let comps: [f64; 3] = [0.0; 3]
+    let alpha: f64 = 1.0
+
+    for i in 0..n {
+        let k = keys[i]
+        if k == "colorSpace" {
+            if seen.has_space { fail .InvalidValue { path: path.clone(), detail: "duplicate colorSpace field" } }
+            let .Some(sp) = values[i].as_str_view() else {
+                fail .InvalidValue { path: path.clone(), detail: "colorSpace must be a string" }
+            }
+            if sp == "oklch" { is_oklch = true }
+            else if sp == "srgb" { is_oklch = false }
+            else { fail .InvalidValue { path: path.clone(), detail: "unsupported colorSpace (expected oklch or srgb)" } }
+            seen.has_space = true
+        } else if k == "components" {
+            if seen.has_components { fail .InvalidValue { path: path.clone(), detail: "duplicate components field" } }
+            comps = dtcg_parse_color_components(values[i], path)?
+            seen.has_components = true
+        } else if k == "alpha" {
+            if seen.has_alpha { fail .InvalidValue { path: path.clone(), detail: "duplicate alpha field" } }
+            let .Some(a) = values[i].as_f64() else {
+                fail .InvalidValue { path: path.clone(), detail: "color alpha must be a finite number" }
+            }
+            if !std.f64.is_finite(a) || a < 0.0 || a > 1.0 {
+                fail .InvalidValue { path: path.clone(), detail: "color alpha must be in 0..=1" }
+            }
+            alpha = a
+            seen.has_alpha = true
+        } else if k == "hex" {
+            if seen.has_hex { fail .InvalidValue { path: path.clone(), detail: "duplicate hex field" } }
+            if !values[i].is_str() {
+                fail .InvalidValue { path: path.clone(), detail: "color hex fallback must be a string" }
+            }
+            seen.has_hex = true
+        } else {
+            fail .InvalidValue { path: path.clone(), detail: "unknown field in color object" }
+        }
+    }
+
+    if !seen.has_space {
+        fail .InvalidValue { path: path.clone(), detail: "color object missing colorSpace" }
+    }
+    if !seen.has_components {
+        fail .InvalidValue { path: path.clone(), detail: "color object missing components" }
+    }
+    if is_oklch {
+        return dtcg_oklch_for_token(path, comps[0], comps[1], comps[2], alpha)?
+    }
+    if comps[0] < 0.0 || comps[0] > 1.0
+        || comps[1] < 0.0 || comps[1] > 1.0
+        || comps[2] < 0.0 || comps[2] > 1.0
+    {
+        fail .InvalidValue { path: path.clone(), detail: "srgb components must be in 0..=1" }
+    }
+    let r: u32 = unit_f64_to_u8(comps[0])
+    let g: u32 = unit_f64_to_u8(comps[1])
+    let b: u32 = unit_f64_to_u8(comps[2])
+    let a: u32 = unit_f64_to_u8(alpha)
+    (r << 24) | (g << 16) | (b << 8) | a
+}
+
+priv fn dtcg_parse_color(v: std.json.Value, path: str) -> u32 fails { DtcgError } {
+    match v {
+        std.json.Value.Str { value } => {
+            let trimmed = dtcg_trim_ascii(value)
+            if trimmed.starts_with("#") {
+                dtcg_parse_hex_color(trimmed, path)?
+            } else if trimmed.len() >= 7
+                && std.text.eq_ignore_ascii_case(trimmed[0..6], "oklch(")
+                && trimmed.ends_with(")")
+            {
+                dtcg_parse_oklch_css(trimmed, path)?
+            } else {
+                fail .InvalidValue { path: path.clone(), detail: "expected #hex or oklch(...) color string" }
+            }
+        }
+        std.json.Value.Object { keys, values } => {
+            dtcg_parse_color_object(keys.view_of(), values.view_of(), path)?
+        }
+        std.json.Value.Null | std.json.Value.Bool { .. } | std.json.Value.Number { .. }
+        | std.json.Value.List { .. } => {
+            fail .InvalidValue { path: path.clone(), detail: "color value must be a string or DTCG color object" }
+        }
+    }
+}
+
+priv fn dtcg_parse_dimension(v: std.json.Value, path: str) -> Pt64 fails { DtcgError } {
+    let .Some(raw) = v.as_str_view() else {
+        fail .InvalidValue { path: path.clone(), detail: "dimension value must be a string with unit" }
+    }
+    let trimmed = dtcg_trim_ascii(raw)
+    let n: u64 = trimmed.len()
+    let (num_str, factor): (view str, f64) = if n > 3 && trimmed.ends_with("rem") {
+        (trimmed[0..n - 3], DTCG_REM_PT)
+    } else if n > 2 && trimmed.ends_with("px") {
+        (trimmed[0..n - 2], 1.0)
+    } else if n > 2 && trimmed.ends_with("pt") {
+        (trimmed[0..n - 2], 1.0)
+    } else if n > 2 && trimmed.ends_with("dp") {
+        (trimmed[0..n - 2], 1.0)
+    } else {
+        fail .InvalidValue { path: path.clone(), detail: "dimension must end with px, pt, rem, or dp" }
+    }
+    let num: f64 = dtcg_parse_finite_f64(num_str, path, "invalid dimension number")?
+    let pt: f64 = num * factor
+    let scaled: f64 = pt * 64.0
+    if !std.f64.is_finite(scaled) {
+        fail .InvalidValue { path: path.clone(), detail: "dimension overflows Pt64 range" }
+    }
+    let rounded: f64 = if scaled < 0.0 { scaled - 0.5 } else { scaled + 0.5 }
+    if rounded <= PT64_F64_MIN_BOUND || rounded >= PT64_F64_MAX_BOUND {
+        fail .InvalidValue { path: path.clone(), detail: "dimension overflows Pt64 range" }
+    }
+    Pt64 { raw: rounded.to_i64() }
+}
+
+priv fn dtcg_parse_number(v: std.json.Value, path: str) -> f64 fails { DtcgError } {
+    let .Some(x) = v.as_f64() else {
+        fail .InvalidValue { path: path.clone(), detail: "number token must be a finite JSON number" }
+    }
+    if !std.f64.is_finite(x) {
+        fail .InvalidValue { path: path.clone(), detail: "number token must be finite" }
+    }
+    if x == 0.0 { 0.0 } else { x }
+}
+
+priv fn dtcg_parse_font_family(v: std.json.Value, path: str) -> str fails { DtcgError } {
+    match v {
+        std.json.Value.Str { value } => {
+            if value.len() == 0 {
+                fail .InvalidValue { path: path.clone(), detail: "fontFamily cannot be empty" }
+            }
+            value.clone()
+        }
+        std.json.Value.List { items } => {
+            if items.len() == 0 {
+                fail .InvalidValue { path: path.clone(), detail: "fontFamily array cannot be empty" }
+            }
+            for i in 0..items.len() {
+                let .Some(entry) = items.get(i).as_str_view() else {
+                    fail .InvalidValue { path: path.clone(), detail: "fontFamily array entries must be strings" }
+                }
+                if entry.len() == 0 {
+                    fail .InvalidValue { path: path.clone(), detail: "fontFamily array entries cannot be empty" }
+                }
+            }
+            let .Some(first) = items.get(0).as_str() else {
+                fail .InvalidValue { path: path.clone(), detail: "fontFamily array entries must be strings" }
+            }
+            first
+        }
+        std.json.Value.Null | std.json.Value.Bool { .. } | std.json.Value.Number { .. }
+        | std.json.Value.Object { .. } => {
+            fail .InvalidValue { path: path.clone(), detail: "fontFamily must be a string or array of strings" }
+        }
+    }
+}
+
+priv fn dtcg_validate_segment(seg: str, path: str) fails { DtcgError } {
+    let bytes: [u8] = seg
+    let n: u64 = bytes.len()
+    if n == 0 {
+        fail .InvalidKey { path: path.clone(), detail: "token or group name cannot be empty" }
+    }
+    for i in 0..n {
+        let b: u8 = bytes[i]
+        if b == '.' || b == '{' || b == '}' {
+            fail .InvalidKey { path: path.clone(), detail: "token or group name cannot contain '.', '{', or '}'" }
+        }
+        if b < 32u8 || b == 127u8 {
+            fail .InvalidKey { path: path.clone(), detail: "token or group name cannot contain control bytes" }
+        }
+    }
+}
+
+priv fn dtcg_parse_alias_target(s: str, path: str) -> Option<str> fails { DtcgError } {
+    if !(s.starts_with("{") && s.ends_with("}")) { return .None }
+    let inner = s[1..s.len() - 1]
+    let bytes: [u8] = inner
+    let n: u64 = bytes.len()
+    if n == 0 {
+        fail .InvalidValue { path: path.clone(), detail: "alias reference cannot be empty" }
+    }
+    let seg_start: u64 = 0
+    for i in 0..n {
+        let b: u8 = bytes[i]
+        if b == '{' || b == '}' || b < 32u8 || b == 127u8 {
+            fail .InvalidValue { path: path.clone(), detail: "malformed alias reference" }
+        }
+        if b == '.' {
+            if i == seg_start {
+                fail .InvalidValue { path: path.clone(), detail: "alias reference contains an empty segment" }
+            }
+            seg_start = i + 1
+        }
+    }
+    if seg_start == n {
+        fail .InvalidValue { path: path.clone(), detail: "alias reference ends with '.'" }
+    }
+    let owned: str = ""
+    owned.push(inner)
+    .Some(owned)
+}
+
+priv fn dtcg_parse_type_name(v: std.json.Value, path: str) -> DtcgType fails { DtcgError } {
+    let .Some(kind) = v.as_str_view() else {
+        fail .InvalidTypeField { path: path.clone() }
+    }
+    if kind == "color" { DtcgType.Color }
+    else if kind == "dimension" { DtcgType.Dimension }
+    else if kind == "number" { DtcgType.Number }
+    else if kind == "fontFamily" { DtcgType.FontFamily }
+    else { fail .UnknownType { path: path.clone(), kind: kind.to_owned() } }
+}
+
+priv fn dtcg_check_duplicate_keys(keys: [str], prefix: str) fails { DtcgError } {
+    let n: u64 = keys.len()
+    if n <= 16 {
+        for i in 0..n {
+            for j in (i + 1)..n {
+                if keys[i] == keys[j] {
+                    if keys[i].starts_with("$") {
+                        fail .InvalidKey { path: prefix.clone(), detail: "duplicate metadata key" }
+                    }
+                    fail .DuplicateToken { path: dtcg_join_path(prefix, keys[i]) }
+                }
+            }
+        }
+        return
+    }
+    let seen: Map<str, u8> = Map.with_capacity<str, u8>(n)
+    for i in 0..n {
+        if seen.contains_str(keys[i]) {
+            if keys[i].starts_with("$") {
+                fail .InvalidKey { path: prefix.clone(), detail: "duplicate metadata key" }
+            }
+            fail .DuplicateToken { path: dtcg_join_path(prefix, keys[i]) }
+        }
+        seen.insert_str_view(keys[i], 1u8)
+    }
+}
+
+priv fn dtcg_walk_object(
+    keys: [str],
+    values: [std.json.Value],
+    prefix: str,
+    depth: u64,
+    inherited: Option<DtcgType>,
+    mut out: Vec<DtcgToken>,
+) fails { DtcgError } {
+    let n: u64 = std.num.min<u64>(keys.len(), values.len())
+    dtcg_check_duplicate_keys(keys[0..n], prefix)?
+
+    let val_idx: Option<u64> = .None
+    let own_type: Option<DtcgType> = .None
+    let has_child: bool = false
+
+    for i in 0..n {
+        let k = keys[i]
+        if k.starts_with("$") {
+            if k == DTCG_KEY_VALUE {
+                val_idx = .Some(i)
+            } else if k == DTCG_KEY_TYPE {
+                own_type = .Some(dtcg_parse_type_name(values[i], prefix)?)
+            } else if k == DTCG_KEY_DESCRIPTION {
+                if !values[i].is_str() {
+                    fail .InvalidDescription { path: prefix.clone() }
+                }
+            } else if k == DTCG_KEY_EXTENSIONS {
+                if !values[i].is_object() {
+                    fail .InvalidKey { path: prefix.clone(), detail: "extensions metadata must be a JSON object" }
+                }
+            } else {
+                fail .InvalidKey { path: prefix.clone(), detail: "unknown reserved '$' metadata key" }
+            }
+        } else {
+            has_child = true
+        }
+    }
+
+    let eff_type: Option<DtcgType> = match own_type {
+        .Some(t) => .Some(t)
+        .None => inherited
+    }
+
+    if val_idx is .Some(vi) {
+        if depth == 0 {
+            fail .InvalidKey { path: "", detail: "root object cannot be a token" }
+        }
+        if has_child {
+            fail .MixedGroupAndToken { path: prefix.clone() }
+        }
+        let raw_val = values[vi]
+        let parsed: DtcgValue = match raw_val.as_str_view() {
+            .Some(sv) => match dtcg_parse_alias_target(sv, prefix)? {
+                .Some(target) => DtcgValue.Alias { target }
+                .None => dtcg_parse_typed_literal(raw_val, eff_type, prefix)?
+            }
+            .None => dtcg_parse_typed_literal(raw_val, eff_type, prefix)?
+        }
+        out.push(DtcgToken { path: prefix.clone(), declared_type: eff_type, value: move parsed })
+        return
+    }
+
+    for i in 0..n {
+        let k = keys[i]
+        if k.starts_with("$") { continue }
+        dtcg_validate_segment(k, prefix)?
+        let child_path: str = dtcg_join_path(prefix, k)
+        let next_depth: u64 = depth + 1
+        if next_depth > MAX_DTCG_DEPTH {
+            fail .DepthExceeded { path: move child_path, limit: MAX_DTCG_DEPTH }
+        }
+        match values[i] {
+            std.json.Value.Object { keys: ck, values: cv } => {
+                dtcg_walk_object(ck.view_of(), cv.view_of(), child_path, next_depth, eff_type, mut out)?
+            }
+            std.json.Value.Null | std.json.Value.Bool { .. } | std.json.Value.Number { .. }
+            | std.json.Value.Str { .. } | std.json.Value.List { .. } => {
+                fail .InvalidValue { path: move child_path, detail: "token or group must be a JSON object" }
+            }
+        }
+    }
+}
+
+priv fn dtcg_parse_typed_literal(
+    raw_val: std.json.Value,
+    eff_type: Option<DtcgType>,
+    path: str,
+) -> DtcgValue fails { DtcgError } {
+    let .Some(ty) = eff_type else {
+        fail .MissingType { path: path.clone() }
+    }
+    match ty {
+        DtcgType.Color => DtcgValue.Color(dtcg_parse_color(raw_val, path)?)
+        DtcgType.Dimension => DtcgValue.Dimension(dtcg_parse_dimension(raw_val, path)?)
+        DtcgType.Number => DtcgValue.Number(dtcg_parse_number(raw_val, path)?)
+        DtcgType.FontFamily => DtcgValue.FontFamily(dtcg_parse_font_family(raw_val, path)?)
+    }
+}
+
+priv fn dtcg_parse_doc(json_text: str) -> DtcgDoc fails { DtcgError } {
+    let root: std.json.Value = try {
+        std.json.decode_value_bytes(json_text, MAX_DTCG_DEPTH + DTCG_JSON_DEPTH_SLACK)?
+    } catch {
+        bad => {
+            if bad.expected.contains("levels of nesting") {
+                fail .DepthExceeded { path: "", limit: MAX_DTCG_DEPTH }
+            }
+            fail .InvalidJson { offset: bad.at, detail: bad.format() }
+        }
+    }
+    let tokens: Vec<DtcgToken> = []
+    match root {
+        std.json.Value.Object { keys, values } => {
+            dtcg_walk_object(keys.view_of(), values.view_of(), "", 0, .None, mut tokens)?
+        }
+        std.json.Value.Null | std.json.Value.Bool { .. } | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. } | std.json.Value.List { .. } => {
+            fail .RootNotObject
+        }
+    }
+    DtcgDoc { tokens: move tokens }
+}
+
+// --- Resolution & tier validation ---
+
+priv fn dtcg_own_str(s: str) -> str {
+    let out: str = ""
+    out.push(s)
+    out
+}
+
+priv fn dtcg_literal_kind(v: DtcgValue, path: str) -> DtcgType fails { DtcgError } {
+    match v {
+        DtcgValue.Color(_) => DtcgType.Color
+        DtcgValue.Dimension(_) => DtcgType.Dimension
+        DtcgValue.Number(x) => {
+            if !std.f64.is_finite(x) {
+                fail .InvalidValue { path: dtcg_own_str(path), detail: "number token must be finite" }
+            }
+            DtcgType.Number
+        }
+        DtcgValue.FontFamily(_) => DtcgType.FontFamily
+        DtcgValue.Alias { .. } => fail .InvalidValue { path: dtcg_own_str(path), detail: "unexpected alias" }
+    }
+}
+
+priv fn dtcg_materialize_literal(v: DtcgValue) -> ResolvedValue fails { DtcgError } {
+    match v {
+        DtcgValue.Color(rgba) => ResolvedValue.Color(rgba)
+        DtcgValue.Dimension(pt) => ResolvedValue.Dimension(pt)
+        DtcgValue.Number(x) => ResolvedValue.Number(if x == 0.0 { 0.0 } else { x })
+        DtcgValue.FontFamily(name) => ResolvedValue.FontFamily(dtcg_own_str(name))
+        DtcgValue.Alias { target } => fail .AliasCycle { path: dtcg_own_str(target) }
+    }
+}
+
+priv struct DtcgResolveScratch {
+    priv state: Vec<u8>
+    priv origin: Vec<u64>
+    priv origin_kind: Vec<DtcgType>
+    priv hop_depth: Vec<u64>
+    priv chain: Vec<u64>
+}
+
+priv fn dtcg_resolve_chain(
+    doc: DtcgDoc,
+    index: Map<str, u64>,
+    start: u64,
+    mut sc: DtcgResolveScratch,
+) fails { DtcgError } {
+    sc.chain.clear()
+    let cur: u64 = start
+    let terminal_idx: u64 = 0
+    let terminal_kind: DtcgType = DtcgType.Color
+    let base_hops: u64 = 0
+
+    loop {
+        if sc.state[cur] == DTCG_STATE_VISITING {
+            fail .AliasCycle { path: dtcg_own_str(doc.tokens[cur].path) }
+        }
+        if sc.state[cur] == DTCG_STATE_VISITED {
+            terminal_idx = sc.origin[cur]
+            terminal_kind = sc.origin_kind[cur]
+            base_hops = sc.hop_depth[cur]
+            break
+        }
+        sc.state[cur] = DTCG_STATE_VISITING
+        match doc.tokens[cur].value {
+            DtcgValue.Alias { target } => {
+                sc.chain.push(cur)
+                if sc.chain.len() > MAX_ALIAS_HOPS {
+                    fail .AliasCycle { path: dtcg_own_str(doc.tokens[cur].path) }
+                }
+                let .Some(next) = index.lookup_str(target) else {
+                    fail .MissingAlias {
+                        from: dtcg_own_str(doc.tokens[cur].path),
+                        target: dtcg_own_str(target),
+                    }
+                }
+                cur = next
+            }
+            DtcgValue.Color(_) | DtcgValue.Dimension(_) | DtcgValue.Number(_)
+            | DtcgValue.FontFamily(_) => {
+                let lit_kind = dtcg_literal_kind(doc.tokens[cur].value, doc.tokens[cur].path)?
+                if doc.tokens[cur].declared_type is .Some(decl) {
+                    if decl != lit_kind {
+                        fail .InvalidValue {
+                            path: dtcg_own_str(doc.tokens[cur].path),
+                            detail: "token value does not match declared type",
+                        }
+                    }
+                }
+                sc.origin[cur] = cur
+                sc.origin_kind[cur] = lit_kind
+                sc.hop_depth[cur] = 0u64
+                sc.state[cur] = DTCG_STATE_VISITED
+                terminal_idx = cur
+                terminal_kind = lit_kind
+                base_hops = 0u64
+                break
+            }
+        }
+    }
+
+    let hops: u64 = base_hops
+    let rem: u64 = sc.chain.len()
+    while rem > 0 {
+        rem -= 1
+        let idx: u64 = sc.chain[rem]
+        hops += 1
+        if hops > MAX_ALIAS_HOPS {
+            fail .AliasCycle { path: dtcg_own_str(doc.tokens[idx].path) }
+        }
+        if doc.tokens[idx].declared_type is .Some(expected) {
+            if expected != terminal_kind {
+                let target_path: str = match doc.tokens[idx].value {
+                    DtcgValue.Alias { target } => dtcg_own_str(target)
+                    DtcgValue.Color(_) | DtcgValue.Dimension(_) | DtcgValue.Number(_)
+                    | DtcgValue.FontFamily(_) => dtcg_own_str(doc.tokens[terminal_idx].path)
+                }
+                fail .AliasTypeMismatch {
+                    from: dtcg_own_str(doc.tokens[idx].path),
+                    target: move target_path,
+                }
+            }
+        }
+        sc.origin[idx] = terminal_idx
+        sc.origin_kind[idx] = terminal_kind
+        sc.hop_depth[idx] = hops
+        sc.state[idx] = DTCG_STATE_VISITED
+    }
+}
+
+priv fn dtcg_resolve(doc: DtcgDoc, policy: TierPolicy) -> ResolvedTokens fails { DtcgError } {
+    let n: u64 = doc.tokens.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        order.push(i)
+    }
+    order.sort_by(|a, b| std.text.cmp(doc.tokens[a].path, doc.tokens[b].path))
+
+    let raw_index: Map<str, u64> = Map.with_capacity<str, u64>(n)
+    for pos in 0..n {
+        let i: u64 = order[pos]
+        let p = doc.tokens[i].path
+        if p.len() == 0 {
+            fail .InvalidKey { path: "", detail: "token path cannot be empty" }
+        }
+        if raw_index.contains_str(p) {
+            fail .DuplicateToken { path: dtcg_own_str(p) }
+        }
+        let tier = DtcgTier.from_path(p)
+        if policy is TierPolicy.Strict {
+            if tier is DtcgTier.Other {
+                fail .UnknownTier { path: dtcg_own_str(p) }
+            }
+        }
+        if tier is DtcgTier.Semantic {
+            if !(doc.tokens[i].value is DtcgValue.Alias { .. }) {
+                fail .SemanticLiteral { path: dtcg_own_str(p) }
+            }
+        }
+        raw_index.insert_str_view(p, i)
+    }
+
+    let state: Vec<u8> = Vec.with_capacity<u8>(n)
+    let origin: Vec<u64> = Vec.with_capacity<u64>(n)
+    let origin_kind: Vec<DtcgType> = Vec.with_capacity<DtcgType>(n)
+    let hop_depth: Vec<u64> = Vec.with_capacity<u64>(n)
+    for _ in 0..n {
+        state.push(DTCG_STATE_UNVISITED)
+        origin.push(0u64)
+        origin_kind.push(DtcgType.Color)
+        hop_depth.push(0u64)
+    }
+    let sc = DtcgResolveScratch {
+        state: move state,
+        origin: move origin,
+        origin_kind: move origin_kind,
+        hop_depth: move hop_depth,
+        chain: [],
+    }
+    for pos in 0..n {
+        let i: u64 = order[pos]
+        if sc.state[i] == DTCG_STATE_VISITED { continue }
+        dtcg_resolve_chain(doc, raw_index, i, mut sc)?
+    }
+
+    let out_tokens: Vec<ResolvedToken> = Vec.with_capacity<ResolvedToken>(n)
+    let out_index: Map<str, u64> = Map.with_capacity<str, u64>(n)
+    for pos in 0..n {
+        let src_i: u64 = order[pos]
+        let p = doc.tokens[src_i].path
+        let tier = DtcgTier.from_path(p)
+        let val = dtcg_materialize_literal(doc.tokens[sc.origin[src_i]].value)?
+        out_index.insert_str_view(p, pos)
+        out_tokens.push(ResolvedToken {
+            path: dtcg_own_str(p),
+            tier,
+            is_private: tier.is_private(),
+            value: move val,
+        })
+    }
+    ResolvedTokens { tokens: move out_tokens, index: move out_index }
+}
+
+// --- Deterministic Blood codegen ---
+
+priv fn dtcg_is_ident_start(b: u8) -> bool {
+    b == '_' || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn dtcg_is_ident_cont(b: u8) -> bool {
+    dtcg_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn dtcg_validate_namespace(ns: str) fails { DtcgError } {
+    let bytes: [u8] = ns
+    let n: u64 = bytes.len()
+    if n == 0 {
+        fail .InvalidNamespace { ns: dtcg_own_str(ns), detail: "namespace cannot be empty" }
+    }
+    let seg_start: u64 = 0
+    for i in 0..=n {
+        let at_end: bool = i == n
+        if at_end || bytes[i] == '.' {
+            let seg_len: u64 = i - seg_start
+            if seg_len == 0 {
+                fail .InvalidNamespace { ns: dtcg_own_str(ns), detail: "namespace contains an empty segment" }
+            }
+            if seg_len == 1 && bytes[seg_start] == '_' {
+                fail .InvalidNamespace { ns: dtcg_own_str(ns), detail: "namespace segment cannot be '_'" }
+            }
+            if !dtcg_is_ident_start(bytes[seg_start]) {
+                fail .InvalidNamespace { ns: dtcg_own_str(ns), detail: "namespace segment must start with a letter or '_'" }
+            }
+            for j in (seg_start + 1)..i {
+                if !dtcg_is_ident_cont(bytes[j]) {
+                    fail .InvalidNamespace { ns: dtcg_own_str(ns), detail: "namespace contains invalid identifier byte" }
+                }
+            }
+            seg_start = i + 1
+        }
+    }
+}
+
+priv fn dtcg_push_ascii(mut out: str, b: u8) {
+    if b < 128u8 {
+        out.push_byte(b)
+    } else {
+        out.push("_")
+    }
+}
+
+priv fn dtcg_sanitize_ident_into(path: str, mut ident: str) {
+    ident.clear()
+    let bytes: [u8] = path
+    let n: u64 = bytes.len()
+    if n == 0 {
+        ident.push("__")
+        return
+    }
+    if bytes[0] >= '0' && bytes[0] <= '9' {
+        ident.push("_")
+    }
+    for i in 0..n {
+        let b: u8 = bytes[i]
+        if b >= 'a' && b <= 'z' {
+            dtcg_push_ascii(mut ident, b - 32u8)
+        } else if (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+            dtcg_push_ascii(mut ident, b)
+        } else {
+            ident.push("_")
+        }
+    }
+    if ident == "_" {
+        ident.push("_")
+    }
+}
+
+priv fn dtcg_push_blood_str(mut out: str, s: str) {
+    out.push("\"")
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    let run: u64 = 0
+    for i in 0..n {
+        let b: u8 = bytes[i]
+        let needs_esc: bool = b == '\\' || b == '"' || b == '$' || b < 32u8 || b == 127u8
+        if !needs_esc { continue }
+        if i > run {
+            out.push(s[run..i])
+        }
+        if b == '\\' { out.push(r"\\") }
+        else if b == '"' { out.push(r#"\""#) }
+        else if b == '$' { out.push(r"$$") }
+        else if b == '\n' { out.push(r"\n") }
+        else if b == '\r' { out.push(r"\r") }
+        else if b == '\t' { out.push(r"\t") }
+        else if b == 0u8 { out.push(r"\0") }
+        else {
+            out.push(r"\x")
+            std.text.push_hex_u64(mut out, b.to_u64(), 2)
+        }
+        run = i + 1
+    }
+    if run < n {
+        out.push(s[run..n])
+    }
+    out.push("\"")
+}
+
+priv fn dtcg_emit_blood(resolved: ResolvedTokens, ns: str) -> str fails { DtcgError } {
+    dtcg_validate_namespace(ns)?
+
+    let n: u64 = resolved.tokens.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        order.push(i)
+    }
+    order.sort_by(|a, b| std.text.cmp(resolved.tokens[a].path, resolved.tokens[b].path))
+
+    let out: str = std.text.with_capacity(96 + n * 64)
+    out.push("/// Generated by ui_tokens.dtcg — do not edit by hand.\nnamespace ")
+    out.push(ns)
+    out.push("\n")
+    if n > 0 {
+        out.push("\n")
+    }
+
+    let seen_idents: Map<str, u64> = Map.with_capacity<str, u64>(n)
+    let ident: str = ""
+    for pos in 0..n {
+        let idx: u64 = order[pos]
+        let p = resolved.tokens[idx].path
+        dtcg_sanitize_ident_into(p, mut ident)
+        if seen_idents.lookup_str(ident) is .Some(prev_idx) {
+            fail .IdentCollision {
+                ident: dtcg_own_str(ident),
+                first: dtcg_own_str(resolved.tokens[prev_idx].path),
+                second: dtcg_own_str(p),
+            }
+        }
+        seen_idents.insert_str_view(ident, idx)
+
+        if resolved.tokens[idx].is_private {
+            out.push("priv const ")
+        } else {
+            out.push("pub const ")
+        }
+        out.push(ident)
+        match resolved.tokens[idx].value {
+            ResolvedValue.Color(rgba) => {
+                out.push(": u32 = 0x")
+                std.text.push_hex_u64(mut out, rgba.to_u64(), 8)
+                out.push("u32\n")
+            }
+            ResolvedValue.Dimension(pt) => {
+                out.push(": ui.tokens.Pt64 = ui.tokens.Pt64 { raw: ")
+                std.text.push_i64(mut out, pt.raw)
+                out.push("i64 }\n")
+            }
+            ResolvedValue.Number(num) => {
+                if !std.f64.is_finite(num) {
+                    fail .InvalidValue { path: dtcg_own_str(p), detail: "number token must be finite" }
+                }
+                let norm: f64 = if num == 0.0 { 0.0 } else { num }
+                out.push(": f64 = ")
+                std.text.push_f64_shortest(mut out, norm)
+                out.push("\n")
+            }
+            ResolvedValue.FontFamily(name) => {
+                out.push(": str = ")
+                dtcg_push_blood_str(mut out, name)
+                out.push("\n")
+            }
+        }
+    }
+    out
+}

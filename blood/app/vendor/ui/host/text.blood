@@ -1,0 +1,512 @@
+/// Proportional text metrics backed by `WindowHost.measure_text`, with a zero-alloc
+/// stack-allocated small-span measurement cache scoped to each `wrap` pass.
+namespace ui.engine
+
+/// Proportional text metrics backed by `WindowHost.measure_text` when `handle != 0`,
+/// falling back deterministically to `fallback_adv` per UTF-8 scalar at 13 pt body scale when
+/// `handle == 0` (or when linked against a fontless headless stub host).
+@derive(Eq, Show, std.Default, Copy)
+pub struct HostText {
+    handle: u64 = 0u64
+    fallback_adv: f32 = 7.8
+    fontset_rev: u64 = 0u64
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HostText.headless() -> ui.engine.HostText {
+    ui.engine.HostText { handle: 0u64, fallback_adv: 7.8, fontset_rev: 0u64 }
+}
+
+namespace ui
+
+/// Returns a `HostText` bound to `sh` (`fallback_adv` when headless/closed).
+@budget(max_heap_allocs: 0)
+pub fn Window.host_text(sh: ui.Window) -> ui.engine.HostText {
+    ui.engine.HostText { handle: sh.core.host_handle(), fallback_adv: 7.8, fontset_rev: sh.fontset_rev }
+}
+
+/// Returns the host's vertical metrics (`ascent`, `descent`, `leading`, `cap_height` in points)
+/// for font slot `face` (`ui.FACE_*`) at `size_pt`, or `None` when `sh` has no host handle
+/// (closed or zero-handle `Window.headless`, as distinct from a live `SurfaceMode.Headless`
+/// window), `size_pt` is not finite and positive, or the host returns a count other than
+/// `ui.FONT_METRICS_LEN` or any non-finite or invalid slot.
+@budget(max_heap_allocs: 0)
+pub fn Window.font_metrics(sh: ui.Window, size_pt: f32, face: u8) -> Option<ui.FontMetrics> needs { ui.WindowHost } {
+    ui.engine.txa_fetch_metrics(sh.core.host_handle(), size_pt, face)
+}
+
+namespace ui.engine
+
+/// Resolved per-call vertical metrics for a `HostText` layout pass: host-reported when the host
+/// answers `FONT_METRICS_LEN` valid slots, the deterministic fallback otherwise.
+@derive(Copy)
+priv struct TxaMetrics {
+    priv m: ui.FontMetrics
+    priv host: bool
+}
+
+/// One `WindowHost.font_metrics` reply as metrics, or `None` when the count is not four or any
+/// slot is non-finite or invalid for layout.
+@budget(max_heap_allocs: 0)
+priv fn txa_host_reply(got: u64, slots: [f32]) -> Option<ui.FontMetrics> {
+    if got == ui.FONT_METRICS_LEN && slots.len >= ui.FONT_METRICS_LEN {
+        let m = ui.FontMetrics {
+            ascent: slots[0u64],
+            descent: slots[1u64],
+            leading: slots[2u64],
+            cap_height: slots[3u64],
+        }
+        if m.valid() { return Option.Some(m) }
+    }
+    Option.None
+}
+
+/// Fetches vertical metrics for `face` at `size_pt` from a live host handle, returning `None`
+/// when `handle == 0`, `size_pt` is not finite and positive, or the host reply is unusable.
+@budget(max_heap_allocs: 0)
+priv fn txa_fetch_metrics(handle: u64, size_pt: f32, face: u8) -> Option<ui.FontMetrics> needs { ui.WindowHost } {
+    if handle == 0u64 || !(std.f32.is_finite(size_pt) && size_pt > 0.0) { return Option.None }
+    let slots: [f32; 4] = [0.0; 4]
+    let got = ui.WindowHost.font_metrics(handle, size_pt, face.to_u64(), mut slots)
+    txa_host_reply(got, slots)
+}
+
+/// The `FontMetrics` a host reply yields: four valid finite slots, else `FontMetrics.fallback(sc)`.
+@budget(max_heap_allocs: 0)
+pub fn txa_metrics_from_host(got: u64, slots: [f32], sc: f32) -> ui.FontMetrics {
+    match txa_host_reply(got, slots) {
+        Option.Some { value } => value
+        Option.None => ui.FontMetrics.fallback(sc)
+    }
+}
+
+/// Exactly one metrics lookup per `line`/`wrap`: ask the host once when there is a live handle
+/// and a positive finite point size, and fall back deterministically otherwise.
+@budget(max_heap_allocs: 0)
+priv fn txa_resolve(t: ui.engine.HostText, font: ui.Font) -> TxaMetrics needs { ui.WindowHost } {
+    let sc = font.effective_scale()
+    if txa_fetch_metrics(t.handle, font.effective_pt(), font.face) is Option.Some { value } {
+        return TxaMetrics { m: value, host: true }
+    }
+    TxaMetrics { m: ui.FontMetrics.fallback(sc), host: false }
+}
+
+/// Pre-metrics headless line box (`16 * sc` tall, baseline `12 * sc`), kept bit-for-bit for
+/// `handle == 0` and every unusable host reply.
+@budget(max_heap_allocs: 0)
+priv fn txa_fallback_ink(sc: f32, w: f32, lines: u64) -> ui.engine.GlyphMetrics {
+    let n = if lines == 0u64 { 1u64 } else { lines }
+    let line_h = 16.0 * sc
+    let h = if n == 1u64 { line_h } else { line_h * n.to_f32() }
+    ui.engine.GlyphMetrics { w, h, base: 12.0 * sc, cap: 9.0 * sc }
+}
+
+/// `lines` of `w`-wide text from resolved metrics (real host metrics or the documented fallback).
+@budget(max_heap_allocs: 0)
+priv fn txa_ink(resolved: TxaMetrics, sc: f32, w: f32, lines: u64) -> ui.engine.GlyphMetrics {
+    if resolved.host { resolved.m.ink(w, lines) } else { txa_fallback_ink(sc, w, lines) }
+}
+
+/// Decodes the valid UTF-8 scalar starting at `at` within `bytes[..limit]`: (scalar, length).
+/// Invalid, overlong, surrogate, or truncated sequences decode as `(U+FFFD, 1)`.
+/// Returns the `(U+FFFD, 0)` sentinel when `at >= limit`.
+@budget(max_heap_allocs: 0)
+priv fn txa_decode(bytes: [u8], at: u64, limit: u64) -> (u32, u64) {
+    if at >= limit { return (65533u32, 0u64) }
+    let b0: u8 = bytes[at]
+    if b0 < 128u8 { return (b0.to_u32(), 1u64) }
+    if b0 < 194u8 || b0 > 244u8 { return (65533u32, 1u64) }
+    let want: u64 = std.text.scalar_len(b0)
+    if want < 2u64 || want > 4u64 || want > limit - at { return (65533u32, 1u64) }
+    let b1: u8 = bytes[at + 1u64]
+    if (b1 & 192u8) != 128u8 { return (65533u32, 1u64) }
+    if want == 2u64 {
+        return (((b0 & 31u8).to_u32() << 6u32) | (b1 & 63u8).to_u32(), 2u64)
+    }
+    let b2: u8 = bytes[at + 2u64]
+    if (b2 & 192u8) != 128u8 { return (65533u32, 1u64) }
+    if want == 3u64 {
+        let c: u32 = ((b0 & 15u8).to_u32() << 12u32)
+            | ((b1 & 63u8).to_u32() << 6u32) | (b2 & 63u8).to_u32()
+        if c < 0x800u32 || (c >= 0xD800u32 && c <= 0xDFFFu32) { return (65533u32, 1u64) }
+        return (c, 3u64)
+    }
+    let b3: u8 = bytes[at + 3u64]
+    if (b3 & 192u8) != 128u8 { return (65533u32, 1u64) }
+    let c4: u32 = ((b0 & 7u8).to_u32() << 18u32)
+        | ((b1 & 63u8).to_u32() << 12u32)
+        | ((b2 & 63u8).to_u32() << 6u32) | (b3 & 63u8).to_u32()
+    if c4 < 0x10000u32 || c4 > 0x10FFFFu32 { return (65533u32, 1u64) }
+    (c4, 4u64)
+}
+
+namespace ui
+
+/// Zero-allocation UAX #29 extended grapheme cluster boundary walker over UTF-8 `bytes[..limit]`,
+/// clamping `limit` to `bytes.len` and returning `limit` when `at >= limit`. Malformed UTF-8
+/// bytes each form a standalone 1-byte cluster (delegates to [[std.text.next_grapheme_bytes]]).
+@budget(max_heap_allocs: 0)
+pub fn next_utf8_cluster(bytes: [u8], at: u64, limit: u64) -> u64 {
+    let lim = if limit <= bytes.len { limit } else { bytes.len }
+    if at >= lim { return lim }
+    std.text.next_grapheme_bytes(bytes[0u64..lim], at)
+}
+
+/// The valid UTF-8 scalar starting at `at` within `bytes[..limit]`: (scalar, length). Invalid,
+/// overlong, surrogate, or truncated sequences decode as `(U+FFFD, 1)`. Returns the
+/// `(U+FFFD, 0)` sentinel when `at >= limit` or `at >= bytes.len`.
+@budget(max_heap_allocs: 0)
+pub fn utf8_scalar(bytes: [u8], at: u64, limit: u64) -> (u32, u64) {
+    let lim = if limit <= bytes.len { limit } else { bytes.len }
+    if at >= lim { return (65533u32, 0u64) }
+    ui.engine.txa_decode(bytes, at, lim)
+}
+
+/// Start of the UAX #29 extended grapheme cluster holding byte `at - 1` of `bytes[base..]`, the
+/// inverse of `next_utf8_cluster` (`base` when `at <= base`). Resyncs locally via
+/// [[std.text.prev_grapheme_bytes]], so stepping left costs one cluster per step.
+@budget(max_heap_allocs: 0)
+pub fn prev_utf8_cluster(bytes: [u8], base: u64, at: u64) -> u64 {
+    let end = if at <= bytes.len { at } else { bytes.len }
+    if end <= base { return base }
+    base + std.text.prev_grapheme_bytes(bytes[base..end], end - base)
+}
+
+/// `at` moved down to the nearest cluster boundary of `bytes[base..limit]` (clamped into the
+/// span), so an arbitrary caller offset never splits a scalar or an emoji sequence.
+@budget(max_heap_allocs: 0)
+pub fn snap_utf8_cluster(bytes: [u8], base: u64, limit: u64, at: u64) -> u64 {
+    let lim = if limit <= bytes.len { limit } else { bytes.len }
+    if at <= base || lim <= base { return base }
+    if at >= lim { return lim }
+    let a0 = loop (i: u64 = at) {
+        if i <= base || (bytes[i] & 192u8) != 128u8 { break i } else { continue(i - 1u64) }
+    }
+    if a0 <= base { return base }
+    let p = prev_utf8_cluster(bytes, base, a0)
+    if next_utf8_cluster(bytes, p, lim) <= a0 { a0 } else { p }
+}
+
+namespace ui.engine
+priv const SPAN_CACHE_MASK: u64 = 15u64
+priv const SPAN_CACHE_MAX_LEN: u64 = 48u64
+
+/// Direct-mapped 16-slot stack cache for repeated short spans within a single `wrap` call
+/// (where `handle`, `size_pt`, `face`, and `bytes` are invariant). Exact byte comparison
+/// eliminates hash collisions; `len == 0` marks an empty slot.
+@derive(Copy)
+priv struct SpanCache {
+    priv lo: [u64; 16]
+    priv len: [u64; 16]
+    priv width: [f32; 16]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn span_cache_new() -> SpanCache {
+    SpanCache {
+        lo: [0u64; 16],
+        len: [0u64; 16],
+        width: [0.0; 16],
+    }
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn host_span_hash(bytes: Vec<u8>, lo: u64, hi: u64) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    for i in lo..hi {
+        h = (h ^ bytes[i].to_u64()) * 0x0000_0100_0000_01B3u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn host_bytes_eq(bytes: Vec<u8>, a: u64, b: u64, len: u64) -> bool {
+    if a == b { return true }
+    for i in 0u64..len {
+        if bytes[a + i] != bytes[b + i] { return false }
+    }
+    true
+}
+
+/// Internal to `pkg/ui`: deterministic single-line fallback advance width for `text`
+/// matching `HostText.headless()` (reused by `TextMeasureCache`).
+@budget(max_heap_allocs: 0)
+fn host_fallback_width(fallback_adv: f32, sc: f32, text: [u8]) -> f32 {
+    if text.len() == 0u64 || !(sc > 0.0) { return 0.0 }
+    let scalars: u64 = 0u64
+    for i in 0u64..text.len() {
+        if ui.utf8_is_lead(text[i]) { scalars = scalars + 1u64 }
+    }
+    ui.nonneg_f32(fallback_adv) * sc * scalars.to_f32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn host_measure_span(
+    t: ui.engine.HostText,
+    size_pt: f32,
+    sc: f32,
+    face: u8,
+    bytes: Vec<u8>,
+    from: u64,
+    to: u64,
+) -> f32 needs { ui.WindowHost } {
+    let n = bytes.len()
+    let lo = if from <= n { from } else { n }
+    let hi = if to <= n { if to >= lo { to } else { lo } } else { n }
+    if hi <= lo || !(sc > 0.0) { return 0.0 }
+    if t.handle != 0u64 && size_pt > 0.0 {
+        let measured: f32 = {
+            let all: [u8] = bytes.view_of()
+            let sub: [u8] = all[lo..hi]
+            let empty: [u8] = all[0u64..0u64]
+            ui.WindowHost.measure_text(t.handle, sub, size_pt, face.to_u64(), empty)
+        }
+        if std.f32.is_finite(measured) && measured > 0.0 { return measured }
+    }
+    let all: [u8] = bytes.view_of()
+    host_fallback_width(t.fallback_adv, sc, all[lo..hi])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn host_measure_cached(
+    t: ui.engine.HostText,
+    size_pt: f32,
+    sc: f32,
+    face: u8,
+    bytes: Vec<u8>,
+    lo: u64,
+    hi: u64,
+    mut cache: SpanCache,
+) -> f32 needs { ui.WindowHost } {
+    if hi <= lo || !(sc > 0.0) { return 0.0 }
+    let span_len = hi - lo
+    if span_len > SPAN_CACHE_MAX_LEN || hi > bytes.len() {
+        return host_measure_span(t, size_pt, sc, face, bytes, lo, hi)
+    }
+    let slot = host_span_hash(bytes, lo, hi) & SPAN_CACHE_MASK
+    if cache.len[slot] == span_len && host_bytes_eq(bytes, cache.lo[slot], lo, span_len) {
+        return cache.width[slot]
+    }
+    let w = host_measure_span(t, size_pt, sc, face, bytes, lo, hi)
+    cache.lo[slot] = lo
+    cache.len[slot] = span_len
+    cache.width[slot] = w
+    w
+}
+
+/// Places a run of `spaces` literal spaces before a trailing word of width `tail_w` (or 0 at
+/// line end), wrapping on the last fitting space and consuming only the single break space.
+@budget(max_heap_allocs: 0)
+priv fn host_break_spaces(
+    spaces: u64,
+    space_w: f32,
+    lim: f32,
+    tail_w: f32,
+    mut cur_w: f32,
+    mut widest: f32,
+    mut lines: u64,
+) {
+    if spaces == 0u64 { return }
+    let gap = space_w * spaces.to_f32()
+    if !(cur_w + gap + tail_w > lim) {
+        cur_w = cur_w + gap
+        return
+    }
+    if !(lim > 0.0) {
+        if cur_w > 0.0 {
+            if cur_w > widest { widest = cur_w }
+            lines = lines + 1u64
+            cur_w = 0.0
+        }
+        return
+    }
+    let rem = spaces
+    while rem > 0u64 {
+        let fit_sp = if space_w > 0.0 {
+            let room = ui.nonneg_f32(lim - cur_w)
+            if room >= space_w * rem.to_f32() { rem } else { (room / space_w).to_u64() }
+        } else { rem }
+        if fit_sp > 0u64 {
+            cur_w = cur_w + space_w * (fit_sp - 1u64).to_f32()
+            rem = rem - fit_sp
+        } else {
+            rem = rem - 1u64
+        }
+        if cur_w > widest { widest = cur_w }
+        lines = lines + 1u64
+        cur_w = 0.0
+        if rem == 0u64 || !(space_w * rem.to_f32() + tail_w > lim) { break }
+    }
+    cur_w = space_w * rem.to_f32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn host_place_word(
+    t: ui.engine.HostText,
+    size_pt: f32,
+    sc: f32,
+    face: u8,
+    bytes: Vec<u8>,
+    w0: u64,
+    w1: u64,
+    lim: f32,
+    space_w: f32,
+    mut cache: SpanCache,
+    mut spaces: u64,
+    mut cur_w: f32,
+    mut widest: f32,
+    mut lines: u64,
+) needs { ui.WindowHost } {
+    if w1 <= w0 { return }
+    let ww = host_measure_cached(t, size_pt, sc, face, bytes, w0, w1, mut cache)
+    host_break_spaces(spaces, space_w, lim, ww, mut cur_w, mut widest, mut lines)
+    spaces = 0u64
+    if cur_w > 0.0 {
+        cur_w = cur_w + ww
+        return
+    }
+    if !(lim > 0.0) || ww <= lim {
+        cur_w = ww
+        return
+    }
+    // Overlong single word: split greedily on UAX #29 extended grapheme clusters (combining
+    // marks, ZWJ sequences, flags, emoji modifiers and Hangul syllables stay whole) without
+    // re-measuring `seg0..i`.
+    let seg0 = w0
+    let i = w0
+    let prev_w: f32 = 0.0
+    while i < w1 {
+        let next_i = ui.next_utf8_cluster(bytes.view_of(), i, w1)
+        let seg_w = host_measure_cached(t, size_pt, sc, face, bytes, seg0, next_i, mut cache)
+        if seg_w > lim && i > seg0 {
+            if prev_w > widest { widest = prev_w }
+            lines = lines + 1u64
+            seg0 = i
+            prev_w = host_measure_cached(t, size_pt, sc, face, bytes, seg0, next_i, mut cache)
+        } else {
+            prev_w = seg_w
+        }
+        i = next_i
+    }
+    cur_w = prev_w
+}
+
+/// Measures `len` bytes of `bytes` from `at` in `font` on one line via `WindowHost`.
+@budget(max_heap_allocs: 0)
+pub fn HostText.line(t: ui.engine.HostText, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> ui.engine.GlyphMetrics needs { ui.WindowHost } {
+    let sc = font.effective_scale()
+    let size_pt = font.effective_pt()
+    let resolved = txa_resolve(t, font)
+    let from = at.to_u64()
+    let to = from + len.to_u64()
+    let w = host_measure_span(t, size_pt, sc, font.face, bytes, from, to)
+    txa_ink(resolved, sc, w, 1u64)
+}
+
+/// Measures `len` bytes of `bytes` from `at` in `font`, wrapped to `width`, via `WindowHost`.
+@budget(max_heap_allocs: 0)
+pub fn HostText.wrap(t: ui.engine.HostText, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> ui.engine.GlyphMetrics needs { ui.WindowHost } {
+    let sc = font.effective_scale()
+    let size_pt = font.effective_pt()
+    let resolved = txa_resolve(t, font)
+    let n = bytes.len()
+    let lo = if at.to_u64() <= n { at.to_u64() } else { n }
+    let raw_hi = lo + len.to_u64()
+    let hi = if raw_hi <= n { raw_hi } else { n }
+    let lim = ui.nonneg_f32(width)
+    let cache = span_cache_new()
+    let sp_ix = hi
+    for i in lo..hi {
+        if bytes[i] == ' ' && sp_ix == hi { sp_ix = i }
+    }
+    let space_w = if sp_ix < hi {
+        host_measure_cached(t, size_pt, sc, font.face, bytes, sp_ix, sp_ix + 1u64, mut cache)
+    } else {
+        ui.nonneg_f32(t.fallback_adv) * sc
+    }
+    let spaces: u64 = 0u64
+    let cur_w: f32 = 0.0
+    let widest: f32 = 0.0
+    let lines: u64 = 1u64
+    let w0 = lo
+    for i in lo..hi {
+        let b = bytes[i]
+        if b == ' ' {
+            host_place_word(t, size_pt, sc, font.face, bytes, w0, i, lim, space_w, mut cache, mut spaces, mut cur_w, mut widest, mut lines)
+            spaces = spaces + 1u64
+            w0 = i + 1u64
+        } else if b == '\n' {
+            host_place_word(t, size_pt, sc, font.face, bytes, w0, i, lim, space_w, mut cache, mut spaces, mut cur_w, mut widest, mut lines)
+            host_break_spaces(spaces, space_w, lim, 0.0, mut cur_w, mut widest, mut lines)
+            spaces = 0u64
+            if cur_w > widest { widest = cur_w }
+            lines = lines + 1u64
+            cur_w = 0.0
+            w0 = i + 1u64
+        }
+    }
+    host_place_word(t, size_pt, sc, font.face, bytes, w0, hi, lim, space_w, mut cache, mut spaces, mut cur_w, mut widest, mut lines)
+    host_break_spaces(spaces, space_w, lim, 0.0, mut cur_w, mut widest, mut lines)
+    if cur_w > widest { widest = cur_w }
+    txa_ink(resolved, sc, widest, lines)
+}
+
+/// Empty-line vertical metrics for `font` via `WindowHost`.
+@budget(max_heap_allocs: 0)
+pub fn HostText.empty(t: ui.engine.HostText, font: ui.Font) -> ui.engine.GlyphMetrics needs { ui.WindowHost } {
+    txa_ink(txa_resolve(t, font), font.effective_scale(), 0.0, 1u64)
+}
+
+/// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood; do not call outside `pkg/ui`).
+/// Host-text override so one layout/field/step kernel serves both pure `TextSystem` callers
+/// (via `NoHostText`, keeping them free of `ui.WindowHost`) and `HostText` callers (via `LiveHostText`).
+service HostTextOps {
+    fn line(font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> Option<ui.engine.GlyphMetrics>
+    fn wrap(font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> Option<ui.engine.GlyphMetrics>
+    fn empty(font: ui.Font) -> Option<ui.engine.GlyphMetrics>
+}
+
+/// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood; do not call outside `pkg/ui`).
+layer LiveHostText(text: ui.engine.HostText): HostTextOps needs { ui.WindowHost } {
+    fn line(font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> Option<ui.engine.GlyphMetrics> {
+        Option.Some { value: text.line(font, bytes, at, len) }
+    }
+    fn wrap(font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> Option<ui.engine.GlyphMetrics> {
+        Option.Some { value: text.wrap(font, bytes, at, len, width) }
+    }
+    fn empty(font: ui.Font) -> Option<ui.engine.GlyphMetrics> {
+        Option.Some(text.empty(font))
+    }
+}
+
+/// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood; do not call outside `pkg/ui`).
+layer NoHostText: HostTextOps {
+    fn line(_font: ui.Font, _bytes: Vec<u8>, _at: u32, _len: u32) -> Option<ui.engine.GlyphMetrics> {
+        Option.None
+    }
+    fn wrap(_font: ui.Font, _bytes: Vec<u8>, _at: u32, _len: u32, _width: f32) -> Option<ui.engine.GlyphMetrics> {
+        Option.None
+    }
+    fn empty(_font: ui.Font) -> Option<ui.engine.GlyphMetrics> {
+        Option.None
+    }
+}
+
+/// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood; do not call outside `pkg/ui`).
+@budget(max_heap_allocs: 0)
+fn text_line<T: ui.engine.TextSystem>(t: T, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> ui.engine.GlyphMetrics needs { HostTextOps } {
+    HostTextOps.line(font, bytes, at, len) ?? ui.engine.TextSystem.line(t, font, bytes, at, len)
+}
+
+/// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood; do not call outside `pkg/ui`).
+@budget(max_heap_allocs: 0)
+fn text_wrap<T: ui.engine.TextSystem>(t: T, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> ui.engine.GlyphMetrics needs { HostTextOps } {
+    HostTextOps.wrap(font, bytes, at, len, width) ?? ui.engine.TextSystem.wrap(t, font, bytes, at, len, width)
+}
+
+/// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood; do not call outside `pkg/ui`).
+@budget(max_heap_allocs: 0)
+fn text_empty<T: ui.engine.TextSystem>(t: T, font: ui.Font) -> ui.engine.GlyphMetrics needs { HostTextOps } {
+    HostTextOps.empty(font) ?? ui.engine.TextSystem.empty(t, font)
+}

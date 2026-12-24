@@ -1,0 +1,1352 @@
+/// The part of an in-process shell that has no host: the frame state a window carries, the flags
+/// and sidebar width its present sends, and the one `HostEvent` decoder both native shells share.
+/// `Window` adds the unified `WindowHost` service and capability mask on top of this core.
+namespace ui.engine
+
+pub const EV_TICK: u32 = 1u32
+pub const EV_RESIZE: u32 = 2u32
+pub const EV_MOVE: u32 = 3u32
+pub const EV_DOWN: u32 = 4u32
+pub const EV_UP: u32 = 5u32
+/// Scroll delta in 1/16 pt using content-motion sign (`+a` content right / viewport left, `+b` content down / viewport up, matching AppKit `scrollingDelta{X,Y}`).
+pub const EV_SCROLL: u32 = 6u32
+pub const EV_KEY: u32 = 7u32
+pub const EV_TEXT: u32 = 8u32
+pub const EV_MENU: u32 = 9u32
+pub const EV_QUIT: u32 = 10u32
+pub const EV_HOTKEY: u32 = 11u32
+pub const EV_BLUR: u32 = 12u32
+pub const EV_FOCUS: u32 = 13u32
+pub const EV_MODS: u32 = 14u32
+/// Active IME preedit updated: `mods` = UTF-8 byte length (`0` = cleared), `a..b` = cursor byte range.
+pub const EV_PREEDIT: u32 = 15u32
+/// Committed text: `mods` = `COMMIT_COMPOSED` when active preedit preceded it or `MOD_REPEAT` (`16u32`, disjoint from `COMMIT_COMPOSED`) on uncomposed OS auto-repeats; the two flags are never combined. `a` = UTF-8 byte length, `b` = first scalar.
+pub const EV_COMMIT: u32 = 16u32
+/// Native accessibility action: `mods` = `A11Y_ACT_*`, `(a, b)` = low/high 32-bit halves of `ui.Id`.
+pub const EV_A11Y_ACTION: u32 = 17u32
+/// Key released: `mods` = modifier bits, `a` = named `HOST_KEY_*` or lowercase unshifted scalar (0 if none), `b` = raw hardware key code.
+pub const EV_KEY_UP: u32 = 18u32
+/// `EV_COMMIT` `mods` bit set when active marked/preedit text preceded the commit.
+pub const COMMIT_COMPOSED: u32 = 1u32
+/// Auto-repeat flag on `EV_KEY`, `EV_TEXT`, and uncomposed `EV_COMMIT` (`UI_MOD_REPEAT` in `ui_host_abi.h`).
+pub const MOD_REPEAT: u32 = 16u32
+/// Non-zero rejection code returned by `WindowHost.close` when a windowed surface is closed
+/// off its owning UI thread. Returned by macOS (off the main thread) and Windows (off the owning
+/// UI thread; also sets ERROR_ACCESS_DENIED), matching `UI_CLOSE_WRONG_THREAD` in `ui_host_abi.h`;
+/// Linux still closes on the calling thread and returns `0`. Headless shells may be closed from
+/// any thread once externally serialized.
+pub const CLOSE_WRONG_THREAD: u64 = 1u64
+
+/// `EV_SCROLL` `mods` packing (bits 16..22; bits 0..3 remain modifier keys; `0` leaves discrete
+/// unphased wheel events identical). Matches `UI_WHEEL_*` in `pkg/ui/ui_host_abi.h`.
+pub const WHEEL_PHASE_NONE: u32 = 0u32
+pub const WHEEL_PHASE_MAY_BEGIN: u32 = 1u32
+pub const WHEEL_PHASE_BEGAN: u32 = 2u32
+pub const WHEEL_PHASE_CHANGED: u32 = 3u32
+pub const WHEEL_PHASE_STATIONARY: u32 = 4u32
+pub const WHEEL_PHASE_ENDED: u32 = 5u32
+pub const WHEEL_PHASE_CANCELLED: u32 = 6u32
+pub const WHEEL_PHASE_SHIFT: u32 = 16u32
+pub const WHEEL_MOMENTUM_SHIFT: u32 = 19u32
+pub const WHEEL_PHASE_MASK: u32 = 0x00070000u32
+pub const WHEEL_MOMENTUM_MASK: u32 = 0x00380000u32
+pub const WHEEL_PRECISE: u32 = 0x00400000u32
+
+/// `EV_DOWN` / `EV_UP` `mods` packing (bits 16..17; `0` = Left, `1` = Right, `2` = Middle).
+pub const BUTTON_SHIFT: u32 = 16u32
+pub const BUTTON_MASK: u32 = 0x00030000u32
+
+/// Decodes the pointer button from `EV_DOWN` / `EV_UP` `HostEvent.mods`.
+@budget(max_heap_allocs: 0)
+pub fn button_from_mods(bits: u32) -> ui.Button {
+    match (bits & BUTTON_MASK) >> BUTTON_SHIFT {
+        1u32 => ui.Button.Right
+        2u32 => ui.Button.Middle
+        _ => ui.Button.Left
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn input_meta_from_host(ev: HostEvent, now_ns: u64) -> InputMeta {
+    let time_ns = if ev.t_ns != 0u64 { ev.t_ns } else { now_ns }
+    if ev.kind == EV_DOWN || ev.kind == EV_UP {
+        InputMeta { button: button_from_mods(ev.mods), mods: mac_mods(ev.mods), time_ns }
+    } else if ev.kind == EV_MOVE || ev.kind == EV_SCROLL {
+        InputMeta { mods: mac_mods(ev.mods), time_ns }
+    } else if ev.kind == EV_KEY {
+        InputMeta { mods: mac_mods(ev.mods), time_ns, repeat: (ev.mods & MOD_REPEAT) != 0u32 }
+    } else if ev.kind == EV_TEXT {
+        let scalar: u32 = if ev.b > 0 { ev.b.to_u32() } else { 0u32 }
+        InputMeta { mods: mac_mods(ev.mods), time_ns, text_scalar: scalar, repeat: (ev.mods & MOD_REPEAT) != 0u32, from_text: true }
+    } else {
+        // Note: EV_PREEDIT, EV_COMMIT, and EV_A11Y_ACTION repurpose `ev.mods` (not modifier keys).
+        InputMeta { time_ns }
+    }
+}
+
+pub const A11Y_ACT_PRESS: u32 = 1u32
+pub const A11Y_ACT_FOCUS: u32 = 2u32
+pub const A11Y_ACT_VOICE: u32 = 3u32
+
+/// Wire key codes carried in `HostEvent.a` (matching `UI_KEY_*` in `pkg/ui/ui_host_abi.h`).
+/// Arrows (`0xF700..0xF703`) and navigation/editing keys (`0xF728..0xF72D`) keep `HostEvent` unchanged.
+pub const HOST_KEY_TAB: i32 = 9
+pub const HOST_KEY_ENTER: i32 = 13
+pub const HOST_KEY_ESCAPE: i32 = 27
+pub const HOST_KEY_SPACE: i32 = 32
+pub const HOST_KEY_BACKSPACE: i32 = 127
+pub const HOST_KEY_UP: i32 = 63232
+pub const HOST_KEY_DOWN: i32 = 63233
+pub const HOST_KEY_LEFT: i32 = 63234
+pub const HOST_KEY_RIGHT: i32 = 63235
+pub const HOST_KEY_F1: i32 = 63236
+pub const HOST_KEY_F2: i32 = 63237
+pub const HOST_KEY_F3: i32 = 63238
+pub const HOST_KEY_F4: i32 = 63239
+pub const HOST_KEY_F5: i32 = 63240
+pub const HOST_KEY_F6: i32 = 63241
+pub const HOST_KEY_F7: i32 = 63242
+pub const HOST_KEY_F8: i32 = 63243
+pub const HOST_KEY_F9: i32 = 63244
+pub const HOST_KEY_F10: i32 = 63245
+pub const HOST_KEY_F11: i32 = 63246
+pub const HOST_KEY_F12: i32 = 63247
+pub const HOST_KEY_DELETE: i32 = 63272
+pub const HOST_KEY_HOME: i32 = 63273
+pub const HOST_KEY_END: i32 = 63275
+pub const HOST_KEY_PAGE_UP: i32 = 63276
+pub const HOST_KEY_PAGE_DOWN: i32 = 63277
+
+/// Reconstructs the 64-bit `ui.Id` packed into `EV_A11Y_ACTION`'s `(a, b)` low/high 32-bit halves.
+@budget(max_heap_allocs: 0)
+pub fn a11y_event_id(ev: ui.engine.HostEvent) -> ui.Id {
+    let lo = ev.a.to_u32().to_u64()
+    let hi = ev.b.to_u32().to_u64()
+    ui.Id { bits: lo | (hi << 32) }
+}
+
+/// Copies `s` into an owned `Bytes` buffer for native host FFI calls.
+pub fn shell_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len)
+    b.push_str(s)
+    b
+}
+
+@budget(max_heap_allocs: 0)
+pub fn shell_flag(b: bool) -> u64 { if b { 1u64 } else { 0u64 } }
+
+/// Coalesced unsubmitted encoded frame state (joined `FrameKind` and OR'd surface sync).
+@derive(Copy, Eq)
+pub struct PendingSubmit {
+    pending: bool = false
+    kind: ui.engine.FrameKind = ui.engine.FrameKind.Idle
+    sync_surfaces: bool = false
+}
+
+@derive(Copy)
+priv struct RunMotion {
+    x: f32 = 0.0
+    y: f32 = 0.0
+    byte_len: u32 = 0u32
+    size_milli: u16 = 0u16
+    face: u8 = 0u8
+    auto_loose: bool = false
+}
+
+pub struct ShellCore {
+    priv handle: u64
+    theme: ui.tokens.Theme
+    fb: ui.engine.FrameBuffers
+    gpu: RenderQueue
+    sidebar_w: f32
+    /// Number of frames encoded; not a receipt from the display.
+    presented: u64
+    /// Sticky until consumed by the host, even if frames are coalesced.
+    cancel_ime: bool = false
+    /// Committed IME cursor snapshot from the latest encoded frame.
+    ime_cursor: ui.ImeCursor = ui.ImeCursor.inactive()
+    ime_dirty: bool = false
+    a11y_updates: u64
+    last_kind: ui.engine.FrameKind
+    /// Flags passed to the most recent `WindowHost.present_frame` submission.
+    last_present_flags: u64 = 0u64
+    /// A full-screen toggle the window asked for, sent with the next flush.
+    fullscreen: bool
+    /// Coalesced onscreen submission awaiting `WindowHost.present_frame`.
+    pending_onscreen: PendingSubmit = PendingSubmit {}
+    /// Coalesced offscreen submission awaiting `WindowHost.present_frame(..., PRESENT_OFFSCREEN)`.
+    pending_offscreen: PendingSubmit = PendingSubmit {}
+    /// Surface placements from the most recently encoded frame, used to OR `surfaces_dirty`.
+    last_surfaces: Vec<ui.engine.SurfacePlacement> = []
+    /// Previous onscreen `TextRun` positions used to auto-loosen moving runs during active frames.
+    priv last_runs: Vec<RunMotion> = []
+    /// True after `encode` rebuilds `fb.runs` and before the next onscreen `sync_moving_run_loose`.
+    priv runs_fresh: bool = false
+    /// True when at least one entry in `last_runs` is remembered as auto-loosened for re-presents.
+    priv has_auto_loose: bool = false
+    /// True while `sync_moving_run_loose` has stamped `1.0` into `fb.runs` awaiting `restore_auto_loose`.
+    priv loose_applied: bool = false
+}
+
+/// Constructs a headless `ShellCore` (`handle == 0`). Live non-zero handles are only minted
+/// inside `ui.engine` by `ShellCore.open_host` (from `WindowHost.open`) or
+/// `ShellCore.adopt_host` (from `WindowHost.adopt`).
+pub fn ShellCore.new(handle: u64, theme: ui.tokens.Theme) -> ui.engine.ShellCore requires handle == 0u64 {
+    ui.engine.ShellCore {
+        handle: 0u64
+        gpu: RenderQueue.new(1)
+        theme
+        fb: ui.engine.FrameBuffers.new()
+        sidebar_w: 0.0
+        presented: 0u64
+        a11y_updates: 0u64
+        last_kind: ui.engine.FrameKind.Idle
+        fullscreen: false
+    }
+}
+
+/// Whether this core holds a live non-zero native host handle.
+@budget(max_heap_allocs: 0)
+pub fn ShellCore.is_open(c: ui.engine.ShellCore) -> bool { c.handle != 0u64 }
+
+/// Opens a native host surface and wraps the resulting handle in a fresh `ShellCore`.
+pub fn ShellCore.open_host(w: u64, h: u64, title: [u8], flags: u64, theme: ui.tokens.Theme) -> ui.engine.ShellCore needs { ui.WindowHost } {
+    let open_flags = flags | (if theme is ui.tokens.Theme.Light { ui.WINDOW_LIGHT } else { 0u64 })
+    let handle = ui.WindowHost.open(w, h, title, open_flags)
+    let core = ui.engine.ShellCore.new(0u64, theme)
+    core.handle = handle
+    if handle != 0u64 { core.gpu.plan.device_gen = handle }
+    core
+}
+
+/// Adopts an existing live native host handle into a fresh `ShellCore`; falls back to a
+/// headless core (`device_gen == 1`) when `handle` is zero or `WindowHost.adopt` rejects it.
+/// Windowed surfaces must be adopted on their owning UI thread; headless shells may be adopted
+/// and closed from any thread when operations on the handle are externally serialized.
+pub fn ShellCore.adopt_host(handle: u64, theme: ui.tokens.Theme) -> ui.engine.ShellCore needs { ui.WindowHost } {
+    let adopted = if handle != 0u64 { ui.WindowHost.adopt(handle) } else { 0u64 }
+    let core = ui.engine.ShellCore.new(0u64, theme)
+    core.handle = adopted
+    if adopted != 0u64 { core.gpu.plan.device_gen = adopted }
+    core
+}
+
+/// Detaches the live host handle from `c` without closing it, clearing pending submissions and
+/// moving-run history so the caller can reopen or adopt it again. Returns `0` when headless.
+@budget(max_heap_allocs: 0)
+pub fn ShellCore.detach_host(mut c: ui.engine.ShellCore) -> u64 {
+    let handle = c.handle
+    if handle == 0u64 { return 0u64 }
+    c.handle = 0u64
+    c.pending_onscreen = PendingSubmit {}
+    c.pending_offscreen = PendingSubmit {}
+    c.last_runs.clear()
+    c.runs_fresh = false
+    c.has_auto_loose = false
+    c.loose_applied = false
+    handle
+}
+
+/// Closes the native host surface if open, clears the handle, and drops any pending
+/// submissions. Returns `true` when an open handle was closed, or `false` when already closed
+/// or rejected by the host (leaving the handle and pending submissions intact so the caller can
+/// retry on the owning UI thread). macOS and Windows reject off-thread closes of windowed surfaces
+/// with `CLOSE_WRONG_THREAD` / `UI_CLOSE_WRONG_THREAD` (`1`); Linux still closes on the calling
+/// thread and returns `0`; headless shells may be closed from any thread once externally serialized.
+@budget(max_heap_allocs: 0)
+pub fn ShellCore.close_host(mut c: ui.engine.ShellCore) -> bool needs { ui.WindowHost } {
+    let handle = c.handle
+    if handle == 0u64 { return false }
+    if ui.WindowHost.close(handle) != 0u64 { return false }
+    let _ = c.detach_host()
+    true
+}
+
+/// Read-only view of the opaque generation-tagged host handle (`0` when headless or closed).
+@budget(max_heap_allocs: 0)
+pub fn ShellCore.host_handle(c: ui.engine.ShellCore) -> u64 { c.handle }
+
+/// Grow for a new high-water mark before entering the zero-allocation encoder.
+pub fn ShellCore.encode(mut c: ui.engine.ShellCore, decl: ui.engine.Decl, shown: ui.engine.Shown, kind: ui.engine.FrameKind) {
+    c.cancel_ime = c.cancel_ime || shown.cancel_ime
+    if c.ime_cursor != shown.ime_cursor {
+        c.ime_cursor = shown.ime_cursor
+        c.ime_dirty = true
+    }
+    c.fb.ensure_for(decl, shown)
+    ui.engine.encode_gpu(decl, shown, c.theme, mut c.fb)
+    ui.engine.grow_vec(mut c.last_runs, c.fb.runs.cap())
+    c.runs_fresh = true
+    c.loose_applied = false
+    c.plan_frame()
+    c.presented = c.presented + 1u64
+    c.last_kind = kind
+    let surf_changed = ui.engine.surfaces_differ(c.last_surfaces.view_of(), shown.surfaces.view_of())
+    if surf_changed {
+        c.last_surfaces.clear()
+        for sp in shown.surfaces { c.last_surfaces.push(sp) }
+    }
+    c.pending_onscreen = PendingSubmit {
+        pending: true
+        kind: if c.pending_onscreen.pending { c.pending_onscreen.kind.join(kind) } else { kind }
+        sync_surfaces: c.pending_onscreen.sync_surfaces || surf_changed
+    }
+    c.pending_offscreen = PendingSubmit {
+        pending: true
+        kind: if c.pending_offscreen.pending { c.pending_offscreen.kind.join(kind) } else { kind }
+        sync_surfaces: c.pending_offscreen.sync_surfaces || surf_changed
+    }
+}
+
+/// Whether an encoded onscreen frame is still waiting to be handed to the host.
+@budget(max_heap_allocs: 0)
+pub fn ShellCore.has_pending_submit(c: ui.engine.ShellCore) -> bool { c.pending_onscreen.pending }
+
+/// Whether an encoded offscreen frame is still waiting to be handed to the host.
+@budget(max_heap_allocs: 0)
+pub fn ShellCore.has_pending_offscreen(c: ui.engine.ShellCore) -> bool { c.pending_offscreen.pending }
+
+namespace ui
+
+/// Whether an encoded onscreen frame is waiting to be presented to the host.
+@budget(max_heap_allocs: 0)
+pub fn Window.has_pending_submit(sh: ui.Window) -> bool { sh.core.pending_onscreen.pending }
+
+/// Whether an encoded offscreen frame is waiting to be flushed offscreen.
+@budget(max_heap_allocs: 0)
+pub fn Window.has_pending_offscreen(sh: ui.Window) -> bool { sh.core.pending_offscreen.pending }
+
+namespace ui.engine
+
+/// Computes the effective `(FrameKind, extra_flags)` for an onscreen or offscreen flush without
+/// consuming the pending record (so pre-call failures leave it intact).
+@budget(max_heap_allocs: 0)
+pub fn ShellCore.resolve_submit(c: ui.engine.ShellCore, kind: ui.engine.FrameKind, extra_flags: u64) -> (ui.engine.FrameKind, u64) {
+    let offscreen = (extra_flags & ui.PRESENT_OFFSCREEN) != 0u64
+    let eff_kind = if offscreen {
+        if c.pending_offscreen.pending { c.pending_offscreen.kind.join(kind) } else { kind }
+    } else {
+        if c.pending_onscreen.pending { c.pending_onscreen.kind.join(kind) } else { kind }
+    }
+    let eff_extra = if !offscreen && c.pending_onscreen.pending && c.pending_onscreen.sync_surfaces {
+        extra_flags | ui.PRESENT_SYNC_TX
+    } else {
+        extra_flags
+    }
+    (eff_kind, eff_extra)
+}
+
+/// Clears only the drained onscreen or offscreen pending-submission slot after calling the host.
+@budget(max_heap_allocs: 0)
+pub fn ShellCore.clear_submit(mut c: ui.engine.ShellCore, extra_flags: u64) {
+    if (extra_flags & ui.PRESENT_OFFSCREEN) != 0u64 {
+        c.pending_offscreen = PendingSubmit {}
+    } else {
+        c.pending_onscreen = PendingSubmit {}
+    }
+}
+
+/// Effective glyph anchor matching the native text backends: centered/right-aligned runs track
+/// their horizontal flush anchor, and single-line runs (`RUN_TRIM_CAP` or `h <= size_pt * 2.2`)
+/// track their vertical midpoint because backends center their baseline inside `rect.h`.
+@inline(always)
+priv fn run_anchor(r: ui.engine.TextRun) -> (f32, f32) {
+    let rc = std.simd.f32x4.to_array(r.rect)
+    let al = r.align & 3u8
+    let ax = if al == 1u8 { rc[0u64] + rc[2u64] * 0.5 } else if al == 2u8 { rc[0u64] + rc[2u64] } else { rc[0u64] }
+    let size_pt = r.size_milli.to_f32() / 16.0
+    let single_line = (r.align & ui.engine.RUN_TRIM_CAP) != 0u8 || rc[3u64] <= size_pt * 2.2
+    let ay = if single_line { rc[1u64] + rc[3u64] * 0.5 } else { rc[1u64] }
+    (ax, ay)
+}
+
+/// Restores `TextRun.loose` from `1.0` back to `0.0` for entries stamped by the matching
+/// `ShellCore.sync_moving_run_loose` call while retaining `last_runs` history so a subsequent
+/// active re-present without `encode` re-applies `1.0`. Call right after synchronous
+/// `present_frame` so offscreen `PRESENT_OFFSCREEN` submits observe the unmodified encoded buffer.
+@budget(max_heap_allocs: 0)
+pub fn ShellCore.restore_auto_loose(mut c: ui.engine.ShellCore) {
+    if !c.loose_applied || c.runs_fresh {
+        c.loose_applied = false
+        return
+    }
+    let n = c.fb.runs.len()
+    if c.last_runs.len() == n {
+        for i in 0u64..n {
+            let prev = c.last_runs[i]
+            if !prev.auto_loose { continue }
+            let r = c.fb.runs[i]
+            if r.loose != 1.0 || prev.byte_len != r.byte_len || prev.size_milli != r.size_milli || prev.face != r.face {
+                continue
+            }
+            let (ax, ay) = run_anchor(r)
+            if ax == prev.x && ay == prev.y {
+                c.fb.runs[i] = ui.engine.TextRun { loose: 0.0, ..r }
+            }
+        }
+    }
+    c.loose_applied = false
+}
+
+/// Temporarily sets `TextRun.loose = 1.0` on onscreen runs whose effective layout anchor moved
+/// since the previous onscreen frame while `active` is true (when `shift == (0, 0)` and the
+/// caller left `loose == 0.0`), eliminating 1 px baseline snapping during smooth layout
+/// animations (including single-line height and aligned-width animations) without blurring
+/// stationary text. Pair with `ShellCore.restore_auto_loose` right after synchronous
+/// `present_frame`; calling `sync_moving_run_loose` again also restores any un-restored stamps
+/// first. Direct replacements of `c.fb.runs` must go through `ShellCore.encode`. Warm calls
+/// allocate zero bytes after `encode`.
+pub fn ShellCore.sync_moving_run_loose(mut c: ui.engine.ShellCore, active: bool) {
+    if c.loose_applied { c.restore_auto_loose() }
+    let n = c.fb.runs.len()
+    if n == 0u64 {
+        c.last_runs.clear()
+        c.runs_fresh = false
+        c.has_auto_loose = false
+        return
+    }
+    let fresh = c.runs_fresh
+    if !active && !fresh && !c.has_auto_loose && c.last_runs.len() == n {
+        return
+    }
+    let prev_len = c.last_runs.len()
+    let same_count = prev_len == n
+    if n > prev_len {
+        ui.engine.grow_vec(mut c.last_runs, n)
+    }
+    let any_auto = false
+    for i in 0u64..n {
+        let r = c.fb.runs[i]
+        let (ax, ay) = run_anchor(r)
+        let sh = std.simd.f32x2.to_array(r.shift)
+        let prev = if i < prev_len { c.last_runs[i] } else { RunMotion {} }
+        let same_slot = same_count && prev.byte_len == r.byte_len && prev.size_milli == r.size_milli && prev.face == r.face
+        let was_ours = !fresh && same_slot && prev.auto_loose && ax == prev.x && ay == prev.y
+        let moved = same_slot && std.f32.is_finite(ax) && std.f32.is_finite(ay)
+            && std.f32.is_finite(prev.x) && std.f32.is_finite(prev.y)
+            && ((ax - prev.x).abs() > 0.0001 || (ay - prev.y).abs() > 0.0001)
+        let next_auto = false
+        if active && r.loose == 0.0 && sh[0u64] == 0.0 && sh[1u64] == 0.0 && (moved || was_ours) {
+            c.fb.runs[i] = ui.engine.TextRun { loose: 1.0, ..r }
+            next_auto = true
+        }
+        if next_auto { any_auto = true }
+        let rec = RunMotion { x: ax, y: ay, byte_len: r.byte_len, size_milli: r.size_milli, face: r.face, auto_loose: next_auto }
+        if i < prev_len {
+            c.last_runs[i] = rec
+        } else {
+            c.last_runs.push(rec)
+        }
+    }
+    if c.last_runs.len() > n { c.last_runs.truncate(n) }
+    c.runs_fresh = false
+    c.has_auto_loose = any_auto
+    c.loose_applied = any_auto
+}
+
+/// The frame's a11y tree, counted only when it changed.
+pub fn ShellCore.note_access(mut c: ui.engine.ShellCore, a: ui.engine.Access) {
+    if !a.update.is_empty() { c.a11y_updates = c.a11y_updates + 1u64 }
+}
+
+/// Defers a full-screen toggle to the early part of the next flush, where the host call runs.
+pub fn ShellCore.toggle_fullscreen(mut c: ui.engine.ShellCore) { c.fullscreen = !c.fullscreen }
+
+/// The two numbers every `present` sends: `flags` is bit 0 while anything animates (the host ticks
+/// only then) with bits 1..2 the frame kind, and `sidebar_w_milli` is the sidebar width in 1/256 pt.
+@derive(Copy)
+pub struct PresentArgs {
+    flags: u64
+    sidebar_w_milli: u64
+}
+
+pub fn ShellCore.present_args(c: ui.engine.ShellCore, kind: ui.engine.FrameKind, active: bool) -> ui.engine.PresentArgs {
+    let kind_bits: u64 = match kind {
+        ui.engine.FrameKind.Paint => 2u64
+        ui.engine.FrameKind.Relayout => 4u64
+        ui.engine.FrameKind.Rebuild { cause: _ } => 6u64
+        ui.engine.FrameKind.Idle => 0u64
+    }
+    let sw = ui.nonneg_f32(c.sidebar_w)
+    let sidebar_w_milli: u64 = if sw >= 1048576.0 { 268435456u64 } else { (sw * 256.0).to_u64() }
+    ui.engine.PresentArgs { flags: ui.engine.shell_flag(active) | kind_bits, sidebar_w_milli }
+}
+
+/// This event as the input a frame takes, if it maps directly. Desktop, iOS, and Web hosts share
+/// one `EV_SCROLL` wire (content-motion sign: `+a` content right, `+b` content down); this decoder
+/// negates `EV_SCROLL` into `ui.Input.Wheel`'s viewport-offset sign (`+dx` right, `+dy` down).
+pub fn HostEvent.input(ev: ui.engine.HostEvent, pointer_x: f32, pointer_y: f32) -> Option<ui.Input> {
+    if ev.kind == ui.engine.EV_TICK {
+        Option<ui.Input>.Some { value: ui.Input.Tick { now_ns: ev.t_ns } }
+    } else if ev.kind == ui.engine.EV_RESIZE {
+        Option<ui.Input>.Some { value: ui.Input.Resize { width: ev.a.to_f32() / 16.0, height: ev.b.to_f32() / 16.0 } }
+    } else if ev.kind == ui.engine.EV_MOVE {
+        Option<ui.Input>.Some { value: ui.Input.Move { x: ev.a.to_f32() / 16.0, y: ev.b.to_f32() / 16.0 } }
+    } else if ev.kind == ui.engine.EV_DOWN {
+        Option<ui.Input>.Some { value: ui.Input.Down { x: ev.a.to_f32() / 16.0, y: ev.b.to_f32() / 16.0 } }
+    } else if ev.kind == ui.engine.EV_UP {
+        Option<ui.Input>.Some { value: ui.Input.Up { x: ev.a.to_f32() / 16.0, y: ev.b.to_f32() / 16.0 } }
+    } else if ev.kind == ui.engine.EV_SCROLL {
+        Option<ui.Input>.Some {
+            value: ui.Input.Wheel {
+                x: pointer_x
+                y: pointer_y
+                dy: 0.0 - ev.b.to_f32() / 16.0
+                dx: 0.0 - ev.a.to_f32() / 16.0
+                phase: ui.engine.wheel_phase(ev.mods)
+                momentum_phase: ui.engine.wheel_momentum_phase(ev.mods)
+                precise: ui.engine.wheel_precise(ev.mods)
+            }
+        }
+    } else if ev.kind == ui.engine.EV_KEY && ev.a > 0 {
+        Option<ui.Input>.Some { value: ui.Input.Key { key: ui.engine.mac_key(ev.a), mods: ui.engine.mac_mods(ev.mods) } }
+    } else if ev.kind == ui.engine.EV_TEXT && ev.b > 0 {
+        Option<ui.Input>.Some { value: ui.Input.Key { key: ui.engine.mac_key(ev.b), mods: ui.engine.mac_mods(ev.mods) } }
+    } else if ev.kind == ui.engine.EV_HOTKEY {
+        Option<ui.Input>.Some { value: ui.Input.Key { key: ui.KeyIn.Hotkey { id: ev.a.to_u32() } } }
+    } else if ev.kind == ui.engine.EV_BLUR {
+        Option<ui.Input>.Some { value: ui.Input.Cancel }
+    } else if ev.kind == ui.engine.EV_A11Y_ACTION {
+        let id = ui.engine.a11y_event_id(ev)
+        match ev.mods {
+            ui.engine.A11Y_ACT_PRESS => .Some(ui.Input.Activate { id })
+            ui.engine.A11Y_ACT_FOCUS => .Some(ui.Input.Focus { id })
+            ui.engine.A11Y_ACT_VOICE => .Some(ui.Input.Voice { id })
+            _ => .None
+        }
+    } else {
+        Option<ui.Input>.None
+    }
+}
+
+/// Maps an IME preedit/commit host event carrying its UTF-8 payload into the input a declarative
+/// field routes. A zero-length preedit clears the composition; commit keeps the whole scalar run.
+pub fn HostEvent.ime_input(ev: ui.engine.HostEvent, move text: str) -> Option<ui.Input> {
+    if ev.kind == ui.engine.EV_PREEDIT {
+        if ev.mods == 0u32 || text.len == 0 {
+            Option<ui.Input>.Some { value: ui.Input.Preedit { text: "", cursor_start: 0u32, cursor_end: 0u32 } }
+        } else {
+            let a = if ev.a < 0 { 0u32 } else { ev.a.to_u32() }
+            let b = if ev.b < 0 { 0u32 } else { ev.b.to_u32() }
+            Option<ui.Input>.Some { value: ui.Input.Preedit { text: move text, cursor_start: a, cursor_end: b } }
+        }
+    } else if ev.kind == ui.engine.EV_COMMIT {
+        Option<ui.Input>.Some {
+            value: ui.Input.Commit { text: move text, composed: (ev.mods & ui.engine.COMMIT_COMPOSED) != 0u32 }
+        }
+    } else {
+        Option<ui.Input>.None
+    }
+}
+
+namespace ui
+
+/// Snapshot of a window's logical size, backing pixel scale, and key-focus state.
+/// Additional fields may be added with defaults in future releases.
+@derive(Copy, Eq, Show)
+pub struct WindowInfo {
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub scale: f32 = 1.0
+    pub focused: bool = false
+}
+
+/// Decodes a host event into window input, reading the window's active preedit or draining its
+/// committed IME text when the event is `EV_PREEDIT` or `EV_COMMIT`.
+pub fn Window.event_input(sh: ui.Window, ev: ui.engine.HostEvent, pointer_x: f32, pointer_y: f32) -> Option<ui.Input> needs { ui.WindowHost } {
+    if ev.kind == ui.engine.EV_PREEDIT || ev.kind == ui.engine.EV_COMMIT {
+        let text = ui.field_ime_text(sh.core.host_handle(), ev)
+        ev.ime_input(move text)
+    } else {
+        ev.input(pointer_x, pointer_y)
+    }
+}
+
+/// Reads UTF-8 text from the native system pasteboard when supported and non-empty.
+pub fn Window.clipboard_read(sh: ui.Window) -> Option<str> needs { ui.WindowHost } {
+    ui.engine.host_clipboard_read(sh.core.host_handle())
+}
+
+/// Writes UTF-8 `text` to the native system pasteboard when supported; empty `text` clears it.
+pub fn Window.clipboard_write(sh: ui.Window, text: str) -> bool needs { ui.WindowHost } {
+    ui.engine.host_clipboard_write(sh.core.host_handle(), text)
+}
+
+namespace ui.engine
+
+@derive(Copy, Eq)
+priv enum RouteStage {
+    Done
+    TickInput
+    StepDraw
+    DispatchInput
+}
+
+/// Zero-allocation state machine driving `route_event_*`, `poll_inputs_with`, and `RunDriver`
+/// with one `draw` call site and one `on` call site.
+struct RouteDriver {
+    stage: RouteStage = .Done
+    input: InputDriver = InputDriver.idle()
+    step_ctx: ui.StepCtx = ui.StepCtx {}
+    step_text: HostText = HostText.headless()
+    ev: HostEvent = HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+    flags: u8 = 0u8
+    measure_passes: u8 = 0u8
+}
+
+priv const RT_ALIVE: u8 = 1u8
+priv const RT_FROZE_POINTER: u8 = 2u8
+
+fn RouteDriver.idle() -> RouteDriver {
+    RouteDriver {}
+}
+
+fn RouteDriver.alive(d: RouteDriver) -> bool {
+    (d.flags & RT_ALIVE) != 0u8
+}
+
+/// Internal to `pkg/ui`: true when the active event has not yet entered `route_start_dispatch`
+/// (so `Window.event_input` has not yet popped any paired host FIFO payload such as `EV_COMMIT`).
+@budget(max_heap_allocs: 0)
+fn RouteDriver.before_dispatch(d: RouteDriver) -> bool {
+    d.stage is .TickInput || d.stage is .StepDraw
+}
+
+/// Internal to `pkg/ui`: unwinds the active input pump or mid-batch route step (including host
+/// layout scope, pointer-preservation/freeze state, and transient `host_clip`) on callback fail.
+fn RouteDriver.abort<Msg>(mut d: RouteDriver, mut w: ui.Scene<Msg>) {
+    match d.stage {
+        .Done => ()
+        .TickInput | .DispatchInput => d.input.abort(mut w)
+        .StepDraw => {
+            ui.step_abort_draw(mut w, d.step_ctx.kind)
+            w.slab.laid.end_host()
+            w.routing.preserve_pointer = false
+            if (d.flags & RT_FROZE_POINTER) != 0u8 {
+                w.routing.pointer_frozen = false
+                w.routing.pointer_frame.block = .None
+            }
+        }
+    }
+    w.host_clip = .Local
+    d.stage = .Done
+    d.flags = 0u8
+    d.measure_passes = 0u8
+}
+
+priv fn route_finish_dispatch<Msg>(sh: ui.Window, mut w: ui.Scene<Msg>) -> u8 needs { ui.WindowHost } {
+    sync_field_clipboard_out(mut w, sh.core.host_handle())
+    if !w.quit { RT_ALIVE } else { 0u8 }
+}
+
+priv fn route_start_dispatch<Msg: std.Clone>(move d: RouteDriver, sh: ui.Window, mut w: ui.Scene<Msg>) -> (RouteDriver, Pump<Msg>) needs { ui.WindowHost } {
+    // Match ios.route and ui_web.Surface.step: drop backward EV_TICK without rewinding w.now_ns.
+    if d.ev.kind == EV_TICK && d.ev.t_ns < w.now_ns {
+        d.stage = .Done
+        d.flags = if !w.quit { RT_ALIVE } else { 0u8 }
+        return (move d, .Done)
+    }
+    sync_field_clipboard_in(mut w, sh.core.host_handle(), d.ev)
+    if d.ev.kind == EV_KEY_UP && d.ev.a > 0 {
+        let time_ns = if d.ev.t_ns != 0u64 { d.ev.t_ns } else { w.now_ns }
+        let (idrv, pump) = InputDriver.begin_key_up(mut w, mac_key(d.ev.a), mac_mods(d.ev.mods), time_ns)
+        if !(pump is .Done) {
+            d.input = move idrv
+            d.stage = .DispatchInput
+            return (move d, move pump)
+        }
+        d.stage = .Done
+        d.flags = route_finish_dispatch(sh, mut w)
+        return (move d, .Done)
+    }
+    if d.ev.kind == EV_MODS {
+        let time_ns = if d.ev.t_ns != 0u64 { d.ev.t_ns } else { w.now_ns }
+        let (idrv, pump) = InputDriver.begin_mods(mut w, mac_mods(d.ev.mods), time_ns)
+        if !(pump is .Done) {
+            d.input = move idrv
+            d.stage = .DispatchInput
+            return (move d, move pump)
+        }
+        d.stage = .Done
+        d.flags = route_finish_dispatch(sh, mut w)
+        return (move d, .Done)
+    }
+    if sh.event_input(d.ev, w.eph.pointer_x, w.eph.pointer_y) is Option.Some(input) {
+        let meta = input_meta_from_host(d.ev, w.now_ns)
+        let (idrv, pump) = InputDriver.begin_input_with_meta(mut w, input, 0u64, meta)
+        if !(pump is .Done) {
+            d.input = move idrv
+            d.stage = .DispatchInput
+            return (move d, move pump)
+        }
+    }
+    d.stage = .Done
+    d.flags = route_finish_dispatch(sh, mut w)
+    (move d, .Done)
+}
+
+priv fn route_start_step<Msg: std.Clone>(move d: RouteDriver, mut sh: ui.Window, mut w: ui.Scene<Msg>) -> (RouteDriver, Pump<Msg>) needs { ui.WindowHost, MeasureTextHost } {
+    let commit_waits = d.ev.kind == EV_COMMIT && (d.ev.mods & COMMIT_COMPOSED) != 0u32 && w.eph.deferred_selection is Option.Some(_)
+    if w.auto_confirm && !commit_waits && w.needs_routes_step() && ev_needs_routes(d.ev) {
+        let was_frozen = w.routing.pointer_frozen
+        w.routing.freeze_pointer(w.latch.routes())
+        w.routing.preserve_pointer = true
+        sync_field_clipboard_out(mut w, sh.host_handle())
+        let text = w.slab.laid.begin_host(sh)
+        ui.prepare_host_measure(mut w, text)
+        let ctx = ui.step_begin(mut w, mut sh)
+        if (ctx.flags & ui.STEP_FLAG_NEED_DRAW) != 0u8 {
+            ui.swap_draw_target(mut w)
+            d.step_text = text
+            d.step_ctx = ctx
+            d.stage = .StepDraw
+            d.measure_passes = 0u8
+            if !was_frozen { d.flags = d.flags | RT_FROZE_POINTER }
+            return (move d, .Draw)
+        }
+        let _ = step_finish_host(mut w, mut sh, text, ctx)
+        w.slab.laid.end_host()
+        w.routing.preserve_pointer = false
+    }
+    route_start_dispatch(move d, sh, mut w)
+}
+
+fn RouteDriver.begin_tick<Msg: std.Clone>(ev: HostEvent, mut w: ui.Scene<Msg>) -> (RouteDriver, Pump<Msg>) {
+    if w.quit || ev.kind == EV_QUIT { return (RouteDriver {}, .Done) }
+    if ev.t_ns > w.now_ns {
+        if w.now_ns == 0u64 { w.rebase_clock(ev.t_ns) }
+        if ev.kind != EV_TICK {
+            let (idrv, pump) = InputDriver.begin_input(mut w, ui.Input.Tick { now_ns: ev.t_ns }, 0u64)
+            if !(pump is .Done) {
+                return (RouteDriver { stage: .TickInput, input: move idrv, ev }, move pump)
+            }
+            if w.quit { return (RouteDriver {}, .Done) }
+        }
+    }
+    (RouteDriver { flags: RT_ALIVE }, .Done)
+}
+
+fn RouteDriver.after_tick_draw<Msg: std.Clone>(mut d: RouteDriver, mut w: ui.Scene<Msg>) -> Pump<Msg> {
+    if !(d.stage is .TickInput) { return .Done }
+    let pump = d.input.after_draw(mut w)
+    if !(pump is .Done) { return pump }
+    d.stage = .Done
+    d.flags = if !w.quit { RT_ALIVE } else { 0u8 }
+    .Done
+}
+
+fn RouteDriver.begin_dispatch<Msg: std.Clone>(sh: ui.Window, ev: HostEvent, mut w: ui.Scene<Msg>) -> (RouteDriver, Pump<Msg>) needs { ui.WindowHost } {
+    route_start_dispatch(RouteDriver { ev }, sh, mut w)
+}
+
+fn RouteDriver.begin_route<Msg: std.Clone>(sh: ui.Window, ev: HostEvent, mut w: ui.Scene<Msg>) -> (RouteDriver, Pump<Msg>) needs { ui.WindowHost } {
+    let (d, pump) = RouteDriver.begin_tick(ev, mut w)
+    if !(pump is .Done) {
+        return (move d, move pump)
+    }
+    if !d.alive() { return (move d, .Done) }
+    d.ev = ev
+    d.flags = 0u8
+    route_start_dispatch(move d, sh, mut w)
+}
+
+priv fn route_retry_input_draw<Msg>(mut d: RouteDriver, sh: ui.Window, mut w: ui.Scene<Msg>) -> bool needs { MeasureTextHost } {
+    if !d.input.is_refresh_draw() || !w.draft.has_pending_measure() {
+        d.measure_passes = 0u8
+        return false
+    }
+    if w.draft.measure_host_differs_self(sh.host_text()) {
+        d.measure_passes = 0u8
+        return false
+    }
+    if ui.finish_or_retry_measure_draw_mode(mut w.draft, d.measure_passes, d.input.preserves_edit()) {
+        d.measure_passes = d.measure_passes + 1u8
+        return true
+    }
+    d.measure_passes = 0u8
+    false
+}
+
+fn RouteDriver.after_route_draw_measured<Msg: std.Clone>(move d: RouteDriver, sh: ui.Window, mut w: ui.Scene<Msg>) -> (RouteDriver, Pump<Msg>) needs { ui.WindowHost, MeasureTextHost } {
+    match d.stage {
+        .Done | .StepDraw => (move d, .Done)
+        .TickInput => {
+            if route_retry_input_draw(mut d, sh, mut w) { return (move d, .Draw) }
+            let pump = d.input.after_draw(mut w)
+            if !(pump is .Done) { return (move d, move pump) }
+            if w.quit {
+                d.stage = .Done
+                d.flags = 0u8
+                return (move d, .Done)
+            }
+            route_start_dispatch(move d, sh, mut w)
+        }
+        .DispatchInput => {
+            if route_retry_input_draw(mut d, sh, mut w) { return (move d, .Draw) }
+            let pump = d.input.after_draw(mut w)
+            if !(pump is .Done) { return (move d, move pump) }
+            d.stage = .Done
+            d.flags = route_finish_dispatch(sh, mut w)
+            (move d, .Done)
+        }
+    }
+}
+
+fn RouteDriver.after_route_draw<Msg: std.Clone>(move d: RouteDriver, sh: ui.Window, mut w: ui.Scene<Msg>) -> (RouteDriver, Pump<Msg>) needs { ui.WindowHost } {
+    provide { LiveMeasureTextHost } { RouteDriver.after_route_draw_measured(move d, sh, mut w) }
+}
+
+fn RouteDriver.begin_step_measured<Msg: std.Clone>(mut sh: ui.Window, ev: HostEvent, mut w: ui.Scene<Msg>) -> (RouteDriver, Pump<Msg>) needs { ui.WindowHost, MeasureTextHost } {
+    let (d, pump) = RouteDriver.begin_tick(ev, mut w)
+    if !(pump is .Done) {
+        return (move d, move pump)
+    }
+    if !d.alive() { return (move d, .Done) }
+    d.ev = ev
+    d.flags = 0u8
+    route_start_step(move d, mut sh, mut w)
+}
+
+fn RouteDriver.begin_step<Msg: std.Clone>(mut sh: ui.Window, ev: HostEvent, mut w: ui.Scene<Msg>) -> (RouteDriver, Pump<Msg>) needs { ui.WindowHost } {
+    provide { LiveMeasureTextHost } { RouteDriver.begin_step_measured(mut sh, ev, mut w) }
+}
+
+fn RouteDriver.after_step_draw_measured<Msg: std.Clone>(move d: RouteDriver, mut sh: ui.Window, mut w: ui.Scene<Msg>) -> (RouteDriver, Pump<Msg>) needs { ui.WindowHost, MeasureTextHost } {
+    match d.stage {
+        .Done => (move d, .Done)
+        .TickInput => {
+            if route_retry_input_draw(mut d, sh, mut w) { return (move d, .Draw) }
+            let pump = d.input.after_draw(mut w)
+            if !(pump is .Done) { return (move d, move pump) }
+            if w.quit {
+                d.stage = .Done
+                d.flags = 0u8
+                return (move d, .Done)
+            }
+            route_start_step(move d, mut sh, mut w)
+        }
+        .StepDraw => {
+            if ui.finish_or_retry_measure_draw(mut w.draft, d.measure_passes) {
+                d.measure_passes = d.measure_passes + 1u8
+                return (move d, .Draw)
+            }
+            d.measure_passes = 0u8
+            ui.swap_draw_target(mut w)
+            ui.step_end_draw(mut w, d.step_ctx.kind)
+            let _ = step_finish_host(mut w, mut sh, d.step_text, d.step_ctx)
+            w.slab.laid.end_host()
+            w.routing.preserve_pointer = false
+            d.flags = 0u8
+            route_start_dispatch(move d, sh, mut w)
+        }
+        .DispatchInput => {
+            if route_retry_input_draw(mut d, sh, mut w) { return (move d, .Draw) }
+            let pump = d.input.after_draw(mut w)
+            if !(pump is .Done) { return (move d, move pump) }
+            d.stage = .Done
+            d.flags = route_finish_dispatch(sh, mut w)
+            (move d, .Done)
+        }
+    }
+}
+
+fn RouteDriver.after_step_draw<Msg: std.Clone>(move d: RouteDriver, mut sh: ui.Window, mut w: ui.Scene<Msg>) -> (RouteDriver, Pump<Msg>) needs { ui.WindowHost } {
+    provide { LiveMeasureTextHost } { RouteDriver.after_step_draw_measured(move d, mut sh, mut w) }
+}
+
+priv fn pump_route_app<A: ui.App<Msg>, Msg: std.Clone>(
+    move first_d: RouteDriver,
+    move first_p: Pump<Msg>,
+    sh: ui.Window,
+    mut w: ui.Scene<Msg>,
+    mut app: A,
+) -> bool needs { ui.WindowHost } {
+    let drv = move first_d
+    let pump = move first_p
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                ui.App.draw(app, mut w.draft)
+                let (next_d, next_p) = RouteDriver.after_route_draw(move drv, sh, mut w)
+                drv = move next_d
+                pump = move next_p
+            }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut w)
+                ui.App.on(mut app, msg, mut sink)
+                ui.dispatch_commit(mut w, move sink)
+                pump = .Draw
+            }
+        }
+    }
+    drv.alive()
+}
+
+/// Routes one polled `HostEvent` into `w.input_with` using `draw` and `on`; returns `false` on
+/// `EV_QUIT` or `w.quit`.
+@inline
+pub fn route_event_tick_with<A, Msg: std.Clone + std.Storable>(
+    ev: ui.engine.HostEvent,
+    mut w: ui.Scene<Msg>,
+    mut app: A,
+    draw: |A, mut ui.View<Msg>| -> () from { draw },
+    on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
+) -> bool {
+    let (drv, pump) = RouteDriver.begin_tick(ev, mut w)
+    let done = false
+    defer { if !done { drv.abort(mut w) } }
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                draw(app, mut w.draft)
+                pump = drv.after_tick_draw(mut w)
+            }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut w)
+                let sink2 = on(mut app, move msg, move sink)
+                ui.dispatch_commit(mut w, move sink2)
+                pump = .Draw
+            }
+        }
+    }
+    done = true
+    drv.alive()
+}
+
+/// Routes one polled `HostEvent` into `w.input` (including `EV_PREEDIT`, `EV_COMMIT`, and
+/// `WindowHost` clipboard sync on `Cmd+C/X/V`); returns `false` on `EV_QUIT` or `w.quit`.
+fn route_event_tick<A: ui.App<Msg>, Msg: std.Clone>(
+    ev: ui.engine.HostEvent,
+    mut w: ui.Scene<Msg>,
+    mut app: A,
+) -> bool {
+    let (drv, pump) = RouteDriver.begin_tick(ev, mut w)
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                ui.App.draw(app, mut w.draft)
+                pump = drv.after_tick_draw(mut w)
+            }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut w)
+                ui.App.on(mut app, msg, mut sink)
+                ui.dispatch_commit(mut w, move sink)
+                pump = .Draw
+            }
+        }
+    }
+    drv.alive()
+}
+
+@inline
+pub fn route_event_dispatch_with<A, Msg: std.Clone + std.Storable>(
+    sh: ui.Window,
+    ev: ui.engine.HostEvent,
+    mut w: ui.Scene<Msg>,
+    mut app: A,
+    draw: |A, mut ui.View<Msg>| -> () from { draw },
+    on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
+) -> bool needs { ui.WindowHost } {
+    let (drv, pump) = RouteDriver.begin_dispatch(sh, ev, mut w)
+    let done = false
+    defer { if !done { drv.abort(mut w) } }
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                draw(app, mut w.draft)
+                let (next_d, next_p) = RouteDriver.after_route_draw(move drv, sh, mut w)
+                drv = move next_d
+                pump = move next_p
+            }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut w)
+                let sink2 = on(mut app, move msg, move sink)
+                ui.dispatch_commit(mut w, move sink2)
+                pump = .Draw
+            }
+        }
+    }
+    done = true
+    drv.alive()
+}
+
+pub fn route_event_dispatch<A: ui.App<Msg>, Msg: std.Clone>(
+    sh: ui.Window,
+    ev: ui.engine.HostEvent,
+    mut w: ui.Scene<Msg>,
+    mut app: A,
+) -> bool needs { ui.WindowHost } {
+    let (drv, pump) = RouteDriver.begin_dispatch(sh, ev, mut w)
+    pump_route_app(move drv, move pump, sh, mut w, mut app)
+}
+
+namespace ui
+/// Routes one polled `HostEvent` into `w.input_with` using `draw` and `on`; returns `false` on
+/// `EV_QUIT` or `w.quit`.
+@inline
+pub fn Window.route_event_with<A, Msg: std.Clone + std.Storable>(
+    sh: ui.Window,
+    ev: ui.engine.HostEvent,
+    mut w: ui.Scene<Msg>,
+    mut app: A,
+    draw: |A, mut ui.View<Msg>| -> () from { draw },
+    on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
+) -> bool needs { ui.WindowHost } {
+    let (drv, pump) = ui.engine.RouteDriver.begin_route(sh, ev, mut w)
+    let done = false
+    defer { if !done { drv.abort(mut w) } }
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                draw(app, mut w.draft)
+                let (next_d, next_p) = ui.engine.RouteDriver.after_route_draw(move drv, sh, mut w)
+                drv = move next_d
+                pump = move next_p
+            }
+            .On { msg } => {
+                let sink = dispatch_prepare(mut w)
+                let sink2 = on(mut app, move msg, move sink)
+                dispatch_commit(mut w, move sink2)
+                pump = .Draw
+            }
+        }
+    }
+    done = true
+    drv.alive()
+}
+
+pub fn Window.route_event<A: ui.App<Msg>, Msg: std.Clone>(
+    sh: ui.Window,
+    ev: ui.engine.HostEvent,
+    mut w: ui.Scene<Msg>,
+    mut app: A,
+) -> bool needs { ui.WindowHost } {
+    let (drv, pump) = ui.engine.RouteDriver.begin_route(sh, ev, mut w)
+    ui.engine.pump_route_app(move drv, move pump, sh, mut w, mut app)
+}
+
+namespace ui.engine
+
+@budget(max_heap_allocs: 0)
+pub fn ev_needs_routes(ev: ui.engine.HostEvent) -> bool {
+    // Only non-positional events (key/text/IME/a11y) step pending routes mid-batch; positional
+    // pointer events must target the last presented geometry instead of an unsubmitted layout.
+    ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_KEY_UP || ev.kind == ui.engine.EV_MODS || ev.kind == ui.engine.EV_TEXT || ev.kind == ui.engine.EV_HOTKEY
+        || ev.kind == ui.engine.EV_PREEDIT || ev.kind == ui.engine.EV_COMMIT || ev.kind == ui.engine.EV_A11Y_ACTION
+}
+
+/// Routes one `HostEvent` using `draw` and `on`, stepping routes in auto-confirm mode before
+/// non-positional events whenever an earlier event or injected tick queued pending focus or route
+/// changes, while keeping pointer hit-testing frozen on the last presented geometry until the next
+/// normal frame step.
+@inline
+fn route_event_step_with<A, Msg: std.Clone + std.Storable>(
+    mut sh: ui.Window,
+    ev: ui.engine.HostEvent,
+    mut w: ui.Scene<Msg>,
+    mut app: A,
+    draw: |A, mut ui.View<Msg>| -> () from { draw },
+    on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
+) -> bool needs { ui.WindowHost } {
+    let (drv, pump) = RouteDriver.begin_step(mut sh, ev, mut w)
+    let done = false
+    defer { if !done { drv.abort(mut w) } }
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                draw(app, mut w.draft)
+                let (next_d, next_p) = RouteDriver.after_step_draw(move drv, mut sh, mut w)
+                drv = move next_d
+                pump = move next_p
+            }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut w)
+                let sink2 = on(mut app, move msg, move sink)
+                ui.dispatch_commit(mut w, move sink2)
+                pump = .Draw
+            }
+        }
+    }
+    done = true
+    drv.alive()
+}
+
+/// Routes one `HostEvent`, stepping routes in auto-confirm mode before non-positional events
+/// whenever an earlier event or injected tick queued pending focus or route changes, while keeping
+/// pointer hit-testing frozen on the last presented geometry until the next normal frame step.
+fn route_event_step<A: ui.App<Msg>, Msg: std.Clone>(
+    mut sh: ui.Window,
+    ev: ui.engine.HostEvent,
+    mut w: ui.Scene<Msg>,
+    mut app: A,
+) -> bool needs { ui.WindowHost } {
+    let (drv, pump) = RouteDriver.begin_step(mut sh, ev, mut w)
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                ui.App.draw(app, mut w.draft)
+                let (next_d, next_p) = RouteDriver.after_step_draw(move drv, mut sh, mut w)
+                drv = move next_d
+                pump = move next_p
+            }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut w)
+                ui.App.on(mut app, msg, mut sink)
+                ui.dispatch_commit(mut w, move sink)
+                pump = .Draw
+            }
+        }
+    }
+    drv.alive()
+}
+
+namespace ui
+
+/// Polls `sh.poll_window` and routes every returned event (including `EV_PREEDIT`, `EV_COMMIT`,
+/// and `WindowHost` clipboard chords) into `w.input_with` using `draw` and `on`; returns `false`
+/// when the window should close.
+@inline
+pub fn Window.poll_inputs_with<A, Msg: std.Clone + std.Storable>(
+    mut sh: ui.Window,
+    wait_ms: u64,
+    mut ev: [ui.engine.HostEvent],
+    mut w: ui.Scene<Msg>,
+    mut app: A,
+    text: ui.OutlineText,
+    draw: |A, mut ui.View<Msg>| -> () from { draw },
+    on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
+) -> bool needs { ui.WindowHost } {
+    if w.quit { return false }
+    let n = sh.poll_window(wait_ms, mut ev, mut w, text)
+    for i in 0..n {
+        let (drv, pump) = ui.engine.RouteDriver.begin_step(mut sh, ev[i], mut w)
+        let done = false
+        defer { if !done { drv.abort(mut w) } }
+        loop {
+            match move pump {
+                .Done => break
+                .Draw => {
+                    draw(app, mut w.draft)
+                    let (next_d, next_p) = ui.engine.RouteDriver.after_step_draw(move drv, mut sh, mut w)
+                    drv = move next_d
+                    pump = move next_p
+                }
+                .On { msg } => {
+                    let sink = dispatch_prepare(mut w)
+                    let sink2 = on(mut app, move msg, move sink)
+                    dispatch_commit(mut w, move sink2)
+                    pump = .Draw
+                }
+            }
+        }
+        done = true
+        if !drv.alive() { return false }
+    }
+    true
+}
+
+/// Polls `sh.poll_window` and routes every returned event (including `EV_PREEDIT`, `EV_COMMIT`,
+/// and `WindowHost` clipboard chords) into `w.input`; returns `false` when the window should close.
+pub fn Window.poll_inputs<A: ui.App<Msg>, Msg: std.Clone>(
+    mut sh: ui.Window,
+    wait_ms: u64,
+    mut ev: [ui.engine.HostEvent],
+    mut w: ui.Scene<Msg>,
+    mut app: A,
+    text: ui.OutlineText,
+) -> bool needs { ui.WindowHost } {
+    if w.quit { return false }
+    let n = sh.poll_window(wait_ms, mut ev, mut w, text)
+    for i in 0..n {
+        if !ui.engine.route_event_step(mut sh, ev[i], mut w, mut app) { return false }
+    }
+    true
+}
+
+namespace ui.engine
+
+/// The key a host names by `code`: Tab 9, Enter 13, Escape 27, Backspace 127, Space 32, the
+/// arrow keys 0xF700..0xF703, function keys 0xF704..0xF70F (F1..F12), and navigation/editing keys
+/// 0xF728..0xF72D (Delete, Home, End, PageUp, PageDown — macOS, Linux, and Windows map to the same
+/// wire codes), and any other code the character itself.
+pub fn mac_key(code: i32) -> ui.KeyIn {
+    if code >= HOST_KEY_F1 && code <= HOST_KEY_F12 {
+        return ui.KeyIn.F { n: (code - HOST_KEY_F1 + 1).to_u8() }
+    }
+    match code {
+        9 => ui.KeyIn.Tab, 13 => ui.KeyIn.Enter, 27 => ui.KeyIn.Escape,
+        127 => ui.KeyIn.Backspace, 32 => ui.KeyIn.Space,
+        63232 => ui.KeyIn.Up, 63233 => ui.KeyIn.Down,
+        63234 => ui.KeyIn.Left, 63235 => ui.KeyIn.Right,
+        63272 => ui.KeyIn.Delete, 63273 => ui.KeyIn.Home,
+        63275 => ui.KeyIn.End, 63276 => ui.KeyIn.PageUp,
+        63277 => ui.KeyIn.PageDown,
+        _ => ui.KeyIn.Char { ch: code.to_u32() }
+    }
+}
+
+/// `HostEvent.mods`: bit 0 Cmd, 1 Shift, 2 Option, 3 Ctrl (upper bits such as `EV_SCROLL`'s
+/// `WHEEL_*` bits 16..22 are ignored). Linux and Windows map Ctrl to Cmd and Super/Win to Ctrl,
+/// so one binding table serves all three hosts.
+pub fn mac_mods(bits: u32) -> ui.Mods {
+    ui.Mods { cmd: (bits & 1u32) != 0u32, shift: (bits & 2u32) != 0u32, opt: (bits & 4u32) != 0u32, ctrl: (bits & 8u32) != 0u32 }
+}
+
+/// `mac_mods` backwards: the `HostEvent.mods` bits of `m`.
+pub fn mac_mod_bits(m: ui.Mods) -> u32 {
+    (if m.cmd { 1u32 } else { 0u32 }) | (if m.shift { 2u32 } else { 0u32 }) | (if m.opt { 4u32 } else { 0u32 }) | (if m.ctrl { 8u32 } else { 0u32 })
+}
+
+/// Decodes a 3-bit `WHEEL_PHASE_*` wire code; reserved/unknown codes map to `None`.
+@budget(max_heap_allocs: 0)
+pub fn wheel_phase_from_raw(raw: u32) -> ui.ScrollPhase {
+    match raw {
+        ui.engine.WHEEL_PHASE_MAY_BEGIN => ui.ScrollPhase.MayBegin
+        ui.engine.WHEEL_PHASE_BEGAN => ui.ScrollPhase.Began
+        ui.engine.WHEEL_PHASE_CHANGED => ui.ScrollPhase.Changed
+        ui.engine.WHEEL_PHASE_STATIONARY => ui.ScrollPhase.Stationary
+        ui.engine.WHEEL_PHASE_ENDED => ui.ScrollPhase.Ended
+        ui.engine.WHEEL_PHASE_CANCELLED => ui.ScrollPhase.Cancelled
+        _ => ui.ScrollPhase.None
+    }
+}
+
+/// Encodes `phase` into its 3-bit `WHEEL_PHASE_*` wire code (`0..=6`).
+@budget(max_heap_allocs: 0)
+pub fn wheel_phase_raw(phase: ui.ScrollPhase) -> u32 {
+    match phase {
+        ui.ScrollPhase.None => ui.engine.WHEEL_PHASE_NONE
+        ui.ScrollPhase.MayBegin => ui.engine.WHEEL_PHASE_MAY_BEGIN
+        ui.ScrollPhase.Began => ui.engine.WHEEL_PHASE_BEGAN
+        ui.ScrollPhase.Changed => ui.engine.WHEEL_PHASE_CHANGED
+        ui.ScrollPhase.Stationary => ui.engine.WHEEL_PHASE_STATIONARY
+        ui.ScrollPhase.Ended => ui.engine.WHEEL_PHASE_ENDED
+        ui.ScrollPhase.Cancelled => ui.engine.WHEEL_PHASE_CANCELLED
+    }
+}
+
+/// Decodes the direct-touch scroll phase packed into `EV_SCROLL`'s `HostEvent.mods`.
+@budget(max_heap_allocs: 0)
+pub fn wheel_phase(mods: u32) -> ui.ScrollPhase {
+    ui.engine.wheel_phase_from_raw((mods & ui.engine.WHEEL_PHASE_MASK) >> ui.engine.WHEEL_PHASE_SHIFT)
+}
+
+/// Decodes the momentum scroll phase packed into `EV_SCROLL`'s `HostEvent.mods`.
+@budget(max_heap_allocs: 0)
+pub fn wheel_momentum_phase(mods: u32) -> ui.ScrollPhase {
+    ui.engine.wheel_phase_from_raw((mods & ui.engine.WHEEL_MOMENTUM_MASK) >> ui.engine.WHEEL_MOMENTUM_SHIFT)
+}
+
+/// Whether `EV_SCROLL`'s `HostEvent.mods` reports precise (point/trackpad) scrolling deltas.
+@budget(max_heap_allocs: 0)
+pub fn wheel_precise(mods: u32) -> bool {
+    (mods & ui.engine.WHEEL_PRECISE) != 0u32
+}
+
+/// Packs modifier keys, direct-touch phase, momentum phase, and precision into `EV_SCROLL`'s `HostEvent.mods`.
+@budget(max_heap_allocs: 0)
+pub fn pack_wheel_mods(
+    mods: ui.Mods,
+    phase: ui.ScrollPhase,
+    momentum_phase: ui.ScrollPhase,
+    precise: bool,
+) -> u32 {
+    ui.engine.mac_mod_bits(mods)
+        | (ui.engine.wheel_phase_raw(phase) << ui.engine.WHEEL_PHASE_SHIFT)
+        | (ui.engine.wheel_phase_raw(momentum_phase) << ui.engine.WHEEL_MOMENTUM_SHIFT)
+        | (if precise { ui.engine.WHEEL_PRECISE } else { 0u32 })
+}
+
+namespace ui
+
+/// Zero-allocation native icon atlas eviction over UTF-8 byte slice (`CAP_ICONS`; empty evicts all).
+@budget(max_heap_allocs: 0)
+pub fn Window.evict_icon_bytes(mut sh: ui.Window, key: [u8]) -> bool needs { ui.WindowHost } {
+    sh.core.host_handle() != 0u64 && sh.caps.has(ui.CAP_ICONS) && ui.WindowHost.evict_icon(sh.core.host_handle(), key) > 0u64
+}
+
+/// Evicts native icon atlas entries matching `key` (`CAP_ICONS`; empty evicts all).
+pub fn Window.evict_icon(mut sh: ui.Window, key: str) -> bool needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 || !sh.caps.has(ui.CAP_ICONS) { return false }
+    let kb = ui.engine.shell_bytes(key)
+    sh.evict_icon_bytes(kb.view_of())
+}
+
+/// Performs generic trackpad haptic feedback (`CAP_HAPTICS`).
+@budget(max_heap_allocs: 0)
+pub fn Window.haptic(sh: ui.Window, kind: u32) -> bool needs { ui.WindowHost } {
+    sh.core.host_handle() != 0u64 && sh.caps.has(ui.CAP_HAPTICS) && ui.WindowHost.haptic(sh.core.host_handle(), kind.to_u64()) == 1u64
+}
+
+/// Hides or restores the window in screen sharing & recordings (`CAP_SCREEN_SHARE_PRIV`).
+@budget(max_heap_allocs: 0)
+pub fn Window.set_screen_share_private(mut sh: ui.Window, hidden: bool) -> bool needs { ui.WindowHost } {
+    sh.core.host_handle() != 0u64 && sh.caps.has(ui.CAP_SCREEN_SHARE_PRIV)
+        && ui.WindowHost.set_screen_share_private(sh.core.host_handle(), ui.engine.shell_flag(hidden)) == 1u64
+}
+
+/// Shows or hides the app's Dock icon (`CAP_DOCK_ICON`).
+@budget(max_heap_allocs: 0)
+pub fn Window.set_dock_icon_visible(mut sh: ui.Window, visible: bool) -> bool needs { ui.WindowHost } {
+    sh.core.host_handle() != 0u64 && sh.caps.has(ui.CAP_DOCK_ICON)
+        && ui.WindowHost.set_dock_icon_visible(sh.core.host_handle(), ui.engine.shell_flag(visible)) == 1u64
+}
+
+/// Whether a visible floating panel currently holds key focus (`CAP_PANEL_ORIGIN`).
+@budget(max_heap_allocs: 0)
+pub fn Window.panel_has_key_focus(sh: ui.Window) -> bool needs { ui.WindowHost } {
+    sh.core.host_handle() != 0u64 && sh.caps.has(ui.CAP_PANEL_ORIGIN) && ui.WindowHost.panel_has_key_focus(sh.core.host_handle()) == 1u64
+}
+
+/// Reads the window's screen origin `(x, y)` in logical points (`CAP_PANEL_ORIGIN`).
+@budget(max_heap_allocs: 0)
+pub fn Window.panel_origin(sh: ui.Window) -> Option<(f32, f32)> needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 || !sh.caps.has(ui.CAP_PANEL_ORIGIN) { return .None }
+    let xy: [f32; 2] = [0.0, 0.0]
+    if ui.WindowHost.panel_origin(sh.core.host_handle(), mut xy) == 1u64 { .Some((xy[0u64], xy[1u64])) }
+    else { .None }
+}
+
+/// Moves the window's screen origin to `(x, y)` when intersecting a display (`CAP_PANEL_ORIGIN`).
+@budget(max_heap_allocs: 0)
+pub fn Window.set_panel_origin(mut sh: ui.Window, x: f32, y: f32) -> bool needs { ui.WindowHost } {
+    sh.core.host_handle() != 0u64 && sh.caps.has(ui.CAP_PANEL_ORIGIN) && ui.WindowHost.set_panel_origin(sh.core.host_handle(), x, y) == 1u64
+}
+
+/// Hides the window and yields/transfers activation to `target_pid` (`CAP_HIDE_TO_APP`).
+@budget(max_heap_allocs: 0)
+pub fn Window.hide_to_app(mut sh: ui.Window, target_pid: i32) -> bool needs { ui.WindowHost } {
+    sh.core.host_handle() != 0u64 && sh.caps.has(ui.CAP_HIDE_TO_APP) && ui.WindowHost.hide_to_app(sh.core.host_handle(), target_pid) == 1u64
+}
+
+/// Frontmost external app PID captured at launch (`CAP_HIDE_TO_APP`; `0` when unsupported/headless).
+@budget(max_heap_allocs: 0)
+pub fn Window.launch_prev_pid(sh: ui.Window) -> i32 needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 || !sh.caps.has(ui.CAP_HIDE_TO_APP) { 0 } else {
+        ui.WindowHost.launch_prev_pid(sh.core.host_handle())
+    }
+}
+
+/// Queues an async shader recompile from spliced source (`CAP_SHADER_RELOAD`).
+@budget(max_heap_allocs: 0)
+pub fn Window.reload_shaders(mut sh: ui.Window, msl: [u8]) -> bool needs { ui.WindowHost } {
+    sh.core.host_handle() != 0u64 && sh.caps.has(ui.CAP_SHADER_RELOAD) && msl.len > 0u64
+        && ui.WindowHost.reload_shaders(sh.core.host_handle(), msl) == 1u64
+}
+
+/// Reads decoded shader reload status and copies the latest diagnostic into `msg_out` (`CAP_SHADER_RELOAD`).
+@budget(max_heap_allocs: 0)
+pub fn Window.shader_reload_status(sh: ui.Window, mut msg_out: [u8]) -> ui.ShaderReloadStatus needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 || !sh.caps.has(ui.CAP_SHADER_RELOAD) {
+        ui.ShaderReloadStatus.unpack(0u64)
+    } else {
+        ui.ShaderReloadStatus.unpack(ui.WindowHost.shader_reload_status(sh.core.host_handle(), mut msg_out))
+    }
+}

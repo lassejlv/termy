@@ -1,0 +1,1006 @@
+/// Single-line declarative field chrome, grapheme-boundary caret movement, and pointer hit-testing.
+/// Uses shaped `GlyphStop`s when available and `Laid.line` + UAX #29 grapheme clusters otherwise,
+/// keeping every pointer click, caret step, and paint pass under `@budget(max_heap_allocs: 0)`.
+namespace ui.engine
+
+@budget(max_heap_allocs: 0)
+priv fn field_span_avail(bytes: [u8], at: u32, len: u32) -> u32 {
+    let base = at.to_u64()
+    if base <= bytes.len && len.to_u64() <= bytes.len - base { len } else { 0u32 }
+}
+
+@budget(max_heap_allocs: 0)
+fn field_clamp_u32(v: u32, limit: u32) -> u32 {
+    if v > limit { limit } else { v }
+}
+
+@budget(max_heap_allocs: 0)
+fn field_u64_to_u32(v: u64) -> u32 {
+    if v > 4294967295u64 { 4294967295u32 } else { v.to_u32() }
+}
+
+/// Grapheme-cluster position of byte offset `upto` in `bytes[at..at+len]`: `(prefix, total)`.
+@budget(max_heap_allocs: 0)
+priv fn field_cluster_pos(bytes: [u8], at: u32, len: u32, upto: u32) -> (u64, u64) {
+    let base = at.to_u64()
+    let avail = field_span_avail(bytes, at, len).to_u64()
+    let limit = base + avail
+    let target = base + field_clamp_u32(upto, avail.to_u32()).to_u64()
+    let total: u64 = 0u64
+    let prefix: u64 = 0u64
+    let p = base
+    while p < limit {
+        total += 1u64
+        if p < target { prefix += 1u64 }
+        let next = ui.next_utf8_cluster(bytes, p, limit)
+        p = if next > p { next } else { p + 1u64 }
+    }
+    (prefix, total)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn field_cluster_x(bytes: [u8], at: u32, len: u32, upto: u32, width: f32, scroll: f32) -> f32 {
+    let (prefix, total) = field_cluster_pos(bytes, at, len, upto)
+    if total == 0u64 { 0.0 } else { (prefix.to_f64() / total.to_f64()).to_f32() * width - scroll }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn field_clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn preedit_x_at<T: ui.engine.TextSystem>(text: T, font: ui.Font, comp: Vec<u8>, upto: u32) -> f32 needs { HostTextOps } {
+    if upto == 0u32 || !(font.effective_pt() > 0.0) { return 0.0 }
+    ui.nonneg_f32(text_line(text, font, comp, 0u32, upto).w)
+}
+
+/// Ensures `shown.field_text` can hold a spliced preedit line before zero-alloc `refresh_field_chrome`.
+pub fn ensure_field_text(fields: [ui.engine.FieldBinding], eph: ui.engine.Ephemera, mut shown: ui.engine.Shown) {
+    let .Some(pre) = eph.preedit else { return }
+    if pre.len == 0u32 { return }
+    for f in fields {
+        if f.id == pre.field {
+            let need = f.value_len.to_u64() + eph.preedit_bytes.len()
+            let used = shown.field_text.len()
+            if need > used { shown.field_text.reserve(need - used) }
+            return
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn field_stops_valid(stops: [ui.authority.GlyphStop], first: u32, count: u32) -> bool {
+    let f = first.to_u64()
+    let n = count.to_u64()
+    n > 0u64 && f <= stops.len && n <= stops.len - f
+}
+
+@budget(max_heap_allocs: 0)
+priv fn field_stops_bounds(stops: [ui.authority.GlyphStop], first: u32, count: u32) -> (f32, f32) {
+    if !field_stops_valid(stops, first, count) { return (0.0, 0.0) }
+    let f = first.to_u64()
+    let n = count.to_u64()
+    let lo = stops[f].x
+    let hi = lo
+    for k in 1..n {
+        let sx = stops[f + k].x
+        if sx < lo { lo = sx }
+        if sx > hi { hi = sx }
+    }
+    (lo, hi)
+}
+
+@budget(max_heap_allocs: 0)
+fn field_stops_width(stops: [ui.authority.GlyphStop], first: u32, count: u32) -> f32 {
+    if !field_stops_valid(stops, first, count) { return 0.0 }
+    let (lo, hi) = field_stops_bounds(stops, first, count)
+    ui.nonneg_f32(hi - lo)
+}
+
+@budget(max_heap_allocs: 0)
+fn field_stop_x(stops: [ui.authority.GlyphStop], first: u32, count: u32, byte: u32, scroll: f32) -> f32 {
+    if !field_stops_valid(stops, first, count) { return 0.0 }
+    let (min_x, _) = field_stops_bounds(stops, first, count)
+    let f = first.to_u64()
+    let n = count.to_u64()
+    let target = byte.to_u64()
+    let lo: u64 = 0u64
+    let hi = n
+    while lo + 1u64 < hi {
+        let mid = (lo + hi) / 2u64
+        if stops[f + mid].byte <= target { lo = mid } else { hi = mid }
+    }
+    (stops[f + lo].x - min_x) - scroll
+}
+
+@budget(max_heap_allocs: 0)
+fn field_hit_stops(stops: [ui.authority.GlyphStop], first: u32, count: u32, local_x: f32) -> u32 {
+    if !field_stops_valid(stops, first, count) { return 0u32 }
+    let (min_x, _) = field_stops_bounds(stops, first, count)
+    let f = first.to_u64()
+    let n = count.to_u64()
+    let best_k: u64 = 0u64
+    let best_d = std.f32.abs(local_x - (stops[f].x - min_x))
+    for k in 1..n {
+        let d = std.f32.abs(local_x - (stops[f + k].x - min_x))
+        if d < best_d {
+            best_d = d
+            best_k = k
+        }
+    }
+    field_u64_to_u32(stops[f + best_k].byte)
+}
+
+@budget(max_heap_allocs: 0)
+fn field_text_align(st: ui.Style, font: ui.Font) -> ui.TextAlign {
+    match st.text_align {
+        .Some(a) => a
+        .None => font.align
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn field_line_width(decl: ui.engine.Decl, laid: Laid, f: ui.engine.FieldBinding, stops: [ui.authority.GlyphStop]) -> f32 {
+    let i = f.node.to_u64()
+    if f.value_len == 0u32 {
+        0.0
+    } else if field_stops_valid(stops, f.first_stop, f.stop_count) {
+        field_stops_width(stops, f.first_stop, f.stop_count)
+    } else if i < laid.line.len() && laid.line[i] > 0.0 {
+        laid.line[i]
+    } else if i < decl.text_at.len() && i < decl.font.len() {
+        let clusters = field_cluster_pos(decl.bytes.view_of(), decl.text_at[i], f.value_len, f.value_len).1
+        clusters.to_f32() * decl.font[i].effective_pt() * 0.6
+    } else {
+        0.0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn field_align_offset(align: ui.TextAlign, box_w: f32, line_w: f32, wide_field: bool) -> f32 {
+    if wide_field || !(line_w < box_w) { return 0.0 }
+    match align {
+        .Left => 0.0
+        .Center => (box_w - line_w) * 0.5
+        .Right => box_w - line_w
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn field_x_at(bytes: [u8], text_at: u32, value_len: u32, stops: [ui.authority.GlyphStop], first_stop: u32, stop_count: u32, byte: u32, line_w: f32, scroll: f32) -> f32 {
+    if field_stops_valid(stops, first_stop, stop_count) { field_stop_x(stops, first_stop, stop_count, byte, scroll) }
+    else { field_cluster_x(bytes, text_at, value_len, byte, line_w, scroll) }
+}
+
+/// Derives a theme-free default caret ink for `shown.field_paints` from explicit `Style.caret_ink`,
+/// `Style.color`, or the nearest opaque ancestor `Style.bg` (0.214 linear BT.709
+/// luminance threshold); `encode_gpu` refines `caret_ink` marks against the active `Theme`
+/// backdrop when both `caret_ink` and `color` are `.None`.
+@budget(max_heap_allocs: 0)
+priv fn field_caret_color(decl: ui.engine.Decl, styles: [ui.Style], node: u64) -> ui.Color {
+    let n = decl.len()
+    if node >= n || node >= styles.len { return caret_ink_for_luma(0.0) }
+    if styles[node].caret_ink is .Some(c) { return c }
+    if styles[node].color is .Some(c) { return ui.Color { a: CARET_INK_ALPHA, ..c } }
+    loop (cur: u32 = node.to_u32(), steps: u64 = 0u64) {
+        if cur == ui.NO_NODE || steps >= n { break caret_ink_for_luma(0.0) }
+        let p = cur.to_u64()
+        if p >= n || p >= styles.len { break caret_ink_for_luma(0.0) }
+        if styles[p].bg is .Some(bg) && bg.a >= 0.5 {
+            let lin_y = 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b
+            break caret_ink_for_luma(lin_y)
+        }
+        continue(decl.parent[p], steps + 1u64)
+    }
+}
+
+/// Layers field chrome onto a committed frame in `shown`: widens and slides each field's shaped
+/// run by the horizontal caret scroll so Metal never pre-truncates before shifting, and emits
+/// selection/caret marks in node order without mutating `decl`. Leaves `shown.clip[i]` at its
+/// ancestor clip so outset focus rings remain visible; `encode_gpu` self-clips field text and marks.
+@budget(max_heap_allocs: 0)
+pub fn refresh_field_chrome<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fields: [ui.engine.FieldBinding], stops: [ui.authority.GlyphStop], laid: Laid, text: T, mut shown: ui.engine.Shown, eph: ui.engine.Ephemera) {
+    provide { NoHostText } { refresh_field_chrome_with(decl, fields, stops, laid, text, mut shown, eph) }
+}
+
+/// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood; do not call outside `pkg/ui`).
+@budget(max_heap_allocs: 0)
+fn refresh_field_chrome_host_text(decl: ui.engine.Decl, fields: [ui.engine.FieldBinding], stops: [ui.authority.GlyphStop], laid: Laid, text: HostText, mut shown: ui.engine.Shown, eph: ui.engine.Ephemera) needs { ui.WindowHost } {
+    provide { LiveHostText(text) } { refresh_field_chrome_with(decl, fields, stops, laid, NoText {}, mut shown, eph) }
+}
+
+/// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood; do not call outside `pkg/ui`).
+@budget(max_heap_allocs: 0)
+fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fields: [ui.engine.FieldBinding], stops: [ui.authority.GlyphStop], laid: Laid, text: T, mut shown: ui.engine.Shown, eph: ui.engine.Ephemera) needs { HostTextOps } {
+    shown.field_slides.clear()
+    shown.field_paints.clear()
+    shown.field_text.clear()
+    shown.field_preedit_node = ui.NO_NODE
+    shown.ime_cursor = ui.ImeCursor.inactive()
+    if fields.len == 0 { return }
+    let selection_color = ui.Color.srgb(88u8, 132u8, 255u8, 0.32)
+    for f in fields {
+        let i = f.node.to_u64()
+        if i >= shown.presented.len() || i >= decl.len() || i >= shown.style.len() { continue }
+        let at = shown.presented[i]
+        if !(f.kind is .SingleLine) { continue }
+        let st = shown.style[i]
+        let caret_color = field_caret_color(decl, shown.style.view_of(), i)
+        let tr = button_text_rect_in(at, st.pad, laid.is_cell_medium())
+        let value_len = f.value_len
+        let text_at = decl.text_at[i]
+        let bytes: [u8] = decl.bytes.view_of()
+        let caret_at: Option<u32> = match eph.caret {
+            .Some(c) => if c.field == f.id { .Some(c.at) } else { .None }
+            .None => .None
+        }
+        let focused = !f.read_only && eph.focus == f.id && caret_at is .Some(_)
+        let fallback: u32 = match caret_at {
+            .Some(c_at) => if focused { field_clamp_u32(c_at, value_len) } else { field_clamp_u32(f.selection.caret.to_u32(), value_len) }
+            .None => field_clamp_u32(f.selection.caret.to_u32(), value_len)
+        }
+        let anchor: u32 = match eph.selection {
+            .Some(s) => if s.field == f.id { field_clamp_u32(s.anchor, value_len) } else { fallback }
+            .None => fallback
+        }
+        let head: u32 = match eph.selection {
+            .Some(s) => if s.field == f.id { field_clamp_u32(s.head, value_len) } else { fallback }
+            .None => fallback
+        }
+        let sel_lo = clamp_field_offset(bytes, text_at, value_len, (if anchor < head { anchor } else { head }).to_u64())
+        let sel_hi = clamp_field_offset(bytes, text_at, value_len, (if anchor < head { head } else { anchor }).to_u64())
+        let pre_bytes: [u8] = eph.preedit_text()
+        let pre_info: Option<(u32, u32, u32)> = match eph.preedit {
+            .Some(p) => {
+                let plen = if focused && p.field == f.id && shown.field_preedit_node == ui.NO_NODE {
+                    field_span_avail(pre_bytes, 0u32, p.len)
+                } else { 0u32 }
+                if plen > 0u32 { .Some((plen, p.cursor_start, p.cursor_end)) } else { .None }
+            }
+            .None => .None
+        }
+        let room = if tr.w > 1.5 { tr.w - 1.5 } else { 0.0 }
+        let margin = if room * 0.2 > 14.0 { 14.0 } else if room * 0.2 > 0.0 { room * 0.2 } else { 0.0 }
+        let oy = tr.y - at.y
+        let h = if tr.h > 0.0 { tr.h } else { at.h }
+        if pre_info is .Some((plen, p_cs, p_ce)) {
+            let base = text_at.to_u64()
+            let avail = field_span_avail(bytes, text_at, value_len)
+            let lo = if sel_lo <= avail { sel_lo } else { avail }
+            let hi = if sel_hi <= avail { if sel_hi >= lo { sel_hi } else { lo } } else { avail }
+            shown.field_text.push_bytes(bytes[base..base + lo.to_u64()])
+            shown.field_text.push_bytes(pre_bytes[0u64..plen.to_u64()])
+            shown.field_text.push_bytes(bytes[base + hi.to_u64()..base + avail.to_u64()])
+            shown.field_preedit_node = f.node
+            let comp_len = field_u64_to_u32(shown.field_text.len())
+            let cs = clamp_field_offset(pre_bytes, 0u32, plen, p_cs.to_u64())
+            let ce = clamp_field_offset(pre_bytes, 0u32, plen, p_ce.to_u64())
+            let mark_hi = field_clamp_u32(lo + plen, comp_len)
+            let clause_lo = field_clamp_u32(lo + (if cs <= ce { cs } else { ce }), mark_hi)
+            let clause_hi = field_clamp_u32(lo + (if cs <= ce { ce } else { cs }), mark_hi)
+            let run_face = ui.engine.effective_face(decl.font[i], st)
+            let run_font = if run_face == decl.font[i].face { decl.font[i] } else { ui.Font { face: run_face, ..decl.font[i] } }
+            let raw_comp_w = preedit_x_at(text, run_font, shown.field_text, comp_len)
+            let ux0_raw = if lo == 0u32 { 0.0 } else if lo == comp_len { raw_comp_w } else { preedit_x_at(text, run_font, shown.field_text, lo) }
+            let raw_ux1 = if mark_hi == comp_len { raw_comp_w } else if mark_hi == lo { ux0_raw } else { preedit_x_at(text, run_font, shown.field_text, mark_hi) }
+            let ux1_raw = std.num.max<f32>(raw_ux1, ux0_raw)
+            let comp_w = std.num.max<f32>(raw_comp_w, ux1_raw)
+            let raw_cx0 = if clause_lo == lo { ux0_raw } else if clause_lo == mark_hi { ux1_raw } else { preedit_x_at(text, run_font, shown.field_text, clause_lo) }
+            let cx0_raw = field_clamp_f32(raw_cx0, ux0_raw, ux1_raw)
+            let raw_caret = if clause_hi == clause_lo { cx0_raw } else if clause_hi == mark_hi { ux1_raw } else if clause_hi == lo { ux0_raw } else { preedit_x_at(text, run_font, shown.field_text, clause_hi) }
+            let caret_x_raw = field_clamp_f32(raw_caret, cx0_raw, ux1_raw)
+            let scroll = if comp_w > room && room > 0.0 {
+                let want = caret_x_raw - room + margin
+                if want <= 0.0 { 0.0 } else if want > comp_w - room { comp_w - room } else { want }
+            } else { 0.0 }
+            let min_w = if comp_len > 0u32 && (comp_w > tr.w || scroll > 0.0) {
+                std.num.max<f32>(comp_w + 4.0, tr.w + scroll + 4.0)
+            } else { 0.0 }
+            let wide_field = min_w > tr.w
+            shown.field_slides.push(ui.engine.TextSlide { node: f.node, dx: 0.0 - scroll, dy: 0.0, fade_y: 0.0, min_w })
+            if tr.w <= 0.0 { continue }
+            let align_dx = field_align_offset(field_text_align(st, decl.font[i]), tr.w, comp_w, wide_field)
+            let ox = (tr.x - at.x) + align_dx
+            if clause_lo < clause_hi {
+                let cx0 = cx0_raw - scroll
+                let cx1 = caret_x_raw - scroll
+                if cx1 > cx0 {
+                    shown.field_paints.push(ui.engine.PaintAt {
+                        node: f.node
+                        mark: ui.PaintRect { at: ui.Rect.new(ox + cx0, oy, cx1 - cx0, h), fill: selection_color }
+                    })
+                }
+            }
+            let ux0 = ux0_raw - scroll
+            let ux1 = ux1_raw - scroll
+            let uh = if h < 1.5 { h } else { 1.5 }
+            let uy = oy + (if h > uh { h - uh } else { 0.0 })
+            if ux1 > ux0 && uh > 0.0 {
+                shown.field_paints.push(ui.engine.PaintAt {
+                    node: f.node
+                    mark: ui.PaintRect { at: ui.Rect.new(ox + ux0, uy, ux1 - ux0, uh), fill: caret_color }
+                    caret_ink: true
+                })
+            }
+            let raw_cx = ox + (caret_x_raw - scroll)
+            let cx = if at.w >= 1.5 && raw_cx > at.w - 1.5 { at.w - 1.5 } else if raw_cx < 0.0 { 0.0 } else { raw_cx }
+            if clause_lo == clause_hi {
+                shown.field_paints.push(ui.engine.PaintAt {
+                    node: f.node
+                    mark: ui.PaintRect { at: ui.Rect.new(cx, oy, 1.5, h), fill: caret_color }
+                    caret_ink: true
+                })
+            }
+            let u16_lo = ui.edit_utf16(bytes, text_at.to_u64(), lo.to_u64(), lo.to_u64())
+            let u16_hi = if lo == hi { u16_lo } else { ui.edit_utf16(bytes, text_at.to_u64(), hi.to_u64(), hi.to_u64()) }
+            shown.ime_cursor = ui.ImeCursor.at(ui.Rect.new(at.x + cx, at.y + oy, 1.5, h), u16_lo, u16_hi)
+            continue
+        }
+        let line_w = field_line_width(decl, laid, f, stops)
+        let caret_x_raw = field_x_at(bytes, text_at, value_len, stops, f.first_stop, f.stop_count, head, line_w, 0.0)
+        let scroll = if focused && line_w > room && room > 0.0 {
+            let want = caret_x_raw - room + margin
+            if want <= 0.0 { 0.0 } else if want > line_w - room { line_w - room } else { want }
+        } else { 0.0 }
+        let min_w = if value_len > 0u32 && (line_w > tr.w || scroll > 0.0) {
+            std.num.max<f32>(line_w + 4.0, tr.w + scroll + 4.0)
+        } else { 0.0 }
+        let wide_field = min_w > tr.w
+        shown.field_slides.push(ui.engine.TextSlide { node: f.node, dx: 0.0 - scroll, dy: 0.0, fade_y: 0.0, min_w })
+        if !focused || (value_len == 0u32 && tr.w <= 0.0) { continue }
+        let align_dx = field_align_offset(field_text_align(st, decl.font[i]), tr.w, line_w, wide_field)
+        let ox = (tr.x - at.x) + align_dx
+        if anchor != head {
+            let ax = field_x_at(bytes, text_at, value_len, stops, f.first_stop, f.stop_count, anchor, line_w, scroll)
+            let hx = field_x_at(bytes, text_at, value_len, stops, f.first_stop, f.stop_count, head, line_w, scroll)
+            let x0 = if ax < hx { ax } else { hx }
+            let w = if ax < hx { hx - ax } else { ax - hx }
+            if w > 0.0 {
+                shown.field_paints.push(ui.engine.PaintAt {
+                    node: f.node
+                    mark: ui.PaintRect { at: ui.Rect.new(ox + x0, oy, w, h), fill: selection_color }
+                })
+            }
+        }
+        let raw_cx = ox + field_x_at(bytes, text_at, value_len, stops, f.first_stop, f.stop_count, head, line_w, scroll)
+        let cx = if at.w >= 1.5 && raw_cx > at.w - 1.5 { at.w - 1.5 } else if raw_cx < 0.0 { 0.0 } else { raw_cx }
+        shown.field_paints.push(ui.engine.PaintAt {
+            node: f.node
+            mark: ui.PaintRect { at: ui.Rect.new(cx, oy, 1.5, h), fill: caret_color }
+            caret_ink: true
+        })
+        let u16_lo = ui.edit_utf16(bytes, text_at.to_u64(), sel_lo.to_u64(), sel_lo.to_u64())
+        let u16_hi = if sel_lo == sel_hi { u16_lo } else { ui.edit_utf16(bytes, text_at.to_u64(), sel_hi.to_u64(), sel_hi.to_u64()) }
+        shown.ime_cursor = ui.ImeCursor.at(ui.Rect.new(at.x + cx, at.y + oy, 1.5, h), u16_lo, u16_hi)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn field_text_span(decl: ui.engine.Decl, field: ui.Id) -> Option<(u32, u32)> {
+    let .Some(node) = decl.find(field) else { return .None }
+    let has_field = false
+    let has_mark = false
+    let mat: u32 = 0u32
+    let mlen: u32 = 0u32
+    for mk in decl.marks {
+        if mk.node != node { continue }
+        if mk.field_label is .Some(_) { has_field = true; mat = mk.value_at; mlen = mk.value_len }
+        else if mk.value_len > 0u32 { has_mark = true; mat = mk.value_at; mlen = mk.value_len }
+    }
+    if has_field || has_mark {
+        .Some((mat, mlen))
+    } else {
+        let i = node.to_u64()
+        .Some((decl.text_at[i], decl.text_len[i]))
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn current_field<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> Option<FieldBinding> {
+    if w.staged {
+        for f in w.draft.fields { if f.id == id { return .Some(f) } }
+    } else {
+        for f in w.slab.v.fields { if f.id == id { return .Some(f) } }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+fn current_span<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<(u32, u32)> {
+    if w.staged { field_text_span(w.draft.decl, field) } else { field_text_span(w.slab.v.decl, field) }
+}
+
+@budget(max_heap_allocs: 0)
+fn focused_single_field<Msg>(w: ui.Scene<Msg>) -> Option<FieldBinding> {
+    let .Some(caret) = w.eph.caret else { return .None }
+    let .Some(f) = current_field(w, caret.field) else { return .None }
+    if f.kind is .SingleLine && !f.read_only { .Some(f) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+fn input_selection<Msg>(w: ui.Scene<Msg>, field: ui.Id, f: FieldBinding) -> ui.FieldSelection {
+    match w.eph.selection {
+        .Some(sel) => if sel.field == field { ui.FieldSelection { anchor: sel.anchor.to_u64(), caret: sel.head.to_u64() } } else { f.selection }
+        .None => match w.eph.caret {
+            .Some(c) => if c.field == field { ui.FieldSelection { anchor: c.at.to_u64(), caret: c.at.to_u64() } } else { f.selection }
+            .None => f.selection
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn sync_field_eph<Msg>(mut w: ui.Scene<Msg>, field: ui.Id, sel: ui.FieldSelection) -> bool {
+    if sel.anchor == sel.caret { w.eph.caret_to(field, field_u64_to_u32(sel.caret)) }
+    else { w.eph.select(field, field_u64_to_u32(sel.anchor), field_u64_to_u32(sel.caret)) }
+}
+
+@budget(max_heap_allocs: 0)
+fn field_owner<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> ui.authority.Owner {
+    if w.authority.right(id.bits) is .Some(r) { r.target.owner }
+    else { w.eph.focus_owner ?? ui.authority.Owner { key: id.bits, gen: 0 } }
+}
+
+@budget(max_heap_allocs: 0)
+fn clamp_field_selection<Msg>(w: ui.Scene<Msg>, field: ui.Id, sel: ui.FieldSelection) -> ui.FieldSelection {
+    let .Some(span) = current_span(w, field) else { return sel }
+    let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
+    let anchor = clamp_field_offset(bytes, span.0, span.1, sel.anchor).to_u64()
+    let caret = clamp_field_offset(bytes, span.0, span.1, sel.caret).to_u64()
+    ui.FieldSelection { anchor, caret }
+}
+
+@budget(max_heap_allocs: 0)
+fn ack_declared_selection<Msg>(mut w: ui.Scene<Msg>, owner: ui.authority.Owner, f: FieldBinding) {
+    w.eph.declared_selection = .Some(DeclaredSelection {
+        owner, text_rev: f.text_rev, anchor: f.selection.anchor, caret: f.selection.caret
+    })
+}
+
+@budget(max_heap_allocs: 0)
+fn field_busy_local<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> bool {
+    let captured = w.eph.press == id
+        || (w.eph.grip is .Some(g) && g.target.owner.key == id.bits)
+    let composing = w.eph.preedit is .Some(p) && p.field == id
+    captured || composing
+}
+
+/// Applies a selection-only model request once pointer capture and IME preedit have ended.
+@budget(max_heap_allocs: 0)
+fn flush_deferred_selection<Msg>(mut w: ui.Scene<Msg>) -> bool {
+    let .Some(def) = w.eph.deferred_selection else { return false }
+    let id = w.eph.focus
+    if id.is_none() || def.owner.key != id.bits {
+        w.eph.deferred_selection = .None
+        return false
+    }
+    if field_busy_local(w, id) { return false }
+    w.eph.deferred_selection = .None
+    let .Some(f) = current_field(w, id) else { return false }
+    if !(f.kind is .SingleLine) || f.read_only { return false }
+    if field_owner(w, id) != def.owner || f.text_rev != def.text_rev { return false }
+    let clamped = clamp_field_selection(w, id, ui.FieldSelection { anchor: def.anchor, caret: def.caret })
+    sync_field_eph(mut w, id, clamped)
+}
+
+/// Compares the focused field's fresh declared selection against the last acknowledged
+/// model declaration. Preserves local caret/selection, drag capture, and IME preedit when
+/// the binding is unchanged; defers conflicting selection-only updates during capture or
+/// composition; and on text revision replacement cancels active preedit once, clears stale
+/// ranges, and clamps to the new grapheme boundaries.
+@budget(max_heap_allocs: 0)
+fn reconcile_field_selection<Msg>(mut w: ui.Scene<Msg>) -> bool {
+    let id = w.eph.focus
+    if id.is_none() { return false }
+    let .Some(f) = current_field(w, id) else { return false }
+    if !(f.kind is .SingleLine) { return false }
+    if f.read_only {
+        let changed = false
+        if w.eph.caret is .Some(c) && c.field == id { w.eph.caret = .None; changed = true }
+        if w.eph.selection is .Some(sel) && sel.field == id { w.eph.selection = .None; changed = true }
+        if w.eph.declared_selection is .Some(_) { w.eph.declared_selection = .None; changed = true }
+        if w.eph.deferred_selection is .Some(_) { w.eph.deferred_selection = .None; changed = true }
+        if w.eph.preedit is .Some(p) && p.field == id && w.eph.cancel_preedit() { changed = true }
+        return changed
+    }
+    let owner = field_owner(w, id)
+    let next = DeclaredSelection {
+        owner, text_rev: f.text_rev, anchor: f.selection.anchor, caret: f.selection.caret
+    }
+    match w.eph.declared_selection {
+        .None => {
+            if !(w.eph.caret is .Some(c) && c.field == id) {
+                place_field_focus(mut w, id)
+            } else {
+                w.eph.declared_selection = .Some(next)
+                false
+            }
+        }
+        .Some(prev) => {
+            if prev.owner != owner {
+                w.eph.declared_selection = .Some(next)
+                w.eph.deferred_selection = .None
+                return false
+            }
+            if prev == next {
+                return flush_deferred_selection(mut w)
+            }
+            if prev.text_rev != next.text_rev {
+                let canceled = if w.eph.preedit is .Some(p) && p.field == id {
+                    w.eph.cancel_preedit()
+                } else { false }
+                w.eph.declared_selection = .Some(next)
+                w.eph.deferred_selection = .None
+                let clamped = clamp_field_selection(w, id, f.selection)
+                let moved = sync_field_eph(mut w, id, clamped)
+                return canceled || moved
+            }
+            w.eph.declared_selection = .Some(next)
+            if field_busy_local(w, id) {
+                w.eph.deferred_selection = .Some(next)
+                return false
+            }
+            w.eph.deferred_selection = .None
+            let clamped = clamp_field_selection(w, id, f.selection)
+            sync_field_eph(mut w, id, clamped)
+        }
+    }
+}
+
+/// Prepared single-line field edit paired with the focus owner and selection snapshot captured
+/// before `Scene.edit_field_with` runs, so callers can mirror the resulting caret afterwards.
+struct PendingField {
+    field: ui.Id
+    change: ui.FieldChange
+    owner_before: ui.authority.Owner
+    prev_decl: Option<DeclaredSelection>
+}
+
+/// Result of preparing an IME or text commit: `pending` holds the edit to dispatch, and `had`
+/// records whether a prior preedit or deferred selection already changed visual state.
+struct CommitPrep {
+    pending: Option<PendingField>
+    had: bool
+}
+
+/// Builds one `PendingField` stamped with the field's text revision.
+fn field_change_at<Msg>(w: ui.Scene<Msg>,
+    field: ui.Id, operation: ui.FieldOperation, move text: str, sel: ui.FieldSelection, rev: u64) -> PendingField {
+    PendingField {
+        field
+        change: ui.FieldChange {
+            operation
+            selection: sel
+            text: move text
+            time_ns: w.now_ns
+            basis: .Some(rev)
+        }
+        owner_before: field_owner(w, field)
+        prev_decl: w.eph.declared_selection
+    }
+}
+
+/// Mirrors an accepted direct `Scene.edit_field` `.Select` on an engine-held field back into
+/// ephemera (even when declared selection did not change after a local caret move), deferring
+/// while pointer capture or IME composition is active.
+@budget(max_heap_allocs: 0)
+fn mirror_direct_field_selection<Msg>(mut w: ui.Scene<Msg>, field: ui.Id, owner_before: ui.authority.Owner) {
+    if w.eph.focus != field || field_owner(w, field) != owner_before { return }
+    let .Some(fresh) = current_field(w, field) else { return }
+    if !(fresh.kind is .SingleLine) || fresh.read_only { return }
+    let next = DeclaredSelection {
+        owner: owner_before
+        text_rev: fresh.text_rev
+        anchor: fresh.selection.anchor
+        caret: fresh.selection.caret
+    }
+    w.eph.declared_selection = .Some(next)
+    if field_busy_local(w, field) {
+        w.eph.deferred_selection = .Some(next)
+        return
+    }
+    w.eph.deferred_selection = .None
+    let _ = sync_field_eph(mut w, field, clamp_field_selection(w, field, fresh.selection))
+}
+
+/// Mirrors the app's resulting selection into the window's caret after an accepted field edit
+/// if the same focused owner remains active.
+fn finish_field_change<Msg>(mut w: ui.Scene<Msg>, field: ui.Id, operation: ui.FieldOperation,
+    owner_before: ui.authority.Owner, prev_decl: Option<DeclaredSelection>) {
+    if w.eph.focus != field || field_owner(w, field) != owner_before { return }
+    if current_field(w, field) is .Some(fresh) {
+        if !(fresh.kind is .SingleLine) || fresh.read_only { return }
+        let next = DeclaredSelection {
+            owner: owner_before
+            text_rev: fresh.text_rev
+            anchor: fresh.selection.anchor
+            caret: fresh.selection.caret
+        }
+        let changed = match prev_decl {
+            .Some(d) => d != next
+            .None => true
+        }
+        if changed || operation is .Select {
+            w.eph.declared_selection = .Some(next)
+            w.eph.deferred_selection = .None
+            let _ = sync_field_eph(mut w, field, clamp_field_selection(w, field, fresh.selection))
+        }
+    }
+}
+
+fn field_change<Msg>(mut w: ui.Scene<Msg>,
+    field: ui.Id, operation: ui.FieldOperation, move text: str) -> Option<PendingField> {
+    // Non-composed edits after IME cancellation flush any deferred selection before reading
+    // `input_selection`; composed commits keep the pre-commit caret, and active capture/preedit
+    // is still guarded inside `flush_deferred_selection`.
+    if !(operation is ui.FieldOperation.Commit) {
+        let _ = flush_deferred_selection(mut w)
+    }
+    let .Some(f) = current_field(w, field) else { return .None }
+    let sel = input_selection(w, field, f)
+    .Some(field_change_at(w, field, operation, move text, sel, f.text_rev))
+}
+
+fn field_type<Msg>(mut w: ui.Scene<Msg>, field: ui.Id, move text: str) -> Option<PendingField> {
+    field_change(mut w, field, ui.FieldOperation.Type, move text)
+}
+
+/// Deletes one `unit` before (or after) the caret, or the selection when there is one. A word or
+/// line deletion is sent as a Backspace/ForwardDelete over the exact range it removes, so every
+/// `FieldChange` consumer applies it the way it already applies a selection delete.
+fn delete_field<Msg>(mut w: ui.Scene<Msg>, field: ui.Id, forward: bool, unit: ui.CaretUnit) -> Option<PendingField> {
+    let op = if forward { ui.FieldOperation.ForwardDelete } else { ui.FieldOperation.Backspace }
+    let _ = flush_deferred_selection(mut w)
+    let .Some(f) = current_field(w, field) else { return .None }
+    let sel = input_selection(w, field, f)
+    if unit is .Grapheme || sel.anchor != sel.caret { return field_change(mut w, field, op, "") }
+    let .Some(span) = current_span(w, field) else { return .None }
+    let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
+    let avail = field_span_avail(bytes, span.0, span.1).to_u64()
+    let caret = ui.edit_snap(bytes, span.0.to_u64(), avail, sel.caret)
+    let to = ui.edit_step(bytes, span.0.to_u64(), avail, caret, forward, unit)
+    if to == caret { return .None }
+    .Some(field_change_at(w, field, op, "", ui.FieldSelection { anchor: caret, caret: to }, f.text_rev))
+}
+
+fn field_select_all<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<PendingField> {
+    let .Some(f) = current_field(w, field) else { return .None }
+    let all = ui.FieldSelection { anchor: 0u64, caret: f.value_len.to_u64() }
+    .Some(field_change_at(w, field, ui.FieldOperation.Select, "", all, f.text_rev))
+}
+
+fn field_undo<Msg>(mut w: ui.Scene<Msg>, field: ui.Id, redo: bool) -> Option<PendingField> {
+    let op = if redo { ui.FieldOperation.Redo } else { ui.FieldOperation.Undo }
+    field_change(mut w, field, op, "")
+}
+
+fn field_selection_text<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<str> {
+    let .Some(f) = current_field(w, field) else { return .None }
+    let sel = input_selection(w, field, f)
+    let .Some(span) = current_span(w, field) else { return .None }
+    let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
+    let a = clamp_field_offset(bytes, span.0, span.1, sel.anchor).to_u64()
+    let b = clamp_field_offset(bytes, span.0, span.1, sel.caret).to_u64()
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    if hi <= lo { return .None }
+    let base = span.0.to_u64()
+    .Some(std.text.from_utf8_lossy(bytes[base + lo..base + hi]))
+}
+
+pub fn host_clipboard_read(host: u64) -> Option<str> needs { ui.WindowHost } {
+    if host == 0u64 { return .None }
+    provide { std.mem.Arena } {
+        let empty: [u8] = std.slice.new<u8>(0, 0)
+        let n = ui.WindowHost.clipboard_read(host, mut empty)
+        if n == 0u64 || n > ui.FIELD_HISTORY_BYTES { return .None }
+        let out: [u8] = std.slice.new<u8>(n, 0)
+        let got = ui.WindowHost.clipboard_read(host, mut out)
+        // Reject empty, oversized, or truncated reads if the clipboard changed between calls.
+        if got != n { return .None }
+        .Some(std.text.from_utf8_lossy(out[0u64..n]))
+    }
+}
+
+pub fn host_clipboard_write(host: u64, text: str) -> bool needs { ui.WindowHost } {
+    if host == 0u64 { return false }
+    let bytes = std.bytes.of_str(text)
+    ui.WindowHost.clipboard_write(host, bytes.view_of()) == 1u64
+}
+
+fn host_write_selection<Msg>(mut w: ui.Scene<Msg>, host: u64, id: ui.Id) -> ui.HostClip needs { ui.WindowHost } {
+    let _ = flush_deferred_selection(mut w)
+    let .Some(r) = w.field_route(id) else { return .Rejected }
+    if !(r.kind is .SingleLine) { return .Rejected }
+    let .Some(sel_text) = field_selection_text(w, id) else { return .Rejected }
+    if !host_clipboard_write(host, sel_text) { return .Rejected }
+    w.clipboard = move sel_text
+    w.clipboard_dirty = false
+    .Wrote
+}
+
+pub fn sync_field_clipboard_in<Msg>(mut w: ui.Scene<Msg>, host: u64, ev: ui.engine.HostEvent) needs { ui.WindowHost } {
+    w.host_clip = .Local
+    if host == 0u64 { return }
+    let raw = if ev.kind == ui.engine.EV_KEY { ev.a } else if ev.kind == ui.engine.EV_TEXT { ev.b } else { return }
+    if raw <= 0 { return }
+    let mods = ui.engine.mac_mods(ev.mods)
+    if !mods.cmd || mods.opt || mods.ctrl || mods.shift { return }
+    if ui.bound_key_slot(w, ui.engine.mac_key(raw), mods) is .Some(_) { return }
+    let .Some(f) = focused_single_field(w) else { return }
+    let ch = if raw >= 65 && raw <= 90 { raw + 32 } else { raw }
+    if ch == 118 {
+        w.clipboard_dirty = false
+        match host_clipboard_read(host) {
+            .Some(sys_text) => { w.clipboard = move sys_text; w.host_clip = .Read }
+            .None => { w.clipboard = ""; w.host_clip = .Rejected }
+        }
+    } else if ch == 99 || ch == 120 {
+        w.host_clip = host_write_selection(mut w, host, f.id)
+    }
+}
+
+/// Flushes once to the host clipboard and always clears `clipboard_dirty`: `WindowHost` has no
+/// clipboard change counter, so retrying later could overwrite newer clipboard data or keep allocating.
+pub fn sync_field_clipboard_out<Msg>(mut w: ui.Scene<Msg>, host: u64) needs { ui.WindowHost } {
+    w.host_clip = .Local
+    if !w.clipboard_dirty { return }
+    w.clipboard_dirty = false
+    if host != 0u64 && w.clipboard.len > 0u64 {
+        let _ = host_clipboard_write(host, w.clipboard)
+    }
+}
+
+fn field_copy<Msg>(mut w: ui.Scene<Msg>, field: ui.Id) -> bool {
+    let gate = w.host_clip
+    w.host_clip = .Local
+    if gate is .Wrote { return true }
+    if gate is .Rejected { return false }
+    let _ = flush_deferred_selection(mut w)
+    let .Some(text) = field_selection_text(w, field) else { return false }
+    w.clipboard = move text
+    w.clipboard_dirty = true
+    true
+}
+
+fn field_cut<Msg>(mut w: ui.Scene<Msg>, field: ui.Id) -> Option<PendingField> {
+    let gate = w.host_clip
+    w.host_clip = .Local
+    if gate is .Rejected { return .None }
+    if !(gate is .Wrote) {
+        let _ = flush_deferred_selection(mut w)
+        let .Some(text) = field_selection_text(w, field) else { return .None }
+        w.clipboard = move text
+        w.clipboard_dirty = true
+    }
+    field_change(mut w, field, ui.FieldOperation.Cut, "")
+}
+
+fn field_paste<Msg>(mut w: ui.Scene<Msg>, field: ui.Id) -> Option<PendingField> {
+    let gate = w.host_clip
+    w.host_clip = .Local
+    if gate is .Rejected || w.clipboard.len == 0 { return .None }
+    let clean = ui.field_single_line(w.clipboard)
+    if clean.len == 0u64 { return .None }
+    field_change(mut w, field, ui.FieldOperation.Paste, move clean)
+}
+
+/// Normalizes `text` using `ui.field_single_line` rules while remapping UTF-8 byte offsets
+/// `cursor_start` and `cursor_end` into the cleaned text (snapping mid-scalar offsets down).
+priv fn field_single_line_with_cursors(text: str, cursor_start: u32, cursor_end: u32) -> (str, u32, u32) {
+    let out: str = ""
+    std.text.reserve(mut out, text.len)
+    let raw_s = cursor_start.to_u64()
+    let raw_e = cursor_end.to_u64()
+    let map_s: u64 = 0u64
+    let map_e: u64 = 0u64
+    let at: u64 = 0u64
+    let cr = false
+    while at < text.len {
+        let c = std.text.decode_char(text, at)
+        at += c.len
+        if c.c == '\n' && cr {
+            cr = false
+            continue
+        }
+        cr = c.c == '\r'
+        if cr || c.c == '\n' || c.c == '\t' || c.c == 0x2028 || c.c == 0x2029 || c.c == 0x85 {
+            out.push(" ")
+        } else if c.c >= 32 && (c.c < 127 || c.c >= 160) {
+            out.push_char(c.c)
+        }
+        if at <= raw_s { map_s = out.len }
+        if at <= raw_e { map_e = out.len }
+    }
+    (move out, field_u64_to_u32(map_s), field_u64_to_u32(map_e))
+}
+
+fn field_preedit<Msg>(mut w: ui.Scene<Msg>, text: str, cursor_start: u32, cursor_end: u32) -> bool {
+    let .Some(f) = focused_single_field(w) else { return false }
+    let (clean, cs, ce) = field_single_line_with_cursors(text, cursor_start, cursor_end)
+    if clean.len == 0u64 {
+        return w.eph.clear_preedit()
+    }
+    let bytes = std.bytes.of_str(clean)
+    w.eph.set_preedit(f.id, bytes.view_of(), cs, ce)
+}
+
+fn field_commit<Msg>(mut w: ui.Scene<Msg>, text: str, composed: bool) -> CommitPrep {
+    let .Some(f) = focused_single_field(w) else { return CommitPrep { pending: .None, had: false } }
+    let field = f.id
+    let (had, pre) = w.eph.take_commit_preedit(field)
+    let clean = ui.field_single_line(text)
+    if clean.len == 0u64 {
+        let flushed = flush_deferred_selection(mut w)
+        return CommitPrep { pending: .None, had: had || flushed }
+    }
+    let op = if composed || pre { ui.FieldOperation.Commit } else { ui.FieldOperation.Type }
+    let pending = field_change(mut w, field, op, move clean)
+    if pending is .None {
+        let flushed = flush_deferred_selection(mut w)
+        return CommitPrep { pending: .None, had: had || flushed }
+    }
+    CommitPrep { pending: move pending, had }
+}
+
+@budget(max_heap_allocs: 0)
+fn place_field_focus<Msg>(mut w: ui.Scene<Msg>, id: ui.Id) -> bool {
+    let .Some(f) = current_field(w, id) else { return false }
+    if !(f.kind is .SingleLine) || f.read_only { return false }
+    let owner = field_owner(w, id)
+    w.eph.focus_owner = .Some(owner)
+    ack_declared_selection(mut w, owner, f)
+    w.eph.deferred_selection = .None
+    sync_field_eph(mut w, id, clamp_field_selection(w, id, f.selection))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn field_hit_clusters(bytes: [u8], span: (u32, u32), local_x: f32, width: f32) -> u32 {
+    let avail = field_span_avail(bytes, span.0, span.1).to_u64()
+    if avail == 0u64 || local_x <= 0.0 { return 0u32 }
+    let base = span.0.to_u64()
+    let limit = base + avail
+    let total = field_cluster_pos(bytes, span.0, span.1, span.1).1
+    if total == 0u64 || !(width > 0.0) { return 0u32 }
+    let best_off = 0u32
+    let best_d = local_x
+    let p = base
+    let ix: u64 = 0u64
+    while p < limit {
+        let x = (ix.to_f64() / total.to_f64()).to_f32() * width
+        let d = std.f32.abs(local_x - x)
+        if d < best_d { best_d = d; best_off = (p - base).to_u32() }
+        let next = ui.next_utf8_cluster(bytes, p, limit)
+        p = if next > p { next } else { p + 1u64 }
+        ix += 1u64
+    }
+    if std.f32.abs(local_x - width) < best_d { best_off = avail.to_u32() }
+    best_off
+}
+
+/// Advances `cursor` through `shown.field_slides` (emitted in ascending node order by
+/// `refresh_field_chrome`) to return `(dx, min_w)` for `row`, or `(0.0, 0.0)` if absent.
+/// Resets only when a caller moves backwards past an already-consumed slide.
+@budget(max_heap_allocs: 0)
+fn field_slide_info(shown: ui.engine.Shown, row: u64, mut cursor: u64) -> (f32, f32) {
+    let n = shown.field_slides.len()
+    if cursor > n { cursor = n }
+    if cursor > 0u64 && shown.field_slides[cursor - 1u64].node.to_u64() >= row { cursor = 0u64 }
+    while cursor < n && shown.field_slides[cursor].node.to_u64() < row { cursor += 1u64 }
+    if cursor < n && shown.field_slides[cursor].node.to_u64() == row {
+        let s = shown.field_slides[cursor]
+        cursor += 1u64
+        return (s.dx, s.min_w)
+    }
+    (0.0, 0.0)
+}
+
+/// `pos` clamped into the field's span of `bytes` and snapped down to a grapheme boundary.
+@budget(max_heap_allocs: 0)
+priv fn clamp_field_offset(bytes: [u8], at: u32, len: u32, pos: u64) -> u32 {
+    ui.edit_snap(bytes, at.to_u64(), field_span_avail(bytes, at, len).to_u64(), pos).to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+fn prior_field_sel<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> Option<ui.FieldSelection> {
+    if id.is_none() { return .None }
+    let f = current_field(w, id)?
+    if !(f.kind is .SingleLine) { return .None }
+    let raw = input_selection(w, id, f)
+    let .Some(span) = current_span(w, id) else { return .Some(f.selection) }
+    let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
+    let anchor = clamp_field_offset(bytes, span.0, span.1, raw.anchor).to_u64()
+    let caret = clamp_field_offset(bytes, span.0, span.1, raw.caret).to_u64()
+    .Some(ui.FieldSelection { anchor, caret })
+}
+
+/// Hit-tests a pointer press against the confirmed `FieldRoute` and `DisplayedField`
+/// only when the displayed text revision matches the live field revision. When the
+/// displayed text revision is stale, rejects the stale coordinate hit and preserves
+/// the live selection rather than mixing confirmed geometry with unconfirmed glyphs.
+@budget(max_heap_allocs: 0)
+fn place_field_hit<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, x: f32, keep: Option<ui.FieldSelection>) -> bool {
+    let .Some(f) = current_field(w, id) else { return false }
+    if !(f.kind is .SingleLine) || f.read_only { return false }
+    let owner = field_owner(w, id)
+    let acquiring = match w.eph.declared_selection {
+        .Some(d) => d.owner != owner
+        .None => true
+    }
+    if acquiring { ack_declared_selection(mut w, owner, f) }
+    w.eph.focus_owner = .Some(owner)
+    w.eph.deferred_selection = .None
+    let canceled = if w.eph.preedit is .Some(p) && p.field == id { w.eph.cancel_preedit() } else { false }
+    let fallback = keep ?? f.selection
+    let .Some(route) = w.pointer_field_route(id) else { return sync_field_eph(mut w, id, fallback) || canceled }
+    if !(route.kind is .SingleLine) { return canceled }
+    let .Some(df) = w.pointer_displayed_field(route.target) else { return sync_field_eph(mut w, id, fallback) || canceled }
+    if route.text_rev != f.text_rev {
+        return sync_field_eph(mut w, id, fallback) || canceled
+    }
+    let tr = df.text_rect
+    let base_x = (x - tr.x) - df.slide_dx
+    let rstops: [ui.authority.GlyphStop] = if w.routing.pointer_frozen { w.routing.pointer_routes.stops.view_of() } else { w.latch.routes().stops.view_of() }
+    if field_stops_valid(rstops, route.first_stop, route.stop_count) {
+        let line_w = if df.value_len == 0u32 { 0.0 } else { field_stops_width(rstops, route.first_stop, route.stop_count) }
+        let local = base_x - field_align_offset(df.align, tr.w, line_w, df.wide_field)
+        let off = if df.value_len == 0u32 { 0u32 } else { field_hit_stops(rstops, route.first_stop, route.stop_count, local) }
+        return sync_field_eph(mut w, id, ui.FieldSelection { anchor: off.to_u64(), caret: off.to_u64() }) || canceled
+    }
+    let .Some(span) = current_span(w, id) else { return sync_field_eph(mut w, id, fallback) || canceled }
+    if span.1 != df.value_len { return sync_field_eph(mut w, id, fallback) || canceled }
+    let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
+    let total = if span.1 == 0u32 { 0.0 } else { df.line_w }
+    let local = base_x - field_align_offset(df.align, tr.w, total, df.wide_field)
+    let off = field_hit_clusters(bytes, span, local, total)
+    sync_field_eph(mut w, id, ui.FieldSelection { anchor: off.to_u64(), caret: off.to_u64() }) || canceled
+}
+
+@budget(max_heap_allocs: 0)
+fn active_sel_bounds(eph: ui.engine.Ephemera, field: ui.Id, avail: u32) -> Option<(u32, u32)> {
+    let .Some(sel) = eph.selection else { return .None }
+    if sel.field != field { return .None }
+    let a = field_clamp_u32(sel.anchor, avail)
+    let h = field_clamp_u32(sel.head, avail)
+    if a == h { .None } else if a < h { .Some((a, h)) } else { .Some((h, a)) }
+}
+
+/// Moves the focused field's caret one `unit` left or right through the shared `ui.edit_step`
+/// core; `shift` extends the selection from its anchor, and a plain grapheme step first
+/// collapses a selection to its edge.
+@budget(max_heap_allocs: 0)
+fn step_caret_key<Msg>(mut w: ui.Scene<Msg>, unit: ui.CaretUnit, go_right: bool, shift: bool) -> ui.engine.FrameKind {
+    let .Some(value) = w.eph.caret else { return ui.engine.FrameKind.Idle }
+    // A moving `View.spring` asks for a rebuild every frame but changes no text.
+    let stale = w.pending is .Rebuild { cause } && !(cause is .Motion)
+    if (w.latch.routes().stamp.rev != w.routing.revision || stale) && !w.staged { return .Idle }
+    if w.authority.right(value.field.bits) is .Some(_) && w.field_route(value.field) is .None { return .Idle }
+    let .Some(span) = current_span(w, value.field) else { return ui.engine.FrameKind.Idle }
+    let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
+    let avail = field_span_avail(bytes, span.0, span.1)
+    let caret = field_clamp_u32(value.at, avail)
+    let next = ui.edit_step(bytes, span.0.to_u64(), avail.to_u64(), caret.to_u64(), go_right, unit).to_u32()
+    if shift {
+        let anchor: u32 = match w.eph.selection {
+            .Some(sel) => if sel.field == value.field { field_clamp_u32(sel.anchor, avail) } else { caret }
+            .None => caret
+        }
+        let moved = if next == anchor { w.eph.caret_to(value.field, next) } else { w.eph.select(value.field, anchor, next) }
+        if moved { .Paint } else { .Idle }
+    } else {
+        let target = match active_sel_bounds(w.eph, value.field, avail) {
+            .Some(bounds) => if !(unit is .Grapheme) { next } else if go_right { bounds.1 } else { bounds.0 }
+            .None => next
+        }
+        if w.eph.caret_to(value.field, target) { .Paint } else { .Idle }
+    }
+}
+
+/// Escape collapses a focused field's selection onto its caret; with none it does nothing.
+@budget(max_heap_allocs: 0)
+fn collapse_field_selection<Msg>(mut w: ui.Scene<Msg>) -> ui.engine.FrameKind {
+    let .Some(value) = w.eph.caret else { return ui.engine.FrameKind.Idle }
+    let .Some(sel) = w.eph.selection else { return ui.engine.FrameKind.Idle }
+    if sel.field != value.field || sel.anchor == sel.head { return .Idle }
+    if w.eph.caret_to(value.field, sel.head) { .Paint } else { .Idle }
+}

@@ -1,0 +1,180 @@
+/// Pure headless tooltip delay/cooldown state machine and configurable high-contrast tooltip overlay.
+///
+/// Complements the lightweight decorative `ui.kit.tooltip` helper in `feedback.blood` without
+/// duplicating its symbol: [[tooltip_with]] adds a visibility gate, [[TooltipConfig]], high-contrast
+/// inverted theme styling, and a `View.describe` accessibility description.
+namespace ui.kit
+
+/// Default hover delay before a cold tooltip opens, in milliseconds.
+pub const DEFAULT_TOOLTIP_OPEN_DELAY_MS: u32 = 450u32
+/// Default warm cooldown window after leaving a visible tooltip, in milliseconds.
+pub const DEFAULT_TOOLTIP_COOLDOWN_MS: u32 = 300u32
+/// Default maximum width for [[tooltip_with]], in points.
+pub const DEFAULT_TOOLTIP_MAX_WIDTH: f32 = 240.0
+
+priv const TOOLTIP_RADIUS: f32 = 5.0
+priv const TOOLTIP_BORDER_ALPHA: f32 = 0.50
+priv const TOOLTIP_SHADOW_BLUR: f32 = 8.0
+priv const TOOLTIP_SHADOW_DY: f32 = 2.0
+priv const TOOLTIP_SHADOW_ALPHA: f32 = 0.22
+priv const TOOLTIP_ENTER_DY: f32 = 2.0
+priv const TOOLTIP_FONT_PT: f32 = 11.0
+
+/// Pure headless hover delay and warm cooldown state machine for a tooltip.
+@derive(Copy, Eq, Hash, Show)
+pub enum TooltipState {
+    Hidden
+    HoverDelay { elapsed_ms: u32 }
+    Visible
+    Cooldown { elapsed_ms: u32 }
+}
+
+impl std.Default for ui.kit.TooltipState {
+    fn default() -> ui.kit.TooltipState { ui.kit.TooltipState.Hidden }
+}
+
+/// Configuration for [[TooltipState]] timing and [[tooltip_with]] presentation.
+///
+/// Non-positive or non-finite `max_width` leaves width unconstrained.
+@derive(Copy, Eq, Show)
+pub struct TooltipConfig {
+    pub open_delay_ms: u32 = DEFAULT_TOOLTIP_OPEN_DELAY_MS
+    pub cooldown_ms: u32 = DEFAULT_TOOLTIP_COOLDOWN_MS
+    pub max_width: f32 = DEFAULT_TOOLTIP_MAX_WIDTH
+    pub side: PopoverSide = .Top
+}
+
+/// Returns a new hidden [[TooltipState]].
+pub fn TooltipState.new() -> TooltipState {
+    TooltipState.Hidden
+}
+
+/// Returns `true` when the tooltip should be displayed.
+pub fn TooltipState.is_visible(s: TooltipState) -> bool {
+    s is TooltipState.Visible
+}
+
+/// Begins showing the tooltip when the pointer enters (or focus lands on) its trigger.
+///
+/// Shows immediately when `s` is in warm `Cooldown` or when `config.open_delay_ms == 0`.
+pub fn TooltipState.on_enter(mut s: TooltipState, config: TooltipConfig) {
+    match s {
+        TooltipState.Hidden => {
+            s = if config.open_delay_ms == 0u32 {
+                TooltipState.Visible
+            } else {
+                TooltipState.HoverDelay { elapsed_ms: 0u32 }
+            }
+        }
+        TooltipState.Cooldown { elapsed_ms: _ } => {
+            s = TooltipState.Visible
+        }
+        TooltipState.HoverDelay { elapsed_ms: _ } | TooltipState.Visible => {}
+    }
+}
+
+/// Handles pointer leave (or blur) from the trigger.
+///
+/// Cancels a pending `HoverDelay` straight to `Hidden`, and moves `Visible` into `Cooldown`
+/// (or `Hidden` when `config.cooldown_ms == 0`).
+pub fn TooltipState.on_leave(mut s: TooltipState, config: TooltipConfig) {
+    match s {
+        TooltipState.Visible => {
+            s = if config.cooldown_ms == 0u32 {
+                TooltipState.Hidden
+            } else {
+                TooltipState.Cooldown { elapsed_ms: 0u32 }
+            }
+        }
+        TooltipState.HoverDelay { elapsed_ms: _ } => {
+            s = TooltipState.Hidden
+        }
+        TooltipState.Hidden | TooltipState.Cooldown { elapsed_ms: _ } => {}
+    }
+}
+
+/// Immediately cancels the tooltip to `Hidden` on pointer down without entering cooldown.
+pub fn TooltipState.on_pointer_down(mut s: TooltipState) {
+    s = TooltipState.Hidden
+}
+
+/// Resets the state machine unconditionally to `Hidden`.
+pub fn TooltipState.reset(mut s: TooltipState) {
+    s = TooltipState.Hidden
+}
+
+/// Advances pending `HoverDelay` or `Cooldown` timers by `dt_ms` using saturating arithmetic.
+///
+/// Returns `true` when `s` transitions between variants (`HoverDelay -> Visible` or
+/// `Cooldown -> Hidden`).
+pub fn TooltipState.tick(mut s: TooltipState, dt_ms: u32, config: TooltipConfig) -> bool {
+    match s {
+        TooltipState.HoverDelay { elapsed_ms } => {
+            let next = std.u32.saturating_add(elapsed_ms, dt_ms)
+            if next >= config.open_delay_ms {
+                s = TooltipState.Visible
+                true
+            } else {
+                s = TooltipState.HoverDelay { elapsed_ms: next }
+                false
+            }
+        }
+        TooltipState.Cooldown { elapsed_ms } => {
+            let next = std.u32.saturating_add(elapsed_ms, dt_ms)
+            if next >= config.cooldown_ms {
+                s = TooltipState.Hidden
+                true
+            } else {
+                s = TooltipState.Cooldown { elapsed_ms: next }
+                false
+            }
+        }
+        TooltipState.Hidden | TooltipState.Visible => false
+    }
+}
+
+/// Renders a non-interactive, high-contrast overlay tooltip when `visible` is true and `text` is
+/// non-empty.
+///
+/// Returns immediately with 0 nodes when `!visible` or `text == ""`. Uses inverted `kit_theme(theme)`
+/// polarity (`t.text` background, `t.bg` ink) and exposes `text` via `View.describe` on the container
+/// while marking the inner text leaf decorative so screen readers announce it once.
+pub fn tooltip_with<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    visible: bool,
+    text: str,
+    theme: ui.tokens.Theme,
+    config: TooltipConfig,
+) {
+    if !visible || text == "" { return }
+    let t = kit_theme(theme)
+    let max_w = ui.nonneg_f32(config.max_width)
+    let enter_dy: f32 = match config.side {
+        PopoverSide.Top => TOOLTIP_ENTER_DY
+        PopoverSide.Bottom => -TOOLTIP_ENTER_DY
+        PopoverSide.Left | PopoverSide.Right => 0.0
+    }
+    let tip_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        bg: .Some(t.text)
+        border_w: 1.0
+        border: .Some(t.border.with_alpha(TOOLTIP_BORDER_ALPHA))
+        radius: TOOLTIP_RADIUS
+        pad: ui.Insets.xy(8.0, 4.0)
+        shadow_blur: TOOLTIP_SHADOW_BLUR
+        shadow_dy: TOOLTIP_SHADOW_DY
+        shadow_alpha: TOOLTIP_SHADOW_ALPHA
+        enter_dy
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, max_w, style: tip_st }, |mut v| {
+        v.describe(0u8, text)
+        let label_st = v.style(ui.Style {
+            font: ui.Font.sized(TOOLTIP_FONT_PT, ui.FACE_MEDIUM)
+            color: .Some(t.bg)
+        })
+        v.text("label", text, label_st)
+        v.decorative()
+    })
+}

@@ -1,0 +1,382 @@
+/// Optional desktop integrations (`namespace ui.desktop`): file dialogs, dock badge,
+/// scheme-validated external URL opening, file-manager reveal, user notifications with
+/// dismissal and click routing, and clipboard file-URL and PNG read/write.
+///
+/// Operations are capability-gated through `Host`. Wire `Host.Memory` in tests
+/// and `Host.Live` (with `DesktopSys`) in desktop entry points.
+/// Window-level file drag-and-drop belongs in `pkg/ui` (on the native window delegate) rather than here.
+namespace ui.desktop
+
+/// Maximum byte length accepted for an individual text or path argument sent across FFI.
+pub const MAX_INPUT_BYTES: u64 = 1048576u64
+
+/// Maximum byte length accepted by `open_url`.
+pub const MAX_URL_BYTES: u64 = 65536u64
+
+/// Maximum aggregate encoded byte length (including NUL separators) for clipboard file lists.
+pub const MAX_CLIPBOARD_FILES_BYTES: u64 = 16777216u64
+
+/// Maximum byte length accepted for clipboard PNG payloads (64 MiB).
+pub const MAX_CLIPBOARD_PNG_BYTES: u64 = 67108864u64
+
+/// Maximum queued clicked notification identifiers kept before dropping the oldest entry.
+pub const MAX_NOTIFICATION_CLICKS: u64 = 64u64
+
+/// Failure returned by a `Host` operation.
+@derive(Eq, Show)
+pub enum Error {
+    /// The active platform or runtime environment does not support this operation.
+    Unsupported,
+    /// A URL failed strict scheme or character validation.
+    InvalidUrl { message: str },
+    /// An option or text argument failed validation (such as an embedded NUL byte).
+    InvalidInput { message: str },
+    /// The native desktop host reported a failure.
+    Failed { message: str },
+}
+
+/// Options for `open_files`.
+@derive(Eq, Show)
+pub struct OpenFileOptions {
+    /// Optional window title for the picker dialog.
+    title: Option<str> = .None,
+    /// Optional label for the confirm button.
+    prompt: Option<str> = .None,
+    /// Optional starting directory path.
+    directory: Option<str> = .None,
+    /// Allow selecting regular files.
+    can_choose_files: bool = true,
+    /// Allow selecting directories.
+    can_choose_directories: bool = false,
+    /// Allow selecting more than one item.
+    allows_multiple: bool = false,
+    /// Allowed bare filename extensions without `.`, whitespace, controls, or path separators (empty allows any type).
+    allowed_extensions: Vec<str> = [],
+}
+
+/// Options for `save_file`.
+@derive(Eq, Show)
+pub struct SaveFileOptions {
+    /// Optional window title for the save dialog.
+    title: Option<str> = .None,
+    /// Optional label for the confirm button.
+    prompt: Option<str> = .None,
+    /// Optional starting directory path.
+    directory: Option<str> = .None,
+    /// Optional suggested filename.
+    default_name: Option<str> = .None,
+    /// Allowed bare filename extensions without `.`, whitespace, controls, or path separators (empty allows any type).
+    allowed_extensions: Vec<str> = [],
+}
+
+/// Content for a local desktop notification.
+@derive(Eq, Show)
+pub struct Notification {
+    /// Primary notification heading.
+    title: str,
+    /// Main notification message text.
+    body: str,
+    /// Optional secondary heading line.
+    subtitle: Option<str> = .None,
+    /// Optional non-empty identifier returned by `poll_notification_click` when clicked.
+    /// When `.None`, the host assigns a generated identifier.
+    identifier: Option<str> = .None,
+}
+
+/// Capability-gated host service for optional desktop integrations.
+pub service Host {
+    /// Opens a file or directory picker. Returns `.None` when the user cancels.
+    fn open_files(opts: OpenFileOptions) -> Option<Vec<str>> fails { Error }
+    /// Opens a save-file dialog. Returns `.None` when the user cancels.
+    fn save_file(opts: SaveFileOptions) -> Option<str> fails { Error }
+    /// Sets the application dock tile badge, or clears it when `.None` or empty.
+    fn set_dock_badge(label: Option<str>) fails { Error }
+    /// Opens a strictly validated `https://`, `http://`, or `mailto:` URL without a shell.
+    fn open_url(url: str) fails { Error }
+    /// Reveals an existing absolute file or directory path in the system file manager without executing it.
+    fn reveal_file(path: str) fails { Error }
+    /// Posts a local desktop notification.
+    fn notify(note: Notification) fails { Error }
+    /// Dismisses a pending or delivered local desktop notification by identifier.
+    fn dismiss_notification(identifier: str) fails { Error }
+    /// Pops the oldest clicked notification identifier (FIFO), or returns `.None` when empty.
+    fn poll_notification_click() -> Option<str> fails { Error }
+    /// Reads file paths from the system clipboard. Returns empty when no file URLs are present.
+    fn clipboard_read_files() -> Vec<str> fails { Error }
+    /// Writes a non-empty list of file paths to the system clipboard, replacing prior contents.
+    fn clipboard_write_files(paths: [str]) fails { Error }
+    /// Reads PNG bytes from the system clipboard (converting TIFF on macOS), or `.None` when absent.
+    fn clipboard_read_png() -> Option<Vec<u8>> fails { Error }
+    /// Writes non-empty PNG bytes (up to `MAX_CLIPBOARD_PNG_BYTES`) to the system clipboard.
+    fn clipboard_write_png(png: [u8]) fails { Error }
+}
+
+/// Opens a file or directory picker through the active `Host`.
+pub fn open_files(opts: OpenFileOptions) -> Option<Vec<str>> needs { Host } fails { Error } {
+    Host.open_files(opts)?
+}
+
+/// Opens a save-file dialog through the active `Host`.
+pub fn save_file(opts: SaveFileOptions) -> Option<str> needs { Host } fails { Error } {
+    Host.save_file(opts)?
+}
+
+/// Sets or clears the application dock badge through the active `Host`.
+pub fn set_dock_badge(label: Option<str>) needs { Host } fails { Error } {
+    Host.set_dock_badge(label)?
+}
+
+/// Opens a validated `https://`, `http://`, or `mailto:` URL through the active `Host`.
+pub fn open_url(url: str) needs { Host } fails { Error } {
+    Host.open_url(url)?
+}
+
+/// Reveals an absolute file or directory path in the system file manager through the active `Host`.
+pub fn reveal_file(path: str) needs { Host } fails { Error } {
+    Host.reveal_file(path)?
+}
+
+/// Posts a local desktop notification through the active `Host`.
+pub fn notify(note: Notification) needs { Host } fails { Error } {
+    Host.notify(note)?
+}
+
+/// Dismisses a local desktop notification by identifier through the active `Host`.
+pub fn dismiss_notification(identifier: str) needs { Host } fails { Error } {
+    Host.dismiss_notification(identifier)?
+}
+
+/// Pops the oldest clicked notification identifier through the active `Host`.
+pub fn poll_notification_click() -> Option<str> needs { Host } fails { Error } {
+    Host.poll_notification_click()?
+}
+
+/// Reads file paths from the system clipboard through the active `Host`.
+pub fn clipboard_read_files() -> Vec<str> needs { Host } fails { Error } {
+    Host.clipboard_read_files()?
+}
+
+/// Writes a non-empty list of file paths to the system clipboard through the active `Host`.
+pub fn clipboard_write_files(paths: [str]) needs { Host } fails { Error } {
+    Host.clipboard_write_files(paths)?
+}
+
+/// Reads PNG image bytes from the system clipboard through the active `Host`.
+pub fn clipboard_read_png() -> Option<Vec<u8>> needs { Host } fails { Error } {
+    Host.clipboard_read_png()?
+}
+
+/// Writes non-empty PNG image bytes to the system clipboard through the active `Host`.
+pub fn clipboard_write_png(png: [u8]) needs { Host } fails { Error } {
+    Host.clipboard_write_png(png)?
+}
+
+/// Rejects embedded NUL bytes and values exceeding `MAX_INPUT_BYTES`.
+pub fn validate_text(field: str, value: str) fails { Error } {
+    if value.len() > MAX_INPUT_BYTES {
+        fail .InvalidInput { message: "$field exceeds maximum length" }
+    }
+    let bs: [u8] = value
+    if std.bytes.find_byte_opt(bs, 0u8) is .Some(_) {
+        fail .InvalidInput { message: "$field contains embedded NUL byte" }
+    }
+}
+
+priv fn validate_opt_text(field: str, value: Option<str>) fails { Error } {
+    if value is .Some(s) {
+        validate_text(field, s)?
+    }
+}
+
+priv fn validate_extensions(exts: Vec<str>) fails { Error } {
+    let total: u64 = 0u64
+    for i in 0..exts.len() {
+        let ext: str = exts[i]
+        if ext.is_empty() {
+            fail .InvalidInput { message: "allowed_extensions contains an empty entry" }
+        }
+        validate_text("allowed_extensions", ext)?
+        let bs: [u8] = ext
+        for j in 0..bs.len() {
+            let b: u8 = bs[j]
+            if b == '.' {
+                fail .InvalidInput { message: "allowed_extensions entries must not contain '.'" }
+            }
+            if b <= ' ' || b == 127u8 {
+                fail .InvalidInput { message: "allowed_extensions contains whitespace or control character" }
+            }
+            if b == '/' || b == '\\' {
+                fail .InvalidInput { message: "allowed_extensions contains invalid separator character" }
+            }
+        }
+        let sep: u64 = if i > 0u64 { 1u64 } else { 0u64 }
+        let rem: u64 = MAX_INPUT_BYTES - total
+        if sep > rem || ext.len() > rem - sep {
+            fail .InvalidInput { message: "allowed_extensions exceeds maximum encoded length" }
+        }
+        total += sep + ext.len()
+    }
+}
+
+/// Validates `OpenFileOptions` before dispatching to a host layer.
+pub fn validate_open_options(opts: OpenFileOptions) fails { Error } {
+    if !opts.can_choose_files && !opts.can_choose_directories {
+        fail .InvalidInput { message: "open_files must allow choosing files, directories, or both" }
+    }
+    validate_opt_text("title", opts.title)?
+    validate_opt_text("prompt", opts.prompt)?
+    validate_opt_text("directory", opts.directory)?
+    validate_extensions(opts.allowed_extensions)?
+}
+
+/// Validates `SaveFileOptions` before dispatching to a host layer.
+pub fn validate_save_options(opts: SaveFileOptions) fails { Error } {
+    validate_opt_text("title", opts.title)?
+    validate_opt_text("prompt", opts.prompt)?
+    validate_opt_text("directory", opts.directory)?
+    validate_opt_text("default_name", opts.default_name)?
+    validate_extensions(opts.allowed_extensions)?
+}
+
+/// Validates an optional dock badge label.
+pub fn validate_dock_badge(label: Option<str>) fails { Error } {
+    validate_opt_text("dock badge", label)?
+}
+
+/// Validates a non-empty notification identifier (at most `MAX_INPUT_BYTES`, no embedded NUL,
+/// and valid UTF-8).
+pub fn validate_notification_identifier(identifier: str) fails { Error } {
+    if identifier.is_empty() {
+        fail .InvalidInput { message: "identifier must not be empty" }
+    }
+    validate_text("identifier", identifier)?
+    let bs: [u8] = identifier
+    if !std.bytes.is_valid_utf8(bs) {
+        fail .InvalidInput { message: "identifier is not valid UTF-8" }
+    }
+}
+
+/// Validates a `Notification` payload.
+pub fn validate_notification(note: Notification) fails { Error } {
+    validate_text("title", note.title)?
+    validate_text("body", note.body)?
+    validate_opt_text("subtitle", note.subtitle)?
+    if note.identifier is .Some(id) {
+        validate_notification_identifier(id)?
+    }
+}
+
+priv fn is_absolute_reveal_path(path: str) -> bool {
+    let n: u64 = path.len()
+    if n == 0u64 {
+        return false
+    }
+    let b0: u8 = path.byte(0u64)
+    if b0 == '/' {
+        return true
+    }
+    n >= 3u64
+        && std.text.is_ascii_alpha(b0)
+        && path.byte(1u64) == ':'
+        && (path.byte(2u64) == '\\' || path.byte(2u64) == '/')
+}
+
+/// Validates a path for `reveal_file`: non-empty, at most `MAX_INPUT_BYTES`, no embedded NUL,
+/// valid UTF-8, and an absolute POSIX (`/`) or Windows drive-letter (`C:\`, `C:/`) path
+/// (UNC `\\server\share` and Windows device prefixes `\\?\` / `\\.\` are rejected).
+pub fn validate_reveal_path(path: str) fails { Error } {
+    if path.is_empty() {
+        fail .InvalidInput { message: "path must not be empty" }
+    }
+    validate_text("path", path)?
+    let bs: [u8] = path
+    if !std.bytes.is_valid_utf8(bs) {
+        fail .InvalidInput { message: "path is not valid UTF-8" }
+    }
+    if !is_absolute_reveal_path(path) {
+        fail .InvalidInput { message: "path must be absolute" }
+    }
+}
+
+/// Validates file paths for `clipboard_write_files` (non-empty list, non-empty entries,
+/// no embedded NUL bytes, each entry within `MAX_INPUT_BYTES`, aggregate NUL-separated length
+/// within `MAX_CLIPBOARD_FILES_BYTES`). Returns the encoded byte length.
+pub fn validate_clipboard_files(paths: [str]) -> u64 fails { Error } {
+    if paths.is_empty() {
+        fail .InvalidInput { message: "clipboard file list must not be empty" }
+    }
+    let total: u64 = 0u64
+    for i in 0..paths.len() {
+        let path: str = paths[i]
+        if path.is_empty() {
+            fail .InvalidInput { message: "clipboard file list contains an empty path" }
+        }
+        validate_text("clipboard file path", path)?
+        let sep: u64 = if i > 0u64 { 1u64 } else { 0u64 }
+        let rem: u64 = MAX_CLIPBOARD_FILES_BYTES - total
+        if sep > rem || path.len() > rem - sep {
+            fail .InvalidInput { message: "clipboard file list exceeds maximum encoded length" }
+        }
+        total += sep + path.len()
+    }
+    total
+}
+
+/// Validates PNG bytes for `clipboard_write_png` (non-empty and at most `MAX_CLIPBOARD_PNG_BYTES`).
+pub fn validate_clipboard_png(png: [u8]) fails { Error } {
+    if png.is_empty() {
+        fail .InvalidInput { message: "clipboard PNG must not be empty" }
+    }
+    if png.len() > MAX_CLIPBOARD_PNG_BYTES {
+        fail .InvalidInput { message: "clipboard PNG exceeds maximum length" }
+    }
+}
+
+/// Validates a URL for `open_url`: allows only `https://`, `http://`, and `mailto:`,
+/// rejecting empty input, embedded NUL, ASCII whitespace, ASCII/C1 control characters,
+/// backslashes, missing hosts, empty `mailto:` targets (including `mailto:?`, `mailto:/`,
+/// `mailto:#frag`, and `mailto:#?subject=hi`), and any other scheme. Only ASCII/C1 whitespace
+/// and controls are checked; RFC 3986 `userinfo` (for example `https://user@host`) is permitted.
+pub fn validate_open_url(url: str) fails { Error } {
+    if url.is_empty() {
+        fail .InvalidUrl { message: "URL must not be empty" }
+    }
+    if url.len() > MAX_URL_BYTES {
+        fail .InvalidUrl { message: "URL exceeds maximum length" }
+    }
+    let parsed = try {
+        std.url.parse_view(url)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidUrl { message: "malformed URL" }
+    }
+    let slen: u64 = parsed.scheme.len()
+    if std.text.eq_ignore_ascii_case(parsed.scheme, "https")
+        || std.text.eq_ignore_ascii_case(parsed.scheme, "http")
+    {
+        if url.len() < slen + 3u64
+            || url.byte(slen) != ':'
+            || url.byte(slen + 1u64) != '/'
+            || url.byte(slen + 2u64) != '/'
+        {
+            fail .InvalidUrl { message: "http and https URLs must start with scheme://" }
+        }
+        if parsed.host.is_empty() {
+            fail .InvalidUrl { message: "http and https URLs must include a host" }
+        }
+        return
+    }
+    if std.text.eq_ignore_ascii_case(parsed.scheme, "mailto") {
+        if url.len() >= slen + 2u64 && url.byte(slen + 1u64) == '/' {
+            fail .InvalidUrl { message: "mailto URLs must not start with /" }
+        }
+        let has_query: bool = match parsed.query {
+            .Some(q) => !q.is_empty()
+            .None => false
+        }
+        if parsed.path.is_empty() && !has_query {
+            fail .InvalidUrl { message: "mailto URL must include a recipient or non-empty query" }
+        }
+        return
+    }
+    fail .InvalidUrl { message: "unsupported URL scheme: only https, http, and mailto are allowed" }
+}

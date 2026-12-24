@@ -1,0 +1,858 @@
+/// A memo stores a closed slice of an app declaration, never a displayed
+/// route, owner generation or command-induced disable. Host placement
+/// is validated separately for every root of a replayed region.
+namespace ui.engine
+
+/// Capture on a miss, before bind_messages moves messages to a display
+/// block. Each entry owns its data, independent of either Window view.
+struct MemoEntry<Msg> {
+    scope: ui.Id = ui.NO_KEY
+    hash: u64 = 0
+    key: Vec<u8> = []
+    has_ix: bool = false
+    ix: u64 = 0u64
+    window: u64 = 0
+    stamp: u64 = 0
+    width: f32 = 0.0
+    height: f32 = 0.0
+    reads_viewport: bool = false
+    reads_hover: bool = false
+    reads_measure: bool = false
+    measure_miss: bool = false
+    hovered: ui.Id = ui.Id.none()
+    measure_font_epoch: u64 = 0u64
+    measure_fill_rev: u64 = 0u64
+    measure_drop_rev: u64 = 0u64
+    start_ord: u32 = 0u32
+    ord_delta: u32 = 0u32
+    seen: u64 = 0
+    ready: bool = false
+    decl: Decl
+    msgs: Vec<Msg>
+    remap: Vec<u32> = []
+    has_extras: bool = false
+    in_overlay: bool = false
+    /// Internal flag set during capture; unmarked with a default so `MemoBook.claim` struct literals stay valid.
+    has_indexed_kinds: bool = false
+    placeable: bool = false
+    layout: MemoLayout = MemoLayout {}
+}
+
+/// Starting offsets for the appended columns. In the saved declaration
+/// all origins are zero; a parent outside the slice becomes NO_NODE.
+@derive(Copy)
+struct MemoStart {
+    nodes: u64 = 0
+    bytes: u64 = 0
+    msgs: u64 = 0
+    tracks: u64 = 0
+    lists: u64 = 0
+    shares: u64 = 0
+    marks: u64 = 0
+    slides: u64 = 0
+    live_boxes: u64 = 0
+    paints: u64 = 0
+    paint_texts: u64 = 0
+    images: u64 = 0
+    icons: u64 = 0
+    surfaces: u64 = 0
+    tris: u64 = 0
+    keys: u64 = 0
+    sprung: u64 = 0
+    fields: u64 = 0
+    canvases: u64 = 0
+    strokes: u64 = 0
+    start_ord: u32 = 0u32
+}
+
+@derive(Copy)
+struct Recording { slot: u64, start: MemoStart }
+
+/// Allocated only when an app opts in. The active count includes each
+/// requested key once, even when its producer has to run again.
+struct MemoBook<Msg> {
+    entries: Vec<MemoEntry<Msg>>
+    buckets: Vec<u32> = []
+    draw: u64 = 1
+    active: u64 = 0
+    recording: Option<Recording> = .None
+    stack: Vec<OpenMemo> = []
+    runs: Vec<MemoRun> = []
+    spans: Vec<LayoutSpan> = []
+    /// Sound lower bounds (guaranteed minimum reservations / high-water lengths) on backing
+    /// capacity; `std.Vec` exposes no allocator `capacity()`.
+    entries_cap: u64 = 0u64
+    buckets_cap: u64 = 0u64
+    runs_cap: u64 = 0u64
+    serial: u64 = 0
+}
+
+@derive(Copy)
+struct OpenMemo {
+    serial: u64
+    parent: u32
+    read_before: bool
+    read_hover_before: bool = false
+    read_measure_before: bool = false
+    miss_measure_before: bool = false
+}
+
+namespace ui
+
+/// The receipt for an open memo group. The writer must close the group. A receipt closes only
+/// the matching top entry, once, even at the same depth.
+@derive(Copy)
+pub struct MemoGroup { priv serial: u64 }
+
+namespace ui.engine
+
+@budget(max_heap_allocs: 0)
+fn require_memo_pair(ok: bool) requires ok { () }
+
+namespace ui
+
+@budget(max_heap_allocs: 0)
+priv fn MemoGroup.issue(serial: u64) -> MemoGroup { MemoGroup { serial } }
+
+namespace ui.engine
+
+@budget(max_heap_allocs: 0)
+fn memo_parent<Msg>(v: ui.View<Msg>) -> u32 {
+    if v.open.len() == 0 { ui.NO_NODE } else { v.open[v.open.len() - 1] }
+}
+
+/// True when `parent` or any ancestor carries `Style.overlay`, so a cached pure canvas
+/// recorded under a non-overlay parent cannot replay after the parent turns into an overlay.
+@budget(max_heap_allocs: 0)
+fn memo_parent_overlay(d: Decl, parent: u32) -> bool {
+    if parent == ui.NO_NODE || !d.has_overlay { return false }
+    let bound = d.len()
+    loop (cur: u64 = parent.to_u64(), steps: u64 = 0u64) {
+        if parent == ui.NO_NODE || steps >= bound { break false }
+        if cur >= d.style.len() || cur >= d.parent.len() { break false }
+        let slot = d.style[cur].to_u64()
+        if slot >= d.styles.len() { break false }
+        if d.styles[slot].overlay { break true }
+        let p = d.parent[cur]
+        if p == ui.NO_NODE { break false } else { continue(p.to_u64(), steps + 1u64) }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn memo_start<Msg>(v: ui.View<Msg>, start_ord: u32) -> MemoStart {
+    MemoStart {
+        nodes: v.decl.len(), bytes: v.decl.bytes.len(), msgs: v.msgs.len()
+        tracks: v.decl.tracks.len(), lists: v.decl.lists.len(), shares: v.decl.shares.len()
+        slides: v.decl.slides.len(), live_boxes: v.decl.live_boxes.len()
+        paints: v.decl.paints.len()
+        paint_texts: v.decl.paint_texts.len()
+        marks: v.decl.marks.len(), images: v.decl.images.len(), icons: v.decl.icons.len()
+        surfaces: v.decl.surfaces.len(), tris: v.decl.tris.len()
+        keys: v.decl.keys.len(), sprung: v.decl.sprung.len()
+        fields: v.fields.len(), canvases: v.decl.canvases.len()
+        strokes: v.decl.strokes.len()
+        start_ord
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn memo_insert(mut buckets: Vec<u32>, hash: u64, slot: u32) {
+    let mask = buckets.len() - 1
+    let b = hash & mask
+    while buckets[b] != NO_SLOT { b = (b + 1) & mask }
+    buckets[b] = slot
+}
+
+@budget(max_heap_allocs: 0)
+fn memo_reindex<Msg>(mut m: MemoBook<Msg>) {
+    for i in 0..m.entries.len() { memo_insert(mut m.buckets, m.entries[i].hash, i.to_u32()) }
+}
+
+/// Release the backing blocks too. A receipt issued before the reset
+/// must never close a later recording at the same depth.
+@budget(max_heap_allocs: 0)
+fn release_memos<Msg>(mut m: MemoBook<Msg>) {
+    let serial = m.serial
+    m = MemoBook<Msg> { entries: [], serial }
+}
+
+/// Releases unused backing capacity without disturbing active memo hits or slot order.
+/// Pass `keep_runs: true` when this book belongs to a staged draft whose `runs` have not yet
+/// been consumed by `View.place_regions`.
+fn MemoBook.trim<Msg>(mut m: MemoBook<Msg>, keep_runs: bool) {
+    if m.stack.len() > 0u64 { return }
+    m.stack = Vec.new<OpenMemo>()
+    m.spans = Vec.new<LayoutSpan>()
+    if m.entries.len() == 0u64 || (m.active == 0u64 && (!keep_runs || m.runs.len() == 0u64)) {
+        release_memos(mut m)
+        return
+    }
+    if !keep_runs {
+        m.runs = Vec.new<MemoRun>()
+        m.runs_cap = 0u64
+        if m.active < m.entries.len() {
+            let draw = m.draw
+            m.entries.retain(|e: MemoEntry<Msg>| -> bool { e.seen == draw })
+            if m.entries.len() == 0u64 {
+                release_memos(mut m)
+                return
+            }
+            let b_len = table_size(m.entries.len())
+            m.buckets = Vec.filled(b_len, NO_SLOT)
+            m.buckets_cap = b_len
+            memo_reindex(mut m)
+        }
+    } else if m.runs.len() == 0u64 {
+        m.runs = Vec.new<MemoRun>()
+        m.runs_cap = 0u64
+    } else if m.runs_cap > m.runs.len() {
+        let rn = m.runs.len()
+        let fresh_r = Vec.with_capacity<MemoRun>(rn)
+        for r in m.runs { fresh_r.push(r) }
+        m.runs = move fresh_r
+        m.runs_cap = rn
+    }
+    let n = m.entries.len()
+    if m.entries_cap > n {
+        let old = move m.entries
+        let fresh = Vec.with_capacity<MemoEntry<Msg>>(n)
+        old.reverse()
+        for _i in 0..n { fresh.items.push(old.items.pop()) }
+        m.entries = move fresh
+        m.entries_cap = n
+    }
+    let bn = m.buckets.len()
+    if m.buckets_cap > bn {
+        let fresh_b = Vec.with_capacity<u32>(bn)
+        for slot in m.buckets { fresh_b.push(slot) }
+        m.buckets = move fresh_b
+        m.buckets_cap = bn
+    }
+}
+
+/// A key lives through the next draw only. There are no live slot
+/// references between draws, so a changed set can compact in place.
+/// Retain drops omitted declarations, messages and host layout buffers.
+@budget(max_heap_allocs: 0)
+pub fn MemoBook.advance<Msg>(mut m: MemoBook<Msg>) {
+    require_memo_pair(m.stack.len() == 0)
+    if m.entries.len() == 0 { return }
+    if m.active == 0 {
+        release_memos(mut m)
+        return
+    }
+    m.runs.clear()
+    m.spans.clear()
+    if m.active < m.entries.len() {
+        let draw = m.draw
+        m.entries.retain(|e: MemoEntry<Msg>| -> bool { e.seen == draw })
+        m.buckets.truncate(table_size(m.entries.len()))
+        for slot in mut m.buckets { slot = NO_SLOT }
+        memo_reindex(mut m)
+    }
+    // For a stable key set neither entries nor buckets need a sweep.
+    m.draw += 1
+    m.active = 0
+}
+
+@budget(max_heap_allocs: 0)
+fn MemoBook.find_bytes<Msg>(m: MemoBook<Msg>, hash: u64, scope: ui.Id, key: [u8]) -> Option<u64> {
+    if m.buckets.len() == 0 { return .None }
+    let mask = m.buckets.len() - 1
+    let b = hash & mask
+    while m.buckets[b] != NO_SLOT {
+        let i = m.buckets[b].to_u64()
+        if m.entries[i].hash == hash && m.entries[i].scope == scope && !m.entries[i].has_ix
+            && std.bytes.eq(m.entries[i].key, key) { return .Some(i) }
+        b = (b + 1) & mask
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+fn MemoBook.find<Msg>(m: MemoBook<Msg>, hash: u64, scope: ui.Id, key: str) -> Option<u64> {
+    m.find_bytes(hash, scope, key)
+}
+
+fn MemoBook.claim<Msg>(mut m: MemoBook<Msg>, scope: ui.Id, key: str) -> u64 {
+    let hash = scope.child(key).bits
+    if m.find(hash, scope, key) is .Some(i) { return i }
+    let at = m.entries.len()
+    if (at + 1) * 2 > m.buckets.len() {
+        let b_len = table_size(at + 1)
+        m.buckets = Vec.filled(b_len, NO_SLOT)
+        m.buckets_cap = b_len
+        memo_reindex(mut m)
+    }
+    m.entries.push(MemoEntry<Msg> { scope, hash, decl: Decl.new(0), msgs: [] })
+    if m.entries.len() > m.entries_cap { m.entries_cap = m.entries.len() }
+    std.buf.push_str(mut m.entries[at].key.items, key)
+    memo_insert(mut m.buckets, hash, at.to_u32())
+    at
+}
+
+fn MemoBook.claim_bytes<Msg>(mut m: MemoBook<Msg>, scope: ui.Id, key: [u8]) -> u64 {
+    let hash = scope.child_bytes(key).bits
+    if m.find_bytes(hash, scope, key) is .Some(i) { return i }
+    let at = m.entries.len()
+    if (at + 1) * 2 > m.buckets.len() {
+        let b_len = table_size(at + 1)
+        m.buckets = Vec.filled(b_len, NO_SLOT)
+        m.buckets_cap = b_len
+        memo_reindex(mut m)
+    }
+    m.entries.push(MemoEntry<Msg> { scope, hash, decl: Decl.new(0), msgs: [] })
+    if m.entries.len() > m.entries_cap { m.entries_cap = m.entries.len() }
+    std.Vec.push_bytes(mut m.entries[at].key, key)
+    memo_insert(mut m.buckets, hash, at.to_u32())
+    at
+}
+
+@budget(max_heap_allocs: 0)
+fn MemoBook.find_prefixed<Msg>(m: MemoBook<Msg>, hash: u64, scope: ui.Id, prefix: str, ix: u64) -> Option<u64> {
+    if m.buckets.len() == 0 { return .None }
+    let mask = m.buckets.len() - 1
+    let b = hash & mask
+    while m.buckets[b] != NO_SLOT {
+        let i = m.buckets[b].to_u64()
+        if m.entries[i].hash == hash && m.entries[i].scope == scope && m.entries[i].has_ix
+            && m.entries[i].ix == ix && std.bytes.eq(m.entries[i].key, prefix) { return .Some(i) }
+        b = (b + 1) & mask
+    }
+    .None
+}
+
+fn MemoBook.claim_prefixed<Msg>(mut m: MemoBook<Msg>, scope: ui.Id, prefix: str, ix: u64) -> u64 {
+    let hash = scope.child(prefix).index(ix).bits
+    if m.find_prefixed(hash, scope, prefix, ix) is .Some(i) { return i }
+    let at = m.entries.len()
+    if (at + 1) * 2 > m.buckets.len() {
+        let b_len = table_size(at + 1)
+        m.buckets = Vec.filled(b_len, NO_SLOT)
+        m.buckets_cap = b_len
+        memo_reindex(mut m)
+    }
+    m.entries.push(MemoEntry<Msg> { scope, hash, has_ix: true, ix, decl: Decl.new(0), msgs: [] })
+    if m.entries.len() > m.entries_cap { m.entries_cap = m.entries.len() }
+    std.buf.push_str(mut m.entries[at].key.items, prefix)
+    memo_insert(mut m.buckets, hash, at.to_u32())
+    at
+}
+
+namespace ui
+
+/// Transfer the one live memo book between committed and draft writers.
+/// A staged declaration may be replaced again before the next step.
+@budget(max_heap_allocs: 0)
+pub fn View.take_memo<Msg>(mut v: View<Msg>, mut other: View<Msg>) {
+    if other.memo.entries.len() == 0 { return }
+    let old = move v.memo
+    v.memo = move other.memo
+    other.memo = move old
+}
+
+/// Shrink unused backing capacity in `v.memo` without discarding live memo hits.
+fn View.trim_memo<Msg>(mut v: View<Msg>, keep_runs: bool) {
+    v.memo.trim(keep_runs)
+}
+
+/// Invalidate all declarations and release any saved messages on code swap.
+@budget(max_heap_allocs: 0)
+pub fn View.reset_memo<Msg>(mut v: View<Msg>) {
+    ui.engine.require_memo_pair(v.memo.stack.len() == 0)
+    ui.engine.release_memos(mut v.memo)
+}
+
+@budget(max_heap_allocs: 0)
+fn View.memo_invalidate<Msg>(mut v: View<Msg>, node: u64) {
+    if v.memo.recording is .Some(r) && node < r.start.nodes { v.memo.recording = .None }
+    // A trailing style may change padding after end_memo. Its declaration
+    // still replays, but its placement is no longer the saved placement.
+    let n = v.memo.runs.len()
+    while n > 0 && node < v.memo.runs[n - 1].end { n -= 1 }
+    if n < v.memo.runs.len() { v.memo.runs.truncate(n) }
+}
+
+/// A style, paint, live-box, or surface call that edits an earlier node isn't a closed subtree.
+@budget(max_heap_allocs: 0)
+pub fn View.memo_edit<Msg>(mut v: View<Msg>, node: u64) {
+    v.edit_gen = v.edit_gen.wrapping_add(1u64)
+    if node < v.memo_edit_floor { v.memo_edit_floor = node }
+    v.memo_invalidate(node)
+}
+
+namespace ui.engine
+@inline(always)
+priv fn reserve_tail<T>(src_len: u64, from: u64, mut dst: Vec<T>) {
+    if src_len > from { dst.reserve(src_len - from) }
+}
+
+fn append_tail<T: std.Copy>(src: Vec<T>, from: u64, mut dst: Vec<T>) {
+    let n = src.len() - from
+    if n == 0 { return }
+    let at = dst.len()
+    dst.reserve(n)
+    std.buf.copy_from_slice(mut dst.items, at, src, from, n)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+fn shifted_index(i: u32, from: u64, base: u64) -> u32 {
+    (i.to_u64() - from + base).to_u32()
+}
+
+/// The same copy normalizes a new record and relocates a hit. On replay
+/// intern each distinct style once rather than hashing every row.
+/// Copies node columns from `src[a.nodes..]` into `dst`. Pass `bulk_kind: true`
+/// only when replaying a full captured entry proven at capture time to contain
+/// no `Kind.Grid` (even `cols == 0`) or `Kind.List` nodes; otherwise every kind
+/// is scanned and shifted (returning `true` if any `Grid` or `List` appeared).
+priv fn append_nodes_with(src: Decl, a: MemoStart, parent: u32, msgs: u64, styles: [u32], bulk_kind: bool, mut dst: Decl) -> bool {
+    let base = dst.len()
+    let bytes = dst.bytes.len()
+    append_tail(src.id, a.nodes, mut dst.id)
+    append_tail(src.w, a.nodes, mut dst.w)
+    append_tail(src.h, a.nodes, mut dst.h)
+    append_tail(src.gap, a.nodes, mut dst.gap)
+    append_tail(src.font, a.nodes, mut dst.font)
+    append_tail(src.text_len, a.nodes, mut dst.text_len)
+    append_tail(src.justify, a.nodes, mut dst.justify)
+    append_tail(src.min_w, a.nodes, mut dst.min_w)
+    append_tail(src.max_w, a.nodes, mut dst.max_w)
+    append_tail(src.min_h, a.nodes, mut dst.min_h)
+    append_tail(src.max_h, a.nodes, mut dst.max_h)
+    append_tail(src.snap, a.nodes, mut dst.snap)
+    append_tail(src.pad, a.nodes, mut dst.pad)
+    append_tail(src.bytes, a.bytes, mut dst.bytes)
+    let indexed = false
+    if bulk_kind && src.tracks.len() == a.tracks && src.lists.len() == a.lists {
+        // Only `Grid.at` and `List.at` carry shifted indices; `Surface.slot` is an external slot id.
+        append_tail(src.kind, a.nodes, mut dst.kind)
+        if src.has_routes { dst.has_routes = true }
+    } else {
+        let tracks = dst.tracks.len()
+        let lists = dst.lists.len()
+        append_tail(src.tracks, a.tracks, mut dst.tracks)
+        append_tail(src.lists, a.lists, mut dst.lists)
+        reserve_tail(src.len(), a.nodes, mut dst.kind)
+        for i in a.nodes..src.len() {
+            let kind = src.kind[i]
+            if kind is .Button | .Scroll || src.msg[i] is .Some(_) { dst.has_routes = true }
+            if kind is .Grid { at, cols } {
+                indexed = true
+                dst.kind.push(.Grid { at: shifted_index(at, a.tracks, tracks), cols })
+            } else if kind is .List(at) {
+                indexed = true
+                dst.kind.push(.List(shifted_index(at, a.lists, lists)))
+            } else { dst.kind.push(kind) }
+        }
+    }
+    let n_nodes = src.len() - a.nodes
+    if n_nodes > 0u64 {
+        dst.parent.reserve(n_nodes)
+        dst.end.reserve(n_nodes)
+        dst.text_at.reserve(n_nodes)
+        dst.msg.reserve(n_nodes)
+        dst.style.reserve(n_nodes)
+    }
+    for i in a.nodes..src.len() {
+        let p = src.parent[i]
+        dst.parent.push(if p == ui.NO_NODE || p.to_u64() < a.nodes { parent } else { shifted_index(p, a.nodes, base) })
+        dst.end.push(shifted_index(src.end[i], a.nodes, base))
+        dst.text_at.push(shifted_index(src.text_at[i], a.bytes, bytes))
+        let msg = src.msg[i]
+        if msg is .Some(k) { dst.msg.push(.Some(shifted_index(k, a.msgs, msgs))) }
+        else { dst.msg.push(.None) }
+        let old = src.style[i].to_u64()
+        let slot = if old == 0 { 0u32 }
+            else if styles.len() > 0 { styles[old] }
+            else { dst.intern_style((base + i - a.nodes).to_u32(), src.styles[old]) }
+        dst.style.push(slot)
+    }
+    indexed
+}
+
+@inline(always)
+priv fn has_extras(src: Decl, a: MemoStart) -> bool {
+    src.slides.len() > a.slides
+        || src.live_boxes.len() > a.live_boxes
+        || src.paints.len() > a.paints
+        || src.paint_texts.len() > a.paint_texts
+        || src.marks.len() > a.marks
+        || src.shares.len() > a.shares
+        || src.images.len() > a.images
+        || src.icons.len() > a.icons
+        || src.surfaces.len() > a.surfaces
+        || src.tris.len() > a.tris
+        || src.sprung.len() > a.sprung
+        || src.keys.len() > a.keys
+        || src.canvases.len() > a.canvases
+        || src.strokes.len() > a.strokes
+}
+
+fn append_extras(src: Decl, a: MemoStart, msgs: u64, mut dst: Decl) {
+    let base = dst.len()
+    let bytes = dst.bytes.len()
+    reserve_tail(src.slides.len(), a.slides, mut dst.slides)
+    for i in a.slides..src.slides.len() {
+        let item = src.slides[i]
+        dst.slides.push(TextSlide { node: shifted_index(item.node, a.nodes, base), ..item })
+    }
+    reserve_tail(src.live_boxes.len(), a.live_boxes, mut dst.live_boxes)
+    for i in a.live_boxes..src.live_boxes.len() {
+        let item = src.live_boxes[i]
+        dst.live_boxes.push(LiveAt { node: shifted_index(item.node, a.nodes, base), ..item })
+    }
+    reserve_tail(src.paints.len(), a.paints, mut dst.paints)
+    for i in a.paints..src.paints.len() {
+        let item = src.paints[i]
+        dst.paints.push(PaintAt { node: shifted_index(item.node, a.nodes, base), ..item })
+    }
+    reserve_tail(src.paint_texts.len(), a.paint_texts, mut dst.paint_texts)
+    for i in a.paint_texts..src.paint_texts.len() {
+        let item = src.paint_texts[i]
+        dst.paint_texts.push(PaintTextAt {
+            node: shifted_index(item.node, a.nodes, base)
+            byte_off: shifted_index(item.byte_off, a.bytes, bytes)
+            ..item
+        })
+    }
+    reserve_tail(src.marks.len(), a.marks, mut dst.marks)
+    for i in a.marks..src.marks.len() {
+        let m = src.marks[i]
+        if m.draggable || m.input_handler { dst.has_routes = true }
+        let value_at = if m.is_switch || m.is_dialog || m.decorative || m.draggable || m.input_handler { 0u32 } else { shifted_index(m.value_at, a.bytes, bytes) }
+        dst.marks.push(Mark { node: shifted_index(m.node, a.nodes, base), value_at, ..m })
+    }
+    reserve_tail(src.shares.len(), a.shares, mut dst.shares)
+    for i in a.shares..src.shares.len() {
+        let s = src.shares[i]
+        dst.shares.push(Share { node: shifted_index(s.node, a.nodes, base), ..s })
+    }
+    reserve_tail(src.images.len(), a.images, mut dst.images)
+    for i in a.images..src.images.len() {
+        let s = src.images[i]
+        dst.images.push(ImageAt { node: shifted_index(s.node, a.nodes, base), ..s })
+    }
+    reserve_tail(src.icons.len(), a.icons, mut dst.icons)
+    for i in a.icons..src.icons.len() {
+        let s = src.icons[i]
+        dst.icons.push(IconAt { node: shifted_index(s.node, a.nodes, base), ..s })
+    }
+    reserve_tail(src.surfaces.len(), a.surfaces, mut dst.surfaces)
+    for i in a.surfaces..src.surfaces.len() {
+        let s = src.surfaces[i]
+        dst.surfaces.push(SurfaceAt { node: shifted_index(s.node, a.nodes, base), ..s })
+    }
+    reserve_tail(src.tris.len(), a.tris, mut dst.tris)
+    for i in a.tris..src.tris.len() {
+        let t = src.tris[i]
+        dst.tris.push(TriAt { node: shifted_index(t.node, a.nodes, base), ..t })
+    }
+    reserve_tail(src.sprung.len(), a.sprung, mut dst.sprung)
+    for i in a.sprung..src.sprung.len() {
+        dst.sprung.push(shifted_index(src.sprung[i], a.nodes, base))
+    }
+    reserve_tail(src.keys.len(), a.keys, mut dst.keys)
+    for i in a.keys..src.keys.len() {
+        let k = src.keys[i]
+        dst.has_routes = true
+        dst.keys.push(KeyBind { msg: shifted_index(k.msg, a.msgs, msgs), ..k })
+    }
+    let stroke_base = dst.strokes.len()
+    if src.strokes.len() > a.strokes {
+        append_tail(src.strokes, a.strokes, mut dst.strokes)
+        append_tail(src.canvas_clip, a.strokes, mut dst.canvas_clip)
+        append_tail(src.drift, a.strokes, mut dst.drift)
+    }
+    if src.canvases.len() > a.canvases {
+        reserve_tail(src.canvases.len(), a.canvases, mut dst.canvases)
+        for i in a.canvases..src.canvases.len() {
+            let rec = src.canvases[i]
+            dst.canvases.push(ui.canvas.Rec {
+                node: shifted_index(rec.node, a.nodes, base)
+                from: shifted_index(rec.from, a.strokes, stroke_base)
+                to: shifted_index(rec.to, a.strokes, stroke_base)
+                clip_ix: ui.engine.NO_CLIP
+                ..rec
+            })
+        }
+    }
+}
+
+/// A field needs a live editor or request bridge, and a time-dependent or
+/// drifting canvas may read the current clock or its enclosing overlay; run
+/// their app code instead. Non-drifting `View.canvas_static` canvases are
+/// captured and replayed with their strokes and rec indices shifted.
+@budget(max_heap_allocs: 0)
+fn memo_closed<Msg>(v: ui.View<Msg>, a: MemoStart) -> bool {
+    if v.fields.len() != a.fields { return false }
+    let canvas_n = v.decl.canvases.len()
+    let stroke_n = v.decl.strokes.len()
+    if canvas_n < a.canvases || stroke_n < a.strokes { return false }
+    if canvas_n == a.canvases {
+        if stroke_n != a.strokes { return false }
+    } else {
+        if v.decl.canvas_clip.len() != stroke_n || v.decl.drift.len() != stroke_n { return false }
+        for i in a.canvases..canvas_n {
+            let r = v.decl.canvases[i]
+            if !r.pure || r.drifts || r.node.to_u64() < a.nodes
+                || r.from.to_u64() < a.strokes || r.to < r.from
+                || r.to.to_u64() > stroke_n {
+                return false
+            }
+        }
+    }
+    if v.decl.slides.len() > a.slides && v.decl.slides[a.slides].node.to_u64() < a.nodes { return false }
+    if v.decl.live_boxes.len() > a.live_boxes && v.decl.live_boxes[a.live_boxes].node.to_u64() < a.nodes { return false }
+    if v.decl.paints.len() > a.paints && v.decl.paints[a.paints].node.to_u64() < a.nodes { return false }
+    if v.decl.paint_texts.len() > a.paint_texts && v.decl.paint_texts[a.paint_texts].node.to_u64() < a.nodes { return false }
+    if v.decl.marks.len() > a.marks && v.decl.marks[a.marks].node.to_u64() < a.nodes { return false }
+    if v.decl.shares.len() > a.shares && v.decl.shares[a.shares].node.to_u64() < a.nodes { return false }
+    if v.decl.sprung.len() > a.sprung && v.decl.sprung[a.sprung].to_u64() < a.nodes { return false }
+    if v.decl.surfaces.len() > a.surfaces && v.decl.surfaces[a.surfaces].node.to_u64() < a.nodes { return false }
+    if v.decl.tris.len() > a.tris && v.decl.tris[a.tris].node.to_u64() < a.nodes { return false }
+    true
+}
+
+fn capture_memo<Msg: std.Clone>(mut entry: MemoEntry<Msg>, src: Decl, msgs: Vec<Msg>, start: MemoStart) {
+    entry.decl.clear()
+    let extras = has_extras(src, start)
+    if extras { append_extras(src, start, 0, mut entry.decl) }
+    entry.has_indexed_kinds = append_nodes_with(src, start, ui.NO_NODE, 0, [], false, mut entry.decl)
+    reserve_tail(msgs.len(), start.msgs, mut entry.msgs)
+    for i in start.msgs..msgs.len() { entry.msgs.push(msgs[i].clone()) }
+    entry.remap.clear()
+    entry.remap.reserve(entry.decl.styles.len())
+    entry.has_extras = extras
+    entry.placeable = saves_layout(entry.decl)
+    clear_layout_source(mut entry.layout)
+    entry.ready = true
+}
+
+fn replay_memo<Msg: std.Clone>(mut entry: MemoEntry<Msg>, parent: u32, mut dst: Decl, mut msgs: Vec<Msg>) {
+    entry.remap.clear()
+    entry.remap.push(0)
+    let tail = entry.decl.palette.tail_node
+    for i in 1..entry.decl.styles.len() {
+        let private_tail = i + 1 == entry.decl.styles.len() && tail != NO_SLOT
+        let node = if private_tail { dst.len().to_u32() + tail } else { NO_SLOT }
+        let slot = dst.intern_style(node, entry.decl.styles[i])
+        entry.remap.push(slot)
+    }
+    if entry.has_extras { append_extras(entry.decl, MemoStart {}, msgs.len(), mut dst) }
+    let _ = append_nodes_with(entry.decl, MemoStart {}, parent, msgs.len(), entry.remap, !entry.has_indexed_kinds, mut dst)
+    msgs.append_cloned(entry.msgs)
+}
+
+namespace ui
+
+@budget(max_heap_allocs: 0)
+priv fn View.memo_claimable<Msg>(v: View<Msg>) -> bool {
+    !v.memo_uncached && !v.is_probe && v.request is .None && v.drag_request is .None && v.input_request is .None && !v.request_consumed && v.reply is .None
+}
+
+priv fn View.open_memo<Msg>(mut v: View<Msg>, parent: u32) -> Option<MemoGroup> {
+    v.memo.serial += 1
+    v.memo.stack.push(ui.engine.OpenMemo {
+        serial: v.memo.serial
+        parent
+        read_before: v.reads_viewport
+        read_hover_before: v.reads_hover
+        read_measure_before: v.reads_measure
+        miss_measure_before: v.measure_miss
+    })
+    v.reads_viewport = false
+    v.reads_hover = false
+    v.reads_measure = false
+    v.measure_miss = false
+    .Some(MemoGroup.issue(v.memo.serial))
+}
+
+priv fn View.begin_memo_slot<Msg: std.Clone>(mut v: View<Msg>, parent: u32, i: u64, stamp: u64) -> Option<MemoGroup> {
+    let duplicate = v.memo.entries[i].seen == v.memo.draw
+    if !duplicate {
+        v.memo.entries[i].seen = v.memo.draw
+        v.memo.active += 1
+    }
+    let ord_delta = v.memo.entries[i].ord_delta
+    let in_ov = ui.engine.memo_parent_overlay(v.decl, parent)
+    if !duplicate && v.memo.entries[i].ready && v.memo.entries[i].stamp == stamp
+        && v.memo.entries[i].in_overlay == in_ov
+        && v.memo.entries[i].window == v.window
+        && v.memo.entries[i].width == v.vw && v.memo.entries[i].height == v.vh
+        && (!v.memo.entries[i].reads_hover || v.memo.entries[i].hovered == v.hovered)
+        && (!v.memo.entries[i].reads_measure
+            || (v.memo.entries[i].measure_font_epoch == v.measure.font_epoch
+                && (!v.memo.entries[i].measure_miss
+                    || (v.memo.entries[i].measure_fill_rev == v.measure.fill_rev
+                        && v.memo.entries[i].measure_drop_rev == v.measure.drop_rev))))
+        && (ord_delta == 0u32 || v.memo.entries[i].start_ord == v.next_ord[v.next_ord.len() - 1]) {
+        if ord_delta > 0u32 {
+            let top = v.next_ord.len() - 1
+            v.next_ord[top] = v.next_ord[top].wrapping_add(ord_delta)
+        }
+        if v.memo.entries[i].reads_viewport { v.reads_viewport = true }
+        if v.memo.entries[i].reads_hover { v.reads_hover = true }
+        if v.memo.entries[i].reads_measure { v.reads_measure = true }
+        if v.memo.entries[i].measure_miss { v.measure_miss = true }
+        let first = v.decl.len()
+        ui.engine.replay_memo(mut v.memo.entries[i], parent, mut v.decl, mut v.msgs)
+        let after = v.decl.len()
+        if after > first {
+            let r = first
+            loop {
+                let nxt = v.decl.end[r].to_u64()
+                if nxt <= r || nxt >= after { break }
+                r = nxt
+            }
+            v.last_closed = r.to_u32()
+        }
+        v.edit_gen = v.edit_gen.wrapping_add(1u64)
+        v.memo.note_run(i, first, v.decl.len())
+        return .None
+    }
+    v.memo.entries[i].ready = false
+    v.memo.entries[i].msgs.clear()
+    if !duplicate {
+        v.memo.entries[i].stamp = stamp
+        v.memo.entries[i].in_overlay = in_ov
+        v.memo.entries[i].window = v.window
+        v.memo.entries[i].width = v.vw
+        v.memo.entries[i].height = v.vh
+        let start_ord = v.next_ord[v.next_ord.len() - 1]
+        v.memo.recording = .Some(ui.engine.Recording { slot: i, start: ui.engine.memo_start(v, start_ord) })
+    }
+    v.open_memo(parent)
+}
+
+/// Return None after appending last draw's identical region. On Some,
+/// declare the region normally and close it with end_memo(move group).
+/// The stamp must cover all app inputs, including action payloads. A key
+/// names one region under its parent. Only leaf regions of nested memos
+/// are cached so an outer hit can never hide a changed child stamp.
+pub fn View.begin_memo<Msg: std.Clone>(mut v: View<Msg>, key: str, stamp: u64) -> Option<MemoGroup> {
+    let parent = ui.engine.memo_parent(v)
+    v.memo.recording = .None
+    v.memo_poisoned = true
+    if !v.memo_claimable() { return v.open_memo(parent) }
+    let scope = scope_id(v)
+    let i = v.memo.claim(scope, key)
+    v.begin_memo_slot(parent, i, stamp)
+}
+
+/// Zero-copy byte-slice twin of [[View.begin_memo]], sharing the exact same key domain as identical UTF-8 strings.
+pub fn View.begin_memo_bytes<Msg: std.Clone>(mut v: View<Msg>, key: [u8], stamp: u64) -> Option<MemoGroup> {
+    let parent = ui.engine.memo_parent(v)
+    v.memo.recording = .None
+    v.memo_poisoned = true
+    if !v.memo_claimable() { return v.open_memo(parent) }
+    let scope = scope_id(v)
+    let i = v.memo.claim_bytes(scope, key)
+    v.begin_memo_slot(parent, i, stamp)
+}
+
+/// Zero-allocation warm-path indexed memo key (`prefix` + `ix`), stored in a domain disjoint from [[View.begin_memo]] / [[View.begin_memo_bytes]].
+pub fn View.begin_memo_prefixed<Msg: std.Clone>(mut v: View<Msg>, prefix: str, ix: u64, stamp: u64) -> Option<MemoGroup> {
+    let parent = ui.engine.memo_parent(v)
+    v.memo.recording = .None
+    v.memo_poisoned = true
+    if !v.memo_claimable() { return v.open_memo(parent) }
+    let scope = scope_id(v)
+    let i = v.memo.claim_prefixed(scope, prefix, ix)
+    v.begin_memo_slot(parent, i, stamp)
+}
+
+/// Declares a scoped multi-node memo region keyed by `key` without adding a wrapper node.
+/// Replays last draw's slice when `stamp` and tracked reads match; otherwise runs `body`
+/// and commits via `end_memo` on normal return, or aborts via `abort_memo` if `body`
+/// exits early with `fail`/`?`.
+@inline
+pub fn View.memo<Msg: std.Clone>(mut v: View<Msg>, key: str, stamp: u64, body: |mut ui.View<Msg>| -> ()) {
+    if v.begin_memo(key, stamp) is .Some(g) {
+        let completed = false
+        defer {
+            if completed { v.end_memo(move g) } else { v.abort_memo(move g) }
+        }
+        body(mut v)
+        completed = true
+    }
+}
+
+/// Byte-slice twin of [[View.memo]], sharing the exact same cache entry as identical UTF-8 strings.
+/// Commits via `end_memo` on normal return and aborts via `abort_memo` on early `fail`/`?` exit.
+@inline
+pub fn View.memo_bytes<Msg: std.Clone>(mut v: View<Msg>, key: [u8], stamp: u64, body: |mut ui.View<Msg>| -> ()) {
+    if v.begin_memo_bytes(key, stamp) is .Some(g) {
+        let completed = false
+        defer {
+            if completed { v.end_memo(move g) } else { v.abort_memo(move g) }
+        }
+        body(mut v)
+        completed = true
+    }
+}
+
+/// Indexed twin of [[View.memo]] keyed by `prefix` and `ix` in a domain disjoint from string and byte keys.
+/// Commits via `end_memo` on normal return and aborts via `abort_memo` on early `fail`/`?` exit.
+@inline
+pub fn View.memo_prefixed<Msg: std.Clone>(mut v: View<Msg>, prefix: str, ix: u64, stamp: u64, body: |mut ui.View<Msg>| -> ()) {
+    if v.begin_memo_prefixed(prefix, ix, stamp) is .Some(g) {
+        let completed = false
+        defer {
+            if completed { v.end_memo(move g) } else { v.abort_memo(move g) }
+        }
+        body(mut v)
+        completed = true
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pop_memo<Msg>(mut v: View<Msg>, move group: MemoGroup) -> ui.engine.OpenMemo {
+    let depth = v.memo.stack.len()
+    ui.engine.require_memo_pair(depth > 0)
+    let opened = v.memo.stack[depth - 1]
+    ui.engine.require_memo_pair(group.serial == opened.serial && ui.engine.memo_parent(v) == opened.parent)
+    v.memo.stack.truncate(depth - 1)
+    opened
+}
+
+pub fn View.end_memo<Msg: std.Clone>(mut v: View<Msg>, move group: MemoGroup) {
+    let opened = pop_memo(mut v, move group)
+    if v.memo.recording is .Some(r) && ui.engine.memo_closed(v, r.start) {
+        let end_ord = v.next_ord[v.next_ord.len() - 1]
+        v.memo.entries[r.slot].reads_viewport = v.reads_viewport
+        v.memo.entries[r.slot].reads_hover = v.reads_hover
+        v.memo.entries[r.slot].reads_measure = v.reads_measure
+        v.memo.entries[r.slot].measure_miss = v.measure_miss
+        v.memo.entries[r.slot].hovered = if v.reads_hover { v.hovered } else { ui.Id.none() }
+        v.memo.entries[r.slot].measure_font_epoch = if v.reads_measure { v.measure.font_epoch } else { 0u64 }
+        v.memo.entries[r.slot].measure_fill_rev = if v.reads_measure { v.measure.fill_rev } else { 0u64 }
+        v.memo.entries[r.slot].measure_drop_rev = if v.reads_measure { v.measure.drop_rev } else { 0u64 }
+        v.memo.entries[r.slot].start_ord = r.start.start_ord
+        v.memo.entries[r.slot].ord_delta = end_ord.wrapping_sub(r.start.start_ord)
+        ui.engine.capture_memo(mut v.memo.entries[r.slot], v.decl, v.msgs, r.start)
+        v.memo.note_run(r.slot, r.start.nodes, v.decl.len())
+    }
+    v.memo.recording = .None
+    if opened.read_before { v.reads_viewport = true }
+    if opened.read_hover_before { v.reads_hover = true }
+    if opened.read_measure_before { v.reads_measure = true }
+    if opened.miss_measure_before { v.measure_miss = true }
+}
+
+/// Closes an open memo group without caching its partial declaration, restoring
+/// the memo stack, viewport-read, hover-read, and measure-read state.
+@budget(max_heap_allocs: 0)
+pub fn View.abort_memo<Msg>(mut v: View<Msg>, move group: MemoGroup) {
+    let opened = pop_memo(mut v, move group)
+    if v.memo.recording is .Some(r) {
+        v.memo.entries[r.slot].ready = false
+        v.memo.entries[r.slot].msgs.clear()
+    }
+    v.memo.recording = .None
+    if opened.read_before { v.reads_viewport = true }
+    if opened.read_hover_before { v.reads_hover = true }
+    if opened.read_measure_before { v.reads_measure = true }
+    if opened.miss_measure_before { v.measure_miss = true }
+}

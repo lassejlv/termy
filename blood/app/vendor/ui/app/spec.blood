@@ -1,0 +1,325 @@
+/// Declarative desktop window geometry, chrome, lifecycle policies, fonts, and FD wakes declared through `Shell.fd`.
+namespace ui.app
+
+/// Single-window key type for `Runner<ui.app.Main, Msg>` and `ui.app.run`.
+@derive(Copy, Eq, Show)
+pub struct Main {}
+
+/// Default window key value for single-window apps.
+pub const MAIN: ui.app.Main = ui.app.Main {}
+
+/// Logical point dimensions.
+@derive(Copy, Eq, Show)
+pub struct Size {
+    pub w: f32
+    pub h: f32
+}
+
+/// Constructs a logical-point `Size`.
+@budget(max_heap_allocs: 0)
+pub fn Size.new(w: f32, h: f32) -> ui.app.Size { ui.app.Size { w, h } }
+
+/// Logical point screen/panel origin.
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: f32
+    pub y: f32
+}
+
+/// Constructs a logical-point `Point`.
+@budget(max_heap_allocs: 0)
+pub fn Point.new(x: f32, y: f32) -> ui.app.Point { ui.app.Point { x, y } }
+
+/// Toolbar configuration for a `WindowKind.Standard` window (`sidebar_w` exists only when unified).
+/// Note: toggling between `None` and `Unified` applies on open; changing `sidebar_w` diffs live.
+@derive(Copy, Eq, Show)
+pub enum Toolbar {
+    None
+    Unified { pub sidebar_w: f32 = 0.0 }
+}
+
+/// How `Runner` handles a window's close request (`EV_QUIT` on that window).
+/// Attaching `Shell.on_close` to a window keeps it open and delivers that message instead of
+/// closing, taking precedence over `WindowKind`'s `close` policy.
+@derive(Copy, Eq, Show)
+pub enum ClosePolicy {
+    /// Close and remove the window immediately, suppressing automatic reopen while the same WinId stays declared (omit it from a shell pass to allow reopening it later). Under QuitPolicy.LastWindowClosed this exits once no live windows remain, unless Shell.on_quit intercepts it.
+    Close
+    /// Hide the window immediately without closing it and keep it hidden while the shell pass continues to emit visible: true. Emit visible: false (or omit the window) to clear the suppression; attach Shell.on_close when you want state-owned visibility.
+    Hide
+    /// Keep the window open; receive close requests through `Shell.on_close` and decide.
+    /// Note (macOS): AppKit posts `EV_QUIT` from both `windowWillClose:` (after ordering
+    /// the window out) and `applicationShouldTerminate:` (leaving it on screen), so `Runner` marks
+    /// non-headless macOS visibility as uncertain until the next `shell` pass either explicitly
+    /// hides it (`visible: false`) or re-shows it once painted (`visible: true`).
+    Ask
+}
+
+/// How Runner reacts when no live windows remain after at least one window has opened (or when ClosePolicy.Ask intercepts closing the sole window under Ask). Shell.on_quit fires whenever the live window count drops to zero (including programmatic omission from shell) under LastWindowClosed or Ask, and on sole-window ClosePolicy.Ask EV_QUIT under Ask; Explicit never triggers on_quit on window close. Note (macOS): applicationShouldTerminate: / Cmd+Q and windowWillClose: currently emit the same EV_QUIT, so a window with Shell.on_close receives EV_QUIT first until the host event protocol distinguishes them.
+@derive(Copy, Eq, Show)
+pub enum QuitPolicy {
+    /// Exit the runner loop once the last live window closes, or deliver `Shell.on_quit`
+    /// when attached (staying alive until `Cmds.quit()`, `runner.request_quit()`, or
+    /// removal of `on_quit`).
+    LastWindowClosed
+    /// Keep running until `runner.request_quit()` or `Cmds.quit()` (never fires
+    /// `Shell.on_quit` on window close).
+    Explicit
+    /// Keep running and deliver Shell.on_quit when attached (on EV_QUIT or when the last window is omitted), or set runner.quit_requested() on EV_QUIT when Shell.on_quit is not attached.
+    Ask
+}
+
+/// Desktop window kind and geometry. Switching between `WindowKind` variants or toggling
+/// open-time flags (`tabbed`, `focus`, `ignores_mouse`, `Toolbar.None` vs `Unified`) applies
+/// when opening a new window; reactive fields (`visible`, `min`, `toolbar.sidebar_w`, `close`,
+/// `level`, and `FloatingPanel`/`OverlayHud` `size` and `origin`) diff each turn.
+@derive(Copy, Eq, Show)
+pub enum WindowKind {
+    Standard {
+        pub initial_size: ui.app.Size
+        pub initial_origin: Option<ui.app.Point> = .None
+        pub min: Option<ui.app.Size> = .None
+        pub toolbar: ui.app.Toolbar = .None
+        pub close: ui.app.ClosePolicy = .Close
+        pub visible: bool = true
+        pub tabbed: bool = false
+    }
+    FloatingPanel {
+        pub size: ui.app.Size
+        pub origin: Option<ui.app.Point> = .None
+        pub min: Option<ui.app.Size> = .None
+        pub focus: ui.PanelFocus = ui.PanelFocus.NonActivating
+        pub ignores_mouse: bool = false
+        pub close: ui.app.ClosePolicy = .Hide
+        pub visible: bool = true
+    }
+    OverlayHud {
+        pub size: ui.app.Size
+        pub origin: Option<ui.app.Point> = .None
+        pub ignores_mouse: bool = false
+        pub level: ui.WindowLevel = ui.WindowLevel.Status
+        pub close: ui.app.ClosePolicy = .Hide
+        pub visible: bool = true
+    }
+}
+
+/// Full declarative specification for one desktop window.
+@derive(Copy)
+pub struct WindowSpec {
+    pub kind: ui.app.WindowKind
+    pub theme: ui.tokens.Theme = ui.tokens.Theme.Dark
+    pub motion: ui.MotionPref = ui.MotionPref.Full
+    pub screen_share_private: bool = false
+    pub capacity: u64 = 256u64
+}
+
+/// Value equality for `ui.tokens.Theme` (`Theme` does not currently derive `Eq`).
+@budget(max_heap_allocs: 0)
+pub fn theme_eq(a: ui.tokens.Theme, b: ui.tokens.Theme) -> bool {
+    match a {
+        .Dark => b is .Dark
+        .Light => b is .Light
+    }
+}
+
+impl std.Eq for ui.app.WindowSpec {
+    fn eq(a: ui.app.WindowSpec, b: ui.app.WindowSpec) -> bool {
+        a.kind == b.kind
+            && ui.app.theme_eq(a.theme, b.theme)
+            && a.motion == b.motion
+            && a.capacity == b.capacity
+            && a.screen_share_private == b.screen_share_private
+    }
+}
+
+/// Shorthand for a standard titled dark window of `(w, h)` logical points.
+@budget(max_heap_allocs: 0)
+pub fn WindowSpec.standard(w: f32, h: f32) -> ui.app.WindowSpec {
+    ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w, h } } }
+}
+
+/// Font family/file registration applied to every opened window in a `Runner`.
+pub struct FontSpec {
+    pub face: u8
+    pub spec: str
+    pub weight: u8 = 0u8
+}
+
+/// Reusable collection of font registrations installed via `Runner.set_fonts`.
+pub struct FontSet {
+    items: Vec<ui.app.FontSpec> = []
+}
+
+/// Creates an empty `FontSet`.
+pub fn FontSet.new() -> ui.app.FontSet { ui.app.FontSet {} }
+
+/// Number of font registrations in `fs`.
+@budget(max_heap_allocs: 0)
+pub fn FontSet.len(fs: ui.app.FontSet) -> u64 { fs.items.len() }
+
+/// Adds or replaces the registration for `(face, weight)`.
+pub fn FontSet.add(mut fs: ui.app.FontSet, face: u8, spec: str, weight: u8 = 0u8) {
+    let i: u64 = 0u64
+    while i < fs.items.len() {
+        if fs.items[i].face == face && fs.items[i].weight == weight {
+            fs.items[i].spec = spec.clone()
+            return
+        }
+        i += 1u64
+    }
+    fs.items.push(ui.app.FontSpec { face, spec: spec.clone(), weight })
+}
+
+/// Recorded when opening a declared window fails (`!Window.is_open()`), without crashing siblings.
+@derive(Copy, Eq, Show)
+pub struct OpenError<WinId> { pub id: WinId }
+
+/// Internal to `Runner`: custom `HostEvent.kind` posted by `Window.watch_fd` for
+/// `Shell.fd` wakes (carries `fd` in `HostEvent.a`).
+pub const FD_WAKE_EVENT_KIND: u32 = 0x4001u32
+
+/// Single-window idle poll sleep (ms) when no animation, timer, or degraded `Shell.fd` wake is pending.
+/// Hosts wake immediately on events, `post_event`, or `Shell.fd`; Linux, Windows, and headless
+/// macOS cap this wait internally at 2,000 ms.
+pub const DEFAULT_IDLE_WAIT_MS: u64 = 60_000u64
+
+/// Poll cap (ms) while an animation/scroll/drift is active or multiple windows are open
+/// without a shared wake queue.
+pub const ACTIVE_WAIT_MS: u64 = 16u64
+
+/// Poll ceiling (ms) when a `Shell.fd` wake could not attach (e.g. hosts without `watch_fd`).
+pub const DEGRADED_FD_WAIT_MS: u64 = 4u64
+
+/// Maximum events drained per window on one poll turn (prevents one window from starving siblings).
+priv const PER_WINDOW_EVENT_CAP: u64 = 64u64
+
+/// `std.os.target_os()` tags (`compiler/codegen/target_profile.blood`).
+priv const OS_LINUX: u8 = 0u8
+priv const OS_MACOS: u8 = 1u8
+
+@budget(max_heap_allocs: 0)
+priv fn kind_initial_size(k: ui.app.WindowKind) -> ui.app.Size {
+    match k {
+        .Standard { initial_size, .. } => initial_size
+        .FloatingPanel { size, .. } => size
+        .OverlayHud { size, .. } => size
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kind_visible(k: ui.app.WindowKind) -> bool {
+    match k {
+        .Standard { visible, .. } => visible
+        .FloatingPanel { visible, .. } => visible
+        .OverlayHud { visible, .. } => visible
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kind_close_policy(k: ui.app.WindowKind) -> ui.app.ClosePolicy {
+    match k {
+        .Standard { close, .. } => close
+        .FloatingPanel { close, .. } => close
+        .OverlayHud { close, .. } => close
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kind_min_size(k: ui.app.WindowKind) -> ui.app.Size {
+    let opt = match k {
+        .Standard { min, .. } => min
+        .FloatingPanel { min, .. } => min
+        .OverlayHud { .. } => Option<ui.app.Size>.None
+    }
+    match opt {
+        .Some(sz) => sz
+        .None => ui.app.Size { w: 0.0, h: 0.0 }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kind_sidebar_w(k: ui.app.WindowKind) -> f32 {
+    match k {
+        .Standard { toolbar, .. } => match toolbar {
+            .None => 0.0
+            .Unified { sidebar_w } => sidebar_w
+        }
+        _ => 0.0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kind_origin(k: ui.app.WindowKind) -> Option<ui.app.Point> {
+    match k {
+        .Standard { initial_origin, .. } => initial_origin
+        .FloatingPanel { origin, .. } => origin
+        .OverlayHud { origin, .. } => origin
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kind_level(k: ui.app.WindowKind) -> Option<ui.WindowLevel> {
+    match k {
+        .OverlayHud { level, .. } => .Some(level)
+        _ => .None
+    }
+}
+
+/// Converts a `WindowKind` into the canonical native `ui.SurfaceMode` for `ui.Window.open`.
+@budget(max_heap_allocs: 0)
+pub fn WindowKind.surface_mode(k: ui.app.WindowKind, start_hidden: bool) -> ui.SurfaceMode {
+    let mn = kind_min_size(k)
+    match k {
+        .Standard { toolbar, tabbed, .. } => .Standard {
+            start_hidden
+            unified_toolbar: !(toolbar is .None)
+            tabbed
+            min_w_pt: mn.w
+            min_h_pt: mn.h
+        }
+        .FloatingPanel { focus, ignores_mouse, .. } => .FloatingPanel {
+            start_hidden
+            focus
+            ignores_mouse
+            min_w_pt: mn.w
+            min_h_pt: mn.h
+        }
+        .OverlayHud { ignores_mouse, .. } => .OverlayHud {
+            start_hidden
+            ignores_mouse
+        }
+    }
+}
+
+/// Converts a `WindowKind` into a `ui.SurfaceMode.Headless` at `scale`, preserving min size.
+@budget(max_heap_allocs: 0)
+pub fn WindowKind.headless_mode(k: ui.app.WindowKind, scale: ui.BackingScale) -> ui.SurfaceMode {
+    let mn = kind_min_size(k)
+    .Headless { scale, min_w_pt: mn.w, min_h_pt: mn.h }
+}
+
+/// Maximum logical dimension accepted by native hosts (matches `pkg/ui/window/shell.blood`).
+priv const MAX_LOGICAL_PT: f32 = 16384.0
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_min_pt(v: f32) -> f32 {
+    let pos = ui.nonneg_f32(v)
+    if pos > MAX_LOGICAL_PT { MAX_LOGICAL_PT } else { pos }
+}
+
+/// Normalizes a logical dimension identically to `ui.Window.open` (`ceil(max(dim, min))`, capped at 16384).
+@budget(max_heap_allocs: 0)
+priv fn clamp_open_dim(dim: f32, min_pt: f32) -> u64 {
+    let base = clamp_min_pt(dim)
+    let min_c = clamp_min_pt(min_pt)
+    let want = if min_c > base { min_c } else { base }
+    let floor_u = want.to_u64()
+    if floor_u.to_f32() < want { floor_u + 1u64 } else { floor_u }
+}
+
+/// Clamps a reactive `FloatingPanel` / `OverlayHud` dimension to `[ceil(min), 16384]` (or `0` if `< 10`).
+@budget(max_heap_allocs: 0)
+priv fn clamp_logical_pt(v: f32, min_pt: f32) -> u32 {
+    let d = clamp_open_dim(v, min_pt)
+    if d < 10u64 { 0u32 } else { d.to_u32() }
+}

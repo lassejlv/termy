@@ -1,0 +1,962 @@
+/// Pure interaction primitives for `pkg/ui` (zero-allocation for warmed operations within reserved capacity):
+///
+/// - Key routing (`KeyOutcome`, `KeyChord`, `KeyBinding`, `KeyContextStack`, `KeyRouter`,
+///   `KeyRoutePhase`, `KeyRouteStep`, `dispatch_key_route`), reusing `ui.tokens.Key`,
+///   `ui.tokens.KEY_*`, `ui.tokens.MOD_*`, `ui.KeyIn`, and `ui.Mods`.
+/// - Focus modality and deferred focus (`FocusModality`, `FocusCmd`, `FocusChange`,
+///   `FocusManager`) so focus transitions never mutate re-entrantly during build or dispatch.
+/// - Typed scroll events and overflow-safe scroll-into-view math (`ScrollUnit`, `ScrollEvent`,
+///   `ScrollAlign`, `ScrollTo`, `resolve_scroll_offset`), reusing `ui.ScrollPhase` from
+///   `pkg/ui/step.blood` alongside `momentum_phase` (matching `Input.Wheel`).
+/// - Semantic cursor intent (`CursorIntent`, mapping cleanly to `ui.PointerCursor` in
+///   `pkg/ui/host/abi.blood`) and the pure internal drag-and-drop state machine (`DragPhase`,
+///   `DropEffect`, `DragPayloadId`, `DragState`, `DragController`).
+///
+/// Every entry point is strictly pure (`needs {}`), free of `unsafe`, and keeps all `@derive(Copy)`
+/// structs at `<= 64` bytes.
+namespace ui
+
+// --- Capacity defaults & sentinels ---
+
+/// Reserved context identifier for global key bindings (always matches at lowest precedence).
+pub const KEY_CONTEXT_GLOBAL: u32 = 0u32
+/// Default maximum nesting depth for `KeyContextStack`.
+pub const KEY_CONTEXT_MAX_DEPTH: u64 = 64u64
+/// Default maximum number of registered bindings held by `KeyRouter`.
+pub const KEY_ROUTER_MAX_BINDINGS: u64 = 4096u64
+/// Default maximum number of queued deferred commands in `FocusManager`.
+pub const FOCUS_QUEUE_MAX: u64 = 64u64
+
+priv const KEY_CODE_SPACE: u32 = 32u32
+priv const KEY_FN_MAX: u8 = 35u8
+priv const SIGN_BIT_U64: u64 = 0x8000_0000_0000_0000u64
+
+// --- 1. Key routing & context stack ---
+
+/// Result of offering a routed key event to a single stage or node handler.
+///
+/// Both `Consumed` and `StopPropagation` halt further dispatch in `dispatch_key_route`; callers
+/// distinguish them to tell whether a command consumed the key or a barrier merely stopped bubbling.
+@derive(Copy, Eq, Hash, Show)
+pub enum KeyOutcome {
+    Ignored
+    Consumed
+    StopPropagation
+}
+
+impl std.Default for ui.KeyOutcome {
+    fn default() -> ui.KeyOutcome { ui.KeyOutcome.Ignored }
+}
+
+/// Returns `true` when `outcome` halts propagation (`Consumed` or `StopPropagation`).
+@budget(max_heap_allocs: 0)
+pub fn KeyOutcome.stops(outcome: ui.KeyOutcome) -> bool {
+    !(outcome is .Ignored)
+}
+
+/// Exact key chord identified by a Unicode scalar or `ui.tokens.KEY_*` code plus modifier bits.
+///
+/// Bits `0..=3` of `mods` follow `ui.tokens.MOD_SHIFT`, `MOD_ALT`, `MOD_CTRL`, and `MOD_SUPER`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct KeyChord {
+    pub key_code: u32
+    pub mods: u16 = 0u16
+}
+
+/// Converts `ui.Mods` into the canonical `ui.tokens.MOD_*` bitmask widened to `u16`.
+@budget(max_heap_allocs: 0)
+pub fn mods_to_bits(m: ui.Mods) -> u16 {
+    let bits: u8 = 0u8
+    if m.shift { bits = bits | ui.tokens.MOD_SHIFT }
+    if m.opt { bits = bits | ui.tokens.MOD_ALT }
+    if m.ctrl { bits = bits | ui.tokens.MOD_CTRL }
+    if m.cmd { bits = bits | ui.tokens.MOD_SUPER }
+    bits.to_u16()
+}
+
+/// Constructs a `KeyChord` from a raw key code and modifier bitmask.
+@budget(max_heap_allocs: 0)
+pub fn KeyChord.new(key_code: u32, mods: u16) -> ui.KeyChord {
+    ui.KeyChord { key_code, mods }
+}
+
+/// Converts a `ui.tokens.Key` and `ui.tokens.MOD_*` byte mask into a `KeyChord`.
+@budget(max_heap_allocs: 0)
+pub fn KeyChord.from_token_key(key: ui.tokens.Key, mods: u8) -> ui.KeyChord {
+    let code: u32 = match key {
+        ui.tokens.Key.Tab => ui.tokens.KEY_TAB
+        ui.tokens.Key.Space => KEY_CODE_SPACE
+        ui.tokens.Key.Enter => ui.tokens.KEY_ENTER
+        ui.tokens.Key.Backspace => ui.tokens.KEY_BACKSPACE
+        ui.tokens.Key.Delete => ui.tokens.KEY_DELETE
+        ui.tokens.Key.Left => ui.tokens.KEY_LEFT
+        ui.tokens.Key.Right => ui.tokens.KEY_RIGHT
+        ui.tokens.Key.Up => ui.tokens.KEY_UP
+        ui.tokens.Key.Down => ui.tokens.KEY_DOWN
+        ui.tokens.Key.Home => ui.tokens.KEY_HOME
+        ui.tokens.Key.End => ui.tokens.KEY_END
+        ui.tokens.Key.PageUp => ui.tokens.KEY_PAGE_UP
+        ui.tokens.Key.PageDown => ui.tokens.KEY_PAGE_DOWN
+        ui.tokens.Key.Escape => ui.tokens.KEY_ESCAPE
+    }
+    ui.KeyChord { key_code: code, mods: mods.to_u16() }
+}
+
+/// Converts a `ui.KeyIn` and `ui.Mods` into a `KeyChord`, returning `.None` for out-of-range
+/// function keys or system-wide `Hotkey` IDs (which do not map to a key code).
+@budget(max_heap_allocs: 0)
+pub fn KeyChord.from_key_in(key: ui.KeyIn, mods: ui.Mods) -> Option<ui.KeyChord> {
+    let mb = ui.mods_to_bits(mods)
+    let code: u32 = match key {
+        ui.KeyIn.Tab => ui.tokens.KEY_TAB
+        ui.KeyIn.Space => KEY_CODE_SPACE
+        ui.KeyIn.Enter => ui.tokens.KEY_ENTER
+        ui.KeyIn.Backspace => ui.tokens.KEY_BACKSPACE
+        ui.KeyIn.Delete => ui.tokens.KEY_DELETE
+        ui.KeyIn.Left => ui.tokens.KEY_LEFT
+        ui.KeyIn.Right => ui.tokens.KEY_RIGHT
+        ui.KeyIn.Up => ui.tokens.KEY_UP
+        ui.KeyIn.Down => ui.tokens.KEY_DOWN
+        ui.KeyIn.Home => ui.tokens.KEY_HOME
+        ui.KeyIn.End => ui.tokens.KEY_END
+        ui.KeyIn.PageUp => ui.tokens.KEY_PAGE_UP
+        ui.KeyIn.PageDown => ui.tokens.KEY_PAGE_DOWN
+        ui.KeyIn.Escape => ui.tokens.KEY_ESCAPE
+        ui.KeyIn.F { n } => {
+            if n < 1u8 || n > KEY_FN_MAX { return .None }
+            ui.tokens.KEY_F1 + (n - 1u8).to_u32()
+        }
+        ui.KeyIn.Char { ch } => ch
+        ui.KeyIn.Hotkey { .. } => return .None
+    }
+    .Some(ui.KeyChord { key_code: code, mods: mb })
+}
+
+/// Single key binding entry mapping `chord` within `context_id` (`0` = global) to `command_id`.
+@derive(Copy, Eq, Hash, Show)
+pub struct KeyBinding {
+    pub chord: ui.KeyChord
+    pub context_id: u32 = ui.KEY_CONTEXT_GLOBAL
+    pub command_id: u32
+    pub priority: u16 = 0u16
+    pub when_repeat: bool = false
+}
+
+/// Bounded stack of active hierarchical key-context IDs (outermost at index `0`, innermost last).
+pub struct KeyContextStack {
+    priv items: Vec<u32>
+    priv max_depth: u64
+}
+
+/// Creates an empty `KeyContextStack` bounded to `KEY_CONTEXT_MAX_DEPTH`.
+pub fn KeyContextStack.new() -> ui.KeyContextStack {
+    ui.KeyContextStack { items: [], max_depth: ui.KEY_CONTEXT_MAX_DEPTH }
+}
+
+/// Creates an empty `KeyContextStack` reserving `min(cap, KEY_CONTEXT_MAX_DEPTH)` slots up front.
+pub fn KeyContextStack.with_capacity(cap: u64) -> ui.KeyContextStack {
+    let reserve = std.num.min<u64>(cap, ui.KEY_CONTEXT_MAX_DEPTH)
+    ui.KeyContextStack { items: Vec.with_capacity<u32>(reserve), max_depth: ui.KEY_CONTEXT_MAX_DEPTH }
+}
+
+/// Creates an empty `KeyContextStack` with an explicit maximum depth and matching initial capacity.
+pub fn KeyContextStack.with_max_depth(max_depth: u64) -> ui.KeyContextStack {
+    ui.KeyContextStack { items: Vec.with_capacity<u32>(max_depth), max_depth }
+}
+
+/// Clears all pushed contexts while retaining the backing allocation for warm reuse.
+@budget(max_heap_allocs: 0)
+pub fn KeyContextStack.reset(mut s: ui.KeyContextStack) {
+    s.items.clear()
+}
+
+/// Pushes `ctx_id` onto the top of the stack; returns `false` when already at `max_depth`.
+pub fn KeyContextStack.push(mut s: ui.KeyContextStack, ctx_id: u32) -> bool {
+    if s.items.len() >= s.max_depth { return false }
+    s.items.push(ctx_id)
+    true
+}
+
+/// Pops and returns the innermost context ID, or `.None` when empty.
+@budget(max_heap_allocs: 0)
+pub fn KeyContextStack.pop(mut s: ui.KeyContextStack) -> Option<u32> {
+    if s.items.is_empty() { return .None }
+    let v = s.items.pop() catch { std.NotFound {} => return .None }
+    .Some(v)
+}
+
+/// Returns `true` if `ctx_id` is currently present on the stack.
+@budget(max_heap_allocs: 0)
+pub fn KeyContextStack.contains(s: ui.KeyContextStack, ctx_id: u32) -> bool {
+    for id in s.items {
+        if id == ctx_id { return true }
+    }
+    false
+}
+
+/// Returns the innermost context ID without removing it, or `.None` when empty.
+@budget(max_heap_allocs: 0)
+pub fn KeyContextStack.top(s: ui.KeyContextStack) -> Option<u32> {
+    let n = s.items.len()
+    if n == 0u64 { .None } else { .Some(s.items[n - 1u64]) }
+}
+
+/// Number of currently pushed contexts.
+@budget(max_heap_allocs: 0)
+pub fn KeyContextStack.len(s: ui.KeyContextStack) -> u64 { s.items.len() }
+
+/// Returns `true` when no contexts are pushed.
+@budget(max_heap_allocs: 0)
+pub fn KeyContextStack.is_empty(s: ui.KeyContextStack) -> bool { s.items.is_empty() }
+
+/// Allocated slot capacity retained across `reset`.
+@budget(max_heap_allocs: 0)
+pub fn KeyContextStack.cap(s: ui.KeyContextStack) -> u64 { s.items.cap() }
+
+/// Maximum number of contexts this stack will accept.
+@budget(max_heap_allocs: 0)
+pub fn KeyContextStack.max_depth(s: ui.KeyContextStack) -> u64 { s.max_depth }
+
+/// Returns the active context IDs as a read-only slice ordered outermost to innermost.
+@budget(max_heap_allocs: 0)
+pub fn KeyContextStack.as_slice(s: ui.KeyContextStack) -> [u32] { s.items.view_of() }
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn context_rank(contexts: [u32], ctx_id: u32) -> Option<u64> {
+    // Global (0) always receives rank 0 even if a caller pushed 0 onto the stack.
+    if ctx_id == ui.KEY_CONTEXT_GLOBAL { return .Some(0u64) }
+    let n = contexts.len()
+    for step in 0u64..n {
+        let idx = n - 1u64 - step
+        if contexts[idx] == ctx_id { return .Some(idx + 1u64) }
+    }
+    .None
+}
+
+/// Resolves `chord` against `bindings` and an outermost-to-innermost `contexts` slice.
+///
+/// Precedence:
+/// 1. Innermost (most recently pushed) matching context wins; `KEY_CONTEXT_GLOBAL` (`0`) is lowest.
+/// 2. Higher `priority` wins within the same context rank.
+/// 3. Earliest registration index breaks remaining ties deterministically.
+///
+/// Bindings with `when_repeat == false` are skipped when `is_repeat` is `true`.
+@budget(max_heap_allocs: 0)
+pub fn resolve_key_bindings(bindings: [ui.KeyBinding], chord: ui.KeyChord, is_repeat: bool, contexts: [u32]) -> Option<u32> {
+    let found = false
+    let best_rank: u64 = 0u64
+    let best_priority: u16 = 0u16
+    let best_cmd: u32 = 0u32
+    for b in bindings {
+        if b.chord != chord { continue }
+        if is_repeat && !b.when_repeat { continue }
+        let .Some(rank) = context_rank(contexts, b.context_id) else { continue }
+        if !found || rank > best_rank || (rank == best_rank && b.priority > best_priority) {
+            found = true
+            best_rank = rank
+            best_priority = b.priority
+            best_cmd = b.command_id
+        }
+    }
+    if found { .Some(best_cmd) } else { .None }
+}
+
+/// Deterministic, bounded registry of `KeyBinding` entries with zero-allocation resolution.
+pub struct KeyRouter {
+    priv bindings: Vec<ui.KeyBinding>
+    priv max_bindings: u64
+}
+
+/// Creates an empty `KeyRouter` bounded to `KEY_ROUTER_MAX_BINDINGS`.
+pub fn KeyRouter.new() -> ui.KeyRouter {
+    ui.KeyRouter { bindings: [], max_bindings: ui.KEY_ROUTER_MAX_BINDINGS }
+}
+
+/// Creates an empty `KeyRouter` reserving `cap` slots up front (raising the cap if `cap` exceeds
+/// `KEY_ROUTER_MAX_BINDINGS`).
+pub fn KeyRouter.with_capacity(cap: u64) -> ui.KeyRouter {
+    let limit = std.num.max<u64>(cap, ui.KEY_ROUTER_MAX_BINDINGS)
+    ui.KeyRouter { bindings: Vec.with_capacity<ui.KeyBinding>(cap), max_bindings: limit }
+}
+
+/// Creates an empty `KeyRouter` with an explicit maximum binding count and matching capacity.
+pub fn KeyRouter.with_max(max_bindings: u64) -> ui.KeyRouter {
+    ui.KeyRouter { bindings: Vec.with_capacity<ui.KeyBinding>(max_bindings), max_bindings }
+}
+
+/// Appends `binding` to the router; returns `false` when already at `max_bindings`.
+pub fn KeyRouter.register(mut r: ui.KeyRouter, binding: ui.KeyBinding) -> bool {
+    if r.bindings.len() >= r.max_bindings { return false }
+    r.bindings.push(binding)
+    true
+}
+
+/// Removes all registered bindings while retaining backing capacity.
+@budget(max_heap_allocs: 0)
+pub fn KeyRouter.clear(mut r: ui.KeyRouter) { r.bindings.clear() }
+
+/// Number of registered bindings.
+@budget(max_heap_allocs: 0)
+pub fn KeyRouter.len(r: ui.KeyRouter) -> u64 { r.bindings.len() }
+
+/// Returns `true` when no bindings are registered.
+@budget(max_heap_allocs: 0)
+pub fn KeyRouter.is_empty(r: ui.KeyRouter) -> bool { r.bindings.is_empty() }
+
+/// Allocated binding capacity retained across `clear`.
+@budget(max_heap_allocs: 0)
+pub fn KeyRouter.cap(r: ui.KeyRouter) -> u64 { r.bindings.cap() }
+
+/// Returns the registered bindings in insertion order.
+@budget(max_heap_allocs: 0)
+pub fn KeyRouter.bindings(r: ui.KeyRouter) -> [ui.KeyBinding] { r.bindings.view_of() }
+
+/// Resolves `chord` against `r` using the active `contexts` stack with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn KeyRouter.resolve(r: ui.KeyRouter, chord: ui.KeyChord, is_repeat: bool, contexts: ui.KeyContextStack) -> Option<u32> {
+    ui.resolve_key_bindings(r.bindings.view_of(), chord, is_repeat, contexts.as_slice())
+}
+
+/// Propagation phase of a routed key event along an ancestor-to-target node path.
+@derive(Copy, Eq, Hash, Show)
+pub enum KeyRoutePhase {
+    Capture
+    Target
+    Bubble
+}
+
+/// One delivery step passed to the visitor callback during `dispatch_key_route`.
+@derive(Copy, Eq, Hash, Show)
+pub struct KeyRouteStep {
+    pub node: u32
+    pub phase: ui.KeyRoutePhase
+}
+
+/// Walks `path` (ordered outermost ancestor at index `0` to target at index `len - 1`) in
+/// capture -> target -> bubble order, invoking `visit` at each step.
+///
+/// Stops immediately on the first `Consumed` or `StopPropagation` outcome and returns it; returns
+/// `Ignored` for an empty path or when every step ignores the event.
+pub fn dispatch_key_route(path: [u32], visit: |ui.KeyRouteStep| -> ui.KeyOutcome) -> ui.KeyOutcome {
+    let n = path.len()
+    if n == 0u64 { return ui.KeyOutcome.Ignored }
+    let last = n - 1u64
+    for i in 0u64..last {
+        let out = visit(ui.KeyRouteStep { node: path[i], phase: ui.KeyRoutePhase.Capture })
+        if !(out is .Ignored) { return out }
+    }
+    let target_out = visit(ui.KeyRouteStep { node: path[last], phase: ui.KeyRoutePhase.Target })
+    if !(target_out is .Ignored) { return target_out }
+    for step in 0u64..last {
+        let idx = last - 1u64 - step
+        let out = visit(ui.KeyRouteStep { node: path[idx], phase: ui.KeyRoutePhase.Bubble })
+        if !(out is .Ignored) { return out }
+    }
+    ui.KeyOutcome.Ignored
+}
+
+// --- 2. Focus modality & deferred focus ---
+
+/// Input modality through which focus was most recently established.
+@derive(Copy, Eq, Hash, Show)
+pub enum FocusModality {
+    Programmatic
+    Pointer
+    Keyboard
+}
+
+impl std.Default for ui.FocusModality {
+    fn default() -> ui.FocusModality { ui.FocusModality.Programmatic }
+}
+
+/// Returns `true` when this modality should render a visible focus ring (`Keyboard` only).
+@budget(max_heap_allocs: 0)
+pub fn FocusModality.shows_focus_ring(m: ui.FocusModality) -> bool {
+    m is .Keyboard
+}
+
+/// Deferred focus command queued during build or event dispatch and applied atomically in `flush`.
+@derive(Copy, Eq, Hash, Show)
+pub enum FocusCmd {
+    Focus { node: u32, modality: ui.FocusModality }
+    Blur { node: u32 }
+    BlurAny
+    Restore { fallback: Option<u32> }
+}
+
+/// Net transition observed across one `FocusManager.flush` call.
+@derive(Copy, Eq, Hash, Show)
+pub struct FocusChange {
+    pub from: Option<u32>
+    pub to: Option<u32>
+    pub modality: ui.FocusModality
+    /// `true` when the focused node changed (`from != to`).
+    pub changed: bool
+    /// `true` when visible focus chrome appeared, disappeared, or moved to a different node.
+    pub ring_changed: bool
+}
+
+/// Tracks logical focus, prior focus, modality, and a bounded FIFO queue of deferred commands.
+pub struct FocusManager {
+    pub current: Option<u32>
+    pub previous: Option<u32>
+    pub modality: ui.FocusModality
+    priv queue: Vec<ui.FocusCmd>
+    priv max_queue: u64
+}
+
+/// Creates a `FocusManager` with no focus and a queue bounded to `FOCUS_QUEUE_MAX`.
+pub fn FocusManager.new() -> ui.FocusManager {
+    ui.FocusManager {
+        current: .None
+        previous: .None
+        modality: ui.FocusModality.Programmatic
+        queue: []
+        max_queue: ui.FOCUS_QUEUE_MAX
+    }
+}
+
+/// Creates a `FocusManager` with an explicit queue bound and matching pre-allocated capacity.
+pub fn FocusManager.with_capacity(max_queue: u64) -> ui.FocusManager {
+    ui.FocusManager {
+        current: .None
+        previous: .None
+        modality: ui.FocusModality.Programmatic
+        queue: Vec.with_capacity<ui.FocusCmd>(max_queue)
+        max_queue
+    }
+}
+
+/// Returns `true` when a node is currently focused and the active modality shows a focus ring.
+@budget(max_heap_allocs: 0)
+pub fn FocusManager.focus_visible(m: ui.FocusManager) -> bool {
+    (m.current is .Some(_)) && m.modality.shows_focus_ring()
+}
+
+/// Enqueues a deferred focus command; returns `false` when the queue is full.
+pub fn FocusManager.enqueue(mut m: ui.FocusManager, cmd: ui.FocusCmd) -> bool {
+    if m.queue.len() >= m.max_queue { return false }
+    m.queue.push(cmd)
+    true
+}
+
+/// Number of queued deferred focus commands waiting for `flush`.
+@budget(max_heap_allocs: 0)
+pub fn FocusManager.pending(m: ui.FocusManager) -> u64 { m.queue.len() }
+
+/// Allocated queue capacity retained across `flush` and `reset_queue`.
+@budget(max_heap_allocs: 0)
+pub fn FocusManager.queue_cap(m: ui.FocusManager) -> u64 { m.queue.cap() }
+
+/// Discards all pending commands while retaining queue capacity for warm reuse.
+@budget(max_heap_allocs: 0)
+pub fn FocusManager.reset_queue(mut m: ui.FocusManager) { m.queue.clear() }
+
+/// Applies all queued commands in FIFO order against `is_valid`, clearing the queue afterward
+/// while retaining its backing capacity.
+///
+/// - `Focus { node, modality }` is ignored if `!is_valid(node)`; re-focusing the current node
+///   updates `modality` without overwriting `previous`.
+/// - `Blur { node }` is a no-op when `current != .Some(node)`.
+/// - `BlurAny` clears `current` (recording it in `previous`) when non-empty.
+/// - `Restore { fallback }` focuses `previous` when valid, else `fallback` when valid, else clears
+///   `current` to `.None`, preserving `modality` so keyboard focus rings survive modal dismissal.
+pub fn FocusManager.flush(mut m: ui.FocusManager, is_valid: |u32| -> bool) -> ui.FocusChange {
+    let start_node = m.current
+    let start_ring = m.focus_visible()
+    let count = m.queue.len()
+    for i in 0u64..count {
+        let cmd = m.queue[i]
+        match cmd {
+            ui.FocusCmd.Focus { node, modality } => {
+                if is_valid(node) {
+                    if m.current is .Some(old) {
+                        if old != node { m.previous = .Some(old) }
+                    }
+                    m.current = .Some(node)
+                    m.modality = modality
+                }
+            }
+            ui.FocusCmd.Blur { node } => {
+                if m.current is .Some(old) {
+                    if old == node {
+                        m.previous = .Some(old)
+                        m.current = .None
+                    }
+                }
+            }
+            ui.FocusCmd.BlurAny => {
+                if m.current is .Some(old) {
+                    m.previous = .Some(old)
+                    m.current = .None
+                }
+            }
+            ui.FocusCmd.Restore { fallback } => {
+                let target: Option<u32> = .None
+                if m.previous is .Some(prev) {
+                    if is_valid(prev) { target = .Some(prev) }
+                }
+                if target is .None {
+                    if fallback is .Some(fb) {
+                        if is_valid(fb) { target = .Some(fb) }
+                    }
+                }
+                if target is .Some(next) {
+                    if m.current is .Some(old) {
+                        if old != next { m.previous = .Some(old) }
+                    } else {
+                        m.previous = .None
+                    }
+                    m.current = .Some(next)
+                } else {
+                    if m.current is .Some(old) {
+                        m.previous = if is_valid(old) { .Some(old) } else { .None }
+                    } else {
+                        m.previous = .None
+                    }
+                    m.current = .None
+                }
+            }
+        }
+    }
+    m.queue.clear()
+    let end_node = m.current
+    let end_ring = m.focus_visible()
+    let changed = start_node != end_node
+    let ring_changed = start_ring != end_ring || (changed && end_ring)
+    ui.FocusChange { from: start_node, to: end_node, modality: m.modality, changed, ring_changed }
+}
+
+// --- 3. Typed scroll events & exact scroll-to-view ---
+
+/// Delta unit carried by `ScrollEvent`.
+@derive(Copy, Eq, Hash, Show)
+pub enum ScrollUnit {
+    Pixels
+    Lines
+    Pages
+}
+
+impl std.Default for ui.ScrollUnit {
+    fn default() -> ui.ScrollUnit { ui.ScrollUnit.Pixels }
+}
+
+/// Typed scroll input using `1/64 pt` fixed-point coordinates (matching `ui.tokens.Pt64`).
+///
+/// Reuses `ui.ScrollPhase` from `pkg/ui/step.blood` alongside `momentum_phase` to match
+/// `ui.Input.Wheel` without introducing a second phase enum. When `unit` is `Lines` or `Pages`,
+/// `dx_pt64` and `dy_pt64` hold signed line or page counts scaled by `normalize_delta`.
+@derive(Copy, Eq, Hash, Show)
+pub struct ScrollEvent {
+    pub dx_pt64: i64
+    pub dy_pt64: i64
+    pub x_pt64: i64
+    pub y_pt64: i64
+    pub mods: u16 = 0u16
+    pub unit: ui.ScrollUnit = ui.ScrollUnit.Pixels
+    pub phase: ui.ScrollPhase = ui.ScrollPhase.None
+    pub momentum_phase: ui.ScrollPhase = ui.ScrollPhase.None
+    pub precise: bool = false
+}
+
+/// Returns `true` when this event is part of a post-release momentum scroll phase.
+@budget(max_heap_allocs: 0)
+pub fn ScrollEvent.is_momentum(ev: ui.ScrollEvent) -> bool {
+    !(ev.momentum_phase is .None)
+}
+
+/// Returns `true` when this event represents a discrete wheel detent with no gesture phase.
+@budget(max_heap_allocs: 0)
+pub fn ScrollEvent.is_discrete(ev: ui.ScrollEvent) -> bool {
+    (ev.phase is .None) && (ev.momentum_phase is .None) && !ev.precise
+}
+
+/// Scales `(dx_pt64, dy_pt64)` into `1/64 pt` units using overflow-safe saturating multiplication.
+/// Negative `line_h` or `page_h` values are clamped to `0` so scroll direction cannot invert.
+@budget(max_heap_allocs: 0)
+pub fn ScrollEvent.normalize_delta(ev: ui.ScrollEvent, line_h: i64, page_h: i64) -> (i64, i64) {
+    match ev.unit {
+        ui.ScrollUnit.Pixels => (ev.dx_pt64, ev.dy_pt64)
+        ui.ScrollUnit.Lines => {
+            let lh = if line_h > 0 { line_h } else { 0 }
+            (ev.dx_pt64.saturating_mul(lh), ev.dy_pt64.saturating_mul(lh))
+        }
+        ui.ScrollUnit.Pages => {
+            let ph = if page_h > 0 { page_h } else { 0 }
+            (ev.dx_pt64.saturating_mul(ph), ev.dy_pt64.saturating_mul(ph))
+        }
+    }
+}
+
+/// Alignment policy for `ScrollTo`.
+@derive(Copy, Eq, Hash, Show)
+pub enum ScrollAlign {
+    Start
+    Center
+    End
+    Nearest
+}
+
+impl std.Default for ui.ScrollAlign {
+    fn default() -> ui.ScrollAlign { ui.ScrollAlign.Nearest }
+}
+
+/// Request to bring `[target_start, target_start + target_len)` (in `1/64 pt`) into view.
+@derive(Copy, Eq, Hash, Show)
+pub struct ScrollTo {
+    pub target_start: i64
+    pub target_len: i64
+    pub margin: i64 = 0
+    pub align: ui.ScrollAlign = ui.ScrollAlign.Nearest
+    pub smooth: bool = false
+}
+
+/// Two's-complement signed 128-bit integer for overflow-free intermediate scroll coordinates.
+@derive(Copy, Eq)
+priv struct WideI128 {
+    hi: u64
+    lo: u64
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn i128_from_i64(x: i64) -> WideI128 {
+    WideI128 { hi: if x < 0 { std.u64.MAX } else { 0u64 }, lo: x.to_u64() }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn i128_add(a: WideI128, b: WideI128) -> WideI128 {
+    let (lo, carry) = std.u64.add_carry(a.lo, b.lo, 0u64)
+    WideI128 { hi: a.hi.wrapping_add(b.hi).wrapping_add(carry), lo }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn i128_sub(a: WideI128, b: WideI128) -> WideI128 {
+    let (lo, borrow) = std.u64.sub_borrow(a.lo, b.lo, 0u64)
+    WideI128 { hi: a.hi.wrapping_sub(b.hi).wrapping_sub(borrow), lo }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn i128_shr1(a: WideI128) -> WideI128 {
+    let hi = (a.hi >> 1u64) | (a.hi & SIGN_BIT_U64)
+    let lo = (a.lo >> 1u64) | ((a.hi & 1u64) << 63u64)
+    WideI128 { hi, lo }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn i128_lt(a: WideI128, b: WideI128) -> bool {
+    let ah = a.hi.to_i64()
+    let bh = b.hi.to_i64()
+    ah < bh || (ah == bh && a.lo < b.lo)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn i128_clamp_off(a: WideI128, max_off: i64) -> i64 {
+    if a.hi.to_i64() < 0 { return 0 }
+    if a.hi > 0u64 || a.lo >= max_off.to_u64() { return max_off }
+    a.lo.to_i64()
+}
+
+/// Computes the exact target scroll offset in `1/64 pt`, clamped to
+/// `[0, max(0, content_len - viewport_len)]`, with zero overflow on extreme `i64` inputs.
+///
+/// Negative `viewport_len`, `content_len`, `req.target_len`, and `req.margin` clamp to `0`.
+/// For `ScrollAlign.Nearest`, returns the clamped `current` offset unchanged when the padded target
+/// interval is already fully visible, and uses `Start` alignment when the padded target is at least
+/// as large as the viewport so repeated calls never oscillate.
+@budget(max_heap_allocs: 0)
+pub fn resolve_scroll_offset(current: i64, viewport_len: i64, content_len: i64, req: ui.ScrollTo) -> i64 {
+    let vp = if viewport_len > 0 { viewport_len } else { 0 }
+    let content = if content_len > 0 { content_len } else { 0 }
+    let max_off = if content > vp { content - vp } else { 0 }
+    if max_off == 0 { return 0 }
+
+    let t_len = if req.target_len > 0 { req.target_len } else { 0 }
+    let margin = if req.margin > 0 { req.margin } else { 0 }
+
+    let ts = i128_from_i64(req.target_start)
+    let tl = i128_from_i64(t_len)
+    let mg = i128_from_i64(margin)
+    let vp_w = i128_from_i64(vp)
+
+    let p_start = i128_sub(ts, mg)
+    let p_end = i128_add(i128_add(ts, tl), mg)
+    let p_len = i128_sub(p_end, p_start)
+
+    let desired = match req.align {
+        ui.ScrollAlign.Start => p_start
+        ui.ScrollAlign.End => i128_sub(p_end, vp_w)
+        ui.ScrollAlign.Center => i128_add(ts, i128_shr1(i128_sub(tl, vp_w)))
+        ui.ScrollAlign.Nearest => {
+            let cur = if current <= 0 { 0 } else if current >= max_off { max_off } else { current }
+            let cur_w = i128_from_i64(cur)
+            let view_end = i128_add(cur_w, vp_w)
+            if !i128_lt(p_len, vp_w) {
+                p_start
+            } else if i128_lt(p_start, cur_w) {
+                p_start
+            } else if i128_lt(view_end, p_end) {
+                i128_sub(p_end, vp_w)
+            } else {
+                cur_w
+            }
+        }
+    }
+    i128_clamp_off(desired, max_off)
+}
+
+// --- 4. Cursor intent & pure DnD state machine ---
+
+/// Semantic pointer cursor intent declared by UI nodes (distinct from the 5-variant wire ABI enum
+/// `ui.PointerCursor` in `pkg/ui/host_abi.blood`).
+@derive(Copy, Eq, Hash, Show)
+pub enum CursorIntent {
+    Default
+    Pointer
+    Text
+    Crosshair
+    Move
+    Grab
+    Grabbing
+    NotAllowed
+    Wait
+    ResizeNS
+    ResizeEW
+    ResizeNESW
+    ResizeNWSE
+    ColResize
+    RowResize
+    Copy
+    Alias
+}
+
+impl std.Default for ui.CursorIntent {
+    fn default() -> ui.CursorIntent { ui.CursorIntent.Default }
+}
+
+/// Projects a semantic `CursorIntent` onto the closest `ui.PointerCursor` host ABI variant.
+@budget(max_heap_allocs: 0)
+pub fn CursorIntent.to_pointer_cursor(c: ui.CursorIntent) -> ui.PointerCursor {
+    match c {
+        ui.CursorIntent.Pointer => ui.PointerCursor.Pointer
+        ui.CursorIntent.Text => ui.PointerCursor.Text
+        ui.CursorIntent.ResizeEW | ui.CursorIntent.ColResize => ui.PointerCursor.ResizeEW
+        ui.CursorIntent.ResizeNS | ui.CursorIntent.RowResize => ui.PointerCursor.ResizeNS
+        _ => ui.PointerCursor.Default
+    }
+}
+
+/// Lifts a `ui.PointerCursor` host ABI variant into the matching `CursorIntent`.
+@budget(max_heap_allocs: 0)
+pub fn CursorIntent.from_pointer_cursor(p: ui.PointerCursor) -> ui.CursorIntent {
+    match p {
+        ui.PointerCursor.Default => ui.CursorIntent.Default
+        ui.PointerCursor.Pointer => ui.CursorIntent.Pointer
+        ui.PointerCursor.Text => ui.CursorIntent.Text
+        ui.PointerCursor.ResizeEW => ui.CursorIntent.ResizeEW
+        ui.PointerCursor.ResizeNS => ui.CursorIntent.ResizeNS
+    }
+}
+
+/// Lifecycle phase of an internal drag-and-drop gesture.
+@derive(Copy, Eq, Hash, Show)
+pub enum DragPhase {
+    Idle
+    Pending
+    Active
+    Dropped
+    Cancelled
+}
+
+impl std.Default for ui.DragPhase {
+    fn default() -> ui.DragPhase { ui.DragPhase.Idle }
+}
+
+/// Negotiated drop outcome advertised by a hovered drop zone.
+@derive(Copy, Eq, Hash, Show)
+pub enum DropEffect {
+    None
+    Copy
+    Move
+    Link
+}
+
+impl std.Default for ui.DropEffect {
+    fn default() -> ui.DropEffect { ui.DropEffect.None }
+}
+
+/// Opaque, caller-typed identifier for an internal drag payload.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DragPayloadId {
+    pub id: u64
+    pub kind: u16
+}
+
+/// Snapshot of the active drag gesture (kept `<= 64` bytes for cheap `Copy`; the drag activation
+/// threshold lives on `DragController`).
+@derive(Copy, Eq, Hash, Show)
+pub struct DragState {
+    pub payload: ui.DragPayloadId
+    pub origin_x: i64
+    pub origin_y: i64
+    pub cur_x: i64
+    pub cur_y: i64
+    pub hover_zone: Option<u32>
+    pub source_node: u32
+    pub phase: ui.DragPhase
+    pub effect: ui.DropEffect
+}
+
+/// Returns an idle, zeroed `DragState` with `source_node == ui.NO_NODE`.
+@budget(max_heap_allocs: 0)
+pub fn DragState.idle() -> ui.DragState {
+    ui.DragState {
+        payload: ui.DragPayloadId { id: 0u64, kind: 0u16 }
+        origin_x: 0
+        origin_y: 0
+        cur_x: 0
+        cur_y: 0
+        hover_zone: .None
+        source_node: ui.NO_NODE
+        phase: ui.DragPhase.Idle
+        effect: ui.DropEffect.None
+    }
+}
+
+/// Pure internal drag-and-drop state machine.
+///
+/// Kept non-`Copy` (72 bytes) to stay within the 64-byte `Copy` ceiling; read `c.state` for a
+/// compact `Copy` snapshot. All transitions execute with zero heap allocations.
+@derive(Eq, Show)
+pub struct DragController {
+    pub state: ui.DragState
+    /// Non-negative drag activation threshold in `1/64 pt` (negative inputs clamp to `0`).
+    pub threshold_pt64: i64
+}
+
+/// Creates a new `DragController` in the `Idle` phase.
+@budget(max_heap_allocs: 0)
+pub fn DragController.new() -> ui.DragController {
+    ui.DragController { state: ui.DragState.idle(), threshold_pt64: 0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn abs_diff_i64(a: i64, b: i64) -> u64 {
+    if a >= b { a.to_u64().wrapping_sub(b.to_u64()) } else { b.to_u64().wrapping_sub(a.to_u64()) }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn meets_drag_threshold(ox: i64, oy: i64, cx: i64, cy: i64, threshold: u64) -> bool {
+    let dx = abs_diff_i64(cx, ox)
+    let dy = abs_diff_i64(cy, oy)
+    if dx >= threshold || dy >= threshold { return true }
+    // Both dx and dy are strictly below threshold <= i64.MAX (< 2^63), so dx^2 + dy^2 < 2^127.
+    let dx2 = std.u64.mul_wide(dx, dx)
+    let dy2 = std.u64.mul_wide(dy, dy)
+    let (sum_lo, carry) = std.u64.add_carry(dx2.lo, dy2.lo, 0u64)
+    let sum_hi = dx2.hi.wrapping_add(dy2.hi).wrapping_add(carry)
+    let t2 = std.u64.mul_wide(threshold, threshold)
+    sum_hi > t2.hi || (sum_hi == t2.hi && sum_lo >= t2.lo)
+}
+
+/// Starts a new candidate drag in the `Pending` phase, replacing any prior gesture state.
+/// Negative `threshold` values clamp to `0`.
+@budget(max_heap_allocs: 0)
+pub fn DragController.begin(mut c: ui.DragController, source: u32, payload: ui.DragPayloadId, x: i64, y: i64, threshold: i64) -> ui.DragPhase {
+    c.threshold_pt64 = if threshold > 0 { threshold } else { 0 }
+    c.state = ui.DragState {
+        payload
+        origin_x: x
+        origin_y: y
+        cur_x: x
+        cur_y: y
+        hover_zone: .None
+        source_node: source
+        phase: ui.DragPhase.Pending
+        effect: ui.DropEffect.None
+    }
+    c.state.phase
+}
+
+/// Updates pointer coordinates and hovered drop target.
+///
+/// Transitions `Pending -> Active` once Euclidean displacement reaches `threshold_pt64` using exact
+/// overflow-safe 128-bit comparison. While `Pending`, `hover_zone` and `effect` remain cleared.
+/// Has no effect in `Idle`, `Dropped`, or `Cancelled`.
+@budget(max_heap_allocs: 0)
+pub fn DragController.move_to(mut c: ui.DragController, x: i64, y: i64, hover_zone: Option<u32>, effect: ui.DropEffect) -> ui.DragPhase {
+    match c.state.phase {
+        ui.DragPhase.Pending => {
+            c.state.cur_x = x
+            c.state.cur_y = y
+            if meets_drag_threshold(c.state.origin_x, c.state.origin_y, x, y, c.threshold_pt64.to_u64()) {
+                c.state.phase = ui.DragPhase.Active
+                c.state.hover_zone = hover_zone
+                c.state.effect = if hover_zone is .Some(_) { effect } else { ui.DropEffect.None }
+            }
+        }
+        ui.DragPhase.Active => {
+            c.state.cur_x = x
+            c.state.cur_y = y
+            c.state.hover_zone = hover_zone
+            c.state.effect = if hover_zone is .Some(_) { effect } else { ui.DropEffect.None }
+        }
+        ui.DragPhase.Idle | ui.DragPhase.Dropped | ui.DragPhase.Cancelled => {}
+    }
+    c.state.phase
+}
+
+/// Completes a pointer release at `(x, y)`.
+///
+/// - `Pending` resets to `Idle` (treated as a click, never triggering a drop).
+/// - `Active` transitions to `Dropped` when `hover_zone` is `.Some(_)` and `effect != .None`,
+///   preserving payload and target metadata until `clear`; otherwise transitions to `Cancelled`.
+/// - `Idle`, `Dropped`, and `Cancelled` are unchanged.
+@budget(max_heap_allocs: 0)
+pub fn DragController.drop(mut c: ui.DragController, x: i64, y: i64) -> ui.DragPhase {
+    match c.state.phase {
+        ui.DragPhase.Pending => {
+            c.clear()
+        }
+        ui.DragPhase.Active => {
+            c.state.cur_x = x
+            c.state.cur_y = y
+            if (c.state.hover_zone is .Some(_)) && !(c.state.effect is .None) {
+                c.state.phase = ui.DragPhase.Dropped
+            } else {
+                c.state.phase = ui.DragPhase.Cancelled
+                c.state.hover_zone = .None
+                c.state.effect = ui.DropEffect.None
+            }
+        }
+        ui.DragPhase.Idle | ui.DragPhase.Dropped | ui.DragPhase.Cancelled => {}
+    }
+    c.state.phase
+}
+
+/// Cancels an in-flight `Pending` or `Active` drag (e.g. Escape or window blur).
+/// Has no effect when already `Idle`, `Dropped`, or `Cancelled`.
+@budget(max_heap_allocs: 0)
+pub fn DragController.cancel(mut c: ui.DragController) -> ui.DragPhase {
+    if c.state.phase is .Pending | .Active {
+        c.state.phase = ui.DragPhase.Cancelled
+        c.state.hover_zone = .None
+        c.state.effect = ui.DropEffect.None
+    }
+    c.state.phase
+}
+
+/// Resets the controller back to a clean `Idle` state.
+@budget(max_heap_allocs: 0)
+pub fn DragController.clear(mut c: ui.DragController) {
+    c.state = ui.DragState.idle()
+    c.threshold_pt64 = 0
+}

@@ -1,0 +1,78 @@
+namespace ui
+
+/// Typed discrete choice for segmented controls, radios, tabs, and selects.
+///
+/// Derive on any non-empty, non-linear, fieldless enum with `@derive(Copy, ui.Choice)`.
+/// Variant indices follow declaration order starting at `0`, and `label` returns each
+/// variant's exact declared name (or `""` when out of range).
+@deriver(ui.derive_choice)
+pub trait Choice {
+    /// Total number of variants (always `>= 1` for derived impls).
+    fn count() -> u64
+    /// Zero-based index of `v` in `0..Self.count()`.
+    fn index(v: Self) -> u64
+    /// Variant for `index`, or `.None` if out of range.
+    fn from_index(index: u64) -> Option<Self>
+    /// Display label for `index` (variant name by default, or `""` if out of range).
+    fn label(index: u64) -> str
+}
+
+/// Emits the `ui.Choice` impl for a non-empty, non-linear, fieldless enum.
+@budget(max_steps: 500000)
+pub fn derive_choice(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let info = std.meta.def_info(s, s.target)
+    let variants = match info.shape {
+        std.meta.DefShape.Enum { linear: false, variants } => variants
+        std.meta.DefShape.Enum { linear: true, .. } => {
+            return std.meta.DerivePlan.Refuse { field: "", reason: "ui.Choice cannot be derived for a linear enum" }
+        }
+        _ => {
+            return std.meta.DerivePlan.Refuse { field: "", reason: "ui.Choice can only be derived for a fieldless enum" }
+        }
+    }
+    let n: u64 = variants.len()
+    if n == 0 {
+        return std.meta.DerivePlan.Refuse { field: "", reason: "ui.Choice requires an enum with at least one variant" }
+    }
+    let b = std.meta.builder(s)
+    let target = s.target
+    let index_arms: Vec<std.meta.MatchArm> = Vec.with_capacity(n)
+    let from_arms: Vec<std.meta.MatchArm> = Vec.with_capacity(n + 1)
+    let label_arms: Vec<std.meta.MatchArm> = Vec.with_capacity(n + 1)
+    for k in 0..n {
+        let v = variants[k]
+        if v.fields.len() != 0 {
+            return std.meta.DerivePlan.Refuse { field: v.name.clone(), reason: "ui.Choice only supports fieldless enums" }
+        }
+        let name = v.name
+        let var_pat = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: target, variant: name.clone(), fields: [] })
+        let k_expr = std.meta.u64_lit(mut b, k)
+        index_arms.push(std.meta.arm(mut b, var_pat, k_expr))
+        let key_from = std.meta.push_pat(mut b, std.meta.PatNode.U64 { value: k })
+        let val = quote { std.Option.Some { value: $target.$name {} } }
+        from_arms.push(std.meta.arm(mut b, key_from, val))
+        let key_label = std.meta.push_pat(mut b, std.meta.PatNode.U64 { value: k })
+        let text = std.meta.str_lit(mut b, name)
+        label_arms.push(std.meta.arm(mut b, key_label, text))
+    }
+    let wild_from = std.meta.push_pat(mut b, std.meta.PatNode.Wildcard)
+    let none_expr = quote { std.Option.None }
+    from_arms.push(std.meta.arm(mut b, wild_from, none_expr))
+    let wild_label = std.meta.push_pat(mut b, std.meta.PatNode.Wildcard)
+    let empty_expr = std.meta.str_lit(mut b, "")
+    label_arms.push(std.meta.arm(mut b, wild_label, empty_expr))
+
+    let self_param = std.meta.param(mut b, 0u32)
+    let idx_from = std.meta.param(mut b, 0u32)
+    let idx_label = std.meta.param(mut b, 0u32)
+    let count_body = std.meta.u64_lit(mut b, n)
+    let index_body = std.meta.match_expr(mut b, self_param, index_arms)
+    let from_body = std.meta.match_expr(mut b, idx_from, from_arms)
+    let label_body = std.meta.match_expr(mut b, idx_label, label_arms)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "count", overflow: std.meta.OverflowMode.Default, body: count_body },
+        std.meta.ImplFn { name: "index", overflow: std.meta.OverflowMode.Default, body: index_body },
+        std.meta.ImplFn { name: "from_index", overflow: std.meta.OverflowMode.Default, body: from_body },
+        std.meta.ImplFn { name: "label", overflow: std.meta.OverflowMode.Default, body: label_body },
+    ])
+}

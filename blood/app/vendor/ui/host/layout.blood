@@ -1,0 +1,265 @@
+/// Cross-frame measurements for the typed entry points whose text system is
+/// deterministic (`HostText` or `OutlineText`). Custom TextSystems make no
+/// purity promise.
+namespace ui.engine
+
+/// Maximum UTF-8 byte length stored inline in `HostProbe.bytes` and accepted by `HostMemo.record`.
+priv const HOST_MEMO_MAX_BYTES: u64 = 96u64
+
+/// Deterministic text system backing cached `HostMemo` and `MemoLayout` entries.
+/// `OutlineText` metrics compare by raw IEEE-754 bits so `-0.0` vs `+0.0` and
+/// distinct `NaN` payloads never alias.
+@derive(Copy)
+priv enum LayoutSource {
+    Host(ui.engine.HostText)
+    Outline(ui.OutlineText)
+}
+
+@inline(always)
+priv fn same_outline(a: ui.OutlineText, b: ui.OutlineText) -> bool {
+    a.advance.to_bits() == b.advance.to_bits()
+        && a.line.to_bits() == b.line.to_bits()
+        && a.ascent.to_bits() == b.ascent.to_bits()
+        && a.cap.to_bits() == b.cap.to_bits()
+}
+
+impl std.Eq for LayoutSource {
+    @inline(always)
+    fn eq(a: LayoutSource, b: LayoutSource) -> bool {
+        match a {
+            .Host(ha) => b is .Host(hb) && ha == hb
+            .Outline(oa) => b is .Outline(ob) && same_outline(oa, ob)
+        }
+    }
+}
+
+/// Probe order keeps the slots dense irrespective of how many containers
+/// surround a label. Reordering only causes misses: the key is always exact.
+@derive(Copy)
+struct HostProbe {
+    font: ui.Font
+    width: Option<f32>
+    ink: GlyphMetrics
+    len: u32
+    bytes: [u8; 96] = [0u8; 96]
+}
+
+@inline(always)
+priv fn combine_layout_source(host: Option<ui.engine.HostText>, outline: Option<ui.OutlineText>) -> Option<LayoutSource> {
+    match host {
+        .Some(h) => if outline is .Some(_) { .None } else { .Some(.Host(h)) }
+        .None => if outline is .Some(o) { .Some(.Outline(o)) } else { .None }
+    }
+}
+
+struct HostMemo {
+    source: Option<ui.engine.HostText> = .None
+    entries: Vec<HostProbe> = []
+    limit: u64
+    next: u64
+    /// Internal flag; kept unmarked with a default so external struct literals stay valid (sealed via `Laid.memo`).
+    active: bool = false
+    /// Internal outline source, mutually exclusive with `source`; unmarked with a default for struct-literal compatibility.
+    outline: Option<ui.OutlineText> = .None
+}
+
+@inline(always)
+priv fn active_host_memo_source(m: HostMemo) -> Option<LayoutSource> {
+    if !m.active { return .None }
+    combine_layout_source(m.source, m.outline)
+}
+
+priv fn host_memo_begin_host(mut m: HostMemo, text: ui.engine.HostText) {
+    if combine_layout_source(m.source, m.outline) != .Some(.Host(text)) {
+        m.entries.clear()
+        m.entries.reserve(m.limit)
+        m.source = .Some(text)
+        m.outline = .None
+    }
+    m.active = true
+    m.next = 0
+}
+
+@inline(always)
+priv fn host_memo_begin_outline(mut m: HostMemo, text: ui.OutlineText) {
+    if combine_layout_source(m.source, m.outline) != .Some(.Outline(text)) {
+        m.entries.clear()
+        m.source = .None
+        m.outline = .Some(text)
+    }
+    m.active = true
+    m.next = m.limit
+}
+
+@inline(always)
+priv fn host_memo_end(mut m: HostMemo) {
+    m.active = false
+    m.next = m.limit
+}
+
+fn HostMemo.new(cap: u64) -> HostMemo {
+    let limit = std.num.min<u64>(cap, 1024)
+    HostMemo { limit, next: limit }
+}
+
+/// Allocate only on first host layout. `HostText` includes the shell generation,
+/// fallback advance, and `fontset_rev`, so a new host or `Window.font` rebind
+/// invalidates every slot cleanly while steady-state `FACE_USER` frames hit.
+pub fn Laid.begin_host(mut l: Laid, sh: ui.Window) -> ui.engine.HostText {
+    let text = sh.host_text()
+    host_memo_begin_host(mut l.memo, text)
+    text
+}
+
+/// Activate memoized subtree layout reuse for deterministic `OutlineText`
+/// without allocating the `HostProbe` cache. Keeping `next = limit` bypasses
+/// per-label probe slots, and switching away from a prior source clears any
+/// stored host probes.
+@budget(max_heap_allocs: 0)
+pub fn Laid.begin_outline(mut l: Laid, text: ui.OutlineText) {
+    host_memo_begin_outline(mut l.memo, text)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Laid.end_host(mut l: Laid) {
+    host_memo_end(mut l.memo)
+}
+
+@budget(max_heap_allocs: 0)
+fn HostMemo.find(m: HostMemo, slot: u64, bytes: [u8], font: ui.Font, width: Option<f32>) -> Option<GlyphMetrics> {
+    if slot < m.entries.len() && m.entries[slot].len.to_u64() == bytes.len
+        && m.entries[slot].font == font && m.entries[slot].width == width
+        && std.bytes.eq(m.entries[slot].bytes[0..bytes.len], bytes) {
+        return .Some(m.entries[slot].ink)
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+fn HostMemo.record(mut m: HostMemo, slot: u64, bytes: [u8], font: ui.Font, width: Option<f32>, ink: GlyphMetrics) requires bytes.len <= HOST_MEMO_MAX_BYTES {
+    let item = HostProbe { font, width, ink, len: bytes.len.to_u32() }
+    let _ = std.slice.copy_bytes(mut item.bytes, bytes)
+    if slot < m.entries.len() { m.entries[slot] = item } else { m.entries.push(item) }
+}
+
+/// Equivalent to place_host_text(..., sh.host_text(), ...), reusing short measurements
+/// without a host call when the font, wrap constraint and every byte match.
+pub fn place_host(d: Decl, vw: f32, vh: f32, sh: ui.Window, mut laid: Laid) needs { ui.WindowHost } {
+    let text = laid.begin_host(sh)
+    defer laid.end_host()
+    place_host_text(d, vw, vh, text, mut laid)
+}
+
+/// Equivalent to place_frame_host_text(..., sh.host_text(), ...), reusing the same
+/// host-scoped measurement cache as place_host.
+fn place_frame_host(
+    d: Decl,
+    vw: f32,
+    vh: f32,
+    sh: ui.Window,
+    motion: Tracks,
+    now: u64,
+    mut sizes: SizeInputs,
+    mut laid: Laid,
+) needs { ui.WindowHost } {
+    let text = laid.begin_host(sh)
+    defer laid.end_host()
+    place_frame_host_text(d, vw, vh, text, motion, now, mut sizes, mut laid)
+}
+
+namespace ui
+
+/// The normal scheduler using `draw` with the same host-scoped cache as `place_host`.
+@inline
+pub fn Scene.step_host_with<A, Msg: std.Storable>(
+    mut w: Scene<Msg>,
+    app: A,
+    mut sh: ui.Window,
+    draw: |A, mut ui.View<Msg>| -> () from { draw },
+) -> ui.engine.FrameKind needs { ui.WindowHost } {
+    ui.engine.sync_field_clipboard_out(mut w, sh.host_handle())
+    let text = w.slab.laid.begin_host(sh)
+    defer w.slab.laid.end_host()
+    prepare_host_measure_window(mut w, text)
+    let ctx = step_begin(mut w, mut sh)
+    if (ctx.flags & STEP_FLAG_NEED_DRAW) != 0u8 {
+        let drawn = false
+        let pass: u8 = 0u8
+        swap_draw_target(mut w)
+        defer { if !drawn { step_abort_draw(mut w, ctx.kind) } }
+        loop {
+            draw(app, mut w.draft)
+            if !finish_or_retry_measure_window(mut w.draft, pass) { break }
+            pass = pass + 1u8
+        }
+        swap_draw_target(mut w)
+        drawn = true
+        step_end_draw(mut w, ctx.kind)
+    }
+    ui.engine.step_finish_host(mut w, mut sh, text, ctx)
+}
+
+/// The normal scheduler with the same host-scoped cache as place_host.
+pub fn Scene.step_host<A: App<Msg>, Msg>(mut w: Scene<Msg>, app: A, mut sh: ui.Window) -> ui.engine.FrameKind needs { ui.WindowHost } {
+    ui.engine.sync_field_clipboard_out(mut w, sh.host_handle())
+    let text = w.slab.laid.begin_host(sh)
+    defer w.slab.laid.end_host()
+    w.step_host_text(app, mut sh, text)
+}
+
+/// Like `Scene.step_host`, skipping GPU encoding during `Backend.present` so callers can inspect
+/// layout, run a second step pass, or patch `Shown` before calling `Window.encode`. Always restores
+/// `sh`'s prior deferral state when returning.
+pub fn Scene.step_host_deferred<A: App<Msg>, Msg>(mut w: Scene<Msg>, app: A, mut sh: ui.Window) -> ui.engine.FrameKind needs { ui.WindowHost } {
+    let prev = sh.swap_defer_encode(true)
+    defer { let _ = sh.swap_defer_encode(prev) }
+    w.step_host(app, mut sh)
+}
+
+/// Like `Scene.step_host_with`, deferring GPU encoding until an explicit `Window.encode`. Always
+/// restores `sh`'s prior deferral state when returning.
+@inline
+pub fn Scene.step_host_with_deferred<A, Msg: std.Storable>(
+    mut w: Scene<Msg>,
+    app: A,
+    mut sh: ui.Window,
+    draw: |A, mut ui.View<Msg>| -> () from { draw },
+) -> ui.engine.FrameKind needs { ui.WindowHost } {
+    let prev = sh.swap_defer_encode(true)
+    defer { let _ = sh.swap_defer_encode(prev) }
+    w.step_host_with(app, mut sh, draw)
+}
+
+/// The normal scheduler for deterministic `OutlineText` using `draw`, reusing memoized
+/// subtree layouts across frames without allocating the host probe cache.
+@inline
+pub fn Scene.step_outline_with<A, Msg: std.Storable, S: ui.engine.Backend>(
+    mut w: Scene<Msg>,
+    app: A,
+    mut shell: S,
+    text: ui.OutlineText,
+    draw: |A, mut ui.View<Msg>| -> () from { draw },
+) -> ui.engine.FrameKind {
+    w.slab.laid.begin_outline(text)
+    defer w.slab.laid.end_host()
+    prepare_headless_measure(mut w)
+    let ctx = step_begin(mut w, mut shell)
+    if (ctx.flags & STEP_FLAG_NEED_DRAW) != 0u8 {
+        let drawn = false
+        swap_draw_target(mut w)
+        defer { if !drawn { step_abort_draw(mut w, ctx.kind) } }
+        draw(app, mut w.draft)
+        swap_draw_target(mut w)
+        drawn = true
+        step_end_draw(mut w, ctx.kind)
+    }
+    step_finish(mut w, mut shell, text, ctx)
+}
+
+/// The normal scheduler for deterministic `OutlineText`, reusing memoized
+/// subtree layouts across frames without allocating the host probe cache.
+pub fn Scene.step_outline<A: App<Msg>, Msg, S: ui.engine.Backend>(mut w: Scene<Msg>, app: A, mut shell: S, text: ui.OutlineText) -> ui.engine.FrameKind {
+    w.slab.laid.begin_outline(text)
+    defer w.slab.laid.end_host()
+    w.step(app, mut shell, text)
+}

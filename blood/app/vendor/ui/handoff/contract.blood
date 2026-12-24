@@ -1,0 +1,105 @@
+/// Only reloadable application data crosses the codec. The host keeps its
+/// windows, documents, input sessions and motion tracks alive across images.
+namespace ui.handoff
+
+/// BUI1, schema_ver:u32, payload_len:u32, then (tag:u32, kind:u8, len:u32,
+/// payload[len])* in insertion order. Little-endian, no padding. Nonzero tags
+/// are unique. Kinds 1..5 follow Value below. Skip unknown kinds by length.
+pub struct Buf { bytes: std.bytes.Bytes }
+
+pub enum Value {
+    U64 { value: u64 }
+    F32 { value: f32 }
+    Bool { value: bool }
+    Text { value: str }
+    Bytes { value: std.bytes.Bytes }
+}
+
+@derive(Copy, Eq)
+pub enum DecodeError {
+    Header
+    Version
+    Truncated
+    Length
+    InvalidTag
+    DuplicateTag
+    InvalidBool
+    InvalidUtf8
+    TypeMismatch
+}
+
+pub struct Writer { priv buf: Buf, priv seen: std.Set<u32> }
+
+pub fn Writer.new(schema_ver: u32) -> Writer {
+    Writer { buf: begin_record(schema_ver), seen: std.Set.new<u32>() }
+}
+
+/// Reject duplicate/zero tags and oversized fields without a partial write.
+pub fn Writer.put(mut w: Writer, tag: u32, value: Value) -> bool {
+    append_field_indexed(mut w.buf.bytes, mut w.seen, tag, value)
+}
+
+pub fn Writer.finish(move w: Writer) -> Buf { seal_record(move w.buf) }
+
+pub struct Reader { priv schema_ver: u32, priv buf: Buf, priv spans: std.Map<u32, FieldSpan> }
+
+/// Validate the whole envelope before exposing any state. Versions are inclusive;
+/// incompatible or corrupt input fails explicitly so the caller can initialize fresh.
+pub fn Reader.open(move buf: Buf, min_ver: u32, max_ver: u32) -> Reader fails { DecodeError } {
+    let spans: std.Map<u32, FieldSpan> = std.Map.new<u32, FieldSpan>()
+    let schema_ver = validate_record_into(buf.bytes.view_of(), min_ver, max_ver, mut spans)?
+    Reader { schema_ver, buf: move buf, spans: move spans }
+}
+
+/// A missing tag takes its default. A present tag of the wrong kind fails.
+pub fn Reader.get(r: Reader, tag: u32, move fallback: Value) -> Value fails { DecodeError } {
+    let kind: u8 = field_kind(fallback)
+    let .Some(span) = r.spans.get_cloned(tag) else { return fallback }
+    decode_span(r.buf.bytes.view_of(), span, kind)?
+}
+
+/// Owner generation protects a reused UI identity. Code generation is deliberately absent.
+@derive(Copy, Eq)
+pub struct StyleKey { window: u64, id: u64, owner_gen: u64 }
+
+/// Straight linear RGBA, opacity separate. The encoder premultiplies once.
+@derive(Copy)
+pub struct StyleTarget {
+    radius: f32 = 0.0
+    border_w: f32 = 0.0
+    fill_rgba: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    alpha: f32
+}
+
+/// One resident sample at the swap instant. Bounds are x, y, w, h. Both
+/// velocity vectors are per second and may be signed. No restart from rest.
+@derive(Copy)
+pub struct MorphSnapshot {
+    key: StyleKey
+    sampled_ns: u64
+    bounds: [f32; 4]
+    bounds_velocity: [f32; 4]
+    style: StyleTarget
+    style_velocity: StyleTarget
+}
+
+/// Resume only a unique, finite sample for this exact incarnation. The
+/// resident scheduler retargets from it using its own motion preference.
+@budget(max_heap_allocs: 0)
+pub fn resume(samples: [MorphSnapshot], key: StyleKey) -> Option<MorphSnapshot> {
+    let found: Option<MorphSnapshot> = .None
+    let count: u64 = 0
+    let at: u64 = 0
+    let total = samples.len
+    while at < total {
+        let sample = samples[at]
+        if sample.key == key {
+            count += 1
+            if count > 1 { return .None }
+            found = .Some(sample)
+        }
+        at += 1
+    }
+    let .Some(sample) = found else { return .None }
+    if sample_finite(sample) { .Some(sample) } else { .None }
+}

@@ -1,0 +1,249 @@
+/// Only step_host and step_outline can reuse measurements: an arbitrary
+/// TextSystem can return different metrics on every call. The saved rectangle
+/// of each top-level node is the complete incoming constraint for its children.
+namespace ui.engine
+
+struct MemoLayout {
+    source: Option<ui.engine.HostText> = .None
+    /// Internal outline source, mutually exclusive with `source`; unmarked with a default for struct-literal compatibility.
+    outline: Option<ui.OutlineText> = .None
+    nat: Vec<ui.Size> = []
+    target: Vec<ui.Rect> = []
+    base: Vec<f32> = []
+    line: Vec<f32> = []
+    cap: Vec<f32> = []
+    line_h: Vec<f32> = []
+    lines: u64 = 0
+    wraps: u64 = 0
+}
+
+@derive(Copy)
+struct MemoRun { slot: u64, first: u64, end: u64 }
+
+/// One interval in declaration order. Only a restored region has a slot.
+/// The line pass runs backwards; remember where to probe if the width
+/// assigned by the parent later requires rewrapping the region.
+@derive(Copy)
+struct LayoutSpan {
+    first: u64
+    end: u64
+    slot: Option<u64> = .None
+    line_at: u64 = 0
+}
+
+/// Grids also write track_w; `HostText.fontset_rev` invalidates saved layouts
+/// whenever a `FACE_USER` slot is registered or rebound.
+@budget(max_heap_allocs: 0)
+fn saves_layout(d: Decl) -> bool {
+    if d.len() < 8 || d.tracks.len() != 0 { return false }
+    for i in 0..d.len() {
+        if (d.kind[i] is .Text | .Button) && !cacheable_probe(d, i) { return false }
+    }
+    true
+}
+
+fn MemoBook.note_run<Msg>(mut m: MemoBook<Msg>, slot: u64, first: u64, end: u64) {
+    if m.entries[slot].placeable {
+        m.runs.push(MemoRun { slot, first, end })
+        if m.runs.len() > m.runs_cap { m.runs_cap = m.runs.len() }
+    }
+}
+
+fn save_column<T: std.Copy>(src: Vec<T>, run: MemoRun, mut dst: Vec<T>) {
+    dst.clear()
+    let n = run.end - run.first
+    dst.reserve(n)
+    std.buf.copy_from_slice(mut dst.items, 0, src, run.first, n)
+}
+
+@inline(always)
+priv fn layout_source(m: MemoLayout) -> Option<LayoutSource> {
+    combine_layout_source(m.source, m.outline)
+}
+
+@inline(always)
+priv fn clear_layout_source(mut m: MemoLayout) {
+    m.source = .None
+    m.outline = .None
+}
+
+@inline(always)
+priv fn set_layout_source(mut m: MemoLayout, src: LayoutSource) {
+    match src {
+        .Host(h) => {
+            m.source = .Some(h)
+            m.outline = .None
+        }
+        .Outline(o) => {
+            m.source = .None
+            m.outline = .Some(o)
+        }
+    }
+}
+
+priv fn remember_layout_source(mut saved: MemoLayout, src: LayoutSource, d: Decl, run: MemoRun, l: Laid) {
+    save_column(l.nat, run, mut saved.nat)
+    save_column(l.target, run, mut saved.target)
+    save_column(l.base, run, mut saved.base)
+    save_column(l.line, run, mut saved.line)
+    save_column(l.cap, run, mut saved.cap)
+    save_column(l.line_h, run, mut saved.line_h)
+    saved.lines = 0
+    saved.wraps = 0
+    for i in run.first..run.end {
+        if d.text_len[i] > 0 && d.kind[i] is .Text | .Button {
+            if !(d.kind[i] is .Text && text_skips_measure(d, d.w[i], d.h[i], i)) {
+                saved.lines += 1
+            }
+            if d.kind[i] is .Text && text_probes_wrap(d, d.w[i], d.h[i], l, i, l.target[i].w) {
+                saved.wraps += 1
+            }
+        }
+    }
+    set_layout_source(mut saved, src)
+}
+
+fn remember_layout(mut saved: MemoLayout, host: ui.engine.HostText, d: Decl, run: MemoRun, l: Laid) {
+    remember_layout_source(mut saved, .Host(host), d, run, l)
+}
+
+@budget(max_heap_allocs: 0)
+fn restore_layout(saved: MemoLayout, d: Decl, run: MemoRun, mut l: Laid) {
+    let at = run.first
+    let n = saved.target.len()
+    std.buf.copy_from_slice(mut l.nat.items, at, saved.nat, 0, n)
+    std.buf.copy_from_slice(mut l.target.items, at, saved.target, 0, n)
+    std.buf.copy_from_slice(mut l.base.items, at, saved.base, 0, n)
+    std.buf.copy_from_slice(mut l.line.items, at, saved.line, 0, n)
+    std.buf.copy_from_slice(mut l.cap.items, at, saved.cap, 0, n)
+    std.buf.copy_from_slice(mut l.line_h.items, at, saved.line_h, 0, n)
+    // The parent must assign these, just as in an uncached frame. A
+    // detached root beyond node zero receives no placement at all.
+    let i = at
+    while i < run.end {
+        l.target[i] = ui.Rect.zero()
+        i = d.end[i].to_u64()
+    }
+}
+
+/// A parent outside the region assigns each root its incoming rectangle.
+/// A changed vertical constraint does not undo a correct width or wrap.
+@budget(max_heap_allocs: 0)
+fn same_axis(d: Decl, l: Laid, span: LayoutSpan, saved: MemoLayout, horizontal: bool) -> bool {
+    let i = span.first
+    while i < span.end {
+        let a = l.target[i]
+        let b = saved.target[i - span.first]
+        if horizontal {
+            if a.x != b.x || a.w != b.w { return false }
+        } else if a.y != b.y || a.h != b.h { return false }
+        i = d.end[i].to_u64()
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+fn measure_span<T: TextSystem>(d: Decl, span: LayoutSpan, text: T, mut l: Laid) needs { HostTextOps } {
+    for i in 0..span.end - span.first { fit_w(d, d.w, d.h, span.end - 1 - i, text, mut l) }
+}
+
+/// Run the regular kernels in their usual order. Skipped probes retain
+/// their positions in the host cache, including across a changed region.
+@budget(max_heap_allocs: 0)
+fn place_spans<Msg, T: TextSystem>(mut m: MemoBook<Msg>, d: Decl, vw: f32, vh: f32, text: T, mut l: Laid) needs { HostTextOps } {
+    let n = m.spans.len()
+    for off in 0..n {
+        let i = n - 1 - off
+        let span = m.spans[i]
+        if span.slot is .Some(k) {
+            m.spans[i].line_at = l.memo.next
+            l.memo.next = std.num.min<u64>(l.memo.limit, l.memo.next + m.entries[k].layout.lines)
+        } else { measure_span(d, span, text, mut l) }
+    }
+    l.target[0] = ui.Rect.new(0.0, 0.0, ui.nonneg_f32(vw), ui.nonneg_f32(vh))
+    for i in 0..n {
+        let span = m.spans[i]
+        if span.slot is .Some(k) {
+            if same_axis(d, l, span, m.entries[k].layout, true) {
+                l.memo.next = std.num.min<u64>(l.memo.limit, l.memo.next + m.entries[k].layout.wraps)
+                continue
+            }
+            // Natural widths never depend on the parent. Restore the
+            // unwrapped heights here before wrapping at the new width.
+            let cursor = l.memo.next
+            l.memo.next = span.line_at
+            measure_span(d, span, text, mut l)
+            l.memo.next = cursor
+            m.spans[i].slot = .None
+            clear_layout_source(mut m.entries[k].layout)
+        }
+        for j in span.first..span.end { grow_w(d, d.w, d.h, j, text, mut l) }
+    }
+    for off in 0..n {
+        let span = m.spans[n - 1 - off]
+        if span.slot is .Some(_) { continue }
+        for i in 0..span.end - span.first { fit_h(d, d.h, span.end - 1 - i, mut l) }
+    }
+    for span in m.spans {
+        if span.slot is .Some(k) {
+            if same_axis(d, l, span, m.entries[k].layout, false) { continue }
+            clear_layout_source(mut m.entries[k].layout)
+        }
+        for i in span.first..span.end { grow_h(d, d.h, i, mut l) }
+    }
+}
+
+priv fn solve_regions_source<Msg, T: TextSystem>(mut m: MemoBook<Msg>, src: LayoutSource, d: Decl,
+    vw: f32, vh: f32, text: T, mut l: Laid) needs { HostTextOps } {
+    m.spans.clear()
+    m.spans.reserve(m.runs.len() * 2 + 1)
+    let first: u64 = 0
+    for run in m.runs {
+        if layout_source(m.entries[run.slot].layout) != .Some(src) { continue }
+        if first == 0 { init_axes(d, mut l) }
+        restore_layout(m.entries[run.slot].layout, d, run, mut l)
+        if first < run.first { m.spans.push(LayoutSpan { first, end: run.first }) }
+        m.spans.push(LayoutSpan { first: run.first, end: run.end, slot: .Some(run.slot) })
+        first = run.end
+    }
+    if first == 0 { place_with(d, vw, vh, text, mut l) }
+    else {
+        if first < d.len() { m.spans.push(LayoutSpan { first, end: d.len() }) }
+        l.cell_medium = detect_cell_medium(text)
+        place_spans(mut m, d, vw, vh, text, mut l)
+    }
+    for run in m.runs {
+        if layout_source(m.entries[run.slot].layout) != .Some(src) {
+            remember_layout_source(mut m.entries[run.slot].layout, src, d, run, l)
+        }
+    }
+}
+
+priv fn solve_regions_if_ready_with<Msg, T: TextSystem>(mut m: MemoBook<Msg>, d: Decl, vw: f32, vh: f32, text: T, mut l: Laid) -> bool needs { HostTextOps } {
+    let .Some(src) = active_host_memo_source(l.memo) else { return false }
+    if src is .Outline(_) {
+        l.memo.next = l.memo.limit
+    } else if l.memo.next != 0 || l.memo.limit == 0 {
+        return false
+    }
+    if m.runs.len() == 0 { return false }
+    solve_regions_source(mut m, src, d, vw, vh, text, mut l)
+    true
+}
+
+pub fn solve_regions_if_ready<Msg, T: TextSystem>(mut m: MemoBook<Msg>, d: Decl, vw: f32, vh: f32, text: T, mut l: Laid) -> bool {
+    provide { NoHostText } { solve_regions_if_ready_with(mut m, d, vw, vh, text, mut l) }
+}
+
+namespace ui
+
+/// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood; do not call outside `pkg/ui`).
+fn View.place_regions_with<Msg, T: ui.engine.TextSystem>(mut v: View<Msg>, text: T, mut l: ui.engine.Laid) -> bool needs { ui.engine.HostTextOps } {
+    ui.engine.solve_regions_if_ready_with(mut v.memo, v.decl, v.vw, v.vh, text, mut l)
+}
+
+/// Only the typed host and outline entries activate layout reuse. Relayout,
+/// active size tracks and custom text systems keep their original path.
+pub fn View.place_regions<Msg, T: ui.engine.TextSystem>(mut v: View<Msg>, text: T, mut l: ui.engine.Laid) -> bool {
+    provide { ui.engine.NoHostText } { v.place_regions_with(text, mut l) }
+}

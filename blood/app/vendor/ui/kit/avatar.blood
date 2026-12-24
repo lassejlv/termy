@@ -1,0 +1,68 @@
+/// Square initials and clipped image avatars over `ui.View`.
+namespace ui.kit
+
+const DEFAULT_AVATAR_PT: f32 = 28.0
+
+/// Corner contour for `avatar_initials` and `avatar_image`.
+@derive(Eq, Show, Copy)
+pub enum AvatarShape { Circle, Rounded }
+
+fn avatar_size(size_pt: f32) -> f32 {
+    if !std.f32.is_finite(size_pt) || size_pt <= 0.0 { DEFAULT_AVATAR_PT } else { ui.nonneg_f32(size_pt) }
+}
+
+fn avatar_corners(shape: AvatarShape, size: f32) -> (ui.CornerShape, f32) {
+    match shape {
+        .Circle => (.Circle, 0.0)
+        .Rounded => (.Rounded, size * 0.25)
+    }
+}
+
+/// Fixed `size_pt x size_pt` square showing centered `initials`. Non-positive or non-finite
+/// `size_pt` defaults to `28.0` pt.
+pub fn avatar_initials<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    initials: str,
+    size_pt: f32,
+    bg: ui.Color,
+    fg: ui.Color,
+    shape: AvatarShape,
+) {
+    let size = avatar_size(size_pt)
+    let (corners, radius) = avatar_corners(shape, size)
+    let st = v.style(ui.Style {
+        corners
+        radius
+        bg: .Some(bg)
+        clip_children: true
+    })
+    v.row(key, ui.Box { style: st, w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center }, |mut v| {
+        let text_st = v.style(ui.Style {
+            font: ui.Font.aligned(size * 0.42, ui.FACE_MEDIUM, .Center)
+            color: .Some(fg)
+        })
+        v.text_box("initials", initials, .Fill, .Hug, text_st)
+    })
+}
+
+/// Fixed `size_pt x size_pt` clipped container rendering `image`. Non-positive or non-finite
+/// `size_pt` defaults to `28.0` pt.
+pub fn avatar_image<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    image: ui.ImageId,
+    size_pt: f32,
+    shape: AvatarShape,
+) {
+    let size = avatar_size(size_pt)
+    let (corners, radius) = avatar_corners(shape, size)
+    let st = v.style(ui.Style {
+        corners
+        radius
+        clip_children: true
+    })
+    v.stack(key, ui.Box { style: st, w: .Fixed { pt: size }, h: .Fixed { pt: size } }, |mut v| {
+        v.image("image", ui.Size { w: size, h: size }, image)
+    })
+}

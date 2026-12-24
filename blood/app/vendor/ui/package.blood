@@ -1,0 +1,54 @@
+/// `ui`: the retained UI toolkit, over the pure routing, document, handoff and render kernels; `tests`
+/// holds its tests; runnable examples live in the nested `ui.examples` package under `examples/`.
+/// `ffi` is the native host: `blood build` of any program in or depending on `ui` compiles `mac/*.m` (ARC only) on macOS, `linux/*.c` (Wayland/X11 + wgpu/Vulkan + HarfBuzz/FreeType) on Linux, or `win/*.c` (Win32/DirectComposition + D3D12 + DirectWrite + IMM32 + UIA) on Windows.
+Package {
+    name: "ui"
+    caps: []
+    test_caps: [.Env, .Fs, .Process, .Stdio]
+    deps: [
+        Dep { name: "abi" },
+        Dep { name: "ui.authority" },
+        Dep { name: "ui.doc" },
+        Dep { name: "ui.handoff" },
+        Dep { name: "ui.render_plan" },
+        Dep { name: "ui.tokens" },
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["blood_ui_*", "blood_mac_*", "blood_linux_*"]
+        common: Link { include_dirs: ["."] }
+        macos: Link {
+            c_sources: ["mac/shell_mac.m", "mac/metal_mac.m", "mac/a11y_mac.m"]
+            include_dirs: ["mac"]
+            c_flags: ["-std=c23", "-fobjc-arc"]
+            frameworks: ["AppKit", "Metal", "QuartzCore", "CoreText", "CoreGraphics", "ImageIO", "UniformTypeIdentifiers", "Carbon", "CoreVideo", "IOSurface"]
+        }
+        // Optional Linux desktop libraries emitted via ELF `.deplibs` (`UI_LINUX_DEP_LIB`) only
+        // when their headers exist via `__has_include`. `optional=<lib>` allowlists `.deplibs`
+        // entries without forcing `-l<lib>` on headless builds where the headers/libs are absent.
+        linux: Link {
+            c_sources: ["linux/shell_linux.c", "linux/wgpu_linux.c", "linux/text_linux.c", "linux/a11y_linux.c", "linux/protocols_linux.c"]
+            include_dirs: ["linux", "linux/third_party", "mac"]
+            c_flags: ["-std=c23", "-I/usr/include/freetype2", "-I/usr/include/harfbuzz", "-I/usr/local/include"]
+            libs: [
+                "m",
+                "optional=wayland-client",
+                "optional=xkbcommon",
+                "optional=xcb",
+                "optional=xcb-randr",
+                "optional=wgpu_native",
+                "optional=harfbuzz",
+                "optional=fontconfig",
+                "optional=freetype",
+                "optional=dbus-1",
+            ]
+            ld_flags: ["-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib"]
+        }
+        // Zero-external-DLL Windows native desktop shell: owned D3D12 + DirectWrite + Win32/DComp + UIA.
+        windows: Link {
+            c_sources: ["win/d3d12_win.c", "win/text_win.c", "win/shell_win.c", "win/uia_win.c"]
+            include_dirs: ["win", "mac"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS"]
+            libs: ["d3d12", "dxgi", "dwrite", "dcomp", "dwmapi", "imm32", "ole32", "oleaut32", "dxguid", "user32", "gdi32"]
+        }
+    } }
+}

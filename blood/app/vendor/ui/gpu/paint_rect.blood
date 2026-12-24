@@ -1,0 +1,118 @@
+/// Flat decorations attached to a retained group. A mark is not a widget:
+/// it has no layout, message, accessibility node or animation identity.
+namespace ui
+
+@derive(Copy)
+pub enum Pin { Start, Center, End }
+
+/// `at` is in local points. For Center and End, its position is an offset
+/// from the centered or trailing position within the presented group.
+@derive(Copy)
+pub struct PaintRect {
+    at: Rect
+    fill: Color
+    radius: f32 = 0.0
+    pin_x: Pin = .Start
+    pin_y: Pin = .Start
+    border_w: f32 = 0.0
+    border_color: Color = Color.clear()
+}
+
+@budget(max_heap_allocs: 0)
+fn Pin.offset(p: Pin, room: f32) -> f32 {
+    match p { .Start => 0.0, .Center => room / 2.0, .End => room }
+}
+
+// The GPU stores radii and premultiplied channels as binary16.
+pub const PAINT_HALF_MAX: f32 = 65504.0
+
+@budget(max_heap_allocs: 0)
+fn paint_bounds_ok(r: Rect) -> bool {
+    std.f32.is_finite(r.x) && std.f32.is_finite(r.y) && r.w >= 0.0 && r.h >= 0.0
+        && std.f32.is_finite(r.right()) && std.f32.is_finite(r.bottom())
+}
+
+@budget(max_heap_allocs: 0)
+fn paint_color_ok(c: Color, opacity: f32) -> bool {
+    let a = c.a * opacity
+    c.a >= 0.0 && c.a <= 1.0 && (c.r * a).abs() <= PAINT_HALF_MAX
+        && (c.g * a).abs() <= PAINT_HALF_MAX && (c.b * a).abs() <= PAINT_HALF_MAX
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+fn normalized_border(p: PaintRect) -> (f32, Color) {
+    let bw = ui.nonneg_f32(p.border_w)
+    if bw > 0.0 && p.border_color.a > 0.0 { (bw, p.border_color) } else { (0.0, Color.clear()) }
+}
+
+@budget(max_heap_allocs: 0)
+fn PaintRect.valid(p: PaintRect) -> bool {
+    p.radius >= 0.0 && p.radius <= PAINT_HALF_MAX && paint_bounds_ok(p.at)
+        && paint_color_ok(p.fill, 1.0) && paint_color_ok(p.border_color, 1.0)
+}
+
+namespace ui.engine
+
+/// `own_clip` clips to the node's own outer rounded box even without `clip_children` (matching
+/// `gpu_encode`'s field text contract, so selection and caret marks never paint past the field's
+/// corners) and tags the quad with `QUAD_FIELD_MARK` for `Shown.field_paints`. Clipped group marks
+/// (`clip_children` without `own_clip`) inset by `border_w` via `inner_clip_box`.
+@budget(max_heap_allocs: 0)
+fn emit_paint_rect(p: ui.PaintRect, i: u64, s: ui.engine.Shown, own_clip: bool, mut bands: DrawBands, mut fb: FrameBuffers) {
+    let (border_w, border_col) = ui.normalized_border(p)
+    if !(p.fill.a > 0.0 || border_w > 0.0) { return }
+    let box = s.presented[i]
+    let alpha = s.alpha[i]
+    if !(box.w > 0.0 && box.h > 0.0 && alpha > 0.0 && alpha <= 1.0) { return }
+    if !ui.paint_bounds_ok(box) || !ui.paint_bounds_ok(s.clip[i]) { return }
+    let rect = p.at.offset(box.x + p.pin_x.offset(box.w - p.at.w), box.y + p.pin_y.offset(box.h - p.at.h))
+    let base_r = s.clip_radii_at(i)
+    let (clip, clip_r) = if own_clip {
+        ui.engine.clip_rounded_to(s.clip[i], base_r, box, resolve_corner_radii(s.style[i], box))
+    } else if s.style[i].clip_children {
+        let (inner, own_r) = ui.engine.inner_clip_box(s.style[i], box)
+        ui.engine.clip_rounded_to(s.clip[i], base_r, inner, own_r)
+    } else {
+        (s.clip[i], base_r)
+    }
+    if !ui.paint_bounds_ok(rect) || !touches_clip(rect, clip, 1.5) { return }
+    // `own_clip` marks come from `Shown.field_paints` (selection/caret) and paint over the field's
+    // background and behind its own `TextRun` (already recorded at node `i`), so stay in node `i`'s
+    // current band instead of bumping subsequent text runs past band 0.
+    let flags = quad_band_flags(mut bands, s.style[i].overlay, rect, clip, !own_clip)
+        | (if own_clip { ui.engine.QUAD_FIELD_MARK } else { 0u32 })
+    let q = quad(rect, clip, QUAD_RECT, flags, p.radius, border_w, p.fill, border_col, 0.0, 0.0, 0.0, alpha)
+    fb.quads.push(apply_quad_clip(q, clip, clip_r, mut fb))
+}
+
+
+@derive(Copy)
+pub struct PaintAt { node: u32, mark: ui.PaintRect, caret_ink: bool = false }
+
+namespace ui
+
+/// Draw on the open row, column or stack, over its background
+/// and before its children. The group owns picking and semantics.
+pub fn View.paint_rect<Msg>(mut v: View<Msg>, mark: ui.PaintRect) -> bool {
+    let .Some(node) = v.paint_group() else { return false }
+    if !mark.valid() { return false }
+    // A zero-size or transparent mark still edits the outer group.
+    v.memo_edit(node.to_u64())
+    let (border_w, border_color) = normalized_border(mark)
+    if (mark.fill.a > 0.0 || border_w > 0.0) && mark.at.w > 0.0 && mark.at.h > 0.0 {
+        let norm = ui.PaintRect { border_w, border_color, ..mark }
+        v.decl.paints.push(ui.engine.PaintAt { node, mark: norm })
+    }
+    true
+}
+
+/// Reserve the declaration and the draft used for input-driven updates.
+/// `count` is the maximum number of local marks on a single frame.
+pub fn Scene.reserve_paint<Msg>(mut w: Scene<Msg>, count: u64) {
+    let a = w.slab.v.decl.paints.len()
+    if count > a { w.slab.v.decl.paints.reserve(count - a) }
+    let b = w.draft.decl.paints.len()
+    if count > b { w.draft.decl.paints.reserve(count - b) }
+    if count > w.sidecars.paints { w.sidecars.paints = count }
+}

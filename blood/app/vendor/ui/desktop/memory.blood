@@ -1,0 +1,395 @@
+/// Deterministic in-memory `Host` test double (`Host.Memory`) and inspection
+/// service (`MemoryDesktopCtrl`).
+///
+/// Each `provide { ui.desktop.Host.Memory }` block constructs fresh isolated state.
+/// All calls run the same validation rules as `Host.Live` and do not record invalid inputs.
+namespace ui.desktop
+
+priv struct MemoryDesktopState {
+    priv open_replies: Vec<Option<Vec<str>>>,
+    priv save_replies: Vec<Option<str>>,
+    priv next_error: Option<Error>,
+    priv open_calls: Vec<OpenFileOptions>,
+    priv save_calls: Vec<SaveFileOptions>,
+    priv current_badge: Option<str>,
+    priv badge_history: Vec<Option<str>>,
+    priv opened_urls: Vec<str>,
+    priv revealed_files: Vec<str>,
+    priv notifications: Vec<Notification>,
+    priv dismissed_notifications: Vec<str>,
+    priv notification_clicks: Vec<str>,
+    priv clipboard_files: Vec<str>,
+    priv clipboard_png: Option<Vec<u8>>,
+    priv clipboard_files_history: Vec<Vec<str>>,
+    priv clipboard_png_history: Vec<Vec<u8>>,
+}
+
+priv fn empty_memory_state() -> MemoryDesktopState {
+    MemoryDesktopState {
+        open_replies: [],
+        save_replies: [],
+        next_error: .None,
+        open_calls: [],
+        save_calls: [],
+        current_badge: .None,
+        badge_history: [],
+        opened_urls: [],
+        revealed_files: [],
+        notifications: [],
+        dismissed_notifications: [],
+        notification_clicks: [],
+        clipboard_files: [],
+        clipboard_png: .None,
+        clipboard_files_history: [],
+        clipboard_png_history: [],
+    }
+}
+
+/// Control and inspection handle paired with `Host.Memory`.
+pub service MemoryDesktopCtrl {
+    /// Queues the next reply returned by `open_files` (FIFO). Unqueued calls return `.None`.
+    fn push_open_reply(reply: Option<Vec<str>>)
+    /// Queues the next reply returned by `save_file` (FIFO). Unqueued calls return `.None`.
+    fn push_save_reply(reply: Option<str>)
+    /// Queues a clicked notification identifier (FIFO, capped at `MAX_NOTIFICATION_CLICKS`, dropping oldest).
+    fn push_notification_click(identifier: str)
+    /// Sets the file paths returned by `clipboard_read_files` without modifying the PNG slot.
+    fn set_clipboard_files(paths: Vec<str>)
+    /// Sets the PNG bytes returned by `clipboard_read_png` without modifying the file-list slot.
+    fn set_clipboard_png(png: Option<Vec<u8>>)
+    /// Configures a one-shot error returned by the next valid `Host` call.
+    fn set_next_error(err: Option<Error>)
+    /// Returns all valid `open_files` requests recorded in this scope.
+    fn open_calls() -> Vec<OpenFileOptions>
+    /// Returns all valid `save_file` requests recorded in this scope.
+    fn save_calls() -> Vec<SaveFileOptions>
+    /// Returns the most recently set dock badge label (`.None` when cleared).
+    fn current_badge() -> Option<str>
+    /// Returns every valid dock badge update recorded in this scope.
+    fn badge_history() -> Vec<Option<str>>
+    /// Returns every valid URL passed to `open_url` in this scope.
+    fn opened_urls() -> Vec<str>
+    /// Returns every valid path passed to `reveal_file` in this scope.
+    fn revealed_files() -> Vec<str>
+    /// Returns every valid notification currently recorded in this scope.
+    fn notifications() -> Vec<Notification>
+    /// Returns every valid identifier passed to `dismiss_notification` in this scope.
+    fn dismissed_notifications() -> Vec<str>
+    /// Returns every valid `clipboard_write_files` payload recorded in this scope.
+    fn clipboard_files_history() -> Vec<Vec<str>>
+    /// Returns every valid `clipboard_write_png` payload recorded in this scope.
+    fn clipboard_png_history() -> Vec<Vec<u8>>
+    /// Clears all queued replies, errors, clipboard slots, and recorded calls.
+    fn reset()
+}
+
+/// Pure, deterministic `Host` layer for cross-platform unit tests.
+pub layer Host.Memory: Host, MemoryDesktopCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<MemoryDesktopState>> =
+        std.sync.Shared.new_mutex<MemoryDesktopState>(empty_memory_state())
+
+    fn push_open_reply(reply: Option<Vec<str>>) {
+        std.sync.Shared.with_mutex<MemoryDesktopState, ()>(state, |mut st: MemoryDesktopState| {
+            st.open_replies.push(reply.clone())
+        })
+    }
+
+    fn push_save_reply(reply: Option<str>) {
+        std.sync.Shared.with_mutex<MemoryDesktopState, ()>(state, |mut st: MemoryDesktopState| {
+            st.save_replies.push(reply.clone())
+        })
+    }
+
+    fn push_notification_click(identifier: str) {
+        std.sync.Shared.with_mutex<MemoryDesktopState, ()>(state, |mut st: MemoryDesktopState| {
+            if st.notification_clicks.len() >= MAX_NOTIFICATION_CLICKS {
+                st.notification_clicks.drop_front(1u64)
+            }
+            st.notification_clicks.push(identifier.clone())
+        })
+    }
+
+    fn set_clipboard_files(paths: Vec<str>) {
+        std.sync.Shared.with_mutex<MemoryDesktopState, ()>(state, |mut st: MemoryDesktopState| {
+            st.clipboard_files = paths.clone()
+        })
+    }
+
+    fn set_clipboard_png(png: Option<Vec<u8>>) {
+        std.sync.Shared.with_mutex<MemoryDesktopState, ()>(state, |mut st: MemoryDesktopState| {
+            st.clipboard_png = png.clone()
+        })
+    }
+
+    fn set_next_error(err: Option<Error>) {
+        std.sync.Shared.with_mutex<MemoryDesktopState, ()>(state, |mut st: MemoryDesktopState| {
+            st.next_error = err.clone()
+        })
+    }
+
+    fn open_calls() -> Vec<OpenFileOptions> {
+        std.sync.Shared.with_mutex<MemoryDesktopState, Vec<OpenFileOptions>>(state, |mut st: MemoryDesktopState| -> Vec<OpenFileOptions> {
+            st.open_calls.clone()
+        })
+    }
+
+    fn save_calls() -> Vec<SaveFileOptions> {
+        std.sync.Shared.with_mutex<MemoryDesktopState, Vec<SaveFileOptions>>(state, |mut st: MemoryDesktopState| -> Vec<SaveFileOptions> {
+            st.save_calls.clone()
+        })
+    }
+
+    fn current_badge() -> Option<str> {
+        std.sync.Shared.with_mutex<MemoryDesktopState, Option<str>>(state, |mut st: MemoryDesktopState| -> Option<str> {
+            st.current_badge.clone()
+        })
+    }
+
+    fn badge_history() -> Vec<Option<str>> {
+        std.sync.Shared.with_mutex<MemoryDesktopState, Vec<Option<str>>>(state, |mut st: MemoryDesktopState| -> Vec<Option<str>> {
+            st.badge_history.clone()
+        })
+    }
+
+    fn opened_urls() -> Vec<str> {
+        std.sync.Shared.with_mutex<MemoryDesktopState, Vec<str>>(state, |mut st: MemoryDesktopState| -> Vec<str> {
+            st.opened_urls.clone()
+        })
+    }
+
+    fn revealed_files() -> Vec<str> {
+        std.sync.Shared.with_mutex<MemoryDesktopState, Vec<str>>(state, |mut st: MemoryDesktopState| -> Vec<str> {
+            st.revealed_files.clone()
+        })
+    }
+
+    fn notifications() -> Vec<Notification> {
+        std.sync.Shared.with_mutex<MemoryDesktopState, Vec<Notification>>(state, |mut st: MemoryDesktopState| -> Vec<Notification> {
+            st.notifications.clone()
+        })
+    }
+
+    fn dismissed_notifications() -> Vec<str> {
+        std.sync.Shared.with_mutex<MemoryDesktopState, Vec<str>>(state, |mut st: MemoryDesktopState| -> Vec<str> {
+            st.dismissed_notifications.clone()
+        })
+    }
+
+    fn clipboard_files_history() -> Vec<Vec<str>> {
+        std.sync.Shared.with_mutex<MemoryDesktopState, Vec<Vec<str>>>(state, |mut st: MemoryDesktopState| -> Vec<Vec<str>> {
+            st.clipboard_files_history.clone()
+        })
+    }
+
+    fn clipboard_png_history() -> Vec<Vec<u8>> {
+        std.sync.Shared.with_mutex<MemoryDesktopState, Vec<Vec<u8>>>(state, |mut st: MemoryDesktopState| -> Vec<Vec<u8>> {
+            st.clipboard_png_history.clone()
+        })
+    }
+
+    fn reset() {
+        std.sync.Shared.with_mutex<MemoryDesktopState, ()>(state, |mut st: MemoryDesktopState| {
+            st = empty_memory_state()
+        })
+    }
+
+    fn open_files(opts: OpenFileOptions) -> Option<Vec<str>> fails { Error } {
+        validate_open_options(opts)?
+        let injected: Option<Error> = .None
+        let reply: Option<Vec<str>> = .None
+        std.sync.Shared.with_mutex<MemoryDesktopState, ()>(state, |mut st: MemoryDesktopState| {
+            if st.next_error is .Some(_) {
+                injected = std.mem.take(mut st.next_error)
+                return
+            }
+            st.open_calls.push(opts.clone())
+            if !st.open_replies.is_empty() {
+                reply = std.mem.take(mut st.open_replies[0u64])
+                st.open_replies.drop_front(1u64)
+            }
+        })
+        if injected is .Some(err) { fail err }
+        reply
+    }
+
+    fn save_file(opts: SaveFileOptions) -> Option<str> fails { Error } {
+        validate_save_options(opts)?
+        let injected: Option<Error> = .None
+        let reply: Option<str> = .None
+        std.sync.Shared.with_mutex<MemoryDesktopState, ()>(state, |mut st: MemoryDesktopState| {
+            if st.next_error is .Some(_) {
+                injected = std.mem.take(mut st.next_error)
+                return
+            }
+            st.save_calls.push(opts.clone())
+            if !st.save_replies.is_empty() {
+                reply = std.mem.take(mut st.save_replies[0u64])
+                st.save_replies.drop_front(1u64)
+            }
+        })
+        if injected is .Some(err) { fail err }
+        reply
+    }
+
+    fn set_dock_badge(label: Option<str>) fails { Error } {
+        validate_dock_badge(label)?
+        let injected: Option<Error> = .None
+        std.sync.Shared.with_mutex<MemoryDesktopState, ()>(state, |mut st: MemoryDesktopState| {
+            if st.next_error is .Some(_) {
+                injected = std.mem.take(mut st.next_error)
+                return
+            }
+            let normalized: Option<str> = match label {
+                .Some(s) => if s.is_empty() { .None } else { .Some(s.clone()) }
+                .None => .None
+            }
+            st.current_badge = normalized.clone()
+            st.badge_history.push(move normalized)
+        })
+        if injected is .Some(err) { fail err }
+    }
+
+    fn open_url(url: str) fails { Error } {
+        validate_open_url(url)?
+        let injected: Option<Error> = .None
+        std.sync.Shared.with_mutex<MemoryDesktopState, ()>(state, |mut st: MemoryDesktopState| {
+            if st.next_error is .Some(_) {
+                injected = std.mem.take(mut st.next_error)
+                return
+            }
+            st.opened_urls.push(url.clone())
+        })
+        if injected is .Some(err) { fail err }
+    }
+
+    fn reveal_file(path: str) fails { Error } {
+        validate_reveal_path(path)?
+        let injected: Option<Error> = .None
+        std.sync.Shared.with_mutex<MemoryDesktopState, ()>(state, |mut st: MemoryDesktopState| {
+            if st.next_error is .Some(_) {
+                injected = std.mem.take(mut st.next_error)
+                return
+            }
+            st.revealed_files.push(path.clone())
+        })
+        if injected is .Some(err) { fail err }
+    }
+
+    fn notify(note: Notification) fails { Error } {
+        validate_notification(note)?
+        let injected: Option<Error> = .None
+        std.sync.Shared.with_mutex<MemoryDesktopState, ()>(state, |mut st: MemoryDesktopState| {
+            if st.next_error is .Some(_) {
+                injected = std.mem.take(mut st.next_error)
+                return
+            }
+            st.notifications.push(note.clone())
+        })
+        if injected is .Some(err) { fail err }
+    }
+
+    fn dismiss_notification(identifier: str) fails { Error } {
+        validate_notification_identifier(identifier)?
+        let injected: Option<Error> = .None
+        std.sync.Shared.with_mutex<MemoryDesktopState, ()>(state, |mut st: MemoryDesktopState| {
+            if st.next_error is .Some(_) {
+                injected = std.mem.take(mut st.next_error)
+                return
+            }
+            let i: u64 = st.notifications.len()
+            while i > 0u64 {
+                i -= 1u64
+                let matched: bool = match st.notifications[i].identifier {
+                    .Some(id) => id == identifier
+                    .None => false
+                }
+                if matched {
+                    let _ = st.notifications.try_remove(i)
+                }
+            }
+            st.dismissed_notifications.push(identifier.clone())
+        })
+        if injected is .Some(err) { fail err }
+    }
+
+    fn poll_notification_click() -> Option<str> fails { Error } {
+        let injected: Option<Error> = .None
+        let click: Option<str> = .None
+        std.sync.Shared.with_mutex<MemoryDesktopState, ()>(state, |mut st: MemoryDesktopState| {
+            if st.next_error is .Some(_) {
+                injected = std.mem.take(mut st.next_error)
+                return
+            }
+            if !st.notification_clicks.is_empty() {
+                let first: str = std.mem.take(mut st.notification_clicks[0u64])
+                st.notification_clicks.drop_front(1u64)
+                click = .Some(move first)
+            }
+        })
+        if injected is .Some(err) { fail err }
+        click
+    }
+
+    fn clipboard_read_files() -> Vec<str> fails { Error } {
+        let injected: Option<Error> = .None
+        let files: Vec<str> = []
+        std.sync.Shared.with_mutex<MemoryDesktopState, ()>(state, |mut st: MemoryDesktopState| {
+            if st.next_error is .Some(_) {
+                injected = std.mem.take(mut st.next_error)
+                return
+            }
+            files = st.clipboard_files.clone()
+        })
+        if injected is .Some(err) { fail err }
+        files
+    }
+
+    fn clipboard_write_files(paths: [str]) fails { Error } {
+        let _ = validate_clipboard_files(paths)?
+        let injected: Option<Error> = .None
+        std.sync.Shared.with_mutex<MemoryDesktopState, ()>(state, |mut st: MemoryDesktopState| {
+            if st.next_error is .Some(_) {
+                injected = std.mem.take(mut st.next_error)
+                return
+            }
+            let copy: Vec<str> = std.slice.to_vec(paths)
+            // Match NSPasteboard.clearContents by clearing the image slot on file write.
+            st.clipboard_files = copy.clone()
+            st.clipboard_png = .None
+            st.clipboard_files_history.push(move copy)
+        })
+        if injected is .Some(err) { fail err }
+    }
+
+    fn clipboard_read_png() -> Option<Vec<u8>> fails { Error } {
+        let injected: Option<Error> = .None
+        let png: Option<Vec<u8>> = .None
+        std.sync.Shared.with_mutex<MemoryDesktopState, ()>(state, |mut st: MemoryDesktopState| {
+            if st.next_error is .Some(_) {
+                injected = std.mem.take(mut st.next_error)
+                return
+            }
+            png = st.clipboard_png.clone()
+        })
+        if injected is .Some(err) { fail err }
+        png
+    }
+
+    fn clipboard_write_png(png: [u8]) fails { Error } {
+        validate_clipboard_png(png)?
+        let injected: Option<Error> = .None
+        std.sync.Shared.with_mutex<MemoryDesktopState, ()>(state, |mut st: MemoryDesktopState| {
+            if st.next_error is .Some(_) {
+                injected = std.mem.take(mut st.next_error)
+                return
+            }
+            let copy: Vec<u8> = Vec.with_capacity_u8(png.len())
+            copy.push_bytes(png)
+            // Match NSPasteboard.clearContents by clearing the file-list slot on PNG write.
+            st.clipboard_png = .Some(copy.clone())
+            st.clipboard_files = []
+            st.clipboard_png_history.push(move copy)
+        })
+        if injected is .Some(err) { fail err }
+    }
+}

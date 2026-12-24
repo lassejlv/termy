@@ -1,0 +1,236 @@
+/// Pure-Blood credential storage capability (`CredentialHost`) and deterministic in-memory
+/// test double (`CredentialHost.Memory` / `MemoryCredentialCtrl`).
+///
+/// Each `provide { ui.desktop.CredentialHost.Memory }` block constructs fresh isolated state.
+/// All operations validate keys and secrets before inspecting injected errors or mutating state,
+/// and overwritten, deleted, or reset secret buffers are explicitly zeroized before being dropped.
+namespace ui.desktop
+
+/// Maximum byte length accepted for a credential `service_name` or `account` key.
+pub const MAX_CREDENTIAL_KEY_BYTES: u64 = 256u64
+
+/// Maximum byte length accepted for a credential secret payload.
+pub const MAX_CREDENTIAL_SECRET_BYTES: u64 = 65536u64
+
+/// Failure returned by a `CredentialHost` operation or credential validator.
+@derive(Copy, Eq, Show)
+pub enum CredentialError {
+    /// No credential was stored for the requested `(service_name, account)` pair.
+    NotFound,
+    /// `service_name` or `account` was empty, exceeded `MAX_CREDENTIAL_KEY_BYTES`, or contained NUL.
+    InvalidKey,
+    /// Secret payload was empty or exceeded `MAX_CREDENTIAL_SECRET_BYTES`.
+    InvalidSecret,
+    /// The underlying credential store denied access.
+    AccessDenied,
+    /// The active platform or runtime environment does not support credential storage.
+    Unsupported,
+    /// The underlying credential store reported an operational failure.
+    Failed,
+}
+
+priv fn validate_credential_key_part(value: str) fails { CredentialError } {
+    if value.is_empty() || value.len() > MAX_CREDENTIAL_KEY_BYTES {
+        fail .InvalidKey
+    }
+    let bs: [u8] = value
+    if std.bytes.find_byte_opt(bs, 0u8) is .Some(_) {
+        fail .InvalidKey
+    }
+}
+
+/// Validates that `service_name` and `account` are each non-empty, at most
+/// `MAX_CREDENTIAL_KEY_BYTES` bytes long, and contain no embedded NUL bytes.
+pub fn validate_credential_key(service_name: str, account: str) fails { CredentialError } {
+    validate_credential_key_part(service_name)?
+    validate_credential_key_part(account)?
+}
+
+/// Validates that `secret` is non-empty and at most `MAX_CREDENTIAL_SECRET_BYTES` bytes long.
+pub fn validate_credential_secret(secret: [u8]) fails { CredentialError } {
+    if secret.is_empty() || secret.len() > MAX_CREDENTIAL_SECRET_BYTES {
+        fail .InvalidSecret
+    }
+}
+
+/// Capability-gated host service for storing and retrieving secret credentials by
+/// `(service_name, account)` pair.
+pub service CredentialHost {
+    /// Retrieves the stored secret bytes for `(service_name, account)`, or fails with `NotFound`.
+    fn get(service_name: str, account: str) -> Vec<u8> fails { CredentialError }
+    /// Stores or replaces the secret bytes for `(service_name, account)`.
+    fn set(service_name: str, account: str, secret: [u8]) fails { CredentialError }
+    /// Deletes the stored secret for `(service_name, account)`, or fails with `NotFound`.
+    fn delete(service_name: str, account: str) fails { CredentialError }
+}
+
+/// Control and inspection handle paired with `CredentialHost.Memory`.
+pub service MemoryCredentialCtrl {
+    /// Configures a one-shot error returned by the next valid `CredentialHost` call.
+    fn set_next_error(err: Option<CredentialError>)
+    /// Returns the number of credentials currently stored in this scope.
+    fn count() -> u64
+    /// Returns `true` when a credential exists for `(service_name, account)`.
+    fn contains(service_name: str, account: str) -> bool
+    /// Zeroizes all stored secrets and clears any pending injected error.
+    fn reset()
+}
+
+priv struct CredentialEntry {
+    priv service_name: str,
+    priv account: str,
+    priv secret: Vec<u8>,
+}
+
+priv struct MemoryCredentialState {
+    priv entries: Vec<CredentialEntry>,
+    priv next_error: Option<CredentialError>,
+}
+
+priv fn empty_memory_credential_state() -> MemoryCredentialState {
+    MemoryCredentialState {
+        entries: [],
+        next_error: .None,
+    }
+}
+
+priv fn find_credential_index(entries: Vec<CredentialEntry>, service_name: str, account: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].service_name == service_name && entries[i].account == account {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn zeroize_secret(mut secret: Vec<u8>) {
+    for item in mut secret {
+        item = 0u8
+    }
+    std.Vec.zeroize(mut secret)
+}
+
+priv fn zeroize_entries(mut entries: Vec<CredentialEntry>) {
+    for entry in mut entries {
+        zeroize_secret(mut entry.secret)
+    }
+}
+
+priv fn release_credential_state(move state: std.sync.Shared<std.sync.Mutex<MemoryCredentialState>>) {
+    std.sync.Shared.release_mutex_with<MemoryCredentialState>(
+        move state,
+        |move st: MemoryCredentialState| {
+            let MemoryCredentialState { entries, next_error: _ } = move st
+            zeroize_entries(mut entries)
+        },
+    )
+}
+
+/// Pure, deterministic `CredentialHost` layer for cross-platform unit tests.
+///
+/// Overwritten, deleted, reset, and scope-exiting secret buffers are zeroized in place before
+/// being dropped.
+pub layer CredentialHost.Memory: CredentialHost, MemoryCredentialCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<MemoryCredentialState>> =
+        std.sync.Shared.new_mutex<MemoryCredentialState>(empty_memory_credential_state())
+    defer release_credential_state(move state)
+
+    fn set_next_error(err: Option<CredentialError>) {
+        std.sync.Shared.with_mutex<MemoryCredentialState, ()>(state, |mut st: MemoryCredentialState| {
+            st.next_error = err
+        })
+    }
+
+    fn count() -> u64 {
+        std.sync.Shared.with_mutex<MemoryCredentialState, u64>(state, |mut st: MemoryCredentialState| -> u64 {
+            st.entries.len()
+        })
+    }
+
+    fn contains(service_name: str, account: str) -> bool {
+        std.sync.Shared.with_mutex<MemoryCredentialState, bool>(state, |mut st: MemoryCredentialState| -> bool {
+            find_credential_index(st.entries, service_name, account) is .Some(_)
+        })
+    }
+
+    fn reset() {
+        std.sync.Shared.with_mutex<MemoryCredentialState, ()>(state, |mut st: MemoryCredentialState| {
+            zeroize_entries(mut st.entries)
+            st = empty_memory_credential_state()
+        })
+    }
+
+    fn get(service_name: str, account: str) -> Vec<u8> fails { CredentialError } {
+        validate_credential_key(service_name, account)?
+        let err_out: Option<CredentialError> = .None
+        let found: Vec<u8> = []
+        std.sync.Shared.with_mutex<MemoryCredentialState, ()>(state, |mut st: MemoryCredentialState| {
+            if st.next_error is .Some(err) {
+                st.next_error = .None
+                err_out = .Some(err)
+                return
+            }
+            match find_credential_index(st.entries, service_name, account) {
+                .Some(idx) => {
+                    found = st.entries[idx].secret.clone()
+                }
+                .None => {
+                    err_out = .Some(.NotFound)
+                }
+            }
+        })
+        if err_out is .Some(err) { fail err }
+        found
+    }
+
+    fn set(service_name: str, account: str, secret: [u8]) fails { CredentialError } {
+        validate_credential_key(service_name, account)?
+        validate_credential_secret(secret)?
+        let err_out: Option<CredentialError> = .None
+        std.sync.Shared.with_mutex<MemoryCredentialState, ()>(state, |mut st: MemoryCredentialState| {
+            if st.next_error is .Some(err) {
+                st.next_error = .None
+                err_out = .Some(err)
+                return
+            }
+            let copy: Vec<u8> = Vec.with_capacity_u8(secret.len())
+            copy.push_bytes(secret)
+            match find_credential_index(st.entries, service_name, account) {
+                .Some(idx) => {
+                    zeroize_secret(mut st.entries[idx].secret)
+                    st.entries[idx].secret = move copy
+                }
+                .None => {
+                    st.entries.push(CredentialEntry {
+                        service_name: service_name.clone(),
+                        account: account.clone(),
+                        secret: move copy,
+                    })
+                }
+            }
+        })
+        if err_out is .Some(err) { fail err }
+    }
+
+    fn delete(service_name: str, account: str) fails { CredentialError } {
+        validate_credential_key(service_name, account)?
+        let err_out: Option<CredentialError> = .None
+        std.sync.Shared.with_mutex<MemoryCredentialState, ()>(state, |mut st: MemoryCredentialState| {
+            if st.next_error is .Some(err) {
+                st.next_error = .None
+                err_out = .Some(err)
+                return
+            }
+            match find_credential_index(st.entries, service_name, account) {
+                .Some(idx) => {
+                    zeroize_secret(mut st.entries[idx].secret)
+                    try { let _ = st.entries.swap_remove(idx)? } catch { std.NotFound => { err_out = .Some(.NotFound) } }
+                }
+                .None => {
+                    err_out = .Some(.NotFound)
+                }
+            }
+        })
+        if err_out is .Some(err) { fail err }
+    }
+}

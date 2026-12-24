@@ -1,0 +1,209 @@
+/// Codec internals behind `contract.blood`: framing offsets, kind widths and the field walks.
+namespace ui.handoff
+
+/// BUI1 magic, then schema_ver at 4 and payload_len at 8 in the 12-byte header.
+const MAGIC: [u8; 4] = b"BUI1"
+const MAGIC_LEN: u64 = 4
+const VERSION_AT: u64 = 4
+const PAYLOAD_LEN_AT: u64 = 8
+const HEADER_LEN: u64 = 12
+/// Each field prefix holds its tag at 0, kind at 4 and payload length at 5, 9 bytes in all.
+const FIELD_KIND_AT: u64 = 4
+const FIELD_LEN_AT: u64 = 5
+const FIELD_PREFIX_LEN: u64 = 9
+const MAX_FIELD_LEN: u64 = 0xffff_ffff
+
+/// Wire kind tags, in `Value` order.
+const KIND_U64: u8 = 1
+const KIND_F32: u8 = 2
+const KIND_BOOL: u8 = 3
+const KIND_TEXT: u8 = 4
+const KIND_BYTES: u8 = 5
+
+/// One decoded field prefix: its wire kind and the payload window it spans.
+@derive(Copy)
+priv struct FieldSpan {
+    priv kind: u8
+    priv at: u64
+    priv len: u64
+}
+
+/// The exact payload width of a fixed-width kind; none for Text, Bytes and unknown kinds.
+fn fixed_width(kind: u8) -> Option<u64> {
+    if kind == KIND_U64 { return .Some(8) }
+    if kind == KIND_F32 { return .Some(4) }
+    if kind == KIND_BOOL { return .Some(1) }
+    .None
+}
+
+/// Opens a record with the fixed header and a zero payload length that `finish` backpatches.
+fn begin_record(schema_ver: u32) -> Buf {
+    let bytes = std.bytes.Bytes.with_capacity(HEADER_LEN)
+    bytes.push_bytes(MAGIC)
+    bytes.push_u32_le(schema_ver)
+    bytes.push_u32_le(0)
+    Buf { bytes }
+}
+
+/// Appends one field in insertion order, refusing duplicate and zero tags and oversized
+/// payloads before the first byte is written.
+priv fn write_field_unchecked(mut bytes: std.bytes.Bytes, tag: u32, value: Value) -> bool {
+    let total = bytes.len()
+    let kind: u8 = field_kind(value)
+    let len: u64 = field_len(value)
+    if len > MAX_FIELD_LEN { return false }
+    if total < HEADER_LEN || total - HEADER_LEN + FIELD_PREFIX_LEN + len > MAX_FIELD_LEN { return false }
+    bytes.push_u32_le(tag)
+    bytes.push_byte(kind)
+    bytes.push_u32_le(len.to_u32())
+    match value {
+        .U64(v) => bytes.push_u64_le(v),
+        .F32(v) => bytes.push_u32_le(v.to_bits()),
+        .Bool(v) => bytes.push_byte(if v { 1 } else { 0 }),
+        .Text(v) => bytes.push_str(v),
+        .Bytes(v) => bytes.push_bytes(v.view_of()),
+    }
+    true
+}
+
+priv fn append_field_indexed(mut bytes: std.bytes.Bytes, mut seen: std.Set<u32>, tag: u32, value: Value) -> bool {
+    if tag == 0 || seen.contains(tag) { return false }
+    if !write_field_unchecked(mut bytes, tag, value) { return false }
+    let _ = seen.insert(tag)
+    true
+}
+
+/// Backpatches the payload length so the record can be validated as a whole.
+fn seal_record(move buf: Buf) -> Buf {
+    let Buf { bytes } = move buf
+    let total = bytes.len()
+    if total >= HEADER_LEN {
+        bytes.put_u32_le(PAYLOAD_LEN_AT, (total - HEADER_LEN).to_u32())
+    }
+    Buf { bytes }
+}
+
+/// Checks the magic and that the whole header is present, the gate every walk opens through.
+fn check_header(bytes: [u8]) fails { DecodeError } {
+    if bytes.len < MAGIC_LEN { fail DecodeError.Truncated }
+    if !std.bytes.eq(bytes[0..MAGIC_LEN], MAGIC) { fail DecodeError.Header }
+    if bytes.len < HEADER_LEN { fail DecodeError.Truncated }
+}
+
+priv fn validate_record_into(bytes: [u8], min_ver: u32, max_ver: u32, mut spans: std.Map<u32, FieldSpan>) -> u32 fails { DecodeError } {
+    check_header(bytes)?
+    let total = bytes.len
+    let version = std.bytes.load_u32_le(bytes, VERSION_AT)
+    if version == 0 { fail DecodeError.Version }
+    if version < min_ver || version > max_ver { fail DecodeError.Version }
+    let declared = std.bytes.load_u32_le(bytes, PAYLOAD_LEN_AT).to_u64()
+    if total - HEADER_LEN < declared { fail DecodeError.Truncated }
+    if total - HEADER_LEN > declared { fail DecodeError.Length }
+    let at: u64 = HEADER_LEN
+    while at < total {
+        let field = field_at(bytes, at)?
+        let tag = std.bytes.load_u32_le(bytes, at)
+        if tag == 0 { fail DecodeError.InvalidTag }
+        if spans.get_cloned(tag) is .Some(_) { fail DecodeError.DuplicateTag }
+        if fixed_width(field.kind) is .Some(width) {
+            if field.len != width { fail DecodeError.Length }
+        }
+        if field.kind == KIND_BOOL && bytes[field.at] > 1 { fail DecodeError.InvalidBool }
+        if field.kind == KIND_TEXT {
+            if !std.bytes.is_valid_utf8(bytes[field.at..field.at + field.len]) { fail DecodeError.InvalidUtf8 }
+        }
+        spans.insert(tag, field)
+        at = field.at + field.len
+    }
+    version
+}
+
+/// Reads one field prefix at `at`, bounding every width by subtraction before it indexes.
+priv fn field_at(bytes: [u8], at: u64) -> FieldSpan fails { DecodeError } {
+    let total = bytes.len
+    if at > total { fail DecodeError.Truncated }
+    if total - at < FIELD_PREFIX_LEN { fail DecodeError.Truncated }
+    let kind = bytes[at + FIELD_KIND_AT]
+    let len = std.bytes.load_u32_le(bytes, at + FIELD_LEN_AT).to_u64()
+    let payload = at + FIELD_PREFIX_LEN
+    if total - payload < len { fail DecodeError.Truncated }
+    FieldSpan { kind, at: payload, len }
+}
+
+/// The wire kind of a value.
+fn field_kind(value: Value) -> u8 {
+    match value {
+        .U64(_) => KIND_U64,
+        .F32(_) => KIND_F32,
+        .Bool(_) => KIND_BOOL,
+        .Text(_) => KIND_TEXT,
+        .Bytes(_) => KIND_BYTES,
+    }
+}
+
+/// The exact payload byte count of a value on the wire.
+fn field_len(value: Value) -> u64 {
+    match value {
+        .U64(_) => 8u64,
+        .F32(_) => 4u64,
+        .Bool(_) => 1u64,
+        .Text(v) => v.len(),
+        .Bytes(v) => v.len(),
+    }
+}
+
+/// Decodes a validated span as the kind the fallback asked for, re-checking its width.
+priv fn decode_span(bytes: [u8], span: FieldSpan, kind: u8) -> Value fails { DecodeError } {
+    if span.kind != kind { fail DecodeError.TypeMismatch }
+    if fixed_width(kind) is .Some(width) {
+        if span.len != width { fail DecodeError.Length }
+    }
+    if span.at > bytes.len() || span.len > bytes.len() - span.at { fail DecodeError.Length }
+    if kind == KIND_U64 { return .U64(std.bytes.load_u64_le(bytes, span.at)) }
+    if kind == KIND_F32 { return .F32(std.f32.from_bits(std.bytes.load_u32_le(bytes, span.at))) }
+    if kind == KIND_BOOL {
+        let flag = bytes[span.at]
+        if flag > 1 { fail DecodeError.InvalidBool }
+        return .Bool(flag == 1)
+    }
+    if kind == KIND_TEXT {
+        let text: Value = decode_text(bytes, span)?
+        return text
+    }
+    decode_bytes(bytes, span)
+}
+
+/// Copies a text payload into an owned UTF-8 string, refusing invalid bytes.
+priv fn decode_text(bytes: [u8], span: FieldSpan) -> Value fails { DecodeError } {
+    let text: str = try { std.text.from_utf8_slice(bytes[span.at..span.at + span.len])? } catch {
+        std.Malformed { .. } => fail DecodeError.InvalidUtf8
+    }
+    .Text(text)
+}
+
+/// Copies a binary payload into a fresh owned buffer.
+priv fn decode_bytes(bytes: [u8], span: FieldSpan) -> Value {
+    let out = std.bytes.Bytes.with_capacity(span.len)
+    out.push_bytes(bytes[span.at..span.at + span.len])
+    .Bytes(out)
+}
+
+/// Every scalar feeding a retarget must be finite; signed zeros stay legal.
+@budget(max_heap_allocs: 0)
+fn sample_finite(sample: MorphSnapshot) -> bool {
+    let at: u64 = 0
+    while at < 4 {
+        if !std.f32.is_finite(sample.bounds[at]) { return false }
+        if !std.f32.is_finite(sample.bounds_velocity[at]) { return false }
+        if !std.f32.is_finite(sample.style.fill_rgba[at]) { return false }
+        if !std.f32.is_finite(sample.style_velocity.fill_rgba[at]) { return false }
+        at += 1
+    }
+    let radius = std.f32.is_finite(sample.style.radius)
+    let border = std.f32.is_finite(sample.style.border_w)
+    let alpha = std.f32.is_finite(sample.style.alpha)
+    let v_radius = std.f32.is_finite(sample.style_velocity.radius)
+    let v_border = std.f32.is_finite(sample.style_velocity.border_w)
+    let v_alpha = std.f32.is_finite(sample.style_velocity.alpha)
+    radius && border && alpha && v_radius && v_border && v_alpha
+}

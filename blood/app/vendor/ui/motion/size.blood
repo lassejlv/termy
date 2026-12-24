@@ -1,0 +1,92 @@
+/// The placement inputs exist only for nodes opted into a size spring. The
+/// ordinary path passes the declaration's two columns straight to layout.
+namespace ui.engine
+
+@derive(Copy)
+struct SizedNode { id: ui.Id, row: u64 }
+
+pub struct SizeInputs {
+    widths: Vec<ui.Sizing>
+    heights: Vec<ui.Sizing>
+    active: Vec<SizedNode>
+}
+
+pub fn SizeInputs.new(cap: u64) -> SizeInputs {
+    SizeInputs {
+        widths: Vec.with_capacity(cap)
+        heights: Vec.with_capacity(cap)
+        active: Vec.with_capacity(cap)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn Tracks.axis(mut t: Tracks, id: ui.Id, p: ui.Prop, dim: ui.Sizing, x: f32, velocity: f32,
+    now: u64, transition: ui.Transition) {
+    if t.is_pinned(id, p) { return }
+    if dim is .Fixed(pt) {
+        t.toward(id, p, x, velocity, ui.nonneg_f32(pt), now, transition)
+    } else {
+        t.drop(id, p)
+    }
+}
+
+/// Match by id once per new declaration. A placement-only tick neither
+/// rebuilds these columns nor reindexes the tree.
+@budget(max_heap_allocs: 0)
+pub fn Tracks.start_sizes(mut t: Tracks, d: Decl, prev: Shown, now: u64,
+    kind: FrameKind, mut out: SizeInputs) {
+    if t.morph.pending { t.morph.match_rows(d) }
+    if !t.sizing && (!(t.pref is .Full) || (d.sprung.len() == 0 && !t.morph.pending)) { return }
+    t.was.fill(prev.id)
+    refresh_dups(mut t, d.id)
+    out.active.clear()
+    let next: u64 = 0
+    for i in 0..d.len() {
+        let id = d.id[i]
+        let opted = next < d.sprung.len() && d.sprung[next].to_u64() == i
+        if opted { next += 1 }
+        if i == 0 { continue }
+        if t.dups.len() > 0 && id_duplicated(t, id) { continue }
+        let transition = d.styles[d.style[i].to_u64()].transition
+        if t.morph.pending {
+            let .Some(sample) = t.morph.at(i) else { continue }
+            t.axis(id, .Width, d.w[i], sample.bounds[2], sample.bounds_velocity[2], now, transition)
+            t.axis(id, .Height, d.h[i], sample.bounds[3], sample.bounds_velocity[3], now, transition)
+        } else {
+            let width = t.sizing && slot(t, id, .Width) < t.items.len()
+            let height = t.sizing && slot(t, id, .Height) < t.items.len()
+            let start = opted && kind is .Rebuild(.Msg)
+            if !start && !width && !height { continue }
+            if (start || width) && !t.is_pinned(id, .Width) {
+                if t.was.find(prev.id, id) is .Some(last) {
+                    t.axis(id, .Width, d.w[i], prev.laid[last].w, 0.0, now, transition)
+                }
+            }
+            if (start || height) && !t.is_pinned(id, .Height) {
+                if t.was.find(prev.id, id) is .Some(last) {
+                    t.axis(id, .Height, d.h[i], prev.laid[last].h, 0.0, now, transition)
+                }
+            }
+        }
+        if slot(t, id, .Width) < t.items.len() || slot(t, id, .Height) < t.items.len() {
+            out.active.push(SizedNode { id, row: i })
+        }
+    }
+    if out.active.len() == 0 { return }
+    out.widths.clear()
+    out.heights.clear()
+    for dim in d.w { out.widths.push(dim) }
+    for dim in d.h { out.heights.push(dim) }
+}
+
+/// Sampling the two axes precedes both measurement sweeps. This moves
+/// siblings, text wrapping, scroll ranges and clips together with the box.
+@budget(max_heap_allocs: 0)
+pub fn Tracks.sizes(t: Tracks, now: u64, mut out: SizeInputs) {
+    for node in out.active {
+        let w = slot(t, node.id, .Width)
+        let h = slot(t, node.id, .Height)
+        if w < t.items.len() { out.widths[node.row] = .Fixed(ui.nonneg_f32(t.items[w].s.at(now).x)) }
+        if h < t.items.len() { out.heights[node.row] = .Fixed(ui.nonneg_f32(t.items[h].s.at(now).x)) }
+    }
+}

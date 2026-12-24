@@ -1,0 +1,20 @@
+/// Orientation-parameterized 1 pt decorative hairline divider over [[divider_h]] and [[divider_v]].
+namespace ui.kit
+
+/// Axis along which a hairline divider runs.
+@derive(Eq, Show, Copy)
+pub enum DividerOrientation { Horizontal, Vertical }
+
+/// Emits a crisp 1 pt themed hairline along `orientation`, delegating to [[divider_h]]
+/// or [[divider_v]] (which already own the private `ui.kit.divider` helper in `surface.blood`).
+pub fn divider_oriented<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    orientation: DividerOrientation,
+    theme: ui.tokens.Theme,
+) {
+    match orientation {
+        DividerOrientation.Horizontal => divider_h(mut v, key, theme)
+        DividerOrientation.Vertical => divider_v(mut v, key, theme)
+    }
+}

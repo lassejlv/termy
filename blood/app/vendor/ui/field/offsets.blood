@@ -1,0 +1,400 @@
+/// Portable caret map for hosts that measure text but have no caret map of their own (Linux and
+/// Windows): grapheme byte stops to x offsets in visual order. Spans are measured in bounded
+/// 128-byte chunks so a large paste stays linear in its length, and right-to-left and mixed runs
+/// are laid out with UAX #9 (P2/P3, W1-W7, N1-N2, I1-I2, L1-L2), matching CoreText, DirectWrite
+/// and FriBidi.
+namespace ui
+
+/// Advance in points of `text[lo..hi]`, which `bidi_offsets` measures run by run.
+pub service SpanWidth {
+    fn width(text: Vec<u8>, lo: u64, hi: u64) -> f32
+}
+
+/// `WindowHost.measure_text` on `host` in slot `face` at `size_pt`.
+pub layer HostSpanWidth(host: u64, size_pt: f32, face: u64): ui.SpanWidth needs { ui.WindowHost } {
+    fn width(text: Vec<u8>, lo: u64, hi: u64) -> f32 {
+        if hi <= lo || hi > text.len() { return 0.0 }
+        let all: [u8] = text.view_of()
+        let sub: [u8] = all[lo..hi]
+        let empty: [u8] = all[0u64..0u64]
+        ui.WindowHost.measure_text(host, sub, size_pt, face, empty)
+    }
+}
+
+/// Longest line `bidi_offsets` lays out, in bytes.
+priv const BIDI_MAX_TEXT: u64 = 1048576u64
+/// Bytes measured at once; longer spans restart from the previous stop.
+priv const BIDI_CHUNK: u64 = 128u64
+
+// UAX #9 bidirectional classes (shared with `pkg/ui_tokens/bidi.blood`).
+priv const BIDI_L: u8 = ui.tokens.BIDI_L
+priv const BIDI_R: u8 = ui.tokens.BIDI_R
+priv const BIDI_AL: u8 = ui.tokens.BIDI_AL
+priv const BIDI_EN: u8 = ui.tokens.BIDI_EN
+priv const BIDI_AN: u8 = ui.tokens.BIDI_AN
+priv const BIDI_ES: u8 = ui.tokens.BIDI_ES
+priv const BIDI_ET: u8 = ui.tokens.BIDI_ET
+priv const BIDI_CS: u8 = ui.tokens.BIDI_CS
+priv const BIDI_NSM: u8 = ui.tokens.BIDI_NSM
+priv const BIDI_WS: u8 = ui.tokens.BIDI_WS
+priv const BIDI_ON: u8 = ui.tokens.BIDI_ON
+priv const BIDI_BN: u8 = ui.tokens.BIDI_BN
+
+/// The scalar at `pos` in `text[..len]` and the byte after it. A malformed, overlong, surrogate
+/// or truncated sequence decodes as U+FFFD and advances one byte. If `pos` is past the clamped
+/// end of `text[..len]`, `ui.utf8_scalar` yields `(U+FFFD, 0)` and this jumps to at least `len`
+/// so `pos < hi` loops cannot stall or wrap.
+@budget(max_heap_allocs: 0)
+priv fn bidi_decode(text: Vec<u8>, len: u64, pos: u64) -> (u32, u64) {
+    let (cp, step) = ui.utf8_scalar(text.view_of(), pos, len)
+    let next = if step > 0u64 { pos + step } else if pos > len { pos } else { len }
+    (cp, next)
+}
+
+/// The UAX #9 class of `cp` (re-exported from `ui.tokens.bidi_class`).
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn bidi_class(cp: u32) -> u8 {
+    ui.tokens.bidi_class(cp)
+}
+
+/// The class of the grapheme `text[lo..hi]`: its first scalar that is neither a boundary neutral
+/// nor a mark, else `NSM` if it holds a mark, else `BN`.
+@budget(max_heap_allocs: 0)
+priv fn bidi_interval_class(text: Vec<u8>, lo: u64, hi: u64) -> u8 {
+    let pos = lo
+    let seen_nsm = false
+    while pos < hi {
+        let (cp, next) = bidi_decode(text, hi, pos)
+        let c = ui.bidi_class(cp)
+        if c != BIDI_BN && c != BIDI_NSM { return c }
+        if c == BIDI_NSM { seen_nsm = true }
+        pos = next
+    }
+    if seen_nsm { BIDI_NSM } else { BIDI_BN }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bidi_neutral(c: u8) -> bool {
+    c == BIDI_WS || c == BIDI_ON || c == BIDI_BN
+}
+
+/// A positive finite advance of `text[lo..hi]`, or zero.
+priv fn bidi_measure(text: Vec<u8>, lo: u64, hi: u64) -> f32 needs { ui.SpanWidth } {
+    if hi <= lo { return 0.0 }
+    let w = ui.SpanWidth.width(text, lo, hi)
+    if std.f32.is_finite(w) && w > 0.0 { w } else { 0.0 }
+}
+
+/// Grapheme byte stops `bytes` (from 0, strictly increasing, at most `text.len()`) to x offsets in
+/// points from the left edge, in visual order, written to `out`. Returns `bytes.len()`, or zero when
+/// the input is malformed or measures nothing; `out` then holds nothing useful.
+pub fn bidi_offsets(text: Vec<u8>, bytes: Vec<u64>, mut out: Vec<f32>) -> u64 needs { ui.SpanWidth } {
+    out.clear()
+    let len = text.len()
+    let count = bytes.len()
+    if len == 0u64 || len > BIDI_MAX_TEXT || count == 0u64 || bytes[0u64] != 0u64 { return 0u64 }
+    for i in 1..count {
+        if bytes[i] <= bytes[i - 1u64] || bytes[i] > len { return 0u64 }
+    }
+    for _ in 0..count { out.push(0.0) }
+
+    // P2/P3: the paragraph takes the direction of its first strong scalar.
+    let scan_len = if count > 1u64 { bytes[count - 1u64] } else { len }
+    let has_rtl = false
+    let first_strong: u8 = 0u8
+    let pos: u64 = 0u64
+    while pos < scan_len {
+        let (cp, next) = bidi_decode(text, scan_len, pos)
+        let c = ui.bidi_class(cp)
+        if c == BIDI_R || c == BIDI_AL {
+            has_rtl = true
+            if first_strong == 0u8 { first_strong = 2u8 }
+        } else if c == BIDI_AN {
+            has_rtl = true
+        } else if c == BIDI_L && first_strong == 0u8 {
+            first_strong = 1u8
+        }
+        pos = next
+    }
+
+    if count == 1u64 {
+        let w = bidi_measure(text, 0u64, len)
+        if !(w > 0.0) { return 0u64 }
+        out[0u64] = if first_strong == 2u8 { w } else { 0.0 }
+        return 1u64
+    }
+
+    // Pure left-to-right: one pass of bounded prefix widths.
+    if !has_rtl {
+        let start: u64 = 0u64
+        for i in 1..count {
+            if i - 1u64 > start && bytes[i] - bytes[start] > BIDI_CHUNK { start = i - 1u64 }
+            out[i] = out[start] + bidi_measure(text, bytes[start], bytes[i])
+        }
+        let last = out[count - 1u64]
+        return if std.f32.is_finite(last) && last > 0.0 { count } else { 0u64 }
+    }
+
+    let base: u8 = if first_strong == 2u8 { 1u8 } else { 0u8 }
+    let total = bidi_layout(text, bytes, base, mut out)
+    if std.f32.is_finite(total) && total > 0.0 { count } else { 0u64 }
+}
+
+/// One unchunked UAX #9 pass over every grapheme, then each directional run measured in bounded
+/// chunks and placed in visual order. Returns the line width.
+priv fn bidi_layout(text: Vec<u8>, bytes: Vec<u64>, base: u8, mut out: Vec<f32>) -> f32 needs { ui.SpanWidth } {
+    let n = bytes.len() - 1u64
+    let sor = if base == 1u8 { BIDI_R } else { BIDI_L }
+    let eor = sor
+    let orig: Vec<u8> = []
+    let cls: Vec<u8> = []
+    for i in 0..n {
+        let c = bidi_interval_class(text, bytes[i], bytes[i + 1u64])
+        orig.push(c)
+        cls.push(c)
+    }
+
+    // W1: a mark takes the type before it (or sor).
+    let prev = sor
+    for i in 0..n {
+        if cls[i] == BIDI_NSM {
+            cls[i] = prev
+        } else if cls[i] != BIDI_BN {
+            prev = cls[i]
+        }
+    }
+
+    // W2: EN after AL becomes AN.
+    let last_strong = sor
+    for i in 0..n {
+        let c = cls[i]
+        if c == BIDI_L || c == BIDI_R || c == BIDI_AL {
+            last_strong = c
+        } else if c == BIDI_EN && last_strong == BIDI_AL {
+            cls[i] = BIDI_AN
+        }
+    }
+
+    // W3: AL becomes R.
+    for i in 0..n {
+        if cls[i] == BIDI_AL { cls[i] = BIDI_R }
+    }
+
+    // W4: a single ES between ENs becomes EN; a single CS between two ENs or two ANs takes their type.
+    prev = sor
+    for i in 0..n {
+        let c = cls[i]
+        if c != BIDI_BN {
+            if c == BIDI_ES || c == BIDI_CS {
+                let next_t = eor
+                let j = i + 1u64
+                while j < n && cls[j] == BIDI_BN { j = j + 1u64 }
+                if j < n { next_t = cls[j] }
+                if c == BIDI_ES && prev == BIDI_EN && next_t == BIDI_EN {
+                    cls[i] = BIDI_EN
+                } else if c == BIDI_CS && prev == BIDI_EN && next_t == BIDI_EN {
+                    cls[i] = BIDI_EN
+                } else if c == BIDI_CS && prev == BIDI_AN && next_t == BIDI_AN {
+                    cls[i] = BIDI_AN
+                }
+            }
+            prev = cls[i]
+        }
+    }
+
+    // W5: a run of ETs (ignoring BN) next to an EN becomes EN.
+    prev = sor
+    let i: u64 = 0u64
+    while i < n {
+        if cls[i] == BIDI_BN {
+            i = i + 1u64
+        } else if cls[i] == BIDI_ET {
+            let j = i + 1u64
+            while j < n && (cls[j] == BIDI_ET || cls[j] == BIDI_BN) { j = j + 1u64 }
+            let next_t = if j < n { cls[j] } else { eor }
+            if prev == BIDI_EN || next_t == BIDI_EN {
+                for k in i..j {
+                    if cls[k] == BIDI_ET { cls[k] = BIDI_EN }
+                }
+                prev = BIDI_EN
+            } else {
+                prev = BIDI_ET
+            }
+            i = j
+        } else {
+            prev = cls[i]
+            i = i + 1u64
+        }
+    }
+
+    // W6: the remaining separators and terminators become ON.
+    for k in 0..n {
+        if cls[k] == BIDI_ES || cls[k] == BIDI_ET || cls[k] == BIDI_CS { cls[k] = BIDI_ON }
+    }
+
+    // W7: EN after strong L (or sor L) becomes L.
+    last_strong = sor
+    for k in 0..n {
+        let c = cls[k]
+        if c == BIDI_L || c == BIDI_R {
+            last_strong = c
+        } else if c == BIDI_EN && last_strong == BIDI_L {
+            cls[k] = BIDI_L
+        }
+    }
+
+    // N1/N2: a neutral run takes its sides' direction when they agree (EN and AN count as R), else sor.
+    let left_side = sor
+    i = 0u64
+    while i < n {
+        if !bidi_neutral(cls[i]) {
+            left_side = if cls[i] == BIDI_L { BIDI_L } else { BIDI_R }
+            i = i + 1u64
+        } else {
+            let j = i + 1u64
+            while j < n && bidi_neutral(cls[j]) { j = j + 1u64 }
+            let right_side = if j < n { if cls[j] == BIDI_L { BIDI_L } else { BIDI_R } } else { eor }
+            let resolved = if left_side == right_side { left_side } else { sor }
+            for k in i..j { cls[k] = resolved }
+            i = j
+        }
+    }
+
+    // I1/I2: implicit embedding levels.
+    let lvl: Vec<u8> = []
+    let max_lvl = base
+    for k in 0..n {
+        let lv = base
+        if base == 0u8 {
+            if cls[k] == BIDI_R {
+                lv = 1u8
+            } else if cls[k] == BIDI_EN || cls[k] == BIDI_AN {
+                lv = 2u8
+            }
+        } else if cls[k] == BIDI_L || cls[k] == BIDI_EN || cls[k] == BIDI_AN {
+            lv = 2u8
+        }
+        lvl.push(lv)
+        if lv > max_lvl { max_lvl = lv }
+    }
+
+    // L1: trailing whitespace and boundary neutrals return to the paragraph level.
+    let t = n
+    while t > 0u64 && (orig[t - 1u64] == BIDI_WS || orig[t - 1u64] == BIDI_BN) {
+        lvl[t - 1u64] = base
+        t = t - 1u64
+    }
+
+    // Level runs: contiguous graphemes at one level.
+    let run_lo: Vec<u64> = []
+    let run_hi: Vec<u64> = []
+    let run_lvl: Vec<u8> = []
+    let vis: Vec<u64> = []
+    let run_x: Vec<f32> = []
+    let run_w: Vec<f32> = []
+    i = 0u64
+    while i < n {
+        let j = i + 1u64
+        while j < n && lvl[j] == lvl[i] { j = j + 1u64 }
+        vis.push(run_lo.len())
+        run_lo.push(i)
+        run_hi.push(j)
+        run_lvl.push(lvl[i])
+        run_x.push(0.0)
+        run_w.push(0.0)
+        i = j
+    }
+    let nruns = run_lo.len()
+
+    // L2: from the highest level down to 1, reverse every maximal sequence of runs at or above it.
+    let lv = max_lvl
+    while lv >= 1u8 {
+        let a0: u64 = 0u64
+        while a0 < nruns {
+            if run_lvl[vis[a0]] < lv {
+                a0 = a0 + 1u64
+            } else {
+                let b0 = a0 + 1u64
+                while b0 < nruns && run_lvl[vis[b0]] >= lv { b0 = b0 + 1u64 }
+                let a = a0
+                let b = b0 - 1u64
+                while a < b {
+                    vis.swap(a, b)
+                    a = a + 1u64
+                    b = b - 1u64
+                }
+                a0 = b0
+            }
+        }
+        lv = lv - 1u8
+    }
+
+    // Walk the runs left to right. A run's interior stops are its own; the stops between runs are
+    // placed afterwards.
+    let pen: f32 = 0.0
+    for vi in 0..nruns {
+        let r = vis[vi]
+        let lo = run_lo[r]
+        let hi = run_hi[r]
+        let rtl = (run_lvl[r] & 1u8) != 0u8
+        let rw: f32 = 0.0
+        if hi - lo == 1u64 {
+            rw = bidi_measure(text, bytes[lo], bytes[hi])
+        } else {
+            let run_base: f32 = 0.0
+            let cstart = lo
+            let first = lo + 1u64
+            let past = hi + 1u64
+            for k in first..past {
+                if k - 1u64 > cstart && bytes[k] - bytes[cstart] > BIDI_CHUNK {
+                    cstart = k - 1u64
+                    run_base = out[cstart]
+                }
+                let w = run_base + bidi_measure(text, bytes[cstart], bytes[k])
+                if k < hi { out[k] = w } else { rw = w }
+            }
+            for k in first..hi {
+                if rtl {
+                    let local = if out[k] > rw { rw } else { out[k] }
+                    out[k] = pen + (rw - local)
+                } else {
+                    out[k] = pen + out[k]
+                }
+            }
+        }
+        run_x[r] = pen
+        run_w[r] = rw
+        pen = pen + rw
+    }
+
+    // Line ends and run boundaries take the edge of the lower-level (enclosing) run.
+    out[0u64] = if base == 1u8 { pen } else { 0.0 }
+    out[n] = if base == 1u8 { 0.0 } else { pen }
+    for r in 1..nruns {
+        let b = run_lo[r]
+        if run_lvl[r - 1u64] < run_lvl[r] {
+            out[b] = if (run_lvl[r - 1u64] & 1u8) != 0u8 { run_x[r - 1u64] } else { run_x[r - 1u64] + run_w[r - 1u64] }
+        } else {
+            out[b] = if (run_lvl[r] & 1u8) != 0u8 { run_x[r] + run_w[r] } else { run_x[r] }
+        }
+    }
+    pen
+}
+
+/// Caret offsets for `bytes` stops in `text` on `host`: the host's own caret map where it has one
+/// (Core Text on macOS), else `bidi_offsets` over `WindowHost.measure_text`. Returns `bytes.len()`
+/// with `out` filled, or zero.
+pub fn host_field_offsets(host: u64, text: Vec<u8>, size_pt: f32, face: u64, bytes: Vec<u64>, mut out: Vec<f32>) -> u64 needs { ui.WindowHost } {
+    out.clear()
+    let count = bytes.len()
+    if host == 0u64 || count == 0u64 || text.len() == 0u64 || !std.f32.is_finite(size_pt) || !(size_pt > 0.0) { return 0u64 }
+    provide { Arena } {
+        let xs: [f32] = std.slice.new<f32>(count, 0.0)
+        if ui.WindowHost.field_offsets(host, text.view_of(), size_pt, face, bytes.view_of(), mut xs) == count {
+            for i in 0..count { out.push(xs[i]) }
+        }
+    }
+    if out.len() == count { return count }
+    provide { ui.HostSpanWidth(host, size_pt, face) } { ui.bidi_offsets(text, bytes, mut out) }
+}

@@ -1,0 +1,564 @@
+/// Unified cross-platform native window host ABI (`ui.WindowHost`), capability flags
+/// (`ui.Capabilities`), window creation flags/levels, and IME cursor layout shared across
+/// `pkg/ui/mac/{shell_mac,metal_mac,a11y_mac}.m` on macOS, `pkg/ui/linux/{shell_linux,wgpu_linux,text_linux}.c`
+/// on Linux, and `pkg/ui/win/{shell_win,d3d12_win,text_win,uia_win}.c` on Windows via `blood_ui_*`.
+namespace ui
+
+/// `ui.engine.EV_QUIT` `mods` bit set for app-level termination (`UI_QUIT_APP` in `ui_host_abi.h`).
+/// Unset (`0`) indicates a single-window close request; `HostEvent.a` is `0`.
+pub const QUIT_APP: u32 = 1u32
+
+/// Dock/app reopen event kind (`UI_EV_REOPEN` in `ui_host_abi.h`).
+/// `mods` bit 0 and `a` are `1` when visible windows exist, `0` otherwise.
+pub const EV_REOPEN: u32 = 19u32
+
+/// Generic haptic patterns (`UI_HAPTIC_*` in `ui_host_abi.h`).
+pub const HAPTIC_ALIGNMENT: u32 = 0u32
+pub const HAPTIC_LEVEL_CHANGE: u32 = 1u32
+pub const HAPTIC_GENERIC: u32 = 2u32
+
+/// How a `SurfaceMode.FloatingPanel` handles key focus and app activation.
+@derive(Eq, Show, Copy)
+pub enum PanelFocus {
+    /// Takes key without activating the app (default floating panel).
+    NonActivating
+    /// Activates the app when shown (`UI_WINDOW_ACTIVATING`, e.g. launcher).
+    Activating
+    /// Never takes key focus or activates the app (`UI_WINDOW_NO_KEY`).
+    NoKey
+}
+
+/// Backing pixel scale for `SurfaceMode.Headless`.
+@derive(Eq, Show, Copy)
+pub enum BackingScale {
+    /// Retina `2.0x` backing scale (default).
+    Retina2x
+    /// `1.0x` backing scale (`1 pt == 1 px`, `UI_WINDOW_SCALE_1X`).
+    Scale1x
+}
+
+/// What kind of native or offscreen surface `Window.open` creates (`UI_WINDOW_*`).
+/// Each variant carries only the options legal for that surface kind, making illegal
+/// combinations (such as `unified_toolbar` on a panel/HUD, `activating` + `no_key`,
+/// or `scale_1x` on a windowed surface) unrepresentable.
+@derive(Eq, Show, Copy)
+pub enum SurfaceMode {
+    /// A titled, resizable window with native full screen (`UI_WINDOW_STANDARD`).
+    /// `unified_toolbar` attaches an empty unified `NSToolbar` on macOS;
+    /// `tabbed` rebinds the macOS `Window -> Close` menu item to `Close Window` (`Cmd+Shift+W`)
+    /// while the window is key so `Cmd+W` reaches the app as `EV_KEY` when Blood owns focus (when
+    /// an unoccluded hosted sibling `NSView` owns focus, `Cmd+W` still does not close the window,
+    /// and AppKit routes the key to the sibling like other `Cmd` chords without emitting `EV_KEY`;
+    /// does not enable AppKit native window tabbing; no-op on Linux/Windows);
+    /// `min_w_pt` and `min_h_pt` set minimum content size in logical points (`0.0` = unconstrained).
+    Standard {
+        start_hidden: bool = false
+        unified_toolbar: bool = false
+        tabbed: bool = false
+        min_w_pt: f32 = 0.0
+        min_h_pt: f32 = 0.0
+    }
+    /// A borderless panel floating above other apps on every Space (`UI_WINDOW_FLOATING_PANEL`);
+    /// `Window.set_visible` shows and hides it.
+    FloatingPanel {
+        start_hidden: bool = false
+        focus: ui.PanelFocus = ui.PanelFocus.NonActivating
+        ignores_mouse: bool = false
+        min_w_pt: f32 = 0.0
+        min_h_pt: f32 = 0.0
+    }
+    /// A transparent borderless shadowless non-key overlay HUD at status window level across every
+    /// Space (`UI_WINDOW_OVERLAY_HUD | UI_WINDOW_NO_KEY`); never steals key focus or activates the app.
+    OverlayHud {
+        start_hidden: bool = false
+        ignores_mouse: bool = false
+    }
+    /// A persistent offscreen surface with zero OS windows, hotkeys, or display wakes
+    /// (`UI_WINDOW_HEADLESS_DAEMON`).
+    Headless {
+        scale: ui.BackingScale = ui.BackingScale.Retina2x
+        min_w_pt: f32 = 0.0
+        min_h_pt: f32 = 0.0
+    }
+}
+
+/// Window stacking level (`UI_WINDOW_LEVEL_*`).
+@derive(Eq, Show, Copy)
+pub enum WindowLevel {
+    Normal
+    Floating
+    Status
+    PopUp
+    ScreenSaver
+}
+
+/// Mouse pointer cursor shape (`UI_CURSOR_*` in `ui_host_abi.h`).
+@derive(Eq, Show, Hash, Copy)
+pub enum PointerCursor {
+    /// System default arrow cursor (and native text-field I-beam cursor rects on macOS).
+    Default
+    /// Pointing hand cursor for links and clickable controls (`UI_CURSOR_POINTER`).
+    Pointer
+    /// Vertical I-beam cursor for editable or selectable text (`UI_CURSOR_TEXT`).
+    Text
+    /// Horizontal east-west resize cursor for vertical splitters (`UI_CURSOR_RESIZE_EW`).
+    ResizeEW
+    /// Vertical north-south resize cursor for horizontal splitters (`UI_CURSOR_RESIZE_NS`).
+    ResizeNS
+}
+
+/// Base surface kind discriminants in `WindowHost.open` (`UI_WINDOW_*`, bits 0..6).
+priv const WINDOW_KIND_STANDARD: u64 = 0u64
+priv const WINDOW_KIND_FLOATING_PANEL: u64 = 1u64
+priv const WINDOW_KIND_OVERLAY_HUD: u64 = 2u64
+
+/// FFI bitmask flag in `WindowHost.open` (`UI_WINDOW_START_HIDDEN`): opens off-screen without showing.
+pub const WINDOW_START_HIDDEN: u64 = 128u64
+/// FFI bitmask flag in `WindowHost.open` (`UI_WINDOW_HEADLESS_DAEMON`): persistent offscreen surface.
+pub const WINDOW_HEADLESS_DAEMON: u64 = 256u64
+/// FFI bitmask flag in `WindowHost.open` (`UI_WINDOW_NO_KEY`): stays non-key and non-activating.
+pub const WINDOW_NO_KEY: u64 = 512u64
+/// FFI bitmask flag in `WindowHost.open` (`UI_WINDOW_IGNORES_MOUSE`): pointer events pass through.
+pub const WINDOW_IGNORES_MOUSE: u64 = 1024u64
+/// FFI bitmask flag in `WindowHost.open` (`UI_WINDOW_ACTIVATING`): floating panel activates on show.
+pub const WINDOW_ACTIVATING: u64 = 2048u64
+/// FFI bitmask flag in `WindowHost.open` (`UI_WINDOW_UNIFIED_TOOLBAR`): unified `NSToolbar` on macOS.
+pub const WINDOW_UNIFIED_TOOLBAR: u64 = 4096u64
+/// FFI bitmask flag in `WindowHost.open` (`UI_WINDOW_SCALE_1X`): opens headless targets at `1.0x` scale.
+pub const WINDOW_SCALE_1X: u64 = 8192u64
+/// FFI bitmask flag in `WindowHost.open` (`UI_WINDOW_LIGHT`): selects light native window chrome.
+pub const WINDOW_LIGHT: u64 = 16384u64
+/// FFI bitmask flag in `WindowHost.open` (`UI_WINDOW_TABBED`): routes `Cmd+W` to the app and
+/// moves the macOS `Window -> Close` menu item to `Close Window` (`Cmd+Shift+W`) while key.
+pub const WINDOW_TABBED: u64 = 32768u64
+/// Maximum simultaneous native windows (`UI_MAX_WINDOWS` in `ui_host_abi.h`).
+pub const MAX_WINDOWS: u64 = 16u64
+/// Flag bit in `WindowHost.present_frame` (`UI_PRESENT_OFFSCREEN`) to render into the offscreen
+/// target without acquiring a swapchain drawable or touching the display link.
+pub const PRESENT_OFFSCREEN: u64 = 8u64
+/// Flag bit in `WindowHost.present_frame` (`UI_PRESENT_SYNC_TX`) requesting synchronous `CATransaction`
+/// drawable presentation on macOS (main thread) in lockstep with hosted native subviews; accepted as an
+/// ordinary present hint on Linux, Windows, and iOS.
+pub const PRESENT_SYNC_TX: u64 = 16u64
+/// Maximum number of overlay hit rects accepted by `WindowHost.set_overlay_hits` (`UI_OVERLAY_HIT_CAP`).
+pub const OVERLAY_HIT_CAP: u64 = 16384u64
+
+/// Packed `WindowHost.shader_reload_status` state values (bits 32..35).
+pub const SHADER_RELOAD_IDLE: u32 = 0u32
+pub const SHADER_RELOAD_BUSY: u32 = 1u32
+pub const SHADER_RELOAD_OK: u32 = 2u32
+pub const SHADER_RELOAD_ERROR: u32 = 3u32
+
+/// Valid UI scale bounds accepted by `WindowHost.set_ui_scale` (milli-units; `1000` = `1.0x`).
+pub const UI_SCALE_MIN_MILLI: u64 = 750u64
+pub const UI_SCALE_MAX_MILLI: u64 = 1600u64
+
+/// `Capabilities.bits` flags matching `UI_CAP_*` in `ui_host_abi.h`.
+pub const CAP_TRIS: u64 = 1u64
+pub const CAP_ICONS: u64 = 2u64
+pub const CAP_GLASS: u64 = 4u64
+pub const CAP_HAPTICS: u64 = 8u64
+pub const CAP_HOTKEYS: u64 = 16u64
+pub const CAP_EXTERNAL_TEX: u64 = 32u64
+pub const CAP_SHADER_RELOAD: u64 = 64u64
+pub const CAP_UI_SCALE: u64 = 128u64
+pub const CAP_PANEL_ORIGIN: u64 = 256u64
+pub const CAP_LAYER_OVERLAY: u64 = 512u64
+pub const CAP_SCREEN_SHARE_PRIV: u64 = 1024u64
+pub const CAP_DOCK_ICON: u64 = 2048u64
+pub const CAP_HIDE_TO_APP: u64 = 4096u64
+pub const CAP_A11Y: u64 = 8192u64
+pub const CAP_IME: u64 = 16384u64
+
+/// Full capability mask reported by the macOS Metal host (`bits 0..=14`, including `A11Y` and `IME`).
+pub const CAP_MAC_ALL: u64 = 0x7FFFu64
+
+/// Bitmask of optional native host capabilities reported by `WindowHost.capabilities()` (8 bytes, align 8).
+@repr(C, nopad) @derive(Eq, Show, std.Default, abi.C, Copy)
+pub struct Capabilities {
+    bits: u64
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Capabilities.none() -> ui.Capabilities { ui.Capabilities { bits: 0u64 } }
+
+@budget(max_heap_allocs: 0)
+pub fn Capabilities.from_bits(bits: u64) -> ui.Capabilities { ui.Capabilities { bits } }
+
+@budget(max_heap_allocs: 0)
+pub fn Capabilities.has(c: ui.Capabilities, bit: u64) -> bool { (c.bits & bit) == bit && bit != 0u64 }
+
+@budget(max_heap_allocs: 0)
+pub fn Capabilities.is_empty(c: ui.Capabilities) -> bool { c.bits == 0u64 }
+
+/// Committed IME cursor snapshot matching `UiImeCursor` in `ui_host_abi.h`:
+/// 32 bytes, align 4, zero implicit padding. Answered synchronously by OS IME candidate queries
+/// (`firstRectForCharacterRange:` / `selectedRange` / Wayland `set_cursor_rectangle`) without touching `mut App`.
+@repr(C, nopad) @derive(Eq, Show, std.Default, abi.C, Copy)
+pub struct ImeCursor {
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    sel_start: u32
+    sel_end: u32
+    active: u32
+    pad: u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ImeCursor.inactive() -> ui.ImeCursor {
+    ui.ImeCursor { x: 0.0, y: 0.0, w: 0.0, h: 0.0, sel_start: 0u32, sel_end: 0u32, active: 0u32, pad: 0u32 }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ImeCursor.at(rect: ui.Rect, sel_start: u32, sel_end: u32) -> ui.ImeCursor {
+    let s = if sel_start <= sel_end { sel_start } else { sel_end }
+    let e = if sel_start <= sel_end { sel_end } else { sel_start }
+    ui.ImeCursor { x: rect.x, y: rect.y, w: rect.w, h: rect.h, sel_start: s, sel_end: e, active: 1u32, pad: 0u32 }
+}
+
+/// Physical backing dimensions `(w, h)` in pixels reported by `Window.pixel_size`.
+@derive(Eq, Show, std.Default, Copy)
+pub struct PixelSize {
+    w: u32
+    h: u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn PixelSize.unpack(packed: u64) -> ui.PixelSize {
+    ui.PixelSize {
+        w: (packed >> 32).to_u32()
+        h: (packed & 0xFFFFFFFFu64).to_u32()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn PixelSize.is_empty(sz: ui.PixelSize) -> bool {
+    sz.w == 0u32 || sz.h == 0u32
+}
+
+/// Tight `BGRA8` byte count (`w * h * 4`) required by `Window.read_pixels`.
+@budget(max_heap_allocs: 0)
+pub fn PixelSize.byte_len(sz: ui.PixelSize) -> u64 {
+    sz.w.to_u64() * sz.h.to_u64() * 4u64
+}
+
+/// Decoded result of `WindowHost.shader_reload_status`:
+/// `gen_u32 | (state << 32) | (ms_u16 << 36) | (msg_len_u12 << 52)`.
+@derive(Eq, Show, Copy)
+pub struct ShaderReloadStatus {
+    gen: u32
+    state: u32
+    elapsed_ms: u32
+    msg_len: u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ShaderReloadStatus.unpack(packed: u64) -> ui.ShaderReloadStatus {
+    ui.ShaderReloadStatus {
+        gen: (packed & 0xFFFFFFFFu64).to_u32()
+        state: ((packed >> 32) & 0xFu64).to_u32()
+        elapsed_ms: ((packed >> 36) & 0xFFFFu64).to_u32()
+        msg_len: ((packed >> 52) & 0xFFFu64).to_u32()
+    }
+}
+
+/// Phantom C-ABI signature tag for `blood_ui_poll_live` (`uint64_t (*)(uint64_t, const HostEvent *, uint64_t)`).
+@derive(Copy)
+@repr(C, nopad)
+pub struct LiveEventCAbi { priv tag: u8 }
+
+impl std.Default for ui.SurfaceMode {
+    fn default() -> ui.SurfaceMode { ui.SurfaceMode.Standard {} }
+}
+
+/// Encodes `m` into the C host `blood_ui_open` bitmask (`UI_WINDOW_*`).
+@budget(max_heap_allocs: 0)
+pub fn SurfaceMode.open_bits(m: ui.SurfaceMode) -> u64 {
+    match m {
+        ui.SurfaceMode.Standard { start_hidden, unified_toolbar, tabbed, .. } => {
+            WINDOW_KIND_STANDARD
+                | (if start_hidden { ui.WINDOW_START_HIDDEN } else { 0u64 })
+                | (if unified_toolbar { ui.WINDOW_UNIFIED_TOOLBAR } else { 0u64 })
+                | (if tabbed { ui.WINDOW_TABBED } else { 0u64 })
+        }
+        ui.SurfaceMode.FloatingPanel { start_hidden, focus, ignores_mouse, .. } => {
+            let focus_bit: u64 = match focus {
+                ui.PanelFocus.NonActivating => 0u64
+                ui.PanelFocus.Activating => ui.WINDOW_ACTIVATING
+                ui.PanelFocus.NoKey => ui.WINDOW_NO_KEY
+            }
+            WINDOW_KIND_FLOATING_PANEL
+                | focus_bit
+                | (if start_hidden { ui.WINDOW_START_HIDDEN } else { 0u64 })
+                | (if ignores_mouse { ui.WINDOW_IGNORES_MOUSE } else { 0u64 })
+        }
+        ui.SurfaceMode.OverlayHud { start_hidden, ignores_mouse } => {
+            WINDOW_KIND_OVERLAY_HUD
+                | ui.WINDOW_NO_KEY
+                | (if start_hidden { ui.WINDOW_START_HIDDEN } else { 0u64 })
+                | (if ignores_mouse { ui.WINDOW_IGNORES_MOUSE } else { 0u64 })
+        }
+        ui.SurfaceMode.Headless { scale, .. } => {
+            let scale_bit: u64 = match scale {
+                ui.BackingScale.Retina2x => 0u64
+                ui.BackingScale.Scale1x => ui.WINDOW_SCALE_1X
+            }
+            WINDOW_KIND_STANDARD | ui.WINDOW_HEADLESS_DAEMON | scale_bit
+        }
+    }
+}
+
+/// Whether `m` opens hidden (`UI_WINDOW_START_HIDDEN`).
+@budget(max_heap_allocs: 0)
+pub fn SurfaceMode.starts_hidden(m: ui.SurfaceMode) -> bool {
+    match m {
+        ui.SurfaceMode.Standard { start_hidden, .. } => start_hidden
+        ui.SurfaceMode.FloatingPanel { start_hidden, .. } => start_hidden
+        ui.SurfaceMode.OverlayHud { start_hidden, .. } => start_hidden
+        ui.SurfaceMode.Headless { .. } => false
+    }
+}
+
+/// Logical minimum content size `(min_w_pt, min_h_pt)` configured on `m` (`0.0` = unconstrained).
+@budget(max_heap_allocs: 0)
+pub fn SurfaceMode.min_size_pt(m: ui.SurfaceMode) -> (f32, f32) {
+    match m {
+        ui.SurfaceMode.Standard { min_w_pt, min_h_pt, .. } => (min_w_pt, min_h_pt)
+        ui.SurfaceMode.FloatingPanel { min_w_pt, min_h_pt, .. } => (min_w_pt, min_h_pt)
+        ui.SurfaceMode.OverlayHud { .. } => (0.0, 0.0)
+        ui.SurfaceMode.Headless { min_w_pt, min_h_pt, .. } => (min_w_pt, min_h_pt)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn WindowLevel.bits(l: ui.WindowLevel) -> u64 {
+    match l {
+        ui.WindowLevel.Normal => 0u64
+        ui.WindowLevel.Floating => 1u64
+        ui.WindowLevel.Status => 2u64
+        ui.WindowLevel.PopUp => 3u64
+        ui.WindowLevel.ScreenSaver => 4u64
+    }
+}
+
+impl std.Default for ui.PointerCursor {
+    fn default() -> ui.PointerCursor { ui.PointerCursor.Default }
+}
+
+/// Wire discriminant passed to `WindowHost.set_cursor` (`UI_CURSOR_*`).
+@budget(max_heap_allocs: 0)
+pub fn PointerCursor.raw(c: ui.PointerCursor) -> u32 {
+    match c {
+        ui.PointerCursor.Default => 0u32
+        ui.PointerCursor.Pointer => 1u32
+        ui.PointerCursor.Text => 2u32
+        ui.PointerCursor.ResizeEW => 3u32
+        ui.PointerCursor.ResizeNS => 4u32
+    }
+}
+
+/// Decodes a `UI_CURSOR_*` wire discriminant, returning `None` for unknown values.
+@budget(max_heap_allocs: 0)
+pub fn PointerCursor.from_raw(raw: u32) -> Option<ui.PointerCursor> {
+    match raw {
+        0u32 => Option.Some(ui.PointerCursor.Default)
+        1u32 => Option.Some(ui.PointerCursor.Pointer)
+        2u32 => Option.Some(ui.PointerCursor.Text)
+        3u32 => Option.Some(ui.PointerCursor.ResizeEW)
+        4u32 => Option.Some(ui.PointerCursor.ResizeNS)
+        _ => Option.None
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn pixel_order_raw(order: ui.PixelOrder) -> u64 {
+    match order {
+        ui.PixelOrder.Rgba8 => 0u64
+        ui.PixelOrder.Bgra8 => 1u64
+    }
+}
+
+/// Unified native window host compiled against `pkg/ui/mac` on macOS, `pkg/ui/linux` on Linux,
+/// or `pkg/ui/win` on Windows. Capability-gated methods return `0` cleanly when the corresponding
+/// `CAP_*` bit is unset.
+@derive(abi.C)
+pub extern service WindowHost {
+    // --- Core (implemented on macOS & Linux) ---
+    /// Returns the bitmask of `CAP_*` flags supported by the linked platform host.
+    fn capabilities() -> u64 = "blood_ui_capabilities"
+    /// Returns the current monotonic host timestamp in nanoseconds on the same clock domain as
+    /// `HostEvent.t_ns` (`0` when no native host clock is linked or while a scripted `--headless-render` shell is open).
+    fn now_ns() -> u64 = "blood_ui_now_ns"
+    fn open(w: u64, h: u64, title: [u8], kind: u64) -> u64 = "blood_ui_open"
+    /// Closes the native host surface. Returns `0` when closed, deferred on a re-entrant
+    /// same-thread borrow, or already closed/unknown. On macOS, closing a windowed surface off the
+    /// main thread returns `ui.engine.CLOSE_WRONG_THREAD` (`UI_CLOSE_WRONG_THREAD`, `1`) without
+    /// closing `host`. On Windows, closing a windowed surface off its owning UI thread returns
+    /// `ui.engine.CLOSE_WRONG_THREAD` (`UI_CLOSE_WRONG_THREAD`, `1`) without closing `host` and
+    /// sets `ERROR_ACCESS_DENIED`. Linux currently still closes on the calling thread and returns
+    /// `0` (callers should still close windowed surfaces on their owning UI thread). Headless
+    /// shells may be adopted and closed from any thread when externally serialized.
+    fn close(host: u64) -> u64 = "blood_ui_close"
+    /// Validates an existing live host handle and resets per-generation host state (a11y, hotkeys,
+    /// fd watches, post-pass callback, cursor override, IME, overlay hits, and non-quit queued input
+    /// while preserving `EV_QUIT`), queuing current size and focus. Returns `host` on success, or
+    /// `0` when unknown, closed, unsupported, or called while a live-resize poll is active.
+    /// Windowed surfaces must be adopted on their owning UI thread: off-thread windowed calls
+    /// return `0` without mutating the shell, enforced at runtime on macOS off-main-thread and
+    /// Windows off-owner-thread (Windows also sets `ERROR_ACCESS_DENIED` when the shell is live and
+    /// not already closing); Linux has no runtime owner-thread check yet, so callers must uphold the
+    /// contract. Headless shells may be adopted and closed from any thread when operations on the
+    /// handle are externally serialized. Callers must serialize operations on the same handle
+    /// externally; callers must not call `adopt` from inside a live-resize callback or a Metal
+    /// post-pass callback.
+    fn adopt(host: u64) -> u64 = "blood_ui_adopt"
+    fn set_visible(host: u64, visible: u64) -> u64 = "blood_ui_set_visible"
+    fn set_title(host: u64, title: [u8]) -> u64 = "blood_ui_set_title"
+    /// Updates native window chrome theme (`0` = dark, `1` = light); returns `1` on success, `0` when rejected or unsupported.
+    fn set_theme(host: u64, light: u64) -> u64 = "blood_ui_set_theme"
+    fn set_window_level(host: u64, level: u64) -> u64 = "blood_ui_set_window_level"
+    fn set_logical_size(host: u64, w_pt: u32, h_pt: u32) = "blood_ui_set_logical_size"
+    fn set_min_size(host: u64, min_w_pt: f32, min_h_pt: f32) -> u64 = "blood_ui_set_min_size"
+    fn set_cursor(host: u64, kind: u32) -> u64 = "blood_ui_set_cursor"
+    /// Publishes projected logical-point overlay hit rects (`rects[i].rect = [x, y, w, h]`, `radii`
+    /// ignored), partitioned so `rects[0..blocking_len]` are `blocks_input: true` containers (which
+    /// also block keyboard/drag delivery to covered hosted sibling views) and `rects[blocking_len..]`
+    /// are interactive non-blocking overlay hits. Rejects `blocking_len > rects.len`.
+    fn set_overlay_hits(host: u64, rects: [ui.engine.ClipRect], blocking_len: u64) -> u64 = "blood_ui_set_overlay_hits"
+    fn toggle_fullscreen(host: u64) -> u64 = "blood_ui_toggle_fullscreen"
+    fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+    fn poll(host: u64, wait_ms: u64, mut ev: [ui.engine.HostEvent]) -> u64 = "blood_ui_poll"
+    fn poll_live(
+        host: u64,
+        wait_ms: u64,
+        mut ev: [ui.engine.HostEvent],
+        on_live: Option<std.ffi.CFn<ui.LiveEventCAbi>>,
+        ctx: u64,
+    ) -> u64 = "blood_ui_poll_live"
+    /// Waits up to `wait_ms` (capped at 2000 ms per call) for app-level wakeups when no window
+    /// handle is open. No-op when `wait_ms == 0`, inside a live-poll callback, or in stub builds.
+    fn wait(wait_ms: u64) = "blood_ui_wait"
+    @c_symbol("blood_ui_live_relayout_cb")
+    fn live_relayout_sym() -> std.ffi.CFn<ui.LiveEventCAbi>
+    /// Submits a frame; hosts without `CAP_TRIS` / `CAP_ICONS` drop those lanes cleanly.
+    fn present_frame(
+        host: u64,
+        quads: [ui.engine.QuadInst],
+        tris: [ui.engine.TriInst],
+        icons: [ui.engine.IconRun],
+        runs: [ui.engine.TextRun],
+        text_bytes: [u8],
+        strokes: [ui.engine.StrokeInst],
+        images: [ui.engine.ImageInst],
+        clips: [ui.engine.ClipRect],
+        flags: u64,
+        sidebar_w_milli: u64,
+    ) -> u64 = "blood_ui_present_frame"
+    /// Zero asks for the most recent native submission. Returns its opaque
+    /// token while incomplete, or zero when no GPU work remains for it.
+    fn gpu_fence(host: u64, token: u64) -> u64 = "blood_ui_gpu_fence"
+    fn font(host: u64, face: u64, spec: [u8], weight: u64) -> u64 = "blood_ui_font"
+    fn field_offsets(host: u64, text: [u8], size_pt: f32, face: u64, bytes: [u64], mut out: [f32]) -> u64 = "blood_ui_field_offsets"
+    fn clipboard_read(host: u64, mut out: [u8]) -> u64 = "blood_ui_clipboard_read"
+    fn clipboard_write(host: u64, text: [u8]) -> u64 = "blood_ui_clipboard_write"
+    fn measure_text(host: u64, text: [u8], size_pt: f32, weight: u64, family: [u8]) -> f32 = "blood_ui_measure_text"
+    /// Fills `out` with `ui.FONT_METRICS_LEN` points (ascent, descent, leading, cap height) of
+    /// slot `face` at `size_pt`; returns how many it wrote, zero when the host has no metrics.
+    fn font_metrics(host: u64, size_pt: f32, face: u64, mut out: [f32]) -> u64 = "blood_ui_font_metrics"
+    fn image(host: u64, id: u64, rgba: [u8], w: u64, h: u64) -> u64 = "blood_ui_image"
+    fn release_image(host: u64, id: u64) -> u64 = "blood_ui_image_release"
+    fn screenshot(host: u64, path: [u8]) -> u64 = "blood_ui_screenshot"
+    fn read_pixels(host: u64, mut dst: [u8]) -> u64 = "blood_ui_read_pixels"
+    fn display_at_pointer(host: u64, mut out: [ui.DisplayMetrics]) -> u64 = "blood_ui_display_at_pointer"
+    fn window_display(host: u64, mut out: [ui.DisplayMetrics]) -> u64 = "blood_ui_window_display"
+    fn set_ui_scale(host: u64, scale_milli: u64) -> u64 = "blood_ui_set_ui_scale"
+    fn ui_scale(host: u64) -> f32 = "blood_ui_ui_scale"
+
+    // --- Capability-gated (return 0 cleanly when their `CAP_*` bit is unset) ---
+    fn register_hotkey(host: u64, id: u64, key_code: u64, mods: u64) -> u64 = "blood_ui_register_hotkey"
+    fn unregister_hotkey(host: u64, id: u64) -> u64 = "blood_ui_unregister_hotkey"
+    fn set_glass(host: u64, knobs: [ui.GlassKnobs]) -> u64 = "blood_ui_set_glass"
+    fn upload_external(host: u64, slot: u64, pixels: [u8], w: u64, h: u64, row_bytes: u64, order: u64) -> u64 = "blood_ui_upload_external_pixels"
+    fn clear_external(host: u64, slot: u64) -> u64 = "blood_ui_clear_external_texture"
+    fn evict_icon(host: u64, key: [u8]) -> u64 = "blood_ui_evict_icon"
+    fn haptic(host: u64, kind: u64) -> u64 = "blood_ui_haptic"
+    fn set_screen_share_private(host: u64, hidden: u64) -> u64 = "blood_ui_set_screen_share_private"
+    fn set_dock_icon_visible(host: u64, visible: u64) -> u64 = "blood_ui_set_dock_icon_visible"
+    fn panel_has_key_focus(host: u64) -> u64 = "blood_ui_panel_has_key_focus"
+    fn panel_origin(host: u64, mut xy_out: [f32]) -> u64 = "blood_ui_panel_origin"
+    fn set_panel_origin(host: u64, x: f32, y: f32) -> u64 = "blood_ui_set_panel_origin"
+    fn hide_to_app(host: u64, target_pid: i32) -> u64 = "blood_ui_hide_to_app"
+    fn launch_prev_pid(host: u64) -> i32 = "blood_ui_launch_prev_pid"
+    fn reload_shaders(host: u64, msl: [u8]) -> u64 = "blood_ui_reload_shaders"
+    fn shader_reload_status(host: u64, mut msg_out: [u8]) -> u64 = "blood_ui_shader_reload_status"
+    /// `focus_changed != 0` signals a focus transition (including `focus_id == 0` for blur); `0` preserves prior focus.
+    fn a11y_update(host: u64, nodes: [ui.engine.A11yNode], removed: [u64], text_bytes: [u8], focus_id: u64, focus_changed: u64) -> u64 = "blood_ui_a11y_update"
+    fn a11y_announce(host: u64, text: [u8], polite: u64) -> u64 = "blood_ui_a11y_announce"
+    fn set_ime_cursor(host: u64, cursor: [ui.ImeCursor]) -> u64 = "blood_ui_set_ime_cursor"
+    fn ime_preedit(host: u64, mut out: [u8]) -> u64 = "blood_ui_ime_preedit"
+    fn ime_commit(host: u64, mut out: [u8]) -> u64 = "blood_ui_ime_commit"
+
+    // --- FD/socket wake (macOS GCD dispatch source; returns 0 when unsupported) ---
+    fn watch_fd(host: u64, fd: i32, event_kind: u32) -> u64 = "blood_ui_watch_fd"
+    fn rearm_fd(watch: u64) -> u64 = "blood_ui_rearm_fd"
+    fn unwatch_fd(watch: u64) -> u64 = "blood_ui_unwatch_fd"
+
+    // --- OpenType font features (return 0 when unsupported) ---
+    /// Sets comma-separated OpenType features (e.g. `calt,liga,-dlig,ss01=1`) on `face` (empty clears).
+    /// Returns `1` on success, `0` on invalid syntax or when unsupported.
+    fn font_features(host: u64, face: u64, features: [u8]) -> u64 = "blood_ui_font_features"
+}
+
+/// Raw native-pointer binding for `Window.bind_external`. Kept separate from `WindowHost`
+/// so wiring `ui.WindowHost` never grants raw Objective-C / CoreFoundation pointer dereferencing,
+/// and library callers pay `Cap.Unsafe` unless explicitly handed `ui.MacUnsafeHost`.
+pub extern service MacUnsafeHost {
+    fn set_external_texture(host: u64, slot: u64, kind: u64, object: u64, flags: u64) -> u64 = "blood_mac_set_external_texture"
+}
+
+/// Queries the linked platform host's capability bitmask without opening a window.
+@budget(max_heap_allocs: 0)
+pub fn host_capabilities() -> ui.Capabilities needs { ui.WindowHost } {
+    ui.Capabilities.from_bits(ui.WindowHost.capabilities())
+}
+
+// @derive(abi.C) spells `[T]` lengths as `size_t` and `CFn<LiveEventCAbi>` as `blood_cfn_t`
+// (reflection currently erases `fn(...)` inside `CFn`). Adapt those two spellings to preserve
+// the existing 3-OS + iOS `uint64_t` and `UiLiveEventFn` C types (pinned by `_Static_assert` on
+// `sizeof(size_t)`), and omit the untyped Blood-side `blood_ui_live_relayout_cb` address stub.
+priv fn host_abi_c_protos() -> str {
+    let out: str = ""
+    for line in std.text.lines(ui.C_for_WindowHost()) {
+        if !line.starts_with("extern ") { continue }
+        if line == "extern void blood_ui_live_relayout_cb(void);" { continue }
+        let s: str = std.text.replace(line, "blood_cfn_t on_live", "UiLiveEventFn on_live")
+        out.push(std.text.replace(s, ", size_t ", ", uint64_t "))
+        out.push("\n")
+    }
+    out
+}
+
+/// `ui_host_abi_gen.h`: the C declarations for `DisplayMetrics`, `A11yNode`, `ImeCursor`, and
+/// the 59 `WindowHost` `blood_ui_*` prototypes, derived from Blood via `@derive(abi.C)`.
+/// `window_host_tests.blood` verifies the checked-in header matches this output byte-for-byte.
+pub fn host_abi_c_header() -> str {
+    let dm: Option<ui.DisplayMetrics> = .None
+    let ax: Option<ui.engine.A11yNode> = .None
+    let im: Option<ui.ImeCursor> = .None
+    let prelude: str = "#include \"mac/ui_types.h\"\n#ifdef __cplusplus\nextern \"C\" {\n#endif"
+    let aliases: str = "typedef DisplayMetrics UiDisplayMetrics;\ntypedef A11yNode UiA11yNode;\ntypedef ImeCursor UiImeCursor;\n\n// Synchronous modal/live-resize callback invoked on the UI thread while blood_ui_poll_live\n// is inside an OS modal tracking loop, or when draining EV_RESIZE on a custom headless shell.\n// Returning non-zero marks the event handled synchronously; returning 0 leaves it in target_host's\n// inbox. Re-entrant invocations while a callback is already active on the thread are suppressed.\ntypedef uint64_t (*UiLiveEventFn)(uint64_t target_host, const HostEvent *ev, uint64_t ctx);\n_Static_assert(sizeof(size_t) == sizeof(uint64_t), \"WindowHost slice lengths require 64-bit size_t\");"
+    let epilogue: str = "#ifdef __cplusplus\n}\n#endif"
+    let out: str = "// Generated by ui.host_abi_c_header() from pkg/ui/{display,a11y,host_abi}.blood via @derive(abi.C).\n// Do not edit by hand; window_host_tests.blood verifies this file byte-for-byte.\n"
+    out.push(abi.c_header("UI_HOST_ABI_GEN_H", [
+        prelude,
+        abi.C.c_decl(dm),
+        abi.C.c_decl(ax),
+        abi.C.c_decl(im),
+        aliases,
+        host_abi_c_protos(),
+        epilogue,
+    ]))
+    out
+}

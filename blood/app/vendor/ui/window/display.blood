@@ -1,0 +1,66 @@
+/// Cross-platform display geometry and notch-safe insets (`UiDisplayMetrics` in `ui_host_abi.h`):
+/// 64 bytes, 16-aligned, zero implicit padding.
+namespace ui
+
+/// `DisplayMetrics.flags` bit 0: screen has a top housing notch (`safe_insets[1] > 0`).
+pub const DISPLAY_HAS_NOTCH: u32 = 1u32
+/// `DisplayMetrics.flags` bit 1: screen is the system primary display.
+pub const DISPLAY_IS_PRIMARY: u32 = 2u32
+/// `DisplayMetrics.flags` bit 2: `frame`/`visible` origin is top-left (Linux); unset is bottom-left (macOS).
+pub const DISPLAY_TOP_LEFT_ORIGIN: u32 = 4u32
+
+/// Bounds, usable work area, safe-area insets, notch ear widths, backing scale, and flags
+/// matching `UiDisplayMetrics` in `ui_host_abi.h`: 64 bytes, align 16.
+@repr(C, nopad) @derive(abi.C, Copy)
+pub struct DisplayMetrics {
+    /// `(x, y, w, h)` in logical points.
+    frame: simd<f32, 4>
+    /// Usable `(x, y, w, h)` excluding Dock, menu bar, or desktop panels.
+    visible: simd<f32, 4>
+    /// `(left, top, right, bottom)` safe-area insets in logical points (notch top inset on macOS 12+).
+    safe_insets: simd<f32, 4>
+    /// Left ear width next to a top notch in logical points (`0` when un-notched or on Linux).
+    aux_top_left_w: f32
+    /// Right ear width next to a top notch in logical points (`0` when un-notched or on Linux).
+    aux_top_right_w: f32
+    /// Backing pixel scale factor (`1.0`, `2.0`, ...).
+    scale: f32
+    /// Bitmask of `DISPLAY_HAS_NOTCH`, `DISPLAY_IS_PRIMARY`, `DISPLAY_TOP_LEFT_ORIGIN`.
+    flags: u32
+}
+
+/// All-zero `DisplayMetrics` used as an output slot for native display queries.
+@budget(max_heap_allocs: 0)
+pub fn DisplayMetrics.zero() -> ui.DisplayMetrics {
+    let z = std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
+    ui.DisplayMetrics {
+        frame: z
+        visible: z
+        safe_insets: z
+        aux_top_left_w: 0.0
+        aux_top_right_w: 0.0
+        scale: 0.0
+        flags: 0u32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DisplayMetrics.has_notch(m: ui.DisplayMetrics) -> bool { (m.flags & ui.DISPLAY_HAS_NOTCH) != 0u32 }
+
+@budget(max_heap_allocs: 0)
+pub fn DisplayMetrics.is_primary(m: ui.DisplayMetrics) -> bool { (m.flags & ui.DISPLAY_IS_PRIMARY) != 0u32 }
+
+@budget(max_heap_allocs: 0)
+pub fn DisplayMetrics.top_left_origin(m: ui.DisplayMetrics) -> bool { (m.flags & ui.DISPLAY_TOP_LEFT_ORIGIN) != 0u32 }
+
+@budget(max_heap_allocs: 0)
+pub fn DisplayMetrics.frame_rect(m: ui.DisplayMetrics) -> ui.Rect {
+    let a = std.simd.f32x4.to_array(m.frame)
+    ui.Rect.new(a[0u64], a[1u64], a[2u64], a[3u64])
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DisplayMetrics.visible_rect(m: ui.DisplayMetrics) -> ui.Rect {
+    let a = std.simd.f32x4.to_array(m.visible)
+    ui.Rect.new(a[0u64], a[1u64], a[2u64], a[3u64])
+}

@@ -1,0 +1,1 @@
+Workspace { members: ["app/proto", "app/vendor/**"], toolchain: "0.0.19" }

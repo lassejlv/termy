@@ -1,0 +1,29 @@
+/// Optional desktop integration sibling package (`namespace ui.desktop`): native file dialogs,
+/// dock badge, scheme-validated external URL opening, and bundle-guarded user notifications.
+/// Kept separate from `pkg/ui` so web, mobile, headless, and overlay callers never pull in
+/// AppKit panels, NSWorkspace, or UserNotifications.
+Package {
+    name: "ui.desktop"
+    src: "."
+    caps: []
+    test_caps: [.Env, .Fs, .Process]
+    deps: []
+    ffi: Ffi {
+        symbols: ["blood_ui_desktop_*"]
+        common: Link { include_dirs: ["."] }
+        macos: Link {
+            c_sources: ["mac/desktop_mac.m", "darwin/keychain_darwin.m"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["AppKit", "Foundation", "Security", "UniformTypeIdentifiers", "UserNotifications"]
+        }
+        linux: Link {
+            c_sources: ["desktop_stub.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+        windows: Link {
+            c_sources: ["win/desktop_win.c"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS", "-Wall", "-Wextra"]
+            libs: ["shell32", "ole32", "oleaut32", "user32", "uuid"]
+        }
+    }
+}
