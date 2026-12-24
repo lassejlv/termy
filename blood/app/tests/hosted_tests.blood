@@ -1,81 +1,43 @@
-/// A window attached to a real session host, for tests that need a real shell: the built app
-/// (`blood build app.main -o .out/termy`, as `tools/check.sh` does first) runs the host and its
-/// programs, in directories of the test's own. Every test is a process of its own, so it may set
-/// its environment.
+/// A real window's state attached to a real session host (`app.tests.control`), for tests that need
+/// a shell and programs: the drawn view, chords and dialogs of `app.tests` over the host's panes.
+/// Like the control tests they run when TERMY_BIN names the program.
 namespace app.tests.hosted
 
-pub shareable extern service Real {
-    fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv"
-    fn unsetenv(name: std.ffi.CStr) -> i32 = "unsetenv"
-}
-
-const PROGRAM: str = ".out/termy"
 /// The longest a test waits for the host or a program.
-const PATIENCE: u64 = 10_000_000_000
+const PATIENCE: u64 = 10 * app.tests.control.SECOND
 
-pub struct Hosted { rt: app.tests.Runtime, dir: str, program: str }
+pub struct Hosted { rt: app.tests.Runtime, host: app.tests.control.Runtime }
 
-priv fn set(name: std.ffi.CStr, value: str) needs { Real } {
-    provide { std.mem.Arena } {
-        let text = std.ffi.CStr.from_str(value) catch { std.Malformed { .. } => { assert false; return } }
-        assert Real.setenv(name, text, 1) == 0
-    }
-}
-
-/// Starts a host with `config` and opens a window on a session of it, running `/bin/sh`.
-pub fn open(config: str) -> Hosted needs { app.tx.Sys, Real } fails { std.sys.IoError } {
-    // Short, for the socket's path; the process is the test's alone.
-    let dir = "/tmp/termy-tabs-${std.os.current_pid()}"
-    std.sys.Fs.make_dir_all("$dir/config/termy")?
-    for (name, at) in [(c"TERMY_RUNTIME_DIR", "run"), (c"XDG_CONFIG_HOME", "config"), (c"XDG_STATE_HOME", "state"), (c"HOME", "home")] { set(name, "$dir/$at") }
-    set(c"SHELL", "/bin/sh")
-    for name in [c"TERMY_PANE", c"ENV", c"XDG_RUNTIME_DIR"] { let _ = Real.unsetenv(name) }
-    std.sys.Fs.make_dir_all("$dir/home")?
-    std.sys.write_text("$dir/config/termy/config.toml", config)?
-    let h = Hosted { rt: app.tests.runtime(""), dir, program: PROGRAM.clone() }
-    // Without it: `blood build app.main -o .out/termy`.
-    assert std.sys.Fs.exists(h.program)?
-    assert h.ctl(["start"]) == "running"
+/// Opens a window on a new session of a host with `config`, running `/bin/sh`. `.None` as
+/// `app.tests.control.runtime`: there is nothing to do in this process.
+pub fn open(config: str) -> Option<Hosted> needs { app.tx.Sys } {
+    let .Some(host) = app.tests.control.isolated_with(config.clone()) else { return .None }
+    let h = Hosted { rt: app.tests.runtime(""), host }
     // As a window opens: waiting for its session's terminal.
     h.rt.state.term.tabs[0].panes[0].backend = app.backend.Backend {}
     h.rt.state.term.handle = .Some(app.handle.Handle.new())
-    h.rt.state.term.connect(server.desktop.Launch { cwd: .Some("${h.dir}/home"), new_window: true })
-    h.until({ mut rt => !rt.state.term.tab_input.waiting })
-    h
+    h.rt.state.term.connect(server.desktop.Launch { new_window: true })
+    h.settled(1)
+    .Some(h)
 }
 
-/// Ends the host with every program in it.
-pub fn Hosted.close(move h: Hosted) needs { app.tx.Sys } {
-    let _ = h.ctl(["shutdown"])
-    let Hosted { rt, dir, .. } = move h
-    rt.state.term.disconnect()
-    app.platform.remove_tree_quiet(dir)
-}
-
-/// Runs `termy ctl` and gives what it printed.
-pub fn Hosted.ctl(h: Hosted, args: [str]) -> str needs { app.tx.Sys } {
-    let cmd = std.sys.command(h.program)
-    std.sys.arg(mut cmd, "ctl")
-    for a in args { std.sys.arg(mut cmd, a) }
-    let ran: Option<std.sys.Output> = (try std.sys.Process.run(cmd)).ok()
-    assert ran is .Some(_)
-    if ran is .Some(out) { out.stdout.trim().clone() } else { "" }
-}
-
-/// Polls the window until `done`; fails after `PATIENCE`.
+/// Polls the window until `done`; fails after `PATIENCE`, saying what it showed.
 pub fn Hosted.until(mut h: Hosted, done: |mut app.tests.Runtime| -> bool) needs { app.tx.Sys } {
     let started = std.sys.Clock.now()
     while !done(mut h.rt) {
-        let late = std.sys.Clock.now() - started >= PATIENCE
-        if late {
+        if std.sys.Clock.now() - started >= PATIENCE {
+            let screen = shown(mut h.rt)
             let s: view app.app.Term = h.rt.state.term
-            std.sys.Stdio.eprintln("gave up waiting: ${s.tabs.len()} tabs, ${s.tab().panes.len()} panes, tab input waits ${s.tab_input.waiting}, asked ${s.extras.asking is .Some(_)}, showing:")
-            std.sys.Stdio.eprintln(shown(mut h.rt))
+            app.tests.control.broken("${s.tabs.len()} tabs, ${s.tab().panes.len()} panes, tab input waits ${s.tab_input.waiting}, asked ${s.extras.asking is .Some(_)}, showing:\n$screen")
         }
-        assert !late
-        std.sys.Clock.sleep(std.time.millis(10))
+        app.tests.control.millis(10)
         h.rt.frame(app.tests.FRAME)
     }
+}
+
+/// Waits until the window has `tabs` tabs and the host confirmed the one shown.
+pub fn Hosted.settled(mut h: Hosted, tabs: u64) needs { app.tx.Sys } {
+    h.until({ mut rt => rt.state.term.tabs.len() == tabs && !rt.state.term.tab_input.waiting && !rt.state.term.pane().backend.is_pending() })
 }
 
 pub fn shown(mut rt: app.tests.Runtime) -> str needs { app.tx.Sys } { (rt.with_terminal({ mut t => t.text() }) ?? "").clone() }
@@ -89,16 +51,23 @@ pub fn Hosted.enter(mut h: Hosted, line: str) needs { app.tx.Sys } {
     h.rt.press(.Enter, app.tests.NONE)
 }
 
-/// Runs `cat` in the focused pane and returns once it is in the foreground: the line written comes
-/// back twice, the tty's echo and then cat's copy.
+/// Waits until `word` shows twice: the tty's echo of what was typed, then a program's copy.
+pub fn Hosted.answered(mut h: Hosted, word: str) needs { app.tx.Sys } { h.until({ mut rt => std.text.count(shown(mut rt), word) >= 2 }) }
+
+/// Runs `cat` in the focused pane and returns once it is the foreground program.
 pub fn Hosted.run_cat(mut h: Hosted) needs { app.tx.Sys } {
     h.enter("cat")
     h.enter("go")
-    h.until({ mut rt => shown(mut rt).split("go").len() >= 3 })
+    h.answered("go")
 }
 
 /// Waits for the close question, and gives its message and detail.
 pub fn Hosted.asked(mut h: Hosted) -> (str, str) needs { app.tx.Sys } {
     h.until({ mut rt => rt.state.term.extras.asking is .Some(_) })
     if h.rt.state.term.extras.asking is .Some(a) { (a.message.clone(), a.detail.clone()) } else { ("", "") }
+}
+
+pub fn Hosted.close(move h: Hosted) needs { app.tx.Sys } {
+    let Hosted { rt, .. } = move h
+    rt.state.term.disconnect()
 }

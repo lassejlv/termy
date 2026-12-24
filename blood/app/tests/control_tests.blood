@@ -123,7 +123,8 @@ pub fn runtime() -> Option<Runtime> needs { app.tx.Sys } { begin(false, .None) }
 /// as their server.
 pub fn isolated() -> Option<Runtime> needs { app.tx.Sys } { begin(true, .None) }
 
-priv fn isolated_with(move config: str) -> Option<Runtime> needs { app.tx.Sys } { begin(true, .Some(move config)) }
+/// `isolated`, with `config` as its config file.
+pub fn isolated_with(move config: str) -> Option<Runtime> needs { app.tx.Sys } { begin(true, .Some(move config)) }
 
 priv fn begin(started: bool, config: Option<str>) -> Option<Runtime> needs { app.tx.Sys } {
     let .Some(bin) = program() else { return .None }

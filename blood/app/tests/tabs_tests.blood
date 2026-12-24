@@ -667,8 +667,8 @@ namespace app.tests
 const WARNS: str = ""
 
 test "closing a running program asks first" {
-    provide { app.tx.Sys, app.tests.hosted.Real } {
-        let h = app.tests.hosted.open(WARNS)?
+    provide { app.tx.Sys } {
+        let .Some(h) = app.tests.hosted.open(WARNS) else { return }
         h.run_cat()
         h.rt.press(.Command('w'), SHORTCUT)
         assert h.asked() == ("Close this tab?", "cat is still running. Closing ends it.")
@@ -680,7 +680,7 @@ test "closing a running program asks first" {
         assert h.rt.state.term.confirm is .None && h.rt.take_asked() is .None
         // Cancelled: cat still answers.
         h.enter("still")
-        h.until({ mut rt => app.tests.hosted.shown(mut rt).split("still").len() >= 3 })
+        h.answered("still")
         h.rt.press(.Command('w'), SHORTCUT)
         let _ = h.asked()
         h.rt.answer(.Some(1))
@@ -690,8 +690,8 @@ test "closing a running program asks first" {
 }
 
 test "closing a split pane asks about the program in it" {
-    provide { app.tx.Sys, app.tests.hosted.Real } {
-        let h = app.tests.hosted.open(WARNS)?
+    provide { app.tx.Sys } {
+        let .Some(h) = app.tests.hosted.open(WARNS) else { return }
         h.rt.press(.Command('d'), SHORTCUT)
         h.until({ mut rt => rt.state.term.tab().panes.len() == 2 && !rt.state.term.tab_input.waiting })
         h.run_cat()
@@ -705,31 +705,31 @@ test "closing a split pane asks about the program in it" {
 }
 
 test "closing a tab follows its id and a late answer cannot authorize another request" {
-    provide { app.tx.Sys, app.tests.hosted.Real } {
-        let h = app.tests.hosted.open(WARNS)?
+    provide { app.tx.Sys } {
+        let .Some(h) = app.tests.hosted.open(WARNS) else { return }
         for n in 2u64..4 {
             h.rt.press(.Command('t'), SHORTCUT)
-            h.until({ mut rt => rt.state.term.tabs.len() == n && !rt.state.term.tab_input.waiting })
+            h.settled(n)
         }
         let order = [t.id for t in h.rt.state.term.tabs]
         h.run_cat()
         h.rt.update { mut s, mut tx => s.close_tab(2, mut tx) }
         let _ = h.asked()
         // Another client closes the first tab: the question stays with its own.
-        let _ = h.ctl(["tab", "close", "t${order[0]}"])
+        let _ = h.host.ok(["tab", "close", "t${order[0]}"])
         h.until({ mut rt => rt.state.term.tabs.len() == 2 })
         h.rt.answer(.Some(1))
         h.until({ mut rt => rt.state.term.tabs.len() == 1 })
         assert h.rt.state.term.tabs[0].id == order[1]
 
         h.rt.press(.Command('t'), SHORTCUT)
-        h.until({ mut rt => rt.state.term.tabs.len() == 2 && !rt.state.term.tab_input.waiting })
+        h.settled(2)
         h.run_cat()
         let second = h.rt.state.term.tabs[1].id
         h.rt.update { mut s, mut tx => s.close_tab(1, mut tx) }
         let _ = h.asked()
         // Its tab goes while the question is up, and a program asks for the clipboard.
-        let _ = h.ctl(["tab", "close", "t$second"])
+        let _ = h.host.ok(["tab", "close", "t$second"])
         h.until({ mut rt => rt.state.term.tabs.len() == 1 })
         assert h.rt.state.term.confirm is .None
         h.rt.update { mut s, mut tx => s.clipboard_read(s.tab().focus, 'c', true, mut tx) }
@@ -742,10 +742,10 @@ test "closing a tab follows its id and a late answer cannot authorize another re
 }
 
 test "a shell at its marked prompt closes without asking however deep" {
-    provide { app.tx.Sys, app.tests.hosted.Real } {
-        let h = app.tests.hosted.open(WARNS)?
+    provide { app.tx.Sys } {
+        let .Some(h) = app.tests.hosted.open(WARNS) else { return }
         h.rt.press(.Command('t'), SHORTCUT)
-        h.until({ mut rt => rt.state.term.tabs.len() == 2 && !rt.state.term.tab_input.waiting })
+        h.settled(2)
         h.enter("PS1=\"$$(printf '\\033]133;D\\033\\\\\\033]133;A\\033\\\\')inner> \" /bin/sh -i")
         h.until({ mut rt => app.tests.hosted.shown(mut rt).trim().ends_with("inner>") })
         // A nested shell that hasn't marked a command yet: asked about.
@@ -758,7 +758,7 @@ test "a shell at its marked prompt closes without asking however deep" {
         // A marked command runs: asked about by name.
         h.enter("printf '\\033]133;C\\033\\\\'; cat")
         h.enter("go")
-        h.until({ mut rt => app.tests.hosted.shown(mut rt).split("go").len() >= 3 })
+        h.answered("go")
         h.rt.press(.Command('w'), SHORTCUT)
         assert h.asked().1 == "cat is still running. Closing ends it."
         h.rt.answer(.Some(0))
@@ -773,10 +773,10 @@ test "a shell at its marked prompt closes without asking however deep" {
 }
 
 test "closes skip the question when running programs dont warn" {
-    provide { app.tx.Sys, app.tests.hosted.Real } {
-        let h = app.tests.hosted.open("[general]\nwarn_on_quit_with_running_process = false\n")?
+    provide { app.tx.Sys } {
+        let .Some(h) = app.tests.hosted.open("[general]\nwarn_on_quit_with_running_process = false\n") else { return }
         h.rt.press(.Command('t'), SHORTCUT)
-        h.until({ mut rt => rt.state.term.tabs.len() == 2 && !rt.state.term.tab_input.waiting })
+        h.settled(2)
         h.run_cat()
         h.rt.update { mut s, mut tx => { let _ = app.app.on_close_request(mut s, mut tx) } }
         assert h.rt.state.term.confirm is .None
