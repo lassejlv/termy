@@ -80,7 +80,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 
 **Fonts.** `r.font(slot, spec, weight)` takes Rune's CSS family list as it is: `"JetBrains Mono", ui-monospace, "Symbols Nerd Font Mono"`. The first family there is becomes the face and the others draw the characters it lacks, before Fontconfig or CoreText is asked. `weight` is 0 to 3, plus `ui.FONT_ITALIC`. A PostScript name or a path works too. Slots 16 and up are ours: one per family list, weight and slant. `app.fonts.register()` puts the bundled symbol font in every window; call it before the first one opens. `sh.text_ink(text, size, slot, line_h)` is `rune::text::ink(..).bounds`. Hinting, baseline and pen positions follow Rune on Linux.
 
-**Pointer.** Cursor shapes do nothing on Linux. Primary selection and file drops are missing everywhere they apply. macOS reports no right or middle button.
+**Pointer.** Cursor shapes do nothing on Linux. Primary selection and file drops are missing everywhere they apply.
 
 **Scale.** X11 is always 1.0; read `Xft.dpi`. Wayland uses the output's whole-number scale.
 
@@ -322,7 +322,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 |---|---|---|
 | `Drag`, `Phase`, `press_mods`, `cancelled` | ok | `v.on_input`: a `Down` answered `.Send` captures the pointer until `Up` or `Cancel`; `InputEvent.mods` |
 | `Mods`, `mods` | ok | `ui.Mods`: on Linux `cmd` is Ctrl and `ctrl` is Super; a lone modifier is `InputKind.Mods` with its key in `code` |
-| `PointerButton` | ok | `InputKind.Down { button, clicks }`; macOS reports only the left button: host |
+| `PointerButton` | ok | `InputKind.Down { button, clicks }`, all five buttons; a Control click is a right click on macOS |
 | `PointerEvent` | ok | `InputKind.Move`, `x` and `y` local to the node |
 | `Tx` | ok | `app.tx.Tx`, carried out by `app.app.run` |
 | `WheelEvent` | ok | `InputKind.Wheel { dx, dy, precise }` |
@@ -564,7 +564,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 | `Drag`, `Phase`, `on_drag` | ok | `v.on_input`: a `Down` answered `.Send` captures the pointer until `Up` or `Cancel`; `InputEvent.mods` |
 | `El` | ok | nothing: the view draws into `ui.View`, there is no element value |
 | `ImePurpose`, `ime_cursor`, `ime_purpose` | ok | `InputKind.Composing` and `Text`; `sh.set_ime_cursor(ImeCursor.at(rect, ..))` after a turn |
-| `PointerButton`, `pointer_buttons`, `on_secondary_press` | ok | `InputKind.Down { button, clicks }`; macOS reports only the left button: host |
+| `PointerButton`, `pointer_buttons`, `on_secondary_press` | ok | `InputKind.Down { button, clicks }`, all five buttons; a Control click is a right click on macOS |
 | `TextStyle` | ok | `ui.Font`: a face slot per family, weight and slant, registered with `r.font(slot, list, weight)` |
 | `Tx` | ok | `app.tx.Tx`, carried out by `app.app.run` |
 | `col`, `el`, `row`, `spacer` | ok | `v.stack`/`v.col`/`v.row`/`v.spacer` with `ui.Box` |
@@ -629,7 +629,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 
 | Rune | | Blood |
 |---|---|---|
-| `PointerPress`, `point` | ok | `InputKind.Down { button, clicks }`; macOS reports only the left button: host |
+| `PointerPress`, `point` | ok | `InputKind.Down { button, clicks }`, all five buttons; a Control click is a right click on macOS |
 | `Tx` | ok | `app.tx.Tx`, carried out by `app.app.run` |
 | `copy` | ok | `Tx.copy_text`; `sh.clipboard_read()` answers at once |
 | `PopupItem`, `PopupMenu`, `PopupEntry`, `is_enabled`, `popup_menu`, `enabled`, `entries`, `item` | own | keep the menu in the state and draw `menus/fallback`; macOS native menus: host (`NSMenu popUpMenuPositioningItem:`) |
@@ -649,7 +649,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 | `text` | ok | `v.text_box(key, s, w, h, style)`; too long ends in an ellipsis by itself |
 | `text::advance` | ok | `sh.measure_text` and `v.measure_text` |
 | `hover_fill` | ok | `Style.hover_bg` |
-| `on_secondary_press`, `point` | ok | `InputKind.Down { button, clicks }`; macOS reports only the left button: host |
+| `on_secondary_press`, `point` | ok | `InputKind.Down { button, clicks }`, all five buttons; a Control click is a right click on macOS |
 | `on_press` | ok | `v.on_click(msg)` |
 | `alpha` | ok | `ui.Color { a, ..c }` |
 | `child` | ok | nesting in the block |
@@ -822,7 +822,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 |---|---|---|
 | `PhysicalKeyCode`, `KeyPlatform` | ok | `InputEvent.code` (added): xkb keycode or macOS key code; `std.os.target()` |
 | `clipboard::memory`, `use_clipboard` | ok | read `Tx` and the state: `tx.copied`, `tx.title` |
-| `PointerButton::Middle` | ok | `InputKind.Down { button, clicks }`; macOS reports only the left button: host |
+| `PointerButton::Middle` | ok | `InputKind.Down { button, clicks }`, all five buttons; a Control click is a right click on macOS |
 | `window_focus`, `ime` | ok | `Runtime.event` with the host event (`EV_FOCUS`, `EV_COMMIT`, `EV_RESIZE`, ..) |
 | `frame` | ok | `app.tests.Runtime` |
 | `key` | ok | `Runtime.event(EV_KEY, ..)` |

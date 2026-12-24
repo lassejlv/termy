@@ -195,6 +195,16 @@ typedef struct MacShell {
     bool               ime_in_key;
     bool               ime_had_preedit;
     bool               ime_key_repeat;
+    // Termy: the character the key being interpreted types, and whether insertText: got just that:
+    // then the press arrives as EV_TEXT with its key code and not as a commit. Under s->mu.
+    uint32_t           ime_key_char;
+    bool               ime_key_plain;
+    // Termy: which keys (by macOS key code) went to the app as presses and owe it a release.
+    uint8_t            keys_down[32];
+    // Termy: 0 no Option key acts as Alt, 1 the left, 2 the right, 3 both.
+    uint32_t           option_as_alt;
+    // Termy: a Control click is a right click until its release, as in Rune.
+    bool               control_click;
 
     // Headless telemetry: frames by kind, and Metal submit samples (microseconds).
     uint32_t           paint_n;
@@ -1361,6 +1371,8 @@ static _Thread_local bool     tl_test_ime_skip_saw_repeat = false;
 @end
 
 static uint32_t translate_mods(NSEventModifierFlags flags);
+static void push_button_event(MacShell *s, NSEvent *e, uint32_t kind);
+static void push_drag_event(MacShell *s, NSEvent *e);
 
 @implementation UiMetalView
 - (CALayer *)makeBackingLayer { return [CAMetalLayer layer]; }
@@ -1391,19 +1403,27 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
         BORROW_SHELL(s, self.shellHandle);
         if (s && !s->is_panel) {
             s->pointer_on_sibling = false;
-            double inv_ui = (s->ui_scale > 0.0f) ? (1.0 / (double)s->ui_scale) : 1.0;
-            NSPoint pt = [self convertPoint:e.locationInWindow fromView:nil];
-            inbox_push(s, (HostEvent){
-                .kind = 4u,
-                .mods = translate_mods(e.modifierFlags),
-                .a = (int32_t)lround(pt.x * inv_ui * 16.0),
-                .b = (int32_t)lround(pt.y * inv_ui * 16.0),
-                .t_ns = shell_now_ns(s),
-            });
+            push_button_event(s, e, UI_INBOX_EV_DOWN);
         }
     }
     [super mouseDown:e];
 }
+
+// Termy: the other buttons. They stay here: NSResponder would offer them to the window's menu.
+- (void)pushButton:(NSEvent *)e kind:(uint32_t)kind {
+    BORROW_SHELL(s, self.shellHandle);
+    if (s) push_button_event(s, e, kind);
+}
+- (void)pushDrag:(NSEvent *)e {
+    BORROW_SHELL(s, self.shellHandle);
+    if (s) push_drag_event(s, e);
+}
+- (void)rightMouseDown:(NSEvent *)e { [self pushButton:e kind:UI_INBOX_EV_DOWN]; }
+- (void)rightMouseUp:(NSEvent *)e { [self pushButton:e kind:UI_INBOX_EV_UP]; }
+- (void)rightMouseDragged:(NSEvent *)e { [self pushDrag:e]; }
+- (void)otherMouseDown:(NSEvent *)e { [self pushButton:e kind:UI_INBOX_EV_DOWN]; }
+- (void)otherMouseUp:(NSEvent *)e { [self pushButton:e kind:UI_INBOX_EV_UP]; }
+- (void)otherMouseDragged:(NSEvent *)e { [self pushDrag:e]; }
 
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
@@ -1423,7 +1443,8 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
     (void)e;
     BORROW_SHELL(s, self.shellHandle);
     if (!s) return;
-    if (s->left_drag_owner != 0u || ([NSEvent pressedMouseButtons] & 1u) != 0u) return;
+    if (s->left_drag_owner != 0u || [NSEvent pressedMouseButtons] != 0u) return; // Termy: any button drags
+
     inbox_push(s, (HostEvent){ .kind = 3u, .a = -16, .b = -16, .t_ns = shell_now_ns(s) });
     post_wakeup_event();
 }
@@ -1597,6 +1618,15 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
     s->ime_had_preedit = false;
     s->ime_key_repeat = false;
     bool had_preedit = s->ime_preedit_len > 0u;
+    // Termy: a key that types its own character with nothing composed is a key press, with its
+    // code, repeat and modifiers. The poll loop sends it once interpretKeyEvents: is back.
+    if (s->ime_in_key && !composed && s->ime_key_char != 0u && scalar == s->ime_key_char &&
+        str.length == (scalar > 0xFFFFu ? 2u : 1u)) {
+        s->ime_handled_key = false;
+        s->ime_key_plain = true;
+        pthread_mutex_unlock(&s->mu);
+        return;
+    }
     if (had_preedit) {
         s->ime_preedit_len = 0u;
         s->ime_preedit_sel_start = 0u;
@@ -1955,6 +1985,8 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
             s->left_drag_owner = 0u;
             s->left_drag_sibling = nil;
             s->pointer_on_sibling = false;
+            s->control_click = false;
+            memset(s->keys_down, 0, sizeof(s->keys_down));
             win = s->window;
             resync = s->tabbed || g_close_menu_tabbed || g_close_menu_desired;
             inbox_push(s, (HostEvent){ .kind = UI_EV_BLUR, .t_ns = shell_now_ns(s) });
@@ -2573,6 +2605,7 @@ uint64_t blood_ui_set_window_level(uint64_t host, uint64_t level) {
     return 1;
 }
 
+static uint32_t first_scalar(NSString *str);
 static uint32_t translate_mods(NSEventModifierFlags flags) {
     uint32_t m = 0;
     if (flags & NSEventModifierFlagCommand) m |= 1u;
@@ -2580,6 +2613,132 @@ static uint32_t translate_mods(NSEventModifierFlags flags) {
     if (flags & NSEventModifierFlagOption)  m |= 4u;
     if (flags & NSEventModifierFlagControl) m |= 8u;
     return m;
+}
+
+// Termy: the lock state key events carry, in the bit Linux uses (MOD_CAPS_LOCK).
+#define MAC_MOD_CAPS_LOCK 32u
+static uint32_t key_event_mods(NSEventModifierFlags flags) {
+    return translate_mods(flags) | ((flags & NSEventModifierFlagCapsLock) ? MAC_MOD_CAPS_LOCK : 0u);
+}
+
+// Termy: the bits IOKit keeps for each modifier key of a pair (IOLLEvent.h, NX_DEVICE*KEYMASK).
+#define MAC_LEFT_CTRL   0x00000001u
+#define MAC_LEFT_SHIFT  0x00000002u
+#define MAC_RIGHT_SHIFT 0x00000004u
+#define MAC_LEFT_CMD    0x00000008u
+#define MAC_RIGHT_CMD   0x00000010u
+#define MAC_LEFT_OPT    0x00000020u
+#define MAC_RIGHT_OPT   0x00000040u
+#define MAC_RIGHT_CTRL  0x00002000u
+
+// Termy: the modifier `kc` holds, with the device bits of it and of the other key of its pair.
+static uint32_t modifier_of_key(unsigned short kc, uint32_t *own, uint32_t *other) {
+    switch (kc) {
+        case 55: *own = MAC_LEFT_CMD;    *other = MAC_RIGHT_CMD;   return UI_MOD_CMD;
+        case 54: *own = MAC_RIGHT_CMD;   *other = MAC_LEFT_CMD;    return UI_MOD_CMD;
+        case 56: *own = MAC_LEFT_SHIFT;  *other = MAC_RIGHT_SHIFT; return UI_MOD_SHIFT;
+        case 60: *own = MAC_RIGHT_SHIFT; *other = MAC_LEFT_SHIFT;  return UI_MOD_SHIFT;
+        case 58: *own = MAC_LEFT_OPT;    *other = MAC_RIGHT_OPT;   return UI_MOD_OPT;
+        case 61: *own = MAC_RIGHT_OPT;   *other = MAC_LEFT_OPT;    return UI_MOD_OPT;
+        case 59: *own = MAC_LEFT_CTRL;   *other = MAC_RIGHT_CTRL;  return UI_MOD_CTRL;
+        case 62: *own = MAC_RIGHT_CTRL;  *other = MAC_LEFT_CTRL;   return UI_MOD_CTRL;
+        default: *own = 0u; *other = 0u; return 0u;
+    }
+}
+
+// Termy: a key event's hardware half: the key code in bits 0..9, bit 10 for "there is one" (the A
+// key's code is 0), and above it the character the key types with no modifiers held.
+static int32_t key_bits(NSEvent *e) {
+    uint32_t base = first_scalar([e charactersByApplyingModifiers:0]);
+    if (base < 32u || base == 127u || (base >= 0xF700u && base <= 0xF8FFu)) base = 0u;
+    return (int32_t)(((uint32_t)e.keyCode & 0x3FFu) | 0x400u | (base << 11u));
+}
+
+// Termy: whether an Option key held in `flags` acts as Alt, by winit's rule: Control and Command
+// chords are left alone.
+static bool option_is_alt(const MacShell *s, NSEventModifierFlags flags) {
+    if ((flags & NSEventModifierFlagOption) == 0u || (flags & (NSEventModifierFlagControl | NSEventModifierFlagCommand)) != 0u) return false;
+    switch (s->option_as_alt) {
+        case 1u: return (flags & MAC_LEFT_OPT) != 0u;
+        case 2u: return (flags & MAC_RIGHT_OPT) != 0u;
+        case 3u: return true;
+        default: return false;
+    }
+}
+
+uint64_t blood_ui_set_option_as_alt(uint64_t host, uint64_t mode) {
+    BORROW_SHELL(s, host);
+    if (!s || mode > 3uLL) return 0u;
+    s->option_as_alt = (uint32_t)mode;
+    return 1u;
+}
+
+static void key_down_mark(MacShell *s, NSEvent *e) {
+    s->keys_down[(e.keyCode >> 3u) & 31u] |= (uint8_t)(1u << (e.keyCode & 7u));
+}
+
+// Termy: whether the press of the key now released went to the app.
+static bool key_down_take(MacShell *s, NSEvent *e) {
+    uint8_t *at = &s->keys_down[(e.keyCode >> 3u) & 31u];
+    uint8_t bit = (uint8_t)(1u << (e.keyCode & 7u));
+    bool was = (*at & bit) != 0u;
+    *at &= (uint8_t)~bit;
+    return was;
+}
+
+// Termy: a modifier key alone, with its bit cleared by its own release while the other key of the
+// pair is still held. Caps Lock is a key that goes down as the lock comes on and up as it goes.
+static void push_flags_event(MacShell *s, NSEvent *e) {
+    uint64_t ts = shell_now_ns(s);
+    NSEventModifierFlags flags = e.modifierFlags;
+    uint32_t mods = key_event_mods(flags);
+    int32_t hw = (int32_t)(((uint32_t)e.keyCode & 0x3FFu) | 0x400u);
+    if (e.keyCode == kVK_CapsLock) {
+        bool on = (flags & NSEventModifierFlagCapsLock) != 0u;
+        inbox_push(s, (HostEvent){ .kind = on ? UI_INBOX_EV_KEY : UI_EV_KEY_UP, .mods = mods, .a = 0xF7F0, .b = hw, .t_ns = ts });
+        return;
+    }
+    uint32_t own = 0u, other = 0u;
+    uint32_t bit = modifier_of_key(e.keyCode, &own, &other);
+    if ((flags & own) == 0u && (flags & other) != 0u) mods &= ~bit;
+    inbox_push(s, (HostEvent){ .kind = UI_EV_MODS, .mods = mods, .a = 0, .b = hw, .t_ns = ts });
+}
+
+// Termy: a press or release at the pointer, with its button in bits 16..18 as on Linux: 1 right,
+// 2 middle, 3 back, 4 forward. A Control click is a right click. Buttons past those stay out.
+static void push_button_event(MacShell *s, NSEvent *e, uint32_t kind) {
+    if (!s->metal_view) return;
+    NSInteger number = e.buttonNumber;
+    if (number < 0 || number > 4) return;
+    uint32_t button = (uint32_t)number;
+    if (number == 0) {
+        if (kind == UI_INBOX_EV_DOWN) s->control_click = (e.modifierFlags & NSEventModifierFlagControl) != 0u;
+        if (s->control_click) button = 1u;
+        if (kind == UI_INBOX_EV_UP) s->control_click = false;
+    }
+    double inv_ui = (s->ui_scale > 0.0f) ? (1.0 / (double)s->ui_scale) : 1.0;
+    NSPoint pt = [s->metal_view convertPoint:e.locationInWindow fromView:nil];
+    inbox_push(s, (HostEvent){
+        .kind = kind,
+        .mods = translate_mods(e.modifierFlags) | (button << 16u),
+        .a = (int32_t)lround(pt.x * inv_ui * 16.0),
+        .b = (int32_t)lround(pt.y * inv_ui * 16.0),
+        .t_ns = shell_now_ns(s),
+    });
+}
+
+// Termy: the pointer moving with a button other than the left one held.
+static void push_drag_event(MacShell *s, NSEvent *e) {
+    if (!s->metal_view) return;
+    double inv_ui = (s->ui_scale > 0.0f) ? (1.0 / (double)s->ui_scale) : 1.0;
+    NSPoint pt = [s->metal_view convertPoint:e.locationInWindow fromView:nil];
+    inbox_push(s, (HostEvent){
+        .kind = UI_INBOX_EV_MOVE,
+        .mods = translate_mods(e.modifierFlags),
+        .a = (int32_t)lround(pt.x * inv_ui * 16.0),
+        .b = (int32_t)lround(pt.y * inv_ui * 16.0),
+        .t_ns = shell_now_ns(s),
+    });
 }
 
 static uint32_t encode_scroll_phase(NSEventPhase phase) {
@@ -2638,6 +2797,18 @@ static int32_t named_key_code(unsigned short kc) {
         case 119: return 0xF72B;
         case 116: return 0xF72C;
         case 121: return 0xF72D;
+        // Termy: Insert (Help on Apple's old boards), Menu, F13..F20 and Num Lock (Clear).
+        case kVK_Help: return 0xF727;
+        case 110: return 0xF735;
+        case kVK_F13: return 0xF710;
+        case kVK_F14: return 0xF711;
+        case kVK_F15: return 0xF712;
+        case kVK_F16: return 0xF713;
+        case kVK_F17: return 0xF714;
+        case kVK_F18: return 0xF715;
+        case kVK_F19: return 0xF716;
+        case kVK_F20: return 0xF717;
+        case kVK_ANSI_KeypadClear: return 0xF7F1;
         default: return 0;
     }
 }
@@ -2961,7 +3132,7 @@ static uint64_t blood_ui_poll_impl(
                             if (dst->metal_view && !sibling_drag) {
                                 dst->pointer_on_sibling = false;
                                 NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
-                                inbox_push(dst, (HostEvent){ .kind = 3u, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
+                                inbox_push(dst, (HostEvent){ .kind = 3u, .mods = translate_mods(e.modifierFlags), .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
                             }
                             // Forward standard-window motion to AppKit (matching LeftMouseDown/Up and
                             // RightMouse*) so native resize-edge tracking, titlebar hover, and cursor
@@ -2984,8 +3155,7 @@ static uint64_t blood_ui_poll_impl(
                             // Route clicks on an active Blood overlay straight to Blood without
                             // forwarding to AppKit so they never leak through to occluded sibling NSViews.
                             if (dst->metal_view) {
-                                NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
-                                inbox_push(dst, (HostEvent){ .kind = 4u, .mods = translate_mods(e.modifierFlags), .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
+                                push_button_event(dst, e, UI_INBOX_EV_DOWN);
                             }
                             NSWindow *win = dst->window;
                             NSView *mv = dst->metal_view;
@@ -3011,8 +3181,7 @@ static uint64_t blood_ui_poll_impl(
                             // mouseDown:) never leave an unmatched phantom EV_DOWN in the inbox.
                             if (dst->is_panel && !hit_sibling && dst->metal_view) {
                                 dst->pointer_on_sibling = false;
-                                NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
-                                inbox_push(dst, (HostEvent){ .kind = 4u, .mods = translate_mods(e.modifierFlags), .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
+                                push_button_event(dst, e, UI_INBOX_EV_DOWN);
                             }
                             end_shell_borrow(dst);
                             dst = NULL;
@@ -3037,7 +3206,7 @@ static uint64_t blood_ui_poll_impl(
                             // drag that ended somewhere else.
                             if (dst->metal_view) {
                                 NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
-                                inbox_push(dst, (HostEvent){ .kind = 5u, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
+                                push_button_event(dst, e, UI_INBOX_EV_UP);
                                 if (!NSPointInRect(pt, dst->metal_view.bounds)) {
                                     inbox_push(dst, (HostEvent){ .kind = 3u, .a = -16, .b = -16, .t_ns = ts });
                                 } else {
@@ -3065,7 +3234,7 @@ static uint64_t blood_ui_poll_impl(
                             if (dst->metal_view) {
                                 dst->pointer_on_sibling = false;
                                 NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
-                                inbox_push(dst, (HostEvent){ .kind = 3u, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
+                                inbox_push(dst, (HostEvent){ .kind = 3u, .mods = translate_mods(e.modifierFlags), .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
                             }
                             bool precise = e.hasPreciseScrollingDeltas;
                             // 640.0 (40 pt * 16) for discrete wheel steps (40 pt per notch at 1/16 pt fixed-point).
@@ -3078,9 +3247,14 @@ static uint64_t blood_ui_poll_impl(
                                 .t_ns = ts,
                             });
                         }
-                    } else if (t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp || t == NSEventTypeRightMouseDragged) {
+                    } else if (t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp || t == NSEventTypeRightMouseDragged ||
+                               t == NSEventTypeOtherMouseDown || t == NSEventTypeOtherMouseUp || t == NSEventTypeOtherMouseDragged) {
                         bool over_overlay = overlay_active && shell_hit_view(dst, e.locationInWindow) == dst->overlay_metal_view;
-                        if (!over_overlay) {
+                        if (over_overlay) {
+                            // Termy: over an overlay the press is Blood's; elsewhere the Metal view gets it from AppKit.
+                            if (t == NSEventTypeRightMouseDragged || t == NSEventTypeOtherMouseDragged) push_drag_event(dst, e);
+                            else push_button_event(dst, e, (t == NSEventTypeRightMouseDown || t == NSEventTypeOtherMouseDown) ? UI_INBOX_EV_DOWN : UI_INBOX_EV_UP);
+                        } else {
                             end_shell_borrow(dst);
                             dst = NULL;
                             tl_live_poll.in_appkit_send = true;
@@ -3102,9 +3276,11 @@ static uint64_t blood_ui_poll_impl(
                         }
                     } else if (t == NSEventTypeKeyDown) {
                         uint32_t mods = translate_mods(e.modifierFlags);
-                        uint32_t key_mods = mods | (e.isARepeat ? UI_MOD_REPEAT : 0u);
+                        uint32_t key_mods = key_event_mods(e.modifierFlags) | (e.isARepeat ? UI_MOD_REPEAT : 0u);
                         int32_t named = named_key_code(e.keyCode);
-                        int32_t hw_kc = (int32_t)e.keyCode;
+                        int32_t hw_kc = key_bits(e);
+                        // Termy: an Option key acting as Alt makes a chord, and composes nothing.
+                        bool alt_chord = option_is_alt(dst, e.modifierFlags);
                         // A Cmd chord the menu bar owns (Quit, Enter Full Screen, Minimize, Close) runs there
                         // and nowhere else; Edit chords stay with Blood fields when no hosted sibling owns focus.
                         // Release borrow before menu dispatch and re-borrow afterward in case the window closed.
@@ -3121,9 +3297,10 @@ static uint64_t blood_ui_poll_impl(
                             if (!by_menu) dst = borrow_shell(dst_handle);
                         }
                         bool by_ime = false;
+                        bool plain = false;
                         if (dst && !by_menu && (mods & (1u | 8u)) == 0 && dst->metal_view) {
                             pthread_mutex_lock(&dst->mu);
-                            bool ime_on = dst->ime_cursor.active != 0u && (named == 0 || dst->ime_preedit_len > 0u);
+                            bool ime_on = dst->ime_cursor.active != 0u && ((named == 0 && !alt_chord) || dst->ime_preedit_len > 0u);
                             // Default to true so candidate-panel navigation keys consumed silently by
                             // the IME without calling insertText:/setMarkedText:/doCommandBySelector:
                             // never leak through to the app; doCommandBySelector: clears it to false.
@@ -3132,6 +3309,10 @@ static uint64_t blood_ui_poll_impl(
                                 dst->ime_in_key = true;
                                 dst->ime_had_preedit = dst->ime_preedit_len > 0u;
                                 dst->ime_key_repeat = (e.isARepeat == YES);
+                                // Termy: what insertText: compares with (a control character is no text).
+                                uint32_t typed = named == 0 ? first_scalar(e.characters) : 0u;
+                                dst->ime_key_char = (typed >= 32u && typed != 127u && (typed < 0xF700u || typed > 0xF8FFu)) ? typed : 0u;
+                                dst->ime_key_plain = false;
                             }
                             pthread_mutex_unlock(&dst->mu);
                             if (ime_on) {
@@ -3148,6 +3329,9 @@ static uint64_t blood_ui_poll_impl(
                                     dst->ime_in_key = false;
                                     dst->ime_had_preedit = false;
                                     dst->ime_key_repeat = false;
+                                    dst->ime_key_char = 0u;
+                                    plain = dst->ime_key_plain;
+                                    dst->ime_key_plain = false;
                                     pthread_mutex_unlock(&dst->mu);
                                 }
                             }
@@ -3155,20 +3339,25 @@ static uint64_t blood_ui_poll_impl(
                         if (!dst || by_menu || by_ime) {
                             // closed during dispatch, or handled by its menu item or NSTextInputClient IME
                         } else if (named != 0) {
+                            key_down_mark(dst, e);
                             inbox_push(dst, (HostEvent){ .kind = 7u, .mods = key_mods, .a = named, .b = hw_kc, .t_ns = ts });
-                        } else if ((mods & (1u | 4u | 8u)) != 0) {
+                        } else if ((mods & (1u | 4u | 8u)) != 0 && !plain) {
                             // Cmd, Option, or Ctrl chords name the unshifted base key, lowercase, so
                             // Cmd+Shift+] is ']' and Option+E is 'e' (active IME Option input ran above).
                             NSString *base = [e charactersByApplyingModifiers:0];
                             uint32_t ch = first_scalar(base.length ? base : e.charactersIgnoringModifiers);
                             if (ch >= 'A' && ch <= 'Z') ch += 32u;
-                            if (ch >= 32u && ch < 0xF700u) inbox_push(dst, (HostEvent){ .kind = 7u, .mods = key_mods, .a = (int32_t)ch, .b = hw_kc, .t_ns = ts });
+                            if (ch >= 32u && ch < 0xF700u) {
+                                key_down_mark(dst, e);
+                                inbox_push(dst, (HostEvent){ .kind = 7u, .mods = key_mods, .a = (int32_t)ch, .b = hw_kc, .t_ns = ts });
+                            }
                         } else {
                             // Typed text: the character with Shift and Option applied; AppKit's private-use
                             // function keys (F1, Home, ...) are not text.
                             uint32_t ch = first_scalar(e.characters);
                             if (ch >= 32u && ch != 127u && (ch < 0xF700u || ch > 0xF8FFu)) {
-                                inbox_push(dst, (HostEvent){ .kind = 8u, .mods = key_mods, .b = (int32_t)ch, .t_ns = ts });
+                                key_down_mark(dst, e);
+                                inbox_push(dst, (HostEvent){ .kind = 8u, .mods = key_mods, .a = hw_kc, .b = (int32_t)ch, .t_ns = ts });
                             }
                         }
                     } else if (t == NSEventTypeKeyUp) {
@@ -3178,11 +3367,12 @@ static uint64_t blood_ui_poll_impl(
                             tl_live_poll.in_appkit_send = true;
                             [NSApp sendEvent:e];
                             tl_live_poll.in_appkit_send = false;
-                        } else {
-                            uint32_t mods = translate_mods(e.modifierFlags);
-                            int32_t named = named_key_code(e.keyCode);
-                            int32_t hw_kc = (int32_t)e.keyCode;
-                            int32_t a = named;
+                        } else if (key_down_take(dst, e)) {
+                            // Termy: only a press the app saw has a release, as on Linux: not a menu's
+                            // chord, nor a key an input method took.
+                            uint32_t mods = key_event_mods(e.modifierFlags);
+                            int32_t hw_kc = key_bits(e);
+                            int32_t a = named_key_code(e.keyCode);
                             if (a == 0) {
                                 NSString *base = [e charactersByApplyingModifiers:0];
                                 uint32_t ch = first_scalar(base.length ? base : e.charactersIgnoringModifiers);
@@ -3192,9 +3382,7 @@ static uint64_t blood_ui_poll_impl(
                             inbox_push(dst, (HostEvent){ .kind = UI_EV_KEY_UP, .mods = mods, .a = a, .b = hw_kc, .t_ns = ts });
                         }
                     } else if (t == NSEventTypeFlagsChanged) {
-                        uint32_t mods = translate_mods(e.modifierFlags);
-                        // Termy: with the modifier key itself, so left and right can be told apart.
-                        inbox_push(dst, (HostEvent){ .kind = UI_EV_MODS, .mods = mods, .a = 0, .b = (int32_t)e.keyCode, .t_ns = ts });
+                        push_flags_event(dst, e);
                     } else {
                         end_shell_borrow(dst);
                         dst = NULL;
@@ -5941,34 +6129,32 @@ bool ui_shell_test_ime_repeat(void) {
         HostEvent ev = { 0 };
         uint64_t len = 0u;
 
-        // (a) Fresh keyDown 'j' -> uncomposed press commit (mods == 0).
+        // Termy: a plain press is EV_TEXT with its key code (38, present) and base character, not a
+        // commit, so (a) and (b) look for that. (c) and (d) cover commits.
+        const int32_t j_hw = 38 | 0x400 | ('j' << 11);
+
+        // (a) Fresh keyDown 'j' -> EV_TEXT with mods == 0.
         if (ok && !ime_repeat_post_key(win, @"j", NO)) {
             fprintf(stderr, "ime_repeat failed: post press key\n");
             ok = false;
         }
         if (ok) {
-            len = 0u;
             ev = (HostEvent){ 0 };
-            if (!ime_repeat_find_commit(h, &ev, bytes, sizeof(bytes), &len) ||
-                ev.mods != 0u || len != 1u || bytes[0] != 'j') {
-                fprintf(stderr, "ime_repeat failed: press mods=%u len=%llu byte=%u\n",
-                        ev.mods, (unsigned long long)len, len > 0u ? (unsigned)bytes[0] : 0u);
+            if (!ime_repeat_find_kind(h, 8u, &ev) || ev.mods != 0u || ev.a != j_hw || ev.b != 'j') {
+                fprintf(stderr, "ime_repeat failed: press mods=%u a=%d b=%d\n", ev.mods, ev.a, ev.b);
                 ok = false;
             }
         }
 
-        // (b) Repeat keyDown 'j' -> uncomposed repeat commit (mods == UI_MOD_REPEAT).
+        // (b) Repeat keyDown 'j' -> EV_TEXT with mods == UI_MOD_REPEAT.
         if (ok && !ime_repeat_post_key(win, @"j", YES)) {
             fprintf(stderr, "ime_repeat failed: post repeat key\n");
             ok = false;
         }
         if (ok) {
-            len = 0u;
             ev = (HostEvent){ 0 };
-            if (!ime_repeat_find_commit(h, &ev, bytes, sizeof(bytes), &len) ||
-                ev.mods != UI_MOD_REPEAT || len != 1u || bytes[0] != 'j') {
-                fprintf(stderr, "ime_repeat failed: repeat mods=%u len=%llu byte=%u\n",
-                        ev.mods, (unsigned long long)len, len > 0u ? (unsigned)bytes[0] : 0u);
+            if (!ime_repeat_find_kind(h, 8u, &ev) || ev.mods != UI_MOD_REPEAT || ev.a != j_hw || ev.b != 'j') {
+                fprintf(stderr, "ime_repeat failed: repeat mods=%u a=%d b=%d\n", ev.mods, ev.a, ev.b);
                 ok = false;
             }
         }
