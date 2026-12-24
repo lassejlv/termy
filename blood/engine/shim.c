@@ -47,3 +47,12 @@ void termy_engine_thread_set_name(const char *name) {
   pthread_setname_np(pthread_self(), name);
 #endif
 }
+
+void termy_engine_tap(void (*f)(void *, const uint8_t *, size_t), uint64_t data, const uint8_t *bytes, size_t len) {
+  f((void *)(uintptr_t)data, bytes, len);
+}
+
+void termy_engine_observe(void (*f)(void *, uint32_t, uint16_t, uint16_t, const uint8_t *, size_t), uint64_t data,
+                          uint32_t kind, uint16_t cols, uint16_t rows, const uint8_t *bytes, size_t len) {
+  f((void *)(uintptr_t)data, kind, cols, rows, bytes, len);
+}

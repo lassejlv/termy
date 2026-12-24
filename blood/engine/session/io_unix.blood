@@ -1,0 +1,217 @@
+/// The IO thread: poll, read, feed, reply, wake.
+namespace engine.session
+
+/// Bytes read and fed per terminal lock.
+const CHUNK: u64 = 64 * 1024
+/// How long output may keep arriving after the child exits while some other process (a
+/// background job) still holds the pty open; such jobs must not keep the session alive.
+const EXIT_LINGER: u64 = 100_000_000
+
+/// The session's IO thread and the socket that wakes it.
+pub struct Io {
+    waker: std.os.Fd,
+    /// The IO thread's end. It stays open here until the thread is gone, so a poke never raises
+    /// SIGPIPE, which a C host may have left at its default.
+    wakee: std.os.Fd,
+    /// `.None` once stopped.
+    thread: std.sync.Mutex<Option<engine.thread.Thread>>,
+}
+
+/// What the IO thread owns.
+struct IoState {
+    shared: std.sync.Shared<Shared>,
+    pty: std.sync.Shared<engine.pty.Pty>,
+    wakee: i32,
+    wake: engine.callback.Callback,
+}
+
+priv fn IoState.release(move st: IoState) needs { engine.pty.Sys, std.os.Libc, engine.thread.Sys } {
+    let IoState { shared, pty, .. } = move st
+    release_pty(move pty)
+    release_shared(move shared)
+}
+
+pub fn Io.start(shared: std.sync.Shared<Shared>, pty: std.sync.Shared<engine.pty.Pty>, wake: engine.callback.Callback) -> Io needs { Sys, engine.pty.Sys, std.os.Libc, engine.thread.Sys } fails { std.os.Errno } {
+    if pty.with({ p => try p.set_nonblocking(true) }) is .Err(e) { fail e }
+    let (waker, wakee) = std.os.unix_pair_nonblocking()?
+    errdefer std.os.close_quiet(move waker)
+    errdefer std.os.close_quiet(move wakee)
+    let state = IoState { shared: shared.share(), pty: pty.share(), wakee: wakee.borrow().raw_fd(), wake }
+    match move engine.thread.spawn(Sys.io_thread(), move state) {
+        .Ok(thread) => Io { waker: move waker, wakee: move wakee, thread: std.sync.Mutex.new(.Some(move thread)) },
+        .Err(state) => {
+            state.release()
+            fail std.os.Errno { code: std.os.EAGAIN }
+        }
+    }
+}
+
+/// Makes the IO thread re-check pending input and the shutdown flag.
+pub fn Io.poke(io: Io) needs { std.os.Libc } {
+    // A full socket already holds an unconsumed poke, so errors are harmless.
+    let _ = try std.os.Libc.write(io.waker.borrow().raw_fd(), b"\0")
+}
+
+/// Stops the IO thread; `shutdown` is already set.
+pub fn Io.stop(io: Io) needs { std.os.Libc, engine.thread.Sys } {
+    io.poke()
+    let running = io.thread.with { mut t => std.mem.take(mut t) }
+    match move running {
+        .Some(thread) => thread.join(),
+        .None => {}
+    }
+}
+
+/// Releases a stopped one.
+pub fn Io.close(move io: Io) needs { std.os.Libc, engine.thread.Sys } {
+    let Io { waker, wakee, thread } = move io
+    match move std.sync.Mutex.into_inner(move thread) {
+        .Some(thread) => thread.detach(),
+        .None => {}
+    }
+    std.os.close_quiet(move wakee)
+    std.os.close_quiet(move waker)
+}
+
+@c_fn("termy_engine_session_io")
+pub fn io_thread(state: u64) {
+    let st = std.hot.box_into_inner<IoState>(state)
+    provide { std.os.Libc, Sys, engine.pty.Sys, engine.thread.Sys, engine.callback.Sys, engine.image.file.Sys } {
+        engine.thread.set_name(c"termy-io")
+        st.shared.with { shared => run_with(shared, st) }
+        st.release()
+    }
+}
+
+priv fn run_with(shared: Shared, st: IoState) needs { std.os.Libc, Sys, engine.pty.Sys, engine.callback.Sys, engine.image.file.Sys } {
+    st.pty.with { pty => run(shared, pty, st.wakee, st.wake) }
+}
+
+priv fn run(shared: Shared, pty: engine.pty.Pty, wakee: i32, wake: engine.callback.Callback) needs { std.os.Libc, Sys, engine.pty.Sys, engine.callback.Sys, engine.image.file.Sys } {
+    let buf: Vec<u8> = Vec.filled(CHUNK, 0)
+    let exit_fd = pty.exit_fd()
+    let master_open = true
+    loop {
+        let want_write = shared.pending.with { mut p => p.len() } > 0
+        let master = if master_open { pty.raw_fd() } else { -1 }
+        let fds = poll_fds(master, if want_write { std.os.POLLIN | std.os.POLLOUT } else { std.os.POLLIN }, wakee, exit_fd)
+        poll(mut fds, io_timeout(shared)) catch { std.os.Errno { .. } => return }
+        if commit_sync(shared, wake) { flush(shared, pty) }
+        let ready = fds.items[0].revents
+        if ready == 0 && fds.items[1].revents == 0 && fds.items[2].revents == 0 {
+            quiet(shared, wake)
+            continue
+        }
+
+        if fds.items[1].revents != 0 {
+            drain(wakee)
+            if shared.shutdown.load(.Acquire) { return }
+            if read_images(shared, wake) { flush(shared, pty) }
+        }
+        if ready & std.os.POLLOUT != 0 { flush(shared, pty) }
+        if ready & (std.os.POLLIN | engine.pty.POLLHUP | engine.pty.POLLERR) != 0 {
+            match read(pty, mut buf) {
+                .Bytes(n) => feed_and_flush(shared, pty, buf.view_of()[..n], wake),
+                .Nothing => {}
+                .Closed => master_open = false,
+            }
+        }
+        if fds.items[2].revents != 0 { break }
+    }
+    if master_open { drain_after_exit(shared, pty, wakee, mut buf, wake) }
+    // The child has exited: reap it and wake one last time.
+    finish(shared, pty.wait() ?? engine.pty.ExitStatus.from_raw(0), wake)
+}
+
+/// Feeds output still in flight when the child exited. Linux moves pty output to the master
+/// asynchronously, so the child's last write can land after its exit is observed. Once every
+/// slave fd is closed the master reports `POLLHUP`, and the kernel delivers all pending
+/// output before EOF, so we read to EOF. Otherwise another process holds the pty and we stop
+/// after [`EXIT_LINGER`].
+priv fn drain_after_exit(shared: Shared, pty: engine.pty.Pty, wakee: i32, mut buf: Vec<u8>, wake: engine.callback.Callback) needs { std.os.Libc, Sys, engine.callback.Sys, engine.image.file.Sys } {
+    let deadline: Option<engine.time.Instant> = .Some(engine.time.Instant.now().plus(EXIT_LINGER))
+    while !shared.shutdown.load(.Acquire) {
+        if deadline is .Some(at) && engine.time.Instant.now() >= at {
+            // Keep draining finite data after HUP, but never let a background
+            // writer extend the deadline by keeping the master readable.
+            let fds = poll_fds(pty.raw_fd(), std.os.POLLIN, -1, -1)
+            poll(mut fds, .Some(0)) catch { std.os.Errno { .. } => return }
+            if fds.items[0].revents & engine.pty.POLLHUP == 0 { return }
+            deadline = .None
+        }
+        match read(pty, mut buf) {
+            .Closed => return,
+            .Bytes(n) => feed_and_flush(shared, pty, buf.view_of()[..n], wake),
+            .Nothing => {
+                let timeout: Option<u64> = .None
+                if deadline is .Some(at) {
+                    let left = at.since(engine.time.Instant.now())
+                    if left == 0 { return }
+                    timeout = .Some(left)
+                }
+                let fds = poll_fds(pty.raw_fd(), std.os.POLLIN, wakee, -1)
+                poll(mut fds, timeout) catch { std.os.Errno { .. } => return }
+                if fds.items[1].revents != 0 { drain(wakee) } else if fds.items[0].revents == 0 { return }
+                if fds.items[0].revents & engine.pty.POLLHUP != 0 { deadline = .None }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+enum Read { Bytes(u64), Nothing, Closed }
+
+/// Reads what the master has now; an error counts as its end.
+priv fn read(pty: engine.pty.Pty, mut buf: Vec<u8>) -> Read needs { std.os.Libc } {
+    let n = pty.read(mut buf) catch {
+        std.os.Errno { code } if code == std.os.EAGAIN => return .Nothing,
+        std.os.Errno { .. } => return .Closed,
+    }
+    if n == 0 { .Closed } else { .Bytes(n) }
+}
+
+priv fn feed_and_flush(shared: Shared, pty: engine.pty.Pty, bytes: [u8], wake: engine.callback.Callback) needs { std.os.Libc, Sys, engine.callback.Sys, engine.image.file.Sys } {
+    if feed(shared, bytes, wake) { flush(shared, pty) }
+}
+
+/// Writes as much of `bytes` as the non-blocking master takes right now.
+pub fn write_some(pty: engine.pty.Pty, bytes: [u8]) -> u64 needs { std.os.Libc } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = pty.write(bytes[at..]) ?? 0
+        if n == 0 { break }
+        at += n
+    }
+    at
+}
+
+priv fn flush(shared: Shared, pty: engine.pty.Pty) needs { std.os.Libc } {
+    shared.pending.with { mut p => flush_locked(mut p, pty) }
+}
+
+priv fn flush_locked(mut p: Pending, pty: engine.pty.Pty) needs { std.os.Libc } {
+    let n = write_some(pty, p.bytes.view_of()[p.from..])
+    p.drain(n)
+}
+
+priv fn drain(wakee: i32) needs { std.os.Libc } {
+    let sink: [u8; 64] = [0; 64]
+    while (std.os.Libc.read(wakee, mut sink) ?? 0) > 0 {}
+}
+
+/// The master, the wake-up socket and the exit fd. Negative fds are ignored.
+priv fn poll_fds(master: i32, events: i16, wakee: i32, exit: i32) -> std.os.PollBatch {
+    let fds = std.os.poll_batch(master, events)
+    fds.items[1] = std.os.PollFd { fd: wakee, events: std.os.POLLIN, revents: 0 }
+    fds.items[2] = std.os.PollFd { fd: exit, events: std.os.POLLIN, revents: 0 }
+    fds
+}
+
+/// Waits until one of `fds` is ready or `timeout` nanoseconds pass, for ever without one.
+priv fn poll(mut fds: std.os.PollBatch, timeout: Option<u64>) needs { std.os.Libc } fails { std.os.Errno } {
+    let ms: i32 = if timeout is .Some(ns) { std.num.clamp(ns / 1_000_000, 1, 0x7fff_ffff).to_i32() } else { -1 }
+    loop {
+        let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(3), ms) catch { std.os.Errno { code } if code == std.os.EINTR => continue, _ => ? }
+        return
+    }
+}

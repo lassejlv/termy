@@ -1,0 +1,582 @@
+/// A running terminal: a [`engine.pty.Pty`] child, the [`engine.terminal.Terminal`] it draws into,
+/// and one IO thread that moves bytes between them.
+///
+/// IO never polls on a timer, so an idle session costs no CPU. The IO thread sleeps with a
+/// timeout only for a held synchronized update (mode 2026), at most a second after the
+/// program began it, and while old scrollback waits to be packed (`Terminal.compact`,
+/// once output goes quiet). It sleeps in `poll` on the pty master, a wake-up socket and the
+/// child-exit fd (pidfd / kqueue). Output is fed to the terminal in chunks of
+/// up to 64 KiB per lock. The `wake` callback fires once when new output lands and is re-armed
+/// when the consumer next calls [`Session.with_terminal`], so a renderer gets at most one
+/// pending wake however fast the child writes. Input is written without blocking the caller:
+/// what the pty does not take immediately is queued and flushed by the IO thread.
+namespace engine.session
+
+pub struct SessionOptions { pty: engine.pty.PtyOptions, terminal: engine.terminal.TerminalOptions }
+
+/// Shell, scrollback, cursor and colors from `config`, at `cols` x `rows` cells.
+pub fn SessionOptions.from_config(config: engine.config.Config, cols: u16, rows: u16) -> SessionOptions needs { engine.pty.Sys, std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.os.Errno } {
+    let shell = config.shell.clone()
+    let env: Vec<(str, str)> = [
+        ("TERM", shell.term.clone()),
+        ("COLORTERM", shell.colorterm.clone() ?? ""),
+        ("TERM_PROGRAM", shell.term_program.name()),
+    ]
+    for e in shell.env { env.push(e.clone()) }
+    let cwd: Option<str> = match shell.working_dir {
+        .Some(dir) => .Some(expand_home(dir)),
+        .None => match shell.working_dir_fallback {
+            .Home => .None,
+            .Process => (try std.sys.Fs.resolve(".")).ok(),
+        },
+    }
+    let pty = engine.pty.PtyOptions { program: shell.program.clone(), args: shell.args.clone(), env, cwd, cols, rows }
+    if shell.integration { let _ = engine.shell_integration.apply(mut pty, shell.integration_features) }
+    SessionOptions { pty, terminal: config.terminal_options(cols, rows, std.crypto.SipKey.random()?) }
+}
+
+/// `~` or `~/...` under `$HOME`.
+priv fn expand_home(dir: str) -> str needs { std.sys.Env } {
+    if dir != "~" && !dir.starts_with("~/") { return dir.clone() }
+    let .Some(home) = std.sys.Env.var("HOME") else { return dir.clone() }
+    let at: u64 = 1
+    while at < dir.len() && dir.byte(at) == '/' { at += 1 }
+    std.path.join(home, dir[at..].clone())
+}
+
+/// A running terminal. Every method borrows it, so it can be shared between threads.
+/// [`Session.close`] stops the IO thread and hangs up the child.
+pub struct Session {
+    resize_lock: std.sync.Mutex<()>,
+    shared: std.sync.Shared<Shared>,
+    pty: std.sync.Shared<engine.pty.Pty>,
+    io: Io,
+}
+
+/// State shared between the session handle and its IO thread.
+pub struct Shared {
+    screen: std.sync.Mutex<Screen>,
+    /// Bytes for the pty that it has not accepted yet.
+    pending: std.sync.Mutex<Pending>,
+    /// A wake was delivered and the consumer has not looked at the terminal since.
+    woken: std.sync.Atomic<bool>,
+    /// The wait status of the exited child, [`RUNNING`] before that.
+    exit: std.sync.Atomic<i64>,
+    shutdown: std.sync.Atomic<bool>,
+    /// [`Session.set_output_tap`]; `tapped` says whether one is set without locking it.
+    tap: std.sync.Mutex<Option<OutputTap>>,
+    tapped: std.sync.Atomic<bool>,
+    observer: Option<Observer>,
+}
+
+const RUNNING: i64 = -1
+
+/// What the terminal lock guards. The closure of [`Session.with_terminal`] may return anything, so
+/// the compiler lets nothing of [`Shared`] beside the locked value reach the code around it.
+pub struct Screen {
+    terminal: engine.terminal.Terminal,
+    compaction: Compaction = Compaction {},
+    /// The child has exited and the IO thread packs nothing any more.
+    finished: bool = false,
+    /// An image was read outside the lock: the observer needs a checkpoint once the output around
+    /// it is in.
+    resync: bool = false,
+}
+
+/// Bytes queued for the pty: `bytes[from..]`.
+pub struct Pending { bytes: Vec<u8> = [], from: u64 = 0 }
+
+pub fn Pending.len(p: Pending) -> u64 { p.bytes.len() - p.from }
+
+priv fn Pending.push(mut p: Pending, bytes: [u8]) {
+    if p.from > 0 && p.from >= p.bytes.len() / 2 {
+        p.bytes = p.bytes.slice(p.from, p.bytes.len())
+        p.from = 0
+    }
+    p.bytes.push_bytes(bytes)
+}
+
+/// Drops the first `n` bytes; an empty queue gives its memory back.
+pub fn Pending.drain(mut p: Pending, n: u64) {
+    p.from += n
+    if p.from == p.bytes.len() { p = Pending {} }
+}
+
+/// Queues a reply of the terminal, or drops it when too much waits already.
+priv fn Pending.reply(mut p: Pending, reply: [u8]) {
+    if reply.len() <= MAX_PENDING_REPLIES.saturating_sub(p.len()) { p.push(reply) }
+}
+
+/// Sees the program's raw output, see [`Session.set_output_tap`]: a C function and the word it is
+/// called with, which stands for what it owns. Our own are a `@c_fn` that takes the word as
+/// `Option<std.ffi.Ptr<u8>>` ([`engine.callback.handle`]) and the bytes as `[u8]`.
+@derive(Copy)
+pub struct OutputTap { f: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, [u8]) -> ()>, data: u64 }
+
+pub shareable extern service Sys {
+    fn tap(f: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, [u8]) -> ()>, data: u64, bytes: [u8]) = "termy_engine_tap";
+    fn observe(f: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, u32, u16, u16, [u8]) -> ()>, data: u64, kind: u32, cols: u16, rows: u16, bytes: [u8]) = "termy_engine_observe";
+    @c_symbol("termy_engine_session_io")
+    fn io_thread() -> std.ffi.CFn<fn(u64) -> ()>;
+}
+
+/// A change ordered with respect to [`Session.with_terminal`] checkpoints.
+@derive(Copy)
+pub enum Update {
+    Output([u8]),
+    Resize { cols: u16, rows: u16 },
+    /// A held update timed out without further PTY bytes.
+    Flush,
+    /// The output burst ended and the owning terminal finished packing its history.
+    Compact,
+    /// A decoded or file-backed image, or the final program state. Resynchronize
+    /// from a checkpoint rather than repeating external IO on a display.
+    Checkpoint,
+}
+
+/// Sees every [`Update`] under the terminal lock. A Blood function pointer cannot go to another
+/// thread, so this is a C one like [`OutputTap`], and an update travels as its parts:
+///
+///     @c_fn("termy_x_observe")
+///     pub fn observe(data: Option<std.ffi.Ptr<u8>>, kind: u32, cols: u16, rows: u16, bytes: [u8]) {
+///         see(engine.callback.handle(data), engine.session.Update.from_parts(kind, cols, rows, bytes))
+///     }
+@derive(Copy)
+pub struct Observer { f: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, u32, u16, u16, [u8]) -> ()>, data: u64 }
+
+pub fn Update.from_parts(kind: u32, cols: u16, rows: u16, bytes: [u8]) -> Update {
+    match kind {
+        0 => .Output(bytes),
+        1 => .Resize { cols, rows },
+        2 => .Flush,
+        3 => .Compact,
+        _ => .Checkpoint,
+    }
+}
+
+priv fn Shared.observe(s: Shared, update: Update) needs { Sys } {
+    let .Some(o) = s.observer else { return }
+    match update {
+        .Output(bytes) => Sys.observe(o.f, o.data, 0, 0, 0, bytes),
+        .Resize { cols, rows } => Sys.observe(o.f, o.data, 1, cols, rows, b""),
+        .Flush => Sys.observe(o.f, o.data, 2, 0, 0, b""),
+        .Compact => Sys.observe(o.f, o.data, 3, 0, 0, b""),
+        .Checkpoint => Sys.observe(o.f, o.data, 4, 0, 0, b""),
+    }
+}
+
+/// Replies to the child's queries are dropped while this much input is already queued
+/// for it, so a program that floods queries without reading its input cannot grow the
+/// queue without bound.
+const MAX_PENDING_REPLIES: u64 = 16 << 20
+
+pub fn Shared.new(move terminal: engine.terminal.Terminal, observer: Option<Observer>) -> Shared {
+    Shared {
+        screen: std.sync.Mutex.new(Screen { terminal: move terminal }),
+        pending: std.sync.Mutex.new(Pending {}),
+        woken: std.sync.Atomic.new(false),
+        exit: std.sync.Atomic.new(RUNNING),
+        shutdown: std.sync.Atomic.new(false),
+        tap: std.sync.Mutex.new(.None),
+        tapped: std.sync.Atomic.new(false),
+        observer,
+    }
+}
+
+priv fn Shared.free(move s: Shared) {
+    let Shared { screen, pending, tap, .. } = move s
+    let _ = std.sync.Mutex.into_inner(move screen)
+    let _ = std.sync.Mutex.into_inner(move pending)
+    let _ = std.sync.Mutex.into_inner(move tap)
+}
+
+pub fn release_shared(move s: std.sync.Shared<Shared>) { std.sync.Shared.release_with<Shared>(move s) { move v => v.free() } }
+
+/// Closes the pty when this was its last handle.
+pub fn release_pty(move pty: std.sync.Shared<engine.pty.Pty>) needs { engine.pty.Sys, std.os.Libc, engine.thread.Sys } {
+    match move std.sync.Shared.try_unwrap(move pty) {
+        .Ok(pty) => pty.close(),
+        .Err(shared) => std.sync.Shared.release_with<engine.pty.Pty>(move shared) { move p => p.close() },
+    }
+}
+
+/// Starts the child and the IO thread. `wake` runs on the IO thread whenever the terminal
+/// changed and the previous wake has been consumed, and once more when the child exits.
+/// The pty gets the terminal's size, clamped to `Terminal.MAX_SIZE`; `opts.pty.cols` and
+/// `rows` are overridden so the two always agree. What `wake` owns must live until
+/// [`Session.close`] has returned.
+pub fn Session.spawn(move opts: SessionOptions, wake: engine.callback.Callback) -> Session needs { Sys, engine.pty.Sys, std.os.Libc, engine.thread.Sys, std.sys.Env, std.sys.Fs } fails { std.os.Errno } {
+    Session.start(move opts, wake, .None, true)?
+}
+
+/// Starts a session with an ordered feed for a second view of its terminal. Unlike
+/// [`Session.set_output_tap`], `observe` runs under the terminal lock, after each change.
+/// Only append to a buffer here; never block on IO or call back into the session.
+pub fn Session.spawn_observed(move opts: SessionOptions, wake: engine.callback.Callback, observe: Observer) -> Session needs { Sys, engine.pty.Sys, std.os.Libc, engine.thread.Sys, std.sys.Env, std.sys.Fs } fails { std.os.Errno } {
+    Session.start(move opts, wake, .Some(observe), true)?
+}
+
+/// `kernel_exit_fd` as in [`engine.pty.Pty.spawn_with`].
+pub fn Session.start(move opts: SessionOptions, wake: engine.callback.Callback, observer: Option<Observer>, kernel_exit_fd: bool) -> Session needs { Sys, engine.pty.Sys, std.os.Libc, engine.thread.Sys, std.sys.Env, std.sys.Fs } fails { std.os.Errno } {
+    let SessionOptions { pty: child, terminal: options } = move opts
+    let terminal = engine.terminal.Terminal.new(options)
+    child.cols = terminal.cols()
+    child.rows = terminal.rows()
+    let pty = std.sync.Shared.new(engine.pty.Pty.spawn_with(child, kernel_exit_fd)?)
+    let shared = std.sync.Shared.new(Shared.new(move terminal, observer))
+    let io = Io.start(shared, pty, wake) catch {
+        std.os.Errno { code } => {
+            release_shared(move shared)
+            release_pty(move pty)
+            fail std.os.Errno { code }
+        }
+    }
+    Session { resize_lock: std.sync.Mutex.new(()), shared: move shared, pty: move pty, io: move io }
+}
+
+/// Spawns the configured shell at `cols` x `rows`.
+pub fn Session.from_config(config: engine.config.Config, cols: u16, rows: u16, wake: engine.callback.Callback) -> Session needs { Sys, engine.pty.Sys, std.os.Libc, engine.thread.Sys, std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.os.Errno } {
+    Session.spawn(SessionOptions.from_config(config, cols, rows)?, wake)?
+}
+
+/// Receives raw PTY output in read order before parsing, including control sequences.
+/// The callback runs on the IO thread without the terminal lock. Keep it short and
+/// don't change the tap or close the session from it. Chunks need not align with events.
+///
+/// Replacing or removing (`.None`) the tap waits for any running callback, so what the old one
+/// owned can be freed when this returns. Call this outside [`Session.with_terminal`]. Without a
+/// tap the IO thread only tests a flag.
+pub fn Session.set_output_tap(s: Session, tap: Option<OutputTap>) { s.shared.with { sh => sh.set_tap(tap) } }
+
+priv fn Shared.set_tap(s: Shared, tap: Option<OutputTap>) {
+    s.tap.with { mut slot =>
+        s.tapped.store(tap is .Some(_), .Release)
+        slot = tap
+    }
+}
+
+/// Runs `f` with the terminal locked and re-arms the wake callback. Replies `f` caused
+/// (such as `Terminal.answer_clipboard_read`) are sent to the child afterwards.
+pub fn Session.with_terminal<R: ?Discard>(s: Session, f: (mut engine.terminal.Terminal) -> R) -> R needs { std.os.Libc } {
+    let seen = s.shared.with { sh => sh.look(f) }
+    let Look { result, reply, poke } = move seen
+    s.after(reply, poke)
+    result
+}
+
+/// What [`Session.with_terminal`] leaves to do once the terminal is unlocked.
+struct Look<R> { result: R, reply: Option<Vec<u8>>, poke: bool }
+
+priv fn Shared.look<R: ?Discard>(s: Shared, f: (mut engine.terminal.Terminal) -> R) -> Look<R> {
+    s.woken.store(false, .Release)
+    s.screen.with { mut screen => screen.look(f) }
+}
+
+priv fn Screen.look<R: ?Discard>(mut s: Screen, f: (mut engine.terminal.Terminal) -> R) -> Look<R> {
+    let result = f(mut s.terminal)
+    let reply = s.terminal.take_output()
+    // `f` may have fed the terminal an image file, which the IO thread reads.
+    let poke = s.compaction_due() || s.terminal.wants_image_files()
+    Look { result: move result, reply, poke }
+}
+
+priv fn Session.after(s: Session, reply: Option<Vec<u8>>, poke: bool) needs { std.os.Libc } {
+    if poke { s.io.poke() }
+    if reply is .Some(reply) { let _ = try s.try_write(reply) }
+}
+
+/// Sends `bytes` to the child. Never blocks on the pty: whatever it does not accept now is
+/// queued and written by the IO thread as the child reads.
+pub fn Session.write(s: Session, bytes: [u8]) needs { std.os.Libc } { let _ = try s.enqueue(bytes, std.u64.MAX) }
+
+/// Like [`Session.write`], rejecting all bytes if the child has exited (`EPIPE`) or accepting them
+/// could take the input backlog past 16 MiB (`EAGAIN`).
+pub fn Session.try_write(s: Session, bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno } { s.enqueue(bytes, MAX_PENDING_REPLIES)? }
+
+priv fn Session.enqueue(s: Session, bytes: [u8], limit: u64) needs { std.os.Libc } fails { std.os.Errno } {
+    if bytes.is_empty() { return }
+    let queued = s.shared.with { sh => sh.enqueue(s.pty, bytes, limit) }
+    match queued {
+        .Written => {}
+        .Queued => s.io.poke(),
+        .Exited => fail std.os.Errno { code: std.os.EPIPE },
+        .Full => fail std.os.Errno { code: std.os.EAGAIN },
+    }
+}
+
+@derive(Copy)
+enum Queued { Written, Queued, Exited, Full }
+
+priv fn Shared.enqueue(s: Shared, pty: std.sync.Shared<engine.pty.Pty>, bytes: [u8], limit: u64) -> Queued needs { std.os.Libc } {
+    s.pending.with { mut p => s.enqueue_locked(mut p, pty, bytes, limit) }
+}
+
+priv fn Shared.enqueue_locked(s: Shared, mut p: Pending, pty: std.sync.Shared<engine.pty.Pty>, bytes: [u8], limit: u64) -> Queued needs { std.os.Libc } {
+    if s.exit.load(.Acquire) != RUNNING { return .Exited }
+    if bytes.len() > limit.saturating_sub(p.len()) { return .Full }
+    let written: u64 = if p.len() == 0 { pty.with { pty => write_some(pty, bytes) } } else { 0 }
+    if written == bytes.len() { return .Written }
+    p.push(bytes[written..])
+    .Queued
+}
+
+/// Resizes the terminal grid, then the pty (`SIGWINCH`) to the grid's size,
+/// which is clamped to `Terminal.MAX_SIZE`.
+pub fn Session.resize(s: Session, cols: u16, rows: u16, px_w: u16, px_h: u16) needs { Sys, engine.pty.Sys, std.os.Libc } fails { std.os.Errno } {
+    s.resize_lock.with_try { mut _held => s.resize_locked(cols, rows, px_w, px_h)? }
+}
+
+priv fn Session.resize_locked(s: Session, cols: u16, rows: u16, px_w: u16, px_h: u16) needs { Sys, engine.pty.Sys, std.os.Libc } fails { std.os.Errno } {
+    let seen = s.shared.with { sh => sh.resize_terminal(cols, rows) }
+    s.after(.None, seen.poke)
+    let resized = s.pty.with { pty => try pty.resize(seen.result.0, seen.result.1, px_w, px_h) }
+    if resized is .Err(e) { fail e }
+    // An in-band size report (mode 2048) follows the resize the pty now has.
+    s.after(seen.reply, false)
+}
+
+priv fn Shared.resize_terminal(s: Shared, cols: u16, rows: u16) -> Look<(u16, u16)> needs { Sys } {
+    s.screen.with { mut screen => s.resize_locked(mut screen, cols, rows) }
+}
+
+priv fn Shared.resize_locked(s: Shared, mut screen: Screen, cols: u16, rows: u16) -> Look<(u16, u16)> needs { Sys } {
+    screen.terminal.resize(cols, rows)
+    let size = (screen.terminal.cols(), screen.terminal.rows())
+    s.observe(.Resize { cols: size.0, rows: size.1 })
+    let poke = screen.compaction_due()
+    Look { result: size, reply: screen.terminal.take_output(), poke }
+}
+
+/// After the caller read or resized the terminal, which may leave unpacked lines to pack:
+/// whether the IO thread must wake up to pack them. Once it has stopped (the child
+/// exited, its scrollback already packed), they are packed here.
+priv fn Screen.compaction_due(mut s: Screen) -> bool {
+    if s.finished {
+        let _ = s.terminal.compact(std.u64.MAX)
+        return false
+    }
+    s.compaction.arm(s.terminal)
+}
+
+/// `false` once the child has exited and its output has been fed to the terminal.
+pub fn Session.is_alive(s: Session) -> bool { s.exit_status() is .None }
+
+pub fn Session.exit_status(s: Session) -> Option<engine.pty.ExitStatus> {
+    let raw = s.shared.with { sh => sh.exit.load(.Acquire) }
+    if raw == RUNNING { .None } else { .Some(engine.pty.ExitStatus.from_raw(raw.to_i32())) }
+}
+
+pub fn Session.pid(s: Session) -> u32 { s.pty.with { pty => pty.pid() } }
+
+/// The process group in the foreground of the terminal: `pid()` while the shell waits at
+/// a prompt, another while a program it started runs. `.None` where the platform can't say.
+pub fn Session.foreground_pid(s: Session) -> Option<u32> needs { engine.pty.Sys } { s.pty.with { pty => pty.foreground_pid() } }
+
+/// Stops the IO thread. No callback runs after this returns; until then `wake` may still use the
+/// session. Not from inside `wake` or the tap, which run on the thread this waits for.
+pub fn Session.stop(s: Session) needs { std.os.Libc, engine.thread.Sys } {
+    s.shared.with { sh => sh.shutdown.store(true, .Release) }
+    s.io.stop()
+}
+
+/// Rust's `Drop`: [`Session.stop`], then hangs up the child and frees the terminal.
+pub fn Session.close(move s: Session) needs { engine.pty.Sys, std.os.Libc, engine.thread.Sys } {
+    s.stop()
+    let Session { resize_lock, shared, pty, io } = move s
+    io.close()
+    let _ = std.sync.Mutex.into_inner(move resize_lock)
+    release_pty(move pty)
+    release_shared(move shared)
+}
+
+/// Feeds child output to the terminal and fires the wake if it is armed. Returns whether the
+/// IO side has new work: a reply the terminal queued in `pending`, or packing to wait for.
+pub fn feed(shared: Shared, bytes: [u8], wake: engine.callback.Callback) -> bool needs { Sys, engine.callback.Sys, engine.image.file.Sys } {
+    if shared.tapped.load(.Acquire) { shared.tap.with { mut tap => call_tap(tap, bytes) } }
+    let work = shared.pump(bytes)
+    shared.fire(wake)
+    work
+}
+
+/// Feeds `bytes`, and reads and decodes the images the terminal waits for.
+priv fn Shared.pump(shared: Shared, bytes: [u8]) -> bool needs { Sys, engine.image.file.Sys } {
+    let at: u64 = 0
+    loop {
+        let part = shared.screen.with { mut screen => shared.feed_locked(mut screen, bytes, at) }
+        match move part {
+            // Decoded without the lock, so a large image does not hold up the renderer.
+            .Upload { taken, upload } => {
+                at = taken
+                shared.commit_upload(upload.prepare())
+            }
+            .Done { reply, pack } => return shared.queue_reply(reply) || pack,
+        }
+    }
+}
+
+/// Reads the images a caller of [`Session.with_terminal`] left. Returns as [`feed`] does.
+pub fn read_images(shared: Shared, wake: engine.callback.Callback) -> bool needs { Sys, engine.callback.Sys, engine.image.file.Sys } {
+    if !shared.screen.with({ mut s => s.terminal.wants_image_files() }) { return false }
+    let work = shared.pump(b"")
+    shared.fire(wake)
+    work
+}
+
+priv fn call_tap(tap: Option<OutputTap>, bytes: [u8]) needs { Sys } {
+    if tap is .Some(tap) { Sys.tap(tap.f, tap.data, bytes) }
+}
+
+/// Wakes the consumer unless it has not looked since the last wake.
+priv fn Shared.fire(s: Shared, wake: engine.callback.Callback) needs { engine.callback.Sys } {
+    if !s.woken.swap(true, .AcqRel) { wake.fire() }
+}
+
+enum Fed {
+    /// An image to decode after `bytes[..taken]`.
+    Upload { taken: u64, upload: engine.image.Decode },
+    Done { reply: Option<Vec<u8>>, pack: bool },
+}
+
+priv fn Shared.commit_upload(s: Shared, move decoded: engine.image.Decoded) {
+    // The closure cannot move a local of ours, but it can open a box.
+    let handle = std.hot.box_new<engine.image.Decoded>(move decoded)
+    s.screen.with { mut screen =>
+        screen.terminal.commit_upload(std.hot.box_into_inner<engine.image.Decoded>(handle))
+        screen.resync = true
+    }
+}
+
+/// Feeds `bytes[from..]` up to the next image that decodes outside the lock.
+priv fn Shared.feed_locked(s: Shared, mut screen: Screen, bytes: [u8], from: u64) -> Fed needs { Sys } {
+    let at = from
+    while at < bytes.len() || screen.resync || screen.terminal.wants_image_files() {
+        let (taken, upload) = screen.terminal.feed_part(bytes[at..], true)
+        let start = at
+        at += taken
+        match move upload {
+            .Some(upload) => return .Upload { taken: at, upload: move upload },
+            .None => {}
+        }
+        if screen.terminal.took_image_file() || screen.resync {
+            screen.resync = false
+            s.observe(.Checkpoint)
+        } else if taken > 0 {
+            s.observe(.Output(bytes[start..at]))
+        }
+    }
+    .Done { reply: screen.terminal.take_output(), pack: screen.compaction.fed(screen.terminal) }
+}
+
+/// Shows a held synchronized update (mode 2026) whose deadline passed, queues the replies it
+/// caused and wakes. Returns whether there are replies to send.
+pub fn commit_sync(shared: Shared, wake: engine.callback.Callback) -> bool needs { Sys, engine.callback.Sys, engine.image.file.Sys } {
+    let done = shared.screen.with { mut screen => shared.commit_locked(mut screen) }
+    if !done.committed { return false }
+    let replied = shared.queue_reply(done.reply)
+    if done.files && shared.pump(b"") { replied = true }
+    shared.fire(wake)
+    replied
+}
+
+/// Queues what the terminal answers the child. Whether there is something to send.
+priv fn Shared.queue_reply(s: Shared, reply: Option<Vec<u8>>) -> bool {
+    let .Some(bytes) = reply else { return false }
+    s.pending.with { mut p => p.reply(bytes) }
+    true
+}
+
+/// `files`: the update stopped at an image file.
+struct Commit { committed: bool, reply: Option<Vec<u8>> = .None, files: bool = false }
+
+priv fn Shared.commit_locked(s: Shared, mut screen: Screen) -> Commit needs { Sys } {
+    if !screen.terminal.commit_sync_if_due(engine.time.Instant.now()) { return Commit { committed: false } }
+    let files = screen.terminal.wants_image_files()
+    if files { screen.resync = true } else { s.observe(if screen.terminal.took_image_file() { .Checkpoint } else { .Flush }) }
+    Commit { committed: true, reply: screen.terminal.take_output(), files }
+}
+
+/// How long until a held synchronized update must be shown; `.None` while none is held.
+priv fn sync_timeout(t: engine.terminal.Terminal) -> Option<u64> {
+    match t.sync_deadline() {
+        .Some(at) => .Some(at.since(engine.time.Instant.now())),
+        .None => .None,
+    }
+}
+
+/// How long the IO thread may sleep without output: until a held update's deadline, or one
+/// quiet wait while scrollback waits to be packed; without a timeout otherwise.
+pub fn io_timeout(shared: Shared) -> Option<u64> { shared.screen.with { mut s => s.timeout() } }
+
+priv fn Screen.timeout(s: Screen) -> Option<u64> {
+    let sync = sync_timeout(s.terminal)
+    let quiet = s.compaction.timeout()
+    if sync is .Some(a) && quiet is .Some(b) { return .Some(std.num.min(a, b)) }
+    if sync is .Some(_) { sync } else { quiet }
+}
+
+/// Packs what is left of the scrollback, publishes the exit (after all output has been fed)
+/// and wakes one last time.
+pub fn finish(shared: Shared, status: engine.pty.ExitStatus, wake: engine.callback.Callback) needs { Sys, engine.callback.Sys, engine.image.file.Sys } {
+    while shared.screen.with({ mut s => s.terminal.compact(BATCH) }) {}
+    // An unfinished update may stop at an image file.
+    while shared.screen.with({ mut s => shared.program_exited(mut s) }) { let _ = shared.pump(b"") }
+    shared.exit.store(status.raw.to_i64() & 0xffff_ffff, .Release)
+    shared.pending.with { mut p => p = Pending {} }
+    shared.woken.store(true, .Release)
+    wake.fire()
+}
+
+/// Whether an image is still to be read.
+priv fn Shared.program_exited(s: Shared, mut screen: Screen) -> bool needs { Sys } {
+    screen.terminal.program_exited()
+    if screen.terminal.wants_image_files() { return true }
+    screen.finished = true
+    s.observe(.Checkpoint)
+    false
+}
+
+/// When old scrollback is packed: on the IO thread, once two [`QUIET`] waits in a
+/// row passed without output, [`BATCH`] lines per terminal lock. Changed only
+/// under the terminal lock.
+@derive(Copy)
+pub struct Compaction { state: u8 = NONE }
+
+const QUIET: u64 = 1_000_000
+const BATCH: u64 = 1024
+/// No work (the default).
+const NONE: u8 = 0
+/// Work waits; output (or the caller) touched the terminal since the last quiet wait.
+const BUSY: u8 = 1
+/// Work waits; the last wait passed without output.
+const STILL: u8 = 2
+
+/// Notes output fed to `terminal`; true when no work waited before, so an IO thread
+/// sleeping without a timeout must wake up to start waiting for quiet.
+priv fn Compaction.fed(mut c: Compaction, t: engine.terminal.Terminal) -> bool {
+    t.needs_compaction() && std.mem.replace(mut c.state, BUSY) == NONE
+}
+
+/// Notes work the caller left in the terminal; true when the IO thread must wake up to
+/// start waiting for quiet.
+priv fn Compaction.arm(mut c: Compaction, t: engine.terminal.Terminal) -> bool {
+    if c.state != NONE || !t.needs_compaction() { return false }
+    c.state = BUSY
+    true
+}
+
+/// How long the IO thread may sleep without output: forever unless work waits.
+pub fn Compaction.timeout(c: Compaction) -> Option<u64> { if c.state != NONE { .Some(QUIET) } else { .None } }
+
+/// A [`QUIET`] wait passed without output: packs a batch if the one before did too.
+pub fn quiet(shared: Shared, wake: engine.callback.Callback) needs { Sys, engine.callback.Sys } {
+    if shared.screen.with({ mut s => shared.quiet_locked(mut s) }) { shared.fire(wake) }
+}
+
+/// Whether packing ended and an observer was told.
+priv fn Shared.quiet_locked(s: Shared, mut screen: Screen) -> bool needs { Sys } {
+    if screen.compaction.state == BUSY { screen.compaction.state = STILL; return false }
+    if screen.compaction.state != STILL || screen.terminal.compact(BATCH) { return false }
+    screen.compaction.state = NONE
+    s.observe(.Compact)
+    s.observer is .Some(_)
+}

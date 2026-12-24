@@ -1,0 +1,483 @@
+namespace engine.session
+
+const TIMEOUT: u64 = 10_000_000_000
+
+/// Everything a session needs. Tests in other namespaces provide it too.
+pub layer Live = { engine.pty.Live, Sys, engine.callback.Sys, engine.image.file.Sys, TestSys }
+
+extern service TestSys {
+    @c_symbol("termy_engine_test_session_wake") fn wake() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("termy_engine_test_session_tap") fn tap_fn() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, [u8]) -> ()>;
+    @c_symbol("termy_engine_test_session_observe")
+    fn observe_fn() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, u32, u16, u16, [u8]) -> ()>;
+}
+
+/// The wakes a session sent, `mpsc::channel` in Rust.
+pub struct Wakes { channel: std.sync.Shared<std.sync.Channel<()>>, handle: u64 }
+
+priv fn release_channel(move c: std.sync.Shared<std.sync.Channel<()>>) {
+    std.sync.Shared.release_with<std.sync.Channel<()>>(move c) { move c => std.sync.Channel.release(move c) }
+}
+
+pub fn Wakes.new() -> Wakes {
+    let channel = std.sync.Shared.new(std.sync.Channel.unbounded<()>())
+    let handle = match move std.hot.try_box_new_shared(channel.share()) {
+        .Ok(handle) => handle,
+        .Err(c) => { release_channel(move c); 0 }
+    }
+    Wakes { channel: move channel, handle }
+}
+
+pub fn Wakes.callback(w: Wakes) -> engine.callback.Callback needs { TestSys } { engine.callback.Callback { f: TestSys.wake(), data: w.handle } }
+
+/// Whether a wake came within `timeout` nanoseconds.
+pub fn Wakes.next(w: Wakes, timeout: u64) -> bool { w.channel.with { c => c.recv_timeout(timeout) is .Ok(_) } }
+
+pub fn Wakes.close(move w: Wakes) {
+    let Wakes { channel, handle } = move w
+    release_channel(move std.hot.box_into_inner<std.sync.Shared<std.sync.Channel<()>>>(handle))
+    release_channel(move channel)
+}
+
+@c_fn("termy_engine_test_session_wake")
+pub fn on_wake(data: Option<std.ffi.Ptr<u8>>) {
+    let handle = engine.callback.handle(data)
+    if handle != 0 { std.hot.with_box<std.sync.Shared<std.sync.Channel<()>>, ()>(handle) { c => signal(c) } }
+}
+
+priv fn signal(c: std.sync.Shared<std.sync.Channel<()>>) { c.with { c => { let _ = c.try_send(()) } } }
+
+/// Bytes a callback collects.
+struct Seen { bytes: std.sync.Shared<std.sync.Mutex<Vec<u8>>>, handle: u64 }
+
+priv fn Seen.new() -> Seen {
+    let bytes = std.sync.Shared.new_mutex<Vec<u8>>([])
+    let handle = match move std.hot.try_box_new_shared(bytes.share()) {
+        .Ok(handle) => handle,
+        .Err(b) => { std.sync.Shared.release_mutex(move b); 0 }
+    }
+    Seen { bytes: move bytes, handle }
+}
+
+priv fn Seen.text(s: Seen) -> str { std.sync.Shared.with_mutex(s.bytes) { mut b => std.text.from_utf8_lossy(b) } }
+
+priv fn Seen.tap(s: Seen) -> OutputTap needs { TestSys } { OutputTap { f: TestSys.tap_fn(), data: s.handle } }
+
+priv fn Seen.close(move s: Seen) {
+    let Seen { bytes, handle } = move s
+    std.sync.Shared.release_mutex(move std.hot.box_into_inner<std.sync.Shared<std.sync.Mutex<Vec<u8>>>>(handle))
+    std.sync.Shared.release_mutex(move bytes)
+}
+
+priv fn add(handle: u64, bytes: [u8]) {
+    std.hot.with_box<std.sync.Shared<std.sync.Mutex<Vec<u8>>>, ()>(handle) { s => append(s, bytes) }
+}
+
+priv fn append(s: std.sync.Shared<std.sync.Mutex<Vec<u8>>>, bytes: [u8]) { std.sync.Shared.with_mutex(s) { mut b => b.push_bytes(bytes) } }
+
+@c_fn("termy_engine_test_session_tap")
+pub fn on_output(data: Option<std.ffi.Ptr<u8>>, bytes: [u8]) { add(engine.callback.handle(data), bytes) }
+
+@c_fn("termy_engine_test_session_observe")
+pub fn on_update(data: Option<std.ffi.Ptr<u8>>, kind: u32, cols: u16, rows: u16, bytes: [u8]) {
+    let handle = engine.callback.handle(data)
+    match Update.from_parts(kind, cols, rows, bytes) {
+        .Output(bytes) => add(handle, bytes),
+        .Resize { cols, rows } => add(handle, "<resize $cols $rows>"),
+        .Flush => add(handle, "<flush>"),
+        .Compact => add(handle, "<compact>"),
+        .Checkpoint => add(handle, "<checkpoint>"),
+    }
+}
+
+priv fn sh_options(script: str, cols: u16, rows: u16) -> SessionOptions {
+    SessionOptions {
+        pty: engine.pty.PtyOptions { program: .Some("/bin/sh"), args: ["-c", script.clone()], cols, rows, ..engine.pty.PtyOptions {} },
+        terminal: engine.terminal.TerminalOptions { cols, rows, scrollback_lines: 1000, sip: engine.intern.fixed_key() },
+    }
+}
+
+/// A session and its wakes, closed in that order.
+struct Run { session: Session, wakes: Wakes }
+
+priv fn run_options(move opts: SessionOptions, kernel_exit_fd: bool) -> Run needs { TestSys, Sys, engine.pty.Sys, std.os.Libc, engine.thread.Sys, std.sys.Env, std.sys.Fs } fails { std.os.Errno } {
+    let wakes = Wakes.new()
+    let session = Session.start(move opts, wakes.callback(), .None, kernel_exit_fd) catch {
+        std.os.Errno { code } => {
+            wakes.close()
+            fail std.os.Errno { code }
+        }
+    }
+    Run { session: move session, wakes: move wakes }
+}
+
+priv fn sh(script: str, cols: u16, rows: u16) -> Run needs { TestSys, Sys, engine.pty.Sys, std.os.Libc, engine.thread.Sys, std.sys.Env, std.sys.Fs } fails { std.os.Errno } {
+    run_options(sh_options(script, cols, rows), true)?
+}
+
+priv fn Run.close(move r: Run) needs { engine.pty.Sys, std.os.Libc, engine.thread.Sys } {
+    let Run { session, wakes } = move r
+    session.close()
+    wakes.close()
+}
+
+/// Rust's `HOT_HISTORY` under `cfg!(test)`.
+priv fn Run.keep_little_unpacked(r: Run) needs { std.os.Libc } { r.session.with_terminal { mut t => t.grid.hot_history = 6 } }
+
+priv fn Run.text(r: Run) -> str needs { std.os.Libc } { r.session.with_terminal { mut t => t.text() } }
+
+/// Consumes wakes until the screen contains `needle` or the child has exited, re-arming the wake
+/// each time. Returns the screen; an empty one after the timeout.
+priv fn Run.wait_for(r: Run, needle: str) -> str needs { std.os.Libc } { r.wait_until(.Some(needle.clone())) }
+
+/// Consumes wakes until the child has exited; returns the final screen.
+priv fn Run.wait_for_exit(r: Run) -> str needs { std.os.Libc } { r.wait_until(.None) }
+
+priv fn Run.wait_until(r: Run, needle: Option<str>) -> str needs { std.os.Libc } {
+    let deadline = engine.time.Instant.now().plus(TIMEOUT)
+    loop {
+        // Exit is published only after all output is fed, so reading it before the screen
+        // guarantees the screen is final when `exited` is true.
+        let exited = !r.session.is_alive()
+        let text = r.text()
+        match needle {
+            .Some(needle) => if text.contains(needle) { return text },
+            .None => if exited { return text },
+        }
+        if !r.wakes.next(deadline.since(engine.time.Instant.now())) { return "timed out" }
+    }
+}
+
+test "runs a shell and sees it exit" {
+    provide { Live } {
+        let r = sh("exec /bin/sh", 80, 24)?
+        defer r.close()
+        r.session.write(b"printf 'hello\\n'; exit 7\n")
+        let text = r.wait_for_exit()
+        assert [l.clone() for l in text.lines() if l.ends_with("hello") && !l.contains("printf")].len() > 0
+        assert r.session.exit_status() == .Some(engine.pty.ExitStatus.from_raw(7 << 8))
+        r.session.write(b"ignored after exit")
+    }
+}
+
+test "wakes are coalesced until consumed" {
+    provide { Live } {
+        let r = sh("i=0; while [ $$i -lt 3000 ]; do echo line $$i; i=$$((i+1)); done", 80, 24)?
+        defer r.close()
+        // Never touching the terminal leaves the first wake unconsumed: only it and the exit wake
+        // fire, and the exit status is published before the exit wake.
+        assert r.wakes.next(TIMEOUT) && r.wakes.next(TIMEOUT)
+        assert !r.session.is_alive()
+        assert !r.wakes.next(50_000_000)
+        assert r.text().contains("line 2999")
+    }
+}
+
+test "an unfinished update is visible when exit is published" {
+    provide { Live } {
+        let r = sh("printf '\\033[?2026hfinished'", 80, 24)?
+        defer r.close()
+        assert r.wait_for_exit().contains("finished")
+        assert !r.session.with_terminal { mut t => t.synchronized_output() }
+    }
+}
+
+priv fn resize_often(s: Session, n: u16) -> bool needs { Sys, engine.pty.Sys, std.os.Libc } {
+    for i in 0..12u16 { s.resize(80 + n, 24 + i, 0, 0) catch { std.os.Errno { .. } => return false } }
+    true
+}
+
+test "concurrent resizes leave the child and screen at the same size" {
+    provide { Live, std.tasks.PoolTasks } {
+        let r = sh("read _; stty size", 80, 24)?
+        defer r.close()
+        let ok = scope {
+            let a = fork { resize_often(r.session, 0) }
+            let b = fork { resize_often(r.session, 1) }
+            let c = fork { resize_often(r.session, 2) }
+            let d = fork { resize_often(r.session, 3) }
+            [a.join_ok(), b.join_ok(), c.join_ok(), d.join_ok()]
+        }
+        assert ok == [true, true, true, true]
+        let expected = r.session.with_terminal { mut t => "${t.rows()} ${t.cols()}" }
+        r.session.write(b"\n")
+        assert r.wait_for_exit().contains(expected)
+    }
+}
+
+test "resize updates terminal and child" {
+    provide { Live } {
+        let r = sh("read _; stty size; read _", 80, 24)?
+        defer r.close()
+        r.session.resize(100, 40, 0, 0)?
+        assert r.session.with_terminal { mut t => (t.cols(), t.rows()) } == (100, 40)
+        r.session.write(b"\n")
+        assert r.wait_for("40 100").contains("40 100")
+        r.session.write(b"\n")
+        let _ = r.wait_for_exit()
+        assert !r.session.is_alive()
+    }
+}
+
+test "terminal replies reach the child" {
+    provide { Live } {
+        let r = sh("stty raw -echo; printf '\\033[6n'; r=$$(dd bs=1 count=6 2>/dev/null); stty sane; printf '%s' \"$$r\" | od -An -c", 80, 24)?
+        defer r.close()
+        assert r.wait_for_exit().contains("[   1   ;   1   R")
+    }
+}
+
+test "large writes do not block the caller" {
+    provide { Live } {
+        let len: u64 = 256 * 1024
+        let dir = std.r#test.TempDir.with_prefix("termy-session-gate")?
+        defer dir.close_quiet()
+        let fifo = "${dir.path()}/gate"
+        let r = sh("mkfifo '$fifo' && stty -echo && echo ready && cat '$fifo' && head -c $len >/dev/null && echo done", 80, 24)?
+        defer r.close()
+        assert r.wait_for("ready").contains("ready")
+
+        // The child reads nothing until the gate opens, so the pty buffer (a few KiB) fills up
+        // and the rest of the 256 KiB has to be queued without blocking the writer.
+        let line: Vec<u8> = Vec.filled(99, 'a')
+        let start = engine.time.Instant.now()
+        for _ in 0..len / 100 {
+            r.session.write(line)
+            r.session.write(b"\n")
+        }
+        for _ in 0..len % 100 { r.session.write(b"\n") }
+        assert engine.time.Instant.now().since(start) < TIMEOUT
+        assert r.session.shared.with({ s => s.pending.with { mut p => p.len() } }) > 0
+
+        std.sys.Fs.close_quiet(std.os.from_raw(std.os.Libc.open(fifo, std.os.O_WRONLY, 0)?))
+        let text = r.wait_for_exit()
+        assert text.contains("done")
+        assert r.session.exit_status() == .Some(engine.pty.ExitStatus.from_raw(0))
+    }
+}
+
+test "close stops a running session" {
+    provide { Live } {
+        let r = sh("echo up; sleep 30", 80, 24)?
+        let up = r.wait_for("up")
+        let start = engine.time.Instant.now()
+        r.close()
+        assert up.contains("up") && engine.time.Instant.now().since(start) < TIMEOUT
+    }
+}
+
+/// The threads of this process named like the IO thread.
+priv fn io_threads() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list("/proc/self/task")? {
+        let comm = std.sys.Fs.read_text("/proc/self/task/${e.name}/comm") ?? ""
+        if comm == "termy-io\n" { out.push(e.name.clone()) }
+    }
+    out
+}
+
+/// Nanoseconds of CPU time a thread has used.
+priv fn cpu_time(tid: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.NotFound } {
+    let stat = std.sys.Fs.read_text("/proc/self/task/$tid/schedstat")?
+    std.num.parse_u64(stat.split(" ").get(0)?) ?? std.u64.MAX
+}
+
+test "idle io thread uses no cpu" {
+    provide { Live } {
+        if !std.os.linux() { return }
+        let others = io_threads()?
+        let r = sh("echo ready; sleep 30", 80, 24)?
+        defer r.close()
+        assert r.wait_for("ready").contains("ready")
+        let ours = [t.clone() for t in io_threads()? if !others.contains(t)]
+        assert ours.len() == 1
+        std.sys.Clock.sleep(std.time.millis(20))
+        let before = cpu_time(ours[0])?
+        std.sys.Clock.sleep(std.time.millis(500))
+        assert cpu_time(ours[0])? - before < 2_000_000
+    }
+}
+
+test "replies to a child that never reads are bounded" {
+    provide { Live } {
+        let shared = std.sync.Shared.new(Shared.new(engine.terminal.Terminal.new(engine.terminal.TerminalOptions { sip: engine.intern.fixed_key() }), .None))
+        defer release_shared(move shared)
+        let queries: Vec<u8> = []
+        for _ in 0..16 * 1024u64 { queries.push_bytes(b"\x1b[6n") }
+        let wake = engine.callback.Callback { f: TestSys.wake(), data: 0 }
+        for _ in 0..300u64 { let _ = shared.with { s => feed(s, queries, wake) } }
+        let pending = shared.with { s => s.pending.with { mut p => p.len() } }
+        assert pending >= MAX_PENDING_REPLIES - 200 * 1024 && pending <= MAX_PENDING_REPLIES
+    }
+}
+
+/// Whether the child was alive, close returned at once and the child was killed after it.
+priv fn close_kills(script: str, kernel_exit_fd: bool) -> (bool, bool, bool) needs { TestSys, Sys, engine.pty.Sys, std.os.Libc, engine.thread.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.os.Errno } {
+    let r = run_options(sh_options(script, 80, 24), kernel_exit_fd)?
+    let ready = r.wait_for("ready").contains("ready")
+    std.sys.Clock.sleep(std.time.millis(200))
+    let alive = ready && r.session.is_alive()
+    let pid = r.session.pid().to_i32()
+    let start = engine.time.Instant.now()
+    r.close()
+    let quick = engine.time.Instant.now().since(start) < 200_000_000
+    (alive, quick, engine.pty.gone_within(pid, 3_500_000_000))
+}
+
+test "close kills a child that ignores sighup" {
+    provide { Live } { assert close_kills("trap '' HUP; echo ready; sleep 100", true)? == (true, true, true) }
+}
+
+test "close kills a child that ignores sighup without kernel exit fd" {
+    provide { Live } { assert close_kills("trap '' HUP; echo ready; sleep 100", false)? == (true, true, true) }
+}
+
+/// A child that closes its tty but keeps running is still alive: master EOF is not exit, and
+/// closing the session does not wait for it.
+test "child that closes its tty without kernel exit fd" {
+    provide { Live } {
+        assert close_kills("trap '' HUP; echo ready; exec 0<&- 1>&- 2>&-; sleep 100", false)? == (true, true, true)
+    }
+}
+
+test "spawn clamps the size and the pty follows the grid" {
+    provide { Live } {
+        let opts = sh_options("stty size", 80, 24)
+        opts.terminal.cols = 10_000
+        opts.terminal.rows = 3
+        let r = run_options(move opts, true)?
+        defer r.close()
+        let max = engine.terminal.Terminal.MAX_SIZE
+        assert r.session.with_terminal { mut t => (t.cols(), t.rows()) } == (max, 3)
+        assert r.wait_for_exit().contains("3 $max")
+    }
+}
+
+test "clipboard read answered through with terminal reaches the child" {
+    provide { Live } {
+        let opts = sh_options("stty raw -echo; printf '\\033]52;c;?\\007'; r=$$(dd bs=1 count=12 2>/dev/null); stty sane; printf '%s' \"$$r\" | od -An -c", 80, 24)
+        opts.terminal.clipboard = engine.terminal.ClipboardPolicy { read: .Ask, write: true }
+        let r = run_options(move opts, true)?
+        defer r.close()
+        while r.session.with_terminal({ mut t => t.pending_clipboard_read() is .None }) { assert r.wakes.next(TIMEOUT) }
+        assert r.session.with_terminal { mut t => t.answer_clipboard_read(.Some(b"hi")) }
+        assert r.wait_for_exit().contains("a   G   k   =")
+    }
+}
+
+test "exit drops working status records" {
+    provide { Live } {
+        let r = sh("printf '\\033]7501;state=working\\033\\\\\\033]7501;state=done:id=x\\033\\\\ok'", 20, 3)?
+        defer r.close()
+        let _ = r.wait_for_exit()
+        let ids = r.session.with_terminal { mut t => [s.id().to_owned() for s in t.program_status().records()] }
+        assert ids == ["x"]
+    }
+}
+
+test "resize sends the in band size report" {
+    provide { Live } {
+        let r = sh("stty raw -echo; printf '\\033[?2048h'; a=$$(dd bs=1 count=15 2>/dev/null); printf ready; b=$$(dd bs=1 count=16 2>/dev/null); stty sane; printf '%s' \"$$b\" | od -An -c", 80, 24)?
+        defer r.close()
+        assert r.wait_for("ready").contains("ready")
+        r.session.resize(100, 30, 0, 0)?
+        assert r.wait_for_exit().contains("4   8   ;   3   0   ;   1   0   0   ;   0   ;   0   t")
+    }
+}
+
+test "a held update shows after its timeout without more output" {
+    provide { Live } {
+        // The program begins a synchronized update and goes quiet: the IO thread must wake on
+        // the update's deadline and show it.
+        let r = sh("printf 'before\\033[?2026hheld'; sleep 3", 80, 5)?
+        defer r.close()
+        let started = engine.time.Instant.now()
+        assert r.wait_for("held").contains("beforeheld")
+        assert engine.time.Instant.now().since(started) < 2_000_000_000
+        assert !r.session.with_terminal { mut t => t.synchronized_output() }
+    }
+}
+
+priv fn row_text(t: engine.terminal.Terminal, line: u64) -> str {
+    let text = ""
+    let .Some(row) = t.line_row(line) else { return text }
+    for cell in row.cells() { if cell.char() is .Some(c) { std.text.push_scalar(mut text, c) } }
+    text
+}
+
+test "quiet output gets its scrollback packed then the io thread sleeps" {
+    provide { Live } {
+        let r = sh("seq 1 500; printf 'done\\n'; exec sleep 30", 20, 5)?
+        defer r.close()
+        r.keep_little_unpacked()
+        assert r.wait_for("done").contains("done")
+        let deadline = engine.time.Instant.now().plus(TIMEOUT)
+        while r.session.with_terminal({ mut t => t.needs_compaction() }) {
+            assert engine.time.Instant.now() < deadline
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert r.session.shared.with { s => io_timeout(s) } is .None
+        assert r.session.with_terminal { mut t => t.cold_lines() } > 400
+        let (first, later) = r.session.with_terminal { mut t => (row_text(t, t.lines().0), row_text(t, t.lines().0 + 249)) }
+        assert first == "1" && later == "250"
+    }
+}
+
+test "an exited child leaves its scrollback packed" {
+    provide { Live } {
+        let r = sh("seq 1 500", 20, 5)?
+        defer r.close()
+        r.keep_little_unpacked()
+        let _ = r.wait_for_exit()
+        assert !r.session.with_terminal { mut t => t.needs_compaction() }
+        assert r.session.with_terminal { mut t => t.cold_lines() } > 400
+    }
+}
+
+test "an output tap sees the raw bytes" {
+    provide { Live } {
+        let r = sh("read _; printf '\\033[1mbold\\033[m tapped\\n'; read _; printf 'second\\n'; read _; printf 'last'", 40, 5)?
+        defer r.close()
+        let seen = Seen.new()
+        defer seen.close()
+        let next = Seen.new()
+        defer next.close()
+        // Nothing may run once what it writes to is gone.
+        defer r.session.set_output_tap(.None)
+        r.session.set_output_tap(.Some(seen.tap()))
+        r.session.write(b"\n")
+        assert r.wait_for("tapped").contains("tapped")
+        assert seen.text().contains("\x1b[1mbold\x1b[m tapped")
+        let before = seen.text()
+        r.session.set_output_tap(.Some(next.tap()))
+        r.session.write(b"\n")
+        assert r.wait_for("second").contains("second")
+        assert seen.text() == before
+        assert next.text().contains("second")
+        r.session.set_output_tap(.None)
+        let kept = next.text()
+        r.session.write(b"\n")
+        assert r.wait_for_exit().contains("last")
+        assert next.text() == kept
+    }
+}
+
+test "an observer sees every change in order" {
+    provide { Live } {
+        let seen = Seen.new()
+        defer seen.close()
+        let wakes = Wakes.new()
+        defer wakes.close()
+        let observer = Observer { f: TestSys.observe_fn(), data: seen.handle }
+        let session = Session.spawn_observed(sh_options("read _; printf hi", 40, 5), wakes.callback(), observer)?
+        let resized = try session.resize(50, 6, 0, 0)
+        session.write(b"\n")
+        while session.is_alive() && wakes.next(TIMEOUT) { session.with_terminal { mut _t => () } }
+        // By view: the session stays usable, and no callback runs any more.
+        session.stop()
+        let alive = session.is_alive()
+        session.close()
+        let text = seen.text()
+        assert resized is .Ok(_) && !alive && text.starts_with("<resize 50 6>") && text.contains("hi") && text.ends_with("<checkpoint>")
+    }
+}
