@@ -1,0 +1,236 @@
+/// Notifications for the embedder, drained with `Terminal.drain_events`.
+namespace engine.terminal
+
+/// Most events queued between drains; the oldest are dropped first.
+const MAX_EVENTS: u64 = 64
+/// Most payload bytes (titles, paths, clipboard data, notifications) queued
+/// between drains; the oldest events are dropped first.
+const MAX_EVENT_BYTES: u64 = 8 << 20
+
+@derive(Eq, Show)
+pub enum Event {
+    /// OSC 0/2, or a title popped with XTWINOPS 23.
+    Title(str),
+    /// BEL.
+    Bell,
+    /// OSC 52 write: put `data` on clipboard `selection` (`'c'` clipboard, `'p'` primary, ...).
+    ClipboardStore { selection: u8, data: Vec<u8> },
+    /// OSC 52 read under `ClipboardRead.Allow`: write `encode_clipboard_reply` with the
+    /// clipboard's contents to the PTY.
+    ClipboardLoad { selection: u8 },
+    /// OSC 52 read under `ClipboardRead.Ask`: ask the user, then call
+    /// `Terminal.answer_clipboard_read` (`Terminal.pending_clipboard_read` has the request).
+    ClipboardReadRequest { selection: u8 },
+    /// OSC 7: the shell's working directory.
+    Cwd(str),
+    /// OSC 9 (body only) or OSC 777 notify: a desktop notification.
+    Notification { title: str, body: str },
+    /// DECCOLM, DECSCPP or XTWINOPS 8 resized the screen to `cols` x `rows`
+    /// (only while DEC private mode 40 allows it). Resize the window and the
+    /// PTY to match, or call `Terminal.resize` with the window's size to undo it.
+    ResizeRequest { cols: u16, rows: u16 },
+    /// OSC 7501 changed the program status records: read them with
+    /// `Terminal.program_status`.
+    ProgramStatus,
+    /// OSC 9;4 changed the progress (also `Terminal.progress`).
+    Progress(Progress),
+    /// OSC 22 changed the pointer shape for the active screen (`.None`: the embedder's
+    /// choice); also on a screen switch that changes it.
+    PointerShape(Option<PointerShape>),
+    /// OSC 99: a kitty desktop notification, complete (all its chunks arrived).
+    DesktopNotification(DesktopNotification),
+    /// OSC 99 `p=close`: close notification `id` if it is still showing.
+    CloseNotification { id: str },
+    /// OSC 99 `p=alive`: answer with `Terminal.answer_notifications_alive(id, ...)`.
+    NotificationsAliveQuery { id: str },
+    /// XTWINOPS or OSC 1337 StealFocus asked for a window operation. Never performed by the
+    /// engine: do it only if your user allows programs to.
+    WindowOp(WindowOp),
+    /// OSC 1337 SetUserVar set user variable `name` (`Terminal.user_var`).
+    UserVar { name: str },
+    /// OSC 1337 RemoteHost: the `user@host` the shell runs on.
+    RemoteHost(str),
+    /// OSC 1337 RequestAttention: bounce the Dock icon (macOS) or flash the taskbar entry.
+    Attention(Attention),
+    /// OSC 1337 SetBadgeFormat: the badge changed (`Terminal.badge`; empty: none).
+    Badge(str),
+    /// OSC 50 (with `SecurityPolicy.allow_font_change`): change the window's font.
+    FontChange(FontRequest),
+    /// OSC 46 (with `SecurityPolicy.allow_log_file`): log to `path` from now on (`.None`:
+    /// the default file).
+    LogFile(Option<str>),
+    /// DEC mode 46 (with `SecurityPolicy.allow_log_file`): start or stop logging everything
+    /// the program writes to the log file.
+    Logging(bool),
+    /// OSC 176 (foot): the application id to use (Wayland `app_id`, X11 `WM_CLASS`); empty
+    /// for the default.
+    AppId(str),
+    /// OSC 5522: a write finished; put `Terminal.take_clipboard_write` on the clipboard.
+    ClipboardWrite,
+    /// OSC 5522: a read waits (`Terminal.pending_clipboard_mime_read`); answer it.
+    ClipboardMimeRead,
+    /// OSC 1337 `File=` without `inline=1`: the program offers the user a file named `name`
+    /// (may be empty), at most 8 MiB like every event's payload. Never save it without asking.
+    FileDownload { name: str, data: Vec<u8> },
+    /// iTerm2's OSC 6 tab color changed (`Terminal.tab_color`; `.None`: the default).
+    TabColor(Option<Rgb>),
+    /// OSC 3008 opened, updated or closed a context (`Terminal.contexts`).
+    Contexts,
+}
+
+/// Events with the same key supersede each other: of titles, bells,
+/// directories, sizes and each selection's clipboard requests only the
+/// latest counts. Notifications have none.
+priv fn Event.supersede_key(e: Event) -> Option<u64> {
+    match e {
+        .Title(_) => .Some(0),
+        .Bell => .Some(1),
+        .Cwd(_) => .Some(2),
+        .ResizeRequest { .. } => .Some(3),
+        .ProgramStatus => .Some(7),
+        .Progress(_) => .Some(5),
+        .PointerShape(_) => .Some(6),
+        .DesktopNotification(_) => .None,
+        .CloseNotification { .. } => .None,
+        .NotificationsAliveQuery { .. } => .None,
+        .WindowOp(_) => .None,
+        .UserVar { .. } => .None,
+        .FileDownload { .. } => .None,
+        .RemoteHost(_) => .Some(8),
+        .Attention(_) => .Some(9),
+        .Badge(_) => .Some(10),
+        .AppId(_) => .Some(11),
+        .LogFile(_) => .Some(12),
+        .Logging(_) => .Some(13),
+        .FontChange(_) => .None,
+        .ClipboardWrite => .Some(14),
+        .ClipboardMimeRead => .Some(15),
+        .TabColor(_) => .Some(16),
+        .Contexts => .Some(17),
+        .ClipboardStore { selection, .. } => .Some(256 + selection.to_u64()),
+        .ClipboardLoad { selection } => .Some(512 + selection.to_u64()),
+        .ClipboardReadRequest { .. } => .Some(4),
+        .Notification { .. } => .None,
+    }
+}
+
+priv fn Event.payload(e: Event) -> u64 {
+    match e {
+        .Title(s) => s.len(),
+        .Cwd(s) => s.len(),
+        .ClipboardStore { data, .. } => data.len(),
+        .Notification { title, body } => title.len() + body.len(),
+        .DesktopNotification(n) => n.title.len() + n.body.len(),
+        .CloseNotification { id } => id.len(),
+        .NotificationsAliveQuery { id } => id.len(),
+        .UserVar { name } => name.len(),
+        .RemoteHost(s) => s.len(),
+        .Badge(s) => s.len(),
+        .AppId(s) => s.len(),
+        .LogFile(path) => if path is .Some(p) { p.len() } else { 0 },
+        .FontChange(request) => if request is .Set { family, .. } { family.len() } else { 0 },
+        .FileDownload { name, data } => name.len() + data.len(),
+        .Bell => 0,
+        .ClipboardLoad { .. } => 0,
+        .ClipboardReadRequest { .. } => 0,
+        .ResizeRequest { .. } => 0,
+        .ProgramStatus => 0,
+        .Progress(_) => 0,
+        .PointerShape(_) => 0,
+        .WindowOp(_) => 0,
+        .Attention(_) => 0,
+        .Logging(_) => 0,
+        .ClipboardWrite => 0,
+        .ClipboardMimeRead => 0,
+        .TabColor(_) => 0,
+        .Contexts => 0,
+    }
+}
+
+/// Events waiting for the embedder, bounded however rarely it drains them:
+/// past `MAX_EVENTS` or `MAX_EVENT_BYTES`, the oldest event that a later
+/// one supersedes is dropped, else the oldest event.
+@derive(Default)
+pub struct Events {
+    queue: Vec<Event> = [],
+    mirrored: bool = false,
+    image_file: bool = false,
+    /// Payload bytes in `queue`.
+    bytes: u64 = 0,
+}
+
+pub fn Events.push(mut e: Events, move event: Event) { if !e.mirrored { e.deliver(move event) } }
+
+pub fn Events.deliver(mut e: Events, move event: Event) {
+    e.bytes += event.payload()
+    e.queue.push(move event)
+    while e.queue.len() > MAX_EVENTS || e.bytes > MAX_EVENT_BYTES {
+        let i = e.oldest_superseded() ?? 0
+        let .Some(dropped) = e.queue.try_remove(i) else { return }
+        e.bytes -= dropped.payload()
+    }
+}
+
+pub fn Events.drain(mut e: Events) -> Vec<Event> {
+    e.bytes = 0
+    std.mem.take(mut e.queue)
+}
+
+priv fn Events.oldest_superseded(e: Events) -> Option<u64> {
+    let seen: [u64; 12] = [0; 12]
+    let oldest: Option<u64> = .None
+    let i = e.queue.len()
+    while i > 0 {
+        i -= 1
+        if e.queue[i].supersede_key() is .Some(key) {
+            let bit = 1u64 << (key % 64)
+            if seen[key / 64] & bit != 0 { oldest = .Some(i) }
+            seen[key / 64] |= bit
+        }
+    }
+    oldest
+}
+
+priv fn event_note(i: u64) -> Event { .Notification { title: "", body: "$i" } }
+
+test "short queues keep every event" {
+    let events = Events {}
+    let all: Vec<Event> = [.Title("a"), .Bell, .Title("b"), .Bell]
+    for event in all { events.push(event.clone()) }
+    assert events.drain() == all
+}
+
+test "full queues drop superseded events then the oldest" {
+    let events = Events {}
+    for i in 0..1000u64 {
+        events.push(.Bell)
+        events.push(.Title("t$i"))
+        events.push(event_note(i))
+    }
+    let kept = events.drain()
+    assert kept.len() == MAX_EVENTS
+    assert kept.count({ e => e.supersede_key() is .Some(_) }) == 2
+    assert kept[MAX_EVENTS - 3] == .Bell
+    assert kept[MAX_EVENTS - 2] == .Title("t999")
+    assert kept[MAX_EVENTS - 1] == event_note(999)
+    assert kept[0] == event_note(1000 - (MAX_EVENTS - 2))
+
+    let path = "/".repeat(1 << 20)
+    for _ in 0..10u64 {
+        events.push(.Cwd(path.clone()))
+        for selection in b"cp" {
+            events.push(.ClipboardStore { selection, data: Vec.filled(3 << 20, 0) })
+        }
+    }
+    assert events.bytes <= MAX_EVENT_BYTES
+    let rest = events.drain()
+    let total: u64 = 0
+    let keys: Vec<u64> = []
+    for e in rest {
+        total += e.payload()
+        if e.supersede_key() is .Some(k) { keys.push(k) }
+    }
+    assert total == 7 << 20
+    assert keys == [2, 256 + 99, 256 + 112]
+    assert events.bytes == 0
+}

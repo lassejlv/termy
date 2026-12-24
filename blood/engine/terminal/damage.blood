@@ -1,0 +1,365 @@
+/// Per-row damage tracking for renderers, with a scroll hint.
+namespace engine.terminal
+
+/// Viewport rows `top..=bottom` moved by `delta` rows since damage was last
+/// cleared: up when positive (what was drawn at row `y` belongs at
+/// `y - delta`), down when negative.
+@derive(Copy, Eq, Show)
+pub struct Scroll { top: u16, bottom: u16, delta: i32 }
+
+/// Viewport rows changed since damage was last cleared.
+///
+/// [`Damage.rows`] lists every row that differs from the last frame,
+/// moved rows included, so redrawing those is always enough. A renderer that
+/// can move pixels can instead apply [`Damage.scroll`] and then redraw only
+/// [`Damage.redraw_rows`]: rows whose content changed and rows the move
+/// exposed.
+pub struct Damage {
+    all: bool,
+    cols: u16,
+    /// Dirty column intervals after replaying the ordered moves. Empty is (MAX,0).
+    spans: Vec<(u16, u16)>,
+    moves: Vec<Scroll>,
+    /// Rows to draw after applying `hint`.
+    redraw: Rows,
+    /// Rows `top..=bottom` that moved; with `redraw`, the rows that differ.
+    moved: Option<(u16, u16)>,
+    /// `scroll` in Rust; the method has that name here.
+    hint: Option<Scroll>,
+    /// Two moves that one hint cannot describe happened: moves are marked as
+    /// changes until cleared.
+    mixed: bool,
+    /// `rows` in Rust.
+    height: u16,
+    /// Row marked last, so repeated marks of one row (every print on it) are free.
+    last: u16,
+}
+
+const NO_SPAN: (u16, u16) = (0xffff, 0)
+/// Most moves kept between frames; one more redraws everything.
+const MAX_MOVES: u64 = 32
+
+impl std.Default for Damage { fn default() -> Self { Damage.new(0, 0) } }
+
+pub fn Damage.new(cols: u16, rows: u16) -> Damage {
+    Damage {
+        cols,
+        spans: Vec.filled(rows.to_u64(), NO_SPAN),
+        moves: Vec.with_capacity(MAX_MOVES),
+        all: true,
+        redraw: Rows.new(rows),
+        moved: .None,
+        hint: .None,
+        mixed: false,
+        height: rows,
+        last: 0xffff,
+    }
+}
+
+/// Replay these viewport moves in order, then repaint the intervals returned
+/// by `changed_columns`. The simpler single-scroll API remains independent.
+pub fn Damage.scrolls(d: Damage) -> [Scroll] {
+    let end = if d.all { 0 } else { d.moves.len() }
+    d.moves.view_of()[0..end]
+}
+
+/// Half-open conservative column span after applying all `scrolls`.
+/// A wide character cut by a write can extend beyond the written range.
+pub fn Damage.changed_columns(d: Damage, y: u16) -> Option<(u16, u16)> {
+    if y.to_u64() >= d.spans.len() { return .None }
+    if d.all { return .Some((0, d.cols)) }
+    let span = d.spans[y.to_u64()]
+    if span.0 < span.1 { .Some(span) } else { .None }
+}
+
+/// Previous frame row whose content can be reused without patching.
+pub fn Damage.source_row(d: Damage, y: u16) -> Option<u16> {
+    if y >= d.height || d.changed_columns(y) is .Some(_) { return .None }
+    let src = y
+    let i = d.scrolls().len()
+    while i > 0 {
+        i -= 1
+        let m = d.moves[i]
+        if src >= m.top && src <= m.bottom { src = (src.to_i32() + m.delta).to_u16() }
+    }
+    .Some(src)
+}
+
+/// Everything must be redrawn (resize, screen switch, palette change, ...).
+@inline
+pub fn Damage.is_all(d: Damage) -> bool { d.all }
+
+pub fn Damage.is_empty(d: Damage) -> bool { !d.all && d.moved is .None && d.redraw.is_empty() }
+
+/// Row `y` differs from the last frame (it changed or moved).
+pub fn Damage.is_dirty(d: Damage, y: u16) -> bool {
+    if d.all || d.redraw.get(y) { return true }
+    let .Some(span) = d.moved else { return false }
+    y >= span.0 && y <= span.1
+}
+
+/// Rows that differ from the last frame in ascending order (every row when
+/// [`Damage.is_all`]).
+pub fn Damage.rows(d: Damage) -> Vec<u16> { [y for y: u16 in 0..d.height if d.is_dirty(y)] }
+
+/// The move to apply to the last frame before drawing [`Damage.redraw_rows`];
+/// `.None` when nothing moved, everything is redrawn, or the moves since the
+/// last frame were not one region scrolled one way.
+pub fn Damage.scroll(d: Damage) -> Option<Scroll> { if d.all { .None } else { d.hint } }
+
+/// Row `y` is one to draw after applying [`Damage.scroll`].
+pub fn Damage.needs_redraw(d: Damage, y: u16) -> bool {
+    d.all || d.redraw.get(y) || (d.hint is .None && d.is_dirty(y))
+}
+
+/// Rows to draw after applying [`Damage.scroll`], ascending; the same as
+/// [`Damage.rows`] when there is no scroll.
+pub fn Damage.redraw_rows(d: Damage) -> Vec<u16> { [y for y: u16 in 0..d.height if d.needs_redraw(y)] }
+
+@inline
+pub fn Damage.mark(mut d: Damage, y: u16) {
+    let cols = d.cols
+    d.mark_span(y, 0, cols)
+}
+
+@inline
+pub fn Damage.mark_span(mut d: Damage, y: u16, start: u16, end: u16) {
+    if d.all { return }
+    let i = y.to_u64()
+    let span = d.spans[i]
+    d.spans[i] = (std.num.min(span.0, start), std.num.max(span.1, end))
+    if y != d.last {
+        d.last = y
+        d.redraw.set(y)
+    }
+}
+
+/// Marks rows `top..=bottom`, clipped to the viewport.
+pub fn Damage.mark_range(mut d: Damage, top: u64, bottom: u64) {
+    if d.height == 0 { return }
+    let y = top
+    while y <= bottom && y < d.height.to_u64() {
+        d.spans[y] = (0, d.cols)
+        y += 1
+    }
+    d.redraw.set_range(top, bottom)
+}
+
+/// Rows `top..=bottom` moved up by `delta` rows (down when negative); the
+/// rows the move exposes are drawn anew.
+@inline
+pub fn Damage.scroll_rows(mut d: Damage, top: u16, bottom: u16, delta: i32) {
+    d.last = 0xffff
+    if d.all || delta == 0 { return }
+    d.scroll_marked(top, bottom, delta)
+}
+
+pub fn Damage.scroll_marked(mut d: Damage, top: u16, bottom: u16, delta: i32) {
+    let height = bottom.to_i32() - top.to_i32() + 1
+    if delta >= height || delta <= -height || d.moves.len() == MAX_MOVES {
+        d.mark_all()
+        return
+    }
+    d.record_move(top, bottom, delta)
+    let total = delta
+    if d.hint is .Some(s) { total += s.delta }
+    let same = if d.moved is .Some(span) { span.0 == top && span.1 == bottom } else { true }
+    if !d.mixed && same && total < height && total > -height {
+        d.redraw.shift(top.to_u64(), bottom.to_u64(), delta)
+        d.moved = .Some((top, bottom))
+        d.hint = if total != 0 { .Some(Scroll { top, bottom, delta: total }) } else { .None }
+    } else {
+        d.unhinted_move(top, bottom)
+    }
+}
+
+priv fn Damage.record_move(mut d: Damage, top: u16, bottom: u16, delta: i32) {
+    let first = top.to_u64()
+    let len = bottom.to_u64() + 1 - first
+    let n = (if delta < 0 { -delta } else { delta }).to_u64()
+    let keep = len - n
+    let open = first
+    if delta > 0 {
+        d.spans.copy_within(first, first + n, keep)
+        open = first + keep
+    } else {
+        d.spans.copy_within(first + n, first, keep)
+    }
+    for i in open..open + n { d.spans[i] = (0, d.cols) }
+    if !d.moves.is_empty() {
+        let i = d.moves.len() - 1
+        let m = d.moves[i]
+        if m.top == top && m.bottom == bottom && (m.delta > 0) == (delta > 0) {
+            // A whole region exposed since the last frame needs no larger move.
+            let height = len.to_i32()
+            d.moves[i].delta = std.num.clamp(m.delta + delta, -height, height)
+            return
+        }
+    }
+    d.moves.push(Scroll { top, bottom, delta })
+}
+
+/// A move one hint cannot describe: everything that moved is drawn anew,
+/// which for the whole viewport is everything (and makes later moves free).
+@cold
+priv fn Damage.unhinted_move(mut d: Damage, top: u16, bottom: u16) {
+    if top == 0 && bottom + 1 == d.height {
+        d.all = true
+        return
+    }
+    if d.moved is .Some(span) { d.redraw.set_range(span.0.to_u64(), span.1.to_u64()) }
+    d.moved = .None
+    d.redraw.set_range(top.to_u64(), bottom.to_u64())
+    d.hint = .None
+    d.mixed = true
+}
+
+@inline
+pub fn Damage.mark_all(mut d: Damage) { d.all = true }
+
+pub fn Damage.clear(mut d: Damage) {
+    d.all = false
+    d.moves.clear()
+    for i in 0..d.spans.len() { d.spans[i] = NO_SPAN }
+    d.redraw.clear()
+    d.moved = .None
+    d.hint = .None
+    d.mixed = false
+    d.last = 0xffff
+}
+
+pub fn Damage.resize(mut d: Damage, cols: u16, rows: u16) { d = Damage.new(cols, rows) }
+
+/// One bit per viewport row.
+pub struct Rows { words: Vec<u64>, rows: u64 }
+
+pub fn Rows.new(rows: u16) -> Rows { Rows { words: Vec.filled((rows.to_u64() + 63) / 64, 0), rows: rows.to_u64() } }
+
+pub fn Rows.get(r: Rows, y: u16) -> bool {
+    let i = y.to_u64() / 64
+    i < r.words.len() && r.words[i] & 1u64 << (y % 64) != 0
+}
+
+@inline
+pub fn Rows.set(mut r: Rows, y: u16) { r.words[y.to_u64() / 64] |= 1u64 << (y % 64) }
+
+pub fn Rows.is_empty(r: Rows) -> bool { r.words.all({ w => w == 0 }) }
+
+pub fn Rows.clear(mut r: Rows) { for i in 0..r.words.len() { r.words[i] = 0 } }
+
+/// Sets rows `top..=bottom`, clipped, a word at a time.
+pub fn Rows.set_range(mut r: Rows, top: u64, bottom: u64) {
+    if r.rows == 0 { return }
+    let bottom = std.num.min(bottom, r.rows - 1)
+    if top > bottom { return }
+    for w in top / 64..bottom / 64 + 1 { r.words[w] |= range_mask(w, top, bottom) }
+}
+
+/// The 64 bits starting at row `start` (which may be negative); rows
+/// outside the set read as 0.
+priv fn Rows.bits_at(r: Rows, start: i64) -> u64 {
+    // `>>` is arithmetic on signed numbers: a division that rounds down.
+    let index = start >> 6
+    let offset = (start & 63).to_u32()
+    let low = r.word_at(index) >> offset
+    if offset == 0 { low } else { low | r.word_at(index + 1) << (64 - offset) }
+}
+
+priv fn Rows.word_at(r: Rows, i: i64) -> u64 {
+    if i >= 0 && i.to_u64() < r.words.len() { r.words[i.to_u64()] } else { 0 }
+}
+
+/// Rows `lo..=hi` of one word.
+@inline
+priv fn word_span(lo: u64, hi: u64) -> u64 { std.u64.MAX >> (63 - hi) & std.u64.MAX << lo }
+
+/// Moves the bits of rows `top..=bottom` up by `delta` rows (down when
+/// negative), setting the rows that move exposes. Word at a time; words
+/// are rewritten in the order that reads each source before it changes.
+pub fn Rows.shift(mut r: Rows, top: u64, bottom: u64, delta: i32) {
+    let d = (if delta < 0 { -delta } else { delta }).to_u64()
+    // Up to 64 rows: one word.
+    if r.words.len() == 1 {
+        let word = r.words[0]
+        let moved: u64 = 0
+        let open: u64 = 0
+        if delta > 0 {
+            moved = word >> d & word_span(top, bottom - d)
+            open = word_span(bottom + 1 - d, bottom)
+        } else {
+            moved = word << d & word_span(top + d, bottom)
+            open = word_span(top, top + d - 1)
+        }
+        r.words[0] = word & ~word_span(top, bottom) | moved | open
+        return
+    }
+    let first = top / 64
+    let last = bottom / 64
+    // Rows that receive moved bits, and rows the move exposes.
+    let kept = if delta > 0 { (top, bottom - d) } else { (top + d, bottom) }
+    let open = if delta > 0 { (bottom + 1 - d, bottom) } else { (top, top + d - 1) }
+    for i in 0..last + 1 - first {
+        let w = if delta > 0 { first + i } else { last - i }
+        let moved = r.bits_at((w * 64).to_i64() + delta.to_i64()) & range_mask(w, kept.0, kept.1)
+        let rest = r.words[w] & ~range_mask(w, top, bottom)
+        r.words[w] = rest | moved | range_mask(w, open.0, open.1)
+    }
+}
+
+/// The bits of word `w` that fall in rows `top..=bottom` (empty when they do not overlap).
+priv fn range_mask(w: u64, top: u64, bottom: u64) -> u64 {
+    let lo = w * 64
+    let hi = lo + 63
+    if bottom < lo || top > hi || top > bottom { return 0 }
+    word_span(std.num.max(top, lo) - lo, std.num.min(bottom, hi) - lo)
+}
+
+priv struct ShiftSeed { state: u64 }
+
+priv fn ShiftSeed.below(mut s: ShiftSeed, n: u64) -> u64 {
+    s.state ^= s.state << 13
+    s.state ^= s.state >> 7
+    s.state ^= s.state << 17
+    s.state % n
+}
+
+test "shift matches a row by row move across words" {
+    let seed = ShiftSeed { state: 0x9e37_79b9_7f4a_7c15 }
+    let wrong: u64 = 0
+    for _ in 0..2000u64 {
+        let rows = 1 + seed.below(200)
+        let set = Rows.new(rows.to_u16())
+        let model: Vec<bool> = Vec.filled(rows, false)
+        for y in 0..rows {
+            if seed.below(3) == 0 {
+                set.set(y.to_u16())
+                model[y] = true
+            }
+        }
+        let top = seed.below(rows)
+        let bottom = top + seed.below(rows - top)
+        let height = bottom - top + 1
+        if height < 2 { continue }
+        let delta = (1 + seed.below(height - 1)).to_i32()
+        if seed.below(2) != 0 { delta = -delta }
+        set.shift(top, bottom, delta)
+        let old = model.clone()
+        for y in top..bottom + 1 {
+            let from = y.to_i64() + delta.to_i64()
+            model[y] = from < top.to_i64() || from > bottom.to_i64() || old[from.to_u64()]
+        }
+        for y in 0..rows { if set.get(y.to_u16()) != model[y] { wrong += 1 } }
+    }
+    assert wrong == 0
+}
+
+test "mark_range sets exactly the rows across words" {
+    let cases: Vec<(u64, u64)> = [(0, 0), (3, 63), (60, 130), (64, 127), (140, 500), (149, 149)]
+    for case in cases {
+        let damage = Damage.new(80, 150)
+        damage.clear()
+        damage.mark_range(case.0, case.1)
+        let expected = [y.to_u16() for y: u64 in case.0..std.num.min(case.1, 149) + 1]
+        assert damage.rows() == expected
+    }
+}
