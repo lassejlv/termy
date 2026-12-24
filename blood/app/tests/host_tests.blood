@@ -135,3 +135,31 @@ test "emoji sequences and right-to-left words draw whole" {
         sh.close()
     }
 }
+
+priv fn draw_emoji(s: (), mut v: ui.View<()>) {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let font = ui.Font { size_pt: 14.0, face: ui.FACE_MONO, align: .Left, explicit_face: true, scale: 1.0 }
+        let _ = v.paint_text("🚀", ui.PaintText { at: ui.Rect.new(10.0, 10.0, 60.0, 20.0), color: WHITE, font })
+        let _ = v.paint_text("🚀", ui.PaintText { at: ui.Rect.new(10.0, 40.0, 60.0, 20.0), color: WHITE, font, cell_w: 8.0 })
+    }
+}
+
+/// Alone and pinned to cells: its font's one size of bitmaps is far larger than the text, and a
+/// baseline measured in it puts the emoji outside its line.
+test "an emoji is drawn inside its line" {
+    provide { ui.WindowHost } {
+        let .Some(sh) = move offscreen() else { return }
+        let has = sh.font(FACE, "\"Noto Color Emoji\"", 0u8)
+        sh.close()
+        if !has { return }
+        let .Some(px) = move pixels(draw_emoji) else { return }
+        for top in [10u64, 40u64] {
+            let colored: u64 = 0
+            for y in top..(top + 20) { for x in 10u64..30u64 {
+                let (r, _, b) = at(px, x, y)
+                if r > b + 40u8 || b > r + 40u8 { colored += 1 }
+            } }
+            assert colored > 20
+        }
+    }
+}

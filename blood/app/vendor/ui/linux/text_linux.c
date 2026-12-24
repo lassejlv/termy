@@ -535,12 +535,21 @@ static SizedFont *get_font(UiText *t, uint32_t slot, uint32_t px_q4) {
     f->ascent_px = (float)face->size->metrics.ascender / 64.0f;
     f->descent_px = -(float)face->size->metrics.descender / 64.0f;
     f->line_px = (float)face->size->metrics.height / 64.0f;
+    float em = (float)px_q4 / 4.0f;
+    const TT_Header *head = FT_Get_Sfnt_Table(face, FT_SFNT_HEAD);
+    const TT_HoriHeader *hhea = FT_Get_Sfnt_Table(face, FT_SFNT_HHEA);
     if (FT_IS_SCALABLE(face) && face->units_per_EM > 0u) {
         // Termy: the font's own numbers; FreeType's are already rounded outward.
-        float k = (float)px_q4 / 4.0f / (float)face->units_per_EM;
+        float k = em / (float)face->units_per_EM;
         f->ascent_px = (float)face->ascender * k;
         f->descent_px = -(float)face->descender * k;
         f->line_px = (float)face->height * k;
+    } else if (head && hhea && head->Units_Per_EM > 0u) {
+        // Termy: a colour bitmap face, whose size metrics are those of its one strike.
+        float k = em / (float)head->Units_Per_EM;
+        f->ascent_px = (float)hhea->Ascender * k;
+        f->descent_px = -(float)hhea->Descender * k;
+        f->line_px = f->ascent_px + f->descent_px + (float)hhea->Line_Gap * k;
     }
     f->line_px = fmaxf(f->line_px, f->ascent_px + f->descent_px);
     float cap_px = 0.0f;
