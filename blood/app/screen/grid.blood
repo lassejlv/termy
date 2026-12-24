@@ -60,7 +60,10 @@ pub fn GridRow.paint_text<Msg>(r: GridRow, mut v: ui.View<Msg>, m: app.metrics.M
     }
     for c in r.cells {
         let style = app.metrics.TextStyle { size: c.style.size * k.y, ..c.style }
-        let at = ui.Rect.new(c.col.to_f32() * cw, k.dy, (c.width + 1).to_f32() * cw, h)
+        // The host wraps text in a box taller than 2.2 lines, which a shrunk cell's would be: take
+        // whole points off both ends, so the text stays centred where it was.
+        let inset = std.f32.max(std.f32.ceil((h - 2.2 * style.size) / 2.0), 0.0)
+        let at = ui.Rect.new(c.col.to_f32() * cw, k.dy + inset, (c.width + 1).to_f32() * cw, h - 2.0 * inset)
         let _ = v.paint_text(r.pinned[c.start..c.end], ui.PaintText { at, color: c.color, font: style.font() })
     }
 }
