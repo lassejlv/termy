@@ -401,14 +401,20 @@ pub fn Window.alert_sheet(sh: ui.Window, a: ui.AlertSpec) -> bool needs { ui.Win
 
 /// The oldest thing the host has to say, or `None`.
 pub fn Window.take_note(sh: ui.Window) -> Option<ui.Note> needs { ui.WindowHost } {
-    if !ok(sh) { return .None }
+    if ok(sh) { note_from(sh.core.host_handle()) } else { .None }
+}
+
+/// macOS: the oldest note that came while no window was open: a menu pick, a Dock click, links.
+pub fn take_note() -> Option<ui.Note> needs { ui.WindowHost } { note_from(0u64) }
+
+priv fn note_from(host: u64) -> Option<ui.Note> needs { ui.WindowHost } {
     let buf: Vec<u8> = []
     let none = buf.slice_mut(0u64, 0u64)
-    let n = ui.WindowHost.take_note(sh.core.host_handle(), mut none)
+    let n = ui.WindowHost.take_note(host, mut none)
     if n == 0u64 { return .None }
     buf.resize_u8(n, 0u8)
     let dst = buf.slice_mut(0u64, n)
-    n = ui.WindowHost.take_note(sh.core.host_handle(), mut dst)
+    n = ui.WindowHost.take_note(host, mut dst)
     if n < 12u64 || n > buf.len() { return .None }
     note_of(buf.view_of()[0u64..n])
 }

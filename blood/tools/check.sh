@@ -27,5 +27,6 @@ step examples/cabi/run.sh
 step examples/session/run.sh
 step examples/server/run.sh
 step blood build session.main --target macos-arm64 --emit ir -o .out/macos-ir
+if [ -n "${BLOOD_CC:-}" ]; then step blood build app.main --target macos-arm64 --emit ir -o .out/macos-app-ir; fi
 step blood build control.main --target macos-arm64 --emit ir -o .out/macos-server-ir
 echo 'blood: all checks passed'

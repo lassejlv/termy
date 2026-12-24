@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Generate the Blood constants that stand in for Rust's include_str!.
+"""Generate the Blood constants and file copies that stand in for Rust's include_str! and include_bytes!.
 
 Usage: python3 blood/tools/embed.py [--check]
 
 Blood cannot embed a file, so each entry of FILES becomes a raw string constant in a generated
-.blood file. --check writes nothing and fails when a generated file is out of date. Test data is
-not embedded: tests read it with engine.tests.common.fixture.
+.blood file. COPIES are files C embeds: a package's C may not include from outside the package.
+--check writes nothing and fails when one is out of date. Test data is not embedded: tests
+read it with engine.tests.common.fixture.
 """
 import os
 import sys
@@ -39,6 +40,11 @@ FILES = {
     ]),
 }
 
+COPIES = {
+    "blood/app/assets/SymbolsNerdFontMono-Regular.ttf": "crates/app/assets/SymbolsNerdFontMono-Regular.ttf",
+    "blood/app/assets/SymbolsNerdFontMono-LICENSE.txt": "crates/app/assets/SymbolsNerdFontMono-LICENSE.txt",
+}
+
 
 def raw(text):
     hashes = "#"
@@ -55,19 +61,27 @@ def render(namespace, entries):
     return "\n".join(out)
 
 
+def read(path):
+    if not os.path.exists(path):
+        return None
+    with open(path, "rb") as f:
+        return f.read()
+
+
 def main():
     stale = []
-    for path, (namespace, entries) in FILES.items():
-        text = render(namespace, entries)
+    wanted = {path: render(*what).encode() for path, what in FILES.items()}
+    wanted.update({path: read(os.path.join(ROOT, source)) for path, source in COPIES.items()})
+    for path, data in wanted.items():
         full = os.path.join(ROOT, path)
-        old = open(full, encoding="utf-8", newline="").read() if os.path.exists(full) else None
-        if old == text:
+        if read(full) == data:
             continue
         if "--check" in sys.argv[1:]:
             stale.append(path)
             continue
-        with open(full, "w", encoding="utf-8", newline="") as f:
-            f.write(text)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "wb") as f:
+            f.write(data)
         print("wrote", path)
     if stale:
         sys.exit("out of date, run blood/tools/embed.py: " + ", ".join(stale))
