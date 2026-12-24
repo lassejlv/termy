@@ -12,8 +12,9 @@ step() { printf '== %s\n' "$*"; "$@"; }
 # count is what shows that they ran.
 drive() {
     want=$(cat app/tests/control_tests.blood app/tests/control/*_tests.blood app/tests/personal_tests.blood | grep -c '^test "')
+    want=$((want + $(sed -n '/^namespace app.tests.closing$/,$p' app/tests/tabs_tests.blood | grep -c '^test "')))
     TERMY_BIN=.out/termy BLOOD_NO_VERDICT_CACHE=1 blood test app.tests.control app.tests.control.lifecycle app.tests.control.reattach \
-        app.tests.control.recovery app.tests.control.tabs app.tests.personal --show-output >.out/drive.log 2>&1 || { cat .out/drive.log; return 1; }
+        app.tests.control.recovery app.tests.control.tabs app.tests.personal app.tests.closing --show-output >.out/drive.log 2>&1 || { cat .out/drive.log; return 1; }
     ran=$(grep -c '^termy test: checked the program$' .out/drive.log || true)
     echo "$ran of $want tests ran .out/termy"
     [ "$ran" = "$want" ]

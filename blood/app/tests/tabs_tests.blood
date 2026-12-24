@@ -661,8 +661,9 @@ test "a marked shell titles its tab by directory then command on either screen" 
     }
 }
 
-/// Closing while a real program runs, on a real host.
-namespace app.tests
+/// Closing while a real program runs, on a real host. Like the control tests, these check nothing
+/// without TERMY_BIN; `tools/check.sh` sets it and counts them.
+namespace app.tests.closing
 
 const WARNS: str = ""
 
@@ -670,18 +671,18 @@ test "closing a running program asks first" {
     provide { app.tx.Sys } {
         let .Some(h) = app.tests.hosted.open(WARNS) else { return }
         h.run_cat()
-        h.rt.press(.Command('w'), SHORTCUT)
+        h.rt.press(.Command('w'), app.tests.SHORTCUT)
         assert h.asked() == ("Close this tab?", "cat is still running. Closing ends it.")
         assert h.rt.state.term.extras.asking is .Some(a) && a.buttons == ["Cancel", "Close"]
         // Keys don't answer it.
-        h.rt.press(.Enter, NONE)
+        h.rt.press(.Enter, app.tests.NONE)
         assert h.rt.state.term.confirm is .Some(_)
         h.rt.answer(.Some(0))
         assert h.rt.state.term.confirm is .None && h.rt.take_asked() is .None
         // Cancelled: cat still answers.
         h.enter("still")
         h.answered("still")
-        h.rt.press(.Command('w'), SHORTCUT)
+        h.rt.press(.Command('w'), app.tests.SHORTCUT)
         let _ = h.asked()
         h.rt.answer(.Some(1))
         h.until({ mut rt => rt.take_asked() == .Some(.Close) })
@@ -692,10 +693,10 @@ test "closing a running program asks first" {
 test "closing a split pane asks about the program in it" {
     provide { app.tx.Sys } {
         let .Some(h) = app.tests.hosted.open(WARNS) else { return }
-        h.rt.press(.Command('d'), SHORTCUT)
+        h.rt.press(.Command('d'), app.tests.SHORTCUT)
         h.until({ mut rt => rt.state.term.tab().panes.len() == 2 && !rt.state.term.tab_input.waiting })
         h.run_cat()
-        h.rt.press(.Command('w'), SHORTCUT)
+        h.rt.press(.Command('w'), app.tests.SHORTCUT)
         assert h.asked() == ("Close this pane?", "cat is still running. Closing ends it.")
         h.rt.answer(.Some(1))
         h.until({ mut rt => rt.state.term.tab().panes.len() == 1 })
@@ -708,7 +709,7 @@ test "closing a tab follows its id and a late answer cannot authorize another re
     provide { app.tx.Sys } {
         let .Some(h) = app.tests.hosted.open(WARNS) else { return }
         for n in 2u64..4 {
-            h.rt.press(.Command('t'), SHORTCUT)
+            h.rt.press(.Command('t'), app.tests.SHORTCUT)
             h.settled(n)
         }
         let order = [t.id for t in h.rt.state.term.tabs]
@@ -722,7 +723,7 @@ test "closing a tab follows its id and a late answer cannot authorize another re
         h.until({ mut rt => rt.state.term.tabs.len() == 1 })
         assert h.rt.state.term.tabs[0].id == order[1]
 
-        h.rt.press(.Command('t'), SHORTCUT)
+        h.rt.press(.Command('t'), app.tests.SHORTCUT)
         h.settled(2)
         h.run_cat()
         let second = h.rt.state.term.tabs[1].id
@@ -744,12 +745,12 @@ test "closing a tab follows its id and a late answer cannot authorize another re
 test "a shell at its marked prompt closes without asking however deep" {
     provide { app.tx.Sys } {
         let .Some(h) = app.tests.hosted.open(WARNS) else { return }
-        h.rt.press(.Command('t'), SHORTCUT)
+        h.rt.press(.Command('t'), app.tests.SHORTCUT)
         h.settled(2)
         h.enter("PS1=\"$$(printf '\\033]133;D\\033\\\\\\033]133;A\\033\\\\')inner> \" /bin/sh -i")
         h.until({ mut rt => app.tests.hosted.shown(mut rt).trim().ends_with("inner>") })
         // A nested shell that hasn't marked a command yet: asked about.
-        h.rt.press(.Command('w'), SHORTCUT)
+        h.rt.press(.Command('w'), app.tests.SHORTCUT)
         let (_, why) = h.asked()
         let named = false
         for name in ["sh", "dash", "bash", "zsh"] { if why == "$name is still running. Closing ends it." { named = true } }
@@ -759,13 +760,13 @@ test "a shell at its marked prompt closes without asking however deep" {
         h.enter("printf '\\033]133;C\\033\\\\'; cat")
         h.enter("go")
         h.answered("go")
-        h.rt.press(.Command('w'), SHORTCUT)
+        h.rt.press(.Command('w'), app.tests.SHORTCUT)
         assert h.asked().1 == "cat is still running. Closing ends it."
         h.rt.answer(.Some(0))
         // Back at its marked prompt: no running program.
         h.rt.press(.Command('d'), app.keys.Mods { ctrl: true })
         h.until({ mut rt => app.tests.hosted.shown(mut rt).trim().ends_with("inner>") })
-        h.rt.press(.Command('w'), SHORTCUT)
+        h.rt.press(.Command('w'), app.tests.SHORTCUT)
         h.until({ mut rt => rt.state.term.tabs.len() == 1 })
         assert h.rt.state.term.confirm is .None && h.rt.state.term.extras.asking is .None
         h.close()
@@ -775,12 +776,12 @@ test "a shell at its marked prompt closes without asking however deep" {
 test "closes skip the question when running programs dont warn" {
     provide { app.tx.Sys } {
         let .Some(h) = app.tests.hosted.open("[general]\nwarn_on_quit_with_running_process = false\n") else { return }
-        h.rt.press(.Command('t'), SHORTCUT)
+        h.rt.press(.Command('t'), app.tests.SHORTCUT)
         h.settled(2)
         h.run_cat()
         h.rt.update { mut s, mut tx => { let _ = app.app.on_close_request(mut s, mut tx) } }
         assert h.rt.state.term.confirm is .None
-        h.rt.press(.Command('w'), SHORTCUT)
+        h.rt.press(.Command('w'), app.tests.SHORTCUT)
         h.until({ mut rt => rt.state.term.tabs.len() == 1 })
         assert h.rt.state.term.confirm is .None && h.rt.state.term.extras.asking is .None
         h.close()
