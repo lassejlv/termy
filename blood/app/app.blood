@@ -72,6 +72,8 @@ pub struct Term {
     native_bar: bool = false
     /// Device pixels a point at the last layout.
     scale: f32 = 1.0
+    /// The font families in use and the host window they are registered with.
+    fonts: app.metrics.Fonts = app.metrics.Fonts {}
     /// The window is closing: nothing more to do.
     closed: bool = false
     /// The pane input goes to for the event being handled, when not the focused one (the

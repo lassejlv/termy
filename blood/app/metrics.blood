@@ -1,6 +1,10 @@
 /// The cell grid's geometry, measured from the configured font: a cell is one advance of the
-/// font wide and `font.size` x `font.line_height` tall, both snapped to whole device pixels, the
-/// padding too, so every row and column starts on a pixel.
+/// font wide and `font.size` x `font.line_height` tall (Termy's previous meaning), both snapped
+/// to whole device pixels as kitty, Ghostty and Alacritty do, the padding too, so every row and
+/// column starts on a pixel: glyphs keep an even pitch across a row and fills, the cursor and
+/// drawn lines meet without seams.
+///
+/// A family becomes a group of four face slots of the host: regular, bold, italic, bold italic.
 namespace app.metrics
 
 /// How text is set: a group of face slots (one a weight and slant), a size and a line height.
@@ -38,8 +42,43 @@ pub struct Metrics {
     scale: f32
 }
 
-/// The host's face slot for a style. A family is a group of four slots: regular, bold, italic,
-/// bold italic.
+/// The family of the symbol font the app bundles: Nerd Font icons.
+pub const SYMBOLS_FAMILY: str = "Symbols Nerd Font Mono"
+
+const FACES: u64 = 4
+/// How many groups fit in the host's 256 face slots after its own 16.
+const GROUPS: u64 = 60
+
+/// The families in use, each a group of face slots, in place of Rune's interned CSS lists. One a
+/// window, because the host registers faces a window. A family may come from OSC 50, so their
+/// number is bounded: past it a new family draws as the first one.
+pub struct Fonts { host: u64 = 0, lists: Vec<str> = [], epoch: u64 = 1 }
+
+/// The window opened as `host`: the families met before it opened are registered there.
+pub fn Fonts.attach(mut f: Fonts, host: u64) needs { ui.WindowHost } {
+    f.host = host
+    f.epoch += 1
+    for g in 0..f.lists.len() { register(host, g, f.lists[g]) }
+}
+
+priv fn register(host: u64, group: u64, list: str) needs { ui.WindowHost } {
+    if host == 0 { return }
+    let spec = std.bytes.of_str(list)
+    let weights: [u64; 4] = [0, 3, ui.FONT_ITALIC.to_u64(), 3 + ui.FONT_ITALIC.to_u64()]
+    for i in 0..FACES {
+        let _ = ui.WindowHost.font(host, ui.FACE_USER.to_u64() + group * FACES + i, spec.view_of(), weights[i])
+    }
+}
+
+priv fn Fonts.group(mut f: Fonts, move list: str) -> u8 needs { ui.WindowHost } {
+    for g in 0..f.lists.len() { if f.lists[g] == list { return g.to_u8() } }
+    if f.lists.len() >= GROUPS { return 0 }
+    register(f.host, f.lists.len(), list)
+    f.lists.push(move list)
+    (f.lists.len() - 1).to_u8()
+}
+
+/// The host's face slot for a style: its family's face for the weight and slant.
 pub fn TextStyle.face(s: TextStyle) -> u8 {
     let bold: u8 = if s.weight >= 600.0 { 1 } else { 0 }
     let italic: u8 = if s.italic { 2 } else { 0 }
@@ -47,3 +86,152 @@ pub fn TextStyle.face(s: TextStyle) -> u8 {
 }
 
 pub fn TextStyle.font(s: TextStyle) -> ui.Font { ui.Font.sized(s.size, s.face()) }
+
+/// The advance of `text`, its tracking included. Before the window opens, and headless, a column is
+/// 0.6 em wide.
+pub fn Fonts.advance(f: Fonts, text: str, style: TextStyle) -> f32 needs { ui.WindowHost } {
+    let tracked = std.text.char_count(text).to_f32() * style.tracking
+    if f.host != 0 {
+        let bytes = std.bytes.of_str(text)
+        let none: [u8; 0] = []
+        let w = ui.WindowHost.measure_text(f.host, bytes.view_of(), style.size, style.face().to_u64(), none)
+        if std.f32.is_finite(w) && w > 0.0 { return w + tracked }
+    }
+    let columns: u64 = 0
+    for c in text.chars() { let cp: u32 = c; columns += engine.width.char_width(cp).to_u64() }
+    columns.to_f32() * style.size * 0.6 + tracked
+}
+
+/// Where the ink of `text` lies, from the pen's start and the top of its line; `.None` when it
+/// draws nothing, before the window opens and headless.
+pub fn Fonts.ink(f: Fonts, text: str, style: TextStyle) -> Option<ui.Rect> needs { ui.WindowHost } {
+    if f.host == 0 { return .None }
+    let bytes = std.bytes.of_str(text)
+    let r: [f32; 4] = [0.0; 4]
+    if ui.WindowHost.text_ink(f.host, bytes.view_of(), style.size, style.face().to_u64(), style.line_height, mut r) == 0 { return .None }
+    .Some(ui.Rect.new(r[0], r[1], r[2], r[3]))
+}
+
+/// The cells for `config`'s font at `scale` device pixels a point.
+pub fn Metrics.measure(config: engine.config.Config, scale: f32, mut fonts: Fonts) -> Metrics needs { ui.WindowHost } {
+    Metrics.measure_at(config, config.font.size, scale, mut fonts)
+}
+
+/// `Metrics.measure` with the font at `size` points instead of the configured size.
+pub fn Metrics.measure_at(config: engine.config.Config, size: f32, scale: f32, mut fonts: Fonts) -> Metrics needs { ui.WindowHost } {
+    Metrics.measure_family(config, config.font.family, size, scale, mut fonts)
+}
+
+priv fn snap(points: f32, scale: f32) -> f32 { std.f32.max(std.f32.round(points * scale), 1.0) / scale }
+
+pub fn Metrics.measure_family(config: engine.config.Config, family: str, size: f32, scale: f32, mut fonts: Fonts) -> Metrics needs { ui.WindowHost } {
+    let scale = if std.f32.is_finite(scale) && scale > 0.0 { scale } else { 1.0 }
+    let base = TextStyle { family: fonts.group(family_list(family, false)), size }
+    // One advance of a monospace font, snapped.
+    let probe = fonts.advance("0000000000000000", base) / 16.0
+    let advance = if std.f32.is_finite(probe) && probe > 0.0 { probe } else { size * 0.6 }
+    let cell_w = snap(advance, scale)
+    let cell_h = snap(size * config.font.line_height, scale)
+    let style = TextStyle { line_height: cell_h, tracking: cell_w - advance, ..base }
+    let stroke = std.f32.max(std.f32.round(size / 14.0), 1.0)
+    let cap = cell_h * 0.1
+    let baseline = cell_h * 0.78
+    if fonts.ink("H", style) is .Some(r) { cap = r.y; baseline = r.y + r.h }
+    let x_mid = if fonts.ink("x", style) is .Some(r) { r.y + r.h / 2.0 } else { baseline - cell_h * 0.25 }
+    let padding = config.window.padding
+    Metrics {
+        style
+        ui: TextStyle { family: fonts.group(ui_family_list(config.font.ui_family, config.font.family)), size, line_height: 0.0 }
+        icons: TextStyle { family: fonts.group(family_list(family, config.font.builtin_symbols)), tracking: 0.0, ..style }
+        cell_w
+        cell_h
+        pad: (snap(padding.x.to_f32(), scale), snap(padding.y.to_f32(), scale))
+        underline: std.f32.min(baseline + stroke, cell_h - stroke)
+        strike: std.f32.max(x_mid - stroke / 2.0, 0.0)
+        overline: std.f32.max(cap - 2.0 * stroke, 0.0)
+        stroke
+        scale
+    }
+}
+
+/// The window size, in points, of a `cols` x `rows` grid.
+pub fn Metrics.window_size(m: Metrics, cols: u16, rows: u16) -> (f32, f32) {
+    (std.f32.ceil(cols.to_f32() * m.cell_w + 2.0 * m.pad.0), std.f32.ceil(rows.to_f32() * m.cell_h + 2.0 * m.pad.1))
+}
+
+priv fn index_at(v: f32, pad: f32, cell: f32, n: u16) -> u16 {
+    std.f32.clamp(std.f32.floor((v - pad) / cell), 0.0, (std.num.max(n, 1) - 1).to_f32()).to_u16()
+}
+
+/// The cell under a point of the terminal surface, clamped to the grid.
+pub fn Metrics.cell_at(m: Metrics, x: f32, y: f32, cols: u16, rows: u16) -> (u16, u16) {
+    (index_at(x, m.pad.0, m.cell_w, cols), index_at(y, m.pad.1, m.cell_h, rows))
+}
+
+/// The configured family, then the platform's monospace font, then with `symbols` the bundled
+/// symbol font, as a CSS list.
+priv fn family_list(family: str, symbols: bool) -> str {
+    let name = clean(family)
+    let list = if name.is_empty() { "ui-monospace" } else { "\"$name\", ui-monospace" }
+    if symbols { list.push(", \"$SYMBOLS_FAMILY\"") }
+    list
+}
+
+/// The UI family, then the cell font's list. A dotted name (macOS's `.SystemUIFont`, the
+/// previous Termy's default) is the system's UI font.
+priv fn ui_family_list(ui: str, family: str) -> str {
+    let name = clean(ui)
+    let cells = family_list(family, false)
+    if name.is_empty() { return cells }
+    if name.starts_with(".") { "system-ui, $cells" } else { "\"$name\", $cells" }
+}
+
+/// A family name without the characters that would break a CSS list.
+priv fn clean(family: str) -> str {
+    let out = ""
+    for c in family.chars() {
+        let cp: u32 = c
+        if cp != '"' && cp != ',' && cp != '\\' { out.push_scalar(cp) }
+    }
+    out.trim().clone()
+}
+
+test "cells are font size times line height on whole device pixels" {
+    provide { ui.WindowHost } {
+        let config = engine.config.Config.default()
+        config.font.size = 14.0
+        config.font.line_height = 1.4
+        config.window.padding.y = 7
+        let scales: [f32; 3] = [1.0, 1.5, 2.0]
+        for scale in scales {
+            let fonts = Fonts {}
+            let m = Metrics.measure(config, scale, mut fonts)
+            assert (scale, whole(m.cell_w * scale), whole(m.cell_h * scale), whole(m.pad.1 * scale)) == (scale, true, true, true)
+            assert (m.cell_h - 19.6).abs() <= 0.5 / scale
+            // The line tracks to the cells; pinned icons sit in their cells untracked.
+            assert m.style.tracking.abs() <= 0.5 / scale
+            assert m.icons.tracking == 0.0
+        }
+    }
+}
+
+priv fn whole(x: f32) -> bool { x == std.f32.trunc(x) }
+
+test "families become lists with the platform's fonts after them" {
+    assert family_list("JetBrains Mono", false) == "\"JetBrains Mono\", ui-monospace"
+    assert family_list(" a\"b,c ", true) == "\"abc\", ui-monospace, \"Symbols Nerd Font Mono\""
+    assert family_list("", false) == "ui-monospace"
+    assert ui_family_list(".SystemUIFont", "X") == "system-ui, \"X\", ui-monospace"
+    assert ui_family_list("Inter", "X") == "\"Inter\", \"X\", ui-monospace"
+    assert ui_family_list("", "X") == "\"X\", ui-monospace"
+}
+
+test "a family is registered once and shared" {
+    provide { ui.WindowHost } {
+        let f = Fonts {}
+        let a = f.group("a")
+        let b = f.group("b")
+        assert (a, b, f.group("a")) == (0, 1, 0)
+        assert TextStyle { family: b, weight: 700.0, italic: true }.face() == ui.FACE_USER + 7
+    }
+}

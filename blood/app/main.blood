@@ -5,7 +5,7 @@
 namespace app
 
 pub fn main() -> u8 {
-    provide { app.tx.Sys, ui.WindowHost } { app.app.run(app.app.Term.new(engine.config.Config.default(), PLAIN)) }
+    provide { app.tx.Sys } { app.app.run(app.app.Term.new(engine.config.Config.default(), PLAIN)) }
 }
 
 /// The cells before a font is measured.

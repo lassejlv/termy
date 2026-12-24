@@ -58,7 +58,7 @@ pub fn Runtime.pointer_up(mut rt: Runtime, x: f32, y: f32) needs { ui.WindowHost
 }
 
 test "a click gives the window's content the keyboard" {
-    provide { ui.WindowHost, app.tx.Sys } {
+    provide { app.tx.Sys } {
         let rt = runtime(740.0, 472.0)
         rt.state.term.focused = false
         rt.pointer_down(100.0, 100.0)
@@ -68,7 +68,7 @@ test "a click gives the window's content the keyboard" {
 }
 
 test "the view fills the window with the theme's background" {
-    provide { ui.WindowHost, app.tx.Sys } {
+    provide { app.tx.Sys } {
         let rt = runtime(740.0, 472.0)
         let .Some(at) = rt.scene.slab.shown.find(ui.key(app.view.ROOT)) else { assert false; return }
         assert rt.scene.slab.shown.presented[at] == ui.Rect.new(0.0, 0.0, 740.0, 472.0)
