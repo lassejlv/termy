@@ -1,0 +1,58 @@
+/// The io thread: asleep in `poll` on the pty and a wake-up socket, with no timer.
+namespace session
+
+/// What the reader and the owner share.
+struct Shared { output: std.sync.Mutex<Vec<u8>>, woken: std.sync.Atomic<bool> }
+
+struct IoState { shared: std.sync.Shared<Shared>, master: i32, wakee: i32, wake: engine.callback.Callback }
+
+extern service Symbols {
+    @c_symbol("ex_session_io") fn io() -> std.ffi.CFn<fn(u64) -> ()>;
+    @c_symbol("ex_session_wake") fn wake() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+}
+
+priv fn release(move s: std.sync.Shared<Shared>) {
+    std.sync.Shared.release_with<Shared>(move s) { move v =>
+        let Shared { output, .. } = move v
+        let _ = std.sync.Mutex.into_inner(move output)
+    }
+}
+
+@c_fn("ex_session_io")
+pub fn io_thread(state: u64) {
+    let st = std.hot.box_into_inner<IoState>(state)
+    provide { std.os.Libc, engine.callback.Sys } { run(st) }
+    let IoState { shared, .. } = move st
+    release(move shared)
+}
+
+priv fn run(st: IoState) needs { std.os.Libc, engine.callback.Sys } {
+    let buf: Vec<u8> = Vec.filled(65536, 0)
+    loop {
+        let fds = std.os.poll_batch(st.master, std.os.POLLIN)
+        fds.items[1] = std.os.PollFd { fd: st.wakee, events: std.os.POLLIN, revents: 0 }
+        let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(2), -1) catch {
+            std.os.Errno { code } if code == std.os.EINTR => continue,
+            std.os.Errno { .. } => return,
+        }
+        if fds.items[1].revents != 0 { return }
+        if fds.items[0].revents != 0 {
+            let n = std.os.Libc.read(st.master, mut buf) catch { std.os.Errno { .. } => return }
+            if n == 0 { return }
+            st.shared.with { s => feed(s, buf.view_of()[..n.to_u64()], st.wake) }
+        }
+    }
+}
+
+/// One wake however fast the child writes, until the owner looks.
+priv fn feed(s: Shared, bytes: [u8], wake: engine.callback.Callback) needs { engine.callback.Sys } {
+    s.output.with { mut out => out.push_bytes(bytes) }
+    if !s.woken.swap(true, .AcqRel) { wake.fire() }
+}
+
+@c_fn("ex_session_wake")
+pub fn on_wake(data: Option<std.ffi.Ptr<u8>>) {
+    std.hot.with_box<std.sync.Shared<std.sync.Channel<()>>, ()>(engine.callback.handle(data)) { c => signal(c) }
+}
+
+priv fn signal(c: std.sync.Shared<std.sync.Channel<()>>) { c.with { c => { let _ = c.try_send(()) } } }

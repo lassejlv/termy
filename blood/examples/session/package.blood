@@ -1,0 +1,11 @@
+/// Worked example for the pty, the session and the server's socket. PORTING.md, "Threads" and
+/// "Platform code".
+Package {
+    name: "session"
+    entry: "session.main"
+    deps: [Dep { name: "engine", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["ex_session_*", "posix_openpt", "grantpt", "unlockpt", "ptsname_r", "waitpid", "ioctl"]
+        common: Link { c_sources: ["spawn.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"] }
+    }
+}

@@ -1,0 +1,66 @@
+/// A pseudo-terminal with a child on it, raw system calls declared the way pty/unix_sys.rs does.
+namespace session
+
+extern service Sys {
+    fn posix_openpt(flags: i32) -> i32 fails { std.os.Errno } = "posix_openpt";
+    fn grantpt(fd: i32) -> i32 fails { std.os.Errno } = "grantpt";
+    fn unlockpt(fd: i32) -> i32 fails { std.os.Errno } = "unlockpt";
+    @target(os: "linux")
+    fn ptsname_r(fd: i32, mut name: [u8]) -> i32 = "ptsname_r";
+    @target(os: "macos")
+    fn ioctl_name(fd: i32, request: u64, ...@ptr mut name: [u8]) -> i32 fails { std.os.Errno } = "ioctl";
+    fn waitpid(pid: i32, mut status: i32, flags: i32) -> i32 fails { std.os.Errno } = "waitpid";
+    fn spawn(slave: std.ffi.CStr, argv: [u8]) -> i32 = "ex_session_spawn";
+}
+
+const O_NOCTTY: i32 = if std.os.linux() { 0x100 } else { 0x2_0000 }
+const TIOCPTYGNAME: u64 = 0x4080_7453
+
+pub linear struct Pty { priv master: std.os.Fd, priv pid: i32 }
+
+pub fn Pty.spawn(argv: [str]) -> Pty needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let master = std.os.from_raw(Sys.posix_openpt(std.os.O_RDWR | O_NOCTTY)?)
+    errdefer std.os.close_quiet(move master)
+    std.os.set_nonblocking(master)?
+    let pid = start(master.borrow().raw_fd(), argv)?
+    Pty { master: move master, pid }
+}
+
+priv fn start(master: i32, argv: [str]) -> i32 needs { Sys } fails { std.os.Errno } {
+    let _ = Sys.grantpt(master)?
+    let _ = Sys.unlockpt(master)?
+    let name: [u8; 128] = [0; 128]
+    match std.os.target() {
+        .Linux => {
+            let rc = Sys.ptsname_r(master, mut name)
+            if rc != 0 { fail std.os.Errno { code: rc } }
+        }
+        .MacOs => { let _ = Sys.ioctl_name(master, TIOCPTYGNAME, mut name)? }
+        _ => fail std.os.Errno { code: std.os.ENOSYS },
+    }
+    let args: Vec<u8> = []
+    for arg in argv { args.push_str(arg); args.push(0) }
+    let end = std.bytes.find_byte(name, 0, name.len(), 0)
+    provide { std.mem.Arena } {
+        let slave = std.ffi.CStr.from_bytes(name[..end]) catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } }
+        let pid = Sys.spawn(slave, args)
+        if pid < 0 { fail std.os.Errno { code: -pid } }
+        pid
+    }
+}
+
+pub fn Pty.raw_fd(p: Pty) -> i32 { p.master.borrow().raw_fd() }
+
+pub fn Pty.write(p: Pty, bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno } { std.os.write_all(p.master, bytes)? }
+
+/// Waits for the child and closes the master. The wait status.
+pub fn Pty.wait(move p: Pty) -> i32 needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let Pty { master, pid } = move p
+    defer std.os.close_quiet(move master)
+    let status: i32 = 0
+    loop {
+        let _ = Sys.waitpid(pid, mut status, 0) catch { std.os.Errno { code } if code == std.os.EINTR => continue, _ => ? }
+        break
+    }
+    status
+}
