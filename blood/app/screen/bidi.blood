@@ -1,0 +1,108 @@
+/// Right-to-left rows: the engine's display order (`Terminal.visual_row`) as the row builder
+/// reads it. A row with nothing right to left costs the engine's one scan and nothing here. In a
+/// reordered row every right-to-left character (classes R, AL and AN) is pinned, a word of them
+/// as one pin in logical order, so the font shapes it right to left and Arabic, Syriac and N'Ko
+/// letters join. Mirrored characters draw as their counterparts.
+namespace app.screen
+
+/// Box drawing (U+2500..U+257F) and its horizontal mirror images, for DECSET 2500.
+const BOX_MIRRORS: [(u32, u32); 39] = [
+    (0x250c, 0x2510),
+    (0x250d, 0x2511),
+    (0x250e, 0x2512),
+    (0x250f, 0x2513),
+    (0x2514, 0x2518),
+    (0x2515, 0x2519),
+    (0x2516, 0x251a),
+    (0x2517, 0x251b),
+    (0x251c, 0x2524),
+    (0x251d, 0x2525),
+    (0x251e, 0x2526),
+    (0x251f, 0x2527),
+    (0x2520, 0x2528),
+    (0x2521, 0x2529),
+    (0x2522, 0x252a),
+    (0x2523, 0x252b),
+    (0x252d, 0x252e),
+    (0x2531, 0x2532),
+    (0x2535, 0x2536),
+    (0x2539, 0x253a),
+    (0x253d, 0x253e),
+    (0x2543, 0x2544),
+    (0x2545, 0x2546),
+    (0x2549, 0x254a),
+    (0x2552, 0x2555),
+    (0x2553, 0x2556),
+    (0x2554, 0x2557),
+    (0x2558, 0x255b),
+    (0x2559, 0x255c),
+    (0x255a, 0x255d),
+    (0x255e, 0x2561),
+    (0x255f, 0x2562),
+    (0x2560, 0x2563),
+    (0x256d, 0x256e),
+    (0x256f, 0x2570),
+    (0x2571, 0x2572),
+    (0x2574, 0x2576),
+    (0x2578, 0x257a),
+    (0x257c, 0x257e),
+]
+
+/// One row's display order, copied out of the terminal for the builder.
+pub struct Visual {
+    /// The row is reordered; otherwise every column shows itself.
+    on: bool = false
+    /// The logical column at each visual column.
+    logical: Vec<u16> = []
+    /// Per logical column: drawn mirrored.
+    mirrored: Vec<bool> = []
+}
+
+pub fn Visual.is_on(v: Visual) -> bool { v.on }
+
+/// The logical column drawn at visual column `x`.
+pub fn Visual.logical(v: Visual, x: u16) -> u16 {
+    if v.on && x.to_u64() < v.logical.len() { v.logical[x.to_u64()] } else { x }
+}
+
+/// `c`, at logical column `col`, as drawn: its mirror image where the row mirrors it.
+pub fn Visual.glyph(v: Visual, c: u32, col: u16) -> u32 {
+    if !v.on || col.to_u64() >= v.mirrored.len() || !v.mirrored[col.to_u64()] { return c }
+    if engine.bidi.mirror(c) is .Some(m) { return m }
+    for p in BOX_MIRRORS {
+        if c == p.0 { return p.1 }
+        if c == p.1 { return p.0 }
+    }
+    c
+}
+
+/// Whether `c` is a letter of a right-to-left script whose letters join (Arabic, Syriac,
+/// Mandaic, N'Ko, Hanifi Rohingya, Adlam and the like): a word of them is one pin, shaped as a
+/// whole. Hebrew and Thaana letters stand alone and keep a cell each.
+priv fn joins(c: u32) -> bool {
+    let script = (c >= 0x0600 && c <= 0x08ff) // Arabic to Arabic Extended
+        || (c >= 0xfb50 && c <= 0xfdff) // Arabic Presentation Forms-A
+        || (c >= 0xfe70 && c <= 0xfeff) // Arabic Presentation Forms-B
+        || (c >= 0x10d00 && c <= 0x10d3f) // Hanifi Rohingya
+        || (c >= 0x10ec0 && c <= 0x10eff) // Arabic Extended-C
+        || (c >= 0x10f30 && c <= 0x10fff) // Sogdian to Elymaic, Chorasmian
+        || (c >= 0x1e900 && c <= 0x1e95f) // Adlam
+    let alone = (c >= 0x0780 && c <= 0x07bf) || (c >= 0x0800 && c <= 0x083f)
+    script && !alone && engine.bidi.bidi_class(c).is_rtl()
+}
+
+/// Whether `c` must be pinned in a reordered row: it reads right to left, or is an Arabic digit,
+/// which the bidi algorithm would move in the shared line.
+priv fn is_rtl(c: u32) -> bool { c >= 0x590 && engine.bidi.bidi_class(c) is .R | .AL | .AN }
+
+test "box drawing mirrors horizontally" {
+    let v = Visual { on: true, logical: [0, 1], mirrored: [false, true] }
+    assert v.glyph(0x250c, 1) == 0x2510 && v.glyph(0x2510, 1) == 0x250c
+    assert v.glyph('(', 1) == ')'
+    assert v.glyph('a', 0) == 'a' && v.glyph(0x250c, 0) == 0x250c
+}
+
+test "arabic letters join and hebrew letters stand alone" {
+    assert joins(0x0633) && joins(0x07ca) && !joins(0x05e9) && !joins(0x0793) && !joins('a')
+    assert is_rtl(0x05e9) && is_rtl(0x0661) && !is_rtl('1')
+}
