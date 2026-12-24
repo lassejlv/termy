@@ -13,6 +13,7 @@ Package {
     ]
     ffi: Ffi {
         symbols: ["blood_ui_post_event", "termy_app_*"]
-        common: Link { c_sources: ["platform/platform.c", "fonts.c"], c_flags: ["-std=c23", "-Wall", "-Wextra", "-Werror"] }
+        macos: Link { frameworks: ["CoreFoundation", "CoreServices"] }
+        common: Link { c_sources: ["platform/platform.c", "platform/crash.c", "fonts.c"], c_flags: ["-std=c23", "-Wall", "-Wextra", "-Werror"] }
     }
 }

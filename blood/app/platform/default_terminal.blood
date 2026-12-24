@@ -1,0 +1,173 @@
+/// `set_default_terminal`: making Termy the terminal the system opens.
+///
+/// - macOS: Launch Services' Shell role for Unix executables and shell scripts (what
+///   double-clicking a script opens) and the `termy` URL scheme, for the installed Termy.app
+///   (whose Info.plist declares them).
+/// - Linux: Termy first in `xdg-terminals.list` (the xdg-terminal-exec spec, which GNOME,
+///   KDE and the default-terminal launchers read), its desktop entry installed for the user
+///   when no package installed one, and the `termy` URL scheme's handler (`xdg-mime`).
+///   Debian's `x-terminal-emulator` is a system alternative only root can change; the dialog
+///   gives the command.
+namespace app.platform.default_terminal
+
+/// Makes Termy the default terminal and says how it went in a native dialog.
+pub fn set_with_dialog(mut term: app.app.Term) needs { app.tx.Sys, Sys } {
+    let result = try set()
+    let dialog = match result {
+        .Ok(detail) => app.dialog.MessageDialog.info("Termy is the default terminal").detail(detail),
+        .Err(e) => app.dialog.MessageDialog.info("Termy couldn't become the default terminal").detail(e.why),
+    }
+    term.ask((move dialog).button(app.dialog.MessageButton.default_action("OK")), .None, .Nothing)
+}
+
+pub shareable extern service Sys {
+    @target(os: "macos") fn set_handlers(id: std.ffi.CStr, mut status: i32) -> i32 = "termy_app_set_default_terminal"
+}
+
+priv fn set() -> str needs { app.tx.Sys, Sys } fails { app.platform.Error } {
+    match std.os.target() {
+        .MacOs => set_mac()?,
+        _ => set_linux()?,
+    }
+}
+
+priv fn set_mac() -> str needs { Sys } fails { app.platform.Error } {
+    let status: i32 = 0
+    match std.os.target() {
+        .MacOs => {
+            let step = Sys.set_handlers(c"com.lassevestergaard.termy", mut status)
+            if step == 1 { fail app.platform.err("Open the installed Termy.app to make it the default terminal.") }
+            if step == 2 { fail app.platform.err("macOS refused the change (error $status).") }
+            if step == 3 { fail app.platform.err("macOS refused the termy:// link handler (error $status).") }
+        }
+        _ => {}
+    }
+    "Scripts you open and termy:// links now open in Termy."
+}
+
+/// `list` (an `xdg-terminals.list`) with `entry` first and nowhere else.
+pub fn prefer(list: str, entry: str) -> str {
+    let out = "$entry\n"
+    for line in list.lines() {
+        let id = engine.config.trim(line)
+        if id.is_empty() { continue }
+        while id.starts_with("+") || id.starts_with("-") { id = id[1..].clone() }
+        if id != entry { out.push(line); out.push("\n") }
+    }
+    out
+}
+
+/// The desktop entry with `Exec` lines running `exe`.
+pub fn entry_for(exe: str) -> str {
+    let quoted = if exe.contains(" ") || exe.contains("\"") || exe.contains("\\") {
+        "\"${exe.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+    } else { exe.clone() }
+    let out = ""
+    for line in DESKTOP_ENTRY.lines() {
+        if line.starts_with(EXEC) { out.push("Exec=$quoted${line[EXEC.len()..]}\n") } else { out.push("$line\n") }
+    }
+    out
+}
+
+const EXEC: str = "Exec=termy"
+
+/// Where desktop entries live: the user's data folder first, then the system's.
+pub fn data_dirs(var: (str) -> Option<str>) -> Vec<str> {
+    let own = var("XDG_DATA_HOME") ?? ""
+    let home = var("HOME") ?? ""
+    let system = var("XDG_DATA_DIRS") ?? ""
+    let dirs = [if own.is_empty() { std.path.join(home, ".local/share") } else { own }]
+    for d in (if system.is_empty() { "/usr/local/share:/usr/share" } else { system }).split(":") {
+        if !d.is_empty() { dirs.push(d.clone()) }
+    }
+    dirs
+}
+
+priv fn set_linux() -> str needs { app.tx.Sys } fails { app.platform.Error } {
+    let file = "${app.platform.APP_ID}.desktop"
+    let own = std.sys.Env.var("XDG_DATA_HOME")
+    let home = std.sys.Env.var("HOME")
+    let system = std.sys.Env.var("XDG_DATA_DIRS")
+    let dirs = data_dirs { name =>
+        match name {
+            "HOME" => home.clone(),
+            "XDG_DATA_HOME" => own.clone(),
+            _ => system.clone(),
+        }
+    }
+    let installed = false
+    for d in dirs { if app.platform.is_file(std.path.join(d, "applications/$file")) { installed = true } }
+    let notes: Vec<str> = []
+    let exe: Result<str, std.sys.IoError> = try std.sys.Process.self_path()
+    if !installed {
+        let running = match exe {
+            .Ok(e) => e.clone(),
+            .Err(e) => fail app.platform.err("where is Termy? ${engine.config.io_text(e)}"),
+        }
+        let path = std.path.join(dirs[0], "applications/$file")
+        write(path, entry_for(running))?
+        notes.push("Installed $path for you.")
+    }
+    let config = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? ""
+    if config.is_empty() {
+        let .Some(h) = home else { fail app.platform.err("HOME is not set") }
+        config = std.path.join(h, ".config")
+    }
+    let list = std.path.join(config, "xdg-terminals.list")
+    let old: Option<str> = try std.sys.Fs.read_text(list)
+    write(list, prefer(old ?? "", file))?
+    notes.push("Termy is first in $list.")
+    let cmd = std.sys.command("xdg-mime")
+    cmd.args = ["default", file.clone(), "x-scheme-handler/termy"]
+    let mime: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+    if mime is .Some(out) && out.status == (.Code { code: 0 }) { notes.push("termy:// links open in Termy.") }
+    if engine.config.exists("/etc/alternatives/x-terminal-emulator") && exe is .Ok(exe) {
+        notes.push("Programs that start x-terminal-emulator follow a system setting: sudo update-alternatives --install /usr/bin/x-terminal-emulator x-terminal-emulator $exe 50 && sudo update-alternatives --set x-terminal-emulator $exe")
+    }
+    std.text.join(notes, "\n\n")
+}
+
+priv fn write(path: str, contents: str) needs { std.sys.Fs } fails { app.platform.Error } {
+    app.platform.write_atomic(path, contents) catch { e => fail app.platform.err("$path: ${engine.config.io_text(e)}") }
+}
+
+test "termy goes first in the terminal list once" {
+    let id = "com.lassevestergaard.termy.desktop"
+    assert prefer("", id) == "$id\n"
+    assert prefer("# mine\nkitty.desktop\n\n+$id\nfoot.desktop\n", id) == "$id\n# mine\nkitty.desktop\nfoot.desktop\n"
+}
+
+test "the desktop entry runs this binary" {
+    let entry = entry_for("/opt/termy/bin/termy")
+    assert entry.contains("\nExec=/opt/termy/bin/termy %F\n")
+    assert entry.contains("[Desktop Action new-window]\nName=New window\nExec=/opt/termy/bin/termy\n")
+    assert entry.contains("x-scheme-handler/termy")
+    assert entry.contains("X-TerminalArgExec=-e")
+    assert entry_for("/home/a/my apps/termy").contains("Exec=\"/home/a/my apps/termy\" %F")
+}
+
+test "entries are looked for in the user then system folders" {
+    let dirs = data_dirs { name =>
+        app.platform.lookup([("HOME", "/home/a"), ("XDG_DATA_DIRS", "/usr/share:/var/lib/flatpak/exports/share")], name)
+    }
+    assert dirs == ["/home/a/.local/share", "/usr/share", "/var/lib/flatpak/exports/share"]
+}
+
+test "setting it on linux writes the entry and the list" {
+    provide { app.tx.Sys } { provide { std.sys.Env.Test } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.join("home")?
+        std.sys.Fs.make_dir_all("$home/.config")?
+        std.sys.write_text("$home/.config/xdg-terminals.list", "foot.desktop\n")?
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.Env.Test.set("XDG_DATA_DIRS", dir.join("none")?)
+        let said = set_linux()?
+        let id = "com.lassevestergaard.termy.desktop"
+        assert said.starts_with("Installed $home/.local/share/applications/$id for you.\n\nTermy is first in $home/.config/xdg-terminals.list.")
+        assert std.sys.Fs.read_text("$home/.config/xdg-terminals.list")? == "$id\nfoot.desktop\n"
+        assert std.sys.Fs.read_text("$home/.local/share/applications/$id")?.contains("\nExec=/")
+        // The second time the entry is there.
+        assert set_linux()?.starts_with("Termy is first in ")
+    } }
+}

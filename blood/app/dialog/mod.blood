@@ -88,6 +88,8 @@ pub enum MessageResult {
 pub enum Then {
     /// An alert: nothing follows.
     Nothing,
+    /// "Termy CLI installed", with a button that copies the PATH command.
+    CliInstalled,
 }
 
 /// A question waiting for its answer (headless: tests answer it).
@@ -157,6 +159,7 @@ pub fn Term.ask(mut s: Term, move dialog: app.dialog.MessageDialog, unsupported:
 pub fn Term.answered(mut s: Term, move then: app.dialog.Then, choice: Option<u64>, mut tx: app.tx.Tx) needs { app.tx.Sys } {
     match then {
         .Nothing => {}
+        .CliInstalled => app.platform.cli.answered(choice, mut tx),
     }
 }
 

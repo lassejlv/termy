@@ -23,7 +23,7 @@ priv fn titled(name: Option<str>, pane: app.pane.Pane, tabs: engine.config.TabsC
             .Fallback => .Some(fallback(tabs)),
         }
         if found is .Some(title) {
-            let title = app.platform.trim(title)
+            let title = engine.config.trim(title)
             if !title.is_empty() { return first_chars(title, MAX_CHARS) }
         }
     }
@@ -64,8 +64,8 @@ priv fn shell(pane: app.pane.Pane, tabs: engine.config.TabsConfig, home: str) ->
 pub fn one_line(s: str) -> str { std.text.join(s.split_whitespace(), " ") }
 
 priv fn fallback(tabs: engine.config.TabsConfig) -> str {
-    let title = app.platform.trim(tabs.tab_title_fallback)
-    if title.is_empty() { "Terminal" } else { title.to_owned() }
+    let title = engine.config.trim(tabs.tab_title_fallback)
+    if title.is_empty() { "Terminal" } else { title }
 }
 
 /// `template` with `{cwd}` and `{command}` filled in.

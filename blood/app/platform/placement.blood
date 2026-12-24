@@ -243,7 +243,7 @@ pub fn Slots.flush(mut s: Slots) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio 
     s.dirty = .None
     let .Some(to) = path() else { return }
     app.platform.write_atomic(to, format(s.saved)) catch {
-        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("termy: could not save window placement: ${std.text.show(kind)}")
+        e => std.sys.Stdio.eprintln("termy: could not save window placement: ${engine.config.io_text(e)}")
     }
 }
 

@@ -114,7 +114,7 @@ pub fn Link.parse(url: str) -> Link fails { app.platform.Error } {
         let value = decode(coded)?
         if value.len() > MAX_VALUE { fail app.platform.err("the link's $key is too long") }
         if app.platform.has_control(value) { fail app.platform.err("the link's $key holds control characters") }
-        if app.platform.trim(value).is_empty() { continue }
+        if engine.config.trim(value).is_empty() { continue }
         match std.text.ascii_lower_str(key) {
             "dir" => dir = .Some(link_dir(value)?),
             "cmd" | "command" => command = .Some(value),
@@ -156,7 +156,7 @@ priv fn network_path(value: str) -> bool {
 /// `str::trim_start`: a character on the end keeps the space there.
 priv fn trim_start(s: str) -> str {
     let held = "$s."
-    let kept = app.platform.trim(held)
+    let kept = engine.config.trim(held)
     kept[..kept.len() - 1].clone()
 }
 

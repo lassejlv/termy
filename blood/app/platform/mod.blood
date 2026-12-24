@@ -89,8 +89,7 @@ pub fn is_file(path: str) -> bool needs { std.sys.Fs } { kind_at(path) is .Some(
 pub fn is_dir(path: str) -> bool needs { std.sys.Fs } { kind_at(path) is .Some(.Dir) }
 
 priv fn kind_at(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
-    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
-    match stat {
+    match engine.config.follow(path) {
         .Some(s) => .Some(s.kind),
         .None => .None,
     }
@@ -102,26 +101,19 @@ pub fn remove_quiet(path: str) needs { std.sys.Fs } { let _done: Option<()> = tr
 /// Removes a folder and all in it, which may be gone already.
 pub fn remove_tree_quiet(path: str) needs { std.sys.Fs } { let _done: Option<()> = try std.sys.Fs.remove_tree(path) }
 
+/// Opens a file or a folder in the app the person has for it, without waiting for that app.
+pub fn open_path(path: str) needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command(if std.os.macos() { "open" } else { "xdg-open" })
+    cmd.args = [path.clone()]
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let out = std.sys.Process.run_status(cmd) catch { e => fail err(engine.config.io_text(e)) }
+    if out.status != (.Code { code: 0 }) { fail err("${cmd.program} could not open it") }
+}
+
 /// Seconds since the Unix epoch.
 pub fn unix_now() -> u64 needs { std.sys.Clock } {
     std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000_000
-}
-
-/// `str::trim`: without the Unicode white space around it.
-pub fn trim(s: str) -> view str {
-    let from: u64 = 0
-    while from < s.len() {
-        let c = std.text.decode_char(s, from)
-        if !std.text.is_whitespace(c.c) { break }
-        from += c.len
-    }
-    let to = s.len()
-    while to > from {
-        let at = std.text.char_start_before(s, to)
-        if !std.text.is_whitespace(std.text.decode_char(s, at).c) { break }
-        to = at
-    }
-    s[from..to]
 }
 
 /// Whether `s` holds a control character, as `char::is_control` tells them.

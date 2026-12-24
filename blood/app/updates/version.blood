@@ -11,10 +11,10 @@ pub struct Version {
 /// `v1.2.3-beta.4+build`; a leading `v` and build metadata are ignored, missing parts are
 /// zero.
 pub fn Version.parse(tag: str) -> Option<Version> {
-    let text: view str = app.platform.trim(tag)
-    if text.starts_with("v") || text.starts_with("V") { text = text[1..] }
+    let text = engine.config.trim(tag)
+    if text.starts_with("v") || text.starts_with("V") { text = text[1..].clone() }
     let plus = text.find("+") ?? text.len()
-    text = text[..plus]
+    text = text[..plus].clone()
     let dash = text.find("-") ?? text.len()
     let pre: Vec<str> = []
     if dash < text.len() {

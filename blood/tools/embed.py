@@ -25,6 +25,9 @@ FILES = {
         ("THEMES_TERMY", f"{ENGINE}/src/config/themes/termy.tsv"),
         ("THEMES_COLLECTION", f"{ENGINE}/src/config/themes/collection.tsv"),
     ]),
+    "blood/app/platform/desktop_entry.blood": ("app.platform.default_terminal", [
+        ("DESKTOP_ENTRY", "crates/app/assets/linux/com.lassevestergaard.termy.desktop"),
+    ]),
     "blood/app/icons_data.blood": ("app.icons", [
         ("SVG_X", f"{ICONS}/x.svg"),
         ("SVG_PLUS", f"{ICONS}/plus.svg"),

@@ -72,7 +72,7 @@ pub fn Install.replaceable(i: Install) needs { std.sys.Fs, std.sys.Process } fai
     let dir = std.path.parent(path) catch { std.NotFound {} => fail app.platform.err("no folder") }
     let probe = std.path.join(dir, ".termy-update-probe-${std.sys.Process.pid()}")
     std.sys.Fs.write(probe, []) catch {
-        std.sys.IoError { kind, .. } => fail app.platform.err("can't write to $dir: ${std.text.show(kind)}")
+        e => fail app.platform.err("can't write to $dir: ${engine.config.io_text(e)}")
     }
     app.platform.remove_quiet(probe)
 }
@@ -112,14 +112,14 @@ priv fn tool(program: str, args: [str]) -> str needs { std.sys.Process } fails {
     let cmd = std.sys.command(program)
     for a in args { cmd.args.push(a.clone()) }
     let out = std.sys.run_bytes(cmd, 0) catch {
-        std.sys.IoError { kind, .. } => fail app.platform.err("couldn't run $program: ${std.text.show(kind)}")
+        e => fail app.platform.err("couldn't run $program: ${engine.config.io_text(e)}")
     }
     if out.status != (.Code { code: 0 }) {
         let said = std.text.from_utf8_lossy(out.stderr)
-        fail app.platform.err("$program: ${app.platform.trim(said)}")
+        fail app.platform.err("$program: ${engine.config.trim(said)}")
     }
     let answer = std.text.from_utf8_lossy(out.stdout)
-    app.platform.trim(answer).to_owned()
+    engine.config.trim(answer)
 }
 
 /// Unpacks the app from `zip` beside `bundle`, checks it and swaps it in.
@@ -131,7 +131,7 @@ priv fn replace_bundle(bundle: str, zip: str, version: app.updates.Version)
     let staging = std.path.join(dir, STAGING)
     app.platform.remove_tree_quiet(staging)
     std.sys.Fs.create_dir(staging) catch {
-        std.sys.IoError { kind, .. } => fail app.platform.err("$staging: ${std.text.show(kind)}")
+        e => fail app.platform.err("$staging: ${engine.config.io_text(e)}")
     }
     let result = try unpack_and_swap(bundle, zip, staging, version)
     app.platform.remove_tree_quiet(staging)
@@ -148,12 +148,12 @@ priv fn unpack_and_swap(bundle: str, zip: str, staging: str, version: app.update
     check_bundle(new, version)?
     let aside = std.path.join(staging, "Previous.app")
     std.sys.Fs.rename(bundle, aside) catch {
-        std.sys.IoError { kind, .. } => fail app.platform.err("couldn't move the old app: ${std.text.show(kind)}")
+        e => fail app.platform.err("couldn't move the old app: ${engine.config.io_text(e)}")
     }
     std.sys.Fs.rename(new, bundle) catch {
-        std.sys.IoError { kind, .. } => {
+        e => {
             let _back: Option<()> = try std.sys.Fs.rename(aside, bundle)
-            fail app.platform.err("couldn't move the new app in: ${std.text.show(kind)}")
+            fail app.platform.err("couldn't move the new app in: ${engine.config.io_text(e)}")
         }
     }
 }
@@ -189,10 +189,10 @@ priv fn head_of(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoErr
 priv fn replace_appimage(image: str, downloaded: str) needs { std.sys.Fs, std.os.Libc } fails { app.platform.Error } {
     if !is_appimage(downloaded) { fail app.platform.err("the update isn't an AppImage") }
     make_executable(downloaded) catch {
-        std.sys.IoError { kind, .. } => fail app.platform.err("$downloaded: ${std.text.show(kind)}")
+        e => fail app.platform.err("$downloaded: ${engine.config.io_text(e)}")
     }
     std.sys.Fs.rename(downloaded, image) catch {
-        std.sys.IoError { kind, .. } => fail app.platform.err("$image: ${std.text.show(kind)}")
+        e => fail app.platform.err("$image: ${engine.config.io_text(e)}")
     }
 }
 

@@ -40,8 +40,8 @@ priv fn curl(url: str) -> std.sys.Command needs { std.sys.Env } {
 
 priv fn run(cmd: std.sys.Command) -> Vec<u8> needs { std.sys.Process } fails { app.platform.Error } {
     let out = std.sys.run_bytes(cmd, 0) catch {
-        std.sys.IoError { kind, .. } => {
-            fail app.platform.err(if kind == .NotFound { "curl isn't installed" } else { "couldn't run curl: ${std.text.show(kind)}" })
+        e => {
+            fail app.platform.err(if e.kind == .NotFound { "curl isn't installed" } else { "couldn't run curl: ${engine.config.io_text(e)}" })
         }
     }
     if out.status != (.Code { code: 0 }) {
@@ -55,9 +55,9 @@ priv fn run(cmd: std.sys.Command) -> Vec<u8> needs { std.sys.Process } fails { a
 
 /// What curl's error output says, without its name in front.
 priv fn complaint(said: str) -> str {
-    let text = app.platform.trim(said)
-    while text.starts_with("curl: ") { text = text[6..] }
-    if text.is_empty() { "the request failed" } else { text.to_owned() }
+    let text = engine.config.trim(said)
+    while text.starts_with("curl: ") { text = text[6..].clone() }
+    if text.is_empty() { "the request failed" } else { text }
 }
 
 /// The release list. Blocks.

@@ -38,3 +38,37 @@ uint64_t termy_app_memory_unit(void) {
     return page > 0 ? (uint64_t)page : 0;
 #endif
 }
+
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreServices/CoreServices.h>
+
+static CFStringRef cf(const char *s) { return CFStringCreateWithCString(NULL, s, kCFStringEncodingUTF8); }
+
+/* Makes the app `id` open shell scripts, Unix executables and termy:// links. 0 when it does; 1 when
+ * this isn't the installed app; 2 and 3 when macOS refused the files or the links, with why in
+ * `status`. */
+int32_t termy_app_set_default_terminal(const char *id, int32_t *status) {
+    static const char *const kinds[] = {"public.unix-executable", "com.apple.terminal.shell-script"};
+    CFBundleRef bundle = CFBundleGetMainBundle();
+    CFStringRef running = bundle ? CFBundleGetIdentifier(bundle) : NULL;
+    CFStringRef app = cf(id);
+    int32_t step = 0;
+    if (!running || !CFEqual(running, app)) step = 1;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    for (int i = 0; step == 0 && i < 2; i++) {
+        CFStringRef kind = cf(kinds[i]);
+        *status = LSSetDefaultRoleHandlerForContentType(kind, kLSRolesShell, app);
+        CFRelease(kind);
+        if (*status != 0) step = 2;
+    }
+    if (step == 0) {
+        *status = LSSetDefaultHandlerForURLScheme(CFSTR("termy"), app);
+        if (*status != 0) step = 3;
+    }
+#pragma clang diagnostic pop
+    CFRelease(app);
+    return step;
+}
+#endif

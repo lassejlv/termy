@@ -1,0 +1,130 @@
+/// The app menu's Install Termy CLI… (`menus`): links `~/.local/bin/termy` to this app.
+namespace app.platform.cli
+
+const PATH_COMMAND: str = r#"export PATH="$HOME/.local/bin:$PATH""#
+
+@derive(Copy, Eq, Show)
+enum Install { Created, AlreadyInstalled }
+
+pub fn install(mut term: app.app.Term) needs { app.tx.Sys } {
+    let dialog = install_current() catch {
+        app.platform.Error { why } => {
+            term.ask(app.dialog.MessageDialog.error("Couldn’t install the Termy CLI").detail(why), .None, .Nothing)
+            return
+        }
+    }
+    let title = match dialog {
+        .Created => "Termy CLI installed",
+        .AlreadyInstalled => "Termy CLI already installed",
+    }
+    let told = app.dialog.MessageDialog.info(title)
+        .detail("Try ~/.local/bin/termy ctl ls.\n\nIf your shell can’t find termy or finds a different executable, run this and add it to your shell profile (~/.zshrc for zsh):\n\n$PATH_COMMAND")
+        .button(app.dialog.MessageButton.default_action("Done"))
+        .button(app.dialog.MessageButton.new("Copy PATH Command"))
+    term.ask(told, .None, .CliInstalled)
+}
+
+/// The answer to "Termy CLI installed".
+pub fn answered(choice: Option<u64>, mut tx: app.tx.Tx) { if choice == .Some(1) { tx.copy_text(PATH_COMMAND) } }
+
+priv fn install_current() -> Install needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { app.platform.Error } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !std.path.is_abs(home) || !app.platform.is_dir(home) {
+        fail app.platform.err("Set HOME to your home folder, then reopen Termy and try again.")
+    }
+    let exe = std.sys.Process.self_path() catch {
+        e => fail app.platform.err("Couldn’t locate the running app: ${engine.config.io_text(e)}")
+    }
+    link(exe, home)?
+}
+
+/// `Path::canonicalize`: every part must be there.
+priv fn canonical(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    std.sys.Fs.resolve(path)?
+}
+
+/// Whether `exe` runs from a mounted disk image: one with the usual link to Applications.
+priv fn on_disk_image(exe: str) -> bool needs { std.sys.Fs } {
+    if !exe.starts_with("/Volumes/") { return false }
+    let end = exe.find_from("/", 9) ?? exe.len()
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat("${exe[..end]}/Applications")
+    stat is .Some(s) && s.kind == .Symlink
+}
+
+priv fn link(exe: str, home: str) -> Install needs { std.sys.Fs } fails { app.platform.Error } {
+    let from = canonical(exe) catch {
+        e => fail app.platform.err("Couldn’t find Termy: ${engine.config.io_text(e)}. Reopen the app and try again.")
+    }
+    if on_disk_image(from) || from.split("/").contains("AppTranslocation") {
+        fail app.platform.err("Move Termy to Applications, then open it there and try again. A link to this temporary copy won’t last.")
+    }
+    let bin = std.path.join(home, ".local/bin")
+    std.sys.Fs.make_dir_all(bin) catch {
+        e => fail app.platform.err("Couldn’t create ~/.local/bin: ${engine.config.io_text(e)}. Check that ~/.local and ~/.local/bin are writable folders.")
+    }
+    let cli = std.path.join(bin, "termy")
+    let made: Result<(), std.sys.IoError> = try std.sys.Fs.symlink(from, cli)
+    match made {
+        .Ok(_) => .Created,
+        .Err(e) => {
+            if e.kind != .Exists {
+                fail app.platform.err("Couldn’t create ~/.local/bin/termy: ${engine.config.io_text(e)}. Check that you can write to ~/.local/bin and try again.")
+            }
+            let target: Option<str> = try canonical(cli)
+            if target is .Some(t) && t == from { return .AlreadyInstalled }
+            fail app.platform.err("~/.local/bin/termy already exists. Nothing was replaced. Check it with ls -l ~/.local/bin/termy and move it aside before trying again.")
+        }
+    }
+}
+
+/// A program to link to, in a folder of its own.
+priv fn program_at(to: str) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    std.sys.Fs.make_dir_all(std.path.parent(to)?)?
+    std.sys.write_text(to, "#!/bin/sh\n")?
+}
+
+test "links the running copy once even with spaces in both paths" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("termy cli installed")?
+        defer dir.close_quiet()
+        let home = dir.join("a home")?
+        let exe = "$home/Test Apps/Termy.app/Contents/MacOS/termy"
+        program_at(exe)?
+        let cli = "$home/.local/bin/termy"
+        assert link(exe, home)? == .Created
+        assert std.sys.Fs.read_link(cli)? == std.sys.Fs.resolve(exe)?
+        assert link(cli, home)? == .AlreadyInstalled
+        assert std.sys.Fs.read_link(cli)? == std.sys.Fs.resolve(exe)?
+    }
+}
+
+test "preserves other commands and broken links" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.join("home")?
+        std.sys.Fs.make_dir_all("$home/.local/bin")?
+        let cli = "$home/.local/bin/termy"
+        std.sys.write_text(cli, "another program")?
+        assert (try link("/bin/sh", home)) is .Err(e) && e.why.starts_with("~/.local/bin/termy already exists.")
+        assert std.sys.Fs.read_text(cli)? == "another program"
+        std.sys.Fs.remove(cli)?
+        std.sys.Fs.symlink("other", cli)?
+        assert (try link("/bin/sh", home)) is .Err(_)
+        assert std.sys.Fs.read_link(cli)? == "other"
+        assert (try link("$home/gone", home)) is .Err(e) && e.why.starts_with("Couldn’t find Termy: No such file")
+    }
+}
+
+test "a translocated app does not leave a temporary link" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.join("home")?
+        let exe = "$home/AppTranslocation/id/d/Termy.app/Contents/MacOS/termy"
+        program_at(exe)?
+        assert (try link(exe, home)) is .Err(e) && e.why.contains("Applications")
+        assert !std.sys.Fs.exists("$home/.local")?
+    }
+}

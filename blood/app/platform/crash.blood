@@ -1,0 +1,106 @@
+/// The crash log: a trap writes a report (message, place, backtrace, versions) to the log
+/// folder before the process ends, and the next launch offers to open it in a native dialog.
+///
+/// Blood has no panic hook, so `crash.c` catches what the trap reporter prints to stderr. A release
+/// build has no symbols: its backtrace holds offsets into the program.
+namespace app.platform.crash
+
+/// The report's name, then its marker: the report the last launch's dialog already offered.
+const REPORT: str = "crash.log"
+const SEEN: str = "crash.seen"
+
+pub shareable extern service Sys {
+    fn install_log(path: std.ffi.CStr, head: std.ffi.CStr) -> i32 = "termy_app_crash_install"
+}
+
+/// Writes a report for every trap from now on. Call it on the main thread.
+pub fn install() needs { Sys, app.platform.Build, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some(dirs) = app.platform.Dirs.get() else { return }
+    install_at(dirs.logs)
+}
+
+priv fn install_at(logs: str) needs { Sys, app.platform.Build, std.sys.Fs, std.sys.Stdio } {
+    let path = std.path.join(logs, REPORT)
+    // The folder is made now: there is no making it while the process ends.
+    let made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(logs)
+    if made is .Err(e) {
+        std.sys.Stdio.eprintln("termy: could not write $path: ${engine.config.io_text(e)}")
+        return
+    }
+    provide { std.mem.Arena } {
+        let to = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return }
+        let head = std.ffi.CStr.from_str(report_head(app.platform.OS, app.platform.arch())) catch { std.Malformed { .. } => return }
+        if Sys.install_log(to, head) == 0 { std.sys.Stdio.eprintln("termy: could not write $path: the path is too long") }
+    }
+}
+
+/// What a trap leaves in the log before its message, its place and the backtrace: when, the
+/// versions and the thread, as a `printf` format of the time and the thread's name.
+priv fn report_head(os: str, arch: str) -> str {
+    "--- termy ${app.platform.VERSION} crashed (unix time %lld)\nos: $os $arch\nthread: %s\npanic: "
+}
+
+/// The report the last launches left that no dialog offered yet: written after the marker.
+pub fn unseen(logs: str) -> Option<str> needs { std.sys.Fs } {
+    let report = std.path.join(logs, REPORT)
+    let .Some(written) = engine.config.follow(report) else { return .None }
+    if engine.config.follow(std.path.join(logs, SEEN)) is .Some(seen) && seen.modified.ns >= written.modified.ns { return .None }
+    .Some(report)
+}
+
+/// Marks every report so far as offered.
+pub fn mark_seen(logs: str) needs { std.sys.Fs, std.sys.Clock } {
+    let _done: Option<()> = try app.platform.write_atomic(std.path.join(logs, SEEN), "${app.platform.unix_now()}")
+}
+
+/// At launch, when the last run crashed: a native dialog saying so, with a button that opens
+/// the report.
+pub fn offer_report() needs { app.tx.Sys } {
+    let .Some(dirs) = app.platform.Dirs.get() else { return }
+    let .Some(report) = unseen(dirs.logs) else { return }
+    mark_seen(dirs.logs)
+    let dialog = app.dialog.MessageDialog.warning("Termy quit unexpectedly")
+        .detail("A crash report was saved to $report. Including it in a bug report helps fix the problem.")
+        .button(app.dialog.MessageButton.default_action("Open report"))
+        .button(app.dialog.MessageButton.cancel("Close"))
+    if app.dialog.show(dialog, .None) == .Some(0) {
+        app.platform.open_path(report) catch { e => std.sys.Stdio.eprintln("termy: could not open $report: ${e.why}") }
+    }
+}
+
+test "a report is offered once" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let logs = dir.join("logs")?
+        // No report yet.
+        assert unseen(logs) is .None
+        std.sys.Fs.make_dir_all(logs)?
+        std.sys.write_text("$logs/$REPORT", "--- termy crashed\n")?
+        assert unseen(logs) == .Some("$logs/$REPORT")
+        mark_seen(logs)
+        assert unseen(logs) is .None
+    }
+}
+
+priv fn missing(cells: Vec<u8>) -> u8 { cells[cells.len()] }
+
+test "a trap reports its message place versions and backtrace" {
+    provide { std.sys.Host, std.os.Libc, std.test.TrapChild, Sys, app.platform.Build } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let logs = dir.join("logs")?
+        std.sys.Fs.make_dir_all(logs)?
+        std.sys.write_text("$logs/$REPORT", "an earlier report\n")?
+        let (status, said) = std.test.child_report { =>
+            install_at(logs)
+            let _ = missing([1, 2])
+        }?
+        assert status != 0 && said.contains("blood trap: ")
+        let report = std.sys.Fs.read_text("$logs/$REPORT")?
+        assert report.starts_with("an earlier report\n--- termy ${app.platform.VERSION} crashed (unix time ")
+        assert report.contains("\nos: ${app.platform.OS} ${app.platform.arch()}\nthread: main\npanic: blood trap: bounds_check in ")
+        assert report.contains("crash.blood:") && report.contains("\nbacktrace:\n")
+        assert report.lines().len() > 8
+    }
+}
