@@ -71,7 +71,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 
 **Appearance.** The system's light or dark setting is not reported: `effectiveAppearance` on macOS, the settings portal over the same D-Bus client on Linux. Window transparency and blur are missing on both.
 
-**SVG icons.** Blood's `svg` package (`blood pkg add svg`) drew all seven icons at 26 px. Render once per icon, size and ink, then `upload_image`. `system_symbol` is macOS only.
+**SVG icons.** Done: `app.icons`. `Icons.sync` renders each icon between turns with Blood's `svg` package and uploads it; `app.icons.view(mut v, icons, .X, 12.0, alpha)` draws it. `svg` (with `color` and `xml`, all from Blood's own repository, pinned in `package.lock`) is the app's one dependency beside `ui`, in place of Rune's `svg` feature: strokes on a canvas darken where they cross at the chrome's half-clear ink. A new icon goes into `blood/tools/embed.py` and `USED`. `system_symbol` is macOS only.
 
 **Fonts.** `r.font(slot, spec)` takes a family, a PostScript name or a path. Slots 16 and up are ours: one per family, weight and slant. Fonts in memory are missing, so the bundled Symbols Nerd Font must be a file beside the binary or be embedded in the host's C (`#embed` works with Clang 19). Fallback after that is Fontconfig's or CoreText's choice. Ink bounds of a glyph are missing, which `Metrics::measure` and `Builder::fit_pins` need.
 

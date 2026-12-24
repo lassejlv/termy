@@ -1,0 +1,105 @@
+/// The `open_config` action opens the config in a text editor, creating an empty file if
+/// needed. Defaults live in code. The live reload applies each save.
+///
+/// macOS hands it to the default text editor (`open -t`). Elsewhere `$VISUAL` or `$EDITOR` runs
+/// in a new tab when either is set, because `xdg-open` hands a `.toml` file to whatever claims
+/// it (a word processor, an archive manager); without them it goes to `xdg-open`, and when that
+/// fails, `vi` runs in a new tab.
+namespace app.editor
+
+/// Creates an empty file at `path` (and its directory) unless a file is there. Returns whether
+/// it made one.
+pub fn ensure(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path) ?? false { return false }
+    let dir = std.path.parent(path) catch { std.NotFound {} => "" }
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.CreateNew) catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .Exists { return false }
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    true
+}
+
+/// How `open_config` opens the file: a program run in the background, or a command in a new
+/// tab.
+@derive(Eq, Show)
+pub enum Opener {
+    System(Vec<str>),
+    Tab(Vec<str>),
+}
+
+/// How the config at `path` opens on `os`, given `$VISUAL` and `$EDITOR`: the system's text
+/// editor on macOS, else the user's editor in a tab when one is set, else the system's opener.
+pub fn opener(os: std.os.Os, visual: Option<str>, editor: Option<str>, path: str) -> Opener {
+    if os is .MacOs { return .System(["open", "-t", path.clone()]) }
+    if chosen(visual, editor) is .Some(_) { return .Tab(tab_editor(visual, editor, path)) }
+    .System(["xdg-open", path.clone()])
+}
+
+/// `visual`, else `editor`, when set to more than blanks.
+priv fn chosen(visual: Option<str>, editor: Option<str>) -> Option<str> {
+    if visual is .Some(e) && !e.trim().is_empty() { return .Some(e.trim()) }
+    if editor is .Some(e) && !e.trim().is_empty() { return .Some(e.trim()) }
+    .None
+}
+
+/// What a tab editor's script runs first: the edited file's name (its last argument) as the
+/// title, which the tab shows until the editor sets its own.
+pub const TITLE_FILE: str = "for f; do :; done; printf '\\033]2;%s\\007' \"$${f##*/}\"; "
+
+/// The command a tab runs to edit `path`: `visual`, else `editor`, else `vi`, through the
+/// shell as Git does, so an editor with arguments (`code --wait`) works.
+pub fn tab_editor(visual: Option<str>, editor: Option<str>, path: str) -> Vec<str> {
+    let editor = chosen(visual, editor) ?? "vi"
+    let script = TITLE_FILE.clone()
+    script.push(editor)
+    script.push(" \"$$@\"")
+    ["/bin/sh", "-c", move script, move editor, path.clone()]
+}
+
+test "openers follow the platform" {
+    let file = "/home/me/.config/termy/config.toml"
+    assert opener(.MacOs, .None, .None, file) == .System(["open", "-t", file.clone()])
+    assert opener(.Linux, .None, .None, file) == .System(["xdg-open", file.clone()])
+}
+
+test "linux prefers the users editor in a tab to xdg open" {
+    let path = "/c/config.toml"
+    assert opener(.Linux, .Some("nvim"), .Some("nano"), path) == .Tab(tab_editor(.Some("nvim"), .None, path))
+    assert opener(.Linux, .None, .Some("hx"), path) == .Tab(tab_editor(.None, .Some("hx"), path))
+    // Blank variables are unset.
+    assert opener(.Linux, .Some(" "), .Some(""), path) == .System(["xdg-open", path.clone()])
+    // macOS keeps the default text editor.
+    assert opener(.MacOs, .Some("nvim"), .None, path) == .System(["open", "-t", path.clone()])
+}
+
+priv fn runs(editor: str) -> str {
+    let s = TITLE_FILE.clone()
+    s.push(editor)
+    s.push(" \"$$@\"")
+    s
+}
+
+test "the tab editor prefers visual then editor then vi" {
+    let path = "/c/config.toml"
+    assert tab_editor(.Some("nvim"), .Some("nano"), path)[2] == runs("nvim")
+    assert tab_editor(.None, .Some("code --wait"), path)[2] == runs("code --wait")
+    assert tab_editor(.Some(" "), .None, path)[2] == runs("vi")
+    assert tab_editor(.None, .None, path) == ["/bin/sh", "-c", runs("vi"), "vi", path.clone()]
+}
+
+test "ensure creates an empty file once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("termy-editor")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("nested/config.toml")?
+        assert ensure(path)?
+        assert std.sys.Fs.read_text(path)? == ""
+        std.sys.write_text(path, "[font]\nsize = 20\n")?
+        assert !ensure(path)?
+        assert std.sys.Fs.read_text(path)? == "[font]\nsize = 20\n"
+    }
+}

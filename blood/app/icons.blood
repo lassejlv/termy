@@ -1,0 +1,91 @@
+/// The window's icons: outline Lunicons from `crates/app/assets/icons`, in place of Rune's
+/// `Icon` and `icon`. An icon is an image: `Icons.sync` renders each one between turns, in the
+/// theme's text colour at the window's scale, and the view draws it at the ink's alpha.
+namespace app.icons
+
+@derive(Copy, Eq, Show)
+pub enum Icon { X, Plus, Search, CaseSensitive, Regex, ChevronUp, ChevronDown }
+
+priv fn Icon.svg(i: Icon) -> str {
+    match i {
+        .X => SVG_X,
+        .Plus => SVG_PLUS,
+        .Search => SVG_SEARCH,
+        .CaseSensitive => SVG_CASE_SENSITIVE,
+        .Regex => SVG_REGEX,
+        .ChevronUp => SVG_CHEVRON_UP,
+        .ChevronDown => SVG_CHEVRON_DOWN,
+    }
+}
+
+/// Every icon the window draws and its size in points.
+const USED: [(Icon, f32); 10] = [
+    (.X, 12.0), (.X, 13.0), (.X, 16.0), (.Plus, 14.0), (.Search, 14.0), (.Search, 16.0),
+    (.CaseSensitive, 16.0), (.Regex, 16.0), (.ChevronUp, 16.0), (.ChevronDown, 16.0),
+]
+
+pub struct Icons {
+    /// The image of each entry of `USED`; empty before the first `sync`.
+    images: Vec<ui.ImageId> = []
+    ink: u32 = 0
+    scale: f32 = 0.0
+}
+
+/// `icon` in `ink` (0xRRGGBB) on nothing, `px` device pixels a side, as straight RGBA.
+pub fn render(icon: Icon, px: u64, ink: u32) -> Vec<u8> {
+    let colour = "#"
+    colour.push_hex_u64(ink.to_u64(), 6)
+    let drawn = icon.svg().replace("currentColor", colour)
+    let surface = svg.render(drawn, px, px) catch { _ => return [] }
+    let svg.Surface { pixels, .. } = move surface
+    pixels
+}
+
+/// Renders the icons again when the text colour or the scale changed. Returns whether it did.
+pub fn Icons.sync(mut icons: Icons, ink: u32, scale: f32, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    if !icons.images.is_empty() && icons.ink == ink && icons.scale == scale { return false }
+    let fresh = icons.images.is_empty()
+    for i in 0..USED.len() {
+        let (icon, size) = USED[i]
+        let px = std.f32.round(size * scale).to_u64()
+        let pixels = render(icon, px, ink)
+        if fresh { icons.images.push(sh.upload_image(pixels, px, px)) }
+        else { icons.images[i] = sh.replace_image(icons.images[i], pixels, px, px) }
+    }
+    icons.ink = ink
+    icons.scale = scale
+    true
+}
+
+pub fn Icons.get(icons: Icons, icon: Icon, size: f32) -> ui.ImageId {
+    if icons.images.is_empty() { return ui.ImageId.none() }
+    for i in 0..USED.len() {
+        let (it, at) = USED[i]
+        if it == icon && at == size { return icons.images[i] }
+    }
+    assert false
+    ui.ImageId.none()
+}
+
+/// Draws `icon` `size` points a side, at `alpha` of the text colour.
+pub fn view<Msg>(mut v: ui.View<Msg>, icons: Icons, icon: Icon, size: f32, alpha: f32) {
+    let style = v.style(ui.Style { opacity: alpha, ..ui.Style {} })
+    v.image_styled("icon", ui.Size { w: size, h: size }, icons.get(icon, size), style)
+}
+
+test "every icon renders in the ink it is given" {
+    for i in 0..USED.len() {
+        let (icon, size) = USED[i]
+        let px = (size * 2.0).to_u64()
+        let pixels = render(icon, px, 0xff8000)
+        assert pixels.len() == px * px * 4
+        let inked: u64 = 0
+        for at in 0..px * px {
+            if pixels[at * 4 + 3] == 255 {
+                assert pixels[at * 4] == 255 && pixels[at * 4 + 1] >= 127 && pixels[at * 4 + 1] <= 129 && pixels[at * 4 + 2] == 0
+                inked += 1
+            }
+        }
+        assert (icon, inked > 0) == (icon, true)
+    }
+}

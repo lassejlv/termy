@@ -12,6 +12,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 ENGINE = "crates/engine"
+ICONS = "crates/app/assets/icons"
 # generated file: (namespace, [(constant, source)])
 FILES = {
     "blood/engine/shell_integration/scripts.blood": ("engine.shell_integration", [
@@ -23,6 +24,15 @@ FILES = {
     "blood/engine/config/themes_data.blood": ("engine.config", [
         ("THEMES_TERMY", f"{ENGINE}/src/config/themes/termy.tsv"),
         ("THEMES_COLLECTION", f"{ENGINE}/src/config/themes/collection.tsv"),
+    ]),
+    "blood/app/icons_data.blood": ("app.icons", [
+        ("SVG_X", f"{ICONS}/x.svg"),
+        ("SVG_PLUS", f"{ICONS}/plus.svg"),
+        ("SVG_SEARCH", f"{ICONS}/search.svg"),
+        ("SVG_CASE_SENSITIVE", f"{ICONS}/case-sensitive.svg"),
+        ("SVG_REGEX", f"{ICONS}/regex.svg"),
+        ("SVG_CHEVRON_UP", f"{ICONS}/chevron-up.svg"),
+        ("SVG_CHEVRON_DOWN", f"{ICONS}/chevron-down.svg"),
     ]),
 }
 
