@@ -46,6 +46,7 @@ UI_LINUX_DEP_LIB("freetype");
 // Termy: the families looked in after a face's own list (COMMON_FAMILIES), and "not looked for yet".
 #define COMMON_MAX     11u
 #define COMMON_MATH    7u
+#define FC_ANSWERS     128u
 #define NO_SLOT        0xFFFFu
 #define MEM_FONTS      8u
 #define FACE_ITALIC    4u
@@ -132,13 +133,15 @@ struct UiText {
     FaceFile     faces[UI_FACE_SLOTS];
     FaceFile     more[MORE_FALLBACKS];
     uint32_t     more_n;
-    // Termy: per face slot, the rest of its family list, as slots of 'more'.
+    // Termy: per face slot, its family list, and the list's other families as slots of 'more', looked
+    // up when a character first needs them: a query to Fontconfig takes a third of a millisecond.
+    char        *spec[UI_FACE_SLOTS];
     uint16_t     chain[UI_FACE_SLOTS][CHAIN_MAX];
+    bool         chain_ready[UI_FACE_SLOTS];
     // Termy: the weight and slant (weight | FACE_ITALIC) each slot was registered with, and per such
-    // style the slots of COMMON_FAMILIES, found the first time a character needs them.
+    // style the slots of the common families, NO_SLOT until a character needs one (common_slot).
     uint8_t      face_style[UI_FACE_SLOTS];
     uint16_t     common[8][COMMON_MAX];
-    bool         common_ready[8];
     uint16_t     emoji_slot;
     FaceItem     items[SHAPE_CAP];
     // Termy: the emoji and math fonts the shaped line asked for by name, 0 for none (line_baseline).
@@ -182,7 +185,7 @@ static bool name_matches(FcPattern *m, const char *object, const char *want) {
 // FC_POSTSCRIPT_NAME) at 'weight'. With 'exact', only a face whose own name is 'name' counts:
 // Fontconfig always answers something, so a substitute would otherwise pass for the family asked.
 // Termy: upright or italic; a family without an italic is slanted, as Rune does.
-static bool fc_find(const char *object, const char *name, int weight, bool italic, bool exact, FaceFile *out) {
+static bool fc_ask(const char *object, const char *name, int weight, bool italic, bool exact, FaceFile *out) {
     FcPattern *pat = FcPatternCreate();
     if (!pat) return false;
     FcPatternAddString(pat, object, (const FcChar8 *)name);
@@ -214,6 +217,34 @@ static bool fc_find(const char *object, const char *name, int weight, bool itali
         FcPatternDestroy(m);
     }
     FcPatternDestroy(pat);
+    return ok;
+}
+
+// Termy: fc_ask, asked once a process: its answer holds until Fontconfig is started again, and every
+// window and style asks for the same few families, at a fifth of a millisecond or more each.
+static bool fc_find(const char *object, const char *name, int weight, bool italic, bool exact, FaceFile *out) {
+    static struct { char object, name[64]; int weight; bool italic, exact, ok; FaceFile found; } kept[FC_ANSWERS];
+    static uint32_t kept_n;
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    if (strlen(name) >= sizeof(kept[0].name)) return fc_ask(object, name, weight, italic, exact, out);
+    pthread_mutex_lock(&mu);
+    uint32_t i = 0;
+    while (i < kept_n && !(kept[i].object == object[0] && kept[i].weight == weight && kept[i].italic == italic && kept[i].exact == exact &&
+                           strcmp(kept[i].name, name) == 0)) i++;
+    FaceFile fresh = { .set = false };
+    bool ok = i < kept_n ? kept[i].ok : fc_ask(object, name, weight, italic, exact, &fresh);
+    if (i == kept_n && kept_n < FC_ANSWERS) {
+        kept[i].object = object[0];
+        kept[i].weight = weight;
+        kept[i].italic = italic;
+        kept[i].exact = exact;
+        kept[i].ok = ok;
+        kept[i].found = fresh;
+        memcpy(kept[i].name, name, strlen(name) + 1u);
+        kept_n++;
+    }
+    if (ok) *out = i < kept_n ? kept[i].found : fresh;
+    pthread_mutex_unlock(&mu);
     return ok;
 }
 
@@ -305,6 +336,7 @@ UiText *ui_text_create(float scale) {
     t->buf = hb_buffer_create();
     t->color_dirty_y0 = UI_COLOR_ATLAS_DIM;
     t->emoji_slot = NO_SLOT;
+    memset(t->common, 0xFF, sizeof(t->common));
     if (!t->atlas || !hb_buffer_allocation_successful(t->buf) || FT_Init_FreeType(&t->ft) != 0 || !FcInit()) {
         ui_text_destroy(t);
         return NULL;
@@ -333,6 +365,7 @@ void ui_text_destroy(UiText *t) {
     }
     if (t->buf) hb_buffer_destroy(t->buf);
     free(t->color_atlas);
+    for (uint32_t i = 0; i < UI_FACE_SLOTS; i++) free(t->spec[i]);
     if (t->ft) FT_Done_FreeType(t->ft);
     free(t->atlas);
     free(t);
@@ -387,26 +420,21 @@ static bool find_family(UiText *t, const char *name, bool quoted, uint32_t weigh
            fc_find(FC_POSTSCRIPT_NAME, name, w, false, true, out);
 }
 
-// Termy: 'spec' is a CSS family list. The first family there is becomes the face, and the others
-// are where a character it lacks is looked for, before Fontconfig is asked.
-bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight) {
-    if (!t || face < UI_FACE_USER || face >= UI_FACE_SLOTS || !spec || spec_len == 0 || spec_len >= PATH_CAP) return false;
-    if (memchr(spec, 0, (size_t)spec_len) != NULL) return false;
-    bool italic = (weight & FACE_ITALIC) != 0u;
-    weight &= 3u;
-    FaceFile found = { .set = false };
-    uint16_t chain[CHAIN_MAX] = { 0 };
+// Termy: the families of a CSS list that are installed: the first into 'first' and, when 'chain' is
+// given, the others into it as slots of 'more'. Without 'chain' the search ends at the first.
+static bool find_families(UiText *t, const char *spec, uint32_t weight, bool italic, FaceFile *first, uint16_t *chain) {
+    size_t len = strlen(spec);
     uint32_t chain_n = 0;
-    for (uint64_t at = 0; at < spec_len;) {
-        char name[PATH_CAP];
+    *first = (FaceFile){ .set = false };
+    for (size_t at = 0; at < len;) {
+        char name[PATH_CAP], quote = 0;
         size_t n = 0;
-        uint8_t quote = 0;
         bool quoted = false;
-        for (; at < spec_len && (quote || spec[at] != ','); at++) {
-            uint8_t c = spec[at];
+        for (; at < len && (quote || spec[at] != ','); at++) {
+            char c = spec[at];
             if (quote ? c == quote : (c == '"' || c == '\'')) { quoted = true; quote = quote ? 0 : c; continue; }
             if (n == 0 && c == ' ' && !quote) continue;
-            name[n++] = (char)c;
+            name[n++] = c;
         }
         at++;
         while (n > 0 && name[n - 1] == ' ') n--;
@@ -417,20 +445,48 @@ bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64
         for (size_t i = 0; n > 0 && i < (ui_mono ? 5u : 1u); i++) {
             FaceFile one = { .set = false };
             if (!(i == 0 ? find_family(t, name, quoted, weight, italic, &one) : find_family(t, monos[i - 1u], true, weight, italic, &one))) continue;
-            if (!found.set) found = one;
+            if (!first->set) *first = one;
             else if (chain_n < CHAIN_MAX && (chain[chain_n] = more_slot(t, &one)) != 0u) chain_n++;
+            if (!chain) return true;
         }
     }
+    return first->set;
+}
+
+// Termy: 'spec' is a CSS family list. The first family there is becomes the face, and the others
+// are where a character it lacks is looked for (chain_slots), before Fontconfig is asked.
+bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight) {
+    if (!t || face < UI_FACE_USER || face >= UI_FACE_SLOTS || !spec || spec_len == 0 || spec_len >= PATH_CAP) return false;
+    if (memchr(spec, 0, (size_t)spec_len) != NULL) return false;
+    char *kept = strndup((const char *)spec, (size_t)spec_len);
+    if (!kept) return false;
+    bool italic = (weight & FACE_ITALIC) != 0u;
+    weight &= 3u;
+    FaceFile found;
+    (void)find_families(t, kept, weight, italic, &found, NULL);
     // Whatever the slot held before, no glyph or sized face made from it is used again.
     for (uint32_t i = 0; i < FONT_CACHE; i++) {
         if (t->fonts[i].used && (t->fonts[i].key >> 16) == face) drop_font(&t->fonts[i]);
     }
     t->atlas_full = true;
     t->faces[face] = found;
-    memcpy(t->chain[face], chain, sizeof(chain));
+    free(t->spec[face]);
+    t->spec[face] = kept;
+    t->chain_ready[face] = false;
+    memset(t->chain[face], 0, sizeof(t->chain[face]));
     t->face_style[face] = (uint8_t)(weight | (italic ? FACE_ITALIC : 0u));
     memset(t->fallback_map, 0, sizeof(t->fallback_map));
     return found.set;
+}
+
+// Termy: the other families of a face's list, a 0 after the last.
+static const uint16_t *chain_slots(UiText *t, uint32_t face) {
+    if (!t->chain_ready[face]) {
+        t->chain_ready[face] = true;
+        FaceFile first;
+        if (t->spec[face]) (void)find_families(t, t->spec[face], t->face_style[face] & 3u, (t->face_style[face] & FACE_ITALIC) != 0u, &first, t->chain[face]);
+    }
+    return t->chain[face];
 }
 
 // Termy: the big-endian numbers of a font's table, 'len' of them bytes read into 'buf'.
@@ -793,22 +849,19 @@ static uint32_t ask_fontconfig(UiText *t, const char *family, const uint32_t *ch
 }
 
 // Termy: where Rune looks after a style's own families: its default sans, LINUX_SYMBOL_FAMILIES,
-// and from COMMON_MATH on MATH_FAMILIES.
-static const uint16_t *common_slots(UiText *t, uint32_t style) {
+// and from COMMON_MATH on MATH_FAMILIES. The slot of family 'i', 0 when it is not installed.
+static uint32_t common_slot(UiText *t, uint32_t style, uint32_t i) {
     static const char *const names[COMMON_MAX] = {
         "Inter", "DejaVu Sans", "Noto Sans", "Noto Sans Symbols 2", "Noto Sans Symbols2", "Noto Sans Symbols", "DejaVu Sans Mono",
         "Noto Sans Math", "STIX Two Math", "Noto Music", "Symbola",
     };
-    style &= 7u;
-    if (!t->common_ready[style]) {
-        t->common_ready[style] = true;
-        for (uint32_t i = 0; i < COMMON_MAX; i++) {
-            FaceFile found;
-            bool have = fc_find(FC_FAMILY, names[i], fc_weight(style & 3u), (style & FACE_ITALIC) != 0u, true, &found);
-            t->common[style][i] = have ? more_slot(t, &found) : 0u;
-        }
+    uint16_t *slot = &t->common[style & 7u][i];
+    if (*slot == NO_SLOT) {
+        FaceFile found;
+        bool have = fc_find(FC_FAMILY, names[i], fc_weight(style & 3u), (style & FACE_ITALIC) != 0u, true, &found);
+        *slot = have ? more_slot(t, &found) : 0u;
     }
-    return t->common[style];
+    return *slot;
 }
 
 // Termy: the languages that write Han differently, by what else is in the text; 0 is none.
@@ -871,16 +924,18 @@ static uint32_t slot_for(UiText *t, uint32_t own, uint32_t cp, TextLang lang, ui
     }
     if (!e) e = &t->fallback_map[home & (FALLBACK_MAP - 1u)];
     uint32_t face = own < UI_FACE_SLOTS ? own : 0u, style = t->face_style[face], slot = 0u;
-    const uint16_t *common = common_slots(t, style);
     for (uint32_t i = COMMON_MATH; math && slot == 0u && i < COMMON_MAX; i++) {
-        if (common[i] != 0u && has_cp(t, common[i], px_q4, cp)) slot = common[i];
+        uint32_t common = common_slot(t, style, i);
+        if (common != 0u && has_cp(t, common, px_q4, cp)) slot = common;
     }
     if (slot == 0u && has_cp(t, own, px_q4, cp)) slot = own;
-    for (uint32_t i = 0; slot == 0u && i < CHAIN_MAX && t->chain[face][i] != 0u; i++) {
-        if (has_cp(t, t->chain[face][i], px_q4, cp)) slot = t->chain[face][i];
+    const uint16_t *chain = slot == 0u ? chain_slots(t, face) : NULL;
+    for (uint32_t i = 0; slot == 0u && i < CHAIN_MAX && chain[i] != 0u; i++) {
+        if (has_cp(t, chain[i], px_q4, cp)) slot = chain[i];
     }
     for (uint32_t i = 0; slot == 0u && i < COMMON_MAX; i++) {
-        if (common[i] != 0u && has_cp(t, common[i], px_q4, cp)) slot = common[i];
+        uint32_t common = common_slot(t, style, i);
+        if (common != 0u && has_cp(t, common, px_q4, cp)) slot = common;
     }
     if (slot == 0u && emoji_slot(t) != 0u && has_cp(t, emoji_slot(t), px_q4, cp)) slot = emoji_slot(t);
     if (slot == 0u) slot = script_slot(t, cp, style, lang, px_q4);
