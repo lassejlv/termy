@@ -1,0 +1,68 @@
+/// The levels of a line (L1) and its visual order (L2).
+namespace engine.bidi
+
+/// The line `start..end` of the resolved text: its levels after L1 into `levels`, and into
+/// `order` the index of the character shown at each visual position, left to right.
+pub fn Bidi.line(b: Bidi, start: u64, end: u64, mut levels: Vec<u8>, mut order: Vec<u64>) {
+    levels.clear()
+    levels.push_bytes(b.levels.view_of()[start..end])
+    // L1: separators, and whitespace (isolate controls, removed characters) before them or
+    // at the end of the line, go back to the paragraph level.
+    let trailing = true
+    let i = end
+    while i > start {
+        i -= 1
+        let class = b.classes[i]
+        if class is .S | .B {
+            levels[i - start] = b.paragraph_level(i)
+            trailing = true
+        } else if trailing && ((class is .WS | .FSI | .LRI | .RLI | .PDI) || class.is_removed()) {
+            levels[i - start] = b.paragraph_level(i)
+        } else {
+            trailing = false
+        }
+    }
+    reorder(levels, mut order)
+    for k in 0..order.len() { order[k] += start }
+}
+
+/// L2: `order` gets the positions `0..levels.len()` in visual order: from the highest level
+/// down to the lowest odd level present, every run at that level or above is reversed.
+pub fn reorder(levels: [u8], mut order: Vec<u64>) {
+    let n = levels.len()
+    order.clear()
+    let max: u8 = 0
+    let min_odd: u8 = std.u8.MAX
+    let odd = false
+    for i in 0..n {
+        order.push(i)
+        let l = levels[i]
+        max = std.num.max(max, l)
+        if l & 1 == 1 {
+            min_odd = std.num.min(min_odd, l)
+            odd = true
+        }
+    }
+    if !odd { return }
+    let level = max
+    while level >= min_odd {
+        let i: u64 = 0
+        while i < n {
+            if levels[order[i]] < level {
+                i += 1
+            } else {
+                let run = i
+                while run < n && levels[order[run]] >= level { run += 1 }
+                let lo = i
+                let hi = run - 1
+                while lo < hi {
+                    order.swap(lo, hi)
+                    lo += 1
+                    hi -= 1
+                }
+                i = run
+            }
+        }
+        level -= 1
+    }
+}

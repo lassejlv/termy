@@ -1,0 +1,215 @@
+/// Resolving weak types (W1 to W7), bracket pairs (N0), neutrals (N1, N2) and implicit levels
+/// (I1, I2) over one isolating run sequence.
+namespace engine.bidi
+
+/// BD16's bracket stack depth.
+const MAX_BRACKETS: u64 = 63
+
+/// The strong direction a type counts as for N0 and N1: L, or R for R, EN and AN.
+priv fn strong(t: BidiClass) -> Option<BidiClass> {
+    match t {
+        .L => .Some(.L),
+        .R | .AL | .EN | .AN => .Some(.R),
+        _ => .None,
+    }
+}
+
+priv fn is_ni(t: BidiClass) -> bool { t is .B | .S | .WS | .ON | .LRI | .RLI | .FSI | .PDI }
+
+priv fn direction(level: u8) -> BidiClass { if level & 1 == 1 { .R } else { .L } }
+
+/// The level of the first character before `i` (or after, `forward`) that X9 kept, within
+/// `start..end`.
+priv fn Bidi.neighbour_level(b: Bidi, i: u64, forward: bool, start: u64, end: u64) -> Option<u8> {
+    if forward {
+        for j in i + 1..end { if !b.classes[j].is_removed() { return .Some(b.levels[j]) } }
+    } else {
+        let j = i
+        while j > start {
+            j -= 1
+            if !b.classes[j].is_removed() { return .Some(b.levels[j]) }
+        }
+    }
+    .None
+}
+
+/// The type of the `k`th character of `seq`.
+@inline
+priv fn Bidi.type_at(b: Bidi, seq: [u32], k: u64) -> BidiClass { b.types[seq[k].to_u64()] }
+
+/// W1 to N2 over `sequence`, in the paragraph `start..end` at level `paragraph`.
+pub fn Bidi.implicit(mut b: Bidi, start: u64, end: u64, paragraph: u8) {
+    let seq = std.mem.take(mut b.sequence)
+    let n = seq.len()
+    let first = seq[0].to_u64()
+    let last = seq[n - 1].to_u64()
+    let level = b.levels[first]
+    let before = b.neighbour_level(first, false, start, end) ?? paragraph
+    let after = if b.classes[last].is_isolate_initiator() { paragraph } else {
+        b.neighbour_level(last, true, start, end) ?? paragraph
+    }
+    let sos = direction(std.num.max(level, before))
+    let eos = direction(std.num.max(level, after))
+
+    // W1: NSM takes the type before it (ON after an isolate initiator or PDI).
+    for k in 0..n {
+        if b.type_at(seq, k) is .NSM {
+            let prev = if k == 0 { sos } else { b.type_at(seq, k - 1) }
+            b.types[seq[k].to_u64()] = if prev is .LRI | .RLI | .FSI | .PDI { .ON } else { prev }
+        }
+    }
+    // W2, W3: EN after AL is AN; AL is R.
+    let last_strong = sos
+    for i in seq {
+        let i = i.to_u64()
+        match b.types[i] {
+            .L => last_strong = .L,
+            .R => last_strong = .R,
+            .AL => {
+                last_strong = .AL
+                b.types[i] = .R
+            }
+            .EN => if last_strong is .AL { b.types[i] = .AN },
+            _ => {}
+        }
+    }
+    // W4: a single separator between two numbers of its kind.
+    for k in 1..std.num.max(n, 2) - 1 {
+        let prev = b.type_at(seq, k - 1)
+        let next = b.type_at(seq, k + 1)
+        match b.type_at(seq, k) {
+            .ES => if prev is .EN && next is .EN { b.types[seq[k].to_u64()] = .EN },
+            .CS => if prev == next && (prev is .EN | .AN) { b.types[seq[k].to_u64()] = prev },
+            _ => {}
+        }
+    }
+    // W5: terminators next to a European number.
+    let k: u64 = 0
+    while k < n {
+        if !(b.type_at(seq, k) is .ET) {
+            k += 1
+        } else {
+            let run_end = k
+            while run_end < n && (b.type_at(seq, run_end) is .ET) { run_end += 1 }
+            let touches = k > 0 && (b.type_at(seq, k - 1) is .EN) || run_end < n && (b.type_at(seq, run_end) is .EN)
+            if touches { for j in k..run_end { b.types[seq[j].to_u64()] = .EN } }
+            k = run_end
+        }
+    }
+    // W6, W7: other separators are neutral; EN after L is L.
+    last_strong = sos
+    for i in seq {
+        let i = i.to_u64()
+        match b.types[i] {
+            .ES | .ET | .CS => b.types[i] = .ON,
+            .L => last_strong = .L,
+            .R => last_strong = .R,
+            .EN => if last_strong is .L { b.types[i] = .L },
+            _ => {}
+        }
+    }
+
+    b.brackets(seq, sos, direction(level))
+
+    // N1, N2: neutrals between two of one direction take it, others the embedding's.
+    k = 0
+    while k < n {
+        if !is_ni(b.type_at(seq, k)) {
+            k += 1
+        } else {
+            let run_end = k
+            while run_end < n && is_ni(b.type_at(seq, run_end)) { run_end += 1 }
+            let lead = if k == 0 { sos } else { strong(b.type_at(seq, k - 1)) ?? sos }
+            let trail = if run_end == n { eos } else { strong(b.type_at(seq, run_end)) ?? eos }
+            let resolved = if lead == trail { lead } else { direction(level) }
+            for j in k..run_end { b.types[seq[j].to_u64()] = resolved }
+            k = run_end
+        }
+    }
+
+    b.sequence = move seq
+}
+
+/// I1, I2 over `start..end`, once every sequence's types are resolved: the levels the
+/// sequences' sos and eos come from stay explicit until then.
+pub fn Bidi.resolve_levels(mut b: Bidi, start: u64, end: u64) {
+    for i in start..end {
+        if !b.classes[i].is_removed() {
+            let odd = b.levels[i] & 1 == 1
+            b.levels[i] += match b.types[i] {
+                .R => if odd { 0 } else { 1 },
+                .AN | .EN => if odd { 1 } else { 2 },
+                .L => if odd { 1 } else { 0 },
+                _ => 0,
+            }
+        }
+    }
+}
+
+/// BD16 and N0: bracket pairs take the direction of what they enclose or surround.
+priv fn Bidi.brackets(mut b: Bidi, seq: [u32], sos: BidiClass, embedding: BidiClass) {
+    if b.chars.is_empty() { return }
+    b.stack.clear()
+    b.pairs.clear()
+    for k in 0..seq.len() {
+        let i = seq[k].to_u64()
+        if b.types[i] is .ON {
+            if bracket(b.chars[i]) is .Some(found) {
+                if found.1 {
+                    if b.stack.len() == MAX_BRACKETS { break }
+                    b.stack.push((found.0, k))
+                } else {
+                    let at = b.stack.len()
+                    while at > 0 && b.stack[at - 1].0 != found.0 { at -= 1 }
+                    if at > 0 {
+                        b.pairs.push((b.stack[at - 1].1, k))
+                        b.stack.truncate(at - 1)
+                    }
+                }
+            }
+        }
+    }
+    b.pairs.sort_unstable_by { x, y => x.0.cmp(y.0) }
+    let opposite: BidiClass = if embedding is .L { .R } else { .L }
+    for p in 0..b.pairs.len() {
+        let pair = b.pairs[p]
+        if b.enclosed(seq, pair.0, pair.1, embedding) is .Some(inside) {
+            let resolved = if inside == embedding { embedding } else { b.context(seq, pair.0) ?? sos }
+            b.set_bracket(seq, pair.0, if resolved == opposite { opposite } else { embedding })
+            b.set_bracket(seq, pair.1, if resolved == opposite { opposite } else { embedding })
+        }
+    }
+}
+
+/// The strong direction between the brackets `open` and `close`: the embedding's if it occurs,
+/// else the opposite one if that does.
+priv fn Bidi.enclosed(b: Bidi, seq: [u32], open: u64, close: u64, embedding: BidiClass) -> Option<BidiClass> {
+    let found: Option<BidiClass> = .None
+    for k in open + 1..close {
+        if strong(b.type_at(seq, k)) is .Some(d) {
+            found = .Some(d)
+            if d == embedding { break }
+        }
+    }
+    found
+}
+
+/// The strong direction before the bracket `open`.
+priv fn Bidi.context(b: Bidi, seq: [u32], open: u64) -> Option<BidiClass> {
+    let k = open
+    while k > 0 {
+        k -= 1
+        if strong(b.type_at(seq, k)) is .Some(d) { return .Some(d) }
+    }
+    .None
+}
+
+/// Resolves the bracket at `k` and the nonspacing marks on it.
+priv fn Bidi.set_bracket(mut b: Bidi, seq: [u32], k: u64, resolved: BidiClass) {
+    b.types[seq[k].to_u64()] = resolved
+    for j in k + 1..seq.len() {
+        let i = seq[j].to_u64()
+        if !(b.classes[i] is .NSM) { break }
+        b.types[i] = resolved
+    }
+}

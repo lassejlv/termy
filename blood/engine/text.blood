@@ -5,7 +5,19 @@ namespace engine.text
 @inline
 pub fn is_scalar(cp: u32) -> bool { cp < 0x11_0000 && cp & 0xffff_f800 != 0xd800 }
 
+/// `s.chars().collect()`.
+pub fn scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    for c in s.chars() {
+        let cp: u32 = c
+        out.push(cp)
+    }
+    out
+}
+
 test "surrogates and values past U+10FFFF are not scalars" {
     assert is_scalar('a') && is_scalar(0xd7ff) && is_scalar(0xe000) && is_scalar(0x10_ffff)
     assert !is_scalar(0xd800) && !is_scalar(0xdfff) && !is_scalar(0x11_0000)
 }
+
+test "scalars of a string" { assert scalars("a\u{e9}\u{1f600}") == [0x61, 0xe9, 0x1_f600] && scalars("") == [] }

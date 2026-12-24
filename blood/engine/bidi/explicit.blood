@@ -1,0 +1,191 @@
+/// Paragraph level (P2, P3), explicit levels and directions (X1 to X9) and isolating run
+/// sequences (X10, BD13).
+namespace engine.bidi
+
+/// The deepest embedding level (BD2).
+const MAX_DEPTH: u8 = 125
+
+@derive(Copy)
+priv struct Entry {
+    level: u8,
+    /// The directional override status: L, R or ON for none.
+    over: BidiClass,
+    isolate: bool,
+}
+
+/// BD9: pairs each isolate initiator with its PDI, within `start..end`.
+pub fn Bidi.match_isolates(mut b: Bidi, start: u64, end: u64) {
+    b.matching.clear()
+    for _ in 0..b.classes.len() { b.matching.push(NONE) }
+    b.stack.clear()
+    for i in start..end {
+        let c = b.classes[i]
+        if c.is_isolate_initiator() {
+            b.stack.push((i.to_u32(), 0))
+        } else if c is .PDI {
+            if b.stack.try_pop() is .Some(open) {
+                b.matching[open.0.to_u64()] = i.to_u32()
+                b.matching[i] = open.0
+            }
+        }
+    }
+}
+
+/// P2, P3: 0 or 1 from the first strong character in `start..end` outside isolates.
+pub fn Bidi.first_strong(b: Bidi, start: u64, end: u64) -> Option<u8> {
+    let i = start
+    while i < end {
+        match b.classes[i] {
+            .L => return .Some(0),
+            .R | .AL => return .Some(1),
+            .LRI | .RLI | .FSI => {
+                let pdi = b.matching[i]
+                if pdi == NONE { return .None }
+                i = pdi.to_u64()
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    .None
+}
+
+/// X1 to X9: each character's explicit level, with overrides applied to its type.
+pub fn Bidi.explicit(mut b: Bidi, start: u64, end: u64, paragraph: u8) {
+    let stack: [Entry; 127] = [Entry { level: paragraph, over: .ON, isolate: false }; 127]
+    let depth: u64 = 1
+    let overflow_isolates: u32 = 0
+    let overflow_embeddings: u32 = 0
+    let valid_isolates: u32 = 0
+    for i in start..end {
+        let top = stack[depth - 1]
+        let class = b.classes[i]
+        match class {
+            .RLE | .LRE | .RLO | .LRO => {
+                let level = next_level(top.level, class is .RLE | .RLO)
+                b.levels[i] = top.level
+                if level <= MAX_DEPTH && overflow_isolates == 0 && overflow_embeddings == 0 {
+                    let over: BidiClass = match class {
+                        .RLO => .R,
+                        .LRO => .L,
+                        _ => .ON,
+                    }
+                    stack[depth] = Entry { level, over, isolate: false }
+                    depth += 1
+                } else if overflow_isolates == 0 {
+                    overflow_embeddings += 1
+                }
+            }
+            .RLI | .LRI | .FSI => {
+                b.levels[i] = top.level
+                if !(top.over is .ON) { b.types[i] = top.over }
+                let rtl = match class {
+                    .RLI => true,
+                    .LRI => false,
+                    _ => {
+                        let pdi = b.matching[i]
+                        let stop = if pdi == NONE { end } else { pdi.to_u64() }
+                        b.first_strong(i + 1, stop) == .Some(1)
+                    }
+                }
+                let level = next_level(top.level, rtl)
+                if level <= MAX_DEPTH && overflow_isolates == 0 && overflow_embeddings == 0 {
+                    valid_isolates += 1
+                    stack[depth] = Entry { level, over: .ON, isolate: true }
+                    depth += 1
+                } else {
+                    overflow_isolates += 1
+                }
+            }
+            .PDI => {
+                if overflow_isolates > 0 {
+                    overflow_isolates -= 1
+                } else if valid_isolates > 0 {
+                    overflow_embeddings = 0
+                    while !stack[depth - 1].isolate { depth -= 1 }
+                    depth -= 1
+                    valid_isolates -= 1
+                }
+                let top = stack[depth - 1]
+                b.levels[i] = top.level
+                if !(top.over is .ON) { b.types[i] = top.over }
+            }
+            .PDF => {
+                if overflow_isolates == 0 {
+                    if overflow_embeddings > 0 {
+                        overflow_embeddings -= 1
+                    } else if !top.isolate && depth >= 2 {
+                        depth -= 1
+                    }
+                }
+                b.levels[i] = stack[depth - 1].level
+            }
+            .B => b.levels[i] = paragraph,
+            .BN => b.levels[i] = top.level,
+            _ => {
+                b.levels[i] = top.level
+                if !(top.over is .ON) { b.types[i] = top.over }
+            }
+        }
+    }
+}
+
+/// Removed characters take the resolved level of the one before them.
+pub fn Bidi.level_removed(mut b: Bidi, start: u64, end: u64, paragraph: u8) {
+    let before = paragraph
+    for i in start..end {
+        if b.classes[i].is_removed() { b.levels[i] = before } else { before = b.levels[i] }
+    }
+}
+
+/// BD7: the level runs of `start..end`, removed characters skipped.
+pub fn Bidi.level_runs(mut b: Bidi, start: u64, end: u64) {
+    b.runs.clear()
+    let current: Option<(u32, u32, u8)> = .None
+    for i in start..end {
+        if !b.classes[i].is_removed() {
+            let level = b.levels[i]
+            let at = i.to_u32()
+            let first = at
+            if current is .Some(run) {
+                if run.2 == level { first = run.0 } else { b.runs.push((run.0, run.1)) }
+            }
+            current = .Some((first, at, level))
+        }
+    }
+    if current is .Some(run) { b.runs.push((run.0, run.1)) }
+}
+
+/// BD13: when level run `r` starts an isolating run sequence, collects its characters into
+/// `sequence` and returns true.
+pub fn Bidi.sequence_from(mut b: Bidi, r: u64) -> bool {
+    let start = b.runs[r].0.to_u64()
+    if b.classes[start] is .PDI && b.matching[start] != NONE { return false }
+    b.sequence.clear()
+    let r = r
+    loop {
+        let run = b.runs[r]
+        for i in run.0..run.1 + 1 {
+            if !b.classes[i.to_u64()].is_removed() { b.sequence.push(i) }
+        }
+        let last = run.1.to_u64()
+        let pdi = b.matching[last]
+        if !b.classes[last].is_isolate_initiator() || pdi == NONE { return true }
+        let .Some(next) = b.run_from(pdi) else { return true }
+        r = next
+    }
+}
+
+/// The level run whose first character is `first`.
+priv fn Bidi.run_from(b: Bidi, first: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = b.runs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if b.runs[mid].0 < first { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < b.runs.len() && b.runs[lo].0 == first { .Some(lo) } else { .None }
+}
+
+/// The least odd (`rtl`) or even level above `level`.
+priv fn next_level(level: u8, rtl: bool) -> u8 { if rtl { level + 1 | 1 } else { level + 2 & ~1 } }

@@ -1,0 +1,165 @@
+namespace engine.bidi
+
+/// The Unicode 17.0 conformance files: sampled copies in the repository (every 40th test),
+/// the full ones from `crates/engine/tools/fetch_bidi_tests.sh` for the tests that run when
+/// `TERMY_FULL_TESTS` is set.
+priv fn data(name: str, full: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    engine.tests.common.fixture_text(if full { "tests/data/ucd/$name.txt" } else { "tests/data/$name-sample.txt" })?
+}
+
+priv fn full_tests() -> bool needs { std.sys.Env } { std.sys.Env.var("TERMY_FULL_TESTS") is .Some(_) }
+
+const CLASS_NAMES: [str; 23] = [
+    "L", "R", "AL", "EN", "ES", "ET", "AN", "CS", "NSM", "BN", "B", "S", "WS", "ON", "LRE", "LRO", "RLE", "RLO",
+    "PDF", "LRI", "RLI", "FSI", "PDI",
+]
+
+priv fn class_named(name: str) -> BidiClass fails { std.NotFound } {
+    for i in 0..CLASS_NAMES.len() { if CLASS_NAMES[i] == name { return CLASSES[i] } }
+    fail std.NotFound {}
+}
+
+/// Levels as the files write them: `x` for removed characters.
+priv fn shown_levels(b: Bidi, line_levels: [u8]) -> Vec<Option<u8>> {
+    [if b.is_removed(i) { .None } else { .Some(line_levels[i]) } for i in 0..line_levels.len()]
+}
+
+priv fn shown_order(b: Bidi, order: [u64]) -> Vec<u64> { [i for i in order if !b.is_removed(i)] }
+
+priv fn parse_levels(s: str) -> Vec<Option<u8>> fails { std.Malformed, std.Overflow } {
+    let out: Vec<Option<u8>> = []
+    for l in s.split_whitespace() { out.push(if l == "x" { .None } else { .Some(std.num.parse_u64(l)?.to_u8()) }) }
+    out
+}
+
+priv fn parse_order(s: str) -> Vec<u64> fails { std.Malformed, std.Overflow } {
+    let out: Vec<u64> = []
+    for i in s.split_whitespace() { out.push(std.num.parse_u64(i)?) }
+    out
+}
+
+/// (cases, failures)
+priv fn bidi_test(text: str) -> (u64, Vec<str>) fails { std.Malformed, std.Overflow, std.NotFound } {
+    let levels: Vec<Option<u8>> = []
+    let order: Vec<u64> = []
+    let bidi = Bidi {}
+    let line_levels: Vec<u8> = []
+    let line_order: Vec<u64> = []
+    let cases: u64 = 0
+    let failures: Vec<str> = []
+    for raw in text.lines() {
+        let line = raw.split("#")[0].trim()
+        if line.starts_with("@Levels:") {
+            levels = parse_levels(line[8..])?
+        } else if line.starts_with("@Reorder:") {
+            order = parse_order(line[9..])?
+        } else if line.contains(";") {
+            let halves = line.split(";")
+            let classes: Vec<BidiClass> = []
+            for name in halves[0].split_whitespace() { classes.push(class_named(name)?) }
+            let bits = std.num.parse_u64(halves[1].trim())?
+            let dirs: [(u64, Direction); 3] = [(1, .Auto), (2, .Ltr), (4, .Rtl)]
+            for d in dirs {
+                if bits & d.0 != 0 {
+                    cases += 1
+                    bidi.resolve_classes(classes, d.1)
+                    bidi.line(0, classes.len(), mut line_levels, mut line_order)
+                    let got = (shown_levels(bidi, line_levels), shown_order(bidi, line_order))
+                    if (got.0 != levels || got.1 != order) && failures.len() < 10 {
+                        failures.push("$line ${d.1}: got $got, want $levels $order")
+                    }
+                }
+            }
+        }
+    }
+    (cases, failures)
+}
+
+priv fn bidi_character_test(text: str) -> (u64, Vec<str>) fails { std.Malformed, std.Overflow } {
+    let bidi = Bidi {}
+    let line_levels: Vec<u8> = []
+    let line_order: Vec<u64> = []
+    let cases: u64 = 0
+    let failures: Vec<str> = []
+    for line in text.lines() {
+        if !line.starts_with("#") && !line.trim().is_empty() {
+            let f = line.split(";")
+            let chars: Vec<u32> = []
+            for h in f[0].split_whitespace() { chars.push(std.num.parse_u64_radix(h, 16)?.to_u32()) }
+            let dir: Direction = if f[1] == "0" { .Ltr } else if f[1] == "1" { .Rtl } else { .Auto }
+            let paragraph = std.num.parse_u64(f[2])?.to_u8()
+            cases += 1
+            bidi.resolve(chars, dir)
+            bidi.line(0, chars.len(), mut line_levels, mut line_order)
+            let got = (bidi.paragraph_level(0), shown_levels(bidi, line_levels), shown_order(bidi, line_order))
+            if got != (paragraph, parse_levels(f[3])?, parse_order(f[4])?) && failures.len() < 10 {
+                failures.push("$line: got $got")
+            }
+        }
+    }
+    (cases, failures)
+}
+
+test "bidi test sample" {
+    provide { std.sys.Host } {
+        let r = bidi_test(data("BidiTest", false)?)?
+        assert r.1 == [] && r.0 > 1000
+    }
+}
+
+test "bidi character test sample" {
+    provide { std.sys.Host } {
+        let r = bidi_character_test(data("BidiCharacterTest", false)?)?
+        assert r.1 == [] && r.0 > 1000
+    }
+}
+
+/// Every case of BidiTest.txt. Needs the full UCD files and `TERMY_FULL_TESTS`.
+test "bidi test full" {
+    provide { std.sys.Host } {
+        if full_tests() {
+            let r = bidi_test(data("BidiTest", true)?)?
+            assert r.1 == [] && r.0 == 770_241
+        }
+    }
+}
+
+/// Every case of BidiCharacterTest.txt. Needs the full UCD files and `TERMY_FULL_TESTS`.
+test "bidi character test full" {
+    provide { std.sys.Host } {
+        if full_tests() {
+            let r = bidi_character_test(data("BidiCharacterTest", true)?)?
+            assert r.1 == [] && r.0 == 91_707
+        }
+    }
+}
+
+test "properties" {
+    assert bidi_class('a') == .L
+    assert bidi_class(0x5d0) == .R
+    assert bidi_class(0x627) == .AL
+    assert bidi_class(0x661) == .AN
+    assert bidi_class(0x2067) == .RLI
+    // Unassigned code points in right-to-left blocks default to R and AL.
+    assert bidi_class(0x5ff) == .R
+    assert bidi_class(0x8ff) == .NSM
+    assert is_mirrored('(') && is_mirrored(0x221b) && !is_mirrored('a')
+    assert mirror(0xab) == .Some(0xbb)
+    // Mirrored, but no mirror character.
+    assert mirror(0x221b) is .None
+    assert bracket(0x2329) == .Some((0x3009, true))
+    assert bracket(0x3009) == .Some((0x3009, false))
+}
+
+test "a mixed paragraph" {
+    let bidi = Bidi {}
+    // "car is AUTO in hebrew": english, then hebrew with a number.
+    let text = engine.text.scalars("car \u{5de}\u{5db}\u{5d5}\u{5e0}\u{5d9}\u{5ea} 12.")
+    bidi.resolve(text, .Auto)
+    assert bidi.paragraph_level(0) == 0
+    let levels: Vec<u8> = []
+    let order: Vec<u64> = []
+    bidi.line(0, text.len(), mut levels, mut order)
+    assert levels == [0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 2, 2, 0]
+    assert order == [0, 1, 2, 3, 11, 12, 10, 9, 8, 7, 6, 5, 4, 13]
+}
