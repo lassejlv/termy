@@ -38,7 +38,7 @@ pub enum Event {
     /// choice); also on a screen switch that changes it.
     PointerShape(Option<PointerShape>),
     /// OSC 99: a kitty desktop notification, complete (all its chunks arrived).
-    DesktopNotification(DesktopNotification),
+    DesktopNotification(Box<DesktopNotification>),
     /// OSC 99 `p=close`: close notification `id` if it is still showing.
     CloseNotification { id: str },
     /// OSC 99 `p=alive`: answer with `Terminal.answer_notifications_alive(id, ...)`.
@@ -120,7 +120,7 @@ priv fn Event.payload(e: Event) -> u64 {
         .Cwd(s) => s.len(),
         .ClipboardStore { data, .. } => data.len(),
         .Notification { title, body } => title.len() + body.len(),
-        .DesktopNotification(n) => n.title.len() + n.body.len(),
+        .DesktopNotification(n) => n.view().title.len() + n.view().body.len(),
         .CloseNotification { id } => id.len(),
         .NotificationsAliveQuery { id } => id.len(),
         .UserVar { name } => name.len(),

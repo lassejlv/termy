@@ -7,7 +7,7 @@ priv fn osc99(mut t: engine.terminal.Terminal, meta: str, payload: str) {
 
 priv fn notifications(mut t: engine.terminal.Terminal) -> Vec<engine.terminal.DesktopNotification> {
     let out: Vec<engine.terminal.DesktopNotification> = []
-    for e in t.drain_events() { if e is .DesktopNotification(n) { out.push(n.clone()) } }
+    for e in t.drain_events() { if e is .DesktopNotification(n) { out.push(n.get()) } }
     out
 
 }
@@ -75,7 +75,8 @@ test "metadata lists and unsafe text" {
         "T",
     )
     let events = t.drain_events()
-    let .DesktopNotification(n) = events[events.len() - 1] else { fail std.NotFound {} }
+    let .DesktopNotification(boxed) = events[events.len() - 1] else { fail std.NotFound {} }
+    let n = boxed.get()
     assert n.id == .Some("id1")
     assert n.app_name == .Some("kitty")
     assert n.types == ["email", "im"]

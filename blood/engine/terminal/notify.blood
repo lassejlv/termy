@@ -225,7 +225,7 @@ pub fn Terminal.osc_kitty_notification(mut t: Terminal, rest: [u8], st: str) {
         return
     }
     if n.title.is_empty() { n.title = std.mem.take(mut n.body) }
-    if !n.title.is_empty() { t.events.push(.DesktopNotification(n)) }
+    if !n.title.is_empty() { t.events.push(.DesktopNotification(Box.new(move n))) }
 }
 
 /// The first `max` characters of `text`.
