@@ -206,7 +206,7 @@ priv fn ProgramStatus.go_native(mut s: ProgramStatus) {
 }
 
 priv fn ProgramStatus.set(mut s: ProgramStatus, move record: StatusRecord) {
-    s.records.retain { r => r.id != record.id }
+    if s.records.find_index({ r => r.id == record.id }) is .Some(i) { let _ = s.records.try_remove(i) }
     if s.records.len() == MAX_RECORDS { let _ = s.records.try_remove(0) }
     s.records.push(move record)
 }
@@ -273,7 +273,8 @@ priv fn status_value_byte(b: u8) -> bool {
     std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == ',' || b == '+' || b == '/' || b == '=' || b == '-'
 }
 
-priv fn all_bytes(s: [u8], ok: fn(u8) -> bool) -> bool {
+@inline
+priv fn all_bytes(s: [u8], ok: (u8) -> bool) -> bool {
     for b in s { if !ok(b) { return false } }
     true
 }
