@@ -275,6 +275,7 @@ UI_LINUX_INTERNAL void drain_wake(LinuxShell *s) {
 UI_LINUX_INTERNAL void set_focus(LinuxShell *s, bool on) {
     if (s->focused == on) return;
     s->focused = on;
+    if (!on) memset(s->down, 0, sizeof(s->down));
     push(s, (HostEvent){ .kind = on ? EV_FOCUS : EV_BLUR, .t_ns = mono_ns() });
 }
 
@@ -589,16 +590,19 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
     } else if ((mods & (MOD_PRIMARY | MOD_SUPER)) == 0 && compose_key(s, sym)) {
         // a dead key, or the text a sequence made, already on its way
     } else if (named != 0) {
+        s->down[(s->cur_kc >> 3u) & 31u] |= (uint8_t)(1u << (s->cur_kc & 7u));
         push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = named, .b = hw, .t_ns = ts });
     } else if ((mods & (MOD_PRIMARY | MOD_SUPER)) != 0) {
         // Ctrl or Super chords name the key as pressed, lowercase, so Ctrl+K is 'k' with or without Shift.
         uint32_t ch = xkb_keysym_to_utf32(sym);
         if (ch >= 'A' && ch <= 'Z') ch += 32u;
+        s->down[(s->cur_kc >> 3u) & 31u] |= (uint8_t)(1u << (s->cur_kc & 7u));
         if (ch >= 32u && ch < 0xF700u) push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = (int32_t)ch, .b = hw, .t_ns = ts });
     } else {
         // Typed text: the character with Shift and Alt applied; a key that types nothing is not text.
         uint32_t ch = text_ch;
         if (ch >= 32u && ch != 127u && (ch < 0xD800u || ch > 0xDFFFu) && (ch < 0xF700u || ch > 0xF8FFu) && ch <= 0x10FFFFu) {
+            s->down[(s->cur_kc >> 3u) & 31u] |= (uint8_t)(1u << (s->cur_kc & 7u));
             push(s, (HostEvent){ .kind = EV_TEXT, .mods = ev_mods, .a = hw, .b = (int32_t)ch, .t_ns = ts });
         }
     }
@@ -629,6 +633,9 @@ UI_LINUX_INTERNAL void key_up(LinuxShell *s, uint32_t key) {
         push(s, (HostEvent){ .kind = EV_MODS, .mods = mods & ~bit, .b = hw, .t_ns = mono_ns() });
         return;
     }
+    uint8_t bit_of = (uint8_t)(1u << (key & 7u));
+    if ((s->down[(key >> 3u) & 31u] & bit_of) == 0u) return;
+    s->down[(key >> 3u) & 31u] &= (uint8_t)~bit_of;
     int32_t a = named_key_code(sym);
     if (a == 0) {
         uint32_t ch = xkb_keysym_to_utf32(sym);

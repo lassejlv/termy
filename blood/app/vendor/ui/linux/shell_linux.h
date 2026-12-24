@@ -178,6 +178,8 @@ typedef struct LinuxShell {
     struct xkb_compose_table *compose_table;
     struct xkb_compose_state *compose;
     uint32_t              cur_kc;
+    // Termy: the keys whose press reached the app, so one an input method took has no release.
+    uint8_t               down[32];
     // Termy: the X11 input method connection and context, and the modifiers last reported.
     void                 *xim;
     uint16_t              xic;
