@@ -4,7 +4,7 @@ Package {
     version: "1.5.0-alpha.4"
     entry: "engine.benches.throughput.main"
     ffi: Ffi {
-        symbols: ["termy_engine_*", "mkfifo", "posix_openpt", "grantpt", "unlockpt", "ptsname_r", "ioctl", "tcgetpgrp", "proc_name", "waitpid", "waitid", "kill", "syscall", "kqueue", "kevent", "inotify_init1", "inotify_add_watch", "inotify_rm_watch"]
+        symbols: ["termy_engine_*", "mkfifo", "posix_openpt", "grantpt", "unlockpt", "ptsname_r", "ioctl", "tcgetpgrp", "proc_name", "waitpid", "waitid", "kill", "syscall", "ppoll", "kqueue", "kevent", "inotify_init1", "inotify_add_watch", "inotify_rm_watch"]
         common: Link { c_sources: ["shim.c", "image/file.c", "pty/unix.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"] }
     }
 }

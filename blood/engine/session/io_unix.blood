@@ -3,6 +3,12 @@ namespace engine.session
 
 /// Bytes read and fed per terminal lock.
 const CHUNK: u64 = 64 * 1024
+/// What one read of a pty takes at most, short of a few bytes on Linux: less means the program has
+/// not written more yet.
+const FULL: u64 = 4095
+/// How long the thread leaves streaming output alone after a short read, in nanoseconds (Linux adds
+/// some 50 us). A program that writes line by line would otherwise wake it for every line.
+const PAUSE: i64 = 20_000
 /// How long output may keep arriving after the child exits while some other process (a
 /// background job) still holds the pty open; such jobs must not keep the session alive.
 const EXIT_LINGER: u64 = 100_000_000
@@ -91,13 +97,16 @@ priv fn run(shared: Shared, pty: engine.pty.Pty, wakee: i32, wake: engine.callba
     let buf: Vec<u8> = Vec.filled(CHUNK, 0)
     let exit_fd = pty.exit_fd()
     let master_open = true
+    let pace: Pace = .Wait
     loop {
         let want_write = shared.pending.with { mut p => p.len() } > 0
-        let master = if master_open { pty.raw_fd() } else { -1 }
+        let streaming = pace != .Wait && !want_write
+        let master = if master_open && !streaming { pty.raw_fd() } else { -1 }
         let fds = poll_fds(master, if want_write { std.os.POLLIN | std.os.POLLOUT } else { std.os.POLLIN }, wakee, exit_fd)
-        poll(mut fds, io_timeout(shared)) catch { std.os.Errno { .. } => return }
+        if !streaming { poll(mut fds, io_timeout(shared)) catch { std.os.Errno { .. } => return } } else if pace == .Pause { pause(mut fds) }
         if commit_sync(shared, wake) { flush(shared, pty) }
-        let ready = fds.items[0].revents
+        // The program was writing a moment ago: read without asking first.
+        let ready = if streaming { std.os.POLLIN } else { fds.items[0].revents }
         if ready == 0 && fds.items[1].revents == 0 && fds.items[2].revents == 0 {
             quiet(shared, wake)
             continue
@@ -111,9 +120,15 @@ priv fn run(shared: Shared, pty: engine.pty.Pty, wakee: i32, wake: engine.callba
         if ready & std.os.POLLOUT != 0 { flush(shared, pty) }
         if ready & (std.os.POLLIN | engine.pty.POLLHUP | engine.pty.POLLERR) != 0 {
             match read(pty, mut buf) {
-                .Bytes(n) => feed_and_flush(shared, pty, buf.view_of()[..n], wake),
-                .Nothing => {}
-                .Closed => master_open = false,
+                .Bytes(n) => {
+                    feed_and_flush(shared, pty, buf.view_of()[..n], wake)
+                    pace = pace.after(n)
+                }
+                .Nothing => pace = .Wait,
+                .Closed => {
+                    master_open = false
+                    pace = .Wait
+                }
             }
         }
         if fds.items[2].revents != 0 { break }
@@ -158,16 +173,40 @@ priv fn drain_after_exit(shared: Shared, pty: engine.pty.Pty, wakee: i32, mut bu
     }
 }
 
+/// What the thread does before the next read.
+@derive(Copy, Eq)
+enum Pace {
+    /// Sleeps until there is something to do.
+    Wait,
+    /// Reads at once: more may have come while the terminal took the last output.
+    Look,
+    /// Lets output gather for [`PAUSE`].
+    Pause,
+}
+
+/// The first output after a wait is shown at once, and what follows it right away is a stream. A
+/// program that fills whole reads is faster than this thread: a pause would hold it up, and a wait
+/// ends at once. macOS keeps only a kilobyte or so for a pty, so there every pause would.
+priv fn Pace.after(p: Pace, n: u64) -> Pace {
+    if !std.os.linux() || n >= FULL { .Wait } else if p == .Wait { .Look } else { .Pause }
+}
+
 @derive(Copy)
 enum Read { Bytes(u64), Nothing, Closed }
 
-/// Reads what the master has now; an error counts as its end.
+/// Reads what the master has now, as long as it fills whole reads; an error counts as its end.
 priv fn read(pty: engine.pty.Pty, mut buf: Vec<u8>) -> Read needs { std.os.Libc } {
-    let n = pty.read(mut buf) catch {
-        std.os.Errno { code } if code == std.os.EAGAIN => return .Nothing,
-        std.os.Errno { .. } => return .Closed,
+    let at: u64 = 0
+    while at + FULL < buf.len() {
+        let rest = buf.slice_mut(at, buf.len())
+        let n = pty.read(mut rest) catch {
+            // The next read finds the end again.
+            std.os.Errno { code } => return if at > 0 { .Bytes(at) } else if code == std.os.EAGAIN { .Nothing } else { .Closed },
+        }
+        at += n
+        if n < FULL { break }
     }
-    if n == 0 { .Closed } else { .Bytes(n) }
+    if at == 0 { .Closed } else { .Bytes(at) }
 }
 
 priv fn feed_and_flush(shared: Shared, pty: engine.pty.Pty, bytes: [u8], wake: engine.callback.Callback) needs { std.os.Libc, Sys, engine.callback.Sys, engine.image.file.Sys } {
@@ -205,6 +244,14 @@ priv fn poll_fds(master: i32, events: i16, wakee: i32, exit: i32) -> std.os.Poll
     fds.items[1] = std.os.PollFd { fd: wakee, events: std.os.POLLIN, revents: 0 }
     fds.items[2] = std.os.PollFd { fd: exit, events: std.os.POLLIN, revents: 0 }
     fds
+}
+
+/// Lets output gather, unless the session wants the thread or the child exits.
+priv fn pause(mut fds: std.os.PollBatch) needs { Sys } {
+    match std.os.target() {
+        .Linux => { let _ = Sys.ppoll(mut fds, std.ffi.CNfds.from_u64(3), std.os.Timespec { sec: 0, nsec: PAUSE }, .None) }
+        _ => {}
+    }
 }
 
 /// Waits until one of `fds` is ready or `timeout` nanoseconds pass, for ever without one.

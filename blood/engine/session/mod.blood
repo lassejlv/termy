@@ -118,6 +118,8 @@ pub struct OutputTap { f: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, [u8]) -> ()>, 
 pub shareable extern service Sys {
     fn tap(f: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, [u8]) -> ()>, data: u64, bytes: [u8]) = "termy_engine_tap";
     fn observe(f: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, u32, u16, u16, [u8]) -> ()>, data: u64, kind: u32, cols: u16, rows: u16, bytes: [u8]) = "termy_engine_observe";
+    @target(os: "linux")
+    fn ppoll(mut fds: std.os.PollBatch, count: std.ffi.CNfds, timeout: std.os.Timespec, mask: Option<std.ffi.Ptr<u8>>) -> i32 = "ppoll";
     @c_symbol("termy_engine_session_io")
     fn io_thread() -> std.ffi.CFn<fn(u64) -> ()>;
 }
