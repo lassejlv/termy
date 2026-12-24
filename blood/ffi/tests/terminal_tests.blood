@@ -1,0 +1,522 @@
+/// Terminal, rendering and palette entry points, called the way C would call them.
+namespace ffi.tests
+
+priv fn new(cols: u16, rows: u16) -> u64 needs { C } {
+    let t = C.terminal_new(cols, rows, 100)
+    assert t != 0
+    t
+}
+
+priv fn row(t: u64, y: u16) -> ffi.TermyRow needs { C, Mem, std.Unsafe } {
+    let r = out<ffi.TermyRow>()
+    let rc = C.terminal_row(t, y, .Some(r))
+    assert rc == ffi.TERMY_OK && r.read().len <= r.read().cols
+    r.read()
+}
+
+priv fn cells(t: u64, y: u16) -> Vec<ffi.TermyCell> needs { C, Mem, std.Unsafe } {
+    let r = row(t, y)
+    read_all(r.cells, r.len.to_u64())
+}
+
+/// A cell by value, as C passes it: one 64-bit register.
+priv fn by_value(c: ffi.TermyCell) -> u64 { c.content.to_u64() | c.style.to_u64() << 32 | c.flags.to_u64() << 48 }
+
+priv fn style(t: u64, id: u16) -> ffi.TermyStyle needs { C, Mem, std.Unsafe } {
+    let s = out<ffi.TermyStyle>()
+    let rc = C.terminal_style(t, id.to_u32(), .Some(s))
+    assert rc == ffi.TERMY_OK
+    s.read()
+}
+
+pub fn screen(t: u64) -> str needs { C, Mem, std.Unsafe } {
+    let len = out<u64>()
+    let rc = C.terminal_text(t, .None, 0, .Some(len))
+    assert rc == ffi.TERMY_OK || rc == ffi.TERMY_ERR_BUFFER_TOO_SMALL
+    let buf = array<u8>(len.read())
+    let again = C.terminal_text(t, .Some(buf), len.read(), .Some(len))
+    assert again == ffi.TERMY_OK
+    text(std.ffi.Ptr.as_const(buf), len.read())
+}
+
+priv fn rgb(r: u8, g: u8, b: u8) -> ffi.TermyRgb { ffi.TermyRgb { r, g, b } }
+
+test "version" {
+    if false { link() }
+    provide { C } {
+        assert C.abi_version() == ffi.TERMY_ABI_VERSION
+        assert C.version().to_str()? == engine.VERSION
+    }
+}
+
+test "lifecycle and size" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        assert C.terminal_new(0, 24, 0) == 0
+        assert C.terminal_new(80, 0, 0) == 0
+        let t = new(80, 24)
+        assert (C.terminal_cols(t), C.terminal_rows(t)) == (80, 24)
+        assert C.terminal_resize(t, 0, 10) == ffi.TERMY_ERR_INVALID
+        assert C.terminal_resize(t, 40, 10) == ffi.TERMY_OK
+        assert (C.terminal_cols(t), C.terminal_rows(t)) == (40, 10)
+        C.terminal_free(t)
+        C.terminal_free(0)
+    }
+}
+
+test "new with config uses theme and scrollback" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let src = "[scrollback]\nlines = 3\n[theme]\nforeground = \"#102030\"\n"
+        let config = out<u64>()
+        assert C.config_parse(lit(src), src.len(), .Some(config)) == ffi.TERMY_OK
+        let t = C.terminal_new_with_config(config.read(), 10, 2)
+        C.config_free(config.read())
+        feed(t, b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7")
+        assert C.terminal_history_len(t) == 3
+        assert style(t, 0).fg.rgb == rgb(0x10, 0x20, 0x30)
+        C.terminal_free(t)
+        let plain = C.terminal_new_with_config(0, 10, 2)
+        assert plain != 0
+        assert C.terminal_new_with_config(0, 0, 2) == 0
+        C.terminal_free(plain)
+    }
+}
+
+test "null handles are errors, not crashes" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let len = std.Option.Some(out<u64>())
+        assert C.terminal_feed(0, lit(b"x"), 1) == ffi.TERMY_ERR_NULL
+        assert C.terminal_resize(0, 1, 1) == ffi.TERMY_ERR_NULL
+        assert C.terminal_cols(0) == 0
+        assert C.terminal_rows(0) == 0
+        assert C.terminal_cursor(0, .Some(out<ffi.TermyCursor>())) == ffi.TERMY_ERR_NULL
+        assert C.terminal_title(0, len) is .None
+        assert C.terminal_read_output(0, .None, 0, len) == ffi.TERMY_ERR_NULL
+        assert !C.terminal_next_event(0, .None)
+        assert C.terminal_input_modes(0, .Some(out<ffi.TermyInputModes>())) == ffi.TERMY_ERR_NULL
+        assert !C.terminal_is_alt_screen(0)
+        assert !C.terminal_reverse_video(0)
+        assert !C.terminal_synchronized_output(0)
+        assert C.terminal_text(0, .None, 0, len) == ffi.TERMY_ERR_NULL
+        assert C.terminal_scroll_display(0, 1) == ffi.TERMY_ERR_NULL
+        assert C.terminal_display_offset(0) == 0
+        assert C.terminal_history_len(0) == 0
+        assert !C.terminal_compact(0, 1)
+        assert C.terminal_row(0, 0, .None) == ffi.TERMY_ERR_NULL
+        assert C.terminal_style(0, 0, .None) == ffi.TERMY_ERR_NULL
+        assert !C.terminal_damage_all(0)
+        assert !C.terminal_row_dirty(0, 0)
+        assert C.terminal_dirty_rows(0, .None, 0) == 0
+        assert C.terminal_clear_damage(0) == ffi.TERMY_ERR_NULL
+        assert C.terminal_palette(0, .None) == ffi.TERMY_ERR_NULL
+        assert C.terminal_set_palette(0, .None) == ffi.TERMY_ERR_NULL
+
+        let t = new(4, 2)
+        assert C.terminal_feed(t, .None, 3) == ffi.TERMY_ERR_NULL
+        assert C.terminal_feed(t, .None, 0) == ffi.TERMY_OK
+        assert C.terminal_cursor(t, .None) == ffi.TERMY_ERR_NULL
+        assert C.terminal_title(t, .None) is .None
+        assert C.terminal_row(t, 0, .None) == ffi.TERMY_ERR_NULL
+        assert C.terminal_read_output(t, .None, 0, .None) == ffi.TERMY_ERR_NULL
+        assert !C.terminal_next_event(t, .None)
+        assert C.terminal_set_palette(t, .None) == ffi.TERMY_ERR_NULL
+        let p = std.Option.Some(out<std.ffi.Ptr<u8>>())
+        assert C.terminal_grapheme(t, 0, .None, len) == ffi.TERMY_ERR_NOT_FOUND
+        assert C.terminal_grapheme(0, 0, p, len) == ffi.TERMY_ERR_NULL
+        assert C.terminal_hyperlink(0, 0, p, len, p, len) == ffi.TERMY_ERR_NULL
+        C.terminal_free(t)
+    }
+}
+
+test "rows expose packed cells and resolved styles" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = new(20, 3)
+        feed(t, b"\x1b[1;31mred\x1b[0m \x1b[38;2;1;2;3;48;5;21mrgb\x1b[0m\r\n")
+        feed(t, "\u{4e2d}e\u{301}\x1b[4:3;58;2;9;8;7mx")
+        let r0 = cells(t, 0)
+        assert r0.len() == 7
+        assert r0[0].content == 'r'
+        assert r0[3] == ffi.TermyCell { content: ' ', style: 0, flags: 0 }
+        let red = style(t, r0[0].style)
+        assert red.attrs == ffi.TERMY_ATTR_BOLD
+        assert (red.fg.tag, red.fg.index) == (ffi.TERMY_COLOR_INDEXED, 1)
+        assert red.fg.rgb == rgb(0xcd, 0, 0)
+        assert red.bg.tag == ffi.TERMY_COLOR_DEFAULT
+        assert red.bg.rgb == rgb(0, 0, 0)
+        assert red.underline_color.rgb == red.fg.rgb
+        let color = style(t, r0[4].style)
+        assert color.fg.tag == ffi.TERMY_COLOR_RGB
+        assert color.fg.rgb == rgb(1, 2, 3)
+        assert (color.bg.tag, color.bg.index) == (ffi.TERMY_COLOR_INDEXED, 21)
+        assert color.bg.rgb == rgb(0, 0, 255)
+
+        let r1 = cells(t, 1)
+        assert r1[0].content == 0x4e2d
+        assert r1[0].flags == ffi.TERMY_CELL_WIDE
+        assert r1[1].flags == ffi.TERMY_CELL_WIDE_SPACER
+        assert r1[2].flags & ffi.TERMY_CELL_GRAPHEME == ffi.TERMY_CELL_GRAPHEME
+        let p = out<std.ffi.Ptr<u8>>()
+        let l = out<u64>()
+        assert C.terminal_grapheme(t, by_value(r1[2]), .Some(p), .Some(l)) == ffi.TERMY_OK
+        assert text(p.read(), l.read()) == "e\u{301}"
+        assert C.terminal_grapheme(t, by_value(r1[0]), .Some(p), .Some(l)) == ffi.TERMY_ERR_NOT_FOUND
+        let stale = ffi.TermyCell { content: 9_999_999, ..r1[2] }
+        assert C.terminal_grapheme(t, by_value(stale), .Some(p), .Some(l)) == ffi.TERMY_ERR_NOT_FOUND
+        let curly = style(t, r1[3].style)
+        assert curly.underline == ffi.TERMY_UNDERLINE_CURLY
+        assert curly.underline_color.tag == ffi.TERMY_COLOR_RGB
+        assert curly.underline_color.rgb == rgb(9, 8, 7)
+        // Unknown ids read as the default style.
+        assert style(t, 0xffff) == style(t, 0)
+
+        assert cells(t, 2).is_empty()
+        assert C.terminal_row(t, 3, .Some(out<ffi.TermyRow>())) == ffi.TERMY_ERR_INVALID
+        C.terminal_free(t)
+    }
+}
+
+test "wrapped rows and hyperlinks" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = new(4, 3)
+        feed(t, b"\x1b]8;id=a;https://x.dev\x1b\\abcdef\x1b]8;;\x1b\\")
+        let r = row(t, 0)
+        assert r.wrapped
+        let cell = r.cells.read()
+        assert cell.flags & ffi.TERMY_CELL_HYPERLINK == ffi.TERMY_CELL_HYPERLINK
+        let u = out<std.ffi.Ptr<u8>>()
+        let ul = out<u64>()
+        let i = out<std.ffi.Ptr<u8>>()
+        let il = out<u64>()
+        assert C.terminal_hyperlink(t, by_value(cell), .Some(u), .Some(ul), .Some(i), .Some(il)) == ffi.TERMY_OK
+        assert text(u.read(), ul.read()) == "https://x.dev"
+        assert text(i.read(), il.read()) == "a"
+        assert C.terminal_hyperlink(t, 0, .Some(u), .Some(ul), .Some(i), .Some(il)) == ffi.TERMY_ERR_NOT_FOUND
+        C.terminal_free(t)
+    }
+}
+
+test "row runs coalesce styles" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = new(12, 2)
+        feed(t, "\x1b[31mab\x1b[0m \u{4e2d}e\u{301}\x1b[7mZ")
+        let n_runs = out<u64>()
+        let n_text = out<u64>()
+        assert C.terminal_row_runs(t, 0, .None, 0, .Some(n_runs), .None, 0, .Some(n_text)) == ffi.TERMY_ERR_BUFFER_TOO_SMALL
+        let runs = array<ffi.TermyRun>(n_runs.read())
+        let buf = array<u8>(n_text.read())
+        assert C.terminal_row_runs(t, 0, .Some(runs), n_runs.read(), .Some(n_runs), .Some(buf), n_text.read(), .Some(n_text)) == ffi.TERMY_OK
+        let all = text(std.ffi.Ptr.as_const(buf), n_text.read())
+        assert all == "ab \u{4e2d}e\u{301}Z"
+        let got: Vec<(u16, u16, str)> = []
+        for r in read_all(std.ffi.Ptr.as_const(runs), n_runs.read()) {
+            got.push((r.col, r.width, all[r.text_offset.to_u64()..(r.text_offset + r.text_len).to_u64()].clone()))
+        }
+        assert got == [(0, 2, "ab"), (2, 4, " \u{4e2d}e\u{301}"), (6, 1, "Z")]
+        assert runs.read_at(1).style == 0
+        assert runs.read_at(0).style != runs.read_at(2).style
+        assert C.terminal_row_runs(t, 1, .None, 0, .Some(n_runs), .None, 0, .Some(n_text)) == ffi.TERMY_OK
+        assert (n_runs.read(), n_text.read()) == (0, 0)
+        assert C.terminal_row_runs(t, 2, .None, 0, .Some(n_runs), .None, 0, .Some(n_text)) == ffi.TERMY_ERR_INVALID
+        assert C.terminal_row_runs(t, 0, .None, 0, .None, .None, 0, .Some(n_text)) == ffi.TERMY_ERR_NULL
+        C.terminal_free(t)
+    }
+}
+
+test "cursor, title, events and replies" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = new(10, 3)
+        feed(t, b"ab\x1b[?25l\x1b[5 q\x1b]2;hello\x07\x07\x1b]52;c;aGk=\x07\x1b]52;p;?\x07")
+        feed(t, b"\x1b]7;file://host/tmp/a%20b\x07\x1b[6n\x1b[c")
+        feed(t, b"\x1b]777;notify;Done;make finished\x07")
+        let c = out<ffi.TermyCursor>()
+        assert C.terminal_cursor(t, .Some(c)) == ffi.TERMY_OK
+        assert c.read() == ffi.TermyCursor { x: 2, y: 0, shape: ffi.TERMY_CURSOR_BAR, visible: false, blinking: true }
+        let len = out<u64>()
+        let .Some(title) = C.terminal_title(t, .Some(len)) else { assert false; return }
+        assert text(title, len.read()) == "hello"
+
+        let events: Vec<(u32, u8, str)> = []
+        let ev = next(t)
+        while ev.kind != 0 {
+            events.push((ev.kind, ev.selection, data(ev)))
+            ev = next(t)
+        }
+        assert events == [
+            (ffi.TERMY_EVENT_TITLE, 0, "hello"),
+            (ffi.TERMY_EVENT_BELL, 0, ""),
+            (ffi.TERMY_EVENT_CLIPBOARD_STORE, 'c', "hi"),
+            (ffi.TERMY_EVENT_CLIPBOARD_LOAD, 'p', ""),
+            (ffi.TERMY_EVENT_CWD, 0, "/tmp/a b"),
+            (ffi.TERMY_EVENT_NOTIFICATION, 0, "Done\0make finished"),
+        ]
+
+        let replies = ""
+        let buf = array<u8>(3)
+        loop {
+            assert C.terminal_read_output(t, .Some(buf), 3, .Some(len)) == ffi.TERMY_OK
+            if len.read() == 0 { break }
+            replies.push(text(std.ffi.Ptr.as_const(buf), len.read()))
+        }
+        assert replies.starts_with("\x1b[1;3R\x1b[?")
+        C.terminal_free(t)
+    }
+}
+
+test "replies read in small pieces stay bounded" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = new(10, 3)
+        let buf = std.Option.Some(array<u8>(4))
+        let len = out<u64>()
+        let total: u64 = 0
+        let queries = "\x1b[6n".repeat(20_000)
+        let query = lit(queries)
+        for _ in 0..50u64 {
+            assert C.terminal_feed(t, query, queries.len()) == ffi.TERMY_OK
+            assert C.terminal_read_output(t, buf, 4, .Some(len)) == ffi.TERMY_OK
+            total += len.read()
+        }
+        loop {
+            assert C.terminal_read_output(t, buf, 4, .Some(len)) == ffi.TERMY_OK
+            if len.read() == 0 { break }
+            total += len.read()
+        }
+        // Each feed's 120 000 reply bytes wait in the engine (capped at 1 MiB) while the
+        // reader drains its own copy, instead of piling up beside it.
+        assert total < 3 << 20
+        C.terminal_free(t)
+    }
+}
+
+test "modes, damage and scrollback" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = new(5, 2)
+        feed(t, b"\x1b[?1h\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[>5u\x1b[?5h\x1b[?2026h")
+        let modes = out<ffi.TermyInputModes>()
+        assert C.terminal_input_modes(t, .Some(modes)) == ffi.TERMY_OK
+        let m = modes.read()
+        assert m.app_cursor && m.bracketed_paste && !m.focus_events
+        assert m.mouse == ffi.TERMY_MOUSE_MODE_BUTTON_EVENT
+        assert m.mouse_encoding == ffi.TERMY_MOUSE_ENCODING_SGR
+        assert m.kitty_flags == 5
+        assert C.terminal_synchronized_output(t)
+        assert C.terminal_reverse_video(t)
+        // The update is held until it ends.
+        feed(t, b"\x1b[?1049h")
+        assert !C.terminal_is_alt_screen(t)
+        feed(t, b"\x1b[?2026l")
+        assert C.terminal_is_alt_screen(t) && !C.terminal_synchronized_output(t)
+        feed(t, b"\x1b[?1049l")
+        assert !C.terminal_is_alt_screen(t)
+
+        assert C.terminal_damage_all(t)
+        assert C.terminal_clear_damage(t) == ffi.TERMY_OK
+        assert !C.terminal_damage_all(t)
+        assert C.terminal_dirty_rows(t, .None, 0) == 0
+        feed(t, b"\x1b[2;1Hx")
+        assert !C.terminal_row_dirty(t, 0)
+        assert C.terminal_row_dirty(t, 1)
+        assert !C.terminal_row_dirty(t, 7)
+        let rows = array<u16>(4)
+        assert C.terminal_dirty_rows(t, .Some(rows), 4) == 1
+        assert rows.read() == 1
+
+        feed(t, b"\r\n1\r\n2\r\n3")
+        assert C.terminal_history_len(t) == 3
+        assert C.terminal_scroll_display(t, 100) == ffi.TERMY_OK
+        assert C.terminal_display_offset(t) == 3
+        assert screen(t) == "\nx"
+        assert C.terminal_scroll_display(t, -100) == ffi.TERMY_OK
+        assert C.terminal_display_offset(t) == 0
+        assert screen(t) == "2\n3"
+        C.terminal_free(t)
+    }
+}
+
+test "compacted scrollback reads the same" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = C.terminal_new(12, 3, 5000)
+        let lines = ""
+        for i in 0..2000u64 { lines.push("line $i\r\n") }
+        feed(t, lines)
+        assert C.terminal_compact(t, 100)
+        while C.terminal_compact(t, 100) {}
+        assert C.terminal_scroll_display(t, 2000) == ffi.TERMY_OK
+        assert screen(t) == "line 0\nline 1\nline 2"
+        assert !C.terminal_compact(t, 100)
+        C.terminal_free(t)
+    }
+}
+
+/// Not in the Rust tests: a packed row is decoded for C, and must stay readable while C reads on.
+test "packed rows stay borrowed until the next change" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = C.terminal_new(12, 3, 5000)
+        for i in 0..2000u64 { feed(t, "line $i\r\n") }
+        while C.terminal_compact(t, 100) {}
+        assert C.terminal_scroll_display(t, 2000) == ffi.TERMY_OK
+        let first = row(t, 0)
+        let second = row(t, 1)
+        let _ = screen(t)
+        assert row(t, 0).cells.raw() == first.cells.raw()
+        let a = read_all(first.cells, first.len.to_u64())
+        let b = read_all(second.cells, second.len.to_u64())
+        assert (a.len(), a[5].content, b.len(), b[5].content) == (6, '0', 6, '1')
+        C.terminal_free(t)
+    }
+}
+
+test "palette round trips and resets to the set palette" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = new(4, 1)
+        let p = out<ffi.TermyPalette>()
+        assert C.terminal_palette(t, .Some(p)) == ffi.TERMY_OK
+        let palette = p.read()
+        assert palette.colors[1] == rgb(0xcd, 0, 0)
+        assert !palette.has_cursor
+        palette.colors[1] = rgb(1, 1, 1)
+        palette.foreground = rgb(2, 2, 2)
+        palette.cursor = rgb(3, 3, 3)
+        palette.has_cursor = true
+        assert C.terminal_clear_damage(t) == ffi.TERMY_OK
+        assert C.terminal_set_palette(t, val(palette)) == ffi.TERMY_OK
+        assert C.terminal_damage_all(t)
+        feed(t, b"\x1b]4;1;rgb:ff/ff/ff\x07\x1b]10;#ffffff\x07\x1b]104\x07\x1b]110\x07")
+        assert C.terminal_palette(t, .Some(p)) == ffi.TERMY_OK
+        let q = p.read()
+        assert q.colors[1] == rgb(1, 1, 1)
+        assert q.foreground == rgb(2, 2, 2)
+        assert q.has_cursor && q.cursor == rgb(3, 3, 3)
+        feed(t, b"\x1b[31mx")
+        assert style(t, cells(t, 0)[0].style).fg.rgb == rgb(1, 1, 1)
+        C.terminal_free(t)
+    }
+}
+
+test "resize requests and line sizes" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = new(80, 3)
+        feed(t, b"\x1b[?40h\x1b[?3h\x1b#6ab")
+        let ev = next(t)
+        assert (ev.kind, ev.cols, ev.rows, ev.len) == (ffi.TERMY_EVENT_RESIZE_REQUEST, 132, 3, 0)
+        assert next(t).kind == 0
+        let r = row(t, 0)
+        assert (r.cols, r.line_size) == (132, ffi.TERMY_LINE_DOUBLE_WIDTH)
+        C.terminal_free(t)
+    }
+}
+
+test "sizes past 4096 are refused" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        assert C.terminal_new(4097, 2, 0) == 0
+        assert C.terminal_new(2, 4097, 0) == 0
+        let t = new(4096, 2)
+        assert C.terminal_resize(t, 4097, 2) == ffi.TERMY_ERR_INVALID
+        assert C.terminal_resize(t, 0, 2) == ffi.TERMY_ERR_INVALID
+        assert C.terminal_resize(t, 3, 4096) == ffi.TERMY_OK
+        assert (C.terminal_cols(t), C.terminal_rows(t)) == (3, 4096)
+        C.terminal_free(t)
+    }
+}
+
+test "clipboard policy and read requests" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = new(10, 3)
+        let policy = out<ffi.TermyClipboardPolicy>()
+        assert C.terminal_clipboard_policy(t, .Some(policy)) == ffi.TERMY_OK
+        assert (policy.read().read, policy.read().write) == (ffi.TERMY_CLIPBOARD_READ_ALLOW, true)
+        assert C.terminal_set_clipboard_policy(t, val(ffi.TermyClipboardPolicy { read: 7, write: true })) == ffi.TERMY_ERR_INVALID
+        let ask = val(ffi.TermyClipboardPolicy { read: ffi.TERMY_CLIPBOARD_READ_ASK, write: false })
+        assert C.terminal_set_clipboard_policy(t, ask) == ffi.TERMY_OK
+        let selection = out<u8>()
+        assert !C.terminal_pending_clipboard_read(t, .Some(selection))
+        assert C.terminal_answer_clipboard_read(t, false, .None, 0) == ffi.TERMY_ERR_NOT_FOUND
+
+        feed(t, b"\x1b]52;c;aGk=\x07\x1b]52;p;?\x07")
+        let ev = next(t)
+        assert (ev.kind, ev.selection) == (ffi.TERMY_EVENT_CLIPBOARD_READ_REQUEST, 'p')
+        // The write was denied.
+        assert next(t).kind == 0
+        assert C.terminal_pending_clipboard_read(t, .Some(selection))
+        assert selection.read() == 'p'
+        assert C.terminal_pending_clipboard_read(t, .None)
+        assert C.terminal_answer_clipboard_read(t, true, lit(b"hi"), 2) == ffi.TERMY_OK
+        assert !C.terminal_pending_clipboard_read(t, .Some(selection))
+        assert output(t) == "\x1b]52;p;aGk=\x1b\\"
+        C.terminal_free(t)
+
+        let config = out<u64>()
+        assert C.config_new_default(.Some(config)) == ffi.TERMY_OK
+        assert C.config_clipboard(config.read(), .Some(policy)) == ffi.TERMY_OK
+        assert (policy.read().read, policy.read().write) == (ffi.TERMY_CLIPBOARD_READ_ASK, true)
+        C.config_free(config.read())
+    }
+}
+
+test "cell size, color scheme and their reports" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = new(80, 24)
+        feed(t, b"\x1b[?2048h\x1b[?2031h")
+        assert output(t) == "\x1b[48;24;80;0;0t"
+        assert C.terminal_set_cell_pixel_size(t, 8, 16) == ffi.TERMY_OK
+        assert output(t) == "\x1b[48;24;80;384;640t"
+        assert C.terminal_color_scheme(t) == ffi.TERMY_COLOR_SCHEME_DARK
+        assert C.terminal_set_color_scheme(t, ffi.TERMY_COLOR_SCHEME_LIGHT) == ffi.TERMY_OK
+        assert output(t) == "\x1b[?997;2n"
+        assert C.terminal_color_scheme(t) == ffi.TERMY_COLOR_SCHEME_LIGHT
+        assert C.terminal_set_color_scheme(t, 7) == ffi.TERMY_ERR_INVALID
+        assert C.terminal_color_scheme(0) == 0
+        assert C.terminal_set_cell_pixel_size(0, 1, 1) == ffi.TERMY_ERR_NULL
+        C.terminal_free(t)
+    }
+}
+
+test "colors beyond the palette" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = new(10, 3)
+        let c = out<ffi.TermyRgb>()
+        assert C.terminal_color(t, ffi.TERMY_COLOR_SELECTION_BACKGROUND, .Some(c)) == ffi.TERMY_ERR_NOT_FOUND
+        feed(t, b"\x1b]17;#102030\x07\x1b]5;4;#405060\x07")
+        assert C.terminal_color(t, ffi.TERMY_COLOR_SELECTION_BACKGROUND, .Some(c)) == ffi.TERMY_OK
+        assert c.read() == rgb(0x10, 0x20, 0x30)
+        assert C.terminal_color(t, ffi.TERMY_COLOR_SPECIAL_ITALIC, .Some(c)) == ffi.TERMY_OK
+        assert c.read() == rgb(0x40, 0x50, 0x60)
+        assert C.terminal_color(t, 99, .Some(c)) == ffi.TERMY_ERR_INVALID
+        assert C.terminal_color(0, 1, .Some(c)) == ffi.TERMY_ERR_NULL
+        C.terminal_free(t)
+    }
+}
+
+test "special color modes and tab color" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = new(10, 3)
+        let c = out<ffi.TermyRgb>()
+        assert C.terminal_special_color_modes(t) == 0x1f
+        assert C.terminal_tab_color(t, .Some(c)) == ffi.TERMY_ERR_NOT_FOUND
+        feed(t, b"\x1b]106;1;0\x07\x1b]6;1;bg;green;brightness;128\x07")
+        assert C.terminal_special_color_modes(t) == 0x1d
+        assert C.terminal_tab_color(t, .Some(c)) == ffi.TERMY_OK
+        assert c.read() == rgb(0, 128, 0)
+        let ev = next(t)
+        assert (ev.kind, ev.len) == (ffi.TERMY_EVENT_TAB_COLOR, 0)
+        assert C.terminal_special_color_modes(0) == 0x1f
+        assert C.terminal_tab_color(0, .Some(c)) == ffi.TERMY_ERR_NULL
+        C.terminal_free(t)
+    }
+}

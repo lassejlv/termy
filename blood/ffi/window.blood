@@ -102,15 +102,15 @@ priv fn terminal_set_window_state(t: u64, state: Option<std.ffi.Ptr<TermyWindowS
 }
 
 @export("termy_terminal_icon_name")
-pub fn termy_terminal_icon_name(t: u64, len: Option<std.ffi.MutPtr<u64>>) -> std.ffi.Ptr<u8> {
-    let r: std.ffi.Ptr<u8> = std.ffi.Ptr.null()
-    provide { Shim, std.Unsafe } { let _ = Shim.call({ _ => { r = terminal_icon_name(t, len) ?? std.ffi.Ptr.null(); TERMY_OK } }, std.ffi.Ctx.null()) }
+pub fn termy_terminal_icon_name(t: u64, len: Option<std.ffi.MutPtr<u64>>) -> Option<std.ffi.Ptr<u8>> {
+    let r: Option<std.ffi.Ptr<u8>> = .None
+    provide { Shim, std.Unsafe } { let _ = Shim.call({ _ => { r = terminal_icon_name(t, len) ?? .None; TERMY_OK } }, std.ffi.Ctx.null()) }
     r
 }
 
-priv fn terminal_icon_name(t: u64, len: Option<std.ffi.MutPtr<u64>>) -> std.ffi.Ptr<u8> needs { Shim, std.Unsafe } fails { Error } {
+priv fn terminal_icon_name(t: u64, len: Option<std.ffi.MutPtr<u64>>) -> Option<std.ffi.Ptr<u8>> needs { Shim, std.Unsafe } fails { Error } {
     let t = attached(t)?
-    std.hot.with_box<TermyTerminal, std.ffi.Ptr<u8>>(t, { h => lent_str(h.terminal.icon_name(), len) })
+    std.hot.with_box<TermyTerminal, Option<std.ffi.Ptr<u8>>>(t, { h => lent_str(h.terminal.icon_name(), len) })
 }
 
 @export("termy_terminal_security_policy")

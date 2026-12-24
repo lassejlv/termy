@@ -37,3 +37,44 @@ pub fn last_error() -> str needs { C, std.Unsafe } {
     while p.read_at(len) != 0 { len += 1 }
     text(p, len)
 }
+
+/// A pointer that must not be null.
+pub fn ptr(bytes: [u8]) -> std.ffi.Ptr<u8> needs { Mem, std.Unsafe } { lit(bytes) ?? std.ffi.Ptr.null() }
+
+/// `cells` (or any `T`) read from C's memory.
+pub fn read_all<T: std.Copy>(p: std.ffi.Ptr<T>, n: u64) -> Vec<T> needs { std.Unsafe } {
+    let out: Vec<T> = []
+    for i in 0..n { out.push(p.read_at(i)) }
+    out
+}
+
+pub fn feed(t: u64, bytes: [u8]) needs { C, Mem, std.Unsafe } {
+    let rc = C.terminal_feed(t, lit(bytes), bytes.len())
+    assert rc == ffi.TERMY_OK
+}
+
+/// The replies waiting for the program, at most 512 bytes.
+pub fn output(t: u64) -> str needs { C, Mem, std.Unsafe } {
+    let buf = array<u8>(512)
+    let len = out<u64>()
+    let rc = C.terminal_read_output(t, .Some(buf), 512, .Some(len))
+    assert rc == ffi.TERMY_OK
+    text(std.ffi.Ptr.as_const(buf), len.read())
+}
+
+/// The next event, or one of kind 0.
+pub fn next(t: u64) -> ffi.TermyEvent needs { C, Mem, std.Unsafe } {
+    let ev = out<ffi.TermyEvent>()
+    if C.terminal_next_event(t, .Some(ev)) { ev.read() } else { ffi.TermyEvent { kind: 0, selection: 0, cols: 0, rows: 0, data: std.ffi.Ptr.null(), len: 0 } }
+}
+
+/// An event's payload; NULL exactly when it is empty.
+pub fn data(ev: ffi.TermyEvent) -> str needs { std.Unsafe } {
+    assert ev.data.is_null() == (ev.len == 0)
+    text(ev.data, ev.len)
+}
+
+/// A `termy_str_t`, "NULL" for an absent one.
+pub fn str_of(s: ffi.TermyStr) -> str needs { std.Unsafe } { text_or_null(s.ptr, s.len) }
+
+pub fn text_or_null(p: std.ffi.Ptr<u8>, len: u64) -> str needs { std.Unsafe } { if p.is_null() { "NULL" } else { text(p, len) } }

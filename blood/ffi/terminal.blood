@@ -261,22 +261,22 @@ priv fn terminal_cursor(t: u64, out: Option<std.ffi.MutPtr<TermyCursor>>) needs 
 }
 
 @export("termy_terminal_title")
-pub fn termy_terminal_title(t: u64, len: Option<std.ffi.MutPtr<u64>>) -> std.ffi.Ptr<u8> {
-    let r: std.ffi.Ptr<u8> = std.ffi.Ptr.null()
+pub fn termy_terminal_title(t: u64, len: Option<std.ffi.MutPtr<u64>>) -> Option<std.ffi.Ptr<u8>> {
+    let r: Option<std.ffi.Ptr<u8>> = .None
     provide { Shim, std.Unsafe } { let _ = Shim.call({ _ => { r = title(t, len); TERMY_OK } }, std.ffi.Ctx.null()) }
     r
 }
 
-priv fn title(t: u64, len: Option<std.ffi.MutPtr<u64>>) -> std.ffi.Ptr<u8> needs { Shim, std.Unsafe } {
-    if !ready(t) { return std.ffi.Ptr.null() }
-    std.hot.with_box<TermyTerminal, std.ffi.Ptr<u8>>(t, { h => lent_str(h.terminal.title(), len) })
+priv fn title(t: u64, len: Option<std.ffi.MutPtr<u64>>) -> Option<std.ffi.Ptr<u8>> needs { Shim, std.Unsafe } {
+    if !ready(t) { return .None }
+    std.hot.with_box<TermyTerminal, Option<std.ffi.Ptr<u8>>>(t, { h => lent_str(h.terminal.title(), len) })
 }
 
 /// A borrowed string returned by pointer, or NULL when there is nowhere to put its length.
-pub fn lent_str(s: str, len: Option<std.ffi.MutPtr<u64>>) -> std.ffi.Ptr<u8> needs { Shim, std.Unsafe } {
-    let .Some(len) = len else { return std.ffi.Ptr.null() }
+pub fn lent_str(s: str, len: Option<std.ffi.MutPtr<u64>>) -> Option<std.ffi.Ptr<u8>> needs { Shim, std.Unsafe } {
+    let .Some(len) = len else { return .None }
     len.write(s.len())
-    str_ptr(s)
+    .Some(str_ptr(s))
 }
 
 @export("termy_terminal_read_output")
