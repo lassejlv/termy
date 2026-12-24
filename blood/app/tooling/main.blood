@@ -179,13 +179,20 @@ priv fn snap(move config: engine.config.Config, move notice: Option<app.reload.N
             return 1u8
         }
     }
-    std.sys.Fs.write(path, png) catch {
+    write_new(path, png) catch {
         e => {
             std.sys.Stdio.eprintln("$path: ${engine.config.io_text(e)}")
             return 2u8
         }
     }
     0u8
+}
+
+/// `std` creates files only their owner can read; a picture gets the usual mode, less the umask.
+priv fn write_new(path: str, bytes: [u8]) needs { app.tx.Sys } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o666)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
 }
 
 /// The host's premultiplied BGRA to a PNG's RGBA.
