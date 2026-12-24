@@ -1,0 +1,240 @@
+/// Tabs and panes edited from a window.
+namespace app.tests.control.tabs
+
+priv fn ratios(view: server.desktop.View) -> Vec<f32> {
+    let out: Vec<f32> = []
+    view.tabs[view.active].root.ratios(mut out)
+    out
+}
+
+priv fn name(view: server.desktop.View, at: u64) -> str { view.tabs[at].name ?? "" }
+
+priv fn count(text: str) -> u64 { std.text.lines(text).len() }
+
+/// Takes one client and hangs up.
+priv fn retire(listener: std.os.Fd) -> bool needs { std.os.Libc } {
+    let stream = std.os.unix_accept(listener) catch { std.os.Errno { .. } => return false }
+    std.os.close_quiet(move stream)
+    true
+}
+
+test "a new tab falls back to a window if the host retires before greeting" {
+    provide { app.tests.control.Sys, std.tasks.PoolTasks } {
+        let .Some(rt) = app.tests.control.isolated() else { return }
+        let _ = rt.ok(["shutdown"])
+        let listener = std.os.unix_listen(rt.path("server.sock"), 128)?
+        defer std.os.close_quiet(move listener)
+        scope {
+            let host = fork { retire(listener) }
+            let forwarded = try server.tabs.forward_tab(server.desktop.Launch {})
+            assert host.join_ok()
+            assert forwarded == .Ok(false)
+        }
+    }
+}
+
+test "desktop tab actions edit only the attached session" {
+    provide { app.tests.control.Sys } {
+        let .Some(rt) = app.tests.control.isolated() else { return }
+        let display = app.tests.control.open(server.desktop.Launch {})
+        let view = display.until { v => v.tabs.len() == 1 }
+        let first = view.tabs[0].id
+        let left = view.tabs[0].focus
+        let original = rt.ok(["whoami"])
+        let _ = display.client.open_tab(server.desktop.Launch {})
+        let view = display.until { v => v.tabs.len() == 2 && v.active == 1 }
+        let second = view.tabs[1].id
+        let right = view.tabs[1].focus
+        assert view.tab_target == .Some(right)
+        app.tests.control.pane(view, right).write(b"echo new=$TERMY_PANE\r")
+        let _ = display.until { v => app.tests.control.shows(v, right, "new=p$right") }
+        assert !rt.ok(["capture", "-p", "p$left"]).contains("new=")
+        let other = rt.ok(["tab", "new", "Logs", "--no-focus"])
+        let view = display.until { v => v.tabs.len() == 3 }
+        assert name(view, 2) == "Logs"
+        let _ = display.client.tab(.Select(first))
+        let _ = display.until { v => v.active == 0 }
+        assert rt.ok(["whoami"]) == original
+        let _ = display.client.tab(.Select(second))
+        let _ = display.until { v => v.active == 1 }
+        let _ = display.client.tab(.Select(app.tests.control.id(other)))
+        let _ = display.until { v => v.active == 2 }
+        assert rt.ok(["whoami"]).contains(other)
+        let _ = display.client.tab(.Select(second))
+        let _ = display.until { v => v.active == 1 }
+        let _ = display.client.tab(.Rename(second, "Build"))
+        let _ = display.client.tab(.Move(second, first))
+        let view = display.until { v => v.active == 0 && v.tabs[0].id == second }
+        assert name(view, 0) == "Build"
+        assert rt.ok(["tab", "list"]).starts_with("t$second * Build")
+        app.tests.control.pane(view, right).write(b"echo selected=$TERMY_PANE\r")
+        let marker = "selected=p$right"
+        let _ = display.until { v => app.tests.control.shows(v, right, marker) }
+        assert rt.ok(["capture"]).contains(marker)
+        assert !rt.ok(["capture", "-p", "p$left"]).contains(marker)
+        let _ = display.client.tab(.Rename(second, ""))
+        let _ = display.client.tab(.Move(second, first))
+        let _ = display.until { v => v.active == 1 && v.tabs[1].name.is_none() }
+        let _ = display.client.tab(.Close(first))
+        let _ = display.until { v => v.tabs.len() == 2 && v.active == 0 }
+        assert app.tests.control.word(rt.ok(["whoami"]), 2) == "p$right"
+        let another = app.tests.control.open(server.desktop.Launch {})
+        let foreign = another.until({ v => v.tabs.len() == 1 }).tabs[0].id
+        let _ = display.client.tab(.Close(foreign))
+        let _ = display.client.tab(.Select(second))
+        let _ = display.client.tab(.Rename(second, "Still here"))
+        let _ = display.until { v => name(v, 0) == "Still here" }
+        assert rt.ok(["ls"]).contains("t$foreign")
+        assert rt.ok(["capture", "-p", "p$right"]).contains(marker)
+        let _ = display.client.open_tab(server.desktop.Launch {})
+        let temp = display.until({ v => v.tabs.len() == 3 && v.active == 1 }).tabs[1].id
+        let _ = display.client.tab(.CloseSingle(temp))
+        let _ = display.until { v => v.tabs.len() == 2 }
+        let _ = display.client.tab(.Rename(second, "Original"))
+        let view = display.until { v => v.tabs.len() == 2 && name(v, 0) == "Original" }
+        assert view.tabs[0].focus == right
+        assert app.tests.control.shows(view, right, marker)
+        display.close()
+        another.close()
+    }
+}
+
+test "a later launch reaches the selected view even after the first window closed" {
+    provide { app.tests.control.Sys } {
+        let .Some(rt) = app.tests.control.isolated() else { return }
+        let first = app.tests.control.open(server.desktop.Launch {})
+        let sid = first.until({ v => v.tabs.len() == 1 }).session
+        let another = app.tests.control.open(server.desktop.Launch {})
+        let other = another.until({ v => v.tabs.len() == 1 }).session
+        first.close()
+        rt.until(["session", "list", "--json"]) { s => s.contains("\"attached\":false") }
+        let launch = app.tests.control.output(rt.bin, ["--new-tab", "-e", "/bin/sh", "-c", "echo forwarded=$$TERMY_TAB; read a"], rt.env([]))
+        assert launch.code == 0
+        let view = another.until { v => v.tabs.len() == 2 && v.active == 1 }
+        let launched = view.tabs[1].focus
+        let line = "forwarded=t${view.tabs[1].id}"
+        let _ = another.until { v => app.tests.control.shows(v, launched, line) }
+        assert rt.ok(["capture"]).trim() == line
+        assert count(rt.ok(["tab", "list", "-s", "s$sid"])) == 1
+        assert count(rt.ok(["tab", "list", "-s", "s$other"])) == 2
+        another.close()
+    }
+}
+
+test "a stale session or tab rejects following input" {
+    provide { app.tests.control.Sys } {
+        let .Some(rt) = app.tests.control.isolated() else { return }
+        let display = app.tests.control.open(server.desktop.Launch {})
+        let view = display.until { v => v.tabs.len() == 1 }
+        let session = view.session
+        let first = view.tabs[0].id
+        let missing = rt.ok(["tab", "new", "--no-focus"])
+        let _ = rt.ok(["tab", "close", "$missing"])
+        let _ = display.client.tab(.Select(app.tests.control.id(missing)))
+        let rejected = display.until { v => v.tab_target == .Some(0) }
+        assert rejected.tabs[0].id == first
+        let away = rt.ok(["session", "new", "other"])
+        let _ = display.client.open_tab(server.desktop.Launch {})
+        let switched = display.until { v => v.session != session && v.tab_target == .Some(0) }
+        assert "s${switched.session}" == away
+        assert switched.tabs.len() == 1
+        assert count(rt.ok(["tab", "list"])) == 1
+        display.close()
+    }
+}
+
+test "a close confirmation cannot include a later split" {
+    provide { app.tests.control.Sys } {
+        let .Some(rt) = app.tests.control.isolated() else { return }
+        let display = app.tests.control.open(server.desktop.Launch {})
+        let _ = display.until { v => v.tabs.len() == 1 }
+        let tab = rt.ok(["tab", "new", "Busy", "--", "/bin/sh", "-c", "echo waiting; read a"])
+        let id = app.tests.control.id(tab)
+        let _ = display.until { v => v.tabs[v.active].id == id && app.tests.control.shows(v, v.tabs[v.active].focus, "waiting") }
+        let _ = display.client.tab(.CloseSingle(id))
+        let view = display.until { v => asks(v, id) }
+        assert view.tab_target == .Some(0)
+        let extra = rt.ok(["split", "--no-focus"])
+        let _ = display.until { v => v.tabs[v.active].panes().len() == 2 }
+        let _ = display.client.tab(.ConfirmClose(id))
+        assert refusal(display).contains("changed")
+        assert rt.ok(["pane", "list"]).contains(extra)
+        assert rt.ok(["capture", "-t", "$tab"]).contains("waiting")
+        display.close()
+    }
+}
+
+/// Whether the window asks before it closes tab or pane `id`.
+priv fn asks(view: server.desktop.View, id: u32) -> bool { view.confirm_close is .Some(asked) && asked.0 == id }
+
+/// The next error the server tells the window.
+priv fn refusal(display: app.tests.control.Display) -> str needs { app.tests.control.Sys } {
+    let deadline = engine.time.Instant.now().plus(5 * app.tests.control.SECOND)
+    loop {
+        let found: Option<str> = .None
+        for event in display.client.poll() {
+            match event {
+                .Error(message) => if found.is_none() { found = .Some(message.clone()) },
+                .Layout(view) => view.close(),
+                _ => {}
+            }
+        }
+        if found is .Some(message) { return message }
+        display.wait(deadline)
+    }
+}
+
+test "desktop pane actions split focus resize and close by id" {
+    provide { app.tests.control.Sys } {
+        let .Some(rt) = app.tests.control.isolated() else { return }
+        let display = app.tests.control.open(server.desktop.Launch {})
+        let view = display.until { v => v.tabs.len() == 1 }
+        let tab = view.tabs[0].id
+        let first = view.tabs[0].focus
+
+        let _ = display.client.tab(.Split(first, .Right))
+        let view = display.until { v => v.tabs[0].panes().len() == 2 }
+        let right = view.tabs[0].focus
+        assert right != first
+        assert view.tab_target == .Some(right)
+        assert view.tabs[0].root is .Split { axis: .Row, .. }
+        app.tests.control.pane(view, right).write(b"echo right=$TERMY_PANE\r")
+        let _ = display.until { v => app.tests.control.shows(v, right, "right=p$right") }
+        assert !rt.ok(["capture", "-p", "p$first"]).contains("right=")
+
+        let _ = display.client.tab(.Split(right, .Down))
+        let view = display.until { v => v.tabs[0].panes().len() == 3 }
+        let below = view.tabs[0].focus
+        assert view.tabs[0].panes() == [first, right, below]
+
+        let _ = display.client.tab(.Focus(first))
+        let _ = display.until { v => v.tabs[0].focus == first && v.tab_target == .Some(first) }
+        assert rt.ok(["whoami"]).ends_with("p$first")
+
+        let _ = display.client.tab(.Ratios(tab, [0.3, 0.75]))
+        let _ = display.until { v => ratios(v) == [0.3, 0.75] }
+        let _ = display.client.tab(.Ratios(tab, [0.5]))
+        let view = display.until { v => v.tab_target == .Some(0) }
+        assert ratios(view) == [0.3, 0.75]
+
+        app.tests.control.pane(view, below).write(b"exit\r")
+        let _ = display.until { v => v.tabs[0].panes() == [first, right] }
+
+        let busy = app.tests.control.id(rt.ok(["split", "-p", "p$right", "--", "/bin/sh", "-c", "echo waiting; read a"]))
+        let _ = display.until { v => app.tests.control.shows(v, busy, "waiting") }
+        let _ = display.client.tab(.ClosePane(busy))
+        let view = display.until { v => asks(v, busy) }
+        assert view.tab_target == .Some(0)
+        assert view.tabs[0].panes().len() == 3
+        let _ = display.client.tab(.ConfirmClosePane(busy))
+        let _ = display.until { v => v.tabs[0].panes() == [first, right] }
+
+        let _ = display.client.tab(.ClosePane(right))
+        let _ = display.until { v => v.tabs[0].root == .Pane(first) }
+        let _ = rt.ok(["tab", "new"])
+        let last = display.until({ v => v.tabs.len() == 2 }).tabs[1].focus
+        let _ = display.client.tab(.ClosePane(last))
+        let _ = display.until { v => v.tabs.len() == 1 && v.tabs[0].id == tab }
+        display.close()
+    }
+}

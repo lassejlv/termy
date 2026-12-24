@@ -1,0 +1,129 @@
+/// Windows that come back to their sessions.
+namespace app.tests.control.reattach
+
+priv fn detached(rt: app.tests.control.Runtime) -> u64 needs { app.tx.Sys } { std.text.count(rt.ok(["ls", "--json"]), "\"attached\":false") }
+
+priv fn pinned(pin: server.desktop.Pin) -> app.tests.control.Display needs { app.tests.control.Sys } {
+    app.tests.control.open(server.desktop.Launch { pin: .Some(pin) })
+}
+
+/// Every tab and its layout.
+priv fn layout(view: server.desktop.View) -> Vec<(u32, server.layout.Node)> { [(t.id, t.root.clone()) for t in view.tabs] }
+
+test "an update can reopen each native group by its selected live tab" {
+    provide { app.tests.control.Sys } {
+        let .Some(rt) = app.tests.control.isolated() else { return }
+        let first = pinned(.Selected)
+        let a = first.until({ v => v.native }).tabs[0].id
+        let second = pinned(.After(a))
+        let b = second.until({ v => v.native }).tabs[0].id
+        let _ = rt.ok(["split", "right"])
+        let root = second.until({ v => v.panes.len() == 2 }).tabs[0].root.clone()
+        let other = pinned(.Selected)
+        let c = other.until({ v => v.native }).tabs[0].id
+        let before = rt.ok(["ls"])
+        let sessions = server.cli.session_list_json()?
+        assert std.text.count(sessions, "\"attached\":true") == 2
+        assert sessions.contains("\"tab\":\"t$b\"")
+        assert sessions.contains("\"tab\":\"t$c\"")
+        first.close()
+        second.close()
+        other.close()
+        rt.until(["ls", "--json"]) { _ => detached(rt) == 2 }
+
+        let back = pinned(.Tab(b))
+        let view = back.until { v => v.native }
+        let reopened = view.tabs[0].root.clone()
+        assert reopened == root
+        assert view.windows == [(view.session, a)]
+        let background = pinned(.Tab(a))
+        background.client.set_focused(false)
+        let _ = background.until { v => v.native && v.windows.is_empty() }
+        let separate = pinned(.Tab(c))
+        let _ = separate.until { v => v.native && v.windows.is_empty() }
+        assert detached(rt) == 0
+        // The same sessions, tabs, panes and shell PIDs.
+        assert rt.ok(["ls"]) == before
+        back.close()
+        background.close()
+        separate.close()
+    }
+}
+
+test "a plain launch reattaches the session that lost its window last" {
+    provide { app.tests.control.Sys } {
+        let .Some(rt) = app.tests.control.isolated() else { return }
+        let first = app.tests.control.open(server.desktop.Launch {})
+        let view = first.until { v => v.tabs.len() == 1 }
+        let kept = view.session
+        let pane = view.tabs[0].focus
+        let _ = first.client.tab(.Split(pane, .Right))
+        let _ = first.until { v => v.tabs[0].panes().len() == 2 }
+        let _ = rt.ok(["tab", "new"])
+        let view = first.until { v => v.tabs.len() == 2 }
+        let tabs = layout(view)
+        app.tests.control.pane(view, pane).write(b"echo kept=$TERMY_PANE\r")
+        let marker = "kept=p$pane"
+        let _ = first.until { v => app.tests.control.shows(v, pane, marker) }
+
+        let older = rt.ok(["session", "new", "older", "--no-focus"])
+        let second = app.tests.control.open(server.desktop.Launch { new_window: true })
+        let other = second.until({ v => v.tabs.len() == 1 }).session
+        // A new window starts a session of its own.
+        assert other != kept
+        second.close()
+        rt.until(["ls", "--json"]) { _ => detached(rt) == 2 }
+        first.close()
+        rt.until(["ls", "--json"]) { _ => detached(rt) == 3 }
+
+        let back = app.tests.control.open(server.desktop.Launch {})
+        let view = back.until { v => v.session == kept && v.tabs.len() == 2 }
+        // Every tab and split comes back, and the same shells, scrollback and all.
+        assert layout(view) == tabs
+        assert app.tests.control.shows(view, pane, marker)
+
+        // Then the next newest.
+        let next = app.tests.control.open(server.desktop.Launch {})
+        assert next.until({ _ => true }).session == other
+        let last = app.tests.control.open(server.desktop.Launch {})
+        assert "s${last.until({ _ => true }).session}" == older
+        assert detached(rt) == 0
+
+        let fresh = app.tests.control.open(server.desktop.Launch {})
+        let new = fresh.until({ _ => true }).session
+        assert new != kept && new != other && "s$new" != older
+        fresh.close()
+        rt.until(["ls", "--json"]) { _ => detached(rt) == 1 }
+        let explicit = app.tests.control.open(server.desktop.Launch { new_window: true })
+        // A new window never reattaches.
+        assert explicit.until({ _ => true }).session != new
+        assert detached(rt) == 1
+        back.close()
+        next.close()
+        last.close()
+        explicit.close()
+    }
+}
+
+test "a new session starts where the launch came from and a reattached one stays" {
+    provide { app.tests.control.Sys } {
+        let .Some(rt) = app.tests.control.isolated() else { return }
+        rt.config("[shell]\nworking_dir_fallback = \"process\"\n")?
+        let here = rt.path("here")
+        std.sys.Fs.create_dir(here)?
+        let window = app.tests.control.open(server.desktop.Launch { caller: .Some(here.clone()) })
+        let view = window.until { v => v.tabs.len() == 1 }
+        let session = view.session
+        let pane = view.tabs[0].focus
+        app.tests.control.pane(view, pane).write(b"echo at=$PWD\r")
+        let _ = window.until { v => app.tests.control.shows(v, pane, "at=$here") }
+        window.close()
+        rt.until(["ls", "--json"]) { _ => detached(rt) == 1 }
+
+        let back = app.tests.control.open(server.desktop.Launch { caller: .Some(rt.dir.clone()) })
+        let view = back.until { v => v.session == session }
+        app.tests.control.pane(view, pane).write(b"echo still=$PWD\r")
+        let _ = back.until { v => app.tests.control.shows(v, pane, "still=$here") }
+        back.close()
+    }
+}

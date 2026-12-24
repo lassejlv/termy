@@ -1,0 +1,158 @@
+/// Starting, sharing and retiring the server.
+namespace app.tests.control.lifecycle
+
+priv fn server_args(args: [str]) -> Vec<str> {
+    let all: Vec<str> = ["server"]
+    for a in args { all.push(a.clone()) }
+    all
+}
+
+/// `termy server ARGS`
+priv fn server_run(rt: app.tests.control.Runtime, args: [str]) -> app.tests.control.Ran needs { app.tx.Sys } {
+    app.tests.control.output(rt.bin, server_args(args), rt.env([]))
+}
+
+priv fn server_start(rt: app.tests.control.Runtime) -> std.sys.IoChild needs { app.tx.Sys } {
+    app.tests.control.spawn(rt.bin, server_args(["start"]), rt.env([]))
+}
+
+test "server help and invalid commands never start a host" {
+    provide { app.tests.control.Sys } {
+        let .Some(rt) = app.tests.control.runtime() else { return }
+        for ran in [server_run(rt, ["--help"]), server_run(rt, ["start", "-h"])] {
+            assert ran.code == 0
+            assert ran.out.contains("termy server start")
+        }
+        for ran in [server_run(rt, ["unknown"]), server_run(rt, ["start", "--unknown"]), server_run(rt, ["start", "extra"])] {
+            assert ran.code == 2
+            assert ran.err.contains("termy server start")
+        }
+        assert rt.ok(["status"]) == "stopped"
+    }
+}
+
+test "simultaneous explicit starts reuse the same empty host" {
+    provide { app.tests.control.Sys } {
+        let .Some(rt) = app.tests.control.runtime() else { return }
+        let starts: Vec<std.sys.IoChild> = []
+        for _ in 0..8 { starts.push(move server_start(rt)) }
+        let expected = rt.ok(["start", "--json"])
+        let answers: Vec<app.tests.control.Ran> = []
+        std.Vec.drain_with(move starts) { move child => answers.push(app.tests.control.finish(move child)) }
+        assert answers.len() == 8
+        for ran in answers {
+            assert ran.code == 0
+            assert ran.out == "running\n"
+        }
+        assert rt.ok(["status", "--json"]) == expected
+        assert rt.ok(["ls"]) == ""
+        let _ = rt.ok(["shutdown"])
+        assert rt.ok(["status"]) == "stopped"
+    }
+}
+
+test "start keeps only a new host running when empty" {
+    provide { app.tests.control.Sys } {
+        let .Some(kept) = app.tests.control.runtime() else { return }
+        assert server_run(kept, ["start"]).code == 0
+        let persistent = kept.ok(["status", "--json"])
+        assert persistent.contains("\"running\":true")
+
+        let auto = kept.second()
+        let session = auto.ok(["session", "new", "--", "/bin/cat"])
+        let original = auto.ok(["status", "--json"])
+        let _ = auto.ok(["session", "close", session])
+        assert server_run(auto, ["start"]).code == 0
+        assert auto.ok(["start", "--json"]) == original
+
+        let empty = engine.time.Instant.now()
+        while auto.exists("server.sock") {
+            assert engine.time.Instant.now().since(empty) < 15 * app.tests.control.SECOND
+            app.tests.control.millis(50)
+        }
+        assert engine.time.Instant.now().since(empty) >= 9 * app.tests.control.SECOND
+        assert kept.ok(["status", "--json"]) == persistent
+        assert auto.ok(["start", "--json"]) != original
+    }
+}
+
+priv fn listen(rt: app.tests.control.Runtime) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } { std.os.unix_listen(rt.path("server.sock"), 128)? }
+
+/// Accepts the connection a program opened, then takes the endpoint away under it.
+priv fn during_handshake(rt: app.tests.control.Runtime, move listener: std.os.Fd) -> std.os.Fd needs { app.tx.Sys } fails { std.os.Errno } {
+    let accepted = try std.os.unix_accept(listener)
+    std.os.close_quiet(move listener)
+    let _: Option<()> = try std.sys.Fs.remove(rt.path("server.sock"))
+    match move accepted {
+        .Ok(pending) => move pending,
+        .Err(e) => fail e,
+    }
+}
+
+test "a start can cross idle shutdown before the handshake" {
+    provide { app.tests.control.Sys } {
+        let .Some(rt) = app.tests.control.runtime() else { return }
+        let ran = crossing(rt)?
+        assert ran.code == 0
+        assert rt.ok(["status"]) == "running"
+    }
+}
+
+/// `server start` while another process holds the lock of a host that hangs up.
+priv fn crossing(rt: app.tests.control.Runtime) -> app.tests.control.Ran needs { app.tx.Sys } fails { std.os.Errno, server.wire.Error } {
+    let lock = server.local.private.file(rt.path("server.lock"), .Create)?
+    let listener = match move (try held(rt, lock)) {
+        .Ok(listener) => move listener,
+        .Err(e) => {
+            std.os.close_quiet(move lock)
+            fail e
+        }
+    }
+    let child = server_start(rt)
+    let pending = try during_handshake(rt, move listener)
+    if move pending is .Ok(stream) { std.os.close_quiet(move stream) }
+    app.tests.control.millis(75)
+    std.os.close_quiet(move lock)
+    app.tests.control.finish(move child)
+}
+
+priv fn held(rt: app.tests.control.Runtime, lock: std.os.Fd) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.flock(lock, .Exclusive)?
+    listen(rt)?
+}
+
+test "a partial incompatible greeting does not start a replacement" {
+    provide { app.tests.control.Sys } {
+        let .Some(rt) = app.tests.control.runtime() else { return }
+        let listener = listen(rt)?
+        let child = server_start(rt)
+        let greeted = match move (try during_handshake(rt, move listener)) {
+            .Ok(pending) => {
+                let sent = (try server.wire.write_all(pending, b"NO")) is .Ok(_)
+                std.os.close_quiet(move pending)
+                sent
+            }
+            .Err(_) => false,
+        }
+        let ran = app.tests.control.finish(move child)
+        assert greeted && ran.code == 3
+        assert rt.ok(["status"]) == "stopped"
+    }
+}
+
+test "a lost handshake does not redirect shutdown to a new host" {
+    provide { app.tests.control.Sys } {
+        let .Some(rt) = app.tests.control.runtime() else { return }
+        let listener = listen(rt)?
+        let child = rt.start(["shutdown"])
+        let pending = try during_handshake(rt, move listener)
+        let replacement = rt.ok(["start", "--json"])
+        let accepted = match move pending {
+            .Ok(stream) => { std.os.close_quiet(move stream); true }
+            .Err(_) => false,
+        }
+        let ran = app.tests.control.finish(move child)
+        assert accepted && ran.code == 3
+        assert rt.ok(["status", "--json"]) == replacement
+    }
+}

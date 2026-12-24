@@ -1,0 +1,748 @@
+/// The built `termy` driven from outside: `termy ctl`, its server, and windows attached to that server.
+///
+/// Blood has no `CARGO_BIN_EXE_termy`: `TERMY_BIN` names the program. Without it these tests pass without
+/// checking anything; blood/tools/check.sh sets it and counts the tests that ran.
+///
+/// A failed `assert` skips every `defer`, so each test runs in a copy of the test program, which finds its
+/// directory in `TERMY_TEST_RUNTIME`. The original waits, stops the servers and removes the directory,
+/// however the copy ended. The copy's own environment points at that directory too: a window reads it
+/// on a thread of its own.
+namespace app.tests.control
+
+pub bundle Sys = { app.tx.Sys, Symbols }
+
+pub const SECOND: u64 = 1_000_000_000
+const INSIDE: str = "TERMY_TEST_RUNTIME"
+/// Below `blood test`'s own limit, which would kill the original before it cleans up.
+const LIMIT: u64 = 50 * SECOND
+
+/// What a program that ended said. A signal is its negative number.
+pub struct Ran { code: i32, out: str, err: str }
+
+pub fn Ran.show(r: Ran) -> str { "code ${r.code}, stdout \"${r.out}\", stderr \"${r.err}\"" }
+
+/// Rust's `panic!` with a message.
+pub fn broken(why: str) needs { app.tx.Sys } {
+    std.sys.Stdio.eprintln("termy test: $why")
+    assert false
+}
+
+pub fn millis(n: u64) needs { app.tx.Sys } { std.time.sleep(std.time.millis(n.to_i64())) }
+
+/// `TERMY_BIN`, which must be there when it is set.
+pub fn program() -> Option<str> needs { app.tx.Sys } {
+    let .Some(name) = std.sys.Env.var("TERMY_BIN") else { return .None }
+    let path = std.sys.Fs.resolve(name) catch { std.sys.IoError { .. } => name.clone() }
+    if !there(path) { broken("no program at TERMY_BIN, $name") }
+    .Some(path)
+}
+
+/// Whether anything is at `path`, a dangling link included.
+pub fn there(path: str) -> bool needs { app.tx.Sys } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } }
+
+/// The directory of the test this process is the copy for.
+pub fn inside() -> Option<str> needs { app.tx.Sys } { std.sys.Env.var(INSIDE) }
+
+pub fn private_dir(path: str) needs { app.tx.Sys } {
+    std.sys.Fs.create_dir_mode(path, 0o700) catch { std.sys.IoError { kind, .. } => broken("$path: ${std.text.show(kind)}") }
+}
+
+/// Runs this test again in `env`, with `dir` as its directory. Whether it passed. What it left
+/// running in its process group ends with it; servers have a session of their own.
+pub fn again(dir: str, move env: Vec<str>) -> bool needs { app.tx.Sys } {
+    let env = move env
+    env.push("$INSIDE=$dir")
+    let me = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return false }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    match move (try std.sys.spawn_io(std.sys.Command { args: std.os.args(), env: .Some(env), ..std.sys.command(me) }, options)) {
+        .Err(_) => false,
+        .Ok(copy) => {
+            let copy = move copy
+            let ended = copy.wait_within(LIMIT) catch { std.sys.IoError { .. } => .None }
+            std.sys.IoChild.abort(move copy)
+            let passed = ended is .Some(.Code { code }) && code == 0
+            std.sys.Stdio.eprintln(if passed { "termy test: checked the program" } else { "termy test: the copy ended with ${std.text.show(ended)}" })
+            passed
+        }
+    }
+}
+
+/// Runs a program to its end.
+pub fn output(program: str, args: [str], env: [str]) -> Ran needs { app.tx.Sys } {
+    let cmd = std.sys.Command { args: args.to_vec(), env: .Some(env.to_vec()), ..std.sys.command(program) }
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => {
+            broken("$program: ${std.text.show(kind)}")
+            return Ran { code: -1, out: "", err: "" }
+        }
+    }
+    ran(out)
+}
+
+priv fn ran(out: std.sys.Output) -> Ran {
+    let code = match out.status {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => -number.to_i32(),
+        .Unknown => -1,
+    }
+    Ran { code, out: out.stdout.clone(), err: out.stderr.clone() }
+}
+
+/// `Command::spawn` with both outputs on pipes.
+pub fn spawn(program: str, args: [str], env: [str]) -> std.sys.IoChild needs { app.tx.Sys } {
+    let cmd = std.sys.Command { args: args.to_vec(), env: .Some(env.to_vec()), ..std.sys.command(program) }
+    let options = std.sys.SpawnOptions { stdin: .Null, own_group: false, ..std.sys.SpawnOptions.piped() }
+    match move (try std.sys.spawn_io(cmd, options)) {
+        .Ok(child) => move child,
+        .Err(e) => {
+            broken("$program: ${std.text.show(e.kind)}")
+            // Never reached, but it has the type.
+            spawn("/bin/false", [], [])
+        }
+    }
+}
+
+/// `wait_with_output`
+pub fn finish(move child: std.sys.IoChild) -> Ran needs { app.tx.Sys } {
+    let out = std.sys.IoChild.close(move child) catch {
+        std.sys.IoError { kind, .. } => {
+            broken("waiting for a child: ${std.text.show(kind)}")
+            return Ran { code: -1, out: "", err: "" }
+        }
+    }
+    ran(out)
+}
+
+pub struct Runtime { dir: str, bin: str }
+
+/// The runtime of a test, in its copy. `.None` in the original, once the copy passed, and without a
+/// program.
+pub fn runtime() -> Option<Runtime> needs { app.tx.Sys } { begin(false, .None) }
+
+/// The same with a server running: for tests that open windows, which would start this test program
+/// as their server.
+pub fn isolated() -> Option<Runtime> needs { app.tx.Sys } { begin(true, .None) }
+
+priv fn isolated_with(move config: str) -> Option<Runtime> needs { app.tx.Sys } { begin(true, .Some(move config)) }
+
+priv fn begin(started: bool, config: Option<str>) -> Option<Runtime> needs { app.tx.Sys } {
+    let .Some(bin) = program() else { return .None }
+    if inside() is .Some(dir) { return .Some(Runtime { dir, bin }) }
+    let rt = Runtime { dir: "/tmp/termy-control-${std.sys.Process.pid()}", bin }
+    private_dir(rt.dir)
+    if config is .Some(text) { rt.config(text) catch { std.sys.IoError { .. } => broken("no config file") } }
+    let passed = (!started || rt.run(["start"]).code == 0) && again(rt.dir, rt.env([]))
+    let other = rt.beside()
+    if there(other.dir) { other.close() }
+    rt.close()
+    if !passed { broken("the test failed in its copy") }
+    .None
+}
+
+/// A second runtime, for a test that needs two. The original removes it as well.
+pub fn Runtime.second(rt: Runtime) -> Runtime needs { app.tx.Sys } {
+    let other = rt.beside()
+    private_dir(other.dir)
+    other
+}
+
+priv fn Runtime.beside(rt: Runtime) -> Runtime { Runtime { dir: "${rt.dir}-second", bin: rt.bin.clone() } }
+
+/// Shuts the server of `env` down, if there is one.
+pub fn stop(bin: str, env: [str]) needs { app.tx.Sys } {
+    let cmd = std.sys.Command { args: ctl(["shutdown"]), env: .Some(env.to_vec()), ..std.sys.command(bin) }
+    let _: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+}
+
+priv fn Runtime.close(rt: Runtime) needs { app.tx.Sys } {
+    stop(rt.bin, rt.env([]))
+    let _: Option<()> = try std.sys.Fs.remove_tree(rt.dir)
+}
+
+priv fn name_of(setting: str) -> str {
+    let at = setting.find("=") catch { std.NotFound {} => setting.len() }
+    setting[..at].clone()
+}
+
+/// This process's environment, moved into the directory, with `extra` (`NAME=value`) on top.
+pub fn Runtime.env(rt: Runtime, extra: [str]) -> Vec<str> needs { app.tx.Sys } {
+    let set: Vec<str> = ["TERMY_RUNTIME_DIR=${rt.dir}", "XDG_CONFIG_HOME=${rt.dir}", "HOME=${rt.dir}", "SHELL=/bin/sh"]
+    for e in extra { set.push(e.clone()) }
+    let gone: Vec<str> = ["XDG_STATE_HOME", "TERMY_PANE", "DISPLAY", "WAYLAND_DISPLAY"]
+    for e in set { gone.push(name_of(e)) }
+    let out: Vec<str> = []
+    for v in std.sys.Env.vars() { if !gone.contains(v.0) { out.push("${v.0}=${v.1}") } }
+    for e in set { out.push(e.clone()) }
+    out
+}
+
+pub fn Runtime.path(rt: Runtime, rest: str) -> str { if rest.is_empty() { rt.dir.clone() } else { "${rt.dir}/$rest" } }
+
+pub fn Runtime.exists(rt: Runtime, rest: str) -> bool needs { app.tx.Sys } { there(rt.path(rest)) }
+
+priv fn ctl(args: [str]) -> Vec<str> {
+    let all: Vec<str> = ["ctl"]
+    for a in args { all.push(a.clone()) }
+    all
+}
+
+pub fn Runtime.run(rt: Runtime, args: [str]) -> Ran needs { app.tx.Sys } { rt.run_in(args, []) }
+
+pub fn Runtime.run_in(rt: Runtime, args: [str], extra: [str]) -> Ran needs { app.tx.Sys } { output(rt.bin, ctl(args), rt.env(extra)) }
+
+pub fn Runtime.ok(rt: Runtime, args: [str]) -> str needs { app.tx.Sys } { rt.ok_in(args, []) }
+
+pub fn Runtime.ok_in(rt: Runtime, args: [str], extra: [str]) -> str needs { app.tx.Sys } {
+    let ran = rt.run_in(args, extra)
+    if ran.code != 0 { broken("${words(args)}: ${ran.show()}") }
+    ran.out.trim_end().clone()
+}
+
+priv fn words(args: [str]) -> str { std.text.join(args.to_vec(), " ") }
+
+/// `ctl ARGS`, left running.
+pub fn Runtime.start(rt: Runtime, args: [str]) -> std.sys.IoChild needs { app.tx.Sys } { spawn(rt.bin, ctl(args), rt.env([])) }
+
+/// Runs `ctl ARGS` until `check` likes what it prints, for at most five seconds.
+pub fn Runtime.until(rt: Runtime, args: [str], check: |str| -> bool) needs { app.tx.Sys } {
+    let deadline = engine.time.Instant.now().plus(5 * SECOND)
+    loop {
+        let text = rt.ok(args)
+        if check(text) { return }
+        if deadline.since(engine.time.Instant.now()) == 0 { broken("${words(args)}: $text") }
+        millis(10)
+    }
+}
+
+pub fn Runtime.config(rt: Runtime, config: str) needs { app.tx.Sys } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(rt.path("termy"))?
+    std.sys.write_text(rt.path("termy/config.toml"), config)?
+}
+
+/// Word `n` of `text`.
+pub fn word(text: str, n: u64) -> str {
+    let all = std.text.split_whitespace(text)
+    if n < all.len() { all[n].clone() } else { "" }
+}
+
+/// `p7` is 7.
+pub fn id(name: str) -> u32 { (std.num.parse_u64(name[1..]) ?? 0).to_u32() }
+
+pub fn mode(path: str) -> u32 needs { std.os.Libc } fails { server.wire.Error } { server.local.private.metadata(path)?.mode & 0o777 }
+
+extern service Symbols {
+    @c_symbol("termy_app_test_wake") fn wake() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+}
+
+@c_fn("termy_app_test_wake")
+pub fn on_wake(data: Option<std.ffi.Ptr<u8>>) {
+    std.hot.with_box<std.sync.Sink<()>, ()>(engine.callback.handle(data)) { s => { let _ = s.try_send(()) } }
+}
+
+priv const NOTHING: server.desktop.View = server.desktop.View { session: 0, active: 0, tabs: [], panes: std.BTreeMap.new() }
+
+/// A window without pixels: what the server shows it, and its wake-ups. `close` it where Rust drops
+/// it; at the end of a test the process ending does.
+pub struct Display {
+    client: server.desktop.Client,
+    /// A boxed `Channel<()>`, and the boxed `Sink` the wake-up sends to.
+    wakes: u64,
+    sink: u64,
+    /// The last layout, once there was one.
+    view: server.desktop.View,
+    shown: bool = false,
+}
+
+pub fn open(move launch: server.desktop.Launch) -> Display needs { Sys } {
+    let wakes = std.sync.Channel.new<()>(1)
+    let sink = match move std.hot.try_box_new_shared(move wakes.sink()) {
+        .Ok(handle) => handle,
+        .Err(sink) => { std.sync.Sink.release(move sink); 0 }
+    }
+    let channel = match move std.hot.try_box_new_shared(move wakes) {
+        .Ok(handle) => handle,
+        .Err(wakes) => { std.sync.Channel.release(move wakes); 0 }
+    }
+    let client = server.desktop.Client.attach(move launch, engine.callback.Callback { f: Symbols.wake(), data: sink }) catch {
+        e => {
+            broken("attach: ${std.text.show(e)}")
+            server.desktop.Client { handle: 0 }
+        }
+    }
+    Display { client, wakes: channel, sink, view: NOTHING }
+}
+
+pub fn Display.close(move d: Display) needs { Sys } {
+    let Display { client, wakes, sink, view, .. } = move d
+    client.close()
+    view.close()
+    std.sync.Sink.release(move std.hot.box_into_inner<std.sync.Sink<()>>(sink))
+    std.sync.Channel.release(move std.hot.box_into_inner<std.sync.Channel<()>>(wakes))
+}
+
+/// Waits for the next wake-up; the test fails at `deadline`.
+pub fn Display.wait(d: Display, deadline: engine.time.Instant) needs { Sys } {
+    let left = deadline.since(engine.time.Instant.now())
+    let woken = std.hot.with_box<std.sync.Channel<()>, bool>(d.wakes) { c => c.recv_timeout(left) is .Ok(_) }
+    if !woken { broken("timed out waiting for display update") }
+}
+
+/// Polls until the view is as `check` wants it, for at most five seconds.
+pub fn Display.until(mut d: Display, check: |server.desktop.View| -> bool) -> view server.desktop.View needs { Sys } {
+    let deadline = engine.time.Instant.now().plus(5 * SECOND)
+    loop {
+        for event in d.client.poll() {
+            match event {
+                .Layout(view) => {
+                    std.mem.replace(mut d.view, view.clone()).close()
+                    d.shown = true
+                }
+                .Error(e) => broken(e),
+                .Disconnected(e) => broken(e),
+                .Closed => broken("unexpected window close"),
+                .Type(_, _) => broken("unexpected input"),
+            }
+        }
+        if d.shown && check(d.view) { break }
+        d.wait(deadline)
+    }
+    d.view
+}
+
+/// Waits for the server to close the window.
+pub fn Display.closed(d: Display) needs { Sys } {
+    let deadline = engine.time.Instant.now().plus(5 * SECOND)
+    loop {
+        for event in d.client.poll() {
+            match event {
+                .Closed => return,
+                .Error(e) => broken(e),
+                .Disconnected(e) => broken(e),
+                .Layout(view) => {
+                    if view.session != d.view.session { broken("another session instead of a close") }
+                    view.close()
+                }
+                .Type(_, _) => broken("unexpected input"),
+            }
+        }
+        d.wait(deadline)
+    }
+}
+
+/// Pane `id`, which must be there.
+pub fn pane(view: server.desktop.View, id: u32) -> server.desktop.RemotePane needs { app.tx.Sys } {
+    if view.panes.get_view(id) is .Some(pane) { return pane.to_owned() }
+    broken("no pane p$id")
+    server.desktop.RemotePane { id, handle: 0, mirror: 0 }
+}
+
+pub fn shows(view: server.desktop.View, id: u32, text: str) -> bool needs { std.os.Libc } {
+    let .Some(query) = engine.search.Query.new(text, .Sensitive) else { return false }
+    let .Some(pane) = view.panes.get_view(id) else { return false }
+    pane.with_terminal { mut t => t.search(query, .None, .Forward).is_some() }
+}
+
+priv fn has_red_pixel(view: server.desktop.View, id: u32) -> bool needs { app.tx.Sys } { pane(view, id).with_terminal { mut t => red(t) } }
+
+priv fn red(t: engine.terminal.Terminal) -> bool {
+    let placements: Vec<engine.image.ImagePlacement> = []
+    t.image_placements(mut placements)
+    for p in placements {
+        if t.image(p.image) is .Some(image) { if image.rgba == [255, 0, 0, 255] { return true } }
+    }
+    false
+}
+
+test "control is headless and only creation starts the server" {
+    provide { Sys } {
+        let .Some(rt) = runtime() else { return }
+        assert rt.ok(["status", "--json"]).contains("\"running\":false")
+        assert rt.run(["ls", "--bad"]).code == 2
+        assert rt.run(["bogus"]).code == 2
+        assert rt.ok(["status"]) == "stopped"
+        assert rt.ok(["ls"]) == ""
+        assert rt.ok(["status"]) == "running"
+        let _ = rt.ok(["shutdown"])
+        let id = rt.ok(["session", "new", "work"])
+        assert id.starts_with("s")
+        let listing = rt.ok(["ls", "--json"])
+        assert listing.contains(id) && listing.contains("\"name\":\"work\"")
+        assert mode(rt.dir)? == 0o700
+    }
+}
+
+test "a caller inside a pane can target itself or the active view" {
+    provide { Sys } {
+        let .Some(rt) = runtime() else { return }
+        let _ = rt.ok(["session", "new"])
+        let original = rt.ok(["whoami"])
+        let first = word(original, 2)
+        let second = rt.ok(["split", "left"])
+        let inside = "TERMY_PANE=$first"
+        assert rt.ok_in(["whoami"], ["$inside"]) == original
+        assert rt.ok_in(["whoami", "--current"], ["$inside"]).ends_with(second)
+        assert rt.ok_in(["whoami", "-p", "$second"], ["$inside"]).ends_with(second)
+        let invalid = rt.run(["send", "-p", "$first", "-p", "$second", "ignored", "--json"])
+        assert invalid.code == 2
+        assert invalid.out == ""
+        assert invalid.err.contains("invalid_argument")
+        let listing = rt.ok(["ls", "--json"])
+        assert rt.run(["split", "--", "/no/such/program"]).code == 1
+        assert rt.ok(["ls", "--json"]) == listing
+    }
+}
+
+test "an in-pane job returns to its shell when done" {
+    provide { Sys } {
+        let .Some(rt) = runtime() else { return }
+        let _ = rt.ok(["session", "new"])
+        let original = rt.ok(["whoami"])
+        let id = rt.ok_in(["run", "--wait", "--", "/bin/echo", "complete"], ["TERMY_PANE=${word(original, 2)}"])
+        assert rt.ok(["whoami"]) == original
+        assert rt.ok(["capture", "-p", "$id"]) == "complete"
+    }
+}
+
+test "a new program uses the launcher's command path not a stale server path" {
+    provide { Sys } {
+        let .Some(rt) = runtime() else { return }
+        let _ = rt.ok(["session", "new"])
+        std.sys.Fs.symlink("/bin/echo", rt.path("local-command"))?
+        let id = rt.ok_in(["run", "--wait", "--", "local-command", "found"], ["PATH=${rt.dir}"])
+        assert rt.ok(["capture", "-p", "$id"]) == "found"
+    }
+}
+
+test "shifted punctuation is encoded as text in legacy mode" {
+    provide { Sys } {
+        let .Some(rt) = runtime() else { return }
+        let _ = rt.ok(["session", "new", "--", "/bin/cat"])
+        let _ = rt.ok(["key", "shift+1", "shift+/"])
+        assert rt.ok(["wait", "!?", "--timeout-ms", "1000"]) == "matched"
+    }
+}
+
+test "temporary descriptor exhaustion does not destroy running panes" {
+    provide { Sys } {
+        let .Some(rt) = runtime() else { return }
+        let startup = output("/bin/sh", ["-c", "ulimit -n 40; exec \"$$@\"", "sh", "${rt.bin}", "ctl", "start"], rt.env([]))
+        assert startup.code == 0
+        let _ = rt.ok(["session", "new", "--", "/bin/cat"])
+        let initial = rt.ok(["ls", "--json"])
+        let clients: Vec<std.os.Fd> = []
+        for _ in 0..50 {
+            if move (try std.os.unix_connect(rt.path("server.sock"))) is .Ok(client) { clients.push(move client) }
+        }
+        let connected = clients.len()
+        millis(150)
+        std.Vec.drain_with(move clients) { move client => std.os.close_quiet(move client) }
+        assert connected >= 30
+        assert rt.ok(["ls", "--json"]) == initial
+        let _ = rt.ok(["send", "still alive"])
+        let _ = rt.ok(["wait", "still alive"])
+    }
+}
+
+test "stable targets reach the same shell after layout changes" {
+    provide { Sys } {
+        let .Some(rt) = runtime() else { return }
+        let s1 = rt.ok(["session", "new", "work"])
+        let id = rt.ok(["whoami"])
+        assert std.text.split_whitespace(id).len() == 3
+        let t1 = word(id, 1)
+        let left = word(id, 2)
+        let right = rt.ok(["split", "right"])
+        let lower = rt.ok(["split", "below", "--percent", "40"])
+        let _ = rt.ok(["resize", "65", "--axis", "horizontal"])
+        let _ = rt.ok(["focus", "up"])
+        assert rt.ok(["whoami"]).ends_with(right)
+        let _ = rt.ok(["send", "--pane", "$left", "--enter", "printf 'left:%s\\n' \"$$TERMY_PANE\""])
+        let _ = rt.ok(["wait", "-p", "$left", "left:$left"])
+        assert !rt.ok(["capture", "-p", "$right"]).contains("left:")
+        let second = rt.ok(["tab", "new", "tests"])
+        let _ = rt.ok(["tab", "rename", "$t1", "editor"])
+        let s2 = rt.ok(["session", "new", "away"])
+        let _ = rt.ok(["session", "rename", "$s1", "build"])
+        let _ = rt.ok(["send", "-p", "$lower", "printf 'lower:%s\\n' \"$$TERMY_PANE\""])
+        let _ = rt.ok(["key", "-p", "$lower", "enter"])
+        let _ = rt.ok(["wait", "-p", "$lower", "lower:$lower"])
+        assert rt.ok(["whoami"]).starts_with(s2)
+        let _ = rt.ok(["session", "switch", "$s1"])
+        assert rt.ok(["whoami"]).contains(second)
+        let _ = rt.ok(["tab", "switch", "$t1"])
+        assert rt.ok(["whoami"]).ends_with(right)
+        assert rt.ok(["ls"]).contains("editor")
+        let _ = rt.ok(["pane", "close", "$right"])
+        let _ = rt.ok(["tab", "close", "$second"])
+        let _ = rt.ok(["session", "close", "$s2"])
+        let error = rt.run(["capture", "-p", "$right", "--json"])
+        assert error.code == 4
+        assert error.err.contains("not_found")
+        assert rt.ok(["capture", "-p", "$left"]).contains("left:$left")
+    }
+}
+
+test "running a program retains wrapped unicode output and propagates exit" {
+    provide { Sys } {
+        let .Some(rt) = runtime() else { return }
+        let _ = rt.ok(["session", "new"])
+        let original = rt.ok(["whoami"])
+        let said = "æøå 名字 🐚 a 'quoted' argument"
+        let ran = rt.run(["run", "--no-focus", "--wait", "--", "/bin/sh", "-c", "printf '%s\\n' \"$$1\"; exit 17", "sh", "$said"])
+        assert ran.code == 17
+        assert rt.ok(["whoami"]) == original
+        let id = ran.out.trim().clone()
+        assert rt.ok(["capture", "--pane", "$id"]) == said
+        assert rt.run(["send", "-p", "$id", "ignored"]).code == 6
+        assert rt.run(["wait", "missing", "--timeout-ms", "10"]).code == 5
+    }
+}
+
+test "shutdown waits for children and immediate restart" {
+    provide { Sys } {
+        let .Some(rt) = runtime() else { return }
+        let _ = rt.ok(["session", "new", "--", "/bin/sh", "-c", "trap '' HUP; echo $$$$; exec sleep 10"])
+        rt.until(["capture"]) { s => (std.num.parse_u64(s) ?? 0) > 0 }
+        let child = rt.ok(["capture"])
+        let _ = rt.ok(["shutdown"])
+        assert output("kill", ["-0", "$child"], rt.env([])).code != 0
+        let _ = rt.ok(["session", "new", "replacement"])
+        assert rt.ok(["ls"]).contains("replacement")
+    }
+}
+
+test "waiting observes the final output before an interactive shell is removed" {
+    provide { Sys } {
+        let .Some(rt) = runtime() else { return }
+        let _ = rt.ok(["session", "new"])
+        for _ in 0..5 {
+            let tab = rt.ok(["tab", "new", "--", "/bin/sh", "-c", "sleep 0.2; printf 'OUTPUT:OK\\n'"])
+            assert rt.ok(["wait", "-t", "$tab", "OUTPUT:OK"]) == "matched"
+        }
+    }
+}
+
+test "literal help is data and an invalid key rejects the batch" {
+    provide { Sys } {
+        let .Some(rt) = runtime() else { return }
+        let _ = rt.ok(["session", "new", "help", "--", "/bin/cat"])
+        assert std.text.split_whitespace(rt.ok(["whoami"])).len() == 3
+        let _ = rt.ok(["send", "help"])
+        let _ = rt.ok(["wait", "help"])
+        let _ = rt.ok(["send", "--", "-h"])
+        let _ = rt.ok(["wait", "--", "-h"])
+        assert rt.run(["key", "x", "F25"]).code == 2
+        assert !rt.ok(["capture"]).contains("x")
+    }
+}
+
+test "a tiny split does not grow the parent tab on every resize" {
+    provide { Sys } {
+        let .Some(rt) = runtime() else { return }
+        let _ = rt.ok(["session", "new"])
+        let pane = rt.ok(["split", "below", "--percent", "1"])
+        for _ in 0..4 { let _ = rt.ok(["resize", "1"]) }
+        let _ = rt.ok(["close", "$pane"])
+        assert rt.ok(["capture", "--json"]).contains("\"rows\":24")
+    }
+}
+
+test "deeply nested splits do not change a detached session's grid" {
+    provide { Sys } {
+        let .Some(rt) = runtime() else { return }
+        let _ = rt.ok(["session", "new"])
+        let p = word(rt.ok(["whoami"]), 2)
+        let panes = [rt.ok(["split", "-p", "$p", "below"]) for _ in 0..7]
+        for pane in panes { let _ = rt.ok(["close", "$pane"]) }
+        assert rt.ok(["capture", "--json"]).contains("\"cols\":80,\"rows\":24")
+    }
+}
+
+test "concurrent cold start uses one private server and survives bad frames" {
+    provide { Sys } {
+        let .Some(rt) = runtime() else { return }
+        let launchers: Vec<std.sys.IoChild> = []
+        for _ in 0..8 { launchers.push(move rt.start(["start", "--json"])) }
+        let expected = rt.ok(["start", "--json"])
+        let answers: Vec<Ran> = []
+        std.Vec.drain_with(move launchers) { move child => answers.push(finish(move child)) }
+        assert answers.len() == 8
+        for ran in answers {
+            assert ran.code == 0
+            assert ran.out.trim() == expected
+        }
+        let endpoint = rt.path("server.sock")
+        assert mode(endpoint)? == 0o600
+        let conn = std.os.unix_connect(endpoint)?
+        defer std.os.close_quiet(move conn)
+        server.local.unix.timeout(conn, 3 * SECOND)?
+        let hello: [u8; 6] = [0; 6]
+        server.wire.read_exact(conn, mut hello)?
+        server.wire.write_all(conn, hello)?
+        server.wire.write_all(conn, [255, 255, 255, 255])?
+        assert std.os.read(conn, mut hello)? == 0
+        assert rt.ok(["status", "--json"]) == expected
+    }
+}
+
+test "an unsafe directory or non-socket is not used or replaced" {
+    provide { Sys } {
+        let .Some(rt) = runtime() else { return }
+        server.local.private.set_mode(rt.dir, 0o755)?
+        assert rt.run(["start"]).code == 3
+        server.local.private.set_mode(rt.dir, 0o700)?
+        let path = rt.path("server.sock")
+        std.sys.write_text(path, "not a socket")?
+        assert rt.run(["session", "new"]).code == 3
+        assert std.sys.Fs.read_text(path)? == "not a socket"
+    }
+}
+
+test "stale sockets are recovered but incompatible listeners are not replaced" {
+    provide { Sys } {
+        let .Some(rt) = runtime() else { return }
+        let listener = std.os.unix_listen(rt.path("server.sock"), 128)?
+        let ran = greet(listener, b"TERMY\x7f", move rt.start(["start"]))
+        std.os.close_quiet(move listener)
+        assert ran.code == 3
+        let _ = rt.ok(["session", "new"])
+        assert rt.ok(["status"]) == "running"
+    }
+}
+
+/// Accepts `child` as a client and greets it with `text`. How it ended.
+priv fn greet(listener: std.os.Fd, text: [u8], move child: std.sys.IoChild) -> Ran needs { app.tx.Sys } {
+    let stream = std.os.unix_accept(listener) catch { std.os.Errno { .. } => return finish(move child) }
+    defer std.os.close_quiet(move stream)
+    let _ = try server.wire.write_all(stream, text)
+    finish(move child)
+}
+
+test "history limits follow tab switches even while detached" {
+    provide { Sys } {
+        let .Some(rt) = runtime() else { return }
+        rt.config("[scrollback]\nlines = 200\ninactive_tab_lines = 2\n")?
+        let _ = rt.ok(["session", "new"])
+        let first = word(rt.ok(["whoami"]), 1)
+        let _ = rt.ok(["send", "--enter", "i=0; while [ $$i -lt 60 ]; do echo row=$$i; i=$$((i+1)); done"])
+        let _ = rt.ok(["wait", "row=59"])
+        assert rt.ok(["capture", "--history", "200"]).contains("row=12")
+        let _ = rt.ok(["tab", "new"])
+        assert !rt.ok(["capture", "-t", "$first", "--history", "200"]).contains("row=12")
+    }
+}
+
+test "keys use the target program's modes and user-defined functions" {
+    provide { Sys } {
+        let .Some(rt) = runtime() else { return }
+        rt.config("[security]\nallow_udk = true\n")?
+        let script = "stty raw -echo; printf '\\033[?1h\\033P0;1|17/414243\\033\\\\READY'; dd bs=1 count=6 2>/dev/null | od -An -tx1; read unused"
+        let _ = rt.ok(["session", "new", "--", "/bin/sh", "-c", "$script"])
+        let _ = rt.ok(["wait", "READY"])
+        let _ = rt.ok(["key", "up", "shift+f6"])
+        assert rt.ok(["wait", "1b 4f 41 41 42 43", "--timeout-ms", "1000"]) == "matched"
+    }
+}
+
+test "an unattended resize request does not desynchronize the screen and pty" {
+    provide { Sys } {
+        let .Some(rt) = runtime() else { return }
+        let _ = rt.ok(["session", "new", "--", "/bin/sh", "-c", "printf '\\033[?40h\\033[8;42;120t'; stty size; read unused"])
+        let _ = rt.ok(["wait", "24 80"])
+        rt.until(["capture", "--json"]) { s => s.contains("\"cols\":80,\"rows\":24") }
+    }
+}
+
+test "desktop views follow the cli and reattach to the same pty" {
+    provide { Sys } {
+        // Before the server starts, which reads it.
+        let .Some(rt) = isolated_with("[scrollback]\nlines = 200\ninactive_tab_lines = 2") else { return }
+        let display = open(server.desktop.Launch {})
+        let view = display.until { v => v.panes.len() == 1 }
+        let session = "s${view.session}"
+        let tab = "t${view.tabs[0].id}"
+        let left = view.tabs[0].focus
+        let left_id = "p$left"
+        pane(view, left).write(b"printf '\\033]2;app-title\\007\\007'; echo shell=$$\r")
+        let view = display.until { v => pane(v, left).with_terminal { mut t => t.title() == "app-title" } }
+        assert pane(view, left).with_terminal({ mut t => bells(mut t) }) == 1
+        pane(view, left).write(b"i=0; while [ $i -lt 60 ]; do echo line=$i; i=$((i+1)); done\r")
+        let _ = display.until { v => shows(v, left, "line=59") }
+        let temp = rt.ok(["tab", "new"])
+        let _ = rt.ok(["tab", "switch", "$tab"])
+        let _ = rt.ok(["tab", "close", "$temp"])
+        let view = display.until { v => v.tabs.len() == 1 && !shows(v, left, "line=14") }
+        assert pane(view, left).with_terminal({ mut t => select(mut t, "line=59") }) == "line=59"
+        pane(view, left).clear_history()
+        let view = display.until { v => history(v, left) == 0 }
+        assert pane(view, left).with_terminal({ mut t => t.selection_text() }) == "line=59"
+        let right = rt.ok(["split", "right"])
+        let right_id = id(right)
+        let side = display.until { v => v.panes.len() == 2 && v.tabs[v.active].focus == right_id }
+        pane(side, right_id).resize(43, 17, (430, 340))
+        let side = display.until { v => size(v, right_id) == (43, 17) }
+        pane(side, right_id).write(b"stty size; echo source=$TERMY_PANE\r")
+        let marker = "source=$right"
+        let side = display.until { v => shows(v, right_id, marker) }
+        assert shows(side, right_id, "17 43")
+        assert !shows(side, left, marker)
+        let _ = rt.ok(["focus", "$left_id"])
+        let _ = display.until { v => v.tabs[0].focus == left }
+        let detached = rt.ok(["session", "new", "away", "--no-focus"])
+        let new_tab = rt.ok(["tab", "new", "-s", "$detached", "another"])
+        assert rt.ok(["ls", "--json"]).contains("\"name\":\"away\",\"active\":true,\"attached\":true,\"tab\":\"$new_tab\"")
+        let _ = display.until { v => "s${v.session}" == detached && v.tabs.len() == 2 }
+        let _ = rt.ok_in(["session", "switch", "$session"], ["TERMY_PANE=$left_id"])
+        assert rt.ok(["ls", "--json"]).contains("\"active\":true,\"attached\":true")
+        let view = display.until { v => v.tabs[0].focus == left }
+        pane(view, left).write(b"printf '\\033_Ga=T,q=2,i=1,f=24,s=1,v=1;/wAA\\033\\\\'\r")
+        let _ = display.until { v => has_red_pixel(v, left) }
+        display.close()
+        rt.until(["ls", "--json"]) { s => !s.contains("\"attached\":true") }
+        let _ = rt.ok(["send", "-p", "$right", "--enter", "printf '\\033]52;c;?\\007'; echo detached=$$TERMY_PANE"])
+        let marker = "detached=$right"
+        let _ = rt.ok(["wait", "-p", "$right", "$marker"])
+        let display = open(server.desktop.Launch {})
+        let view = display.until { v => v.panes.len() == 2 && shows(v, right_id, marker) }
+        assert view.tabs[0].focus == left
+        assert has_red_pixel(view, left)
+        assert pane(view, right_id).with_terminal({ mut t => t.pending_clipboard_read().is_none() })
+        assert pane(view, right_id).with_terminal({ mut t => clipboard_requests(mut t) }) == 0
+        pane(view, right_id).clear_screen()
+        let _ = display.until { v => !shows(v, right_id, marker) }
+        assert !rt.ok(["capture", "-p", "$right"]).contains(marker)
+        display.close()
+        rt.until(["ls", "--json"]) { s => !s.contains("\"attached\":true") }
+        let explicit = open(server.desktop.Launch { grid: .Some((98, 37)), command: ["/bin/sh", "-c", "stty size; read unused"] })
+        let view = explicit.until { v => shows(v, v.tabs[0].focus, "37 98") }
+        pane(view, view.tabs[0].focus).write(b"\r")
+        explicit.closed()
+        assert !rt.ok(["ls", "--json"]).contains("\"attached\":true")
+        explicit.close()
+    }
+}
+
+priv fn bells(mut t: engine.terminal.Terminal) -> u64 {
+    let n: u64 = 0
+    for e in t.drain_events() { if e is .Bell { n += 1 } }
+    n
+}
+
+priv fn clipboard_requests(mut t: engine.terminal.Terminal) -> u64 {
+    let n: u64 = 0
+    for e in t.drain_events() { if e is .ClipboardReadRequest { .. } { n += 1 } }
+    n
+}
+
+/// Selects the first `text`. What is selected then.
+priv fn select(mut t: engine.terminal.Terminal, text: str) -> str {
+    let .Some(query) = engine.search.Query.new(text, .Sensitive) else { return "" }
+    let .Some(found) = t.search(query, .None, .Forward) else { return "" }
+    t.select(found.start, .Simple)
+    t.select_to(found.end)
+    t.selection_text()
+}
+
+priv fn history(view: server.desktop.View, id: u32) -> u64 needs { app.tx.Sys } { pane(view, id).with_terminal { mut t => t.history_len() } }
+
+priv fn size(view: server.desktop.View, id: u32) -> (u16, u16) needs { app.tx.Sys } { pane(view, id).with_terminal { mut t => (t.cols(), t.rows()) } }

@@ -1,0 +1,352 @@
+/// The workspace a server saves, and what a later one brings back.
+namespace app.tests.control.recovery
+
+const ENABLED: str = "[general]\nrestore_workspace = true\n[shell]\nworking_dir_fallback = 'home'\n"
+
+/// The shells' PIDs.
+priv fn pids(rt: app.tests.control.Runtime) -> Vec<u64> needs { app.tx.Sys } {
+    let out: Vec<u64> = []
+    let parts = std.text.split(rt.ok(["ls", "--json"]), "\"pid\":")
+    for i in 1..parts.len() { out.push(number(parts[i])) }
+    out
+}
+
+/// The number `text` starts with, up to a comma.
+priv fn number(text: str) -> u64 { std.num.parse_u64(std.text.split(text, ",")[0]) ?? 0 }
+
+/// The middle tab of three: active, its second pane focused, split as the window asked.
+priv fn arranged(v: server.desktop.View) -> bool {
+    if v.active != 1 { return false }
+    let panes = v.tabs[1].panes()
+    if panes.len() < 2 || panes[1] != v.tabs[1].focus { return false }
+    v.tabs[1].root is .Split { axis: .Row, ratio, children } && ratio == 0.625 && children[1] is .Split { axis: .Column, ratio: inner, .. } && inner == 0.375
+}
+
+test "a live desktop reattaches but host shutdown recovers only the layout" {
+    provide { app.tests.control.Sys } {
+        let .Some(rt) = app.tests.control.isolated() else { return }
+        rt.config(ENABLED)?
+        let display = app.tests.control.open(server.desktop.Launch {})
+        let first = display.until({ _ => true }).tabs[0].id
+        for dir in ["second", "third", "right", "below"] { std.sys.Fs.create_dir(rt.path(dir))? }
+        let _ = rt.ok(["tab", "new", "--cwd", rt.path("second")])
+        let _ = rt.ok(["tab", "new", "--cwd", rt.path("third")])
+        let third = display.until({ v => v.tabs.len() == 3 }).tabs[2].id
+        let _ = display.client.tab(.Move(third, first))
+        let _ = display.until { v => v.tabs[0].id == third }
+        let _ = rt.ok(["tab", "switch", "next"])
+        let right = rt.ok(["split", "right", "--cwd", rt.path("right")])
+        let _ = rt.ok(["split", "below", "--cwd", rt.path("below")])
+        let _ = rt.ok(["pane", "focus", "$right"])
+        let middle = display.until({ v => v.active == 1 && v.panes.len() == 5 }).tabs[1].id
+        let _ = display.client.tab(.Ratios(middle, [0.625, 0.375]))
+        let view = display.until { v => arranged(v) }
+        let pane = view.tabs[1].focus
+        app.tests.control.pane(view, pane).write(b"echo old-output; touch no-replay\r")
+        let _ = display.until { v => app.tests.control.shows(v, pane, "old-output") }
+        rt.until(["ls"]) { _ => rt.exists("right/no-replay") }
+        let before = pids(rt)
+        display.close()
+        rt.until(["ls", "--json"]) { s => s.contains("\"attached\":false") }
+        let live = app.tests.control.open(server.desktop.Launch {})
+        let view = live.until { v => arranged(v) }
+        assert app.tests.control.shows(view, pane, "old-output")
+        assert pids(rt) == before
+        let _ = rt.ok(["shutdown"])
+        live.close()
+        std.sys.Fs.remove(rt.path("right/no-replay"))?
+        assert rt.ok(["ls"]) == ""
+        let restored = app.tests.control.open(server.desktop.Launch {})
+        let view = restored.until { _ => true }
+        assert view.tabs.len() == 3
+        assert arranged(view)
+        let ids: Vec<u32> = []
+        for t in view.tabs { for id in t.panes() { ids.push(id) } }
+        assert ids.len() == 5
+        let dirs = ["third", "", "right", "below", "second"]
+        for i in 0..5u64 {
+            let cwd = app.tests.control.pane(view, ids[i]).cwd() ?? ""
+            assert std.sys.Fs.resolve(cwd)? == std.sys.Fs.resolve(rt.path(dirs[i]))?
+            assert !app.tests.control.shows(view, ids[i], "old-output")
+        }
+        for pid in pids(rt) { assert !before.contains(pid) }
+        assert !rt.exists("right/no-replay")
+        let second = app.tests.control.open(server.desktop.Launch {})
+        assert second.until({ _ => true }).panes.len() == 1
+        assert pids(rt).len() == 6
+        restored.close()
+        second.close()
+    }
+}
+
+/// The saved workspace.
+priv fn state(rt: app.tests.control.Runtime) -> Option<str> needs { app.tx.Sys } {
+    let dir = rt.path(".local/state/termy")
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return .None }
+    for e in entries { if e.name.ends_with(".bin") { return .Some("$dir/${e.name}") } }
+    .None
+}
+
+priv fn pinned(pin: server.desktop.Pin) -> app.tests.control.Display needs { app.tests.control.Sys } {
+    app.tests.control.open(server.desktop.Launch { pin: .Some(pin) })
+}
+
+test "native recovery pins the selected tab and opens the others inactive" {
+    provide { app.tests.control.Sys } {
+        let .Some(rt) = app.tests.control.isolated() else { return }
+        rt.config(ENABLED)?
+        let first = pinned(.Selected)
+        let a = first.until({ v => v.native }).tabs[0].id
+        let middle = pinned(.After(a))
+        let b = middle.until({ v => v.native }).tabs[0].id
+        let right = rt.ok(["split", "right"])
+        let _ = rt.ok(["split", "below"])
+        let _ = rt.ok(["focus", "$right"])
+        let last = pinned(.After(b))
+        let _ = last.until { v => v.native }
+        last.client.set_focused(false)
+        middle.client.set_focused(true)
+        rt.until(["whoami"]) { s => s.ends_with(" t$b $right") }
+        let _ = rt.ok(["shutdown"])
+        first.close()
+        middle.close()
+        last.close()
+
+        assert rt.ok(["ls"]) == ""
+        let primary = pinned(.Selected)
+        let view = primary.until { v => v.native }
+        assert view.tabs.len() == 1
+        let selected = view.tabs[0].id
+        let focus = view.tabs[0].focus
+        let session = view.session
+        let panes = view.tabs[0].panes()
+        assert panes.len() == 3
+        assert focus == panes[1]
+        let windows = view.windows.clone()
+        let order = [app.tests.control.id(app.tests.control.word(line, 0)) for line in std.text.lines(rt.ok(["tab", "list"]))]
+        assert order.len() == 3
+        assert order[1] == selected
+        assert windows == [(session, order[0]), (session, order[2])]
+        for asked in windows {
+            // They stay open, as the windows of a group do.
+            let window = pinned(.Tab(asked.1))
+            window.client.set_focused(false)
+            let tab = window.until { v => v.native }
+            assert tab.tabs[0].id == asked.1
+            assert !tab.raise && !tab.focus && tab.windows.is_empty()
+        }
+        assert rt.ok(["whoami"]) == "s$session t$selected p$focus"
+        assert pids(rt).len() == 5
+        primary.close()
+    }
+}
+
+priv fn two_tabs(rt: app.tests.control.Runtime) -> app.tests.control.Display needs { app.tests.control.Sys } fails { std.sys.IoError } {
+    rt.config(ENABLED)?
+    let display = app.tests.control.open(server.desktop.Launch {})
+    let _ = display.until { _ => true }
+    let _ = rt.ok(["tab", "new", "private-label"])
+    let _ = display.until { v => v.tabs.len() == 2 }
+    display
+}
+
+priv fn contents(path: str) -> str needs { app.tx.Sys } {
+    std.text.from_utf8_lossy(std.sys.Fs.read(path) catch { std.sys.IoError { .. } => [] })
+}
+
+test "a directory report triggers a private save but is not a local path" {
+    provide { app.tests.control.Sys } {
+        let .Some(rt) = app.tests.control.isolated() else { return }
+        let display = two_tabs(rt)?
+        rt.until(["ls"]) { _ => state(rt).is_some() }
+        let file = state(rt).get()?
+        // Kept open, so that its inode number is not used again.
+        let original = std.sys.Fs.open(file, .Read)?
+        defer std.os.close_quiet(move original)
+        let saved = server.local.private.file_metadata(original)?
+        assert saved.mode & 0o777 == 0o600
+        assert app.tests.control.mode(std.path.parent(file)?)? == 0o700
+        let actual = rt.path("actual")
+        let fake = rt.path("remote-only")
+        std.sys.Fs.create_dir(actual)?
+        std.sys.Fs.create_dir(fake)?
+        let view = display.until { _ => true }
+        let pane = view.tabs[1].focus
+        app.tests.control.pane(view, pane).write(std.bytes.of_str("cd actual && printf '\\033]7;file://other$fake\\007private-output\\n'\r"))
+        let _ = display.until { v => app.tests.control.shows(v, pane, "private-output") }
+        rt.until(["ls"]) { _ => contents(file).contains("/actual") }
+        assert server.local.private.metadata(file)?.ino != saved.ino
+        let text = contents(file)
+        for forbidden in ["private-label", "private-output", "remote-only", "printf", "TERMY_PANE"] { assert !text.contains(forbidden) }
+        let pid = number(std.text.split(rt.ok(["status", "--json"]), "\"pid\":")[1])
+        assert pid > 1
+        std.sys.Process.kill(pid, 9)?
+        display.close()
+        rt.until(["status"]) { s => s == "stopped" }
+        assert rt.ok(["ls"]) == ""
+        let restored = app.tests.control.open(server.desktop.Launch {})
+        let view = restored.until { _ => true }
+        assert view.tabs.len() == 2
+        assert (app.tests.control.pane(view, view.tabs[1].focus).cwd() ?? "") == std.sys.Fs.resolve(actual)?
+        let _ = rt.ok(["shutdown"])
+        restored.close()
+        std.sys.Fs.remove_tree(actual)?
+        assert rt.ok(["ls"]) == ""
+        let fallback = app.tests.control.open(server.desktop.Launch {})
+        let view = fallback.until { _ => true }
+        assert view.tabs.len() == 2
+        assert (app.tests.control.pane(view, view.tabs[1].focus).cwd() ?? "") == rt.dir
+        fallback.close()
+    }
+}
+
+test "explicit launches and control clients do not recover" {
+    provide { app.tests.control.Sys } {
+        let .Some(rt) = app.tests.control.isolated() else { return }
+        let launches: Vec<server.desktop.Launch> = [
+            server.desktop.Launch { cwd: .Some(rt.dir.clone()) },
+            server.desktop.Launch { command: ["/bin/cat"] },
+            server.desktop.Launch { new_tab: true },
+            server.desktop.Launch { new_window: true },
+        ]
+        for launch in launches {
+            let saved = two_tabs(rt)?
+            let _ = rt.ok(["shutdown"])
+            saved.close()
+            assert rt.ok(["ls"]) == ""
+            let explicit = app.tests.control.open(launch.clone())
+            assert explicit.until({ _ => true }).panes.len() == 1
+            let _ = rt.ok(["session", "close"])
+            explicit.closed()
+            explicit.close()
+        }
+        let saved = two_tabs(rt)?
+        let _ = rt.ok(["shutdown"])
+        saved.close()
+        let _ = rt.ok(["session", "new"])
+        let before = pids(rt)
+        let live = app.tests.control.open(server.desktop.Launch {})
+        assert live.until({ _ => true }).panes.len() == 1
+        assert pids(rt) == before
+        live.close()
+    }
+}
+
+test "only the last focused desktop is saved and its program is not replayed" {
+    provide { app.tests.control.Sys } {
+        let .Some(rt) = app.tests.control.isolated() else { return }
+        rt.config(ENABLED)?
+        let first = app.tests.control.open(server.desktop.Launch { command: ["/bin/sh", "-c", "touch program-ran; exec /bin/cat"] })
+        let _ = first.until { _ => true }
+        rt.until(["ls"]) { _ => rt.exists("program-ran") }
+        let _ = rt.ok(["tab", "new"])
+        let saved = first.until({ v => v.tabs.len() == 2 }).session
+        let other = app.tests.control.open(server.desktop.Launch {})
+        let _ = other.until { _ => true }
+        first.client.set_focused(true)
+        rt.until(["whoami"]) { s => s.starts_with("s$saved ") }
+        other.close()
+        first.close()
+        rt.until(["ls", "--json"]) { s => !s.contains("\"attached\":true") }
+        let _ = rt.ok(["session", "new"])
+        let _ = rt.ok(["shutdown"])
+        std.sys.Fs.remove(rt.path("program-ran"))?
+        let file = state(rt).get()?
+        assert !contents(file).contains("program-ran")
+        assert rt.ok(["ls"]) == ""
+        let restored = app.tests.control.open(server.desktop.Launch {})
+        let view = restored.until { _ => true }
+        assert view.tabs.len() == 2
+        let pane = view.tabs[0].focus
+        app.tests.control.pane(view, pane).write(b"echo fresh=$TERMY_PANE\r")
+        let _ = restored.until { v => app.tests.control.shows(v, pane, "fresh=p$pane") }
+        assert !rt.exists("program-ran")
+        assert pids(rt).len() == 2
+        restored.close()
+    }
+}
+
+test "disabling recovery or closing the last tab forgets the layout" {
+    provide { app.tests.control.Sys } {
+        let .Some(rt) = app.tests.control.isolated() else { return }
+        let display = two_tabs(rt)?
+        rt.until(["ls"]) { _ => state(rt).is_some() }
+        rt.config("[general]\nrestore_workspace = false\n")?
+        display.client.configure(true, .Dark)
+        rt.until(["ls"]) { _ => state(rt).is_none() }
+        rt.config(ENABLED)?
+        display.client.configure(true, .Dark)
+        rt.until(["ls"]) { _ => state(rt).is_some() }
+        let _ = rt.ok(["tab", "close"])
+        let _ = rt.ok(["tab", "close"])
+        display.closed()
+        rt.until(["ls"]) { _ => state(rt).is_none() }
+        let _ = rt.ok(["shutdown"])
+        assert state(rt).is_none()
+        display.close()
+    }
+}
+
+test "the default does not save and clears a previous opt-in at startup" {
+    provide { app.tests.control.Sys } {
+        let .Some(rt) = app.tests.control.isolated() else { return }
+        let fresh = app.tests.control.open(server.desktop.Launch {})
+        let _ = fresh.until { _ => true }
+        let _ = rt.ok(["tab", "new"])
+        let _ = rt.ok(["shutdown"])
+        fresh.close()
+        assert state(rt).is_none()
+        let _ = rt.ok(["start"])
+        let saved = two_tabs(rt)?
+        let _ = rt.ok(["shutdown"])
+        saved.close()
+        assert state(rt).is_some()
+        rt.config("")?
+        assert rt.ok(["ls"]) == ""
+        assert state(rt).is_none()
+        let next = app.tests.control.open(server.desktop.Launch {})
+        assert next.until({ _ => true }).panes.len() == 1
+        next.close()
+    }
+}
+
+/// Writes `data` over a file, or a new one of the usual mode.
+priv fn overwrite(path: str, data: [u8]) needs { app.tx.Sys } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open_mode_os(path, .Truncate, 0o666)?
+    let written = try std.sys.Fs.write_all(file, data)
+    std.os.close_quiet(move file)
+    if written is .Err(e) { fail std.sys.io(e.kind, e.path) }
+}
+
+test "damaged oversized and public files do not block a fresh shell" {
+    provide { app.tests.control.Sys } {
+        let .Some(rt) = app.tests.control.isolated() else { return }
+        let display = two_tabs(rt)?
+        let _ = rt.ok(["shutdown"])
+        display.close()
+        let file = state(rt).get()?
+        let valid = std.sys.Fs.read(file)?
+        let other = rt.path("outside")
+        std.sys.Fs.rename(file, other)?
+        std.sys.Fs.symlink(other, file)?
+        let _ = rt.ok(["start"])
+        let fresh = app.tests.control.open(server.desktop.Launch {})
+        assert fresh.until({ _ => true }).panes.len() == 1
+        let _ = rt.ok(["shutdown"])
+        fresh.close()
+        let link = try std.sys.Fs.stat(file)
+        assert !(link is .Ok(found) && found.kind == .Symlink)
+        assert std.sys.Fs.read(other)? == valid
+        let damaged: Vec<Vec<u8>> = [Vec.filled((1 << 20) + 1, 0), valid.slice(0, valid.len() - 1), valid.clone()]
+        for i in 0..damaged.len() {
+            overwrite(file, damaged[i])?
+            if i == 2 { server.local.private.set_mode(file, 0o644)? }
+            assert rt.ok(["ls"]) == ""
+            let fresh = app.tests.control.open(server.desktop.Launch {})
+            assert fresh.until({ _ => true }).panes.len() == 1
+            let _ = rt.ok(["shutdown"])
+            assert app.tests.control.mode(file)? == 0o600
+            fresh.close()
+        }
+    }
+}
