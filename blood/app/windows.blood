@@ -142,6 +142,8 @@ pub fn run(move config: engine.config.Config, move notice: Option<app.reload.Not
     let r = ui.app.Runner.open<u32, Msg>()
     defer r.close()
     if std.os.macos() { r.set_quit_policy(.Explicit) }
+    // With nothing due, only an event or another thread ends the wait.
+    if std.os.linux() { r.set_idle_wait_ms(std.u64.MAX) }
     let a = App { started: std.sys.Clock.now(), system: move system, scene: scene.clone() }
     let notice = move notice
     if scene is .Some(_) {

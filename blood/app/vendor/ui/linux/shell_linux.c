@@ -682,6 +682,14 @@ static int ms_until(uint64_t when, uint64_t now) {
     return ms > 2000u ? 2000 : (int)ms;
 }
 
+// Termy: an idle window sleeps as long as it was asked to, UINT64_MAX until something happens;
+// upstream woke every 2 s.
+static int idle_timeout(uint64_t wait_ms) {
+    return wait_ms == UINT64_MAX ? -1 : (wait_ms > INT_MAX ? INT_MAX : (int)wait_ms);
+}
+
+static int sooner(int timeout, int ms) { return timeout < 0 || ms < timeout ? ms : timeout; }
+
 #include "termy_dbus.c"
 #include "termy_window.c"
 #include "termy_a11y.c"
@@ -998,16 +1006,9 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
     pthread_mutex_unlock(&s->mu);
     if (drive_ticks && s->next_tick_ns == 0uLL) s->next_tick_ns = now;
     if (empty && !ui_shell_core_is_closing(&s->core)) {
-        // Termy: an idle window sleeps as long as it was asked to; upstream woke every 2 s.
-        int timeout = wait_ms > 60000u ? 60000 : (int)wait_ms;
-        if (drive_ticks) {
-            int t = ms_until(s->next_tick_ns, now);
-            if (t < timeout) timeout = t;
-        }
-        if (s->rep_active) {
-            int t = ms_until(s->rep_next_ns, now);
-            if (t < timeout) timeout = t;
-        }
+        int timeout = idle_timeout(wait_ms);
+        if (drive_ticks) timeout = sooner(timeout, ms_until(s->next_tick_ns, now));
+        if (s->rep_active) timeout = sooner(timeout, ms_until(s->rep_next_ns, now));
         if (s->dead) {
             // Its fd would report hangup at once on every read: sleep out the wait, never spin.
             sleep_or_wake(s, timeout);

@@ -106,8 +106,8 @@ No real GPU was measured. Of a one-row frame the main thread's share is 2.0 ms, 
 ## Traps
 
 - `Runner` keeps at most 16 windows, and an image is one of 256 a window.
-- `DEFAULT_IDLE_WAIT_MS` is a minute, but the Linux host wakes every 2 s. It draws nothing then.
-- `Shell.fd` polls every 4 ms on Linux: the host has no `watch_fd`. Wake from the thread that reads.
+- `DEFAULT_IDLE_WAIT_MS` is a minute. On Linux the app sets `u64.MAX`, for which the host sleeps until something happens: what is due needs a deadline (`Tx.wake_after`), what another thread did a wake.
+- `Shell.fd` polls every 4 ms on Linux: the host has no `watch_fd`. Nothing uses it; wake from the thread that reads.
 - A run too wide for its rectangle gets an ellipsis, unless it has `cell_w`.
 - A run or a fill outside its row is still drawn; clip with `Style.clip_children`.
 - `Cmds.after` cannot be cancelled, so `Tx.wake_after` does not use it: a window has one timer (`Shell.at`), and the soonest wake asked for wins.

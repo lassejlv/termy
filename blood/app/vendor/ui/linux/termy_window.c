@@ -230,7 +230,7 @@ void blood_ui_wait(uint64_t wait_ms) {
     struct pollfd fds[UI_MAX_WINDOWS * 2u];
     uint64_t hosts[UI_MAX_WINDOWS];
     nfds_t n = 0u;
-    int timeout = wait_ms > 60000uLL ? 60000 : (int)wait_ms;
+    int timeout = idle_timeout(wait_ms);
     pthread_mutex_lock(&g_linux_slot_mu);
     memcpy(hosts, g_linux_slot_handle, sizeof(hosts));
     pthread_mutex_unlock(&g_linux_slot_mu);
@@ -246,8 +246,8 @@ void blood_ui_wait(uint64_t wait_ms) {
         }
         if (s->wake_fds[0] >= 0) fds[n++] = (struct pollfd){ .fd = s->wake_fds[0], .events = POLLIN };
         uint64_t now = mono_ns();
-        if (s->rep_active && ms_until(s->rep_next_ns, now) < timeout) timeout = ms_until(s->rep_next_ns, now);
-        if (s->animating && ms_until(s->next_tick_ns, now) < timeout) timeout = ms_until(s->next_tick_ns, now);
+        if (s->rep_active) timeout = sooner(timeout, ms_until(s->rep_next_ns, now));
+        if (s->animating) timeout = sooner(timeout, ms_until(s->next_tick_ns, now));
         pthread_mutex_lock(&s->mu);
         if (s->head != s->tail || s->quit_pending || s->repaint_pending) timeout = 0;
         pthread_mutex_unlock(&s->mu);
