@@ -52,12 +52,21 @@ const GROUPS: u64 = 60
 /// The families in use, each a group of face slots, in place of Rune's interned CSS lists. One a
 /// window, because the host registers faces a window. A family may come from OSC 50, so their
 /// number is bounded: past it a new family draws as the first one.
-pub struct Fonts { host: u64 = 0, lists: Vec<str> = [], epoch: u64 = 1 }
+pub struct Fonts {
+    host: u64 = 0
+    lists: Vec<str> = []
+    /// Raised when the faces the rows were measured with change: every row is built again.
+    epoch: u64 = 1
+    /// Families registered with the host so far. The window loop has the toolkit drop the widths
+    /// it measured when this moves.
+    registered: u64 = 0
+}
 
 /// The window opened as `host`: the families met before it opened are registered there.
 pub fn Fonts.attach(mut f: Fonts, host: u64) needs { ui.WindowHost } {
     f.host = host
     f.epoch += 1
+    f.registered += 1
     for g in 0..f.lists.len() { register(host, g, f.lists[g]) }
 }
 
@@ -74,6 +83,7 @@ priv fn Fonts.group(mut f: Fonts, move list: str) -> u8 needs { ui.WindowHost } 
     for g in 0..f.lists.len() { if f.lists[g] == list { return g.to_u8() } }
     if f.lists.len() >= GROUPS { return 0 }
     register(f.host, f.lists.len(), list)
+    f.registered += 1
     f.lists.push(move list)
     (f.lists.len() - 1).to_u8()
 }

@@ -31,6 +31,13 @@ pub fn Backend.local(config: engine.config.Config, cols: u16, rows: u16, bytes: 
 /// No terminal yet.
 pub fn Backend.is_pending(b: Backend) -> bool { b.local.is_empty() }
 
+/// Takes the input that waited for the shell.
+pub fn Backend.take_pending(mut b: Backend) -> Vec<u8> { std.mem.take(mut b.pending) }
+
+/// The shell has exited and its last output has been read. Only a session run in the app itself
+/// (the Rust app's tests) could tell; the server says so of a remote pane.
+pub fn Backend.exited(b: Backend) -> bool { false }
+
 /// Runs `f` on the terminal, when there is one.
 pub fn Backend.with_terminal<R>(mut b: Backend, f: |mut engine.terminal.Terminal| -> R) -> Option<R> needs { app.tx.Sys } {
     if b.local.is_empty() { return .None }

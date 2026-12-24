@@ -40,6 +40,7 @@ pub fn Sample.lines(s: Sample) -> [str; 4] {
 struct Frames { count: u64 = 0, busy: u64 = 0, worst: u64 = 0 }
 
 /// Samples taken once a second while the overlay shows. It counts its window's frames itself.
+@derive(Copy)
 pub struct Meter {
     /// When the current second began, and the process's CPU time then.
     since: Option<(f64, Option<u64>)> = .None
@@ -77,6 +78,43 @@ pub fn Meter.tick(mut m: Meter, now: f64) -> (bool, f64) needs { app.platform.st
     m.since = .Some((now, cpu))
     (true, 1.0)
 }
+
+/// The overlay: four quiet lines on a small raised panel in the top right of the panes.
+pub fn view(s: app.app.Term, meter: Meter, top: f32, mut v: ui.View<app.app.Msg>) {
+    let theme = s.theme()
+    let style = app.metrics.TextStyle { size: 11.0, line_height: 15.0, ..s.metrics.style }
+    let layer = v.style(ui.Style { pad: ui.Insets { left: 8.0, top: top + 8.0, right: 8.0, bottom: 0.0 }, overlay: true, blocks_input: false })
+    v.row("debug-layer", ui.Box { w: .Fill, h: .Fill, justify: .End, style: layer }) { mut v =>
+        let panel = v.style(ui.Style {
+            bg: .Some(app.view.alpha(app.colors.color(app.colors.mix(theme.background, theme.foreground, 0.06)), 0.92))
+            pad: ui.Insets.all(8.0), radius: 8.0, shadow_dy: 4.0, shadow_blur: 14.0, shadow_alpha: 0.22, blocks_input: false
+        })
+        v.col("debug-overlay", ui.Box { w: .Hug, h: .Hug, style: panel }) { mut v =>
+            let ink = v.style(ui.Style { color: .Some(app.view.alpha(app.colors.color(theme.foreground), 0.82)), font: style.font() })
+            let lines = meter.sample.lines()
+            for i in 0..lines.len() { v.text_box("line-$i", lines[i], .Hug, .Fixed { pt: 15.0 }, ink) }
+        }
+        v.describe(0u8, "Debug overlay")
+    }
+}
+
+namespace app.app
+
+/// Starts, steps or stops the overlay as the config says. Returns whether it changed.
+pub fn Term.debug_overlay(mut s: Term, now: f64, mut tx: app.tx.Tx) -> bool needs { app.tx.Sys } {
+    let had = s.extras.meter is .Some(_)
+    if !s.config.general.show_debug_overlay {
+        s.extras.meter = .None
+        return had
+    }
+    let meter = s.extras.meter ?? app.debug.Meter {}
+    let (sampled, next) = meter.tick(now)
+    s.extras.meter = .Some(meter)
+    tx.wake_after(std.num.max(next, 0.05))
+    !had || sampled
+}
+
+namespace app.debug
 
 test "a sample reads as four lines" {
     let s = Sample { fps: 59.6, frame_ms: 1.234, worst_ms: 4.0, cpu: 3.25, memory: .Some(212 * 1_048_576) }

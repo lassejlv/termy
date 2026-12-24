@@ -21,6 +21,10 @@ pub struct Extras {
     update_started: bool = false
     /// A question waiting headless for its answer.
     asking: Option<app.dialog.Asked> = .None
+    /// The debug overlay's figures, while it shows.
+    meter: Option<app.debug.Meter> = .None
+    /// Which panes' scrollbars show.
+    scrollbars: app.scrollbar.Showing = app.scrollbar.Showing {}
     /// The request the native dialog is answering, even if its pane has since exited.
     confirm_shown: Option<app.tabs.Confirm> = .None
 }

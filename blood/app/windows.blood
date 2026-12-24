@@ -13,6 +13,8 @@ struct Open {
     due: Option<u64> = .None
     cursor: ui.PointerCursor = .Default
     state: ui.WindowState = ui.WindowState {}
+    /// `Fonts.registered`, as the toolkit was last told.
+    fonts: u64 = 0
     /// Where the input method composes, as last told.
     ime: (f32, f32) = NOWHERE
 }
@@ -146,6 +148,13 @@ priv fn App.settle(mut a: App, i: u64, mut r: ui.app.Runner<u32, Msg>) -> bool n
         a.tell(i, .Clipboard { read, text: move text }, mut r)
     }
     a.show_pointer(i, mut r)
+    let fonts = a.windows[i].term.fonts.registered
+    if fonts != a.windows[i].fonts {
+        // The toolkit keeps the widths it measured until its fonts change.
+        a.windows[i].fonts = fonts
+        let _ = r.with_window(id) { mut sh => sh.fontset_rev += 1 }
+        r.invalidate(id)
+    }
     let app.tx.Tx { quit, close, open, .. } = move tx
     for launch in move open {
         let term = Term.new(a.windows[i].term.config.clone(), a.windows[i].term.metrics)

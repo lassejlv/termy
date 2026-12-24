@@ -139,6 +139,23 @@ pub fn Images.draw<Msg>(i: Images, mut v: ui.View<Msg>, layer: Layer, origin: (f
     }
 }
 
+namespace app.app
+
+/// Steps the animations of images on the panes shown, waking when the next frame is due;
+/// nothing animates (and nothing wakes) for a pane out of sight.
+pub fn Term.animate_images(mut s: Term, now: f64, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let ms = (now * 1000.0).to_u64()
+    let next: Option<u64> = .None
+    for i in 0..s.tabs[s.active].panes.len() {
+        if !s.tabs[s.active].shows(s.tabs[s.active].panes[i].id) { continue }
+        let due = s.tabs[s.active].panes[i].backend.with_terminal { mut t => t.animate_images(ms) }
+        if due is .Some(.Some(wait)) { next = .Some(std.num.min(next ?? wait, wait)) }
+    }
+    if next is .Some(wait) { tx.wake_after(std.num.max(wait, 1).to_f64() / 1000.0) }
+}
+
+namespace app.images
+
 priv fn terminal() -> engine.terminal.Terminal {
     let t = engine.terminal.Terminal.new(engine.terminal.TerminalOptions { cols: 20, rows: 5, sip: engine.intern.fixed_key() })
     t.set_cell_pixel_size(10, 20)

@@ -7,7 +7,7 @@ namespace app.tx
 /// and `provide { app.tx.Sys }` in a test, `main` and a thread.
 pub bundle Sys = {
     std.sys.Host,
-    ui.WindowHost,
+    ui.WindowHost, app.platform.stats.Sys,
     std.os.Libc,
     engine.callback.Sys,
     engine.config.WatchSys,
