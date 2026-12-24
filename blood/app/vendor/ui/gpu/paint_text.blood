@@ -20,6 +20,11 @@ pub struct PaintText {
     /// Termy: a terminal's cell width. Above zero, character `i` of the text starts exactly `i`
     /// cells from `at.x`: no shaping, kerning, ligatures or ellipsis. Excludes `fade_y`.
     pub cell_w: f32 = 0.0
+    /// Termy: how much wider the text is drawn, at least 1, as Rune's `scale_xy(stretch_x, 1.0)` on
+    /// the group: laid out at its own width from the group's left edge, then pulled apart from
+    /// there, so its pixels spread softly to the sides. `at` is where the text ends up; `cell_w`
+    /// and the size are the ones before it. Linux only so far.
+    pub stretch_x: f32 = 1.0
 }
 
 @budget(max_heap_allocs: 0)
@@ -43,6 +48,7 @@ priv fn PaintText.valid(p: ui.PaintText) -> bool {
         && std.f32.is_finite(p.shift_x) && std.f32.is_finite(p.shift_y)
         && std.f32.is_finite(p.fade_y) && p.fade_y >= 0.0
         && std.f32.is_finite(p.cell_w) && p.cell_w >= 0.0
+        && std.f32.is_finite(p.stretch_x) && p.stretch_x >= 1.0
 }
 
 @budget(max_heap_allocs: 0)
@@ -58,7 +64,7 @@ namespace ui.engine
 
 priv const PT_FLAG_TRIM_CAP: u8 = 16u8
 
-/// Compact retained-node-free text mark stored in `Decl.paint_texts` (60 bytes, `Copy`).
+/// Compact retained-node-free text mark stored in `Decl.paint_texts` (64 bytes, `Copy`).
 @derive(Copy)
 pub struct PaintTextAt {
     pub node: u32
@@ -74,6 +80,7 @@ pub struct PaintTextAt {
     size_pt: f32
     color_a: f32
     ink_lin: f32
+    stretch_x: f32
     rgb: [u8; 3]
     face: u8
     align: u8
@@ -151,7 +158,12 @@ fn emit_paint_texts_at(
         } else {
             band_current(bands, overlay)
         }
-        fb.runs.push(apply_run_clip_and_band(run, run_clip, run_r, run_band, mut fb))
+        let placed = if it.stretch_x > 1.0 {
+            stretched_run(run, run_clip, run_r, run_band, it.stretch_x, box.x, mut fb)
+        } else {
+            apply_run_clip_and_band(run, run_clip, run_r, run_band, mut fb)
+        }
+        fb.runs.push(placed)
     }
     end
 }
@@ -200,6 +212,7 @@ pub fn View.paint_text<Msg>(mut v: ui.View<Msg>, text: str, mark: ui.PaintText) 
             size_pt
             color_a: mark.color.a
             ink_lin: ui.engine.lin_y(mark.color)
+            stretch_x: mark.stretch_x
             rgb
             face
             align: text_align_code(mark.font.align)

@@ -447,6 +447,10 @@ struct GlyphVOut {
     @location(5) @interpolate(flat) frac: vec2<f32>,
     @location(6) @interpolate(flat) size: vec2<f32>,
     @location(7) @interpolate(flat) exponent: f32,
+    // Termy: how much wider than its bitmap the glyph is drawn, and the bitmap's first texel. Above 1,
+    // cell counts texels across and pixels down.
+    @location(8) @interpolate(flat) stretch: f32,
+    @location(9) @interpolate(flat) first: vec2<i32>,
 }
 
 // Corner vid of the two triangles (0,0) (1,0) (0,1) and (1,0) (1,1) (0,1) covering a unit square.
@@ -476,7 +480,33 @@ fn glyph_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) 
     out.clip_ix = g.clip_ix;
     out.frac = frac;
     out.size = sz;
+    let dims = select(vec2<f32>(textureDimensions(atlas)), vec2<f32>(textureDimensions(color_atlas)), (g.clip_ix >> 30u) == 3u);
+    let bitmap = round(uvs * dims);
+    out.stretch = sz.x / max(bitmap.x, 1.0);
+    out.first = vec2<i32>(round(unpack2x16float(g.uv_pos) * dims));
+    if (out.stretch > 1.001) {
+        // Half a texel spreads past each side.
+        let spill = 0.5 * out.stretch + 1.0;
+        let across = mix(-spill, sz.x + spill, o.x);
+        out.cell = vec2<f32>(across / out.stretch, o.y * sz.y);
+        out.size = bitmap;
+        out.pt = (g.pos + vec2<f32>(across, out.cell.y)) / max(u.scale, 1e-4);
+        out.pos = to_ndc(out.pt);
+    }
     return out;
+}
+
+// One texel of a glyph as it is drawn at its own width, nothing outside its bitmap.
+fn glyph_texel(in: GlyphVOut, x: i32, y: i32) -> vec4<f32> {
+    if (x < 0 || x >= i32(in.size.x) || y < 0 || y >= i32(in.size.y)) { return vec4<f32>(0.0); }
+    let at = in.first + vec2<i32>(x, y);
+    if ((in.clip_ix >> 30u) == 3u) {
+        let c = textureLoad(color_atlas, at, 0);
+        return vec4<f32>(c.rgb * c.a, c.a) * in.color.a;
+    }
+    let cov = textureLoad(atlas, at, 0).r;
+    if (cov <= 0.0) { return vec4<f32>(0.0); }
+    return in.color * pow(cov, in.exponent);
 }
 
 // Rune's text gamma on Linux (coverage_exponent): coverage to a power that falls from 1.02 for black
@@ -502,6 +532,15 @@ fn glyph_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
             let edge = min(in.pt.y - box.y, box.y + box.w - in.pt.y);
             coverage_scale = coverage_scale * clamp(edge * (64.0 / f32(feather)), 0.0, 1.0);
         }
+    }
+    if (in.stretch > 1.001) {
+        // Rune draws the row at its own width and stretches the picture with linear filtering.
+        let x = in.cell.x - 0.5;
+        let left = i32(floor(x));
+        let y = i32(floor(in.cell.y));
+        let c = mix(glyph_texel(in, left, y), glyph_texel(in, left + 1, y), fract(x)) * coverage_scale;
+        if (c.a <= 0.0005) { discard; }
+        return c;
     }
     if (pol == 3u) {
         let c = textureSampleLevel(color_atlas, atlas_samp, in.uv, 0.0);

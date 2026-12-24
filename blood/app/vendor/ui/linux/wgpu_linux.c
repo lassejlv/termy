@@ -376,7 +376,8 @@ static bool make_pipelines(UiGpu *g) {
         fe[b].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
         fe[b].buffer.type = b == 0 ? WGPUBufferBindingType_Uniform : WGPUBufferBindingType_ReadOnlyStorage;
     }
-    fe[6].binding = 6; fe[6].visibility = WGPUShaderStage_Fragment;
+    // Termy: glyph_vs reads the atlases' sizes.
+    fe[6].binding = 6; fe[6].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
     fe[6].texture.sampleType = WGPUTextureSampleType_Float; fe[6].texture.viewDimension = WGPUTextureViewDimension_2D;
     fe[7].binding = 7; fe[7].visibility = WGPUShaderStage_Fragment; fe[7].sampler.type = WGPUSamplerBindingType_Filtering;
     WGPUBindGroupLayoutDescriptor fd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;

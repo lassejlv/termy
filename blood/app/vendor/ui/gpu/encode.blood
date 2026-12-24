@@ -403,9 +403,24 @@ priv fn apply_run_clip(run: ui.engine.TextRun, clip: ui.Rect, radii: [f32; 4], m
 /// When `band == 0` or the clip table is full, leaves encoding untouched so clips are never corrupted.
 @budget(max_heap_allocs: 0)
 fn apply_run_clip_and_band(run: ui.engine.TextRun, clip: ui.Rect, radii: [f32; 4], band: u32, mut fb: FrameBuffers) -> ui.engine.TextRun {
+    if (band & ui.engine.MAX_DRAW_BAND) == 0u32 { return apply_run_clip(run, clip, radii, mut fb) }
+    run_clip_banded(run, clip, radii, band, mut fb)
+}
+
+/// Termy: `run` drawn `stretch` times wider from `origin` points across. A run whose clip lane 0 is
+/// a slot leaves lanes 2 and 3 free for the two, so it takes that form even in band 0.
+@budget(max_heap_allocs: 0)
+fn stretched_run(run: ui.engine.TextRun, clip: ui.Rect, radii: [f32; 4], band: u32, stretch: f32, origin: f32, mut fb: FrameBuffers) -> ui.engine.TextRun {
+    let r = run_clip_banded(run, clip, radii, band, mut fb)
+    if (r.align & ui.engine.RUN_BANDED) == 0u8 { return r }
+    let lanes = std.simd.f32x4.to_array(r.clip)
+    ui.engine.TextRun { clip: std.simd.f32x4.from_array([lanes[0u64], lanes[1u64], stretch, origin]), ..r }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_clip_banded(run: ui.engine.TextRun, clip: ui.Rect, radii: [f32; 4], band: u32, mut fb: FrameBuffers) -> ui.engine.TextRun {
     let clipped = apply_run_clip(run, clip, radii, mut fb)
     let b: u32 = band & ui.engine.MAX_DRAW_BAND
-    if b == 0u32 { return clipped }
     if (clipped.align & ui.engine.RUN_CLIP_INDEX) != 0u8 {
         let cix = std.simd.f32x4.to_array(clipped.clip)[0u64].to_bits()
         return ui.engine.TextRun {

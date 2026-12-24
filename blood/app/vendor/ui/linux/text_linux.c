@@ -1005,6 +1005,8 @@ typedef struct {
     uint32_t    cap;
     // The run's TextRun.shift in pixels and its TextRun.loose: zero for a run at rest.
     float       shift_x, shift_y, loose;
+    // Termy: how much wider the run is drawn, and the pixel across that stays in place.
+    float       stretch, origin_x;
 } Emit;
 
 static void emit_glyph(UiText *t, Emit *em, SizedFont *f, uint32_t gid, float gx, float base_px, float dy) {
@@ -1028,7 +1030,9 @@ static void emit_glyph(UiText *t, Emit *em, SizedFont *f, uint32_t gid, float gx
         };
     }
     g->color = em->color;
-    g->size = (blood_f16x2){ (_Float16)e->w, (_Float16)e->h };
+    // The pen stood where it would without the stretch; glyph_vs tells one from its size over uv_size.
+    if (em->stretch > 1.0f) g->pos[0] = em->origin_x + (g->pos[0] - em->origin_x) * em->stretch;
+    g->size = (blood_f16x2){ (_Float16)((float)e->w * em->stretch), (_Float16)e->h };
     g->uv_pos = (blood_f16x2){ (_Float16)((float)e->x * inv), (_Float16)((float)e->y * inv) };
     g->uv_size = (blood_f16x2){ (_Float16)((float)e->w * inv), (_Float16)((float)e->h * inv) };
     // Termy: backdrop polarity 3 is a colour glyph.
@@ -1210,10 +1214,17 @@ uint32_t ui_text_shape_band(
 
         bool clip_indexed = (tr->align & UI_RUN_CLIP_INDEX) != 0u;
         bool banded = (tr->align & (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) == (UI_RUN_BANDED | UI_RUN_CLIP_INDEX);
+        em.stretch = banded && isfinite(tr->clip[2]) && isfinite(tr->clip[3]) ? fmaxf(tr->clip[2], 1.0f) : 1.0f;
         ClipRect ref_clip = { { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f } };
         bool has_ref = false;
         // Glyphs are clipped to the run's rect, where it is drawn, cut by its clip when it has one.
         float cx = tr->rect[0] + shift_x, cy = tr->rect[1] + shift_y, cw = tr->rect[2], ch = tr->rect[3];
+        if (em.stretch > 1.0f) {
+            // Termy: half a texel of its first and last pixels spreads past its sides.
+            float spill = ceilf(em.stretch * 0.5f) / t->scale;
+            cx -= spill;
+            cw += 2.0f * spill;
+        }
         if (clip_indexed) {
             uint32_t ref_ix = 0u;
             memcpy(&ref_ix, &tr->clip, sizeof(ref_ix));
@@ -1268,6 +1279,16 @@ uint32_t ui_text_shape_band(
             (_Float16)(srgb_to_lin(tr->rgba[0]) * a), (_Float16)(srgb_to_lin(tr->rgba[1]) * a),
             (_Float16)(srgb_to_lin(tr->rgba[2]) * a), (_Float16)a,
         };
+        // Termy: a stretched run is laid out where it lies before the stretch.
+        TextRun narrow;
+        if (em.stretch > 1.0f) {
+            em.origin_x = roundf(tr->clip[3] * t->scale);
+            em.shift_x /= em.stretch;
+            narrow = *tr;
+            narrow.rect[0] = tr->clip[3] + (tr->rect[0] - tr->clip[3]) / em.stretch;
+            narrow.rect[2] = tr->rect[2] / em.stretch;
+            tr = &narrow;
+        }
         const uint8_t *s = text_bytes + tr->byte_off;
         float size_pt = (float)tr->size_milli / 16.0f;
         if (tr->fade_y < 0.0f && isfinite(tr->fade_y)) emit_cells(t, &em, f, s, tr->byte_len, tr, -tr->fade_y * t->scale);

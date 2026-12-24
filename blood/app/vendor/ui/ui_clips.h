@@ -64,6 +64,7 @@
 #endif
 // TextRun.align bit 3: clip lane 1 holds a bit-copied uint32_t draw band (0..=255). Always paired
 // with UI_RUN_CLIP_INDEX; lane 0 holds a slot in 0..fb_cn or UI_NO_CLIP when unclipped.
+// Termy: lane 2 above 1 draws the run that much wider, from lane 3, points across.
 #ifndef UI_RUN_BANDED
 #define UI_RUN_BANDED 0x08u
 #endif

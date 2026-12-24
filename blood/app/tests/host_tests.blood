@@ -192,3 +192,33 @@ test "text has Rune's weight and curves" {
         }
     }
 }
+
+/// One row at its own width and one twice as wide, from the same left edge.
+priv fn wide_letters(_s: (), mut v: ui.View<()>) {
+    v.stack("root", ui.Box.fill()) { mut v =>
+        let _ = v.paint_rect(box(0.0, 0.0, 400.0, 300.0, rgb(11u8, 16u8, 32u8, 1.0)))
+        v.stack("place", ui.Box { pad: ui.Insets { left: 8.0, top: 8.0, right: 0.0, bottom: 0.0, specified: true }, ..ui.Box.fill() }) { mut v =>
+            v.stack("row", ui.Box.fixed(360.0, 20.0)) { mut v =>
+                let _ = v.paint_text("H", ui.PaintText { at: ui.Rect.new(0.0, 0.0, 200.0, 20.0), color: rgb(231u8, 236u8, 248u8, 1.0), font: ui.Font.sized(14.0, FACE), stretch_x: 2.0 })
+                let _ = v.paint_text("H", ui.PaintText { at: ui.Rect.new(200.0, 0.0, 100.0, 20.0), color: rgb(231u8, 236u8, 248u8, 1.0), font: ui.Font.sized(14.0, FACE), stretch_x: 2.0, cell_w: 9.0 })
+            }
+        }
+    }
+}
+
+/// From Rune: `scale_xy(2.0, 1.0)` on the text, which stretches its picture with linear filtering.
+test "stretched text is Rune's picture pulled wide" {
+    provide { ui.WindowHost, app.fonts.Fonts } {
+        let .Some(sh) = move offscreen() else { return }
+        let there = sh.font(FACE, "\"DejaVu Sans Mono\"", 0u8)
+        let .Some(px) = drawn(move sh, wide_letters) else { return }
+        if !there { return }
+        let rune: [u8; 18] = [11, 17, 26, 81, 181, 198, 130, 76, 32, 11, 11, 11, 11, 60, 161, 191, 153, 103]
+        for i in 0u64..18 {
+            for left in [6u64, 206u64] {
+                let (r, _, _) = at(px, left + i, 13)
+                assert (i, left, r <= rune[i] + 1 && r + 1 >= rune[i]) == (i, left, true)
+            }
+        }
+    }
+}

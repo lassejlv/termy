@@ -29,7 +29,7 @@ macOS: the Blood code lowers for `macos-arm64` from here. The Objective-C is ups
 
 `ui` lives in [vendor](vendor) as Termy's own copy, as `lassejlv/rune` is for the Rust app: the released package does not build on Linux as a dependency, and its Linux host lacked what a terminal needs. Changes are marked `Termy:`. Done so far:
 
-- **Text.** `PaintText.cell_w` pins character *i* to cell *i* with no shaping, kerning or ligatures; it replaces Rune's grid element. Fallback faces per stretch of text in Rune's order, color glyphs. 40,960 fills and 65,536 glyphs a frame instead of 4,096 and 32,768.
+- **Text.** `PaintText.cell_w` pins character *i* to cell *i* with no shaping, kerning or ligatures; it replaces Rune's grid element. `PaintText.stretch_x` is Rune's `scale_xy(stretch_x, 1.0)` for text, within 3 of 255 of it; macOS draws such a run unstretched so far. Fallback faces per stretch of text in Rune's order, color glyphs. 40,960 fills and 65,536 glyphs a frame instead of 4,096 and 32,768.
 - **Input.** `InputEvent.code`, `base`, `caps_lock`, `num_lock`; all five mouse buttons, both wheel axes, modifiers on pointer events, key releases; Compose and dead keys; input methods over XIM and text-input-v3. Ctrl+Q and F11 reach the app.
 - **Colors.** Translucent colors, soft edges, borders, shadows and lines blend in encoded sRGB by Rune's formulas and come out within 1 of 255 of its bytes, text within 4, so keep the Rust alphas. Linux is measured against Rune's window; the Metal shaders only against its formulas on a CPU, never on a Mac. `ui.Color` stays linear.
 - **Measuring.** `UI_FRAME_TRACE=1` prints each frame's shaping, driver and app CPU time.
