@@ -1,0 +1,88 @@
+/// The app's state and how it meets `ui.app`: the window, its events, and what handlers ask for.
+namespace app.app
+
+/// What reaches the state. Every handler is a message: Blood stores no closures.
+pub enum Msg {
+    Input { event: ui.InputEvent }
+    Window { info: ui.WindowInfo }
+    Paste { text: str }
+    /// Another thread asked for a poll.
+    Wake
+    /// A wake asked for with `Tx.wake_after` came due.
+    Due
+}
+
+pub struct Term {
+    pub title: str
+    pub background: (u8, u8, u8)
+    /// The window has the keyboard.
+    pub focused: bool
+    /// The window's size in points.
+    pub size: (f32, f32)
+    pub scale: f32
+}
+
+/// The window's size, in points, before the font is measured: 80 x 24 cells.
+const SIZE: (f32, f32) = (740.0, 472.0)
+
+pub fn Term.new() -> Term {
+    Term { title: "Termy", background: (0x0Bu8, 0x10u8, 0x20u8), focused: false, size: SIZE, scale: 1.0 }
+}
+
+pub fn on(mut s: Term, move msg: Msg, mut tx: app.tx.Tx) {
+    match move msg {
+        .Window { info } => {
+            s.size = (info.w, info.h)
+            s.scale = info.scale
+            s.focused = info.focused
+        }
+        .Input { event } => {
+            match event.kind {
+                .Focus => s.focused = true,
+                .Blur => s.focused = false,
+                _ => {}
+            }
+        }
+        .Paste { .. } | .Wake | .Due => {}
+    }
+    tx.scale = s.scale
+}
+
+/// Runs the window until it closes. Status 2 when the machine has no display or Vulkan driver.
+pub fn run() -> u8 needs { ui.WindowHost, app.handle.Wake, std.sys.Clock, std.sys.Stdio } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let s = Term.new()
+    let started = std.sys.Clock.now()
+    let tx = app.tx.Tx {}
+    let opened = false
+    while r.next(mut s, { s, mut sh =>
+        sh.window(ui.app.MAIN, s.title, SIZE.0, SIZE.1)
+        sh.on_change({ info => Msg.Window { info } })
+    }, { _, s, mut v => app.view.view(s, mut v) }, { mut s, move msg, mut cmds =>
+        let first = msg is .Window { .. } && !opened
+        tx.clock = (std.sys.Clock.now() - started).to_f64() / 1.0e9
+        on(mut s, move msg, mut tx)
+        if first { opened = true; cmds.focus(ui.key(app.view.ROOT)) }
+        if tx.wake is .Some(after) { cmds.after(std.time.millis((after * 1000.0).to_i64()), Msg.Due) }
+        if tx.quit { cmds.quit() }
+        tx.wake = .None
+    }) {
+        if !r.is_open(ui.app.MAIN) {
+            std.sys.Stdio.eprintln("termy: no window: is there a display and a Vulkan driver?")
+            return 2u8
+        }
+        if tx.title is .Some(title) { s.title = title.clone(); tx.title = .None }
+        if tx.copied is .Some(text) {
+            let _ = r.with_window(ui.app.MAIN) { mut sh => let _ = sh.clipboard_write(text) }
+            tx.copied = .None
+        }
+        if tx.paste {
+            tx.paste = false
+            let text = ""
+            let _ = r.with_window(ui.app.MAIN) { mut sh => text = sh.clipboard_read() ?? "" }
+            if !text.is_empty() { on(mut s, .Paste { text: move text }, mut tx); r.invalidate_all() }
+        }
+    }
+    0u8
+}

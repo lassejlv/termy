@@ -1,0 +1,12 @@
+/// The window's content.
+namespace app.view
+
+/// The id of the node that has the keyboard.
+pub const ROOT: str = "window"
+
+pub fn view(s: app.app.Term, mut v: ui.View<app.app.Msg>) {
+    v.key(.Hotkey { id: app.handle.WAKE }, ui.Mods {}, app.app.Msg.Wake)
+    let ground = v.style(ui.Style { bg: .Some(ui.Color.srgb(s.background.0, s.background.1, s.background.2, 1.0)) })
+    v.stack(ROOT, ui.Box { w: .Fill, h: .Fill, style: ground }) { mut v => v.describe(0u8, "Terminal") }
+    v.on_input() { move e => .Send(app.app.Msg.Input { event: move e }) }
+}

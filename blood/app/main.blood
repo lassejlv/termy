@@ -1,0 +1,9 @@
+/// Termy: a terminal window drawn by Blood's `ui` on top of the engine.
+///
+///     blood build app.main -o termy && ./termy                 # the window
+///     ./termy --headless-render out.png --frames 16            # a PNG of it, no display
+namespace app
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, app.handle.Wake, std.tasks.PoolTasks } { app.app.run() }
+}

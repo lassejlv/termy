@@ -176,6 +176,8 @@ fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Focus { on } => a.log("focus $on"),
         .Info { info } => {
+            // The grid has the keyboard from the start, before any click.
+            cmds.focus(ui.key("root"))
             let cols = ((info.w - 2.0 * a.m.pad) / a.m.cw).to_u64()
             let rows = ((info.h - 2.0 * a.m.pad) / a.m.ch).to_u64()
             if cols >= 40u64 && rows >= 34u64 && (cols != a.grid.cols || rows != a.grid.rows) {

@@ -1,0 +1,18 @@
+/// Reaches the window from other threads, in place of Rune's `AppHandle` and `Waker`: a wake is
+/// one host event, and what it is about waits in the state the threads share.
+namespace app.handle
+
+/// The hotkey id a wake arrives as. The toolkit delivers hotkeys without focus or a key press.
+pub const WAKE: u32 = 7001u32
+
+/// The host's one call that any thread may make.
+pub shareable extern service Wake {
+    fn post(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+}
+
+@derive(Copy)
+pub struct Handle { host: u64 }
+
+pub fn Handle.wake(h: Handle) needs { Wake } {
+    let _ = Wake.post(h.host, ui.engine.EV_HOTKEY.to_u64(), 0u64, WAKE.to_i64(), 0i64)
+}

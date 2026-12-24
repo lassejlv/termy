@@ -1,0 +1,41 @@
+/// What a handler asks of its window, in place of Rune's `Tx`. Handlers stay plain functions over
+/// the state, `fn(mut s: Term, .., mut tx: Tx)`, and tests read what they asked for. `app.app.run`
+/// carries it out after the handler returns.
+namespace app.tx
+
+pub struct Tx {
+    /// Seconds since the window opened, as `Tx::clock`.
+    pub clock: f64 = 0.0
+    /// Device pixels a point.
+    pub scale: f32 = 1.0
+    pub title: Option<str> = .None
+    /// Text for the clipboard.
+    pub copied: Option<str> = .None
+    /// Asks for the clipboard's text, which arrives as `Input.Paste`.
+    pub paste: bool = false
+    /// Seconds until the state wants to be polled again.
+    pub wake: Option<f64> = .None
+    pub quit: bool = false
+}
+
+pub fn Tx.set_title(mut tx: Tx, title: str) { tx.title = .Some(title.clone()) }
+
+pub fn Tx.copy_text(mut tx: Tx, text: str) { tx.copied = .Some(text.clone()) }
+
+pub fn Tx.request_paste(mut tx: Tx) { tx.paste = true }
+
+/// Polls the state again in `seconds`; the soonest of several wins.
+pub fn Tx.wake_after(mut tx: Tx, seconds: f64) {
+    if tx.wake is .Some(at) && at <= seconds { return }
+    tx.wake = .Some(seconds)
+}
+
+pub fn Tx.quit_app(mut tx: Tx) { tx.quit = true }
+
+test "the soonest wake wins" {
+    let tx = Tx {}
+    tx.wake_after(0.6)
+    tx.wake_after(0.1)
+    tx.wake_after(0.3)
+    assert tx.wake == .Some(0.1)
+}
