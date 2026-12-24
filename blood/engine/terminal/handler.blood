@@ -12,7 +12,7 @@ impl engine.parser.Perform for Terminal {
     fn print_ascii(mut p: Self, bytes: [u8]) { p.print_ascii(bytes) }
 
     @inline(always)
-    fn print_run(mut p: Self, bytes: [u8], from: u64, to: u64) { p.print_run(bytes, from, to) }
+    fn print_run(mut p: Self, bytes: [u8], from: u64) -> u64 { p.print_run(bytes, from) }
 
     @inline(always)
     fn print_utf8(mut p: Self, bytes: [u8]) -> u64 { p.print_utf8(bytes) }

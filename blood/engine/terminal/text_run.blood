@@ -36,7 +36,6 @@ priv fn write_text(mut cells: [engine.cell.Cell], room: u64, bytes: [u8], mut ru
     let last_at = bytes.len() - BYTES_AHEAD
     let last_x = room - CELLS_AHEAD
     let r = run
-    let wide = engine.cell.Cell { bits: pen.bits | 1 << 48 }
     let spacer = engine.cell.Cell { bits: pen.bits | 2 << 48 }
     let stop: Option<NextChar> = .None
     while r.at <= last_at && r.x <= last_x {
@@ -65,9 +64,10 @@ priv fn write_text(mut cells: [engine.cell.Cell], room: u64, bytes: [u8], mut ru
             props = engine.width.bmp_props(cp)
         } else if four & 0xc0_c0f0 == 0x80_80e0 {
             if four >> 28 == 0xe {
-                let k = write_threes(mut cells, r.x, bytes, r.at, wide, spacer)
+                let width: u64 = 2
+                let k = write_threes(mut cells, r.x, bytes, r.at, mut width, pen)
                 if k > 0 {
-                    r.pass(mut cells, bytes, pen, k, 2, 3)
+                    r.pass(mut cells, bytes, pen, k, width, 3)
                     continue
                 }
             }
@@ -124,30 +124,38 @@ priv fn write_twos(mut cells: [engine.cell.Cell], x: u64, bytes: [u8], at: u64, 
     (~std.simd.boolx8.bitmask(good) | 0x100).trailing_zeros().to_u64()
 }
 
-/// The three-byte characters from `at` on, four at most, that are two cells wide and join nothing.
-/// A surrogate and a sequence longer than it has to be are not wide.
+/// The three-byte characters from `at` on, four at most, that have the `width` of the first one and
+/// join nothing. A surrogate and a sequence longer than it has to be are not among them.
 @inline(always)
 @overflow(wrap)
 priv fn write_threes(
-    mut cells: [engine.cell.Cell], x: u64, bytes: [u8], at: u64, wide: engine.cell.Cell, spacer: engine.cell.Cell,
+    mut cells: [engine.cell.Cell], x: u64, bytes: [u8], at: u64, mut width: u64, pen: engine.cell.Cell,
 ) -> u64 {
     assert at < bytes.len() && bytes.len() - at >= BYTES_AHEAD
     let v = std.simd.u32x4.from_array([
         std.bytes.load_u32_le(bytes, at), std.bytes.load_u32_le(bytes, at + 3),
         std.bytes.load_u32_le(bytes, at + 6), std.bytes.load_u32_le(bytes, at + 9),
     ])
-    let cp = (v & std.simd.u32x4.splat(0x0f)) << std.simd.u32x4.splat(12) | v >> std.simd.u32x4.splat(2) & std.simd.u32x4.splat(0xfc0)
-        | v >> std.simd.u32x4.splat(16) & std.simd.u32x4.splat(0x3f)
-    let well = std.simd.boolx4.bitmask(v & std.simd.u32x4.splat(0xc0_c0f0) == std.simd.u32x4.splat(0x80_80e0))
-    let from = cp.to_array()
-    let odd: u32 = 0
+    let high = (v & std.simd.u32x4.splat(0x0f)) << std.simd.u32x4.splat(12) | v >> std.simd.u32x4.splat(2) & std.simd.u32x4.splat(0xfc0)
+    let cp = high | v >> std.simd.u32x4.splat(16) & std.simd.u32x4.splat(0x3f)
+    let top = high >> std.simd.u32x4.splat(11)
+    let bad = (top == std.simd.u32x4.splat(0)) | (top == std.simd.u32x4.splat(0x1b))
+        | (v & std.simd.u32x4.splat(0xc0_c0f0) != std.simd.u32x4.splat(0x80_80e0))
+    let c = cp.to_array()
+    let first = engine.width.bmp_props(c[0]).bits.to_u32()
+    let all = first | engine.width.bmp_props(c[1]).bits.to_u32() << 8
+        | engine.width.bmp_props(c[2]).bits.to_u32() << 16 | engine.width.bmp_props(c[3]).bits.to_u32() << 24
+    let other = (all ^ (first & 3) * 0x101_0101) & 0xc3c3_c3c3
+    let same = (other.to_u64() | 1 << 32).trailing_zeros() / 8
     assert x < cells.len() && cells.len() - x >= CELLS_AHEAD
-    for i in 0..4u64 {
-        let c = from[i]
-        odd |= (engine.width.bmp_props(c).bits.to_u32() ^ 2) << (8 * i.to_u32())
-        cells[x + 2 * i] = engine.cell.Cell { bits: wide.bits | c.to_u64() }
-        cells[x + 2 * i + 1] = spacer
+    if first & 3 == 2 {
+        for i in 0..4u64 {
+            cells[x + 2 * i] = engine.cell.Cell { bits: pen.bits | 1 << 48 | c[i].to_u64() }
+            cells[x + 2 * i + 1] = engine.cell.Cell { bits: pen.bits | 2 << 48 }
+        }
+    } else {
+        for i in 0..4u64 { cells[x + i] = engine.cell.Cell { bits: pen.bits | c[i].to_u64() } }
+        width = 1
     }
-    let k = (odd.to_u64() & 0xc3c3_c3c3 | 1 << 32).trailing_zeros() / 8
-    std.num.min(k, (~well).trailing_zeros().to_u64())
+    std.num.min(same, (std.simd.boolx4.bitmask(bad) | 0x10).trailing_zeros().to_u64())
 }

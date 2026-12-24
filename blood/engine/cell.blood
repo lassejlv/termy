@@ -106,13 +106,17 @@ pub fn fill_block(mut dst: [Cell], x: u64, src: [u8], at: u64, pen: Cell) {
     for i in 0..8u64 { dst[x + i] = Cell { bits: pen.bits | src[at + i].to_u64() } }
 }
 
-/// Sixteen cells from `x` on with the ASCII bytes from `at` on.
+/// Writes the 16 bytes from `at` on into the cells from `x` on. Returns how many of them, from the
+/// first on, are printable ASCII; the cells of the others hold nothing of use.
 @inline(always)
 @overflow(wrap)
-pub fn write_block(mut cells: [Cell], x: u64, src: [u8], at: u64, pen: Cell) {
-    let from = std.simd.u8x16.load(src, at).to_array()
+pub fn write_text(mut cells: [Cell], x: u64, src: [u8], at: u64, pen: Cell) -> u64 {
+    let v = std.simd.u8x16.load(src, at)
+    let from = v.to_array()
     assert x < cells.len() && cells.len() - x >= 16
     for i in 0..16u64 { cells[x + i] = Cell { bits: pen.bits | from[i].to_u64() } }
+    let text = std.simd.boolx16.bitmask((v >= std.simd.u8x16.splat(0x20)) & (v <= std.simd.u8x16.splat(0x7e)))
+    (~text).trailing_zeros().to_u64()
 }
 
 /// Per-cell flags.

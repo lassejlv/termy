@@ -37,8 +37,13 @@ pub trait Perform {
     /// A run of printable ASCII (0x20..=0x7e).
     fn print_ascii(mut p: Self, bytes: [u8]) { for b in bytes { Perform.print(mut p, b.to_u32()) } }
 
-    /// The run of printable ASCII `bytes[from..to]`, with the input around it.
-    fn print_run(mut p: Self, bytes: [u8], from: u64, to: u64) { Perform.print_ascii(mut p, bytes[from..to]) }
+    /// Prints the run of printable ASCII that starts at `from`, at least one byte. Returns where it
+    /// ends.
+    fn print_run(mut p: Self, bytes: [u8], from: u64) -> u64 {
+        let end = printable_end(bytes, from)
+        Perform.print_ascii(mut p, bytes[from..end])
+        end
+    }
 
     /// Text starting with a non-ASCII byte. Prints the longest prefix of complete,
     /// well-formed characters without C0 controls or DEL (see [`decode_utf8`]) and
@@ -303,9 +308,7 @@ priv fn Parser.ground<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], from: u6
     while i < bytes.len() {
         let b = bytes[i]
         if b >= 0x20 && b <= 0x7e {
-            let end = printable_end(bytes, i)
-            Perform.print_run(mut p, bytes, i, end)
-            i = end
+            i = Perform.print_run(mut p, bytes, i)
         } else if b == 0x1b {
             if i + 1 >= bytes.len() || bytes[i + 1] != '[' {
                 i = s.escape(mut p, bytes, i + 1)
@@ -318,9 +321,7 @@ priv fn Parser.ground<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], from: u6
                 i = end
                 // Colored output: text usually follows the sequence directly.
                 if i < bytes.len() && bytes[i] >= 0x20 && bytes[i] <= 0x7e {
-                    let end = printable_end(bytes, i)
-                    Perform.print_run(mut p, bytes, i, end)
-                    i = end
+                    i = Perform.print_run(mut p, bytes, i)
                 }
                 continue
             }

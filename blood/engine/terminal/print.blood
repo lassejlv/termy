@@ -148,41 +148,67 @@ priv fn Terminal.prints_singly(t: Terminal) -> bool {
     t.modes.insert || t.charsets.active() || t.modes.vt52_address is .Some(_)
 }
 
-/// Prints the printable ASCII `bytes[from..to]`. Most runs end on the cursor row before its right
-/// edge, and many are short and start where what the row holds ends: there one block is written,
-/// over the end of the run.
+/// Prints the run of printable ASCII that starts at `from`, at least one byte, and returns where it
+/// ends. Most runs start where what the row holds ends, and end before the right edge: those are
+/// scanned and written in one pass, in whole blocks over the end of the run.
 @inline(always)
 @overflow(wrap)
-pub fn Terminal.print_run(mut t: Terminal, bytes: [u8], from: u64, to: u64) {
+pub fn Terminal.print_run(mut t: Terminal, bytes: [u8], from: u64) -> u64 {
     let x = t.cursor.x.to_u64()
-    let n = to - from
-    let end = x + n
-    if t.prints_singly() || t.cluster.extended() || t.cursor.pending_wrap || end > t.right_edge().to_u64() || from >= to {
+    let y = t.cursor.y
+    let right = t.right_edge().to_u64()
+    let slot = t.grid.slot_of(y)
+    let cols = t.grid.cols().to_u64()
+    let plain = !t.prints_singly() && !t.cluster.extended() && !t.cursor.pending_wrap
+    if !plain || t.grid.meta[slot].len.to_u64() != x || x >= right { return t.print_any(bytes, from) }
+    let pen = t.pen_cell()
+    let row = t.grid.cells.slice_mut(slot * cols + x, slot * cols + right)
+    let n: u64 = 0
+    let open = true
+    while open && row.len() - n >= 16 && bytes.len() - from - n >= 16 {
+        let k = engine.cell.write_text(mut row, n, bytes, from + n, pen)
+        n += k
+        open = k == 16
+    }
+    if n > 0 {
+        let end = x + n
+        t.grid.meta[slot].len = end.to_u16()
+        t.cursor.x = end.to_u16()
+        t.mark_cells(y, x, end)
+        t.images_covered(y, x, end)
+        t.cluster = Cluster.ascii((end - 1).to_u16(), y, bytes[from + n - 1].to_u32())
+    }
+    if open { t.print_any(bytes, from + n) } else { from + n }
+}
+
+/// The run of printable ASCII from `from` on, which may be empty, wherever it goes.
+@inline(never)
+@overflow(wrap)
+priv fn Terminal.print_any(mut t: Terminal, bytes: [u8], from: u64) -> u64 {
+    let to = engine.parser.printable_end(bytes, from)
+    let x = t.cursor.x.to_u64()
+    let end = x + (to - from)
+    let right = t.right_edge().to_u64()
+    if from == to { return to }
+    if t.prints_singly() || t.cluster.extended() || t.cursor.pending_wrap || end > right {
         t.print_ascii(bytes[from..to])
-        return
+        return to
     }
     let pen = t.pen_cell()
     let y = t.cursor.y
-    let slot = t.grid.slot_of(y)
-    let cols = t.grid.cols().to_u64()
-    let first = slot * cols + x
-    if n <= 16 && t.grid.meta[slot].len.to_u64() == x && x + 16 <= cols && bytes.len() - from >= 16 {
-        engine.cell.write_block(mut t.grid.cells, first, bytes, from, pen)
-        t.grid.meta[slot].len = end.to_u16()
-    } else {
-        let row = t.grid.slot_mut(slot.to_u32())
-        row.split_wide(x)
-        row.split_wide(end)
-        let dst = row.cells_for_write(x, end)
-        engine.cell.fill_ascii(mut dst, bytes[from..to], pen)
-    }
+    let row = t.grid.row_mut(y)
+    row.split_wide(x)
+    row.split_wide(end)
+    let dst = row.cells_for_write(x, end)
+    engine.cell.fill_ascii(mut dst, bytes[from..to], pen)
     t.cursor.x = end.to_u16()
     t.mark_cells(y, x, end)
     t.images_covered(y, x, end)
     t.cluster = Cluster.ascii((end - 1).to_u16(), y, bytes[to - 1].to_u32())
+    to
 }
 
-/// `print_run` for text that is not at hand in its input, or takes more than one row.
+/// Prints printable ASCII, over as many rows as it takes.
 @inline(never)
 pub fn Terminal.print_ascii(mut t: Terminal, bytes: [u8]) {
     if t.prints_singly() {
@@ -234,32 +260,62 @@ priv fn Terminal.print_ascii_wrapping(mut t: Terminal, bytes: [u8], pen: engine.
 }
 
 /// Prints the valid UTF-8 text at the start of `bytes` (see `Perform.print_utf8`).
+@overflow(wrap)
 pub fn Terminal.print_utf8(mut t: Terminal, bytes: [u8]) -> u64 {
-    let fast = !t.prints_singly()
     let i: u64 = 0
-    while engine.parser.decode_utf8(bytes[i..]) is .Some(decoded) {
-        if fast {
-            let used = t.print_segment(bytes[i..], decoded.0)
+    // For the whole text, also after a single shift, which maps only its first character.
+    let fast = !t.prints_singly()
+    while next_char(bytes, i) is .Some(c) {
+        let end = i + c.len
+        // Full-screen programs print many a character alone: a border, a bullet, an icon.
+        let alone = end < bytes.len() && bytes[end] < 0x20
+        if fast && alone && t.print_alone(c) { return end }
+        if fast && !alone {
+            let used = t.print_segment(bytes[i..], c)
             if used > 0 {
                 i += used
                 continue
             }
         }
-        t.print(decoded.0)
-        i += decoded.1
+        t.print(c.cp)
+        i = end
     }
     i
+}
+
+/// Writes one character that starts a cluster on the cursor row, when characters need not go through
+/// `print` one by one; false when this one does.
+@inline(always)
+@overflow(wrap)
+priv fn Terminal.print_alone(mut t: Terminal, c: NextChar) -> bool {
+    let x = t.cursor.x.to_u64()
+    let w = c.props.width().to_u64()
+    if c.props.needs_cluster_check() || t.cluster.after_joiner() || t.cursor.pending_wrap
+        || x + w > t.right_edge().to_u64() { return false }
+    t.finish_cluster()
+    let pen = t.pen_cell()
+    let y = t.cursor.y
+    let row = t.grid.row_mut(y)
+    row.split_wide(x)
+    row.split_wide(x + w)
+    let cells = row.cells_for_write(x, x + w)
+    cells[0] = engine.cell.Cell { bits: pen.bits | c.cp.to_u64() | (w & 2) << 47 }
+    if w == 2 { cells[1] = pen.with(0, engine.cell.CellFlags.WIDE_SPACER) }
+    t.mark_cells(y, x, x + w)
+    t.images_covered(y, x, x + w)
+    t.cluster = Cluster.start(x.to_u16(), y, c.cp, c.props)
+    t.cursor.x = (x + w).to_u16()
+    true
 }
 
 /// Decodes and writes characters from the start of `bytes` onto the cursor
 /// row in one pass, joining clusters as it goes, until a character needs
 /// `print`: it does not fit, needs a width change, or a cluster it ends is
-/// not interned yet. `first` is the character at the start of `bytes`,
-/// already decoded. Returns the bytes consumed.
-priv fn Terminal.print_segment(mut t: Terminal, bytes: [u8], first: u32) -> u64 {
-    let ascii = first >= 0x20 && first < 0x7f
-    let props = if ascii { engine.width.Props.ASCII } else { engine.width.props(first) }
-    if (props.needs_cluster_check() || t.cluster.after_joiner()) && t.cluster.joins(first, props) { return 0 }
+/// not interned yet. `first` is the character at the start of `bytes`.
+/// Returns the bytes consumed.
+priv fn Terminal.print_segment(mut t: Terminal, bytes: [u8], first: NextChar) -> u64 {
+    let props = first.props
+    if (props.needs_cluster_check() || t.cluster.after_joiner()) && t.cluster.joins(first.cp, props) { return 0 }
     if props.width() == 0 { return 0 }
     t.finish_cluster()
     if t.cursor.pending_wrap { t.wrap() }
