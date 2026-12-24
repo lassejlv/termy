@@ -1,0 +1,320 @@
+/// Session entry points: spawning, the wake callback, locked access, writes and exit.
+///
+/// The callbacks are C functions with a `userdata`, as a host writes them; what they share with
+/// their test is a struct in C's memory.
+namespace ffi.tests
+
+extern service Hooks {
+    @c_symbol("termy_ffi_tests_wake") fn wake() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("termy_ffi_tests_output") fn output() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, [u8]) -> ()>;
+    @c_symbol("termy_ffi_tests_read") fn read() -> std.ffi.CFn<fn(u64, Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("termy_ffi_tests_nop") fn nop() -> std.ffi.CFn<fn(u64, Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("termy_ffi_tests_reenter") fn reenter() -> std.ffi.CFn<fn(u64, Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("termy_ffi_tests_keep") fn keep() -> std.ffi.CFn<fn(u64, Option<std.ffi.Ptr<u8>>) -> ()>;
+}
+
+/// Links the callbacks, as [`link`] does the library.
+@c_fn("termy_ffi_tests_hooks")
+pub fn hooks() {
+    on_wake(.None)
+    on_output(.None, b"")
+    read_text(0, .None)
+    nop(0, .None)
+    reenter(0, .None)
+    keep(0, .None)
+}
+
+priv fn field(data: Option<std.ffi.Ptr<u8>>, i: u64) -> std.ffi.MutPtr<u64> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(engine.callback.handle(data) + i * 8)
+}
+
+priv fn userdata(p: std.ffi.MutPtr<u64>) -> Option<std.ffi.Ptr<u8>> needs { std.Unsafe } { .Some(std.ffi.Ptr.from_raw(p.raw())) }
+
+/// `[wakes, free_me]`: when `free_me` is set, the wake tries to free that session, which must be
+/// ignored.
+@c_fn("termy_ffi_tests_wake")
+pub fn on_wake(data: Option<std.ffi.Ptr<u8>>) {
+    provide { C, std.Unsafe } {
+        let session = field(data, 1).read()
+        if session != 0 { C.session_free(session) }
+        field(data, 0).write(field(data, 0).read() + 1)
+    }
+}
+
+/// Spawns `argv` with `env` in a 40 x 5 terminal; the session, or 0 and the result code.
+priv fn spawn(argv: [str], env: [str], waker: Option<std.ffi.MutPtr<u64>>) -> (u64, u32) needs { C, Mem, std.Unsafe, Hooks } {
+    let args = array<std.ffi.Ptr<u8>>(argv.len())
+    for i in 1..argv.len() { args.write_at(i - 1, c_string(argv[i])) }
+    let vars = array<std.ffi.Ptr<u8>>(env.len())
+    for i in 0..env.len() { vars.write_at(i, c_string(env[i])) }
+    let opts = val(ffi.TermySessionOptions {
+        cols: 40,
+        rows: 5,
+        program: c_string(argv[0]),
+        args: std.ffi.Ptr.as_const(args),
+        args_len: argv.len() - 1,
+        env: std.ffi.Ptr.as_const(vars),
+        env_len: env.len(),
+        cwd: ptr(b"/"),
+    })
+    let session = out<u64>()
+    let rc = if waker is .Some(w) { C.session_new(0, opts, .Some(Hooks.wake()), userdata(w), .Some(session)) }
+        else { C.session_new(0, opts, .None, .None, .Some(session)) }
+    assert (rc == ffi.TERMY_OK) == (session.read() != 0)
+    (session.read(), rc)
+}
+
+priv fn c_string(s: str) -> std.ffi.Ptr<u8> needs { Mem, std.Unsafe } { ptr(s) }
+
+const POLL: i64 = 5
+const POLLS: u64 = 2000
+
+priv fn wait_exit(s: u64) needs { C, std.sys.Clock } {
+    let n: u64 = 0
+    while C.session_is_alive(s) {
+        n += 1
+        assert n < POLLS
+        std.sys.Clock.sleep(std.time.millis(POLL))
+    }
+}
+
+priv fn wait_wake(w: std.ffi.MutPtr<u64>) needs { std.Unsafe, std.sys.Clock } {
+    let n: u64 = 0
+    while w.read() == 0 {
+        n += 1
+        assert n < POLLS
+        std.sys.Clock.sleep(std.time.millis(POLL))
+    }
+}
+
+/// `[len, text pointer]`
+@c_fn("termy_ffi_tests_read")
+pub fn read_text(t: u64, data: Option<std.ffi.Ptr<u8>>) {
+    provide { C, Mem, std.Unsafe } {
+        let text = screen(t)
+        field(data, 0).write(text.len())
+        field(data, 1).write(ptr(text).raw())
+    }
+}
+
+priv fn session_text(s: u64) -> str needs { C, Mem, std.Unsafe, Hooks } {
+    let seen = array<u64>(2)
+    let rc = C.session_with_terminal(s, .Some(Hooks.read()), userdata(seen))
+    assert rc == ffi.TERMY_OK
+    text(std.ffi.Ptr.from_raw(seen.read_at(1)), seen.read())
+}
+
+test "runs a program and wakes" {
+    if false { link(); hooks() }
+    provide { C, Mem, std.Unsafe, Hooks, std.sys.Clock.Live } {
+        let waker = array<u64>(2)
+        let (s, rc) = spawn(["/bin/sh", "-c", "printf \"hi $$FOO\""], ["FOO=bar"], .Some(waker))
+        assert rc == ffi.TERMY_OK
+        wait_wake(waker)
+        wait_exit(s)
+        assert session_text(s) == "hi bar"
+        let st = out<ffi.TermyExitStatus>()
+        assert C.session_exit_status(s, .Some(st)) == ffi.TERMY_OK
+        assert st.read() == ffi.TermyExitStatus { exited: true, code: 0, signal: 0 }
+        assert C.session_pid(s) > 0
+        assert C.session_write(s, lit(b"late"), 4) == ffi.TERMY_OK
+        C.session_free(s)
+    }
+}
+
+test "reports signals" {
+    if false { link(); hooks() }
+    provide { C, Mem, std.Unsafe, Hooks, std.sys.Clock.Live } {
+        let (s, _) = spawn(["/bin/sh", "-c", "kill -9 $$$$"], [], .None)
+        wait_exit(s)
+        let st = out<ffi.TermyExitStatus>()
+        assert C.session_exit_status(s, .Some(st)) == ffi.TERMY_OK
+        assert st.read() == ffi.TermyExitStatus { exited: true, code: -1, signal: 9 }
+        C.session_free(s)
+    }
+}
+
+test "writes reach the program and resize reflows" {
+    if false { link(); hooks() }
+    provide { C, Mem, std.Unsafe, Hooks, std.sys.Clock.Live } {
+        let (s, _) = spawn(["/bin/cat"], [], .None)
+        let st = out<ffi.TermyExitStatus>()
+        st.write(ffi.TermyExitStatus { exited: true, code: 5, signal: 5 })
+        assert C.session_is_alive(s)
+        assert C.session_exit_status(s, .Some(st)) == ffi.TERMY_OK
+        assert st.read() == ffi.TermyExitStatus { exited: false, code: 0, signal: 0 }
+        assert C.session_write(s, lit(b"abc\n"), 4) == ffi.TERMY_OK
+        let polls: u64 = 0
+        while !session_text(s).contains("abc\nabc") {
+            polls += 1
+            assert polls < POLLS
+            std.sys.Clock.sleep(std.time.millis(POLL))
+        }
+        assert C.session_resize(s, 0, 5, 0, 0) == ffi.TERMY_ERR_INVALID
+        assert C.session_resize(s, 20, 3, 200, 60) == ffi.TERMY_OK
+        assert C.session_write(s, lit(b"stty size\n"), 0) == ffi.TERMY_OK
+        C.session_free(s)
+    }
+}
+
+@c_fn("termy_ffi_tests_nop")
+pub fn nop(_t: u64, _data: Option<std.ffi.Ptr<u8>>) {}
+
+/// `[session, with_terminal, resize, write, cols, title kind, title length, bell kind, end kind]`
+@c_fn("termy_ffi_tests_reenter")
+pub fn reenter(t: u64, data: Option<std.ffi.Ptr<u8>>) {
+    provide { C, Mem, std.Unsafe, Hooks } {
+        let s = field(data, 0).read()
+        field(data, 1).write(C.session_with_terminal(s, .Some(Hooks.nop()), .None).to_u64())
+        field(data, 2).write(C.session_resize(s, 10, 10, 0, 0).to_u64())
+        field(data, 3).write(C.session_write(s, lit(b"x"), 0).to_u64())
+        C.session_free(s)
+        C.terminal_free(t)
+        field(data, 4).write(C.terminal_cols(t).to_u64())
+        let title = next(t)
+        field(data, 5).write(title.kind.to_u64())
+        field(data, 6).write(if data_is(title, "t1") { 1 } else { 0 })
+        field(data, 7).write(next(t).kind.to_u64())
+        field(data, 8).write(next(t).kind.to_u64())
+    }
+}
+
+priv fn data_is(ev: ffi.TermyEvent, want: str) -> bool needs { std.Unsafe } { data(ev) == want }
+
+test "callbacks cannot deadlock or free their session" {
+    if false { link(); hooks() }
+    provide { C, Mem, std.Unsafe, Hooks, std.sys.Clock.Live } {
+        let waker = array<u64>(2)
+        let (s, _) = spawn(["/bin/sh", "-c", "printf '\\033]2;t1\\007\\007'"], [], .Some(waker))
+        waker.write_at(1, s)
+        wait_exit(s)
+        wait_wake(waker)
+        let r = array<u64>(9)
+        r.write(s)
+        assert C.session_with_terminal(s, .Some(Hooks.reenter()), userdata(r)) == ffi.TERMY_OK
+        let busy = ffi.TERMY_ERR_BUSY.to_u64()
+        // The handle survived termy_terminal_free: it still has 40 columns.
+        assert read_all(std.ffi.Ptr.as_const(r), 9) == [
+            s, busy, busy, ffi.TERMY_OK.to_u64(), 40,
+            ffi.TERMY_EVENT_TITLE.to_u64(), 1, ffi.TERMY_EVENT_BELL.to_u64(), 0,
+        ]
+        assert C.session_with_terminal(s, .None, .None) == ffi.TERMY_ERR_NULL
+        waker.write_at(1, 0)
+        C.session_free(s)
+    }
+}
+
+/// `[terminal]`
+@c_fn("termy_ffi_tests_keep")
+pub fn keep(t: u64, data: Option<std.ffi.Ptr<u8>>) { provide { std.Unsafe } { field(data, 0).write(t) } }
+
+test "a kept session terminal fails outside the callback" {
+    if false { link(); hooks() }
+    provide { C, Mem, std.Unsafe, Hooks, std.sys.Clock.Live } {
+        let (s, _) = spawn(["/bin/sh", "-c", "printf hi; sleep 5"], [], .None)
+        let kept = out<u64>()
+        assert C.session_with_terminal(s, .Some(Hooks.keep()), userdata(kept)) == ffi.TERMY_OK
+        let t = kept.read()
+        assert t != 0
+        assert C.terminal_feed(t, lit(b"x"), 1) == ffi.TERMY_ERR_INVALID
+        assert last_error().contains("termy_session_with_terminal")
+        assert C.terminal_resize(t, 5, 5) == ffi.TERMY_ERR_INVALID
+        assert C.terminal_cols(t) == 0
+        assert C.terminal_row(t, 0, .Some(out<ffi.TermyRow>())) == ffi.TERMY_ERR_INVALID
+        assert next(t).kind == 0
+        assert C.terminal_read_output(t, .Some(array<u8>(8)), 8, .Some(out<u64>())) == ffi.TERMY_ERR_INVALID
+        assert C.terminal_clear_damage(t) == ffi.TERMY_ERR_INVALID
+        C.terminal_free(t)
+        assert C.session_with_terminal(s, .Some(Hooks.keep()), userdata(kept)) == ffi.TERMY_OK
+        assert kept.read() == t
+        C.session_free(s)
+    }
+}
+
+test "bad session arguments" {
+    if false { link(); hooks() }
+    provide { C, Mem, std.Unsafe, Hooks, std.sys.Clock.Live } {
+        let s = out<u64>()
+        assert C.session_new(0, .None, .None, .None, .None) == ffi.TERMY_ERR_NULL
+        let opts = out<ffi.TermySessionOptions>()
+        let given = std.Option.Some(std.ffi.Ptr.as_const(opts))
+        assert C.session_new(0, given, .None, .None, .Some(s)) == ffi.TERMY_ERR_INVALID
+        let o = opts.read()
+        o.cols = 10
+        o.rows = 2
+        o.env_len = 1
+        opts.write(o)
+        assert C.session_new(0, given, .None, .None, .Some(s)) == ffi.TERMY_ERR_NULL
+        let env = out<std.ffi.Ptr<u8>>()
+        env.write(ptr(b"NOEQUALS"))
+        o.env = std.ffi.Ptr.as_const(env)
+        opts.write(o)
+        assert C.session_new(0, given, .None, .None, .Some(s)) == ffi.TERMY_ERR_INVALID
+        o.env_len = 0
+        o.program = ptr(b"\xff")
+        opts.write(o)
+        assert C.session_new(0, given, .None, .None, .Some(s)) == ffi.TERMY_ERR_INVALID
+        assert s.read() == 0
+
+        assert C.session_with_terminal(0, .Some(Hooks.nop()), .None) == ffi.TERMY_ERR_NULL
+        assert C.session_write(0, .None, 0) == ffi.TERMY_ERR_NULL
+        assert C.session_resize(0, 1, 1, 0, 0) == ffi.TERMY_ERR_NULL
+        assert !C.session_is_alive(0)
+        assert C.session_pid(0) == 0
+        assert C.session_exit_status(0, .Some(out<ffi.TermyExitStatus>())) == ffi.TERMY_ERR_NULL
+        C.session_free(0)
+
+        let (live, _) = spawn(["/bin/cat"], [], .None)
+        assert C.session_write(live, .None, 1) == ffi.TERMY_ERR_NULL
+        assert C.session_exit_status(live, .None) == ffi.TERMY_ERR_NULL
+        C.session_free(live)
+    }
+}
+
+test "default options spawn the configured shell" {
+    if false { link(); hooks() }
+    provide { C, Mem, std.Unsafe, Hooks, std.sys.Clock.Live } {
+        let src = "[shell]\nprogram = \"/bin/sh\"\nargs = [\"-c\", \"printf cfg\"]\n"
+        let config = out<u64>()
+        let session = out<u64>()
+        let waker = array<u64>(2)
+        assert C.config_parse(lit(src), src.len(), .Some(config)) == ffi.TERMY_OK
+        assert C.session_new(config.read(), .None, .Some(Hooks.wake()), userdata(waker), .Some(session)) == ffi.TERMY_OK
+        C.config_free(config.read())
+        let s = session.read()
+        wait_exit(s)
+        assert session_text(s) == "cfg"
+        assert waker.read() > 0
+        C.session_free(s)
+    }
+}
+
+/// `[session, reentry result, length, bytes...]`, at most 1000 bytes.
+@c_fn("termy_ffi_tests_output")
+pub fn on_output(data: Option<std.ffi.Ptr<u8>>, bytes: [u8]) {
+    provide { C, std.Unsafe } {
+        let s = field(data, 0).read()
+        let raw = std.ffi.MutPtr.from_raw<u8>(engine.callback.handle(data) + 24)
+        let len = field(data, 2).read()
+        for i in 0..std.num.min(bytes.len(), 1000 - len) { raw.write_at(len + i, bytes[i]) }
+        field(data, 2).write(std.num.min(len + bytes.len(), 1000))
+        field(data, 1).write(C.session_set_output_tap(s, .None, .None).to_u64())
+        C.session_free(s)
+    }
+}
+
+test "the output tap sees raw bytes" {
+    if false { link(); hooks() }
+    provide { C, Mem, std.Unsafe, Hooks, std.sys.Clock.Live } {
+        let (s, _) = spawn(["/bin/sh", "-c", "read _; printf '\\033[1mraw\\033[m'"], [], .None)
+        let seen = array<u64>(128)
+        seen.write(s)
+        assert C.session_set_output_tap(s, .Some(Hooks.output()), userdata(seen)) == ffi.TERMY_OK
+        assert C.session_write(s, lit(b"\n"), 1) == ffi.TERMY_OK
+        wait_exit(s)
+        assert C.session_set_output_tap(s, .None, .None) == ffi.TERMY_OK
+        C.session_free(s)
+        assert seen.read_at(1) == ffi.TERMY_ERR_BUSY.to_u64()
+        assert text(std.ffi.Ptr.from_raw(seen.raw() + 24), seen.read_at(2)).contains("\x1b[1mraw\x1b[m")
+    }
+}

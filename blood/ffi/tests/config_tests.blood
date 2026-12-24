@@ -102,6 +102,7 @@ test "syntax errors and bad input" {
         assert C.config_parse(.None, 1, .Some(c)) == ffi.TERMY_ERR_NULL
         assert C.config_parse(lit(b""), 0, .None) == ffi.TERMY_ERR_NULL
         assert C.config_new_default(.None) == ffi.TERMY_ERR_NULL
+        assert C.config_load(.None) == ffi.TERMY_ERR_NULL
         assert C.config_load_file(.None, .Some(c)) == ffi.TERMY_ERR_NULL
         assert c.read() == 0
         assert C.config_font(0, .Some(out<ffi.TermyFontConfig>())) == ffi.TERMY_ERR_NULL
@@ -126,6 +127,10 @@ test "load file and default path" {
         let missing = dir.join("nope.toml")?
         assert C.config_load_file(lit(missing), .Some(c)) == ffi.TERMY_ERR_IO
         assert last_error().starts_with("cannot read config")
+
+        assert C.config_load(.Some(c)) == ffi.TERMY_OK
+        assert c.read() != 0
+        C.config_free(c.read())
 
         let len = out<u64>()
         let rc = C.config_default_path(.None, 0, .Some(len))

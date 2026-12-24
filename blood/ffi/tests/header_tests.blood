@@ -1,0 +1,774 @@
+/// Keeps `include/termy.h` in sync with the Blood side: every declared function is exported
+/// (and every export declared), every constant has the Blood value, and every struct has the
+/// same size, alignment and field offsets in C as in Blood.
+namespace ffi.tests
+
+/// The header without comments.
+priv fn code() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let src = header()?
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let start = std.text.find_from(src, "/*", at) ?? src.len()
+        out.push(src[at..start])
+        if start == src.len() { return out }
+        at = (std.text.find_from(src, "*/", start) ?? src.len() - 2) + 2
+    }
+}
+
+priv fn ident_char(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
+
+/// The end of the identifier that starts at `at`.
+priv fn ident_end(s: str, at: u64) -> u64 {
+    let end = at
+    while end < s.len() && ident_char(s.byte(end)) { end += 1 }
+    end
+}
+
+/// Lower-case `termy_*` identifiers directly followed by `(`: the declared functions.
+priv fn declared_functions() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let code = code()?
+    let names: Vec<str> = []
+    let at: u64 = 0
+    while at < code.len() {
+        let i = std.text.find_from(code, "termy_", at) ?? break
+        let end = ident_end(code, i)
+        at = end
+        if i > 0 && ident_char(code.byte(i - 1)) { continue }
+        if end < code.len() && code.byte(end) == '(' { names.push(code[i..end].clone()) }
+    }
+    sorted(names)
+}
+
+priv fn exported_functions() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let dir = "${root()?}blood/ffi"
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? {
+        if !entry.name.ends_with(".blood") { continue }
+        let src = std.sys.Fs.read_text("$dir/${entry.name}")?
+        let at: u64 = 0
+        while at < src.len() {
+            let i = std.text.find_from(src, "@export(\"termy_", at) ?? break
+            let end = ident_end(src, i + 9)
+            names.push(src[i + 9..end].clone())
+            at = end
+        }
+    }
+    sorted(names)
+}
+
+/// A `BTreeSet`: sorted, without repeats.
+priv fn sorted(names: Vec<str>) -> Vec<str> {
+    let all = names.clone()
+    all.sort()
+    all.dedup()
+    all
+}
+
+test "every function is declared, exported and linkable" {
+    provide { std.sys.Host } {
+        let declared = declared_functions()?
+        assert declared == exported_functions()?
+        assert declared.len() >= 60
+
+        let c = "#include \"termy.h\"\ntypedef void (*fn_t)(void);\nstatic const volatile fn_t fns[] = {\n"
+        for name in declared { c.push("  (fn_t)$name,\n") }
+        c.push("};\nint main(void) { for (size_t i = 0; i < sizeof fns / sizeof fns[0]; ++i) if (!fns[i]) return 1; return 0; }\n")
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let src = dir.join("fns.c")?
+        std.sys.Fs.write(src, std.bytes.of_str(c))?
+        let exe = dir.join("fns")?
+        compile("cc", "-std=c11", src, exe, true, dir.path())?
+        let _ = run(exe, [])?
+    }
+}
+
+/// Every constant, in the header's order.
+priv fn constants() -> Vec<(str, u64)> {
+    [
+        ("TERMY_ABI_VERSION", ffi.TERMY_ABI_VERSION.to_u64()),
+        ("TERMY_OK", ffi.TERMY_OK.to_u64()),
+        ("TERMY_ERR_NULL", ffi.TERMY_ERR_NULL.to_u64()),
+        ("TERMY_ERR_INVALID", ffi.TERMY_ERR_INVALID.to_u64()),
+        ("TERMY_ERR_BUFFER_TOO_SMALL", ffi.TERMY_ERR_BUFFER_TOO_SMALL.to_u64()),
+        ("TERMY_ERR_NOT_FOUND", ffi.TERMY_ERR_NOT_FOUND.to_u64()),
+        ("TERMY_ERR_IO", ffi.TERMY_ERR_IO.to_u64()),
+        ("TERMY_ERR_PARSE", ffi.TERMY_ERR_PARSE.to_u64()),
+        ("TERMY_ERR_BUSY", ffi.TERMY_ERR_BUSY.to_u64()),
+        ("TERMY_ERR_PANIC", ffi.TERMY_ERR_PANIC.to_u64()),
+        ("TERMY_CURSOR_BLOCK", ffi.TERMY_CURSOR_BLOCK.to_u64()),
+        ("TERMY_CURSOR_UNDERLINE", ffi.TERMY_CURSOR_UNDERLINE.to_u64()),
+        ("TERMY_CURSOR_BAR", ffi.TERMY_CURSOR_BAR.to_u64()),
+        ("TERMY_CLIPBOARD_READ_ALLOW", ffi.TERMY_CLIPBOARD_READ_ALLOW.to_u64()),
+        ("TERMY_CLIPBOARD_READ_ASK", ffi.TERMY_CLIPBOARD_READ_ASK.to_u64()),
+        ("TERMY_CLIPBOARD_READ_DENY", ffi.TERMY_CLIPBOARD_READ_DENY.to_u64()),
+        ("TERMY_COLOR_SCHEME_DARK", ffi.TERMY_COLOR_SCHEME_DARK.to_u64()),
+        ("TERMY_COLOR_SCHEME_LIGHT", ffi.TERMY_COLOR_SCHEME_LIGHT.to_u64()),
+        ("TERMY_EVENT_TITLE", ffi.TERMY_EVENT_TITLE.to_u64()),
+        ("TERMY_EVENT_BELL", ffi.TERMY_EVENT_BELL.to_u64()),
+        ("TERMY_EVENT_CLIPBOARD_STORE", ffi.TERMY_EVENT_CLIPBOARD_STORE.to_u64()),
+        ("TERMY_EVENT_CLIPBOARD_LOAD", ffi.TERMY_EVENT_CLIPBOARD_LOAD.to_u64()),
+        ("TERMY_EVENT_CWD", ffi.TERMY_EVENT_CWD.to_u64()),
+        ("TERMY_EVENT_NOTIFICATION", ffi.TERMY_EVENT_NOTIFICATION.to_u64()),
+        ("TERMY_EVENT_RESIZE_REQUEST", ffi.TERMY_EVENT_RESIZE_REQUEST.to_u64()),
+        ("TERMY_EVENT_CLIPBOARD_READ_REQUEST", ffi.TERMY_EVENT_CLIPBOARD_READ_REQUEST.to_u64()),
+        ("TERMY_EVENT_PROGRAM_STATUS", ffi.TERMY_EVENT_PROGRAM_STATUS.to_u64()),
+        ("TERMY_EVENT_PROGRESS", ffi.TERMY_EVENT_PROGRESS.to_u64()),
+        ("TERMY_EVENT_POINTER_SHAPE", ffi.TERMY_EVENT_POINTER_SHAPE.to_u64()),
+        ("TERMY_EVENT_DESKTOP_NOTIFICATION", ffi.TERMY_EVENT_DESKTOP_NOTIFICATION.to_u64()),
+        ("TERMY_EVENT_CLOSE_NOTIFICATION", ffi.TERMY_EVENT_CLOSE_NOTIFICATION.to_u64()),
+        ("TERMY_EVENT_NOTIFICATIONS_ALIVE", ffi.TERMY_EVENT_NOTIFICATIONS_ALIVE.to_u64()),
+        ("TERMY_EVENT_WINDOW_OP", ffi.TERMY_EVENT_WINDOW_OP.to_u64()),
+        ("TERMY_EVENT_USER_VAR", ffi.TERMY_EVENT_USER_VAR.to_u64()),
+        ("TERMY_EVENT_REMOTE_HOST", ffi.TERMY_EVENT_REMOTE_HOST.to_u64()),
+        ("TERMY_EVENT_ATTENTION", ffi.TERMY_EVENT_ATTENTION.to_u64()),
+        ("TERMY_EVENT_BADGE", ffi.TERMY_EVENT_BADGE.to_u64()),
+        ("TERMY_EVENT_FONT_CHANGE", ffi.TERMY_EVENT_FONT_CHANGE.to_u64()),
+        ("TERMY_EVENT_LOG_FILE", ffi.TERMY_EVENT_LOG_FILE.to_u64()),
+        ("TERMY_EVENT_LOGGING", ffi.TERMY_EVENT_LOGGING.to_u64()),
+        ("TERMY_EVENT_APP_ID", ffi.TERMY_EVENT_APP_ID.to_u64()),
+        ("TERMY_EVENT_CLIPBOARD_WRITE", ffi.TERMY_EVENT_CLIPBOARD_WRITE.to_u64()),
+        ("TERMY_EVENT_CLIPBOARD_MIME_READ", ffi.TERMY_EVENT_CLIPBOARD_MIME_READ.to_u64()),
+        ("TERMY_EVENT_FILE_DOWNLOAD", ffi.TERMY_EVENT_FILE_DOWNLOAD.to_u64()),
+        ("TERMY_EVENT_TAB_COLOR", ffi.TERMY_EVENT_TAB_COLOR.to_u64()),
+        ("TERMY_EVENT_CONTEXTS", ffi.TERMY_EVENT_CONTEXTS.to_u64()),
+        ("TERMY_WINDOW_DEICONIFY", ffi.TERMY_WINDOW_DEICONIFY.to_u64()),
+        ("TERMY_WINDOW_ICONIFY", ffi.TERMY_WINDOW_ICONIFY.to_u64()),
+        ("TERMY_WINDOW_MOVE", ffi.TERMY_WINDOW_MOVE.to_u64()),
+        ("TERMY_WINDOW_RAISE", ffi.TERMY_WINDOW_RAISE.to_u64()),
+        ("TERMY_WINDOW_LOWER", ffi.TERMY_WINDOW_LOWER.to_u64()),
+        ("TERMY_WINDOW_RESTORE", ffi.TERMY_WINDOW_RESTORE.to_u64()),
+        ("TERMY_WINDOW_MAXIMIZE", ffi.TERMY_WINDOW_MAXIMIZE.to_u64()),
+        ("TERMY_WINDOW_MAXIMIZE_VERTICALLY", ffi.TERMY_WINDOW_MAXIMIZE_VERTICALLY.to_u64()),
+        ("TERMY_WINDOW_MAXIMIZE_HORIZONTALLY", ffi.TERMY_WINDOW_MAXIMIZE_HORIZONTALLY.to_u64()),
+        ("TERMY_WINDOW_FULL_SCREEN_EXIT", ffi.TERMY_WINDOW_FULL_SCREEN_EXIT.to_u64()),
+        ("TERMY_WINDOW_FULL_SCREEN_ENTER", ffi.TERMY_WINDOW_FULL_SCREEN_ENTER.to_u64()),
+        ("TERMY_WINDOW_FULL_SCREEN_TOGGLE", ffi.TERMY_WINDOW_FULL_SCREEN_TOGGLE.to_u64()),
+        ("TERMY_FONT_SET", ffi.TERMY_FONT_SET.to_u64()),
+        ("TERMY_FONT_STEP", ffi.TERMY_FONT_STEP.to_u64()),
+        ("TERMY_FONT_RESET", ffi.TERMY_FONT_RESET.to_u64()),
+        ("TERMY_URGENCY_LOW", ffi.TERMY_URGENCY_LOW.to_u64()),
+        ("TERMY_URGENCY_NORMAL", ffi.TERMY_URGENCY_NORMAL.to_u64()),
+        ("TERMY_URGENCY_CRITICAL", ffi.TERMY_URGENCY_CRITICAL.to_u64()),
+        ("TERMY_OCCASION_ALWAYS", ffi.TERMY_OCCASION_ALWAYS.to_u64()),
+        ("TERMY_OCCASION_UNFOCUSED", ffi.TERMY_OCCASION_UNFOCUSED.to_u64()),
+        ("TERMY_OCCASION_INVISIBLE", ffi.TERMY_OCCASION_INVISIBLE.to_u64()),
+        ("TERMY_CLIPBOARD_LOCATION_CLIPBOARD", ffi.TERMY_CLIPBOARD_LOCATION_CLIPBOARD.to_u64()),
+        ("TERMY_CLIPBOARD_LOCATION_PRIMARY", ffi.TERMY_CLIPBOARD_LOCATION_PRIMARY.to_u64()),
+        ("TERMY_CLIPBOARD_DENIED", ffi.TERMY_CLIPBOARD_DENIED.to_u64()),
+        ("TERMY_CLIPBOARD_UNAVAILABLE", ffi.TERMY_CLIPBOARD_UNAVAILABLE.to_u64()),
+        ("TERMY_CLIPBOARD_BUSY", ffi.TERMY_CLIPBOARD_BUSY.to_u64()),
+        ("TERMY_CLIPBOARD_IO", ffi.TERMY_CLIPBOARD_IO.to_u64()),
+        ("TERMY_POINTER_HIDE_NEVER", ffi.TERMY_POINTER_HIDE_NEVER.to_u64()),
+        ("TERMY_POINTER_HIDE_UNLESS_TRACKING", ffi.TERMY_POINTER_HIDE_UNLESS_TRACKING.to_u64()),
+        ("TERMY_POINTER_HIDE_ALWAYS", ffi.TERMY_POINTER_HIDE_ALWAYS.to_u64()),
+        ("TERMY_POINTER_HIDE_EVEN_OUTSIDE", ffi.TERMY_POINTER_HIDE_EVEN_OUTSIDE.to_u64()),
+        ("TERMY_PROGRESS_NONE", ffi.TERMY_PROGRESS_NONE.to_u64()),
+        ("TERMY_PROGRESS_NORMAL", ffi.TERMY_PROGRESS_NORMAL.to_u64()),
+        ("TERMY_PROGRESS_ERROR", ffi.TERMY_PROGRESS_ERROR.to_u64()),
+        ("TERMY_PROGRESS_INDETERMINATE", ffi.TERMY_PROGRESS_INDETERMINATE.to_u64()),
+        ("TERMY_PROGRESS_PAUSED", ffi.TERMY_PROGRESS_PAUSED.to_u64()),
+        ("TERMY_STATUS_IDLE", ffi.TERMY_STATUS_IDLE.to_u64()),
+        ("TERMY_STATUS_WORKING", ffi.TERMY_STATUS_WORKING.to_u64()),
+        ("TERMY_STATUS_DONE", ffi.TERMY_STATUS_DONE.to_u64()),
+        ("TERMY_STATUS_BLOCKED", ffi.TERMY_STATUS_BLOCKED.to_u64()),
+        ("TERMY_STATUS_ERROR", ffi.TERMY_STATUS_ERROR.to_u64()),
+        ("TERMY_BLOCKED_NONE", ffi.TERMY_BLOCKED_NONE.to_u64()),
+        ("TERMY_BLOCKED_PERMISSION", ffi.TERMY_BLOCKED_PERMISSION.to_u64()),
+        ("TERMY_BLOCKED_QUESTION", ffi.TERMY_BLOCKED_QUESTION.to_u64()),
+        ("TERMY_BLOCKED_AUTH", ffi.TERMY_BLOCKED_AUTH.to_u64()),
+        ("TERMY_MARK_PROMPT", ffi.TERMY_MARK_PROMPT.to_u64()),
+        ("TERMY_MARK_INPUT", ffi.TERMY_MARK_INPUT.to_u64()),
+        ("TERMY_MARK_OUTPUT", ffi.TERMY_MARK_OUTPUT.to_u64()),
+        ("TERMY_MARK_DONE", ffi.TERMY_MARK_DONE.to_u64()),
+        ("TERMY_MARK_DONE_AT_START", ffi.TERMY_MARK_DONE_AT_START.to_u64()),
+        ("TERMY_MARK_CONTINUATION", ffi.TERMY_MARK_CONTINUATION.to_u64()),
+        ("TERMY_MARK_BOOKMARK", ffi.TERMY_MARK_BOOKMARK.to_u64()),
+        ("TERMY_CONTEXT_UNKNOWN", ffi.TERMY_CONTEXT_UNKNOWN.to_u64()),
+        ("TERMY_CONTEXT_BOOT", ffi.TERMY_CONTEXT_BOOT.to_u64()),
+        ("TERMY_CONTEXT_CONTAINER", ffi.TERMY_CONTEXT_CONTAINER.to_u64()),
+        ("TERMY_CONTEXT_VM", ffi.TERMY_CONTEXT_VM.to_u64()),
+        ("TERMY_CONTEXT_ELEVATE", ffi.TERMY_CONTEXT_ELEVATE.to_u64()),
+        ("TERMY_CONTEXT_CHPRIV", ffi.TERMY_CONTEXT_CHPRIV.to_u64()),
+        ("TERMY_CONTEXT_SUBCONTEXT", ffi.TERMY_CONTEXT_SUBCONTEXT.to_u64()),
+        ("TERMY_CONTEXT_REMOTE", ffi.TERMY_CONTEXT_REMOTE.to_u64()),
+        ("TERMY_CONTEXT_SHELL", ffi.TERMY_CONTEXT_SHELL.to_u64()),
+        ("TERMY_CONTEXT_COMMAND", ffi.TERMY_CONTEXT_COMMAND.to_u64()),
+        ("TERMY_CONTEXT_APP", ffi.TERMY_CONTEXT_APP.to_u64()),
+        ("TERMY_CONTEXT_SERVICE", ffi.TERMY_CONTEXT_SERVICE.to_u64()),
+        ("TERMY_CONTEXT_SESSION", ffi.TERMY_CONTEXT_SESSION.to_u64()),
+        ("TERMY_CELL_WIDE", ffi.TERMY_CELL_WIDE.to_u64()),
+        ("TERMY_CELL_WIDE_SPACER", ffi.TERMY_CELL_WIDE_SPACER.to_u64()),
+        ("TERMY_CELL_WRAP_SPACER", ffi.TERMY_CELL_WRAP_SPACER.to_u64()),
+        ("TERMY_CELL_GRAPHEME", ffi.TERMY_CELL_GRAPHEME.to_u64()),
+        ("TERMY_CELL_HYPERLINK", ffi.TERMY_CELL_HYPERLINK.to_u64()),
+        ("TERMY_CELL_PROTECTED", ffi.TERMY_CELL_PROTECTED.to_u64()),
+        ("TERMY_LINE_SINGLE", ffi.TERMY_LINE_SINGLE.to_u64()),
+        ("TERMY_LINE_DOUBLE_WIDTH", ffi.TERMY_LINE_DOUBLE_WIDTH.to_u64()),
+        ("TERMY_LINE_DOUBLE_HEIGHT_TOP", ffi.TERMY_LINE_DOUBLE_HEIGHT_TOP.to_u64()),
+        ("TERMY_LINE_DOUBLE_HEIGHT_BOTTOM", ffi.TERMY_LINE_DOUBLE_HEIGHT_BOTTOM.to_u64()),
+        ("TERMY_COLOR_DEFAULT", ffi.TERMY_COLOR_DEFAULT.to_u64()),
+        ("TERMY_COLOR_INDEXED", ffi.TERMY_COLOR_INDEXED.to_u64()),
+        ("TERMY_COLOR_RGB", ffi.TERMY_COLOR_RGB.to_u64()),
+        ("TERMY_ATTR_BOLD", ffi.TERMY_ATTR_BOLD.to_u64()),
+        ("TERMY_ATTR_FAINT", ffi.TERMY_ATTR_FAINT.to_u64()),
+        ("TERMY_ATTR_ITALIC", ffi.TERMY_ATTR_ITALIC.to_u64()),
+        ("TERMY_ATTR_BLINK", ffi.TERMY_ATTR_BLINK.to_u64()),
+        ("TERMY_ATTR_INVERSE", ffi.TERMY_ATTR_INVERSE.to_u64()),
+        ("TERMY_ATTR_INVISIBLE", ffi.TERMY_ATTR_INVISIBLE.to_u64()),
+        ("TERMY_ATTR_STRIKE", ffi.TERMY_ATTR_STRIKE.to_u64()),
+        ("TERMY_ATTR_OVERLINE", ffi.TERMY_ATTR_OVERLINE.to_u64()),
+        ("TERMY_UNDERLINE_NONE", ffi.TERMY_UNDERLINE_NONE.to_u64()),
+        ("TERMY_UNDERLINE_SINGLE", ffi.TERMY_UNDERLINE_SINGLE.to_u64()),
+        ("TERMY_UNDERLINE_DOUBLE", ffi.TERMY_UNDERLINE_DOUBLE.to_u64()),
+        ("TERMY_UNDERLINE_CURLY", ffi.TERMY_UNDERLINE_CURLY.to_u64()),
+        ("TERMY_UNDERLINE_DOTTED", ffi.TERMY_UNDERLINE_DOTTED.to_u64()),
+        ("TERMY_UNDERLINE_DASHED", ffi.TERMY_UNDERLINE_DASHED.to_u64()),
+        ("TERMY_COLOR_CURSOR_TEXT", ffi.TERMY_COLOR_CURSOR_TEXT.to_u64()),
+        ("TERMY_COLOR_SELECTION_BACKGROUND", ffi.TERMY_COLOR_SELECTION_BACKGROUND.to_u64()),
+        ("TERMY_COLOR_SELECTION_FOREGROUND", ffi.TERMY_COLOR_SELECTION_FOREGROUND.to_u64()),
+        ("TERMY_COLOR_VISUAL_BELL", ffi.TERMY_COLOR_VISUAL_BELL.to_u64()),
+        ("TERMY_COLOR_SPECIAL_BOLD", ffi.TERMY_COLOR_SPECIAL_BOLD.to_u64()),
+        ("TERMY_COLOR_SPECIAL_UNDERLINE", ffi.TERMY_COLOR_SPECIAL_UNDERLINE.to_u64()),
+        ("TERMY_COLOR_SPECIAL_BLINK", ffi.TERMY_COLOR_SPECIAL_BLINK.to_u64()),
+        ("TERMY_COLOR_SPECIAL_REVERSE", ffi.TERMY_COLOR_SPECIAL_REVERSE.to_u64()),
+        ("TERMY_COLOR_SPECIAL_ITALIC", ffi.TERMY_COLOR_SPECIAL_ITALIC.to_u64()),
+        ("TERMY_SELECTION_NONE", ffi.TERMY_SELECTION_NONE.to_u64()),
+        ("TERMY_SELECTION_SIMPLE", ffi.TERMY_SELECTION_SIMPLE.to_u64()),
+        ("TERMY_SELECTION_WORD", ffi.TERMY_SELECTION_WORD.to_u64()),
+        ("TERMY_SELECTION_LINE", ffi.TERMY_SELECTION_LINE.to_u64()),
+        ("TERMY_SELECTION_BLOCK", ffi.TERMY_SELECTION_BLOCK.to_u64()),
+        ("TERMY_VISUAL_RTL", ffi.TERMY_VISUAL_RTL.to_u64()),
+        ("TERMY_VISUAL_MIRRORED", ffi.TERMY_VISUAL_MIRRORED.to_u64()),
+        ("TERMY_DETECT_URLS", ffi.TERMY_DETECT_URLS.to_u64()),
+        ("TERMY_DETECT_PATHS", ffi.TERMY_DETECT_PATHS.to_u64()),
+        ("TERMY_DETECTED_URL", ffi.TERMY_DETECTED_URL.to_u64()),
+        ("TERMY_DETECTED_PATH", ffi.TERMY_DETECTED_PATH.to_u64()),
+        ("TERMY_SEARCH_CASE_SENSITIVE", ffi.TERMY_SEARCH_CASE_SENSITIVE.to_u64()),
+        ("TERMY_SEARCH_CASE_INSENSITIVE", ffi.TERMY_SEARCH_CASE_INSENSITIVE.to_u64()),
+        ("TERMY_SEARCH_CASE_SMART", ffi.TERMY_SEARCH_CASE_SMART.to_u64()),
+        ("TERMY_SEARCH_FORWARD", ffi.TERMY_SEARCH_FORWARD.to_u64()),
+        ("TERMY_SEARCH_BACKWARD", ffi.TERMY_SEARCH_BACKWARD.to_u64()),
+        ("TERMY_MOUSE_MODE_NONE", ffi.TERMY_MOUSE_MODE_NONE.to_u64()),
+        ("TERMY_MOUSE_MODE_X10", ffi.TERMY_MOUSE_MODE_X10.to_u64()),
+        ("TERMY_MOUSE_MODE_NORMAL", ffi.TERMY_MOUSE_MODE_NORMAL.to_u64()),
+        ("TERMY_MOUSE_MODE_BUTTON_EVENT", ffi.TERMY_MOUSE_MODE_BUTTON_EVENT.to_u64()),
+        ("TERMY_MOUSE_MODE_ANY_EVENT", ffi.TERMY_MOUSE_MODE_ANY_EVENT.to_u64()),
+        ("TERMY_MOUSE_ENCODING_X10", ffi.TERMY_MOUSE_ENCODING_X10.to_u64()),
+        ("TERMY_MOUSE_ENCODING_SGR", ffi.TERMY_MOUSE_ENCODING_SGR.to_u64()),
+        ("TERMY_MOUSE_ENCODING_URXVT", ffi.TERMY_MOUSE_ENCODING_URXVT.to_u64()),
+        ("TERMY_MOUSE_ENCODING_UTF8", ffi.TERMY_MOUSE_ENCODING_UTF8.to_u64()),
+        ("TERMY_MOUSE_ENCODING_SGR_PIXELS", ffi.TERMY_MOUSE_ENCODING_SGR_PIXELS.to_u64()),
+        ("TERMY_KITTY_DISAMBIGUATE", ffi.TERMY_KITTY_DISAMBIGUATE.to_u64()),
+        ("TERMY_KITTY_REPORT_EVENT_TYPES", ffi.TERMY_KITTY_REPORT_EVENT_TYPES.to_u64()),
+        ("TERMY_KITTY_REPORT_ALTERNATE_KEYS", ffi.TERMY_KITTY_REPORT_ALTERNATE_KEYS.to_u64()),
+        ("TERMY_KITTY_REPORT_ALL_KEYS", ffi.TERMY_KITTY_REPORT_ALL_KEYS.to_u64()),
+        ("TERMY_KITTY_REPORT_ASSOCIATED_TEXT", ffi.TERMY_KITTY_REPORT_ASSOCIATED_TEXT.to_u64()),
+        ("TERMY_KEY_CHAR", ffi.TERMY_KEY_CHAR.to_u64()),
+        ("TERMY_KEY_ENTER", ffi.TERMY_KEY_ENTER.to_u64()),
+        ("TERMY_KEY_TAB", ffi.TERMY_KEY_TAB.to_u64()),
+        ("TERMY_KEY_BACKSPACE", ffi.TERMY_KEY_BACKSPACE.to_u64()),
+        ("TERMY_KEY_ESCAPE", ffi.TERMY_KEY_ESCAPE.to_u64()),
+        ("TERMY_KEY_UP", ffi.TERMY_KEY_UP.to_u64()),
+        ("TERMY_KEY_DOWN", ffi.TERMY_KEY_DOWN.to_u64()),
+        ("TERMY_KEY_LEFT", ffi.TERMY_KEY_LEFT.to_u64()),
+        ("TERMY_KEY_RIGHT", ffi.TERMY_KEY_RIGHT.to_u64()),
+        ("TERMY_KEY_HOME", ffi.TERMY_KEY_HOME.to_u64()),
+        ("TERMY_KEY_END", ffi.TERMY_KEY_END.to_u64()),
+        ("TERMY_KEY_PAGE_UP", ffi.TERMY_KEY_PAGE_UP.to_u64()),
+        ("TERMY_KEY_PAGE_DOWN", ffi.TERMY_KEY_PAGE_DOWN.to_u64()),
+        ("TERMY_KEY_INSERT", ffi.TERMY_KEY_INSERT.to_u64()),
+        ("TERMY_KEY_DELETE", ffi.TERMY_KEY_DELETE.to_u64()),
+        ("TERMY_KEY_CAPS_LOCK", ffi.TERMY_KEY_CAPS_LOCK.to_u64()),
+        ("TERMY_KEY_SCROLL_LOCK", ffi.TERMY_KEY_SCROLL_LOCK.to_u64()),
+        ("TERMY_KEY_NUM_LOCK", ffi.TERMY_KEY_NUM_LOCK.to_u64()),
+        ("TERMY_KEY_PRINT_SCREEN", ffi.TERMY_KEY_PRINT_SCREEN.to_u64()),
+        ("TERMY_KEY_PAUSE", ffi.TERMY_KEY_PAUSE.to_u64()),
+        ("TERMY_KEY_MENU", ffi.TERMY_KEY_MENU.to_u64()),
+        ("TERMY_KEY_F1", ffi.TERMY_KEY_F1.to_u64()),
+        ("TERMY_KEY_F35", ffi.TERMY_KEY_F35.to_u64()),
+        ("TERMY_KEY_KP_0", ffi.TERMY_KEY_KP_0.to_u64()),
+        ("TERMY_KEY_KP_1", ffi.TERMY_KEY_KP_1.to_u64()),
+        ("TERMY_KEY_KP_2", ffi.TERMY_KEY_KP_2.to_u64()),
+        ("TERMY_KEY_KP_3", ffi.TERMY_KEY_KP_3.to_u64()),
+        ("TERMY_KEY_KP_4", ffi.TERMY_KEY_KP_4.to_u64()),
+        ("TERMY_KEY_KP_5", ffi.TERMY_KEY_KP_5.to_u64()),
+        ("TERMY_KEY_KP_6", ffi.TERMY_KEY_KP_6.to_u64()),
+        ("TERMY_KEY_KP_7", ffi.TERMY_KEY_KP_7.to_u64()),
+        ("TERMY_KEY_KP_8", ffi.TERMY_KEY_KP_8.to_u64()),
+        ("TERMY_KEY_KP_9", ffi.TERMY_KEY_KP_9.to_u64()),
+        ("TERMY_KEY_KP_DECIMAL", ffi.TERMY_KEY_KP_DECIMAL.to_u64()),
+        ("TERMY_KEY_KP_DIVIDE", ffi.TERMY_KEY_KP_DIVIDE.to_u64()),
+        ("TERMY_KEY_KP_MULTIPLY", ffi.TERMY_KEY_KP_MULTIPLY.to_u64()),
+        ("TERMY_KEY_KP_SUBTRACT", ffi.TERMY_KEY_KP_SUBTRACT.to_u64()),
+        ("TERMY_KEY_KP_ADD", ffi.TERMY_KEY_KP_ADD.to_u64()),
+        ("TERMY_KEY_KP_ENTER", ffi.TERMY_KEY_KP_ENTER.to_u64()),
+        ("TERMY_KEY_KP_EQUAL", ffi.TERMY_KEY_KP_EQUAL.to_u64()),
+        ("TERMY_KEY_KP_SEPARATOR", ffi.TERMY_KEY_KP_SEPARATOR.to_u64()),
+        ("TERMY_KEY_KP_LEFT", ffi.TERMY_KEY_KP_LEFT.to_u64()),
+        ("TERMY_KEY_KP_RIGHT", ffi.TERMY_KEY_KP_RIGHT.to_u64()),
+        ("TERMY_KEY_KP_UP", ffi.TERMY_KEY_KP_UP.to_u64()),
+        ("TERMY_KEY_KP_DOWN", ffi.TERMY_KEY_KP_DOWN.to_u64()),
+        ("TERMY_KEY_KP_PAGE_UP", ffi.TERMY_KEY_KP_PAGE_UP.to_u64()),
+        ("TERMY_KEY_KP_PAGE_DOWN", ffi.TERMY_KEY_KP_PAGE_DOWN.to_u64()),
+        ("TERMY_KEY_KP_HOME", ffi.TERMY_KEY_KP_HOME.to_u64()),
+        ("TERMY_KEY_KP_END", ffi.TERMY_KEY_KP_END.to_u64()),
+        ("TERMY_KEY_KP_INSERT", ffi.TERMY_KEY_KP_INSERT.to_u64()),
+        ("TERMY_KEY_KP_DELETE", ffi.TERMY_KEY_KP_DELETE.to_u64()),
+        ("TERMY_KEY_KP_BEGIN", ffi.TERMY_KEY_KP_BEGIN.to_u64()),
+        ("TERMY_KEY_LEFT_SHIFT", ffi.TERMY_KEY_LEFT_SHIFT.to_u64()),
+        ("TERMY_KEY_LEFT_CONTROL", ffi.TERMY_KEY_LEFT_CONTROL.to_u64()),
+        ("TERMY_KEY_LEFT_ALT", ffi.TERMY_KEY_LEFT_ALT.to_u64()),
+        ("TERMY_KEY_LEFT_SUPER", ffi.TERMY_KEY_LEFT_SUPER.to_u64()),
+        ("TERMY_KEY_RIGHT_SHIFT", ffi.TERMY_KEY_RIGHT_SHIFT.to_u64()),
+        ("TERMY_KEY_RIGHT_CONTROL", ffi.TERMY_KEY_RIGHT_CONTROL.to_u64()),
+        ("TERMY_KEY_RIGHT_ALT", ffi.TERMY_KEY_RIGHT_ALT.to_u64()),
+        ("TERMY_KEY_RIGHT_SUPER", ffi.TERMY_KEY_RIGHT_SUPER.to_u64()),
+        ("TERMY_MOD_SHIFT", ffi.TERMY_MOD_SHIFT.to_u64()),
+        ("TERMY_MOD_ALT", ffi.TERMY_MOD_ALT.to_u64()),
+        ("TERMY_MOD_CTRL", ffi.TERMY_MOD_CTRL.to_u64()),
+        ("TERMY_MOD_SUPER", ffi.TERMY_MOD_SUPER.to_u64()),
+        ("TERMY_MOD_CAPS_LOCK", ffi.TERMY_MOD_CAPS_LOCK.to_u64()),
+        ("TERMY_MOD_NUM_LOCK", ffi.TERMY_MOD_NUM_LOCK.to_u64()),
+        ("TERMY_KEY_PRESS", ffi.TERMY_KEY_PRESS.to_u64()),
+        ("TERMY_KEY_REPEAT", ffi.TERMY_KEY_REPEAT.to_u64()),
+        ("TERMY_KEY_RELEASE", ffi.TERMY_KEY_RELEASE.to_u64()),
+        ("TERMY_MOUSE_PRESS", ffi.TERMY_MOUSE_PRESS.to_u64()),
+        ("TERMY_MOUSE_RELEASE", ffi.TERMY_MOUSE_RELEASE.to_u64()),
+        ("TERMY_MOUSE_MOTION", ffi.TERMY_MOUSE_MOTION.to_u64()),
+        ("TERMY_MOUSE_BUTTON_NONE", ffi.TERMY_MOUSE_BUTTON_NONE.to_u64()),
+        ("TERMY_MOUSE_BUTTON_LEFT", ffi.TERMY_MOUSE_BUTTON_LEFT.to_u64()),
+        ("TERMY_MOUSE_BUTTON_MIDDLE", ffi.TERMY_MOUSE_BUTTON_MIDDLE.to_u64()),
+        ("TERMY_MOUSE_BUTTON_RIGHT", ffi.TERMY_MOUSE_BUTTON_RIGHT.to_u64()),
+        ("TERMY_MOUSE_BUTTON_WHEEL_UP", ffi.TERMY_MOUSE_BUTTON_WHEEL_UP.to_u64()),
+        ("TERMY_MOUSE_BUTTON_WHEEL_DOWN", ffi.TERMY_MOUSE_BUTTON_WHEEL_DOWN.to_u64()),
+        ("TERMY_MOUSE_BUTTON_WHEEL_LEFT", ffi.TERMY_MOUSE_BUTTON_WHEEL_LEFT.to_u64()),
+        ("TERMY_MOUSE_BUTTON_WHEEL_RIGHT", ffi.TERMY_MOUSE_BUTTON_WHEEL_RIGHT.to_u64()),
+        ("TERMY_MOUSE_BUTTON_BACK", ffi.TERMY_MOUSE_BUTTON_BACK.to_u64()),
+        ("TERMY_MOUSE_BUTTON_FORWARD", ffi.TERMY_MOUSE_BUTTON_FORWARD.to_u64()),
+        ("TERMY_MOUSE_BUTTON_10", ffi.TERMY_MOUSE_BUTTON_10.to_u64()),
+        ("TERMY_MOUSE_BUTTON_11", ffi.TERMY_MOUSE_BUTTON_11.to_u64()),
+    ]
+}
+
+/// The `#define TERMY_* value` lines of the header.
+priv fn defines() -> Vec<(str, u64)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<(str, u64)> = []
+    for line in code()?.split("\n") {
+        let words = [w.clone() for w in line.split(" ") if !w.is_empty()]
+        if words.len() != 3 || words[0] != "#define" || !words[1].starts_with("TERMY_") || words[1].contains("(") { continue }
+        out.push((words[1].clone(), number(words[2]) ?? std.u64.MAX))
+    }
+    out
+}
+
+priv fn number(s: str) -> Option<u64> {
+    let hex = s.starts_with("0x")
+    let n: u64 = 0
+    let from: u64 = if hex { 2 } else { 0 }
+    for i in from..s.len() {
+        let c = std.text.ascii_lower(s.byte(i))
+        if !(if hex { std.text.is_ascii_hexdigit(c) } else { std.text.is_ascii_digit(c) }) { return .None }
+        n = n * (if hex { 16 } else { 10 }) + (if c <= '9' { c - '0' } else { c - 'a' + 10 }).to_u64()
+    }
+    .Some(n)
+}
+
+test "constants match" {
+    provide { std.sys.Host } {
+        let want = constants()
+        let got = defines()?
+        assert got.len() == want.len()
+        for i in 0..got.len() { assert got[i] == want[i] }
+    }
+}
+
+struct Layout { c: str, size: u64, align: u64, fields: Vec<(str, u64)> }
+
+priv fn layout<T>(c: str, fields: Vec<(str, u64)>) -> Layout {
+    Layout { c: c.clone(), size: std.mem.size_of<T>(), align: std.mem.align_of<T>(), fields: fields.clone() }
+}
+
+/// `offset_of!`: the first byte of a zeroed `T` that `set`, which writes one field, changes.
+priv fn offset<T: std.Copy>(set: (mut T) -> ()) -> u64 needs { Mem, std.Unsafe } {
+    let p = out<T>()
+    let v = p.read()
+    set(mut v)
+    p.write(move v)
+    let at: u64 = 0
+    while at < std.mem.size_of<T>() && std.ffi.Ptr.from_raw<u8>(p.raw() + at).read() == 0 { at += 1 }
+    at
+}
+
+/// Every type of the header, with the fields of the structs.
+priv fn layouts() -> Vec<Layout> needs { Mem, std.Unsafe } {
+    let all: Vec<Layout> = []
+    all.push(layout<u32>("termy_result_t", []))
+    all.push(layout<u32>("termy_cursor_shape_t", []))
+    all.push(layout<u32>("termy_event_kind_t", []))
+    all.push(layout<u32>("termy_clipboard_read_t", []))
+    all.push(layout<ffi.TermyClipboardPolicy>("termy_clipboard_policy_t", [
+        ("read", offset<ffi.TermyClipboardPolicy>({ mut v => v.read = 1 })),
+        ("write", offset<ffi.TermyClipboardPolicy>({ mut v => v.write = true })),
+    ]))
+    all.push(layout<u8>("termy_line_size_t", []))
+    all.push(layout<u32>("termy_key_t", []))
+    all.push(layout<u32>("termy_mods_t", []))
+    all.push(layout<u32>("termy_key_action_t", []))
+    all.push(layout<u32>("termy_mouse_action_t", []))
+    all.push(layout<u32>("termy_mouse_button_t", []))
+    all.push(layout<u32>("termy_selection_mode_t", []))
+    all.push(layout<u32>("termy_search_case_t", []))
+    all.push(layout<u32>("termy_search_direction_t", []))
+    all.push(layout<u32>("termy_progress_state_t", []))
+    all.push(layout<u32>("termy_color_scheme_t", []))
+    all.push(layout<u32>("termy_color_key_t", []))
+    all.push(layout<u32>("termy_urgency_t", []))
+    all.push(layout<u32>("termy_occasion_t", []))
+    all.push(layout<u32>("termy_status_state_t", []))
+    all.push(layout<u32>("termy_blocked_kind_t", []))
+    all.push(layout<std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>>("termy_wake_fn", []))
+    all.push(layout<std.ffi.CFn<fn(u64, Option<std.ffi.Ptr<u8>>) -> ()>>("termy_terminal_fn", []))
+    all.push(layout<std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, [u8]) -> ()>>("termy_output_fn", []))
+    all.push(layout<ffi.TermyRgb>("termy_rgb_t", [
+        ("r", offset<ffi.TermyRgb>({ mut v => v.r = 1 })),
+        ("g", offset<ffi.TermyRgb>({ mut v => v.g = 1 })),
+        ("b", offset<ffi.TermyRgb>({ mut v => v.b = 1 })),
+    ]))
+    all.push(layout<ffi.TermyConfigWarning>("termy_config_warning_t", [
+        ("line", offset<ffi.TermyConfigWarning>({ mut v => v.line = 1 })),
+        ("col", offset<ffi.TermyConfigWarning>({ mut v => v.col = 1 })),
+        ("message", offset<ffi.TermyConfigWarning>({ mut v => v.message = std.ffi.Ptr.from_raw(1) })),
+        ("message_len", offset<ffi.TermyConfigWarning>({ mut v => v.message_len = 1 })),
+    ]))
+    all.push(layout<ffi.TermyFontConfig>("termy_font_config_t", [
+        ("family", offset<ffi.TermyFontConfig>({ mut v => v.family = std.ffi.Ptr.from_raw(1) })),
+        ("family_len", offset<ffi.TermyFontConfig>({ mut v => v.family_len = 1 })),
+        ("size", offset<ffi.TermyFontConfig>({ mut v => v.size = 1.1 })),
+        ("line_height", offset<ffi.TermyFontConfig>({ mut v => v.line_height = 1.1 })),
+    ]))
+    all.push(layout<ffi.TermyWindowConfig>("termy_window_config_t", [
+        ("padding_x", offset<ffi.TermyWindowConfig>({ mut v => v.padding_x = 1 })),
+        ("padding_y", offset<ffi.TermyWindowConfig>({ mut v => v.padding_y = 1 })),
+        ("opacity", offset<ffi.TermyWindowConfig>({ mut v => v.opacity = 1.1 })),
+    ]))
+    all.push(layout<ffi.TermyCursorConfig>("termy_cursor_config_t", [
+        ("shape", offset<ffi.TermyCursorConfig>({ mut v => v.shape = 1 })),
+        ("blink", offset<ffi.TermyCursorConfig>({ mut v => v.blink = true })),
+    ]))
+    all.push(layout<ffi.TermyLinksConfig>("termy_links_config_t", [
+        ("detect", offset<ffi.TermyLinksConfig>({ mut v => v.detect = 1 })),
+        ("open_modifier", offset<ffi.TermyLinksConfig>({ mut v => v.open_modifier = 1 })),
+        ("use_editor", offset<ffi.TermyLinksConfig>({ mut v => v.use_editor = true })),
+        ("editor", offset<ffi.TermyLinksConfig>({ mut v => v.editor = std.ffi.Ptr.from_raw(1) })),
+        ("editor_len", offset<ffi.TermyLinksConfig>({ mut v => v.editor_len = 1 })),
+    ]))
+    all.push(layout<ffi.TermyShellConfig>("termy_shell_config_t", [
+        ("program", offset<ffi.TermyShellConfig>({ mut v => v.program = std.ffi.Ptr.from_raw(1) })),
+        ("program_len", offset<ffi.TermyShellConfig>({ mut v => v.program_len = 1 })),
+        ("args_len", offset<ffi.TermyShellConfig>({ mut v => v.args_len = 1 })),
+        ("env_len", offset<ffi.TermyShellConfig>({ mut v => v.env_len = 1 })),
+    ]))
+    all.push(layout<ffi.TermyTheme>("termy_theme_t", [
+        ("foreground", offset<ffi.TermyTheme>({ mut v => v.foreground.r = 1 })),
+        ("background", offset<ffi.TermyTheme>({ mut v => v.background.r = 1 })),
+        ("cursor", offset<ffi.TermyTheme>({ mut v => v.cursor.r = 1 })),
+        ("selection", offset<ffi.TermyTheme>({ mut v => v.selection.r = 1 })),
+        ("palette", offset<ffi.TermyTheme>({ mut v => v.palette[0].r = 1 })),
+    ]))
+    all.push(layout<ffi.TermyCursor>("termy_cursor_t", [
+        ("x", offset<ffi.TermyCursor>({ mut v => v.x = 1 })),
+        ("y", offset<ffi.TermyCursor>({ mut v => v.y = 1 })),
+        ("shape", offset<ffi.TermyCursor>({ mut v => v.shape = 1 })),
+        ("visible", offset<ffi.TermyCursor>({ mut v => v.visible = true })),
+        ("blinking", offset<ffi.TermyCursor>({ mut v => v.blinking = true })),
+    ]))
+    all.push(layout<ffi.TermyEvent>("termy_event_t", [
+        ("kind", offset<ffi.TermyEvent>({ mut v => v.kind = 1 })),
+        ("selection", offset<ffi.TermyEvent>({ mut v => v.selection = 1 })),
+        ("cols", offset<ffi.TermyEvent>({ mut v => v.cols = 1 })),
+        ("rows", offset<ffi.TermyEvent>({ mut v => v.rows = 1 })),
+        ("data", offset<ffi.TermyEvent>({ mut v => v.data = std.ffi.Ptr.from_raw(1) })),
+        ("len", offset<ffi.TermyEvent>({ mut v => v.len = 1 })),
+    ]))
+    all.push(layout<ffi.TermyCell>("termy_cell_t", [
+        ("content", offset<ffi.TermyCell>({ mut v => v.content = 1 })),
+        ("style", offset<ffi.TermyCell>({ mut v => v.style = 1 })),
+        ("flags", offset<ffi.TermyCell>({ mut v => v.flags = 1 })),
+    ]))
+    all.push(layout<ffi.TermyRow>("termy_row_t", [
+        ("cells", offset<ffi.TermyRow>({ mut v => v.cells = std.ffi.Ptr.from_raw(1) })),
+        ("len", offset<ffi.TermyRow>({ mut v => v.len = 1 })),
+        ("cols", offset<ffi.TermyRow>({ mut v => v.cols = 1 })),
+        ("wrapped", offset<ffi.TermyRow>({ mut v => v.wrapped = true })),
+        ("line_size", offset<ffi.TermyRow>({ mut v => v.line_size = 1 })),
+    ]))
+    all.push(layout<ffi.TermyColor>("termy_color_t", [
+        ("tag", offset<ffi.TermyColor>({ mut v => v.tag = 1 })),
+        ("index", offset<ffi.TermyColor>({ mut v => v.index = 1 })),
+        ("rgb", offset<ffi.TermyColor>({ mut v => v.rgb.r = 1 })),
+    ]))
+    all.push(layout<ffi.TermyStyle>("termy_style_t", [
+        ("attrs", offset<ffi.TermyStyle>({ mut v => v.attrs = 1 })),
+        ("underline", offset<ffi.TermyStyle>({ mut v => v.underline = 1 })),
+        ("fg", offset<ffi.TermyStyle>({ mut v => v.fg.tag = 1 })),
+        ("bg", offset<ffi.TermyStyle>({ mut v => v.bg.tag = 1 })),
+        ("underline_color", offset<ffi.TermyStyle>({ mut v => v.underline_color.tag = 1 })),
+    ]))
+    all.push(layout<ffi.TermyRun>("termy_run_t", [
+        ("col", offset<ffi.TermyRun>({ mut v => v.col = 1 })),
+        ("width", offset<ffi.TermyRun>({ mut v => v.width = 1 })),
+        ("style", offset<ffi.TermyRun>({ mut v => v.style = 1 })),
+        ("text_offset", offset<ffi.TermyRun>({ mut v => v.text_offset = 1 })),
+        ("text_len", offset<ffi.TermyRun>({ mut v => v.text_len = 1 })),
+    ]))
+    all.push(layout<ffi.TermyPalette>("termy_palette_t", [
+        ("colors", offset<ffi.TermyPalette>({ mut v => v.colors[0].r = 1 })),
+        ("foreground", offset<ffi.TermyPalette>({ mut v => v.foreground.r = 1 })),
+        ("background", offset<ffi.TermyPalette>({ mut v => v.background.r = 1 })),
+        ("cursor", offset<ffi.TermyPalette>({ mut v => v.cursor.r = 1 })),
+        ("has_cursor", offset<ffi.TermyPalette>({ mut v => v.has_cursor = true })),
+    ]))
+    all.push(layout<ffi.TermyPoint>("termy_point_t", [
+        ("line", offset<ffi.TermyPoint>({ mut v => v.line = 1 })),
+        ("col", offset<ffi.TermyPoint>({ mut v => v.col = 1 })),
+    ]))
+    all.push(layout<ffi.TermyDetected>("termy_detected_t", [
+        ("start", offset<ffi.TermyDetected>({ mut v => v.start.line = 1 })),
+        ("end", offset<ffi.TermyDetected>({ mut v => v.end.line = 1 })),
+        ("kind", offset<ffi.TermyDetected>({ mut v => v.kind = 1 })),
+        ("line", offset<ffi.TermyDetected>({ mut v => v.line = 1 })),
+        ("column", offset<ffi.TermyDetected>({ mut v => v.column = 1 })),
+    ]))
+    all.push(layout<ffi.TermyMatch>("termy_match_t", [
+        ("start", offset<ffi.TermyMatch>({ mut v => v.start.line = 1 })),
+        ("end", offset<ffi.TermyMatch>({ mut v => v.end.line = 1 })),
+    ]))
+    all.push(layout<ffi.TermyInputModes>("termy_input_modes_t", [
+        ("app_cursor", offset<ffi.TermyInputModes>({ mut v => v.app_cursor = true })),
+        ("app_keypad", offset<ffi.TermyInputModes>({ mut v => v.app_keypad = true })),
+        ("bracketed_paste", offset<ffi.TermyInputModes>({ mut v => v.bracketed_paste = true })),
+        ("focus_events", offset<ffi.TermyInputModes>({ mut v => v.focus_events = true })),
+        ("alt_screen", offset<ffi.TermyInputModes>({ mut v => v.alt_screen = true })),
+        ("newline", offset<ffi.TermyInputModes>({ mut v => v.newline = true })),
+        ("mouse", offset<ffi.TermyInputModes>({ mut v => v.mouse = 1 })),
+        ("mouse_encoding", offset<ffi.TermyInputModes>({ mut v => v.mouse_encoding = 1 })),
+        ("kitty_flags", offset<ffi.TermyInputModes>({ mut v => v.kitty_flags = 1 })),
+        ("alternate_scroll", offset<ffi.TermyInputModes>({ mut v => v.alternate_scroll = true })),
+        ("mouse_shift", offset<ffi.TermyInputModes>({ mut v => v.mouse_shift = true })),
+        ("cell_width", offset<ffi.TermyInputModes>({ mut v => v.cell_width = 1 })),
+        ("cell_height", offset<ffi.TermyInputModes>({ mut v => v.cell_height = 1 })),
+        ("alt_no_escape", offset<ffi.TermyInputModes>({ mut v => v.alt_no_escape = true })),
+        ("app_escape", offset<ffi.TermyInputModes>({ mut v => v.app_escape = true })),
+        ("modify_other_keys", offset<ffi.TermyInputModes>({ mut v => v.modify_other_keys = 1 })),
+        ("format_other_keys", offset<ffi.TermyInputModes>({ mut v => v.format_other_keys = true })),
+        ("paste_events", offset<ffi.TermyInputModes>({ mut v => v.paste_events = true })),
+        ("backarrow_bs", offset<ffi.TermyInputModes>({ mut v => v.backarrow_bs = true })),
+    ]))
+    all.push(layout<ffi.TermyKeyEvent>("termy_key_event_t", [
+        ("key", offset<ffi.TermyKeyEvent>({ mut v => v.key = 1 })),
+        ("codepoint", offset<ffi.TermyKeyEvent>({ mut v => v.codepoint = 1 })),
+        ("shifted_codepoint", offset<ffi.TermyKeyEvent>({ mut v => v.shifted_codepoint = 1 })),
+        ("base_layout_codepoint", offset<ffi.TermyKeyEvent>({ mut v => v.base_layout_codepoint = 1 })),
+        ("mods", offset<ffi.TermyKeyEvent>({ mut v => v.mods = 1 })),
+        ("action", offset<ffi.TermyKeyEvent>({ mut v => v.action = 1 })),
+        ("text", offset<ffi.TermyKeyEvent>({ mut v => v.text = std.ffi.Ptr.from_raw(1) })),
+        ("text_len", offset<ffi.TermyKeyEvent>({ mut v => v.text_len = 1 })),
+    ]))
+    all.push(layout<ffi.TermyMouseEvent>("termy_mouse_event_t", [
+        ("action", offset<ffi.TermyMouseEvent>({ mut v => v.action = 1 })),
+        ("button", offset<ffi.TermyMouseEvent>({ mut v => v.button = 1 })),
+        ("mods", offset<ffi.TermyMouseEvent>({ mut v => v.mods = 1 })),
+        ("col", offset<ffi.TermyMouseEvent>({ mut v => v.col = 1 })),
+        ("row", offset<ffi.TermyMouseEvent>({ mut v => v.row = 1 })),
+        ("has_pixel", offset<ffi.TermyMouseEvent>({ mut v => v.has_pixel = true })),
+        ("pixel_x", offset<ffi.TermyMouseEvent>({ mut v => v.pixel_x = 1 })),
+        ("pixel_y", offset<ffi.TermyMouseEvent>({ mut v => v.pixel_y = 1 })),
+    ]))
+    all.push(layout<ffi.TermyMouseTracker>("termy_mouse_tracker_t", [
+        ("valid", offset<ffi.TermyMouseTracker>({ mut v => v.valid = true })),
+        ("x", offset<ffi.TermyMouseTracker>({ mut v => v.x = 1 })),
+        ("y", offset<ffi.TermyMouseTracker>({ mut v => v.y = 1 })),
+    ]))
+    all.push(layout<ffi.TermySessionOptions>("termy_session_options_t", [
+        ("cols", offset<ffi.TermySessionOptions>({ mut v => v.cols = 1 })),
+        ("rows", offset<ffi.TermySessionOptions>({ mut v => v.rows = 1 })),
+        ("program", offset<ffi.TermySessionOptions>({ mut v => v.program = std.ffi.Ptr.from_raw(1) })),
+        ("args", offset<ffi.TermySessionOptions>({ mut v => v.args = std.ffi.Ptr.from_raw(1) })),
+        ("args_len", offset<ffi.TermySessionOptions>({ mut v => v.args_len = 1 })),
+        ("env", offset<ffi.TermySessionOptions>({ mut v => v.env = std.ffi.Ptr.from_raw(1) })),
+        ("env_len", offset<ffi.TermySessionOptions>({ mut v => v.env_len = 1 })),
+        ("cwd", offset<ffi.TermySessionOptions>({ mut v => v.cwd = std.ffi.Ptr.from_raw(1) })),
+    ]))
+    all.push(layout<ffi.TermyExitStatus>("termy_exit_status_t", [
+        ("exited", offset<ffi.TermyExitStatus>({ mut v => v.exited = true })),
+        ("code", offset<ffi.TermyExitStatus>({ mut v => v.code = 1 })),
+        ("signal", offset<ffi.TermyExitStatus>({ mut v => v.signal = 1 })),
+    ]))
+    all.push(layout<ffi.TermyStr>("termy_str_t", [
+        ("ptr", offset<ffi.TermyStr>({ mut v => v.ptr = std.ffi.Ptr.from_raw(1) })),
+        ("len", offset<ffi.TermyStr>({ mut v => v.len = 1 })),
+    ]))
+    all.push(layout<ffi.TermyContext>("termy_context_t", [
+        ("id", offset<ffi.TermyContext>({ mut v => v.id.ptr = std.ffi.Ptr.from_raw(1) })),
+        ("kind", offset<ffi.TermyContext>({ mut v => v.kind = 1 })),
+        ("user", offset<ffi.TermyContext>({ mut v => v.user.ptr = std.ffi.Ptr.from_raw(1) })),
+        ("hostname", offset<ffi.TermyContext>({ mut v => v.hostname.ptr = std.ffi.Ptr.from_raw(1) })),
+        ("cwd", offset<ffi.TermyContext>({ mut v => v.cwd.ptr = std.ffi.Ptr.from_raw(1) })),
+        ("cmdline", offset<ffi.TermyContext>({ mut v => v.cmdline.ptr = std.ffi.Ptr.from_raw(1) })),
+        ("target_user", offset<ffi.TermyContext>({ mut v => v.target_user.ptr = std.ffi.Ptr.from_raw(1) })),
+        ("target_host", offset<ffi.TermyContext>({ mut v => v.target_host.ptr = std.ffi.Ptr.from_raw(1) })),
+        ("name", offset<ffi.TermyContext>({ mut v => v.name.ptr = std.ffi.Ptr.from_raw(1) })),
+    ]))
+    all.push(layout<u32>("termy_clipboard_location_t", []))
+    all.push(layout<u32>("termy_clipboard_error_t", []))
+    all.push(layout<ffi.TermyClipboardItem>("termy_clipboard_item_t", [
+        ("mime", offset<ffi.TermyClipboardItem>({ mut v => v.mime.ptr = std.ffi.Ptr.from_raw(1) })),
+        ("data", offset<ffi.TermyClipboardItem>({ mut v => v.data = std.ffi.Ptr.from_raw(1) })),
+        ("len", offset<ffi.TermyClipboardItem>({ mut v => v.len = 1 })),
+    ]))
+    all.push(layout<ffi.TermyClipboardWrite>("termy_clipboard_write_t", [
+        ("location", offset<ffi.TermyClipboardWrite>({ mut v => v.location = 1 })),
+        ("item_count", offset<ffi.TermyClipboardWrite>({ mut v => v.item_count = 1 })),
+        ("alias_count", offset<ffi.TermyClipboardWrite>({ mut v => v.alias_count = 1 })),
+        ("password", offset<ffi.TermyClipboardWrite>({ mut v => v.password.ptr = std.ffi.Ptr.from_raw(1) })),
+        ("name", offset<ffi.TermyClipboardWrite>({ mut v => v.name.ptr = std.ffi.Ptr.from_raw(1) })),
+    ]))
+    all.push(layout<ffi.TermyClipboardMimeRead>("termy_clipboard_mime_read_t", [
+        ("location", offset<ffi.TermyClipboardMimeRead>({ mut v => v.location = 1 })),
+        ("list_types", offset<ffi.TermyClipboardMimeRead>({ mut v => v.list_types = true })),
+        ("ask", offset<ffi.TermyClipboardMimeRead>({ mut v => v.ask = true })),
+        ("mimes", offset<ffi.TermyClipboardMimeRead>({ mut v => v.mimes.ptr = std.ffi.Ptr.from_raw(1) })),
+        ("password", offset<ffi.TermyClipboardMimeRead>({ mut v => v.password.ptr = std.ffi.Ptr.from_raw(1) })),
+        ("name", offset<ffi.TermyClipboardMimeRead>({ mut v => v.name.ptr = std.ffi.Ptr.from_raw(1) })),
+    ]))
+    all.push(layout<ffi.TermyDesktopNotification>("termy_desktop_notification_t", [
+        ("id", offset<ffi.TermyDesktopNotification>({ mut v => v.id.ptr = std.ffi.Ptr.from_raw(1) })),
+        ("title", offset<ffi.TermyDesktopNotification>({ mut v => v.title.ptr = std.ffi.Ptr.from_raw(1) })),
+        ("body", offset<ffi.TermyDesktopNotification>({ mut v => v.body.ptr = std.ffi.Ptr.from_raw(1) })),
+        ("app_name", offset<ffi.TermyDesktopNotification>({ mut v => v.app_name.ptr = std.ffi.Ptr.from_raw(1) })),
+        ("types", offset<ffi.TermyDesktopNotification>({ mut v => v.types.ptr = std.ffi.Ptr.from_raw(1) })),
+        ("icon_names", offset<ffi.TermyDesktopNotification>({ mut v => v.icon_names.ptr = std.ffi.Ptr.from_raw(1) })),
+        ("icon_id", offset<ffi.TermyDesktopNotification>({ mut v => v.icon_id.ptr = std.ffi.Ptr.from_raw(1) })),
+        ("buttons", offset<ffi.TermyDesktopNotification>({ mut v => v.buttons.ptr = std.ffi.Ptr.from_raw(1) })),
+        ("sound", offset<ffi.TermyDesktopNotification>({ mut v => v.sound.ptr = std.ffi.Ptr.from_raw(1) })),
+        ("urgency", offset<ffi.TermyDesktopNotification>({ mut v => v.urgency = 1 })),
+        ("occasion", offset<ffi.TermyDesktopNotification>({ mut v => v.occasion = 1 })),
+        ("expires_ms", offset<ffi.TermyDesktopNotification>({ mut v => v.expires_ms = 1 })),
+        ("focus", offset<ffi.TermyDesktopNotification>({ mut v => v.focus = true })),
+        ("report", offset<ffi.TermyDesktopNotification>({ mut v => v.report = true })),
+        ("report_close", offset<ffi.TermyDesktopNotification>({ mut v => v.report_close = true })),
+    ]))
+    all.push(layout<u32>("termy_window_op_kind_t", []))
+    all.push(layout<ffi.TermyWindowOp>("termy_window_op_t", [
+        ("kind", offset<ffi.TermyWindowOp>({ mut v => v.kind = 1 })),
+        ("x", offset<ffi.TermyWindowOp>({ mut v => v.x = 1 })),
+        ("y", offset<ffi.TermyWindowOp>({ mut v => v.y = 1 })),
+    ]))
+    all.push(layout<ffi.TermyWindowState>("termy_window_state_t", [
+        ("iconified", offset<ffi.TermyWindowState>({ mut v => v.iconified = true })),
+        ("has_position", offset<ffi.TermyWindowState>({ mut v => v.has_position = true })),
+        ("x", offset<ffi.TermyWindowState>({ mut v => v.x = 1 })),
+        ("y", offset<ffi.TermyWindowState>({ mut v => v.y = 1 })),
+        ("screen_width", offset<ffi.TermyWindowState>({ mut v => v.screen_width = 1 })),
+        ("screen_height", offset<ffi.TermyWindowState>({ mut v => v.screen_height = 1 })),
+    ]))
+    all.push(layout<ffi.TermySecurityPolicy>("termy_security_policy_t", [
+        ("allow_title_report", offset<ffi.TermySecurityPolicy>({ mut v => v.allow_title_report = true })),
+        ("allow_udk", offset<ffi.TermySecurityPolicy>({ mut v => v.allow_udk = true })),
+        ("allow_font_change", offset<ffi.TermySecurityPolicy>({ mut v => v.allow_font_change = true })),
+        ("allow_log_file", offset<ffi.TermySecurityPolicy>({ mut v => v.allow_log_file = true })),
+    ]))
+    all.push(layout<u32>("termy_font_request_kind_t", []))
+    all.push(layout<ffi.TermyFontRequest>("termy_font_request_t", [
+        ("kind", offset<ffi.TermyFontRequest>({ mut v => v.kind = 1 })),
+        ("size", offset<ffi.TermyFontRequest>({ mut v => v.size = 1.1 })),
+        ("steps", offset<ffi.TermyFontRequest>({ mut v => v.steps = 1 })),
+    ]))
+    all.push(layout<u8>("termy_shell_marks_t", []))
+    all.push(layout<ffi.TermyCommand>("termy_command_t", [
+        ("prompt", offset<ffi.TermyCommand>({ mut v => v.prompt = 1 })),
+        ("output_start", offset<ffi.TermyCommand>({ mut v => v.output_start = 1 })),
+        ("output_end", offset<ffi.TermyCommand>({ mut v => v.output_end = 1 })),
+        ("finished", offset<ffi.TermyCommand>({ mut v => v.finished = true })),
+        ("exit_status", offset<ffi.TermyCommand>({ mut v => v.exit_status = 1 })),
+    ]))
+    all.push(layout<ffi.TermyPlacement>("termy_placement_t", [
+        ("image", offset<ffi.TermyPlacement>({ mut v => v.image = 1 })),
+        ("id", offset<ffi.TermyPlacement>({ mut v => v.id = 1 })),
+        ("placement", offset<ffi.TermyPlacement>({ mut v => v.placement = 1 })),
+        ("x", offset<ffi.TermyPlacement>({ mut v => v.x = 1 })),
+        ("y", offset<ffi.TermyPlacement>({ mut v => v.y = 1 })),
+        ("cols", offset<ffi.TermyPlacement>({ mut v => v.cols = 1 })),
+        ("rows", offset<ffi.TermyPlacement>({ mut v => v.rows = 1 })),
+        ("dest", offset<ffi.TermyPlacement>({ mut v => v.dest[0] = 1.1 })),
+        ("src", offset<ffi.TermyPlacement>({ mut v => v.src[0] = 1.1 })),
+        ("z", offset<ffi.TermyPlacement>({ mut v => v.z = 1 })),
+    ]))
+    all.push(layout<ffi.TermyImage>("termy_image_t", [
+        ("id", offset<ffi.TermyImage>({ mut v => v.id = 1 })),
+        ("width", offset<ffi.TermyImage>({ mut v => v.width = 1 })),
+        ("height", offset<ffi.TermyImage>({ mut v => v.height = 1 })),
+        ("rgba", offset<ffi.TermyImage>({ mut v => v.rgba = std.ffi.Ptr.from_raw(1) })),
+        ("len", offset<ffi.TermyImage>({ mut v => v.len = 1 })),
+        ("version", offset<ffi.TermyImage>({ mut v => v.version = 1 })),
+    ]))
+    all.push(layout<ffi.TermyStatusRecord>("termy_status_record_t", [
+        ("id", offset<ffi.TermyStatusRecord>({ mut v => v.id = std.ffi.Ptr.from_raw(1) })),
+        ("id_len", offset<ffi.TermyStatusRecord>({ mut v => v.id_len = 1 })),
+        ("state", offset<ffi.TermyStatusRecord>({ mut v => v.state = 1 })),
+        ("kind", offset<ffi.TermyStatusRecord>({ mut v => v.kind = 1 })),
+        ("progress", offset<ffi.TermyStatusRecord>({ mut v => v.progress = 1 })),
+        ("app", offset<ffi.TermyStatusRecord>({ mut v => v.app = std.ffi.Ptr.from_raw(1) })),
+        ("app_len", offset<ffi.TermyStatusRecord>({ mut v => v.app_len = 1 })),
+        ("title", offset<ffi.TermyStatusRecord>({ mut v => v.title = std.ffi.Ptr.from_raw(1) })),
+        ("title_len", offset<ffi.TermyStatusRecord>({ mut v => v.title_len = 1 })),
+        ("msg", offset<ffi.TermyStatusRecord>({ mut v => v.msg = std.ffi.Ptr.from_raw(1) })),
+        ("msg_len", offset<ffi.TermyStatusRecord>({ mut v => v.msg_len = 1 })),
+        ("indicator", offset<ffi.TermyStatusRecord>({ mut v => v.indicator = 1 })),
+        ("title_color", offset<ffi.TermyStatusRecord>({ mut v => v.title_color = 1 })),
+    ]))
+    all
+}
+
+/// The names of the header's structs.
+priv fn structs() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let code = code()?
+    let names: Vec<str> = []
+    let at: u64 = 0
+    while at < code.len() {
+        let i = (std.text.find_from(code, "typedef struct ", at) ?? break) + 15
+        at = ident_end(code, i)
+        // `typedef struct termy_terminal_t termy_terminal_t;` is opaque.
+        if code[at..].starts_with(" {") { names.push(code[i..at].clone()) }
+    }
+    sorted(names)
+}
+
+test "layouts match" {
+    provide { std.sys.Host, Mem, std.Unsafe } {
+        let layouts = layouts()
+        // Every struct in termy.h needs a layout check.
+        assert structs()? == sorted([l.c.clone() for l in layouts if !l.fields.is_empty()])
+
+        let c = "#include <stddef.h>\n#include <stdio.h>\n#include \"termy.h\"\nint main(void) {\n"
+        let want = ""
+        for l in layouts {
+            c.push("  printf(\"%s %zu %zu\\n\", \"${l.c}\", sizeof(${l.c}), _Alignof(${l.c}));\n")
+            want.push("${l.c} ${l.size} ${l.align}\n")
+            for f in l.fields {
+                c.push("  printf(\"%s.%s %zu\\n\", \"${l.c}\", \"${f.0}\", offsetof(${l.c}, ${f.0}));\n")
+                want.push("${l.c}.${f.0} ${f.1}\n")
+            }
+        }
+        c.push("  return 0;\n}\n")
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let src = dir.join("layout.c")?
+        std.sys.Fs.write(src, std.bytes.of_str(c))?
+        let exe = dir.join("layout")?
+        compile("cc", "-std=c11", src, exe, false, dir.path())?
+        assert run(exe, [])? == want
+    }
+}

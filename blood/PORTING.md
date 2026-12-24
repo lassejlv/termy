@@ -468,6 +468,9 @@ test "platform" { provide { Sys } { assert probe()? >= 0 && Sys.getppid() > 0 &&
 - **Panics.** A trap inside `Shim.call` ends the process with a message and status 101, as `panic=abort` does in the Rust release library and as `termy.h` documents. A trap directly in an `@export` returns 0, which reads as `TERMY_OK`, so every entry point that can fail goes through the shim. `TERMY_ERR_PANIC` is never returned.
 - `thread_local!` (last error, scratch buffers, which session a thread holds) lives in the C shim as `_Thread_local`.
 - A pointer into engine memory comes from the shim's identity function on a slice. It is valid until the next call that changes the terminal, as in the header.
+- A returned pointer that may be null is `Option<std.ffi.Ptr<T>>`. A null `Ptr<T>` as a return value traps; as a struct field or behind an out pointer it is fine.
+- **Handles for several threads** (`termy_config_t`, `termy_query_t`, `termy_session_t`): `with_box` traps when two threads open one box. The box holds a `Shared`, and `ffi.shared(h)?` takes a second owner of it under a short lock; release that with a `defer`.
+- A session lends its terminal by trading it with a placeholder in the handle (`std.mem.swap`) for the length of the callback: see `trade` in `ffi/session.blood`.
 - Release the box before calling back into C: read the `Callback` out with `with_box`, then `fire()`.
 - `blood build ffi --emit cdylib -o libtermy.so`, and `--emit staticlib`.
 
@@ -475,6 +478,7 @@ test "platform" { provide { Sys } { assert probe()? >= 0 && Sys.getppid() > 0 &&
 
 - `test "name" { .. }`; `?` fails the test. Names are unique per namespace, also against functions.
 - `tests/print.rs` becomes `namespace engine.tests.print`, and `tests/common` is `engine.tests.common`, `pub`.
+- An `@export` can be called from a `test` or a `@c_fn`, not from a helper function. The tests of `ffi` declare `termy.h` as an `extern service` (`ffi/tests/common/abi_tests.blood`) and call the C symbols, which is what a C program does; `if false { link() }` in a test links them.
 - Compare with `==` and give values that show which case failed: `assert (cp, width(cp)) == (cp, 2)`. There is no assert message.
 - In a loop over a million cases, count the mismatches and assert the count.
 - `#[ignore]` tests: guard on an environment variable and say so in the test.
@@ -510,6 +514,9 @@ test "platform" { provide { Sys } { assert probe()? >= 0 && Sys.getppid() > 0 &&
 | `live_view` on a `T: std.Copy` you just read from a slot | inside a generic, `let x = v[i]` borrows; write the function for the concrete type |
 | `ambiguous dot call .hash` | a trait method somewhere shares the name; rename yours |
 | `field_default: a field or parameter default must be a closed value` for a tuple | name the tuple as a `const` and default to that |
+| `a closure is second-class` at a closure inside a closure | the inner one uses a value or a closure of the outer function: move it into a named function that takes the value |
+| `LenderKilled` when a loop over `Vec<(A, B)>` keeps views of the parts | index the `Vec`, and make the pair of views in a function: `borrowed` in `ffi/kitty_clipboard.blood` |
+| `unsupported construct: provide` of your own layer | `std.Unsafe` cannot be in a layer; list it in the `provide` |
 | `linear_not_consumed` at an `assert` or `?` | `defer` the release right after creating it |
 | `a trailing brace closure ... in a condition` | bind the result to a `let` first |
 | `LenderKilled` at `c.row = c.grid.line(i)` | a view read through a field of `c` counts as borrowed from `c`, so `c` cannot keep it. Take the lender as a parameter: `f(mut c, grid)`, `c.row = grid.line(i)` |

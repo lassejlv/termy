@@ -1,0 +1,59 @@
+/// Compiling C against `include/termy.h` and the static library built for these tests.
+/// `common/mod.rs` in Rust.
+namespace ffi.tests
+
+pub fn header() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("${root()?}crates/ffi/include/termy.h")?
+}
+
+/// The way up to the repository from any directory inside it, "" or ending in a slash.
+pub fn root() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let up = ""
+    for _ in 0..8u64 {
+        if std.sys.Fs.exists("${up}crates/ffi/include/termy.h")? { return up }
+        up.push("../")
+    }
+    fail std.sys.io(.NotFound, "crates/ffi/include/termy.h")
+}
+
+/// Runs a program and returns its output, failing the test with it when the program fails.
+pub fn run(program: str, args: [str]) -> str needs { std.sys.Process } fails { std.sys.IoError, Failed } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 600_000_000_000)
+    let output = std.sys.Process.run_status(cmd)?
+    let ok = output.status is .Code { code } && code == 0
+    if !ok { fail Failed { what: "$program: ${output.stdout}${output.stderr}" } }
+    output.stdout
+}
+
+@derive(Eq, Show)
+pub struct Failed { what: str }
+
+/// Builds `libtermy.a` from the current sources into `dir` and returns its path.
+priv fn staticlib(dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, Failed } {
+    let lib = "$dir/libtermy.a"
+    let blood = "${std.sys.Env.var("HOME") ?? ""}/.blood/bin/blood"
+    let _ = run("sh", ["-c", "cd \"$$1\" && exec \"$$2\" build ffi --emit staticlib -o \"$$3\"", "sh", "${root()?}blood", blood, lib.clone()])?
+    lib
+}
+
+/// Native libraries `termy.h` tells a C program to link.
+priv fn native_libs() -> Vec<str> {
+    if std.os.macos() { ["-lSystem", "-lc", "-lm"] } else { ["-lgcc_s", "-lutil", "-lrt", "-lpthread", "-lm", "-ldl", "-lc"] }
+}
+
+pub fn has(compiler: str) -> bool needs { std.sys.Process } { 
+    let version: Option<str> = try run(compiler, ["--version"])
+    version is .Some(_)
+}
+
+/// Runs `compiler` with strict warnings over `src`, linking the library when `link` says so.
+pub fn compile(compiler: str, std_flag: str, src: str, out: str, link: bool, dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, Failed } {
+    let args: Vec<str> = ["-Wall", "-Wextra", "-Werror", "-pedantic", std_flag.clone(), "-I", "${root()?}crates/ffi/include", src.clone(), "-o", out.clone()]
+    if link {
+        args.push(staticlib(dir)?)
+        for lib in native_libs() { args.push(lib.clone()) }
+    }
+    let _ = run(compiler, args)?
+}

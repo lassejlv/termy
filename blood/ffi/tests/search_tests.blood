@@ -1,0 +1,85 @@
+/// Search entry points, called the way C would call them.
+namespace ffi.tests
+
+/// A query handle, or the result code and the error position.
+priv fn query(pattern: str, case: u32, regex: bool) -> Result<u64, (u32, u64)> needs { C, Mem, std.Unsafe } {
+    let q = out<u64>()
+    let pos = out<u64>()
+    pos.write(std.u64.MAX)
+    let rc = C.search_query_new(lit(pattern), pattern.len(), case, regex, .Some(q), .Some(pos))
+    if rc == ffi.TERMY_OK { return .Ok(q.read()) }
+    assert q.read() == 0
+    .Err((rc, pos.read()))
+}
+
+priv fn prepared(pattern: str, case: u32, regex: bool) -> u64 needs { C, Mem, std.Unsafe } { query(pattern, case, regex).ok() ?? 0 }
+
+priv fn all(t: u64, q: u64) -> Vec<(u64, u16, u64, u16)> needs { C, Mem, std.Unsafe } {
+    let buf = array<ffi.TermyMatch>(16)
+    let len = out<u64>()
+    let rc = C.search_all(t, q, .Some(buf), 16, .Some(len))
+    assert rc == ffi.TERMY_OK
+    [(m.start.line, m.start.col, m.end.line, m.end.col) for m in read_all(std.ffi.Ptr.as_const(buf), len.read())]
+}
+
+test "literal and regex queries with case modes" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = C.terminal_new(20, 3, 10)
+        feed(t, "Error error\r\nwarn 42ms")
+        let smart = prepared("error", ffi.TERMY_SEARCH_CASE_SMART, false)
+        assert all(t, smart) == [(0, 0, 0, 4), (0, 6, 0, 10)]
+        let sensitive = prepared("error", ffi.TERMY_SEARCH_CASE_SENSITIVE, false)
+        assert all(t, sensitive) == [(0, 6, 0, 10)]
+        let re = prepared("\\d+ms|^E\\w+", ffi.TERMY_SEARCH_CASE_SENSITIVE, true)
+        assert all(t, re) == [(0, 0, 0, 4), (1, 5, 1, 8)]
+
+        let m = out<ffi.TermyMatch>()
+        assert C.search_next(t, re, val(ffi.TermyPoint { line: 0, col: 0 }), ffi.TERMY_SEARCH_FORWARD, .Some(m)) == ffi.TERMY_OK
+        assert m.read().start == ffi.TermyPoint { line: 1, col: 5 }
+        assert C.search_next(t, re, val(m.read().start), ffi.TERMY_SEARCH_FORWARD, .Some(m)) == ffi.TERMY_ERR_NOT_FOUND
+        assert C.search_next(t, re, .None, ffi.TERMY_SEARCH_BACKWARD, .Some(m)) == ffi.TERMY_OK
+        assert m.read().start == ffi.TermyPoint { line: 1, col: 5 }
+
+        let one = out<ffi.TermyMatch>()
+        let len = out<u64>()
+        assert C.search_all(t, smart, .Some(one), 1, .Some(len)) == ffi.TERMY_ERR_BUFFER_TOO_SMALL
+        // The first match is written.
+        assert (len.read(), one.read().start.col, one.read().end.col) == (2, 0, 4)
+        assert C.search_all(t, smart, .None, 0, .Some(len)) == ffi.TERMY_ERR_BUFFER_TOO_SMALL
+
+        let first = out<u64>()
+        let end = out<u64>()
+        assert C.terminal_lines(t, .Some(first), .Some(end)) == ffi.TERMY_OK
+        assert (first.read(), end.read()) == (0, 3)
+        for q in [smart, sensitive, re] { C.search_query_free(q) }
+        C.terminal_free(t)
+    }
+}
+
+test "bad queries and arguments" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        assert query("ab(c", ffi.TERMY_SEARCH_CASE_SMART, true) == .Err((ffi.TERMY_ERR_PARSE, 2))
+        assert last_error().contains("unclosed group")
+        assert query("", ffi.TERMY_SEARCH_CASE_SMART, false) is .Err((ffi.TERMY_ERR_INVALID, _))
+        assert query("", ffi.TERMY_SEARCH_CASE_SMART, true) is .Err((ffi.TERMY_ERR_PARSE, _))
+        assert query("a", 7, false) is .Err((ffi.TERMY_ERR_INVALID, _))
+        assert C.search_query_new(lit(b"a"), 1, ffi.TERMY_SEARCH_CASE_SMART, false, .None, .None) == ffi.TERMY_ERR_NULL
+        assert C.search_query_new(lit(b"\xff"), 1, ffi.TERMY_SEARCH_CASE_SMART, true, .Some(out<u64>()), .None) == ffi.TERMY_ERR_INVALID
+        let q = prepared("a", ffi.TERMY_SEARCH_CASE_SMART, false)
+        let m = std.Option.Some(out<ffi.TermyMatch>())
+        assert C.search_next(0, q, .None, ffi.TERMY_SEARCH_FORWARD, m) == ffi.TERMY_ERR_NULL
+        let t = C.terminal_new(5, 2, 0)
+        assert C.search_next(t, 0, .None, ffi.TERMY_SEARCH_FORWARD, m) == ffi.TERMY_ERR_NULL
+        assert C.search_next(t, q, .None, 9, m) == ffi.TERMY_ERR_INVALID
+        assert C.search_next(t, q, .None, ffi.TERMY_SEARCH_FORWARD, m) == ffi.TERMY_ERR_NOT_FOUND
+        let len = out<u64>()
+        assert C.search_all(t, q, .None, 0, .Some(len)) == ffi.TERMY_OK
+        assert len.read() == 0
+        assert C.terminal_lines(t, .None, .None) == ffi.TERMY_ERR_NULL
+        C.search_query_free(q)
+        C.search_query_free(0)
+        C.terminal_free(t)
+    }
+}

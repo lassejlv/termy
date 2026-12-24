@@ -1,0 +1,57 @@
+/// Link detection entry points, called the way C would call them.
+namespace ffi.tests
+
+const BOTH: u32 = ffi.TERMY_DETECT_URLS | ffi.TERMY_DETECT_PATHS
+
+test "a path under the pointer comes with where it may be" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = C.terminal_new(40, 3, 100)
+        let p = out<std.ffi.Ptr<u8>>()
+        let len = out<u64>()
+        len.write(1)
+        assert C.terminal_cwd(t, .Some(p), .Some(len)) == ffi.TERMY_OK
+        assert p.read().is_null() && len.read() == 0
+        feed(t, "\x1b]7;file://h/home/me/p\x07a/src/x.rs:3:7 | https://e.example")
+        assert C.terminal_cwd(t, .Some(p), .Some(len)) == ffi.TERMY_OK
+        assert text(p.read(), len.read()) == "/home/me/p"
+
+        let top = C.terminal_viewport_line(t, 0)
+        let out_d = out<ffi.TermyDetected>()
+        let buf = array<u8>(128)
+        assert C.detect_at(t, top, 4, BOTH, .Some(out_d), .Some(buf), 128, .Some(len)) == ffi.TERMY_OK
+        let d = out_d.read()
+        assert d.kind == ffi.TERMY_DETECTED_PATH
+        assert (d.start.col, d.end.col, d.line, d.column) == (0, 13, 3, 7)
+        assert text(std.ffi.Ptr.as_const(buf), len.read()) == "a/src/x.rs\0/home/me/p/a/src/x.rs\0/home/me/p/src/x.rs\0"
+        // Too small: the length, and the detection anyway.
+        let small = out<ffi.TermyDetected>()
+        assert C.detect_at(t, top, 4, BOTH, .Some(small), .None, 0, .Some(len)) == ffi.TERMY_ERR_BUFFER_TOO_SMALL
+        assert small.read() == d && len.read() == 53
+
+        assert C.detect_at(t, top, 20, BOTH, .Some(out_d), .Some(buf), 128, .Some(len)) == ffi.TERMY_OK
+        assert out_d.read().kind == ffi.TERMY_DETECTED_URL
+        assert text(std.ffi.Ptr.as_const(buf), len.read()) == "https://e.example\0"
+        assert C.detect_at(t, top, 20, ffi.TERMY_DETECT_PATHS, .Some(out_d), .Some(buf), 128, .Some(len)) == ffi.TERMY_ERR_NOT_FOUND
+        assert C.detect_at(t, top, 0, 0x04, .Some(out_d), .Some(buf), 128, .Some(len)) == ffi.TERMY_ERR_INVALID
+        C.terminal_free(t)
+    }
+}
+
+test "the viewport fills what fits" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = C.terminal_new(30, 3, 100)
+        feed(t, "README.md\r\nhttps://a.example\r\nsrc/lib.rs")
+        let found = array<ffi.TermyDetected>(2)
+        let count = out<u64>()
+        assert C.detect_viewport(t, BOTH, .Some(found), 2, .Some(count)) == ffi.TERMY_ERR_BUFFER_TOO_SMALL
+        assert count.read() == 3
+        assert (found.read_at(0).kind, found.read_at(1).kind) == (ffi.TERMY_DETECTED_PATH, ffi.TERMY_DETECTED_URL)
+        assert C.detect_viewport(t, ffi.TERMY_DETECT_URLS, .Some(found), 2, .Some(count)) == ffi.TERMY_OK
+        assert (count.read(), found.read().start.col, found.read().end.col) == (1, 0, 16)
+        assert C.detect_viewport(t, BOTH, .None, 0, .Some(count)) == ffi.TERMY_ERR_BUFFER_TOO_SMALL
+        assert count.read() == 3
+        C.terminal_free(t)
+    }
+}

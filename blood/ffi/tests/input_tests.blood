@@ -186,6 +186,10 @@ test "paste, focus and clipboard reply" {
         assert bytes(std.ffi.Ptr.as_const(buf), len.read()) == b"\x1b[I"
         assert C.encode_focus(false, val(PLAIN), .Some(buf), 64, .Some(len)) == ffi.TERMY_OK && len.read() == 0
         assert C.encode_focus(true, .None, .Some(buf), 64, .Some(len)) == ffi.TERMY_ERR_NULL
+
+        assert C.encode_clipboard_reply('c', lit(b"hi"), 2, .Some(buf), 64, .Some(len)) == ffi.TERMY_OK
+        assert bytes(std.ffi.Ptr.as_const(buf), len.read()) == b"\x1b]52;c;aGk=\x1b\\"
+        assert C.encode_clipboard_reply('c', .None, 2, .Some(buf), 64, .Some(len)) == ffi.TERMY_ERR_NULL
     }
 }
 
@@ -199,5 +203,65 @@ test "key modes" {
         assert encode_key(ctrl, ffi.TermyInputModes { modify_other_keys: 2 }) == "\x1b[27;5;97~"
         assert encode_key(ctrl, ffi.TermyInputModes { modify_other_keys: 2, format_other_keys: true }) == "\x1b[97;5u"
         assert encode_key(key(ffi.TERMY_KEY_ESCAPE, 0, 0), ffi.TermyInputModes { app_escape: true }) == "\x1bO["
+    }
+}
+
+test "mouse highlight tracking" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = C.terminal_new(40, 10, 0)
+        feed(t, b"\x1b[?1001h\x1b[1;5;3;1;11T")
+        let at = array<u16>(4)
+        let sx = std.Option.Some(at)
+        let sy = std.Option.Some(at.add(1))
+        let ex = std.Option.Some(at.add(2))
+        let ey = std.Option.Some(at.add(3))
+        assert C.terminal_mouse_highlight_range(t, sx, sy, ex, ey) == ffi.TERMY_OK
+        assert read_all(std.ffi.Ptr.as_const(at), 4) == [4, 2, 4, 2]
+        let release = val(mouse_event(ffi.TERMY_MOUSE_RELEASE, ffi.TERMY_MOUSE_BUTTON_LEFT, 4, 2))
+        assert C.terminal_mouse_highlight(t, release)
+        assert output(t) == "\x1b[t%#"
+        assert !C.terminal_mouse_highlight(t, release)
+        assert C.terminal_mouse_highlight_range(t, sx, sy, ex, ey) == ffi.TERMY_ERR_NOT_FOUND
+        C.terminal_free(t)
+    }
+}
+
+test "DEC locator" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = C.terminal_new(40, 10, 0)
+        let press = val(mouse_event(ffi.TERMY_MOUSE_PRESS, ffi.TERMY_MOUSE_BUTTON_LEFT, 4, 2))
+        assert !C.terminal_locator_event(t, press)
+        feed(t, b"\x1b[1'z\x1b[1'{")
+        assert C.terminal_locator_event(t, press)
+        assert output(t) == "\x1b[2;4;3;5;1&w"
+        assert !C.terminal_locator_event(0, press)
+        assert !C.terminal_locator_event(t, .None)
+        C.terminal_free(t)
+    }
+}
+
+priv fn terminal_key(t: u64, ev: Option<std.ffi.Ptr<ffi.TermyKeyEvent>>) -> str needs { C, Mem, std.Unsafe } {
+    let buf = array<u8>(16)
+    let len = out<u64>()
+    let rc = C.terminal_encode_key(t, ev, .Some(buf), 16, .Some(len))
+    if rc == ffi.TERMY_OK { text(std.ffi.Ptr.as_const(buf), len.read()) } else { "rc $rc" }
+}
+
+test "user defined keys" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let src = "[security]\nallow_udk = true\n"
+        let config = out<u64>()
+        assert C.config_parse(lit(src), src.len(), .Some(config)) == ffi.TERMY_OK
+        let t = C.terminal_new_with_config(config.read(), 20, 4)
+        C.config_free(config.read())
+        feed(t, b"\x1bP|17/6869\x1b\\")
+        let ev = val(key(ffi.TERMY_KEY_F1 + 5, 0, ffi.TERMY_MOD_SHIFT))
+        assert terminal_key(t, ev) == "hi"
+        assert C.terminal_unlock_user_defined_keys(t, true) == ffi.TERMY_OK
+        assert terminal_key(t, ev) == "\x1b[17;2~"
+        C.terminal_free(t)
     }
 }

@@ -1,0 +1,50 @@
+/// Selection entry points, called the way C would call them.
+namespace ffi.tests
+
+priv fn selected(t: u64) -> str needs { C, Mem, std.Unsafe } {
+    let buf = array<u8>(256)
+    let len = out<u64>()
+    let rc = C.selection_text(t, .Some(buf), 256, .Some(len))
+    assert rc == ffi.TERMY_OK
+    text(std.ffi.Ptr.as_const(buf), len.read())
+}
+
+test "a configured terminal takes the word separators" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let src = "[selection]\nword_separators = \"=\"\n"
+        let config = out<u64>()
+        assert C.config_parse(lit(src), src.len(), .Some(config)) == ffi.TERMY_OK
+        let t = C.terminal_new_with_config(config.read(), 20, 2)
+        C.config_free(config.read())
+        feed(t, "key=value (x)")
+        let top = C.terminal_viewport_line(t, 0)
+        assert C.selection_start(t, top, 1, ffi.TERMY_SELECTION_WORD) == ffi.TERMY_OK
+        assert selected(t) == "key"
+        assert C.selection_start(t, top, 11, ffi.TERMY_SELECTION_WORD) == ffi.TERMY_OK
+        // Parentheses are not separators here.
+        assert selected(t) == "(x)"
+        C.terminal_free(t)
+    }
+}
+
+test "null handles and out of range rows" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        assert C.terminal_viewport_line(0, 0) == 0
+        assert C.selection_start(0, 0, 0, ffi.TERMY_SELECTION_SIMPLE) == ffi.TERMY_ERR_NULL
+        assert C.selection_update(0, 0, 0) == ffi.TERMY_ERR_NULL
+        assert C.selection_clear(0) == ffi.TERMY_ERR_NULL
+        assert C.selection_mode(0) == ffi.TERMY_SELECTION_NONE
+        assert !C.selection_contains(0, 0, 0)
+        let t = C.terminal_new(10, 2, 10)
+        assert C.terminal_viewport_line(t, 2) == 0
+        assert C.selection_start(t, 0, 0, ffi.TERMY_SELECTION_NONE) == ffi.TERMY_ERR_INVALID
+        assert C.selection_range(t, .None, .None) == ffi.TERMY_ERR_NOT_FOUND
+        assert C.selection_start(t, 0, 0, ffi.TERMY_SELECTION_LINE) == ffi.TERMY_OK
+        assert C.selection_range(t, .None, .None) == ffi.TERMY_ERR_NULL
+        assert C.selection_set_word_separators(t, .None, 1) == ffi.TERMY_ERR_NULL
+        assert C.selection_set_word_separators(t, lit(b"\xff"), 1) == ffi.TERMY_ERR_INVALID
+        C.terminal_free(t)
+    }
+}

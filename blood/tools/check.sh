@@ -20,6 +20,7 @@ step blood test
 step python3 tools/check_guide.py
 step blood build ffi --emit cdylib -o .out/libtermy.so
 step blood build ffi --emit staticlib -o .out/libtermy.a
+step ffi/tests/run.sh
 step examples/cabi/run.sh
 step examples/session/run.sh
 step blood build session.main --target macos-arm64 --emit ir -o .out/macos-ir

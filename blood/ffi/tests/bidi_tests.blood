@@ -1,0 +1,26 @@
+/// Right-to-left display order, called the way C would call it.
+namespace ffi.tests
+
+test "a row with Hebrew comes back in display order" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = C.terminal_new(6, 2, 100)
+        feed(t, "ab \u{5d0}(\u{5d1}\r\nplain")
+        let logical = array<u16>(6)
+        let flags = array<u8>(6)
+        let rtl = out<bool>()
+        rtl.write(true)
+        assert C.terminal_visual_row(t, 0, .Some(logical), .Some(flags), 6, .Some(rtl)) == ffi.TERMY_OK
+        assert !rtl.read()
+        assert read_all(std.ffi.Ptr.as_const(logical), 6) == [0, 1, 2, 5, 4, 3]
+        assert flags.read_at(3) == ffi.TERMY_VISUAL_RTL
+        assert flags.read_at(4) == ffi.TERMY_VISUAL_RTL | ffi.TERMY_VISUAL_MIRRORED
+        assert flags.read_at(0) == 0
+        // Logical order.
+        assert C.terminal_visual_row(t, 1, .Some(logical), .Some(flags), 6, .Some(rtl)) == ffi.TERMY_ERR_NOT_FOUND
+        assert C.terminal_visual_row(t, 0, .None, .None, 3, .Some(rtl)) == ffi.TERMY_ERR_BUFFER_TOO_SMALL
+        assert C.bidi_mirror('(') == ')'
+        assert C.bidi_mirror('a') == 0
+        C.terminal_free(t)
+    }
+}

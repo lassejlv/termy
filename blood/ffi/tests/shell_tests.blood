@@ -1,0 +1,105 @@
+/// Shell integration entry points, called the way C would call them.
+namespace ffi.tests
+
+test "marks, prompts and commands" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = C.terminal_new(20, 6, 100)
+        feed(t, "\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n")
+        feed(t, "\x1b]133;C;cmdline=ls\\ -l\x07a\r\n\x1b]133;D;2\x07")
+        feed(t, "\x1b]133;A;cl=line\x07$ \x1b]133;B\x07abc")
+        let marks = out<u8>()
+        let exit = out<i32>()
+        assert C.terminal_line_marks(t, 0, .Some(marks), .Some(exit)) == ffi.TERMY_OK
+        assert (marks.read(), exit.read()) == (ffi.TERMY_MARK_PROMPT | ffi.TERMY_MARK_INPUT, -1)
+        assert C.terminal_line_marks(t, 2, .Some(marks), .Some(exit)) == ffi.TERMY_OK
+        assert marks.read() == ffi.TERMY_MARK_DONE | ffi.TERMY_MARK_DONE_AT_START | ffi.TERMY_MARK_PROMPT | ffi.TERMY_MARK_INPUT
+        assert exit.read() == 2
+        assert C.terminal_line_marks(t, 99, .Some(marks), .Some(exit)) == ffi.TERMY_ERR_NOT_FOUND
+
+        let line = out<u64>()
+        assert C.terminal_prompt_line(t, -1, false, .Some(line)) == ffi.TERMY_OK && line.read() == 2
+        assert C.terminal_prompt_line(t, 2, false, .Some(line)) == ffi.TERMY_OK && line.read() == 0
+        assert C.terminal_prompt_line(t, 2, true, .Some(line)) == ffi.TERMY_ERR_NOT_FOUND
+
+        let c = out<ffi.TermyCommand>()
+        assert C.terminal_last_command(t, .Some(c)) == ffi.TERMY_OK
+        assert c.read() == ffi.TermyCommand { prompt: 0, output_start: 1, output_end: 2, finished: true, exit_status: 2 }
+
+        assert C.terminal_at_prompt(t)
+        let p = out<std.ffi.Ptr<u8>>()
+        let len = out<u64>()
+        assert C.terminal_command_line(t, .Some(p), .Some(len)) == ffi.TERMY_OK
+        assert text(p.read(), len.read()) == "ls -l"
+
+        assert C.terminal_click_prompt(t, 2, 3)
+        assert output(t) == "\x1b[D\x1b[D"
+        // Above the prompt.
+        assert !C.terminal_click_prompt(t, 0, 3)
+        assert !C.terminal_click_prompt(0, 2, 3)
+        assert !C.terminal_at_prompt(0)
+        assert C.terminal_last_command(t, .None) == ffi.TERMY_ERR_NULL
+        C.terminal_free(t)
+    }
+}
+
+test "iTerm user vars, badge, marks and session status" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = C.terminal_new(20, 4, 100)
+        feed(t, "\x1b]1337;SetUserVar=branch=bWFpbg==\x07\x1b]1337;SetMark\x07")
+        feed(t, "\x1b]1337;SetBadgeFormat=Y2k=\x07\x1b]1337;RequestAttention=once\x07")
+        feed(t, "\x1b]21337;status=Thinking;indicator=#102030\x07")
+        let p = out<std.ffi.Ptr<u8>>()
+        let len = out<u64>()
+        assert C.terminal_user_var(t, lit(b"branch"), 6, .Some(p), .Some(len)) == ffi.TERMY_OK
+        assert text(p.read(), len.read()) == "main"
+        assert C.terminal_user_var(t, lit(b"nope"), 4, .Some(p), .Some(len)) == ffi.TERMY_ERR_NOT_FOUND
+        assert C.terminal_badge(t, .Some(p), .Some(len)) == ffi.TERMY_OK
+        assert text(p.read(), len.read()) == "ci"
+        let marks = out<u8>()
+        assert C.terminal_line_marks(t, 0, .Some(marks), .Some(out<i32>())) == ffi.TERMY_OK
+        assert marks.read() == ffi.TERMY_MARK_BOOKMARK
+
+        let kinds: Vec<(u32, str)> = []
+        let ev = next(t)
+        while ev.kind != 0 {
+            kinds.push((ev.kind, data(ev)))
+            ev = next(t)
+        }
+        assert kinds == [
+            (ffi.TERMY_EVENT_USER_VAR, "branch"),
+            (ffi.TERMY_EVENT_BADGE, "ci"),
+            (ffi.TERMY_EVENT_ATTENTION, "once"),
+            (ffi.TERMY_EVENT_PROGRAM_STATUS, ""),
+        ]
+        let record = out<ffi.TermyStatusRecord>()
+        assert C.terminal_status_record(t, 0, .Some(record)) == ffi.TERMY_OK
+        assert (record.read().indicator, record.read().title_color) == (0x102030, -1)
+        C.terminal_free(t)
+    }
+}
+
+test "OSC 3008 contexts" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = C.terminal_new(20, 3, 100)
+        feed(t, "\x1b]3008;start=a1;type=elevate;user=lasse;targetuser=root\x1b\\")
+        assert C.terminal_context_count(t) == 1
+        let c = out<ffi.TermyContext>()
+        assert C.terminal_context(t, 0, .Some(c)) == ffi.TERMY_OK
+        assert c.read().kind == ffi.TERMY_CONTEXT_ELEVATE
+        assert (str_of(c.read().id), str_of(c.read().target_user), str_of(c.read().cwd)) == ("a1", "root", "NULL")
+        assert next(t).kind == ffi.TERMY_EVENT_CONTEXTS
+        assert C.terminal_context(t, 1, .Some(c)) == ffi.TERMY_ERR_NOT_FOUND
+        assert C.terminal_context_count(0) == 0
+        C.terminal_free(t)
+    }
+}
+
+/// Not in the Rust tests: the constants follow the order of the engine's kinds.
+test "context kinds keep the engine's order" {
+    assert std.arena.Ordinal.index(engine.terminal.ContextKind.Boot).to_u32() == ffi.TERMY_CONTEXT_BOOT
+    assert std.arena.Ordinal.index(engine.terminal.ContextKind.Subcontext).to_u32() == ffi.TERMY_CONTEXT_SUBCONTEXT
+    assert std.arena.Ordinal.index(engine.terminal.ContextKind.Session).to_u32() == ffi.TERMY_CONTEXT_SESSION
+}

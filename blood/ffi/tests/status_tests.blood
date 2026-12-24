@@ -1,0 +1,164 @@
+/// Program status entry points, called the way C would call them.
+namespace ffi.tests
+
+test "records and their event" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = C.terminal_new(20, 3, 100)
+        feed(t, b"\x1b]7501;state=working:app=deploy:progress=7:msg=RGVwbG95aW5n\x1b\\")
+        feed(t, b"\x1b]7501;state=blocked:kind=auth:id=eu/west:title=RVU=\x1b\\")
+        assert next(t).kind == ffi.TERMY_EVENT_PROGRAM_STATUS
+        assert C.terminal_status_count(t) == 2
+        let record = out<ffi.TermyStatusRecord>()
+        assert C.terminal_status_record(t, 0, .Some(record)) == ffi.TERMY_OK
+        let a = record.read()
+        assert text_or_null(a.id, a.id_len) == ""
+        assert (a.state, a.kind, a.progress) == (ffi.TERMY_STATUS_WORKING, ffi.TERMY_BLOCKED_NONE, 7)
+        assert text_or_null(a.app, a.app_len) == "deploy"
+        assert text_or_null(a.msg, a.msg_len) == "Deploying"
+        assert text_or_null(a.title, a.title_len) == "NULL"
+        assert C.terminal_status_record(t, 1, .Some(record)) == ffi.TERMY_OK
+        let b = record.read()
+        assert text_or_null(b.id, b.id_len) == "eu/west"
+        assert (b.state, b.kind, b.progress) == (ffi.TERMY_STATUS_BLOCKED, ffi.TERMY_BLOCKED_AUTH, -1)
+        // Inherited.
+        assert text_or_null(b.app, b.app_len) == "deploy"
+        assert text_or_null(b.title, b.title_len) == "EU"
+        assert C.terminal_status_record(t, 2, .Some(record)) == ffi.TERMY_ERR_NOT_FOUND
+
+        assert C.terminal_program_exited(t) == ffi.TERMY_OK
+        assert C.terminal_status_count(t) == 0
+
+        assert C.terminal_status_count(0) == 0
+        assert C.terminal_status_record(0, 0, .Some(record)) == ffi.TERMY_ERR_NULL
+        assert C.terminal_status_record(t, 0, .None) == ffi.TERMY_ERR_NOT_FOUND
+        assert C.terminal_program_exited(0) == ffi.TERMY_ERR_NULL
+        C.terminal_free(t)
+    }
+}
+
+test "progress and its event" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = C.terminal_new(20, 3, 100)
+        feed(t, b"\x1b]9;4;1;42\x1b\\")
+        assert next(t).kind == ffi.TERMY_EVENT_PROGRESS
+        let state = out<u32>()
+        let value = out<u8>()
+        assert C.terminal_progress(t, .Some(state), .Some(value)) == ffi.TERMY_OK
+        assert (state.read(), value.read()) == (ffi.TERMY_PROGRESS_NORMAL, 42)
+        feed(t, b"\x1b]9;4;3\x07")
+        assert C.terminal_progress(t, .Some(state), .Some(value)) == ffi.TERMY_OK
+        assert (state.read(), value.read()) == (ffi.TERMY_PROGRESS_INDETERMINATE, 42)
+        assert C.terminal_progress(0, .Some(state), .Some(value)) == ffi.TERMY_ERR_NULL
+        assert C.terminal_progress(t, .None, .Some(value)) == ffi.TERMY_ERR_NULL
+        C.terminal_free(t)
+    }
+}
+
+test "pointer shape and its event" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = C.terminal_new(20, 3, 100)
+        let name = out<std.ffi.Ptr<u8>>()
+        let len = out<u64>()
+        len.write(9)
+        assert C.terminal_pointer_shape(t, .Some(name), .Some(len)) == ffi.TERMY_OK
+        assert name.read().is_null() && len.read() == 0
+        feed(t, b"\x1b]22;>wait\x1b\\")
+        let ev = next(t)
+        assert (ev.kind, data(ev)) == (ffi.TERMY_EVENT_POINTER_SHAPE, "wait")
+        assert C.terminal_pointer_shape(t, .Some(name), .Some(len)) == ffi.TERMY_OK
+        assert text(name.read(), len.read()) == "wait"
+        assert C.terminal_pointer_shape(0, .Some(name), .Some(len)) == ffi.TERMY_ERR_NULL
+        C.terminal_free(t)
+    }
+}
+
+test "desktop notifications" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = C.terminal_new(20, 3, 100)
+        feed(t, b"\x1b]99;i=n:d=0:u=2:t=ZW1haWw=:t=aW0=;Mail\x1b\\")
+        feed(t, b"\x1b]99;i=n:p=buttons;Open\xe2\x80\xa8Later\x1b\\")
+        let note = out<ffi.TermyDesktopNotification>()
+        assert C.terminal_event_notification(t, .Some(note)) == ffi.TERMY_ERR_NOT_FOUND
+        let ev = next(t)
+        assert (ev.kind, data(ev)) == (ffi.TERMY_EVENT_DESKTOP_NOTIFICATION, "Mail")
+        assert C.terminal_event_notification(t, .Some(note)) == ffi.TERMY_OK
+        let n = note.read()
+        assert str_of(n.id) == "n"
+        assert str_of(n.types) == "email\nim"
+        assert str_of(n.buttons) == "Open\nLater"
+        assert (str_of(n.app_name), str_of(n.body)) == ("NULL", "")
+        assert (n.urgency, n.occasion, n.expires_ms) == (ffi.TERMY_URGENCY_CRITICAL, ffi.TERMY_OCCASION_ALWAYS, -1)
+        assert n.focus && !n.report
+
+        feed(t, b"\x1b]99;i=n:p=close;\x1b\\\x1b]99;i=q:p=alive;\x1b\\")
+        let close = next(t)
+        assert (close.kind, data(close)) == (ffi.TERMY_EVENT_CLOSE_NOTIFICATION, "n")
+        assert C.terminal_event_notification(t, .Some(note)) == ffi.TERMY_ERR_NOT_FOUND
+        assert next(t).kind == ffi.TERMY_EVENT_NOTIFICATIONS_ALIVE
+        assert C.terminal_answer_notifications_alive(t, lit(b"q"), 1, lit(b"n,m"), 3) == ffi.TERMY_OK
+        assert C.terminal_notification_activated(t, lit(b"n"), 1, 2) == ffi.TERMY_OK
+        assert C.terminal_notification_closed(t, lit(b"n"), 1, false) == ffi.TERMY_OK
+        assert output(t) == "\x1b]99;i=q:p=alive;n,m\x1b\\\x1b]99;i=n;2\x1b\\\x1b]99;i=n:p=close;\x1b\\"
+        assert C.terminal_notification_activated(0, lit(b"n"), 1, -1) == ffi.TERMY_ERR_NULL
+        C.terminal_free(t)
+    }
+}
+
+test "kitty clipboard protocol" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = C.terminal_new(20, 3, 0)
+        let plain = ffi.TermyStr { ptr: ptr(b"text/plain"), len: 10 }
+        // text/plain = dGV4dC9wbGFpbg==, hi = aGk=
+        feed(t, b"\x1b]5522;type=write\x1b\\\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;aGk=\x1b\\\x1b]5522;type=wdata\x1b\\")
+        assert next(t).kind == ffi.TERMY_EVENT_CLIPBOARD_WRITE
+        let w = out<ffi.TermyClipboardWrite>()
+        assert C.terminal_take_clipboard_write(t, .Some(w)) == ffi.TERMY_OK
+        assert (w.read().location, w.read().item_count, w.read().alias_count) == (ffi.TERMY_CLIPBOARD_LOCATION_CLIPBOARD, 1, 0)
+        let item = out<ffi.TermyClipboardItem>()
+        assert C.terminal_clipboard_write_item(t, 0, .Some(item)) == ffi.TERMY_OK
+        assert str_of(item.read().mime) == "text/plain"
+        assert text(item.read().data, item.read().len) == "hi"
+        assert C.terminal_clipboard_write_item(t, 1, .Some(item)) == ffi.TERMY_ERR_NOT_FOUND
+
+        feed(t, b"\x1b]5522;type=read;dGV4dC9wbGFpbg==\x1b\\")
+        let read = out<ffi.TermyClipboardMimeRead>()
+        assert C.terminal_pending_clipboard_mime_read(t, .Some(read)) == ffi.TERMY_OK
+        assert !read.read().list_types && !read.read().ask
+        let borrowed = read.read().mimes.ptr.raw()
+        assert C.terminal_pending_clipboard_mime_read(t, .Some(read)) == ffi.TERMY_OK
+        assert borrowed == read.read().mimes.ptr.raw()
+        assert str_of(read.read().mimes) == "text/plain"
+        let answer = val(ffi.TermyClipboardItem { mime: plain, data: ptr(b"yo"), len: 2 })
+        assert C.terminal_answer_clipboard_data(t, answer, 1)
+        assert !C.terminal_refuse_clipboard_mime_read(t, ffi.TERMY_CLIPBOARD_DENIED)
+
+        feed(t, b"\x1b[?5522h")
+        assert C.terminal_paste_event(t, ffi.TERMY_CLIPBOARD_LOCATION_PRIMARY, val(plain), 1)
+        let replies = output(t)
+        assert replies.starts_with("\x1b]5522;type=write:status=DONE\x1b\\\x1b]5522;type=read:status=OK\x1b\\")
+        assert replies.contains("status=DATA:mime=dGV4dC9wbGFpbg==;eW8=") && replies.contains(":loc=primary:pw=")
+        C.terminal_free(t)
+    }
+}
+
+test "pointer hiding and bell volume" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = C.terminal_new(20, 3, 100)
+        assert C.terminal_pointer_hide(t) == ffi.TERMY_POINTER_HIDE_UNLESS_TRACKING
+        assert C.terminal_bell_volume(t) == 8
+        feed(t, b"\x1b[>0p\x1b[3 t")
+        assert C.terminal_pointer_hide(t) == ffi.TERMY_POINTER_HIDE_NEVER
+        assert C.terminal_bell_volume(t) == 3
+        feed(t, b"\x1b[>3p")
+        assert C.terminal_pointer_hide(t) == ffi.TERMY_POINTER_HIDE_EVEN_OUTSIDE
+        assert C.terminal_pointer_hide(0) == ffi.TERMY_POINTER_HIDE_UNLESS_TRACKING
+        assert C.terminal_bell_volume(0) == 8
+        C.terminal_free(t)
+    }
+}

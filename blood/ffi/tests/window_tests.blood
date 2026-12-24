@@ -1,0 +1,121 @@
+/// XTWINOPS and the security policy, called the way C would call them.
+namespace ffi.tests
+
+test "window ops, state and title reports" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = C.terminal_new(20, 5, 0)
+        feed(t, b"\x1b[3;40;50t\x1b[10;2t")
+        let op = out<ffi.TermyWindowOp>()
+        assert next(t).kind == ffi.TERMY_EVENT_WINDOW_OP
+        assert C.terminal_event_window_op(t, .Some(op)) == ffi.TERMY_OK
+        assert op.read() == ffi.TermyWindowOp { kind: ffi.TERMY_WINDOW_MOVE, x: 40, y: 50 }
+        let _ = next(t)
+        assert C.terminal_event_window_op(t, .Some(op)) == ffi.TERMY_OK
+        assert op.read().kind == ffi.TERMY_WINDOW_FULL_SCREEN_TOGGLE
+
+        let state = ffi.TermyWindowState { iconified: false, has_position: true, x: 7, y: 9, screen_width: 0, screen_height: 0 }
+        assert C.terminal_set_window_state(t, val(state)) == ffi.TERMY_OK
+        feed(t, b"\x1b[13t\x1b[15t")
+        assert output(t) == "\x1b[3;7;9t"
+
+        let policy = out<ffi.TermySecurityPolicy>()
+        assert C.terminal_security_policy(t, .Some(policy)) == ffi.TERMY_OK
+        assert !policy.read().allow_title_report && policy.read().allow_font_change && !policy.read().allow_udk
+        feed(t, b"\x1b]0;hi\x07\x1b[21t")
+        assert output(t) == "\x1b]l\x1b\\"
+        assert C.terminal_set_security_policy(t, val(ffi.TermySecurityPolicy { allow_title_report: true, ..policy.read() })) == ffi.TERMY_OK
+        feed(t, b"\x1b[20t")
+        assert output(t) == "\x1b]Lhi\x1b\\"
+        let len = out<u64>()
+        let .Some(icon) = C.terminal_icon_name(t, .Some(len)) else { assert false; return }
+        assert text(icon, len.read()) == "hi"
+
+        let src = "[security]\nallow_log_file = true\n"
+        let config = out<u64>()
+        assert C.config_parse(lit(src), src.len(), .Some(config)) == ffi.TERMY_OK
+        assert C.config_security(config.read(), .Some(policy)) == ffi.TERMY_OK
+        assert policy.read().allow_log_file && !policy.read().allow_title_report
+        C.config_free(config.read())
+        assert next(t).kind == ffi.TERMY_EVENT_TITLE
+        assert C.terminal_event_window_op(t, .Some(op)) == ffi.TERMY_ERR_NOT_FOUND
+        C.terminal_free(t)
+    }
+}
+
+test "font, log file and app id" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = C.terminal_new(20, 5, 0)
+        feed(t, b"\x1b]50;xft:Iosevka:size=13\x07\x1b]50;#+2\x07\x1b]46;/tmp/x.log\x07\x1b[?46h\x1b]176;dev.termy.work\x07")
+        let font = out<ffi.TermyFontRequest>()
+        let set = next(t)
+        assert (set.kind, data(set)) == (ffi.TERMY_EVENT_FONT_CHANGE, "Iosevka")
+        assert C.terminal_event_font(t, .Some(font)) == ffi.TERMY_OK
+        assert (font.read().kind, font.read().size) == (ffi.TERMY_FONT_SET, 13.0)
+        let _ = next(t)
+        assert C.terminal_event_font(t, .Some(font)) == ffi.TERMY_OK
+        assert (font.read().kind, font.read().steps) == (ffi.TERMY_FONT_STEP, 2)
+        // Log files need the policy.
+        let app = next(t)
+        assert (app.kind, data(app)) == (ffi.TERMY_EVENT_APP_ID, "dev.termy.work")
+
+        let policy = ffi.TermySecurityPolicy { allow_title_report: false, allow_udk: false, allow_font_change: true, allow_log_file: true }
+        assert C.terminal_set_security_policy(t, val(policy)) == ffi.TERMY_OK
+        feed(t, b"\x1b]46;/tmp/x.log\x07\x1b[?46h")
+        let log = next(t)
+        assert (log.kind, data(log)) == (ffi.TERMY_EVENT_LOG_FILE, "/tmp/x.log")
+        let logging = next(t)
+        assert (logging.kind, data(logging)) == (ffi.TERMY_EVENT_LOGGING, "start")
+
+        assert C.terminal_set_font(t, lit(b"JetBrains Mono"), 14, 12.5) == ffi.TERMY_OK
+        feed(t, b"\x1b]50;?\x1b\\")
+        assert output(t) == "\x1b]50;JetBrains Mono:size=12.5\x1b\\"
+        C.terminal_free(t)
+    }
+}
+
+test "eight bit controls" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = C.terminal_new(20, 5, 0)
+        assert C.terminal_set_utf8(t, false) == ffi.TERMY_OK
+        feed(t, b"\x1b G\x9b5n")
+        let buf = array<u8>(16)
+        let len = out<u64>()
+        assert C.terminal_read_output(t, .Some(buf), 16, .Some(len)) == ffi.TERMY_OK
+        assert bytes(std.ffi.Ptr.as_const(buf), len.read()) == b"\x9b0n"
+        assert C.terminal_set_utf8(0, true) == ffi.TERMY_ERR_NULL
+        C.terminal_free(t)
+    }
+}
+
+test "host can commit a synchronized update early" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = C.terminal_new(20, 3, 0)
+        feed(t, b"\x1b[?2026hheld")
+        assert C.terminal_flush_sync(t)
+        assert !C.terminal_synchronized_output(t)
+        assert !C.terminal_flush_sync(t)
+        assert !C.terminal_flush_sync(0)
+        C.terminal_free(t)
+    }
+}
+
+test "synchronized updates" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe, std.sys.Clock.Live } {
+        let t = C.terminal_new(20, 5, 0)
+        assert C.terminal_sync_deadline_ms(t) == -1
+        feed(t, b"\x1b[?2026hx")
+        assert C.terminal_synchronized_output(t)
+        let left = C.terminal_sync_deadline_ms(t)
+        assert left >= 0 && left <= 150
+        assert !C.terminal_commit_sync_if_due(t)
+        std.sys.Clock.sleep(std.time.millis(left + 5))
+        assert C.terminal_commit_sync_if_due(t)
+        assert !C.terminal_synchronized_output(t)
+        C.terminal_free(t)
+    }
+}

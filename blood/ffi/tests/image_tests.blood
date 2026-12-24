@@ -1,0 +1,104 @@
+/// Image entry points: placements, pixels, generation and animation, called as C would.
+namespace ffi.tests
+
+test "ReGIS reports require a trusted host" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = C.terminal_new(20, 3, 0)
+        let cases: Vec<(bool, str)> = [(false, ""), (true, "[0,0]\r"), (false, "")]
+        for i in 0..cases.len() {
+            assert C.terminal_set_regis_reports(t, cases[i].0) == ffi.TERMY_OK
+            feed(t, b"\x1bc\x1bP0pR(P)\x1b\\")
+            assert output(t) == cases[i].1
+        }
+        assert C.terminal_set_regis_reports(0, true) == ffi.TERMY_ERR_NULL
+        C.terminal_free(t)
+    }
+}
+
+test "placements and pixels" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = C.terminal_new(10, 4, 100)
+        assert C.terminal_set_cell_pixel_size(t, 10, 20) == ffi.TERMY_OK
+        // A 20x40 RGBA image of one color, placed over 3 columns.
+        let pixels: Vec<u8> = []
+        for _ in 0..800u64 { pixels.push_bytes([1, 2, 3, 255]) }
+        let apc: Vec<u8> = []
+        apc.push_bytes(b"\x1b_Ga=T,f=32,s=20,v=40,c=3,i=1,q=2;")
+        engine.base64.encode(pixels, mut apc)
+        apc.push_bytes(b"\x1b\\")
+        feed(t, apc)
+        let placements = array<ffi.TermyPlacement>(2)
+        assert C.image_placements(t, .Some(placements), 0) == 1
+        // Nothing written past cap.
+        assert placements.read().image == 0 && placements.read().cols == 0
+        assert C.image_placements(t, .Some(placements), 2) == 1
+        let p = placements.read()
+        assert (p.id, p.cols, p.rows) == (1, 3, 3) && (p.x, p.y) == (0, 0)
+        assert p.dest == [0.0, 0.0, 30.0, 60.0]
+        assert p.src == [0.0, 0.0, 20.0, 40.0]
+        let image = out<ffi.TermyImage>()
+        assert C.image_get(t, p.image, .Some(image)) == ffi.TERMY_OK
+        let img = image.read()
+        assert (img.id, img.width, img.height, img.len) == (p.image, 20, 40, 3200)
+        assert bytes(img.rgba, img.len) == pixels
+        assert C.image_count(t) == 1
+        assert C.image_generation(t) != 0
+        C.terminal_free(t)
+    }
+}
+
+test "null and missing images are reported" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = C.terminal_new(10, 4, 100)
+        let img = std.Option.Some(out<ffi.TermyImage>())
+        let wake = std.Option.Some(out<u64>())
+        assert C.image_placements(0, .None, 0) == 0
+        // Null with a capacity.
+        assert C.image_placements(t, .None, 4) == 0
+        assert C.image_get(0, 1, img) == ffi.TERMY_ERR_NULL
+        assert C.image_get(t, 1, img) == ffi.TERMY_ERR_NOT_FOUND
+        assert C.image_count(0) == 0
+        assert C.image_generation(0) == 0
+        assert !C.image_animate(0, 0, wake)
+        assert !C.image_animate(t, 0, wake)
+        C.terminal_free(t)
+    }
+}
+
+test "downloads arrive as events" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = C.terminal_new(10, 4, 100)
+        // name=a.txt (base64 YS50eHQ=), contents "hi" (aGk=), not inline.
+        feed(t, b"\x1b]1337;File=name=YS50eHQ=;size=2:aGk=\x07")
+        let ev = next(t)
+        assert ev.kind == ffi.TERMY_EVENT_FILE_DOWNLOAD
+        assert data(ev) == "a.txt\0hi"
+        assert C.image_count(t) == 0
+        C.terminal_free(t)
+    }
+}
+
+/// Not in the Rust tests: `feed` reads an image file here after the parser stopped at it.
+test "an image file is read during feed" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("pixels.rgb")?
+        std.sys.Fs.write(path, [255, 0, 0, 0, 255, 0])?
+        let t = C.terminal_new(10, 4, 100)
+        let apc: Vec<u8> = []
+        apc.push_bytes(b"\x1b_Ga=T,f=24,t=f,s=2,v=1,i=7;")
+        engine.base64.encode(path, mut apc)
+        apc.push_bytes(b"\x1b\\after")
+        feed(t, apc)
+        assert output(t) == "\x1b_Gi=7;OK\x1b\\"
+        assert C.image_count(t) == 1
+        assert screen(t).contains("after")
+        C.terminal_free(t)
+    }
+}
