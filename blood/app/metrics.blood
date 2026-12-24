@@ -37,3 +37,13 @@ pub struct Metrics {
     /// The device pixels a point the cells were snapped for.
     scale: f32
 }
+
+/// The host's face slot for a style. A family is a group of four slots: regular, bold, italic,
+/// bold italic.
+pub fn TextStyle.face(s: TextStyle) -> u8 {
+    let bold: u8 = if s.weight >= 600.0 { 1 } else { 0 }
+    let italic: u8 = if s.italic { 2 } else { 0 }
+    ui.FACE_USER + s.family * 4 + bold + italic
+}
+
+pub fn TextStyle.font(s: TextStyle) -> ui.Font { ui.Font.sized(s.size, s.face()) }

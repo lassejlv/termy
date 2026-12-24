@@ -1,0 +1,137 @@
+/// The rows the window draws, in place of Rune's `grid` element and its `GridRow`: per row the
+/// background fills, one line of narrow glyphs pinned to their cells, cells drawn on their own
+/// (wide characters, clusters, joined words, icons), and vector shapes over the text. Painted in
+/// that order, as Rune does.
+namespace app.screen
+
+/// A stretch of the line in one look, from column `col`; bytes `start..end` of the line.
+@derive(Copy)
+pub struct Span { start: u64, end: u64, col: u16, bold: bool, italic: bool, color: ui.Color }
+
+/// Columns `start..end` filled behind the text.
+@derive(Copy)
+pub struct Fill { start: u16, end: u16, color: ui.Color }
+
+/// A cell drawn on its own at column `col`, `width` columns wide; bytes `start..end` of `pinned`.
+@derive(Copy)
+pub struct PinnedCell { start: u64, end: u64, col: u16, width: u16, style: app.metrics.TextStyle, color: ui.Color }
+
+pub struct GridRow {
+    /// Names what the row draws: two rows with the same number draw the same.
+    id: u64 = 0
+    /// A character for each column: a space for each empty or pinned cell.
+    text: str = ""
+    spans: Vec<Span> = []
+    fills: Vec<Fill> = []
+    cells: Vec<PinnedCell> = []
+    pinned: str = ""
+    over: app.boxdraw.Shape = app.boxdraw.Shape {}
+    /// The terminal wrapped the line: it runs on into the next row.
+    wraps: bool = false
+}
+
+/// How a row is scaled: double-width and double-height rows draw at twice the size.
+@derive(Copy)
+pub struct Scaling { x: f32 = 1.0, y: f32 = 1.0, dy: f32 = 0.0 }
+
+/// Paints the row's fills into the open group, the row's top left at the group's.
+pub fn GridRow.paint_fills<Msg>(r: GridRow, mut v: ui.View<Msg>, m: app.metrics.Metrics, k: Scaling) {
+    for f in r.fills {
+        let x = f.start.to_f32() * m.cell_w * k.x
+        let w = (f.end - f.start).to_f32() * m.cell_w * k.x
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, k.dy, w, m.cell_h * k.y), fill: f.color })
+    }
+}
+
+/// Paints the row's line and pinned cells into the open group.
+pub fn GridRow.paint_text<Msg>(r: GridRow, mut v: ui.View<Msg>, m: app.metrics.Metrics, k: Scaling) {
+    let cw = m.cell_w * k.x
+    let h = m.cell_h * k.y
+    for s in r.spans {
+        let style = app.metrics.TextStyle {
+            weight: if s.bold { 700.0 } else { m.style.weight }, italic: s.italic, size: m.style.size * k.y, ..m.style
+        }
+        let x = s.col.to_f32() * cw
+        // A slanted glyph leans out of its cell, so the run is a cell wider than its columns.
+        let w = (s.end - s.start + 1).to_f32() * cw
+        let _ = v.paint_text(r.text[s.start..s.end], ui.PaintText {
+            at: ui.Rect.new(x, k.dy, w, h), color: s.color, font: style.font(), cell_w: cw
+        })
+    }
+    for c in r.cells {
+        let style = app.metrics.TextStyle { size: c.style.size * k.y, ..c.style }
+        let at = ui.Rect.new(c.col.to_f32() * cw, k.dy, (c.width + 1).to_f32() * cw, h)
+        let _ = v.paint_text(r.pinned[c.start..c.end], ui.PaintText { at, color: c.color, font: style.font() })
+    }
+}
+
+/// Strokes one canvas holds; a longer shape goes on in the next.
+const CANVAS_STROKES: u64 = 256
+
+/// Paints the row's shapes into the open group, over what lies under it.
+pub fn GridRow.paint_over<Msg>(r: GridRow, mut v: ui.View<Msg>, size: ui.Size, k: Scaling) {
+    let lines: u64 = 0
+    for op in r.over.ops {
+        match op {
+            .Rect { rect, radii, color } => {
+                let at = ui.Rect.new(rect[0] * k.x, k.dy + rect[1] * k.y, rect[2] * k.x, rect[3] * k.y)
+                let _ = v.paint_rect(ui.PaintRect { at, fill: color, radius: radii[0] * std.f32.min(k.x, k.y) })
+            }
+            .Fill { points, color } => paint_polygon(mut v, points, color, k),
+            .Stroke { points, .. } => lines += points.len().saturating_sub(1),
+        }
+    }
+    let from: u64 = 0
+    while from < lines {
+        v.canvas_static("strokes-$from", size) { mut c => stroke_lines(mut c, r.over, from, k) }
+        from += CANVAS_STROKES
+    }
+}
+
+/// A convex polygon as a fan of triangles.
+priv fn paint_polygon<Msg>(mut v: ui.View<Msg>, points: Vec<[f32; 2]>, color: ui.Color, k: Scaling) {
+    if points.len() < 3 { return }
+    let tris: Vec<ui.engine.TriInst> = []
+    let last = points.len() - 1
+    let p = points[0]
+    for i in 1..last {
+        let a = points[i]
+        let b = points[i + 1]
+        // Edges two triangles share are sharp, so no seam shows between them.
+        let flags = (if i > 1 { ui.engine.TRI_SHARP_AB } else { 0u32 }) | (if i + 1 < last { ui.engine.TRI_SHARP_CA } else { 0u32 })
+        tris.push(ui.engine.tri_solid(
+            p[0] * k.x, k.dy + p[1] * k.y, a[0] * k.x, k.dy + a[1] * k.y, b[0] * k.x, k.dy + b[1] * k.y,
+            color, 1.0, ui.engine.NO_CLIP, flags,
+        ))
+    }
+    v.tris(tris)
+}
+
+priv fn stroke_lines(mut c: ui.canvas.Ctx, shape: app.boxdraw.Shape, from: u64, k: Scaling) {
+    let n: u64 = 0
+    for op in shape.ops {
+        if op is .Stroke { points, width, color } {
+            for i in 1..std.num.max(points.len(), 1) {
+                if n >= from && n < from + CANVAS_STROKES {
+                    let a = ui.canvas.Pt.new(points[i - 1][0] * k.x, k.dy + points[i - 1][1] * k.y)
+                    let b = ui.canvas.Pt.new(points[i][0] * k.x, k.dy + points[i][1] * k.y)
+                    c.line(a, b, ui.canvas.StrokeStyle { width: width * k.y, ink: color, caps: ui.CAP_ROUND })
+                }
+                n += 1
+            }
+        }
+    }
+}
+
+/// Draws the row as one cached node `w` points wide: built again only when its number changes.
+pub fn GridRow.draw<Msg: std.Clone>(r: GridRow, mut v: ui.View<Msg>, key: str, w: f32, m: app.metrics.Metrics, fills: bool, text: bool) {
+    let box = ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: m.cell_h } }
+    let k = Scaling {}
+    v.row_rev(key, r.id, box) { mut v =>
+        if fills { r.paint_fills(mut v, m, k) }
+        if text {
+            r.paint_text(mut v, m, k)
+            if !r.over.is_empty() { v.stack("over", box) { mut v => r.paint_over(mut v, ui.Size { w, h: m.cell_h }, k) } }
+        }
+    }
+}
