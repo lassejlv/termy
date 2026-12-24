@@ -39,6 +39,15 @@ blood/tools/setup.sh     # Blood 0.0.19, clang 19 and the libraries the app link
 just blood-run           # builds blood/.out/termy and opens it
 ```
 
+Without [just](https://github.com/casey/just), instead of the last line:
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC=clang-19
+cd blood && mkdir -p .out && blood pkg fetch && blood build app.main -o .out/termy && .out/termy
+```
+
+The window needs a Vulkan driver; on a machine with no GPU, install `mesa-vulkan-drivers`.
+
 `just` lists the other `blood-` commands. On a Mac, follow [The Blood app on a Mac](docs/MACOS-BLOOD.md).
 
 For session, tab, and pane commands, run `cargo run -p termy -- ctl --help`

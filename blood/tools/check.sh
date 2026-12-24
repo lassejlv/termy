@@ -40,6 +40,9 @@ if [ -n "${BLOOD_CC:-}" ]; then
     if [ "$(uname -s)" = Linux ]; then step app/tests/render/run.sh; fi
 fi
 step blood test
+for shell in zsh fish starship; do
+    command -v "$shell" >/dev/null || echo "note: $shell is not installed, so its shell integration test checked nothing"
+done
 step python3 tools/check_guide.py
 step ffi/tests/run.sh
 step examples/cabi/run.sh

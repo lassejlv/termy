@@ -12,9 +12,9 @@ if [ "$(uname -s)" = Linux ]; then
     # Clang 19: the C of the app and of its ui package is C23 with #embed. check.sh sets BLOOD_CC.
     # GNU ld cannot link `blood test` on 0.0.19 (anomalyco/blood#59), so lld. The dev packages are
     # windows, input, notifications and text: without their headers the ui package compiles to
-    # stubs, and nothing of the app links.
+    # stubs, and nothing of the app links. g++ is the `cc` and `c++` that the C library's tests call.
     missing=""
-    for package in clang-19 lld-19 lld libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+    for package in clang-19 lld-19 lld g++ libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
         libxcb-imdkit-dev libxcb-cursor-dev libdbus-1-dev libfreetype-dev libharfbuzz-dev \
         libfontconfig-dev unzip; do
         dpkg-query -W -f '${Status}' "$package" 2>/dev/null | grep -q ' installed$' || missing="$missing $package"
