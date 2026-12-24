@@ -174,6 +174,18 @@ pub fn Term.find_pane(s: Term, id: u32) -> Option<(u64, u64)> {
     .None
 }
 
+/// Shows `bytes` in the current pane's terminal with no shell (a scene, or a message).
+pub fn Term.show(mut s: Term, bytes: [u8]) needs { app.tx.Sys } {
+    let at = s.here()
+    let (cols, rows) = s.pane().size
+    s.tabs[s.active].panes[at].backend = app.backend.Backend.local(s.config, cols, rows, bytes)
+    s.apply_theme()
+    let _ = s.refresh(.Keep, true)
+}
+
+/// An empty local terminal for a scene or a headless test.
+pub fn Term.start(mut s: Term, id: u32) needs { app.tx.Sys } { s.on_pane(id, { mut s => s.show(b"") }) }
+
 /// Brings the input pane's screen up to date with its terminal, moving the view first.
 /// Returns whether anything drawn changed.
 pub fn Term.refresh(mut s: Term, view: View, full: bool) -> bool needs { app.tx.Sys } {
