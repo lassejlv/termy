@@ -294,13 +294,13 @@ pub fn Memory.format(m: Memory) -> str {
 /// back).
 pub fn Memory.due(m: Memory, now: u64, gap: u64) -> bool { now < m.checked || now - m.checked >= gap }
 
-priv fn Memory.load() -> Memory needs { std.sys.Env, std.sys.Fs } {
+pub fn Memory.load() -> Memory needs { std.sys.Env, std.sys.Fs } {
     let .Some(from) = memory_path() else { return Memory {} }
     let text: Option<str> = try std.sys.Fs.read_text(from)
     Memory.parse(text ?? "")
 }
 
-priv fn Memory.save(m: Memory) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn Memory.save(m: Memory) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let .Some(to) = memory_path() else { return }
     app.platform.write_atomic(to, m.format()) catch {
         e => std.sys.Stdio.eprintln("termy: could not save $to: ${engine.config.io_text(e)}")

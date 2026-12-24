@@ -545,6 +545,9 @@ test "platform" { provide { Sys } { assert probe()? >= 0 && Sys.getppid() > 0 &&
 | `E is not bound`, `a closure type forwards fails E` | a wrapper that does work after the closure cannot forward its failures: let the closure return `try ..` |
 | `signal 13` in a test | nothing ignores SIGPIPE: keep the other end of a wake-up socket open until the last write, as `engine.session.Io` does |
 | `view_escapes` on a result that passed through `with_mutex` and a closure parameter | the checker takes it for a view: `.clone()` it where it is returned on |
+| `unbound_name: app.tests.X` from `blood build` alone | a build leaves out every `*_tests.blood`, but not the `test` blocks in other files: a test that uses a helper from there goes in a `*_tests.blood` too, or the helper out of it |
+| `view_escapes` on `f(x)` where `f` returns an owned `str` or `Vec<str>` | `x` is a view, and the result might borrow from it: pass `x.clone()` or `x.to_owned()` bound to a local |
+| `block_expand: a callee uses its block formal .. as a value` | an `@inline` function must call its closure itself, not pass it on: `app/platform/system.blood` lends its state that way |
 | `requires_violation in std.hot.hot_check` at run time | wrong thread (`box_new`), or the box is already open |
 | ``pattern bindings cannot be marked `mut` `` | a payload cannot be changed in its place: take it out with `std.mem.replace`, change it, put it back (`engine/config/toml.blood`, `descend`) |
 | `match try f() {` does not parse | `match (try f()) {`: `try {` starts a block |

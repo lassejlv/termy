@@ -201,6 +201,27 @@ test "a bundle restart waits for exit then opens the installed app once" {
     }
 }
 
+test "an appimage restart starts the new one with the sessions to show" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host } { provide { std.sys.Env.Test } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let image = dir.join("Termy.AppImage")?
+        std.sys.write_text(image, "#!/bin/sh\necho \"$$1 $$RUNE_RELAUNCH_AFTER $${APPIMAGE-none} $$PWD\" > out.tmp && mv out.tmp out\n")?
+        assert std.sys.Process.run_status(std.sys.Command { args: ["755", image.clone()], ..std.sys.command("chmod") })?.status == (.Code { code: 0 })
+        let home = std.sys.Fs.resolve(dir.join(".")?)?
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        std.sys.Env.Test.set("APPIMAGE", image)
+        launch(.AppImage(image.clone()), "--termy-resume=2,9")?
+        let out = "$home/out"
+        for _ in 0..200u64 { if std.sys.Fs.exists(out)? { break }; std.time.sleep(std.time.millis(10)) }
+        assert std.sys.Fs.read_text(out)? == "--termy-resume=2,9 ${std.sys.Process.pid()} none $home\n"
+        assert (try launch(.Other, "x")) is .Err(_)
+        assert (try launch(.AppImage("$home/gone"), "x")) is .Err(e) && e.why.starts_with("couldn't restart Termy: No such file")
+    } }
+}
+
 test "the sessions of a restart are the ones on screen" {
     let list = read_sessions(r#"{"result":[{"id":"s2","tab":"t5","attached":true},{"id":"s9","tab":"t6","attached":false}]}"#)?
     assert list == [Session { id: 2, tab: 5, attached: true }, Session { id: 9, tab: 6, attached: false }]
