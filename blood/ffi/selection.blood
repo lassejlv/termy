@@ -1,0 +1,15 @@
+/// The terminal's selection: absolute lines, modes, word separators, text and hit tests.
+namespace ffi
+
+pub const TERMY_SELECTION_NONE: u32 = 0
+pub const TERMY_SELECTION_SIMPLE: u32 = 1
+pub const TERMY_SELECTION_WORD: u32 = 2
+pub const TERMY_SELECTION_LINE: u32 = 3
+pub const TERMY_SELECTION_BLOCK: u32 = 4
+
+/// `termy_point_t`: an absolute line (see `termy_terminal_viewport_line`) and a column.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct TermyPoint { line: u64, col: u16 }
+
+pub fn TermyPoint.of(p: engine.search.Point) -> TermyPoint { TermyPoint { line: p.line, col: p.col } }

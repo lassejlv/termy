@@ -1,0 +1,460 @@
+/// Input encoding: keys, mouse, paste, focus and clipboard replies into caller buffers.
+namespace ffi
+
+pub const TERMY_KEY_CHAR: u32 = 1
+pub const TERMY_KEY_ENTER: u32 = 2
+pub const TERMY_KEY_TAB: u32 = 3
+pub const TERMY_KEY_BACKSPACE: u32 = 4
+pub const TERMY_KEY_ESCAPE: u32 = 5
+pub const TERMY_KEY_UP: u32 = 6
+pub const TERMY_KEY_DOWN: u32 = 7
+pub const TERMY_KEY_LEFT: u32 = 8
+pub const TERMY_KEY_RIGHT: u32 = 9
+pub const TERMY_KEY_HOME: u32 = 10
+pub const TERMY_KEY_END: u32 = 11
+pub const TERMY_KEY_PAGE_UP: u32 = 12
+pub const TERMY_KEY_PAGE_DOWN: u32 = 13
+pub const TERMY_KEY_INSERT: u32 = 14
+pub const TERMY_KEY_DELETE: u32 = 15
+pub const TERMY_KEY_CAPS_LOCK: u32 = 16
+pub const TERMY_KEY_SCROLL_LOCK: u32 = 17
+pub const TERMY_KEY_NUM_LOCK: u32 = 18
+pub const TERMY_KEY_PRINT_SCREEN: u32 = 19
+pub const TERMY_KEY_PAUSE: u32 = 20
+pub const TERMY_KEY_MENU: u32 = 21
+pub const TERMY_KEY_F1: u32 = 0x100
+pub const TERMY_KEY_F35: u32 = 0x122
+pub const TERMY_KEY_KP_0: u32 = 0x200
+pub const TERMY_KEY_KP_1: u32 = 0x201
+pub const TERMY_KEY_KP_2: u32 = 0x202
+pub const TERMY_KEY_KP_3: u32 = 0x203
+pub const TERMY_KEY_KP_4: u32 = 0x204
+pub const TERMY_KEY_KP_5: u32 = 0x205
+pub const TERMY_KEY_KP_6: u32 = 0x206
+pub const TERMY_KEY_KP_7: u32 = 0x207
+pub const TERMY_KEY_KP_8: u32 = 0x208
+pub const TERMY_KEY_KP_9: u32 = 0x209
+pub const TERMY_KEY_KP_DECIMAL: u32 = 0x20a
+pub const TERMY_KEY_KP_DIVIDE: u32 = 0x20b
+pub const TERMY_KEY_KP_MULTIPLY: u32 = 0x20c
+pub const TERMY_KEY_KP_SUBTRACT: u32 = 0x20d
+pub const TERMY_KEY_KP_ADD: u32 = 0x20e
+pub const TERMY_KEY_KP_ENTER: u32 = 0x20f
+pub const TERMY_KEY_KP_EQUAL: u32 = 0x210
+pub const TERMY_KEY_KP_SEPARATOR: u32 = 0x211
+pub const TERMY_KEY_KP_LEFT: u32 = 0x212
+pub const TERMY_KEY_KP_RIGHT: u32 = 0x213
+pub const TERMY_KEY_KP_UP: u32 = 0x214
+pub const TERMY_KEY_KP_DOWN: u32 = 0x215
+pub const TERMY_KEY_KP_PAGE_UP: u32 = 0x216
+pub const TERMY_KEY_KP_PAGE_DOWN: u32 = 0x217
+pub const TERMY_KEY_KP_HOME: u32 = 0x218
+pub const TERMY_KEY_KP_END: u32 = 0x219
+pub const TERMY_KEY_KP_INSERT: u32 = 0x21a
+pub const TERMY_KEY_KP_DELETE: u32 = 0x21b
+pub const TERMY_KEY_KP_BEGIN: u32 = 0x21c
+pub const TERMY_KEY_LEFT_SHIFT: u32 = 0x300
+pub const TERMY_KEY_LEFT_CONTROL: u32 = 0x301
+pub const TERMY_KEY_LEFT_ALT: u32 = 0x302
+pub const TERMY_KEY_LEFT_SUPER: u32 = 0x303
+pub const TERMY_KEY_RIGHT_SHIFT: u32 = 0x304
+pub const TERMY_KEY_RIGHT_CONTROL: u32 = 0x305
+pub const TERMY_KEY_RIGHT_ALT: u32 = 0x306
+pub const TERMY_KEY_RIGHT_SUPER: u32 = 0x307
+
+pub const TERMY_MOD_SHIFT: u32 = engine.input.Mods.SHIFT.bits.to_u32()
+pub const TERMY_MOD_ALT: u32 = engine.input.Mods.ALT.bits.to_u32()
+pub const TERMY_MOD_CTRL: u32 = engine.input.Mods.CTRL.bits.to_u32()
+pub const TERMY_MOD_SUPER: u32 = engine.input.Mods.SUPER.bits.to_u32()
+pub const TERMY_MOD_CAPS_LOCK: u32 = engine.input.Mods.CAPS_LOCK.bits.to_u32()
+pub const TERMY_MOD_NUM_LOCK: u32 = engine.input.Mods.NUM_LOCK.bits.to_u32()
+
+pub const TERMY_KEY_PRESS: u32 = 0
+pub const TERMY_KEY_REPEAT: u32 = 1
+pub const TERMY_KEY_RELEASE: u32 = 2
+
+pub const TERMY_MOUSE_PRESS: u32 = 0
+pub const TERMY_MOUSE_RELEASE: u32 = 1
+pub const TERMY_MOUSE_MOTION: u32 = 2
+
+pub const TERMY_MOUSE_BUTTON_NONE: u32 = 0
+pub const TERMY_MOUSE_BUTTON_LEFT: u32 = 1
+pub const TERMY_MOUSE_BUTTON_MIDDLE: u32 = 2
+pub const TERMY_MOUSE_BUTTON_RIGHT: u32 = 3
+pub const TERMY_MOUSE_BUTTON_WHEEL_UP: u32 = 4
+pub const TERMY_MOUSE_BUTTON_WHEEL_DOWN: u32 = 5
+pub const TERMY_MOUSE_BUTTON_WHEEL_LEFT: u32 = 6
+pub const TERMY_MOUSE_BUTTON_WHEEL_RIGHT: u32 = 7
+pub const TERMY_MOUSE_BUTTON_BACK: u32 = 8
+pub const TERMY_MOUSE_BUTTON_FORWARD: u32 = 9
+pub const TERMY_MOUSE_BUTTON_10: u32 = 10
+pub const TERMY_MOUSE_BUTTON_11: u32 = 11
+
+pub const TERMY_MOUSE_MODE_NONE: u8 = 0
+pub const TERMY_MOUSE_MODE_X10: u8 = 1
+pub const TERMY_MOUSE_MODE_NORMAL: u8 = 2
+pub const TERMY_MOUSE_MODE_BUTTON_EVENT: u8 = 3
+pub const TERMY_MOUSE_MODE_ANY_EVENT: u8 = 4
+pub const TERMY_MOUSE_ENCODING_X10: u8 = 0
+pub const TERMY_MOUSE_ENCODING_SGR: u8 = 1
+pub const TERMY_MOUSE_ENCODING_URXVT: u8 = 2
+pub const TERMY_MOUSE_ENCODING_UTF8: u8 = 3
+pub const TERMY_MOUSE_ENCODING_SGR_PIXELS: u8 = 4
+pub const TERMY_KITTY_DISAMBIGUATE: u8 = engine.input.KittyFlags.DISAMBIGUATE
+pub const TERMY_KITTY_REPORT_EVENT_TYPES: u8 = engine.input.KittyFlags.REPORT_EVENT_TYPES
+pub const TERMY_KITTY_REPORT_ALTERNATE_KEYS: u8 = engine.input.KittyFlags.REPORT_ALTERNATE_KEYS
+pub const TERMY_KITTY_REPORT_ALL_KEYS: u8 = engine.input.KittyFlags.REPORT_ALL_KEYS
+pub const TERMY_KITTY_REPORT_ASSOCIATED_TEXT: u8 = engine.input.KittyFlags.REPORT_ASSOCIATED_TEXT
+
+/// `TERMY_KEY_ENTER` through `TERMY_KEY_MENU`, in order.
+const KEYS: [engine.input.Key; 20] = [
+    .Enter,
+    .Tab,
+    .Backspace,
+    .Escape,
+    .Up,
+    .Down,
+    .Left,
+    .Right,
+    .Home,
+    .End,
+    .PageUp,
+    .PageDown,
+    .Insert,
+    .Delete,
+    .CapsLock,
+    .ScrollLock,
+    .NumLock,
+    .PrintScreen,
+    .Pause,
+    .Menu,
+]
+
+const KEYPAD: [engine.input.Keypad; 29] = [
+    .D0,
+    .D1,
+    .D2,
+    .D3,
+    .D4,
+    .D5,
+    .D6,
+    .D7,
+    .D8,
+    .D9,
+    .Decimal,
+    .Divide,
+    .Multiply,
+    .Subtract,
+    .Add,
+    .Enter,
+    .Equal,
+    .Separator,
+    .Left,
+    .Right,
+    .Up,
+    .Down,
+    .PageUp,
+    .PageDown,
+    .Home,
+    .End,
+    .Insert,
+    .Delete,
+    .Begin,
+]
+
+const MODIFIER_KEYS: [engine.input.ModifierKey; 8] = [
+    .LeftShift,
+    .LeftControl,
+    .LeftAlt,
+    .LeftSuper,
+    .RightShift,
+    .RightControl,
+    .RightAlt,
+    .RightSuper,
+]
+
+const BUTTONS: [engine.input.MouseButton; 11] = [
+    .Left,
+    .Middle,
+    .Right,
+    .WheelUp,
+    .WheelDown,
+    .WheelLeft,
+    .WheelRight,
+    .Back,
+    .Forward,
+    .Button10,
+    .Button11,
+]
+
+const MOUSE_MODES: [engine.input.MouseMode; 5] = [
+    .None,
+    .X10,
+    .Normal,
+    .ButtonEvent,
+    .AnyEvent,
+]
+
+const MOUSE_ENCODINGS: [engine.input.MouseEncoding; 5] = [
+    .X10,
+    .Sgr,
+    .Urxvt,
+    .Utf8,
+    .SgrPixels,
+]
+
+@repr(C)
+@derive(Copy, Eq, Show, Default)
+pub struct TermyInputModes {
+    app_cursor: bool = false,
+    app_keypad: bool = false,
+    bracketed_paste: bool = false,
+    focus_events: bool = false,
+    alt_screen: bool = false,
+    newline: bool = false,
+    mouse: u8 = 0,
+    mouse_encoding: u8 = 0,
+    kitty_flags: u8 = 0,
+    alternate_scroll: bool = false,
+    mouse_shift: bool = false,
+    cell_width: u16 = 0,
+    cell_height: u16 = 0,
+    alt_no_escape: bool = false,
+    app_escape: bool = false,
+    modify_other_keys: u8 = 0,
+    format_other_keys: bool = false,
+    paste_events: bool = false,
+    backarrow_bs: bool = false,
+}
+
+priv fn index_of<T: std.Eq>(all: [T], v: T) -> u8 {
+    for i in 0..all.len() { if all[i] == v { return i.to_u8() } }
+    0
+}
+
+pub fn TermyInputModes.from_engine(m: engine.input.InputModes) -> TermyInputModes {
+    TermyInputModes {
+        app_cursor: m.app_cursor,
+        app_keypad: m.app_keypad,
+        bracketed_paste: m.bracketed_paste,
+        focus_events: m.focus_events,
+        alt_screen: m.alt_screen,
+        newline: m.newline,
+        mouse: index_of(MOUSE_MODES, m.mouse),
+        mouse_encoding: index_of(MOUSE_ENCODINGS, m.mouse_encoding),
+        kitty_flags: m.kitty_flags,
+        alternate_scroll: m.alternate_scroll,
+        mouse_shift: m.mouse_shift,
+        cell_width: m.cell_size.0,
+        cell_height: m.cell_size.1,
+        alt_no_escape: !m.alt_escape,
+        app_escape: m.app_escape,
+        modify_other_keys: m.modify_other_keys,
+        format_other_keys: m.format_other_keys,
+        paste_events: m.paste_events,
+        backarrow_bs: m.backarrow_bs,
+    }
+}
+
+pub fn TermyInputModes.to_engine(m: TermyInputModes) -> engine.input.InputModes fails { Error } {
+    if m.mouse.to_u64() >= MOUSE_MODES.len() || m.mouse_encoding.to_u64() >= MOUSE_ENCODINGS.len() { fail Error.invalid() }
+    engine.input.InputModes {
+        app_cursor: m.app_cursor,
+        app_keypad: m.app_keypad,
+        bracketed_paste: m.bracketed_paste,
+        focus_events: m.focus_events,
+        mouse: MOUSE_MODES[m.mouse.to_u64()],
+        mouse_encoding: MOUSE_ENCODINGS[m.mouse_encoding.to_u64()],
+        kitty_flags: m.kitty_flags & engine.input.KittyFlags.ALL,
+        alt_screen: m.alt_screen,
+        newline: m.newline,
+        alternate_scroll: m.alternate_scroll,
+        mouse_shift: m.mouse_shift,
+        cell_size: (m.cell_width, m.cell_height),
+        alt_escape: !m.alt_no_escape,
+        app_escape: m.app_escape,
+        modify_other_keys: std.num.min(m.modify_other_keys, 2),
+        format_other_keys: m.format_other_keys,
+        paste_events: m.paste_events,
+        backarrow_bs: m.backarrow_bs,
+    }
+}
+
+@repr(C)
+@derive(Copy)
+pub struct TermyKeyEvent {
+    key: u32,
+    codepoint: u32,
+    shifted_codepoint: u32,
+    base_layout_codepoint: u32,
+    mods: u32,
+    action: u32,
+    text: std.ffi.Ptr<u8>,
+    text_len: u64,
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct TermyMouseEvent {
+    action: u32,
+    button: u32,
+    mods: u32,
+    col: u16,
+    row: u16,
+    has_pixel: bool,
+    pixel_x: i32,
+    pixel_y: i32,
+}
+
+pub fn TermyMouseEvent.to_engine(e: TermyMouseEvent) -> engine.input.MouseEvent fails { Error } {
+    let action: engine.input.MouseAction = if e.action == TERMY_MOUSE_PRESS { .Press }
+        else if e.action == TERMY_MOUSE_RELEASE { .Release }
+        else if e.action == TERMY_MOUSE_MOTION { .Motion }
+        else { fail Error.invalid() }
+    let button: Option<engine.input.MouseButton> = .None
+    if e.button != TERMY_MOUSE_BUTTON_NONE {
+        let i = e.button.to_u64() - 1
+        if i >= BUTTONS.len() { fail Error.invalid() }
+        button = .Some(BUTTONS[i])
+    }
+    engine.input.MouseEvent {
+        action,
+        button,
+        col: e.col,
+        row: e.row,
+        mods: mods(e.mods)?,
+        pixel: if e.has_pixel { .Some((e.pixel_x, e.pixel_y)) } else { .None },
+    }
+}
+
+/// `termy_mouse_tracker_t`: the last position reported, kept by the caller.
+@repr(C)
+@derive(Copy, Eq, Show, Default)
+pub struct TermyMouseTracker { valid: bool = false, x: i32 = 0, y: i32 = 0 }
+
+priv fn mods(bits: u32) -> engine.input.Mods fails { Error } {
+    if bits > 0xff { fail Error.invalid() }
+    engine.input.Mods.from_bits(bits.to_u8())
+}
+
+priv fn optional_char(c: u32) -> Option<u32> fails { Error } {
+    if c == 0 { return .None }
+    if !engine.text.is_scalar(c) { fail Error.invalid() }
+    .Some(c)
+}
+
+priv fn key(ev: TermyKeyEvent) -> engine.input.Key fails { Error } {
+    let k = ev.key
+    if k == TERMY_KEY_CHAR {
+        let .Some(c) = optional_char(ev.codepoint)? else { fail Error.invalid() }
+        return .Char(c)
+    }
+    let enter = k.wrapping_sub(TERMY_KEY_ENTER).to_u64()
+    if enter < KEYS.len() { return KEYS[enter] }
+    let f = k.wrapping_sub(TERMY_KEY_F1)
+    if f < 35 { return .F((f + 1).to_u8()) }
+    let keypad = k.wrapping_sub(TERMY_KEY_KP_0).to_u64()
+    if keypad < KEYPAD.len() { return .Keypad(KEYPAD[keypad]) }
+    let modifier = k.wrapping_sub(TERMY_KEY_LEFT_SHIFT).to_u64()
+    if modifier < MODIFIER_KEYS.len() { return .Modifier(MODIFIER_KEYS[modifier]) }
+    fail Error.invalid()
+}
+
+/// The engine's view of a C key event, with its text beside it; [`KeyInput.event`] joins them.
+priv struct KeyInput { ev: engine.input.KeyEvent, text: str }
+
+priv fn key_event(event: Option<std.ffi.Ptr<TermyKeyEvent>>) -> KeyInput needs { Shim, std.Unsafe } fails { Error } {
+    let ev = read(event)?
+    let action: engine.input.KeyAction = if ev.action == TERMY_KEY_PRESS { .Press }
+        else if ev.action == TERMY_KEY_REPEAT { .Repeat }
+        else if ev.action == TERMY_KEY_RELEASE { .Release }
+        else { fail Error.invalid() }
+    let key = key(ev)?
+    let mods = mods(ev.mods)?
+    let text = utf8(opt(ev.text), ev.text_len)?
+    let shifted_key = optional_char(ev.shifted_codepoint)?
+    let base_layout_key = optional_char(ev.base_layout_codepoint)?
+    KeyInput { ev: engine.input.KeyEvent { key, mods, action, text: "", shifted_key, base_layout_key }, text }
+}
+
+priv fn KeyInput.event(k: KeyInput) -> engine.input.KeyEvent { k.ev.with_text(k.text) }
+
+@export("termy_encode_key")
+pub fn termy_encode_key(event: Option<std.ffi.Ptr<TermyKeyEvent>>, modes: Option<std.ffi.Ptr<TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try encode_key(event, modes, buf, cap, len)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn encode_key(event: Option<std.ffi.Ptr<TermyKeyEvent>>, modes: Option<std.ffi.Ptr<TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+    let input = key_event(event)?
+    let modes = read(modes)?.to_engine()?
+    let out: Vec<u8> = []
+    engine.input.encode_key(input.event(), modes, mut out)
+    copy_out(out, buf, cap, len)?
+}
+
+@export("termy_encode_mouse")
+pub fn termy_encode_mouse(event: Option<std.ffi.Ptr<TermyMouseEvent>>, modes: Option<std.ffi.Ptr<TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try encode_mouse(event, modes, buf, cap, len)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn encode_mouse(event: Option<std.ffi.Ptr<TermyMouseEvent>>, modes: Option<std.ffi.Ptr<TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+    let event = read(event)?.to_engine()?
+    let modes = read(modes)?.to_engine()?
+    let out: Vec<u8> = []
+    let _ = engine.input.encode_mouse(event, modes, mut out)
+    copy_out(out, buf, cap, len)?
+}
+
+@export("termy_encode_mouse_tracked")
+pub fn termy_encode_mouse_tracked(tracker: Option<std.ffi.MutPtr<TermyMouseTracker>>, event: Option<std.ffi.Ptr<TermyMouseEvent>>, modes: Option<std.ffi.Ptr<TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try encode_mouse_tracked(tracker, event, modes, buf, cap, len)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn encode_mouse_tracked(tracker: Option<std.ffi.MutPtr<TermyMouseTracker>>, event: Option<std.ffi.Ptr<TermyMouseEvent>>, modes: Option<std.ffi.Ptr<TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+    let .Some(tracker) = tracker else { fail Error.null() }
+    let state = tracker.read()
+    let event = read(event)?.to_engine()?
+    let modes = read(modes)?.to_engine()?
+    let next = engine.input.MouseTracker { last: if state.valid { .Some((state.x, state.y)) } else { .None } }
+    let out: Vec<u8> = []
+    let _ = next.encode(event, modes, mut out)
+    copy_out(out, buf, cap, len)?
+    if next.last is .Some((x, y)) { tracker.write(TermyMouseTracker { valid: true, x, y }) }
+}
+
+@export("termy_encode_scroll")
+pub fn termy_encode_scroll(lines: i32, modes: Option<std.ffi.Ptr<TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try encode_scroll(lines, modes, buf, cap, len)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn encode_scroll(lines: i32, modes: Option<std.ffi.Ptr<TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+    let modes = read(modes)?.to_engine()?
+    let out: Vec<u8> = []
+    let _ = engine.input.encode_scroll(lines, modes, mut out)
+    copy_out(out, buf, cap, len)?
+}
+
+@export("termy_encode_paste")
+pub fn termy_encode_paste(text: Option<std.ffi.Ptr<u8>>, text_len: u64, modes: Option<std.ffi.Ptr<TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try encode_paste(text, text_len, modes, buf, cap, len)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn encode_paste(text: Option<std.ffi.Ptr<u8>>, text_len: u64, modes: Option<std.ffi.Ptr<TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+    let text = utf8(text, text_len)?
+    let modes = read(modes)?.to_engine()?
+    let out: Vec<u8> = []
+    engine.input.encode_paste(text, modes, mut out)
+    copy_out(out, buf, cap, len)?
+}
+
+@export("termy_encode_focus")
+pub fn termy_encode_focus(focused: bool, modes: Option<std.ffi.Ptr<TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try encode_focus(focused, modes, buf, cap, len)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn encode_focus(focused: bool, modes: Option<std.ffi.Ptr<TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+    let modes = read(modes)?.to_engine()?
+    let out: Vec<u8> = []
+    engine.input.encode_focus(focused, modes, mut out)
+    copy_out(out, buf, cap, len)?
+}

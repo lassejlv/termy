@@ -1,0 +1,151 @@
+/// Result codes, the per-thread error message and the pointer checks every entry point goes
+/// through.
+///
+/// A handle is a `std.hot` box, opaque to C, 0 for `NULL`. An entry point runs its body inside
+/// `Shim.call`: a bug there ends the process with a message, as `panic=abort` does in the Rust
+/// release library.
+namespace ffi
+
+pub const TERMY_OK: u32 = 0
+pub const TERMY_ERR_NULL: u32 = 1
+pub const TERMY_ERR_INVALID: u32 = 2
+pub const TERMY_ERR_BUFFER_TOO_SMALL: u32 = 3
+pub const TERMY_ERR_NOT_FOUND: u32 = 4
+pub const TERMY_ERR_IO: u32 = 5
+pub const TERMY_ERR_PARSE: u32 = 6
+pub const TERMY_ERR_BUSY: u32 = 7
+/// Never returned: a bug ends the process.
+pub const TERMY_ERR_PANIC: u32 = 8
+
+/// The library's C half, `shim.c`.
+pub extern service Shim {
+    fn call(body: (std.ffi.Ctx) -> u32, ctx: std.ffi.Ctx) -> u32 = "termy_ffi_call";
+    fn with_bytes(body: (std.ffi.Ctx, [u8]) -> u32, ctx: std.ffi.Ctx, p: Option<std.ffi.Ptr<u8>>, len: u64) -> u32 = "termy_ffi_with_bytes";
+    fn strlen(s: std.ffi.Ptr<u8>) -> u64 = "termy_ffi_strlen";
+    fn copy_in(mut dst: [u8], src: std.ffi.Ptr<u8>) = "termy_ffi_copy_in";
+    fn copy_out(dst: std.ffi.MutPtr<u8>, src: [u8]) = "termy_ffi_copy_out";
+    fn ptr(bytes: [u8]) -> Option<std.ffi.Ptr<u8>> = "termy_ffi_ptr";
+    fn set_error(message: [u8]) = "termy_ffi_set_error";
+    fn last_error() -> Option<std.ffi.Ptr<u8>> = "termy_ffi_last_error";
+    fn lock() = "termy_ffi_lock";
+    fn unlock() = "termy_ffi_unlock";
+}
+
+/// A failed call: its result code and, where it helps, a message for `termy_last_error_message`.
+@derive(Eq, Show)
+pub struct Error { code: u32, message: Option<str> = .None }
+
+pub fn Error.null() -> Error { Error { code: TERMY_ERR_NULL } }
+pub fn Error.invalid() -> Error { Error { code: TERMY_ERR_INVALID } }
+pub fn Error.too_small() -> Error { Error { code: TERMY_ERR_BUFFER_TOO_SMALL } }
+pub fn Error.not_found() -> Error { Error { code: TERMY_ERR_NOT_FOUND } }
+
+pub fn Error.msg(code: u32, message: str) -> Error { Error { code, message: .Some(message.clone()) } }
+
+/// The code C gets for an entry point's result; records the message.
+pub fn status(r: Result<(), Error>) -> u32 needs { Shim } {
+    match r {
+        .Ok(_) => TERMY_OK,
+        .Err(e) => {
+            if e.message is .Some(message) { Shim.set_error(message) }
+            e.code
+        }
+    }
+}
+
+/// Returns the message of the last failed call on this thread, NUL-terminated.
+@export("termy_last_error_message")
+pub fn termy_last_error_message() -> Option<std.ffi.Ptr<u8>> { provide { Shim } { Shim.last_error() } }
+
+/// A handle argument: `TERMY_ERR_NULL` for `NULL`.
+pub fn handle(h: u64) -> u64 fails { Error } { if h == 0 { fail Error.null() } else { h } }
+
+/// A struct argument.
+pub fn read<T: std.Copy>(p: Option<std.ffi.Ptr<T>>) -> T needs { std.Unsafe } fails { Error } {
+    let .Some(p) = p else { fail Error.null() }
+    p.read()
+}
+
+/// A pointer field, which may be null, as a pointer argument.
+pub fn opt<T>(p: std.ffi.Ptr<T>) -> Option<std.ffi.Ptr<T>> { if p.is_null() { .None } else { .Some(p) } }
+
+/// Whether `len` elements at `p` can be a slice: `p` may be null only when `len` is 0.
+pub fn check_slice(null: bool, len: u64, size: u64) -> bool fails { Error } {
+    if len == 0 { return false }
+    if null { fail Error.null() }
+    if len > std.i64.MAX.to_u64() / size { fail Error.invalid() }
+    true
+}
+
+/// `len` bytes at `p`, copied; `p` may be null when `len` is 0. Large input goes through
+/// `Shim.with_bytes` after `check_slice` instead.
+pub fn bytes(p: Option<std.ffi.Ptr<u8>>, len: u64) -> Vec<u8> needs { Shim } fails { Error } {
+    if !check_slice(p is .None, len, 1)? { return [] }
+    let .Some(p) = p else { return [] }
+    let out: Vec<u8> = Vec.filled(len, 0)
+    Shim.copy_in(mut out, p)
+    out
+}
+
+/// Bytes as UTF-8, borrowed.
+pub fn text(bytes: [u8]) -> str fails { Error } {
+    std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail Error.msg(TERMY_ERR_INVALID, "text is not UTF-8") }
+}
+
+/// A string argument, copied.
+pub fn utf8(p: Option<std.ffi.Ptr<u8>>, len: u64) -> str needs { Shim } fails { Error } { text(bytes(p, len)?)? }
+
+/// A NUL-terminated string as UTF-8, copied.
+pub fn c_str(p: Option<std.ffi.Ptr<u8>>) -> str needs { Shim } fails { Error } {
+    let .Some(s) = p else { fail Error.null() }
+    let b = bytes(p, Shim.strlen(s))?
+    std.text.from_utf8_slice(b) catch { std.Malformed { .. } => fail Error.msg(TERMY_ERR_INVALID, "string is not UTF-8") }
+}
+
+pub fn write<T: std.Copy>(out: Option<std.ffi.MutPtr<T>>, move value: T) needs { std.Unsafe } fails { Error } {
+    let .Some(out) = out else { fail Error.null() }
+    out.write(move value)
+}
+
+/// Writes `src.len()` to `*len` and copies `src` into `buf` when it fits in `cap` bytes.
+pub fn copy_out(src: [u8], buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+    write(len, src.len())?
+    if src.len() > cap { fail Error.too_small() }
+    if src.is_empty() { return }
+    let .Some(buf) = buf else { fail Error.null() }
+    Shim.copy_out(buf, src)
+}
+
+/// The address of a string the engine owns, never null: an empty string gives a pointer that may
+/// dangle, as an empty `str`'s does in Rust.
+pub fn str_ptr(s: str) -> std.ffi.Ptr<u8> needs { Shim, std.Unsafe } { bytes_ptr(s) }
+
+pub fn bytes_ptr(b: [u8]) -> std.ffi.Ptr<u8> needs { Shim, std.Unsafe } { Shim.ptr(b) ?? std.ffi.Ptr.from_raw(1) }
+
+/// Borrowed string out-params: `*ptr` and `*len`, or NULL and 0 for `.None`.
+pub fn write_str(s: Option<view str>, ptr: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+    let .Some(ptr) = ptr else { fail Error.null() }
+    let .Some(len) = len else { fail Error.null() }
+    match s {
+        .Some(s) => { ptr.write(str_ptr(s)); len.write(s.len()) }
+        .None => { ptr.write(std.ffi.Ptr.null()); len.write(0) }
+    }
+}
+
+/// A handle several threads may use: a second owner of what its box holds, so the box is open only
+/// for a moment. Release it on every path.
+pub fn shared<T: ?Discard + std.Portable + std.Shareable>(h: u64) -> std.sync.Shared<T> needs { Shim } fails { Error } {
+    let h = handle(h)?
+    Shim.lock()
+    let s = std.hot.with_box<std.sync.Shared<T>, std.sync.Shared<T>>(h) { s => s.share() }
+    Shim.unlock()
+    s
+}
+
+/// The box of such a handle.
+pub fn shared_box<T: std.Portable + std.Shareable>(move s: std.sync.Shared<T>) -> u64 {
+    match move std.hot.try_box_new_shared(move s) {
+        .Ok(h) => h,
+        .Err(s) => { std.sync.Shared.release<T>(move s); 0 }
+    }
+}

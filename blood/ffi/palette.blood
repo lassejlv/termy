@@ -1,0 +1,52 @@
+/// Colors: the terminal palette, read and replaced as one struct.
+namespace ffi
+
+@repr(C)
+@derive(Copy, Eq, Show, Default)
+pub struct TermyRgb { r: u8 = 0, g: u8 = 0, b: u8 = 0 }
+
+pub fn TermyRgb.of(c: engine.terminal.Rgb) -> TermyRgb { TermyRgb { r: c.r, g: c.g, b: c.b } }
+
+pub fn TermyRgb.to_engine(c: TermyRgb) -> engine.terminal.Rgb { engine.terminal.Rgb.new(c.r, c.g, c.b) }
+
+@repr(C)
+@derive(Copy)
+pub struct TermyPalette {
+    colors: [TermyRgb; 256],
+    foreground: TermyRgb,
+    background: TermyRgb,
+    /// Meaningful when `has_cursor`; otherwise the cursor takes the cell's foreground.
+    cursor: TermyRgb,
+    has_cursor: bool,
+}
+
+pub fn TermyPalette.of(p: engine.terminal.Palette) -> TermyPalette {
+    let colors: [TermyRgb; 256] = [TermyRgb {}; 256]
+    for i in 0..256u64 { colors[i] = TermyRgb.of(p.colors[i]) }
+    TermyPalette {
+        colors,
+        foreground: TermyRgb.of(p.foreground),
+        background: TermyRgb.of(p.background),
+        cursor: TermyRgb.of(p.cursor ?? engine.terminal.Rgb {}),
+        has_cursor: p.cursor is .Some(_),
+    }
+}
+
+pub fn TermyPalette.to_engine(p: TermyPalette) -> engine.terminal.Palette {
+    let palette: engine.terminal.Palette = std.Default.default()
+    for i in 0..256u64 { palette.colors[i] = p.colors[i].to_engine() }
+    palette.foreground = p.foreground.to_engine()
+    palette.background = p.background.to_engine()
+    palette.cursor = if p.has_cursor { .Some(p.cursor.to_engine()) } else { .None }
+    palette
+}
+
+pub const TERMY_COLOR_CURSOR_TEXT: u32 = 1
+pub const TERMY_COLOR_SELECTION_BACKGROUND: u32 = 2
+pub const TERMY_COLOR_SELECTION_FOREGROUND: u32 = 3
+pub const TERMY_COLOR_VISUAL_BELL: u32 = 4
+pub const TERMY_COLOR_SPECIAL_BOLD: u32 = 5
+pub const TERMY_COLOR_SPECIAL_UNDERLINE: u32 = 6
+pub const TERMY_COLOR_SPECIAL_BLINK: u32 = 7
+pub const TERMY_COLOR_SPECIAL_REVERSE: u32 = 8
+pub const TERMY_COLOR_SPECIAL_ITALIC: u32 = 9

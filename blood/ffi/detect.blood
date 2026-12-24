@@ -1,0 +1,13 @@
+/// URLs and file paths in plain text, found on demand (`termy_detect_at`, `termy_detect_viewport`).
+namespace ffi
+
+pub const TERMY_DETECT_URLS: u32 = 0x01
+pub const TERMY_DETECT_PATHS: u32 = 0x02
+
+pub const TERMY_DETECTED_URL: u32 = 0
+pub const TERMY_DETECTED_PATH: u32 = 1
+
+/// `termy_detected_t`: a URL or path's first and last cell, and a path's `:line:col`.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct TermyDetected { start: TermyPoint, end: TermyPoint, kind: u32, line: u32, column: u32 }

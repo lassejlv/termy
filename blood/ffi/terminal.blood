@@ -1,0 +1,71 @@
+/// The terminal handle: lifecycle, feeding, cursor, title, replies, events and modes.
+namespace ffi
+
+pub const TERMY_CURSOR_BLOCK: u32 = 0
+pub const TERMY_CURSOR_UNDERLINE: u32 = 1
+pub const TERMY_CURSOR_BAR: u32 = 2
+
+pub const TERMY_EVENT_TITLE: u32 = 1
+pub const TERMY_EVENT_BELL: u32 = 2
+pub const TERMY_EVENT_CLIPBOARD_STORE: u32 = 3
+pub const TERMY_EVENT_CLIPBOARD_LOAD: u32 = 4
+pub const TERMY_EVENT_CWD: u32 = 5
+pub const TERMY_EVENT_NOTIFICATION: u32 = 6
+pub const TERMY_EVENT_RESIZE_REQUEST: u32 = 7
+pub const TERMY_EVENT_CLIPBOARD_READ_REQUEST: u32 = 8
+pub const TERMY_EVENT_PROGRAM_STATUS: u32 = 9
+pub const TERMY_EVENT_PROGRESS: u32 = 10
+pub const TERMY_EVENT_POINTER_SHAPE: u32 = 11
+pub const TERMY_EVENT_DESKTOP_NOTIFICATION: u32 = 12
+pub const TERMY_EVENT_CLOSE_NOTIFICATION: u32 = 13
+pub const TERMY_EVENT_NOTIFICATIONS_ALIVE: u32 = 14
+pub const TERMY_EVENT_WINDOW_OP: u32 = 15
+pub const TERMY_EVENT_USER_VAR: u32 = 16
+pub const TERMY_EVENT_REMOTE_HOST: u32 = 17
+pub const TERMY_EVENT_ATTENTION: u32 = 18
+pub const TERMY_EVENT_BADGE: u32 = 19
+pub const TERMY_EVENT_FONT_CHANGE: u32 = 20
+pub const TERMY_EVENT_LOG_FILE: u32 = 21
+pub const TERMY_EVENT_LOGGING: u32 = 22
+pub const TERMY_EVENT_APP_ID: u32 = 23
+pub const TERMY_EVENT_CLIPBOARD_WRITE: u32 = 24
+pub const TERMY_EVENT_CLIPBOARD_MIME_READ: u32 = 25
+pub const TERMY_EVENT_FILE_DOWNLOAD: u32 = 26
+pub const TERMY_EVENT_TAB_COLOR: u32 = 27
+pub const TERMY_EVENT_CONTEXTS: u32 = 28
+
+pub const TERMY_CLIPBOARD_READ_ALLOW: u32 = 0
+pub const TERMY_CLIPBOARD_READ_ASK: u32 = 1
+pub const TERMY_CLIPBOARD_READ_DENY: u32 = 2
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct TermyClipboardPolicy { read: u32, write: bool }
+
+pub fn TermyClipboardPolicy.of(policy: engine.terminal.ClipboardPolicy) -> TermyClipboardPolicy {
+    let read = match policy.read {
+        .Allow => TERMY_CLIPBOARD_READ_ALLOW,
+        .Ask => TERMY_CLIPBOARD_READ_ASK,
+        .Deny => TERMY_CLIPBOARD_READ_DENY,
+    }
+    TermyClipboardPolicy { read, write: policy.write }
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct TermyCursor { x: u16, y: u16, shape: u32, visible: bool, blinking: bool }
+
+@repr(C)
+@derive(Copy)
+pub struct TermyEvent { kind: u32, selection: u8, cols: u16, rows: u16, data: std.ffi.Ptr<u8>, len: u64 }
+
+pub fn shape(shape: engine.terminal.CursorShape) -> u32 {
+    match shape {
+        .Block => TERMY_CURSOR_BLOCK,
+        .Underline => TERMY_CURSOR_UNDERLINE,
+        .Bar => TERMY_CURSOR_BAR,
+    }
+}
+
+pub const TERMY_COLOR_SCHEME_DARK: u32 = 1
+pub const TERMY_COLOR_SCHEME_LIGHT: u32 = 2

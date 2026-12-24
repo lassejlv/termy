@@ -1,0 +1,317 @@
+/// The config handle: loading, warnings and read-only accessors.
+namespace ffi
+
+/// What a `termy_config_t *` points to: a `Shared` of this in a box. Immutable once created.
+pub struct TermyConfig { config: engine.config.Config, warnings: Vec<engine.config.ConfigWarning> }
+
+@repr(C)
+@derive(Copy)
+pub struct TermyConfigWarning { line: u32, col: u32, message: std.ffi.Ptr<u8>, message_len: u64 }
+
+@repr(C)
+@derive(Copy)
+pub struct TermyFontConfig { family: std.ffi.Ptr<u8>, family_len: u64, size: f32, line_height: f32 }
+
+@repr(C)
+@derive(Copy)
+pub struct TermyWindowConfig { padding_x: u16, padding_y: u16, opacity: f32 }
+
+@repr(C)
+@derive(Copy)
+pub struct TermyCursorConfig { shape: u32, blink: bool }
+
+@repr(C)
+@derive(Copy)
+pub struct TermyLinksConfig {
+    detect: u32,
+    open_modifier: u32,
+    use_editor: bool,
+    editor: std.ffi.Ptr<u8>,
+    editor_len: u64,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct TermyShellConfig { program: std.ffi.Ptr<u8>, program_len: u64, args_len: u64, env_len: u64 }
+
+@repr(C)
+@derive(Copy)
+pub struct TermyTheme {
+    foreground: TermyRgb,
+    background: TermyRgb,
+    cursor: TermyRgb,
+    selection: TermyRgb,
+    palette: [TermyRgb; 16],
+}
+
+priv fn publish(move config: engine.config.Config, move warnings: Vec<engine.config.ConfigWarning>, out: std.ffi.MutPtr<u64>) needs { std.Unsafe } {
+    out.write(shared_box(std.sync.Shared.new(TermyConfig { config, warnings })))
+}
+
+/// The out pointer, checked before loading so that a handle cannot leak. Failures leave NULL behind.
+priv fn check_out(out: Option<std.ffi.MutPtr<u64>>) -> std.ffi.MutPtr<u64> needs { std.Unsafe } fails { Error } {
+    let .Some(out) = out else { fail Error.null() }
+    out.write(0)
+    out
+}
+
+priv fn config_error(e: engine.config.ConfigError) -> Error {
+    let code = match e {
+        .Io(_) => TERMY_ERR_IO,
+        .NotUtf8 => TERMY_ERR_IO,
+        .Parse(_) => TERMY_ERR_PARSE,
+    }
+    Error.msg(code, "$e")
+}
+
+priv fn loaded(move r: Result<(engine.config.Config, Vec<engine.config.ConfigWarning>), engine.config.ConfigError>, out: std.ffi.MutPtr<u64>) needs { std.Unsafe } fails { Error } {
+    match move r {
+        .Ok(v) => { let (config, warnings) = move v; publish(move config, move warnings, out) }
+        .Err(e) => fail config_error(e),
+    }
+}
+
+@export("termy_config_new_default")
+pub fn termy_config_new_default(out: Option<std.ffi.MutPtr<u64>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try config_new_default(out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn config_new_default(out: Option<std.ffi.MutPtr<u64>>) needs { std.Unsafe } fails { Error } {
+    let out = check_out(out)?
+    publish(std.Default.default(), [], out)
+}
+
+@export("termy_config_load_file")
+pub fn termy_config_load_file(path: Option<std.ffi.Ptr<u8>>, out: Option<std.ffi.MutPtr<u64>>) -> u32 {
+    provide { Shim, std.Unsafe, std.sys.Host } { Shim.call({ _ => status(try config_load_file(path, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn config_load_file(path: Option<std.ffi.Ptr<u8>>, out: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe, std.sys.Fs } fails { Error } {
+    let out = check_out(out)?
+    let path = c_str(path)?
+    loaded(try engine.config.Config.from_path(path), out)?
+}
+
+@export("termy_config_parse")
+pub fn termy_config_parse(src: Option<std.ffi.Ptr<u8>>, len: u64, out: Option<std.ffi.MutPtr<u64>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try config_parse(src, len, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn config_parse(src: Option<std.ffi.Ptr<u8>>, len: u64, out: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+    let out = check_out(out)?
+    let src = utf8(src, len)?
+    loaded(try engine.config.Config.from_toml_str(src), out)?
+}
+
+@export("termy_config_free")
+pub fn termy_config_free(config: u64) {
+    if config != 0 { std.sync.Shared.release<TermyConfig>(move std.hot.box_into_inner<std.sync.Shared<TermyConfig>>(config)) }
+}
+
+@export("termy_config_default_path")
+pub fn termy_config_default_path(buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) -> u32 {
+    provide { Shim, std.Unsafe, std.sys.Host } { Shim.call({ _ => status(try config_default_path(buf, cap, len)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn config_default_path(buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe, std.sys.Env, std.sys.Fs } fails { Error } {
+    let .Some(path) = engine.config.Config.default_path() else { fail Error.not_found() }
+    copy_out(path, buf, cap, len)?
+}
+
+@export("termy_config_warning_count")
+pub fn termy_config_warning_count(config: u64) -> u64 {
+    let n: u64 = 0
+    provide { Shim } { let _ = Shim.call({ _ => { n = config_warning_count(config) ?? 0; TERMY_OK } }, std.ffi.Ctx.null()) }
+    n
+}
+
+priv fn config_warning_count(config: u64) -> u64 needs { Shim } fails { Error } {
+    let c = shared<TermyConfig>(config)?
+    defer std.sync.Shared.release<TermyConfig>(move c)
+    c.with { c => c.warnings.len() }
+}
+
+@export("termy_config_warning")
+pub fn termy_config_warning(config: u64, index: u64, out: Option<std.ffi.MutPtr<TermyConfigWarning>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try config_warning(config, index, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn config_warning(config: u64, index: u64, out: Option<std.ffi.MutPtr<TermyConfigWarning>>) needs { Shim, std.Unsafe } fails { Error } {
+    let c = shared<TermyConfig>(config)?
+    defer std.sync.Shared.release<TermyConfig>(move c)
+    let warning = c.with<TermyConfig, Option<TermyConfigWarning>> { c =>
+        if index >= c.warnings.len() { .None } else { .Some(warning_of(c.warnings[index])) }
+    }
+    write(out, warning ?? fail Error.not_found())?
+}
+
+priv fn warning_of(w: engine.config.ConfigWarning) -> TermyConfigWarning needs { Shim, std.Unsafe } {
+    let (line, col): (u32, u32) = if w.pos is .Some(p) { (p.line, p.col) } else { (0, 0) }
+    TermyConfigWarning { line, col, message: str_ptr(w.message), message_len: w.message.len() }
+}
+
+/// An accessor: `value` of the config into `out`.
+priv fn config_value<T: std.Copy>(c: u64, out: Option<std.ffi.MutPtr<T>>, value: (engine.config.Config) -> T) needs { Shim, std.Unsafe } fails { Error } {
+    let c = shared<TermyConfig>(c)?
+    defer std.sync.Shared.release<TermyConfig>(move c)
+    write(out, c.with { c => value(c.config) })?
+}
+
+@export("termy_config_font")
+pub fn termy_config_font(c: u64, out: Option<std.ffi.MutPtr<TermyFontConfig>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try config_font(c, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn config_font(c: u64, out: Option<std.ffi.MutPtr<TermyFontConfig>>) needs { Shim, std.Unsafe } fails { Error } {
+    config_value(c, out, { c => TermyFontConfig {
+        family: str_ptr(c.font.family),
+        family_len: c.font.family.len(),
+        size: c.font.size,
+        line_height: c.font.line_height,
+    } })?
+}
+
+@export("termy_config_window")
+pub fn termy_config_window(c: u64, out: Option<std.ffi.MutPtr<TermyWindowConfig>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try config_window(c, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn config_window(c: u64, out: Option<std.ffi.MutPtr<TermyWindowConfig>>) needs { Shim, std.Unsafe } fails { Error } {
+    config_value(c, out, { c => TermyWindowConfig {
+        padding_x: c.window.padding.x,
+        padding_y: c.window.padding.y,
+        opacity: c.window.opacity,
+    } })?
+}
+
+@export("termy_config_cursor")
+pub fn termy_config_cursor(c: u64, out: Option<std.ffi.MutPtr<TermyCursorConfig>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try config_cursor(c, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn config_cursor(c: u64, out: Option<std.ffi.MutPtr<TermyCursorConfig>>) needs { Shim, std.Unsafe } fails { Error } {
+    config_value(c, out, { c => TermyCursorConfig { shape: shape(c.cursor.shape), blink: c.cursor.blink } })?
+}
+
+@export("termy_config_links")
+pub fn termy_config_links(c: u64, out: Option<std.ffi.MutPtr<TermyLinksConfig>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try config_links(c, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn config_links(c: u64, out: Option<std.ffi.MutPtr<TermyLinksConfig>>) needs { Shim, std.Unsafe } fails { Error } {
+    config_value(c, out, { c => links_of(c.links) })?
+}
+
+priv fn links_of(links: engine.config.LinksConfig) -> TermyLinksConfig needs { Shim, std.Unsafe } {
+    let detect: u32 = 0
+    if links.detect_urls { detect |= TERMY_DETECT_URLS }
+    if links.detect_paths { detect |= TERMY_DETECT_PATHS }
+    TermyLinksConfig {
+        detect,
+        open_modifier: match links.open_modifier {
+            .Cmd => TERMY_MOD_SUPER,
+            .Ctrl => TERMY_MOD_CTRL,
+            .Alt => TERMY_MOD_ALT,
+        },
+        use_editor: links.file_opener == .Editor,
+        editor: str_ptr(links.editor),
+        editor_len: links.editor.len(),
+    }
+}
+
+@export("termy_config_scrollback_lines")
+pub fn termy_config_scrollback_lines(c: u64) -> u64 {
+    let n: u64 = 0
+    provide { Shim } { let _ = Shim.call({ _ => { n = config_scrollback_lines(c) ?? 0; TERMY_OK } }, std.ffi.Ctx.null()) }
+    n
+}
+
+priv fn config_scrollback_lines(c: u64) -> u64 needs { Shim } fails { Error } {
+    let c = shared<TermyConfig>(c)?
+    defer std.sync.Shared.release<TermyConfig>(move c)
+    c.with { c => c.config.scrollback.lines }
+}
+
+@export("termy_config_clipboard")
+pub fn termy_config_clipboard(c: u64, out: Option<std.ffi.MutPtr<TermyClipboardPolicy>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try config_clipboard(c, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn config_clipboard(c: u64, out: Option<std.ffi.MutPtr<TermyClipboardPolicy>>) needs { Shim, std.Unsafe } fails { Error } {
+    config_value(c, out, { c => TermyClipboardPolicy.of(c.clipboard) })?
+}
+
+@export("termy_config_shell")
+pub fn termy_config_shell(c: u64, out: Option<std.ffi.MutPtr<TermyShellConfig>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try config_shell(c, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn config_shell(c: u64, out: Option<std.ffi.MutPtr<TermyShellConfig>>) needs { Shim, std.Unsafe } fails { Error } {
+    config_value(c, out, { c => shell_of(c.shell) })?
+}
+
+priv fn shell_of(shell: engine.config.ShellConfig) -> TermyShellConfig needs { Shim, std.Unsafe } {
+    let program: std.ffi.Ptr<u8> = std.ffi.Ptr.null()
+    let program_len: u64 = 0
+    if shell.program is .Some(p) {
+        program = str_ptr(p)
+        program_len = p.len()
+    }
+    TermyShellConfig { program, program_len, args_len: shell.args.len(), env_len: shell.env.len() }
+}
+
+@export("termy_config_shell_arg")
+pub fn termy_config_shell_arg(c: u64, index: u64, ptr: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try config_shell_arg(c, index, ptr, len)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn config_shell_arg(c: u64, index: u64, ptr: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+    let c = shared<TermyConfig>(c)?
+    defer std.sync.Shared.release<TermyConfig>(move c)
+    let r = c.with { c => try shell_arg(c.config.shell, index, ptr, len) }
+    r?
+}
+
+priv fn shell_arg(shell: engine.config.ShellConfig, index: u64, ptr: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+    if index >= shell.args.len() { fail Error.not_found() }
+    write_str(.Some(shell.args[index]), ptr, len)?
+}
+
+@export("termy_config_shell_env")
+pub fn termy_config_shell_env(c: u64, index: u64, key: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, key_len: Option<std.ffi.MutPtr<u64>>, value: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, value_len: Option<std.ffi.MutPtr<u64>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try config_shell_env(c, index, key, key_len, value, value_len)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn config_shell_env(c: u64, index: u64, key: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, key_len: Option<std.ffi.MutPtr<u64>>, value: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, value_len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+    let c = shared<TermyConfig>(c)?
+    defer std.sync.Shared.release<TermyConfig>(move c)
+    let r = c.with { c => try shell_env(c.config.shell, index, key, key_len, value, value_len) }
+    r?
+}
+
+priv fn shell_env(shell: engine.config.ShellConfig, index: u64, key: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, key_len: Option<std.ffi.MutPtr<u64>>, value: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, value_len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+    if index >= shell.env.len() { fail Error.not_found() }
+    write_str(.Some(shell.env[index].0), key, key_len)?
+    write_str(.Some(shell.env[index].1), value, value_len)?
+}
+
+@export("termy_config_theme")
+pub fn termy_config_theme(c: u64, out: Option<std.ffi.MutPtr<TermyTheme>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try config_theme(c, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn config_theme(c: u64, out: Option<std.ffi.MutPtr<TermyTheme>>) needs { Shim, std.Unsafe } fails { Error } {
+    config_value(c, out, { c => theme_of(c.theme) })?
+}
+
+priv fn theme_of(theme: engine.config.Theme) -> TermyTheme {
+    let palette: [TermyRgb; 16] = [TermyRgb {}; 16]
+    for i in 0..16u64 { palette[i] = TermyRgb.of(theme.palette[i]) }
+    TermyTheme {
+        foreground: TermyRgb.of(theme.foreground),
+        background: TermyRgb.of(theme.background),
+        cursor: TermyRgb.of(theme.cursor),
+        selection: TermyRgb.of(theme.selection),
+        palette,
+    }
+}
