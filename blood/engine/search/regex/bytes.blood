@@ -1,0 +1,466 @@
+/// Lines of packed ASCII, matched over their bytes. Every step the Pike VM (`vm.blood`) takes from
+/// one set of threads on one character is worked out once and kept: a table of states, each a list
+/// of threads without where they started, and of edges, which say how the starts move along. So a
+/// character costs a look into a table, and what is found, and how much of the work budget it
+/// takes, is what the VM would say.
+namespace engine.search.regex
+
+/// The ASCII characters (0, an empty cell, reads as a space) and the end of the line.
+const SYMBOLS: u64 = 129
+const END: u8 = 128
+/// The table is dropped when it holds more; a search that drops it [`FLUSHES`] times goes on without.
+const MAX_STATES: u64 = 400
+const MAX_WORDS: u64 = 1 << 17
+const FLUSHES: u32 = 8
+
+/// The thread starts at the character that is read.
+const HERE: u32 = 0xffff_ffff
+/// No match ends here.
+const NO_HIT: u32 = 0xffff_fffe
+
+/// A table entry that says it all: threads go on, all where they are, and no match ends. Its work
+/// is in bits 16 to 30 and the next state in the low 16; other entries are places in `edges`.
+const PLAIN: u32 = 1 << 31
+
+/// What came before the position, as far as an assertion can tell.
+const AFTER_NOTHING: u8 = 0
+const AFTER_OTHER: u8 = 1
+const AFTER_WORD: u8 = 2
+
+@derive(Copy)
+struct State {
+    /// Its threads in `pcs`: the instructions they go on at, in priority order.
+    at: u32,
+    len: u32,
+    /// A match was found: no more threads start.
+    found: bool,
+    before: u8,
+}
+
+@derive(Copy, Default)
+struct Edge {
+    to: u32 = 0,
+    /// Threads the VM steps through on the way.
+    work: u32 = 0,
+    /// The thread of the state before whose match ends in front of the character.
+    hit: u32 = 0,
+    /// In `moves`, for every thread of `to`: the thread of the state before it goes on from.
+    moves: u32 = 0,
+    /// How many those are; 0 when every start stays in its place.
+    moved: u32 = 0,
+    /// Threads of `to`.
+    len: u32 = 0,
+}
+
+/// The steps worked out so far. A state goes by where its symbols start in `table`.
+pub struct Steps {
+    /// The program has assertions, so states differ by what came before.
+    looks: bool,
+    states: Vec<State> = [],
+    pcs: Vec<u32> = [],
+    /// Per state and symbol: [`PLAIN`], the edge's place in `edges`, or 0 for none yet.
+    table: Vec<u32> = [],
+    edges: Vec<Edge> = [],
+    moves: Vec<u32> = [],
+    ids: Map<Vec<u32>, u32> = Map.new(),
+    /// The states without a thread, by what came before; 0 for none yet.
+    idle: [u32; 3] = [0; 3],
+    /// The same for the one thread behind the prefix ([`Program.seed`]).
+    seeded: [u32; 3] = [0; 3],
+    flushes: u32 = 0,
+    /// Where the threads of the current state started.
+    starts: Vec<u64> = [],
+    spare: Vec<u64> = [],
+    /// What a match can start with, when there is no single prefix.
+    first: std.bytes.ByteSet,
+}
+
+pub fn Steps.new(program: Program) -> Steps {
+    let looks = false
+    for inst in program.insts { if inst is .Look(_) { looks = true } }
+    let first = std.bytes.ByteSet.new()
+    if program.first is .Some(_) {
+        let bytes: Vec<u8> = []
+        for b in 0..128u8 { if program.may_start_content(b.to_u32()) { bytes.push(b) } }
+        first = std.bytes.ByteSet.of(bytes)
+    }
+    let s = Steps { looks, first }
+    s.clear()
+    s
+}
+
+/// State 0 and edge 0 stand for none.
+priv fn Steps.clear(mut s: Steps) {
+    s.states = [State { at: 0, len: 0, found: false, before: 0 }]
+    s.pcs.clear()
+    s.table = Vec.filled(SYMBOLS, 0)
+    s.edges = [Edge {}]
+    s.moves.clear()
+    s.ids = Map.new()
+    s.idle = [0; 3]
+    s.seeded = [0; 3]
+}
+
+/// The state with these threads.
+priv fn Steps.state(mut s: Steps, pcs: [u32], found: bool, before: u8) -> u32 {
+    let key: Vec<u32> = Vec.with_capacity(pcs.len() + 1)
+    key.push(before.to_u32() << 1 | (if found { 1 } else { 0 }))
+    for pc in pcs { key.push(pc) }
+    if s.ids.lookup(key) is .Some(id) { return id }
+    let id = s.table.len().to_u32()
+    s.states.push(State { at: s.pcs.len().to_u32(), len: pcs.len().to_u32(), found, before })
+    for pc in pcs { s.pcs.push(pc) }
+    for _ in 0..SYMBOLS { s.table.push(0) }
+    if s.starts.len() < pcs.len() + 1 {
+        s.starts = grown(s.starts, pcs.len() + 1)
+        s.spare = grown(s.spare, pcs.len() + 1)
+    }
+    s.ids.insert(move key, id)
+    id
+}
+
+priv fn grown(from: Vec<u64>, n: u64) -> Vec<u64> {
+    let to: Vec<u64> = Vec.filled(n * 2, 0)
+    let _ = std.slice.copy_from(mut to, from)
+    to
+}
+
+@inline
+priv fn before_byte(looks: bool, byte: u8) -> u8 {
+    if looks && is_word(byte.to_u32()) { AFTER_WORD } else { AFTER_OTHER }
+}
+
+/// The state without threads at byte `at` of a line that starts at `from`.
+@inline
+priv fn Vm.idle_at(mut vm: Vm, text: [u8], from: u64, at: u64) -> u32 {
+    let looks = vm.steps.looks
+    let before = if looks && at == from { AFTER_NOTHING } else if at == from { AFTER_OTHER } else { before_byte(looks, text[at - 1]) }
+    let known = vm.steps.idle[before.to_u64()]
+    if known != 0 { return known }
+    let id = vm.steps.state([], false, before)
+    vm.steps.idle[before.to_u64()] = id
+    id
+}
+
+/// Works out the edge from `state` on `symbol`: one step of [`Vm.run`], with the number of a thread
+/// for where it started. `state` changes when the table had to be dropped first.
+@cold
+priv fn Vm.new_edge(mut vm: Vm, mut state: u32, symbol: u8) -> Edge {
+    if vm.steps.states.len() >= MAX_STATES || vm.steps.pcs.len() + vm.steps.moves.len() >= MAX_WORDS {
+        let s = vm.steps.states[state.to_u64() / SYMBOLS]
+        let pcs = vm.steps.pcs.slice(s.at.to_u64(), (s.at + s.len).to_u64())
+        vm.steps.clear()
+        vm.steps.flushes += 1
+        state = vm.steps.state(pcs, s.found, s.before)
+    }
+    let s = vm.steps.states[state.to_u64() / SYMBOLS]
+    let c: u32 = if symbol == 0 { ' ' } else { symbol.to_u32() }
+    let cx = Context {
+        prev: if s.before == AFTER_NOTHING { .None } else if s.before == AFTER_WORD { .Some('a') } else { .Some(' ') },
+        next: if symbol == END { .None } else { .Some(c) },
+    }
+    vm.current.dense.clear()
+    for i in 0..s.len {
+        let pc = vm.steps.pcs[(s.at + i).to_u64()]
+        vm.add(pc, Start { at: i.to_u64(), pos: 0 }, cx)
+    }
+    if !s.found && (symbol == END || vm.program.may_start(c)) { vm.add(0, Start { at: HERE.to_u64(), pos: 0 }, cx) }
+    let edge = Edge { work: vm.current.dense.len().to_u32(), hit: NO_HIT, moves: vm.steps.moves.len().to_u32() }
+    let pcs: Vec<u32> = []
+    let stays = true
+    for i in 0..vm.current.dense.len() {
+        let (pc, start) = vm.current.dense[i]
+        if vm.program.insts[pc.to_u64()] is .Match {
+            edge.hit = start.at.to_u32()
+            break
+        }
+        if symbol == END || !vm.program.insts[pc.to_u64()].reads(c) { continue }
+        if start.at != pcs.len() { stays = false }
+        pcs.push(pc + 1)
+        vm.steps.moves.push(start.at.to_u32())
+    }
+    edge.len = pcs.len().to_u32()
+    if !stays { edge.moved = edge.len }
+    let before = if symbol == END { AFTER_OTHER } else { before_byte(vm.steps.looks, c.to_u8()) }
+    edge.to = vm.steps.state(pcs, s.found || edge.hit != NO_HIT, before)
+    let plain = edge.hit == NO_HIT && edge.moved == 0 && edge.len > 0 && edge.work < 1 << 15 && symbol != END
+    vm.steps.table[state.to_u64() + symbol.to_u64()] = if plain { PLAIN | edge.work << 16 | edge.to } else {
+        vm.steps.edges.push(edge)
+        (vm.steps.edges.len() - 1).to_u32()
+    }
+    edge
+}
+
+/// Whether `prefix` stands at byte `at`, before `to`.
+@inline
+priv fn prefix_here(text: [u8], at: u64, to: u64, prefix: [u8], fold: bool) -> bool {
+    if at + prefix.len() > to { return false }
+    for i in 0..prefix.len() { if !engine.search.reads(text[at + i], prefix[i], fold) { return false } }
+    true
+}
+
+/// [`Cursor.skip`] over bytes: the next place in `at..to` where a match could start.
+@inline
+pub fn Vm.next_start(vm: Vm, text: [u8], at: u64, to: u64) -> Option<u64> {
+    let at = at
+    if !vm.probes.is_empty() {
+        while at < to {
+            at = engine.search.probe_any(text, at, to, vm.probes)
+            for p in vm.program.prefixes { if prefix_here(text, at, to, p, vm.program.prefix_fold) { return .Some(at) } }
+            at += 1
+        }
+        return .None
+    }
+    if vm.program.first is .None { return .Some(at) }
+    if at < to && vm.steps.first.contains(text[at]) { return .Some(at) }
+    vm.steps.first.find_first(text[..to], at)
+}
+
+/// Whether the assertions in front of the prefix hold at byte `at` of the line `from..to`.
+priv fn lead_holds(lead: Vec<Look>, text: [u8], from: u64, at: u64, to: u64) -> bool {
+    if lead.is_empty() { return true }
+    let cx = Context {
+        prev: if at == from { .None } else { .Some(text[at - 1].to_u32()) },
+        next: if at == to { .None } else { .Some(text[at].to_u32()) },
+    }
+    lead.all({ look => cx.holds(look) })
+}
+
+/// [`Vm.run`] from byte `at` of the line `text[from..to]`: where the match starts and ends.
+pub fn Vm.run_bytes(mut vm: Vm, text: [u8], from: u64, to: u64, at: u64) -> Option<(u64, u64)> {
+    let at = at
+    let found: Option<(u64, u64)> = .None
+    let skips = vm.program.first is .Some(_) || !vm.probes.is_empty()
+    loop {
+        // No thread is alive: on to where a match could start.
+        let .Some(next) = vm.next_start(text, at, to) else { return .None }
+        at = next
+        let state: u32 = 0
+        if vm.program.seed is .Some(seed) {
+            if !lead_holds(seed.0, text, from, at, to) {
+                at += 1
+                continue
+            }
+            let start = at
+            at += vm.program.prefixes[0].len()
+            let before = before_byte(vm.steps.looks, text[at - 1])
+            state = vm.steps.seeded[before.to_u64()]
+            if state == 0 {
+                state = vm.steps.state([seed.1], false, before)
+                vm.steps.seeded[before.to_u64()] = state
+            }
+            vm.steps.starts[0] = start
+        } else {
+            state = vm.idle_at(text, from, at)
+        }
+        loop {
+            let budget = vm.budget
+            let table = vm.steps.table.view_of()
+            let entry = if at < to { table[state.to_u64() + text[at].to_u64()] } else { 0 }
+            while entry & PLAIN != 0 {
+                let work = (entry >> 16 & 0x7fff).to_u64()
+                if budget <= work {
+                    vm.budget = 0
+                    return .None
+                }
+                budget -= work
+                state = entry & 0xffff
+                at += 1
+                entry = if at < to { table[state.to_u64() + text[at].to_u64()] } else { 0 }
+            }
+            vm.budget = budget
+            let symbol = if at < to { text[at] } else { END }
+            let known = vm.steps.table[state.to_u64() + symbol.to_u64()].to_u64()
+            let edge = if known != 0 { vm.steps.edges[known] } else { vm.new_edge(mut state, symbol) }
+            vm.budget = vm.budget.saturating_sub(edge.work.to_u64())
+            if vm.budget == 0 { return .None }
+            if edge.hit != NO_HIT { found = .Some((if edge.hit == HERE { at } else { vm.steps.starts[edge.hit.to_u64()] }, at)) }
+            if at == to { return found }
+            at += 1
+            state = edge.to
+            if edge.len == 0 {
+                if found is .Some(_) { return found }
+                if skips { break }
+            } else if edge.moved != 0 {
+                vm.move_starts(edge, at - 1)
+            }
+        }
+    }
+}
+
+/// Takes the starts along `edge`, whose character is byte `at`.
+@inline(always)
+priv fn Vm.move_starts(mut vm: Vm, edge: Edge, at: u64) {
+    if edge.moved == 1 {
+        let from = vm.steps.moves[edge.moves.to_u64()]
+        vm.steps.starts[0] = if from == HERE { at } else { vm.steps.starts[from.to_u64()] }
+        return
+    }
+    for i in 0..edge.moved.to_u64() {
+        let from = vm.steps.moves[edge.moves.to_u64() + i]
+        vm.steps.spare[i] = if from == HERE { at } else { vm.steps.starts[from.to_u64()] }
+    }
+    std.mem.swap(mut vm.steps.starts, mut vm.steps.spare)
+}
+
+/// The table keeps being dropped: working out steps one by one costs less.
+pub fn Vm.gave_up(vm: Vm) -> bool { vm.steps.flushes >= FLUSHES }
+
+namespace engine.search
+
+/// The matches on the line `text[from..to]`, whose first cell is the first of row `index`, as
+/// [`Haystack.regex_line`].
+priv fn Haystack.bytes_line(hay: Haystack, mut vm: engine.search.regex.Vm, text: [u8], from: u64, to: u64, index: u64, keep: (Match) -> bool) -> bool {
+    let cols = hay.grid.cols().to_u64()
+    let at = from
+    loop {
+        let .Some((start, end)) = vm.run_bytes(text, from, to, at) else { return !vm.spent() }
+        if start == end {
+            if end == to { return true }
+            at = end + 1
+            continue
+        }
+        let (a, b) = (start - from, end - 1 - from)
+        let m = if b < cols { Match { start: hay.point(index, a), end: hay.point(index, b) } } else {
+            Match { start: hay.point(index + a / cols, a % cols), end: hay.point(index + b / cols, b % cols) }
+        }
+        if !keep(m) { return true }
+        at = end
+    }
+}
+
+/// The bytes of the packed line `line`, a block and a part of its text, when they are all there is
+/// to it: ASCII, and rows that are full up to the last.
+priv fn Haystack.line_bytes(hay: Haystack, line: (u64, u64)) -> Option<(u64, u64, u64)> {
+    let cold = hay.grid.cold
+    if line.1 >= cold.len() { return .None }
+    let (b, r) = cold.find(line.0)
+    let block = cold.block(b)
+    let last = r + (line.1 - line.0)
+    if last >= block.rows.len() { return .None }
+    for i in r..=last {
+        let row = block.rows[i]
+        if row.kind() != engine.grid.PACKED_ASCII || row.meta().size.is_double() || i < last && row.len != hay.grid.cols() { return .None }
+    }
+    .Some((b, block.rows[r].at(), block.end(last)))
+}
+
+/// The matches on the logical line `line.0..=line.1`, in order, as long as `keep` says to
+/// go on; false when the search ran out of work.
+pub fn Haystack.regex_line(hay: Haystack, mut vm: engine.search.regex.Vm, line: (u64, u64), keep: (Match) -> bool) -> bool {
+    if !vm.gave_up() && hay.line_bytes(line) is .Some((b, from, to)) {
+        let block = hay.grid.cold.block(b)
+        return hay.bytes_line(mut vm, block.text.view_of(), from, to, line.0, keep)
+    }
+    hay.cells_line(mut vm, line, keep)
+}
+
+/// Rows of the packed history in which no match starts, passed over by their bytes.
+pub struct Passing {
+    /// Up to this row every row is ASCII and a line of its own.
+    plain: u64 = 0,
+}
+
+/// The first line from the one that starts on row `index` on where a match could start.
+pub fn Haystack.next_line(hay: Haystack, vm: engine.search.regex.Vm, mut pass: Passing, index: u64) -> u64 {
+    let cold = hay.grid.cold
+    let index = index
+    if vm.program.first is .None && vm.probes.is_empty() { return index }
+    while index < cold.len() {
+        let (b, r) = cold.find(index)
+        let block = cold.block(b)
+        // What place 0 of the block is `skip` rows after: it may have left the history.
+        let base = b * engine.grid.BLOCK_ROWS
+        if pass.plain <= index {
+            let to = r
+            if !block.mixed { to = block.rows.len() } else {
+                while to < block.rows.len() && block.rows[to].kind() == engine.grid.PACKED_ASCII && !block.rows[to].wrapped() && !block.rows[to].meta().size.is_double() { to += 1 }
+            }
+            pass.plain = base + to - cold.skip
+            if to == r { return index }
+        }
+        let stop = pass.plain + cold.skip - base
+        let text = block.text.view_of()
+        let (at, end) = (block.rows[r].at(), block.end(stop - 1))
+        while at < end {
+            let .Some(next) = vm.next_start(text, at, end) else { break }
+            while r + 1 < stop && block.rows[r + 1].at() <= next { r += 1 }
+            // A prefix has to end on its row.
+            if vm.next_start(text, next, block.end(r)) == .Some(next) { return base + r - cold.skip }
+            at = next + 1
+        }
+        index = pass.plain
+        if stop < block.rows.len() { return index }
+    }
+    index
+}
+
+namespace engine.search.regex
+
+test "bytes and cells give the same matches for the same work" {
+    let patterns = [
+        "ab", "a.", "ab+", "b a", " a", "a\\w", "\\bab", "^ab", "a\\b", "ab|ba", "x\\s*b", "a.*b", ".*b", "b*", "a*?b", "$",
+        "\\B", "(a|b)+x", "[a-b]{2,3}", "(?i)AB|x", "a|ab|abb", "(ab|a)(bx|x)?", "\\w+$", "^\\s*\\w", "(a|b)*a(a|b){9}",
+    ]
+    let seed: u64 = 0x9e37_79b9_7f4a_7c15
+    let spent_some: u64 = 0
+    for round in 0..60u64 {
+        let cols = 3 + engine.search.random(mut seed, 20).to_u16()
+        let t = engine.terminal.Terminal.new(engine.terminal.TerminalOptions { cols, rows: 2, sip: engine.intern.fixed_key() })
+        t.grid.hot_history = 0
+        let input = ""
+        for _ in 0..120u64 {
+            input.push(["ab", "Ab", "a b", " ", "b", "a", "x", "bb", "\r\n", "\x1b[3C", "aabab"][engine.search.random(mut seed, 11)])
+        }
+        t.feed(input)
+        while t.compact(1024) {}
+        let hay = t.haystack()
+        for pattern in patterns {
+            let regex = Regex.new(pattern, .Some(round % 2 == 0))?
+            // The second time with hardly any budget.
+            for budget in [STEPS, 40 + round * 7] {
+                let (a, b) = (Vm.new(regex.program), Vm.new(regex.program))
+                a.budget = budget
+                b.budget = budget
+                let line = (0u64, 0u64)
+                while line.0 < t.grid.cold_lines() {
+                    line = hay.line_around(line.0)
+                    if hay.line_bytes(line) is .None { line = (line.1 + 1, 0); continue }
+                    let (found, expected): (Vec<engine.search.Match>, Vec<engine.search.Match>) = ([], [])
+                    let more = hay.regex_line(mut a, line) { m =>
+                        found.push(m)
+                        true
+                    }
+                    let expected_more = hay.cells_line(mut b, line) { m =>
+                        expected.push(m)
+                        true
+                    }
+                    assert (pattern.clone(), found == expected, more, a.budget) == (pattern.clone(), true, expected_more, b.budget)
+                    if !more { spent_some += 1; break }
+                    line = (line.1 + 1, 0)
+                }
+            }
+        }
+    }
+    assert spent_some > 0
+}
+
+test "a table that keeps growing is dropped, and given up in the end" {
+    let regex = Regex.new("(a|b)*a(a|b){12}x", .Some(false))?
+    let t = engine.terminal.Terminal.new(engine.terminal.TerminalOptions { cols: 200, rows: 2, sip: engine.intern.fixed_key() })
+    t.grid.hot_history = 0
+    let seed: u64 = 0x2545_f491_4f6c_dd1d
+    let input = ""
+    for i in 0..12_000u64 { input.push(if engine.search.random(mut seed, 2) == 0 { "a" } else if i % 197 == 0 { "x" } else { "b" }) }
+    t.feed(input)
+    while t.compact(1024) {}
+    let hay = t.haystack()
+    let (a, b) = (Vm.new(regex.program), Vm.new(regex.program))
+    let (found, expected): (Vec<engine.search.Match>, Vec<engine.search.Match>) = ([], [])
+    for _ in 0..4u64 {
+        let _ = hay.regex_line(mut a, (0, t.grid.cold_lines() - 1)) { m => { found.push(m); true } }
+        let _ = hay.cells_line(mut b, (0, t.grid.cold_lines() - 1)) { m => { expected.push(m); true } }
+    }
+    assert found == expected && !found.is_empty() && a.budget == b.budget
+    assert a.gave_up()
+}

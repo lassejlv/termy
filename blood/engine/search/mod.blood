@@ -273,7 +273,10 @@ pub fn Haystack.visit(hay: Haystack, query: Query, start: u64, end: u64, keep: (
     let before = hay.grid.first_line() + end
     let vm = engine.search.regex.Vm.new(regex.view().program)
     let first = start
-    while first < end {
+    let pass = Passing {}
+    loop {
+        first = hay.next_line(vm, mut pass, first)
+        if first >= end { break }
         let last = first
         while last + 1 < total && hay.grid.meta(last).wrapped() { last += 1 }
         let more = true
@@ -502,7 +505,7 @@ priv fn Candidate.any16(k: Candidate, cells: [engine.cell.Cell], at: u64) -> boo
 
 /// xorshift64, below `n`, for the random screens of the tests.
 @overflow(wrap)
-priv fn random(mut seed: u64, n: u64) -> u64 {
+pub fn random(mut seed: u64, n: u64) -> u64 {
     seed ^= seed << 13
     seed ^= seed >> 7
     seed ^= seed << 17

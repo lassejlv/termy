@@ -304,9 +304,8 @@ pub fn Haystack.line_around(hay: Haystack, index: u64) -> (u64, u64) {
     (first, last)
 }
 
-/// The matches on the logical line `line.0..=line.1`, in order, as long as `keep` says to
-/// go on; false when the search ran out of work.
-pub fn Haystack.regex_line(hay: Haystack, mut vm: engine.search.regex.Vm, line: (u64, u64), keep: (Match) -> bool) -> bool {
+/// [`Haystack.regex_line`] code point by code point, from the cells.
+pub fn Haystack.cells_line(hay: Haystack, mut vm: engine.search.regex.Vm, line: (u64, u64), keep: (Match) -> bool) -> bool {
     let cursor = engine.search.regex.Cursor.new(hay, line.0, line.1)
     loop {
         let .Some(found) = vm.run(hay, mut cursor) else { return !vm.spent() }

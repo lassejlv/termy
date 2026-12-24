@@ -8,7 +8,8 @@ namespace engine.search
 /// A printable ASCII needle and the two of its bytes that are looked for first: rare ones, so that
 /// few places have to be compared whole. Each may be written in two ways (a letter in either case,
 /// a space also as an empty cell).
-struct Probe { at: u64, a: u8, b: u8 }
+@derive(Copy)
+pub struct Probe { at: u64, a: u8, b: u8 }
 
 priv fn Probe.new(needle: [u8], at: u64, fold: bool) -> Probe {
     let a = needle[at]
@@ -35,10 +36,16 @@ priv fn rarest(needle: [u8]) -> (u64, u64) {
     (first, second)
 }
 
+/// The probes for `needle`.
+pub fn probes(needle: [u8], fold: bool) -> (Probe, Probe) {
+    let places = rarest(needle)
+    (Probe.new(needle, places.0, fold), Probe.new(needle, places.1, fold))
+}
+
 /// The first place in `from..=to` where both probes hit, or `to + 1`; `to` leaves room for the
 /// needle in `text`.
 @inline
-priv fn probe(text: [u8], from: u64, to: u64, one: Probe, two: Probe) -> u64 {
+pub fn probe(text: [u8], from: u64, to: u64, one: Probe, two: Probe) -> u64 {
     let at = from
     let (a1, b1) = (std.simd.u8x32.splat(one.a), std.simd.u8x32.splat(one.b))
     let (a2, b2) = (std.simd.u8x32.splat(two.a), std.simd.u8x32.splat(two.b))
@@ -58,9 +65,32 @@ priv fn probe(text: [u8], from: u64, to: u64, one: Probe, two: Probe) -> u64 {
     to + 1
 }
 
+/// The first place in `from..to` where both probes of a pair may hit; at the end of `text`, where
+/// 32 bytes no longer fit, the next place.
+@inline
+pub fn probe_any(text: [u8], from: u64, to: u64, pairs: Vec<(Probe, Probe)>) -> u64 {
+    let at = from
+    let reach: u64 = 0
+    for p in pairs { reach = std.num.max(reach, std.num.max(p.0.at, p.1.at) + 32) }
+    while at < to && at + reach <= text.len() {
+        let hits: u32 = 0
+        for i in 0..pairs.len() {
+            let (one, two) = pairs[i]
+            let v1 = std.simd.u8x32.load(text, at + one.at)
+            let v2 = std.simd.u8x32.load(text, at + two.at)
+            let h1 = (v1 == std.simd.u8x32.splat(one.a)) | (v1 == std.simd.u8x32.splat(one.b))
+            let h2 = (v2 == std.simd.u8x32.splat(two.a)) | (v2 == std.simd.u8x32.splat(two.b))
+            hits |= std.simd.boolx32.bitmask(h1 & h2)
+        }
+        if hits != 0 { return at + hits.trailing_zeros().to_u64() }
+        at += 32
+    }
+    at
+}
+
 /// Whether a packed byte reads as `want`.
 @inline(always)
-priv fn reads(byte: u8, want: u8, fold: bool) -> bool {
+pub fn reads(byte: u8, want: u8, fold: bool) -> bool {
     byte == want || byte == 0 && want == ' ' || fold && want >= 'a' && want <= 'z' && byte | 0x20 == want
 }
 
@@ -106,9 +136,7 @@ pub fn Haystack.packed_matches(hay: Haystack, start: u64, end: u64, needle: [u8]
     let end = std.num.min(end, cold.len())
     if start >= end { return true }
     let k = needle.len()
-    let places = rarest(needle)
-    let one = Probe.new(needle, places.0, fold)
-    let two = Probe.new(needle, places.1, fold)
+    let (one, two) = probes(needle, fold)
     let (first, last) = (cold.find(start), cold.find(end - 1))
     for b in first.0..=last.0 {
         let block = cold.block(b)

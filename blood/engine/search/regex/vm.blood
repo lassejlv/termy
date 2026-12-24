@@ -47,7 +47,7 @@ struct Context { prev: Option<u32>, next: Option<u32> }
 
 priv fn word(c: Option<u32>) -> bool { if c is .Some(c) { is_word(c) } else { false } }
 
-priv fn Context.holds(cx: Context, look: Look) -> bool {
+pub fn Context.holds(cx: Context, look: Look) -> bool {
     match look {
         .Start => cx.prev is .None,
         .End => cx.next is .None,
@@ -89,18 +89,38 @@ pub struct Vm {
     /// order.
     next: Vec<(u32, Start)>,
     stack: Vec<u32>,
+    /// For lines of plain bytes (`bytes.blood`): the steps known so far, and what the prefixes
+    /// are looked for by, if a search skips to them.
+    steps: Steps,
+    probes: Vec<(engine.search.Probe, engine.search.Probe)>,
 }
 
 pub fn Vm.new(program: Program) -> Vm {
-    Vm { program, budget: STEPS, current: Threads.new(program.insts.len()), next: [], stack: [] }
+    let probes: Vec<(engine.search.Probe, engine.search.Probe)> = []
+    if program.prefixes.len() == 1 || program.first is .Some(_) {
+        for prefix in program.prefixes { probes.push(engine.search.probes(prefix, program.prefix_fold)) }
+    }
+    Vm { program, budget: STEPS, current: Threads.new(program.insts.len()), next: [], stack: [], steps: Steps.new(program), probes }
 }
 
 /// The search ran out of work and ended early.
 pub fn Vm.spent(vm: Vm) -> bool { vm.budget == 0 }
 
+/// Whether the instruction reads `c`.
+@inline
+pub fn Inst.reads(inst: Inst, c: u32) -> bool {
+    match inst {
+        .Char(want) => c == want,
+        .Fold(want) => fold(c) == want,
+        .Any => true,
+        .Class(class) => class.view().matches(c),
+        _ => false,
+    }
+}
+
 /// Adds the thread at `pc` and everything it reaches without reading, in priority order.
 @inline
-priv fn Vm.add(mut vm: Vm, pc: u32, start: Start, cx: Context) {
+pub fn Vm.add(mut vm: Vm, pc: u32, start: Start, cx: Context) {
     if !(vm.program.insts[pc.to_u64()] is .Jmp(_) | .Split(_, _) | .Look(_)) {
         if !vm.current.contains(pc) { vm.current.insert(pc, start) }
         return
@@ -194,14 +214,7 @@ pub fn Vm.run(mut vm: Vm, hay: engine.search.Haystack, mut cursor: Cursor) -> Op
                 break
             }
             let .Some(u) = unit else { continue }
-            let read = match vm.program.insts[pc.to_u64()] {
-                .Char(c) => u.c == c,
-                .Fold(c) => fold(u.c) == c,
-                .Any => true,
-                .Class(class) => class.view().matches(u.c),
-                _ => false,
-            }
-            if read { vm.next.push((pc + 1, start)) }
+            if vm.program.insts[pc.to_u64()].reads(u.c) { vm.next.push((pc + 1, start)) }
         }
         let .Some(u) = unit else { break }
         if vm.next.is_empty() && found is .Some(_) { break }
