@@ -20,7 +20,7 @@ priv fn sent(mut s: app.app.Term, p: u64) -> str {
     std.text.from_utf8_lossy(bytes)
 }
 
-priv fn shown(mut s: app.app.Term) -> str needs { app.tx.Sys } { s.with_terminal({ mut t => t.text() }) ?? "" }
+priv fn shown(mut s: app.app.Term) -> str needs { app.tx.Sys } { (s.with_terminal({ mut t => t.text() }) ?? "").clone() }
 
 test "a new tab runs its own terminal" {
     provide { app.tx.Sys } {
