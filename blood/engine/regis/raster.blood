@@ -107,13 +107,14 @@ pub fn Canvas.charge(mut c: Canvas, units: u64) -> bool {
 
 pub fn Canvas.erase(mut c: Canvas) {
     if !c.charge(WIDTH * HEIGHT) { return }
-    for i in 0..c.pixels.len() { c.pixels[i] = UNSET }
+    for p in mut c.pixels { p = UNSET }
 }
 
 /// Restarts the pattern (each vector, circle and fill starts at its first bit).
 pub fn Canvas.restart_pattern(mut c: Canvas) { c.step = 0 }
 
 /// One pixel under `w`; outside the bitmap it is clipped.
+@inline
 pub fn Canvas.plot(mut c: Canvas, x: i32, y: i32, w: Write) {
     let bit = (c.step / std.num.max(w.multiplier, 1).to_u32() % 8).to_u8()
     c.step = c.step.wrapping_add(1)
@@ -191,13 +192,14 @@ pub fn Canvas.fill(mut c: Canvas, points: [(i32, i32)], w: Write) {
 pub fn Canvas.scroll(mut c: Canvas, dx: i32, dy: i32) {
     if !c.charge(WIDTH * HEIGHT) { return }
     let old = std.mem.replace(mut c.pixels, Vec.filled(WIDTH * HEIGHT, UNSET))
+    if dx.abs().to_u64() >= WIDTH { return }
+    let count = WIDTH - dx.abs().to_u64()
+    let to = std.num.max(dx, 0).to_u64()
+    let from = std.num.max(-dx, 0).to_u64()
     for y in 0..HEIGHT {
         let sy = y.to_i32() - dy
         if sy >= 0 && sy.to_u64() < HEIGHT {
-            for x in 0..WIDTH {
-                let sx = x.to_i32() - dx
-                if sx >= 0 && sx.to_u64() < WIDTH { c.pixels[y * WIDTH + x] = old[sy.to_u64() * WIDTH + sx.to_u64()] }
-            }
+            c.pixels.copy_from_slice(y * WIDTH + to, old, sy.to_u64() * WIDTH + from, count)
         }
     }
 }
