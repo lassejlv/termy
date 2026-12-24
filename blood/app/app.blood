@@ -15,6 +15,8 @@ pub enum Msg {
     Due
     /// The window's close button, or the system, asked it to close.
     Close
+    /// A press in a text field.
+    Field { press: app.field.Press }
     /// A message dialog was answered.
     Answered { then: app.dialog.Then, choice: Option<u64> }
 }
@@ -155,6 +157,7 @@ pub fn on(mut s: Term, move msg: Msg, mut tx: app.tx.Tx) needs { app.tx.Sys } {
             s.closed = true
             tx.close_window()
         }
+        .Field { press } => s.field_press(press),
         .Answered { then, choice } => s.answered(move then, choice, mut tx),
         .Paste { .. } | .Wake | .Due => {}
     }

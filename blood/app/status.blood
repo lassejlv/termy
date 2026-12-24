@@ -1,0 +1,151 @@
+/// What programs say about their work. OSC 9;4 progress draws a bar along its tab and sets the
+/// window's taskbar progress (`[window] progress_indicator`); a report lapses after 15 s
+/// without another, as in Ghostty. OSC 7501 program status marks the tab (blocked, error,
+/// done) and counts the programs that need the person on the taskbar or Dock badge; nothing
+/// shows in the window. In the background a program that newly needs the person, or failed,
+/// makes the window ask for attention, at most every 10 s per pane.
+namespace app.status
+
+/// Seconds a progress report shows without another.
+pub const PROGRESS_LAPSE: f64 = 15.0
+/// Least seconds between two background notices for one pane.
+pub const NOTIFY_EVERY: f64 = 10.0
+
+/// A pane's reported work.
+@derive(Eq, Show)
+pub struct Work {
+    /// OSC 9;4: the last report and when it came.
+    progress: Option<(engine.terminal.Progress, f64)> = .None
+    /// OSC 7501: the most urgent state among the pane's records.
+    status: Option<engine.terminal.StatusState> = .None
+    indicator: Option<engine.terminal.Rgb> = .None
+    title_color: Option<engine.terminal.Rgb> = .None
+    /// Records blocked on the person.
+    blocked: u32 = 0
+    /// When the window last told the person about this pane.
+    notified: Option<f64> = .None
+}
+
+/// How urgent a state is to the person: blocked first.
+pub fn urgency(state: engine.terminal.StatusState) -> u8 {
+    match state {
+        .Idle => 0,
+        .Working => 1,
+        .Done => 2,
+        .Error => 3,
+        .Blocked => 4,
+    }
+}
+
+/// The progress a taskbar button shows.
+@derive(Copy, Eq, Show, Default)
+pub enum TaskbarProgress { @std.Default(default) None, Normal(u8), Busy, Paused, Error }
+
+/// The window's taskbar button, or the Dock icon: progress, and a count with what it counts.
+@derive(Eq, Show)
+pub struct Taskbar { progress: TaskbarProgress = .None, badge: u32 = 0, description: str = "" }
+
+/// What a taskbar shows for a progress state and its percent.
+priv fn taskbar_progress(p: engine.terminal.Progress) -> TaskbarProgress {
+    match p.state {
+        .None => .None,
+        .Normal => .Normal(p.value),
+        .Indeterminate => .Busy,
+        .Paused => .Paused,
+        .Error => .Error,
+    }
+}
+
+/// How pressing a progress is: a failure first, then by percent.
+priv fn pressing(p: TaskbarProgress) -> u32 {
+    match p {
+        .None => 0,
+        .Normal(percent) => 0x100 + percent.to_u32(),
+        .Busy => 0x200,
+        .Paused => 0x300,
+        .Error => 0x400,
+    }
+}
+
+/// The most pressing progress of any pane (`progress` off shows none), and how many programs
+/// need the person.
+pub fn taskbar(tabs: [app.tabs.Tab], progress: bool) -> Taskbar {
+    let most: TaskbarProgress = .None
+    let blocked: u32 = 0
+    for tab in tabs {
+        for pane in tab.panes {
+            blocked += pane.work.blocked
+            if progress && pane.work.progress is .Some((report, _)) {
+                let shown = taskbar_progress(report)
+                if pressing(shown) >= pressing(most) { most = shown }
+            }
+        }
+    }
+    let description = if blocked == 1 { "1 program needs you" } else { "$blocked programs need you" }
+    Taskbar { progress: most, badge: blocked, description }
+}
+
+namespace app.app
+
+/// Pane `id` reported progress at `now`.
+pub fn Term.progress_reported(mut s: Term, id: u32, progress: engine.terminal.Progress, now: f64) {
+    if s.pane_place(id) is .Some((t, p)) {
+        s.tabs[t].panes[p].work.progress = if progress.state is .None { .None } else { .Some((progress, now)) }
+    }
+    s.update_taskbar()
+}
+
+/// Drops progress reports older than `PROGRESS_LAPSE`, waking when the next one lapses.
+/// Returns whether any lapsed.
+pub fn Term.progress_done(mut s: Term, now: f64, mut tx: app.tx.Tx) -> bool {
+    let lapsed = false
+    for t in 0..s.tabs.len() {
+        for p in 0..s.tabs[t].panes.len() {
+            if s.tabs[t].panes[p].work.progress is .Some((_, since)) {
+                let left = app.status.PROGRESS_LAPSE - (now - since)
+                if left <= 0.0 {
+                    s.tabs[t].panes[p].work.progress = .None
+                    lapsed = true
+                } else {
+                    tx.wake_after(left)
+                }
+            }
+        }
+    }
+    if lapsed { s.update_taskbar() }
+    lapsed
+}
+
+/// The window's taskbar button (the Dock icon on macOS).
+pub fn Term.update_taskbar(mut s: Term) {
+    let shown = app.status.taskbar(s.tabs, s.config.window.progress_indicator)
+    if s.window.take() is .Some(window) {
+        let window = move window
+        window.taskbar = .Some(move shown)
+        s.window = .Some(move window)
+    }
+}
+
+namespace app.status
+
+priv fn pane(id: u32) -> app.pane.Pane {
+    let style = app.metrics.TextStyle {}
+    app.pane.Pane.new(id, .None, app.metrics.Metrics {
+        style, ui: style, icons: style, cell_w: 8.0, cell_h: 18.0, pad: (8.0, 8.0)
+        underline: 15.0, strike: 9.0, overline: 2.0, stroke: 1.0, scale: 1.0
+    })
+}
+
+test "the taskbar shows the most pressing progress and counts who waits" {
+    let a = pane(1)
+    a.work.progress = .Some((engine.terminal.Progress { state: .Normal, value: 40 }, 0.0))
+    a.work.blocked = 1
+    let b = pane(2)
+    b.work.progress = .Some((engine.terminal.Progress { state: .Normal, value: 70 }, 0.0))
+    let tabs: Vec<app.tabs.Tab> = [app.tabs.Tab.new(move a), app.tabs.Tab.new(move b)]
+    assert taskbar(tabs, true) == Taskbar { progress: .Normal(70), badge: 1, description: "1 program needs you" }
+    assert taskbar(tabs, false).progress == .None
+    tabs[0].panes[0].work.progress = .Some((engine.terminal.Progress { state: .Paused, value: 3 }, 0.0))
+    tabs[1].panes[0].work.blocked = 2
+    assert taskbar(tabs, true) == Taskbar { progress: .Paused, badge: 3, description: "3 programs need you" }
+}

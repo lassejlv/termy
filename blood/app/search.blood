@@ -1,0 +1,113 @@
+/// Search through the scrollback: a find panel in the top right corner that takes the keyboard
+/// while it is open, every match on screen highlighted, and the current match scrolled into view.
+/// Enter goes to the next older match, Shift+Enter (or Down) to the next newer one, both
+/// wrapping around; Escape closes the bar.
+namespace app.search
+
+/// Most matches counted; more show as "9999+".
+pub const COUNT_CAP: u64 = 9999
+/// Most matches highlighted on one screen.
+pub const VISIBLE_CAP: u64 = 4096
+const NO_MATCHES: (u64, u64) = (0, 0)
+
+pub struct Search {
+    /// The query as typed, with its own selection, editing and undo.
+    field: ui.TextField = ui.TextField {}
+    /// The field has the keyboard: until a press elsewhere.
+    focused: bool = true
+    /// The text last searched for.
+    text: str = ""
+    query: Option<engine.search.Query> = .None
+    generation: u64 = 0
+    visible_top: Option<u64> = .None
+    current: Option<engine.search.Match> = .None
+    /// The current match's place counting from the newest, and how many there are (at most
+    /// `COUNT_CAP`).
+    count: (u64, u64) = NO_MATCHES
+    /// The matches on screen, oldest first.
+    visible: Vec<engine.search.Match> = []
+    /// Upper and lower case differ; otherwise smart case (sensitive once the text has an
+    /// upper case letter).
+    case_sensitive: bool = false
+    /// The text is a regular expression.
+    regex: bool = false
+    /// Why the text isn't a regular expression, while it isn't.
+    error: Option<engine.search.regex.RegexError> = .None
+}
+
+/// What a sync needs to highlight matches.
+@derive(Copy)
+pub struct Found {
+    matches: [engine.search.Match]
+    current: Option<engine.search.Match>
+    bg: engine.terminal.Rgb
+    current_bg: engine.terminal.Rgb
+    /// The current match's text colour; other matches keep their own.
+    fg: engine.terminal.Rgb
+}
+
+/// The columns matches cover on absolute `line` (first and last, inclusive), and whether
+/// each is the current match.
+pub fn Found.hits(f: Found, line: u64, cols: u16, mut out: Vec<(u16, u16, bool)>) {
+    out.clear()
+    let last: u16 = if cols == 0 { 0 } else { cols - 1 }
+    // The renderer takes the first hit on a cell. Give the current match priority even when it
+    // overlaps another hit or lies past VISIBLE_CAP.
+    if f.current is .Some(m) && m.start.line <= line && line <= m.end.line {
+        let (a, b) = columns(m, line, last)
+        out.push((a, b, true))
+    }
+    let i = first_ending(f.matches, line)
+    while i < f.matches.len() && f.matches[i].start.line <= line {
+        let m = f.matches[i]
+        i += 1
+        if f.current == .Some(m) { continue }
+        let (a, b) = columns(m, line, last)
+        // Adjacent ordinary hits draw as one span, even on a row of thousands.
+        let n = out.len()
+        if n > 0 && !out[n - 1].2 && a.to_u32() <= out[n - 1].1.to_u32() + 1 {
+            out[n - 1].1 = std.num.max(out[n - 1].1, b)
+        } else {
+            out.push((a, b, false))
+        }
+    }
+}
+
+priv fn columns(m: engine.search.Match, line: u64, last: u16) -> (u16, u16) {
+    let a: u16 = if m.start.line == line { m.start.col } else { 0 }
+    let b = if m.end.line == line { std.num.min(m.end.col, last) } else { last }
+    (a, b)
+}
+
+/// The first of `matches` that ends on `line` or after it.
+priv fn first_ending(matches: [engine.search.Match], line: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = matches.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if matches[mid].end.line < line { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn hit(line: u64, a: u16, b: u16) -> engine.search.Match {
+    engine.search.Match { start: engine.search.Point { line, col: a }, end: engine.search.Point { line, col: b } }
+}
+
+priv fn hits_on(matches: [engine.search.Match], current: Option<engine.search.Match>, line: u64) -> Vec<(u16, u16, bool)> {
+    let ink = engine.terminal.Rgb {}
+    let out: Vec<(u16, u16, bool)> = []
+    Found { matches, current, bg: ink, current_bg: ink, fg: ink }.hits(line, 10, mut out)
+    out
+}
+
+test "adjacent hits merge and the current one stays its own" {
+    let three = [hit(4, 0, 1), hit(4, 2, 3), hit(4, 6, 20), hit(6, 1, 1)]
+    assert hits_on(three, .None, 4) == [(0, 3, false), (6, 9, false)]
+    assert hits_on(three, .Some(three[1]), 4) == [(2, 3, true), (0, 1, false), (6, 9, false)]
+    assert hits_on(three, .Some(three[1]), 5) == []
+    // A match over three lines covers the middle one whole.
+    let long = engine.search.Match { start: engine.search.Point { line: 1, col: 7 }, end: engine.search.Point { line: 3, col: 2 } }
+    assert hits_on([long], .None, 1) == [(7, 9, false)] && hits_on([long], .None, 2) == [(0, 9, false)]
+    assert hits_on([long], .Some(long), 3) == [(0, 2, true)]
+}

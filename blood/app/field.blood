@@ -1,0 +1,220 @@
+/// A line of text being edited, in place of Rune's `TextEdit` and `text_input`: the tab's name and
+/// the find panel's query. The text, its selection and undo are a `ui.TextField` in the state.
+/// The window's root keeps the toolkit's keyboard, so keys reach `[keybindings]` first; what they
+/// leave comes here through `edit`, and the field draws its own selection and caret.
+namespace app.field
+
+/// Does what a key asks of the field, as Rune's `TextEdit::key` does. False when it is not an
+/// editing key: Enter, Escape, Up and Down belong to whoever owns the field.
+pub fn edit(mut f: ui.TextField, ev: app.keys.KeyEvent, mut tx: app.tx.Tx) -> bool {
+    let m = ev.mods
+    let mods = if ev.input.mac { ui.Mods { cmd: m.logo, shift: m.shift, opt: m.alt, ctrl: m.ctrl } }
+        else { ui.Mods { cmd: m.ctrl, shift: m.shift, opt: m.alt, ctrl: m.logo } }
+    let code: i32 = match ev.key {
+        .Text(text) => {
+            if m.ctrl && !m.alt || m.logo { return false }
+            return f.commit(text, at(tx)) is .Changed
+        }
+        .Command(c) => c.to_i32()
+        .Backspace => 127
+        .Left => 63234
+        .Right => 63235
+        .Delete => 63272
+        .Home => 63273
+        .End => 63275
+        .Insert => {
+            if ev.input.mac || !m.shift || m.ctrl || m.alt || m.logo { return false }
+            tx.request_paste()
+            return true
+        }
+        _ => return false
+    }
+    match f.key(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: ui.engine.mac_mod_bits(mods), a: code, b: 0, t_ns: at(tx) }) {
+        .Pass => false
+        .Handled | .Changed => true
+        .Copy => { tx.copy_text(f.selected()); true }
+        .Cut => { tx.copy_text(f.selected()); let _ = f.cut(); true }
+        .Paste => { tx.request_paste(); true }
+    }
+}
+
+/// The app's clock as the toolkit counts it: typing within a moment is one undo step.
+priv fn at(tx: app.tx.Tx) -> u64 { (tx.clock * 1.0e9).to_u64() + 1 }
+
+/// How a field is drawn.
+@derive(Copy)
+pub struct Look {
+    style: app.metrics.TextStyle
+    /// The text and the caret; a selection is a quarter of it.
+    ink: ui.Color
+    placeholder_ink: ui.Color
+    /// The width it is given, in points.
+    width: f32
+    /// It has the keyboard: the caret shows.
+    focused: bool
+}
+
+/// Width of the caret and the least room kept between it and the field's end.
+const CARET: f32 = 1.5
+
+/// How far the text is moved left so the caret shows, `caret` points into a line of `len`.
+pub fn scroll(caret: f32, len: f32, width: f32) -> f32 {
+    let room = std.num.max(width - CARET, 0.0)
+    if len <= room { return 0.0 }
+    std.f32.clamp(caret - room, 0.0, len - room)
+}
+
+/// A press, drag or release in a field: the place in the text it was over, and which field.
+@derive(Copy, Eq, Show)
+pub struct Press { which: Which, step: Step, at: u64 = 0, x: f32 = 0.0, extend: bool = false, time_ns: u64 = 0 }
+
+@derive(Copy, Eq, Show)
+pub enum Step { Down, Move, Up }
+
+/// The window's fields: a tab's name being typed, and the find panel's query.
+@derive(Copy, Eq, Show)
+pub enum Which { TabName, Find }
+
+pub fn press(mut f: ui.TextField, p: Press) {
+    match p.step {
+        .Down => f.press(p.at, p.x, p.extend, p.time_ns),
+        .Move => f.drag(p.at),
+        .Up => f.release(),
+    }
+}
+
+/// Draws the field: a box one line high, its text cut at its ends, the selection behind it and
+/// the caret over it.
+pub fn view(mut v: ui.View<app.app.Msg>, f: ui.TextField, which: Which, key: str, placeholder: str, look: Look) {
+    let font = look.style.font()
+    let h = look.style.line_height
+    let (lo, hi) = (f.selection.start(), f.selection.end())
+    let caret = v.measure_text(f.value[..f.selection.caret], font)
+    let len = v.measure_text(f.value, font)
+    let left = -scroll(caret, len, look.width)
+    let from = left + (if lo == hi { 0.0 } else { v.measure_text(f.value[..lo], font) })
+    let to = left + (if lo == hi { 0.0 } else { v.measure_text(f.value[..hi], font) })
+    let stops = stops(mut v, f.value, font)
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack(key, ui.Box { w: ui.Sizing.fixed(look.width), h: ui.Sizing.fixed(h), style: clip }) { mut v =>
+        if lo != hi {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(from, 0.0, to - from, h), fill: ui.Color { a: 0.25, ..look.ink } })
+        }
+        if f.value.is_empty() {
+            let _ = v.paint_text(placeholder, ui.PaintText { at: ui.Rect.new(0.0, 0.0, look.width, h), color: look.placeholder_ink, font })
+        } else {
+            let _ = v.paint_text(f.value, ui.PaintText { at: ui.Rect.new(left, 0.0, len + 1.0, h), color: look.ink, font })
+        }
+        if look.focused {
+            let tall = std.f32.round(look.style.size * 1.2)
+            v.stack("caret", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.num.max(left + caret, 0.0), top: std.f32.round((h - tall) / 2.0) } }) { mut v =>
+                v.rect("ink", ui.Box { w: ui.Sizing.fixed(CARET), h: ui.Sizing.fixed(tall), style: v.style(ui.Style { bg: .Some(look.ink) }) })
+            }
+        }
+        v.describe(0u8, f.value)
+    }
+    v.on_input() { move e =>
+        let at = hit(f.value, stops, e.x - left)
+        match e.kind {
+            .Down { button: .Left, .. } => .Send(app.app.Msg.Field { press: Press { which, step: .Down, at, x: e.x, extend: e.mods.shift, time_ns: e.time_ns } })
+            .Move if f.pointer.down => .Send(app.app.Msg.Field { press: Press { which, step: .Move, at } })
+            .Up { button: .Left } => .Send(app.app.Msg.Field { press: Press { which, step: .Up } })
+            _ => .Pass
+        }
+    }
+}
+
+/// How far each character of `text` ends from its start, in points.
+priv fn stops(mut v: ui.View<app.app.Msg>, text: str, font: ui.Font) -> Vec<f32> {
+    let x: f32 = 0.0
+    let out: Vec<f32> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let next = text.next_grapheme(at)
+        x += v.measure_text(text[at..next], font)
+        out.push(x)
+        at = next
+    }
+    out
+}
+
+/// The place in `text` nearest `x`.
+priv fn hit(text: str, stops: [f32], x: f32) -> u64 {
+    let at: u64 = 0
+    let before: f32 = 0.0
+    for end in stops {
+        if x < (before + end) / 2.0 { return at }
+        at = text.next_grapheme(at)
+        before = end
+    }
+    text.len()
+}
+
+namespace app.app
+
+/// A press, drag or release in one of the window's fields.
+pub fn Term.field_press(mut s: Term, p: app.field.Press) {
+    match p.which {
+        .TabName => {
+            for i in 0..s.tabs.len() {
+                if s.tabs[i].rename.take() is .Some(f) {
+                    let f = move f
+                    app.field.press(mut f, p)
+                    s.tabs[i].rename = .Some(move f)
+                }
+            }
+        }
+        .Find => {
+            let (t, i) = (s.active, s.pane_index())
+            if s.tabs[t].panes[i].search.take() is .Some(found) {
+                let found = move found
+                found.focused = true
+                app.field.press(mut found.field, p)
+                s.tabs[t].panes[i].search = .Some(move found)
+            }
+        }
+    }
+}
+
+/// The key of the field that has the keyboard, or nothing: the terminal has it.
+pub fn Term.focused_field(s: Term) -> str {
+    for t in s.tabs { if t.rename is .Some(_) { return app.rename.FIELD } }
+    if s.pane().search is .Some(found) && found.focused { return app.searchbar.FIELD }
+    ""
+}
+
+namespace app.field
+
+priv fn key(k: app.keys.Key, ctrl: bool, shift: bool) -> app.keys.KeyEvent {
+    app.keys.KeyEvent { key: k.clone(), mods: app.keys.Mods { ctrl, shift } }
+}
+
+test "typing, chords and the clipboard act on the field" {
+    if std.os.macos() { return }
+    let f = ui.TextField {}
+    let tx = app.tx.Tx {}
+    for c in ["h", "i", " ", "y", "o", "u"] { assert edit(mut f, key(.Text(c.clone()), false, false), mut tx) }
+    assert f.value == "hi you"
+    assert edit(mut f, key(.Left, true, true), mut tx) && f.selected() == "you"
+    assert edit(mut f, key(.Command('c'), true, false), mut tx) && tx.copied == .Some("you")
+    assert edit(mut f, key(.Command('x'), true, false), mut tx) && f.value == "hi "
+    assert edit(mut f, key(.Command('z'), true, false), mut tx) && f.value == "hi you"
+    assert edit(mut f, key(.Command('a'), true, false), mut tx) && f.selected() == "hi you"
+    assert edit(mut f, key(.Backspace, false, false), mut tx) && f.value == ""
+    assert edit(mut f, key(.Command('v'), true, false), mut tx) && tx.paste
+    // The owner's keys.
+    assert !edit(mut f, key(.Enter, false, false), mut tx) && !edit(mut f, key(.Escape, false, false), mut tx)
+    assert !edit(mut f, key(.Up, false, false), mut tx)
+}
+
+test "a long line scrolls to its caret" {
+    assert scroll(50.0, 80.0, 100.0) == 0.0
+    assert scroll(200.0, 200.0, 101.5) == 100.0
+    assert scroll(20.0, 200.0, 101.5) == 0.0
+}
+
+test "a press lands on the nearest side of a character" {
+    let stops: [f32; 3] = [8.0, 16.0, 24.0]
+    assert hit("abc", stops, -3.0) == 0 && hit("abc", stops, 3.9) == 0 && hit("abc", stops, 4.1) == 1
+    assert hit("abc", stops, 21.0) == 3 && hit("abc", stops, 90.0) == 3
+}

@@ -81,6 +81,20 @@ pub enum Confirm {
     ClipboardRead(u32, u8)
 }
 
+namespace app.app
+
+/// Where pane `id` is, in whichever tab holds it: the tab's place and the pane's in it.
+pub fn Term.pane_place(s: Term, id: u32) -> Option<(u64, u64)> {
+    for t in 0..s.tabs.len() { if s.tabs[t].place(id) is .Some(p) { return .Some((t, p)) } }
+    .None
+}
+
+/// Where the pane input goes to is among the current tab's panes (`pane_mut` in Rust):
+/// `s.tabs[s.active].panes[s.pane_index()]` is the place to change it.
+pub fn Term.pane_index(s: Term) -> u64 { s.tabs[s.active].place(s.current()) ?? 0 }
+
+namespace app.tabs
+
 test "a zoomed tab shows its focused pane alone" {
     let m = app.metrics.Metrics {
         style: app.metrics.TextStyle {}, ui: app.metrics.TextStyle {}, icons: app.metrics.TextStyle {}

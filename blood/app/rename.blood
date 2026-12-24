@@ -1,0 +1,11 @@
+/// Naming a tab in its place in the tab row (`rename_tab`, or a double click on the tab): its
+/// title turns into a field holding the title, all selected. Enter, or the field losing the
+/// keyboard, keeps the name; Escape drops the edit. An empty name gives the tab back its
+/// automatic title.
+namespace app.rename
+
+/// The field's key, for `Tx.focused`.
+pub const FIELD: str = "tab-name"
+
+/// Most characters a name keeps.
+pub const MAX_CHARS: u64 = 96

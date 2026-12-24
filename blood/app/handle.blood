@@ -89,4 +89,6 @@ pub fn Handle.take(h: Handle) -> Vec<app.app.Msg> {
 pub struct Window {
     /// Asks for the person's attention, or stops asking.
     pub flash: Option<bool> = .None
+    /// The taskbar button's progress and badge.
+    pub taskbar: Option<app.status.Taskbar> = .None
 }

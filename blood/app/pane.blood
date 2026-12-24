@@ -43,6 +43,10 @@ pub struct Pane {
     pointer: app.mouse.Pointer = app.mouse.Pointer {}
     /// The font family a program chose for the pane (OSC 50); `zoom` holds its size.
     family: Option<str> = .None
+    /// The find panel, while it is open.
+    search: Option<app.search.Search> = .None
+    /// What the pane's programs say about their work.
+    work: app.status.Work = app.status.Work {}
     /// The badge a program set (OSC 1337 SetBadgeFormat), shown large in the top right corner.
     badge: str = ""
     /// The colour a program gave its tab (iTerm2's OSC 6).
