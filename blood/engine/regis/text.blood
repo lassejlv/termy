@@ -38,8 +38,31 @@ pub fn Regis.text_string(mut r: Regis, s: [u8]) {
     let sy = std.num.max(t.cell.1 / glyph_rows.to_i32(), 1)
     let solid = Write { pattern: 0xff, ..w }
     let hollow = Write { negate: true, ..solid }
+    // Upright text on a bitmap without a scale of its own: every pixel of a glyph is a rectangle.
+    let upright = t.direction == 0 && t.italic == 0 && r.address.2.to_i64() - r.address.0.to_i64() == WIDTH.to_i64() - 1
+        && r.address.3.to_i64() - r.address.1.to_i64() == HEIGHT.to_i64() - 1
+    let most = 8 * glyph_rows * (sx * sy).to_u64()
     for c in s {
         let rows = r.glyph(c, t.alphabet)
+        if upright && r.canvas.budget > most && near(r.pos.0) && near(r.pos.1) {
+            let at = r.pixel(r.pos)
+            for row in 0..glyph_rows {
+                let y = at.1 + row.to_i32() * sy
+                let col: i32 = 0
+                while col < 8 {
+                    let on = rows[row] >> col.to_u8() & 1 == 1
+                    let end = col + 1
+                    while end < 8 && (rows[row] >> end.to_u8() & 1 == 1) == on { end += 1 }
+                    if on || w.mode is .Replace {
+                        let style = if on { solid } else { hollow }
+                        for dy in 0..sy { r.canvas.span(at.0 + col * sx, y + dy, ((end - col) * sx).to_u64(), style) }
+                    }
+                    col = end
+                }
+            }
+            r.pos = (r.pos.0.saturating_add(advance.0), r.pos.1.saturating_add(advance.1))
+            continue
+        }
         for row in 0..glyph_rows {
             let slant = to_radians(t.italic.to_f64()).tan() * (glyph_rows - row).to_f64() * sy.to_f64()
             for col in 0..8i32 {
@@ -67,6 +90,9 @@ pub fn Regis.text_string(mut r: Regis, s: [u8]) {
     }
     r.dirty = true
 }
+
+/// Far enough from the ends of an `i32` for a glyph's pixels to be added.
+priv fn near(v: i32) -> bool { v > -(1 << 20) && v < 1 << 20 }
 
 /// `f64::to_radians`
 priv fn to_radians(degrees: f64) -> f64 { degrees * (std.f64.PI / 180.0) }

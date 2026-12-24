@@ -207,6 +207,7 @@ pub fn Regis.new() -> Regis {
 /// `DCS Pm p`: a new ReGIS string; Pm 1 and 3 reset the state (not the bitmap).
 pub fn Regis.start(mut r: Regis, reset: bool) {
     if reset {
+        if r.colors != VT340_COLORS { r.canvas.changed = ALL_ROWS }
         r = Regis {
             canvas: std.mem.replace(mut r.canvas, Canvas { pixels: [] }),
             macros: std.mem.take(mut r.macros),
@@ -240,15 +241,33 @@ pub fn Regis.take_dirty(mut r: Regis) -> bool { std.mem.take(mut r.dirty) }
 
 /// The bitmap as RGBA, unset pixels transparent.
 pub fn Regis.rgba(r: Regis) -> Vec<u8> {
-    let table: [u32; 16] = [0; 16]
-    for i in 0..table.len() {
-        let c = r.colors[i]
-        table[i] = pct(c.0).to_u32() | pct(c.1).to_u32() << 8 | pct(c.2).to_u32() << 16 | 0xff00_0000
-    }
-    let out: Vec<u8> = Vec.with_capacity(WIDTH * HEIGHT * 4)
-    for p in r.canvas.pixels { out.push_u32_le(if p == UNSET { 0 } else { table[(p & 0xf).to_u64()] }) }
+    let out: Vec<u8> = Vec.filled(WIDTH * HEIGHT * 4, 0)
+    let to = out.view_of_mut()
+    r.show_rows((0, HEIGHT), mut to)
     out
 }
+
+/// Writes the rows `from..to` of the bitmap to their place in `out`, which [`Regis.rgba`] made.
+pub fn Regis.show_rows(r: Regis, rows: (u64, u64), mut out: [u8]) {
+    let table: [u32; 256] = [0; 256]
+    for i in 0..table.len() - 1 {
+        let c = r.colors[i & 15]
+        table[i] = pct(c.0).to_u32() | pct(c.1).to_u32() << 8 | pct(c.2).to_u32() << 16 | 0xff00_0000
+    }
+    let at = rows.0 * WIDTH
+    while at < rows.1 * WIDTH {
+        let eight = std.bytes.load_u64_le(r.canvas.pixels, at)
+        if eight == (eight & 0xff) * 0x0101_0101_0101_0101 {
+            std.simd.u32x8.store(std.simd.u32x8.splat(table[eight & 0xff]), mut out, at * 4)
+        } else {
+            for i in 0..8u64 { std.bytes.store_u32_le_slice(mut out, (at + i) * 4, table[r.canvas.pixels[at + i].to_u64()]) }
+        }
+        at += 8
+    }
+}
+
+/// The rows to show again since the last call, all of them after a change of colors.
+pub fn Regis.take_changed(mut r: Regis) -> (u64, u64) { r.canvas.take_changed() }
 
 priv fn Regis.drain(mut r: Regis, mut reply: Vec<u8>) {
     if !r.lexer.defined.is_empty() {
@@ -311,6 +330,7 @@ pub fn Regis.pixel(r: Regis, p: (i32, i32)) -> (i32, i32) {
 priv fn scale(v: i32, a: i32, b: i32, size: u64) -> i32 {
     let span = b.to_i64() - a.to_i64()
     span += if span < 0 { -1 } else { 1 }
+    if span == size.to_i64() { return std.num.clamp(v.to_i64() - a.to_i64(), -(1 << 20), 1 << 20).to_i32() }
     std.num.clamp((v.to_i64() - a.to_i64()) * size.to_i64() / span, -(1 << 20), 1 << 20).to_i32()
 }
 
@@ -407,16 +427,45 @@ priv fn Regis.curve(mut r: Regis, to: (i32, i32)) {
     let sweep = std.num.clamp(r.arc ?? 360, -360, 360)
     let steps = std.f64.clamp(radius * std.f64.TAU * sweep.abs().to_f64() / 360.0 / 2.0, 8.0, 4096.0).to_u64()
     if !r.canvas.charge(steps) { return }
-    let points: Vec<(i32, i32)> = Vec.with_capacity(steps + 1)
-    for i in 0..steps + 1 {
-        let a = to_radians(start + sweep.to_f64() * i.to_f64() / steps.to_f64())
-        points.push((
-            (center.0.to_f64() + radius * a.cos()).round().to_i32_sat(),
-            (center.1.to_f64() - radius * a.sin()).round().to_i32_sat(),
-        ))
-    }
+    let points = arc(center, radius, start, sweep.to_f64(), steps)
     if !r.fill_points(points) { r.polyline(points) }
 }
+
+/// The points of an arc: `steps` equal parts of the `sweep` degrees from `start` on.
+priv fn arc(center: (i32, i32), radius: f64, start: f64, sweep: f64, steps: u64) -> Vec<(i32, i32)> {
+    let points: Vec<(i32, i32)> = Vec.with_capacity(steps + 1)
+    let (cx, cy) = (center.0.to_f64(), center.1.to_f64())
+    // Each point is the one before turned by one step. That is off by far less than SURE, so it
+    // rounds to the right pixel except next to a half, where the angle's own sine and cosine
+    // decide.
+    let turned = radius < 100_000.0 && cx.abs() < 1_000_000.0 && cy.abs() < 1_000_000.0
+    let turn = to_radians(sweep / steps.to_f64())
+    let (turn_cos, turn_sin) = (turn.cos(), turn.sin())
+    let cos: f64 = 0.0
+    let sin: f64 = 0.0
+    for i in 0..steps + 1 {
+        let x = cx + radius * cos
+        let y = cy - radius * sin
+        if i == 0 || !turned || unsure(x) || unsure(y) {
+            let a = to_radians(start + sweep * i.to_f64() / steps.to_f64())
+            cos = a.cos()
+            sin = a.sin()
+            points.push(((cx + radius * cos).round().to_i32_sat(), (cy - radius * sin).round().to_i32_sat()))
+        } else {
+            points.push(((x + 0.5).floor().to_i32(), (y + 0.5).floor().to_i32()))
+        }
+        let next = cos * turn_cos - sin * turn_sin
+        sin = sin * turn_cos + cos * turn_sin
+        cos = next
+    }
+    points
+}
+
+const SURE: f64 = 0.0001
+
+/// Whether `v` is so close to a half that a small error could change what it rounds to.
+@inline(always)
+priv fn unsure(v: f64) -> bool { (v - v.floor() - 0.5).abs() < SURE }
 
 /// Adds points to the area being filled, if one is, until it is full.
 priv fn Regis.fill_points(mut r: Regis, points: [(i32, i32)]) -> bool {
@@ -428,10 +477,13 @@ priv fn Regis.fill_points(mut r: Regis, points: [(i32, i32)]) -> bool {
 priv fn Regis.polyline(mut r: Regis, points: [(i32, i32)]) {
     let w = r.style()
     r.canvas.restart_pattern()
-    for i in 1..std.num.max(points.len(), 1) {
-        let a = r.pixel(points[i - 1])
-        let b = r.pixel(points[i])
-        r.canvas.line(a, b, w)
+    if !points.is_empty() {
+        let a = r.pixel(points[0])
+        for i in 1..points.len() {
+            let b = r.pixel(points[i])
+            r.canvas.line(a, b, w)
+            a = b
+        }
     }
     r.dirty = true
 }
@@ -581,6 +633,7 @@ priv fn Regis.set_color(mut r: Regis, n: i32, spec: Item) {
     match spec {
         .Group(g) => if color_spec(g) is .Some(rgb) {
             r.colors[n.to_u64()] = rgb
+            r.canvas.changed = ALL_ROWS
             r.dirty = true
         },
         _ => {}
@@ -641,6 +694,46 @@ priv fn catmull_rom(a: i32, b: i32, c: i32, d: i32, t: f64) -> i32 {
         + (c - a) * t
         + (2.0 * a - 5.0 * b + 4.0 * c - d) * t * t
         + (3.0 * b - a - 3.0 * c + d) * t * t * t)).round().to_i32_sat()
+}
+
+test "an arc has the points of its angles" {
+    let wrong: u64 = 0
+    for radius in [0.0f64, 1.0, 7.0, 45.5, 147.0, 1303.0, 99_999.0, 250_000.0] {
+        for start in [0.0f64, 30.0, -90.0, 180.0, 53.130102354155987] {
+            for sweep in [360.0f64, -360.0, 90.0, 1.0, -57.0] {
+                for steps in [8u64, 360, 4096] {
+                    let points = arc((400, -3), radius, start, sweep, steps)
+                    for i in 0..steps + 1 {
+                        let a = to_radians(start + sweep * i.to_f64() / steps.to_f64())
+                        if points[i] != ((400.0 + radius * a.cos()).round().to_i32_sat(), (-3.0 - radius * a.sin()).round().to_i32_sat()) { wrong += 1 }
+                    }
+                }
+            }
+        }
+    }
+    assert wrong == 0
+}
+
+test "the changed rows bring an earlier picture up to date" {
+    let r = Regis.new()
+    let shown = r.rgba()
+    let _ = r.take_changed()
+    let reply: Vec<u8> = []
+    let strings: [str; 9] = [
+        "W(I2)P[10,300]V[+80,-25]", "S(M2(R))P[142,184]", "V[+9]", "T(S2)'gy'P[700,10]C[+30]", "F(V[+50][,+50])W(P4)V[799,479]",
+        "S[,+30]", "W(E)V[0,0]", "W(C)F(C[+40])", "S(E)",
+    ]
+    for round in 0..2u64 {
+        for i in 0..strings.len() {
+            r.start((i + round) % 3 == 0)
+            r.put(strings[i], mut reply)
+            r.finish(mut reply)
+            let rows = r.take_changed()
+            let to = shown.view_of_mut()
+            r.show_rows(rows, mut to)
+            assert (i, shown == r.rgba()) == (i, true)
+        }
+    }
 }
 
 /// Bitmap, replies and checkpoint of a string that uses most commands, as the Rust version makes them.

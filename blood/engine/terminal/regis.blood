@@ -34,21 +34,21 @@ pub fn Terminal.regis_finish(mut t: Terminal) {
     let .Some(regis) = std.mem.take(mut t.regis) else { return }
     let reply: Vec<u8> = []
     regis.finish(mut reply)
-    let rgba: Option<Vec<u8>> = if regis.take_dirty() { .Some(regis.rgba()) } else { .None }
-    t.regis = .Some(move regis)
     if !reply.is_empty() { t.reply_bytes(reply) }
-    if move rgba is .Some(pixels) { t.show_regis(move pixels) }
+    if regis.take_dirty() { t.show_regis(mut regis) }
+    t.regis = .Some(move regis)
 }
 
-/// Places the bitmap, or redraws the one placed before if it is still there.
-priv fn Terminal.show_regis(mut t: Terminal, move rgba: Vec<u8>) {
+/// Places the bitmap, or redraws what changed of the one placed before if it is still there.
+priv fn Terminal.show_regis(mut t: Terminal, mut regis: engine.regis.Regis) {
     let screen = t.screen_index()
-    let replaced = false
-    if t.regis_image is .Some(id) { replaced = t.graphics.replace_pixels(screen, id, rgba) }
-    if !replaced {
+    let rows = regis.take_changed()
+    let size = (engine.regis.REGIS_WIDTH.to_u32(), engine.regis.REGIS_HEIGHT.to_u32())
+    let redrawn = false
+    if t.regis_image is .Some(id) { redrawn = t.graphics.redraw(screen, id, size) { mut px => regis.show_rows(rows, mut px) } }
+    if !redrawn {
         let cells = (t.cols().to_u32(), t.rows().to_u32())
-        let size = (engine.regis.REGIS_WIDTH.to_u32(), engine.regis.REGIS_HEIGHT.to_u32())
-        let id = t.graphics.place_pixels(screen, (t.screen_top(), 0), size, move rgba, cells, false, t.cell_size())
+        let id = t.graphics.place_pixels(screen, (t.screen_top(), 0), size, regis.rgba(), cells, false, t.cell_size())
         t.regis_image = .Some(id)
     }
     t.damage.mark_all()

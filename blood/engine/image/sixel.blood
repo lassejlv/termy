@@ -72,11 +72,25 @@ pub struct Sixel {
     /// Size drawn or declared so far.
     width: u32,
     height: u32,
-    /// Packed RGBA (red in the low byte), `stride` pixels per row; 0 is unset.
-    pixels: Vec<u32>,
+    /// RGBA, `stride` pixels per row; 0 is unset. The band being drawn is not in here yet.
+    pixels: Vec<u8>,
     stride: u32,
     max_side: u32,
     max_bytes: u64,
+    band: Band = Band {},
+}
+
+/// The six rows being drawn, column by column, so that a sixel is one store. None of this is in a
+/// checkpoint, which has the pixels as if every sixel had gone straight to them.
+struct Band {
+    /// Eight packed colors a column, for the six pixels from the top on; 0 is unset.
+    pixels: Vec<u32> = [],
+    /// Columns drawn on.
+    reach: u32 = 0,
+    /// The bits of every sixel drawn.
+    seen: u8 = 0,
+    /// Columns that can be drawn on without another look at the limits and the room.
+    ready: u32 = 0,
 }
 
 /// The two arrays go without a length, as in Rust.
@@ -90,9 +104,14 @@ impl engine.snapshot.Wire for Sixel {
         engine.snapshot.Wire.write(x.nparams, mut w)
         engine.snapshot.Wire.write(x.x, mut w)
         engine.snapshot.Wire.write(x.y, mut w)
-        engine.snapshot.Wire.write(x.width, mut w)
-        engine.snapshot.Wire.write(x.height, mut w)
-        engine.snapshot.Wire.write(x.pixels, mut w)
+        let size = x.drawn()
+        engine.snapshot.Wire.write(size.0, mut w)
+        engine.snapshot.Wire.write(size.1, mut w)
+        engine.snapshot.Wire.write(x.pixels.len() / 4, mut w)
+        let at = w.data.len()
+        w.data.push_bytes(x.pixels)
+        let pixels = w.data.slice_mut(at, w.data.len())
+        x.lay(mut pixels)
         engine.snapshot.Wire.write(x.stride, mut w)
         engine.snapshot.Wire.write(x.max_side, mut w)
         engine.snapshot.Wire.write(x.max_bytes, mut w)
@@ -112,12 +131,18 @@ impl engine.snapshot.Wire for Sixel {
             y: engine.snapshot.Wire.read(mut r)?,
             width: engine.snapshot.Wire.read(mut r)?,
             height: engine.snapshot.Wire.read(mut r)?,
-            pixels: engine.snapshot.Wire.read(mut r)?,
+            pixels: words(mut r)?,
             stride: engine.snapshot.Wire.read(mut r)?,
             max_side: engine.snapshot.Wire.read(mut r)?,
             max_bytes: engine.snapshot.Wire.read(mut r)?,
         }
     }
+}
+
+/// The bytes of a list of `u32`.
+priv fn words(mut r: engine.snapshot.Reader) -> Vec<u8> fails { engine.snapshot.SnapshotError } {
+    let n = r.length(4)?
+    engine.snapshot.copied(r.take(n.saturating_mul(4))?)
 }
 
 /// A finished sixel image.
@@ -164,43 +189,117 @@ pub fn Sixel.new(p2: u16, max_side: u32, max_bytes: u64) -> Sixel {
     }
 }
 
+/// The columns a sixel covers: all ones where its pixels are, the top one first.
+const COLUMNS: [[u32; 8]; 64] = columns()
+
+priv fn columns() -> [[u32; 8]; 64] {
+    let t: [[u32; 8]; 64] = [[0; 8]; 64]
+    for sixel in 0..64u64 {
+        for bit in 0..6u64 { if sixel.to_u32() >> bit.to_u32() & 1 != 0 { t[sixel][bit] = 0xffff_ffff } }
+    }
+    t
+}
+
 pub fn Sixel.feed(mut s: Sixel, bytes: [u8]) {
-    for b in bytes {
+    let i: u64 = 0
+    while i < bytes.len() {
         if s.state != .Data {
-            if b >= '0' && b <= '9' {
-                s.nparams = std.num.max(s.nparams, 1)
-                let i = s.nparams - 1
-                s.params[i] = std.num.min(s.params[i] * 10 + (b - '0').to_u32(), 1 << 20)
-                continue
-            }
-            if b == ';' {
-                s.nparams = std.num.min(std.num.max(s.nparams, 1) + 1, 5)
-                continue
-            }
-            if b >= '?' && b <= '~' && s.state == .Repeat {
-                s.state = .Data
-                let count = std.num.max(s.params[0], 1)
-                s.draw(b - '?', count)
-                continue
-            }
-            s.finish_params()
-        }
-        if b >= '?' && b <= '~' {
-            s.draw(b - '?', 1)
+            if s.param(bytes[i]) { i += 1 }
             continue
         }
+        let b = bytes[i]
+        if b >= '?' && b <= '~' {
+            i += s.run(bytes[i..])
+            continue
+        }
+        i += 1
         match b {
-            '!' => s.begin(.Repeat),
-            '#' => s.begin(.Color),
+            '!' => { s.begin(.Repeat); i += s.number(bytes[i..]) }
+            '#' => { s.begin(.Color); i += s.number(bytes[i..]) }
             '"' => s.begin(.Raster),
             '$' => { s.x = 0 }
             '-' => {
                 s.x = 0
+                s.finish_band()
                 s.y = s.y.saturating_add(6)
             }
             _ => {}
         }
     }
+}
+
+/// A byte while parameters are read; false when it ends them and is still to be read.
+priv fn Sixel.param(mut s: Sixel, b: u8) -> bool {
+    if b >= '0' && b <= '9' {
+        s.nparams = std.num.max(s.nparams, 1)
+        let i = s.nparams - 1
+        s.params[i] = std.num.min(s.params[i] * 10 + (b - '0').to_u32(), 1 << 20)
+    } else if b == ';' {
+        s.nparams = std.num.min(std.num.max(s.nparams, 1) + 1, 5)
+    } else if b >= '?' && b <= '~' && s.state == .Repeat {
+        s.state = .Data
+        s.draw(b - '?', std.num.max(s.params[0], 1))
+    } else {
+        s.finish_params()
+        return false
+    }
+    true
+}
+
+/// Takes the digits at the start of `bytes` as the first parameter; returns how many there are.
+@inline
+priv fn Sixel.number(mut s: Sixel, bytes: [u8]) -> u64 {
+    let n: u64 = 0
+    let v: u32 = 0
+    while n < bytes.len() && bytes[n] >= '0' && bytes[n] <= '9' {
+        v = std.num.min(v * 10 + (bytes[n] - '0').to_u32(), 1 << 20)
+        n += 1
+    }
+    if n > 0 {
+        s.params[0] = v
+        s.nparams = 1
+    }
+    n
+}
+
+/// Draws the sixels at the start of `bytes`, of which there is at least one, a column each; returns
+/// how many bytes they were.
+priv fn Sixel.run(mut s: Sixel, bytes: [u8]) -> u64 {
+    let color = std.simd.u32x8.splat(s.palette[s.register])
+    let n: u64 = 0
+    let seen: u8 = 0
+    let reach: u64 = 0
+    let from = s.x.to_u64()
+    let ready = s.band.ready.to_u64()
+    let pixels = s.band.pixels.view_of_mut()
+    while n < bytes.len() {
+        let b = bytes[n]
+        if b < '?' || b > '~' { break }
+        let sixel = b - '?'
+        let x = from + n
+        if x >= ready {
+            // Not a sixel that draws: the rest needs a look at the limits.
+            if sixel != 0 { break }
+        } else if sixel != 0 {
+            paint(mut pixels, x, color, sixel)
+            seen |= sixel
+            reach = x + 1
+        }
+        n += 1
+    }
+    s.x = s.x.saturating_add(n.to_u32())
+    s.band.seen |= seen
+    s.band.reach = std.num.max(s.band.reach, reach.to_u32())
+    if n > 0 { return n }
+    s.draw(bytes[0] - '?', 1)
+    1
+}
+
+/// Colors the pixels of `sixel` in column `x` of a band.
+@inline(always)
+priv fn paint(mut band: [u32], x: u64, color: simd<u32, 8>, sixel: u8) {
+    let mask = std.simd.u32x8.load_slice(COLUMNS[(sixel & 63).to_u64()], 0)
+    std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(band, x * 8) & ~mask | color & mask, mut band, x * 8)
 }
 
 priv fn Sixel.begin(mut s: Sixel, state: State) {
@@ -213,6 +312,7 @@ priv fn Sixel.begin(mut s: Sixel, state: State) {
 priv fn Sixel.finish_params(mut s: Sixel) {
     let state = s.state
     s.state = .Data
+    if state == .Data { return }
     let p = s.params
     if state == .Color && s.nparams >= 1 {
         let register = p[0].to_u64() % REGISTERS
@@ -224,6 +324,8 @@ priv fn Sixel.finish_params(mut s: Sixel) {
     } else if state == .Raster && s.nparams >= 4 {
         let w = std.num.min(p[2], s.max_side)
         let h = std.num.min(p[3], s.max_side)
+        s.measure()
+        s.band.ready = 0
         let width = std.num.max(w, s.width)
         let height = std.num.max(h, s.height)
         if s.fits(width, height) {
@@ -245,19 +347,77 @@ priv fn Sixel.draw(mut s: Sixel, sixel: u8, count: u32) {
     s.x = s.x.saturating_add(count)
     if sixel == 0 || x0 >= s.max_side || s.y >= s.max_side { return }
     let x1 = std.num.min(s.x, s.max_side)
-    let bottom = std.num.min(s.y.saturating_add(6), s.max_side)
-    if !s.fits(std.num.max(x1, s.width), std.num.max(bottom, s.height)) { return }
+    if x1 > s.band.ready && !s.prepare(x1) { return }
+    let color = std.simd.u32x8.splat(s.palette[s.register])
+    let pixels = s.band.pixels.view_of_mut()
+    for x in x0.to_u64()..x1.to_u64() { paint(mut pixels, x, color, sixel) }
+    s.band.seen |= sixel
+    s.band.reach = std.num.max(s.band.reach, x1)
+}
+
+/// The row below the current band, within the limits.
+priv fn Sixel.bottom(s: Sixel) -> u32 { std.num.min(s.y.saturating_add(6), s.max_side) }
+
+/// Makes room to draw on the current band up to column `x1`; false when the image would get too
+/// large.
+@cold
+priv fn Sixel.prepare(mut s: Sixel, x1: u32) -> bool {
+    s.measure()
+    let bottom = s.bottom()
+    let height = std.num.max(bottom, s.height)
+    if !s.fits(std.num.max(x1, s.width), height) { return false }
     s.grow(x1, bottom)
-    let color = s.palette[s.register]
-    let drawn_bottom: u32 = 0
-    for y in s.y..bottom {
-        if sixel.to_u32() >> (y - s.y) & 1 == 0 { continue }
-        let row = y.to_u64() * s.stride.to_u64()
-        for at in row + x0.to_u64()..row + x1.to_u64() { s.pixels[at] = color }
-        drawn_bottom = y + 1
+    let columns = s.stride.to_u64() * 8
+    while s.band.pixels.len() < columns { s.band.pixels.push(0) }
+    // Up to here the size stays the one that fits, whatever is drawn on this band.
+    let most = s.max_bytes / 4 / height.to_u64()
+    s.band.ready = if s.width.to_u64() > most { 0 } else { std.num.min(s.stride.to_u64(), most).to_u32() }
+    true
+}
+
+/// The size of the image with what is drawn on the current band.
+priv fn Sixel.drawn(s: Sixel) -> (u32, u32) {
+    if s.band.reach == 0 { return (s.width, s.height) }
+    let rows = s.bottom() - s.y
+    let seen = s.band.seen.to_u32() & ((1u32 << rows) - 1)
+    let bottom = if seen == 0 { 0 } else { s.y + 32 - seen.leading_zeros() }
+    (std.num.max(s.width, s.band.reach), std.num.max(s.height, bottom))
+}
+
+priv fn Sixel.measure(mut s: Sixel) {
+    let size = s.drawn()
+    s.width = size.0
+    s.height = size.1
+}
+
+/// Lays what is drawn on the current band over `pixels`, which are the image's.
+priv fn Sixel.lay(s: Sixel, mut pixels: [u8]) {
+    if s.band.reach == 0 { return }
+    let stride = s.stride.to_u64()
+    let reach = s.band.reach.to_u64()
+    let band = s.band.pixels[..reach * 8]
+    for r in 0..(s.bottom() - s.y).to_u64() {
+        let at = (s.y.to_u64() + r) * stride * 4
+        for x in 0..reach {
+            let color = band[x * 8 + r]
+            let old = std.bytes.load_u32_le(pixels, at + x * 4)
+            std.bytes.store_u32_le_slice(mut pixels, at + x * 4, if color == 0 { old } else { color })
+        }
     }
-    s.width = std.num.max(s.width, x1)
-    s.height = std.num.max(s.height, drawn_bottom)
+}
+
+/// Takes the current band into the pixels and starts an empty one.
+priv fn Sixel.finish_band(mut s: Sixel) {
+    s.measure()
+    let pixels = std.mem.take(mut s.pixels)
+    let to = pixels.view_of_mut()
+    s.lay(mut to)
+    s.pixels = move pixels
+    let drawn = s.band.pixels.slice_mut(0, s.band.reach.to_u64() * 8)
+    for px in mut drawn { px = 0 }
+    s.band.reach = 0
+    s.band.seen = 0
+    s.band.ready = 0
 }
 
 /// Makes room for at least `w` x `h` pixels besides what is drawn or declared, doubling so
@@ -265,7 +425,7 @@ priv fn Sixel.draw(mut s: Sixel, sixel: u8, count: u32) {
 priv fn Sixel.grow(mut s: Sixel, w: u32, h: u32) {
     let need_w = std.num.max(w, s.width)
     let need_h = std.num.max(h, s.height)
-    let rows = (s.pixels.len() / std.num.max(s.stride, 1).to_u64()).to_u32()
+    let rows = (s.pixels.len() / 4 / std.num.max(s.stride, 1).to_u64()).to_u32()
     if need_w <= s.stride && need_h <= rows { return }
     let stride = s.stride
     let rows_new = rows
@@ -275,12 +435,11 @@ priv fn Sixel.grow(mut s: Sixel, w: u32, h: u32) {
         stride = need_w
         rows_new = need_h
     }
-    let pixels: Vec<u32> = Vec.filled(stride.to_u64() * rows_new.to_u64(), 0)
-    let keep = std.num.min(s.stride, stride).to_u64()
+    let pixels: Vec<u8> = Vec.filled(stride.to_u64() * rows_new.to_u64() * 4, 0)
+    let from = s.stride.to_u64() * 4
+    let to = stride.to_u64() * 4
     for y in 0..std.num.min(rows, rows_new).to_u64() {
-        let from = y * s.stride.to_u64()
-        let to = y * stride.to_u64()
-        for x in 0..keep { pixels[to + x] = s.pixels[from + x] }
+        pixels.copy_from_slice(y * to, s.pixels, y * from, std.num.min(from, to))
     }
     s.pixels = move pixels
     s.stride = stride
@@ -289,19 +448,44 @@ priv fn Sixel.grow(mut s: Sixel, w: u32, h: u32) {
 /// The image drawn so far, or `.None` when nothing was drawn or declared.
 pub fn Sixel.finish(move s: Sixel) -> Option<Decoded> {
     s.finish_params()
+    s.finish_band()
     if s.width == 0 || s.height == 0 { return .None }
     let background: u32 = if s.transparent { 0 } else { s.palette[0] }
-    let width = s.width.to_u64()
-    // Not `with_capacity`, which rounds up to a power of two.
-    let rgba: Vec<u8> = Vec.filled(width * s.height.to_u64() * 4, 0)
-    let to: u64 = 0
-    for y in 0..s.height.to_u64() {
-        let row = y * s.stride.to_u64()
-        for at in row..row + width {
-            let px = s.pixels[at]
-            rgba.put_u32_le(to, if px == 0 { background } else { px })
-            to += 4
+    let Sixel { width, height, stride, pixels: rgba, .. } = move s
+    let row = width.to_u64() * 4
+    if width != stride {
+        // The rows close up in the same buffer.
+        for y in 1..height.to_u64() { rgba.copy_within(y * row, y * stride.to_u64() * 4, row) }
+    }
+    rgba.truncate(row * height.to_u64())
+    if background != 0 {
+        let px = rgba.view_of_mut()
+        for i in 0..px.len() / 4 {
+            let color = std.bytes.load_u32_le(px, i * 4)
+            std.bytes.store_u32_le_slice(mut px, i * 4, if color == 0 { background } else { color })
         }
     }
-    .Some(Decoded { width: s.width, height: s.height, rgba })
+    .Some(Decoded { width, height, rgba })
+}
+
+test "a sixel image is the same however it arrives, through checkpoints too" {
+    let data = b"\"1;1;30;14#1;2;100;0;0#1~~@@vv$-#2;1;120;50;100!20~-???N#1$!5?~$-$-~#700!9F$??A"
+    let whole = Sixel.new(1, 40, 6400)
+    whole.feed(data)
+    let bytes = Sixel.new(1, 40, 6400)
+    for b in data {
+        let one: [u8; 1] = [b]
+        bytes.feed(one)
+        let w = engine.snapshot.Writer.new(engine.time.Instant { ns: 0 })
+        engine.snapshot.Wire.write(bytes, mut w)
+        let r = engine.snapshot.Reader.new(2, w.data.clone(), engine.time.Instant { ns: 0 }, engine.intern.fixed_key())
+        let back: Sixel = engine.snapshot.Wire.read(mut r)?
+        let again = engine.snapshot.Writer.new(engine.time.Instant { ns: 0 })
+        engine.snapshot.Wire.write(back, mut again)
+        assert again.data == w.data && r.left() == 0
+        bytes = move back
+    }
+    let .Some(a) = whole.finish() else { fail std.NotFound {} }
+    let .Some(b) = bytes.finish() else { fail std.NotFound {} }
+    assert (a.width, a.height) == (b.width, b.height) && a.rgba == b.rgba
 }

@@ -78,6 +78,22 @@ pub struct Canvas {
     step: u32 = 0,
     /// Pixel writes left before drawing stops, so no ReGIS string runs unbounded.
     budget: u64 = 0,
+    /// Rows `from..to` may have changed since the bitmap was last shown. Not in a checkpoint: one
+    /// that was read back counts as changed all over.
+    changed: (u64, u64) = ALL_ROWS,
+}
+
+const ALL_ROWS: (u64, u64) = (0, HEIGHT)
+const NO_ROWS: (u64, u64) = (HEIGHT, 0)
+
+/// The one color `w` paints every pixel in, when it neither depends on the pattern nor on what is
+/// there.
+priv fn Write.plain(w: Write, background: u8) -> Option<u8> {
+    if w.mode is .Erase { return .Some(UNSET) }
+    let bits = if w.negate { ~w.pattern } else { w.pattern }
+    if bits == 0xff && !(w.mode is .Complement) { return .Some(w.color) }
+    if bits == 0 && w.mode is .Replace { return .Some(background) }
+    .None
 }
 
 impl engine.snapshot.Wire for Canvas {
@@ -89,7 +105,7 @@ impl engine.snapshot.Wire for Canvas {
     }
     fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
         Canvas {
-            pixels: std.slice.to_vec(r.bytes()?),
+            pixels: engine.snapshot.copied(r.bytes()?),
             background: engine.snapshot.Wire.read(mut r)?,
             step: engine.snapshot.Wire.read(mut r)?,
             budget: engine.snapshot.Wire.read(mut r)?,
@@ -108,10 +124,22 @@ pub fn Canvas.charge(mut c: Canvas, units: u64) -> bool {
 pub fn Canvas.erase(mut c: Canvas) {
     if !c.charge(WIDTH * HEIGHT) { return }
     for p in mut c.pixels { p = UNSET }
+    c.changed = ALL_ROWS
 }
 
 /// Restarts the pattern (each vector, circle and fill starts at its first bit).
 pub fn Canvas.restart_pattern(mut c: Canvas) { c.step = 0 }
+
+/// Rows `a` to `b` are about to change.
+priv fn Canvas.touch(mut c: Canvas, a: i32, b: i32) {
+    let from = std.num.max(std.num.min(a, b), 0).to_u64()
+    let to = std.num.min(std.num.max(a, b), HEIGHT.to_i32() - 1) + 1
+    if to <= 0 || from >= to.to_u64() { return }
+    c.changed = (std.num.min(c.changed.0, from), std.num.max(c.changed.1, to.to_u64()))
+}
+
+/// The rows that changed since the last call.
+pub fn Canvas.take_changed(mut c: Canvas) -> (u64, u64) { std.mem.replace(mut c.changed, NO_ROWS) }
 
 /// One pixel under `w`; outside the bitmap it is clipped.
 @inline
@@ -121,31 +149,96 @@ pub fn Canvas.plot(mut c: Canvas, x: i32, y: i32, w: Write) {
     if !c.charge(1) || x < 0 || y < 0 || x.to_u64() >= WIDTH || y.to_u64() >= HEIGHT { return }
     let on = (w.pattern >> (7 - bit) & 1 == 1) != w.negate
     let at = y.to_u64() * WIDTH + x.to_u64()
+    c.touch(y, y)
+    c.paint(at, at + 1, on, w)
+}
+
+/// Pixels `from..to` under one bit of the pattern.
+@inline
+priv fn Canvas.paint(mut c: Canvas, from: u64, to: u64, on: bool, w: Write) {
+    let background = c.background
+    let pixels = c.pixels.slice_mut(from, to)
     match w.mode {
-        .Erase => c.pixels[at] = UNSET,
-        .Overlay => if on { c.pixels[at] = w.color },
-        .Replace => c.pixels[at] = if on { w.color } else { c.background },
-        .Complement => if on {
-            let p = c.pixels[at]
-            c.pixels[at] = 0xf ^ (if p == UNSET { c.background } else { p })
-        },
+        .Erase => { for p in mut pixels { p = UNSET } }
+        .Overlay => if on { for p in mut pixels { p = w.color } },
+        .Replace => {
+            let color = if on { w.color } else { background }
+            for p in mut pixels { p = color }
+        }
+        .Complement => if on { for p in mut pixels { p = 0xf ^ (if p == UNSET { background } else { p }) } },
+    }
+}
+
+/// `n` pixels to the right of `x`, `y`, each as `plot` does it.
+pub fn Canvas.span(mut c: Canvas, x: i32, y: i32, n: u64, w: Write) {
+    let paid = std.num.min(n, c.budget)
+    c.budget -= paid
+    let step = c.step
+    c.step = c.step.wrapping_add(n.to_u32())
+    if y < 0 || y.to_u64() >= HEIGHT { return }
+    c.touch(y, y)
+    let row = y.to_u64() * WIDTH
+    let start = x.to_i64()
+    let plain = w.plain(c.background)
+    let multiplier = std.num.max(w.multiplier, 1).to_u32()
+    let done: u64 = 0
+    while done < paid {
+        // As far as one bit of the pattern goes, and the count of steps before it starts over.
+        let run = paid - done
+        let on = true
+        if plain is .None {
+            let left = std.num.min(multiplier - step % multiplier - 1, std.u32.MAX - step)
+            run = std.num.min(run, left.to_u64() + 1)
+            on = (w.pattern >> (7 - (step / multiplier % 8).to_u8()) & 1 == 1) != w.negate
+        }
+        let from = std.num.clamp(start + done.to_i64(), 0, WIDTH.to_i64()).to_u64()
+        let to = std.num.clamp(start + (done + run).to_i64(), 0, WIDTH.to_i64()).to_u64()
+        if from < to {
+            if plain is .Some(color) {
+                let pixels = c.pixels.slice_mut(row + from, row + to)
+                for p in mut pixels { p = color }
+            } else {
+                c.paint(row + from, row + to, on, w)
+            }
+        }
+        step = step.wrapping_add(run.to_u32())
+        done += run
     }
 }
 
 /// Bresenham's line, both ends included.
 pub fn Canvas.line(mut c: Canvas, from: (i32, i32), to: (i32, i32), w: Write) {
+    if c.budget == 0 {
+        c.step = c.step.wrapping_add(1)
+        return
+    }
     let dx = (to.0 - from.0).abs()
     let dy = -(to.1 - from.1).abs()
+    // Lines far outside the bitmap are clipped by length, not walked.
+    let limit = (WIDTH + HEIGHT) * 4
+    let n = std.num.min(std.num.min(std.num.max(dx, -dy).to_u64(), limit) + 1, c.budget)
+    if dy == 0 && from.0 <= to.0 {
+        c.span(from.0, from.1, n, w)
+        return
+    }
+    c.touch(from.1, to.1)
     let sx: i32 = if from.0 < to.0 { 1 } else { -1 }
     let sy: i32 = if from.1 < to.1 { 1 } else { -1 }
     let x = from.0
     let y = from.1
     let err = dx + dy
-    // Lines far outside the bitmap are clipped by length, not walked.
-    let limit = (WIDTH + HEIGHT) * 4
-    for _ in 0..std.num.min((dx - dy).to_u64(), limit) + 1 {
-        c.plot(x, y, w)
-        if c.budget == 0 || (x == to.0 && y == to.1) { break }
+    let plain = w.plain(c.background)
+    if plain is .Some(_) {
+        c.budget -= n
+        c.step = c.step.wrapping_add(n.to_u32())
+    }
+    let color = plain ?? 0
+    for _ in 0..n {
+        if plain is .None {
+            c.plot(x, y, w)
+        } else if x.to_u64() < WIDTH && y.to_u64() < HEIGHT {
+            c.pixels[y.to_u64() * WIDTH + x.to_u64()] = color
+        }
         let e2 = 2 * err
         if e2 >= dy {
             err += dy
@@ -167,22 +260,41 @@ pub fn Canvas.fill(mut c: Canvas, points: [(i32, i32)], w: Write) {
         top = std.num.min(top, p.1)
         bottom = std.num.max(bottom, p.1)
     }
+    // The edges from the top one down, and those of them that cross the current row.
+    let edges: Vec<(i32, u64)> = Vec.with_capacity(points.len())
+    for i in 0..points.len() {
+        let next = points[(i + 1) % points.len()].1
+        if next != points[i].1 { edges.push((std.num.min(points[i].1, next), i)) }
+    }
+    edges.sort_unstable()
+    let known: u64 = 0
+    let crossing: Vec<u64> = []
     let xs: Vec<i32> = []
     for y in std.num.max(top, 0)..std.num.min(bottom, HEIGHT.to_i32() - 1) + 1 {
         if !c.charge(points.len()) { return }
-        xs.clear()
-        for i in 0..points.len() {
-            let a = points[i]
-            let b = points[(i + 1) % points.len()]
-            if (a.1 <= y) != (b.1 <= y) {
-                let t = (y - a.1).to_f64() / (b.1 - a.1).to_f64()
-                xs.push((a.0.to_f64() + t * (b.0 - a.0).to_f64()).round().to_i32_sat())
-            }
+        while known < edges.len() && edges[known].0 <= y {
+            crossing.push(edges[known].1)
+            known += 1
         }
-        xs.sort_unstable()
+        xs.clear()
+        let kept: u64 = 0
+        for k in 0..crossing.len() {
+            let i = crossing[k]
+            let a = points[i]
+            let b = points[if i + 1 == points.len() { 0 } else { i + 1 }]
+            if (a.1 <= y) == (b.1 <= y) { continue }
+            crossing[kept] = i
+            kept += 1
+            let t = (y - a.1).to_f64() / (b.1 - a.1).to_f64()
+            xs.push((a.0.to_f64() + t * (b.0 - a.0).to_f64()).round().to_i32_sat())
+        }
+        crossing.truncate(kept)
+        if xs.len() == 2 { if xs[0] > xs[1] { xs.swap(0, 1) } } else { xs.sort_unstable() }
         let k: u64 = 0
         while k + 1 < xs.len() {
-            for x in std.num.max(xs[k], 0)..std.num.min(xs[k + 1], WIDTH.to_i32() - 1) + 1 { c.plot(x, y, w) }
+            let from = std.num.max(xs[k], 0)
+            let to = std.num.min(xs[k + 1], WIDTH.to_i32() - 1)
+            if from <= to { c.span(from, y, (to - from + 1).to_u64(), w) }
             k += 2
         }
     }
@@ -191,6 +303,7 @@ pub fn Canvas.fill(mut c: Canvas, points: [(i32, i32)], w: Write) {
 /// Moves the bitmap by (dx, dy); what comes in is unset.
 pub fn Canvas.scroll(mut c: Canvas, dx: i32, dy: i32) {
     if !c.charge(WIDTH * HEIGHT) { return }
+    c.changed = ALL_ROWS
     let old = std.mem.replace(mut c.pixels, Vec.filled(WIDTH * HEIGHT, UNSET))
     if dx.abs().to_u64() >= WIDTH { return }
     let count = WIDTH - dx.abs().to_u64()
@@ -202,4 +315,46 @@ pub fn Canvas.scroll(mut c: Canvas, dx: i32, dy: i32) {
             c.pixels.copy_from_slice(y * WIDTH + to, old, sy.to_u64() * WIDTH + from, count)
         }
     }
+}
+
+test "spans and lines paint what single pixels do" {
+    let wrong: u64 = 0
+    let writes: Vec<Write> = []
+    for mode in [Mode.Overlay, Mode.Replace, Mode.Erase, Mode.Complement] {
+        for pattern in [0xffu8, 0, 0xe4] {
+            for multiplier in [1u16, 3] {
+                for negate in [false, true] { writes.push(Write { color: 5, mode, pattern, multiplier, negate }) }
+            }
+        }
+    }
+    let one = Canvas.new()
+    one.background = 2
+    for i in 0..one.pixels.len() { if i % 3 != 0 { one.pixels[i] = (i % 16).to_u8() } }
+    let many = one.clone()
+    let start: u32 = std.u32.MAX - 90
+    for w in writes {
+        for (x, n) in [(-5i32, 40u64), (790, 30), (-9, 900), (3, 0)] {
+            for budget in [1000u64, 17, 0] {
+                one.step = start
+                one.budget = budget
+                many.step = start
+                many.budget = budget
+                for i in 0..n { one.plot(x + i.to_i32(), 7, w) }
+                many.span(x, 7, n, w)
+                if (one.step, one.budget) != (many.step, many.budget) || one.pixels != many.pixels { wrong += 1 }
+                many.step = start
+                many.budget = budget
+                many.line((x, 7), (x + n.to_i32() - 1, 7), w)
+                one.step = start
+                one.budget = budget
+                let points = if n == 0 { 2 } else { n }
+                for i in 0..points {
+                    one.plot(if n == 0 { x - i.to_i32() } else { x + i.to_i32() }, 7, w)
+                    if one.budget == 0 { break }
+                }
+                if (one.step, one.budget) != (many.step, many.budget) || one.pixels != many.pixels { wrong += 1 }
+            }
+        }
+    }
+    assert wrong == 0
 }

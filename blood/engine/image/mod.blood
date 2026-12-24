@@ -385,19 +385,16 @@ pub fn Graphics.sixel_finish(mut g: Graphics, screen: u64, cell: CellSize) -> Op
     .Some((list[list.len() - 1].cols, list[list.len() - 1].rows))
 }
 
-/// Redraws image `id`, placed on `screen`, with new pixels of the same size (ReGIS redraws
-/// its bitmap in place). False when it is gone (evicted, erased, scrolled away) or differs
-/// in size: place it again.
-pub fn Graphics.replace_pixels(mut g: Graphics, screen: u64, id: ImageId, rgba: [u8]) -> bool {
-    if !g.is_placed(screen, id) { return false }
-    let replaced = g.store.update(id) { mut img =>
-        if img.frames[0].rgba.len() != rgba.len() { false } else {
-            img.frames[0].rgba.copy_from_slice(0, rgba, 0, rgba.len())
-            img.version = img.version.wrapping_add(1)
-            true
-        }
+/// Lets `draw` change the pixels of image `id`, placed on `screen` (ReGIS redraws its bitmap in
+/// place). False when it is gone (evicted, erased, scrolled away) or not `size` pixels large:
+/// place it again.
+pub fn Graphics.redraw(mut g: Graphics, screen: u64, id: ImageId, size: (u32, u32), draw: (mut [u8]) -> ()) -> bool {
+    if !g.is_placed(screen, id) || g.identity(id) != (0, size.0, size.1) { return false }
+    let _ = g.store.update(id) { mut img =>
+        let pixels = img.frames[0].rgba.view_of_mut()
+        draw(mut pixels)
+        img.version = img.version.wrapping_add(1)
     }
-    if replaced != .Some(true) { return false }
     g.changed()
     true
 }
