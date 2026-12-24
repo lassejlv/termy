@@ -5,7 +5,7 @@ namespace app.tx
 
 /// What `Term`'s methods and handlers may reach. One row for all of them: `needs { app.tx.Sys }`,
 /// and `provide { app.tx.Sys }` in a test, `main` and a thread.
-pub bundle Sys = { std.sys.Host, std.os.Libc, app.handle.Wake, engine.callback.Sys, engine.thread.Sys }
+pub bundle Sys = { std.sys.Host, std.os.Libc, app.handle.Wake, engine.callback.Sys, engine.thread.Sys, app.dialog.Symbols }
 
 pub struct Tx {
     /// The window the handler runs for; 1 is the first (Rune's `main`).

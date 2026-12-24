@@ -1,0 +1,170 @@
+/// Questions and alerts as the platform's own dialogs, never drawn in the window: an `NSAlert`
+/// sheet on the window on macOS, a GTK message dialog on Linux (GTK 3 loaded at run time on a
+/// thread of its own, else zenity or kdialog) on a thread so the window keeps drawing. The answer
+/// comes back to the window's state through its `Handle`. Headless (scenes, tests) the question
+/// waits in `Extras.asking` for `Term.answer_asked`.
+namespace app.dialog
+
+/// The severity and system icon of a dialog.
+@derive(Copy, Eq, Show, Default)
+pub enum MessageKind { @std.Default(default) Info, Warning, Error }
+
+/// What a button is for: the default one answers Enter, the cancel one Escape.
+@derive(Copy, Eq, Show, Default)
+pub enum MessageButtonRole { @std.Default(default) Normal, Default, Cancel, Destructive }
+
+@derive(Eq, Show)
+pub struct MessageButton { label: str, role: MessageButtonRole = .Normal }
+
+pub fn MessageButton.new(label: str) -> MessageButton { MessageButton { label: label.clone() } }
+
+pub fn MessageButton.default_action(label: str) -> MessageButton { MessageButton { label: label.clone(), role: .Default } }
+
+pub fn MessageButton.cancel(label: str) -> MessageButton { MessageButton { label: label.clone(), role: .Cancel } }
+
+pub fn MessageButton.destructive(label: str) -> MessageButton { MessageButton { label: label.clone(), role: .Destructive } }
+
+/// A question or an alert, before it shows. Rune's `MessageDialog` as plain data.
+@derive(Eq, Show)
+pub struct MessageDialog {
+    title: str = ""
+    message: str
+    detail: Option<str> = .None
+    kind: MessageKind = .Info
+    buttons: Vec<MessageButton> = []
+}
+
+pub fn MessageDialog.info(message: str) -> MessageDialog { MessageDialog { message: message.clone() } }
+
+pub fn MessageDialog.warning(message: str) -> MessageDialog { MessageDialog { message: message.clone(), kind: .Warning } }
+
+pub fn MessageDialog.error(message: str) -> MessageDialog { MessageDialog { message: message.clone(), kind: .Error } }
+
+pub fn MessageDialog.detail(move d: MessageDialog, detail: str) -> MessageDialog {
+    d.detail = if detail.is_empty() { .None } else { .Some(detail.clone()) }
+    d
+}
+
+pub fn MessageDialog.kind(move d: MessageDialog, kind: MessageKind) -> MessageDialog {
+    d.kind = kind
+    d
+}
+
+pub fn MessageDialog.button(move d: MessageDialog, move button: MessageButton) -> MessageDialog {
+    d.buttons.push(move button)
+    d
+}
+
+/// The buttons shown: OK alone when none were added.
+pub fn MessageDialog.effective_buttons(d: MessageDialog) -> Vec<MessageButton> {
+    if d.buttons.is_empty() { [MessageButton.default_action("OK")] } else { d.buttons.clone() }
+}
+
+/// The button Enter presses: the default one, else the first normal one, else the cancel one
+/// (never a destructive button by accident), else the first.
+pub fn MessageDialog.default_button_index(d: MessageDialog) -> u64 {
+    let buttons = d.effective_buttons()
+    role_index(buttons, .Default) ?? (role_index(buttons, .Normal) ?? (role_index(buttons, .Cancel) ?? 0))
+}
+
+pub fn role_index(buttons: [MessageButton], role: MessageButtonRole) -> Option<u64> {
+    for i in 0..buttons.len() { if buttons[i].role == role { return .Some(i) } }
+    .None
+}
+
+/// What became of a dialog.
+@derive(Copy, Eq, Show)
+pub enum MessageResult {
+    /// The button at this place among `effective_buttons`.
+    Clicked(u64),
+    Dismissed,
+    /// No dialog could show here.
+    Unsupported,
+}
+
+/// What runs with an answer: Rune's stored closure, as a name and what it captured. The answer
+/// is the clicked button's place, `.None` when dismissed; `Term.answered` has an arm for each.
+@derive(Eq, Show)
+pub enum Then {
+    /// An alert: nothing follows.
+    Nothing,
+}
+
+/// A question waiting for its answer (headless: tests answer it).
+pub struct Asked { message: str, detail: str, buttons: Vec<str>, then: Then }
+
+/// What the thread that shows a dialog owns.
+struct Asking { dialog: MessageDialog, unsupported: Option<u64>, then: Then, handle: app.handle.Handle }
+
+pub shareable extern service Symbols {
+    @c_symbol("termy_app_dialog_thread") fn dialog_thread() -> std.ffi.CFn<fn(u64) -> ()>;
+}
+
+/// `termy-dialog`: shows a dialog and sends its answer to the window that asked.
+@c_fn("termy_app_dialog_thread")
+pub fn dialog_thread(state: u64) {
+    provide { app.tx.Sys } {
+        engine.thread.set_name(c"termy-dialog")
+        let Asking { dialog, unsupported, then, handle } = std.hot.box_into_inner<Asking>(state)
+        handle.send(.Answered { then: move then, choice: show(dialog, unsupported) })
+        handle.close()
+    }
+}
+
+/// Shows `dialog` and waits for the answer: the platform's dialog, else `unsupported`. Blocks:
+/// off the UI thread once windows are up.
+pub fn show(dialog: MessageDialog, unsupported: Option<u64>) -> Option<u64> needs { app.tx.Sys } {
+    match try_show(dialog) {
+        .Clicked(i) => .Some(i),
+        .Dismissed => .None,
+        .Unsupported => unsupported,
+    }
+}
+
+priv fn try_show(dialog: MessageDialog) -> MessageResult needs { app.tx.Sys } {
+    match std.os.target() {
+        .Linux => helper_show(dialog),
+        _ => .Unsupported,
+    }
+}
+
+namespace app.app
+
+/// Asks `dialog`; `then` gets the answer. `unsupported` is the answer where no native
+/// dialog can show (no window system, no GTK, zenity or kdialog).
+pub fn Term.ask(mut s: Term, move dialog: app.dialog.MessageDialog, unsupported: Option<u64>, move then: app.dialog.Then) needs { app.tx.Sys } {
+    let reply: Option<app.handle.Handle> = if s.window is .Some(_) && s.handle is .Some(h) { .Some(h.share()) } else { .None }
+    let .Some(handle) = move reply else {
+        s.extras.asking = .Some(app.dialog.Asked {
+            message: dialog.message.clone()
+            detail: dialog.detail.clone() ?? ""
+            buttons: [b.label.clone() for b in dialog.effective_buttons()]
+            then: move then
+        })
+        return
+    }
+    let asking = app.dialog.Asking { dialog: move dialog, unsupported, then: move then, handle: move handle }
+    match move engine.thread.spawn(app.dialog.Symbols.dialog_thread(), move asking) {
+        .Ok(thread) => thread.detach(),
+        .Err(asking) => {
+            asking.handle.close()
+            std.sys.Stdio.eprintln("termy: no dialog: the thread did not start")
+        }
+    }
+}
+
+/// A dialog was answered.
+pub fn Term.answered(mut s: Term, move then: app.dialog.Then, choice: Option<u64>, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    match then {
+        .Nothing => {}
+    }
+}
+
+/// Answers the question waiting headless, as a click on button `choice` would.
+pub fn Term.answer_asked(mut s: Term, choice: Option<u64>, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let asked = s.extras.asking.take()
+    if move asked is .Some(asked) {
+        let app.dialog.Asked { then, .. } = move asked
+        s.answered(move then, choice, mut tx)
+    }
+}

@@ -19,6 +19,8 @@ pub struct Extras {
     typing: Vec<(u32, str, Option<f64>)> = []
     /// The automatic update checks were started (from the first window) or passed over.
     update_started: bool = false
+    /// A question waiting headless for its answer.
+    asking: Option<app.dialog.Asked> = .None
     /// The request the native dialog is answering, even if its pane has since exited.
     confirm_shown: Option<app.tabs.Confirm> = .None
 }

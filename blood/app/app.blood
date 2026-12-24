@@ -15,6 +15,8 @@ pub enum Msg {
     Due
     /// The window's close button, or the system, asked it to close.
     Close
+    /// A message dialog was answered.
+    Answered { then: app.dialog.Then, choice: Option<u64> }
 }
 
 /// One window.
@@ -151,6 +153,7 @@ pub fn on(mut s: Term, move msg: Msg, mut tx: app.tx.Tx) needs { app.tx.Sys } {
             s.closed = true
             tx.close_window()
         }
+        .Answered { then, choice } => s.answered(move then, choice, mut tx),
         .Paste { .. } | .Wake | .Due => {}
     }
     if !s.closed { poll(mut s, tx.clock, mut tx) }

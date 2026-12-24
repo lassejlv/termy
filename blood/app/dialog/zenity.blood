@@ -1,0 +1,165 @@
+/// Message dialogs through `zenity`, or `kdialog` where that is missing: what Rune's
+/// `MessageDialog` does on Linux, and Termy's second choice after GTK.
+namespace app.dialog
+
+/// A command's arguments, and the button each of its answers stands for.
+@derive(Eq, Show)
+struct Plan {
+    args: Vec<str>
+    /// The buttons of exit status 0, 1 and 2.
+    answers: [Option<u64>; 3]
+    /// Buttons zenity prints the label of.
+    extra: Vec<(str, u64)> = []
+}
+
+/// Whether there is a graphical session to show a dialog in.
+priv fn has_display() -> bool needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("DISPLAY") is .Some(_) || std.sys.Env.var_non_empty("WAYLAND_DISPLAY") is .Some(_)
+}
+
+pub fn helper_show(dialog: MessageDialog) -> MessageResult needs { app.tx.Sys } {
+    if !has_display() { return .Unsupported }
+    let plan = zenity_plan(dialog)
+    if run_helper("zenity", plan) is .Some(answer) { return answer }
+    let plan = kdialog_plan(dialog)
+    run_helper("kdialog", plan) ?? .Unsupported
+}
+
+/// `.None` when `program` isn't installed.
+priv fn run_helper(program: str, plan: Plan) -> Option<MessageResult> needs { app.tx.Sys } {
+    let cmd = std.sys.command(program)
+    for a in plan.args { std.sys.arg(mut cmd, a) }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => output,
+        std.sys.IoError { kind, .. } => return if kind is .NotFound { .None } else { .Some(.Unsupported) },
+    }
+    .Some(plan.answer(out.status, out.stdout))
+}
+
+priv fn Plan.answer(p: Plan, status: std.sys.Exit, stdout: str) -> MessageResult {
+    let said = stdout.trim()
+    for e in p.extra { if e.0 == said { return .Clicked(e.1) } }
+    if status is .Code { code } && code < 3 && p.answers[code.to_u64()] is .Some(i) { return .Clicked(i) }
+    .Dismissed
+}
+
+/// The message, and the detail under it.
+priv fn combined_body(d: MessageDialog) -> str {
+    let detail = d.detail.clone() ?? ""
+    if detail.is_empty() { d.message.clone() }
+    else if d.message.is_empty() { detail }
+    else { "${d.message}\n\n$detail" }
+}
+
+priv fn first_other(n: u64, not: u64) -> Option<u64> {
+    for i in 0..n { if i != not { return .Some(i) } }
+    .None
+}
+
+/// `--no-markup` shows text that holds `<` or `&` as it is.
+priv fn zenity_plan(d: MessageDialog) -> Plan {
+    let buttons = d.effective_buttons()
+    let cancel = role_index(buttons, .Cancel)
+    let args: Vec<str> = []
+    let extra: Vec<(str, u64)> = []
+    let answers: [Option<u64>; 3] = [.Some(0), cancel, .None]
+    if buttons.len() == 1 {
+        args.push(match d.kind { .Info => "--info", .Warning => "--warning", .Error => "--error" })
+        args.push("--ok-label=${buttons[0].label}")
+    } else {
+        let default = d.default_button_index()
+        let ok = if cancel == .Some(default) { first_other(buttons.len(), default) ?? 0 } else { default }
+        let no = if cancel is .Some(c) && c != ok { c } else { first_other(buttons.len(), ok) ?? 1 }
+        answers = [.Some(ok), .Some(no), .None]
+        args.push("--question")
+        args.push("--ok-label=${buttons[ok].label}")
+        args.push("--cancel-label=${buttons[no].label}")
+        for i in 0..buttons.len() {
+            if i != ok && i != no {
+                args.push("--extra-button=${buttons[i].label}")
+                extra.push((buttons[i].label.clone(), i))
+            }
+        }
+    }
+    if !d.title.is_empty() { args.push("--title=${d.title}") }
+    args.push("--text=${combined_body(d)}")
+    args.push("--no-markup")
+    Plan { args, answers, extra }
+}
+
+priv fn kdialog_plan(d: MessageDialog) -> Plan {
+    let buttons = d.effective_buttons()
+    let body = combined_body(d)
+    let args: Vec<str> = []
+    if !d.title.is_empty() { args.push("--title"); args.push(d.title.clone()) }
+    if buttons.len() == 1 {
+        args.push(match d.kind { .Info => "--msgbox", .Warning => "--sorry", .Error => "--error" })
+        args.push(move body)
+        args.push("--ok-label")
+        args.push(buttons[0].label.clone())
+        return Plan { args, answers: [.Some(0), .None, role_index(buttons, .Cancel)] }
+    }
+    if buttons.len() == 2 {
+        args.push(if d.kind is .Info { "--yesno" } else { "--warningyesno" })
+        args.push(move body)
+        push_label(mut args, "--yes-label", buttons[0])
+        push_label(mut args, "--no-label", buttons[1])
+        return Plan { args, answers: [.Some(0), .Some(1), .None] }
+    }
+    let cancel = role_index(buttons, .Cancel) ?? 2
+    let yes: u64 = if cancel == 0 { 1 } else { 0 }
+    let no: u64 = if cancel < 2 { 2 } else { 1 }
+    args.push(if d.kind is .Info { "--yesnocancel" } else { "--warningyesnocancel" })
+    args.push(move body)
+    push_label(mut args, "--yes-label", buttons[yes])
+    push_label(mut args, "--no-label", buttons[no])
+    push_label(mut args, "--cancel-label", buttons[cancel])
+    Plan { args, answers: [.Some(yes), .Some(no), .Some(cancel)] }
+}
+
+priv fn push_label(mut args: Vec<str>, flag: str, button: MessageButton) {
+    args.push(flag.clone())
+    args.push(button.label.clone())
+}
+
+priv fn question() -> MessageDialog {
+    MessageDialog.warning("Close this pane?").detail("cat is still running. Closing ends it.")
+        .button(MessageButton.cancel("Cancel")).button(MessageButton.destructive("Close"))
+}
+
+test "enter never presses a destructive button by accident" {
+    assert question().default_button_index() == 0
+    assert question().button(MessageButton.new("Wait")).default_button_index() == 2
+    assert question().button(MessageButton.default_action("Wait")).default_button_index() == 2
+    assert MessageDialog.info("Hi").effective_buttons() == [MessageButton.default_action("OK")]
+}
+
+test "zenity asks with the button that is not cancel as its ok" {
+    let plan = zenity_plan(question())
+    assert plan.args == [
+        "--question", "--ok-label=Close", "--cancel-label=Cancel"
+        "--text=Close this pane?\n\ncat is still running. Closing ends it.", "--no-markup"
+    ]
+    assert plan.answer(.Code { code: 0 }, "") == .Clicked(1)
+    assert plan.answer(.Code { code: 1 }, "") == .Clicked(0)
+    assert plan.answer(.Code { code: 5 }, "") == .Dismissed
+    let plan = zenity_plan(question().button(MessageButton.new("Later")))
+    assert plan.args[1] == "--ok-label=Later" && plan.args[3] == "--extra-button=Close"
+    assert plan.answer(.Code { code: 1 }, "Close\n") == .Clicked(1)
+    let alert = zenity_plan(MessageDialog.error("Broken"))
+    assert alert.args == ["--error", "--ok-label=OK", "--text=Broken", "--no-markup"]
+    assert alert.answer(.Code { code: 1 }, "") == .Dismissed
+}
+
+test "kdialog names up to three buttons" {
+    let plan = kdialog_plan(question())
+    assert plan.args[0] == "--warningyesno" && plan.args[3] == "Cancel" && plan.args[5] == "Close"
+    assert plan.answer(.Code { code: 1 }, "") == .Clicked(1)
+    let three = kdialog_plan(question().button(MessageButton.new("Later")))
+    assert three.args[0] == "--warningyesnocancel"
+    assert three.answer(.Code { code: 0 }, "") == .Clicked(1)
+    assert three.answer(.Code { code: 1 }, "") == .Clicked(2)
+    assert three.answer(.Code { code: 2 }, "") == .Clicked(0)
+    let alert = kdialog_plan(MessageDialog.info("Hi"))
+    assert alert.args == ["--msgbox", "Hi", "--ok-label", "OK"]
+}
