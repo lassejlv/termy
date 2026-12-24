@@ -68,6 +68,9 @@ _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLI
 #define GLYPH_MAX_PX      2048
 #define GLYPH_SINGLE_BIN_PX 128
 #define GLYPH_FALLBACK    (LARGE_GLYPH_CAP + 1)
+// Termy: what every pass draws into. Plain, not _sRGB: the shaders write sRGB-encoded colour, so
+// the blending happens in encoded sRGB, as in Rune. The layers are tagged sRGB either way.
+#define UI_TARGET_FORMAT  MTLPixelFormatBGRA8Unorm
 #define ICON_ATLAS_INIT_SIZE 1024u
 #define ICON_ATLAS_MAX_SIZE  2048u
 #define GLYPH_HASH_SIZE   32768
@@ -108,6 +111,7 @@ typedef struct {
     bool     used;
     bool     evicted;
     uint16_t texture; // 0: small atlas; 1..CAP: dedicated coverage; FALLBACK: missing-glyph box.
+    bool     color;   // Termy: a dedicated texture of colour, as an emoji's.
 } AtlasEntry;
 
 typedef struct {
@@ -602,11 +606,16 @@ struct UiMetal {
 
     // Reusable scratch buffers for glyph and icon rasterization
     uint8_t                    raster_buf[128 * 128];
-    // One persistent DeviceGray bitmap context for R8 glyph rasterization; regrown only when a
-    // glyph exceeds it, so steady-state misses allocate no color space, context or backing store.
-    CGColorSpaceRef            txb_gray_space;
+    // One persistent bitmap context for glyph rasterization; regrown only when a glyph exceeds it,
+    // so steady-state misses allocate no color space, context or backing store. Termy: opaque sRGB,
+    // where CoreText smooths text as it does in a window; txb_raster_buf is the coverage read off it.
+    CGColorSpaceRef            txb_srgb_space;
     CGContextRef               txb_raster_ctx;
+    uint8_t                   *txb_raster_px;
     uint8_t                   *txb_raster_buf;
+    // Termy: the last font asked about by font_has_color.
+    uint32_t                   color_font_id;
+    bool                       color_font;
     uint32_t                   txb_raster_w;
     uint32_t                   txb_raster_h;
     uint8_t                    icon_raster_buf[128 * 128 * 4];
@@ -804,13 +813,10 @@ static inline float srgb_to_lin(uint8_t c) {
     return s <= 0.04045f ? s / 12.92f : powf((s + 0.055f) / 1.055f, 2.4f);
 }
 
-static inline uint8_t lin_to_srgb_u8(float c) {
-    if (!(c > 0.0f)) return 0u;
-    if (c >= 1.0f) return 255u;
-    float s = c <= 0.0031308f ? c * 12.92f : 1.055f * powf(c, 1.0f / 2.4f) - 0.055f;
-    if (!(s > 0.0f)) return 0u;
-    if (s >= 1.0f) return 255u;
-    return (uint8_t)roundf(s * 255.0f);
+// Termy: a premultiplied channel without its alpha.
+static inline uint8_t straight_u8(uint8_t c, uint8_t a) {
+    uint32_t v = ((uint32_t)c * 255u + (uint32_t)a / 2u) / (uint32_t)a;
+    return v > 255u ? 255u : (uint8_t)v;
 }
 
 static inline MTLStorageMode cpu_tex_storage_mode(id<MTLDevice> dev) {
@@ -2568,24 +2574,27 @@ static bool glyph_stage_reserve(UiMetal *m, uint16_t w, uint16_t h, uint32_t *ou
     return true;
 }
 
-// Ensures the persistent DeviceGray bitmap context can hold a gw x gh glyph. Allocates its
+// Ensures the persistent bitmap context can hold a gw x gh glyph. Allocates its
 // color space, context and backing store once; a larger glyph regrows them, smaller glyphs reuse.
 static bool txb_ensure_raster_scratch(UiMetal *m, uint32_t gw, uint32_t gh) {
     if (m->txb_raster_ctx && m->txb_raster_buf && m->txb_raster_w >= gw && m->txb_raster_h >= gh) return true;
-    if (!m->txb_gray_space) {
-        m->txb_gray_space = CGColorSpaceCreateDeviceGray();
-        if (!m->txb_gray_space) return false;
+    if (!m->txb_srgb_space) {
+        m->txb_srgb_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!m->txb_srgb_space) return false;
     }
     uint32_t nw = m->txb_raster_w > gw ? m->txb_raster_w : gw;
     uint32_t nh = m->txb_raster_h > gh ? m->txb_raster_h : gh;
     if (nw == 0 || nh == 0) return false;
     uint8_t *buf = malloc((size_t)nw * (size_t)nh);
-    if (!buf) return false;
-    CGContextRef ctx = CGBitmapContextCreate(buf, (size_t)nw, (size_t)nh, 8, (size_t)nw, m->txb_gray_space, (CGBitmapInfo)kCGImageAlphaNone);
-    if (!ctx) { free(buf); return false; }
+    uint8_t *px = malloc((size_t)nw * (size_t)nh * 4u);
+    CGContextRef ctx = (buf && px) ? CGBitmapContextCreate(px, (size_t)nw, (size_t)nh, 8, (size_t)nw * 4u, m->txb_srgb_space,
+        (CGBitmapInfo)(kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst)) : NULL;
+    if (!ctx) { free(buf); free(px); return false; }
     if (m->txb_raster_ctx) CGContextRelease(m->txb_raster_ctx);
     free(m->txb_raster_buf);
+    free(m->txb_raster_px);
     m->txb_raster_ctx = ctx;
+    m->txb_raster_px = px;
     m->txb_raster_buf = buf;
     m->txb_raster_w = nw;
     m->txb_raster_h = nh;
@@ -2611,13 +2620,75 @@ static inline uint64_t glyph_raster_budget_ns(const UiMetal *m) {
     return GLYPH_RASTER_BUDGET_NS;
 }
 
+// Termy: font smoothing, which CoreText does by growing a glyph's outline: the more, the lighter the
+// ink and the larger the text. Rune measured it: five steps of the ink's linear luminance, a radius
+// of ppem x (0.0058 + 0.0025 x step), 0.3 pixels at most. Each step a size tells apart has its own
+// masks. A person who turned smoothing off (AppleFontSmoothing 0) gets none.
+static bool font_smoothing_on(void) {
+    static bool on = true;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        id level = [[NSUserDefaults standardUserDefaults] objectForKey:@"AppleFontSmoothing"];
+        on = ![level respondsToSelector:@selector(integerValue)] || [level integerValue] != 0;
+    });
+    return on;
+}
+
+static uint32_t smoothing_step(CTFontRef font, float scale, const _Float16 col[4]) {
+    float a = (float)col[3];
+    if (!font_smoothing_on() || !(a > 0.0f)) return 0u;
+    float y = (0.2126f * (float)col[0] + 0.7152f * (float)col[1] + 0.0722f * (float)col[2]) / a;
+    uint32_t step = (uint32_t)fminf(fmaxf(roundf(y * 4.0f), 0.0f), 4.0f);
+    float ppem = (float)CTFontGetSize(font) * scale;
+    // At the largest radius the steps draw alike and share the masks of the lowest one there.
+    while (step > 0u && ppem * (0.0058f + 0.0025f * (float)(step - 1u)) >= 0.3f) step--;
+    return step;
+}
+
+// Termy: the sRGB grays whose linear luminance is 0, a quarter, a half, three quarters and 1.
+static const uint8_t smoothing_ink[5] = { 0u, 137u, 188u, 225u, 255u };
+
+static bool font_has_color(UiMetal *m, CTFontRef font, uint32_t font_id) {
+    if (m->color_font_id != font_id) {
+        m->color_font_id = font_id;
+        m->color_font = (CTFontGetSymbolicTraits(font) & kCTFontColorGlyphsTrait) != 0u;
+    }
+    return m->color_font;
+}
+
+// Termy: a colour glyph as a texture of its own, encoded and premultiplied, for glyph_fs to draw as
+// it is. nil when it cannot be made.
+static id<MTLTexture> raster_color_glyph(UiMetal *m, CTFontRef font, CGGlyph glyph, int px0, int py0, int gw, int gh, float sub_off) {
+    if (!m->txb_srgb_space) m->txb_srgb_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    size_t stride = (size_t)gw * 4u;
+    uint8_t *px = calloc((size_t)gh, stride);
+    CGContextRef ctx = (px && m->txb_srgb_space) ? CGBitmapContextCreate(px, (size_t)gw, (size_t)gh, 8, stride, m->txb_srgb_space,
+        (CGBitmapInfo)(kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst)) : NULL;
+    id<MTLTexture> tex = nil;
+    if (ctx) {
+        float sc = m->scale;
+        CGContextScaleCTM(ctx, sc, sc);
+        CGPoint pos = CGPointMake((-(double)px0 + (double)sub_off) / sc, (-(double)py0) / sc);
+        CTFontDrawGlyphs(font, &glyph, &pos, 1, ctx);
+        CGContextFlush(ctx);
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:(NSUInteger)gw height:(NSUInteger)gh mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        td.storageMode = cpu_tex_storage_mode(m->device);
+        tex = [m->device newTextureWithDescriptor:td];
+        [tex replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)gw, (NSUInteger)gh) mipmapLevel:0 withBytes:px bytesPerRow:stride];
+        CGContextRelease(ctx);
+    }
+    free(px);
+    return tex;
+}
+
 static const AtlasEntry *atlas_lookup_or_raster(
-    UiMetal *m, CTFontRef font, uint32_t font_id, CGGlyph glyph, uint8_t subbin
+    UiMetal *m, CTFontRef font, uint32_t font_id, CGGlyph glyph, uint8_t subbin, uint32_t smoothing
 ) {
     if (!m->atlas_tex) return NULL;
     if (font_id == 0u) return glyph_fallback(m);
-    // Exact collision-free 50-bit key: monotonic font_id (32) | CGGlyph (16) | subpixel bin (2).
-    uint64_t key = ((uint64_t)font_id << 18) | ((uint64_t)glyph << 2) | (uint64_t)(subbin & 3u);
+    // Exact collision-free 53-bit key: smoothing step (3) | monotonic font_id (32) | CGGlyph (16) | subpixel bin (2).
+    uint64_t key = ((uint64_t)smoothing << 50) | ((uint64_t)font_id << 18) | ((uint64_t)glyph << 2) | (uint64_t)(subbin & 3u);
     uint64_t h = key;
     h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9uLL;
     h = (h ^ (h >> 27)) * 0x94d049bb133111ebuLL;
@@ -2663,6 +2734,22 @@ miss:;
         return &m->glyph_map[idx];
     }
     if (gw > GLYPH_MAX_PX || gh > GLYPH_MAX_PX) goto fallback;
+    if (font_has_color(m, font, font_id)) {
+        size_t color_bytes = (size_t)gw * (size_t)gh * 4u;
+        if (m->large_glyph_count == LARGE_GLYPH_CAP || color_bytes > LARGE_GLYPH_BYTES - m->large_glyph_bytes) {
+            m->atlas_overflowed = true;
+            goto fallback;
+        }
+        id<MTLTexture> picture = raster_color_glyph(m, font, glyph, px0, py0, gw, gh, sub_off);
+        if (!picture) goto fallback;
+        m->large_glyph_tex[m->large_glyph_count++] = picture;
+        m->large_glyph_bytes += color_bytes;
+        m->glyph_map[idx] = (AtlasEntry){
+            .key = key, .w = (uint16_t)gw, .h = (uint16_t)gh, .bx = (int16_t)px0, .by = (int16_t)(-py1),
+            .used = true, .texture = (uint16_t)m->large_glyph_count, .color = true,
+        };
+        return &m->glyph_map[idx];
+    }
 
     bool was_large = gw > 124 || gh > 124;
     bool dedicated = was_large;
@@ -2693,17 +2780,25 @@ miss:;
     }
     if (!txb_ensure_raster_scratch(m, (uint32_t)gw, (uint32_t)gh)) goto fallback;
     CGContextRef ctx = m->txb_raster_ctx;
-    uint8_t *scratch = (uint8_t *)CGBitmapContextGetData(ctx);
-    size_t scratch_stride = CGBitmapContextGetBytesPerRow(ctx);
-    if (!scratch || scratch_stride < (size_t)gw) goto fallback;
-    for (int y = 0; y < gh; y++) memset(scratch + (size_t)y * scratch_stride, 0, (size_t)gw);
+    uint8_t *scratch = m->txb_raster_buf;
+    size_t scratch_stride = m->txb_raster_w;
+    size_t px_stride = scratch_stride * 4u;
+    // Termy: black ink on white, any other on black: the coverage is how far a pixel went from one
+    // to the other.
+    uint8_t ink = smoothing_ink[smoothing < 5u ? smoothing : 4u];
+    uint8_t paper = ink == 0u ? 255u : 0u;
+    uint32_t span = ink == 0u ? 255u : ink;
+    for (int y = 0; y < gh; y++) memset(m->txb_raster_px + (size_t)y * px_stride, paper, (size_t)gw * 4u);
     CGContextSaveGState(ctx);
     CGContextSetAllowsAntialiasing(ctx, true);
     CGContextSetShouldAntialias(ctx, true);
-    CGContextSetAllowsFontSmoothing(ctx, false);
+    CGContextSetAllowsFontSmoothing(ctx, true);
+    CGContextSetShouldSmoothFonts(ctx, font_smoothing_on());
     CGContextSetShouldSubpixelPositionFonts(ctx, true);
     CGContextSetAllowsFontSubpixelPositioning(ctx, true);
-    CGContextSetGrayFillColor(ctx, 1.0, 1.0);
+    CGFloat gray = (CGFloat)ink / 255.0;
+    CGContextSetFillColorSpace(ctx, m->txb_srgb_space);
+    CGContextSetFillColor(ctx, (const CGFloat[4]){ gray, gray, gray, 1.0 });
     // The persistent bitmap can be taller than this glyph. Translate the glyph into its top
     // gh rows so packed rows match the old per-glyph context bit-for-bit.
     CGContextTranslateCTM(ctx, 0.0, (CGFloat)(m->txb_raster_h - (uint32_t)gh));
@@ -2712,6 +2807,16 @@ miss:;
     uint64_t raster_t0 = m->glyph_budget_active ? now_ns(m) : 0uLL;
     CTFontDrawGlyphs(font, &glyph, &pos, 1, ctx);
     CGContextRestoreGState(ctx);
+    CGContextFlush(ctx);
+    for (int y = 0; y < gh; y++) {
+        const uint8_t *from = m->txb_raster_px + (size_t)y * px_stride;
+        uint8_t *to = scratch + (size_t)y * scratch_stride;
+        for (int x = 0; x < gw; x++) {
+            uint32_t green = from[(size_t)x * 4u + 1u];
+            uint32_t went = green > paper ? green - paper : paper - green;
+            to[x] = went >= span ? 255u : (uint8_t)((went * 255u + span / 2u) / span);
+        }
+    }
     if (m->glyph_budget_active) {
         uint64_t raster_t1 = now_ns(m);
         uint64_t dt = raster_t1 >= raster_t0 ? raster_t1 - raster_t0 : 0uLL;
@@ -2838,7 +2943,7 @@ static bool emit_glyph_inst(
         subbin = 0;
         floor_x = roundf(gx_px); // Integer placement matches the unshifted raster.
     }
-    const AtlasEntry *e = atlas_lookup_or_raster(m, rf, font_id, glyph, subbin);
+    const AtlasEntry *e = atlas_lookup_or_raster(m, rf, font_id, glyph, subbin, smoothing_step(rf, m->scale, col));
     if (!e || e->w == 0 || e->h == 0) return true;
 
     // At rest a glyph is the raster of its quarter-pixel bin on a whole pixel, and its
@@ -2869,6 +2974,7 @@ static bool emit_glyph_inst(
         gi->uv_size[1] = (_Float16)((float)e->h * inv_atlas);
     }
     memcpy(&gi->color, col, sizeof(gi->color));
+    if (e->color) gi->color = (blood_f16x4){ 0, 0, 0, (_Float16)-col[3] }; // Termy: its opacity alone
     gi->clip_ix = clip_ix;
     return true;
 }
@@ -4681,7 +4787,7 @@ static void create_offscreen_texture(UiMetal *m) {
     @autoreleasepool {
         uint32_t pw, ph;
         offscreen_target_dims(m, &pw, &ph);
-        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB width:pw height:ph mipmapped:NO];
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:UI_TARGET_FORMAT width:pw height:ph mipmapped:NO];
         td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
         td.storageMode = cpu_tex_storage_mode(m->device);
         m->offscreen_tex = [m->device newTextureWithDescriptor:td];
@@ -4712,7 +4818,7 @@ static bool ensure_blur_textures(UiMetal *m) {
     uint32_t h = m->height_pt > 1 ? (m->height_pt / 2u) : 1u;
     m->blur_idle_frames = 0u;
     if (m->blur_tex_a && m->blur_tex_b && m->blur_w == w && m->blur_h == h) return true;
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB width:w height:h mipmapped:NO];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:UI_TARGET_FORMAT width:w height:h mipmapped:NO];
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     td.storageMode = MTLStorageModePrivate;
     m->blur_tex_a = [m->device newTextureWithDescriptor:td];
@@ -4795,7 +4901,7 @@ static bool build_pipeline(UiMetalPipelines *p, UiPipeline pass, char *diag, siz
     }
 
     MTLRenderPipelineColorAttachmentDescriptor *color = pd.colorAttachments[0];
-    color.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+    color.pixelFormat = UI_TARGET_FORMAT;
     if (pass != PIPE_BLUR) {
         // Premultiplied source-over except for the dual-source mask of vibrancy
         // quads (punch a hole) and the alpha of a frosted composite.
@@ -4927,7 +5033,7 @@ void ui_metal_set_overlay_layer(UiMetal *m, void *ca_metal_layer_or_null) {
     m->overlay_allocated = false;
     if (ov) {
         ov.device = m->device;
-        ov.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+        ov.pixelFormat = UI_TARGET_FORMAT;
         ov.framebufferOnly = YES;
         ov.opaque = NO;
         CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
@@ -5017,7 +5123,7 @@ bool ui_metal_register_material(
         pd.vertexFunction = vert;
         pd.fragmentFunction = frag;
         MTLRenderPipelineColorAttachmentDescriptor *color = pd.colorAttachments[0];
-        color.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+        color.pixelFormat = UI_TARGET_FORMAT;
         color.blendingEnabled = YES;
         color.sourceRGBBlendFactor = MTLBlendFactorOne;
         color.sourceAlphaBlendFactor = MTLBlendFactorOne;
@@ -5283,7 +5389,7 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
     } else if (ca_metal_layer_or_null) {
         m->layer = (__bridge CAMetalLayer *)ca_metal_layer_or_null;
         m->layer.device = m->device;
-        m->layer.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+        m->layer.pixelFormat = UI_TARGET_FORMAT;
         // Framebuffer-only until a frame first frosts: the blur reads the drawable, and a drawable
         // still framebuffer-only skips its frost (ui_metal_render) rather than fault.
         m->layer.framebufferOnly = YES;
@@ -6685,8 +6791,7 @@ bool ui_metal_save_png(UiMetal *m, const char *path) {
         if (!px) return false;
         [m->offscreen_tex getBytes:px bytesPerRow:bpr fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
 
-        // Metal writes linear-premultiplied texels into BGRA8Unorm_sRGB (srgb(C_lin * a), a).
-        // Un-premultiply in linear space and encode to straight-alpha RGBA8 gamma-sRGB for PNG.
+        // Termy: the target holds encoded colour, premultiplied. PNG wants it straight.
         for (size_t i = 0; i < total; i += 4u) {
             uint8_t bl = px[i + 0u];
             uint8_t gr = px[i + 1u];
@@ -6697,10 +6802,9 @@ bool ui_metal_save_png(UiMetal *m, const char *path) {
             } else if (al == 255u) {
                 px[i + 0u] = r; px[i + 1u] = gr; px[i + 2u] = bl; px[i + 3u] = 255u;
             } else {
-                float af = (float)al / 255.0f;
-                px[i + 0u] = lin_to_srgb_u8(srgb_to_lin(r)  / af);
-                px[i + 1u] = lin_to_srgb_u8(srgb_to_lin(gr) / af);
-                px[i + 2u] = lin_to_srgb_u8(srgb_to_lin(bl) / af);
+                px[i + 0u] = straight_u8(r, al);
+                px[i + 1u] = straight_u8(gr, al);
+                px[i + 2u] = straight_u8(bl, al);
                 px[i + 3u] = al;
             }
         }
@@ -6970,9 +7074,11 @@ void ui_metal_destroy(UiMetal *m) {
     }
     free(m->txb_raster_buf);
     m->txb_raster_buf = NULL;
-    if (m->txb_gray_space) {
-        CGColorSpaceRelease(m->txb_gray_space);
-        m->txb_gray_space = NULL;
+    free(m->txb_raster_px);
+    m->txb_raster_px = NULL;
+    if (m->txb_srgb_space) {
+        CGColorSpaceRelease(m->txb_srgb_space);
+        m->txb_srgb_space = NULL;
     }
     m->icon_atlas_tex = nil;
     m->icon_atlas_prev = nil;

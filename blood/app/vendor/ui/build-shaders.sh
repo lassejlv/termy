@@ -54,7 +54,8 @@ for f in "$msl" "$wgsl" "$hlsl"; do
     need "$f" "qbox"
     need "$f" "1e9"
     need "$f" "quad_corner_radius("
-    need "$f" "txb_srgb_cov("
+    # Termy: the Metal target blends in encoded sRGB and needs no such correction.
+    [ "$f" = "$msl" ] || need "$f" "txb_srgb_cov("
     need "$f" "0x3FFFu"
     need "$f" "& 32u) != 0u"
     need "$f" ">> 16u"

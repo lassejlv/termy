@@ -45,7 +45,8 @@ void  blood_mac_set_post_pass(uint64_t host, UiMetalPostPassFn fn, void *ctx);
 
 // Custom per-material Metal fragment pipeline slots (1..UI_MAX_MATERIALS), selected when
 // QuadInst.kind == UI_QUAD_MATERIAL_BASE + slot (reusing quad_vs and quad_fs's dual-source
-// QuadFOut blend contract; pass msl_src == NULL / msl_len == 0 to clear). Returns slot or 0.
+// QuadFOut blend contract; Termy: colour goes out sRGB-encoded, as `ink` in shaders.metal.inc makes
+// it; pass msl_src == NULL / msl_len == 0 to clear). Returns slot or 0.
 #define UI_QUAD_MATERIAL_BASE 64u
 #define UI_MAX_MATERIALS      8u
 uint32_t blood_mac_register_material(uint64_t host, uint32_t slot, const char *msl_src, uint64_t msl_len, const char *fn_name, uint64_t fn_len);

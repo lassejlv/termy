@@ -8,3 +8,7 @@ They are workspace members and not a `.Blood` dependency for two reasons:
 - Termy needs changes to its Linux host. Every one is marked `Termy:` in the source (`rg 'Termy:' blood/app/vendor`).
 
 Left out of the copy: `android`, `win`, `web`, `ios`, `inbox`, `examples`, `terminal`, the `*_tests.blood` files, the C smoke programs. The `batches` and `test_deps` entries of each `package.blood` went with them.
+
+## Rebuild the Metal library on a Mac
+
+`ui/mac/shaders.metallib` is upstream's compiled copy of the Metal shaders, and Termy has changed the source since. `metal_mac.m` uses the copy only while the SHA-256 of the source built into the program equals the one stored with it, so today every launch on macOS compiles the source instead. That draws the same and costs start-up time. `sh blood/app/vendor/ui/mac/build-metallib.sh` on a Mac with Xcode brings the copy up to date; `--check` says whether it is.
