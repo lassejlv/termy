@@ -1,0 +1,14 @@
+/// The app with the flags that list and render the canned scenes: a build of its own, so the app
+/// that ships is without them.
+Package {
+    name: "app.tooling"
+    entry: "app.tooling.main"
+    ffi: Ffi { symbols: ["blood_ui_post_event", "termy_app_*"] }
+    deps: [
+        Dep { name: "app", allow_ffi: true }
+        Dep { name: "engine", allow_ffi: true }
+        Dep { name: "server", allow_ffi: true }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "image", source: .Blood }
+    ]
+}

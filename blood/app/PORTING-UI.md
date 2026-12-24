@@ -62,6 +62,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU. 
 - **What floats over the panes sets `overlay: true, blocks_input: false`** (`app.view.at` does). The panes are overlays: without `overlay` it draws on top while clicks go to the terminal under it. With `blocks_input` left on, the toolkit keeps the keys from the root and no key works while it is up. To take clicks beside it, put a node over the whole layer first (`menus/fallback`). `Runtime.press` calls the key handler directly and shows neither: test with `rt.event(ui.engine.EV_KEY, ..)`.
 - **Space, Enter, Tab and Backspace are `Key`, never `Text`.** `Text` is a typed character or what an input method committed.
 - **Other threads** call `app.handle.Handle.send(msg)`, which is `handle.update(|s, tx| ..)`: the closure's body goes in the arm that handles `msg`. `wake()` asks for a poll alone. A handle belongs to one thread: `share()` one for each.
+- **To see a scene**, build `app.tooling.main` (its own package, `blood/app/tooling`) and run it with `--snap out.png --scene NAME`; `--list-scenes` names them. Tests do not notice a view that draws nothing.
 - **A spacer draws nothing**, `spacer_styled` with a `bg` included. A line, thumb or dot is `v.rect(key, ui.Box { .. })`.
 - **Do not wrap rows in `v.scope`**: memos inside a scope never hold.
 - **Rows** are `v.row_rev(key, rev, ..)`: the block runs only when `rev` changes. Use the row fingerprint `screen/mod` already keeps.

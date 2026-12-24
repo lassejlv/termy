@@ -8,7 +8,8 @@ const USAGE: str = "Usage: termy [--new-tab] [--working-directory DIR | DIR] [-e
 
 pub fn main() -> u8 { provide { app.tx.Sys } { start() } }
 
-priv fn start() -> u8 needs { app.tx.Sys } {
+/// `main` once its services are there; `app.tooling` calls it for all but its own flags.
+pub fn start() -> u8 needs { app.tx.Sys } {
     let start = engine.time.Instant.now()
     if server.cli.dispatch() is .Some(status) { return status }
     let args = std.os.args()
@@ -44,12 +45,19 @@ priv fn start() -> u8 needs { app.tx.Sys } {
         .Alone => .None,
     }
     app.platform.crash.offer_report()
+    let (config, notice) = load_config()
+    let launches = if after is .Some(_) { app.updates.restart.resume(args) } else { [] }
+    if launches.is_empty() { launches.push(move launch) }
+    app.app.run(move config, move notice, move launches, move system, claimed, start, .None)
+}
+
+/// The user's config, its warnings on stderr, and what the window says of them.
+pub fn load_config() -> (engine.config.Config, Option<app.reload.Notice>) needs { app.tx.Sys } {
     let (config, warnings) = engine.config.Config.load()
     let path = engine.config.Config.default_path() ?? "config"
     for warning in warnings { std.sys.Stdio.eprintln("termy: $path:$warning") }
-    let launches = if after is .Some(_) { app.updates.restart.resume(args) } else { [] }
-    if launches.is_empty() { launches.push(move launch) }
-    app.app.run(move config, first_notice(warnings), move launches, move system, claimed, start)
+    let notice = first_notice(warnings)
+    (move config, move notice)
 }
 
 /// The process a restart waits for (`RUNE_RELAUNCH_AFTER`).

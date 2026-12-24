@@ -1,0 +1,235 @@
+/// The app with Rune's tooling flags for the canned scenes (`app.scenes`), as the Rust app has them
+/// in debug builds and with its `tooling` feature. Blood has no build features, so they are an
+/// entry of their own and the app that ships is without them:
+///
+///     cd blood/app/tooling && blood build app.tooling.main -o termy-tooling
+///     ./termy-tooling --list-scenes
+///     ./termy-tooling --scene ls                        # a window on a scene
+///     ./termy-tooling --snap ls.png --scene ls          # a PNG of it, no display
+namespace app.tooling
+
+const HELP: str = "  --snap OUT.png        render offscreen (no window) to a PNG at --at seconds\n  --scene NAME          start from a named scene (--list-scenes)\n  --list-scenes         print the app's scene names and exit\n  --at SECONDS          virtual capture time in seconds\n  --size WxH            viewport size in points\n  --scale N             device scale factor, 1 or 2 (default 2)\n  --theme dark|light    system appearance\n"
+
+/// The frames of a second `--at` counts through.
+const FPS: f64 = 60.0
+
+struct Flags {
+    snap: Option<str> = .None
+    scene: Option<str> = .None
+    list: bool = false
+    at: f64 = 0.0
+    size: Option<(f32, f32)> = .None
+    scale: f32 = 2.0
+    dark: bool = true
+    /// The arguments that are the app's own.
+    rest: Vec<str> = []
+}
+
+struct Wrong { why: str }
+
+priv fn positive(s: str) -> Option<f32> {
+    let n: Option<f32> = try std.num.parse_f32(std.text.trim(s))
+    if n is .Some(x) && std.f32.is_finite(x) && x > 0.0 { n } else { .None }
+}
+
+priv fn parse_size(v: str) -> (f32, f32) fails { Wrong } {
+    let parts = std.text.split(v, "x")
+    if parts.len() == 2 && positive(parts[0]) is .Some(w) && positive(parts[1]) is .Some(h) { return (w, h) }
+    fail Wrong { why: "--size is WxH, both above 0: $v" }
+}
+
+priv fn names(between: str) -> str { std.text.join(app.scenes.NAMES[..].to_vec(), between) }
+
+priv fn known(scene: str) -> bool {
+    for name in app.scenes.NAMES { if name == scene { return true } }
+    false
+}
+
+priv fn Flags.set(mut f: Flags, name: str, v: str) fails { Wrong } {
+    match name {
+        "--snap" => f.snap = .Some(v.clone()),
+        "--scene" => {
+            if !known(v) { fail Wrong { why: "no scene \"$v\"; scenes: ${names(", ")}" } }
+            f.scene = .Some(v.clone())
+        }
+        "--at" => {
+            let n: Option<f64> = try std.num.parse_f64(std.text.trim(v))
+            let .Some(at) = n else { fail Wrong { why: "not a number: $v" } }
+            f.at = std.num.max(at, 0.0)
+        }
+        "--size" => f.size = .Some(parse_size(v)?),
+        "--scale" => {
+            let .Some(scale) = positive(v) else { fail Wrong { why: "--scale is a number above 0: $v" } }
+            if scale != 1.0 && scale != 2.0 { fail Wrong { why: "--scale is 1 or 2 here: $v" } }
+            f.scale = scale
+        }
+        _ => f.dark = v != "light",
+    }
+}
+
+priv fn parse(args: [str]) -> Flags fails { Wrong } {
+    let f = Flags {}
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "--list-scenes" => f.list = true,
+            "--snap" | "--scene" | "--at" | "--size" | "--scale" | "--theme" => {
+                if i + 1 == args.len() { fail Wrong { why: "${args[i]} needs a value" } }
+                f.set(args[i], args[i + 1])?
+                i += 1
+            }
+            _ => f.rest.push(args[i].clone()),
+        }
+        i += 1
+    }
+    f
+}
+
+pub fn main() -> u8 { provide { app.tx.Sys, app.fonts.Fonts } { start() } }
+
+priv fn start() -> u8 needs { app.tx.Sys, app.fonts.Fonts } {
+    let args = std.os.args()
+    if !args.is_empty() && (args[0] == "-h" || args[0] == "--help") {
+        let status = app.start()
+        std.sys.Stdio.eprintln(HELP)
+        return status
+    }
+    // `termy server` and `termy ctl` have flags of their own.
+    if !args.is_empty() && !args[0].starts_with("-") { return app.start() }
+    let flags = parse(args) catch {
+        e => {
+            std.sys.Stdio.eprintln(e.why)
+            return 2u8
+        }
+    }
+    if flags.list {
+        let list = names("\n")
+        list.push("\n")
+        let _: Option<()> = try std.sys.Stdio.write_out(list)
+        return 0u8
+    }
+    if flags.snap is .None && flags.scene is .None { return app.start() }
+    let _ = app.platform.launch.Launch.initial(flags.rest, server.local.current_dir(), .None) catch {
+        e => {
+            std.sys.Stdio.eprintln("termy: ${e.why}")
+            return 2u8
+        }
+    }
+    let (config, notice) = app.load_config()
+    if flags.snap is .Some(path) { return snap(move config, move notice, flags, path) }
+    app.app.run(move config, move notice, [], app.platform.System.new(), .None, engine.time.Instant.now(), flags.scene.clone())
+}
+
+/// The state of the offscreen window.
+struct Shot { term: app.app.Term, tx: app.tx.Tx }
+
+/// Draws the scene in an offscreen window and writes it to `path`. The picture shows the window
+/// laid out, icons and titles included; Rune's first frame comes before the layout.
+priv fn snap(move config: engine.config.Config, move notice: Option<app.reload.Notice>, flags: Flags, path: str) -> u8 needs { app.tx.Sys, app.fonts.Fonts } {
+    let (w, h) = flags.size ?? (config.window.width, config.window.height)
+    let _ = app.fonts.register()
+    let sh = ui.Window.open(w, h, "Termy", if flags.dark { .Dark } else { .Light }, .Headless {
+        scale: if flags.scale == 1.0 { .Scale1x } else { .Retina2x }, min_w_pt: 0.0, min_h_pt: 0.0
+    })
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("termy: nothing to draw with: is there a Vulkan driver?")
+        return 2u8
+    }
+    let fonts = app.metrics.Fonts {}
+    fonts.attach(sh.host_handle())
+    let metrics = app.metrics.Metrics.measure(config, flags.scale, mut fonts)
+    let s = Shot { term: app.app.Term.new(move config, metrics), tx: app.tx.Tx { scale: flags.scale } }
+    s.term.fonts = move fonts
+    s.term.notice = move notice
+    s.term.home = std.sys.Env.var("HOME") ?? ""
+    s.term.mac = app.chrome.mac()
+    s.term.size = (w, h)
+    s.term.set_dark(flags.dark)
+    if flags.scene is .Some(name) { let _ = s.term.scene(name, mut s.tx) } else { s.term.start(s.term.tab().focus) }
+    s.term.fit()
+    let scene = ui.Scene.open<app.app.Msg>(256u64, w, h)
+    scene.prefer(.Instant)
+    // The first two bring the titles and the layout in.
+    let frames = (flags.at * FPS).to_u64() + 2
+    for i in 0..frames {
+        s.tx.clock = i.to_f64() / FPS
+        app.app.on(mut s.term, .Wake, mut s.tx)
+        s.term.fit()
+        let ink = s.term.theme().foreground
+        let _ = s.term.icons.sync(ink.r.to_u32() << 16 | ink.g.to_u32() << 8 | ink.b.to_u32(), flags.scale, mut sh)
+        sh.fontset_rev += 1
+        scene.invalidate()
+        let kind = scene.step_host_with(s, mut sh, { s, mut v => app.view.view(s.term, mut v) })
+        let _ = sh.present(mut scene, kind, false)
+    }
+    let (pw, ph) = ((w * flags.scale).round().to_u64(), (h * flags.scale).round().to_u64())
+    let pixels = std.Vec.filled<u8>(pw * ph * 4, 0u8)
+    let into = pixels.slice_mut(0u64, pixels.len())
+    let read = sh.read_pixels(mut into)
+    sh.close()
+    s.term.close()
+    if read != pixels.len() {
+        std.sys.Stdio.eprintln("termy: the frame could not be read back")
+        return 1u8
+    }
+    straighten(mut pixels)
+    let png = image.png_encode(image.Image { w: pw.to_u32(), h: ph.to_u32(), pixels: move pixels }) catch {
+        e => {
+            std.sys.Stdio.eprintln("$path: ${std.text.show(e)}")
+            return 1u8
+        }
+    }
+    std.sys.Fs.write(path, png) catch {
+        e => {
+            std.sys.Stdio.eprintln("$path: ${engine.config.io_text(e)}")
+            return 2u8
+        }
+    }
+    0u8
+}
+
+/// The host's premultiplied BGRA to a PNG's RGBA.
+priv fn straighten(mut p: Vec<u8>) {
+    let i: u64 = 0
+    while i < p.len() {
+        let a = p[i + 3].to_u32()
+        let (b, g, r) = (p[i], p[i + 1], p[i + 2])
+        p[i] = divide(r, a)
+        p[i + 1] = divide(g, a)
+        p[i + 2] = divide(b, a)
+        i += 4
+    }
+}
+
+priv fn divide(c: u8, a: u32) -> u8 {
+    if a == 255 { return c }
+    if a == 0 { return 0 }
+    std.num.min((c.to_u32() * 255 + a / 2) / a, 255).to_u8()
+}
+
+test "the flags are Rune's, and the rest are the app's" {
+    let f = parse(["--snap", "a.png", "--scene", "ls", "--scale", "1", "--theme", "light", "--size", "640x480", "--at", "0.5", "-e", "htop"])?
+    assert f.snap == .Some("a.png") && f.scene == .Some("ls") && f.scale == 1.0 && !f.dark
+    assert f.size == .Some((640.0, 480.0)) && f.at == 0.5 && f.rest == ["-e", "htop"]
+    let f = parse(["--list-scenes"])?
+    assert f.list && f.scale == 2.0 && f.dark
+}
+
+priv fn refusal(args: [str]) -> str {
+    let _ = parse(args) catch { e => return e.why.clone() }
+    ""
+}
+
+test "wrong flags say what is wrong" {
+    assert refusal(["--snap"]) == "--snap needs a value"
+    assert refusal(["--scene", "nope"]).starts_with("no scene \"nope\"; scenes: ls, vim, vim-insert, ")
+    assert refusal(["--size", "640"]) == "--size is WxH, both above 0: 640"
+    assert refusal(["--scale", "0"]) == "--scale is a number above 0: 0"
+    assert refusal(["--scale", "1.5"]) == "--scale is 1 or 2 here: 1.5"
+}
+
+test "pixels come back with their alpha divided out" {
+    let p: Vec<u8> = [10, 20, 30, 255, 64, 32, 16, 128, 0, 0, 0, 0]
+    straighten(mut p)
+    assert p == [30, 20, 10, 255, 32, 64, 128, 128, 0, 0, 0, 0]
+}

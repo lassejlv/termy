@@ -44,6 +44,8 @@ pub struct App { windows: Vec<Open> = [], next: u32 = 1, started: u64 = 0, syste
     /// The app with no window open, which macOS keeps in the Dock: it hears the menu bar, the Dock
     /// and opened links.
     hidden: Vec<Term> = []
+    /// The canned scene the first window opens on (`app.tooling`).
+    scene: Option<str> = .None
 }
 
 pub fn App.open(mut a: App, move term: Term) needs { app.tx.Sys } {
@@ -116,16 +118,22 @@ priv fn App.deliver(mut a: App, i: u64, move msg: Msg, now: u64) needs { app.tx.
     a.windows[i].tx.wake = .None
 }
 
-/// Runs the windows until the last one closes. Status 2 when the machine has no display or Vulkan
+/// Runs the windows until the last one closes: one for each launch, or one on `scene`. Status 2 when the machine has no display or Vulkan
 /// driver.
-pub fn run(move config: engine.config.Config, move notice: Option<app.reload.Notice>, move launches: Vec<server.desktop.Launch>, move system: app.platform.System, claim: Option<app.platform.instance.Claim>, start: engine.time.Instant) -> u8
+pub fn run(move config: engine.config.Config, move notice: Option<app.reload.Notice>, move launches: Vec<server.desktop.Launch>, move system: app.platform.System, claim: Option<app.platform.instance.Claim>, start: engine.time.Instant, scene: Option<str>) -> u8
     needs { app.tx.Sys }
 {
     let r = ui.app.Runner.open<u32, Msg>()
     defer r.close()
     if std.os.macos() { r.set_quit_policy(.Explicit) }
-    let a = App { started: std.sys.Clock.now(), system: move system }
+    let a = App { started: std.sys.Clock.now(), system: move system, scene: scene.clone() }
     let notice = move notice
+    if scene is .Some(_) {
+        let fonts = app.metrics.Fonts {}
+        let term = Term.new(config.clone(), app.metrics.Metrics.measure(config, 1.0, mut fonts))
+        term.notice = std.mem.take(mut notice)
+        a.open(move term)
+    }
     for launch in move launches {
         let fonts = app.metrics.Fonts {}
         let term = Term.new(config.clone(), app.metrics.Metrics.measure(config, 1.0, mut fonts))
@@ -189,6 +197,7 @@ priv fn App.begin(mut a: App, i: u64, mut r: ui.app.Runner<u32, Msg>) needs { ap
         let _ = r.with_window(id) { mut sh => let _ = sh.join_tabs(host) }
     }
     a.windows[i].term.remeasure(a.windows[i].term.scale)
+    if std.mem.take(mut a.scene) is .Some(name) { let _ = a.windows[i].term.scene(name, mut a.windows[i].tx) }
     a.windows[i].term.fit()
     a.windows[i].term.setup()
     r.invalidate(id)
