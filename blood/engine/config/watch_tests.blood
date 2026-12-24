@@ -1,0 +1,170 @@
+/// `config/watch_tests.rs`.
+namespace engine.config
+
+bundle WatchLive = { std.sys.Host, std.os.Libc, WatchSys, WatchTest, engine.pty.Sys, engine.thread.Sys }
+
+extern service WatchTest {
+    @c_symbol("termy_engine_test_config_changed")
+    fn changed() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+}
+
+/// A watch that sends each report down a channel.
+struct Changes { watch: Watch, reports: std.sync.Shared<std.sync.Channel<bool>>, handle: u64 }
+
+@c_fn("termy_engine_test_config_changed")
+pub fn config_changed(data: Option<std.ffi.Ptr<u8>>) {
+    std.hot.with_box<std.sync.Shared<std.sync.Channel<bool>>, ()>(engine.callback.handle(data)) { reports => report(reports) }
+}
+
+priv fn report(reports: std.sync.Shared<std.sync.Channel<bool>>) { reports.with { c => { let _ = c.send(true) } } }
+
+priv fn release_reports(move reports: std.sync.Shared<std.sync.Channel<bool>>) {
+    std.sync.Shared.release_with<std.sync.Channel<bool>>(move reports) { move c => std.sync.Channel.release(move c) }
+}
+
+priv fn boxed_reports(move reports: std.sync.Shared<std.sync.Channel<bool>>) -> u64 {
+    match move std.hot.try_box_new_shared(move reports) {
+        .Ok(handle) => handle,
+        .Err(reports) => { release_reports(move reports); 0 }
+    }
+}
+
+priv fn changes(path: str) -> Changes needs { WatchSys, WatchTest, engine.pty.Sys, engine.thread.Sys, std.os.Libc } fails { std.os.Errno } {
+    let reports = std.sync.Shared.new(std.sync.Channel.new<bool>(0))
+    let handle = boxed_reports(reports.share())
+    let watch = watch(path, engine.callback.Callback { f: WatchTest.changed(), data: handle }) catch {
+        std.os.Errno { code } => {
+            release_reports(move reports)
+            release_reports(move std.hot.box_into_inner<std.sync.Shared<std.sync.Channel<bool>>>(handle))
+            fail std.os.Errno { code }
+        }
+    }
+    Changes { watch: move watch, reports: move reports, handle }
+}
+
+/// Stops the watch; its reports stay readable until [`Changes.close`].
+priv fn Changes.close(move c: Changes) needs { std.os.Libc, engine.thread.Sys } {
+    let Changes { watch, reports, handle } = move c
+    watch.close()
+    release_reports(move std.hot.box_into_inner<std.sync.Shared<std.sync.Channel<bool>>>(handle))
+    release_reports(move reports)
+}
+
+/// Whether a report comes within `ns`.
+priv fn Changes.reported(c: Changes, ns: u64) -> bool { heard(c.reports, ns) }
+
+priv fn heard(reports: std.sync.Shared<std.sync.Channel<bool>>, ns: u64) -> bool {
+    reports.with { c => c.recv_timeout(ns).is_ok() }
+}
+
+/// Waits for one report, then for the channel to stay quiet: a burst reports once.
+priv fn Changes.reported_once(c: Changes) -> bool { c.reported(5_000_000_000) && !c.reported(SETTLE * 4) }
+
+test "writes renames creation and removal are reported" {
+    if false { config_changed(.None); watch_thread(0) }
+    provide { WatchLive } {
+        let dir = std.test.TempDir.with_prefix("termy-watch-events")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = join(dir.path(), "config.toml")
+        let c = changes(path)?
+        defer c.close()
+        std.sys.write_text(path, "a = 1")?
+        // Creation.
+        assert c.reported_once()
+        std.sys.write_text(path, "a = 2")?
+        assert c.reported_once()
+        // A rename over the file, as editors save.
+        let tmp = join(dir.path(), "config.toml.tmp")
+        std.sys.write_text(tmp, "a = 3")?
+        std.sys.Fs.rename(tmp, path)?
+        assert c.reported_once()
+        // A write to the renamed-in file.
+        std.sys.write_text(path, "a = 4")?
+        assert c.reported_once()
+        std.sys.Fs.remove(path)?
+        assert c.reported_once()
+    }
+}
+
+test "other files in the directory are not reported" {
+    // kqueue only says that the directory changed.
+    if !std.os.linux() { return }
+    provide { WatchLive } {
+        let dir = std.test.TempDir.with_prefix("termy-watch-others")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let c = changes(join(dir.path(), "config.toml"))?
+        defer c.close()
+        std.sys.write_text(join(dir.path(), "notes.txt"), "x")?
+        assert !c.reported(SETTLE * 4)
+    }
+}
+
+test "closing the watch stops it at once" {
+    provide { WatchLive } {
+        let dir = std.test.TempDir.with_prefix("termy-watch-drop")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = join(dir.path(), "config.toml")
+        let c = changes(path)?
+        let start = engine.time.Instant.now()
+        let Changes { watch, reports, handle } = move c
+        watch.close()
+        let took = engine.time.Instant.now().since(start)
+        std.sys.write_text(path, "a = 1") catch { std.sys.IoError { .. } => {} }
+        let late = heard(reports, SETTLE * 4)
+        release_reports(move std.hot.box_into_inner<std.sync.Shared<std.sync.Channel<bool>>>(handle))
+        release_reports(move reports)
+        assert took < 1_000_000_000
+        // No report after the close.
+        assert !late
+    }
+}
+
+test "a missing directory is an error" {
+    provide { WatchLive } {
+        assert watch_error("/tmp/termy-watch-missing-dir/none/config.toml") == .Some(std.os.ENOENT)
+        assert watch_error("config.toml") == .Some(std.os.EINVAL)
+    }
+}
+
+priv fn watch_error(path: str) -> Option<i32> needs { WatchSys, WatchTest, engine.pty.Sys, engine.thread.Sys, std.os.Libc } {
+    let c = changes(path) catch { std.os.Errno { code } => return .Some(code) }
+    c.close()
+    .None
+}
+
+/// Inotify watches on inodes other than `dir`, read from the fdinfo of the inotify instance
+/// that watches `dir` (other tests run their own watchers in this process).
+priv fn file_watches(dir: str) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir_ino = "ino:${std.text.fmt_hex_u64(std.sys.Fs.stat(dir)?.inode, 0)} "
+    for entry in std.sys.Fs.list("/proc/self/fdinfo")? {
+        let info: Option<str> = try std.sys.Fs.read_text("/proc/self/fdinfo/${entry.name}")
+        let .Some(info) = info else { continue }
+        let watches = [l.clone() for l in info.split("\n") if l.starts_with("inotify wd:")]
+        if watches.any({ l => l.contains(dir_ino) }) {
+            return .Some([l.clone() for l in watches if !l.contains(dir_ino)].len())
+        }
+    }
+    .None
+}
+
+test "rename saves keep one file watch" {
+    if !std.os.linux() { return }
+    provide { WatchLive } {
+        let dir = std.test.TempDir.with_prefix("termy-watch-rewatch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = join(dir.path(), "config.toml")
+        std.sys.write_text(path, "a = 0")?
+        let c = changes(path)?
+        defer c.close()
+        assert file_watches(dir.path())? == .Some(1)
+        for i in 1..101u64 {
+            // An editor that keeps a backup: the old inode lives on under another name.
+            let tmp = join(dir.path(), "config.toml.tmp")
+            std.sys.write_text(tmp, "a = $i")?
+            std.sys.Fs.rename(path, join(dir.path(), "config.toml.$i~"))?
+            std.sys.Fs.rename(tmp, path)?
+            assert c.reported(5_000_000_000)
+        }
+        assert file_watches(dir.path())? == .Some(1)
+    }
+}
