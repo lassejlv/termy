@@ -21,7 +21,7 @@
 namespace app.updates
 
 /// How often a running Termy checks, in seconds.
-const EVERY: i64 = 6 * 60 * 60
+const EVERY: u64 = 6 * 60 * 60
 /// A launch checks unless the last check was this recent, in seconds.
 const LAUNCH_GAP: u64 = 60 * 60
 /// How long "up to date" and a failed check stay on screen, in seconds.
@@ -112,8 +112,19 @@ pub fn updates_thread(state: u64) {
         while true {
             check_if_due(checker, gap)
             gap = 0
-            std.time.sleep(std.time.seconds(EVERY))
+            sleep(EVERY)
         }
+    }
+}
+
+/// Sleeps in one go: `std.time.sleep` wakes twice a second, for its task pool's sake.
+priv fn sleep(seconds: u64) needs { std.os.Libc } {
+    let until = engine.time.Instant.now().plus(seconds * 1_000_000_000)
+    loop {
+        let left = until.since(engine.time.Instant.now()) / 1_000_000
+        if left == 0 { return }
+        let none = std.os.poll_batch(-1, 0)
+        let _woken: Option<i32> = try std.os.Libc.poll(mut none, std.ffi.CNfds.from_u64(0), std.num.min(left, 86_400_000).to_i32())
     }
 }
 
@@ -342,6 +353,15 @@ priv fn notification(found: Found) -> Option<app.platform.notify.Notification> {
     }
 }
 
+/// Whether the release tagged `tag` is above the running version.
+pub fn is_newer(tag: str) -> bool {
+    let running = app.updates.Version.parse(app.platform.VERSION) ?? app.updates.Version.NONE
+    app.updates.Version.parse(tag) is .Some(v) && v > running
+}
+
+/// A release's page on GitHub.
+pub fn page_of(tag: str) -> str { "https://github.com/${app.platform.REPO}/releases/tag/$tag" }
+
 /// An update notification was clicked: its Restart button restarts into the update, a click
 /// on a newer release's opens its page.
 pub fn clicked(system: app.platform.System, click: app.platform.notify.Click) needs { app.tx.Sys } {
@@ -378,6 +398,7 @@ pub fn Term.check_for_updates(mut s: Term) needs { app.tx.Sys } {
 
 pub fn Term.update_found(mut s: Term, move found: app.updates.Found, asked: bool, mut tx: app.tx.Tx) needs { app.tx.Sys } {
     if found is .Failed(why) { std.sys.Stdio.eprintln("termy: update: $why") }
+    if found is .Downloading(_) | .Ready(_) | .Failed(_) { app.menus.refresh_bar(s.system, s.config.keybindings) }
     if !asked && !s.unasked_news_shows(found) { return }
     if found is .Latest | .Failed(_) { tx.wake_after(app.updates.LAPSE) }
     s.extras.update = .Some(app.updates.Notice { found: move found, since: tx.clock })

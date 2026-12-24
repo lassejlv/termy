@@ -126,8 +126,15 @@ priv fn post_mac(system: app.platform.System, n: Notification) needs { app.tx.Sy
 /// The window host says notification `id` was clicked, `action` empty for its body (macOS).
 pub fn clicked_by_id(system: app.platform.System, id: str, action: str) needs { app.tx.Sys } {
     let found = system.with { mut s => s.posts.shown.click_by_id(id, action) }
-    let click: Option<Click> = found ?? .None
-    if click is .Some(c) { app.platform.system_notify.clicked(system, c) }
+    let known: Option<Click> = found ?? .None
+    let click = if known is .Some(c) { c.clone() } else { app.platform.system_notify.click_from_id(id, action) }
+    app.platform.system_notify.clicked(system, click)
+}
+
+/// Asks to hear clicks (macOS), a click that started this process first. On Linux clicks come to
+/// the posting thread.
+pub fn listen() needs { app.tx.Sys } {
+    if std.os.macos() { let _heard: Option<Option<str>> = try ui.desktop.poll_notification_click() }
 }
 
 priv fn start(system: app.platform.System) needs { app.tx.Sys } {

@@ -24,10 +24,12 @@ pub fn Note.message(title: str, body: str) -> Note {
 }
 
 /// Window `key` can be reached through `handle` when one of its notifications is clicked.
-pub fn register(system: app.platform.System, key: str, handle: app.handle.Handle) {
+pub fn register(system: app.platform.System, key: str, handle: app.handle.Handle) needs { app.tx.Sys } {
+    let first = system.windowless()
     unregister(system, key)
     let own = handle.share()
     let _ = system.with { mut s => s.windows.push((key.clone(), own)) }
+    if first { app.platform.notify.listen() }
 }
 
 pub fn unregister(system: app.platform.System, key: str) {
@@ -44,6 +46,23 @@ pub fn unregister(system: app.platform.System, key: str) {
 pub enum Msg {
     /// One was clicked, from pane `pane`: its OSC 99 id and the button, when it had them.
     Clicked { pane: u32, osc99: Option<str>, button: Option<u16> }
+}
+
+/// What a click brings back of a notification this process didn't post: macOS starts Termy for one
+/// left from before, and gives its id alone. The id says all [`notification`] and
+/// `app.updates.notification` put beside it: `window/pane/osc99`, or `update/tag`.
+pub fn click_from_id(id: str, action: str) -> app.platform.notify.Click {
+    let parts = std.text.splitn(id, "/", 3)
+    let info: Vec<(str, str)> = []
+    if parts.len() == 2 && parts[0] == "update" {
+        info.push(("update", parts[1].clone()))
+        if app.updates.is_newer(parts[1]) { info.push(("page", app.updates.page_of(parts[1]))) }
+    } else if parts.len() == 3 {
+        info.push(("window", parts[0].clone()))
+        info.push(("pane", parts[1].clone()))
+        if !parts[2].starts_with("#") { info.push(("osc99", parts[2].clone())) }
+    }
+    app.platform.notify.Click { id: id.clone(), info, action: if action.is_empty() { .None } else { .Some(action.clone()) } }
 }
 
 /// Handles what reached a window about its notifications: it comes forward on the pane the click's
@@ -140,7 +159,8 @@ pub fn Term.system_notify(mut s: Term, pane: u32, note: app.platform.system_noti
     let tag = note.osc99.clone() ?? ""
     if note.osc99 is .None {
         s.extras.notes += 1
-        tag = "${s.extras.notes}"
+        // No OSC 99 id holds a #.
+        tag = "#${s.extras.notes}"
     }
     app.platform.notify.post(s.system, app.platform.system_notify.notification(key, pane, tag, note))
 }
@@ -170,6 +190,21 @@ test "osc 99 notifications keep their id buttons and silence" {
     let posted = notification("main", 3, "build", note)
     assert posted.id == "main/3/build" && posted.actions == [("1", "Open")] && !posted.sound
     assert posted.info == [("window", "main"), ("pane", "3"), ("osc99", "build")]
+}
+
+test "a click from before this process says where it came from" {
+    let note = from_osc99(engine.terminal.DesktopNotification { id: .Some("7"), body: "Done" })
+    let posted = notification("termy-2", 3, "7", note)
+    assert click_from_id(posted.id, "1") == app.platform.notify.Click { id: "termy-2/3/7", info: posted.info.clone(), action: .Some("1") }
+    let plain = notification("main", 4, "#7", Note.message("", "hi"))
+    assert click_from_id(plain.id, "") == app.platform.notify.Click { id: "main/4/#7", info: plain.info.clone() }
+
+    // An update still to download has its page; one that is running by now has nothing to open.
+    let newer = click_from_id("update/v99.0.0", "")
+    assert newer.get("page") == .Some("https://github.com/lassejlv/termy/releases/tag/v99.0.0") && newer.get("update").is_some()
+    let same = click_from_id("update/v${app.platform.VERSION}", "restart")
+    assert same.get("page") is .None && same.action == .Some("restart")
+    assert click_from_id("junk", "").info.is_empty()
 }
 
 test "a message without a title is its body" {

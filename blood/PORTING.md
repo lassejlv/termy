@@ -418,6 +418,7 @@ test "shared state" {
 }
 ```
 
+- **A long wait** is a `poll` with a timeout: `std.time.sleep` wakes twice a second for its task pool. `sleep` in `app/updates/mod.blood` does it.
 - `Mutex`, `Shared`, `Channel` and `std.os.Fd` are **linear**: each must be released exactly once on every path. Write the `defer` on the next line. A plain `struct` that holds one becomes linear by itself; do not write `linear struct` for shared state, because then it is not `Shareable`.
 - `assert` in ordinary code counts as an exit that skips `defer`, so it is refused while a linear local is alive. Tests are fine.
 - `std.hot.with_box` is exclusive: a second caller traps while the first is inside. Box a `Shared` and take a `.share()` of it, and never hold the box across a callback.
