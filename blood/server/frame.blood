@@ -42,7 +42,16 @@ priv fn read_node(mut reader: server.wire.Reader, mut ids: Set<u32>, depth: u64)
 }
 
 @derive(Default)
-pub struct Frame { header: Vec<u8> = [], buffers: Vec<Buffers> = [], count: u64 = 0 }
+pub struct Frame {
+    header: Vec<u8> = [],
+    buffers: Vec<Buffers> = [],
+    count: u64 = 0,
+    /// The small parts of what is being sent.
+    out: Vec<u8> = [],
+}
+
+/// The largest buffer of a pane that waits for the next frame.
+const KEPT: u64 = 256 << 10
 
 @derive(Default)
 struct Buffers { data: Vec<u8> = [], events: Vec<u8> = [] }
@@ -82,11 +91,14 @@ pub fn Frame.prepare(mut f: Frame, mut world: server.model.World, viewer: u32) -
     }
     let cwd_changed = false
     for i in 0..world.panes.len() {
-        if world.panes[i].session != id || !world.panes[i].pending() { continue }
+        if world.panes[i].session != id { continue }
+        // A pane that woke the window says nothing more until someone looks.
+        if !world.panes[i].pending() && !world.panes[i].process.woken() { continue }
         let .Some(tab) = world.sessions[index].tab_index(world.panes[i].tab) else { continue }
         if tab < from || tab >= to { continue }
         if f.buffers.len() == f.count { f.buffers.push(Buffers {}) }
-        let (full, moved) = world.panes[i].process.with_terminal { mut t => collect(world.panes[i], mut t, mut f.buffers[f.count]) }
+        let got = world.panes[i].process.with_terminal { mut t => collect(world.panes[i], mut t, mut f.buffers[f.count], world.sessions[index].viewers[at]) }
+        let .Some((full, moved)) = got else { continue }
         if moved { cwd_changed = true }
         server.wire.number(mut f.header, world.panes[i].id)
         f.header.push(if full { 1 } else { 0 })
@@ -137,24 +149,33 @@ priv fn write_tab(mut header: Vec<u8>, tab: server.model.Tab) {
     node(mut header, tab.root)
 }
 
-/// Whether the pane's data is a checkpoint, and whether its directory changed.
-priv fn collect(pane: server.pane.Pane, mut terminal: engine.terminal.Terminal, mut buffers: Buffers) -> (bool, bool) {
+/// Whether the pane's data is a checkpoint, and whether its directory changed. None when an earlier
+/// frame took it all.
+priv fn collect(pane: server.pane.Pane, mut terminal: engine.terminal.Terminal, mut buffers: Buffers, viewer: server.model.Viewer) -> Option<(bool, bool)> {
+    terminal.clear_damage()
+    if !pane.pending() { return .None }
     let moved = server.effects.take(mut terminal, mut buffers.events)
-    (pane.take(terminal, mut buffers.data), moved)
+    .Some((pane.take(terminal, mut buffers.data, viewer.id, viewer.notify), moved))
 }
 
-pub fn Frame.send(mut f: Frame, socket: std.os.Fd) needs { std.os.Libc } fails { server.wire.Error } {
-    server.wire.send(socket, f.header)?
+/// Sends the frame's messages with as few writes as there are panes: every write wakes the window.
+pub fn Frame.send(mut f: Frame, socket: std.os.Fd) needs { std.os.Libc, server.local.unix.Sys } fails { server.wire.Error } {
+    f.out.clear()
+    server.wire.framed(mut f.out, f.header)
     for i in 0..f.count {
-        server.wire.send(socket, f.buffers[i].data)?
-        if !f.buffers[i].events.is_empty() { server.wire.send(socket, f.buffers[i].events)? }
-        if f.buffers[i].data.cap() > server.wire.DELTA_LIMIT || f.buffers[i].events.cap() > 64 << 10 { f.buffers[i] = Buffers {} }
+        server.wire.number(mut f.out, f.buffers[i].data.len().to_u32())
+        server.wire.write_both(socket, f.out, f.buffers[i].data)?
+        f.out.clear()
+        if !f.buffers[i].events.is_empty() { server.wire.framed(mut f.out, f.buffers[i].events) }
+        if f.buffers[i].data.cap() > KEPT || f.buffers[i].events.cap() > 64 << 10 { f.buffers[i] = Buffers {} }
     }
+    if !f.out.is_empty() { server.wire.write_all(socket, f.out)? }
+    if f.out.cap() > 64 << 10 { f.out = Vec.new() }
 }
 
-pub fn closed(socket: std.os.Fd) needs { std.os.Libc } fails { server.wire.Error } { server.wire.send(socket, [CLOSED])? }
+pub fn closed(socket: std.os.Fd) needs { std.os.Libc, server.local.unix.Sys } fails { server.wire.Error } { server.wire.send(socket, [CLOSED])? }
 
-pub fn failed(socket: std.os.Fd, msg: str) needs { std.os.Libc } fails { server.wire.Error } {
+pub fn failed(socket: std.os.Fd, msg: str) needs { std.os.Libc, server.local.unix.Sys } fails { server.wire.Error } {
     let bytes: Vec<u8> = [FAILED]
     server.wire.text(mut bytes, msg)
     server.wire.send(socket, bytes)?
@@ -193,6 +214,7 @@ pub struct Receiver {
     native: bool = false,
     /// Tabs, by session and tab ID, to open native tab windows for.
     windows: Vec<(u32, u32)> = [],
+    inbox: server.wire.Inbox = server.wire.Inbox {},
     header: Vec<u8> = [],
     data: Vec<u8> = [],
     events: Vec<u8> = [],
@@ -214,7 +236,7 @@ priv fn Receiver.mirror(r: Receiver, id: u32) -> Option<u64> { r.layout.panes.fi
 
 /// Applies the next frame. False once the server closed the window.
 pub fn Receiver.read(mut r: Receiver, socket: std.os.Fd) -> bool needs { std.os.Libc } fails { server.wire.Error } {
-    server.wire.receive(socket, mut r.header, server.wire.REQUEST_LIMIT)?
+    r.inbox.receive(socket, mut r.header, server.wire.REQUEST_LIMIT)?
     let reader = server.wire.Reader { data: std.mem.take(mut r.header) }
     if !r.read_header(mut reader)? { return false }
     r.read_tabs(mut reader)?
@@ -291,9 +313,9 @@ priv fn Receiver.read_pane(mut r: Receiver, mut reader: server.wire.Reader, sock
     let id = reader.number()?
     let full = reader.byte()? != 0
     let events = reader.byte()? != 0
-    server.wire.receive(socket, mut r.data, if full { server.wire.SNAPSHOT_LIMIT } else { server.wire.DELTA_LIMIT })?
+    r.inbox.receive(socket, mut r.data, if full { server.wire.SNAPSHOT_LIMIT } else { server.wire.DELTA_LIMIT })?
     r.events.clear()
-    if events { server.wire.receive(socket, mut r.events, server.wire.REPLY_LIMIT)? }
+    if events { r.inbox.receive(socket, mut r.events, server.wire.REPLY_LIMIT)? }
     let effects = std.mem.take(mut r.events)
     if full {
         let cwd = reader.text()?

@@ -136,6 +136,8 @@ pub enum Update {
     /// A decoded or file-backed image, or the final program state. Resynchronize
     /// from a checkpoint rather than repeating external IO on a display.
     Checkpoint,
+    /// The program has ended and its output is in. Follows the last checkpoint.
+    Exited,
 }
 
 /// Sees every [`Update`] under the terminal lock. A Blood function pointer cannot go to another
@@ -154,7 +156,8 @@ pub fn Update.from_parts(kind: u32, cols: u16, rows: u16, bytes: [u8]) -> Update
         1 => .Resize { cols, rows },
         2 => .Flush,
         3 => .Compact,
-        _ => .Checkpoint,
+        4 => .Checkpoint,
+        _ => .Exited,
     }
 }
 
@@ -166,6 +169,7 @@ priv fn Shared.observe(s: Shared, update: Update) needs { Sys } {
         .Flush => Sys.observe(o.f, o.data, 2, 0, 0, b""),
         .Compact => Sys.observe(o.f, o.data, 3, 0, 0, b""),
         .Checkpoint => Sys.observe(o.f, o.data, 4, 0, 0, b""),
+        .Exited => Sys.observe(o.f, o.data, 5, 0, 0, b""),
     }
 }
 
@@ -267,6 +271,9 @@ pub fn Session.with_terminal<R: ?Discard>(s: Session, f: (mut engine.terminal.Te
     s.after(reply, poke)
     result
 }
+
+/// Whether a wake was delivered that no [`Session.with_terminal`] has answered yet.
+pub fn Session.woken(s: Session) -> bool { s.shared.with { sh => sh.woken.load(.Acquire) } }
 
 /// What [`Session.with_terminal`] leaves to do once the terminal is unlocked.
 struct Look<R> { result: R, reply: Option<Vec<u8>>, poke: bool }
@@ -541,6 +548,7 @@ priv fn Shared.program_exited(s: Shared, mut screen: Screen) -> bool needs { Sys
     if screen.terminal.wants_image_files() { return true }
     screen.finished = true
     s.observe(.Checkpoint)
+    s.observe(.Exited)
     false
 }
 

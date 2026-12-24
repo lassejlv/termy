@@ -154,12 +154,27 @@ pub fn read_byte(fd: std.os.Fd) -> u8 needs { std.os.Libc } fails { Error } {
     one[0]
 }
 
-pub fn send(fd: std.os.Fd, bytes: [u8]) needs { std.os.Libc } fails { Error } {
+pub fn send(fd: std.os.Fd, bytes: [u8]) needs { std.os.Libc, server.local.unix.Sys } fails { Error } {
     if bytes.len() > 0xffff_ffff { fail invalid() }
     let size: Vec<u8> = []
     size.push_u32_le(bytes.len().to_u32())
-    write_all(fd, size)?
-    write_all(fd, bytes)?
+    write_both(fd, size, bytes)?
+}
+
+/// Writes `head` and then `body`, together when the system takes both.
+pub fn write_both(fd: std.os.Fd, head: [u8], body: [u8]) needs { std.os.Libc, server.local.unix.Sys } fails { Error } {
+    let n = (server.local.unix.Sys.write_both(fd.borrow().raw_fd(), head, body) catch { std.os.Errno { code } => fail .Os { code } }).to_u64()
+    if n < head.len() {
+        write_all(fd, head[n..])?
+        n = head.len()
+    }
+    if n < head.len() + body.len() { write_all(fd, body[n - head.len()..])? }
+}
+
+/// Appends `bytes` as [`send`] sends them.
+pub fn framed(mut out: Vec<u8>, bytes: [u8]) {
+    number(mut out, bytes.len().to_u32())
+    out.push_bytes(bytes)
 }
 
 pub fn receive(fd: std.os.Fd, mut buf: Vec<u8>, max: u64) needs { std.os.Libc } fails { Error } {
@@ -173,6 +188,42 @@ pub fn receive(fd: std.os.Fd, mut buf: Vec<u8>, max: u64) needs { std.os.Libc } 
         let n = buf.read_from_fd_upto(fd, size - buf.len()) catch { std.os.Errno { code } => fail .Os { code } }
         if n == 0 { fail .Message { kind: .UnexpectedEof, text: "failed to fill whole buffer" } }
     }
+}
+
+/// Messages from a socket whose other end sends several at a time: one read takes what is there.
+/// Nobody else may read the socket.
+@derive(Default)
+pub struct Inbox { buf: Vec<u8> = [], at: u64 = 0 }
+
+const INBOX: u64 = 32 << 10
+
+/// [`receive`], from what an earlier read took and then from `fd`.
+pub fn Inbox.receive(mut b: Inbox, fd: std.os.Fd, mut out: Vec<u8>, max: u64) needs { std.os.Libc } fails { Error } {
+    while b.buf.len() - b.at < 4 { b.fill(fd)? }
+    let size = std.bytes.load_u32_le(b.buf, b.at).to_u64()
+    if size > max { fail invalid() }
+    b.at += 4
+    out.clear()
+    out.reserve(size)
+    let here = std.num.min(size, b.buf.len() - b.at)
+    out.push_bytes(b.buf.view_of()[b.at..b.at + here])
+    b.at += here
+    while out.len() < size {
+        let n = out.read_from_fd_upto(fd, size - out.len()) catch { std.os.Errno { code } => fail .Os { code } }
+        if n == 0 { fail .Message { kind: .UnexpectedEof, text: "failed to fill whole buffer" } }
+    }
+}
+
+/// Reads more behind the fewer than four bytes that are left.
+priv fn Inbox.fill(mut b: Inbox, fd: std.os.Fd) needs { std.os.Libc } fails { Error } {
+    if b.at > 0 {
+        let left = b.buf.slice(b.at, b.buf.len())
+        b.buf.clear()
+        b.buf.push_bytes(left)
+        b.at = 0
+    }
+    let n = b.buf.read_from_fd_upto(fd, INBOX - b.buf.len()) catch { std.os.Errno { code } => fail .Os { code } }
+    if n == 0 { fail .Message { kind: .UnexpectedEof, text: "failed to fill whole buffer" } }
 }
 
 pub fn number(mut buf: Vec<u8>, n: u32) { buf.push_u32_le(n) }
@@ -254,7 +305,7 @@ test "messages round trip and refuse what is short, long or not text" {
 }
 
 test "frames pass a socket and respect the limit" {
-    provide { std.os.Libc } {
+    provide { std.os.Libc, server.local.unix.Sys } {
         let (a, b) = std.os.unix_pair()?
         defer std.os.close_quiet(move a)
         defer std.os.close_quiet(move b)
@@ -271,6 +322,39 @@ test "frames pass a socket and respect the limit" {
         let left: [u8; 9] = [0; 9]
         let short = try read_exact(b, mut left)
         assert short is .Err(e) && e.kind() == .UnexpectedEof && std.text.show(e) == "failed to fill whole buffer"
+    }
+}
+
+test "an inbox reads messages that came together, in parts or larger than it" {
+    provide { std.os.Libc, server.local.unix.Sys } {
+        let (a, b) = std.os.unix_pair()?
+        defer std.os.close_quiet(move a)
+        defer std.os.close_quiet(move b)
+        let inbox = Inbox {}
+        let buf: Vec<u8> = []
+        let out: Vec<u8> = []
+        framed(mut out, b"one")
+        framed(mut out, b"")
+        framed(mut out, b"three")
+        write_both(a, out, b"\x04\0")?
+        inbox.receive(b, mut buf, 5)?
+        assert buf == b"one"
+        inbox.receive(b, mut buf, 5)?
+        assert buf.is_empty()
+        inbox.receive(b, mut buf, 5)?
+        assert buf == b"three" && inbox.buf.len() - inbox.at == 2
+        write_all(a, b"\0\0four")?
+        inbox.receive(b, mut buf, 5)?
+        assert buf == b"four"
+        let large: Vec<u8> = Vec.filled(INBOX * 2, 7)
+        send(a, large)?
+        send(a, b"next")?
+        inbox.receive(b, mut buf, INBOX * 2)?
+        assert buf == large
+        assert (try inbox.receive(b, mut buf, 3)) is .Err(e) && e == invalid()
+        std.os.shutdown_write(a)?
+        inbox.at = inbox.buf.len()
+        assert (try inbox.receive(b, mut buf, 3)) is .Err(e) && e.kind() == .UnexpectedEof
     }
 }
 

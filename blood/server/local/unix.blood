@@ -12,6 +12,8 @@ pub shareable extern service Sys {
     fn setsockopt(fd: i32, level: i32, name: i32, value: Timeval, len: u32) -> i32 fails { std.os.Errno } = "setsockopt";
     fn waitpid(pid: i32, mut status: i32, options: i32) -> i32 fails { std.os.Errno } = "waitpid";
     fn spawn(argv: [u8], disclaim: i32, mut pid: i32, mut out: i32) -> i32 = "termy_server_spawn";
+    /// One `writev`: the number of bytes written.
+    fn write_both(fd: i32, head: [u8], body: [u8]) -> i64 fails { std.os.Errno } = "termy_server_write_both";
 }
 
 const SO_RCVTIMEO: i32 = if std.os.linux() { 20 } else { 0x1006 }

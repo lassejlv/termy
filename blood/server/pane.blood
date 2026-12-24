@@ -14,14 +14,57 @@ pub struct Pane {
     return_to: Option<u32> = .None,
     readers: u64 = 0,
     cwd: Option<str>,
-    changes: std.sync.Shared<std.sync.Mutex<Changes>>,
+    feed: std.sync.Shared<std.sync.Mutex<Feed>>,
     /// The `std.hot` boxes of the session's two callbacks.
     wake: u64,
     record: u64,
 }
 
 /// What the wake callback of a session captures.
-struct Wake { signals: std.sync.Sink<server.host.Signal>, id: u32 }
+struct Wake { signals: std.sync.Sink<server.host.Signal>, id: u32, feed: std.sync.Shared<std.sync.Mutex<Feed>> }
+
+/// Where a pane's output goes: `Pane` and the session's callbacks share it.
+struct Feed {
+    changes: Changes = Changes {},
+    /// The window that took the last frame and its wake-up. Output wakes it without the main thread,
+    /// until `Pane.stop`, which every change of a pane's window goes through.
+    viewer: Option<Viewer> = .None,
+    /// A `ctl wait` looks at every change. Its answer must not depend on a window that may hang.
+    watched: bool = false,
+    /// The program has ended, which the main thread acts on.
+    ended: bool = false,
+}
+
+struct Viewer { id: u32, notify: std.sync.Sink<()> }
+
+priv fn Feed.leave(mut f: Feed) {
+    if move std.mem.replace(mut f.viewer, .None) is .Some(old) {
+        let Viewer { notify, .. } = move old
+        std.sync.Sink.release(move notify)
+    }
+}
+
+/// Wakes the window. False when the main thread has to look.
+priv fn Feed.wake(f: Feed) -> bool {
+    if f.watched || f.ended { return false }
+    let .Some(v) = f.viewer else { return false }
+    match v.notify.try_send(()) {
+        .Err(.Closed { .. }) => false,
+        _ => true,
+    }
+}
+
+priv fn release_feed(move f: std.sync.Shared<std.sync.Mutex<Feed>>) {
+    std.sync.Shared.release_with<std.sync.Mutex<Feed>>(move f) { move m =>
+        let f = std.sync.Mutex.into_inner(move m)
+        f.leave()
+        let Feed { viewer, .. } = move f
+        if move viewer is .Some(v) {
+            let Viewer { notify, .. } = move v
+            std.sync.Sink.release(move notify)
+        }
+    }
+}
 
 pub extern service Symbols {
     @c_symbol("termy_server_output") fn output() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
@@ -30,7 +73,7 @@ pub extern service Symbols {
 
 @c_fn("termy_server_output")
 pub fn on_output(data: Option<std.ffi.Ptr<u8>>) {
-    std.hot.with_box<Wake, ()>(engine.callback.handle(data)) { w => { let _ = w.signals.send(.Output(w.id)) } }
+    std.hot.with_box<Wake, ()>(engine.callback.handle(data)) { w => w.fire() }
 }
 
 /// The session's observer, under the terminal lock.
@@ -39,30 +82,40 @@ pub fn on_update(data: Option<std.ffi.Ptr<u8>>, kind: u32, cols: u16, rows: u16,
     see(engine.callback.handle(data), engine.session.Update.from_parts(kind, cols, rows, bytes))
 }
 
+priv fn Wake.fire(w: Wake) {
+    let direct = std.sync.Shared.with_mutex(w.feed) { mut f => f.wake() }
+    if !direct { let _ = w.signals.send(.Output(w.id)) }
+}
+
 priv fn see(data: u64, update: engine.session.Update) {
-    std.hot.with_box<std.sync.Shared<std.sync.Mutex<Changes>>, ()>(data) { changes => record(changes, update) }
+    std.hot.with_box<std.sync.Shared<std.sync.Mutex<Feed>>, ()>(data) { feed => record(feed, update) }
 }
 
-priv fn record(changes: std.sync.Shared<std.sync.Mutex<Changes>>, update: engine.session.Update) {
-    std.sync.Shared.with_mutex(changes) { mut c => c.record(update) }
+priv fn record(feed: std.sync.Shared<std.sync.Mutex<Feed>>, update: engine.session.Update) {
+    std.sync.Shared.with_mutex(feed) { mut f => f.record(update) }
 }
 
-priv fn boxed_wake(move signals: std.sync.Sink<server.host.Signal>, id: u32) -> u64 {
-    match move std.hot.try_box_new_shared(move Wake { signals: move signals, id }) {
+priv fn Feed.record(mut f: Feed, update: engine.session.Update) {
+    if update is .Exited { f.ended = true } else { f.changes.record(update) }
+}
+
+priv fn boxed_wake(move signals: std.sync.Sink<server.host.Signal>, id: u32, move feed: std.sync.Shared<std.sync.Mutex<Feed>>) -> u64 {
+    match move std.hot.try_box_new_shared(move Wake { signals: move signals, id, feed: move feed }) {
         .Ok(handle) => handle,
         .Err(w) => { release_wake(move w); 0 }
     }
 }
 
 priv fn release_wake(move w: Wake) {
-    let Wake { signals, .. } = move w
+    let Wake { signals, feed, .. } = move w
     std.sync.Sink.release(move signals)
+    release_feed(move feed)
 }
 
-priv fn boxed_changes(move changes: std.sync.Shared<std.sync.Mutex<Changes>>) -> u64 {
-    match move std.hot.try_box_new_shared(move changes) {
+priv fn boxed_feed(move feed: std.sync.Shared<std.sync.Mutex<Feed>>) -> u64 {
+    match move std.hot.try_box_new_shared(move feed) {
         .Ok(handle) => handle,
-        .Err(c) => { std.sync.Shared.release_mutex(move c); 0 }
+        .Err(f) => { release_feed(move f); 0 }
     }
 }
 
@@ -87,9 +140,9 @@ pub fn Pane.spawn(
     options.pty.env.push(("TERMY_SESSION", "s$session"))
     options.pty.env.push(("TERMY_TAB", "t$tab"))
     options.pty.env.push(("TERMY_PANE", "p$id"))
-    let changes = std.sync.Shared.new_mutex(Changes {})
-    let wake = boxed_wake(signals.share(), id)
-    let record = boxed_changes(changes.share())
+    let feed = std.sync.Shared.new_mutex(move Feed {})
+    let wake = boxed_wake(signals.share(), id, move feed.share())
+    let record = boxed_feed(move feed.share())
     let started = try engine.session.Session.spawn_observed(
         move options,
         engine.callback.Callback { f: Symbols.output(), data: wake },
@@ -99,8 +152,8 @@ pub fn Pane.spawn(
         .Ok(process) => move process,
         .Err(e) => {
             release_wake(move std.hot.box_into_inner<Wake>(wake))
-            std.sync.Shared.release_mutex(move std.hot.box_into_inner<std.sync.Shared<std.sync.Mutex<Changes>>>(record))
-            std.sync.Shared.release_mutex(move changes)
+            release_feed(move std.hot.box_into_inner<std.sync.Shared<std.sync.Mutex<Feed>>>(record))
+            release_feed(move feed)
             fail spawn_failed(e.code)
         }
     }
@@ -118,7 +171,7 @@ pub fn Pane.spawn(
         keep: open.keep,
         explicit_command: !open.command.is_empty(),
         cwd,
-        changes: move changes,
+        feed: move feed,
         wake,
         record,
     }
@@ -130,11 +183,11 @@ priv fn spawn_failed(code: i32) -> server.output.Failure {
 
 /// Ends the session, then frees what its callbacks used: neither runs any more.
 pub fn Pane.close(move p: Pane) needs { server.host.Host } {
-    let Pane { process, changes, wake, record, .. } = move p
+    let Pane { process, feed, wake, record, .. } = move p
     process.close()
     release_wake(move std.hot.box_into_inner<Wake>(wake))
-    std.sync.Shared.release_mutex(move std.hot.box_into_inner<std.sync.Shared<std.sync.Mutex<Changes>>>(record))
-    std.sync.Shared.release_mutex(move changes)
+    release_feed(move std.hot.box_into_inner<std.sync.Shared<std.sync.Mutex<Feed>>>(record))
+    release_feed(move feed)
 }
 
 pub fn Pane.directory(p: Pane) -> Option<str> needs { std.os.Libc } {
@@ -172,13 +225,34 @@ priv fn Pane.unwatch_locked(p: Pane, mut terminal: engine.terminal.Terminal) {
 }
 
 /// The next frame starts from a checkpoint. Call it under the terminal lock.
-pub fn Pane.stop(p: Pane) { std.sync.Shared.with_mutex(p.changes) { mut c => c.stop() } }
+pub fn Pane.stop(p: Pane) {
+    std.sync.Shared.with_mutex(p.feed) { mut f =>
+        f.changes.stop()
+        f.leave()
+    }
+}
 
-pub fn Pane.pending(p: Pane) -> bool { std.sync.Shared.with_mutex(p.changes) { mut c => c.pending() } }
+/// Whether there is something to send to a window.
+pub fn Pane.pending(p: Pane) -> bool { std.sync.Shared.with_mutex(p.feed) { mut f => f.changes.pending() } }
 
-/// `Changes.take` under the terminal lock.
-pub fn Pane.take(p: Pane, terminal: engine.terminal.Terminal, mut out: Vec<u8>) -> bool {
-    std.sync.Shared.with_mutex(p.changes) { mut c => c.take(terminal, mut out) }
+/// A `ctl wait` starts or stops looking at the pane.
+pub fn Pane.watch(p: Pane, on: bool) { std.sync.Shared.with_mutex(p.feed) { mut f => f.watched = on } }
+
+/// `Changes.take` for window `viewer`, which later output wakes by `notify`. Under the terminal lock.
+pub fn Pane.take(p: Pane, terminal: engine.terminal.Terminal, mut out: Vec<u8>, viewer: u32, notify: std.sync.Sink<()>) -> bool {
+    std.sync.Shared.with_mutex(p.feed) { mut f =>
+        f.adopt(viewer, notify)
+        f.changes.take(terminal, mut out)
+    }
+}
+
+priv fn Feed.adopt(mut f: Feed, id: u32, notify: std.sync.Sink<()>) {
+    if f.viewer is .Some(v) && v.id == id { return }
+    f.leave()
+    if move std.mem.replace(mut f.viewer, .Some(move Viewer { id, notify: notify.share() })) is .Some(old) {
+        let Viewer { notify, .. } = move old
+        std.sync.Sink.release(move notify)
+    }
 }
 
 pub fn Pane.history_limit(mut p: Pane, lines: u64) needs { std.os.Libc } {
@@ -191,10 +265,10 @@ pub fn Pane.history_limit(mut p: Pane, lines: u64) needs { std.os.Libc } {
 }
 
 priv fn Pane.limited(p: Pane, lines: u64) {
-    std.sync.Shared.with_mutex(p.changes) { mut c =>
-        if c.room(8) {
-            server.wire.number(mut c.bytes, server.wire.HISTORY)
-            server.wire.number(mut c.bytes, lines.to_u32())
+    std.sync.Shared.with_mutex(p.feed) { mut f =>
+        if f.changes.room(8) {
+            server.wire.number(mut f.changes.bytes, server.wire.HISTORY)
+            server.wire.number(mut f.changes.bytes, lines.to_u32())
         }
     }
 }
@@ -226,7 +300,8 @@ pub struct Changes {
     watching: bool = false,
     burst: bool = false,
     bytes: Vec<u8> = [],
-    /// How many bytes may wait: what Rust reads back as the buffer's capacity.
+    /// How many bytes may wait: what Rust reads back as the buffer's capacity. The buffer grows to
+    /// it as needed.
     limit: u64 = 0,
 }
 
@@ -255,6 +330,7 @@ priv fn Changes.record(mut c: Changes, update: engine.session.Update) {
         .Flush => if c.room(8) { c.bytes.push_u64_le(0) },
         .Compact => if c.room(4) { server.wire.number(mut c.bytes, server.wire.COMPACT) },
         .Checkpoint => c.watching = false,
+        .Exited => {}
     }
 }
 
@@ -266,18 +342,14 @@ pub fn Changes.pending(c: Changes) -> bool { !c.watching || !c.bytes.is_empty() 
 /// checkpoint.
 pub fn Changes.take(mut c: Changes, terminal: engine.terminal.Terminal, mut out: Vec<u8>) -> bool {
     let capacity: u64 = if c.burst { server.wire.DELTA_LIMIT } else { 128 * 1024 + 16 }
+    c.limit = capacity
     if !c.watching {
         c.bytes.clear()
-        c.bytes.reserve(capacity)
-        c.limit = capacity
         out = terminal.encode_snapshot()
         c.watching = true
         return true
     }
     out.clear()
-    if out.cap() > server.wire.DELTA_LIMIT { out = Vec.new() }
-    out.reserve(capacity)
-    c.limit = capacity
     std.mem.swap(mut out, mut c.bytes)
     false
 }
@@ -303,4 +375,31 @@ test "a backlog becomes a checkpoint and later bursts get more room" {
     assert !c.take(t, mut out) && out.len() == 2 * (4 + (100 << 10))
     c.record(.Checkpoint)
     assert c.take(t, mut out)
+}
+
+test "output wakes the window itself but for what the main thread must see" {
+    let wakes = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move wakes)
+    let notify = wakes.sink()
+    defer std.sync.Sink.release(move notify)
+    let f = Feed {}
+    let before = f.wake()
+    f.adopt(1, notify)
+    f.adopt(1, notify)
+    let (first, again, seen) = (f.wake(), f.wake(), wakes.try_recv() is .Ok(_))
+    f.watched = true
+    let watched = f.wake()
+    f.watched = false
+    f.record(.Exited)
+    let ended = f.wake()
+    f.ended = false
+    f.leave()
+    let left = f.wake()
+    let Feed { viewer, .. } = move f
+    if move viewer is .Some(v) {
+        let Viewer { notify, .. } = move v
+        std.sync.Sink.release(move notify)
+    }
+    assert !before && first && again && seen && !watched && !ended && !left
+    assert wakes.try_recv() is .Err(_)
 }

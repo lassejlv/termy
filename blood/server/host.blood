@@ -220,7 +220,16 @@ priv fn deadline(host: Server) -> Option<engine.time.Instant> { host.world.with 
 
 priv fn run(host: std.sync.Shared<Server>, receive: std.sync.Channel<Signal>, mut workspace: server.recovery.Writer) -> End needs { Host } {
     let deadline = host.with { s => deadline(s) }
+    // Signals that were there at the last count, and how often there were new ones after them.
+    let known: u64 = 0
+    let stream: u64 = 0
     loop {
+        if known > 0 { known -= 1 } else {
+            known = receive.len()
+            stream = if known > 0 { stream + 1 } else { 0 }
+            // Panes no window shows: a look a millisecond is enough for output that keeps coming.
+            if stream > 1 { server.local.unix.sleep(1) }
+        }
         let signal: Signal = .IdleChanged
         if deadline is .Some(end) {
             if receive.recv_timeout(end.since(engine.time.Instant.now())) is .Ok(got) { signal = got.clone() }
@@ -631,6 +640,7 @@ priv fn Server.reserve(s: Server, mut w: server.model.World, request: server.com
     if !empty {
         let at = w.pane_at(id)
         w.panes[at].readers += 1
+        w.panes[at].watch(true)
     }
     id
 }
@@ -638,6 +648,7 @@ priv fn Server.reserve(s: Server, mut w: server.model.World, request: server.com
 priv fn unreserve(mut w: server.model.World, id: u32) needs { Host } {
     let .Some(at) = w.pane_index(id) else { return }
     w.panes[at].readers -= 1
+    w.panes[at].watch(w.panes[at].readers > 0)
     if w.panes[at].readers > 0 || w.panes[at].process.is_alive() || w.panes[at].keep { return }
     if (try w.find(.None, .Some(id))) is .Ok(place) { w.close(.Pane, place) }
 }

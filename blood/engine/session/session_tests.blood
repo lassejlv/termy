@@ -87,6 +87,7 @@ pub fn on_update(data: Option<std.ffi.Ptr<u8>>, kind: u32, cols: u16, rows: u16,
         .Flush => add(handle, "<flush>"),
         .Compact => add(handle, "<compact>"),
         .Checkpoint => add(handle, "<checkpoint>"),
+        .Exited => {}
     }
 }
 

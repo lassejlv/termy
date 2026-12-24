@@ -311,7 +311,7 @@ pub fn monitor_thread(state: u64) {
 
 priv fn cancel(s: server.host.Server, cancelled: std.sync.Shared<std.sync.Atomic<bool>>) { cancelled.with { c => s.cancel(c) } }
 
-pub fn respond(socket: std.os.Fd, reply: server.output.Reply) needs { std.os.Libc } fails { server.wire.Error } {
+pub fn respond(socket: std.os.Fd, reply: server.output.Reply) needs { std.os.Libc, server.local.unix.Sys } fails { server.wire.Error } {
     server.wire.write_all(socket, [if reply.failed { 1 } else { 0 }, reply.exit])?
     server.wire.send(socket, reply.text)?
 }

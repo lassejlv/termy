@@ -1,11 +1,14 @@
-/* What is one for the whole process: which build it started from, and how its heap behaves. */
+/* What is one for the whole process: which build it started from, and how its heap behaves. And one
+ * system call. */
 #ifdef __linux__
 #include <malloc.h>
 #endif
+#include <errno.h>
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/uio.h>
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t build[64];
@@ -37,4 +40,12 @@ void termy_server_give_memory_back(void) {
 #ifdef __GLIBC__
   mallopt(M_TRIM_THRESHOLD, 1 << 20);
 #endif
+}
+
+int64_t termy_server_write_both(int32_t fd, const uint8_t *head, size_t head_len, const uint8_t *body, size_t body_len) {
+  struct iovec parts[2] = {{(void *)(uintptr_t)head, head_len}, {(void *)(uintptr_t)body, body_len}};
+  ssize_t n;
+  do n = writev(fd, parts, 2);
+  while (n < 0 && errno == EINTR);
+  return n;
 }

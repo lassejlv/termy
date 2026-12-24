@@ -189,7 +189,7 @@ priv fn attach(mut w: server.model.World, move viewer: server.model.Viewer, laun
 }
 
 /// Lets a client of another engine version try a checkpoint before anything changes.
-priv fn offer_checkpoint(socket: std.os.Fd, version: u32) needs { std.os.Libc } fails { server.wire.Error } {
+priv fn offer_checkpoint(socket: std.os.Fd, version: u32) needs { std.os.Libc, server.local.unix.Sys } fails { server.wire.Error } {
     if version == engine.snapshot.SNAPSHOT_VERSION {
         server.wire.send(socket, [])?
         return
@@ -241,7 +241,16 @@ pub fn display_thread(state: u64) {
 /// Writes frames until the window is gone. False when the socket is.
 priv fn show(d: Display) -> bool needs { server.host.Host } {
     let frame = server.frame.Frame {}
-    while (try d.changes.recv()).ok().is_some() {
+    let stream: u64 = 0
+    loop {
+        // One frame a millisecond is more than a window draws, so the third in a row waits for more.
+        if d.changes.try_recv() is .Ok(_) {
+            stream += 1
+            if stream > 1 { server.local.unix.sleep(1) }
+        } else {
+            stream = 0
+            if (try d.changes.recv()).ok().is_none() { break }
+        }
         if !d.host.with({ s => ready(s, mut frame, d.viewer) }) { break }
         if (try frame.send(d.writer)) is .Err(_) { return false }
     }
@@ -255,7 +264,7 @@ priv fn ready(host: server.host.Server, mut frame: server.frame.Frame, viewer: u
 /// What an attaching window asked for.
 struct Attachment { launch: Launch, caller: str, search_path: Option<str>, controls: bool }
 
-priv fn read_attachment(socket: std.os.Fd, move request: server.wire.Reader) -> Attachment needs { std.os.Libc } fails { server.wire.Error } {
+priv fn read_attachment(socket: std.os.Fd, move request: server.wire.Reader) -> Attachment needs { std.os.Libc, server.local.unix.Sys } fails { server.wire.Error } {
     let request = move request
     offer_checkpoint(socket, request.number()?)?
     let cols = request.short()?
@@ -320,8 +329,9 @@ pub fn serve(socket: std.os.Fd, move request: server.wire.Reader, host: std.sync
         }
     }
     if started {
+        let inbox = server.wire.Inbox {}
         let buf: Vec<u8> = []
-        while (try server.wire.receive(socket, mut buf, MAX_WRITE + 16)) is .Ok(_) {
+        while (try inbox.receive(socket, mut buf, MAX_WRITE + 16)) is .Ok(_) {
             let message = server.wire.Reader { data: std.mem.take(mut buf) }
             if !host.with({ s => take_input(s, id, mut message) }) { break }
             buf = std.mem.take(mut message.data)
@@ -641,7 +651,7 @@ priv fn Window.shown(mut w: Window, view: View) -> (Option<u32>, bool) {
 
 pub fn Client.legacy(c: Client) -> bool { std.hot.with_box<Window, bool>(c.handle) { w => w.legacy } }
 
-priv fn Window.send(w: Window, move data: Vec<u8>) -> bool { w.input.with { o => o.send(data.clone()) } }
+priv fn Window.send(w: Window, data: [u8]) -> bool { w.input.with { o => o.post(data) } }
 
 priv fn Window.tab_request(w: Window) -> Vec<u8> {
     let out: Vec<u8> = [TAB]
@@ -828,6 +838,8 @@ struct Outbox {
 
 struct Pending {
     socket: Option<std.os.Fd> = .None,
+    /// The writing thread has nothing to do, so a message may go out without it.
+    idle: bool = false,
     queue: Vec<Vec<u8>> = [],
     /// Where the queue starts: what is before has been taken.
     head: u64 = 0,
@@ -882,10 +894,36 @@ priv fn Outbox.take_error(o: Outbox) -> Option<str> { o.pending.with { mut p => 
 
 priv fn Outbox.refuse(o: Outbox, why: str) { o.pending.with { mut p => p.error = .Some(why.clone()) } }
 
-priv fn Outbox.send(o: Outbox, move data: Vec<u8>) -> bool {
-    let sent = o.pending.with { mut p => p.push(data.clone()) }
+/// Has the thread write `data`, unless too much waits.
+priv fn Outbox.post(o: Outbox, data: [u8]) -> bool {
+    let sent = o.pending.with { mut p => p.push(data.to_vec()) }
     if sent { let _ = o.ready.try_send(()) }
     sent
+}
+
+/// Writes `data` at once when that can't block, else as [`Outbox.post`].
+priv fn Outbox.send(o: Outbox, data: [u8]) -> bool needs { std.os.Libc } {
+    if o.pending.with({ mut p => p.write(data) }) { true } else { o.post(data) }
+}
+
+/// The largest message written without the thread: a socket that polls as writable has room for it,
+/// on macOS for 2048 bytes.
+const DIRECT: u64 = 2000
+
+/// Writes a short message when nothing waits before it and the socket has room: the thread would
+/// only add its wake-up to every key.
+priv fn Pending.write(p: Pending, data: [u8]) -> bool needs { std.os.Libc } {
+    if !p.idle || p.closed || p.head != p.queue.len() || data.len() > DIRECT { return false }
+    let .Some(socket) = p.socket else { return false }
+    if !writable(socket) { return false }
+    let message: Vec<u8> = Vec.with_capacity(data.len() + 4)
+    server.wire.framed(mut message, data)
+    (try server.wire.write_all(socket, message)) is .Ok(_)
+}
+
+priv fn writable(socket: std.os.Fd) -> bool needs { std.os.Libc } {
+    let fds = std.os.poll_batch(socket.borrow().raw_fd(), std.os.POLLOUT)
+    (std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 0) ?? 0) == 1 && fds.items[0].revents == std.os.POLLOUT
 }
 
 priv fn Pending.push(mut p: Pending, move data: Vec<u8>) -> bool {
@@ -923,10 +961,16 @@ priv fn Pending.pop(mut p: Pending) -> Option<Vec<u8>> {
 /// The next message, or none once the window let go.
 priv fn Outbox.next(o: Outbox) -> Option<Vec<u8>> {
     loop {
-        let (data, closed) = o.pending.with { mut p => (p.pop(), p.closed) }
+        let (data, closed) = o.pending.with { mut p => p.next() }
         if data.is_some() || closed { return data }
         if (try o.ready.recv()) is .Err(_) { return .None }
     }
+}
+
+priv fn Pending.next(mut p: Pending) -> (Option<Vec<u8>>, bool) {
+    let data = p.pop()
+    p.idle = data.is_none()
+    (data, p.closed)
 }
 
 /// A live, addressable terminal. Writes always target this ID, never a mutable index. A
@@ -995,7 +1039,7 @@ priv fn RemotePane.send(p: RemotePane, tag: u8, payload: [u8]) needs { std.os.Li
     buf.push(tag)
     server.wire.number(mut buf, p.id)
     buf.push_bytes(payload)
-    let _ = link.input.with { o => o.send(buf.clone()) }
+    let _ = link.input.with { o => o.send(buf) }
 }
 
 pub fn RemotePane.write(p: RemotePane, bytes: [u8]) needs { std.os.Libc } { if !bytes.is_empty() { p.send(DATA, bytes) } }
@@ -1034,7 +1078,7 @@ struct Offer { socket: std.os.Fd, done: std.sync.Shared<std.sync.Channel<bool>> 
 @c_fn("termy_server_test_offer")
 pub fn offer_thread(state: u64) {
     let Offer { socket, done } = std.hot.box_into_inner<Offer>(state)
-    provide { std.os.Libc } {
+    provide { std.os.Libc, server.local.unix.Sys } {
         let taken = (try offer_checkpoint(socket, engine.snapshot.SNAPSHOT_VERSION + 1)) is .Ok(_)
         done.with { c => { let _ = c.send(taken) } }
         std.os.close_quiet(move socket)
@@ -1071,7 +1115,7 @@ test "a version difference uses the public decoder before attach" {
 }
 
 test "a reader rejects an unknown checkpoint without acknowledging it" {
-    provide { std.os.Libc } {
+    provide { std.os.Libc, server.local.unix.Sys } {
         let (host, client) = std.os.unix_pair()?
         defer std.os.close_quiet(move host)
         defer std.os.close_quiet(move client)
@@ -1093,6 +1137,26 @@ test "input queues merge sizes and refuse floods" {
     let Pending { socket, .. } = move p
     assert socket.is_none()
     provide { std.os.Libc } { if move socket is .Some(s) { std.os.close_quiet(move s) } }
+}
+
+test "a short message skips the thread only when nothing waits before it" {
+    provide { std.os.Libc } {
+        let (a, b) = std.os.unix_pair()?
+        defer std.os.close_quiet(move b)
+        let p = Pending { socket: .Some(move a) }
+        let early = p.write(b"early")
+        let idle = p.next().0.is_none() && p.idle
+        let written = p.write(b"\x01key") && !p.write(Vec.filled(DIRECT + 1, DATA))
+        let queued = p.push([DATA, 'x']) && !p.write(b"\x01late")
+        let busy = p.next().0 == .Some([DATA, 'x']) && !p.write(b"\x01late")
+        let buf: Vec<u8> = []
+        let got = try server.wire.receive(b, mut buf, 16)
+        let Pending { socket, .. } = move p
+        if move socket is .Some(s) { std.os.close_quiet(move s) }
+        assert !early && idle && written && queued && busy
+        assert got is .Ok(_) && buf == b"\x01key"
+        assert (try server.wire.read_byte(b)) is .Err(e) && e.kind() == .UnexpectedEof
+    }
 }
 
 test "a launch survives the wire" {
