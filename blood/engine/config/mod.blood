@@ -1,0 +1,331 @@
+/// User configuration, loaded from a TOML file. Unknown keys and invalid values produce
+/// warnings and keep their defaults; only syntax errors fail a parse.
+///
+/// The parser is `engine.config.toml`; [`prettify`], [`Theme.named`], [`theme_names`], `watch`
+/// and the section types live in the files beside this one.
+namespace engine.config
+
+/// `engine.image.DEFAULT_IMAGE_MEMORY`.
+const DEFAULT_IMAGE_MEMORY: u64 = 320 << 20
+
+@derive(Eq, Show, Default)
+pub struct Config {
+    general: GeneralConfig = GeneralConfig {},
+    font: FontConfig = FontConfig {},
+    window: WindowConfig = WindowConfig {},
+    cursor: CursorConfig = CursorConfig {},
+    keyboard: KeyboardConfig = KeyboardConfig {},
+    scrollback: ScrollbackConfig = ScrollbackConfig {},
+    images: ImagesConfig = ImagesConfig {},
+    terminal: TerminalConfig = TerminalConfig {},
+    selection: SelectionConfig = SelectionConfig {},
+    shell: ShellConfig = ShellConfig {},
+    /// `[clipboard]`: OSC 52 `read = "ask" | "allow" | "deny"`, `write = "allow" | "deny"`.
+    clipboard: engine.terminal.ClipboardPolicy = engine.terminal.ClipboardPolicy { read: .Ask, write: true },
+    /// `[security]`: which risky escape sequences programs may use.
+    security: engine.terminal.SecurityPolicy = engine.terminal.SecurityPolicy {},
+    /// The theme, or the dark one when `[theme] name` gives a light and a dark theme.
+    theme: Theme,
+    /// The theme for a light system appearance, when `[theme] name` gives one.
+    light_theme: Option<Theme> = .None,
+    keybindings: Keybindings,
+    tabs: TabsConfig = TabsConfig {},
+    mouse: MouseConfig = MouseConfig {},
+    links: LinksConfig = LinksConfig {},
+}
+
+@derive(Eq, Show, Default)
+pub struct FontConfig {
+    family: str = DEFAULT_FONT_FAMILY,
+    /// Points, 1–200.
+    size: f32 = 14.0,
+    /// Multiple of the font's natural line height, 0.5–3.
+    line_height: f32 = 1.4,
+    /// Draw Nerd Font icons (Private Use Area) with the app's bundled symbol font when no
+    /// installed font has them.
+    builtin_symbols: bool = true,
+    /// The font of the tab bar and other window chrome (not the terminal cells).
+    ui_family: str = DEFAULT_UI_FONT_FAMILY,
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct WindowConfig {
+    padding: Padding = Padding { x: 12, y: 8 },
+    /// 0 (transparent) – 1 (opaque).
+    opacity: f32 = 1.0,
+    /// The platform blurs the desktop behind the window, under a frost of the background
+    /// (`blur` asks for the same). Off by default: the window is opaque unless configured.
+    translucent: bool = false,
+    tab_bar: TabBar = .Auto,
+    /// How the panes without focus step back from the focused one (Termy's previous four
+    /// styles), and how strongly: 0 – 2.
+    pane_focus_effect: PaneFocusEffect = .SoftSpotlight,
+    pane_focus_strength: f32 = 0.6,
+    /// The first window's size in logical pixels, before a size was remembered.
+    width: f32 = 1280.0,
+    height: f32 = 820.0,
+    /// `opacity` applies to cells with their own background color too.
+    opacity_cells: bool = false,
+    /// Blur what shows through a translucent window (vibrancy on macOS).
+    blur: bool = false,
+    /// More contrast on the window chrome (tab bar, notices).
+    chrome_contrast: bool = false,
+    show_termy_in_titlebar: bool = true,
+    /// Progress bars (OSC 9;4) in the tab and the Dock.
+    progress_indicator: bool = true,
+    scrollbar_visibility: ScrollbarVisibility = .OnScroll,
+    scrollbar_style: ScrollbarStyle = .Neutral,
+}
+
+/// When the window shows its tab bar.
+@derive(Copy, Eq, Show)
+pub enum TabBar {
+    /// With two tabs or more.
+    Auto,
+    Always,
+    Never,
+}
+
+/// Space between the window edge and the cell grid, in logical pixels.
+@derive(Copy, Eq, Show)
+pub struct Padding {
+    x: u16,
+    y: u16,
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct CursorConfig {
+    shape: engine.terminal.CursorShape = .Block,
+    blink: bool = true,
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct KeyboardConfig {
+    option_as_alt: OptionAsAlt = .None,
+}
+
+/// macOS: which Option keys act as Alt (Meta) instead of typing the characters the layout
+/// gives them. Other platforms ignore it.
+@derive(Copy, Eq, Show, Default)
+pub enum OptionAsAlt {
+    @std.Default(default) None,
+    Left,
+    Right,
+    Both,
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct ScrollbackConfig {
+    /// Lines kept above the screen, at most [`MAX_SCROLLBACK`].
+    lines: u64 = 10_000,
+    /// The smaller history of a tab that is not shown; `None` keeps `lines`.
+    inactive_tab_lines: Option<u64> = .Some(250),
+}
+
+pub const MAX_SCROLLBACK: u64 = 100_000
+
+@derive(Copy, Eq, Show, Default)
+pub struct ImagesConfig {
+    /// Most bytes a terminal's inline images may hold
+    /// ([`engine.terminal.TerminalOptions.image_memory_limit`]); the file gives MiB, 0 turns images off.
+    memory_limit: u64 = DEFAULT_IMAGE_MEMORY,
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct TerminalConfig {
+    /// `bidi = "implicit"`: right-to-left text is laid out for display
+    /// ([`engine.terminal.Terminal.visual_row`]); `"off"` shows every row as stored.
+    bidi: bool = true,
+    /// `utf8`: UTF-8 input (default); off, 8-bit C1 controls and Latin-1, as xterm without
+    /// UTF-8 ([`engine.terminal.Terminal.set_utf8`]).
+    utf8: bool = true,
+}
+
+/// Largest `[images] memory_limit`, in MiB.
+pub const MAX_IMAGE_MEMORY_MIB: u64 = 16_384
+
+@derive(Eq, Show, Default)
+pub struct SelectionConfig {
+    /// Characters besides whitespace that end a word for double-click selection
+    /// ([`engine.terminal.Terminal.set_word_separators`]).
+    word_separators: str = engine.selection.DEFAULT_WORD_SEPARATORS,
+    /// Copy a selection to the clipboard as soon as it is made.
+    copy_on_select: bool = false,
+    /// Show a notice when that happens.
+    copy_on_select_toast: bool = true,
+}
+
+@derive(Eq, Show, Default)
+pub struct ShellConfig {
+    /// `None` runs the user's login shell.
+    program: Option<str> = .None,
+    args: Vec<str> = [],
+    env: Vec<(str, str)> = [],
+    /// `integration = "auto"`: load [`engine.shell_integration`] into bash, zsh and fish.
+    integration: bool = true,
+    /// `integration_cwd`, `integration_title`.
+    integration_features: engine.shell_integration.Features = engine.shell_integration.Features {},
+    /// The directory new sessions start in (`~` expands); `None`: `working_dir_fallback`.
+    working_dir: Option<str> = .None,
+    working_dir_fallback: WorkingDirFallback = DEFAULT_WORKING_DIR_FALLBACK,
+    /// Windows: the shell to run when `program` is unset.
+    windows_shell: WindowsShell = .Auto,
+    /// `TERM` for programs.
+    term: str = "xterm-256color",
+    /// `COLORTERM` for programs; `None` leaves it empty.
+    colorterm: Option<str> = .Some("truecolor"),
+    term_program: TermProgram = .Ghostty,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Theme {
+    foreground: engine.terminal.Rgb,
+    background: engine.terminal.Rgb,
+    cursor: engine.terminal.Rgb,
+    selection: engine.terminal.Rgb,
+    /// ANSI colors 0–15.
+    palette: [engine.terminal.Rgb; 16],
+}
+
+pub fn hex(rgb: u32) -> engine.terminal.Rgb {
+    engine.terminal.Rgb { r: (rgb >> 16).to_u8(), g: (rgb >> 8).to_u8(), b: rgb.to_u8() }
+}
+
+/// Parses `#rrggbb`.
+pub fn parse_color(s: str) -> Option<engine.terminal.Rgb> {
+    if s.len() != 7 || s.byte(0) != '#' { return .None }
+    for i in 1..7u64 { if !std.text.is_ascii_hexdigit(s.byte(i)) { return .None } }
+    parse_hex(s[1..])
+}
+
+/// Hex digits as a color.
+priv fn parse_hex(s: str) -> Option<engine.terminal.Rgb> {
+    if s.is_empty() || s.len() > 6 { return .None }
+    let rgb: u32 = 0
+    for i in 0..s.len() {
+        let b = std.text.ascii_lower(s.byte(i))
+        if !std.text.is_ascii_hexdigit(b) { return .None }
+        rgb = rgb << 4 | (if b <= '9' { b - '0' } else { b - 'a' + 10 }).to_u32()
+    }
+    .Some(hex(rgb))
+}
+
+/// A monospace font every install of the platform has.
+pub const DEFAULT_FONT_FAMILY: str = if std.os.macos() { "Menlo" } else { "monospace" }
+
+/// The window chrome's font: the system UI font on macOS, the terminal font elsewhere.
+pub const DEFAULT_UI_FONT_FAMILY: str = if std.os.macos() { ".SystemUIFont" } else { "monospace" }
+
+/// The terminal's colors under this theme.
+pub fn Theme.terminal_palette(t: Theme) -> engine.terminal.Palette {
+    let palette: engine.terminal.Palette = std.Default.default()
+    palette.foreground = t.foreground
+    palette.background = t.background
+    palette.cursor = .Some(t.cursor)
+    palette.selection_background = .Some(t.selection)
+    for i in 0..16u64 { palette.colors[i] = t.palette[i] }
+    palette
+}
+
+/// Termy's own dark theme.
+impl std.Default for Theme { fn default() -> Self { built_in("termy") } }
+
+/// A theme Termy itself names, `expect("built in")` in Rust.
+pub fn built_in(name: str) -> Theme {
+    let found = Theme.named(name)
+    assert found is .Some(_)
+    found ?? THEMES[0].1
+}
+
+/// A problem that did not stop the config from loading. `pos` is `.None` for file-level issues.
+@derive(Eq)
+pub struct ConfigWarning { pos: Option<engine.config.toml.Pos>, message: str }
+
+impl std.Show for ConfigWarning {
+    fn show(x: Self, mut s: str) {
+        if x.pos is .Some(pos) { s.push("$pos: ") }
+        s.push(x.message)
+    }
+}
+
+@derive(Eq)
+pub enum ConfigError {
+    Io(std.sys.IoError),
+    /// Rust's `io::ErrorKind::InvalidData`.
+    NotUtf8,
+    Parse(engine.config.toml.ParseError),
+}
+
+impl std.Show for ConfigError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Io(e) => s.push("cannot read config: ${io_text(e)}"),
+            .NotUtf8 => s.push("cannot read config: $NOT_UTF8"),
+            .Parse(e) => s.push("invalid config at $e"),
+        }
+    }
+}
+
+pub const NOT_UTF8: str = "stream did not contain valid UTF-8"
+
+/// An error as Rust's `io::Error` prints it. `std` folds EPERM into EACCES.
+pub fn io_text(e: std.sys.IoError) -> str {
+    let code = match e.kind {
+        .NotFound => std.os.ENOENT,
+        .Denied => std.os.EACCES,
+        .Exists => std.os.EEXIST,
+        .NotDir => std.os.ENOTDIR,
+        .IsDir => std.os.EISDIR,
+        .Invalid => std.os.EINVAL,
+        .NotEmpty => std.os.ENOTEMPTY,
+        .TimedOut => std.os.ETIMEDOUT,
+        .BrokenPipe => std.os.EPIPE,
+        .WouldBlock => std.os.EAGAIN,
+        .Other { code } => code,
+        .UnexpectedEof => return "unexpected end of file",
+    }
+    "${std.os.Errno { code }.message()} (os error $code)"
+}
+
+pub fn Config.from_path(path: str) -> (Config, Vec<ConfigWarning>) needs { std.sys.Fs } fails { ConfigError } {
+    let src = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path } => fail .Io(std.sys.io(kind, path)),
+        std.Malformed { .. } => fail .NotUtf8,
+    }
+    Config.from_toml_str(src)?
+}
+
+pub fn Config.from_toml_str(src: str) -> (Config, Vec<ConfigWarning>) fails { ConfigError } {
+    let root = engine.config.toml.parse(src) catch {
+        engine.config.toml.ParseError { pos, message } => fail .Parse(engine.config.toml.ParseError { pos, message }),
+    }
+    engine.config.reader.read(root)
+}
+
+/// `$XDG_CONFIG_HOME/termy/config.toml`, else `~/.config/termy/config.toml`. On macOS,
+/// `~/Library/Application Support/termy/config.toml` is used when only it exists.
+pub fn Config.default_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let home = absolute("HOME")
+    let xdg = absolute("XDG_CONFIG_HOME")
+    if xdg is .None && home is .Some(h) { xdg = .Some(join(h, ".config")) }
+    let primary: Option<str> = if xdg is .Some(dir) { .Some(join(dir, "termy/config.toml")) } else { .None }
+    if std.os.macos() && !(primary is .Some(p) && exists(p)) {
+        if home is .Some(h) {
+            let mac = join(h, "Library/Application Support/termy/config.toml")
+            if exists(mac) { return .Some(mac) }
+        }
+    }
+    primary
+}
+
+/// An environment variable that holds an absolute path.
+priv fn absolute(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(p) = std.sys.Env.var(name) else { return .None }
+    if p.starts_with("/") { .Some(p) } else { .None }
+}
+
+/// `Path::join` for a relative second part.
+pub fn join(dir: str, name: str) -> str { if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" } }
+
+/// `Path::exists`: false when it cannot be told.
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }

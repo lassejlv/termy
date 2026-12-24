@@ -1,0 +1,557 @@
+/// Reading a parsed TOML file into a [`Config`]: every known key is checked and
+/// applied, and anything unknown or invalid becomes a [`ConfigWarning`].
+///
+/// A section's function fails with the warning of a key it knows but cannot use, which leaves the
+/// default in place, and answers false for a key it does not know. Keys that can earn several
+/// warnings (`window.padding`, `shell.env`, `[theme]`) push them themselves.
+namespace engine.config.reader
+
+/// The config `root` describes, on top of the defaults, and what was wrong with it.
+pub fn read(root: engine.config.toml.Table) -> (engine.config.Config, Vec<engine.config.ConfigWarning>) {
+    let c: engine.config.Config = std.Default.default()
+    let warnings: Vec<engine.config.ConfigWarning> = []
+    for (key, key_pos, item) in root.entries {
+        if key == "tasks" {
+            warnings.push(warning(key_pos, "`[tasks]` is not supported yet; ignored"))
+            continue
+        }
+        if key != "theme" && !SECTIONS.any({ s => s == key }) {
+            warnings.push(warning(key_pos, "unknown section `$key`"))
+            continue
+        }
+        let .Table(table) = item.value else {
+            warnings.push(invalid(key, item, "a table"))
+            continue
+        }
+        if key == "theme" {
+            theme_table(mut c, table, mut warnings)
+            continue
+        }
+        for (field, field_pos, value) in table.entries {
+            let path = "$key.$field"
+            let known = section(mut c, key, field, path, value, mut warnings) catch {
+                engine.config.ConfigWarning { pos, message } => {
+                    warnings.push(engine.config.ConfigWarning { pos, message })
+                    true
+                }
+            }
+            if !known { warnings.push(warning(field_pos, "unknown key `$path`")) }
+        }
+    }
+    (c, warnings)
+}
+
+const SECTIONS: [str; 16] = [
+    "font", "window", "cursor", "keyboard", "scrollback", "images", "terminal", "selection",
+    "shell", "clipboard", "security", "keybindings", "general", "tabs", "mouse", "links",
+]
+
+/// Applies `field` of the section `key`.
+priv fn section(mut c: engine.config.Config, key: str, field: str, path: str, v: engine.config.toml.Item, mut warnings: Vec<engine.config.ConfigWarning>) -> bool fails { engine.config.ConfigWarning } {
+    if path == "window.padding" {
+        padding(mut c, path, v, mut warnings)?
+        return true
+    }
+    if path == "shell.env" {
+        env(mut c, path, v, mut warnings)?
+        return true
+    }
+    match key {
+        "font" => font(mut c, field, path, v)?,
+        "window" => window(mut c, field, path, v)?,
+        "cursor" => cursor(mut c, field, path, v)?,
+        "keyboard" => keyboard(mut c, field, path, v)?,
+        "scrollback" => scrollback(mut c, field, path, v)?,
+        "images" => images(mut c, field, path, v)?,
+        "terminal" => terminal(mut c, field, path, v)?,
+        "selection" => selection(mut c, field, path, v)?,
+        "shell" => shell(mut c, field, path, v)?,
+        "clipboard" => clipboard(mut c, field, path, v)?,
+        "security" => security(mut c, field, path, v)?,
+        "keybindings" => keybindings(mut c, field, path, v)?,
+        "general" => general(mut c, field, path, v)?,
+        "tabs" => tabs(mut c, field, path, v)?,
+        "mouse" => mouse(mut c, field, path, v)?,
+        "links" => links(mut c, field, path, v)?,
+        _ => false,
+    }
+}
+
+priv fn font(mut c: engine.config.Config, field: str, path: str, v: engine.config.toml.Item) -> bool fails { engine.config.ConfigWarning } {
+    match field {
+        "family" => c.font.family = non_empty_string(path, v)?,
+        "size" => c.font.size = float(path, v, 1.0, 200.0)?,
+        "line_height" => c.font.line_height = float(path, v, 0.5, 3.0)?,
+        "builtin_symbols" => c.font.builtin_symbols = boolean(path, v)?,
+        "ui_family" => c.font.ui_family = non_empty_string(path, v)?,
+        _ => return false,
+    }
+    true
+}
+
+priv fn window(mut c: engine.config.Config, field: str, path: str, v: engine.config.toml.Item) -> bool fails { engine.config.ConfigWarning } {
+    match field {
+        "opacity" => c.window.opacity = float(path, v, 0.0, 1.0)?,
+        "translucent" => c.window.translucent = boolean(path, v)?,
+        "tab_bar" => c.window.tab_bar = match string(path, v)? {
+                "auto" => .Auto,
+                "always" => .Always,
+                "never" => .Never,
+                _ => fail invalid(path, v, "\"auto\", \"always\" or \"never\""),
+            },
+        "pane_focus_effect" => c.window.pane_focus_effect = choice(path, v, engine.config.PaneFocusEffect.NAMES)?,
+        "pane_focus_strength" => c.window.pane_focus_strength = float(path, v, 0.0, 2.0)?,
+        "width" => c.window.width = float(path, v, 100.0, 20_000.0)?,
+        "height" => c.window.height = float(path, v, 100.0, 20_000.0)?,
+        "opacity_cells" => c.window.opacity_cells = boolean(path, v)?,
+        "blur" => c.window.blur = boolean(path, v)?,
+        "chrome_contrast" => c.window.chrome_contrast = boolean(path, v)?,
+        "show_termy_in_titlebar" => c.window.show_termy_in_titlebar = boolean(path, v)?,
+        "progress_indicator" => c.window.progress_indicator = boolean(path, v)?,
+        "scrollbar_visibility" => c.window.scrollbar_visibility = choice(path, v, engine.config.ScrollbarVisibility.NAMES)?,
+        "scrollbar_style" => c.window.scrollbar_style = choice(path, v, engine.config.ScrollbarStyle.NAMES)?,
+        _ => return false,
+    }
+    true
+}
+
+priv fn cursor(mut c: engine.config.Config, field: str, path: str, v: engine.config.toml.Item) -> bool fails { engine.config.ConfigWarning } {
+    match field {
+        "style" => c.cursor.shape = match string(path, v)? {
+                "block" => .Block,
+                "bar" => .Bar,
+                "underline" => .Underline,
+                _ => fail invalid(path, v, "\"block\", \"bar\" or \"underline\""),
+            },
+        "blink" => c.cursor.blink = boolean(path, v)?,
+        _ => return false,
+    }
+    true
+}
+
+priv fn keyboard(mut c: engine.config.Config, field: str, path: str, v: engine.config.toml.Item) -> bool fails { engine.config.ConfigWarning } {
+    match field {
+        "option_as_alt" => c.keyboard.option_as_alt = match string(path, v)? {
+                "none" => .None,
+                "left" => .Left,
+                "right" => .Right,
+                "both" => .Both,
+                _ => fail invalid(path, v, "\"none\", \"left\", \"right\" or \"both\""),
+            },
+        _ => return false,
+    }
+    true
+}
+
+priv fn scrollback(mut c: engine.config.Config, field: str, path: str, v: engine.config.toml.Item) -> bool fails { engine.config.ConfigWarning } {
+    match field {
+        "lines" => c.scrollback.lines = int(path, v, 0, engine.config.MAX_SCROLLBACK.to_i64())?.to_u64(),
+        "inactive_tab_lines" => c.scrollback.inactive_tab_lines = if v.value is .String(s) && s == "none" { .None } else {
+            .Some(int(path, v, 0, engine.config.MAX_SCROLLBACK.to_i64())?.to_u64())
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn images(mut c: engine.config.Config, field: str, path: str, v: engine.config.toml.Item) -> bool fails { engine.config.ConfigWarning } {
+    match field {
+        "memory_limit" => c.images.memory_limit = int(path, v, 0, engine.config.MAX_IMAGE_MEMORY_MIB.to_i64())?.to_u64() << 20,
+        _ => return false,
+    }
+    true
+}
+
+priv fn terminal(mut c: engine.config.Config, field: str, path: str, v: engine.config.toml.Item) -> bool fails { engine.config.ConfigWarning } {
+    match field {
+        "bidi" => c.terminal.bidi = match string(path, v)? {
+                "implicit" => true,
+                "off" => false,
+                _ => fail invalid(path, v, "\"implicit\" or \"off\""),
+            },
+        "utf8" => c.terminal.utf8 = boolean(path, v)?,
+        _ => return false,
+    }
+    true
+}
+
+priv fn selection(mut c: engine.config.Config, field: str, path: str, v: engine.config.toml.Item) -> bool fails { engine.config.ConfigWarning } {
+    match field {
+        "word_separators" => c.selection.word_separators = string(path, v)?.to_owned(),
+        "copy_on_select" => c.selection.copy_on_select = boolean(path, v)?,
+        "copy_on_select_toast" => c.selection.copy_on_select_toast = boolean(path, v)?,
+        _ => return false,
+    }
+    true
+}
+
+priv fn general(mut c: engine.config.Config, field: str, path: str, v: engine.config.toml.Item) -> bool fails { engine.config.ConfigWarning } {
+    for i in 0..engine.config.NOT_SUPPORTED.len() {
+        if engine.config.NOT_SUPPORTED[i].0 == "general" && engine.config.NOT_SUPPORTED[i].1 == field {
+            fail warning(v.pos, "`$path` is not supported yet; ignored")
+        }
+    }
+    match field {
+        "warn_on_quit" => c.general.warn_on_quit = boolean(path, v)?,
+        "warn_on_quit_with_running_process" => c.general.warn_on_quit_with_running_process = boolean(path, v)?,
+        "show_debug_overlay" => c.general.show_debug_overlay = boolean(path, v)?,
+        "restore_workspace" => c.general.restore_workspace = boolean(path, v)?,
+        "auto_update" => c.general.auto_update = if v.value is .Boolean(on) { if on { .Install } else { .Off } } else {
+            choice(path, v, engine.config.AutoUpdate.NAMES)?
+        },
+        "simple_mode" => {
+            // There is no settings window or command palette: simple mode is how Termy is.
+            if !(v.value is .Boolean(on) && on) {
+                fail warning(v.pos, "`$path`: Termy always opens the config file and has no command palette; only `true` is supported")
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+priv fn tabs(mut c: engine.config.Config, field: str, path: str, v: engine.config.toml.Item) -> bool fails { engine.config.ConfigWarning } {
+    match field {
+        "tab_title_priority" => {
+            let sources: Vec<engine.config.TabTitleSource> = []
+            for item in array(path, v)? {
+                let source = choice(path, item, engine.config.TabTitleSource.NAMES)?
+                if !sources.contains(source) { sources.push(source) }
+            }
+            c.tabs.tab_title_priority = move sources
+        }
+        "tab_title_mode" => c.tabs.tab_title_mode = choice(path, v, engine.config.TabTitleMode.NAMES)?,
+        "tab_title_fallback" => c.tabs.tab_title_fallback = non_empty_string(path, v)?,
+        "tab_title_explicit_prefix" => c.tabs.tab_title_explicit_prefix = non_empty_string(path, v)?,
+        "tab_title_prompt_format" => c.tabs.tab_title_prompt_format = non_empty_string(path, v)?,
+        "tab_title_command_format" => c.tabs.tab_title_command_format = non_empty_string(path, v)?,
+        "tab_title_shell_integration" => c.tabs.tab_title_shell_integration = boolean(path, v)?,
+        "tab_switch_modifier_hints" => c.tabs.tab_switch_modifier_hints = boolean(path, v)?,
+        "sidebar_enabled" => c.tabs.sidebar_enabled = boolean(path, v)?,
+        "tab_close_visibility" => c.tabs.tab_close_visibility = choice(path, v, engine.config.TabCloseVisibility.NAMES)?,
+        "tab_width_mode" => c.tabs.tab_width_mode = choice(path, v, engine.config.TabWidthMode.NAMES)?,
+        "tab_bar_position" => c.tabs.tab_bar_position = choice(path, v, engine.config.TabBarPosition.NAMES)?,
+        "tab_style" => c.tabs.tab_style = choice(path, v, engine.config.TabStyle.NAMES)?,
+        "sidebar_width" => c.tabs.sidebar_width = float(path, v, 120.0, 420.0)?,
+        _ => return false,
+    }
+    true
+}
+
+priv fn mouse(mut c: engine.config.Config, field: str, path: str, v: engine.config.toml.Item) -> bool fails { engine.config.ConfigWarning } {
+    match field {
+        "scroll_multiplier" => c.mouse.scroll_multiplier = float(path, v, 0.1, 1000.0)?,
+        _ => return false,
+    }
+    true
+}
+
+priv fn links(mut c: engine.config.Config, field: str, path: str, v: engine.config.toml.Item) -> bool fails { engine.config.ConfigWarning } {
+    match field {
+        "detect_urls" => c.links.detect_urls = boolean(path, v)?,
+        "detect_paths" => c.links.detect_paths = boolean(path, v)?,
+        "open_modifier" => c.links.open_modifier = choice(path, v, engine.config.OpenModifier.NAMES)?,
+        "file_opener" => c.links.file_opener = choice(path, v, engine.config.FileOpener.NAMES)?,
+        "editor" => c.links.editor = string(path, v)?.to_owned(),
+        _ => return false,
+    }
+    true
+}
+
+priv fn clipboard(mut c: engine.config.Config, field: str, path: str, v: engine.config.toml.Item) -> bool fails { engine.config.ConfigWarning } {
+    match field {
+        "read" => c.clipboard.read = match string(path, v)? {
+                "ask" => .Ask,
+                "allow" => .Allow,
+                "deny" => .Deny,
+                _ => fail invalid(path, v, "\"ask\", \"allow\" or \"deny\""),
+            },
+        "write" => c.clipboard.write = match string(path, v)? {
+                "allow" => true,
+                "deny" => false,
+                _ => fail invalid(path, v, "\"allow\" or \"deny\""),
+            },
+        _ => return false,
+    }
+    true
+}
+
+priv fn security(mut c: engine.config.Config, field: str, path: str, v: engine.config.toml.Item) -> bool fails { engine.config.ConfigWarning } {
+    match field {
+        "allow_title_report" => c.security.allow_title_report = boolean(path, v)?,
+        "allow_udk" => c.security.allow_udk = boolean(path, v)?,
+        "allow_font_change" => c.security.allow_font_change = boolean(path, v)?,
+        "allow_log_file" => c.security.allow_log_file = boolean(path, v)?,
+        _ => return false,
+    }
+    true
+}
+
+priv fn shell(mut c: engine.config.Config, field: str, path: str, v: engine.config.toml.Item) -> bool fails { engine.config.ConfigWarning } {
+    match field {
+        "program" => c.shell.program = .Some(non_empty_string(path, v)?),
+        "args" => {
+            let args: Vec<str> = []
+            for item in array(path, v)? { args.push(string(path, item)?.to_owned()) }
+            c.shell.args = move args
+        }
+        "integration" => c.shell.integration = match string(path, v)? {
+                "auto" => true,
+                "none" => false,
+                _ => fail invalid(path, v, "\"auto\" or \"none\""),
+            },
+        "integration_cwd" => c.shell.integration_features.cwd = boolean(path, v)?,
+        "integration_title" => c.shell.integration_features.title = boolean(path, v)?,
+        "working_dir" => c.shell.working_dir = .Some(non_empty_string(path, v)?),
+        "working_dir_fallback" => c.shell.working_dir_fallback = choice(path, v, engine.config.WorkingDirFallback.NAMES)?,
+        "windows_shell" => c.shell.windows_shell = choice(path, v, engine.config.WindowsShell.NAMES)?,
+        "term" => c.shell.term = non_empty_string(path, v)?,
+        "colorterm" => {
+            let value = non_empty_string(path, v)?
+            c.shell.colorterm = if value == "none" { .None } else { .Some(value) }
+        }
+        "term_program" => c.shell.term_program = choice(path, v, engine.config.TermProgram.NAMES)?,
+        _ => return false,
+    }
+    true
+}
+
+/// Reads each axis on its own: one bad axis keeps the other.
+priv fn padding(mut c: engine.config.Config, path: str, v: engine.config.toml.Item, mut warnings: Vec<engine.config.ConfigWarning>) fails { engine.config.ConfigWarning } {
+    let .Table(table) = v.value else { fail invalid(path, v, "a table") }
+    for (axis, pos, value) in table.entries {
+        let path = "$path.$axis"
+        if axis != "x" && axis != "y" {
+            warnings.push(warning(pos, "unknown key `$path`"))
+            continue
+        }
+        let n = int(path, value, 0, 1000) catch {
+            engine.config.ConfigWarning { pos, message } => {
+                warnings.push(engine.config.ConfigWarning { pos, message })
+                continue
+            }
+        }
+        if axis == "x" { c.window.padding.x = n.to_u16() } else { c.window.padding.y = n.to_u16() }
+    }
+}
+
+priv fn env(mut c: engine.config.Config, path: str, v: engine.config.toml.Item, mut warnings: Vec<engine.config.ConfigWarning>) fails { engine.config.ConfigWarning } {
+    let .Table(table) = v.value else { fail invalid(path, v, "a table") }
+    let env: Vec<(str, str)> = []
+    for (name, _, value) in table.entries {
+        if value.value is .String(s) { env.push((name.clone(), s.clone())) }
+        else { warnings.push(invalid("$path.$name", value, "a string")) }
+    }
+    c.shell.env = move env
+}
+
+/// `[theme]`: `name` first, whatever its place, then the colors it overrides.
+priv fn theme_table(mut c: engine.config.Config, table: engine.config.toml.Table, mut warnings: Vec<engine.config.ConfigWarning>) {
+    if table.get("name") is .Some(name) { theme_name(mut c, name, mut warnings) }
+    for (field, field_pos, value) in table.entries {
+        if field == "name" { continue }
+        if !theme(mut c, field, "theme.$field", value, mut warnings) {
+            warnings.push(warning(field_pos, "unknown key `theme.$field`"))
+        }
+    }
+}
+
+/// `name = "nord"`, or `name = { light = "...", dark = "..." }` to follow the system.
+priv fn theme_name(mut c: engine.config.Config, v: engine.config.toml.Item, mut warnings: Vec<engine.config.ConfigWarning>) {
+    if v.value is .Table(pair) {
+        let light: Option<engine.config.Theme> = .None
+        let dark: Option<engine.config.Theme> = .None
+        for (key, pos, item) in pair.entries {
+            let path = "theme.name.$key"
+            if key != "light" && key != "dark" {
+                warnings.push(warning(pos, "unknown key `$path`"))
+                continue
+            }
+            let theme = named(path, item) catch {
+                engine.config.ConfigWarning { pos, message } => {
+                    warnings.push(engine.config.ConfigWarning { pos, message })
+                    continue
+                }
+            }
+            if key == "light" { light = .Some(theme) } else { dark = .Some(theme) }
+        }
+        c.theme = dark ?? std.Default.default()
+        c.light_theme = light
+        return
+    }
+    if v.value is .String(s) && engine.config.themes.normalize(s) == "shell-decide" {
+        let (light, dark) = engine.config.themes.shell_decide()
+        c.theme = dark
+        c.light_theme = .Some(light)
+        return
+    }
+    c.theme = named("theme.name", v) catch {
+        engine.config.ConfigWarning { pos, message } => {
+            warnings.push(engine.config.ConfigWarning { pos, message })
+            return
+        }
+    }
+}
+
+priv fn named(path: str, item: engine.config.toml.Item) -> engine.config.Theme fails { engine.config.ConfigWarning } {
+    let .Some(theme) = engine.config.Theme.named(string(path, item)?) else { fail invalid(path, item, "a built-in theme") }
+    theme
+}
+
+/// One color override, applied to the light and the dark theme alike.
+priv fn theme(mut c: engine.config.Config, field: str, path: str, v: engine.config.toml.Item, mut warnings: Vec<engine.config.ConfigWarning>) -> bool {
+    if field == "palette" {
+        let .Array(items) = v.value else {
+            warnings.push(invalid(path, v, "an array"))
+            return true
+        }
+        if items.len() != 16 {
+            warnings.push(warning(v.pos, "`$path` must have 16 colors, got ${items.len()}; using defaults"))
+            return true
+        }
+        for i in 0..16u64 { override(mut c, .Ansi(i), path, items[i], mut warnings) }
+        return true
+    }
+    let slot: Slot = match field {
+        "foreground" | "fg" => .Foreground,
+        "background" | "bg" => .Background,
+        "cursor" => .Cursor,
+        "selection" => .Selection,
+        _ => if ansi_index(field) is .Some(i) { .Ansi(i) } else { return false },
+    }
+    override(mut c, slot, path, v, mut warnings)
+    true
+}
+
+/// A color of a theme.
+@derive(Copy)
+enum Slot { Foreground, Background, Cursor, Selection, Ansi(u64) }
+
+priv fn override(mut c: engine.config.Config, slot: Slot, path: str, v: engine.config.toml.Item, mut warnings: Vec<engine.config.ConfigWarning>) {
+    let color: Option<engine.terminal.Rgb> = if v.value is .String(s) { engine.config.parse_color(s) } else { .None }
+    let .Some(color) = color else {
+        warnings.push(invalid(path, v, "a \"#rrggbb\" color"))
+        return
+    }
+    paint(mut c.theme, slot, color)
+    if c.light_theme is .Some(light) {
+        let light = light
+        paint(mut light, slot, color)
+        c.light_theme = .Some(light)
+    }
+}
+
+priv fn paint(mut t: engine.config.Theme, slot: Slot, color: engine.terminal.Rgb) {
+    match slot {
+        .Foreground => t.foreground = color,
+        .Background => t.background = color,
+        .Cursor => t.cursor = color,
+        .Selection => t.selection = color,
+        .Ansi(i) => t.palette[i] = color,
+    }
+}
+
+/// `"chord" = "action"`, or `"none"` to unbind the chord.
+priv fn keybindings(mut c: engine.config.Config, field: str, path: str, v: engine.config.toml.Item) -> bool fails { engine.config.ConfigWarning } {
+    if field == "clear" {
+        if boolean(path, v)? { c.keybindings.clear() }
+        return true
+    }
+    let .Some(chord) = engine.config.Chord.parse(field) else {
+        fail warning(v.pos, "`$path`: not a key chord; write modifiers (ctrl, shift, alt, super) and a key joined by `+`, e.g. \"ctrl+shift+c\"")
+    }
+    let name = string(path, v)?
+    let action: Option<engine.config.Action> = if name == "none" { .None } else { engine.config.Action.from_name(name) }
+    if action is .None && name != "none" {
+        let names: Vec<str> = ["\"${a.0}\"" for a in engine.config.ACTIONS]
+        fail invalid(path, v, "\"none\" or one of ${std.text.join(names, ", ")}")
+    }
+    c.keybindings.bind(chord, action)
+    true
+}
+
+priv fn warning(pos: engine.config.toml.Pos, message: str) -> engine.config.ConfigWarning {
+    engine.config.ConfigWarning { pos: .Some(pos), message: message.clone() }
+}
+
+priv fn invalid(path: str, item: engine.config.toml.Item, expected: str) -> engine.config.ConfigWarning {
+    let got = match item.value {
+        .String(s) => "\"$s\"",
+        .Integer(n) => "$n",
+        .Float(f) => engine.config.toml.show_float(f),
+        _ => item.value.type_name(),
+    }
+    warning(item.pos, "`$path` must be $expected, got $got; using default")
+}
+
+priv fn string(path: str, item: engine.config.toml.Item) -> view str from { item } fails { engine.config.ConfigWarning } {
+    if item.value is .String(s) { return s }
+    fail invalid(path, item, "a string")
+}
+
+priv fn non_empty_string(path: str, item: engine.config.toml.Item) -> str fails { engine.config.ConfigWarning } {
+    let s = string(path, item)?.to_owned()
+    if s.is_empty() { fail invalid(path, item, "a non-empty string") }
+    s
+}
+
+priv fn boolean(path: str, item: engine.config.toml.Item) -> bool fails { engine.config.ConfigWarning } {
+    if item.value is .Boolean(b) { return b }
+    fail invalid(path, item, "true or false")
+}
+
+priv fn int(path: str, item: engine.config.toml.Item, min: i64, max: i64) -> i64 fails { engine.config.ConfigWarning } {
+    if item.value is .Integer(n) && n >= min && n <= max { return n }
+    fail invalid(path, item, "an integer from $min to $max")
+}
+
+/// A number in `min..=max`; integers are accepted.
+priv fn float(path: str, item: engine.config.toml.Item, min: f32, max: f32) -> f32 fails { engine.config.ConfigWarning } {
+    let n = match item.value {
+        .Float(f) => f.to_f32(),
+        .Integer(n) => n.to_f32(),
+        _ => std.f32.NAN,
+    }
+    if n >= min && n <= max { return n }
+    let from = engine.config.toml.show_float32(min)
+    let to = engine.config.toml.show_float32(max)
+    fail invalid(path, item, "a number from $from to $to")
+}
+
+priv fn array(path: str, item: engine.config.toml.Item) -> [engine.config.toml.Item] from { item } fails { engine.config.ConfigWarning } {
+    if item.value is .Array(items) { return items.view_of() }
+    fail invalid(path, item, "an array")
+}
+
+const ANSI: [str; 8] = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
+
+/// The palette slot a color key names: `black` .. `bright_white`, `color0` .. `color15`, and
+/// `brightblack`-style spellings (Termy's old `[colors]` keys).
+pub fn ansi_index(key: str) -> Option<u64> {
+    if key.starts_with("color") {
+        for i in 0..16u64 { if key == "color$i" { return .Some(i) } }
+        return .None
+    }
+    for i in 0..8u64 {
+        if key == ANSI[i] { return .Some(i) }
+        if key == "bright_${ANSI[i]}" || key == "bright${ANSI[i]}" { return .Some(i + 8) }
+    }
+    .None
+}
+
+/// One of `names` (any spelling, case-insensitive); the warning lists each value's first spelling.
+priv fn choice<T: Copy + Eq>(path: str, item: engine.config.toml.Item, names: [(str, T)]) -> T fails { engine.config.ConfigWarning } {
+    if item.value is .String(s) {
+        let s = engine.config.trim(s)
+        for i in 0..names.len() { if std.text.eq_ignore_ascii_case(names[i].0, s) { return names[i].1 } }
+    }
+    let canonical: Vec<str> = []
+    for i in 0..names.len() {
+        let first = true
+        for j in 0..i { if names[j].1 == names[i].1 { first = false } }
+        if first { canonical.push("\"${names[i].0}\"") }
+    }
+    let last = canonical.pop() ?? ""
+    let expected = if canonical.is_empty() { last } else { "${std.text.join(canonical, ", ")} or $last" }
+    fail invalid(path, item, expected)
+}

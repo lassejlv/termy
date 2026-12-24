@@ -479,7 +479,7 @@ priv fn keybindings_of(defaults: [(str, Action)]) -> Keybindings {
 }
 
 /// `str::trim`: Unicode white space.
-priv fn trim(s: str) -> str {
+pub fn trim(s: str) -> str {
     let from: u64 = 0
     let to = s.len()
     while from < to && std.text.is_whitespace(std.text.decode_char(s, from).c) { from += std.text.decode_char(s, from).len }
