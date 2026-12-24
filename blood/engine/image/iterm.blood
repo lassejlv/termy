@@ -92,7 +92,28 @@ pub fn decode(data: [u8], screen: u64, budget: u64) -> Option<engine.image.store
         let engine.image.jpeg.Jpeg { width, height, rgba } = move image
         return .Some(engine.image.store.Image.from_frame(screen, 0, 0, width, height, move rgba))
     }
+    if data.starts_with(b"GIF8") { return gif(data, screen, budget) }
     .None
+}
+
+priv fn gif(data: [u8], screen: u64, budget: u64) -> Option<engine.image.store.Image> {
+    let decoded: Option<engine.image.gif.Gif> = try engine.image.gif.decode(data, engine.image.MAX_SIDE, budget)
+    let .Some(g) = move decoded else { return .None }
+    let engine.image.gif.Gif { width, height, frames, loops } = move g
+    if frames.is_empty() { return .None }
+    let animated = frames.len() > 1
+    let image = engine.image.store.Image {
+        screen, client_id: 0, client_number: 0, width, height, frames: Vec.with_capacity(frames.len()),
+    }
+    for f in move frames {
+        let (rgba, gap) = move f
+        image.frames.push(engine.image.store.Frame { gap: if animated { gap } else { 0 }, rgba })
+    }
+    if animated {
+        image.animation = .Running
+        image.max_loops = loops
+    }
+    .Some(image)
 }
 
 /// `v * num / den`, at least 1.

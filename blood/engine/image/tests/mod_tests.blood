@@ -1,0 +1,157 @@
+/// Kitty's own graphics tests (kitty_tests/graphics.py) for transmission, image numbers, quotas
+/// and animation frames, run on the graphics layer the way kitty runs them on its manager.
+/// Kitty keeps 24-bit images as RGB; here every image is RGBA, so byte counts are converted.
+namespace engine.image.tests
+
+/// A reply, split like kitty's `parse_full_response`.
+@derive(Eq, Show)
+pub struct Reply {
+    code: str,
+    msg: str,
+    id: u32 = 0,
+    number: u32 = 0,
+    frame: u32 = 0,
+    placement: u32 = 0,
+    /// The keys as sent, like `i=1,I=2`.
+    keys: str,
+}
+
+pub struct Kitty { g: engine.image.Graphics, info: engine.image.ScreenInfo }
+
+pub fn Kitty.new() -> Kitty { Kitty.with_limit(engine.image.DEFAULT_IMAGE_MEMORY) }
+
+/// Kitty's `create_screen()`: 5x5 cells of 10x20 pixels.
+pub fn Kitty.with_limit(limit: u64) -> Kitty {
+    Kitty {
+        g: engine.image.Graphics.new(limit),
+        info: engine.image.ScreenInfo {
+            index: 0, top: 0, cursor_x: 0, cursor_line: 0, cell: engine.image.CellSize { width: 10, height: 20 },
+        },
+    }
+}
+
+/// `ESC _ G keys ; base64(payload) ESC \`
+pub fn apc(keys: str, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = b"G"
+    out.push_str(keys)
+    if !payload.is_empty() {
+        out.push(';')
+        engine.base64.encode(payload, mut out)
+    }
+    out
+}
+
+priv fn text(reply: Option<Vec<u8>>) -> Option<str> {
+    if reply is .Some(bytes) { .Some(std.text.from_utf8_lossy(bytes)) } else { .None }
+}
+
+/// Sends a command and returns the reply.
+pub fn Kitty.raw(mut k: Kitty, keys: str, payload: [u8]) -> Option<str> {
+    let effect = k.g.kitty(apc(keys, payload), k.info)
+    assert k.g.pending is .None
+    text(effect.reply)
+}
+
+/// Sends a command that names a file, and reads it as a host does.
+pub fn Kitty.raw_file(mut k: Kitty, keys: str, payload: [u8]) -> Option<str> needs { engine.image.file.Sys } {
+    let first = k.g.kitty(apc(keys, payload), k.info)
+    let .Some(job) = std.mem.take(mut k.g.pending) else { return text(first.reply) }
+    let done = job.take().prepare()
+    text(k.g.commit(move done, k.info, (5, 5)).reply)
+}
+
+/// What stands after the first `;`, without the terminator.
+pub fn body(reply: Option<str>) -> Option<str> {
+    let .Some(raw) = reply else { return .None }
+    let at = raw.find(";") ?? 0
+    .Some(raw[at + 1..raw.len() - 2].clone())
+}
+
+/// The reply's message after `;`, as kitty's `parse_response`.
+pub fn Kitty.msg(mut k: Kitty, keys: str, payload: [u8]) -> Option<str> { body(k.raw(keys, payload)) }
+
+/// The reply's code and keys, as kitty's `parse_response_with_ids`.
+pub fn Kitty.ids(mut k: Kitty, keys: str, payload: [u8]) -> Option<(str, str)> {
+    if k.reply(keys, payload) is .Some(r) { .Some((r.code.clone(), r.keys.clone())) } else { .None }
+}
+
+pub fn Kitty.reply(mut k: Kitty, keys: str, payload: [u8]) -> Option<Reply> {
+    let .Some(raw) = k.raw(keys, payload) else { return .None }
+    assert raw.starts_with("\u{1b}_G") && raw.ends_with("\u{1b}\\")
+    let semi = raw.find(";") ?? 0
+    let head = raw[3..semi].clone()
+    let rest = raw[semi + 1..raw.len() - 2].clone()
+    let colon = rest.find(":") ?? rest.len()
+    let msg = if colon < rest.len() { rest[colon + 1..].clone() } else { "" }
+    let r = Reply { code: rest[..colon].clone(), msg, keys: head.clone() }
+    for kv in head.split(",") {
+        if kv.is_empty() { continue }
+        assert kv.byte(1) == '='
+        let v = std.num.parse_u32(kv[2..]) ?? 0
+        match kv.byte(0) {
+            'i' => r.id = v,
+            'I' => r.number = v,
+            'r' => r.frame = v,
+            'p' => r.placement = v,
+            _ => assert false,
+        }
+    }
+    .Some(r)
+}
+
+/// The code of the reply; "" when none came.
+pub fn code(r: Option<Reply>) -> str { if r is .Some(x) { x.code.clone() } else { "" } }
+
+pub fn Kitty.find(k: Kitty, id: u32) -> Option<engine.image.ImageId> { k.g.store.by_client(0, id) }
+
+/// A copy of a stored image by client id; one without pixels when there is none.
+pub fn Kitty.image(k: Kitty, id: u32) -> engine.image.store.Image {
+    if k.find(id) is .Some(found) && k.g.store.get(found) is .Some(i) { return i.to_owned() }
+    engine.image.store.Image.from_frame(0, 0, 0, 0, 0, [])
+}
+
+pub fn Kitty.by_number(k: Kitty, number: u32) -> Option<engine.image.ImageId> { k.g.store.by_number(0, number) }
+
+pub fn Kitty.count(k: Kitty) -> u64 { k.g.image_count() }
+
+pub fn Kitty.used(k: Kitty) -> u64 { k.g.store.used }
+
+/// Kitty's `byte_block`: `n` bytes counting through 0..=255 over and over.
+pub fn block(n: u64) -> Vec<u8> { Vec.from_fn(n) { i => i.to_u8() } }
+
+/// RGB pixels as the store keeps them: opaque RGBA.
+pub fn rgba(rgb: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..rgb.len() / 3 { out.push_bytes([rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2], 255]) }
+    out
+}
+
+/// What an image of `w` x `h` pixels costs the budget.
+pub fn cost(w: u64, h: u64) -> u64 { w * h * 4 + engine.image.store.IMAGE_OVERHEAD }
+
+/// Kitty's `make_send_command` defaults: frame 4x3 RGB pixels of image 1.
+const FRAME_KEYS: str = "s=4,v=3,f=24,i=1,a=f"
+
+priv fn names(list: [str], key: str) -> bool {
+    for kv in list { if !kv.is_empty() && kv[..1] == key { return true } }
+    false
+}
+
+/// `defaults` with the keys of `over` replacing theirs (an empty value drops a key).
+pub fn merge(defaults: str, over: str) -> str {
+    let mine = over.split(",")
+    let out: Vec<str> = []
+    for kv in defaults.split(",") { if !kv.is_empty() && !names(mine, kv[..1]) { out.push(kv.clone()) } }
+    for kv in mine { if kv.len() > 2 { out.push(kv.clone()) } }
+    std.text.join(out, ",")
+}
+
+/// `n` copies of `b`.
+pub fn fill(b: u8, n: u64) -> Vec<u8> { Vec.filled(n, b) }
+
+pub fn base_pixels() -> Vec<u8> { b"abcdefghijklabcdefghijklabcdefghijkl" }
+
+/// Kitty's `li`: a frame command with `FRAME_KEYS` defaults and the 4x3 `abcdefghijkl` pixels.
+pub fn Kitty.li(mut k: Kitty, over: str) -> Option<Reply> { k.li_with(over, base_pixels()) }
+
+pub fn Kitty.li_with(mut k: Kitty, over: str, payload: [u8]) -> Option<Reply> { k.reply(merge(FRAME_KEYS, over), payload) }

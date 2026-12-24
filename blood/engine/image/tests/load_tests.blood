@@ -1,0 +1,216 @@
+/// test_suppressing_gr_command_responses, test_load_images, test_load_png,
+/// test_load_png_simple, test_gr_operations_with_numbers and test_graphics_quota_enforcement.
+namespace engine.image.tests
+
+/// `keys`, with `i=1` unless they name an image.
+priv fn named(keys: str) -> str {
+    for kv in keys.split(",") { if kv.starts_with("i=") || kv.starts_with("I=") { return keys.clone() } }
+    "$keys,i=1"
+}
+
+/// Kitty's `pl`: the message of the reply, "" for none.
+priv fn pl(mut k: Kitty, keys: str, payload: [u8]) -> str { k.msg(named(keys), payload) ?? "" }
+
+priv fn pl_file(mut k: Kitty, keys: str, payload: [u8]) -> str needs { engine.image.file.Sys } {
+    body(k.raw_file(named(keys), payload)) ?? ""
+}
+
+/// Kitty's `sl`: loads and checks the stored pixels.
+priv fn sl(mut k: Kitty, keys: str, payload: [u8], expect: [u8]) {
+    let msg = pl(mut k, keys, payload)
+    assert "$keys $msg" == "$keys OK"
+    assert k.image(1).pixels() == expect
+}
+
+test "suppressing responses" {
+    let k = Kitty.new()
+    assert pl(mut k, "s=10,v=10,q=1", b"abcd") == "ENODATA:Insufficient image data: 4 < 400"
+    assert pl(mut k, "s=10,v=10,q=2", b"abcd") == ""
+    assert pl(mut k, "s=1,v=1,a=q,q=1", b"abcd") == ""
+    assert pl(mut k, "s=2,v=2,m=1,q=1", b"abcd") == ""
+    assert pl(mut k, "m=1", b"efgh") == ""
+    assert pl(mut k, "m=1", b"ijkl") == ""
+    assert pl(mut k, "m=0", b"mnop") == ""
+    assert pl(mut k, "s=2,v=2,m=1,q=1", b"abcd") == ""
+    assert pl(mut k, "m=0", b"mnop") == "ENODATA:Insufficient image data: 8 < 16"
+    assert pl(mut k, "s=2,v=2,m=1,q=2", b"abcd") == ""
+    assert pl(mut k, "m=0", b"mnop") == ""
+
+    k = Kitty.new()
+    let two = fill('2', 12)
+    assert code(k.li("")) == "ENOENT"
+    assert k.li("q=2") is .None
+    assert k.li("a=t,q=1") is .None
+    assert k.li_with("z=77,m=1,q=1", two) is .None
+    assert k.li_with("m=1", two) is .None
+    assert k.li_with("", two) is .None
+    assert k.li_with("z=77,m=1,q=1", two) is .None
+    assert code(k.li_with("", two)) == "ENODATA"
+    assert k.li_with("z=77,m=1,q=2", two) is .None
+    assert k.li_with("", two) is .None
+}
+
+test "load images" {
+    provide { std.sys.Host } {
+        let k = Kitty.new()
+        assert pl(mut k, "s=1,v=1,a=q", b"abcd") == "OK"
+        assert k.count() == 0
+        sl(mut k, "s=1,v=1,f=32", b"abcd", b"abcd")
+        sl(mut k, "s=1,v=1,f=24", b"abc", rgba(b"abc"))
+
+        assert pl(mut k, "s=2,v=2,m=1", b"abcd") == ""
+        assert pl(mut k, "m=1", b"efgh") == ""
+        assert pl(mut k, "m=1", b"ijkl") == ""
+        assert pl(mut k, "m=0", b"mnop") == "OK"
+        assert k.image(1).pixels() == b"abcdefghijklmnop"
+
+        // A delete command drops a transfer in progress.
+        assert pl(mut k, "s=2,v=2,m=1", b"abcd") == ""
+        assert pl(mut k, "m=1", b"efgh") == ""
+        let _ = k.raw("a=d", b"")
+        assert pl(mut k, "s=2,v=2,m=1", b"abcd") == ""
+        assert pl(mut k, "m=1", b"efgh") == ""
+        assert pl(mut k, "m=1", b"ijkl") == ""
+        assert pl(mut k, "m=0", b"1234") == "OK"
+        assert k.image(1).pixels() == b"abcdefghijkl1234"
+
+        let random = block(32 * 1024)
+        sl(mut k, "s=1024,v=8", random, random)
+        let compressed = engine.tests.common.fixture("tests/data/images/block.zlib")?
+        sl(mut k, "s=1024,v=8,o=z", compressed, random)
+        let half = compressed.len() / 2
+        assert pl(mut k, "s=1024,v=8,o=z,m=1", compressed[..half]) == ""
+        assert pl(mut k, "m=0", compressed[half..]) == "OK"
+        assert k.image(1).pixels() == random
+    }
+}
+
+test "load images from files" {
+    provide { std.sys.Host, engine.image.file.Sys } {
+        let dir = std.r#test.TempDir.with_prefix("termy-image-load")?
+        defer dir.close_quiet()
+        let k = Kitty.new()
+        let random = block(32 * 1024)
+        let compressed = engine.tests.common.fixture("tests/data/images/block.zlib")?
+        for case in [("tty-graphics-protocol-", true), ("", false)] {
+            let path = dir.join("${case.0}termy-load")?
+            std.sys.Fs.write_atomic(path, random)?
+            assert pl_file(mut k, "s=1024,v=8,t=f", path) == "OK"
+            assert k.image(1).pixels() == random
+            assert std.sys.Fs.exists(path)?
+            std.sys.Fs.write_atomic(path, compressed)?
+            assert pl_file(mut k, "s=1024,v=8,t=t,o=z", path) == "OK"
+            assert k.image(1).pixels() == random
+            assert std.sys.Fs.exists(path)? != case.1
+        }
+
+        // Linux keeps shared memory objects in a directory; macOS has no other way in than C.
+        if !std.os.linux() { return }
+        let name = dir.path()[(dir.path().rfind("/") ?? 0)..].clone()
+        std.sys.Fs.write_atomic("/dev/shm$name", random)?
+        assert pl_file(mut k, "s=1024,v=8,t=s", name) == "OK"
+        assert k.image(1).pixels() == random
+        // The object was unlinked.
+        assert pl_file(mut k, "s=1024,v=8,t=s", name) == "EBADF:Failed to open file for graphics transmission with error: No such file or directory (os error 2)"
+    }
+}
+
+test "load png" {
+    provide { std.sys.Host } {
+        // Every color type, depth, interlacing, tRNS and gAMA, with the RGBA kitty's decoder gives.
+        let blob = engine.tests.common.fixture("tests/data/images/png-fixtures.bin")?
+        let k = Kitty.new()
+        let cases: u64 = 0
+        let at: u64 = 0
+        while at < blob.len() {
+            at += 1 + blob[at].to_u64()
+            let n = std.bytes.load_u32_le(blob, at).to_u64()
+            let png = blob.slice(at + 4, at + 4 + n)
+            at += 4 + n
+            let m = std.bytes.load_u32_le(blob, at).to_u64()
+            sl(mut k, "f=100", png, blob.view_of()[at + 4..at + 4 + m])
+            at += 4 + m
+            cases += 1
+        }
+        assert cases == 35
+        assert pl(mut k, "f=100,S=20", fill('a', 20)).starts_with("EBADPNG:")
+    }
+}
+
+test "load png simple" {
+    let .Some(png) = engine.base64.decode(b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+P+/HgAFhAJ/wlseKgAAAABJRU5ErkJggg==")
+        else { assert false; return }
+    let k = Kitty.new()
+    sl(mut k, "f=100", png, [0x00, 0xff, 0xff, 0x7f])
+    assert pl(mut k, "f=100", b"dsfsdfsfsfd").starts_with("EBADPNG:")
+}
+
+/// The code and keys of a reply, joined; "" for none.
+priv fn answer(mut k: Kitty, keys: str, payload: [u8]) -> str {
+    if k.ids(keys, payload) is .Some(r) { "${r.0} ${r.1}" } else { "" }
+}
+
+/// Client number and id of the newest image with `number`.
+priv fn newest(k: Kitty, number: u32) -> (u32, u32) {
+    if k.by_number(number) is .Some(id) && k.g.store.get(id) is .Some(i) { (i.client_number, i.client_id) } else { (0, 0) }
+}
+
+test "operations with numbers" {
+    let k = Kitty.new()
+    assert answer(mut k, "s=1,v=1,f=24,I=1,i=3", b"abc").starts_with("EINVAL ")
+    assert answer(mut k, "s=1,v=1,f=24,I=1", b"abc") == "OK i=1,I=1"
+    assert newest(k, 1) == (1, 1)
+    assert answer(mut k, "s=1,v=1,f=24,I=1", b"abc") == "OK i=2,I=1"
+    assert newest(k, 1) == (1, 2)
+    assert answer(mut k, "s=1,v=1,f=24,I=1", b"abc") == "OK i=3,I=1"
+    assert answer(mut k, "s=1,v=1,f=24,i=5", b"abc") == "OK i=5"
+    assert answer(mut k, "s=1,v=1,f=24,I=3", b"abc") == "OK i=4,I=3"
+
+    assert answer(mut k, "s=2,v=2,m=1,I=93", b"abcd") == ""
+    assert answer(mut k, "m=1", b"efgh") == ""
+    assert answer(mut k, "m=1", b"ijkx") == ""
+    assert answer(mut k, "m=0", b"mnop") == "OK i=6,I=93"
+    assert newest(k, 93) == (93, 6)
+    assert k.image(6).pixels() == b"abcdefghijkxmnop"
+
+    assert answer(mut k, "a=p,c=2,r=2,I=93", b"") == "OK i=6,I=93"
+    assert answer(mut k, "a=p,c=2,r=2,I=94", b"").starts_with("ENOENT ")
+
+    let count = k.count()
+    for i in 1..6u64 { let _ = k.raw("a=p,i=$i", b"") }
+    let _ = k.raw("a=d,d=N,I=94", b"")
+    assert k.count() == count
+    let _ = k.raw("a=d,d=N,I=93", b"")
+    assert k.count() == count - 1
+    let _ = k.raw("a=d,d=N,I=1", b"")
+    assert k.count() == count - 2
+    let _ = answer(mut k, "s=1,v=1,f=24,I=1117", b"abc")
+    let first = k.by_number(1117)
+    let _ = answer(mut k, "s=1,v=1,f=24,I=1117", b"abc")
+    assert first is .Some(_) && k.by_number(1117) is .Some(_) && k.by_number(1117) != first
+    count = k.count()
+    let _ = k.raw("a=d,d=N,I=1117", b"")
+    assert k.by_number(1117) == first
+    assert k.count() == count - 1
+}
+
+test "quota enforcement" {
+    // Kitty's quota is two 4x3 RGB images (72 bytes), with frames allowed five times that;
+    // here one budget holds pixels and frames alike, so it is sized in RGBA images.
+    let k = Kitty.with_limit(2 * cost(4, 3))
+    assert code(k.li("a=T")) == "OK"
+    assert code(k.li("a=T,i=2")) == "OK"
+    assert k.used() == 2 * cost(4, 3)
+    assert k.count() == 2
+    assert code(k.li("a=T,i=3")) == "OK"
+    assert k.used() == 2 * cost(4, 3)
+    assert k.count() == 2
+    // A new frame evicts other images first, then fails once the image alone fills the budget.
+    let room = cost(4, 3) / (4 * 3 * 4 + std.mem.size_of<engine.image.store.Frame>())
+    assert room == 3
+    for i in 0..room { assert code(k.li_with("i=2", fill('0' + i.to_u8(), 36))) == "OK" }
+    assert code(k.li_with("i=2", fill('x', 36))) == "ENOSPC"
+    assert k.count() == 1
+    // Editing a frame takes no more memory, so it never hits the quota.
+    assert code(k.li_with("i=2,r=2,s=2,v=2", fill('4', 12))) == "OK"
+}

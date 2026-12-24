@@ -1,0 +1,123 @@
+/// test_animation_frame_loading: frame transmission, editing, gaps, the current frame, frame
+/// deletion and composition.
+namespace engine.image.tests
+
+/// Kitty's `expand`: rows of single-digit pixels, as RGB bytes.
+priv fn expand(rows: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..rows.len() { if rows.byte(i) != ' ' { out.push_bytes([rows.byte(i), rows.byte(i), rows.byte(i)]) } }
+    out
+}
+
+/// The RGB bytes of opaque RGBA pixels.
+priv fn rgb(rgba: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..rgba.len() / 4 {
+        assert rgba[i * 4 + 3] == 255
+        out.push_bytes(rgba[i * 4..i * 4 + 3])
+    }
+    out
+}
+
+/// The extra frames of image 1 as (gap, RGB bytes), with kitty's frame ids implied by order.
+priv fn extra(k: Kitty) -> Vec<(u32, Vec<u8>)> {
+    let image = k.image(1)
+    let out: Vec<(u32, Vec<u8>)> = []
+    for i in 1..image.frames.len() { out.push((image.frames[i].gap, rgb(image.frames[i].rgba))) }
+    out
+}
+
+/// Kitty's `t`: a frame command that must succeed on image 1 with frame number `frame`.
+priv fn t(mut k: Kitty, over: str, payload: [u8], frame: u32) {
+    let r = k.li_with(over, payload)
+    assert r is .Some(x) && (x.code == "OK" && x.id == 1 && x.frame == frame)
+}
+
+test "frame clipping metadata and placement limits" {
+    let k = Kitty.with_limit(cost(4, 3) + 4 * 3 * 4)
+    assert code(k.li("a=t")) == "OK"
+    let before = k.image(1).frames[0].rgba.clone()
+    t(mut k, "r=1,x=1000", fill('2', 36), 1)
+    assert k.image(1).frames[0].rgba == before
+    // Metadata counts too.
+    assert code(k.li("")) == "ENOSPC"
+    assert code(k.reply("a=p,i=1,r=1000000000", [])) == "EINVAL"
+    assert k.g.placements[0].is_empty()
+}
+
+test "frame loading" {
+    let k = Kitty.new()
+    assert code(k.li("")) == "ENOENT"
+    assert code(k.li("a=t")) == "OK"
+    assert k.used() == cost(4, 3)
+
+    assert k.li_with("z=77,m=1", fill('2', 12)) is .None
+    assert k.li_with("z=77,m=1", fill('2', 12)) is .None
+    t(mut k, "z=77", fill('2', 12), 2)
+    assert extra(k) == [(77, fill('2', 36))]
+    t(mut k, "r=2", fill('3', 36), 2)
+    assert extra(k) == [(77, fill('3', 36))]
+    t(mut k, "r=2,s=2,v=2", fill('4', 12), 2)
+    assert extra(k) == [(77, expand("4433 4433 3333"))]
+    t(mut k, "r=2,s=2,v=2,x=1,y=1", fill('5', 12), 2)
+    assert extra(k) == [(77, expand("4433 4553 3553"))]
+    t(mut k, "r=2", fill('3', 36), 2)
+    assert extra(k) == [(77, fill('3', 36))]
+
+    // A new frame built on an earlier one.
+    t(mut k, "c=2,s=2,v=2,z=101", fill('4', 12), 3)
+    let third: Vec<u8> = b"444444333333444444333333333333333333"
+    assert extra(k) == [(77, fill('3', 36)), (101, third.clone())]
+
+    // Gaps and the current frame.
+    assert k.image(1).frames[0].gap == 0
+    assert k.li("a=a,r=1,z=13") is .None
+    assert k.image(1).frames[0].gap == 13
+    assert k.li("a=a,r=2,z=43") is .None
+    assert extra(k)[0].0 == 43
+    assert k.image(1).current == 0
+    assert k.li("a=a,c=2") is .None
+    assert k.image(1).current == 1
+
+    // Deleting frames.
+    t(mut k, "", fill('5', 36), 4)
+    assert extra(k) == [(43, fill('3', 36)), (101, third.clone()), (40, fill('5', 36))]
+    assert k.image(1).current == 1
+    assert k.li("a=d,d=f,r=1") is .None
+    assert k.image(1).current == 0
+    assert rgb(k.image(1).frames[0].rgba) == fill('3', 36)
+    assert extra(k) == [(101, third.clone()), (40, fill('5', 36))]
+    assert k.li("a=a,c=3") is .None
+    assert k.image(1).current == 2
+    assert k.li("a=d,d=f,r=2") is .None
+    assert k.image(1).current == 1
+    assert rgb(k.image(1).frames[0].rgba) == fill('3', 36)
+    assert extra(k) == [(40, fill('5', 36))]
+    assert k.li("a=d,d=f") is .None
+    assert k.image(1).current == 0
+    assert rgb(k.image(1).pixels()) == fill('5', 36)
+    assert extra(k).is_empty()
+    assert k.li("a=d,d=f") is .None
+    assert rgb(k.image(1).pixels()) == fill('5', 36)
+    assert k.count() == 1
+    assert k.li("a=d,d=F") is .None
+    assert k.count() == 0
+    assert k.used() == 0
+
+    // Composition.
+    assert code(k.li("a=t")) == "OK"
+    assert k.used() == cost(4, 3)
+    t(mut k, "", fill('2', 36), 2)
+    t(mut k, "", fill('3', 36), 3)
+    assert extra(k) == [(40, fill('2', 36)), (40, fill('3', 36))]
+    assert code(k.li("a=c,i=11")) == "ENOENT"
+    assert code(k.li("a=c,r=1,c=2")) == "OK"
+    assert extra(k) == [(40, base_pixels()), (40, fill('3', 36))]
+    assert code(k.li("a=c,r=2,c=3,w=1,h=2,x=1,y=1")) == "OK"
+    let composed = fill('3', 12)
+    for _ in 0..2u64 {
+        composed.push_bytes(b"333abc")
+        composed.push_bytes(b"333333")
+    }
+    assert extra(k) == [(40, base_pixels()), (40, composed)]
+}
