@@ -26,6 +26,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CADisplayLink.h>
 #import <QuartzCore/CATransaction.h>
+#import <objc/message.h>
 #include <crt_externs.h>
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
@@ -1131,12 +1132,76 @@ static NSString *plain_string_from_ime(id string) {
     return @"";
 }
 
+// Termy: a cursor NSCursor makes by a class method the SDK may not declare (public from macOS 15, or
+// one of the private ones WebKit uses), or nil where the running system has none of that name.
+static NSCursor *named_cursor(NSString *name) {
+    SEL sel = NSSelectorFromString(name);
+    if (![NSCursor respondsToSelector:sel]) return nil;
+    return ((NSCursor *(*)(Class, SEL))objc_msgSend)([NSCursor class], sel);
+}
+
+// Termy: macOS 15's cursor for resizing a frame by an edge or corner (NSCursorFrameResizePosition's
+// bits), both ways; nil before it.
+#define MAC_FRAME_TOP   1u
+#define MAC_FRAME_LEFT  2u
+#define MAC_FRAME_RIGHT 8u
+static NSCursor *frame_resize_cursor(NSUInteger position) {
+    SEL sel = NSSelectorFromString(@"frameResizeCursorFromPosition:inDirections:");
+    if (![NSCursor respondsToSelector:sel]) return nil;
+    const NSUInteger both_ways = 3u;
+    return ((NSCursor *(*)(Class, SEL, NSUInteger, NSUInteger))objc_msgSend)([NSCursor class], sel, position, both_ways);
+}
+
+// Termy: a cursor of the system's own images that NSCursor has no method for, its point at the centre.
+static NSCursor *system_image_cursor(NSString *name) {
+    static NSMutableDictionary<NSString *, NSCursor *> *made;
+    if (!made) made = [[NSMutableDictionary alloc] init];
+    NSCursor *known = made[name];
+    if (known) return known;
+    NSString *path = [NSString stringWithFormat:@"/System/Library/Frameworks/ApplicationServices.framework/Versions/A/Frameworks/HIServices.framework/Versions/A/Resources/cursors/%@/cursor.pdf", name];
+    NSImage *image = [[NSImage alloc] initWithContentsOfFile:path];
+    NSCursor *cursor = image
+        ? [[NSCursor alloc] initWithImage:image hotSpot:NSMakePoint(image.size.width / 2.0, image.size.height / 2.0)]
+        : [NSCursor arrowCursor];
+    made[name] = cursor;
+    return cursor;
+}
+
+// Termy: no pointer: a clear image, as [NSCursor hide] is counted and outlives the window's hover.
+static NSCursor *hidden_cursor(void) {
+    static NSCursor *cursor;
+    if (!cursor) cursor = [[NSCursor alloc] initWithImage:[[NSImage alloc] initWithSize:NSMakeSize(16.0, 16.0)] hotSpot:NSZeroPoint];
+    return cursor;
+}
+
 static NSCursor *ns_cursor_for(uint32_t kind) {
     switch (kind) {
         case UI_CURSOR_POINTER:   return [NSCursor pointingHandCursor];
         case UI_CURSOR_TEXT:      return [NSCursor IBeamCursor];
-        case UI_CURSOR_RESIZE_EW: return [NSCursor resizeLeftRightCursor];
-        case UI_CURSOR_RESIZE_NS: return [NSCursor resizeUpDownCursor];
+        case UI_CURSOR_RESIZE_EW: return frame_resize_cursor(MAC_FRAME_LEFT) ?: [NSCursor resizeLeftRightCursor];
+        case UI_CURSOR_RESIZE_NS: return frame_resize_cursor(MAC_FRAME_TOP) ?: [NSCursor resizeUpDownCursor];
+        // Termy: the shapes after it, in the order of ui.PointerCursor.
+        case UI_CURSOR_HIDDEN: return hidden_cursor();
+        case 6u:  return [NSCursor dragLinkCursor];
+        case 7u:  return system_image_cursor(@"cell");
+        case 8u:  return [NSCursor dragCopyCursor];
+        case 9u:  return [NSCursor crosshairCursor];
+        case 10u: return [NSCursor resizeUpCursor];
+        case 11u: return [NSCursor resizeDownCursor];
+        case 12u: return [NSCursor resizeRightCursor];
+        case 13u: return [NSCursor resizeLeftCursor];
+        case 14u: return frame_resize_cursor(MAC_FRAME_TOP | MAC_FRAME_RIGHT) ?: named_cursor(@"_windowResizeNorthEastSouthWestCursor") ?: [NSCursor arrowCursor];
+        case 15u: return frame_resize_cursor(MAC_FRAME_TOP | MAC_FRAME_LEFT) ?: named_cursor(@"_windowResizeNorthWestSouthEastCursor") ?: [NSCursor arrowCursor];
+        case 16u: return named_cursor(@"columnResizeCursor") ?: [NSCursor resizeLeftRightCursor];
+        case 17u: return named_cursor(@"rowResizeCursor") ?: [NSCursor resizeUpDownCursor];
+        case 18u: return [NSCursor openHandCursor];
+        case 19u: return [NSCursor closedHandCursor];
+        case 20u: return named_cursor(@"_helpCursor") ?: [NSCursor arrowCursor];
+        case 21u: return system_image_cursor(@"move");
+        case 22u: return [NSCursor operationNotAllowedCursor];
+        case 23u: case 24u: return named_cursor(@"busyButClickableCursor") ?: [NSCursor arrowCursor];
+        case 25u: return named_cursor(@"zoomInCursor") ?: named_cursor(@"_zoomInCursor") ?: [NSCursor arrowCursor];
+        case UI_CURSOR_LAST: return named_cursor(@"zoomOutCursor") ?: named_cursor(@"_zoomOutCursor") ?: [NSCursor arrowCursor];
         default:                  return [NSCursor arrowCursor];
     }
 }
@@ -4148,7 +4213,7 @@ static void apply_cursor_invalidation(uint64_t host) {
 }
 
 uint64_t blood_ui_set_cursor(uint64_t host, uint32_t kind) {
-    if (kind > UI_CURSOR_RESIZE_NS) return 0u;
+    if (kind > UI_CURSOR_LAST) return 0u;
     bool has_win = false;
     {
         BORROW_SHELL(s, host);

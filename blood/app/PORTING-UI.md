@@ -429,7 +429,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 | `key` | ok | the node's key argument |
 | `size` | ok | `Box.align`/`justify`, `Style.pad` in a `v.stack` for a position, `Sizing` |
 | `instant` | own | drop it: nothing animates unless a style says so, and unchanged rows do not rebuild |
-| `Cursor`, `cursor` | host | `sh.set_cursor(PointerCursor)`: macOS works for 5 shapes, Linux ignores it; hidden and the other shapes missing |
+| `Cursor`, `cursor` | host | `sh.set_cursor(PointerCursor)`: 27 shapes and hidden, with Rune's NSCursor choices on macOS |
 
 ### `search.rs`
 
@@ -591,7 +591,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 | `scale_xy` | own | double rows draw at `2 * cell_w` and twice the font size with `PaintText.shift_y` |
 | `instant` | own | drop it: nothing animates unless a style says so, and unchanged rows do not rebuild |
 | `underline` | own | `paint_rect` under the text |
-| `Cursor`, `cursor` | host | `sh.set_cursor(PointerCursor)`: macOS works for 5 shapes, Linux ignores it; hidden and the other shapes missing |
+| `Cursor`, `cursor` | host | `sh.set_cursor(PointerCursor)`: 27 shapes and hidden, with Rune's NSCursor choices on macOS |
 | `OptionAsAlt`, `ime_option_as_alt_mode` | host | macOS always composes with Option: the host needs the mode, and the side |
 | `SystemMaterial` | host | with `system_material` |
 | `chrome_insets`, `titlebar_inset` | host | macOS `Toolbar.Unified`; the traffic lights' place and size are not reported. Linux: the window manager's frame, and none on Wayland compositors without xdg-decoration |
@@ -845,7 +845,7 @@ The rest of the frame is the software Vulkan driver painting pixels on the CPU (
 | `scale` | ok | `Tx.scale`; X11 always reports 1.0: host |
 | `update` | ok | put the work in state the threads share (`std.sync.Mutex`), then `app.handle.Handle.wake` |
 | `Display` | host | `sh.window_display()` is the window's display; a list of all of them is missing |
-| `cursor` | host | `sh.set_cursor(PointerCursor)`: macOS works for 5 shapes, Linux ignores it; hidden and the other shapes missing |
+| `cursor` | host | `sh.set_cursor(PointerCursor)`: 27 shapes and hidden, with Rune's NSCursor choices on macOS |
 
 ### `tests/menus.rs`
 
