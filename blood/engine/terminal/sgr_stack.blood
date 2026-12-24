@@ -105,8 +105,9 @@ pub fn Terminal.report_sgr(mut t: Terminal, params: engine.parser.Params) {
     let .Some(r) = t.rect(params, 0) else { return }
     let common: Option<engine.style.Style> = .None
     for y in r.top..r.bottom + 1 {
+        let row = t.grid.row(y)
         for x in r.left..r.right + 1 {
-            let cell = t.grid.row(y).cell(x)
+            let cell = row.cell(x)
             if cell.flags().contains(engine.cell.CellFlags.WIDE_SPACER) { continue }
             let style = t.style(cell.style()).clone()
             common = if common is .Some(c) { .Some(intersect(c, style)) } else { .Some(style) }

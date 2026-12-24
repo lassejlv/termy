@@ -79,3 +79,10 @@ test "columns" {
     t.feed(b"\x1b[2;4H\x1b9")
     assert engine.tests.common.pos(t) == (4, 1) // elsewhere they move the cursor
 }
+
+/// Not in Rust, where DECSERA reads the stale cell and the deleted character comes back.
+test "a selective erase does not bring back a deleted row" {
+    let t = engine.tests.common.term(7, 3)
+    t.feed(b"\x1b[1\"qabcd\x1b[1M\x1b[1;3;1;7${")
+    assert engine.tests.common.grid(t)[0] == "......."
+}

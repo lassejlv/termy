@@ -159,7 +159,8 @@ pub fn Terminal.report_checksum(mut t: Terminal, params: engine.parser.Params) {
     let sum: u32 = 0
     if t.rect(params, 2) is .Some(r) {
         for y in r.top..r.bottom + 1 {
-            for x in r.left..r.right + 1 { sum = sum.wrapping_add(t.cell_checksum(t.grid.row(y).cell(x), ext)) }
+            let row = t.grid.row(y)
+            for x in r.left..r.right + 1 { sum = sum.wrapping_add(t.cell_checksum(row.cell(x), ext)) }
         }
     }
     if ext & 1 == 0 { sum = 0u32.wrapping_sub(sum) }
