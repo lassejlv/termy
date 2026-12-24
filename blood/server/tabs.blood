@@ -1,5 +1,136 @@
-/// Window-scoped tab requests.
+/// Window-scoped tab requests, close checks and forwarding `--new-tab` to the front window.
 namespace server.tabs
+
+/// Sends what an older server can do through the CLI's requests.
+pub fn legacy(move request: server.wire.Reader) needs { server.host.Host, std.sys.Stdio } fails { server.output.Failure } {
+    let request = move request
+    let pane = request.number() catch { e => fail server.output.Failure.io(e) }
+    let args: Vec<str> = match TabAction.read(move request)? {
+        .Select(id) => ["tab", "switch", "t$id"],
+        .Rename(id, name) if !name.is_empty() && !name.starts_with("-") => ["tab", "rename", "t$id", name],
+        .ConfirmClose(id) => ["tab", "close", "t$id"],
+        _ => fail server.output.Failure.invalid(
+            "This action requires a server restart. Save your work first: restarting ends every session.",
+        ),
+    }
+    let result = server.cli.control(args, .Some(pane), .None)?
+    if result.failed { fail server.output.Failure.invalid(result.text) }
+}
+
+@derive(Eq, Show, Default)
+pub struct Controls {
+    target: Option<u32> = .None,
+    confirm: Option<(u32, str)> = .None,
+    raise: bool = false,
+    /// Raising also activates the app and takes the keyboard (a forwarded launch).
+    focus: bool = false,
+    closing: Option<(u32, Vec<u32>)> = .None,
+}
+
+/// Opens a tab in the front window of a running host. Whether one took it.
+pub fn forward_tab(launch: server.desktop.Launch) -> bool needs { server.host.Host } fails { server.wire.Error } {
+    let socket = server.local.connect(.None) catch {
+        e => if server.local.retired(e) { return false } else { fail e }
+    }
+    defer std.os.close_quiet(move socket)
+    server.wire.send(socket, [server.wire.NEW_TAB])?
+    if (server.wire.read_byte(socket) ?? 0) == 0 { return false }
+    let message = launch.message(server.wire.NEW_TAB)
+    server.wire.send(socket, message.view_of()[1..])?
+    server.wire.receive(socket, mut message, server.wire.REQUEST_LIMIT)?
+    if !message.is_empty() { fail server.wire.Error.other(std.text.from_utf8_lossy(message)) }
+    true
+}
+
+/// The window to forward to: the focused one first, then the one of the current session, then
+/// the latest. Its ID, and whether it takes tab requests.
+priv fn front(w: server.model.World) -> Option<(u32, bool)> {
+    let best: Option<(bool, bool, u32, bool)> = .None
+    for s in w.sessions {
+        for v in s.viewers {
+            let key = (v.focused, s.id == w.active, v.id, v.controls.is_some())
+            if best is .Some(b) && !(key > b) { continue }
+            best = .Some(key)
+        }
+    }
+    if best is .Some(b) { .Some((b.2, b.3)) } else { .None }
+}
+
+pub fn forward(socket: std.os.Fd, host: server.host.Server) needs { server.host.Host } fails { server.wire.Error } {
+    let found = host.world.with { mut w => front(w) }
+    let viewer: u32 = 0
+    if found is .Some(f) && f.1 { viewer = f.0 }
+    if viewer == 0 {
+        server.wire.write_all(socket, [0])?
+        return
+    }
+    server.wire.write_all(socket, [1])?
+    let message: Vec<u8> = []
+    server.wire.receive(socket, mut message, server.wire.REQUEST_LIMIT)?
+    let result = host.world.with { mut w => try open_in(mut w, viewer, server.wire.Reader { data: std.mem.take(mut message) }) }
+    let error = if result is .Err(e) { e.message.clone() } else { "" }
+    server.wire.send(socket, error)?
+}
+
+priv fn open_in(mut w: server.model.World, viewer: u32, move message: server.wire.Reader) needs { server.host.Host } fails { server.output.Failure } {
+    let .Some(index) = w.viewing(viewer) else { fail server.output.Failure.missing("window closed") }
+    open(mut w, index, viewer, move message, true)?
+}
+
+/// A tab after window `viewer`'s, which a native tab's window opens a window for.
+pub fn open(mut w: server.model.World, index: u64, viewer: u32, move message: server.wire.Reader, raise: bool) needs { server.host.Host } fails { server.output.Failure } {
+    let (launch, search_path) = server.desktop.Launch.read(move message) catch { e => fail server.output.Failure.io(e) }
+    let open = server.command.Open { cwd: launch.cwd.clone(), command: launch.command.clone(), search_path }
+    let at = w.create(.Tab, .Some(w.seat(index, viewer)), open)?
+    w.select(at, .Some(index))
+    let native = w.sessions[index].native()
+    if native && raise { w.sessions[index].focusing = .Some(w.sessions[index].tabs[at.tab].id) }
+    if native && launch.input.is_some() {
+        w.sessions[index].typing.push((at.pane, launch.input ?? ""))
+        return
+    }
+    let .Some(v) = w.sessions[index].viewer_index(viewer) else { return }
+    if raise { w.sessions[index].viewers[v].edit_controls { mut c => c.raise = true } }
+    if launch.input is .Some(text) { w.sessions[index].viewers[v].typing.push((at.pane, text.clone())) }
+}
+
+/// Changes the window's controls, if it has any.
+pub fn server.model.Viewer.edit_controls(mut v: server.model.Viewer, f: (mut Controls) -> ()) {
+    let .Some(controls) = std.mem.replace(mut v.controls, .None) else { return }
+    let controls = controls
+    f(mut controls)
+    v.controls = .Some(controls)
+}
+
+pub fn handle(host: server.host.Server, mut w: server.model.World, index: u64, viewer: u32, move message: server.wire.Reader) needs { server.host.Host } fails { server.output.Failure } {
+    let result = try answer(host, mut w, index, viewer, move message)
+    if w.viewing(viewer) == .Some(index) {
+        let target: u32 = if result is .Ok(done) && done { w.seat(index, viewer).pane } else { 0 }
+        if w.sessions[index].viewer_index(viewer) is .Some(at) && w.sessions[index].viewers[at].controls.is_some() {
+            w.sessions[index].viewers[at].edit_controls { mut c => c.target = .Some(target) }
+            w.sessions[index].viewers[at].wake()
+        }
+    }
+    if result is .Err(e) { fail e }
+}
+
+/// Whether the window's keyboard is where it expects it after the request.
+priv fn answer(host: server.host.Server, mut w: server.model.World, index: u64, viewer: u32, move message: server.wire.Reader) -> bool needs { server.host.Host } fails { server.output.Failure } {
+    let message = move message
+    let session = message.number() catch { e => fail server.output.Failure.io(e) }
+    if session != w.sessions[index].id { return false }
+    let pane = message.number() catch { e => fail server.output.Failure.io(e) }
+    if pane != w.seat(index, viewer).pane { return false }
+    if message.left() > 0 && message.rest()[0] == 0 {
+        message.at += 1
+        open(mut w, index, viewer, move message, false)?
+        return true
+    }
+    TabAction.read(move message)?.apply(host, mut w, index, viewer)?
+}
+
+/// The most splits a tab can hold: one fewer than its panes.
+const MAX_SPLITS: u32 = 64
 
 /// What a window asks of its session's tabs and the panes in them, by ID.
 @derive(Eq, Show)
@@ -20,4 +151,209 @@ pub enum TabAction {
     ClosePane(u32),
     /// Close pane `id` after the user confirmed it.
     ConfirmClosePane(u32),
+}
+
+const SIDES: [engine.config.Side; 4] = [.Left, .Right, .Up, .Down]
+
+/// The tab of session `index` holding pane `id`.
+priv fn tab_of(w: server.model.World, index: u64, id: u32) -> Option<u64> {
+    w.sessions[index].tabs.find_index({ t => t.panes().contains(id) })
+}
+
+pub fn TabAction.encode(a: TabAction, mut out: Vec<u8>) {
+    let (op, id): (u8, u32) = match a {
+        .Select(id) => (1, id),
+        .Move(id, _) => (2, id),
+        .Rename(id, _) => (3, id),
+        .Close(id) => (4, id),
+        .CloseSingle(id) => (5, id),
+        .ConfirmClose(id) => (6, id),
+        .Split(id, _) => (7, id),
+        .Focus(id) => (8, id),
+        .Ratios(id, _) => (9, id),
+        .ClosePane(id) => (10, id),
+        .ConfirmClosePane(id) => (11, id),
+    }
+    out.push(op)
+    server.wire.number(mut out, id)
+    match a {
+        .Move(_, to) => server.wire.number(mut out, to),
+        .Rename(_, name) => server.wire.text(mut out, name),
+        .Split(_, side) => out.push(match side {
+            .Left => 0,
+            .Right => 1,
+            .Up => 2,
+            .Down => 3,
+        }),
+        .Ratios(_, ratios) => {
+            server.wire.number(mut out, ratios.len().to_u32())
+            for ratio in ratios { server.wire.number(mut out, std.f32.to_bits(ratio)) }
+        }
+        _ => {}
+    }
+}
+
+priv fn TabAction.read(move input: server.wire.Reader) -> TabAction fails { server.output.Failure } {
+    let input = move input
+    decode(mut input) catch {
+        server.output.Failure { code, message } => fail server.output.Failure { code, message },
+        e => fail server.output.Failure.io(e),
+    }
+}
+
+priv fn decode(mut input: server.wire.Reader) -> TabAction fails { server.wire.Error, server.output.Failure } {
+    let op = input.byte()?
+    let id = input.number()?
+    let action: TabAction = match op {
+        1 => .Select(id),
+        2 => .Move(id, input.number()?),
+        3 => {
+            let label = input.text()?
+            .Rename(id, if label.is_empty() { "" } else { server.command.name(label)? })
+        }
+        4 => .Close(id),
+        5 => .CloseSingle(id),
+        6 => .ConfirmClose(id),
+        7 => {
+            let side = input.byte()?.to_u64()
+            if side >= SIDES.len() { fail server.output.Failure.invalid("unknown side") }
+            .Split(id, SIDES[side])
+        }
+        8 => .Focus(id),
+        9 => {
+            let count = input.number()?
+            if count > MAX_SPLITS { fail server.output.Failure.invalid("too many splits") }
+            let ratios: Vec<f32> = []
+            for _ in 0..count { ratios.push(std.f32.from_bits(input.number()?)) }
+            .Ratios(id, ratios)
+        }
+        10 => .ClosePane(id),
+        11 => .ConfirmClosePane(id),
+        _ => fail server.output.Failure.invalid("unknown tab action"),
+    }
+    input.end()?
+    action
+}
+
+/// Whether it was done; not when the target is gone or the window must ask first.
+priv fn TabAction.apply(a: TabAction, host: server.host.Server, mut w: server.model.World, index: u64, viewer: u32) -> bool needs { server.host.Host } fails { server.output.Failure } {
+    let current = w.seat(index, viewer)
+    match a {
+        .Select(id) => {
+            let .Some(tab) = w.sessions[index].tab_index(id) else { return false }
+            w.select(server.model.Place { tab, pane: w.sessions[index].tabs[tab].focus, ..current }, .Some(index))
+        }
+        .Move(id, to) => {
+            let .Some(from) = w.sessions[index].tab_index(id) else { return false }
+            let .Some(to) = w.sessions[index].tab_index(to) else { return false }
+            let active = w.sessions[index].tabs[current.tab].id
+            let .Some(tab) = w.sessions[index].tabs.try_remove(from) else { return false }
+            w.insert_tab(index, to, tab)
+            w.sessions[index].active = w.sessions[index].tab_index(active) ?? 0
+            w.sessions[index].changed()
+            w.workspace_changed(w.sessions[index].id)
+        }
+        .Rename(id, name) => {
+            let .Some(tab) = w.sessions[index].tab_index(id) else { return false }
+            w.sessions[index].tabs[tab].name = if name.is_empty() { .None } else { .Some(name.clone()) }
+            w.sessions[index].changed()
+        }
+        .Close(id) => return close_tab(host, mut w, index, viewer, current, id, .Ask)?,
+        .CloseSingle(id) => return close_tab(host, mut w, index, viewer, current, id, .AskSingle)?,
+        .ConfirmClose(id) => return close_tab(host, mut w, index, viewer, current, id, .Confirmed)?,
+        .Split(pane, side) => {
+            let .Some(tab) = tab_of(w, index, pane) else { return false }
+            let open = server.command.Open { side }
+            let at = w.create(.Pane, .Some(server.model.Place { tab, pane, ..current }), open)?
+            w.select(at, .Some(index))
+        }
+        .Focus(pane) => {
+            let .Some(tab) = tab_of(w, index, pane) else { return false }
+            w.select(server.model.Place { tab, pane, ..current }, .Some(index))
+        }
+        .Ratios(id, ratios) => {
+            let .Some(tab) = w.sessions[index].tab_index(id) else { return false }
+            if !w.sessions[index].tabs[tab].root.set_ratios(ratios) { return false }
+            w.fit(server.model.Place { tab, pane: w.sessions[index].tabs[tab].focus, ..current })
+        }
+        .ClosePane(pane) => return close_pane(host, mut w, index, viewer, current, pane, .Ask)?,
+        .ConfirmClosePane(pane) => return close_pane(host, mut w, index, viewer, current, pane, .Confirmed)?,
+    }
+    true
+}
+
+/// How a window closes something: asking while a program runs in it, that and only a tab with one
+/// pane, or after the person said yes.
+@derive(Copy, Eq)
+enum Closing { Ask, AskSingle, Confirmed }
+
+/// The first program that runs in one of the panes, when the config wants to be asked.
+priv fn busy(w: server.model.World, panes: [u32]) -> Option<str> needs { server.host.Host } {
+    if !w.config.general.warn_on_quit_with_running_process { return .None }
+    for id in panes {
+        let program = w.panes[w.pane_at(id)].running()
+        if program.is_some() { return program }
+    }
+    .None
+}
+
+/// Whether window `v` may close `panes` now. If not, it is told to ask.
+priv fn cleared(mut w: server.model.World, index: u64, v: u64, id: u32, panes: [u32], how: Closing, changed: str) -> bool needs { server.host.Host } fails { server.output.Failure } {
+    let asked: Vec<u32> = []
+    for pane in panes { asked.push(pane) }
+    if how == .Confirmed {
+        let same = false
+        w.sessions[index].viewers[v].edit_controls { mut c =>
+            same = c.closing == .Some((id, asked.clone()))
+            c.closing = .None
+        }
+        if !same { fail server.output.Failure.missing(changed) }
+        return true
+    }
+    let .Some(program) = busy(w, panes) else { return true }
+    w.sessions[index].viewers[v].edit_controls { mut c =>
+        c.confirm = .Some((id, program.clone()))
+        c.closing = .Some((id, asked.clone()))
+    }
+    false
+}
+
+priv fn close_tab(host: server.host.Server, mut w: server.model.World, index: u64, viewer: u32, current: server.model.Place, id: u32, how: Closing) -> bool needs { server.host.Host } fails { server.output.Failure } {
+    let .Some(tab) = w.sessions[index].tab_index(id) else { return false }
+    let focus = w.sessions[index].tabs[tab].focus
+    if how == .AskSingle && w.sessions[index].tabs[tab].root != .Pane(focus) { return false }
+    let panes = w.sessions[index].tabs[tab].panes()
+    let .Some(v) = w.sessions[index].viewer_index(viewer) else { return false }
+    if w.sessions[index].viewers[v].controls.is_none() { return false }
+    if !cleared(mut w, index, v, id, panes, how, "Tab changed while waiting for confirmation")? { return false }
+    host.close(mut w, .Tab, server.model.Place { tab, pane: focus, ..current })
+    true
+}
+
+priv fn close_pane(host: server.host.Server, mut w: server.model.World, index: u64, viewer: u32, current: server.model.Place, pane: u32, how: Closing) -> bool needs { server.host.Host } fails { server.output.Failure } {
+    let .Some(tab) = tab_of(w, index, pane) else { return false }
+    let .Some(v) = w.sessions[index].viewer_index(viewer) else { return false }
+    if w.sessions[index].viewers[v].controls.is_none() { return false }
+    if !cleared(mut w, index, v, pane, [pane], how, "Pane changed while waiting for confirmation")? { return false }
+    host.close(mut w, .Pane, server.model.Place { tab, pane, ..current })
+    true
+}
+
+test "tab requests round trip and refuse nonsense" {
+    let all: Vec<TabAction> = [
+        .Select(1), .Move(1, 2), .Rename(3, "work"), .Rename(3, ""), .Close(4), .CloseSingle(5), .ConfirmClose(6),
+        .Split(7, .Left), .Split(7, .Down), .Focus(8), .Ratios(9, [0.25, 0.5]), .ClosePane(10), .ConfirmClosePane(11),
+    ]
+    for action in all {
+        let out: Vec<u8> = []
+        action.encode(mut out)
+        assert TabAction.read(server.wire.Reader { data: out })? == action
+    }
+    let side: Vec<u8> = []
+    TabAction.Split(7, .Right).encode(mut side)
+    assert side == b"\x07\x07\0\0\0\x01"
+    side[5] = 4
+    assert (try TabAction.read(server.wire.Reader { data: side })) == .Err(server.output.Failure.invalid("unknown side"))
+    assert (try TabAction.read(server.wire.Reader { data: b"\x63\0\0\0\0" })) == .Err(server.output.Failure.invalid("unknown tab action"))
+    assert (try TabAction.read(server.wire.Reader { data: b"\x01\0\0\0\0\0" })) is .Err(e) && e.code == "server_unavailable"
 }

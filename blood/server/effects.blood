@@ -1,0 +1,152 @@
+/// Only the owner emits host events. Send the ones the desktop acts on, once,
+/// even when a checkpoint replaces buffered output. Never replay detached requests.
+namespace server.effects
+
+/// Encodes the terminal's events. Whether the directory changed.
+pub fn take(mut terminal: engine.terminal.Terminal, mut out: Vec<u8>) -> bool {
+    out.clear()
+    let cwd_changed = false
+    for event in terminal.drain_events() {
+        match event {
+            .Title(_) => out.push(1),
+            .Cwd(_) => {
+                cwd_changed = true
+                out.push(2)
+            }
+            .Bell => out.push(3),
+            .Badge(_) => out.push(4),
+            .TabColor(_) => out.push(5),
+            .ProgramStatus => out.push(6),
+            .Progress(_) => out.push(7),
+            .PointerShape(_) => out.push(8),
+            .ClipboardStore { selection, data } => {
+                out.push(9)
+                out.push(selection)
+                server.wire.number(mut out, data.len().to_u32())
+                out.push_bytes(data)
+            }
+            .ClipboardLoad { selection } => { out.push(10); out.push(selection) }
+            .ClipboardReadRequest { selection } => { out.push(11); out.push(selection) }
+            .ResizeRequest { cols, rows } => {
+                out.push(12)
+                out.push_u16_le(cols)
+                out.push_u16_le(rows)
+            }
+            .Notification { title, body } => {
+                out.push(13)
+                server.wire.text(mut out, title)
+                server.wire.text(mut out, body)
+            }
+            .DesktopNotification(boxed) => {
+                out.push(14)
+                let note = boxed.view()
+                server.wire.text(mut out, note.id ?? "")
+                server.wire.text(mut out, note.title)
+                server.wire.text(mut out, note.body)
+                server.wire.text(mut out, note.sound ?? "")
+                server.wire.args(mut out, note.buttons)
+                out.push(match note.occasion {
+                    .Always => 0,
+                    .Unfocused => 1,
+                    .Invisible => 2,
+                })
+            }
+            .CloseNotification { id } => { out.push(15); server.wire.text(mut out, id) }
+            .NotificationsAliveQuery { id } => { out.push(16); server.wire.text(mut out, id) }
+            .Attention(attention) => out.push(match attention {
+                .Once => 17,
+                .Continuous => 18,
+                .Stop => 19,
+            }),
+            .FontChange(request) => match request {
+                .Reset => out.push(20),
+                .Step(n) => { out.push(21); server.wire.number(mut out, n.to_u32()) }
+                .Set { family, size } => {
+                    out.push(22)
+                    server.wire.text(mut out, family)
+                    server.wire.number(mut out, if size is .Some(s) { std.f32.to_bits(s) } else { 0 })
+                }
+            },
+            .WindowOp(_) => {}
+            .UserVar { .. } => {}
+            .RemoteHost(_) => {}
+            .LogFile(_) => {}
+            .Logging(_) => {}
+            .AppId(_) => {}
+            .ClipboardWrite => {}
+            .ClipboardMimeRead => {}
+            .FileDownload { .. } => {}
+            .Contexts => {}
+        }
+    }
+    cwd_changed
+}
+
+/// `None` for an empty text.
+priv fn optional(s: str) -> Option<str> { if s.is_empty() { .None } else { .Some(s.clone()) } }
+
+pub fn deliver(mut terminal: engine.terminal.Terminal, move data: Vec<u8>) fails { server.wire.Error } {
+    let reader = server.wire.Reader { data }
+    while reader.left() > 0 {
+        let event = read(terminal, mut reader)?
+        terminal.deliver_view_event(event)
+    }
+}
+
+/// The state behind an event is in the mirror already, so only what is not travels.
+priv fn read(terminal: engine.terminal.Terminal, mut reader: server.wire.Reader) -> engine.terminal.Event fails { server.wire.Error } {
+    match reader.byte()? {
+        1 => .Title(terminal.title().to_owned()),
+        2 => .Cwd((terminal.cwd() ?? "").to_owned()),
+        3 => .Bell,
+        4 => .Badge(terminal.badge().to_owned()),
+        5 => .TabColor(terminal.tab_color()),
+        6 => .ProgramStatus,
+        7 => .Progress(terminal.progress()),
+        8 => .PointerShape(terminal.pointer_shape()),
+        9 => {
+            let selection = reader.byte()?
+            let size = reader.number()?.to_u64()
+            let data: Vec<u8> = []
+            data.push_bytes(reader.take(size)?)
+            .ClipboardStore { selection, data }
+        }
+        10 => .ClipboardLoad { selection: reader.byte()? },
+        11 => .ClipboardReadRequest { selection: reader.byte()? },
+        12 => {
+            let cols = reader.short()?
+            .ResizeRequest { cols, rows: reader.short()? }
+        }
+        13 => {
+            let title = reader.text()?
+            .Notification { title, body: reader.text()? }
+        }
+        14 => {
+            let id = optional(reader.text()?)
+            let title = reader.text()?
+            let body = reader.text()?
+            let sound = optional(reader.text()?)
+            let buttons = reader.args()?
+            let occasion: engine.terminal.Occasion = match reader.byte()? {
+                0 => .Always,
+                1 => .Unfocused,
+                2 => .Invisible,
+                _ => fail server.wire.invalid(),
+            }
+            .DesktopNotification(Box.new(engine.terminal.DesktopNotification { id, title, body, sound, buttons, occasion }))
+        }
+        15 => .CloseNotification { id: reader.text()? },
+        16 => .NotificationsAliveQuery { id: reader.text()? },
+        17 => .Attention(.Once),
+        18 => .Attention(.Continuous),
+        19 => .Attention(.Stop),
+        20 => .FontChange(.Reset),
+        21 => .FontChange(.Step(reader.number()?.to_i32())),
+        22 => {
+            let family = reader.text()?
+            let size = std.f32.from_bits(reader.number()?)
+            .FontChange(.Set { family, size: if size > 0.0 && std.f32.is_finite(size) { .Some(size) } else { .None } })
+        }
+        _ => fail server.wire.invalid(),
+    }
+}

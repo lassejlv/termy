@@ -1,0 +1,295 @@
+/// Only a desktop layout crosses a host restart. Never encode engine checkpoints here.
+namespace server.recovery
+
+const MAGIC: [u8; 16] = b"TERMY-WORKSPACE\x01"
+const MAX_SHELLS: u64 = 64
+
+@derive(Default)
+pub struct Recovery { desktop: Option<u32> = .None, launched: bool = false, queued: bool = false }
+
+@derive(Default)
+pub struct Writer { previous: Vec<u8> = [] }
+
+pub fn Writer.update(mut w: Writer, snapshot: Option<Vec<u8>>) needs { std.os.Libc, std.sys.Fs, std.sys.Env, server.local.private.Sys } {
+    match snapshot {
+        .None => {
+            server.recovery.store.clear()
+            w.previous.clear()
+        }
+        .Some(bytes) => if bytes != w.previous && (try server.recovery.store.write(bytes)) is .Ok(_) { w.previous = bytes.clone() },
+    }
+}
+
+/// The working directory of the pane's program.
+priv fn verified(pane: server.pane.Pane) -> Option<str> needs { std.sys.Fs, server.recovery.directory.Sys } {
+    if !pane.process.is_alive() { return .None }
+    server.recovery.directory.process_directory(pane.process.pid())
+}
+
+namespace server.model
+
+pub fn World.desktop_selected(mut w: World, index: u64) {
+    let id = w.sessions[index].id
+    if w.sessions[index].attached() {
+        w.recovery.desktop = .Some(id)
+        w.recovery.launched = true
+    }
+    w.workspace_changed(id)
+}
+
+pub fn World.workspace_changed(mut w: World, session: u32) {
+    if w.recovery.desktop == .Some(session) && w.config.general.restore_workspace { w.queue_workspace() }
+}
+
+pub fn World.desktop_closed(mut w: World, session: u32) {
+    if w.recovery.desktop != .Some(session) { return }
+    w.recovery.desktop = .None
+    if w.session_index(w.active) is .Some(i) {
+        if w.sessions[i].attached() { w.recovery.desktop = .Some(w.active) }
+    }
+    if w.config.general.restore_workspace { w.queue_workspace() }
+}
+
+pub fn World.queue_workspace(mut w: World) {
+    if !w.recovery.queued {
+        w.recovery.queued = true
+        let _ = w.wake.send(.Workspace)
+    }
+}
+
+pub fn World.workspace_snapshot(mut w: World) -> Option<Vec<u8>> needs { std.sys.Fs, server.recovery.directory.Sys } {
+    w.recovery.queued = false
+    if !w.config.general.restore_workspace { return .None }
+    let .Some(desktop) = w.recovery.desktop else { return .None }
+    let .Some(index) = w.session_index(desktop) else { return .None }
+    server.recovery.encode(w, index)
+}
+
+pub fn World.has_desktop(w: World) -> bool { w.recovery.desktop.is_some() }
+
+/// Rebuilds the last desktop layout with fresh shells, once per host.
+pub fn World.restore(mut w: World, grid: Option<(u16, u16)>) -> Option<Place> needs { server.host.Host } {
+    if !w.config.general.restore_workspace || w.recovery.launched || !w.sessions.is_empty() { return .None }
+    w.recovery.launched = true
+    let bytes = server.recovery.store.load() catch { _ => return .None }
+    let .Some(layout) = server.recovery.decode(bytes, mut w.next) else { return .None }
+    let grid = grid ?? (80, 24)
+    let session = w.allocate() catch { server.output.Failure { .. } => return .None }
+    let config = w.config.clone()
+    config.shell.working_dir = .None
+    config.shell.working_dir_fallback = .Home
+    let area: [f32; 4] = [0.0, 0.0, grid.0.to_f32(), grid.1.to_f32()]
+    let panes: Vec<server.pane.Pane> = Vec.new()
+    for tab in layout.tabs {
+        let rects: Vec<(u32, [f32; 4])> = []
+        let dividers: Vec<server.layout.Divider> = []
+        tab.root.lay_out(area, mut rects, mut dividers)
+        for (id, r) in rects {
+            let size = (std.f32.max(r[2], 1.0).to_u16(), std.f32.max(r[3], 1.0).to_u16())
+            match move w.recover((session, tab.id, id), layout.path(id), size, config) {
+                .Some(pane) => panes.push(move pane),
+                .None => {
+                    close_panes(move panes)
+                    return .None
+                }
+            }
+        }
+    }
+    close_panes(move std.mem.replace(mut w.panes, move panes))
+    let server.recovery.Layout { tabs, active, .. } = move layout
+    .Some(w.add_session(session, .None, move tabs, active, grid))
+}
+
+/// A shell in `path` if it is still there, else in the home directory.
+priv fn World.recover(w: World, ids: (u32, u32, u32), path: Option<str>, size: (u16, u16), config: engine.config.Config) -> Option<server.pane.Pane> needs { server.host.Host } {
+    let scheme: Option<engine.terminal.ColorScheme> = if w.appearance is .Some(a) { .Some(a.1) } else { .None }
+    if path is .Some(path) && server.recovery.directory.available(path) {
+        let open = server.command.Open { cwd: .Some(path.clone()) }
+        match move (try server.pane.Pane.spawn(ids, open, size, config, scheme, w.wake)) {
+            .Ok(pane) => return .Some(move pane),
+            .Err(_) => {}
+        }
+    }
+    match move (try server.pane.Pane.spawn(ids, server.command.Open {}, size, config, scheme, w.wake)) {
+        .Ok(pane) => .Some(move pane),
+        .Err(_) => .None,
+    }
+}
+
+namespace server.recovery
+
+pub fn encode(w: server.model.World, index: u64) -> Option<Vec<u8>> needs { std.sys.Fs, server.recovery.directory.Sys } {
+    let id = w.sessions[index].id
+    if w.pane_count(id) > MAX_SHELLS { return .None }
+    let out: Vec<u8> = []
+    out.push_bytes(MAGIC)
+    out.push(w.sessions[index].tabs.len().to_u8())
+    out.push(w.sessions[index].active.to_u8())
+    for tab in w.sessions[index].tabs { write_node(mut out, tab.root, tab.focus, w) }
+    out.push_u64_le(checksum(out))
+    .Some(out)
+}
+
+priv fn checksum(bytes: [u8]) -> u64 {
+    let hash: u64 = 0xcbf2_9ce4_8422_2325
+    for b in bytes { hash = (hash ^ b.to_u64()).wrapping_mul(0x100_0000_01b3) }
+    hash
+}
+
+priv fn write_node(mut out: Vec<u8>, node: server.layout.Node, focus: u32, w: server.model.World) needs { std.sys.Fs, server.recovery.directory.Sys } {
+    match node {
+        .Pane(id) => {
+            out.push(if id == focus { 1 } else { 0 })
+            let path: Option<str> = if w.pane_index(id) is .Some(at) { verified(w.panes[at]) } else { .None }
+            server.wire.text(mut out, path ?? "")
+        }
+        .Split { axis, ratio, children } => {
+            out.push(match axis {
+                .Row => 2,
+                .Column => 3,
+            })
+            server.wire.number(mut out, std.f32.to_bits(ratio))
+            for child in children { write_node(mut out, child, focus, w) }
+        }
+    }
+}
+
+pub struct Layout { tabs: Vec<server.model.Tab>, active: u64, paths: Vec<(u32, str)> }
+
+pub fn Layout.path(l: Layout, id: u32) -> Option<str> {
+    for p in l.paths { if p.0 == id { return .Some(p.1.clone()) } }
+    .None
+}
+
+/// `next` is the first free ID; it moves past those the layout takes, whether or not the layout
+/// is good.
+pub fn decode(bytes: [u8], mut next: u32) -> Option<Layout> {
+    if bytes.len() < 8 { return .None }
+    let data = bytes[..bytes.len() - 8]
+    if checksum(data) != std.bytes.load_u64_le(bytes, bytes.len() - 8) { return .None }
+    if data.len() < MAGIC.len() || data[..MAGIC.len()] != MAGIC[..] { return .None }
+    let body: Vec<u8> = []
+    body.push_bytes(data[MAGIC.len()..])
+    let load = Load { reader: server.wire.Reader { data: body }, next }
+    let layout: Option<Layout> = try load.layout()
+    next = load.next
+    layout
+}
+
+struct Load {
+    reader: server.wire.Reader,
+    next: u32,
+    paths: Vec<(u32, str)> = [],
+    shells: u64 = 0,
+    leaves: u64 = 0,
+    focus: Option<u32> = .None,
+}
+
+struct Damaged {}
+
+priv fn Load.allocate(mut l: Load) -> u32 fails { Damaged } {
+    let id = l.next
+    l.next = id.checked_add(1) catch { std.Overflow {} => fail Damaged {} }
+    id
+}
+
+priv fn Load.byte(mut l: Load) -> u8 fails { Damaged } { l.reader.byte() catch { _ => fail Damaged {} } }
+
+priv fn Load.layout(mut l: Load) -> Layout fails { Damaged } {
+    let count = l.byte()?.to_u64()
+    let active = l.byte()?.to_u64()
+    if active >= count || count > MAX_SHELLS { fail Damaged {} }
+    let tabs: Vec<server.model.Tab> = []
+    for _ in 0..count {
+        let id = l.allocate()?
+        l.focus = .None
+        l.leaves = 0
+        let root = l.node(0)?
+        let .Some(focus) = l.focus else { fail Damaged {} }
+        tabs.push(server.model.Tab { id, root, focus })
+    }
+    if l.reader.left() != 0 { fail Damaged {} }
+    Layout { tabs, active, paths: std.mem.take(mut l.paths) }
+}
+
+priv fn Load.node(mut l: Load, depth: u64) -> server.layout.Node fails { Damaged } {
+    if depth >= server.model.MAX_PER_TAB { fail Damaged {} }
+    let axis: server.layout.Axis = match l.byte()? {
+        0 => return .Pane(l.leaf(false)?),
+        1 => return .Pane(l.leaf(true)?),
+        2 => .Row,
+        3 => .Column,
+        _ => fail Damaged {},
+    }
+    let ratio = std.f32.from_bits(l.reader.number() catch { _ => fail Damaged {} })
+    if !(ratio > 0.0 && ratio < 1.0) { fail Damaged {} }
+    let first = l.node(depth + 1)?
+    server.layout.Node.pair(axis, ratio, first, l.node(depth + 1)?)
+}
+
+priv fn Load.leaf(mut l: Load, focused: bool) -> u32 fails { Damaged } {
+    let path = l.reader.text() catch { _ => fail Damaged {} }
+    l.leaves += 1
+    l.shells += 1
+    if l.leaves > server.model.MAX_PER_TAB || l.shells > MAX_SHELLS { fail Damaged {} }
+    let pane = l.allocate()?
+    if focused {
+        if l.focus.is_some() { fail Damaged {} }
+        l.focus = .Some(pane)
+    }
+    if !path.is_empty() {
+        if !server.recovery.directory.valid(path) { fail Damaged {} }
+        l.paths.push((pane, path))
+    }
+    pane
+}
+
+priv fn accepts(body: [u8]) -> bool {
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(MAGIC)
+    bytes.push_bytes(body)
+    bytes.push_u64_le(checksum(bytes))
+    let next: u32 = 1
+    decode(bytes, mut next).is_some()
+}
+
+test "even with an intact checksum validate the whole tree" {
+    let leaf: Vec<u8> = [1, 0, 0, 0, 0]
+    let single: Vec<u8> = [1, 0]
+    single.push_bytes(leaf)
+    assert accepts(single)
+    single[1] = 1
+    assert !accepts(single)
+    single[1] = 0
+    single[2] = 0
+    assert !accepts(single)
+    single[2] = 1
+    single.push(0)
+    assert !accepts(single)
+    assert !accepts([1, 0, 1, 1, 0, 0, 0, '.'])
+
+    let split: Vec<u8> = [1, 0, 2]
+    split.push_u32_le(std.f32.to_bits(0.5))
+    split.push_bytes(leaf)
+    split.push_bytes(leaf)
+    assert !accepts(split)
+    split[7] = 0
+    assert accepts(split)
+    for ratio in [0.0f32, 1.0, -1.0, std.f32.NAN, std.f32.INFINITY] {
+        let bits: Vec<u8> = []
+        bits.push_u32_le(std.f32.to_bits(ratio))
+        for i in 0..4u64 { split[3 + i] = bits[i] }
+        assert (std.f32.to_bits(ratio), accepts(split)) == (std.f32.to_bits(ratio), false)
+    }
+}
+
+test "the shell budget is shared between tabs" {
+    let body: Vec<u8> = [MAX_SHELLS.to_u8(), 0]
+    for _ in 0..MAX_SHELLS { body.push_bytes([1, 0, 0, 0, 0]) }
+    assert accepts(body)
+    body.truncate(body.len() - 5)
+    body.push(3)
+    body.push_u32_le(std.f32.to_bits(0.5))
+    body.push_bytes([1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    assert !accepts(body)
+}

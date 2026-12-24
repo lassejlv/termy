@@ -1,0 +1,372 @@
+/// A frame publishes a whole layout change together with all its new panes. The
+/// first update for a pane is a checkpoint, later ones are ordered PTY and size deltas.
+namespace server.frame
+
+const CLOSED: u8 = 0
+const FRAME: u8 = 1
+const FAILED: u8 = 2
+const TAB_FRAME: u8 = 3
+/// A native tab window's frame: a tab frame and the tabs to open windows for.
+const NATIVE_FRAME: u8 = 4
+
+priv fn node(mut buf: Vec<u8>, tree: server.layout.Node) {
+    match tree {
+        .Pane(id) => {
+            buf.push(0)
+            server.wire.number(mut buf, id)
+        }
+        .Split { axis, ratio, children } => {
+            buf.push(if axis == .Row { 1 } else { 2 })
+            server.wire.number(mut buf, std.f32.to_bits(ratio))
+            for child in children { node(mut buf, child) }
+        }
+    }
+}
+
+priv fn read_node(mut reader: server.wire.Reader, mut ids: Set<u32>, depth: u64) -> server.layout.Node fails { server.wire.Error } {
+    if depth > 64 { fail server.wire.invalid() }
+    let axis: server.layout.Axis = match reader.byte()? {
+        0 => {
+            let id = reader.number()?
+            if !ids.insert(id) { fail server.wire.invalid() }
+            return .Pane(id)
+        }
+        1 => .Row,
+        2 => .Column,
+        _ => fail server.wire.invalid(),
+    }
+    let ratio = std.f32.from_bits(reader.number()?)
+    if !(ratio >= 0.0 && ratio < 1.0) { fail server.wire.invalid() }
+    let first = read_node(mut reader, mut ids, depth + 1)?
+    server.layout.Node.pair(axis, ratio, first, read_node(mut reader, mut ids, depth + 1)?)
+}
+
+@derive(Default)
+pub struct Frame { header: Vec<u8> = [], buffers: Vec<Buffers> = [], count: u64 = 0 }
+
+@derive(Default)
+struct Buffers { data: Vec<u8> = [], events: Vec<u8> = [] }
+
+/// Collects what the window is missing, under the world lock. Whether the window is still there.
+pub fn Frame.prepare(mut f: Frame, mut world: server.model.World, viewer: u32) -> bool needs { server.host.Host } {
+    let .Some(index) = world.viewing(viewer) else { return false }
+    let .Some(at) = world.sessions[index].viewer_index(viewer) else { return false }
+    if world.sessions[index].native() && world.sessions[index].viewers[at].dirty { world.open_windows(index, index) }
+    let id = world.sessions[index].id
+    let pinned: Option<u64> = .None
+    if world.sessions[index].viewers[at].tab is .Some(tab) {
+        pinned = world.sessions[index].tab_index(tab)
+        if pinned.is_none() { return false }
+    }
+    f.count = 0
+    f.header.clear()
+    write_controls(mut f.header, mut world.sessions[index].viewers[at], pinned.is_some())
+    let error = std.mem.replace(mut world.sessions[index].viewers[at].error, .None)
+    server.wire.text(mut f.header, error ?? "")
+    let typing = std.mem.take(mut world.sessions[index].viewers[at].typing)
+    server.wire.number(mut f.header, typing.len().to_u32())
+    for (pane, text) in typing {
+        server.wire.number(mut f.header, pane)
+        server.wire.text(mut f.header, text)
+    }
+    let from = pinned ?? 0
+    let to = if pinned is .Some(tab) { tab + 1 } else { world.sessions[index].tabs.len() }
+    if world.sessions[index].viewers[at].dirty {
+        world.sessions[index].viewers[at].dirty = false
+        server.wire.number(mut f.header, (to - from).to_u32())
+        server.wire.number(mut f.header, id)
+        server.wire.number(mut f.header, if pinned.is_some() { 0 } else { world.sessions[index].active.to_u32() })
+        for i in from..to { write_tab(mut f.header, world.sessions[index].tabs[i]) }
+    } else {
+        server.wire.number(mut f.header, 0)
+    }
+    let cwd_changed = false
+    for i in 0..world.panes.len() {
+        if world.panes[i].session != id || !world.panes[i].pending() { continue }
+        let .Some(tab) = world.sessions[index].tab_index(world.panes[i].tab) else { continue }
+        if tab < from || tab >= to { continue }
+        if f.buffers.len() == f.count { f.buffers.push(Buffers {}) }
+        let (full, moved) = world.panes[i].process.with_terminal { mut t => collect(world.panes[i], mut t, mut f.buffers[f.count]) }
+        if moved { cwd_changed = true }
+        server.wire.number(mut f.header, world.panes[i].id)
+        f.header.push(if full { 1 } else { 0 })
+        f.header.push(if f.buffers[f.count].events.is_empty() { 0 } else { 1 })
+        if full { server.wire.text(mut f.header, world.panes[i].cwd ?? "") }
+        f.count += 1
+    }
+    if cwd_changed { world.workspace_changed(id) }
+    true
+}
+
+/// The frame's tag, and what only windows with tab controls get.
+priv fn write_controls(mut header: Vec<u8>, mut view: server.model.Viewer, native: bool) {
+    let due = if view.controls is .Some(c) { view.dirty || c.target.is_some() || !view.windows.is_empty() } else { false }
+    if !due {
+        header.push(FRAME)
+        return
+    }
+    header.push(if native { NATIVE_FRAME } else { TAB_FRAME })
+    view.edit_controls { mut c =>
+        server.wire.number(mut header, c.target ?? 0xffff_ffff)
+        header.push(if c.focus { 2 } else if c.raise { 1 } else { 0 })
+        if c.confirm is .Some(confirm) {
+            server.wire.number(mut header, confirm.0)
+            server.wire.text(mut header, confirm.1)
+        } else {
+            server.wire.number(mut header, 0)
+            server.wire.text(mut header, "")
+        }
+        c.target = .None
+        c.raise = false
+        c.focus = false
+        c.confirm = .None
+    }
+    if !native { return }
+    server.wire.number(mut header, view.windows.len().to_u32())
+    for (session, tab) in view.windows {
+        server.wire.number(mut header, session)
+        server.wire.number(mut header, tab)
+    }
+    view.windows.clear()
+}
+
+priv fn write_tab(mut header: Vec<u8>, tab: server.model.Tab) {
+    server.wire.number(mut header, tab.id)
+    server.wire.text(mut header, tab.name ?? "")
+    server.wire.number(mut header, tab.focus)
+    node(mut header, tab.root)
+}
+
+/// Whether the pane's data is a checkpoint, and whether its directory changed.
+priv fn collect(pane: server.pane.Pane, mut terminal: engine.terminal.Terminal, mut buffers: Buffers) -> (bool, bool) {
+    let moved = server.effects.take(mut terminal, mut buffers.events)
+    (pane.take(terminal, mut buffers.data), moved)
+}
+
+pub fn Frame.send(mut f: Frame, socket: std.os.Fd) needs { std.os.Libc } fails { server.wire.Error } {
+    server.wire.send(socket, f.header)?
+    for i in 0..f.count {
+        server.wire.send(socket, f.buffers[i].data)?
+        if !f.buffers[i].events.is_empty() { server.wire.send(socket, f.buffers[i].events)? }
+        if f.buffers[i].data.cap() > server.wire.DELTA_LIMIT || f.buffers[i].events.cap() > 64 << 10 { f.buffers[i] = Buffers {} }
+    }
+}
+
+pub fn closed(socket: std.os.Fd) needs { std.os.Libc } fails { server.wire.Error } { server.wire.send(socket, [CLOSED])? }
+
+pub fn failed(socket: std.os.Fd, msg: str) needs { std.os.Libc } fails { server.wire.Error } {
+    let bytes: Vec<u8> = [FAILED]
+    server.wire.text(mut bytes, msg)
+    server.wire.send(socket, bytes)?
+}
+
+/// A pane as the desktop keeps it. `key` stays the same for the life of the mirror.
+pub struct Mirror { id: u32, key: u64, terminal: std.sync.Shared<std.sync.Mutex<engine.terminal.Terminal>>, cwd: Option<str> }
+
+priv fn Mirror.close(move m: Mirror) {
+    let Mirror { terminal, .. } = move m
+    std.sync.Shared.release_mutex(move terminal)
+}
+
+pub struct Layout {
+    session: u32,
+    active: u64,
+    tabs: Vec<server.model.Tab>,
+    /// One for each pane that has had a checkpoint.
+    panes: Vec<Mirror>,
+}
+
+/// Reads frames and keeps the mirrors. `Receiver.close` lets them go.
+pub struct Receiver {
+    layout: Layout,
+    changed: bool = false,
+    typing: Vec<(u32, str)> = [],
+    error: Option<str> = .None,
+    controls: bool = false,
+    tab_target: Option<u32> = .None,
+    raise: bool = false,
+    /// Raising also activates the app and takes the keyboard.
+    focus: bool = false,
+    confirm_close: Option<(u32, str)> = .None,
+    /// The window is a native tab's, showing one tab.
+    native: bool = false,
+    /// Tabs, by session and tab ID, to open native tab windows for.
+    windows: Vec<(u32, u32)> = [],
+    header: Vec<u8> = [],
+    data: Vec<u8> = [],
+    events: Vec<u8> = [],
+    sip: std.crypto.SipKey,
+}
+
+/// `sip` keys the hash tables of the mirrors.
+pub fn Receiver.new(sip: std.crypto.SipKey) -> Receiver {
+    Receiver { layout: Layout { session: 0, active: 0, tabs: [], panes: Vec.new() }, sip }
+}
+
+pub fn Receiver.close(move r: Receiver) {
+    let Receiver { layout, .. } = move r
+    let Layout { panes, .. } = move layout
+    std.Vec.drain_with(move panes) { move m => m.close() }
+}
+
+priv fn Receiver.mirror(r: Receiver, id: u32) -> Option<u64> { r.layout.panes.find_index({ m => m.id == id }) }
+
+/// Applies the next frame. False once the server closed the window.
+pub fn Receiver.read(mut r: Receiver, socket: std.os.Fd) -> bool needs { std.os.Libc } fails { server.wire.Error } {
+    server.wire.receive(socket, mut r.header, server.wire.REQUEST_LIMIT)?
+    let reader = server.wire.Reader { data: std.mem.take(mut r.header) }
+    if !r.read_header(mut reader)? { return false }
+    r.read_tabs(mut reader)?
+    while reader.left() > 0 { r.read_pane(mut reader, socket)? }
+    if r.changed {
+        for tab in r.layout.tabs {
+            for id in tab.panes() { if r.mirror(id).is_none() { fail server.wire.invalid() } }
+        }
+    }
+    r.header = std.mem.take(mut reader.data)
+    true
+}
+
+priv fn Receiver.read_header(mut r: Receiver, mut reader: server.wire.Reader) -> bool fails { server.wire.Error } {
+    r.tab_target = .None
+    r.raise = false
+    r.focus = false
+    let tag = reader.byte()?
+    if tag == CLOSED { return false }
+    if tag == FAILED { fail server.wire.Error.other(reader.text()?) }
+    if tag == TAB_FRAME || tag == NATIVE_FRAME {
+        r.controls = true
+        let target = reader.number()?
+        if target != 0xffff_ffff { r.tab_target = .Some(target) }
+        let raise = reader.byte()?
+        r.raise = raise != 0
+        r.focus = raise == 2
+        let tab = reader.number()?
+        let program = reader.text()?
+        r.confirm_close = if tab != 0 { .Some((tab, program)) } else { .None }
+        if tag == NATIVE_FRAME {
+            r.native = true
+            for _ in 0..reader.number()? {
+                let session = reader.number()?
+                r.windows.push((session, reader.number()?))
+            }
+        }
+    } else if tag != FRAME { fail server.wire.invalid() }
+    let error = reader.text()?
+    r.error = if error.is_empty() { .None } else { .Some(error) }
+    for _ in 0..reader.number()? {
+        let pane = reader.number()?
+        r.typing.push((pane, reader.text()?))
+    }
+    true
+}
+
+priv fn Receiver.read_tabs(mut r: Receiver, mut reader: server.wire.Reader) fails { server.wire.Error } {
+    let count = reader.number()?
+    r.changed = count > 0 || r.tab_target.is_some()
+    if count == 0 { return }
+    r.layout.session = reader.number()?
+    r.layout.active = reader.number()?.to_u64()
+    if r.layout.active >= count.to_u64() { fail server.wire.invalid() }
+    let ids: Set<u32> = Set.new()
+    r.layout.tabs.clear()
+    for _ in 0..count {
+        let id = reader.number()?
+        let label = reader.text()?
+        let focus = reader.number()?
+        let root = read_node(mut reader, mut ids, 0)?
+        let tab = server.model.Tab { id, name: if label.is_empty() { .None } else { .Some(label) }, focus, root }
+        if !tab.panes().contains(focus) { fail server.wire.invalid() }
+        r.layout.tabs.push(tab)
+    }
+    let i: u64 = 0
+    while i < r.layout.panes.len() {
+        if ids.contains(r.layout.panes[i].id) { i += 1; continue }
+        if move r.layout.panes.try_remove(i) is .Some(gone) { gone.close() }
+    }
+}
+
+priv fn Receiver.read_pane(mut r: Receiver, mut reader: server.wire.Reader, socket: std.os.Fd) needs { std.os.Libc } fails { server.wire.Error } {
+    let id = reader.number()?
+    let full = reader.byte()? != 0
+    let events = reader.byte()? != 0
+    server.wire.receive(socket, mut r.data, if full { server.wire.SNAPSHOT_LIMIT } else { server.wire.DELTA_LIMIT })?
+    r.events.clear()
+    if events { server.wire.receive(socket, mut r.events, server.wire.REPLY_LIMIT)? }
+    let effects = std.mem.take(mut r.events)
+    if full {
+        let cwd = reader.text()?
+        let next = engine.terminal.Terminal.decode_snapshot(r.data, r.sip) catch {
+            e => fail server.wire.Error.other(std.text.show(e))
+        }
+        next.set_mirror()
+        if r.mirror(id) is .Some(at) {
+            std.sync.Shared.with_mutex(r.layout.panes[at].terminal) { mut old => replace(mut old, move next, move effects)? }
+        } else {
+            server.effects.deliver(mut next, move effects)?
+            r.layout.panes.push(Mirror {
+                id,
+                key: std.sync.next_unique_id(),
+                terminal: std.sync.Shared.new_mutex(move next),
+                cwd: if cwd.is_empty() { .None } else { .Some(cwd) },
+            })
+        }
+        r.changed = true
+        if r.data.cap() > server.wire.DELTA_LIMIT { r.data = Vec.new() }
+        return
+    }
+    let .Some(at) = r.mirror(id) else { fail server.wire.invalid() }
+    let changes = server.wire.Reader { data: std.mem.take(mut r.data) }
+    let pack = std.sync.Shared.with_mutex(r.layout.panes[at].terminal) { mut t => update(mut t, mut changes, move effects)? }
+    r.data = std.mem.take(mut changes.data)
+    if pack {
+        while std.sync.Shared.with_mutex(r.layout.panes[at].terminal, { mut t => t.compact(1024) }) {}
+    }
+}
+
+/// A checkpoint takes the place of a terminal the person may be reading.
+priv fn replace(mut old: engine.terminal.Terminal, move next: engine.terminal.Terminal, move events: Vec<u8>) fails { server.wire.Error } {
+    let next = move next
+    preserve_view(old, mut next)
+    for event in old.drain_events() { next.deliver_view_event(event.clone()) }
+    server.effects.deliver(mut next, move events)?
+    old = move next
+}
+
+priv fn update(mut t: engine.terminal.Terminal, mut changes: server.wire.Reader, move events: Vec<u8>) -> bool fails { server.wire.Error } {
+    let pack = apply(mut t, mut changes)?
+    server.effects.deliver(mut t, move events)?
+    pack
+}
+
+priv fn preserve_view(old: engine.terminal.Terminal, mut next: engine.terminal.Terminal) {
+    if old.is_alt_screen() != next.is_alt_screen() { return }
+    if old.display_offset() != 0 { next.scroll_to_line(old.viewport_line(0)) }
+    if old.cols() != next.cols() { return }
+    let .Some(selection) = old.selection() else { return }
+    let .Some((start, end)) = selection.range() else { return }
+    let (first, last) = next.lines()
+    if start.line < first || start.line >= last || end.line < first || end.line >= last { return }
+    next.select(start, selection.mode())
+    next.select_to(end)
+    if old.selection_text() != next.selection_text() { next.clear_selection() }
+}
+
+/// Repeats the host's changes on a mirror. Whether the host packed its history.
+priv fn apply(mut t: engine.terminal.Terminal, mut reader: server.wire.Reader) -> bool fails { server.wire.Error } {
+    let pack = false
+    while reader.left() > 0 {
+        let n = reader.number()?
+        if n == server.wire.COMPACT { pack = true }
+        else if n == server.wire.HISTORY { t.set_scrollback_lines(reader.number()?.to_u64()) }
+        else if n == 0 {
+            let cols = reader.short()?
+            let rows = reader.short()?
+            if cols == 0 && rows == 0 { let _ = t.flush_sync() } else { t.resize(cols, rows) }
+        } else {
+            t.feed(reader.take(n.to_u64())?)
+        }
+        let _ = t.take_output()
+    }
+    pack
+}

@@ -2,6 +2,23 @@
 /// selection, scrolling and search stay local; only the server answers PTY queries.
 namespace server.desktop
 
+const DATA: u8 = 1
+const SIZE: u8 = 2
+const OPEN: u8 = 3
+const FOCUS: u8 = 4
+const CLEAR_SCREEN: u8 = 5
+const CLEAR_HISTORY: u8 = 6
+const CONFIG: u8 = 7
+const CLIPBOARD: u8 = 8
+const FONT: u8 = 9
+const VIEWPORT: u8 = 10
+const TAB: u8 = 11
+const TAB_CONTROLS: u8 = 0x80
+const NATIVE_TABS: u8 = 0x40
+const PINNED: u8 = 0x20
+const LEGACY_TAB: u8 = 0
+const MAX_WRITE: u64 = 16 << 20
+
 /// A normal launch reattaches the detached session that most recently lost its windows. An
 /// explicit program, directory or new window starts fresh.
 @derive(Default)
@@ -32,12 +49,440 @@ pub enum Pin {
     After(u32),
 }
 
+pub fn Launch.message(l: Launch, tag: u8) -> Vec<u8> needs { std.sys.Env, std.sys.Fs } {
+    let buf: Vec<u8> = [tag]
+    if tag == server.wire.ATTACH {
+        server.wire.number(mut buf, engine.snapshot.SNAPSHOT_VERSION)
+        let grid = l.grid ?? (0, 0)
+        buf.push_u16_le(grid.0)
+        buf.push_u16_le(grid.1)
+        let appearance: u8 = 0
+        if l.appearance is .Some(a) {
+            appearance = 1
+            if a.0 { appearance += 1 }
+            if a.1 == .Dark { appearance += 2 }
+        }
+        let pinned: Option<(u8, u32)> = match l.pin {
+            .Some(.Tab(id)) => .Some((1, id)),
+            .Some(.After(id)) => .Some((2, id)),
+            _ => .None,
+        }
+        let native = if l.pin.is_none() { 0 } else if pinned.is_none() { NATIVE_TABS } else { NATIVE_TABS | PINNED }
+        buf.push(appearance | TAB_CONTROLS | native)
+        let cwd = if l.caller is .Some(caller) { caller.clone() } else { server.local.current_dir() ?? "" }
+        server.wire.text(mut buf, cwd)
+        if pinned is .Some(p) {
+            buf.push(p.0)
+            server.wire.number(mut buf, p.1)
+        }
+    }
+    buf.push(if l.new_tab { 1 } else { 0 })
+    buf.push(if l.new_window { 1 } else { 0 })
+    server.wire.text(mut buf, l.cwd ?? "")
+    server.wire.args(mut buf, l.command)
+    server.wire.text(mut buf, l.input ?? "")
+    server.wire.command_path(mut buf, l.command)
+    buf
+}
+
+/// The launch, and the PATH of its command.
+pub fn Launch.read(move reader: server.wire.Reader) -> (Launch, Option<str>) fails { server.wire.Error } {
+    let reader = move reader
+    let new_tab = reader.byte()? != 0
+    let new_window = reader.byte()? != 0
+    let path = reader.text()?
+    let command = reader.args()?
+    let text = reader.text()?
+    let search_path = reader.command_path(command)?
+    reader.end()?
+    let launch = Launch {
+        cwd: if path.is_empty() { .None } else { .Some(path) },
+        command,
+        new_tab,
+        new_window,
+        input: if text.is_empty() { .None } else { .Some(text) },
+    }
+    (launch, search_path)
+}
+
+/// Finds or makes what the window shows and gives it to `viewer`, which then joins that session.
+priv fn assign(mut w: server.model.World, mut viewer: server.model.Viewer, launch: Launch, caller: str, search_path: Option<str>) -> server.model.Place needs { server.host.Host } fails { server.output.Failure } {
+    w.configure(launch.appearance)
+    let open = server.command.Open { cwd: launch.cwd.clone(), command: launch.command.clone(), search_path: search_path.clone(), grid: launch.grid, select: false }
+    let at = match launch.pin {
+        .Some(.After(id)) => {
+            let base = w.find(.Some(server.command.Target { kind: .Tab, id }), .None)?
+            if !w.sessions[base.session].native() { fail server.output.Failure.invalid("not a native tab") }
+            w.create(.Tab, .Some(base), open)?
+        }
+        _ => resume(mut w, launch, caller, open)?,
+    }
+    if launch.input is .Some(text) { viewer.typing.push((at.pane, text.clone())) }
+    if launch.pin.is_some() { viewer.tab = .Some(w.sessions[at.session].tabs[at.tab].id) }
+    at
+}
+
+/// The detached session a plain launch goes back to, the last workspace, or a new session.
+priv fn resume(mut w: server.model.World, launch: Launch, caller: str, move open: server.command.Open) -> server.model.Place needs { server.host.Host } fails { server.output.Failure } {
+    let open = move open
+    let plain = !launch.new_window && open.command.is_empty() && open.cwd.is_none()
+    if plain || launch.new_tab {
+        if w.newest_detached() is .Some(i) {
+            server.model.close_viewers(move w.detach(i))
+            w.sessions[i].opening.clear()
+            let current = w.current(i)
+            return if launch.new_tab { w.create(.Tab, .Some(current), open)? } else { current }
+        }
+    }
+    if plain && !launch.new_tab && launch.input.is_none() {
+        if w.restore(open.grid) is .Some(restored) { return restored }
+    }
+    if open.cwd.is_none() && w.config.shell.working_dir.is_none() && !caller.is_empty() && w.config.shell.working_dir_fallback == .Process {
+        open.cwd = .Some(caller.clone())
+    }
+    w.create(.Session, .None, open)?
+}
+
+/// Prepares `viewer` for a tab the host asked a window for.
+priv fn claim(mut w: server.model.World, mut viewer: server.model.Viewer, launch: Launch, id: u32) -> server.model.Place needs { server.host.Host } fails { server.output.Failure } {
+    w.configure(launch.appearance)
+    let at = w.find(.Some(server.command.Target { kind: .Tab, id }), .None)?
+    if w.sessions[at.session].viewer_of(id).is_some() { fail server.output.Failure.invalid("tab already has a window") }
+    w.sessions[at.session].opened(id)
+    let panes = w.sessions[at.session].tabs[at.tab].panes()
+    let rest: Vec<(u32, str)> = []
+    viewer.typing.clear()
+    for typed in std.mem.take(mut w.sessions[at.session].typing) {
+        if panes.contains(typed.0) { viewer.typing.push(typed.clone()) } else { rest.push(typed.clone()) }
+    }
+    w.sessions[at.session].typing = rest
+    let selected = w.sessions[at.session].active == at.tab
+    let focus = w.sessions[at.session].focusing == .Some(id)
+    if viewer.controls.is_some() && focus { w.sessions[at.session].focusing = .None }
+    viewer.edit_controls { mut c =>
+        c.raise = selected
+        c.focus = focus
+    }
+    w.unwatch(at.session, false, .Some(id))
+    viewer.tab = .Some(id)
+    at
+}
+
+priv fn attach(mut w: server.model.World, move viewer: server.model.Viewer, launch: Launch, caller: str, search_path: Option<str>) needs { server.host.Host } fails { server.output.Failure } {
+    let viewer = move viewer
+    let claimed: Option<u32> = if launch.pin is .Some(.Tab(id)) { .Some(id) } else { .None }
+    let place = if claimed is .Some(id) { try claim(mut w, mut viewer, launch, id) } else { try assign(mut w, mut viewer, launch, caller, search_path) }
+    let at = match place {
+        .Ok(at) => at,
+        .Err(e) => {
+            viewer.close()
+            fail e
+        }
+    }
+    w.sessions[at.session].viewers.push(move viewer)
+    if claimed.is_none() {
+        w.select(at, .Some(at.session))
+        return
+    }
+    w.sessions[at.session].changed()
+    if w.active == w.sessions[at.session].id { w.desktop_selected(at.session) }
+}
+
+/// Lets a client of another engine version try a checkpoint before anything changes.
+priv fn offer_checkpoint(socket: std.os.Fd, version: u32) needs { std.os.Libc } fails { server.wire.Error } {
+    if version == engine.snapshot.SNAPSHOT_VERSION {
+        server.wire.send(socket, [])?
+        return
+    }
+    // The key only orders tables, which a checkpoint does not contain.
+    let sip = std.crypto.SipKey.from_bytes([0; 16])
+    let sample = engine.terminal.Terminal.new(engine.terminal.TerminalOptions { cols: 1, rows: 1, sip })
+    server.wire.send(socket, sample.encode_snapshot())?
+    if server.wire.read_byte(socket)? != 1 { fail server.wire.invalid() }
+}
+
+priv fn accept_checkpoint(socket: std.os.Fd, sip: std.crypto.SipKey) needs { std.os.Libc } fails { server.wire.Error } {
+    let sample: Vec<u8> = []
+    server.wire.receive(socket, mut sample, server.wire.REQUEST_LIMIT)?
+    if sample.is_empty() { return }
+    if (try engine.terminal.Terminal.decode_snapshot(sample, sip)) is .Err(_) {
+        fail server.wire.Error.other("incompatible engine checkpoint; reopen with the server's Termy version (sessions are still running)")
+    }
+    server.wire.write_all(socket, [1])?
+}
+
+extern service Symbols {
+    @c_symbol("termy_server_display") fn display() -> std.ffi.CFn<fn(u64) -> ()>;
+    @c_symbol("termy_server_view") fn view_thread() -> std.ffi.CFn<fn(u64) -> ()>;
+    @c_symbol("termy_server_input") fn input_thread() -> std.ffi.CFn<fn(u64) -> ()>;
+}
+
+/// The thread that writes a window's frames.
+struct Display { host: std.sync.Shared<server.host.Server>, viewer: u32, changes: std.sync.Channel<()>, writer: std.os.Fd }
+
+priv fn Display.close(move d: Display) needs { server.host.Host } {
+    let Display { host, changes, writer, .. } = move d
+    std.sync.Channel.release(move changes)
+    std.os.close_quiet(move writer)
+    server.host.release(move host)
+}
+
+@c_fn("termy_server_display")
+pub fn display_thread(state: u64) {
+    let d = std.hot.box_into_inner<Display>(state)
+    provide { server.host.Host } {
+        if show(d) { let _ = try server.frame.closed(d.writer) }
+        server.local.disconnect(d.writer)
+        d.close()
+    }
+}
+
+/// Writes frames until the window is gone. False when the socket is.
+priv fn show(d: Display) -> bool needs { server.host.Host } {
+    let frame = server.frame.Frame {}
+    while (try d.changes.recv()).ok().is_some() {
+        if !d.host.with({ s => ready(s, mut frame, d.viewer) }) { break }
+        if (try frame.send(d.writer)) is .Err(_) { return false }
+    }
+    true
+}
+
+priv fn ready(host: server.host.Server, mut frame: server.frame.Frame, viewer: u32) -> bool needs { server.host.Host } {
+    host.world.with { mut w => frame.prepare(mut w, viewer) }
+}
+
+/// What an attaching window asked for.
+struct Attachment { launch: Launch, caller: str, search_path: Option<str>, controls: bool }
+
+priv fn read_attachment(socket: std.os.Fd, move request: server.wire.Reader) -> Attachment needs { std.os.Libc } fails { server.wire.Error } {
+    let request = move request
+    offer_checkpoint(socket, request.number()?)?
+    let cols = request.short()?
+    let rows = request.short()?
+    let options = request.byte()?
+    let appearance = options & ~(TAB_CONTROLS | NATIVE_TABS | PINNED)
+    let controls = options & TAB_CONTROLS != 0
+    let caller = request.text()?
+    let pin: Option<Pin> = if options & NATIVE_TABS != 0 { .Some(.Selected) } else { .None }
+    if options & PINNED != 0 {
+        let kind = request.byte()?
+        let id = request.number()?
+        pin = match kind {
+            1 => .Some(.Tab(id)),
+            2 => .Some(.After(id)),
+            _ => fail server.wire.invalid(),
+        }
+    }
+    let (launch, search_path) = Launch.read(move request)?
+    if controls { launch.pin = pin }
+    if cols != 0 || rows != 0 { launch.grid = .Some(engine.terminal.Terminal.bounded_size(cols, rows)) }
+    if appearance > 0 {
+        let bits = appearance - 1
+        launch.appearance = .Some((bits & 1 != 0, if bits & 2 != 0 { .Dark } else { .Light }))
+    }
+    Attachment { launch, caller, search_path, controls }
+}
+
+/// Serves one window until it leaves.
+pub fn serve(socket: std.os.Fd, move request: server.wire.Reader, host: std.sync.Shared<server.host.Server>) needs { server.host.Host } fails { server.wire.Error } {
+    let a = read_attachment(socket, move request)?
+    let writer = server.local.unix.duplicate(socket)?
+    let changes = std.sync.Channel.new<()>(1)
+    let notify = changes.sink()
+    // The first frame.
+    let _ = notify.try_send(())
+    let joined = match move (try join(socket, host, move notify, a)) {
+        .Ok(joined) => joined,
+        .Err(e) => {
+            std.sync.Channel.release(move changes)
+            std.os.close_quiet(move writer)
+            fail e
+        }
+    }
+    let id = match joined {
+        .Ok(id) => id,
+        .Err(e) => {
+            std.sync.Channel.release(move changes)
+            std.os.close_quiet(move writer)
+            server.frame.failed(socket, e.message)?
+            return
+        }
+    }
+    let started = match move engine.thread.spawn(Symbols.display(), move Display { host: host.share(), viewer: id, changes: move changes, writer: move writer }) {
+        .Ok(thread) => {
+            thread.detach()
+            true
+        }
+        .Err(d) => {
+            d.close()
+            false
+        }
+    }
+    if started {
+        let buf: Vec<u8> = []
+        while (try server.wire.receive(socket, mut buf, MAX_WRITE + 16)) is .Ok(_) {
+            let message = server.wire.Reader { data: std.mem.take(mut buf) }
+            if !host.with({ s => take_input(s, id, mut message) }) { break }
+            buf = std.mem.take(mut message.data)
+        }
+    }
+    host.with { s => leave(s, id) }
+    server.local.disconnect(socket)
+    if !started { fail .Os { code: std.os.EAGAIN } }
+}
+
+/// Puts the window in the world. Its ID, or why it can't be shown.
+priv fn join(socket: std.os.Fd, host: std.sync.Shared<server.host.Server>, move notify: std.sync.Sink<()>, a: Attachment) -> Result<u32, server.output.Failure> needs { server.host.Host } fails { server.wire.Error } {
+    if (try server.local.streaming(socket)) is .Err(e) {
+        std.sync.Sink.release(move notify)
+        fail e
+    }
+    let viewer = server.model.Viewer {
+        id: 0,
+        focused: true,
+        notify: move notify,
+        dirty: true,
+        controls: if a.controls { .Some(server.tabs.Controls {}) } else { .None },
+    }
+    let slot: Option<server.model.Viewer> = .Some(move viewer)
+    let admission = host.with { s => admit(s, mut slot, a) }
+    if move slot is .Some(viewer) { viewer.close() }
+    match admission {
+        .Joined(id) => .Ok(id),
+        .Refused(e) => .Err(e),
+        .Stopping => fail .Kind(.ConnectionAborted),
+    }
+}
+
+enum Admission { Joined(u32), Refused(server.output.Failure), Stopping }
+
+/// Takes the viewer out of `slot` when it gets in, as a closure cannot move what it captures.
+priv fn admit(host: server.host.Server, mut slot: Option<server.model.Viewer>, a: Attachment) -> Admission needs { server.host.Host } {
+    host.world.with { mut w => admit_in(host, mut w, mut slot, a) }
+}
+
+priv fn admit_in(host: server.host.Server, mut w: server.model.World, mut slot: Option<server.model.Viewer>, a: Attachment) -> Admission needs { server.host.Host } {
+    if host.stopping() { return .Stopping }
+    let id = w.allocate() catch { e => return .Refused(e) }
+    let .Some(viewer) = move std.mem.replace(mut slot, .None) else { return .Stopping }
+    viewer.id = id
+    match (try attach(mut w, move viewer, a.launch, a.caller, a.search_path)) {
+        .Ok(_) => .Joined(id),
+        .Err(e) => .Refused(e),
+    }
+}
+
+/// Handles one message of window `id`. Whether the window is still there.
+priv fn take_input(host: server.host.Server, id: u32, mut message: server.wire.Reader) -> bool needs { server.host.Host } {
+    host.world.with { mut w => take_input_in(host, mut w, id, mut message) }
+}
+
+priv fn take_input_in(host: server.host.Server, mut w: server.model.World, id: u32, mut message: server.wire.Reader) -> bool needs { server.host.Host } {
+    let .Some(index) = w.viewing(id) else { return false }
+    if (try input(host, mut w, index, id, mut message)) is .Err(e) {
+        if w.viewing(id) is .Some(i) {
+            if w.sessions[i].viewer_index(id) is .Some(at) {
+                w.sessions[i].viewers[at].error = .Some(e.message.clone())
+                w.sessions[i].viewers[at].wake()
+            }
+        }
+    }
+    true
+}
+
+priv fn leave(host: server.host.Server, id: u32) needs { server.host.Host } {
+    host.world.with { mut w => if w.viewing(id) is .Some(i) { w.release(i, id) } }
+}
+
+priv fn input(host: server.host.Server, mut w: server.model.World, index: u64, viewer: u32, mut message: server.wire.Reader) needs { server.host.Host } fails { server.output.Failure } {
+    handle(host, mut w, index, viewer, mut message) catch {
+        server.output.Failure { code, message } => fail server.output.Failure { code, message },
+        e => fail server.output.Failure.io(e),
+    }
+}
+
+priv fn rest_of(mut message: server.wire.Reader) -> server.wire.Reader {
+    server.wire.Reader { data: std.mem.take(mut message.data), at: std.mem.take(mut message.at) }
+}
+
+priv fn handle(host: server.host.Server, mut w: server.model.World, index: u64, viewer: u32, mut message: server.wire.Reader) needs { server.host.Host } fails { server.wire.Error, server.output.Failure } {
+    let tag = message.byte()?
+    let session = w.sessions[index].id
+    if tag == TAB { server.tabs.handle(host, mut w, index, viewer, move rest_of(mut message))? }
+    else if tag == OPEN { server.tabs.open(mut w, index, viewer, move rest_of(mut message), false)? }
+    else if tag == FOCUS {
+        let focused = message.byte()? != 0
+        let .Some(at) = w.sessions[index].viewer_index(viewer) else { return }
+        w.sessions[index].viewers[at].focused = focused
+        let pinned = w.sessions[index].viewers[at].tab.is_some()
+        if !focused { return }
+        w.active = session
+        w.desktop_selected(index)
+        if pinned {
+            let at = w.seat(index, viewer)
+            if w.sessions[index].active != at.tab { w.select(at, .Some(index)) }
+        }
+    } else if tag == CONFIG {
+        let dark = message.byte()? != 0
+        let scheme: engine.terminal.ColorScheme = if message.byte()? == 1 { .Dark } else { .Light }
+        w.configure(.Some((dark, scheme)))
+    } else {
+        let id = message.number()?
+        let .Some(at) = w.pane_index(id) else { return }
+        if w.panes[at].session != session { return }
+        handle_pane(mut w, index, at, tag, mut message)?
+    }
+}
+
+priv fn handle_pane(mut w: server.model.World, index: u64, at: u64, tag: u8, mut message: server.wire.Reader) needs { server.host.Host } fails { server.wire.Error, server.output.Failure } {
+    match tag {
+        1 => w.panes[at].write(message.rest())?,
+        10 => {
+            let cols = message.short()?
+            w.sessions[index].grid = engine.terminal.Terminal.bounded_size(cols, message.short()?)
+        }
+        2 => {
+            let cols = message.short()?
+            let rows = message.short()?
+            let width = message.short()?
+            w.panes[at].resize(cols, rows, width, message.short()?)?
+            w.sessions[index].wake()
+        }
+        5 | 6 => {
+            w.panes[at].process.with_terminal { mut t => clear(w.panes[at], mut t, tag) }
+            w.sessions[index].wake()
+        }
+        8 => {
+            let selection = message.byte()?
+            let allowed = message.byte()? != 0
+            w.panes[at].process.with_terminal { mut t =>
+                if t.pending_clipboard_read() == .Some(selection) {
+                    let _ = t.answer_clipboard_read(if allowed { .Some(message.rest()) } else { .None })
+                }
+            }
+        }
+        9 => {
+            let size = std.f32.from_bits(message.number()?)
+            let family = message.text()?
+            if std.f32.is_finite(size) && family.len() <= 1024 {
+                w.panes[at].process.with_terminal { mut t => t.set_font(family, size) }
+            }
+        }
+        _ => fail server.output.Failure.invalid("unknown desktop message"),
+    }
+}
+
+priv fn clear(pane: server.pane.Pane, mut terminal: engine.terminal.Terminal, tag: u8) {
+    if tag == CLEAR_SCREEN { terminal.clear_keeping_cursor_line() } else { terminal.clear_history() }
+    pane.stop()
+}
+
 /// A complete selection and split tree with one terminal per leaf.
 pub struct View {
     session: u32,
     active: u64,
     tabs: Vec<server.model.Tab>,
-    /// By pane ID. Each one is the receiver's to `close`.
+    /// By pane ID. Each one is the receiver's to `close`, or all of them with `View.close`.
     panes: std.BTreeMap<u32, RemotePane>,
     confirm_close: Option<(u32, str)> = .None,
     raise: bool = false,
@@ -59,12 +504,430 @@ pub enum DisplayEvent {
     Closed,
 }
 
+/// The events of a window and its wake-up, shared with the thread that reads the host's frames.
+struct Events {
+    queue: std.sync.Channel<DisplayEvent>,
+    woken: std.sync.Atomic<bool>,
+    /// None once the window let go, so that no wake can follow `Client.close`.
+    wake: std.sync.Mutex<Option<engine.callback.Callback>>,
+}
+
+priv fn release_events(move e: std.sync.Shared<Events>) needs { std.os.Libc } {
+    std.sync.Shared.release_with<Events>(move e) { move e =>
+        let Events { queue, wake, .. } = move e
+        std.sync.Channel.close_drain(move queue) { move event => event.close() }
+        let _ = std.sync.Mutex.into_inner(move wake)
+    }
+}
+
+/// Lets go of the panes of an event nobody will show.
+pub fn DisplayEvent.close(move e: DisplayEvent) needs { std.os.Libc } { if e is .Layout(view) { view.close() } }
+
+/// Lets go of every pane.
+pub fn View.close(v: View) needs { std.os.Libc } { v.panes.for_each { _, pane => close_link(pane.handle) } }
+
+priv fn Events.notify(e: Events) needs { engine.callback.Sys } {
+    if !e.woken.swap(true, .AcqRel) {
+        e.wake.with { mut wake => if wake is .Some(callback) { callback.fire() } }
+    }
+}
+
+priv fn Events.emit(e: Events, move event: DisplayEvent) needs { engine.callback.Sys, std.os.Libc } fails { server.wire.Error } {
+    if e.queue.send(event) is .Err(refused) {
+        match refused {
+            .Full { item } => item.clone().close(),
+            .Closed { item } => item.clone().close(),
+        }
+        fail .Kind(.BrokenPipe)
+    }
+    e.notify()
+}
+
 /// Window-scoped stream. `Client.close` detaches without terminating the session. It is a
 /// `std.hot` handle, so that structs that hold one stay ordinary; nothing closes it by itself.
+/// Use it on one thread.
 pub struct Client { handle: u64 }
 
+struct Window {
+    input: std.sync.Shared<Outbox>,
+    events: std.sync.Shared<Events>,
+    viewport: Option<(u32, (u16, u16))> = .None,
+    /// The session, and the pane with the keyboard.
+    current: (u32, u32),
+    legacy: bool = false,
+    legacy_target: Option<u32> = .None,
+}
+
+priv fn Window.close(move w: Window) needs { server.host.Host } {
+    let Window { input, events, .. } = move w
+    release_outbox(move input)
+    release_events(move events)
+}
+
+/// Starts the connection off the UI thread; layout and failures arrive via [`Client.poll`]. The
+/// callback runs on that thread and must not close the client.
+pub fn Client.attach(move launch: Launch, wake: engine.callback.Callback) -> Client needs { server.host.Host } fails { server.wire.Error } {
+    let events = std.sync.Shared.new(Events { queue: std.sync.Channel.new<DisplayEvent>(16), woken: std.sync.Atomic.new(false), wake: std.sync.Mutex.new(.Some(wake)) })
+    let input = std.sync.Shared.new(Outbox { pending: std.sync.Mutex.new(Pending {}), ready: std.sync.Channel.new<()>(1) })
+    let link = Link { launch, input: input.share(), events: events.share() }
+    let window = Window { input: move input, events: move events, current: (0, 0) }
+    match move engine.thread.spawn(Symbols.view_thread(), move link) {
+        .Ok(thread) => thread.detach(),
+        .Err(link) => {
+            link.close()
+            window.close()
+            fail .Os { code: std.os.EAGAIN }
+        }
+    }
+    match move std.hot.try_box_new_shared(move window) {
+        .Ok(handle) => Client { handle },
+        .Err(window) => {
+            window.input.with { o => o.close() }
+            window.close()
+            fail .Kind(.OutOfMemory)
+        }
+    }
+}
+
+/// Detaches. No wake runs once this returns, and events that wait are dropped.
+pub fn Client.close(move c: Client) needs { server.host.Host } {
+    let window = std.hot.box_into_inner<Window>(c.handle)
+    window.events.with { e =>
+        e.wake.with { mut wake => wake = .None }
+        std.sync.Channel.close(e.queue)
+    }
+    window.input.with { o => o.close() }
+    window.close()
+}
+
+/// Re-arms the wakeup and drains control changes. Output is already in the mirrors.
+pub fn Client.poll(c: Client) -> Vec<DisplayEvent> {
+    std.hot.with_box_mut<Window, Vec<DisplayEvent>>(c.handle) { mut w => w.poll() }
+}
+
+priv fn Window.poll(mut w: Window) -> Vec<DisplayEvent> {
+    let out: Vec<DisplayEvent> = []
+    w.events.with { e => e.woken.store(false, .Release) }
+    if w.input.with({ o => o.take_error() }) is .Some(error) { out.push(.Error(error)) }
+    w.events.with { e => receive_all(e, mut out) }
+    for i in 0..out.len() {
+        if out[i] is .Error(_) { w.legacy_target = .None }
+        if out[i] is .Layout(view) {
+            let (target, legacy) = w.shown(view)
+            if legacy { out[i] = .Layout(View { tab_target: target, ..view.clone() }) }
+        }
+    }
+    out
+}
+
+priv fn receive_all(e: Events, mut out: Vec<DisplayEvent>) {
+    while e.queue.try_recv() is .Ok(event) { out.push(event) }
+}
+
+/// Follows the layout. For a host without tab controls, also whether the keyboard is where the
+/// window's last request put it.
+priv fn Window.shown(mut w: Window, view: View) -> (Option<u32>, bool) {
+    let id = view.tabs[view.active].id
+    let focus = view.tabs[view.active].focus
+    let session = w.current.0
+    w.current = (view.session, focus)
+    if view.tab_controls { return (.None, false) }
+    w.legacy = true
+    let .Some(wanted) = w.legacy_target else { return (.None, true) }
+    w.legacy_target = .None
+    (.Some(if session == view.session && id == wanted { focus } else { 0 }), true)
+}
+
+pub fn Client.legacy(c: Client) -> bool { std.hot.with_box<Window, bool>(c.handle) { w => w.legacy } }
+
+priv fn Window.send(w: Window, move data: Vec<u8>) -> bool { w.input.with { o => o.send(data.clone()) } }
+
+priv fn Window.tab_request(w: Window) -> Vec<u8> {
+    let out: Vec<u8> = [TAB]
+    server.wire.number(mut out, w.current.0)
+    server.wire.number(mut out, w.current.1)
+    out
+}
+
+pub fn Client.open_tab(c: Client, launch: Launch) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let legacy = launch.message(OPEN)
+    let message = launch.message(0)
+    std.hot.with_box_mut<Window, bool>(c.handle) { mut w =>
+        if w.legacy {
+            w.legacy_target = .Some(0)
+            w.send(legacy.clone())
+        } else {
+            let out = w.tab_request()
+            out.push_bytes(message)
+            w.send(out)
+        }
+    }
+}
+
+pub fn Client.tab(c: Client, action: server.tabs.TabAction) -> bool {
+    std.hot.with_box_mut<Window, bool>(c.handle) { mut w => w.tab(action) }
+}
+
+priv fn Window.tab(mut w: Window, action: server.tabs.TabAction) -> bool {
+    if !w.legacy {
+        let out = w.tab_request()
+        action.encode(mut out)
+        return w.send(out)
+    }
+    let wait: Option<u32> = match action {
+        .Select(id) => .Some(id),
+        .ConfirmClose(_) => .Some(0),
+        _ => .None,
+    }
+    let out: Vec<u8> = [LEGACY_TAB]
+    server.wire.number(mut out, w.current.1)
+    action.encode(mut out)
+    w.legacy_target = wait
+    w.send(out) && wait.is_some()
+}
+
+pub fn Client.set_focused(c: Client, focused: bool) {
+    std.hot.with_box<Window, ()>(c.handle) { w => { let _ = w.send([FOCUS, if focused { 1 } else { 0 }]) } }
+}
+
+/// The unsplit area, for sizing new tabs and layouts while detached. Summing
+/// individual PTYs would accumulate their rounding, minimums and padding.
+pub fn Client.viewport(c: Client, pane: u32, grid: (u16, u16)) {
+    std.hot.with_box_mut<Window, ()>(c.handle) { mut w =>
+        if w.viewport != .Some((pane, grid)) {
+            w.viewport = .Some((pane, grid))
+            let out: Vec<u8> = [VIEWPORT]
+            server.wire.number(mut out, pane)
+            out.push_u16_le(grid.0)
+            out.push_u16_le(grid.1)
+            let _ = w.send(out)
+        }
+    }
+}
+
+pub fn Client.configure(c: Client, dark: bool, scheme: engine.terminal.ColorScheme) {
+    std.hot.with_box<Window, ()>(c.handle) { w =>
+        let _ = w.send([CONFIG, if dark { 1 } else { 0 }, if scheme == .Dark { 1 } else { 0 }])
+    }
+}
+
+/// What the thread that follows the host owns.
+struct Link { launch: Launch, input: std.sync.Shared<Outbox>, events: std.sync.Shared<Events> }
+
+priv fn Link.emit(l: Link, move event: DisplayEvent) needs { engine.callback.Sys, std.os.Libc } fails { server.wire.Error } {
+    let sent = l.events.with { e => try e.emit(event.clone()) }
+    if sent is .Err(e) { fail e }
+}
+
+priv fn Link.close(move l: Link) needs { server.host.Host } {
+    let Link { input, events, .. } = move l
+    release_outbox(move input)
+    release_events(move events)
+}
+
+@c_fn("termy_server_view")
+pub fn view_thread(state: u64) {
+    let link = std.hot.box_into_inner<Link>(state)
+    provide { server.host.Host } {
+        let result = try read_updates(link)
+        link.input.with { o => o.close() }
+        if result is .Err(e) {
+            let why = std.text.show(e)
+            let _ = try link.emit(.Disconnected(why))
+        }
+        link.close()
+    }
+}
+
+priv fn read_updates(link: Link) needs { server.host.Host } fails { server.wire.Error } {
+    let sip = std.crypto.SipKey.random() catch { std.os.Errno { code } => fail .Os { code } }
+    let socket = server.local.connect(.Some(.Automatic))?
+    defer std.os.close_quiet(move socket)
+    let copy = std.os.into_raw(move server.local.unix.duplicate(socket)?)
+    if !link.input.with({ o => o.connect(copy) }) { fail .Kind(.BrokenPipe) }
+    server.wire.send(socket, link.launch.message(server.wire.ATTACH))?
+    accept_checkpoint(socket, sip)?
+    server.local.streaming(socket)?
+    let typist = Typist { input: link.input.share(), events: link.events.share(), writer: move server.local.unix.duplicate(socket)? }
+    match move engine.thread.spawn(Symbols.input_thread(), move typist) {
+        .Ok(thread) => thread.detach(),
+        .Err(typist) => {
+            typist.close()
+            fail .Os { code: std.os.EAGAIN }
+        }
+    }
+    let frames = server.frame.Receiver.new(sip)
+    defer frames.close()
+    while frames.read(socket)? { publish(link, mut frames)? }
+    link.emit(DisplayEvent.Closed)?
+}
+
+/// Hands a frame to the window.
+priv fn publish(link: Link, mut frames: server.frame.Receiver) needs { engine.callback.Sys, std.os.Libc } fails { server.wire.Error } {
+    if frames.changed || !frames.windows.is_empty() {
+        let panes: std.BTreeMap<u32, RemotePane> = std.BTreeMap.new()
+        for m in frames.layout.panes { panes.insert(m.id, remote(m, link.input)) }
+        let view = View {
+            session: frames.layout.session,
+            active: frames.layout.active,
+            tabs: frames.layout.tabs.clone(),
+            panes,
+            confirm_close: std.mem.replace(mut frames.confirm_close, .None),
+            raise: frames.raise,
+            focus: frames.focus,
+            tab_target: frames.tab_target,
+            tab_controls: frames.controls,
+            native: frames.native,
+            windows: std.mem.take(mut frames.windows),
+        }
+        link.emit(.Layout(view))?
+    }
+    for typed in std.mem.take(mut frames.typing) { link.emit(.Type(typed.0, typed.1.clone()))? }
+    if std.mem.replace(mut frames.error, .None) is .Some(error) { link.emit(.Error(error.clone()))? }
+    link.events.with { e => e.notify() }
+}
+
+/// The thread that writes what the window sends.
+struct Typist { input: std.sync.Shared<Outbox>, events: std.sync.Shared<Events>, writer: std.os.Fd }
+
+priv fn Typist.close(move t: Typist) needs { server.host.Host } {
+    let Typist { input, events, writer } = move t
+    release_outbox(move input)
+    release_events(move events)
+    std.os.close_quiet(move writer)
+}
+
+@c_fn("termy_server_input")
+pub fn input_thread(state: u64) {
+    let t = std.hot.box_into_inner<Typist>(state)
+    provide { server.host.Host, std.sys.SystemStdio } {
+        while t.input.with({ o => o.next() }) is .Some(data) {
+            if data[0] == LEGACY_TAB {
+                if (try server.tabs.legacy(server.wire.Reader { data, at: 1 })) is .Err(e) {
+                    let why = e.message.clone()
+                    let _ = t.events.with { e => try e.emit(.Error(why.clone())) }
+                }
+                continue
+            }
+            if (try server.wire.send(t.writer, data)) is .Err(_) { break }
+        }
+        server.local.disconnect(t.writer)
+        t.close()
+    }
+}
+
+/// Input for the host, written by its own thread so that a slow host cannot stall the window.
+struct Outbox {
+    pending: std.sync.Mutex<Pending>,
+    /// Rust's `Condvar`: one thread waits, and one wake-up is enough.
+    ready: std.sync.Channel<()>,
+}
+
+struct Pending {
+    socket: Option<std.os.Fd> = .None,
+    queue: Vec<Vec<u8>> = [],
+    /// Where the queue starts: what is before has been taken.
+    head: u64 = 0,
+    bytes: u64 = 0,
+    error: Option<str> = .None,
+    closed: bool = false,
+}
+
+priv fn drop_socket(mut p: Pending) needs { std.os.Libc } {
+    if move std.mem.replace(mut p.socket, .None) is .Some(socket) {
+        server.local.disconnect(socket)
+        std.os.close_quiet(move socket)
+    }
+}
+
+priv fn release_outbox(move o: std.sync.Shared<Outbox>) needs { std.os.Libc } {
+    std.sync.Shared.release_with<Outbox>(move o) { move o =>
+        let Outbox { pending, ready } = move o
+        let pending = std.sync.Mutex.into_inner(move pending)
+        drop_socket(mut pending)
+        let Pending { socket, .. } = move pending
+        if move socket is .Some(socket) { std.os.close_quiet(move socket) }
+        std.sync.Channel.release(move ready)
+    }
+}
+
+/// Keeps the socket `raw`, to end it when the window lets go. False when it already has.
+priv fn Outbox.connect(o: Outbox, raw: i32) -> bool needs { std.os.Libc } { o.pending.with { mut p => adopt(mut p, raw) } }
+
+priv fn adopt(mut p: Pending, raw: i32) -> bool needs { std.os.Libc } {
+    let socket = std.os.from_raw(raw)
+    if p.closed {
+        std.os.close_quiet(move socket)
+        return false
+    }
+    drop_socket(mut p)
+    if move std.mem.replace(mut p.socket, .Some(move socket)) is .Some(old) { std.os.close_quiet(move old) }
+    true
+}
+
+priv fn Outbox.close(o: Outbox) needs { std.os.Libc } {
+    o.pending.with { mut p =>
+        p.closed = true
+        p.queue.clear()
+        p.head = 0
+        drop_socket(mut p)
+    }
+    let _ = o.ready.try_send(())
+}
+
+priv fn Outbox.take_error(o: Outbox) -> Option<str> { o.pending.with { mut p => std.mem.replace(mut p.error, .None) } }
+
+priv fn Outbox.refuse(o: Outbox, why: str) { o.pending.with { mut p => p.error = .Some(why.clone()) } }
+
+priv fn Outbox.send(o: Outbox, move data: Vec<u8>) -> bool {
+    let sent = o.pending.with { mut p => p.push(data.clone()) }
+    if sent { let _ = o.ready.try_send(()) }
+    sent
+}
+
+priv fn Pending.push(mut p: Pending, move data: Vec<u8>) -> bool {
+    if p.closed { return false }
+    if data[0] == SIZE {
+        let i = p.queue.len()
+        while i > p.head {
+            i -= 1
+            if p.queue[i].len() >= 5 && p.queue[i].view_of()[..5] == data.view_of()[..5] {
+                p.queue[i] = data
+                return true
+            }
+        }
+    } else if data.len() + p.bytes > MAX_WRITE + 16 || p.queue.len() - p.head >= 4096 {
+        p.error = .Some("Server input queue is full; input was not sent")
+        return false
+    }
+    p.bytes += data.len()
+    p.queue.push(data)
+    true
+}
+
+priv fn Pending.pop(mut p: Pending) -> Option<Vec<u8>> {
+    if p.head == p.queue.len() { return .None }
+    let data = std.mem.take(mut p.queue[p.head])
+    p.head += 1
+    p.bytes -= data.len()
+    if p.head == p.queue.len() {
+        p.queue.clear()
+        p.head = 0
+    }
+    .Some(data)
+}
+
+/// The next message, or none once the window let go.
+priv fn Outbox.next(o: Outbox) -> Option<Vec<u8>> {
+    loop {
+        let (data, closed) = o.pending.with { mut p => (p.pop(), p.closed) }
+        if data.is_some() || closed { return data }
+        if (try o.ready.recv()) is .Err(_) { return .None }
+    }
+}
+
 /// A live, addressable terminal. Writes always target this ID, never a mutable index. A
-/// `std.hot` handle like `Client`, to be closed with `RemotePane.close`.
+/// `std.hot` handle like `Client`, to be closed with `RemotePane.close` or `View.close`.
 pub struct RemotePane {
     id: u32,
     handle: u64,
@@ -73,6 +936,168 @@ pub struct RemotePane {
     cwd: Option<str> = .None,
 }
 
+/// What a `RemotePane` holds on to.
+struct PaneLink { terminal: std.sync.Shared<std.sync.Mutex<engine.terminal.Terminal>>, input: std.sync.Shared<Outbox> }
+
+priv fn PaneLink.close(move l: PaneLink) needs { std.os.Libc } {
+    let PaneLink { terminal, input } = move l
+    std.sync.Shared.release_mutex(move terminal)
+    release_outbox(move input)
+}
+
+priv fn remote(m: server.frame.Mirror, input: std.sync.Shared<Outbox>) -> RemotePane needs { std.os.Libc } {
+    let handle: u64 = match move std.hot.try_box_new_shared(move PaneLink { terminal: m.terminal.share(), input: input.share() }) {
+        .Ok(handle) => handle,
+        .Err(link) => { link.close(); 0 }
+    }
+    RemotePane { id: m.id, handle, mirror: m.key, cwd: m.cwd.clone() }
+}
+
+priv fn close_link(handle: u64) needs { std.os.Libc } {
+    if move std.hot.try_box_into_inner<PaneLink>(handle) is .Some(link) { link.close() }
+}
+
+pub fn RemotePane.close(move p: RemotePane) needs { std.os.Libc } { close_link(p.handle) }
+
+/// Its own handles, so that the box is not open while the caller's code runs.
+priv fn RemotePane.link(p: RemotePane) -> PaneLink {
+    std.hot.with_box<PaneLink, PaneLink>(p.handle) { l => PaneLink { terminal: l.terminal.share(), input: l.input.share() } }
+}
+
 pub fn RemotePane.same_terminal(p: RemotePane, other: RemotePane) -> bool { p.mirror == other.mirror }
 
 pub fn RemotePane.cwd(p: RemotePane) -> Option<str> { p.cwd.clone() }
+
+pub fn RemotePane.with_terminal<R>(p: RemotePane, f: (mut engine.terminal.Terminal) -> R) -> R needs { std.os.Libc } {
+    let link = p.link()
+    defer link.close()
+    std.sync.Shared.with_mutex(link.terminal) { mut t => watched(mut t, f) }
+}
+
+/// Automatic replies are the host's to send.
+priv fn watched<R>(mut t: engine.terminal.Terminal, f: (mut engine.terminal.Terminal) -> R) -> R {
+    let result = f(mut t)
+    let _ = t.take_output()
+    result
+}
+
+priv fn RemotePane.send(p: RemotePane, tag: u8, payload: [u8]) needs { std.os.Libc } {
+    let link = p.link()
+    defer link.close()
+    if payload.len() > MAX_WRITE {
+        link.input.with { o => o.refuse("Input exceeds 16 MiB; nothing was sent") }
+        return
+    }
+    let buf: Vec<u8> = Vec.with_capacity(payload.len() + 5)
+    buf.push(tag)
+    server.wire.number(mut buf, p.id)
+    buf.push_bytes(payload)
+    let _ = link.input.with { o => o.send(buf.clone()) }
+}
+
+pub fn RemotePane.write(p: RemotePane, bytes: [u8]) needs { std.os.Libc } { if !bytes.is_empty() { p.send(DATA, bytes) } }
+
+/// `px` is the size of the area in pixels.
+pub fn RemotePane.resize(p: RemotePane, cols: u16, rows: u16, px: (u16, u16)) needs { std.os.Libc } {
+    let size: Vec<u8> = []
+    for n in [cols, rows, px.0, px.1] { size.push_u16_le(n) }
+    p.send(SIZE, size)
+}
+
+pub fn RemotePane.clear_history(p: RemotePane) needs { std.os.Libc } { p.send(CLEAR_HISTORY, []) }
+
+pub fn RemotePane.clear_screen(p: RemotePane) needs { std.os.Libc } { p.send(CLEAR_SCREEN, []) }
+
+pub fn RemotePane.answer_clipboard(p: RemotePane, selection: u8, data: Option<[u8]>) needs { std.os.Libc } {
+    let bytes: Vec<u8> = [selection, if data.is_some() { 1 } else { 0 }]
+    if data is .Some(data) { bytes.push_bytes(data) }
+    p.send(CLIPBOARD, bytes)
+}
+
+pub fn RemotePane.font(p: RemotePane, family: str, size: f32) needs { std.os.Libc } {
+    let buf: Vec<u8> = []
+    server.wire.number(mut buf, std.f32.to_bits(size))
+    server.wire.text(mut buf, family)
+    p.send(FONT, buf)
+}
+
+extern service TestSymbols {
+    @c_symbol("termy_server_test_offer") fn offer() -> std.ffi.CFn<fn(u64) -> ()>;
+}
+
+struct Offer { socket: std.os.Fd, done: std.sync.Shared<std.sync.Channel<bool>> }
+
+/// The host's end, on a thread of its own as the two answer each other.
+@c_fn("termy_server_test_offer")
+pub fn offer_thread(state: u64) {
+    let Offer { socket, done } = std.hot.box_into_inner<Offer>(state)
+    provide { std.os.Libc } {
+        let taken = (try offer_checkpoint(socket, engine.snapshot.SNAPSHOT_VERSION + 1)) is .Ok(_)
+        done.with { c => { let _ = c.send(taken) } }
+        std.os.close_quiet(move socket)
+    }
+    release_answers(move done)
+}
+
+priv fn release_answers(move c: std.sync.Shared<std.sync.Channel<bool>>) {
+    std.sync.Shared.release_with<std.sync.Channel<bool>>(move c) { move c => std.sync.Channel.release(move c) }
+}
+
+test "a version difference uses the public decoder before attach" {
+    if false { offer_thread(0) }
+    provide { std.os.Libc, engine.thread.Sys, TestSymbols } {
+        let (host, client) = std.os.unix_pair()?
+        defer std.os.close_quiet(move client)
+        let done = std.sync.Shared.new(std.sync.Channel.new<bool>(1))
+        defer release_answers(move done)
+        match move engine.thread.spawn(TestSymbols.offer(), move Offer { socket: move host, done: done.share() }) {
+            .Ok(thread) => {
+                let accepted = try accept_checkpoint(client, engine.intern.fixed_key())
+                thread.join()
+                assert accepted is .Ok(_)
+            }
+            .Err(o) => {
+                let Offer { socket, done } = move o
+                std.os.close_quiet(move socket)
+                release_answers(move done)
+                assert false
+            }
+        }
+        assert done.with({ c => c.try_recv() is .Ok(true) })
+    }
+}
+
+test "a reader rejects an unknown checkpoint without acknowledging it" {
+    provide { std.os.Libc } {
+        let (host, client) = std.os.unix_pair()?
+        defer std.os.close_quiet(move host)
+        defer std.os.close_quiet(move client)
+        server.wire.send(host, b"unsupported checkpoint")?
+        let refused = try accept_checkpoint(client, engine.intern.fixed_key())
+        assert refused is .Err(e) && std.text.show(e).contains("sessions are still running")
+        std.os.shutdown_write(client)?
+        assert (try server.wire.read_byte(host)) is .Err(e) && e.kind() == .UnexpectedEof
+    }
+}
+
+test "input queues merge sizes and refuse floods" {
+    let p = Pending {}
+    assert p.push([SIZE, 1, 0, 0, 0, 80]) && p.push([DATA, 1, 0, 0, 0, 'x']) && p.push([SIZE, 2, 0, 0, 0, 80])
+    assert p.push([SIZE, 1, 0, 0, 0, 90])
+    assert p.pop() == .Some([SIZE, 1, 0, 0, 0, 90]) && p.pop() == .Some([DATA, 1, 0, 0, 0, 'x'])
+    assert p.pop() == .Some([SIZE, 2, 0, 0, 0, 80]) && p.pop() == .None && p.bytes == 0
+    assert !p.push(Vec.filled(MAX_WRITE + 17, DATA)) && p.error.is_some()
+    let Pending { socket, .. } = move p
+    assert socket.is_none()
+    provide { std.os.Libc } { if move socket is .Some(s) { std.os.close_quiet(move s) } }
+}
+
+test "a launch survives the wire" {
+    provide { std.sys.Env.Empty, std.sys.SystemFs } {
+        let launch = Launch { cwd: .Some("/tmp"), command: ["make", "-j"], new_tab: true, input: .Some("ls\n") }
+        let bytes = launch.message(server.wire.NEW_TAB)
+        assert bytes[0] == server.wire.NEW_TAB
+        let (back, path) = Launch.read(server.wire.Reader { data: bytes, at: 1 })?
+        assert back.cwd == launch.cwd && back.command == launch.command && back.new_tab && !back.new_window && back.input == launch.input && path.is_none()
+    }
+}

@@ -1,0 +1,9 @@
+/// Termy's command line and session host without the desktop app: `server.cli.dispatch` in a program
+/// of its own. run.sh drives it end to end.
+Package {
+    name: "control"
+    version: "1.5.0-alpha.4"
+    entry: "control.main"
+    deps: [Dep { name: "server", allow_ffi: true }, Dep { name: "engine", allow_ffi: true }]
+    ffi: Ffi { symbols: ["termy_server_*", "termy_engine_*"] }
+}

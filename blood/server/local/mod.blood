@@ -35,6 +35,12 @@ priv fn default_hash(bytes: [u8]) -> u64 {
     std.crypto.SipKey.from_bytes([0; 16]).hash13(data)
 }
 
+/// `env::current_dir`
+pub fn current_dir() -> Option<str> needs { std.sys.Fs } {
+    let dir = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => return .None }
+    .Some(dir)
+}
+
 @derive(Copy, Eq, Show)
 pub enum Mode { Automatic, Persistent }
 

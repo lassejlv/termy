@@ -1,0 +1,680 @@
+/// The listener and each connection block independently. The world lock orders control
+/// requests with child exits; no socket IO runs under it.
+namespace server.host
+
+/// Everything the host, its panes and its clients need.
+pub bundle Host = {
+    std.os.Libc,
+    std.sys.SystemFs,
+    std.sys.SystemEnv,
+    std.sys.SystemProcess,
+    std.sys.Random.Live,
+    engine.thread.Sys,
+    engine.callback.Sys,
+    engine.pty.Sys,
+    engine.session.Sys,
+    server.identity.Sys,
+    server.local.private.Sys,
+    server.local.unix.Sys,
+    server.local.Symbols,
+    server.recovery.directory.Sys,
+    server.logs.Sys,
+    server.logs.Symbols,
+    server.cli.Symbols,
+    engine.config.WatchSys,
+    server.pane.Symbols,
+    server.desktop.Symbols,
+    server.host.Symbols,
+}
+
+pub extern service Symbols {
+    @c_symbol("termy_server_listen") fn listen() -> std.ffi.CFn<fn(u64) -> ()>;
+    @c_symbol("termy_server_client") fn client() -> std.ffi.CFn<fn(u64) -> ()>;
+}
+
+/// A `Shutdown` carries the descriptor of the client that waits for the answer.
+@derive(Eq)
+pub enum Signal {
+    Output(u32),
+    Workspace,
+    Sessions(u64),
+    IdleChanged,
+    Shutdown(i32, bool),
+    Failed(server.wire.Error),
+}
+
+@derive(Copy, Eq)
+pub enum Shutdown { IfEmpty, Confirmed }
+
+struct ScreenWait { query: engine.search.Query, overlap: u64, first_unchecked: [Option<u64>; 2] }
+
+priv fn ScreenWait.new(text: str) -> ScreenWait fails { server.output.Failure } {
+    let .Some(query) = engine.search.Query.new(text, .Sensitive) else { fail server.output.Failure.invalid("empty query") }
+    ScreenWait { query, overlap: text.len() - 1, first_unchecked: [.None, .None] }
+}
+
+priv fn ScreenWait.matched(mut w: ScreenWait, t: engine.terminal.Terminal) -> bool {
+    let top = t.viewport_line(0)
+    let screen: u64 = if t.is_alt_screen() { 1 } else { 0 }
+    let first = std.num.min(w.first_unchecked[screen] ?? top, top)
+    w.first_unchecked[screen] = .Some(std.num.max(first, top.saturating_sub(w.overlap)))
+    let from: Option<engine.search.Point> = if first == 0 { .None } else { .Some(engine.search.Point { line: first - 1, col: 0xffff }) }
+    t.search(w.query, from, .Forward).is_some()
+}
+
+/// Rust's `Condvar` beside the world lock: whoever waits registers a flag before it looks.
+struct Changed { waiting: std.sync.Mutex<Vec<Waiter>> }
+
+struct Waiter { id: u64, flag: std.sync.Shared<std.sync.WaitFlag> }
+
+priv fn Waiter.close(move w: Waiter) {
+    let Waiter { flag, .. } = move w
+    std.sync.Shared.release(move flag)
+}
+
+priv fn Changed.watch(c: Changed) -> Waiter {
+    let id = std.sync.next_unique_id()
+    let flag = std.sync.Shared.new(std.sync.WaitFlag.new())
+    c.waiting.with { mut w => w.push(Waiter { id, flag: flag.share() }) }
+    Waiter { id, flag: move flag }
+}
+
+pub fn Changed.notify_all(c: Changed) {
+    let woken = c.waiting.with { mut w => std.mem.replace(mut w, Vec.new()) }
+    std.Vec.drain_with(move woken) { move w => wake(move w) }
+}
+
+priv fn wake(move w: Waiter) {
+    w.flag.with { f => f.notify_all() }
+    w.close()
+}
+
+/// Waits for a change since `watch`, at most `ns`.
+priv fn Changed.wait(c: Changed, move w: Waiter, ns: u64) {
+    let _ = w.flag.with { f => f.wait_timeout(ns) }
+    c.forget(move w)
+}
+
+priv fn Changed.forget(c: Changed, move w: Waiter) {
+    let id = w.id
+    c.waiting.with { mut all => drop_waiter(mut all, id) }
+    w.close()
+}
+
+priv fn drop_waiter(mut all: Vec<Waiter>, id: u64) {
+    let .Some(at) = all.find_index({ w => w.id == id }) else { return }
+    if move all.try_remove(at) is .Some(own) { own.close() }
+}
+
+/// As long as `wait` without a deadline sleeps at once.
+const LONG: u64 = 3_600_000_000_000
+
+pub struct Server {
+    world: std.sync.Mutex<server.model.World>,
+    changed: Changed,
+    signals: std.sync.Sink<Signal>,
+    stopping: std.sync.Atomic<bool>,
+}
+
+pub fn release(move s: std.sync.Shared<Server>) needs { Host } {
+    std.sync.Shared.release_with<Server>(move s) { move s =>
+        let Server { world, changed, signals, .. } = move s
+        std.sync.Mutex.into_inner(move world).close_all()
+        let Changed { waiting } = move changed
+        std.Vec.drain_with(move std.sync.Mutex.into_inner(move waiting)) { move w => w.close() }
+        std.sync.Sink.release(move signals)
+    }
+}
+
+/// What the listening thread owns.
+struct Listening { host: std.sync.Shared<Server>, listener: server.local.unix.Listener }
+
+priv fn Listening.close(move l: Listening) needs { Host } {
+    let Listening { host, listener } = move l
+    listener.close()
+    release(move host)
+}
+
+@c_fn("termy_server_listen")
+pub fn listen_thread(state: u64) {
+    let l = std.hot.box_into_inner<Listening>(state)
+    provide { Host } {
+        if (try listen(l)) is .Err(e) { let _ = l.host.with { s => s.signals.send(.Failed(e.clone())) } }
+        l.close()
+    }
+}
+
+/// One connection. The world counts it as a client.
+struct Connection { host: std.sync.Shared<Server>, socket: std.os.Fd }
+
+priv fn Connection.close(move c: Connection) needs { Host } {
+    let Connection { host, socket } = move c
+    std.os.close_quiet(move socket)
+    host.with { s => s.disconnected() }
+    release(move host)
+}
+
+priv fn Server.disconnected(s: Server) { s.world.with { mut w => w.disconnected(engine.time.Instant.now()) } }
+
+@c_fn("termy_server_client")
+pub fn client_thread(state: u64) {
+    let c = std.hot.box_into_inner<Connection>(state)
+    provide { Host, std.sys.SystemStdio } {
+        let _ = try connection(c.host, c.socket)
+        c.close()
+    }
+}
+
+pub fn serve(mode: server.local.Mode) needs { Host, std.sys.Stdio } fails { server.wire.Error } {
+    let (listener, guard) = server.local.unix.Listener.bind()?
+    if (try server.local.report_bound()) is .Err(e) {
+        listener.close()
+        guard.close()
+        fail e
+    }
+    let _ = try server.logs.record(.Started(mode))
+    let (config, _) = engine.config.Config.load()
+    let workspace = server.recovery.Writer {}
+    if !config.general.restore_workspace { workspace.update(.None) }
+    let receive = std.sync.Channel.unbounded<Signal>()
+    let host = std.sync.Shared.new(Server {
+        world: std.sync.Mutex.new(server.model.World.new(move receive.sink(), mode, config)),
+        changed: Changed { waiting: std.sync.Mutex.new(Vec.new()) },
+        signals: receive.sink(),
+        stopping: std.sync.Atomic.new(false),
+    })
+    match move engine.thread.spawn(Symbols.listen(), move Listening { host: host.share(), listener: move listener }) {
+        .Ok(thread) => {
+            let end = run(host, receive, mut workspace)
+            host.with { s => s.stopping.store(true, .Release) }
+            if end.error.is_some() || (try server.local.wake_listener(guard)) is .Ok(_) { thread.join() } else { thread.detach() }
+            let result = finish(host, mut workspace, end, move guard)
+            release(move host)
+            drain(move receive)
+            if result is .Some(e) { fail e }
+        }
+        .Err(l) => {
+            l.close()
+            release(move host)
+            drain(move receive)
+            guard.close()
+            fail .Os { code: std.os.EAGAIN }
+        }
+    }
+}
+
+/// Closes the clients that still wait for an answer to a shutdown.
+priv fn drain(move signals: std.sync.Channel<Signal>) needs { std.os.Libc } {
+    std.sync.Channel.close_drain(move signals) { move s => if s is .Shutdown(raw, _) { std.os.close_quiet(move std.os.from_raw(raw)) } }
+}
+
+/// Why the host stops: a client asked, something broke, or neither when it was idle.
+struct End { reply: Option<(i32, bool)> = .None, error: Option<server.wire.Error> = .None }
+
+priv fn Server.snapshot(s: Server) -> Option<Vec<u8>> needs { Host } { s.world.with { mut w => w.workspace_snapshot() } }
+
+priv fn deadline(host: Server) -> Option<engine.time.Instant> { host.world.with { mut w => w.idle_deadline } }
+
+priv fn run(host: std.sync.Shared<Server>, receive: std.sync.Channel<Signal>, mut workspace: server.recovery.Writer) -> End needs { Host } {
+    let deadline = host.with { s => deadline(s) }
+    loop {
+        let signal: Signal = .IdleChanged
+        if deadline is .Some(end) {
+            if receive.recv_timeout(end.since(engine.time.Instant.now())) is .Ok(got) { signal = got.clone() }
+        } else {
+            match (try receive.recv()) {
+                .Ok(got) => { signal = got.clone() }
+                .Err(_) => return End {},
+            }
+        }
+        match signal {
+            .Output(id) => { host.with { s => s.output(id) } }
+            .Workspace => {
+                let snapshot = host.with { s => s.snapshot() }
+                workspace.update(snapshot)
+            }
+            .Sessions(count) => { let _ = try server.logs.record(.Sessions(count)) }
+            .IdleChanged => {
+                let (next, over) = host.with { s => s.expired() }
+                deadline = next
+                if over { return End {} }
+            }
+            .Shutdown(raw, json) => return End { reply: .Some((raw, json)) },
+            .Failed(e) => return End { error: .Some(e.clone()) },
+        }
+        continue
+    }
+}
+
+priv fn Server.expired(s: Server) -> (Option<engine.time.Instant>, bool) { s.world.with { mut w => expired(s, w) } }
+
+/// The deadline of an idle host, and whether it passed. Then no client gets in any more.
+priv fn expired(host: Server, w: server.model.World) -> (Option<engine.time.Instant>, bool) {
+    let over = w.idle_deadline is .Some(end) && end <= engine.time.Instant.now()
+    if over { host.stopping.store(true, .Release) }
+    (w.idle_deadline, over)
+}
+
+/// Saves the layout, ends every session, gives the endpoint up and answers the client that asked.
+/// What went wrong, if anything did.
+priv fn finish(host: std.sync.Shared<Server>, mut workspace: server.recovery.Writer, end: End, move guard: server.local.unix.Guard) -> Option<server.wire.Error> needs { Host } {
+    let error = end.error.clone()
+    let (config, _) = engine.config.Config.load()
+    let enabled = config.general.restore_workspace
+    let (save, snapshot) = host.with { s => s.empty(enabled) }
+    if save || !enabled { workspace.update(snapshot) }
+    if !engine.pty.wait_for_reapers(5_000_000_000) {
+        error = .Some(server.wire.Error.other("timed out waiting for PTY cleanup"))
+    }
+    let _ = try server.logs.record(if error.is_some() { .Failed } else if end.reply.is_some() { .Stopped } else { .Idle })
+    guard.close()
+    if end.reply is .Some(reply) {
+        let socket = std.os.from_raw(reply.0)
+        defer std.os.close_quiet(move socket)
+        let status: Result<server.output.Output, server.output.Failure> = if error is .Some(e) {
+            .Err(server.output.Failure.new("shutdown_failed", std.text.show(e)))
+        } else { .Ok(server.output.Output.done()) }
+        if (try server.cli.respond(socket, server.output.Reply.render(status, reply.1))) is .Err(e) { return .Some(e) }
+    }
+    error
+}
+
+/// Ends the sessions. Whether the layout is to be saved, and the layout.
+priv fn Server.empty(s: Server, enabled: bool) -> (bool, Option<Vec<u8>>) needs { Host } {
+    s.world.with { mut w => empty(s, mut w, enabled) }
+}
+
+priv fn empty(host: Server, mut w: server.model.World, enabled: bool) -> (bool, Option<Vec<u8>>) needs { Host } {
+    let save = enabled && w.has_desktop()
+    let snapshot: Option<Vec<u8>> = if save { w.workspace_snapshot() } else { .None }
+    w.clear()
+    host.changed.notify_all()
+    (save, snapshot)
+}
+
+pub fn Server.close(s: Server, mut world: server.model.World, kind: server.command.Kind, at: server.model.Place) needs { Host } {
+    world.close(kind, at)
+    s.changed.notify_all()
+}
+
+pub fn Server.stopping(s: Server) -> bool { s.stopping.load(.Acquire) }
+
+priv fn listen(l: Listening) needs { Host } fails { server.wire.Error } {
+    while !l.host.with({ s => s.stopping() }) {
+        let socket = match move (try l.listener.accept()) {
+            .Ok(socket) => move socket,
+            .Err(e) => {
+                if e.kind() is .Interrupted | .ConnectionAborted { continue }
+                if server.local.resource_limit(e) {
+                    server.local.unix.sleep(100)
+                    continue
+                }
+                fail e
+            }
+        }
+        if std.sync.Shared.strong_count(l.host) >= 128 {
+            std.os.close_quiet(move socket)
+            continue
+        }
+        if !l.host.with({ s => s.admit() }) {
+            std.os.close_quiet(move socket)
+            return
+        }
+        match move engine.thread.spawn(Symbols.client(), move Connection { host: l.host.share(), socket: move socket }) {
+            .Ok(thread) => thread.detach(),
+            .Err(c) => c.close(),
+        }
+    }
+}
+
+priv fn Server.admit(s: Server) -> bool { s.world.with { mut w => admitted(s, mut w) } }
+
+/// Counts a client in, unless the host is stopping.
+priv fn admitted(host: Server, mut w: server.model.World) -> bool {
+    if host.stopping() { return false }
+    w.connected()
+    true
+}
+
+priv fn connection(host: std.sync.Shared<Server>, socket: std.os.Fd) needs { Host, std.sys.Stdio } fails { server.wire.Error } {
+    server.local.accept(socket)?
+    let buf: Vec<u8> = []
+    server.wire.receive(socket, mut buf, server.wire.REQUEST_LIMIT)?
+    let request = server.wire.Reader { data: buf }
+    let op = request.byte()?
+    if op == server.wire.CONTROL { server.cli.handle(socket, move request, host)? }
+    else if op == server.wire.ATTACH { server.desktop.serve(socket, move request, host)? }
+    else if op == server.wire.NEW_TAB { forward(host, socket)? }
+    else if op == server.wire.SERVER_STATUS || op == server.wire.STOP_IF_EMPTY {
+        let json = request.byte()? != 0
+        request.end()?
+        if op == server.wire.STOP_IF_EMPTY {
+            host.with({ s => try s.shutdown(socket, json, .IfEmpty) })?
+            return
+        }
+        let status = host.with { s => s.status() }
+        server.cli.respond(socket, server.output.Reply.render(.Ok(status), json))?
+    } else { fail server.wire.invalid() }
+}
+
+priv fn Server.status(s: Server) -> server.output.Output needs { Host } {
+    s.world.with { mut w => server.output.Output.server_status(.Some(w)) }
+}
+
+priv fn forward(host: std.sync.Shared<Server>, socket: std.os.Fd) needs { Host } fails { server.wire.Error } {
+    let sent = host.with { s => try server.tabs.forward(socket, s) }
+    if sent is .Err(e) { fail e }
+}
+
+/// Answers now, or hands a copy of the socket to the signal loop, which answers once every
+/// session has ended.
+pub fn Server.shutdown(s: Server, socket: std.os.Fd, json: bool, policy: Shutdown) needs { Host } fails { server.wire.Error } {
+    let count = s.world.with { mut w => s.decide(w, policy) }
+    if count > 0 {
+        let sessions = if count == 1 { "session" } else { "sessions" }
+        let warning = server.output.Failure.new(
+            "confirmation_required",
+            "refusing to stop: $count $sessions would end, including detached ones. Save your work, then run termy server stop --yes to end all sessions",
+        )
+        server.cli.respond(socket, server.output.Reply.render(.Err(warning), json))?
+        return
+    }
+    let raw = std.os.into_raw(move server.local.unix.duplicate(socket)?)
+    if s.signals.send(.Shutdown(raw, json)) is .Err(_) {
+        std.os.close_quiet(move std.os.from_raw(raw))
+        fail .Kind(.BrokenPipe)
+    }
+}
+
+/// How many sessions stand in the way of the shutdown. With none, no client gets in any more.
+priv fn Server.decide(s: Server, w: server.model.World, policy: Shutdown) -> u64 {
+    if policy == .IfEmpty && !w.sessions.is_empty() { return w.sessions.len() }
+    s.stopping.store(true, .Release)
+    0
+}
+
+/// Ends a wait whose client is gone.
+pub fn Server.cancel(s: Server, cancelled: std.sync.Atomic<bool>) {
+    s.world.with { mut _ => cancelled.store(true, .Relaxed) }
+    s.changed.notify_all()
+}
+
+priv fn Server.output(s: Server, id: u32) needs { Host } {
+    s.world.with { mut w => seen(mut w, id) }
+    s.changed.notify_all()
+}
+
+/// A pane has new output, or its program ended.
+priv fn seen(mut w: server.model.World, id: u32) needs { Host } {
+    let .Some(at) = w.pane_index(id) else { return }
+    let session = w.panes[at].session
+    let index = w.session_index(session)
+    let viewer: Option<u64> = if index is .Some(i) { w.sessions[i].viewer_of(w.panes[at].tab) } else { .None }
+    let cwd_changed = w.panes[at].process.with_terminal { mut t =>
+        let changed = viewer.is_none() && w.panes[at].unattended(mut t)
+        t.clear_damage()
+        changed
+    }
+    let exited = !w.panes[at].process.is_alive()
+    if exited && !w.panes[at].keep && w.panes[at].readers == 0 {
+        if (try w.find(.None, .Some(id))) is .Ok(place) { w.close(.Pane, place) }
+        return
+    }
+    if index is .Some(i) && viewer is .Some(v) { w.sessions[i].viewers[v].wake() }
+    if exited { w.finish_job(id) }
+    if cwd_changed { w.workspace_changed(session) }
+}
+
+/// What a request came to: an answer, a screen still to be written out, or a program to wait for.
+enum Step { Done(server.output.Output), Screen(Screen), Exit { pane: u32, result: server.output.Output } }
+
+struct Screen { pane: u32, text: str, cols: u16, rows: u16, row: u16, col: u16, alternate: bool }
+
+pub fn Server.execute(s: Server, request: server.command.Request, stdin: [u8], cancelled: std.sync.Atomic<bool>) -> server.output.Output needs { Host } fails { server.output.Failure } {
+    let raw = request.op is .Send { text, .. } && text.is_none()
+    if !stdin.is_empty() && !raw { fail server.output.Failure.invalid("unexpected standard input") }
+    if request.op is .Wait(text, ns) { return s.wait_text(request, text, ns, cancelled)? }
+    match s.world.with_try({ mut w => s.begin(mut w, request, stdin)? }) {
+        .Done(output) => output,
+        .Exit { pane, result } => s.wait_exit(pane, result, cancelled)?,
+        .Screen(screen) => {
+            let json = "{\"pane\":\"p${screen.pane}\",\"cols\":${screen.cols},\"rows\":${screen.rows},\"cursor\":{\"row\":${screen.row},\"col\":${screen.col}},\"alternate_screen\":${screen.alternate},\"text\":${server.output.quote(screen.text)}}"
+            server.output.Output.new(screen.text, json)
+        }
+    }
+}
+
+priv fn Server.open(s: Server) fails { server.output.Failure } {
+    if s.stopping() { fail server.output.Failure.new("server_unavailable", "server is shutting down") }
+}
+
+/// Everything a request does under one hold of the world lock.
+priv fn Server.begin(s: Server, mut w: server.model.World, request: server.command.Request, stdin: [u8]) -> Step needs { Host } fails { server.output.Failure } {
+    s.open()?
+    let target = request.target
+    let source = request.source
+    match request.op {
+        .Start => .Done(server.output.Output.status(true)),
+        .Status => .Done(server.output.Output.status(true)),
+        .Shutdown => .Done(server.output.Output.done()),
+        .List(kind) => {
+            if kind is .None { return .Done(w.sessions_output(true)) }
+            if kind == .Some(.Session) { return .Done(w.sessions_output(false)) }
+            let at = w.find(target, source)?
+            if kind == .Some(.Tab) { .Done(w.tabs_output(at.session, false)) } else { .Done(w.panes_output(at.session, at.tab, "")) }
+        }
+        .Whoami => {
+            let at = w.find(target, source)?
+            let out = w.identity(at, .Pane)
+            out.plain = "s${w.sessions[at.session].id} t${w.sessions[at.session].tabs[at.tab].id} p${at.pane}"
+            .Done(out)
+        }
+        .Create(kind, open) => w.start(kind, open, target, source)?,
+        .Switch(kind, step) => {
+            let at = w.step(kind, w.find(target, source)?, step)?
+            w.select(at, w.session_from(source))
+            .Done(w.identity(at, kind))
+        }
+        .Rename(kind, name) => {
+            let at = w.find(target, source)?
+            if kind == .Session { w.sessions[at.session].name = name.clone() } else { w.sessions[at.session].tabs[at.tab].name = .Some(name.clone()) }
+            w.sessions[at.session].changed()
+            .Done(w.identity(at, kind))
+        }
+        .Close(kind) => {
+            let at = w.find(target, source)?
+            let result = w.identity(at, kind)
+            s.close(mut w, kind, at)
+            .Done(result)
+        }
+        .Resize(axis, percent) => {
+            let at = w.find(target, source)?
+            w.resize(at, axis, percent)?
+            .Done(w.identity(at, .Pane))
+        }
+        .Send { text, enter } => {
+            let at = w.find(target, source)?
+            let pane = w.pane_at(at.pane)
+            let bytes: Vec<u8> = []
+            if text is .Some(text) { bytes.push_bytes(text) } else { bytes.push_bytes(stdin) }
+            if bytes.len() > server.command.INPUT_LIMIT { fail server.output.Failure.invalid("input exceeds 1 MiB") }
+            if enter { w.panes[pane].process.with_terminal { mut t => server.input.Stroke.ENTER.encode(t, mut bytes) } }
+            w.panes[pane].write(bytes)?
+            .Done(w.identity(at, .Pane))
+        }
+        .Key(keys) => {
+            let at = w.find(target, source)?
+            let pane = w.pane_at(at.pane)
+            let encoded = w.panes[pane].process.with_terminal { mut t => try typed(t, keys) }
+            match encoded {
+                .Ok(bytes) => w.panes[pane].write(bytes)?,
+                .Err(e) => fail e,
+            }
+            .Done(w.identity(at, .Pane))
+        }
+        .Capture(history) => {
+            let id = w.find(target, source)?.pane
+            match w.panes[w.pane_at(id)].process.with_terminal({ mut t => try screen(id, t, history) }) {
+                .Ok(screen) => .Screen(screen),
+                .Err(e) => fail e,
+            }
+        }
+        // `execute` waits without holding the lock.
+        .Wait(_, _) => .Done(server.output.Output.done()),
+    }
+}
+
+priv fn typed(t: engine.terminal.Terminal, keys: [server.input.Stroke]) -> Vec<u8> fails { server.output.Failure } {
+    let bytes: Vec<u8> = []
+    for key in keys {
+        let start = bytes.len()
+        key.encode(t, mut bytes)
+        if start == bytes.len() { fail server.output.Failure.invalid("key is unavailable in this pane's keyboard mode") }
+        if bytes.len() > server.command.INPUT_LIMIT { fail server.output.Failure.invalid("keys expand to more than 1 MiB") }
+    }
+    bytes
+}
+
+priv fn screen(pane: u32, t: engine.terminal.Terminal, history: u64) -> Screen fails { server.output.Failure } {
+    let text = server.output.capture(t, history)?
+    let cursor = t.cursor()
+    Screen { pane, text, cols: t.cols(), rows: t.rows(), row: cursor.y, col: cursor.x, alternate: t.is_alt_screen() }
+}
+
+/// The session of the pane a request came from.
+priv fn server.model.World.session_from(w: server.model.World, source: Option<u32>) -> Option<u64> {
+    if (try w.find(.None, source)) is .Ok(place) { .Some(place.session) } else { .None }
+}
+
+/// `ctl new`, `split` and `run`.
+priv fn server.model.World.start(mut w: server.model.World, kind: server.command.Kind, open: server.command.Open, target: Option<server.command.Target>, source: Option<u32>) -> Step needs { Host } fails { server.output.Failure } {
+    let base: Option<server.model.Place> = if kind == .Session && w.sessions.is_empty() { .None } else { .Some(w.find(target, source)?) }
+    let select = open.select || w.active == 0
+    let return_to: Option<u32> = if select && open.keep { source } else { .None }
+    let from = w.session_from(source)
+    let result_kind: server.command.Kind = if open.keep { .Pane } else { kind }
+    if !w.sessions.any({ s => s.attached() }) { w.configure(.None) }
+    let at = w.create(kind, base, open.clone())?
+    let pane = w.pane_at(at.pane)
+    w.panes[pane].return_to = return_to
+    if select { w.select(at, from) }
+    let result = w.identity(at, result_kind)
+    if open.wait { .Exit { pane: at.pane, result } } else { .Done(result) }
+}
+
+/// What a look at the world found while waiting.
+enum Look { Found(server.output.Output), Lost(server.output.Failure), Again(u64) }
+
+priv fn gone(cancelled: std.sync.Atomic<bool>) -> Option<Look> {
+    if cancelled.load(.Relaxed) { .Some(.Lost(server.output.Failure.new("cancelled", "client disconnected"))) } else { .None }
+}
+
+priv fn Server.wait_exit(s: Server, pane: u32, result: server.output.Output, cancelled: std.sync.Atomic<bool>) -> server.output.Output needs { Host } fails { server.output.Failure } {
+    loop {
+        let turn = s.changed.watch()
+        match s.world.with({ mut w => ended(mut w, pane, result, cancelled) }) {
+            .Again(ns) => s.changed.wait(move turn, ns),
+            .Found(output) => {
+                s.changed.forget(move turn)
+                return output
+            }
+            .Lost(e) => {
+                s.changed.forget(move turn)
+                fail e
+            }
+        }
+    }
+}
+
+priv fn ended(mut w: server.model.World, pane: u32, result: server.output.Output, cancelled: std.sync.Atomic<bool>) -> Look needs { Host } {
+    if gone(cancelled) is .Some(look) { return look }
+    let .Some(at) = w.pane_index(pane) else { return .Lost(server.output.Failure.missing("pane closed while waiting")) }
+    let .Some(exit) = w.panes[at].process.exit_status() else { return .Again(LONG) }
+    w.finish_job(pane)
+    let code = server.output.exit_code(exit)
+    let out = result.clone()
+    out.exit = if code >= 0 && code <= 255 { code.to_u8() } else { 1 }
+    out.json = "${result.json[..result.json.len() - 1]},\"exit_code\":$code}"
+    .Found(out)
+}
+
+priv fn Server.wait_text(s: Server, request: server.command.Request, text: str, ns: u64, cancelled: std.sync.Atomic<bool>) -> server.output.Output needs { Host } fails { server.output.Failure } {
+    let made = try ScreenWait.new(text)
+    let id = s.world.with_try { mut w => s.reserve(mut w, request, made is .Err(_))? }
+    let .Ok(wait) = made else { fail server.output.Failure.invalid("empty query") }
+    let wait = wait
+    let deadline = engine.time.Instant.now().plus(ns)
+    loop {
+        let turn = s.changed.watch()
+        let look = s.world.with { mut w => shows(w, id, mut wait, deadline, cancelled) }
+        if look is .Again(left) {
+            s.changed.wait(move turn, left)
+            continue
+        }
+        s.changed.forget(move turn)
+        s.world.with { mut w => unreserve(mut w, id) }
+        match look {
+            .Found(output) => return output,
+            .Lost(e) => fail e,
+            .Again(_) => {}
+        }
+    }
+}
+
+/// Keeps the pane a client reads, even when its program ends.
+priv fn Server.reserve(s: Server, mut w: server.model.World, request: server.command.Request, empty: bool) -> u32 fails { server.output.Failure } {
+    s.open()?
+    let id = w.find(request.target, request.source)?.pane
+    if !empty {
+        let at = w.pane_at(id)
+        w.panes[at].readers += 1
+    }
+    id
+}
+
+priv fn unreserve(mut w: server.model.World, id: u32) needs { Host } {
+    let .Some(at) = w.pane_index(id) else { return }
+    w.panes[at].readers -= 1
+    if w.panes[at].readers > 0 || w.panes[at].process.is_alive() || w.panes[at].keep { return }
+    if (try w.find(.None, .Some(id))) is .Ok(place) { w.close(.Pane, place) }
+}
+
+priv fn shows(w: server.model.World, id: u32, mut wait: ScreenWait, deadline: engine.time.Instant, cancelled: std.sync.Atomic<bool>) -> Look needs { Host } {
+    if gone(cancelled) is .Some(look) { return look }
+    let .Some(at) = w.pane_index(id) else { return .Lost(server.output.Failure.missing("pane closed while waiting")) }
+    // Asked before the look: output that came before the end counts.
+    let alive = w.panes[at].process.is_alive()
+    if w.panes[at].process.with_terminal({ mut t => wait.matched(t) }) {
+        return .Found(server.output.Output.new("matched", "{\"pane\":\"p$id\",\"matched\":true}"))
+    }
+    if !alive { return .Lost(server.output.Failure.new("exited", "pane exited before text appeared")) }
+    let now = engine.time.Instant.now()
+    if now > deadline { return .Lost(server.output.Failure.new("timeout", "timed out waiting for text")) }
+    .Again(deadline.since(now))
+}
+
+priv fn small_screen() -> engine.terminal.Terminal {
+    engine.terminal.Terminal.new(engine.terminal.TerminalOptions { cols: 5, rows: 2, sip: engine.intern.fixed_key() })
+}
+
+test "leaving an alternate screen does not match preexisting scrollback" {
+    let t = small_screen()
+    t.feed(b"old\r\none\r\ntwo\r\n\x1b[?1049h")
+    let wait = ScreenWait.new("old")?
+    assert !wait.matched(t)
+    t.feed(b"\x1b[?1049l")
+    assert !wait.matched(t)
+    t.feed(b"old")
+    assert wait.matched(t)
+}
+
+test "waits follow wrapped output across wakes and scrolled off rows" {
+    let t = small_screen()
+    let wait = ScreenWait.new("start-middle-finish")?
+    t.feed(b"start-")
+    assert !wait.matched(t)
+    t.feed(b"middle-")
+    assert !wait.matched(t)
+    t.feed(b"finish\r\none\r\ntwo\r\n")
+    assert wait.matched(t)
+}

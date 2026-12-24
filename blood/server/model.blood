@@ -1,7 +1,9 @@
 /// The server is the sole writer of the layout. IDs never depend on a vector position.
 namespace server.model
 
+const MAX_PANES: u64 = 256
 pub const MAX_PER_TAB: u64 = 64
+const IDLE_GRACE: u64 = 10_000_000_000
 
 @derive(Eq, Show)
 pub struct Tab { id: u32, name: Option<str> = .None, root: server.layout.Node, focus: u32 }
@@ -10,4 +12,769 @@ pub fn Tab.panes(t: Tab) -> Vec<u32> {
     let ids: Vec<u32> = []
     t.root.panes(mut ids)
     ids
+}
+
+/// A window on a session. `Viewer.close` ends its display thread.
+pub struct Viewer {
+    id: u32,
+    focused: bool,
+    notify: std.sync.Sink<()>,
+    dirty: bool,
+    typing: Vec<(u32, str)> = [],
+    controls: Option<server.tabs.Controls> = .None,
+    error: Option<str> = .None,
+    /// A native tab's window (macOS) shows only this tab; otherwise the session's selected tab.
+    tab: Option<u32> = .None,
+    /// Tabs, by session and tab ID, the window is asked to open native tab windows for.
+    windows: Vec<(u32, u32)> = [],
+}
+
+pub fn Viewer.wake(v: Viewer) { let _ = v.notify.try_send(()) }
+
+/// Whether the window mirrors tab `id`'s panes.
+pub fn Viewer.mirrors(v: Viewer, tab: u32) -> bool { v.tab.is_none() || v.tab == .Some(tab) }
+
+pub fn Viewer.close(move v: Viewer) {
+    let Viewer { notify, .. } = move v
+    std.sync.Sink.release(move notify)
+}
+
+pub fn close_viewers(move viewers: Vec<Viewer>) { std.Vec.drain_with(move viewers) { move v => v.close() } }
+
+pub fn close_panes(move panes: Vec<server.pane.Pane>) needs { server.host.Host } {
+    std.Vec.drain_with(move panes) { move p => p.close() }
+}
+
+/// A session is viewed by one window showing its selected tab, or, as native tabs, by one
+/// window per tab.
+pub struct Session {
+    id: u32,
+    name: str,
+    tabs: Vec<Tab>,
+    active: u64,
+    viewers: Vec<Viewer>,
+    grid: (u16, u16),
+    /// Native tabs a window was asked to open a window for, which none has attached to yet.
+    opening: Vec<u32> = [],
+    /// Input for new shells in native tabs whose windows haven't attached yet.
+    typing: Vec<(u32, str)> = [],
+    /// The native tab whose window, when it attaches, activates the app (a forwarded launch).
+    focusing: Option<u32> = .None,
+    /// When it last lost its windows (or was created), in `World.tick` order: a plain launch
+    /// reattaches the detached session with the latest.
+    left: u64,
+}
+
+pub fn Session.changed(mut s: Session) {
+    for i in 0..s.viewers.len() {
+        s.viewers[i].dirty = true
+        s.viewers[i].wake()
+    }
+}
+
+pub fn Session.wake(s: Session) { for v in s.viewers { v.wake() } }
+
+pub fn Session.attached(s: Session) -> bool { !s.viewers.is_empty() }
+
+/// Whether its tabs are native windows.
+pub fn Session.native(s: Session) -> bool { s.viewers.any({ v => v.tab.is_some() }) }
+
+/// Where viewer `id` is.
+pub fn Session.viewer_index(s: Session, id: u32) -> Option<u64> { s.viewers.find_index({ v => v.id == id }) }
+
+/// The window mirroring tab `id`.
+pub fn Session.viewer_of(s: Session, tab: u32) -> Option<u64> { s.viewers.find_index({ v => v.mirrors(tab) }) }
+
+pub fn Session.tab_index(s: Session, id: u32) -> Option<u64> { s.tabs.find_index({ t => t.id == id }) }
+
+/// Whether a window shows tab `index` and so sizes its panes.
+priv fn Session.shown(s: Session, index: u64) -> bool {
+    let id = s.tabs[index].id
+    let selected = index == s.active
+    s.viewers.any({ v => if v.tab is .Some(t) { t == id } else { selected } })
+}
+
+/// Forgets that a window was asked for tab `id`.
+pub fn Session.opened(mut s: Session, id: u32) { s.opening.retain { t => t != id } }
+
+priv fn Session.close(move s: Session) {
+    let Session { viewers, .. } = move s
+    close_viewers(move viewers)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Place { session: u64, tab: u64, pane: u32 }
+
+/// Every session, tab and pane. `World.close_all` is its drop.
+pub struct World {
+    sessions: Vec<Session>,
+    /// By ID, ascending.
+    panes: Vec<server.pane.Pane>,
+    active: u32,
+    config: engine.config.Config,
+    recovery: server.recovery.Recovery,
+    appearance: Option<(bool, engine.terminal.ColorScheme)>,
+    next: u32,
+    wake: std.sync.Sink<server.host.Signal>,
+    mode: server.local.Mode,
+    clients: u64,
+    idle_deadline: Option<engine.time.Instant>,
+    clock: u64,
+}
+
+pub fn World.new(move wake: std.sync.Sink<server.host.Signal>, mode: server.local.Mode, move config: engine.config.Config) -> World {
+    World {
+        sessions: Vec.new(),
+        panes: Vec.new(),
+        active: 0,
+        next: 1,
+        wake: move wake,
+        config,
+        recovery: server.recovery.Recovery {},
+        appearance: .None,
+        mode,
+        clients: 0,
+        idle_deadline: if mode == .Automatic { .Some(engine.time.Instant.now().plus(IDLE_GRACE)) } else { .None },
+        clock: 0,
+    }
+}
+
+/// Ends every session. The world can still be asked, and stays empty.
+pub fn World.clear(mut w: World) needs { server.host.Host } {
+    std.Vec.drain_with(move std.mem.replace(mut w.sessions, Vec.new())) { move s => s.close() }
+    close_panes(move std.mem.replace(mut w.panes, Vec.new()))
+}
+
+pub fn World.close_all(move w: World) needs { server.host.Host } {
+    let World { sessions, panes, wake, .. } = move w
+    std.Vec.drain_with(move sessions) { move s => s.close() }
+    close_panes(move panes)
+    std.sync.Sink.release(move wake)
+}
+
+priv fn World.tick(mut w: World) -> u64 {
+    w.clock += 1
+    w.clock
+}
+
+/// The detached session that most recently lost its windows, or was created without one.
+pub fn World.newest_detached(w: World) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..w.sessions.len() {
+        if w.sessions[i].attached() { continue }
+        if best is .Some(b) && w.sessions[b].left > w.sessions[i].left { continue }
+        best = .Some(i)
+    }
+    best
+}
+
+pub fn World.connected(mut w: World) {
+    w.clients += 1
+    if w.idle_deadline.is_some() {
+        w.idle_deadline = .None
+        let _ = w.wake.send(.IdleChanged)
+    }
+}
+
+pub fn World.disconnected(mut w: World, now: engine.time.Instant) {
+    w.clients -= 1
+    w.arm_if_idle(now)
+}
+
+priv fn World.arm_if_idle(mut w: World, now: engine.time.Instant) {
+    if w.mode == .Automatic && w.clients == 0 && w.sessions.is_empty() {
+        w.idle_deadline = .Some(now.plus(IDLE_GRACE))
+        let _ = w.wake.send(.IdleChanged)
+    }
+}
+
+pub fn World.allocate(mut w: World) -> u32 fails { server.output.Failure } {
+    let id = w.next
+    w.next = id.checked_add(1) catch {
+        std.Overflow {} => fail server.output.Failure.new("limit", "server ID limit reached")
+    }
+    id
+}
+
+pub fn World.session_index(w: World, id: u32) -> Option<u64> { w.sessions.find_index({ s => s.id == id }) }
+
+pub fn World.pane_index(w: World, id: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = w.panes.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if w.panes[mid].id < id { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < w.panes.len() && w.panes[lo].id == id { .Some(lo) } else { .None }
+}
+
+/// `self.panes[&id]`, where the tree says the pane exists.
+pub fn World.pane_at(w: World, id: u32) -> u64 {
+    let at = w.pane_index(id) ?? w.panes.len()
+    assert at < w.panes.len()
+    at
+}
+
+/// How many panes session `id` has.
+pub fn World.pane_count(w: World, id: u32) -> u64 {
+    let n: u64 = 0
+    for i in 0..w.panes.len() { if w.panes[i].session == id { n += 1 } }
+    n
+}
+
+priv fn World.remove_pane(mut w: World, id: u32) needs { server.host.Host } {
+    let .Some(at) = w.pane_index(id) else { return }
+    if move w.panes.try_remove(at) is .Some(pane) { pane.close() }
+}
+
+pub fn World.viewing(w: World, viewer: u32) -> Option<u64> {
+    w.sessions.find_index({ s => s.viewer_index(viewer).is_some() })
+}
+
+/// Where window `viewer` of session `index` is: its own tab, or the session's selected one.
+pub fn World.seat(w: World, index: u64, viewer: u32) -> Place {
+    let pinned: Option<u32> = if w.sessions[index].viewer_index(viewer) is .Some(at) { w.sessions[index].viewers[at].tab } else { .None }
+    if pinned is .Some(id) {
+        if w.sessions[index].tab_index(id) is .Some(tab) {
+            return Place { session: index, tab, pane: w.sessions[index].tabs[tab].focus }
+        }
+    }
+    w.current(index)
+}
+
+pub fn World.current(w: World, session: u64) -> Place {
+    let tab = w.sessions[session].active
+    Place { session, tab, pane: w.sessions[session].tabs[tab].focus }
+}
+
+pub fn World.configure(mut w: World, appearance: Option<(bool, engine.terminal.ColorScheme)>) needs { server.host.Host } {
+    let (config, _) = engine.config.Config.load()
+    let appearance = if appearance.is_some() { appearance } else { w.appearance }
+    if appearance is .Some(a) && !a.0 {
+        if config.light_theme is .Some(light) {
+            config.theme = light
+            config.light_theme = .None
+        }
+    }
+    if w.appearance == appearance && config == w.config { return }
+    let old = std.mem.replace(mut w.config, config)
+    w.appearance = appearance
+    for i in 0..w.panes.len() { w.panes[i].process.with_terminal { mut t => reconfigure(mut t, old, w.config, appearance) } }
+    if old.scrollback != w.config.scrollback {
+        for i in 0..w.sessions.len() { w.fit_history(i) }
+    }
+    if old.general.restore_workspace != w.config.general.restore_workspace
+        && (!w.config.general.restore_workspace || w.has_desktop())
+    {
+        w.queue_workspace()
+    }
+}
+
+priv fn reconfigure(mut t: engine.terminal.Terminal, old: engine.config.Config, config: engine.config.Config, appearance: Option<(bool, engine.terminal.ColorScheme)>) {
+    if old.theme != config.theme { t.set_palette(config.theme.terminal_palette()) }
+    if appearance is .Some(a) { t.set_color_scheme(a.1) }
+    t.set_clipboard_policy(config.clipboard)
+    t.set_security_policy(config.security)
+    if config.terminal.utf8 != old.terminal.utf8 { t.set_utf8(config.terminal.utf8) }
+    t.set_default_cursor(config.cursor.shape, config.cursor.blink)
+    if config.font != old.font { t.set_font(config.font.family, config.font.size) }
+    if config.selection != old.selection { t.set_word_separators(config.selection.word_separators) }
+}
+
+priv fn World.fit_history(mut w: World, index: u64) needs { std.os.Libc } {
+    let id = w.sessions[index].id
+    let selected = w.sessions[index].tabs[w.sessions[index].active].id
+    let history = w.config.scrollback
+    let away = std.num.min(history.inactive_tab_lines ?? history.lines, history.lines)
+    for i in 0..w.panes.len() {
+        if w.panes[i].session != id { continue }
+        let lines = if w.panes[i].tab == selected { history.lines } else { away }
+        w.panes[i].history_limit(lines)
+    }
+    w.sessions[index].wake()
+}
+
+pub fn World.find(w: World, target: Option<server.command.Target>, caller: Option<u32>) -> Place fails { server.output.Failure } {
+    let target: Option<server.command.Target> = if target.is_some() { target } else if caller is .Some(id) { .Some(server.command.Target { kind: .Pane, id }) } else { .None }
+    let .Some(target) = target else {
+        if w.session_index(w.active) is .Some(i) { return w.current(i) }
+        fail server.output.Failure.missing("no sessions; open Termy or run termy ctl session new")
+    }
+    let found: Option<Place> = match target.kind {
+        .Session => if w.session_index(target.id) is .Some(i) { .Some(w.current(i)) } else { .None },
+        .Tab => w.find_tab(target.id),
+        .Pane => w.find_pane(target.id),
+    }
+    let .Some(place) = found else {
+        fail server.output.Failure.missing("no such ${target.kind.name()}: ${target.kind.prefix()}${target.id}")
+    }
+    place
+}
+
+priv fn World.find_tab(w: World, id: u32) -> Option<Place> {
+    for session in 0..w.sessions.len() {
+        if w.sessions[session].tab_index(id) is .Some(tab) {
+            return .Some(Place { session, tab, pane: w.sessions[session].tabs[tab].focus })
+        }
+    }
+    .None
+}
+
+priv fn World.find_pane(w: World, id: u32) -> Option<Place> {
+    let .Some(at) = w.pane_index(id) else { return .None }
+    let .Some(session) = w.session_index(w.panes[at].session) else { return .None }
+    let .Some(tab) = w.sessions[session].tab_index(w.panes[at].tab) else { return .None }
+    .Some(Place { session, tab, pane: id })
+}
+
+pub fn World.add_session(mut w: World, id: u32, name: Option<str>, move tabs: Vec<Tab>, active: u64, grid: (u16, u16)) -> Place {
+    let left = w.tick()
+    w.sessions.push(Session { id, name: if name is .Some(name) { name.clone() } else { "session-$id" }, tabs, active, viewers: Vec.new(), grid, left })
+    let _ = w.wake.send(.Sessions(w.sessions.len()))
+    w.current(w.sessions.len() - 1)
+}
+
+/// A new pane's part of `n` columns or rows.
+priv fn part(n: u16, percent: u8) -> u16 {
+    let room = std.num.max(n, 3) - 1
+    let cells = std.f32.round(room.to_f32() * percent.to_f32() / 100.0).to_u16()
+    std.num.clamp(cells, 1, room - 1)
+}
+
+pub fn World.create(mut w: World, kind: server.command.Kind, base: Option<Place>, move open: server.command.Open) -> Place needs { server.host.Host } fails { server.output.Failure } {
+    if w.panes.len() >= MAX_PANES { fail server.output.Failure.new("limit", "server pane limit reached") }
+    let open = move open
+    let session: u32 = 0
+    let tab: u32 = 0
+    let size: (u16, u16) = (80, 24)
+    let at = Place { session: 0, tab: 0, pane: 0 }
+    if kind == .Session {
+        if open.grid is .Some(grid) { size = grid } else if base is .Some(b) { size = w.sessions[b.session].grid }
+        session = w.allocate()?
+        tab = w.allocate()?
+    } else {
+        let .Some(found) = base else { fail server.output.Failure.missing("no current session") }
+        at = found
+        if kind == .Pane && w.sessions[at.session].tabs[at.tab].panes().len() >= MAX_PER_TAB {
+            fail server.output.Failure.new("limit", "tab pane limit reached")
+        }
+        if open.cwd.is_none() {
+            open.cwd = w.panes[w.pane_at(at.pane)].directory()
+            if open.cwd is .Some(path) && !server.local.private.is_dir(path) { open.cwd = .None }
+        }
+        size = w.sessions[at.session].grid
+        session = w.sessions[at.session].id
+        tab = if kind == .Tab { w.allocate()? } else { w.sessions[at.session].tabs[at.tab].id }
+    }
+    let id = w.allocate()?
+    let initial = size
+    if kind == .Pane {
+        let (cols, rows) = w.panes[w.pane_at(at.pane)].grid
+        initial = if open.side is .Left | .Right { (part(cols, open.percent), rows) } else { (cols, part(rows, open.percent)) }
+    }
+    let config = w.config.clone()
+    if !open.command.is_empty() {
+        config.shell.program = .Some(open.command[0].clone())
+        config.shell.args = open.command.slice(1, open.command.len())
+        config.shell.integration = false
+        if open.search_path is .Some(path) {
+            let env: Vec<(str, str)> = [("PATH", path.clone())]
+            for pair in config.shell.env { env.push(pair.clone()) }
+            config.shell.env = env
+            open.search_path = .None
+        }
+    }
+    let scheme: Option<engine.terminal.ColorScheme> = if w.appearance is .Some(a) { .Some(a.1) } else { .None }
+    w.panes.push(move server.pane.Pane.spawn((session, tab, id), open, initial, config, scheme, w.wake)?)
+    let place = match kind {
+        .Session => w.add_session(session, open.name, [Tab { id: tab, root: .Pane(id), focus: id }], 0, size),
+        .Tab => {
+            let pos = at.tab + 1
+            w.insert_tab(at.session, pos, Tab { id: tab, name: open.name.clone(), root: .Pane(id), focus: id })
+            if pos <= w.sessions[at.session].active { w.sessions[at.session].active += 1 }
+            w.sessions[at.session].changed()
+            Place { session: at.session, tab: pos, pane: id }
+        }
+        .Pane => {
+            let axis: server.layout.Axis = if open.side is .Left | .Right { .Row } else { .Column }
+            let before = open.side is .Left | .Up
+            let _ = w.sessions[at.session].tabs[at.tab].root.divide(at.pane, id, axis, open.percent.to_f32() / 100.0, before)
+            w.fit(at)
+            Place { pane: id, ..at }
+        }
+    }
+    if !open.select && kind != .Session {
+        w.fit_history(place.session)
+        w.workspace_changed(session)
+    }
+    place
+}
+
+/// `tabs.insert(at, tab)`, where `at` may be the end.
+pub fn World.insert_tab(mut w: World, session: u64, at: u64, move tab: Tab) {
+    w.sessions[session].tabs.push(tab)
+    let i = w.sessions[session].tabs.len() - 1
+    while i > at {
+        w.sessions[session].tabs.swap(i - 1, i)
+        i -= 1
+    }
+}
+
+priv fn stepped(step: server.command.Step, index: u64, len: u64) -> u64 {
+    match step {
+        .Next => (index + 1) % len,
+        .Previous => (index + len - 1) % len,
+        .Exact => index,
+        .Toward(_) => index,
+    }
+}
+
+pub fn World.step(w: World, kind: server.command.Kind, at: Place, step: server.command.Step) -> Place fails { server.output.Failure } {
+    match kind {
+        .Session => w.current(stepped(step, at.session, w.sessions.len())),
+        .Tab => {
+            let tab = stepped(step, at.tab, w.sessions[at.session].tabs.len())
+            Place { tab, pane: w.sessions[at.session].tabs[tab].focus, ..at }
+        }
+        .Pane => match step {
+            .Toward(side) => {
+                let rects: Vec<(u32, [f32; 4])> = []
+                let dividers: Vec<server.layout.Divider> = []
+                w.sessions[at.session].tabs[at.tab].root.lay_out([0.0, 0.0, 4096.0, 4096.0], mut rects, mut dividers)
+                let .Some(pane) = server.layout.neighbor(rects, at.pane, side) else {
+                    fail server.output.Failure.missing("no pane in that direction")
+                }
+                Place { pane, ..at }
+            }
+            .Exact => at,
+            _ => {
+                let ids = w.sessions[at.session].tabs[at.tab].panes()
+                let i = ids.find_index({ p => p == at.pane }) ?? 0
+                Place { pane: ids[stepped(step, i, ids.len())], ..at }
+            }
+        },
+    }
+}
+
+/// Selects `to`. A window showing another session (`from`, else the current one) swaps
+/// sessions with `to`'s; native tab windows instead open `to`'s tabs as windows of their own
+/// when it has none, and the window of a selected native tab comes forward.
+pub fn World.select(mut w: World, to: Place, from: Option<u64>) needs { server.host.Host } {
+    let source = from
+    if source is .Some(i) && !w.sessions[i].attached() { source = .None }
+    if source.is_none() {
+        source = w.session_index(w.active)
+        if source is .Some(i) && !w.sessions[i].attached() { source = .None }
+    }
+    if source is .Some(from) && from != to.session {
+        if w.sessions[from].native() || w.sessions[to.session].native() {
+            if !w.sessions[to.session].attached() { w.open_windows(to.session, from) }
+        } else {
+            let original = w.detach(from)
+            let other = w.detach(to.session)
+            w.set_viewers(from, move other)
+            w.sessions[from].changed()
+            w.set_viewers(to.session, move original)
+        }
+    }
+    w.active = w.sessions[to.session].id
+    w.sessions[to.session].active = to.tab
+    w.sessions[to.session].tabs[to.tab].focus = to.pane
+    let tab = w.sessions[to.session].tabs[to.tab].id
+    if w.sessions[to.session].viewers.find_index({ v => v.tab == .Some(tab) && !v.focused }) is .Some(at) {
+        if w.sessions[to.session].viewers[at].controls is .Some(controls) {
+            w.sessions[to.session].viewers[at].controls = .Some(server.tabs.Controls { raise: true, ..controls.clone() })
+        }
+    }
+    w.sessions[to.session].changed()
+    w.fit_history(to.session)
+    w.desktop_selected(to.session)
+}
+
+priv fn World.set_viewers(mut w: World, index: u64, move viewers: Vec<Viewer>) {
+    close_viewers(move std.mem.replace(mut w.sessions[index].viewers, move viewers))
+}
+
+/// Asks a window of session `via`, the focused one first, to open a native tab window for
+/// each of session `index`'s tabs that has none.
+pub fn World.open_windows(mut w: World, index: u64, via: u64) {
+    let id = w.sessions[index].id
+    let missing: Vec<u32> = []
+    for t in w.sessions[index].tabs {
+        if w.sessions[index].opening.contains(t.id) || w.pinned_to(index, t.id) { continue }
+        missing.push(t.id)
+    }
+    if missing.is_empty() || w.sessions[via].viewers.is_empty() { return }
+    // Of equals the last, as `max_by_key` picks.
+    let at = w.sessions[via].viewers.len() - 1
+    for i in 0..w.sessions[via].viewers.len() { if w.sessions[via].viewers[i].focused { at = i } }
+    for tab in missing {
+        w.sessions[via].viewers[at].windows.push((id, tab))
+        w.sessions[index].opening.push(tab)
+    }
+    w.sessions[via].viewers[at].wake()
+}
+
+/// Whether a native window shows tab `id`.
+priv fn World.pinned_to(w: World, index: u64, id: u32) -> bool { w.sessions[index].viewers.any({ v => v.tab == .Some(id) }) }
+
+pub fn World.finish_job(mut w: World, id: u32) needs { server.host.Host } {
+    let .Some(at) = w.pane_index(id) else { return }
+    let .Some(caller) = w.panes[at].return_to else { return }
+    w.panes[at].return_to = .None
+    let .Some(active) = w.session_index(w.active) else { return }
+    if w.current(active).pane != id { return }
+    let to = w.find(.None, .Some(caller)) catch { server.output.Failure { .. } => return }
+    w.select(to, .Some(active))
+}
+
+/// Takes every window off session `index`, which keeps running unseen.
+pub fn World.detach(mut w: World, index: u64) -> Vec<Viewer> needs { server.host.Host } {
+    let viewers = std.mem.replace(mut w.sessions[index].viewers, Vec.new())
+    if viewers.is_empty() {
+        w.unwatch(index, false, .None)
+    } else {
+        w.sessions[index].left = w.tick()
+        for v in viewers { w.unwatch(index, v.focused, v.tab) }
+    }
+    move viewers
+}
+
+/// Takes window `id` off session `index`.
+pub fn World.release(mut w: World, index: u64, id: u32) needs { server.host.Host } {
+    let .Some(at) = w.sessions[index].viewer_index(id) else { return }
+    if move w.sessions[index].viewers.try_remove(at) is .Some(viewer) {
+        if !w.sessions[index].attached() { w.sessions[index].left = w.tick() }
+        w.unwatch(index, viewer.focused, viewer.tab)
+        viewer.close()
+        w.workspace_changed(w.sessions[index].id)
+    }
+}
+
+/// Ends a window's streams of session `index`'s panes (only tab `tab`'s for a native tab's
+/// window), telling the pane it `focused` that it lost the keyboard.
+pub fn World.unwatch(w: World, index: u64, focused: bool, tab: Option<u32>) needs { server.host.Host } {
+    if focused {
+        let shown = w.sessions[index].active
+        if tab is .Some(id) { shown = w.sessions[index].tab_index(id) ?? shown }
+        let old = w.pane_at(w.sessions[index].tabs[shown].focus)
+        let report: Vec<u8> = []
+        w.panes[old].process.with_terminal { mut t => engine.input.encode_focus(false, t.input_modes(), mut report) }
+        let _ = try w.panes[old].write(report)
+    }
+    let id = w.sessions[index].id
+    for i in 0..w.panes.len() {
+        if w.panes[i].session == id && (tab.is_none() || tab == .Some(w.panes[i].tab)) { w.panes[i].unwatch() }
+    }
+}
+
+pub fn World.resize(mut w: World, at: Place, axis: Option<server.layout.Axis>, percent: u8) needs { server.host.Host } fails { server.output.Failure } {
+    if w.sessions[at.session].tabs[at.tab].root.set_share(at.pane, axis, percent.to_f32() / 100.0) != .Some(true) {
+        fail server.output.Failure.invalid("pane has no split along that axis")
+    }
+    w.fit(at)
+}
+
+pub fn World.fit(mut w: World, at: Place) needs { server.host.Host } {
+    if !w.sessions[at.session].shown(at.tab) {
+        let grid = w.sessions[at.session].grid
+        let rects: Vec<(u32, [f32; 4])> = []
+        let dividers: Vec<server.layout.Divider> = []
+        w.sessions[at.session].tabs[at.tab].root.lay_out([0.0, 0.0, grid.0.to_f32(), grid.1.to_f32()], mut rects, mut dividers)
+        for (id, r) in rects {
+            let i = w.pane_at(id)
+            let _ = try w.panes[i].resize(std.f32.max(r[2], 1.0).to_u16(), std.f32.max(r[3], 1.0).to_u16(), 0, 0)
+        }
+    }
+    w.sessions[at.session].changed()
+    w.workspace_changed(w.sessions[at.session].id)
+}
+
+pub fn World.close(mut w: World, kind: server.command.Kind, at: Place) needs { server.host.Host } {
+    if kind == .Pane && w.sessions[at.session].tabs[at.tab].root != .Pane(at.pane) {
+        let _ = w.sessions[at.session].tabs[at.tab].root.remove(at.pane)
+        if w.sessions[at.session].tabs[at.tab].focus == at.pane {
+            w.sessions[at.session].tabs[at.tab].focus = w.sessions[at.session].tabs[at.tab].panes()[0]
+        }
+        w.remove_pane(at.pane)
+        w.fit(at)
+    } else if kind != .Session && w.sessions[at.session].tabs.len() > 1 {
+        w.close_tab(at)
+    } else {
+        w.close_session(kind, at.session)
+    }
+}
+
+priv fn World.close_tab(mut w: World, at: Place) needs { server.host.Host } {
+    let .Some(tab) = w.sessions[at.session].tabs.try_remove(at.tab) else { return }
+    let i: u64 = 0
+    while i < w.sessions[at.session].viewers.len() {
+        if w.sessions[at.session].viewers[i].tab != .Some(tab.id) { i += 1; continue }
+        if move w.sessions[at.session].viewers.try_remove(i) is .Some(viewer) { viewer.close() }
+    }
+    w.sessions[at.session].opened(tab.id)
+    for id in tab.panes() { w.remove_pane(id) }
+    let active = w.sessions[at.session].active
+    if active > at.tab || active == w.sessions[at.session].tabs.len() { w.sessions[at.session].active = active - 1 }
+    w.sessions[at.session].changed()
+    w.fit_history(at.session)
+    w.workspace_changed(w.sessions[at.session].id)
+}
+
+priv fn World.close_session(mut w: World, kind: server.command.Kind, index: u64) needs { server.host.Host } {
+    match move w.sessions.try_remove(index) {
+        .None => {}
+        .Some(removed) => {
+            let Session { id, viewers, .. } = move removed
+            let _ = w.wake.send(.Sessions(w.sessions.len()))
+            let i: u64 = 0
+            while i < w.panes.len() {
+                if w.panes[i].session != id { i += 1; continue }
+                if move w.panes.try_remove(i) is .Some(pane) { pane.close() }
+            }
+            let next: Option<u64> = .None
+            for i in 0..w.sessions.len() { if !w.sessions[i].attached() { next = .Some(i) } }
+            if kind == .Session && next is .Some(to) {
+                if viewers.find_index({ v => v.tab.is_none() }) is .Some(at) {
+                    if move viewers.try_remove(at) is .Some(viewer) { w.hand_over(move viewer, to, id) }
+                }
+            }
+            close_viewers(move viewers)
+            if w.active == id {
+                w.active = if w.sessions.is_empty() { 0 } else { w.sessions[w.sessions.len() - 1].id }
+                for s in w.sessions { if s.attached() { w.active = s.id } }
+            }
+            w.arm_if_idle(engine.time.Instant.now())
+            w.desktop_closed(id)
+        }
+    }
+}
+
+/// Shows session `to` in the window of the closed session `from`.
+priv fn World.hand_over(mut w: World, move viewer: Viewer, to: u64, from: u32) needs { server.host.Host } {
+    close_viewers(move w.detach(to))
+    w.sessions[to].viewers.push(move viewer)
+    w.sessions[to].changed()
+    if w.active == from { w.active = w.sessions[to].id }
+}
+
+priv fn signals() -> std.sync.Channel<server.host.Signal> { std.sync.Channel.unbounded<server.host.Signal>() }
+
+priv fn next_is_idle(signals: std.sync.Channel<server.host.Signal>) -> bool { signals.try_recv() is .Ok(.IdleChanged) }
+
+test "an automatic host waits for ten continuously empty seconds" {
+    provide { server.host.Host } {
+        let signals = signals()
+        defer std.sync.Channel.release(move signals)
+        let grace = IDLE_GRACE
+        let start = engine.time.Instant.now()
+        let world = World.new(move signals.sink(), .Automatic, std.Default.default())
+        defer world.close_all()
+        let first = world.idle_deadline ?? engine.time.Instant { ns: 0 }
+        assert first >= start.plus(grace) && first <= engine.time.Instant.now().plus(grace)
+
+        world.connected()
+        assert next_is_idle(signals)
+        world.connected()
+        world.disconnected(first)
+        assert world.idle_deadline == .None
+
+        world.disconnected(first)
+        assert next_is_idle(signals)
+        assert world.idle_deadline == .Some(first.plus(grace))
+        world.connected()
+        assert world.idle_deadline == .None
+        let later = first.plus(9_000_000_000)
+        world.disconnected(later)
+        assert world.idle_deadline == .Some(later.plus(grace))
+    }
+}
+
+test "explicit start never arms an idle deadline" {
+    provide { server.host.Host } {
+        let signals = signals()
+        defer std.sync.Channel.release(move signals)
+        let world = World.new(move signals.sink(), .Persistent, std.Default.default())
+        defer world.close_all()
+        assert world.idle_deadline == .None
+        world.connected()
+        world.disconnected(engine.time.Instant.now())
+        assert world.idle_deadline == .None
+    }
+}
+
+priv fn cat() -> server.command.Open { server.command.Open { command: ["/bin/cat"] } }
+
+test "the last detached session keeps the host alive without clients" {
+    provide { server.host.Host } {
+        let signals = signals()
+        defer std.sync.Channel.release(move signals)
+        let world = World.new(move signals.sink(), .Automatic, std.Default.default())
+        defer world.close_all()
+        world.connected()
+        let at = world.create(.Session, .None, cat())?
+        world.disconnected(engine.time.Instant.now())
+        assert world.idle_deadline == .None
+        world.close(.Session, at)
+        assert world.idle_deadline.is_some()
+    }
+}
+
+/// A session with three tabs.
+priv fn native_session(signals: std.sync.Channel<server.host.Signal>) -> World needs { server.host.Host } fails { server.output.Failure } {
+    let world = World.new(move signals.sink(), .Persistent, std.Default.default())
+    errdefer world.close_all()
+    let first = world.create(.Session, .None, cat())?
+    let second = world.create(.Tab, .Some(first), cat())?
+    let _ = world.create(.Tab, .Some(second), cat())?
+    move world
+}
+
+priv fn pinned(id: u32, tab: u32, focused: bool, changes: std.sync.Channel<()>) -> Viewer {
+    Viewer { id, focused, notify: move changes.sink(), dirty: false, controls: .Some(server.tabs.Controls {}), tab: .Some(tab) }
+}
+
+test "a native tab without a window is handed once to the focused window" {
+    provide { server.host.Host } {
+        let signals = signals()
+        defer std.sync.Channel.release(move signals)
+        let changes = std.sync.Channel.new<()>(1)
+        defer std.sync.Channel.release(move changes)
+        let world = native_session(signals)?
+        defer world.close_all()
+        let tabs = world.sessions[0].tabs.map { t => t.id }
+        world.sessions[0].viewers.push(move pinned(90, tabs[0], false, changes))
+        world.sessions[0].viewers.push(move pinned(91, tabs[1], true, changes))
+        world.open_windows(0, 0)
+        world.open_windows(0, 0)
+        assert world.sessions[0].viewers[0].windows.is_empty()
+        assert world.sessions[0].viewers[1].windows == [(world.sessions[0].id, tabs[2])]
+        assert world.sessions[0].opening == [tabs[2]]
+    }
+}
+
+priv fn raised(w: World, i: u64) -> bool { w.sessions[0].viewers[i].controls is .Some(c) && c.raise }
+
+test "selecting a native tab brings its window forward and closing it drops the window" {
+    provide { server.host.Host } {
+        let signals = signals()
+        defer std.sync.Channel.release(move signals)
+        let changes = std.sync.Channel.new<()>(1)
+        defer std.sync.Channel.release(move changes)
+        let world = native_session(signals)?
+        defer world.close_all()
+        let tabs = world.sessions[0].tabs.map { t => t.id }
+        world.sessions[0].viewers.push(move pinned(90, tabs[0], true, changes))
+        world.sessions[0].viewers.push(move pinned(91, tabs[1], false, changes))
+        let to = world.find(.Some(server.command.Target { kind: .Tab, id: tabs[1] }), .None)?
+        world.select(to, .Some(0))
+        assert raised(world, 1)
+        assert !raised(world, 0)
+        assert world.seat(0, 90).tab == 0
+        assert world.seat(0, 91).tab == 1
+
+        world.close(.Tab, to)
+        assert world.sessions[0].viewers.len() == 1 && world.sessions[0].viewers[0].id == 90
+        assert world.sessions[0].tabs.len() == 2
+    }
 }

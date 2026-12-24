@@ -1,0 +1,9 @@
+namespace control
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { server.host.Host } {
+        if server.cli.dispatch() is .Some(status) { return status }
+    }
+    std.sys.Stdio.eprintln("control: only the command line; try `control ctl --help`")
+    2
+}

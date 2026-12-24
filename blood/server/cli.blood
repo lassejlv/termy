@@ -1,0 +1,316 @@
+/// The local CLI and the detached host, and the host's end of a request.
+namespace server.cli
+
+const SERVER_HELP: str = "Usage: termy server start [--json]         Start a kept server or reuse the current one\n       termy server status [--json]        Show version, mode, sessions and clients\n       termy server logs [--follow] [--json]  Read private server lifecycle events\n       termy server stop [--yes] [--json]  End every session and stop the server\n\nStart opens no window or shell and never changes a running server's lifetime.\nStop refuses if any sessions exist. --yes ends all of them, even detached ones."
+
+const HELP: str = "Usage: termy ctl COMMAND [OPTIONS] [--json]\n\n  status | start | shutdown       Check, start, or terminate the server and all panes\n  ls                              List sessions, tabs and panes with stable IDs\n  whoami                          Identify the target session, tab and pane\n  session list | tab list | pane list\n  session new [NAME] | tab new [NAME]    [-- PROGRAM ARG ...]\n  session switch ID|next|prev     Change the session shown by the current window\n  tab switch ID|next|prev         Select a tab\n  session rename [ID] NAME | tab rename [ID] NAME\n  session close [ID] | tab close [ID] | pane close [ID]\n  split [right|below|left|above] [--percent N] [-- PROGRAM ARG ...]\n  focus ID|next|prev|left|right|up|down\n  resize PERCENT [--axis horizontal|vertical]   Share of the nearest matching split\n  run [--split SIDE] [--wait] -- PROGRAM [ARG ...]   New tab or split; retain output\n  send [--enter] TEXT | send [--enter] --stdin     Send literal input\n  key KEY ...                     e.g. ctrl+c, up, alt+left, tab, enter, F4\n  capture [--history ROWS]        Read screen text and optionally scrollback\n  wait TEXT [--timeout-ms MS]     Wait for text on screen or in new output (5000 ms)\n\nUse one target: --session/-s s1, --tab/-t t2 or --pane/-p p3. Inside Termy the\ncalling pane is the default; --current uses the active window instead. New, split\nand run accept --cwd DIR and --no-focus. Use -- before commands or literal flags.\nCreation prints an ID; run prints a pane ID. --json also gives the parent IDs.\nOrdinary commands start a missing host, except status, whoami and shutdown.\nAutomatic hosts stop after 10 seconds without sessions or clients. Start keeps\na new host running. Closing a window detaches; shutdown ends every session.\nTERMY_RUNTIME_DIR isolates a server.\nExit: 1 failure, 2 usage, 3 unavailable, 4 not found, 5 timeout, 6 pane exited.\nrun --wait returns the program's exit status."
+
+/// Handles the local CLI and the detached server before any desktop initialization.
+/// Other invocations, including Rune's headless tooling, belong to the app.
+pub fn dispatch() -> Option<u8> needs { server.host.Host, std.sys.Stdio } {
+    // What Rust's runtime does before `main`: a closed pipe is an error, not the end.
+    std.sys.Process.ignore_sigpipe()
+    // pinned before an update can replace the executable under a host
+    let _ = server.identity.build()
+    let args: Vec<std.bytes.Bytes> = std.os.args_bytes()
+    if args.is_empty() { return .None }
+    let command = args[0].to_str() catch { std.Malformed { .. } => return .None }
+    if (command == "--version" || command == "-V") && args.len() == 1 {
+        let _ = print("termy ${server.identity.VERSION}")
+        return .Some(0)
+    }
+    if command == server.local.SERVER_ARG { return .Some(host(args)) }
+    if command != "ctl" && command != "--ctl" && command != "server" { return .None }
+    let words: Vec<str> = []
+    for i in 1..args.len() {
+        words.push(args[i].to_str() catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("termy: command arguments must be UTF-8; use send --stdin for bytes")
+                return .Some(2)
+            }
+        })
+    }
+    .Some(command_line(command == "server", words))
+}
+
+priv fn print(text: str) -> bool needs { std.sys.Stdio } { (try std.sys.Stdio.write_out("$text\n")) is .Ok(_) }
+
+priv fn host(args: [std.bytes.Bytes]) -> u8 needs { server.host.Host, std.sys.Stdio } {
+    let mode: server.local.Mode = .Automatic
+    if args.len() > 1 {
+        if args.len() > 2 || (args[1].to_str() ?? "") != server.local.PERSISTENT_ARG { return 2 }
+        mode = .Persistent
+    }
+    server.host.serve(mode) catch {
+        e => {
+            if e.kind() == .AddrInUse { return 0 }
+            std.sys.Stdio.eprintln("termy: server: ${std.text.show(e)}")
+            return 1
+        }
+    }
+    0
+}
+
+priv fn command_line(lifecycle: bool, args: Vec<str>) -> u8 needs { server.host.Host, std.sys.Stdio } {
+    let json = false
+    let help = args.is_empty()
+    if !help && args[0] == "help" { help = true }
+    for arg in args {
+        if arg == "--" { break }
+        if arg == "-h" || arg == "--help" { help = true }
+        if arg == "--json" { json = true }
+    }
+    if help {
+        let _ = print(if lifecycle { SERVER_HELP } else { HELP })
+        return 0
+    }
+    let result = if lifecycle { try manage(args, json) } else { try request(args) }
+    let reply = match move result {
+        .Ok(reply) => reply,
+        .Err(e) => server.output.Reply.render(.Err(e), json),
+    }
+    let line = "${reply.text}\n"
+    let written = if reply.failed { (try std.sys.Stdio.write_err_bytes(line)) is .Ok(_) } else { (try std.sys.Stdio.write_out(line)) is .Ok(_) }
+    if written { reply.exit } else { 1 }
+}
+
+priv fn manage(args: [str], json: bool) -> server.output.Reply needs { server.host.Host, std.sys.Stdio } fails { server.output.Failure } {
+    let words = [word.clone() for word in args if word != "--json"]
+    let usage = server.output.Failure.invalid(SERVER_HELP)
+    if args.len() != words.len() + (if json { 1u64 } else { 0u64 }) { fail usage }
+    match std.text.join(words, "\n") {
+        "start" => control(args, .None, .None)?,
+        "status" => {
+            let reply = inspect(json)?
+            warn(reply, json)
+        }
+        "logs" => server.logs.read(json)?,
+        "logs\n--follow" => server.logs.follow(json)?,
+        "stop" => guarded_stop(json)?,
+        "stop\n--yes" => lifecycle_control("shutdown", json)?,
+        _ => fail usage,
+    }
+}
+
+/// The reply to one frame that is not a `ctl` request.
+priv fn ask(op: u8, json: bool) -> server.output.Reply needs { server.host.Host } fails { server.wire.Error } {
+    let socket = server.local.connect(.None)?
+    defer std.os.close_quiet(move socket)
+    server.wire.send(socket, [op, if json { 1 } else { 0 }])?
+    receive(socket)?
+}
+
+priv fn guarded_stop(json: bool) -> server.output.Reply needs { server.host.Host } fails { server.output.Failure } {
+    let socket = server.local.connect(.None) catch { e => fail unavailable(e) }
+    defer std.os.close_quiet(move socket)
+    server.wire.send(socket, [server.wire.STOP_IF_EMPTY, if json { 1 } else { 0 }]) catch { e => fail server.output.Failure.io(e) }
+    receive(socket) catch {
+        e => fail server.output.Failure.new(
+            "server_unavailable",
+            "no reply to guarded stop (${std.text.show(e)}); check termy ctl status. Older hosts require termy server stop --yes, which ends all sessions including detached ones",
+        )
+    }
+}
+
+priv fn inspect(json: bool) -> server.output.Reply needs { server.host.Host, std.sys.Stdio } fails { server.output.Failure } {
+    let socket = match move (try server.local.connect(.None)) {
+        .Ok(socket) => move socket,
+        .Err(e) => {
+            if !server.local.absent(e) { fail server.output.Failure.io(e) }
+            return server.output.Reply.render(.Ok(server.output.Output.server_status(.None)), json)
+        }
+    }
+    defer std.os.close_quiet(move socket)
+    server.wire.send(socket, [server.wire.SERVER_STATUS, if json { 1 } else { 0 }]) catch { e => fail server.output.Failure.io(e) }
+    receive(socket) catch {
+        e => if server.local.retired(e) { lifecycle_control("status", json)? } else { fail server.output.Failure.io(e) }
+    }
+}
+
+/// add a stale host warning to the plain status, json readers compare `version` and `build`
+priv fn warn(reply: server.output.Reply, json: bool) -> server.output.Reply needs { server.host.Host, std.sys.Stdio } {
+    let out = reply.clone()
+    if !json && !reply.failed {
+        if stale_host() is .Some(warning) { out.text.push("\nwarning: $warning") }
+    }
+    out
+}
+
+/// check whether the running host is another termy than this process
+///
+/// what to tell the person, none when the host runs this termy, none runs or it can't be asked
+pub fn stale_host() -> Option<str> needs { server.host.Host, std.sys.Stdio } {
+    let reply = inspect(true) catch { server.output.Failure { .. } => return .None }
+    if reply.failed { return .None }
+    let .Some(mismatch) = server.identity.compare(reply.text, server.identity.VERSION, server.identity.build()) else { return .None }
+    let .Some(pid) = server.identity.field(reply.text, "pid") else { return .None }
+    .Some(mismatch.message(pid))
+}
+
+priv fn lifecycle_control(verb: str, json: bool) -> server.output.Reply needs { server.host.Host, std.sys.Stdio } fails { server.output.Failure } {
+    let args: Vec<str> = [verb.clone()]
+    if json { args.push("--json") }
+    control(args, .None, .None)?
+}
+
+priv fn unavailable(error: server.wire.Error) -> server.output.Failure {
+    if server.local.absent(error) {
+        server.output.Failure.new("server_unavailable", "no server; open Termy or run termy server start")
+    } else { server.output.Failure.io(error) }
+}
+
+priv fn request(args: [str]) -> server.output.Reply needs { server.host.Host, std.sys.Stdio } fails { server.output.Failure } {
+    let source: Option<u32> = .None
+    if std.sys.Env.var("TERMY_PANE") is .Some(pane) {
+        if (try server.command.Kind.Pane.target(pane)) is .Ok(target) { source = .Some(target.id) }
+    }
+    control(args, source, .Some(.Automatic))?
+}
+
+/// `ctl session list --json`, or why not.
+pub fn session_list_json() -> str needs { server.host.Host, std.sys.Stdio } fails { server.output.Failure } {
+    let reply = control(["session", "list", "--json"], .None, .None)?
+    if reply.failed { fail server.output.Failure.new("failed", reply.text) }
+    reply.text
+}
+
+pub fn control(args: [str], source: Option<u32>, start: Option<server.local.Mode>) -> server.output.Reply needs { server.host.Host, std.sys.Stdio } fails { server.output.Failure } {
+    let cwd = server.local.current_dir() ?? ""
+    let req = server.command.Request.parse(args, cwd, source)?
+    let buf: Vec<u8> = [server.wire.CONTROL]
+    server.wire.number(mut buf, source ?? 0)
+    server.wire.text(mut buf, cwd)
+    server.wire.args(mut buf, args)
+    if req.op is .Create(_, open) {
+        if open.cwd is .Some(path) && (!std.path.is_abs(path) || !server.local.private.is_dir(path)) {
+            fail server.output.Failure.invalid("not a directory: $path")
+        }
+        server.wire.command_path(mut buf, open.command)
+    }
+    if req.op is .Send { text, .. } && text.is_none() {
+        let limit = server.command.INPUT_LIMIT
+        let input = std.bytes.Bytes.new()
+        while input.len() <= limit {
+            let n = std.sys.Stdio.read_in_max(mut input, limit + 1 - input.len()) catch {
+                std.sys.IoError { kind, .. } => fail server.output.Failure.io(server.wire.Error.io(kind))
+            }
+            if n == 0 { break }
+        }
+        if input.len() > limit { fail server.output.Failure.invalid("input exceeds 1 MiB") }
+        buf.push_bytes(input)
+    }
+    if args.len() > 4096 || buf.len() > server.wire.REQUEST_LIMIT {
+        fail server.output.Failure.invalid("request exceeds 4096 arguments or 2 MiB")
+    }
+    let start: Option<server.local.Mode> = match req.op {
+        .Start => .Some(.Persistent),
+        .Status => .None,
+        .Shutdown => .None,
+        .Whoami => .None,
+        _ => start,
+    }
+    let socket = server.local.connect(start) catch {
+        e => {
+            if req.op is .Status && server.local.absent(e) {
+                return server.output.Reply.render(.Ok(server.output.Output.status(false)), req.json)
+            }
+            fail unavailable(e)
+        }
+    }
+    defer std.os.close_quiet(move socket)
+    exchange(socket, buf, req.waits()) catch { e => fail server.output.Failure.io(e) }
+}
+
+priv fn exchange(socket: std.os.Fd, request: [u8], waits: bool) -> server.output.Reply needs { std.os.Libc, server.local.unix.Sys } fails { server.wire.Error } {
+    server.wire.send(socket, request)?
+    if waits { server.local.streaming(socket)? }
+    receive(socket)?
+}
+
+priv fn receive(socket: std.os.Fd) -> server.output.Reply needs { std.os.Libc } fails { server.wire.Error } {
+    let status: [u8; 2] = [0; 2]
+    server.wire.read_exact(socket, mut status)?
+    let buf: Vec<u8> = []
+    server.wire.receive(socket, mut buf, server.wire.REPLY_LIMIT)?
+    let text = std.text.from_utf8_slice(buf) catch { std.Malformed { .. } => fail server.wire.invalid() }
+    server.output.Reply { failed: status[0] != 0, exit: status[1], text }
+}
+
+pub fn handle(socket: std.os.Fd, move reader: server.wire.Reader, host: std.sync.Shared<server.host.Server>) needs { server.host.Host } fails { server.wire.Error } {
+    let reader = move reader
+    let source = reader.number()?
+    let cwd = reader.text()?
+    let args = reader.args()?
+    let from: Option<u32> = if source != 0 { .Some(source) } else { .None }
+    let req = server.command.Request.parse(args, cwd, from) catch { server.output.Failure { .. } => fail server.wire.invalid() }
+    if req.op is .Create(kind, open) {
+        let search_path = reader.command_path(open.command)?
+        req.op = .Create(kind, server.command.Open { search_path, ..open.clone() })
+    }
+    let json = req.json
+    if req.op is .Shutdown {
+        reader.end()?
+        host.with({ s => try s.shutdown(socket, json, .Confirmed) })?
+        return
+    }
+    let cancelled = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move cancelled)
+    if !req.waits() {
+        respond(socket, answer(host, req, reader.rest(), cancelled, json))?
+        return
+    }
+    server.local.streaming(socket)?
+    let monitor = Monitor { host: host.share(), socket: move server.local.unix.duplicate(socket)?, cancelled: cancelled.share() }
+    match move engine.thread.spawn(Symbols.monitor(), move monitor) {
+        .Ok(thread) => {
+            defer thread.join()
+            let written = try respond(socket, answer(host, req, reader.rest(), cancelled, json))
+            // The monitor's read returns.
+            server.local.disconnect(socket)
+            if written is .Err(e) { fail e }
+        }
+        .Err(m) => {
+            m.close()
+            fail .Os { code: std.os.EAGAIN }
+        }
+    }
+}
+
+priv fn answer(host: std.sync.Shared<server.host.Server>, req: server.command.Request, stdin: [u8], cancelled: std.sync.Shared<std.sync.Atomic<bool>>, json: bool) -> server.output.Reply needs { server.host.Host } {
+    server.output.Reply.render(host.with { s => execute(s, req, stdin, cancelled) }, json)
+}
+
+priv fn execute(s: server.host.Server, req: server.command.Request, stdin: [u8], cancelled: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<server.output.Output, server.output.Failure> needs { server.host.Host } {
+    cancelled.with { c => try s.execute(req, stdin, c) }
+}
+
+extern service Symbols {
+    @c_symbol("termy_server_cancel") fn monitor() -> std.ffi.CFn<fn(u64) -> ()>;
+}
+
+/// Notices that the client of a waiting request left.
+struct Monitor { host: std.sync.Shared<server.host.Server>, socket: std.os.Fd, cancelled: std.sync.Shared<std.sync.Atomic<bool>> }
+
+priv fn Monitor.close(move m: Monitor) needs { server.host.Host } {
+    let Monitor { host, socket, cancelled } = move m
+    std.os.close_quiet(move socket)
+    std.sync.Shared.release_atomic(move cancelled)
+    server.host.release(move host)
+}
+
+@c_fn("termy_server_cancel")
+pub fn monitor_thread(state: u64) {
+    let m = std.hot.box_into_inner<Monitor>(state)
+    provide { server.host.Host } {
+        let _ = try server.wire.read_byte(m.socket)
+        m.host.with { s => cancel(s, m.cancelled) }
+        m.close()
+    }
+}
+
+priv fn cancel(s: server.host.Server, cancelled: std.sync.Shared<std.sync.Atomic<bool>>) { cancelled.with { c => s.cancel(c) } }
+
+pub fn respond(socket: std.os.Fd, reply: server.output.Reply) needs { std.os.Libc } fails { server.wire.Error } {
+    server.wire.write_all(socket, [if reply.failed { 1 } else { 0 }, reply.exit])?
+    server.wire.send(socket, reply.text)?
+}

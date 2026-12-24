@@ -51,6 +51,24 @@ pub fn Stroke.parse(word: str) -> Stroke fails { server.output.Failure } {
     Stroke { key, mods }
 }
 
+/// Appends the press and the release of the key, as the terminal's modes want them.
+pub fn Stroke.encode(s: Stroke, terminal: engine.terminal.Terminal, mut bytes: Vec<u8>) {
+    let shift = s.mods.contains(engine.input.Mods.SHIFT)
+    let text = ""
+    let shifted: Option<u32> = .None
+    if s.key is .Char(ch) {
+        let letter = std.text.Char.check(ch) is .Some(c) && std.text.is_alphabetic(c)
+        if !shift || letter {
+            let typed = if shift && ch >= 'a' && ch <= 'z' { ch - 32 } else { ch }
+            std.text.push_scalar(mut text, typed)
+            if typed != ch { shifted = .Some(typed) }
+        }
+    }
+    let event = engine.input.KeyEvent { key: s.key, mods: s.mods, text, shifted_key: shifted }
+    terminal.encode_key(event, mut bytes)
+    terminal.encode_key(engine.input.KeyEvent { key: s.key, mods: s.mods, action: .Release, text, shifted_key: shifted }, mut bytes)
+}
+
 /// The number of `f1` to `f35`.
 priv fn function(name: str) -> Option<u8> {
     if !name.starts_with("f") { return .None }

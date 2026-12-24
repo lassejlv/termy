@@ -4,7 +4,7 @@ Package {
     version: "1.5.0-alpha.4"
     deps: [Dep { name: "engine", allow_ffi: true }]
     ffi: Ffi {
-        symbols: ["termy_server_*", "geteuid", "getrlimit", "chmod", "setsockopt", "waitpid", "proc_pidinfo"]
+        symbols: ["termy_server_*", "geteuid", "getrlimit", "chmod", "setsockopt", "waitpid", "proc_pidinfo", "clock_gettime"]
         common: Link { c_sources: ["shim.c", "local/spawn.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"] }
     }
 }

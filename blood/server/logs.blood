@@ -1,0 +1,197 @@
+/// Private host lifecycle events: a file of at most 1 MiB that says when the host started, how many
+/// sessions it had and why it stopped.
+namespace server.logs
+
+const LIMIT: u64 = 1 << 20
+
+@derive(Copy, Eq)
+pub enum Event { Started(server.local.Mode), Sessions(u64), Idle, Stopped, Failed }
+
+priv fn path(access: server.local.Access) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Env, server.local.private.Sys } fails { server.wire.Error } {
+    std.path.join(server.local.private.state(access)?, server.local.state_name("server", "log"))
+}
+
+pub fn record(event: Event) needs { std.os.Libc, std.sys.Fs, std.sys.Env, server.local.private.Sys, Sys } fails { server.wire.Error } {
+    let log = server.local.private.file(path(.Create)?, .Create)?
+    defer std.os.close_quiet(move log)
+    let what = match event {
+        .Started(mode) => "started mode=${mode.as_str()}",
+        .Sessions(count) => "sessions=$count",
+        .Idle => "stopped reason=idle",
+        .Stopped => "stopped reason=requested",
+        .Failed => "stopped reason=error",
+    }
+    let now = std.os.Timespec { sec: 0, nsec: 0 }
+    let _ = Sys.clock_gettime(0, mut now) catch { std.os.Errno { .. } => 0 }
+    let line = "${now.sec}."
+    std.text.push_u64_pad_start(mut line, now.nsec.to_u64() / 1_000_000, 3, std.text.Char('0'))
+    line.push(" pid=${std.os.current_pid()} $what\n")
+    let limit = std.num.min(LIMIT, server.local.private.file_size_limit()?)
+    if line.len() > limit { return }
+    try {
+        if log.lseek(0, std.os.SEEK_END)? > limit - line.len() {
+            std.os.ftruncate(mut log, 0)?
+            let _ = log.lseek(0, std.os.SEEK_SET)?
+        }
+        std.os.write_all(log, line)?
+    } catch { std.os.Errno { code } => fail .Os { code } }
+}
+
+pub shareable extern service Sys {
+    /// The wall clock; 0 is `CLOCK_REALTIME` on Linux and macOS.
+    fn clock_gettime(clock: i32, mut now: std.os.Timespec) -> i32 fails { std.os.Errno } = "clock_gettime";
+}
+
+/// How far a reader is, and the last bytes it saw: the log starts over when it is full.
+@derive(Default)
+struct Cursor { offset: u64 = 0, tail: Vec<u8> = [] }
+
+const TAIL: u64 = 64
+
+priv fn read_since(path: str, mut cursor: Cursor) -> str needs { std.os.Libc, server.local.private.Sys } fails { server.output.Failure } {
+    match move (try server.local.private.file(path, .Read)) {
+        .Err(e) => {
+            if e.kind() != .NotFound { fail server.output.Failure.io(e) }
+            cursor = Cursor {}
+            ""
+        }
+        .Ok(log) => {
+            defer std.os.close_quiet(move log)
+            continue_reading(log, mut cursor)?
+        }
+    }
+}
+
+priv fn continue_reading(log: std.os.Fd, mut cursor: Cursor) -> str needs { std.os.Libc } fails { server.output.Failure } {
+    if !cursor.tail.is_empty() {
+        let previous: Vec<u8> = Vec.filled(cursor.tail.len(), 0)
+        let from = cursor.offset - cursor.tail.len()
+        let got = log.pread(mut previous, from) catch {
+            std.os.Errno { code } => fail server.output.Failure.io(.Os { code })
+        }
+        if got != cursor.tail.len() || previous != cursor.tail { cursor = Cursor {} }
+    }
+    try {
+        let _ = log.lseek(cursor.offset.to_i64(), std.os.SEEK_SET)?
+        let bytes: Vec<u8> = []
+        while bytes.len() <= LIMIT { if bytes.read_from_fd_upto(log, LIMIT + 1 - bytes.len())? == 0 { break } }
+        if bytes.len() > LIMIT { fail server.output.Failure.new("too_large", "server log exceeds 1 MiB") }
+        let text = std.text.from_utf8_slice(bytes)?
+        if !bytes.is_empty() {
+            cursor.offset += bytes.len()
+            cursor.tail = bytes.slice(bytes.len().saturating_sub(TAIL), bytes.len())
+        }
+        text
+    } catch {
+        std.os.Errno { code } => fail server.output.Failure.new("log_read_failed", std.text.show(server.wire.Error.Os { code })),
+        std.Malformed { .. } => fail server.output.Failure.new("log_read_failed", "stream did not contain valid UTF-8"),
+        server.output.Failure { code, message } => fail server.output.Failure { code, message },
+    }
+}
+
+priv fn reply(text: str, json: bool) -> server.output.Reply {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '\n' { end -= 1 }
+    let shown = text[..end].clone()
+    let body = if json { "{\"text\":${server.output.quote(shown)}}" } else { "" }
+    server.output.Reply.render(.Ok(server.output.Output.new(shown, body)), json)
+}
+
+pub fn read(json: bool) -> server.output.Reply needs { std.os.Libc, std.sys.Fs, std.sys.Env, server.local.private.Sys } fails { server.output.Failure } {
+    let path = path(.Inspect) catch {
+        e => if e.kind() == .NotFound { return reply("", json) } else { fail server.output.Failure.io(e) }
+    }
+    let cursor = Cursor {}
+    reply(read_since(path, mut cursor)?, json)
+}
+
+/// Prints what is there and then what is added, until the reader goes.
+pub fn follow(json: bool) -> server.output.Reply needs { server.host.Host, std.sys.Stdio } fails { server.output.Failure } {
+    let path = path(.Create) catch { e => fail server.output.Failure.io(e) }
+    let changes = Watch.new(path) catch { std.os.Errno { code } => fail server.output.Failure.io(.Os { code }) }
+    defer changes.close()
+    let cursor = Cursor {}
+    loop {
+        let text = read_since(path, mut cursor)?
+        if !text.is_empty() {
+            std.sys.Stdio.write_out("${reply(text, json).text}\n") catch {
+                std.sys.IoError { kind, .. } => fail server.output.Failure.new("write_failed", std.text.show(server.wire.Error.io(kind)))
+            }
+        }
+        if !changes.wait() { break }
+    }
+    fail server.output.Failure.io(server.wire.Error.other("server log watch ended"))
+}
+
+extern service Symbols {
+    @c_symbol("termy_server_log_changed") fn changed() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+}
+
+/// Wakes when the log changes.
+struct Watch { watch: engine.config.Watch, changes: std.sync.Channel<()>, sink: u64 }
+
+@c_fn("termy_server_log_changed")
+pub fn on_change(data: Option<std.ffi.Ptr<u8>>) {
+    std.hot.with_box<std.sync.Sink<()>, ()>(engine.callback.handle(data)) { s => { let _ = s.try_send(()) } }
+}
+
+priv fn Watch.new(path: str) -> Watch needs { server.host.Host } fails { std.os.Errno } {
+    let changes = std.sync.Channel.new<()>(1)
+    let sink: u64 = match move std.hot.try_box_new_shared(move changes.sink()) {
+        .Ok(handle) => handle,
+        .Err(s) => {
+            std.sync.Sink.release(move s)
+            std.sync.Channel.release(move changes)
+            fail std.os.Errno { code: std.os.ENOMEM }
+        }
+    }
+    match move (try engine.config.watch(path, engine.callback.Callback { f: Symbols.changed(), data: sink })) {
+        .Ok(watch) => Watch { watch: move watch, changes: move changes, sink },
+        .Err(e) => {
+            std.sync.Sink.release(move std.hot.box_into_inner<std.sync.Sink<()>>(sink))
+            std.sync.Channel.release(move changes)
+            fail e
+        }
+    }
+}
+
+/// Whether there can be more changes.
+priv fn Watch.wait(w: Watch) -> bool { (try w.changes.recv()) is .Ok(_) }
+
+priv fn Watch.close(move w: Watch) needs { server.host.Host } {
+    let Watch { watch, changes, sink } = move w
+    watch.close()
+    std.sync.Sink.release(move std.hot.box_into_inner<std.sync.Sink<()>>(sink))
+    std.sync.Channel.release(move changes)
+}
+
+priv fn fill(path: str) needs { std.os.Libc, server.local.private.Sys } fails { server.wire.Error } {
+    let log = server.local.private.file(path, .Write)?
+    defer std.os.close_quiet(move log)
+    server.wire.write_all(log, Vec.filled(LIMIT, 120u8))?
+}
+
+test "the log grows, starts over when full, and a reader notices" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("termy-log-")?
+        defer root.close_quiet()
+        let env = std.sys.EnvMap.from([("XDG_STATE_HOME", root.path().clone())])?
+        provide { std.sys.Env.Fixed(move env), std.os.Libc, server.local.private.Sys, Sys } {
+            assert read(false)?.text == ""
+            record(.Started(.Persistent))?
+            record(.Sessions(2))?
+            let path = path(.Inspect)?
+            let cursor = Cursor {}
+            let text = read_since(path, mut cursor)?
+            assert text.lines().len() == 2 && text.contains(" pid=${std.os.current_pid()} started mode=kept\n")
+            assert read_since(path, mut cursor)? == ""
+            record(.Idle)?
+            assert read_since(path, mut cursor)?.ends_with("stopped reason=idle\n")
+            fill(path)?
+            record(.Failed)?
+            let fresh = read_since(path, mut cursor)?
+            assert fresh.ends_with("stopped reason=error\n") && fresh.lines().len() == 1
+            assert read(true)?.text.ends_with("stopped reason=error\"}}")
+        }
+    }
+}

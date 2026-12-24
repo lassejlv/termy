@@ -58,6 +58,7 @@ pub fn Failure.missing(message: str) -> Failure { Failure.new("not_found", messa
 /// `From<io::Error>`
 pub fn Failure.io(err: server.wire.Error) -> Failure { Failure.new("server_unavailable", std.text.show(err)) }
 
+@derive(Eq, Show)
 pub struct Output { plain: str, json: str, exit: u8 = 0 }
 
 pub fn Output.new(plain: str, json: str) -> Output { Output { plain: plain.clone(), json: json.clone() } }
@@ -74,7 +75,34 @@ pub fn Output.status(running: bool) -> Output needs { server.identity.Sys, std.o
     )
 }
 
+pub fn Output.server_status(world: Option<view server.model.World>) -> Output needs { server.identity.Sys, std.os.Libc } {
+    let .Some(w) = world else {
+        let cold = Output.status(false)
+        cold.plain.push("\nsessions: 0 (0 detached)\nclients: 0")
+        return cold.with_counts("null", 0, 0, 0)
+    }
+    let mode = w.mode.as_str()
+    let sessions = w.sessions.len()
+    let detached = w.sessions.count { s => !s.attached() }
+    let clients = w.clients - 1
+    let status = Output.status(true)
+    status.plain.push(" (pid ${std.os.current_pid()})\nversion: ${server.identity.VERSION}\nmode: $mode")
+    status.plain.push("\nsessions: $sessions ($detached detached)\nclients: $clients")
+    status.with_counts(quote(mode), sessions, detached, clients)
+}
+
+priv fn Output.with_counts(o: Output, mode: str, sessions: u64, detached: u64, clients: u64) -> Output {
+    let json = o.json[..o.json.len() - 1].clone()
+    json.push(",\"mode\":$mode,\"sessions\":$sessions,\"detached\":$detached,\"clients\":$clients}")
+    Output { plain: o.plain.clone(), json }
+}
+
 pub fn Output.done() -> Output { Output.new("ok", "{}") }
+
+pub fn exit_code(status: engine.pty.ExitStatus) -> i32 {
+    if status.signal() is .Some(signal) { return 128 + signal }
+    status.code() ?? 1
+}
 
 pub struct Reply { failed: bool, exit: u8, text: str }
 
@@ -105,6 +133,128 @@ pub fn Reply.render(result: Result<Output, Failure>, json: bool) -> Reply {
     }
     reply
 }
+
+/// The screen as text after `history` older lines: soft wraps joined, trailing blanks left out.
+pub fn capture(t: engine.terminal.Terminal, history: u64) -> str fails { Failure } {
+    let (first, end) = t.lines()
+    let start = std.num.max(t.viewport_line(0).saturating_sub(history), first)
+    let out = std.bytes.Bytes.new()
+    for line in start..end {
+        let .Some(row) = t.line_row(line) else { continue }
+        let begin = out.len()
+        for cell in row.cells() {
+            if cell.flags().intersects(engine.cell.CellFlags.WIDE_SPACER.union(engine.cell.CellFlags.WRAP_SPACER)) { continue }
+            if t.grapheme(cell) is .Some(cluster) { out.push_str(cluster) } else { let _ = out.push_scalar(cell.char() ?? ' ') }
+        }
+        if !row.wrapped() {
+            let keep = out.len()
+            while keep > begin && out.view_of()[keep - 1] == ' ' { keep -= 1 }
+            out.truncate(keep)
+            out.push_byte('\n')
+        }
+        if out.len() > server.wire.REPLY_LIMIT { fail Failure.new("too_large", "capture exceeds 32 MiB; request less history") }
+    }
+    let keep = out.len()
+    while keep > 0 && out.view_of()[keep - 1] == '\n' { keep -= 1 }
+    out.truncate(keep)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn tree(node: server.layout.Node) -> str {
+    match node {
+        .Pane(id) => "\"p$id\"",
+        .Split { axis, ratio, children } => {
+            let direction = match axis {
+                .Row => "horizontal",
+                .Column => "vertical",
+            }
+            "{\"axis\":\"$direction\",\"ratio\":${engine.config.toml.show_float32(ratio)},\"children\":[${tree(children[0])},${tree(children[1])}]}"
+        }
+    }
+}
+
+priv fn marker(selected: bool) -> str { if selected { "*" } else { " " } }
+
+priv fn listed(entries: Vec<str>) -> str { "[${std.text.join(entries, ",")}]" }
+
+namespace server.model
+
+pub fn World.identity(w: World, at: Place, kind: server.command.Kind) -> server.output.Output {
+    let s = w.sessions[at.session].id
+    let t = w.sessions[at.session].tabs[at.tab].id
+    let p = at.pane
+    let id = match kind {
+        .Session => "s$s",
+        .Tab => "t$t",
+        .Pane => "p$p",
+    }
+    server.output.Output.new(id, "{\"id\":\"$id\",\"session\":\"s$s\",\"tab\":\"t$t\",\"pane\":\"p$p\"}")
+}
+
+pub fn World.sessions_output(w: World, detailed: bool) -> server.output.Output needs { std.os.Libc } {
+    let plain = ""
+    let entries: Vec<str> = []
+    for i in 0..w.sessions.len() {
+        let id = w.sessions[i].id
+        let active = w.active == id
+        let name = w.sessions[i].name.clone()
+        let tab = w.sessions[i].tabs[w.sessions[i].active].id
+        plain.push("s$id ${server.output.marker(active)} $name\n")
+        let entry = "\"id\":\"s$id\",\"name\":${server.output.quote(name)},\"active\":$active,\"attached\":${w.sessions[i].attached()},\"tab\":\"t$tab\""
+        if detailed {
+            let tabs = w.tabs_output(i, true)
+            entry.push(",\"tabs\":${tabs.json}")
+            plain.push(tabs.plain)
+        }
+        entries.push("{$entry}")
+    }
+    server.output.Output.new(std.text.trim_end_view(plain), server.output.listed(entries))
+}
+
+pub fn World.tabs_output(w: World, session: u64, detailed: bool) -> server.output.Output needs { std.os.Libc } {
+    let plain = ""
+    let entries: Vec<str> = []
+    let sid = w.sessions[session].id
+    for i in 0..w.sessions[session].tabs.len() {
+        let id = w.sessions[session].tabs[i].id
+        let focus = w.sessions[session].tabs[i].focus
+        let name = (w.sessions[session].tabs[i].name ?? "").clone()
+        let selected = i == w.sessions[session].active
+        let indent = if detailed { "  " } else { "" }
+        plain.push("${indent}t$id ${server.output.marker(selected)} $name\n")
+        let layout = server.output.tree(w.sessions[session].tabs[i].root)
+        let entry = "\"id\":\"t$id\",\"session\":\"s$sid\",\"name\":${server.output.quote(name)},\"active\":$selected,\"pane\":\"p$focus\",\"layout\":$layout"
+        if detailed {
+            let panes = w.panes_output(session, i, "    ")
+            entry.push(",\"panes\":${panes.json}")
+            plain.push(panes.plain)
+            plain.push("\n")
+        }
+        entries.push("{$entry}")
+    }
+    server.output.Output.new(if detailed { plain } else { std.text.trim_end(plain) }, server.output.listed(entries))
+}
+
+pub fn World.panes_output(w: World, session: u64, tab: u64, indent: str) -> server.output.Output needs { std.os.Libc } {
+    let plain = ""
+    let entries: Vec<str> = []
+    for id in w.sessions[session].tabs[tab].panes() {
+        let at = w.pane_at(id)
+        let pid = w.panes[at].process.pid()
+        let focused = id == w.sessions[session].tabs[tab].focus
+        let cwd = if w.panes[at].directory() is .Some(path) { server.output.quote(path) } else { "null" }
+        let exit = w.panes[at].process.exit_status()
+        let exited = exit.is_some()
+        let code = if exit is .Some(status) { "${server.output.exit_code(status)}" } else { "null" }
+        let (cols, rows, title) = w.panes[at].process.with_terminal { mut t => (t.cols(), t.rows(), t.title().to_owned()) }
+        let state = if exited { "exited" } else { "running" }
+        plain.push("${indent}p$id ${server.output.marker(focused)} ${cols}x$rows pid=$pid $state ${server.output.escape_debug(title)}\n")
+        entries.push("{\"id\":\"p$id\",\"session\":\"s${w.panes[at].session}\",\"tab\":\"t${w.panes[at].tab}\",\"focused\":$focused,\"pid\":$pid,\"cols\":$cols,\"rows\":$rows,\"title\":${server.output.quote(title)},\"cwd\":$cwd,\"exited\":$exited,\"exit_code\":$code}")
+    }
+    server.output.Output.new(std.text.trim_end_view(plain), server.output.listed(entries))
+}
+
+namespace server.output
 
 test "text is quoted for json and for people" {
     assert quote("a\"b\\c\n\t\r\u{1}\u{7f}\u{9b}\u{e9}") == "\"a\\\"b\\\\c\\n\\t\\r\\u0001\\u007f\\u009b\u{e9}\""

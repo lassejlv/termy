@@ -1,2 +1,6 @@
 /// Local session host and clients for the Termy desktop executable.
+///
+/// Blood has no re-exports: what `lib.rs` names `termy_server::dispatch` is
+/// `server.cli.dispatch`, `Client` is `server.desktop.Client`, `Tab` is `server.model.Tab` and
+/// `TabAction` is `server.tabs.TabAction`.
 namespace server
