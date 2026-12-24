@@ -233,6 +233,7 @@ fn draw(a: App, mut v: ui.View<Msg>) {
     v.on_input() { move e => reply(e) }
 }
 
+@derive(Copy)
 priv struct Args { bench: u64, spread: u64, rows: u64 }
 
 priv fn args() -> Args needs { std.sys.Env } {
@@ -316,7 +317,7 @@ priv fn run(opts: Args) -> u8 needs { ui.WindowHost, Wake, std.sys.Clock, std.sy
             }
             let t0 = std.sys.Clock.now()
             let d: u64 = 0u64
-            let more = r.next(mut a, { s, mut sh =>
+            let more = r.next(mut a, { _, mut sh =>
                 sh.window(ui.app.MAIN, "gridproto", w, h)
                 sh.on_change({ info => Msg.Info { info } })
                 if opts.bench > 0u64 { sh.frame() }
