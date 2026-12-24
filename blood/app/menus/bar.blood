@@ -20,13 +20,7 @@ pub fn refresh_bar(system: app.platform.System, keys: engine.config.Keybindings)
 
 priv fn bar_item(keys: engine.config.Keybindings, title: str, action: engine.config.Action, menu: str) -> ui.MenuItem {
     let m = ui.MenuItem { id: action.name(), title: title.clone(), menu: menu.clone(), keys_first: true }
-    if shortcut(keys, action) is .Some(s) {
-        m.key = s.key_equivalent()
-        m.mods = ui.Mods {
-            cmd: s.mods.contains(engine.config.ChordMods.SUPER), shift: s.mods.contains(engine.config.ChordMods.SHIFT)
-            opt: s.mods.contains(engine.config.ChordMods.ALT), ctrl: s.mods.contains(engine.config.ChordMods.CTRL)
-        }
-    }
+    set_shortcut(mut m, shortcut(keys, action))
     m
 }
 

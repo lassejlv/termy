@@ -58,7 +58,13 @@ pub fn open_context(mut s: app.app.Term, point: (f32, f32), mut tx: app.tx.Tx) n
     let link = s.link_under(cell)
     let selected = s.selection() is .Some(sel) && sel.range() is .Some(_)
     let menu = context_menu(s.config.keybindings, selected, link is .Some(_))
-    s.extras.menu = .Some(Fallback { menu: move menu, point, pane: s.tabs[s.active].panes[at].id, link: move link })
+    let native = std.os.macos() && s.window is .Some(_)
+    if native && move s.window.take() is .Some(window) {
+        let window = move window
+        window.popup = .Some((menu.native(), point))
+        s.window = .Some(move window)
+    }
+    s.extras.menu = .Some(Fallback { menu: move menu, point, pane: s.tabs[s.active].panes[at].id, link: move link, native })
 }
 
 /// Runs the item picked from the menu.
@@ -98,6 +104,16 @@ priv fn ids(menu: PopupMenu) -> Vec<str> {
     let out: Vec<str> = []
     for e in menu.entries { if e is .Item(item) { out.push(item.id.clone()) } else { out.push("-") } }
     out
+}
+
+test "the native menu has the same items states and chords" {
+    let keys: engine.config.Keybindings = std.Default.default()
+    let menu = context_menu(keys, false, true)
+    let native = menu.native()
+    assert native.len() == menu.entries.len()
+    assert native[0].id == OPEN_LINK && native[0].title == "Open Link" && native[0].key == "" && native[0].enabled
+    assert native[2].separator
+    assert native[3].id == "copy" && !native[3].enabled && native[3].key == "c" && native[3].mods.shift == !std.os.macos()
 }
 
 test "link items show over a link and copy needs a selection" {

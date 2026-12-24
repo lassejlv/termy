@@ -1,6 +1,6 @@
-/// A pop-up menu drawn in the window as a raised panel at the click, with its items and their
-/// chords, picked by a click or the keyboard (↑ ↓ ↩, Escape or a click elsewhere closes it).
-/// Rune hands Linux windows every menu this way; here macOS draws its menus so too.
+/// The right-click menu while it is open: macOS shows its own; where the host has no native menus
+/// (Linux) the window draws it as a raised panel at the click, with its items and their chords,
+/// picked by a click or the keyboard (↑ ↓ ↩, Escape or a click elsewhere closes it).
 namespace app.menus
 
 /// Height of an item, a separator, the panel's padding and its least width, in points.
@@ -21,6 +21,8 @@ pub struct Fallback {
     /// The pane the click was in, and the link under it.
     pane: u32
     link: Option<Link> = .None
+    /// The host shows it: the window neither draws it nor takes its keys.
+    native: bool = false
 }
 
 /// A click on the drawn menu: item `at`, or outside it.
@@ -35,6 +37,15 @@ priv fn resolve(mut s: app.app.Term, at: Option<u64>, mut tx: app.tx.Tx) needs {
     if menu.entries[at] is .Item(item) && s.find_pane(pane) is .Some(_) {
         s.on_pane(pane, { mut s => pick(mut s, item.id, link, mut tx) })
     }
+}
+
+/// The host's menu closed, with item `picked` or none.
+pub fn on_native(mut s: app.app.Term, picked: Option<str>, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    let at: Option<u64> = .None
+    if picked is .Some(id) && s.extras.menu is .Some(m) {
+        for i in 0..m.menu.entries.len() { if m.menu.entries[i] is .Item(item) && item.id == id { at = .Some(i) } }
+    }
+    resolve(mut s, at, mut tx)
 }
 
 /// A click on the menu, or beside it.

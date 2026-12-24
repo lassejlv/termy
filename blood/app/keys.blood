@@ -388,7 +388,7 @@ pub fn on_key(mut s: app.app.Term, ev: KeyEvent, mut tx: app.tx.Tx) -> bool need
     let hinted = follow_modifier(mut s, ev)
     let at = ev.input.physical
     // A menu the window draws takes every key until it closes.
-    if s.extras.menu is .Some(_) {
+    if s.extras.menu is .Some(menu) && !menu.native {
         s.taken.add(at, ev.key)
         app.menus.on_key(mut s, ev, mut tx)
         return true

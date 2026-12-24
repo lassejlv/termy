@@ -101,3 +101,25 @@ test "keys typed into the window reach the open menu and the shell after it" {
         assert rt.typed() == "a"
     }
 }
+
+test "a pick from the native menu runs its item and a dismissal nothing" {
+    provide { app.tx.Sys } {
+        let rt = runtime("hello")
+        for (picked, panes) in [(Option<str>.None, 1u64), (Option<str>.Some("split_right"), 2u64)] {
+            right_click(mut rt, (1, 0))
+            // As when the host shows it.
+            rt.update { mut s, mut tx =>
+                if move s.extras.menu.take() is .Some(menu) {
+                    let menu = move menu
+                    menu.native = true
+                    s.extras.menu = .Some(move menu)
+                }
+            }
+            rt.frame(FRAME)
+            assert rt.find("menu-layer") is .None
+            rt.update { mut s, mut tx => app.app.on(mut s, .Note { note: .PopupMenu { picked: picked.clone() } }, mut tx) }
+            rt.frame(FRAME)
+            assert rt.state.term.extras.menu is .None && rt.state.term.tab().panes.len() == panes
+        }
+    }
+}

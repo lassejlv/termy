@@ -131,6 +131,32 @@ pub enum PopupEntry { Item(PopupItem), Separator }
 @derive(Eq, Show)
 pub struct PopupMenu { entries: Vec<PopupEntry> = [] }
 
+/// The modifiers and key of `shortcut` on the host's menu item `m`.
+pub fn set_shortcut(mut m: ui.MenuItem, shortcut: Option<Shortcut>) {
+    let .Some(s) = shortcut else { return }
+    m.key = s.key_equivalent()
+    m.mods = ui.Mods {
+        cmd: s.mods.contains(engine.config.ChordMods.SUPER), shift: s.mods.contains(engine.config.ChordMods.SHIFT)
+        opt: s.mods.contains(engine.config.ChordMods.ALT), ctrl: s.mods.contains(engine.config.ChordMods.CTRL)
+    }
+}
+
+/// `m` as the host's native menu takes it.
+pub fn PopupMenu.native(m: PopupMenu) -> Vec<ui.MenuItem> {
+    let out: Vec<ui.MenuItem> = []
+    for entry in m.entries {
+        match entry {
+            .Item(item) => {
+                let native = ui.MenuItem { id: item.id.clone(), title: item.title.clone(), enabled: item.enabled }
+                set_shortcut(mut native, item.shortcut)
+                out.push(move native)
+            }
+            .Separator => out.push(ui.MenuItem { separator: true }),
+        }
+    }
+    out
+}
+
 /// The item with `id`.
 pub fn PopupMenu.find(m: PopupMenu, id: str) -> Option<PopupItem> {
     for entry in m.entries {

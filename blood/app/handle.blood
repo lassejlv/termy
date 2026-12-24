@@ -99,6 +99,8 @@ pub struct Window {
     pub taskbar: Option<app.status.Taskbar> = .None
     /// Alerts to show as sheets on it (macOS); `Note.Alert` answers them in turn.
     pub sheets: Vec<ui.AlertSpec> = []
+    /// A native menu to open at a point of it (macOS); `Note.PopupMenu` answers it.
+    pub popup: Option<(Vec<ui.MenuItem>, (f32, f32))> = .None
     /// The blur, transparency and appearance the config asks for.
     pub backdrop: Option<app.backdrop.Request> = .None
     /// The tint of the selected tab in a titlebar tab bar (macOS).

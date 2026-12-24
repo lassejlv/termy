@@ -302,16 +302,25 @@ priv fn App.ask_window(mut a: App, i: u64, mut r: ui.app.Runner<u32, Msg>) needs
     let granted: Option<bool> = .None
     let drawn = false
     let unshown: u32 = 0
+    let drawn_here = false
     let _ = r.with_window(id) { mut sh =>
         if asked.flash is .Some(on) { let _ = sh.request_attention(on) }
         if asked.band is .Some(clicks) { let _ = if clicks > 1 { sh.titlebar_double_click() } else { sh.start_drag() } }
         if asked.frame is .Some(press) { app.caption.ask(sh, press) }
         if asked.group is .Some(ask) { let _ = app.native_tabs.ask(sh, ask) }
         if asked.taskbar is .Some(shown) { let _ = sh.set_taskbar(app.status.host_taskbar(shown)) }
+        if asked.popup is .Some((items, (x, y))) { drawn_here = !sh.popup_menu(items, x, y) }
         for alert in asked.sheets { if !sh.alert_sheet(alert) { unshown += 1 } }
         if asked.titlebar is .Some(tint) { let _ = sh.tabs_in_titlebar(.Some(tint)) }
         if asked.backdrop is .Some(want) { granted = .Some(app.backdrop.ask(mut sh, want)) }
         drawn = a.windows[i].term.icons.sync(ink.r.to_u32() << 16 | ink.g.to_u32() << 8 | ink.b.to_u32(), a.windows[i].tx.scale, mut sh)
+    }
+    // The host would not open its menu: the window draws it.
+    if drawn_here && move a.windows[i].term.extras.menu.take() is .Some(menu) {
+        let menu = move menu
+        menu.native = false
+        a.windows[i].term.extras.menu = .Some(move menu)
+        r.invalidate(id)
     }
     // An alert that could not show is one dismissed.
     for _i in 0..unshown { a.tell(i, .Note { note: .Alert { button: .None } }, mut r) }

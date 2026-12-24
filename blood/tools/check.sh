@@ -29,14 +29,15 @@ step python3 tools/embed.py --check
 step blood check
 step blood build ffi --emit cdylib -o .out/libtermy.so
 step blood build ffi --emit staticlib -o .out/libtermy.a
-step blood test
-step python3 tools/check_guide.py
-# A build leaves the test files out, so it finds names that only they have. Needs clang 19.
+# Before the tests, which run .out/termy as a session host. A build leaves the test files out, so it
+# finds names that only they have. Needs clang 19.
 if [ -n "${BLOOD_CC:-}" ]; then
     step blood build app.main -o .out/termy
     step drive
     step blood build app.tooling.main -o .out/termy-tooling
 fi
+step blood test
+step python3 tools/check_guide.py
 step ffi/tests/run.sh
 step examples/cabi/run.sh
 step examples/session/run.sh
