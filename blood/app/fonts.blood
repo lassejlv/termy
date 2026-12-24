@@ -4,7 +4,19 @@ namespace app.fonts
 
 pub extern service Fonts {
     fn add_symbols() -> u64 = "termy_app_add_symbols"
+    fn warm() = "termy_app_warm"
+    fn warm_font(list: [u8]) = "termy_app_warm_font"
 }
 
 /// Makes `app.metrics.SYMBOLS_FAMILY` a family every window finds.
 pub fn register() -> bool needs { Fonts } { Fonts.add_symbols() == 1 }
+
+/// Starts what a window waits for (Fontconfig, the desktop's settings) while the app reads its config.
+pub fn warm() needs { Fonts } { Fonts.warm() }
+
+/// Looks up the config's families meanwhile.
+pub fn warm_families(config: engine.config.Config) needs { Fonts } {
+    let lists = app.metrics.families(config)
+    Fonts.warm_font(std.bytes.of_str(lists.0))
+    if lists.1 != lists.0 { Fonts.warm_font(std.bytes.of_str(lists.1)) }
+}

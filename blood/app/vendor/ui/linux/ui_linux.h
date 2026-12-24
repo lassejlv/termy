@@ -153,6 +153,9 @@ void         ui_linux_a11y_destroy(UiLinuxA11y *a);
 // Text (text_linux.c, for wgpu_linux.c): an R8 2048x2048 glyph atlas in 4 subpixel bins, rasterized
 // by FreeType from the faces Fontconfig finds, shaped by HarfBuzz.
 typedef struct UiText UiText;
+// Termy: starts Fontconfig on a thread of its own, or with 'spec', a family list, looks up its regular,
+// bold and slanted faces there. Whoever asks for a font meanwhile waits for the thread.
+void           ui_text_warm(const uint8_t *spec, uint64_t len);
 UiText        *ui_text_create(float scale);
 void           ui_text_destroy(UiText *t);
 // A changed backing scale starts the atlas and every sized face over.

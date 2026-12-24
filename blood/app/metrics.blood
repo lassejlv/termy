@@ -212,6 +212,11 @@ priv fn ui_family_list(ui: str, family: str) -> str {
     if name.starts_with(".") { "system-ui, $cells" } else { "\"$name\", $cells" }
 }
 
+/// The lists `config` starts with: the cells' and the window's own text's.
+pub fn families(config: engine.config.Config) -> (str, str) {
+    (family_list(config.font.family, false), ui_family_list(config.font.ui_family, config.font.family))
+}
+
 /// A family name without the characters that would break a CSS list.
 priv fn clean(family: str) -> str {
     let out = ""

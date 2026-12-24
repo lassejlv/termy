@@ -131,6 +131,8 @@ struct UiText {
     FT_Library   ft;
     float        scale;
     FaceFile     faces[UI_FACE_SLOTS];
+    // Termy: the host's own faces that were looked up (host_face).
+    bool         host_asked[UI_FACE_USER];
     FaceFile     more[MORE_FALLBACKS];
     uint32_t     more_n;
     // Termy: per face slot, its family list, and the list's other families as slots of 'more', looked
@@ -184,10 +186,10 @@ static bool name_matches(FcPattern *m, const char *object, const char *want) {
 }
 
 // The file Fontconfig answers for 'name' (a family, or a PostScript name when 'object' is
-// FC_POSTSCRIPT_NAME) at 'weight'. With 'exact', only a face whose own name is 'name' counts:
-// Fontconfig always answers something, so a substitute would otherwise pass for the family asked.
+// FC_POSTSCRIPT_NAME) at 'weight'. 'named' is whether that face's own name is 'name': Fontconfig
+// always answers something, and a substitute would otherwise pass for the family asked.
 // Termy: upright or italic; a family without an italic is slanted, as Rune does.
-static bool fc_ask(const char *object, const char *name, int weight, bool italic, bool exact, FaceFile *out) {
+static bool fc_ask(const char *object, const char *name, int weight, bool italic, FaceFile *out, bool *named) {
     FcPattern *pat = FcPatternCreate();
     if (!pat) return false;
     FcPatternAddString(pat, object, (const FcChar8 *)name);
@@ -203,8 +205,8 @@ static bool fc_ask(const char *object, const char *name, int weight, bool italic
     if (m) {
         FcChar8 *file = NULL, *axes = NULL;
         int index = 0, slant = FC_SLANT_ROMAN;
-        if (FcPatternGetString(m, FC_FILE, 0, &file) == FcResultMatch && file &&
-            (!exact || name_matches(m, object, name))) {
+        if (FcPatternGetString(m, FC_FILE, 0, &file) == FcResultMatch && file) {
+            *named = name_matches(m, object, name);
             if (FcPatternGetInteger(m, FC_INDEX, 0, &index) != FcResultMatch) index = 0;
             *out = (FaceFile){ .index = index, .set = true };
             snprintf(out->path, sizeof(out->path), "%s", (const char *)file);
@@ -224,31 +226,53 @@ static bool fc_ask(const char *object, const char *name, int weight, bool italic
     return ok;
 }
 
+// Termy: starts Fontconfig, once. It reads its configuration for several milliseconds, so
+// ui_text_warm does it on a thread, and whoever needs a font first waits here.
+static bool g_fc_started;
+static void fc_start(void) { g_fc_started = FcInit(); }
+static bool fc_ready(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, fc_start);
+    return g_fc_started;
+}
+
 // Termy: fc_ask, asked once a process: its answer holds until Fontconfig is started again, and every
 // window and style asks for the same few families, at a fifth of a millisecond or more each.
+// With 'exact', only a face of that very name counts.
 static bool fc_find(const char *object, const char *name, int weight, bool italic, bool exact, FaceFile *out) {
-    static struct { char object, name[64]; int weight; bool italic, exact, ok; FaceFile found; } kept[FC_ANSWERS];
+    static struct { char object, name[64]; int weight; bool italic, named, ok; FaceFile found; } kept[FC_ANSWERS];
     static uint32_t kept_n;
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    if (strlen(name) >= sizeof(kept[0].name)) return fc_ask(object, name, weight, italic, exact, out);
+    FaceFile fresh = { .set = false };
+    bool named = false;
+    if (!fc_ready()) return false;
+    // A PostScript name is one face's: it says the weight itself (fc_ask).
+    if (object[0] == 'p') weight = 0;
+    if (strlen(name) >= sizeof(kept[0].name)) {
+        if (!fc_ask(object, name, weight, italic, &fresh, &named) || (exact && !named)) return false;
+        *out = fresh;
+        return true;
+    }
     pthread_mutex_lock(&mu);
     uint32_t i = 0;
-    while (i < kept_n && !(kept[i].object == object[0] && kept[i].weight == weight && kept[i].italic == italic && kept[i].exact == exact &&
-                           strcmp(kept[i].name, name) == 0)) i++;
-    FaceFile fresh = { .set = false };
-    bool ok = i < kept_n ? kept[i].ok : fc_ask(object, name, weight, italic, exact, &fresh);
-    if (i == kept_n && kept_n < FC_ANSWERS) {
+    while (i < kept_n && !(kept[i].object == object[0] && kept[i].weight == weight && kept[i].italic == italic && strcmp(kept[i].name, name) == 0)) i++;
+    bool ok = i < kept_n ? kept[i].ok : fc_ask(object, name, weight, italic, &fresh, &named);
+    if (i < kept_n) {
+        fresh = kept[i].found;
+        named = kept[i].named;
+    } else if (kept_n < FC_ANSWERS) {
         kept[i].object = object[0];
         kept[i].weight = weight;
         kept[i].italic = italic;
-        kept[i].exact = exact;
+        kept[i].named = named;
         kept[i].ok = ok;
         kept[i].found = fresh;
         memcpy(kept[i].name, name, strlen(name) + 1u);
         kept_n++;
     }
-    if (ok) *out = i < kept_n ? kept[i].found : fresh;
     pthread_mutex_unlock(&mu);
+    ok = ok && (named || !exact);
+    if (ok) *out = fresh;
     return ok;
 }
 
@@ -336,6 +360,16 @@ static void drop_font(SizedFont *f) {
     memset(f, 0, sizeof(*f));
 }
 
+// Termy: one of the host's own faces, looked up when something is first drawn with it.
+static void host_face(UiText *t, uint32_t slot) {
+    if (slot >= UI_FACE_USER || t->host_asked[slot]) return;
+    t->host_asked[slot] = true;
+    bool mono = slot == UI_FACE_MONO || slot == UI_FACE_TABULAR_MONO;
+    if (slot < UI_FACE_MONO) fc_find(FC_FAMILY, "sans-serif", fc_weight(slot), false, false, &t->faces[slot]);
+    else if (mono) fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, false, &t->faces[slot]);
+    else if (slot == UI_FACE_LIGHT) fc_find(FC_FAMILY, "sans-serif", FC_WEIGHT_LIGHT, false, false, &t->faces[slot]);
+}
+
 UiText *ui_text_create(float scale) {
     UiText *t = calloc(1, sizeof(UiText));
     if (!t) return NULL;
@@ -344,18 +378,13 @@ UiText *ui_text_create(float scale) {
     t->color_dirty_y0 = UI_COLOR_ATLAS_DIM;
     t->emoji_slot = NO_SLOT;
     memset(t->common, 0xFF, sizeof(t->common));
-    if (!t->atlas || !hb_buffer_allocation_successful(t->buf) || FT_Init_FreeType(&t->ft) != 0 || !FcInit()) {
+    if (!t->atlas || !hb_buffer_allocation_successful(t->buf) || FT_Init_FreeType(&t->ft) != 0) {
         ui_text_destroy(t);
         return NULL;
     }
     t->scale = (isfinite(scale) && scale >= 0.25f) ? scale : 1.0f;
-    for (uint32_t w = 0; w < 4; w++) {
-        fc_find(FC_FAMILY, "sans-serif", fc_weight(w), false, false, &t->faces[w]);
-        t->face_style[w] = (uint8_t)w;
-    }
-    fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, false, &t->faces[UI_FACE_MONO]);
-    fc_find(FC_FAMILY, "sans-serif", FC_WEIGHT_LIGHT, false, false, &t->faces[UI_FACE_LIGHT]);
-    fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, false, &t->faces[UI_FACE_TABULAR_MONO]);
+    for (uint32_t w = 0; w < 4; w++) t->face_style[w] = (uint8_t)w;
+    host_face(t, 0u);
     if (!t->faces[0].set) {
         fprintf(stderr, "ui text: Fontconfig found no sans-serif face\n");
         ui_text_destroy(t);
@@ -409,6 +438,7 @@ static uint16_t more_slot(UiText *t, const FaceFile *found) {
 static bool find_family(UiText *t, const char *name, bool quoted, uint32_t weight, bool italic, FaceFile *out) {
     if (strchr(name, '/')) {
         // A spec with a slash is a font file; it counts only when FreeType opens a face in it.
+        if (!t) return false; // ahead of the window (warm_run)
         FaceFile file = { .set = true, .skew = false };
         snprintf(file.path, sizeof(file.path), "%s", name);
         FT_Face probe = open_face(t->ft, &file);
@@ -458,6 +488,22 @@ static bool find_families(UiText *t, const char *spec, uint32_t weight, bool ita
         }
     }
     return first->set;
+}
+
+static void *warm_run(void *arg) {
+    char *spec = arg;
+    FaceFile found;
+    if (!spec) fc_find(FC_FAMILY, "sans-serif", FC_WEIGHT_REGULAR, false, false, &found);
+    for (uint32_t i = 0; spec && i < 4u; i++) (void)find_families(NULL, spec, (i & 1u) ? 3u : 0u, (i & 2u) != 0u, &found, NULL);
+    free(spec);
+    return NULL;
+}
+
+void ui_text_warm(const uint8_t *spec, uint64_t len) {
+    char *kept = spec && len < PATH_CAP ? strndup((const char *)spec, (size_t)len) : NULL;
+    pthread_t th;
+    if ((spec && !kept) || pthread_create(&th, NULL, warm_run, kept) != 0) free(kept);
+    else pthread_detach(th);
 }
 
 // Termy: 'spec' is a CSS family list. The first family there is becomes the face, and the others
@@ -542,6 +588,7 @@ static SizedFont *get_font(UiText *t, uint32_t slot, uint32_t px_q4) {
     if (slot >= MORE_SLOT && slot - MORE_SLOT < t->more_n) {
         ff = &t->more[slot - MORE_SLOT];
     } else {
+        host_face(t, slot);
         if (slot >= UI_FACE_SLOTS || !t->faces[slot].set) slot = 0;
         ff = &t->faces[slot];
     }
@@ -1531,6 +1578,8 @@ uint64_t blood_ui_add_font(const uint8_t *data, uint64_t len) {
     errno = ENOSYS;
     return 0u;
 }
+
+void ui_text_warm(const uint8_t *spec, uint64_t len) { (void)spec; (void)len; }
 
 float ui_text_width(UiText *t, const uint8_t *text, uint64_t len, float size_pt, uint32_t face) {
     (void)t; (void)text; (void)len; (void)size_pt; (void)face;
