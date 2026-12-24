@@ -101,14 +101,16 @@ pub fn remove_quiet(path: str) needs { std.sys.Fs } { let _done: Option<()> = tr
 /// Removes a folder and all in it, which may be gone already.
 pub fn remove_tree_quiet(path: str) needs { std.sys.Fs } { let _done: Option<()> = try std.sys.Fs.remove_tree(path) }
 
-/// Opens a file or a folder in the app the person has for it, without waiting for that app.
+/// Opens a file or a folder in the app the person has for it. The shell leaves the opener running
+/// by itself: `xdg-open` may last as long as the app it starts.
 pub fn open_path(path: str) needs { std.sys.Process } fails { Error } {
-    let cmd = std.sys.command(if std.os.macos() { "open" } else { "xdg-open" })
-    cmd.args = [path.clone()]
+    let opener = if std.os.macos() { "/usr/bin/open" } else { "xdg-open" }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "command -v \"$$1\" >/dev/null || exit 127; \"$$1\" \"$$2\" >/dev/null 2>&1 </dev/null &", "termy-open", opener.clone(), path.clone()]
     cmd.stdout = .Null
     cmd.stderr = .Null
     let out = std.sys.Process.run_status(cmd) catch { e => fail err(engine.config.io_text(e)) }
-    if out.status != (.Code { code: 0 }) { fail err("${cmd.program} could not open it") }
+    if out.status != (.Code { code: 0 }) { fail err("$opener isn't installed") }
 }
 
 /// Seconds since the Unix epoch.
