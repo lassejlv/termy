@@ -27,6 +27,10 @@ pub fn Cell.new(content: u32, style: engine.style.StyleId, flags: CellFlags) -> 
     Cell { bits: content.to_u64() | (style & 0xffff) << 32 | flags.bits.to_u64() << 48 | style >> 16 << 62 }
 }
 
+/// `c == Cell.BLANK`; the derived `==` is a call.
+@inline(always)
+pub fn Cell.is_default(c: Cell) -> bool { c.bits == 0 }
+
 /// The character in this cell; `.None` for empty cells, wide spacers and grapheme clusters
 /// (read those with `Terminal.grapheme`).
 pub fn Cell.char(c: Cell) -> Option<u32> {

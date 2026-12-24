@@ -175,7 +175,7 @@ pub fn RowView.bidi(r: RowView) -> u8 { ((r.meta.flags & BIDI_BITS) >> BIDI_SHIF
 pub fn RowView.meta(r: RowView) -> RowMeta { r.meta }
 
 pub fn RowView.is_blank(r: RowView) -> bool {
-    for c in r.cells() { if c != engine.cell.Cell.BLANK { return false } }
+    for c in r.cells() { if !c.is_default() { return false } }
     true
 }
 
@@ -186,6 +186,7 @@ pub struct RowMut { cells: [engine.cell.Cell], meta: [RowMeta] }
 @inline(always)
 pub fn RowMut.len(r: RowMut) -> u64 { r.meta[0].len.to_u64() }
 
+@inline(always)
 pub fn RowMut.set_wrapped(mut r: RowMut, wrapped: bool) {
     r.meta[0].flags = r.meta[0].flags & ~WRAPPED | (if wrapped { WRAPPED } else { 0 })
 }
@@ -266,7 +267,6 @@ pub fn RowMut.tail_from(mut r: RowMut, start: u64) -> [engine.cell.Cell] {
 pub fn RowMut.wrote(mut r: RowMut, end: u64) { if end > r.meta[0].len { r.meta[0].len = end.to_u16() } }
 
 /// The cell at `x` with its content cleared, keeping its style.
-@inline
 priv fn RowMut.empty_cell(mut r: RowMut, x: u64) {
     r.cells[x] = engine.cell.Cell.new(0, r.cells[x].style(), engine.cell.CellFlags.EMPTY)
 }
@@ -282,7 +282,7 @@ pub fn RowMut.clear_orphan_spacer(mut r: RowMut, x: u64) {
 pub fn RowMut.clear(mut r: RowMut, blank: engine.cell.Cell) {
     r.meta[0].flags = 0
     r.meta[0].size = .Single
-    if blank == engine.cell.Cell.BLANK {
+    if blank.is_default() {
         r.meta[0].len = 0
     } else {
         let end = r.cells.len()
@@ -292,16 +292,21 @@ pub fn RowMut.clear(mut r: RowMut, blank: engine.cell.Cell) {
 }
 
 /// Fills `start..end` with `blank`.
+@inline(always)
 pub fn RowMut.erase(mut r: RowMut, start: u64, end: u64, blank: engine.cell.Cell) {
     if start >= end { return }
     r.split_wide(start)
     r.split_wide(end)
-    if blank == engine.cell.Cell.BLANK && end >= r.len() {
-        r.meta[0].len = std.num.min(r.meta[0].len, start.to_u16())
+    if blank.is_default() && end >= r.len() {
+        if start < r.len() { r.meta[0].len = start.to_u16() }
     } else {
-        let _ = r.cells_mut(end)
-        fill_cells(mut r.cells, start, end, blank)
+        r.fill(start, end, blank)
     }
+}
+
+priv fn RowMut.fill(mut r: RowMut, start: u64, end: u64, blank: engine.cell.Cell) {
+    let _ = r.cells_for_write(start, end)
+    fill_cells(mut r.cells, start, end, blank)
 }
 
 /// Fills the cells of `start..end` that are not protected (DECSEL/DECSED).

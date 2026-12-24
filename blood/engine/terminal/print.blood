@@ -427,6 +427,7 @@ pub fn Terminal.put_char(mut t: Terminal, c: u32, props: engine.width.Props) {
 }
 
 /// REP: prints the last printed character `n` more times.
+@inline(never)
 pub fn Terminal.repeat_last(mut t: Terminal, n: u16) {
     let c = t.cluster.base
     if c == 0 { return }

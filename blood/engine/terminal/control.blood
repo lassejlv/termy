@@ -2,7 +2,7 @@
 namespace engine.terminal
 
 /// `a.saturating_sub(b)`, which std has for wider numbers only.
-@inline
+@inline(always)
 pub fn sub_u16(a: u16, b: u16) -> u16 { if a > b { a - b } else { 0 } }
 
 @inline
@@ -35,11 +35,12 @@ pub fn Terminal.carriage_return(mut t: Terminal) {
 
 /// IND / LF: down one row, scrolling at the bottom margin. Like every vertical motion it ends a
 /// pending wrap (xterm, ghostty, kitty).
+@inline(always)
 pub fn Terminal.index(mut t: Terminal) {
     t.cursor.pending_wrap = false
     let y = t.cursor.y
     if y == t.margins.bottom {
-        if t.cursor.x >= t.margins.left && t.cursor.x <= t.margins.right { t.scroll_up(1, true) }
+        if t.cursor.x >= t.margins.left && t.cursor.x <= t.margins.right { t.feed_line() }
     } else if y + 1 < t.rows() {
         t.cursor.y += 1
         t.fit_cursor()
@@ -48,6 +49,7 @@ pub fn Terminal.index(mut t: Terminal) {
 }
 
 /// RI: up one row, scrolling down at the top margin; it ends a pending wrap too.
+@inline(never)
 pub fn Terminal.reverse_index(mut t: Terminal) {
     t.cursor.pending_wrap = false
     let y = t.cursor.y
@@ -59,17 +61,20 @@ pub fn Terminal.reverse_index(mut t: Terminal) {
     }
 }
 
+@inline(never)
 pub fn Terminal.tab_forward(mut t: Terminal, n: u16) {
     let limit = t.right_edge()
     for _ in 0..n { t.cursor.x = t.tabs.next(t.cursor.x, limit) }
 }
 
+@inline(never)
 pub fn Terminal.tab_back(mut t: Terminal, n: u16) {
     let limit = if t.modes.origin { t.margins.left } else { 0 }
     for _ in 0..n { t.cursor.x = t.tabs.prev(t.cursor.x, limit) }
     t.cursor.pending_wrap = false
 }
 
+@inline(never)
 pub fn Terminal.cursor_up(mut t: Terminal, n: u16) {
     let top = if t.cursor.y >= t.margins.top { t.margins.top } else { 0 }
     t.cursor.y = std.num.max(sub_u16(t.cursor.y, n), top)
@@ -77,28 +82,39 @@ pub fn Terminal.cursor_up(mut t: Terminal, n: u16) {
     t.fit_cursor()
 }
 
+@inline(never)
+@overflow(wrap)
 pub fn Terminal.cursor_down(mut t: Terminal, n: u16) {
     let bottom = if t.cursor.y <= t.margins.bottom { t.margins.bottom } else { t.rows() - 1 }
-    t.cursor.y = std.num.min(t.cursor.y.saturating_add(n), bottom)
+    t.cursor.y = std.num.min(t.cursor.y.to_u32() + n.to_u32(), bottom.to_u32()).to_u16()
     t.cursor.pending_wrap = false
     t.fit_cursor()
 }
 
+@inline(never)
+@overflow(wrap)
 pub fn Terminal.cursor_forward(mut t: Terminal, n: u16) {
     let right = t.right_edge()
-    t.cursor.x = std.num.min(t.cursor.x.saturating_add(n), right)
+    t.cursor.x = std.num.min(t.cursor.x.to_u32() + n.to_u32(), right.to_u32()).to_u16()
     t.cursor.pending_wrap = false
 }
 
+@inline(never)
 pub fn Terminal.cursor_back(mut t: Terminal, n: u16) {
-    let left = if t.cursor.x >= t.margins.left { t.margins.left } else { 0 }
-    if t.modes.autowrap && (t.modes.reverse_wrap || t.modes.reverse_wrap_extended) {
-        t.reverse_wrap_back(std.num.max(n, 1), left)
-        t.fit_cursor()
+    if (t.modes.reverse_wrap || t.modes.reverse_wrap_extended) && t.modes.autowrap {
+        t.wrap_back(n)
         return
     }
+    let left = if t.cursor.x >= t.margins.left { t.margins.left } else { 0 }
     t.cursor.x = std.num.max(sub_u16(t.cursor.x, n), left)
     t.cursor.pending_wrap = false
+}
+
+@cold
+priv fn Terminal.wrap_back(mut t: Terminal, n: u16) {
+    let left = if t.cursor.x >= t.margins.left { t.margins.left } else { 0 }
+    t.reverse_wrap_back(std.num.max(n, 1), left)
+    t.fit_cursor()
 }
 
 /// BS and CUB under reverse wraparound (45), as xterm: past the left margin the cursor
@@ -136,25 +152,40 @@ priv fn Terminal.reverse_wrap_back(mut t: Terminal, n: u16, left: u16) {
 }
 
 /// CUP: zero-based `row`/`col`, relative to the margins in origin mode.
+@inline(always)
+@overflow(wrap)
 pub fn Terminal.goto(mut t: Terminal, row: u16, col: u16) {
+    t.cursor.pending_wrap = false
+    if t.modes.origin || t.double_rows {
+        t.goto_within(row, col)
+        return
+    }
+    t.cursor.y = std.num.min(row, t.rows() - 1)
+    t.cursor.x = std.num.min(col, t.cols() - 1)
+}
+
+@cold
+priv fn Terminal.goto_within(mut t: Terminal, row: u16, col: u16) {
     let m = if t.modes.origin { t.margins } else { Margins.full(t.cols(), t.rows()) }
     t.cursor.y = std.num.min(m.top.saturating_add(row), m.bottom)
     t.cursor.x = std.num.min(m.left.saturating_add(col), m.right)
-    t.cursor.pending_wrap = false
     t.fit_cursor()
 }
 
+@inline(always)
 pub fn Terminal.goto_row(mut t: Terminal, row: u16) {
     let col = if t.modes.origin { sub_u16(t.cursor.x, t.margins.left) } else { t.cursor.x }
     t.goto(row, col)
 }
 
+@inline(always)
 pub fn Terminal.goto_col(mut t: Terminal, col: u16) {
     let row = if t.modes.origin { sub_u16(t.cursor.y, t.margins.top) } else { t.cursor.y }
     t.goto(row, col)
 }
 
 /// DECSC.
+@inline(never)
 pub fn Terminal.save_cursor(mut t: Terminal) {
     t.saved[t.screen_index()] = SavedCursor {
         x: t.cursor.x,
@@ -167,6 +198,7 @@ pub fn Terminal.save_cursor(mut t: Terminal) {
 }
 
 /// DECRC.
+@inline(never)
 pub fn Terminal.restore_cursor(mut t: Terminal) {
     let saved = t.saved[t.screen_index()]
     t.cursor.x = std.num.min(saved.x, t.cols() - 1)

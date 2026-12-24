@@ -1,7 +1,9 @@
 /// Scrolling, erasing, and inserting or deleting characters and lines.
 namespace engine.terminal
 
-priv fn Terminal.full_width(t: Terminal) -> bool { t.margins.left == 0 && t.margins.right == t.cols() - 1 }
+@inline(always)
+@overflow(wrap)
+priv fn Terminal.full_width(t: Terminal) -> bool { t.margins.left == 0 && t.margins.right + 1 == t.cols() }
 
 /// Scrolls the scroll region up by `n`. With `linefeed`, lines leaving a
 /// full-width region at the top of the screen go to scrollback.
@@ -18,6 +20,21 @@ pub fn Terminal.scroll_down(mut t: Terminal, n: u16) {
     let bottom = t.margins.bottom
     t.scroll_region_down(top, n)
     t.images_scrolled(top, bottom, std.num.min(n, bottom - top + 1).to_i64(), false)
+}
+
+/// A line feed on the bottom margin: `scroll_up(1, true)`.
+@inline(never)
+@overflow(wrap)
+pub fn Terminal.feed_line(mut t: Terminal) {
+    let plain = t.margins.top == 0 && t.display_offset == 0 && t.full_width() && t.grid.max_history() > 0
+    if !plain || !t.graphics.is_empty(t.screen_index()) {
+        t.scroll_up(1, true)
+        return
+    }
+    let blank = t.blank()
+    let bottom = t.margins.bottom
+    t.grid.scroll_line(bottom, blank)
+    t.damage.scroll_rows(0, bottom, 1)
 }
 
 /// Scrolls rows `top..=bottom margin` within the left/right margins up by `n`; true when
@@ -109,6 +126,7 @@ priv fn Terminal.in_margins(t: Terminal) -> bool {
 }
 
 /// IL.
+@inline(never)
 pub fn Terminal.insert_lines(mut t: Terminal, n: u16) {
     if t.in_margins() {
         t.scroll_region_down(t.cursor.y, n)
@@ -119,6 +137,7 @@ pub fn Terminal.insert_lines(mut t: Terminal, n: u16) {
 }
 
 /// DL.
+@inline(never)
 pub fn Terminal.delete_lines(mut t: Terminal, n: u16) {
     if t.in_margins() {
         let _ = t.scroll_region_up(t.cursor.y, n, false)
@@ -136,6 +155,7 @@ priv fn Terminal.shift_end(t: Terminal) -> Option<u64> {
 }
 
 /// ICH.
+@inline(never)
 pub fn Terminal.insert_chars(mut t: Terminal, n: u16) {
     if t.shift_end() is .Some(end) {
         let blank = t.blank()
@@ -149,6 +169,7 @@ pub fn Terminal.insert_chars(mut t: Terminal, n: u16) {
 }
 
 /// DCH.
+@inline(never)
 pub fn Terminal.delete_chars(mut t: Terminal, n: u16) {
     if t.shift_end() is .Some(end) {
         let blank = t.blank()
@@ -162,6 +183,7 @@ pub fn Terminal.delete_chars(mut t: Terminal, n: u16) {
 }
 
 /// ECH.
+@inline(never)
 pub fn Terminal.erase_chars(mut t: Terminal, n: u16) {
     let blank = t.blank()
     let x = t.cursor.x.to_u64()
@@ -185,6 +207,12 @@ priv fn Terminal.erase_cells(mut t: Terminal, y: u16, start: u64, end: u64, blan
 
 /// Erases rows `from..to` whole; a plain erase also drops their shell marks.
 priv fn Terminal.erase_rows(mut t: Terminal, from: u16, to: u16, blank: engine.cell.Cell, selective: bool) {
+    if from >= to { return }
+    if !selective && blank.is_default() && !t.graphics.has_sixels(t.screen_index()) {
+        t.grid.clear_rows(from, to)
+        t.mark_rows(from, to - 1)
+        return
+    }
     let cols = t.cols().to_u64()
     for y in from..to {
         t.erase_cells(y, 0, cols, blank, selective)
@@ -196,8 +224,23 @@ priv fn Terminal.erase_rows(mut t: Terminal, from: u16, to: u16, blank: engine.c
 }
 
 /// EL (`selective`: DECSEL).
+@inline(never)
 pub fn Terminal.erase_line(mut t: Terminal, mode: u16, selective: bool) {
+    t.cursor.pending_wrap = false
     let blank = t.blank()
+    let y = t.cursor.y
+    if blank.is_default() && !selective && (mode == 0 || mode == 2) {
+        let x = if mode == 0 { t.cursor.x } else { 0 }
+        t.grid.erase_tail(y, x)
+        let cols = t.cols().to_u64()
+        t.mark_cells(y, x.to_u64(), cols)
+        t.images_covered(y, x.to_u64(), cols)
+        return
+    }
+    t.erase_part(mode, blank, selective)
+}
+
+priv fn Terminal.erase_part(mut t: Terminal, mode: u16, blank: engine.cell.Cell, selective: bool) {
     let x = t.cursor.x.to_u64()
     let y = t.cursor.y
     let cols = t.cols().to_u64()
@@ -207,10 +250,10 @@ pub fn Terminal.erase_line(mut t: Terminal, mode: u16, selective: bool) {
         2 => t.erase_cells(y, 0, cols, blank, selective),
         _ => {}
     }
-    t.cursor.pending_wrap = false
 }
 
 /// ED (`selective`: DECSED).
+@inline(never)
 pub fn Terminal.erase_display(mut t: Terminal, mode: u16, selective: bool) {
     let blank = t.blank()
     let x = t.cursor.x.to_u64()

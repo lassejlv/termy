@@ -281,3 +281,68 @@ impl Perform for Quiet {
     fn esc_dispatch(mut p: Self, intermediates: [u8], ignore: bool, byte: u8) { p.n += 1 }
     fn osc_dispatch(mut p: Self, data: [u8], bell_terminated: bool) { p.n += data.len() }
 }
+
+/// Records sequences alike whether they come short or whole.
+struct Short { events: Vec<str> = [], short: u64 = 0 }
+
+priv fn plain(action: u8, count: u64, a: u16, b: u16) -> str { "$count $a $b ${letter(action)}" }
+
+impl Perform for Short {
+    fn print(mut p: Self, c: u32) {}
+    fn print_ascii(mut p: Self, bytes: [u8]) {}
+    fn execute(mut p: Self, byte: u8) {}
+    fn esc_dispatch(mut p: Self, intermediates: [u8], ignore: bool, byte: u8) {}
+    fn osc_dispatch(mut p: Self, data: [u8], bell_terminated: bool) {}
+    fn csi_short(mut p: Self, action: u8, count: u64, a: u16, b: u16) -> bool {
+        p.events.push(plain(action, count, a, b))
+        p.short += 1
+        true
+    }
+    fn private_mode(mut p: Self, mode: u16, on: bool) -> bool {
+        p.events.push("? $mode $on")
+        p.short += 1
+        true
+    }
+    fn csi_dispatch(mut p: Self, params: Params, intermediates: [u8], ignore: bool, action: u8) {
+        let n = params.len()
+        if intermediates == b"?" && !ignore && n == 1 && (action == 'h' || action == 'l') {
+            p.events.push("? ${params.get(0) ?? 0} ${action == 'h'}")
+        } else if intermediates.is_empty() && !ignore && action != 'm' && n <= 2 && params.subparams == 0 {
+            p.events.push(plain(action, n, params.get(0) ?? 0, params.get(1) ?? 0))
+        } else {
+            p.events.push("$params ${lossy(intermediates)} ${letter(action)} ${params.omitted}")
+        }
+    }
+}
+
+test "complete sequences read as they do byte by byte" {
+    let rng: u64 = 0x9e37_79b9_7f4a_7c15
+    let input: Vec<u8> = []
+    let bytes: [u8] = b"0123456789012345678901234567890;;;;;;:?>! "
+    let finals: [u8] = b"mmmHKAhl@~n"
+    for _ in 0..4000u64 {
+        input.push_bytes(b"\x1b[")
+        rng = (rng ^ rng << 13) & std.u64.MAX
+        rng ^= rng >> 7
+        rng ^= rng << 17
+        let bits = rng
+        if bits & 7 == 0 { input.push('?') }
+        for i in 0..(bits >> 3) % 20 {
+            // Mostly short numbers, sometimes anything.
+            let odd = (bits >> 9) % 4 == 0
+            let pick = (bits >> (i % 40).to_u8()) % (if odd { bytes.len() } else { 32 })
+            input.push(bytes[pick])
+        }
+        input.push(finals[(bits >> 50) % finals.len()])
+        if (bits >> 13) % 3 == 0 { input.push_bytes(b"some text of a line") }
+    }
+    input.push_bytes(b"the end of it, long enough")
+    let whole = Short {}
+    let parser = Parser.new()
+    assert parser.advance(mut whole, input) == input.len()
+    let single = Short {}
+    let slow = Parser.new()
+    for i in 0..input.len() { let _ = slow.advance(mut single, input[i..i + 1]) }
+    assert whole.events.len() > 3000 && whole.events == single.events
+    assert whole.short > 500 && single.short == 0
+}

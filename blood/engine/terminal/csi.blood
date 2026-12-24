@@ -33,9 +33,20 @@ priv fn Terminal.csi_plain(mut t: Terminal, params: engine.parser.Params, action
     }
 }
 
+/// [`Terminal.csi_short`] when a cluster is open that has to be stored first.
+@cold
+pub fn Terminal.csi_after_cluster(mut t: Terminal, action: u8, count: u64, raw: u16, second: u16) -> bool {
+    t.finish_cluster()
+    t.csi_short(action, count, raw, second)
+}
+
 /// One jump on the final byte of a control sequence without intermediates. `raw` and `second` are
 /// its first two parameters, 0 when missing, and `count` says how many it has. False when it needs
 /// the others.
+///
+/// What an arm does stays out of line, or every sequence would pay for the registers and the stack
+/// of the largest arm.
+@inline(never)
 @overflow(wrap)
 pub fn Terminal.csi_short(mut t: Terminal, action: u8, count: u64, raw: u16, second: u16) -> bool {
     let n = if raw == 0 { 1 } else { raw }
@@ -61,42 +72,64 @@ pub fn Terminal.csi_short(mut t: Terminal, action: u8, count: u64, raw: u16, sec
         'L' => t.insert_lines(n),
         'M' => t.delete_lines(n),
         'P' => t.delete_chars(n),
-        'S' => {
-            t.scroll_up(n, false)
-            t.fit_cursor()
-        }
+        'S' => t.pan_up(n),
         'T' => {
             if count > 1 { return false }
-            t.scroll_down(n)
-            t.fit_cursor()
+            t.pan_down(n)
         }
         'X' => t.erase_chars(n),
         'Z' => t.tab_back(n),
         'b' => t.repeat_last(n),
-        'c' => if raw == 0 { t.reply("\u{1b}[?62;4;22c") },
         'd' => t.goto_row(n - 1),
-        'g' => {
-            if raw == 0 { t.tabs.set(t.cursor.x, false) }
-            if raw == 3 { t.tabs.clear_all() }
-        }
+        'g' => t.clear_tabs(raw),
         'h' | 'l' => {
             if count != 1 { return false }
             t.set_ansi_mode(raw, action == 'h')
         }
-        'n' => t.device_status(raw),
-        'r' => t.set_top_bottom_margins(n, if second == 0 { t.rows() } else { second }),
-        's' => {
-            if t.modes.left_right_margins {
-                t.set_left_right_margins(n, if second == 0 { t.cols() } else { second })
-            } else {
-                t.save_cursor()
-            }
-        }
+        'r' => t.set_top_bottom_margins(n, second),
+        's' => t.margins_or_save(n, second),
         'u' => t.restore_cursor(),
-        'x' => if raw <= 1 { t.reply("\u{1b}[${raw + 2};1;1;128;128;1;0x") },
+        'c' | 'n' | 'x' => t.csi_report(action, raw),
         _ => return false,
     }
     true
+}
+
+/// SU.
+@inline(never)
+priv fn Terminal.pan_up(mut t: Terminal, n: u16) {
+    t.scroll_up(n, false)
+    t.fit_cursor()
+}
+
+/// SD.
+@inline(never)
+priv fn Terminal.pan_down(mut t: Terminal, n: u16) {
+    t.scroll_down(n)
+    t.fit_cursor()
+}
+
+/// TBC.
+@cold
+priv fn Terminal.clear_tabs(mut t: Terminal, which: u16) {
+    if which == 0 { t.tabs.set(t.cursor.x, false) }
+    if which == 3 { t.tabs.clear_all() }
+}
+
+/// `CSI s`: DECSLRM with left and right margins on, else the cursor is saved.
+@inline(never)
+priv fn Terminal.margins_or_save(mut t: Terminal, left: u16, right: u16) {
+    if t.modes.left_right_margins { t.set_left_right_margins(left, right) } else { t.save_cursor() }
+}
+
+/// DA1, DSR and DECREQTPARM.
+@cold
+priv fn Terminal.csi_report(mut t: Terminal, action: u8, raw: u16) {
+    match action {
+        'c' => if raw == 0 { t.reply("\u{1b}[?62;4;22c") },
+        'n' => t.device_status(raw),
+        _ => if raw <= 1 { t.reply("\u{1b}[${raw + 2};1;1;128;128;1;0x") },
+    }
 }
 
 /// Private and intermediate forms (`CSI ? ...`, `CSI > ...`, `CSI ... $ p`), rarer.
@@ -270,8 +303,11 @@ priv fn Terminal.report_position(t: Terminal) -> (u16, u16) {
     (row + 1, col + 1)
 }
 
+/// DECSTBM; a `bottom` of 0 is the last row.
+@inline(never)
+@overflow(wrap)
 priv fn Terminal.set_top_bottom_margins(mut t: Terminal, top: u16, bottom: u16) {
-    let bottom = std.num.min(bottom, t.rows())
+    let bottom = if bottom == 0 { t.rows() } else { std.num.min(bottom, t.rows()) }
     if top < bottom {
         t.margins.top = top - 1
         t.margins.bottom = bottom - 1
@@ -279,8 +315,9 @@ priv fn Terminal.set_top_bottom_margins(mut t: Terminal, top: u16, bottom: u16) 
     }
 }
 
+/// DECSLRM; a `right` of 0 is the last column.
 priv fn Terminal.set_left_right_margins(mut t: Terminal, left: u16, right: u16) {
-    let right = std.num.min(right, t.cols())
+    let right = if right == 0 { t.cols() } else { std.num.min(right, t.cols()) }
     if left < right {
         t.margins.left = left - 1
         t.margins.right = right - 1

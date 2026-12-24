@@ -72,6 +72,19 @@ pub fn Ring.pop_back<T: std.Default + std.Storable>(mut r: Ring<T>) -> Option<T>
     .Some(std.mem.take(mut r.slots[at]))
 }
 
+/// Moves the front item to the back and returns it.
+@inline(always)
+@overflow(wrap)
+pub fn Ring.turn(mut r: Ring<u32>) -> u32 {
+    let cap = r.slots.len()
+    let at = r.head
+    let item = r.slots[at]
+    r.head = if at + 1 == cap { 0 } else { at + 1 }
+    let back = r.head + r.count - 1
+    r.slots[if back >= cap { back - cap } else { back }] = item
+    item
+}
+
 /// Moves item `from` to `to`, shifting the ones between: Rust's `remove(from)` and then `insert(to)`.
 @inline
 pub fn Ring.shift(mut r: Ring<u32>, from: u64, to: u64) {
@@ -106,7 +119,7 @@ test "a ring works like a list" {
         rng = (rng ^ rng << 13) & std.u64.MAX
         rng ^= rng >> 7
         rng ^= rng << 17
-        match rng % 7 {
+        match rng % 8 {
             0 | 1 => { ring.push_back(step); list.push(step) }
             2 => { ring.push_front(step); list.insert(0, step)? }
             3 => {
@@ -119,6 +132,11 @@ test "a ring works like a list" {
                 ring.shift(from, to)
                 let item = list.remove(from)?
                 list.insert(to, item)?
+            }
+            6 => if !list.is_empty() {
+                let item = list.remove(0)?
+                list.push(item)
+                assert ring.turn() == item
             }
             _ => ring.reserve_exact((rng >> 8) % 9),
         }

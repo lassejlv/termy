@@ -304,12 +304,9 @@ priv fn Parser.ground<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], from: u6
             i += n
         } else if b == 0x1b {
             if i + 1 >= bytes.len() || bytes[i + 1] != '[' {
-                s.enter_escape()
-                if i + 1 < bytes.len() && bytes[i + 1] == ']' {
-                    s.enter_string(.OscString)
-                    return i + 2
-                }
-                return i + 1
+                i = s.escape(mut p, bytes, i + 1)
+                if !(s.state is .Ground) || s.stop { return i }
+                continue
             }
             let end = s.csi_complete(mut p, bytes, i + 2)
             if end != 0 {
@@ -386,6 +383,70 @@ priv fn Parser.utf8_continue<P: Perform>(mut s: Parser, mut p: P, b: u8) -> bool
     true
 }
 
+/// An escape sequence other than CSI, from the byte after ESC on: a two-byte one, one with
+/// one intermediate, or an OSC, when `bytes` has all of it, and else its start. Returns
+/// how far it read.
+priv fn Parser.escape<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], from: u64) -> u64 {
+    if from == bytes.len() {
+        s.enter_escape()
+        return from
+    }
+    let b = bytes[from]
+    if b == ']' { return s.osc_complete(mut p, bytes, from + 1) }
+    if b >= '0' && b <= 0x7e && !starts_string(b) {
+        Perform.esc_dispatch(mut p, [], false, b)
+        s.stop = Perform.paused(mut p)
+        return from + 1
+    }
+    if b >= ' ' && b <= '/' && from + 1 < bytes.len() && bytes[from + 1] >= '0' && bytes[from + 1] <= 0x7e {
+        Perform.esc_dispatch(mut p, bytes[from..from + 1], false, bytes[from + 1])
+        s.stop = Perform.paused(mut p)
+        return from + 2
+    }
+    s.enter_escape()
+    from
+}
+
+/// ESC and this byte start a string or a control sequence.
+@inline(always)
+priv fn starts_string(b: u8) -> bool { b == 'P' || b == 'X' || b >= '[' && b <= '_' && b != '\\' }
+
+/// Dispatches an OSC that ends in `bytes` from where it is, without copying it.
+priv fn Parser.osc_complete<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], from: u64) -> u64 {
+    let end = text_end(bytes, from)
+    if end == bytes.len() || bytes[end] != 0x07 && bytes[end] != 0x1b {
+        s.enter_string(.OscString)
+        return from
+    }
+    let bell = bytes[end] == 0x07
+    if end - from <= MAX_OSC_LEN {
+        Perform.osc_dispatch(mut p, bytes[from..end], bell)
+        s.stop = Perform.paused(mut p)
+    }
+    if bell { return end + 1 }
+    if s.stop || end + 1 == bytes.len() || bytes[end + 1] != '\\' {
+        s.enter_escape()
+        return end + 1
+    }
+    Perform.esc_dispatch(mut p, [], false, '\\')
+    s.stop = Perform.paused(mut p)
+    end + 2
+}
+
+/// The first C0 control in `bytes` from `from` on, or the end.
+@inline(always)
+priv fn text_end(bytes: [u8], from: u64) -> u64 {
+    let at = from
+    while bytes.len() - at >= 16 {
+        let v = std.simd.u8x16.load(bytes, at)
+        let controls = std.simd.boolx16.bitmask(std.simd.u8x16.in_range(v, 0, 0x1f))
+        if controls != 0 { return at + controls.trailing_zeros().to_u64() }
+        at += 16
+    }
+    while at < bytes.len() && bytes[at] >= 0x20 { at += 1 }
+    at
+}
+
 /// Parses and dispatches a CSI sequence that is complete in `bytes` from `from` and has at most 16
 /// digits, `;` and `:` before its final byte, or is `CSI ? mode h` or `l`, without the state
 /// machine. Returns where the sequence ends; 0 leaves it to `csi_params`.
@@ -410,46 +471,67 @@ priv fn Parser.csi_complete<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], fr
         Perform.sgr_raw(mut p, bytes, from, n, lo, hi)
         return from + n + 1
     }
-    s.csi_numbers(mut p, bytes, from, n, action)
-}
-
-/// The rest of [`Parser.csi_complete`]: `n` parameter bytes, then `action`.
-@overflow(wrap)
-priv fn Parser.csi_numbers<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], from: u64, n: u64, action: u8) -> u64 {
     if action < 0x40 || action > 0x7e {
         return if n == 0 && action == '?' { private_mode(mut p, bytes, from + 1) } else { 0 }
     }
-    let end = from + n
-    let first: u64 = 0
-    let value: u64 = 0
-    let count: u64 = if n == 0 { 0 } else { 1 }
-    let at = from
-    while at < end {
-        let b = bytes[at]
-        if b <= '9' {
-            value = value * 10 + (b - '0').to_u64()
-        } else {
-            if b == ':' || count == 2 { break }
-            first = value
-            value = 0
-            count = 2
-        }
-        at += 1
+    if n > 8 || !short_csi(mut p, std.bytes.load_u64_le(bytes, from), n, action) {
+        s.csi_params_of(mut p, bytes[from..from + n], action)
     }
-    let second = value
-    if count < 2 {
-        first = value
-        second = 0
+    from + n + 1
+}
+
+/// Dispatches a sequence whose parameters `csi_short` does not take.
+@inline(never)
+priv fn Parser.csi_params_of<P: Perform>(mut s: Parser, mut p: P, text: [u8], action: u8) {
+    s.params.clear()
+    s.params.fill(text)
+    Perform.csi_dispatch(mut p, s.params, [], false, action)
+    s.stop = Perform.paused(mut p)
+}
+
+/// [`Perform.csi_short`] with the numbers in the first `n` bytes of `word`, at most 8. False when
+/// they are not at most two of at most four digits.
+@inline(never)
+@overflow(wrap)
+priv fn short_csi<P: Perform>(mut p: P, word: u64, n: u64, action: u8) -> bool {
+    if n == 0 { return Perform.csi_short(mut p, action, 0, 0, 0) }
+    // The bytes at the top, zeros below them.
+    let text = word << (64 - 8 * n).to_u8()
+    // The top bit of every `:` and `;`: from 0x3a on, adding 0x46 reaches 0x80.
+    let marks = text + 0x4646_4646_4646_4646 & 0x8080_8080_8080_8080
+    if marks == 0 {
+        if text.to_u32() != 0 { return false }
+        return Perform.csi_short(mut p, action, 1, decimal((text >> 32).to_u32()), 0)
     }
-    let short = at == end
-        && Perform.csi_short(mut p, action, count, std.num.min(first, 0xffff).to_u16(), std.num.min(second, 0xffff).to_u16())
-    if !short {
-        s.params.clear()
-        s.params.fill(bytes[from..end])
-        Perform.csi_dispatch(mut p, s.params, [], false, action)
-        s.stop = Perform.paused(mut p)
+    // One of them, and a `;`: bit 0 tells it from a `:`.
+    let low = marks >> 7
+    if marks & marks - 1 != 0 || text & low == 0 { return false }
+    let first = text & low - 1
+    first <<= (71 - marks.trailing_zeros()).to_u8()
+    let second = text & 0 - (marks << 1)
+    if (first | second).to_u32() != 0 { return false }
+    Perform.csi_short(mut p, action, 2, decimal((first >> 32).to_u32()), decimal((second >> 32).to_u32()))
+}
+
+/// Four ASCII digits, the first one lowest, as a number; a zero byte counts as '0'.
+@inline(always)
+@overflow(wrap)
+priv fn decimal(digits: u32) -> u16 {
+    let d = digits & 0x0f0f_0f0f
+    let pairs = d * 10 + (d >> 8) & 0x00ff_00ff
+    (pairs * 100 + (pairs >> 16)).to_u16()
+}
+
+test "short numbers from a word" {
+    let wrong: u64 = 0
+    for a in 0..1200u32 {
+        let text: Vec<u8> = []
+        text.push_str("$a")
+        while text.len() < 4 { text.insert(0, 0)? }
+        if decimal(std.bytes.load_u32_le(text, 0)) != a.to_u16() { wrong += 1 }
     }
-    end + 1
+    assert wrong == 0
+    assert decimal(0) == 0 && decimal(0x3939_3939) == 9999
 }
 
 /// `CSI ? mode h` or `l` with `mode` at `from`: where it ends, or 0 when it is something else or
@@ -505,8 +587,7 @@ priv fn Parser.csi_params<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], from
 }
 
 priv fn Parser.osc_string<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], from: u64) -> u64 {
-    let end = from
-    while end < bytes.len() && bytes[end] >= 0x20 { end += 1 }
+    let end = text_end(bytes, from)
     if s.osc.len() + (end - from) > MAX_OSC_LEN {
         s.osc_overflow = true
     } else {

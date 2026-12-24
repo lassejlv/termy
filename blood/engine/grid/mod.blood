@@ -139,21 +139,55 @@ pub fn Grid.meta(g: Grid, index: u64) -> RowMeta {
     if index < cold { g.cold.slots[g.cold.at(index)].meta } else { g.meta[g.lines.slots[g.lines.at(index - cold)].to_u64()] }
 }
 
+/// The slot of screen row `y`, below `rows`.
+@inline(always)
+@overflow(wrap)
+pub fn Grid.slot_of(g: Grid, y: u16) -> u64 {
+    let at = g.lines.head + g.lines.count - g.rows.to_u64() + y.to_u64()
+    let cap = g.lines.slots.len()
+    g.lines.slots[if at >= cap { at - cap } else { at }].to_u64()
+}
+
 /// Screen row `y`.
 @inline(always)
 pub fn Grid.row(g: Grid, y: u16) -> RowView { g.hot_line(g.screen_start() + y.to_u64()) }
 
 @inline(always)
 pub fn Grid.row_mut(mut g: Grid, y: u16) -> RowMut {
-    let slot = g.lines.slots[g.lines.at(g.screen_start() + y.to_u64())]
-    g.slot_mut(slot)
+    let slot = g.slot_of(y)
+    g.slot_mut(slot.to_u32())
 }
 
 @inline(always)
+@overflow(wrap)
 pub fn Grid.slot_mut(mut g: Grid, slot: u32) -> RowMut {
     let cols = g.cols.to_u64()
     let slot = slot.to_u64()
-    RowMut { cells: g.cells.slice_mut(slot * cols, (slot + 1) * cols), meta: g.meta.slice_mut(slot, slot + 1) }
+    let start = slot * cols
+    RowMut { cells: g.cells.slice_mut(start, start + cols), meta: g.meta.slice_mut(slot, slot + 1) }
+}
+
+/// Erases screen row `y` from column `x` on with the default blank, and its wrap flag: what
+/// `erase` and `set_wrapped` of its [`RowMut`] do, without making one.
+@inline(always)
+@overflow(wrap)
+pub fn Grid.erase_tail(mut g: Grid, y: u16, x: u16) {
+    let slot = g.slot_of(y)
+    let meta = g.meta[slot]
+    if x < meta.len {
+        if x > 0 && g.cells[slot * g.cols.to_u64() + x.to_u64()].flags().contains(engine.cell.CellFlags.WIDE_SPACER) {
+            g.split_at(slot.to_u32(), x)
+        }
+        g.meta[slot].len = x
+    }
+    g.meta[slot].flags = meta.flags & ~WRAPPED
+}
+
+/// [`RowMut.split_wide`] of the row in `slot`.
+@cold
+priv fn Grid.split_at(mut g: Grid, slot: u32, x: u16) {
+    let row = g.slot_mut(slot)
+    row.split_wide(x.to_u64())
 }
 
 pub fn Grid.alloc_slot(mut g: Grid) -> u32 {
@@ -186,14 +220,26 @@ priv fn push_blanks(mut cells: Vec<engine.cell.Cell>, n: u64) {
     }
 }
 
-@inline
+@inline(always)
 priv fn Grid.reset_slot(mut g: Grid, slot: u32, blank: engine.cell.Cell) {
-    if blank == engine.cell.Cell.BLANK {
-        // A row's cells past its length are blank: only its metadata changes.
-        g.meta[slot.to_u64()] = RowMeta {}
-    } else {
-        let row = g.slot_mut(slot)
-        row.clear(blank)
+    // A row's cells past its length are blank: only its metadata changes.
+    if blank.is_default() { g.meta[slot.to_u64()] = RowMeta {} } else { g.fill_slot(slot, blank) }
+}
+
+priv fn Grid.fill_slot(mut g: Grid, slot: u32, blank: engine.cell.Cell) {
+    let row = g.slot_mut(slot)
+    row.clear(blank)
+}
+
+/// Erases screen rows `from..to` with the default blank, and with them everything a row's
+/// [`RowMeta`] says but its exit status.
+@overflow(wrap)
+pub fn Grid.clear_rows(mut g: Grid, from: u16, to: u16) {
+    for y in from..to {
+        let slot = g.slot_of(y)
+        g.meta[slot].len = 0
+        g.meta[slot].flags = 0
+        g.meta[slot].size = .Single
     }
 }
 
@@ -203,18 +249,7 @@ priv fn Grid.reset_slot(mut g: Grid, slot: u32, blank: engine.cell.Cell) {
 pub fn Grid.scroll_up(mut g: Grid, top: u16, bottom: u16, n: u16, blank: engine.cell.Cell, to_history: bool) -> u64 {
     let n = std.num.min(n, bottom - top + 1).to_u64()
     if to_history && top == 0 && g.max_history > 0 {
-        for _ in 0..n {
-            let slot = if g.history_len() < g.max_history {
-                g.alloc_slot()
-            } else if g.cold.len() == 0 {
-                g.first_line += 1
-                take_line(g.lines.pop_front())
-            } else {
-                g.evict_cold()
-            }
-            g.reset_slot(slot, blank)
-            g.insert_line(g.screen_start() + bottom.to_u64() + 1, slot)
-        }
+        for _ in 0..n { g.scroll_line(bottom, blank) }
         return n
     }
     let h = g.screen_start()
@@ -224,6 +259,25 @@ pub fn Grid.scroll_up(mut g: Grid, top: u16, bottom: u16, n: u16, blank: engine.
         g.lines.shift(h + top.to_u64(), h + bottom.to_u64())
     }
     0
+}
+
+/// Scrolls screen rows `0..=bottom` up by one, into the history there is room for.
+@inline(always)
+pub fn Grid.scroll_line(mut g: Grid, bottom: u16, blank: engine.cell.Cell) {
+    if g.history_len() >= g.max_history && g.cold.len() == 0 {
+        g.first_line += 1
+        let slot = g.lines.turn()
+        g.reset_slot(slot, blank)
+    } else {
+        let slot = if g.history_len() < g.max_history { g.alloc_slot() } else { g.evict_cold() }
+        g.reset_slot(slot, blank)
+        g.lines.push_back(slot)
+    }
+    if bottom + 1 != g.rows {
+        let last = g.lines.len() - 1
+        let at = g.screen_start() + bottom.to_u64()
+        g.lines.shift(last, at)
+    }
 }
 
 /// A line that is there: Rust's `expect`.
@@ -239,13 +293,6 @@ priv fn Grid.evict_cold(mut g: Grid) -> u32 {
     let _ = g.cold.pop_front()
     g.first_line += 1
     g.alloc_slot()
-}
-
-@inline
-priv fn Grid.insert_line(mut g: Grid, at: u64, slot: u32) {
-    g.lines.push_back(slot)
-    let last = g.lines.len() - 1
-    if at != last { g.lines.shift(last, at) }
 }
 
 /// Scrolls screen rows `top..=bottom` down by `n`, filling the top with `blank` rows.

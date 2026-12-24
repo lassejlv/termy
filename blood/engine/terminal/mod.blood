@@ -548,10 +548,14 @@ pub fn Terminal.pen_cell(mut t: Terminal) -> engine.cell.Cell {
 }
 
 /// Blank cell for erasing: the pen's background only (xterm BCE).
+@inline(always)
 pub fn Terminal.blank(mut t: Terminal) -> engine.cell.Cell {
-    let bg = t.cursor.pen.style.bg
-    if bg is .Default { return engine.cell.Cell.BLANK }
-    let style = t.intern_style(StyleKey { style: engine.style.Style { bg }, link: 0 })
+    if t.cursor.pen.style.bg is .Default { engine.cell.Cell.BLANK } else { t.colored_blank() }
+}
+
+@inline(never)
+priv fn Terminal.colored_blank(mut t: Terminal) -> engine.cell.Cell {
+    let style = t.intern_style(StyleKey { style: engine.style.Style { bg: t.cursor.pen.style.bg }, link: 0 })
     engine.cell.Cell.new(0, style, engine.cell.CellFlags.EMPTY)
 }
 

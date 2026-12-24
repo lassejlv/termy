@@ -25,7 +25,8 @@ impl engine.parser.Perform for Terminal {
 
     @inline(always)
     fn csi_short(mut p: Self, action: u8, count: u64, a: u16, b: u16) -> bool {
-        p.finish_cluster()
+        if p.cluster.extended() { return p.csi_after_cluster(action, count, a, b) }
+        p.cluster.end()
         p.csi_short(action, count, a, b)
     }
 

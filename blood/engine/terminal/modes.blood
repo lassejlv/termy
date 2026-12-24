@@ -195,6 +195,7 @@ const MODE_PERMANENTLY_RESET: u8 = 4
 
 priv fn mode_state(on: bool) -> u8 { if on { MODE_SET } else { MODE_RESET } }
 
+@inline(never)
 pub fn Terminal.set_ansi_mode(mut t: Terminal, mode: u16, on: bool) {
     match mode {
         4 => t.modes.insert = on,
