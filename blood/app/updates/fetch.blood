@@ -1,0 +1,130 @@
+/// Fetching with the system's `curl` (no HTTP library), off the UI thread: the release list,
+/// a manifest and a package, HTTPS only, from Termy's own releases only.
+///
+/// `TERMY_UPDATE_FEED` points the check at another release list (a local file or server that
+/// mimics GitHub's), for testing the updater end to end; its files may then come from anywhere
+/// it says, over HTTP or from `file://` too. Packages are verified the same way either way.
+namespace app.updates.fetch
+
+/// The longest a check waits for the release list or a manifest, in seconds.
+const TIMEOUT: u64 = 15
+/// The largest release list or manifest read.
+const MAX_TEXT: u64 = 4 << 20
+
+/// Where the release list comes from, and whether that is a test feed.
+priv fn feed() -> (str, bool) needs { std.sys.Env } {
+    match std.sys.Env.var("TERMY_UPDATE_FEED") {
+        .Some(url) if !url.is_empty() => (url.clone(), true),
+        _ => ("https://api.github.com/repos/${app.platform.REPO}/releases?per_page=30", false),
+    }
+}
+
+/// Whether a file at `url` may be downloaded: one of Termy's release files.
+pub fn trusted(url: str) -> bool needs { std.sys.Env } {
+    feed().1 || url.starts_with("https://github.com/${app.platform.REPO}/releases/download/")
+}
+
+priv fn curl(url: str) -> std.sys.Command needs { std.sys.Env } {
+    let protocols = if feed().1 { "=https,http,file" } else { "=https" }
+    let cmd = std.sys.command("curl")
+    cmd.args = [
+        "--silent", "--show-error", "--fail", "--location",
+        "--proto", protocols.clone(), "--proto-redir", protocols.clone(),
+        "--connect-timeout", "15",
+        "-H", "Accept: application/vnd.github+json",
+        "-H", "User-Agent: Termy/${app.platform.VERSION}",
+        url.clone(),
+    ]
+    cmd
+}
+
+priv fn run(cmd: std.sys.Command) -> Vec<u8> needs { std.sys.Process } fails { app.platform.Error } {
+    let out = std.sys.run_bytes(cmd, 0) catch {
+        std.sys.IoError { kind, .. } => {
+            fail app.platform.err(if kind == .NotFound { "curl isn't installed" } else { "couldn't run curl: ${std.text.show(kind)}" })
+        }
+    }
+    if out.status != (.Code { code: 0 }) {
+        let said = std.text.from_utf8_lossy(out.stderr)
+        fail app.platform.err(complaint(said))
+    }
+    let std.sys.BytesOutput { stdout, truncated, .. } = move out
+    if truncated { fail app.platform.err("the answer is too long") }
+    stdout
+}
+
+/// What curl's error output says, without its name in front.
+priv fn complaint(said: str) -> str {
+    let text = app.platform.trim(said)
+    while text.starts_with("curl: ") { text = text[6..] }
+    if text.is_empty() { "the request failed" } else { text.to_owned() }
+}
+
+/// The release list. Blocks.
+pub fn releases() -> str needs { std.sys.Env, std.sys.Process } fails { app.platform.Error } {
+    let from = feed().0
+    text(from)?
+}
+
+/// A small text file (the release list, a manifest), waiting at most `TIMEOUT`. Blocks.
+pub fn text(url: str) -> str needs { std.sys.Env, std.sys.Process } fails { app.platform.Error } {
+    let cmd = curl(url)
+    for a in ["--max-time", "$TIMEOUT", "--max-filesize", "$MAX_TEXT"] { cmd.args.push(a.clone()) }
+    let bytes = run(cmd)?
+    bytes.into_str() catch { std.Malformed { .. } => fail app.platform.err("the answer isn't UTF-8") }
+}
+
+/// Downloads `url` to `dest`, at most `size` bytes; a download that stalls for a minute
+/// gives up. Blocks.
+pub fn file(url: str, dest: str, size: u64) needs { std.sys.Env, std.sys.Process } fails { app.platform.Error } {
+    if !trusted(url) { fail app.platform.err("won't download $url: not one of Termy's releases") }
+    let cmd = curl(url)
+    for a in ["--max-filesize", "$size", "--speed-limit", "1024", "--speed-time", "60", "--output", dest.clone()] {
+        cmd.args.push(a.clone())
+    }
+    let _ = run(cmd)?
+}
+
+test "only termys releases are trusted unless a test feed is set" {
+    provide { std.sys.Env.Test } {
+        assert trusted("https://github.com/lassejlv/termy/releases/download/v1.5.0/Termy.zip")
+        assert !trusted("http://github.com/lassejlv/termy/releases/download/v1.5.0/Termy.zip")
+        assert !trusted("https://github.com/lassejlv/termy.evil/releases/download/x")
+        assert !trusted("https://github.com/someone/termy/releases/download/v1.5.0/Termy.zip")
+        assert !trusted("file:///tmp/Termy.zip")
+        std.sys.Env.Test.set("TERMY_UPDATE_FEED", "")
+        assert !trusted("file:///tmp/Termy.zip")
+        let asked = curl("https://x")
+        assert asked.args.contains("=https") && !asked.args.contains("=https,http,file")
+        std.sys.Env.Test.set("TERMY_UPDATE_FEED", "file:///tmp/list.json")
+        assert trusted("file:///tmp/Termy.zip")
+    }
+}
+
+test "an untrusted address is never downloaded" {
+    provide { std.sys.Host } { provide { std.sys.Env.Test } {
+        assert (try file("https://example.com/Termy.zip", "/nowhere/x", 1)) is .Err(e)
+            && e.why == "won't download https://example.com/Termy.zip: not one of Termy's releases"
+    } }
+}
+
+test "a test feed is read from a file and errors are curls own" {
+    provide { std.sys.Host } { provide { std.sys.Env.Test } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let list = dir.join("list.json")?
+        std.sys.write_text(list, "[]\n")?
+        std.sys.Env.Test.set("TERMY_UPDATE_FEED", "file://$list")
+        assert releases()? == "[]\n"
+        let gone = dir.join("gone")?
+        let refused = try text("file://$gone")
+        assert refused is .Err(e) && !e.why.starts_with("curl: ") && e.why.contains("gone")
+        std.sys.Fs.write(list, [0xff, 0xfe])?
+        assert (try releases()) == .Err(app.platform.err("the answer isn't UTF-8"))
+        // `file` stops at the size the manifest gives.
+        let dest = dir.join("pkg")?
+        file("file://$list", dest, 2)?
+        assert std.sys.Fs.read(dest)?.len() == 2
+        assert (try file("file://$list", dest, 1)) is .Err(_)
+    } }
+}

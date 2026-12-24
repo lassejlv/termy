@@ -75,6 +75,33 @@ pub fn write_atomic(path: str, contents: str) needs { std.sys.Fs } fails { std.s
     std.sys.Fs.write_atomic(path, contents)?
 }
 
+/// `Path::starts_with`: `path` is `dir` or lies below it.
+pub fn is_under(path: str, dir: str) -> bool {
+    let end = dir.len()
+    while end > 0 && dir.byte(end - 1) == '/' { end -= 1 }
+    path.starts_with(dir[..end]) && (path.len() == end || path.byte(end) == '/')
+}
+
+/// `Path::is_file`, through links.
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } { kind_at(path) is .Some(.File) }
+
+/// `Path::is_dir`, through links.
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } { kind_at(path) is .Some(.Dir) }
+
+priv fn kind_at(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    match stat {
+        .Some(s) => .Some(s.kind),
+        .None => .None,
+    }
+}
+
+/// Removes a file that may be gone already.
+pub fn remove_quiet(path: str) needs { std.sys.Fs } { let _done: Option<()> = try std.sys.Fs.remove(path) }
+
+/// Removes a folder and all in it, which may be gone already.
+pub fn remove_tree_quiet(path: str) needs { std.sys.Fs } { let _done: Option<()> = try std.sys.Fs.remove_tree(path) }
+
 /// Seconds since the Unix epoch.
 pub fn unix_now() -> u64 needs { std.sys.Clock } {
     std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000_000
@@ -110,7 +137,8 @@ pub fn hex_digit(b: u8) -> Option<u8> {
     if low >= 'a' && low <= 'f' { .Some(low - 'a' + 10) } else { .None }
 }
 
-priv fn lookup(vars: [(str, str)], name: str) -> Option<str> {
+/// `name` among `vars`, for tests that give an environment.
+pub fn lookup(vars: [(str, str)], name: str) -> Option<str> {
     for v in vars { if v.0 == name { return .Some(v.1.clone()) } }
     .None
 }

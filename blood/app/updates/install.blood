@@ -1,0 +1,288 @@
+/// Where this copy of Termy is installed, and putting a verified update there.
+///
+/// - A macOS app bundle is replaced whole by the release's zip of the app, once the new app
+///   passes `codesign` against Termy's Developer ID requirement (team V62Z6SMR4K, bundle id
+///   `com.lassevestergaard.termy`), Gatekeeper accepts it as notarized and its version is the
+///   release's. The old bundle is renamed aside and the new one renamed in, so a running Termy
+///   (and the session host, started from the same executable) keeps the files it has open.
+/// - A Linux AppImage (`$APPIMAGE`) is replaced by the release's AppImage, renamed over it.
+/// - Anything else (.deb, a tarball's `install.sh`, a build from source) belongs to a
+///   package manager or to the person: the notice links to the download instead.
+///
+/// The new version starts at the next launch; "Restart to update" relaunches now. Quitting
+/// detaches from the session host, so sessions keep running and the new app reattaches them.
+namespace app.updates
+
+/// The code requirement a new Termy.app must satisfy: Apple's Developer ID chain, issued to
+/// Termy's team, for Termy's bundle id.
+const REQUIREMENT: str = r#"=anchor apple generic and identifier "com.lassevestergaard.termy" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "V62Z6SMR4K""#
+/// The folder a bundle update is unpacked in, beside the bundle (the same volume, so the swap
+/// is two renames).
+const STAGING: str = ".termy-update"
+
+/// How this copy of Termy was installed.
+@derive(Eq, Show)
+pub enum Install {
+    /// A macOS app bundle, by its path.
+    Bundle(str),
+    /// A Linux AppImage, by its path.
+    AppImage(str),
+    /// In the system's folders, by a package manager (the .deb).
+    System,
+    /// Anywhere else: a tarball's `install.sh`, a build from source.
+    Other,
+}
+
+/// This process's install.
+pub fn Install.detect() -> Install needs { std.sys.Env, std.sys.Process } {
+    let exe: Option<str> = try std.sys.Process.self_path()
+    let image = std.sys.Env.var_non_empty("APPIMAGE")
+    let mount = std.sys.Env.var_non_empty("APPDIR")
+    Install.classify(app.platform.OS, exe) { name => if name == "APPIMAGE" { image.clone() } else { mount.clone() } }
+}
+
+/// The install of executable `exe` on `os`, given the environment.
+pub fn Install.classify(os: str, exe: Option<str>, var: (str) -> Option<str>) -> Install {
+    let .Some(exe) = exe else { return .Other }
+    if os == "macos" { return bundle_of(exe) }
+    if os != "linux" { return .Other }
+    let mounted = match var("APPDIR") {
+        .Some(dir) => app.platform.is_under(exe, dir),
+        .None => false,
+    }
+    if var("APPIMAGE") is .Some(image) && mounted && std.path.is_abs(image) { return .AppImage(image.clone()) }
+    if app.platform.is_under(exe, "/usr") { .System } else { .Other }
+}
+
+/// `X.app` of `X.app/Contents/MacOS/termy`.
+priv fn bundle_of(exe: str) -> Install {
+    let .Some(folder) = std.path.parent_view(exe) else { return .Other }
+    if !folder.ends_with("/Contents/MacOS") { return .Other }
+    let bundle = folder[..folder.len() - "/Contents/MacOS".len()].clone()
+    if std.path.extension_view(bundle) is .Some(e) && e == "app" { .Bundle(bundle.clone()) } else { .Other }
+}
+
+/// Whether Termy can update this install itself; the reason when it can't.
+pub fn Install.replaceable(i: Install) needs { std.sys.Fs, std.sys.Process } fails { app.platform.Error } {
+    let path = match i {
+        .Bundle(path) | .AppImage(path) => path.clone(),
+        .System => fail app.platform.err("installed by the system's package manager"),
+        .Other => fail app.platform.err("not installed from a release package"),
+    }
+    let dir = std.path.parent(path) catch { std.NotFound {} => fail app.platform.err("no folder") }
+    let probe = std.path.join(dir, ".termy-update-probe-${std.sys.Process.pid()}")
+    std.sys.Fs.write(probe, []) catch {
+        std.sys.IoError { kind, .. } => fail app.platform.err("can't write to $dir: ${std.text.show(kind)}")
+    }
+    app.platform.remove_quiet(probe)
+}
+
+/// Whether a newer release's Download opens its page, where the person picks the package
+/// they installed from (a .deb, a tarball), rather than the AppImage.
+pub fn Install.links_to_page(i: Install) -> bool { i is .System || i is .Other && std.os.linux() }
+
+/// Where `package` is downloaded to before it goes in place: beside an AppImage (the
+/// same file system, so it is renamed over it), else in `state`.
+pub fn Install.download_path(i: Install, package: Package, state: str) -> str {
+    match i {
+        .AppImage(image) => {
+            let dir = std.path.parent(image) ?? "/"
+            let name = std.path.file_name(image) ?? ""
+            std.path.join(dir, ".$name.download")
+        }
+        _ => "$state/updates/${package.name}",
+    }
+}
+
+/// Puts `downloaded`, already checked against its manifest, in place of this install,
+/// once it passes this platform's checks for `version`. Blocks.
+pub fn Install.apply(i: Install, downloaded: str, version: app.updates.Version)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { app.platform.Error }
+{
+    match i {
+        .Bundle(path) => replace_bundle(path, downloaded, version)?,
+        .AppImage(image) => replace_appimage(image, downloaded)?,
+        .System | .Other => fail app.platform.err("this install can't be updated in place"),
+    }
+}
+
+/// Runs `program` with `args`; its error output when it fails.
+priv fn tool(program: str, args: [str]) -> str needs { std.sys.Process } fails { app.platform.Error } {
+    let cmd = std.sys.command(program)
+    for a in args { cmd.args.push(a.clone()) }
+    let out = std.sys.run_bytes(cmd, 0) catch {
+        std.sys.IoError { kind, .. } => fail app.platform.err("couldn't run $program: ${std.text.show(kind)}")
+    }
+    if out.status != (.Code { code: 0 }) {
+        let said = std.text.from_utf8_lossy(out.stderr)
+        fail app.platform.err("$program: ${app.platform.trim(said)}")
+    }
+    let answer = std.text.from_utf8_lossy(out.stdout)
+    app.platform.trim(answer).to_owned()
+}
+
+/// Unpacks the app from `zip` beside `bundle`, checks it and swaps it in.
+priv fn replace_bundle(bundle: str, zip: str, version: app.updates.Version)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { app.platform.Error }
+{
+    let dir = std.path.parent(bundle) catch { std.NotFound {} => fail app.platform.err("the app has no folder") }
+    let staging = std.path.join(dir, STAGING)
+    app.platform.remove_tree_quiet(staging)
+    std.sys.Fs.create_dir(staging) catch {
+        std.sys.IoError { kind, .. } => fail app.platform.err("$staging: ${std.text.show(kind)}")
+    }
+    let result = try unpack_and_swap(bundle, zip, staging, version)
+    app.platform.remove_tree_quiet(staging)
+    result?
+}
+
+priv fn unpack_and_swap(bundle: str, zip: str, staging: str, version: app.updates.Version)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { app.platform.Error }
+{
+    let _ = tool("/usr/bin/ditto", ["-x", "-k", zip.clone(), staging.clone()])?
+    let new = std.path.join(staging, "Termy.app")
+    if !app.platform.is_file(std.path.join(new, "Contents/Info.plist")) { fail app.platform.err("the update has no Termy.app") }
+    check_bundle(new, version)?
+    let aside = std.path.join(staging, "Previous.app")
+    std.sys.Fs.rename(bundle, aside) catch {
+        std.sys.IoError { kind, .. } => fail app.platform.err("couldn't move the old app: ${std.text.show(kind)}")
+    }
+    std.sys.Fs.rename(new, bundle) catch {
+        std.sys.IoError { kind, .. } => {
+            let _back: Option<()> = try std.sys.Fs.rename(aside, bundle)
+            fail app.platform.err("couldn't move the new app in: ${std.text.show(kind)}")
+        }
+    }
+}
+
+/// The new app is signed by Termy's Developer ID (the whole bundle, strictly), notarized, and
+/// the release's version.
+priv fn check_bundle(bundle: str, version: app.updates.Version) needs { std.sys.Process } fails { app.platform.Error } {
+    let _ = tool("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--test-requirement", REQUIREMENT, bundle.clone()]) catch {
+        app.platform.Error { why } => fail app.platform.err("the update isn't signed by Termy: $why")
+    }
+    let _ = tool("/usr/sbin/spctl", ["--assess", "--type", "execute", bundle.clone()]) catch {
+        app.platform.Error { why } => fail app.platform.err("Gatekeeper rejects the update: $why")
+    }
+    let plist = std.path.join(bundle, "Contents/Info.plist")
+    let found = tool("/usr/bin/plutil", ["-extract", "CFBundleShortVersionString", "raw", "-o", "-", plist])?
+    if app.updates.Version.parse(found) is .Some(v) && v == version { return }
+    fail app.platform.err("the update is version $found, not ${version.to_string()}")
+}
+
+/// An AppImage (type 2): an ELF executable with `AI\x02` in its header's padding.
+priv fn is_appimage(path: str) -> bool needs { std.sys.Fs } {
+    let head: Option<Vec<u8>> = try head_of(path)
+    let .Some(h) = head else { return false }
+    h.view_of()[..4] == b"\x7fELF" && h.view_of()[8..11] == b"AI\x02"
+}
+
+priv fn head_of(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.read_exact_at(fd, 0, 11)?
+}
+
+priv fn replace_appimage(image: str, downloaded: str) needs { std.sys.Fs, std.os.Libc } fails { app.platform.Error } {
+    if !is_appimage(downloaded) { fail app.platform.err("the update isn't an AppImage") }
+    make_executable(downloaded) catch {
+        std.sys.IoError { kind, .. } => fail app.platform.err("$downloaded: ${std.text.show(kind)}")
+    }
+    std.sys.Fs.rename(downloaded, image) catch {
+        std.sys.IoError { kind, .. } => fail app.platform.err("$image: ${std.text.show(kind)}")
+    }
+}
+
+priv fn make_executable(path: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.os.fchmod(fd.borrow().raw_fd(), 0o755) catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+}
+
+priv fn classified(os: str, exe: str, vars: [(str, str)]) -> Install {
+    Install.classify(os, .Some(exe.clone())) { name => app.platform.lookup(vars, name) }
+}
+
+test "each package is told apart" {
+    assert classified("macos", "/Applications/Termy.app/Contents/MacOS/termy", []) == .Bundle("/Applications/Termy.app")
+    assert classified("macos", "/Users/a/src/termy/target/debug/termy", []) == .Other
+    assert classified("macos", "/Applications/Termy/Contents/MacOS/termy", []) == .Other
+    let image = [("APPIMAGE", "/home/a/Apps/Termy.AppImage"), ("APPDIR", "/tmp/.mount_TermyAb12")]
+    assert classified("linux", "/tmp/.mount_TermyAb12/usr/bin/termy", image) == .AppImage("/home/a/Apps/Termy.AppImage")
+    // An inherited $APPIMAGE from a terminal inside an AppImage isn't this install.
+    assert classified("linux", "/home/a/.local/bin/termy", image) == .Other
+    assert classified("linux", "/tmp/.mount_TermyAb123/usr/bin/termy", image) == .Other
+    assert classified("linux", "/usr/bin/termy", []) == .System
+    assert classified("linux", "/usrlocal/termy", []) == .Other
+    assert classified("linux", "/home/a/.local/bin/termy", []) == .Other
+    assert classified("windows", "C:\\Termy\\termy.exe", []) == .Other
+    assert Install.classify("linux", .None, { name => app.platform.lookup([], name) }) == .Other
+}
+
+test "only bundles and appimages replace themselves" {
+    provide { std.sys.Host } {
+        assert (try Install.replaceable(.System)) is .Err(_)
+        assert (try Install.replaceable(.Other)) is .Err(_)
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let image: Install = .AppImage(dir.join("Termy.AppImage")?)
+        assert (try image.replaceable()) is .Ok(_)
+        let sealed: Install = .AppImage("/proc/Termy.AppImage")
+        assert (try sealed.replaceable()) is .Err(e) && e.why.starts_with("can't write to /proc: ")
+    }
+}
+
+test "an appimage update is checked and renamed over the old one" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let image = dir.join("Termy.AppImage")?
+        std.sys.write_text(image, "old")?
+        let install: Install = .AppImage(image.clone())
+        let package = Package { name: "Termy-9.0.0-x86_64.AppImage", size: 16, sha256: "" }
+        let downloaded = install.download_path(package, "/nowhere")
+        assert downloaded == dir.join(".Termy.AppImage.download")?
+        assert Install.download_path(.Bundle("/A/Termy.app"), package, "/s") == "/s/updates/Termy-9.0.0-x86_64.AppImage"
+        let to = v("9.0.0")
+
+        std.sys.write_text(downloaded, "#!/bin/sh\necho not an AppImage\n")?
+        assert (try install.apply(downloaded, to)) is .Err(e) && e.why == "the update isn't an AppImage"
+        assert std.sys.Fs.read_text(image)? == "old"
+        // Shorter than the header.
+        std.sys.write_text(downloaded, "ELF")?
+        assert (try install.apply(downloaded, to)) is .Err(_)
+
+        let elf: Vec<u8> = []
+        elf.push_bytes(b"\x7fELF\x02\x01\x01\x00AI\x02")
+        elf.resize_u8(64, 0)
+        std.sys.Fs.write(downloaded, elf)?
+        install.apply(downloaded, to)?
+        assert std.sys.Fs.read(image)? == elf
+        assert !std.sys.Fs.exists(downloaded)?
+        assert std.sys.Fs.stat(image)?.mode & 0o777 == 0o755
+    }
+}
+
+test "a bundle that fails its checks leaves the installed app alone" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let bundle = dir.join("Termy.app")?
+        std.sys.Fs.make_dir_all("$bundle/Contents")?
+        std.sys.write_text("$bundle/Contents/Info.plist", "old")?
+        let zip = dir.join("Termy.zip")?
+        std.sys.write_text(zip, "not a zip")?
+        assert (try Install.apply(.Bundle(bundle.clone()), zip, v("9.0.0"))) is .Err(_)
+        assert std.sys.Fs.read_text("$bundle/Contents/Info.plist")? == "old"
+        assert !std.sys.Fs.exists(dir.join(STAGING)?)?
+    }
+}
+
+test "the requirement names termys team and bundle id" {
+    assert REQUIREMENT.starts_with("=anchor apple generic")
+    assert REQUIREMENT.contains("certificate leaf[subject.OU] = \"V62Z6SMR4K\"")
+    assert REQUIREMENT.contains("identifier \"${app.platform.APP_ID}\"")
+}
