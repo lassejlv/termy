@@ -573,21 +573,25 @@ fn LayerBand.place(mut lb: LayerBand, rank: u8, x0: f32, y0: f32, x1: f32, y1: f
             lb.boxes[cur] = BandBox { x0, y0, x1, y1, max_rank: rank }
             lb.count += 1u32
         } else {
+            // Termy: this ran for every fill and run of a terminal's screen and took a third of the
+            // app's time a frame. A box's growth is never negative, so its bits order as it does,
+            // without a call to compare two f64, and a box that already covers the new one ends
+            // the search.
             let best: u64 = 0u64
-            let best_add: f64 = 0.0
-            let has_best = false
+            let best_add = std.u64.MAX
             for k in 0u64..BAND_BOX_CAP {
                 let b = lb.boxes[k]
-                let ux0 = std.num.min<f32>(b.x0, x0).to_f64()
-                let uy0 = std.num.min<f32>(b.y0, y0).to_f64()
-                let ux1 = std.num.max<f32>(b.x1, x1).to_f64()
-                let uy1 = std.num.max<f32>(b.y1, y1).to_f64()
+                let ux0 = (if x0 < b.x0 { x0 } else { b.x0 }).to_f64()
+                let uy0 = (if y0 < b.y0 { y0 } else { b.y0 }).to_f64()
+                let ux1 = (if x1 > b.x1 { x1 } else { b.x1 }).to_f64()
+                let uy1 = (if y1 > b.y1 { y1 } else { b.y1 }).to_f64()
                 let add = (ux1 - ux0) * (uy1 - uy0)
                     - (b.x1.to_f64() - b.x0.to_f64()) * (b.y1.to_f64() - b.y0.to_f64())
-                if !has_best || add < best_add {
+                let bits = add.to_bits()
+                if bits < best_add {
                     best = k
-                    best_add = add
-                    has_best = true
+                    best_add = bits
+                    if bits == 0u64 { break }
                 }
             }
             let m = lb.boxes[best]
